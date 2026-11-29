@@ -32,7 +32,7 @@ func (h *webuddyKBHandlers) mcp(c *gin.Context) {
 		})
 		return
 	}
-	resp := h.handleMCPRPC(c.Request.Context(), req)
+	resp := h.handleMCPRPC(c.Request.Context(), c.Request, req)
 	if resp == nil {
 		c.Status(http.StatusAccepted)
 		return
@@ -40,7 +40,7 @@ func (h *webuddyKBHandlers) mcp(c *gin.Context) {
 	c.JSON(http.StatusOK, resp)
 }
 
-func (h *webuddyKBHandlers) handleMCPRPC(ctx context.Context, req agentToolRPCRequest) *agentToolRPCResponse {
+func (h *webuddyKBHandlers) handleMCPRPC(ctx context.Context, httpReq *http.Request, req agentToolRPCRequest) *agentToolRPCResponse {
 	if req.Method == "notifications/initialized" || req.Method == "notifications/cancelled" {
 		return nil
 	}
@@ -80,7 +80,7 @@ func (h *webuddyKBHandlers) handleMCPRPC(ctx context.Context, req agentToolRPCRe
 				Error:   &agentToolRPCError{Code: -32602, Message: "invalid params", Data: err.Error()},
 			}
 		}
-		raw, err := h.dispatchMCPTool(ctx, params.Name, params.Arguments)
+		raw, err := h.dispatchMCPTool(ctx, httpReq, params.Name, params.Arguments)
 		if err != nil {
 			return &agentToolRPCResponse{
 				JSONRPC: "2.0",
@@ -107,7 +107,21 @@ func (h *webuddyKBHandlers) handleMCPRPC(ctx context.Context, req agentToolRPCRe
 	}
 }
 
-func (h *webuddyKBHandlers) dispatchMCPTool(ctx context.Context, name string, args map[string]any) ([]byte, error) {
+func normalizeGitRemoteForMatch(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	s = strings.TrimSuffix(s, ".git")
+	s = strings.TrimRight(s, "/")
+	s = strings.TrimPrefix(s, "https://")
+	s = strings.TrimPrefix(s, "http://")
+	s = strings.TrimPrefix(s, "ssh://")
+	if idx := strings.IndexByte(s, '@'); idx >= 0 {
+		s = s[idx+1:]
+	}
+	s = strings.ReplaceAll(s, ":", "/")
+	return s
+}
+
+func (h *webuddyKBHandlers) dispatchMCPTool(ctx context.Context, httpReq *http.Request, name string, args map[string]any) ([]byte, error) {
 	strArg := func(k string) string {
 		if v, ok := args[k].(string); ok {
 			return strings.TrimSpace(v)
@@ -127,34 +141,84 @@ func (h *webuddyKBHandlers) dispatchMCPTool(ctx context.Context, name string, ar
 	}
 	resolveMCPPath := func() (string, error) {
 		rp := strings.TrimRight(strArg("repoPath"), "/")
+		pid := strArg("projectId")
+		remoteArg := normalizeGitRemoteForMatch(strArg("repoRemote"))
 		if h.repo == nil {
 			return rp, nil
 		}
-		repos := h.repo.Repositories()
-		if len(repos) == 0 {
-			if authRequired() && rp != "" {
-				return "", fmt.Errorf("仓库路径未在平台注册，禁止访问未授权目录")
+		// Enforce tenant & project authorization strictly when auth is enabled!
+		var visibleProjects map[string]bool
+		if authRequired() {
+			if httpReq == nil {
+				return "", fmt.Errorf("未认证请求，禁止访问知识库 MCP")
 			}
-			return rp, nil
+			visibleProjects = h.visibleProjectIDSetForRequest(httpReq)
+			if pid != "" && !visibleProjects[pid] {
+				return "", fmt.Errorf("无权访问目标项目知识库 (projectId=%s)", pid)
+			}
 		}
-		if rp == "" {
-			for _, r := range repos {
-				if lp := strings.TrimRight(strings.TrimSpace(r.LocalPath), "/"); lp != "" {
-					return lp, nil
+
+		allRepos := h.repo.Repositories()
+		var allowed []struct {
+			projectID string
+			repoID    string
+			localPath string
+			remoteKey string
+		}
+		for _, r := range allRepos {
+			if visibleProjects != nil && !visibleProjects[r.ProjectID] {
+				continue
+			}
+			if pid != "" && r.ProjectID != pid {
+				continue
+			}
+			lp := strings.TrimRight(strings.TrimSpace(r.LocalPath), "/")
+			if lp == "" {
+				if mp := strings.TrimRight(strings.TrimSpace(remoteMirrorDirForRepo(r)), "/"); mp != "" {
+					lp = mp
 				}
 			}
-			return "", nil
+			if lp == "" {
+				continue
+			}
+			allowed = append(allowed, struct {
+				projectID string
+				repoID    string
+				localPath string
+				remoteKey string
+			}{
+				projectID: r.ProjectID,
+				repoID:    r.ID,
+				localPath: lp,
+				remoteKey: normalizeGitRemoteForMatch(firstNonEmpty(r.CloneURL, r.WebURL)),
+			})
 		}
-		for _, r := range repos {
-			lp := strings.TrimRight(strings.TrimSpace(r.LocalPath), "/")
-			if (lp != "" && lp == rp) || r.ID == rp {
-				return lp, nil
+
+		if rp == "" && remoteArg == "" {
+			if len(allowed) == 1 {
+				return allowed[0].localPath, nil
+			}
+			if len(allowed) == 0 {
+				return "", fmt.Errorf("当前账号下无权访问任何已注册代码仓库，请确认项目权限")
+			}
+			return "", fmt.Errorf("存在多个可访问仓库，请显式传入 repoPath、repoRemote 或 projectId")
+		}
+
+		for _, item := range allowed {
+			if rp != "" && (item.localPath == rp || item.repoID == rp) {
+				return item.localPath, nil
+			}
+			if remoteArg != "" && item.remoteKey != "" && (item.remoteKey == remoteArg || strings.HasSuffix(item.remoteKey, "/"+remoteArg)) {
+				return item.localPath, nil
 			}
 		}
 		if authRequired() {
-			return "", fmt.Errorf("仓库路径未在平台注册，禁止访问未授权目录")
+			return "", fmt.Errorf("无权访问目标仓库路径或仓库未在当前授权项目中注册")
 		}
-		return rp, nil
+		if rp != "" {
+			return rp, nil
+		}
+		return "", fmt.Errorf("未找到匹配 repoRemote=%q 的已注册仓库", strArg("repoRemote"))
 	}
 	rp, err := resolveMCPPath()
 	if err != nil {

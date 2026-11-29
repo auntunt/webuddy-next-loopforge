@@ -503,9 +503,11 @@ def extract_and_write_statecharts(root: Path) -> list[dict]:
                 seen_edges.append(e)
         # Ensure at least one initial edge if none inferred
         state_names = list(info["states"].keys())
+        synthesized_edges = False
         if not any(e[0] == "[*]" for e in seen_edges) and state_names:
             seen_edges.insert(0, ("[*]", state_names[0], "初始"))
         if len(seen_edges) < 2 and len(state_names) >= 2:
+            synthesized_edges = True
             for i in range(len(state_names) - 1):
                 pair = (state_names[i], state_names[i + 1], "流转")
                 if pair not in seen_edges:
@@ -519,6 +521,7 @@ def extract_and_write_statecharts(root: Path) -> list[dict]:
             "title": f"{slug} 状态机流转图",
             "domain": slug,
             "status": "待确认",
+            "fact_level": "synthesized" if synthesized_edges else "inferred_candidate",
             "mermaid": "\n".join(mermaid_lines) + "\n",
             "states": info["states"],
             "rules": info["rules"][:12],

@@ -558,6 +558,23 @@ func (h *codeReviewHandlers) evaluateDeliveryGate(c *gin.Context, detail coderev
 		}
 	}
 
+	// Manual entries (imported_untrusted), incomplete/uncovered AI reviews, or unknown verdicts
+	// can NEVER auto-pass even if verdict was set to "pass"; they strictly require qualifying peer human signoff.
+	if strings.EqualFold(strings.TrimSpace(r.Source), "manual") && !hasQualifyingSignoff {
+		c.JSON(http.StatusConflict, gin.H{
+			"error":   "手动录入的审查记录不可自动放行，必须由团队内非作者成员完成人工复核签收后方可交付。",
+			"blocked": true,
+		})
+		return false
+	}
+	if !strings.EqualFold(strings.TrimSpace(r.Source), "manual") && (!r.Complete || len(r.Uncovered) > 0 || r.Verdict == "unknown") && !hasQualifyingSignoff {
+		c.JSON(http.StatusConflict, gin.H{
+			"error":   "当前 AI 审查尚未完整覆盖全部变更或结论为待核实（unknown），已拦截交付。请重新运行完整审查或由同伴人工复核签收。",
+			"blocked": true,
+		})
+		return false
+	}
+
 	if r.Verdict != "pass" && !hasQualifyingSignoff {
 		msg := "作者不能自行签收放行自己提交的代码审查，请由团队内其他成员完成人工复核签收。"
 		if !hasAnySignoff {

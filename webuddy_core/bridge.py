@@ -604,6 +604,30 @@ def _search(repo_path: str | None, query: str, limit: int) -> dict:
     return {"query": q, "hits": hits[:limit]}
 
 
+_SENSITIVE_EXACT_NAMES = {
+    ".env", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa",
+    "credentials.json", ".credentials.json", "auth.json",
+    "secrets.yaml", "secrets.yml", "secrets.json", ".npmrc", ".pypirc",
+}
+_SENSITIVE_ALLOWED_EXAMPLES = {".env.example", ".env.sample", ".env.template", ".env.dist"}
+_SENSITIVE_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".jks", ".keystore")
+
+
+def _is_sensitive_rel_path(rel_path: str) -> bool:
+    norm = rel_path.replace("\\", "/").strip()
+    parts = [p.lower() for p in norm.split("/") if p]
+    if not parts:
+        return False
+    base = parts[-1]
+    if base in _SENSITIVE_ALLOWED_EXAMPLES:
+        return False
+    if base in _SENSITIVE_EXACT_NAMES or base.startswith(".env."):
+        return True
+    if any(base.endswith(ext) for ext in _SENSITIVE_SUFFIXES):
+        return True
+    return False
+
+
 def _read(repo_path: str | None, rel_path: str, start: int, end: int) -> dict:
     if not rel_path:
         raise ValueError("path 不能为空")
@@ -616,6 +640,8 @@ def _read(repo_path: str | None, rel_path: str, start: int, end: int) -> dict:
     else:
         if not repo_path:
             raise ValueError("读取项目文件需要提供 repoPath")
+        if _is_sensitive_rel_path(rel_path):
+            raise ValueError(f"安全策略禁止读取敏感凭据或密钥文件: {rel_path}")
         root = Path(repo_path).expanduser().resolve()
         candidate = Path(rel_path)
         if candidate.is_absolute() or ".." in candidate.parts:
@@ -646,9 +672,14 @@ def _verify_evidence(repo_path: str, ref: str) -> dict:
     root = Path(repo_path).expanduser().resolve()
     if not root.is_dir():
         raise ValueError(f"仓库目录不存在: {repo_path}")
+    file_part = str(ref or "").split(":", 1)[0].strip()
+    if _is_sensitive_rel_path(file_part):
+        raise ValueError(f"安全策略禁止核验敏感凭据或密钥文件: {file_part}")
     from tmh.kb_structure import evidence
 
     meta, snippet = evidence(root, ref)
+    if _is_sensitive_rel_path(str(meta.get("file", ""))):
+        raise ValueError(f"安全策略禁止核验敏感凭据或密钥文件: {meta.get('file')}")
     return {
         "valid": True,
         "where": meta["where"],
