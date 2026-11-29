@@ -3,6 +3,7 @@ package httpapi
 import (
 	"bytes"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -275,5 +276,261 @@ func TestWebuddyMCPv2MultiAgentContextPreflightAndIsolation(t *testing.T) {
 	srv.ServeHTTP(badPRRec, badPR)
 	if badPRRec.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 for unrelated GitHub repo in publish-pr-comment, got %d: %s", badPRRec.Code, badPRRec.Body.String())
+	}
+}
+
+func TestWebuddyMCPv2Full9ToolTeamCollaboration(t *testing.T) {
+	t.Setenv("AGENTFLOW_AUTH_REQUIRED", "1")
+	t.Setenv("AGENTFLOW_SESSION_SECRET", "mcp-v2-collab-secret")
+	t.Setenv("WEBUDDY_SIGNUP_ENABLED", "1")
+	t.Setenv("AGENTFLOW_MCP_V2_STORE", filepath.Join(t.TempDir(), "mcp_v2_collab.json"))
+	t.Setenv("AGENTFLOW_AUTOTEST_DIR", filepath.Join(t.TempDir(), "autotest_collab"))
+
+	origTenant := defaultTenantStore
+	defaultTenantStore = &tenantStore{path: filepath.Join(t.TempDir(), "tenants_collab.json")}
+	t.Cleanup(func() { defaultTenantStore = origTenant })
+
+	origMCP := defaultMCPv2Store
+	defaultMCPv2Store = &sharedContextStore{entries: map[string]sharedContextEntry{}, tokenPolicies: map[string]tokenScopePolicy{}}
+	t.Cleanup(func() { defaultMCPv2Store = origMCP })
+
+	origAT := defaultAutoTestStore
+	defaultAutoTestStore = &autoTestStore{}
+	t.Cleanup(func() { defaultAutoTestStore = origAT })
+
+	store, err := repo.OpenTest()
+	if err != nil {
+		t.Fatalf("OpenTest: %v", err)
+	}
+	defer store.Close()
+
+	srv := New(store, engine.New(store, runtime.NewManager(filepath.Join(t.TempDir(), "ws"))), tracker.NewService(), "", "")
+
+	// Mock target web app on allowed local preview port (18xxx) for real AutoTest verify_run execution
+	ln, lerr := net.Listen("tcp", "127.0.0.1:18987")
+	if lerr != nil {
+		ln, lerr = net.Listen("tcp", "127.0.0.1:18988")
+	}
+	if lerr != nil {
+		t.Fatalf("listen preview port: %v", lerr)
+	}
+	targetApp := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(`<html><body><h1>月度核算台</h1><button id="export-btn">导出汇总</button></body></html>`))
+	}))
+	targetApp.Listener = ln
+	targetApp.Start()
+	defer targetApp.Close()
+
+	// Register team member Alice and set up project + TMH repo + review + AutoTest case
+	regReq := httptest.NewRequest(http.MethodPost, "http://example.com/api/auth/register", strings.NewReader(`{"login":"alice","password":"Password123!","name":"Alice"}`))
+	regReq.Header.Set("Content-Type", "application/json")
+	regReq.Header.Set("Origin", "http://example.com")
+	regRec := httptest.NewRecorder()
+	srv.ServeHTTP(regRec, regReq)
+	var ckA *http.Cookie
+	for _, c := range regRec.Result().Cookies() {
+		if c.Name == authCookieName {
+			ckA = c
+		}
+	}
+	if ckA == nil {
+		t.Fatalf("failed to register alice: %d %s", regRec.Code, regRec.Body.String())
+	}
+
+	repoDir := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(repoDir, ".tmh", "knowledge"), 0o755)
+	_ = os.WriteFile(filepath.Join(repoDir, ".tmh", "knowledge", "claims.md"), []byte("# 报销审批域\n- 发票号唯一性校验位于 server/claims.js:53\n"), 0o644)
+
+	_ = store.PutProject(domain.Project{ID: "proj-collab", Name: "we-earn", OwnerID: 1})
+	_ = store.PutRepository(domain.Repository{
+		ID:        "repo-collab",
+		ProjectID: "proj-collab",
+		Name:      "we-earn",
+		LocalPath: repoDir,
+		CloneURL:  "https://github.com/acme/we-earn.git",
+	})
+	_ = store.PutCodeReview(domain.CodeReviewRecord{
+		ID:         "rev-collab-1",
+		ProjectID:  "proj-collab",
+		Title:      "月度核算台发票唯一性校验",
+		Round:      1,
+		RepoPath:   repoDir,
+		BaseCommit: "111111111111",
+		HeadCommit: "222222222222",
+		DiffSHA256: "aaaa1111bbbb",
+		Writer:     "alice",
+		Reviewer:   "codex",
+		Verdict:    "pass",
+		Complete:   true,
+		TotalParts: 1,
+		Source:     "ai",
+		CreatedBy:  "alice",
+		CreatedAt:  time.Now().UTC(),
+	})
+
+	tid := defaultTenantStore.projectTenant("proj-collab")
+	_ = defaultAutoTestStore.putCase(AutoTestCase{
+		ID:              "case-collab-1",
+		TenantID:        tid,
+		ProjectID:       "proj-collab",
+		Title:           "月度核算台页面验收",
+		BaseURL:         targetApp.URL,
+		CurrentRevision: 1,
+		Steps: []AutoTestStep{
+			{ID: "s1", Name: "打开月度核算台", Action: "navigate", TargetURL: targetApp.URL},
+			{ID: "s2", Name: "校验标题文本", Action: "assert_text", Expected: "月度核算台"},
+		},
+		CreatedAt: time.Now().UTC(),
+		UpdatedAt: time.Now().UTC(),
+	})
+
+	// Mint scoped project token for multi-agent /mcp/v2 collaboration
+	tokReq := httptest.NewRequest(http.MethodPost, "/api/auth/tokens", strings.NewReader(`{"name":"TeamCollab-MCP","expiresInDays":7,"projectIds":["proj-collab"],"scopes":[]}`))
+	tokReq.Header.Set("Content-Type", "application/json")
+	tokReq.AddCookie(ckA)
+	tokRec := httptest.NewRecorder()
+	srv.ServeHTTP(tokRec, tokReq)
+	if tokRec.Code != http.StatusCreated {
+		t.Fatalf("create token failed: %d %s", tokRec.Code, tokRec.Body.String())
+	}
+	var tokResp struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(tokRec.Body.Bytes(), &tokResp)
+
+	callMCP := func(clientName, method string, params any) (map[string]any, string, bool) {
+		body, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+		req := httptest.NewRequest(http.MethodPost, "/mcp/v2", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+tokResp.Token)
+		req.Header.Set("X-MCP-Client", clientName)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("[%s] %s HTTP %d: %s", clientName, method, rec.Code, rec.Body.String())
+		}
+		var out map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		res, _ := out["result"].(map[string]any)
+		isErr, _ := res["isError"].(bool)
+		text := ""
+		if content, ok := res["content"].([]any); ok && len(content) > 0 {
+			if first, ok := content[0].(map[string]any); ok {
+				text, _ = first["text"].(string)
+			}
+		}
+		return out, text, isErr
+	}
+
+	// 1. Handshake & tools/list (all 9 tools)
+	listOut, _, _ := callMCP("WorkBuddy", "tools/list", map[string]any{})
+	tools := listOut["result"].(map[string]any)["tools"].([]any)
+	if len(tools) != 9 {
+		t.Fatalf("expected 9 tools, got %d", len(tools))
+	}
+
+	// 2. Agent A (WorkBuddy) saves shared requirement context
+	_, saveTxt, isErr := callMCP("WorkBuddy", "tools/call", map[string]any{
+		"name": "context_save",
+		"arguments": map[string]any{
+			"repoRemote": "https://github.com/acme/we-earn.git",
+			"key":        "WEEARN-9",
+			"content":    "需求确认：月度核算台增加发票号唯一性校验",
+			"tags":       []string{"we-earn", "collab"},
+		},
+	})
+	if isErr || !strings.Contains(saveTxt, `"revision":1`) {
+		t.Fatalf("WorkBuddy context_save failed: err=%v text=%s", isErr, saveTxt)
+	}
+
+	// 3. Agent B (Cursor) pulls context, tests optimistic lock conflict, updates to rev 2
+	_, getTxt, isErr := callMCP("Cursor", "tools/call", map[string]any{
+		"name":      "context_get",
+		"arguments": map[string]any{"repoRemote": "git@github.com:acme/we-earn.git", "key": "WEEARN-9"},
+	})
+	if isErr || !strings.Contains(getTxt, "发票号唯一性校验") {
+		t.Fatalf("Cursor context_get failed: err=%v text=%s", isErr, getTxt)
+	}
+	_, conflictTxt, conflictErr := callMCP("Cursor", "tools/call", map[string]any{
+		"name": "context_save",
+		"arguments": map[string]any{
+			"projectId":         "proj-collab",
+			"key":               "WEEARN-9",
+			"content":           "stale write",
+			"expected_revision": 99,
+		},
+	})
+	if !conflictErr || !strings.Contains(conflictTxt, "CONTEXT_CONFLICT") {
+		t.Fatalf("expected CONTEXT_CONFLICT, got err=%v text=%s", conflictErr, conflictTxt)
+	}
+	_, rev2Txt, isErr := callMCP("Cursor", "tools/call", map[string]any{
+		"name": "context_save",
+		"arguments": map[string]any{
+			"projectId":         "proj-collab",
+			"key":               "WEEARN-9",
+			"content":           "已实现 server/claims.js 唯一索引校验",
+			"expected_revision": 1,
+		},
+	})
+	if isErr || !strings.Contains(rev2Txt, `"revision":2`) {
+		t.Fatalf("Cursor rev2 update failed: err=%v text=%s", isErr, rev2Txt)
+	}
+
+	// 4. Agent C (Codex) runs review_run(preflight), review_get, verify_run(reviewId), verify_get
+	_, preTxt, isErr := callMCP("Codex", "tools/call", map[string]any{
+		"name": "review_run",
+		"arguments": map[string]any{
+			"projectId": "proj-collab",
+			"mode":      "preflight",
+			"diff":      "diff --git a/claims.js b/claims.js\n+const apiKey = \"sk-1234567890abcdefghijklmnop\"\n",
+		},
+	})
+	if isErr || !strings.Contains(preTxt, `"canUnlockDeliver":false`) {
+		t.Fatalf("Codex review_run(preflight) failed: err=%v text=%s", isErr, preTxt)
+	}
+	_, revGetTxt, isErr := callMCP("Codex", "tools/call", map[string]any{
+		"name":      "review_get",
+		"arguments": map[string]any{"reviewId": "rev-collab-1"},
+	})
+	if isErr || !strings.Contains(revGetTxt, `"verdict":"pass"`) {
+		t.Fatalf("Codex review_get failed: err=%v text=%s", isErr, revGetTxt)
+	}
+	_, verRunTxt, isErr := callMCP("Codex", "tools/call", map[string]any{
+		"name":      "verify_run",
+		"arguments": map[string]any{"projectId": "proj-collab", "reviewId": "rev-collab-1"},
+	})
+	if isErr || !strings.Contains(verRunTxt, `"reviewId":"rev-collab-1"`) {
+		t.Fatalf("Codex verify_run failed: err=%v text=%s", isErr, verRunTxt)
+	}
+	var verRunPayload struct {
+		RunID string `json:"runId"`
+	}
+	_ = json.Unmarshal([]byte(verRunTxt), &verRunPayload)
+	_, verGetTxt, isErr := callMCP("Codex", "tools/call", map[string]any{
+		"name":      "verify_get",
+		"arguments": map[string]any{"runId": verRunPayload.RunID},
+	})
+	if isErr || !strings.Contains(verGetTxt, verRunPayload.RunID) {
+		t.Fatalf("Codex verify_get failed: err=%v text=%s", isErr, verGetTxt)
+	}
+
+	// 5. Verify 3-in-1 Evidence Card automatically reflects review_linked AutoTest!
+	evReq := httptest.NewRequest(http.MethodGet, "/api/codereview/reviews/rev-collab-1/evidence-card", nil)
+	evReq.AddCookie(ckA)
+	evRec := httptest.NewRecorder()
+	srv.ServeHTTP(evRec, evReq)
+	if evRec.Code != http.StatusOK || !strings.Contains(evRec.Body.String(), `"bindingKind":"review_linked"`) || !strings.Contains(evRec.Body.String(), verRunPayload.RunID) {
+		t.Fatalf("expected evidence card to show review_linked run %s, got %d: %s", verRunPayload.RunID, evRec.Code, evRec.Body.String())
+	}
+
+	// 6. Verify multi-agent audit log recorded WorkBuddy, Cursor, and Codex
+	audReq := httptest.NewRequest(http.MethodGet, "/api/mcp/v2/audits?limit=20", nil)
+	audReq.AddCookie(ckA)
+	audRec := httptest.NewRecorder()
+	srv.ServeHTTP(audRec, audReq)
+	audBody := audRec.Body.String()
+	if audRec.Code != http.StatusOK || !strings.Contains(audBody, "WorkBuddy") || !strings.Contains(audBody, "Cursor") || !strings.Contains(audBody, "Codex") {
+		t.Fatalf("expected audit log to record WorkBuddy, Cursor, Codex, got %d: %s", audRec.Code, audBody)
 	}
 }
