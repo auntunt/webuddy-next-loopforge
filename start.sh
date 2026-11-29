@@ -61,6 +61,26 @@ PY
   stop) compose stop ;;
   down) compose down --remove-orphans ;;
   restart) compose restart platform ;;
+  export-offline)
+    out="${1:-webuddy-offline-bundle.tar.gz}"
+    img="${WEBUDDY_IMAGE:-ghcr.io/auntunt/webuddy-next-loopforge:2.0.0}"
+    select_docker_access || docker_access_fail 'Docker is not running, or this user cannot access it.'
+    echo "Exporting offline bundle (${img} + mysql:8.4) -> ${out} ..."
+    docker_access pull "${img}" && docker_access pull mysql:8.4
+    docker_access save "${img}" mysql:8.4 | gzip > "${out}"
+    echo "Done: $(ls -lh "${out}" | awk '{print $5, $9}')"
+    ;;
+  load-offline)
+    in="${1:-webuddy-offline-bundle.tar.gz}"
+    [[ -f "${in}" ]] || { echo "Offline bundle not found: ${in}" >&2; exit 1; }
+    select_docker_access || docker_access_fail 'Docker is not running, or this user cannot access it.'
+    echo "Loading offline images from ${in} ..."
+    gzip -dc "${in}" | docker_access load
+    echo "Offline images loaded. Run ./start.sh to start."
+    ;;
+  verify)
+    bash scripts/verify-private-deploy.sh "${1:-http://127.0.0.1:${AGENTFLOW_HTTP_PORT:-8090}}"
+    ;;
   build)
     echo 'The default start uses the published GHCR image (no local build).' >&2
     echo 'For a source build: ./start.sh dev' >&2
