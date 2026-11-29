@@ -760,11 +760,11 @@ func (h *webuddyMCPv2Handlers) dispatchTool(
 		}, tgt.ProjectID, firstNonEmpty(strArg("query"), strArg("target")), nil
 
 	case "review_run":
-		tgt, err := h.resolveAuthorizedTarget(httpReq, args, true)
+		mode := strings.ToLower(firstNonEmpty(strArg("mode"), "preflight"))
+		tgt, err := h.resolveAuthorizedTarget(httpReq, args, mode != "preflight")
 		if err != nil {
 			return nil, "", "", err
 		}
-		mode := strings.ToLower(firstNonEmpty(strArg("mode"), "preflight"))
 		if mode == "preflight" {
 			diffText := strArg("diff")
 			if diffText == "" {

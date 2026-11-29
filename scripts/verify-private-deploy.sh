@@ -134,7 +134,7 @@ if project_id:
     ctx_args["projectId"] = project_id
 _, _, save_txt, is_err = call_mcp("WorkBuddy", "tools/call", {"name": "context_save", "arguments": ctx_args})
 record("8. Agent A (WorkBuddy) context_save", (not is_err) and '"revision":' in save_txt, save_txt[:100])
-rev = json.loads(save_txt).get("revision", 1)
+rev = json.loads(save_txt).get("context", {}).get("revision", 1)
 
 get_args = {"key": "DEPLOY-SMOKE-CTX"}
 if project_id:
