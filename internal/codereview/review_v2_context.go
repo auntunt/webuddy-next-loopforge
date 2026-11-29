@@ -302,6 +302,7 @@ func AnalyzeBaseHeadGuardDelta(diffText string) []string {
 		}
 		hunkStats = nil
 		hunkRemovedWriter, hunkAddedReader = false, false
+		writerBaseLine = 0
 	}
 
 	for _, ln := range strings.Split(diffText, "\n") {

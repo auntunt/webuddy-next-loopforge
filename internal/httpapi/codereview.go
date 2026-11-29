@@ -516,7 +516,9 @@ func (h *codeReviewHandlers) deliveryGateDecision(ctx context.Context, detail co
 			continue
 		}
 		hasQualifyingSignoff = true
-		if len(r.Blocking) > 0 {
+		if len(r.Blocking) == 0 {
+			allBlockingClearedByQualifying = true
+		} else {
 			cleared, errMsg := isBlockingCleared(fb)
 			if cleared {
 				allBlockingClearedByQualifying = true

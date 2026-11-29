@@ -783,26 +783,27 @@ func (s *Service) RunAutomatedReviewWithProgress(ctx context.Context, input RunA
 			Model:    strings.TrimSpace(input.Model),
 		})
 		if serr != nil {
-			uncovered = append(uncovered, fmt.Sprintf("跨批归并复核失败: %s", strings.TrimSpace(serr.Error())))
-			complete = false
+			advisory = append(advisory, fmt.Sprintf("[跨批归并提示] 辅助跨批复核未完成（%s），主批次审查结果不受影响", strings.TrimSpace(serr.Error())))
 		} else if synthDiag.Verdict != "pass" && synthDiag.Verdict != "fail" {
-			uncovered = append(uncovered, "跨批归并复核返回未知结论 (unknown)")
-			complete = false
+			advisory = append(advisory, "[跨批归并提示] 辅助跨批复核返回待定结论 (unknown)，主批次审查结果不受影响")
 		} else {
-			if synthDiag.Verdict == "fail" {
-				hasFail = true
-			}
 			seenB := map[string]bool{}
 			for _, bItem := range blocking {
 				seenB[normalizeFindingKey(bItem)] = true
 			}
+			addedBlocking := 0
 			for _, sb := range synthDiag.Blocking {
 				sb = strings.TrimSpace(sb)
 				if sb != "" && !seenB[normalizeFindingKey(sb)] {
 					seenB[normalizeFindingKey(sb)] = true
 					blocking = append(blocking, "[跨批归并] "+sb)
-					hasFail = true
+					addedBlocking++
 				}
+			}
+			if addedBlocking > 0 {
+				hasFail = true
+			} else if synthDiag.Verdict == "fail" {
+				advisory = append(advisory, "[跨批归并提示] 跨批复核标记为 fail 但未给出具体阻断条目，已降级为建议项供人工参考")
 			}
 			seenA := map[string]bool{}
 			for _, aItem := range advisory {

@@ -1037,6 +1037,10 @@
       if (typeof window.switchView === 'function') window.switchView('knowledgebase');
     });
     root.querySelector('#wbCrJumpAutoTest')?.addEventListener('click', () => {
+      const curRev = crState.detail && crState.detail.review;
+      if (curRev && curRev.id) {
+        window.__wbPendingReviewId = curRev.id;
+      }
       if (typeof window.switchView === 'function') window.switchView('autotest');
     });
 
@@ -1075,7 +1079,7 @@
           '<div style="display:flex;gap:10px;flex-wrap:wrap;font-size:12.5px">' +
             '<span class="wb-badge ' + (card.review && card.review.verdict === 'pass' ? 'pass' : 'fail') + '">1. 审查: ' + esc((card.review && card.review.verdict) || 'unknown') + ' (第' + ((card.review && card.review.round) || 1) + '轮)</span>' +
             '<span class="wb-badge ' + signCls + '">2. 同行签收: ' + ((card.signoff && card.signoff.hasQualifyingPeerSignoff) ? '已签收' : '待签收') + '</span>' +
-            '<span class="wb-badge ' + atCls + '">3. 真机回归: ' + (at.runId ? esc(at.status + ' · ' + at.durationMs + 'ms · ' + (at.bindingKind === 'snapshot_bound' ? '快照绑定' : '项目最近')) : '未关联') + '</span>' +
+            '<span class="wb-badge ' + atCls + '">3. 回归验证: ' + (at.runId && at.bindingKind === 'review_linked' ? esc(at.status + ' · ' + (at.engine === 'headless-chrome-cdp' ? '真机 Chrome' : 'HTTP 轻量') + ' · ' + at.durationMs + 'ms · 已关联本审查') : '未关联') + '</span>' +
           '</div>' +
           shotsHTML;
         evBox.querySelector('#wbCrCopyEvidenceMd')?.addEventListener('click', () => {
@@ -1083,7 +1087,7 @@
         });
         evBox.querySelector('#wbCrPublishPRComment')?.addEventListener('click', async () => {
           const defaultUrl = card.prUrl || '';
-          const prUrl = window.prompt('请输入要回写的 GitHub PR 地址（如 https://github.com/owner/repo/pull/12）：', defaultUrl);
+          const prUrl = defaultUrl || window.prompt('请输入要回写的 GitHub PR 地址（如 https://github.com/owner/repo/pull/12）：', '');
           if (!prUrl || !prUrl.trim()) return;
           try {
             const resp = await reqJSON('/api/codereview/reviews/' + encodeURIComponent(evReviewId) + '/publish-pr-comment', {
@@ -1095,8 +1099,10 @@
             notify('回写 PR 评论失败：' + err.message);
           }
         });
-      }).catch(() => {
-        if (evBox.isConnected) evBox.style.display = 'none';
+      }).catch(err => {
+        if (evBox.isConnected) {
+          evBox.innerHTML = '<div style="font-size:12.5px;color:#dc2626">加载三合一交付证据卡失败：' + esc(err && err.message || '网络异常') + '</div>';
+        }
       });
     }
     function extractFileUnifiedDiff(fullDiff, targetFile) {
@@ -1147,7 +1153,9 @@
       const baseName = norm.split('/').pop();
       const escReg = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       const fullPathRE = new RegExp('(?:^|[\\s/`(\'"])' + escReg(norm) + '(?::(\\d+))?(?=$|[\\s/`)\'"：:])');
-      const baseOnlyRE = (!norm.includes('/') && baseName && baseName.length > 3)
+      const allDiffFiles = [...root.querySelectorAll('.wb-cr-file-row')].map(el => el.dataset.file || '');
+      const sameBaseCount = allDiffFiles.filter(f => f.split('/').pop() === baseName).length;
+      const baseOnlyRE = ((sameBaseCount <= 1 || !norm.includes('/')) && baseName && baseName.length > 3)
         ? new RegExp('(?:^|[\\s/`(\'"])' + escReg(baseName) + '(?::(\\d+))?(?=$|[\\s/`)\'"：:])')
         : null;
       const matched = [];

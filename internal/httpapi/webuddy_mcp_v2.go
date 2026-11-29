@@ -90,6 +90,9 @@ func (s *sharedContextStore) resolvePath() string {
 	if s.path != "" {
 		return s.path
 	}
+	if dataDir := strings.TrimSpace(os.Getenv("WEBUDDY_DATA_DIR")); dataDir != "" {
+		return filepath.Join(dataDir, "mcp_v2.json")
+	}
 	home, _ := os.UserHomeDir()
 	if home == "" {
 		return "/tmp/.webuddy-mcp-v2.json"
@@ -1051,8 +1054,7 @@ func webuddyMCPv2ToolSpecs() []map[string]any {
 					"projectId":  map[string]any{"type": "string"},
 					"repoRemote": map[string]any{"type": "string"},
 					"caseId":     map[string]any{"type": "string", "description": "可选用例 ID 或关键词，留空跑项目首个固化用例"},
-					"reviewId":   map[string]any{"type": "string", "description": "可选绑定本次回归结果到指定审查记录，生成三合一交付证据卡"},
-					"commitSha":  map[string]any{"type": "string", "description": "可选绑定本次回归对应的 Git Commit SHA"},
+					"reviewId":   map[string]any{"type": "string", "description": "可选绑定本次回归结果到指定审查记录（Commit SHA 由服务端从审查记录自动读取），生成三合一交付证据卡"},
 				},
 			},
 		},

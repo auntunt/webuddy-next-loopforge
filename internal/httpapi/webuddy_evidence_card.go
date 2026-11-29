@@ -278,7 +278,7 @@ func renderEvidenceCardMarkdown(card DeliveryEvidenceCard, baseURL string) strin
 		b.WriteString("\n")
 	}
 	if baseURL != "" {
-		fmt.Fprintf(&b, "\n> 🔗 [在 Webuddy 中打开完整审查与红绿 Diff](%s/#/codereview)\n", strings.TrimRight(baseURL, "/"))
+		fmt.Fprintf(&b, "\n> 🔗 [在 Webuddy 中打开完整代码审查](%s/#/codereview?reviewId=%s)\n", strings.TrimRight(baseURL, "/"), card.ReviewID)
 	}
 	return b.String()
 }

@@ -32,21 +32,22 @@ test('token management renders client specs, revealed prompts, and credential hi
   assert.match(body.textContent, /我的访问密钥/);
   assert.doesNotMatch(body.textContent, /Token/);
   assert.match(body.textContent, /Claude Code/);
-  assert.match(body.textContent, /连接 LoopForge 平台 MCP/);
-  assert.match(body.querySelector('[data-copy-revealed-prompt]').textContent, /复制 MCP 接入提示词/);
+  assert.match(body.textContent, /Webuddy \/mcp\/v2/);
+  assert.match(body.querySelector('[data-copy-revealed-prompt]').textContent, /复制 AI 接入提示词/);
   assert.equal(body.querySelector('[data-revealed-client="claude"]').checked, true);
-  assert.match(body.querySelector('#token-paste-hint').textContent, /粘贴到你自己的 Claude Code 对话中并发送/);
+  assert.match(body.querySelector('#token-paste-hint').textContent, /claude mcp/);
   assert.equal(body.querySelector('[data-access-tab]'), null, '访问密钥 has no MCP/能力/API tabs');
   const spec = app.evaluate(`accessMcpClientSpec('codex','http://example.test','abc')`);
-  assert.match(spec.code, /mcp_servers\.agentflow/);
+  assert.match(spec.code, /mcp_servers\.webuddy/);
+  assert.match(spec.code, /\/mcp\/v2/);
   assert.match(spec.code, /Bearer abc/);
-  assert.match(app.evaluate(`accessMcpAgentPrompt(accessMcpClientSpec('cursor','http://x','abc'),'http://x','abc')`), /禁止使用 fetch/);
+  assert.match(app.evaluate(`accessMcpAgentPrompt(accessMcpClientSpec('cursor','http://x','abc'),'http://x','abc')`), /tools\/list/);
   assert.equal(app.evaluate(`credentialHint('工蜂 Authentication failed，需由责任人处理').field`), 'gitToken');
   assert.match(app.evaluate(`credentialActionHTML('CodeBuddy API Key 被拒绝')`), /codeBuddyApiKey/);
 
   body.querySelector('[data-revealed-client="codex"]').click();
   assert.equal(app.evaluate(`state.accessClient`), 'codex');
-  assert.match(body.querySelector('#token-paste-hint').textContent, /粘贴到你自己的 Codex 对话中并发送/);
+  assert.match(body.querySelector('#token-paste-hint').textContent, /codex mcp list/);
 
   const credential = app.evaluate(`({
     pat:credentialSecretError(credentialKind('codexApiKey'),'any-key'),
@@ -232,9 +233,8 @@ test('each MCP setup button copies the selected client, HTTPS endpoint and new k
     assert.equal(choice.checked, true);
     app.document.querySelector('[data-copy-revealed-prompt]').click();
     assert.ok(copied.includes(choice.closest('label').textContent.trim()), 'the prompt identifies the selected client');
-    assert.match(copied, /API_TOKEN = af_live_secret/);
-    assert.match(copied, /ENDPOINT = https:\/\/studio\.example\/mcp/);
-    assert.match(copied, /https:\/\/studio\.example\/mcp-setup\.txt/);
+    assert.match(copied, /af_live_secret/);
+    assert.match(copied, /ENDPOINT = https:\/\/studio\.example\/mcp\/v2/);
     assert.match(copied, /tools\/list/);
     assert.doesNotMatch(copied + app.evaluate(`accessMcpClientSpec('${choice.value}',getPublicBaseURL(),'t').code`), /http:\/\/studio\.example/);
   }
@@ -243,19 +243,15 @@ test('each MCP setup button copies the selected client, HTTPS endpoint and new k
   assert.equal(copied, 'af_live_secret');
 });
 
-test('Cursor and CodeBuddy setup snippets use URL-based remote server configs', async (t) => {
+test('Cursor, WorkBuddy, and CodeBuddy setup snippets use /mcp/v2 URL-based remote server configs', async (t) => {
   const app = await loadApp();
   t.after(app.close);
-  const guide = await readFile(new URL('../../web/mcp-setup.txt', import.meta.url), 'utf8');
-  const expected = { mcpServers: { agentflow: {
-    url: 'https://studio.example/mcp', headers: { Authorization: 'Bearer <API_TOKEN>' },
+  const expected = { mcpServers: { webuddy: {
+    url: 'https://studio.example/mcp/v2', headers: { Authorization: 'Bearer <API_TOKEN>' },
   } } };
-  for (const client of ['cursor', 'codebuddy']) {
+  for (const client of ['cursor', 'workbuddy', 'codebuddy']) {
     const spec = app.evaluate(`accessMcpClientSpec('${client}','https://studio.example','<API_TOKEN>')`);
     assert.deepEqual(JSON.parse(spec.code), expected);
-    const section = guide.split(`### ${spec.label}\n`)[1].split('\n### ')[0];
-    const json = section.match(/```json\n([\s\S]*?)\n```/)[1];
-    assert.deepEqual(JSON.parse(json.replace('<ENDPOINT>', expected.mcpServers.agentflow.url)), expected);
   }
 });
 

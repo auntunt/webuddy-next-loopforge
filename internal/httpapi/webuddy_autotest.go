@@ -1737,6 +1737,21 @@ func countStepsWithPortrait(steps []AutoTestStep) int {
 	return n
 }
 
+func (h *webuddyAutoTestHandlers) bindReviewIfMatched(run AutoTestRun, projectID, reviewID string) AutoTestRun {
+	rid := strings.TrimSpace(reviewID)
+	if rid == "" || h.repo == nil {
+		return run
+	}
+	rev, ok := h.repo.CodeReview(rid)
+	if !ok || (projectID != "" && rev.ProjectID != projectID) {
+		return run
+	}
+	if updated, found, err := defaultAutoTestStore.bindRunEvidence(run.ID, rid, strings.TrimSpace(rev.HeadCommit)); err == nil && found {
+		return updated
+	}
+	return run
+}
+
 // POST /api/webuddy/autotest/cases/:id/run
 // Zero-Token Fast Deterministic Regression (+ Automatic 5-Step Self-Healing on Failure!)
 func (h *webuddyAutoTestHandlers) runCaseHandler(c *gin.Context) {
@@ -1749,11 +1764,16 @@ func (h *webuddyAutoTestHandlers) runCaseHandler(c *gin.Context) {
 	if !permOK {
 		return
 	}
+	var body struct {
+		ReviewID string `json:"reviewId"`
+	}
+	_ = c.ShouldBindJSON(&body)
 	run, updatedCase, err := h.executeCase(c.Request.Context(), tc, "replay_zero_token", actor, false, true)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
+	run = h.bindReviewIfMatched(run, tc.ProjectID, body.ReviewID)
 	c.JSON(http.StatusOK, gin.H{"ok": true, "run": run, "case": updatedCase})
 }
 
@@ -1761,6 +1781,7 @@ func (h *webuddyAutoTestHandlers) runCaseHandler(c *gin.Context) {
 func (h *webuddyAutoTestHandlers) runSuiteHandler(c *gin.Context) {
 	var body struct {
 		ProjectID string `json:"projectId"`
+		ReviewID  string `json:"reviewId"`
 	}
 	_ = c.ShouldBindJSON(&body)
 	tid, pid, actor, ok := h.resolveTenantAndProject(c, body.ProjectID, true)
@@ -1775,6 +1796,7 @@ func (h *webuddyAutoTestHandlers) runSuiteHandler(c *gin.Context) {
 		if err != nil {
 			continue
 		}
+		r = h.bindReviewIfMatched(r, pid, body.ReviewID)
 		runs = append(runs, r)
 		switch r.Status {
 		case "passed":

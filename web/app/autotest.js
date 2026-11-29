@@ -161,15 +161,17 @@
     atState.toastMsg = '';
     render();
     try {
+      const pendingReviewId = String(window.__wbPendingReviewId || '').trim();
       const res = await reqJSON('/api/webuddy/autotest/cases/' + encodeURIComponent(caseId) + '/run', {
         method: 'POST',
-        body: '{}',
+        body: JSON.stringify(pendingReviewId ? { reviewId: pendingReviewId } : {}),
       });
       const r = res.run || {};
+      const linkNote = r.reviewId ? `（已自动关联至代码审查 ${r.reviewId} 的三合一证据卡）` : '';
       if (r.status === 'healed' && r.healDiff) {
-        atState.toastMsg = `🩹 五步诊断自愈成功！定位器 ${r.healDiff.oldSelector} → ${r.healDiff.newSelector}（置信度 ${r.healDiff.confidence} >= 0.80），已自动生成快照 Rev ${r.healDiff.toRevision}。`;
+        atState.toastMsg = `🩹 五步诊断自愈成功！定位器 ${r.healDiff.oldSelector} → ${r.healDiff.newSelector}（置信度 ${r.healDiff.confidence} >= 0.80），已自动生成快照 Rev ${r.healDiff.toRevision}。${linkNote}`;
       } else if (r.status === 'passed') {
-        atState.toastMsg = `✅ 0-Token 真机回归通过（耗时 ${r.durationMs} ms，消耗 ${r.tokensUsed} Token）。`;
+        atState.toastMsg = `✅ 0-Token 真机回归通过（耗时 ${r.durationMs} ms，消耗 ${r.tokensUsed} Token）。${linkNote}`;
       } else {
         atState.errorMsg = r.escalationReason || '测试未通过，请查看五步诊断结果或一键转缺陷单。';
       }
@@ -191,11 +193,13 @@
     atState.toastMsg = '';
     render();
     try {
+      const pendingReviewId = String(window.__wbPendingReviewId || '').trim();
       const res = await reqJSON('/api/webuddy/autotest/suites/run', {
         method: 'POST',
-        body: JSON.stringify({ projectId: currentProjectId() }),
+        body: JSON.stringify({ projectId: currentProjectId(), reviewId: pendingReviewId || undefined }),
       });
-      atState.toastMsg = `⚡ 全量回归完成：共执行 ${res.total} 条，通过 ${res.passed} 条，AI 自愈 ${res.healed} 条，待裁定异常 ${res.failed} 条。`;
+      const linkNote = pendingReviewId ? `（已自动关联至代码审查 ${pendingReviewId}）` : '';
+      atState.toastMsg = `⚡ 全量回归完成：共执行 ${res.total} 条，通过 ${res.passed} 条，AI 自愈 ${res.healed} 条，待裁定异常 ${res.failed} 条。${linkNote}`;
       await refreshOverview();
     } catch (e) {
       atState.errorMsg = e.message;
