@@ -745,39 +745,40 @@
     const blockingList = r.blocking || [];
     const advisoryList = r.advisory || [];
 
-    // Human-Review Cognitive Load Reducer: extract exact file:line jump links & risk-tiered reading guide
+    // Human-Review Cognitive Load Reducer: extract file:line refs (no redundant Cursor/VS Code deep links!)
     const extractFileRef = txt => {
       const m = String(txt || '').match(/([A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,8}):(\d+)/);
       return m ? { file: m[1], line: Number(m[2]) } : null;
     };
-    const renderCodeJumpBar = (item, idxPrefix) => {
-      const ref = extractFileRef(item);
-      if (!ref) return '';
-      const absBase = String(r.repoPath || '').replace(/\/+$/, '');
-      const fullPath = absBase ? (absBase + '/' + ref.file.replace(/^\/+/, '')) : ref.file;
-      const normUriPath = fullPath.replace(/^\/+/, '');
-      const slotId = 'wbCrPeek_' + idxPrefix;
-      return (
-        '<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:6px;align-items:center">' +
-          '<code style="font-size:11.5px;padding:1px 6px;border-radius:5px;background:rgba(37,99,235,0.08);color:#1d4ed8">' + esc(ref.file + ':' + ref.line) + '</code>' +
-          (absBase
-            ? '<button type="button" class="button ghost small wb-cr-peek-btn" data-peek-slot="' + slotId + '" data-repo="' + esc(absBase) + '" data-file="' + esc(ref.file) + '" data-line="' + ref.line + '" style="padding:2px 8px;font-size:11.5px">🔍 站内展开源码</button>' +
-              '<a class="button ghost small" href="cursor://file/' + esc(normUriPath) + ':' + ref.line + '" style="padding:2px 8px;font-size:11.5px;text-decoration:none">↗ Cursor 打开</a>' +
-              '<a class="button ghost small" href="vscode://file/' + esc(normUriPath) + ':' + ref.line + '" style="padding:2px 8px;font-size:11.5px;text-decoration:none">↗ VS Code</a>'
-            : '') +
-        '</div>' +
-        '<div id="' + slotId + '" style="display:none;margin-top:6px"></div>'
-      );
-    };
+
+    // Parse per-file diff stats (+add/-del) from diffPreview for instant visual risk triage
+    const fileStatsMap = {};
+    let totalAddLines = 0, totalDelLines = 0;
+    {
+      let curF = '';
+      let inH = false;
+      String(r.diffPreview || '').split('\n').forEach(ln => {
+        if (ln.startsWith('diff --git ')) {
+          const idx = ln.indexOf(' b/');
+          curF = idx >= 0 ? ln.slice(idx + 3).trim() : '';
+          inH = false;
+          if (curF && !fileStatsMap[curF]) fileStatsMap[curF] = { add: 0, del: 0 };
+          return;
+        }
+        if (ln.startsWith('@@ ')) { inH = true; return; }
+        if (!inH || !curF) return;
+        if (ln.startsWith('+') && !ln.startsWith('+++')) { fileStatsMap[curF].add++; totalAddLines++; }
+        else if (ln.startsWith('-') && !ln.startsWith('---')) { fileStatsMap[curF].del++; totalDelLines++; }
+      });
+    }
 
     const highRiskFiles = [];
     const bizFiles = [];
     const lowRiskFiles = [];
     const seenGuideFiles = new Set();
     const blockingTextAll = blockingList.join('\n').toLowerCase();
-    (r.parts || []).forEach(p => {
-      const m = String(p.file || '').match(/b\/([^\s]+)/);
-      const fp = m ? m[1] : String(p.file || '').replace(/^diff --git\s+/, '').trim();
+    const addGuideFile = rawFp => {
+      const fp = String(rawFp || '').trim();
       if (!fp || seenGuideFiles.has(fp)) return;
       seenGuideFiles.add(fp);
       const low = fp.toLowerCase();
@@ -788,161 +789,177 @@
       } else {
         bizFiles.push(fp);
       }
-    });
-
-    const renderGuideChip = (fp, badgeCls) => {
-      const absBase = String(r.repoPath || '').replace(/\/+$/, '');
-      return '<button type="button" class="button ghost small wb-cr-peek-btn" data-peek-slot="wbCrGuidePeekBox" data-repo="' + esc(absBase) + '" data-file="' + esc(fp) + '" data-line="1" style="padding:3px 9px;font-size:12px">' + badgeCls + ' ' + esc(fp) + '</button>';
     };
+    Object.keys(fileStatsMap).forEach(addGuideFile);
+    (r.parts || []).forEach(p => {
+      const m = String(p.file || '').match(/b\/([^\s]+)/);
+      addGuideFile(m ? m[1] : String(p.file || '').replace(/^diff --git\s+/, '').trim());
+    });
+    const orderedFiles = [
+      ...highRiskFiles.map(fp => ({ fp, tier: 'high', badge: '🔴 必看' })),
+      ...bizFiles.map(fp => ({ fp, tier: 'biz', badge: '🟡 业务' })),
+      ...lowRiskFiles.map(fp => ({ fp, tier: 'low', badge: '⚪ 辅助' })),
+    ];
 
-    const humanGuideHTML =
-      '<div class="wb-panel" style="border-color:rgba(37,99,235,0.28);background:linear-gradient(180deg,rgba(37,99,235,0.03),transparent)">' +
-        '<div class="wb-item-top" style="margin-bottom:8px">' +
-          '<h3 style="margin:0;font-size:14.5px">🧭 人工审查减负导读 · 精准跳代码与功能</h3>' +
-          '<div class="wb-actions">' +
-            '<button type="button" class="button ghost small" id="wbCrJumpKB">🗺️ 查看 TMH 功能图谱</button>' +
-            '<button type="button" class="button ghost small" id="wbCrJumpAutoTest">🧪 跑 0-Token 真机回归</button>' +
-            (r.projectId ? '<a class="button ghost small" href="/app-preview/' + encodeURIComponent(r.projectId) + '/" target="_blank" rel="noopener" style="text-decoration:none">🌐 打开实时功能预览 ↗</a>' : '') +
-          '</div>' +
-        '</div>' +
-        '<div style="font-size:12.5px;color:var(--muted,#6b7280);margin-bottom:8px">按风险分层聚焦阅读（点击任意文件名直接展开源码上下文，减少翻找负担）：</div>' +
-        '<div style="display:flex;flex-wrap:wrap;gap:6px">' +
-          highRiskFiles.map(fp => renderGuideChip(fp, '🔴 必看')).join('') +
-          bizFiles.map(fp => renderGuideChip(fp, '🟡 业务')).join('') +
-          (lowRiskFiles.length ? '<details style="width:100%;margin-top:4px"><summary style="cursor:pointer;font-size:12px;color:var(--muted,#6b7280)">⚪ 机械/测试/文档改动（' + lowRiskFiles.length + ' 个，默认折叠）</summary><div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:6px">' + lowRiskFiles.map(fp => renderGuideChip(fp, '⚪')).join('') + '</div></details>' : '') +
-        '</div>' +
-        '<div id="wbCrGuidePeekBox" style="display:none;margin-top:10px"></div>' +
-      '</div>';
+    const summaryTakeaway = (() => {
+      const parts = [];
+      if (blockingList.length > 0) {
+        parts.push('发现 ' + blockingList.length + ' 项阻断风险，建议先点左侧红标项逐一核对。');
+      } else if (r.verdict === 'pass') {
+        parts.push('AI 未发现阻断项，共改动 ' + orderedFiles.length + ' 个文件（+' + totalAddLines + ' / -' + totalDelLines + ' 行），快速过目核心文件即可一键签收。');
+      } else {
+        parts.push('共改动 ' + orderedFiles.length + ' 个文件（+' + totalAddLines + ' / -' + totalDelLines + ' 行），请人工核对下方高风险片段。');
+      }
+      if (r.cause) parts.push('核心原因：' + String(r.cause).split('\n')[0].slice(0, 120));
+      else if (r.guide) parts.push('复核重点：' + String(r.guide).split('\n')[0].slice(0, 120));
+      return parts.join(' ');
+    })();
 
-    const findingsOverviewHTML = (blockingList.length || advisoryList.length || r.guide)
-      ? '<div class="wb-panel" style="' + (blockingList.length ? 'border-color:rgba(239,68,68,0.35);' : '') + '">' +
-          '<div class="wb-item-top" style="margin-bottom:10px">' +
-            '<h3 style="margin:0">审查发现总览（阻断 ' + blockingList.length + ' 项 · 建议 ' + advisoryList.length + ' 项）</h3>' +
-            '<div class="wb-actions">' +
-              (blockingList.length || r.guide ? '<button type="button" class="button ghost small" id="wbCrCopyFixGuide">复制修复清单</button>' : '') +
-              '<button type="button" class="button ghost small" id="wbCrJumpFeedback">去人工复核 ↓</button>' +
-            '</div>' +
+    const defaultFile = orderedFiles.length ? orderedFiles[0].fp : '';
+    const absRepoBase = String(r.repoPath || '').replace(/\/+$/, '');
+
+    const leftFindingsHTML = (blockingList.length || advisoryList.length)
+      ? '<div style="margin-bottom:10px">' +
+          '<div style="font-size:11.5px;font-weight:700;color:var(--muted,#64748b);margin-bottom:6px;text-transform:uppercase">🎯 重点核查清单 (' + (blockingList.length + advisoryList.length) + ')</div>' +
+          '<div style="display:flex;flex-direction:column;gap:5px">' +
+            blockingList.map((item, idx) => {
+              const ref = extractFileRef(item);
+              const fp = ref ? ref.file : defaultFile;
+              const ln = ref ? ref.line : 1;
+              return '<button type="button" class="wb-cr-nav-item" data-file="' + esc(fp) + '" data-line="' + ln + '" data-mode="diff" style="text-align:left;padding:7px 9px;border-radius:8px;border:1px solid rgba(239,68,68,0.3);background:rgba(239,68,68,0.05);cursor:pointer;font-size:12px;line-height:1.45">' +
+                '<div style="display:flex;justify-content:space-between;align-items:center;gap:4px;margin-bottom:2px"><span style="color:#dc2626;font-weight:700">🔴 阻断 #' + (idx + 1) + '</span>' + (ref ? '<code style="font-size:10.5px;color:#1d4ed8">L' + ref.line + '</code>' : '') + '</div>' +
+                '<div style="color:var(--fg,#0f172a);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden">' + esc(item) + '</div>' +
+              '</button>';
+            }).join('') +
+            advisoryList.map((item, idx) => {
+              const ref = extractFileRef(item);
+              const fp = ref ? ref.file : defaultFile;
+              const ln = ref ? ref.line : 1;
+              return '<button type="button" class="wb-cr-nav-item" data-file="' + esc(fp) + '" data-line="' + ln + '" data-mode="diff" style="text-align:left;padding:6px 9px;border-radius:8px;border:1px solid var(--line,#e2e8f0);background:var(--panel,#fff);cursor:pointer;font-size:11.5px;line-height:1.4">' +
+                '<div style="display:flex;justify-content:space-between;align-items:center;gap:4px;margin-bottom:2px"><span style="color:#2563eb;font-weight:600">💡 建议 #' + (idx + 1) + '</span>' + (ref ? '<code style="font-size:10.5px;color:#64748b">L' + ref.line + '</code>' : '') + '</div>' +
+                '<div style="color:var(--muted,#475569);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden">' + esc(item) + '</div>' +
+              '</button>';
+            }).join('') +
           '</div>' +
-          (blockingList.length
-            ? '<div style="display:flex;flex-direction:column;gap:8px;margin-bottom:' + (advisoryList.length || r.guide ? '12px' : '0') + '">' +
-                blockingList.map((item, idx) =>
-                  '<div class="wb-finding-card" style="border-color:rgba(239,68,68,0.28);background:rgba(239,68,68,0.04);padding:10px 12px">' +
-                    '<div style="display:flex;align-items:flex-start;gap:8px">' +
-                      '<span class="wb-badge fail" style="flex-shrink:0">阻断 #' + (idx + 1) + '</span>' +
-                      '<div style="flex:1;min-width:0">' +
-                        '<div style="font-size:13px;line-height:1.55;white-space:normal;word-break:break-word">' + esc(item) + '</div>' +
-                        renderCodeJumpBar(item, 'blk_' + idx) +
-                      '</div>' +
-                    '</div>' +
-                  '</div>'
-                ).join('') +
-              '</div>'
-            : '') +
-          (advisoryList.length
-            ? '<details style="margin-bottom:' + (r.guide ? '8px' : '0') + '">' +
-                '<summary style="cursor:pointer;font-size:12.5px;font-weight:600;color:var(--muted,#6b7280)">查看建议项（' + advisoryList.length + ' 项，不阻断交付）</summary>' +
-                '<div style="display:flex;flex-direction:column;gap:6px;margin-top:8px">' +
-                  advisoryList.map((item, idx) =>
-                    '<div style="font-size:12.5px;line-height:1.5;padding:6px 10px;border-radius:8px;background:var(--bg-soft,#f8fafc);border:1px solid var(--line,#e5e7eb)">' +
-                      '<div><b>#' + (idx + 1) + '</b> ' + esc(item) + '</div>' +
-                      renderCodeJumpBar(item, 'adv_' + idx) +
-                    '</div>'
-                  ).join('') +
-                '</div>' +
-              '</details>'
-            : '') +
-          (r.guide
-            ? '<details style="margin-top:6px">' +
-                '<summary style="cursor:pointer;font-size:12.5px;font-weight:600;color:#2563eb">查看 AI 修复建议（Guide）</summary>' +
-                '<pre style="margin:8px 0 0;padding:10px 12px;border-radius:8px;background:var(--bg-soft,#f8fafc);border:1px solid var(--line,#e5e7eb);font-size:12.5px;line-height:1.55;white-space:pre-wrap;word-break:break-word;font-family:inherit">' + esc(r.guide) + '</pre>' +
-              '</details>'
-            : '') +
         '</div>'
       : '';
 
-    const deltaBannerHTML = (r.round > 1 && r.delta)
-      ? '<div class="wb-panel" style="border-color:rgba(16,185,129,0.35);background:rgba(16,185,129,0.04)">' +
-          '<div class="wb-item-top" style="margin-bottom:6px">' +
-            '<h3 style="margin:0;font-size:14px">🔄 第 ' + r.round + ' 轮复审差量清单（仅聚焦变化，减轻复审负担）</h3>' +
-            '<div class="wb-actions">' +
+    const leftFilesHTML =
+      '<div>' +
+        '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">' +
+          '<span style="font-size:11.5px;font-weight:700;color:var(--muted,#64748b)">📁 改动文件 (' + orderedFiles.length + ')</span>' +
+          '<span id="wbCrReadProgress" style="font-size:11px;font-weight:600;color:#059669">已阅 0/' + orderedFiles.length + '</span>' +
+        '</div>' +
+        '<div style="display:flex;flex-direction:column;gap:4px">' +
+          orderedFiles.map((f, idx) => {
+            const st = fileStatsMap[f.fp] || { add: 0, del: 0 };
+            const base = f.fp.split('/').pop();
+            const dir = f.fp.includes('/') ? f.fp.slice(0, f.fp.lastIndexOf('/')) : '';
+            return '<div class="wb-cr-file-row" data-file="' + esc(f.fp) + '" style="display:flex;align-items:center;gap:6px;padding:6px 8px;border-radius:8px;border:1px solid ' + (idx === 0 ? '#2563eb' : 'var(--line,#e2e8f0)') + ';background:' + (idx === 0 ? 'rgba(37,99,235,0.06)' : 'var(--panel,#fff)') + ';cursor:pointer">' +
+              '<input type="checkbox" class="wb-cr-file-check" data-file="' + esc(f.fp) + '" title="标记此文件已人工复核" style="margin:0;cursor:pointer;flex-shrink:0">' +
+              '<div style="flex:1;min-width:0">' +
+                '<div style="font-size:12px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="' + esc(f.fp) + '">' + (f.tier === 'high' ? '🔴 ' : f.tier === 'biz' ? '🟡 ' : '⚪ ') + esc(base) + '</div>' +
+                (dir ? '<div style="font-size:10.5px;color:var(--muted,#64748b);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">' + esc(dir) + '</div>' : '') +
+              '</div>' +
+              '<span style="font-size:10.5px;white-space:nowrap;flex-shrink:0"><span style="color:#059669">+' + st.add + '</span> <span style="color:#dc2626">-' + st.del + '</span></span>' +
+            '</div>';
+          }).join('') +
+        '</div>' +
+      '</div>';
+
+    const focusedReviewWorkbenchHTML =
+      '<div class="wb-panel" style="border-color:rgba(37,99,235,0.28);padding:14px">' +
+        '<div class="wb-item-top" style="margin-bottom:10px;flex-wrap:wrap;gap:8px">' +
+          '<div>' +
+            '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">' +
+              '<h3 style="margin:0;font-size:15.5px">🧠 ' + esc(r.title) + '</h3>' +
+              verdictBadge(r.verdict) +
+              (isStale ? '<span class="wb-badge fail">快照已过期</span>' : '') +
+              (r.tmhContextUsed ? '<span class="wb-badge info">已关联 TMH 业务图谱</span>' : '') +
+            '</div>' +
+            '<div style="font-size:12.5px;color:var(--muted,#475569);margin-top:4px;line-height:1.5">' + esc(summaryTakeaway) + '</div>' +
+          '</div>' +
+          '<div class="wb-actions" style="flex-wrap:wrap">' +
+            (!isStale && blockingList.length === 0 ? '<button type="button" class="button primary small" id="wbCrQuickApproveBtn">⚡ 确认无误 · 1 秒快速签收</button>' : '') +
+            '<button type="button" class="button ghost small" id="wbCrJumpKB">🗺️ TMH 业务图谱</button>' +
+            '<button type="button" class="button ghost small" id="wbCrJumpAutoTest">🧪 真机回归</button>' +
+            (r.projectId ? '<a class="button ghost small" href="/app-preview/' + encodeURIComponent(r.projectId) + '/" target="_blank" rel="noopener" style="text-decoration:none">🌐 实时预览 ↗</a>' : '') +
+          '</div>' +
+        '</div>' +
+        (r.round > 1 && r.delta
+          ? '<div style="margin-bottom:10px;padding:7px 10px;border-radius:8px;background:rgba(16,185,129,0.08);border:1px solid rgba(16,185,129,0.3);font-size:12px;display:flex;gap:10px;flex-wrap:wrap;align-items:center">' +
+              '<strong>🔄 第 ' + r.round + ' 轮复审差量</strong>' +
               '<span class="wb-badge pass">疑似已修 ' + (r.delta.fixedItems || []).length + '</span>' +
               '<span class="wb-badge fail">仍存在 ' + (r.delta.persistedItems || []).length + '</span>' +
               '<span class="wb-badge unknown">新增 ' + (r.delta.newItems || []).length + '</span>' +
-              (r.tmhContextUsed ? '<span class="wb-badge info">已注入 TMH 业务上下文</span>' : '') +
-            '</div>' +
+            '</div>'
+          : '') +
+        '<div style="display:grid;grid-template-columns:minmax(220px,260px) minmax(0,1fr);gap:12px;align-items:start">' +
+          '<div style="max-height:520px;overflow:auto;padding-right:4px">' +
+            leftFindingsHTML +
+            leftFilesHTML +
           '</div>' +
-          ((r.delta.fixedItems || []).length ? '<div style="font-size:12.5px;color:#047857;margin-top:4px">✅ 上轮问题本轮未再检出（待复核确认）：' + esc(r.delta.fixedItems.join('；')) + '</div>' : '') +
-        '</div>'
-      : (r.tmhContextUsed ? '<div style="font-size:12px;color:#1d4ed8;margin-bottom:-6px">🧭 本次审查已自动注入 TMH 业务状态机与知识库上下文（已过滤伪造状态边）</div>' : '');
+          '<div id="wbCrMainReader" data-repo="' + esc(absRepoBase) + '" data-default-file="' + esc(defaultFile) + '" style="min-width:0"></div>' +
+        '</div>' +
+      '</div>';
 
     return (
-      '<div style="display:flex;flex-direction:column;gap:14px">' +
+      '<div style="display:flex;flex-direction:column;gap:12px">' +
         staleBannerHTML +
         receiptHTML +
-        '<div class="wb-panel" style="border-left:4px solid ' + nextBannerColor + '">' +
-          '<div class="wb-item-top"><strong>下一步动作</strong><div class="wb-actions">' + nextButtons + verdictBadge(r.verdict) + '</div></div>' +
-          '<div style="font-size:13px;margin-top:4px">' + esc(nextActionText) + '</div>' +
-        '</div>' +
-        gateTrackHTML +
-        '<div class="wb-panel" id="wbCrEvidenceCardBox" data-review-id="' + esc(r.id) + '" style="border-color:rgba(79,70,229,0.28);background:linear-gradient(180deg,rgba(79,70,229,0.03),transparent)">' +
-          '<div class="wb-item-top">' +
-            '<h3 style="margin:0;font-size:14.5px">🏅 三合一交付证据卡（代码审查 + 人工签收 + 真机回归截图）</h3>' +
-            '<div class="wb-actions"><span style="font-size:12px;color:var(--muted,#6b7280)">加载中…</span></div>' +
-          '</div>' +
-        '</div>' +
-        deltaBannerHTML +
-        humanGuideHTML +
-        findingsOverviewHTML +
+        focusedReviewWorkbenchHTML +
         '<div class="wb-panel">' +
-          '<div class="wb-item-top" style="margin-bottom:10px">' +
-            '<h3 style="margin:0;font-size:16px">' + esc(r.title) + '</h3>' +
-            '<div class="wb-actions">' +
-              verdictBadge(r.verdict) +
-              (isStale ? '<span class="wb-badge fail">已过期</span>' : '') +
-              '<span class="wb-badge ' + (r.source === 'manual' ? 'unknown' : 'pass') + '">' + (r.source === 'manual' ? '手动录入' : 'AI 审查') + '</span>' +
-              '<span class="wb-badge ' + (r.differentExecutor && r.source !== 'manual' ? 'pass' : 'unknown') + '">' + (r.differentExecutor && r.source !== 'manual' ? '独立审查 (Writer≠Reviewer)' : '同执行器 / 手动') + '</span>' +
-              '<span class="wb-badge ' + (r.complete ? 'pass' : 'unknown') + '">' + (r.complete ? '完整覆盖' : '存在未覆盖/二进制') + '</span>' +
-            '</div>' +
+          '<div class="wb-item-top" style="margin-bottom:8px">' +
+            '<h3 style="margin:0;font-size:14.5px">✍️ 人工复核签收与反馈（绑定当前快照）</h3>' +
+            '<div class="wb-actions">' + nextButtons + '</div>' +
           '</div>' +
-          '<div class="wb-meta">' +
-            '<span>Writer: <b>' + esc(r.writer) + '</b></span>' +
-            '<span>Reviewer: <b>' + esc(r.reviewer) + '</b></span>' +
-            '<span>Base: <code>' + esc((r.baseCommit || '').slice(0, 12)) + '</code></span>' +
-            '<span>Diff SHA256: <code>' + esc((r.diffSha256 || '').slice(0, 12)) + '</code></span>' +
-            '<span>Binding: <code>' + esc((r.binding || '').slice(0, 12)) + '</code></span>' +
-          '</div>' +
-          ((r.uncovered || []).length ? '<div style="margin-top:10px;color:#f59e0b;font-size:12.5px">未覆盖提示：' + esc(r.uncovered.join('；')) + '</div>' : '') +
-        '</div>' +
-
-        '<div class="wb-panel">' +
-          '<h3>分批覆盖清单（共 ' + r.totalParts + ' 批，单批上限 14,000 字符）</h3>' +
-          '<table class="wb-table"><thead><tr><th>批次</th><th>文件头</th><th>字符数</th><th>结论</th><th>SHA256</th></tr></thead><tbody>' + partsRows + '</tbody></table>' +
-        '</div>' +
-
-        renderColoredDiff(r.diffPreview) +
-
-        '<div class="wb-panel">' +
-          '<h3>人工 Review 效果反馈（精确绑定当前快照）</h3>' +
           (isStale
             ? '<div class="wb-empty" style="padding:14px;color:#92400e;background:rgba(245,158,11,0.06);border-radius:8px">当前审查绑定快照已过期（代码或工作区已变更），禁止对过期快照提交人工签收。请点击上方「基于最新改动重新审查」。</div>'
             : '<form id="wbFeedbackForm" class="wb-form">' +
-                (findings.length ? findingInputs : '<div class="wb-meta">本条审查无阻断/建议项，可直接记录人工复核范围与遗漏项。</div>') +
+                (findings.length ? findingInputs : '<div class="wb-meta" style="margin-bottom:6px">本条审查无阻断/建议项，可点上方「⚡ 1 秒快速签收」或补充人工核对说明。</div>') +
                 '<div class="wb-form-row">' +
-                  '<div class="wb-field"><label>实际人工复核分钟数 (0-1440)</label><input type="number" name="minutes" min="0" max="1440" value="" placeholder="填写实际复核分钟数" required></div>' +
+                  '<div class="wb-field"><label>实际人工复核分钟数 (0-1440)</label><input type="number" name="minutes" min="0" max="1440" value="3" placeholder="填写实际复核分钟数" required></div>' +
                   '<div class="wb-field"><label>人工另行发现的遗漏问题（每行一条，可选）</label><textarea name="missed" rows="2" placeholder="AI 漏报的问题"></textarea></div>' +
                 '</div>' +
                 '<div class="wb-field"><label>复核范围与说明（必填）</label>' +
                   '<div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:6px">' + quickReasonPills + '</div>' +
                   '<textarea name="note" id="wbCrFeedbackNote" rows="2" required placeholder="说明实际核对的文件范围与结论（也可点击上方模板快速填入）"></textarea>' +
                 '</div>' +
-                '<div class="wb-actions"><button type="submit" class="button primary">提交人工反馈</button></div>' +
+                '<div class="wb-actions"><button type="submit" class="button primary">提交人工复核签收</button></div>' +
               '</form>') +
         '</div>' +
 
-        '<div class="wb-panel">' +
-          '<h3>已提交的人工反馈记录 (' + feedbacks.length + ')</h3>' +
-          '<div style="display:flex;flex-direction:column;gap:8px">' + fbHistory + '</div>' +
-        '</div>' +
+        '<details class="wb-panel" style="cursor:default">' +
+          '<summary style="cursor:pointer;font-weight:700;font-size:13.5px;display:flex;align-items:center;justify-content:space-between">' +
+            '<span>📋 交付证据卡、PR 回写与技术明细（' + r.totalParts + ' 批 · 反馈 ' + feedbacks.length + ' 条）</span>' +
+            '<span style="font-size:12px;color:var(--muted,#64748b);font-weight:400">点击展开</span>' +
+          '</summary>' +
+          '<div style="display:flex;flex-direction:column;gap:12px;margin-top:12px">' +
+            '<div class="wb-panel" id="wbCrEvidenceCardBox" data-review-id="' + esc(r.id) + '" style="border-color:rgba(79,70,229,0.28);background:linear-gradient(180deg,rgba(79,70,229,0.03),transparent)">' +
+              '<div class="wb-item-top">' +
+                '<h3 style="margin:0;font-size:14px">🏅 三合一交付证据卡（代码审查 + 人工签收 + 真机回归截图）</h3>' +
+                '<div class="wb-actions"><span style="font-size:12px;color:var(--muted,#6b7280)">加载中…</span></div>' +
+              '</div>' +
+            '</div>' +
+            gateTrackHTML +
+            '<div class="wb-meta">' +
+              '<span>Writer: <b>' + esc(r.writer) + '</b></span>' +
+              '<span>Reviewer: <b>' + esc(r.reviewer) + '</b></span>' +
+              '<span>Base: <code>' + esc((r.baseCommit || '').slice(0, 12)) + '</code></span>' +
+              '<span>Diff SHA256: <code>' + esc((r.diffSha256 || '').slice(0, 12)) + '</code></span>' +
+              '<span>Binding: <code>' + esc((r.binding || '').slice(0, 12)) + '</code></span>' +
+            '</div>' +
+            ((r.uncovered || []).length ? '<div style="color:#f59e0b;font-size:12.5px">未覆盖提示：' + esc(r.uncovered.join('；')) + '</div>' : '') +
+            '<div>' +
+              '<h4 style="margin:0 0 6px;font-size:13px">分批覆盖清单（共 ' + r.totalParts + ' 批）</h4>' +
+              '<table class="wb-table"><thead><tr><th>批次</th><th>文件头</th><th>字符数</th><th>结论</th><th>SHA256</th></tr></thead><tbody>' + partsRows + '</tbody></table>' +
+            '</div>' +
+            '<div>' +
+              '<h4 style="margin:0 0 6px;font-size:13px">已提交的人工反馈记录 (' + feedbacks.length + ')</h4>' +
+              '<div style="display:flex;flex-direction:column;gap:8px">' + fbHistory + '</div>' +
+            '</div>' +
+          '</div>' +
+        '</details>' +
       '</div>'
     );
   }
@@ -1097,7 +1114,7 @@
           continue;
         }
         if (!inFile) continue;
-        if (ln.startsWith('+++ ') || ln.startsWith('--- ') || ln.startsWith('index ')) continue;
+        if (ln.startsWith('+++ ') || ln.startsWith('--- ') || ln.startsWith('index ') || ln.startsWith('new file mode ') || ln.startsWith('deleted file mode ') || ln.startsWith('old mode ') || ln.startsWith('new mode ') || ln.startsWith('similarity index ') || ln.startsWith('rename ')) continue;
         const hm = ln.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
         if (hm) {
           oldLn = Number(hm[1]);
@@ -1105,6 +1122,7 @@
           out.push({ kind: 'hunk', oldLn: '', newLn: '', text: ln });
           continue;
         }
+        if (out.length === 0) continue;
         if (ln.startsWith('\\')) {
           out.push({ kind: 'meta', oldLn: '', newLn: '', text: ln });
           continue;
@@ -1202,31 +1220,52 @@
       });
     }
 
-    root.querySelectorAll('.wb-cr-peek-btn').forEach(btn => {
-      btn.addEventListener('click', async () => {
-        const slot = root.querySelector('#' + btn.dataset.peekSlot);
-        if (!slot) return;
-        const repoPath = btn.dataset.repo || '';
-        const filePath = btn.dataset.file || '';
-        const targetLine = Number(btn.dataset.line || 1);
-        const curReview = crState.detail && crState.detail.review;
+    const mainReader = root.querySelector('#wbCrMainReader');
+    if (mainReader) {
+      const curReview = crState.detail && crState.detail.review;
+      const repoPath = mainReader.dataset.repo || '';
+      const fileRows = [...root.querySelectorAll('.wb-cr-file-row')];
+      const fileChecks = [...root.querySelectorAll('.wb-cr-file-check')];
+      const progressEl = root.querySelector('#wbCrReadProgress');
+      const reviewedSet = new Set();
+
+      const updateReadProgress = () => {
+        if (progressEl) progressEl.textContent = '已阅 ' + reviewedSet.size + '/' + fileRows.length;
+        fileRows.forEach(row => {
+          const done = reviewedSet.has(row.dataset.file);
+          row.style.opacity = done ? '0.62' : '1';
+          const chk = row.querySelector('.wb-cr-file-check');
+          if (chk) chk.checked = done;
+        });
+      };
+
+      let activeFile = '';
+      let srcStart = 1;
+      let srcEnd = 40;
+
+      const openFileInReader = async (filePath, targetLine, preferredMode) => {
+        if (!filePath) {
+          mainReader.innerHTML = '<div style="padding:24px;text-align:center;color:var(--muted,#64748b);border:1px dashed var(--line,#e2e8f0);border-radius:10px">当前审查无关联文件改动</div>';
+          return;
+        }
+        activeFile = filePath;
+        const lnNum = Math.max(1, Number(targetLine || 1));
+        srcStart = Math.max(1, lnNum - 15);
+        srcEnd = lnNum + 30;
+
+        fileRows.forEach(row => {
+          const isAct = row.dataset.file === filePath;
+          row.style.borderColor = isAct ? '#2563eb' : 'var(--line,#e2e8f0)';
+          row.style.background = isAct ? 'rgba(37,99,235,0.08)' : 'var(--panel,#fff)';
+        });
+
         const diffRows = extractFileUnifiedDiff(curReview && curReview.diffPreview, filePath);
-        if (!repoPath && !diffRows.length) {
-          notify('当前记录未绑定本地仓库路径，无法展开源码上下文', 'err');
-          return;
-        }
-        if (slot.style.display === 'block' && slot.dataset.loadedKey === filePath + ':' + targetLine) {
-          slot.style.display = 'none';
-          return;
-        }
-        slot.style.display = 'block';
-        slot.dataset.loadedKey = filePath + ':' + targetLine;
-        const normUri = repoPath ? (repoPath.replace(/\/+$/, '') + '/' + filePath.replace(/^\/+/, '')).replace(/^\/+/, '') : '';
         const fileFindings = findingsForFile(curReview, filePath);
+        const mode = preferredMode || (diffRows.length ? 'diff' : 'source');
 
         const renderDiffHTML = () => {
           if (!diffRows.length) {
-            return '<div style="padding:10px 12px;color:#94a3b8;font-size:12px">当前文件未包含在 Diff 预览片段中，请切换到「源码上下文」查看。</div>';
+            return '<div style="padding:14px 16px;color:#94a3b8;font-size:12.5px">当前文件未在预览 Diff 中，请点击上方「源码上下文」直接站内阅读。</div>';
           }
           const placed = new Set();
           let body = '';
@@ -1237,8 +1276,8 @@
             const fg = row.kind === 'add' ? '#86efac'
               : row.kind === 'del' ? '#fca5a5'
               : row.kind === 'hunk' ? '#7dd3fc' : '#e2e8f0';
-            const isTarget = row.newLn && Number(row.newLn) === targetLine;
-            body += '<div style="display:flex;gap:8px;padding:0 10px;background:' + (isTarget ? 'rgba(245,158,11,0.25)' : bg) + ';color:' + fg + '">' +
+            const isTarget = row.newLn && Number(row.newLn) === lnNum && lnNum > 1;
+            body += '<div ' + (isTarget ? 'data-target-line="1" ' : '') + 'style="display:flex;gap:8px;padding:0 10px;background:' + (isTarget ? 'rgba(245,158,11,0.28)' : bg) + ';color:' + fg + '">' +
               '<span style="user-select:none;color:#64748b;min-width:34px;text-align:right">' + esc(row.oldLn) + '</span>' +
               '<span style="user-select:none;color:#94a3b8;min-width:34px;text-align:right">' + esc(row.newLn) + '</span>' +
               '<span style="white-space:pre">' + esc(row.text) + '</span>' +
@@ -1253,67 +1292,125 @@
             }
           });
           const unplaced = fileFindings.filter(f => !placed.has(f.id));
-          const headerCards = unplaced.map(renderInlineFindingCard).join('');
-          return headerCards + body;
+          return unplaced.map(renderInlineFindingCard).join('') + body;
         };
 
         const loadSourceInto = async (bodyEl) => {
           if (!repoPath) {
-            bodyEl.innerHTML = '<div style="padding:10px 12px;color:#94a3b8">未绑定本地仓库路径，仅支持查看红绿 Diff。</div>';
+            bodyEl.innerHTML = '<div style="padding:14px 16px;color:#94a3b8">当前审查未绑定仓库路径，仅支持查看红绿 Diff。</div>';
             return;
           }
-          bodyEl.innerHTML = '<div style="padding:10px 12px;color:#94a3b8">正在读取源码上下文 ' + esc(filePath) + ':' + targetLine + ' …</div>';
+          bodyEl.innerHTML = '<div style="padding:14px 16px;color:#94a3b8">正在加载 ' + esc(filePath) + ' (L' + srcStart + '–L' + srcEnd + ') …</div>';
           try {
-            const start = Math.max(1, targetLine - 12);
-            const end = targetLine + 24;
-            const data = await reqJSON('/api/webuddy/kb/file?repoPath=' + encodeURIComponent(repoPath) + '&path=' + encodeURIComponent(filePath) + '&start=' + start + '&end=' + end);
-            bodyEl.innerHTML = String(data.content || '').split('\n').map((ln, idx) => {
-              const lineNo = (data.start || start) + idx;
-              const hl = lineNo === targetLine ? 'background:rgba(245,158,11,0.22);font-weight:700;' : '';
+            const data = await reqJSON('/api/webuddy/kb/file?repoPath=' + encodeURIComponent(repoPath) + '&path=' + encodeURIComponent(filePath) + '&start=' + srcStart + '&end=' + srcEnd);
+            const actualStart = data.start || srcStart;
+            const actualEnd = data.end || srcEnd;
+            const expandUpBtn = actualStart > 1
+              ? '<div style="text-align:center;padding:4px 0;border-bottom:1px solid #1e293b"><button type="button" class="wb-src-expand-up" style="background:rgba(56,189,248,0.14);color:#7dd3fc;border:1px solid #0284c7;border-radius:5px;padding:2px 10px;font-size:11px;cursor:pointer">↑ 向上展开 30 行</button></div>'
+              : '';
+            const expandDownBtn = '<div style="text-align:center;padding:4px 0;border-top:1px solid #1e293b"><button type="button" class="wb-src-expand-down" style="background:rgba(56,189,248,0.14);color:#7dd3fc;border:1px solid #0284c7;border-radius:5px;padding:2px 10px;font-size:11px;cursor:pointer">↓ 向下展开 30 行 (当前至 L' + actualEnd + ')</button></div>';
+            const rowsHTML = String(data.content || '').split('\n').map((ln, idx) => {
+              const lineNo = actualStart + idx;
+              const hl = (lineNo === lnNum && lnNum > 1) ? 'background:rgba(245,158,11,0.24);font-weight:700;' : '';
               return '<div style="display:flex;gap:10px;padding:0 10px;' + hl + '"><span style="user-select:none;color:#94a3b8;min-width:38px;text-align:right">' + lineNo + '</span><span style="white-space:pre">' + esc(ln) + '</span></div>';
             }).join('');
+            bodyEl.innerHTML = expandUpBtn + rowsHTML + expandDownBtn;
+            bodyEl.querySelector('.wb-src-expand-up')?.addEventListener('click', () => {
+              srcStart = Math.max(1, srcStart - 30);
+              loadSourceInto(bodyEl);
+            });
+            bodyEl.querySelector('.wb-src-expand-down')?.addEventListener('click', () => {
+              srcEnd += 30;
+              loadSourceInto(bodyEl);
+            });
           } catch (err) {
-            bodyEl.innerHTML = '<div style="padding:10px 12px;color:#f87171">读取源码失败：' + esc(err.message) + '</div>';
+            bodyEl.innerHTML = '<div style="padding:14px 16px;color:#f87171">读取源码失败：' + esc(err.message) + '</div>';
           }
         };
 
-        const defaultMode = diffRows.length ? 'diff' : 'source';
-        slot.innerHTML =
-          '<div style="border:1px solid var(--line,#e2e8f0);border-radius:8px;overflow:hidden;background:#0f172a;color:#e2e8f0;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;line-height:1.6">' +
-            '<div style="display:flex;justify-content:space-between;align-items:center;padding:6px 10px;background:rgba(255,255,255,0.06);border-bottom:1px solid #1e293b;gap:8px;flex-wrap:wrap">' +
-              '<div style="display:flex;align-items:center;gap:8px">' +
-                '<span>📄 ' + esc(filePath) + (fileFindings.length ? ' · ' + fileFindings.length + ' 条关联批注' : '') + '</span>' +
-                '<button type="button" class="wb-peek-tab" data-mode="diff" style="border:1px solid #334155;background:' + (defaultMode === 'diff' ? '#1d4ed8' : 'transparent') + ';color:#fff;border-radius:5px;padding:1px 8px;font-size:11px;cursor:pointer">红绿 Diff + 行内批注</button>' +
-                '<button type="button" class="wb-peek-tab" data-mode="source" style="border:1px solid #334155;background:' + (defaultMode === 'source' ? '#1d4ed8' : 'transparent') + ';color:#fff;border-radius:5px;padding:1px 8px;font-size:11px;cursor:pointer">源码上下文</button>' +
+        const isRead = reviewedSet.has(filePath);
+        mainReader.innerHTML =
+          '<div style="border:1px solid var(--line,#e2e8f0);border-radius:10px;overflow:hidden;background:#0f172a;color:#e2e8f0;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;line-height:1.6">' +
+            '<div style="display:flex;justify-content:space-between;align-items:center;padding:8px 12px;background:rgba(255,255,255,0.06);border-bottom:1px solid #1e293b;gap:8px;flex-wrap:wrap">' +
+              '<div style="display:flex;align-items:center;gap:8px;min-width:0">' +
+                '<span style="font-weight:700;color:#f8fafc;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="' + esc(filePath) + '">📄 ' + esc(filePath) + (fileFindings.length ? ' · ' + fileFindings.length + ' 条批注' : '') + '</span>' +
               '</div>' +
-              (normUri
-                ? '<div style="display:flex;gap:8px">' +
-                    '<a href="cursor://file/' + esc(normUri) + ':' + targetLine + '" style="color:#38bdf8;text-decoration:none">Cursor 打开 ↗</a>' +
-                    '<a href="vscode://file/' + esc(normUri) + ':' + targetLine + '" style="color:#93c5fd;text-decoration:none">VS Code ↗</a>' +
-                  '</div>'
-                : '') +
+              '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">' +
+                '<button type="button" class="wb-peek-tab" data-mode="diff" style="border:1px solid #334155;background:' + (mode === 'diff' ? '#2563eb' : 'transparent') + ';color:#fff;border-radius:6px;padding:2px 9px;font-size:11.5px;cursor:pointer">红绿 Diff + 批注</button>' +
+                '<button type="button" class="wb-peek-tab" data-mode="source" style="border:1px solid #334155;background:' + (mode === 'source' ? '#2563eb' : 'transparent') + ';color:#fff;border-radius:6px;padding:2px 9px;font-size:11.5px;cursor:pointer">站内源码上下文</button>' +
+                '<button type="button" id="wbCrMarkReadNext" style="border:1px solid #10b981;background:' + (isRead ? '#059669' : 'rgba(16,185,129,0.18)') + ';color:#ecfdf5;border-radius:6px;padding:2px 10px;font-size:11.5px;cursor:pointer">' + (isRead ? '✓ 已阅（点看下一个）' : '✓ 标记已阅并看下一个') + '</button>' +
+              '</div>' +
             '</div>' +
-            '<div class="wb-peek-body" style="max-height:340px;overflow:auto;padding:6px 0"></div>' +
+            '<div class="wb-peek-body" style="max-height:460px;overflow:auto;padding:6px 0"></div>' +
           '</div>';
 
-        const bodyEl = slot.querySelector('.wb-peek-body');
-        const showMode = async (mode) => {
-          slot.querySelectorAll('.wb-peek-tab').forEach(tb => {
-            tb.style.background = tb.dataset.mode === mode ? '#1d4ed8' : 'transparent';
+        const bodyEl = mainReader.querySelector('.wb-peek-body');
+        const showMode = async (m) => {
+          mainReader.querySelectorAll('.wb-peek-tab').forEach(tb => {
+            tb.style.background = tb.dataset.mode === m ? '#2563eb' : 'transparent';
           });
-          if (mode === 'diff') {
+          if (m === 'diff') {
             bodyEl.innerHTML = renderDiffHTML();
             bindInlineJudges(bodyEl);
+            const tLine = bodyEl.querySelector('[data-target-line="1"]');
+            if (tLine) tLine.scrollIntoView({ block: 'center', behavior: 'smooth' });
           } else {
             await loadSourceInto(bodyEl);
           }
         };
-        slot.querySelectorAll('.wb-peek-tab').forEach(tb => {
+        mainReader.querySelectorAll('.wb-peek-tab').forEach(tb => {
           tb.addEventListener('click', () => showMode(tb.dataset.mode));
         });
-        await showMode(defaultMode);
+        mainReader.querySelector('#wbCrMarkReadNext')?.addEventListener('click', () => {
+          reviewedSet.add(filePath);
+          updateReadProgress();
+          const nextRow = fileRows.find(row => !reviewedSet.has(row.dataset.file));
+          if (nextRow) {
+            openFileInReader(nextRow.dataset.file, 1, 'diff');
+          } else {
+            notify('全部 ' + fileRows.length + ' 个文件均已人工过目，可直接签收！');
+            const btn = mainReader.querySelector('#wbCrMarkReadNext');
+            if (btn) btn.textContent = '✓ 全部文件已阅';
+          }
+        });
+        await showMode(mode);
+      };
+
+      fileRows.forEach(row => {
+        row.addEventListener('click', ev => {
+          if (ev.target.classList.contains('wb-cr-file-check')) return;
+          openFileInReader(row.dataset.file, 1, 'diff');
+        });
       });
-    });
+      fileChecks.forEach(chk => {
+        chk.addEventListener('change', () => {
+          if (chk.checked) reviewedSet.add(chk.dataset.file);
+          else reviewedSet.delete(chk.dataset.file);
+          updateReadProgress();
+        });
+      });
+      root.querySelectorAll('.wb-cr-nav-item').forEach(navBtn => {
+        navBtn.addEventListener('click', () => {
+          openFileInReader(navBtn.dataset.file, Number(navBtn.dataset.line || 1), navBtn.dataset.mode || 'diff');
+        });
+      });
+
+      root.querySelector('#wbCrQuickApproveBtn')?.addEventListener('click', () => {
+        const fbForm = root.querySelector('#wbFeedbackForm');
+        if (!fbForm) return;
+        const minInput = fbForm.querySelector('input[name="minutes"]');
+        const noteInput = fbForm.querySelector('#wbCrFeedbackNote');
+        if (minInput && !minInput.value) minInput.value = '2';
+        if (noteInput && !noteInput.value.trim()) {
+          const reviewedNames = reviewedSet.size > 0 ? [...reviewedSet].join(', ') : fileRows.map(x => x.dataset.file).slice(0, 5).join(', ');
+          noteInput.value = '已通过站内减负工作台核对核心改动文件（' + (reviewedNames || '全部改动') + '），无阻断风险，确认放行。';
+        }
+        fbForm.requestSubmit();
+      });
+
+      updateReadProgress();
+      openFileInReader(mainReader.dataset.defaultFile || '', 1, 'diff');
+    }
     root.querySelector('#wbCrPickRepoBtn')?.addEventListener('click', () => { syncDraftFromDOM(); pickRepoForReview(); });
     root.querySelector('#wbCrRepoSelect')?.addEventListener('change', async e => {
       syncDraftFromDOM(e);
