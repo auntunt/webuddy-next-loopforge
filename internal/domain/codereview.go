@@ -59,6 +59,9 @@ type CodeReviewRecord struct {
 	Cause             string           `json:"cause,omitempty"`
 	Guide             string           `json:"guide,omitempty"`
 	Binding           string           `json:"binding"`
+	Source            string           `json:"source,omitempty"` // ai | manual
+	Stale             bool             `json:"stale,omitempty" gorm:"-"`
+	StaleReason       string           `json:"staleReason,omitempty" gorm:"-"`
 	CreatedBy         string           `json:"createdBy,omitempty"`
 	CreatedAt         time.Time        `json:"createdAt"`
 }

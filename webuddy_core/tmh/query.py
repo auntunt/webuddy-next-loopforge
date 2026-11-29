@@ -103,8 +103,14 @@ def impact(root: Path, target: str, depth: int = 3, limit: int = 80) -> dict:
         res["tables_used"] = sorted(t for t, fs in m.get("tables", {}).items() if rp in fs)
         seeds = _names_defined_in(m, rp)
     else:
-        res["defined_in"] = [d["file"] for d in m.get("symbols", {}).get(target, [])]
+        short_name = target.rsplit(".", 1)[-1].strip()
+        sym_hits = m.get("symbols", {}).get(target, [])
+        if not sym_hits and short_name and short_name != target:
+            sym_hits = m.get("symbols", {}).get(short_name, [])
+        res["defined_in"] = [d["file"] for d in sym_hits]
         seeds = {target}
+        if len(short_name) >= 3:
+            seeds.add(short_name)
         up = target.upper()
         if up in m.get("tables", {}):
             res["table_users"] = m["tables"][up]
@@ -116,6 +122,19 @@ def impact(root: Path, target: str, depth: int = 3, limit: int = 80) -> dict:
             t = read_text(p)
             if t:
                 texts[rel(root, p)] = t
+    if not tgt_path.is_file() and not res["defined_in"]:
+        short_name = target.rsplit(".", 1)[-1].strip()
+        if short_name:
+            def_rx = re.compile(
+                r"\b(?:func\s+(?:\([^)]*\)\s*)?|def\s+|class\s+|type\s+|interface\s+)"
+                + re.escape(short_name)
+                + r"\b"
+            )
+            found_defs = [rp for rp, txt in texts.items() if def_rx.search(txt)]
+            if found_defs:
+                res["defined_in"] = sorted(found_defs)
+                for df in found_defs:
+                    seeds |= _names_defined_in(m, df)
     reached: dict[str, dict] = {}
     known_files = set(res["defined_in"]) | set(res["table_users"])
     frontier, seen_names = set(seeds), set()

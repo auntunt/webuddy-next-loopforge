@@ -170,9 +170,9 @@ func (d *deps) autoConfigureProjectEnv(userID int64, projectID string) (projectR
 
 	// 1. Auto-create a ready-to-use native workspace sandbox if missing
 	if !before.Sandbox.Ready {
-		sbID := "sandbox-native-" + sanitizeRepoSlug(pid)
-		if sbID == "sandbox-native-" {
-			sbID = "sandbox-native-" + randomID()[:6]
+		sbID := "sandbox-native-" + projectStorageKey(pid)
+		if existing, ok := d.repo.Sandbox(sbID); ok && existing.ProjectID != "" && existing.ProjectID != pid {
+			sbID = sbID + "-" + randomID()[:6]
 		}
 		sb := domain.SandboxProfile{
 			ID:        sbID,

@@ -229,9 +229,9 @@ func (m *webuddyPreviewManager) start(ctx context.Context, pid, projName, repoPa
 	if _, err := os.Stat(pkgPath); err == nil {
 		// Node.js project: install dependencies if node_modules missing
 		if _, nmErr := os.Stat(filepath.Join(repoPath, "node_modules")); nmErr != nil {
-			inst.appendLog("正在安装 Node.js 依赖 (npm install --omit=dev)...")
+			inst.appendLog("正在安装 Node.js 依赖 (npm install --omit=dev --ignore-scripts)...")
 			icCtx, icCancel := context.WithTimeout(ctx, 2*time.Minute)
-			ic := exec.CommandContext(icCtx, "npm", "install", "--omit=dev", "--no-audit", "--no-fund")
+			ic := exec.CommandContext(icCtx, "npm", "install", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund")
 			ic.Dir = repoPath
 			out, iErr := ic.CombinedOutput()
 			icCancel()
@@ -374,6 +374,10 @@ func (h *webuddyEnvHandlers) previewStatus(c *gin.Context) {
 }
 
 func (h *webuddyEnvHandlers) previewStart(c *gin.Context) {
+	if authRequired() && !h.isPlatformAdmin(c.Request) {
+		c.JSON(http.StatusForbidden, gin.H{"error": "安全策略限制：宿主机实时预览当前仅允许平台管理员启停，沙箱隔离上线前暂不对普通成员开放"})
+		return
+	}
 	var req struct {
 		ProjectID string `json:"projectId"`
 	}
@@ -395,6 +399,10 @@ func (h *webuddyEnvHandlers) previewStart(c *gin.Context) {
 }
 
 func (h *webuddyEnvHandlers) previewStop(c *gin.Context) {
+	if authRequired() && !h.isPlatformAdmin(c.Request) {
+		c.JSON(http.StatusForbidden, gin.H{"error": "安全策略限制：宿主机实时预览当前仅允许平台管理员启停，沙箱隔离上线前暂不对普通成员开放"})
+		return
+	}
 	var req struct {
 		ProjectID string `json:"projectId"`
 	}

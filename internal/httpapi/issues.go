@@ -478,6 +478,9 @@ func (h issuesHandlers) issue(c *gin.Context) {
 		http.NotFound(c.Writer, c.Request)
 		return
 	}
+	if c.Request.Method == http.MethodGet && authRequired() && !h.requireProjectReader(c, issue.ProjectID) {
+		return
+	}
 	if c.Request.Method != http.MethodGet && !h.requireProjectWriter(c, issue.ProjectID) {
 		return
 	}

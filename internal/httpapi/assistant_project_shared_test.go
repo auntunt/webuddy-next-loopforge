@@ -36,8 +36,8 @@ func TestProjectConversationsAreSharedWithMembers(t *testing.T) {
 	if code := get(b, project.ID); code != 200 {
 		t.Fatalf("member cannot open project conversation: %d", code)
 	}
-	if code := get(out, project.ID); code != 200 {
-		t.Fatalf("non-member cannot read project conversation: %d", code)
+	if code := get(out, project.ID); code != 403 {
+		t.Fatalf("cross-tenant outsider read project conversation: %d", code)
 	}
 	if code := get(b, private.ID); code != 404 {
 		t.Fatalf("unbound conversation leaked: %d", code)
@@ -201,6 +201,25 @@ func TestProjectConversationsAreReadOnlyForNonMembers(t *testing.T) {
 		handler(c)
 		return w
 	}
+
+	// Outsider outside the project's tenant is blocked (403); once workbench belongs
+	// to a shared team tenant that out is also a member of, out has read-only access.
+	if w := call(out, "GET", h.session, nil, ""); w.Code != 403 {
+		t.Fatalf("cross-tenant outsider read project conversation: %d %s", w.Code, w.Body.String())
+	}
+	_ = defaultTenantStore.bindProjectTenant("workbench", "team-ro")
+	defaultTenantStore.mu.Lock()
+	defaultTenantStore.state.Tenants["team-ro"] = Tenant{
+		ID: "team-ro", Name: "Team RO", Slug: "team-ro", OwnerID: a.ID,
+		Members: []TenantMember{{UserID: a.ID, Role: "owner"}, {UserID: b.ID, Role: "member"}, {UserID: out.ID, Role: "member"}},
+	}
+	defaultTenantStore.mu.Unlock()
+	t.Cleanup(func() {
+		defaultTenantStore.mu.Lock()
+		delete(defaultTenantStore.state.ProjectTenants, "workbench")
+		delete(defaultTenantStore.state.Tenants, "team-ro")
+		defaultTenantStore.mu.Unlock()
+	})
 
 	// Reading: transcript, readOnly marker, attachments that belong to the transcript.
 	for _, tc := range []struct {

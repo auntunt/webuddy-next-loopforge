@@ -4,6 +4,8 @@ import (
 	"archive/tar"
 	"archive/zip"
 	"compress/gzip"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -497,14 +499,37 @@ func (h *webuddyEnvHandlers) uploadProjectArchive(c *gin.Context) {
 
 	// Destination directory OUTSIDE workspaces/ so Webuddy's workspace retention cleaner never sweeps it
 	// and never falls back to os.Getwd() (which would write into /app inside a container).
-	safeSlug := sanitizeProjectSlug(pid)
+	storageKey := projectStorageKey(pid)
 	baseDir := resolveUploadedReposDir()
 	if err := os.MkdirAll(baseDir, 0o755); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	destDir := filepath.Join(baseDir, safeSlug)
-	stageDir := filepath.Join(baseDir, ".stage-"+safeSlug+"-"+strconv.FormatInt(time.Now().UnixNano(), 10))
+	repoID := "repo-archive-" + storageKey
+	destDir := filepath.Join(baseDir, storageKey)
+	for _, r := range h.repo.Repositories() {
+		if r.ProjectID == pid && r.Provider == "archive" {
+			repoID = r.ID
+			if lp := strings.TrimSpace(r.LocalPath); lp != "" {
+				cleanLP := filepath.Clean(lp)
+				if cleanBase := filepath.Clean(baseDir); strings.HasPrefix(cleanLP, cleanBase+string(filepath.Separator)) {
+					destDir = cleanLP
+				}
+			}
+			break
+		}
+	}
+	cleanDest := filepath.Clean(destDir)
+	for _, r := range h.repo.Repositories() {
+		if r.ProjectID == pid {
+			continue
+		}
+		if r.ID == repoID || (strings.TrimSpace(r.LocalPath) != "" && filepath.Clean(r.LocalPath) == cleanDest) {
+			c.JSON(http.StatusConflict, gin.H{"error": "目标仓库标识或存储目录已被其他项目占用"})
+			return
+		}
+	}
+	stageDir := filepath.Join(baseDir, ".stage-"+storageKey+"-"+strconv.FormatInt(time.Now().UnixNano(), 10))
 	if err := os.MkdirAll(stageDir, 0o755); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
@@ -532,17 +557,28 @@ func (h *webuddyEnvHandlers) uploadProjectArchive(c *gin.Context) {
 
 	// Unwrap single top-level directory (common when zipping a folder)
 	contentRoot := unwrapSingleRootDir(stageDir)
-	// Preserve existing .tmh knowledge base (confirmed pages & Q&A) across archive re-uploads!
-	tmhBackup := filepath.Join(baseDir, ".tmh-bak-"+safeSlug+"-"+strconv.FormatInt(time.Now().UnixNano(), 10))
+	// Preserve existing .tmh knowledge base and .git history across archive re-uploads!
+	stamp := strconv.FormatInt(time.Now().UnixNano(), 10)
+	tmhBackup := filepath.Join(baseDir, ".tmh-bak-"+storageKey+"-"+stamp)
+	gitBackup := filepath.Join(baseDir, ".git-bak-"+storageKey+"-"+stamp)
 	hadTMH := false
+	hadGit := false
 	if st, statErr := os.Stat(filepath.Join(destDir, ".tmh")); statErr == nil && st.IsDir() {
 		if os.Rename(filepath.Join(destDir, ".tmh"), tmhBackup) == nil {
 			hadTMH = true
 		}
 	}
+	if st, statErr := os.Stat(filepath.Join(destDir, ".git")); statErr == nil && st.IsDir() {
+		if os.Rename(filepath.Join(destDir, ".git"), gitBackup) == nil {
+			hadGit = true
+		}
+	}
 	defer func() {
 		if hadTMH {
 			_ = os.RemoveAll(tmhBackup)
+		}
+		if hadGit {
+			_ = os.RemoveAll(gitBackup)
 		}
 	}()
 	if err := os.RemoveAll(destDir); err != nil {
@@ -557,22 +593,20 @@ func (h *webuddyEnvHandlers) uploadProjectArchive(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "落盘代码目录失败: " + err.Error()})
 		return
 	}
+	// Strip any uploaded .git and .tmh (prevents untrusted archive .git/hooks, .git/config,
+	// or forged knowledge caches from poisoning the project) before restoring host backups.
+	_ = os.RemoveAll(filepath.Join(destDir, ".git"))
+	_ = os.RemoveAll(filepath.Join(destDir, ".tmh"))
+	if hadGit {
+		_ = os.Rename(gitBackup, filepath.Join(destDir, ".git"))
+	}
 	if hadTMH {
-		_ = os.RemoveAll(filepath.Join(destDir, ".tmh"))
 		_ = os.Rename(tmhBackup, filepath.Join(destDir, ".tmh"))
 	}
 
 	// Initialize local git repo if not already one so tmh/codereview/HEAD provenance works seamlessly
 	gitHead := ensureLocalGitRepo(destDir)
 
-	// Register or update repository in DB
-	repoID := "repo-archive-" + safeSlug
-	for _, r := range h.repo.Repositories() {
-		if r.ProjectID == pid && (r.ID == repoID || r.Provider == "archive") {
-			repoID = r.ID
-			break
-		}
-	}
 	now := time.Now().UTC()
 	repoObj := domain.Repository{
 		ID:            repoID,
@@ -599,6 +633,7 @@ func (h *webuddyEnvHandlers) uploadProjectArchive(c *gin.Context) {
 
 	// Trigger initial code graph & KB scan
 	kbBuilt := false
+	kbError := ""
 	flowCount := 0
 	tableCount := 0
 	svc := webuddykb.NewService()
@@ -620,6 +655,8 @@ func (h *webuddyEnvHandlers) uploadProjectArchive(c *gin.Context) {
 			actor = strings.TrimSpace(u.LoginName)
 		}
 		_ = h.deps.startAsyncKBBatchUpdate(actor, pid, 3, "", true)
+	} else {
+		kbError = scanErr.Error()
 	}
 
 	c.JSON(http.StatusOK, gin.H{
@@ -627,17 +664,24 @@ func (h *webuddyEnvHandlers) uploadProjectArchive(c *gin.Context) {
 		"projectId":   pid,
 		"projectName": proj.Name,
 		"repoId":      repoID,
+		"repository":  repoObj,
 		"archiveName": fh.Filename,
 		"localPath":   destDir,
 		"gitHead":     gitHead,
 		"fileCount":   fileCount,
 		"kbBuilt":     kbBuilt,
+		"kbError":     kbError,
 		"flowCount":   flowCount,
 		"tableCount":  tableCount,
 		"sandboxId":   readiness.Sandbox.ID,
 		"actions":     actions,
 		"verifiedAt":  time.Now().Format(time.RFC3339),
 	})
+}
+
+func projectStorageKey(pid string) string {
+	sum := sha256.Sum256([]byte(strings.TrimSpace(pid)))
+	return sanitizeProjectSlug(pid) + "-" + hex.EncodeToString(sum[:])[:10]
 }
 
 func sanitizeProjectSlug(s string) string {
@@ -774,6 +818,13 @@ func extractTarGzSafe(tgzPath, destDir string) (int, error) {
 	return count, nil
 }
 
+var preservedSingleRootDirs = map[string]bool{
+	"src": true, "cmd": true, "pkg": true, "internal": true, "lib": true,
+	"web": true, "server": true, "client": true, "frontend": true, "backend": true,
+	"api": true, "docs": true, "test": true, "tests": true, "scripts": true, "config": true,
+	"components": true, "pages": true, "routes": true, "services": true, "models": true, "controllers": true,
+}
+
 func unwrapSingleRootDir(stageDir string) string {
 	entries, err := os.ReadDir(stageDir)
 	if err != nil {
@@ -792,6 +843,9 @@ func unwrapSingleRootDir(stageDir string) string {
 		}
 	}
 	if len(dirs) == 1 && files == 0 {
+		if preservedSingleRootDirs[strings.ToLower(strings.TrimSpace(dirs[0].Name()))] {
+			return stageDir
+		}
 		return filepath.Join(stageDir, dirs[0].Name())
 	}
 	return stageDir
@@ -810,16 +864,42 @@ func ensureLocalGitRepo(dir string) string {
 		out, _ := cmd.CombinedOutput()
 		return strings.TrimSpace(string(out))
 	}
+	firstInit := false
 	if _, err := os.Stat(filepath.Join(dir, ".git")); err != nil {
+		firstInit = true
 		run("init", "-b", "main")
-		run("add", "-A")
-		run("commit", "-m", "init: imported from code archive")
+	}
+	// Never track internal .tmh KB caches or macOS Finder files in project git history:
+	// tracking .tmh SQLite files causes binary-file patch failures and polluted diffs.
+	excludePath := filepath.Join(dir, ".git", "info", "exclude")
+	_ = os.MkdirAll(filepath.Dir(excludePath), 0o755)
+	existingExclude, _ := os.ReadFile(excludePath)
+	excludeText := string(existingExclude)
+	var additions []string
+	for _, pattern := range []string{".tmh/", ".DS_Store"} {
+		if !strings.Contains(excludeText, pattern) {
+			additions = append(additions, pattern)
+		}
+	}
+	if len(additions) > 0 {
+		if excludeText != "" && !strings.HasSuffix(excludeText, "\n") {
+			excludeText += "\n"
+		}
+		excludeText += strings.Join(additions, "\n") + "\n"
+		_ = os.WriteFile(excludePath, []byte(excludeText), 0o644)
+	}
+	if !firstInit {
+		run("rm", "-r", "-f", "--cached", "--ignore-unmatch", ".tmh")
 	}
 	head := run("rev-parse", "--short=10", "HEAD")
-	if head == "" {
+	if firstInit || head == "" {
 		run("add", "-A")
-		run("commit", "-m", "snapshot: imported from code archive")
-		head = run("rev-parse", "--short=10", "HEAD")
+		run("commit", "-m", "init: imported from code archive")
+		return run("rev-parse", "--short=10", "HEAD")
 	}
-	return head
+	if status := run("status", "--porcelain"); status != "" {
+		run("add", "-A")
+		run("commit", "-m", "update: re-imported from code archive")
+	}
+	return run("rev-parse", "--short=10", "HEAD")
 }

@@ -63,7 +63,12 @@ func (h *webuddyEnvHandlers) overview(c *gin.Context) {
 			importedPaths[lp] = true
 		}
 	}
-	markImportedKBs(&serverProf, importedPaths)
+	isAdmin := !authRequired() || h.isPlatformAdmin(c.Request)
+	if isAdmin {
+		markImportedKBs(&serverProf, importedPaths)
+	} else {
+		redactHostProfileForMember(&serverProf)
+	}
 
 	importedMCPNames := make(map[string]bool)
 	for _, m := range h.repo.MCPServers() {
@@ -101,7 +106,12 @@ func (h *webuddyEnvHandlers) overview(c *gin.Context) {
 		if h.runnerProfiles != nil {
 			if raw, ok := h.runnerProfiles.Load(r.ID); ok {
 				if prof, ok := raw.(envprobe.HostProfile); ok {
-					markImportedKBs(&prof, importedPaths)
+					if isAdmin {
+						markImportedKBs(&prof, importedPaths)
+					} else {
+						prof.KnowledgeBases = nil
+						prof.ExternalMCPs = nil
+					}
 					item.HostProfile = &prof
 				}
 			}
@@ -115,6 +125,7 @@ func (h *webuddyEnvHandlers) overview(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{
+		"isAdmin":       isAdmin,
 		"server":        serverProf,
 		"runners":       runnersOut,
 		"importedMcps":  importedMCPList,
@@ -139,6 +150,10 @@ func markImportedKBs(prof *envprobe.HostProfile, importedPaths map[string]bool) 
 // Triggers a live 1-token CLI & Git connectivity probe on the control plane.
 // Pass ?sync=1 to wait for fresh probe results; otherwise triggers asynchronously.
 func (h *webuddyEnvHandlers) probe(c *gin.Context) {
+	if authRequired() && !h.isPlatformAdmin(c.Request) {
+		c.JSON(http.StatusForbidden, gin.H{"error": "只有平台管理员可以触发宿主机实时环境探活"})
+		return
+	}
 	if h.envProber == nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "环境探活服务未初始化"})
 		return
@@ -156,6 +171,10 @@ func (h *webuddyEnvHandlers) probe(c *gin.Context) {
 // POST /api/webuddy/env/mount-kb
 // One-click mounts a discovered .tmh knowledge base directory as a Project + Repository.
 func (h *webuddyEnvHandlers) mountKB(c *gin.Context) {
+	if authRequired() && !h.isPlatformAdmin(c.Request) {
+		c.JSON(http.StatusForbidden, gin.H{"error": "只有平台管理员可以挂载宿主机本地目录"})
+		return
+	}
 	var input struct {
 		LocalPath     string `json:"localPath"`
 		Name          string `json:"name"`
@@ -166,13 +185,13 @@ func (h *webuddyEnvHandlers) mountKB(c *gin.Context) {
 	if !decode(c, &input) {
 		return
 	}
-	lp := strings.TrimRight(strings.TrimSpace(input.LocalPath), "/")
-	if lp == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "localPath 不能为空"})
+	if strings.TrimSpace(input.LocalPath) == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请提供要挂载的本地目录路径"})
 		return
 	}
-	if st, err := os.Stat(lp); err != nil || !st.IsDir() {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "控制面本机未找到该目录（暂仅支持挂载控制面可见目录）: " + lp})
+	lp, err := validateMountKBPath(input.LocalPath)
+	if err != nil {
+		c.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
 		return
 	}
 	for _, r := range h.repo.Repositories() {
@@ -211,18 +230,24 @@ func (h *webuddyEnvHandlers) mountKB(c *gin.Context) {
 	if branch == "" {
 		branch = "main"
 	}
+	var ownerID int64
+	if user, ok := h.requestUser(c.Request, true); ok && user != nil && user.ID > 0 {
+		ownerID = user.ID
+	}
 	proj := domain.Project{
 		ID:                  slug,
 		Key:                 key,
 		Name:                name,
 		Description:         "从环境与接入中心一键挂载：" + lp,
 		Color:               "#2563eb",
+		OwnerID:             ownerID,
 		DefaultRepositoryID: rid,
 	}
 	if err := h.repo.PutProject(proj); err != nil {
 		respond(c, err)
 		return
 	}
+	_ = defaultTenantStore.bindProjectTenant(proj.ID, h.currentActiveTenant(c.Request))
 	repoObj := domain.Repository{
 		ID:            rid,
 		ProjectID:     slug,
@@ -242,6 +267,82 @@ func (h *webuddyEnvHandlers) mountKB(c *gin.Context) {
 		"repoId":      repoObj.ID,
 		"localPath":   lp,
 	})
+}
+
+func validateMountKBPath(raw string) (string, error) {
+	cleaned := filepath.Clean(strings.TrimSpace(raw))
+	if cleaned == "" || cleaned == "." {
+		return "", fmt.Errorf("localPath 不能为空")
+	}
+	if !filepath.IsAbs(cleaned) {
+		return "", fmt.Errorf("localPath 必须为绝对路径")
+	}
+	st, err := os.Stat(cleaned)
+	if err != nil || !st.IsDir() {
+		return "", fmt.Errorf("控制面本机未找到该目录（暂仅支持挂载控制面可见目录）: %s", cleaned)
+	}
+	resolved, err := filepath.EvalSymlinks(cleaned)
+	if err != nil {
+		return "", fmt.Errorf("无法解析目录路径: %v", err)
+	}
+	resolved = filepath.Clean(resolved)
+	if resolved == "/" {
+		return "", fmt.Errorf("禁止挂载根目录 /")
+	}
+	for _, blocked := range []string{"/etc", "/proc", "/sys", "/root", "/var", "/usr", "/bin", "/sbin", "/dev", "/boot", "/private/etc", "/private/var"} {
+		if resolved == blocked || strings.HasPrefix(resolved, blocked+string(filepath.Separator)) {
+			// Allow explicitly configured allowlist under /var only if caller set WEBUDDY_MOUNT_ALLOWED_ROOTS
+			if os.Getenv("WEBUDDY_MOUNT_ALLOWED_ROOTS") == "" {
+				return "", fmt.Errorf("安全策略禁止挂载系统敏感目录: %s", resolved)
+			}
+		}
+	}
+	lower := strings.ToLower(filepath.ToSlash(resolved))
+	for _, secretSeg := range []string{"/.ssh", "/.aws", "/.gnupg"} {
+		if strings.HasSuffix(lower, secretSeg) || strings.Contains(lower, secretSeg+"/") {
+			return "", fmt.Errorf("安全策略禁止挂载凭据目录: %s", resolved)
+		}
+	}
+	if allowEnv := strings.TrimSpace(os.Getenv("WEBUDDY_MOUNT_ALLOWED_ROOTS")); allowEnv != "" {
+		allowed := false
+		for _, item := range strings.Split(allowEnv, ",") {
+			root := filepath.Clean(strings.TrimSpace(item))
+			if root == "" {
+				continue
+			}
+			if r, err := filepath.EvalSymlinks(root); err == nil {
+				root = filepath.Clean(r)
+			}
+			if resolved == root || strings.HasPrefix(resolved, root+string(filepath.Separator)) {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			return "", fmt.Errorf("目录不在管理员允许的挂载白名单根目录下: %s", resolved)
+		}
+		return resolved, nil
+	}
+	var allowedRoots []string
+	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+		if r, err := filepath.EvalSymlinks(home); err == nil {
+			allowedRoots = append(allowedRoots, filepath.Clean(r))
+		} else {
+			allowedRoots = append(allowedRoots, filepath.Clean(home))
+		}
+	}
+	uploaded := resolveUploadedReposDir()
+	if r, err := filepath.EvalSymlinks(uploaded); err == nil {
+		allowedRoots = append(allowedRoots, filepath.Clean(r))
+	} else {
+		allowedRoots = append(allowedRoots, filepath.Clean(uploaded))
+	}
+	for _, root := range allowedRoots {
+		if resolved == root || strings.HasPrefix(resolved, root+string(filepath.Separator)) {
+			return resolved, nil
+		}
+	}
+	return "", fmt.Errorf("安全策略限制：仅允许挂载用户主目录或已上传代码目录下的路径: %s", resolved)
 }
 
 // POST /api/webuddy/env/import-mcp
@@ -350,4 +451,33 @@ func (h *webuddyEnvHandlers) setDefaultRunner(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true, "defaultRunnerId": rid})
+}
+
+// redactHostProfileForMember strips host filesystem paths, machine hostname,
+// external MCPs, local KBs, and gateway credentials from env overview responses
+// for non-admin users.
+func redactHostProfileForMember(p *envprobe.HostProfile) {
+	if p == nil {
+		return
+	}
+	p.Host = ""
+	p.KnowledgeBases = nil
+	p.ExternalMCPs = nil
+	p.GitRemotes = nil
+	clearTool := func(ts *envprobe.ToolStatus) {
+		ts.Path = ""
+		ts.Detail = ""
+	}
+	clearTool(&p.Toolchains.Docker)
+	clearTool(&p.Toolchains.Git)
+	clearTool(&p.Toolchains.Node)
+	clearTool(&p.Toolchains.Python)
+	clearTool(&p.Toolchains.Go)
+	clearTool(&p.Toolchains.Playwright)
+	for i := range p.CLIs {
+		p.CLIs[i].Path = ""
+		p.CLIs[i].GatewayURL = ""
+		p.CLIs[i].AuthHint = ""
+		p.CLIs[i].ProbeError = ""
+	}
 }

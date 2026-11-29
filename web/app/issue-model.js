@@ -314,6 +314,7 @@ function issueOutcome(i){
   if(issueManuallyClosed(i))return{key:'closed',short:'已关闭',title:'需求已关闭',body:'该需求已在 Webuddy 中手动关闭。如需继续修改或执行，请先重新打开。'};
   if(issueTrackerClosed(i)&&!issueMergedDelivery(i))return{key:'closed',short:'已关闭',title:gongfengIssueClosed(i)?'工蜂已关闭':'外部工作项已关闭',body:'请先在外部系统重新打开工作项，等待状态同步后再执行。'};
   if(deliveryLocked(i)){const label=deliveryLockedLabel(i);const short=label==='MR 已合入'?'已合入':label==='已合入基线'?'已合入基线':label==='关闭'?'关闭':'已交付';return{key:'closed',short,title:label,body:label==='MR 已合入'?'关联 MR 已合入默认分支。如需继续修改，请用重新触发再开一条 SOP。':label==='已合入基线'?'关联 MR 已合入集成分支，尚未进默认分支。如需继续修改，请用重新触发再开一条 SOP。':label==='关闭'?'需求已关闭。如需继续修改或执行，请用重新触发再开一条 SOP。':'SOP 已全部通过。如需继续修改，请用重新触发再开一条 SOP。'};}
+  if(String(i?.deliveryState||'').toLowerCase()==='patch_ready')return{key:'active',short:'补丁待交付',title:'补丁待交付',body:'本地/压缩包 SOP 已生成可审查改动，请在代码审查人工签收后导出 Patch 完成交付。'};
   if((i.status||'')==='done')return{key:'closed',short:stage.label==='交付闭环'?'已交付':'已完成',title:stage.label==='交付闭环'?'交付闭环':'需求已完成',body:stage.label==='交付闭环'?'SOP 已全部通过。如需继续修改，请先重新打开后再触发新的 SOP。':'需求已完成。'};
   if(clarificationNeedsConfirm(i)){
     return{key:'confirm',short:'待确认',title:'请确认澄清结论并写回原单',body:'结论已追加到平台说明。确认写回原单（追加评论）后，即可开始触发需求执行 SOP。'};
@@ -671,7 +672,9 @@ function issueCurrentStage(i){
   const multi=issueLaneStage(i);
   if(multi)return multi;
   if(run.status==='succeeded'){
-    if(String(i.deliveryState||'').toLowerCase()==='reopened')return{key:'active',label:issueStatusLabel(i.status),hint:'已重新打开，当前状态以需求状态为准'};
+    const ds=String(i.deliveryState||'').toLowerCase();
+    if(ds==='reopened')return{key:'active',label:issueStatusLabel(i.status),hint:'已重新打开，当前状态以需求状态为准'};
+    if(ds==='patch_ready')return{key:'active',label:'补丁待交付',hint:'本地/压缩包 SOP 已生成可审查改动，请在代码审查签收后导出 Patch 交付'};
     return{key:'closed',label:'交付闭环',hint:'全部节点已通过'};
   }
   const nestedWait=issueNestedWaitingStage(i);

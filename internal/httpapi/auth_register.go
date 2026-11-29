@@ -96,8 +96,12 @@ func (h *authHandlers) authRegister(c *gin.Context) {
 		return
 	}
 	u, err := h.repo.CreateLocalAccount(input.Login, input.Password, first)
-	if err == nil && !first {
-		h.joinWelcomeProject(u.ID)
+	if err == nil {
+		if first {
+			defaultTenantStore.ensureUserInDefaultTenant(u.ID, true)
+		} else {
+			defaultTenantStore.ensurePersonalTenantForUser(u.ID, u.LoginName)
+		}
 	}
 	registerMu.Unlock()
 	if errors.Is(err, repo.ErrLoginTaken) {

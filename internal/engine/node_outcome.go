@@ -360,7 +360,12 @@ func (e *Engine) finishAt(id string, generation int, status, msg string) {
 	}
 	// Resolving MRs calls Gongfeng, so it runs outside the run state lock.
 	if delivered != nil {
-		_ = e.repo.MarkIssueDeliveredFromSOPMRs(delivered.ExecutionContext.IssueID, e.deliveryMRsFromRun(*delivered), deliveredAt)
+		mrs := e.deliveryMRsFromRun(*delivered)
+		if len(mrs) == 0 && e.runUsesOnlyLocalArchiveRepos(*delivered) {
+			_ = e.repo.MarkIssuePatchReadyFromSOP(delivered.ExecutionContext.IssueID, deliveredAt)
+		} else {
+			_ = e.repo.MarkIssueDeliveredFromSOPMRs(delivered.ExecutionContext.IssueID, mrs, deliveredAt)
+		}
 	}
 	if (status == "succeeded" || status == "failed") && e.OnRunSettled != nil {
 		if settledRun, ok := e.repo.RunState(id); ok && settledRun.ExecutionContext.ParentRunID == "" {
@@ -380,6 +385,44 @@ func (e *Engine) finishAt(id string, generation int, status, msg string) {
 		}
 		e.cleanupRunWorkspace(id)
 	}
+}
+
+func (e *Engine) runUsesOnlyLocalArchiveRepos(run domain.Run) bool {
+	if e == nil || e.repo == nil {
+		return false
+	}
+	allRepos := e.repo.Repositories()
+	byID := make(map[string]domain.Repository, len(allRepos))
+	for _, r := range allRepos {
+		byID[strings.TrimSpace(r.ID)] = r
+	}
+	var matched []domain.Repository
+	for _, rc := range run.RepositoryContexts() {
+		if r, ok := byID[strings.TrimSpace(rc.RepositoryID)]; ok {
+			matched = append(matched, r)
+		}
+	}
+	if len(matched) == 0 {
+		pid := strings.TrimSpace(run.ExecutionContext.ProjectID)
+		for _, r := range allRepos {
+			if strings.TrimSpace(r.ProjectID) == pid && pid != "" {
+				matched = append(matched, r)
+			}
+		}
+	}
+	if len(matched) == 0 {
+		return false
+	}
+	for _, r := range matched {
+		if strings.EqualFold(strings.TrimSpace(r.Provider), "archive") {
+			continue
+		}
+		if strings.TrimSpace(r.CloneURL) == "" && strings.TrimSpace(r.GongfengProjectID) == "" && strings.TrimSpace(r.LocalPath) != "" {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 // hasActiveNode reports whether any node is still executing or waiting on a

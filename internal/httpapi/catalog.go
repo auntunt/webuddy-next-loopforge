@@ -45,7 +45,18 @@ func (h *catalogHandlers) canManageProjectRepositories(c *gin.Context, projectID
 
 func (h *catalogHandlers) repositories(c *gin.Context) {
 	if c.Request.Method == http.MethodGet {
-		c.JSON(200, domain.PublicRepositories(h.repo.Repositories()))
+		repos := h.repo.Repositories()
+		if authRequired() && !h.isPlatformAdmin(c.Request) {
+			visible := h.visibleProjectIDSetForRequest(c.Request)
+			filtered := make([]domain.Repository, 0, len(repos))
+			for _, rp := range repos {
+				if rp.ProjectID != "" && visible[rp.ProjectID] {
+					filtered = append(filtered, rp)
+				}
+			}
+			repos = filtered
+		}
+		c.JSON(200, domain.PublicRepositories(repos))
 		return
 	}
 	if c.Request.Method == http.MethodDelete {
@@ -332,6 +343,16 @@ func (h *catalogHandlers) agents(c *gin.Context) {
 		agents := h.repo.Agents()
 		if projectID := strings.TrimSpace(c.Query("projectId")); projectID != "" {
 			agents = filterAgentsForProject(agents, projectID)
+		}
+		if authRequired() && !h.isPlatformAdmin(c.Request) {
+			visible := h.visibleProjectIDSetForRequest(c.Request)
+			filtered := make([]domain.AgentDefinition, 0, len(agents))
+			for _, ag := range agents {
+				if ag.ProjectID == "" || visible[ag.ProjectID] {
+					filtered = append(filtered, ag)
+				}
+			}
+			agents = filtered
 		}
 		c.JSON(200, agents)
 		return
@@ -916,6 +937,16 @@ func (h *catalogHandlers) sandboxes(c *gin.Context) {
 		items := h.repo.Sandboxes()
 		if projectID := strings.TrimSpace(c.Query("projectId")); projectID != "" {
 			items = filterEnvironmentAssets(items, projectID, func(item domain.SandboxProfile) (string, bool) { return item.ProjectID, item.Shared })
+		}
+		if authRequired() && !h.isPlatformAdmin(c.Request) {
+			visible := h.visibleProjectIDSetForRequest(c.Request)
+			filtered := make([]domain.SandboxProfile, 0, len(items))
+			for _, sb := range items {
+				if sb.Shared || sb.ProjectID == "" || visible[sb.ProjectID] {
+					filtered = append(filtered, sb)
+				}
+			}
+			items = filtered
 		}
 		c.JSON(200, items)
 		return

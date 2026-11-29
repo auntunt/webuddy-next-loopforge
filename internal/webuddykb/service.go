@@ -3,16 +3,21 @@ package webuddykb
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"agentflow/internal/apperr"
+	webuddycore "agentflow/webuddy_core"
 )
 
 const DefaultTimeout = 60 * time.Second
@@ -20,9 +25,10 @@ const DefaultTimeout = 60 * time.Second
 // Service bridges LoopForge to the embedded Webuddy Python KB & Code Graph engine
 // (webuddy_core/bridge.py).
 type Service struct {
-	PythonBin  string
-	BridgePath string
-	Timeout    time.Duration
+	PythonBin    string
+	BridgePath   string
+	BridgeSource string
+	Timeout      time.Duration
 }
 
 func NewService() *Service {
@@ -30,37 +36,173 @@ func NewService() *Service {
 	if py == "" {
 		py = "python3"
 	}
+	bridgePath, bridgeSource := resolveBridgePath()
 	return &Service{
-		PythonBin:  py,
-		BridgePath: resolveBridgePath(),
-		Timeout:    DefaultTimeout,
+		PythonBin:    py,
+		BridgePath:   bridgePath,
+		BridgeSource: bridgeSource,
+		Timeout:      DefaultTimeout,
 	}
 }
 
-func resolveBridgePath() string {
+var (
+	embeddedBridgeOnce sync.Once
+	embeddedBridgePath string
+	embeddedBridgeErr  error
+)
+
+func extractEmbeddedBridge() (string, error) {
+	embeddedBridgeOnce.Do(func() {
+		h := sha256.New()
+		type embeddedFile struct {
+			rel  string
+			data []byte
+		}
+		var files []embeddedFile
+		err := fs.WalkDir(webuddycore.FS, ".", func(p string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			if d.IsDir() {
+				return nil
+			}
+			raw, readErr := fs.ReadFile(webuddycore.FS, p)
+			if readErr != nil {
+				return readErr
+			}
+			h.Write([]byte(p))
+			h.Write([]byte{0})
+			h.Write(raw)
+			h.Write([]byte{0})
+			files = append(files, embeddedFile{rel: p, data: raw})
+			return nil
+		})
+		if err != nil {
+			embeddedBridgeErr = err
+			return
+		}
+		digest := hex.EncodeToString(h.Sum(nil))
+		targetDir := filepath.Join(os.TempDir(), "webuddy-core-"+digest[:12])
+		bridgeFile := filepath.Join(targetDir, "bridge.py")
+		sentinel := filepath.Join(targetDir, ".ready")
+		if st, err := os.Stat(sentinel); err == nil && !st.IsDir() {
+			if bst, bErr := os.Stat(bridgeFile); bErr == nil && !bst.IsDir() {
+				embeddedBridgePath = bridgeFile
+				return
+			}
+		}
+
+		stageDir, err := os.MkdirTemp(os.TempDir(), "webuddy-core-stage-*")
+		if err != nil {
+			embeddedBridgeErr = err
+			return
+		}
+		defer os.RemoveAll(stageDir)
+
+		for _, f := range files {
+			dest := filepath.Join(stageDir, filepath.FromSlash(f.rel))
+			if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+				embeddedBridgeErr = err
+				return
+			}
+			if err := os.WriteFile(dest, f.data, 0o644); err != nil {
+				embeddedBridgeErr = err
+				return
+			}
+		}
+		if err := os.WriteFile(filepath.Join(stageDir, ".ready"), []byte(digest+"\n"), 0o644); err != nil {
+			embeddedBridgeErr = err
+			return
+		}
+
+		if err := os.Rename(stageDir, targetDir); err != nil {
+			// Another process/goroutine may have initialized targetDir concurrently; reuse if ready, otherwise overwrite files cleanly.
+			if st, sErr := os.Stat(sentinel); sErr != nil || st.IsDir() {
+				for _, f := range files {
+					dest := filepath.Join(targetDir, filepath.FromSlash(f.rel))
+					if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+						embeddedBridgeErr = err
+						return
+					}
+					if err := os.WriteFile(dest, f.data, 0o644); err != nil {
+						embeddedBridgeErr = err
+						return
+					}
+				}
+				_ = os.WriteFile(sentinel, []byte(digest+"\n"), 0o644)
+			}
+		}
+		if bst, bErr := os.Stat(bridgeFile); bErr != nil || bst.IsDir() {
+			embeddedBridgeErr = fmt.Errorf("embedded bridge.py missing after extract: %v", bErr)
+			return
+		}
+		embeddedBridgePath = bridgeFile
+	})
+	return embeddedBridgePath, embeddedBridgeErr
+}
+
+func resolveBridgePath() (string, string) {
 	if custom := strings.TrimSpace(os.Getenv("WEBUDDY_CORE_DIR")); custom != "" {
-		return filepath.Join(custom, "bridge.py")
+		return filepath.Join(custom, "bridge.py"), "env"
 	}
-	candidates := []string{
+	cwdCandidates := []string{
 		"webuddy_core/bridge.py",
 		"../webuddy_core/bridge.py",
 		"../../webuddy_core/bridge.py",
 	}
-	if exe, err := os.Executable(); err == nil {
-		dir := filepath.Dir(exe)
-		candidates = append(candidates,
-			filepath.Join(dir, "webuddy_core", "bridge.py"),
-			filepath.Join(dir, "..", "..", "webuddy_core", "bridge.py"),
-		)
-	}
-	for _, c := range candidates {
+	for _, c := range cwdCandidates {
 		if abs, err := filepath.Abs(c); err == nil {
 			if st, err := os.Stat(abs); err == nil && !st.IsDir() {
-				return abs
+				return abs, "cwd"
 			}
 		}
 	}
-	return "webuddy_core/bridge.py"
+	if exe, err := os.Executable(); err == nil {
+		dir := filepath.Dir(exe)
+		exeCandidates := []string{
+			filepath.Join(dir, "webuddy_core", "bridge.py"),
+			filepath.Join(dir, "..", "webuddy_core", "bridge.py"),
+			filepath.Join(dir, "..", "..", "webuddy_core", "bridge.py"),
+		}
+		for _, c := range exeCandidates {
+			if abs, err := filepath.Abs(c); err == nil {
+				if st, err := os.Stat(abs); err == nil && !st.IsDir() {
+					return abs, "exe"
+				}
+			}
+		}
+	}
+	if extracted, err := extractEmbeddedBridge(); err == nil && extracted != "" {
+		return extracted, "embedded"
+	}
+	return "webuddy_core/bridge.py", "missing"
+}
+
+// HealthStatus reports whether the embedded Python KB bridge script is reachable
+// along with its resolution source (env | cwd | exe | embedded | missing).
+func (s *Service) HealthStatus() (bool, string, string) {
+	p := strings.TrimSpace(s.BridgePath)
+	src := strings.TrimSpace(s.BridgeSource)
+	if src == "" {
+		src = "custom"
+	}
+	if p == "" {
+		return false, "bridge path is empty", src
+	}
+	st, err := os.Stat(p)
+	if err != nil {
+		return false, fmt.Sprintf("webuddy_core bridge missing at %s: %v", p, err), src
+	}
+	if st.IsDir() {
+		return false, fmt.Sprintf("webuddy_core bridge path is a directory: %s", p), src
+	}
+	return true, "", src
+}
+
+// HealthCheck reports whether the embedded Python KB bridge script is reachable.
+func (s *Service) HealthCheck() (bool, string) {
+	ok, reason, _ := s.HealthStatus()
+	return ok, reason
 }
 
 func (s *Service) runJSON(ctx context.Context, args ...string) (json.RawMessage, error) {

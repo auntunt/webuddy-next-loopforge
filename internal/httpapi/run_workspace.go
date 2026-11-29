@@ -133,9 +133,8 @@ type workspaceCommitFile struct {
 const workspaceLogLimit = 80
 
 func (h *runsHandlers) runWorkspace(c *gin.Context) {
-	run, ok := h.repo.RunState(c.Param("id"))
+	run, ok := h.requireRunReader(c, c.Param("id"))
 	if !ok {
-		c.JSON(http.StatusNotFound, map[string]string{"error": "run not found"})
 		return
 	}
 	if !run.WorkspaceCleanedAt.IsZero() {
@@ -629,10 +628,16 @@ func collectWorkspaceGitRepositories(root string, run domain.Run) []string {
 
 func workspaceRepositoryRoots(root string, run domain.Run) []struct{ path, label string } {
 	repositories := run.RepositoryContexts()
-	if len(repositories) == 0 {
-		return []struct{ path, label string }{{root, ""}}
+	result := make([]struct{ path, label string }, 0, len(repositories)+2)
+	seen := make(map[string]bool, len(repositories)+2)
+	add := func(path, label string) {
+		clean := filepath.Clean(path)
+		if seen[clean] {
+			return
+		}
+		seen[clean] = true
+		result = append(result, struct{ path, label string }{clean, label})
 	}
-	result := make([]struct{ path, label string }, 0, len(repositories))
 	for _, repository := range repositories {
 		dir := filepath.Clean(filepath.FromSlash(repository.WorkspaceDir))
 		if dir == "." {
@@ -641,7 +646,26 @@ func workspaceRepositoryRoots(root string, run domain.Run) []struct{ path, label
 		if dir == ".." || strings.HasPrefix(dir, ".."+string(filepath.Separator)) {
 			continue
 		}
-		result = append(result, struct{ path, label string }{filepath.Join(root, dir), filepath.ToSlash(dir)})
+		add(filepath.Join(root, dir), filepath.ToSlash(dir))
+	}
+	// Discover ad-hoc git clones inside the workspace root or its immediate subdirs so
+	// agent edits committed/unstaged after `git clone` show up in the Changes panel.
+	if _, err := os.Stat(filepath.Join(root, ".git")); err == nil {
+		add(root, "")
+	}
+	if entries, err := os.ReadDir(root); err == nil {
+		for _, entry := range entries {
+			if !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
+				continue
+			}
+			sub := filepath.Join(root, entry.Name())
+			if _, err := os.Stat(filepath.Join(sub, ".git")); err == nil {
+				add(sub, entry.Name())
+			}
+		}
+	}
+	if len(result) == 0 && len(repositories) == 0 {
+		return []struct{ path, label string }{{root, ""}}
 	}
 	return result
 }

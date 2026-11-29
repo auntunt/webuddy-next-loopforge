@@ -10,6 +10,13 @@ import (
 // StartConversationWorkspace allocates an idle workspace, never an SOP scheduler
 // or a group of role tasks. Docker definitions are frozen by the normal run builder.
 func (e *Engine) StartConversationWorkspace(input string, actor domain.TelemetryContext, sandboxID string) (domain.Run, error) {
+	return e.StartConversationWorkspaceWithRepositories(input, actor, sandboxID, nil)
+}
+
+// StartConversationWorkspaceWithRepositories allocates an idle workspace with
+// optional pre-bound repositories (such as archive uploads that have no remote
+// cloneUrl so the platform checks them out directly into the workspace).
+func (e *Engine) StartConversationWorkspaceWithRepositories(input string, actor domain.TelemetryContext, sandboxID string, repositories []domain.RepositoryContext) (domain.Run, error) {
 	if strings.TrimSpace(input) == "" {
 		return domain.Run{}, fmt.Errorf("请填写工作区目标")
 	}
@@ -25,5 +32,5 @@ func (e *Engine) StartConversationWorkspace(input string, actor domain.Telemetry
 		return domain.Run{}, err
 	}
 	wf := domain.WorkflowDefinition{ID: domain.ConversationWorkspaceWorkflowID, Name: "对话工作区", Version: 1, ProjectID: actor.ProjectID, SandboxProfileID: sandboxID, Nodes: []domain.WorkflowNode{}, Edges: []domain.WorkflowEdge{}}
-	return e.startWorkflowDefinition(wf, input, nil, actor, true)
+	return e.startWorkflowDefinition(wf, input, repositories, actor, true)
 }

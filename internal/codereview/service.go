@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"os"
 	"os/exec"
 	"regexp"
 	"strings"
@@ -20,7 +21,34 @@ import (
 // PartSize mirrors Webuddy's code_review.py PART_SIZE = 14000.
 const PartSize = 14000
 
-var binaryFileLineRE = regexp.MustCompile(`(?m)^Binary files .* differ$`)
+const gitEmptyTreeHash = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
+var (
+	binaryFileLineRE   = regexp.MustCompile(`(?m)^Binary files .* differ$`)
+	hardcodedSecretRE  = regexp.MustCompile(`(sk_live_[A-Za-z0-9]{8,}|AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{20,}|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----)`)
+	tmhDiffExcludeArgs = []string{"--", ".", ":!.tmh", ":!.tmh/**", ":!**/.tmh/**"}
+	// Shared noisy-file exclusions used both during AI review batching and freshness checks.
+	excludeNoisyDiffFiles = []string{
+		"--", ".",
+		":!package-lock.json", ":!**/package-lock.json",
+		":!pnpm-lock.yaml", ":!**/pnpm-lock.yaml",
+		":!yarn.lock", ":!**/yarn.lock",
+		":!go.sum", ":!**/go.sum",
+		":!Cargo.lock", ":!**/Cargo.lock",
+		":!poetry.lock", ":!**/poetry.lock",
+		":!.DS_Store", ":!**/.DS_Store",
+		":!*.png", ":!**/*.png",
+		":!*.jpg", ":!**/*.jpg",
+		":!*.jpeg", ":!**/*.jpeg",
+		":!*.gif", ":!**/*.gif",
+		":!*.ico", ":!**/*.ico",
+		":!*.webp", ":!**/*.webp",
+		":!*.woff", ":!**/*.woff",
+		":!*.woff2", ":!**/*.woff2",
+		":!*.ttf", ":!**/*.ttf",
+		":!.tmh", ":!.tmh/**", ":!**/.tmh/**",
+	}
+)
 
 // Store is the persistence contract for the CodeReview domain.
 type Store interface {
@@ -187,10 +215,10 @@ func BuildBatchPrompt(index, total int, header, text string) string {
 	return fmt.Sprintf(
 		"审查分批 %d/%d：%s\n仅对本批及其调用关系形成结论；可只读查看工作树核对上下文。"+
 			"不要修改代码或把代码阅读当作实测。不相关验收项不填入 ac，不能以未阅读部分推断通过。\n"+
-			"阻断问题须写明文件、行号、触发条件和实际影响，区分本次引入与既有问题；安全边界、权限和数据写入优先检查。"+
+			"阻断问题须写明文件、行号、触发条件和实际影响，区分本次引入与既有问题；安全边界、权限、硬编码密钥/凭证（必须定级为阻断 blocking）和数据写入优先检查。"+
 			"复审仅追踪尚未解决的问题及新差异，不重复已解决项，不以风格建议阻断交付。\n"+
 			"重新核对本批影响到的新需求、旧功能和不变约束，在 scope 中分别用 new、regression、invariants 数组记录验收项编号和依据；缺少检查写入 gaps，不得推断已覆盖。"+
-			"若未提供验收项清单（全量或独立代码审查），请基于代码安全、权限、数据一致性与逻辑边界直接判定：发现阻断缺陷输出 fail，未发现阻断缺陷输出 pass（不要仅因缺少验收项编号而输出 unknown）。\n%s",
+			"若未提供验收项清单（全量或独立代码审查），请基于代码安全、权限、硬编码密钥、数据一致性与逻辑边界直接判定：发现阻断缺陷输出 fail，未发现阻断缺陷输出 pass（不要仅因缺少验收项编号而输出 unknown）。\n%s",
 		index, total, header, text,
 	)
 }
@@ -302,33 +330,44 @@ type CreateReviewInput struct {
 	Cause       string                `json:"cause"`
 	Guide       string                `json:"guide"`
 	PartVerdict []string              `json:"partVerdicts"`
+	ManualEntry bool                  `json:"-"`
 }
 
 // CreateReview splits the complete diff into tamper-evident batches, verifies
 // base commit integrity and binary patches, and persists the review record.
 func (s *Service) CreateReview(ctx context.Context, input CreateReviewInput, actor string) (domain.CodeReviewRecord, error) {
 	diff := input.Diff
+	providedDiff := strings.TrimSpace(diff) != ""
 	baseCommit := strings.TrimSpace(input.BaseRef)
 	headCommit := strings.TrimSpace(input.HeadRef)
 	repoPath := strings.TrimSpace(input.RepoPath)
 
-	if strings.TrimSpace(diff) == "" && repoPath != "" {
+	if providedDiff {
+		// Caller-supplied raw diff text is unverified against git history and must never masquerade as commit-bound.
+		baseCommit = "manual-diff"
+		headCommit = ""
+	} else if repoPath != "" {
 		if baseCommit == "" {
 			baseCommit = "HEAD~1"
 		}
 		if headCommit == "" {
 			headCommit = "HEAD"
 		}
+		origBase := baseCommit
 		var err error
-		baseCommit, err = gitOutput(ctx, repoPath, "rev-parse", baseCommit)
+		baseCommit, err = gitOutput(ctx, repoPath, "rev-parse", "--verify", "--end-of-options", origBase+"^{commit}")
 		if err != nil {
-			return domain.CodeReviewRecord{}, apperr.New(apperr.Invalid, "无法解析基准提交: "+err.Error())
+			if origBase == "HEAD~1" {
+				baseCommit = gitEmptyTreeHash
+			} else {
+				return domain.CodeReviewRecord{}, apperr.New(apperr.Invalid, "无法解析基准提交: "+err.Error())
+			}
 		}
-		headCommit, err = gitOutput(ctx, repoPath, "rev-parse", headCommit)
+		headCommit, err = gitOutput(ctx, repoPath, "rev-parse", "--verify", "--end-of-options", headCommit+"^{commit}")
 		if err != nil {
 			return domain.CodeReviewRecord{}, apperr.New(apperr.Invalid, "无法解析目标提交: "+err.Error())
 		}
-		diff, err = gitOutputRaw(ctx, repoPath, "diff", baseCommit+".."+headCommit)
+		diff, err = gitOutputRaw(ctx, repoPath, gitDiffRangeArgs(baseCommit, headCommit, tmhDiffExcludeArgs...)...)
 		if err != nil {
 			return domain.CodeReviewRecord{}, apperr.New(apperr.Invalid, "获取 git diff 失败: "+err.Error())
 		}
@@ -336,6 +375,20 @@ func (s *Service) CreateReview(ctx context.Context, input CreateReviewInput, act
 
 	if strings.TrimSpace(diff) == "" {
 		return domain.CodeReviewRecord{}, apperr.New(apperr.Invalid, "请提供 Unified Diff 内容，或指定有效的本地 Git 仓库与提交范围")
+	}
+
+	blocking := cleanStrings(input.Blocking)
+	for _, secMsg := range DetectHardcodedSecretsInDiff(diff) {
+		already := false
+		for _, bItem := range blocking {
+			if strings.Contains(bItem, strings.SplitN(secMsg, " ", 2)[0]) && (strings.Contains(strings.ToLower(bItem), "secret") || strings.Contains(bItem, "密钥") || strings.Contains(bItem, "凭证")) {
+				already = true
+				break
+			}
+		}
+		if !already {
+			blocking = append(blocking, secMsg)
+		}
 	}
 
 	batches := SplitDiffParts(diff, PartSize)
@@ -348,11 +401,16 @@ func (s *Service) CreateReview(ctx context.Context, input CreateReviewInput, act
 
 	defaultPartVerdict := normalizeVerdict(input.Verdict)
 	if defaultPartVerdict == "" {
-		if len(input.Blocking) > 0 {
+		if len(blocking) > 0 {
 			defaultPartVerdict = "fail"
+		} else if input.ManualEntry {
+			defaultPartVerdict = "unknown"
 		} else {
 			defaultPartVerdict = "pass"
 		}
+	}
+	if input.ManualEntry && defaultPartVerdict == "pass" {
+		defaultPartVerdict = "unknown"
 	}
 
 	for i, b := range batches {
@@ -361,6 +419,9 @@ func (s *Service) CreateReview(ctx context.Context, input CreateReviewInput, act
 			if norm := normalizeVerdict(input.PartVerdict[i]); norm != "" {
 				pv = norm
 			}
+		}
+		if input.ManualEntry && pv == "pass" {
+			pv = "unknown"
 		}
 		if pv == "fail" {
 			hasFail = true
@@ -381,16 +442,20 @@ func (s *Service) CreateReview(ctx context.Context, input CreateReviewInput, act
 	if binary {
 		uncovered = append(uncovered, "二进制内容需专门验证")
 	}
+	if input.ManualEntry && !hasFail && len(blocking) == 0 {
+		allResolved = false
+		uncovered = append(uncovered, "手动录入审查记录不可直接标记为 pass，须经独立 AI 审查或人工复核签收")
+	}
 
-	complete := allResolved && !binary
+	complete := allResolved && !binary && !input.ManualEntry
 	verdict := "unknown"
-	if hasFail || len(input.Blocking) > 0 {
+	if hasFail || len(blocking) > 0 {
 		verdict = "fail"
-	} else if complete {
+	} else if complete && !input.ManualEntry {
 		verdict = "pass"
 	}
 
-	vagueFail := verdict == "fail" && len(input.Blocking) == 0 && strings.TrimSpace(input.Cause) == ""
+	vagueFail := verdict == "fail" && len(blocking) == 0 && strings.TrimSpace(input.Cause) == ""
 
 	writer := strings.TrimSpace(input.Writer)
 	if writer == "" {
@@ -411,6 +476,12 @@ func (s *Service) CreateReview(ctx context.Context, input CreateReviewInput, act
 	if baseCommit == "" {
 		baseCommit = "manual-diff"
 	}
+	source := "ai"
+	diffExec := reviewer != writer
+	if input.ManualEntry {
+		source = "manual"
+		diffExec = false
+	}
 
 	rec := domain.CodeReviewRecord{
 		ID:                s.newID(),
@@ -418,6 +489,7 @@ func (s *Service) CreateReview(ctx context.Context, input CreateReviewInput, act
 		IssueID:           strings.TrimSpace(input.IssueID),
 		RunID:             strings.TrimSpace(input.RunID),
 		Title:             title,
+		Source:            source,
 		RepoPath:          repoPath,
 		BaseCommit:        baseCommit,
 		HeadCommit:        headCommit,
@@ -427,7 +499,7 @@ func (s *Service) CreateReview(ctx context.Context, input CreateReviewInput, act
 		Writer:            writer,
 		Reviewer:          reviewer,
 		Model:             strings.TrimSpace(input.Model),
-		DifferentExecutor: reviewer != writer,
+		DifferentExecutor: diffExec,
 		Verdict:           verdict,
 		VagueFail:         vagueFail,
 		Complete:          complete,
@@ -435,7 +507,7 @@ func (s *Service) CreateReview(ctx context.Context, input CreateReviewInput, act
 		TotalParts:        len(batches),
 		Parts:             parts,
 		Uncovered:         nonNilSlice(uncovered),
-		Blocking:          cleanStrings(input.Blocking),
+		Blocking:          blocking,
 		Advisory:          cleanStrings(input.Advisory),
 		AC:                nonNilAC(input.AC),
 		Scope:             input.Scope,
@@ -462,9 +534,136 @@ func (s *Service) ListReviews(projectID string, limit int) []domain.CodeReviewRe
 
 // ReviewDetail returns a review, its immutable feedback snapshot, and all feedback rows.
 type ReviewDetail struct {
-	Review   domain.CodeReviewRecord    `json:"review"`
-	Snapshot *domain.CodeReviewSnapshot `json:"snapshot"`
-	Feedback []domain.CodeReviewFeedback `json:"feedback"`
+	Review             domain.CodeReviewRecord     `json:"review"`
+	Snapshot           *domain.CodeReviewSnapshot  `json:"snapshot"`
+	Feedback           []domain.CodeReviewFeedback `json:"feedback"`
+	Stale              bool                        `json:"stale,omitempty"`
+	StaleReason        string                      `json:"staleReason,omitempty"`
+	PeerReviewRequired bool                        `json:"peerReviewRequired,omitempty"`
+}
+
+func gitDiffRangeArgs(baseCommit, headCommit string, extra ...string) []string {
+	baseArgs := []string{"-c", "core.fsmonitor=", "diff", "--no-ext-diff", "--no-textconv"}
+	if baseCommit == gitEmptyTreeHash {
+		baseArgs = append(baseArgs, gitEmptyTreeHash, headCommit)
+	} else {
+		baseArgs = append(baseArgs, baseCommit+".."+headCommit)
+	}
+	return append(baseArgs, extra...)
+}
+
+// VerifyFreshness checks whether the repository referenced by rec still matches the
+// reviewed snapshot (same HEAD commit, clean working tree outside .tmh/, matching diff digest).
+func (s *Service) VerifyFreshness(ctx context.Context, rec domain.CodeReviewRecord) (bool, string) {
+	repoPath := strings.TrimSpace(rec.RepoPath)
+	headCommit := strings.TrimSpace(rec.HeadCommit)
+	baseCommit := strings.TrimSpace(rec.BaseCommit)
+	if repoPath == "" || headCommit == "" || baseCommit == "manual-diff" {
+		return false, ""
+	}
+	if _, err := os.Stat(repoPath); err != nil {
+		return true, "审查关联仓库目录已不存在或被移动，签收与交付凭证已失效，请重新发起代码审查"
+	}
+	curHead, err := gitOutput(ctx, repoPath, "-c", "core.fsmonitor=", "rev-parse", "--verify", "--end-of-options", "HEAD^{commit}")
+	if err != nil {
+		return true, "无法校验审查关联仓库当前 HEAD，签收凭证已失效，请重新发起代码审查"
+	}
+	if curHead != headCommit {
+		shortCur := curHead
+		if len(shortCur) > 10 {
+			shortCur = shortCur[:10]
+		}
+		shortRec := headCommit
+		if len(shortRec) > 10 {
+			shortRec = shortRec[:10]
+		}
+		return true, fmt.Sprintf("代码仓库已变更（审查基于 %s，当前 HEAD 为 %s），历史签收已失效，请重新发起代码审查", shortRec, shortCur)
+	}
+	statusOut, statusErr := gitOutput(ctx, repoPath, append([]string{"-c", "core.fsmonitor=", "status", "--porcelain"}, tmhDiffExcludeArgs...)...)
+	if statusErr == nil && strings.TrimSpace(statusOut) != "" {
+		return true, "代码仓库存在未提交的工作区修改，历史签收已失效，请提交并重新发起代码审查"
+	}
+	if rec.DiffSHA256 != "" && baseCommit != "" {
+		matched := false
+		for _, excludes := range [][]string{tmhDiffExcludeArgs, excludeNoisyDiffFiles} {
+			if diff, diffErr := gitOutputRaw(ctx, repoPath, gitDiffRangeArgs(baseCommit, headCommit, excludes...)...); diffErr == nil {
+				if sha256Hex(diff) == rec.DiffSHA256 {
+					matched = true
+					break
+				}
+			}
+		}
+		if !matched {
+			return true, "代码差异摘要与审查快照不一致，历史签收已失效，请重新发起代码审查"
+		}
+	}
+	return false, ""
+}
+
+// DetectHardcodedSecretsInDiff deterministically scans added diff lines for
+// high-confidence leaked credentials so automated reviews always flag them as blocking.
+func DetectHardcodedSecretsInDiff(diff string) []string {
+	var hits []string
+	seen := make(map[string]bool)
+	curFile := "diff"
+	for _, line := range strings.Split(diff, "\n") {
+		if strings.HasPrefix(line, "diff --git ") {
+			fields := strings.Fields(line)
+			if len(fields) >= 4 {
+				curFile = strings.TrimPrefix(fields[3], "b/")
+			}
+			continue
+		}
+		if !strings.HasPrefix(line, "+") || strings.HasPrefix(line, "+++") {
+			continue
+		}
+		if m := hardcodedSecretRE.FindString(line[1:]); m != "" {
+			msg := fmt.Sprintf("%s 发现疑似硬编码密钥/私钥凭证（自动安全阻断）", curFile)
+			if !seen[msg] {
+				seen[msg] = true
+				hits = append(hits, msg)
+			}
+		}
+	}
+	return hits
+}
+
+// VerifyBranchHead checks that sourceBranch in rec.RepoPath still resolves to rec.HeadCommit.
+func (s *Service) VerifyBranchHead(ctx context.Context, rec domain.CodeReviewRecord, branch string) (bool, string) {
+	repoPath := strings.TrimSpace(rec.RepoPath)
+	headCommit := strings.TrimSpace(rec.HeadCommit)
+	baseCommit := strings.TrimSpace(rec.BaseCommit)
+	branch = strings.TrimSpace(branch)
+	if repoPath == "" || headCommit == "" || branch == "" || baseCommit == "manual-diff" {
+		return false, "当前代码审查未绑定真实仓库提交（缺少 headCommit 或为 manual-diff），无法校验交付源分支一致性，已拦截 PR 提交"
+	}
+	resolved, err := gitOutput(ctx, repoPath, "-c", "core.fsmonitor=", "rev-parse", "--verify", "--end-of-options", branch+"^{commit}")
+	if err != nil {
+		return false, fmt.Sprintf("无法校验交付源分支 %q 的提交与审查快照一致性: %v", branch, err)
+	}
+	if resolved != headCommit {
+		return false, fmt.Sprintf("交付源分支 %q 最新提交 (%s) 与代码审查绑定提交 (%s) 不一致，已拦截 PR 提交", branch, resolved[:min(10, len(resolved))], headCommit[:min(10, len(headCommit))])
+	}
+	return true, ""
+}
+
+// ExportBinaryDiff returns the full git unified diff (including --binary) for rec,
+// excluding internal .tmh/ artifacts so `git apply --check` applies cleanly.
+func (s *Service) ExportBinaryDiff(ctx context.Context, rec domain.CodeReviewRecord) (string, error) {
+	repoPath := strings.TrimSpace(rec.RepoPath)
+	baseCommit := strings.TrimSpace(rec.BaseCommit)
+	headCommit := strings.TrimSpace(rec.HeadCommit)
+	if repoPath == "" || baseCommit == "" || baseCommit == "manual-diff" || headCommit == "" {
+		return "", nil
+	}
+	args := []string{"-c", "core.fsmonitor=", "diff", "--no-ext-diff", "--no-textconv", "--binary"}
+	if baseCommit == gitEmptyTreeHash {
+		args = append(args, gitEmptyTreeHash, headCommit)
+	} else {
+		args = append(args, baseCommit+".."+headCommit)
+	}
+	args = append(args, tmhDiffExcludeArgs...)
+	return gitOutputRaw(ctx, repoPath, args...)
 }
 
 func (s *Service) GetReview(id string) (ReviewDetail, error) {
@@ -589,24 +788,46 @@ func (s *Service) SaveFeedback(reviewID, actor string, isHuman bool, input Feedb
 // FeedbackSummary computes project-level review effectiveness metrics matching
 // Webuddy's review_feedback.summary().
 func (s *Service) FeedbackSummary(projectID string) domain.CodeReviewFeedbackSummary {
+	return s.FeedbackSummaryWithOptions(projectID, false)
+}
+
+// FeedbackSummaryWithOptions computes project-level review effectiveness metrics
+// and optionally excludes self-feedback submitted by the review creator/writer.
+func (s *Service) FeedbackSummaryWithOptions(projectID string, excludeAuthor bool) domain.CodeReviewFeedbackSummary {
 	rows := s.store.CodeReviewFeedbacksByProject(strings.TrimSpace(projectID))
 	var selected []domain.CodeReviewFeedback
 	seen := make(map[string]struct{})
-	bindings := make(map[string]string)
+	type reviewMeta struct {
+		binding   string
+		createdBy string
+		writer    string
+	}
+	metaByReview := make(map[string]reviewMeta)
 
 	for _, row := range rows {
 		key := row.ReviewID + "\x00" + row.Actor
 		if _, dup := seen[key]; dup {
 			continue
 		}
-		b, loaded := bindings[row.ReviewID]
+		meta, loaded := metaByReview[row.ReviewID]
 		if !loaded {
 			if rec, ok := s.store.CodeReview(row.ReviewID); ok {
-				b = rec.Binding
+				if stale, _ := s.VerifyFreshness(context.Background(), rec); !stale {
+					meta = reviewMeta{
+						binding:   rec.Binding,
+						createdBy: strings.TrimSpace(rec.CreatedBy),
+						writer:    strings.TrimSpace(rec.Writer),
+					}
+				}
 			}
-			bindings[row.ReviewID] = b
+			metaByReview[row.ReviewID] = meta
 		}
-		if b != "" && row.Binding == b {
+		if excludeAuthor && meta.binding != "" {
+			if actor := strings.TrimSpace(row.Actor); actor != "" && (strings.EqualFold(actor, meta.createdBy) || strings.EqualFold(actor, meta.writer)) {
+				continue
+			}
+		}
+		if meta.binding != "" && row.Binding == meta.binding {
 			row.Current = true
 			selected = append(selected, row)
 			seen[key] = struct{}{}

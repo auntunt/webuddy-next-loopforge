@@ -49,7 +49,7 @@ func (h *assistantHandlers) workbenchProjectAllowed(c *gin.Context, projectID st
 }
 
 func workbenchProjectAllowsUser(p domain.Project, userID int64, platformAdmin bool) bool {
-	if platformAdmin || p.OwnerID == userID || (p.OwnerID == 0 && len(p.Members) == 0) {
+	if platformAdmin || (userID > 0 && p.OwnerID == userID) {
 		return true
 	}
 	for _, m := range p.Members {

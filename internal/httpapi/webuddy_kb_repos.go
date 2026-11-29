@@ -105,7 +105,10 @@ func (h *webuddyKBHandlers) repos(c *gin.Context) {
 			IsGit:       ig,
 		})
 	}
-	host, _ := os.Hostname()
+	host := ""
+	if !authRequired() || h.isPlatformAdmin(c.Request) {
+		host, _ = os.Hostname()
+	}
 	c.JSON(http.StatusOK, gin.H{"host": host, "repos": items})
 }
 
@@ -113,6 +116,10 @@ func (h *webuddyKBHandlers) repos(c *gin.Context) {
 // Opens the native OS folder chooser (macOS Finder) so users select a local repo
 // instead of typing filesystem paths.
 func (h *webuddyKBHandlers) pickFolder(c *gin.Context) {
+	if authRequired() && !h.isPlatformAdmin(c.Request) {
+		c.JSON(http.StatusForbidden, gin.H{"error": "只有平台管理员可以打开宿主机目录选择器"})
+		return
+	}
 	if runtime.GOOS != "darwin" {
 		c.JSON(http.StatusNotImplemented, gin.H{"error": "原生文件夹选择器当前仅支持 macOS"})
 		return

@@ -153,8 +153,8 @@ func tenantMemberRole(t Tenant, userID int64) (string, bool) {
 	return "", false
 }
 
-// ensureUserInDefaultTenant lazily adds legacy users who belong to no tenant yet
-// into the default tenant so existing deployments stay seamless.
+// ensureUserInDefaultTenant lazily adds legacy or admin users who belong to no
+// tenant yet into the default tenant.
 func (s *tenantStore) ensureUserInDefaultTenant(userID int64, isPlatformAdmin bool) {
 	if userID <= 0 {
 		return
@@ -186,6 +186,73 @@ func (s *tenantStore) ensureUserInDefaultTenant(userID int64, isPlatformAdmin bo
 		s.state.UserActiveTenant[userID] = DefaultTenantID
 	}
 	_ = s.saveLocked()
+}
+
+// ensurePersonalTenantForUser creates an isolated personal workspace tenant for
+// a newly registered / non-default user who belongs to no tenant yet.
+func (s *tenantStore) ensurePersonalTenantForUser(userID int64, loginName string) string {
+	if userID <= 0 {
+		return DefaultTenantID
+	}
+	s.ensureLoaded()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for id, t := range s.state.Tenants {
+		if _, ok := tenantMemberRole(t, userID); ok {
+			if active := strings.TrimSpace(s.state.UserActiveTenant[userID]); active != "" {
+				if at, okActive := s.state.Tenants[active]; okActive {
+					if _, mem := tenantMemberRole(at, userID); mem {
+						return active
+					}
+				}
+			}
+			s.state.UserActiveTenant[userID] = id
+			_ = s.saveLocked()
+			return id
+		}
+	}
+	tid := fmt.Sprintf("tenant-personal-%d", userID)
+	now := time.Now().UTC().Format(time.RFC3339)
+	label := strings.TrimSpace(loginName)
+	if label == "" {
+		label = fmt.Sprintf("user-%d", userID)
+	}
+	if existing, exists := s.state.Tenants[tid]; exists {
+		existing.OwnerID = userID
+		existing.Members = append(existing.Members, TenantMember{UserID: userID, Role: "owner", JoinedAt: now})
+		existing.UpdatedAt = now
+		s.state.Tenants[tid] = existing
+	} else {
+		s.state.Tenants[tid] = Tenant{
+			ID:              tid,
+			Name:            label + " 的个人空间",
+			Slug:            fmt.Sprintf("personal-%d", userID),
+			Description:     "个人隔离工作空间",
+			OwnerID:         userID,
+			Members:         []TenantMember{{UserID: userID, Role: "owner", JoinedAt: now}},
+			InviteCode:      randomInviteCode(),
+			PresetSOPPolicy: "inherit_all",
+			CreatedAt:       now,
+			UpdatedAt:       now,
+		}
+	}
+	s.state.UserActiveTenant[userID] = tid
+	_ = s.saveLocked()
+	return tid
+}
+
+// ensureUserTenantMembership places platform admins and legacy default-project
+// owners/members into default if they have no tenant yet; everyone else gets
+// an isolated personal tenant instead of joining default.
+func (s *tenantStore) ensureUserTenantMembership(userID int64, loginName string, isPlatformAdmin, hasDefaultProject bool) string {
+	if userID <= 0 {
+		return DefaultTenantID
+	}
+	if isPlatformAdmin || hasDefaultProject {
+		s.ensureUserInDefaultTenant(userID, isPlatformAdmin)
+		return s.activeTenantForUser(userID, isPlatformAdmin)
+	}
+	return s.ensurePersonalTenantForUser(userID, loginName)
 }
 
 func (s *tenantStore) projectTenant(projectID string) string {
@@ -257,7 +324,11 @@ func (s *tenantStore) activeTenantForUser(userID int64, isPlatformAdmin bool) st
 	if userID <= 0 {
 		return DefaultTenantID
 	}
-	s.ensureUserInDefaultTenant(userID, isPlatformAdmin)
+	if isPlatformAdmin {
+		s.ensureUserInDefaultTenant(userID, true)
+	} else {
+		s.ensurePersonalTenantForUser(userID, "")
+	}
 	s.ensureLoaded()
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -329,6 +400,26 @@ func isCanonicalPresetWorkflowID(id string) bool {
 
 // ---------- deps tenant-aware scoping helpers ----------
 
+func (d deps) userHasDefaultTenantProject(userID int64) bool {
+	if userID <= 0 || d.repo == nil {
+		return false
+	}
+	for _, p := range d.repo.Projects() {
+		if defaultTenantStore.projectTenant(p.ID) != DefaultTenantID {
+			continue
+		}
+		if p.OwnerID == userID {
+			return true
+		}
+		for _, m := range p.Members {
+			if m.UserID == userID {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (d deps) currentActiveTenant(r *http.Request) string {
 	if !authRequired() {
 		return DefaultTenantID
@@ -337,7 +428,8 @@ func (d deps) currentActiveTenant(r *http.Request) string {
 	if !ok || user == nil || user.ID <= 0 {
 		return DefaultTenantID
 	}
-	return defaultTenantStore.activeTenantForUser(user.ID, d.isPlatformAdmin(r))
+	isAdmin := d.isPlatformAdmin(r)
+	return defaultTenantStore.ensureUserTenantMembership(user.ID, user.LoginName, isAdmin, d.userHasDefaultTenantProject(user.ID))
 }
 
 func (d deps) userCanAccessTenant(userID int64, isPlatformAdmin bool, tenantID string) bool {
@@ -347,7 +439,7 @@ func (d deps) userCanAccessTenant(userID int64, isPlatformAdmin bool, tenantID s
 	if userID <= 0 {
 		return true // service token without user identity
 	}
-	defaultTenantStore.ensureUserInDefaultTenant(userID, isPlatformAdmin)
+	defaultTenantStore.ensureUserTenantMembership(userID, "", false, d.userHasDefaultTenantProject(userID))
 	_, ok := defaultTenantStore.userTenantRole(tenantID, userID)
 	return ok
 }
@@ -473,7 +565,7 @@ func (h *webuddyEnvHandlers) buildTenantSummaries(r *http.Request) ([]tenantSumm
 	var uid int64
 	if hasUser && user != nil {
 		uid = user.ID
-		defaultTenantStore.ensureUserInDefaultTenant(uid, isAdmin)
+		defaultTenantStore.ensureUserTenantMembership(uid, user.LoginName, isAdmin, h.userHasDefaultTenantProject(uid))
 	}
 	activeTID := h.currentActiveTenant(r)
 
@@ -529,19 +621,19 @@ func (h *webuddyEnvHandlers) buildTenantSummaries(r *http.Request) ([]tenantSumm
 		}
 		if canManage {
 			dto.InviteCode = t.InviteCode
+			members := make([]tenantMemberView, 0, len(t.Members))
+			for _, m := range t.Members {
+				u := userMap[m.UserID]
+				members = append(members, tenantMemberView{
+					UserID:      m.UserID,
+					LoginName:   u.LoginName,
+					ChineseName: u.ChineseName,
+					Role:        normalizeTenantRole(m.Role),
+					JoinedAt:    m.JoinedAt,
+				})
+			}
+			dto.Members = members
 		}
-		members := make([]tenantMemberView, 0, len(t.Members))
-		for _, m := range t.Members {
-			u := userMap[m.UserID]
-			members = append(members, tenantMemberView{
-				UserID:      m.UserID,
-				LoginName:   u.LoginName,
-				ChineseName: u.ChineseName,
-				Role:        normalizeTenantRole(m.Role),
-				JoinedAt:    m.JoinedAt,
-			})
-		}
-		dto.Members = members
 		out = append(out, dto)
 	}
 	return out, activeTID

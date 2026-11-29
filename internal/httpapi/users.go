@@ -23,7 +23,11 @@ func (h *usersHandlers) users(c *gin.Context) {
 		c.JSON(http.StatusOK, []domain.User{})
 		return
 	}
-	c.JSON(http.StatusOK, domain.PublicUsers(h.repo.Users()))
+	all := h.repo.Users()
+	if authRequired() && !h.isPlatformAdmin(c.Request) {
+		all = h.visibleUsersForTenant(c.Request, all)
+	}
+	c.JSON(http.StatusOK, domain.PublicUsers(all))
 }
 
 func (h *usersHandlers) user(c *gin.Context) {

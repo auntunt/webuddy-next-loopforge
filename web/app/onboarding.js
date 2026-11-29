@@ -210,7 +210,9 @@
           '<div class="wb-subtitle" style="margin-top:2px">在线机器 ' + onlineRunners.length + ' 台 · 已挂载项目 ' + (ov ? ov.importedRepos : 0) + ' 个 · 知识库服务' + esc(envState.mcp.detail) + '</div>' +
         '</div>' +
         '<div class="wb-actions">' +
-          '<button type="button" class="button ghost" id="wbEnvProbeNow"' + (envState.probing ? ' disabled' : '') + '>' + (envState.probing ? '体检中…' : '⚡ 一键体检') + '</button>' +
+          ((!ov || ov.isAdmin !== false)
+            ? '<button type="button" class="button ghost" id="wbEnvProbeNow"' + (envState.probing ? ' disabled' : '') + '>' + (envState.probing ? '体检中…' : '⚡ 一键体检') + '</button>'
+            : '') +
           '<button type="button" class="button primary" data-ob-jump="collaboration">去工作台干活 →</button>' +
         '</div>' +
       '</div>';

@@ -423,29 +423,100 @@ def _search(repo_path: str | None, query: str, limit: int) -> dict:
     hits = []
     q_lower = q.lower()
     terms = [t for t in re.split(r"\s+", q_lower) if t]
+    expanded_terms = _extract_query_terms(q) or terms
+    has_repo = False
 
     # 1. Search project graph + KB via tmh.context.search
     if repo_path:
         root = Path(repo_path).expanduser().resolve()
         if root.is_dir():
+            has_repo = True
+            seen_ids: set[str] = set()
             from tmh.graph import Graph, graph_path
             if graph_path(root).exists():
                 from tmh.context import search as ctx_search
                 g = Graph(root)
-                for score, item in ctx_search(root, q, limit=limit):
-                    nid = item.get("id", "")
-                    node = g.node(nid) if nid else None
-                    file_path = (node or {}).get("file") or item.get("file") or ""
-                    line = (node or {}).get("line") or item.get("line") or 0
+                queries_to_run = [q]
+                if expanded_terms and any("\u4e00" <= ch <= "\u9fff" for ch in q):
+                    queries_to_run.append(" ".join(expanded_terms))
+                for qq in queries_to_run:
+                    for score, item in ctx_search(root, qq, limit=limit):
+                        nid = item.get("id", "")
+                        if nid and nid in seen_ids:
+                            continue
+                        if nid:
+                            seen_ids.add(nid)
+                        node = g.node(nid) if nid else None
+                        file_path = (node or {}).get("file") or item.get("file") or ""
+                        line = (node or {}).get("line") or item.get("line") or 0
+                        hits.append({
+                            "source": "graph",
+                            "kind": item.get("type") or nid.split(":")[0],
+                            "id": nid,
+                            "title": (node or {}).get("label") or (node or {}).get("name") or nid,
+                            "path": file_path,
+                            "line": line,
+                            "snippet": (item.get("summary") or item.get("text") or "")[:280],
+                            "score": round(float(score), 2),
+                        })
+
+            # Fallback source/doc scan when Chinese/expanded queries yield few graph hits
+            if len(hits) < limit and expanded_terms:
+                skip_dirs = {".git", ".tmh", "node_modules", "vendor", "dist", "build", "__pycache__"}
+                text_exts = {".go", ".py", ".js", ".jsx", ".ts", ".tsx", ".java", ".cs", ".rs", ".md", ".txt", ".yaml", ".yml", ".json", ".sql"}
+                term_patterns = [
+                    (
+                        tok,
+                        re.compile(r"(?<![a-z0-9_])" + re.escape(tok) + r"(?![a-z0-9_])")
+                        if tok.isascii()
+                        else None,
+                    )
+                    for tok in expanded_terms
+                ]
+
+                def _term_matches(tok: str, pat, text_low: str) -> bool:
+                    return bool(pat.search(text_low)) if pat is not None else (tok in text_low)
+
+                scan_deadline = time.monotonic() + 2.0
+                scanned = 0
+                for fp in sorted(root.rglob("*")):
+                    if scanned >= 250 or time.monotonic() > scan_deadline:
+                        break
+                    if any(part in skip_dirs for part in fp.parts) or not fp.is_file():
+                        continue
+                    if fp.suffix.lower() not in text_exts or fp.stat().st_size > 200_000:
+                        continue
+                    scanned += 1
+                    try:
+                        raw_text = fp.read_text(encoding="utf-8", errors="replace")
+                    except Exception:
+                        continue
+                    low = raw_text.lower()
+                    matched_toks = [tok for tok, pat in term_patterns if _term_matches(tok, pat, low)]
+                    if not matched_toks:
+                        continue
+                    rel_p = fp.relative_to(root).as_posix()
+                    if any(h.get("path") == rel_p for h in hits):
+                        continue
+                    matched_pats = [(tok, pat) for tok, pat in term_patterns if tok in matched_toks]
+                    lines_split = raw_text.splitlines()
+                    best_ln = 1
+                    best_snippet = ""
+                    for idx_ln, ln_txt in enumerate(lines_split, 1):
+                        ln_low = ln_txt.lower()
+                        if any(_term_matches(tok, pat, ln_low) for tok, pat in matched_pats):
+                            best_ln = idx_ln
+                            best_snippet = ln_txt.strip()[:240]
+                            break
                     hits.append({
-                        "source": "graph",
-                        "kind": item.get("type") or nid.split(":")[0],
-                        "id": nid,
-                        "title": (node or {}).get("label") or (node or {}).get("name") or nid,
-                        "path": file_path,
-                        "line": line,
-                        "snippet": (item.get("summary") or item.get("text") or "")[:280],
-                        "score": round(float(score), 2),
+                        "source": "project-code",
+                        "kind": "code",
+                        "id": f"code:{rel_p}:{best_ln}",
+                        "title": fp.name,
+                        "path": rel_p,
+                        "line": best_ln,
+                        "snippet": best_snippet or rel_p,
+                        "score": round(min(7.5, 5.0 + 0.8 * len(matched_toks)), 2),
                     })
 
             kb_dir = root / ".tmh" / "knowledge"
@@ -517,6 +588,7 @@ def _search(repo_path: str | None, query: str, limit: int) -> dict:
                     if line.startswith("# "):
                         title = line[2:].strip()
                         break
+                builtin_weight = 2.0 if has_repo else 5.0
                 hits.append({
                     "source": "builtin",
                     "kind": "domain-kb",
@@ -525,7 +597,7 @@ def _search(repo_path: str | None, query: str, limit: int) -> dict:
                     "path": f"builtin:{fp.name}",
                     "line": 1,
                     "snippet": snippet,
-                    "score": round(5.0 * matched / max(1, len(terms)), 2),
+                    "score": round(builtin_weight * matched / max(1, len(terms)), 2),
                 })
 
     hits.sort(key=lambda h: -h["score"])
@@ -812,10 +884,15 @@ _ZH_EN_SYNONYMS: dict[str, list[str]] = {
     "通知": ["notify", "notification", "message"],
     "管理员": ["admin", "manager"],
     "后台": ["admin", "dashboard"],
-    "权限": ["role", "auth", "rbac", "admin"],
+    "权限": ["role", "auth", "rbac", "admin", "permission", "acl"],
+    "鉴权": ["auth", "login", "token", "jwt", "rbac", "permission"],
+    "退款": ["refund", "chargeback", "rebate"],
+    "国密": ["sm4", "sm3", "sm2", "crypto", "cipher"],
+    "密钥": ["secret", "key", "token", "credential"],
+    "加密": ["encrypt", "decrypt", "crypto", "sm4", "aes"],
     "租户": ["tenant", "workspace"],
     "订单": ["order", "orders"],
-    "支付": ["pay", "payment"],
+    "支付": ["pay", "payment", "refund", "order"],
     "删除": ["delete", "remove"],
     "修改": ["update", "edit", "put", "patch"],
     "查询": ["get", "list", "query", "search"],
@@ -887,7 +964,7 @@ def _impact(repo_path: str, target: str, depth: int = 3) -> dict:
 
     # Collect caller file paths from raw_impact so we can link them back to graph flows/domains/tables
     caller_files: set[str] = set()
-    for c_item in (raw_impact.get("callers") or []):
+    for c_item in list(raw_impact.get("callers") or []) + list(raw_impact.get("referenced_by") or []):
         cf = str(c_item.get("file") or "").strip().lower()
         if cf:
             caller_files.add(cf)

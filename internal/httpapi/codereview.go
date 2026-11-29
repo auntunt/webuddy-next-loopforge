@@ -62,11 +62,23 @@ func (h *codeReviewHandlers) list(c *gin.Context) {
 	if authRequired() {
 		visible := h.visibleProjectIDSetForRequest(c.Request)
 		if pid != "" {
-			if !visible[pid] {
+			canRead := visible[pid] || h.isPlatformAdmin(c.Request)
+			if !canRead {
+				if user, ok := h.requestUser(c.Request, true); ok && user != nil && h.projectMemberReads(pid, user.ID) {
+					canRead = true
+				}
+			}
+			if !canRead {
 				c.JSON(http.StatusOK, gin.H{"reviews": []domain.CodeReviewRecord{}})
 				return
 			}
 			items := h.svc.ListReviews(pid, limit)
+			for i := range items {
+				if stale, reason := h.svc.VerifyFreshness(c.Request.Context(), items[i]); stale {
+					items[i].Stale = true
+					items[i].StaleReason = reason
+				}
+			}
 			c.JSON(http.StatusOK, gin.H{"reviews": items})
 			return
 		}
@@ -79,6 +91,10 @@ func (h *codeReviewHandlers) list(c *gin.Context) {
 		scoped := make([]domain.CodeReviewRecord, 0, limit)
 		for _, it := range items {
 			if it.ProjectID != "" && visible[it.ProjectID] {
+				if stale, reason := h.svc.VerifyFreshness(c.Request.Context(), it); stale {
+					it.Stale = true
+					it.StaleReason = reason
+				}
 				scoped = append(scoped, it)
 				if len(scoped) >= limit {
 					break
@@ -89,6 +105,12 @@ func (h *codeReviewHandlers) list(c *gin.Context) {
 		return
 	}
 	items := h.svc.ListReviews(pid, limit)
+	for i := range items {
+		if stale, reason := h.svc.VerifyFreshness(c.Request.Context(), items[i]); stale {
+			items[i].Stale = true
+			items[i].StaleReason = reason
+		}
+	}
 	c.JSON(http.StatusOK, gin.H{"reviews": items})
 }
 
@@ -159,6 +181,7 @@ func (h *codeReviewHandlers) create(c *gin.Context) {
 		return
 	}
 	input.ProjectID = pid
+	input.ManualEntry = true
 	actor, _ := h.actor(c.Request)
 	if actor == "" {
 		actor = "anonymous"
@@ -179,6 +202,16 @@ func (h *codeReviewHandlers) get(c *gin.Context) {
 			return
 		}
 	}
+	if err == nil {
+		detail.PeerReviewRequired = authRequired()
+		if stale, reason := h.svc.VerifyFreshness(c.Request.Context(), detail.Review); stale {
+			detail.Stale = true
+			detail.StaleReason = reason
+			for i := range detail.Feedback {
+				detail.Feedback[i].Current = false
+			}
+		}
+	}
 	render(c, detail, err)
 }
 
@@ -188,12 +221,18 @@ func (h *codeReviewHandlers) saveFeedback(c *gin.Context) {
 	if !decode(c, &input) {
 		return
 	}
-	if detail, err := h.svc.GetReview(c.Param("id")); err == nil && authRequired() {
-		if detail.Review.ProjectID == "" {
-			c.JSON(http.StatusForbidden, gin.H{"error": "无权为未归属项目的审查提交反馈"})
-			return
+	if detail, err := h.svc.GetReview(c.Param("id")); err == nil {
+		if authRequired() {
+			if detail.Review.ProjectID == "" {
+				c.JSON(http.StatusForbidden, gin.H{"error": "无权为未归属项目的审查提交反馈"})
+				return
+			}
+			if !h.requireProjectWriter(c, detail.Review.ProjectID) {
+				return
+			}
 		}
-		if !h.requireProjectWriter(c, detail.Review.ProjectID) {
+		if stale, reason := h.svc.VerifyFreshness(c.Request.Context(), detail.Review); stale {
+			c.JSON(http.StatusConflict, gin.H{"error": reason, "stale": true})
 			return
 		}
 	}
@@ -219,16 +258,26 @@ func (h *codeReviewHandlers) summary(c *gin.Context) {
 			return
 		}
 	}
-	c.JSON(http.StatusOK, h.svc.FeedbackSummary(pid))
+	c.JSON(http.StatusOK, h.svc.FeedbackSummaryWithOptions(pid, authRequired()))
 }
 
 // GET /api/codereview/executors
 func (h *codeReviewHandlers) executors(c *gin.Context) {
-	host, _ := os.Hostname()
+	isAdmin := !authRequired() || h.isPlatformAdmin(c.Request)
+	host := ""
+	if isAdmin {
+		host, _ = os.Hostname()
+	}
 	execs := codereview.DetectExecutors()
+	if !isAdmin {
+		for i := range execs {
+			execs[i].Path = ""
+			execs[i].AuthHint = ""
+		}
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"host":            host,
-		"canPickDir":      runtime.GOOS == "darwin",
+		"canPickDir":      isAdmin && runtime.GOOS == "darwin",
 		"defaultExecutor": codereview.PickDefaultExecutor(execs),
 		"executors":       execs,
 	})
@@ -327,7 +376,25 @@ func (h *codeReviewHandlers) getJob(c *gin.Context) {
 	c.JSON(http.StatusOK, snap)
 }
 
-func buildReviewPREvidenceBody(detail codereview.ReviewDetail) string {
+func isAuthorOrWriterActor(r domain.CodeReviewRecord, actor string) bool {
+	a := strings.TrimSpace(actor)
+	if a == "" {
+		return false
+	}
+	return strings.EqualFold(a, strings.TrimSpace(r.CreatedBy)) || strings.EqualFold(a, strings.TrimSpace(r.Writer))
+}
+
+func isQualifyingSignoff(r domain.CodeReviewRecord, fb domain.CodeReviewFeedback, enforcePeerReview bool) bool {
+	if !fb.Current {
+		return false
+	}
+	if enforcePeerReview && isAuthorOrWriterActor(r, fb.Actor) {
+		return false
+	}
+	return true
+}
+
+func buildReviewPREvidenceBody(detail codereview.ReviewDetail, enforcePeerReview bool) string {
 	r := detail.Review
 	var b strings.Builder
 	b.WriteString("## Webuddy 代码审查与人工签收凭证\n\n")
@@ -336,10 +403,19 @@ func buildReviewPREvidenceBody(detail codereview.ReviewDetail) string {
 	case "pass":
 		verdictLabel = "通过 (pass)"
 	case "fail":
-		verdictLabel = "阻断 (fail · 已人工复核放行)"
+		verdictLabel = "阻断 (fail · 所有阻断项均已人工核实为误报)"
+	}
+	sourceLabel := "AI 独立分批审查"
+	if r.Source == "manual" {
+		sourceLabel = "手动录入审查"
+	}
+	execLabel := "手动录入 / 同执行器（非独立 AI 执行器）"
+	if r.DifferentExecutor && r.Source != "manual" {
+		execLabel = fmt.Sprintf("Writer `%s` ≠ Reviewer `%s`（独立执行器）", r.Writer, r.Reviewer)
 	}
 	fmt.Fprintf(&b, "- **审查结论**：%s\n", verdictLabel)
-	fmt.Fprintf(&b, "- **独立审查**：Writer `%s` ≠ Reviewer `%s`（共 %d 批）\n", r.Writer, r.Reviewer, r.TotalParts)
+	fmt.Fprintf(&b, "- **审查来源**：%s（共 %d 批）\n", sourceLabel, r.TotalParts)
+	fmt.Fprintf(&b, "- **独立性校验**：%s\n", execLabel)
 	if r.IssueID != "" {
 		fmt.Fprintf(&b, "- **关联需求**：`%s`\n", r.IssueID)
 	}
@@ -348,13 +424,32 @@ func buildReviewPREvidenceBody(detail codereview.ReviewDetail) string {
 	}
 	fmt.Fprintf(&b, "- **Diff SHA256**：`%s`\n", r.DiffSHA256)
 	fmt.Fprintf(&b, "- **凭证指纹 (Binding)**：`%s`\n", r.Binding)
+	var qualifying []domain.CodeReviewFeedback
+	var selfNotes []domain.CodeReviewFeedback
 	for _, fb := range detail.Feedback {
-		if fb.Current {
-			fmt.Fprintf(&b, "- **人工复核签收**：`%s`（耗时 %d 分钟，%s）\n", fb.Actor, fb.Minutes, fb.CreatedAt.UTC().Format(time.RFC3339))
-			if strings.TrimSpace(fb.Note) != "" {
-				fmt.Fprintf(&b, "- **复核说明**：%s\n", strings.TrimSpace(fb.Note))
-			}
-			break
+		if !fb.Current {
+			continue
+		}
+		if isQualifyingSignoff(r, fb, enforcePeerReview) {
+			qualifying = append(qualifying, fb)
+		} else {
+			selfNotes = append(selfNotes, fb)
+		}
+	}
+	for _, fb := range qualifying {
+		roleLabel := "复核人"
+		if enforcePeerReview {
+			roleLabel = "独立同伴复核"
+		}
+		fmt.Fprintf(&b, "- **人工复核签收**：`%s`（%s，耗时 %d 分钟，%s）\n", fb.Actor, roleLabel, fb.Minutes, fb.CreatedAt.UTC().Format(time.RFC3339))
+		if strings.TrimSpace(fb.Note) != "" {
+			fmt.Fprintf(&b, "- **复核说明**：%s\n", strings.TrimSpace(fb.Note))
+		}
+	}
+	if len(selfNotes) > 0 {
+		b.WriteString("- **作者自查备注（非放行签收）**：\n")
+		for _, fb := range selfNotes {
+			fmt.Fprintf(&b, "  - `%s`（耗时 %d 分钟，%s）：%s\n", fb.Actor, fb.Minutes, fb.CreatedAt.UTC().Format(time.RFC3339), strings.TrimSpace(fb.Note))
 		}
 	}
 	if len(r.Blocking) > 0 {
@@ -364,6 +459,114 @@ func buildReviewPREvidenceBody(detail codereview.ReviewDetail) string {
 		}
 	}
 	return b.String()
+}
+
+func (h *codeReviewHandlers) evaluateDeliveryGate(c *gin.Context, detail codereview.ReviewDetail) bool {
+	if stale, reason := h.svc.VerifyFreshness(c.Request.Context(), detail.Review); stale {
+		c.JSON(http.StatusConflict, gin.H{
+			"error":   reason,
+			"stale":   true,
+			"blocked": true,
+		})
+		return false
+	}
+	r := detail.Review
+	if strings.TrimSpace(r.RepoPath) == "" || strings.TrimSpace(r.BaseCommit) == "" || strings.TrimSpace(r.BaseCommit) == "manual-diff" || strings.TrimSpace(r.HeadCommit) == "" {
+		c.JSON(http.StatusConflict, gin.H{
+			"error":   "纯文本 Diff（manual-diff）或未绑定完整仓库提交（缺少 baseCommit/headCommit）的审查记录仅作参考不可直接交付，请基于仓库提交发起审查。",
+			"blocked": true,
+		})
+		return false
+	}
+
+	enforcePeerReview := authRequired()
+	hasAnySignoff := false
+	hasQualifyingSignoff := false
+	var blockingClearErr string
+
+	isBlockingCleared := func(fb domain.CodeReviewFeedback) (bool, string) {
+		judgments := make(map[string]domain.CodeReviewFindingJudgment, len(fb.Findings))
+		for _, f := range fb.Findings {
+			judgments[f.ID] = f
+		}
+		for i := range r.Blocking {
+			fid := fmt.Sprintf("blocking:%d", i)
+			j, ok := judgments[fid]
+			if !ok {
+				return false, "存在未逐项核实的阻断项，已拦截交付。所有阻断项必须全部确认为误报或修复后重新审查。"
+			}
+			if strings.EqualFold(j.Verdict, "valid") {
+				return false, "人工复核已确认存在有效阻断项，已拦截交付。请先修复阻断项并重新发起代码审查。"
+			}
+			if !strings.EqualFold(j.Verdict, "false_positive") {
+				return false, "阻断项仍处于「待核实」状态，不能放行交付。请修复阻断项并重新审查，或逐项明确判定为误报并填写依据。"
+			}
+		}
+		return true, ""
+	}
+
+	hasConfirmedValidBlocking := false
+	allBlockingClearedByQualifying := false
+	for _, fb := range detail.Feedback {
+		if !fb.Current {
+			continue
+		}
+		hasAnySignoff = true
+		for _, f := range fb.Findings {
+			if strings.HasPrefix(f.ID, "blocking:") && strings.EqualFold(f.Verdict, "valid") {
+				hasConfirmedValidBlocking = true
+				break
+			}
+		}
+		if enforcePeerReview && isAuthorOrWriterActor(r, fb.Actor) {
+			continue
+		}
+		hasQualifyingSignoff = true
+		if len(r.Blocking) > 0 {
+			cleared, errMsg := isBlockingCleared(fb)
+			if cleared {
+				allBlockingClearedByQualifying = true
+			} else if blockingClearErr == "" {
+				blockingClearErr = errMsg
+			}
+		}
+	}
+
+	if hasConfirmedValidBlocking {
+		c.JSON(http.StatusConflict, gin.H{
+			"error":   "人工复核已确认存在有效阻断项，已拦截交付。请先修复阻断项并重新发起代码审查。",
+			"blocked": true,
+		})
+		return false
+	}
+
+	if r.Verdict == "fail" || len(r.Blocking) > 0 {
+		if !hasQualifyingSignoff {
+			msg := "当前代码审查存在阻断项，需要团队内其他成员完成人工复核签收（作者不可自签放行）。"
+			if !hasAnySignoff {
+				msg = "当前代码审查存在阻断项且尚未完成人工复核签收，已拦截交付。请先修复阻断项，或由其他成员逐项核实后再发起交付。"
+			}
+			c.JSON(http.StatusConflict, gin.H{"error": msg, "blocked": true})
+			return false
+		}
+		if !allBlockingClearedByQualifying {
+			if blockingClearErr == "" {
+				blockingClearErr = "阻断项仍未解决或处于待核实状态，已拦截交付。"
+			}
+			c.JSON(http.StatusConflict, gin.H{"error": blockingClearErr, "blocked": true})
+			return false
+		}
+	}
+
+	if r.Verdict != "pass" && !hasQualifyingSignoff {
+		msg := "作者不能自行签收放行自己提交的代码审查，请由团队内其他成员完成人工复核签收。"
+		if !hasAnySignoff {
+			msg = "当前代码审查尚未通过或未完成人工复核签收，已拦截交付。请先完成独立 AI 审查，或在本页提交人工复核反馈后再发起交付。"
+		}
+		c.JSON(http.StatusConflict, gin.H{"error": msg, "blocked": true})
+		return false
+	}
+	return true
 }
 
 // POST /api/codereview/reviews/:id/deliver-pr
@@ -395,22 +598,11 @@ func (h *codeReviewHandlers) deliverPR(c *gin.Context) {
 	}
 	_ = c.ShouldBindJSON(&input)
 
-	hasCurrentSignoff := false
-	for _, fb := range detail.Feedback {
-		if fb.Current {
-			hasCurrentSignoff = true
-			break
-		}
-	}
-	if detail.Review.Verdict == "fail" && !hasCurrentSignoff {
-		c.JSON(http.StatusConflict, gin.H{
-			"error":   "当前代码审查存在阻断项且尚未完成人工复核签收，已拦截 PR 提交。请先修复阻断项，或在本页提交人工复核反馈后再发起 PR。",
-			"blocked": true,
-		})
+	if !h.evaluateDeliveryGate(c, detail) {
 		return
 	}
 
-	desc := buildReviewPREvidenceBody(detail)
+	desc := buildReviewPREvidenceBody(detail, authRequired())
 	title := strings.TrimSpace(input.Title)
 	if title == "" {
 		title = strings.TrimSpace(detail.Review.Title)
@@ -461,8 +653,12 @@ func (h *codeReviewHandlers) deliverPR(c *gin.Context) {
 	if defaultTarget == "" {
 		defaultTarget = "main"
 	}
+	if okBranch, branchReason := h.svc.VerifyBranchHead(c.Request.Context(), detail.Review, srcBranch); !okBranch {
+		c.JSON(http.StatusConflict, gin.H{"error": branchReason, "blocked": true})
+		return
+	}
 
-	mr, err := h.sync.CreateBranchPR(remoteProject, srcBranch, defaultTarget, title, desc)
+	mr, err := h.sync.CreateBranchPRForProject(pid, remoteProject, srcBranch, defaultTarget, title, desc)
 	if err != nil {
 		c.JSON(http.StatusBadGateway, gin.H{"error": "创建远端 PR/MR 失败: " + err.Error()})
 		return
@@ -494,22 +690,47 @@ func (h *codeReviewHandlers) exportPatch(c *gin.Context) {
 			return
 		}
 	}
+	if !h.evaluateDeliveryGate(c, detail) {
+		return
+	}
 	var b strings.Builder
 	b.WriteString("# Webuddy Delivery Patch\n")
 	fmt.Fprintf(&b, "# Review-ID: %s\n", detail.Review.ID)
 	fmt.Fprintf(&b, "# Verdict: %s\n", detail.Review.Verdict)
+	if detail.Review.Source != "" {
+		fmt.Fprintf(&b, "# Source: %s\n", detail.Review.Source)
+	}
 	fmt.Fprintf(&b, "# Writer: %s | Reviewer: %s\n", detail.Review.Writer, detail.Review.Reviewer)
 	fmt.Fprintf(&b, "# Diff-SHA256: %s\n", detail.Review.DiffSHA256)
 	fmt.Fprintf(&b, "# Binding-Fingerprint: %s\n", detail.Review.Binding)
+	enforcePeer := authRequired()
 	for _, fb := range detail.Feedback {
-		if fb.Current {
-			fmt.Fprintf(&b, "# Human-Signoff: %s (%s) - %s\n", fb.Actor, fb.CreatedAt.UTC().Format(time.RFC3339), strings.ReplaceAll(strings.TrimSpace(fb.Note), "\n", " "))
-			break
+		if !fb.Current {
+			continue
+		}
+		note := strings.ReplaceAll(strings.TrimSpace(fb.Note), "\n", " ")
+		if isQualifyingSignoff(detail.Review, fb, enforcePeer) {
+			role := "reviewer"
+			if enforcePeer {
+				role = "peer-reviewer"
+			}
+			fmt.Fprintf(&b, "# Human-Signoff: %s [%s] (%s) - %s\n", fb.Actor, role, fb.CreatedAt.UTC().Format(time.RFC3339), note)
+		} else {
+			fmt.Fprintf(&b, "# Author-Self-Note: %s (%s) - %s\n", fb.Actor, fb.CreatedAt.UTC().Format(time.RFC3339), note)
 		}
 	}
 	b.WriteString("\n")
-	b.WriteString(detail.Review.DiffPreview)
-	if !strings.HasSuffix(detail.Review.DiffPreview, "\n") {
+	liveDiff, diffErr := h.svc.ExportBinaryDiff(c.Request.Context(), detail.Review)
+	if diffErr != nil || strings.TrimSpace(liveDiff) == "" {
+		c.JSON(http.StatusConflict, gin.H{
+			"error":   "无法从审查绑定的 Git 提交导出完整补丁，已拦截导出",
+			"blocked": true,
+		})
+		return
+	}
+	patchBody := liveDiff
+	b.WriteString(patchBody)
+	if !strings.HasSuffix(patchBody, "\n") {
 		b.WriteString("\n")
 	}
 

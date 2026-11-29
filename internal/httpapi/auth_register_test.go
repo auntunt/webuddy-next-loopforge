@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -15,6 +16,9 @@ import (
 func TestRegisterFirstAccountBecomesAdminAndSignupToggle(t *testing.T) {
 	t.Setenv("AGENTFLOW_AUTH_REQUIRED", "true")
 	t.Setenv("AGENTFLOW_SCHEDULER_ENABLED", "false")
+	origTenantStore := defaultTenantStore
+	defaultTenantStore = &tenantStore{path: filepath.Join(t.TempDir(), "tenants.json")}
+	t.Cleanup(func() { defaultTenantStore = origTenantStore })
 	s, err := repo.OpenTest()
 	if err != nil {
 		t.Fatal(err)
@@ -75,8 +79,12 @@ func TestRegisterFirstAccountBecomesAdminAndSignupToggle(t *testing.T) {
 	var registered struct{ User struct{ ID int64 } }
 	_ = json.Unmarshal(w.Body.Bytes(), &registered)
 	welcome, _ := s.Project(welcomeProjectID)
-	if len(welcome.Members) != 1 || welcome.Members[0].UserID != registered.User.ID || registered.User.ID == 0 {
-		t.Fatalf("new account must join the welcome project: %+v user=%d", welcome.Members, registered.User.ID)
+	if len(welcome.Members) != 0 || registered.User.ID == 0 {
+		t.Fatalf("self-registered member must not auto-join welcome/default project: %+v user=%d", welcome.Members, registered.User.ID)
+	}
+	activeTID := defaultTenantStore.activeTenantForUser(registered.User.ID, false)
+	if activeTID == DefaultTenantID || !strings.HasPrefix(activeTID, "tenant-personal-") {
+		t.Fatalf("self-registered member must receive isolated personal tenant, got %q", activeTID)
 	}
 
 	t.Setenv("AGENTFLOW_ALLOW_SIGNUP", "false")

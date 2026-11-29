@@ -95,14 +95,26 @@ func (h *runsHandlers) runs(c *gin.Context) {
 		}
 		user, authenticated := h.requestUser(r, true)
 		visibleProjects := h.visibleProjectIDSetForRequest(r)
+		isAdmin := authenticated && h.isPlatformAdmin(r)
 		visible := runs[:0]
 		for _, run := range runs {
 			if run.IsPersonalWorkspace() && (!authenticated || user.ID <= 0 || user.ID != run.ExecutionContext.ResponsibleUserID) {
 				continue
 			}
-			if authRequired() && !run.IsPersonalWorkspace() {
-				rpid := strings.TrimSpace(run.WorkflowSnapshot.ProjectID)
-				if rpid != "" && !visibleProjects[rpid] {
+			if authRequired() && !run.IsPersonalWorkspace() && !isAdmin {
+				rpid := strings.TrimSpace(run.ExecutionContext.ProjectID)
+				if rpid == "" {
+					rpid = strings.TrimSpace(run.WorkflowSnapshot.ProjectID)
+				}
+				if rpid == "" {
+					if fullRun, ok := h.repo.RunState(run.ID); ok {
+						rpid = strings.TrimSpace(fullRun.ExecutionContext.ProjectID)
+						if rpid == "" {
+							rpid = strings.TrimSpace(fullRun.WorkflowSnapshot.ProjectID)
+						}
+					}
+				}
+				if rpid == "" || !visibleProjects[rpid] {
 					continue
 				}
 			}
@@ -173,6 +185,59 @@ func (h *runsHandlers) runs(c *gin.Context) {
 		return
 	}
 }
+func (d deps) requireRunReadAuth(c *gin.Context, runID string) bool {
+	if !authRequired() || d.isPlatformAdmin(c.Request) {
+		if !d.repo.RunExists(runID) {
+			c.JSON(http.StatusNotFound, map[string]string{"error": "run not found"})
+			return false
+		}
+		return true
+	}
+	if _, authenticated := d.requestUser(c.Request, true); !authenticated {
+		if !d.repo.RunExists(runID) {
+			c.JSON(http.StatusNotFound, map[string]string{"error": "run not found"})
+			return false
+		}
+		return true
+	}
+	_, ok := d.requireRunReader(c, runID)
+	return ok
+}
+
+func (d deps) requireRunReader(c *gin.Context, runID string) (domain.Run, bool) {
+	r, ok := d.repo.RunState(runID)
+	if !ok {
+		c.JSON(http.StatusNotFound, map[string]string{"error": "run not found"})
+		return domain.Run{}, false
+	}
+	if !authRequired() || d.isPlatformAdmin(c.Request) {
+		return r, true
+	}
+	user, authenticated := d.requestUser(c.Request, true)
+	if !authenticated {
+		return r, true // service token without user identity
+	}
+	if r.IsPersonalWorkspace() {
+		if user.ID <= 0 || user.ID != r.ExecutionContext.ResponsibleUserID {
+			c.JSON(http.StatusForbidden, gin.H{"error": "无权访问他人的个人工作区"})
+			return domain.Run{}, false
+		}
+		return r, true
+	}
+	rpid := strings.TrimSpace(r.ExecutionContext.ProjectID)
+	if rpid == "" {
+		rpid = strings.TrimSpace(r.WorkflowSnapshot.ProjectID)
+	}
+	if rpid == "" {
+		c.JSON(http.StatusForbidden, gin.H{"error": "无权访问未归属项目的运行记录"})
+		return domain.Run{}, false
+	}
+	if !d.requireProjectReader(c, rpid) {
+		return domain.Run{}, false
+	}
+	return r, true
+}
+
 func (h *runsHandlers) run(c *gin.Context) {
 	id := c.Param("id")
 	switch c.FullPath() {
@@ -184,6 +249,9 @@ func (h *runsHandlers) run(c *gin.Context) {
 	switch c.FullPath() {
 	case "/api/runs/:id":
 		if c.Request.Method == http.MethodGet {
+			if !h.requireRunReadAuth(c, id) {
+				return
+			}
 			v, ok := h.repo.RunView(id)
 			if !ok {
 				c.JSON(404, map[string]string{"error": "run not found"})
@@ -198,8 +266,7 @@ func (h *runsHandlers) run(c *gin.Context) {
 		}
 		c.JSON(200, map[string]string{"status": "deleted"})
 	case "/api/runs/:id/telemetry":
-		if !h.repo.RunExists(id) {
-			c.JSON(404, map[string]string{"error": "run not found"})
+		if !h.requireRunReadAuth(c, id) {
 			return
 		}
 		nodeID := strings.TrimSpace(c.Query("nodeId"))
@@ -219,8 +286,7 @@ func (h *runsHandlers) run(c *gin.Context) {
 		}
 		c.JSON(200, map[string]any{"runId": id, "sequence": page.Sequence, "events": events, "nextAfter": page.NextAfter, "nextBefore": page.NextBefore, "hasMore": page.HasMore})
 	case "/api/runs/:id/logs":
-		if !h.repo.RunExists(id) {
-			c.JSON(404, map[string]string{"error": "run not found"})
+		if !h.requireRunReadAuth(c, id) {
 			return
 		}
 		nodeID := strings.TrimSpace(c.Query("nodeId"))
@@ -235,8 +301,7 @@ func (h *runsHandlers) run(c *gin.Context) {
 		}
 		c.JSON(200, map[string]any{"runId": id, "sequence": page.Sequence, "logs": logs, "nextAfter": page.NextAfter, "nextBefore": page.NextBefore, "hasMore": page.HasMore})
 	case "/api/runs/:id/logs.txt":
-		if !h.repo.RunExists(id) {
-			c.JSON(404, map[string]string{"error": "run not found"})
+		if !h.requireRunReadAuth(c, id) {
 			return
 		}
 		nodeID := strings.TrimSpace(c.Query("nodeId"))
@@ -268,6 +333,9 @@ func (h *runsHandlers) run(c *gin.Context) {
 		}
 		c.JSON(202, map[string]bool{"accepted": true})
 	case "/api/runs/:id/artifacts/:name":
+		if !h.requireRunReadAuth(c, id) {
+			return
+		}
 		artifact, ok := h.repo.Artifact(id, c.Param("name"))
 		if !ok {
 			c.JSON(404, map[string]string{"error": "artifact not found"})

@@ -1993,12 +1993,55 @@ func (h *webuddyAutoTestHandlers) listPrecedentsHandler(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"precedents": defaultAutoTestStore.listPrecedents(tid, pid)})
 }
 
+func (s *autoTestStore) screenshotScope(name string) (tenantID, projectID string, found bool) {
+	s.mu.Lock()
+	s.ensureLoadedLocked()
+	defer s.mu.Unlock()
+	suffix := "/" + strings.TrimSpace(name)
+	for _, r := range s.data.Runs {
+		if r.ID != "" && strings.HasPrefix(name, r.ID+"-") {
+			return r.TenantID, r.ProjectID, true
+		}
+		for _, sr := range r.StepResults {
+			if sr.ScreenshotURL != "" && strings.HasSuffix(sr.ScreenshotURL, suffix) {
+				return r.TenantID, r.ProjectID, true
+			}
+		}
+	}
+	return "", "", false
+}
+
 // GET /api/webuddy/autotest/screenshots/:name
 func (h *webuddyAutoTestHandlers) serveScreenshot(c *gin.Context) {
 	name := filepath.Base(strings.TrimSpace(c.Param("name")))
 	if name == "" || !strings.HasSuffix(name, ".png") || strings.Contains(name, "..") {
 		c.Status(http.StatusNotFound)
 		return
+	}
+	if authRequired() && !h.isPlatformAdmin(c.Request) {
+		user, ok := h.requestUser(c.Request, true)
+		if !ok || user.ID <= 0 {
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "请先登录"})
+			return
+		}
+		tid, pid, found := defaultAutoTestStore.screenshotScope(name)
+		if !found {
+			c.Status(http.StatusNotFound)
+			return
+		}
+		if pid != "" {
+			if !h.requireProjectReader(c, pid) {
+				return
+			}
+		} else if tid != "" {
+			if !h.userCanAccessTenant(user.ID, false, tid) {
+				c.JSON(http.StatusForbidden, gin.H{"error": "无权访问其他租户的测试截图"})
+				return
+			}
+		} else {
+			c.JSON(http.StatusForbidden, gin.H{"error": "无权访问未归属租户的测试截图"})
+			return
+		}
 	}
 	_, shotDir := defaultAutoTestStore.resolvePaths()
 	full := filepath.Join(shotDir, name)
@@ -2007,7 +2050,7 @@ func (h *webuddyAutoTestHandlers) serveScreenshot(c *gin.Context) {
 		return
 	}
 	c.Header("Content-Type", "image/png")
-	c.Header("Cache-Control", "public, max-age=86400")
+	c.Header("Cache-Control", "private, no-store")
 	c.File(full)
 }
 

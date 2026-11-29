@@ -179,7 +179,7 @@ func TestWorkbenchReferencesAndUploads(t *testing.T) {
 	if _, _, err := h.workbenchReference(domain.AssistantReference{Type: "issue", ID: "missing"}, projectID); err == nil {
 		t.Fatal("missing reference accepted")
 	}
-	if workbenchProjectAllowsUser(domain.Project{}, 99, false) != true ||
+	if workbenchProjectAllowsUser(domain.Project{}, 99, false) ||
 		workbenchProjectAllowsUser(domain.Project{OwnerID: owner.ID}, viewer.ID, false) {
 		t.Fatal("project access policy")
 	}

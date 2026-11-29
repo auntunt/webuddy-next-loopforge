@@ -25,11 +25,15 @@ func (s *Service) MergeSourceBranchMR(project, sourceBranch string) (string, err
 // sourceBranch → targetBranch WITHOUT automatically merging it, so humans can
 // review and merge with Webuddy's attached code-review & signoff evidence.
 func (s *Service) CreateBranchPR(project, sourceBranch, targetBranch, title, description string) (domain.DeliveryMR, error) {
+	return s.CreateBranchPRForProject("", project, sourceBranch, targetBranch, title, description)
+}
+
+func (s *Service) CreateBranchPRForProject(localProjectID, project, sourceBranch, targetBranch, title, description string) (domain.DeliveryMR, error) {
 	project = strings.TrimSpace(project)
 	src := strings.TrimSpace(sourceBranch)
 	tgt := strings.TrimSpace(targetBranch)
 	if strings.HasPrefix(project, "github:") {
-		return s.githubCreateBranchPR(project, src, tgt, title, description)
+		return s.githubCreateBranchPR(localProjectID, project, src, tgt, title, description)
 	}
 	if src == "" {
 		return domain.DeliveryMR{}, errors.New("source branch is required")

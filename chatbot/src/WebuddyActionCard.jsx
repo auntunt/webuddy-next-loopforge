@@ -902,8 +902,12 @@ function LivePreviewCard({ spec = null, projectId = "", autoDetected = false }) 
       setIframeKey((k) => k + 1);
       window.dispatchEvent(new CustomEvent("webuddy:preview-updated", { detail: res }));
     } catch (err) {
-      setError(err?.message || "启动预览服务失败");
-      setShowLogs(true);
+      const msg = err?.message || "启动预览服务失败";
+      setError(msg);
+      const isPermDenied = err?.status === 403 || err?.status === 401 || msg.includes("管理员") || msg.includes("无权") || msg.includes("403");
+      if (!isPermDenied) {
+        setShowLogs(true);
+      }
       fetchStatus();
     } finally {
       setStarting(false);
@@ -1393,12 +1397,18 @@ function UploadArchiveCard({ spec = null, projectId = "", autoDetected = false }
             ) : null}
           </div>
           <div style={{ display: "flex", flexWrap: "wrap", gap: 6, fontSize: 11.5 }}>
-            <span style={{ background: "#dcfce7", color: "#15803d", padding: "2px 8px", borderRadius: 6 }}>
+            <span
+              style={
+                receipt.kbBuilt
+                  ? { background: "#dcfce7", color: "#15803d", padding: "2px 8px", borderRadius: 6 }
+                  : { background: "#fef3c7", color: "#92400e", border: "1px solid #f59e0b", padding: "2px 8px", borderRadius: 6 }
+              }
+            >
               {receipt.kbBuilt
                 ? receipt.flowCount > 0 || receipt.tableCount > 0
                   ? `✅ 知识库代码图谱已生成（${receipt.flowCount || 0} 条流程 · ${receipt.tableCount || 0} 张表）`
                   : `✅ 源码索引与知识库已就绪（共收录 ${receipt.fileCount || 0} 个文件，可直接问答与代码审查）`
-                : "⚠️ 知识库待扫描"}
+                : `⚠️ 知识库未就绪${receipt.kbError ? `：${String(receipt.kbError).slice(0, 120)}` : "（扫描未成功）"}`}
             </span>
             {receipt.sandboxId ? (
               <code style={{ background: "#e0f2fe", color: "#0369a1", padding: "2px 8px", borderRadius: 6 }}>
@@ -1406,8 +1416,10 @@ function UploadArchiveCard({ spec = null, projectId = "", autoDetected = false }
               </code>
             ) : null}
           </div>
-          <div style={{ fontSize: 11, color: "#64748b", marginTop: 2 }}>
-            现在就可以直接在下方继续提问代码逻辑、接口接入或点击更新知识库 · 核验时间：{new Date(receipt.verifiedAt).toLocaleTimeString()}
+          <div style={{ fontSize: 11, color: receipt.kbBuilt ? "#64748b" : "#b45309", marginTop: 2 }}>
+            {receipt.kbBuilt
+              ? `现在就可以直接在下方继续提问代码逻辑、接口接入或点击更新知识库 · 核验时间：${new Date(receipt.verifiedAt).toLocaleTimeString()}`
+              : `代码仓库已导入，但知识库构建未完成，暂不建议依赖知识库问答，请联系管理员检查知识库引擎或稍后重试扫描 · 核验时间：${new Date(receipt.verifiedAt).toLocaleTimeString()}`}
           </div>
         </div>
       ) : (

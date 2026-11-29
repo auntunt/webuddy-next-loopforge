@@ -53,6 +53,9 @@ func (h *projectsHandlers) projects(c *gin.Context) {
 				c.JSON(401, gin.H{"error": "请先登录"})
 				return
 			}
+			if !exists && v.OwnerID == 0 {
+				v.OwnerID = user.ID
+			}
 			if !h.isPlatformAdmin(r) {
 				if exists {
 					projTenant := defaultTenantStore.projectTenant(existing.ID)
@@ -65,14 +68,9 @@ func (h *projectsHandlers) projects(c *gin.Context) {
 						return
 					}
 				}
-				if !exists {
-					if v.OwnerID == 0 {
-						v.OwnerID = user.ID
-					}
-					if v.OwnerID != user.ID {
-						c.JSON(403, gin.H{"error": "新项目 Owner 必须为当前用户"})
-						return
-					}
+				if !exists && v.OwnerID != user.ID {
+					c.JSON(403, gin.H{"error": "新项目 Owner 必须为当前用户"})
+					return
 				}
 			}
 		}
@@ -118,7 +116,13 @@ func (h *projectsHandlers) projects(c *gin.Context) {
 					c.JSON(http.StatusBadRequest, map[string]string{"error": "管理员已关闭松散项目管理，创建项目时必须先选择默认 SOP 流程"})
 					return
 				}
-				v.WorkflowID = repo.GenericBackendDeliveryWorkflowID
+				if _, ok := h.repo.Workflow(repo.GenericBackendDeliveryWorkflowID); ok {
+					v.WorkflowID = repo.GenericBackendDeliveryWorkflowID
+				} else if _, ok := h.repo.Workflow(repo.PstackVerifiableDeliveryWorkflowID); ok {
+					v.WorkflowID = repo.PstackVerifiableDeliveryWorkflowID
+				} else if wfs := h.repo.Workflows(); len(wfs) > 0 {
+					v.WorkflowID = wfs[0].ID
+				}
 			}
 		}
 		if v.OwnerID > 0 {

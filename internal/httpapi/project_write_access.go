@@ -80,21 +80,35 @@ func (d deps) projectMemberReads(projectID string, userID int64) bool {
 	if !found {
 		return false
 	}
-	// Fail-closed tenant boundary check FIRST
 	tid := defaultTenantStore.projectTenant(pid)
-	defaultTenantStore.ensureUserInDefaultTenant(userID, false)
-	if _, inTenant := defaultTenantStore.userTenantRole(tid, userID); !inTenant {
-		return false
-	}
-	if p.OwnerID == 0 || p.OwnerID == userID {
-		return true
-	}
-	for _, member := range p.Members {
-		if member.UserID == userID {
-			return true
+	isExplicitMember := p.OwnerID == userID
+	if !isExplicitMember {
+		for _, member := range p.Members {
+			if member.UserID == userID {
+				isExplicitMember = true
+				break
+			}
 		}
 	}
-	// Team members inside the same tenant may read tenant projects
+	// Migrate legacy default-tenant project owners/members if they have no tenant yet.
+	if tid == DefaultTenantID && isExplicitMember {
+		defaultTenantStore.ensureUserTenantMembership(userID, "", false, true)
+	}
+	tRole, inTenant := defaultTenantStore.userTenantRole(tid, userID)
+	if isExplicitMember && tid == DefaultTenantID {
+		return true
+	}
+	if !inTenant {
+		return false
+	}
+	if isExplicitMember {
+		return true
+	}
+	// Default tenant stays isolated per project unless user is tenant owner/admin.
+	if tid == DefaultTenantID {
+		return tRole == "owner" || tRole == "admin"
+	}
+	// Explicit team tenants allow team members to read projects inside that team.
 	return true
 }
 
@@ -107,10 +121,25 @@ func (d deps) projectMemberWrites(projectID string, userID int64) bool {
 	if !found {
 		return true
 	}
-	// Fail-closed tenant boundary check FIRST
 	tid := defaultTenantStore.projectTenant(pid)
-	defaultTenantStore.ensureUserInDefaultTenant(userID, false)
+	isExplicitMember := p.OwnerID == userID
+	isExplicitWriter := p.OwnerID == userID
+	for _, member := range p.Members {
+		if member.UserID == userID {
+			isExplicitMember = true
+			if !strings.EqualFold(strings.TrimSpace(member.Role), "viewer") {
+				isExplicitWriter = true
+			}
+			break
+		}
+	}
+	if tid == DefaultTenantID && isExplicitMember {
+		defaultTenantStore.ensureUserTenantMembership(userID, "", false, true)
+	}
 	tRole, inTenant := defaultTenantStore.userTenantRole(tid, userID)
+	if isExplicitWriter && tid == DefaultTenantID {
+		return !(inTenant && tRole == "viewer")
+	}
 	if !inTenant {
 		return false
 	}
@@ -120,15 +149,7 @@ func (d deps) projectMemberWrites(projectID string, userID int64) bool {
 	if tRole == "owner" || tRole == "admin" {
 		return true
 	}
-	if p.OwnerID == 0 || p.OwnerID == userID {
-		return true
-	}
-	for _, member := range p.Members {
-		if member.UserID == userID && !strings.EqualFold(strings.TrimSpace(member.Role), "viewer") {
-			return true
-		}
-	}
-	return false
+	return isExplicitWriter
 }
 
 var guardedRunWrites = map[string]bool{

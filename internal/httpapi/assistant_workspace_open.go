@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"net/url"
+	"os"
 	"slices"
 	"strings"
 
@@ -193,8 +194,12 @@ func (h *agentToolGateway) openConversationWorkspace(ctx context.Context, s *Age
 	default:
 		fmt.Fprintf(&notice, "已切回运行环境 %s 中本对话之前开过的工作区 %s。", run.WorkflowSnapshot.SandboxProfileID, run.ID)
 	}
-	if run.IsWorkspace() && bound.Created && len(run.RepositoryContexts()) == 0 {
-		notice.WriteString("工作区已提供空白可写目录，可创建文件、运行命令和预览。有仓库相关任务时，用 git clone 拉取所需仓库。")
+	if run.IsWorkspace() && bound.Created {
+		if len(run.RepositoryContexts()) == 0 {
+			notice.WriteString("工作区已提供空白可写目录，可创建文件、运行命令和预览。有仓库相关任务时，请直接 git clone 到当前工作区子目录后再修改，不要在工作区外操作。")
+		} else {
+			notice.WriteString("项目本地仓库已检出到当前工作区子目录，请直接在工作区中修改，无需重新上传或跨目录查找。")
+		}
 	}
 	if previous, ok := h.repo.RunState(bound.Previous); ok {
 		out["previousRunId"] = previous.ID
@@ -498,12 +503,26 @@ func (h *agentToolGateway) startConversationWorkspace(s *AgentToolSession, conv 
 	if h.engine == nil {
 		return domain.Run{}, fmt.Errorf("执行引擎不可用")
 	}
+	var repos []domain.RepositoryContext
+	for _, repo := range projectRepositories(h.repo.Repositories(), s.ProjectID) {
+		if strings.TrimSpace(repo.Provider) != "archive" {
+			continue
+		}
+		localPath := strings.TrimSpace(repo.LocalPath)
+		if localPath == "" {
+			continue
+		}
+		if st, statErr := os.Stat(localPath); statErr != nil || !st.IsDir() {
+			continue
+		}
+		repos = append(repos, repositoryRunContext(repo))
+	}
 	title := "对话工作区：" + truncateRunes(sandbox.Name, 80)
 	target := conv.Execution()
-	return h.engine.StartConversationWorkspace(title, domain.TelemetryContext{
+	return h.engine.StartConversationWorkspaceWithRepositories(title, domain.TelemetryContext{
 		ProjectID: s.ProjectID, ResponsibleUserID: s.UserID,
 		ExecutionPinned: true, ExecutionMode: target.Pool, ExecutionRunnerID: target.RunnerID,
-	}, sandbox.ID)
+	}, sandbox.ID, repos)
 }
 
 func truncateJSONForTool(raw string, limit int) string {

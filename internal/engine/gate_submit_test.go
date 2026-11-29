@@ -5,8 +5,11 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"agentflow/internal/domain"
+	"agentflow/internal/repo"
+	"agentflow/internal/runtime"
 )
 
 func TestApplyGateResultDistinguishesTerminalDecisions(t *testing.T) {
@@ -78,5 +81,81 @@ func TestReadGateResultRequiresHumanAction(t *testing.T) {
 	result, err := readGateResult(workspace, path)
 	if err != nil || result.ActionRequired == "" {
 		t.Fatalf("valid human result=%+v err=%v", result, err)
+	}
+}
+
+func TestApplyGateResultRejectsPassWithErrorFinding(t *testing.T) {
+	t.Parallel()
+	for _, sev := range []string{"error", "critical", "blocker", "fatal"} {
+		err, next, rework := applyGateResult(&domain.GateResult{
+			Decision: "pass",
+			Reason:   "looks good overall",
+			Findings: []domain.GateFinding{{Title: "npm test failed", Severity: sev}},
+		}, "")
+		if err == nil || next != "fail" || rework {
+			t.Fatalf("severity %q must reject pass: err=%v next=%q rework=%v", sev, err, next, rework)
+		}
+	}
+	err, next, _ := applyGateResult(&domain.GateResult{
+		Decision: "pass",
+		Reason:   "minor lint note only",
+		Findings: []domain.GateFinding{{Title: "prefer const", Severity: "warning"}},
+	}, "")
+	if err != nil || next != "" {
+		t.Fatalf("warning finding should allow pass, got err=%v next=%q", err, next)
+	}
+}
+
+func TestFinishAtArchiveSOPMarksPatchReady(t *testing.T) {
+	store, err := repo.OpenTest()
+	if err != nil {
+		t.Fatalf("OpenTest: %v", err)
+	}
+	defer store.Close()
+
+	if err := store.PutProject(domain.Project{ID: "proj-arch", Name: "Archive Proj"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.PutRepository(domain.Repository{
+		ID:        "repo-arch",
+		ProjectID: "proj-arch",
+		Provider:  "archive",
+		Name:      "arch",
+		LocalPath: t.TempDir(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.PutIssue(domain.Issue{
+		ID:        "iss-arch",
+		ProjectID: "proj-arch",
+		Title:     "Fix title",
+		Source:    "local",
+		Status:    "todo",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.PutRun(domain.Run{
+		ID:                 "run-arch",
+		WorkflowID:         "pstack",
+		Status:             "running",
+		WorkspaceCleanedAt: time.Now().UTC(),
+		ExecutionContext: domain.TelemetryContext{
+			ProjectID: "proj-arch",
+			IssueID:   "iss-arch",
+		},
+		Repositories: []domain.RepositoryContext{{RepositoryID: "repo-arch", Name: "arch"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	e := New(store, runtime.NewManager(filepath.Join(t.TempDir(), "ws")))
+	e.finishAt("run-arch", 0, "succeeded", "completed")
+
+	got, ok := store.Issue("iss-arch")
+	if !ok {
+		t.Fatal("missing issue")
+	}
+	if got.DeliveryState != "patch_ready" {
+		t.Fatalf("expected archive SOP DeliveryState=patch_ready, got %q (deliveryLocked=%v)", got.DeliveryState, got.DeliveryLocked())
 	}
 }

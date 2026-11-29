@@ -62,17 +62,18 @@ func (s *Service) githubClientForRun(project, localProjectID, gitToken string) (
 	if s.projectAuth == nil || local == "" {
 		return g, "首个绑定该仓库的项目 Owner 的 Git Token", nil
 	}
+	// Never inherit another project owner's token when scoped to a local project.
+	g.token = ""
 	for _, repo := range s.projectAuth.Repositories() {
 		if repo.Provider != "github" || repo.GongfengProjectID != project || repo.ProjectID != local {
 			continue
 		}
-		g.token = ""
 		if p, found := s.projectAuth.Project(local); found {
 			g.token = s.githubTokenForUser(p.OwnerID)
 		}
 		return g, "项目 " + local + " Owner 的 Git Token", nil
 	}
-	return g, "首个绑定该仓库的项目 Owner 的 Git Token", nil
+	return g, "项目 " + local + " 未绑定该 GitHub 仓库的 Owner Git Token", nil
 }
 
 func (s *Service) githubTokenForUser(userID int64) string {
@@ -210,7 +211,7 @@ func (s *Service) githubFindBranch(project, branch string) (domain.DeliveryMR, b
 	return p.delivery(project), true, nil
 }
 
-func (s *Service) githubCreateBranchPR(project, branch, target, title, description string) (domain.DeliveryMR, error) {
+func (s *Service) githubCreateBranchPR(localProjectID, project, branch, target, title, description string) (domain.DeliveryMR, error) {
 	if strings.TrimSpace(branch) == "" {
 		return domain.DeliveryMR{}, fmt.Errorf("source branch is required")
 	}
@@ -220,7 +221,7 @@ func (s *Service) githubCreateBranchPR(project, branch, target, title, descripti
 	if branch == target {
 		return domain.DeliveryMR{}, fmt.Errorf("源分支与目标分支不能相同 (%s)", branch)
 	}
-	g, err := s.githubClient(project)
+	g, _, err := s.githubClientForRun(project, localProjectID, "")
 	if err != nil {
 		return domain.DeliveryMR{}, err
 	}

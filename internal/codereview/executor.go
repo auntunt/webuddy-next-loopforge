@@ -543,33 +543,8 @@ func (s *Service) RunAutomatedReviewWithProgress(ctx context.Context, input RunA
 				return domain.CodeReviewRecord{}, apperr.New(apperr.Invalid, "无法解析基准提交: "+err.Error())
 			}
 		}
-		excludeNoisyFiles := []string{
-			"--", ".",
-			":!package-lock.json", ":!**/package-lock.json",
-			":!pnpm-lock.yaml", ":!**/pnpm-lock.yaml",
-			":!yarn.lock", ":!**/yarn.lock",
-			":!go.sum", ":!**/go.sum",
-			":!Cargo.lock", ":!**/Cargo.lock",
-			":!poetry.lock", ":!**/poetry.lock",
-			":!.DS_Store", ":!**/.DS_Store",
-			":!*.png", ":!**/*.png",
-			":!*.jpg", ":!**/*.jpg",
-			":!*.jpeg", ":!**/*.jpeg",
-			":!*.gif", ":!**/*.gif",
-			":!*.ico", ":!**/*.ico",
-			":!*.webp", ":!**/*.webp",
-			":!*.woff", ":!**/*.woff",
-			":!*.woff2", ":!**/*.woff2",
-			":!*.ttf", ":!**/*.ttf",
-		}
-		diffBaseArgs := []string{"-c", "core.fsmonitor=", "-c", "diff.external=", "diff", "--no-ext-diff", "--no-textconv"}
-		if baseCommit == gitEmptyTreeHash {
-			args := append(append(diffBaseArgs, gitEmptyTreeHash, headCommit), excludeNoisyFiles...)
-			diff, err = gitOutputRaw(ctx, repoPath, args...)
-		} else {
-			args := append(append(diffBaseArgs, baseCommit+".."+headCommit), excludeNoisyFiles...)
-			diff, err = gitOutputRaw(ctx, repoPath, args...)
-		}
+		args := gitDiffRangeArgs(baseCommit, headCommit, excludeNoisyDiffFiles...)
+		diff, err = gitOutputRaw(ctx, repoPath, args...)
 		if err != nil {
 			return domain.CodeReviewRecord{}, apperr.New(apperr.Invalid, "获取 git diff 失败: "+err.Error())
 		}
@@ -732,6 +707,19 @@ func (s *Service) RunAutomatedReviewWithProgress(ctx context.Context, input RunA
 		})
 	}
 
+	for _, secMsg := range DetectHardcodedSecretsInDiff(diff) {
+		already := false
+		for _, bItem := range blocking {
+			if strings.Contains(bItem, strings.SplitN(secMsg, " ", 2)[0]) && (strings.Contains(strings.ToLower(bItem), "secret") || strings.Contains(bItem, "密钥") || strings.Contains(bItem, "凭证")) {
+				already = true
+				break
+			}
+		}
+		if !already {
+			blocking = append(blocking, secMsg)
+		}
+	}
+
 	verdict := "unknown"
 	if hasFail || len(blocking) > 0 {
 		verdict = "fail"
@@ -790,6 +778,7 @@ func (s *Service) RunAutomatedReviewWithProgress(ctx context.Context, input RunA
 		Evidence:          strings.Join(evParts, "\n\n"),
 		Cause:             strings.Join(causeParts, "\n\n"),
 		Guide:             strings.Join(guideParts, "\n\n"),
+		Source:            "ai",
 		CreatedBy:         actor,
 		CreatedAt:         s.now(),
 	}

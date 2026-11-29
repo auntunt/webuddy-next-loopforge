@@ -180,6 +180,12 @@ func (r *DeliveryRepo) MarkIssueDeliveredFromSOPMRs(issueID string, mrs []domain
 	return r.markIssueDelivered(issueID, mrs, deliveredAt, true)
 }
 
+// MarkIssuePatchReadyFromSOP records that an archive/local-only SOP run succeeded
+// without remote MR creation, leaving DeliveryState as "patch_ready" rather than "merged".
+func (r *DeliveryRepo) MarkIssuePatchReadyFromSOP(issueID string, deliveredAt time.Time) error {
+	return r.markIssueDeliveredWithState(issueID, nil, deliveredAt, true, "patch_ready")
+}
+
 func singleDeliveryMR(mrURL string) []domain.DeliveryMR {
 	mrURL = strings.TrimSpace(mrURL)
 	if mrURL == "" {
@@ -212,6 +218,10 @@ func (r *DeliveryRepo) registerDeliveryMR(issueID string, mr domain.DeliveryMR, 
 }
 
 func (r *DeliveryRepo) markIssueDelivered(issueID string, mrs []domain.DeliveryMR, deliveredAt time.Time, fromSOP bool) error {
+	return r.markIssueDeliveredWithState(issueID, mrs, deliveredAt, fromSOP, "merged")
+}
+
+func (r *DeliveryRepo) markIssueDeliveredWithState(issueID string, mrs []domain.DeliveryMR, deliveredAt time.Time, fromSOP bool, deliveryState string) error {
 	issueID = strings.TrimSpace(issueID)
 	if issueID == "" {
 		return nil
@@ -226,7 +236,10 @@ func (r *DeliveryRepo) markIssueDelivered(issueID string, mrs []domain.DeliveryM
 	if issueDeliverySkipped(issue, mrs, deliveredAt, fromSOP) {
 		return nil
 	}
-	issue.DeliveryState = "merged"
+	if strings.TrimSpace(deliveryState) == "" {
+		deliveryState = "merged"
+	}
+	issue.DeliveryState = deliveryState
 	if len(mrs) > 0 && (fromSOP || len(issue.DeliveryMRList()) == 0) {
 		list := make([]domain.DeliveryMR, 0, len(mrs))
 		for _, mr := range mrs {

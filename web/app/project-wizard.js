@@ -133,11 +133,12 @@ async function projectWizardUploadArchive(){
     const res=await fetch(`/api/webuddy/projects/${encodeURIComponent(project.id)}/upload-archive`,{method:'POST',credentials:'same-origin',body:fd});
     const data=await res.json().catch(()=>({}));
     if(!res.ok)throw new Error(data.error||`上传失败（HTTP ${res.status}）`);
-    if(data.repository){
+    const repoItem=data.repository||(data.repoId?{id:data.repoId,projectId:project.id,provider:'archive',name:(data.archiveName||file.name||'archive').replace(/\.(zip|tar\.gz|tgz)$/i,''),defaultBranch:'main',localPath:data.localPath||''}:null);
+    if(repoItem){
       const list=state.data.repositories||(state.data.repositories=[]);
-      const idx=list.findIndex(r=>r.id===data.repository.id);
-      if(idx>=0)list[idx]=data.repository;else list.push(data.repository);
-      if(!project.defaultRepositoryId)project.defaultRepositoryId=data.repository.id;
+      const idx=list.findIndex(r=>r.id===repoItem.id);
+      if(idx>=0)list[idx]=repoItem;else list.push(repoItem);
+      if(!project.defaultRepositoryId)project.defaultRepositoryId=repoItem.id;
     }
     return data;
   },'压缩包上传失败：');

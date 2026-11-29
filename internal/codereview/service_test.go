@@ -2,6 +2,10 @@ package codereview_test
 
 import (
 	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -187,5 +191,291 @@ func TestRunAutomatedReviewBatchedAggregation(t *testing.T) {
 	}
 	if rec.Verdict != "fail" || len(rec.Blocking) != 1 || len(rec.Advisory) != 2 || len(rec.AC) != 2 {
 		t.Fatalf("unexpected aggregated findings: %+v", rec)
+	}
+}
+
+func TestManualEntryDisallowsPassAndPromptBlocksHardcodedSecrets(t *testing.T) {
+	prompt := codereview.BuildBatchPrompt(1, 2, "diff --git a/pay.go b/pay.go", "+const key = \"sk_live_123\"")
+	if !strings.Contains(prompt, "硬编码密钥/凭证（必须定级为阻断 blocking）") {
+		t.Fatalf("expected batch prompt to require blocking severity for hardcoded secrets: %s", prompt)
+	}
+
+	store, err := repo.OpenTest()
+	if err != nil {
+		t.Fatalf("OpenTest: %v", err)
+	}
+	defer store.Close()
+	svc := codereview.NewService(store, func() string { return "manual-1" })
+
+	diff := "diff --git a/app.go b/app.go\n--- a/app.go\n+++ b/app.go\n@@ -1 +1 @@\n+func ok() {}\n"
+	rec, err := svc.CreateReview(context.Background(), codereview.CreateReviewInput{
+		ProjectID:   "proj-1",
+		Diff:        diff,
+		Writer:      "codex",
+		Reviewer:    "claude",
+		Verdict:     "pass",
+		PartVerdict: []string{"pass"},
+		ManualEntry: true,
+	}, "alice")
+	if err != nil {
+		t.Fatalf("CreateReview manual: %v", err)
+	}
+	if rec.Source != "manual" || rec.DifferentExecutor || rec.Verdict == "pass" || rec.Complete {
+		t.Fatalf("manual entry must not forge pass/complete/differentExecutor: %+v", rec)
+	}
+	if rec.Verdict != "unknown" || len(rec.Parts) != 1 || rec.Parts[0].Verdict != "unknown" {
+		t.Fatalf("expected manual pass attempt downgraded to unknown, got %+v", rec)
+	}
+}
+
+func TestVerifyFreshnessAndExportBinaryDiffIgnoreTMH(t *testing.T) {
+	dir := t.TempDir()
+	runGit := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Tester",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Tester",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	runGit("init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main\nfunc main() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "-A")
+	runGit("commit", "-m", "init")
+	baseHead := runGit("rev-parse", "HEAD")
+
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main\nfunc main() { println(1) }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "-A")
+	runGit("commit", "-m", "feat: print")
+
+	store, err := repo.OpenTest()
+	if err != nil {
+		t.Fatalf("OpenTest: %v", err)
+	}
+	defer store.Close()
+	svc := codereview.NewService(store, func() string { return "rev-fresh" })
+	rec, err := svc.CreateReview(context.Background(), codereview.CreateReviewInput{
+		ProjectID: "proj-1",
+		RepoPath:  dir,
+		BaseRef:   baseHead,
+		HeadRef:   "HEAD",
+	}, "alice")
+	if err != nil {
+		t.Fatalf("CreateReview: %v", err)
+	}
+	if stale, reason := svc.VerifyFreshness(context.Background(), rec); stale {
+		t.Fatalf("expected clean repo to be fresh, got stale=%v reason=%s", stale, reason)
+	}
+
+	// Untracked .tmh/ files must NOT invalidate freshness.
+	if err := os.MkdirAll(filepath.Join(dir, ".tmh"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".tmh", "kb.db"), []byte("sqlite"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if stale, reason := svc.VerifyFreshness(context.Background(), rec); stale {
+		t.Fatalf("untracked .tmh/ should not make review stale, got %s", reason)
+	}
+
+	patch, err := svc.ExportBinaryDiff(context.Background(), rec)
+	if err != nil || !strings.Contains(patch, "println(1)") || strings.Contains(patch, ".tmh") {
+		t.Fatalf("unexpected ExportBinaryDiff err=%v patch=%q", err, patch)
+	}
+
+	// Dirty tracked/source worktree marks review stale.
+	if err := os.WriteFile(filepath.Join(dir, "extra.go"), []byte("package main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if stale, _ := svc.VerifyFreshness(context.Background(), rec); !stale {
+		t.Fatal("expected dirty working tree to make review stale")
+	}
+	_ = os.Remove(filepath.Join(dir, "extra.go"))
+
+	// New commit (HEAD advance) marks review stale.
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main\n// debug=letmein\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "-A")
+	runGit("commit", "-m", "tamper")
+	if stale, reason := svc.VerifyFreshness(context.Background(), rec); !stale || !strings.Contains(reason, "HEAD") {
+		t.Fatalf("expected new commit to make review stale, got stale=%v reason=%q", stale, reason)
+	}
+}
+
+func TestDetectHardcodedSecretsAndStaleSummary(t *testing.T) {
+	diff := "diff --git a/pay/client.go b/pay/client.go\n--- a/pay/client.go\n+++ b/pay/client.go\n@@ -1 +1,2 @@\n+const stripeKey = \"sk_live_51HxYzAbCdEfGhIjK\"\n+const safe = \"ok\"\n"
+	hits := codereview.DetectHardcodedSecretsInDiff(diff)
+	if len(hits) != 1 || !strings.Contains(hits[0], "pay/client.go") {
+		t.Fatalf("expected hardcoded secret detection on pay/client.go, got %+v", hits)
+	}
+
+	dir := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Tester",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Tester",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	runGit("init", "-b", "main")
+	_ = os.WriteFile(filepath.Join(dir, "a.go"), []byte("package a\n"), 0o644)
+	runGit("add", "-A")
+	runGit("commit", "-m", "init")
+	_ = os.WriteFile(filepath.Join(dir, "a.go"), []byte("package a\nfunc F(){}\n"), 0o644)
+	runGit("add", "-A")
+	runGit("commit", "-m", "v2")
+
+	store, err := repo.OpenTest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	svc := codereview.NewService(store, func() string { return "rev-sum-1" })
+	rec, err := svc.CreateReview(context.Background(), codereview.CreateReviewInput{
+		ProjectID: "proj-sum",
+		RepoPath:  dir,
+		BaseRef:   "HEAD~1",
+		HeadRef:   "HEAD",
+	}, "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mins := 5
+	if _, err := svc.SaveFeedback(rec.ID, "bob", true, codereview.FeedbackInput{
+		RequestID: "req-sum-1",
+		Binding:   rec.Binding,
+		Minutes:   &mins,
+		Findings:  []domain.CodeReviewFindingJudgment{},
+		Missed:    []string{},
+		Note:      "verified clean",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if sum := svc.FeedbackSummary("proj-sum"); sum.Reviews != 1 {
+		t.Fatalf("expected 1 review in fresh summary, got %+v", sum)
+	}
+
+	// Advance HEAD -> review becomes stale and must drop out of FeedbackSummary.
+	_ = os.WriteFile(filepath.Join(dir, "a.go"), []byte("package a\nfunc F(){/*tampered*/}\n"), 0o644)
+	runGit("add", "-A")
+	runGit("commit", "-m", "v3")
+	if sum := svc.FeedbackSummary("proj-sum"); sum.Reviews != 0 || sum.Observations != 0 {
+		t.Fatalf("expected stale review feedback excluded from summary, got %+v", sum)
+	}
+}
+
+func TestR15bManualDiffForcedAndSecretFallbackAndFeedbackSummaryExcludesAuthor(t *testing.T) {
+	dir := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Tester",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Tester",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	runGit("init", "-b", "main")
+	_ = os.WriteFile(filepath.Join(dir, "a.go"), []byte("package a\n"), 0o644)
+	runGit("add", "-A")
+	runGit("commit", "-m", "init")
+	_ = os.WriteFile(filepath.Join(dir, "a.go"), []byte("package a\nfunc G(){}\n"), 0o644)
+	runGit("add", "-A")
+	runGit("commit", "-m", "v2")
+
+	store, err := repo.OpenTest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	seq := 0
+	svc := codereview.NewService(store, func() string {
+		seq++
+		return fmt.Sprintf("r15b-%d", seq)
+	})
+
+	// R15b + P1-3: Supplying raw diff alongside repoPath+baseRef (no headRef) must force manual-diff, clear headCommit, and run secret detection.
+	recManual, err := svc.CreateReview(context.Background(), codereview.CreateReviewInput{
+		ProjectID:   "proj-r15b",
+		RepoPath:    dir,
+		BaseRef:     "HEAD",
+		Diff:        "diff --git a/secret.go b/secret.go\n--- a/secret.go\n+++ b/secret.go\n@@ -1 +1 @@\n+const awsKey = \"AKIAABCDEFGHIJKLMNOP\"\n",
+		ManualEntry: true,
+	}, "alice")
+	if err != nil {
+		t.Fatalf("CreateReview R15b: %v", err)
+	}
+	if recManual.BaseCommit != "manual-diff" || recManual.HeadCommit != "" {
+		t.Fatalf("expected manual-diff and empty headCommit, got base=%q head=%q", recManual.BaseCommit, recManual.HeadCommit)
+	}
+	if recManual.Verdict != "fail" || len(recManual.Blocking) == 0 {
+		t.Fatalf("expected hardcoded secret fallback to mark review fail with blocking item, got %+v", recManual)
+	}
+	if okBranch, _ := svc.VerifyBranchHead(context.Background(), recManual, "main"); okBranch {
+		t.Fatal("VerifyBranchHead must reject manual-diff / empty headCommit")
+	}
+
+	// Commit-bound review: author self-feedback is excluded when excludeAuthor=true.
+	recCommit, err := svc.CreateReview(context.Background(), codereview.CreateReviewInput{
+		ProjectID: "proj-r15b",
+		RepoPath:  dir,
+		BaseRef:   "HEAD~1",
+		HeadRef:   "HEAD",
+	}, "alice")
+	if err != nil {
+		t.Fatalf("CreateReview commit-bound: %v", err)
+	}
+	mins := 3
+	if _, err := svc.SaveFeedback(recCommit.ID, "alice", true, codereview.FeedbackInput{
+		RequestID: "req-self",
+		Binding:   recCommit.Binding,
+		Minutes:   &mins,
+		Findings:  []domain.CodeReviewFindingJudgment{},
+		Missed:    []string{},
+		Note:      "author self note",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.SaveFeedback(recCommit.ID, "bob", true, codereview.FeedbackInput{
+		RequestID: "req-peer",
+		Binding:   recCommit.Binding,
+		Minutes:   &mins,
+		Findings:  []domain.CodeReviewFindingJudgment{},
+		Missed:    []string{},
+		Note:      "peer reviewed",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if sumAll := svc.FeedbackSummary("proj-r15b"); sumAll.Observations != 2 {
+		t.Fatalf("expected FeedbackSummary to count both records, got %+v", sumAll)
+	}
+	if sumPeer := svc.FeedbackSummaryWithOptions("proj-r15b", true); sumPeer.Observations != 1 || len(sumPeer.Records) != 1 || sumPeer.Records[0].Actor != "bob" {
+		t.Fatalf("expected FeedbackSummaryWithOptions(excludeAuthor=true) to exclude alice, got %+v", sumPeer)
 	}
 }

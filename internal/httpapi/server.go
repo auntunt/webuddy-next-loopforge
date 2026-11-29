@@ -912,7 +912,17 @@ func serveBindCLIScript(c *gin.Context) {
 }
 
 func (s *Server) health(c *gin.Context) {
-	c.JSON(http.StatusOK, map[string]any{"status": "ok", "role": "api", "pid": os.Getpid()})
+	kbOK, kbReason, kbSource := webuddykb.NewService().HealthStatus()
+	c.JSON(http.StatusOK, map[string]any{
+		"status": "ok",
+		"role":   "api",
+		"pid":    os.Getpid(),
+		"kb": map[string]any{
+			"available": kbOK,
+			"reason":    kbReason,
+			"source":    kbSource,
+		},
+	})
 }
 
 func (s *Server) capabilities(c *gin.Context) {

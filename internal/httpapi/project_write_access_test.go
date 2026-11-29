@@ -103,8 +103,8 @@ func TestProjectContentWritesRequireMembership(t *testing.T) {
 	if saved, _ := s.Issue("i1"); saved.Title != "Fix login" || saved.Status == "closed" {
 		t.Fatalf("issue changed by a non-member: %+v", saved)
 	}
-	if code := call(other, "POST", "/api/issues", `{"projectId":"shared","title":"Shared idea"}`); code != 200 {
-		t.Fatalf("ownerless projects stay shared: %d", code)
+	if code := call(other, "POST", "/api/issues", `{"projectId":"shared","title":"Shared idea"}`); code != 403 {
+		t.Fatalf("default tenant ownerless projects stay isolated from non-members: %d", code)
 	}
 
 	submission := `{"projectId":"p1","title":"Runbook","content":"restart the worker"}`

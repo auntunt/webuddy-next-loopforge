@@ -585,10 +585,28 @@
     const r = crState.detail.review;
     const snap = crState.detail.snapshot;
     const feedbacks = crState.detail.feedback || [];
+    const isStale = !!(crState.detail && crState.detail.stale) || !!r.stale;
+    const staleReason = (crState.detail && crState.detail.staleReason) || r.staleReason || '';
 
     const partsRows = (r.parts || []).map(p =>
       '<tr><td>#' + p.part + '</td><td class="wb-code" style="border:none;padding:4px;background:transparent">' + esc(p.file) + '</td><td>' + p.characters + '</td><td>' + verdictBadge(p.verdict) + '</td><td><code>' + esc((p.sha256 || '').slice(0, 10)) + '</code></td></tr>'
     ).join('');
+
+    function isSelfFeedback(rec, fb) {
+      const a = String((fb && fb.actor) || '').trim().toLowerCase();
+      if (!a) return false;
+      const c = String((rec && rec.createdBy) || '').trim().toLowerCase();
+      const w = String((rec && rec.writer) || '').trim().toLowerCase();
+      return a === c || a === w;
+    }
+
+    const requirePeer = !!(crState.detail && crState.detail.peerReviewRequired);
+    const qualifyingFbs = !isStale
+      ? feedbacks.filter(fb => fb.current && (!requirePeer || !isSelfFeedback(r, fb)))
+      : [];
+    const selfCurrentFbs = !isStale && requirePeer
+      ? feedbacks.filter(fb => fb.current && isSelfFeedback(r, fb))
+      : [];
 
     const findings = (snap && snap.findings) || [];
     const findingInputs = findings.map(f =>
@@ -597,9 +615,9 @@
         '<div style="font-size:13px">' + esc(f.detail) + '</div>' +
         '<div class="wb-form-row">' +
           '<select class="wb-finding-verdict">' +
+            '<option value="unassessed" selected>待核实 (unassessed)</option>' +
             '<option value="valid">有效问题 (valid)</option>' +
             '<option value="false_positive">误报 (false_positive)</option>' +
-            '<option value="unassessed">待核实 (unassessed)</option>' +
           '</select>' +
           '<input type="text" class="wb-finding-reason" placeholder="填写判断依据（有效/误报必填）">' +
         '</div>' +
@@ -608,16 +626,22 @@
 
     const fbHistory = feedbacks.length === 0
       ? '<div class="wb-empty" style="padding:12px">暂无人工复核效果记录</div>'
-      : feedbacks.map(fb =>
-          '<div class="wb-finding-card">' +
-            '<div class="wb-item-top"><strong>' + esc(fb.actor) + '</strong><span class="wb-badge ' + (fb.current ? 'pass' : 'unknown') + '">' + (fb.current ? '绑定当前快照' : '历史快照') + '</span></div>' +
+      : feedbacks.map(fb => {
+          const isSelf = requirePeer && isSelfFeedback(r, fb);
+          const roleBadge = requirePeer
+            ? (isSelf
+                ? '<span class="wb-badge unknown">作者自查·不计放行</span>'
+                : '<span class="wb-badge info">独立复核</span>')
+            : '';
+          return '<div class="wb-finding-card">' +
+            '<div class="wb-item-top"><div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap"><strong>' + esc(fb.actor) + '</strong>' + roleBadge + '</div><span class="wb-badge ' + (fb.current ? 'pass' : (isStale ? 'fail' : 'unknown')) + '">' + (fb.current ? '绑定当前快照' : (isStale ? '已作废（代码已变更）' : '历史快照')) + '</span></div>' +
             '<div class="wb-meta"><span>耗时 ' + fb.minutes + ' 分钟</span><span>遗漏 ' + (fb.missed || []).length + ' 项</span><span>' + esc(new Date(fb.createdAt).toLocaleString()) + '</span></div>' +
             '<div style="font-size:13px">' + esc(fb.note) + '</div>' +
-          '</div>'
-        ).join('');
+          '</div>';
+        }).join('');
 
     const gateTrackHTML = window.WebuddyVisuals ? window.WebuddyVisuals.renderReviewGateTrack(r, crState.summary) : '';
-    const hasCurrentFb = feedbacks.some(fb => fb.current);
+    const hasCurrentFb = qualifyingFbs.length > 0;
     const linkedTask = !!(r.issueId || r.runId);
     const gate = inspectApprovalGate(crState.linkedRun, r);
     const runStatusMap = {
@@ -632,8 +656,10 @@
     const targetRunId = (crState.linkedRun && crState.linkedRun.id) || r.runId || '';
 
     let nextActionText = '';
-    let nextBannerColor = r.verdict === 'fail' ? '#ef4444' : r.verdict === 'pass' ? '#10b981' : '#f59e0b';
-    if (gate.waiting && gate.isStale) {
+    let nextBannerColor = isStale ? '#f59e0b' : (r.verdict === 'fail' ? '#ef4444' : r.verdict === 'pass' ? '#10b981' : '#f59e0b');
+    if (isStale) {
+      nextActionText = staleReason || '代码仓库相对当前审查快照已发生变更，历史人工签收已自动作废，交付与导出已被锁定。请基于最新改动重新发起代码审查。';
+    } else if (gate.waiting && gate.isStale) {
       nextBannerColor = '#f59e0b';
       nextActionText = '旧版本审查已过期：关联运行 ' + targetRunId.slice(0, 12) + ' 本轮进入人工确认节点「' + gate.nodeName + '」的时间晚于本次审查。旧版本结论不自动代替新版本确认，请基于最新改动重新发起代码审查，再前往「待我确认」签收。';
     } else if (r.verdict === 'fail') {
@@ -657,34 +683,60 @@
     }
 
     const nextButtons =
-      (gate.waiting && gate.isStale
+      (isStale || (gate.waiting && gate.isStale)
         ? '<button type="button" class="button primary small" id="wbCrRerunReview">基于最新改动重新审查</button>'
         : '') +
       (gate.waiting
-        ? '<button type="button" class="button ' + (gate.isStale ? 'ghost' : 'primary') + ' small" id="wbCrOpenApprovalCard" data-run-id="' + esc(targetRunId) + '">' + (r.verdict === 'fail' ? '前往此确认项（退回返工） →' : '前往此确认项 →') + '</button>'
+        ? '<button type="button" class="button ' + ((isStale || gate.isStale) ? 'ghost' : 'primary') + ' small" id="wbCrOpenApprovalCard" data-run-id="' + esc(targetRunId) + '">' + (r.verdict === 'fail' ? '前往此确认项（退回返工） →' : '前往此确认项 →') + '</button>'
         : '') +
       (r.issueId ? '<button type="button" class="button ghost small" id="wbCrOpenIssue">打开关联需求</button>' : '') +
       (targetRunId ? '<button type="button" class="button ghost small" id="wbCrOpenRun">打开关联运行</button>' : '') +
-      '<button type="button" class="button ' + (r.verdict === 'pass' || hasCurrentFb ? 'primary' : 'ghost') + ' small" id="wbCrDeliverPR">🚀 发起 PR / MR</button>' +
-      '<a class="button ghost small" href="/api/codereview/reviews/' + encodeURIComponent(r.id) + '/patch" download style="text-decoration:none">📦 导出交付 Patch</a>' +
+      (!isStale ? '<button type="button" class="button ' + (r.verdict === 'pass' || hasCurrentFb ? 'primary' : 'ghost') + ' small" id="wbCrDeliverPR">🚀 发起 PR / MR</button>' : '') +
+      (!isStale ? '<button type="button" class="button ghost small" id="wbCrExportPatch">📦 导出交付 Patch</button>' : '') +
       '<button type="button" class="button ghost small" id="wbCrPublishSharedKB">📚 沉淀为团队共享知识</button>';
 
-    const currentFb = feedbacks.find(fb => fb.current);
-    const receiptHTML = currentFb
+    const staleBannerHTML = isStale
+      ? '<div class="wb-panel" style="border-color:rgba(245,158,11,0.55);background:rgba(245,158,11,0.08)">' +
+          '<div class="wb-item-top" style="margin-bottom:6px">' +
+            '<div style="display:flex;align-items:center;gap:8px"><strong style="color:#92400e">⚠ 审查快照已过期 · 历史签收已失效</strong><span class="wb-badge fail">已拦截交付/导出</span></div>' +
+          '</div>' +
+          '<div style="font-size:13px;color:#78350f">' + esc(staleReason || '仓库代码或工作区相对本次审查已变化，请基于最新改动重新发起代码审查。') + '</div>' +
+        '</div>'
+      : '';
+
+    const receiptHTML = qualifyingFbs.length > 0
       ? '<div class="wb-panel" style="border-color:rgba(16,185,129,0.45);background:rgba(16,185,129,0.06)">' +
           '<div class="wb-item-top" style="margin-bottom:6px">' +
             '<div style="display:flex;align-items:center;gap:8px"><strong style="color:#065f46">✓ 已人工复核签收</strong><span class="wb-badge pass">绑定当前快照</span></div>' +
             '<button type="button" class="button ghost small" id="wbCrCopyBindingFp" data-fp="' + esc(r.binding || '') + '">复制凭证指纹 ' + esc((r.binding || '').slice(0, 10)) + '</button>' +
           '</div>' +
-          '<div class="wb-meta" style="margin-bottom:6px"><span>签收人：<b>' + esc(currentFb.actor) + '</b></span><span>复核耗时：' + currentFb.minutes + ' 分钟</span><span>发现遗漏：' + (currentFb.missed || []).length + ' 项</span><span>' + esc(new Date(currentFb.createdAt).toLocaleString()) + '</span></div>' +
-          (currentFb.note ? '<div style="font-size:13px;background:rgba(255,255,255,0.75);border:1px solid rgba(16,185,129,0.25);border-radius:8px;padding:8px 10px">' + esc(currentFb.note) + '</div>' : '') +
+          qualifyingFbs.map(fb =>
+            '<div style="margin-bottom:6px">' +
+              '<div class="wb-meta" style="margin-bottom:4px"><span>签收人：<b>' + esc(fb.actor) + '</b>（' + (requirePeer ? '独立同伴复核' : '复核人') + '）</span><span>复核耗时：' + fb.minutes + ' 分钟</span><span>发现遗漏：' + (fb.missed || []).length + ' 项</span><span>' + esc(new Date(fb.createdAt).toLocaleString()) + '</span></div>' +
+              (fb.note ? '<div style="font-size:13px;background:rgba(255,255,255,0.75);border:1px solid rgba(16,185,129,0.25);border-radius:8px;padding:8px 10px">' + esc(fb.note) + '</div>' : '') +
+            '</div>'
+          ).join('') +
         '</div>'
-      : '';
+      : (selfCurrentFbs.length > 0
+          ? '<div class="wb-panel" style="border-color:rgba(245,158,11,0.5);background:rgba(245,158,11,0.08)">' +
+              '<div class="wb-item-top" style="margin-bottom:6px">' +
+                '<div style="display:flex;align-items:center;gap:8px"><strong style="color:#92400e">⚠ 仅收到作者自查备注 · 待同伴复核签收</strong><span class="wb-badge unknown">不可放行交付</span></div>' +
+                '<button type="button" class="button ghost small" id="wbCrCopyBindingFp" data-fp="' + esc(r.binding || '') + '">复制凭证指纹 ' + esc((r.binding || '').slice(0, 10)) + '</button>' +
+              '</div>' +
+              '<div style="font-size:13px;color:#78350f;margin-bottom:6px">作者本人提交的自查反馈不能解锁 PR / Patch 交付，请由团队内其他成员完成独立人工复核签收。</div>' +
+              selfCurrentFbs.map(fb =>
+                '<div style="margin-bottom:4px">' +
+                  '<div class="wb-meta" style="margin-bottom:4px"><span>自查人：<b>' + esc(fb.actor) + '</b></span><span>耗时：' + fb.minutes + ' 分钟</span><span>' + esc(new Date(fb.createdAt).toLocaleString()) + '</span></div>' +
+                  (fb.note ? '<div style="font-size:13px;background:rgba(255,255,255,0.75);border:1px solid rgba(245,158,11,0.3);border-radius:8px;padding:8px 10px">' + esc(fb.note) + '</div>' : '') +
+                '</div>'
+              ).join('') +
+            '</div>'
+          : '');
 
     const quickReasonPills = [
-      { label: '核心逻辑已逐行核对通过', text: '已逐行核对正式代码与配置变更，边界条件与权限校验符合预期，确认放行。' },
+      { label: '核心逻辑与边界核对记录模板', text: '已逐行核对正式代码与配置变更文件，说明具体核对的文件、边界条件与测试验证结论：' },
       { label: 'AI 阻断项属实，需返工', text: '已核实 AI 提出的阻断问题属实，需退回修复后重新发起审查。' },
-      { label: 'AI 提示为误报，业务允许', text: '已结合业务上下文核对，AI 提示属于误报，当前实现符合业务约定。' },
+      { label: 'AI 提示为误报，业务允许', text: '已结合业务上下文核对，AI 提示属于误报，原因如下：' },
       { label: '发现 AI 遗漏边界条件', text: '已人工补充核查，发现 AI 遗漏边界场景，已在上方遗漏项中记录。' },
     ].map((p, idx) =>
       '<button type="button" class="button ghost small wb-cr-reason-pill" data-reason="' + esc(p.text) + '" style="border-style:dashed;font-size:12px">+ ' + esc(p.label) + '</button>'
@@ -734,6 +786,7 @@
 
     return (
       '<div style="display:flex;flex-direction:column;gap:14px">' +
+        staleBannerHTML +
         receiptHTML +
         '<div class="wb-panel" style="border-left:4px solid ' + nextBannerColor + '">' +
           '<div class="wb-item-top"><strong>下一步动作</strong><div class="wb-actions">' + nextButtons + verdictBadge(r.verdict) + '</div></div>' +
@@ -746,7 +799,9 @@
             '<h3 style="margin:0;font-size:16px">' + esc(r.title) + '</h3>' +
             '<div class="wb-actions">' +
               verdictBadge(r.verdict) +
-              '<span class="wb-badge ' + (r.differentExecutor ? 'pass' : 'unknown') + '">' + (r.differentExecutor ? '独立审查 (Writer≠Reviewer)' : '同执行器') + '</span>' +
+              (isStale ? '<span class="wb-badge fail">已过期</span>' : '') +
+              '<span class="wb-badge ' + (r.source === 'manual' ? 'unknown' : 'pass') + '">' + (r.source === 'manual' ? '手动录入' : 'AI 审查') + '</span>' +
+              '<span class="wb-badge ' + (r.differentExecutor && r.source !== 'manual' ? 'pass' : 'unknown') + '">' + (r.differentExecutor && r.source !== 'manual' ? '独立审查 (Writer≠Reviewer)' : '同执行器 / 手动') + '</span>' +
               '<span class="wb-badge ' + (r.complete ? 'pass' : 'unknown') + '">' + (r.complete ? '完整覆盖' : '存在未覆盖/二进制') + '</span>' +
             '</div>' +
           '</div>' +
@@ -769,18 +824,20 @@
 
         '<div class="wb-panel">' +
           '<h3>人工 Review 效果反馈（精确绑定当前快照）</h3>' +
-          '<form id="wbFeedbackForm" class="wb-form">' +
-            (findings.length ? findingInputs : '<div class="wb-meta">本条审查无阻断/建议项，可直接记录人工复核范围与遗漏项。</div>') +
-            '<div class="wb-form-row">' +
-              '<div class="wb-field"><label>实际人工复核分钟数 (0-1440)</label><input type="number" name="minutes" min="0" max="1440" value="10" required></div>' +
-              '<div class="wb-field"><label>人工另行发现的遗漏问题（每行一条，可选）</label><textarea name="missed" rows="2" placeholder="AI 漏报的问题"></textarea></div>' +
-            '</div>' +
-            '<div class="wb-field"><label>复核范围与说明（必填）</label>' +
-              '<div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:6px">' + quickReasonPills + '</div>' +
-              '<textarea name="note" id="wbCrFeedbackNote" rows="2" required placeholder="说明实际核对的文件范围与结论（也可点击上方常用理由快速填入）"></textarea>' +
-            '</div>' +
-            '<div class="wb-actions"><button type="submit" class="button primary">提交人工反馈</button></div>' +
-          '</form>' +
+          (isStale
+            ? '<div class="wb-empty" style="padding:14px;color:#92400e;background:rgba(245,158,11,0.06);border-radius:8px">当前审查绑定快照已过期（代码或工作区已变更），禁止对过期快照提交人工签收。请点击上方「基于最新改动重新审查」。</div>'
+            : '<form id="wbFeedbackForm" class="wb-form">' +
+                (findings.length ? findingInputs : '<div class="wb-meta">本条审查无阻断/建议项，可直接记录人工复核范围与遗漏项。</div>') +
+                '<div class="wb-form-row">' +
+                  '<div class="wb-field"><label>实际人工复核分钟数 (0-1440)</label><input type="number" name="minutes" min="0" max="1440" value="" placeholder="填写实际复核分钟数" required></div>' +
+                  '<div class="wb-field"><label>人工另行发现的遗漏问题（每行一条，可选）</label><textarea name="missed" rows="2" placeholder="AI 漏报的问题"></textarea></div>' +
+                '</div>' +
+                '<div class="wb-field"><label>复核范围与说明（必填）</label>' +
+                  '<div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:6px">' + quickReasonPills + '</div>' +
+                  '<textarea name="note" id="wbCrFeedbackNote" rows="2" required placeholder="说明实际核对的文件范围与结论（也可点击上方模板快速填入）"></textarea>' +
+                '</div>' +
+                '<div class="wb-actions"><button type="submit" class="button primary">提交人工反馈</button></div>' +
+              '</form>') +
         '</div>' +
 
         '<div class="wb-panel">' +
@@ -798,7 +855,7 @@
       ? '<div class="wb-empty">暂无审查记录</div>'
       : crState.reviews.map(r =>
           '<button type="button" class="wb-list-item ' + (r.id === crState.selectedId && !crState.showCreate ? 'active' : '') + '" data-cr-id="' + esc(r.id) + '">' +
-            '<div class="wb-item-top"><span class="wb-item-title">' + esc(r.title) + '</span>' + verdictBadge(r.verdict) + '</div>' +
+            '<div class="wb-item-top"><span class="wb-item-title">' + esc(r.title) + '</span><span class="wb-actions">' + (r.stale ? '<span class="wb-badge fail">已过期</span>' : '') + '<span class="wb-badge ' + (r.source === 'manual' ? 'unknown' : 'pass') + '">' + (r.source === 'manual' ? '手动' : 'AI') + '</span>' + verdictBadge(r.verdict) + '</span></div>' +
             '<div class="wb-meta"><span>' + esc(r.writer) + ' → ' + esc(r.reviewer) + '</span><span>' + r.totalParts + ' 批</span><span>阻断 ' + (r.blocking || []).length + '</span></div>' +
           '</button>'
         ).join('');
@@ -945,6 +1002,35 @@
         }
       });
     }
+
+    root.querySelector('#wbCrExportPatch')?.addEventListener('click', async e => {
+      const btn = e.currentTarget;
+      const rev = crState.detail && crState.detail.review;
+      if (!rev) return;
+      btn.disabled = true;
+      try {
+        const res = await fetch('/api/codereview/reviews/' + encodeURIComponent(rev.id) + '/patch', { credentials: 'same-origin' });
+        if (!res.ok) {
+          const errBody = await res.json().catch(() => ({}));
+          notify('⛔ ' + (errBody.error || ('导出 Patch 失败: HTTP ' + res.status)));
+          if (errBody.stale) await selectReview(rev.id);
+          return;
+        }
+        const blob = await res.blob();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = 'webuddy-review-' + rev.id + '.patch';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      } catch (err) {
+        notify('⛔ ' + (err.message || '导出 Patch 失败'));
+      } finally {
+        btn.disabled = false;
+      }
+    });
 
     root.querySelector('#wbCrDeliverPR')?.addEventListener('click', async e => {
       const btn = e.currentTarget;
