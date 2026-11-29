@@ -25,6 +25,22 @@ cd webuddy-next-loopforge
 ./start.sh status    # 查看容器健康状态
 ./start.sh pull      # 无损拉取最新镜像并增量迁移
 ./start.sh logs      # 实时查看平台日志`,
+    mcpv2: `# 在 Cursor / WorkBuddy / Claude Code / Codex 中直接挂载松耦合 /mcp/v2：
+# 无需改变原有研发工具习惯，不绑定特定宿主工作流
+{
+  "mcpServers": {
+    "webuddy": {
+      "url": "https://webuddy.bbstack.date/mcp/v2",
+      "headers": { "Authorization": "Bearer <YOUR_WEBUDDY_API_TOKEN>" }
+    }
+  }
+}
+
+# 9 个正交工具（按 git remote 自动定位项目，按需即插即用）：
+# 1. context_save / context_get   跨 Agent 乐观锁共享需求与设计上下文
+# 2. kb_search / kb_impact / kb_chain  查 TMH 业务图谱、改前影响面与源码证据链
+# 3. review_run / review_get      preflight 预审或 commit 正式审查（含多轮差量）
+# 4. verify_run / verify_get      触发 0-Token 真机回归并查询带截图的实证结果`,
     runner: `# 在工作台聊天框直接发送（0 Token 毫秒级管控测试机）：
 /runner                                   # 查看在线测试机与 CLI 认证状态
 /runner add                               # 生成接入新机器（Linux/macOS/WSL2）单行命令

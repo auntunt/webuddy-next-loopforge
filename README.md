@@ -39,7 +39,8 @@
 | 核心模块 | 解决什么痛点 | Webuddy 2.0 工程实现 |
 | :--- | :--- | :--- |
 | **📊 TMH 多语言代码图谱 (`webuddy_core`)** | Agent 不懂存量业务边界、幻觉改坏状态流转 | 零外部第三方依赖内置引擎；覆盖 Go / Python / TS / JS / Node HTTP / NestJS / Next.js / Rust / Java / C# / PHP / SQL；自动抽取**业务域 · 核心流程 · 数据表 · 确定性业务状态机 (Statecharts)**，自动生成术语表、架构决策、踩坑指南与待决问题，支持 `file:line` 源码行级溯源核验；远端 GitHub/GitLab 仓库自动浅克隆镜像并实时扫描。 |
-| **🔍 14K 分批全量 AI 代码审查** | 大改动 Diff 超出上下文窗口、问题漏审或误报多 | 按批拆分大型 Diff 进行深度审查，分级输出阻断项（Blocker）与建议项；支持人工有效性打分闭环，阻断项未解除自动拦截验收关口。 |
+| **🔍 Review 2.0 深度可信审查与人工减负导读** | 大改动 Diff 漏审、人工复审找文件与行号心智负担重 | 14K 智能分批 + Hunk `[L行号]` 精准标注 + 过滤推断边的 TMH 业务上下文注入 + 多轮复审差量清单；前端内置**「人工审查减负导读」**（`🔴 必看 / 🟡 业务 / 折叠非核心`），支持**站内高亮展开源码、`Cursor / VS Code` 精确行号深链**与一键跳 TMH 图谱/真机回归/实时预览；严格交付门禁拦截未签收或覆盖不全的审查。 |
+| **🔌 松耦合多 Agent `/mcp/v2`（9 个正交工具）** | 研发习惯留在 Cursor / WorkBuddy / Codex，不愿被绑定到新工作流 | 提供 `POST /mcp/v2` 标准 JSON-RPC 端点，暴露 `context_save/get`、`kb_search/impact/chain`、`review_run/get`、`verify_run/get` 共 9 个正交工具；支持按 `repoRemote` 自动定位项目、乐观锁版本化协作、租户隔离、`.env/密钥` 敏感文件拦截与调用审计，且绝不向外部 Agent 暴露 `approve/gate.pass` 放行权。 |
 | **🧭 可视化 SOP 流水线 & `pstack` 纪律** | 纯对话交付不可复现、多人团队缺乏统一工程标准 | 可视化画布编排 **Agent · 脚本 · 人工关口 · 子 SOP · 预览构建** 节点；内置 4 条通用交付 SOP 与 4 条 `pstack` 工程纪律 SOP（现状核对、小步迭代、实证审查、减法重构），支持一键克隆定制为租户共享模板。 |
 | **🏅 6 维 Trace 智能评测 & 经验自动沉淀** | 跑完不知道 SOP 哪里低效、踩坑经验随运行流失 | 完结运行支持一键触发大模型全链路 Trace 评测（控制流健康、耗时、工具效率、Token、错误恢复、交付完整 6 维打分），生成**一键可回写 SOP 治理补丁**；产出 `knowledge.md` / `lessons-encoded.md` 自动去重入库至**租户共享知识中心**。 |
 | **🚀 全场景代码接入 & 控制面 PR 交付** | 内网私有 GitLab 难接入、隔离沙箱无外网无法提 PR | 原生支持 **GitHub、自建私有 GitLab HTTP(S)（含内网 IPv4 端口）、Git SSH、本地目录及 `.zip/.tar.gz` 压缩包上传**；即使 WSL2 / 内网 Runner 处于无外网隔离环境，控制面也可基于 `repository-patch` 自动或一键推送分支并创建真实 GitHub PR（凭据全程走内存环境变量作用域头，零命令行或配置落盘泄露）。 |
@@ -68,6 +69,17 @@ flowchart LR
     <img src="docs/assets/readme/sop-flow-zh.svg" alt="SOP 标准交付流转：需求 → 澄清、设计、实现、独立评审 → 脚本测试 → 人工关口 → PR 交付" width="100%">
   </picture>
 </p>
+
+---
+
+## 真实线上实测界面
+
+> 以下截图均来自 `https://webuddy.bbstack.date/` 在真实业务项目（`we-earn` 薪酬与报销系统）上的端到端实测：
+
+| Review 2.0 人工审查减负导读与精准跳代码/功能 | AI 自动化测试五步自愈与 4 张真机截图 |
+| :---: | :---: |
+| ![Review 2.0 人工审查减负导读与精准跳码](docs/assets/screenshots/review-v2-human-guide.png) | ![AI 自动化测试五步自愈与真机截图](docs/assets/screenshots/autotest-5step-healing.png) |
+| **按风险分层 + 站内行号展开源码 + `Cursor / VS Code` 深链** | **三维控件身份证 + 置信度 1.00 自愈 + `Rev 3` 可回滚快照** |
 
 ---
 

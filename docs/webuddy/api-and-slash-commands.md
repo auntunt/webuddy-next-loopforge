@@ -19,7 +19,42 @@
 
 ---
 
-## 2. Main Bot 内置 MCP 工具清单
+## 2. 松耦合多 Agent `/mcp/v2` 端点（9 个正交工具）
+
+为支持研发团队在不改变原有工具习惯的前提下，将 Webuddy 的**业务图谱、上下文记忆、深度可信 Review 与真机回归能力**挂载进 **Cursor、WorkBuddy、Claude Code、Codex** 等任意支持 MCP 的外部 Agent，平台提供统一的 `POST /mcp/v2`（JSON-RPC 2.0）端点：
+
+```json
+{
+  "mcpServers": {
+    "webuddy": {
+      "url": "https://webuddy.bbstack.date/mcp/v2",
+      "headers": {
+        "Authorization": "Bearer <YOUR_WEBUDDY_API_TOKEN>"
+      }
+    }
+  }
+}
+```
+
+### 9 个正交工具清单（支持按 `repoRemote` 自动定位项目，无需强制先建工单）
+
+| 能力域 | 工具名 | 说明 |
+| :--- | :--- | :--- |
+| **跨 Agent 上下文** | `context_save` | 保存版本化需求/设计上下文，支持 `expected_revision` 乐观锁防并发覆盖 |
+| **跨 Agent 上下文** | `context_get` | 拉取最新或指定版本的上下文摘要与来源（例如从 WorkBuddy 无缝带入 Cursor） |
+| **TMH 业务图谱** | `kb_search` | 检索业务域、流程、数据表、接口与知识页 |
+| **TMH 业务图谱** | `kb_impact` | 改前评估目标文件或接口影响的业务域、状态机与上下游链路 |
+| **TMH 业务图谱** | `kb_chain` | 追溯“业务域 → 流程 → 数据表 → 源码行号”完整证据链 |
+| **深度可信审查** | `review_run` | 支持 `mode=preflight`（本地未提交 Diff 极速预审，不解锁交付门禁）与 `mode=commit`（服务端正式审查） |
+| **深度可信审查** | `review_get` | 查询审查详情、风险分层与多轮复审差量（已修复 / 仍存在 / 新增） |
+| **真机自动化验证** | `verify_run` | 触发关联项目的 0-Token Headless Chrome 真机回归测试 |
+| **真机自动化验证** | `verify_get` | 查询回归测试结果、五步自愈明细与真机截图证据 |
+
+> **安全边界说明**：Webuddy 不接管外部 Agent/IDE 的模型选型与数据处理政策（由企业客户与 Agent 厂商自行约定）；Webuddy 自托管在客户环境内，默认不向供应商回传任何业务数据，并严格守住自身边界——**租户/项目级强鉴权、敏感文件（`.env*` / `*.pem` / `*.key` 等）硬拦截、绝不向外部 Agent 暴露 `approve / gate.pass` 放行工具，且所有工具调用均记录审计日志**。
+
+---
+
+## 3. Main Bot 内置 MCP 工具清单
 
 | 工具名 | 能力说明 |
 | :--- | :--- |
@@ -36,7 +71,7 @@
 
 ---
 
-## 3. 核心 HTTP REST API 速查
+## 4. 核心 HTTP REST API 速查
 
 ### 自动化测试与五步自愈（AutoTest）
 - `GET  /api/webuddy/autotest/overview?projectId=...` — 获取飞轮指标、用例集、近期运行记录与判例库
