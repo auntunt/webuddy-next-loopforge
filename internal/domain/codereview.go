@@ -26,6 +26,13 @@ type CodeReviewScope struct {
 	Gaps       []string `json:"gaps,omitempty"`
 }
 
+// CodeReviewDelta summarizes cross-round finding changes between Round N-1 and Round N.
+type CodeReviewDelta struct {
+	FixedItems     []string `json:"fixedItems,omitempty"`
+	PersistedItems []string `json:"persistedItems,omitempty"`
+	NewItems       []string `json:"newItems,omitempty"`
+}
+
 // CodeReviewRecord is a complete, tamper-evident diff review record ported from
 // Webuddy's code_review.py core.
 type CodeReviewRecord struct {
@@ -34,6 +41,10 @@ type CodeReviewRecord struct {
 	IssueID           string           `json:"issueId,omitempty"`
 	RunID             string           `json:"runId,omitempty"`
 	Title             string           `json:"title"`
+	Round             int              `json:"round,omitempty"`
+	ParentReviewID    string           `json:"parentReviewId,omitempty"`
+	TMHContextUsed    bool             `json:"tmhContextUsed,omitempty"`
+	Delta             *CodeReviewDelta `json:"delta,omitempty"`
 	RepoPath          string           `json:"repoPath,omitempty"`
 	BaseCommit        string           `json:"baseCommit"`
 	HeadCommit        string           `json:"headCommit,omitempty"`

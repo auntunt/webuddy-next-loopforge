@@ -860,6 +860,21 @@
         '</div>'
       : '';
 
+    const deltaBannerHTML = (r.round > 1 && r.delta)
+      ? '<div class="wb-panel" style="border-color:rgba(16,185,129,0.35);background:rgba(16,185,129,0.04)">' +
+          '<div class="wb-item-top" style="margin-bottom:6px">' +
+            '<h3 style="margin:0;font-size:14px">🔄 第 ' + r.round + ' 轮复审差量清单（仅聚焦变化，减轻复审负担）</h3>' +
+            '<div class="wb-actions">' +
+              '<span class="wb-badge pass">疑似已修 ' + (r.delta.fixedItems || []).length + '</span>' +
+              '<span class="wb-badge fail">仍存在 ' + (r.delta.persistedItems || []).length + '</span>' +
+              '<span class="wb-badge unknown">新增 ' + (r.delta.newItems || []).length + '</span>' +
+              (r.tmhContextUsed ? '<span class="wb-badge info">已注入 TMH 业务上下文</span>' : '') +
+            '</div>' +
+          '</div>' +
+          ((r.delta.fixedItems || []).length ? '<div style="font-size:12.5px;color:#047857;margin-top:4px">✅ 上轮问题本轮未再检出（待复核确认）：' + esc(r.delta.fixedItems.join('；')) + '</div>' : '') +
+        '</div>'
+      : (r.tmhContextUsed ? '<div style="font-size:12px;color:#1d4ed8;margin-bottom:-6px">🧭 本次审查已自动注入 TMH 业务状态机与知识库上下文（已过滤伪造状态边）</div>' : '');
+
     return (
       '<div style="display:flex;flex-direction:column;gap:14px">' +
         staleBannerHTML +
@@ -869,6 +884,7 @@
           '<div style="font-size:13px;margin-top:4px">' + esc(nextActionText) + '</div>' +
         '</div>' +
         gateTrackHTML +
+        deltaBannerHTML +
         humanGuideHTML +
         findingsOverviewHTML +
         '<div class="wb-panel">' +

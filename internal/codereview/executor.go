@@ -557,6 +557,30 @@ func (s *Service) RunAutomatedReviewWithProgress(ctx context.Context, input RunA
 	batches := PackDiffParts(diff, PartSize)
 	binary := DetectBinary(diff)
 
+	// Review 2.0: Load TMH business context (filtering synthesized edges) + previous round unresolved blockers
+	tmhCtx, tmhUsed := LoadTMHReviewContext(repoPath, diff)
+	round := 1
+	parentReviewID := ""
+	var prevBlocking []string
+	if s.store != nil && strings.TrimSpace(input.ProjectID) != "" {
+		for _, prev := range s.store.CodeReviews(strings.TrimSpace(input.ProjectID), 20) {
+			if repoPath != "" && strings.TrimRight(prev.RepoPath, "/") != strings.TrimRight(repoPath, "/") {
+				continue
+			}
+			if prev.Source == "manual" {
+				continue
+			}
+			parentReviewID = prev.ID
+			if prev.Round > 0 {
+				round = prev.Round + 1
+			} else {
+				round = 2
+			}
+			prevBlocking = prev.Blocking
+			break
+		}
+	}
+
 	parts := make([]domain.CodeReviewPart, 0, len(batches))
 	answers := make([]BatchDiagnosis, 0, len(batches))
 	failedCall := false
@@ -566,7 +590,19 @@ func (s *Service) RunAutomatedReviewWithProgress(ctx context.Context, input RunA
 		if onProgress != nil {
 			onProgress(i, len(batches), shortDiffHeader(b.Header))
 		}
-		prompt := BuildBatchPrompt(i+1, len(batches), b.Header, b.Text)
+		annotated := AnnotateDiffWithHeadLines(b.Text)
+		var extraCtx strings.Builder
+		if tmhCtx != "" {
+			extraCtx.WriteString("\n\n")
+			extraCtx.WriteString(tmhCtx)
+		}
+		if len(prevBlocking) > 0 {
+			extraCtx.WriteString("\n\n【上一轮未解决阻断项（请重点核对本轮是否已修复）】\n")
+			for idx, pb := range prevBlocking {
+				fmt.Fprintf(&extraCtx, "%d. %s\n", idx+1, pb)
+			}
+		}
+		prompt := BuildBatchPrompt(i+1, len(batches), b.Header, annotated) + extraCtx.String()
 		diag, err := diagnoser.DiagnoseBatch(ctx, BatchRequest{
 			Index:    i + 1,
 			Total:    len(batches),
@@ -748,12 +784,21 @@ func (s *Service) RunAutomatedReviewWithProgress(ctx context.Context, input RunA
 		}
 	}
 
+	var delta *domain.CodeReviewDelta
+	if parentReviewID != "" {
+		delta = ComputeMultiRoundDelta(prevBlocking, blocking)
+	}
+
 	rec := domain.CodeReviewRecord{
 		ID:                s.newID(),
 		ProjectID:         strings.TrimSpace(input.ProjectID),
 		IssueID:           strings.TrimSpace(input.IssueID),
 		RunID:             strings.TrimSpace(input.RunID),
 		Title:             title,
+		Round:             round,
+		ParentReviewID:    parentReviewID,
+		TMHContextUsed:    tmhUsed,
+		Delta:             delta,
 		RepoPath:          repoPath,
 		BaseCommit:        baseCommit,
 		HeadCommit:        headCommit,
