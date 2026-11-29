@@ -744,6 +744,76 @@
 
     const blockingList = r.blocking || [];
     const advisoryList = r.advisory || [];
+
+    // Human-Review Cognitive Load Reducer: extract exact file:line jump links & risk-tiered reading guide
+    const extractFileRef = txt => {
+      const m = String(txt || '').match(/([A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,8}):(\d+)/);
+      return m ? { file: m[1], line: Number(m[2]) } : null;
+    };
+    const renderCodeJumpBar = (item, idxPrefix) => {
+      const ref = extractFileRef(item);
+      if (!ref) return '';
+      const absBase = String(r.repoPath || '').replace(/\/+$/, '');
+      const fullPath = absBase ? (absBase + '/' + ref.file.replace(/^\/+/, '')) : ref.file;
+      const normUriPath = fullPath.replace(/^\/+/, '');
+      const slotId = 'wbCrPeek_' + idxPrefix;
+      return (
+        '<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:6px;align-items:center">' +
+          '<code style="font-size:11.5px;padding:1px 6px;border-radius:5px;background:rgba(37,99,235,0.08);color:#1d4ed8">' + esc(ref.file + ':' + ref.line) + '</code>' +
+          (absBase
+            ? '<button type="button" class="button ghost small wb-cr-peek-btn" data-peek-slot="' + slotId + '" data-repo="' + esc(absBase) + '" data-file="' + esc(ref.file) + '" data-line="' + ref.line + '" style="padding:2px 8px;font-size:11.5px">🔍 站内展开源码</button>' +
+              '<a class="button ghost small" href="cursor://file/' + esc(normUriPath) + ':' + ref.line + '" style="padding:2px 8px;font-size:11.5px;text-decoration:none">↗ Cursor 打开</a>' +
+              '<a class="button ghost small" href="vscode://file/' + esc(normUriPath) + ':' + ref.line + '" style="padding:2px 8px;font-size:11.5px;text-decoration:none">↗ VS Code</a>'
+            : '') +
+        '</div>' +
+        '<div id="' + slotId + '" style="display:none;margin-top:6px"></div>'
+      );
+    };
+
+    const highRiskFiles = [];
+    const bizFiles = [];
+    const lowRiskFiles = [];
+    const seenGuideFiles = new Set();
+    const blockingTextAll = blockingList.join('\n').toLowerCase();
+    (r.parts || []).forEach(p => {
+      const m = String(p.file || '').match(/b\/([^\s]+)/);
+      const fp = m ? m[1] : String(p.file || '').replace(/^diff --git\s+/, '').trim();
+      if (!fp || seenGuideFiles.has(fp)) return;
+      seenGuideFiles.add(fp);
+      const low = fp.toLowerCase();
+      if (blockingTextAll.includes(low) || /(auth|perm|gate|pay|payroll|billing|security|token|migration|\.sql$|mcp)/.test(low)) {
+        highRiskFiles.push(fp);
+      } else if (/(_test\.go$|\.test\.|\.spec\.|\.md$|\.css$|\.svg$|lock)/.test(low)) {
+        lowRiskFiles.push(fp);
+      } else {
+        bizFiles.push(fp);
+      }
+    });
+
+    const renderGuideChip = (fp, badgeCls) => {
+      const absBase = String(r.repoPath || '').replace(/\/+$/, '');
+      return '<button type="button" class="button ghost small wb-cr-peek-btn" data-peek-slot="wbCrGuidePeekBox" data-repo="' + esc(absBase) + '" data-file="' + esc(fp) + '" data-line="1" style="padding:3px 9px;font-size:12px">' + badgeCls + ' ' + esc(fp) + '</button>';
+    };
+
+    const humanGuideHTML =
+      '<div class="wb-panel" style="border-color:rgba(37,99,235,0.28);background:linear-gradient(180deg,rgba(37,99,235,0.03),transparent)">' +
+        '<div class="wb-item-top" style="margin-bottom:8px">' +
+          '<h3 style="margin:0;font-size:14.5px">🧭 人工审查减负导读 · 精准跳代码与功能</h3>' +
+          '<div class="wb-actions">' +
+            '<button type="button" class="button ghost small" id="wbCrJumpKB">🗺️ 查看 TMH 功能图谱</button>' +
+            '<button type="button" class="button ghost small" id="wbCrJumpAutoTest">🧪 跑 0-Token 真机回归</button>' +
+            (r.projectId ? '<a class="button ghost small" href="/app-preview/' + encodeURIComponent(r.projectId) + '/" target="_blank" rel="noopener" style="text-decoration:none">🌐 打开实时功能预览 ↗</a>' : '') +
+          '</div>' +
+        '</div>' +
+        '<div style="font-size:12.5px;color:var(--muted,#6b7280);margin-bottom:8px">按风险分层聚焦阅读（点击任意文件名直接展开源码上下文，减少翻找负担）：</div>' +
+        '<div style="display:flex;flex-wrap:wrap;gap:6px">' +
+          highRiskFiles.map(fp => renderGuideChip(fp, '🔴 必看')).join('') +
+          bizFiles.map(fp => renderGuideChip(fp, '🟡 业务')).join('') +
+          (lowRiskFiles.length ? '<details style="width:100%;margin-top:4px"><summary style="cursor:pointer;font-size:12px;color:var(--muted,#6b7280)">⚪ 机械/测试/文档改动（' + lowRiskFiles.length + ' 个，默认折叠）</summary><div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:6px">' + lowRiskFiles.map(fp => renderGuideChip(fp, '⚪')).join('') + '</div></details>' : '') +
+        '</div>' +
+        '<div id="wbCrGuidePeekBox" style="display:none;margin-top:10px"></div>' +
+      '</div>';
+
     const findingsOverviewHTML = (blockingList.length || advisoryList.length || r.guide)
       ? '<div class="wb-panel" style="' + (blockingList.length ? 'border-color:rgba(239,68,68,0.35);' : '') + '">' +
           '<div class="wb-item-top" style="margin-bottom:10px">' +
@@ -759,7 +829,10 @@
                   '<div class="wb-finding-card" style="border-color:rgba(239,68,68,0.28);background:rgba(239,68,68,0.04);padding:10px 12px">' +
                     '<div style="display:flex;align-items:flex-start;gap:8px">' +
                       '<span class="wb-badge fail" style="flex-shrink:0">阻断 #' + (idx + 1) + '</span>' +
-                      '<div style="font-size:13px;line-height:1.55;white-space:normal;word-break:break-word">' + esc(item) + '</div>' +
+                      '<div style="flex:1;min-width:0">' +
+                        '<div style="font-size:13px;line-height:1.55;white-space:normal;word-break:break-word">' + esc(item) + '</div>' +
+                        renderCodeJumpBar(item, 'blk_' + idx) +
+                      '</div>' +
                     '</div>' +
                   '</div>'
                 ).join('') +
@@ -770,7 +843,10 @@
                 '<summary style="cursor:pointer;font-size:12.5px;font-weight:600;color:var(--muted,#6b7280)">查看建议项（' + advisoryList.length + ' 项，不阻断交付）</summary>' +
                 '<div style="display:flex;flex-direction:column;gap:6px;margin-top:8px">' +
                   advisoryList.map((item, idx) =>
-                    '<div style="font-size:12.5px;line-height:1.5;padding:6px 10px;border-radius:8px;background:var(--bg-soft,#f8fafc);border:1px solid var(--line,#e5e7eb)"><b>#' + (idx + 1) + '</b> ' + esc(item) + '</div>'
+                    '<div style="font-size:12.5px;line-height:1.5;padding:6px 10px;border-radius:8px;background:var(--bg-soft,#f8fafc);border:1px solid var(--line,#e5e7eb)">' +
+                      '<div><b>#' + (idx + 1) + '</b> ' + esc(item) + '</div>' +
+                      renderCodeJumpBar(item, 'adv_' + idx) +
+                    '</div>'
                   ).join('') +
                 '</div>' +
               '</details>'
@@ -793,6 +869,7 @@
           '<div style="font-size:13px;margin-top:4px">' + esc(nextActionText) + '</div>' +
         '</div>' +
         gateTrackHTML +
+        humanGuideHTML +
         findingsOverviewHTML +
         '<div class="wb-panel">' +
           '<div class="wb-item-top" style="margin-bottom:10px">' +
@@ -916,6 +993,56 @@
         window.switchView('runs');
         if (typeof window.showRunDetail === 'function') setTimeout(() => window.showRunDetail(rid), 200);
       }
+    });
+    root.querySelector('#wbCrJumpKB')?.addEventListener('click', () => {
+      if (typeof window.switchView === 'function') window.switchView('knowledgebase');
+    });
+    root.querySelector('#wbCrJumpAutoTest')?.addEventListener('click', () => {
+      if (typeof window.switchView === 'function') window.switchView('autotest');
+    });
+    root.querySelectorAll('.wb-cr-peek-btn').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        const slot = root.querySelector('#' + btn.dataset.peekSlot);
+        if (!slot) return;
+        const repoPath = btn.dataset.repo || '';
+        const filePath = btn.dataset.file || '';
+        const targetLine = Number(btn.dataset.line || 1);
+        if (!repoPath || !filePath) {
+          notify('当前记录未绑定本地仓库路径，无法展开源码上下文', 'err');
+          return;
+        }
+        if (slot.style.display === 'block' && slot.dataset.loadedKey === filePath + ':' + targetLine) {
+          slot.style.display = 'none';
+          return;
+        }
+        slot.style.display = 'block';
+        slot.innerHTML = '<div style="font-size:12px;color:var(--muted,#6b7280);padding:6px 0">正在读取源码上下文 ' + esc(filePath) + ':' + targetLine + ' …</div>';
+        try {
+          const start = Math.max(1, targetLine - 12);
+          const end = targetLine + 24;
+          const data = await reqJSON('/api/webuddy/kb/file?repoPath=' + encodeURIComponent(repoPath) + '&path=' + encodeURIComponent(filePath) + '&start=' + start + '&end=' + end);
+          const codeLines = String(data.content || '').split('\n').map((ln, idx) => {
+            const lineNo = (data.start || start) + idx;
+            const hl = lineNo === targetLine ? 'background:rgba(245,158,11,0.22);font-weight:700;' : '';
+            return '<div style="display:flex;gap:10px;padding:0 8px;' + hl + '"><span style="user-select:none;color:#94a3b8;min-width:38px;text-align:right">' + lineNo + '</span><span>' + esc(ln) + '</span></div>';
+          }).join('');
+          const normUri = (repoPath.replace(/\/+$/, '') + '/' + filePath.replace(/^\/+/, '')).replace(/^\/+/, '');
+          slot.dataset.loadedKey = filePath + ':' + targetLine;
+          slot.innerHTML =
+            '<div style="border:1px solid var(--line,#e2e8f0);border-radius:8px;overflow:hidden;background:#0f172a;color:#e2e8f0;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;line-height:1.6">' +
+              '<div style="display:flex;justify-content:space-between;align-items:center;padding:5px 10px;background:rgba(255,255,255,0.06);border-bottom:1px solid #1e293b">' +
+                '<span>📄 ' + esc(filePath) + ' (L' + (data.start || start) + '–L' + (data.end || end) + ')</span>' +
+                '<div style="display:flex;gap:8px">' +
+                  '<a href="cursor://file/' + esc(normUri) + ':' + targetLine + '" style="color:#38bdf8;text-decoration:none">Cursor 打开 ↗</a>' +
+                  '<a href="vscode://file/' + esc(normUri) + ':' + targetLine + '" style="color:#93c5fd;text-decoration:none">VS Code ↗</a>' +
+                '</div>' +
+              '</div>' +
+              '<div style="max-height:280px;overflow:auto;padding:6px 0">' + codeLines + '</div>' +
+            '</div>';
+        } catch (err) {
+          slot.innerHTML = '<div style="font-size:12px;color:#dc2626;padding:6px 0">读取源码失败：' + esc(err.message) + '</div>';
+        }
+      });
     });
     root.querySelector('#wbCrPickRepoBtn')?.addEventListener('click', () => { syncDraftFromDOM(); pickRepoForReview(); });
     root.querySelector('#wbCrRepoSelect')?.addEventListener('change', async e => {

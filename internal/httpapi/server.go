@@ -105,6 +105,7 @@ type Server struct {
 	webuddyKB       *webuddyKBHandlers       // webuddy_kb.go
 	webuddyEnv      *webuddyEnvHandlers      // webuddy_env.go
 	webuddyAutoTest *webuddyAutoTestHandlers // webuddy_autotest.go
+	webuddyMCPv2    *webuddyMCPv2Handlers    // webuddy_mcp_v2.go
 }
 
 func New(s *repo.Store, e *engine.Engine, syncSvc *tracker.Service, basicUser, basicPass string) *gin.Engine {
@@ -292,6 +293,12 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 		webuddyKB:       &webuddyKBHandlers{deps: d, svc: webuddykb.NewService()},
 		webuddyEnv:      &webuddyEnvHandlers{deps: d},
 		webuddyAutoTest: &webuddyAutoTestHandlers{deps: d},
+	}
+	api.webuddyMCPv2 = &webuddyMCPv2Handlers{
+		deps:       d,
+		kb:         api.webuddyKB,
+		codeReview: api.codeReview,
+		autoTest:   api.webuddyAutoTest,
 	}
 	e.WorkspaceActive = func(run domain.Run) bool { return api.runs.terminals.HasRunScope(run.ID) }
 	d.runners = api.runners
@@ -857,6 +864,7 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 		ctx := withConversationSession(c.Request.Context(), c.GetHeader(chatSessionHeader))
 		mcpHandler.ServeHTTP(c.Writer, c.Request.WithContext(ctx))
 	})
+	g.POST("/mcp/v2", api.webuddyMCPv2.handle)
 	g.POST("/internal/workspace-checkpoint", func(c *gin.Context) { e.HandleWorkspaceCheckpoint(c.Writer, c.Request) })
 	g.POST(runnerWorkspaceRelayPath, handleRunnerWorkspaceRelay(e, runnerControls))
 	g.POST("/internal/agent-tools/:token/mcp", api.handleAgentToolMCP)

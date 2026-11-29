@@ -1,0 +1,805 @@
+package httpapi
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"agentflow/internal/codereview"
+	"agentflow/internal/webuddykb"
+
+	"github.com/gin-gonic/gin"
+)
+
+// ============================================================================
+// Webuddy Loose-Coupled Multi-Agent MCP Gateway v2 (/mcp/v2)
+//
+// Design Principles:
+// - Host-agnostic: Works identically for WorkBuddy, Cursor, Claude Code, Codex,
+//   CodeBuddy, Windsurf, or any custom Agent without binding to a specific IDE.
+// - Session-independent calls: No private Webuddy workflow state machine required.
+// - 9 orthogonal atomic tools:
+//     1. context_save   2. context_get
+//     3. kb_search      4. kb_impact      5. kb_chain
+//     6. review_run     7. review_get
+//     8. verify_run     9. verify_get
+// - Security: Enforces project-level authorization, sensitive file guard,
+//   never exposes approve/gate.pass to agents, and logs compact audit entries.
+// ============================================================================
+
+type sharedContextEntry struct {
+	ProjectID string    `json:"projectId"`
+	Key       string    `json:"key"`
+	Revision  int       `json:"revision"`
+	Digest    string    `json:"digest"`
+	Content   string    `json:"content"`
+	Tags      []string  `json:"tags,omitempty"`
+	UpdatedBy string    `json:"updatedBy"`
+	Client    string    `json:"client,omitempty"`
+	UpdatedAt time.Time `json:"updatedAt"`
+}
+
+type mcpAuditEntry struct {
+	Timestamp   time.Time `json:"ts"`
+	Actor       string    `json:"actor"`
+	ClientInfo  string    `json:"clientInfo,omitempty"`
+	Tool        string    `json:"tool"`
+	ProjectID   string    `json:"projectId,omitempty"`
+	ResourceRef string    `json:"resourceRef,omitempty"`
+	Status      string    `json:"status"` // ok | denied | error
+	LatencyMs   int64     `json:"latencyMs"`
+}
+
+type sharedContextStore struct {
+	mu      sync.RWMutex
+	path    string
+	loaded  bool
+	entries map[string]sharedContextEntry // key: projectID + "|" + key
+	audits  []mcpAuditEntry
+}
+
+var defaultMCPv2Store = &sharedContextStore{entries: map[string]sharedContextEntry{}}
+
+func (s *sharedContextStore) resolvePath() string {
+	if p := strings.TrimSpace(os.Getenv("AGENTFLOW_MCP_V2_STORE")); p != "" {
+		return p
+	}
+	if s.path != "" {
+		return s.path
+	}
+	home, _ := os.UserHomeDir()
+	if home == "" {
+		return "/tmp/.webuddy-mcp-v2.json"
+	}
+	return filepath.Join(home, ".webuddy-mcp-v2.json")
+}
+
+func (s *sharedContextStore) ensureLoadedLocked() {
+	p := s.resolvePath()
+	if s.loaded && s.path == p {
+		return
+	}
+	s.path = p
+	s.entries = map[string]sharedContextEntry{}
+	s.audits = nil
+	if raw, err := os.ReadFile(p); err == nil && len(raw) > 0 {
+		var disk struct {
+			Entries map[string]sharedContextEntry `json:"entries"`
+			Audits  []mcpAuditEntry               `json:"audits"`
+		}
+		if json.Unmarshal(raw, &disk) == nil {
+			if disk.Entries != nil {
+				s.entries = disk.Entries
+			}
+			s.audits = disk.Audits
+		}
+	}
+	s.loaded = true
+}
+
+func (s *sharedContextStore) saveLocked() {
+	p := s.resolvePath()
+	_ = os.MkdirAll(filepath.Dir(p), 0o755)
+	if len(s.audits) > 500 {
+		s.audits = s.audits[len(s.audits)-500:]
+	}
+	raw, err := json.MarshalIndent(map[string]any{
+		"entries": s.entries,
+		"audits":  s.audits,
+	}, "", "  ")
+	if err != nil {
+		return
+	}
+	_ = os.WriteFile(p+".tmp", raw, 0o644)
+	_ = os.Rename(p+".tmp", p)
+}
+
+func (s *sharedContextStore) recordAudit(e mcpAuditEntry) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ensureLoadedLocked()
+	s.audits = append(s.audits, e)
+	s.saveLocked()
+}
+
+func (s *sharedContextStore) saveContext(projectID, key, content string, tags []string, expectedRev int, actor, client string) (sharedContextEntry, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ensureLoadedLocked()
+
+	composite := projectID + "|" + key
+	cur, exists := s.entries[composite]
+	if expectedRev > 0 && cur.Revision != expectedRev {
+		return cur, fmt.Errorf("CONTEXT_CONFLICT: 当前版本为 rev %d（期望 rev %d），请先调用 context_get 获取最新版本后再合并更新", cur.Revision, expectedRev)
+	}
+	nextRev := 1
+	if exists {
+		nextRev = cur.Revision + 1
+	}
+	sum := sha256.Sum256([]byte(content))
+	entry := sharedContextEntry{
+		ProjectID: projectID,
+		Key:       key,
+		Revision:  nextRev,
+		Digest:    hex.EncodeToString(sum[:])[:16],
+		Content:   content,
+		Tags:      tags,
+		UpdatedBy: actor,
+		Client:    client,
+		UpdatedAt: time.Now().UTC(),
+	}
+	s.entries[composite] = entry
+	s.saveLocked()
+	return entry, nil
+}
+
+func (s *sharedContextStore) getContext(projectID, key, query string) ([]sharedContextEntry, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ensureLoadedLocked()
+
+	if key != "" {
+		if e, ok := s.entries[projectID+"|"+key]; ok {
+			return []sharedContextEntry{e}, true
+		}
+		return nil, false
+	}
+	q := strings.ToLower(strings.TrimSpace(query))
+	var out []sharedContextEntry
+	for _, e := range s.entries {
+		if projectID != "" && e.ProjectID != projectID {
+			continue
+		}
+		if q != "" && !strings.Contains(strings.ToLower(e.Key+" "+e.Content+" "+strings.Join(e.Tags, " ")), q) {
+			continue
+		}
+		out = append(out, e)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].UpdatedAt.After(out[j].UpdatedAt) })
+	if len(out) > 10 {
+		out = out[:10]
+	}
+	return out, len(out) > 0
+}
+
+// ---------- Handler ----------
+
+type webuddyMCPv2Handlers struct {
+	*deps
+	kb         *webuddyKBHandlers
+	codeReview *codeReviewHandlers
+	autoTest   *webuddyAutoTestHandlers
+}
+
+func (h *webuddyMCPv2Handlers) handle(c *gin.Context) {
+	if c.Request.Method != http.MethodPost {
+		c.Header("Allow", "POST")
+		c.JSON(http.StatusMethodNotAllowed, gin.H{"error": "MCP v2 accepts JSON-RPC POST requests"})
+		return
+	}
+	var req agentToolRPCRequest
+	dec := json.NewDecoder(io.LimitReader(c.Request.Body, 4<<20))
+	dec.UseNumber()
+	if err := dec.Decode(&req); err != nil {
+		c.JSON(http.StatusBadRequest, agentToolRPCResponse{
+			JSONRPC: "2.0",
+			Error:   &agentToolRPCError{Code: -32700, Message: "parse error", Data: err.Error()},
+		})
+		return
+	}
+	if req.Method == "notifications/initialized" || req.Method == "notifications/cancelled" || (req.ID == nil && strings.HasPrefix(req.Method, "notifications/")) {
+		c.Status(http.StatusAccepted)
+		return
+	}
+	switch req.Method {
+	case "initialize":
+		c.JSON(http.StatusOK, agentToolRPCResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result: map[string]any{
+				"protocolVersion": "2025-03-26",
+				"capabilities":    map[string]any{"tools": map[string]any{}},
+				"serverInfo":      map[string]any{"name": "webuddy-mcp-v2", "version": "2.2.0"},
+			},
+		})
+	case "ping":
+		c.JSON(http.StatusOK, agentToolRPCResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{}})
+	case "tools/list":
+		c.JSON(http.StatusOK, agentToolRPCResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result:  map[string]any{"tools": webuddyMCPv2ToolSpecs()},
+		})
+	case "tools/call":
+		var params struct {
+			Name      string         `json:"name"`
+			Arguments map[string]any `json:"arguments"`
+		}
+		if err := json.Unmarshal(req.Params, &params); err != nil {
+			c.JSON(http.StatusOK, agentToolRPCResponse{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Error:   &agentToolRPCError{Code: -32602, Message: "invalid params", Data: err.Error()},
+			})
+			return
+		}
+		start := time.Now()
+		actor := "local"
+		if u, ok := h.requestUser(c.Request, true); ok && u != nil && u.LoginName != "" {
+			actor = u.LoginName
+		}
+		clientInfo := strings.TrimSpace(c.GetHeader("X-MCP-Client"))
+		if clientInfo == "" {
+			clientInfo = strings.TrimSpace(c.GetHeader("User-Agent"))
+		}
+
+		resPayload, pid, ref, err := h.dispatchTool(c.Request.Context(), c.Request, actor, clientInfo, params.Name, params.Arguments)
+		status := "ok"
+		if err != nil {
+			status = "error"
+			if strings.Contains(err.Error(), "无权") || strings.Contains(err.Error(), "禁止") {
+				status = "denied"
+			}
+		}
+		defaultMCPv2Store.recordAudit(mcpAuditEntry{
+			Timestamp:   time.Now().UTC(),
+			Actor:       actor,
+			ClientInfo:  clipRunText(clientInfo, 80),
+			Tool:        params.Name,
+			ProjectID:   pid,
+			ResourceRef: clipRunText(ref, 120),
+			Status:      status,
+			LatencyMs:   time.Since(start).Milliseconds(),
+		})
+		if err != nil {
+			c.JSON(http.StatusOK, agentToolRPCResponse{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Result: map[string]any{
+					"isError": true,
+					"content": []map[string]any{{"type": "text", "text": err.Error()}},
+				},
+			})
+			return
+		}
+		raw, _ := json.Marshal(resPayload)
+		c.JSON(http.StatusOK, agentToolRPCResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result: map[string]any{
+				"content": []map[string]any{{"type": "text", "text": string(raw)}},
+			},
+		})
+	default:
+		c.JSON(http.StatusOK, agentToolRPCResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Error:   &agentToolRPCError{Code: -32601, Message: "method not found: " + req.Method},
+		})
+	}
+}
+
+type resolvedMCPTarget struct {
+	ProjectID string
+	RepoID    string
+	RepoPath  string
+	CloneURL  string
+}
+
+func (h *webuddyMCPv2Handlers) resolveAuthorizedTarget(r *http.Request, args map[string]any, requireRepo bool) (resolvedMCPTarget, error) {
+	strArg := func(k string) string {
+		if v, ok := args[k].(string); ok {
+			return strings.TrimSpace(v)
+		}
+		return ""
+	}
+	pid := strArg("projectId")
+	rp := strings.TrimRight(strArg("repoPath"), "/")
+	remoteArg := normalizeGitRemoteForMatch(strArg("repoRemote"))
+
+	var visibleProjects map[string]bool
+	if authRequired() {
+		visibleProjects = h.visibleProjectIDSetForRequest(r)
+		if pid != "" && !visibleProjects[pid] {
+			return resolvedMCPTarget{}, fmt.Errorf("无权访问目标项目 (projectId=%s)", pid)
+		}
+	}
+
+	var matchedRepos []resolvedMCPTarget
+	for _, repo := range h.repo.Repositories() {
+		if visibleProjects != nil && !visibleProjects[repo.ProjectID] {
+			continue
+		}
+		if pid != "" && repo.ProjectID != pid {
+			continue
+		}
+		lp := strings.TrimRight(strings.TrimSpace(repo.LocalPath), "/")
+		if lp == "" {
+			lp = strings.TrimRight(strings.TrimSpace(remoteMirrorDirForRepo(repo)), "/")
+		}
+		item := resolvedMCPTarget{
+			ProjectID: repo.ProjectID,
+			RepoID:    repo.ID,
+			RepoPath:  lp,
+			CloneURL:  firstNonEmpty(repo.CloneURL, repo.WebURL),
+		}
+		if rp != "" && (lp == rp || repo.ID == rp) {
+			return item, nil
+		}
+		if remoteArg != "" {
+			rk := normalizeGitRemoteForMatch(item.CloneURL)
+			if rk != "" && (rk == remoteArg || strings.HasSuffix(rk, "/"+remoteArg)) {
+				return item, nil
+			}
+		}
+		matchedRepos = append(matchedRepos, item)
+	}
+
+	if remoteArg != "" {
+		return resolvedMCPTarget{}, fmt.Errorf("未在已授权项目中找到匹配 repoRemote=%q 的代码仓库", strArg("repoRemote"))
+	}
+	if rp != "" {
+		if authRequired() {
+			return resolvedMCPTarget{}, fmt.Errorf("无权访问未注册或非当前授权项目的仓库路径")
+		}
+		return resolvedMCPTarget{ProjectID: pid, RepoPath: rp}, nil
+	}
+	if len(matchedRepos) == 1 {
+		return matchedRepos[0], nil
+	}
+	if pid != "" && !requireRepo {
+		return resolvedMCPTarget{ProjectID: pid}, nil
+	}
+	if len(matchedRepos) == 0 {
+		if !requireRepo {
+			vis := h.visibleProjectsForRequest(r, h.repo.Projects())
+			if len(vis) == 1 {
+				return resolvedMCPTarget{ProjectID: vis[0].ID}, nil
+			}
+		}
+		return resolvedMCPTarget{}, fmt.Errorf("请提供 projectId 或 repoRemote（git remote URL）以定位目标项目")
+	}
+	return resolvedMCPTarget{}, fmt.Errorf("存在多个可访问仓库，请传入 repoRemote 或 projectId 指定目标项目")
+}
+
+// StructuredFindingBrief enriches review findings with exact IDE jump URIs and line numbers.
+type StructuredFindingBrief struct {
+	ID         string `json:"id"`
+	Severity   string `json:"severity"` // blocking | advisory
+	File       string `json:"file,omitempty"`
+	Line       int    `json:"line,omitempty"`
+	Detail     string `json:"detail"`
+	CursorURI  string `json:"cursorUri,omitempty"`
+	VSCodeURI  string `json:"vscodeUri,omitempty"`
+}
+
+var findingFileLineRE = regexp.MustCompile(`([A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,8}):(\d+)`)
+
+func enrichFindingsWithJumpLinks(repoPath string, blocking, advisory []string) []StructuredFindingBrief {
+	var out []StructuredFindingBrief
+	build := func(kind string, items []string) {
+		for i, text := range items {
+			f := StructuredFindingBrief{
+				ID:       fmt.Sprintf("%s:%d", kind, i),
+				Severity: kind,
+				Detail:   text,
+			}
+			if m := findingFileLineRE.FindStringSubmatch(text); len(m) == 3 {
+				f.File = m[1]
+				f.Line, _ = strconv.Atoi(m[2])
+				if repoPath != "" && f.Line > 0 {
+					abs := filepath.Join(repoPath, f.File)
+					f.CursorURI = fmt.Sprintf("cursor://file/%s:%d", strings.TrimPrefix(abs, "/"), f.Line)
+					f.VSCodeURI = fmt.Sprintf("vscode://file/%s:%d", strings.TrimPrefix(abs, "/"), f.Line)
+				}
+			}
+			out = append(out, f)
+		}
+	}
+	build("blocking", blocking)
+	build("advisory", advisory)
+	return out
+}
+
+func (h *webuddyMCPv2Handlers) dispatchTool(
+	ctx context.Context,
+	httpReq *http.Request,
+	actor, clientInfo, name string,
+	args map[string]any,
+) (any, string, string, error) {
+	strArg := func(k string) string {
+		if v, ok := args[k].(string); ok {
+			return strings.TrimSpace(v)
+		}
+		return ""
+	}
+	intArg := func(k string) int {
+		switch v := args[k].(type) {
+		case json.Number:
+			n, _ := v.Int64()
+			return int(n)
+		case float64:
+			return int(v)
+		default:
+			return 0
+		}
+	}
+
+	switch name {
+	case "context_save":
+		tgt, err := h.resolveAuthorizedTarget(httpReq, args, false)
+		if err != nil {
+			return nil, "", "", err
+		}
+		key := strArg("key")
+		content := strArg("content")
+		if key == "" || content == "" {
+			return nil, tgt.ProjectID, key, fmt.Errorf("context_save 需要提供 key（如需求号/任务标识）与 content")
+		}
+		var tags []string
+		if rawTags, ok := args["tags"].([]any); ok {
+			for _, t := range rawTags {
+				if ts, ok := t.(string); ok && strings.TrimSpace(ts) != "" {
+					tags = append(tags, strings.TrimSpace(ts))
+				}
+			}
+		}
+		entry, err := defaultMCPv2Store.saveContext(tgt.ProjectID, key, content, tags, intArg("expected_revision"), actor, clientInfo)
+		if err != nil {
+			return map[string]any{"conflict": true, "latest": entry}, tgt.ProjectID, key, err
+		}
+		return map[string]any{"ok": true, "context": entry}, tgt.ProjectID, key, nil
+
+	case "context_get":
+		tgt, err := h.resolveAuthorizedTarget(httpReq, args, false)
+		if err != nil {
+			return nil, "", "", err
+		}
+		key := strArg("key")
+		query := strArg("query")
+		entries, found := defaultMCPv2Store.getContext(tgt.ProjectID, key, query)
+		return map[string]any{
+			"ok":        true,
+			"projectId": tgt.ProjectID,
+			"found":     found,
+			"entries":   entries,
+		}, tgt.ProjectID, firstNonEmpty(key, query), nil
+
+	case "kb_search", "kb_impact", "kb_chain":
+		tgt, err := h.resolveAuthorizedTarget(httpReq, args, true)
+		if err != nil {
+			return nil, "", "", err
+		}
+		svc := webuddykb.NewService()
+		var raw json.RawMessage
+		switch name {
+		case "kb_search":
+			raw, err = svc.Search(ctx, tgt.RepoPath, strArg("query"), intArg("limit"))
+		case "kb_impact":
+			raw, err = svc.Impact(ctx, tgt.RepoPath, strArg("target"), intArg("depth"))
+		case "kb_chain":
+			raw, err = svc.Chain(ctx, tgt.RepoPath, strArg("query"), intArg("flows"))
+		}
+		if err != nil {
+			return nil, tgt.ProjectID, tgt.RepoPath, err
+		}
+		var parsed any
+		_ = json.Unmarshal(raw, &parsed)
+		return map[string]any{
+			"ok":        true,
+			"projectId": tgt.ProjectID,
+			"repoId":    tgt.RepoID,
+			"data":      parsed,
+		}, tgt.ProjectID, firstNonEmpty(strArg("query"), strArg("target")), nil
+
+	case "review_run":
+		tgt, err := h.resolveAuthorizedTarget(httpReq, args, true)
+		if err != nil {
+			return nil, "", "", err
+		}
+		mode := strings.ToLower(firstNonEmpty(strArg("mode"), "preflight"))
+		if mode == "preflight" {
+			diffText := strArg("diff")
+			if diffText == "" {
+				return nil, tgt.ProjectID, "", fmt.Errorf("mode=preflight 需要提供本地 diff 文本；如需服务端基于真实提交审查，请传 mode=commit 及 baseRef/headRef")
+			}
+			// Fast deterministic preflight: 14K split + binary check + hardcoded secret scan + changed file summary
+			parts := codereview.PackDiffParts(diffText, codereview.PartSize)
+			var preFindings []StructuredFindingBrief
+			secretRe := regexp.MustCompile(`(?i)(sk-[a-z0-9]{20,}|ghp_[a-z0-9]{20,}|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----)`)
+			for i, p := range parts {
+				if secretRe.MatchString(p.Text) {
+					preFindings = append(preFindings, StructuredFindingBrief{
+						ID:       fmt.Sprintf("preflight-secret:%d", i),
+						Severity: "blocking",
+						File:     strings.TrimPrefix(p.Header, "diff --git "),
+						Detail:   "检测到疑似硬编码密钥或私钥内容，请立即移除并改用环境变量/密钥管理",
+					})
+				}
+			}
+			return map[string]any{
+				"ok":               true,
+				"tier":             "preflight",
+				"canUnlockDeliver": false,
+				"projectId":        tgt.ProjectID,
+				"totalParts":       len(parts),
+				"binaryDetected":   codereview.DetectBinary(diffText),
+				"findings":         preFindings,
+				"note":             "本地预检仅作开发期快速提示，不可作为正式交付门禁凭证；Push 后调用 review_run(mode=commit) 获取可信审查凭证。",
+			}, tgt.ProjectID, "preflight", nil
+		}
+		// Commit-bound authoritative review (strictly forbids client-supplied diff!)
+		if strArg("diff") != "" {
+			return nil, tgt.ProjectID, "", fmt.Errorf("mode=commit 必须基于服务端真实 Git 提交范围（baseRef/headRef），禁止传入客户端自定义 diff")
+		}
+		baseRef := firstNonEmpty(strArg("baseRef"), "HEAD~1")
+		headRef := firstNonEmpty(strArg("headRef"), "HEAD")
+		rec, err := h.codeReview.svc.RunAutomatedReview(ctx, codereview.RunAutomatedReviewInput{
+			ProjectID: tgt.ProjectID,
+			RepoPath:  tgt.RepoPath,
+			BaseRef:   baseRef,
+			HeadRef:   headRef,
+			Title:     firstNonEmpty(strArg("title"), fmt.Sprintf("MCP Review (%s..%s)", baseRef, headRef)),
+			Writer:    actor,
+		}, actor, h.codeReview.diagnoser)
+		if err != nil {
+			return nil, tgt.ProjectID, headRef, err
+		}
+		return map[string]any{
+			"ok":         true,
+			"tier":       "commit_bound",
+			"reviewId":   rec.ID,
+			"verdict":    rec.Verdict,
+			"complete":   rec.Complete,
+			"binding":    rec.Binding,
+			"findings":   enrichFindingsWithJumpLinks(rec.RepoPath, rec.Blocking, rec.Advisory),
+			"signoffUrl": fmt.Sprintf("/#/codereview?reviewId=%s", rec.ID),
+		}, tgt.ProjectID, rec.ID, nil
+
+	case "review_get":
+		rid := strArg("reviewId")
+		if rid == "" {
+			return nil, "", "", fmt.Errorf("review_get 需要提供 reviewId")
+		}
+		detail, err := h.codeReview.svc.GetReview(rid)
+		if err != nil {
+			return nil, "", rid, err
+		}
+		if authRequired() {
+			vis := h.visibleProjectIDSetForRequest(httpReq)
+			if !vis[detail.Review.ProjectID] {
+				return nil, detail.Review.ProjectID, rid, fmt.Errorf("无权查看目标项目的代码审查记录")
+			}
+		}
+		stale, staleReason := h.codeReview.svc.VerifyFreshness(ctx, detail.Review)
+		return map[string]any{
+			"ok":          true,
+			"reviewId":    detail.Review.ID,
+			"projectId":   detail.Review.ProjectID,
+			"verdict":     detail.Review.Verdict,
+			"complete":    detail.Review.Complete,
+			"stale":       stale,
+			"staleReason": staleReason,
+			"binding":     detail.Review.Binding,
+			"findings":    enrichFindingsWithJumpLinks(detail.Review.RepoPath, detail.Review.Blocking, detail.Review.Advisory),
+			"signoffUrl":  fmt.Sprintf("/#/codereview?reviewId=%s", detail.Review.ID),
+		}, detail.Review.ProjectID, rid, nil
+
+	case "verify_run":
+		tgt, err := h.resolveAuthorizedTarget(httpReq, args, false)
+		if err != nil {
+			return nil, "", "", err
+		}
+		tid := defaultTenantStore.projectTenant(tgt.ProjectID)
+		cases := defaultAutoTestStore.listCases(tid, tgt.ProjectID)
+		if len(cases) == 0 {
+			return nil, tgt.ProjectID, "", fmt.Errorf("当前项目尚未固化任何自动化回归用例，请先在「自动化测试」工作台生成首条用例")
+		}
+		sel := strArg("caseId")
+		var chosen AutoTestCase
+		found := false
+		for _, tc := range cases {
+			if sel == "" || tc.ID == sel || strings.Contains(strings.ToLower(tc.Title), strings.ToLower(sel)) {
+				chosen = tc
+				found = true
+				break
+			}
+		}
+		if !found {
+			return nil, tgt.ProjectID, sel, fmt.Errorf("未找到匹配 %q 的自动化回归用例", sel)
+		}
+		run, _, err := h.autoTest.executeCase(ctx, chosen, "replay_zero_token", actor, false, true)
+		if err != nil {
+			return nil, tgt.ProjectID, chosen.ID, err
+		}
+		return map[string]any{
+			"ok":         true,
+			"runId":      run.ID,
+			"caseId":     run.CaseID,
+			"caseTitle":  run.CaseTitle,
+			"status":     run.Status,
+			"engine":     run.EngineUsed,
+			"durationMs": run.DurationMs,
+			"tokensUsed": run.TokensUsed,
+			"steps":      run.StepResults,
+		}, tgt.ProjectID, run.ID, nil
+
+	case "verify_get":
+		runID := strArg("runId")
+		if runID == "" {
+			return nil, "", "", fmt.Errorf("verify_get 需要提供 runId")
+		}
+		run, ok := defaultAutoTestStore.getRun(runID)
+		if !ok {
+			return nil, "", runID, fmt.Errorf("未找到测试运行记录 %s", runID)
+		}
+		if authRequired() {
+			vis := h.visibleProjectIDSetForRequest(httpReq)
+			if !vis[run.ProjectID] {
+				return nil, run.ProjectID, runID, fmt.Errorf("无权访问目标项目的测试运行记录")
+			}
+		}
+		return map[string]any{"ok": true, "run": run}, run.ProjectID, runID, nil
+
+	default:
+		return nil, "", "", fmt.Errorf("unknown webuddy mcp v2 tool: %s", name)
+	}
+}
+
+func webuddyMCPv2ToolSpecs() []map[string]any {
+	return []map[string]any{
+		{
+			"name":        "context_save",
+			"description": "保存或更新团队共享的轻量上下文（需求结论、架构约定、避坑要点），供任意其他 Agent（Cursor/WorkBuddy/Claude Code/Codex）接力读取。支持 expected_revision 防并发覆盖。",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"projectId":         map[string]any{"type": "string", "description": "项目 ID（可留空并传 repoRemote 自动匹配）"},
+					"repoRemote":        map[string]any{"type": "string", "description": "本地 git remote URL，用于自动识别所属项目"},
+					"key":               map[string]any{"type": "string", "description": "上下文标识（如需求单号 TAPD-1042 或主题名）"},
+					"content":           map[string]any{"type": "string", "description": "结构化需求、验收标准或技术约定正文"},
+					"tags":              map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"expected_revision": map[string]any{"type": "integer", "description": "可选并发乐观锁版本号"},
+				},
+				"required": []string{"key", "content"},
+			},
+		},
+		{
+			"name":        "context_get",
+			"description": "读取其他 Agent 保存的共享上下文（按 key 精确读取或按 query 检索），实现多 Agent 零复制粘贴接力。",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"projectId":  map[string]any{"type": "string"},
+					"repoRemote": map[string]any{"type": "string"},
+					"key":        map[string]any{"type": "string"},
+					"query":      map[string]any{"type": "string"},
+				},
+			},
+		},
+		{
+			"name":        "kb_search",
+			"description": "检索项目的 TMH 代码图谱（业务域、流程、数据表）、知识页与团队共享经验（带 file:line 源码定位）。",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"projectId":  map[string]any{"type": "string"},
+					"repoRemote": map[string]any{"type": "string"},
+					"query":      map[string]any{"type": "string"},
+					"limit":      map[string]any{"type": "integer"},
+				},
+				"required": []string{"query"},
+			},
+		},
+		{
+			"name":        "kb_impact",
+			"description": "查询修改指定文件、函数、接口或数据表后的上下游调用链与业务影响面。",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"projectId":  map[string]any{"type": "string"},
+					"repoRemote": map[string]any{"type": "string"},
+					"target":     map[string]any{"type": "string"},
+					"depth":      map[string]any{"type": "integer"},
+				},
+				"required": []string{"target"},
+			},
+		},
+		{
+			"name":        "kb_chain",
+			"description": "追溯业务问题的端到端证据链（入口 → 核心流程 → 数据表 → 源码行号）。",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"projectId":  map[string]any{"type": "string"},
+					"repoRemote": map[string]any{"type": "string"},
+					"query":      map[string]any{"type": "string"},
+					"flows":      map[string]any{"type": "integer"},
+				},
+				"required": []string{"query"},
+			},
+		},
+		{
+			"name":        "review_run",
+			"description": "发起代码审查：mode=preflight 对本地未提交 diff 做快速风险预检（不可解锁门禁）；mode=commit 针对服务端真实 Git 提交范围发起独立可信审查并返回带精确行号与 IDE 跳转链接的 Findings。",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"projectId":  map[string]any{"type": "string"},
+					"repoRemote": map[string]any{"type": "string"},
+					"mode":       map[string]any{"type": "string", "enum": []string{"preflight", "commit"}},
+					"diff":       map[string]any{"type": "string", "description": "仅 mode=preflight 时传入"},
+					"baseRef":    map[string]any{"type": "string", "description": "mode=commit 时的基准提交（默认 HEAD~1）"},
+					"headRef":    map[string]any{"type": "string", "description": "mode=commit 时的目标提交（默认 HEAD）"},
+					"title":      map[string]any{"type": "string"},
+				},
+			},
+		},
+		{
+			"name":        "review_get",
+			"description": "查询指定代码审查记录的结论、新鲜度状态、带精确 file:line 与 Cursor/VS Code 跳转链接的结构化 Findings 及人工签收入口。",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"reviewId": map[string]any{"type": "string"},
+				},
+				"required": []string{"reviewId"},
+			},
+		},
+		{
+			"name":        "verify_run",
+			"description": "在服务端启动 0-Token 真机 Headless Chrome 回归测试（遇 UI 定位漂移自动五步诊断自愈），返回真实步骤截图与断言结果。",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"projectId":  map[string]any{"type": "string"},
+					"repoRemote": map[string]any{"type": "string"},
+					"caseId":     map[string]any{"type": "string", "description": "可选用例 ID 或关键词，留空跑项目首个固化用例"},
+				},
+			},
+		},
+		{
+			"name":        "verify_get",
+			"description": "查询指定自动化回归测试运行记录的详细步骤、五步诊断结论与真机截图。",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"runId": map[string]any{"type": "string"},
+				},
+				"required": []string{"runId"},
+			},
+		},
+	}
+}
