@@ -197,11 +197,12 @@ func (s *Store) EnsurePstackSOPsAndCodexDefaults() {
 	if s == nil {
 		return
 	}
-	// 1. Seed the 4 built-in pstack SOPs if not yet stored
-	for _, tpl := range pstackBuiltinTemplates() {
+	// 1. Seed the 4 built-in pstack SOPs + 6 high-star engineering skill SOPs if not yet stored
+	allBuiltins := append(pstackBuiltinTemplates(), skillBuiltinTemplates()...)
+	for _, tpl := range allBuiltins {
 		if _, exists := s.GenericTemplateByWorkflow(tpl.Workflow.ID); !exists {
 			if err := s.PutGenericTemplate(tpl); err != nil {
-				log.Printf("webuddy: seed pstack SOP %s failed: %v", tpl.Workflow.ID, err)
+				log.Printf("webuddy: seed builtin SOP %s failed: %v", tpl.Workflow.ID, err)
 			}
 		}
 	}
