@@ -250,3 +250,197 @@ func ComputeMultiRoundDelta(prevBlocking, curBlocking []string) *domain.CodeRevi
 	}
 	return delta
 }
+
+// guardPattern defines a security/reliability guard category compared across Base (-) vs Head (+).
+type guardPattern struct {
+	name string
+	re   *regexp.Regexp
+}
+
+var baseHeadGuardPatterns = []guardPattern{
+	{name: "鉴权/租户校验", re: regexp.MustCompile(`(?i)\b(authRequired|requireProject\w*|checkAuth\w*|isPlatformAdmin|hasPermission\w*|verifyToken\w*|tenantId|authorize\w*|requireAuth\w*|rbac|login_required|permission_classes)\b`)},
+	{name: "事务/并发锁保护", re: regexp.MustCompile(`(?i)(\.Lock\(\)|\.RLock\(\)|tx\.Rollback|BeginTx|WithTransaction|SELECT\s+.*\s+FOR\s+UPDATE)`)},
+	{name: "错误返回/边界拦截", re: regexp.MustCompile(`(?i)\b(if\s+err\s*!=\s*nil|http\.StatusUnauthorized|http\.StatusForbidden|StatusBadRequest|AbortWithStatus\w*)\b`)},
+}
+
+var hunkDualHeaderRE = regexp.MustCompile(`^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@`)
+
+// AnalyzeBaseHeadGuardDelta compares removed (-) vs added (+) security/reliability
+// guards per hunk in a unified diff (so adding a guard in one function cannot mask
+// deleting a guard in another function) and also flags writer->reader privilege downgrades.
+func AnalyzeBaseHeadGuardDelta(diffText string) []string {
+	type counts struct {
+		removed    int
+		added      int
+		firstBaseL int
+		sample     string
+	}
+	var alerts []string
+	curFile := ""
+	baseLine := 0
+	inHunk := false
+	var hunkStats map[string]*counts
+	var hunkRemovedWriter, hunkAddedReader bool
+	var writerBaseLine int
+
+	flushHunk := func() {
+		if curFile == "" || hunkStats == nil {
+			return
+		}
+		if hunkRemovedWriter && hunkAddedReader {
+			alerts = append(alerts, fmt.Sprintf("%s:base:L%d [Base vs Head 权限降级告警] 疑似将写权限校验降级为读权限校验，请重点核查是否越权", curFile, writerBaseLine))
+		}
+		for _, gp := range baseHeadGuardPatterns {
+			c := hunkStats[gp.name]
+			if c != nil && c.removed > c.added {
+				sample := c.sample
+				if len(sample) > 72 {
+					sample = sample[:72] + "…"
+				}
+				alerts = append(alerts, fmt.Sprintf("%s:base:L%d [Base vs Head 基线告警] 本段改动删除了 %d 处「%s」保护（仅新增 %d 处），请核查未改动下游代码是否暴露风险（示例：%s）", curFile, c.firstBaseL, c.removed, gp.name, c.added, sample))
+			}
+		}
+		hunkStats = nil
+		hunkRemovedWriter, hunkAddedReader = false, false
+	}
+
+	for _, ln := range strings.Split(diffText, "\n") {
+		if strings.HasPrefix(ln, "diff --git ") {
+			flushHunk()
+			inHunk = false
+			if idx := strings.Index(ln, " b/"); idx >= 0 {
+				curFile = strings.TrimSpace(ln[idx+3:])
+			}
+			continue
+		}
+		if !inHunk && (strings.HasPrefix(ln, "+++ ") || strings.HasPrefix(ln, "--- ")) {
+			continue
+		}
+		if m := hunkDualHeaderRE.FindStringSubmatch(ln); len(m) == 3 {
+			flushHunk()
+			baseLine, _ = strconv.Atoi(m[1])
+			inHunk = true
+			hunkStats = map[string]*counts{}
+			continue
+		}
+		if !inHunk || curFile == "" {
+			continue
+		}
+		if strings.HasPrefix(ln, "-") {
+			body := strings.TrimSpace(ln[1:])
+			if strings.Contains(body, "requireProjectWriter") || strings.Contains(body, "isPlatformAdmin") {
+				hunkRemovedWriter = true
+				if writerBaseLine == 0 {
+					writerBaseLine = baseLine
+				}
+			}
+			for _, gp := range baseHeadGuardPatterns {
+				if gp.re.MatchString(body) {
+					c := hunkStats[gp.name]
+					if c == nil {
+						c = &counts{firstBaseL: baseLine, sample: body}
+						hunkStats[gp.name] = c
+					}
+					c.removed++
+				}
+			}
+			baseLine++
+		} else if strings.HasPrefix(ln, "+") {
+			body := strings.TrimSpace(ln[1:])
+			if strings.Contains(body, "requireProjectReader") {
+				hunkAddedReader = true
+			}
+			for _, gp := range baseHeadGuardPatterns {
+				if gp.re.MatchString(body) {
+					c := hunkStats[gp.name]
+					if c == nil {
+						c = &counts{firstBaseL: baseLine}
+						hunkStats[gp.name] = c
+					}
+					c.added++
+				}
+			}
+		} else if !strings.HasPrefix(ln, `\`) {
+			baseLine++
+		}
+	}
+	flushHunk()
+	return alerts
+}
+
+// BuildCrossBatchSynthesisPrompt builds a focused cross-batch review prompt for
+// large multi-batch diffs so cross-file transactions, auth chains, and state
+// transitions are audited with bounded on-demand source context.
+func BuildCrossBatchSynthesisPrompt(title, repoPath string, changedFiles, batchBlocking, batchAdvisory, baselineSignals []string) string {
+	var b strings.Builder
+	b.WriteString("你是 Webuddy 跨批次归并复核专家（Cross-Batch Synthesis Reviewer）。\n")
+	b.WriteString("前面已经对大体积 Diff 进行了分批审查。现在请你专门检查【单批视角容易漏掉的跨文件问题】：\n")
+	b.WriteString("1. 跨文件鉴权/租户权限链是否出现缺口（例如前端/路由/Handler 权限不一致，或删除前置校验导致下游旧代码暴露）；\n")
+	b.WriteString("2. 跨文件事务、并发锁与状态机流转是否一致；\n")
+	b.WriteString("3. 对各批已发现的重复问题去重，仅输出【新增的跨文件阻断项】或【跨文件建议项】。\n\n")
+	fmt.Fprintf(&b, "审查标题：%s\n", strings.TrimSpace(title))
+	fmt.Fprintf(&b, "涉及变更文件（共 %d 个）：%s\n\n", len(changedFiles), strings.Join(changedFiles, ", "))
+
+	if len(baselineSignals) > 0 {
+		b.WriteString("【Base vs Head 基线守卫变更信号（重点核查未改动下游行）】\n")
+		for _, sig := range baselineSignals {
+			b.WriteString("- " + sig + "\n")
+		}
+		b.WriteString("\n")
+	}
+
+	if len(batchBlocking) > 0 {
+		b.WriteString("【各批已检出阻断项（请勿重复输出相同项）】\n")
+		for i, item := range batchBlocking {
+			if i >= 12 {
+				fmt.Fprintf(&b, "... 共 %d 项\n", len(batchBlocking))
+				break
+			}
+			b.WriteString("- " + item + "\n")
+		}
+		b.WriteString("\n")
+	}
+
+	// Bounded on-demand source signatures from repoPath (<= 4500 chars budget)
+	if repoPath = strings.TrimSpace(repoPath); repoPath != "" && len(changedFiles) > 0 {
+		var sigBuf strings.Builder
+		budget := 4500
+		covered := 0
+		funcSigRE := regexp.MustCompile(`^\s*(func\s+|export\s+(async\s+)?function\s+|async\s+def\s+|def\s+|class\s+|type\s+\w+\s+struct)`)
+		for _, rel := range changedFiles {
+			clean := filepath.Clean(rel)
+			if strings.HasPrefix(clean, "..") || filepath.IsAbs(clean) {
+				continue
+			}
+			raw, err := os.ReadFile(filepath.Join(repoPath, clean))
+			if err != nil {
+				continue
+			}
+			var hits []string
+			for idx, ln := range strings.Split(string(raw), "\n") {
+				if funcSigRE.MatchString(ln) {
+					hits = append(hits, fmt.Sprintf("L%d: %s", idx+1, strings.TrimSpace(ln)))
+					if len(hits) >= 12 {
+						break
+					}
+				}
+			}
+			if len(hits) == 0 {
+				continue
+			}
+			chunk := fmt.Sprintf("### %s\n%s\n", rel, strings.Join(hits, "\n"))
+			if sigBuf.Len()+len(chunk) > budget {
+				break
+			}
+			sigBuf.WriteString(chunk)
+			covered++
+		}
+		if sigBuf.Len() > 0 {
+			fmt.Fprintf(&b, "【变更文件关键符号索引（按需采样 %d/%d 个文件）】\n%s\n", covered, len(changedFiles), sigBuf.String())
+		}
+	}
+
+	b.WriteString("请严格按以下 JSON 格式回复（若无新增跨文件问题则 verdict 为 pass 且 blocking 为空数组）：\n")
+	b.WriteString(`{"verdict":"pass|fail","blocking":["file:line 跨文件阻断问题描述"],"advisory":["file:line 跨文件建议"],"evidence":"跨批归并覆盖范围与结论摘要","guide":"跨文件修复指引"}`)
+	return b.String()
+}

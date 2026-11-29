@@ -1,22 +1,30 @@
-// 访问密钥：访问密钥 的创建、撤销，以及创建后复制 MCP 接入提示词。
+// 访问密钥：访问密钥 的创建、撤销，以及创建后复制 /mcp/v2 接入配置与提示词。
+const ACCESS_MCP_SCOPE_PRESETS = {
+  full: { label: '完整协作（图谱 + 上下文 + 审查 + 真机回归）', scopes: [] },
+  dev: { label: '研发协作（图谱 + 上下文 + 预审，不含真机回归）', scopes: ['kb:read', 'context:read', 'context:write', 'review:read', 'review:run'] },
+  readonly: { label: '只读模式（图谱 + 上下文 + 审查与回归只读）', scopes: ['kb:read', 'context:read', 'review:read', 'verify:read'] },
+};
+
 function accessMcpClientSpec(client,base,token){
-  const json=JSON.stringify({mcpServers:{agentflow:{url:`${base}/mcp`,headers:{Authorization:`Bearer ${token}`}}}},null,2);
+  const endpoint = `${base}/mcp/v2`;
+  const json=JSON.stringify({mcpServers:{webuddy:{url:endpoint,headers:{Authorization:`Bearer ${token}`}}}},null,2);
   const specs={
-    cursor:{label:'Cursor',location:'~/.cursor/mcp.json',codeTitle:'mcp.json',code:json,verify:'在 Cursor 设置的 MCP 列表中确认 agentflow 已连接'},
-    claude:{label:'Claude Code',location:'Claude CLI（用户级配置写入 ~/.claude.json）',codeTitle:'Shell',code:`claude mcp add --transport http --scope user agentflow ${base}/mcp \\\n  --header "Authorization: Bearer ${token}"`,verify:'claude mcp get agentflow && claude mcp list'},
-    codebuddy:{label:'CodeBuddy',location:'CodeBuddy 用户级 MCP 配置',codeTitle:'mcp.json',code:json,verify:'在 CodeBuddy 的 MCP 管理页确认 agentflow 已连接'},
-    codex:{label:'Codex',location:'~/.codex/config.toml',codeTitle:'config.toml',code:`[mcp_servers.agentflow]\nurl = "${base}/mcp"\nhttp_headers = { Authorization = "Bearer ${token}" }`,verify:'codex mcp list'}
+    cursor:{label:'Cursor',location:'~/.cursor/mcp.json',codeTitle:'mcp.json',code:json,verify:'在 Cursor 设置的 MCP 列表中确认 webuddy 已连接（9 个正交工具）'},
+    workbuddy:{label:'WorkBuddy',location:'WorkBuddy MCP 配置文件',codeTitle:'mcp.json',code:json,verify:'在 WorkBuddy MCP 面板确认 webuddy 已连接，可直接用 context_save / kb_impact'},
+    claude:{label:'Claude Code',location:'Claude CLI（用户级配置写入 ~/.claude.json）',codeTitle:'Shell',code:`claude mcp add --transport http --scope user webuddy ${endpoint} \\\n  --header "Authorization: Bearer ${token}"`,verify:'claude mcp get webuddy && claude mcp list'},
+    codebuddy:{label:'CodeBuddy',location:'CodeBuddy 用户级 MCP 配置',codeTitle:'mcp.json',code:json,verify:'在 CodeBuddy 的 MCP 管理页确认 webuddy 已连接'},
+    codex:{label:'Codex',location:'~/.codex/config.toml',codeTitle:'config.toml',code:`[mcp_servers.webuddy]\nurl = "${endpoint}"\nhttp_headers = { Authorization = "Bearer ${token}" }`,verify:'codex mcp list'}
   };
   return specs[client]||specs.cursor;
 }
 function accessMcpAgentPrompt(spec,base,token){
   if(!token||token==='<YOUR_PERSONAL_TOKEN>')return '';
-  const guide = `${base}/mcp-setup.txt`;
+  const endpoint = `${base}/mcp/v2`;
   const instructions = window.lfT(
-    `请为 ${spec.label} 接入 Webuddy 平台 MCP。使用 curl 下载 ${guide}（禁止使用 fetch），按指南中 ${spec.label} 的步骤配置，最后用 tools/list 验证连接。`,
-    `Connect ${spec.label} to the Webuddy platform MCP server. Download ${guide} with curl, follow the steps for ${spec.label}, then verify the connection with tools/list.`
+    `请为 ${spec.label} 接入 Webuddy 2.0 松耦合 MCP（/mcp/v2，含 9 个正交工具：context_save/get、kb_search/impact/chain、review_run/get、verify_run/get）。请将下方配置写入 ${spec.location} 并用 tools/list 验证连接。`,
+    `Connect ${spec.label} to Webuddy 2.0 MCP v2 (${endpoint}). Apply the config below to ${spec.location} and verify with tools/list.`
   );
-  return `${instructions}\n\nAPI_TOKEN = ${token}\nENDPOINT = ${base}/mcp`;
+  return `${instructions}\n\nENDPOINT = ${endpoint}\n\n${spec.code}`;
 }
 // 对外展示的固定接入地址：优先使用部署下发的 APP_DOMAIN，避免硬编码固定域名。
 function getPublicBaseURL(){
@@ -121,20 +129,20 @@ async function loadAccessTokens(){
   if(accessViewActive())renderAccessTokens();
 }
 function accessTokenSetupHTML(token){
-  const clients = [['cursor','Cursor'], ['claude','Claude Code'], ['codebuddy','CodeBuddy'], ['codex','Codex']];
+  const clients = [['cursor','Cursor'], ['workbuddy','WorkBuddy'], ['claude','Claude Code'], ['codebuddy','CodeBuddy'], ['codex','Codex']];
   return `<section class="token-reveal" aria-labelledby="token-setup-title">
     <div class="token-setup-layout">
       <div class="token-setup-intro">
         <div class="token-created">${huiIcon('check')}访问密钥已创建</div>
-        <h2 id="token-setup-title" tabindex="-1">连接 Webuddy 平台 MCP</h2>
-        <p>接入后，可以在 AI 对话里查询项目、需求和运行进度。</p>
+        <h2 id="token-setup-title" tabindex="-1">30 秒接入 Webuddy /mcp/v2（松耦合 9 工具）</h2>
+        <p>无需改变原有研发工具习惯，不绑定特定工作流；挂入即可跨 Agent 共享需求上下文、查 TMH 业务图谱与影响面、跑深度审查与真机回归。</p>
         <fieldset class="token-client-picker">
           <legend>选择 AI 客户端</legend>
           <div class="token-client-options">
             ${clients.map(([id,label]) => `<label class="token-client-choice">
               <input type="radio" name="token-client" data-native data-revealed-client="${id}" value="${id}">
               <span class="token-client-tile">
-                <img class="token-client-icon" data-client="${id}" src="/images/credentials/${id}.svg" width="20" height="20" alt="">
+                <img class="token-client-icon" data-client="${id}" src="/images/credentials/${id==='workbuddy'?'codebuddy':id}.svg" width="20" height="20" alt="">
                 <span>${label}</span>
                 <span class="token-client-indicator" aria-hidden="true"></span>
               </span>
@@ -152,8 +160,12 @@ function accessTokenSetupHTML(token){
           <h3 id="token-paste-title"></h3>
           <p id="token-paste-hint"></p>
         </div>
-        <button type="button" class="button primary" data-copy-revealed-prompt>${huiIcon('copy')}复制 MCP 接入提示词</button>
-        <p class="token-copy-note">${huiIcon('lock')}已包含接入地址和访问密钥</p>
+        <pre id="token-mcp-snippet" style="margin:8px 0;padding:10px 12px;border-radius:8px;background:#0f172a;color:#e2e8f0;font-size:11.5px;line-height:1.45;max-height:150px;overflow:auto;text-align:left;width:100%;white-space:pre;"></pre>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center;width:100%;">
+          <button type="button" class="button primary" data-copy-revealed-config>${huiIcon('copy')}复制配置片段</button>
+          <button type="button" class="button ghost" data-copy-revealed-prompt>${huiIcon('copy')}复制 AI 接入提示词</button>
+        </div>
+        <p class="token-copy-note">${huiIcon('lock')}端点已指向 /mcp/v2 · 绝不暴露 approve / gate.pass 放行权</p>
       </div>
     </div>
     <div class="token-reveal-footer">
@@ -175,7 +187,9 @@ function accessTokenSetupHTML(token){
 function bindAccessTokenSetup(panel,token){
   const base = getPublicBaseURL();
   const clients = [...panel.querySelectorAll('[data-revealed-client]')];
+  const copyConfig = panel.querySelector('[data-copy-revealed-config]');
   const copyPrompt = panel.querySelector('[data-copy-revealed-prompt]');
+  const snippetEl = panel.querySelector('#token-mcp-snippet');
   const clientIcon = panel.querySelector('#token-connection-client');
   const title = panel.querySelector('#token-paste-title');
   const hint = panel.querySelector('#token-paste-hint');
@@ -186,12 +200,11 @@ function bindAccessTokenSetup(panel,token){
     const spec = accessMcpClientSpec(id,base,token);
     clientIcon.src = choice.closest('label').querySelector('img').src;
     clientIcon.dataset.client = id;
-    title.textContent = window.lfT(`在 ${spec.label} 中配置`, `Set up in ${spec.label}`);
-    hint.textContent = window.lfT(
-      `将提示词粘贴到你自己的 ${spec.label} 对话中并发送，助手会配置并验证连接。`,
-      `Paste the prompt into your own ${spec.label} chat and send it. Your assistant will set up and verify the connection.`
-    );
-    copyPrompt.onclick = () => copyText(accessMcpAgentPrompt(spec,base,token),window.lfT(
+    title.textContent = window.lfT(`在 ${spec.label} 中配置（${spec.codeTitle}）`, `Set up in ${spec.label}`);
+    hint.textContent = `${spec.location} · ${spec.verify}`;
+    if(snippetEl) snippetEl.textContent = spec.code;
+    if(copyConfig) copyConfig.onclick = () => copyText(spec.code, `已复制 ${spec.label} 配置片段，请粘贴到 ${spec.location}`);
+    if(copyPrompt) copyPrompt.onclick = () => copyText(accessMcpAgentPrompt(spec,base,token),window.lfT(
       `已复制，请粘贴到 ${spec.label} 对话中并发送`,
       `Prompt copied. Paste it into your ${spec.label} chat and send it.`
     ));
@@ -222,20 +235,36 @@ function renderAccessTokens(openCreate=false){
   }
   const reveal = state.revealedToken ? accessTokenSetupHTML(state.revealedToken) : '';
   const now = Date.now();
+  const projectMap = Object.fromEntries((state.data?.projects || []).map(p => [p.id, p.name || p.id]));
   const rows = tokens.map(t => {
     const revoked = !!t.revokedAt;
     const expired = t.expiresAt && Date.parse(t.expiresAt) <= now;
     const expiry = t.expiresAt ? `有效至 ${new Date(t.expiresAt).toLocaleDateString()}` : '长期有效';
+    const projBadge = Array.isArray(t.projectIds) && t.projectIds.length
+      ? ` · 限定项目: ${t.projectIds.map(id => projectMap[id] || id).join(', ')}`
+      : '';
+    const scopeBadge = Array.isArray(t.scopes) && t.scopes.length
+      ? ` · 权限: ${t.scopes.join(', ')}`
+      : ' · 权限: /mcp/v2 默认全能力';
     return `<div class="token-row${revoked || expired ? ' revoked' : ''}">
       <span class="token-row-icon">${huiIcon('key')}</span>
       <div class="token-row-main"><b>${escapeHTML(t.name)}</b><code>${escapeHTML(t.prefix)}••••••••</code></div>
-      <div class="token-meta">创建 ${relativeTime(t.createdAt)} · ${t.lastUsedAt ? `最近使用 ${relativeTime(t.lastUsedAt)}` : '尚未使用'} · ${revoked ? '已撤销' : expired ? '已过期' : expiry}</div>
+      <div class="token-meta">创建 ${relativeTime(t.createdAt)} · ${t.lastUsedAt ? `最近使用 ${relativeTime(t.lastUsedAt)}` : '尚未使用'} · ${revoked ? '已撤销' : expired ? '已过期' : expiry}${escapeHTML(projBadge)}${escapeHTML(scopeBadge)}</div>
       ${revoked || expired ? '' : `<button type="button" class="button danger-outline small" data-revoke-token="${escapeHTML(t.id)}">撤销</button>`}
     </div>`;
   }).join('');
   const activeCount = tokens.filter(t => !t.revokedAt && (!t.expiresAt || Date.parse(t.expiresAt) > now)).length;
+  const projectOpts = (state.data?.projects || []).map(p => `<option value="${escapeHTML(p.id)}">${escapeHTML(p.name || p.id)}</option>`).join('');
   const form = `<form id="accessTokenForm" class="token-create-form">
-    <label>密钥名称<input class="input" name="name" required maxlength="128" placeholder="例如：我的 Cursor"></label>
+    <label>密钥名称<input class="input" name="name" required maxlength="128" placeholder="例如：我的 Cursor / WorkBuddy"></label>
+    <label>项目范围<select class="select" name="projectId">
+      <option value="">全部可见项目</option>${projectOpts}
+    </select></label>
+    <label>MCP v2 权限预设<select class="select" name="scopePreset">
+      <option value="full">完整协作（图谱+上下文+审查+回归）</option>
+      <option value="dev">研发协作（图谱+上下文+预审）</option>
+      <option value="readonly">只读模式（图谱+上下文+审查与回归只读）</option>
+    </select></label>
     <label>有效期<select class="select" name="expiresInDays">
       <option value="30">30 天</option><option value="90" selected>90 天</option>
       <option value="180">180 天</option><option value="365">365 天</option>
@@ -259,12 +288,21 @@ function renderAccessTokens(openCreate=false){
 }
 async function createPersonalToken(e){
   e.preventDefault();const form=e.currentTarget;
+  const projectId = form.elements.projectId?.value?.trim() || '';
+  const presetKey = form.elements.scopePreset?.value || 'full';
+  const preset = ACCESS_MCP_SCOPE_PRESETS[presetKey] || ACCESS_MCP_SCOPE_PRESETS.full;
+  const payload = {
+    name: form.elements.name.value.trim(),
+    expiresInDays: Number(form.elements.expiresInDays.value),
+    projectIds: projectId ? [projectId] : [],
+    scopes: preset.scopes || [],
+  };
   try{
-    const result = await api('/api/auth/tokens',{method:'POST',body:JSON.stringify({name:form.elements.name.value.trim(),expiresInDays:Number(form.elements.expiresInDays.value)})});
+    const result = await api('/api/auth/tokens',{method:'POST',body:JSON.stringify(payload)});
     state.revealedToken = result.token;
     await loadAccessTokens();
     if(accessViewActive()) $('#token-setup-title')?.focus();
-    toast('访问密钥已创建','ok');
+    toast('访问密钥已创建，可一键复制 /mcp/v2 配置','ok');
   }catch(err){toast(err.message,'err')}
 }
 async function revokePersonalToken(id){

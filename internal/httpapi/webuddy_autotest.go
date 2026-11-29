@@ -179,6 +179,8 @@ type AutoTestRun struct {
 	HealDiff         *AutoTestHealDiff    `json:"healDiff,omitempty"`
 	EscalationReason string               `json:"escalationReason,omitempty"`
 	EscalatedIssueID string               `json:"escalatedIssueId,omitempty"`
+	ReviewID         string               `json:"reviewId,omitempty"`
+	CommitSHA        string               `json:"commitSha,omitempty"`
 	StartedAt        time.Time            `json:"startedAt"`
 	FinishedAt       time.Time            `json:"finishedAt"`
 }
@@ -270,6 +272,68 @@ func (s *autoTestStore) saveLocked() error {
 		return err
 	}
 	return os.Rename(tmp, storePath)
+}
+
+func (s *autoTestStore) bindRunEvidence(runID, reviewID, commitSHA string) (AutoTestRun, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ensureLoadedLocked()
+	for i := range s.data.Runs {
+		if s.data.Runs[i].ID == runID {
+			prevRev, prevSHA := s.data.Runs[i].ReviewID, s.data.Runs[i].CommitSHA
+			if strings.TrimSpace(reviewID) != "" {
+				s.data.Runs[i].ReviewID = strings.TrimSpace(reviewID)
+			}
+			if strings.TrimSpace(commitSHA) != "" {
+				s.data.Runs[i].CommitSHA = strings.TrimSpace(commitSHA)
+			}
+			if err := s.saveLocked(); err != nil {
+				s.data.Runs[i].ReviewID, s.data.Runs[i].CommitSHA = prevRev, prevSHA
+				return AutoTestRun{}, false, err
+			}
+			return s.data.Runs[i], true, nil
+		}
+	}
+	return AutoTestRun{}, false, nil
+}
+
+// findRunsForReview returns AutoTestRuns explicitly linked to reviewID (sorted newest first)
+// with binding kind "review_linked", or "none" if no run is linked to this review.
+func (s *autoTestStore) findRunsForReview(projectID, reviewID, commitSHA string) ([]AutoTestRun, string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ensureLoadedLocked()
+	rid := strings.TrimSpace(reviewID)
+	sha := strings.TrimSpace(commitSHA)
+	pid := strings.TrimSpace(projectID)
+	var linked []AutoTestRun
+	for _, rn := range s.data.Runs {
+		if pid != "" && rn.ProjectID != pid {
+			continue
+		}
+		if rid == "" || rn.ReviewID != rid {
+			continue
+		}
+		// If both run and review have CommitSHA, they must match (prevent stale/conflicting SHA)
+		if sha != "" && rn.CommitSHA != "" && !strings.EqualFold(rn.CommitSHA, sha) {
+			continue
+		}
+		linked = append(linked, rn)
+	}
+	if len(linked) > 0 {
+		sort.Slice(linked, func(i, j int) bool {
+			ti, tj := linked[i].FinishedAt, linked[j].FinishedAt
+			if ti.IsZero() {
+				ti = linked[i].StartedAt
+			}
+			if tj.IsZero() {
+				tj = linked[j].StartedAt
+			}
+			return ti.After(tj)
+		})
+		return linked, "review_linked"
+	}
+	return nil, "none"
 }
 
 func cloneAutoTestSteps(in []AutoTestStep) []AutoTestStep {

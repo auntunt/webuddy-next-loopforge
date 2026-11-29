@@ -186,7 +186,7 @@ func TestRunAutomatedReviewBatchedAggregation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunAutomatedReview: %v", err)
 	}
-	if diag.calls != 2 || rec.TotalParts != 2 || !rec.Complete || !rec.DifferentExecutor {
+	if diag.calls != 3 || rec.TotalParts != 2 || !rec.Complete || !rec.DifferentExecutor {
 		t.Fatalf("unexpected automated review: calls=%d rec=%+v", diag.calls, rec)
 	}
 	if rec.Verdict != "fail" || len(rec.Blocking) != 1 || len(rec.Advisory) != 2 || len(rec.AC) != 2 {

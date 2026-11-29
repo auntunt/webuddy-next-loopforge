@@ -884,6 +884,12 @@
           '<div style="font-size:13px;margin-top:4px">' + esc(nextActionText) + '</div>' +
         '</div>' +
         gateTrackHTML +
+        '<div class="wb-panel" id="wbCrEvidenceCardBox" data-review-id="' + esc(r.id) + '" style="border-color:rgba(79,70,229,0.28);background:linear-gradient(180deg,rgba(79,70,229,0.03),transparent)">' +
+          '<div class="wb-item-top">' +
+            '<h3 style="margin:0;font-size:14.5px">🏅 三合一交付证据卡（代码审查 + 人工签收 + 真机回归截图）</h3>' +
+            '<div class="wb-actions"><span style="font-size:12px;color:var(--muted,#6b7280)">加载中…</span></div>' +
+          '</div>' +
+        '</div>' +
         deltaBannerHTML +
         humanGuideHTML +
         findingsOverviewHTML +
@@ -1016,6 +1022,186 @@
     root.querySelector('#wbCrJumpAutoTest')?.addEventListener('click', () => {
       if (typeof window.switchView === 'function') window.switchView('autotest');
     });
+
+    const evBox = root.querySelector('#wbCrEvidenceCardBox');
+    if (evBox && evBox.dataset.reviewId) {
+      const evReviewId = evBox.dataset.reviewId;
+      reqJSON('/api/codereview/reviews/' + encodeURIComponent(evReviewId) + '/evidence-card').then(card => {
+        if (!evBox.isConnected || evBox.dataset.reviewId !== evReviewId) return;
+        const gateCls = card.gatePassed ? 'pass' : 'fail';
+        const signCls = card.signoff && card.signoff.hasQualifyingPeerSignoff ? 'pass' : 'unknown';
+        const at = card.autoTest || {};
+        const atCls = (at.status === 'passed' || at.status === 'healed') ? 'pass' : (at.runId ? 'fail' : 'unknown');
+        const safeShotUrl = u => {
+          const s = String(u || '').trim();
+          return (s.startsWith('/') || s.startsWith('https://')) ? s : '';
+        };
+        const validShots = (at.screenshots || []).map(safeShotUrl).filter(Boolean);
+        const shotsHTML = validShots.length
+          ? '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">' +
+              validShots.slice(0, 4).map((u, i) =>
+                '<a href="' + esc(u) + '" target="_blank" rel="noopener" style="display:block;border:1px solid var(--line,#e2e8f0);border-radius:6px;overflow:hidden;width:128px">' +
+                  '<img src="' + esc(u) + '" alt="步骤 ' + (i + 1) + '" style="width:100%;height:72px;object-fit:cover;display:block">' +
+                '</a>'
+              ).join('') +
+            '</div>'
+          : '';
+        evBox.innerHTML =
+          '<div class="wb-item-top" style="margin-bottom:8px;flex-wrap:wrap;gap:8px">' +
+            '<h3 style="margin:0;font-size:14.5px">🏅 三合一交付证据卡（Review + 人工签收 + 真机截图）</h3>' +
+            '<div class="wb-actions">' +
+              '<span class="wb-badge ' + gateCls + '">' + (card.gatePassed ? '✅ 门禁通过' : '⛔ 门禁拦截') + '</span>' +
+              '<button type="button" class="button ghost small" id="wbCrCopyEvidenceMd">📋 复制 PR 证据卡</button>' +
+              '<button type="button" class="button primary small" id="wbCrPublishPRComment">🚀 回写至 GitHub PR 评论</button>' +
+            '</div>' +
+          '</div>' +
+          '<div style="display:flex;gap:10px;flex-wrap:wrap;font-size:12.5px">' +
+            '<span class="wb-badge ' + (card.review && card.review.verdict === 'pass' ? 'pass' : 'fail') + '">1. 审查: ' + esc((card.review && card.review.verdict) || 'unknown') + ' (第' + ((card.review && card.review.round) || 1) + '轮)</span>' +
+            '<span class="wb-badge ' + signCls + '">2. 同行签收: ' + ((card.signoff && card.signoff.hasQualifyingPeerSignoff) ? '已签收' : '待签收') + '</span>' +
+            '<span class="wb-badge ' + atCls + '">3. 真机回归: ' + (at.runId ? esc(at.status + ' · ' + at.durationMs + 'ms · ' + (at.bindingKind === 'snapshot_bound' ? '快照绑定' : '项目最近')) : '未关联') + '</span>' +
+          '</div>' +
+          shotsHTML;
+        evBox.querySelector('#wbCrCopyEvidenceMd')?.addEventListener('click', () => {
+          navigator.clipboard?.writeText(card.markdown || '').then(() => notify('已复制三合一交付证据卡 Markdown')).catch(() => notify('复制失败'));
+        });
+        evBox.querySelector('#wbCrPublishPRComment')?.addEventListener('click', async () => {
+          const defaultUrl = card.prUrl || '';
+          const prUrl = window.prompt('请输入要回写的 GitHub PR 地址（如 https://github.com/owner/repo/pull/12）：', defaultUrl);
+          if (!prUrl || !prUrl.trim()) return;
+          try {
+            const resp = await reqJSON('/api/codereview/reviews/' + encodeURIComponent(evReviewId) + '/publish-pr-comment', {
+              method: 'POST',
+              body: JSON.stringify({ prUrl: prUrl.trim() }),
+            });
+            notify('三合一证据卡已回写至 GitHub PR 评论！' + (resp.commentUrl ? ' ' + resp.commentUrl : ''));
+          } catch (err) {
+            notify('回写 PR 评论失败：' + err.message);
+          }
+        });
+      }).catch(() => {
+        if (evBox.isConnected) evBox.style.display = 'none';
+      });
+    }
+    function extractFileUnifiedDiff(fullDiff, targetFile) {
+      if (!fullDiff || !targetFile) return [];
+      const normTarget = String(targetFile).replace(/^\/+/, '');
+      const lines = String(fullDiff).split('\n');
+      let inFile = false;
+      let oldLn = 0, newLn = 0;
+      const out = [];
+      for (const ln of lines) {
+        if (ln.startsWith('diff --git ')) {
+          const idx = ln.indexOf(' b/');
+          const cur = idx >= 0 ? ln.slice(idx + 3).trim() : '';
+          inFile = (cur === normTarget || cur.endsWith('/' + normTarget));
+          continue;
+        }
+        if (!inFile) continue;
+        if (ln.startsWith('+++ ') || ln.startsWith('--- ') || ln.startsWith('index ')) continue;
+        const hm = ln.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
+        if (hm) {
+          oldLn = Number(hm[1]);
+          newLn = Number(hm[2]);
+          out.push({ kind: 'hunk', oldLn: '', newLn: '', text: ln });
+          continue;
+        }
+        if (ln.startsWith('\\')) {
+          out.push({ kind: 'meta', oldLn: '', newLn: '', text: ln });
+          continue;
+        }
+        if (ln.startsWith('+')) {
+          out.push({ kind: 'add', oldLn: '', newLn: newLn, text: ln });
+          newLn++;
+        } else if (ln.startsWith('-')) {
+          out.push({ kind: 'del', oldLn: oldLn, newLn: '', text: ln });
+          oldLn++;
+        } else {
+          out.push({ kind: 'ctx', oldLn: oldLn, newLn: newLn, text: ln });
+          oldLn++;
+          newLn++;
+        }
+      }
+      return out;
+    }
+
+    function findingsForFile(review, targetFile) {
+      const norm = String(targetFile || '').replace(/^\/+/, '');
+      const baseName = norm.split('/').pop();
+      const escReg = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const fullPathRE = new RegExp('(?:^|[\\s/`(\'"])' + escReg(norm) + '(?::(\\d+))?(?=$|[\\s/`)\'"：:])');
+      const baseOnlyRE = (!norm.includes('/') && baseName && baseName.length > 3)
+        ? new RegExp('(?:^|[\\s/`(\'"])' + escReg(baseName) + '(?::(\\d+))?(?=$|[\\s/`)\'"：:])')
+        : null;
+      const matched = [];
+      const scan = (arr, kind) => {
+        (arr || []).forEach((text, idx) => {
+          const s = String(text || '');
+          const fm = s.match(fullPathRE) || (baseOnlyRE ? s.match(baseOnlyRE) : null);
+          if (fm) {
+            matched.push({
+              id: kind + ':' + idx,
+              kind,
+              index: idx + 1,
+              line: fm[1] ? Number(fm[1]) : 0,
+              text: s,
+            });
+          }
+        });
+      };
+      scan(review && review.blocking, 'blocking');
+      scan(review && review.advisory, 'advisory');
+      return matched;
+    }
+
+    function renderInlineFindingCard(f) {
+      const isBlk = f.kind === 'blocking';
+      const bg = isBlk ? 'rgba(239,68,68,0.14)' : 'rgba(59,130,246,0.14)';
+      const border = isBlk ? 'rgba(248,113,113,0.45)' : 'rgba(96,165,250,0.45)';
+      return (
+        '<div style="margin:4px 10px 6px 46px;padding:7px 10px;border-radius:7px;background:' + bg + ';border:1px solid ' + border + ';font-family:inherit;white-space:normal">' +
+          '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">' +
+            '<span style="font-weight:700;color:' + (isBlk ? '#fca5a5' : '#93c5fd') + '">' + (isBlk ? '🔴 阻断 #' : '💡 建议 #') + f.index + (f.line ? ' (L' + f.line + ')' : '') + '</span>' +
+            '<div style="display:flex;gap:5px">' +
+              '<button type="button" class="wb-inline-judge" data-fid="' + esc(f.id) + '" data-verdict="valid" style="border:1px solid #10b981;background:rgba(16,185,129,0.2);color:#6ee7b7;border-radius:5px;padding:1px 7px;font-size:11px;cursor:pointer">✓ 确认有效</button>' +
+              '<button type="button" class="wb-inline-judge" data-fid="' + esc(f.id) + '" data-verdict="false_positive" style="border:1px solid #f59e0b;background:rgba(245,158,11,0.2);color:#fcd34d;border-radius:5px;padding:1px 7px;font-size:11px;cursor:pointer">✕ 误报</button>' +
+              '<button type="button" class="wb-inline-judge" data-fid="' + esc(f.id) + '" data-verdict="unassessed" style="border:1px solid #64748b;background:rgba(100,116,139,0.2);color:#cbd5e1;border-radius:5px;padding:1px 7px;font-size:11px;cursor:pointer">— 忽略</button>' +
+            '</div>' +
+          '</div>' +
+          '<div style="margin-top:4px;color:#f1f5f9;font-size:12px;line-height:1.5">' + esc(f.text) + '</div>' +
+        '</div>'
+      );
+    }
+
+    function bindInlineJudges(container) {
+      container.querySelectorAll('.wb-inline-judge').forEach(jb => {
+        const fid = jb.dataset.fid;
+        const cardSel = '.wb-finding-card[data-finding-id="' + fid.replace(/"/g, '\\"') + '"]';
+        const existingSel = root.querySelector('#wbFeedbackForm ' + cardSel + ' .wb-finding-verdict');
+        if (existingSel && existingSel.value === jb.dataset.verdict) {
+          jb.style.outline = '2px solid #fff';
+        }
+        jb.addEventListener('click', () => {
+          const v = jb.dataset.verdict;
+          const cardEl = root.querySelector('#wbFeedbackForm ' + cardSel);
+          const sel = cardEl && cardEl.querySelector('.wb-finding-verdict');
+          if (!sel) {
+            notify('当前审查已过期或未加载人工反馈表单，无法行内标注');
+            return;
+          }
+          sel.value = v;
+          sel.dispatchEvent(new Event('change', { bubbles: true }));
+          jb.parentElement.querySelectorAll('.wb-inline-judge').forEach(x => { x.style.outline = 'none'; });
+          jb.style.outline = '2px solid #fff';
+          const reasonInput = cardEl.querySelector('.wb-finding-reason');
+          if (reasonInput && (v === 'valid' || v === 'false_positive') && !reasonInput.value.trim()) {
+            reasonInput.focus();
+          }
+          const label = v === 'valid' ? '有效' : (v === 'false_positive' ? '误报' : '未评估');
+          notify('已同步行内标注 ' + fid + ' 为「' + label + '」，填写依据后提交人工反馈即可生效');
+        });
+      });
+    }
+
     root.querySelectorAll('.wb-cr-peek-btn').forEach(btn => {
       btn.addEventListener('click', async () => {
         const slot = root.querySelector('#' + btn.dataset.peekSlot);
@@ -1023,7 +1209,9 @@
         const repoPath = btn.dataset.repo || '';
         const filePath = btn.dataset.file || '';
         const targetLine = Number(btn.dataset.line || 1);
-        if (!repoPath || !filePath) {
+        const curReview = crState.detail && crState.detail.review;
+        const diffRows = extractFileUnifiedDiff(curReview && curReview.diffPreview, filePath);
+        if (!repoPath && !diffRows.length) {
           notify('当前记录未绑定本地仓库路径，无法展开源码上下文', 'err');
           return;
         }
@@ -1032,32 +1220,98 @@
           return;
         }
         slot.style.display = 'block';
-        slot.innerHTML = '<div style="font-size:12px;color:var(--muted,#6b7280);padding:6px 0">正在读取源码上下文 ' + esc(filePath) + ':' + targetLine + ' …</div>';
-        try {
-          const start = Math.max(1, targetLine - 12);
-          const end = targetLine + 24;
-          const data = await reqJSON('/api/webuddy/kb/file?repoPath=' + encodeURIComponent(repoPath) + '&path=' + encodeURIComponent(filePath) + '&start=' + start + '&end=' + end);
-          const codeLines = String(data.content || '').split('\n').map((ln, idx) => {
-            const lineNo = (data.start || start) + idx;
-            const hl = lineNo === targetLine ? 'background:rgba(245,158,11,0.22);font-weight:700;' : '';
-            return '<div style="display:flex;gap:10px;padding:0 8px;' + hl + '"><span style="user-select:none;color:#94a3b8;min-width:38px;text-align:right">' + lineNo + '</span><span>' + esc(ln) + '</span></div>';
-          }).join('');
-          const normUri = (repoPath.replace(/\/+$/, '') + '/' + filePath.replace(/^\/+/, '')).replace(/^\/+/, '');
-          slot.dataset.loadedKey = filePath + ':' + targetLine;
-          slot.innerHTML =
-            '<div style="border:1px solid var(--line,#e2e8f0);border-radius:8px;overflow:hidden;background:#0f172a;color:#e2e8f0;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;line-height:1.6">' +
-              '<div style="display:flex;justify-content:space-between;align-items:center;padding:5px 10px;background:rgba(255,255,255,0.06);border-bottom:1px solid #1e293b">' +
-                '<span>📄 ' + esc(filePath) + ' (L' + (data.start || start) + '–L' + (data.end || end) + ')</span>' +
-                '<div style="display:flex;gap:8px">' +
-                  '<a href="cursor://file/' + esc(normUri) + ':' + targetLine + '" style="color:#38bdf8;text-decoration:none">Cursor 打开 ↗</a>' +
-                  '<a href="vscode://file/' + esc(normUri) + ':' + targetLine + '" style="color:#93c5fd;text-decoration:none">VS Code ↗</a>' +
-                '</div>' +
-              '</div>' +
-              '<div style="max-height:280px;overflow:auto;padding:6px 0">' + codeLines + '</div>' +
+        slot.dataset.loadedKey = filePath + ':' + targetLine;
+        const normUri = repoPath ? (repoPath.replace(/\/+$/, '') + '/' + filePath.replace(/^\/+/, '')).replace(/^\/+/, '') : '';
+        const fileFindings = findingsForFile(curReview, filePath);
+
+        const renderDiffHTML = () => {
+          if (!diffRows.length) {
+            return '<div style="padding:10px 12px;color:#94a3b8;font-size:12px">当前文件未包含在 Diff 预览片段中，请切换到「源码上下文」查看。</div>';
+          }
+          const placed = new Set();
+          let body = '';
+          diffRows.forEach(row => {
+            const bg = row.kind === 'add' ? 'rgba(16,185,129,0.16)'
+              : row.kind === 'del' ? 'rgba(239,68,68,0.16)'
+              : row.kind === 'hunk' ? 'rgba(56,189,248,0.12)' : 'transparent';
+            const fg = row.kind === 'add' ? '#86efac'
+              : row.kind === 'del' ? '#fca5a5'
+              : row.kind === 'hunk' ? '#7dd3fc' : '#e2e8f0';
+            const isTarget = row.newLn && Number(row.newLn) === targetLine;
+            body += '<div style="display:flex;gap:8px;padding:0 10px;background:' + (isTarget ? 'rgba(245,158,11,0.25)' : bg) + ';color:' + fg + '">' +
+              '<span style="user-select:none;color:#64748b;min-width:34px;text-align:right">' + esc(row.oldLn) + '</span>' +
+              '<span style="user-select:none;color:#94a3b8;min-width:34px;text-align:right">' + esc(row.newLn) + '</span>' +
+              '<span style="white-space:pre">' + esc(row.text) + '</span>' +
             '</div>';
-        } catch (err) {
-          slot.innerHTML = '<div style="font-size:12px;color:#dc2626;padding:6px 0">读取源码失败：' + esc(err.message) + '</div>';
-        }
+            if (row.newLn) {
+              fileFindings.forEach(f => {
+                if (!placed.has(f.id) && f.line === Number(row.newLn)) {
+                  placed.add(f.id);
+                  body += renderInlineFindingCard(f);
+                }
+              });
+            }
+          });
+          const unplaced = fileFindings.filter(f => !placed.has(f.id));
+          const headerCards = unplaced.map(renderInlineFindingCard).join('');
+          return headerCards + body;
+        };
+
+        const loadSourceInto = async (bodyEl) => {
+          if (!repoPath) {
+            bodyEl.innerHTML = '<div style="padding:10px 12px;color:#94a3b8">未绑定本地仓库路径，仅支持查看红绿 Diff。</div>';
+            return;
+          }
+          bodyEl.innerHTML = '<div style="padding:10px 12px;color:#94a3b8">正在读取源码上下文 ' + esc(filePath) + ':' + targetLine + ' …</div>';
+          try {
+            const start = Math.max(1, targetLine - 12);
+            const end = targetLine + 24;
+            const data = await reqJSON('/api/webuddy/kb/file?repoPath=' + encodeURIComponent(repoPath) + '&path=' + encodeURIComponent(filePath) + '&start=' + start + '&end=' + end);
+            bodyEl.innerHTML = String(data.content || '').split('\n').map((ln, idx) => {
+              const lineNo = (data.start || start) + idx;
+              const hl = lineNo === targetLine ? 'background:rgba(245,158,11,0.22);font-weight:700;' : '';
+              return '<div style="display:flex;gap:10px;padding:0 10px;' + hl + '"><span style="user-select:none;color:#94a3b8;min-width:38px;text-align:right">' + lineNo + '</span><span style="white-space:pre">' + esc(ln) + '</span></div>';
+            }).join('');
+          } catch (err) {
+            bodyEl.innerHTML = '<div style="padding:10px 12px;color:#f87171">读取源码失败：' + esc(err.message) + '</div>';
+          }
+        };
+
+        const defaultMode = diffRows.length ? 'diff' : 'source';
+        slot.innerHTML =
+          '<div style="border:1px solid var(--line,#e2e8f0);border-radius:8px;overflow:hidden;background:#0f172a;color:#e2e8f0;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;line-height:1.6">' +
+            '<div style="display:flex;justify-content:space-between;align-items:center;padding:6px 10px;background:rgba(255,255,255,0.06);border-bottom:1px solid #1e293b;gap:8px;flex-wrap:wrap">' +
+              '<div style="display:flex;align-items:center;gap:8px">' +
+                '<span>📄 ' + esc(filePath) + (fileFindings.length ? ' · ' + fileFindings.length + ' 条关联批注' : '') + '</span>' +
+                '<button type="button" class="wb-peek-tab" data-mode="diff" style="border:1px solid #334155;background:' + (defaultMode === 'diff' ? '#1d4ed8' : 'transparent') + ';color:#fff;border-radius:5px;padding:1px 8px;font-size:11px;cursor:pointer">红绿 Diff + 行内批注</button>' +
+                '<button type="button" class="wb-peek-tab" data-mode="source" style="border:1px solid #334155;background:' + (defaultMode === 'source' ? '#1d4ed8' : 'transparent') + ';color:#fff;border-radius:5px;padding:1px 8px;font-size:11px;cursor:pointer">源码上下文</button>' +
+              '</div>' +
+              (normUri
+                ? '<div style="display:flex;gap:8px">' +
+                    '<a href="cursor://file/' + esc(normUri) + ':' + targetLine + '" style="color:#38bdf8;text-decoration:none">Cursor 打开 ↗</a>' +
+                    '<a href="vscode://file/' + esc(normUri) + ':' + targetLine + '" style="color:#93c5fd;text-decoration:none">VS Code ↗</a>' +
+                  '</div>'
+                : '') +
+            '</div>' +
+            '<div class="wb-peek-body" style="max-height:340px;overflow:auto;padding:6px 0"></div>' +
+          '</div>';
+
+        const bodyEl = slot.querySelector('.wb-peek-body');
+        const showMode = async (mode) => {
+          slot.querySelectorAll('.wb-peek-tab').forEach(tb => {
+            tb.style.background = tb.dataset.mode === mode ? '#1d4ed8' : 'transparent';
+          });
+          if (mode === 'diff') {
+            bodyEl.innerHTML = renderDiffHTML();
+            bindInlineJudges(bodyEl);
+          } else {
+            await loadSourceInto(bodyEl);
+          }
+        };
+        slot.querySelectorAll('.wb-peek-tab').forEach(tb => {
+          tb.addEventListener('click', () => showMode(tb.dataset.mode));
+        });
+        await showMode(defaultMode);
       });
     });
     root.querySelector('#wbCrPickRepoBtn')?.addEventListener('click', () => { syncDraftFromDOM(); pickRepoForReview(); });

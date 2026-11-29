@@ -1,0 +1,499 @@
+package httpapi
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"regexp"
+	"strings"
+	"time"
+
+	"agentflow/internal/codereview"
+	"agentflow/internal/domain"
+
+	"github.com/gin-gonic/gin"
+)
+
+// DeliveryEvidenceCard is the 3-in-1 delivery receipt binding:
+//  1. Code Review verdict & coverage (using the exact same deliveryGateDecision as deliver-pr)
+//  2. Peer Human Signoff
+//  3. Review-linked AutoTest regression & screenshots
+type DeliveryEvidenceCard struct {
+	ReviewID    string                  `json:"reviewId"`
+	ProjectID   string                  `json:"projectId"`
+	IssueID     string                  `json:"issueId,omitempty"`
+	Title       string                  `json:"title"`
+	BaseCommit  string                  `json:"baseCommit"`
+	HeadCommit  string                  `json:"headCommit,omitempty"`
+	DiffSHA256  string                  `json:"diffSha256"`
+	Binding     string                  `json:"binding"`
+	GatePassed  bool                    `json:"gatePassed"`
+	GateReason  string                  `json:"gateReason"`
+	Review      evidenceReviewSection   `json:"review"`
+	Signoff     evidenceSignoffSection  `json:"signoff"`
+	AutoTest    evidenceAutoTestSection `json:"autoTest"`
+	PRURL       string                  `json:"prUrl,omitempty"`
+	Markdown    string                  `json:"markdown"`
+	GeneratedAt time.Time               `json:"generatedAt"`
+}
+
+type evidenceReviewSection struct {
+	Source         string `json:"source"`
+	Reviewer       string `json:"reviewer"`
+	Verdict        string `json:"verdict"`
+	Complete       bool   `json:"complete"`
+	TotalParts     int    `json:"totalParts"`
+	Round          int    `json:"round"`
+	TMHContextUsed bool   `json:"tmhContextUsed"`
+	BlockingCount  int    `json:"blockingCount"`
+	AdvisoryCount  int    `json:"advisoryCount"`
+	Stale          bool   `json:"stale"`
+}
+
+type evidenceSignoffSection struct {
+	HasQualifyingPeerSignoff bool     `json:"hasQualifyingPeerSignoff"`
+	Actors                   []string `json:"actors,omitempty"`
+	TotalMinutes             int      `json:"totalMinutes"`
+	ValidFindings            int      `json:"validFindings"`
+	FalsePositives           int      `json:"falsePositives"`
+	Unassessed               int      `json:"unassessed"`
+}
+
+type evidenceAutoTestSection struct {
+	BindingKind string   `json:"bindingKind"` // review_linked | none
+	RunID       string   `json:"runId,omitempty"`
+	CaseTitle   string   `json:"caseTitle,omitempty"`
+	Engine      string   `json:"engine,omitempty"`
+	Status      string   `json:"status,omitempty"`
+	Mode        string   `json:"mode,omitempty"`
+	DurationMs  int64    `json:"durationMs,omitempty"`
+	TokensUsed  int      `json:"tokensUsed,omitempty"`
+	Healed      bool     `json:"healed,omitempty"`
+	Screenshots []string `json:"screenshots,omitempty"`
+}
+
+var githubPRURLRE = regexp.MustCompile(`^https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/(\d+)/?$`)
+
+func escapeMarkdownCell(s string) string {
+	s = strings.ReplaceAll(s, "\r", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	s = strings.ReplaceAll(s, "`", "'")
+	s = strings.ReplaceAll(s, "|", "\\|")
+	s = strings.ReplaceAll(s, "@", "@\u200b")
+	s = strings.ReplaceAll(s, "[", "\\[")
+	s = strings.ReplaceAll(s, "]", "\\]")
+	return strings.TrimSpace(s)
+}
+
+func (h *codeReviewHandlers) buildEvidenceCard(ctx context.Context, detail codereview.ReviewDetail, baseURL string) DeliveryEvidenceCard {
+	rec := detail.Review
+	feedbacks := detail.Feedback
+	gateOK, stale, gateReason := h.deliveryGateDecision(ctx, detail)
+
+	signoffActorsSeen := map[string]bool{}
+	var signoffActors []string
+	totalMin, validCnt, fpCnt, unassCnt := 0, 0, 0, 0
+	hasPeer := false
+	for _, fb := range feedbacks {
+		if !fb.Current {
+			continue
+		}
+		totalMin += fb.Minutes
+		actor := strings.TrimSpace(fb.Actor)
+		isPeer := actor != "" && !isAuthorOrWriterActor(rec, actor)
+		if actor != "" && !signoffActorsSeen[actor] {
+			signoffActorsSeen[actor] = true
+			signoffActors = append(signoffActors, actor)
+		}
+		fbValidBlockers := 0
+		for _, j := range fb.Findings {
+			switch j.Verdict {
+			case "valid":
+				validCnt++
+				if strings.HasPrefix(j.ID, "blocking:") {
+					fbValidBlockers++
+				}
+			case "false_positive":
+				fpCnt++
+			default:
+				unassCnt++
+			}
+		}
+		if isPeer && fbValidBlockers == 0 {
+			hasPeer = true
+		}
+	}
+
+	runs, bindKind := defaultAutoTestStore.findRunsForReview(rec.ProjectID, rec.ID, rec.HeadCommit)
+	atSec := evidenceAutoTestSection{BindingKind: bindKind}
+	if len(runs) > 0 && bindKind == "review_linked" {
+		latest := runs[0]
+		atSec.RunID = latest.ID
+		atSec.CaseTitle = latest.CaseTitle
+		atSec.Engine = latest.EngineUsed
+		atSec.Status = latest.Status
+		atSec.Mode = latest.Mode
+		atSec.DurationMs = latest.DurationMs
+		atSec.TokensUsed = latest.TokensUsed
+		atSec.Healed = latest.Status == "healed" || latest.HealDiff != nil
+		for _, sr := range latest.StepResults {
+			u := strings.TrimSpace(sr.ScreenshotURL)
+			if u == "" {
+				continue
+			}
+			if strings.HasPrefix(u, "/") {
+				if baseURL != "" {
+					u = strings.TrimRight(baseURL, "/") + u
+				}
+				atSec.Screenshots = append(atSec.Screenshots, u)
+			} else if strings.HasPrefix(u, "https://") {
+				atSec.Screenshots = append(atSec.Screenshots, u)
+			}
+		}
+	}
+
+	prURL := ""
+	if rec.IssueID != "" && h.repo != nil {
+		if iss, ok := h.repo.Issue(rec.IssueID); ok {
+			cand := strings.TrimSpace(iss.DeliveryMRURL)
+			if githubPRURLRE.MatchString(cand) {
+				prURL = cand
+			}
+		}
+	}
+
+	round := rec.Round
+	if round <= 0 {
+		round = 1
+	}
+	card := DeliveryEvidenceCard{
+		ReviewID:   rec.ID,
+		ProjectID:  rec.ProjectID,
+		IssueID:    rec.IssueID,
+		Title:      rec.Title,
+		BaseCommit: rec.BaseCommit,
+		HeadCommit: rec.HeadCommit,
+		DiffSHA256: rec.DiffSHA256,
+		Binding:    rec.Binding,
+		GatePassed: gateOK,
+		GateReason: gateReason,
+		Review: evidenceReviewSection{
+			Source:         rec.Source,
+			Reviewer:       rec.Reviewer,
+			Verdict:        rec.Verdict,
+			Complete:       rec.Complete,
+			TotalParts:     rec.TotalParts,
+			Round:          round,
+			TMHContextUsed: rec.TMHContextUsed,
+			BlockingCount:  len(rec.Blocking),
+			AdvisoryCount:  len(rec.Advisory),
+			Stale:          stale,
+		},
+		Signoff: evidenceSignoffSection{
+			HasQualifyingPeerSignoff: hasPeer,
+			Actors:                   signoffActors,
+			TotalMinutes:             totalMin,
+			ValidFindings:            validCnt,
+			FalsePositives:           fpCnt,
+			Unassessed:               unassCnt,
+		},
+		AutoTest:    atSec,
+		PRURL:       prURL,
+		GeneratedAt: time.Now().UTC(),
+	}
+	card.Markdown = renderEvidenceCardMarkdown(card, baseURL)
+	return card
+}
+
+func renderEvidenceCardMarkdown(card DeliveryEvidenceCard, baseURL string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "<!-- webuddy-evidence:%s -->\n", escapeMarkdownCell(card.ReviewID))
+	gateIcon := "✅ 可放行"
+	if !card.GatePassed {
+		gateIcon = "⛔ 门禁拦截"
+	}
+	b.WriteString("### 🏅 Webuddy 2.0 三合一交付证据卡\n\n")
+	fmt.Fprintf(&b, "- **门禁总判**：%s（%s）\n", gateIcon, escapeMarkdownCell(card.GateReason))
+	fmt.Fprintf(&b, "- **绑定快照**：Base `%s` · Head `%s` · Diff SHA256 `%s` · Binding `%s`\n\n",
+		shortHash(card.BaseCommit), shortHash(card.HeadCommit), shortHash(card.DiffSHA256), shortHash(card.Binding))
+
+	b.WriteString("| 维度 | 状态 | 实证摘要 |\n| :--- | :--- | :--- |\n")
+	revStatus := "✅ PASS"
+	if card.Review.Verdict == "fail" {
+		revStatus = "❌ FAIL"
+	} else if card.Review.Verdict != "pass" {
+		revStatus = "⚠️ UNKNOWN"
+	}
+	tmhNote := ""
+	if card.Review.TMHContextUsed {
+		tmhNote = " · 已注入 TMH 业务图谱"
+	}
+	fmt.Fprintf(&b, "| **1. 深度代码审查** | %s | 第 %d 轮 · %d 批 · 阻断 %d / 建议 %d · Reviewer `%s`%s |\n",
+		revStatus, card.Review.Round, card.Review.TotalParts, card.Review.BlockingCount, card.Review.AdvisoryCount, escapeMarkdownCell(card.Review.Reviewer), tmhNote)
+
+	signStatus := "⏳ 待同行签收"
+	if card.Signoff.HasQualifyingPeerSignoff {
+		signStatus = "✅ 同行已签收"
+	}
+	actorsText := "—"
+	if len(card.Signoff.Actors) > 0 {
+		escapedActors := make([]string, 0, len(card.Signoff.Actors))
+		for _, a := range card.Signoff.Actors {
+			escapedActors = append(escapedActors, escapeMarkdownCell(a))
+		}
+		actorsText = strings.Join(escapedActors, ", ")
+	}
+	fmt.Fprintf(&b, "| **2. 人工复审签收** | %s | 复核人 `%s` · 耗时 %d 分钟 · 有效 %d / 误报 %d / 未评估 %d |\n",
+		signStatus, actorsText, card.Signoff.TotalMinutes, card.Signoff.ValidFindings, card.Signoff.FalsePositives, card.Signoff.Unassessed)
+
+	atStatus := "— 未关联"
+	atSummary := "尚未关联本次审查的回归测试记录"
+	if card.AutoTest.RunID != "" && card.AutoTest.BindingKind == "review_linked" {
+		if card.AutoTest.Status == "passed" || card.AutoTest.Status == "healed" {
+			atStatus = "✅ " + strings.ToUpper(escapeMarkdownCell(card.AutoTest.Status))
+		} else {
+			atStatus = "❌ " + strings.ToUpper(escapeMarkdownCell(card.AutoTest.Status))
+		}
+		engineLabel := "HTTP 轻量引擎"
+		if card.AutoTest.Engine == "headless-chrome-cdp" {
+			engineLabel = "Headless Chrome 真机"
+		}
+		atSummary = fmt.Sprintf("关联审查运行 · %s · `%s` · %dms · %d Token · %d 张截图",
+			engineLabel, escapeMarkdownCell(card.AutoTest.CaseTitle), card.AutoTest.DurationMs, card.AutoTest.TokensUsed, len(card.AutoTest.Screenshots))
+	}
+	fmt.Fprintf(&b, "| **3. 回归验证** | %s | %s |\n", atStatus, atSummary)
+
+	if len(card.AutoTest.Screenshots) > 0 {
+		b.WriteString("\n**回归截图证据**：")
+		for i, u := range card.AutoTest.Screenshots {
+			if i >= 4 {
+				break
+			}
+			fmt.Fprintf(&b, " [步骤 %d](%s)", i+1, u)
+		}
+		b.WriteString("\n")
+	}
+	if baseURL != "" {
+		fmt.Fprintf(&b, "\n> 🔗 [在 Webuddy 中打开完整审查与红绿 Diff](%s/#/codereview)\n", strings.TrimRight(baseURL, "/"))
+	}
+	return b.String()
+}
+
+func shortHash(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) > 12 {
+		return s[:12]
+	}
+	if s == "" {
+		return "—"
+	}
+	return s
+}
+
+func configuredPublicBaseURL(r *http.Request) string {
+	for _, envKey := range []string{"APP_DOMAIN", "AGENTFLOW_PUBLIC_BASE_URL"} {
+		if raw := strings.TrimSpace(os.Getenv(envKey)); raw != "" {
+			if strings.HasPrefix(raw, "https://") || strings.HasPrefix(raw, "http://") {
+				return strings.TrimRight(raw, "/")
+			}
+			return "https://" + strings.TrimRight(raw, "/")
+		}
+	}
+	host := strings.TrimSpace(r.Host)
+	if host == "" {
+		return ""
+	}
+	scheme := "http"
+	if r.TLS != nil {
+		scheme = "https"
+	}
+	return scheme + "://" + host
+}
+
+func (h *codeReviewHandlers) projectOwnsGitHubRepo(projectID, owner, repoName string) bool {
+	if h.repo == nil || strings.TrimSpace(projectID) == "" {
+		return false
+	}
+	for _, r := range h.repo.Repositories() {
+		if r.ProjectID != projectID {
+			continue
+		}
+		rc := domain.RepositoryContext{
+			RepositoryID:      r.ID,
+			Provider:          r.Provider,
+			Name:              r.Name,
+			GongfengProjectID: r.GongfengProjectID,
+			WebURL:            r.WebURL,
+			CloneURL:          r.CloneURL,
+		}
+		if o, rn, ok := parseGitHubOwnerRepo(rc); ok && strings.EqualFold(o, owner) && strings.EqualFold(rn, repoName) {
+			return true
+		}
+	}
+	return false
+}
+
+// GET /api/codereview/reviews/:id/evidence-card
+func (h *codeReviewHandlers) evidenceCard(c *gin.Context) {
+	id := strings.TrimSpace(c.Param("id"))
+	det, err := h.svc.GetReview(id)
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
+		return
+	}
+	if authRequired() {
+		if det.Review.ProjectID == "" || !h.requireProjectReader(c, det.Review.ProjectID) {
+			return
+		}
+	}
+	card := h.buildEvidenceCard(c.Request.Context(), det, configuredPublicBaseURL(c.Request))
+	c.JSON(http.StatusOK, card)
+}
+
+// POST /api/codereview/reviews/:id/publish-pr-comment
+func (h *codeReviewHandlers) publishPRComment(c *gin.Context) {
+	id := strings.TrimSpace(c.Param("id"))
+	det, err := h.svc.GetReview(id)
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
+		return
+	}
+	if authRequired() {
+		if det.Review.ProjectID == "" || !h.requireProjectWriter(c, det.Review.ProjectID) {
+			return
+		}
+	}
+	var req struct {
+		PRURL string `json:"prUrl"`
+	}
+	if c.Request.ContentLength > 0 {
+		if err := c.ShouldBindJSON(&req); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "请求体 JSON 格式错误: " + err.Error()})
+			return
+		}
+	}
+	card := h.buildEvidenceCard(c.Request.Context(), det, configuredPublicBaseURL(c.Request))
+	prURL := strings.TrimSpace(req.PRURL)
+	if prURL == "" {
+		prURL = card.PRURL
+	}
+	m := githubPRURLRE.FindStringSubmatch(prURL)
+	if len(m) != 4 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请提供有效的 GitHub PR 地址（如 https://github.com/owner/repo/pull/123）"})
+		return
+	}
+	owner, repoName, prNum := m[1], m[2], m[3]
+	if strings.Contains(owner, "..") || strings.Contains(repoName, "..") {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "非法的 GitHub 仓库路径"})
+		return
+	}
+	if !h.projectOwnsGitHubRepo(det.Review.ProjectID, owner, repoName) {
+		c.JSON(http.StatusForbidden, gin.H{"error": fmt.Sprintf("目标仓库 %s/%s 未绑定到当前项目，禁止向无关仓库回写审查证据", owner, repoName)})
+		return
+	}
+
+	// Strictly use the caller's own GitHub credential — never borrow project owner's token.
+	var callerUID int64
+	if u, ok := h.requestUser(c.Request, true); ok && u != nil && u.ID > 0 {
+		callerUID = u.ID
+	}
+	if callerUID == 0 {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "请先登录后再使用个人 GitHub 凭据回写 PR 评论"})
+		return
+	}
+	_, gitToken := h.deps.resolveGitCredForHost(c.Request.Context(), "github.com", callerUID)
+	if strings.TrimSpace(gitToken) == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "未找到当前登录用户的 GitHub Token，请先在「个人配置 -> Git 配置」绑定个人 GitHub Token"})
+		return
+	}
+
+	marker := fmt.Sprintf("<!-- webuddy-evidence:%s -->", escapeMarkdownCell(card.ReviewID))
+	commentURL, err := upsertGitHubPRComment(c.Request.Context(), owner, repoName, prNum, gitToken, marker, card.Markdown)
+	if err != nil {
+		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"ok":         true,
+		"commentUrl": commentURL,
+		"prUrl":      prURL,
+		"card":       card,
+	})
+}
+
+func upsertGitHubPRComment(ctx context.Context, owner, repoName, prNum, token, marker, body string) (string, error) {
+	client := &http.Client{
+		Timeout: 15 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+
+	// 1. Check existing comments for idempotent update (avoid spamming duplicate cards)
+	var existingID int64
+	listURL := fmt.Sprintf("https://api.github.com/repos/%s/%s/issues/%s/comments?per_page=50", owner, repoName, prNum)
+	if lreq, err := http.NewRequestWithContext(ctx, http.MethodGet, listURL, nil); err == nil {
+		lreq.Header.Set("Authorization", "Bearer "+token)
+		lreq.Header.Set("Accept", "application/vnd.github+json")
+		lreq.Header.Set("User-Agent", "Webuddy-2.0-EvidenceCard")
+		if lresp, lerr := client.Do(lreq); lerr == nil {
+			defer lresp.Body.Close()
+			if lresp.StatusCode == http.StatusOK {
+				var comments []struct {
+					ID   int64  `json:"id"`
+					Body string `json:"body"`
+				}
+				if json.NewDecoder(io.LimitReader(lresp.Body, 2<<20)).Decode(&comments) == nil {
+					for i := len(comments) - 1; i >= 0; i-- {
+						if strings.Contains(comments[i].Body, marker) {
+							existingID = comments[i].ID
+							break
+						}
+					}
+				}
+			}
+		}
+	}
+
+	method := http.MethodPost
+	apiURL := fmt.Sprintf("https://api.github.com/repos/%s/%s/issues/%s/comments", owner, repoName, prNum)
+	if existingID > 0 {
+		method = http.MethodPatch
+		apiURL = fmt.Sprintf("https://api.github.com/repos/%s/%s/issues/comments/%d", owner, repoName, existingID)
+	}
+
+	payload, _ := json.Marshal(map[string]string{"body": body})
+	req, err := http.NewRequestWithContext(ctx, method, apiURL, bytes.NewReader(payload))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", "Webuddy-2.0-EvidenceCard")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("调用 GitHub API 失败: %w", err)
+	}
+	defer resp.Body.Close()
+	raw, rerr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if rerr != nil {
+		return "", fmt.Errorf("读取 GitHub API 响应失败: %w", rerr)
+	}
+	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("GitHub 回写评论失败 (HTTP %d): %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	var out struct {
+		ID      int64  `json:"id"`
+		HTMLURL string `json:"html_url"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil || out.ID == 0 || strings.TrimSpace(out.HTMLURL) == "" {
+		return "", fmt.Errorf("GitHub 返回了无效的评论响应: %s", strings.TrimSpace(string(raw)))
+	}
+	return out.HTMLURL, nil
+}

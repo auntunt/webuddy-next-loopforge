@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"agentflow/internal/domain"
 	"agentflow/internal/engine"
@@ -182,5 +183,97 @@ func TestWebuddyMCPv2MultiAgentContextPreflightAndIsolation(t *testing.T) {
 	})
 	if isErr, _ := badCommit["result"].(map[string]any)["isError"].(bool); !isErr {
 		t.Fatalf("expected commit mode with client diff to be rejected, got: %+v", badCommit)
+	}
+
+	// 8. P0 Token Project & Tool Scope enforcement + Audit log verification
+	tokCreateReq := httptest.NewRequest(http.MethodPost, "/api/auth/tokens", strings.NewReader(`{"name":"ReadOnly Cursor","expiresInDays":30,"projectIds":["proj-v2-a"],"scopes":["kb:read","context:read"]}`))
+	tokCreateReq.Header.Set("Content-Type", "application/json")
+	tokCreateReq.AddCookie(ckA)
+	tokCreateRec := httptest.NewRecorder()
+	srv.ServeHTTP(tokCreateRec, tokCreateReq)
+	if tokCreateRec.Code != http.StatusCreated {
+		t.Fatalf("create scoped token failed: %d %s", tokCreateRec.Code, tokCreateRec.Body.String())
+	}
+	var tokOut struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(tokCreateRec.Body.Bytes(), &tokOut)
+
+	callWithBearer := func(method string, params any) map[string]any {
+		body, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 9, "method": method, "params": params})
+		req := httptest.NewRequest(http.MethodPost, "/mcp/v2", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+tokOut.Token)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		var out map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return out
+	}
+	// Allowed: context_get on proj-v2-a
+	okRead := callWithBearer("tools/call", map[string]any{
+		"name":      "context_get",
+		"arguments": map[string]any{"projectId": "proj-v2-a", "key": "TAPD-1042"},
+	})
+	if isErr, _ := okRead["result"].(map[string]any)["isError"].(bool); isErr {
+		t.Fatalf("expected scoped readonly token to allow context_get, got: %+v", okRead)
+	}
+	// Denied: context_save requires context:write
+	deniedWrite := callWithBearer("tools/call", map[string]any{
+		"name":      "context_save",
+		"arguments": map[string]any{"projectId": "proj-v2-a", "key": "X", "content": "should fail"},
+	})
+	if isErr, _ := deniedWrite["result"].(map[string]any)["isError"].(bool); !isErr {
+		t.Fatalf("expected scoped readonly token to reject context_save, got: %+v", deniedWrite)
+	}
+	// Denied: scoped MCP v2 token must NOT bypass restrictions via REST /api/* or legacy /mcp
+	restBypass := httptest.NewRequest(http.MethodGet, "/api/capabilities", nil)
+	restBypass.Header.Set("Authorization", "Bearer "+tokOut.Token)
+	restBypassRec := httptest.NewRecorder()
+	srv.ServeHTTP(restBypassRec, restBypass)
+	if restBypassRec.Code != http.StatusForbidden {
+		t.Fatalf("expected scoped MCP v2 token to get 403 on REST /api/capabilities, got %d: %s", restBypassRec.Code, restBypassRec.Body.String())
+	}
+
+	// 9. P2 3-in-1 Delivery Evidence Card API + PR repo ownership check
+	revRec := domain.CodeReviewRecord{
+		ID:         "rev-ev-1",
+		ProjectID:  "proj-v2-a",
+		Title:      "订单冲红审查",
+		Round:      2,
+		BaseCommit: "abc123456789",
+		HeadCommit: "def987654321",
+		DiffSHA256: "112233445566",
+		Writer:     "alice",
+		Reviewer:   "codex",
+		Verdict:    "pass",
+		Complete:   true,
+		TotalParts: 1,
+		Source:     "ai",
+		CreatedBy:  "alice",
+		CreatedAt:  time.Now().UTC(),
+	}
+	if err := store.PutCodeReview(revRec); err != nil {
+		t.Fatal(err)
+	}
+	evReq := httptest.NewRequest(http.MethodGet, "/api/codereview/reviews/rev-ev-1/evidence-card", nil)
+	evReq.AddCookie(ckA)
+	evRec := httptest.NewRecorder()
+	srv.ServeHTTP(evRec, evReq)
+	if evRec.Code != http.StatusOK || !strings.Contains(evRec.Body.String(), "三合一交付证据卡") {
+		t.Fatalf("expected 200 evidence card with markdown, got %d: %s", evRec.Code, evRec.Body.String())
+	}
+	// Missing RepoPath -> must match deliveryGateDecision and report gatePassed=false!
+	if strings.Contains(evRec.Body.String(), `"gatePassed":true`) {
+		t.Fatalf("expected evidence card without RepoPath to have gatePassed=false matching deliver-pr, got: %s", evRec.Body.String())
+	}
+	// Publishing PR comment to an unrelated GitHub repo must return 403!
+	badPR := httptest.NewRequest(http.MethodPost, "/api/codereview/reviews/rev-ev-1/publish-pr-comment", strings.NewReader(`{"prUrl":"https://github.com/evil/other-repo/pull/99"}`))
+	badPR.Header.Set("Content-Type", "application/json")
+	badPR.AddCookie(ckA)
+	badPRRec := httptest.NewRecorder()
+	srv.ServeHTTP(badPRRec, badPR)
+	if badPRRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for unrelated GitHub repo in publish-pr-comment, got %d: %s", badPRRec.Code, badPRRec.Body.String())
 	}
 }

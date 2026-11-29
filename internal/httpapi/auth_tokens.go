@@ -20,6 +20,7 @@ import (
 )
 
 type requestUserContextKey struct{}
+type requestTokenIDContextKey struct{}
 
 func authRequired() bool {
 	value := strings.TrimSpace(os.Getenv("AGENTFLOW_AUTH_REQUIRED"))
@@ -48,7 +49,7 @@ func (h *tokenHandlers) userAccessAuth() gin.HandlerFunc {
 		// key, login-gated tools (runs_cancel, etc.) see an anonymous
 		// call and return 请先登录 even though the outer /mcp or generation
 		// request was authenticated via cookie.
-		user, ok := h.requestUser(c.Request, true)
+		user, tokenID, ok := h.requestUserWithToken(c.Request, true)
 		if authRequired() && protectedAccessPath(c.Request.URL.Path) && !ok {
 			c.Header("WWW-Authenticate", `Bearer realm="AgentFlow"`)
 			c.JSON(http.StatusUnauthorized, map[string]string{"error": "authentication required"})
@@ -56,7 +57,26 @@ func (h *tokenHandlers) userAccessAuth() gin.HandlerFunc {
 			return
 		}
 		if ok {
-			c.Request = c.Request.WithContext(context.WithValue(c.Request.Context(), requestUserContextKey{}, user))
+			// Default-deny: a Bearer token with explicit MCP v2 scopes or projectIds
+			// is strictly restricted to /mcp/v2 and cannot bypass restrictions via /api/* or legacy /mcp.
+			if tokenID != "" {
+				if err := defaultMCPv2Store.policyLoadError(); err != nil {
+					c.JSON(http.StatusServiceUnavailable, map[string]string{"error": "Token 策略存储不可用，已按默认拒绝原则拦截"})
+					c.Abort()
+					return
+				}
+				pol := defaultMCPv2Store.getTokenPolicy(tokenID)
+				if (len(pol.Scopes) > 0 || len(pol.ProjectIDs) > 0) && c.Request.URL.Path != "/mcp/v2" {
+					c.JSON(http.StatusForbidden, map[string]string{"error": "受限 MCP v2 访问密钥仅允许调用 /mcp/v2 端点"})
+					c.Abort()
+					return
+				}
+			}
+			ctx := context.WithValue(c.Request.Context(), requestUserContextKey{}, user)
+			if tokenID != "" {
+				ctx = context.WithValue(ctx, requestTokenIDContextKey{}, tokenID)
+			}
+			c.Request = c.Request.WithContext(ctx)
 		}
 		c.Next()
 	}
@@ -67,7 +87,7 @@ func protectedAccessPath(path string) bool {
 	if path == insightIngestPath {
 		return false
 	}
-	if path == "/mcp" {
+	if path == "/mcp" || path == "/mcp/v2" {
 		return true
 	}
 	if !strings.HasPrefix(path, "/api/") {
@@ -94,8 +114,27 @@ func protectedAccessPath(path string) bool {
 // browser session or a user API token. Gateway identity headers are resolved
 // by authCurrent, which exchanges them for the signed HttpOnly browser cookie.
 func (d deps) requestUser(r *http.Request, allowBearer bool) (*auth.User, bool) {
+	u, _, ok := d.requestUserWithToken(r, allowBearer)
+	return u, ok
+}
+
+func (d deps) requestTokenID(r *http.Request) string {
+	if tid, ok := r.Context().Value(requestTokenIDContextKey{}).(string); ok && tid != "" {
+		return tid
+	}
+	if raw, ok := bearerToken(r); ok && d.repo != nil {
+		sum := sha256.Sum256([]byte(raw))
+		if token, valid := d.repo.ActiveAPITokenByHash(hex.EncodeToString(sum[:]), time.Now().UTC()); valid {
+			return token.ID
+		}
+	}
+	return ""
+}
+
+func (d deps) requestUserWithToken(r *http.Request, allowBearer bool) (*auth.User, string, bool) {
 	if current, ok := r.Context().Value(requestUserContextKey{}).(*auth.User); ok && current != nil && !current.IsGuest {
-		return current, true
+		tid, _ := r.Context().Value(requestTokenIDContextKey{}).(string)
+		return current, tid, true
 	}
 	if allowBearer {
 		if raw, ok := bearerToken(r); ok {
@@ -103,22 +142,25 @@ func (d deps) requestUser(r *http.Request, allowBearer bool) (*auth.User, bool) 
 			token, valid := d.repo.ActiveAPITokenByHash(hex.EncodeToString(sum[:]), time.Now().UTC())
 			if valid {
 				if stored, exists := d.repo.User(token.UserID); exists {
-					return domainUserToAuth(stored), true
+					return domainUserToAuth(stored), token.ID, true
 				}
 			}
-			return nil, false
+			return nil, "", false
 		}
 	}
 	cookie, err := r.Cookie(authCookieName)
 	if err != nil || cookie.Value == "" {
-		return d.previewLocalAuthUser()
+		u, ok := d.previewLocalAuthUser()
+		return u, "", ok
 	}
 	user, err := d.getAuthClient().ParseSignedUser(cookie.Value)
 	if err != nil || user == nil || user.IsGuest || strings.TrimSpace(user.LoginName) == "" {
-		return d.previewLocalAuthUser()
+		u, ok := d.previewLocalAuthUser()
+		return u, "", ok
 	}
 	if authSessionExpired(user) {
-		return d.previewLocalAuthUser()
+		u, ok := d.previewLocalAuthUser()
+		return u, "", ok
 	}
 	if stored, exists := d.repo.UserByLoginName(user.LoginName); exists {
 		user.ID = stored.ID
@@ -127,7 +169,7 @@ func (d deps) requestUser(r *http.Request, allowBearer bool) (*auth.User, bool) 
 		user.DeptID = stored.DeptID
 		user.DeptName = stored.DeptName
 	}
-	return user, true
+	return user, "", true
 }
 
 func bearerToken(r *http.Request) (string, bool) {
@@ -218,11 +260,28 @@ func (h *tokenHandlers) authTokens(c *gin.Context) {
 
 	switch c.Request.Method {
 	case http.MethodGet:
-		c.JSON(http.StatusOK, h.repo.APITokens(user.ID))
+		rawTokens := h.repo.APITokens(user.ID)
+		type tokenWithPolicy struct {
+			domain.APIToken
+			ProjectIDs []string `json:"projectIds,omitempty"`
+			Scopes     []string `json:"scopes,omitempty"`
+		}
+		out := make([]tokenWithPolicy, 0, len(rawTokens))
+		for _, tok := range rawTokens {
+			pol := defaultMCPv2Store.getTokenPolicy(tok.ID)
+			out = append(out, tokenWithPolicy{
+				APIToken:   tok,
+				ProjectIDs: pol.ProjectIDs,
+				Scopes:     pol.Scopes,
+			})
+		}
+		c.JSON(http.StatusOK, out)
 	case http.MethodPost:
 		var input struct {
-			Name          string `json:"name"`
-			ExpiresInDays int    `json:"expiresInDays"`
+			Name          string   `json:"name"`
+			ExpiresInDays int      `json:"expiresInDays"`
+			ProjectIDs    []string `json:"projectIds,omitempty"`
+			Scopes        []string `json:"scopes,omitempty"`
 		}
 		if !decode(c, &input) {
 			return
@@ -261,11 +320,35 @@ func (h *tokenHandlers) authTokens(c *gin.Context) {
 			ExpiresAt: &expires,
 			CreatedAt: now,
 		}
+		if err := validateMCPv2TokenPolicyInput(input.Scopes); err != nil {
+			c.JSON(http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		if authRequired() && len(input.ProjectIDs) > 0 {
+			vis := h.visibleProjectIDSetForRequest(c.Request)
+			for _, pid := range input.ProjectIDs {
+				pid = strings.TrimSpace(pid)
+				if pid != "" && !vis[pid] {
+					c.JSON(http.StatusForbidden, map[string]string{"error": "不能为无权访问的项目签发密钥: " + pid})
+					return
+				}
+			}
+		}
 		if err := h.repo.PutAPIToken(token); err != nil {
 			c.JSON(http.StatusInternalServerError, map[string]string{"error": "保存 Token 失败"})
 			return
 		}
-		c.JSON(http.StatusCreated, map[string]any{"token": plain, "metadata": token})
+		pol, perr := defaultMCPv2Store.setTokenPolicy(token.ID, input.ProjectIDs, input.Scopes)
+		if perr != nil {
+			_ = h.repo.RevokeAPIToken(token.ID, user.ID, time.Now().UTC())
+			c.JSON(http.StatusInternalServerError, map[string]string{"error": "保存 Token 权限策略失败，已回滚密钥签发"})
+			return
+		}
+		c.JSON(http.StatusCreated, map[string]any{
+			"token":    plain,
+			"metadata": token,
+			"policy":   pol,
+		})
 	}
 }
 
@@ -285,6 +368,7 @@ func (h *tokenHandlers) authToken(c *gin.Context) {
 		c.JSON(http.StatusNotFound, map[string]string{"error": "Token 不存在或已撤销"})
 		return
 	}
+	defaultMCPv2Store.deleteTokenPolicy(id)
 	c.JSON(http.StatusOK, map[string]bool{"ok": true})
 }
 

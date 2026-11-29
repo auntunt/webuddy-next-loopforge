@@ -54,6 +54,7 @@ type sharedContextEntry struct {
 type mcpAuditEntry struct {
 	Timestamp   time.Time `json:"ts"`
 	Actor       string    `json:"actor"`
+	TokenID     string    `json:"tokenId,omitempty"`
 	ClientInfo  string    `json:"clientInfo,omitempty"`
 	Tool        string    `json:"tool"`
 	ProjectID   string    `json:"projectId,omitempty"`
@@ -62,15 +63,25 @@ type mcpAuditEntry struct {
 	LatencyMs   int64     `json:"latencyMs"`
 }
 
-type sharedContextStore struct {
-	mu      sync.RWMutex
-	path    string
-	loaded  bool
-	entries map[string]sharedContextEntry // key: projectID + "|" + key
-	audits  []mcpAuditEntry
+type tokenScopePolicy struct {
+	ProjectIDs []string `json:"projectIds,omitempty"`
+	Scopes     []string `json:"scopes,omitempty"`
 }
 
-var defaultMCPv2Store = &sharedContextStore{entries: map[string]sharedContextEntry{}}
+type sharedContextStore struct {
+	mu            sync.RWMutex
+	path          string
+	loaded        bool
+	loadErr       error
+	entries       map[string]sharedContextEntry // key: projectID + "|" + key
+	audits        []mcpAuditEntry
+	tokenPolicies map[string]tokenScopePolicy // key: tokenID
+}
+
+var defaultMCPv2Store = &sharedContextStore{
+	entries:       map[string]sharedContextEntry{},
+	tokenPolicies: map[string]tokenScopePolicy{},
+}
 
 func (s *sharedContextStore) resolvePath() string {
 	if p := strings.TrimSpace(os.Getenv("AGENTFLOW_MCP_V2_STORE")); p != "" {
@@ -94,36 +105,205 @@ func (s *sharedContextStore) ensureLoadedLocked() {
 	s.path = p
 	s.entries = map[string]sharedContextEntry{}
 	s.audits = nil
+	s.tokenPolicies = map[string]tokenScopePolicy{}
+	s.loadErr = nil
 	if raw, err := os.ReadFile(p); err == nil && len(raw) > 0 {
 		var disk struct {
-			Entries map[string]sharedContextEntry `json:"entries"`
-			Audits  []mcpAuditEntry               `json:"audits"`
+			Entries       map[string]sharedContextEntry `json:"entries"`
+			Audits        []mcpAuditEntry               `json:"audits"`
+			TokenPolicies map[string]tokenScopePolicy   `json:"tokenPolicies"`
 		}
-		if json.Unmarshal(raw, &disk) == nil {
+		if uerr := json.Unmarshal(raw, &disk); uerr != nil {
+			s.loadErr = fmt.Errorf("mcp v2 store corrupt: %w", uerr)
+		} else {
 			if disk.Entries != nil {
 				s.entries = disk.Entries
 			}
 			s.audits = disk.Audits
+			if disk.TokenPolicies != nil {
+				s.tokenPolicies = disk.TokenPolicies
+			}
 		}
+	} else if err != nil && !os.IsNotExist(err) {
+		s.loadErr = err
 	}
 	s.loaded = true
 }
 
-func (s *sharedContextStore) saveLocked() {
+func (s *sharedContextStore) policyLoadError() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ensureLoadedLocked()
+	return s.loadErr
+}
+
+func (s *sharedContextStore) saveLocked() error {
 	p := s.resolvePath()
-	_ = os.MkdirAll(filepath.Dir(p), 0o755)
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return err
+	}
 	if len(s.audits) > 500 {
 		s.audits = s.audits[len(s.audits)-500:]
 	}
 	raw, err := json.MarshalIndent(map[string]any{
-		"entries": s.entries,
-		"audits":  s.audits,
+		"entries":       s.entries,
+		"audits":        s.audits,
+		"tokenPolicies": s.tokenPolicies,
 	}, "", "  ")
 	if err != nil {
+		return err
+	}
+	tmp := fmt.Sprintf("%s.%d.tmp", p, time.Now().UnixNano())
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, p)
+}
+
+var allowedMCPv2Scopes = map[string]bool{
+	"kb:read":       true,
+	"context:read":  true,
+	"context:write": true,
+	"review:read":   true,
+	"review:run":    true,
+	"verify:read":   true,
+	"verify:run":    true,
+}
+
+func validateMCPv2TokenPolicyInput(scopes []string) error {
+	for _, raw := range scopes {
+		sc := strings.TrimSpace(raw)
+		if sc == "" {
+			continue
+		}
+		if !allowedMCPv2Scopes[sc] {
+			return fmt.Errorf("不支持的 MCP v2 权限标识: %q", sc)
+		}
+	}
+	return nil
+}
+
+func normalizeStringSlice(in []string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, raw := range in {
+		v := strings.TrimSpace(raw)
+		if v == "" || seen[v] {
+			continue
+		}
+		seen[v] = true
+		out = append(out, v)
+	}
+	return out
+}
+
+func (s *sharedContextStore) setTokenPolicy(tokenID string, projectIDs, scopes []string) (tokenScopePolicy, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ensureLoadedLocked()
+	if s.loadErr != nil {
+		return tokenScopePolicy{}, s.loadErr
+	}
+	pol := tokenScopePolicy{
+		ProjectIDs: normalizeStringSlice(projectIDs),
+		Scopes:     normalizeStringSlice(scopes),
+	}
+	if len(pol.ProjectIDs) == 0 && len(pol.Scopes) == 0 {
+		delete(s.tokenPolicies, tokenID)
+	} else {
+		s.tokenPolicies[tokenID] = pol
+	}
+	if err := s.saveLocked(); err != nil {
+		return tokenScopePolicy{}, err
+	}
+	return pol, nil
+}
+
+func (s *sharedContextStore) getTokenPolicy(tokenID string) tokenScopePolicy {
+	if strings.TrimSpace(tokenID) == "" {
+		return tokenScopePolicy{}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ensureLoadedLocked()
+	return s.tokenPolicies[tokenID]
+}
+
+func (s *sharedContextStore) deleteTokenPolicy(tokenID string) {
+	if strings.TrimSpace(tokenID) == "" {
 		return
 	}
-	_ = os.WriteFile(p+".tmp", raw, 0o644)
-	_ = os.Rename(p+".tmp", p)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ensureLoadedLocked()
+	delete(s.tokenPolicies, tokenID)
+	s.saveLocked()
+}
+
+func (s *sharedContextStore) listAuditsFiltered(limit int, allow func(mcpAuditEntry) bool) []mcpAuditEntry {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ensureLoadedLocked()
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	out := make([]mcpAuditEntry, 0, limit)
+	for i := len(s.audits) - 1; i >= 0 && len(out) < limit; i-- {
+		if allow == nil || allow(s.audits[i]) {
+			out = append(out, s.audits[i])
+		}
+	}
+	return out
+}
+
+func requiredScopeForMCPv2Tool(tool string) (primary string, aliases []string) {
+	switch tool {
+	case "kb_search", "kb_impact", "kb_chain":
+		return "kb:read", nil
+	case "context_get":
+		return "context:read", []string{"context:write", "kb:read"}
+	case "context_save":
+		return "context:write", nil
+	case "review_get":
+		return "review:read", []string{"review:run"}
+	case "review_run":
+		return "review:run", nil
+	case "verify_get":
+		return "verify:read", []string{"verify:run"}
+	case "verify_run":
+		return "verify:run", nil
+	default:
+		return "mcp:unknown", nil
+	}
+}
+
+func (p tokenScopePolicy) allowsTool(tool string) (bool, string) {
+	if len(p.Scopes) == 0 {
+		return true, ""
+	}
+	primary, aliases := requiredScopeForMCPv2Tool(tool)
+	allowed := map[string]bool{primary: true}
+	for _, a := range aliases {
+		allowed[a] = true
+	}
+	for _, sc := range p.Scopes {
+		if sc == "*" || sc == "all" || allowed[sc] {
+			return true, ""
+		}
+	}
+	return false, fmt.Sprintf("Token 权限不足：当前密钥缺少 %s 权限，禁止调用 %s", primary, tool)
+}
+
+func (p tokenScopePolicy) allowsProject(projectID string) (bool, string) {
+	if len(p.ProjectIDs) == 0 || strings.TrimSpace(projectID) == "" {
+		return true, ""
+	}
+	for _, pid := range p.ProjectIDs {
+		if pid == "*" || pid == projectID {
+			return true, ""
+		}
+	}
+	return false, fmt.Sprintf("Token 权限不足：当前密钥未授权访问项目 (projectId=%s)", projectID)
 }
 
 func (s *sharedContextStore) recordAudit(e mcpAuditEntry) {
@@ -203,6 +383,30 @@ type webuddyMCPv2Handlers struct {
 	autoTest   *webuddyAutoTestHandlers
 }
 
+// GET /api/mcp/v2/audits?limit=50
+func (h *webuddyMCPv2Handlers) listAudits(c *gin.Context) {
+	if authRequired() {
+		if _, ok := h.requestUser(c.Request, true); !ok {
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "请先登录"})
+			return
+		}
+	}
+	limit, _ := strconv.Atoi(c.Query("limit"))
+	var allow func(mcpAuditEntry) bool
+	if authRequired() && !h.isPlatformAdmin(c.Request) {
+		visible := h.visibleProjectIDSetForRequest(c.Request)
+		user, _ := h.requestUser(c.Request, true)
+		allow = func(a mcpAuditEntry) bool {
+			if a.ProjectID != "" && visible[a.ProjectID] {
+				return true
+			}
+			return a.ProjectID == "" && user != nil && a.Actor == user.LoginName
+		}
+	}
+	audits := defaultMCPv2Store.listAuditsFiltered(limit, allow)
+	c.JSON(http.StatusOK, gin.H{"audits": audits})
+}
+
 func (h *webuddyMCPv2Handlers) handle(c *gin.Context) {
 	if c.Request.Method != http.MethodPost {
 		c.Header("Allow", "POST")
@@ -260,22 +464,34 @@ func (h *webuddyMCPv2Handlers) handle(c *gin.Context) {
 		if u, ok := h.requestUser(c.Request, true); ok && u != nil && u.LoginName != "" {
 			actor = u.LoginName
 		}
+		tokenID := h.requestTokenID(c.Request)
+		pol := defaultMCPv2Store.getTokenPolicy(tokenID)
 		clientInfo := strings.TrimSpace(c.GetHeader("X-MCP-Client"))
 		if clientInfo == "" {
 			clientInfo = strings.TrimSpace(c.GetHeader("User-Agent"))
 		}
 
-		resPayload, pid, ref, err := h.dispatchTool(c.Request.Context(), c.Request, actor, clientInfo, params.Name, params.Arguments)
+		var (
+			resPayload any
+			pid, ref   string
+			err        error
+		)
+		if ok, reason := pol.allowsTool(params.Name); !ok {
+			err = fmt.Errorf("%s", reason)
+		} else {
+			resPayload, pid, ref, err = h.dispatchTool(c.Request.Context(), c.Request, actor, clientInfo, params.Name, params.Arguments)
+		}
 		status := "ok"
 		if err != nil {
 			status = "error"
-			if strings.Contains(err.Error(), "无权") || strings.Contains(err.Error(), "禁止") {
+			if strings.Contains(err.Error(), "无权") || strings.Contains(err.Error(), "禁止") || strings.Contains(err.Error(), "权限不足") {
 				status = "denied"
 			}
 		}
 		defaultMCPv2Store.recordAudit(mcpAuditEntry{
 			Timestamp:   time.Now().UTC(),
 			Actor:       actor,
+			TokenID:     tokenID,
 			ClientInfo:  clipRunText(clientInfo, 80),
 			Tool:        params.Name,
 			ProjectID:   pid,
@@ -336,10 +552,19 @@ func (h *webuddyMCPv2Handlers) resolveAuthorizedTarget(r *http.Request, args map
 			return resolvedMCPTarget{}, fmt.Errorf("无权访问目标项目 (projectId=%s)", pid)
 		}
 	}
+	tokPol := defaultMCPv2Store.getTokenPolicy(h.requestTokenID(r))
+	if pid != "" {
+		if ok, reason := tokPol.allowsProject(pid); !ok {
+			return resolvedMCPTarget{}, fmt.Errorf("%s", reason)
+		}
+	}
 
 	var matchedRepos []resolvedMCPTarget
 	for _, repo := range h.repo.Repositories() {
 		if visibleProjects != nil && !visibleProjects[repo.ProjectID] {
+			continue
+		}
+		if ok, _ := tokPol.allowsProject(repo.ProjectID); !ok {
 			continue
 		}
 		if pid != "" && repo.ProjectID != pid {
@@ -376,6 +601,7 @@ func (h *webuddyMCPv2Handlers) resolveAuthorizedTarget(r *http.Request, args map
 		}
 		return resolvedMCPTarget{ProjectID: pid, RepoPath: rp}, nil
 	}
+
 	if len(matchedRepos) == 1 {
 		return matchedRepos[0], nil
 	}
@@ -385,8 +611,14 @@ func (h *webuddyMCPv2Handlers) resolveAuthorizedTarget(r *http.Request, args map
 	if len(matchedRepos) == 0 {
 		if !requireRepo {
 			vis := h.visibleProjectsForRequest(r, h.repo.Projects())
-			if len(vis) == 1 {
-				return resolvedMCPTarget{ProjectID: vis[0].ID}, nil
+			var allowed []string
+			for _, p := range vis {
+				if ok, _ := tokPol.allowsProject(p.ID); ok {
+					allowed = append(allowed, p.ID)
+				}
+			}
+			if len(allowed) == 1 {
+				return resolvedMCPTarget{ProjectID: allowed[0]}, nil
 			}
 		}
 		return resolvedMCPTarget{}, fmt.Errorf("请提供 projectId 或 repoRemote（git remote URL）以定位目标项目")
@@ -603,6 +835,9 @@ func (h *webuddyMCPv2Handlers) dispatchTool(
 				return nil, detail.Review.ProjectID, rid, fmt.Errorf("无权查看目标项目的代码审查记录")
 			}
 		}
+		if ok, reason := defaultMCPv2Store.getTokenPolicy(h.requestTokenID(httpReq)).allowsProject(detail.Review.ProjectID); !ok {
+			return nil, detail.Review.ProjectID, rid, fmt.Errorf("%s", reason)
+		}
 		stale, staleReason := h.codeReview.svc.VerifyFreshness(ctx, detail.Review)
 		return map[string]any{
 			"ok":          true,
@@ -640,9 +875,33 @@ func (h *webuddyMCPv2Handlers) dispatchTool(
 		if !found {
 			return nil, tgt.ProjectID, sel, fmt.Errorf("未找到匹配 %q 的自动化回归用例", sel)
 		}
+		reviewID := strArg("reviewId")
+		commitSHA := ""
+		if reviewID != "" {
+			if h.codeReview == nil || h.codeReview.svc == nil {
+				return nil, tgt.ProjectID, reviewID, fmt.Errorf("代码审查服务未就绪，无法绑定 reviewId")
+			}
+			det, derr := h.codeReview.svc.GetReview(reviewID)
+			if derr != nil {
+				return nil, tgt.ProjectID, reviewID, fmt.Errorf("未找到指定的审查记录 (reviewId=%s)", reviewID)
+			}
+			if det.Review.ProjectID != tgt.ProjectID {
+				return nil, tgt.ProjectID, reviewID, fmt.Errorf("无权绑定跨项目的审查记录 (reviewId=%s)", reviewID)
+			}
+			commitSHA = strings.TrimSpace(det.Review.HeadCommit)
+		}
 		run, _, err := h.autoTest.executeCase(ctx, chosen, "replay_zero_token", actor, false, true)
 		if err != nil {
 			return nil, tgt.ProjectID, chosen.ID, err
+		}
+		if reviewID != "" {
+			updated, ok, berr := defaultAutoTestStore.bindRunEvidence(run.ID, reviewID, commitSHA)
+			if berr != nil {
+				return nil, tgt.ProjectID, run.ID, fmt.Errorf("保存真机回归与审查绑定证据失败: %w", berr)
+			}
+			if ok {
+				run = updated
+			}
 		}
 		return map[string]any{
 			"ok":         true,
@@ -653,6 +912,8 @@ func (h *webuddyMCPv2Handlers) dispatchTool(
 			"engine":     run.EngineUsed,
 			"durationMs": run.DurationMs,
 			"tokensUsed": run.TokensUsed,
+			"reviewId":   run.ReviewID,
+			"commitSha":  run.CommitSHA,
 			"steps":      run.StepResults,
 		}, tgt.ProjectID, run.ID, nil
 
@@ -670,6 +931,9 @@ func (h *webuddyMCPv2Handlers) dispatchTool(
 			if !vis[run.ProjectID] {
 				return nil, run.ProjectID, runID, fmt.Errorf("无权访问目标项目的测试运行记录")
 			}
+		}
+		if ok, reason := defaultMCPv2Store.getTokenPolicy(h.requestTokenID(httpReq)).allowsProject(run.ProjectID); !ok {
+			return nil, run.ProjectID, runID, fmt.Errorf("%s", reason)
 		}
 		return map[string]any{"ok": true, "run": run}, run.ProjectID, runID, nil
 
@@ -787,6 +1051,8 @@ func webuddyMCPv2ToolSpecs() []map[string]any {
 					"projectId":  map[string]any{"type": "string"},
 					"repoRemote": map[string]any{"type": "string"},
 					"caseId":     map[string]any{"type": "string", "description": "可选用例 ID 或关键词，留空跑项目首个固化用例"},
+					"reviewId":   map[string]any{"type": "string", "description": "可选绑定本次回归结果到指定审查记录，生成三合一交付证据卡"},
+					"commitSha":  map[string]any{"type": "string", "description": "可选绑定本次回归对应的 Git Commit SHA"},
 				},
 			},
 		},

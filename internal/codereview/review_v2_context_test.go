@@ -40,3 +40,32 @@ func TestAnnotateDiffWithHeadLinesAndTMHContextFilter(t *testing.T) {
 		t.Fatalf("unexpected delta: %+v", delta)
 	}
 }
+
+func TestAnalyzeBaseHeadGuardDeltaAndCrossBatchSynthesis(t *testing.T) {
+	diff := strings.Join([]string{
+		"diff --git a/internal/httpapi/orders.go b/internal/httpapi/orders.go",
+		"--- a/internal/httpapi/orders.go",
+		"+++ b/internal/httpapi/orders.go",
+		"@@ -40,6 +40,3 @@ func deleteOrder(c *gin.Context) {",
+		"-  if !h.requireProjectWriter(c, pid) {",
+		"-    return",
+		"-  }",
+		"   db.Delete(orderID)",
+	}, "\n")
+	alerts := AnalyzeBaseHeadGuardDelta(diff)
+	if len(alerts) == 0 || !strings.Contains(alerts[0], "鉴权/租户校验") || !strings.Contains(alerts[0], "base:L40") {
+		t.Fatalf("expected Base vs Head guard-removal alert with base:L40, got: %+v", alerts)
+	}
+
+	// Privilege downgrade (requireProjectWriter -> requireProjectReader) must be flagged!
+	downgradeDiff := "diff --git a/api.go b/api.go\n@@ -10,2 +10,2 @@\n-  if !h.requireProjectWriter(c, pid) { return }\n+  if !h.requireProjectReader(c, pid) { return }\n"
+	dgAlerts := AnalyzeBaseHeadGuardDelta(downgradeDiff)
+	if len(dgAlerts) == 0 || !strings.Contains(dgAlerts[0], "权限降级告警") {
+		t.Fatalf("expected privilege downgrade alert, got: %+v", dgAlerts)
+	}
+
+	prompt := BuildCrossBatchSynthesisPrompt("大重构审查", "", []string{"internal/httpapi/orders.go", "internal/repo/orders.go"}, []string{"orders.go:40 缺少鉴权"}, nil, alerts)
+	if !strings.Contains(prompt, "跨文件事务") || !strings.Contains(prompt, "Base vs Head 基线守卫变更信号") {
+		t.Fatalf("expected cross-batch synthesis prompt to include baseline signals and cross-file instructions, got:\n%s", prompt)
+	}
+}

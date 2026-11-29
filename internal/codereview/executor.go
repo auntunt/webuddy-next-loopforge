@@ -585,6 +585,7 @@ func (s *Service) RunAutomatedReviewWithProgress(ctx context.Context, input RunA
 	answers := make([]BatchDiagnosis, 0, len(batches))
 	failedCall := false
 	failedReason := ""
+	baselineSignals := AnalyzeBaseHeadGuardDelta(diff)
 
 	for i, b := range batches {
 		if onProgress != nil {
@@ -595,6 +596,12 @@ func (s *Service) RunAutomatedReviewWithProgress(ctx context.Context, input RunA
 		if tmhCtx != "" {
 			extraCtx.WriteString("\n\n")
 			extraCtx.WriteString(tmhCtx)
+		}
+		if len(baselineSignals) > 0 {
+			extraCtx.WriteString("\n\n【Base vs Head 基线守卫变更信号（勿仅看新增行，请核查未改动下游路径）】\n")
+			for _, sig := range baselineSignals {
+				extraCtx.WriteString("- " + sig + "\n")
+			}
 		}
 		if len(prevBlocking) > 0 {
 			extraCtx.WriteString("\n\n【上一轮未解决阻断项（请重点核对本轮是否已修复）】\n")
@@ -753,6 +760,67 @@ func (s *Service) RunAutomatedReviewWithProgress(ctx context.Context, input RunA
 		}
 		if !already {
 			blocking = append(blocking, secMsg)
+		}
+	}
+
+	// Surface Base vs Head guard-removal signals into scope invariants so human reviewers see them clearly.
+	for _, sig := range baselineSignals {
+		scope.Invariants = append(scope.Invariants, sig)
+	}
+
+	// Cross-batch synthesis pass for multi-batch diffs (checks cross-file auth/tx/state consistency).
+	if len(batches) > 1 && complete {
+		changedFiles := ExtractChangedFilesFromDiff(diff)
+		synthPrompt := BuildCrossBatchSynthesisPrompt(input.Title, repoPath, changedFiles, blocking, advisory, baselineSignals)
+		synthDiag, serr := diagnoser.DiagnoseBatch(ctx, BatchRequest{
+			Index:    len(batches) + 1,
+			Total:    len(batches) + 1,
+			Header:   "cross-batch-synthesis",
+			DiffText: "",
+			Prompt:   synthPrompt,
+			RepoPath: repoPath,
+			Executor: reviewer,
+			Model:    strings.TrimSpace(input.Model),
+		})
+		if serr != nil {
+			uncovered = append(uncovered, fmt.Sprintf("跨批归并复核失败: %s", strings.TrimSpace(serr.Error())))
+			complete = false
+		} else if synthDiag.Verdict != "pass" && synthDiag.Verdict != "fail" {
+			uncovered = append(uncovered, "跨批归并复核返回未知结论 (unknown)")
+			complete = false
+		} else {
+			if synthDiag.Verdict == "fail" {
+				hasFail = true
+			}
+			seenB := map[string]bool{}
+			for _, bItem := range blocking {
+				seenB[normalizeFindingKey(bItem)] = true
+			}
+			for _, sb := range synthDiag.Blocking {
+				sb = strings.TrimSpace(sb)
+				if sb != "" && !seenB[normalizeFindingKey(sb)] {
+					seenB[normalizeFindingKey(sb)] = true
+					blocking = append(blocking, "[跨批归并] "+sb)
+					hasFail = true
+				}
+			}
+			seenA := map[string]bool{}
+			for _, aItem := range advisory {
+				seenA[normalizeFindingKey(aItem)] = true
+			}
+			for _, sa := range synthDiag.Advisory {
+				sa = strings.TrimSpace(sa)
+				if sa != "" && !seenA[normalizeFindingKey(sa)] {
+					seenA[normalizeFindingKey(sa)] = true
+					advisory = append(advisory, "[跨批归并] "+sa)
+				}
+			}
+			if ev := strings.TrimSpace(synthDiag.Evidence); ev != "" {
+				evParts = append(evParts, "[跨批归并复核]\n"+ev)
+			}
+			if gd := strings.TrimSpace(synthDiag.Guide); gd != "" {
+				guideParts = append(guideParts, "[跨批归并]\n"+gd)
+			}
 		}
 	}
 

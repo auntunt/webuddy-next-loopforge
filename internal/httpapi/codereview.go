@@ -461,22 +461,16 @@ func buildReviewPREvidenceBody(detail codereview.ReviewDetail, enforcePeerReview
 	return b.String()
 }
 
-func (h *codeReviewHandlers) evaluateDeliveryGate(c *gin.Context, detail codereview.ReviewDetail) bool {
-	if stale, reason := h.svc.VerifyFreshness(c.Request.Context(), detail.Review); stale {
-		c.JSON(http.StatusConflict, gin.H{
-			"error":   reason,
-			"stale":   true,
-			"blocked": true,
-		})
-		return false
+// deliveryGateDecision is the single source of truth shared by deliver-pr,
+// exportPatch, and DeliveryEvidenceCard so external PR receipts never diverge
+// from the actual delivery gate.
+func (h *codeReviewHandlers) deliveryGateDecision(ctx context.Context, detail codereview.ReviewDetail) (ok bool, stale bool, reason string) {
+	if isStale, staleReason := h.svc.VerifyFreshness(ctx, detail.Review); isStale {
+		return false, true, staleReason
 	}
 	r := detail.Review
 	if strings.TrimSpace(r.RepoPath) == "" || strings.TrimSpace(r.BaseCommit) == "" || strings.TrimSpace(r.BaseCommit) == "manual-diff" || strings.TrimSpace(r.HeadCommit) == "" {
-		c.JSON(http.StatusConflict, gin.H{
-			"error":   "纯文本 Diff（manual-diff）或未绑定完整仓库提交（缺少 baseCommit/headCommit）的审查记录仅作参考不可直接交付，请基于仓库提交发起审查。",
-			"blocked": true,
-		})
-		return false
+		return false, false, "纯文本 Diff（manual-diff）或未绑定完整仓库提交（缺少 baseCommit/headCommit）的审查记录仅作参考不可直接交付，请基于仓库提交发起审查。"
 	}
 
 	enforcePeerReview := authRequired()
@@ -491,8 +485,8 @@ func (h *codeReviewHandlers) evaluateDeliveryGate(c *gin.Context, detail coderev
 		}
 		for i := range r.Blocking {
 			fid := fmt.Sprintf("blocking:%d", i)
-			j, ok := judgments[fid]
-			if !ok {
+			j, exists := judgments[fid]
+			if !exists {
 				return false, "存在未逐项核实的阻断项，已拦截交付。所有阻断项必须全部确认为误报或修复后重新审查。"
 			}
 			if strings.EqualFold(j.Verdict, "valid") {
@@ -533,11 +527,7 @@ func (h *codeReviewHandlers) evaluateDeliveryGate(c *gin.Context, detail coderev
 	}
 
 	if hasConfirmedValidBlocking {
-		c.JSON(http.StatusConflict, gin.H{
-			"error":   "人工复核已确认存在有效阻断项，已拦截交付。请先修复阻断项并重新发起代码审查。",
-			"blocked": true,
-		})
-		return false
+		return false, false, "人工复核已确认存在有效阻断项，已拦截交付。请先修复阻断项并重新发起代码审查。"
 	}
 
 	if r.Verdict == "fail" || len(r.Blocking) > 0 {
@@ -546,33 +536,21 @@ func (h *codeReviewHandlers) evaluateDeliveryGate(c *gin.Context, detail coderev
 			if !hasAnySignoff {
 				msg = "当前代码审查存在阻断项且尚未完成人工复核签收，已拦截交付。请先修复阻断项，或由其他成员逐项核实后再发起交付。"
 			}
-			c.JSON(http.StatusConflict, gin.H{"error": msg, "blocked": true})
-			return false
+			return false, false, msg
 		}
 		if !allBlockingClearedByQualifying {
 			if blockingClearErr == "" {
 				blockingClearErr = "阻断项仍未解决或处于待核实状态，已拦截交付。"
 			}
-			c.JSON(http.StatusConflict, gin.H{"error": blockingClearErr, "blocked": true})
-			return false
+			return false, false, blockingClearErr
 		}
 	}
 
-	// Manual entries (imported_untrusted), incomplete/uncovered AI reviews, or unknown verdicts
-	// can NEVER auto-pass even if verdict was set to "pass"; they strictly require qualifying peer human signoff.
 	if strings.EqualFold(strings.TrimSpace(r.Source), "manual") && !hasQualifyingSignoff {
-		c.JSON(http.StatusConflict, gin.H{
-			"error":   "手动录入的审查记录不可自动放行，必须由团队内非作者成员完成人工复核签收后方可交付。",
-			"blocked": true,
-		})
-		return false
+		return false, false, "手动录入的审查记录不可自动放行，必须由团队内非作者成员完成人工复核签收后方可交付。"
 	}
 	if !strings.EqualFold(strings.TrimSpace(r.Source), "manual") && (!r.Complete || len(r.Uncovered) > 0 || r.Verdict == "unknown") && !hasQualifyingSignoff {
-		c.JSON(http.StatusConflict, gin.H{
-			"error":   "当前 AI 审查尚未完整覆盖全部变更或结论为待核实（unknown），已拦截交付。请重新运行完整审查或由同伴人工复核签收。",
-			"blocked": true,
-		})
-		return false
+		return false, false, "当前 AI 审查尚未完整覆盖全部变更或结论为待核实（unknown），已拦截交付。请重新运行完整审查或由同伴人工复核签收。"
 	}
 
 	if r.Verdict != "pass" && !hasQualifyingSignoff {
@@ -580,7 +558,22 @@ func (h *codeReviewHandlers) evaluateDeliveryGate(c *gin.Context, detail coderev
 		if !hasAnySignoff {
 			msg = "当前代码审查尚未通过或未完成人工复核签收，已拦截交付。请先完成独立 AI 审查，或在本页提交人工复核反馈后再发起交付。"
 		}
-		c.JSON(http.StatusConflict, gin.H{"error": msg, "blocked": true})
+		return false, false, msg
+	}
+	if hasQualifyingSignoff {
+		return true, false, "同行人工复核签收通过"
+	}
+	return true, false, "AI 完整覆盖审查通过"
+}
+
+func (h *codeReviewHandlers) evaluateDeliveryGate(c *gin.Context, detail codereview.ReviewDetail) bool {
+	ok, stale, reason := h.deliveryGateDecision(c.Request.Context(), detail)
+	if !ok {
+		payload := gin.H{"error": reason, "blocked": true}
+		if stale {
+			payload["stale"] = true
+		}
+		c.JSON(http.StatusConflict, payload)
 		return false
 	}
 	return true
