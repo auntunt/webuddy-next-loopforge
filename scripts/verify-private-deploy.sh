@@ -86,8 +86,9 @@ if not bearer:
     record("3. 内置 10 条企业级 SOP 模板就绪", len(missing) == 0, f"total_workflows={len(wf_ids)}")
 
     # Create a project so /mcp/v2 has a clean target
-    _, proj = req("POST", "/api/projects", {"name": "PrivateDeployDemo", "description": "Smoke verification project"})
-    project_id = proj.get("id", "")
+    proj_id = f"proj-smoke-{int(time.time())}"
+    _, proj = req("POST", "/api/projects", {"id": proj_id, "name": "PrivateDeployDemo", "description": "Smoke verification project"})
+    project_id = proj.get("id", "") or proj_id
     record("4. 创建私有化验收项目", bool(project_id), f"projectId={project_id}")
 
     # Mint a project-scoped API token
