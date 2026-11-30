@@ -276,6 +276,8 @@ func (s *sharedContextStore) listAuditsFiltered(limit int, allow func(mcpAuditEn
 
 func requiredScopeForMCPv2Tool(tool string) (primary string, aliases []string) {
 	switch tool {
+	case "project_list":
+		return "kb:read", []string{"context:read", "context:write", "review:read", "review:run", "verify:read", "verify:run"}
 	case "kb_search", "kb_impact", "kb_chain":
 		return "kb:read", nil
 	case "context_get":
@@ -452,12 +454,62 @@ func (h *webuddyMCPv2Handlers) handle(c *gin.Context) {
 			ID:      req.ID,
 			Result: map[string]any{
 				"protocolVersion": "2025-03-26",
-				"capabilities":    map[string]any{"tools": map[string]any{}},
-				"serverInfo":      map[string]any{"name": "webuddy-mcp-v2", "version": "2.2.0"},
+				"capabilities":    map[string]any{"tools": map[string]any{}, "resources": map[string]any{}},
+				"serverInfo":      map[string]any{"name": "webuddy-mcp-v2", "version": "2.3.0"},
 			},
 		})
 	case "ping":
 		c.JSON(http.StatusOK, agentToolRPCResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{}})
+	case "resources/list":
+		c.JSON(http.StatusOK, agentToolRPCResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result: map[string]any{
+				"resources": []map[string]any{
+					{
+						"uri":         "webuddy://projects",
+						"name":        "已授权项目与仓库列表",
+						"description": "当前账号/密钥有权访问的 Webuddy 项目 ID、项目名称与已登记代码仓库地址",
+						"mimeType":    "application/json",
+					},
+				},
+			},
+		})
+	case "resources/read":
+		var params struct {
+			URI string `json:"uri"`
+		}
+		if err := json.Unmarshal(req.Params, &params); err != nil || strings.TrimSpace(params.URI) == "" {
+			c.JSON(http.StatusOK, agentToolRPCResponse{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Error:   &agentToolRPCError{Code: -32602, Message: "invalid params: uri is required"},
+			})
+			return
+		}
+		if strings.TrimSpace(params.URI) != "webuddy://projects" {
+			c.JSON(http.StatusOK, agentToolRPCResponse{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Error:   &agentToolRPCError{Code: -32002, Message: "resource not found: " + params.URI},
+			})
+			return
+		}
+		projs := h.listAuthorizedProjects(c.Request, "")
+		raw, _ := json.Marshal(map[string]any{"ok": true, "count": len(projs), "projects": projs})
+		c.JSON(http.StatusOK, agentToolRPCResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result: map[string]any{
+				"contents": []map[string]any{
+					{
+						"uri":      "webuddy://projects",
+						"mimeType": "application/json",
+						"text":     string(raw),
+					},
+				},
+			},
+		})
 	case "tools/list":
 		c.JSON(http.StatusOK, agentToolRPCResponse{
 			JSONRPC: "2.0",
@@ -562,6 +614,99 @@ type resolvedMCPTarget struct {
 	CloneURL  string
 }
 
+type mcpRepoSummary struct {
+	RepoID        string `json:"repoId"`
+	Name          string `json:"name"`
+	CloneURL      string `json:"cloneUrl,omitempty"`
+	DefaultBranch string `json:"defaultBranch,omitempty"`
+}
+
+type mcpProjectSummary struct {
+	ProjectID    string           `json:"projectId"`
+	Name         string           `json:"name"`
+	Description  string           `json:"description,omitempty"`
+	Repositories []mcpRepoSummary `json:"repositories"`
+}
+
+func (h *webuddyMCPv2Handlers) listAuthorizedProjects(r *http.Request, query string) []mcpProjectSummary {
+	tokPol := h.requestTokenPolicy(r)
+	visible := h.visibleProjectsForRequest(r, h.repo.Projects())
+	reposByProj := map[string][]mcpRepoSummary{}
+	for _, rp := range h.repo.Repositories() {
+		reposByProj[rp.ProjectID] = append(reposByProj[rp.ProjectID], mcpRepoSummary{
+			RepoID:        rp.ID,
+			Name:          firstNonEmpty(rp.Name, rp.ID),
+			CloneURL:      firstNonEmpty(rp.CloneURL, rp.WebURL),
+			DefaultBranch: rp.DefaultBranch,
+		})
+	}
+	q := strings.ToLower(strings.TrimSpace(query))
+	out := make([]mcpProjectSummary, 0, len(visible))
+	for _, p := range visible {
+		if ok, _ := tokPol.allowsProject(p.ID); !ok {
+			continue
+		}
+		repos := reposByProj[p.ID]
+		if repos == nil {
+			repos = []mcpRepoSummary{}
+		}
+		item := mcpProjectSummary{
+			ProjectID:    p.ID,
+			Name:         firstNonEmpty(p.Name, p.ID),
+			Description:  strings.TrimSpace(p.Description),
+			Repositories: repos,
+		}
+		if q != "" {
+			matched := strings.Contains(strings.ToLower(item.ProjectID), q) ||
+				strings.Contains(strings.ToLower(item.Name), q) ||
+				strings.Contains(strings.ToLower(item.Description), q)
+			if !matched {
+				for _, rp := range repos {
+					if strings.Contains(strings.ToLower(rp.Name), q) ||
+						strings.Contains(strings.ToLower(rp.CloneURL), q) ||
+						strings.Contains(strings.ToLower(rp.RepoID), q) {
+						matched = true
+						break
+					}
+				}
+			}
+			if !matched {
+				continue
+			}
+		}
+		out = append(out, item)
+	}
+	return out
+}
+
+func formatProjectCandidatesHint(projects []mcpProjectSummary) string {
+	if len(projects) == 0 {
+		return "当前账号下暂无已授权项目，可先在 Webuddy 创建或加入项目。"
+	}
+	limit := len(projects)
+	if limit > 8 {
+		limit = 8
+	}
+	parts := make([]string, 0, limit)
+	for i := 0; i < limit; i++ {
+		p := projects[i]
+		repoURL := ""
+		if len(p.Repositories) > 0 {
+			repoURL = firstNonEmpty(p.Repositories[0].CloneURL, p.Repositories[0].Name)
+		}
+		if repoURL != "" {
+			parts = append(parts, fmt.Sprintf("%s（%s，仓库：%s）", p.ProjectID, p.Name, repoURL))
+		} else {
+			parts = append(parts, fmt.Sprintf("%s（%s）", p.ProjectID, p.Name))
+		}
+	}
+	suffix := ""
+	if len(projects) > limit {
+		suffix = fmt.Sprintf(" 等共 %d 个项目", len(projects))
+	}
+	return "可先调用 project_list 查看完整列表。当前已授权项目：" + strings.Join(parts, "；") + suffix
+}
+
 func (h *webuddyMCPv2Handlers) resolveAuthorizedTarget(r *http.Request, args map[string]any, requireRepo bool) (resolvedMCPTarget, error) {
 	strArg := func(k string) string {
 		if v, ok := args[k].(string); ok {
@@ -573,6 +718,29 @@ func (h *webuddyMCPv2Handlers) resolveAuthorizedTarget(r *http.Request, args map
 	rp := strings.TrimRight(strArg("repoPath"), "/")
 	remoteArg := normalizeGitRemoteForMatch(strArg("repoRemote"))
 
+	tokPol := h.requestTokenPolicy(r)
+	if pid != "" {
+		// Allow friendly lookup by exact project Name (case-insensitive) if ID doesn't match directly.
+		visList := h.visibleProjectsForRequest(r, h.repo.Projects())
+		idFound := false
+		for _, p := range visList {
+			if p.ID == pid {
+				idFound = true
+				break
+			}
+		}
+		if !idFound {
+			for _, p := range visList {
+				if strings.EqualFold(strings.TrimSpace(p.Name), pid) {
+					if ok, _ := tokPol.allowsProject(p.ID); ok {
+						pid = p.ID
+						break
+					}
+				}
+			}
+		}
+	}
+
 	var visibleProjects map[string]bool
 	if authRequired() {
 		visibleProjects = h.visibleProjectIDSetForRequest(r)
@@ -580,7 +748,6 @@ func (h *webuddyMCPv2Handlers) resolveAuthorizedTarget(r *http.Request, args map
 			return resolvedMCPTarget{}, fmt.Errorf("无权访问目标项目 (projectId=%s)", pid)
 		}
 	}
-	tokPol := h.requestTokenPolicy(r)
 	if pid != "" {
 		if ok, reason := tokPol.allowsProject(pid); !ok {
 			return resolvedMCPTarget{}, fmt.Errorf("%s", reason)
@@ -621,7 +788,7 @@ func (h *webuddyMCPv2Handlers) resolveAuthorizedTarget(r *http.Request, args map
 	}
 
 	if remoteArg != "" {
-		return resolvedMCPTarget{}, fmt.Errorf("未在已授权项目中找到匹配 repoRemote=%q 的代码仓库", strArg("repoRemote"))
+		return resolvedMCPTarget{}, fmt.Errorf("未在已授权项目中找到匹配 repoRemote=%q 的代码仓库。%s", strArg("repoRemote"), formatProjectCandidatesHint(h.listAuthorizedProjects(r, "")))
 	}
 	if rp != "" {
 		if authRequired() {
@@ -649,9 +816,9 @@ func (h *webuddyMCPv2Handlers) resolveAuthorizedTarget(r *http.Request, args map
 				return resolvedMCPTarget{ProjectID: allowed[0]}, nil
 			}
 		}
-		return resolvedMCPTarget{}, fmt.Errorf("请提供 projectId 或 repoRemote（git remote URL）以定位目标项目")
+		return resolvedMCPTarget{}, fmt.Errorf("请提供 projectId 或 repoRemote（git remote URL）以定位目标项目。%s", formatProjectCandidatesHint(h.listAuthorizedProjects(r, "")))
 	}
-	return resolvedMCPTarget{}, fmt.Errorf("存在多个可访问仓库，请传入 repoRemote 或 projectId 指定目标项目")
+	return resolvedMCPTarget{}, fmt.Errorf("存在多个可访问仓库，请传入 repoRemote 或 projectId 指定目标项目。%s", formatProjectCandidatesHint(h.listAuthorizedProjects(r, "")))
 }
 
 // StructuredFindingBrief enriches review findings with exact IDE jump URIs and line numbers.
@@ -718,6 +885,16 @@ func (h *webuddyMCPv2Handlers) dispatchTool(
 	}
 
 	switch name {
+	case "project_list":
+		q := strArg("query")
+		projs := h.listAuthorizedProjects(httpReq, q)
+		return map[string]any{
+			"ok":       true,
+			"count":    len(projs),
+			"projects": projs,
+			"hint":     "调用 context_get / context_save / kb_search / review_run / verify_run 时可传入上述 projectId 或仓库 cloneUrl（作为 repoRemote）。",
+		}, "", q, nil
+
 	case "context_save":
 		tgt, err := h.resolveAuthorizedTarget(httpReq, args, false)
 		if err != nil {
@@ -1079,6 +1256,16 @@ func (h *webuddyMCPv2Handlers) dispatchTool(
 
 func webuddyMCPv2ToolSpecs() []map[string]any {
 	return []map[string]any{
+		{
+			"name":        "project_list",
+			"description": "列出当前账号/密钥有权访问的所有 Webuddy 项目（含 projectId、项目名称、描述及已登记的代码仓库地址），无需手动询问用户项目 ID。",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"query": map[string]any{"type": "string", "description": "可选关键词，按项目名称、ID 或仓库地址过滤"},
+				},
+			},
+		},
 		{
 			"name":        "context_save",
 			"description": "保存或更新团队共享的轻量上下文（需求结论、架构约定、避坑要点），供任意其他 Agent（Cursor/WorkBuddy/Claude Code/Codex）接力读取。支持 expected_revision 防并发覆盖。",

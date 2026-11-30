@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -103,11 +104,26 @@ func TestWebuddyMCPv2MultiAgentContextPreflightAndIsolation(t *testing.T) {
 		return out
 	}
 
-	// 1. tools/list exposes exactly 9 orthogonal tools (no approve/gate.pass!)
+	// 1. tools/list exposes exactly 10 tools (project_list + 9 orthogonal tools; no approve/gate.pass!)
 	listRes := callV2(ckA, "tools/list", nil)
 	tools := listRes["result"].(map[string]any)["tools"].([]any)
-	if len(tools) != 9 {
-		t.Fatalf("expected 9 orthogonal tools, got %d", len(tools))
+	if len(tools) != 10 {
+		t.Fatalf("expected 10 tools (project_list + 9 orthogonal tools), got %d", len(tools))
+	}
+
+	// 1b. project_list & resources/list only expose authorized projects for tenant A (never tenant B)
+	plRes := callV2(ckA, "tools/call", map[string]any{"name": "project_list", "arguments": map[string]any{}})
+	plText := plRes["result"].(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)
+	if !strings.Contains(plText, "proj-v2-a") || strings.Contains(plText, "proj-v2-b") {
+		t.Fatalf("project_list tenant isolation failed: %s", plText)
+	}
+	rlRes := callV2(ckA, "resources/list", nil)
+	if !strings.Contains(fmt.Sprint(rlRes), "webuddy://projects") {
+		t.Fatalf("resources/list missing webuddy://projects: %v", rlRes)
+	}
+	rrRes := callV2(ckA, "resources/read", map[string]any{"uri": "webuddy://projects"})
+	if !strings.Contains(fmt.Sprint(rrRes), "proj-v2-a") || strings.Contains(fmt.Sprint(rrRes), "proj-v2-b") {
+		t.Fatalf("resources/read tenant isolation failed: %v", rrRes)
 	}
 
 	// 2. Agent A (WorkBuddy) saves context using repoRemote (no projectId needed!)
@@ -452,11 +468,11 @@ func TestWebuddyMCPv2Full9ToolTeamCollaboration(t *testing.T) {
 		return out, text, isErr
 	}
 
-	// 1. Handshake & tools/list (all 9 tools)
+	// 1. Handshake & tools/list (all 10 tools)
 	listOut, _, _ := callMCP("WorkBuddy", "tools/list", map[string]any{})
 	tools := listOut["result"].(map[string]any)["tools"].([]any)
-	if len(tools) != 9 {
-		t.Fatalf("expected 9 tools, got %d", len(tools))
+	if len(tools) != 10 {
+		t.Fatalf("expected 10 tools, got %d", len(tools))
 	}
 
 	// 2. Agent A (WorkBuddy) saves shared requirement context
