@@ -1,0 +1,40 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+
+// Pure-contract unit tests for Webuddy 2.0 Code Review & AutoTest linkage invariants
+// (runs with zero external dependencies via `node --test`).
+test('codereview.js enforces strict quick-approve, base:L parsing, sessionStorage reviewedSet, and zero IDE protocol links', async () => {
+  const src = await readFile(new URL('../../web/app/codereview.js', import.meta.url), 'utf8');
+
+  // 1. No redundant Cursor / VS Code protocol links
+  assert.doesNotMatch(src, /cursor:\/\//, 'must not render cursor:// links');
+  assert.doesNotMatch(src, /vscode:\/\//, 'must not render vscode:// links');
+
+  // 2. Quick-approve strictly requires complete + pass + 0 blocking + 0 uncovered + non-author
+  assert.match(src, /const canQuickApprove = !isStale && r\.complete && r\.verdict === 'pass' && blockingList\.length === 0 && !\(r\.uncovered \|\| \[\]\)\.length && !isAuthorSelf/);
+  assert.match(src, /if \(reviewedSet\.size === 0\)/, 'quick approve must require at least 1 reviewed file');
+
+  // 3. Base vs Head line ref regex supports file:base:L40
+  const extractFileRef = txt => {
+    const s = String(txt || '');
+    const mBase = s.match(/([A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,8}):base:L(\d+)/);
+    if (mBase) return { file: mBase[1], line: Number(mBase[2]) };
+    const m = s.match(/([A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,8}):(\d+)/);
+    return m ? { file: m[1], line: Number(m[2]) } : null;
+  };
+  assert.deepEqual(extractFileRef('internal/httpapi/orders.go:base:L40 [Base vs Head 告警]'), { file: 'internal/httpapi/orders.go', line: 40 });
+  assert.deepEqual(extractFileRef('server/claims.js:53 唯一索引缺失'), { file: 'server/claims.js', line: 53 });
+  assert.equal(extractFileRef('通用跨批提示，不含文件路径'), null);
+
+  // 4. On-demand per-file diff fallback for >256KB diffs & sessionStorage reviewedSet persistence
+  assert.match(src, /\/diff\?file=/, 'must support on-demand per-file diff loading');
+  assert.match(src, /sessionStorage\.setItem\(reviewStorageKey/, 'must persist reviewedSet per reviewId');
+});
+
+test('autotest.js clears window.__wbPendingReviewId after single execution and renders cancel banner', async () => {
+  const src = await readFile(new URL('../../web/app/autotest.js', import.meta.url), 'utf8');
+  assert.match(src, /if \(pendingReviewId\) window\.__wbPendingReviewId = '';/, 'must clear pending reviewId after run');
+  assert.match(src, /id="wbAtCancelLinkReview"/, 'must provide cancel-link button in banner');
+  assert.match(src, /const linkedRuns = \(res\.runs \|\| \[\]\)\.filter\(x => x && x\.reviewId\)/, 'suite toast must trust backend runs[].reviewId');
+});

@@ -110,15 +110,17 @@ func (s *sharedContextStore) ensureLoadedLocked() {
 	s.audits = nil
 	s.tokenPolicies = map[string]tokenScopePolicy{}
 	s.loadErr = nil
-	// N3 migration: if the new path (e.g. WEBUDDY_DATA_DIR/mcp_v2.json) does not exist yet
-	// but the legacy ~/.webuddy-mcp-v2.json exists, migrate it seamlessly so scoped tokens never lose policies.
-	if _, statErr := os.Stat(p); os.IsNotExist(statErr) {
-		if home, herr := os.UserHomeDir(); herr == nil && home != "" {
-			legacy := filepath.Join(home, ".webuddy-mcp-v2.json")
-			if legacy != p {
-				if legacyRaw, lerr := os.ReadFile(legacy); lerr == nil && len(legacyRaw) > 0 {
-					_ = os.MkdirAll(filepath.Dir(p), 0o755)
-					_ = os.WriteFile(p, legacyRaw, 0o600)
+	// N3 migration: only migrate legacy ~/.webuddy-mcp-v2.json when AGENTFLOW_MCP_V2_STORE
+	// is NOT explicitly overridden (keeps tests using temp paths 100% isolated).
+	if strings.TrimSpace(os.Getenv("AGENTFLOW_MCP_V2_STORE")) == "" {
+		if _, statErr := os.Stat(p); os.IsNotExist(statErr) {
+			if home, herr := os.UserHomeDir(); herr == nil && home != "" {
+				legacy := filepath.Join(home, ".webuddy-mcp-v2.json")
+				if legacy != p {
+					if legacyRaw, lerr := os.ReadFile(legacy); lerr == nil && len(legacyRaw) > 0 {
+						_ = os.MkdirAll(filepath.Dir(p), 0o755)
+						_ = os.WriteFile(p, legacyRaw, 0o600)
+					}
 				}
 			}
 		}
@@ -481,7 +483,7 @@ func (h *webuddyMCPv2Handlers) handle(c *gin.Context) {
 			actor = u.LoginName
 		}
 		tokenID := h.requestTokenID(c.Request)
-		pol := defaultMCPv2Store.getTokenPolicy(tokenID)
+		pol := h.requestTokenPolicy(c.Request)
 		clientInfo := strings.TrimSpace(c.GetHeader("X-MCP-Client"))
 		if clientInfo == "" {
 			clientInfo = strings.TrimSpace(c.GetHeader("User-Agent"))
@@ -568,7 +570,7 @@ func (h *webuddyMCPv2Handlers) resolveAuthorizedTarget(r *http.Request, args map
 			return resolvedMCPTarget{}, fmt.Errorf("无权访问目标项目 (projectId=%s)", pid)
 		}
 	}
-	tokPol := defaultMCPv2Store.getTokenPolicy(h.requestTokenID(r))
+	tokPol := h.requestTokenPolicy(r)
 	if pid != "" {
 		if ok, reason := tokPol.allowsProject(pid); !ok {
 			return resolvedMCPTarget{}, fmt.Errorf("%s", reason)
@@ -851,7 +853,7 @@ func (h *webuddyMCPv2Handlers) dispatchTool(
 				return nil, detail.Review.ProjectID, rid, fmt.Errorf("无权查看目标项目的代码审查记录")
 			}
 		}
-		if ok, reason := defaultMCPv2Store.getTokenPolicy(h.requestTokenID(httpReq)).allowsProject(detail.Review.ProjectID); !ok {
+		if ok, reason := h.requestTokenPolicy(httpReq).allowsProject(detail.Review.ProjectID); !ok {
 			return nil, detail.Review.ProjectID, rid, fmt.Errorf("%s", reason)
 		}
 		stale, staleReason := h.codeReview.svc.VerifyFreshness(ctx, detail.Review)
@@ -948,7 +950,7 @@ func (h *webuddyMCPv2Handlers) dispatchTool(
 				return nil, run.ProjectID, runID, fmt.Errorf("无权访问目标项目的测试运行记录")
 			}
 		}
-		if ok, reason := defaultMCPv2Store.getTokenPolicy(h.requestTokenID(httpReq)).allowsProject(run.ProjectID); !ok {
+		if ok, reason := h.requestTokenPolicy(httpReq).allowsProject(run.ProjectID); !ok {
 			return nil, run.ProjectID, runID, fmt.Errorf("%s", reason)
 		}
 		return map[string]any{"ok": true, "run": run}, run.ProjectID, runID, nil

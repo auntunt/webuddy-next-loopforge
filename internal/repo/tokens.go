@@ -1,6 +1,7 @@
 package repo
 
 import (
+	"encoding/json"
 	"errors"
 	"strings"
 	"time"
@@ -34,9 +35,21 @@ func (r *TokensRepo) PutAPIToken(token domain.APIToken) error {
 	if token.CreatedAt.IsZero() {
 		token.CreatedAt = time.Now().UTC()
 	}
+	var projJSON, scopeJSON string
+	if len(token.ProjectIDs) > 0 {
+		if raw, err := json.Marshal(token.ProjectIDs); err == nil {
+			projJSON = string(raw)
+		}
+	}
+	if len(token.Scopes) > 0 {
+		if raw, err := json.Marshal(token.Scopes); err == nil {
+			scopeJSON = string(raw)
+		}
+	}
 	return r.DB.Create(&apiTokenRow{
 		ID: token.ID, UserID: token.UserID, Name: token.Name, Prefix: token.Prefix,
-		TokenHash: token.TokenHash, LastUsedAt: token.LastUsedAt, ExpiresAt: token.ExpiresAt,
+		TokenHash: token.TokenHash, ProjectIDsJSON: projJSON, ScopesJSON: scopeJSON,
+		LastUsedAt: token.LastUsedAt, ExpiresAt: token.ExpiresAt,
 		Created: token.CreatedAt, RevokedAt: token.RevokedAt,
 	}).Error
 }
@@ -80,6 +93,12 @@ func (r *TokensRepo) RevokeAPIToken(id string, userID int64, now time.Time) bool
 
 func (r apiTokenRow) toDomain() domain.APIToken {
 	token := domain.APIToken{ID: r.ID, UserID: r.UserID, Name: r.Name, Prefix: r.Prefix, TokenHash: r.TokenHash, CreatedAt: r.Created}
+	if strings.TrimSpace(r.ProjectIDsJSON) != "" {
+		_ = json.Unmarshal([]byte(r.ProjectIDsJSON), &token.ProjectIDs)
+	}
+	if strings.TrimSpace(r.ScopesJSON) != "" {
+		_ = json.Unmarshal([]byte(r.ScopesJSON), &token.Scopes)
+	}
 	if r.LastUsedAt != nil {
 		t := *r.LastUsedAt
 		token.LastUsedAt = &t

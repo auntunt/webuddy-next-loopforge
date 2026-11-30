@@ -304,6 +304,8 @@ type APIToken struct {
 	Name       string     `json:"name"`
 	Prefix     string     `json:"prefix"`
 	TokenHash  string     `json:"-"`
+	ProjectIDs []string   `json:"projectIds,omitempty"`
+	Scopes     []string   `json:"scopes,omitempty"`
 	LastUsedAt *time.Time `json:"lastUsedAt,omitempty"`
 	ExpiresAt  *time.Time `json:"expiresAt,omitempty"`
 	CreatedAt  time.Time  `json:"createdAt"`

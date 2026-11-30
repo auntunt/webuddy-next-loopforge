@@ -1289,7 +1289,15 @@
           row.style.background = isAct ? 'rgba(37,99,235,0.08)' : 'var(--panel,#fff)';
         });
 
-        const diffRows = extractFileUnifiedDiff(curReview && curReview.diffPreview, filePath);
+        let diffRows = extractFileUnifiedDiff(curReview && curReview.diffPreview, filePath);
+        if (!diffRows.length && curReview && curReview.id && repoPath) {
+          try {
+            const onDemand = await reqJSON('/api/codereview/reviews/' + encodeURIComponent(curReview.id) + '/diff?file=' + encodeURIComponent(filePath));
+            if (onDemand && onDemand.diff) {
+              diffRows = extractFileUnifiedDiff(onDemand.diff, filePath);
+            }
+          } catch (_) {}
+        }
         const fileFindings = findingsForFile(curReview, filePath);
         const mode = preferredMode || (diffRows.length ? 'diff' : 'source');
 

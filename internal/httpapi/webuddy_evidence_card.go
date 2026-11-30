@@ -8,6 +8,8 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -335,6 +337,59 @@ func (h *codeReviewHandlers) projectOwnsGitHubRepo(projectID, owner, repoName st
 		}
 	}
 	return false
+}
+
+// GET /api/codereview/reviews/:id/diff?file=<relative-path>
+// On-demand single-file unified diff loader for large (>256KB) reviews whose diffPreview was truncated.
+func (h *codeReviewHandlers) fileDiff(c *gin.Context) {
+	id := strings.TrimSpace(c.Param("id"))
+	fileRel := strings.TrimLeft(strings.TrimSpace(c.Query("file")), "/")
+	if fileRel == "" || strings.Contains(fileRel, "..") || filepath.IsAbs(fileRel) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请提供合法的相对文件路径 file 参数"})
+		return
+	}
+	det, err := h.svc.GetReview(id)
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
+		return
+	}
+	if authRequired() {
+		if det.Review.ProjectID == "" || !h.requireProjectReader(c, det.Review.ProjectID) {
+			return
+		}
+	}
+	r := det.Review
+	repoPath := strings.TrimSpace(r.RepoPath)
+	if repoPath == "" || r.BaseCommit == "" || r.BaseCommit == "manual-diff" {
+		c.JSON(http.StatusOK, gin.H{"file": fileRel, "diff": "", "source": "preview_only"})
+		return
+	}
+	args := []string{"diff", "--no-color", r.BaseCommit}
+	if strings.TrimSpace(r.HeadCommit) != "" {
+		args = append(args, strings.TrimSpace(r.HeadCommit))
+	}
+	args = append(args, "--", fileRel)
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Dir = repoPath
+	out, gerr := cmd.Output()
+	if gerr != nil {
+		c.JSON(http.StatusOK, gin.H{"file": fileRel, "diff": "", "error": "git diff 读取失败"})
+		return
+	}
+	const maxBytes = 128 * 1024
+	truncated := false
+	if len(out) > maxBytes {
+		out = out[:maxBytes]
+		truncated = true
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"file":      fileRel,
+		"diff":      string(out),
+		"truncated": truncated,
+		"source":    "git",
+	})
 }
 
 // GET /api/codereview/reviews/:id/evidence-card
