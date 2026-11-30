@@ -593,7 +593,7 @@ func TestWebuddyMCPv2Full9ToolTeamCollaboration(t *testing.T) {
 		CreatedAt:  time.Now().UTC(),
 	}
 	_ = store.PutCodeReview(failEmptyRev)
-	fbReq := httptest.NewRequest(http.MethodPost, "/api/codereview/reviews/rev-fail-empty/feedback", strings.NewReader(`{"minutes":2,"note":"同行人工核对无阻断项，确认放行","findings":[]}`))
+	fbReq := httptest.NewRequest(http.MethodPost, "/api/codereview/reviews/rev-fail-empty/feedback", strings.NewReader(`{"requestId":"req-h2-1","minutes":2,"note":"同行人工核对无阻断项，确认放行","findings":[]}`))
 	fbReq.Header.Set("Content-Type", "application/json")
 	fbReq.AddCookie(ckA)
 	fbRec := httptest.NewRecorder()
