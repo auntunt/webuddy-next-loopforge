@@ -2,6 +2,8 @@ package httpapi
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"net"
 	"net/http"
@@ -567,6 +569,10 @@ func TestWebuddyMCPv2Full9ToolTeamCollaboration(t *testing.T) {
 	runGit("add", ".")
 	runGit("commit", "-m", "c2")
 	headSHA := runGit("rev-parse", "HEAD")
+	diffRawCmd := exec.Command("git", "diff", baseSHA, headSHA)
+	diffRawCmd.Dir = gitRepo
+	diffRawBytes, _ := diffRawCmd.Output()
+	diffSum := sha256.Sum256(diffRawBytes)
 
 	failEmptyRev := domain.CodeReviewRecord{
 		ID:         "rev-fail-empty",
@@ -575,7 +581,7 @@ func TestWebuddyMCPv2Full9ToolTeamCollaboration(t *testing.T) {
 		RepoPath:   gitRepo,
 		BaseCommit: baseSHA,
 		HeadCommit: headSHA,
-		DiffSHA256: "cccc3333dddd",
+		DiffSHA256: hex.EncodeToString(diffSum[:]),
 		Writer:     "bob",
 		Reviewer:   "codex",
 		Verdict:    "fail",
