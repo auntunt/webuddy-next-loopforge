@@ -258,7 +258,7 @@ type guardPattern struct {
 }
 
 var baseHeadGuardPatterns = []guardPattern{
-	{name: "鉴权/租户校验", re: regexp.MustCompile(`(?i)\b(authRequired|requireProject\w*|checkAuth\w*|isPlatformAdmin|hasPermission\w*|verifyToken\w*|tenantId|authorize\w*|requireAuth\w*|rbac|login_required|permission_classes)\b`)},
+	{name: "鉴权/租户校验", re: regexp.MustCompile(`(?i)\b(authRequired|requireProject\w*|requireLogin\w*|requireSession\w*|requireUser\w*|requireAdmin\w*|requireRole\w*|ensureAuth\w*|mustLogin\w*|checkAuth\w*|isPlatformAdmin|hasPermission\w*|verifyToken\w*|tenantId|authorize\w*|requireAuth\w*|rbac|login_required|permission_classes)\b`)},
 	{name: "事务/并发锁保护", re: regexp.MustCompile(`(?i)(\.Lock\(\)|\.RLock\(\)|tx\.Rollback|BeginTx|WithTransaction|SELECT\s+.*\s+FOR\s+UPDATE)`)},
 	{name: "错误返回/边界拦截", re: regexp.MustCompile(`(?i)\b(if\s+err\s*!=\s*nil|http\.StatusUnauthorized|http\.StatusForbidden|StatusBadRequest|AbortWithStatus\w*)\b`)},
 }

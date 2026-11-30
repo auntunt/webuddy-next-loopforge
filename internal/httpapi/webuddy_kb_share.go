@@ -918,7 +918,11 @@ func (h *webuddyEnvHandlers) upsertRequirementDoc(c *gin.Context) {
 		return
 	}
 	if pid != "" && authRequired() {
-		if defaultTenantStore.projectTenant(pid) != tid || !h.requireProjectWriter(c, pid) {
+		if defaultTenantStore.projectTenant(pid) != tid {
+			c.JSON(http.StatusForbidden, gin.H{"error": "当前租户无权访问目标项目的需求文档"})
+			return
+		}
+		if !h.requireProjectWriter(c, pid) {
 			return
 		}
 	}
@@ -968,7 +972,11 @@ func (h *webuddyEnvHandlers) listRequirementConflicts(c *gin.Context) {
 	tid := h.currentActiveTenant(c.Request)
 	pid := strings.TrimSpace(c.Query("projectId"))
 	if pid != "" && authRequired() {
-		if defaultTenantStore.projectTenant(pid) != tid || !h.requireProjectReader(c, pid) {
+		if defaultTenantStore.projectTenant(pid) != tid {
+			c.JSON(http.StatusForbidden, gin.H{"error": "当前租户无权查看目标项目的需求冲突"})
+			return
+		}
+		if !h.requireProjectReader(c, pid) {
 			return
 		}
 	}
