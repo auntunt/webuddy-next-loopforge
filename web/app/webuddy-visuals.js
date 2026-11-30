@@ -262,12 +262,17 @@
       // For non-Java/Go/Python repos (e.g. Node.js/TypeScript) where static flows/tables are 0
       // but module knowledge pages or sourceFiles exist, render an interactive Module Knowledge Map
       // instead of an empty dot grid.
-      const modPages = (ov.pages || []).filter(p => p && p.path);
+      const allPages = (ov.pages || []).filter(p => p && p.path);
+      const isSkeletonDoc = p => /^(\.tmh\/knowledge\/)?(decisions|glossary|open-questions|pitfalls)\.md$/i.test(String(p.path || ''));
+      const moduleOnlyPages = allPages.filter(p => !isSkeletonDoc(p));
+      const auxDocs = allPages.filter(isSkeletonDoc);
+      const modPages = moduleOnlyPages.length > 0 ? moduleOnlyPages : allPages;
       if (domains.length === 0 && flows.length === 0 && (modPages.length > 0 || (ov.sourceFiles || []).length > 0)) {
         const isPageAnalyzed = p => Boolean(p && p.status && p.status !== '未分析' && p.status !== 'pending' && p.summary && !/尚未分析/.test(String(p.summary)));
-        const analyzedCount = modPages.filter(isPageAnalyzed).length;
+        const sortedModPages = [...modPages].sort((a, b) => Number(isPageAnalyzed(b)) - Number(isPageAnalyzed(a)));
+        const analyzedCount = sortedModPages.filter(isPageAnalyzed).length;
         const pid = (window.state && window.state.projectFilter) || '';
-        const cardsHTML = modPages.map(p => {
+        const cardsHTML = sortedModPages.map(p => {
           const isDone = isPageAnalyzed(p);
           const displayStatus = p.status === '已确认' ? '已确认' : (isDone ? p.status : '未分析');
           const badgeCls = p.status === '已确认' ? 'pass' : isDone ? 'info' : '';
@@ -286,12 +291,18 @@
             '</div>'
           );
         }).join('');
+        const auxDocsHTML = (moduleOnlyPages.length > 0 && auxDocs.length > 0)
+          ? '<div style="margin-top:12px;padding-top:10px;border-top:1px dashed var(--line,#e2e8f0);display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12px;color:#64748b">' +
+              '<span>辅助知识页：</span>' +
+              auxDocs.map(p => '<button type="button" class="button ghost small" data-mod-open="' + esc(p.path) + '" data-mod-page-id="' + esc(p.pageId || '') + '" data-mod-status="' + esc(p.status || '') + '">📄 ' + esc(p.title || p.name || p.path) + '</button>').join('') +
+            '</div>'
+          : '';
 
         container.innerHTML =
           '<div class="wb-panel">' +
             '<div class="wb-item-top" style="margin-bottom:12px;flex-wrap:wrap;gap:10px">' +
               '<div>' +
-                '<h3 style="margin:0">模块知识地图（已分析 ' + analyzedCount + ' / 共 ' + modPages.length + ' 页 · 收录 ' + Number(ov.sourceFileCount || 0) + ' 个源码文件）</h3>' +
+                '<h3 style="margin:0">模块知识地图（已分析 ' + analyzedCount + ' / 共 ' + sortedModPages.length + ' 个代码模块 · 收录 ' + Number(ov.sourceFileCount || 0) + ' 个源码文件）</h3>' +
                 '<p class="wb-subtitle" style="margin:3px 0 0">点击任意模块卡片可查看完整业务说明与真实源码 file:line 证据。</p>' +
               '</div>' +
               '<div class="wb-actions">' +
@@ -301,6 +312,7 @@
             '<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:10px">' +
               (cardsHTML || '<div class="wb-empty">已收录源码文件，点击上方按钮开始生成模块知识页。</div>') +
             '</div>' +
+            auxDocsHTML +
           '</div>' +
           '<div id="wbModDocViewer" style="margin-top:12px"></div>';
 

@@ -172,12 +172,14 @@
     kbState.scanning = true;
     render();
     try {
-      localStorage.setItem('webuddy.kb.repoPath', kbState.repoPath.trim());
-      kbState.overview = await reqJSON('/api/webuddy/kb/scan', {
+      const rp = kbState.repoPath.trim();
+      localStorage.setItem('webuddy.kb.repoPath', rp);
+      await reqJSON('/api/webuddy/kb/scan', {
         method: 'POST',
-        body: JSON.stringify({ repoPath: kbState.repoPath.trim() }),
+        body: JSON.stringify({ repoPath: rp }),
       });
-      notify('代码图谱扫描完成：发现 ' + (kbState.overview.flowCount || 0) + ' 条业务流程，' + (kbState.overview.tableCount || 0) + ' 张数据表');
+      kbState.overview = await reqJSON('/api/webuddy/kb/overview?repoPath=' + encodeURIComponent(rp));
+      notify('代码图谱扫描完成：发现 ' + (kbState.overview.flowCount || 0) + ' 条业务流程，' + (kbState.overview.tableCount || 0) + ' 张数据表，' + (kbState.overview.sourceFileCount || 0) + ' 个源码文件');
     } catch (err) {
       notify(err.message);
     } finally {
@@ -1391,6 +1393,21 @@
       });
     }
   }
+
+  // Live incremental refresh while background KB batch analysis is running,
+  // so completed module cards appear in real time instead of staying frozen until the whole batch finishes.
+  setInterval(async () => {
+    if (!kbState.batchRunning || !kbState.repoPath) return;
+    const root = document.getElementById('knowledgebaseRoot');
+    if (!root || root.offsetParent === null) return;
+    try {
+      const ov = await reqJSON('/api/webuddy/kb/overview?repoPath=' + encodeURIComponent(kbState.repoPath));
+      if (ov) {
+        kbState.overview = ov;
+        render();
+      }
+    } catch (_) {}
+  }, 8000);
 
   window.addEventListener('webuddy:kb-updated', e => {
     kbState.batchRunning = false;
