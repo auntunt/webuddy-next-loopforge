@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -545,13 +546,35 @@ func TestWebuddyMCPv2Full9ToolTeamCollaboration(t *testing.T) {
 	}
 
 	// 8. H2 regression: fail verdict with empty Blocking MUST be cleared by qualifying peer signoff
+	gitRepo := t.TempDir()
+	runGit := func(args ...string) string {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = gitRepo
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v failed: %v %s", args, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+	runGit("init")
+	runGit("config", "user.email", "test@webuddy.local")
+	runGit("config", "user.name", "Test")
+	_ = os.WriteFile(filepath.Join(gitRepo, "a.txt"), []byte("v1\n"), 0o644)
+	runGit("add", ".")
+	runGit("commit", "-m", "c1")
+	baseSHA := runGit("rev-parse", "HEAD")
+	_ = os.WriteFile(filepath.Join(gitRepo, "a.txt"), []byte("v2\n"), 0o644)
+	runGit("add", ".")
+	runGit("commit", "-m", "c2")
+	headSHA := runGit("rev-parse", "HEAD")
+
 	failEmptyRev := domain.CodeReviewRecord{
 		ID:         "rev-fail-empty",
 		ProjectID:  "proj-collab",
 		Title:      "空阻断 fail 门禁验证",
-		RepoPath:   repoDir,
-		BaseCommit: "111111111111",
-		HeadCommit: "222222222222",
+		RepoPath:   gitRepo,
+		BaseCommit: baseSHA,
+		HeadCommit: headSHA,
 		DiffSHA256: "cccc3333dddd",
 		Writer:     "bob",
 		Reviewer:   "codex",
