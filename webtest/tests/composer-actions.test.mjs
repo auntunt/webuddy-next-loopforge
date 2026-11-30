@@ -83,3 +83,35 @@ test('pushing an existing issue to TAPD from the detail page updates it and repo
   await app.evaluate(`pushIssueToTAPDFromDetail('issue-1')`);
   assert.match($('#toastContainer').textContent, /tapd down/);
 });
+
+test('AIUX 01: closing and reopening composer restores full draft, enables submit, isolates across accounts/projects, and defaults single repo in multi-repo projects', async (t) => {
+  const app = await loadApp();
+  t.after(app.close);
+  const $ = (s) => app.document.querySelector(s);
+
+  // Multi-repo project should default to 1 repo (not all) so baseBranch stays editable
+  app.evaluate(`state.data.repositories.push({id:'repo-2',projectId:'project-1',name:'API',defaultBranch:'main'})`);
+  app.evaluate(`openRequirementWizard()`);
+  assert.equal(app.evaluate(`selectedReqRepositoryIds().length`), 1, 'multi-repo project should default to a single repository');
+  assert.equal($('#reqBaseBranch').disabled, false, 'base branch input must stay enabled by default');
+
+  // Fill draft and close composer
+  $('#chatInput').value = '修复结算页导出超时';
+  $('#chatInput').dispatchEvent(new app.window.Event('input', { bubbles: true }));
+  $('#reqBaseBranch').value = 'feature/export-fix';
+  $('#reqBaseBranch').dispatchEvent(new app.window.Event('input', { bubbles: true }));
+  await app.evaluate(`closeRequirementComposer()`);
+  assert.equal($('#requirementModal').classList.contains('open'), false);
+
+  // Reopen composer: draft restored and submit button immediately enabled
+  app.evaluate(`openRequirementWizard()`);
+  assert.equal($('#chatInput').value, '修复结算页导出超时');
+  assert.equal($('#reqBaseBranch').value, 'feature/export-fix');
+  assert.equal($('#reqCreate').disabled, false, 'submit button must be immediately enabled after draft restore');
+
+  // Switching to another user must not leak the previous account's draft
+  await app.evaluate(`closeRequirementComposer()`);
+  app.evaluate(`state.currentUser={id:999,loginName:'other-user',isGuest:false}`);
+  app.evaluate(`openRequirementWizard()`);
+  assert.equal($('#chatInput').value, '', 'draft must not leak across accounts');
+});

@@ -225,3 +225,38 @@ test('boot selects a project the signed-in user belongs to before an unrelated f
   await settle(6);
   assert.equal(app.evaluate('state.projectFilter'), 'joined');
 });
+
+test('AIUX 04: native chat bridge allows knowledgebase/codereview/autotest views, rejects cross-origin, and sets returnToQuickAccess for gitToken', async (t) => {
+  const app = await loadApp();
+  t.after(app.close);
+  await settle(4);
+  const frameWin = app.document.querySelector('#chatNextFrame').contentWindow;
+  for (const view of ['knowledgebase', 'codereview', 'autotest']) {
+    app.window.dispatchEvent(new app.window.MessageEvent('message', {
+      origin: app.window.location.origin,
+      source: frameWin,
+      data: { type: 'agentflow-chat-open-view', view },
+    }));
+    await settle(2);
+    assert.equal(app.evaluate('state.currentView'), view, `should switch to ${view}`);
+  }
+  // Cross-origin message must be ignored
+  app.window.dispatchEvent(new app.window.MessageEvent('message', {
+    origin: 'https://evil.example',
+    source: frameWin,
+    data: { type: 'agentflow-chat-open-view', view: 'issues' },
+  }));
+  await settle(2);
+  assert.equal(app.evaluate('state.currentView'), 'autotest', 'cross-origin view request must be ignored');
+
+  // Git credential returnToQuickAccess from collaboration must navigate with return=quick-access
+  app.evaluate(`switchView('collaboration')`);
+  await settle(2);
+  app.window.dispatchEvent(new app.window.MessageEvent('message', {
+    origin: app.window.location.origin,
+    source: frameWin,
+    data: { type: 'agentflow-chat-open-view', view: 'settings', credential: 'gitToken', returnToQuickAccess: true },
+  }));
+  await settle(2);
+  assert.match(app.window.location.hash, /quick-access/);
+});

@@ -97,16 +97,18 @@ async function projectWizardCreate(){
   state.projectFilter=w.projectId;
   try{localStorage.setItem('agentflow.activeProject',w.projectId)}catch(_){}
   projectWizardMark('basic',true);
+  let autoBoundGithub=false;
   if(w.pendingGithubRepo&&w.pendingGithubRepo.url){
     const picked=w.pendingGithubRepo;
     w.pendingGithubRepo=null;
     w.repo={url:picked.url,branch:picked.branch||'main',integrate:''};
     await projectWizardAddRepo();
     projectWizardMark('repos',true);
+    autoBoundGithub=true;
   }
   renderAll();
   toast(`项目「${stored.name||value.name}」已创建，已在工作台与项目列表生效`,'ok');
-  projectWizardEnter('repos');
+  projectWizardEnter(autoBoundGithub?'done':'repos');
   return true;
 }
 async function projectWizardAddRepo(){
@@ -231,6 +233,7 @@ async function projectWizardStartIssues(){
   if(switcher){renderProjectSwitcher();switcher.value=id;switcher.dispatchEvent(new Event('change',{bubbles:true}))}
   else{state.projectFilter=id;localStorage.setItem('agentflow.activeProject',id)}
   switchView('issues');
+  if(typeof openRequirementWizard==='function')openRequirementWizard();
 }
 async function projectWizardOpenSettings(){
   const id=projectWizard?.projectId;if(!id)return;

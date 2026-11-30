@@ -223,9 +223,19 @@ function canManuallyPassFailedNode(run){return run?.status==='failed'&&isScriptW
 function failedResumePanelHTML(run){
   const runId=run?.id||run;
   const node=run&&typeof run==='object'?failedNodeDef(run):null;
-  const retry=isScriptWorkflowNode(node)?'重试':'补充信息并重试';
-  const field=isScriptWorkflowNode(node)?'':humanContextFieldHTML();
-  return `<div class="human-decision" data-human-context-root>${field}<div class="ap-buttons"><button type="button" class="button primary small" data-resume-run="${escapeHTML(runId)}">${retry}失败节点</button></div></div>`;
+  const nr=(run&&typeof run==='object'&&node?.id)?(run.nodes?.[node.id]||null):null;
+  const errReason=nr?.gateResult?.reason||nr?.error||run?.error||'';
+  const nodeName=node?.name||node?.id||'失败节点';
+  const isScript=isScriptWorkflowNode(node);
+  const retry=isScript?'重试':'补充信息并重试';
+  const field=isScript?'':humanContextFieldHTML();
+  const reasonHTML=errReason
+    ? `<div class="callout-section" style="margin-bottom:8px"><strong class="callout-label">失败节点：${escapeHTML(nodeName)}</strong><p class="callout-text">${escapeHTML(errReason)}</p>${credentialActionHTML(errReason)}</div>`
+    : `<p class="callout-hint" style="margin:0 0 8px">步骤「${escapeHTML(nodeName)}」执行失败，${isScript?'可直接重试或例外跳过检查。':'请补充上下文后重跑当前节点。'}</p>`;
+  const bypassBtn=canManuallyPassFailedNode(run)
+    ? `<button type="button" class="button ghost small" data-pass-node="${escapeHTML(runId)}" data-node="${escapeHTML(node?.id||'')}">跳过这项检查并继续（例外放行）</button>`
+    : '';
+  return `<div class="human-decision" data-human-context-root>${reasonHTML}${field}<div class="ap-buttons"><button type="button" class="button primary small" data-resume-run="${escapeHTML(runId)}">${retry}失败节点</button>${bypassBtn}</div></div>`;
 }
 function failedNodePassCalloutHTML(runId,node,nr){
   return failedNodeRecoveryCalloutHTML(runId,node,nr);
@@ -257,18 +267,18 @@ function failedNodeRecoveryCalloutHTML(runId,node,nr){
   }
   const isScript=isScriptWorkflowNode(node);
   const hint=isScript
-    ? '重试会重新执行本步骤。如果硬脚本会一直卡住，也可以手动通过并继续下游。'
+    ? '重试会重新执行本步骤。如果确认可跳过该硬脚本检查，也可选择例外放行并继续下游（该步骤将被记录为未验证跳过）。'
     : '补充信息后只会重跑当前节点及其下游；已成功的上游步骤不会重跑。';
   sections.push(`<p class="callout-hint">${hint}</p>`);
   const field=isScript?'':humanContextFieldHTML();
   const buttons=isScript
-    ? `<button type="button" class="button primary" data-resume-run="${escapeHTML(runId)}">重试</button><button type="button" class="button ghost" data-pass-node="${escapeHTML(runId)}" data-node="${escapeHTML(node?.id||'')}">手动通过，继续下游</button>`
-    : `<button type="button" class="button primary" data-resume-run="${escapeHTML(runId)}">补充信息，重跑当前节点</button>${canManuallyPassFailedNode(cachedRun(runId))?`<button type="button" class="button ghost" data-pass-node="${escapeHTML(runId)}" data-node="${escapeHTML(node?.id||'')}">手动通过，继续下游</button>`:''}`;
+    ? `<button type="button" class="button primary" data-resume-run="${escapeHTML(runId)}">重试</button><button type="button" class="button ghost" data-pass-node="${escapeHTML(runId)}" data-node="${escapeHTML(node?.id||'')}">跳过这项检查并继续（例外放行）</button>`
+    : `<button type="button" class="button primary" data-resume-run="${escapeHTML(runId)}">补充信息，重跑当前节点</button>${canManuallyPassFailedNode(cachedRun(runId))?`<button type="button" class="button ghost" data-pass-node="${escapeHTML(runId)}" data-node="${escapeHTML(node?.id||'')}">跳过这项检查并继续（例外放行）</button>`:''}`;
 
   return `<div class="approval-callout failed" data-human-context-root><div class="callout-head"><div class="callout-title-row"><span class="callout-badge failed">执行异常</span><b class="callout-title">节点已失败</b><span class="callout-node-name">步骤：<b>${nodeTitle}</b></span></div></div><div class="callout-content">${sections.join('')}</div>${field}<div class="ap-buttons">${buttons}</div></div>`;
 }
 async function passFailedNode(runId,nodeId,fromEl){
-  if(!runId||!nodeId)return toast('没有可通过的失败节点','err');
+  if(!runId||!nodeId)return toast('没有可跳过的失败节点','err');
   if(queuedRunActionBlocked(runId))return;
   const issue=(state.data.issues||[]).find(i=>i.id===issueIdForRun(runId))||state.issueDetailData?.issue;
   const blocked=issueExecutionBlocked(issue);if(blocked)return toast(blocked,'err');
@@ -279,14 +289,14 @@ async function passFailedNode(runId,nodeId,fromEl){
   // actually carries workflowSnapshot.nodes instead of trusting list order.
   const run=cachedRun(runId);
   const node=run?.workflowSnapshot?.nodes?.find(n=>n.id===nodeId);
-  if(!isScriptWorkflowNode(node))return toast('只有失败的脚本节点可以手动通过，AI 节点请补充信息后重试','err');
-  if(!await afConfirm({title:'手动通过确认',message:`确定将「${node?.name||nodeId}」视为通过并继续下游？该节点不会重新执行。`,confirmText:'确认通过'}))return;
+  if(!isScriptWorkflowNode(node))return toast('只有失败的脚本节点可以跳过检查，AI 节点请补充信息后重试','err');
+  if(!await afConfirm({title:'例外放行确认',message:`确定跳过「${node?.name||nodeId}」检查并继续下游？该节点不会重新执行，且将记录为「未验证 / 例外放行」。`,confirmText:'确认跳过并继续',isDanger:true}))return;
   try{
     await api(`/api/runs/${encodeURIComponent(runId)}/pass`,{method:'POST',body:JSON.stringify(withHumanContext({nodeId,context:readHumanContext(fromEl)}))});
-    toast('已手动通过，流程继续','ok');
+    toast('已跳过该检查（记录为例外放行），流程继续','ok');
     startLiveRun(runId);
-    Promise.all([refreshIssues(),refreshRuns(true)]).catch(()=>{});
-    renderApprovals(true);
+    await Promise.all([refreshIssues(),refreshRuns(true)]).catch(()=>{});
+    await renderApprovals();
     if(state.drawerOpen&&state.issueDetailData?.issue)openIssueDetail(state.issueDetailData.issue.id,'sop');
   }catch(e){toast(e.message,'err')}
 }

@@ -58,11 +58,12 @@
       .wb-at-head h1 { font-size: 21px; font-weight: 700; margin: 0 0 6px; display: flex; align-items: center; gap: 10px; }
       .wb-at-head p { margin: 0; font-size: 13px; color: var(--muted, #71717a); line-height: 1.55; max-width: 780px; }
       .wb-at-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-      .wb-at-pill { display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; font-weight: 600; padding: 3px 9px; border-radius: 999px; border: 1px solid var(--line, #e4e4e7); background: var(--panel, #fff); }
-      .wb-at-pill.ok { color: #059669; border-color: rgba(16,185,129,.35); background: rgba(16,185,129,.08); }
-      .wb-at-pill.heal { color: #d97706; border-color: rgba(245,158,11,.4); background: rgba(245,158,11,.1); }
-      .wb-at-pill.err { color: #dc2626; border-color: rgba(239,68,68,.38); background: rgba(239,68,68,.09); }
-      .wb-at-pill.info { color: #2563eb; border-color: rgba(37,99,235,.32); background: rgba(37,99,235,.08); }
+      .wb-at-pill { display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; font-weight: 600; padding: 3px 9px; border-radius: 999px; border: 1px solid var(--hui-border, var(--line, #e4e4e7)); background: var(--hui-surface, var(--panel, #fff)); color: var(--hui-text, var(--fg, #18181b)); }
+      .wb-at-pill.ok { color: var(--hui-success, #059669); border-color: rgba(16,185,129,.38); background: rgba(16,185,129,.12); }
+      .wb-at-pill.heal { color: var(--hui-warning, #d97706); border-color: rgba(245,158,11,.42); background: rgba(245,158,11,.14); }
+      .wb-at-pill.err { color: var(--hui-danger, #dc2626); border-color: rgba(239,68,68,.42); background: rgba(239,68,68,.12); }
+      .wb-at-pill.info { color: var(--hui-accent, #2563eb); border-color: rgba(37,99,235,.38); background: rgba(37,99,235,.12); }
+      .wb-at-item:focus-visible { outline: 2px solid var(--hui-accent, var(--accent, #2563eb)); outline-offset: -2px; }
       .wb-at-kpis { display: grid; grid-template-columns: repeat(5, minmax(150px, 1fr)); gap: 12px; margin-bottom: 18px; }
       @media (max-width: 1024px) { .wb-at-kpis { grid-template-columns: repeat(2, 1fr); } }
       .wb-at-kpi { background: var(--panel, #fff); border: 1px solid var(--line, #e4e4e7); border-radius: 12px; padding: 13px 15px; }
@@ -216,7 +217,7 @@
   async function injectDrift(caseId) {
     if (atState.busy) return;
     atState.busy = true;
-    atState.busyText = '正在模拟单周 UI 改版导致旧选择器失效（保留三维控件数字身份证）…';
+    atState.busyText = '正在基于当前用例生成独立演练副本并模拟定位漂移（不会修改原正式用例）…';
     atState.errorMsg = '';
     render();
     try {
@@ -224,7 +225,10 @@
         method: 'POST',
         body: '{}',
       });
-      atState.toastMsg = `🧪 已模拟 UI 迭代破坏步骤 #${res.mutatedStepIdx} 定位器：${res.oldSelector} → ${res.brokenSelector}。现在点击「▶ 0-Token 极速复放」即可观看真机五步自愈与自动快照！`;
+      if (res.case && res.case.id) {
+        atState.selectedCaseId = res.case.id;
+      }
+      atState.toastMsg = `🧪 已生成独立演练副本（原正式用例未改动）并模拟步骤 #${res.mutatedStepIdx} 定位漂移：${res.oldSelector} → ${res.brokenSelector}。现在点击「▶ 立即跑一遍测试」即可观看自愈演练！`;
       await refreshOverview();
     } catch (e) {
       atState.errorMsg = e.message;
@@ -503,7 +507,7 @@
               <details style="display:inline-block">
                 <summary class="wb-at-btn" style="list-style:none;cursor:pointer">⋯ 演练与管理</summary>
                 <div style="display:flex;gap:6px;margin-top:6px;flex-wrap:wrap">
-                  <button class="wb-at-btn warn" data-at-drift="${esc(tc.id)}" ${atState.busy ? 'disabled' : ''} title="演练模式：故意改坏一个选择器以验证自愈能力（会生成新版本，可回滚）">🧪 演练：模拟页面改版失效</button>
+                  <button class="wb-at-btn warn" data-at-drift="${esc(tc.id)}" ${atState.busy ? 'disabled' : ''} title="演练模式：基于当前用例创建独立演练副本并模拟选择器漂移，不会修改原正式用例">🧪 演练：创建副本模拟改版失效</button>
                   <button class="wb-at-btn danger" data-at-del="${esc(tc.id)}" ${atState.busy ? 'disabled' : ''}>删除用例</button>
                 </div>
               </details>
@@ -587,40 +591,40 @@
     const d = atState.draft;
     return `
       <div class="wb-at-modal-mask" id="wbAtModalMask">
-        <div class="wb-at-modal">
+        <div class="wb-at-modal" role="dialog" aria-modal="true" aria-labelledby="wbAtCreateModalTitle">
           <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
-            <h2 style="margin:0;font-size:17px;">✨ 用一句话新建页面验证用例</h2>
-            <button class="wb-at-btn" id="wbAtCloseModal">关闭</button>
+            <h2 id="wbAtCreateModalTitle" style="margin:0;font-size:17px;">✨ 用一句话新建页面验证用例</h2>
+            <button type="button" class="wb-at-btn" id="wbAtCloseModal" aria-label="关闭新建验证用例弹窗">关闭</button>
           </div>
-          ${atState.errorMsg ? `<div class="wb-at-banner err" style="margin-bottom:12px"><span>⚠️ ${esc(atState.errorMsg)}</span></div>` : ''}
+          ${atState.errorMsg ? `<div class="wb-at-banner err" role="alert" style="margin-bottom:12px"><span>⚠️ ${esc(atState.errorMsg)}</span></div>` : ''}
           <p style="font-size:12.5px;color:var(--muted);margin:0 0 12px;line-height:1.55;">
             填好测试地址和你要验证的功能，系统会自动用真机浏览器跑一遍并保存为可重复执行的验证用例。
           </p>
           <form id="wbAtCreateForm">
             <div class="wb-at-field">
-              <label>用例标题</label>
-              <input name="title" value="${esc(d.title)}" placeholder="例如：登录后提交报销单并核验列表状态" required />
+              <label for="wbAtTitle">用例标题</label>
+              <input id="wbAtTitle" name="title" value="${esc(d.title)}" placeholder="例如：登录后提交报销单并核验列表状态" required />
             </div>
             <div class="wb-at-field">
-              <label>目标站点地址 (URL)</label>
-              <input name="baseUrl" value="${esc(d.baseUrl)}" placeholder="https://your-app.example.com" required />
+              <label for="wbAtBaseUrl">目标站点地址 (URL)</label>
+              <input id="wbAtBaseUrl" name="baseUrl" value="${esc(d.baseUrl)}" placeholder="https://your-app.example.com" required />
             </div>
             <div class="wb-at-field">
-              <label>前置登录态 / 角色状态直接注入路径（可选，跳过繁琐登录页直接进入业务态）</label>
-              <input name="preconditionUrl" value="${esc(d.preconditionUrl)}" placeholder="例如：/auth/dev?id=1&to=admin" />
+              <label for="wbAtPreconditionUrl">前置登录态 / 角色状态直接注入路径（可选，跳过繁琐登录页直接进入业务态）</label>
+              <input id="wbAtPreconditionUrl" name="preconditionUrl" value="${esc(d.preconditionUrl)}" placeholder="例如：/auth/dev?id=1&to=admin" />
             </div>
             <div class="wb-at-field">
-              <label>自然语言验收场景描述（产技测一体契约）</label>
-              <textarea name="naturalRequirement" rows="3" placeholder="描述要验证的页面核心流程、按钮交互或关键业务数据断言…">${esc(d.naturalRequirement)}</textarea>
+              <label for="wbAtNaturalReq">自然语言验收场景描述（产技测一体契约）</label>
+              <textarea id="wbAtNaturalReq" name="naturalRequirement" rows="3" placeholder="描述要验证的页面核心流程、按钮交互或关键业务数据断言…">${esc(d.naturalRequirement)}</textarea>
             </div>
             <div class="wb-at-field">
-              <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+              <label for="wbAtToggleSteps" style="display:flex;align-items:center;gap:6px;cursor:pointer;">
                 <input type="checkbox" id="wbAtToggleSteps" style="width:auto;" ${d.advancedSteps ? 'checked' : ''} />
                 <span>高级：查看或指定确定性原子步骤 JSON（留空则由 AI 自动探测真实页面 DOM 生成）</span>
               </label>
               ${
                 d.advancedSteps
-                  ? `<textarea name="customStepsJson" rows="6" style="font-family:monospace;font-size:12px;margin-top:6px;" placeholder='[{"name":"核验标题","action":"assert_text","primarySelector":"h1","expected":"..."}]'>${esc(d.customStepsJson)}</textarea>`
+                  ? `<textarea id="wbAtCustomSteps" name="customStepsJson" rows="6" style="font-family:monospace;font-size:12px;margin-top:6px;" placeholder='[{"name":"核验标题","action":"assert_text","primarySelector":"h1","expected":"..."}]'>${esc(d.customStepsJson)}</textarea>`
                   : ''
               }
             </div>
@@ -714,7 +718,7 @@
                       ? atState.cases
                           .map(
                             c => `
-                        <div class="wb-at-item ${selectedCase && selectedCase.id === c.id ? 'active' : ''}" data-at-select="${esc(c.id)}">
+                        <div class="wb-at-item ${selectedCase && selectedCase.id === c.id ? 'active' : ''}" data-at-select="${esc(c.id)}" tabindex="0" role="button" aria-pressed="${selectedCase && selectedCase.id === c.id ? 'true' : 'false'}">
                           <div class="wb-at-item-title">
                             <span>${esc(c.title)}</span>
                             <span class="wb-at-pill">Rev ${c.currentRevision || 1}</span>
@@ -762,17 +766,27 @@
     on('#wbAtOpenCreateBtn', () => {
       atState.showCreateModal = true;
       render();
+      const firstInput = root.querySelector('#wbAtTitle');
+      if (firstInput) firstInput.focus();
     });
-    on('#wbAtCloseModal', () => {
+    const closeCreateModal = () => {
       syncDraftInputs(root);
       atState.showCreateModal = false;
       render();
-    });
-    on('#wbAtCancelBtn', () => {
-      syncDraftInputs(root);
-      atState.showCreateModal = false;
-      render();
-    });
+      const trigger = root.querySelector('#wbAtOpenCreateBtn');
+      if (trigger) trigger.focus();
+    };
+    on('#wbAtCloseModal', closeCreateModal);
+    on('#wbAtCancelBtn', closeCreateModal);
+    const modalMask = root.querySelector('#wbAtModalMask');
+    if (modalMask) {
+      modalMask.onkeydown = ev => {
+        if (ev.key === 'Escape') {
+          ev.preventDefault();
+          closeCreateModal();
+        }
+      };
+    }
     on('#wbAtCancelLinkReview', () => {
       window.__wbPendingReviewId = '';
       render();
@@ -788,6 +802,10 @@
         syncDraftInputs(root);
         atState.draft.advancedSteps = !!e.target.checked;
         render();
+        const nextFocus = atState.draft.advancedSteps
+          ? root.querySelector('#wbAtCustomSteps')
+          : root.querySelector('#wbAtToggleSteps');
+        if (nextFocus) nextFocus.focus();
       };
     }
 
@@ -807,9 +825,16 @@
       };
     });
     root.querySelectorAll('[data-at-select]').forEach(el => {
-      el.onclick = () => {
+      const selectItem = () => {
         atState.selectedCaseId = el.dataset.atSelect;
         render();
+      };
+      el.onclick = selectItem;
+      el.onkeydown = ev => {
+        if (ev.key === 'Enter' || ev.key === ' ') {
+          ev.preventDefault();
+          selectItem();
+        }
       };
     });
     root.querySelectorAll('[data-at-jump-case]').forEach(el => {

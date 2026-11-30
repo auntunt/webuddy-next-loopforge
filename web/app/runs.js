@@ -1216,6 +1216,18 @@ function bindRunDetailTabs(run,host){
 }
 function renderRunDetail(r){
   const host=$('#runDetail');if(!r){host.innerHTML='<div class="empty-properties"><div>◷</div><b>选择一次运行</b><p>节点状态、产物和执行轨迹会显示在这里</p></div>';delete host.dataset.runId;delete host.dataset.nodeId;return}
+  let savedHumanContext=null;
+  if(host.dataset.runId===r.id){
+    const existingTa=host.querySelector('textarea[data-human-context]');
+    if(existingTa&&(existingTa.value||document.activeElement===existingTa)){
+      savedHumanContext={
+        value:existingTa.value,
+        focused:document.activeElement===existingTa,
+        selStart:typeof existingTa.selectionStart==='number'?existingTa.selectionStart:existingTa.value.length,
+        selEnd:typeof existingTa.selectionEnd==='number'?existingTa.selectionEnd:existingTa.value.length,
+      };
+    }
+  }
   if(host.dataset.runId&&host.dataset.runId!==r.id){
     resetRunScroll(r.id);
     state.runPreview=null;
@@ -1289,6 +1301,16 @@ function renderRunDetail(r){
   bindChildSOPActions(host,r,pg);
   bindRunEvalPane(r,host);
   if(runDetailTab==='eval')loadRunEval(r.id);
+  if(savedHumanContext){
+    const restoredTa=host.querySelector('textarea[data-human-context]');
+    if(restoredTa){
+      restoredTa.value=savedHumanContext.value;
+      if(savedHumanContext.focused){
+        restoredTa.focus();
+        try{restoredTa.setSelectionRange(savedHumanContext.selStart,savedHumanContext.selEnd)}catch(_){}
+      }
+    }
+  }
 }
 function fallbackCopyText(value){const ta=document.createElement('textarea');ta.value=value;ta.setAttribute('readonly','');ta.style.cssText='position:fixed;top:-9999px;left:-9999px';document.body.appendChild(ta);ta.select();let ok=false;try{ok=document.execCommand('copy')}catch(e){ok=false}document.body.removeChild(ta);return ok}
 async function copyText(value,message){if(navigator.clipboard&&window.isSecureContext){try{await navigator.clipboard.writeText(value);toast(message);return}catch(e){}}toast(fallbackCopyText(value)?message:'复制失败，请手动复制')}

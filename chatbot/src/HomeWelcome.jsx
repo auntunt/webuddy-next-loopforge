@@ -67,7 +67,7 @@ const quickEntries = [
   },
 ];
 
-export default function HomeWelcome({ onOpenView }) {
+export default function HomeWelcome({ onOpenView, hasProjects = true, onCreateProject }) {
   return (
     <div className="welcome home-welcome">
       <div className="home-welcome-lockup">
@@ -87,6 +87,50 @@ export default function HomeWelcome({ onOpenView }) {
           </p>
         </div>
       </div>
+      {!hasProjects && typeof onCreateProject === "function" ? (
+        <div
+          className="home-zero-project-banner"
+          role="status"
+          style={{
+            marginTop: 18,
+            padding: "12px 16px",
+            borderRadius: 12,
+            border: "1px solid var(--accent, #684ce9)",
+            background: "var(--surface, #fff)",
+            color: "var(--text, #191c1f)",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 12,
+            flexWrap: "wrap",
+            width: "100%",
+            maxWidth: 720,
+          }}
+        >
+          <div style={{ fontSize: 13, lineHeight: 1.5 }}>
+            <strong>还没有接入项目</strong>
+            <div style={{ color: "var(--muted, #5f6368)", fontSize: 12.5 }}>
+              先新建项目并连接 GitHub 仓库或上传代码包，即可马上使用知识库、代码审查与功能验证。
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onCreateProject}
+            style={{
+              padding: "7px 14px",
+              borderRadius: 8,
+              border: "none",
+              background: "var(--accent, #684ce9)",
+              color: "var(--on-accent, #fff)",
+              fontSize: 12.5,
+              fontWeight: 600,
+              cursor: "pointer",
+            }}
+          >
+            ⚡ 新建 / 导入项目 →
+          </button>
+        </div>
+      ) : null}
       {typeof onOpenView === "function" ? (
         <div
           className="home-quick-grid"
@@ -96,21 +140,22 @@ export default function HomeWelcome({ onOpenView }) {
             gap: 12,
             width: "100%",
             maxWidth: 720,
-            marginTop: 22,
+            marginTop: 18,
           }}
         >
           {quickEntries.map((item) => (
             <button
               key={item.view}
               type="button"
-              onClick={() => onOpenView(item.view)}
+              data-home-entry={item.view}
+              onClick={() => (!hasProjects && typeof onCreateProject === "function" ? onCreateProject() : onOpenView(item.view))}
               style={{
                 textAlign: "left",
                 padding: "14px 16px",
                 borderRadius: 12,
-                border: "1px solid var(--border, var(--hui-border, #e2e8f0))",
+                border: "1px solid var(--line, var(--hui-border, #e2e8f0))",
                 background: "var(--surface, var(--hui-surface, #fff))",
-                color: "var(--text, var(--hui-text, #18181b))",
+                color: "var(--text, var(--hui-text, #191c1f))",
                 cursor: "pointer",
                 display: "flex",
                 flexDirection: "column",
@@ -122,11 +167,11 @@ export default function HomeWelcome({ onOpenView }) {
                 <span style={{ marginRight: 6 }}>{item.icon}</span>
                 {item.title}
               </div>
-              <div style={{ fontSize: 12.5, color: "var(--muted, var(--hui-muted, #64748b))", lineHeight: 1.5 }}>
+              <div style={{ fontSize: 12.5, color: "var(--muted, #5f6368)", lineHeight: 1.5 }}>
                 {item.desc}
               </div>
-              <div style={{ fontSize: 12, fontWeight: 600, color: "var(--accent, var(--hui-accent, #684ce9))", marginTop: "auto", paddingTop: 4 }}>
-                {item.cta}
+              <div style={{ fontSize: 12, fontWeight: 600, color: "var(--accent, #684ce9)", marginTop: "auto", paddingTop: 4 }}>
+                {!hasProjects ? "先导入项目 →" : item.cta}
               </div>
             </button>
           ))}

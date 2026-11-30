@@ -7,6 +7,7 @@
     mode: 'minimized', // minimized | panel
     tasks: [],
     chatRunning: [],
+    sopRuns: [],
     reviews: [],
     dismissedDone: {},
     lastRunningIds: new Set(),
@@ -114,10 +115,10 @@
         max-width: calc(100vw - 32px);
         max-height: 440px;
         border-radius: 14px;
-        border: 1px solid #cbd5e1;
-        background: #ffffff;
-        color: #0f172a;
-        box-shadow: 0 14px 36px rgba(15, 23, 42, 0.18);
+        border: 1px solid var(--hui-border, var(--line, #cbd5e1));
+        background: var(--hui-surface, var(--panel, #ffffff));
+        color: var(--hui-text, var(--fg, #0f172a));
+        box-shadow: 0 14px 36px rgba(15, 23, 42, 0.22);
         overflow: hidden;
         display: flex;
         flex-direction: column;
@@ -127,7 +128,7 @@
         align-items: center;
         justify-content: space-between;
         padding: 11px 14px;
-        background: #0f172a;
+        background: var(--hui-text-strong, #0f172a);
         color: #f8fafc;
         font-size: 13px;
         font-weight: 600;
@@ -137,16 +138,31 @@
         overflow-y: auto;
         display: grid;
         gap: 8px;
-        background: #f8fafc;
+        background: var(--hui-canvas, var(--bg, #f8fafc));
       }
       .wb-live-item {
-        background: #ffffff;
-        border: 1px solid #e2e8f0;
+        background: var(--hui-surface, var(--panel, #ffffff));
+        border: 1px solid var(--hui-border, var(--line, #e2e8f0));
+        color: var(--hui-text, var(--fg, #0f172a));
         border-radius: 10px;
         padding: 9px 11px;
         font-size: 12px;
       }
+      .wb-live-item-title { font-size: 12.5px; color: var(--hui-text, var(--fg, #0f172a)); }
+      .wb-live-item-progress { color: var(--hui-muted, var(--muted, #475569)); margin-bottom: 4px; }
+      .wb-live-item-detail { color: var(--hui-muted, var(--muted, #64748b)); font-size: 11px; margin-bottom: 5px; }
+      .wb-live-item-meta { font-size: 11px; color: var(--hui-muted, var(--muted, #94a3b8)); }
+      .wb-live-jump-btn {
+        border: 1px solid var(--hui-border, var(--line, #cbd5e1));
+        background: var(--hui-surface, var(--panel, #fff));
+        color: var(--hui-text, var(--fg, #334155));
+        border-radius: 6px;
+        padding: 2px 8px;
+        font-size: 11px;
+        cursor: pointer;
+      }
       .wb-live-item.running { border-left: 3px solid #4f46e5; }
+      .wb-live-item.waiting { border-left: 3px solid #d97706; }
       .wb-live-item.done { border-left: 3px solid #16a34a; }
       .wb-live-item.error { border-left: 3px solid #dc2626; }
     `;
@@ -155,16 +171,24 @@
 
   function combinedTasks() {
     const list = [];
-    (fState.tasks || []).forEach(t => list.push(t));
-    (fState.chatRunning || []).forEach(t => list.push(t));
+    const seen = new Set();
+    const pushUnique = t => {
+      if (!t || !t.id || seen.has(t.id)) return;
+      seen.add(t.id);
+      list.push(t);
+    };
+    (fState.tasks || []).forEach(pushUnique);
+    (fState.sopRuns || []).forEach(pushUnique);
+    (fState.chatRunning || []).forEach(pushUnique);
     return list;
   }
 
   async function refreshFloating() {
     try {
-      const [taskRes, sessRes] = await Promise.all([
+      const [taskRes, sessRes, runsRes] = await Promise.all([
         reqJSON('/api/webuddy/tasks/active').catch(() => null),
         reqJSON('/api/assistant/sessions').catch(() => null),
+        reqJSON('/api/runs').catch(() => null),
       ]);
 
       if (taskRes && Array.isArray(taskRes.tasks)) {
@@ -182,6 +206,32 @@
         fState.lastRunningIds = nextRunning;
         fState.tasks = taskRes.tasks;
       }
+
+      const activeSopRuns = [];
+      const runsArr = Array.isArray(runsRes) ? runsRes : (Array.isArray(runsRes?.runs) ? runsRes.runs : (window.state?.data?.runs || []));
+      const nowMs = Date.now();
+      runsArr.forEach(r => {
+        if (!r || !r.id) return;
+        const st = String(r.status || '');
+        const isRunning = st === 'running' || st === 'queued';
+        const isWaiting = st === 'waiting' || st === 'waiting_approval';
+        const updatedMs = r.updatedAt ? Date.parse(r.updatedAt) : (r.createdAt ? Date.parse(r.createdAt) : 0);
+        const isRecentFailed = st === 'failed' && (!updatedMs || (nowMs - updatedMs) < 30 * 60 * 1000);
+        if (!isRunning && !isWaiting && !isRecentFailed) return;
+        const elapsed = r.createdAt ? Math.max(0, Math.floor((nowMs - Date.parse(r.createdAt)) / 1000)) : 0;
+        activeSopRuns.push({
+          id: 'sop-run-' + r.id,
+          kind: 'sop_run',
+          projectId: r.projectId || r.executionContext?.projectId || '',
+          projectName: r.projectId || r.executionContext?.projectId || 'SOP',
+          title: 'SOP：' + (r.workflowName || r.workflowId || r.input || r.id.slice(-8)),
+          status: isRunning ? 'running' : (isWaiting ? 'waiting' : 'error'),
+          progress: isRunning ? 'SOP 流程执行中' : (isWaiting ? '等待人工审批 / 确认' : (r.error || 'SOP 执行失败，请前往处理')),
+          urlHash: isWaiting ? '#/approvals' : '#/runs/' + encodeURIComponent(r.id),
+          elapsedSec: isRunning ? elapsed : 0,
+        });
+      });
+      fState.sopRuns = activeSopRuns.slice(0, 12);
 
       const activeChats = [];
       const sessions = Array.isArray(sessRes?.sessions) ? sessRes.sessions : (Array.isArray(sessRes) ? sessRes : []);
@@ -213,9 +263,12 @@
     const host = ensureHost();
     const all = combinedTasks();
     const running = all.filter(t => t.status === 'running');
-    const recentDone = all.filter(t => t.status !== 'running' && !fState.dismissedDone[t.id]);
+    const waiting = all.filter(t => t.status === 'waiting');
+    const active = [...running, ...waiting];
+    const recentDone = all.filter(t => t.status !== 'running' && t.status !== 'waiting' && !fState.dismissedDone[t.id]);
+    const visible = [...active, ...recentDone];
 
-    if (running.length === 0 && recentDone.length === 0) {
+    if (visible.length === 0) {
       host.className = '';
       host.innerHTML = '';
       return;
@@ -224,16 +277,16 @@
     host.className = 'wb-live-dock';
 
     if (fState.mode === 'minimized') {
-      const top = running[0] || recentDone[0];
-      const isDone = running.length === 0;
+      const top = running[0] || waiting[0] || recentDone[0];
+      const isDone = active.length === 0;
       const label = isDone
         ? (top.status === 'error' ? '⚠️ 任务异常 · ' : '✅ 已完成 · ') + top.title
-        : top.title + (top.elapsedSec > 0 ? ' · ' + fmtSec(top.elapsedSec) : '');
+        : (top.status === 'waiting' ? '⏸ 待确认 · ' : '') + top.title + (top.elapsedSec > 0 ? ' · ' + fmtSec(top.elapsedSec) : '');
       host.innerHTML =
         '<button type="button" class="wb-live-pill' + (isDone ? ' is-done' : '') + '" id="wbLivePillBtn" title="点击展开后台活跃任务（不阻塞当前工作）">' +
           '<span class="wb-live-dot"></span>' +
           '<span class="wb-live-pill-text">' + esc(label) + '</span>' +
-          (running.length > 0 ? '<span class="wb-live-badge">' + running.length + ' 进行中</span>' : '') +
+          (active.length > 0 ? '<span class="wb-live-badge">' + active.length + ' 活跃</span>' : '') +
         '</button>';
       host.querySelector('#wbLivePillBtn')?.addEventListener('click', () => {
         fState.mode = 'panel';
@@ -242,23 +295,25 @@
       return;
     }
 
-    const itemsHTML = all.map(t => {
+    const itemsHTML = visible.map(t => {
       const stLabel = t.status === 'running'
         ? '<span style="color:#4f46e5;font-weight:600">● 执行中' + (t.elapsedSec > 0 ? ' · ' + fmtSec(t.elapsedSec) : '') + '</span>'
-        : t.status === 'done'
-          ? '<span style="color:#15803d;font-weight:600">✓ 已完成</span>'
-          : '<span style="color:#dc2626;font-weight:600">✕ 异常</span>';
+        : t.status === 'waiting'
+          ? '<span style="color:#d97706;font-weight:600">⏸ 待确认</span>'
+          : t.status === 'done'
+            ? '<span style="color:#15803d;font-weight:600">✓ 已完成</span>'
+            : '<span style="color:#dc2626;font-weight:600">✕ 异常</span>';
       return (
         '<div class="wb-live-item ' + esc(t.status) + '">' +
           '<div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:4px">' +
-            '<strong style="font-size:12.5px;color:#0f172a">' + esc(t.title) + '</strong>' +
+            '<strong class="wb-live-item-title">' + esc(t.title) + '</strong>' +
             stLabel +
           '</div>' +
-          (t.progress ? '<div style="color:#475569;margin-bottom:4px">' + esc(t.progress) + '</div>' : '') +
-          (t.detail ? '<div style="color:#64748b;font-size:11px;margin-bottom:5px">' + esc(t.detail) + '</div>' : '') +
+          (t.progress ? '<div class="wb-live-item-progress">' + esc(t.progress) + '</div>' : '') +
+          (t.detail ? '<div class="wb-live-item-detail">' + esc(t.detail) + '</div>' : '') +
           '<div style="display:flex;justify-content:space-between;align-items:center;gap:6px">' +
-            '<span style="font-size:11px;color:#94a3b8">' + esc(t.projectName || t.projectId || '') + '</span>' +
-            (t.urlHash ? '<button type="button" data-wb-jump="' + esc(t.urlHash) + '" style="border:1px solid #cbd5e1;background:#fff;border-radius:6px;padding:2px 8px;font-size:11px;cursor:pointer;color:#334155">前往查看 ↗</button>' : '') +
+            '<span class="wb-live-item-meta">' + esc(t.projectName || t.projectId || '') + '</span>' +
+            (t.urlHash ? '<button type="button" class="wb-live-jump-btn" data-wb-jump="' + esc(t.urlHash) + '">前往查看 ↗</button>' : '') +
           '</div>' +
         '</div>'
       );
@@ -267,7 +322,7 @@
     host.innerHTML =
       '<div class="wb-live-panel">' +
         '<div class="wb-live-panel-head">' +
-          '<span>⚡ 后台活跃任务（' + running.length + ' 进行中）</span>' +
+          '<span>⚡ 后台活跃任务（' + active.length + ' 活跃）</span>' +
           '<div style="display:flex;gap:6px">' +
             (recentDone.length > 0 ? '<button type="button" id="wbLiveClearDone" style="border:none;background:rgba(255,255,255,0.14);color:#e2e8f0;border-radius:6px;padding:2px 8px;font-size:11px;cursor:pointer">清除已完成</button>' : '') +
             '<button type="button" id="wbLiveMinBtn" style="border:none;background:rgba(255,255,255,0.14);color:#f8fafc;border-radius:6px;padding:2px 8px;font-size:11px;cursor:pointer">收起</button>' +
@@ -282,7 +337,7 @@
     });
     host.querySelector('#wbLiveClearDone')?.addEventListener('click', () => {
       recentDone.forEach(t => { fState.dismissedDone[t.id] = true; });
-      if (running.length === 0) fState.mode = 'minimized';
+      if (active.length === 0) fState.mode = 'minimized';
       renderDock();
     });
     host.querySelectorAll('[data-wb-jump]').forEach(btn => {

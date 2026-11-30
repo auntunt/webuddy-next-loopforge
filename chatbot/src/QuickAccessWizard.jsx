@@ -682,6 +682,8 @@ async function provisionFallbackProjectSOP(projectId, workflowId, owner) {
 
 export default function QuickAccessWizard({
   open,
+  initialProjectMode = "auto",
+  runners = [],
   user,
   projects = [],
   projectId = "",
@@ -906,7 +908,7 @@ export default function QuickAccessWizard({
         const mine = nextProjects.filter((project) => canChatInProject(project, actor));
         const preferred =
           mine.find((project) => project.id === projectId) || mine[0] || null;
-        if (preferred) {
+        if (initialProjectMode !== "create" && preferred) {
           setProjectMode("existing");
           setSelectedProjectId(preferred.id);
           const ownedSop = nextWorkflows.find(
@@ -1088,7 +1090,8 @@ export default function QuickAccessWizard({
   const selectedRepo = (bindRepoNow && parsedRepo) || parseGongfengRepo(defaultRepo?.cloneUrl, gongfengHost);
   const repoAccess = gitAccess(selectedRepo);
   const readyCLIs = EXECUTORS.filter(cli => personalEngineConfigured(storedUser, cli.id));
-  const cliReady = readyCLIs.length > 0 || Boolean(sponsoredModel);
+  const hasOnlineRunner = Array.isArray(runners) && runners.some(r => r && (r.online || r.status === "online"));
+  const cliReady = readyCLIs.length > 0 || Boolean(sponsoredModel) || (Array.isArray(sponsoredModels) && sponsoredModels.length > 0) || hasOnlineRunner;
   const nodes =
     activeWorkflow?.nodes?.filter((node) => node.type === "agent") ||
     FALLBACK_NODES;
@@ -1674,12 +1677,12 @@ export default function QuickAccessWizard({
                           <StatusPill ok={gitHubReady} />
                         </header>
                         <div className="qa-cred-body">
-                          <button type="button" className="qa-btn qa-btn-primary qa-btn-sm" disabled={verifyingGit} onClick={() => openCredentialSettings("gitToken")}>
+                          <button type="button" className="qa-btn qa-btn-primary qa-btn-sm" disabled={verifyingGit} onClick={() => openCredentialSettings("gitToken", undefined, { returnToQuickAccess: true })}>
                             {gitHubReady ? "管理 GitHub 授权" : "连接 GitHub"}
                           </button>
                           <p className="qa-hint">在个人配置中完成授权，返回后继续。</p>
-                          <p className="qa-hint">GitLab 等 SSH 仓库：<button type="button" className="qa-link-btn" disabled={verifyingGit} onClick={() => openCredentialSettings("gitSshKey")}>{storedUser?.gitSshKeyConfigured ? "管理 Git SSH 密钥" : "配置 Git SSH 密钥"}</button></p>
-                          <p className="qa-hint">GitLab、GitHub Enterprise 等 HTTPS 主机：<button type="button" className="qa-link-btn" disabled={verifyingGit} onClick={() => openCredentialSettings("gitHttpCredentials")}>{storedUser?.gitHttpCredentialsConfigured ? "管理 Git 访问令牌" : "配置 Git 访问令牌"}</button></p>
+                          <p className="qa-hint">GitLab 等 SSH 仓库：<button type="button" className="qa-link-btn" disabled={verifyingGit} onClick={() => openCredentialSettings("gitSshKey", undefined, { returnToQuickAccess: true })}>{storedUser?.gitSshKeyConfigured ? "管理 Git SSH 密钥" : "配置 Git SSH 密钥"}</button></p>
+                          <p className="qa-hint">GitLab、GitHub Enterprise 等 HTTPS 主机：<button type="button" className="qa-link-btn" disabled={verifyingGit} onClick={() => openCredentialSettings("gitHttpCredentials", undefined, { returnToQuickAccess: true })}>{storedUser?.gitHttpCredentialsConfigured ? "管理 Git 访问令牌" : "配置 Git 访问令牌"}</button></p>
                           <details>
                             <summary>使用访问令牌（高级）</summary>
                             <div className="qa-input-row">

@@ -180,7 +180,7 @@ export function credentialHint(text) {
 
 export function openCredentialSettings(field, sshRemote, { returnToQuickAccess = false } = {}) {
   const credential = field === "executors" || Object.hasOwn(CREDENTIALS, field) ? field : "";
-  const resume = credential === "executors" && returnToQuickAccess;
+  const resume = Boolean(credential) && returnToQuickAccess;
   if (window.parent !== window) {
     window.parent.postMessage(
       {

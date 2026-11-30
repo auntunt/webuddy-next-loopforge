@@ -31,8 +31,10 @@ function reqProjectRepositories(){
 function fillReqRepository(){
   const host=$('#reqRepository');
   if(!host)return;
-  // 默认全选项目下所有仓库
-  host.dataset.ids=JSON.stringify(reqProjectRepositories().map(r=>r.id));
+  const repos=reqProjectRepositories();
+  const defId=currentProject()?.defaultRepositoryId||'';
+  const picked=repos.find(r=>r.id===defId)||repos[0]||null;
+  host.dataset.ids=JSON.stringify(picked?[picked.id]:[]);
   renderReqRepositoryPicker();
 }
 function selectedReqRepositoryIds(){
@@ -254,16 +256,29 @@ function requirementComposerBusy(){
 function requirementComposerDirty(){
   return requirementComposerBusy()||!!reqDescription();
 }
-function persistRequirementComposer(){
+function reqDraftOwnerKey(){
+  const uid=state.currentUser&&!state.currentUser.isGuest?String(state.currentUser.id||''):'guest';
+  const tid=String(state.data?.activeTenantId||'default');
+  return `${uid}::${tid}`;
+}
+function reqDraftStorageKey(pid){
+  const projectId=String(pid||currentProject()?.id||'__none__');
+  return `agentflow.requirementComposer.v2.${reqDraftOwnerKey()}.${projectId}`;
+}
+function persistRequirementComposer(forceClosed=false){
   const modal=$('#requirementModal');
   if(!modal)return;
-  if(!requirementComposerOpen()&&!requirementComposerDirty()){
-    try{sessionStorage.removeItem('agentflow.requirementComposer')}catch{}
+  const isOpen=!forceClosed&&requirementComposerOpen();
+  const hasContent=!!reqDescription()||!!selectedReqBaseBranch();
+  if(!isOpen&&!hasContent){
+    clearRequirementComposer();
     return;
   }
+  const projectId=currentProject()?.id||'';
   const draft={
-    open:requirementComposerOpen(),
-    projectId:currentProject()?.id||'',
+    open:isOpen,
+    owner:reqDraftOwnerKey(),
+    projectId,
     input:$('#chatInput')?.value||'',
     target:state.reqTarget||'local',
     delivery:reqUsesSOP()?'sop':'none',
@@ -271,10 +286,15 @@ function persistRequirementComposer(){
     baseBranch:selectedReqBaseBranch(),
     workflowId:selectedReqWorkflowId(),
     playbookId:selectedReqPlaybookId(),
+    updatedAt:Date.now(),
   };
+  try{localStorage.setItem(reqDraftStorageKey(projectId),JSON.stringify(draft))}catch{}
   try{sessionStorage.setItem('agentflow.requirementComposer',JSON.stringify(draft))}catch{}
 }
-function clearRequirementComposer(){
+function clearRequirementComposer(pid){
+  const projectId=String(pid||currentProject()?.id||'');
+  try{localStorage.removeItem(reqDraftStorageKey(projectId))}catch{}
+  try{localStorage.removeItem('webuddy.reqDraft.'+(projectId||'__default__'))}catch{}
   try{sessionStorage.removeItem('agentflow.requirementComposer')}catch{}
 }
 function resetRequirementComposer(){
@@ -285,11 +305,22 @@ function resetRequirementComposer(){
   updateReqCharCount();
   renderReqFooter();
 }
-function readRequirementComposerDraft(){
+function readRequirementComposerDraft(pid){
+  const projectId=String(pid||currentProject()?.id||'');
+  const owner=reqDraftOwnerKey();
   try{
-    const raw=JSON.parse(sessionStorage.getItem('agentflow.requirementComposer')||'');
-    return raw&&typeof raw==='object'?raw:null;
-  }catch{return null}
+    const sRaw=JSON.parse(sessionStorage.getItem('agentflow.requirementComposer')||'null');
+    if(sRaw&&typeof sRaw==='object'){
+      const ownerOk=!sRaw.owner||sRaw.owner===owner;
+      const projOk=!projectId||!sRaw.projectId||sRaw.projectId===projectId;
+      if(ownerOk&&projOk)return sRaw;
+    }
+  }catch{}
+  try{
+    const raw=JSON.parse(localStorage.getItem(reqDraftStorageKey(projectId))||'null');
+    if(raw&&typeof raw==='object'&&raw.owner===owner&&raw.projectId===projectId)return raw;
+  }catch{}
+  return null;
 }
 function applyRequirementComposerDraft(raw){
   state.reqTarget=raw.target==='tapd'?'tapd':'local';
@@ -315,15 +346,8 @@ function restoreRequirementComposer(){
 }
 async function closeRequirementComposer(){
   if(requirementComposerBusy())return toast('正在建单，请稍候');
+  persistRequirementComposer(true);
   $('#requirementModal').classList.remove('open');
-  // Preserve draft by projectId so closing or pressing Esc never loses typed text.
-  try{
-    const pid=state.projectFilter||'__default__';
-    const text=($('#chatInput')?.value||'').trim();
-    if(text)localStorage.setItem('webuddy.reqDraft.'+pid,JSON.stringify({text,updatedAt:Date.now()}));
-    else localStorage.removeItem('webuddy.reqDraft.'+pid);
-  }catch(_){}
-  clearRequirementComposer();
 }
 function openRequirementWizard(){
   if(!(state.data.projects||[]).length){switchView('projects');return toast('请先创建项目')}
@@ -332,12 +356,10 @@ function openRequirementWizard(){
     return;
   }
   resetRequirementComposer();
-  clearRequirementComposer();
-  try{
-    const pid=state.projectFilter||'__default__';
-    const saved=JSON.parse(localStorage.getItem('webuddy.reqDraft.'+pid)||'null');
-    if(saved&&saved.text&&$('#chatInput')){$('#chatInput').value=saved.text;updateReqCharCount()}
-  }catch(_){}
+  const saved=readRequirementComposerDraft();
+  if(saved&&(saved.input||saved.baseBranch)){
+    applyRequirementComposerDraft(saved);
+  }
   $('#requirementModal').classList.add('open');
   persistRequirementComposer();
   setTimeout(()=>$('#chatInput').focus(),0);
@@ -441,7 +463,7 @@ async function createIssueFromChat(target,mode){
     renderIssues();
     if(syncError)toast('已在平台建单，TAPD 同步失败：'+syncError,'err');
     else if(target==='tapd')toast(`已创建需求并同步 TAPD ${issue.externalRef?.externalId||''}`,'ok');
-    else toast(toChat?'已创建需求，在对话里继续澄清':(useSOP?'已在平台创建需求，可在详情里触发 SOP':'已创建需求（不使用 SOP）'),'ok');
+    else toast(toChat?'已创建需求，在对话里继续澄清':(useSOP?'任务已保存（尚未自动启动），可在详情里触发 SOP 开始执行':'已创建需求（不使用 SOP）'),'ok');
     if(toChat)openIssueInChat(issue);
     else openIssueDetail(issue.id);
   }catch(err){toast(err.message,'err')}

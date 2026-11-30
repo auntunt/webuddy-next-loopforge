@@ -1828,14 +1828,15 @@ func (h *webuddyAutoTestHandlers) runSuiteHandler(c *gin.Context) {
 }
 
 // POST /api/webuddy/autotest/cases/:id/inject-drift
-// 1-Click Weekly UI Refactor Drill: mutates a step's PrimarySelector while keeping its 3D ElementPortrait intact!
+// 1-Click Weekly UI Refactor Drill: creates an isolated drill copy and mutates ONLY the copy's
+// PrimarySelector while keeping the original production case completely untouched.
 func (h *webuddyAutoTestHandlers) injectUIDriftHandler(c *gin.Context) {
-	tc, ok := defaultAutoTestStore.getCase(strings.TrimSpace(c.Param("id")))
+	orig, ok := defaultAutoTestStore.getCase(strings.TrimSpace(c.Param("id")))
 	if !ok {
 		c.JSON(http.StatusNotFound, gin.H{"error": "未找到该测试用例"})
 		return
 	}
-	_, _, actor, permOK := h.resolveTenantAndProject(c, tc.ProjectID, true)
+	_, _, actor, permOK := h.resolveTenantAndProject(c, orig.ProjectID, true)
 	if !permOK {
 		return
 	}
@@ -1846,10 +1847,10 @@ func (h *webuddyAutoTestHandlers) injectUIDriftHandler(c *gin.Context) {
 	_ = c.ShouldBindJSON(&body)
 
 	targetIdx := -1
-	if body.StepIndex > 0 && body.StepIndex <= len(tc.Steps) && tc.Steps[body.StepIndex-1].Portrait != nil {
+	if body.StepIndex > 0 && body.StepIndex <= len(orig.Steps) && orig.Steps[body.StepIndex-1].Portrait != nil {
 		targetIdx = body.StepIndex - 1
 	} else {
-		for i, st := range tc.Steps {
+		for i, st := range orig.Steps {
 			if st.Portrait != nil && (st.Action == "click" || st.Action == "assert_text" || st.Action == "fill") && st.PrimarySelector != "" {
 				targetIdx = i
 				break
@@ -1860,27 +1861,47 @@ func (h *webuddyAutoTestHandlers) injectUIDriftHandler(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "当前用例尚未采集带三维控件画像的选择器步骤，请先生成或运行一次固化"})
 		return
 	}
-	oldSel := tc.Steps[targetIdx].PrimarySelector
+	oldSel := orig.Steps[targetIdx].PrimarySelector
 	brokenSel := strings.TrimSpace(body.BrokenValue)
 	if brokenSel == "" {
 		brokenSel = fmt.Sprintf("#legacy-ui-v1-stale-%d", time.Now().Unix()%1000)
 	}
-	tc.Steps[targetIdx].PrimarySelector = brokenSel
-	tc.CurrentRevision++
+
 	now := time.Now().UTC()
-	tc.UpdatedAt = now
-	tc.Revisions = append(tc.Revisions, AutoTestRevision{
-		Revision:  tc.CurrentRevision,
-		Reason:    "模拟业务单周迭代导致旧选择器失效（自愈演练）",
+	drillSteps := cloneAutoTestSteps(orig.Steps)
+	drillSteps[targetIdx].PrimarySelector = brokenSel
+
+	drillRevs := make([]AutoTestRevision, 0, len(orig.Revisions)+1)
+	for _, rv := range orig.Revisions {
+		rvCopy := rv
+		rvCopy.Steps = cloneAutoTestSteps(rv.Steps)
+		drillRevs = append(drillRevs, rvCopy)
+	}
+	drillCase := orig
+	drillCase.ID = fmt.Sprintf("%s-drill-%d", orig.ID, now.UnixNano()%1000000)
+	drillCase.Title = "[演练副本] " + strings.TrimPrefix(orig.Title, "[演练副本] ")
+	drillCase.Steps = drillSteps
+	drillCase.CurrentRevision = orig.CurrentRevision + 1
+	drillCase.CreatedAt = now
+	drillCase.UpdatedAt = now
+	drillCase.LastRunID = ""
+	drillCase.LastStatus = ""
+	drillCase.Stats = AutoTestCaseStats{}
+	drillCase.Revisions = append(drillRevs, AutoTestRevision{
+		Revision:  drillCase.CurrentRevision,
+		Reason:    "模拟业务单周迭代导致旧选择器失效（独立演练副本，原用例未修改）",
 		Author:    actor,
-		DiffNote:  fmt.Sprintf("演练注入定位漂移：`%s` → `%s`（保留三维控件数字身份证）", oldSel, brokenSel),
-		Steps:     cloneAutoTestSteps(tc.Steps),
+		DiffNote:  fmt.Sprintf("演练副本注入定位漂移：`%s` → `%s`（保留三维控件数字身份证，来源用例 %s）", oldSel, brokenSel, orig.ID),
+		Steps:     cloneAutoTestSteps(drillSteps),
 		CreatedAt: now,
 	})
-	_ = defaultAutoTestStore.putCase(tc)
+	_ = defaultAutoTestStore.putCase(drillCase)
 	c.JSON(http.StatusOK, gin.H{
 		"ok":             true,
-		"case":           tc,
+		"isDrillCopy":    true,
+		"sourceCaseId":   orig.ID,
+		"drillCaseId":    drillCase.ID,
+		"case":           drillCase,
 		"mutatedStepIdx": targetIdx + 1,
 		"oldSelector":    oldSel,
 		"brokenSelector": brokenSel,

@@ -11,9 +11,21 @@ test('codereview.js enforces strict quick-approve, base:L parsing, sessionStorag
   assert.doesNotMatch(src, /cursor:\/\//, 'must not render cursor:// links');
   assert.doesNotMatch(src, /vscode:\/\//, 'must not render vscode:// links');
 
-  // 2. Quick-approve strictly requires not-stale + not-rejected + not-superseded + complete + pass + 0 blocking + 0 uncovered + non-author
-  assert.match(src, /const canQuickApprove = !isStale && !isRejected && !isSuperseded && r\.complete && r\.verdict === 'pass' && blockingList\.length === 0 && !\(r\.uncovered \|\| \[\]\)\.length && !isAuthorSelf/);
+  // 2. Unified deliverable gate strictly requires not-merged + not-stale + not-rejected + not-superseded + complete/covered + pass + qualifying peer signoff + 0 blocking
+  assert.match(src, /const hasUncovered = !r\.complete \|\| \(r\.uncovered \|\| \[\]\)\.length > 0;/);
+  assert.match(src, /const canDeliverPR = Boolean\(!isMerged && !isStale && !isRejected && !isSuperseded && !hasUncovered && r\.verdict === 'pass' && hasCurrentFb && blockingList\.length === 0\);/);
+  assert.doesNotMatch(src, /const canQuickApprove\b/, 'dead canQuickApprove must be removed');
   assert.match(src, /if \(reviewedSet\.size === 0\)/, 'quick approve must require at least 1 reviewed file');
+  // AIUX 05: merged & superseded reviews must not show active feedback form
+  assert.match(src, /isMerged[\s\S]{0,160}已合入主分支/, 'merged reviews must render completed card instead of active feedback form');
+  assert.match(src, /isSuperseded[\s\S]{0,160}已被更新的复审取代/, 'superseded reviews must disable active feedback form');
+  // AIUX 06: real backend DTO (status=succeeded + st.review.id) + rereviewPending lock + sessionStorage persistence
+  assert.match(src, /st && st\.review && st\.review\.id/, 'pollCodeReviewJob must read real backend DTO st.review.id');
+  assert.match(src, /status === 'succeeded'/, 'pollCodeReviewJob must handle backend status=succeeded');
+  assert.match(src, /crState\.rereviewPending/, 'rereview must prevent double-click submissions');
+  // AIUX 07: honest rework copy + snapshot-bound judge draft persistence
+  assert.doesNotMatch(src, /已推送给 AI 工具/, 'must not falsely claim rework was pushed to AI tool');
+  assert.match(src, /webuddy\.cr\.judgeDraft\./, 'must persist snapshot-bound review judgment draft');
   // Explicit 3-decision buttons + rework handoff + authoritative Round N+1 rereview
   assert.match(src, /data-decision="approve"/, 'must render approve decision button');
   assert.match(src, /data-decision="request_changes"/, 'must render request_changes reject button');

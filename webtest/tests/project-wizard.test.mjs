@@ -99,3 +99,15 @@ test('without a TAPD integration the wizard goes from members straight to done',
   assert.equal(host().querySelector('.pw-dialog').dataset.pwStep, 'done');
   assert.equal(host().querySelector('[data-pw-summary="tapd"]'), null);
 });
+
+test('AIUX 03: projectWizardStartIssues switches to created project and opens requirement composer', async (t) => {
+  const app = await loadApp();
+  t.after(app.close);
+  await settle(4);
+  app.evaluate(`state.projectFilter='';switchView('projects')`);
+  await app.evaluate(`(async()=>{projectWizard={step:'done',projectId:'project-1'};await projectWizardStartIssues()})()`);
+  await settle(4);
+  assert.equal(app.evaluate('state.projectFilter'), 'project-1');
+  assert.equal(app.evaluate('state.currentView'), 'issues');
+  assert.equal(app.document.querySelector('#requirementModal').classList.contains('open'), true);
+});

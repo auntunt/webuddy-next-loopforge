@@ -682,41 +682,20 @@
     const runStatusText = runStatusMap[gate.status] || gate.status || '未知';
     const targetRunId = (crState.linkedRun && crState.linkedRun.id) || r.runId || '';
 
-    let nextActionText = '';
-    let nextBannerColor = isStale ? '#f59e0b' : (r.verdict === 'fail' ? '#ef4444' : r.verdict === 'pass' ? '#10b981' : '#f59e0b');
-    if (isStale) {
-      nextActionText = staleReason || '代码仓库相对当前审查快照已发生变更，历史人工签收已自动作废，交付与导出已被锁定。请基于最新改动重新发起代码审查。';
-    } else if (gate.waiting && gate.isStale) {
-      nextBannerColor = '#f59e0b';
-      nextActionText = '旧版本审查已过期：关联运行 ' + targetRunId.slice(0, 12) + ' 本轮进入人工确认节点「' + gate.nodeName + '」的时间晚于本次审查。旧版本结论不自动代替新版本确认，请基于最新改动重新发起代码审查，再前往「待我确认」签收。';
-    } else if (r.verdict === 'fail') {
-      nextActionText = gate.waiting
-        ? '存在 ' + (r.blocking || []).length + ' 项阻断问题，且关联运行 ' + targetRunId.slice(0, 12) + ' 正停在人工确认节点「' + gate.nodeName + '」：请核对下方彩色 Diff 后前往该确认项退回上游返工，修复后重新审查。'
-        : '存在 ' + (r.blocking || []).length + ' 项阻断问题：请先核对下方彩色 Diff 与阻断项，确认无误报后返工修复并重新发起审查。';
-    } else if (!r.complete) {
-      nextActionText = '审查存在未覆盖批次或二进制文件：请人工重点核对未覆盖项后记录结论。';
-    } else if (!linkedTask) {
-      nextActionText = hasCurrentFb
-        ? '独立审查记录（未关联需求或运行）：AI 审查已通过且已完成人工复核反馈，结论已计入项目有效率统计。'
-        : '独立审查记录（未关联需求或运行）：AI 审查已通过，请核对下方改动并在本页提交人工复核反馈。';
-    } else if (gate.waiting) {
-      nextActionText = hasCurrentFb
-        ? '关联运行 ' + targetRunId.slice(0, 12) + ' 当前正停在人工确认节点「' + gate.nodeName + '」，本版本 AI 审查与人工复核均已完成，可立即前往「待我确认」执行批准或退回。'
-        : '关联运行 ' + targetRunId.slice(0, 12) + ' 当前正停在人工确认节点「' + gate.nodeName + '」：建议先在本页提交人工复核反馈，再前往「待我确认」执行批准或退回。';
-    } else if (gate.hasRun) {
-      nextActionText = '审查已记录，流程尚未到达人工确认节点（关联运行 ' + targetRunId.slice(0, 12) + ' 当前状态：' + runStatusText + '）。待流程运行到人工确认节点后，即可在「待我确认」中携带本审查证据完成签收。';
-    } else {
-      nextActionText = '审查已记录（已关联需求 ' + r.issueId + '），但该需求当前尚无停在人工确认节点的运行，流程尚未到达人工确认阶段。';
-    }
+    const curLogin = String((window.state && window.state.currentUser && window.state.currentUser.loginName) || '').toLowerCase();
+    const isAuthorSelf = Boolean(curLogin && (curLogin === String(r.writer || '').toLowerCase() || curLogin === String(r.createdBy || '').toLowerCase()));
+    const hasUncovered = !r.complete || (r.uncovered || []).length > 0;
+    const isAuthorSelfBlocked = Boolean(requirePeer && isAuthorSelf && !hasCurrentFb);
+    const canDeliverPR = Boolean(!isMerged && !isStale && !isRejected && !isSuperseded && !hasUncovered && r.verdict === 'pass' && hasCurrentFb && blockingList.length === 0);
 
     const primaryDeliverBtn = isMerged
       ? '<span class="wb-badge pass">✅ 已合入主分支</span>' +
         (r.deliveredPr && String(r.deliveredPr).startsWith('http') ? '<a class="button ghost small" href="' + esc(r.deliveredPr) + '" target="_blank" rel="noopener" style="text-decoration:none">查看 PR ↗</a>' : '')
-      : ((!isStale && !isRejected && !isSuperseded)
+      : (canDeliverPR
       ? (r.deliveredPr
           ? '<button type="button" class="button primary small" id="wbCrMergePR">✅ 合并 PR</button>' +
             (String(r.deliveredPr).startsWith('http') ? '<a class="button ghost small" href="' + esc(r.deliveredPr) + '" target="_blank" rel="noopener" style="text-decoration:none">查看 PR ↗</a>' : '')
-          : '<button type="button" class="button ' + (r.verdict === 'pass' || hasCurrentFb ? 'primary' : 'ghost') + ' small" id="wbCrDeliverPR">🚀 提交合并申请</button>')
+          : '<button type="button" class="button primary small" id="wbCrDeliverPR">🚀 提交合并申请</button>')
       : '');
     const moreActionsList =
       (gate.waiting
@@ -760,9 +739,9 @@
         '</div>'
       : '';
 
-    const rejectNoticeText = r.issueId
-      ? ('已写入需求 ' + r.issueId + ' 并推送给 AI 工具')
-      : '已推送给 AI 工具（如人工修改请把返工清单发给对方）';
+    const rejectNoticeText = r.issueId && r.projectId
+      ? ('返工清单已写入需求 ' + r.issueId + ' 并保存，等待开发助手读取')
+      : '返工清单已保存，等待开发助手读取（或复制发给写代码的人）';
     const receiptHTML = isRejected
       ? '<div class="wb-panel" style="border-color:rgba(239,68,68,0.55);background:rgba(239,68,68,0.06)">' +
           '<div class="wb-item-top" style="margin-bottom:6px;flex-wrap:wrap;gap:8px">' +
@@ -948,16 +927,26 @@
         '</div>' +
       '</div>';
 
-    const curLogin = String((window.state && window.state.currentUser && window.state.currentUser.loginName) || '').toLowerCase();
-    const isAuthorSelf = Boolean(curLogin && (curLogin === String(r.writer || '').toLowerCase() || curLogin === String(r.createdBy || '').toLowerCase()));
-    const canQuickApprove = !isStale && !isRejected && !isSuperseded && r.complete && r.verdict === 'pass' && blockingList.length === 0 && !(r.uncovered || []).length && !isAuthorSelf;
-    const uncoveredWarnHTML = (!r.complete || (r.uncovered || []).length)
+    const uncoveredWarnHTML = hasUncovered
       ? '<div style="margin-top:6px;padding:6px 10px;border-radius:7px;background:rgba(245,158,11,0.1);border:1px solid rgba(245,158,11,0.35);color:#92400e;font-size:12px">⚠️ AI 审查存在未完整覆盖批次或待核实项：' + esc((r.uncovered || []).join('；') || '请人工逐项核对核心改动后签收') + '</div>'
       : '';
     const carryHTML = (r.carry || []).length
       ? '<div style="margin-bottom:10px;padding:8px 10px;border-radius:8px;background:rgba(239,68,68,0.06);border:1px solid rgba(239,68,68,0.28);font-size:12px">' +
           '<strong style="color:#991b1b">📌 本轮继承上轮待验证项（' + r.carry.length + ' 项，含人工打回/遗漏问题）</strong>' +
           '<ul style="margin:4px 0 0;padding-left:18px;color:#7f1d1d">' + r.carry.map(c => '<li>' + esc(c.detail) + '</li>').join('') + '</ul>' +
+        '</div>'
+      : '';
+
+    const activeJobBannerHTML = (crState.activeJob && crState.activeJob.jobId)
+      ? '<div class="wb-panel" id="wbCrActiveJobBanner" style="margin-bottom:10px;border-color:rgba(99,102,241,0.45);background:rgba(99,102,241,0.08);padding:10px 12px">' +
+          '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">' +
+            '<strong>⏳ ' + esc(crState.activeJob.status === 'timeout' ? '复审仍在后台执行' : crState.activeJob.status === 'disconnected' ? '暂时与服务端失联' : '正在执行新一轮复审…') +
+              (crState.activeJob.totalBatches ? '（' + (crState.activeJob.completedBatches || 0) + '/' + crState.activeJob.totalBatches + ' 批）' : '') +
+            '</strong>' +
+            (crState.activeJob.status === 'timeout' || crState.activeJob.status === 'disconnected'
+              ? '<button type="button" class="button primary small" id="wbCrResumePollBtn">继续查看进度</button>'
+              : '<span class="wb-badge info">' + esc(crState.activeJob.currentHeader || '分析代码改动中') + '</span>') +
+          '</div>' +
         '</div>'
       : '';
 
@@ -968,16 +957,21 @@
       : isStale
         ? '代码又改过了，点「🔄 重新检查最新代码」再继续'
         : isRejected
-          ? (r.issueId ? '已写入需求 ' + r.issueId + ' 并推送给 AI 工具：点「📋 复制给 AI 返工」，改完后再查一轮' : '请把返工清单发给对方或点「📋 复制给 AI 返工」，改完后再查一轮')
-          : r.deliveredPr
-            ? '还差 1 步：确认无误后点「✅ 合并 PR」完成本次需求'
-            : hasCurrentFb
-              ? '还差 1 步：点「🚀 提交合并申请」'
-              : blockingList.length > 0
-                ? '还差 2 步：先处理 ' + blockingList.length + ' 个重点问题（判误报或打回）→ 提交合并申请'
-                : '还差 2 步：核对改动后点「✅ 通过并签收」→ 提交合并申请';
+          ? (r.issueId ? '返工清单已写入需求 ' + r.issueId + ' 等待开发助手读取：点「📋 复制给 AI 返工」，改完后再查一轮' : '返工清单已保存等待开发助手读取：点「📋 复制给 AI 返工」，改完后再查一轮')
+          : hasUncovered
+            ? '审查未完整覆盖全部文件，暂不可放行：请补充完整检查后再签收'
+            : r.verdict === 'fail' || blockingList.length > 0
+              ? '存在 ' + blockingList.length + ' 个阻断项，暂不可交付：请先核实判断或打回返工'
+              : isAuthorSelfBlocked
+                ? '作者自查不可放行：请邀请其他团队成员独立复核签收后再交付'
+                : r.deliveredPr && canDeliverPR
+                  ? '还差 1 步：确认无误后点「✅ 合并 PR」完成本次需求'
+                  : canDeliverPR
+                    ? '还差 1 步：点「🚀 提交合并申请」'
+                    : '还差 2 步：核对改动后点「✅ 通过并签收」→ 提交合并申请';
 
     const focusedReviewWorkbenchHTML =
+      activeJobBannerHTML +
       '<div class="wb-panel" style="border-color:rgba(37,99,235,0.28);padding:14px">' +
         '<div style="margin-bottom:8px;padding:6px 10px;border-radius:8px;background:rgba(37,99,235,0.06);border:1px solid rgba(37,99,235,0.18);font-size:12.5px;color:#1e40af;font-weight:600">👉 ' + esc(plainProgressLine) + '</div>' +
         '<div class="wb-item-top" style="margin-bottom:10px;flex-wrap:wrap;gap:8px">' +
@@ -1031,8 +1025,12 @@
             '</div>' +
             '<div class="wb-actions" style="flex-wrap:wrap">' + nextButtons + '</div>' +
           '</div>' +
-          (isStale
-            ? '<div class="wb-empty" style="padding:14px;color:#92400e;background:rgba(245,158,11,0.06);border-radius:8px">当前审查绑定快照已过期（代码或工作区已变更），禁止对过期快照提交人工签收。请点击上方「基于最新改动重新审查」。</div>'
+          (isMerged
+            ? '<div class="wb-empty" style="padding:14px;color:var(--hui-success,#059669);background:rgba(16,185,129,0.06);border-radius:8px">✅ 本次改动已合入主分支，历史审查记录仅供归档查阅。</div>'
+            : isSuperseded
+            ? '<div class="wb-empty" style="padding:14px;color:var(--muted,#475569);background:rgba(99,102,241,0.06);border-radius:8px">🔁 当前轮次已被更新的复审取代，请前往最新一轮复审进行签收或打回。</div>'
+            : isStale
+            ? '<div class="wb-empty" style="padding:14px;color:#92400e;background:rgba(245,158,11,0.06);border-radius:8px">当前审查绑定快照已过期（代码或工作区已变更），禁止对过期快照提交人工签收。请点击上方「重新检查最新代码」。</div>'
             : '<form id="wbFeedbackForm" class="wb-form" style="gap:10px">' +
                 '<input type="hidden" name="decision" id="wbCrDecisionInput" value="approve">' +
                 '<div style="display:flex;gap:10px;align-items:flex-start;flex-wrap:wrap">' +
@@ -1161,33 +1159,115 @@
     root.querySelector('#wbCrCopyReworkBtn')?.addEventListener('click', copyReworkBrief);
     root.querySelector('#wbCrCopyReworkBannerBtn')?.addEventListener('click', copyReworkBrief);
 
-    const pollCodeReviewJob = async jobId => {
+    const rereviewJobKey = (parentId) => {
+      const uid = (window.state && window.state.currentUser && window.state.currentUser.id) || 'guest';
+      const pid = (crState.detail && crState.detail.review && crState.detail.review.projectId) || (window.state && window.state.projectFilter) || 'default';
+      return 'webuddy.cr.rereviewJob.' + uid + '.' + pid + '.' + String(parentId || '');
+    };
+    const saveRereviewJob = (parentId, job) => {
+      try {
+        if (job && job.jobId) sessionStorage.setItem(rereviewJobKey(parentId), JSON.stringify({ jobId: job.jobId, parentId, ts: Date.now() }));
+        else sessionStorage.removeItem(rereviewJobKey(parentId));
+      } catch (_) {}
+    };
+    const pollCodeReviewJob = async (jobId, parentId) => {
       if (!jobId) return;
-      for (let i = 0; i < 120; i++) {
-        await new Promise(r => setTimeout(r, 2000));
-        try {
-          const st = await reqJSON('/api/codereview/jobs/' + encodeURIComponent(jobId));
-          crState.activeJob = st;
-          if (st && (st.status === 'done' || st.status === 'completed') && st.reviewId) {
-            crState.activeJob = null;
-            notify('✅ 新一轮代码审查已完成');
-            await loadCodeReviewView();
-            await selectReview(st.reviewId);
-            return;
-          }
-          if (st && (st.status === 'failed' || st.status === 'error')) {
-            crState.activeJob = null;
-            notify('❌ 复审失败：' + (st.error || '请稍后重试'));
+      const pid = parentId || (crState.detail && crState.detail.review && crState.detail.review.id) || '';
+      if (crState._pollingJobId === jobId) return;
+      crState._pollingJobId = jobId;
+      let netErrors = 0;
+      try {
+        for (let i = 0; i < 120; i++) {
+          await new Promise(r => setTimeout(r, 2000));
+          if (crState._pollingJobId !== jobId) return;
+          try {
+            const st = await reqJSON('/api/codereview/jobs/' + encodeURIComponent(jobId));
+            netErrors = 0;
+            const status = String((st && st.status) || '').toLowerCase();
+            const finishedId = (st && st.review && st.review.id) || (st && st.reviewId) || '';
+            crState.activeJob = st;
+            if ((status === 'succeeded' || status === 'done' || status === 'completed') && finishedId) {
+              crState.activeJob = null;
+              crState.rereviewPending = false;
+              saveRereviewJob(pid, null);
+              notify('✅ 新一轮代码审查已完成');
+              await loadCodeReviewView();
+              await selectReview(finishedId);
+              return;
+            }
+            if (status === 'failed' || status === 'error') {
+              crState.activeJob = null;
+              crState.rereviewPending = false;
+              saveRereviewJob(pid, null);
+              notify('❌ 复审失败：' + ((st && st.error) || '请稍后重试'));
+              render();
+              return;
+            }
             render();
-            return;
+          } catch (err) {
+            const msg = String((err && err.message) || '');
+            if (/401|403|未登录|无权/.test(msg)) {
+              crState.activeJob = null;
+              crState.rereviewPending = false;
+              saveRereviewJob(pid, null);
+              notify('鉴权失效，请重新登录后查看复审结果');
+              render();
+              return;
+            }
+            if (/404|不存在|not found/i.test(msg)) {
+              crState.activeJob = null;
+              crState.rereviewPending = false;
+              saveRereviewJob(pid, null);
+              notify('后台复审任务已结束或不存在，请刷新列表确认最新审查记录');
+              render();
+              return;
+            }
+            netErrors++;
+            if (netErrors >= 3) {
+              crState.activeJob = { ...(crState.activeJob || {}), jobId, status: 'disconnected' };
+              crState.rereviewPending = false;
+              notify('暂时无法连接服务端，后台复审可能仍在执行，可点击「继续查看进度」');
+              render();
+              return;
+            }
           }
-        } catch (_) {}
+        }
+        crState.activeJob = { ...(crState.activeJob || {}), jobId, status: 'timeout' };
+        crState.rereviewPending = false;
+        notify('复审耗时较长仍在后台运行，可点击「继续查看进度」继续跟踪');
+        render();
+      } finally {
+        if (crState._pollingJobId === jobId) crState._pollingJobId = '';
       }
     };
+    // Auto-resume saved rereview job for current review after page refresh
+    try {
+      const curRevId = crState.detail && crState.detail.review && crState.detail.review.id;
+      if (curRevId && !crState._pollingJobId) {
+        const savedJob = JSON.parse(sessionStorage.getItem(rereviewJobKey(curRevId)) || 'null');
+        if (savedJob && savedJob.jobId && Date.now() - (savedJob.ts || 0) < 30 * 60 * 1000) {
+          crState.activeJob = crState.activeJob || { jobId: savedJob.jobId, status: 'running', currentHeader: '恢复跟踪后台复审…' };
+          pollCodeReviewJob(savedJob.jobId, curRevId);
+        }
+      }
+    } catch (_) {}
+    root.querySelector('#wbCrResumePollBtn')?.addEventListener('click', () => {
+      if (crState.activeJob && crState.activeJob.jobId) {
+        crState.activeJob.status = 'running';
+        render();
+        pollCodeReviewJob(crState.activeJob.jobId, crState.detail?.review?.id);
+      }
+    });
 
     const triggerAuthoritativeRereview = async () => {
+      if (crState.rereviewPending || (crState.activeJob && crState.activeJob.status === 'running')) {
+        notify('复审正在进行中，请勿重复发起');
+        return;
+      }
       const r = crState.detail && crState.detail.review;
       if (r && r.id && r.repoPath && r.baseCommit && r.baseCommit !== 'manual-diff') {
+        crState.rereviewPending = true;
+        render();
         try {
           notify('🔄 正在基于原基准提交发起第 ' + ((r.round || 1) + 1) + ' 轮复审（自动继承打回与遗漏清单）…');
           const job = await reqJSON('/api/codereview/reviews/' + encodeURIComponent(r.id) + '/rereview?async=1', {
@@ -1196,13 +1276,17 @@
           });
           if (job && job.jobId) {
             crState.activeJob = job;
+            saveRereviewJob(r.id, job);
             render();
-            if (typeof pollCodeReviewJob === 'function') pollCodeReviewJob(job.jobId);
-          } else if (job && job.id) {
-            await selectReview(job.id);
+            pollCodeReviewJob(job.jobId, r.id);
+          } else if (job && (job.review?.id || job.id)) {
+            crState.rereviewPending = false;
+            await selectReview(job.review?.id || job.id);
           }
           return;
         } catch (err) {
+          crState.rereviewPending = false;
+          render();
           notify('发起复审失败：' + (err.message || err));
           return;
         }
@@ -2111,6 +2195,7 @@
         const ta = root.querySelector('#wbCrFeedbackNote');
         if (ta) {
           ta.value = btn.dataset.reason || '';
+          ta.dispatchEvent(new Event('input', { bubbles: true }));
           ta.focus();
         }
       });
@@ -2152,6 +2237,34 @@
     if (fbForm && crState.detail && crState.detail.snapshot) {
       const reviewOpenedAt = Date.now();
       let clickedDecision = 'approve';
+      const curRev = crState.detail.review || {};
+      const curSnap = crState.detail.snapshot || {};
+      const judgeUid = (window.state && window.state.auth && window.state.auth.user && (window.state.auth.user.id || window.state.auth.user.email)) || 'anon';
+      const judgeSnapHash = String(curSnap.binding || curSnap.diffSha || curSnap.hash || curRev.diffSha || curRev.baseCommit || 'v0');
+      const judgeDraftKey = 'webuddy.cr.judgeDraft.' + judgeUid + '.' + (currentProjectId() || '__all__') + '.' + String(curRev.id || '') + '.' + judgeSnapHash;
+      const saveJudgeDraft = () => {
+        try {
+          const findingsMap = {};
+          fbForm.querySelectorAll('[data-finding-id]').forEach(card => {
+            const fid = card.dataset.findingId;
+            if (!fid) return;
+            findingsMap[fid] = {
+              verdict: card.querySelector('.wb-finding-verdict')?.value || 'unassessed',
+              reason: card.querySelector('.wb-finding-reason')?.value || '',
+            };
+          });
+          const payload = {
+            findings: findingsMap,
+            note: fbForm.querySelector('#wbCrFeedbackNote')?.value || '',
+            missed: fbForm.querySelector('#wbCrMissedInput')?.value || '',
+            minutes: fbForm.querySelector('input[name="minutes"]')?.value || '',
+          };
+          sessionStorage.setItem(judgeDraftKey, JSON.stringify(payload));
+        } catch (_) {}
+      };
+      const clearJudgeDraft = () => {
+        try { sessionStorage.removeItem(judgeDraftKey); } catch (_) {}
+      };
       const syncApproveBtnLabel = () => {
         const approveBtn = root.querySelector('#wbCrApproveSubmitBtn');
         if (!approveBtn) return;
@@ -2164,6 +2277,38 @@
         });
         approveBtn.textContent = unresolved > 0 ? ('先处理 ' + unresolved + ' 个阻断项') : '✅ 通过并签收';
       };
+      // Restore snapshot-bound judgment draft (survives refresh & floating AutoTest reload without leaking across snapshots)
+      try {
+        const rawDraft = sessionStorage.getItem(judgeDraftKey);
+        if (rawDraft) {
+          const parsed = JSON.parse(rawDraft);
+          if (parsed && typeof parsed === 'object') {
+            if (parsed.findings && typeof parsed.findings === 'object') {
+              fbForm.querySelectorAll('[data-finding-id]').forEach(card => {
+                const saved = parsed.findings[card.dataset.findingId];
+                if (!saved) return;
+                const sel = card.querySelector('.wb-finding-verdict');
+                const inp = card.querySelector('.wb-finding-reason');
+                if (sel && saved.verdict) sel.value = saved.verdict;
+                if (inp && typeof saved.reason === 'string') inp.value = saved.reason;
+              });
+            }
+            const noteEl = fbForm.querySelector('#wbCrFeedbackNote');
+            if (noteEl && typeof parsed.note === 'string' && parsed.note) noteEl.value = parsed.note;
+            const missedEl = fbForm.querySelector('#wbCrMissedInput');
+            if (missedEl && typeof parsed.missed === 'string' && parsed.missed) {
+              missedEl.value = parsed.missed;
+              const wrap = root.querySelector('#wbCrMissedWrap');
+              if (wrap) wrap.style.display = 'block';
+            }
+            const minEl = fbForm.querySelector('input[name="minutes"]');
+            if (minEl && typeof parsed.minutes === 'string' && parsed.minutes) minEl.value = parsed.minutes;
+          }
+        }
+      } catch (_) {}
+      syncApproveBtnLabel();
+      fbForm.addEventListener('input', saveJudgeDraft);
+      fbForm.addEventListener('change', saveJudgeDraft);
       fbForm.querySelectorAll('.wb-finding-verdict').forEach(sel => sel.addEventListener('change', syncApproveBtnLabel));
       root.querySelector('#wbCrMarkAllFPBtn')?.addEventListener('click', () => {
         const reason = window.prompt('请输入将这些阻断项判定为误报的一句话理由：', '结合业务上下文核对，确认均为误报');
@@ -2178,6 +2323,7 @@
           }
         });
         syncApproveBtnLabel();
+        saveJudgeDraft();
         notify('✓ 已将全部阻断项标为误报，现在直接点「✅ 通过并签收」即可');
       });
       root.querySelector('#wbCrToggleMissedBtn')?.addEventListener('click', () => {
@@ -2263,6 +2409,7 @@
               note: noteVal,
             }),
           });
+          clearJudgeDraft();
           notify(submitterDec === 'request_changes'
             ? '↩️ 已打回修改：交付门禁已锁定，返工清单已同步至工单与 MCP v2'
             : (submitterDec === 'comment' ? '💬 备注已记录（不影响签收状态）' : '✅ 人工复核签收已记录'));

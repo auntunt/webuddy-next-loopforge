@@ -531,12 +531,16 @@ export default function App() {
     chat.user,
     chat.session,
   );
+  const [quickAccessMode, setQuickAccessMode] = useState("auto");
   const projectActions = [
     {
       id: "new-project",
       label: "新建项目",
       icon: "plus",
-      onSelect: () => setQuickAccessOpen(true),
+      onSelect: () => {
+        setQuickAccessMode("create");
+        setQuickAccessOpen(true);
+      },
     },
   ];
   function chooseProject(id) {
@@ -1881,7 +1885,14 @@ export default function App() {
               />
           </MessageHistory>
         ) : (
-          <HomeWelcome onOpenView={navigate} />
+          <HomeWelcome
+            onOpenView={navigate}
+            hasProjects={(chat.projects || []).length > 0}
+            onCreateProject={() => {
+              setQuickAccessMode("create");
+              setQuickAccessOpen(true);
+            }}
+          />
         )}
         <div className="composer-region">
           <div className="composer-column">
@@ -2545,13 +2556,18 @@ export default function App() {
       ) : null}
       <QuickAccessWizard
         open={quickAccessOpen}
+        initialProjectMode={quickAccessMode}
+        runners={chat.runners}
         user={chat.user}
         projects={chat.projects}
         projectId={chat.projectId}
         defaultModel={chat.model}
         sponsoredModel={chat.sponsoredModel}
         sponsoredModels={chat.sponsoredModels}
-        onClose={closeQuickAccess}
+        onClose={() => {
+          setQuickAccessMode("auto");
+          closeQuickAccess();
+        }}
         onOpenView={(view) => navigate(view)}
         onCredentialsSaved={chat.refreshCredentials}
         onCompleted={async (nextProjectId) => {

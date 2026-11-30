@@ -171,3 +171,111 @@ func TestWebuddyAutoTestSolidifyReplaySelfHealFirewallAndRollback(t *testing.T) 
 		t.Fatalf("expected created issue ID, got %+v", issRes)
 	}
 }
+
+func TestWebuddyAutoTestDrillCopyIsolationAndBusinessAssertionNeverHealed(t *testing.T) {
+	autotestAllowLoopbackForTests.Store(true)
+	defer autotestAllowLoopbackForTests.Store(false)
+
+	tmpDir := t.TempDir()
+	t.Setenv("AGENTFLOW_AUTOTEST_DIR", tmpDir)
+	defaultAutoTestStore = &autoTestStore{}
+
+	var breakBusinessAPI atomic.Bool
+	targetApp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write([]byte(`<!doctype html><html><body>
+				<main><section data-section="结算中心">
+					<h1>结算中心</h1>
+					<button id="btn-settle">提交结算</button>
+				</section></main></body></html>`))
+		case "/api/settle":
+			w.Header().Set("Content-Type", "application/json")
+			if breakBusinessAPI.Load() {
+				_, _ = w.Write([]byte(`{"status":"mismatch","amount":0}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"status":"settled","amount":100}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer targetApp.Close()
+
+	f := cvBNewHTTPFixture(t)
+	_ = f.s.PutProject(domain.Project{ID: "proj-iso", Name: "iso-proj", OwnerID: f.user.ID})
+	router := f.h
+
+	doJSON := func(method, path string, body any) (int, map[string]any) {
+		var raw []byte
+		if body != nil {
+			raw, _ = json.Marshal(body)
+		}
+		req := httptest.NewRequest(method, path, bytes.NewReader(raw))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		var out map[string]any
+		_ = json.Unmarshal(w.Body.Bytes(), &out)
+		return w.Code, out
+	}
+
+	code, genRes := doJSON(http.MethodPost, "/api/webuddy/autotest/cases/generate", map[string]any{
+		"projectId": "proj-iso",
+		"title":     "结算中心正式基线用例",
+		"baseUrl":   targetApp.URL,
+		"steps": []map[string]any{
+			{"name": "点击提交结算", "action": "click", "primarySelector": "#btn-settle"},
+			{"name": "断言结算金额正确", "action": "assert_api", "targetUrl": "/api/settle", "expected": "settled"},
+		},
+	})
+	if code != http.StatusOK {
+		t.Fatalf("generate failed (%d): %v", code, genRes)
+	}
+	origID := genRes["case"].(map[string]any)["id"].(string)
+	origBefore, ok := defaultAutoTestStore.getCase(origID)
+	if !ok {
+		t.Fatalf("expected original case %s in store", origID)
+	}
+
+	// AIUX 09: Drill drift injection must create an isolated drill copy and leave original case untouched.
+	code, driftRes := doJSON(http.MethodPost, "/api/webuddy/autotest/cases/"+origID+"/inject-drift", map[string]any{})
+	if code != http.StatusOK {
+		t.Fatalf("inject-drift failed (%d): %v", code, driftRes)
+	}
+	if isDrill, _ := driftRes["isDrillCopy"].(bool); !isDrill {
+		t.Fatalf("expected isDrillCopy=true, got %+v", driftRes)
+	}
+	drillID, _ := driftRes["drillCaseId"].(string)
+	if drillID == "" || drillID == origID {
+		t.Fatalf("expected distinct drillCaseId, got drill=%q orig=%q", drillID, origID)
+	}
+	origAfter, ok := defaultAutoTestStore.getCase(origID)
+	if !ok {
+		t.Fatalf("original case missing after drift")
+	}
+	if origAfter.CurrentRevision != origBefore.CurrentRevision {
+		t.Fatalf("original CurrentRevision mutated: before=%d after=%d", origBefore.CurrentRevision, origAfter.CurrentRevision)
+	}
+	if len(origAfter.Revisions) != len(origBefore.Revisions) {
+		t.Fatalf("original Revisions length mutated: before=%d after=%d", len(origBefore.Revisions), len(origAfter.Revisions))
+	}
+	if origAfter.Steps[0].PrimarySelector != origBefore.Steps[0].PrimarySelector {
+		t.Fatalf("original PrimarySelector mutated: before=%q after=%q", origBefore.Steps[0].PrimarySelector, origAfter.Steps[0].PrimarySelector)
+	}
+	if origAfter.Steps[1].Expected != origBefore.Steps[1].Expected {
+		t.Fatalf("original assertion mutated: before=%q after=%q", origBefore.Steps[1].Expected, origAfter.Steps[1].Expected)
+	}
+
+	// AIUX 09: Failed business assertion MUST fail and NEVER be auto-healed to pass/healed.
+	breakBusinessAPI.Store(true)
+	code, runRes := doJSON(http.MethodPost, "/api/webuddy/autotest/cases/"+origID+"/run", map[string]any{})
+	if code != http.StatusOK {
+		t.Fatalf("business assertion run HTTP failed (%d): %v", code, runRes)
+	}
+	runObj, _ := runRes["run"].(map[string]any)
+	if runObj["status"] != "failed" {
+		t.Fatalf("failed business assertion must remain failed (never healed/passed), got status=%v", runObj["status"])
+	}
+}
