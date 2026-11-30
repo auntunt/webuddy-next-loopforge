@@ -826,10 +826,18 @@ func (h *webuddyMCPv2Handlers) dispatchTool(
 		}
 		baseRef := strArg("baseRef")
 		parentReviewID := strArg("parentReviewId")
-		if baseRef == "" && parentReviewID == "" {
-			baseRef = "HEAD~1"
-		}
 		headRef := firstNonEmpty(strArg("headRef"), "HEAD")
+		defBranch := ""
+		if h.repo != nil && tgt.ProjectID != "" {
+			for _, rp := range h.repo.Repositories() {
+				if rp.ProjectID == tgt.ProjectID && strings.TrimSpace(rp.DefaultBranch) != "" {
+					if tgt.RepoPath == "" || strings.TrimRight(strings.TrimSpace(rp.LocalPath), "/") == strings.TrimRight(strings.TrimSpace(tgt.RepoPath), "/") {
+						defBranch = strings.TrimSpace(rp.DefaultBranch)
+						break
+					}
+				}
+			}
+		}
 		issueID := strArg("issueId")
 		reqCtx := ""
 		if issueID != "" && h.repo != nil {
@@ -858,6 +866,7 @@ func (h *webuddyMCPv2Handlers) dispatchTool(
 			RequirementContext:    reqCtx,
 			TeamExperienceContext: expCtx,
 			RepoPath:              tgt.RepoPath,
+			DefaultBranch:         defBranch,
 			BaseRef:               baseRef,
 			HeadRef:               headRef,
 			Title:                 strArg("title"),

@@ -667,6 +667,17 @@ func (h *codeReviewHandlers) runAutomated(c *gin.Context) {
 	if strings.TrimSpace(input.TeamExperienceContext) == "" {
 		input.TeamExperienceContext = h.teamExperienceContext(pid)
 	}
+	if strings.TrimSpace(input.DefaultBranch) == "" && h.repo != nil && pid != "" {
+		cleanRP := strings.TrimRight(strings.TrimSpace(input.RepoPath), "/")
+		for _, rp := range h.repo.Repositories() {
+			if rp.ProjectID == pid && strings.TrimSpace(rp.DefaultBranch) != "" {
+				if cleanRP == "" || strings.TrimRight(strings.TrimSpace(rp.LocalPath), "/") == cleanRP {
+					input.DefaultBranch = strings.TrimSpace(rp.DefaultBranch)
+					break
+				}
+			}
+		}
+	}
 	actor, _ := h.actor(c.Request)
 	if actor == "" {
 		actor = "anonymous"
@@ -1336,10 +1347,12 @@ func (h *codeReviewHandlers) mergePR(c *gin.Context) {
 		return
 	}
 	updatedRec := detail.Review
+	mergedNow := time.Now().UTC()
+	updatedRec.MergedAt = &mergedNow
 	if strings.TrimSpace(mrURL) != "" {
 		updatedRec.DeliveredPR = strings.TrimSpace(mrURL)
-		_ = h.repo.PutCodeReview(updatedRec)
 	}
+	_ = h.repo.PutCodeReview(updatedRec)
 	issueClosed := false
 	if updatedRec.IssueID != "" && h.repo != nil {
 		if derr := h.repo.MarkIssueDelivered(updatedRec.IssueID, strings.TrimSpace(mrURL), time.Now().UTC()); derr == nil {

@@ -55,6 +55,7 @@ type CodeReviewRecord struct {
 	SupersededBy      string            `json:"supersededBy,omitempty"`
 	Carry             []CodeReviewCarry `json:"carry,omitempty"`
 	DeliveredPR       string            `json:"deliveredPr,omitempty"`
+	MergedAt          *time.Time        `json:"mergedAt,omitempty"`
 	TMHContextUsed    bool              `json:"tmhContextUsed,omitempty"`
 	Delta             *CodeReviewDelta  `json:"delta,omitempty"`
 	RepoPath          string           `json:"repoPath,omitempty"`

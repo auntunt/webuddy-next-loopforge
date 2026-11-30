@@ -16,7 +16,7 @@ function accessMcpClientSpec(client,base,token){
     workbuddy:{label:'WorkBuddy',location:'WorkBuddy MCP 配置',codeTitle:'mcp.json',code:json,verify:'在 WorkBuddy MCP 面板确认 webuddy 已连接'},
     claude:{label:'Claude Code',location:'复制这一行到终端回车即可',codeTitle:'一行终端命令',code:`claude mcp add --transport http --scope user webuddy ${endpoint} --header "Authorization: Bearer ${token}"`,verify:'运行 claude mcp list 确认 webuddy 已连接'},
     codebuddy:{label:'CodeBuddy',location:'CodeBuddy 用户级 MCP 配置',codeTitle:'mcp.json',code:json,verify:'在 CodeBuddy 的 MCP 管理页确认 webuddy 已连接'},
-    codex:{label:'Codex',location:'复制这一行到终端回车即可',codeTitle:'一行终端命令',code:`codex mcp add webuddy --url ${endpoint} --bearer-token-env-var WEBUDDY_TOKEN\n# 或写入 ~/.codex/config.toml:\n[mcp_servers.webuddy]\nurl = "${endpoint}"\nhttp_headers = { Authorization = "Bearer ${token}" }`,verify:'运行 codex mcp list 确认 webuddy 已连接'}
+    codex:{label:'Codex',location:'复制这一行到终端回车即可（会自动保存令牌并接入）',codeTitle:'一行终端命令',code:`echo 'export WEBUDDY_TOKEN="${token}"' >> ~/.zshrc && export WEBUDDY_TOKEN="${token}" && codex mcp add webuddy --url ${endpoint} --bearer-token-env-var WEBUDDY_TOKEN`,verify:'运行 codex mcp list 确认 webuddy 已连接'}
   };
   return specs[client]||specs.cursor;
 }
@@ -201,6 +201,7 @@ function bindAccessTokenSetup(panel,token){
     const id = choice.value;
     choice.checked = true;
     state.accessClient = id;
+    try { localStorage.setItem('wb_access_client', id); } catch (_) {}
     const spec = accessMcpClientSpec(id,base,token);
     clientIcon.src = choice.closest('label').querySelector('img').src;
     clientIcon.dataset.client = id;
@@ -224,7 +225,9 @@ function bindAccessTokenSetup(panel,token){
     ));
   }
   clients.forEach(choice => choice.onchange = () => selectClient(choice));
-  selectClient(clients.find(choice => choice.value === state.accessClient) || clients[0]);
+  let savedClient = state.accessClient;
+  if (!savedClient) { try { savedClient = localStorage.getItem('wb_access_client') || ''; } catch (_) {} }
+  selectClient(clients.find(choice => choice.value === savedClient) || clients[0]);
   panel.querySelector('[data-copy-revealed]').onclick = () => copyText(token,'访问密钥已复制');
   panel.querySelector('[data-close-revealed]').onclick = () => {
     state.revealedToken = '';

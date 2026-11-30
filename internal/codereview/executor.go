@@ -470,6 +470,7 @@ type RunAutomatedReviewInput struct {
 	TeamExperienceContext string `json:"teamExperienceContext,omitempty"`
 	Title                 string `json:"title"`
 	RepoPath       string `json:"repoPath"`
+	DefaultBranch  string `json:"defaultBranch,omitempty"`
 	BaseRef        string `json:"baseRef"`
 	HeadRef        string `json:"headRef"`
 	Diff           string `json:"diff"`
@@ -553,10 +554,9 @@ func (s *Service) RunAutomatedReviewWithProgress(ctx context.Context, input RunA
 
 	if strings.TrimSpace(diff) == "" && repoPath != "" {
 		const gitEmptyTreeHash = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
-		// B2: Guard against reviewing a dirty worktree (which would immediately turn stale upon completion).
-		dirtyArgs := append([]string{"-c", "core.fsmonitor=", "status", "--porcelain", "--untracked-files=no"}, excludeNoisyDiffFiles...)
-		if dirtyOut, derr := gitOutput(ctx, repoPath, dirtyArgs...); derr == nil && strings.TrimSpace(dirtyOut) != "" {
-			return domain.CodeReviewRecord{}, apperr.New(apperr.Invalid, "你有未提交的本地修改，直接检查会立刻失效；请先提交（git commit）后再点击审查")
+		// B2: Shared dirty-worktree check (ignores .tmh/ & lockfiles, catches untracked source files)
+		if dirtyFiles, derr := WorktreeDirtyFiles(ctx, repoPath); derr == nil && len(dirtyFiles) > 0 {
+			return domain.CodeReviewRecord{}, apperr.New(apperr.Invalid, fmt.Sprintf("你有未提交的本地修改（%s），直接检查会立刻失效；请先提交（git commit）后再点击审查", formatDirtyFilesHint(dirtyFiles)))
 		}
 		if headCommit == "" {
 			headCommit = "HEAD"
@@ -570,9 +570,14 @@ func (s *Service) RunAutomatedReviewWithProgress(ctx context.Context, input RunA
 			return domain.CodeReviewRecord{}, apperr.New(apperr.Invalid, "无法解析目标提交: "+err.Error())
 		}
 		if baseCommit == "" {
-			// Prefer merge-base against the default branch so multi-commit feature branches review all commits,
-			// falling back to HEAD~1 when already on the default branch.
-			for _, ref := range []string{"origin/main", "main", "origin/master", "master"} {
+			// Prefer merge-base against the repository's configured DefaultBranch, then main/master,
+			// so multi-commit feature branches review all commits on the branch instead of only HEAD~1.
+			var candidates []string
+			if defBr := strings.TrimSpace(input.DefaultBranch); defBr != "" {
+				candidates = append(candidates, "origin/"+defBr, defBr)
+			}
+			candidates = append(candidates, "origin/main", "main", "origin/master", "master")
+			for _, ref := range candidates {
 				if mb, merr := gitOutput(ctx, repoPath, "-c", "core.fsmonitor=", "merge-base", ref, headCommit); merr == nil && mb != "" && mb != headCommit {
 					baseCommit = mb
 					break

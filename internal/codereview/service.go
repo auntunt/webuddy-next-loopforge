@@ -579,9 +579,9 @@ func (s *Service) VerifyFreshness(ctx context.Context, rec domain.CodeReviewReco
 		}
 		return true, fmt.Sprintf("代码仓库已变更（审查基于 %s，当前 HEAD 为 %s），历史签收已失效，请重新发起代码审查", shortRec, shortCur)
 	}
-	statusOut, statusErr := gitOutput(ctx, repoPath, append([]string{"-c", "core.fsmonitor=", "status", "--porcelain"}, tmhDiffExcludeArgs...)...)
-	if statusErr == nil && strings.TrimSpace(statusOut) != "" {
-		return true, "代码仓库存在未提交的工作区修改，历史签收已失效，请提交并重新发起代码审查"
+	dirtyFiles, statusErr := WorktreeDirtyFiles(ctx, repoPath)
+	if statusErr == nil && len(dirtyFiles) > 0 {
+		return true, fmt.Sprintf("代码仓库存在未提交的工作区修改（%s），历史签收已失效，请提交并重新发起代码审查", formatDirtyFilesHint(dirtyFiles))
 	}
 	if rec.DiffSHA256 != "" && baseCommit != "" {
 		matched := false
@@ -598,6 +598,43 @@ func (s *Service) VerifyFreshness(ctx context.Context, rec domain.CodeReviewReco
 		}
 	}
 	return false, ""
+}
+
+// WorktreeDirtyFiles is the single shared dirty-worktree check used by BOTH pre-review
+// validation and post-review VerifyFreshness. It ignores .tmh/ and noisy lock/asset files
+// while still catching real uncommitted tracked AND untracked source files.
+func WorktreeDirtyFiles(ctx context.Context, repoPath string) ([]string, error) {
+	args := append([]string{"-c", "core.fsmonitor=", "status", "--porcelain"}, excludeNoisyDiffFiles...)
+	raw, err := gitOutputRaw(ctx, repoPath, args...)
+	if err != nil {
+		return nil, err
+	}
+	var dirty []string
+	for _, line := range strings.Split(raw, "\n") {
+		if len(line) < 4 {
+			continue
+		}
+		path := strings.TrimSpace(line[3:])
+		if idx := strings.Index(path, " -> "); idx >= 0 {
+			path = strings.TrimSpace(path[idx+4:])
+		}
+		path = strings.Trim(path, `"`)
+		if path == "" || path == ".tmh" || strings.HasPrefix(path, ".tmh/") || strings.Contains(path, "/.tmh/") {
+			continue
+		}
+		dirty = append(dirty, path)
+	}
+	return dirty, nil
+}
+
+func formatDirtyFilesHint(files []string) string {
+	if len(files) == 0 {
+		return ""
+	}
+	if len(files) <= 3 {
+		return strings.Join(files, "、")
+	}
+	return fmt.Sprintf("%s 等 %d 个文件", strings.Join(files[:3], "、"), len(files))
 }
 
 // DetectHardcodedSecretsInDiff deterministically scans added diff lines for

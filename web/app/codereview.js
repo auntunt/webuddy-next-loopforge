@@ -8,7 +8,7 @@
       writer: 'developer',
       reviewer: '',
       model: '',
-      baseRef: 'HEAD~1',
+      baseRef: '',
       headRef: 'HEAD',
       diff: '',
       blocking: '',
@@ -230,7 +230,7 @@
         if (crState.selectedRepoPath !== matchActive.localPath) {
           crState.selectedRepoPath = matchActive.localPath;
           const d = activeDraft();
-          d.baseRef = 'HEAD~1';
+          d.baseRef = '';
           d.headRef = 'HEAD';
           await loadGitRefs(crState.selectedRepoPath);
         }
@@ -411,7 +411,7 @@
               '</div>' +
               (crState.gitRefs.isGit
                 ? '<div class="wb-form-row">' +
-                    '<div class="wb-field"><label>对比起点 (Base)</label><select name="baseRef">' + buildRefOptions('HEAD~1', '上一提交 (HEAD~1)', d.baseRef) + '</select></div>' +
+                    '<div class="wb-field"><label>从哪次改动开始看</label><select name="baseRef">' + buildRefOptions('', '自动（整个分支的改动）', d.baseRef) + '</select></div>' +
                     '<div class="wb-field"><label>对比终点 (Head)</label><select name="headRef">' + buildRefOptions('HEAD', '最新提交 (HEAD)', d.headRef) + '</select></div>' +
                   '</div>'
                 : '') +
@@ -627,6 +627,7 @@
       : [];
     const isRejected = rejectedFbs.length > 0;
     const isSuperseded = Boolean(r.supersededBy);
+    const isMerged = Boolean(r.mergedAt);
 
     const findings = (snap && snap.findings) || [];
     const findingInputs = findings.map(f =>
@@ -708,19 +709,22 @@
       nextActionText = '审查已记录（已关联需求 ' + r.issueId + '），但该需求当前尚无停在人工确认节点的运行，流程尚未到达人工确认阶段。';
     }
 
-    const primaryDeliverBtn = (!isStale && !isRejected && !isSuperseded)
+    const primaryDeliverBtn = isMerged
+      ? '<span class="wb-badge pass">✅ 已合入主分支</span>' +
+        (r.deliveredPr && String(r.deliveredPr).startsWith('http') ? '<a class="button ghost small" href="' + esc(r.deliveredPr) + '" target="_blank" rel="noopener" style="text-decoration:none">查看 PR ↗</a>' : '')
+      : ((!isStale && !isRejected && !isSuperseded)
       ? (r.deliveredPr
           ? '<button type="button" class="button primary small" id="wbCrMergePR">✅ 合并 PR</button>' +
             (String(r.deliveredPr).startsWith('http') ? '<a class="button ghost small" href="' + esc(r.deliveredPr) + '" target="_blank" rel="noopener" style="text-decoration:none">查看 PR ↗</a>' : '')
           : '<button type="button" class="button ' + (r.verdict === 'pass' || hasCurrentFb ? 'primary' : 'ghost') + ' small" id="wbCrDeliverPR">🚀 提交合并申请</button>')
-      : '';
+      : '');
     const moreActionsList =
       (gate.waiting
         ? '<button type="button" class="button ghost small" id="wbCrOpenApprovalCard" data-run-id="' + esc(targetRunId) + '">' + (r.verdict === 'fail' || isRejected ? '前往确认项（退回返工） →' : '前往确认项 →') + '</button>'
         : '') +
       (r.issueId ? '<button type="button" class="button ghost small" id="wbCrOpenIssue">打开关联需求</button>' : '') +
       (targetRunId ? '<button type="button" class="button ghost small" id="wbCrOpenRun">打开关联运行</button>' : '') +
-      (!isStale && !isRejected && !isSuperseded ? '<button type="button" class="button ghost small" id="wbCrExportPatch">📦 下载改动包</button>' : '') +
+      (!isMerged && !isStale && !isRejected && !isSuperseded ? '<button type="button" class="button ghost small" id="wbCrExportPatch">📦 下载改动包</button>' : '') +
       '<button type="button" class="button ghost small" id="wbCrPublishSharedKB">📚 存为团队知识</button>';
 
     const nextButtons =
@@ -756,10 +760,13 @@
         '</div>'
       : '';
 
+    const rejectNoticeText = r.issueId
+      ? ('已写入需求 ' + r.issueId + ' 并推送给 AI 工具')
+      : '已推送给 AI 工具（如人工修改请把返工清单发给对方）';
     const receiptHTML = isRejected
       ? '<div class="wb-panel" style="border-color:rgba(239,68,68,0.55);background:rgba(239,68,68,0.06)">' +
           '<div class="wb-item-top" style="margin-bottom:6px;flex-wrap:wrap;gap:8px">' +
-            '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><strong style="color:#991b1b">↩️ 已打回修改 · 等待返工</strong><span class="wb-badge fail">暂不可交付</span><span class="wb-badge info">已通知写代码的人（' + esc(r.writer || r.createdBy || '开发者') + '）</span></div>' +
+            '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><strong style="color:#991b1b">↩️ 已打回修改 · 等待返工</strong><span class="wb-badge fail">暂不可交付</span><span class="wb-badge info">' + esc(rejectNoticeText) + '</span></div>' +
             '<div class="wb-actions">' +
               '<button type="button" class="button primary small" id="wbCrCopyReworkBannerBtn">📋 复制给 AI 返工</button>' +
               (!isSuperseded ? '<button type="button" class="button ghost small" id="wbCrRerunBannerBtn">🔄 改完再查一轮（第 ' + ((r.round || 1) + 1) + ' 轮）</button>' : '') +
@@ -954,12 +961,14 @@
         '</div>'
       : '';
 
-    const plainProgressLine = isSuperseded
+    const plainProgressLine = isMerged
+      ? '✅ 已完成：本次改动已合入主分支'
+      : isSuperseded
       ? '已有更新的一轮检查，点上方「查看最新一轮复审」继续'
       : isStale
         ? '代码又改过了，点「🔄 重新检查最新代码」再继续'
         : isRejected
-          ? '已通知写代码的人（' + (r.writer || r.createdBy || '开发者') + '）修改：点「📋 复制给 AI 返工」，改完后再查一轮'
+          ? (r.issueId ? '已写入需求 ' + r.issueId + ' 并推送给 AI 工具：点「📋 复制给 AI 返工」，改完后再查一轮' : '请把返工清单发给对方或点「📋 复制给 AI 返工」，改完后再查一轮')
           : r.deliveredPr
             ? '还差 1 步：确认无误后点「✅ 合并 PR」完成本次需求'
             : hasCurrentFb
@@ -1177,7 +1186,7 @@
       const d = activeDraft();
       d.issueId = (r && r.issueId) || '';
       d.runId = (crState.linkedRun && crState.linkedRun.id) || (r && r.runId) || '';
-      d.baseRef = (r && r.baseCommit && r.baseCommit !== 'manual-diff') ? r.baseCommit : 'HEAD~1';
+      d.baseRef = (r && r.baseCommit && r.baseCommit !== 'manual-diff') ? r.baseCommit : '';
       d.title = r && r.title ? (r.title.replace(/（返工复审）$/, '') + '（返工复审）') : '';
       d.diff = '';
       crState.showCreate = true;
@@ -2163,6 +2172,22 @@
         e.preventDefault();
         const fd = new FormData(fbForm);
         const submitterDec = (e.submitter && e.submitter.dataset && e.submitter.dataset.decision) || clickedDecision || String(fd.get('decision') || 'approve');
+        if (submitterDec === 'approve') {
+          let firstUnresolved = null;
+          fbForm.querySelectorAll('[data-finding-id]').forEach(card => {
+            if (!firstUnresolved && String(card.dataset.findingId || '').startsWith('blocking:')) {
+              const v = card.querySelector('.wb-finding-verdict')?.value;
+              if (v !== 'false_positive') firstUnresolved = card;
+            }
+          });
+          if (firstUnresolved) {
+            const det = root.querySelector('#wbCrFindingDetails');
+            if (det) det.open = true;
+            firstUnresolved.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            notify('请先处理未决的阻断项（可点「✓ 全部阻断项判为误报」或选择「↩️ 打回修改」）');
+            return;
+          }
+        }
         const findings = [];
         fbForm.querySelectorAll('[data-finding-id]').forEach(card => {
           const verdict = card.querySelector('.wb-finding-verdict').value;

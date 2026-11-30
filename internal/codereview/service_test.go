@@ -479,3 +479,80 @@ func TestR15bManualDiffForcedAndSecretFallbackAndFeedbackSummaryExcludesAuthor(t
 		t.Fatalf("expected FeedbackSummaryWithOptions(excludeAuthor=true) to exclude alice, got %+v", sumPeer)
 	}
 }
+
+type noopPassDiagnoser struct{}
+
+func (noopPassDiagnoser) DiagnoseBatch(_ context.Context, _ codereview.BatchRequest) (codereview.BatchDiagnosis, error) {
+	return codereview.BatchDiagnosis{Verdict: "pass", Evidence: "ok"}, nil
+}
+
+func TestWorktreeDirtyIgnoresTMHAndDefaultBranchMergeBase(t *testing.T) {
+	dir := t.TempDir()
+	runGit := func(args ...string) string {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v %s", args, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+	runGit("init", "-b", "develop")
+	runGit("config", "user.email", "test@webuddy.local")
+	runGit("config", "user.name", "Test")
+	_ = os.WriteFile(filepath.Join(dir, "app.go"), []byte("package app\n"), 0o644)
+	runGit("add", ".")
+	runGit("commit", "-m", "init develop")
+	devBase := runGit("rev-parse", "HEAD")
+
+	// Branch off develop with 2 commits -> empty baseRef with DefaultBranch="develop" must use merge-base (devBase), not HEAD~1!
+	runGit("checkout", "-b", "feat/two-commits")
+	_ = os.WriteFile(filepath.Join(dir, "f1.go"), []byte("package app\nvar A = 1\n"), 0o644)
+	runGit("add", ".")
+	runGit("commit", "-m", "commit 1")
+	_ = os.WriteFile(filepath.Join(dir, "f2.go"), []byte("package app\nvar B = 2\n"), 0o644)
+	runGit("add", ".")
+	runGit("commit", "-m", "commit 2")
+
+	// Write untracked files inside .tmh/knowledge/ (simulating TMH scan update) -> MUST NOT block review or mark stale!
+	_ = os.MkdirAll(filepath.Join(dir, ".tmh", "knowledge", "domains"), 0o755)
+	_ = os.WriteFile(filepath.Join(dir, ".tmh", "knowledge", "domains", "orders.md"), []byte("# orders\n"), 0o644)
+
+	store, err := repo.OpenTest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	svc := codereview.NewService(store, func() string { return "rev-mb-1" })
+	rec, err := svc.RunAutomatedReview(context.Background(), codereview.RunAutomatedReviewInput{
+		ProjectID:     "proj-mb",
+		RepoPath:      dir,
+		DefaultBranch: "develop",
+		BaseRef:       "",
+		HeadRef:       "HEAD",
+		Reviewer:      "codex",
+	}, "alice", noopPassDiagnoser{})
+	if err != nil {
+		t.Fatalf("expected .tmh/ update not to block review, got err: %v", err)
+	}
+	if rec.BaseCommit != devBase {
+		t.Fatalf("expected merge-base against develop (%s), got %s", devBase, rec.BaseCommit)
+	}
+	if stale, reason := svc.VerifyFreshness(context.Background(), rec); stale {
+		t.Fatalf("expected .tmh/ update not to mark review stale, got: %s", reason)
+	}
+
+	// Now create an untracked source file -> BOTH pre-review and VerifyFreshness must catch it consistently and name the file!
+	_ = os.WriteFile(filepath.Join(dir, "untracked_draft.go"), []byte("package app\n"), 0o644)
+	if _, err := svc.RunAutomatedReview(context.Background(), codereview.RunAutomatedReviewInput{
+		ProjectID:     "proj-mb",
+		RepoPath:      dir,
+		DefaultBranch: "develop",
+		Reviewer:      "codex",
+	}, "alice", noopPassDiagnoser{}); err == nil || !strings.Contains(err.Error(), "untracked_draft.go") {
+		t.Fatalf("expected pre-review dirty check to catch untracked_draft.go, got: %v", err)
+	}
+	if stale, reason := svc.VerifyFreshness(context.Background(), rec); !stale || !strings.Contains(reason, "untracked_draft.go") {
+		t.Fatalf("expected VerifyFreshness to also catch untracked_draft.go, got stale=%v reason=%s", stale, reason)
+	}
+}
