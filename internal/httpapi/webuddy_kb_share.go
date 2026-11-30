@@ -653,6 +653,17 @@ func parseKBMdFrontmatter(raw, fallbackTitle string) (title, summary, commit, bo
 // POST /api/webuddy/kb/shared/:id/resolve-conflict
 func (h *webuddyEnvHandlers) resolveSharedKBConflict(c *gin.Context) {
 	tid := h.currentActiveTenant(c.Request)
+	if user, ok := h.requestUser(c.Request, true); ok && user != nil {
+		if authRequired() && !h.isPlatformAdmin(c.Request) {
+			if role, in := defaultTenantStore.userTenantRole(tid, user.ID); !in || role == "viewer" {
+				c.JSON(http.StatusForbidden, gin.H{"error": "只读访客无法核对或清除知识冲突标记"})
+				return
+			}
+		}
+	} else if authRequired() {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "请先登录"})
+		return
+	}
 	id := strings.TrimSpace(c.Param("id"))
 	item, ok := defaultSharedKBStore.resolveConflict(tid, id)
 	if !ok {
@@ -665,11 +676,22 @@ func (h *webuddyEnvHandlers) resolveSharedKBConflict(c *gin.Context) {
 // POST /api/webuddy/kb/shared/:id/confirm
 func (h *webuddyEnvHandlers) confirmSharedKB(c *gin.Context) {
 	tid := h.currentActiveTenant(c.Request)
-	id := strings.TrimSpace(c.Param("id"))
 	actor := "平台成员"
-	if user, ok := h.requestUser(c.Request, true); ok && user != nil && strings.TrimSpace(user.LoginName) != "" {
-		actor = strings.TrimSpace(user.LoginName)
+	if user, ok := h.requestUser(c.Request, true); ok && user != nil {
+		if authRequired() && !h.isPlatformAdmin(c.Request) {
+			if role, in := defaultTenantStore.userTenantRole(tid, user.ID); !in || role == "viewer" {
+				c.JSON(http.StatusForbidden, gin.H{"error": "只读访客无法确认需求文档或设为审查生效"})
+				return
+			}
+		}
+		if strings.TrimSpace(user.LoginName) != "" {
+			actor = strings.TrimSpace(user.LoginName)
+		}
+	} else if authRequired() {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "请先登录"})
+		return
 	}
+	id := strings.TrimSpace(c.Param("id"))
 	item, ok := defaultSharedKBStore.confirmByHuman(tid, id, actor)
 	if !ok {
 		c.JSON(http.StatusNotFound, gin.H{"error": "知识条目不存在"})

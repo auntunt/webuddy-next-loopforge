@@ -16,7 +16,7 @@ function accessMcpClientSpec(client,base,token){
     workbuddy:{label:'WorkBuddy',location:'WorkBuddy MCP 配置',codeTitle:'mcp.json',code:json,verify:'在 WorkBuddy MCP 面板确认 webuddy 已连接'},
     claude:{label:'Claude Code',location:'复制这一行到终端回车即可',codeTitle:'一行终端命令',code:`claude mcp add --transport http --scope user webuddy ${endpoint} --header "Authorization: Bearer ${token}"`,verify:'运行 claude mcp list 确认 webuddy 已连接'},
     codebuddy:{label:'CodeBuddy',location:'CodeBuddy 用户级 MCP 配置',codeTitle:'mcp.json',code:json,verify:'在 CodeBuddy 的 MCP 管理页确认 webuddy 已连接'},
-    codex:{label:'Codex',location:'复制这一行到任意终端（zsh / bash 通用）回车即可写入 ~/.codex/config.toml',codeTitle:'一行终端命令',code:`mkdir -p ~/.codex && printf '\\n[mcp_servers.webuddy]\\nurl = "${endpoint}"\\nhttp_headers = { Authorization = "Bearer ${token}" }\\n' >> ~/.codex/config.toml`,verify:'运行 codex mcp list 确认 webuddy 已连接'}
+    codex:{label:'Codex',location:'复制这一行到任意终端（zsh / bash 通用，可重复执行不写坏配置）',codeTitle:'一行终端命令',code:`mkdir -p ~/.codex && (codex mcp remove webuddy 2>/dev/null || true) && printf '\\n[mcp_servers.webuddy]\\nurl = "${endpoint}"\\nhttp_headers = { Authorization = "Bearer ${token}" }\\n' >> ~/.codex/config.toml`,verify:'运行 codex mcp list 确认 webuddy 已连接'}
   };
   return specs[client]||specs.cursor;
 }
