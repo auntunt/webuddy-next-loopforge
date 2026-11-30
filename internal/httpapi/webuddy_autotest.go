@@ -1794,6 +1794,16 @@ func (h *webuddyAutoTestHandlers) runSuiteHandler(c *gin.Context) {
 	for _, tc := range cases {
 		r, _, err := h.executeCase(c.Request.Context(), tc, "replay_zero_token", actor, false, true)
 		if err != nil {
+			runs = append(runs, AutoTestRun{
+				ID:               fmt.Sprintf("err-%d", time.Now().UnixNano()),
+				ProjectID:        pid,
+				CaseID:           tc.ID,
+				CaseTitle:        tc.Title,
+				ReviewID:         strings.TrimSpace(body.ReviewID),
+				Status:           "failed",
+				EscalationReason: "用例执行异常: " + err.Error(),
+			})
+			failed++
 			continue
 		}
 		r = h.bindReviewIfMatched(r, pid, body.ReviewID)

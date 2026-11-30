@@ -96,11 +96,19 @@ func (r *CodeReviewRepo) PutCodeReview(rec domain.CodeReviewRecord) error {
 }
 
 func (r *CodeReviewRepo) CodeReviewFeedbacks(reviewID string) []domain.CodeReviewFeedback {
-	var rows []codeReviewFeedbackRow
-	if err := r.DB.Where("review_id = ?", strings.TrimSpace(reviewID)).Order("created_at DESC").Find(&rows).Error; err != nil {
+	rows, err := r.CodeReviewFeedbacksStrict(reviewID)
+	if err != nil {
 		return []domain.CodeReviewFeedback{}
 	}
-	return decodeFeedbackRows(rows)
+	return rows
+}
+
+func (r *CodeReviewRepo) CodeReviewFeedbacksStrict(reviewID string) ([]domain.CodeReviewFeedback, error) {
+	var rows []codeReviewFeedbackRow
+	if err := r.DB.Where("review_id = ?", strings.TrimSpace(reviewID)).Order("created_at DESC").Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	return decodeFeedbackRows(rows), nil
 }
 
 func (r *CodeReviewRepo) CodeReviewFeedbacksByProject(projectID string) []domain.CodeReviewFeedback {

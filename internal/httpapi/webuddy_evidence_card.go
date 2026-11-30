@@ -31,10 +31,14 @@ type DeliveryEvidenceCard struct {
 	Title       string                  `json:"title"`
 	BaseCommit  string                  `json:"baseCommit"`
 	HeadCommit  string                  `json:"headCommit,omitempty"`
-	DiffSHA256  string                  `json:"diffSha256"`
-	Binding     string                  `json:"binding"`
-	GatePassed  bool                    `json:"gatePassed"`
-	GateReason  string                  `json:"gateReason"`
+	DiffSHA256   string                  `json:"diffSha256"`
+	Binding      string                  `json:"binding"`
+	ReviewState  string                  `json:"reviewState,omitempty"`
+	SupersededBy string                  `json:"supersededBy,omitempty"`
+	RejectedBy   string                  `json:"rejectedBy,omitempty"`
+	RejectReason string                  `json:"rejectReason,omitempty"`
+	GatePassed   bool                    `json:"gatePassed"`
+	GateReason   string                  `json:"gateReason"`
 	Review      evidenceReviewSection   `json:"review"`
 	Signoff     evidenceSignoffSection  `json:"signoff"`
 	AutoTest    evidenceAutoTestSection `json:"autoTest"`
@@ -94,41 +98,39 @@ func escapeMarkdownCell(s string) string {
 func (h *codeReviewHandlers) buildEvidenceCard(ctx context.Context, detail codereview.ReviewDetail, baseURL string) DeliveryEvidenceCard {
 	rec := detail.Review
 	feedbacks := detail.Feedback
-	gateOK, stale, gateReason := h.deliveryGateDecision(ctx, detail)
+	eval := h.evaluateReviewState(ctx, detail)
+	gateOK, stale, gateReason := eval.GatePassed, eval.Stale, eval.Reason
 
 	signoffActorsSeen := map[string]bool{}
 	var signoffActors []string
 	totalMin, validCnt, fpCnt, unassCnt := 0, 0, 0, 0
-	hasPeer := false
+	// Deduplicate by actor (latest feedback per actor) to stay aligned with evaluateReviewState and FeedbackSummary.
 	for _, fb := range feedbacks {
 		if !fb.Current {
 			continue
 		}
-		totalMin += fb.Minutes
 		actor := strings.TrimSpace(fb.Actor)
-		isPeer := actor != "" && !isAuthorOrWriterActor(rec, actor)
-		if actor != "" && !signoffActorsSeen[actor] {
-			signoffActorsSeen[actor] = true
+		actorKey := strings.ToLower(actor)
+		if actorKey != "" && signoffActorsSeen[actorKey] {
+			continue
+		}
+		if actorKey != "" {
+			signoffActorsSeen[actorKey] = true
 			signoffActors = append(signoffActors, actor)
 		}
-		fbValidBlockers := 0
+		totalMin += fb.Minutes
 		for _, j := range fb.Findings {
 			switch j.Verdict {
 			case "valid":
 				validCnt++
-				if strings.HasPrefix(j.ID, "blocking:") {
-					fbValidBlockers++
-				}
 			case "false_positive":
 				fpCnt++
 			default:
 				unassCnt++
 			}
 		}
-		if isPeer && fbValidBlockers == 0 {
-			hasPeer = true
-		}
 	}
+	hasPeer := eval.HasQualifyingPeerSignoff
 
 	runs, bindKind := defaultAutoTestStore.findRunsForReview(rec.ProjectID, rec.ID, rec.HeadCommit)
 	atSec := evidenceAutoTestSection{BindingKind: bindKind}
@@ -173,16 +175,20 @@ func (h *codeReviewHandlers) buildEvidenceCard(ctx context.Context, detail coder
 		round = 1
 	}
 	card := DeliveryEvidenceCard{
-		ReviewID:   rec.ID,
-		ProjectID:  rec.ProjectID,
-		IssueID:    rec.IssueID,
-		Title:      rec.Title,
-		BaseCommit: rec.BaseCommit,
-		HeadCommit: rec.HeadCommit,
-		DiffSHA256: rec.DiffSHA256,
-		Binding:    rec.Binding,
-		GatePassed: gateOK,
-		GateReason: gateReason,
+		ReviewID:     rec.ID,
+		ProjectID:    rec.ProjectID,
+		IssueID:      rec.IssueID,
+		Title:        rec.Title,
+		BaseCommit:   rec.BaseCommit,
+		HeadCommit:   rec.HeadCommit,
+		DiffSHA256:   rec.DiffSHA256,
+		Binding:      rec.Binding,
+		ReviewState:  eval.State,
+		SupersededBy: rec.SupersededBy,
+		RejectedBy:   eval.RejectedBy,
+		RejectReason: eval.RejectReason,
+		GatePassed:   gateOK,
+		GateReason:   gateReason,
 		Review: evidenceReviewSection{
 			Source:         rec.Source,
 			Reviewer:       rec.Reviewer,
@@ -238,7 +244,11 @@ func renderEvidenceCardMarkdown(card DeliveryEvidenceCard, baseURL string) strin
 		revStatus, card.Review.Round, card.Review.TotalParts, card.Review.BlockingCount, card.Review.AdvisoryCount, escapeMarkdownCell(card.Review.Reviewer), tmhNote)
 
 	signStatus := "⏳ 待同行签收"
-	if card.Signoff.HasQualifyingPeerSignoff {
+	if card.ReviewState == "changes_requested" {
+		signStatus = "↩️ 已打回修改"
+	} else if card.ReviewState == "superseded" {
+		signStatus = "🔁 已被新轮次取代"
+	} else if card.Signoff.HasQualifyingPeerSignoff {
 		signStatus = "✅ 同行已签收"
 	}
 	actorsText := "—"
@@ -364,7 +374,7 @@ func (h *codeReviewHandlers) fileDiff(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"file": fileRel, "diff": "", "source": "preview_only"})
 		return
 	}
-	args := []string{"diff", "--no-color", r.BaseCommit}
+	args := []string{"-c", "core.fsmonitor=", "diff", "--no-ext-diff", "--no-textconv", "--no-color", r.BaseCommit}
 	if strings.TrimSpace(r.HeadCommit) != "" {
 		args = append(args, strings.TrimSpace(r.HeadCommit))
 	}
@@ -551,4 +561,117 @@ func upsertGitHubPRComment(ctx context.Context, owner, repoName, prNum, token, m
 		return "", fmt.Errorf("GitHub 返回了无效的评论响应: %s", strings.TrimSpace(string(raw)))
 	}
 	return out.HTMLURL, nil
+}
+
+// ReviewReworkBrief is the unified human+AI rework checklist shared by the Web UI
+// ("复制返工指令"), Issue timeline comments, MCP v2 shared context, and MCP review_get.
+type ReviewReworkBrief struct {
+	ReviewID       string                   `json:"reviewId"`
+	ProjectID      string                   `json:"projectId"`
+	IssueID        string                   `json:"issueId,omitempty"`
+	Title          string                   `json:"title"`
+	Round          int                      `json:"round"`
+	ParentReviewID string                   `json:"parentReviewId,omitempty"`
+	SupersededBy   string                   `json:"supersededBy,omitempty"`
+	State          string                   `json:"state"`
+	GatePassed     bool                     `json:"gatePassed"`
+	GateReason     string                   `json:"gateReason"`
+	RejectedBy     string                   `json:"rejectedBy,omitempty"`
+	RejectReason   string                   `json:"rejectReason,omitempty"`
+	MustFixItems   []string                 `json:"mustFixItems"`
+	HumanMissed    []string                 `json:"humanMissed"`
+	Carry          []domain.CodeReviewCarry `json:"carry,omitempty"`
+	NextAction     string                   `json:"nextAction"`
+	Markdown       string                   `json:"markdown"`
+}
+
+func (h *codeReviewHandlers) buildReworkBrief(ctx context.Context, detail codereview.ReviewDetail) ReviewReworkBrief {
+	rec := detail.Review
+	eval := h.evaluateReviewState(ctx, detail)
+	round := rec.Round
+	if round <= 0 {
+		round = 1
+	}
+	mustFix := eval.ReworkItems
+	if mustFix == nil {
+		mustFix = []string{}
+	}
+	humanMissed := eval.HumanMissed
+	if humanMissed == nil {
+		humanMissed = []string{}
+	}
+
+	nextAction := "请修复以下必改项，提交新 commit 后调用 review_run(mode=\"commit\", parentReviewId=\"" + rec.ID + "\") 发起第 " + fmt.Sprintf("%d", round+1) + " 轮复审。"
+	switch eval.State {
+	case "approved":
+		nextAction = "当前审查已由同行签收通过，可推进真机回归或直接交付 PR。"
+	case "superseded":
+		nextAction = fmt.Sprintf("当前轮次已被更新的审查记录（%s）取代，请直接查看最新一轮。", rec.SupersededBy)
+	case "stale":
+		nextAction = fmt.Sprintf("工作区或提交已更新，请调用 review_run(mode=\"commit\", parentReviewId=\"%s\") 基于原基准重新审查。", rec.ID)
+	case "awaiting_signoff":
+		if eval.GatePassed {
+			nextAction = "AI 审查已通过，请由同行在网页端核对并签收。"
+		}
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "## ↩️ Webuddy 代码审查返工清单（第 %d 轮 · `%s`）\n\n", round, rec.ID)
+	fmt.Fprintf(&b, "- **标题**：%s\n", rec.Title)
+	if rec.IssueID != "" {
+		fmt.Fprintf(&b, "- **关联工单**：`%s`\n", rec.IssueID)
+	}
+	fmt.Fprintf(&b, "- **当前状态**：`%s`（%s）\n", eval.State, eval.Reason)
+	if eval.RejectedBy != "" {
+		fmt.Fprintf(&b, "- **打回人**：`%s`\n", eval.RejectedBy)
+	}
+	if eval.RejectReason != "" {
+		fmt.Fprintf(&b, "- **打回原因**：%s\n", eval.RejectReason)
+	}
+	if len(mustFix) > 0 {
+		b.WriteString("\n### 必改问题清单\n")
+		for i, item := range mustFix {
+			fmt.Fprintf(&b, "%d. %s\n", i+1, item)
+		}
+	}
+	fmt.Fprintf(&b, "\n### 下一步执行指令（可直接交给 Cursor / Codex / Claude Code）\n")
+	fmt.Fprintf(&b, "1. 逐条修复上述必改问题并补齐测试；\n")
+	fmt.Fprintf(&b, "2. 提交修复 commit 后，通过 MCP 调用 `review_run(mode=\"commit\", parentReviewId=\"%s\")`（或在 Webuddy 审查页点击「提交返工复审」），系统会自动保留原始基准提交 `%s` 并生成第 %d 轮差量复审。\n",
+		rec.ID, shortHash(rec.BaseCommit), round+1)
+
+	return ReviewReworkBrief{
+		ReviewID:       rec.ID,
+		ProjectID:      rec.ProjectID,
+		IssueID:        rec.IssueID,
+		Title:          rec.Title,
+		Round:          round,
+		ParentReviewID: rec.ParentReviewID,
+		SupersededBy:   rec.SupersededBy,
+		State:          eval.State,
+		GatePassed:     eval.GatePassed,
+		GateReason:     eval.Reason,
+		RejectedBy:     eval.RejectedBy,
+		RejectReason:   eval.RejectReason,
+		MustFixItems:   mustFix,
+		HumanMissed:    humanMissed,
+		Carry:          rec.Carry,
+		NextAction:     nextAction,
+		Markdown:       b.String(),
+	}
+}
+
+// GET /api/codereview/reviews/:id/rework-brief
+func (h *codeReviewHandlers) reworkBrief(c *gin.Context) {
+	id := strings.TrimSpace(c.Param("id"))
+	detail, err := h.svc.GetReview(id)
+	if err != nil {
+		render(c, detail, err)
+		return
+	}
+	if authRequired() {
+		if detail.Review.ProjectID == "" || !h.requireProjectReader(c, detail.Review.ProjectID) {
+			return
+		}
+	}
+	c.JSON(http.StatusOK, h.buildReworkBrief(c.Request.Context(), detail))
 }

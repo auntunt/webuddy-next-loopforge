@@ -462,19 +462,20 @@ func ParseBatchDiagnosis(raw string) (BatchDiagnosis, error) {
 
 // RunAutomatedReviewInput triggers a real batched AI code review via a CLI executor.
 type RunAutomatedReviewInput struct {
-	ProjectID  string `json:"projectId"`
-	IssueID    string `json:"issueId"`
-	RunID      string `json:"runId"`
-	Title      string `json:"title"`
-	RepoPath   string `json:"repoPath"`
-	BaseRef    string `json:"baseRef"`
-	HeadRef    string `json:"headRef"`
-	Diff       string `json:"diff"`
-	WriterKind string `json:"writerKind"`
-	Writer     string `json:"writer"`
-	Reviewer   string `json:"reviewer"` // codex | claude | codebuddy | opencode
-	Model      string `json:"model"`
-	Async      bool   `json:"async,omitempty"`
+	ProjectID      string `json:"projectId"`
+	IssueID        string `json:"issueId"`
+	RunID          string `json:"runId"`
+	ParentReviewID string `json:"parentReviewId,omitempty"`
+	Title          string `json:"title"`
+	RepoPath       string `json:"repoPath"`
+	BaseRef        string `json:"baseRef"`
+	HeadRef        string `json:"headRef"`
+	Diff           string `json:"diff"`
+	WriterKind     string `json:"writerKind"`
+	Writer         string `json:"writer"`
+	Reviewer       string `json:"reviewer"` // codex | claude | codebuddy | opencode
+	Model          string `json:"model"`
+	Async          bool   `json:"async,omitempty"`
 }
 
 // ProgressFunc receives live batch progress updates during automated review.
@@ -509,6 +510,38 @@ func (s *Service) RunAutomatedReviewWithProgress(ctx context.Context, input RunA
 	baseCommit := strings.TrimSpace(input.BaseRef)
 	headCommit := strings.TrimSpace(input.HeadRef)
 	trackedHeadBefore := ""
+
+	var explicitParent *domain.CodeReviewRecord
+	if pid := strings.TrimSpace(input.ParentReviewID); pid != "" && s.store != nil {
+		prev, ok := s.store.CodeReview(pid)
+		if !ok {
+			return domain.CodeReviewRecord{}, apperr.New(apperr.NotFound, "指定的父审查记录不存在: "+pid)
+		}
+		if strings.TrimSpace(input.ProjectID) != "" && prev.ProjectID != "" && strings.TrimSpace(input.ProjectID) != prev.ProjectID {
+			return domain.CodeReviewRecord{}, apperr.New(apperr.Forbidden, "父审查记录不属于当前项目")
+		}
+		explicitParent = &prev
+		if strings.TrimSpace(input.ProjectID) == "" {
+			input.ProjectID = prev.ProjectID
+		}
+		if repoPath == "" {
+			repoPath = strings.TrimSpace(prev.RepoPath)
+		}
+		if strings.TrimSpace(input.IssueID) == "" {
+			input.IssueID = prev.IssueID
+		}
+		if strings.TrimSpace(input.RunID) == "" {
+			input.RunID = prev.RunID
+		}
+		if strings.TrimSpace(input.Title) == "" && strings.TrimSpace(prev.Title) != "" {
+			input.Title = prev.Title
+		}
+		// Authoritative re-review always preserves the parent's original baseCommit
+		// so Round N+1 reviews the full branch change instead of only HEAD~1..HEAD.
+		if prev.BaseCommit != "" && prev.BaseCommit != "manual-diff" {
+			baseCommit = prev.BaseCommit
+		}
+	}
 
 	if repoPath != "" {
 		if h, err := gitOutput(ctx, repoPath, "rev-parse", "HEAD"); err == nil {
@@ -557,27 +590,121 @@ func (s *Service) RunAutomatedReviewWithProgress(ctx context.Context, input RunA
 	batches := PackDiffParts(diff, PartSize)
 	binary := DetectBinary(diff)
 
-	// Review 2.0: Load TMH business context (filtering synthesized edges) + previous round unresolved blockers
+	// Review 2.0: Load TMH business context (filtering synthesized edges) + parent round unresolved blockers & human carry items
 	tmhCtx, tmhUsed := LoadTMHReviewContext(repoPath, diff)
 	round := 1
 	parentReviewID := ""
+	var parentRec *domain.CodeReviewRecord
 	var prevBlocking []string
-	if s.store != nil && strings.TrimSpace(input.ProjectID) != "" {
+	var carryItems []domain.CodeReviewCarry
+	if explicitParent != nil {
+		parentRec = explicitParent
+	} else if s.store != nil && strings.TrimSpace(input.ProjectID) != "" {
+		// Auto-link only when issueId matches (if provided) or same repoPath AND same baseCommit
+		// to prevent concurrent features in the same repo from cross-contaminating rounds.
 		for _, prev := range s.store.CodeReviews(strings.TrimSpace(input.ProjectID), 20) {
-			if repoPath != "" && strings.TrimRight(prev.RepoPath, "/") != strings.TrimRight(repoPath, "/") {
-				continue
-			}
 			if prev.Source == "manual" {
 				continue
 			}
-			parentReviewID = prev.ID
-			if prev.Round > 0 {
-				round = prev.Round + 1
-			} else {
-				round = 2
+			if repoPath != "" && strings.TrimRight(prev.RepoPath, "/") != strings.TrimRight(repoPath, "/") {
+				continue
 			}
-			prevBlocking = prev.Blocking
+			if strings.TrimSpace(input.IssueID) != "" {
+				if prev.IssueID != strings.TrimSpace(input.IssueID) {
+					continue
+				}
+			} else if baseCommit == "" || prev.BaseCommit != baseCommit {
+				continue
+			}
+			p := prev
+			parentRec = &p
 			break
+		}
+	}
+	if parentRec != nil {
+		parentReviewID = parentRec.ID
+		if parentRec.Round > 0 {
+			round = parentRec.Round + 1
+		} else {
+			round = 2
+		}
+		// Compute effective carry items from parent: exclude peer-confirmed false_positive,
+		// include unresolved AI blockers + human missed items + human request_changes notes.
+		fpIDs := map[string]bool{}
+		seenCarry := map[string]bool{}
+		if s.store != nil {
+			latestByActor := map[string]domain.CodeReviewFeedback{}
+			for _, fb := range s.store.CodeReviewFeedbacks(parentRec.ID) {
+				if fb.Binding != parentRec.Binding {
+					continue
+				}
+				ak := strings.ToLower(strings.TrimSpace(fb.Actor))
+				if ak == "" {
+					continue
+				}
+				// Rows are ordered DESC by created_at; first seen is latest.
+				if _, exists := latestByActor[ak]; !exists {
+					latestByActor[ak] = fb
+				}
+			}
+			for _, fb := range latestByActor {
+				dec := NormalizeFeedbackDecision(fb)
+				for _, j := range fb.Findings {
+					if strings.EqualFold(j.Verdict, "false_positive") {
+						fpIDs[j.ID] = true
+					}
+				}
+				for idx, m := range fb.Missed {
+					mt := strings.TrimSpace(m)
+					if mt == "" {
+						continue
+					}
+					key := normalizeFindingKey(mt)
+					if !seenCarry[key] {
+						seenCarry[key] = true
+						carryItems = append(carryItems, domain.CodeReviewCarry{
+							Key:    key,
+							Source: "human_missed",
+							Detail: mt,
+							From:   fmt.Sprintf("%s#missed:%d", parentRec.ID, idx),
+						})
+					}
+				}
+				if dec == "request_changes" && len(fb.Missed) == 0 && strings.TrimSpace(fb.Note) != "" {
+					nt := strings.TrimSpace(fb.Note)
+					key := normalizeFindingKey(nt)
+					if !seenCarry[key] {
+						seenCarry[key] = true
+						carryItems = append(carryItems, domain.CodeReviewCarry{
+							Key:    key,
+							Source: "human_reject",
+							Detail: fmt.Sprintf("人工打回说明（%s）：%s", fb.Actor, nt),
+							From:   parentRec.ID + "#reject",
+						})
+					}
+				}
+			}
+		}
+		for idx, pb := range parentRec.Blocking {
+			if fpIDs[fmt.Sprintf("blocking:%d", idx)] {
+				continue
+			}
+			prevBlocking = append(prevBlocking, pb)
+			key := normalizeFindingKey(pb)
+			if !seenCarry[key] {
+				seenCarry[key] = true
+				carryItems = append(carryItems, domain.CodeReviewCarry{
+					Key:    key,
+					Source: "ai_blocking",
+					Detail: pb,
+					From:   fmt.Sprintf("%s#blocking:%d", parentRec.ID, idx),
+				})
+			}
+		}
+		for _, ci := range carryItems {
+			if ci.Source == "human_missed" || ci.Source == "human_reject" {
+				prevBlocking = append(prevBlocking, ci.Detail)
+			}
 		}
 	}
 
@@ -866,6 +993,7 @@ func (s *Service) RunAutomatedReviewWithProgress(ctx context.Context, input RunA
 		Title:             title,
 		Round:             round,
 		ParentReviewID:    parentReviewID,
+		Carry:             carryItems,
 		TMHContextUsed:    tmhUsed,
 		Delta:             delta,
 		RepoPath:          repoPath,
@@ -900,6 +1028,10 @@ func (s *Service) RunAutomatedReviewWithProgress(ctx context.Context, input RunA
 
 	if err := s.store.PutCodeReview(rec); err != nil {
 		return domain.CodeReviewRecord{}, err
+	}
+	if parentRec != nil && parentRec.ID != "" && parentRec.ID != rec.ID {
+		parentRec.SupersededBy = rec.ID
+		_ = s.store.PutCodeReview(*parentRec)
 	}
 	return rec, nil
 }

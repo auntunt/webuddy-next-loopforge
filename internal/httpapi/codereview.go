@@ -242,7 +242,141 @@ func (h *codeReviewHandlers) saveFeedback(c *gin.Context) {
 		isHuman = false
 	}
 	fb, err := h.svc.SaveFeedback(c.Param("id"), actor, isHuman, input)
+	if err == nil && fb.Decision == "request_changes" {
+		if latestDetail, derr := h.svc.GetReview(c.Param("id")); derr == nil {
+			h.onReviewChangesRequested(c.Request.Context(), latestDetail, fb)
+		}
+	}
 	render(c, fb, err)
+}
+
+// onReviewChangesRequested synchronizes an explicit human rejection to the linked Issue
+// timeline and the MCP v2 shared context store so external Agents (Cursor / Codex / WorkBuddy)
+// immediately receive the exact rework checklist without manual copy-paste.
+func (h *codeReviewHandlers) onReviewChangesRequested(ctx context.Context, detail codereview.ReviewDetail, fb domain.CodeReviewFeedback) {
+	brief := h.buildReworkBrief(ctx, detail)
+	if detail.Review.IssueID != "" && h.repo != nil {
+		comment := domain.IssueComment{
+			ID:         fmt.Sprintf("cr-reject-%d", time.Now().UnixNano()),
+			IssueID:    detail.Review.IssueID,
+			AuthorType: "human",
+			AuthorID:   fb.Actor,
+			Body:       brief.Markdown,
+			CreatedAt:  time.Now().UTC(),
+		}
+		_ = h.repo.PutComment(comment)
+	}
+	if detail.Review.ProjectID != "" {
+		_, _ = defaultMCPv2Store.saveContext(
+			detail.Review.ProjectID,
+			"rework:"+detail.Review.ID,
+			brief.Markdown,
+			[]string{"rework", "codereview", "review:" + detail.Review.ID},
+			0,
+			fb.Actor,
+			"webuddy-review",
+		)
+	}
+}
+
+// POST /api/codereview/reviews/:id/rereview
+// Starts Round N+1 explicitly bound to parent review :id, preserving parent's original
+// BaseCommit, RepoPath, IssueID, RunID, and carrying over unresolved & human-rejected items.
+func (h *codeReviewHandlers) rereview(c *gin.Context) {
+	parentID := strings.TrimSpace(c.Param("id"))
+	parentDetail, err := h.svc.GetReview(parentID)
+	if err != nil {
+		render(c, parentDetail, err)
+		return
+	}
+	pid := strings.TrimSpace(parentDetail.Review.ProjectID)
+	if authRequired() {
+		if pid == "" {
+			c.JSON(http.StatusForbidden, gin.H{"error": "无权对未归属项目的审查发起复审"})
+			return
+		}
+		if !h.requireProjectWriter(c, pid) {
+			return
+		}
+	}
+	var req struct {
+		HeadRef  string `json:"headRef"`
+		Reviewer string `json:"reviewer"`
+		Model    string `json:"model"`
+		Async    bool   `json:"async"`
+	}
+	_ = c.ShouldBindJSON(&req)
+	actor, _ := h.actor(c.Request)
+	if actor == "" {
+		actor = "anonymous"
+	}
+	input := codereview.RunAutomatedReviewInput{
+		ProjectID:      pid,
+		IssueID:        parentDetail.Review.IssueID,
+		RunID:          parentDetail.Review.RunID,
+		ParentReviewID: parentDetail.Review.ID,
+		Title:          parentDetail.Review.Title,
+		RepoPath:       parentDetail.Review.RepoPath,
+		BaseRef:        parentDetail.Review.BaseCommit,
+		HeadRef:        strings.TrimSpace(req.HeadRef),
+		WriterKind:     parentDetail.Review.WriterKind,
+		Writer:         parentDetail.Review.Writer,
+		Reviewer:       strings.TrimSpace(req.Reviewer),
+		Model:          strings.TrimSpace(req.Model),
+		Async:          req.Async || c.Query("async") == "1",
+	}
+	if input.HeadRef == "" {
+		input.HeadRef = "HEAD"
+	}
+	if input.Reviewer == "" {
+		input.Reviewer = parentDetail.Review.Reviewer
+	}
+	if input.Async {
+		jobID := fmt.Sprintf("crjob-%d", time.Now().UnixNano())
+		job := &codeReviewJob{
+			ID:            jobID,
+			ProjectID:     pid,
+			Status:        "running",
+			CurrentHeader: fmt.Sprintf("正在基于第 %d 轮审查发起复审（继承原基准提交与打回清单）…", max(1, parentDetail.Review.Round)),
+			StartedAt:     time.Now().UTC(),
+		}
+		h.jobsMu.Lock()
+		if h.jobs == nil {
+			h.jobs = make(map[string]*codeReviewJob)
+		}
+		h.jobs[jobID] = job
+		initialSnap := *job
+		h.jobsMu.Unlock()
+
+		go func(in codereview.RunAutomatedReviewInput, act string, j *codeReviewJob) {
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
+			defer cancel()
+			rec, runErr := h.svc.RunAutomatedReviewWithProgress(ctx, in, act, h.diagnoser, func(completed, total int, hdr string) {
+				h.jobsMu.Lock()
+				j.CompletedBatches = completed
+				j.TotalBatches = total
+				j.CurrentHeader = hdr
+				h.jobsMu.Unlock()
+			})
+			h.jobsMu.Lock()
+			defer h.jobsMu.Unlock()
+			if runErr != nil {
+				j.Status = "failed"
+				j.Error = runErr.Error()
+				return
+			}
+			j.Status = "succeeded"
+			j.CompletedBatches = rec.TotalParts
+			j.TotalBatches = rec.TotalParts
+			j.CurrentHeader = "复审完成"
+			cp := rec
+			j.Review = &cp
+		}(input, actor, job)
+		c.JSON(http.StatusAccepted, initialSnap)
+		return
+	}
+	rec, runErr := h.svc.RunAutomatedReview(c.Request.Context(), input, actor, h.diagnoser)
+	render(c, rec, runErr)
 }
 
 // GET /api/codereview/summary?projectId=...
@@ -461,22 +595,59 @@ func buildReviewPREvidenceBody(detail codereview.ReviewDetail, enforcePeerReview
 	return b.String()
 }
 
-// deliveryGateDecision is the single source of truth shared by deliver-pr,
-// exportPatch, and DeliveryEvidenceCard so external PR receipts never diverge
-// from the actual delivery gate.
-func (h *codeReviewHandlers) deliveryGateDecision(ctx context.Context, detail codereview.ReviewDetail) (ok bool, stale bool, reason string) {
-	if isStale, staleReason := h.svc.VerifyFreshness(ctx, detail.Review); isStale {
-		return false, true, staleReason
-	}
+// reviewGateEvaluation is the single source of truth shared across deliveryGateDecision,
+// DeliveryEvidenceCard, ReviewReworkBrief, and MCP v2 review_get.
+type reviewGateEvaluation struct {
+	State                    string   `json:"state"` // superseded | stale | changes_requested | approved | awaiting_signoff
+	GatePassed               bool     `json:"gatePassed"`
+	Stale                    bool     `json:"stale"`
+	Reason                   string   `json:"reason"`
+	HasQualifyingPeerSignoff bool     `json:"hasQualifyingPeerSignoff"`
+	RejectedBy               string   `json:"rejectedBy,omitempty"`
+	RejectReason             string   `json:"rejectReason,omitempty"`
+	ReworkItems              []string `json:"reworkItems,omitempty"`
+	HumanMissed              []string `json:"humanMissed,omitempty"`
+}
+
+func (h *codeReviewHandlers) evaluateReviewState(ctx context.Context, detail codereview.ReviewDetail) reviewGateEvaluation {
 	r := detail.Review
-	if strings.TrimSpace(r.RepoPath) == "" || strings.TrimSpace(r.BaseCommit) == "" || strings.TrimSpace(r.BaseCommit) == "manual-diff" || strings.TrimSpace(r.HeadCommit) == "" {
-		return false, false, "纯文本 Diff（manual-diff）或未绑定完整仓库提交（缺少 baseCommit/headCommit）的审查记录仅作参考不可直接交付，请基于仓库提交发起审查。"
+	if strings.TrimSpace(r.SupersededBy) != "" {
+		return reviewGateEvaluation{
+			State:      "superseded",
+			GatePassed: false,
+			Reason:     fmt.Sprintf("当前审查已被更新的复审记录（%s）取代，请以最新一轮审查为准。", r.SupersededBy),
+		}
+	}
+	if isStale, staleReason := h.svc.VerifyFreshness(ctx, r); isStale {
+		return reviewGateEvaluation{
+			State:      "stale",
+			GatePassed: false,
+			Stale:      true,
+			Reason:     staleReason,
+		}
 	}
 
 	enforcePeerReview := authRequired()
-	hasAnySignoff := false
-	hasQualifyingSignoff := false
-	var blockingClearErr string
+	// Group current feedbacks by actor (rows are ordered DESC by created_at; first seen is latest).
+	// This allows a reviewer to correct a misjudgment on the same snapshot while keeping audit history,
+	// and aligns gate semantics with FeedbackSummary.
+	latestByActor := make(map[string]domain.CodeReviewFeedback)
+	var latestList []domain.CodeReviewFeedback
+	for _, fb := range detail.Feedback {
+		if !fb.Current {
+			continue
+		}
+		ak := strings.ToLower(strings.TrimSpace(fb.Actor))
+		if ak == "" {
+			ak = fb.ID
+		}
+		if _, exists := latestByActor[ak]; exists {
+			continue
+		}
+		fb.Decision = codereview.NormalizeFeedbackDecision(fb)
+		latestByActor[ak] = fb
+		latestList = append(latestList, fb)
+	}
 
 	isBlockingCleared := func(fb domain.CodeReviewFeedback) (bool, string) {
 		judgments := make(map[string]domain.CodeReviewFindingJudgment, len(fb.Findings))
@@ -499,28 +670,74 @@ func (h *codeReviewHandlers) deliveryGateDecision(ctx context.Context, detail co
 		return true, ""
 	}
 
-	hasConfirmedValidBlocking := false
+	hasAnySignoff := false
+	hasQualifyingSignoff := false
 	allBlockingClearedByQualifying := false
-	for _, fb := range detail.Feedback {
-		if !fb.Current {
-			continue
+	var blockingClearErr string
+	rejectedBy := ""
+	rejectReason := ""
+	var humanMissed []string
+	var reworkItems []string
+	seenRework := map[string]bool{}
+	addRework := func(item string) {
+		t := strings.TrimSpace(item)
+		if t != "" && !seenRework[t] {
+			seenRework[t] = true
+			reworkItems = append(reworkItems, t)
 		}
-		hasAnySignoff = true
+	}
+
+	for _, fb := range latestList {
+		dec := codereview.NormalizeFeedbackDecision(fb)
+		isSelf := enforcePeerReview && isAuthorOrWriterActor(r, fb.Actor)
+
+		// Collect confirmed valid blocking items and human-reported missed issues
+		hasValidBlocker := false
 		for _, f := range fb.Findings {
 			if strings.HasPrefix(f.ID, "blocking:") && strings.EqualFold(f.Verdict, "valid") {
-				hasConfirmedValidBlocking = true
-				break
+				hasValidBlocker = true
+				var idx int
+				if _, err := fmt.Sscanf(f.ID, "blocking:%d", &idx); err == nil && idx >= 0 && idx < len(r.Blocking) {
+					addRework(r.Blocking[idx])
+				}
 			}
 		}
-		if enforcePeerReview && isAuthorOrWriterActor(r, fb.Actor) {
+		for _, m := range fb.Missed {
+			mt := strings.TrimSpace(m)
+			if mt != "" {
+				humanMissed = append(humanMissed, mt)
+				addRework("[人工遗漏] " + mt)
+			}
+		}
+
+		// Any explicit request_changes, confirmed valid blocker, or human missed bug blocks delivery
+		if dec == "request_changes" || hasValidBlocker || len(fb.Missed) > 0 {
+			if rejectedBy == "" {
+				rejectedBy = fb.Actor
+				rejectReason = strings.TrimSpace(fb.Note)
+			}
+			if strings.TrimSpace(fb.Note) != "" && len(fb.Missed) == 0 && !hasValidBlocker {
+				addRework("[打回说明] " + strings.TrimSpace(fb.Note))
+			}
 			continue
 		}
-		hasQualifyingSignoff = true
+		if dec == "comment" {
+			// Comment-only feedback never grants signoff and never blocks.
+			continue
+		}
+
+		// dec == "approve"
+		hasAnySignoff = true
+		if isSelf {
+			continue
+		}
 		if len(r.Blocking) == 0 {
+			hasQualifyingSignoff = true
 			allBlockingClearedByQualifying = true
 		} else {
 			cleared, errMsg := isBlockingCleared(fb)
 			if cleared {
+				hasQualifyingSignoff = true
 				allBlockingClearedByQualifying = true
 			} else if blockingClearErr == "" {
 				blockingClearErr = errMsg
@@ -528,44 +745,114 @@ func (h *codeReviewHandlers) deliveryGateDecision(ctx context.Context, detail co
 		}
 	}
 
-	if hasConfirmedValidBlocking {
-		return false, false, "人工复核已确认存在有效阻断项，已拦截交付。请先修复阻断项并重新发起代码审查。"
+	// If rejected by human (explicit request_changes, missed bug, or confirmed valid blocker), block immediately!
+	if rejectedBy != "" {
+		reason := fmt.Sprintf("已被 %s 打回修改，等待返工后发起新一轮复审。", rejectedBy)
+		if rejectReason != "" {
+			reason = fmt.Sprintf("已被 %s 打回修改：%s", rejectedBy, rejectReason)
+		}
+		return reviewGateEvaluation{
+			State:                    "changes_requested",
+			GatePassed:               false,
+			Reason:                   reason,
+			HasQualifyingPeerSignoff: false,
+			RejectedBy:               rejectedBy,
+			RejectReason:             rejectReason,
+			ReworkItems:              reworkItems,
+			HumanMissed:              humanMissed,
+		}
+	}
+
+	if strings.TrimSpace(r.RepoPath) == "" || strings.TrimSpace(r.BaseCommit) == "" || strings.TrimSpace(r.BaseCommit) == "manual-diff" || strings.TrimSpace(r.HeadCommit) == "" {
+		return reviewGateEvaluation{
+			State:                    "awaiting_signoff",
+			GatePassed:               false,
+			Reason:                   "纯文本 Diff（manual-diff）或未绑定完整仓库提交（缺少 baseCommit/headCommit）的审查记录仅作参考不可直接交付，请基于仓库提交发起审查。",
+			HasQualifyingPeerSignoff: hasQualifyingSignoff,
+		}
 	}
 
 	if r.Verdict == "fail" || len(r.Blocking) > 0 {
+		for _, b := range r.Blocking {
+			addRework(b)
+		}
 		if !hasQualifyingSignoff {
 			msg := "当前代码审查存在阻断项，需要团队内其他成员完成人工复核签收（作者不可自签放行）。"
 			if !hasAnySignoff {
 				msg = "当前代码审查存在阻断项且尚未完成人工复核签收，已拦截交付。请先修复阻断项，或由其他成员逐项核实后再发起交付。"
 			}
-			return false, false, msg
+			return reviewGateEvaluation{
+				State:                    "awaiting_signoff",
+				GatePassed:               false,
+				Reason:                   msg,
+				HasQualifyingPeerSignoff: false,
+				ReworkItems:              reworkItems,
+			}
 		}
 		if !allBlockingClearedByQualifying {
 			if blockingClearErr == "" {
 				blockingClearErr = "阻断项仍未解决或处于待核实状态，已拦截交付。"
 			}
-			return false, false, blockingClearErr
+			return reviewGateEvaluation{
+				State:                    "awaiting_signoff",
+				GatePassed:               false,
+				Reason:                   blockingClearErr,
+				HasQualifyingPeerSignoff: false,
+				ReworkItems:              reworkItems,
+			}
 		}
 	}
 
 	if strings.EqualFold(strings.TrimSpace(r.Source), "manual") && !hasQualifyingSignoff {
-		return false, false, "手动录入的审查记录不可自动放行，必须由团队内非作者成员完成人工复核签收后方可交付。"
+		return reviewGateEvaluation{
+			State:                    "awaiting_signoff",
+			GatePassed:               false,
+			Reason:                   "手动录入的审查记录不可自动放行，必须由团队内非作者成员完成人工复核签收后方可交付。",
+			HasQualifyingPeerSignoff: false,
+		}
 	}
 	if !strings.EqualFold(strings.TrimSpace(r.Source), "manual") && (!r.Complete || len(r.Uncovered) > 0 || r.Verdict == "unknown") && !hasQualifyingSignoff {
-		return false, false, "当前 AI 审查尚未完整覆盖全部变更或结论为待核实（unknown），已拦截交付。请重新运行完整审查或由同伴人工复核签收。"
+		return reviewGateEvaluation{
+			State:                    "awaiting_signoff",
+			GatePassed:               false,
+			Reason:                   "当前 AI 审查尚未完整覆盖全部变更或结论为待核实（unknown），已拦截交付。请重新运行完整审查或由同伴人工复核签收。",
+			HasQualifyingPeerSignoff: false,
+		}
 	}
-
 	if r.Verdict != "pass" && !hasQualifyingSignoff {
 		msg := "作者不能自行签收放行自己提交的代码审查，请由团队内其他成员完成人工复核签收。"
 		if !hasAnySignoff {
 			msg = "当前代码审查尚未通过或未完成人工复核签收，已拦截交付。请先完成独立 AI 审查，或在本页提交人工复核反馈后再发起交付。"
 		}
-		return false, false, msg
+		return reviewGateEvaluation{
+			State:                    "awaiting_signoff",
+			GatePassed:               false,
+			Reason:                   msg,
+			HasQualifyingPeerSignoff: false,
+		}
 	}
 	if hasQualifyingSignoff {
-		return true, false, "同行人工复核签收通过"
+		return reviewGateEvaluation{
+			State:                    "approved",
+			GatePassed:               true,
+			Reason:                   "同行人工复核签收通过",
+			HasQualifyingPeerSignoff: true,
+		}
 	}
-	return true, false, "AI 完整覆盖审查通过"
+	return reviewGateEvaluation{
+		State:                    "awaiting_signoff",
+		GatePassed:               true,
+		Reason:                   "AI 完整覆盖审查通过",
+		HasQualifyingPeerSignoff: false,
+	}
+}
+
+// deliveryGateDecision is the single source of truth shared by deliver-pr,
+// exportPatch, and DeliveryEvidenceCard so external PR receipts never diverge
+// from the actual delivery gate.
+func (h *codeReviewHandlers) deliveryGateDecision(ctx context.Context, detail codereview.ReviewDetail) (ok bool, stale bool, reason string) {
+	ev := h.evaluateReviewState(ctx, detail)
+	return ev.GatePassed, ev.Stale, ev.Reason
 }
 
 func (h *codeReviewHandlers) evaluateDeliveryGate(c *gin.Context, detail codereview.ReviewDetail) bool {

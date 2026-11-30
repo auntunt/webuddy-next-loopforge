@@ -518,13 +518,23 @@ func (h *webuddyMCPv2Handlers) handle(c *gin.Context) {
 			LatencyMs:   time.Since(start).Milliseconds(),
 		})
 		if err != nil {
+			errText := err.Error()
+			if resPayload != nil {
+				if payloadJSON, merr := json.Marshal(resPayload); merr == nil {
+					errText = errText + "\n" + string(payloadJSON)
+				}
+			}
+			errResult := map[string]any{
+				"isError": true,
+				"content": []map[string]any{{"type": "text", "text": errText}},
+			}
+			if resPayload != nil {
+				errResult["structuredContent"] = resPayload
+			}
 			c.JSON(http.StatusOK, agentToolRPCResponse{
 				JSONRPC: "2.0",
 				ID:      req.ID,
-				Result: map[string]any{
-					"isError": true,
-					"content": []map[string]any{{"type": "text", "text": err.Error()}},
-				},
+				Result:  errResult,
 			})
 			return
 		}
@@ -814,34 +824,69 @@ func (h *webuddyMCPv2Handlers) dispatchTool(
 		if strArg("diff") != "" {
 			return nil, tgt.ProjectID, "", fmt.Errorf("mode=commit 必须基于服务端真实 Git 提交范围（baseRef/headRef），禁止传入客户端自定义 diff")
 		}
-		baseRef := firstNonEmpty(strArg("baseRef"), "HEAD~1")
+		baseRef := strArg("baseRef")
+		parentReviewID := strArg("parentReviewId")
+		if baseRef == "" && parentReviewID == "" {
+			baseRef = "HEAD~1"
+		}
 		headRef := firstNonEmpty(strArg("headRef"), "HEAD")
 		rec, err := h.codeReview.svc.RunAutomatedReview(ctx, codereview.RunAutomatedReviewInput{
-			ProjectID: tgt.ProjectID,
-			RepoPath:  tgt.RepoPath,
-			BaseRef:   baseRef,
-			HeadRef:   headRef,
-			Title:     firstNonEmpty(strArg("title"), fmt.Sprintf("MCP Review (%s..%s)", baseRef, headRef)),
-			Writer:    actor,
+			ProjectID:      tgt.ProjectID,
+			IssueID:        strArg("issueId"),
+			RunID:          strArg("runId"),
+			ParentReviewID: parentReviewID,
+			RepoPath:       tgt.RepoPath,
+			BaseRef:        baseRef,
+			HeadRef:        headRef,
+			Title:          strArg("title"),
+			Writer:         actor,
 		}, actor, h.codeReview.diagnoser)
 		if err != nil {
 			return nil, tgt.ProjectID, headRef, err
 		}
 		return map[string]any{
-			"ok":         true,
-			"tier":       "commit_bound",
-			"reviewId":   rec.ID,
-			"verdict":    rec.Verdict,
-			"complete":   rec.Complete,
-			"binding":    rec.Binding,
-			"findings":   enrichFindingsWithJumpLinks(rec.RepoPath, rec.Blocking, rec.Advisory),
-			"signoffUrl": fmt.Sprintf("/#/codereview?reviewId=%s", rec.ID),
+			"ok":             true,
+			"tier":           "commit_bound",
+			"reviewId":       rec.ID,
+			"round":          max(1, rec.Round),
+			"parentReviewId": rec.ParentReviewID,
+			"issueId":        rec.IssueID,
+			"baseCommit":     rec.BaseCommit,
+			"headCommit":     rec.HeadCommit,
+			"verdict":        rec.Verdict,
+			"complete":       rec.Complete,
+			"delta":          rec.Delta,
+			"carry":          rec.Carry,
+			"binding":        rec.Binding,
+			"findings":       enrichFindingsWithJumpLinks(rec.RepoPath, rec.Blocking, rec.Advisory),
+			"signoffUrl":     fmt.Sprintf("/#/codereview?reviewId=%s", rec.ID),
 		}, tgt.ProjectID, rec.ID, nil
 
 	case "review_get":
 		rid := strArg("reviewId")
+		issueFilter := strArg("issueId")
+		if rid == "" && issueFilter != "" {
+			// Allow querying the latest review by issueId so Agents can pick up rework without memorizing reviewId.
+			vis := h.visibleProjectIDSetForRequest(httpReq)
+			for _, rec := range h.codeReview.svc.ListReviews("", 200) {
+				if rec.IssueID != issueFilter {
+					continue
+				}
+				if authRequired() && !vis[rec.ProjectID] {
+					continue
+				}
+				if ok, _ := h.requestTokenPolicy(httpReq).allowsProject(rec.ProjectID); !ok {
+					continue
+				}
+				rid = rec.ID
+				break
+			}
+			if rid == "" {
+				return nil, "", issueFilter, fmt.Errorf("未找到工单 %s 关联的代码审查记录", issueFilter)
+			}
+		}
 		if rid == "" {
-			return nil, "", "", fmt.Errorf("review_get 需要提供 reviewId")
+			return nil, "", "", fmt.Errorf("review_get 需要提供 reviewId 或 issueId")
 		}
 		detail, err := h.codeReview.svc.GetReview(rid)
 		if err != nil {
@@ -856,18 +901,43 @@ func (h *webuddyMCPv2Handlers) dispatchTool(
 		if ok, reason := h.requestTokenPolicy(httpReq).allowsProject(detail.Review.ProjectID); !ok {
 			return nil, detail.Review.ProjectID, rid, fmt.Errorf("%s", reason)
 		}
-		stale, staleReason := h.codeReview.svc.VerifyFreshness(ctx, detail.Review)
+		eval := h.codeReview.evaluateReviewState(ctx, detail)
+		brief := h.codeReview.buildReworkBrief(ctx, detail)
+		var latestVerify any
+		if runs, bindKind := defaultAutoTestStore.findRunsForReview(detail.Review.ProjectID, detail.Review.ID, detail.Review.HeadCommit); len(runs) > 0 && bindKind == "review_linked" {
+			latestVerify = map[string]any{
+				"runId":      runs[0].ID,
+				"caseTitle":  runs[0].CaseTitle,
+				"status":     runs[0].Status,
+				"engine":     runs[0].EngineUsed,
+				"durationMs": runs[0].DurationMs,
+			}
+		}
 		return map[string]any{
-			"ok":          true,
-			"reviewId":    detail.Review.ID,
-			"projectId":   detail.Review.ProjectID,
-			"verdict":     detail.Review.Verdict,
-			"complete":    detail.Review.Complete,
-			"stale":       stale,
-			"staleReason": staleReason,
-			"binding":     detail.Review.Binding,
-			"findings":    enrichFindingsWithJumpLinks(detail.Review.RepoPath, detail.Review.Blocking, detail.Review.Advisory),
-			"signoffUrl":  fmt.Sprintf("/#/codereview?reviewId=%s", detail.Review.ID),
+			"ok":             true,
+			"reviewId":       detail.Review.ID,
+			"projectId":      detail.Review.ProjectID,
+			"issueId":        detail.Review.IssueID,
+			"round":          max(1, detail.Review.Round),
+			"parentReviewId": detail.Review.ParentReviewID,
+			"supersededBy":   detail.Review.SupersededBy,
+			"state":          eval.State,
+			"verdict":        detail.Review.Verdict,
+			"complete":       detail.Review.Complete,
+			"stale":          eval.Stale,
+			"staleReason":    func() string { if eval.Stale { return eval.Reason }; return "" }(),
+			"gate": map[string]any{
+				"passed":                   eval.GatePassed,
+				"reason":                   eval.Reason,
+				"hasQualifyingPeerSignoff": eval.HasQualifyingPeerSignoff,
+			},
+			"delta":        detail.Review.Delta,
+			"carry":        detail.Review.Carry,
+			"rework":       brief,
+			"latestVerify": latestVerify,
+			"binding":      detail.Review.Binding,
+			"findings":     enrichFindingsWithJumpLinks(detail.Review.RepoPath, detail.Review.Blocking, detail.Review.Advisory),
+			"signoffUrl":   fmt.Sprintf("/#/codereview?reviewId=%s", detail.Review.ID),
 		}, detail.Review.ProjectID, rid, nil
 
 	case "verify_run":
@@ -883,11 +953,23 @@ func (h *webuddyMCPv2Handlers) dispatchTool(
 		sel := strArg("caseId")
 		var chosen AutoTestCase
 		found := false
-		for _, tc := range cases {
-			if sel == "" || tc.ID == sel || strings.Contains(strings.ToLower(tc.Title), strings.ToLower(sel)) {
-				chosen = tc
-				found = true
-				break
+		// Exact caseId match first; fall back to title substring only when no exact ID matches.
+		if sel != "" {
+			for _, tc := range cases {
+				if tc.ID == sel {
+					chosen = tc
+					found = true
+					break
+				}
+			}
+		}
+		if !found {
+			for _, tc := range cases {
+				if sel == "" || strings.Contains(strings.ToLower(tc.Title), strings.ToLower(sel)) {
+					chosen = tc
+					found = true
+					break
+				}
 			}
 		}
 		if !found {
@@ -906,6 +988,9 @@ func (h *webuddyMCPv2Handlers) dispatchTool(
 			if det.Review.ProjectID != tgt.ProjectID {
 				return nil, tgt.ProjectID, reviewID, fmt.Errorf("无权绑定跨项目的审查记录 (reviewId=%s)", reviewID)
 			}
+			if stale, sreason := h.codeReview.svc.VerifyFreshness(ctx, det.Review); stale {
+				return nil, tgt.ProjectID, reviewID, fmt.Errorf("目标审查快照已过期，请先发起新一轮复审后再执行回归绑定：%s", sreason)
+			}
 			commitSHA = strings.TrimSpace(det.Review.HeadCommit)
 		}
 		run, _, err := h.autoTest.executeCase(ctx, chosen, "replay_zero_token", actor, false, true)
@@ -922,7 +1007,8 @@ func (h *webuddyMCPv2Handlers) dispatchTool(
 			}
 		}
 		return map[string]any{
-			"ok":         true,
+			"ok":           true,
+			"testedTarget": chosen.BaseURL,
 			"runId":      run.ID,
 			"caseId":     run.CaseID,
 			"caseTitle":  run.CaseTitle,
@@ -1035,29 +1121,32 @@ func webuddyMCPv2ToolSpecs() []map[string]any {
 		},
 		{
 			"name":        "review_run",
-			"description": "发起代码审查：mode=preflight 对本地未提交 diff 做快速风险预检（不可解锁门禁）；mode=commit 针对服务端真实 Git 提交范围发起独立可信审查并返回带精确行号与 IDE 跳转链接的 Findings。",
+			"description": "发起代码审查：mode=preflight 对本地未提交 diff 做快速风险预检（不可解锁门禁）；mode=commit 针对服务端真实 Git 提交范围发起独立可信审查。返工修复后传入 parentReviewId 即可自动继承原基准提交与人工打回清单并生成第 N+1 轮差量复审。",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"projectId":  map[string]any{"type": "string"},
-					"repoRemote": map[string]any{"type": "string"},
-					"mode":       map[string]any{"type": "string", "enum": []string{"preflight", "commit"}},
-					"diff":       map[string]any{"type": "string", "description": "仅 mode=preflight 时传入"},
-					"baseRef":    map[string]any{"type": "string", "description": "mode=commit 时的基准提交（默认 HEAD~1）"},
-					"headRef":    map[string]any{"type": "string", "description": "mode=commit 时的目标提交（默认 HEAD）"},
-					"title":      map[string]any{"type": "string"},
+					"projectId":      map[string]any{"type": "string"},
+					"repoRemote":     map[string]any{"type": "string"},
+					"mode":           map[string]any{"type": "string", "enum": []string{"preflight", "commit"}},
+					"diff":           map[string]any{"type": "string", "description": "仅 mode=preflight 时传入"},
+					"parentReviewId": map[string]any{"type": "string", "description": "返工复审时传入上一轮被拒绝/过期的 reviewId，服务端自动继承原基准提交与人工打回项"},
+					"issueId":        map[string]any{"type": "string", "description": "可选关联的需求工单 ID"},
+					"runId":          map[string]any{"type": "string", "description": "可选关联的工作流运行 ID"},
+					"baseRef":        map[string]any{"type": "string", "description": "mode=commit 时的基准提交（传 parentReviewId 时自动继承父基准）"},
+					"headRef":        map[string]any{"type": "string", "description": "mode=commit 时的目标提交（默认 HEAD）"},
+					"title":          map[string]any{"type": "string"},
 				},
 			},
 		},
 		{
 			"name":        "review_get",
-			"description": "查询指定代码审查记录的结论、新鲜度状态、带精确 file:line 与 Cursor/VS Code 跳转链接的结构化 Findings 及人工签收入口。",
+			"description": "查询指定代码审查记录（支持按 reviewId 或 issueId 查询最新轮次）的状态、门禁结论、人工打回返工清单（rework）、多轮差量及结构化 Findings。",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"reviewId": map[string]any{"type": "string"},
+					"reviewId": map[string]any{"type": "string", "description": "审查记录 ID（与 issueId 二选一）"},
+					"issueId":  map[string]any{"type": "string", "description": "按工单 ID 查询最新一轮审查记录"},
 				},
-				"required": []string{"reviewId"},
 			},
 		},
 		{

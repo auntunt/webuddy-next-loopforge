@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -354,15 +355,39 @@ func TestWebuddyMCPv2Full9ToolTeamCollaboration(t *testing.T) {
 		LocalPath: repoDir,
 		CloneURL:  "https://github.com/acme/we-earn.git",
 	})
+	// Initialize a real git repo so freshness & verify_run binding reflect real commits
+	runGitInit := func(args ...string) string {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repoDir
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v failed: %v %s", args, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+	runGitInit("init")
+	runGitInit("config", "user.email", "test@webuddy.local")
+	runGitInit("config", "user.name", "Webuddy Test")
+	_ = os.WriteFile(filepath.Join(repoDir, "claims.js"), []byte("exports.claim = () => true;\n"), 0o644)
+	runGitInit("add", ".")
+	runGitInit("commit", "-m", "base")
+	collabBase := runGitInit("rev-parse", "HEAD")
+	_ = os.WriteFile(filepath.Join(repoDir, "claims.js"), []byte("exports.claim = (id) => Boolean(id);\n"), 0o644)
+	runGitInit("add", ".")
+	runGitInit("commit", "-m", "feat: invoice uniqueness")
+	collabHead := runGitInit("rev-parse", "HEAD")
+	collabDiff := runGitInit("diff", "--no-ext-diff", "--no-textconv", collabBase+".."+collabHead)
+	collabSum := sha256.Sum256([]byte(collabDiff + "\n"))
+
 	_ = store.PutCodeReview(domain.CodeReviewRecord{
 		ID:         "rev-collab-1",
 		ProjectID:  "proj-collab",
 		Title:      "月度核算台发票唯一性校验",
 		Round:      1,
 		RepoPath:   repoDir,
-		BaseCommit: "111111111111",
-		HeadCommit: "222222222222",
-		DiffSHA256: "aaaa1111bbbb",
+		BaseCommit: collabBase,
+		HeadCommit: collabHead,
+		DiffSHA256: hex.EncodeToString(collabSum[:]),
 		Writer:     "alice",
 		Reviewer:   "codex",
 		Verdict:    "pass",
@@ -617,4 +642,299 @@ func TestWebuddyMCPv2Full9ToolTeamCollaboration(t *testing.T) {
 	if evFailRec.Code != http.StatusOK || !strings.Contains(evFailRec.Body.String(), `"gatePassed":true`) {
 		t.Fatalf("expected fail-with-empty-blocking + peer signoff to pass gate, got %d: %s", evFailRec.Code, evFailRec.Body.String())
 	}
+}
+
+// TestWebuddyReviewRejectReworkAndMultiRoundClosure verifies the complete tri-audit
+// "Reject -> MCP Rework Handoff -> Authoritative Round N+1 Re-Review -> Approve" loop:
+//  1. AI Round 1 passes, but peer reviewer finds a missed bug -> trying to approve with missed fails (400).
+//  2. Peer submits decision=request_changes -> gate blocks immediately, evidence-card shows changes_requested,
+//     deliver-pr returns 409, Issue timeline gets comment, MCP review_get returns rework brief,
+//     and MCP context_get("rework:<id>") is auto-populated.
+//  3. Comment-only feedback never unlocks the gate; reviewer can still inspect rework-brief API.
+//  4. Unrelated review in the same repo does NOT contaminate Round 2 parent linking.
+//  5. Author fixes bug in a new commit and runs Round 2 with parentReviewId -> Round 2 preserves R1's BaseCommit
+//     (full diff), carries over human missed bug, marks R1 SupersededBy=R2 (R1 delivery blocked), and R2 approve passes!
+func TestWebuddyReviewRejectReworkAndMultiRoundClosure(t *testing.T) {
+	t.Setenv("AGENTFLOW_AUTH_REQUIRED", "1")
+	t.Setenv("AGENTFLOW_SESSION_SECRET", "rework-closure-secret")
+	t.Setenv("WEBUDDY_SIGNUP_ENABLED", "1")
+	t.Setenv("AGENTFLOW_MCP_V2_STORE", filepath.Join(t.TempDir(), "mcp_v2_rework.json"))
+
+	origTenant := defaultTenantStore
+	defaultTenantStore = &tenantStore{path: filepath.Join(t.TempDir(), "tenants_rework.json")}
+	t.Cleanup(func() { defaultTenantStore = origTenant })
+
+	origMCP := defaultMCPv2Store
+	defaultMCPv2Store = &sharedContextStore{entries: map[string]sharedContextEntry{}, tokenPolicies: map[string]tokenScopePolicy{}}
+	t.Cleanup(func() { defaultMCPv2Store = origMCP })
+
+	store, err := repo.OpenTest()
+	if err != nil {
+		t.Fatalf("OpenTest: %v", err)
+	}
+	defer store.Close()
+	srv := New(store, engine.New(store, runtime.NewManager(filepath.Join(t.TempDir(), "ws"))), tracker.NewService(), "", "")
+
+	regUser := func(login, name string) *http.Cookie {
+		req := httptest.NewRequest(http.MethodPost, "http://example.com/api/auth/register", strings.NewReader(`{"login":"`+login+`","password":"Password123!","name":"`+name+`"}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", "http://example.com")
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		for _, c := range rec.Result().Cookies() {
+			if c.Name == authCookieName {
+				return c
+			}
+		}
+		t.Fatalf("failed to register %s: %d %s", login, rec.Code, rec.Body.String())
+		return nil
+	}
+	ckAuthor := regUser("dev-author", "Dev Author")
+	ckPeer := regUser("peer-reviewer", "Peer Reviewer")
+
+	repoDir := t.TempDir()
+	runGit := func(args ...string) string {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repoDir
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v failed: %v %s", args, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+	runGit("init")
+	runGit("config", "user.email", "dev@webuddy.local")
+	runGit("config", "user.name", "Dev Author")
+	_ = os.WriteFile(filepath.Join(repoDir, "billing.js"), []byte("exports.charge = (n) => n;\n"), 0o644)
+	runGit("add", ".")
+	runGit("commit", "-m", "init billing")
+	baseSHA := runGit("rev-parse", "HEAD")
+
+	_ = os.WriteFile(filepath.Join(repoDir, "billing.js"), []byte("exports.charge = (n) => n * 100;\n"), 0o644)
+	runGit("add", ".")
+	runGit("commit", "-m", "feat: charge in cents")
+	head1SHA := runGit("rev-parse", "HEAD")
+	diff1Raw, _ := exec.Command("git", "-C", repoDir, "diff", "--no-ext-diff", "--no-textconv", baseSHA+".."+head1SHA).Output()
+	sum1 := sha256.Sum256(diff1Raw)
+
+	members := []domain.ProjectMember{}
+	for _, u := range store.Users() {
+		members = append(members, domain.ProjectMember{UserID: u.ID, Role: "maintainer"})
+	}
+	_ = store.PutProject(domain.Project{ID: "proj-rework", Key: "RW", Name: "Rework Proj", OwnerID: 1, Members: members})
+	_ = store.PutRepository(domain.Repository{ID: "repo-rework", ProjectID: "proj-rework", Name: "billing", LocalPath: repoDir})
+	_ = store.PutIssue(domain.Issue{ID: "iss-rework-1", ProjectID: "proj-rework", Title: "计费金额单位改为分", Status: "review"})
+
+	r1 := domain.CodeReviewRecord{
+		ID:         "rev-rw-1",
+		ProjectID:  "proj-rework",
+		IssueID:    "iss-rework-1",
+		Title:      "RW-1 计费金额单位改为分",
+		Round:      1,
+		RepoPath:   repoDir,
+		BaseCommit: baseSHA,
+		HeadCommit: head1SHA,
+		DiffSHA256: hex.EncodeToString(sum1[:]),
+		Writer:     "dev-author",
+		Reviewer:   "codex",
+		Verdict:    "pass",
+		Complete:   true,
+		TotalParts: 1,
+		Source:     "ai",
+		CreatedBy:  "dev-author",
+		CreatedAt:  time.Now().UTC(),
+	}
+	r1.Binding = codereview.ComputeBinding(r1)
+	_ = store.PutCodeReview(r1)
+
+	// 1. Peer tries to approve while reporting a missed bug -> must be rejected (400)
+	badApproveBody, _ := json.Marshal(map[string]any{
+		"requestId": "req-bad-approve",
+		"binding":   r1.Binding,
+		"decision":  "approve",
+		"minutes":   3,
+		"missed":    []string{"billing.js 未校验负数金额"},
+		"note":      "发现负数金额漏洞",
+		"findings":  []any{},
+	})
+	badReq := httptest.NewRequest(http.MethodPost, "/api/codereview/reviews/rev-rw-1/feedback", bytes.NewReader(badApproveBody))
+	badReq.Header.Set("Content-Type", "application/json")
+	badReq.AddCookie(ckPeer)
+	badRec := httptest.NewRecorder()
+	srv.ServeHTTP(badRec, badReq)
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when approving with missed bug, got %d: %s", badRec.Code, badRec.Body.String())
+	}
+
+	// 2. Peer explicitly rejects (decision=request_changes)
+	rejBody, _ := json.Marshal(map[string]any{
+		"requestId": "req-reject-1",
+		"binding":   r1.Binding,
+		"decision":  "request_changes",
+		"minutes":   4,
+		"missed":    []string{"billing.js 未校验负数金额"},
+		"note":      "请补充负数金额校验并增加单元测试",
+		"findings":  []any{},
+	})
+	rejReq := httptest.NewRequest(http.MethodPost, "/api/codereview/reviews/rev-rw-1/feedback", bytes.NewReader(rejBody))
+	rejReq.Header.Set("Content-Type", "application/json")
+	rejReq.AddCookie(ckPeer)
+	rejRec := httptest.NewRecorder()
+	srv.ServeHTTP(rejRec, rejReq)
+	if rejRec.Code != http.StatusOK {
+		t.Fatalf("request_changes failed: %d %s", rejRec.Code, rejRec.Body.String())
+	}
+
+	// Verify Evidence Card & Delivery Gate immediately block with changes_requested
+	evReq := httptest.NewRequest(http.MethodGet, "/api/codereview/reviews/rev-rw-1/evidence-card", nil)
+	evReq.AddCookie(ckPeer)
+	evRec := httptest.NewRecorder()
+	srv.ServeHTTP(evRec, evReq)
+	evBody := evRec.Body.String()
+	if !strings.Contains(evBody, `"gatePassed":false`) || !strings.Contains(evBody, `"reviewState":"changes_requested"`) || !strings.Contains(evBody, `"hasQualifyingPeerSignoff":false`) {
+		t.Fatalf("expected evidence card blocked with changes_requested, got %s", evBody)
+	}
+
+	// Verify Issue comment was automatically written
+	comments := store.Comments("iss-rework-1")
+	if len(comments) == 0 || !strings.Contains(comments[0].Body, "billing.js 未校验负数金额") {
+		t.Fatalf("expected reject comment on issue iss-rework-1, got %+v", comments)
+	}
+
+	// Verify rework-brief HTTP API
+	rbReq := httptest.NewRequest(http.MethodGet, "/api/codereview/reviews/rev-rw-1/rework-brief", nil)
+	rbReq.AddCookie(ckAuthor)
+	rbRec := httptest.NewRecorder()
+	srv.ServeHTTP(rbRec, rbReq)
+	if rbRec.Code != http.StatusOK || !strings.Contains(rbRec.Body.String(), "billing.js 未校验负数金额") || !strings.Contains(rbRec.Body.String(), "parentReviewId") {
+		t.Fatalf("expected rework-brief to include missed bug and parentReviewId, got %d: %s", rbRec.Code, rbRec.Body.String())
+	}
+
+	// Verify MCP v2 review_get and context_get("rework:rev-rw-1") expose the human rejection!
+	tokReq := httptest.NewRequest(http.MethodPost, "/api/auth/tokens", strings.NewReader(`{"name":"Rework-MCP","expiresInDays":7,"projectIds":["proj-rework"],"scopes":[]}`))
+	tokReq.Header.Set("Content-Type", "application/json")
+	tokReq.AddCookie(ckAuthor)
+	tokRec := httptest.NewRecorder()
+	srv.ServeHTTP(tokRec, tokReq)
+	var tokResp struct{ Token string `json:"token"` }
+	_ = json.Unmarshal(tokRec.Body.Bytes(), &tokResp)
+
+	callMCP := func(name string, args map[string]any) (string, bool) {
+		body, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": map[string]any{"name": name, "arguments": args}})
+		req := httptest.NewRequest(http.MethodPost, "/mcp/v2", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+tokResp.Token)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		var out map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		res, _ := out["result"].(map[string]any)
+		isErr, _ := res["isError"].(bool)
+		text := ""
+		if content, ok := res["content"].([]any); ok && len(content) > 0 {
+			if first, ok := content[0].(map[string]any); ok {
+				text, _ = first["text"].(string)
+			}
+		}
+		return text, isErr
+	}
+
+	rgTxt, rgErr := callMCP("review_get", map[string]any{"issueId": "iss-rework-1"})
+	if rgErr || !strings.Contains(rgTxt, `"state":"changes_requested"`) || !strings.Contains(rgTxt, "billing.js 未校验负数金额") {
+		t.Fatalf("expected MCP review_get(issueId) to return changes_requested & human missed bug, got err=%v text=%s", rgErr, rgTxt)
+	}
+	cgTxt, cgErr := callMCP("context_get", map[string]any{"projectId": "proj-rework", "key": "rework:rev-rw-1"})
+	if cgErr || !strings.Contains(cgTxt, "billing.js 未校验负数金额") {
+		t.Fatalf("expected MCP context_get(rework:rev-rw-1) to contain rework brief, got err=%v text=%s", cgErr, cgTxt)
+	}
+
+	// 3. Insert an unrelated review in the same repo, then author fixes the bug and triggers Round 2 via parentReviewId
+	_ = store.PutCodeReview(domain.CodeReviewRecord{
+		ID:         "rev-unrelated",
+		ProjectID:  "proj-rework",
+		Title:      "无关需求 B",
+		Round:      1,
+		RepoPath:   repoDir,
+		BaseCommit: "deadbeef",
+		HeadCommit: "cafebabe",
+		Verdict:    "fail",
+		Blocking:   []string{"unrelated.js:1 无关阻断"},
+		Source:     "ai",
+		CreatedAt:  time.Now().UTC().Add(time.Second),
+	})
+
+	_ = os.WriteFile(filepath.Join(repoDir, "billing.js"), []byte("exports.charge = (n) => { if (n < 0) throw new Error('neg'); return n * 100; };\n"), 0o644)
+	runGit("add", ".")
+	runGit("commit", "-m", "fix: reject negative amount")
+
+	// Inject a stub diagnoser via service directly to verify Round 2 preserves BaseCommit & Carry & marks R1 SupersededBy
+	crSvc := codereview.NewService(store, func() string { return "rev-rw-2" })
+	r2, err := crSvc.RunAutomatedReview(context.Background(), codereview.RunAutomatedReviewInput{
+		ProjectID:      "proj-rework",
+		ParentReviewID: "rev-rw-1",
+		HeadRef:        "HEAD",
+		Writer:         "dev-author",
+		Reviewer:       "codex",
+	}, "dev-author", stubPassDiagnoser{})
+	if err != nil {
+		t.Fatalf("Round 2 RunAutomatedReview failed: %v", err)
+	}
+	if r2.Round != 2 || r2.ParentReviewID != "rev-rw-1" {
+		t.Fatalf("expected Round 2 linked to rev-rw-1, got round=%d parent=%s", r2.Round, r2.ParentReviewID)
+	}
+	if r2.BaseCommit != baseSHA {
+		t.Fatalf("expected Round 2 to preserve R1 BaseCommit %s (full branch diff), got %s", baseSHA, r2.BaseCommit)
+	}
+	foundCarry := false
+	for _, c := range r2.Carry {
+		if strings.Contains(c.Detail, "billing.js 未校验负数金额") {
+			foundCarry = true
+		}
+	}
+	if !foundCarry {
+		t.Fatalf("expected Round 2 Carry to inherit human missed bug, got %+v", r2.Carry)
+	}
+	// Verify R1 is now superseded and cannot be delivered
+	r1After, _ := store.CodeReview("rev-rw-1")
+	if r1After.SupersededBy != "rev-rw-2" {
+		t.Fatalf("expected R1 SupersededBy=rev-rw-2, got %q", r1After.SupersededBy)
+	}
+	evOldReq := httptest.NewRequest(http.MethodGet, "/api/codereview/reviews/rev-rw-1/evidence-card", nil)
+	evOldReq.AddCookie(ckPeer)
+	evOldRec := httptest.NewRecorder()
+	srv.ServeHTTP(evOldRec, evOldReq)
+	if !strings.Contains(evOldRec.Body.String(), `"reviewState":"superseded"`) || !strings.Contains(evOldRec.Body.String(), `"gatePassed":false`) {
+		t.Fatalf("expected superseded R1 evidence card to block, got %s", evOldRec.Body.String())
+	}
+
+	// 4. Peer approves R2 -> gate passes!
+	app2Body, _ := json.Marshal(map[string]any{
+		"requestId": "req-approve-r2",
+		"binding":   r2.Binding,
+		"decision":  "approve",
+		"minutes":   2,
+		"note":      "已核实负数金额校验已补齐，第 2 轮通过签收",
+		"findings":  []any{},
+	})
+	app2Req := httptest.NewRequest(http.MethodPost, "/api/codereview/reviews/rev-rw-2/feedback", bytes.NewReader(app2Body))
+	app2Req.Header.Set("Content-Type", "application/json")
+	app2Req.AddCookie(ckPeer)
+	app2Rec := httptest.NewRecorder()
+	srv.ServeHTTP(app2Rec, app2Req)
+	if app2Rec.Code != http.StatusOK {
+		t.Fatalf("R2 approve failed: %d %s", app2Rec.Code, app2Rec.Body.String())
+	}
+	ev2Req := httptest.NewRequest(http.MethodGet, "/api/codereview/reviews/rev-rw-2/evidence-card", nil)
+	ev2Req.AddCookie(ckPeer)
+	ev2Rec := httptest.NewRecorder()
+	srv.ServeHTTP(ev2Rec, ev2Req)
+	if !strings.Contains(ev2Rec.Body.String(), `"gatePassed":true`) || !strings.Contains(ev2Rec.Body.String(), `"reviewState":"approved"`) {
+		t.Fatalf("expected R2 evidence card approved & gatePassed=true, got %s", ev2Rec.Body.String())
+	}
+}
+
+type stubPassDiagnoser struct{}
+
+func (stubPassDiagnoser) DiagnoseBatch(_ context.Context, _ codereview.BatchRequest) (codereview.BatchDiagnosis, error) {
+	return codereview.BatchDiagnosis{Verdict: "pass", Evidence: "stub pass"}, nil
 }

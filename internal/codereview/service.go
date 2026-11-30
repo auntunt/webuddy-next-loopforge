@@ -666,15 +666,47 @@ func (s *Service) ExportBinaryDiff(ctx context.Context, rec domain.CodeReviewRec
 	return gitOutputRaw(ctx, repoPath, args...)
 }
 
+type strictFeedbackStore interface {
+	CodeReviewFeedbacksStrict(reviewID string) ([]domain.CodeReviewFeedback, error)
+}
+
+// NormalizeFeedbackDecision returns the effective decision (approve | request_changes | comment)
+// for both v2 feedback records with an explicit Decision and legacy records without one.
+func NormalizeFeedbackDecision(fb domain.CodeReviewFeedback) string {
+	switch strings.ToLower(strings.TrimSpace(fb.Decision)) {
+	case "approve", "request_changes", "comment":
+		return strings.ToLower(strings.TrimSpace(fb.Decision))
+	}
+	if len(fb.Missed) > 0 {
+		return "request_changes"
+	}
+	for _, j := range fb.Findings {
+		if strings.HasPrefix(j.ID, "blocking:") && strings.EqualFold(j.Verdict, "valid") {
+			return "request_changes"
+		}
+	}
+	return "approve"
+}
+
 func (s *Service) GetReview(id string) (ReviewDetail, error) {
 	rec, ok := s.store.CodeReview(strings.TrimSpace(id))
 	if !ok {
 		return ReviewDetail{}, apperr.New(apperr.NotFound, "代码审查记录不存在")
 	}
 	snap := Snapshot(rec)
-	rows := s.store.CodeReviewFeedbacks(rec.ID)
+	var rows []domain.CodeReviewFeedback
+	if strict, ok := s.store.(strictFeedbackStore); ok {
+		var err error
+		rows, err = strict.CodeReviewFeedbacksStrict(rec.ID)
+		if err != nil {
+			return ReviewDetail{}, fmt.Errorf("读取人工复核记录失败，请稍后重试: %w", err)
+		}
+	} else {
+		rows = s.store.CodeReviewFeedbacks(rec.ID)
+	}
 	for i := range rows {
 		rows[i].Current = snap != nil && rows[i].Binding == snap.Binding
+		rows[i].Decision = NormalizeFeedbackDecision(rows[i])
 	}
 	return ReviewDetail{
 		Review:   rec,
@@ -683,10 +715,12 @@ func (s *Service) GetReview(id string) (ReviewDetail, error) {
 	}, nil
 }
 
-// FeedbackInput mirrors Webuddy's review_feedback.py strict payload contract.
+// FeedbackInput mirrors Webuddy's review_feedback.py strict payload contract,
+// extended with an explicit review Decision (approve | request_changes | comment).
 type FeedbackInput struct {
 	RequestID string                             `json:"requestId"`
 	Binding   string                             `json:"binding"`
+	Decision  string                             `json:"decision,omitempty"` // approve | request_changes | comment
 	Minutes   *int                               `json:"minutes"`
 	Findings  []domain.CodeReviewFindingJudgment `json:"findings"`
 	Missed    []string                           `json:"missed"`
@@ -764,11 +798,34 @@ func (s *Service) SaveFeedback(reviewID, actor string, isHuman bool, input Feedb
 		return domain.CodeReviewFeedback{}, apperr.New(apperr.Invalid, "每条 AI 问题都须保留判断，未判断请选待核实")
 	}
 
+	hasValidBlocker := false
+	for _, j := range input.Findings {
+		if strings.HasPrefix(j.ID, "blocking:") && strings.EqualFold(j.Verdict, "valid") {
+			hasValidBlocker = true
+			break
+		}
+	}
+	decision := strings.ToLower(strings.TrimSpace(input.Decision))
+	if decision != "" && decision != "approve" && decision != "request_changes" && decision != "comment" {
+		return domain.CodeReviewFeedback{}, apperr.New(apperr.Invalid, "无效的复核结论: "+decision+"（仅支持 approve / request_changes / comment）")
+	}
+	if decision == "approve" && (len(input.Missed) > 0 || hasValidBlocker) {
+		return domain.CodeReviewFeedback{}, apperr.New(apperr.Invalid, "存在已确认阻断项或人工遗漏问题时不可选择「通过签收」，请选择「打回修改」")
+	}
+	if decision == "" {
+		if len(input.Missed) > 0 || hasValidBlocker {
+			decision = "request_changes"
+		} else {
+			decision = "approve"
+		}
+	}
+
 	fb := domain.CodeReviewFeedback{
 		ID:            s.newID(),
 		ReviewID:      rec.ID,
 		ProjectID:     rec.ProjectID,
 		Actor:         actor,
+		Decision:      decision,
 		RequestID:     reqID,
 		Binding:       snap.Binding,
 		PayloadDigest: identity,

@@ -11,9 +11,15 @@ test('codereview.js enforces strict quick-approve, base:L parsing, sessionStorag
   assert.doesNotMatch(src, /cursor:\/\//, 'must not render cursor:// links');
   assert.doesNotMatch(src, /vscode:\/\//, 'must not render vscode:// links');
 
-  // 2. Quick-approve strictly requires complete + pass + 0 blocking + 0 uncovered + non-author
-  assert.match(src, /const canQuickApprove = !isStale && r\.complete && r\.verdict === 'pass' && blockingList\.length === 0 && !\(r\.uncovered \|\| \[\]\)\.length && !isAuthorSelf/);
+  // 2. Quick-approve strictly requires not-stale + not-rejected + not-superseded + complete + pass + 0 blocking + 0 uncovered + non-author
+  assert.match(src, /const canQuickApprove = !isStale && !isRejected && !isSuperseded && r\.complete && r\.verdict === 'pass' && blockingList\.length === 0 && !\(r\.uncovered \|\| \[\]\)\.length && !isAuthorSelf/);
   assert.match(src, /if \(reviewedSet\.size === 0\)/, 'quick approve must require at least 1 reviewed file');
+  // Explicit 3-decision buttons + rework handoff + authoritative Round N+1 rereview
+  assert.match(src, /data-decision="approve"/, 'must render approve decision button');
+  assert.match(src, /data-decision="request_changes"/, 'must render request_changes reject button');
+  assert.match(src, /data-decision="comment"/, 'must render comment-only button');
+  assert.match(src, /\/rework-brief/, 'must wire rework-brief copy action');
+  assert.match(src, /\/rereview\?async=1/, 'must wire authoritative POST /rereview');
 
   // 3. Base vs Head line ref regex supports file:base:L40
   const extractFileRef = txt => {

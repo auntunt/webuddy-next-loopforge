@@ -33,18 +33,30 @@ type CodeReviewDelta struct {
 	NewItems       []string `json:"newItems,omitempty"`
 }
 
+// CodeReviewCarry records an unresolved obligation carried over from a parent review round
+// (e.g., an AI blocking finding confirmed by human or a human-reported missed bug).
+type CodeReviewCarry struct {
+	Key    string `json:"key"`
+	Source string `json:"source"` // ai_blocking | human_missed | human_reject
+	Detail string `json:"detail"`
+	From   string `json:"from,omitempty"`
+}
+
 // CodeReviewRecord is a complete, tamper-evident diff review record ported from
 // Webuddy's code_review.py core.
 type CodeReviewRecord struct {
-	ID                string           `json:"id"`
-	ProjectID         string           `json:"projectId"`
-	IssueID           string           `json:"issueId,omitempty"`
-	RunID             string           `json:"runId,omitempty"`
-	Title             string           `json:"title"`
-	Round             int              `json:"round,omitempty"`
-	ParentReviewID    string           `json:"parentReviewId,omitempty"`
-	TMHContextUsed    bool             `json:"tmhContextUsed,omitempty"`
-	Delta             *CodeReviewDelta `json:"delta,omitempty"`
+	ID                string            `json:"id"`
+	ProjectID         string            `json:"projectId"`
+	IssueID           string            `json:"issueId,omitempty"`
+	RunID             string            `json:"runId,omitempty"`
+	Title             string            `json:"title"`
+	Round             int               `json:"round,omitempty"`
+	ParentReviewID    string            `json:"parentReviewId,omitempty"`
+	SupersededBy      string            `json:"supersededBy,omitempty"`
+	Carry             []CodeReviewCarry `json:"carry,omitempty"`
+	DeliveredPR       string            `json:"deliveredPr,omitempty"`
+	TMHContextUsed    bool              `json:"tmhContextUsed,omitempty"`
+	Delta             *CodeReviewDelta  `json:"delta,omitempty"`
 	RepoPath          string           `json:"repoPath,omitempty"`
 	BaseCommit        string           `json:"baseCommit"`
 	HeadCommit        string           `json:"headCommit,omitempty"`
@@ -106,6 +118,7 @@ type CodeReviewFeedback struct {
 	ReviewID      string                      `json:"reviewId"`
 	ProjectID     string                      `json:"projectId"`
 	Actor         string                      `json:"actor"`
+	Decision      string                      `json:"decision,omitempty"` // approve | request_changes | comment
 	RequestID     string                      `json:"requestId"`
 	Binding       string                      `json:"binding"`
 	PayloadDigest string                      `json:"payloadDigest"`
