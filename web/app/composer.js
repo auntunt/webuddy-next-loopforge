@@ -316,7 +316,13 @@ function restoreRequirementComposer(){
 async function closeRequirementComposer(){
   if(requirementComposerBusy())return toast('正在建单，请稍候');
   $('#requirementModal').classList.remove('open');
-  resetRequirementComposer();
+  // Preserve draft by projectId so closing or pressing Esc never loses typed text.
+  try{
+    const pid=state.projectFilter||'__default__';
+    const text=($('#chatInput')?.value||'').trim();
+    if(text)localStorage.setItem('webuddy.reqDraft.'+pid,JSON.stringify({text,updatedAt:Date.now()}));
+    else localStorage.removeItem('webuddy.reqDraft.'+pid);
+  }catch(_){}
   clearRequirementComposer();
 }
 function openRequirementWizard(){
@@ -327,6 +333,11 @@ function openRequirementWizard(){
   }
   resetRequirementComposer();
   clearRequirementComposer();
+  try{
+    const pid=state.projectFilter||'__default__';
+    const saved=JSON.parse(localStorage.getItem('webuddy.reqDraft.'+pid)||'null');
+    if(saved&&saved.text&&$('#chatInput')){$('#chatInput').value=saved.text;updateReqCharCount()}
+  }catch(_){}
   $('#requirementModal').classList.add('open');
   persistRequirementComposer();
   setTimeout(()=>$('#chatInput').focus(),0);

@@ -187,14 +187,10 @@
 .wb-badge.unknown { background: rgba(245, 158, 11, 0.16); color: #d97706; }
 .wb-badge.info { background: var(--blue-soft); color: var(--blue-dim, #3b6fd6); }
 
-[data-theme="dark"] .wb-badge.pass,
-:root:not([data-theme="light"]) .wb-badge.pass { color: #34d399; }
-[data-theme="dark"] .wb-badge.fail,
-:root:not([data-theme="light"]) .wb-badge.fail { color: #f87171; }
-[data-theme="dark"] .wb-badge.unknown,
-:root:not([data-theme="light"]) .wb-badge.unknown { color: #fbbf24; }
-[data-theme="dark"] .wb-badge.info,
-:root:not([data-theme="light"]) .wb-badge.info { color: #7aa2ff; }
+[data-theme="dark"] .wb-badge.pass { color: #34d399; }
+[data-theme="dark"] .wb-badge.fail { color: #f87171; }
+[data-theme="dark"] .wb-badge.unknown { color: #fbbf24; }
+[data-theme="dark"] .wb-badge.info { color: #a08aff; }
 
 .wb-tabs {
   display: flex;
@@ -260,6 +256,10 @@
   appearance: none;
   padding-right: 28px;
   white-space: nowrap;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%2364748b' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 9px center;
+  background-size: 12px 12px;
 }
 
 .wb-toolbar input:focus,
@@ -652,32 +652,46 @@
 .wb-diff-line.add { background: rgba(16, 185, 129, 0.14); color: #047857; }
 .wb-diff-line.del { background: rgba(239, 68, 68, 0.13); color: #b91c1c; }
 .wb-diff-line.hunk { background: var(--blue-soft); color: var(--blue-dim, #2563eb); font-weight: 600; }
-[data-theme="dark"] .wb-diff-line.add,
-:root:not([data-theme="light"]) .wb-diff-line.add { color: #34d399; }
-[data-theme="dark"] .wb-diff-line.del,
-:root:not([data-theme="light"]) .wb-diff-line.del { color: #f87171; }
-[data-theme="dark"] .wb-diff-line.hunk,
-:root:not([data-theme="light"]) .wb-diff-line.hunk { color: #7aa2ff; }
+[data-theme="dark"] .wb-diff-line.add { color: #34d399; }
+[data-theme="dark"] .wb-diff-line.del { color: #f87171; }
+[data-theme="dark"] .wb-diff-line.hunk { color: #a08aff; }
 
-/* Zero-memory labeled left rail (standalone P2 polish commit, 1-command reversible) */
+/* Dark-mode safety for inline-styled cards in KB / CodeReview / AutoTest */
+[data-theme="dark"] .wb-finding-card {
+  background: var(--hui-surface, #141417) !important;
+  color: var(--hui-text, #ededf0) !important;
+  border-color: var(--hui-border-strong, #393940) !important;
+}
+[data-theme="dark"] .wb-finding-card strong,
+[data-theme="dark"] .wb-finding-card b {
+  color: var(--hui-text, #ededf0) !important;
+}
+
+/* Unified readable left navigation rail (overrides product-v4.css 44px lock) */
 :root {
-  --rail-w: 66px;
+  --rail-w: 72px !important;
+}
+.platform-rail .rail-nav {
+  overflow-y: auto !important;
+  overflow-x: hidden !important;
+  scrollbar-width: none;
+  min-height: 0;
 }
 .platform-rail .rail-btn {
-  width: 56px;
-  height: auto;
-  min-height: 44px;
-  padding: 5px 2px;
-  flex-direction: column;
-  gap: 2px;
+  width: 60px !important;
+  height: auto !important;
+  min-height: 46px !important;
+  padding: 6px 2px !important;
+  flex-direction: column !important;
+  gap: 3px !important;
 }
 .platform-rail .rail-btn .rail-label {
   display: block !important;
-  font-size: 10px;
-  line-height: 1.15;
-  font-weight: 500;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  max-width: 54px;
+  font-size: 11px !important;
+  line-height: 1.2 !important;
+  font-weight: 500 !important;
+  white-space: nowrap !important;
+  overflow: hidden !important;
+  text-overflow: ellipsis !important;
+  max-width: 58px !important;
 }

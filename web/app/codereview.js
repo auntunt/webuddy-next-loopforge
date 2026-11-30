@@ -1161,6 +1161,30 @@
     root.querySelector('#wbCrCopyReworkBtn')?.addEventListener('click', copyReworkBrief);
     root.querySelector('#wbCrCopyReworkBannerBtn')?.addEventListener('click', copyReworkBrief);
 
+    const pollCodeReviewJob = async jobId => {
+      if (!jobId) return;
+      for (let i = 0; i < 120; i++) {
+        await new Promise(r => setTimeout(r, 2000));
+        try {
+          const st = await reqJSON('/api/codereview/jobs/' + encodeURIComponent(jobId));
+          crState.activeJob = st;
+          if (st && (st.status === 'done' || st.status === 'completed') && st.reviewId) {
+            crState.activeJob = null;
+            notify('✅ 新一轮代码审查已完成');
+            await loadCodeReviewView();
+            await selectReview(st.reviewId);
+            return;
+          }
+          if (st && (st.status === 'failed' || st.status === 'error')) {
+            crState.activeJob = null;
+            notify('❌ 复审失败：' + (st.error || '请稍后重试'));
+            render();
+            return;
+          }
+        } catch (_) {}
+      }
+    };
+
     const triggerAuthoritativeRereview = async () => {
       const r = crState.detail && crState.detail.review;
       if (r && r.id && r.repoPath && r.baseCommit && r.baseCommit !== 'manual-diff') {
@@ -1635,6 +1659,8 @@
           jb.style.outline = '2px solid #fff';
           const reasonInput = cardEl.querySelector('.wb-finding-reason');
           if (reasonInput && (v === 'valid' || v === 'false_positive') && !reasonInput.value.trim()) {
+            const parentDetails = reasonInput.closest('details');
+            if (parentDetails) parentDetails.open = true;
             reasonInput.focus();
           }
           const label = v === 'valid' ? '有效' : (v === 'false_positive' ? '误报' : '未评估');

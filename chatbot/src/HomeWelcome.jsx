@@ -43,7 +43,31 @@ function TitleSweep() {
   );
 }
 
-export default function HomeWelcome() {
+const quickEntries = [
+  {
+    view: "knowledgebase",
+    icon: "🗺️",
+    title: "了解项目",
+    desc: "看业务架构、模块说明与源码定位（只读，不会改代码）",
+    cta: "打开知识库 →",
+  },
+  {
+    view: "codereview",
+    icon: "🔍",
+    title: "检查代码",
+    desc: "一键查改动风险、人工签收通过或打回返工",
+    cta: "进入代码审查 →",
+  },
+  {
+    view: "autotest",
+    icon: "🧪",
+    title: "验证功能",
+    desc: "用真机浏览器自动点一遍核心流程并核验截图",
+    cta: "进入自动化测试 →",
+  },
+];
+
+export default function HomeWelcome({ onOpenView }) {
   return (
     <div className="welcome home-welcome">
       <div className="home-welcome-lockup">
@@ -63,6 +87,51 @@ export default function HomeWelcome() {
           </p>
         </div>
       </div>
+      {typeof onOpenView === "function" ? (
+        <div
+          className="home-quick-grid"
+          style={{
+            display: "grid",
+            gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))",
+            gap: 12,
+            width: "100%",
+            maxWidth: 720,
+            marginTop: 22,
+          }}
+        >
+          {quickEntries.map((item) => (
+            <button
+              key={item.view}
+              type="button"
+              onClick={() => onOpenView(item.view)}
+              style={{
+                textAlign: "left",
+                padding: "14px 16px",
+                borderRadius: 12,
+                border: "1px solid var(--border, var(--hui-border, #e2e8f0))",
+                background: "var(--surface, var(--hui-surface, #fff))",
+                color: "var(--text, var(--hui-text, #18181b))",
+                cursor: "pointer",
+                display: "flex",
+                flexDirection: "column",
+                gap: 6,
+                transition: "border-color .15s ease, transform .15s ease",
+              }}
+            >
+              <div style={{ fontSize: 15, fontWeight: 600 }}>
+                <span style={{ marginRight: 6 }}>{item.icon}</span>
+                {item.title}
+              </div>
+              <div style={{ fontSize: 12.5, color: "var(--muted, var(--hui-muted, #64748b))", lineHeight: 1.5 }}>
+                {item.desc}
+              </div>
+              <div style={{ fontSize: 12, fontWeight: 600, color: "var(--accent, var(--hui-accent, #684ce9))", marginTop: "auto", paddingTop: 4 }}>
+                {item.cta}
+              </div>
+            </button>
+          ))}
+        </div>
+      ) : null}
     </div>
   );
 }

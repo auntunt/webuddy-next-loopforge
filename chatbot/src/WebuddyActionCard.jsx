@@ -819,7 +819,7 @@ function SopConfirmCard({ spec = null, projectId = "" }) {
         ) : (
           <button
             type="button"
-            onClick={() => jumpParentHash("#/issues")}
+            onClick={() => jumpParentHash(startedRun?.id ? "#/runs/" + encodeURIComponent(startedRun.id) : "#/runs")}
             style={{
               appearance: "none",
               border: "none",
@@ -832,7 +832,7 @@ function SopConfirmCard({ spec = null, projectId = "" }) {
               color: "#ffffff",
             }}
           >
-            🔗 前往需求/运行视图查看进度
+            🔗 前往运行视图查看进度
           </button>
         )}
       </div>
@@ -1558,6 +1558,7 @@ function KBUpdateCard({ spec = null, projectId = "", autoDetected = false }) {
       if (res?.ok) {
         setBgNotice("已启动后台全量持续分析（右下角浮动任务胶囊实时显示进度），完成后自动通知，你可以自由切换做其他工作！");
         window.dispatchEvent(new CustomEvent("webuddy:tasks-changed"));
+        try { window.parent?.postMessage({ type: "webuddy-tasks-changed" }, location.origin); } catch (_) {}
       }
     } catch (err) {
       setError(err?.message || "启动后台更新失败");

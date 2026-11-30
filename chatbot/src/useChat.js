@@ -554,6 +554,11 @@ export function useChat() {
   const selectProject = useCallback(
     async (id, { external = false } = {}) => {
       const current = sessionRef.current;
+      // External project switches from the host topbar must never silently mutate
+      // a personal conversation or wipe an in-progress chat session.
+      if (external && current?.id) {
+        return;
+      }
       const strategy = projectChange(current, id);
       setError("");
       if (strategy === "bind") {

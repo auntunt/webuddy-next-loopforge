@@ -12,6 +12,8 @@ async function applyActiveTenantSwitch(tid){
   if(frame&&frame.dataset.src==='native'){frame.dataset.src='';if(activeViewName()==='collaboration')mountNativeChat();}
   const cur=activeViewName();
   if(cur==='knowledgebase'&&typeof loadKnowledgeBaseView==='function')loadKnowledgeBaseView();
+  else if(cur==='codereview'&&typeof loadCodeReviewView==='function')loadCodeReviewView();
+  else if(cur==='autotest'&&typeof loadAutoTestView==='function')loadAutoTestView();
   else if(cur==='onboarding'&&typeof loadOnboardingView==='function')loadOnboardingView();
   else if(cur==='platform'&&typeof renderPlatformAdminPanel==='function')renderPlatformAdminPanel();
   else if(cur==='sops'){renderSOPCatalog();refreshWorkflowMetrics();}
@@ -32,6 +34,7 @@ function renderTenantSwitcher(){
       const tid=sw.value;
       if(tid==='__manage__'){
         sw.value=state.data?.activeTenantId||'default';
+        window.HuiSelect?.sync?.(sw);
         window.location.hash='#/platform';
         return;
       }

@@ -1881,7 +1881,7 @@ export default function App() {
               />
           </MessageHistory>
         ) : (
-          <HomeWelcome />
+          <HomeWelcome onOpenView={navigate} />
         )}
         <div className="composer-region">
           <div className="composer-column">

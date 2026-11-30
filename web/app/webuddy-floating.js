@@ -49,9 +49,9 @@
     st.textContent = `
       #wbFloatingDock.wb-live-dock {
         position: fixed;
-        left: 88px;
+        right: 22px;
         bottom: 18px;
-        right: auto;
+        left: auto;
         z-index: 9999;
         font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
       }
@@ -173,7 +173,7 @@
           if (t.status === 'running') nextRunning.add(t.id);
           if ((t.status === 'done' || t.status === 'error') && fState.lastRunningIds.has(t.id) && t.kind === 'kb_update') {
             window.dispatchEvent(new CustomEvent('webuddy:kb-updated', { detail: { projectId: t.projectId, status: t.status, error: t.error || '' } }));
-            const frame = document.getElementById('collaborationFrame') || document.querySelector('iframe[src*="native-chat"]');
+            const frame = document.getElementById('chatNextFrame') || document.getElementById('collaborationFrame') || document.querySelector('iframe[src*="native-chat"]');
             try {
               frame?.contentWindow?.postMessage({ type: 'webuddy-kb-updated', projectId: t.projectId, status: t.status, error: t.error || '' }, location.origin);
             } catch (_) {}
@@ -297,6 +297,10 @@
 
   window.addEventListener('webuddy:tasks-changed', () => {
     refreshFloating();
+  });
+  window.addEventListener('message', ev => {
+    if (ev.origin !== location.origin) return;
+    if (ev.data && ev.data.type === 'webuddy-tasks-changed') refreshFloating();
   });
 
   window.WebuddyFloating = {

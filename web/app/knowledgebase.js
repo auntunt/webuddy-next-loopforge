@@ -992,12 +992,13 @@
     const repoSelectHTML =
       '<select id="wbKbProjectSelect" aria-label="选择已导入项目仓库" style="min-width:240px">' +
         (kbState.repos.length === 0
-          ? '<option value="">尚未导入项目，点击右侧选择目录…</option>'
+          ? '<option value="">尚未导入代码仓库，请先新建项目并绑定仓库</option>'
           : kbState.repos.map(r => {
               const tag = !r.exists ? '（目录不存在）' : r.hasGraph ? ' · 已建图谱' : r.hasKb ? ' · 有知识页' : ' · 待扫描';
               return '<option value="' + esc(r.localPath) + '" ' + (r.localPath === kbState.repoPath ? 'selected' : '') + '>' + esc(r.projectName + tag) + '</option>';
             }).join('')) +
-      '</select>';
+      '</select>' +
+      (kbState.repos.length === 0 ? '<button type="button" class="button primary" id="wbKbGotoNewProjBtn">⚡ 新建项目并绑定仓库 →</button>' : '');
 
     const extraTabs = [
       { id: 'statecharts', label: '业务状态图' },
@@ -1049,9 +1050,11 @@
           const pickedRepo = kbState.repos.find(r => r.localPath === kbState.repoPath);
           if (pickedRepo && pickedRepo.projectId && window.state) {
             window.state.projectFilter = pickedRepo.projectId;
-            const globalSel = document.getElementById('projectFilter');
+            try { localStorage.setItem('agentflow.activeProject', pickedRepo.projectId); } catch (_) {}
+            const globalSel = document.getElementById('projectSwitcher') || document.getElementById('projectFilter');
             if (globalSel && globalSel.value !== pickedRepo.projectId) {
               globalSel.value = pickedRepo.projectId;
+              window.HuiSelect?.sync?.(globalSel);
             }
           }
           kbState.reqSeq++;
@@ -1118,7 +1121,17 @@
     });
     root.querySelector('#wbDocScopeFilter')?.addEventListener('change', e => { kbState.docScopeFilter = e.target.value; render(); });
     root.querySelector('#wbDocStatusFilter')?.addEventListener('change', e => { kbState.docStatusFilter = e.target.value; render(); });
-    root.querySelector('#wbDocQuickFilter')?.addEventListener('input', e => { kbState.docQuickFilter = e.target.value; render(); });
+    root.querySelector('#wbKbGotoNewProjBtn')?.addEventListener('click', () => {
+      if (typeof window.switchView === 'function') window.switchView('projects');
+      setTimeout(() => { if (typeof window.openProjectWizard === 'function') window.openProjectWizard(); }, 80);
+    });
+    root.querySelector('#wbDocQuickFilter')?.addEventListener('input', e => {
+      const pos = e.target.selectionStart;
+      kbState.docQuickFilter = e.target.value;
+      render();
+      const el = document.getElementById('wbDocQuickFilter');
+      if (el) { el.focus(); try { el.setSelectionRange(pos, pos); } catch (_) {} }
+    });
     root.querySelector('#wbConfirmPageBtn')?.addEventListener('click', e => confirmCurrentPage(e.currentTarget.dataset.pageId));
 
     const chainInput = root.querySelector('#wbChainQueryInput');
@@ -1400,6 +1413,9 @@
     if (!kbState.batchRunning || !kbState.repoPath) return;
     const root = document.getElementById('knowledgebaseRoot');
     if (!root || root.offsetParent === null) return;
+    // Never wipe user input while they are actively typing in a form/search field inside KB.
+    const act = document.activeElement;
+    if (act && root.contains(act) && /^(INPUT|TEXTAREA|SELECT)$/i.test(act.tagName)) return;
     try {
       const ov = await reqJSON('/api/webuddy/kb/overview?repoPath=' + encodeURIComponent(kbState.repoPath));
       if (ov) {

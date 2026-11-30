@@ -268,22 +268,23 @@
       const auxDocs = allPages.filter(isSkeletonDoc);
       const modPages = moduleOnlyPages.length > 0 ? moduleOnlyPages : allPages;
       if (domains.length === 0 && flows.length === 0 && (modPages.length > 0 || (ov.sourceFiles || []).length > 0)) {
-        const isPageAnalyzed = p => Boolean(p && p.status && p.status !== '未分析' && p.status !== 'pending' && p.summary && !/尚未分析/.test(String(p.summary)));
+        const isPageAnalyzed = p => Boolean(p && !p.stale && p.status && p.status !== '未分析' && p.status !== 'pending' && p.summary && !/尚未分析/.test(String(p.summary)));
         const sortedModPages = [...modPages].sort((a, b) => Number(isPageAnalyzed(b)) - Number(isPageAnalyzed(a)));
         const analyzedCount = sortedModPages.filter(isPageAnalyzed).length;
         const pid = (window.state && window.state.projectFilter) || '';
         const cardsHTML = sortedModPages.map(p => {
+          const isStale = Boolean(p && p.stale);
           const isDone = isPageAnalyzed(p);
-          const displayStatus = p.status === '已确认' ? '已确认' : (isDone ? p.status : '未分析');
-          const badgeCls = p.status === '已确认' ? 'pass' : isDone ? 'info' : '';
-          const badgeStyle = !isDone ? 'background:#f1f5f9;color:#64748b' : '';
+          const displayStatus = isStale ? '⚠️ 需更新' : (p.status === '已确认' ? '已确认' : (isDone ? p.status : '未分析'));
+          const badgeCls = isStale ? 'unknown' : (p.status === '已确认' ? 'pass' : isDone ? 'info' : '');
+          const badgeStyle = !isDone && !isStale ? 'background:#f1f5f9;color:#64748b' : '';
           return (
-            '<div class="wb-finding-card" data-mod-open="' + esc(p.path) + '" data-mod-page-id="' + esc(p.pageId || '') + '" data-mod-status="' + esc(p.status || '') + '" style="cursor:pointer;display:flex;flex-direction:column;gap:6px;padding:12px 14px;border-color:' + (isDone ? 'rgba(34,197,94,0.45)' : 'var(--line,#e2e8f0)') + ';background:' + (isDone ? 'linear-gradient(180deg,#f0fdf4 0%,#fff 100%)' : '#fff') + '">' +
+            '<div class="wb-finding-card" data-mod-open="' + esc(p.path) + '" data-mod-page-id="' + esc(p.pageId || '') + '" data-mod-status="' + esc(p.status || '') + '" style="cursor:pointer;display:flex;flex-direction:column;gap:6px;padding:12px 14px;border-color:' + (isStale ? 'rgba(245,158,11,0.55)' : isDone ? 'rgba(34,197,94,0.45)' : 'var(--line,#e2e8f0)') + ';background:' + (isStale ? 'linear-gradient(180deg,rgba(245,158,11,0.08) 0%,var(--surface,#fff) 100%)' : isDone ? 'linear-gradient(180deg,rgba(34,197,94,0.08) 0%,var(--surface,#fff) 100%)' : 'var(--surface,#fff)') + '">' +
               '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px">' +
-                '<strong style="font-size:13.5px;color:#0f172a">' + (isDone ? '✅ ' : '📄 ') + esc(p.title || p.name || p.path) + '</strong>' +
+                '<strong style="font-size:13.5px;color:var(--fg,#0f172a)">' + (isStale ? '⚠️ ' : isDone ? '✅ ' : '📄 ') + esc(p.title || p.name || p.path) + '</strong>' +
                 '<span class="wb-badge ' + badgeCls + '" style="' + badgeStyle + '">' + esc(displayStatus) + '</span>' +
               '</div>' +
-              (isDone ? '<div style="font-size:12.5px;color:#334155;line-height:1.5">' + esc(p.summary) + '</div>' : '<div style="font-size:12px;color:#94a3b8">尚未分析，点击上方「后台继续分析」自动生成带源码证据的业务说明</div>') +
+              (isDone || (isStale && p.summary) ? '<div style="font-size:12.5px;color:var(--muted,#334155);line-height:1.5">' + esc(p.summary) + '</div>' : '<div style="font-size:12px;color:var(--muted,#94a3b8)">尚未分析，点击上方「后台继续分析」自动生成带源码证据的业务说明</div>') +
               '<div style="display:flex;justify-content:space-between;align-items:center;font-size:11px;color:#64748b;margin-top:auto">' +
                 '<code>' + esc(p.path) + '</code>' +
                 (p.updated ? '<span>' + esc(p.updated) + '</span>' : '') +

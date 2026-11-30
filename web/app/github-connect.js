@@ -70,7 +70,10 @@ async function startGitHubConnect(host){
         finish();
         host.dispatchEvent(new CustomEvent('github-connected',{bubbles:true}));
         if(typeof credentialWizard!=='undefined'&&credentialWizard?.kind==='gitToken')closeCredentialWizard(true);
-        if(document.querySelector('#credentialPanel')&&typeof renderCredentialPanel==='function')renderCredentialPanel();
+        if(document.querySelector('#credentialPanel')&&typeof renderCredentialPanel==='function'){
+          renderCredentialPanel();
+          if(typeof revealCredentialRow==='function')revealCredentialRow('gitToken');
+        }
         toast(`GitHub 授权已保存 · ${result.login}，现在可前往「项目配置」选择并添加你的仓库`,'ok');
         return;
       }

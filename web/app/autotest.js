@@ -494,14 +494,19 @@
           <h3>
             <span>${esc(tc.title)} <span class="wb-at-pill">Rev ${tc.currentRevision || 1}</span></span>
             <div style="display:flex;gap:8px;flex-wrap:wrap;">
-              <button class="wb-at-btn primary" data-at-run="${esc(tc.id)}" ${atState.busy ? 'disabled' : ''}>▶ 0-Token 极速复放</button>
-              <button class="wb-at-btn warn" data-at-drift="${esc(tc.id)}" ${atState.busy ? 'disabled' : ''} title="故意改坏一个选择器，验证真机五步诊断与三维画像自愈">🧪 模拟 UI 改版定位失效</button>
+              <button class="wb-at-btn primary" data-at-run="${esc(tc.id)}" ${atState.busy ? 'disabled' : ''}>▶ 立即跑一遍测试</button>
               ${
                 (tc.revisions || []).length > 1
-                  ? `<button class="wb-at-btn" data-at-rollback="${esc(tc.id)}" ${atState.busy ? 'disabled' : ''}>⏪ 一键回滚上一版</button>`
+                  ? `<button class="wb-at-btn" data-at-rollback="${esc(tc.id)}" ${atState.busy ? 'disabled' : ''}>⏪ 回滚上一版</button>`
                   : ''
               }
-              <button class="wb-at-btn danger" data-at-del="${esc(tc.id)}" ${atState.busy ? 'disabled' : ''}>删除</button>
+              <details style="display:inline-block">
+                <summary class="wb-at-btn" style="list-style:none;cursor:pointer">⋯ 演练与管理</summary>
+                <div style="display:flex;gap:6px;margin-top:6px;flex-wrap:wrap">
+                  <button class="wb-at-btn warn" data-at-drift="${esc(tc.id)}" ${atState.busy ? 'disabled' : ''} title="演练模式：故意改坏一个选择器以验证自愈能力（会生成新版本，可回滚）">🧪 演练：模拟页面改版失效</button>
+                  <button class="wb-at-btn danger" data-at-del="${esc(tc.id)}" ${atState.busy ? 'disabled' : ''}>删除用例</button>
+                </div>
+              </details>
             </div>
           </h3>
           <div style="font-size:12.5px;color:var(--muted);line-height:1.65;margin-bottom:12px;">
@@ -584,24 +589,21 @@
       <div class="wb-at-modal-mask" id="wbAtModalMask">
         <div class="wb-at-modal">
           <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
-            <h2 style="margin:0;font-size:17px;">✨ AI 自然语言生成并真机固化确定性用例</h2>
+            <h2 style="margin:0;font-size:17px;">✨ 用一句话新建页面验证用例</h2>
             <button class="wb-at-btn" id="wbAtCloseModal">关闭</button>
           </div>
+          ${atState.errorMsg ? `<div class="wb-at-banner err" style="margin-bottom:12px"><span>⚠️ ${esc(atState.errorMsg)}</span></div>` : ''}
           <p style="font-size:12.5px;color:var(--muted);margin:0 0 12px;line-height:1.55;">
-            采用「AI 真机探索降噪 → 固化确定性脚本 → 日常 0-Token 秒级回归 → 失败触发五步自愈」闭环。可一键填入演示场景立即体验：
+            填好测试地址和你要验证的功能，系统会自动用真机浏览器跑一遍并保存为可重复执行的验证用例。
           </p>
-          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px;">
-            <button type="button" class="wb-at-btn" data-at-preset="1">⚡ 一键填入：we-earn 算薪与对账后台核验</button>
-            <button type="button" class="wb-at-btn" data-at-preset="2">⚡ 一键填入：earn-demo 角色门户与员工端核验</button>
-          </div>
           <form id="wbAtCreateForm">
             <div class="wb-at-field">
               <label>用例标题</label>
-              <input name="title" value="${esc(d.title)}" placeholder="例如：CEO 管理后台 2026-11 算薪批次与 AI 对账核验" required />
+              <input name="title" value="${esc(d.title)}" placeholder="例如：登录后提交报销单并核验列表状态" required />
             </div>
             <div class="wb-at-field">
-              <label>目标站点 Base URL</label>
-              <input name="baseUrl" value="${esc(d.baseUrl)}" placeholder="https://earn-demo.bbstack.date" required />
+              <label>目标站点地址 (URL)</label>
+              <input name="baseUrl" value="${esc(d.baseUrl)}" placeholder="https://your-app.example.com" required />
             </div>
             <div class="wb-at-field">
               <label>前置登录态 / 角色状态直接注入路径（可选，跳过繁琐登录页直接进入业务态）</label>
