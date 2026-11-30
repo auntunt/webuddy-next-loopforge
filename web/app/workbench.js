@@ -686,10 +686,11 @@ function gitTokenDetailHTML(kind,user){
 function gitTokenEditorHTML(kind,user){
   const failure=gitTokenFailure(gitTokenVerifyFor({id:state.currentUser?.id})?.result);
   const nextStep=failure?'':`<div style="margin:12px 0 10px;padding:12px 14px;border-radius:10px;border:1px solid rgba(16,185,129,.35);background:rgba(16,185,129,.06);display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
-      <div style="font-size:13px;line-height:1.5"><b>✅ GitHub 已连接，下一步：把仓库加入项目</b><div style="color:var(--muted,#64748b);font-size:12.5px">前往「项目配置」点「+ 添加仓库」（或新建项目）即可直接勾选你的 GitHub 仓库。</div></div>
+      <div style="font-size:13px;line-height:1.5"><b>✅ GitHub 已连接，下一步：新建项目或绑定仓库</b><div style="color:var(--muted,#64748b);font-size:12.5px">想让 GitHub 仓库作为独立项目出现在工作台和项目列表，请点「⚡ 从 GitHub 新建项目」；想挂到已有项目下，点「管理已有项目」。</div></div>
       <div style="display:flex;gap:8px;flex-wrap:wrap">
-        <button type="button" class="credential-btn primary" data-credential-act="goto-projects">📦 去项目配置添加仓库 →</button>
-        <button type="button" class="credential-btn secondary" data-credential-act="goto-kb">📚 去知识库建图谱</button>
+        <button type="button" class="credential-btn primary" data-credential-act="new-project-from-github">⚡ 从 GitHub 新建项目 →</button>
+        <button type="button" class="credential-btn secondary" data-credential-act="goto-projects">📦 管理已有项目</button>
+        <button type="button" class="credential-btn secondary" data-credential-act="goto-kb">📚 去知识库</button>
       </div>
     </div>`;
   return `<div class="credential-editor-form is-detail">
@@ -1323,6 +1324,7 @@ function toggleCredentialSecret(button){
 }
 function credentialRowAction(action,row,button){
   const key=row.dataset.credentialRow;
+  if(action==='new-project-from-github'){switchView('projects');setTimeout(()=>{if(typeof openProjectWizard==='function')openProjectWizard()},60);return}
   if(action==='goto-projects'){switchView('projects');return}
   if(action==='goto-kb'){switchView('knowledgebase');return}
   if(action==='setup')return openCredentialWizard(key);

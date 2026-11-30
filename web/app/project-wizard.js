@@ -94,10 +94,18 @@ async function projectWizardCreate(){
   },'创建失败，可修改项目名称后重试：');
   if(!stored||projectWizard!==w)return false;
   w.projectId=stored.id||value.id;
-  if(!state.projectFilter){state.projectFilter=w.projectId;localStorage.setItem('agentflow.activeProject',w.projectId)}
+  state.projectFilter=w.projectId;
+  try{localStorage.setItem('agentflow.activeProject',w.projectId)}catch(_){}
   projectWizardMark('basic',true);
+  if(w.pendingGithubRepo&&w.pendingGithubRepo.url){
+    const picked=w.pendingGithubRepo;
+    w.pendingGithubRepo=null;
+    w.repo={url:picked.url,branch:picked.branch||'main',integrate:''};
+    await projectWizardAddRepo();
+    projectWizardMark('repos',true);
+  }
   renderAll();
-  toast(`项目已创建 · 标识 ${w.projectId} · Key ${stored.key||value.key}`,'ok');
+  toast(`项目「${stored.name||value.name}」已创建，已在工作台与项目列表生效`,'ok');
   projectWizardEnter('repos');
   return true;
 }
@@ -258,6 +266,9 @@ function projectWizardHeadHTML(w,title,lede){
 function projectWizardNamePill(name){const filled=!!String(name||'').trim();return pwPill(filled?'已填写':'必填',filled?'ok':'need',' data-pw-name-pill')}
 function projectWizardBasicHTML(w){
   const d=w.draft,color=String(safeColor(d.color)).toLowerCase();
+  const ghConnected=!!(typeof userById==='function'&&userById(state.currentUser?.id)?.gitHubCredentialConfigured);
+  const ghPickedBanner=w.pendingGithubRepo?.url?`<div class="pw-note is-ok" style="margin-top:8px">✓ 已选 GitHub 仓库：<code>${escapeHTML(w.pendingGithubRepo.url)}</code>（点下方「创建并继续」将自动建项目并绑定）</div>`:'';
+  const ghQuick=ghConnected?pwCard('从 GitHub 仓库一键新建项目（可选）','选一个 GitHub 仓库，自动填好项目名并在创建时自动绑定',pwPill(w.pendingGithubRepo?.url?'已选仓库':'快捷方式',w.pendingGithubRepo?.url?'ok':''),`<div data-github-quick-pick></div>${ghPickedBanner}`):'';
   const swatches=`<div class="pw-swatches" role="group" aria-label="品牌色">${PROJECT_SWATCHES.map(c=>`<button type="button" class="pw-sw${c===color?' is-on':''}" data-pw-color="${c}" style="background:${c};color:${c}" aria-label="品牌色 ${c}" aria-pressed="${c===color}"></button>`).join('')}</div>`;
   const identity=pwCard('项目身份','项目在工作台、需求和通知里的显示方式',projectWizardNamePill(d.name),
     pwField('项目名称',`<input class="pw-input" id="pwName" name="name" value="${escapeHTML(d.name||'')}" maxlength="80" placeholder="例如 Web Console" autocomplete="off">`,{for:'pwName',required:true})
@@ -266,7 +277,7 @@ function projectWizardBasicHTML(w){
   const owner=Number(state.currentUser?.id)?'':pwField('项目 Owner',userCombobox('ownerId',d.ownerId,'请选择项目 Owner'),{required:true,hint:'项目的默认责任人，创建后可在项目成员中调整。'});
   const defaults=pwCard('默认设置','新建需求时自动带上的流程',pwPill('已预选','ok'),
     `${pwField('默认 SOP',pwSelect(projectDefaultSOPField(d)),{required:true})}${owner}`);
-  return projectWizardHeadHTML(w,'基本信息','只需填写项目名称即可创建，其余都有默认值。')+`<div class="pw-pane">${identity}${defaults}</div>`;
+  return projectWizardHeadHTML(w,'基本信息','选择 GitHub 仓库或直接填写项目名称即可创建，创建后立即出现在工作台与项目列表。')+`<div class="pw-pane">${ghQuick}${identity}${defaults}</div>`;
 }
 function projectWizardRepoHint(url){
   const raw=String(url||'').trim(),info=raw?parseGongfengRepoURL(raw):null;
@@ -363,6 +374,15 @@ function renderProjectWizard(){
   }
   document.body?.classList?.add('pw-open');
   bindUserSearches(host);
+  if(w.step==='basic'&&typeof mountGitHubRepoPicker==='function'){
+    const quickHost=host.querySelector('[data-github-quick-pick]');
+    if(quickHost)mountGitHubRepoPicker(quickHost,repository=>{
+      w.pendingGithubRepo={url:repository.html_url,branch:repository.default_branch||'main',name:repository.name||''};
+      if(!String(w.draft.name||'').trim())w.draft.name=repository.name||repository.full_name||'';
+      if(!String(w.draft.description||'').trim()&&repository.description)w.draft.description=repository.description;
+      renderProjectWizard();
+    });
+  }
   if(w.step==='repos'&&typeof mountGitHubRepoPicker==='function')mountGitHubRepoPicker(host.querySelector('[data-github-repositories]'),repository=>{
     w.repo.url=repository.html_url;w.repo.branch=repository.default_branch||'main';
     const url=host.querySelector('[name="repoUrl"]'),branch=host.querySelector('[name="repoBranch"]');
