@@ -956,9 +956,9 @@
           '</div>' +
           '<div class="wb-actions" style="flex-wrap:wrap">' +
             (canQuickApprove ? '<button type="button" class="button primary small" id="wbCrQuickApproveBtn">⚡ 确认无误 · 1 秒快速签收</button>' : '') +
-            '<button type="button" class="button ghost small" id="wbCrJumpKB">🗺️ TMH 业务图谱</button>' +
-            '<button type="button" class="button ghost small" id="wbCrJumpAutoTest">🧪 真机回归</button>' +
-            (r.projectId ? '<a class="button ghost small" href="/app-preview/' + encodeURIComponent(r.projectId) + '/" target="_blank" rel="noopener" style="text-decoration:none">🌐 实时预览 ↗</a>' : '') +
+            '<button type="button" class="button ghost small" id="wbCrJumpKB" title="在当前页右侧浮动展开 TMH 业务图谱，不离开代码审查">🗺️ TMH 业务图谱</button>' +
+            '<button type="button" class="button ghost small" id="wbCrJumpAutoTest" title="在当前页右侧浮动执行 0-Token 真机回归，自动关联本审查">🧪 真机回归</button>' +
+            (r.projectId ? '<button type="button" class="button ghost small" id="wbCrJumpPreview" title="在当前页右侧浮动预览运行中的应用，不跳离代码审查">🌐 实时预览</button>' : '') +
           '</div>' +
         '</div>' +
         (r.round > 1 && r.delta
@@ -985,29 +985,45 @@
         staleBannerHTML +
         receiptHTML +
         focusedReviewWorkbenchHTML +
-        '<div class="wb-panel">' +
-          '<div class="wb-item-top" style="margin-bottom:8px">' +
-            '<h3 style="margin:0;font-size:14.5px">✍️ 人工复核决议（通过签收 / 打回修改 / 仅备注）</h3>' +
-            '<div class="wb-actions">' + nextButtons + '</div>' +
+        '<div class="wb-panel" style="padding:14px">' +
+          '<div class="wb-item-top" style="margin-bottom:8px;flex-wrap:wrap;gap:8px">' +
+            '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">' +
+              '<h3 style="margin:0;font-size:14.5px">✍️ 复核决议</h3>' +
+              '<span style="font-size:12px;color:var(--muted,#64748b)" id="wbCrDecisionHint">' +
+                (findings.length ? '可在上方 Diff 中直接点批注，无需重复填表' : '确认无误直接点通过，发现问题点打回') +
+              '</span>' +
+            '</div>' +
+            '<div class="wb-actions" style="flex-wrap:wrap">' + nextButtons + '</div>' +
           '</div>' +
           (isStale
             ? '<div class="wb-empty" style="padding:14px;color:#92400e;background:rgba(245,158,11,0.06);border-radius:8px">当前审查绑定快照已过期（代码或工作区已变更），禁止对过期快照提交人工签收。请点击上方「基于最新改动重新审查」。</div>'
-            : '<form id="wbFeedbackForm" class="wb-form">' +
+            : '<form id="wbFeedbackForm" class="wb-form" style="gap:10px">' +
                 '<input type="hidden" name="decision" id="wbCrDecisionInput" value="approve">' +
-                (findings.length ? findingInputs : '<div class="wb-meta" style="margin-bottom:6px">本条审查无阻断/建议项，可点上方「⚡ 1 秒快速签收」、提交人工通过，或发现问题时点击「↩️ 打回修改」。</div>') +
-                '<div class="wb-form-row">' +
-                  '<div class="wb-field"><label>实际人工复核分钟数 (0-1440)</label><input type="number" name="minutes" min="0" max="1440" value="" placeholder="填写实际复核分钟数" required></div>' +
-                  '<div class="wb-field"><label>人工另行发现的遗漏问题（每行一条，填写后请选择「打回修改」）</label><textarea name="missed" rows="2" placeholder="AI 漏报的问题（每行一条）"></textarea></div>' +
+                '<div style="display:flex;gap:10px;align-items:flex-start;flex-wrap:wrap">' +
+                  '<div style="flex:1;min-width:260px">' +
+                    '<textarea name="note" id="wbCrFeedbackNote" rows="2" placeholder="写一句复核结论或打回原因（点「通过」时留空会自动按已阅文件生成，无需手填模板）" style="width:100%"></textarea>' +
+                  '</div>' +
+                  '<div style="display:flex;flex-direction:column;gap:6px;align-items:flex-end">' +
+                    '<div class="wb-actions" style="flex-wrap:wrap;gap:6px">' +
+                      '<button type="submit" class="button primary" data-decision="approve">✅ 通过并签收</button>' +
+                      '<button type="submit" class="button ghost" data-decision="request_changes" style="color:#b91c1c;border-color:rgba(239,68,68,0.5);background:rgba(239,68,68,0.06)">↩️ 打回修改</button>' +
+                      '<button type="submit" class="button ghost" data-decision="comment">💬 仅备注</button>' +
+                    '</div>' +
+                    '<div style="display:flex;align-items:center;gap:8px;font-size:11.5px;color:var(--muted,#64748b)">' +
+                      '<label style="display:inline-flex;align-items:center;gap:4px;margin:0;font-weight:400">⏱ 耗时 <input type="number" name="minutes" min="0" max="1440" value="" placeholder="自动" style="width:58px;padding:2px 6px;font-size:11.5px;height:24px"> 分钟</label>' +
+                      '<button type="button" id="wbCrToggleMissedBtn" style="border:none;background:none;color:#2563eb;font-size:11.5px;cursor:pointer;padding:0">＋ 补充 AI 遗漏问题</button>' +
+                    '</div>' +
+                  '</div>' +
                 '</div>' +
-                '<div class="wb-field"><label>复核范围与决议说明（必填）</label>' +
-                  '<div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:6px">' + quickReasonPills + '</div>' +
-                  '<textarea name="note" id="wbCrFeedbackNote" rows="2" required placeholder="说明实际核对的文件范围、通过依据或打回返工要求"></textarea>' +
+                '<div id="wbCrMissedWrap" style="display:none">' +
+                  '<textarea name="missed" id="wbCrMissedInput" rows="2" placeholder="输入 AI 漏报的问题（每行一条），填写后点击「↩️ 打回修改」即可同步给研发与 Agent" style="width:100%"></textarea>' +
                 '</div>' +
-                '<div class="wb-actions" style="flex-wrap:wrap;gap:8px">' +
-                  '<button type="submit" class="button primary" data-decision="approve">✅ 通过并签收</button>' +
-                  '<button type="submit" class="button ghost" data-decision="request_changes" style="color:#b91c1c;border-color:rgba(239,68,68,0.5);background:rgba(239,68,68,0.06)">↩️ 打回修改（退回返工）</button>' +
-                  '<button type="submit" class="button ghost" data-decision="comment">💬 仅记录备注</button>' +
-                '</div>' +
+                (findings.length
+                  ? '<details id="wbCrFindingDetails" style="border:1px dashed var(--line,#e2e8f0);border-radius:8px;padding:8px 10px;background:rgba(148,163,184,0.04)">' +
+                      '<summary style="cursor:pointer;font-size:12px;color:var(--muted,#475569);font-weight:600">展开逐项判断明细（共 ' + findings.length + ' 项 · 与上方红绿 Diff 行内批注自动同步）</summary>' +
+                      '<div style="display:flex;flex-direction:column;gap:8px;margin-top:8px">' + findingInputs + '</div>' +
+                    '</details>'
+                  : '') +
               '</form>') +
         '</div>' +
 
@@ -1156,16 +1172,256 @@
         if (typeof window.showRunDetail === 'function') setTimeout(() => window.showRunDetail(rid), 200);
       }
     });
-    root.querySelector('#wbCrJumpKB')?.addEventListener('click', () => {
-      if (typeof window.switchView === 'function') window.switchView('knowledgebase');
-    });
-    root.querySelector('#wbCrJumpAutoTest')?.addEventListener('click', () => {
-      const curRev = crState.detail && crState.detail.review;
-      if (curRev && curRev.id) {
-        window.__wbPendingReviewId = curRev.id;
-      }
-      if (typeof window.switchView === 'function') window.switchView('autotest');
-    });
+    // Floating Slide-Over Drawer: keeps user inside Code Review without jumping away!
+    function openCrFloatDrawer(initialTab) {
+      const curRev = (crState.detail && crState.detail.review) || {};
+      const pid = curRev.projectId || currentProjectId() || '';
+      const repoPath = curRev.repoPath || crState.selectedRepoPath || '';
+      let existing = document.getElementById('wbCrFloatDrawerBackdrop');
+      if (existing) existing.remove();
+
+      const backdrop = document.createElement('div');
+      backdrop.id = 'wbCrFloatDrawerBackdrop';
+      backdrop.style.cssText = 'position:fixed;inset:0;z-index:1200;background:rgba(15,23,42,0.36);backdrop-filter:blur(2px);display:flex;justify-content:flex-end';
+      backdrop.innerHTML =
+        '<div id="wbCrFloatDrawer" style="width:min(780px,92vw);height:100vh;background:var(--surface,#fff);color:var(--text,#0f172a);box-shadow:-12px 0 36px rgba(15,23,42,0.22);display:flex;flex-direction:column;overflow:hidden">' +
+          '<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:12px 16px;border-bottom:1px solid var(--line,#e2e8f0);background:var(--bg,#f8fafc)">' +
+            '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">' +
+              '<button type="button" class="button small wb-cr-drawer-tab" data-tab="kb">🗺️ TMH 业务图谱</button>' +
+              '<button type="button" class="button small wb-cr-drawer-tab" data-tab="autotest">🧪 真机回归</button>' +
+              (pid ? '<button type="button" class="button small wb-cr-drawer-tab" data-tab="preview">🌐 实时预览</button>' : '') +
+            '</div>' +
+            '<div style="display:flex;align-items:center;gap:8px">' +
+              '<button type="button" class="button ghost small" id="wbCrDrawerPopoutBtn" style="font-size:11.5px">独立页面打开 ↗</button>' +
+              '<button type="button" class="button ghost small" id="wbCrDrawerCloseBtn" aria-label="关闭">✕ 关闭</button>' +
+            '</div>' +
+          '</div>' +
+          '<div id="wbCrFloatDrawerBody" style="flex:1;overflow:auto;padding:14px 16px"></div>' +
+        '</div>';
+      document.body.appendChild(backdrop);
+
+      let activeTab = initialTab || 'kb';
+      const closeDrawer = () => {
+        backdrop.remove();
+        document.removeEventListener('keydown', onEsc);
+      };
+      const onEsc = ev => { if (ev.key === 'Escape') closeDrawer(); };
+      document.addEventListener('keydown', onEsc);
+      backdrop.addEventListener('click', ev => { if (ev.target === backdrop) closeDrawer(); });
+      backdrop.querySelector('#wbCrDrawerCloseBtn')?.addEventListener('click', closeDrawer);
+      backdrop.querySelector('#wbCrDrawerPopoutBtn')?.addEventListener('click', () => {
+        if (activeTab === 'preview' && pid) {
+          window.open('/app-preview/' + encodeURIComponent(pid) + '/', '_blank', 'noopener');
+        } else if (activeTab === 'autotest') {
+          if (curRev.id) window.__wbPendingReviewId = curRev.id;
+          closeDrawer();
+          if (typeof window.switchView === 'function') window.switchView('autotest');
+        } else {
+          closeDrawer();
+          if (typeof window.switchView === 'function') window.switchView('knowledgebase');
+        }
+      });
+
+      const body = backdrop.querySelector('#wbCrFloatDrawerBody');
+      const syncTabs = () => {
+        backdrop.querySelectorAll('.wb-cr-drawer-tab').forEach(btn => {
+          const on = btn.dataset.tab === activeTab;
+          btn.classList.toggle('primary', on);
+          btn.classList.toggle('ghost', !on);
+        });
+      };
+
+      const renderKBTab = async () => {
+        body.innerHTML = '<div style="padding:18px;color:var(--muted,#64748b)">正在加载 TMH 业务图谱…</div>';
+        try {
+          const ov = await reqJSON('/api/webuddy/kb/overview?repoPath=' + encodeURIComponent(repoPath));
+          const stats = ov.stats || ov.summary || {};
+          const domains = ov.domains || (ov.overview && ov.overview.domains) || [];
+          const flows = ov.flows || (ov.overview && ov.overview.flows) || [];
+          const tables = ov.tables || ov.entities || (ov.overview && ov.overview.tables) || [];
+          body.innerHTML =
+            '<div style="display:flex;gap:8px;margin-bottom:12px">' +
+              '<input type="text" id="wbCrDrawerKbQuery" placeholder="在当前项目 TMH 图谱中快速检索（如：报销、权限、发票）…" style="flex:1">' +
+              '<button type="button" class="button primary small" id="wbCrDrawerKbSearchBtn">检索</button>' +
+            '</div>' +
+            '<div id="wbCrDrawerKbSearchRes" style="margin-bottom:12px"></div>' +
+            '<div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin-bottom:14px">' +
+              '<div class="wb-panel" style="padding:10px;text-align:center"><div style="font-size:11.5px;color:var(--muted,#64748b)">业务域</div><div style="font-size:20px;font-weight:700">' + (domains.length || stats.domains || 0) + '</div></div>' +
+              '<div class="wb-panel" style="padding:10px;text-align:center"><div style="font-size:11.5px;color:var(--muted,#64748b)">核心流程</div><div style="font-size:20px;font-weight:700">' + (flows.length || stats.flows || 0) + '</div></div>' +
+              '<div class="wb-panel" style="padding:10px;text-align:center"><div style="font-size:11.5px;color:var(--muted,#64748b)">数据表</div><div style="font-size:20px;font-weight:700">' + (tables.length || stats.tables || 0) + '</div></div>' +
+            '</div>' +
+            (domains.length
+              ? '<div style="margin-bottom:12px"><div style="font-weight:700;font-size:13px;margin-bottom:6px">📦 业务域一览</div><div style="display:flex;flex-wrap:wrap;gap:6px">' +
+                  domains.slice(0, 20).map(d => '<span class="wb-badge info">' + esc(typeof d === 'string' ? d : (d.name || d.title || d.id || '')) + '</span>').join('') +
+                '</div></div>'
+              : '') +
+            (flows.length
+              ? '<div style="margin-bottom:12px"><div style="font-weight:700;font-size:13px;margin-bottom:6px">🔀 关键业务流程</div><div style="display:flex;flex-direction:column;gap:6px">' +
+                  flows.slice(0, 12).map(fl => '<div class="wb-panel" style="padding:8px 10px;font-size:12.5px"><strong>' + esc(typeof fl === 'string' ? fl : (fl.name || fl.title || fl.id || '')) + '</strong>' + (fl && fl.summary ? '<div style="color:var(--muted,#64748b);margin-top:2px">' + esc(fl.summary) + '</div>' : '') + '</div>').join('') +
+                '</div></div>'
+              : '') +
+            (tables.length
+              ? '<div><div style="font-weight:700;font-size:13px;margin-bottom:6px">🗄️ 数据表结构</div><div style="display:flex;flex-wrap:wrap;gap:6px">' +
+                  tables.slice(0, 24).map(tb => '<span class="wb-badge unknown">' + esc(typeof tb === 'string' ? tb : (tb.name || tb.table || tb.id || '')) + '</span>').join('') +
+                '</div></div>'
+              : (!domains.length && !flows.length ? '<div class="wb-empty" style="padding:18px">当前仓库尚未构建 TMH 图谱，可点右上角「独立页面打开 ↗」触发首次扫描。</div>' : ''));
+
+          const doSearch = async () => {
+            const q = String((body.querySelector('#wbCrDrawerKbQuery') || {}).value || '').trim();
+            const resEl = body.querySelector('#wbCrDrawerKbSearchRes');
+            if (!q || !resEl) return;
+            resEl.innerHTML = '<div style="font-size:12px;color:var(--muted,#64748b)">检索中…</div>';
+            try {
+              const r = await reqJSON('/api/webuddy/kb/search', {
+                method: 'POST',
+                body: JSON.stringify({ repoPath, query: q, limit: 6 }),
+              });
+              const hits = r.hits || r.results || r.items || [];
+              resEl.innerHTML = hits.length
+                ? hits.map(h =>
+                    '<div class="wb-panel" style="padding:8px 10px;margin-bottom:6px;border-color:rgba(37,99,235,0.28)">' +
+                      '<div style="font-weight:700;font-size:12.5px">' + esc(h.title || h.name || h.path || '匹配项') + '</div>' +
+                      '<div style="font-size:12px;color:var(--muted,#475569);margin-top:3px;white-space:pre-wrap">' + esc(String(h.snippet || h.summary || h.content || '').slice(0, 260)) + '</div>' +
+                    '</div>'
+                  ).join('')
+                : '<div style="font-size:12px;color:var(--muted,#64748b)">未找到匹配“' + esc(q) + '”的图谱条目</div>';
+            } catch (e) {
+              resEl.innerHTML = '<div style="font-size:12px;color:#b91c1c">检索失败：' + esc(e.message) + '</div>';
+            }
+          };
+          body.querySelector('#wbCrDrawerKbSearchBtn')?.addEventListener('click', doSearch);
+          body.querySelector('#wbCrDrawerKbQuery')?.addEventListener('keydown', ev => { if (ev.key === 'Enter') doSearch(); });
+        } catch (err) {
+          body.innerHTML = '<div class="wb-empty" style="padding:18px;color:#92400e">加载 TMH 业务图谱失败：' + esc(err.message) + '</div>';
+        }
+      };
+
+      const renderAutoTestTab = async () => {
+        body.innerHTML = '<div style="padding:18px;color:var(--muted,#64748b)">正在加载项目回归用例…</div>';
+        try {
+          const data = await reqJSON('/api/webuddy/autotest/cases?projectId=' + encodeURIComponent(pid));
+          const cases = Array.isArray(data) ? data : (data.cases || []);
+          body.innerHTML =
+            '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:12px;flex-wrap:wrap">' +
+              '<div style="font-size:12.5px;color:var(--muted,#475569)">在当前抽屉内直接跑 0-Token 真机回归，结果将自动绑定至审查 <code>' + esc((curRev.id || '').slice(0, 12)) + '</code> 并刷新证据卡。</div>' +
+              (cases.length ? '<button type="button" class="button primary small" id="wbCrDrawerRunSuiteBtn">🚀 一键全量回归</button>' : '') +
+            '</div>' +
+            '<div id="wbCrDrawerAtRunResult" style="margin-bottom:12px"></div>' +
+            (cases.length === 0
+              ? '<div class="wb-empty" style="padding:18px">当前项目尚未固化回归用例，可点右上角「独立页面打开 ↗」录制首条用例。</div>'
+              : '<div style="display:flex;flex-direction:column;gap:8px">' +
+                  cases.map(tc =>
+                    '<div class="wb-panel" style="padding:10px 12px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">' +
+                      '<div style="min-width:0;flex:1">' +
+                        '<div style="font-weight:700;font-size:13px">' + esc(tc.title) + '</div>' +
+                        '<div style="font-size:11.5px;color:var(--muted,#64748b);margin-top:2px">' + esc(tc.baseUrl || '') + ' · ' + ((tc.steps || []).length) + ' 步</div>' +
+                      '</div>' +
+                      '<button type="button" class="button primary small wb-cr-drawer-run-case" data-case-id="' + esc(tc.id) + '">▶ 就地回归</button>' +
+                    '</div>'
+                  ).join('') +
+                '</div>');
+
+          const showRunResult = (run) => {
+            const box = body.querySelector('#wbCrDrawerAtRunResult');
+            if (!box || !run) return;
+            const ok = run.status === 'passed' || run.status === 'healed';
+            const shots = (run.stepResults || []).map(s => s && s.screenshotUrl).filter(Boolean).slice(0, 4);
+            box.innerHTML =
+              '<div class="wb-panel" style="padding:10px 12px;border-color:' + (ok ? 'rgba(16,185,129,0.45)' : 'rgba(239,68,68,0.45)') + ';background:' + (ok ? 'rgba(16,185,129,0.06)' : 'rgba(239,68,68,0.06)') + '">' +
+                '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">' +
+                  '<strong>' + (ok ? '✅ 回归通过' : '❌ 回归失败') + ' · ' + esc(run.caseTitle || '') + '</strong>' +
+                  '<span class="wb-badge ' + (ok ? 'pass' : 'fail') + '">' + esc(run.status) + '</span>' +
+                  '<span class="wb-badge info">' + (run.engine === 'headless-chrome-cdp' ? '真机 Chrome' : esc(run.engine || '')) + ' · ' + (run.durationMs || 0) + 'ms · 0 Token</span>' +
+                  (run.reviewId ? '<span class="wb-badge pass">已关联本审查</span>' : '') +
+                '</div>' +
+                (shots.length
+                  ? '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">' +
+                      shots.map((u, i) => '<a href="' + esc(u) + '" target="_blank" rel="noopener" style="border:1px solid var(--line,#e2e8f0);border-radius:6px;overflow:hidden;width:130px"><img src="' + esc(u) + '" alt="步骤 ' + (i + 1) + '" style="width:100%;height:74px;object-fit:cover;display:block"></a>').join('') +
+                    '</div>'
+                  : '') +
+              '</div>';
+          };
+
+          body.querySelectorAll('.wb-cr-drawer-run-case').forEach(btn => {
+            btn.addEventListener('click', async () => {
+              const cid = btn.dataset.caseId;
+              btn.disabled = true;
+              btn.textContent = '执行中…';
+              try {
+                const res = await reqJSON('/api/webuddy/autotest/cases/' + encodeURIComponent(cid) + '/run', {
+                  method: 'POST',
+                  body: JSON.stringify({ mode: 'replay_zero_token', reviewId: curRev.id || '' }),
+                });
+                showRunResult(res.run || res);
+                notify('✅ 0-Token 真机回归完成并已关联至本审查证据卡');
+                loadCodeReviewView();
+              } catch (e) {
+                notify('回归失败：' + e.message);
+              } finally {
+                btn.disabled = false;
+                btn.textContent = '▶ 就地回归';
+              }
+            });
+          });
+          body.querySelector('#wbCrDrawerRunSuiteBtn')?.addEventListener('click', async ev => {
+            const btn = ev.currentTarget;
+            btn.disabled = true;
+            btn.textContent = '全量回归中…';
+            try {
+              const res = await reqJSON('/api/webuddy/autotest/suites/run', {
+                method: 'POST',
+                body: JSON.stringify({ projectId: pid, reviewId: curRev.id || '' }),
+              });
+              const runs = res.runs || [];
+              if (runs[0]) showRunResult(runs[0]);
+              notify('全量回归完成：通过 ' + (res.passed || 0) + ' / 自愈 ' + (res.healed || 0) + ' / 失败 ' + (res.failed || 0));
+              loadCodeReviewView();
+            } catch (e) {
+              notify('全量回归失败：' + e.message);
+            } finally {
+              btn.disabled = false;
+              btn.textContent = '🚀 一键全量回归';
+            }
+          });
+        } catch (err) {
+          body.innerHTML = '<div class="wb-empty" style="padding:18px;color:#92400e">加载回归用例失败：' + esc(err.message) + '</div>';
+        }
+      };
+
+      const renderPreviewTab = () => {
+        if (!pid) {
+          body.innerHTML = '<div class="wb-empty" style="padding:18px">当前审查未关联项目，暂无可预览应用。</div>';
+          return;
+        }
+        const url = '/app-preview/' + encodeURIComponent(pid) + '/';
+        body.innerHTML =
+          '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px">' +
+            '<code style="font-size:12px;color:var(--muted,#64748b)">' + esc(url) + '</code>' +
+            '<button type="button" class="button ghost small" id="wbCrDrawerReloadPreview">↻ 刷新预览</button>' +
+          '</div>' +
+          '<iframe id="wbCrDrawerPreviewFrame" src="' + esc(url) + '" style="width:100%;height:calc(100vh - 130px);border:1px solid var(--line,#e2e8f0);border-radius:8px;background:#fff"></iframe>';
+        body.querySelector('#wbCrDrawerReloadPreview')?.addEventListener('click', () => {
+          const fr = body.querySelector('#wbCrDrawerPreviewFrame');
+          if (fr) fr.src = url + (url.includes('?') ? '&' : '?') + '_t=' + Date.now();
+        });
+      };
+
+      const switchDrawerTab = tab => {
+        activeTab = tab;
+        syncTabs();
+        if (tab === 'kb') renderKBTab();
+        else if (tab === 'autotest') renderAutoTestTab();
+        else renderPreviewTab();
+      };
+      backdrop.querySelectorAll('.wb-cr-drawer-tab').forEach(btn => {
+        btn.addEventListener('click', () => switchDrawerTab(btn.dataset.tab));
+      });
+      switchDrawerTab(activeTab);
+    }
+
+    root.querySelector('#wbCrJumpKB')?.addEventListener('click', () => openCrFloatDrawer('kb'));
+    root.querySelector('#wbCrJumpAutoTest')?.addEventListener('click', () => openCrFloatDrawer('autotest'));
+    root.querySelector('#wbCrJumpPreview')?.addEventListener('click', () => openCrFloatDrawer('preview'));
 
     const evBox = root.querySelector('#wbCrEvidenceCardBox');
     if (evBox && evBox.dataset.reviewId) {
@@ -1793,22 +2049,20 @@
       }
     });
     if (fbForm && crState.detail && crState.detail.snapshot) {
+      const reviewOpenedAt = Date.now();
       let clickedDecision = 'approve';
+      root.querySelector('#wbCrToggleMissedBtn')?.addEventListener('click', () => {
+        const wrap = root.querySelector('#wbCrMissedWrap');
+        if (!wrap) return;
+        const nextShow = wrap.style.display === 'none';
+        wrap.style.display = nextShow ? 'block' : 'none';
+        if (nextShow) wrap.querySelector('textarea')?.focus();
+      });
       fbForm.querySelectorAll('button[type="submit"][data-decision]').forEach(btn => {
         btn.addEventListener('click', () => {
           clickedDecision = btn.dataset.decision || 'approve';
           const decInput = fbForm.querySelector('#wbCrDecisionInput');
           if (decInput) decInput.value = clickedDecision;
-          // Make rejecting frictionless: auto-fill minutes=1 if blank and assemble reject note if blank
-          if (clickedDecision === 'request_changes') {
-            const minInput = fbForm.querySelector('input[name="minutes"]');
-            const noteInput = fbForm.querySelector('#wbCrFeedbackNote');
-            if (minInput && !minInput.value) minInput.value = '1';
-            if (noteInput && !noteInput.value.trim()) {
-              const missedRaw = String((fbForm.querySelector('textarea[name="missed"]') || {}).value || '').trim();
-              if (missedRaw) noteInput.value = '人工复核发现遗漏问题，打回修改：' + missedRaw.split('\n')[0];
-            }
-          }
         });
       });
       fbForm.addEventListener('submit', async e => {
@@ -1817,13 +2071,40 @@
         const submitterDec = (e.submitter && e.submitter.dataset && e.submitter.dataset.decision) || clickedDecision || String(fd.get('decision') || 'approve');
         const findings = [];
         fbForm.querySelectorAll('[data-finding-id]').forEach(card => {
-          findings.push({
-            id: card.dataset.findingId,
-            verdict: card.querySelector('.wb-finding-verdict').value,
-            reason: card.querySelector('.wb-finding-reason').value,
-          });
+          const verdict = card.querySelector('.wb-finding-verdict').value;
+          let reason = String(card.querySelector('.wb-finding-reason').value || '').trim();
+          if (verdict !== 'unassessed' && !reason) {
+            reason = verdict === 'valid' ? '人工核对确认有效' : '结合业务上下文确认为误报';
+          }
+          findings.push({ id: card.dataset.findingId, verdict, reason });
         });
         const missed = String(fd.get('missed') || '').split('\n').map(x => x.trim()).filter(Boolean);
+        let minutesVal = parseInt(fd.get('minutes'), 10);
+        if (Number.isNaN(minutesVal) || minutesVal < 0) {
+          minutesVal = Math.max(1, Math.round((Date.now() - reviewOpenedAt) / 60000));
+        }
+        let noteVal = String(fd.get('note') || '').trim();
+        if (!noteVal) {
+          if (submitterDec === 'request_changes') {
+            if (missed.length > 0) {
+              noteVal = '人工复核发现遗漏问题，打回修改：' + missed[0];
+            } else if (findings.some(f => f.verdict === 'valid')) {
+              noteVal = '人工复核确认阻断项有效，打回修改后重新发起复审。';
+            } else {
+              const wrap = root.querySelector('#wbCrMissedWrap');
+              if (wrap) wrap.style.display = 'block';
+              fbForm.querySelector('#wbCrFeedbackNote')?.focus();
+              notify('请简要填写一句打回原因，或补充一条遗漏问题后再点「↩️ 打回修改」');
+              return;
+            }
+          } else if (submitterDec === 'comment') {
+            fbForm.querySelector('#wbCrFeedbackNote')?.focus();
+            notify('请填写备注内容');
+            return;
+          } else {
+            noteVal = '已通过站内代码审查工作台完成人工核对，确认无阻断风险，签收通过。';
+          }
+        }
         try {
           await reqJSON('/api/codereview/reviews/' + encodeURIComponent(crState.selectedId) + '/feedback', {
             method: 'POST',
@@ -1831,10 +2112,10 @@
               requestId: 'ui-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8),
               binding: crState.detail.snapshot.binding,
               decision: submitterDec,
-              minutes: parseInt(fd.get('minutes'), 10),
+              minutes: minutesVal,
               findings,
               missed,
-              note: fd.get('note'),
+              note: noteVal,
             }),
           });
           notify(submitterDec === 'request_changes'
@@ -1842,6 +2123,10 @@
             : (submitterDec === 'comment' ? '💬 备注已记录（不影响签收状态）' : '✅ 人工复核签收已记录'));
           await loadCodeReviewView();
         } catch (err) {
+          if (String(err.message || '').includes('阻断项') || String(err.message || '').includes('遗漏')) {
+            const det = root.querySelector('#wbCrFindingDetails');
+            if (det) det.open = true;
+          }
           notify(err.message);
         }
       });

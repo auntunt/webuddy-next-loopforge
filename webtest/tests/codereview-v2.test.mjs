@@ -20,6 +20,9 @@ test('codereview.js enforces strict quick-approve, base:L parsing, sessionStorag
   assert.match(src, /data-decision="comment"/, 'must render comment-only button');
   assert.match(src, /\/rework-brief/, 'must wire rework-brief copy action');
   assert.match(src, /\/rereview\?async=1/, 'must wire authoritative POST /rereview');
+  // Floating slide-over drawer (no jarring page jump) & collapsed finding details
+  assert.match(src, /id="wbCrFloatDrawer"/, 'must render floating right-side drawer for KB/AutoTest/Preview');
+  assert.match(src, /id="wbCrFindingDetails"/, 'must fold duplicate finding details by default');
 
   // 3. Base vs Head line ref regex supports file:base:L40
   const extractFileRef = txt => {
