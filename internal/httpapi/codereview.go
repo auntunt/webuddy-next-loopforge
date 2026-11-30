@@ -285,7 +285,60 @@ func (h *codeReviewHandlers) onReviewChangesRequested(ctx context.Context, detai
 			fb.Actor,
 			"webuddy-review",
 		)
+		// Step 2: Automatically distill rejection reasons & human-reported missed bugs into deduplicated team experience
+		tid := defaultTenantStore.projectTenant(detail.Review.ProjectID)
+		projName := ""
+		if h.repo != nil {
+			if p, ok := h.repo.Project(detail.Review.ProjectID); ok {
+				projName = p.Name
+			}
+		}
+		lessons := make([]string, 0, len(fb.Missed)+1)
+		for _, m := range fb.Missed {
+			if mt := strings.TrimSpace(m); mt != "" {
+				lessons = append(lessons, mt)
+			}
+		}
+		if len(lessons) == 0 && strings.TrimSpace(fb.Note) != "" {
+			lessons = append(lessons, strings.TrimSpace(fb.Note))
+		}
+		for _, lesson := range lessons {
+			title := lesson
+			if len([]rune(title)) > 48 {
+				title = string([]rune(title)[:48]) + "…"
+			}
+			_, _ = defaultSharedKBStore.upsert(SharedKnowledgeItem{
+				TenantID:          tid,
+				Title:             "审查教训：" + title,
+				Summary:           lesson,
+				Content:           fmt.Sprintf("来源审查：%s（%s）\n打回人：%s\n教训详情：%s", detail.Review.Title, detail.Review.ID, fb.Actor, lesson),
+				SourceType:        "experience",
+				SourceProjectID:   detail.Review.ProjectID,
+				SourceProjectName: projName,
+				Commit:            detail.Review.HeadCommit,
+				Tags:              []string{"审查经验", "打回教训", projName},
+				Author:            fb.Actor,
+			})
+		}
 	}
+}
+
+func (h *codeReviewHandlers) teamExperienceContext(projectID string) string {
+	pid := strings.TrimSpace(projectID)
+	tid := DefaultTenantID
+	if pid != "" {
+		tid = defaultTenantStore.projectTenant(pid)
+	}
+	return defaultSharedKBStore.teamExperiencePrompt(tid, pid, 6)
+}
+
+func (h *codeReviewHandlers) projectRequirementDocContext(projectID string) string {
+	pid := strings.TrimSpace(projectID)
+	if pid == "" {
+		return ""
+	}
+	tid := defaultTenantStore.projectTenant(pid)
+	return defaultSharedKBStore.requirementDocPrompt(tid, pid)
 }
 
 func (h *codeReviewHandlers) issueRequirementContext(issueID string) string {
@@ -336,13 +389,18 @@ func (h *codeReviewHandlers) rereview(c *gin.Context) {
 	if actor == "" {
 		actor = "anonymous"
 	}
+	reqCtx := h.issueRequirementContext(parentDetail.Review.IssueID)
+	if reqCtx == "" {
+		reqCtx = h.projectRequirementDocContext(pid)
+	}
 	input := codereview.RunAutomatedReviewInput{
-		ProjectID:          pid,
-		IssueID:            parentDetail.Review.IssueID,
-		RunID:              parentDetail.Review.RunID,
-		ParentReviewID:     parentDetail.Review.ID,
-		RequirementContext: h.issueRequirementContext(parentDetail.Review.IssueID),
-		Title:              parentDetail.Review.Title,
+		ProjectID:             pid,
+		IssueID:               parentDetail.Review.IssueID,
+		RunID:                 parentDetail.Review.RunID,
+		ParentReviewID:        parentDetail.Review.ID,
+		RequirementContext:    reqCtx,
+		TeamExperienceContext: h.teamExperienceContext(pid),
+		Title:                 parentDetail.Review.Title,
 		RepoPath:       parentDetail.Review.RepoPath,
 		BaseRef:        parentDetail.Review.BaseCommit,
 		HeadRef:        strings.TrimSpace(req.HeadRef),
@@ -406,6 +464,150 @@ func (h *codeReviewHandlers) rereview(c *gin.Context) {
 	render(c, rec, runErr)
 }
 
+// GET /api/codereview/tmh-impact?projectId=...
+// Quantifies the real value of TMH code-graph context injection by comparing
+// historical reviews WITH TMH vs WITHOUT TMH across valid rate, false-positive rate,
+// human missed bugs per review, average human review minutes, and first-round pass rate.
+func (h *codeReviewHandlers) tmhImpactReport(c *gin.Context) {
+	pid := strings.TrimSpace(c.Query("projectId"))
+	var reviews []domain.CodeReviewRecord
+	if authRequired() {
+		if pid != "" {
+			if !h.requireProjectReader(c, pid) {
+				return
+			}
+			reviews = h.svc.ListReviews(pid, 500)
+		} else {
+			vis := h.visibleProjectIDSetForRequest(c.Request)
+			for _, rec := range h.svc.ListReviews("", 500) {
+				if vis[rec.ProjectID] {
+					reviews = append(reviews, rec)
+				}
+			}
+		}
+	} else {
+		reviews = h.svc.ListReviews(pid, 500)
+	}
+
+	type cohortStats struct {
+		ReviewCount          int      `json:"reviewCount"`
+		FeedbackReviews      int      `json:"feedbackReviews"`
+		TotalBlocking        int      `json:"totalBlocking"`
+		AvgBlockingPerReview float64  `json:"avgBlockingPerReview"`
+		ValidFindings        int      `json:"validFindings"`
+		FalsePositives       int      `json:"falsePositives"`
+		ValidRate            *float64 `json:"validRate"`
+		FalsePositiveRate    *float64 `json:"falsePositiveRate"`
+		TotalHumanMissed     int      `json:"totalHumanMissed"`
+		HumanMissedPerReview float64  `json:"humanMissedPerReview"`
+		TotalHumanMinutes    int      `json:"totalHumanMinutes"`
+		AvgHumanMinutes      *float64 `json:"avgHumanMinutes"`
+		FirstPassRate        *float64 `json:"firstPassRate"`
+	}
+
+	computeCohort := func(list []domain.CodeReviewRecord) cohortStats {
+		var st cohortStats
+		st.ReviewCount = len(list)
+		if len(list) == 0 {
+			return st
+		}
+		round1Total, round1Pass := 0, 0
+		for _, rec := range list {
+			st.TotalBlocking += len(rec.Blocking)
+			if rec.Round <= 1 {
+				round1Total++
+				if rec.Verdict == "pass" {
+					round1Pass++
+				}
+			}
+			det, err := h.svc.GetReview(rec.ID)
+			if err != nil {
+				continue
+			}
+			// Deduplicate latest feedback per actor for this review
+			seenActor := map[string]bool{}
+			hasFb := false
+			for _, fb := range det.Feedback {
+				if !fb.Current {
+					continue
+				}
+				ak := strings.ToLower(strings.TrimSpace(fb.Actor))
+				if ak != "" && seenActor[ak] {
+					continue
+				}
+				if ak != "" {
+					seenActor[ak] = true
+				}
+				hasFb = true
+				st.TotalHumanMinutes += fb.Minutes
+				st.TotalHumanMissed += len(fb.Missed)
+				for _, j := range fb.Findings {
+					switch strings.ToLower(j.Verdict) {
+					case "valid":
+						st.ValidFindings++
+					case "false_positive":
+						st.FalsePositives++
+					}
+				}
+			}
+			if hasFb {
+				st.FeedbackReviews++
+			}
+		}
+		round1 := func(v float64) float64 { return float64(int(v*10+0.5)) / 10 }
+		st.AvgBlockingPerReview = round1(float64(st.TotalBlocking) / float64(st.ReviewCount))
+		if assessed := st.ValidFindings + st.FalsePositives; assessed > 0 {
+			vr := round1(float64(st.ValidFindings) / float64(assessed) * 100)
+			fpr := round1(float64(st.FalsePositives) / float64(assessed) * 100)
+			st.ValidRate = &vr
+			st.FalsePositiveRate = &fpr
+		}
+		if st.FeedbackReviews > 0 {
+			st.HumanMissedPerReview = round1(float64(st.TotalHumanMissed) / float64(st.FeedbackReviews))
+			am := round1(float64(st.TotalHumanMinutes) / float64(st.FeedbackReviews))
+			st.AvgHumanMinutes = &am
+		}
+		if round1Total > 0 {
+			fp := round1(float64(round1Pass) / float64(round1Total) * 100)
+			st.FirstPassRate = &fp
+		}
+		return st
+	}
+
+	var withList, withoutList []domain.CodeReviewRecord
+	for _, rec := range reviews {
+		if rec.TMHContextUsed {
+			withList = append(withList, rec)
+		} else {
+			withoutList = append(withoutList, rec)
+		}
+	}
+	withTMH := computeCohort(withList)
+	withoutTMH := computeCohort(withoutList)
+
+	delta := map[string]any{}
+	if withTMH.ValidRate != nil && withoutTMH.ValidRate != nil {
+		delta["validRateDiffPct"] = float64(int((*withTMH.ValidRate-*withoutTMH.ValidRate)*10+0.5)) / 10
+	}
+	if withTMH.AvgHumanMinutes != nil && withoutTMH.AvgHumanMinutes != nil && *withoutTMH.AvgHumanMinutes > 0 {
+		saved := (*withoutTMH.AvgHumanMinutes - *withTMH.AvgHumanMinutes) / *withoutTMH.AvgHumanMinutes * 100
+		delta["minutesSavedPct"] = float64(int(saved*10+0.5)) / 10
+	}
+	if withTMH.FeedbackReviews > 0 && withoutTMH.FeedbackReviews > 0 {
+		delta["missedPerReviewDiff"] = float64(int((withTMH.HumanMissedPerReview-withoutTMH.HumanMissedPerReview)*10+0.5)) / 10
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"ok":               true,
+		"projectId":        pid,
+		"totalReviews":     len(reviews),
+		"sampleSufficient": withTMH.ReviewCount > 0 && withoutTMH.ReviewCount > 0,
+		"withTMH":          withTMH,
+		"withoutTMH":       withoutTMH,
+		"delta":            delta,
+	})
+}
+
 // GET /api/codereview/summary?projectId=...
 func (h *codeReviewHandlers) summary(c *gin.Context) {
 	pid := strings.TrimSpace(c.Query("projectId"))
@@ -455,8 +657,15 @@ func (h *codeReviewHandlers) runAutomated(c *gin.Context) {
 		return
 	}
 	input.ProjectID = pid
-	if strings.TrimSpace(input.RequirementContext) == "" && strings.TrimSpace(input.IssueID) != "" {
-		input.RequirementContext = h.issueRequirementContext(input.IssueID)
+	if strings.TrimSpace(input.RequirementContext) == "" {
+		if strings.TrimSpace(input.IssueID) != "" {
+			input.RequirementContext = h.issueRequirementContext(input.IssueID)
+		} else {
+			input.RequirementContext = h.projectRequirementDocContext(pid)
+		}
+	}
+	if strings.TrimSpace(input.TeamExperienceContext) == "" {
+		input.TeamExperienceContext = h.teamExperienceContext(pid)
 	}
 	actor, _ := h.actor(c.Request)
 	if actor == "" {

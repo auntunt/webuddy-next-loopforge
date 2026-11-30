@@ -843,17 +843,25 @@ func (h *webuddyMCPv2Handlers) dispatchTool(
 				}
 			}
 		}
+		if reqCtx == "" && h.codeReview != nil {
+			reqCtx = h.codeReview.projectRequirementDocContext(tgt.ProjectID)
+		}
+		expCtx := ""
+		if h.codeReview != nil {
+			expCtx = h.codeReview.teamExperienceContext(tgt.ProjectID)
+		}
 		rec, err := h.codeReview.svc.RunAutomatedReview(ctx, codereview.RunAutomatedReviewInput{
-			ProjectID:          tgt.ProjectID,
-			IssueID:            issueID,
-			RunID:              strArg("runId"),
-			ParentReviewID:     parentReviewID,
-			RequirementContext: reqCtx,
-			RepoPath:           tgt.RepoPath,
-			BaseRef:            baseRef,
-			HeadRef:            headRef,
-			Title:              strArg("title"),
-			Writer:             actor,
+			ProjectID:             tgt.ProjectID,
+			IssueID:               issueID,
+			RunID:                 strArg("runId"),
+			ParentReviewID:        parentReviewID,
+			RequirementContext:    reqCtx,
+			TeamExperienceContext: expCtx,
+			RepoPath:              tgt.RepoPath,
+			BaseRef:               baseRef,
+			HeadRef:               headRef,
+			Title:                 strArg("title"),
+			Writer:                actor,
 		}, actor, h.codeReview.diagnoser)
 		if err != nil {
 			return nil, tgt.ProjectID, headRef, err

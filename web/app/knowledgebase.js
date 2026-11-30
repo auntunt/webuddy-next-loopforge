@@ -625,7 +625,41 @@
       code_review: '🔎 代码审查沉淀',
       experience: '💡 团队经验',
       sop_lesson: '🧭 SOP 经验',
+      requirement_doc: '📄 需求文档',
     };
+    const reqConflicts = kbState.reqConflicts || [];
+    const reqFormHTML = kbState.showReqForm
+      ? '<form id="wbReqDocForm" style="display:grid;gap:8px;padding:14px;border-radius:12px;border:1px solid rgba(37,99,235,0.35);background:rgba(37,99,235,0.03);margin-bottom:14px">' +
+          '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">' +
+            '<strong style="font-size:13px">📄 上传或粘贴项目需求文档（只需关联一次，自动对比代码图谱检测冲突）</strong>' +
+            '<label class="button ghost small" style="cursor:pointer;margin:0">📂 选择 .md/.txt 文件<input type="file" id="wbReqDocFileInput" accept=".md,.txt,.markdown" style="display:none"></label>' +
+          '</div>' +
+          '<input name="title" id="wbReqDocTitle" type="text" placeholder="需求文档标题（如：报销系统 V2 业务需求规格）" required style="padding:8px 10px;border-radius:8px;border:1px solid #cbd5e1;font-size:13px">' +
+          '<input name="docUrl" type="text" placeholder="可选：在线文档链接（如飞书 / Notion / 语雀链接）" style="padding:7px 10px;border-radius:8px;border:1px solid #cbd5e1;font-size:12.5px">' +
+          '<textarea name="content" id="wbReqDocContent" rows="4" placeholder="粘贴核心需求与约束条款（例如：数据库唯一索引、管理员权限要求、接口路径 /api/...、负数金额校验等）..." style="padding:8px 10px;border-radius:8px;border:1px solid #cbd5e1;font-size:12.5px"></textarea>' +
+          '<div style="display:flex;justify-content:flex-end;gap:8px">' +
+            '<button type="submit" class="button primary">保存需求文档并检测冲突</button>' +
+          '</div>' +
+        '</form>'
+      : '';
+    const conflictsHTML = reqConflicts.length > 0
+      ? '<div style="margin-bottom:14px;padding:12px 14px;border-radius:12px;border:1px solid rgba(239,68,68,0.45);background:rgba(239,68,68,0.05)">' +
+          '<div style="font-weight:700;font-size:13.5px;color:#991b1b;margin-bottom:8px">⚠️ 检测到 ' + reqConflicts.length + ' 处「需求文档 vs 代码现状」冲突</div>' +
+          '<div style="display:grid;gap:8px">' +
+            reqConflicts.map(cf =>
+              '<div style="padding:10px 12px;border-radius:8px;background:#fff;border:1px solid rgba(239,68,68,0.22);font-size:12.5px">' +
+                '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:4px">' +
+                  '<span class="wb-badge ' + (cf.severity === 'high' ? 'fail' : 'unknown') + '">' + (cf.severity === 'high' ? '高危冲突' : '待核实差异') + '</span>' +
+                  '<strong>' + esc(cf.requirementTitle) + '</strong>' +
+                '</div>' +
+                '<div style="color:#0f172a"><strong>需求要求：</strong>' + esc(cf.requirementClause) + '</div>' +
+                '<div style="color:#b91c1c;margin-top:2px"><strong>代码现状：</strong>' + esc(cf.codeFact) + '</div>' +
+                '<div style="color:#475569;margin-top:2px"><strong>建议：</strong>' + esc(cf.suggestion) + '</div>' +
+              '</div>'
+            ).join('') +
+          '</div>' +
+        '</div>'
+      : '';
     const formHTML = kbState.showSharedForm
       ? '<form id="wbSharedPublishForm" style="display:grid;gap:8px;padding:14px;border-radius:12px;border:1px solid #cbd5e1;background:#f8fafc;margin-bottom:14px">' +
           '<input name="title" type="text" placeholder="经验标题（如：SQLite WAL 模式下备份注意事项）" required style="padding:8px 10px;border-radius:8px;border:1px solid #cbd5e1;font-size:13px">' +
@@ -642,12 +676,43 @@
       : items.length === 0
       ? '<div class="wb-empty">当前租户暂无共享知识。点击上方「📤 同步当前项目知识到团队」或「+ 沉淀团队经验」即可跨项目共享并供 AI 自动检索。</div>'
       : '<div style="display:grid;gap:10px">' +
-          items.map(it =>
-            '<div style="padding:14px 16px;border-radius:12px;border:1px solid var(--line,#e2e8f0);background:#fff">' +
+          items.map(it => {
+            const hist = Array.isArray(it.history) ? it.history : [];
+            const conflictBadge = it.conflict
+              ? '<span class="wb-badge fail">⚠️ 冲突</span>'
+              : '';
+            const historyBadge = hist.length > 0
+              ? '<span class="wb-badge info">🕘 历史 v' + (it.version || (hist.length + 1)) + '（含 ' + hist.length + ' 版旧值）</span>'
+              : '';
+            const hitBadge = (it.hitCount || 0) > 1
+              ? '<span class="wb-badge unknown">×' + it.hitCount + ' 次去重命中</span>'
+              : '';
+            const conflictBar = it.conflict
+              ? '<div style="margin:6px 0;padding:6px 10px;border-radius:8px;background:rgba(239,68,68,0.06);border:1px solid rgba(239,68,68,0.28);font-size:12px;color:#991b1b;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">' +
+                  '<span>⚠️ ' + esc(it.conflictNote || '新旧版本或需求与代码存在冲突，请核对') + '</span>' +
+                  '<button type="button" class="button ghost small" data-resolve-conflict="' + esc(it.id) + '" style="padding:2px 8px;font-size:11px">标记已核对</button>' +
+                '</div>'
+              : '';
+            const historyBox = hist.length > 0
+              ? '<details style="margin-top:6px"><summary style="cursor:pointer;font-size:12px;color:#0369a1">🕘 查看历史旧值（' + hist.length + ' 个历史版本）</summary>' +
+                  '<div style="display:grid;gap:6px;margin-top:6px">' +
+                    hist.map(h =>
+                      '<div style="padding:8px 10px;border-radius:8px;background:#f8fafc;border:1px solid #e2e8f0;font-size:12px">' +
+                        '<div style="color:#64748b;margin-bottom:3px"><strong>v' + h.version + '</strong> · ' + esc(h.author || '') + ' · ' + esc(h.updatedAt || '') + '</div>' +
+                        '<pre class="wb-code" style="margin:0;white-space:pre-wrap;max-height:140px">' + esc(h.content || h.summary || '') + '</pre>' +
+                      '</div>'
+                    ).join('') +
+                  '</div>' +
+                '</details>'
+              : '';
+            return '<div style="padding:14px 16px;border-radius:12px;border:1px solid ' + (it.conflict ? 'rgba(239,68,68,0.45)' : 'var(--line,#e2e8f0)') + ';background:#fff">' +
               '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px">' +
                 '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">' +
                   '<strong style="font-size:14px">' + esc(it.title) + '</strong>' +
                   '<span class="wb-badge pass">' + esc(typeLabels[it.sourceType] || it.sourceType) + '</span>' +
+                  conflictBadge +
+                  historyBadge +
+                  hitBadge +
                   (it.sourceProjectName ? '<span class="wb-badge unknown">来源: ' + esc(it.sourceProjectName) + '</span>' : '') +
                   (it.commit ? '<code>@' + esc(it.commit.slice(0, 8)) + '</code>' : '') +
                 '</div>' +
@@ -656,21 +721,27 @@
                   '<button type="button" class="button ghost small" data-shared-del="' + esc(it.id) + '" style="padding:2px 7px;font-size:11px">删除</button>' +
                 '</div>' +
               '</div>' +
+              conflictBar +
               (it.summary ? '<div style="font-size:13px;color:#334155;margin-bottom:6px">' + esc(it.summary) + '</div>' : '') +
               (it.content ? '<details><summary style="cursor:pointer;font-size:12px;color:#4f46e5">查看全文与证据</summary><pre class="wb-code" style="margin-top:6px;white-space:pre-wrap;max-height:240px">' + esc(it.content) + '</pre></details>' : '') +
+              historyBox +
               ((it.tags || []).length ? '<div style="display:flex;gap:5px;flex-wrap:wrap;margin-top:6px">' + it.tags.map(t => '<span style="font-size:11px;padding:1px 7px;border-radius:999px;background:#f1f5f9;color:#475569">#' + esc(t) + '</span>').join('') + '</div>' : '') +
-            '</div>'
-          ).join('') +
+            '</div>';
+          }).join('') +
         '</div>';
     return (
       '<div class="wb-panel">' +
         '<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:12px">' +
-          '<div><h3 style="margin:0">🌐 租户级团队共享知识库</h3><p class="wb-subtitle" style="margin:2px 0 0">跨项目共享已核验的架构知识、代码审查沉淀与避坑经验（严格按当前租户隔离，AI 工作台对话可自动检索）。</p></div>' +
+          '<div><h3 style="margin:0">🌐 租户级团队共享知识库</h3><p class="wb-subtitle" style="margin:2px 0 0">打回教训自动去重沉淀、保留新旧历史与冲突标记，支持需求文档与代码冲突检测。</p></div>' +
           '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
-            '<button type="button" class="button primary" id="wbSharedSyncProjBtn">📤 同步当前项目知识到团队</button>' +
+            '<button type="button" class="button primary" id="wbSharedSyncProjBtn">📤 同步当前项目知识</button>' +
+            '<button type="button" class="button ghost" id="wbReqToggleFormBtn">' + (kbState.showReqForm ? '收起需求文档' : '📄 关联需求文档') + '</button>' +
             '<button type="button" class="button" id="wbSharedToggleFormBtn">' + (kbState.showSharedForm ? '收起表单' : '+ 沉淀团队经验') + '</button>' +
           '</div>' +
         '</div>' +
+        reqFormHTML +
+        conflictsHTML +
+        '<div id="wbTmhImpactBox" style="margin-bottom:14px"></div>' +
         '<div class="wb-toolbar" style="margin-bottom:12px">' +
           '<input type="search" id="wbSharedSearchInput" value="' + esc(kbState.sharedQuery || '') + '" placeholder="搜索团队共享知识 / 标签 / 项目…" style="flex:1;min-width:240px">' +
           '<button type="button" class="button ghost" id="wbSharedSearchBtn">检索</button>' +
@@ -1124,6 +1195,101 @@
       kbState.showSharedForm = !kbState.showSharedForm;
       render();
     });
+    root.querySelector('#wbReqToggleFormBtn')?.addEventListener('click', () => {
+      kbState.showReqForm = !kbState.showReqForm;
+      render();
+    });
+    root.querySelector('#wbReqDocFileInput')?.addEventListener('change', async ev => {
+      const f = ev.target.files && ev.target.files[0];
+      if (!f) return;
+      const text = await f.text();
+      const titleInp = root.querySelector('#wbReqDocTitle');
+      const contentInp = root.querySelector('#wbReqDocContent');
+      if (titleInp && !titleInp.value.trim()) titleInp.value = f.name.replace(/\.(md|txt|markdown)$/i, '');
+      if (contentInp) contentInp.value = text;
+    });
+    const reqDocForm = root.querySelector('#wbReqDocForm');
+    if (reqDocForm) {
+      reqDocForm.addEventListener('submit', async e => {
+        e.preventDefault();
+        const fd = new FormData(reqDocForm);
+        const picked = kbState.repos.find(r => r.localPath === kbState.repoPath);
+        const pid = picked?.projectId || window.state?.projectFilter || '';
+        try {
+          const res = await reqJSON('/api/webuddy/kb/requirements', {
+            method: 'POST',
+            body: JSON.stringify({
+              projectId: pid,
+              title: fd.get('title'),
+              docUrl: fd.get('docUrl'),
+              content: fd.get('content'),
+            }),
+          });
+          kbState.reqConflicts = res.conflicts || [];
+          kbState.showReqForm = false;
+          notify(kbState.reqConflicts.length
+            ? `需求文档已保存，检测到 ${kbState.reqConflicts.length} 处需求与代码冲突`
+            : '需求文档已保存，暂未发现与代码图谱冲突');
+          loadSharedKB();
+        } catch (err) {
+          notify(err.message || '保存需求文档失败');
+        }
+      });
+    }
+    root.querySelectorAll('[data-resolve-conflict]').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        try {
+          await reqJSON('/api/webuddy/kb/shared/' + encodeURIComponent(btn.dataset.resolveConflict) + '/resolve-conflict', { method: 'POST' });
+          notify('已标记该条知识冲突已核对');
+          loadSharedKB();
+        } catch (err) {
+          notify(err.message || '操作失败');
+        }
+      });
+    });
+    // Step 4: Load & render TMH Quantitative Impact Comparison (With TMH vs Without TMH)
+    const tmhBox = root.querySelector('#wbTmhImpactBox');
+    if (tmhBox && kbState.tab === 'shared') {
+      const picked = kbState.repos.find(r => r.localPath === kbState.repoPath);
+      const pid = picked?.projectId || window.state?.projectFilter || '';
+      const q = pid ? ('?projectId=' + encodeURIComponent(pid)) : '';
+      reqJSON('/api/codereview/tmh-impact' + q).then(rep => {
+        if (!tmhBox.isConnected || !rep || !rep.ok) return;
+        const w = rep.withTMH || {};
+        const wo = rep.withoutTMH || {};
+        const fmtPct = v => (v === null || v === undefined) ? '待积累' : (v + '%');
+        const fmtMin = v => (v === null || v === undefined) ? '待积累' : (v + ' 分钟');
+        const delta = rep.delta || {};
+        const deltaPills = [
+          delta.validRateDiffPct !== undefined ? '<span class="wb-badge pass">有效率 ' + (delta.validRateDiffPct >= 0 ? '+' : '') + delta.validRateDiffPct + '%</span>' : '',
+          delta.minutesSavedPct !== undefined ? '<span class="wb-badge info">人工复核耗时 ' + (delta.minutesSavedPct >= 0 ? '节省 ' : '增加 ') + Math.abs(delta.minutesSavedPct) + '%</span>' : '',
+        ].filter(Boolean).join(' ');
+        tmhBox.innerHTML =
+          '<details style="padding:12px 14px;border-radius:12px;border:1px solid rgba(79,70,229,0.28);background:linear-gradient(180deg,rgba(79,70,229,0.04),transparent)"' + (rep.totalReviews > 0 ? ' open' : '') + '>' +
+            '<summary style="cursor:pointer;font-weight:700;font-size:13.5px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">' +
+              '<span>📊 业务代码图谱（TMH）价值量化对比：有图谱 vs 无图谱（共 ' + (rep.totalReviews || 0) + ' 次审查）</span>' +
+              '<span>' + (deltaPills || '<span class="wb-badge unknown">' + (rep.sampleSufficient ? '已双组对比' : '样本积累中') + '</span>') + '</span>' +
+            '</summary>' +
+            '<table style="width:100%;border-collapse:collapse;font-size:12.5px;margin-top:10px">' +
+              '<thead><tr style="border-bottom:1px solid #e2e8f0;text-align:left;color:#64748b"><th style="padding:6px">对比维度</th><th style="padding:6px">有图谱（TMH）</th><th style="padding:6px">无图谱</th></tr></thead>' +
+              '<tbody>' +
+                '<tr style="border-bottom:1px solid #f1f5f9"><td style="padding:6px">审查样本数</td><td style="padding:6px"><b>' + (w.reviewCount || 0) + '</b> 次</td><td style="padding:6px">' + (wo.reviewCount || 0) + ' 次</td></tr>' +
+                '<tr style="border-bottom:1px solid #f1f5f9"><td style="padding:6px">AI 发现有效率（越高越好）</td><td style="padding:6px"><b>' + fmtPct(w.validRate) + '</b></td><td style="padding:6px">' + fmtPct(wo.validRate) + '</td></tr>' +
+                '<tr style="border-bottom:1px solid #f1f5f9"><td style="padding:6px">AI 误报率（越低越好）</td><td style="padding:6px"><b>' + fmtPct(w.falsePositiveRate) + '</b></td><td style="padding:6px">' + fmtPct(wo.falsePositiveRate) + '</td></tr>' +
+                '<tr style="border-bottom:1px solid #f1f5f9"><td style="padding:6px">场均人工补漏数（越低越好）</td><td style="padding:6px"><b>' + (w.feedbackReviews ? w.humanMissedPerReview : '待积累') + '</b></td><td style="padding:6px">' + (wo.feedbackReviews ? wo.humanMissedPerReview : '待积累') + '</td></tr>' +
+                '<tr style="border-bottom:1px solid #f1f5f9"><td style="padding:6px">场均人工复核耗时（越低越好）</td><td style="padding:6px"><b>' + fmtMin(w.avgHumanMinutes) + '</b></td><td style="padding:6px">' + fmtMin(wo.avgHumanMinutes) + '</td></tr>' +
+                '<tr><td style="padding:6px">首轮通过率</td><td style="padding:6px"><b>' + fmtPct(w.firstPassRate) + '</b></td><td style="padding:6px">' + fmtPct(wo.firstPassRate) + '</td></tr>' +
+              '</tbody>' +
+            '</table>' +
+          '</details>';
+      }).catch(() => {});
+      reqJSON('/api/webuddy/kb/requirements/conflicts' + q).then(res => {
+        if (res && res.ok && Array.isArray(res.conflicts) && res.conflicts.length !== (kbState.reqConflicts || []).length) {
+          kbState.reqConflicts = res.conflicts;
+          render();
+        }
+      }).catch(() => {});
+    }
     root.querySelectorAll('[data-shared-del]').forEach(btn => {
       btn.addEventListener('click', async () => {
         try {

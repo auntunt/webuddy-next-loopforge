@@ -666,6 +666,7 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 	g.POST("/api/codereview/reviews/:id/merge-pr", api.codeReview.mergePR)
 	g.GET("/api/codereview/reviews/:id/patch", api.codeReview.exportPatch)
 	g.GET("/api/codereview/summary", api.codeReview.summary)
+	g.GET("/api/codereview/tmh-impact", api.codeReview.tmhImpactReport)
 
 	// --- webuddy knowledge base & code graph ---
 	g.GET("/api/webuddy/kb/repos", api.webuddyKB.repos)
@@ -708,7 +709,10 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 	g.GET("/api/webuddy/kb/shared", api.webuddyEnv.listSharedKB)
 	g.POST("/api/webuddy/kb/shared", api.webuddyEnv.publishSharedKB)
 	g.POST("/api/webuddy/kb/shared/sync-project", api.webuddyEnv.syncProjectKBToShared)
+	g.POST("/api/webuddy/kb/shared/:id/resolve-conflict", api.webuddyEnv.resolveSharedKBConflict)
 	g.DELETE("/api/webuddy/kb/shared/:id", api.webuddyEnv.deleteSharedKB)
+	g.POST("/api/webuddy/kb/requirements", api.webuddyEnv.upsertRequirementDoc)
+	g.GET("/api/webuddy/kb/requirements/conflicts", api.webuddyEnv.listRequirementConflicts)
 	g.POST("/api/webuddy/projects/:id/upload-archive", api.webuddyEnv.uploadProjectArchive)
 	g.GET("/api/webuddy/tasks/active", api.webuddyEnv.activeTasks)
 	g.GET("/api/webuddy/preview/status", api.webuddyEnv.previewStatus)

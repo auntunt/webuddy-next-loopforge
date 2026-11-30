@@ -14,24 +14,41 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+// SharedKnowledgeRevision archives a previous value of a SharedKnowledgeItem
+// so teams can inspect old vs new versions without losing history.
+type SharedKnowledgeRevision struct {
+	Version   int    `json:"version"`
+	Summary   string `json:"summary,omitempty"`
+	Content   string `json:"content"`
+	Commit    string `json:"commit,omitempty"`
+	Author    string `json:"author,omitempty"`
+	UpdatedAt string `json:"updatedAt"`
+}
+
 // SharedKnowledgeItem is a cross-project knowledge entry shared across all projects
-// inside one tenant (sourced from verified project KB pages, code reviews, or team experience).
+// inside one tenant (sourced from verified project KB pages, code reviews, team experience, or requirement docs).
 type SharedKnowledgeItem struct {
-	ID                string   `json:"id"`
-	TenantID          string   `json:"tenantId"`
-	Title             string   `json:"title"`
-	Summary           string   `json:"summary"`
-	Content           string   `json:"content"`
-	SourceType        string   `json:"sourceType"` // kb_page | code_review | experience | sop_lesson
-	SourceProjectID   string   `json:"sourceProjectId,omitempty"`
-	SourceProjectName string   `json:"sourceProjectName,omitempty"`
-	SourceRelPath     string   `json:"sourceRelPath,omitempty"`
-	Commit            string   `json:"commit,omitempty"`
-	EvidenceRefs      []string `json:"evidenceRefs,omitempty"`
-	Tags              []string `json:"tags,omitempty"`
-	Author            string   `json:"author,omitempty"`
-	CreatedAt         string   `json:"createdAt"`
-	UpdatedAt         string   `json:"updatedAt"`
+	ID                string                    `json:"id"`
+	TenantID          string                    `json:"tenantId"`
+	Title             string                    `json:"title"`
+	Summary           string                    `json:"summary"`
+	Content           string                    `json:"content"`
+	SourceType        string                    `json:"sourceType"` // kb_page | code_review | experience | sop_lesson | requirement_doc
+	SourceProjectID   string                    `json:"sourceProjectId,omitempty"`
+	SourceProjectName string                    `json:"sourceProjectName,omitempty"`
+	SourceRelPath     string                    `json:"sourceRelPath,omitempty"`
+	Commit            string                    `json:"commit,omitempty"`
+	EvidenceRefs      []string                  `json:"evidenceRefs,omitempty"`
+	Tags              []string                  `json:"tags,omitempty"`
+	Author            string                    `json:"author,omitempty"`
+	Version           int                       `json:"version,omitempty"`
+	History           []SharedKnowledgeRevision `json:"history,omitempty"`
+	Conflict          bool                      `json:"conflict,omitempty"`
+	ConflictNote      string                    `json:"conflictNote,omitempty"`
+	DedupKey          string                    `json:"dedupKey,omitempty"`
+	HitCount          int                       `json:"hitCount,omitempty"`
+	CreatedAt         string                    `json:"createdAt"`
+	UpdatedAt         string                    `json:"updatedAt"`
 }
 
 type sharedKBStore struct {
@@ -103,6 +120,78 @@ func (s *sharedKBStore) list(tenantID, q, sourceType string) []SharedKnowledgeIt
 	return out
 }
 
+func normalizeSharedDedupKey(item SharedKnowledgeItem) string {
+	if strings.TrimSpace(item.DedupKey) != "" {
+		return strings.ToLower(strings.TrimSpace(item.DedupKey))
+	}
+	base := strings.TrimSpace(item.Title)
+	if base == "" {
+		base = strings.TrimSpace(item.Summary)
+	}
+	if base == "" {
+		base = strings.TrimSpace(item.Content)
+	}
+	var b strings.Builder
+	for _, r := range strings.ToLower(base) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r >= 0x4e00 {
+			b.WriteRune(r)
+		}
+	}
+	norm := b.String()
+	runes := []rune(norm)
+	if len(runes) > 48 {
+		norm = string(runes[:48])
+	}
+	if norm == "" {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(item.SourceProjectID)) + ":" + strings.ToLower(strings.TrimSpace(item.SourceType)) + ":" + norm
+}
+
+func detectSharedKBConflict(oldItem, newItem SharedKnowledgeItem) (bool, string) {
+	oldText := strings.TrimSpace(oldItem.Content)
+	newText := strings.TrimSpace(newItem.Content)
+	if oldText == "" || newText == "" || oldText == newText {
+		return false, ""
+	}
+	// Contradictory assertion pairs between old and new values
+	pairs := [][2]string{
+		{"唯一索引", "非唯一"},
+		{"强制唯一", "应用层检查"},
+		{"必须鉴权", "公开访问"},
+		{"禁止", "允许"},
+		{"同步", "异步"},
+		{"必填", "可选"},
+		{"不可为空", "可为空"},
+	}
+	for _, p := range pairs {
+		if (strings.Contains(oldText, p[0]) && strings.Contains(newText, p[1])) ||
+			(strings.Contains(oldText, p[1]) && strings.Contains(newText, p[0])) {
+			return true, fmt.Sprintf("新旧内容存在规则冲突（%s vs %s），已保留历史版本 v%d 供核对", p[0], p[1], max(1, oldItem.Version))
+		}
+	}
+	// Different authors modifying the same knowledge entry with different content
+	oldAuthor := strings.TrimSpace(oldItem.Author)
+	newAuthor := strings.TrimSpace(newItem.Author)
+	if oldAuthor != "" && newAuthor != "" && !strings.EqualFold(oldAuthor, newAuthor) && oldAuthor != "自动同步" && newAuthor != "自动同步" {
+		return true, fmt.Sprintf("由 %s 更新（与 v%d 作者 %s 的内容不同），已保留旧值供核对", newAuthor, max(1, oldItem.Version), oldAuthor)
+	}
+	return false, ""
+}
+
+func mergeUniqueStrings(a, b []string) []string {
+	seen := map[string]bool{}
+	out := make([]string, 0, len(a)+len(b))
+	for _, s := range append(append([]string{}, a...), b...) {
+		t := strings.TrimSpace(s)
+		if t != "" && !seen[t] {
+			seen[t] = true
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
 func (s *sharedKBStore) upsert(item SharedKnowledgeItem) (SharedKnowledgeItem, error) {
 	s.ensureLoaded()
 	now := time.Now().UTC().Format(time.RFC3339)
@@ -112,22 +201,84 @@ func (s *sharedKBStore) upsert(item SharedKnowledgeItem) (SharedKnowledgeItem, e
 	if item.SourceType == "" {
 		item.SourceType = "experience"
 	}
+	dedupKey := normalizeSharedDedupKey(item)
+	item.DedupKey = dedupKey
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	// Idempotent update when syncing the same project KB page
+	matchIdx := -1
+	// 1. Exact project KB page match
 	if item.SourceProjectID != "" && item.SourceRelPath != "" {
 		for i := range s.items {
 			if s.items[i].TenantID == item.TenantID &&
 				s.items[i].SourceProjectID == item.SourceProjectID &&
 				s.items[i].SourceRelPath == item.SourceRelPath {
-				item.ID = s.items[i].ID
-				item.CreatedAt = s.items[i].CreatedAt
-				item.UpdatedAt = now
-				s.items[i] = item
-				return item, s.saveLocked()
+				matchIdx = i
+				break
 			}
 		}
+	}
+	// 2. Experience / requirement_doc / sop_lesson deduplication by normalized key
+	if matchIdx < 0 && dedupKey != "" && (item.SourceType == "experience" || item.SourceType == "sop_lesson" || item.SourceType == "requirement_doc" || item.SourceType == "code_review") {
+		for i := range s.items {
+			if s.items[i].TenantID != item.TenantID {
+				continue
+			}
+			existingKey := s.items[i].DedupKey
+			if existingKey == "" {
+				existingKey = normalizeSharedDedupKey(s.items[i])
+			}
+			if existingKey == dedupKey {
+				matchIdx = i
+				break
+			}
+		}
+	}
+
+	if matchIdx >= 0 {
+		old := s.items[matchIdx]
+		oldVer := max(1, old.Version)
+		item.ID = old.ID
+		item.CreatedAt = old.CreatedAt
+		item.UpdatedAt = now
+		item.Tags = mergeUniqueStrings(old.Tags, item.Tags)
+		item.EvidenceRefs = mergeUniqueStrings(old.EvidenceRefs, item.EvidenceRefs)
+
+		// Identical content: deduplicate cleanly & bump hit count
+		if strings.TrimSpace(old.Content) == strings.TrimSpace(item.Content) && strings.TrimSpace(old.Summary) == strings.TrimSpace(item.Summary) {
+			item.Version = oldVer
+			item.History = old.History
+			item.Conflict = old.Conflict
+			item.ConflictNote = old.ConflictNote
+			item.HitCount = max(1, old.HitCount) + 1
+			s.items[matchIdx] = item
+			return item, s.saveLocked()
+		}
+
+		// Content changed: archive old revision into History (preserve old & new values!) and detect conflicts
+		hist := append([]SharedKnowledgeRevision{{
+			Version:   oldVer,
+			Summary:   old.Summary,
+			Content:   old.Content,
+			Commit:    old.Commit,
+			Author:    old.Author,
+			UpdatedAt: old.UpdatedAt,
+		}}, old.History...)
+		if len(hist) > 10 {
+			hist = hist[:10]
+		}
+		item.Version = oldVer + 1
+		item.History = hist
+		item.HitCount = max(1, old.HitCount) + 1
+		if isConflict, note := detectSharedKBConflict(old, item); isConflict {
+			item.Conflict = true
+			item.ConflictNote = note
+		} else {
+			item.Conflict = old.Conflict
+			item.ConflictNote = old.ConflictNote
+		}
+		s.items[matchIdx] = item
+		return item, s.saveLocked()
 	}
 
 	if item.ID == "" {
@@ -140,9 +291,98 @@ func (s *sharedKBStore) upsert(item SharedKnowledgeItem) (SharedKnowledgeItem, e
 	if item.CreatedAt == "" {
 		item.CreatedAt = now
 	}
+	item.Version = 1
+	item.HitCount = 1
 	item.UpdatedAt = now
 	s.items = append(s.items, item)
 	return item, s.saveLocked()
+}
+
+func (s *sharedKBStore) resolveConflict(tenantID, id string) (SharedKnowledgeItem, bool) {
+	s.ensureLoaded()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.items {
+		if s.items[i].TenantID == tenantID && s.items[i].ID == id {
+			s.items[i].Conflict = false
+			s.items[i].ConflictNote = ""
+			_ = s.saveLocked()
+			return s.items[i], true
+		}
+	}
+	return SharedKnowledgeItem{}, false
+}
+
+func (s *sharedKBStore) markConflict(tenantID, id, note string) {
+	s.ensureLoaded()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.items {
+		if s.items[i].TenantID == tenantID && s.items[i].ID == id {
+			s.items[i].Conflict = true
+			s.items[i].ConflictNote = note
+			_ = s.saveLocked()
+			return
+		}
+	}
+}
+
+// teamExperiencePrompt returns top recent team experience / review lessons for automatic injection into Code Review.
+func (s *sharedKBStore) teamExperiencePrompt(tenantID, projectID string, limit int) string {
+	if limit <= 0 {
+		limit = 6
+	}
+	items := s.list(tenantID, "", "experience")
+	var picked []SharedKnowledgeItem
+	for _, it := range items {
+		if projectID != "" && it.SourceProjectID != "" && it.SourceProjectID != projectID {
+			continue
+		}
+		picked = append(picked, it)
+		if len(picked) >= limit {
+			break
+		}
+	}
+	if len(picked) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for i, it := range picked {
+		txt := strings.TrimSpace(it.Summary)
+		if txt == "" {
+			txt = strings.TrimSpace(it.Content)
+		}
+		if len([]rune(txt)) > 200 {
+			txt = string([]rune(txt)[:200]) + "…"
+		}
+		fmt.Fprintf(&b, "%d. %s：%s（命中 %d 次）\n", i+1, strings.TrimSpace(it.Title), txt, max(1, it.HitCount))
+	}
+	return b.String()
+}
+
+// requirementDocPrompt returns the project's uploaded/linked requirement doc summary for Code Review injection.
+func (s *sharedKBStore) requirementDocPrompt(tenantID, projectID string) string {
+	if strings.TrimSpace(projectID) == "" {
+		return ""
+	}
+	items := s.list(tenantID, "", "requirement_doc")
+	var b strings.Builder
+	count := 0
+	for _, it := range items {
+		if it.SourceProjectID != projectID {
+			continue
+		}
+		body := strings.TrimSpace(it.Content)
+		if len([]rune(body)) > 800 {
+			body = string([]rune(body)[:800]) + "…"
+		}
+		fmt.Fprintf(&b, "【项目需求文档：%s】\n%s\n\n", strings.TrimSpace(it.Title), body)
+		count++
+		if count >= 2 {
+			break
+		}
+	}
+	return strings.TrimSpace(b.String())
 }
 
 func (s *sharedKBStore) remove(tenantID, id string) bool {
@@ -391,4 +631,297 @@ func parseKBMdFrontmatter(raw, fallbackTitle string) (title, summary, commit, bo
 		}
 	}
 	return title, summary, commit, body
+}
+
+// POST /api/webuddy/kb/shared/:id/resolve-conflict
+func (h *webuddyEnvHandlers) resolveSharedKBConflict(c *gin.Context) {
+	tid := h.currentActiveTenant(c.Request)
+	id := strings.TrimSpace(c.Param("id"))
+	item, ok := defaultSharedKBStore.resolveConflict(tid, id)
+	if !ok {
+		c.JSON(http.StatusNotFound, gin.H{"error": "知识条目不存在"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"ok": true, "item": item})
+}
+
+// RequirementCodeConflict represents one detected mismatch between a project's uploaded/linked
+// Requirement Document and its scanned TMH code knowledge base.
+type RequirementCodeConflict struct {
+	ID                string `json:"id"`
+	Severity          string `json:"severity"` // high | medium
+	RequirementDocID  string `json:"requirementDocId"`
+	RequirementTitle  string `json:"requirementTitle"`
+	RequirementClause string `json:"requirementClause"`
+	CodeFact          string `json:"codeFact"`
+	EvidenceRef       string `json:"evidenceRef,omitempty"`
+	Suggestion        string `json:"suggestion"`
+}
+
+func (h *webuddyEnvHandlers) detectRequirementCodeConflicts(tid, projectID string) ([]RequirementCodeConflict, []SharedKnowledgeItem) {
+	reqDocs := []SharedKnowledgeItem{}
+	for _, it := range defaultSharedKBStore.list(tid, "", "requirement_doc") {
+		if projectID == "" || it.SourceProjectID == projectID {
+			reqDocs = append(reqDocs, it)
+		}
+	}
+	if len(reqDocs) == 0 {
+		return []RequirementCodeConflict{}, reqDocs
+	}
+
+	// Build searchable code-fact corpus from synced kb_page items + local .tmh/knowledge/*.md
+	type codeDoc struct {
+		ref  string
+		text string
+	}
+	var codeDocs []codeDoc
+	for _, kb := range defaultSharedKBStore.list(tid, "", "kb_page") {
+		if projectID != "" && kb.SourceProjectID != projectID {
+			continue
+		}
+		ref := kb.SourceRelPath
+		if ref == "" {
+			ref = kb.Title
+		}
+		codeDocs = append(codeDocs, codeDoc{ref: ref, text: kb.Title + "\n" + kb.Summary + "\n" + kb.Content})
+	}
+	if projectID != "" {
+		if _, _, repoPath := h.resolveProjectAndRepoPath(projectID); repoPath != "" {
+			for _, folder := range []string{"modules", "flows", "entities", "domains"} {
+				dir := filepath.Join(repoPath, ".tmh", "knowledge", folder)
+				if entries, err := os.ReadDir(dir); err == nil {
+					for _, ent := range entries {
+						if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".md") {
+							continue
+						}
+						if raw, rerr := os.ReadFile(filepath.Join(dir, ent.Name())); rerr == nil {
+							codeDocs = append(codeDocs, codeDoc{
+								ref:  filepath.ToSlash(filepath.Join(".tmh/knowledge", folder, ent.Name())),
+								text: string(raw),
+							})
+						}
+					}
+				}
+			}
+		}
+	}
+
+	var allCode strings.Builder
+	for _, cd := range codeDocs {
+		allCode.WriteString(cd.text)
+		allCode.WriteString("\n")
+	}
+	allCodeLower := strings.ToLower(allCode.String())
+
+	type ruleCheck struct {
+		reqKeywords []string
+		conflictKw  []string
+		label       string
+		suggestion  string
+	}
+	rules := []ruleCheck{
+		{
+			reqKeywords: []string{"唯一索引", "数据库唯一", "强制唯一", "unique index"},
+			conflictKw:  []string{"非唯一", "普通索引", "应用层检查", "未建唯一索引"},
+			label:       "数据库唯一约束冲突",
+			suggestion:  "需求要求数据库层强制唯一约束，但代码知识显示当前仅为普通索引或应用层检查，存在并发重复写入风险。",
+		},
+		{
+			reqKeywords: []string{"必须鉴权", "管理员权限", "禁止匿名", "需要登录", "requireauth"},
+			conflictKw:  []string{"公开接口", "无需登录", "未鉴权", "匿名访问"},
+			label:       "权限鉴权边界冲突",
+			suggestion:  "需求要求严格鉴权/角色校验，但代码知识中存在公开或未鉴权路径，请核对路由中间件。",
+		},
+		{
+			reqKeywords: []string{"禁止负数", "金额必须大于", "非负", "负数校验"},
+			conflictKw:  []string{"未校验负数", "允许负数"},
+			label:       "金额/边界校验冲突",
+			suggestion:  "需求要求拦截负数或非法边界值，但代码知识显示缺少对应校验。",
+		},
+		{
+			reqKeywords: []string{"异步", "队列", "后台任务"},
+			conflictKw:  []string{"同步阻塞", "同步执行"},
+			label:       "同步/异步执行方式冲突",
+			suggestion:  "需求约定异步处理，但代码实现为同步阻塞路径，请核对是否需要调整。",
+		},
+	}
+
+	var conflicts []RequirementCodeConflict
+	seen := map[string]bool{}
+	for _, doc := range reqDocs {
+		docHasConflict := false
+		docText := doc.Title + "\n" + doc.Content
+		lines := strings.Split(docText, "\n")
+
+		// 1. Contradiction rule checks against scanned code knowledge
+		for _, rl := range rules {
+			matchedLine := ""
+			for _, ln := range lines {
+				low := strings.ToLower(ln)
+				for _, kw := range rl.reqKeywords {
+					if strings.Contains(low, strings.ToLower(kw)) {
+						matchedLine = strings.TrimSpace(ln)
+						break
+					}
+				}
+				if matchedLine != "" {
+					break
+				}
+			}
+			if matchedLine == "" {
+				continue
+			}
+			for _, cd := range codeDocs {
+				cdLow := strings.ToLower(cd.text)
+				for _, ckw := range rl.conflictKw {
+					if strings.Contains(cdLow, strings.ToLower(ckw)) {
+						key := doc.ID + ":" + rl.label + ":" + cd.ref
+						if !seen[key] {
+							seen[key] = true
+							docHasConflict = true
+							conflicts = append(conflicts, RequirementCodeConflict{
+								ID:                fmt.Sprintf("rc-%d", len(conflicts)+1),
+								Severity:          "high",
+								RequirementDocID:  doc.ID,
+								RequirementTitle:  doc.Title,
+								RequirementClause: matchedLine,
+								CodeFact:          fmt.Sprintf("代码图谱 %s 中检测到「%s」", cd.ref, ckw),
+								EvidenceRef:       cd.ref,
+								Suggestion:        rl.suggestion,
+							})
+						}
+					}
+				}
+			}
+		}
+
+		// 2. Missing API endpoint checks: if requirement doc specifies /api/... routes not seen in code knowledge
+		if len(codeDocs) > 0 {
+			for _, ln := range lines {
+				idx := strings.Index(ln, "/api/")
+				if idx < 0 {
+					continue
+				}
+				rest := ln[idx:]
+				end := strings.IndexAny(rest, " \t`\"'，。,;；)）]】")
+				route := rest
+				if end > 0 {
+					route = rest[:end]
+				}
+				route = strings.TrimSpace(route)
+				if len(route) >= 6 && !strings.Contains(allCodeLower, strings.ToLower(route)) {
+					key := doc.ID + ":missing:" + route
+					if !seen[key] {
+						seen[key] = true
+						docHasConflict = true
+						conflicts = append(conflicts, RequirementCodeConflict{
+							ID:                fmt.Sprintf("rc-%d", len(conflicts)+1),
+							Severity:          "medium",
+							RequirementDocID:  doc.ID,
+							RequirementTitle:  doc.Title,
+							RequirementClause: strings.TrimSpace(ln),
+							CodeFact:          fmt.Sprintf("代码图谱中未检索到接口 %s 的实现记录", route),
+							Suggestion:        "请确认该需求接口是否尚未实现、路径已变更，或重新扫描代码图谱。",
+						})
+					}
+				}
+			}
+		}
+
+		if docHasConflict {
+			defaultSharedKBStore.markConflict(tid, doc.ID, fmt.Sprintf("检测到 %d 处需求与代码图谱不一致，请核对需求或修复代码", len(conflicts)))
+		}
+	}
+	if conflicts == nil {
+		conflicts = []RequirementCodeConflict{}
+	}
+	return conflicts, reqDocs
+}
+
+// POST /api/webuddy/kb/requirements
+// Uploads or links a project's Requirement Document and immediately runs Requirement vs Code conflict detection.
+func (h *webuddyEnvHandlers) upsertRequirementDoc(c *gin.Context) {
+	tid := h.currentActiveTenant(c.Request)
+	var req struct {
+		ProjectID string `json:"projectId"`
+		Title     string `json:"title"`
+		Content   string `json:"content"`
+		DocURL    string `json:"docUrl"`
+	}
+	if !decode(c, &req) {
+		return
+	}
+	pid := strings.TrimSpace(req.ProjectID)
+	title := strings.TrimSpace(req.Title)
+	content := strings.TrimSpace(req.Content)
+	if title == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请填写需求文档标题"})
+		return
+	}
+	if content == "" && strings.TrimSpace(req.DocURL) == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请上传或粘贴需求文档内容（或填写文档链接）"})
+		return
+	}
+	if pid != "" && authRequired() {
+		if defaultTenantStore.projectTenant(pid) != tid || !h.requireProjectWriter(c, pid) {
+			return
+		}
+	}
+	actor := "平台成员"
+	if user, ok := h.requestUser(c.Request, true); ok && user != nil && strings.TrimSpace(user.LoginName) != "" {
+		actor = strings.TrimSpace(user.LoginName)
+	}
+	projName := ""
+	if pid != "" && h.repo != nil {
+		if p, ok := h.repo.Project(pid); ok {
+			projName = p.Name
+		}
+	}
+	body := content
+	if strings.TrimSpace(req.DocURL) != "" {
+		body = fmt.Sprintf("关联文档链接：%s\n\n%s", strings.TrimSpace(req.DocURL), content)
+	}
+	summary := body
+	if len([]rune(summary)) > 120 {
+		summary = string([]rune(summary)[:120]) + "…"
+	}
+	item, err := defaultSharedKBStore.upsert(SharedKnowledgeItem{
+		TenantID:          tid,
+		Title:             title,
+		Summary:           summary,
+		Content:           body,
+		SourceType:        "requirement_doc",
+		SourceProjectID:   pid,
+		SourceProjectName: projName,
+		Tags:              []string{"需求文档", projName},
+		Author:            actor,
+	})
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	conflicts, _ := h.detectRequirementCodeConflicts(tid, pid)
+	c.JSON(http.StatusOK, gin.H{
+		"ok":        true,
+		"item":      item,
+		"conflicts": conflicts,
+	})
+}
+
+// GET /api/webuddy/kb/requirements/conflicts?projectId=...
+func (h *webuddyEnvHandlers) listRequirementConflicts(c *gin.Context) {
+	tid := h.currentActiveTenant(c.Request)
+	pid := strings.TrimSpace(c.Query("projectId"))
+	if pid != "" && authRequired() {
+		if defaultTenantStore.projectTenant(pid) != tid || !h.requireProjectReader(c, pid) {
+			return
+		}
+	}
+	conflicts, docs := h.detectRequirementCodeConflicts(tid, pid)
+	c.JSON(http.StatusOK, gin.H{
+		"ok":        true,
+		"projectId": pid,
+		"docs":      docs,
+		"conflicts": conflicts,
+	})
 }
