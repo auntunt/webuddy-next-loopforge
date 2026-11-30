@@ -799,10 +799,14 @@ func (s *Service) SaveFeedback(reviewID, actor string, isHuman bool, input Feedb
 	}
 
 	hasValidBlocker := false
+	unassessedBlockers := 0
 	for _, j := range input.Findings {
-		if strings.HasPrefix(j.ID, "blocking:") && strings.EqualFold(j.Verdict, "valid") {
-			hasValidBlocker = true
-			break
+		if strings.HasPrefix(j.ID, "blocking:") {
+			if strings.EqualFold(j.Verdict, "valid") {
+				hasValidBlocker = true
+			} else if !strings.EqualFold(j.Verdict, "false_positive") {
+				unassessedBlockers++
+			}
 		}
 	}
 	decision := strings.ToLower(strings.TrimSpace(input.Decision))
@@ -812,9 +816,14 @@ func (s *Service) SaveFeedback(reviewID, actor string, isHuman bool, input Feedb
 	if decision == "approve" && (len(input.Missed) > 0 || hasValidBlocker) {
 		return domain.CodeReviewFeedback{}, apperr.New(apperr.Invalid, "存在已确认阻断项或人工遗漏问题时不可选择「通过签收」，请选择「打回修改」")
 	}
+	if decision == "approve" && unassessedBlockers > 0 {
+		return domain.CodeReviewFeedback{}, apperr.New(apperr.Invalid, fmt.Sprintf("还有 %d 个阻断问题尚未处理，请先逐项确认为误报（或点「全部判为误报」）后再通过，或者选择「打回修改」", unassessedBlockers))
+	}
 	if decision == "" {
 		if len(input.Missed) > 0 || hasValidBlocker {
 			decision = "request_changes"
+		} else if unassessedBlockers > 0 {
+			decision = "comment"
 		} else {
 			decision = "approve"
 		}

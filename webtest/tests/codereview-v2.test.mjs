@@ -23,6 +23,15 @@ test('codereview.js enforces strict quick-approve, base:L parsing, sessionStorag
   // Floating slide-over drawer (no jarring page jump) & collapsed finding details
   assert.match(src, /id="wbCrFloatDrawer"/, 'must render floating right-side drawer for KB/AutoTest/Preview');
   assert.match(src, /id="wbCrFindingDetails"/, 'must fold duplicate finding details by default');
+  // Round 5 "3-step usable": batch mark-all-FP (B1), merge-pr button (B4), plain progress bar
+  assert.match(src, /id="wbCrMarkAllFPBtn"/, 'must offer 1-click mark-all-blockers-false-positive');
+  assert.match(src, /id="wbCrMergePR"/, 'must expose Merge PR button when PR is created');
+  assert.match(src, /\/merge-pr/, 'must wire POST /merge-pr');
+
+  // Round 5 B3: access.js auto-fills token name and provides Cursor 1-click install deeplink
+  const accessSrc = await readFile(new URL('../../web/app/access.js', import.meta.url), 'utf8');
+  assert.match(accessSrc, /defaultTokenName/, 'access.js must prefill token name for <=2 step setup');
+  assert.match(accessSrc, /cursor:\/\/anysphere\.cursor-deeplink\/mcp\/install/, 'access.js must offer Cursor 1-click MCP install');
 
   // 3. Base vs Head line ref regex supports file:base:L40
   const extractFileRef = txt => {

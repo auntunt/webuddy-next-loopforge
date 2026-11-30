@@ -552,8 +552,10 @@ func (s *Service) RunAutomatedReviewWithProgress(ctx context.Context, input RunA
 
 	if strings.TrimSpace(diff) == "" && repoPath != "" {
 		const gitEmptyTreeHash = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
-		if baseCommit == "" {
-			baseCommit = "HEAD~1"
+		// B2: Guard against reviewing a dirty worktree (which would immediately turn stale upon completion).
+		dirtyArgs := append([]string{"-c", "core.fsmonitor=", "status", "--porcelain", "--untracked-files=no"}, excludeNoisyDiffFiles...)
+		if dirtyOut, derr := gitOutput(ctx, repoPath, dirtyArgs...); derr == nil && strings.TrimSpace(dirtyOut) != "" {
+			return domain.CodeReviewRecord{}, apperr.New(apperr.Invalid, "你有未提交的本地修改，直接检查会立刻失效；请先提交（git commit）后再点击审查")
 		}
 		if headCommit == "" {
 			headCommit = "HEAD"
@@ -565,6 +567,19 @@ func (s *Service) RunAutomatedReviewWithProgress(ctx context.Context, input RunA
 		headCommit, err = gitOutput(ctx, repoPath, "-c", "core.fsmonitor=", "rev-parse", "--verify", "--end-of-options", headCommit+"^{commit}")
 		if err != nil {
 			return domain.CodeReviewRecord{}, apperr.New(apperr.Invalid, "无法解析目标提交: "+err.Error())
+		}
+		if baseCommit == "" {
+			// Prefer merge-base against the default branch so multi-commit feature branches review all commits,
+			// falling back to HEAD~1 when already on the default branch.
+			for _, ref := range []string{"origin/main", "main", "origin/master", "master"} {
+				if mb, merr := gitOutput(ctx, repoPath, "-c", "core.fsmonitor=", "merge-base", ref, headCommit); merr == nil && mb != "" && mb != headCommit {
+					baseCommit = mb
+					break
+				}
+			}
+			if baseCommit == "" {
+				baseCommit = "HEAD~1"
+			}
 		}
 		origBase := baseCommit
 		baseCommit, err = gitOutput(ctx, repoPath, "-c", "core.fsmonitor=", "rev-parse", "--verify", "--end-of-options", origBase+"^{commit}")

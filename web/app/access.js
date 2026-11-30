@@ -7,13 +7,16 @@ const ACCESS_MCP_SCOPE_PRESETS = {
 
 function accessMcpClientSpec(client,base,token){
   const endpoint = `${base}/mcp/v2`;
-  const json=JSON.stringify({mcpServers:{webuddy:{url:endpoint,headers:{Authorization:`Bearer ${token}`}}}},null,2);
+  const cursorCfg = {url:endpoint,headers:{Authorization:`Bearer ${token}`}};
+  const json=JSON.stringify({mcpServers:{webuddy:cursorCfg}},null,2);
+  let cursorDeeplink = '';
+  try { cursorDeeplink = 'cursor://anysphere.cursor-deeplink/mcp/install?name=webuddy&config=' + encodeURIComponent(btoa(JSON.stringify(cursorCfg))); } catch (_) {}
   const specs={
-    cursor:{label:'Cursor',location:'~/.cursor/mcp.json',codeTitle:'mcp.json',code:json,verify:'在 Cursor 设置的 MCP 列表中确认 webuddy 已连接（9 个正交工具）'},
-    workbuddy:{label:'WorkBuddy',location:'WorkBuddy MCP 配置文件',codeTitle:'mcp.json',code:json,verify:'在 WorkBuddy MCP 面板确认 webuddy 已连接，可直接用 context_save / kb_impact'},
-    claude:{label:'Claude Code',location:'Claude CLI（用户级配置写入 ~/.claude.json）',codeTitle:'Shell',code:`claude mcp add --transport http --scope user webuddy ${endpoint} \\\n  --header "Authorization: Bearer ${token}"`,verify:'claude mcp get webuddy && claude mcp list'},
+    cursor:{label:'Cursor',location:'点上方一键安装（或写入 ~/.cursor/mcp.json）',codeTitle:'mcp.json',code:json,installUrl:cursorDeeplink,installLabel:'⚡ 一键安装到 Cursor',verify:'安装后在 Cursor 设置的 MCP 列表里看到 webuddy 亮绿即可'},
+    workbuddy:{label:'WorkBuddy',location:'WorkBuddy MCP 配置',codeTitle:'mcp.json',code:json,verify:'在 WorkBuddy MCP 面板确认 webuddy 已连接'},
+    claude:{label:'Claude Code',location:'复制这一行到终端回车即可',codeTitle:'一行终端命令',code:`claude mcp add --transport http --scope user webuddy ${endpoint} --header "Authorization: Bearer ${token}"`,verify:'运行 claude mcp list 确认 webuddy 已连接'},
     codebuddy:{label:'CodeBuddy',location:'CodeBuddy 用户级 MCP 配置',codeTitle:'mcp.json',code:json,verify:'在 CodeBuddy 的 MCP 管理页确认 webuddy 已连接'},
-    codex:{label:'Codex',location:'~/.codex/config.toml',codeTitle:'config.toml',code:`[mcp_servers.webuddy]\nurl = "${endpoint}"\nhttp_headers = { Authorization = "Bearer ${token}" }`,verify:'codex mcp list'}
+    codex:{label:'Codex',location:'复制这一行到终端回车即可',codeTitle:'一行终端命令',code:`codex mcp add webuddy --url ${endpoint} --bearer-token-env-var WEBUDDY_TOKEN\n# 或写入 ~/.codex/config.toml:\n[mcp_servers.webuddy]\nurl = "${endpoint}"\nhttp_headers = { Authorization = "Bearer ${token}" }`,verify:'运行 codex mcp list 确认 webuddy 已连接'}
   };
   return specs[client]||specs.cursor;
 }
@@ -162,8 +165,9 @@ function accessTokenSetupHTML(token){
         </div>
         <pre id="token-mcp-snippet" style="margin:8px 0;padding:10px 12px;border-radius:8px;background:#0f172a;color:#e2e8f0;font-size:11.5px;line-height:1.45;max-height:150px;overflow:auto;text-align:left;width:100%;white-space:pre;"></pre>
         <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center;width:100%;">
-          <button type="button" class="button primary" data-copy-revealed-config>${huiIcon('copy')}复制配置片段</button>
-          <button type="button" class="button ghost" data-copy-revealed-prompt>${huiIcon('copy')}复制 AI 接入提示词</button>
+          <a id="token-install-deeplink" class="button primary" href="#" style="display:none;text-decoration:none">⚡ 一键安装到 Cursor</a>
+          <button type="button" class="button primary" data-copy-revealed-config>${huiIcon('copy')}一键复制配置 / 命令</button>
+          <button type="button" class="button ghost" data-copy-revealed-prompt>${huiIcon('copy')}复制给 AI 帮我配好</button>
         </div>
         <p class="token-copy-note">${huiIcon('lock')}端点已指向 /mcp/v2 · 绝不暴露 approve / gate.pass 放行权</p>
       </div>
@@ -203,7 +207,17 @@ function bindAccessTokenSetup(panel,token){
     title.textContent = window.lfT(`在 ${spec.label} 中配置（${spec.codeTitle}）`, `Set up in ${spec.label}`);
     hint.textContent = `${spec.location} · ${spec.verify}`;
     if(snippetEl) snippetEl.textContent = spec.code;
-    if(copyConfig) copyConfig.onclick = () => copyText(spec.code, `已复制 ${spec.label} 配置片段，请粘贴到 ${spec.location}`);
+    const dlBtn = panel.querySelector('#token-install-deeplink');
+    if (dlBtn) {
+      if (spec.installUrl) {
+        dlBtn.href = spec.installUrl;
+        dlBtn.textContent = spec.installLabel || '⚡ 一键安装';
+        dlBtn.style.display = 'inline-flex';
+      } else {
+        dlBtn.style.display = 'none';
+      }
+    }
+    if(copyConfig) copyConfig.onclick = () => copyText(spec.code, `已复制 ${spec.label} 配置，${spec.location}`);
     if(copyPrompt) copyPrompt.onclick = () => copyText(accessMcpAgentPrompt(spec,base,token),window.lfT(
       `已复制，请粘贴到 ${spec.label} 对话中并发送`,
       `Prompt copied. Paste it into your ${spec.label} chat and send it.`
@@ -255,21 +269,30 @@ function renderAccessTokens(openCreate=false){
   }).join('');
   const activeCount = tokens.filter(t => !t.revokedAt && (!t.expiresAt || Date.parse(t.expiresAt) > now)).length;
   const projectOpts = (state.data?.projects || []).map(p => `<option value="${escapeHTML(p.id)}">${escapeHTML(p.name || p.id)}</option>`).join('');
-  const form = `<form id="accessTokenForm" class="token-create-form">
-    <label>密钥名称<input class="input" name="name" required maxlength="128" placeholder="例如：我的 Cursor / WorkBuddy"></label>
-    <label>项目范围<select class="select" name="projectId">
-      <option value="">全部可见项目</option>${projectOpts}
-    </select></label>
-    <label>MCP v2 权限预设<select class="select" name="scopePreset">
-      <option value="full">完整协作（图谱+上下文+审查+回归）</option>
-      <option value="dev">研发协作（图谱+上下文+预审）</option>
-      <option value="readonly">只读模式（图谱+上下文+审查与回归只读）</option>
-    </select></label>
-    <label>有效期<select class="select" name="expiresInDays">
-      <option value="30">30 天</option><option value="90" selected>90 天</option>
-      <option value="180">180 天</option><option value="365">365 天</option>
-    </select></label>
-    <button type="submit" class="button ${reveal ? 'ghost' : 'primary'}">创建访问密钥</button>
+  const todayTag = new Date().toISOString().slice(5, 10);
+  const defaultTokenName = `我的 AI 协作密钥 ${todayTag}`;
+  const form = `<form id="accessTokenForm" class="token-create-form" style="display:flex;flex-direction:column;gap:10px">
+    <div style="display:flex;gap:10px;align-items:flex-end;flex-wrap:wrap">
+      <label style="flex:1;min-width:220px">密钥名称（已自动填好，可直接点右侧按钮）<input class="input" name="name" required maxlength="128" value="${escapeHTML(defaultTokenName)}" placeholder="例如：我的 Cursor 密钥"></label>
+      <button type="submit" class="button ${reveal ? 'ghost' : 'primary'}">⚡ 一键生成接入配置</button>
+    </div>
+    <details style="font-size:12.5px;color:var(--muted,#64748b)">
+      <summary style="cursor:pointer;user-select:none">高级选项（默认：全部可见项目 · 完整协作 · 90 天）</summary>
+      <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:8px">
+        <label>项目范围<select class="select" name="projectId">
+          <option value="">全部可见项目</option>${projectOpts}
+        </select></label>
+        <label>权限级别<select class="select" name="scopePreset">
+          <option value="full">完整协作（推荐）</option>
+          <option value="dev">研发协作（不含页面回归）</option>
+          <option value="readonly">只读查看</option>
+        </select></label>
+        <label>有效期<select class="select" name="expiresInDays">
+          <option value="30">30 天</option><option value="90" selected>90 天</option>
+          <option value="180">180 天</option><option value="365">365 天</option>
+        </select></label>
+      </div>
+    </details>
   </form>`;
   body.innerHTML = `${reveal}
     <section class="token-manager" aria-labelledby="token-list-title">
