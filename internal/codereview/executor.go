@@ -783,9 +783,9 @@ func (s *Service) RunAutomatedReviewWithProgress(ctx context.Context, input RunA
 			Model:    strings.TrimSpace(input.Model),
 		})
 		if serr != nil {
-			advisory = append(advisory, fmt.Sprintf("[跨批归并提示] 辅助跨批复核未完成（%s），主批次审查结果不受影响", strings.TrimSpace(serr.Error())))
+			evParts = append(evParts, fmt.Sprintf("[跨批归并说明]\n辅助跨批复核未完成（%s），主批次全量审查结果有效。", strings.TrimSpace(serr.Error())))
 		} else if synthDiag.Verdict != "pass" && synthDiag.Verdict != "fail" {
-			advisory = append(advisory, "[跨批归并提示] 辅助跨批复核返回待定结论 (unknown)，主批次审查结果不受影响")
+			evParts = append(evParts, "[跨批归并说明]\n辅助跨批复核返回待定结论 (unknown)，主批次全量审查结果有效。")
 		} else {
 			seenB := map[string]bool{}
 			for _, bItem := range blocking {
@@ -803,7 +803,7 @@ func (s *Service) RunAutomatedReviewWithProgress(ctx context.Context, input RunA
 			if addedBlocking > 0 {
 				hasFail = true
 			} else if synthDiag.Verdict == "fail" {
-				advisory = append(advisory, "[跨批归并提示] 跨批复核标记为 fail 但未给出具体阻断条目，已降级为建议项供人工参考")
+				evParts = append(evParts, "[跨批归并说明]\n跨批复核标记为 fail 但未给出具体阻断条目，未阻断主流程。")
 			}
 			seenA := map[string]bool{}
 			for _, aItem := range advisory {

@@ -533,4 +533,50 @@ func TestWebuddyMCPv2Full9ToolTeamCollaboration(t *testing.T) {
 	if audRec.Code != http.StatusOK || !strings.Contains(audBody, "WorkBuddy") || !strings.Contains(audBody, "Cursor") || !strings.Contains(audBody, "Codex") {
 		t.Fatalf("expected audit log to record WorkBuddy, Cursor, Codex, got %d: %s", audRec.Code, audBody)
 	}
+
+	// 7. H3 Web UI regression: POST /api/webuddy/autotest/cases/:id/run with reviewId binds evidence card
+	webRunReq := httptest.NewRequest(http.MethodPost, "/api/webuddy/autotest/cases/case-collab-1/run", strings.NewReader(`{"reviewId":"rev-collab-1"}`))
+	webRunReq.Header.Set("Content-Type", "application/json")
+	webRunReq.AddCookie(ckA)
+	webRunRec := httptest.NewRecorder()
+	srv.ServeHTTP(webRunRec, webRunReq)
+	if webRunRec.Code != http.StatusOK || !strings.Contains(webRunRec.Body.String(), `"reviewId":"rev-collab-1"`) {
+		t.Fatalf("expected web runCaseHandler to bind reviewId, got %d: %s", webRunRec.Code, webRunRec.Body.String())
+	}
+
+	// 8. H2 regression: fail verdict with empty Blocking MUST be cleared by qualifying peer signoff
+	failEmptyRev := domain.CodeReviewRecord{
+		ID:         "rev-fail-empty",
+		ProjectID:  "proj-collab",
+		Title:      "空阻断 fail 门禁验证",
+		RepoPath:   repoDir,
+		BaseCommit: "111111111111",
+		HeadCommit: "222222222222",
+		DiffSHA256: "cccc3333dddd",
+		Writer:     "bob",
+		Reviewer:   "codex",
+		Verdict:    "fail",
+		Blocking:   []string{},
+		Complete:   true,
+		TotalParts: 1,
+		Source:     "ai",
+		CreatedBy:  "bob",
+		CreatedAt:  time.Now().UTC(),
+	}
+	_ = store.PutCodeReview(failEmptyRev)
+	fbReq := httptest.NewRequest(http.MethodPost, "/api/codereview/reviews/rev-fail-empty/feedback", strings.NewReader(`{"minutes":2,"note":"同行人工核对无阻断项，确认放行","findings":[]}`))
+	fbReq.Header.Set("Content-Type", "application/json")
+	fbReq.AddCookie(ckA)
+	fbRec := httptest.NewRecorder()
+	srv.ServeHTTP(fbRec, fbReq)
+	if fbRec.Code != http.StatusOK {
+		t.Fatalf("peer feedback failed: %d %s", fbRec.Code, fbRec.Body.String())
+	}
+	evFailReq := httptest.NewRequest(http.MethodGet, "/api/codereview/reviews/rev-fail-empty/evidence-card", nil)
+	evFailReq.AddCookie(ckA)
+	evFailRec := httptest.NewRecorder()
+	srv.ServeHTTP(evFailRec, evFailReq)
+	if evFailRec.Code != http.StatusOK || !strings.Contains(evFailRec.Body.String(), `"gatePassed":true`) {
+		t.Fatalf("expected fail-with-empty-blocking + peer signoff to pass gate, got %d: %s", evFailRec.Code, evFailRec.Body.String())
+	}
 }

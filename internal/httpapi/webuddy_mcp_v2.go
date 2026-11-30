@@ -110,6 +110,19 @@ func (s *sharedContextStore) ensureLoadedLocked() {
 	s.audits = nil
 	s.tokenPolicies = map[string]tokenScopePolicy{}
 	s.loadErr = nil
+	// N3 migration: if the new path (e.g. WEBUDDY_DATA_DIR/mcp_v2.json) does not exist yet
+	// but the legacy ~/.webuddy-mcp-v2.json exists, migrate it seamlessly so scoped tokens never lose policies.
+	if _, statErr := os.Stat(p); os.IsNotExist(statErr) {
+		if home, herr := os.UserHomeDir(); herr == nil && home != "" {
+			legacy := filepath.Join(home, ".webuddy-mcp-v2.json")
+			if legacy != p {
+				if legacyRaw, lerr := os.ReadFile(legacy); lerr == nil && len(legacyRaw) > 0 {
+					_ = os.MkdirAll(filepath.Dir(p), 0o755)
+					_ = os.WriteFile(p, legacyRaw, 0o600)
+				}
+			}
+		}
+	}
 	if raw, err := os.ReadFile(p); err == nil && len(raw) > 0 {
 		var disk struct {
 			Entries       map[string]sharedContextEntry `json:"entries"`

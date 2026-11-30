@@ -166,6 +166,7 @@
         method: 'POST',
         body: JSON.stringify(pendingReviewId ? { reviewId: pendingReviewId } : {}),
       });
+      if (pendingReviewId) window.__wbPendingReviewId = '';
       const r = res.run || {};
       const linkNote = r.reviewId ? `（已自动关联至代码审查 ${r.reviewId} 的三合一证据卡）` : '';
       if (r.status === 'healed' && r.healDiff) {
@@ -198,7 +199,9 @@
         method: 'POST',
         body: JSON.stringify({ projectId: currentProjectId(), reviewId: pendingReviewId || undefined }),
       });
-      const linkNote = pendingReviewId ? `（已自动关联至代码审查 ${pendingReviewId}）` : '';
+      if (pendingReviewId) window.__wbPendingReviewId = '';
+      const linkedRuns = (res.runs || []).filter(x => x && x.reviewId);
+      const linkNote = linkedRuns.length > 0 ? `（已自动关联 ${linkedRuns.length} 条结果至代码审查 ${linkedRuns[0].reviewId}）` : '';
       atState.toastMsg = `⚡ 全量回归完成：共执行 ${res.total} 条，通过 ${res.passed} 条，AI 自愈 ${res.healed} 条，待裁定异常 ${res.failed} 条。${linkNote}`;
       await refreshOverview();
     } catch (e) {
@@ -662,6 +665,7 @@
         </div>
 
         ${atState.busy ? `<div class="wb-at-banner busy"><span>⏳ ${esc(atState.busyText)}</span></div>` : ''}
+        ${window.__wbPendingReviewId ? `<div class="wb-at-banner info"><span>🔗 本次运行将自动关联至代码审查 <code>${esc(window.__wbPendingReviewId)}</code> 的三合一交付证据卡（执行一次后自动清空）</span><button class="wb-at-btn" id="wbAtCancelLinkReview" style="padding:2px 8px;">取消关联</button></div>` : ''}
         ${atState.toastMsg ? `<div class="wb-at-banner ok"><span>${esc(atState.toastMsg)}</span><button class="wb-at-btn" id="wbAtClearToast" style="padding:2px 8px;">知道了</button></div>` : ''}
         ${atState.errorMsg ? `<div class="wb-at-banner err"><span>⚠️ ${esc(atState.errorMsg)}</span></div>` : ''}
 
@@ -765,6 +769,10 @@
     on('#wbAtCancelBtn', () => {
       syncDraftInputs(root);
       atState.showCreateModal = false;
+      render();
+    });
+    on('#wbAtCancelLinkReview', () => {
+      window.__wbPendingReviewId = '';
       render();
     });
     on('#wbAtClearToast', () => {

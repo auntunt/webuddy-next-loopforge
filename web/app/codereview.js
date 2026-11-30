@@ -745,9 +745,12 @@
     const blockingList = r.blocking || [];
     const advisoryList = r.advisory || [];
 
-    // Human-Review Cognitive Load Reducer: extract file:line refs (no redundant Cursor/VS Code deep links!)
+    // Human-Review Cognitive Load Reducer: extract file:line or file:base:L40 refs (no IDE protocol links)
     const extractFileRef = txt => {
-      const m = String(txt || '').match(/([A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,8}):(\d+)/);
+      const s = String(txt || '');
+      const mBase = s.match(/([A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,8}):base:L(\d+)/);
+      if (mBase) return { file: mBase[1], line: Number(mBase[2]) };
+      const m = s.match(/([A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,8}):(\d+)/);
       return m ? { file: m[1], line: Number(m[2]) } : null;
     };
 
@@ -824,18 +827,18 @@
           '<div style="display:flex;flex-direction:column;gap:5px">' +
             blockingList.map((item, idx) => {
               const ref = extractFileRef(item);
-              const fp = ref ? ref.file : defaultFile;
+              const fp = ref ? ref.file : '';
               const ln = ref ? ref.line : 1;
-              return '<button type="button" class="wb-cr-nav-item" data-file="' + esc(fp) + '" data-line="' + ln + '" data-mode="diff" style="text-align:left;padding:7px 9px;border-radius:8px;border:1px solid rgba(239,68,68,0.3);background:rgba(239,68,68,0.05);cursor:pointer;font-size:12px;line-height:1.45">' +
+              return '<button type="button" class="wb-cr-nav-item" data-file="' + esc(fp) + '" data-line="' + ln + '" data-mode="diff" data-full-text="' + esc(item) + '" style="text-align:left;padding:7px 9px;border-radius:8px;border:1px solid rgba(239,68,68,0.3);background:rgba(239,68,68,0.05);cursor:pointer;font-size:12px;line-height:1.45">' +
                 '<div style="display:flex;justify-content:space-between;align-items:center;gap:4px;margin-bottom:2px"><span style="color:#dc2626;font-weight:700">🔴 阻断 #' + (idx + 1) + '</span>' + (ref ? '<code style="font-size:10.5px;color:#1d4ed8">L' + ref.line + '</code>' : '') + '</div>' +
                 '<div style="color:var(--fg,#0f172a);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden">' + esc(item) + '</div>' +
               '</button>';
             }).join('') +
             advisoryList.map((item, idx) => {
               const ref = extractFileRef(item);
-              const fp = ref ? ref.file : defaultFile;
+              const fp = ref ? ref.file : '';
               const ln = ref ? ref.line : 1;
-              return '<button type="button" class="wb-cr-nav-item" data-file="' + esc(fp) + '" data-line="' + ln + '" data-mode="diff" style="text-align:left;padding:6px 9px;border-radius:8px;border:1px solid var(--line,#e2e8f0);background:var(--panel,#fff);cursor:pointer;font-size:11.5px;line-height:1.4">' +
+              return '<button type="button" class="wb-cr-nav-item" data-file="' + esc(fp) + '" data-line="' + ln + '" data-mode="diff" data-full-text="' + esc(item) + '" style="text-align:left;padding:6px 9px;border-radius:8px;border:1px solid var(--line,#e2e8f0);background:var(--panel,#fff);cursor:pointer;font-size:11.5px;line-height:1.4">' +
                 '<div style="display:flex;justify-content:space-between;align-items:center;gap:4px;margin-bottom:2px"><span style="color:#2563eb;font-weight:600">💡 建议 #' + (idx + 1) + '</span>' + (ref ? '<code style="font-size:10.5px;color:#64748b">L' + ref.line + '</code>' : '') + '</div>' +
                 '<div style="color:var(--muted,#475569);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden">' + esc(item) + '</div>' +
               '</button>';
@@ -867,6 +870,13 @@
         '</div>' +
       '</div>';
 
+    const curLogin = String((window.state && window.state.currentUser && window.state.currentUser.loginName) || '').toLowerCase();
+    const isAuthorSelf = Boolean(curLogin && (curLogin === String(r.writer || '').toLowerCase() || curLogin === String(r.createdBy || '').toLowerCase()));
+    const canQuickApprove = !isStale && r.complete && r.verdict === 'pass' && blockingList.length === 0 && !(r.uncovered || []).length && !isAuthorSelf;
+    const uncoveredWarnHTML = (!r.complete || (r.uncovered || []).length)
+      ? '<div style="margin-top:6px;padding:6px 10px;border-radius:7px;background:rgba(245,158,11,0.1);border:1px solid rgba(245,158,11,0.35);color:#92400e;font-size:12px">⚠️ AI 审查存在未完整覆盖批次或待核实项：' + esc((r.uncovered || []).join('；') || '请人工逐项核对核心改动后签收') + '</div>'
+      : '';
+
     const focusedReviewWorkbenchHTML =
       '<div class="wb-panel" style="border-color:rgba(37,99,235,0.28);padding:14px">' +
         '<div class="wb-item-top" style="margin-bottom:10px;flex-wrap:wrap;gap:8px">' +
@@ -875,12 +885,14 @@
               '<h3 style="margin:0;font-size:15.5px">🧠 ' + esc(r.title) + '</h3>' +
               verdictBadge(r.verdict) +
               (isStale ? '<span class="wb-badge fail">快照已过期</span>' : '') +
+              (!r.complete ? '<span class="wb-badge unknown">未完整覆盖</span>' : '') +
               (r.tmhContextUsed ? '<span class="wb-badge info">已关联 TMH 业务图谱</span>' : '') +
             '</div>' +
-            '<div style="font-size:12.5px;color:var(--muted,#475569);margin-top:4px;line-height:1.5">' + esc(summaryTakeaway) + '</div>' +
+            '<div style="font-size:12.5px;color:var(--muted,#475569);margin-top:4px;line-height:1.5">' + esc(summaryTakeaway) + (nextActionText ? ' · ' + esc(nextActionText) : '') + '</div>' +
+            uncoveredWarnHTML +
           '</div>' +
           '<div class="wb-actions" style="flex-wrap:wrap">' +
-            (!isStale && blockingList.length === 0 ? '<button type="button" class="button primary small" id="wbCrQuickApproveBtn">⚡ 确认无误 · 1 秒快速签收</button>' : '') +
+            (canQuickApprove ? '<button type="button" class="button primary small" id="wbCrQuickApproveBtn">⚡ 确认无误 · 1 秒快速签收</button>' : '') +
             '<button type="button" class="button ghost small" id="wbCrJumpKB">🗺️ TMH 业务图谱</button>' +
             '<button type="button" class="button ghost small" id="wbCrJumpAutoTest">🧪 真机回归</button>' +
             (r.projectId ? '<a class="button ghost small" href="/app-preview/' + encodeURIComponent(r.projectId) + '/" target="_blank" rel="noopener" style="text-decoration:none">🌐 实时预览 ↗</a>' : '') +
@@ -918,7 +930,7 @@
             : '<form id="wbFeedbackForm" class="wb-form">' +
                 (findings.length ? findingInputs : '<div class="wb-meta" style="margin-bottom:6px">本条审查无阻断/建议项，可点上方「⚡ 1 秒快速签收」或补充人工核对说明。</div>') +
                 '<div class="wb-form-row">' +
-                  '<div class="wb-field"><label>实际人工复核分钟数 (0-1440)</label><input type="number" name="minutes" min="0" max="1440" value="3" placeholder="填写实际复核分钟数" required></div>' +
+                  '<div class="wb-field"><label>实际人工复核分钟数 (0-1440)</label><input type="number" name="minutes" min="0" max="1440" value="" placeholder="填写实际复核分钟数" required></div>' +
                   '<div class="wb-field"><label>人工另行发现的遗漏问题（每行一条，可选）</label><textarea name="missed" rows="2" placeholder="AI 漏报的问题"></textarea></div>' +
                 '</div>' +
                 '<div class="wb-field"><label>复核范围与说明（必填）</label>' +
@@ -1235,9 +1247,19 @@
       const fileRows = [...root.querySelectorAll('.wb-cr-file-row')];
       const fileChecks = [...root.querySelectorAll('.wb-cr-file-check')];
       const progressEl = root.querySelector('#wbCrReadProgress');
+      const reviewStorageKey = 'webuddy.cr.reviewed.' + String((curReview && curReview.id) || '');
       const reviewedSet = new Set();
+      try {
+        const saved = JSON.parse(sessionStorage.getItem(reviewStorageKey) || '[]');
+        if (Array.isArray(saved)) saved.forEach(f => reviewedSet.add(f));
+      } catch (_) {}
+
+      const persistReviewed = () => {
+        try { sessionStorage.setItem(reviewStorageKey, JSON.stringify([...reviewedSet])); } catch (_) {}
+      };
 
       const updateReadProgress = () => {
+        persistReviewed();
         if (progressEl) progressEl.textContent = '已阅 ' + reviewedSet.size + '/' + fileRows.length;
         fileRows.forEach(row => {
           const done = reviewedSet.has(row.dataset.file);
@@ -1399,19 +1421,27 @@
       });
       root.querySelectorAll('.wb-cr-nav-item').forEach(navBtn => {
         navBtn.addEventListener('click', () => {
-          openFileInReader(navBtn.dataset.file, Number(navBtn.dataset.line || 1), navBtn.dataset.mode || 'diff');
+          const targetFile = navBtn.dataset.file || '';
+          if (!targetFile) {
+            notify(navBtn.dataset.fullText || '该条目未指向具体代码文件');
+            return;
+          }
+          openFileInReader(targetFile, Number(navBtn.dataset.line || 1), navBtn.dataset.mode || 'diff');
         });
       });
 
       root.querySelector('#wbCrQuickApproveBtn')?.addEventListener('click', () => {
+        if (reviewedSet.size === 0) {
+          notify('请先在右侧至少过目并勾选 1 个改动文件（「✓ 标记已阅」）后再快速签收');
+          return;
+        }
         const fbForm = root.querySelector('#wbFeedbackForm');
         if (!fbForm) return;
         const minInput = fbForm.querySelector('input[name="minutes"]');
         const noteInput = fbForm.querySelector('#wbCrFeedbackNote');
-        if (minInput && !minInput.value) minInput.value = '2';
+        if (minInput && !minInput.value) minInput.value = '1';
         if (noteInput && !noteInput.value.trim()) {
-          const reviewedNames = reviewedSet.size > 0 ? [...reviewedSet].join(', ') : fileRows.map(x => x.dataset.file).slice(0, 5).join(', ');
-          noteInput.value = '已通过站内减负工作台核对核心改动文件（' + (reviewedNames || '全部改动') + '），无阻断风险，确认放行。';
+          noteInput.value = '已通过站内代码审查工作台人工过目以下文件（' + [...reviewedSet].join(', ') + '），确认无阻断风险，快速签收通过。';
         }
         fbForm.requestSubmit();
       });
