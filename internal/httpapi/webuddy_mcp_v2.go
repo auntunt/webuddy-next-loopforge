@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"agentflow/internal/codereview"
+	"agentflow/internal/domain"
 	"agentflow/internal/webuddykb"
 
 	"github.com/gin-gonic/gin"
@@ -278,6 +279,8 @@ func requiredScopeForMCPv2Tool(tool string) (primary string, aliases []string) {
 	switch tool {
 	case "project_list":
 		return "kb:read", []string{"context:read", "context:write", "review:read", "review:run", "verify:read", "verify:run"}
+	case "issue_get":
+		return "context:read", []string{"kb:read", "context:write", "review:read", "review:run", "verify:read", "verify:run"}
 	case "kb_search", "kb_impact", "kb_chain":
 		return "kb:read", nil
 	case "context_get":
@@ -888,12 +891,161 @@ func (h *webuddyMCPv2Handlers) dispatchTool(
 	case "project_list":
 		q := strArg("query")
 		projs := h.listAuthorizedProjects(httpReq, q)
+		pol := h.requestTokenPolicy(httpReq)
+		scopes := pol.Scopes
+		if len(scopes) == 0 {
+			scopes = []string{"* (full /mcp/v2 access)"}
+		}
 		return map[string]any{
-			"ok":       true,
-			"count":    len(projs),
+			"ok":    true,
+			"count": len(projs),
+			"identity": map[string]any{
+				"actor":             actor,
+				"scopes":            scopes,
+				"allowedProjectIds": pol.ProjectIDs,
+			},
 			"projects": projs,
-			"hint":     "调用 context_get / context_save / kb_search / review_run / verify_run 时可传入上述 projectId 或仓库 cloneUrl（作为 repoRemote）。",
+			"hint":     "调用 issue_get / context_get / kb_search / review_get / verify_get 时可传入上述 projectId 或仓库 cloneUrl（作为 repoRemote）。",
 		}, "", q, nil
+
+	case "issue_get":
+		issueID := strArg("issueId")
+		pol := h.requestTokenPolicy(httpReq)
+		vis := h.visibleProjectIDSetForRequest(httpReq)
+		if issueID != "" {
+			iss, ok := h.repo.Issue(issueID)
+			if !ok {
+				return nil, "", issueID, fmt.Errorf("未找到需求工单 (issueId=%s)", issueID)
+			}
+			if authRequired() && !vis[iss.ProjectID] {
+				return nil, iss.ProjectID, issueID, fmt.Errorf("无权访问目标项目的需求工单 (projectId=%s)", iss.ProjectID)
+			}
+			if ok, reason := pol.allowsProject(iss.ProjectID); !ok {
+				return nil, iss.ProjectID, issueID, fmt.Errorf("%s", reason)
+			}
+			var latestRun any
+			if runs := h.repo.Runs(); len(runs) > 0 {
+				var best *domain.Run
+				for i := range runs {
+					if runs[i].ExecutionContext.IssueID == iss.ID {
+						if best == nil || runs[i].UpdatedAt.After(best.UpdatedAt) {
+							rCopy := runs[i]
+							best = &rCopy
+						}
+					}
+				}
+				if best != nil {
+					latestRun = map[string]any{
+						"runId":      best.ID,
+						"status":     best.Status,
+						"workflowId": best.WorkflowID,
+						"updatedAt":  best.UpdatedAt,
+					}
+				}
+			}
+			var latestReview any
+			if h.codeReview != nil && h.codeReview.svc != nil {
+				for _, rec := range h.codeReview.svc.ListReviews("", 100) {
+					if rec.IssueID == iss.ID {
+						latestReview = map[string]any{
+							"reviewId": rec.ID,
+							"round":    max(1, rec.Round),
+							"verdict":  rec.Verdict,
+							"title":    rec.Title,
+						}
+						break
+					}
+				}
+			}
+			reqDocCtx := ""
+			if h.codeReview != nil {
+				reqDocCtx = h.codeReview.projectRequirementDocContext(iss.ProjectID)
+			}
+			return map[string]any{
+				"ok": true,
+				"issue": map[string]any{
+					"id":          iss.ID,
+					"number":      iss.Number,
+					"projectId":   iss.ProjectID,
+					"title":       iss.Title,
+					"description": iss.Description,
+					"status":      iss.Status,
+					"priority":    iss.Priority,
+					"workflowId":  iss.WorkflowID,
+					"baseBranch":  iss.BaseBranch,
+					"updatedAt":   iss.UpdatedAt,
+				},
+				"latestRun":       latestRun,
+				"latestReview":    latestReview,
+				"requirementDocs": reqDocCtx,
+			}, iss.ProjectID, iss.ID, nil
+		}
+		// List mode: optional projectId/repoRemote, status, query, limit
+		filterPID := ""
+		if strArg("projectId") != "" || strArg("repoRemote") != "" {
+			tgt, err := h.resolveAuthorizedTarget(httpReq, args, false)
+			if err != nil {
+				return nil, "", "", err
+			}
+			filterPID = tgt.ProjectID
+		}
+		statusFilter := strings.ToLower(strArg("status"))
+		q := strings.ToLower(strArg("query"))
+		limit := intArg("limit")
+		if limit <= 0 {
+			limit = 20
+		}
+		if limit > 50 {
+			limit = 50
+		}
+		allIssues := h.repo.Issues()
+		sort.Slice(allIssues, func(i, j int) bool {
+			return allIssues[i].UpdatedAt.After(allIssues[j].UpdatedAt)
+		})
+		statusCounts := map[string]int{}
+		items := make([]map[string]any, 0, limit)
+		for _, iss := range allIssues {
+			if authRequired() && !vis[iss.ProjectID] {
+				continue
+			}
+			if ok, _ := pol.allowsProject(iss.ProjectID); !ok {
+				continue
+			}
+			if filterPID != "" && iss.ProjectID != filterPID {
+				continue
+			}
+			st := strings.ToLower(strings.TrimSpace(iss.Status))
+			statusCounts[st]++
+			if statusFilter == "active" {
+				if st == "done" || st == "closed" || st == "cancelled" {
+					continue
+				}
+			} else if statusFilter != "" && st != statusFilter {
+				continue
+			}
+			if q != "" && !strings.Contains(strings.ToLower(iss.ID+" "+iss.Title+" "+iss.Description), q) {
+				continue
+			}
+			if len(items) < limit {
+				items = append(items, map[string]any{
+					"id":        iss.ID,
+					"number":    iss.Number,
+					"projectId": iss.ProjectID,
+					"title":     iss.Title,
+					"status":    iss.Status,
+					"priority":  iss.Priority,
+					"updatedAt": iss.UpdatedAt,
+				})
+			}
+		}
+		return map[string]any{
+			"ok":           true,
+			"mode":         "list",
+			"projectId":    filterPID,
+			"count":        len(items),
+			"statusCounts": statusCounts,
+			"issues":       items,
+		}, filterPID, firstNonEmpty(statusFilter, q), nil
 
 	case "context_save":
 		tgt, err := h.resolveAuthorizedTarget(httpReq, args, false)
@@ -1094,7 +1246,68 @@ func (h *webuddyMCPv2Handlers) dispatchTool(
 			}
 		}
 		if rid == "" {
-			return nil, "", "", fmt.Errorf("review_get 需要提供 reviewId 或 issueId")
+			// List mode: return recent authorized code reviews (optionally filtered by projectId/repoRemote/state)
+			filterPID := ""
+			if strArg("projectId") != "" || strArg("repoRemote") != "" {
+				tgt, err := h.resolveAuthorizedTarget(httpReq, args, false)
+				if err != nil {
+					return nil, "", "", err
+				}
+				filterPID = tgt.ProjectID
+			}
+			stateFilter := strings.ToLower(strArg("state"))
+			limit := intArg("limit")
+			if limit <= 0 {
+				limit = 10
+			}
+			if limit > 30 {
+				limit = 30
+			}
+			vis := h.visibleProjectIDSetForRequest(httpReq)
+			pol := h.requestTokenPolicy(httpReq)
+			var list []map[string]any
+			for _, rec := range h.codeReview.svc.ListReviews("", 200) {
+				if authRequired() && !vis[rec.ProjectID] {
+					continue
+				}
+				if ok, _ := pol.allowsProject(rec.ProjectID); !ok {
+					continue
+				}
+				if filterPID != "" && rec.ProjectID != filterPID {
+					continue
+				}
+				det, derr := h.codeReview.svc.GetReview(rec.ID)
+				if derr != nil {
+					continue
+				}
+				ev := h.codeReview.evaluateReviewState(ctx, det)
+				if stateFilter != "" && strings.ToLower(ev.State) != stateFilter {
+					continue
+				}
+				list = append(list, map[string]any{
+					"reviewId":      rec.ID,
+					"projectId":     rec.ProjectID,
+					"issueId":       rec.IssueID,
+					"title":         rec.Title,
+					"round":         max(1, rec.Round),
+					"verdict":       rec.Verdict,
+					"state":         ev.State,
+					"gatePassed":    ev.GatePassed,
+					"stale":         ev.Stale,
+					"blockingCount": len(rec.Blocking),
+					"createdAt":     rec.CreatedAt,
+				})
+				if len(list) >= limit {
+					break
+				}
+			}
+			return map[string]any{
+				"ok":        true,
+				"mode":      "list",
+				"projectId": filterPID,
+				"count":     len(list),
+				"reviews":   list,
+			}, filterPID, stateFilter, nil
 		}
 		detail, err := h.codeReview.svc.GetReview(rid)
 		if err != nil {
@@ -1232,7 +1445,71 @@ func (h *webuddyMCPv2Handlers) dispatchTool(
 	case "verify_get":
 		runID := strArg("runId")
 		if runID == "" {
-			return nil, "", "", fmt.Errorf("verify_get 需要提供 runId")
+			// List mode: return saved regression cases + recent runs for authorized project(s)
+			var targetProjects []string
+			if strArg("projectId") != "" || strArg("repoRemote") != "" {
+				tgt, err := h.resolveAuthorizedTarget(httpReq, args, false)
+				if err != nil {
+					return nil, "", "", err
+				}
+				targetProjects = []string{tgt.ProjectID}
+			} else {
+				for _, p := range h.listAuthorizedProjects(httpReq, "") {
+					targetProjects = append(targetProjects, p.ProjectID)
+				}
+			}
+			caseFilter := strArg("caseId")
+			limit := intArg("limit")
+			if limit <= 0 {
+				limit = 10
+			}
+			if limit > 30 {
+				limit = 30
+			}
+			var casesOut []map[string]any
+			var runsOut []map[string]any
+			for _, pid := range targetProjects {
+				tid := defaultTenantStore.projectTenant(pid)
+				for _, tc := range defaultAutoTestStore.listCases(tid, pid) {
+					if caseFilter != "" && tc.ID != caseFilter {
+						continue
+					}
+					casesOut = append(casesOut, map[string]any{
+						"caseId":    tc.ID,
+						"projectId": tc.ProjectID,
+						"title":     tc.Title,
+						"baseUrl":   tc.BaseURL,
+						"stepCount": len(tc.Steps),
+					})
+				}
+				for _, rn := range defaultAutoTestStore.listRuns(tid, pid, caseFilter, limit) {
+					runsOut = append(runsOut, map[string]any{
+						"runId":      rn.ID,
+						"projectId":  rn.ProjectID,
+						"caseId":     rn.CaseID,
+						"caseTitle":  rn.CaseTitle,
+						"status":     rn.Status,
+						"engine":     rn.EngineUsed,
+						"durationMs": rn.DurationMs,
+						"reviewId":   rn.ReviewID,
+						"createdAt":  rn.StartedAt,
+					})
+				}
+			}
+			if len(runsOut) > limit {
+				runsOut = runsOut[:limit]
+			}
+			firstPID := ""
+			if len(targetProjects) == 1 {
+				firstPID = targetProjects[0]
+			}
+			return map[string]any{
+				"ok":         true,
+				"mode":       "list",
+				"projectId":  firstPID,
+				"cases":      casesOut,
+				"recentRuns": runsOut,
+			}, firstPID, caseFilter, nil
 		}
 		run, ok := defaultAutoTestStore.getRun(runID)
 		if !ok {
@@ -1258,11 +1535,26 @@ func webuddyMCPv2ToolSpecs() []map[string]any {
 	return []map[string]any{
 		{
 			"name":        "project_list",
-			"description": "列出当前账号/密钥有权访问的所有 Webuddy 项目（含 projectId、项目名称、描述及已登记的代码仓库地址），无需手动询问用户项目 ID。",
+			"description": "列出当前账号/密钥有权访问的所有 Webuddy 项目（含 projectId、项目名称、描述、已登记代码仓库地址，以及当前连接身份与权限范围），无需手动询问用户项目 ID。",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"query": map[string]any{"type": "string", "description": "可选关键词，按项目名称、ID 或仓库地址过滤"},
+				},
+			},
+		},
+		{
+			"name":        "issue_get",
+			"description": "查询需求工单：不传 issueId 时列出当前已授权项目的需求工单列表与状态统计（可按 projectId、status=active/in_progress/todo/blocked/done、query 筛选）；传入 issueId 时返回需求详情、验收标准、最近一次运行与审查状态以及项目确认的需求文档。",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"issueId":    map[string]any{"type": "string", "description": "可选工单 ID；留空返回工单列表"},
+					"projectId":  map[string]any{"type": "string", "description": "可选项目 ID 或项目名称"},
+					"repoRemote": map[string]any{"type": "string", "description": "可选 git remote URL"},
+					"status":     map[string]any{"type": "string", "description": "可选状态过滤：active（未完成）、todo、in_progress、in_review、blocked、done"},
+					"query":      map[string]any{"type": "string", "description": "可选标题/描述关键词"},
+					"limit":      map[string]any{"type": "integer", "description": "列表最大返回条数（默认 20，最大 50）"},
 				},
 			},
 		},
@@ -1358,12 +1650,16 @@ func webuddyMCPv2ToolSpecs() []map[string]any {
 		},
 		{
 			"name":        "review_get",
-			"description": "查询指定代码审查记录（支持按 reviewId 或 issueId 查询最新轮次）的状态、门禁结论、人工打回返工清单（rework）、多轮差量及结构化 Findings。",
+			"description": "查询代码审查记录：传入 reviewId 或 issueId 返回该审查的详细门禁结论、人工打回返工清单（rework）与 Findings；两者均留空时返回最近的代码审查历史列表（可按 projectId 或 state 过滤）。",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"reviewId": map[string]any{"type": "string", "description": "审查记录 ID（与 issueId 二选一）"},
-					"issueId":  map[string]any{"type": "string", "description": "按工单 ID 查询最新一轮审查记录"},
+					"reviewId":   map[string]any{"type": "string", "description": "可选审查记录 ID"},
+					"issueId":    map[string]any{"type": "string", "description": "可选按工单 ID 查询最新一轮审查"},
+					"projectId":  map[string]any{"type": "string", "description": "列表模式下可选项目 ID 或项目名称"},
+					"repoRemote": map[string]any{"type": "string", "description": "列表模式下可选 git remote URL"},
+					"state":      map[string]any{"type": "string", "description": "列表模式下可选状态过滤（如 needs_rework / stale / passed / pending_signoff）"},
+					"limit":      map[string]any{"type": "integer", "description": "列表模式下最大返回条数（默认 10）"},
 				},
 			},
 		},
@@ -1382,13 +1678,16 @@ func webuddyMCPv2ToolSpecs() []map[string]any {
 		},
 		{
 			"name":        "verify_get",
-			"description": "查询指定自动化回归测试运行记录的详细步骤、五步诊断结论与真机截图。",
+			"description": "查询自动化回归测试：传入 runId 返回该次运行的详细步骤、五步诊断结论与真机截图；留空 runId 时返回项目的已固化回归用例列表（cases）与最近运行历史（recentRuns）。",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"runId": map[string]any{"type": "string"},
+					"runId":      map[string]any{"type": "string", "description": "可选运行记录 ID；留空返回用例清单与最近运行历史"},
+					"projectId":  map[string]any{"type": "string", "description": "列表模式下可选项目 ID 或项目名称"},
+					"repoRemote": map[string]any{"type": "string", "description": "列表模式下可选 git remote URL"},
+					"caseId":     map[string]any{"type": "string", "description": "列表模式下可选按用例 ID 过滤"},
+					"limit":      map[string]any{"type": "integer", "description": "列表模式下最大返回运行条数（默认 10）"},
 				},
-				"required": []string{"runId"},
 			},
 		},
 	}

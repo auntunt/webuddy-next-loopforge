@@ -327,18 +327,31 @@ func main() {
 		var k1 struct{ ID, Token string }
 		_ = json.Unmarshal(rK1.Body.Bytes(), &k1)
 
-		// A3: tools/list returns all 10 tools (project_list + 9 orthogonal tools)
+		// A3: tools/list returns all 11 tools (project_list + issue_get + 9 orthogonal tools)
 		listOut, _, listErr := callMCP(k1.Token, "Cursor", "tools/list", map[string]any{})
 		tools := listOut["result"].(map[string]any)["tools"].([]any)
-		if listErr || len(tools) != 10 {
-			t.Fatalf("A3 expected 10 tools, got err=%v len=%d", listErr, len(tools))
+		if listErr || len(tools) != 11 {
+			t.Fatalf("A3 expected 11 tools, got err=%v len=%d", listErr, len(tools))
 		}
-		// A3b: project_list discovers authorized projects without manual ID lookup
+		// A3b: project_list discovers authorized projects + identity without manual ID lookup
 		_, plTxt, plErr := callMCP(k1.Token, "Cursor", "tools/call", map[string]any{
 			"name": "project_list", "arguments": map[string]any{},
 		})
-		if plErr || !strings.Contains(plTxt, "proj-claims") {
+		if plErr || !strings.Contains(plTxt, "proj-claims") || !strings.Contains(plTxt, `"identity"`) {
 			t.Fatalf("A3b project_list failed: err=%v text=%s", plErr, plTxt)
+		}
+		// A3c: issue_get list & detail modes
+		_, igTxt, igErr := callMCP(k1.Token, "Cursor", "tools/call", map[string]any{
+			"name": "issue_get", "arguments": map[string]any{"projectId": "proj-claims"},
+		})
+		if igErr || !strings.Contains(igTxt, "iss-withdraw-1") {
+			t.Fatalf("A3c issue_get list failed: err=%v text=%s", igErr, igTxt)
+		}
+		_, igDetTxt, igDetErr := callMCP(k1.Token, "Cursor", "tools/call", map[string]any{
+			"name": "issue_get", "arguments": map[string]any{"issueId": "iss-withdraw-1"},
+		})
+		if igDetErr || !strings.Contains(igDetTxt, "REQ-CLAIM-WITHDRAW") {
+			t.Fatalf("A3c issue_get detail failed: err=%v text=%s", igDetErr, igDetTxt)
 		}
 
 		// A7: create read-only scoped token K2

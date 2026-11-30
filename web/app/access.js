@@ -24,8 +24,8 @@ function accessMcpAgentPrompt(spec,base,token){
   if(!token||token==='<YOUR_PERSONAL_TOKEN>')return '';
   const endpoint = `${base}/mcp/v2`;
   const instructions = window.lfT(
-    `请为 ${spec.label} 接入 Webuddy 2.0 松耦合 MCP（/mcp/v2，含 10 个工具：project_list、context_save/get、kb_search/impact/chain、review_run/get、verify_run/get）。请将下方配置写入 ${spec.location} 并用 tools/list 验证连接。`,
-    `Connect ${spec.label} to Webuddy 2.0 MCP v2 (${endpoint}, 10 tools: project_list, context_save/get, kb_search/impact/chain, review_run/get, verify_run/get). Apply the config below to ${spec.location} and verify with tools/list.`
+    `请为 ${spec.label} 接入 Webuddy 2.0 松耦合 MCP（/mcp/v2，含 11 个工具：project_list、issue_get、context_save/get、kb_search/impact/chain、review_run/get、verify_run/get）。请将下方配置写入 ${spec.location} 并用 tools/list 验证连接。`,
+    `Connect ${spec.label} to Webuddy 2.0 MCP v2 (${endpoint}, 11 tools: project_list, issue_get, context_save/get, kb_search/impact/chain, review_run/get, verify_run/get). Apply the config below to ${spec.location} and verify with tools/list.`
   );
   return `${instructions}\n\nENDPOINT = ${endpoint}\n\n${spec.code}`;
 }

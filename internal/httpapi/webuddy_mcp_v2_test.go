@@ -104,18 +104,34 @@ func TestWebuddyMCPv2MultiAgentContextPreflightAndIsolation(t *testing.T) {
 		return out
 	}
 
-	// 1. tools/list exposes exactly 10 tools (project_list + 9 orthogonal tools; no approve/gate.pass!)
+	// 1. tools/list exposes exactly 11 tools (project_list + issue_get + 9 orthogonal tools; no approve/gate.pass!)
 	listRes := callV2(ckA, "tools/list", nil)
 	tools := listRes["result"].(map[string]any)["tools"].([]any)
-	if len(tools) != 10 {
-		t.Fatalf("expected 10 tools (project_list + 9 orthogonal tools), got %d", len(tools))
+	if len(tools) != 11 {
+		t.Fatalf("expected 11 tools (project_list + issue_get + 9 orthogonal tools), got %d", len(tools))
 	}
 
-	// 1b. project_list & resources/list only expose authorized projects for tenant A (never tenant B)
+	// 1b. project_list (with identity+scopes) & resources/list only expose authorized projects for tenant A (never tenant B)
 	plRes := callV2(ckA, "tools/call", map[string]any{"name": "project_list", "arguments": map[string]any{}})
 	plText := plRes["result"].(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)
-	if !strings.Contains(plText, "proj-v2-a") || strings.Contains(plText, "proj-v2-b") {
-		t.Fatalf("project_list tenant isolation failed: %s", plText)
+	if !strings.Contains(plText, "proj-v2-a") || strings.Contains(plText, "proj-v2-b") || !strings.Contains(plText, `"identity"`) {
+		t.Fatalf("project_list tenant isolation or identity failed: %s", plText)
+	}
+	// 1c. issue_get / review_get / verify_get list modes work without requiring opaque IDs
+	igList := callV2(ckA, "tools/call", map[string]any{"name": "issue_get", "arguments": map[string]any{}})
+	igText := igList["result"].(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)
+	if !strings.Contains(igText, `"mode":"list"`) {
+		t.Fatalf("issue_get list mode failed: %s", igText)
+	}
+	rgList := callV2(ckA, "tools/call", map[string]any{"name": "review_get", "arguments": map[string]any{}})
+	rgText := rgList["result"].(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)
+	if !strings.Contains(rgText, `"mode":"list"`) {
+		t.Fatalf("review_get list mode failed: %s", rgText)
+	}
+	vgList := callV2(ckA, "tools/call", map[string]any{"name": "verify_get", "arguments": map[string]any{}})
+	vgText := vgList["result"].(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)
+	if !strings.Contains(vgText, `"mode":"list"`) || !strings.Contains(vgText, `"cases"`) {
+		t.Fatalf("verify_get list mode failed: %s", vgText)
 	}
 	rlRes := callV2(ckA, "resources/list", nil)
 	if !strings.Contains(fmt.Sprint(rlRes), "webuddy://projects") {
@@ -468,11 +484,11 @@ func TestWebuddyMCPv2Full9ToolTeamCollaboration(t *testing.T) {
 		return out, text, isErr
 	}
 
-	// 1. Handshake & tools/list (all 10 tools)
+	// 1. Handshake & tools/list (all 11 tools)
 	listOut, _, _ := callMCP("WorkBuddy", "tools/list", map[string]any{})
 	tools := listOut["result"].(map[string]any)["tools"].([]any)
-	if len(tools) != 10 {
-		t.Fatalf("expected 10 tools, got %d", len(tools))
+	if len(tools) != 11 {
+		t.Fatalf("expected 11 tools, got %d", len(tools))
 	}
 
 	// 2. Agent A (WorkBuddy) saves shared requirement context
