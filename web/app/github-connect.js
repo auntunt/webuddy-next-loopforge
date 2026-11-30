@@ -1,4 +1,7 @@
-function githubConnectHTML(){
+function githubConnectHTML(opts={}){
+  if(opts&&opts.reauth){
+    return '<div class="github-connect is-reauth" data-github-connect data-reauth="true"><button type="button" class="credential-btn secondary" data-github-start disabled>重新授权 GitHub</button><div class="github-connect-status" role="status" aria-live="polite" data-github-status></div></div>';
+  }
   return '<div class="github-connect" data-github-connect><p class="github-connect-intro">在 GitHub 确认授权后，即可选择你的仓库。无需复制令牌。</p><button type="button" class="credential-btn primary" data-github-start disabled>连接 GitHub</button><div class="github-connect-status" role="status" aria-live="polite" data-github-status>正在检查授权服务…</div></div>';
 }
 
@@ -10,10 +13,11 @@ async function hydrateGitHubConnections(root=document){
     for(const host of hosts){
       if(!host.isConnected||host.dataset.busy==='true')continue;
       host.dataset.enabled=String(!!capability.enabled);
+      const isReauth=host.dataset.reauth==='true';
       const button=host.querySelector('[data-github-start]'),status=host.querySelector('[data-github-status]');
       button.hidden=!capability.enabled;button.disabled=!capability.enabled;
-      button.textContent='连接 GitHub';
-      status.textContent=capability.enabled?'授权仅用于当前账号，可随时撤销。':'此实例已停用 GitHub 授权，可使用「访问令牌」连接仓库。';
+      button.textContent=isReauth?'重新授权 GitHub':'连接 GitHub';
+      status.textContent=capability.enabled?(isReauth?'':'授权仅用于当前账号，可随时撤销。'):'此实例已停用 GitHub 授权，可使用「访问令牌」连接仓库。';
     }
   }catch(error){
     for(const host of hosts){host.querySelector('[data-github-status]').textContent='暂时无法检查授权服务，请稍后重试。';const button=host.querySelector('[data-github-start]');button.hidden=false;button.disabled=false;button.textContent='重新检查';host.dataset.enabled='false'}
@@ -67,7 +71,7 @@ async function startGitHubConnect(host){
         host.dispatchEvent(new CustomEvent('github-connected',{bubbles:true}));
         if(typeof credentialWizard!=='undefined'&&credentialWizard?.kind==='gitToken')closeCredentialWizard(true);
         if(document.querySelector('#credentialPanel')&&typeof renderCredentialPanel==='function')renderCredentialPanel();
-        toast(`GitHub 授权已保存 · ${result.login}`,'ok');
+        toast(`GitHub 授权已保存 · ${result.login}，现在可前往「项目配置」选择并添加你的仓库`,'ok');
         return;
       }
       timer=setTimeout(poll,Math.max(5,result.interval||5)*1000);

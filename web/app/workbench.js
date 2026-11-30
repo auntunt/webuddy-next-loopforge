@@ -659,8 +659,8 @@ function credentialFieldHTML({label,note='',name,type='password',value='',placeh
   // Secrets are never serialized into markup; callers assign input.value after rendering.
   return `<label class="credential-field"><span>${escapeHTML(label)}${note?`<em>${escapeHTML(note)}</em>`:''}</span><div class="credential-input${secret?'':' is-plain'}${hintTone?' is-'+(hintTone==='err'?'bad':hintTone==='ok'?'good':hintTone):''}"><input${id?` id="${id}"`:''} name="${name}" type="${type}" ${secret?'autocomplete="new-password"':'autocomplete="off" spellcheck="false"'}${secret?'':` value="${escapeHTML(value)}"`} placeholder="${escapeHTML(placeholder)}">${secret?`<button type="button" class="credential-eye" data-credential-eye aria-label="显示">${credentialGlyph('eye',15)}</button>`:''}</div>${hint!==null?`<small data-credential-hint="${name}"${hintTone?` class="is-${hintTone}"`:''}>${escapeHTML(hint)}</small>`:''}</label>`;
 }
-function credentialOAuthHTML(label,note){
-  return (typeof githubConnectHTML==='function'?githubConnectHTML():'')+`<div class="credential-oauth" data-gongfeng-oauth${state.gongfengOAuthEnabled?'':' hidden'}><a class="credential-btn secondary credential-ink" href="/api/auth/gongfeng/start" target="_blank" rel="noopener noreferrer">${credentialLogo(credentialKind('gitToken'),'is-mini')}<span>${label}</span></a><small>${note}</small></div>`;
+function credentialOAuthHTML(label,note,opts){
+  return (typeof githubConnectHTML==='function'?githubConnectHTML(opts):'')+`<div class="credential-oauth" data-gongfeng-oauth${state.gongfengOAuthEnabled?'':' hidden'}><a class="credential-btn secondary credential-ink" href="/api/auth/gongfeng/start" target="_blank" rel="noopener noreferrer">${credentialLogo(credentialKind('gitToken'),'is-mini')}<span>${label}</span></a><small>${note}</small></div>`;
 }
 function credentialPatWarningHTML(show){return `<div class="credential-note is-warn git-token-pat-warning"${show?'':' hidden'}>${credentialGlyph('alert',14)}<span>${CREDENTIAL_PAT_WARNING}</span></div>`}
 const GIT_TOKEN_REPLACE_HINT='保存后替换当前的令牌，对下一次任务生效';
@@ -685,11 +685,19 @@ function gitTokenDetailHTML(kind,user){
 }
 function gitTokenEditorHTML(kind,user){
   const failure=gitTokenFailure(gitTokenVerifyFor({id:state.currentUser?.id})?.result);
+  const nextStep=failure?'':`<div style="margin:12px 0 10px;padding:12px 14px;border-radius:10px;border:1px solid rgba(16,185,129,.35);background:rgba(16,185,129,.06);display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+      <div style="font-size:13px;line-height:1.5"><b>✅ GitHub 已连接，下一步：把仓库加入项目</b><div style="color:var(--muted,#64748b);font-size:12.5px">前往「项目配置」点「+ 添加仓库」（或新建项目）即可直接勾选你的 GitHub 仓库。</div></div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button type="button" class="credential-btn primary" data-credential-act="goto-projects">📦 去项目配置添加仓库 →</button>
+        <button type="button" class="credential-btn secondary" data-credential-act="goto-kb">📚 去知识库建图谱</button>
+      </div>
+    </div>`;
   return `<div class="credential-editor-form is-detail">
     ${credentialPatWarningHTML(!!failure)}
     ${gitTokenDetailHTML(kind,user)}
+    ${nextStep}
     <div class="credential-swap">
-      <div class="credential-bar" data-credential-pane="bar">${credentialOAuthHTML('重新授权','')}<button type="button" class="credential-btn ${failure?'primary':'secondary'} credential-ink" data-credential-act="replace">${credentialGlyph('key',14)}<span>手动更换令牌</span></button><button type="button" class="credential-btn ghost danger credential-ink" data-credential-act="delete">${credentialGlyph('trash',14)}<span>删除凭证</span></button></div>
+      <div class="credential-bar" data-credential-pane="bar">${credentialOAuthHTML('重新授权','',{reauth:true})}<button type="button" class="credential-btn ${failure?'primary':'secondary'} credential-ink" data-credential-act="replace">${credentialGlyph('key',14)}<span>手动更换令牌</span></button><button type="button" class="credential-btn ghost danger credential-ink" data-credential-act="delete">${credentialGlyph('trash',14)}<span>删除凭证</span></button></div>
       <div class="credential-replace is-off" data-credential-pane="form" inert>
         ${credentialFieldHTML({label:'新的个人访问令牌',note:'保存前会校验有效性与权限',name:'secret',placeholder:'粘贴 GitHub 个人访问令牌（PAT）',hint:GIT_TOKEN_REPLACE_HINT})}
         <div class="credential-replace-acts"><button type="button" class="credential-btn ghost credential-ink" data-credential-act="cancel">取消</button><button type="button" class="credential-btn primary credential-ink" data-credential-act="save" disabled>校验并保存</button></div>
@@ -1315,6 +1323,8 @@ function toggleCredentialSecret(button){
 }
 function credentialRowAction(action,row,button){
   const key=row.dataset.credentialRow;
+  if(action==='goto-projects'){switchView('projects');return}
+  if(action==='goto-kb'){switchView('knowledgebase');return}
   if(action==='setup')return openCredentialWizard(key);
   if(action==='verify')return refreshGitTokenStatus({announce:true});
   const gongfeng=key==='gitToken';
