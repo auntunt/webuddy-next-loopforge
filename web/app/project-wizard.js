@@ -127,7 +127,8 @@ async function projectWizardAddRepo(){
   if(!repo||projectWizard!==w)return false;
   w.repo=blankProjectWizardRepo();w.focus='repoUrl';
   renderAll();renderProjectWizard();
-  toast(defaultError||(makeDefault?'仓库已保存，并设为默认仓库':'仓库已保存'),defaultError?'err':'ok');
+  if(typeof CustomEvent==='function'&&typeof window!=='undefined'&&window.dispatchEvent)window.dispatchEvent(new CustomEvent('webuddy:tasks-changed'));
+  toast(defaultError||(makeDefault?'仓库已保存并设为默认，后台已自动开始读取与知识库分析':'仓库已保存，后台已自动开始读取与知识库分析'),defaultError?'err':'ok');
   return true;
 }
 async function projectWizardUploadArchive(){

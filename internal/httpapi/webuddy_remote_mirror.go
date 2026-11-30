@@ -218,15 +218,21 @@ func (d *deps) refreshRemoteRepoMirror(ctx context.Context, r domain.Repository,
 }
 
 func (d *deps) ensureRemoteRepoMirrorAndScan(r domain.Repository, actorUID int64) {
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	lp := d.effectiveKBRepoPath(ctx, r, actorUID, true, false)
+	lp := d.effectiveKBRepoPath(ctx, r, actorUID, true, true)
 	if lp == "" {
 		return
 	}
-	_, hg, hkb, _ := inspectLocalRepo(lp)
-	if !hg || !hkb {
-		svc := webuddykb.NewService()
-		_, _ = svc.Scan(ctx, lp)
+	svc := webuddykb.NewService()
+	_, _ = svc.Scan(ctx, lp)
+	if r.ProjectID != "" {
+		actor := "auto-repo-connect"
+		if d != nil && d.repo != nil && actorUID > 0 {
+			if u, ok := d.repo.User(actorUID); ok && strings.TrimSpace(u.LoginName) != "" {
+				actor = strings.TrimSpace(u.LoginName)
+			}
+		}
+		_ = d.startAsyncKBBatchUpdate(actor, r.ProjectID, 3, "", true)
 	}
 }
