@@ -129,6 +129,12 @@
         <span class="rail-label">环境接入</span>
       </button>
 
+      <!-- 8.5 MCP 接入（Cursor / Claude Code / Codex） -->
+      <button class="rail-btn nav" data-view="guide" data-tooltip="接入 MCP（Cursor / Claude / Codex）" aria-label="接入 MCP">
+        <svg class="agent-icon harness-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/></svg>
+        <span class="rail-label">MCP 接入</span>
+      </button>
+
       <!-- 9. 团队与租户管理 -->
       <button class="rail-btn nav" data-view="platform" data-tooltip="团队管理" aria-label="团队管理">
         <svg class="agent-icon harness-icon" data-icon="users" data-icon-motion="idle" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="9" cy="8" r="3"/><path d="M3 20v-1a6 6 0 0 1 12 0v1"/><path d="M16 5a3 3 0 0 1 0 6"/><path d="M17 14a5 5 0 0 1 4 5v1"/></svg>
@@ -185,7 +191,7 @@
       <button class="nav" data-view="runners"><span class="nav-icon"><svg class="agent-icon harness-icon" data-icon="server" data-icon-motion="idle" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M7 6.5h.01"/><path d="M7 17.5h.01"/></svg></span><span class="nav-label">执行机器</span></button>
       <button class="nav" data-view="dockerfiles" data-nav-match="environments sandboxes" data-nav-icon="layers"><span class="nav-icon"><svg class="agent-icon harness-icon" data-icon="layers" data-icon-motion="idle" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12 3l9 5-9 5-9-5z"/><path d="M3 13l9 5 9-5"/></svg></span><span class="nav-label">环境资产</span></button>
       <p>开放与平台</p>
-      <button class="nav" data-view="guide"><span class="nav-icon"><svg class="agent-icon harness-icon" data-icon="key" data-icon-motion="idle" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="8" cy="15" r="4"/><path d="M10.8 12.2 20 3"/><path d="M16 7l3 3"/><path d="M18 5l2 2"/></svg></span><span class="nav-label">访问密钥</span></button>
+      <button class="nav" data-view="guide"><span class="nav-icon"><svg class="agent-icon harness-icon" data-icon="key" data-icon-motion="idle" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="8" cy="15" r="4"/><path d="M10.8 12.2 20 3"/><path d="M16 7l3 3"/><path d="M18 5l2 2"/></svg></span><span class="nav-label">MCP 接入与密钥</span></button>
       <div id="platformNavGroup" hidden><button class="nav" data-view="platform"><span class="nav-icon"><svg class="agent-icon harness-icon" data-icon="gate" data-icon-motion="idle" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path class="gate-shield" d="M12 3l8 4v5c0 5-3.5 8-8 9-4.5-1-8-4-8-9V7z"/><path class="gate-check agent-check-draw" pathLength="1" d="m9 12 2 2 4-4"/></svg></span><span class="nav-label">平台管理</span></button></div>
       </div>
     </nav>
@@ -208,6 +214,7 @@
       <select id="projectSwitcher" class="select project-global-switch" aria-label="切换项目" title="全局切换项目：需求、执行与交付数据按项目过滤"></select>
     </div>
     <div class="top-actions">
+      <button id="topbarMcpBtn" class="button ghost small" type="button" data-jump="guide" title="30 秒一键接入 Cursor / Claude Code / Codex（Webuddy /mcp/v2）" style="display:inline-flex;align-items:center;gap:4px;font-weight:600;border-color:rgba(91,140,255,.45);color:var(--accent,#3b82f6)">⚡ 接入 MCP</button>
       <div id="langToggle" class="lang-switch" role="radiogroup" aria-label="中文 / English" data-i18n-skip>
         <button type="button" role="radio" data-lang-value="zh" aria-checked="true">中</button>
         <button type="button" role="radio" data-lang-value="en" aria-checked="false">EN</button>
@@ -803,10 +810,10 @@
       <div id="runnersList" class="runner-grid"></div>
     </section>
 
-    <!-- 开放与平台：访问密钥 -->
+    <!-- 开放与平台：MCP 接入与访问密钥 -->
     <section id="guideView" class="view page-view">
       <div class="page-heading">
-        <div><h1>访问密钥</h1><p>生成密钥，给外部 AI 或脚本调用（普通使用无需配置）。</p></div>
+        <div><h1>访问密钥</h1><p>30 秒一键将 Cursor、Claude Code、Codex、WorkBuddy、CodeBuddy 接入 Webuddy MCP（/mcp/v2），并管理个人访问密钥。</p></div>
       </div>
       <div id="accessBody"></div>
     </section>

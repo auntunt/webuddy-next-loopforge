@@ -239,10 +239,10 @@
         }).join('')
       : '<div class="wb-subtitle">未发现新项目</div>';
 
-    const mcpUrl = location.origin + '/api/webuddy/kb/mcp';
+    const mcpUrl = location.origin + '/mcp/v2';
     const mcpSnippet = JSON.stringify({
       mcpServers: {
-        'webuddy-kb': {
+        webuddy: {
           url: mcpUrl,
           headers: { Authorization: 'Bearer <替换为访问密钥>' },
         },
@@ -252,14 +252,36 @@
     root.innerHTML =
       '<div class="wb-page">' +
         '<div class="wb-header">' +
-          '<div><h1>环境接入</h1><p class="wb-subtitle">看红绿灯，点一下就能挂载项目和切换机器。</p></div>' +
+          '<div><h1>环境接入</h1><p class="wb-subtitle">一键接入 Cursor / Claude Code / Codex（MCP v2），并挂载项目和切换执行机器。</p></div>' +
           '<div class="wb-actions">' +
+            '<button type="button" class="button primary" data-ob-jump="guide">⚡ 接入 MCP</button>' +
             '<button type="button" class="button ghost" data-ob-jump="runners">+ 连接新电脑</button>' +
             '<button type="button" class="button ghost" id="wbEnvRefresh"' + (envState.loading ? ' disabled' : '') + '>' + (envState.loading ? '刷新中…' : '刷新') + '</button>' +
           '</div>' +
         '</div>' +
 
         statusBanner +
+
+        '<div class="wb-panel" style="border-color:rgba(91,140,255,.35);background:linear-gradient(135deg,rgba(91,140,255,.06),transparent)">' +
+          '<div class="wb-item-top" style="margin-bottom:8px;flex-wrap:wrap;gap:8px">' +
+            '<div>' +
+              '<h3 style="margin:0">⚡ 接入外部 AI 编程工具（Webuddy MCP v2）</h3>' +
+              '<div class="wb-subtitle" style="margin-top:4px">支持 <b>Cursor</b>、<b>Claude Code</b>、<b>Codex</b>、<b>WorkBuddy</b>、<b>CodeBuddy</b>：跨工具共享上下文、查业务图谱、代码审查与真机回归。</div>' +
+            '</div>' +
+            '<div class="wb-actions">' +
+              '<button type="button" class="button primary" data-ob-jump="guide">⚡ 30 秒一键生成接入配置 →</button>' +
+            '</div>' +
+          '</div>' +
+          '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12.5px;color:var(--muted,#64748b)">' +
+            '<span>MCP 端点：</span><code style="padding:2px 8px;border-radius:6px;background:rgba(15,23,42,.06)">' + esc(mcpUrl) + '</code>' +
+            '<button type="button" class="button ghost small" id="wbObCopyMcpUrl">复制端点</button>' +
+            '<button type="button" class="button ghost small" id="wbObCopyMcp">复制 JSON 模板</button>' +
+          '</div>' +
+          '<details style="margin-top:8px;cursor:pointer">' +
+            '<summary style="font-size:12px;color:var(--muted,#64748b)">查看手动配置模板（推荐点上方「一键生成接入配置」自动填入密钥）</summary>' +
+            '<pre class="wb-code" style="margin-top:6px">' + esc(mcpSnippet) + '</pre>' +
+          '</details>' +
+        '</div>' +
 
         '<div><h3 style="margin:6px 0 10px">1. 我的电脑与 AI 工具</h3>' + machinesHtml + '</div>' +
 
@@ -278,15 +300,6 @@
               ).join('') +
             '</div>'
           : '') +
-
-        '<details class="wb-panel" style="cursor:pointer">' +
-          '<summary style="font-weight:600;font-size:13px">高级：给外部 AI 工具接入知识库（普通使用无需配置）</summary>' +
-          '<div style="margin-top:10px;display:flex;gap:8px;margin-bottom:8px">' +
-            '<button type="button" class="button ghost small" data-ob-jump="guide">生成密钥</button>' +
-            '<button type="button" class="button primary small" id="wbObCopyMcp">复制配置</button>' +
-          '</div>' +
-          '<pre class="wb-code">' + esc(mcpSnippet) + '</pre>' +
-        '</details>' +
       '</div>';
 
     root.querySelector('#wbEnvRefresh')?.addEventListener('click', loadOnboardingView);
@@ -382,8 +395,11 @@
       });
     });
 
+    root.querySelector('#wbObCopyMcpUrl')?.addEventListener('click', () => {
+      navigator.clipboard?.writeText(mcpUrl).then(() => notify('已复制 MCP 端点：' + mcpUrl)).catch(() => notify(mcpUrl));
+    });
     root.querySelector('#wbObCopyMcp')?.addEventListener('click', () => {
-      navigator.clipboard?.writeText(mcpSnippet).then(() => notify('已复制配置')).catch(() => notify(mcpUrl));
+      navigator.clipboard?.writeText(mcpSnippet).then(() => notify('已复制配置模板')).catch(() => notify(mcpUrl));
     });
   }
 

@@ -24,7 +24,7 @@ function accessMcpAgentPrompt(spec,base,token){
   if(!token||token==='<YOUR_PERSONAL_TOKEN>')return '';
   const endpoint = `${base}/mcp/v2`;
   const instructions = window.lfT(
-    `请为 ${spec.label} 接入 Webuddy 2.0 松耦合 MCP（/mcp/v2，含 9 个正交工具：context_save/get、kb_search/impact/chain、review_run/get、verify_run/get）。请将下方配置写入 ${spec.location} 并用 tools/list 验证连接。`,
+    `请为 ${spec.label} 接入 Webuddy 2.0 松耦合 MCP（/mcp/v2，含 10 个工具：context_save/get/list、kb_search/impact/chain、review_run/get、verify_replay/get）。请将下方配置写入 ${spec.location} 并用 tools/list 验证连接。`,
     `Connect ${spec.label} to Webuddy 2.0 MCP v2 (${endpoint}). Apply the config below to ${spec.location} and verify with tools/list.`
   );
   return `${instructions}\n\nENDPOINT = ${endpoint}\n\n${spec.code}`;
@@ -137,8 +137,8 @@ function accessTokenSetupHTML(token){
     <div class="token-setup-layout">
       <div class="token-setup-intro">
         <div class="token-created">${huiIcon('check')}访问密钥已创建</div>
-        <h2 id="token-setup-title" tabindex="-1">30 秒接入 Webuddy /mcp/v2（松耦合 9 工具）</h2>
-        <p>无需改变原有研发工具习惯，不绑定特定工作流；挂入即可跨 Agent 共享需求上下文、查 TMH 业务图谱与影响面、跑深度审查与真机回归。</p>
+        <h2 id="token-setup-title" tabindex="-1">30 秒接入 Webuddy MCP（/mcp/v2）</h2>
+        <p>无需改变原有研发工具习惯：挂入即可跨工具共享上下文、查业务图谱与影响面、跑代码审查与真机回归。</p>
         <fieldset class="token-client-picker">
           <legend>选择 AI 客户端</legend>
           <div class="token-client-options">
@@ -274,6 +274,29 @@ function renderAccessTokens(openCreate=false){
   const projectOpts = (state.data?.projects || []).map(p => `<option value="${escapeHTML(p.id)}">${escapeHTML(p.name || p.id)}</option>`).join('');
   const todayTag = new Date().toISOString().slice(5, 10);
   const defaultTokenName = `我的 AI 协作密钥 ${todayTag}`;
+  const mcpEndpoint = `${getPublicBaseURL()}/mcp/v2`;
+  const preClients = [['cursor','Cursor'], ['claude','Claude Code'], ['codex','Codex'], ['workbuddy','WorkBuddy'], ['codebuddy','CodeBuddy']];
+  let selectedPreClient = state.accessClient;
+  if (!selectedPreClient) { try { selectedPreClient = localStorage.getItem('wb_access_client') || 'cursor'; } catch (_) { selectedPreClient = 'cursor'; } }
+  const preConnectHero = reveal ? '' : `<section class="access-card" style="margin-bottom:14px;padding:16px 18px;border:1px solid rgba(91,140,255,.35);border-radius:12px;background:linear-gradient(135deg,rgba(91,140,255,.07),transparent)">
+    <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:12px">
+      <div>
+        <h2 style="margin:0 0 4px;font-size:16px">⚡ 3 步接入 Webuddy MCP</h2>
+        <p style="margin:0;font-size:13px;color:var(--muted,#64748b)">① 选好你要接入的 AI 工具 → ② 点下方「⚡ 一键生成接入配置」→ ③ Cursor 点一键安装，Claude Code / Codex 复制一行命令回车即可。</p>
+      </div>
+      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:12px">
+        <span style="color:var(--muted,#64748b)">接入地址：</span>
+        <code style="padding:3px 8px;border-radius:6px;background:rgba(15,23,42,.08)">${escapeHTML(mcpEndpoint)}</code>
+        <button type="button" class="button ghost small" data-copy-mcp-endpoint>复制地址</button>
+      </div>
+    </div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+      ${preClients.map(([id, label]) => `<button type="button" class="button ${selectedPreClient === id ? 'primary' : 'ghost'} small" data-preselect-client="${id}" style="display:inline-flex;align-items:center;gap:6px">
+        <img src="/images/credentials/${id === 'workbuddy' ? 'codebuddy' : id}.svg" width="15" height="15" alt="">
+        <span>${label}</span>
+      </button>`).join('')}
+    </div>
+  </section>`;
   const form = `<form id="accessTokenForm" class="token-create-form" style="display:flex;flex-direction:column;gap:10px">
     <div style="display:flex;gap:10px;align-items:flex-end;flex-wrap:wrap">
       <label style="flex:1;min-width:220px">密钥名称（已自动填好，可直接点右侧按钮）<input class="input" name="name" required maxlength="128" value="${escapeHTML(defaultTokenName)}" placeholder="例如：我的 Cursor 密钥"></label>
@@ -297,17 +320,26 @@ function renderAccessTokens(openCreate=false){
       </div>
     </details>
   </form>`;
-  body.innerHTML = `${reveal}
+  body.innerHTML = `${reveal}${preConnectHero}
     <section class="token-manager" aria-labelledby="token-list-title">
       ${reveal ? '' : form}
       <div class="token-list-heading">
         <h2 id="token-list-title">我的访问密钥</h2>
         <span>${activeCount} 个可用</span>
       </div>
-      <div class="token-list">${rows || '<div class="token-empty">还没有访问密钥，创建后即可接入 REST API 和 MCP。</div>'}</div>
+      <div class="token-list">${rows || '<div class="token-empty">还没有访问密钥，点击上方「⚡ 一键生成接入配置」即可接入 Cursor / Claude Code / Codex。</div>'}</div>
       ${reveal ? `<details class="token-create-more"><summary class="button ghost small">${huiIcon('plus')}创建新密钥</summary>${form}</details>` : ''}
     </section>`;
   if(reveal) bindAccessTokenSetup(body.querySelector('.token-reveal'),state.revealedToken);
+  body.querySelector('[data-copy-mcp-endpoint]')?.addEventListener('click', () => copyText(mcpEndpoint, '已复制 MCP 接入地址：' + mcpEndpoint));
+  body.querySelectorAll('[data-preselect-client]').forEach(btn => {
+    btn.onclick = () => {
+      const id = btn.dataset.preselectClient;
+      state.accessClient = id;
+      try { localStorage.setItem('wb_access_client', id); } catch (_) {}
+      renderAccessTokens();
+    };
+  });
   body.querySelector('#accessTokenForm')?.addEventListener('submit',createPersonalToken);
   body.querySelectorAll('[data-revoke-token]').forEach(b=>b.onclick=()=>revokePersonalToken(b.dataset.revokeToken));
   window.AgentFlowHarnessIcons?.hydrate(body);
@@ -339,12 +371,15 @@ async function revokePersonalToken(id){
 
 let commandMatches=[],commandSelectedIndex=0;
 function commandCatalog(){
-  const pages=[['collaboration','AI 工作台','和 AI 对话，派发与跟进任务'],['issues','需求列表','查看进度，触发或重试'],['approvals','待我确认','批准或退回卡住的需求'],['observability','统计','用量分析 · Token 与质量'],['settings','个人配置','账号、模型与执行凭据'],['projects','项目配置','项目、成员和仓库'],['bots','通道管理','企业微信单聊或群聊通知通道'],['sops','流程模板','Issue 修复与需求开发'],['runs','运行记录','查看节点日志和产物'],['aiSchedules','定时任务','提示词任务、SOP 触发与共享任务'],['agents','角色定义','管理角色和能力资产'],['mcp','能力资产 · MCP','添加项目级或个人 MCP'],['rules','能力资产 · 规则','当前项目的行为与执行约束'],['skills','能力资产 · 技能','当前项目的技能和附加文件'],['runners','执行机器','用自己的电脑或 CVM 跑任务'],['dockerfiles','环境资产 · Dockerfile','管理项目容器构建定义'],['environments','环境资产 · 安装脚本','管理隔离环境的工具安装脚本'],['sandboxes','环境资产 · 沙箱','管理项目运行隔离策略'],['guide','访问密钥','创建和撤销访问密钥']].map(([view,title,meta])=>({kind:'页面',title,meta,action:()=>switchView(view)}));
+  const pages=[['collaboration','AI 工作台','和 AI 对话，派发与跟进任务'],['issues','需求列表','查看进度，触发或重试'],['approvals','待我确认','批准或退回卡住的需求'],['observability','统计','用量分析 · Token 与质量'],['settings','个人配置','账号、模型与执行凭据'],['projects','项目配置','项目、成员和仓库'],['bots','通道管理','企业微信单聊或群聊通知通道'],['sops','流程模板','Issue 修复与需求开发'],['runs','运行记录','查看节点日志和产物'],['aiSchedules','定时任务','提示词任务、SOP 触发与共享任务'],['agents','角色定义','管理角色和能力资产'],['mcp','能力资产 · MCP','添加项目级或个人 MCP'],['rules','能力资产 · 规则','当前项目的行为与执行约束'],['skills','能力资产 · 技能','当前项目的技能和附加文件'],['runners','执行机器','用自己的电脑或 CVM 跑任务'],['dockerfiles','环境资产 · Dockerfile','管理项目容器构建定义'],['environments','环境资产 · 安装脚本','管理隔离环境的工具安装脚本'],['sandboxes','环境资产 · 沙箱','管理项目运行隔离策略'],['guide','MCP 接入与访问密钥','30 秒接入 Cursor / Claude Code / Codex（/mcp/v2），管理访问密钥']].map(([view,title,meta])=>({kind:'页面',title,meta,action:()=>switchView(view)}));
   const issues=(state.data.issues||[]).map(i=>({kind:'需求',title:i.title,meta:`${i.priority||'—'} · ${issueStatusLabel(i.status)}`,action:()=>openIssueDetail(i.id)}));
   const runs=sopRuns(state.data.runs).map(r=>({kind:'运行',title:runIssueTitle(r),meta:`${runDisplayStatus(r)} · ${r.workflowSnapshot?.name||r.workflowId}`,action:()=>openRunFromId(r.id)}));
   const sops=catalogWorkflows().map(w=>({kind:'SOP',title:w.name,meta:`${w.status==='published'?'已发布':'草稿'} · ${w.nodes?.length||0} 个节点`,action:()=>{state.workflow=clone(w);state.selectedNode=null;switchView('flow')}}));
   const agents=(state.data.agents||[]).map(a=>({kind:'Agent',title:a.name,meta:a.description||a.id,action:()=>{switchView('agents');openAgentWizard(a)}}));
-  const actions=[{kind:'操作',title:'新建 SOP',meta:'创建流程草稿',action:openSOPWizard}];
+  const actions=[
+    {kind:'操作',title:'⚡ 接入 MCP（Cursor / Claude Code / Codex）',meta:'一键生成 /mcp/v2 配置与命令',action:()=>switchView('guide')},
+    {kind:'操作',title:'新建 SOP',meta:'创建流程草稿',action:openSOPWizard},
+  ];
   return [...actions,...pages,...issues,...runs,...sops,...agents];
 }
 function openCommandPalette(){const host=$('#commandPalette');host.hidden=false;$('#commandSearch').value='';renderCommandResults();requestAnimationFrame(()=>$('#commandSearch').focus())}
