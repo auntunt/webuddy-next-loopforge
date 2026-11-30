@@ -230,6 +230,12 @@ func (s *Service) githubCreateBranchPR(localProjectID, project, branch, target, 
 		return domain.DeliveryMR{}, err
 	}
 	if found && p.State != "closed" {
+		if strings.TrimSpace(description) != "" {
+			var updated githubPull
+			if uerr := g.request("PATCH", fmt.Sprintf("/pulls/%d", p.Number), map[string]any{"body": description}, &updated); uerr == nil && updated.Number > 0 {
+				p = updated
+			}
+		}
 		return p.delivery(project), nil
 	}
 	if strings.TrimSpace(title) == "" {

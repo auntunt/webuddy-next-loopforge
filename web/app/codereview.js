@@ -609,11 +609,12 @@
     }
 
     const requirePeer = !!(crState.detail && crState.detail.peerReviewRequired);
-    // Keep latest current feedback per actor (mirrors backend evaluateReviewState)
+    // Keep latest decisive (non-comment) current feedback per actor (mirrors backend evaluateReviewState)
     const latestCurrentByActor = new Map();
     if (!isStale) {
       feedbacks.forEach(fb => {
         if (!fb.current) return;
+        if (normalizeFbDecision(fb) === 'comment') return;
         const ak = String(fb.actor || fb.id || '').trim().toLowerCase();
         if (!latestCurrentByActor.has(ak)) latestCurrentByActor.set(ak, fb);
       });
@@ -1948,14 +1949,29 @@
       const origText = btn.textContent;
       btn.textContent = '提交中…';
       try {
-        const res = await reqJSON('/api/codereview/reviews/' + encodeURIComponent(rev.id) + '/deliver-pr', {
-          method: 'POST',
-          body: JSON.stringify({ sourceBranch: srcBranch, title: rev.title }),
-        });
+        let res;
+        try {
+          res = await reqJSON('/api/codereview/reviews/' + encodeURIComponent(rev.id) + '/deliver-pr', {
+            method: 'POST',
+            body: JSON.stringify({ sourceBranch: srcBranch, title: rev.title }),
+          });
+        } catch (firstErr) {
+          if (!srcBranch && String(firstErr.message || '').includes('源分支名')) {
+            const manualBranch = window.prompt('请输入要提交 PR 的源分支名（例如 feature/fix-1）：', '');
+            if (!manualBranch || !manualBranch.trim()) throw firstErr;
+            res = await reqJSON('/api/codereview/reviews/' + encodeURIComponent(rev.id) + '/deliver-pr', {
+              method: 'POST',
+              body: JSON.stringify({ sourceBranch: manualBranch.trim(), title: rev.title }),
+            });
+          } else {
+            throw firstErr;
+          }
+        }
         if (res.mode === 'pr_created') {
-          const url = res.mr && res.mr.url;
+          const url = (res.mr && res.mr.url) || res.deliveredPr || '';
           notify('✅ ' + (res.message || 'PR/MR 已创建') + (url ? '：' + url : ''));
-          if (url) window.open(url, '_blank', 'noopener,noreferrer');
+          if (url && url.startsWith('http')) window.open(url, '_blank', 'noopener,noreferrer');
+          await loadCodeReviewView();
         } else if (res.mode === 'patch_only') {
           notify('📦 ' + (res.message || '本地仓库已切换为交付 Patch 下载'));
           if (res.patchUrl) {

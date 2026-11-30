@@ -462,11 +462,12 @@ func ParseBatchDiagnosis(raw string) (BatchDiagnosis, error) {
 
 // RunAutomatedReviewInput triggers a real batched AI code review via a CLI executor.
 type RunAutomatedReviewInput struct {
-	ProjectID      string `json:"projectId"`
-	IssueID        string `json:"issueId"`
-	RunID          string `json:"runId"`
-	ParentReviewID string `json:"parentReviewId,omitempty"`
-	Title          string `json:"title"`
+	ProjectID          string `json:"projectId"`
+	IssueID            string `json:"issueId"`
+	RunID              string `json:"runId"`
+	ParentReviewID     string `json:"parentReviewId,omitempty"`
+	RequirementContext string `json:"requirementContext,omitempty"`
+	Title              string `json:"title"`
 	RepoPath       string `json:"repoPath"`
 	BaseRef        string `json:"baseRef"`
 	HeadRef        string `json:"headRef"`
@@ -638,11 +639,14 @@ func (s *Service) RunAutomatedReviewWithProgress(ctx context.Context, input RunA
 				if fb.Binding != parentRec.Binding {
 					continue
 				}
+				if NormalizeFeedbackDecision(fb) == "comment" {
+					continue
+				}
 				ak := strings.ToLower(strings.TrimSpace(fb.Actor))
 				if ak == "" {
 					continue
 				}
-				// Rows are ordered DESC by created_at; first seen is latest.
+				// Rows are ordered DESC by created_at; first seen decisive feedback is latest.
 				if _, exists := latestByActor[ak]; !exists {
 					latestByActor[ak] = fb
 				}
@@ -730,8 +734,13 @@ func (s *Service) RunAutomatedReviewWithProgress(ctx context.Context, input RunA
 				extraCtx.WriteString("- " + sig + "\n")
 			}
 		}
+		if strings.TrimSpace(input.RequirementContext) != "" {
+			extraCtx.WriteString("\n\n【原需求目标与防回避红线】\n")
+			extraCtx.WriteString(strings.TrimSpace(input.RequirementContext))
+			extraCtx.WriteString("\n请严格核对本轮改动是否真正解决了上述原需求；严禁通过删除功能代码、弱化校验或绕开核心逻辑来“消除报错”——若发现新方案回避了原需求或未实现核心要求，必须判定为阻断（blocking / fail）！\n")
+		}
 		if len(prevBlocking) > 0 {
-			extraCtx.WriteString("\n\n【上一轮未解决阻断项（请重点核对本轮是否已修复）】\n")
+			extraCtx.WriteString("\n\n【上一轮未解决阻断项与人工打回清单（请重点核对本轮是否已真正修复，而非删代码回避）】\n")
 			for idx, pb := range prevBlocking {
 				fmt.Fprintf(&extraCtx, "%d. %s\n", idx+1, pb)
 			}

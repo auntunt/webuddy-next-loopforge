@@ -620,6 +620,17 @@ func (h *codeReviewHandlers) buildReworkBrief(ctx context.Context, detail codere
 	fmt.Fprintf(&b, "- **标题**：%s\n", rec.Title)
 	if rec.IssueID != "" {
 		fmt.Fprintf(&b, "- **关联工单**：`%s`\n", rec.IssueID)
+		if h.repo != nil {
+			if iss, ok := h.repo.Issue(rec.IssueID); ok {
+				fmt.Fprintf(&b, "- **原需求目标（返工严禁回避）**：%s\n", strings.TrimSpace(iss.Title))
+				if desc := strings.TrimSpace(iss.Description); desc != "" {
+					if len([]rune(desc)) > 400 {
+						desc = string([]rune(desc)[:400]) + "…"
+					}
+					fmt.Fprintf(&b, "  > %s\n", strings.ReplaceAll(desc, "\n", "\n  > "))
+				}
+			}
+		}
 	}
 	fmt.Fprintf(&b, "- **当前状态**：`%s`（%s）\n", eval.State, eval.Reason)
 	if eval.RejectedBy != "" {

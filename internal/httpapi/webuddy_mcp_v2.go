@@ -830,16 +830,30 @@ func (h *webuddyMCPv2Handlers) dispatchTool(
 			baseRef = "HEAD~1"
 		}
 		headRef := firstNonEmpty(strArg("headRef"), "HEAD")
+		issueID := strArg("issueId")
+		reqCtx := ""
+		if issueID != "" && h.repo != nil {
+			if iss, ok := h.repo.Issue(issueID); ok {
+				reqCtx = fmt.Sprintf("关联需求 [%s] %s\n%s", iss.ID, strings.TrimSpace(iss.Title), strings.TrimSpace(iss.Description))
+			}
+		} else if parentReviewID != "" && h.codeReview != nil && h.codeReview.svc != nil && h.repo != nil {
+			if pdet, perr := h.codeReview.svc.GetReview(parentReviewID); perr == nil && pdet.Review.IssueID != "" {
+				if iss, ok := h.repo.Issue(pdet.Review.IssueID); ok {
+					reqCtx = fmt.Sprintf("关联需求 [%s] %s\n%s", iss.ID, strings.TrimSpace(iss.Title), strings.TrimSpace(iss.Description))
+				}
+			}
+		}
 		rec, err := h.codeReview.svc.RunAutomatedReview(ctx, codereview.RunAutomatedReviewInput{
-			ProjectID:      tgt.ProjectID,
-			IssueID:        strArg("issueId"),
-			RunID:          strArg("runId"),
-			ParentReviewID: parentReviewID,
-			RepoPath:       tgt.RepoPath,
-			BaseRef:        baseRef,
-			HeadRef:        headRef,
-			Title:          strArg("title"),
-			Writer:         actor,
+			ProjectID:          tgt.ProjectID,
+			IssueID:            issueID,
+			RunID:              strArg("runId"),
+			ParentReviewID:     parentReviewID,
+			RequirementContext: reqCtx,
+			RepoPath:           tgt.RepoPath,
+			BaseRef:            baseRef,
+			HeadRef:            headRef,
+			Title:              strArg("title"),
+			Writer:             actor,
 		}, actor, h.codeReview.diagnoser)
 		if err != nil {
 			return nil, tgt.ProjectID, headRef, err

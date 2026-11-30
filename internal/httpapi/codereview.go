@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"os/exec"
 	"runtime"
 	"strconv"
 	"strings"
@@ -265,6 +266,14 @@ func (h *codeReviewHandlers) onReviewChangesRequested(ctx context.Context, detai
 			CreatedAt:  time.Now().UTC(),
 		}
 		_ = h.repo.PutComment(comment)
+		// Reopen the linked requirement back to in_progress so a rejected approach never drops the requirement.
+		_, _ = h.repo.PatchIssue(detail.Review.IssueID, func(iss *domain.Issue) error {
+			st := strings.ToLower(strings.TrimSpace(iss.Status))
+			if st == "" || st == "review" || st == "in_review" || st == "done" || st == "delivered" || st == "todo" || st == "open" {
+				iss.Status = "in_progress"
+			}
+			return nil
+		})
 	}
 	if detail.Review.ProjectID != "" {
 		_, _ = defaultMCPv2Store.saveContext(
@@ -277,6 +286,23 @@ func (h *codeReviewHandlers) onReviewChangesRequested(ctx context.Context, detai
 			"webuddy-review",
 		)
 	}
+}
+
+func (h *codeReviewHandlers) issueRequirementContext(issueID string) string {
+	if strings.TrimSpace(issueID) == "" || h.repo == nil {
+		return ""
+	}
+	iss, ok := h.repo.Issue(strings.TrimSpace(issueID))
+	if !ok {
+		return ""
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "关联需求 [%s] %s", iss.ID, strings.TrimSpace(iss.Title))
+	if desc := strings.TrimSpace(iss.Description); desc != "" {
+		b.WriteString("\n需求说明与验收目标：\n")
+		b.WriteString(desc)
+	}
+	return b.String()
 }
 
 // POST /api/codereview/reviews/:id/rereview
@@ -311,11 +337,12 @@ func (h *codeReviewHandlers) rereview(c *gin.Context) {
 		actor = "anonymous"
 	}
 	input := codereview.RunAutomatedReviewInput{
-		ProjectID:      pid,
-		IssueID:        parentDetail.Review.IssueID,
-		RunID:          parentDetail.Review.RunID,
-		ParentReviewID: parentDetail.Review.ID,
-		Title:          parentDetail.Review.Title,
+		ProjectID:          pid,
+		IssueID:            parentDetail.Review.IssueID,
+		RunID:              parentDetail.Review.RunID,
+		ParentReviewID:     parentDetail.Review.ID,
+		RequirementContext: h.issueRequirementContext(parentDetail.Review.IssueID),
+		Title:              parentDetail.Review.Title,
 		RepoPath:       parentDetail.Review.RepoPath,
 		BaseRef:        parentDetail.Review.BaseCommit,
 		HeadRef:        strings.TrimSpace(req.HeadRef),
@@ -428,6 +455,9 @@ func (h *codeReviewHandlers) runAutomated(c *gin.Context) {
 		return
 	}
 	input.ProjectID = pid
+	if strings.TrimSpace(input.RequirementContext) == "" && strings.TrimSpace(input.IssueID) != "" {
+		input.RequirementContext = h.issueRequirementContext(input.IssueID)
+	}
 	actor, _ := h.actor(c.Request)
 	if actor == "" {
 		actor = "anonymous"
@@ -628,13 +658,16 @@ func (h *codeReviewHandlers) evaluateReviewState(ctx context.Context, detail cod
 	}
 
 	enforcePeerReview := authRequired()
-	// Group current feedbacks by actor (rows are ordered DESC by created_at; first seen is latest).
-	// This allows a reviewer to correct a misjudgment on the same snapshot while keeping audit history,
-	// and aligns gate semantics with FeedbackSummary.
+	// Group current decisive feedbacks by actor (rows are ordered DESC by created_at; first seen is latest).
+	// Comment-only feedbacks are skipped so a follow-up comment NEVER overwrites a prior request_changes or approve!
 	latestByActor := make(map[string]domain.CodeReviewFeedback)
 	var latestList []domain.CodeReviewFeedback
 	for _, fb := range detail.Feedback {
 		if !fb.Current {
+			continue
+		}
+		fb.Decision = codereview.NormalizeFeedbackDecision(fb)
+		if fb.Decision == "comment" {
 			continue
 		}
 		ak := strings.ToLower(strings.TrimSpace(fb.Actor))
@@ -644,7 +677,6 @@ func (h *codeReviewHandlers) evaluateReviewState(ctx context.Context, detail cod
 		if _, exists := latestByActor[ak]; exists {
 			continue
 		}
-		fb.Decision = codereview.NormalizeFeedbackDecision(fb)
 		latestByActor[ak] = fb
 		latestList = append(latestList, fb)
 	}
@@ -910,20 +942,28 @@ func (h *codeReviewHandlers) deliverPR(c *gin.Context) {
 		title = "Webuddy 交付变更"
 	}
 
-	// Resolve remote project & default target branch from project repositories.
+	// Resolve remote project & default target branch matching the exact reviewed repository first.
 	remoteProject := ""
 	defaultTarget := strings.TrimSpace(input.TargetBranch)
+	revRepoClean := strings.TrimRight(strings.TrimSpace(detail.Review.RepoPath), "/")
 	if h.repo != nil && pid != "" {
 		for _, r := range h.repo.Repositories() {
-			if r.ProjectID != pid {
+			if r.ProjectID != pid || strings.TrimSpace(r.GongfengProjectID) == "" {
 				continue
 			}
-			if rp := strings.TrimSpace(r.GongfengProjectID); rp != "" {
-				remoteProject = rp
+			localClean := strings.TrimRight(strings.TrimSpace(r.LocalPath), "/")
+			if revRepoClean != "" && localClean == revRepoClean {
+				remoteProject = strings.TrimSpace(r.GongfengProjectID)
 				if defaultTarget == "" && strings.TrimSpace(r.DefaultBranch) != "" {
 					defaultTarget = strings.TrimSpace(r.DefaultBranch)
 				}
 				break
+			}
+			if remoteProject == "" {
+				remoteProject = strings.TrimSpace(r.GongfengProjectID)
+				if defaultTarget == "" && strings.TrimSpace(r.DefaultBranch) != "" {
+					defaultTarget = strings.TrimSpace(r.DefaultBranch)
+				}
 			}
 		}
 	}
@@ -945,6 +985,14 @@ func (h *codeReviewHandlers) deliverPR(c *gin.Context) {
 			srcBranch = strings.TrimSpace(run.Repository.WorkBranch)
 		}
 	}
+	if srcBranch == "" && revRepoClean != "" {
+		if out, gerr := exec.CommandContext(c.Request.Context(), "git", "-C", revRepoClean, "symbolic-ref", "--short", "HEAD").Output(); gerr == nil {
+			cand := strings.TrimSpace(string(out))
+			if cand != "" && cand != defaultTarget && cand != "main" && cand != "master" {
+				srcBranch = cand
+			}
+		}
+	}
 	if srcBranch == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "请填写要提交 PR 的源分支名（例如 feature/...）"})
 		return
@@ -962,11 +1010,140 @@ func (h *codeReviewHandlers) deliverPR(c *gin.Context) {
 		c.JSON(http.StatusBadGateway, gin.H{"error": "创建远端 PR/MR 失败: " + err.Error()})
 		return
 	}
+	prRef := strings.TrimSpace(mr.URL)
+	if prRef == "" && mr.IID > 0 {
+		prRef = fmt.Sprintf("%s#%d", mr.Project, mr.IID)
+	}
+	if prRef != "" {
+		updatedRec := detail.Review
+		updatedRec.DeliveredPR = prRef
+		_ = h.repo.PutCodeReview(updatedRec)
+		if updatedRec.IssueID != "" {
+			_, _ = h.repo.PatchIssue(updatedRec.IssueID, func(iss *domain.Issue) error {
+				iss.DeliveryMRURL = prRef
+				if strings.ToLower(strings.TrimSpace(iss.Status)) == "in_progress" {
+					iss.Status = "review"
+				}
+				return nil
+			})
+		}
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"mode":        "pr_created",
 		"mr":          mr,
+		"deliveredPr": prRef,
 		"description": desc,
-		"message":     "已创建 PR/MR（未自动合并），并附带 Webuddy 代码审查与人工签收凭证。",
+		"message":     "已创建/更新 PR/MR（未自动合并），并附带 Webuddy 代码审查与人工签收凭证。",
+	})
+}
+
+// POST /api/codereview/reviews/:id/merge-pr
+// Human-only gated PR merge: verifies human caller, delivery gate pass, and branch HEAD
+// match before merging the PR on GitHub/Gongfeng and closing the linked Issue as delivered.
+func (h *codeReviewHandlers) mergePR(c *gin.Context) {
+	id := strings.TrimSpace(c.Param("id"))
+	detail, err := h.svc.GetReview(id)
+	if err != nil {
+		render(c, detail, err)
+		return
+	}
+	_, isHuman := h.actor(c.Request)
+	if !isHuman || c.GetHeader("X-Webuddy-Executor") != "" || strings.HasPrefix(strings.ToLower(strings.TrimSpace(c.GetHeader("Authorization"))), "bearer ") {
+		c.JSON(http.StatusForbidden, gin.H{"error": "PR 合并必须由团队成员人工触发，外部 Agent / API Token 无权自动合并代码"})
+		return
+	}
+	pid := strings.TrimSpace(detail.Review.ProjectID)
+	if authRequired() {
+		if pid == "" || !h.requireProjectWriter(c, pid) {
+			return
+		}
+	}
+	var input struct {
+		SourceBranch string `json:"sourceBranch"`
+		TargetBranch string `json:"targetBranch"`
+		Title        string `json:"title"`
+	}
+	_ = c.ShouldBindJSON(&input)
+	if !h.evaluateDeliveryGate(c, detail) {
+		return
+	}
+	remoteProject := ""
+	defaultTarget := strings.TrimSpace(input.TargetBranch)
+	revRepoClean := strings.TrimRight(strings.TrimSpace(detail.Review.RepoPath), "/")
+	if h.repo != nil && pid != "" {
+		for _, r := range h.repo.Repositories() {
+			if r.ProjectID != pid || strings.TrimSpace(r.GongfengProjectID) == "" {
+				continue
+			}
+			if revRepoClean != "" && strings.TrimRight(strings.TrimSpace(r.LocalPath), "/") == revRepoClean {
+				remoteProject = strings.TrimSpace(r.GongfengProjectID)
+				if defaultTarget == "" && strings.TrimSpace(r.DefaultBranch) != "" {
+					defaultTarget = strings.TrimSpace(r.DefaultBranch)
+				}
+				break
+			}
+			if remoteProject == "" {
+				remoteProject = strings.TrimSpace(r.GongfengProjectID)
+				if defaultTarget == "" && strings.TrimSpace(r.DefaultBranch) != "" {
+					defaultTarget = strings.TrimSpace(r.DefaultBranch)
+				}
+			}
+		}
+	}
+	if remoteProject == "" || h.sync == nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "当前项目未绑定远端 GitHub/工蜂仓库，无法执行远端 PR 合并"})
+		return
+	}
+	srcBranch := strings.TrimSpace(input.SourceBranch)
+	if srcBranch == "" && detail.Review.RunID != "" && h.repo != nil {
+		if run, ok := h.repo.Run(detail.Review.RunID); ok && strings.TrimSpace(run.Repository.WorkBranch) != "" {
+			srcBranch = strings.TrimSpace(run.Repository.WorkBranch)
+		}
+	}
+	if srcBranch == "" && revRepoClean != "" {
+		if out, gerr := exec.CommandContext(c.Request.Context(), "git", "-C", revRepoClean, "symbolic-ref", "--short", "HEAD").Output(); gerr == nil {
+			srcBranch = strings.TrimSpace(string(out))
+		}
+	}
+	if srcBranch == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请指定要合并的源分支名"})
+		return
+	}
+	if defaultTarget == "" {
+		defaultTarget = "main"
+	}
+	if okBranch, branchReason := h.svc.VerifyBranchHead(c.Request.Context(), detail.Review, srcBranch); !okBranch {
+		c.JSON(http.StatusConflict, gin.H{"error": branchReason, "blocked": true})
+		return
+	}
+	desc := buildReviewPREvidenceBody(detail, authRequired())
+	title := strings.TrimSpace(input.Title)
+	if title == "" {
+		title = strings.TrimSpace(detail.Review.Title)
+	}
+	mrURL, merr := h.sync.EnsureAndMergeBranchMR(remoteProject, srcBranch, defaultTarget, title, desc)
+	if merr != nil {
+		c.JSON(http.StatusBadGateway, gin.H{"error": "合并远端 PR/MR 失败: " + merr.Error()})
+		return
+	}
+	updatedRec := detail.Review
+	if strings.TrimSpace(mrURL) != "" {
+		updatedRec.DeliveredPR = strings.TrimSpace(mrURL)
+		_ = h.repo.PutCodeReview(updatedRec)
+	}
+	issueClosed := false
+	if updatedRec.IssueID != "" && h.repo != nil {
+		if derr := h.repo.MarkIssueDelivered(updatedRec.IssueID, strings.TrimSpace(mrURL), time.Now().UTC()); derr == nil {
+			issueClosed = true
+		}
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"ok":          true,
+		"merged":      true,
+		"mrUrl":       strings.TrimSpace(mrURL),
+		"issueId":     updatedRec.IssueID,
+		"issueClosed": issueClosed,
+		"message":     "PR/MR 已合入主线，关联需求已自动完结交付。",
 	})
 }
 

@@ -795,10 +795,38 @@ func TestWebuddyReviewRejectReworkAndMultiRoundClosure(t *testing.T) {
 		t.Fatalf("expected evidence card blocked with changes_requested, got %s", evBody)
 	}
 
-	// Verify Issue comment was automatically written
+	// Verify Issue comment was automatically written AND Issue status reopened to in_progress
 	comments := store.Comments("iss-rework-1")
 	if len(comments) == 0 || !strings.Contains(comments[0].Body, "billing.js 未校验负数金额") {
 		t.Fatalf("expected reject comment on issue iss-rework-1, got %+v", comments)
+	}
+	if issAfterReject, ok := store.Issue("iss-rework-1"); !ok || issAfterReject.Status != "in_progress" {
+		t.Fatalf("expected issue iss-rework-1 status reopened to in_progress after reject, got %+v", issAfterReject)
+	}
+
+	// Follow-up comment-only feedback from the same peer must NEVER overwrite prior request_changes!
+	cmtBody, _ := json.Marshal(map[string]any{
+		"requestId": "req-comment-after-reject",
+		"binding":   r1.Binding,
+		"decision":  "comment",
+		"minutes":   1,
+		"note":      "顺便提醒：单测覆盖 0 和 -1 两个边界值",
+		"findings":  []any{},
+	})
+	cmtReq := httptest.NewRequest(http.MethodPost, "/api/codereview/reviews/rev-rw-1/feedback", bytes.NewReader(cmtBody))
+	cmtReq.Header.Set("Content-Type", "application/json")
+	cmtReq.AddCookie(ckPeer)
+	cmtRec := httptest.NewRecorder()
+	srv.ServeHTTP(cmtRec, cmtReq)
+	if cmtRec.Code != http.StatusOK {
+		t.Fatalf("comment feedback failed: %d %s", cmtRec.Code, cmtRec.Body.String())
+	}
+	evAfterCmtReq := httptest.NewRequest(http.MethodGet, "/api/codereview/reviews/rev-rw-1/evidence-card", nil)
+	evAfterCmtReq.AddCookie(ckPeer)
+	evAfterCmtRec := httptest.NewRecorder()
+	srv.ServeHTTP(evAfterCmtRec, evAfterCmtReq)
+	if !strings.Contains(evAfterCmtRec.Body.String(), `"gatePassed":false`) || !strings.Contains(evAfterCmtRec.Body.String(), `"reviewState":"changes_requested"`) {
+		t.Fatalf("comment-only feedback must NOT unlock gate after request_changes, got %s", evAfterCmtRec.Body.String())
 	}
 
 	// Verify rework-brief HTTP API
@@ -867,17 +895,22 @@ func TestWebuddyReviewRejectReworkAndMultiRoundClosure(t *testing.T) {
 	runGit("add", ".")
 	runGit("commit", "-m", "fix: reject negative amount")
 
-	// Inject a stub diagnoser via service directly to verify Round 2 preserves BaseCommit & Carry & marks R1 SupersededBy
+	// Inject a capturing diagnoser to verify Round 2 preserves BaseCommit, Carry, RequirementContext & anti-evasion rule
 	crSvc := codereview.NewService(store, func() string { return "rev-rw-2" })
+	var capturedPrompt string
 	r2, err := crSvc.RunAutomatedReview(context.Background(), codereview.RunAutomatedReviewInput{
-		ProjectID:      "proj-rework",
-		ParentReviewID: "rev-rw-1",
-		HeadRef:        "HEAD",
-		Writer:         "dev-author",
-		Reviewer:       "codex",
-	}, "dev-author", stubPassDiagnoser{})
+		ProjectID:          "proj-rework",
+		ParentReviewID:     "rev-rw-1",
+		RequirementContext: "关联需求 [iss-rework-1] 计费金额单位改为分",
+		HeadRef:            "HEAD",
+		Writer:             "dev-author",
+		Reviewer:           "codex",
+	}, "dev-author", capturingPassDiagnoser{onPrompt: func(p string) { capturedPrompt = p }})
 	if err != nil {
 		t.Fatalf("Round 2 RunAutomatedReview failed: %v", err)
+	}
+	if !strings.Contains(capturedPrompt, "原需求目标与防回避红线") || !strings.Contains(capturedPrompt, "计费金额单位改为分") {
+		t.Fatalf("expected Round 2 prompt to include RequirementContext & anti-evasion rule, got: %s", capturedPrompt)
 	}
 	if r2.Round != 2 || r2.ParentReviewID != "rev-rw-1" {
 		t.Fatalf("expected Round 2 linked to rev-rw-1, got round=%d parent=%s", r2.Round, r2.ParentReviewID)
@@ -931,10 +964,25 @@ func TestWebuddyReviewRejectReworkAndMultiRoundClosure(t *testing.T) {
 	if !strings.Contains(ev2Rec.Body.String(), `"gatePassed":true`) || !strings.Contains(ev2Rec.Body.String(), `"reviewState":"approved"`) {
 		t.Fatalf("expected R2 evidence card approved & gatePassed=true, got %s", ev2Rec.Body.String())
 	}
+
+	// 5. External Agent Bearer token MUST NOT be allowed to call merge-pr (403 human-only guard)
+	mergeAgentReq := httptest.NewRequest(http.MethodPost, "/api/codereview/reviews/rev-rw-2/merge-pr", strings.NewReader(`{}`))
+	mergeAgentReq.Header.Set("Content-Type", "application/json")
+	mergeAgentReq.Header.Set("Authorization", "Bearer "+tokResp.Token)
+	mergeAgentRec := httptest.NewRecorder()
+	srv.ServeHTTP(mergeAgentRec, mergeAgentReq)
+	if mergeAgentRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when external Agent token calls merge-pr, got %d: %s", mergeAgentRec.Code, mergeAgentRec.Body.String())
+	}
 }
 
-type stubPassDiagnoser struct{}
+type capturingPassDiagnoser struct {
+	onPrompt func(string)
+}
 
-func (stubPassDiagnoser) DiagnoseBatch(_ context.Context, _ codereview.BatchRequest) (codereview.BatchDiagnosis, error) {
+func (c capturingPassDiagnoser) DiagnoseBatch(_ context.Context, req codereview.BatchRequest) (codereview.BatchDiagnosis, error) {
+	if c.onPrompt != nil {
+		c.onPrompt(req.Prompt)
+	}
 	return codereview.BatchDiagnosis{Verdict: "pass", Evidence: "stub pass"}, nil
 }

@@ -663,6 +663,7 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 	g.POST("/api/codereview/reviews/:id/publish-pr-comment", api.codeReview.publishPRComment)
 	g.POST("/api/codereview/reviews/:id/feedback", api.codeReview.saveFeedback)
 	g.POST("/api/codereview/reviews/:id/deliver-pr", api.codeReview.deliverPR)
+	g.POST("/api/codereview/reviews/:id/merge-pr", api.codeReview.mergePR)
 	g.GET("/api/codereview/reviews/:id/patch", api.codeReview.exportPatch)
 	g.GET("/api/codereview/summary", api.codeReview.summary)
 
