@@ -127,8 +127,8 @@ func TestWebuddyKnowledgeEvolution4Steps(t *testing.T) {
 		"binding":   revReject.Binding,
 		"decision":  "request_changes",
 		"minutes":   2,
-		"missed":    []string{"退款接口未校验负数金额"},
-		"note":      "打回补充负数校验",
+		"missed":    []string{"退款接口未校验负数金额", "泄露测试 sk_live_1234567890abcdef 不应进入经验库"},
+		"note":      "请改一下",
 		"findings":  []any{},
 	})
 	rejReq := httptest.NewRequest(http.MethodPost, "/api/codereview/reviews/rev-evo-rej/feedback", bytes.NewReader(rejPayload))
@@ -142,6 +142,9 @@ func TestWebuddyKnowledgeEvolution4Steps(t *testing.T) {
 	expPrompt := defaultSharedKBStore.teamExperiencePrompt(DefaultTenantID, "proj-evo", 6)
 	if !strings.Contains(expPrompt, "退款接口未校验负数金额") {
 		t.Fatalf("expected auto-distilled experience in teamExperiencePrompt, got: %s", expPrompt)
+	}
+	if strings.Contains(expPrompt, "sk_live_") || strings.Contains(expPrompt, "请改一下") {
+		t.Fatalf("expected secret & generic note to be filtered from experience, got: %s", expPrompt)
 	}
 
 	// --- Step 3: Requirement Document layer & Requirement vs Code conflict detection ---
@@ -170,6 +173,24 @@ func TestWebuddyKnowledgeEvolution4Steps(t *testing.T) {
 	reqDocBody := reqDocRec.Body.String()
 	if !strings.Contains(reqDocBody, "非唯一") || !strings.Contains(reqDocBody, "/api/orders/refund") {
 		t.Fatalf("expected requirement vs code conflicts detected, got: %s", reqDocBody)
+	}
+	// Unconfirmed requirement doc MUST NOT be injected into review prompt yet
+	if p := defaultSharedKBStore.requirementDocPrompt(DefaultTenantID, "proj-evo"); p != "" {
+		t.Fatalf("expected unconfirmed requirement doc NOT injected, got: %s", p)
+	}
+	var reqDocResp struct {
+		Item SharedKnowledgeItem `json:"item"`
+	}
+	_ = json.Unmarshal(reqDocRec.Body.Bytes(), &reqDocResp)
+	confReq := httptest.NewRequest(http.MethodPost, "/api/webuddy/kb/shared/"+reqDocResp.Item.ID+"/confirm", nil)
+	confReq.AddCookie(ck)
+	confRec := httptest.NewRecorder()
+	srv.ServeHTTP(confRec, confReq)
+	if confRec.Code != http.StatusOK {
+		t.Fatalf("confirm requirement doc failed: %d %s", confRec.Code, confRec.Body.String())
+	}
+	if p := defaultSharedKBStore.requirementDocPrompt(DefaultTenantID, "proj-evo"); !strings.Contains(p, "报销系统 V2 需求规格") {
+		t.Fatalf("expected confirmed requirement doc injected, got: %s", p)
 	}
 
 	// --- Step 4: TMH Quantitative Impact Comparison (With TMH vs Without TMH) ---
@@ -210,7 +231,7 @@ func TestWebuddyKnowledgeEvolution4Steps(t *testing.T) {
 		t.Fatalf("tmh-impact failed: %d %s", impRec.Code, impRec.Body.String())
 	}
 	impBody := impRec.Body.String()
-	if !strings.Contains(impBody, `"sampleSufficient":true`) || !strings.Contains(impBody, `"validRate":100`) {
-		t.Fatalf("expected valid TMH impact comparison, got: %s", impBody)
+	if !strings.Contains(impBody, `"reportType":"observational_history"`) || !strings.Contains(impBody, `"sampleSufficient":false`) || !strings.Contains(impBody, `"validRate":100`) {
+		t.Fatalf("expected honest observational TMH report with sampleSufficient=false (<10 per cohort), got: %s", impBody)
 	}
 }

@@ -293,14 +293,24 @@ func (h *codeReviewHandlers) onReviewChangesRequested(ctx context.Context, detai
 				projName = p.Name
 			}
 		}
-		lessons := make([]string, 0, len(fb.Missed)+1)
+		// Step 2: Automatically distill ONLY human-reported missed bugs and confirmed valid AI blocking findings
+		// (never distill generic remarks like "请改一下"), and strip any text containing hardcoded secrets/tokens.
+		lessons := make([]string, 0, len(fb.Missed)+len(detail.Review.Blocking))
 		for _, m := range fb.Missed {
-			if mt := strings.TrimSpace(m); mt != "" {
+			if mt := strings.TrimSpace(m); mt != "" && !codereview.ContainsHardcodedSecret(mt) {
 				lessons = append(lessons, mt)
 			}
 		}
-		if len(lessons) == 0 && strings.TrimSpace(fb.Note) != "" {
-			lessons = append(lessons, strings.TrimSpace(fb.Note))
+		for _, j := range fb.Findings {
+			if strings.HasPrefix(j.ID, "blocking:") && strings.EqualFold(j.Verdict, "valid") {
+				var idx int
+				if _, err := fmt.Sscanf(j.ID, "blocking:%d", &idx); err == nil && idx >= 0 && idx < len(detail.Review.Blocking) {
+					bt := strings.TrimSpace(detail.Review.Blocking[idx])
+					if bt != "" && !codereview.ContainsHardcodedSecret(bt) {
+						lessons = append(lessons, bt)
+					}
+				}
+			}
 		}
 		for _, lesson := range lessons {
 			title := lesson
@@ -585,26 +595,33 @@ func (h *codeReviewHandlers) tmhImpactReport(c *gin.Context) {
 	withTMH := computeCohort(withList)
 	withoutTMH := computeCohort(withoutList)
 
+	const minSamplesPerCohort = 10
+	sampleSufficient := withTMH.ReviewCount >= minSamplesPerCohort && withoutTMH.ReviewCount >= minSamplesPerCohort
 	delta := map[string]any{}
-	if withTMH.ValidRate != nil && withoutTMH.ValidRate != nil {
-		delta["validRateDiffPct"] = float64(int((*withTMH.ValidRate-*withoutTMH.ValidRate)*10+0.5)) / 10
-	}
-	if withTMH.AvgHumanMinutes != nil && withoutTMH.AvgHumanMinutes != nil && *withoutTMH.AvgHumanMinutes > 0 {
-		saved := (*withoutTMH.AvgHumanMinutes - *withTMH.AvgHumanMinutes) / *withoutTMH.AvgHumanMinutes * 100
-		delta["minutesSavedPct"] = float64(int(saved*10+0.5)) / 10
-	}
-	if withTMH.FeedbackReviews > 0 && withoutTMH.FeedbackReviews > 0 {
-		delta["missedPerReviewDiff"] = float64(int((withTMH.HumanMissedPerReview-withoutTMH.HumanMissedPerReview)*10+0.5)) / 10
+	if sampleSufficient {
+		if withTMH.ValidRate != nil && withoutTMH.ValidRate != nil {
+			delta["validRateDiffPct"] = float64(int((*withTMH.ValidRate-*withoutTMH.ValidRate)*10+0.5)) / 10
+		}
+		if withTMH.AvgHumanMinutes != nil && withoutTMH.AvgHumanMinutes != nil && *withoutTMH.AvgHumanMinutes > 0 {
+			saved := (*withoutTMH.AvgHumanMinutes - *withTMH.AvgHumanMinutes) / *withoutTMH.AvgHumanMinutes * 100
+			delta["minutesSavedPct"] = float64(int(saved*10+0.5)) / 10
+		}
+		if withTMH.FeedbackReviews > 0 && withoutTMH.FeedbackReviews > 0 {
+			delta["missedPerReviewDiff"] = float64(int((withTMH.HumanMissedPerReview-withoutTMH.HumanMissedPerReview)*10+0.5)) / 10
+		}
 	}
 
 	c.JSON(http.StatusOK, gin.H{
-		"ok":               true,
-		"projectId":        pid,
-		"totalReviews":     len(reviews),
-		"sampleSufficient": withTMH.ReviewCount > 0 && withoutTMH.ReviewCount > 0,
-		"withTMH":          withTMH,
-		"withoutTMH":       withoutTMH,
-		"delta":            delta,
+		"ok":                  true,
+		"projectId":           pid,
+		"reportType":          "observational_history",
+		"disclaimer":          "历史观察数据，非严格对照实验（不同项目或时间段可能存在差异）",
+		"minSamplesPerCohort": minSamplesPerCohort,
+		"totalReviews":        len(reviews),
+		"sampleSufficient":    sampleSufficient,
+		"withTMH":             withTMH,
+		"withoutTMH":          withoutTMH,
+		"delta":               delta,
 	})
 }
 

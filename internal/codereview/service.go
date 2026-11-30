@@ -24,8 +24,8 @@ const PartSize = 14000
 const gitEmptyTreeHash = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 
 var (
-	binaryFileLineRE   = regexp.MustCompile(`(?m)^Binary files .* differ$`)
-	hardcodedSecretRE  = regexp.MustCompile(`(sk_live_[A-Za-z0-9]{8,}|AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{20,}|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----)`)
+	binaryFileLineRE  = regexp.MustCompile(`(?m)^Binary files .* differ$`)
+	hardcodedSecretRE = regexp.MustCompile(`(sk_live_[A-Za-z0-9]{8,}|sk-[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{20,}|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----)`)
 	tmhDiffExcludeArgs = []string{"--", ".", ":!.tmh", ":!.tmh/**", ":!**/.tmh/**"}
 	// Shared noisy-file exclusions used both during AI review batching and freshness checks.
 	excludeNoisyDiffFiles = []string{
@@ -635,6 +635,25 @@ func formatDirtyFilesHint(files []string) string {
 		return strings.Join(files, "、")
 	}
 	return fmt.Sprintf("%s 等 %d 个文件", strings.Join(files[:3], "、"), len(files))
+}
+
+// ContainsHardcodedSecret checks whether arbitrary text (such as a review lesson or note)
+// contains high-confidence leaked credentials or tokens that must never enter shared knowledge.
+func ContainsHardcodedSecret(text string) bool {
+	if strings.TrimSpace(text) == "" {
+		return false
+	}
+	if hardcodedSecretRE.MatchString(text) {
+		return true
+	}
+	if strings.Contains(text, "Bearer ") && len(text) > 24 {
+		for _, tok := range strings.Fields(text) {
+			if len(tok) >= 24 && (strings.HasPrefix(tok, "lf_") || strings.HasPrefix(tok, "wb_") || strings.HasPrefix(tok, "eyJ")) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // DetectHardcodedSecretsInDiff deterministically scans added diff lines for

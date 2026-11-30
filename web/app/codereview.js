@@ -728,7 +728,7 @@
       '<button type="button" class="button ghost small" id="wbCrPublishSharedKB">📚 存为团队知识</button>';
 
     const nextButtons =
-      ((isStale || isRejected || (gate.waiting && gate.isStale)) && !isSuperseded
+      ((!isMerged && (isStale || isRejected || (gate.waiting && gate.isStale))) && !isSuperseded
         ? '<button type="button" class="button primary small" id="wbCrRerunReview">' + (isRejected ? '🔄 改完再查一轮（第 ' + ((r.round || 1) + 1) + ' 轮）' : '🔄 重新检查最新代码') + '</button>'
         : '') +
       (isRejected
@@ -751,7 +751,7 @@
         '</div>'
       : '';
 
-    const staleBannerHTML = isStale
+    const staleBannerHTML = (isStale && !isMerged)
       ? '<div class="wb-panel" style="border-color:rgba(245,158,11,0.55);background:rgba(245,158,11,0.08)">' +
           '<div class="wb-item-top" style="margin-bottom:6px">' +
             '<div style="display:flex;align-items:center;gap:8px"><strong style="color:#92400e">⚠ 审查快照已过期 · 历史签收已失效</strong><span class="wb-badge fail">已拦截交付/导出</span></div>' +
@@ -985,7 +985,7 @@
             '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">' +
               '<h3 style="margin:0;font-size:15.5px">🧠 ' + esc(r.title) + '</h3>' +
               verdictBadge(r.verdict) +
-              (isStale ? '<span class="wb-badge fail">代码已改动，需重查</span>' : '') +
+              (isStale && !isMerged ? '<span class="wb-badge fail">代码已改动，需重查</span>' : '') +
               (!r.complete ? '<span class="wb-badge unknown">未完整覆盖</span>' : '') +
             '</div>' +
             '<div style="font-size:12.5px;color:var(--muted,#475569);margin-top:4px;line-height:1.5">' + esc(summaryTakeaway) + '</div>' +

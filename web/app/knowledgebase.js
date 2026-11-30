@@ -631,20 +631,20 @@
     const reqFormHTML = kbState.showReqForm
       ? '<form id="wbReqDocForm" style="display:grid;gap:8px;padding:14px;border-radius:12px;border:1px solid rgba(37,99,235,0.35);background:rgba(37,99,235,0.03);margin-bottom:14px">' +
           '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">' +
-            '<strong style="font-size:13px">📄 上传或粘贴项目需求文档（只需关联一次，自动对比代码图谱检测冲突）</strong>' +
+            '<strong style="font-size:13px">📄 上传或粘贴项目需求文档（保存后触发关键词预警（实验），人工确认后才作为审查参考）</strong>' +
             '<label class="button ghost small" style="cursor:pointer;margin:0">📂 选择 .md/.txt 文件<input type="file" id="wbReqDocFileInput" accept=".md,.txt,.markdown" style="display:none"></label>' +
           '</div>' +
           '<input name="title" id="wbReqDocTitle" type="text" placeholder="需求文档标题（如：报销系统 V2 业务需求规格）" required style="padding:8px 10px;border-radius:8px;border:1px solid #cbd5e1;font-size:13px">' +
           '<input name="docUrl" type="text" placeholder="可选：在线文档链接（如飞书 / Notion / 语雀链接）" style="padding:7px 10px;border-radius:8px;border:1px solid #cbd5e1;font-size:12.5px">' +
           '<textarea name="content" id="wbReqDocContent" rows="4" placeholder="粘贴核心需求与约束条款（例如：数据库唯一索引、管理员权限要求、接口路径 /api/...、负数金额校验等）..." style="padding:8px 10px;border-radius:8px;border:1px solid #cbd5e1;font-size:12.5px"></textarea>' +
           '<div style="display:flex;justify-content:flex-end;gap:8px">' +
-            '<button type="submit" class="button primary">保存需求文档并检测冲突</button>' +
+            '<button type="submit" class="button primary">保存需求文档并运行关键词预警（实验）</button>' +
           '</div>' +
         '</form>'
       : '';
     const conflictsHTML = reqConflicts.length > 0
       ? '<div style="margin-bottom:14px;padding:12px 14px;border-radius:12px;border:1px solid rgba(239,68,68,0.45);background:rgba(239,68,68,0.05)">' +
-          '<div style="font-weight:700;font-size:13.5px;color:#991b1b;margin-bottom:8px">⚠️ 检测到 ' + reqConflicts.length + ' 处「需求文档 vs 代码现状」冲突</div>' +
+          '<div style="font-weight:700;font-size:13.5px;color:#991b1b;margin-bottom:8px">⚠️ 关键词预警（实验）：发现 ' + reqConflicts.length + ' 处需求与代码可能不一致（仅供参考，需人工核实）</div>' +
           '<div style="display:grid;gap:8px">' +
             reqConflicts.map(cf =>
               '<div style="padding:10px 12px;border-radius:8px;background:#fff;border:1px solid rgba(239,68,68,0.22);font-size:12.5px">' +
@@ -705,11 +705,17 @@
                   '</div>' +
                 '</details>'
               : '';
+            const verifiedBadge = it.sourceType === 'requirement_doc'
+              ? (it.verifiedByHuman
+                  ? '<span class="wb-badge pass">✅ 已人工确认（审查生效）</span>'
+                  : '<span class="wb-badge unknown">⏳ 待确认（暂不作审查约束）</span><button type="button" class="button ghost small" data-confirm-kb="' + esc(it.id) + '" style="padding:1px 7px;font-size:11px">✅ 确认生效</button>')
+              : (it.verifiedByHuman ? '<span class="wb-badge pass">✅ 已人工确认</span>' : '');
             return '<div style="padding:14px 16px;border-radius:12px;border:1px solid ' + (it.conflict ? 'rgba(239,68,68,0.45)' : 'var(--line,#e2e8f0)') + ';background:#fff">' +
               '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px">' +
                 '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">' +
                   '<strong style="font-size:14px">' + esc(it.title) + '</strong>' +
                   '<span class="wb-badge pass">' + esc(typeLabels[it.sourceType] || it.sourceType) + '</span>' +
+                  verifiedBadge +
                   conflictBadge +
                   historyBadge +
                   hitBadge +
@@ -1247,7 +1253,18 @@
         }
       });
     });
-    // Step 4: Load & render TMH Quantitative Impact Comparison (With TMH vs Without TMH)
+    root.querySelectorAll('[data-confirm-kb]').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        try {
+          await reqJSON('/api/webuddy/kb/shared/' + encodeURIComponent(btn.dataset.confirmKb) + '/confirm', { method: 'POST' });
+          notify('✅ 已人工确认，该需求文档将在后续代码审查中作为参考资料');
+          loadSharedKB();
+        } catch (err) {
+          notify(err.message || '确认失败');
+        }
+      });
+    });
+    // Step 4: Load & render TMH Observational History Comparison (With TMH vs Without TMH)
     const tmhBox = root.querySelector('#wbTmhImpactBox');
     if (tmhBox && kbState.tab === 'shared') {
       const picked = kbState.repos.find(r => r.localPath === kbState.repoPath);
@@ -1267,8 +1284,8 @@
         tmhBox.innerHTML =
           '<details style="padding:12px 14px;border-radius:12px;border:1px solid rgba(79,70,229,0.28);background:linear-gradient(180deg,rgba(79,70,229,0.04),transparent)"' + (rep.totalReviews > 0 ? ' open' : '') + '>' +
             '<summary style="cursor:pointer;font-weight:700;font-size:13.5px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">' +
-              '<span>📊 业务代码图谱（TMH）价值量化对比：有图谱 vs 无图谱（共 ' + (rep.totalReviews || 0) + ' 次审查）</span>' +
-              '<span>' + (deltaPills || '<span class="wb-badge unknown">' + (rep.sampleSufficient ? '已双组对比' : '样本积累中') + '</span>') + '</span>' +
+              '<span>📊 业务图谱（TMH）历史观察数据（非对照实验 · 共 ' + (rep.totalReviews || 0) + ' 次审查）</span>' +
+              '<span>' + (deltaPills || '<span class="wb-badge unknown">' + (rep.sampleSufficient ? '已达每组 ≥10 条样本' : '每组满 10 条样本后显示差值结论') + '</span>') + '</span>' +
             '</summary>' +
             '<table style="width:100%;border-collapse:collapse;font-size:12.5px;margin-top:10px">' +
               '<thead><tr style="border-bottom:1px solid #e2e8f0;text-align:left;color:#64748b"><th style="padding:6px">对比维度</th><th style="padding:6px">有图谱（TMH）</th><th style="padding:6px">无图谱</th></tr></thead>' +

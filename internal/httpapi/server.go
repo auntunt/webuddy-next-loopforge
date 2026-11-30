@@ -710,6 +710,7 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 	g.POST("/api/webuddy/kb/shared", api.webuddyEnv.publishSharedKB)
 	g.POST("/api/webuddy/kb/shared/sync-project", api.webuddyEnv.syncProjectKBToShared)
 	g.POST("/api/webuddy/kb/shared/:id/resolve-conflict", api.webuddyEnv.resolveSharedKBConflict)
+	g.POST("/api/webuddy/kb/shared/:id/confirm", api.webuddyEnv.confirmSharedKB)
 	g.DELETE("/api/webuddy/kb/shared/:id", api.webuddyEnv.deleteSharedKB)
 	g.POST("/api/webuddy/kb/requirements", api.webuddyEnv.upsertRequirementDoc)
 	g.GET("/api/webuddy/kb/requirements/conflicts", api.webuddyEnv.listRequirementConflicts)

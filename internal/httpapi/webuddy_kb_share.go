@@ -45,6 +45,8 @@ type SharedKnowledgeItem struct {
 	History           []SharedKnowledgeRevision `json:"history,omitempty"`
 	Conflict          bool                      `json:"conflict,omitempty"`
 	ConflictNote      string                    `json:"conflictNote,omitempty"`
+	VerifiedByHuman   bool                      `json:"verifiedByHuman,omitempty"`
+	VerifiedBy        string                    `json:"verifiedBy,omitempty"`
 	DedupKey          string                    `json:"dedupKey,omitempty"`
 	HitCount          int                       `json:"hitCount,omitempty"`
 	CreatedAt         string                    `json:"createdAt"`
@@ -154,27 +156,24 @@ func detectSharedKBConflict(oldItem, newItem SharedKnowledgeItem) (bool, string)
 	if oldText == "" || newText == "" || oldText == newText {
 		return false, ""
 	}
-	// Contradictory assertion pairs between old and new values
+	// High-precision schema/security contradictions ONLY (prefer under-reporting over false alarms;
+	// never flag mere different-author edits as conflicts).
 	pairs := [][2]string{
 		{"唯一索引", "非唯一"},
+		{"唯一索引", "普通索引"},
 		{"强制唯一", "应用层检查"},
+		{"必须鉴权", "无需登录"},
 		{"必须鉴权", "公开访问"},
-		{"禁止", "允许"},
-		{"同步", "异步"},
-		{"必填", "可选"},
-		{"不可为空", "可为空"},
+		{"禁止匿名", "匿名访问"},
 	}
 	for _, p := range pairs {
 		if (strings.Contains(oldText, p[0]) && strings.Contains(newText, p[1])) ||
 			(strings.Contains(oldText, p[1]) && strings.Contains(newText, p[0])) {
-			return true, fmt.Sprintf("新旧内容存在规则冲突（%s vs %s），已保留历史版本 v%d 供核对", p[0], p[1], max(1, oldItem.Version))
+			if oldItem.VerifiedByHuman && !newItem.VerifiedByHuman {
+				return true, fmt.Sprintf("新内容与人工已确认的 v%d 存在规则冲突（%s vs %s），当前暂以人工确认版本为准，待核实", max(1, oldItem.Version), p[0], p[1])
+			}
+			return true, fmt.Sprintf("新旧内容存在核心规则冲突（%s vs %s），已保留历史版本 v%d 供核对", p[0], p[1], max(1, oldItem.Version))
 		}
-	}
-	// Different authors modifying the same knowledge entry with different content
-	oldAuthor := strings.TrimSpace(oldItem.Author)
-	newAuthor := strings.TrimSpace(newItem.Author)
-	if oldAuthor != "" && newAuthor != "" && !strings.EqualFold(oldAuthor, newAuthor) && oldAuthor != "自动同步" && newAuthor != "自动同步" {
-		return true, fmt.Sprintf("由 %s 更新（与 v%d 作者 %s 的内容不同），已保留旧值供核对", newAuthor, max(1, oldItem.Version), oldAuthor)
 	}
 	return false, ""
 }
@@ -360,7 +359,8 @@ func (s *sharedKBStore) teamExperiencePrompt(tenantID, projectID string, limit i
 	return b.String()
 }
 
-// requirementDocPrompt returns the project's uploaded/linked requirement doc summary for Code Review injection.
+// requirementDocPrompt returns ONLY human-confirmed requirement docs for Code Review injection,
+// preventing unverified uploads from acting as mandatory review constraints.
 func (s *sharedKBStore) requirementDocPrompt(tenantID, projectID string) string {
 	if strings.TrimSpace(projectID) == "" {
 		return ""
@@ -369,20 +369,37 @@ func (s *sharedKBStore) requirementDocPrompt(tenantID, projectID string) string 
 	var b strings.Builder
 	count := 0
 	for _, it := range items {
-		if it.SourceProjectID != projectID {
+		if it.SourceProjectID != projectID || !it.VerifiedByHuman {
 			continue
 		}
 		body := strings.TrimSpace(it.Content)
 		if len([]rune(body)) > 800 {
 			body = string([]rune(body)[:800]) + "…"
 		}
-		fmt.Fprintf(&b, "【项目需求文档：%s】\n%s\n\n", strings.TrimSpace(it.Title), body)
+		fmt.Fprintf(&b, "【已人工确认的项目需求文档：%s】\n%s\n\n", strings.TrimSpace(it.Title), body)
 		count++
 		if count >= 2 {
 			break
 		}
 	}
 	return strings.TrimSpace(b.String())
+}
+
+func (s *sharedKBStore) confirmByHuman(tenantID, id, actor string) (SharedKnowledgeItem, bool) {
+	s.ensureLoaded()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.items {
+		if s.items[i].TenantID == tenantID && s.items[i].ID == id {
+			s.items[i].VerifiedByHuman = true
+			s.items[i].VerifiedBy = strings.TrimSpace(actor)
+			s.items[i].Conflict = false
+			s.items[i].ConflictNote = ""
+			_ = s.saveLocked()
+			return s.items[i], true
+		}
+	}
+	return SharedKnowledgeItem{}, false
 }
 
 func (s *sharedKBStore) remove(tenantID, id string) bool {
@@ -638,6 +655,22 @@ func (h *webuddyEnvHandlers) resolveSharedKBConflict(c *gin.Context) {
 	tid := h.currentActiveTenant(c.Request)
 	id := strings.TrimSpace(c.Param("id"))
 	item, ok := defaultSharedKBStore.resolveConflict(tid, id)
+	if !ok {
+		c.JSON(http.StatusNotFound, gin.H{"error": "知识条目不存在"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"ok": true, "item": item})
+}
+
+// POST /api/webuddy/kb/shared/:id/confirm
+func (h *webuddyEnvHandlers) confirmSharedKB(c *gin.Context) {
+	tid := h.currentActiveTenant(c.Request)
+	id := strings.TrimSpace(c.Param("id"))
+	actor := "平台成员"
+	if user, ok := h.requestUser(c.Request, true); ok && user != nil && strings.TrimSpace(user.LoginName) != "" {
+		actor = strings.TrimSpace(user.LoginName)
+	}
+	item, ok := defaultSharedKBStore.confirmByHuman(tid, id, actor)
 	if !ok {
 		c.JSON(http.StatusNotFound, gin.H{"error": "知识条目不存在"})
 		return
