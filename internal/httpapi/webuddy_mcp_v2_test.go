@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"agentflow/internal/codereview"
 	"agentflow/internal/domain"
 	"agentflow/internal/engine"
 	"agentflow/internal/repo"
@@ -592,8 +593,16 @@ func TestWebuddyMCPv2Full9ToolTeamCollaboration(t *testing.T) {
 		CreatedBy:  "bob",
 		CreatedAt:  time.Now().UTC(),
 	}
+	failEmptyRev.Binding = codereview.ComputeBinding(failEmptyRev)
 	_ = store.PutCodeReview(failEmptyRev)
-	fbReq := httptest.NewRequest(http.MethodPost, "/api/codereview/reviews/rev-fail-empty/feedback", strings.NewReader(`{"requestId":"req-h2-1","minutes":2,"note":"同行人工核对无阻断项，确认放行","findings":[]}`))
+	fbPayload, _ := json.Marshal(map[string]any{
+		"requestId": "req-h2-1",
+		"binding":   failEmptyRev.Binding,
+		"minutes":   2,
+		"note":      "同行人工核对无阻断项，确认放行",
+		"findings":  []any{},
+	})
+	fbReq := httptest.NewRequest(http.MethodPost, "/api/codereview/reviews/rev-fail-empty/feedback", bytes.NewReader(fbPayload))
 	fbReq.Header.Set("Content-Type", "application/json")
 	fbReq.AddCookie(ckA)
 	fbRec := httptest.NewRecorder()
