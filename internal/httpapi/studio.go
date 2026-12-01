@@ -112,7 +112,12 @@ func studioFileServer(static fs.FS) http.Handler {
 	nativeFiles := http.StripPrefix("/chatbot/", http.FileServer(http.FS(native)))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/chatbot/") {
-			w.Header().Set("Cache-Control", "no-store")
+			if strings.HasPrefix(r.URL.Path, "/chatbot/assets/") {
+				// Vite emits content-hashed filenames under /chatbot/assets/, safe for immutable caching.
+				w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+			} else {
+				w.Header().Set("Cache-Control", "no-store")
+			}
 			nativeFiles.ServeHTTP(w, r)
 			return
 		}
@@ -162,6 +167,9 @@ func studioFileServer(static fs.FS) http.Handler {
 		if strings.HasPrefix(r.URL.Path, "/extensions/agentflow-workspace/") ||
 			r.URL.Path == "/vscode.js" || r.URL.Path == "/vscode.css" {
 			w.Header().Set("Cache-Control", "no-store")
+		} else if r.URL.Query().Get("v") != "" && (strings.HasSuffix(r.URL.Path, ".js") || strings.HasSuffix(r.URL.Path, ".css")) {
+			// stampStudioIndex appends a SHA-256 content hash (?v=<hex>) to every JS/CSS asset.
+			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 		}
 		files.ServeHTTP(w, r)
 	})

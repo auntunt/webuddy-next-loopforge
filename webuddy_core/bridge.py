@@ -1661,42 +1661,74 @@ def main() -> int:
     p_kbc.add_argument("--summary", required=True)
     p_kbc.add_argument("--who", default="webuddy-ai")
 
-    args = parser.parse_args()
-    try:
-        if args.cmd == "scan":
-            out = _scan(args.repo)
-        elif args.cmd == "overview":
-            out = _overview(args.repo or None)
-        elif args.cmd == "search":
-            out = _search(args.repo or None, args.query, args.limit)
-        elif args.cmd == "read":
-            out = _read(args.repo or None, args.path, args.start, args.end)
-        elif args.cmd == "verify-evidence":
-            out = _verify_evidence(args.repo, args.ref)
-        elif args.cmd == "statecharts":
-            out = _statecharts(args.repo or None)
-        elif args.cmd == "impact":
-            out = _impact(args.repo, args.target, args.depth)
-        elif args.cmd == "chain":
-            out = _chain(args.repo, args.query, args.flows)
-        elif args.cmd == "questions":
-            out = _questions(args.repo)
-        elif args.cmd == "ask":
-            pgs = [x.strip() for x in (args.pages or "").split(",") if x.strip()]
-            out = _ask_question(args.repo, args.question, pgs, args.who)
-        elif args.cmd == "answer":
-            out = _answer_question(args.repo, args.num, args.text, args.by)
-        elif args.cmd == "confirm-page":
-            out = _confirm_page(args.repo, args.page_id, args.by)
-        elif args.cmd == "kb-status":
-            out = _kb_status(args.repo)
-        elif args.cmd == "kb-next":
-            out = _kb_next(args.repo, args.limit, args.query, args.who)
-        elif args.cmd == "kb-commit":
-            body_text = sys.stdin.read()
-            out = _kb_commit(args.repo, args.page_id, args.title, args.summary, body_text, args.who)
+    sub.add_parser("worker")
+
+    def _dispatch(parsed: argparse.Namespace, stdin_text: str | None = None):
+        if parsed.cmd == "scan":
+            return _scan(parsed.repo)
+        elif parsed.cmd == "overview":
+            return _overview(parsed.repo or None)
+        elif parsed.cmd == "search":
+            return _search(parsed.repo or None, parsed.query, parsed.limit)
+        elif parsed.cmd == "read":
+            return _read(parsed.repo or None, parsed.path, parsed.start, parsed.end)
+        elif parsed.cmd == "verify-evidence":
+            return _verify_evidence(parsed.repo, parsed.ref)
+        elif parsed.cmd == "statecharts":
+            return _statecharts(parsed.repo or None)
+        elif parsed.cmd == "impact":
+            return _impact(parsed.repo, parsed.target, parsed.depth)
+        elif parsed.cmd == "chain":
+            return _chain(parsed.repo, parsed.query, parsed.flows)
+        elif parsed.cmd == "questions":
+            return _questions(parsed.repo)
+        elif parsed.cmd == "ask":
+            pgs = [x.strip() for x in (parsed.pages or "").split(",") if x.strip()]
+            return _ask_question(parsed.repo, parsed.question, pgs, parsed.who)
+        elif parsed.cmd == "answer":
+            return _answer_question(parsed.repo, parsed.num, parsed.text, parsed.by)
+        elif parsed.cmd == "confirm-page":
+            return _confirm_page(parsed.repo, parsed.page_id, parsed.by)
+        elif parsed.cmd == "kb-status":
+            return _kb_status(parsed.repo)
+        elif parsed.cmd == "kb-next":
+            return _kb_next(parsed.repo, parsed.limit, parsed.query, parsed.who)
+        elif parsed.cmd == "kb-commit":
+            body_text = stdin_text if stdin_text is not None else sys.stdin.read()
+            return _kb_commit(parsed.repo, parsed.page_id, parsed.title, parsed.summary, body_text, parsed.who)
         else:
-            raise ValueError(f"unknown command: {args.cmd}")
+            raise ValueError(f"unknown command: {parsed.cmd}")
+
+    args = parser.parse_args()
+    if args.cmd == "worker":
+        # Pre-import hot tmh modules once so every request runs in <5ms with zero cold start.
+        try:
+            import tmh.graph  # noqa: F401
+            import tmh.kb  # noqa: F401
+            import tmh.kbqa  # noqa: F401
+        except Exception:
+            pass
+        for raw_line in sys.stdin:
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                req = json.loads(line)
+                req_args = req.get("args") or []
+                req_stdin = req.get("stdin") or ""
+                parsed = parser.parse_args(req_args)
+                out = _dispatch(parsed, req_stdin)
+                resp = {"ok": True, "data": out}
+            except SystemExit as exc:
+                resp = {"ok": False, "error": f"invalid bridge args (exit {exc.code})"}
+            except Exception as exc:
+                resp = {"ok": False, "error": str(exc)}
+            sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+        return 0
+
+    try:
+        out = _dispatch(args)
         sys.stdout.write(json.dumps(out, ensure_ascii=False))
         return 0
     except Exception as exc:

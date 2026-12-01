@@ -164,6 +164,7 @@ func (h *assistantHandlers) postGroupNote(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "发送讨论消息失败"})
 		return
 	}
+	defaultEventHub.publish("group_message", item.ProjectID, item.ID)
 	saved, _ := loadAssistantConversation(h.repo, ownerID, id)
 	c.JSON(http.StatusOK, decorateRunSessionView(h.repo, saved))
 }

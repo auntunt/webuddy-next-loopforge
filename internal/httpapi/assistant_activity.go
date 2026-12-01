@@ -3,6 +3,7 @@ package httpapi
 import (
 	"agentflow/internal/domain"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -350,8 +351,12 @@ func publicAssistantEvent(event assistantStreamEvent, user domain.User) assistan
 }
 
 // Execution metadata belongs to the UI, never the model's conversation prompt.
+// For long conversations (>12 messages and >18K runes), older turns beyond the
+// most recent 8 messages are deterministically folded into a compact rolling
+// summary so input tokens stay bounded instead of growing quadratically.
 func assistantPromptMessages(messages []assistantMessage) []assistantMessage {
 	out := append([]assistantMessage(nil), messages...)
+	totalRunes := 0
 	for i := range out {
 		out[i].Activity = nil
 		out[i].RunIDs = nil
@@ -362,8 +367,50 @@ func assistantPromptMessages(messages []assistantMessage) []assistantMessage {
 			out[i].Content = assistantUnfinishedPromptContent(messages[i])
 			out[i].Unfinished = ""
 		}
+		totalRunes += len([]rune(out[i].Content))
 	}
-	return out
+	const (
+		compactTriggerMessages = 12
+		compactTriggerRunes    = 18000
+		keepRecentMessages     = 8
+		maxDigestTotalRunes    = 4500
+		perMsgSnippetRunes     = 220
+	)
+	if len(out) <= compactTriggerMessages || totalRunes <= compactTriggerRunes {
+		return out
+	}
+	older := out[:len(out)-keepRecentMessages]
+	recent := out[len(out)-keepRecentMessages:]
+	var b strings.Builder
+	b.WriteString("[历史对话压缩摘要：以下为更早的 ")
+	b.WriteString(strconv.Itoa(len(older)))
+	b.WriteString(" 条消息要点，最近 8 条消息完整保留在后]\n")
+	used := len([]rune(b.String()))
+	for idx, m := range older {
+		if used >= maxDigestTotalRunes {
+			b.WriteString("…（更早内容已折叠）\n")
+			break
+		}
+		speaker := m.Role
+		if strings.TrimSpace(m.AuthorName) != "" {
+			speaker = m.AuthorName
+		}
+		content := strings.TrimSpace(strings.ReplaceAll(m.Content, "\n", " "))
+		runes := []rune(content)
+		if len(runes) > perMsgSnippetRunes {
+			content = string(runes[:perMsgSnippetRunes]) + "…"
+		}
+		line := strconv.Itoa(idx+1) + ". [" + speaker + "] " + content + "\n"
+		b.WriteString(line)
+		used += len([]rune(line))
+	}
+	compacted := make([]assistantMessage, 0, 1+len(recent))
+	compacted = append(compacted, assistantMessage{
+		Role:    "user",
+		Content: b.String(),
+	})
+	compacted = append(compacted, recent...)
+	return compacted
 }
 
 func (l *assistantActivityLog) forUser(user domain.User) []domain.AssistantActivityEvent {

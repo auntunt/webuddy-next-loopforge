@@ -1,12 +1,14 @@
 package webuddykb
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -22,6 +24,25 @@ import (
 
 const DefaultTimeout = 60 * time.Second
 
+type kbWorkerProcess struct {
+	cmd     *exec.Cmd
+	stdin   io.WriteCloser
+	scanner *bufio.Scanner
+}
+
+func (w *kbWorkerProcess) close() {
+	if w == nil {
+		return
+	}
+	if w.stdin != nil {
+		_ = w.stdin.Close()
+	}
+	if w.cmd != nil && w.cmd.Process != nil {
+		_ = w.cmd.Process.Kill()
+		_ = w.cmd.Wait()
+	}
+}
+
 // Service bridges LoopForge to the embedded Webuddy Python KB & Code Graph engine
 // (webuddy_core/bridge.py).
 type Service struct {
@@ -29,6 +50,9 @@ type Service struct {
 	BridgePath   string
 	BridgeSource string
 	Timeout      time.Duration
+
+	workerMu sync.Mutex
+	worker   *kbWorkerProcess
 }
 
 func NewService() *Service {
@@ -209,6 +233,108 @@ func (s *Service) runJSON(ctx context.Context, args ...string) (json.RawMessage,
 	return s.runJSONWithStdin(ctx, "", args...)
 }
 
+func (s *Service) startWorkerLocked() (*kbWorkerProcess, error) {
+	if s.worker != nil {
+		return s.worker, nil
+	}
+	cmd := exec.Command(s.PythonBin, s.BridgePath, "worker")
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		_ = stdin.Close()
+		return nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		return nil, err
+	}
+	sc := bufio.NewScanner(stdout)
+	sc.Buffer(make([]byte, 64*1024), 32*1024*1024)
+	w := &kbWorkerProcess{cmd: cmd, stdin: stdin, scanner: sc}
+	s.worker = w
+	return w, nil
+}
+
+func (s *Service) runViaWorker(ctx context.Context, stdinText string, args ...string) (json.RawMessage, error) {
+	if os.Getenv("WEBUDDY_KB_NO_WORKER") == "1" {
+		return nil, fmt.Errorf("worker disabled")
+	}
+	payload, err := json.Marshal(map[string]any{
+		"args":  args,
+		"stdin": stdinText,
+	})
+	if err != nil {
+		return nil, err
+	}
+	payload = append(payload, '\n')
+
+	s.workerMu.Lock()
+	defer s.workerMu.Unlock()
+
+	w, err := s.startWorkerLocked()
+	if err != nil {
+		return nil, err
+	}
+	type workerResult struct {
+		line []byte
+		ok   bool
+		err  error
+	}
+	resCh := make(chan workerResult, 1)
+	go func() {
+		if _, werr := w.stdin.Write(payload); werr != nil {
+			resCh <- workerResult{err: werr}
+			return
+		}
+		if !w.scanner.Scan() {
+			serr := w.scanner.Err()
+			if serr == nil {
+				serr = io.EOF
+			}
+			resCh <- workerResult{err: serr}
+			return
+		}
+		lineCopy := append([]byte(nil), w.scanner.Bytes()...)
+		resCh <- workerResult{line: lineCopy, ok: true}
+	}()
+
+	select {
+	case <-ctx.Done():
+		w.close()
+		s.worker = nil
+		return nil, ctx.Err()
+	case res := <-resCh:
+		if res.err != nil {
+			w.close()
+			s.worker = nil
+			return nil, res.err
+		}
+		var env struct {
+			OK    bool            `json:"ok"`
+			Data  json.RawMessage `json:"data"`
+			Error string          `json:"error"`
+		}
+		if uerr := json.Unmarshal(res.line, &env); uerr != nil {
+			w.close()
+			s.worker = nil
+			return nil, uerr
+		}
+		if !env.OK {
+			if env.Error != "" {
+				return nil, apperr.New(apperr.Invalid, env.Error)
+			}
+			return nil, apperr.New(apperr.Invalid, "webuddy kb worker error")
+		}
+		if len(bytes.TrimSpace(env.Data)) == 0 {
+			return json.RawMessage(`{}`), nil
+		}
+		return env.Data, nil
+	}
+}
+
 func (s *Service) runJSONWithStdin(ctx context.Context, stdinText string, args ...string) (json.RawMessage, error) {
 	timeout := s.Timeout
 	if timeout <= 0 {
@@ -216,6 +342,16 @@ func (s *Service) runJSONWithStdin(ctx context.Context, stdinText string, args .
 	}
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+
+	// Fast path: reuse persistent Python worker (0ms cold start).
+	// If it returns a domain apperr.Error, propagate immediately; only fall back on transport/process errors.
+	if raw, err := s.runViaWorker(cctx, stdinText, args...); err == nil {
+		return raw, nil
+	} else if _, isAppErr := err.(*apperr.Error); isAppErr {
+		return nil, err
+	} else if cctx.Err() != nil {
+		return nil, cctx.Err()
+	}
 
 	cmdArgs := append([]string{s.BridgePath}, args...)
 	cmd := exec.CommandContext(cctx, s.PythonBin, cmdArgs...)

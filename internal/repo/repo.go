@@ -252,6 +252,7 @@ func Open(dsn string) (*Store, error) {
 		sqlDB.SetMaxOpenConns(32)
 		sqlDB.SetMaxIdleConns(8)
 		sqlDB.SetConnMaxLifetime(30 * time.Minute)
+		sqlDB.SetConnMaxIdleTime(5 * time.Minute)
 		if err := sqlDB.Ping(); err != nil {
 			return nil, fmt.Errorf("mysql ping: %w", err)
 		}

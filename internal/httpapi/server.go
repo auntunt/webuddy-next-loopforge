@@ -255,6 +255,7 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 		}
 		// 2. Auto-trigger GitHub PR creation (when runner sandbox has no direct GitHub access)
 		// and incremental KB scan & stale page update for succeeded runs!
+		defaultEventHub.publish("run_changed", pid, settled.ID)
 		if settled.Status == "succeeded" {
 			go func(runID string) {
 				ctx, cancel := context.WithTimeout(context.Background(), 50*time.Second)
@@ -366,6 +367,7 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 
 	// --- auth & users ---
 	g.GET("/api/health", api.health)
+	g.GET("/api/webuddy/events", api.webuddyEvents)
 	g.GET("/api/auth/current", api.auth.authCurrent)
 	g.POST("/api/auth/password", api.auth.authPassword)
 	g.GET("/api/auth/setup", api.auth.authSetup)

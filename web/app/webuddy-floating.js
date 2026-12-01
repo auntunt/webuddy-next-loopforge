@@ -382,11 +382,59 @@
   }
 
   let pollTimer = null;
+  let sseSource = null;
+  let sseConnected = false;
+
+  function connectSSE() {
+    if (typeof EventSource !== 'function') return;
+    if (typeof document !== 'undefined' && document.hidden) return;
+    if (sseSource) return;
+    try {
+      const es = new EventSource('/api/webuddy/events');
+      sseSource = es;
+      es.addEventListener('connected', () => {
+        sseConnected = true;
+        scheduleFloatingPoll();
+      });
+      const onPush = (ev) => {
+        let payload = {};
+        try { payload = JSON.parse(ev.data || '{}'); } catch (_) {}
+        refreshFloating().finally(scheduleFloatingPoll);
+        try {
+          window.dispatchEvent(new CustomEvent('webuddy:sse-event', { detail: payload }));
+          const frame = document.getElementById('wbNativeChatFrame');
+          if (frame && frame.contentWindow) {
+            frame.contentWindow.postMessage({ type: 'webuddy-sse-event', event: payload }, location.origin);
+          }
+        } catch (_) {}
+      };
+      es.addEventListener('run_changed', onPush);
+      es.addEventListener('group_message', onPush);
+      es.addEventListener('approval_changed', onPush);
+      es.onerror = () => {
+        sseConnected = false;
+        try { es.close(); } catch (_) {}
+        if (sseSource === es) sseSource = null;
+        scheduleFloatingPoll();
+      };
+    } catch (_) {
+      sseConnected = false;
+    }
+  }
+
+  function disconnectSSE() {
+    sseConnected = false;
+    if (sseSource) {
+      try { sseSource.close(); } catch (_) {}
+      sseSource = null;
+    }
+  }
+
   function scheduleFloatingPoll() {
     if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
     if (typeof document !== 'undefined' && document.hidden) return;
     const hasActive = (fState.tasks || []).some(t => t.status === 'running' || t.status === 'queued' || t.status === 'waiting');
-    const delay = (hasActive || fState.mode === 'panel') ? 3000 : 25000;
+    const delay = (hasActive || fState.mode === 'panel') ? 3000 : (sseConnected ? 60000 : 25000);
     pollTimer = setTimeout(async () => {
       await refreshFloating();
       scheduleFloatingPoll();
@@ -396,7 +444,9 @@
     document.addEventListener('visibilitychange', () => {
       if (document.hidden) {
         if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+        disconnectSSE();
       } else {
+        connectSSE();
         refreshFloating().finally(scheduleFloatingPoll);
       }
     });
@@ -416,6 +466,7 @@
   };
 
   setTimeout(() => {
+    connectSSE();
     refreshFloating().finally(scheduleFloatingPoll);
   }, 1200);
 })();
