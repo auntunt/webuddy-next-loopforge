@@ -4,12 +4,12 @@
     loading: false,
     busy: false,
     busyText: '',
-    tab: 'cases', // cases | runs | precedents
+    tab: (function(){ try { return sessionStorage.getItem('webuddy.at.tab') || 'cases'; } catch (_) { return 'cases'; } })(), // cases | runs | precedents
     overview: null,
     cases: [],
     runs: [],
     precedents: [],
-    selectedCaseId: '',
+    selectedCaseId: (function(){ try { return sessionStorage.getItem('webuddy.at.caseId') || ''; } catch (_) { return ''; } })(),
     selectedRunId: '',
     showCreateModal: false,
     errorMsg: '',
@@ -125,9 +125,11 @@
 
   async function refreshOverview() {
     ensureStyles();
-    atState.loading = true;
+    if (!atState.overview) {
+      atState.loading = true;
+      render();
+    }
     atState.errorMsg = '';
-    render();
     try {
       const pid = currentProjectId();
       const q = pid ? '?projectId=' + encodeURIComponent(pid) : '';

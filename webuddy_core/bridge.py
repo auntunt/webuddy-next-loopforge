@@ -290,6 +290,13 @@ def _overview(repo_path: str | None) -> dict:
             })
 
     table_name_map = {(t.get("name") or "").lower(): (t.get("name") or "") for t in tables_raw}
+    # Batch count inbound 'uses' edges in a single SQL query instead of N+1 per table.
+    table_user_counts: dict[str, int] = {}
+    try:
+        for dst_id, cnt in g._c.execute("SELECT dst, COUNT(*) FROM edges WHERE kind = 'uses' GROUP BY dst").fetchall():
+            table_user_counts[str(dst_id)] = int(cnt)
+    except Exception:
+        table_user_counts = {}
     tables = []
     er_edges = []
     for t in tables_raw:
@@ -304,7 +311,7 @@ def _overview(repo_path: str | None) -> dict:
             "file": t.get("file") or "",
             "line": t.get("line") or 0,
             "columns": cols,
-            "users": len(g.inn(t["id"], "uses")),
+            "users": table_user_counts.get(t["id"], 0) if table_user_counts else len(g.inn(t["id"], "uses")),
         })
         for fk in fks:
             er_edges.append({

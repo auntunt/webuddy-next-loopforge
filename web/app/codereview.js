@@ -29,7 +29,7 @@
     selectedRepoPath: '',
     gitRefs: { isGit: false, branches: [], commits: [] },
     diffSource: 'repo', // repo | paste
-    selectedId: '',
+    selectedId: (function(){ try { return sessionStorage.getItem('webuddy.cr.selectedId') || ''; } catch (_) { return ''; } })(),
     detail: null,
     summary: null,
     showCreate: false,
@@ -181,18 +181,21 @@
   async function loadCodeReviewView() {
     const root = document.getElementById('codereviewRoot');
     if (!root) return;
-    crState.loading = true;
-    render();
+    if (crState.reviews.length === 0) {
+      crState.loading = true;
+      render();
+    }
     try {
       const pid = encodeURIComponent(currentProjectId());
+      const shellData = (window.state && window.state.data) || {};
       const [listData, sumData, execData, repoData, issuesData, tasksData, runsData] = await Promise.all([
         reqJSON('/api/codereview/reviews?projectId=' + pid),
         reqJSON('/api/codereview/summary?projectId=' + pid),
         reqJSON('/api/codereview/executors').catch(() => ({ executors: [] })),
         reqJSON('/api/webuddy/kb/repos').catch(() => ({ repos: [] })),
-        reqJSON('/api/issues').catch(() => []),
-        reqJSON('/api/tasks').catch(() => []),
-        reqJSON('/api/runs').catch(() => []),
+        Array.isArray(shellData.issues) && shellData.issues.length ? Promise.resolve(shellData.issues) : reqJSON('/api/issues').catch(() => []),
+        Array.isArray(shellData.tasks) && shellData.tasks.length ? Promise.resolve(shellData.tasks) : reqJSON('/api/tasks').catch(() => []),
+        Array.isArray(shellData.runs) && shellData.runs.length ? Promise.resolve(shellData.runs) : reqJSON('/api/runs').catch(() => []),
       ]);
       crState.reviews = listData.reviews || [];
       crState.summary = sumData;
@@ -269,20 +272,24 @@
   }
 
   let selectSeq = 0;
+  let selectAbort = null;
 
   async function selectReview(id) {
     const seq = ++selectSeq;
     const reqPid = currentProjectId();
     crState.selectedId = id;
+    try { sessionStorage.setItem('webuddy.cr.selectedId', id || ''); } catch (_) {}
     crState.showCreate = false;
+    if (selectAbort) { try { selectAbort.abort(); } catch (_) {} }
+    selectAbort = typeof AbortController === 'function' ? new AbortController() : null;
     try {
-      const detail = await reqJSON('/api/codereview/reviews/' + encodeURIComponent(id));
+      const detail = await reqJSON('/api/codereview/reviews/' + encodeURIComponent(id), selectAbort ? { signal: selectAbort.signal } : {});
       const linkedRun = await resolveLinkedRun(detail && detail.review);
       if (seq !== selectSeq || crState.selectedId !== id || currentProjectId() !== reqPid) return;
       crState.detail = detail;
       crState.linkedRun = linkedRun;
     } catch (err) {
-      if (seq !== selectSeq) return;
+      if (seq !== selectSeq || (err && err.name === 'AbortError')) return;
       notify(err.message);
     }
     render();

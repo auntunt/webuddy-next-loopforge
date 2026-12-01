@@ -382,12 +382,57 @@ func (s *Service) runJSONWithStdin(ctx context.Context, stdinText string, args .
 	return json.RawMessage(raw), nil
 }
 
+type kbMtimeCacheEntry struct {
+	fingerprint string
+	data        json.RawMessage
+}
+
+var kbOverviewCache = struct {
+	mu      sync.RWMutex
+	entries map[string]kbMtimeCacheEntry
+}{entries: make(map[string]kbMtimeCacheEntry)}
+
+func kbRepoFingerprint(repoPath string) string {
+	p := strings.TrimSpace(repoPath)
+	if p == "" {
+		return "builtin-only"
+	}
+	var b strings.Builder
+	for _, rel := range []string{".tmh/graph.db", ".tmh/knowledge/registry.json", ".tmh/knowledge/open-questions.md"} {
+		if st, err := os.Stat(filepath.Join(p, filepath.FromSlash(rel))); err == nil {
+			fmt.Fprintf(&b, "%s:%d:%d|", rel, st.ModTime().UnixNano(), st.Size())
+		} else {
+			fmt.Fprintf(&b, "%s:missing|", rel)
+		}
+	}
+	return b.String()
+}
+
 func (s *Service) Overview(ctx context.Context, repoPath string) (json.RawMessage, error) {
+	p := strings.TrimSpace(repoPath)
+	key := "overview|" + p
+	fp := kbRepoFingerprint(p)
+	kbOverviewCache.mu.RLock()
+	if hit, ok := kbOverviewCache.entries[key]; ok && hit.fingerprint == fp {
+		kbOverviewCache.mu.RUnlock()
+		return hit.data, nil
+	}
+	kbOverviewCache.mu.RUnlock()
+
 	args := []string{"overview"}
-	if p := strings.TrimSpace(repoPath); p != "" {
+	if p != "" {
 		args = append(args, "--repo", p)
 	}
-	return s.runJSON(ctx, args...)
+	raw, err := s.runJSON(ctx, args...)
+	if err == nil {
+		kbOverviewCache.mu.Lock()
+		if len(kbOverviewCache.entries) > 64 {
+			kbOverviewCache.entries = make(map[string]kbMtimeCacheEntry)
+		}
+		kbOverviewCache.entries[key] = kbMtimeCacheEntry{fingerprint: fp, data: raw}
+		kbOverviewCache.mu.Unlock()
+	}
+	return raw, err
 }
 
 func (s *Service) Scan(ctx context.Context, repoPath string) (json.RawMessage, error) {

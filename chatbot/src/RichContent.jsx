@@ -94,6 +94,7 @@ export function CopyButton({ value, label = "复制", className = "" }) {
     </button>
   );
 }
+let mermaidInitTheme = "";
 export function Diagram({ source }) {
   const [result, setResult] = useState({ svg: "", error: "" });
   const id = useId().replace(/[^a-z0-9]/gi, "");
@@ -102,17 +103,21 @@ export function Diagram({ source }) {
     (async () => {
       try {
         const { default: mermaid } = await import("mermaid");
-        mermaid.initialize({
-          startOnLoad: false,
-          securityLevel: "strict",
-          htmlLabels: false,
-          flowchart: { htmlLabels: false },
-          theme:
-            document.documentElement.dataset.theme === "dark"
-              ? "dark"
-              : "neutral",
-          fontFamily: "system-ui, sans-serif",
-        });
+        const targetTheme =
+          document.documentElement.dataset.theme === "dark"
+            ? "dark"
+            : "neutral";
+        if (mermaidInitTheme !== targetTheme) {
+          mermaid.initialize({
+            startOnLoad: false,
+            securityLevel: "strict",
+            htmlLabels: false,
+            flowchart: { htmlLabels: false },
+            theme: targetTheme,
+            fontFamily: "system-ui, sans-serif",
+          });
+          mermaidInitTheme = targetTheme;
+        }
         const rendered = await mermaid.render(`diagram-${id}`, source);
         if (current)
           setResult({

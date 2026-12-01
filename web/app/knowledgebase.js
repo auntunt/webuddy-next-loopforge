@@ -148,13 +148,14 @@
       const q = kbState.repoPath ? ('?repoPath=' + encodeURIComponent(kbState.repoPath)) : '';
       const selectedRepo = kbState.repos.find(r => r.localPath === kbState.repoPath);
       const selectedPid = (selectedRepo && selectedRepo.projectId) || activePid || '';
+      const needStatecharts = kbState.tab === 'statecharts';
       const [ov, sc, activeTasks] = await Promise.all([
         reqJSON('/api/webuddy/kb/overview' + q),
-        reqJSON('/api/webuddy/kb/statecharts' + q).catch(() => ({ charts: [] })),
+        needStatecharts ? reqJSON('/api/webuddy/kb/statecharts' + q).catch(() => ({ charts: [] })) : Promise.resolve(kbState.statecharts),
         reqJSON('/api/webuddy/tasks/active').catch(() => ({ tasks: [] })),
       ]);
       kbState.overview = ov;
-      kbState.statecharts = sc;
+      if (needStatecharts) kbState.statecharts = sc;
       kbState.batchRunning = Boolean((activeTasks.tasks || []).some(t =>
         t && t.kind === 'kb_update' && t.status === 'running' && (!selectedPid || t.projectId === selectedPid)
       ));
@@ -1146,11 +1147,19 @@
     });
     root.querySelector('#wbKbSearchBtn')?.addEventListener('click', runSearch);
     root.querySelector('#wbClearSearch')?.addEventListener('click', () => { kbState.searchQuery = ''; kbState.searchHits = null; render(); });
+    const ensureStatecharts = () => {
+      if (kbState.statecharts !== null) { render(); return; }
+      const q = kbState.repoPath ? ('?repoPath=' + encodeURIComponent(kbState.repoPath)) : '';
+      render();
+      reqJSON('/api/webuddy/kb/statecharts' + q).then(sc => { kbState.statecharts = sc; render(); }).catch(() => { kbState.statecharts = { charts: [] }; render(); });
+    };
     root.querySelectorAll('[data-kb-tab]').forEach(btn => {
       btn.addEventListener('click', () => {
         kbState.tab = btn.dataset.kbTab;
+        try { sessionStorage.setItem('webuddy.kb.tab', kbState.tab); } catch (_) {}
         if (kbState.tab === 'questions' && kbState.questions === null) loadQuestions();
         else if (kbState.tab === 'shared') loadSharedKB();
+        else if (kbState.tab === 'statecharts') ensureStatecharts();
         else render();
       });
     });
@@ -1159,6 +1168,7 @@
       kbState.tab = e.target.value;
       try { sessionStorage.setItem('webuddy.kb.tab', kbState.tab); } catch (_) {}
       if (kbState.tab === 'questions' && kbState.questions === null) loadQuestions();
+      else if (kbState.tab === 'statecharts') ensureStatecharts();
       else render();
     });
     root.querySelector('#wbDocScopeFilter')?.addEventListener('change', e => { kbState.docScopeFilter = e.target.value; render(); });

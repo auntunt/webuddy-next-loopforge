@@ -86,12 +86,25 @@ function renderIssueAssigneeFilter(projectIssues=[]){
       userMap.set(key, u?userDisplay(u):`用户 ${key}`);
     });
   });
-  const owns=(i,id)=>String(i.assigneeUserId)===id||String(i.assigneeId)===id||(i.sopBindings||[]).some(b=>String(b.assigneeUserId)===id);
+  const countMap=new Map();
+  let unassigned=0;
+  for(const i of projectIssues){
+    const seen=new Set();
+    if(i.assigneeUserId)seen.add(String(i.assigneeUserId));
+    if(i.assigneeId)seen.add(String(i.assigneeId));
+    for(const b of (i.sopBindings||[])){
+      if(b.assigneeUserId)seen.add(String(b.assigneeUserId));
+    }
+    if(seen.size===0){
+      unassigned++;
+    }else{
+      for(const uid of seen)countMap.set(uid,(countMap.get(uid)||0)+1);
+    }
+  }
   const meta=n=>n?` data-meta="${n} 条"`:'';
-  const unassigned=projectIssues.filter(i=>!i.assigneeUserId&&!i.assigneeId&&!(i.sopBindings||[]).some(b=>b.assigneeUserId)).length;
   let html=`<option value="">全部责任人</option><option value="unassigned"${meta(unassigned)}${current==='unassigned'?' selected':''}>未指定责任人</option>`;
   for(const [id, label] of userMap.entries()){
-    html+=`<option value="${escapeHTML(id)}"${meta(projectIssues.filter(i=>owns(i,id)).length)}${current===id?' selected':''}>${escapeHTML(label)}</option>`;
+    html+=`<option value="${escapeHTML(id)}"${meta(countMap.get(id)||0)}${current===id?' selected':''}>${escapeHTML(label)}</option>`;
   }
   sel.innerHTML=html;
   sel.value=current;
