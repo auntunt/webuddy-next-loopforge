@@ -548,6 +548,108 @@ function obsEnhanceSelects(root,panelHost){
 let obsCardBuilders={};
 let obsExpandState=null;
 function obsChartFormatters(theme,reduced){return {theme,reduced,fmtTokens:formatTokens,fmtCost:v=>'¥'+Number(v||0).toFixed(2),label:obsTrendLabel}}
+
+const wbSelfHealUI={data:null,loading:false,scanning:false};
+function wbSelfHealCategoryLabel(cat){
+  return ({
+    repo_branch_mismatch:'仓库默认分支错配',
+    sandbox_missing:'个人工作区沙箱缺失',
+    agent_self_heal:'Agent 自主修复/上报',
+    run_failure:'运行异常',
+  })[cat]||cat||'系统自愈';
+}
+function renderSelfHealReviewPanel(panel){
+  if(!panel)return;
+  const d=wbSelfHealUI.data||{incidents:[],stats:{total:0,autoFixed:0,needsReview:0,reviewed:0}};
+  const items=Array.isArray(d.incidents)?d.incidents:[];
+  const st=d.stats||{};
+  const pendingCount=(st.autoFixed||0)+(st.needsReview||0);
+  const rowsHTML=items.length
+    ? items.slice(0,12).map(inc=>{
+        const ts=inc.timestamp?new Date(inc.timestamp).toLocaleString():'';
+        const isReviewed=inc.status==='reviewed';
+        const badgeCls=isReviewed?'ok':(inc.status==='needs_review'?'warn':'info');
+        const badgeTxt=isReviewed?'已复盘固化':(inc.status==='needs_review'?'待人工复盘':'已自动修复');
+        return `<div style="padding:10px 12px;border-radius:8px;border:1px solid var(--line,#e2e8f0);background:var(--panel,#fff);display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap">`
+          +`<div style="min-width:0;flex:1">`
+            +`<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:4px">`
+              +`<span class="wb-badge ${badgeCls}">${badgeTxt}</span>`
+              +`<strong style="font-size:13px">${escapeHTML(wbSelfHealCategoryLabel(inc.category))}</strong>`
+              +(inc.projectName?`<span style="font-size:12px;color:var(--muted)">· ${escapeHTML(inc.projectName)}</span>`:'')
+              +`<span style="font-size:11.5px;color:var(--muted)">· ${escapeHTML(inc.actor||'platform-auto')} · ${escapeHTML(ts)}</span>`
+            +`</div>`
+            +`<div style="font-size:12.5px;color:var(--text,#191c1f);line-height:1.5">${escapeHTML(inc.symptom||'')}</div>`
+            +(inc.autoFixAction?`<div style="font-size:12px;color:var(--muted,#475569);margin-top:2px">自动处理：${escapeHTML(inc.autoFixAction)}</div>`:'')
+            +(inc.reviewNote?`<div style="font-size:12px;color:#047857;margin-top:2px">复盘固化（${escapeHTML(inc.reviewedBy||'')}）：${escapeHTML(inc.reviewNote)}</div>`:'')
+          +`</div>`
+          +(!isReviewed
+            ? `<button type="button" class="button ghost small" data-sh-review="${escapeHTML(inc.id)}" style="flex-shrink:0">标记已复盘</button>`
+            : '')
+          +`</div>`;
+      }).join('')
+    : `<div style="padding:12px;font-size:12.5px;color:var(--muted,#64748b)">当前暂无待复盘的自愈记录。可点击右侧「一键巡检并自愈」主动检查全平台仓库默认分支与共享沙箱状态，Agent 在执行中也可通过 MCP 工具 <code>env_self_heal</code> 自主修复并记账。</div>`;
+
+  panel.innerHTML=`<div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:10px">`
+    +`<div>`
+      +`<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">`
+        +`<h3 style="margin:0;font-size:15px">自愈与异常定期复盘</h3>`
+        +`<span style="font-size:12px;color:var(--muted)">待复盘 ${pendingCount} · 已固化 ${st.reviewed||0}</span>`
+      +`</div>`
+      +`<p style="margin:3px 0 0;font-size:12px;color:var(--muted,#64748b)">平台预检与 Agent（MCP <code>env_self_heal</code>）自主修复的配置/逻辑漏洞自动记账，方便定期复盘固化。</p>`
+    +`</div>`
+    +`<button type="button" class="button primary small" id="wbSelfHealScanBtn" ${wbSelfHealUI.scanning?'disabled':''}>${wbSelfHealUI.scanning?'巡检中…':'一键巡检并自愈'}</button>`
+    +`</div>`
+    +`<div style="display:flex;flex-direction:column;gap:8px">${rowsHTML}</div>`;
+
+  panel.querySelector('#wbSelfHealScanBtn')?.addEventListener('click',async()=>{
+    wbSelfHealUI.scanning=true;
+    renderSelfHealReviewPanel(panel);
+    try{
+      const res=await api('/api/webuddy/selfheal/scan',{method:'POST'});
+      toast(res?.fixedCount?`巡检完成：检查 ${res.checkedRepos||0} 个仓库，自动修复 ${res.fixedCount} 项`:`巡检完成：检查 ${res?.checkedRepos||0} 个仓库，未发现配置异常`,'ok');
+      wbSelfHealUI.data=await api('/api/webuddy/selfheal/incidents',{silent:true});
+    }catch(err){
+      toast(err?.message||'巡检失败','err');
+    }finally{
+      wbSelfHealUI.scanning=false;
+      renderSelfHealReviewPanel(panel);
+    }
+  });
+  panel.querySelectorAll('[data-sh-review]').forEach(btn=>btn.addEventListener('click',async()=>{
+    const id=btn.dataset.shReview;
+    const note=window.prompt('记录本次复盘固化结论（可留空）：','已确认根因并固化到平台规则');
+    if(note===null)return;
+    try{
+      await api(`/api/webuddy/selfheal/incidents/${encodeURIComponent(id)}/review`,{method:'POST',body:JSON.stringify({reviewNote:note})});
+      toast('已标记为复盘固化','ok');
+      wbSelfHealUI.data=await api('/api/webuddy/selfheal/incidents',{silent:true});
+      renderSelfHealReviewPanel(panel);
+    }catch(err){
+      toast(err?.message||'标记失败','err');
+    }
+  }));
+}
+function mountSelfHealReviewPanel(host){
+  const pane=host?.querySelector?.('.obs-pane');
+  if(!pane)return;
+  let panel=pane.querySelector('#wbSelfHealPanel');
+  if(!panel){
+    panel=document.createElement('section');
+    panel.id='wbSelfHealPanel';
+    panel.style.cssText='margin:0 0 14px;padding:14px 16px;border-radius:12px;border:1px solid var(--line,#e2e8f0);background:var(--bg-subtle,rgba(148,163,184,0.05))';
+    const filterBar=pane.querySelector('.obs-filter-bar');
+    if(filterBar&&filterBar.nextSibling)pane.insertBefore(panel,filterBar.nextSibling);
+    else pane.prepend(panel);
+  }
+  renderSelfHealReviewPanel(panel);
+  if(!wbSelfHealUI.loading){
+    wbSelfHealUI.loading=true;
+    api('/api/webuddy/selfheal/incidents',{silent:true})
+      .then(res=>{wbSelfHealUI.data=res;renderSelfHealReviewPanel(panel);})
+      .catch(()=>{})
+      .finally(()=>{wbSelfHealUI.loading=false;});
+  }
+}
 function renderObservability(){
   ensureObsUserFilter();
   renderObsTabs();
@@ -583,6 +685,7 @@ function renderObservability(){
   bindPager(host);
   obsHydrateIcons(host);
   obsMountCharts(host);
+  mountSelfHealReviewPanel(host);
   if(reopen){const card=host.querySelector(`[data-obs-card="${reopen}"]`);if(card)obsExpand(card,{silent:true})}
 }
 // obsBindActions 绑定卡片内的交互；卡片局部重渲染后会对新节点重新调用。

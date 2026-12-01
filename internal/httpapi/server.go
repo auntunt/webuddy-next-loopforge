@@ -701,6 +701,9 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 	g.POST("/api/webuddy/env/set-default-runner", api.webuddyEnv.setDefaultRunner)
 	g.GET("/api/webuddy/env/project-readiness", api.webuddyEnv.projectReadiness)
 	g.POST("/api/webuddy/env/auto-configure", api.webuddyEnv.autoConfigure)
+	g.GET("/api/webuddy/selfheal/incidents", api.webuddyEnv.listSelfHealIncidents)
+	g.POST("/api/webuddy/selfheal/scan", api.webuddyEnv.scanSelfHeal)
+	g.POST("/api/webuddy/selfheal/incidents/:id/review", api.webuddyEnv.reviewSelfHealIncident)
 	g.POST("/api/webuddy/sop/quick-create", api.webuddyEnv.sopQuickCreate)
 	// --- multi-tenant & team collaboration ---
 	g.GET("/api/tenants", api.webuddyEnv.listTenants)

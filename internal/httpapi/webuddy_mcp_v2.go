@@ -277,7 +277,7 @@ func (s *sharedContextStore) listAuditsFiltered(limit int, allow func(mcpAuditEn
 
 func requiredScopeForMCPv2Tool(tool string) (primary string, aliases []string) {
 	switch tool {
-	case "project_list", "skill_list", "skill_get":
+	case "project_list", "skill_list", "skill_get", "env_self_heal":
 		return "kb:read", []string{"context:read", "context:write", "review:read", "review:run", "verify:read", "verify:run"}
 	case "issue_get":
 		return "context:read", []string{"kb:read", "context:write", "review:read", "review:run", "verify:read", "verify:run"}
@@ -1054,6 +1054,57 @@ func (h *webuddyMCPv2Handlers) dispatchTool(
 			"instructionsMarkdown": md.String(),
 		}, wf.ProjectID, skillID, nil
 
+	case "env_self_heal":
+		action := strings.ToLower(strings.TrimSpace(strArg("action")))
+		if action == "" {
+			action = "scan"
+		}
+		pid := strings.TrimSpace(strArg("projectId"))
+		reason := strings.TrimSpace(strArg("reason"))
+		vis := h.visibleProjectIDSetForRequest(httpReq)
+		if pid != "" && authRequired() && !vis[pid] {
+			return nil, pid, action, fmt.Errorf("无权对项目 %s 执行环境自愈", pid)
+		}
+		switch action {
+		case "scan", "sync_repo_default_branch", "ensure_shared_sandbox":
+			scope := vis
+			if pid != "" {
+				scope = map[string]bool{pid: true}
+			}
+			fixed, checked := runSelfHealScan(ctx, h.repo, scope, "agent-mcp")
+			return map[string]any{
+				"ok":           true,
+				"action":       action,
+				"checkedRepos": checked,
+				"fixedCount":   len(fixed),
+				"fixed":        fixed,
+				"hint":         "所有自愈动作已自动记入「效能与治理 › 自愈与异常复盘台账」，供团队定期回顾固化。",
+			}, pid, action, nil
+		case "record_incident":
+			symptom := strings.TrimSpace(strArg("symptom"))
+			if symptom == "" {
+				symptom = reason
+			}
+			if symptom == "" {
+				return nil, pid, action, fmt.Errorf("record_incident 需要提供 symptom 或 reason")
+			}
+			inc := defaultSelfHealStore.Record(SelfHealIncident{
+				ProjectID:     pid,
+				Category:      "agent_self_heal",
+				Actor:         "agent-mcp",
+				Symptom:       symptom,
+				RootCause:     strings.TrimSpace(strArg("rootCause")),
+				AutoFixAction: strings.TrimSpace(strArg("autoFixAction")),
+				Status:        "needs_review",
+			})
+			return map[string]any{
+				"ok":       true,
+				"incident": inc,
+			}, pid, inc.ID, nil
+		default:
+			return nil, pid, action, fmt.Errorf("不支持的自愈动作 %q（支持：scan | sync_repo_default_branch | ensure_shared_sandbox | record_incident）", action)
+		}
+
 	case "issue_get":
 		issueID := strArg("issueId")
 		pol := h.requestTokenPolicy(httpReq)
@@ -1709,6 +1760,20 @@ func webuddyMCPv2ToolSpecs() []map[string]any {
 					"skillId": map[string]any{"type": "string", "description": "Skill / SOP ID（可从 skill_list 获取）"},
 				},
 				"required": []string{"skillId"},
+			},
+		},
+		{
+			"name":        "env_self_heal",
+			"description": "受控环境自愈与异常上报工具：当 Agent 在执行过程中遇到仓库默认分支与远端不一致（如 main/master 错配）、缺少共享沙箱或需要登记可复盘的逻辑漏洞时调用，自动在授权项目范围内修复并记入团队定期复盘台账。",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"action":        map[string]any{"type": "string", "description": "自愈动作：scan（全量巡检并自动修复）| sync_repo_default_branch | ensure_shared_sandbox | record_incident（登记待复盘异常）"},
+					"projectId":     map[string]any{"type": "string", "description": "可选项目 ID，限定自愈范围"},
+					"symptom":       map[string]any{"type": "string", "description": "异常现象描述（record_incident 时使用）"},
+					"rootCause":     map[string]any{"type": "string", "description": "初步根因分析"},
+					"autoFixAction": map[string]any{"type": "string", "description": "已采取的规避或修复措施"},
+				},
 			},
 		},
 		{
