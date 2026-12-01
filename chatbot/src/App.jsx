@@ -1525,7 +1525,7 @@ export default function App() {
                   className="panel-toggle"
                   title="返回拆分前的原对话"
                   onClick={() => chat.open(chat.session.parentSessionId)}
-                  style={{ fontSize: 12, padding: "4px 9px", whiteSpace: "nowrap", flexShrink: 0 }}
+                  style={{ width: "auto", minWidth: "auto", fontSize: 12, padding: "4px 10px", whiteSpace: "nowrap", flexShrink: 0 }}
                 >
                   ← 原对话
                 </button>
@@ -1536,7 +1536,7 @@ export default function App() {
                   className={`panel-toggle ${chat.session?.groupMode ? "active" : ""}`}
                   title="多人协作群组、@Webuddy 防打架与只读分享设置"
                   onClick={() => setGroupModalOpen(true)}
-                  style={{ fontSize: 12, padding: "4px 10px", whiteSpace: "nowrap", flexShrink: 0 }}
+                  style={{ width: "auto", minWidth: "auto", fontSize: 12, padding: "4px 10px", whiteSpace: "nowrap", flexShrink: 0 }}
                 >
                   {chat.session?.groupMode
                     ? chat.session?.mentionOnly
