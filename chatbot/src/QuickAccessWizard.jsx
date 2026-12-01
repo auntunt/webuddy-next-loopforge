@@ -1430,20 +1430,65 @@ export default function QuickAccessWizard({
       if (!res.ok) {
         throw new Error(data.error || `上传失败 (${res.status})`);
       }
-      setCompletedSummary({
-        project: data.project,
-        repository: data.repository,
-        workflow: activeWorkflow,
-        rolesCount: 0,
-        gitAccess: { label: `压缩包导入（${data.fileCount || 0} 个文件）`, ready: true },
-        cliNames: EXECUTORS.filter(cli => personalEngineConfigured(storedUser, cli.id)).map(cli => cli.label),
-      });
-      setPhase("success");
       await onCompleted?.(data.project?.id || "");
+      onClose?.();
     } catch (err) {
       setError(err.message || "上传代码压缩包失败");
     } finally {
       setUploadingArchive(false);
+    }
+  }
+
+  async function handleCreateGitProject() {
+    if (saving) return;
+    const rawUrl = repoUrl.trim();
+    const parsed = parseGongfengRepo(rawUrl, gongfengHost);
+    if (!rawUrl || !parsed) {
+      setError("请输入有效的 Git 仓库地址（如 https://github.com/owner/repo 或 git@gitlab.com:group/repo.git）");
+      return;
+    }
+    const name = (newProjectName || parsed.name || "").trim();
+    if (!name) {
+      setError("请填写项目名称");
+      return;
+    }
+    setSaving(true);
+    setError("");
+    try {
+      const baseSlug = slugifyProjectId(name) || slugifyProjectId(parsed.name) || "project";
+      const pid = `${baseSlug}-${Date.now().toString(36).slice(-4)}`;
+      const key = deriveProjectKey(name);
+      const created = await write("/api/projects", {
+        id: pid,
+        name,
+        key,
+        description: `Git 仓库：${parsed.webUrl || parsed.cloneUrl}`,
+        color: "#684ce9",
+        workflowId: DEFAULT_SOP_ID,
+      });
+      const boundRepo = await write("/api/repositories", {
+        projectId: created.id,
+        provider: parsed.provider || "github",
+        name: parsed.name || name,
+        gongfengProjectId: parsed.project || "",
+        webUrl: parsed.webUrl || "",
+        cloneUrl: parsed.cloneUrl || rawUrl,
+        defaultBranch: repoBranch.trim() || "main",
+        repoUrl: rawUrl,
+      });
+      if (boundRepo?.id) {
+        await write(
+          "/api/projects",
+          { ...created, defaultRepositoryId: boundRepo.id },
+          "PUT",
+        ).catch(() => {});
+      }
+      await onCompleted?.(created.id);
+      onClose?.();
+    } catch (err) {
+      setError(err.message || "添加项目失败，请检查仓库地址或 Git 授权");
+    } finally {
+      setSaving(false);
     }
   }
 
@@ -1455,7 +1500,7 @@ export default function QuickAccessWizard({
       inert={closing}
       aria-hidden={closing || undefined}
       onClick={(event) => {
-        if (event.target === event.currentTarget && !saving && !verifyingGit && !closing)
+        if (event.target === event.currentTarget && !saving && !uploadingArchive && !closing)
           onClose?.();
       }}
     >
@@ -1464,943 +1509,254 @@ export default function QuickAccessWizard({
         role="dialog"
         aria-modal="true"
         aria-labelledby="qa-wizard-title"
+        style={{
+          gridTemplateColumns: "1fr",
+          width: "min(560px, calc(100vw - 32px))",
+          maxWidth: 560,
+          minHeight: "auto",
+          height: "auto",
+          maxHeight: "min(680px, calc(100vh - 48px))",
+        }}
       >
-        <aside className="qa-rail" aria-label="快速接入步骤">
-          <div className="qa-rail-head">
-            <div className="qa-brand-mark">
-              <HarnessIcon name="sparkles" size={20} />
-            </div>
-            <h2 id="qa-wizard-title">快速接入</h2>
-            <p>提供最低限度的鉴权与仓库，直接使用默认角色和 SOP。</p>
-          </div>
-          <ol className="qa-steps">
-            {STEPS.map((item, index) => {
-              const done = index < activeStepIndex;
-              const current = index === activeStepIndex;
-              return (
-                <li
-                  key={item.id}
-                  className={[
-                    "qa-step",
-                    done && "is-done",
-                    current && "is-active",
-                  ]
-                    .filter(Boolean)
-                    .join(" ")}
-                  aria-current={current ? "step" : undefined}
-                >
-                  <div className="qa-step-mark">
-                    <span
-                      className="qa-step-no"
-                      aria-hidden={done || undefined}
-                    >
-                      {item.id === "done" ? (
-                        <HarnessIcon name="flag" size={13} interactive={false} />
-                      ) : (
-                        index + 1
-                      )}
-                    </span>
-                    <span className="qa-step-check" aria-hidden="true">
-                      <HarnessIcon name="check" size={13} interactive={false} />
-                    </span>
-                  </div>
-                  <div className="qa-step-copy">
-                    <div className="qa-step-title">{item.title}</div>
-                    <div className="qa-step-desc">{item.desc}</div>
-                  </div>
-                </li>
-              );
-            })}
-          </ol>
-          <p className="qa-rail-foot">所有配置之后都能在个人配置与项目配置里修改。</p>
-        </aside>
-
-        <div className="qa-main">
+        <div className="qa-main" style={{ padding: "24px 26px 22px", overflowY: "auto" }}>
           <button
             type="button"
             className="qa-close"
-            aria-label="关闭快速接入"
-            disabled={saving || verifyingGit}
+            aria-label="关闭添加项目"
+            disabled={saving || uploadingArchive}
             onClick={onClose}
           >
             <HarnessIcon name="close" size={16} />
           </button>
 
-          {phase === "success" ? (
-            <>
-              <div ref={bodyRef} className="qa-body">
-                <div className="qa-success">
-                  <div className="qa-success-head">
-                    <div className="qa-success-mark" aria-hidden="true">
-                      <svg viewBox="0 0 48 48" width="52" height="52">
-                        <circle
-                          className="qa-success-ring"
-                          cx="24"
-                          cy="24"
-                          r="22"
-                          pathLength="1"
-                        />
-                        <path
-                          className="qa-success-tick"
-                          d="M15 24.5l6 6 12-13"
-                          pathLength="1"
-                        />
-                      </svg>
-                    </div>
-                    <h3
-                      ref={headingRef}
-                      tabIndex={-1}
-                      className="qa-title qa-success-item"
-                      style={{ "--i": 0 }}
-                    >
-                      快速接入已完成
-                    </h3>
-                    <p className="qa-lede qa-success-item" style={{ "--i": 1 }}>
-                      已关联默认角色与「
-                      {completedSummary?.workflow?.name || "通用后端交付 SOP"}
-                      」，现在可以直接在工作台对话或派发需求。
-                    </p>
-                  </div>
+          <div style={{ marginBottom: 18, paddingRight: 32 }}>
+            <h2
+              id="qa-wizard-title"
+              ref={headingRef}
+              tabIndex={-1}
+              style={{ margin: 0, fontSize: 19, fontWeight: 700, color: "var(--text, #191c1f)" }}
+            >
+              添加项目
+            </h2>
+            <p style={{ margin: "6px 0 0", fontSize: 13, color: "var(--muted, #5f6368)" }}>
+              添加 Git 仓库或直接拖入代码压缩包，系统会自动分析架构并准备好工作台。
+            </p>
+          </div>
 
-                  <div className="qa-success-grid">
-                    <section
-                      className="qa-card qa-success-item"
-                      style={{ "--i": 2 }}
-                    >
-                      <div className="qa-card-title">默认角色与流程</div>
-                      <ul className="qa-role-list">
-                        {roles.slice(0, 6).map((role) => (
-                          <li key={role.id}>
-                            <span className="qa-avatar">
-                              {(role.name || "角").slice(0, 1)}
-                            </span>
-                            <span>{role.name}</span>
-                            <small>默认角色</small>
-                          </li>
-                        ))}
-                        <li>
-                          <span className="qa-avatar is-flow">
-                            <HarnessIcon name="workflow" size={13} />
-                          </span>
-                          <span>
-                            {completedSummary?.workflow?.name ||
-                              "通用后端交付 SOP"}
-                          </span>
-                          <small>已绑定</small>
-                        </li>
-                      </ul>
-                    </section>
+          {error ? (
+            <p key={error} className="qa-note is-err" role="alert" style={{ marginBottom: 14 }}>
+              <HarnessIcon name="info" size={14} interactive={false} />
+              <span>{error}</span>
+            </p>
+          ) : null}
 
-                    <section
-                      className="qa-card qa-success-item"
-                      style={{ "--i": 3 }}
-                    >
-                      <div className="qa-card-title">已生效配置</div>
-                      <ul className="qa-status-list">
-                        <li
-                          className={
-                            completedSummary?.gitAccess.ready ? "is-ok" : "is-warn"
-                          }
-                        >
-                          <HarnessIcon
-                            name={completedSummary?.gitAccess.ready ? "check" : "info"}
-                            size={14}
-                          />
-                          <span>
-                            {completedSummary?.gitAccess.label || "Git"} 访问：
-                            {completedSummary?.gitAccess.ready
-                              ? "已就绪"
-                              : "未配置，克隆/推送私有仓库前可在个人配置补齐"}
-                          </span>
-                        </li>
-                        <li className={completedSummary?.cliNames?.length || sponsoredModel ? "is-ok" : "is-warn"}>
-                          <HarnessIcon name={completedSummary?.cliNames?.length ? "check" : "info"} size={14} />
-                          <span>
-                            模型 CLI · {completedSummary?.cliNames?.join("、") ||
-                              (sponsoredModel
-                                ? `平台共享模型（${sharedModelNames(sponsoredModels, sponsoredModel)}）`
-                                : "可在个人配置或执行机器设置中准备")}
-                          </span>
-                        </li>
-                        <li className="is-ok">
-                          <HarnessIcon name="check" size={14} />
-                          <span>
-                            项目：
-                            {completedSummary?.project?.name || "当前项目"}
-                            {completedSummary?.repository?.name
-                              ? ` · 仓库 ${completedSummary.repository.name}`
-                              : " · 仓库可在运行时指定"}
-                          </span>
-                        </li>
-                      </ul>
-                    </section>
-                  </div>
-
-                  <div className="qa-actions-grid">
-                    <button
-                      type="button"
-                      className="qa-action is-primary qa-success-item"
-                      style={{ "--i": 4 }}
-                      onClick={() => onClose?.()}
-                    >
-                      <span className="qa-action-icon">
-                        <HarnessIcon name="play" size={16} />
-                      </span>
-                      <span className="qa-action-copy">
-                        <strong>开始第一条需求</strong>
-                        <small>
-                          回到工作台输入框，直接描述要做的需求或问题
-                        </small>
-                      </span>
-                      <HarnessIcon
-                        name="chevron-right"
-                        size={16}
-                        className="qa-action-chevron"
-                      />
-                    </button>
-                    <button
-                      type="button"
-                      className="qa-action qa-success-item"
-                      style={{ "--i": 5 }}
-                      data-hover-ink-control=""
-                      onClick={() => {
-                        onClose?.();
-                        onOpenView?.("sops");
-                      }}
-                    >
-                      <span className="qa-action-icon">
-                        <HarnessIcon name="workflow" size={16} />
-                      </span>
-                      <span className="qa-action-copy">
-                        <strong>查看或修改 SOP</strong>
-                        <small>
-                          在流程模板里查看默认 SOP，或复制到项目自由调整
-                        </small>
-                      </span>
-                      <HarnessIcon
-                        name="chevron-right"
-                        size={16}
-                        className="qa-action-chevron"
-                      />
-                    </button>
-                  </div>
-                </div>
+          <div
+            role="tablist"
+            aria-label="添加项目方式"
+            style={{
+              display: "grid",
+              gridTemplateColumns: "1fr 1fr",
+              gap: 10,
+              marginBottom: 18,
+            }}
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={sourceKind === "git"}
+              onClick={() => { setSourceKind("git"); setError(""); }}
+              style={{
+                textAlign: "left",
+                padding: "12px 14px",
+                borderRadius: 12,
+                border: sourceKind === "git" ? "1.5px solid var(--accent, #684ce9)" : "1px solid var(--border, #e2e8f0)",
+                background: sourceKind === "git" ? "color-mix(in srgb, var(--accent, #684ce9) 8%, var(--surface, #fff))" : "var(--surface, #fff)",
+                color: "var(--text, #191c1f)",
+                cursor: "pointer",
+              }}
+            >
+              <div style={{ fontWeight: 700, fontSize: 14, marginBottom: 3 }}>🔗 添加 Git 仓库</div>
+              <div style={{ fontSize: 12, color: "var(--muted, #5f6368)" }}>
+                粘贴 GitHub / GitLab / SSH 地址
               </div>
-              <footer className="qa-footer">
-                <div className="qa-footer-spacer" />
-                <button
-                  type="button"
-                  className="qa-btn qa-btn-ghost"
-                  data-hover-ink-control=""
-                  onClick={onClose}
-                >
-                  关闭
-                </button>
-              </footer>
-            </>
-          ) : (
-            <>
-              <div ref={bodyRef} className="qa-body">
-                <div
-                  key={activeStep.id}
-                  className={`qa-stage ${stepAnimated ? "is-entering" : ""}`}
-                  data-direction={direction}
-                >
-                  <header className="qa-stage-heading">
-                    <div className="qa-kicker">
-                      <span className="qa-kicker-name" aria-hidden="true">快速接入</span>
-                      第 {activeStepIndex + 1} 步，共 {wizardStepCount} 步
-                    </div>
-                    <h3 ref={headingRef} tabIndex={-1} className="qa-title">
-                      {activeStep.title}
-                    </h3>
-                    {activeStep.id === "auth" ? (
-                      <p className="qa-lede">
-                        {hasGit || readyCLIs.length
-                          ? "可以继续选择项目和仓库，也可以先补齐下面的配置。"
-                          : sponsoredModel
-                            ? "平台共享模型可用，可直接继续。需要操作私有仓库时，可以在这里添加 Git 凭据。"
-                            : "配置任意一项即可继续。下一步选择项目和仓库。"}
-                      </p>
-                    ) : null}
-                  </header>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={sourceKind === "archive"}
+              onClick={() => { setSourceKind("archive"); setError(""); }}
+              style={{
+                textAlign: "left",
+                padding: "12px 14px",
+                borderRadius: 12,
+                border: sourceKind === "archive" ? "1.5px solid var(--accent, #684ce9)" : "1px solid var(--border, #e2e8f0)",
+                background: sourceKind === "archive" ? "color-mix(in srgb, var(--accent, #684ce9) 8%, var(--surface, #fff))" : "var(--surface, #fff)",
+                color: "var(--text, #191c1f)",
+                cursor: "pointer",
+              }}
+            >
+              <div style={{ fontWeight: 700, fontSize: 14, marginBottom: 3 }}>📦 拖入代码压缩包</div>
+              <div style={{ fontSize: 12, color: "var(--muted, #5f6368)" }}>
+                直接上传 .zip / .tar.gz 代码包
+              </div>
+            </button>
+          </div>
 
-                  {error ? (
-                    <p key={error} className="qa-note is-err" role="alert">
-                      <HarnessIcon name="info" size={14} interactive={false} />
-                      <span>{error}</span>
-                    </p>
-                  ) : null}
-
-                  {activeStep.id === "auth" ? (
-                    <div className="qa-pane">
-                      <section className="qa-cred-card" aria-labelledby="qa-github-title">
-                        <header className="qa-cred-head">
-                          <div>
-                            <strong id="qa-github-title">GitHub 代码仓库授权</strong>
-                            <span>用于克隆私有仓库、创建分支、推送代码与发起 PR</span>
-                          </div>
-                          <StatusPill ok={gitHubReady} />
-                        </header>
-                        <div className="qa-cred-body">
-                          <button type="button" className="qa-btn qa-btn-primary qa-btn-sm" disabled={verifyingGit} onClick={() => openCredentialSettings("gitToken", undefined, { returnToQuickAccess: true })}>
-                            {gitHubReady ? "管理 GitHub 授权" : "连接 GitHub"}
-                          </button>
-                          <p className="qa-hint">在个人配置中完成授权，返回后继续。</p>
-                          <p className="qa-hint">GitLab 等 SSH 仓库：<button type="button" className="qa-link-btn" disabled={verifyingGit} onClick={() => openCredentialSettings("gitSshKey", undefined, { returnToQuickAccess: true })}>{storedUser?.gitSshKeyConfigured ? "管理 Git SSH 密钥" : "配置 Git SSH 密钥"}</button></p>
-                          <p className="qa-hint">GitLab、GitHub Enterprise 等 HTTPS 主机：<button type="button" className="qa-link-btn" disabled={verifyingGit} onClick={() => openCredentialSettings("gitHttpCredentials", undefined, { returnToQuickAccess: true })}>{storedUser?.gitHttpCredentialsConfigured ? "管理 Git 访问令牌" : "配置 Git 访问令牌"}</button></p>
-                          <details>
-                            <summary>使用访问令牌（高级）</summary>
-                            <div className="qa-input-row">
-                              <input
-                                type="password"
-                                className="qa-input"
-                                value={gitToken}
-                                onChange={(event) => { setGitToken(event.target.value); setGitVerify(null); }}
-                                placeholder={gitHubReady ? "已配置，留空保持不变" : "GitHub 个人访问令牌（PAT）"}
-                                aria-label="GitHub 个人访问令牌"
-                                autoComplete="new-password"
-                                disabled={verifyingGit}
-                              />
-                              <button type="button" className="qa-btn qa-btn-outline qa-btn-sm qa-btn-field" data-hover-ink-control="" disabled={!userId || verifyingGit || (!gitToken.trim() && !gitHubReady)} aria-busy={verifyingGit || undefined} onClick={verifyGit}>
-                                <BusyLabel busy={verifyingGit} busyLabel="校验中…">校验</BusyLabel>
-                              </button>
-                              <a className="qa-link" data-hover-ink-control="" href="https://github.com/settings/tokens" target="_blank" rel="noopener noreferrer">申请令牌 ↗</a>
-                            </div>
-                            {gitVerify ? <VerifyMessage result={gitVerify} okText={`令牌有效${gitVerify.login ? `（${gitVerify.login}）` : ""}`} /> : null}
-                          </details>
-                        </div>
-                      </section>
-                      <section className="qa-cred-card" aria-labelledby="qa-executors-title">
-                        <header className="qa-cred-head">
-                          <div>
-                            <strong id="qa-executors-title">执行器</strong>
-                            <span>{readyCLIs.length ? readyCLIs.map(cli => cli.label).join("、") : sponsoredModel ? "可使用平台共享模型" : "尚未配置执行器"}</span>
-                          </div>
-                          <StatusPill ok={cliReady} />
-                        </header>
-                        <div className="qa-cred-body">
-                          <button type="button" className="qa-btn qa-btn-secondary" disabled={verifyingGit} onClick={() => openCredentialSettings("executors", undefined, { returnToQuickAccess: true })}>执行器配置</button>
-                          <p className="qa-hint">在个人配置中保存后，点击「返回快速接入」继续。</p>
-                        </div>
-                      </section>
-                    </div>
-                  ) : null}
-
-                  {activeStep.id === "project" ? (
-                    <div className="qa-pane">
-                      {editableProjects.length ? (
-                        <SlidingTabs
-                          className="qa-sliding-tabs qa-sliding-tabs-inline"
-                          aria-label="项目选择方式"
-                        >
-                          <button
-                            type="button"
-                            role="tab"
-                            aria-selected={projectMode === "existing"}
-                            onClick={() => setProjectMode("existing")}
-                          >
-                            <HarnessIcon name="folder" size={14} />
-                            选择已有项目
-                            <span className="sliding-tab-count">
-                              {editableProjects.length}
-                            </span>
-                          </button>
-                          <button
-                            type="button"
-                            role="tab"
-                            aria-selected={projectMode === "create"}
-                            onClick={() => setProjectMode("create")}
-                          >
-                            <HarnessIcon name="sparkles" size={14} />
-                            新建项目
-                          </button>
-                        </SlidingTabs>
-                      ) : null}
-
-                      {projectMode === "existing" && editableProjects.length ? (
-                        <section
-                          key="existing"
-                          className="qa-section qa-fade-in"
-                        >
-                          <div className="qa-field">
-                            <span className="qa-label">选择项目</span>
-                            <HarnessSelect
-                              value={currentProject?.id || ""}
-                              options={projectSelectOptions}
-                              onChange={setSelectedProjectId}
-                              searchable={projectSelectOptions.length > 4}
-                              searchPlaceholder="搜索项目名称或 Key…"
-                              ariaLabel="选择项目"
-                            />
-                          </div>
-                          {projectRepos.length ? (
-                            <div className="qa-bound-repo-list">
-                              {projectRepos.map((repo) => {
-                                const isDef =
-                                  repo.id ===
-                                  (currentProject?.defaultRepositoryId ||
-                                    defaultRepo?.id);
-                                return (
-                                  <div key={repo.id} className="qa-bound-repo">
-                                    <span
-                                      className={`qa-status-pill ${isDef ? "is-ok" : ""}`}
-                                    >
-                                      {isDef ? "默认仓库" : "已关联仓库"}
-                                    </span>
-                                    <strong>{repo.name}</strong>
-                                    <code>
-                                      {repo.provider === "github" && repo.webUrl
-                                        ? repo.webUrl.replace(
-                                            /^https?:\/\//,
-                                            "",
-                                          )
-                                        : repo.gongfengProjectId || repo.webUrl || repo.cloneUrl}
-                                    </code>
-                                    <small>
-                                      {repo.defaultBranch || "main"}
-                                    </small>
-                                  </div>
-                                );
-                              })}
-                            </div>
-                          ) : null}
-                        </section>
-                      ) : (
-                        <>
-                          <div
-                            role="tablist"
-                            aria-label="添加项目方式"
-                            style={{
-                              display: "grid",
-                              gridTemplateColumns: "1fr 1fr",
-                              gap: 10,
-                              marginBottom: 14,
-                            }}
-                          >
-                            <button
-                              type="button"
-                              role="tab"
-                              aria-selected={sourceKind === "git"}
-                              onClick={() => { setSourceKind("git"); setError(""); }}
-                              style={{
-                                textAlign: "left",
-                                padding: "12px 14px",
-                                borderRadius: 12,
-                                border: sourceKind === "git" ? "1.5px solid var(--accent, #684ce9)" : "1px solid var(--border, #e2e8f0)",
-                                background: sourceKind === "git" ? "color-mix(in srgb, var(--accent, #684ce9) 8%, var(--surface, #fff))" : "var(--surface, #fff)",
-                                color: "var(--text, #191c1f)",
-                                cursor: "pointer",
-                              }}
-                            >
-                              <div style={{ fontWeight: 700, fontSize: 13.5, marginBottom: 3 }}>🔗 添加 Git 仓库</div>
-                              <div style={{ fontSize: 12, color: "var(--muted, #5f6368)" }}>
-                                粘贴 GitHub / GitLab / SSH 地址，自动克隆并扫描知识库
-                              </div>
-                            </button>
-                            <button
-                              type="button"
-                              role="tab"
-                              aria-selected={sourceKind === "archive"}
-                              onClick={() => { setSourceKind("archive"); setError(""); }}
-                              style={{
-                                textAlign: "left",
-                                padding: "12px 14px",
-                                borderRadius: 12,
-                                border: sourceKind === "archive" ? "1.5px solid var(--accent, #684ce9)" : "1px solid var(--border, #e2e8f0)",
-                                background: sourceKind === "archive" ? "color-mix(in srgb, var(--accent, #684ce9) 8%, var(--surface, #fff))" : "var(--surface, #fff)",
-                                color: "var(--text, #191c1f)",
-                                cursor: "pointer",
-                              }}
-                            >
-                              <div style={{ fontWeight: 700, fontSize: 13.5, marginBottom: 3 }}>📦 直接丢入压缩包</div>
-                              <div style={{ fontSize: 12, color: "var(--muted, #5f6368)" }}>
-                                拖入 .zip / .tar.gz 代码包，1 步建项并自动分析架构
-                              </div>
-                            </button>
-                          </div>
-
-                          {sourceKind === "archive" ? (
-                            <section key="archive" className="qa-cred-card qa-fade-in">
-                              <div
-                                role="button"
-                                tabIndex={0}
-                                aria-label="拖拽或点击选择代码压缩包"
-                                onClick={() => archiveInputRef.current?.click()}
-                                onKeyDown={(e) => {
-                                  if (e.key === "Enter" || e.key === " ") {
-                                    e.preventDefault();
-                                    archiveInputRef.current?.click();
-                                  }
-                                }}
-                                onDragOver={(e) => {
-                                  e.preventDefault();
-                                  setArchiveDragging(true);
-                                }}
-                                onDragLeave={() => setArchiveDragging(false)}
-                                onDrop={(e) => {
-                                  e.preventDefault();
-                                  setArchiveDragging(false);
-                                  const f = e.dataTransfer?.files?.[0];
-                                  if (f) pickArchiveFile(f);
-                                }}
-                                style={{
-                                  border: archiveDragging
-                                    ? "2px dashed var(--accent, #684ce9)"
-                                    : "1.5px dashed var(--border, #cbd5e1)",
-                                  borderRadius: 12,
-                                  padding: "28px 18px",
-                                  textAlign: "center",
-                                  cursor: "pointer",
-                                  background: archiveDragging
-                                    ? "color-mix(in srgb, var(--accent, #684ce9) 7%, var(--surface, #fff))"
-                                    : "var(--bg-subtle, rgba(148,163,184,0.06))",
-                                  marginBottom: 14,
-                                }}
-                              >
-                                <input
-                                  ref={archiveInputRef}
-                                  type="file"
-                                  accept=".zip,.tar.gz,.tgz"
-                                  style={{ display: "none" }}
-                                  onChange={(e) => {
-                                    const f = e.target.files?.[0];
-                                    if (f) pickArchiveFile(f);
-                                  }}
-                                />
-                                <div style={{ fontSize: 28, marginBottom: 6 }}>📦</div>
-                                <div style={{ fontWeight: 600, fontSize: 14, color: "var(--text, #191c1f)" }}>
-                                  {archiveFile
-                                    ? `已选择：${archiveFile.name} (${(archiveFile.size / (1024 * 1024)).toFixed(2)} MB)`
-                                    : "把 .zip 或 .tar.gz 代码压缩包直接拖到这里"}
-                                </div>
-                                <div style={{ fontSize: 12, color: "var(--muted, #5f6368)", marginTop: 4 }}>
-                                  {archiveFile ? "点击可重新选择其他压缩包" : "或点击从本地选择文件（最大 150MB，自动初始化 Git 并扫描知识库）"}
-                                </div>
-                              </div>
-
-                              <label className="qa-field" style={{ marginBottom: 14 }}>
-                                <span className="qa-label">项目名称（自动从压缩包名填充，可修改）</span>
-                                <input
-                                  className="qa-input"
-                                  value={archiveName}
-                                  onChange={(e) => setArchiveName(e.target.value)}
-                                  placeholder="例如：绩效审核系统"
-                                />
-                              </label>
-
-                              <div style={{ display: "flex", justifyContent: "flex-end", gap: 10 }}>
-                                <button
-                                  type="button"
-                                  className="qa-btn qa-btn-primary"
-                                  disabled={!archiveFile || uploadingArchive}
-                                  onClick={handleUploadArchive}
-                                >
-                                  {uploadingArchive ? "正在解压并创建项目…" : "📦 上传压缩包并创建项目"}
-                                </button>
-                              </div>
-                            </section>
-                          ) : (
-                            <section
-                              key="create"
-                              className="qa-section qa-grid-3 qa-fade-in"
-                            >
-                              <label className="qa-field">
-                                <span className="qa-label">
-                                  项目名称 <em>*</em>
-                                </span>
-                                <input
-                                  className="qa-input"
-                                  value={newProjectName}
-                                  onChange={(e) => {
-                                    const value = e.target.value;
-                                    setNewProjectName(value);
-                                    if (!idTouched)
-                                      setNewProjectId(
-                                        slugifyProjectId(value) || "my-project",
-                                      );
-                                    if (!keyTouched)
-                                      setNewProjectKey(deriveProjectKey(value));
-                                  }}
-                                  placeholder="例如：智能网关"
-                                />
-                              </label>
-                              <label className="qa-field">
-                                <span className="qa-label">
-                                  项目标识 <em>*</em>
-                                </span>
-                                <input
-                                  className="qa-input qa-mono"
-                                  value={newProjectId}
-                                  onChange={(e) => {
-                                    setIdTouched(true);
-                                    setNewProjectId(e.target.value);
-                                  }}
-                                  placeholder="gateway-service"
-                                />
-                              </label>
-                              <label className="qa-field">
-                                <span className="qa-label">项目 Key</span>
-                                <input
-                                  className="qa-input qa-mono"
-                                  value={newProjectKey}
-                                  onChange={(e) => {
-                                    setKeyTouched(true);
-                                    setNewProjectKey(e.target.value.toUpperCase());
-                                  }}
-                                  placeholder="GW"
-                                />
-                              </label>
-                            </section>
-                          )}
-                        </>
-                      )}
-
-                      {projectMode === "existing" || sourceKind === "git" ? (
-                      <section
-                        className={`qa-cred-card ${bindRepoNow ? "" : "is-collapsed"}`}
-                      >
-                        <header className="qa-cred-head">
-                          <div>
-                            <strong>
-                              {projectMode === "existing" && projectRepos.length
-                                ? "为该项目添加 GitHub 仓库"
-                                : "绑定默认 GitHub 仓库"}
-                            </strong>
-                            <span
-                              key={String(bindRepoNow)}
-                              className="qa-fade-in"
-                            >
-                              {projectMode === "existing" && projectRepos.length
-                                ? bindRepoNow
-                                  ? "旧项目可直接追加新仓库，复用已有流程与角色；留空则沿用现有仓库"
-                                  : "沿用项目现有仓库与流程"
-                                : bindRepoNow
-                                  ? "粘贴 Git HTTPS 链接或 Git SSH 地址，自动设为项目默认仓库"
-                                  : "已跳过，可在派发需求或项目配置中再绑定"}
-                            </span>
-                          </div>
-                          <HarnessSwitch
-                            checked={bindRepoNow}
-                            onChange={setBindRepoNow}
-                            label="添加或绑定代码仓库"
-                          />
-                        </header>
-
-                        <div
-                          className={`qa-collapse ${bindRepoNow ? "" : "is-closed"}`}
-                          inert={!bindRepoNow}
-                          aria-hidden={!bindRepoNow || undefined}
-                        >
-                          <div className="qa-collapse-inner">
-                            <div className="qa-cred-body">
-                              {repoBindBlocked ? (
-                                <div
-                                  className="qa-hint is-warn qa-repo-permission"
-                                  role="note"
-                                >
-                                  <p>
-                                    「{currentProject?.name}」是已有项目，只有它的
-                                    Owner 或平台管理员可以绑定仓库。你可以：
-                                  </p>
-                                  <div className="qa-repo-permission-actions">
-                                    <button
-                                      type="button"
-                                      className="qa-link-btn"
-                                      onClick={() => {
-                                        setError("");
-                                        setProjectMode("create");
-                                      }}
-                                    >
-                                      新建自己的项目并绑定
-                                    </button>
-                                    <button
-                                      type="button"
-                                      className="qa-link-btn"
-                                      onClick={() => {
-                                        setError("");
-                                        setBindRepoNow(false);
-                                      }}
-                                    >
-                                      跳过绑定，继续体验
-                                    </button>
-                                  </div>
-                                </div>
-                              ) : null}
-                              <div className="qa-repo-grid">
-                                <label className="qa-field">
-                                  <span className="qa-label">
-                                    {projectMode === "existing" &&
-                                    projectRepos.length
-                                      ? "新增仓库地址（可选）"
-                                      : "Git HTTPS 链接或 Git SSH 地址"}
-                                  </span>
-                                  <input
-                                    className="qa-input qa-mono"
-                                    value={repoUrl}
-                                    onChange={(e) => setRepoUrl(e.target.value)}
-                                    placeholder="https://github.com/owner/repo"
-                                  />
-                                </label>
-                                <div className="qa-field">
-                                  <span className="qa-label">默认分支</span>
-                                  <HarnessSelect
-                                    value={repoBranch}
-                                    options={BRANCH_OPTIONS}
-                                    onChange={setRepoBranch}
-                                    searchable
-                                    allowCustom
-                                    searchPlaceholder="选择或输入分支名…"
-                                    ariaLabel="默认分支"
-                                  />
-                                </div>
-                              </div>
-                              {projectMode === "existing" &&
-                              projectRepos.length &&
-                              parsedRepo ? (
-                                <div className="qa-repo-default-row qa-msg-in">
-                                  <span>
-                                    已识别 <code>{parsedRepo.project}</code>
-                                    ，同时设为项目默认仓库
-                                  </span>
-                                  <HarnessSwitch
-                                    checked={makeDefaultRepo}
-                                    onChange={setMakeDefaultRepo}
-                                    label="设为项目默认仓库"
-                                  />
-                                </div>
-                              ) : parsedRepo ? (
-                                <p
-                                  key="recognized"
-                                  className="qa-hint is-ok qa-msg-in"
-                                >
-                                  已识别仓库：
-                                  <code>{parsedRepo.project}</code>
-                                  （仓库名 <code>{parsedRepo.name}</code>）
-                                </p>
-                              ) : (
-                                <p key="help" className="qa-hint">
-                                  支持 Git HTTPS 链接或 Git SSH 地址，例如 <code>git@gitlab.com:group/repo.git</code>。
-                                </p>
-                              )}
-                              {selectedRepo?.provider === "ssh" && sshKeysLoaded && !repoAccess.ready ? (
-                                <p className="qa-hint is-error" role="alert">
-                                  {sshCredentials.error ? "无法读取 SSH 密钥配置，请稍后重试。" : `尚未配置 ${selectedRepo.host} 的 SSH 密钥，可返回上一步添加，也可稍后在个人配置中添加。`}
-                                </p>
-                              ) : null}
-                            </div>
-                          </div>
-                        </div>
-                      </section>
-                      ) : null}
-                    </div>
-                  ) : null}
-
-                  {activeStep.id === "workflow" ? (
-                    <div className="qa-pane">
-                      <div className="qa-field">
-                        <span className="qa-label">默认交付 SOP</span>
-                        <HarnessSelect
-                          value={activeWorkflow?.id || DEFAULT_SOP_ID}
-                          options={sopSelectOptions}
-                          onChange={setSelectedWorkflowId}
-                          ariaLabel="默认交付 SOP"
-                        />
-                      </div>
-
-                      <section className="qa-card qa-canvas">
-                        <div className="qa-canvas-head">
-                          <SlidingTabs
-                            className="qa-sliding-tabs qa-sliding-tabs-inline"
-                            aria-label="流程与角色预览"
-                          >
-                            <button
-                              type="button"
-                              role="tab"
-                              aria-selected={previewTab === "stages"}
-                              onClick={() => setPreviewTab("stages")}
-                            >
-                              <HarnessIcon name="workflow" size={14} />
-                              阶段链路
-                              <span className="sliding-tab-count">
-                                {nodes.length}
-                              </span>
-                            </button>
-                            <button
-                              type="button"
-                              role="tab"
-                              aria-selected={previewTab === "roles"}
-                              onClick={() => setPreviewTab("roles")}
-                            >
-                              <HarnessIcon name="user" size={14} />
-                              默认角色
-                              <span className="sliding-tab-count">
-                                {roles.length}
-                              </span>
-                            </button>
-                          </SlidingTabs>
-                        </div>
-
-                        {previewTab === "stages" ? (
-                          <div
-                            key="stages"
-                            className="qa-flow-track qa-stagger"
-                            aria-label="SOP 阶段预览"
-                          >
-                            <div
-                              className="qa-flow-node is-edge"
-                              style={{ "--i": 0 }}
-                            >
-                              <strong>开始</strong>
-                              <span>需求输入</span>
-                            </div>
-                            {nodes.map((node, index) => (
-                              <React.Fragment key={node.id || index}>
-                                <span
-                                  className="qa-flow-arrow"
-                                  aria-hidden="true"
-                                  style={{ "--i": index * 2 + 1 }}
-                                >
-                                  →
-                                </span>
-                                <div
-                                  className="qa-flow-node"
-                                  style={{ "--i": index * 2 + 2 }}
-                                >
-                                  <strong>{node.name}</strong>
-                                  <span>阶段 {index + 1}</span>
-                                </div>
-                              </React.Fragment>
-                            ))}
-                            <span
-                              className="qa-flow-arrow"
-                              aria-hidden="true"
-                              style={{ "--i": nodes.length * 2 + 1 }}
-                            >
-                              →
-                            </span>
-                            <div
-                              className="qa-flow-node is-edge"
-                              style={{ "--i": nodes.length * 2 + 2 }}
-                            >
-                              <strong>完成</strong>
-                              <span>MR 与产物</span>
-                            </div>
-                          </div>
-                        ) : (
-                          <div key="roles" className="qa-role-chips qa-stagger">
-                            {roles.map((role, index) => (
-                              <span
-                                key={role.id}
-                                className="qa-role-chip"
-                                style={{ "--i": index }}
-                              >
-                                <i>{(role.name || "角").slice(0, 1)}</i>
-                                <b>{role.name}</b>
-                                {role.description ? (
-                                  <small>{role.description}</small>
-                                ) : null}
-                              </span>
-                            ))}
-                          </div>
-                        )}
-                      </section>
-
-                      <section className="qa-card">
-                        <div className="qa-card-title">将要生效的配置</div>
-                        <dl className="qa-summary">
-                          <div>
-                            <dt>凭据</dt>
-                            <dd>
-                              <span
-                                className={`qa-dot ${repoAccess.ready && cliReady ? "is-ok" : ""}`}
-                              />
-                              <span>
-                                {repoAccess.label} {repoAccess.ready ? "已配置" : "未配置"} ·
-                                CLI · {readyCLIs.length ? readyCLIs.map(cli => cli.label).join("、") :
-                                  sponsoredModel ? "使用平台共享模型" : "未配置"}
-                              </span>
-                            </dd>
-                          </div>
-                          <div>
-                            <dt>项目与仓库</dt>
-                            <dd>
-                              <span className="qa-dot is-ok" />
-                              <span>
-                                {projectMode === "create"
-                                  ? `新建项目「${newProjectName || "新项目"}」`
-                                  : `使用已有项目「${currentProject?.name || "当前项目"}」`}
-                                {" · "}
-                                {bindRepoNow && parsedRepo && !repoBindBlocked
-                                  ? `绑定 ${parsedRepo.name}`
-                                  : defaultRepo?.name || "运行时指定仓库"}
-                              </span>
-                            </dd>
-                          </div>
-                          <div>
-                            <dt>默认 SOP</dt>
-                            <dd>
-                              <span className="qa-dot is-ok" />
-                              <span>
-                                {activeWorkflow?.name || "通用后端交付 SOP"}（
-                                {roles.length} 个默认角色）
-                              </span>
-                            </dd>
-                          </div>
-                        </dl>
-                      </section>
-                    </div>
-                  ) : null}
+          {sourceKind === "archive" ? (
+            <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+              <div
+                role="button"
+                tabIndex={0}
+                aria-label="拖拽或点击选择代码压缩包"
+                onClick={() => archiveInputRef.current?.click()}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    archiveInputRef.current?.click();
+                  }
+                }}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setArchiveDragging(true);
+                }}
+                onDragLeave={() => setArchiveDragging(false)}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setArchiveDragging(false);
+                  const f = e.dataTransfer?.files?.[0];
+                  if (f) pickArchiveFile(f);
+                }}
+                style={{
+                  border: archiveDragging
+                    ? "2px dashed var(--accent, #684ce9)"
+                    : "1.5px dashed var(--border, #cbd5e1)",
+                  borderRadius: 12,
+                  padding: "30px 18px",
+                  textAlign: "center",
+                  cursor: "pointer",
+                  background: archiveDragging
+                    ? "color-mix(in srgb, var(--accent, #684ce9) 7%, var(--surface, #fff))"
+                    : "var(--bg-subtle, rgba(148,163,184,0.06))",
+                }}
+              >
+                <input
+                  ref={archiveInputRef}
+                  type="file"
+                  accept=".zip,.tar.gz,.tgz"
+                  style={{ display: "none" }}
+                  onChange={(e) => {
+                    const f = e.target.files?.[0];
+                    if (f) pickArchiveFile(f);
+                  }}
+                />
+                <div style={{ fontSize: 30, marginBottom: 6 }}>📦</div>
+                <div style={{ fontWeight: 600, fontSize: 14, color: "var(--text, #191c1f)" }}>
+                  {archiveFile
+                    ? `已选择：${archiveFile.name} (${(archiveFile.size / (1024 * 1024)).toFixed(2)} MB)`
+                    : "把 .zip 或 .tar.gz 代码压缩包直接拖到这里"}
+                </div>
+                <div style={{ fontSize: 12, color: "var(--muted, #5f6368)", marginTop: 4 }}>
+                  {archiveFile ? "点击可重新选择文件" : "或点击从本地选择（最大 150MB）"}
                 </div>
               </div>
 
-              <footer className="qa-footer">
-                <button
-                  type="button"
-                  className="qa-btn qa-btn-ghost"
-                  data-hover-ink-control=""
-                  disabled={saving}
-                  onClick={onClose}
-                >
-                  稍后再说
+              <label className="qa-field">
+                <span className="qa-label">项目名称</span>
+                <input
+                  className="qa-input"
+                  value={archiveName}
+                  onChange={(e) => setArchiveName(e.target.value)}
+                  placeholder="留空自动使用压缩包名称"
+                />
+              </label>
+
+              <div style={{ display: "flex", justifyContent: "flex-end", gap: 10, marginTop: 6 }}>
+                <button type="button" className="qa-btn qa-btn-outline" disabled={uploadingArchive} onClick={onClose}>
+                  取消
                 </button>
-                <div className="qa-footer-spacer" />
-                {step > 0 ? (
-                  <button
-                    type="button"
-                    className={`qa-btn qa-btn-outline ${stepAnimated && step === 1 && direction === "forward" ? "qa-back-enter" : ""}`}
-                    data-hover-ink-control=""
-                    disabled={saving}
-                    onClick={() => {
-                      setError("");
-                      goToStep(Math.max(0, step - 1));
-                    }}
-                  >
-                    <HarnessIcon name="chevron-left" size={14} />
-                    上一步
-                  </button>
-                ) : null}
                 <button
                   type="button"
                   className="qa-btn qa-btn-primary"
-                  aria-busy={saving || undefined}
-                  disabled={verifyingGit || ((loading || (activeStep.id === "auth" && credentialsPending)) && !saving)}
-                  onClick={nextStep}
+                  disabled={!archiveFile || uploadingArchive}
+                  onClick={handleUploadArchive}
                 >
-                  <BusyLabel busy={saving} busyLabel="正在保存…">
-                    {activeStep.id === "workflow" ? "完成接入" : "下一步"}
-                    <HarnessIcon
-                      name={
-                        activeStep.id === "workflow"
-                          ? "sparkles"
-                          : "chevron-right"
-                      }
-                      size={14}
-                    />
-                  </BusyLabel>
+                  {uploadingArchive ? "正在解压并创建…" : "上传并添加项目"}
                 </button>
-              </footer>
-            </>
+              </div>
+            </div>
+          ) : (
+            <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+              <label className="qa-field">
+                <span className="qa-label">Git 仓库地址 <em>*</em></span>
+                <input
+                  className="qa-input qa-mono"
+                  value={repoUrl}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setRepoUrl(val);
+                    const p = parseGongfengRepo(val.trim(), gongfengHost);
+                    if (p?.name && !idTouched) {
+                      setNewProjectName(p.name);
+                    }
+                  }}
+                  placeholder="https://github.com/owner/repo 或 git@gitlab.com:group/repo.git"
+                  autoFocus
+                />
+              </label>
+
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 140px", gap: 10 }}>
+                <label className="qa-field">
+                  <span className="qa-label">项目名称</span>
+                  <input
+                    className="qa-input"
+                    value={newProjectName}
+                    onChange={(e) => {
+                      setIdTouched(true);
+                      setNewProjectName(e.target.value);
+                    }}
+                    placeholder="自动从仓库名识别，可修改"
+                  />
+                </label>
+                <label className="qa-field">
+                  <span className="qa-label">默认分支</span>
+                  <input
+                    className="qa-input qa-mono"
+                    value={repoBranch}
+                    onChange={(e) => setRepoBranch(e.target.value)}
+                    placeholder="main"
+                  />
+                </label>
+              </div>
+
+              <div style={{ fontSize: 12, color: "var(--muted, #5f6368)", display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                <span>私有仓库需授权？</span>
+                <button type="button" className="qa-link-btn" onClick={() => openCredentialSettings("gitToken", undefined, { returnToQuickAccess: true })}>
+                  {gitHubReady ? "GitHub 已授权" : "连接 GitHub"}
+                </button>
+                <span>·</span>
+                <button type="button" className="qa-link-btn" onClick={() => openCredentialSettings("gitSshKey", undefined, { returnToQuickAccess: true })}>
+                  SSH 密钥
+                </button>
+                <span>·</span>
+                <button type="button" className="qa-link-btn" onClick={() => openCredentialSettings("gitHttpCredentials", undefined, { returnToQuickAccess: true })}>
+                  HTTPS 令牌
+                </button>
+              </div>
+
+              <div style={{ display: "flex", justifyContent: "flex-end", gap: 10, marginTop: 6 }}>
+                <button type="button" className="qa-btn qa-btn-outline" disabled={saving} onClick={onClose}>
+                  取消
+                </button>
+                <button
+                  type="button"
+                  className="qa-btn qa-btn-primary"
+                  disabled={!repoUrl.trim() || saving}
+                  onClick={handleCreateGitProject}
+                >
+                  {saving ? "正在添加项目…" : "添加项目"}
+                </button>
+              </div>
+            </div>
           )}
         </div>
       </div>
