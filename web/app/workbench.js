@@ -759,6 +759,9 @@ function credentialOptionHTML({id,name,logo,monochrome,icon},selected){
 }
 function credentialAddMenu(group,user){
   const git=group.id==='platform';
+  if(!git&&typeof isPlatformAdmin==='function'&&!isPlatformAdmin()){
+    return '<p class="credential-group-note" style="margin:6px 0 0">执行器由平台管理员统一配置，成员在工作台直接选择已配置好的执行器即可使用。</p>';
+  }
   const label=git?'新增 Git 配置':'新增执行器';
   const options=git?GIT_ADD_OPTIONS:CREDENTIAL_KINDS.filter(kind=>kind.group==='model'&&!credentialConfigured(kind,user))
     .map(kind=>({id:kind.key,name:kind.name,logo:kind.logo,monochrome:kind.monochrome}));

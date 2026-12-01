@@ -2123,7 +2123,7 @@ export default function App() {
             }}
           />
         )}
-        <div className="composer-region">
+        <div className="composer-region" style={{ paddingBottom: 56 }}>
           <div className="composer-column">
             {chat.error && !(chat.generation?.failure && chat.error === chat.generation.error) ? (
               <div role="alert" className="chat-error">
@@ -2135,18 +2135,72 @@ export default function App() {
                 </IconButton>
               </div>
             ) : null}
-            {needsExecutor ? (
-              <div className="credential-notice" role="status">
-                <HarnessIcon name="terminal" size={16} aria-hidden="true" />
-                <span>添加一个执行器即可开始对话</span>
-                <button
-                  type="button"
-                  onClick={() => openCredentialSettings("executors")}
-                >
-                  新增执行器
-                </button>
-              </div>
-            ) : null}
+            {needsExecutor ? (() => {
+              const isPlatformAdmin =
+                chat.user?.role === "admin" ||
+                !!chat.user?.isPlatformAdmin ||
+                !!chat.user?.platformAdmin;
+              const selectableMachines = (chat.machines || []).filter(
+                (m) =>
+                  (!m.ownerUserId || m.ownerUserId === chat.user?.id) &&
+                  (m.runtimes || []).some((rt) =>
+                    ["codex", "claude-code", "agy"].includes(rt.provider) && rt.authMode !== "personal",
+                  ),
+              );
+              return (
+                <div className="credential-notice" role="status" style={{ flexWrap: "wrap", gap: 8 }}>
+                  <HarnessIcon name="terminal" size={16} aria-hidden="true" />
+                  {selectableMachines.length > 0 ? (
+                    <>
+                      <span>请选择一个执行器即可开始对话</span>
+                      <select
+                        aria-label="选择执行器"
+                        defaultValue=""
+                        onChange={async (e) => {
+                          const val = e.target.value;
+                          if (!val) return;
+                          const [mId, provider] = val.split("::");
+                          if (mId && chat.selectMachine) await chat.selectMachine(mId);
+                          if (provider && chat.setExecutor) chat.setExecutor(provider);
+                        }}
+                        style={{
+                          padding: "4px 10px",
+                          borderRadius: 7,
+                          border: "1px solid var(--line, #cbd5e1)",
+                          background: "var(--panel, #fff)",
+                          color: "var(--text, #191c1f)",
+                          fontSize: 12.5,
+                          cursor: "pointer",
+                        }}
+                      >
+                        <option value="" disabled>选择执行器…</option>
+                        {selectableMachines.flatMap((m) =>
+                          (m.runtimes || [])
+                            .filter((rt) => ["codex", "claude-code", "agy"].includes(rt.provider) && rt.authMode !== "personal")
+                            .map((rt) => (
+                              <option key={`${m.id}::${rt.provider}`} value={`${m.id}::${rt.provider}`}>
+                                {`${m.name || m.id} · ${rt.provider}`}
+                              </option>
+                            )),
+                        )}
+                      </select>
+                    </>
+                  ) : isPlatformAdmin ? (
+                    <>
+                      <span>平台尚未配置可用执行器，请管理员先完成配置</span>
+                      <button
+                        type="button"
+                        onClick={() => openCredentialSettings("executors")}
+                      >
+                        配置执行器
+                      </button>
+                    </>
+                  ) : (
+                    <span>执行器由平台管理员统一配置，当前暂无可用执行器，请联系管理员开启。</span>
+                  )}
+                </div>
+              );
+            })() : null}
             {chat.readOnly ? (
               <div className="readonly-notice" role="status">
                 <HarnessIcon name="eye" size={16} aria-hidden="true" />

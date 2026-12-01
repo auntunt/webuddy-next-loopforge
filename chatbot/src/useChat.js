@@ -654,9 +654,14 @@ export function useChat() {
     return conversation.executionTarget?.pool === "runner" ? conversation.executionTarget.runnerId : "";
   }
   const runnerId = composerRunnerId(session);
-  const runner = executionMachines.machines.find(
-    machine => machine.id === runnerId && (!machine.ownerUserId || machine.ownerUserId === user?.id),
+  const accessibleMachines = (executionMachines.machines || []).filter(
+    machine => !machine.ownerUserId || machine.ownerUserId === user?.id,
   );
+  const runner =
+    accessibleMachines.find(machine => machine.id === runnerId) ||
+    accessibleMachines.find(machine =>
+      machine.runtimes?.some(runtime => runtime.authMode !== "personal"),
+    );
   const availableExecutors = EXECUTORS.flatMap(item => {
     const local = ["codex", "claude-code", "agy"].includes(item.id) &&
       runner?.runtimes?.some(runtime => runtime.provider === item.id && runtime.authMode !== "personal");
