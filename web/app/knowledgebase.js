@@ -965,13 +965,53 @@
     );
   }
 
+  function renderProjectBriefCard(ov) {
+    if (!ov || (!ov.built && !ov.projectBrief)) return '';
+    const b = ov.projectBrief || {};
+    const domains = Array.isArray(ov.domains) ? ov.domains : [];
+    const domainPreview = domains.slice(0, 4).map(d => d.name || d.title || d.id).filter(Boolean).join('、');
+    const fallbackSummary = domains.length
+      ? ('涵盖 ' + domainPreview + (domains.length > 4 ? ' 等 ' + domains.length + ' 个业务域' : '') + '，共识别 ' + (ov.flowCount || 0) + ' 条业务流程、' + (ov.tableCount || 0) + ' 张数据表。')
+      : '已接入当前项目仓库，可点击上方「扫描图谱」或「AI 补全知识」自动梳理业务架构与数据流。';
+    const summary = String(b.summary || '').trim() || fallbackSummary;
+    const techStack = Array.isArray(b.techStack) ? b.techStack : [];
+    const integrations = Array.isArray(b.integrations) ? b.integrations : [];
+
+    const pill = (text, tone) => {
+      const bg = tone === 'int' ? 'rgba(99,102,241,0.09)' : 'var(--bg-subtle,rgba(148,163,184,0.12))';
+      const color = tone === 'int' ? 'var(--accent,#4f46e5)' : 'var(--text,#191c1f)';
+      return '<span style="display:inline-flex;align-items:center;padding:2px 8px;border-radius:999px;font-size:11.5px;background:' + bg + ';color:' + color + ';border:1px solid var(--line,#e2e8f0)">' + esc(text) + '</span>';
+    };
+
+    return (
+      '<section id="wbKbProjectBriefCard" style="margin:0 0 12px;padding:12px 16px;border-radius:12px;border:1px solid var(--line,#e2e8f0);background:var(--panel,#fff);display:grid;grid-template-columns:minmax(240px,1.5fr) minmax(180px,1fr) minmax(180px,1fr);gap:14px;align-items:start">' +
+        '<div style="min-width:0">' +
+          '<div style="font-size:11.5px;font-weight:600;color:var(--muted,#64748b);margin-bottom:4px">项目概述' + (b.name ? (' · ' + esc(b.name)) : '') + '</div>' +
+          '<div style="font-size:13px;line-height:1.55;color:var(--text,#191c1f)">' + esc(summary) + '</div>' +
+        '</div>' +
+        '<div style="min-width:0">' +
+          '<div style="font-size:11.5px;font-weight:600;color:var(--muted,#64748b);margin-bottom:5px">技术栈</div>' +
+          '<div style="display:flex;gap:5px;flex-wrap:wrap">' +
+            (techStack.length ? techStack.map(t => pill(t, 'tech')).join('') : '<span style="font-size:12px;color:var(--muted)">暂未识别到构建清单</span>') +
+          '</div>' +
+        '</div>' +
+        '<div style="min-width:0">' +
+          '<div style="font-size:11.5px;font-weight:600;color:var(--muted,#64748b);margin-bottom:5px">外部接入与依赖</div>' +
+          '<div style="display:flex;gap:5px;flex-wrap:wrap">' +
+            (integrations.length ? integrations.map(x => pill(x, 'int')).join('') : '<span style="font-size:12px;color:var(--muted)">纯本地/内网运行（无明显外部接入）</span>') +
+          '</div>' +
+        '</div>' +
+      '</section>'
+    );
+  }
+
   function render() {
     const root = document.getElementById('knowledgebaseRoot');
     if (!root) return;
     const ov = kbState.overview || {};
 
     let bodyHTML = '';
-    if (kbState.tab === 'blueprint') bodyHTML = '<div id="wbBlueprintMount"></div>';
+    if (kbState.tab === 'blueprint') bodyHTML = renderProjectBriefCard(ov) + '<div id="wbBlueprintMount"></div>';
     else if (kbState.tab === 'er') bodyHTML = '<div id="wbERMount"></div>';
     else if (kbState.tab === 'statecharts') bodyHTML = '<div id="wbStatechartsMount"></div>';
     else if (kbState.tab === 'chain') bodyHTML = renderChainTab();
@@ -998,7 +1038,7 @@
               return '<option value="' + esc(r.localPath) + '" ' + (r.localPath === kbState.repoPath ? 'selected' : '') + '>' + esc(r.projectName + tag) + '</option>';
             }).join('')) +
       '</select>' +
-      (kbState.repos.length === 0 ? '<button type="button" class="button primary" id="wbKbGotoNewProjBtn">⚡ 新建项目并绑定仓库 →</button>' : '');
+      (kbState.repos.length === 0 ? '<button type="button" class="button primary" id="wbKbGotoNewProjBtn">新建项目并绑定仓库 →</button>' : '');
 
     const scCount = (kbState.statecharts && Array.isArray(kbState.statecharts.charts)) ? kbState.statecharts.charts.length : 0;
     const extraTabs = [

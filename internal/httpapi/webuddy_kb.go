@@ -137,7 +137,35 @@ func (h *webuddyKBHandlers) overview(c *gin.Context) {
 		return
 	}
 	raw, err := h.svc.Overview(c.Request.Context(), rp)
-	renderRawJSON(c, raw, err)
+	if err != nil {
+		respond(c, err)
+		return
+	}
+	var payload map[string]any
+	if json.Unmarshal(raw, &payload) == nil && payload != nil {
+		var proj *domain.Project
+		var repoRec *domain.Repository
+		if h.repo != nil && rp != "" {
+			norm := strings.TrimRight(strings.TrimSpace(rp), "/")
+			for _, r := range h.repo.Repositories() {
+				lp := strings.TrimRight(strings.TrimSpace(r.LocalPath), "/")
+				mp := strings.TrimRight(remoteMirrorDirForRepo(r), "/")
+				if (lp != "" && lp == norm) || (mp != "" && mp == norm) {
+					rc := r
+					repoRec = &rc
+					if p, exists := h.repo.Project(r.ProjectID); exists {
+						pc := p
+						proj = &pc
+					}
+					break
+				}
+			}
+		}
+		payload["projectBrief"] = buildKBProjectBrief(rp, proj, repoRec)
+		c.JSON(http.StatusOK, payload)
+		return
+	}
+	renderRawJSON(c, raw, nil)
 }
 
 // POST /api/webuddy/kb/scan
