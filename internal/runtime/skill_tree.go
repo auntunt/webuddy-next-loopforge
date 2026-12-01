@@ -90,7 +90,12 @@ func writeSkillFiles(dir string, item selectedSkill, binary map[string][]byte) e
 		return os.WriteFile(target, data, mode)
 	}
 	for name, data := range item.skill.Files {
-		if err := write(name, []byte(data), 0o644); err != nil {
+		mode := os.FileMode(0o644)
+		slash := filepath.ToSlash(filepath.Clean(name))
+		if strings.HasPrefix(slash, "scripts/") || strings.HasSuffix(slash, ".sh") || strings.HasPrefix(data, "#!") {
+			mode = 0o755
+		}
+		if err := write(name, []byte(data), mode); err != nil {
 			return err
 		}
 	}

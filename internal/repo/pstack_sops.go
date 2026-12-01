@@ -182,6 +182,25 @@ func pstackBuiltinTemplates() []GenericTemplate {
 		Rules: []domain.RuleDefinition{coreRule},
 	}
 
+	attachSkills := func(tpl *GenericTemplate) {
+		bundles := PstackSkillBundleForWorkflow(tpl.Workflow.ID, now)
+		if len(bundles) == 0 {
+			return
+		}
+		tpl.Skills = bundles
+		ids := make([]string, 0, len(bundles))
+		for _, sk := range bundles {
+			ids = append(ids, sk.ID)
+		}
+		for i := range tpl.Agents {
+			tpl.Agents[i].Skills = append([]string(nil), ids...)
+		}
+	}
+	attachSkills(&t1)
+	attachSkills(&t2)
+	attachSkills(&t3)
+	attachSkills(&t4)
+
 	return []GenericTemplate{t1, t2, t3, t4}
 }
 
@@ -197,12 +216,30 @@ func (s *Store) EnsurePstackSOPsAndCodexDefaults() {
 	if s == nil {
 		return
 	}
-	// 1. Seed the 4 built-in pstack SOPs + 6 high-star engineering skill SOPs if not yet stored
+	// 1. Seed the 4 built-in pstack SOPs + 6 high-star engineering skill SOPs if not yet stored,
+	//    and upgrade existing core templates to carry their embedded pstack Skill bundles (scripts + references + playbooks).
 	allBuiltins := append(pstackBuiltinTemplates(), skillBuiltinTemplates()...)
 	for _, tpl := range allBuiltins {
-		if _, exists := s.GenericTemplateByWorkflow(tpl.Workflow.ID); !exists {
+		existing, exists := s.GenericTemplateByWorkflow(tpl.Workflow.ID)
+		if !exists {
 			if err := s.PutGenericTemplate(tpl); err != nil {
 				log.Printf("webuddy: seed builtin SOP %s failed: %v", tpl.Workflow.ID, err)
+			}
+			continue
+		}
+		if len(tpl.Skills) > 0 && len(existing.Skills) == 0 {
+			existing.Skills = tpl.Skills
+			skillIDs := make([]string, 0, len(tpl.Skills))
+			for _, sk := range tpl.Skills {
+				skillIDs = append(skillIDs, sk.ID)
+			}
+			for i := range existing.Agents {
+				if len(existing.Agents[i].Skills) == 0 {
+					existing.Agents[i].Skills = append([]string(nil), skillIDs...)
+				}
+			}
+			if err := s.PutGenericTemplate(existing); err != nil {
+				log.Printf("webuddy: upgrade builtin SOP %s with skill bundles failed: %v", tpl.Workflow.ID, err)
 			}
 		}
 	}

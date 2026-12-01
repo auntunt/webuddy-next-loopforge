@@ -1039,6 +1039,7 @@ func (h *webuddyMCPv2Handlers) dispatchTool(
 				md.WriteString("按阶段目标执行并产出验证证据。\n\n")
 			}
 		}
+		assets := collectWorkflowSkillAssets(h.repo, wf)
 		return map[string]any{
 			"ok":                   true,
 			"skillId":              wf.ID,
@@ -1048,6 +1049,8 @@ func (h *webuddyMCPv2Handlers) dispatchTool(
 			"projectId":            wf.ProjectID,
 			"generic":              wf.Generic,
 			"stages":               stages,
+			"resources":            assets,
+			"resourceCount":        len(assets),
 			"instructionsMarkdown": md.String(),
 		}, wf.ProjectID, skillID, nil
 

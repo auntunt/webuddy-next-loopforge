@@ -101,7 +101,13 @@ func skillBuiltinTemplates() []GenericTemplate {
 			makeAgent("skill-dbg-fixverify", "最小修复与回归工程师", "codex", "先写必然失败的复现单测，再做最小修复并跑绿全量回归",
 				"执行 Systematic Debugging 第 3–4 步：1) 先补充一条能稳定复现原 Bug 的自动化测试并确认修复前必败；2) 实施最小改动修复根因；3) 重新运行该测试与关联模块测试，贴出真实通过输出。"),
 		},
-		Rules: []domain.RuleDefinition{sharedRule},
+		Rules:  []domain.RuleDefinition{sharedRule},
+		Skills: PstackSkillBundleForWorkflow(SkillSystematicDebugWorkflowID, now),
+	}
+	if len(s1.Skills) > 0 {
+		for i := range s1.Agents {
+			s1.Agents[i].Skills = []string{s1.Skills[0].ID}
+		}
 	}
 
 	// 2. Superpowers · TDD 红绿重构交付 SOP (Test-Driven Development)

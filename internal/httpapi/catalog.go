@@ -1331,6 +1331,14 @@ func (h *catalogHandlers) workflow(c *gin.Context) {
 		}
 		c.Header("Cache-Control", "private, no-store")
 		c.JSON(http.StatusOK, rows)
+	case "/api/workflows/:id/skill-assets":
+		assets := collectWorkflowSkillAssets(h.repo, v)
+		c.Header("Cache-Control", "private, no-store")
+		c.JSON(http.StatusOK, gin.H{
+			"workflowId": v.ID,
+			"count":      len(assets),
+			"files":      assets,
+		})
 	case "/api/workflows/:id/agents":
 		template, ok := h.repo.GenericTemplateByWorkflow(id)
 		if !ok {

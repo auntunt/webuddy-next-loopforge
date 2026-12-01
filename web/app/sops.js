@@ -413,7 +413,19 @@ const WB_CORE_BUILTIN_SKILLS={
     order:5,
   },
 };
-const wbSkillUI={scene:'全部场景',selectedId:'',selectedNodeIdx:0,quickRunOpen:false,quickRunInput:'',running:false,showExtraTemplates:false};
+const wbSkillUI={scene:'全部场景',selectedId:'',selectedNodeIdx:0,quickRunOpen:false,quickRunInput:'',running:false,showExtraTemplates:false,assetsCache:{},assetsLoading:{},activeAssetPath:''};
+
+function ensureSkillAssetsLoaded(workflowId){
+  if(!workflowId||wbSkillUI.assetsCache[workflowId]||wbSkillUI.assetsLoading[workflowId])return;
+  wbSkillUI.assetsLoading[workflowId]=true;
+  api(`/api/workflows/${encodeURIComponent(workflowId)}/skill-assets`,{silent:true})
+    .then(res=>{
+      wbSkillUI.assetsCache[workflowId]=Array.isArray(res?.files)?res.files:[];
+      if(wbSkillUI.selectedId===workflowId)renderSOPCatalog();
+    })
+    .catch(()=>{wbSkillUI.assetsCache[workflowId]=[];})
+    .finally(()=>{delete wbSkillUI.assetsLoading[workflowId];});
+}
 
 function skillDisplayName(w){
   return WB_CORE_BUILTIN_SKILLS[w?.id]?.title||w?.name||w?.id||'';
@@ -605,6 +617,42 @@ function renderSkillPreviewPanel(unified){
         +`</div>`
       : '';
 
+    ensureSkillAssetsLoaded(selected.id);
+    const assetFiles=wbSkillUI.assetsCache[selected.id]||[];
+    const nonMdAssets=assetFiles.filter(f=>f.path!=='SKILL.md');
+    const scriptCount=nonMdAssets.filter(f=>f.kind==='script').length;
+    const refCount=nonMdAssets.length-scriptCount;
+    const activeAsset=nonMdAssets.find(f=>f.path===wbSkillUI.activeAssetPath)||null;
+    const assetsHTML=nonMdAssets.length
+      ? `<div style="margin-top:8px;padding:9px 12px;border-radius:8px;border:1px solid var(--line,#e2e8f0);background:var(--bg-subtle,rgba(148,163,184,0.05))">`
+        +`<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px">`
+          +`<span style="font-size:12px;font-weight:600;color:var(--text,#191c1f)">内化工具与资源包（运行时自动注入执行环境）</span>`
+          +`<span style="font-size:11.5px;color:var(--muted)">${scriptCount} 个可执行脚本 · ${refCount} 份参考与剧本</span>`
+        +`</div>`
+        +`<div style="display:flex;gap:6px;flex-wrap:wrap">`
+          +nonMdAssets.map(f=>{
+            const on=activeAsset&&activeAsset.path===f.path;
+            const kindTag=f.kind==='script'?'脚本':(f.kind==='playbook'?'剧本':'参考');
+            const border=on?'var(--accent,#684ce9)':(f.kind==='script'?'rgba(16,185,129,0.45)':'var(--line,#cbd5e1)');
+            const bg=on?'color-mix(in srgb,var(--accent,#684ce9) 10%,var(--panel,#fff))':'var(--panel,#fff)';
+            return `<button type="button" data-wb-skill-asset="${escapeHTML(f.path)}" style="display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border-radius:6px;border:1px solid ${border};background:${bg};color:var(--text,#191c1f);font-size:11.5px;cursor:pointer;font-family:ui-monospace,SFMono-Regular,Menlo,monospace">`
+              +`<span style="font-family:inherit;font-size:10.5px;padding:0 4px;border-radius:4px;background:${f.kind==='script'?'rgba(16,185,129,0.14)':'rgba(148,163,184,0.16)'};color:${f.kind==='script'?'#047857':'var(--muted,#475569)'}">${kindTag}</span>`
+              +`<span>${escapeHTML(f.path)}</span>`
+              +`</button>`;
+          }).join('')
+        +`</div>`
+        +(activeAsset
+          ? `<div style="margin-top:8px;border-radius:8px;border:1px solid var(--line,#cbd5e1);background:var(--panel,#fff);overflow:hidden">`
+            +`<div style="display:flex;align-items:center;justify-content:space-between;padding:6px 10px;border-bottom:1px solid var(--line,#e2e8f0);font-size:11.5px;color:var(--muted)">`
+              +`<code style="color:var(--text,#191c1f)">${escapeHTML(activeAsset.path)}${activeAsset.executable?' (chmod +x)':''} · ${activeAsset.sizeBytes} B</code>`
+              +`<button type="button" class="button ghost small" id="wbSkillCloseAsset" style="padding:2px 8px;font-size:11px">收起</button>`
+            +`</div>`
+            +`<pre style="margin:0;padding:10px 12px;max-height:240px;overflow:auto;font-size:11.5px;line-height:1.5;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap;word-break:break-word;color:var(--text,#191c1f)">${escapeHTML(String(activeAsset.content||'').slice(0,8000))}</pre>`
+            +`</div>`
+          : '')
+        +`</div>`
+      : '';
+
     previewHTML=`<section style="padding:16px 18px;border-radius:14px;border:1px solid var(--line,#e2e8f0);background:var(--panel,#fff)">`
       +`<div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:10px">`
         +`<div style="min-width:0;flex:1">`
@@ -624,6 +672,7 @@ function renderSkillPreviewPanel(unified){
       +`</div>`
       +pipelineHTML
       +nodeDetailHTML
+      +assetsHTML
       +quickRunHTML
       +`</section>`;
   }
@@ -636,6 +685,15 @@ function renderSkillPreviewPanel(unified){
   });
   host.querySelectorAll('[data-wb-skill-node]').forEach(btn=>btn.onclick=()=>{
     wbSkillUI.selectedNodeIdx=Number(btn.dataset.wbSkillNode||0);
+    renderSOPCatalog();
+  });
+  host.querySelectorAll('[data-wb-skill-asset]').forEach(btn=>btn.onclick=()=>{
+    const p=btn.dataset.wbSkillAsset||'';
+    wbSkillUI.activeAssetPath=wbSkillUI.activeAssetPath===p?'':p;
+    renderSOPCatalog();
+  });
+  host.querySelector('#wbSkillCloseAsset')?.addEventListener('click',()=>{
+    wbSkillUI.activeAssetPath='';
     renderSOPCatalog();
   });
   host.querySelector('#wbSkillEditInChat')?.addEventListener('click',()=>openSkillInWorkbench(selected,'edit'));
