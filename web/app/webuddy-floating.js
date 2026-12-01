@@ -384,16 +384,20 @@
   let pollTimer = null;
   let sseSource = null;
   let sseConnected = false;
+  let sseReconnectTimer = null;
+  let sseRetryDelay = 5000;
 
   function connectSSE() {
     if (typeof EventSource !== 'function') return;
     if (typeof document !== 'undefined' && document.hidden) return;
     if (sseSource) return;
+    if (sseReconnectTimer) { clearTimeout(sseReconnectTimer); sseReconnectTimer = null; }
     try {
       const es = new EventSource('/api/webuddy/events');
       sseSource = es;
       es.addEventListener('connected', () => {
         sseConnected = true;
+        sseRetryDelay = 5000;
         scheduleFloatingPoll();
       });
       const onPush = (ev) => {
@@ -416,6 +420,11 @@
         try { es.close(); } catch (_) {}
         if (sseSource === es) sseSource = null;
         scheduleFloatingPoll();
+        if (typeof document === 'undefined' || !document.hidden) {
+          const wait = sseRetryDelay;
+          sseRetryDelay = Math.min(30000, sseRetryDelay * 2);
+          sseReconnectTimer = setTimeout(() => { sseReconnectTimer = null; connectSSE(); }, wait);
+        }
       };
     } catch (_) {
       sseConnected = false;
@@ -424,6 +433,7 @@
 
   function disconnectSSE() {
     sseConnected = false;
+    if (sseReconnectTimer) { clearTimeout(sseReconnectTimer); sseReconnectTimer = null; }
     if (sseSource) {
       try { sseSource.close(); } catch (_) {}
       sseSource = null;
@@ -433,7 +443,8 @@
   function scheduleFloatingPoll() {
     if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
     if (typeof document !== 'undefined' && document.hidden) return;
-    const hasActive = (fState.tasks || []).some(t => t.status === 'running' || t.status === 'queued' || t.status === 'waiting');
+    const allTasks = typeof combinedTasks === 'function' ? combinedTasks() : (fState.tasks || []);
+    const hasActive = allTasks.some(t => t.status === 'running' || t.status === 'queued' || t.status === 'waiting');
     const delay = (hasActive || fState.mode === 'panel') ? 3000 : (sseConnected ? 60000 : 25000);
     pollTimer = setTimeout(async () => {
       await refreshFloating();

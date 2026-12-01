@@ -1708,6 +1708,9 @@ def main() -> int:
 
     args = parser.parse_args()
     if args.cmd == "worker":
+        # Protect JSON-Lines protocol frame from any stray print() inside tmh.* by redirecting stdout -> stderr.
+        proto_out = sys.stdout
+        sys.stdout = sys.stderr
         # Pre-import hot tmh modules once so every request runs in <5ms with zero cold start.
         try:
             import tmh.graph  # noqa: F401
@@ -1730,8 +1733,8 @@ def main() -> int:
                 resp = {"ok": False, "error": f"invalid bridge args (exit {exc.code})"}
             except Exception as exc:
                 resp = {"ok": False, "error": str(exc)}
-            sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
-            sys.stdout.flush()
+            proto_out.write(json.dumps(resp, ensure_ascii=False) + "\n")
+            proto_out.flush()
         return 0
 
     try:

@@ -328,12 +328,27 @@ func (s *tenantStore) activeTenantForUser(userID int64, isPlatformAdmin bool) st
 	if userID <= 0 {
 		return DefaultTenantID
 	}
+	s.ensureLoaded()
+	// RLock fast-path: if the user already has a valid active tenant, avoid taking the write lock.
+	s.mu.RLock()
+	if active := strings.TrimSpace(s.state.UserActiveTenant[userID]); active != "" {
+		if t, ok := s.state.Tenants[active]; ok {
+			if isPlatformAdmin {
+				s.mu.RUnlock()
+				return active
+			}
+			if _, mem := tenantMemberRole(t, userID); mem {
+				s.mu.RUnlock()
+				return active
+			}
+		}
+	}
+	s.mu.RUnlock()
 	if isPlatformAdmin {
 		s.ensureUserInDefaultTenant(userID, true)
 	} else {
 		s.ensurePersonalTenantForUser(userID, "")
 	}
-	s.ensureLoaded()
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if active := strings.TrimSpace(s.state.UserActiveTenant[userID]); active != "" {

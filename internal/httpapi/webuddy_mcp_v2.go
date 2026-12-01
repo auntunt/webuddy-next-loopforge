@@ -70,13 +70,14 @@ type tokenScopePolicy struct {
 }
 
 type sharedContextStore struct {
-	mu            sync.RWMutex
-	path          string
-	loaded        bool
-	loadErr       error
-	entries       map[string]sharedContextEntry // key: projectID + "|" + key
-	audits        []mcpAuditEntry
-	tokenPolicies map[string]tokenScopePolicy // key: tokenID
+	mu                sync.RWMutex
+	path              string
+	loaded            bool
+	loadErr           error
+	auditFlushPending bool
+	entries           map[string]sharedContextEntry // key: projectID + "|" + key
+	audits            []mcpAuditEntry
+	tokenPolicies     map[string]tokenScopePolicy // key: tokenID
 }
 
 var defaultMCPv2Store = &sharedContextStore{
@@ -331,10 +332,25 @@ func (p tokenScopePolicy) allowsProject(projectID string) (bool, string) {
 
 func (s *sharedContextStore) recordAudit(e mcpAuditEntry) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.ensureLoadedLocked()
 	s.audits = append(s.audits, e)
-	s.saveLocked()
+	if len(s.audits) > 500 {
+		s.audits = s.audits[len(s.audits)-500:]
+	}
+	// Debounced async flush avoids synchronously rewriting mcp_v2.json on every read-only MCP call.
+	needTimer := !s.auditFlushPending
+	if needTimer {
+		s.auditFlushPending = true
+	}
+	s.mu.Unlock()
+	if needTimer {
+		time.AfterFunc(2*time.Second, func() {
+			s.mu.Lock()
+			s.auditFlushPending = false
+			_ = s.saveLocked()
+			s.mu.Unlock()
+		})
+	}
 }
 
 func (s *sharedContextStore) saveContext(projectID, key, content string, tags []string, expectedRev int, actor, client string) (sharedContextEntry, error) {

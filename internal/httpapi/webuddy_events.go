@@ -17,25 +17,33 @@ type webuddySSEEvent struct {
 	Timestamp int64  `json:"ts"`
 }
 
+type webuddySSESubscriber struct {
+	ch    chan webuddySSEEvent
+	allow func(webuddySSEEvent) bool
+}
+
 type webuddyEventHub struct {
 	mu   sync.RWMutex
-	subs map[chan webuddySSEEvent]struct{}
+	subs map[*webuddySSESubscriber]struct{}
 }
 
 var defaultEventHub = &webuddyEventHub{
-	subs: make(map[chan webuddySSEEvent]struct{}),
+	subs: make(map[*webuddySSESubscriber]struct{}),
 }
 
-func (h *webuddyEventHub) subscribe() (chan webuddySSEEvent, func()) {
-	ch := make(chan webuddySSEEvent, 16)
+func (h *webuddyEventHub) subscribe(allow func(webuddySSEEvent) bool) (chan webuddySSEEvent, func()) {
+	sub := &webuddySSESubscriber{
+		ch:    make(chan webuddySSEEvent, 16),
+		allow: allow,
+	}
 	h.mu.Lock()
-	h.subs[ch] = struct{}{}
+	h.subs[sub] = struct{}{}
 	h.mu.Unlock()
-	return ch, func() {
+	return sub.ch, func() {
 		h.mu.Lock()
-		if _, ok := h.subs[ch]; ok {
-			delete(h.subs, ch)
-			close(ch)
+		if _, ok := h.subs[sub]; ok {
+			delete(h.subs, sub)
+			close(sub.ch)
 		}
 		h.mu.Unlock()
 	}
@@ -52,9 +60,12 @@ func (h *webuddyEventHub) publish(kind, projectID, entityID string) {
 		Timestamp: time.Now().UnixMilli(),
 	}
 	h.mu.RLock()
-	for ch := range h.subs {
+	for sub := range h.subs {
+		if sub.allow != nil && !sub.allow(ev) {
+			continue
+		}
 		select {
-		case ch <- ev:
+		case sub.ch <- ev:
 		default:
 			// Slow subscriber: drop hint safely; client fallback poll will reconcile.
 		}
@@ -63,13 +74,26 @@ func (h *webuddyEventHub) publish(kind, projectID, entityID string) {
 }
 
 // GET /api/webuddy/events — lightweight Server-Sent Events stream for real-time
-// run status, approval, and group collaboration invalidation hints.
+// run status, approval, and group collaboration invalidation hints, strictly
+// scoped to projects visible to the authenticated user/tenant.
 func (s *Server) webuddyEvents(c *gin.Context) {
+	var userID int64
+	isAdmin := !authRequired()
 	if authRequired() {
-		if _, ok := s.deps.requestUser(c.Request, true); !ok {
+		u, ok := s.deps.requestUser(c.Request, true)
+		if !ok || u.ID <= 0 {
 			c.JSON(http.StatusUnauthorized, gin.H{"error": "authentication required"})
 			return
 		}
+		userID = u.ID
+		isAdmin = s.deps.isPlatformAdmin(c.Request)
+	}
+	allow := func(ev webuddySSEEvent) bool {
+		if isAdmin || ev.ProjectID == "" {
+			return true
+		}
+		tid := defaultTenantStore.projectTenant(ev.ProjectID)
+		return s.deps.userCanAccessTenant(userID, false, tid)
 	}
 	w := c.Writer
 	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
@@ -84,7 +108,7 @@ func (s *Server) webuddyEvents(c *gin.Context) {
 		flusher.Flush()
 	}
 
-	ch, unsub := defaultEventHub.subscribe()
+	ch, unsub := defaultEventHub.subscribe(allow)
 	defer unsub()
 
 	ctx := c.Request.Context()

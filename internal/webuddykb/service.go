@@ -303,6 +303,12 @@ func (s *Service) runViaWorker(ctx context.Context, stdinText string, args ...st
 
 	select {
 	case <-ctx.Done():
+		// Kill the child first so the blocked reader goroutine unblocks cleanly,
+		// then wait for it before closing/reaping to avoid os/exec pipe data races.
+		if w.cmd != nil && w.cmd.Process != nil {
+			_ = w.cmd.Process.Kill()
+		}
+		<-resCh
 		w.close()
 		s.worker = nil
 		return nil, ctx.Err()
@@ -343,14 +349,17 @@ func (s *Service) runJSONWithStdin(ctx context.Context, stdinText string, args .
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	// Fast path: reuse persistent Python worker (0ms cold start).
-	// If it returns a domain apperr.Error, propagate immediately; only fall back on transport/process errors.
-	if raw, err := s.runViaWorker(cctx, stdinText, args...); err == nil {
-		return raw, nil
-	} else if _, isAppErr := err.(*apperr.Error); isAppErr {
-		return nil, err
-	} else if cctx.Err() != nil {
-		return nil, cctx.Err()
+	// Heavy long-running scan operations bypass the shared interactive worker
+	// so a 30-60s scan never head-of-line blocks concurrent Overview/Search calls.
+	useWorker := len(args) > 0 && args[0] != "scan"
+	if useWorker {
+		if raw, err := s.runViaWorker(cctx, stdinText, args...); err == nil {
+			return raw, nil
+		} else if _, isAppErr := err.(*apperr.Error); isAppErr {
+			return nil, err
+		} else if cctx.Err() != nil {
+			return nil, cctx.Err()
+		}
 	}
 
 	cmdArgs := append([]string{s.BridgePath}, args...)
@@ -392,13 +401,20 @@ var kbOverviewCache = struct {
 	entries map[string]kbMtimeCacheEntry
 }{entries: make(map[string]kbMtimeCacheEntry)}
 
+func invalidateKBOverviewCache(repoPath string) {
+	p := strings.TrimSpace(repoPath)
+	kbOverviewCache.mu.Lock()
+	delete(kbOverviewCache.entries, "overview|"+p)
+	kbOverviewCache.mu.Unlock()
+}
+
 func kbRepoFingerprint(repoPath string) string {
 	p := strings.TrimSpace(repoPath)
 	if p == "" {
 		return "builtin-only"
 	}
 	var b strings.Builder
-	for _, rel := range []string{".tmh/graph.db", ".tmh/knowledge/registry.json", ".tmh/knowledge/open-questions.md"} {
+	for _, rel := range []string{".tmh/cache/graph.db", ".tmh/knowledge", ".tmh/knowledge/registry.json", ".tmh/knowledge/open-questions.md"} {
 		if st, err := os.Stat(filepath.Join(p, filepath.FromSlash(rel))); err == nil {
 			fmt.Fprintf(&b, "%s:%d:%d|", rel, st.ModTime().UnixNano(), st.Size())
 		} else {
@@ -440,7 +456,9 @@ func (s *Service) Scan(ctx context.Context, repoPath string) (json.RawMessage, e
 	if p == "" {
 		return nil, apperr.New(apperr.Invalid, "请提供要扫描的本地代码仓库路径")
 	}
-	return s.runJSON(ctx, "scan", "--repo", p)
+	raw, err := s.runJSON(ctx, "scan", "--repo", p)
+	invalidateKBOverviewCache(p)
+	return raw, err
 }
 
 func (s *Service) Search(ctx context.Context, repoPath, query string, limit int) (json.RawMessage, error) {
@@ -570,9 +588,15 @@ func (s *Service) ReadFile(ctx context.Context, repoPath, relPath string, start,
 		if err != nil || !isWithinRoot(absRoot, resolved) {
 			return nil, apperr.New(apperr.Invalid, fmt.Sprintf("文件不存在: %s", rp))
 		}
+		if relResolved, rerr := filepath.Rel(absRoot, resolved); rerr == nil && isSensitiveRelPath(relResolved) {
+			return nil, apperr.New(apperr.Invalid, fmt.Sprintf("安全策略禁止读取敏感凭据或密钥文件: %s", rp))
+		}
 		st, err := os.Stat(resolved)
 		if err != nil || st.IsDir() {
 			return nil, apperr.New(apperr.Invalid, fmt.Sprintf("文件不存在: %s", rp))
+		}
+		if st.Size() > 2<<20 {
+			return nil, apperr.New(apperr.Invalid, fmt.Sprintf("文件过大（超过 2MB），请分段查看: %s", rp))
 		}
 		targetPath = resolved
 		source = "project"
@@ -647,7 +671,11 @@ func (s *Service) VerifyEvidence(ctx context.Context, repoPath, ref string) (jso
 			if absRoot != "" {
 				resolved, err := filepath.EvalSymlinks(filepath.Join(absRoot, filepath.FromSlash(filePart)))
 				if err == nil && isWithinRoot(absRoot, resolved) {
-					if raw, rerr := os.ReadFile(resolved); rerr == nil {
+					if relResolved, rerr := filepath.Rel(absRoot, resolved); rerr == nil && isSensitiveRelPath(relResolved) {
+						return nil, apperr.New(apperr.Invalid, fmt.Sprintf("安全策略禁止核验敏感凭据或密钥文件: %s", filePart))
+					}
+					if st, serr := os.Stat(resolved); serr == nil && !st.IsDir() && st.Size() <= 2<<20 {
+						if raw, rerr := os.ReadFile(resolved); rerr == nil {
 						lines := splitLinesPreserve(raw)
 						if startLine <= len(lines) {
 							if endLine > len(lines) {
@@ -674,6 +702,7 @@ func (s *Service) VerifyEvidence(ctx context.Context, repoPath, ref string) (jso
 							}); merr == nil {
 								return json.RawMessage(out), nil
 							}
+						}
 						}
 					}
 				}

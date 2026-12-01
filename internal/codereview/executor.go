@@ -735,18 +735,28 @@ func (s *Service) RunAutomatedReviewWithProgress(ctx context.Context, input RunA
 
 	parts := make([]domain.CodeReviewPart, len(batches))
 	answers := make([]BatchDiagnosis, len(batches))
-	failedCall := false
-	failedReason := ""
+	batchErrors := make([]string, len(batches))
 	baselineSignals := AnalyzeBaseHeadGuardDelta(diff)
 
 	// Round 2+ zero-token SHA256 reuse: batches identical to a previously passed
-	// part (when parent had no unresolved blocking items on that file) are inherited directly.
+	// part whose files are NOT mentioned in prevBlocking are inherited directly.
 	prevPassedSHA := map[string]bool{}
-	if parentRec != nil && len(prevBlocking) == 0 {
+	if parentRec != nil {
+		blockingJoined := strings.ToLower(strings.Join(prevBlocking, "\n"))
 		for _, p := range parentRec.Parts {
-			if p.SHA256 != "" && p.Verdict == "pass" {
-				prevPassedSHA[p.SHA256] = true
+			if p.SHA256 == "" || p.Verdict != "pass" {
+				continue
 			}
+			// Check whether any file token from p.File appears in prevBlocking.
+			headerLower := strings.ToLower(strings.TrimSpace(p.File))
+			firstToken := headerLower
+			if sp := strings.IndexAny(firstToken, " \t"); sp > 0 {
+				firstToken = firstToken[:sp]
+			}
+			if blockingJoined != "" && firstToken != "" && strings.Contains(blockingJoined, firstToken) {
+				continue
+			}
+			prevPassedSHA[p.SHA256] = true
 		}
 	}
 
@@ -815,11 +825,6 @@ func (s *Service) RunAutomatedReviewWithProgress(ctx context.Context, input RunA
 		go func(idx int, batch DiffPart) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			mu.Lock()
-			if onProgress != nil {
-				onProgress(idx, len(batches), shortDiffHeader(batch.Header))
-			}
-			mu.Unlock()
 			annotated := AnnotateDiffWithHeadLines(batch.Text)
 			prompt := prefixStr + BuildBatchPrompt(idx+1, len(batches), batch.Header, annotated)
 			diag, err := diagnoser.DiagnoseBatch(ctx, BatchRequest{
@@ -833,15 +838,11 @@ func (s *Service) RunAutomatedReviewWithProgress(ctx context.Context, input RunA
 				Model:    strings.TrimSpace(input.Model),
 			})
 			if err != nil {
-				mu.Lock()
-				if !failedCall {
-					failedCall = true
-					failedReason = strings.TrimSpace(err.Error())
-					if len(failedReason) > 200 {
-						failedReason = failedReason[:200] + "…"
-					}
+				reason := strings.TrimSpace(err.Error())
+				if len(reason) > 200 {
+					reason = reason[:200] + "…"
 				}
-				mu.Unlock()
+				batchErrors[idx] = reason
 				diag.Verdict = "unknown"
 			}
 			if diag.Verdict != "pass" && diag.Verdict != "fail" {
@@ -855,6 +856,12 @@ func (s *Service) RunAutomatedReviewWithProgress(ctx context.Context, input RunA
 				SHA256:     batch.SHA256,
 				Verdict:    diag.Verdict,
 			}
+			mu.Lock()
+			completedCount++
+			if onProgress != nil {
+				onProgress(completedCount-1, len(batches), shortDiffHeader(batch.Header))
+			}
+			mu.Unlock()
 		}(i, b)
 	}
 	wg.Wait()
@@ -880,8 +887,8 @@ func (s *Service) RunAutomatedReviewWithProgress(ctx context.Context, input RunA
 		if i >= len(parts) {
 			uncovered = append(uncovered, fmt.Sprintf("第 %d 批 %s：未送审", i+1, b.Header))
 		} else if parts[i].Verdict == "unknown" {
-			if failedReason != "" && i == len(parts)-1 {
-				uncovered = append(uncovered, fmt.Sprintf("第 %d 批 %s：执行器失败（%s）", i+1, b.Header, failedReason))
+			if batchErrors[i] != "" {
+				uncovered = append(uncovered, fmt.Sprintf("第 %d 批 %s：执行器失败（%s）", i+1, b.Header, batchErrors[i]))
 			} else {
 				uncovered = append(uncovered, fmt.Sprintf("第 %d 批 %s：未形成有效结论", i+1, b.Header))
 			}

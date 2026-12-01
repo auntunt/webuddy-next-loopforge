@@ -23,7 +23,7 @@ var (
 
 func kbGraphCacheKey(repoPath, mode, query string, extra int) string {
 	var mtime int64
-	if fi, err := os.Stat(filepath.Join(repoPath, ".tmh", "graph.db")); err == nil {
+	if fi, err := os.Stat(filepath.Join(repoPath, ".tmh", "cache", "graph.db")); err == nil {
 		mtime = fi.ModTime().UnixNano()
 	}
 	return fmt.Sprintf("%s|%d|%s|%s|%d", repoPath, mtime, mode, strings.ToLower(strings.TrimSpace(query)), extra)
