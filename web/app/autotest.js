@@ -73,7 +73,8 @@
       .wb-at-tabs { display: flex; gap: 6px; border-bottom: 1px solid var(--line, #e4e4e7); margin-bottom: 16px; }
       .wb-at-tab { padding: 9px 14px; font-size: 13px; font-weight: 600; background: none; border: none; border-bottom: 2px solid transparent; color: var(--muted, #71717a); cursor: pointer; }
       .wb-at-tab.active { color: var(--fg, #18181b); border-bottom-color: var(--accent, #2563eb); }
-      .wb-at-grid { display: grid; grid-template-columns: 340px 1fr; gap: 16px; align-items: start; }
+      .wb-at-grid { display: grid; grid-template-columns: 320px minmax(0, 1fr); gap: 16px; align-items: start; }
+      .wb-at-grid > * { min-width: 0; }
       @media (max-width: 980px) { .wb-at-grid { grid-template-columns: 1fr; } }
       .wb-at-list { background: var(--panel, #fff); border: 1px solid var(--line, #e4e4e7); border-radius: 12px; overflow: hidden; }
       .wb-at-item { padding: 13px 15px; border-bottom: 1px solid var(--line, #e4e4e7); cursor: pointer; transition: background .12s; }
@@ -82,12 +83,12 @@
       .wb-at-item.active { background: rgba(37,99,235,.08); border-left: 3px solid var(--accent, #2563eb); padding-left: 12px; }
       .wb-at-item-title { font-size: 13.5px; font-weight: 600; margin-bottom: 5px; display: flex; justify-content: space-between; gap: 8px; }
       .wb-at-item-meta { font-size: 11.5px; color: var(--muted, #71717a); display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
-      .wb-at-card { background: var(--panel, #fff); border: 1px solid var(--line, #e4e4e7); border-radius: 12px; padding: 18px 20px; margin-bottom: 14px; }
+      .wb-at-card { background: var(--panel, #fff); border: 1px solid var(--line, #e4e4e7); border-radius: 12px; padding: 18px 20px; margin-bottom: 14px; min-width: 0; overflow-wrap: anywhere; }
       .wb-at-card h3 { margin: 0 0 10px; font-size: 15px; font-weight: 650; display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
-      .wb-at-step { border: 1px solid var(--line, #e4e4e7); border-radius: 10px; padding: 11px 13px; margin-bottom: 9px; background: var(--bg-subtle, rgba(0,0,0,.015)); }
+      .wb-at-step { border: 1px solid var(--line, #e4e4e7); border-radius: 10px; padding: 11px 13px; margin-bottom: 9px; background: var(--bg-subtle, rgba(0,0,0,.015)); min-width: 0; }
       .wb-at-step-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 13px; font-weight: 600; }
       .wb-at-portrait { margin-top: 7px; display: flex; flex-wrap: wrap; gap: 6px; font-size: 11.5px; color: var(--muted, #71717a); }
-      .wb-at-portrait code, .wb-at-mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; background: rgba(0,0,0,.05); padding: 1px 6px; border-radius: 5px; }
+      .wb-at-portrait code, .wb-at-mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; background: rgba(0,0,0,.05); padding: 1px 6px; border-radius: 5px; overflow-wrap: anywhere; word-break: break-word; max-width: 100%; display: inline-block; }
       .wb-at-diff { border: 1px solid rgba(245,158,11,.45); background: rgba(245,158,11,.08); border-radius: 10px; padding: 12px 14px; margin-bottom: 14px; font-size: 12.5px; line-height: 1.6; }
       .wb-at-diag { margin-top: 8px; border-left: 3px solid #f59e0b; padding: 8px 12px; background: rgba(245,158,11,.06); border-radius: 0 8px 8px 0; font-size: 12px; }
       .wb-at-diag-row { margin: 3px 0; display: flex; gap: 6px; align-items: baseline; }

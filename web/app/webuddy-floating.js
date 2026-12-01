@@ -56,6 +56,7 @@
         z-index: 9999;
         font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
       }
+      .wb-page, #approvalsView, #autotestRoot { padding-bottom: 72px; }
       .wb-live-pill {
         display: inline-flex;
         align-items: center;

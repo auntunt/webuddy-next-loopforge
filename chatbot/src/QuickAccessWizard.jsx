@@ -1004,27 +1004,7 @@ export default function QuickAccessWizard({
     };
   }, [open, userId, isGuest]);
 
-  useEffect(() => {
-    if (!open || !selectedWorkflowId) return undefined;
-    // Only platform templates have template roles; a project SOP would 404.
-    const known = (workflows || []).find((w) => w.id === selectedWorkflowId);
-    if (known && !known.generic) {
-      setTemplateAgents([]);
-      return undefined;
-    }
-    let active = true;
-    api(`/api/workflows/${encodeURIComponent(selectedWorkflowId)}/agents`)
-      .then((rows) => {
-        if (active && Array.isArray(rows) && rows.length)
-          setTemplateAgents(rows);
-      })
-      .catch(() => {
-        if (active) setTemplateAgents([]);
-      });
-    return () => {
-      active = false;
-    };
-  }, [open, selectedWorkflowId, workflows]);
+  // Template agent prefetch removed — 1-screen Add Project uses default SOP automatically without 404 noise.
 
   useEffect(() => {
     if (!open) return;
