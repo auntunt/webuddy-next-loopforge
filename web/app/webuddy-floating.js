@@ -334,7 +334,7 @@
     host.innerHTML =
       '<div class="wb-live-panel">' +
         '<div class="wb-live-panel-head">' +
-          '<span>⚡ 后台活跃任务（' + active.length + ' 活跃）</span>' +
+          '<span>后台活跃任务（' + active.length + ' 活跃）</span>' +
           '<div style="display:flex;gap:6px">' +
             (recentDone.length > 0 ? '<button type="button" id="wbLiveClearDone" style="border:none;background:rgba(255,255,255,0.14);color:#e2e8f0;border-radius:6px;padding:2px 8px;font-size:11px;cursor:pointer">清除已完成</button>' : '') +
             '<button type="button" id="wbLiveMinBtn" style="border:none;background:rgba(255,255,255,0.14);color:#f8fafc;border-radius:6px;padding:2px 8px;font-size:11px;cursor:pointer">收起</button>' +

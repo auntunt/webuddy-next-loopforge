@@ -46,21 +46,18 @@ function TitleSweep() {
 const quickEntries = [
   {
     view: "knowledgebase",
-    icon: "🗺️",
     title: "了解项目",
     desc: "看业务架构、模块说明与源码定位（只读，不会改代码）",
     cta: "打开知识库 →",
   },
   {
     view: "codereview",
-    icon: "🔍",
     title: "检查代码",
     desc: "一键查改动风险、人工签收通过或打回返工",
     cta: "进入代码审查 →",
   },
   {
     view: "autotest",
-    icon: "🧪",
     title: "验证功能",
     desc: "用真机浏览器自动点一遍核心流程并核验截图",
     cta: "进入自动化测试 →",

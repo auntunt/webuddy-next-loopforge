@@ -1017,10 +1017,10 @@
           '<div><h1>知识库</h1><p class="wb-subtitle">看架构、业务状态与数据流、查改动影响、问业务逻辑，3 秒定位到代码。</p></div>' +
           '<div class="wb-toolbar">' +
             repoSelectHTML +
-            '<button type="button" class="button ' + (ov.built ? 'ghost' : 'primary') + '" id="wbKbScanBtn" ' + (kbState.scanning ? 'disabled' : '') + '>' + (kbState.scanning ? '扫描中…' : (ov.built ? '更新图谱' : '⚡ 扫描图谱')) + '</button>' +
+            '<button type="button" class="button ' + (ov.built ? 'ghost' : 'primary') + '" id="wbKbScanBtn" ' + (kbState.scanning ? 'disabled' : '') + '>' + (kbState.scanning ? '扫描中…' : (ov.built ? '更新图谱' : '扫描图谱')) + '</button>' +
             (ov.built
               ? '<button type="button" class="button ' + (unanalyzedCount > 0 ? 'primary' : 'ghost') + '" id="wbKbBatchAiBtn" ' + (kbState.batchRunning ? 'disabled' : '') + '>' +
-                  (kbState.batchRunning ? '✨ 后台补全中…' : (unanalyzedCount > 0 ? ('✨ AI 补全知识 (' + unanalyzedCount + ')') : '✨ AI 增量刷新')) +
+                  (kbState.batchRunning ? '后台补全中…' : (unanalyzedCount > 0 ? ('AI 补全知识 (' + unanalyzedCount + ')') : 'AI 增量刷新')) +
                 '</button>'
               : '') +
             '<input type="search" id="wbKbSearchInput" value="' + esc(kbState.searchQuery) + '" placeholder="搜业务 / 流程 / 表名…">' +
@@ -1028,11 +1028,11 @@
           '</div>' +
         '</div>' +
         '<div class="wb-tabs" style="align-items:center">' +
-          '<button type="button" class="wb-tab ' + (kbState.tab === 'blueprint' ? 'active' : '') + '" data-kb-tab="blueprint">🗺️ 看架构</button>' +
-          '<button type="button" class="wb-tab ' + (kbState.tab === 'statecharts' ? 'active' : '') + '" data-kb-tab="statecharts">🔀 业务状态与数据流' + (scCount ? ' (' + scCount + ')' : '') + '</button>' +
-          '<button type="button" class="wb-tab ' + (kbState.tab === 'impact' ? 'active' : '') + '" data-kb-tab="impact">💥 查改动影响</button>' +
-          '<button type="button" class="wb-tab ' + (kbState.tab === 'chain' ? 'active' : '') + '" data-kb-tab="chain">❓ 问业务链路</button>' +
-          '<button type="button" class="wb-tab ' + (kbState.tab === 'shared' ? 'active' : '') + '" data-kb-tab="shared">🌐 团队共享知识</button>' +
+          '<button type="button" class="wb-tab ' + (kbState.tab === 'blueprint' ? 'active' : '') + '" data-kb-tab="blueprint">看架构</button>' +
+          '<button type="button" class="wb-tab ' + (kbState.tab === 'statecharts' ? 'active' : '') + '" data-kb-tab="statecharts">业务状态与数据流' + (scCount ? ' (' + scCount + ')' : '') + '</button>' +
+          '<button type="button" class="wb-tab ' + (kbState.tab === 'impact' ? 'active' : '') + '" data-kb-tab="impact">查改动影响</button>' +
+          '<button type="button" class="wb-tab ' + (kbState.tab === 'chain' ? 'active' : '') + '" data-kb-tab="chain">问业务链路</button>' +
+          '<button type="button" class="wb-tab ' + (kbState.tab === 'shared' ? 'active' : '') + '" data-kb-tab="shared">团队共享知识</button>' +
           '<select id="wbKbMoreTabSelect" aria-label="更多视角" style="margin-left:auto;min-width:150px;height:32px;font-size:13px">' +
             '<option value="">更多视角</option>' +
             extraTabs.map(t => '<option value="' + t.id + '"' + (activeExtra && activeExtra.id === t.id ? ' selected' : '') + '>' + esc(t.label) + '</option>').join('') +

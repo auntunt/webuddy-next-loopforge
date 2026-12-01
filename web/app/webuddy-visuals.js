@@ -920,7 +920,7 @@
       const apiDataFlowHTML = matchedFlows.length
         ? '<div class="wb-panel">' +
             '<div class="wb-item-top" style="margin-bottom:8px">' +
-              '<div><h3 style="margin:0">🔌 接口到数据流向（入口接口 → 业务逻辑 → 数据表读写）</h3>' +
+              '<div><h3 style="margin:0">接口到数据流向（入口接口 → 业务逻辑 → 数据表读写）</h3>' +
               '<p class="wb-subtitle" style="margin:2px 0 0">' + (isGlobalFallback ? '展示项目核心接口到数据表读写链路（点击代码定位可直接查看源码）' : '已按当前业务域「' + esc(chart.domain || chart.title) + '」关联 ' + matchedFlows.length + ' 条接口与数据流') + '</p></div>' +
             '</div>' +
             '<div style="display:flex;flex-direction:column;gap:8px">' +
@@ -930,10 +930,10 @@
                 const tblBadges = tblEntries.length
                   ? tblEntries.map(([tb, ops]) => {
                       const opStr = Array.isArray(ops) ? ops.join('/') : String(ops || 'R');
-                      return '<span class="wb-badge pass" style="font-size:11px">🗄️ ' + esc(tb) + ' (' + esc(opStr) + ')</span>';
+                      return '<span class="wb-badge pass" style="font-size:11px">' + esc(tb) + ' (' + esc(opStr) + ')</span>';
                     }).join(' ')
                   : (Array.isArray(f.tables) && f.tables.length
-                      ? f.tables.map(tb => '<span class="wb-badge pass" style="font-size:11px">🗄️ ' + esc(tb) + '</span>').join(' ')
+                      ? f.tables.map(tb => '<span class="wb-badge pass" style="font-size:11px">' + esc(tb) + '</span>').join(' ')
                       : '<span class="wb-meta">纯内存 / 外部调用</span>');
                 const loc = f.file ? (f.file + (f.line ? ':' + f.line : '')) : '';
                 return (

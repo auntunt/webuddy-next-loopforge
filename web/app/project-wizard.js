@@ -133,6 +133,39 @@ async function projectWizardAddRepo(){
   toast(defaultError||(makeDefault?'仓库已保存并设为默认，后台已自动开始读取与知识库分析':'仓库已保存，后台已自动开始读取与知识库分析'),defaultError?'err':'ok');
   return true;
 }
+async function projectWizardQuickUploadArchive(){
+  const w=projectWizard;if(!w||w.saving)return false;
+  const input=$('#projectWizard')?.querySelector('#pwBasicArchiveFile');
+  const file=input?.files?.[0];
+  if(!file)return projectWizardFail('请先选择一个 .zip 或 .tar.gz 代码压缩包');
+  const saved=await projectWizardRequest(async()=>{
+    const fd=new FormData();
+    fd.append('file',file);
+    const customName=String(w.draft?.name||'').trim();
+    if(customName)fd.append('name',customName);
+    const res=await fetch('/api/webuddy/kb/import-archive',{method:'POST',credentials:'same-origin',body:fd});
+    const data=await res.json().catch(()=>({}));
+    if(!res.ok)throw new Error(data.error||`上传失败（HTTP ${res.status}）`);
+    if(data.project){
+      storeSavedProject(data.project,data.project);
+      w.projectId=data.project.id;
+    }
+    if(data.repository){
+      const list=state.data.repositories||(state.data.repositories=[]);
+      const idx=list.findIndex(r=>r.id===data.repository.id);
+      if(idx>=0)list[idx]=data.repository;else list.push(data.repository);
+    }
+    return data;
+  },'压缩包建项失败：');
+  if(!saved||projectWizard!==w)return false;
+  projectWizardMark('basic',true);
+  projectWizardMark('repos',true);
+  toast(`已通过压缩包创建项目「${saved.project?.name||''}」，知识库正在后台自动扫描`,'ok');
+  if(typeof window.renderProjectSwitcher==='function')window.renderProjectSwitcher();
+  if(typeof window.renderProjectAdmin==='function')window.renderProjectAdmin();
+  projectWizardEnter('done');
+  return true;
+}
 async function projectWizardUploadArchive(){
   const w=projectWizard,project=projectWizardProject();if(!w||w.saving||!project)return false;
   const input=$('#projectWizard')?.querySelector('#pwArchiveFile');
@@ -278,10 +311,10 @@ function projectWizardBasicHTML(w){
     pwField('项目名称',`<input class="pw-input" id="pwName" name="name" value="${escapeHTML(d.name||'')}" maxlength="80" placeholder="例如 Web Console" autocomplete="off">`,{for:'pwName',required:true})
     +pwField('品牌色',swatches)
     +pwField('项目说明',`<textarea class="pw-input" id="pwDescription" name="description" rows="3" placeholder="可选，这个项目负责什么？Agent 会把它作为上下文。">${escapeHTML(d.description||'')}</textarea>`,{for:'pwDescription'}));
+  const archiveQuick=pwCard('直接上传代码压缩包一步建项（可选）','拖入或选择 .zip / .tar.gz 代码包，自动解压、建项并扫描知识库',pwPill('.zip / .tar.gz',''),`<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><input type="file" id="pwBasicArchiveFile" accept=".zip,.tar.gz,.tgz" style="flex:1;min-width:180px;font-size:12.5px"><button type="button" class="pw-btn pw-btn-outline pw-btn-sm" data-pw-action="quick-upload-archive"${w.saving?' disabled':''}>上传压缩包并建项</button></div>`);
   const owner=Number(state.currentUser?.id)?'':pwField('项目 Owner',userCombobox('ownerId',d.ownerId,'请选择项目 Owner'),{required:true,hint:'项目的默认责任人，创建后可在项目成员中调整。'});
-  const defaults=pwCard('默认设置','新建需求时自动带上的流程',pwPill('已预选','ok'),
-    `${pwField('默认 SOP',pwSelect(projectDefaultSOPField(d)),{required:true})}${owner}`);
-  return projectWizardHeadHTML(w,'基本信息','选择 GitHub 仓库或直接填写项目名称即可创建，创建后立即出现在工作台与项目列表。')+`<div class="pw-pane">${ghQuick}${identity}${defaults}</div>`;
+  const defaults=`<details style="margin-top:4px"><summary style="cursor:pointer;font-size:12.5px;color:var(--muted);padding:4px 0">高级默认设置（默认 SOP 已预选，无需修改）</summary><div style="margin-top:8px">${pwCard('默认设置','新建需求时自动带上的流程',pwPill('已预选','ok'),`${pwField('默认 SOP',pwSelect(projectDefaultSOPField(d)),{required:true})}${owner}`)}</div></details>`;
+  return projectWizardHeadHTML(w,'基本信息','选择 GitHub 仓库、直接上传代码压缩包，或填写项目名称即可创建。')+`<div class="pw-pane">${ghQuick}${archiveQuick}${identity}${defaults}</div>`;
 }
 function projectWizardRepoHint(url){
   const raw=String(url||'').trim(),info=raw?parseGongfengRepoURL(raw):null;
@@ -298,7 +331,7 @@ function projectWizardReposHTML(w){
     +`<div class="pw-row2">${pwField('主分支',`<input class="pw-input pw-mono" id="pwRepoBranch" name="repoBranch" value="${escapeHTML(w.repo.branch)}" placeholder="main" spellcheck="false">`,{for:'pwRepoBranch'})}${pwField('集成分支',`<input class="pw-input pw-mono" id="pwRepoIntegrate" name="repoIntegrate" value="${escapeHTML(w.repo.integrate)}" placeholder="可选" spellcheck="false">`,{for:'pwRepoIntegrate'})}</div>`
     +`<div><button type="button" class="pw-btn pw-btn-outline pw-btn-sm" data-pw-action="add-repo"${w.saving?' disabled':''}>＋ 添加仓库</button></div>`;
   return projectWizardHeadHTML(w,'代码仓库','Agent 执行 SOP 时会克隆这些仓库并在工作分支上提交。也可以直接上传本地代码压缩包（.zip / .tar.gz）自动建库。')
-    +`<div class="pw-pane"><p class="pw-note is-ok">✓ 项目「${escapeHTML(project.name||'')}」已创建。仓库或压缩包添加后立即生效，也可以先跳过。</p>${pwCard('绑定 Git 代码仓库','粘贴仓库地址，自动识别名称',pwPill(repos.length?`已绑定 ${repos.length} 个`:'未绑定',repos.length?'ok':''),body)}${pwCard('上传本地代码压缩包（零 Git 配置）','适合离线演示或内网项目，上传后自动解压并触发知识库扫描',pwPill('.zip / .tar.gz',''),`<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><input type="file" id="pwArchiveFile" accept=".zip,.tar.gz,.tgz" style="flex:1;min-width:180px;font-size:12.5px"><button type="button" class="pw-btn pw-btn-outline pw-btn-sm" data-pw-action="upload-archive"${w.saving?' disabled':''}>📦 上传压缩包并建库</button></div><div class="pw-hint">支持 .zip / .tar.gz / .tgz，上传后会自动绑定为项目默认代码仓库并启动后台知识库分析。</div>`)}</div>`;
+    +`<div class="pw-pane"><p class="pw-note is-ok">✓ 项目「${escapeHTML(project.name||'')}」已创建。仓库或压缩包添加后立即生效，也可以先跳过。</p>${pwCard('绑定 Git 代码仓库','粘贴仓库地址，自动识别名称',pwPill(repos.length?`已绑定 ${repos.length} 个`:'未绑定',repos.length?'ok':''),body)}${pwCard('上传本地代码压缩包（零 Git 配置）','适合离线演示或内网项目，上传后自动解压并触发知识库扫描',pwPill('.zip / .tar.gz',''),`<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><input type="file" id="pwArchiveFile" accept=".zip,.tar.gz,.tgz" style="flex:1;min-width:180px;font-size:12.5px"><button type="button" class="pw-btn pw-btn-outline pw-btn-sm" data-pw-action="upload-archive"${w.saving?' disabled':''}>上传压缩包并建库</button></div><div class="pw-hint">支持 .zip / .tar.gz / .tgz，上传后会自动绑定为项目默认代码仓库并启动后台知识库分析。</div>`)}</div>`;
 }
 function projectWizardPeoplePill(d){const count=projectPeopleIds(d).length;return pwPill(`${count} 位`,count>1?'ok':'',' data-pw-people-pill')}
 function projectWizardMembersHTML(w){
@@ -443,6 +476,7 @@ function bindProjectWizardHost(host){
     else if(action==='cancel'||action==='close')closeProjectWizard({force:w.step==='done'});
     else if(action==='add-repo')projectWizardAddRepo();
     else if(action==='upload-archive')projectWizardUploadArchive();
+    else if(action==='quick-upload-archive')projectWizardQuickUploadArchive();
     else if(action==='add-member')projectWizardAddMember();
     else if(action==='start')projectWizardStartIssues();
     else if(action==='settings')projectWizardOpenSettings();

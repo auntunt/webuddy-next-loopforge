@@ -368,6 +368,12 @@
           );
         })() : '') +
         '<form id="wbCreateReviewForm" class="wb-form">' +
+          ((d.issueId || d.runId)
+            ? '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px;font-size:12px">' +
+                (d.issueId ? '<span class="wb-badge info">已关联需求：' + esc(d.issueId) + '</span>' : '') +
+                (d.runId ? '<span class="wb-badge info">已关联运行：' + esc(d.runId.slice(0, 12)) + '</span>' : '') +
+              '</div>'
+            : '') +
           '<div class="wb-toolbar" style="gap:8px;flex-wrap:wrap">' +
             '<select name="repoPath" id="wbCrRepoSelect" style="flex:1;min-width:200px">' +
               '<option value="">选一个项目仓库…</option>' +
@@ -375,10 +381,10 @@
             '</select>' +
             '<input type="text" name="title" value="' + esc(d.title) + '" placeholder="一句话说明改了啥（可不填）" style="flex:1;min-width:200px">' +
             '<button type="submit" class="button primary" ' + (crState.runningAI ? 'disabled' : '') + '>' +
-              (crState.runningAI ? 'AI 正在审查…' : (isAuto ? '⚡ 一键审查最新改动' : '提交审查记录')) +
+              (crState.runningAI ? 'AI 正在审查…' : (isAuto ? '一键审查最新改动' : '提交审查记录')) +
             '</button>' +
           '</div>' +
-          '<details style="margin-top:10px"' + (!isAuto || d.diff || d.issueId || d.runId ? ' open' : '') + '>' +
+          '<details style="margin-top:10px"' + (!isAuto || d.diff ? ' open' : '') + '>' +
             '<summary style="cursor:pointer;font-size:12.5px;color:var(--muted,#6b7280)">高级选项（换 AI / 选分支 / 关联需求 / 粘贴 Diff）</summary>' +
             '<div style="margin-top:10px;display:flex;flex-direction:column;gap:10px">' +
               '<div class="wb-tabs" style="border:none;padding:0">' +
@@ -1011,20 +1017,20 @@
     if (hasUncovered) {
       compactDetailChips.push(
         '<details style="display:inline-block">' +
-          '<summary class="wb-badge unknown" style="cursor:pointer;list-style:none">⚠️ 未覆盖说明 ▾</summary>' +
+          '<summary class="wb-badge unknown" style="cursor:pointer;list-style:none">未覆盖说明 ▾</summary>' +
           '<div style="margin-top:6px">' + uncoveredWarnHTML + '</div>' +
         '</details>'
       );
     }
     if (r.round > 1 && r.delta) {
       compactDetailChips.push(
-        '<span class="wb-badge pass" title="第 ' + r.round + ' 轮复审差量">🔄 第' + r.round + '轮 · 已修 ' + (r.delta.fixedItems || []).length + ' · 仍存 ' + (r.delta.persistedItems || []).length + ' · 新增 ' + (r.delta.newItems || []).length + '</span>'
+        '<span class="wb-badge pass" title="第 ' + r.round + ' 轮复审差量">第' + r.round + '轮 · 已修 ' + (r.delta.fixedItems || []).length + ' · 仍存 ' + (r.delta.persistedItems || []).length + ' · 新增 ' + (r.delta.newItems || []).length + '</span>'
       );
     }
     if (r.carry && r.carry.length) {
       compactDetailChips.push(
         '<details style="display:inline-block">' +
-          '<summary class="wb-badge fail" style="cursor:pointer;list-style:none">📌 上轮待验证 (' + r.carry.length + ') ▾</summary>' +
+          '<summary class="wb-badge fail" style="cursor:pointer;list-style:none">上轮待验证 (' + r.carry.length + ') ▾</summary>' +
           '<div style="margin-top:6px">' + carryHTML + '</div>' +
         '</details>'
       );
@@ -1032,7 +1038,7 @@
     if (receiptHTML) {
       compactDetailChips.push(
         '<details style="display:inline-block">' +
-          '<summary class="wb-badge info" style="cursor:pointer;list-style:none">🪪 ' + (hasCurrentFb ? '签收凭证' : '自查记录') + ' ▾</summary>' +
+          '<summary class="wb-badge info" style="cursor:pointer;list-style:none">' + (hasCurrentFb ? '签收凭证' : '自查记录') + ' ▾</summary>' +
           '<div style="margin-top:6px">' + receiptHTML + '</div>' +
         '</details>'
       );
@@ -1049,9 +1055,9 @@
             '</div>' +
           '</div>' +
           '<div class="wb-actions" style="flex-wrap:wrap;gap:6px">' +
-            '<button type="button" class="button ghost small" id="wbCrJumpKB" title="右侧浮动展开业务说明">🗺️ 业务说明</button>' +
-            '<button type="button" class="button ghost small" id="wbCrJumpAutoTest" title="右侧浮动运行自动化验证">🧪 自动验证</button>' +
-            (r.projectId ? '<button type="button" class="button ghost small" id="wbCrJumpPreview" title="右侧浮动实时预览">🌐 实时预览</button>' : '') +
+            '<button type="button" class="button ghost small" id="wbCrJumpKB" title="右侧浮动展开业务说明">业务说明</button>' +
+            '<button type="button" class="button ghost small" id="wbCrJumpAutoTest" title="右侧浮动运行自动化验证">自动验证</button>' +
+            (r.projectId ? '<button type="button" class="button ghost small" id="wbCrJumpPreview" title="右侧浮动实时预览">实时预览</button>' : '') +
           '</div>' +
         '</div>' +
         '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:8px 10px;border-radius:10px;background:var(--bg-subtle,rgba(148,163,184,0.07));border:1px solid var(--line,#e2e8f0);margin-bottom:10px">' +

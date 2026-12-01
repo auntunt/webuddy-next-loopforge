@@ -112,7 +112,7 @@ async function renderWebuddyReviewApprovals(waitingRuns){
 function waitingNodeId(run){return run.status==='queued'?undefined:Object.keys(run.nodes||{}).find(id=>run.nodes[id]?.status==='waiting_approval')}
 function turnsExhausted(nr){const t=`${nr?.error||''} ${nr?.activity||''}`;return /max turns|轮次用尽|是否重试/i.test(t)}
 function humanContextFieldHTML(){
-  return `<label class="human-context-field"><span class="human-context-label">补充上下文（可选）</span><textarea data-human-context rows="3" placeholder="例如：报告里缺少性能数据，补充后再继续；或告诉 Agent 下一步要注意什么"></textarea></label>`;
+  return `<details class="human-context-toggle" style="margin:6px 0"><summary style="cursor:pointer;font-size:12px;color:var(--muted);user-select:none">＋ 补充上下文（可选）</summary><label class="human-context-field" style="margin-top:6px"><textarea data-human-context rows="2" placeholder="例如：补充验收环境、额外要求，或告诉 Agent 下一步要注意什么"></textarea></label></details>`;
 }
 function readHumanContext(fromEl){
   const root=fromEl?.closest?.('[data-human-context-root], .approval-callout, .ap-card, .issue-outcome, .node-inspector, .human-decision');
@@ -163,36 +163,42 @@ function humanGateSectionsHTML(nr,run,node){
     return `<div class="callout-section"><strong class="callout-label">说明</strong><p class="callout-text">${escapeHTML(nr?.error||'请确认是否重试本节点。不重试则本节点失败。')}</p></div>`;
   }
   const gate=nr?.gateResult;
-  const sections=[];
+  const primary=[];
+  const extra=[];
   if(gate){
     if(gate.actionRequired){
-      sections.push(`<div class="callout-section"><strong class="callout-label">需要确认</strong><p class="callout-text">${escapeHTML(gate.actionRequired)}</p></div>`);
+      primary.push(`<div class="callout-section"><strong class="callout-label">需要确认</strong><p class="callout-text">${escapeHTML(gate.actionRequired)}</p></div>`);
+    }else if(gate.summary){
+      primary.push(`<div class="callout-section"><strong class="callout-label">摘要</strong><p class="callout-text">${escapeHTML(gate.summary)}</p></div>`);
     }
     if(gate.reason){
-      sections.push(`<div class="callout-section"><strong class="callout-label">Agent 判断依据</strong><p class="callout-text">${escapeHTML(gate.reason)}</p></div>`);
+      extra.push(`<div class="callout-section"><strong class="callout-label">判断依据</strong><p class="callout-text">${escapeHTML(gate.reason)}</p></div>`);
     }
-    if(gate.summary){
-      sections.push(`<div class="callout-section"><strong class="callout-label">摘要</strong><p class="callout-text">${escapeHTML(gate.summary)}</p></div>`);
+    if(gate.actionRequired&&gate.summary){
+      extra.push(`<div class="callout-section"><strong class="callout-label">摘要</strong><p class="callout-text">${escapeHTML(gate.summary)}</p></div>`);
     }
     if(gate.findings&&gate.findings.length){
       const items=gate.findings.map(f=>`<li><b>${escapeHTML(f.title||'待确认项')}</b>${f.evidence?`<p>${escapeHTML(f.evidence)}</p>`:''}</li>`).join('');
-      sections.push(`<div class="callout-section"><strong class="callout-label">待确认项与证据</strong><ul class="callout-findings">${items}</ul></div>`);
+      extra.push(`<div class="callout-section"><strong class="callout-label">待确认项与证据 (${gate.findings.length})</strong><ul class="callout-findings">${items}</ul></div>`);
     }
   }
-  if(!sections.length&&node?.type==='approval'&&!nr?.error&&!nr?.feedback){
+  if(!primary.length&&!extra.length&&node?.type==='approval'&&!nr?.error&&!nr?.feedback){
     const why=approvalWaitReason(run,node.id);
-    if(why)sections.push(`<div class="callout-section"><strong class="callout-label">为什么需要人工确认</strong><p class="callout-text">${escapeHTML(why)}</p></div>`);
+    if(why)primary.push(`<div class="callout-section"><strong class="callout-label">为什么需要人工确认</strong><p class="callout-text">${escapeHTML(why)}</p></div>`);
   }
-  if(!sections.length){
+  if(!primary.length&&!extra.length){
     const err=nr?.error||nr?.feedback||'门禁未通过。请看产物和日志后决定。';
-    sections.push(`<div class="callout-section"><strong class="callout-label">判断依据</strong><p class="callout-text">${escapeHTML(err)}</p></div>`);
+    primary.push(`<div class="callout-section"><strong class="callout-label">判断依据</strong><p class="callout-text">${escapeHTML(err)}</p></div>`);
   }
-  return sections.join('');
+  const extraHTML=extra.length
+    ? `<details style="margin-top:6px"><summary style="cursor:pointer;font-size:12px;color:var(--muted);user-select:none">查看判断依据与证据明细 (${(gate?.findings?.length||0)?(gate.findings.length+' 项证据'):'展开'})</summary><div style="margin-top:6px">${extra.join('')}</div></details>`
+    : '';
+  return primary.join('')+extraHTML;
 }
 function humanDecisionPanelHTML(runId,nodeId,nr,node,nodes){
   if(cachedRun(runId)?.status==='queued')return '';
   const field=isScriptWorkflowNode(node)?'':humanContextFieldHTML();
-  return `<div class="human-decision" data-human-context-root><div class="human-gate-brief">${humanGateSectionsHTML(nr,cachedRun(runId),node)}</div>${field}<div class="ap-buttons">${waitingActionButtons(runId,nodeId,nr,node,nodes)}</div></div>`;
+  return `<div class="human-decision" data-human-context-root><div class="human-gate-brief">${humanGateSectionsHTML(nr,cachedRun(runId),node)}</div><div class="ap-buttons" style="margin-top:10px">${waitingActionButtons(runId,nodeId,nr,node,nodes)}</div>${field}</div>`;
 }
 function failedNodeId(run){
   const nodes=run?.workflowSnapshot?.nodes||[];

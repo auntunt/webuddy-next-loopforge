@@ -593,12 +593,12 @@
       <div class="wb-at-modal-mask" id="wbAtModalMask">
         <div class="wb-at-modal" role="dialog" aria-modal="true" aria-labelledby="wbAtCreateModalTitle">
           <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
-            <h2 id="wbAtCreateModalTitle" style="margin:0;font-size:17px;">✨ 用一句话新建页面验证用例</h2>
+            <h2 id="wbAtCreateModalTitle" style="margin:0;font-size:17px;">新建页面测试</h2>
             <button type="button" class="wb-at-btn" id="wbAtCloseModal" aria-label="关闭新建验证用例弹窗">关闭</button>
           </div>
-          ${atState.errorMsg ? `<div class="wb-at-banner err" role="alert" style="margin-bottom:12px"><span>⚠️ ${esc(atState.errorMsg)}</span></div>` : ''}
+          ${atState.errorMsg ? `<div class="wb-at-banner err" role="alert" style="margin-bottom:12px"><span>${esc(atState.errorMsg)}</span></div>` : ''}
           <p style="font-size:12.5px;color:var(--muted);margin:0 0 12px;line-height:1.55;">
-            填好测试地址和你要验证的功能，系统会自动用真机浏览器跑一遍并保存为可重复执行的验证用例。
+            填好测试地址和要验证的功能，系统会自动用真机浏览器跑一遍并保存为可重复执行的测试用例。
           </p>
           <form id="wbAtCreateForm">
             <div class="wb-at-field">
@@ -606,21 +606,21 @@
               <input id="wbAtTitle" name="title" value="${esc(d.title)}" placeholder="例如：登录后提交报销单并核验列表状态" required />
             </div>
             <div class="wb-at-field">
-              <label for="wbAtBaseUrl">目标站点地址 (URL)</label>
+              <label for="wbAtBaseUrl">测试地址 (URL)</label>
               <input id="wbAtBaseUrl" name="baseUrl" value="${esc(d.baseUrl)}" placeholder="https://your-app.example.com" required />
             </div>
             <div class="wb-at-field">
-              <label for="wbAtPreconditionUrl">前置登录态 / 角色状态直接注入路径（可选，跳过繁琐登录页直接进入业务态）</label>
+              <label for="wbAtPreconditionUrl">免登录快捷入口（可选）</label>
               <input id="wbAtPreconditionUrl" name="preconditionUrl" value="${esc(d.preconditionUrl)}" placeholder="例如：/auth/dev?id=1&to=admin" />
             </div>
             <div class="wb-at-field">
-              <label for="wbAtNaturalReq">自然语言验收场景描述（产技测一体契约）</label>
-              <textarea id="wbAtNaturalReq" name="naturalRequirement" rows="3" placeholder="描述要验证的页面核心流程、按钮交互或关键业务数据断言…">${esc(d.naturalRequirement)}</textarea>
+              <label for="wbAtNaturalReq">要验证的功能场景</label>
+              <textarea id="wbAtNaturalReq" name="naturalRequirement" rows="3" placeholder="描述要验证的核心流程、按钮操作或页面数据断言…">${esc(d.naturalRequirement)}</textarea>
             </div>
             <div class="wb-at-field">
               <label for="wbAtToggleSteps" style="display:flex;align-items:center;gap:6px;cursor:pointer;">
                 <input type="checkbox" id="wbAtToggleSteps" style="width:auto;" ${d.advancedSteps ? 'checked' : ''} />
-                <span>高级：查看或指定确定性原子步骤 JSON（留空则由 AI 自动探测真实页面 DOM 生成）</span>
+                <span>高级：手动指定步骤 JSON（留空则自动探测页面生成）</span>
               </label>
               ${
                 d.advancedSteps
@@ -630,7 +630,7 @@
             </div>
             <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:16px;">
               <button type="button" class="wb-at-btn" id="wbAtCancelBtn">取消</button>
-              <button type="submit" class="wb-at-btn primary" ${atState.busy ? 'disabled' : ''}>🚀 启动 Chrome 真机验证并固化 (Rev 1)</button>
+              <button type="submit" class="wb-at-btn primary" ${atState.busy ? 'disabled' : ''}>运行并保存用例</button>
             </div>
           </form>
         </div>
@@ -657,56 +657,55 @@
         <div class="wb-at-head">
           <div>
             <h1>
-              <span>自动化测试 · AI 固化与五步自愈工作台</span>
-              <span class="wb-at-pill ${chromeOK ? 'ok' : ''}">${chromeOK ? '🟢 Chromium CDP 真机引擎就绪' : '⚡ HTTP+DOM 轻量引擎'}</span>
-              <span class="wb-at-pill info">🛡️ 自愈置信度门禁 ≥ 0.80</span>
+              <span>自动化测试</span>
+              <span class="wb-at-pill ${chromeOK ? 'ok' : ''}">${chromeOK ? 'Chromium 引擎就绪' : 'HTTP 轻量引擎'}</span>
             </h1>
-            <p>融合「AI 真机探索降噪 → 固化确定性脚本（日常 0-Token 秒级回归）→ 失败触发五步诊断与三维控件身份证自愈 → 快照回滚与判例库自动沉淀」，一人指挥数字员工跑通验收闭环，异常才找人拍板。</p>
+            <p>用真机浏览器自动跑通核心页面流程，页面小改版自动适配，异常直接截图并支持一键转缺陷单。</p>
           </div>
           <div class="wb-at-actions">
             <button class="wb-at-btn" id="wbAtRefreshBtn" ${atState.busy ? 'disabled' : ''}>刷新</button>
-            <button class="wb-at-btn" id="wbAtRunSuiteBtn" ${atState.busy || !atState.cases.length ? 'disabled' : ''}>▶ 一键全量回归 (0 Token)</button>
-            <button class="wb-at-btn primary" id="wbAtOpenCreateBtn" ${atState.busy ? 'disabled' : ''}>✨ AI 自然语言生成并真机固化</button>
+            <button class="wb-at-btn" id="wbAtRunSuiteBtn" ${atState.busy || !atState.cases.length ? 'disabled' : ''}>跑全部测试</button>
+            <button class="wb-at-btn primary" id="wbAtOpenCreateBtn" ${atState.busy ? 'disabled' : ''}>新建页面测试</button>
           </div>
         </div>
 
-        ${atState.busy ? `<div class="wb-at-banner busy"><span>⏳ ${esc(atState.busyText)}</span></div>` : ''}
-        ${window.__wbPendingReviewId ? `<div class="wb-at-banner info"><span>🔗 本次运行将自动关联至代码审查 <code>${esc(window.__wbPendingReviewId)}</code> 的三合一交付证据卡（执行一次后自动清空）</span><button class="wb-at-btn" id="wbAtCancelLinkReview" style="padding:2px 8px;">取消关联</button></div>` : ''}
+        ${atState.busy ? `<div class="wb-at-banner busy"><span>${esc(atState.busyText)}</span></div>` : ''}
+        ${window.__wbPendingReviewId ? `<div class="wb-at-banner info"><span>本次运行将自动关联至代码审查 <code>${esc(window.__wbPendingReviewId)}</code> 的交付证据（执行一次后自动清空）</span><button class="wb-at-btn" id="wbAtCancelLinkReview" style="padding:2px 8px;">取消关联</button></div>` : ''}
         ${atState.toastMsg ? `<div class="wb-at-banner ok"><span>${esc(atState.toastMsg)}</span><button class="wb-at-btn" id="wbAtClearToast" style="padding:2px 8px;">知道了</button></div>` : ''}
-        ${atState.errorMsg ? `<div class="wb-at-banner err"><span>⚠️ ${esc(atState.errorMsg)}</span></div>` : ''}
+        ${atState.errorMsg ? `<div class="wb-at-banner err"><span>${esc(atState.errorMsg)}</span></div>` : ''}
 
         <div class="wb-at-kpis">
           <div class="wb-at-kpi">
-            <div class="k-label">固化确定性用例</div>
+            <div class="k-label">测试用例</div>
             <div class="k-val">${m.totalCases}</div>
-            <div class="k-sub">带控件三维数字身份证</div>
+            <div class="k-sub">已保存的可复放用例</div>
           </div>
           <div class="wb-at-kpi">
-            <div class="k-label">0-Token 极速回归次数</div>
+            <div class="k-label">已执行次数</div>
             <div class="k-val">${m.zeroTokenRuns}</div>
-            <div class="k-sub">日常回归零大模型开销</div>
+            <div class="k-sub">确定性脚本复放</div>
           </div>
           <div class="wb-at-kpi">
-            <div class="k-label">综合回归通过率</div>
+            <div class="k-label">回归通过率</div>
             <div class="k-val">${m.passRate}%</div>
-            <div class="k-sub">真机截图与契约断言</div>
+            <div class="k-sub">页面截图与业务断言</div>
           </div>
           <div class="wb-at-kpi">
-            <div class="k-label">五步诊断自愈成功</div>
+            <div class="k-label">自动适配修复</div>
             <div class="k-val" style="color:#d97706;">${m.healedRuns}</div>
-            <div class="k-sub">跨页防火墙 + 快照可回滚</div>
+            <div class="k-sub">保留快照可随时回滚</div>
           </div>
           <div class="wb-at-kpi">
-            <div class="k-label">沉淀上下文判例库</div>
+            <div class="k-label">已沉淀规则</div>
             <div class="k-val" style="color:#2563eb;">${m.precedentsCount}</div>
-            <div class="k-sub">聊天框可发 /test 秒跑</div>
+            <div class="k-sub">对话中发 /test 可触发</div>
           </div>
         </div>
 
         <div class="wb-at-tabs">
-          <button class="wb-at-tab ${atState.tab === 'cases' ? 'active' : ''}" data-at-tab="cases">固化用例与控件画像 (${atState.cases.length})</button>
-          <button class="wb-at-tab ${atState.tab === 'runs' ? 'active' : ''}" data-at-tab="runs">执行与五步自愈轨迹 (${atState.runs.length})</button>
-          <button class="wb-at-tab ${atState.tab === 'precedents' ? 'active' : ''}" data-at-tab="precedents">上下文判例资产 (${atState.precedents.length})</button>
+          <button class="wb-at-tab ${atState.tab === 'cases' ? 'active' : ''}" data-at-tab="cases">测试用例 (${atState.cases.length})</button>
+          <button class="wb-at-tab ${atState.tab === 'runs' ? 'active' : ''}" data-at-tab="runs">执行记录 (${atState.runs.length})</button>
+          <button class="wb-at-tab ${atState.tab === 'precedents' ? 'active' : ''}" data-at-tab="precedents">沉淀规则 (${atState.precedents.length})</button>
         </div>
 
         ${

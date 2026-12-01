@@ -1575,7 +1575,7 @@ export default function QuickAccessWizard({
                 cursor: "pointer",
               }}
             >
-              <div style={{ fontWeight: 700, fontSize: 14, marginBottom: 3 }}>🔗 添加 Git 仓库</div>
+              <div style={{ fontWeight: 700, fontSize: 14, marginBottom: 3 }}>添加 Git 仓库</div>
               <div style={{ fontSize: 12, color: "var(--muted, #5f6368)" }}>
                 粘贴 GitHub / GitLab / SSH 地址
               </div>
@@ -1595,9 +1595,9 @@ export default function QuickAccessWizard({
                 cursor: "pointer",
               }}
             >
-              <div style={{ fontWeight: 700, fontSize: 14, marginBottom: 3 }}>📦 拖入代码压缩包</div>
+              <div style={{ fontWeight: 700, fontSize: 14, marginBottom: 3 }}>上传代码压缩包</div>
               <div style={{ fontSize: 12, color: "var(--muted, #5f6368)" }}>
-                直接上传 .zip / .tar.gz 代码包
+                拖入或选择 .zip / .tar.gz 代码包
               </div>
             </button>
           </div>
@@ -1631,7 +1631,7 @@ export default function QuickAccessWizard({
                     ? "2px dashed var(--accent, #684ce9)"
                     : "1.5px dashed var(--border, #cbd5e1)",
                   borderRadius: 12,
-                  padding: "30px 18px",
+                  padding: "28px 18px",
                   textAlign: "center",
                   cursor: "pointer",
                   background: archiveDragging
@@ -1649,7 +1649,6 @@ export default function QuickAccessWizard({
                     if (f) pickArchiveFile(f);
                   }}
                 />
-                <div style={{ fontSize: 30, marginBottom: 6 }}>📦</div>
                 <div style={{ fontWeight: 600, fontSize: 14, color: "var(--text, #191c1f)" }}>
                   {archiveFile
                     ? `已选择：${archiveFile.name} (${(archiveFile.size / (1024 * 1024)).toFixed(2)} MB)`
