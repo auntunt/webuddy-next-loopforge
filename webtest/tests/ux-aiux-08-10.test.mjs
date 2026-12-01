@@ -105,6 +105,7 @@ test('AIUX 08: floating live bar aggregates SOP runs, uses dark-safe theme token
         status: 200,
         json: async () => ([
           { id: 'run-wait-1', status: 'waiting', workflowName: '需求交付 SOP', projectId: 'p1' },
+          { id: 'run-ws-1', status: 'waiting', kind: 'workspace', workflowId: 'conversation-workspace', workflowName: 'conversation-workspace', projectId: 'p2' },
         ]),
       };
     }
@@ -116,6 +117,7 @@ test('AIUX 08: floating live bar aggregates SOP runs, uses dark-safe theme token
   const panelText = document.querySelector('#wbFloatingDock')?.textContent || '';
   assert.match(panelText, /知识库增量更新/);
   assert.match(panelText, /需求交付 SOP/, 'floating bar must surface waiting SOP runs');
+  assert.doesNotMatch(panelText, /conversation-workspace/, 'floating bar must exclude chat workspace runs from waiting approvals');
   assert.match(panelText, /旧任务已完成/);
 
   // Click clear done while running task is still active -> done item must disappear from expanded panel

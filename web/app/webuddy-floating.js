@@ -209,24 +209,36 @@
 
       const activeSopRuns = [];
       const runsArr = Array.isArray(runsRes) ? runsRes : (Array.isArray(runsRes?.runs) ? runsRes.runs : (window.state?.data?.runs || []));
+      const projectsList = window.state?.data?.projects || [];
+      const currentUid = Number(window.state?.currentUser?.id || 0);
       const nowMs = Date.now();
       runsArr.forEach(r => {
         if (!r || !r.id) return;
+        // Exclude chat workspaces and group collaboration sessions (matches approvals.js)
+        if (r.kind === 'workspace' || r.workflowId === 'conversation-workspace' || r.workflowSnapshot?.collaborationMode === 'group') return;
         const st = String(r.status || '');
-        const isRunning = st === 'running' || st === 'queued';
-        const isWaiting = st === 'waiting' || st === 'waiting_approval';
+        const isRunning = (st === 'running' || st === 'queued') && !r.pauseRequested;
+        const hasNodesObj = r.nodes && typeof r.nodes === 'object' && Object.keys(r.nodes).length > 0;
+        const hasWaitingNode = !hasNodesObj || Object.values(r.nodes).some(n => n && n.status === 'waiting_approval');
+        const respUid = Number(r.executionContext?.responsibleUserId || 0);
+        const ownerOk = !currentUid || respUid === 0 || respUid === currentUid;
+        const isWaiting = (st === 'waiting' || st === 'waiting_approval') && !r.pauseRequested && hasWaitingNode && ownerOk;
         const updatedMs = r.updatedAt ? Date.parse(r.updatedAt) : (r.createdAt ? Date.parse(r.createdAt) : 0);
         const isRecentFailed = st === 'failed' && (!updatedMs || (nowMs - updatedMs) < 30 * 60 * 1000);
         if (!isRunning && !isWaiting && !isRecentFailed) return;
         const elapsed = r.createdAt ? Math.max(0, Math.floor((nowMs - Date.parse(r.createdAt)) / 1000)) : 0;
+        const pid = r.projectId || r.executionContext?.projectId || '';
+        const projObj = projectsList.find(p => p.id === pid);
+        const projLabel = projObj ? projObj.name : (pid || 'SOP');
         activeSopRuns.push({
           id: 'sop-run-' + r.id,
+          runId: r.id,
           kind: 'sop_run',
-          projectId: r.projectId || r.executionContext?.projectId || '',
-          projectName: r.projectId || r.executionContext?.projectId || 'SOP',
+          projectId: pid,
+          projectName: projLabel,
           title: 'SOP：' + (r.workflowName || r.workflowId || r.input || r.id.slice(-8)),
           status: isRunning ? 'running' : (isWaiting ? 'waiting' : 'error'),
-          progress: isRunning ? 'SOP 流程执行中' : (isWaiting ? '等待人工审批 / 确认' : (r.error || 'SOP 执行失败，请前往处理')),
+          progress: isRunning ? 'SOP 流程执行中' : (isWaiting ? '等待人工审批 / 确认（点击直达）' : (r.error || 'SOP 执行失败，请前往处理')),
           urlHash: isWaiting ? '#/approvals' : '#/runs/' + encodeURIComponent(r.id),
           elapsedSec: isRunning ? elapsed : 0,
         });
@@ -313,7 +325,7 @@
           (t.detail ? '<div class="wb-live-item-detail">' + esc(t.detail) + '</div>' : '') +
           '<div style="display:flex;justify-content:space-between;align-items:center;gap:6px">' +
             '<span class="wb-live-item-meta">' + esc(t.projectName || t.projectId || '') + '</span>' +
-            (t.urlHash ? '<button type="button" class="wb-live-jump-btn" data-wb-jump="' + esc(t.urlHash) + '">前往查看 ↗</button>' : '') +
+            (t.urlHash ? '<button type="button" class="wb-live-jump-btn" data-wb-jump="' + esc(t.urlHash) + '" data-wb-project="' + esc(t.projectId || '') + '" data-wb-run="' + esc(t.runId || '') + '">前往查看 ↗</button>' : '') +
           '</div>' +
         '</div>'
       );
@@ -343,7 +355,25 @@
     host.querySelectorAll('[data-wb-jump]').forEach(btn => {
       btn.addEventListener('click', () => {
         const hash = btn.getAttribute('data-wb-jump');
+        const targetPid = btn.getAttribute('data-wb-project') || '';
+        const targetRun = btn.getAttribute('data-wb-run') || '';
+        if (targetPid && window.state && window.state.projectFilter !== targetPid) {
+          const switcher = document.getElementById('projectSwitcher') || document.getElementById('projectFilter');
+          if (switcher && [...switcher.options].some(o => o.value === targetPid)) {
+            switcher.value = targetPid;
+            switcher.dispatchEvent(new Event('change', { bubbles: true }));
+          } else {
+            window.state.projectFilter = targetPid;
+            try { localStorage.setItem('agentflow.activeProject', targetPid); } catch (_) {}
+          }
+        }
         if (hash) location.hash = hash;
+        if (hash === '#/approvals') {
+          if (typeof window.switchView === 'function') window.switchView('approvals');
+          if (targetRun && typeof window.focusApprovalRunCard === 'function') {
+            setTimeout(() => window.focusApprovalRunCard(targetRun), 260);
+          }
+        }
         fState.mode = 'minimized';
         renderDock();
       });

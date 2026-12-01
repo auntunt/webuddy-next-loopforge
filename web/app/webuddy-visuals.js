@@ -898,6 +898,61 @@
           '</div>'
         : '';
 
+      // API -> Business Flow -> Data Table (CRUD) lineage matched to this statechart
+      const ov = (opts && opts.overview) || {};
+      const allFlows = Array.isArray(ov.flows) ? ov.flows : [];
+      const crudList = Array.isArray(ov.crudMatrix) ? ov.crudMatrix : [];
+      const crudByFlow = new Map();
+      crudList.forEach(c => {
+        if (c && c.flowName) crudByFlow.set(String(c.flowName), c.tables || {});
+      });
+      const chartTokens = [chart.domain, chart.title, chart.id]
+        .filter(Boolean)
+        .map(s => String(s).toLowerCase());
+      let matchedFlows = allFlows.filter(f => {
+        const hay = ((f.domain || '') + ' ' + (f.name || '') + ' ' + (f.trigger || '') + ' ' + (f.file || '')).toLowerCase();
+        return chartTokens.some(tok => tok.length >= 2 && hay.includes(tok));
+      });
+      const isGlobalFallback = matchedFlows.length === 0 && allFlows.length > 0;
+      if (isGlobalFallback) matchedFlows = allFlows.slice(0, 8);
+      else matchedFlows = matchedFlows.slice(0, 12);
+
+      const apiDataFlowHTML = matchedFlows.length
+        ? '<div class="wb-panel">' +
+            '<div class="wb-item-top" style="margin-bottom:8px">' +
+              '<div><h3 style="margin:0">🔌 接口到数据流向（入口接口 → 业务逻辑 → 数据表读写）</h3>' +
+              '<p class="wb-subtitle" style="margin:2px 0 0">' + (isGlobalFallback ? '展示项目核心接口到数据表读写链路（点击代码定位可直接查看源码）' : '已按当前业务域「' + esc(chart.domain || chart.title) + '」关联 ' + matchedFlows.length + ' 条接口与数据流') + '</p></div>' +
+            '</div>' +
+            '<div style="display:flex;flex-direction:column;gap:8px">' +
+              matchedFlows.map(f => {
+                const tblMap = crudByFlow.get(String(f.name || '')) || {};
+                const tblEntries = Object.entries(tblMap);
+                const tblBadges = tblEntries.length
+                  ? tblEntries.map(([tb, ops]) => {
+                      const opStr = Array.isArray(ops) ? ops.join('/') : String(ops || 'R');
+                      return '<span class="wb-badge pass" style="font-size:11px">🗄️ ' + esc(tb) + ' (' + esc(opStr) + ')</span>';
+                    }).join(' ')
+                  : (Array.isArray(f.tables) && f.tables.length
+                      ? f.tables.map(tb => '<span class="wb-badge pass" style="font-size:11px">🗄️ ' + esc(tb) + '</span>').join(' ')
+                      : '<span class="wb-meta">纯内存 / 外部调用</span>');
+                const loc = f.file ? (f.file + (f.line ? ':' + f.line : '')) : '';
+                return (
+                  '<div class="wb-finding-card" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:space-between;padding:10px 12px">' +
+                    '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;flex:1">' +
+                      '<span class="wb-badge info" style="font-family:monospace;font-size:11.5px">' + esc(f.trigger || f.domain || '入口') + '</span>' +
+                      '<span style="color:var(--muted,#94a3b8);font-weight:700">→</span>' +
+                      '<strong style="font-size:12.5px">' + esc(f.name) + '</strong>' +
+                      '<span style="color:var(--muted,#94a3b8);font-weight:700">→</span>' +
+                      '<span style="display:inline-flex;gap:5px;flex-wrap:wrap">' + tblBadges + '</span>' +
+                    '</div>' +
+                    (loc ? '<button type="button" class="button ghost small" data-sc-rule-where="' + esc(loc) + '" data-sc-rule-label="' + esc(f.name) + '">⌖ ' + esc(loc) + '</button>' : '') +
+                  '</div>'
+                );
+              }).join('') +
+            '</div>' +
+          '</div>'
+        : '';
+
       const scaledW = Math.round(W * scState.zoom);
       const scaledH = Math.round(H * scState.zoom);
 
@@ -913,6 +968,7 @@
               '<div class="wb-item-top" style="margin-bottom:10px">' +
                 '<div><h3 style="margin:0">' + esc(chart.title) + '</h3><p class="wb-subtitle" style="margin:2px 0 0">' + esc(chart.sourceLabel) + ' · 点击任意状态节点精准定位代码行</p></div>' +
                 '<div class="wb-actions">' +
+                  '<button type="button" class="button primary small" id="wbScWalkBtn">' + (scState.walking ? '⏹ 停止演示' : '▶ 走一遍') + '</button>' +
                   '<button type="button" class="button ghost small" id="wbScZoomOut" title="缩小">−</button>' +
                   '<span class="wb-meta">' + Math.round(scState.zoom * 100) + '%</span>' +
                   '<button type="button" class="button ghost small" id="wbScZoomIn" title="放大">+</button>' +
@@ -934,6 +990,7 @@
               '</div>' +
             '</div>' +
             pinHTML +
+            apiDataFlowHTML +
             transitionsHTML +
             (rules.length
               ? '<div class="wb-panel">' +
@@ -959,12 +1016,45 @@
           if (next) { next.focus(); if (caret != null) next.setSelectionRange(caret, caret); }
         });
       }
+      container.querySelector('#wbScWalkBtn')?.addEventListener('click', () => {
+        if (scState.walkTimer) {
+          clearInterval(scState.walkTimer);
+          scState.walkTimer = null;
+          scState.walking = false;
+          draw();
+          return;
+        }
+        if (!nodes.length) return;
+        scState.walking = true;
+        let idx = 0;
+        scState.selectedNodeId = nodes[0].id;
+        draw();
+        scState.walkTimer = setInterval(() => {
+          if (!container.isConnected) {
+            clearInterval(scState.walkTimer);
+            scState.walkTimer = null;
+            scState.walking = false;
+            return;
+          }
+          idx++;
+          if (idx >= nodes.length) {
+            clearInterval(scState.walkTimer);
+            scState.walkTimer = null;
+            scState.walking = false;
+            draw();
+            return;
+          }
+          scState.selectedNodeId = nodes[idx].id;
+          draw();
+        }, 1100);
+      });
       container.querySelector('#wbScZoomOut')?.addEventListener('click', () => { scState.zoom = Math.max(0.55, +(scState.zoom - 0.15).toFixed(2)); draw(); });
       container.querySelector('#wbScZoomIn')?.addEventListener('click', () => { scState.zoom = Math.min(1.6, +(scState.zoom + 0.15).toFixed(2)); draw(); });
       container.querySelector('#wbScZoomReset')?.addEventListener('click', () => { scState.zoom = 1; draw(); });
 
       container.querySelectorAll('[data-sc-chart]').forEach(btn => {
         btn.addEventListener('click', () => {
+          if (scState.walkTimer) { clearInterval(scState.walkTimer); scState.walkTimer = null; scState.walking = false; }
           scState.selectedChartId = btn.dataset.scChart;
           scState.selectedNodeId = '';
           scState.pinpoint = null;

@@ -1000,8 +1000,8 @@
       '</select>' +
       (kbState.repos.length === 0 ? '<button type="button" class="button primary" id="wbKbGotoNewProjBtn">⚡ 新建项目并绑定仓库 →</button>' : '');
 
+    const scCount = (kbState.statecharts && Array.isArray(kbState.statecharts.charts)) ? kbState.statecharts.charts.length : 0;
     const extraTabs = [
-      { id: 'statecharts', label: '业务状态图' },
       { id: 'er', label: '数据 ER 图' },
       { id: 'flows', label: '业务流程列表' },
       { id: 'tables', label: '数据表清单' },
@@ -1014,7 +1014,7 @@
     root.innerHTML =
       '<div class="wb-page">' +
         '<div class="wb-header">' +
-          '<div><h1>知识库</h1><p class="wb-subtitle">看架构、查改动影响、问业务逻辑，3 秒定位到代码。</p></div>' +
+          '<div><h1>知识库</h1><p class="wb-subtitle">看架构、业务状态与数据流、查改动影响、问业务逻辑，3 秒定位到代码。</p></div>' +
           '<div class="wb-toolbar">' +
             repoSelectHTML +
             '<button type="button" class="button ' + (ov.built ? 'ghost' : 'primary') + '" id="wbKbScanBtn" ' + (kbState.scanning ? 'disabled' : '') + '>' + (kbState.scanning ? '扫描中…' : (ov.built ? '更新图谱' : '⚡ 扫描图谱')) + '</button>' +
@@ -1029,6 +1029,7 @@
         '</div>' +
         '<div class="wb-tabs" style="align-items:center">' +
           '<button type="button" class="wb-tab ' + (kbState.tab === 'blueprint' ? 'active' : '') + '" data-kb-tab="blueprint">🗺️ 看架构</button>' +
+          '<button type="button" class="wb-tab ' + (kbState.tab === 'statecharts' ? 'active' : '') + '" data-kb-tab="statecharts">🔀 业务状态与数据流' + (scCount ? ' (' + scCount + ')' : '') + '</button>' +
           '<button type="button" class="wb-tab ' + (kbState.tab === 'impact' ? 'active' : '') + '" data-kb-tab="impact">💥 查改动影响</button>' +
           '<button type="button" class="wb-tab ' + (kbState.tab === 'chain' ? 'active' : '') + '" data-kb-tab="chain">❓ 问业务链路</button>' +
           '<button type="button" class="wb-tab ' + (kbState.tab === 'shared' ? 'active' : '') + '" data-kb-tab="shared">🌐 团队共享知识</button>' +
@@ -1403,6 +1404,7 @@
     if (kbState.tab === 'statecharts' && window.WebuddyVisuals) {
       window.WebuddyVisuals.renderStatechartsView(root.querySelector('#wbStatechartsMount'), kbState.statecharts, {
         repoPath: kbState.repoPath,
+        overview: ov,
       });
     }
   }
