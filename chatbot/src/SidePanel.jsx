@@ -418,7 +418,10 @@ export default function SidePanel({
       )
     )
       return;
-    const timer = setInterval(() => void load(), 4000);
+    const timer = setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      void load();
+    }, 4000);
     return () => clearInterval(timer);
   }, [
     projectId,

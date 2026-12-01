@@ -1474,7 +1474,7 @@
   // Live incremental refresh while background KB batch analysis is running,
   // so completed module cards appear in real time instead of staying frozen until the whole batch finishes.
   setInterval(async () => {
-    if (!kbState.batchRunning || !kbState.repoPath) return;
+    if (document.hidden || !kbState.batchRunning || !kbState.repoPath) return;
     const root = document.getElementById('knowledgebaseRoot');
     if (!root || root.offsetParent === null) return;
     // Never wipe user input while they are actively typing in a form/search field inside KB.

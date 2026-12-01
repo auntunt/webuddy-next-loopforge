@@ -1295,6 +1295,7 @@ export function useChat() {
   }
   async function rename(id, title) {
     const prevSessions = sessions;
+    const prevSession = sessionRef.current;
     setSessions((list) =>
       list.map((s) => (s.id === id ? { ...s, title, displayTitle: title, titleEdited: true } : s)),
     );
@@ -1309,6 +1310,9 @@ export function useChat() {
       return true;
     } catch (e) {
       setSessions(prevSessions);
+      if (id === currentId.current && prevSession && prevSession.id === id) {
+        setSession(prevSession);
+      }
       setError(e.message);
       return false;
     }
@@ -1328,12 +1332,15 @@ export function useChat() {
     }
   }
   async function remove(id) {
+    const prevSessions = sessions;
+    setSessions((list) => list.filter((s) => s.id !== id));
+    if (id === currentId.current) newChat();
     try {
       await api(sessionPath(id), { method: "DELETE" });
       saveOptions(`model.${id}`, null);
-      if (id === currentId.current) newChat();
-      await refreshSessions();
+      void refreshSessions().catch(() => {});
     } catch (e) {
+      setSessions(prevSessions);
       setError(e.message);
     }
   }

@@ -170,6 +170,7 @@ function NodeConversation({ run, node, definition, onPreview }) {
     loadRef.current = load;
     void load();
     const timer = setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
       if (
         !["succeeded", "failed", "skipped", "canceled", "cancelled"].includes(
           statusRef.current,

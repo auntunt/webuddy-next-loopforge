@@ -171,21 +171,25 @@ function renderIssues(){
   const emptyHint=state.issueRunFilter==='attention'?'待确认澄清结论、门禁失败、运行失败或已中断的工作项会显示在这里。':state.issueRunFilter==='mr'?'已提 MR 但还没合入的需求会显示在这里。':'从 GitHub 同步，或在本平台新建需求。';
   const keyWidth=issueKeyColumnWidth(paged.items);
   const pager=pagerHTML('issues',paged)||(paged.total?`<nav class="pager pager-summary" aria-label="分页"><span class="pager-meta">共 ${paged.total} 条</span></nav>`:'');
-  const hasActiveFilter=!!(state.issueQuery||state.issueStatusFilter||state.issueAssigneeFilter||state.sourceFilter||(state.issueRunFilter&&state.issueRunFilter!=='all'));
+  const hasActiveFilter=!!(state.issueQuery||state.issueStatusFilter||state.issueAssigneeFilter||state.sourceFilter||state.issueRunFilter);
   const emptyCTA=hasActiveFilter
     ? `<button type="button" class="button ghost small" id="resetIssueFiltersBtn" style="margin-top:8px">清空筛选条件</button>`
     : `<button type="button" class="button primary small" id="emptyNewIssueBtn" style="margin-top:8px">+ 新建需求</button>`;
   board.innerHTML=`<div class="issue-table-card"><div class="issue-table-scroll"><div class="issue-table${state.issueSelectionMode?' issue-table-selectable':''}" data-page-anchor="issues" style="--issue-col-key:${keyWidth}"><div class="issue-table-row issue-table-head" role="row">${state.issueSelectionMode?`<div class="issue-select-cell">${issueSelectAllCheckbox('全选本页可删除的需求')}</div>`:''}<span>编号</span><span>标题</span><span>来源</span><span>责任人</span><span>仓库</span><span>优先级</span><span>关联 SOP</span><span>当前环节</span><span>进度</span><span>操作</span></div><div class="issue-table-body">${paged.items.map(issueRow).join('')||`<div class="issue-table-empty">${huiIcon('search')}<b>${emptyTitle}</b><p>${emptyHint}</p>${emptyCTA}</div>`}</div></div></div>${pager}</div>`;
   board.querySelector('#resetIssueFiltersBtn')?.addEventListener('click',()=>{
-    state.issueQuery='';state.issueStatusFilter='';state.issueAssigneeFilter='';state.sourceFilter='';state.issueRunFilter='all';
-    if($('#issueSearch'))$('#issueSearch').value='';
-    if($('#issueStatusFilter'))$('#issueStatusFilter').value='';
-    if($('#issueAssigneeFilter'))$('#issueAssigneeFilter').value='';
-    if($('#sourceFilter'))$('#sourceFilter').value='';
-    if($('#issueRunFilter'))$('#issueRunFilter').value='all';
+    state.issueQuery='';state.issueStatusFilter='';state.issueAssigneeFilter='';state.sourceFilter='';state.issueRunFilter='';
+    ['#issueSearch','#issueStatusFilter','#issueAssigneeFilter','#sourceFilter','#issueRunFilter'].forEach(sel=>{
+      const el=$(sel);
+      if(!el)return;
+      el.value='';
+      window.HuiSelect?.sync?.(el);
+    });
     resetListPage('issues');renderIssues();
   });
-  board.querySelector('#emptyNewIssueBtn')?.addEventListener('click',()=>{if(typeof openIssue==='function')openIssue(null)});
+  board.querySelector('#emptyNewIssueBtn')?.addEventListener('click',()=>{
+    if(typeof openRequirementWizard==='function')openRequirementWizard();
+    else if(typeof openIssue==='function')openIssue(null);
+  });
   $$('.issue-table-row[data-id]').forEach(el=>el.onclick=()=>openIssueDetail(el.dataset.id));
   bindIssueRowActions(board);
   bindPager(board);

@@ -402,7 +402,7 @@
         refreshFloating().finally(scheduleFloatingPoll);
         try {
           window.dispatchEvent(new CustomEvent('webuddy:sse-event', { detail: payload }));
-          const frame = document.getElementById('wbNativeChatFrame');
+          const frame = document.getElementById('chatNextFrame');
           if (frame && frame.contentWindow) {
             frame.contentWindow.postMessage({ type: 'webuddy-sse-event', event: payload }, location.origin);
           }

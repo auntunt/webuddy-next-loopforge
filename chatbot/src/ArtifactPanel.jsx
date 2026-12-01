@@ -178,7 +178,7 @@ function OperationPreview({ artifact, runs }) {
   );
 }
 
-export default function ArtifactPanel({
+function ArtifactPanel({
   artifacts,
   runs,
   selected,
@@ -813,3 +813,5 @@ export default function ArtifactPanel({
     </>
   );
 }
+
+export default memo(ArtifactPanel);

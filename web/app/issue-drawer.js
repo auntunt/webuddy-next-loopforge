@@ -199,7 +199,9 @@ function renderIssueDetailTab(){
   $('#issueDetailKey').textContent=issueKeyLabel(issue);
   $('#issueDetailTitle').textContent=issue.title||'';
   const priOpts=['urgent','high','medium','low'].map(p=>`<option value="${p}"${(issue.priority||'medium')===p?' selected':''}>${escapeHTML(issuePriorityLabel(p))}</option>`).join('');
-  const stOpts=[['open','待开始'],['in_progress','进行中'],['done','已完成']].map(([v,l])=>`<option value="${v}"${(issue.status||'open')===v?' selected':''}>${l}</option>`).join('');
+  const statusList=(typeof issueStatuses!=='undefined'&&Array.isArray(issueStatuses)&&issueStatuses.length)?issueStatuses:[['backlog','待规划'],['todo','待开始'],['in_progress','进行中'],['in_review','待验收'],['done','已完成'],['blocked','已阻塞'],['cancelled','已取消'],['closed','已关闭']];
+  const curStatus=issue.status||'backlog';
+  const stOpts=statusList.map(([v,l])=>`<option value="${escapeHTML(v)}"${curStatus===v?' selected':''}>${escapeHTML(typeof issueStatusLabel==='function'?issueStatusLabel(v):l)}</option>`).join('');
   $('#issueDetailSubtitle').innerHTML=`<span>${escapeHTML(project?.name||'—')}</span> · <select id="issueInlinePriority" class="select" aria-label="快捷修改优先级" style="height:24px;padding:0 6px;font-size:12px;width:auto;display:inline-block">${priOpts}</select> · <select id="issueInlineStatus" class="select" aria-label="快捷修改状态" style="height:24px;padding:0 6px;font-size:12px;width:auto;display:inline-block">${stOpts}</select> · <span>更新于 ${escapeHTML(new Date(issue.updatedAt).toLocaleString())}</span> <button type="button" class="button ghost small" data-open-issue-group="${escapeHTML(issue.id)}" style="margin-left:8px;padding:2px 9px;font-size:11.5px">需求协作群</button>`;
   $('#issueDetailSubtitle').querySelector('[data-open-issue-group]')?.addEventListener('click',()=>openIssueGroupRoom(issue.id));
   const inlineSave=async(field,val)=>{

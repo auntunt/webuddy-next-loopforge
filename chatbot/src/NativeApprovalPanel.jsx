@@ -31,7 +31,10 @@ export default function NativeApprovalPanel({ chat, onChange }) {
       }
     }
     void refresh();
-    const timer = setInterval(refresh, 1000);
+    const timer = setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      void refresh();
+    }, 1000);
     return () => {
       closed = true;
       clearInterval(timer);

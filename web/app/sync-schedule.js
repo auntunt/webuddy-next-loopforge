@@ -673,7 +673,7 @@ function startScheduleJobPoll(){
   }
   if(scheduleJobPollTimer)return;
   scheduleJobPollTimer=setInterval(async()=>{
-    if(startScheduleJobPoll.checking)return;
+    if(document.hidden||startScheduleJobPoll.checking)return;
     startScheduleJobPoll.checking=true;
     try{
       const prev=state.data.scheduleJobs||[];

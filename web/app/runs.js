@@ -111,7 +111,7 @@ function startPollingFallback(id){
       if(['succeeded','failed','cancelled'].includes(run.status)){stop();renderRuns()}
     }catch{}finally{busy=false}
   };
-  const timer=setInterval(tick,4000);state.poll=timer;tick();
+  const timer=setInterval(()=>{if(!document.hidden)tick()},4000);state.poll=timer;tick();
 }
 function sortRunsDescending(runs){
   if(!Array.isArray(runs))return [];

@@ -826,12 +826,14 @@
     root.querySelectorAll('[data-at-tab]').forEach(btn => {
       btn.onclick = () => {
         atState.tab = btn.dataset.atTab;
+        try { sessionStorage.setItem('webuddy.at.tab', atState.tab); } catch (_) {}
         render();
       };
     });
     root.querySelectorAll('[data-at-select]').forEach(el => {
       const selectItem = () => {
         atState.selectedCaseId = el.dataset.atSelect;
+        try { sessionStorage.setItem('webuddy.at.caseId', atState.selectedCaseId); } catch (_) {}
         render();
       };
       el.onclick = selectItem;

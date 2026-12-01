@@ -49,10 +49,19 @@ export function GroupCollabModal({
     setError("");
   }, [open, session?.id, session?.groupMode, session?.mentionOnly, session?.shareToken]);
 
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e) => {
+      if (e.key === "Escape") onClose?.();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [open, onClose]);
+
   if (!open || !session?.id) return null;
 
   const shareURL = session.shareToken
-    ? `${window.location.origin}/native-chat/?shareToken=${encodeURIComponent(session.shareToken)}`
+    ? `${window.location.origin}/chatbot/?shareToken=${encodeURIComponent(session.shareToken)}`
     : "";
 
   async function save(extra = {}) {

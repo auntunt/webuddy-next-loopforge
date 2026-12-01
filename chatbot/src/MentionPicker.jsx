@@ -50,22 +50,24 @@ export default forwardRef(function MentionPicker(
     openRef = useRef(open);
   openRef.current = open;
   const categories = !type && !query.trim();
-  const memberRows = (users || [])
-    .filter((u) => {
-      const q = query.trim().toLowerCase();
-      if (!q) return true;
-      return (
-        String(u?.loginName || "").toLowerCase().includes(q) ||
-        String(u?.name || "").toLowerCase().includes(q)
-      );
-    })
-    .map((u) => ({
-      type: "member",
-      id: String(u.id),
-      name: u.loginName || u.name || `user-${u.id}`,
-      description: u.name && u.name !== u.loginName ? `${u.name} · 群成员` : "群成员（仅讨论，不触发 AI）",
-      textOnly: true,
-    }));
+  const memberRows = !presence.mounted
+    ? []
+    : (users || [])
+        .filter((u) => {
+          const q = query.trim().toLowerCase();
+          if (!q) return true;
+          return (
+            String(u?.loginName || "").toLowerCase().includes(q) ||
+            String(u?.name || "").toLowerCase().includes(q)
+          );
+        })
+        .map((u) => ({
+          type: "member",
+          id: String(u.id),
+          name: u.loginName || u.name || `user-${u.id}`,
+          description: u.name && u.name !== u.loginName ? `${u.name} · 群成员` : "群成员（仅讨论，不触发 AI）",
+          textOnly: true,
+        }));
   const quickMatches = !type && query.trim()
     ? [
         ...("webuddy ai 助手".includes(query.trim().toLowerCase())

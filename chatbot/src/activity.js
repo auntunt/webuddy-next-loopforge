@@ -422,14 +422,23 @@ export function generationStored(messages, generation) {
     return Number.isFinite(at) && Math.abs(at - start) < 5000;
   });
 }
-export const savedActivity = (message) =>
-  mergeActivity(
+const EMPTY_STEPS = [];
+const savedActivityCache = new WeakMap();
+export const savedActivity = (message) => {
+  const raw = message?.activity;
+  if (!raw?.length) return EMPTY_STEPS;
+  const cached = savedActivityCache.get(raw);
+  if (cached) return cached;
+  const merged = mergeActivity(
     [],
-    (message.activity || []).map((data, sequence) => ({ data, sequence })),
+    raw.map((data, sequence) => ({ data, sequence })),
   );
-export function activityForReply(message, generation, liveSteps = []) {
+  savedActivityCache.set(raw, merged);
+  return merged;
+};
+export function activityForReply(message, generation, liveSteps = EMPTY_STEPS) {
   if (message.activity?.length) return savedActivity(message);
-  if (message.generationId && message.generationId !== generation?.id) return [];
+  if (message.generationId && message.generationId !== generation?.id) return EMPTY_STEPS;
   // The old implementation retained only the most recent generation. Recover
   // that visible stream only when its text AND start time match this exact reply.
   const start = Date.parse(message.startedAt),
@@ -439,7 +448,7 @@ export function activityForReply(message, generation, liveSteps = []) {
     try {
       reply = JSON.parse(reply);
     } catch {
-      return [];
+      return EMPTY_STEPS;
     }
   }
   if (
@@ -450,7 +459,7 @@ export function activityForReply(message, generation, liveSteps = []) {
     replyText(message) === reply?.message
   )
     return liveSteps;
-  return [];
+  return EMPTY_STEPS;
 }
 export function activityFace(step) {
   if (step.kind === "thinking")
