@@ -167,10 +167,26 @@ func (s AssistantSession) Mode() string {
 	return AssistantModePlatform
 }
 
+type AssistantBranchLink struct {
+	SessionID        string    `json:"sessionId"`
+	Title            string    `json:"title"`
+	FromMessageIndex int       `json:"fromMessageIndex"`
+	GroupMode        bool      `json:"groupMode,omitempty"`
+	CreatedBy        string    `json:"createdBy,omitempty"`
+	CreatedAt        time.Time `json:"createdAt,omitempty"`
+}
+
 type AssistantSession struct {
 	ExecutionTarget       *AssistantExecutionTarget `json:"executionTarget,omitempty"`
 	ExecutionTargetLocked bool                      `json:"executionTargetLocked"`
 	RuntimeMode           string                    `json:"runtimeMode,omitempty"`
+	// Group collaboration fields (Scheme B): explicit multi-user + AI room,
+	// @Webuddy mention gating, invitees, read-only share link, and split sub-topics.
+	GroupMode      bool                  `json:"groupMode,omitempty"`
+	MentionOnly    bool                  `json:"mentionOnly,omitempty"`
+	ShareToken     string                `json:"shareToken,omitempty"`
+	InvitedUserIDs []int64               `json:"invitedUserIds,omitempty"`
+	ChildBranches  []AssistantBranchLink `json:"childBranches,omitempty"`
 	// Source separates ordinary chats, SOP run conversations and scheduled
 	// task runs. Legacy rows leave it empty and are inferred when read.
 	// TaskID is the scheduled job or assistant task that produced the session,

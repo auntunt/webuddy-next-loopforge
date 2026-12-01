@@ -164,13 +164,36 @@ function restoreIssueClarifyDraft(host,draft){
     if(input){input.focus?.();restoreIssueClarifySelection(input,draft.focus.sel)}
   }
 }
+async function openIssueGroupRoom(issueId){
+  if(!issueId)return;
+  try{
+    const res=await api(`/api/issues/${encodeURIComponent(issueId)}/group-session`,{method:'POST'});
+    const sid=res?.session?.id||'';
+    if(!sid)return toast('未能打开需求协作群','err');
+    try{sessionStorage.setItem('webuddy.pendingOpenSessionId',sid);}catch(_){}
+    closeIssueDrawer();
+    if(typeof switchView==='function')switchView('collaboration');
+    const notifyFrame=()=>{
+      const frame=document.getElementById('chatNextFrame')||document.getElementById('collaborationFrame')||document.querySelector('iframe[src*="native-chat"]');
+      try{frame?.contentWindow?.postMessage({type:'agentflow-chat-open-session',sessionId:sid,projectId:res?.session?.projectId||''},location.origin);}catch(_){}
+    };
+    setTimeout(notifyFrame,120);
+    setTimeout(notifyFrame,650);
+    toast(res?.created?'已为该需求创建项目协作群':'已进入该需求的协作群','ok');
+  }catch(err){
+    toast(err?.message||'打开需求协作群失败','err');
+  }
+}
+window.openIssueGroupRoom=openIssueGroupRoom;
+
 function renderIssueDetailTab(){
   const data=state.issueDetailData;const host=$('#issueDetailBody');if(!data||!host)return;
   const issue=data.issue;if(!issue){host.innerHTML='<div class="detail-empty">未找到该需求</div>';renderedIssueClarifyKey='';return}
   const project=(state.data.projects||[]).find(p=>p.id===issue.projectId);
   $('#issueDetailKey').textContent=issueKeyLabel(issue);
   $('#issueDetailTitle').textContent=issue.title||'';
-  $('#issueDetailSubtitle').textContent=`${project?.name||'—'} · ${issuePriorityLabel(issue.priority)} · ${issueStatusText(issue)} · 更新于 ${new Date(issue.updatedAt).toLocaleString()}`;
+  $('#issueDetailSubtitle').innerHTML=`<span>${escapeHTML(`${project?.name||'—'} · ${issuePriorityLabel(issue.priority)} · ${issueStatusText(issue)} · 更新于 ${new Date(issue.updatedAt).toLocaleString()}`)}</span> <button type="button" class="button ghost small" data-open-issue-group="${escapeHTML(issue.id)}" style="margin-left:8px;padding:2px 9px;font-size:11.5px">需求协作群</button>`;
+  $('#issueDetailSubtitle').querySelector('[data-open-issue-group]')?.addEventListener('click',()=>openIssueGroupRoom(issue.id));
   // 答案只存在输入框里。问题没变时跳过重绘，避免轮询和运行推送把正在填的内容清掉。
   const clarifyKey=state.issueDetailTab==='clarify'?issueClarifyViewKey(issue,project):'';
   if(clarifyKey&&clarifyKey===renderedIssueClarifyKey&&host.querySelector?.('.clarify-workspace'))return;

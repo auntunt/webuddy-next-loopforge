@@ -25,6 +25,44 @@ func (r *AssistantRepo) SharedAssistantSession(id string) (domain.AssistantSessi
 	item := decodeAssistantSession(row)
 	return item, validSharedAssistantSession(item)
 }
+
+// AssistantSessionByShareToken resolves a read-only shared conversation by its
+// opaque share token. Returns false when token is empty or no session matches.
+func (r *AssistantRepo) AssistantSessionByShareToken(token string) (domain.AssistantSession, bool) {
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return domain.AssistantSession{}, false
+	}
+	var row assistantSessionRow
+	if err := r.DB.Where(r.sqlJSONText("$.shareToken")+" = ?", "$.shareToken", token).Take(&row).Error; err != nil {
+		return domain.AssistantSession{}, false
+	}
+	item := decodeAssistantSession(row)
+	if strings.TrimSpace(item.ShareToken) != token {
+		return domain.AssistantSession{}, false
+	}
+	return item, true
+}
+
+// FindIssueGroupSession looks up an existing group conversation bound to issueID.
+func (r *AssistantRepo) FindIssueGroupSession(projectID, issueID string) (domain.AssistantSession, bool) {
+	projectID = strings.TrimSpace(projectID)
+	issueID = strings.TrimSpace(issueID)
+	if projectID == "" || issueID == "" {
+		return domain.AssistantSession{}, false
+	}
+	var rows []assistantSessionRow
+	if err := r.DB.Where("project_id = ?", projectID).Order("updated_at DESC").Find(&rows).Error; err != nil {
+		return domain.AssistantSession{}, false
+	}
+	for _, row := range rows {
+		item := decodeAssistantSession(row)
+		if item.IssueID == issueID && item.GroupMode {
+			return item, true
+		}
+	}
+	return domain.AssistantSession{}, false
+}
 func (r *AssistantRepo) EnsureRunAssistantSession(runID, projectID, title string, userID int64, execution ...domain.AssistantExecutionTarget) (domain.AssistantSession, error) {
 	id := RunAssistantSessionID(runID)
 	if item, ok := r.SharedAssistantSession(id); ok {

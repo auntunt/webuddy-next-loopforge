@@ -57,6 +57,8 @@ import { runSessionState, sessionReplyStatus, sessionTooltip, sidebarReplyStatus
 import { unreadReply, useReadReplies } from "./session-unread.js";
 import MentionPicker from "./MentionPicker";
 import Participants, { Avatar, authorFor } from "./Participants";
+import { GroupCollabModal, SplitTopicModal, ChildBranchesStrip, hasAIMention } from "./GroupCollab";
+import { sessionPath as groupSessionPath, write as writeJSON } from "./api";
 import IssueContext from "./IssueContext";
 import { mentionAt, insertMention } from "./mentions.js";
 import { elementTitle } from "./element-context.js";
@@ -374,6 +376,9 @@ export default function App() {
     setIssueMention(null);
     chat.newChat();
   }
+  const [groupModalOpen, setGroupModalOpen] = useState(false);
+  const [splitTarget, setSplitTarget] = useState(null);
+  const [noteSending, setNoteSending] = useState(false);
   const input = useRef(),
     sessionPress = useRef(null),
     sessionClickSuppressed = useRef(null),
@@ -672,6 +677,14 @@ export default function App() {
         }
         return;
       }
+      if (event.data?.type === "agentflow-chat-open-session") {
+        const sid = String(event.data.sessionId || "").trim();
+        if (sid) {
+          chat.refreshSessions?.();
+          chat.open(sid);
+        }
+        return;
+      }
       if (event.data?.type !== "agentflow-chat-mention-issue") return;
       const issueId = String(event.data.issueId || "");
       const projectId = String(event.data.projectId || "");
@@ -683,6 +696,18 @@ export default function App() {
     window.addEventListener("message", listener);
     return () => window.removeEventListener("message", listener);
   }, [chat.startProjectDraft]);
+  useEffect(() => {
+    if (!chat.user || !chat.ready) return;
+    try {
+      const sid = sessionStorage.getItem("webuddy.pendingOpenSessionId") || "";
+      if (sid) {
+        sessionStorage.removeItem("webuddy.pendingOpenSessionId");
+        chat.refreshSessions?.();
+        chat.open(sid);
+      }
+    } catch {}
+  }, [chat.user, chat.ready]);
+
   useEffect(() => {
     if (!pendingSkillPrompt || !chat.user || draftReady.current !== draftKey) return;
     setText(pendingSkillPrompt);
@@ -862,7 +887,35 @@ export default function App() {
     closeDialog();
     closeMenu();
   }
-  async function submit() {
+  async function sendGroupNote() {
+    if (!chat.session?.id || !text.trim() || noteSending) return;
+    setNoteSending(true);
+    try {
+      const updated = await writeJSON(`${groupSessionPath(chat.session.id)}/note`, {
+        content: text.trim(),
+      });
+      chat.setSession(updated);
+      chat.refreshSessions?.();
+      setText("");
+      clearDraftIfUnchanged(draftKey, draftSnapshot({ text, attachments, references }));
+    } catch (err) {
+      chat.setError?.(err?.message || "发送讨论消息失败");
+    } finally {
+      setNoteSending(false);
+    }
+  }
+  async function submit(forceAI = false) {
+    if (
+      chat.session?.id &&
+      chat.session?.groupMode &&
+      chat.session?.mentionOnly &&
+      forceAI !== true &&
+      !hasAIMention(text) &&
+      !attachments.length &&
+      text.trim()
+    ) {
+      return sendGroupNote();
+    }
     if (!hasComposerExecutor || uploading || composerLoading || draftReady.current !== draftKey ||
         (!chat.activeId && savingDraftApproval.current)) return;
     follow.current = true;
@@ -1222,6 +1275,22 @@ export default function App() {
             {runState.label}
           </span>
         ) : null}
+        {s.groupMode ? (
+          <span
+            style={{
+              fontSize: 10.5,
+              padding: "1px 5px",
+              borderRadius: 999,
+              background: "rgba(99, 102, 241, 0.12)",
+              color: "var(--accent, #4f46e5)",
+              fontWeight: 600,
+              flexShrink: 0,
+            }}
+            title={s.mentionOnly ? "项目协作群（仅 @Webuddy 唤醒 AI）" : "项目协作群"}
+          >
+            群
+          </span>
+        ) : null}
         <Participants session={s} users={chat.users} compact />
         {pinned.includes(s.id) ? (
           <HarnessIcon name="pin" size={12} className="pin-mark" />
@@ -1449,6 +1518,32 @@ export default function App() {
               ) : null}
               {showEnvironmentPicker ? <SandboxPicker chat={chat} onCreate={() => navigate("sandboxes", { action: "create", projectId: chat.projectId })} /> : null}
               <Participants session={chat.session} users={chat.users} />
+              {chat.session?.parentSessionId ? (
+                <button
+                  type="button"
+                  className="panel-toggle"
+                  title="返回拆分前的原对话"
+                  onClick={() => chat.open(chat.session.parentSessionId)}
+                  style={{ fontSize: 12, padding: "4px 9px" }}
+                >
+                  ← 原对话
+                </button>
+              ) : null}
+              {conversationStarted && chat.session?.id && !chat.readOnly ? (
+                <button
+                  type="button"
+                  className={`panel-toggle ${chat.session?.groupMode ? "active" : ""}`}
+                  title="多人协作群组、@Webuddy 防打架与只读分享设置"
+                  onClick={() => setGroupModalOpen(true)}
+                  style={{ fontSize: 12, padding: "4px 10px" }}
+                >
+                  {chat.session?.groupMode
+                    ? chat.session?.mentionOnly
+                      ? "协作群 · 仅@AI"
+                      : "协作群"
+                    : "协作群 / 分享"}
+                </button>
+              ) : null}
             </>
           ) : null}
           {conversationStarted && workspaceRunId ? (
@@ -1803,6 +1898,29 @@ export default function App() {
                                 </IconButton>
                               </>
                             ) : null}
+                            {chat.session?.id && !chat.readOnly ? (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setSplitTarget({
+                                    index,
+                                    snippet: message.role === "user" ? message.content : visibleText(message),
+                                  })
+                                }
+                                title="从此消息拆出独立子话题（群组或私聊）"
+                                style={{
+                                  border: "1px solid var(--line, #cbd5e1)",
+                                  background: "transparent",
+                                  color: "var(--muted, #475569)",
+                                  borderRadius: 6,
+                                  padding: "2px 7px",
+                                  fontSize: 11.5,
+                                  cursor: "pointer",
+                                }}
+                              >
+                                拆出子话题
+                              </button>
+                            ) : null}
                             <CopyButton
                               value={message.content}
                               label="复制消息"
@@ -1811,6 +1929,12 @@ export default function App() {
                         </>
                     </div>
                     ) : null}
+                    <ChildBranchesStrip
+                      branches={(chat.session?.childBranches || []).filter(
+                        (b) => b.fromMessageIndex === index,
+                      )}
+                      onOpenBranch={(sid) => chat.open(sid)}
+                    />
                     {message.attachments?.length ? (
                       <div className="message-attachments">
                         {message.attachments.map((a) => (
@@ -2320,21 +2444,47 @@ export default function App() {
                         <HarnessIcon name="chat-stop" size={14} />
                       </button>
                     ) : null}
+                    {chat.session?.groupMode && chat.session?.mentionOnly && !chat.readOnly ? (
+                      <div style={{ display: "inline-flex", alignItems: "center", gap: 6, marginRight: 4 }}>
+                        <span style={{ fontSize: 11.5, color: "var(--muted, #64748b)" }}>
+                          {hasAIMention(text) ? "已 @AI，发送将执行" : "直接发送仅团队讨论"}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={!text.trim() || !hasComposerExecutor || chat.submitting || composerLoading || uploading}
+                          onClick={() => submit(true)}
+                          title="直接唤醒 Webuddy AI 执行本条消息"
+                          style={{
+                            padding: "4px 9px",
+                            borderRadius: 7,
+                            border: "1px solid var(--accent, #684ce9)",
+                            background: "color-mix(in srgb, var(--accent, #684ce9) 12%, transparent)",
+                            color: "var(--accent, #4f46e5)",
+                            fontSize: 12,
+                            fontWeight: 600,
+                            cursor: "pointer",
+                          }}
+                        >
+                          @AI 执行
+                        </button>
+                      </div>
+                    ) : null}
                     {!chat.busy || text.trim() || attachments.length ? (
                       <button
                         className="send-button"
                         aria-label={chat.busy ? "排队发送" : "发送消息"}
                         title={chat.busy ? "当前回复结束后自动发送" : undefined}
                         disabled={
+                          noteSending ||
                           !chat.ready ||
-                          !hasComposerExecutor ||
+                          (!chat.session?.mentionOnly && !hasComposerExecutor) ||
                           chat.submitting ||
                           chat.machineSaving ||
                           composerLoading ||
                           (!text.trim() && !attachments.length) ||
                           uploading
                         }
-                        onClick={submit}
+                        onClick={() => submit(false)}
                       >
                         <HarnessIcon name="chat-send" size={20} />
                       </button>
@@ -2600,6 +2750,30 @@ export default function App() {
         onCompleted={async (nextProjectId) => {
           await chat.refresh();
           if (nextProjectId) await chat.selectProject(nextProjectId);
+        }}
+      />
+      <GroupCollabModal
+        open={groupModalOpen}
+        session={chat.session}
+        projectId={chat.projectId}
+        users={chat.users}
+        onClose={() => setGroupModalOpen(false)}
+        onUpdated={(next) => {
+          chat.setSession(next);
+          chat.refreshSessions?.();
+        }}
+      />
+      <SplitTopicModal
+        open={!!splitTarget}
+        session={chat.session}
+        messageIndex={splitTarget?.index ?? 0}
+        snippet={splitTarget?.snippet || ""}
+        onClose={() => setSplitTarget(null)}
+        onCreated={(res) => {
+          if (res?.branch?.id) {
+            chat.refreshSessions?.();
+            chat.open(res.branch.id);
+          }
         }}
       />
     </div>

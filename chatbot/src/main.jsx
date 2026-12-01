@@ -2,6 +2,7 @@ import React from "react";
 import { createRoot } from "react-dom/client";
 import App from "./App";
 import SopDesigner from "./SopDesigner";
+import { SharedReadOnlyView } from "./GroupCollab";
 import { isDesignerSurface } from "./sop-designer.js";
 import "./styles.css";
 import "./home.css";
@@ -31,8 +32,15 @@ class Boundary extends React.Component {
     );
   }
 }
+const shareToken = new URLSearchParams(location.search).get("shareToken") || "";
 createRoot(document.getElementById("root")).render(
   <Boundary>
-    {isDesignerSurface(location.search) ? <SopDesigner /> : <App />}
+    {shareToken ? (
+      <SharedReadOnlyView token={shareToken} />
+    ) : isDesignerSurface(location.search) ? (
+      <SopDesigner />
+    ) : (
+      <App />
+    )}
   </Boundary>,
 );

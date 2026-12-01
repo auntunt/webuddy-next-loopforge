@@ -361,6 +361,11 @@ func (h *assistantHandlers) session(c *gin.Context) {
 		}
 		conv.ID = assistantRecordID(id)
 		conv.Shared = existing.Shared
+		conv.GroupMode = existing.GroupMode
+		conv.MentionOnly = existing.MentionOnly
+		conv.ShareToken = existing.ShareToken
+		conv.InvitedUserIDs = existing.InvitedUserIDs
+		conv.ChildBranches = existing.ChildBranches
 		if !existing.Shared && conv.ProjectID != "" {
 			if !h.workbenchProjectAllowed(c, conv.ProjectID, current.ID) {
 				c.JSON(403, gin.H{"error": "无权绑定此项目"})
