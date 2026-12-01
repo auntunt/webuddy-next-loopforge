@@ -394,7 +394,7 @@ const WB_CORE_BUILTIN_SKILLS={
     desc:'查改动影响 → 编码自测 → 真机页面验证 → 独立代码审查，端到端完成存量系统交付。',
     order:2,
   },
-  'skill-systematic-debug':{
+  'skill-systematic-debugging':{
     scene:'线上缺陷定位与速修',
     title:'线上缺陷定位与速修',
     desc:'先复现与定位根因，给出最小改动补丁，并补齐防回归验证后再提交。',
@@ -426,7 +426,7 @@ function classifySOPScene(w){
   const hay=`${w?.id||''} ${w?.name||''} ${w?.description||''}`.toLowerCase();
   if(/debug|排障|缺陷|bug/.test(hay))return '线上缺陷定位与速修';
   if(/subtract|refactor|减法|重构/.test(hay))return '架构减法与安全重构';
-  if(/prove|audit|dual.*review|独立评审|体检/.test(hay))return '发版前独立体检';
+  if(/prove|audit|dual.*review|只读|体检/.test(hay))return '发版前独立体检';
   if(/delivery|tdd|交付|开发/.test(hay))return '存量功能开发交付';
   if(/intake|recall|grill|澄清|需求/.test(hay))return '需求澄清定型';
   return '存量功能开发交付';
@@ -668,7 +668,7 @@ function wbSkillCard(w,metrics){
   const borderStyle=active
     ?'border-color:var(--accent,#684ce9);box-shadow:0 0 0 1px color-mix(in srgb,var(--accent,#684ce9) 28%,transparent);background:color-mix(in srgb,var(--accent,#684ce9) 4%,var(--panel,#fff))'
     :'';
-  return `<article class="sop-card" tabindex="0" ${attr} style="cursor:pointer;padding:14px 16px;display:flex;flex-direction:column;gap:8px;${borderStyle}">`
+  return `<article class="sop-card" tabindex="0" ${attr} style="cursor:pointer;min-height:auto;padding:14px 16px;display:flex;flex-direction:column;gap:8px;${borderStyle}">`
     +`<div style="display:flex;align-items:flex-start;justify-content:space-between;gap:8px">`
       +`<strong style="font-size:14.5px;line-height:1.35;color:var(--text,#191c1f)">${escapeHTML(skillDisplayName(w))}</strong>`
       +`<span class="wb-badge ${src.cls}" style="flex-shrink:0">${escapeHTML(src.label)}</span>`
