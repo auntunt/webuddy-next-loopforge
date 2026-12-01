@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -120,8 +121,13 @@ func (h *codeReviewHandlers) resolveAndAuthorizeProject(c *gin.Context, projectI
 	rp := strings.TrimRight(strings.TrimSpace(repoPath), "/")
 	if rp != "" && h.repo != nil {
 		matched := false
+		cleanRP := filepath.Clean(rp)
 		for _, r := range h.repo.Repositories() {
-			if strings.TrimRight(strings.TrimSpace(r.LocalPath), "/") == rp {
+			localMatch := strings.TrimRight(strings.TrimSpace(r.LocalPath), "/") == rp ||
+				(strings.TrimSpace(r.LocalPath) != "" && filepath.Clean(strings.TrimSpace(r.LocalPath)) == cleanRP)
+			mirrorPath := strings.TrimRight(strings.TrimSpace(remoteMirrorDirForRepo(r)), "/")
+			mirrorMatch := mirrorPath != "" && (mirrorPath == rp || filepath.Clean(mirrorPath) == cleanRP)
+			if localMatch || mirrorMatch {
 				matched = true
 				if r.ProjectID != "" {
 					if pid != "" && pid != r.ProjectID {
