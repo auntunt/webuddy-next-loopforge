@@ -158,6 +158,7 @@ func (s *sharedContextStore) policyLoadError() error {
 }
 
 func (s *sharedContextStore) saveLocked() error {
+	s.auditFlushPending = false
 	p := s.resolvePath()
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return err
@@ -339,6 +340,7 @@ func (s *sharedContextStore) recordAudit(e mcpAuditEntry) {
 	}
 	// Debounced async flush avoids synchronously rewriting mcp_v2.json on every read-only MCP call.
 	needTimer := !s.auditFlushPending
+	targetPath := s.path
 	if needTimer {
 		s.auditFlushPending = true
 	}
@@ -346,8 +348,9 @@ func (s *sharedContextStore) recordAudit(e mcpAuditEntry) {
 	if needTimer {
 		time.AfterFunc(2*time.Second, func() {
 			s.mu.Lock()
-			s.auditFlushPending = false
-			_ = s.saveLocked()
+			if s.auditFlushPending && s.path == targetPath {
+				_ = s.saveLocked()
+			}
 			s.mu.Unlock()
 		})
 	}

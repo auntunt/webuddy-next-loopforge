@@ -408,7 +408,9 @@ func invalidateKBOverviewCache(repoPath string) {
 	kbOverviewCache.mu.Unlock()
 }
 
-func kbRepoFingerprint(repoPath string) string {
+// RepoFingerprint returns a cheap filesystem fingerprint covering graph.db and
+// .tmh/knowledge metadata so Overview/QA caches invalidate whenever graph or KB docs change.
+func RepoFingerprint(repoPath string) string {
 	p := strings.TrimSpace(repoPath)
 	if p == "" {
 		return "builtin-only"
@@ -427,7 +429,7 @@ func kbRepoFingerprint(repoPath string) string {
 func (s *Service) Overview(ctx context.Context, repoPath string) (json.RawMessage, error) {
 	p := strings.TrimSpace(repoPath)
 	key := "overview|" + p
-	fp := kbRepoFingerprint(p)
+	fp := RepoFingerprint(p)
 	kbOverviewCache.mu.RLock()
 	if hit, ok := kbOverviewCache.entries[key]; ok && hit.fingerprint == fp {
 		kbOverviewCache.mu.RUnlock()
@@ -670,11 +672,18 @@ func (s *Service) VerifyEvidence(ctx context.Context, repoPath, ref string) (jso
 			}
 			if absRoot != "" {
 				resolved, err := filepath.EvalSymlinks(filepath.Join(absRoot, filepath.FromSlash(filePart)))
-				if err == nil && isWithinRoot(absRoot, resolved) {
+				if err == nil {
+					if !isWithinRoot(absRoot, resolved) {
+						return nil, apperr.New(apperr.Invalid, fmt.Sprintf("安全策略禁止访问仓库外路径: %s", filePart))
+					}
 					if relResolved, rerr := filepath.Rel(absRoot, resolved); rerr == nil && isSensitiveRelPath(relResolved) {
 						return nil, apperr.New(apperr.Invalid, fmt.Sprintf("安全策略禁止核验敏感凭据或密钥文件: %s", filePart))
 					}
-					if st, serr := os.Stat(resolved); serr == nil && !st.IsDir() && st.Size() <= 2<<20 {
+					st, serr := os.Stat(resolved)
+					if serr == nil && !st.IsDir() {
+						if st.Size() > 2<<20 {
+							return nil, apperr.New(apperr.Invalid, fmt.Sprintf("文件过大（超过 2MB），无法直接核验: %s", filePart))
+						}
 						if raw, rerr := os.ReadFile(resolved); rerr == nil {
 						lines := splitLinesPreserve(raw)
 						if startLine <= len(lines) {

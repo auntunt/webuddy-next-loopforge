@@ -443,29 +443,35 @@ def _search(repo_path: str | None, query: str, limit: int) -> dict:
             if graph_path(root).exists():
                 from tmh.context import search as ctx_search
                 g = Graph(root)
-                queries_to_run = [q]
-                if expanded_terms and any("\u4e00" <= ch <= "\u9fff" for ch in q):
-                    queries_to_run.append(" ".join(expanded_terms))
-                for qq in queries_to_run:
-                    for score, item in ctx_search(root, qq, limit=limit):
-                        nid = item.get("id", "")
-                        if nid and nid in seen_ids:
-                            continue
-                        if nid:
-                            seen_ids.add(nid)
-                        node = g.node(nid) if nid else None
-                        file_path = (node or {}).get("file") or item.get("file") or ""
-                        line = (node or {}).get("line") or item.get("line") or 0
-                        hits.append({
-                            "source": "graph",
-                            "kind": item.get("type") or nid.split(":")[0],
-                            "id": nid,
-                            "title": (node or {}).get("label") or (node or {}).get("name") or nid,
-                            "path": file_path,
-                            "line": line,
-                            "snippet": (item.get("summary") or item.get("text") or "")[:280],
-                            "score": round(float(score), 2),
-                        })
+                try:
+                    queries_to_run = [q]
+                    if expanded_terms and any("\u4e00" <= ch <= "\u9fff" for ch in q):
+                        queries_to_run.append(" ".join(expanded_terms))
+                    for qq in queries_to_run:
+                        for score, item in ctx_search(root, qq, limit=limit):
+                            nid = item.get("id", "")
+                            if nid and nid in seen_ids:
+                                continue
+                            if nid:
+                                seen_ids.add(nid)
+                            node = g.node(nid) if nid else None
+                            file_path = (node or {}).get("file") or item.get("file") or ""
+                            line = (node or {}).get("line") or item.get("line") or 0
+                            hits.append({
+                                "source": "graph",
+                                "kind": item.get("type") or nid.split(":")[0],
+                                "id": nid,
+                                "title": (node or {}).get("label") or (node or {}).get("name") or nid,
+                                "path": file_path,
+                                "line": line,
+                                "snippet": (item.get("summary") or item.get("text") or "")[:280],
+                                "score": round(float(score), 2),
+                            })
+                finally:
+                    try:
+                        g._c.close()
+                    except Exception:
+                        pass
 
             # Fallback source/doc scan when Chinese/expanded queries yield few graph hits
             if len(hits) < limit and expanded_terms:

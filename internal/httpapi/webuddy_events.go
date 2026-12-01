@@ -89,11 +89,13 @@ func (s *Server) webuddyEvents(c *gin.Context) {
 		isAdmin = s.deps.isPlatformAdmin(c.Request)
 	}
 	allow := func(ev webuddySSEEvent) bool {
-		if isAdmin || ev.ProjectID == "" {
+		if isAdmin {
 			return true
 		}
-		tid := defaultTenantStore.projectTenant(ev.ProjectID)
-		return s.deps.userCanAccessTenant(userID, false, tid)
+		if ev.ProjectID == "" {
+			return false
+		}
+		return s.deps.projectMemberReads(ev.ProjectID, userID)
 	}
 	w := c.Writer
 	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")

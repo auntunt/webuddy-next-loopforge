@@ -4,8 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,11 +20,7 @@ var (
 )
 
 func kbGraphCacheKey(repoPath, mode, query string, extra int) string {
-	var mtime int64
-	if fi, err := os.Stat(filepath.Join(repoPath, ".tmh", "cache", "graph.db")); err == nil {
-		mtime = fi.ModTime().UnixNano()
-	}
-	return fmt.Sprintf("%s|%d|%s|%s|%d", repoPath, mtime, mode, strings.ToLower(strings.TrimSpace(query)), extra)
+	return fmt.Sprintf("%s|%s|%s|%s|%d", repoPath, webuddykb.RepoFingerprint(repoPath), mode, strings.ToLower(strings.TrimSpace(query)), extra)
 }
 
 func kbQACacheGet(key string) ([]byte, bool) {

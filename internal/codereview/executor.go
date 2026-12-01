@@ -739,24 +739,26 @@ func (s *Service) RunAutomatedReviewWithProgress(ctx context.Context, input RunA
 	baselineSignals := AnalyzeBaseHeadGuardDelta(diff)
 
 	// Round 2+ zero-token SHA256 reuse: batches identical to a previously passed
-	// part whose files are NOT mentioned in prevBlocking are inherited directly.
+	// part whose changed files are NOT referenced in prevBlocking are inherited directly.
+	// If any prevBlocking item is generic (mentions no file path), disable reuse for safety.
 	prevPassedSHA := map[string]bool{}
-	if parentRec != nil {
-		blockingJoined := strings.ToLower(strings.Join(prevBlocking, "\n"))
+	blockingJoined := strings.ToLower(strings.Join(prevBlocking, "\n"))
+	genericBlocking := false
+	for _, pb := range prevBlocking {
+		lower := strings.ToLower(strings.TrimSpace(pb))
+		if lower == "" {
+			continue
+		}
+		if !strings.ContainsAny(lower, "/.") {
+			genericBlocking = true
+			break
+		}
+	}
+	if parentRec != nil && !genericBlocking {
 		for _, p := range parentRec.Parts {
-			if p.SHA256 == "" || p.Verdict != "pass" {
-				continue
+			if p.SHA256 != "" && p.Verdict == "pass" {
+				prevPassedSHA[p.SHA256] = true
 			}
-			// Check whether any file token from p.File appears in prevBlocking.
-			headerLower := strings.ToLower(strings.TrimSpace(p.File))
-			firstToken := headerLower
-			if sp := strings.IndexAny(firstToken, " \t"); sp > 0 {
-				firstToken = firstToken[:sp]
-			}
-			if blockingJoined != "" && firstToken != "" && strings.Contains(blockingJoined, firstToken) {
-				continue
-			}
-			prevPassedSHA[p.SHA256] = true
 		}
 	}
 
@@ -800,7 +802,18 @@ func (s *Service) RunAutomatedReviewWithProgress(ctx context.Context, input RunA
 	completedCount := 0
 
 	for i, b := range batches {
-		if prevPassedSHA[b.SHA256] {
+		canReuse := prevPassedSHA[b.SHA256]
+		if canReuse && blockingJoined != "" {
+			for _, f := range ExtractChangedFilesFromDiff(b.Text) {
+				fl := strings.ToLower(strings.TrimSpace(f))
+				base := strings.ToLower(filepath.Base(fl))
+				if (fl != "" && strings.Contains(blockingJoined, fl)) || (base != "" && base != "." && strings.Contains(blockingJoined, base)) {
+					canReuse = false
+					break
+				}
+			}
+		}
+		if canReuse {
 			answers[i] = BatchDiagnosis{
 				Verdict:  "pass",
 				Evidence: "与上轮已通过批次 SHA256 完全一致，0-Token 继承通过结论。",
