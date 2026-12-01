@@ -1976,6 +1976,31 @@ export default function App() {
                                 </IconButton>
                               </>
                             ) : null}
+                            {chat.session?.id && chat.session?.groupMode && message.role === "user" && !chat.readOnly ? (
+                              <button
+                                type="button"
+                                disabled={chat.busy || !hasComposerExecutor}
+                                onClick={() => {
+                                  const prompt = String(message.content || "").trim();
+                                  if (!prompt) return;
+                                  follow.current = true;
+                                  chat.send({ text: prompt, attachments: [], references: [], approvalMode: approval });
+                                }}
+                                title="让 Webuddy AI 直接回复这条群讨论消息"
+                                style={{
+                                  border: "1px solid var(--accent, #684ce9)",
+                                  background: "color-mix(in srgb, var(--accent, #684ce9) 10%, transparent)",
+                                  color: "var(--accent, #4f46e5)",
+                                  borderRadius: 6,
+                                  padding: "2px 7px",
+                                  fontSize: 11.5,
+                                  fontWeight: 600,
+                                  cursor: "pointer",
+                                }}
+                              >
+                                让 AI 回复
+                              </button>
+                            ) : null}
                             {chat.session?.id && !chat.readOnly ? (
                               <button
                                 type="button"
@@ -2577,29 +2602,34 @@ export default function App() {
                       </button>
                     ) : null}
                     {chat.session?.groupMode && chat.session?.mentionOnly && !chat.readOnly ? (
-                      <div style={{ display: "inline-flex", alignItems: "center", gap: 6, marginRight: 4 }}>
-                        <span style={{ fontSize: 11.5, color: "var(--muted, #64748b)" }}>
-                          {hasAIMention(text, chat.users, references) ? "已 @AI/角色，发送将执行" : "直接发送仅团队讨论"}
-                        </span>
-                        <button
-                          type="button"
-                          disabled={!text.trim() || !hasComposerExecutor || chat.submitting || composerLoading || uploading}
-                          onClick={() => submit(true)}
-                          title="直接唤醒 Webuddy AI 执行本条消息"
-                          style={{
-                            padding: "4px 9px",
-                            borderRadius: 7,
-                            border: "1px solid var(--accent, #684ce9)",
-                            background: "color-mix(in srgb, var(--accent, #684ce9) 12%, transparent)",
-                            color: "var(--accent, #4f46e5)",
-                            fontSize: 12,
-                            fontWeight: 600,
-                            cursor: "pointer",
-                          }}
-                        >
-                          @AI 执行
-                        </button>
-                      </div>
+                      <button
+                        type="button"
+                        disabled={!text.trim() || !hasComposerExecutor || chat.submitting || composerLoading || uploading}
+                        onClick={() => submit(true)}
+                        title={
+                          hasAIMention(text, chat.users, references)
+                            ? "已 @AI/角色，直接发送也会触发执行"
+                            : "平时直接发送仅团队讨论；点击此处立即唤醒 AI 执行"
+                        }
+                        style={{
+                          padding: "4px 9px",
+                          borderRadius: 7,
+                          border: "1px solid var(--accent, #684ce9)",
+                          background: hasAIMention(text, chat.users, references)
+                            ? "var(--accent, #684ce9)"
+                            : "color-mix(in srgb, var(--accent, #684ce9) 12%, transparent)",
+                          color: hasAIMention(text, chat.users, references)
+                            ? "#fff"
+                            : "var(--accent, #4f46e5)",
+                          fontSize: 12,
+                          fontWeight: 600,
+                          whiteSpace: "nowrap",
+                          flexShrink: 0,
+                          cursor: "pointer",
+                        }}
+                      >
+                        @AI 执行
+                      </button>
                     ) : null}
                     {!chat.busy || text.trim() || attachments.length ? (
                       <button
