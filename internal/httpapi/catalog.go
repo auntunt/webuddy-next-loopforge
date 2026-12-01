@@ -152,7 +152,11 @@ func (h *catalogHandlers) repositories(c *gin.Context) {
 			v.Name = strings.TrimSuffix(remote.Path[strings.LastIndex(remote.Path, "/")+1:], ".git")
 		}
 		if v.DefaultBranch == "" {
-			v.DefaultBranch = "main"
+			if detected := gitwork.DetectRemoteDefaultBranch(c.Request.Context(), v.CloneURL); detected != "" {
+				v.DefaultBranch = detected
+			} else {
+				v.DefaultBranch = "main"
+			}
 		}
 		h.saveRepository(c, v)
 		return
@@ -195,7 +199,11 @@ func (h *catalogHandlers) repositories(c *gin.Context) {
 			v.Name = name
 		}
 		if v.DefaultBranch == "" {
-			v.DefaultBranch = "main"
+			if detected := gitwork.DetectRemoteDefaultBranch(c.Request.Context(), v.CloneURL); detected != "" {
+				v.DefaultBranch = detected
+			} else {
+				v.DefaultBranch = "main"
+			}
 		}
 		h.saveRepository(c, v)
 		return
@@ -279,7 +287,11 @@ func (h *catalogHandlers) repositories(c *gin.Context) {
 	if strings.HasPrefix(v.GongfengProjectID, "github:") {
 		v.Provider = "github"
 		if v.DefaultBranch == "" {
-			v.DefaultBranch = "main"
+			if detected := gitwork.DetectRemoteDefaultBranch(c.Request.Context(), v.CloneURL); detected != "" {
+				v.DefaultBranch = detected
+			} else {
+				v.DefaultBranch = "main"
+			}
 		}
 	}
 	if v.Provider == "" {

@@ -1289,6 +1289,21 @@ func cloneRepository(ctx context.Context, workspace string, repo *domain.RunnerR
 	ctx = procwatch.WithObserver(ctx, func(event procwatch.Event) { log.Printf("runner checkout: %s", event.Message) })
 	tail, err := gitwork.Watch(repositoryGitContext(ctx, *repo), workspace, watch, args...)
 	if err != nil {
+		ref := strings.TrimSpace(repo.Ref)
+		lowTail := strings.ToLower(tail + " " + err.Error())
+		if (ref == "main" || ref == "master") && (strings.Contains(lowTail, "not found in upstream") || strings.Contains(lowTail, "couldn't find remote ref") || strings.Contains(lowTail, "remote branch")) {
+			fallbackArgs := []string{"clone", "--progress", "--", url, "."}
+			if fbTail, fbErr := gitwork.Watch(repositoryGitContext(ctx, *repo), workspace, watch, fallbackArgs...); fbErr == nil {
+				if detected, revErr := gitwork.C(ctx, workspace, "rev-parse", "--abbrev-ref", "HEAD"); revErr == nil {
+					if b := strings.TrimSpace(detected); b != "" && b != "HEAD" {
+						repo.Ref = b
+					}
+				}
+				tail, err = fbTail, nil
+			}
+		}
+	}
+	if err != nil {
 		return fmt.Errorf("git clone %s: %w (%s)", domain.StripURLCredentials(repo.CloneURL), err, cloneOutput([]byte(tail), repo.GitToken))
 	}
 	gitwork.LinkLocalDependencyDirs(url, workspace)
