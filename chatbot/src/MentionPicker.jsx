@@ -13,6 +13,8 @@ import { usePanelPresence } from "./usePanelPresence";
 import "./mention-context.css";
 
 const icons = {
+  ai: "terminal",
+  member: "user",
   agent: "user",
   skill: "skills",
   issue: "doc",
@@ -30,6 +32,7 @@ export default forwardRef(function MentionPicker(
     issueId,
     onManageIssue,
     canManageIssue = false,
+    users = [],
   },
   ref,
 ) {
@@ -47,7 +50,35 @@ export default forwardRef(function MentionPicker(
     openRef = useRef(open);
   openRef.current = open;
   const categories = !type && !query.trim();
-  const options = categories ? referenceTypes : rows;
+  const memberRows = (users || [])
+    .filter((u) => {
+      const q = query.trim().toLowerCase();
+      if (!q) return true;
+      return (
+        String(u?.loginName || "").toLowerCase().includes(q) ||
+        String(u?.name || "").toLowerCase().includes(q)
+      );
+    })
+    .map((u) => ({
+      type: "member",
+      id: String(u.id),
+      name: u.loginName || u.name || `user-${u.id}`,
+      description: u.name && u.name !== u.loginName ? `${u.name} · 群成员` : "群成员（仅讨论，不触发 AI）",
+      textOnly: true,
+    }));
+  const quickMatches = !type && query.trim()
+    ? [
+        ...("webuddy ai 助手".includes(query.trim().toLowerCase())
+          ? [{ type: "ai", id: "webuddy", name: "Webuddy", description: "唤醒 AI 执行", textOnly: true }]
+          : []),
+        ...memberRows.slice(0, 4),
+      ]
+    : [];
+  const options = categories
+    ? referenceTypes
+    : type === "member"
+      ? memberRows
+      : [...quickMatches, ...rows];
   const currentIssue = rows.find(
     (row) => row.type === "issue" && row.id === issueId,
   );
@@ -91,7 +122,7 @@ export default forwardRef(function MentionPicker(
     setNext(0);
     setActive(0);
     setError("");
-    if (categories) {
+    if (categories || type === "member") {
       setLoading(false);
       return;
     }
@@ -118,6 +149,10 @@ export default forwardRef(function MentionPicker(
   }, [open]);
   function choose(option) {
     if (!open) return;
+    if (option.direct) {
+      onSelect(option);
+      return;
+    }
     if (categories) {
       setType(option.type);
       setQuery("");

@@ -1117,11 +1117,13 @@ export default function App() {
     }
     const value = insertMention(text, mention, ref);
     setText(value.text);
-    setReferences((old) =>
-      old.some((x) => x.type === ref.type && x.id === ref.id)
-        ? old
-        : [...old, ref],
-    );
+    if (!ref.textOnly) {
+      setReferences((old) =>
+        old.some((x) => x.type === ref.type && x.id === ref.id)
+          ? old
+          : [...old, ref],
+      );
+    }
     setMention(null);
     requestAnimationFrame(() => {
       input.current?.focus();
@@ -2306,6 +2308,7 @@ export default function App() {
                     projectId={chat.projectId}
                     trigger={mention}
                     editor={input}
+                    users={chat.users}
                     onSelect={addReference}
                     onClose={() => setMention(null)}
                     issueId={chat.issueId}
