@@ -38,7 +38,10 @@ function useCountdown(expiresAt) {
   useEffect(() => {
     if (Number.isNaN(deadline)) return undefined;
     setNow(Date.now());
-    const timer = setInterval(() => setNow(Date.now()), 1000);
+    const timer = setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      setNow(Date.now());
+    }, 1000);
     return () => clearInterval(timer);
   }, [deadline]);
   if (Number.isNaN(deadline)) return null;

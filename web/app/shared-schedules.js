@@ -266,7 +266,8 @@ async function openSharedScheduleVersions(id,editing){
 function sharedScheduleParameterSummary(v){return (v.parameters||[]).map(p=>`${p.label} (${p.name}, ${p.type}${p.required?', 必填':''}${p.default?`, 默认 ${p.default}`:''})`).join('；')||'无业务参数'}
 function bindSharedScheduleUI(){
   $$('[data-ai-schedule-tab]').forEach(b=>b.onclick=()=>selectAIScheduleTab(b.dataset.aiScheduleTab));
-  $('#sharedScheduleSearch').oninput=e=>{sharedScheduleQuery=e.target.value.trim().toLowerCase();renderSharedScheduleMarket()};
+  const onSharedSchedSearch=e=>{sharedScheduleQuery=e.target.value.trim().toLowerCase();renderSharedScheduleMarket()};
+  $('#sharedScheduleSearch').oninput=typeof window.debounceSearch==='function'?window.debounceSearch(onSharedSchedSearch):onSharedSchedSearch;
   ['sharedSchedulePublishModal','sharedScheduleVersionModal'].forEach(id=>{
     $(`#${id} .modal-close`).onclick=()=>{
       $(`#${id}`).classList.remove('open');

@@ -2367,7 +2367,7 @@ async function loadPlatformAccounts(host){
       render();
     }catch(e){list.innerHTML=`<p class="prop-hint">${escapeHTML(e.message||'加载账号失败')}</p>`}
   };
-  if(search)search.oninput=()=>{query=search.value.trim();render()};
+  if(search){const onAcctSearch=()=>{query=search.value.trim();render()};search.oninput=typeof window.debounceSearch==='function'?window.debounceSearch(onAcctSearch):onAcctSearch;}
   form.querySelector('[data-account-generate]').onclick=()=>{form.elements.password.value=platformRandomPassword()};
   form.onsubmit=async e=>{
     e.preventDefault();
@@ -2618,10 +2618,11 @@ async function loadPlatformAdmins(host){
   };
 
   if(searchInput){
-    searchInput.oninput=()=>{
+    const onAdminSearch=()=>{
       searchQuery=searchInput.value.trim();
       render();
     };
+    searchInput.oninput=typeof window.debounceSearch==='function'?window.debounceSearch(onAdminSearch):onAdminSearch;
   }
 
   filterTabs.forEach(btn=>{

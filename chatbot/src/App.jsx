@@ -510,17 +510,34 @@ export default function App() {
     () => chat.session?.messages?.flatMap((message) => message.references || []) || [],
     [chat.session?.messages],
   );
-  const operationContext = {
-    projects: chat.projects,
-    projectId: chat.projectId,
-    issueId: chat.issueId,
-    runId: chat.session?.runId,
-    onLinkIssue: chat.linkIssue,
-    references: historyReferences,
-    repositorySelections,
-    onRepositorySelection: (id, ids, projectId) =>
+  const onRepositorySelection = useCallback(
+    (id, ids, projectId) =>
       setRepositorySelections((old) => ({ ...old, [id]: { ids, projectId } })),
-  };
+    [],
+  );
+  const closeArtifactPanel = useCallback(() => setPanel(false), []);
+  const operationContext = useMemo(
+    () => ({
+      projects: chat.projects,
+      projectId: chat.projectId,
+      issueId: chat.issueId,
+      runId: chat.session?.runId,
+      onLinkIssue: chat.linkIssue,
+      references: historyReferences,
+      repositorySelections,
+      onRepositorySelection,
+    }),
+    [
+      chat.projects,
+      chat.projectId,
+      chat.issueId,
+      chat.session?.runId,
+      chat.linkIssue,
+      historyReferences,
+      repositorySelections,
+      onRepositorySelection,
+    ],
+  );
   const pinned =
     pins[chat.user?.id] ||
     readJSON(`agentflow.native-chat.pins.${chat.user?.id}`, []);
@@ -2685,7 +2702,7 @@ export default function App() {
           browserRequest={browserRequest}
           onBrowserRequestHandled={browserRequestHandled}
           onAddElement={chat.readOnly ? null : addElementReference}
-          onClose={() => setPanel(false)}
+          onClose={closeArtifactPanel}
         />
         </Suspense>
       ) : null}

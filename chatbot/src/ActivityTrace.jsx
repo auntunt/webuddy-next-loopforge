@@ -331,7 +331,10 @@ export default function ActivityTrace({
   useEffect(() => {
     if (!live) return;
     setNow(Date.now());
-    const timer = setInterval(() => setNow(Date.now()), 1000);
+    const timer = setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      setNow(Date.now());
+    }, 1000);
     return () => clearInterval(timer);
   }, [live, startedAt]);
   const seconds = elapsedSeconds(

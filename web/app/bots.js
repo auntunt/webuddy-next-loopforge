@@ -337,7 +337,8 @@ function bindBotEditor(host){
    finally{botUI.busy=false;botUI.busyAction='';if(saved&&botUI.tab==='edit'&&botUI.selected?.id===saved.id&&botGoStep(2,{render:false}))botMotion('check',1);renderBots()}
   };
  }
- host.querySelector('#botSessionSearch')?.addEventListener('input',event=>{botUI.query=event.target.value;host.querySelector('#botSessionList').innerHTML=botSessionHTML();bindBotSessionSelection(host);botPlaceSessionHighlight(host)});
+ const onBotSessionSearch=event=>{botUI.query=event.target.value;host.querySelector('#botSessionList').innerHTML=botSessionHTML();bindBotSessionSelection(host);botPlaceSessionHighlight(host)};
+ host.querySelector('#botSessionSearch')?.addEventListener('input',typeof window.debounceSearch==='function'?window.debounceSearch(onBotSessionSearch):onBotSessionSearch);
  bindBotSessionSelection(host);
  host.querySelector('#botRefreshSessions')?.addEventListener('click',async()=>{
   if(botUI.busy)return;

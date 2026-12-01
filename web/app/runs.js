@@ -1104,6 +1104,7 @@ function watchChildRuns(r){
   if(!ids.length||!['queued','running','waiting'].includes(r.status))return;
   state.childRunWatch=r.id;
   state.childRunTimer=setInterval(()=>{
+    if(document.hidden)return;
     const run=state.activeRun;
     if(activeViewName()!=='runs'||$('#runsDetailSection')?.hidden)return;
     if(!run||run.id!==r.id||state.selectedRun!==r.id||!['running','waiting'].includes(run.status)){clearInterval(state.childRunTimer);state.childRunTimer=null;return}
