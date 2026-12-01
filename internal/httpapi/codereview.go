@@ -75,12 +75,7 @@ func (h *codeReviewHandlers) list(c *gin.Context) {
 				return
 			}
 			items := h.svc.ListReviews(pid, limit)
-			for i := range items {
-				if stale, reason := h.svc.VerifyFreshness(c.Request.Context(), items[i]); stale {
-					items[i].Stale = true
-					items[i].StaleReason = reason
-				}
-			}
+			h.svc.VerifyFreshnessList(c.Request.Context(), items)
 			c.JSON(http.StatusOK, gin.H{"reviews": items})
 			return
 		}
@@ -93,26 +88,18 @@ func (h *codeReviewHandlers) list(c *gin.Context) {
 		scoped := make([]domain.CodeReviewRecord, 0, limit)
 		for _, it := range items {
 			if it.ProjectID != "" && visible[it.ProjectID] {
-				if stale, reason := h.svc.VerifyFreshness(c.Request.Context(), it); stale {
-					it.Stale = true
-					it.StaleReason = reason
-				}
 				scoped = append(scoped, it)
 				if len(scoped) >= limit {
 					break
 				}
 			}
 		}
+		h.svc.VerifyFreshnessList(c.Request.Context(), scoped)
 		c.JSON(http.StatusOK, gin.H{"reviews": scoped})
 		return
 	}
 	items := h.svc.ListReviews(pid, limit)
-	for i := range items {
-		if stale, reason := h.svc.VerifyFreshness(c.Request.Context(), items[i]); stale {
-			items[i].Stale = true
-			items[i].StaleReason = reason
-		}
-	}
+	h.svc.VerifyFreshnessList(c.Request.Context(), items)
 	c.JSON(http.StatusOK, gin.H{"reviews": items})
 }
 

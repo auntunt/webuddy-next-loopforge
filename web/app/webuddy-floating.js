@@ -381,19 +381,41 @@
     });
   }
 
+  let pollTimer = null;
+  function scheduleFloatingPoll() {
+    if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+    if (typeof document !== 'undefined' && document.hidden) return;
+    const hasActive = (fState.tasks || []).some(t => t.status === 'running' || t.status === 'queued' || t.status === 'waiting');
+    const delay = (hasActive || fState.mode === 'panel') ? 3000 : 25000;
+    pollTimer = setTimeout(async () => {
+      await refreshFloating();
+      scheduleFloatingPoll();
+    }, delay);
+  }
+  if (typeof document !== 'undefined' && document.addEventListener) {
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) {
+        if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+      } else {
+        refreshFloating().finally(scheduleFloatingPoll);
+      }
+    });
+  }
+
   window.addEventListener('webuddy:tasks-changed', () => {
-    refreshFloating();
+    refreshFloating().finally(scheduleFloatingPoll);
   });
   window.addEventListener('message', ev => {
     if (ev.origin !== location.origin) return;
-    if (ev.data && ev.data.type === 'webuddy-tasks-changed') refreshFloating();
+    if (ev.data && ev.data.type === 'webuddy-tasks-changed') refreshFloating().finally(scheduleFloatingPoll);
   });
 
   window.WebuddyFloating = {
     refresh: refreshFloating,
-    open: () => { fState.mode = 'panel'; return refreshFloating(); },
+    open: () => { fState.mode = 'panel'; return refreshFloating().finally(scheduleFloatingPoll); },
   };
 
-  setTimeout(refreshFloating, 1200);
-  setInterval(refreshFloating, 3000);
+  setTimeout(() => {
+    refreshFloating().finally(scheduleFloatingPoll);
+  }, 1200);
 })();

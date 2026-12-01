@@ -4,14 +4,46 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 
 	"agentflow/internal/domain"
 	"agentflow/internal/webuddykb"
 
 	"github.com/gin-gonic/gin"
 )
+
+var (
+	kbQACacheMu sync.RWMutex
+	kbQACache   = map[string][]byte{}
+)
+
+func kbGraphCacheKey(repoPath, mode, query string, extra int) string {
+	var mtime int64
+	if fi, err := os.Stat(filepath.Join(repoPath, ".tmh", "graph.db")); err == nil {
+		mtime = fi.ModTime().UnixNano()
+	}
+	return fmt.Sprintf("%s|%d|%s|%s|%d", repoPath, mtime, mode, strings.ToLower(strings.TrimSpace(query)), extra)
+}
+
+func kbQACacheGet(key string) ([]byte, bool) {
+	kbQACacheMu.RLock()
+	defer kbQACacheMu.RUnlock()
+	v, ok := kbQACache[key]
+	return v, ok
+}
+
+func kbQACachePut(key string, val []byte) {
+	kbQACacheMu.Lock()
+	defer kbQACacheMu.Unlock()
+	if len(kbQACache) > 256 {
+		kbQACache = map[string][]byte{}
+	}
+	kbQACache[key] = val
+}
 
 // webuddyKBHandlers exposes Webuddy's built-in Code Graph & Knowledge Base engine
 // (graph.db, .tmh/knowledge, kb/*.md, evidence verification) over HTTP.
@@ -268,6 +300,14 @@ func (h *webuddyKBHandlers) impact(c *gin.Context) {
 	if !ok {
 		return
 	}
+	cacheKey := ""
+	if !input.NoAI {
+		cacheKey = kbGraphCacheKey(rp, "impact", input.Target, input.Depth)
+		if cached, hit := kbQACacheGet(cacheKey); hit {
+			c.Data(http.StatusOK, "application/json; charset=utf-8", cached)
+			return
+		}
+	}
 	raw, err := h.svc.Impact(c.Request.Context(), rp, input.Target, input.Depth)
 	if err != nil {
 		respond(c, err)
@@ -293,6 +333,9 @@ func (h *webuddyKBHandlers) impact(c *gin.Context) {
 		payload["aiSummary"] = qa.Answer
 		payload["aiModel"] = qa.Model
 		payload["aiLatencyMs"] = qa.LatencyMs
+		if encoded, err := json.Marshal(payload); err == nil && cacheKey != "" {
+			kbQACachePut(cacheKey, encoded)
+		}
 	} else if qa.Error != "" {
 		payload["aiError"] = qa.Error
 	}
@@ -313,6 +356,14 @@ func (h *webuddyKBHandlers) chain(c *gin.Context) {
 	rp, ok := h.resolveAuthorizedKBRepo(c, input.RepoPath, false)
 	if !ok {
 		return
+	}
+	cacheKey := ""
+	if !input.NoAI {
+		cacheKey = kbGraphCacheKey(rp, "chain", input.Query, input.Flows)
+		if cached, hit := kbQACacheGet(cacheKey); hit {
+			c.Data(http.StatusOK, "application/json; charset=utf-8", cached)
+			return
+		}
 	}
 	raw, err := h.svc.Chain(c.Request.Context(), rp, input.Query, input.Flows)
 	if err != nil {
@@ -336,6 +387,9 @@ func (h *webuddyKBHandlers) chain(c *gin.Context) {
 			payload["aiCitations"] = qa.Citations
 			payload["aiModel"] = qa.Model
 			payload["aiLatencyMs"] = qa.LatencyMs
+			if encoded, err := json.Marshal(payload); err == nil && cacheKey != "" {
+				kbQACachePut(cacheKey, encoded)
+			}
 		} else if qa.Error != "" {
 			payload["aiError"] = qa.Error
 		}

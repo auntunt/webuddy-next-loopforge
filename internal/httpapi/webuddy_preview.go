@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -26,19 +27,24 @@ import (
 )
 
 type previewInstance struct {
-	ProjectID   string
-	ProjectName string
-	RepoPath    string
-	Port        int
-	Command     string
-	QuickPaths  []string
-	StartedAt   time.Time
-	cmd         *exec.Cmd
-	staticSrv   *http.Server
-	mu          sync.Mutex
-	logs        []string
-	exited      bool
-	exitErr     string
+	ProjectID      string
+	ProjectName    string
+	RepoPath       string
+	Port           int
+	Command        string
+	QuickPaths     []string
+	StartedAt      time.Time
+	lastAccessedAt atomic.Int64
+	cmd            *exec.Cmd
+	staticSrv      *http.Server
+	mu             sync.Mutex
+	logs           []string
+	exited         bool
+	exitErr        string
+}
+
+func (p *previewInstance) touch() {
+	p.lastAccessedAt.Store(time.Now().Unix())
 }
 
 func (p *previewInstance) appendLog(line string) {
@@ -107,13 +113,44 @@ type previewStatusDTO struct {
 	Error       string   `json:"error,omitempty"`
 }
 
+const previewIdleTTL = 30 * time.Minute
+
 type webuddyPreviewManager struct {
-	mu        sync.Mutex
-	instances map[string]*previewInstance
+	mu          sync.Mutex
+	instances   map[string]*previewInstance
+	sweeperOnce sync.Once
 }
 
 var defaultPreviewMgr = &webuddyPreviewManager{
 	instances: make(map[string]*previewInstance),
+}
+
+func (m *webuddyPreviewManager) startIdleSweeper() {
+	m.sweeperOnce.Do(func() {
+		go func() {
+			ticker := time.NewTicker(5 * time.Minute)
+			defer ticker.Stop()
+			for range ticker.C {
+				cutoff := time.Now().Add(-previewIdleTTL).Unix()
+				var stale []*previewInstance
+				m.mu.Lock()
+				for pid, inst := range m.instances {
+					last := inst.lastAccessedAt.Load()
+					if last == 0 {
+						last = inst.StartedAt.Unix()
+					}
+					if last < cutoff {
+						stale = append(stale, inst)
+						delete(m.instances, pid)
+					}
+				}
+				m.mu.Unlock()
+				for _, inst := range stale {
+					inst.stop()
+				}
+			}
+		}()
+	})
 }
 
 func allocFreeLocalPort() (int, error) {
@@ -357,9 +394,11 @@ func (m *webuddyPreviewManager) start(ctx context.Context, pid, projName, repoPa
 		return previewStatusDTO{}, fmt.Errorf("预览服务在 15 秒内未监听端口 %d，最近日志：%s", port, strings.Join(inst.snapshotLogs(), " | "))
 	}
 
+	inst.touch()
 	m.mu.Lock()
 	m.instances[pid] = inst
 	m.mu.Unlock()
+	m.startIdleSweeper()
 	return m.status(pid, projName), nil
 }
 
@@ -470,6 +509,7 @@ func (h *webuddyEnvHandlers) previewProxy(c *gin.Context) {
 		c.String(http.StatusServiceUnavailable, fmt.Sprintf(`<!doctype html><html><body style="font-family:sans-serif;padding:32px;color:#334155"><h3>项目预览服务尚未启动 (%s)</h3><p>请返回 Webuddy 对话框或知识库点击「一键启动实时预览」后再刷新本页面。</p></body></html>`, html.EscapeString(pid)))
 		return
 	}
+	inst.touch()
 
 	target, _ := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", inst.Port))
 	proxy := httputil.NewSingleHostReverseProxy(target)

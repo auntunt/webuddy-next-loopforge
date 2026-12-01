@@ -253,17 +253,31 @@ func (s *autoTestStore) saveLocked() error {
 	if err := os.MkdirAll(filepath.Dir(storePath), 0o755); err != nil {
 		return err
 	}
-	// Cap run history at 200 most recent runs
+	// Cap run history at 200 most recent runs and remove orphaned screenshot files.
 	if len(s.data.Runs) > 200 {
 		sort.Slice(s.data.Runs, func(i, j int) bool {
 			return s.data.Runs[i].StartedAt.After(s.data.Runs[j].StartedAt)
 		})
+		evicted := s.data.Runs[200:]
 		s.data.Runs = s.data.Runs[:200]
+		_, shotDir := s.resolvePaths()
+		if shotDir != "" {
+			for _, rn := range evicted {
+				for _, sr := range rn.StepResults {
+					if sr.ScreenshotURL != "" {
+						fname := filepath.Base(sr.ScreenshotURL)
+						if fname != "" && fname != "." && fname != ".." {
+							_ = os.Remove(filepath.Join(shotDir, fname))
+						}
+					}
+				}
+			}
+		}
 	}
 	if len(s.data.Precedents) > 150 {
 		s.data.Precedents = s.data.Precedents[:150]
 	}
-	raw, err := json.MarshalIndent(s.data, "", "  ")
+	raw, err := json.Marshal(s.data)
 	if err != nil {
 		return err
 	}
@@ -775,7 +789,7 @@ func (h *webuddyAutoTestHandlers) executeCase(ctx context.Context, tc AutoTestCa
 		}
 		sr.Status = "passed"
 		if chrome != nil {
-			shotName := fmt.Sprintf("%s-pre.png", runID)
+			shotName := fmt.Sprintf("%s-pre.jpg", runID)
 			if chrome.capturePNG(rctx, filepath.Join(shotDir, shotName)) == nil {
 				sr.ScreenshotURL = "/api/webuddy/autotest/screenshots/" + shotName
 			}
@@ -808,7 +822,7 @@ func (h *webuddyAutoTestHandlers) executeCase(ctx context.Context, tc AutoTestCa
 		}
 		sr.Status = "passed"
 		if chrome != nil {
-			shotName := fmt.Sprintf("%s-entry.png", runID)
+			shotName := fmt.Sprintf("%s-entry.jpg", runID)
 			if chrome.capturePNG(rctx, filepath.Join(shotDir, shotName)) == nil {
 				sr.ScreenshotURL = "/api/webuddy/autotest/screenshots/" + shotName
 			}
@@ -916,7 +930,7 @@ func (h *webuddyAutoTestHandlers) executeCase(ctx context.Context, tc AutoTestCa
 
 		sr.DurationMs = time.Since(stepStart).Milliseconds()
 		if chrome != nil {
-			shotName := fmt.Sprintf("%s-step-%d.png", runID, sr.StepIndex)
+			shotName := fmt.Sprintf("%s-step-%d.jpg", runID, sr.StepIndex)
 			if chrome.capturePNG(rctx, filepath.Join(shotDir, shotName)) == nil {
 				sr.ScreenshotURL = "/api/webuddy/autotest/screenshots/" + shotName
 			}
@@ -2131,7 +2145,10 @@ func (s *autoTestStore) screenshotScope(name string) (tenantID, projectID string
 // GET /api/webuddy/autotest/screenshots/:name
 func (h *webuddyAutoTestHandlers) serveScreenshot(c *gin.Context) {
 	name := filepath.Base(strings.TrimSpace(c.Param("name")))
-	if name == "" || !strings.HasSuffix(name, ".png") || strings.Contains(name, "..") {
+	lowerName := strings.ToLower(name)
+	isJPG := strings.HasSuffix(lowerName, ".jpg") || strings.HasSuffix(lowerName, ".jpeg")
+	isPNG := strings.HasSuffix(lowerName, ".png")
+	if name == "" || (!isPNG && !isJPG) || strings.Contains(name, "..") {
 		c.Status(http.StatusNotFound)
 		return
 	}
@@ -2166,7 +2183,11 @@ func (h *webuddyAutoTestHandlers) serveScreenshot(c *gin.Context) {
 		c.Status(http.StatusNotFound)
 		return
 	}
-	c.Header("Content-Type", "image/png")
+	if isJPG {
+		c.Header("Content-Type", "image/jpeg")
+	} else {
+		c.Header("Content-Type", "image/png")
+	}
 	c.Header("Cache-Control", "private, no-store")
 	c.File(full)
 }

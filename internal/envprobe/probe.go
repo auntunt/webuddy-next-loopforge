@@ -13,7 +13,7 @@ import (
 	"time"
 )
 
-const DefaultProbeTTL = 5 * time.Minute
+const DefaultProbeTTL = 30 * time.Minute
 
 type cachedCLIProbe struct {
 	Fingerprint string
@@ -244,6 +244,16 @@ func probeSingleCLI(ctx context.Context, c CLIStatus) cachedCLIProbe {
 	var models []string
 	if c.ID == "codex" {
 		models = discoverCodexModels(tctx, c.DefaultModel)
+		// Gateway mode: a live 200 response from GET /models proves gateway + auth
+		// health with 0 tokens and ~150ms latency instead of cold-starting a full CLI.
+		if c.AuthMode == "gateway" && len(models) > 0 {
+			return cachedCLIProbe{
+				Status:    "ok",
+				LatencyMs: time.Since(start).Milliseconds(),
+				Models:    models,
+				ProbedAt:  time.Now().UTC(),
+			}
+		}
 	}
 
 	var cmd *exec.Cmd

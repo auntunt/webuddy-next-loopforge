@@ -98,34 +98,43 @@ func resolveRelativeTargetURL(baseURL, stepTarget string) (string, error) {
 	return resolved.String(), nil
 }
 
+var (
+	localChromeBinOnce   sync.Once
+	localChromeBinCached string
+)
+
 func findLocalChromeBinary() string {
 	if custom := strings.TrimSpace(os.Getenv("AGENTFLOW_CHROME_BIN")); custom != "" {
 		if st, err := os.Stat(custom); err == nil && !st.IsDir() {
 			return custom
 		}
 	}
-	candidates := []string{
-		"google-chrome",
-		"google-chrome-stable",
-		"chromium-browser",
-		"chromium",
-		"/usr/bin/google-chrome",
-		"/usr/bin/chromium-browser",
-		"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-		"/Applications/Chromium.app/Contents/MacOS/Chromium",
-	}
-	for _, c := range candidates {
-		if filepath.IsAbs(c) {
-			if st, err := os.Stat(c); err == nil && !st.IsDir() {
-				return c
+	localChromeBinOnce.Do(func() {
+		candidates := []string{
+			"google-chrome",
+			"google-chrome-stable",
+			"chromium-browser",
+			"chromium",
+			"/usr/bin/google-chrome",
+			"/usr/bin/chromium-browser",
+			"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+			"/Applications/Chromium.app/Contents/MacOS/Chromium",
+		}
+		for _, c := range candidates {
+			if filepath.IsAbs(c) {
+				if st, err := os.Stat(c); err == nil && !st.IsDir() {
+					localChromeBinCached = c
+					return
+				}
+				continue
 			}
-			continue
+			if p, err := exec.LookPath(c); err == nil && p != "" {
+				localChromeBinCached = p
+				return
+			}
 		}
-		if p, err := exec.LookPath(c); err == nil && p != "" {
-			return p
-		}
-	}
-	return ""
+	})
+	return localChromeBinCached
 }
 
 // ---------- Lightweight Direct WebSocket CDP Session ----------
@@ -477,9 +486,11 @@ func (s *autoChromeSession) capturePNG(ctx context.Context, destPath string) err
 	}
 	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	if err := s.call(cctx, true, "Page.captureScreenshot", map[string]any{
-		"format": "png",
-	}, &res); err != nil {
+	params := map[string]any{"format": "png"}
+	if strings.HasSuffix(strings.ToLower(destPath), ".jpg") || strings.HasSuffix(strings.ToLower(destPath), ".jpeg") {
+		params = map[string]any{"format": "jpeg", "quality": 75}
+	}
+	if err := s.call(cctx, true, "Page.captureScreenshot", params, &res); err != nil {
 		return err
 	}
 	raw, err := base64.StdEncoding.DecodeString(res.Data)

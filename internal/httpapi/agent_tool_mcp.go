@@ -242,8 +242,17 @@ func (h *agentToolGateway) callTool(ctx context.Context, session *AgentToolSessi
 	if session.requestedMode() != "" {
 		return mcpToolTextResult(assistantHandoffNotice, true), nil
 	}
+	var cachedCatalog []agentToolDescriptor
+	catalogLoaded := false
+	getCatalog := func() []agentToolDescriptor {
+		if !catalogLoaded {
+			cachedCatalog = h.buildCatalog(ctx, session)
+			catalogLoaded = true
+		}
+		return cachedCatalog
+	}
 	if session.RuntimeMode == domain.AssistantModeWorkspace {
-		if _, ok := lookupAgentTool(h.buildCatalog(ctx, session), name); !ok {
+		if _, ok := lookupAgentTool(getCatalog(), name); !ok {
 			return nil, fmt.Errorf("%w: %s", errAgentToolForbidden, name)
 		}
 	}
@@ -270,7 +279,7 @@ func (h *agentToolGateway) callTool(ctx context.Context, session *AgentToolSessi
 	}
 	if session.sopDesigner() {
 		// The designer catalog is the allowlist; nothing outside it runs.
-		if _, ok := lookupAgentTool(h.buildCatalog(ctx, session), name); !ok {
+		if _, ok := lookupAgentTool(getCatalog(), name); !ok {
 			return nil, fmt.Errorf("%w: %s", errAgentToolForbidden, name)
 		}
 	}
@@ -294,7 +303,7 @@ func (h *agentToolGateway) callTool(ctx context.Context, session *AgentToolSessi
 	if session.Mode == AgentToolAssistant && isWebuddyAssistantTool(name) {
 		return h.callWebuddyAssistantTool(ctx, session, name, params.Arguments)
 	}
-	catalog := h.buildCatalog(ctx, session)
+	catalog := getCatalog()
 	tool, ok := lookupAgentTool(catalog, name)
 	if !ok {
 		kind, upstream, parsed := parseNamespacedAgentTool(name)

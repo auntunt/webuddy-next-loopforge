@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"agentflow/internal/apperr"
@@ -154,12 +155,15 @@ func TestBinaryDiffMarksIncompleteUnknown(t *testing.T) {
 }
 
 type fakeDiagnoser struct {
+	mu    sync.Mutex
 	calls int
 }
 
 func (f *fakeDiagnoser) DiagnoseBatch(_ context.Context, req codereview.BatchRequest) (codereview.BatchDiagnosis, error) {
+	f.mu.Lock()
 	f.calls++
-	if f.calls == 1 {
+	f.mu.Unlock()
+	if req.Index == 1 {
 		return codereview.ParseBatchDiagnosis("```json\n{\"verdict\":\"fail\",\"blocking\":[\"a.go:10 缺少权限校验\"],\"advisory\":[\"可补充注释\"],\"ac\":[{\"id\":\"AC-1\",\"result\":\"fail\",\"evidence\":\"未鉴权\"}],\"scope\":{\"new\":[\"AC-1\"]},\"evidence\":\"已核查 a.go\",\"cause\":\"缺少鉴权\"}\n```")
 	}
 	return codereview.ParseBatchDiagnosis(`{"verdict":"pass","advisory":["b.go 风格良好"],"ac":[{"id":"AC-2","result":"pass","evidence":"测试覆盖"}]}`)
@@ -172,7 +176,7 @@ func TestRunAutomatedReviewBatchedAggregation(t *testing.T) {
 	}
 	defer store.Close()
 	svc := codereview.NewService(store, func() string { return "auto-1" })
-	pad := strings.Repeat("// pad-line\n", 700)
+	pad := strings.Repeat("// pad-line\n", 1600)
 	diff := "diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@ -1 +1 @@\n+func a() {}\n+" + pad +
 		"diff --git a/b.go b/b.go\n--- a/b.go\n+++ b/b.go\n@@ -1 +1 @@\n+func b() {}\n+" + pad
 

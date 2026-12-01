@@ -18,8 +18,9 @@ import (
 	"agentflow/internal/domain"
 )
 
-// PartSize mirrors Webuddy's code_review.py PART_SIZE = 14000.
-const PartSize = 14000
+// PartSize balances token efficiency (avoiding repeated CLI cold starts)
+// with model attention recall (avoiding lost-in-the-middle on giant diffs).
+const PartSize = 30000
 
 const gitEmptyTreeHash = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 
@@ -43,6 +44,14 @@ var (
 		":!*.gif", ":!**/*.gif",
 		":!*.ico", ":!**/*.ico",
 		":!*.webp", ":!**/*.webp",
+		":!*.svg", ":!**/*.svg",
+		":!*.min.js", ":!**/*.min.js",
+		":!*.map", ":!**/*.map",
+		":!*.pb.go", ":!**/*.pb.go",
+		":!*_gen.go", ":!**/*_gen.go",
+		":!dist/**", ":!**/dist/**",
+		":!vendor/**", ":!**/vendor/**",
+		":!web/native-chat/assets/**",
 		":!*.woff", ":!**/*.woff",
 		":!*.woff2", ":!**/*.woff2",
 		":!*.ttf", ":!**/*.ttf",
@@ -550,6 +559,106 @@ func gitDiffRangeArgs(baseCommit, headCommit string, extra ...string) []string {
 		baseArgs = append(baseArgs, baseCommit+".."+headCommit)
 	}
 	return append(baseArgs, extra...)
+}
+
+func isHexCommitSHA(s string) bool {
+	if len(s) != 40 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+// VerifyFreshnessList checks freshness for a slice of reviews while deduplicating
+// git rev-parse / git status per repoPath and skipping already-merged or superseded
+// historical records. This eliminates N*4 git subprocess storms on list endpoints.
+func (s *Service) VerifyFreshnessList(ctx context.Context, items []domain.CodeReviewRecord) {
+	type repoSnap struct {
+		missing    bool
+		headErr    bool
+		curHead    string
+		dirtyFiles []string
+	}
+	cache := map[string]*repoSnap{}
+	getSnap := func(repoPath string) *repoSnap {
+		if snap, ok := cache[repoPath]; ok {
+			return snap
+		}
+		snap := &repoSnap{}
+		if _, err := os.Stat(repoPath); err != nil {
+			snap.missing = true
+			cache[repoPath] = snap
+			return snap
+		}
+		curHead, err := gitOutput(ctx, repoPath, "-c", "core.fsmonitor=", "rev-parse", "--verify", "--end-of-options", "HEAD^{commit}")
+		if err != nil {
+			snap.headErr = true
+			cache[repoPath] = snap
+			return snap
+		}
+		snap.curHead = curHead
+		dirty, _ := WorktreeDirtyFiles(ctx, repoPath)
+		snap.dirtyFiles = dirty
+		cache[repoPath] = snap
+		return snap
+	}
+
+	for i := range items {
+		rec := &items[i]
+		// Historical merged or superseded reviews do not need live git probing.
+		if rec.MergedAt != nil || strings.TrimSpace(rec.SupersededBy) != "" {
+			continue
+		}
+		repoPath := strings.TrimSpace(rec.RepoPath)
+		headCommit := strings.TrimSpace(rec.HeadCommit)
+		baseCommit := strings.TrimSpace(rec.BaseCommit)
+		if repoPath == "" || headCommit == "" || baseCommit == "manual-diff" {
+			continue
+		}
+		snap := getSnap(repoPath)
+		if snap.missing {
+			rec.Stale = true
+			rec.StaleReason = "审查关联仓库目录已不存在或被移动，签收与交付凭证已失效，请重新发起代码审查"
+			continue
+		}
+		if snap.headErr {
+			rec.Stale = true
+			rec.StaleReason = "无法校验审查关联仓库当前 HEAD，签收凭证已失效，请重新发起代码审查"
+			continue
+		}
+		if snap.curHead != headCommit {
+			shortCur := snap.curHead
+			if len(shortCur) > 10 {
+				shortCur = shortCur[:10]
+			}
+			shortRec := headCommit
+			if len(shortRec) > 10 {
+				shortRec = shortRec[:10]
+			}
+			rec.Stale = true
+			rec.StaleReason = fmt.Sprintf("代码仓库已变更（审查基于 %s，当前 HEAD 为 %s），历史签收已失效，请重新发起代码审查", shortRec, shortCur)
+			continue
+		}
+		if len(snap.dirtyFiles) > 0 {
+			rec.Stale = true
+			rec.StaleReason = fmt.Sprintf("代码仓库存在未提交的工作区修改（%s），历史签收已失效，请提交并重新发起代码审查", formatDirtyFilesHint(snap.dirtyFiles))
+			continue
+		}
+		// When both baseCommit and headCommit are immutable 40-char SHAs, HEAD matches,
+		// and worktree is clean, git diff base..head is content-addressed and immutable.
+		if isHexCommitSHA(baseCommit) && isHexCommitSHA(headCommit) {
+			continue
+		}
+		if stale, reason := s.VerifyFreshness(ctx, *rec); stale {
+			rec.Stale = true
+			rec.StaleReason = reason
+		}
+	}
 }
 
 // VerifyFreshness checks whether the repository referenced by rec still matches the

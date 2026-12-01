@@ -31,16 +31,15 @@ RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache
 COPY --from=chatbot /src/web/native-chat/ web/native-chat/
 RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build GOOS=${TARGETOS} GOARCH=${TARGETARCH} bash scripts/build-binaries.sh --platform /out
 
-FROM node:22-bookworm
+FROM node:22-bookworm-slim
 ARG CODEBUDDY_PACKAGE=@tencent-ai/codebuddy-code@2.167.0
 ARG NPM_REGISTRY=
-RUN --mount=type=cache,target=/root/.npm apt-get update && apt-get install -y --no-install-recommends ca-certificates git openssh-client bash curl python3 ripgrep chromium \
+RUN --mount=type=cache,target=/root/.npm apt-get update && apt-get install -y --no-install-recommends ca-certificates git openssh-client bash curl ripgrep chromium \
  && rm -rf /var/lib/apt/lists/* \
- && sh -ec 'if [ -n "$NPM_REGISTRY" ]; then export npm_config_registry="$NPM_REGISTRY"; fi; npm install -g @openai/codex@0.162.1 @deepseek-ai/dsh@0.2.2-rc.1 @wecom/cli@1.3.4 && wecom-cli --version && if [ -n "$CODEBUDDY_PACKAGE" ]; then npm install -g "$CODEBUDDY_PACKAGE"; fi'
+ && sh -ec 'if [ -n "$NPM_REGISTRY" ]; then export npm_config_registry="$NPM_REGISTRY"; fi; npm install -g --no-audit --no-fund @openai/codex@0.162.1 @deepseek-ai/dsh@0.2.2-rc.1 @wecom/cli@1.3.4 && wecom-cli --version && if [ -n "$CODEBUDDY_PACKAGE" ]; then npm install -g --no-audit --no-fund "$CODEBUDDY_PACKAGE"; fi'
 # A relocatable Python that sandboxes of images without python3 mount for the
-# native CLI hooks (internal/runtime/toolchain.go). Its terminfo database has
-# names differing only in case, which a case-insensitive data directory (macOS)
-# cannot hold; the hooks never use curses.
+# native CLI hooks (internal/runtime/toolchain.go), also reused as the container's
+# single python3 runtime so we avoid shipping two full Python installations.
 ARG TARGETARCH
 ARG PYTHON_STANDALONE=20261110/cpython-3.12.16+20261110
 ARG PYTHON_STANDALONE_SHA256_AMD64=6a9e62dad033790aef722dbd370e0ce76ce17b73627ba3ae679f537049350b39
@@ -56,6 +55,7 @@ RUN case "${TARGETARCH:-amd64}" in \
  && tar -xzf /tmp/python.tar.gz -C /app \
  && rm -f /tmp/python.tar.gz \
  && rm -rf /app/python/share/terminfo \
+ && ln -sf /app/python/bin/python3 /usr/local/bin/python3 \
  && /app/python/bin/python3 -c 'import json,urllib.request,ctypes'
 COPY --from=docker:27-cli /usr/local/bin/docker /usr/local/bin/docker
 COPY --from=docker:27-cli /usr/local/libexec/docker/cli-plugins/docker-buildx /usr/local/libexec/docker/cli-plugins/docker-buildx

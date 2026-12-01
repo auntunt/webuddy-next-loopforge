@@ -261,7 +261,10 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 				defer cancel()
 				_, _ = d.createGitHubPRFromRunPatch(ctx, runID, 0)
 			}(settled.ID)
-			_ = d.startAsyncKBBatchUpdate("sop-auto-sync", pid, 3, "", false)
+			// Only trigger async KB batch sync when this run targets a repository and is not a read-only audit/intake SOP.
+			if len(settled.RepositoryContexts()) > 0 && settled.WorkflowID != repo.PstackProveAuditWorkflowID && settled.WorkflowID != repo.PstackRecallIntakeWorkflowID {
+				_ = d.startAsyncKBBatchUpdate("sop-auto-sync", pid, 3, "", false)
+			}
 		}
 	}
 	api := &Server{
@@ -942,8 +945,26 @@ func serveBindCLIScript(c *gin.Context) {
 	_, _ = c.Writer.Write(script)
 }
 
+var healthKBCache struct {
+	mu        stdsync.Mutex
+	checkedAt time.Time
+	ok        bool
+	reason    string
+	source    string
+}
+
 func (s *Server) health(c *gin.Context) {
-	kbOK, kbReason, kbSource := webuddykb.NewService().HealthStatus()
+	healthKBCache.mu.Lock()
+	if time.Since(healthKBCache.checkedAt) > 30*time.Second {
+		svc := webuddykb.NewService()
+		if s.webuddyKB != nil && s.webuddyKB.svc != nil {
+			svc = s.webuddyKB.svc
+		}
+		healthKBCache.ok, healthKBCache.reason, healthKBCache.source = svc.HealthStatus()
+		healthKBCache.checkedAt = time.Now()
+	}
+	kbOK, kbReason, kbSource := healthKBCache.ok, healthKBCache.reason, healthKBCache.source
+	healthKBCache.mu.Unlock()
 	c.JSON(http.StatusOK, map[string]any{
 		"status": "ok",
 		"role":   "api",

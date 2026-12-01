@@ -277,22 +277,162 @@ func (s *Service) Search(ctx context.Context, repoPath, query string, limit int)
 	return s.runJSON(ctx, args...)
 }
 
+var sensitiveExactNames = map[string]bool{
+	".env": true, "id_rsa": true, "id_ed25519": true, "id_ecdsa": true, "id_dsa": true,
+	"credentials.json": true, ".credentials.json": true, "auth.json": true,
+	"secrets.yaml": true, "secrets.yml": true, "secrets.json": true, ".npmrc": true, ".pypirc": true,
+}
+
+var sensitiveAllowedExamples = map[string]bool{
+	".env.example": true, ".env.sample": true, ".env.template": true, ".env.dist": true,
+}
+
+var sensitiveSuffixes = []string{".pem", ".key", ".p12", ".pfx", ".jks", ".keystore"}
+
+func isSensitiveRelPath(relPath string) bool {
+	norm := strings.TrimSpace(strings.ReplaceAll(relPath, "\\", "/"))
+	parts := strings.Split(norm, "/")
+	base := ""
+	for i := len(parts) - 1; i >= 0; i-- {
+		if parts[i] != "" {
+			base = strings.ToLower(parts[i])
+			break
+		}
+	}
+	if base == "" {
+		return false
+	}
+	if sensitiveAllowedExamples[base] {
+		return false
+	}
+	if sensitiveExactNames[base] || strings.HasPrefix(base, ".env.") {
+		return true
+	}
+	for _, ext := range sensitiveSuffixes {
+		if strings.HasSuffix(base, ext) {
+			return true
+		}
+	}
+	return false
+}
+
+func isWithinRoot(root, target string) bool {
+	rel, err := filepath.Rel(root, target)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (!strings.HasPrefix(rel, ".."+string(filepath.Separator)) && rel != "..")
+}
+
+func splitLinesPreserve(raw []byte) []string {
+	text := strings.ReplaceAll(string(raw), "\r\n", "\n")
+	text = strings.ReplaceAll(text, "\r", "\n")
+	if text == "" {
+		return nil
+	}
+	lines := strings.Split(text, "\n")
+	if len(lines) > 0 && lines[len(lines)-1] == "" {
+		lines = lines[:len(lines)-1]
+	}
+	return lines
+}
+
 func (s *Service) ReadFile(ctx context.Context, repoPath, relPath string, start, end int) (json.RawMessage, error) {
 	rp := strings.TrimSpace(relPath)
 	if rp == "" {
 		return nil, apperr.New(apperr.Invalid, "文档路径不能为空")
 	}
-	args := []string{"read", "--path", rp}
-	if p := strings.TrimSpace(repoPath); p != "" {
-		args = append(args, "--repo", p)
+	var targetPath, source string
+	if strings.HasPrefix(rp, "builtin:") {
+		name := filepath.Base(strings.TrimPrefix(rp, "builtin:"))
+		builtinDir := filepath.Join(filepath.Dir(s.BridgePath), "kb")
+		absDir, err := filepath.EvalSymlinks(builtinDir)
+		if err != nil {
+			absDir, _ = filepath.Abs(builtinDir)
+		}
+		candidate := filepath.Join(absDir, name)
+		resolved, err := filepath.EvalSymlinks(candidate)
+		if err != nil || !isWithinRoot(absDir, resolved) {
+			return nil, apperr.New(apperr.Invalid, fmt.Sprintf("内置知识文档不存在: %s", name))
+		}
+		st, err := os.Stat(resolved)
+		if err != nil || st.IsDir() {
+			return nil, apperr.New(apperr.Invalid, fmt.Sprintf("内置知识文档不存在: %s", name))
+		}
+		targetPath = resolved
+		source = "builtin"
+	} else {
+		p := strings.TrimSpace(repoPath)
+		if p == "" {
+			return nil, apperr.New(apperr.Invalid, "读取项目文件需要提供 repoPath")
+		}
+		if isSensitiveRelPath(rp) {
+			return nil, apperr.New(apperr.Invalid, fmt.Sprintf("安全策略禁止读取敏感凭据或密钥文件: %s", rp))
+		}
+		if filepath.IsAbs(rp) {
+			return nil, apperr.New(apperr.Invalid, "路径必须是仓库内相对路径")
+		}
+		for _, part := range strings.Split(strings.ReplaceAll(rp, "\\", "/"), "/") {
+			if part == ".." {
+				return nil, apperr.New(apperr.Invalid, "路径必须是仓库内相对路径")
+			}
+		}
+		absRoot, err := filepath.EvalSymlinks(p)
+		if err != nil {
+			absRoot, err = filepath.Abs(p)
+			if err != nil {
+				return nil, apperr.New(apperr.Invalid, fmt.Sprintf("文件不存在: %s", rp))
+			}
+		}
+		candidate := filepath.Join(absRoot, filepath.FromSlash(rp))
+		resolved, err := filepath.EvalSymlinks(candidate)
+		if err != nil || !isWithinRoot(absRoot, resolved) {
+			return nil, apperr.New(apperr.Invalid, fmt.Sprintf("文件不存在: %s", rp))
+		}
+		st, err := os.Stat(resolved)
+		if err != nil || st.IsDir() {
+			return nil, apperr.New(apperr.Invalid, fmt.Sprintf("文件不存在: %s", rp))
+		}
+		targetPath = resolved
+		source = "project"
 	}
+
+	raw, err := os.ReadFile(targetPath)
+	if err != nil {
+		return nil, apperr.New(apperr.Unavailable, fmt.Sprintf("读取文件失败: %v", err))
+	}
+	lines := splitLinesPreserve(raw)
+	total := len(lines)
+	sLine := 1
 	if start > 0 {
-		args = append(args, "--start", strconv.Itoa(start))
+		sLine = start
 	}
-	if end > 0 {
-		args = append(args, "--end", strconv.Itoa(end))
+	eLine := total
+	if end > 0 && end < total {
+		eLine = end
 	}
-	return s.runJSON(ctx, args...)
+	if eLine < sLine {
+		eLine = sLine
+	}
+	var sliced string
+	if total > 0 && sLine <= total {
+		if eLine > total {
+			eLine = total
+		}
+		sliced = strings.Join(lines[sLine-1:eLine], "\n")
+	}
+	out, err := json.Marshal(map[string]any{
+		"source":     source,
+		"path":       rp,
+		"start":      sLine,
+		"end":        eLine,
+		"totalLines": total,
+		"content":    sliced,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return json.RawMessage(out), nil
 }
 
 func (s *Service) VerifyEvidence(ctx context.Context, repoPath, ref string) (json.RawMessage, error) {
@@ -300,6 +440,64 @@ func (s *Service) VerifyEvidence(ctx context.Context, repoPath, ref string) (jso
 	r := strings.TrimSpace(ref)
 	if p == "" || r == "" {
 		return nil, apperr.New(apperr.Invalid, "需要提供仓库路径和源码证据引用（格式：文件:行 或 文件:起行-止行）")
+	}
+	// Pure-Go fast path for standard file:line[-end] references (avoids Python cold start).
+	if colonIdx := strings.LastIndex(r, ":"); colonIdx > 0 {
+		filePart := strings.TrimSpace(r[:colonIdx])
+		lineSpec := strings.TrimSpace(r[colonIdx+1:])
+		if isSensitiveRelPath(filePart) {
+			return nil, apperr.New(apperr.Invalid, fmt.Sprintf("安全策略禁止核验敏感凭据或密钥文件: %s", filePart))
+		}
+		startLine, endLine := 0, 0
+		if dashIdx := strings.Index(lineSpec, "-"); dashIdx > 0 {
+			sVal, err1 := strconv.Atoi(strings.TrimSpace(lineSpec[:dashIdx]))
+			eVal, err2 := strconv.Atoi(strings.TrimSpace(lineSpec[dashIdx+1:]))
+			if err1 == nil && err2 == nil && sVal > 0 && eVal >= sVal {
+				startLine, endLine = sVal, eVal
+			}
+		} else if sVal, err1 := strconv.Atoi(lineSpec); err1 == nil && sVal > 0 {
+			startLine, endLine = sVal, sVal
+		}
+		if startLine > 0 && !filepath.IsAbs(filePart) && !strings.Contains(filePart, "..") {
+			absRoot, err := filepath.EvalSymlinks(p)
+			if err != nil {
+				absRoot, _ = filepath.Abs(p)
+			}
+			if absRoot != "" {
+				resolved, err := filepath.EvalSymlinks(filepath.Join(absRoot, filepath.FromSlash(filePart)))
+				if err == nil && isWithinRoot(absRoot, resolved) {
+					if raw, rerr := os.ReadFile(resolved); rerr == nil {
+						lines := splitLinesPreserve(raw)
+						if startLine <= len(lines) {
+							if endLine > len(lines) {
+								endLine = len(lines)
+							}
+							var b strings.Builder
+							for ln := startLine; ln <= endLine; ln++ {
+								if b.Len() > 0 {
+									b.WriteByte('\n')
+								}
+								fmt.Fprintf(&b, "%d: %s", ln, lines[ln-1])
+							}
+							where := fmt.Sprintf("%s:%d", filePart, startLine)
+							if endLine > startLine {
+								where = fmt.Sprintf("%s:%d-%d", filePart, startLine, endLine)
+							}
+							if out, merr := json.Marshal(map[string]any{
+								"valid":   true,
+								"where":   where,
+								"file":    filePart,
+								"line":    startLine,
+								"end":     endLine,
+								"snippet": b.String(),
+							}); merr == nil {
+								return json.RawMessage(out), nil
+							}
+						}
+					}
+				}
+			}
+		}
 	}
 	return s.runJSON(ctx, "verify-evidence", "--repo", p, "--ref", r)
 }

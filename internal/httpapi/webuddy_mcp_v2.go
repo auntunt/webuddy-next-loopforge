@@ -164,11 +164,11 @@ func (s *sharedContextStore) saveLocked() error {
 	if len(s.audits) > 500 {
 		s.audits = s.audits[len(s.audits)-500:]
 	}
-	raw, err := json.MarshalIndent(map[string]any{
+	raw, err := json.Marshal(map[string]any{
 		"entries":       s.entries,
 		"audits":        s.audits,
 		"tokenPolicies": s.tokenPolicies,
-	}, "", "  ")
+	})
 	if err != nil {
 		return err
 	}

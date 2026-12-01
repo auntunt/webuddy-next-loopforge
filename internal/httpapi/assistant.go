@@ -1011,13 +1011,16 @@ func (h *assistantHandlers) turnPrompt(req assistantRequest, sourceRoot string, 
 	if resume {
 		return context + assistantUnfinishedTurnNote(req.Messages) + "\n用户：\n" + assistantSteerPrefix(req.Messages) + lastAssistantUserContent(req.Messages)
 	}
-	sourceInfo := "源码快照未配置，不得声称已阅读代码。"
-	if files, err := assistantSourceFiles(sourceRoot); err == nil {
-		data, _ := json.Marshal(files)
-		if len(data) > 14000 {
-			data = []byte("目录过长")
+	sourceInfo := ""
+	if strings.TrimSpace(req.ProjectID) == "" {
+		sourceInfo = "源码快照未配置，不得声称已阅读代码。"
+		if files, err := assistantSourceFiles(sourceRoot); err == nil {
+			data, _ := json.Marshal(files)
+			if len(data) > 14000 {
+				data = []byte("目录过长")
+			}
+			sourceInfo = "当前版本源码文件列表仅作参考：" + string(data)
 		}
-		sourceInfo = "当前版本源码文件列表仅作参考：" + string(data)
 	}
 	history, _ := json.Marshal(assistantPromptMessages(req.Messages))
 	return sourceInfo + "\n" + context + "\n对话：\n" + string(history)

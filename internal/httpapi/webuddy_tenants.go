@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"agentflow/internal/domain"
@@ -54,7 +55,7 @@ type tenantStateSnapshot struct {
 
 type tenantStore struct {
 	mu      sync.RWMutex
-	loaded  bool
+	loaded  atomic.Bool
 	path    string
 	state   tenantStateSnapshot
 }
@@ -70,9 +71,12 @@ func randomInviteCode() string {
 }
 
 func (s *tenantStore) ensureLoaded() {
+	if s.loaded.Load() {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.loaded {
+	if s.loaded.Load() {
 		return
 	}
 	if s.path == "" {
@@ -118,7 +122,7 @@ func (s *tenantStore) ensureLoaded() {
 			UpdatedAt:       now,
 		}
 	}
-	s.loaded = true
+	s.loaded.Store(true)
 }
 
 func (s *tenantStore) saveLocked() error {

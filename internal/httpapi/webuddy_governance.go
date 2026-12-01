@@ -130,7 +130,7 @@ func (g *governanceStore) setUserRecord(userID int64, rec UserRBACRecord) error 
 }
 
 func writeAtomicJSON(path string, v any) error {
-	raw, err := json.MarshalIndent(v, "", "  ")
+	raw, err := json.Marshal(v)
 	if err != nil {
 		return err
 	}
