@@ -1111,7 +1111,7 @@ function bind(){
 	$('#refreshDashboard').onclick=refreshDashboard;
 	$('#refreshIssues').onclick=refreshIssues;
 	$('#refreshSOPs').onclick=refreshWorkflowMetrics;
-  const debounceSearch=(fn,wait=150)=>{let t=0;return e=>{if(e&&e.isComposing)return;clearTimeout(t);t=setTimeout(()=>fn(e),wait)}};
+  const debounceSearch=(fn,wait=150)=>{let t=0;return e=>{const el=e&&e.target;if(el&&el.addEventListener&&!el.dataset?.wbImeBound){if(el.dataset)el.dataset.wbImeBound='1';el.addEventListener('compositionend',ce=>{clearTimeout(t);fn(ce)})}if(e&&e.isComposing)return;clearTimeout(t);t=setTimeout(()=>fn(e),wait)}};
   window.debounceSearch=debounceSearch;
   $('#agentSearch').oninput=debounceSearch(()=>renderAgents());$('#agentPrev').onclick=agentWizardPrev;$('#agentNext').onclick=agentWizardNext;$$('[data-wizard-steps="agent"] [data-agent-tab]').forEach(b=>b.onclick=()=>setAgentTab(b.dataset.agentTab));$$('[data-wizard-steps="agent-create"] [data-create-step]').forEach(b=>b.onclick=()=>{if(!b.disabled)setAgentCreateStep(Number(b.dataset.createStep))});bindAgentModalInputs();$$('.agent-close').forEach(b=>b.onclick=closeAgentWizard);
   $('#newRunFromRuns')&&($('#newRunFromRuns').onclick=()=>switchView('issues'));

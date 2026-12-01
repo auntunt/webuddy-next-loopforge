@@ -199,6 +199,9 @@ func (h *webuddyKBHandlers) dispatchMCPTool(ctx context.Context, httpReq *http.R
 				return allowed[0].localPath, nil
 			}
 			if len(allowed) == 0 {
+				if name == "kb_search" || (name == "kb_fetch" && strings.HasPrefix(strArg("path"), "builtin:")) {
+					return "", nil
+				}
 				return "", fmt.Errorf("当前账号下无权访问任何已注册代码仓库，请确认项目权限")
 			}
 			return "", fmt.Errorf("存在多个可访问仓库，请显式传入 repoPath、repoRemote 或 projectId")

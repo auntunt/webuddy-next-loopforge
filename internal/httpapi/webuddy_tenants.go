@@ -1120,7 +1120,7 @@ func (h *webuddyEnvHandlers) clonePresetSOPToTenant(c *gin.Context) {
 	cloned.Name = newName
 	cloned.ProjectID = targetProjectID
 	cloned.Generic = false
-	cloned.Shared = targetProjectID == ""
+	cloned.Shared = false
 	cloned.Status = "published"
 	cloned.Owner = actor
 	cloned.Version = 1
