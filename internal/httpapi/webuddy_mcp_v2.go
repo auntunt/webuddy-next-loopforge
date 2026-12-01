@@ -277,7 +277,7 @@ func (s *sharedContextStore) listAuditsFiltered(limit int, allow func(mcpAuditEn
 
 func requiredScopeForMCPv2Tool(tool string) (primary string, aliases []string) {
 	switch tool {
-	case "project_list":
+	case "project_list", "skill_list", "skill_get":
 		return "kb:read", []string{"context:read", "context:write", "review:read", "review:run", "verify:read", "verify:run"}
 	case "issue_get":
 		return "context:read", []string{"kb:read", "context:write", "review:read", "review:run", "verify:read", "verify:run"}
@@ -905,8 +905,151 @@ func (h *webuddyMCPv2Handlers) dispatchTool(
 				"allowedProjectIds": pol.ProjectIDs,
 			},
 			"projects": projs,
-			"hint":     "调用 issue_get / context_get / kb_search / review_get / verify_get 时可传入上述 projectId 或仓库 cloneUrl（作为 repoRemote）。",
+			"hint":     "调用 issue_get / skill_list / skill_get / context_get / kb_search / review_get / verify_get 时可传入上述 projectId 或仓库 cloneUrl（作为 repoRemote）。",
 		}, "", q, nil
+
+	case "skill_list":
+		pidArg := strArg("projectId")
+		q := strings.ToLower(strArg("query"))
+		vis := h.visibleProjectIDSetForRequest(httpReq)
+		wfs := h.repo.Workflows()
+		items := make([]map[string]any, 0, len(wfs))
+		for _, wf := range wfs {
+			if wf.Status != "" && wf.Status != "published" && !wf.Generic {
+				continue
+			}
+			if !wf.Generic && authRequired() && !vis[wf.ProjectID] && !wf.Shared {
+				continue
+			}
+			if pidArg != "" && !wf.Generic && wf.ProjectID != pidArg && !wf.Shared {
+				continue
+			}
+			scene := classifySkillScene(wf)
+			hay := strings.ToLower(wf.ID + " " + wf.Name + " " + wf.Description + " " + scene)
+			if q != "" && !strings.Contains(hay, q) {
+				continue
+			}
+			stages := make([]map[string]any, 0, len(wf.Nodes))
+			gates := 0
+			for _, n := range wf.Nodes {
+				isGate := n.Type == "approval"
+				if isGate {
+					gates++
+				}
+				stages = append(stages, map[string]any{
+					"id":                    n.ID,
+					"name":                  n.Name,
+					"type":                  n.Type,
+					"requiresHumanApproval": isGate,
+				})
+			}
+			scope := "project"
+			if wf.Generic {
+				scope = "builtin_pstack"
+			} else if wf.Shared {
+				scope = "shared"
+			}
+			items = append(items, map[string]any{
+				"skillId":       wf.ID,
+				"name":          wf.Name,
+				"scene":         scene,
+				"summary":       wf.Description,
+				"scope":         scope,
+				"projectId":     wf.ProjectID,
+				"stageCount":    len(stages),
+				"approvalGates": gates,
+				"stages":        stages,
+			})
+		}
+		return map[string]any{
+			"ok":     true,
+			"count":  len(items),
+			"skills": items,
+			"hint":   "调用 skill_get(skillId=...) 获取该场景 Skill 的完整执行阶段、提示词规则与人工拍板门禁。",
+		}, pidArg, q, nil
+
+	case "skill_get":
+		skillID := strArg("skillId")
+		if skillID == "" {
+			skillID = strArg("workflowId")
+		}
+		if skillID == "" {
+			return nil, "", "", fmt.Errorf("请提供 skillId（可先调用 skill_list 查看可用场景 Skill）")
+		}
+		vis := h.visibleProjectIDSetForRequest(httpReq)
+		wf, ok := h.repo.Workflow(skillID)
+		if !ok {
+			if tpl, tplOK := h.repo.GenericTemplateByWorkflow(skillID); tplOK {
+				wf = tpl.Workflow
+				ok = true
+			}
+		}
+		if !ok {
+			return nil, "", skillID, fmt.Errorf("未找到指定 Skill/SOP (skillId=%s)", skillID)
+		}
+		if !wf.Generic && !wf.Shared && authRequired() && !vis[wf.ProjectID] {
+			return nil, wf.ProjectID, skillID, fmt.Errorf("无权访问该项目 Skill (projectId=%s)", wf.ProjectID)
+		}
+		agentByID := map[string]domain.AgentDefinition{}
+		for _, a := range h.repo.Agents() {
+			agentByID[a.ID] = a
+		}
+		if tpl, tplOK := h.repo.GenericTemplateByWorkflow(wf.ID); tplOK {
+			for _, a := range tpl.Agents {
+				if _, exists := agentByID[a.ID]; !exists {
+					agentByID[a.ID] = a
+				}
+			}
+		}
+		var md strings.Builder
+		md.WriteString("# " + wf.Name + "\n\n")
+		if strings.TrimSpace(wf.Description) != "" {
+			md.WriteString(strings.TrimSpace(wf.Description) + "\n\n")
+		}
+		stages := make([]map[string]any, 0, len(wf.Nodes))
+		for i, n := range wf.Nodes {
+			isGate := n.Type == "approval"
+			roleName := ""
+			rolePrompt := ""
+			if ag, exists := agentByID[n.AgentID]; exists {
+				roleName = ag.Name
+				rolePrompt = strings.TrimSpace(ag.Prompt)
+			}
+			instruction := strings.TrimSpace(n.TaskPrompt)
+			if instruction == "" {
+				instruction = rolePrompt
+			}
+			stages = append(stages, map[string]any{
+				"index":                 i + 1,
+				"id":                    n.ID,
+				"name":                  n.Name,
+				"type":                  n.Type,
+				"roleName":              roleName,
+				"requiresHumanApproval": isGate,
+				"instruction":           instruction,
+			})
+			md.WriteString(fmt.Sprintf("## %d. %s", i+1, n.Name))
+			if isGate {
+				md.WriteString("（人工拍板点）")
+			}
+			md.WriteString("\n")
+			if instruction != "" {
+				md.WriteString(instruction + "\n\n")
+			} else {
+				md.WriteString("按阶段目标执行并产出验证证据。\n\n")
+			}
+		}
+		return map[string]any{
+			"ok":                   true,
+			"skillId":              wf.ID,
+			"name":                 wf.Name,
+			"scene":                classifySkillScene(wf),
+			"summary":              wf.Description,
+			"projectId":            wf.ProjectID,
+			"generic":              wf.Generic,
+			"stages":               stages,
+			"instructionsMarkdown": md.String(),
+		}, wf.ProjectID, skillID, nil
 
 	case "issue_get":
 		issueID := strArg("issueId")
@@ -1544,6 +1687,28 @@ func webuddyMCPv2ToolSpecs() []map[string]any {
 			},
 		},
 		{
+			"name":        "skill_list",
+			"description": "列出当前项目及平台内置的场景化 Skill / SOP 清单（已内化 Pstack 研发方法论，含阶段数与人工拍板门禁），供外部 IDE 或 Agent 按团队标准执行任务。",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"projectId": map[string]any{"type": "string", "description": "可选项目 ID，过滤项目专属及共享 Skill"},
+					"query":     map[string]any{"type": "string", "description": "可选场景或关键词过滤（如：调试、重构、审查、交付）"},
+				},
+			},
+		},
+		{
+			"name":        "skill_get",
+			"description": "读取指定场景 Skill / SOP 的完整内化规范（包含各阶段说明、角色要求、人工确认门禁及可直接执行的 instructionsMarkdown）。",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"skillId": map[string]any{"type": "string", "description": "Skill / SOP ID（可从 skill_list 获取）"},
+				},
+				"required": []string{"skillId"},
+			},
+		},
+		{
 			"name":        "issue_get",
 			"description": "查询需求工单：不传 issueId 时列出当前已授权项目的需求工单列表与状态统计（可按 projectId、status=active/in_progress/todo/blocked/done、query 筛选）；传入 issueId 时返回需求详情、验收标准、最近一次运行与审查状态以及项目确认的需求文档。",
 			"inputSchema": map[string]any{
@@ -1690,5 +1855,21 @@ func webuddyMCPv2ToolSpecs() []map[string]any {
 				},
 			},
 		},
+	}
+}
+
+func classifySkillScene(wf domain.WorkflowDefinition) string {
+	hay := strings.ToLower(wf.ID + " " + wf.Name + " " + wf.Description)
+	switch {
+	case strings.Contains(hay, "debug") || strings.Contains(hay, "排障") || strings.Contains(hay, "缺陷") || strings.Contains(hay, "bug"):
+		return "线上缺陷定位与速修"
+	case strings.Contains(hay, "subtract") || strings.Contains(hay, "refactor") || strings.Contains(hay, "减法") || strings.Contains(hay, "重构"):
+		return "架构减法与安全重构"
+	case strings.Contains(hay, "prove") || strings.Contains(hay, "audit") || strings.Contains(hay, "review") || strings.Contains(hay, "审查") || strings.Contains(hay, "体检"):
+		return "发版前独立体检"
+	case strings.Contains(hay, "intake") || strings.Contains(hay, "recall") || strings.Contains(hay, "grill") || strings.Contains(hay, "澄清") || strings.Contains(hay, "需求"):
+		return "需求澄清定型"
+	default:
+		return "存量功能开发交付"
 	}
 }

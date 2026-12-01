@@ -144,3 +144,15 @@ test('AIUX 08: approvals.js uses honest bypass wording + awaited renderApprovals
   assert.match(runsSrc, /savedHumanContext/);
   assert.match(runsSrc, /textarea\[data-human-context\]/);
 });
+
+test('Pstack Scene Skills: sops.js provides 5 scene filters, read-only stage preview, conversational Workbench edit, and 1-click quick run', async () => {
+  const sopsSrc = await readFile(new URL('../../web/app/sops.js', import.meta.url), 'utf8');
+  assert.match(sopsSrc, /需求澄清定型/);
+  assert.match(sopsSrc, /存量功能开发交付/);
+  assert.match(sopsSrc, /线上缺陷定位与速修/);
+  assert.match(sopsSrc, /架构减法与安全重构/);
+  assert.match(sopsSrc, /发版前独立体检/);
+  assert.match(sopsSrc, /在工作台口头调整/);
+  assert.match(sopsSrc, /用此 Skill 立即执行/);
+  assert.match(sopsSrc, /agentflow-chat-skill-prompt/);
+});

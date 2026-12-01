@@ -373,9 +373,234 @@ function openSOPDesigner(id,missing='SOP 不存在或已删除'){
   if(!wf)return toast(missing);
   state.workflow=clone(wf);state.selectedNode=null;renderWorkflowMeta();renderCanvas();renderProperties();switchView('flow');
 }
+const WB_SKILL_SCENES=[
+  '全部场景',
+  '需求澄清定型',
+  '存量功能开发交付',
+  '线上缺陷定位与速修',
+  '架构减法与安全重构',
+  '发版前独立体检',
+];
+const wbSkillUI={scene:'全部场景',selectedId:'',selectedNodeIdx:0,quickRunOpen:false,quickRunInput:'',running:false};
+
+function classifySOPScene(w){
+  const hay=`${w?.id||''} ${w?.name||''} ${w?.description||''}`.toLowerCase();
+  if(/debug|排障|缺陷|bug/.test(hay))return '线上缺陷定位与速修';
+  if(/subtract|refactor|减法|重构/.test(hay))return '架构减法与安全重构';
+  if(/prove|audit|review|审查|体检/.test(hay))return '发版前独立体检';
+  if(/intake|recall|grill|澄清|需求/.test(hay))return '需求澄清定型';
+  return '存量功能开发交付';
+}
+
+function openSkillInWorkbench(w,mode='edit'){
+  if(!w)return;
+  const pid=state.projectFilter||w.projectId||'';
+  const nodes=w.nodes||[];
+  const stageList=nodes.map((n,i)=>`${i+1}. ${n.name||n.id}${n.type==='approval'?'（人工拍板）':''}`).join(' → ');
+  const prompt=mode==='run'
+    ? `请按「${w.name}」（Skill ID: ${w.id}）的标准阶段执行以下任务：\n流程阶段：${stageList}\n\n任务目标：`
+    : `我想口头调整项目 Skill「${w.name}」（ID: ${w.id}）。\n当前阶段：${stageList}\n\n请先帮我保留原有底线门禁，再按我的以下要求修改它的步骤或规则：\n- `;
+  if(typeof switchView==='function')switchView('collaboration');
+  const send=()=>{
+    const frame=document.getElementById('chatNextFrame')||document.getElementById('collaborationFrame')||document.querySelector('iframe[src*="native-chat"]');
+    try{
+      frame?.contentWindow?.postMessage({type:'agentflow-chat-skill-prompt',projectId:pid,workflowId:w.id,workflowName:w.name,mode,prompt},location.origin);
+    }catch(_){}
+  };
+  setTimeout(send,120);
+  setTimeout(send,650);
+  toast(mode==='run'?`已在工作台载入「${w.name}」，输入任务目标即可开始`:`已在工作台载入「${w.name}」，直接口头说明修改要求即可`,'ok');
+}
+window.openSkillInWorkbench=openSkillInWorkbench;
+
+async function quickRunSkillNow(w,taskText){
+  const text=String(taskText||'').trim();
+  if(!text)return toast('请先写一句要执行的任务目标','err');
+  if(!state.projectFilter)return toast('请先在顶部选择一个项目','err');
+  wbSkillUI.running=true;
+  renderSOPCatalog();
+  try{
+    let wfId=w.id;
+    if(catalogGeneric(w)){
+      const existing=(state.data.workflows||[]).find(x=>!catalogGeneric(x)&&x.projectId===state.projectFilter&&((x.tags||[]).includes(`generic-source:${w.id}`)||x.name===w.name.replace(/^通用/,'')));
+      if(existing){
+        wfId=existing.id;
+      }else{
+        const cloned=await api(`/api/workflows/${encodeURIComponent(w.id)}/clone`,{
+          method:'POST',
+          body:JSON.stringify({id:uid('sop'),name:w.name.replace(/^通用/,''),owner:w.owner||'',projectId:state.projectFilter}),
+        });
+        state.data.workflows.unshift(cloned);
+        wfId=cloned.id;
+      }
+    }
+    const issue=await api('/api/issues',{
+      method:'POST',
+      body:JSON.stringify({
+        projectId:state.projectFilter,
+        status:'backlog',
+        kind:'requirement',
+        workflowId:wfId,
+        title:text.slice(0,60),
+        description:text,
+        priority:'medium',
+      }),
+    });
+    const run=await api('/api/runs',{
+      method:'POST',
+      body:JSON.stringify({
+        workflowId:wfId,
+        projectId:state.projectFilter,
+        issueId:issue.id,
+        input:text,
+      }),
+    });
+    wbSkillUI.quickRunOpen=false;
+    wbSkillUI.quickRunInput='';
+    toast(`已按「${w.name}」启动执行`,'ok');
+    if(typeof refreshRuns==='function')refreshRuns(true).catch(()=>{});
+    if(run?.id){
+      location.hash='#/runs/'+encodeURIComponent(run.id);
+    }
+  }catch(err){
+    toast(err?.message||'启动 Skill 失败','err');
+  }finally{
+    wbSkillUI.running=false;
+    renderSOPCatalog();
+  }
+}
+
+function renderSkillPreviewPanel(allWorkflows){
+  const sopCatalog=$('#sopCatalog');
+  if(!sopCatalog||!sopCatalog.parentElement)return allWorkflows;
+  let host=$('#wbSkillPreviewHost');
+  if(!host){
+    host=document.createElement('div');
+    host.id='wbSkillPreviewHost';
+    host.style.cssText='margin-bottom:14px;display:flex;flex-direction:column;gap:12px';
+    sopCatalog.parentElement.insertBefore(host,sopCatalog);
+  }
+  const allCombined=(state.data?.workflows||[]).filter(w=>catalogGeneric(w)||catalogOwned(w.projectId)||catalogShared(w.projectId,w.shared));
+  const sceneCounts={};
+  allCombined.forEach(w=>{const sc=classifySOPScene(w);sceneCounts[sc]=(sceneCounts[sc]||0)+1;});
+  const sceneBar=`<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">`
+    +WB_SKILL_SCENES.map(sc=>{
+      const cnt=sc==='全部场景'?allCombined.length:(sceneCounts[sc]||0);
+      const on=wbSkillUI.scene===sc;
+      return `<button type="button" class="button ${on?'primary':'ghost'} small" data-wb-skill-scene="${escapeHTML(sc)}" style="border-radius:999px">${escapeHTML(sc)}${cnt?` (${cnt})`:''}</button>`;
+    }).join('')
+    +`</div>`;
+
+  const filtered=wbSkillUI.scene==='全部场景'?allWorkflows:allWorkflows.filter(w=>classifySOPScene(w)===wbSkillUI.scene);
+  const pool=filtered.length?filtered:(wbSkillUI.scene==='全部场景'?allCombined:allCombined.filter(w=>classifySOPScene(w)===wbSkillUI.scene));
+  let selected=pool.find(w=>w.id===wbSkillUI.selectedId)||pool[0]||null;
+  if(selected)wbSkillUI.selectedId=selected.id;
+
+  let previewHTML='';
+  if(selected){
+    const nodes=selected.nodes||[];
+    if(wbSkillUI.selectedNodeIdx>=nodes.length)wbSkillUI.selectedNodeIdx=0;
+    const activeNode=nodes[wbSkillUI.selectedNodeIdx]||null;
+    const agents=state.data?.agents||[];
+    const activeAgent=activeNode?agents.find(a=>a.id===activeNode.agentId):null;
+    const scene=classifySOPScene(selected);
+    const scopeText=catalogGeneric(selected)?'内置 Pstack 场景':(selected.shared?'团队共享 Skill':'项目专属 Skill');
+    const gatesCount=nodes.filter(n=>n.type==='approval').length;
+    const pipelineHTML=nodes.length
+      ? `<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:10px 12px;border-radius:10px;background:var(--bg-subtle,rgba(148,163,184,0.07));border:1px solid var(--line,#e2e8f0)">`
+        +nodes.map((n,i)=>{
+          const isAct=i===wbSkillUI.selectedNodeIdx;
+          const isGate=n.type==='approval';
+          const border=isAct?'var(--accent,#684ce9)':(isGate?'rgba(245,158,11,0.5)':'var(--line,#cbd5e1)');
+          const bg=isAct?'color-mix(in srgb,var(--accent,#684ce9) 10%,var(--panel,#fff))':'var(--panel,#fff)';
+          return `${i?'<span style="color:var(--muted,#94a3b8);font-weight:700">→</span>':''}`
+            +`<button type="button" data-wb-skill-node="${i}" style="display:inline-flex;align-items:center;gap:6px;padding:5px 10px;border-radius:8px;border:1.5px solid ${border};background:${bg};color:var(--text,#191c1f);font-size:12px;font-weight:${isAct?'700':'500'};cursor:pointer">`
+            +`<span style="opacity:.65">${i+1}</span><span>${escapeHTML(n.name||n.id)}</span>`
+            +(isGate?'<span style="font-size:10.5px;padding:1px 5px;border-radius:999px;background:rgba(245,158,11,0.14);color:#b45309">人工拍板</span>':'')
+            +`</button>`;
+        }).join('')
+        +`</div>`
+      : `<div style="font-size:12.5px;color:var(--muted)">暂无阶段定义</div>`;
+
+    const nodeDetailHTML=activeNode
+      ? `<div style="margin-top:8px;padding:10px 12px;border-radius:8px;border:1px solid var(--line,#e2e8f0);background:var(--panel,#fff);font-size:12.5px;line-height:1.6">`
+        +`<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px">`
+        +`<strong>阶段 ${wbSkillUI.selectedNodeIdx+1}：${escapeHTML(activeNode.name||activeNode.id)}</strong>`
+        +`<span style="font-size:11.5px;color:var(--muted)">${activeNode.type==='approval'?'人工确认门禁':(activeAgent?`执行角色：${escapeHTML(activeAgent.name)}`:'自动执行阶段')}</span>`
+        +`</div>`
+        +`<div style="color:var(--muted,#475569);white-space:pre-wrap">${escapeHTML(String(activeNode.taskPrompt||activeAgent?.prompt||activeAgent?.description||'按本阶段标准产出交付物并完成校验。').slice(0,420))}</div>`
+        +`</div>`
+      : '';
+
+    const quickRunHTML=wbSkillUI.quickRunOpen
+      ? `<div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap;align-items:center;padding:10px 12px;border-radius:10px;border:1px solid var(--accent,#684ce9);background:color-mix(in srgb,var(--accent,#684ce9) 5%,var(--panel,#fff))">`
+        +`<input type="text" id="wbSkillQuickRunInput" value="${escapeHTML(wbSkillUI.quickRunInput)}" placeholder="输入本次任务目标（例如：给报销审批增加金额上限校验）" style="flex:1;min-width:240px;padding:7px 10px;border-radius:8px;border:1px solid var(--line,#cbd5e1);background:var(--panel,#fff);color:var(--text,#191c1f);font-size:13px">`
+        +`<button type="button" class="button primary small" id="wbSkillQuickRunGo" ${wbSkillUI.running?'disabled':''}>${wbSkillUI.running?'启动中…':'立即启动'}</button>`
+        +`<button type="button" class="button ghost small" id="wbSkillQuickRunChat">去工作台对话跑</button>`
+        +`<button type="button" class="button ghost small" id="wbSkillQuickRunCancel">取消</button>`
+        +`</div>`
+      : '';
+
+    previewHTML=`<section style="padding:16px 18px;border-radius:14px;border:1px solid var(--line,#e2e8f0);background:var(--panel,#fff)">`
+      +`<div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:10px">`
+        +`<div style="min-width:0;flex:1">`
+          +`<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">`
+            +`<h3 style="margin:0;font-size:16px">${escapeHTML(selected.name)}</h3>`
+            +`<span class="wb-badge info">${escapeHTML(scene)}</span>`
+            +`<span class="wb-badge">${escapeHTML(scopeText)}</span>`
+            +`<span style="font-size:12px;color:var(--muted)">${nodes.length} 阶段 · ${gatesCount} 处人工拍板</span>`
+          +`</div>`
+          +`<p style="margin:5px 0 0;font-size:12.5px;color:var(--muted,#475569);line-height:1.5">${escapeHTML(selected.description||'内化自 Pstack 工程规范的场景 Skill，支持只读预览、工作台口头调整与外部 IDE 通过 MCP 调用。')}</p>`
+        +`</div>`
+        +`<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">`
+          +`<button type="button" class="button primary small" id="wbSkillEditInChat">在工作台口头调整</button>`
+          +`<button type="button" class="button ghost small" id="wbSkillToggleQuickRun">用此 Skill 立即执行</button>`
+          +`<button type="button" class="button ghost small" id="wbSkillOpenRawCanvas" style="color:var(--muted)">查看底层画布</button>`
+        +`</div>`
+      +`</div>`
+      +pipelineHTML
+      +nodeDetailHTML
+      +quickRunHTML
+      +`</section>`;
+  }
+
+  host.innerHTML=sceneBar+previewHTML;
+  host.querySelectorAll('[data-wb-skill-scene]').forEach(btn=>btn.onclick=()=>{
+    wbSkillUI.scene=btn.dataset.wbSkillScene;
+    wbSkillUI.selectedNodeIdx=0;
+    renderSOPCatalog();
+  });
+  host.querySelectorAll('[data-wb-skill-node]').forEach(btn=>btn.onclick=()=>{
+    wbSkillUI.selectedNodeIdx=Number(btn.dataset.wbSkillNode||0);
+    renderSOPCatalog();
+  });
+  host.querySelector('#wbSkillEditInChat')?.addEventListener('click',()=>openSkillInWorkbench(selected,'edit'));
+  host.querySelector('#wbSkillToggleQuickRun')?.addEventListener('click',()=>{
+    wbSkillUI.quickRunOpen=!wbSkillUI.quickRunOpen;
+    renderSOPCatalog();
+    if(wbSkillUI.quickRunOpen)setTimeout(()=>$('#wbSkillQuickRunInput')?.focus(),20);
+  });
+  host.querySelector('#wbSkillOpenRawCanvas')?.addEventListener('click',()=>{
+    if(!selected)return;
+    if(catalogGeneric(selected))openGenericTemplateModal(selected.id);
+    else openSOPDesigner(selected.id);
+  });
+  const qrInput=host.querySelector('#wbSkillQuickRunInput');
+  if(qrInput)qrInput.oninput=e=>{wbSkillUI.quickRunInput=e.target.value;};
+  host.querySelector('#wbSkillQuickRunGo')?.addEventListener('click',()=>quickRunSkillNow(selected,wbSkillUI.quickRunInput));
+  host.querySelector('#wbSkillQuickRunChat')?.addEventListener('click',()=>openSkillInWorkbench(selected,'run'));
+  host.querySelector('#wbSkillQuickRunCancel')?.addEventListener('click',()=>{wbSkillUI.quickRunOpen=false;renderSOPCatalog();});
+  return filtered;
+}
+
 function activateSOPCard(card){
-  if(card.dataset.genericId)openGenericTemplateModal(card.dataset.genericId);
-  else if(card.dataset.sop)openSOPDesigner(card.dataset.sop);
+  const id=card.dataset.genericId||card.dataset.sop;
+  if(id){
+    wbSkillUI.selectedId=id;
+    wbSkillUI.selectedNodeIdx=0;
+    renderSOPCatalog();
+    $('#wbSkillPreviewHost')?.scrollIntoView?.({behavior:'smooth',block:'nearest'});
+  }
 }
 function bindSOPCatalogEvents(root){
   if(root.dataset.sopEvents)return;
@@ -498,6 +723,7 @@ function renderSOPCatalog(){
   const emptyText=filter!=='all'&&scopedWorkflows().length?'当前筛选下没有 SOP。可以切换健康状态查看全部。':empty;
   const sopCatalog=$('#sopCatalog');
   bindSOPCatalogEvents(sopCatalog);
+  workflows=renderSkillPreviewPanel(workflows);
   const before=sopCatalogMotion.snapshot(sopCatalog),focus=sopCatalogFocus(sopCatalog);
   sopCatalog.innerHTML=workflows.map(w=>sopCatalogCard(w,metrics,live)).join('')||`<div class="empty-properties sop-empty">${huiIcon('workflow-empty')}<b>${emptyText}</b></div>`;
   window.AgentFlowHarnessIcons?.hydrate?.(sopCatalog);

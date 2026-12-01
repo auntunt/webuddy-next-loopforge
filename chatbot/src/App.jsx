@@ -652,6 +652,16 @@ export default function App() {
         setQuickAccessOpen(true);
         return;
       }
+      if (event.data?.type === "agentflow-chat-skill-prompt") {
+        const pid = String(event.data.projectId || "");
+        const promptText = String(event.data.prompt || "");
+        if (pid) chat.startProjectDraft(pid);
+        if (promptText) {
+          setText(promptText);
+          setTimeout(() => input.current?.focus?.(), 80);
+        }
+        return;
+      }
       if (event.data?.type !== "agentflow-chat-mention-issue") return;
       const issueId = String(event.data.issueId || "");
       const projectId = String(event.data.projectId || "");
