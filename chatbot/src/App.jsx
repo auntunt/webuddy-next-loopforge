@@ -57,7 +57,7 @@ import { runSessionState, sessionReplyStatus, sessionTooltip, sidebarReplyStatus
 import { unreadReply, useReadReplies } from "./session-unread.js";
 import MentionPicker from "./MentionPicker";
 import Participants, { Avatar, authorFor } from "./Participants";
-import { GroupCollabModal, SplitTopicModal, ChildBranchesStrip, hasAIMention } from "./GroupCollab";
+import { CreateGroupModal, GroupCollabModal, SplitTopicModal, ChildBranchesStrip, hasAIMention } from "./GroupCollab";
 import { sessionPath as groupSessionPath, write as writeJSON } from "./api";
 import IssueContext from "./IssueContext";
 import { mentionAt, insertMention } from "./mentions.js";
@@ -377,6 +377,7 @@ export default function App() {
     chat.newChat();
   }
   const [groupModalOpen, setGroupModalOpen] = useState(false);
+  const [createGroupOpen, setCreateGroupOpen] = useState(false);
   const [splitTarget, setSplitTarget] = useState(null);
   const [noteSending, setNoteSending] = useState(false);
   const input = useRef(),
@@ -1524,7 +1525,7 @@ export default function App() {
                   className="panel-toggle"
                   title="返回拆分前的原对话"
                   onClick={() => chat.open(chat.session.parentSessionId)}
-                  style={{ fontSize: 12, padding: "4px 9px" }}
+                  style={{ fontSize: 12, padding: "4px 9px", whiteSpace: "nowrap", flexShrink: 0 }}
                 >
                   ← 原对话
                 </button>
@@ -1535,7 +1536,7 @@ export default function App() {
                   className={`panel-toggle ${chat.session?.groupMode ? "active" : ""}`}
                   title="多人协作群组、@Webuddy 防打架与只读分享设置"
                   onClick={() => setGroupModalOpen(true)}
-                  style={{ fontSize: 12, padding: "4px 10px" }}
+                  style={{ fontSize: 12, padding: "4px 10px", whiteSpace: "nowrap", flexShrink: 0 }}
                 >
                   {chat.session?.groupMode
                     ? chat.session?.mentionOnly
@@ -1684,6 +1685,79 @@ export default function App() {
           </div>
           <div className="session-list">
             {archived ? <div className="section-label">已归档</div> : null}
+            {!archived ? (() => {
+              const groupRooms = (chat.sessions || []).filter((s) => !s.archived && s.groupMode);
+              return (
+                <div
+                  className="wb-sidebar-groups"
+                  style={{
+                    margin: "4px 6px 10px",
+                    padding: "8px 6px 6px",
+                    borderRadius: 10,
+                    background: "var(--bg-subtle, rgba(148, 163, 184, 0.07))",
+                    border: "1px solid var(--line, #e2e8f0)",
+                  }}
+                >
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      padding: "0 6px 6px",
+                    }}
+                  >
+                    <span style={{ fontSize: 12, fontWeight: 600, color: "var(--text, #191c1f)" }}>
+                      协作群{groupRooms.length ? ` (${groupRooms.length})` : ""}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setCreateGroupOpen(true)}
+                      style={{
+                        border: "1px solid var(--line, #cbd5e1)",
+                        background: "var(--panel, #fff)",
+                        color: "var(--accent, #4f46e5)",
+                        borderRadius: 6,
+                        padding: "2px 8px",
+                        fontSize: 11.5,
+                        fontWeight: 600,
+                        cursor: "pointer",
+                      }}
+                    >
+                      + 新建群
+                    </button>
+                  </div>
+                  {groupRooms.length ? (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                      {groupRooms.map((session) =>
+                        renderSession(session, {
+                          projectName: sessionProjectName(
+                            session.projectId,
+                            chat.projects,
+                          ),
+                        }),
+                      )}
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setCreateGroupOpen(true)}
+                      style={{
+                        width: "100%",
+                        textAlign: "left",
+                        border: "none",
+                        background: "transparent",
+                        color: "var(--muted, #64748b)",
+                        fontSize: 12,
+                        padding: "4px 6px",
+                        cursor: "pointer",
+                      }}
+                    >
+                      暂无协作群，点此新建多人+AI房间 →
+                    </button>
+                  )}
+                </div>
+              );
+            })() : null}
             {!archived && sidebarSections.pinnedSessions.length ? (
               <SidebarSection
                 className="sidebar-pinned"
@@ -1712,15 +1786,19 @@ export default function App() {
                     (stored === undefined
                       ? group.projectId === chat.projectId || !group.projectId
                       : !stored);
+                  const nonGroupSessions = archived
+                    ? group.sessions
+                    : group.sessions.filter((s) => !s.groupMode);
+                  if (!nonGroupSessions.length) return null;
                   const showAll = !!query || !!expandedProjects[group.projectId];
                   const sessions = showAll
-                    ? group.sessions
+                    ? nonGroupSessions
                     : previewSessions(
-                        group.sessions,
+                        nonGroupSessions,
                         PROJECT_PREVIEW_LIMIT,
                         chat.activeId,
                       );
-                  const hidden = group.sessions.length - sessions.length;
+                  const hidden = nonGroupSessions.length - sessions.length;
                   return (
                     <SidebarSection
                       key={group.projectId}
@@ -2750,6 +2828,19 @@ export default function App() {
         onCompleted={async (nextProjectId) => {
           await chat.refresh();
           if (nextProjectId) await chat.selectProject(nextProjectId);
+        }}
+      />
+      <CreateGroupModal
+        open={createGroupOpen}
+        projects={chat.projects}
+        defaultProjectId={chat.projectId}
+        users={chat.users}
+        onClose={() => setCreateGroupOpen(false)}
+        onCreated={(created) => {
+          if (created?.id) {
+            chat.refreshSessions?.();
+            chat.open(created.id);
+          }
         }}
       />
       <GroupCollabModal

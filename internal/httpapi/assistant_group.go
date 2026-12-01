@@ -293,6 +293,88 @@ func (h *assistantHandlers) sharedSessionByToken(c *gin.Context) {
 	})
 }
 
+// POST /api/assistant/groups
+// Creates a standalone project collaboration group room directly from the
+// Workbench sidebar so teammates + AI can jump in immediately.
+func (h *assistantHandlers) createGroupSession(c *gin.Context) {
+	current, ok := h.requestUser(c.Request, true)
+	if !ok {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "请先登录"})
+		return
+	}
+	var body struct {
+		ProjectID      string  `json:"projectId"`
+		Title          string  `json:"title"`
+		MentionOnly    *bool   `json:"mentionOnly"`
+		InvitedUserIDs []int64 `json:"invitedUserIds"`
+	}
+	if !decodeLimit(c, &body, 32<<10) {
+		return
+	}
+	projectID := strings.TrimSpace(body.ProjectID)
+	if projectID == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请先选择群组所属项目"})
+		return
+	}
+	if !h.workbenchProjectAllowed(c, projectID, current.ID) {
+		c.JSON(http.StatusForbidden, gin.H{"error": "无权在该项目下创建协作群"})
+		return
+	}
+	title := strings.TrimSpace(body.Title)
+	if title == "" {
+		projName := projectID
+		if p, exists := h.repo.Project(projectID); exists && strings.TrimSpace(p.Name) != "" {
+			projName = strings.TrimSpace(p.Name)
+		}
+		title = projName + " 协作群"
+	}
+	mentionOnly := true
+	if body.MentionOnly != nil {
+		mentionOnly = *body.MentionOnly
+	}
+	participants := []domain.AssistantParticipant{{ID: current.ID, Name: current.LoginName}}
+	seen := map[int64]bool{current.ID: true}
+	invited := make([]int64, 0, len(body.InvitedUserIDs))
+	for _, uid := range body.InvitedUserIDs {
+		if uid > 0 && !seen[uid] {
+			seen[uid] = true
+			invited = append(invited, uid)
+			if u, exists := h.repo.User(uid); exists {
+				participants = appendUniqueParticipant(participants, u.ID, u.LoginName)
+			}
+		}
+	}
+	now := time.Now().UTC()
+	intro := "已创建项目协作群「" + title + "」。\n\n团队成员可直接在本群讨论；需要 AI 查代码、改代码或跑验证时，在消息中写 `@Webuddy` 或点击「@AI 执行」。"
+	sess := domain.AssistantSession{
+		ID:             newAssistantSessionID(),
+		UserID:         current.ID,
+		ProjectID:      projectID,
+		Title:          title,
+		TitleEdited:    true,
+		GroupMode:      true,
+		MentionOnly:    mentionOnly,
+		InvitedUserIDs: invited,
+		Participants:   participants,
+		Messages: []domain.AssistantMessage{
+			{
+				Role:        "assistant",
+				Content:     intro,
+				SpeakerName: "Webuddy 协作群",
+				CreatedAt:   now,
+			},
+		},
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	if err := saveAssistantConversation(h.repo, current.ID, sess); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "创建协作群失败"})
+		return
+	}
+	saved, _ := loadAssistantConversation(h.repo, current.ID, sess.ID)
+	c.JSON(http.StatusCreated, decorateRunSessionView(h.repo, saved))
+}
+
 // POST /api/issues/:id/group-session
 // Idempotently finds or creates a dedicated project collaboration group room
 // bound to the given Issue so teammates + AI can discuss & execute in one window.

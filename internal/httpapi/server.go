@@ -468,6 +468,7 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 	g.POST("/api/assistant/sessions/:id/archive", asst.archiveSession)
 	g.POST("/api/assistant/sessions/:id/read", asst.markSessionRead)
 	g.POST("/api/assistant/sessions/:id/fork", asst.forkSession)
+	g.POST("/api/assistant/groups", asst.createGroupSession)
 	g.PUT("/api/assistant/sessions/:id/group", asst.updateSessionGroup)
 	g.POST("/api/assistant/sessions/:id/note", asst.postGroupNote)
 	g.POST("/api/assistant/sessions/:id/split", asst.splitSessionTopic)

@@ -565,6 +565,220 @@ export function ChildBranchesStrip({ branches = [], onOpenBranch }) {
   );
 }
 
+export function CreateGroupModal({
+  open,
+  projects = [],
+  defaultProjectId = "",
+  users = [],
+  onClose,
+  onCreated,
+}) {
+  const [title, setTitle] = useState("");
+  const [projectId, setProjectId] = useState("");
+  const [mentionOnly, setMentionOnly] = useState(true);
+  const [invited, setInvited] = useState(() => new Set());
+  const [creating, setCreating] = useState(false);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    if (!open) return;
+    const pid = defaultProjectId || projects[0]?.id || "";
+    setProjectId(pid);
+    setTitle("");
+    setMentionOnly(true);
+    setInvited(new Set());
+    setError("");
+  }, [open, defaultProjectId, projects]);
+
+  if (!open) return null;
+
+  function toggleMember(id) {
+    setInvited((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }
+
+  async function handleCreate() {
+    if (!projectId) {
+      setError("请先选择一个项目");
+      return;
+    }
+    setCreating(true);
+    setError("");
+    try {
+      const created = await write("/api/assistant/groups", {
+        projectId,
+        title: title.trim(),
+        mentionOnly,
+        invitedUserIds: Array.from(invited),
+      });
+      onCreated?.(created);
+      onClose?.();
+    } catch (err) {
+      setError(err?.message || "创建协作群失败");
+    } finally {
+      setCreating(false);
+    }
+  }
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="新建项目协作群"
+      onClick={(e) => e.target === e.currentTarget && onClose?.()}
+      style={{
+        position: "fixed",
+        inset: 0,
+        zIndex: 1200,
+        background: "rgba(15, 23, 42, 0.42)",
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "center",
+        padding: 16,
+      }}
+    >
+      <div
+        style={{
+          width: "min(460px, 95vw)",
+          borderRadius: 14,
+          background: "var(--panel, #fff)",
+          color: "var(--text, #191c1f)",
+          border: "1px solid var(--line, #e2e8f0)",
+          boxShadow: "0 20px 50px rgba(15, 23, 42, 0.22)",
+          padding: "18px 20px",
+          display: "flex",
+          flexDirection: "column",
+          gap: 12,
+        }}
+      >
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+          <div>
+            <h3 style={{ margin: 0, fontSize: 16 }}>新建项目协作群</h3>
+            <p style={{ margin: "3px 0 0", fontSize: 12.5, color: "var(--muted, #64748b)" }}>
+              多人 + Webuddy AI 在同一窗口协作，项目成员可在左侧「协作群」直接进入。
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="关闭"
+            style={{ border: "none", background: "transparent", color: "var(--muted, #64748b)", fontSize: 18, cursor: "pointer", padding: "4px 8px" }}
+          >
+            ×
+          </button>
+        </div>
+
+        {error ? (
+          <div style={{ padding: "8px 10px", borderRadius: 8, background: "rgba(239,68,68,0.1)", color: "#dc2626", fontSize: 12.5 }}>
+            {error}
+          </div>
+        ) : null}
+
+        <div>
+          <label style={{ display: "block", fontSize: 12.5, fontWeight: 600, marginBottom: 4 }}>所属项目</label>
+          <select
+            value={projectId}
+            onChange={(e) => setProjectId(e.target.value)}
+            style={{
+              width: "100%",
+              padding: "8px 10px",
+              borderRadius: 8,
+              border: "1px solid var(--line, #cbd5e1)",
+              background: "var(--panel, #fff)",
+              color: "var(--text, #191c1f)",
+              fontSize: 13.5,
+            }}
+          >
+            {projects.length === 0 ? <option value="">暂无可用项目</option> : null}
+            {projects.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.name || p.id}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        <div>
+          <label style={{ display: "block", fontSize: 12.5, fontWeight: 600, marginBottom: 4 }}>群名称（留空自动按项目命名）</label>
+          <input
+            type="text"
+            value={title}
+            onChange={(e) => setTitle(e.target.value)}
+            placeholder="例如：报销联调群 / 线上值守群"
+            onKeyDown={(e) => e.key === "Enter" && handleCreate()}
+            style={{
+              width: "100%",
+              padding: "8px 10px",
+              borderRadius: 8,
+              border: "1px solid var(--line, #cbd5e1)",
+              background: "var(--panel, #fff)",
+              color: "var(--text, #191c1f)",
+              fontSize: 13.5,
+            }}
+          />
+        </div>
+
+        <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5, color: "var(--text, #191c1f)", cursor: "pointer" }}>
+          <input type="checkbox" checked={mentionOnly} onChange={(e) => setMentionOnly(e.target.checked)} />
+          仅 @Webuddy 时唤醒 AI（平时直接发消息只做团队讨论）
+        </label>
+
+        {users.length > 0 ? (
+          <div>
+            <div style={{ fontSize: 12.5, fontWeight: 600, marginBottom: 6 }}>邀请成员（可选）</div>
+            <div style={{ display: "flex", gap: 6, flexWrap: "wrap", maxHeight: 96, overflow: "auto" }}>
+              {users.map((u) => {
+                const on = invited.has(u.id);
+                return (
+                  <button
+                    key={u.id}
+                    type="button"
+                    onClick={() => toggleMember(u.id)}
+                    style={{
+                      padding: "4px 10px",
+                      borderRadius: 999,
+                      fontSize: 12,
+                      cursor: "pointer",
+                      border: `1px solid ${on ? "var(--accent, #684ce9)" : "var(--line, #cbd5e1)"}`,
+                      background: on ? "color-mix(in srgb, var(--accent, #684ce9) 12%, transparent)" : "transparent",
+                      color: on ? "var(--accent, #684ce9)" : "var(--text, #191c1f)",
+                    }}
+                  >
+                    {on ? "✓ " : "+ "}
+                    {u.name || u.loginName || `用户 ${u.id}`}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        ) : null}
+
+        <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 4 }}>
+          <button
+            type="button"
+            onClick={onClose}
+            style={{ padding: "7px 14px", borderRadius: 8, border: "1px solid var(--line, #cbd5e1)", background: "transparent", color: "var(--text, #191c1f)", fontSize: 13, cursor: "pointer" }}
+          >
+            取消
+          </button>
+          <button
+            type="button"
+            disabled={creating || !projectId}
+            onClick={handleCreate}
+            style={{ padding: "7px 16px", borderRadius: 8, border: "none", background: "var(--accent, #684ce9)", color: "#fff", fontSize: 13, fontWeight: 600, cursor: "pointer" }}
+          >
+            {creating ? "创建中…" : "创建并进入群"}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export function SharedReadOnlyView({ token }) {
   const [data, setData] = useState(null);
   const [error, setError] = useState("");
