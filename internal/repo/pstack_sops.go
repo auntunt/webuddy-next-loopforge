@@ -287,4 +287,16 @@ func (s *Store) EnsurePstackSOPsAndCodexDefaults() {
 			_ = s.PutAgent(ag)
 		}
 	}
+
+	// 4. Ensure at least one shared lightweight native sandbox exists for
+	//    personal conversations so non-admin users can open a writable workspace
+	//    out of the box even on hosts without a generic-docker Dockerfile.
+	if len(s.ConversationSandboxes("")) == 0 {
+		_ = s.PutSandbox(domain.SandboxProfile{
+			ID:     "generic-native-workspace",
+			Name:   "通用轻量工作区（Native）",
+			Driver: domain.SandboxDriverNative,
+			Shared: true,
+		})
+	}
 }

@@ -489,13 +489,33 @@ func (h *webuddyKBHandlers) importArchive(c *gin.Context) {
 		return
 	}
 
-	tmpArchive := filepath.Join(os.TempDir(), fmt.Sprintf("wb-upload-%s-%d", randomID()[:8], time.Now().UnixNano()))
-	if err := c.SaveUploadedFile(fh, tmpArchive); err != nil {
+	tmpFile, err := os.CreateTemp(filepath.Dir(destRoot), "wb-upload-*.archive")
+	if err != nil {
 		_ = os.RemoveAll(destRoot)
-		c.JSON(http.StatusBadRequest, gin.H{"error": "保存上传文件失败: " + err.Error()})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "创建临时上传文件失败: " + err.Error()})
 		return
 	}
+	tmpArchive := tmpFile.Name()
 	defer os.Remove(tmpArchive)
+	srcFile, err := fh.Open()
+	if err != nil {
+		_ = tmpFile.Close()
+		_ = os.RemoveAll(destRoot)
+		c.JSON(http.StatusBadRequest, gin.H{"error": "读取上传文件失败: " + err.Error()})
+		return
+	}
+	_, copyErr := io.Copy(tmpFile, srcFile)
+	_ = srcFile.Close()
+	closeErr := tmpFile.Close()
+	if copyErr != nil || closeErr != nil {
+		_ = os.RemoveAll(destRoot)
+		errMsg := copyErr
+		if errMsg == nil {
+			errMsg = closeErr
+		}
+		c.JSON(http.StatusBadRequest, gin.H{"error": "保存上传文件失败: " + errMsg.Error()})
+		return
+	}
 
 	var fileCount int
 	if isZip {

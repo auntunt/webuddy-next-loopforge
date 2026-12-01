@@ -36,14 +36,28 @@ func (r *CatalogRepo) ConversationSandbox(projectID, id string) (domain.SandboxP
 }
 
 // ResolveConversationSandbox validates the chosen sandbox, or the platform
-// generic Docker sandbox when nothing was chosen. An invalid choice is
-// reported instead of being replaced.
+// generic Docker sandbox when nothing was chosen (falling back to any valid
+// shared/project conversation sandbox when generic-docker is unavailable).
+// An explicit invalid choice is reported instead of being silently replaced.
 func (r *CatalogRepo) ResolveConversationSandbox(projectID, chosen string) (domain.SandboxProfile, error) {
 	id := strings.TrimSpace(chosen)
-	if id == "" {
-		id = GenericDockerSandboxID
+	if id != "" {
+		return r.ConversationSandbox(projectID, id)
 	}
-	return r.ConversationSandbox(projectID, id)
+	if prof, err := r.ConversationSandbox(projectID, GenericDockerSandboxID); err == nil {
+		return prof, nil
+	} else {
+		candidates := r.ConversationSandboxes(projectID)
+		if len(candidates) > 0 {
+			for _, cand := range candidates {
+				if cand.Driver == domain.SandboxDriverNative || cand.Driver == domain.SandboxDriverDocker {
+					return cand, nil
+				}
+			}
+			return candidates[0], nil
+		}
+		return domain.SandboxProfile{}, err
+	}
 }
 
 // ConversationSandboxes lists every sandbox a conversation of projectID may
