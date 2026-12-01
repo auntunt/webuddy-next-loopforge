@@ -18,8 +18,8 @@
 | **AIUX 02** | P1 | 零项目新手引导不清、「新建项目」未直达建项态、托管模型/在线 Runner 未计入 `cliReady`、`--muted` 对比度偏低 | `chatbot/src/HomeWelcome.jsx`, `chatbot/src/App.jsx`, `chatbot/src/QuickAccessWizard.jsx`, `chatbot/src/styles.css` | **通过**（构建） / **部分失败**（`chatbot` 存量品牌改名用例） | `npm --prefix chatbot run build` 通过；`npm --prefix chatbot test` 中 50/57 测试文件通过（7 个失败文件均为既有品牌/执行器改名存量用例） |
 | **AIUX 03** | P1 | GitHub Step 1 自动建仓后仍停在已完成的绑定仓步骤；「去提需求」未自动打开并聚焦 `#chatInput` | `web/app/project-wizard.js` | **通过** | `webtest/tests/project-wizard.test.mjs` 全部 4 项（含新增 `AIUX 03`）通过 |
 | **AIUX 07** | P1 | 返工弹窗虚假宣称「已推送给 AI 工具」；审查判定草稿在刷新或浮层重载后丢失 | `web/app/codereview.js` | **通过**（契约静态校验） | `webtest/tests/codereview-v2.test.mjs` 断言无「已推送给 AI 工具」文案且具备 `webuddy.cr.judgeDraft.` 快照绑定持久化 |
-| **AIUX 08** | P1 | `passFailedNode` 调用 `renderApprovals(true)` 失效且「手动通过」掩盖未验证事实；`renderRunDetail` 重绘冲掉人工补充输入；底部浮条漏掉 SOP 运行态、暗色硬编码且「清除已完成」未在面板过滤 | `web/app/approvals.js`, `web/app/runs.js`, `web/app/webuddy-floating.js` | **未执行**（无独立运行态 DOM 回归用例，已代码审查落盘） | 见代码位置；需后续在真实浏览器/暗色模式下做交互复核 |
-| **AIUX 10** | P1 | AutoTest 新建弹窗缺少 `role="dialog"`/`aria-modal`/`label for`、`Escape` 关闭与焦点恢复；列表项不可键盘聚焦；`.wb-at-pill` 缺少暗色主题令牌 | `web/app/autotest.js` | **未执行**（无独立 a11y 浏览器测试，已代码审查落盘） | 见代码位置；需后续在真实浏览器中做键盘 Tab/Escape 与暗色对比度复核 |
+| **AIUX 08** | P1 | `passFailedNode` 调用 `renderApprovals(true)` 失效且「手动通过」掩盖未验证事实；`renderRunDetail` 重绘冲掉人工补充输入；底部浮条漏掉 SOP 运行态、暗色硬编码且「清除已完成」未在面板过滤 | `web/app/approvals.js`, `web/app/runs.js`, `web/app/webuddy-floating.js` | **通过**（JSDOM 交互与契约测试） | `webtest/tests/ux-aiux-08-10.test.mjs` 验证浮条聚合 waiting SOP、暗色令牌、`dismissedDone` 过滤、`passFailedNode` 诚实文案与 `await renderApprovals()`、`runs.js` 输入保留 |
+| **AIUX 10** | P1 | AutoTest 新建弹窗缺少 `role="dialog"`/`aria-modal`/`label for`、`Escape` 关闭与焦点恢复；列表项不可键盘聚焦；`.wb-at-pill` 缺少暗色主题令牌 | `web/app/autotest.js` | **通过**（JSDOM 交互与 a11y 测试） | `webtest/tests/ux-aiux-08-10.test.mjs` 验证 `role="dialog"`、`aria-modal`、`label[for]`、打开聚焦 `#wbAtTitle`、切高级保留草稿、`Escape` 关闭并恢复焦点、列表项键盘 `Enter` 切换 |
 
 ---
 

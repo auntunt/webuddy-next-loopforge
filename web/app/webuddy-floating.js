@@ -360,7 +360,7 @@
 
   window.WebuddyFloating = {
     refresh: refreshFloating,
-    open: () => { fState.mode = 'panel'; refreshFloating(); },
+    open: () => { fState.mode = 'panel'; return refreshFloating(); },
   };
 
   setTimeout(refreshFloating, 1200);
