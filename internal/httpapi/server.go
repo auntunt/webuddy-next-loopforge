@@ -672,6 +672,7 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 	g.GET("/api/webuddy/kb/repos", api.webuddyKB.repos)
 	g.POST("/api/webuddy/kb/pick-folder", api.webuddyKB.pickFolder)
 	g.POST("/api/webuddy/kb/import-local", api.webuddyKB.importLocal)
+	g.POST("/api/webuddy/kb/import-archive", api.webuddyKB.importArchive)
 	g.GET("/api/webuddy/kb/git-refs", api.webuddyKB.gitRefs)
 	g.GET("/api/webuddy/kb/overview", api.webuddyKB.overview)
 	g.POST("/api/webuddy/kb/scan", api.webuddyKB.scan)

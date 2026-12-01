@@ -1,8 +1,13 @@
 package httpapi
 
 import (
+	"archive/tar"
+	"archive/zip"
 	"bytes"
+	"compress/gzip"
 	"context"
+	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/exec"
@@ -261,6 +266,320 @@ func (h *webuddyKBHandlers) importLocal(c *gin.Context) {
 			ProjectID: slug, ProjectName: name, RepoID: rid, RepoName: name,
 			LocalPath: lp, Exists: ex, HasGraph: hg, HasKB: hkb, IsGit: ig,
 		},
+	})
+}
+
+const (
+	kbArchiveMaxUploadBytes    = 150 << 20 // 150 MB upload cap
+	kbArchiveMaxExtractedBytes = 500 << 20 // 500 MB uncompressed cap
+	kbArchiveMaxExtractedFiles = 15000
+)
+
+func kbSafeArchiveJoin(rootDir, memberName string) (string, bool) {
+	cleaned := filepath.Clean(strings.ReplaceAll(memberName, "\\", "/"))
+	if cleaned == "." || cleaned == "" || strings.HasPrefix(cleaned, "/") || strings.HasPrefix(cleaned, "..") {
+		return "", false
+	}
+	parts := strings.Split(cleaned, string(filepath.Separator))
+	for _, p := range parts {
+		if p == ".." || p == "__MACOSX" || p == ".DS_Store" {
+			return "", false
+		}
+	}
+	target := filepath.Join(rootDir, cleaned)
+	rel, err := filepath.Rel(rootDir, target)
+	if err != nil || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
+		return "", false
+	}
+	return target, true
+}
+
+func extractZipArchive(zipPath, destDir string) (int, error) {
+	zr, err := zip.OpenReader(zipPath)
+	if err != nil {
+		return 0, fmt.Errorf("无法读取 ZIP 压缩包: %w", err)
+	}
+	defer zr.Close()
+
+	var totalBytes int64
+	fileCount := 0
+	for _, f := range zr.File {
+		if f.FileInfo().Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		target, ok := kbSafeArchiveJoin(destDir, f.Name)
+		if !ok {
+			continue
+		}
+		if f.FileInfo().IsDir() {
+			if err := os.MkdirAll(target, 0o755); err != nil {
+				return fileCount, err
+			}
+			continue
+		}
+		fileCount++
+		if fileCount > kbArchiveMaxExtractedFiles {
+			return fileCount, fmt.Errorf("压缩包文件数超过上限 (%d)", kbArchiveMaxExtractedFiles)
+		}
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			return fileCount, err
+		}
+		rc, err := f.Open()
+		if err != nil {
+			return fileCount, err
+		}
+		out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+		if err != nil {
+			rc.Close()
+			return fileCount, err
+		}
+		n, copyErr := io.Copy(out, io.LimitReader(rc, kbArchiveMaxExtractedBytes-totalBytes+1))
+		out.Close()
+		rc.Close()
+		if copyErr != nil {
+			return fileCount, copyErr
+		}
+		totalBytes += n
+		if totalBytes > kbArchiveMaxExtractedBytes {
+			return fileCount, fmt.Errorf("压缩包解压体积超过上限 (500MB)")
+		}
+	}
+	return fileCount, nil
+}
+
+func extractTarGzArchive(tarPath, destDir string) (int, error) {
+	f, err := os.Open(tarPath)
+	if err != nil {
+		return 0, err
+	}
+	defer f.Close()
+	gz, err := gzip.NewReader(f)
+	if err != nil {
+		return 0, fmt.Errorf("无法读取 tar.gz 压缩包: %w", err)
+	}
+	defer gz.Close()
+	tr := tar.NewReader(gz)
+
+	var totalBytes int64
+	fileCount := 0
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return fileCount, fmt.Errorf("解析 tar.gz 失败: %w", err)
+		}
+		if hdr.Typeflag == tar.TypeSymlink || hdr.Typeflag == tar.TypeLink {
+			continue
+		}
+		target, ok := kbSafeArchiveJoin(destDir, hdr.Name)
+		if !ok {
+			continue
+		}
+		if hdr.Typeflag == tar.TypeDir {
+			if err := os.MkdirAll(target, 0o755); err != nil {
+				return fileCount, err
+			}
+			continue
+		}
+		if hdr.Typeflag != tar.TypeReg {
+			continue
+		}
+		fileCount++
+		if fileCount > kbArchiveMaxExtractedFiles {
+			return fileCount, fmt.Errorf("压缩包文件数超过上限 (%d)", kbArchiveMaxExtractedFiles)
+		}
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			return fileCount, err
+		}
+		out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+		if err != nil {
+			return fileCount, err
+		}
+		n, copyErr := io.Copy(out, io.LimitReader(tr, kbArchiveMaxExtractedBytes-totalBytes+1))
+		out.Close()
+		if copyErr != nil {
+			return fileCount, copyErr
+		}
+		totalBytes += n
+		if totalBytes > kbArchiveMaxExtractedBytes {
+			return fileCount, fmt.Errorf("压缩包解压体积超过上限 (500MB)")
+		}
+	}
+	return fileCount, nil
+}
+
+func kbUnwrapSingleRootDir(destDir string) string {
+	entries, err := os.ReadDir(destDir)
+	if err != nil {
+		return destDir
+	}
+	var visible []os.DirEntry
+	for _, e := range entries {
+		name := e.Name()
+		if name == "__MACOSX" || name == ".DS_Store" {
+			continue
+		}
+		visible = append(visible, e)
+	}
+	if len(visible) == 1 && visible[0].IsDir() {
+		return filepath.Join(destDir, visible[0].Name())
+	}
+	return destDir
+}
+
+// POST /api/webuddy/kb/import-archive
+// Allows any signed-in user to drop a .zip or .tar.gz archive to create a project + local repo + auto KB scan in 1 step.
+func (h *webuddyKBHandlers) importArchive(c *gin.Context) {
+	u, ok := h.requestUser(c.Request, true)
+	if authRequired() && (!ok || u == nil || u.IsGuest) {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "请先登录后再上传代码压缩包"})
+		return
+	}
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, kbArchiveMaxUploadBytes)
+	fh, err := c.FormFile("file")
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请上传 .zip 或 .tar.gz 代码压缩包"})
+		return
+	}
+	origFilename := strings.TrimSpace(fh.Filename)
+	lowerName := strings.ToLower(origFilename)
+	isZip := strings.HasSuffix(lowerName, ".zip")
+	isTarGz := strings.HasSuffix(lowerName, ".tar.gz") || strings.HasSuffix(lowerName, ".tgz")
+	if !isZip && !isTarGz {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "目前仅支持 .zip、.tar.gz 或 .tgz 格式的压缩包"})
+		return
+	}
+
+	name := strings.TrimSpace(c.PostForm("name"))
+	if name == "" {
+		base := origFilename
+		for _, ext := range []string{".tar.gz", ".TAR.GZ", ".tgz", ".TGZ", ".zip", ".ZIP"} {
+			if strings.HasSuffix(base, ext) {
+				base = strings.TrimSuffix(base, ext)
+				break
+			}
+		}
+		name = strings.TrimSpace(base)
+		if name == "" {
+			name = "uploaded-project"
+		}
+	}
+
+	slug := sanitizeRepoSlug(name)
+	if slug == "" {
+		slug = "proj-" + randomID()[:6]
+	}
+	if _, exists := h.repo.Project(slug); exists {
+		slug = slug + "-" + randomID()[:4]
+	}
+	rid := "repo-" + slug
+	if _, exists := h.repo.Repository(rid); exists {
+		rid = rid + "-" + randomID()[:4]
+	}
+
+	baseRoot := strings.TrimSpace(os.Getenv("AGENTFLOW_WORKSPACES"))
+	if baseRoot == "" {
+		baseRoot = filepath.Join(os.TempDir(), "webuddy-workspaces")
+	}
+	destRoot := filepath.Join(baseRoot, "uploaded-repos", fmt.Sprintf("%s-%d", slug, time.Now().Unix()))
+	if err := os.MkdirAll(destRoot, 0o755); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "创建项目代码目录失败: " + err.Error()})
+		return
+	}
+
+	tmpArchive := filepath.Join(os.TempDir(), fmt.Sprintf("wb-upload-%s-%d", randomID()[:8], time.Now().UnixNano()))
+	if err := c.SaveUploadedFile(fh, tmpArchive); err != nil {
+		_ = os.RemoveAll(destRoot)
+		c.JSON(http.StatusBadRequest, gin.H{"error": "保存上传文件失败: " + err.Error()})
+		return
+	}
+	defer os.Remove(tmpArchive)
+
+	var fileCount int
+	if isZip {
+		fileCount, err = extractZipArchive(tmpArchive, destRoot)
+	} else {
+		fileCount, err = extractTarGzArchive(tmpArchive, destRoot)
+	}
+	if err != nil {
+		_ = os.RemoveAll(destRoot)
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	if fileCount == 0 {
+		_ = os.RemoveAll(destRoot)
+		c.JSON(http.StatusBadRequest, gin.H{"error": "压缩包中未发现有效代码文件"})
+		return
+	}
+
+	repoDir := kbUnwrapSingleRootDir(destRoot)
+	defaultBranch := "main"
+	if _, statErr := os.Stat(filepath.Join(repoDir, ".git")); statErr != nil {
+		ctx, cancel := context.WithTimeout(c.Request.Context(), 20*time.Second)
+		_ = exec.CommandContext(ctx, "git", "-C", repoDir, "init", "-b", "main").Run()
+		_ = exec.CommandContext(ctx, "git", "-C", repoDir, "config", "user.name", "webuddy").Run()
+		_ = exec.CommandContext(ctx, "git", "-C", repoDir, "config", "user.email", "webuddy@local").Run()
+		_ = exec.CommandContext(ctx, "git", "-C", repoDir, "add", "-A").Run()
+		_ = exec.CommandContext(ctx, "git", "-C", repoDir, "commit", "-m", "Initial import from archive").Run()
+		cancel()
+	} else {
+		ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+		out, bErr := exec.CommandContext(ctx, "git", "-C", repoDir, "rev-parse", "--abbrev-ref", "HEAD").Output()
+		cancel()
+		if b := strings.TrimSpace(string(out)); bErr == nil && b != "" && b != "HEAD" {
+			defaultBranch = b
+		}
+	}
+
+	key := strings.ToUpper(slug)
+	if len(key) > 4 {
+		key = key[:4]
+	}
+	var ownerID int64
+	actor := "archive-import"
+	if ok && u != nil {
+		ownerID = u.ID
+		if strings.TrimSpace(u.LoginName) != "" {
+			actor = strings.TrimSpace(u.LoginName)
+		}
+	}
+	proj := domain.Project{
+		ID:                  slug,
+		Key:                 key,
+		Name:                name,
+		Description:         "压缩包上传导入：" + origFilename,
+		Color:               "#2563eb",
+		OwnerID:             ownerID,
+		DefaultRepositoryID: rid,
+	}
+	if err := h.repo.PutProject(proj); err != nil {
+		_ = os.RemoveAll(destRoot)
+		respond(c, err)
+		return
+	}
+	defaultTenantStore.bindProjectTenant(slug, h.currentActiveTenant(c.Request))
+	repoObj := domain.Repository{
+		ID:            rid,
+		ProjectID:     slug,
+		Name:          name,
+		DefaultBranch: defaultBranch,
+		LocalPath:     repoDir,
+	}
+	if err := h.repo.PutRepository(repoObj); err != nil {
+		respond(c, err)
+		return
+	}
+	// Automatically kick off background Code Graph scan + KB analysis!
+	_ = h.deps.startAsyncKBBatchUpdate(actor, slug, 3, "", true)
+	c.JSON(http.StatusOK, gin.H{
+		"ok":            true,
+		"project":       proj,
+		"repository":    repoObj,
+		"localPath":     repoDir,
+		"fileCount":     fileCount,
+		"autoKbStarted": true,
 	})
 }
 

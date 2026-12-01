@@ -725,6 +725,12 @@ export default function QuickAccessWizard({
   const [repoBranch, setRepoBranch] = useState("main");
   const [bindRepoNow, setBindRepoNow] = useState(true);
   const [makeDefaultRepo, setMakeDefaultRepo] = useState(true);
+  const [sourceKind, setSourceKind] = useState("git"); // "git" | "archive"
+  const [archiveFile, setArchiveFile] = useState(null);
+  const [archiveName, setArchiveName] = useState("");
+  const [archiveDragging, setArchiveDragging] = useState(false);
+  const [uploadingArchive, setUploadingArchive] = useState(false);
+  const archiveInputRef = useRef(null);
   const [selectedWorkflowId, setSelectedWorkflowId] =
     useState(DEFAULT_SOP_ID);
   const [previewTab, setPreviewTab] = useState("stages");
@@ -865,7 +871,13 @@ export default function QuickAccessWizard({
   // Reopening during the exit transition reverses it onto the same content.
   useEffect(() => {
     if (!open || reopenedWhileClosing) return;
-    setStep(0);
+    const alreadyHasGit = Boolean(
+      user?.gitHubCredentialConfigured ||
+      user?.gitTokenOAuth ||
+      user?.gitSshKeyConfigured ||
+      user?.gitHttpCredentialsConfigured,
+    );
+    setStep(initialProjectMode === "create" || alreadyHasGit ? 1 : 0);
     setDirection("forward");
     setStepAnimated(false);
     setPhase("wizard");
@@ -877,10 +889,15 @@ export default function QuickAccessWizard({
     setGitHttpHosts([]);
     setCompletedSummary(null);
     setBindRepoNow(true);
+    setSourceKind("git");
+    setArchiveFile(null);
+    setArchiveName("");
+    setArchiveDragging(false);
+    setUploadingArchive(false);
     setPreviewTab("stages");
     setIdTouched(false);
     setKeyTouched(false);
-  }, [open]);
+  }, [open, initialProjectMode]);
 
   useEffect(() => {
     if (!open) return undefined;
@@ -1381,6 +1398,55 @@ export default function QuickAccessWizard({
     }
   }
 
+  function pickArchiveFile(file) {
+    if (!file) return;
+    const lower = String(file.name || "").toLowerCase();
+    if (!lower.endsWith(".zip") && !lower.endsWith(".tar.gz") && !lower.endsWith(".tgz")) {
+      setError("请上传 .zip、.tar.gz 或 .tgz 格式的代码压缩包");
+      return;
+    }
+    setError("");
+    setArchiveFile(file);
+    const stripped = String(file.name || "")
+      .replace(/\.(tar\.gz|tgz|zip)$/i, "")
+      .trim();
+    if (stripped) setArchiveName(stripped);
+  }
+
+  async function handleUploadArchive() {
+    if (!archiveFile || uploadingArchive) return;
+    setUploadingArchive(true);
+    setError("");
+    try {
+      const fd = new FormData();
+      fd.append("file", archiveFile);
+      if (archiveName.trim()) fd.append("name", archiveName.trim());
+      const res = await fetch("/api/webuddy/kb/import-archive", {
+        method: "POST",
+        credentials: "same-origin",
+        body: fd,
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || `上传失败 (${res.status})`);
+      }
+      setCompletedSummary({
+        project: data.project,
+        repository: data.repository,
+        workflow: activeWorkflow,
+        rolesCount: 0,
+        gitAccess: { label: `压缩包导入（${data.fileCount || 0} 个文件）`, ready: true },
+        cliNames: EXECUTORS.filter(cli => personalEngineConfigured(storedUser, cli.id)).map(cli => cli.label),
+      });
+      setPhase("success");
+      await onCompleted?.(data.project?.id || "");
+    } catch (err) {
+      setError(err.message || "上传代码压缩包失败");
+    } finally {
+      setUploadingArchive(false);
+    }
+  }
+
   return (
     <div
       className="qa-backdrop"
@@ -1801,59 +1867,196 @@ export default function QuickAccessWizard({
                           ) : null}
                         </section>
                       ) : (
-                        <section
-                          key="create"
-                          className="qa-section qa-grid-3 qa-fade-in"
-                        >
-                          <label className="qa-field">
-                            <span className="qa-label">
-                              项目名称 <em>*</em>
-                            </span>
-                            <input
-                              className="qa-input"
-                              value={newProjectName}
-                              onChange={(e) => {
-                                const value = e.target.value;
-                                setNewProjectName(value);
-                                if (!idTouched)
-                                  setNewProjectId(
-                                    slugifyProjectId(value) || "my-project",
-                                  );
-                                if (!keyTouched)
-                                  setNewProjectKey(deriveProjectKey(value));
+                        <>
+                          <div
+                            role="tablist"
+                            aria-label="添加项目方式"
+                            style={{
+                              display: "grid",
+                              gridTemplateColumns: "1fr 1fr",
+                              gap: 10,
+                              marginBottom: 14,
+                            }}
+                          >
+                            <button
+                              type="button"
+                              role="tab"
+                              aria-selected={sourceKind === "git"}
+                              onClick={() => { setSourceKind("git"); setError(""); }}
+                              style={{
+                                textAlign: "left",
+                                padding: "12px 14px",
+                                borderRadius: 12,
+                                border: sourceKind === "git" ? "1.5px solid var(--accent, #684ce9)" : "1px solid var(--border, #e2e8f0)",
+                                background: sourceKind === "git" ? "color-mix(in srgb, var(--accent, #684ce9) 8%, var(--surface, #fff))" : "var(--surface, #fff)",
+                                color: "var(--text, #191c1f)",
+                                cursor: "pointer",
                               }}
-                              placeholder="例如：智能网关"
-                            />
-                          </label>
-                          <label className="qa-field">
-                            <span className="qa-label">
-                              项目标识 <em>*</em>
-                            </span>
-                            <input
-                              className="qa-input qa-mono"
-                              value={newProjectId}
-                              onChange={(e) => {
-                                setIdTouched(true);
-                                setNewProjectId(e.target.value);
+                            >
+                              <div style={{ fontWeight: 700, fontSize: 13.5, marginBottom: 3 }}>🔗 添加 Git 仓库</div>
+                              <div style={{ fontSize: 12, color: "var(--muted, #5f6368)" }}>
+                                粘贴 GitHub / GitLab / SSH 地址，自动克隆并扫描知识库
+                              </div>
+                            </button>
+                            <button
+                              type="button"
+                              role="tab"
+                              aria-selected={sourceKind === "archive"}
+                              onClick={() => { setSourceKind("archive"); setError(""); }}
+                              style={{
+                                textAlign: "left",
+                                padding: "12px 14px",
+                                borderRadius: 12,
+                                border: sourceKind === "archive" ? "1.5px solid var(--accent, #684ce9)" : "1px solid var(--border, #e2e8f0)",
+                                background: sourceKind === "archive" ? "color-mix(in srgb, var(--accent, #684ce9) 8%, var(--surface, #fff))" : "var(--surface, #fff)",
+                                color: "var(--text, #191c1f)",
+                                cursor: "pointer",
                               }}
-                              placeholder="gateway-service"
-                            />
-                          </label>
-                          <label className="qa-field">
-                            <span className="qa-label">项目 Key</span>
-                            <input
-                              className="qa-input qa-mono"
-                              value={newProjectKey}
-                              onChange={(e) => {
-                                setKeyTouched(true);
-                                setNewProjectKey(e.target.value.toUpperCase());
-                              }}
-                              placeholder="GW"
-                            />
-                          </label>
-                        </section>
+                            >
+                              <div style={{ fontWeight: 700, fontSize: 13.5, marginBottom: 3 }}>📦 直接丢入压缩包</div>
+                              <div style={{ fontSize: 12, color: "var(--muted, #5f6368)" }}>
+                                拖入 .zip / .tar.gz 代码包，1 步建项并自动分析架构
+                              </div>
+                            </button>
+                          </div>
+
+                          {sourceKind === "archive" ? (
+                            <section key="archive" className="qa-cred-card qa-fade-in">
+                              <div
+                                role="button"
+                                tabIndex={0}
+                                aria-label="拖拽或点击选择代码压缩包"
+                                onClick={() => archiveInputRef.current?.click()}
+                                onKeyDown={(e) => {
+                                  if (e.key === "Enter" || e.key === " ") {
+                                    e.preventDefault();
+                                    archiveInputRef.current?.click();
+                                  }
+                                }}
+                                onDragOver={(e) => {
+                                  e.preventDefault();
+                                  setArchiveDragging(true);
+                                }}
+                                onDragLeave={() => setArchiveDragging(false)}
+                                onDrop={(e) => {
+                                  e.preventDefault();
+                                  setArchiveDragging(false);
+                                  const f = e.dataTransfer?.files?.[0];
+                                  if (f) pickArchiveFile(f);
+                                }}
+                                style={{
+                                  border: archiveDragging
+                                    ? "2px dashed var(--accent, #684ce9)"
+                                    : "1.5px dashed var(--border, #cbd5e1)",
+                                  borderRadius: 12,
+                                  padding: "28px 18px",
+                                  textAlign: "center",
+                                  cursor: "pointer",
+                                  background: archiveDragging
+                                    ? "color-mix(in srgb, var(--accent, #684ce9) 7%, var(--surface, #fff))"
+                                    : "var(--bg-subtle, rgba(148,163,184,0.06))",
+                                  marginBottom: 14,
+                                }}
+                              >
+                                <input
+                                  ref={archiveInputRef}
+                                  type="file"
+                                  accept=".zip,.tar.gz,.tgz"
+                                  style={{ display: "none" }}
+                                  onChange={(e) => {
+                                    const f = e.target.files?.[0];
+                                    if (f) pickArchiveFile(f);
+                                  }}
+                                />
+                                <div style={{ fontSize: 28, marginBottom: 6 }}>📦</div>
+                                <div style={{ fontWeight: 600, fontSize: 14, color: "var(--text, #191c1f)" }}>
+                                  {archiveFile
+                                    ? `已选择：${archiveFile.name} (${(archiveFile.size / (1024 * 1024)).toFixed(2)} MB)`
+                                    : "把 .zip 或 .tar.gz 代码压缩包直接拖到这里"}
+                                </div>
+                                <div style={{ fontSize: 12, color: "var(--muted, #5f6368)", marginTop: 4 }}>
+                                  {archiveFile ? "点击可重新选择其他压缩包" : "或点击从本地选择文件（最大 150MB，自动初始化 Git 并扫描知识库）"}
+                                </div>
+                              </div>
+
+                              <label className="qa-field" style={{ marginBottom: 14 }}>
+                                <span className="qa-label">项目名称（自动从压缩包名填充，可修改）</span>
+                                <input
+                                  className="qa-input"
+                                  value={archiveName}
+                                  onChange={(e) => setArchiveName(e.target.value)}
+                                  placeholder="例如：绩效审核系统"
+                                />
+                              </label>
+
+                              <div style={{ display: "flex", justifyContent: "flex-end", gap: 10 }}>
+                                <button
+                                  type="button"
+                                  className="qa-btn qa-btn-primary"
+                                  disabled={!archiveFile || uploadingArchive}
+                                  onClick={handleUploadArchive}
+                                >
+                                  {uploadingArchive ? "正在解压并创建项目…" : "📦 上传压缩包并创建项目"}
+                                </button>
+                              </div>
+                            </section>
+                          ) : (
+                            <section
+                              key="create"
+                              className="qa-section qa-grid-3 qa-fade-in"
+                            >
+                              <label className="qa-field">
+                                <span className="qa-label">
+                                  项目名称 <em>*</em>
+                                </span>
+                                <input
+                                  className="qa-input"
+                                  value={newProjectName}
+                                  onChange={(e) => {
+                                    const value = e.target.value;
+                                    setNewProjectName(value);
+                                    if (!idTouched)
+                                      setNewProjectId(
+                                        slugifyProjectId(value) || "my-project",
+                                      );
+                                    if (!keyTouched)
+                                      setNewProjectKey(deriveProjectKey(value));
+                                  }}
+                                  placeholder="例如：智能网关"
+                                />
+                              </label>
+                              <label className="qa-field">
+                                <span className="qa-label">
+                                  项目标识 <em>*</em>
+                                </span>
+                                <input
+                                  className="qa-input qa-mono"
+                                  value={newProjectId}
+                                  onChange={(e) => {
+                                    setIdTouched(true);
+                                    setNewProjectId(e.target.value);
+                                  }}
+                                  placeholder="gateway-service"
+                                />
+                              </label>
+                              <label className="qa-field">
+                                <span className="qa-label">项目 Key</span>
+                                <input
+                                  className="qa-input qa-mono"
+                                  value={newProjectKey}
+                                  onChange={(e) => {
+                                    setKeyTouched(true);
+                                    setNewProjectKey(e.target.value.toUpperCase());
+                                  }}
+                                  placeholder="GW"
+                                />
+                              </label>
+                            </section>
+                          )}
+                        </>
                       )}
 
+                      {projectMode === "existing" || sourceKind === "git" ? (
                       <section
                         className={`qa-cred-card ${bindRepoNow ? "" : "is-collapsed"}`}
                       >
@@ -1989,6 +2192,7 @@ export default function QuickAccessWizard({
                           </div>
                         </div>
                       </section>
+                      ) : null}
                     </div>
                   ) : null}
 
