@@ -2,8 +2,27 @@ import React, { useEffect, useState } from "react";
 import { api, sessionPath, visibleText, write } from "./api";
 import { authorFor } from "./Participants";
 
-export function hasAIMention(text) {
-  return /(?:^|\s)@(?:webuddy|ai|助手)\b/i.test(String(text || ""));
+export function hasAIMention(text, users = [], references = []) {
+  if (Array.isArray(references) && references.length > 0) return true;
+  const raw = String(text || "");
+  if (/(?:^|\s)@(?:webuddy|ai|助手|bot)(?=$|\s|[，。！？,.:;])/i.test(raw)) {
+    return true;
+  }
+  const humanNames = new Set();
+  for (const u of users || []) {
+    if (u?.loginName) humanNames.add(String(u.loginName).trim().toLowerCase());
+    if (u?.name) humanNames.add(String(u.name).trim().toLowerCase());
+  }
+  const re = /(?:^|\s)@([^\s@，。！？,.:;]+)/g;
+  let match;
+  while ((match = re.exec(raw)) !== null) {
+    const token = String(match[1] || "").trim().toLowerCase();
+    if (!token) continue;
+    // Any @mention that is not a human teammate (e.g. @需求定型, @独立评审, @Codex)
+    // is an AI role/skill invocation and should trigger the AI immediately.
+    if (!humanNames.has(token)) return true;
+  }
+  return false;
 }
 
 export function GroupCollabModal({

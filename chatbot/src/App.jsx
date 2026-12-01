@@ -911,7 +911,7 @@ export default function App() {
       chat.session?.groupMode &&
       chat.session?.mentionOnly &&
       forceAI !== true &&
-      !hasAIMention(text) &&
+      !hasAIMention(text, chat.users, references) &&
       !attachments.length &&
       text.trim()
     ) {
@@ -2579,7 +2579,7 @@ export default function App() {
                     {chat.session?.groupMode && chat.session?.mentionOnly && !chat.readOnly ? (
                       <div style={{ display: "inline-flex", alignItems: "center", gap: 6, marginRight: 4 }}>
                         <span style={{ fontSize: 11.5, color: "var(--muted, #64748b)" }}>
-                          {hasAIMention(text) ? "已 @AI，发送将执行" : "直接发送仅团队讨论"}
+                          {hasAIMention(text, chat.users, references) ? "已 @AI/角色，发送将执行" : "直接发送仅团队讨论"}
                         </span>
                         <button
                           type="button"
