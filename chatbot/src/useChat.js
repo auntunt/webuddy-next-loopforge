@@ -305,12 +305,13 @@ export function useChat() {
       connectionError = "";
     async function load() {
       try {
-        const [auth, projectRows, catalog, users, sandboxRows] = await Promise.all([
+        const [auth, projectRows, catalog, users, sandboxRows, sessionRows] = await Promise.all([
           api("/api/auth/current"),
           api("/api/projects"),
           api("/api/assistant/models"),
           api("/api/users"),
           api("/api/sandboxes"),
+          api("/api/assistant/sessions").catch(() => null),
         ]);
         if (!current) return;
         setIdentity(auth.user);
@@ -319,7 +320,11 @@ export function useChat() {
         setSandboxes(sandboxRows || []);
         applyModelCatalog(catalog);
         if (catalog.cursorModelsPending) requestModelCatalogRefresh((revision) => revision + 1);
-        await refreshSessions();
+        if (Array.isArray(sessionRows)) {
+          setSessions(sessionRows);
+        } else {
+          await refreshSessions();
+        }
         if (!current) return;
         const recovered = connectionError;
         setError((old) => (old === recovered ? "" : old));
@@ -369,11 +374,29 @@ export function useChat() {
   }, [activeId, ready, syncProject]);
   useEffect(() => {
     if (!ready) return;
-    const timer = setInterval(
-      () => void refreshSessions().catch(() => {}),
-      10000,
-    );
-    return () => clearInterval(timer);
+    const tick = () => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      void refreshSessions().catch(() => {});
+    };
+    const timer = setInterval(tick, 10000);
+    const onVis = () => {
+      if (typeof document !== "undefined" && !document.hidden) {
+        void refreshSessions().catch(() => {});
+      }
+    };
+    const onHostSSE = (ev) => {
+      if (ev.origin !== window.location.origin) return;
+      if (ev.data?.type === "webuddy-sse-event" && ev.data?.event?.type === "group_message") {
+        void refreshSessions().catch(() => {});
+      }
+    };
+    if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVis);
+    if (typeof window !== "undefined") window.addEventListener("message", onHostSSE);
+    return () => {
+      clearInterval(timer);
+      if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVis);
+      if (typeof window !== "undefined") window.removeEventListener("message", onHostSSE);
+    };
   }, [ready, refreshSessions]);
   const titlePrompt = (session?.messages || []).find((message) => message.role === "user")?.content || "";
   useEffect(() => {
@@ -1271,23 +1294,36 @@ export function useChat() {
     }
   }
   async function rename(id, title) {
+    const prevSessions = sessions;
+    setSessions((list) =>
+      list.map((s) => (s.id === id ? { ...s, title, displayTitle: title, titleEdited: true } : s)),
+    );
+    if (id === currentId.current) {
+      setSession((cur) => (cur && cur.id === id ? { ...cur, title, displayTitle: title, titleEdited: true } : cur));
+    }
     try {
       const stored = await api(sessionPath(id));
       const saved = await write(sessionPath(id), { ...stored, title }, "PUT");
       if (id === currentId.current) setSession(saved);
-      await refreshSessions();
+      void refreshSessions().catch(() => {});
       return true;
     } catch (e) {
+      setSessions(prevSessions);
       setError(e.message);
       return false;
     }
   }
   async function archive(id, archived) {
+    const prevSessions = sessions;
+    setSessions((list) =>
+      list.map((s) => (s.id === id ? { ...s, archived: !!archived } : s)),
+    );
+    if (id === currentId.current) newChat();
     try {
       await write(`${sessionPath(id)}/archive`, { archived });
-      if (id === currentId.current) newChat();
-      await refreshSessions();
+      void refreshSessions().catch(() => {});
     } catch (e) {
+      setSessions(prevSessions);
       setError(e.message);
     }
   }

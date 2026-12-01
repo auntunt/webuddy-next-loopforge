@@ -1680,7 +1680,9 @@
         });
         evBox.querySelector('#wbCrPublishPRComment')?.addEventListener('click', async () => {
           const defaultUrl = card.prUrl || '';
-          const prUrl = defaultUrl || window.prompt('请输入要回写的 GitHub PR 地址（如 https://github.com/owner/repo/pull/12）：', '');
+          const prUrl = defaultUrl || (typeof window.afPrompt === 'function'
+            ? await window.afPrompt({ title: '回写 GitHub PR 评论', message: '请输入要回写的 GitHub PR 地址（如 https://github.com/owner/repo/pull/12）：', placeholder: 'https://github.com/owner/repo/pull/12' })
+            : window.prompt('请输入要回写的 GitHub PR 地址（如 https://github.com/owner/repo/pull/12）：', ''));
           if (!prUrl || !prUrl.trim()) return;
           try {
             const resp = await reqJSON('/api/codereview/reviews/' + encodeURIComponent(evReviewId) + '/publish-pr-comment', {
@@ -2159,7 +2161,10 @@
       const btn = e.currentTarget;
       const rev = crState.detail && crState.detail.review;
       if (!rev) return;
-      if (!window.confirm('确认将此合并申请（PR）合入主分支，并完结本次需求吗？')) return;
+      const okMerge = typeof window.afConfirm === 'function'
+        ? await window.afConfirm({ title: '合并 PR 确认', message: '确认将此合并申请（PR）合入主分支，并完结本次需求吗？', danger: true, confirmText: '确认合并' })
+        : window.confirm('确认将此合并申请（PR）合入主分支，并完结本次需求吗？');
+      if (!okMerge) return;
       const srcBranch = (crState.linkedRun && crState.linkedRun.repository && crState.linkedRun.repository.workBranch) || '';
       btn.disabled = true;
       const origText = btn.textContent;
@@ -2196,7 +2201,9 @@
           });
         } catch (firstErr) {
           if (!srcBranch && String(firstErr.message || '').includes('源分支名')) {
-            const manualBranch = window.prompt('请输入要提交 PR 的源分支名（例如 feature/fix-1）：', '');
+            const manualBranch = typeof window.afPrompt === 'function'
+              ? await window.afPrompt({ title: '填写源分支名', message: '请输入要提交 PR 的源分支名（例如 feature/fix-1）：', placeholder: 'feature/fix-1' })
+              : window.prompt('请输入要提交 PR 的源分支名（例如 feature/fix-1）：', '');
             if (!manualBranch || !manualBranch.trim()) throw firstErr;
             res = await reqJSON('/api/codereview/reviews/' + encodeURIComponent(rev.id) + '/deliver-pr', {
               method: 'POST',
@@ -2309,7 +2316,7 @@
       let clickedDecision = 'approve';
       const curRev = crState.detail.review || {};
       const curSnap = crState.detail.snapshot || {};
-      const judgeUid = (window.state && window.state.auth && window.state.auth.user && (window.state.auth.user.id || window.state.auth.user.email)) || 'anon';
+      const judgeUid = (window.state && window.state.currentUser && (window.state.currentUser.id || window.state.currentUser.loginName || window.state.currentUser.email)) || 'anon';
       const judgeSnapHash = String(curSnap.binding || curSnap.diffSha || curSnap.hash || curRev.diffSha || curRev.baseCommit || 'v0');
       const judgeDraftKey = 'webuddy.cr.judgeDraft.' + judgeUid + '.' + (currentProjectId() || '__all__') + '.' + String(curRev.id || '') + '.' + judgeSnapHash;
       const saveJudgeDraft = () => {
@@ -2380,8 +2387,10 @@
       fbForm.addEventListener('input', saveJudgeDraft);
       fbForm.addEventListener('change', saveJudgeDraft);
       fbForm.querySelectorAll('.wb-finding-verdict').forEach(sel => sel.addEventListener('change', syncApproveBtnLabel));
-      root.querySelector('#wbCrMarkAllFPBtn')?.addEventListener('click', () => {
-        const reason = window.prompt('请输入将这些阻断项判定为误报的一句话理由：', '结合业务上下文核对，确认均为误报');
+      root.querySelector('#wbCrMarkAllFPBtn')?.addEventListener('click', async () => {
+        const reason = typeof window.afPrompt === 'function'
+          ? await window.afPrompt({ title: '批量标记误报', message: '请输入将这些阻断项判定为误报的一句话理由：', defaultValue: '结合业务上下文核对，确认均为误报' })
+          : window.prompt('请输入将这些阻断项判定为误报的一句话理由：', '结合业务上下文核对，确认均为误报');
         if (reason === null) return;
         const cleanReason = String(reason).trim() || '结合业务上下文核对，确认均为误报';
         fbForm.querySelectorAll('[data-finding-id]').forEach(card => {

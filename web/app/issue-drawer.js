@@ -18,9 +18,11 @@ function closeIssueDrawer(){
   }catch(_){}
   if(running)toast('澄清继续在后台进行');
 }
+let issueDetailReqSeq=0;
 async function openIssueDetail(id,tab){
   if(!id)return;
   const issueId=String(id);
+  const reqSeq=++issueDetailReqSeq;
   state.drawerOpen=true;state.selectedIssue=issueId;state.issueDetailData=null;
   const drawer=$('#issueDetailDrawer');
   if(drawer&&drawer.parentElement!==document.body)document.body.appendChild(drawer);
@@ -28,31 +30,31 @@ async function openIssueDetail(id,tab){
   drawer.setAttribute('aria-hidden','false');
   $('#issueDetailBody').innerHTML='<div class="detail-empty">正在加载需求详情…</div>';
   try{
-    const detail=await api(`/api/issues/${encodeURIComponent(issueId)}`);const issue=detail.issue;const comments=detail.comments||[];
+    const [detail,requirement]=await Promise.all([
+      api(`/api/issues/${encodeURIComponent(issueId)}`),
+      api(`/api/issues/${encodeURIComponent(issueId)}/requirement`,{silent:true}).catch(()=>null),
+    ]);
+    if(reqSeq!==issueDetailReqSeq||!state.drawerOpen||state.selectedIssue!==issueId)return;
+    const issue=detail.issue;const comments=detail.comments||[];
     const localIssue=(state.data.issues||[]).find(i=>i.id===issueId);
     // Keep local view state, but deletion feedback must come from this fresh detail response.
     const permissions={deletionAllowed:issue.deletionAllowed,deletionRequiresForce:issue.deletionRequiresForce,deletionBlock:issue.deletionBlock,closureAllowed:issue.closureAllowed};
     if(localIssue){Object.assign(issue,localIssue,permissions);Object.assign(localIssue,permissions)}
     const task=latestIssueTask(issue);
     const runId=task?.runId||latestIssueRun(issue, task)?.id;
-    let requirement=null;
-    try{requirement=await api(`/api/issues/${encodeURIComponent(issueId)}/requirement`,{silent:true})}catch(e){}
-    let run=null;
-    if(runId){
-      try{run=await api(`/api/runs/${runId}`)}catch(e){}
-      if(run?.id){
-        if(!state.data.runs)state.data.runs=[];
-        const rIdx=state.data.runs.findIndex(r=>r.id===run.id);
-        if(rIdx>=0)state.data.runs[rIdx]={...state.data.runs[rIdx],...run};
-        else state.data.runs=sortRunsDescending([run,...state.data.runs]);
-        if(['queued','running','waiting'].includes(run.status))startLiveRun(run.id);
-      }
+    const [run,deletionTaskRaw]=await Promise.all([
+      runId?api(`/api/runs/${runId}`).catch(()=>null):Promise.resolve(null),
+      (issue.deletionBlock?.taskId&&!issue.deletionBlock.runId)?api(`/api/tasks/${encodeURIComponent(issue.deletionBlock.taskId)}`,{silent:true}).catch(()=>null):Promise.resolve(null),
+    ]);
+    if(reqSeq!==issueDetailReqSeq||!state.drawerOpen||state.selectedIssue!==issueId)return;
+    if(run?.id){
+      if(!state.data.runs)state.data.runs=[];
+      const rIdx=state.data.runs.findIndex(r=>r.id===run.id);
+      if(rIdx>=0)state.data.runs[rIdx]={...state.data.runs[rIdx],...run};
+      else state.data.runs=sortRunsDescending([run,...state.data.runs]);
+      if(['queued','running','waiting'].includes(run.status))startLiveRun(run.id);
     }
-    let deletionTask=null;
-    if(issue.deletionBlock?.taskId&&!issue.deletionBlock.runId){
-      try{deletionTask=await api(`/api/tasks/${encodeURIComponent(issue.deletionBlock.taskId)}`,{silent:true})}catch(e){}
-      if(deletionTask?.issueId!==issueId)deletionTask=null;
-    }
+    const deletionTask=(deletionTaskRaw&&deletionTaskRaw.issueId===issueId)?deletionTaskRaw:null;
     state.issueDetailData={issue,comments,run,task,requirement,deletionTask};
     const health=issueRunHealth(issue),stage=issueCurrentStage(issue),needsConfirm=clarificationNeedsConfirm(issue);
     state.issueDetailTab=tab||(issueClarifying(issueId)||needsConfirm?'clarify':((health==='attention'||health==='active'||stage.key==='waiting')?'sop':'overview'));
@@ -62,7 +64,11 @@ async function openIssueDetail(id,tab){
       restoreIssueClarifyThinking(issueId);
       attachIssueClarifyStream(issueId);
     }
-  }catch(e){$('#issueDetailBody').innerHTML=`<div class="detail-empty">加载失败：${escapeHTML(e.message)}</div>`}
+  }catch(e){
+    if(reqSeq!==issueDetailReqSeq)return;
+    $('#issueDetailBody').innerHTML=`<div class="detail-empty"><p>加载失败：${escapeHTML(e.message)}</p><button class="button ghost" type="button" id="retryIssueDetailBtn" style="margin-top:10px">重试</button></div>`;
+    $('#retryIssueDetailBtn')?.addEventListener('click',()=>openIssueDetail(issueId,tab));
+  }
 }
 function issueClarifyViewKey(issue,project){
   const c=issue?.clarification||{};
@@ -192,8 +198,31 @@ function renderIssueDetailTab(){
   const project=(state.data.projects||[]).find(p=>p.id===issue.projectId);
   $('#issueDetailKey').textContent=issueKeyLabel(issue);
   $('#issueDetailTitle').textContent=issue.title||'';
-  $('#issueDetailSubtitle').innerHTML=`<span>${escapeHTML(`${project?.name||'—'} · ${issuePriorityLabel(issue.priority)} · ${issueStatusText(issue)} · 更新于 ${new Date(issue.updatedAt).toLocaleString()}`)}</span> <button type="button" class="button ghost small" data-open-issue-group="${escapeHTML(issue.id)}" style="margin-left:8px;padding:2px 9px;font-size:11.5px">需求协作群</button>`;
+  const priOpts=['urgent','high','medium','low'].map(p=>`<option value="${p}"${(issue.priority||'medium')===p?' selected':''}>${escapeHTML(issuePriorityLabel(p))}</option>`).join('');
+  const stOpts=[['open','待开始'],['in_progress','进行中'],['done','已完成']].map(([v,l])=>`<option value="${v}"${(issue.status||'open')===v?' selected':''}>${l}</option>`).join('');
+  $('#issueDetailSubtitle').innerHTML=`<span>${escapeHTML(project?.name||'—')}</span> · <select id="issueInlinePriority" class="select" aria-label="快捷修改优先级" style="height:24px;padding:0 6px;font-size:12px;width:auto;display:inline-block">${priOpts}</select> · <select id="issueInlineStatus" class="select" aria-label="快捷修改状态" style="height:24px;padding:0 6px;font-size:12px;width:auto;display:inline-block">${stOpts}</select> · <span>更新于 ${escapeHTML(new Date(issue.updatedAt).toLocaleString())}</span> <button type="button" class="button ghost small" data-open-issue-group="${escapeHTML(issue.id)}" style="margin-left:8px;padding:2px 9px;font-size:11.5px">需求协作群</button>`;
   $('#issueDetailSubtitle').querySelector('[data-open-issue-group]')?.addEventListener('click',()=>openIssueGroupRoom(issue.id));
+  const inlineSave=async(field,val)=>{
+    const prev=issue[field];
+    if(prev===val)return;
+    issue[field]=val;
+    const local=(state.data.issues||[]).find(i=>i.id===issue.id);
+    if(local)local[field]=val;
+    if(typeof renderIssues==='function')renderIssues();
+    try{
+      if(typeof persistIssue==='function')await persistIssue(issue);
+      else await api('/api/issues',{method:'PUT',body:JSON.stringify(issue)});
+      toast('已更新','ok');
+    }catch(err){
+      issue[field]=prev;
+      if(local)local[field]=prev;
+      if(typeof renderIssues==='function')renderIssues();
+      renderIssueDetailTab();
+      toast(err?.message||'更新失败','err');
+    }
+  };
+  $('#issueDetailSubtitle').querySelector('#issueInlinePriority')?.addEventListener('change',e=>inlineSave('priority',e.target.value));
+  $('#issueDetailSubtitle').querySelector('#issueInlineStatus')?.addEventListener('change',e=>inlineSave('status',e.target.value));
   // 答案只存在输入框里。问题没变时跳过重绘，避免轮询和运行推送把正在填的内容清掉。
   const clarifyKey=state.issueDetailTab==='clarify'?issueClarifyViewKey(issue,project):'';
   if(clarifyKey&&clarifyKey===renderedIssueClarifyKey&&host.querySelector?.('.clarify-workspace'))return;

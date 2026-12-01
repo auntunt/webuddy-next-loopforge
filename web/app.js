@@ -984,9 +984,9 @@ function finishBootLoader(){
   loader.remove();
 }
 function settleBootLoader(){
-  if(!document.body.classList.contains('chat-next-active')||nativeChatReady){finishBootLoader();return}
-  clearTimeout(bootLoaderTimer);
-  bootLoaderTimer=setTimeout(finishBootLoader,BOOT_LOADER_CHAT_TIMEOUT_MS);
+  // Release the shell immediately after /api/bootstrap so users can navigate
+  // any view without waiting up to 8s for the embedded /chatbot/ iframe.
+  finishBootLoader();
 }
 window.addEventListener('pageshow',event=>{if(event.persisted)finishBootLoader()});
 // Shared with the /chatbot/ iframe (chatbot/src/theme.js): light|dark|system, while data-theme stays light|dark.
@@ -1111,14 +1111,15 @@ function bind(){
 	$('#refreshDashboard').onclick=refreshDashboard;
 	$('#refreshIssues').onclick=refreshIssues;
 	$('#refreshSOPs').onclick=refreshWorkflowMetrics;
-  $('#agentSearch').oninput=renderAgents;$('#agentPrev').onclick=agentWizardPrev;$('#agentNext').onclick=agentWizardNext;$$('[data-wizard-steps="agent"] [data-agent-tab]').forEach(b=>b.onclick=()=>setAgentTab(b.dataset.agentTab));$$('[data-wizard-steps="agent-create"] [data-create-step]').forEach(b=>b.onclick=()=>{if(!b.disabled)setAgentCreateStep(Number(b.dataset.createStep))});bindAgentModalInputs();$$('.agent-close').forEach(b=>b.onclick=closeAgentWizard);
+  const debounceSearch=(fn,wait=150)=>{let t=0;return e=>{if(e&&e.isComposing)return;clearTimeout(t);t=setTimeout(()=>fn(e),wait)}};
+  $('#agentSearch').oninput=debounceSearch(()=>renderAgents());$('#agentPrev').onclick=agentWizardPrev;$('#agentNext').onclick=agentWizardNext;$$('[data-wizard-steps="agent"] [data-agent-tab]').forEach(b=>b.onclick=()=>setAgentTab(b.dataset.agentTab));$$('[data-wizard-steps="agent-create"] [data-create-step]').forEach(b=>b.onclick=()=>{if(!b.disabled)setAgentCreateStep(Number(b.dataset.createStep))});bindAgentModalInputs();$$('.agent-close').forEach(b=>b.onclick=closeAgentWizard);
   $('#newRunFromRuns')&&($('#newRunFromRuns').onclick=()=>switchView('issues'));
-  $('#runSearch').oninput=e=>{state.runQuery=e.target.value.trim().toLowerCase();resetListPage('runs');renderRuns()};
+  $('#runSearch').oninput=debounceSearch(e=>{state.runQuery=e.target.value.trim().toLowerCase();resetListPage('runs');renderRuns()});
   $('#runWorkflowFilter').onchange=e=>{state.runWorkflowFilter=e.target.value;resetListPage('runs');renderRuns()};
   $('#runFilters').onclick=e=>{const button=e.target.closest('[data-run-filter]');if(!button)return;state.runFilter=button.dataset.runFilter;resetListPage('runs');$$('[data-run-filter]').forEach(x=>x.classList.toggle('active',x===button));renderRuns()};
   $$('[data-asset-scope]').forEach(btn=>btn.onclick=()=>{if(state.selectedAsset)return;const key=assetScopeKey(state.assetType);if(state[key]!==btn.dataset.assetScope)state.assetQuery='';state[key]=btn.dataset.assetScope;renderAssets()});
   $('#newAsset').onclick=()=>openAssetDetail('__new__');
-  $('#assetSearch').oninput=e=>{state.assetQuery=e.target.value;renderAssetGrid()};
+  $('#assetSearch').oninput=debounceSearch(e=>{state.assetQuery=e.target.value;renderAssetGrid()});
   $('#assetForm').onsubmit=saveAsset;
   const markAssetFormDirty=e=>{if(e.target instanceof HTMLInputElement&&e.target.type==='file')return;markAssetDirty()};
   $('#assetForm').addEventListener('input',markAssetFormDirty);
@@ -1266,7 +1267,7 @@ function bind(){
   $('#issueStatusFilter')&&($('#issueStatusFilter').onchange=e=>{state.issueStatusFilter=e.target.value;resetListPage('issues');renderIssues()});
   $('#issueAssigneeFilter')&&($('#issueAssigneeFilter').onchange=e=>{state.issueAssigneeFilter=e.target.value;resetListPage('issues');renderIssues()});
   $('#issueRunFilter').onchange=e=>{state.issueRunFilter=e.target.value;resetListPage('issues');renderIssues()};
-  $('#issueSearch').oninput=e=>{state.issueQuery=e.target.value.trim().toLowerCase();resetListPage('issues');renderIssues()};
+  $('#issueSearch').oninput=debounceSearch(e=>{state.issueQuery=e.target.value.trim().toLowerCase();resetListPage('issues');renderIssues()});
   $$('.issue-close').forEach(b=>b.onclick=()=>$('#issueModal').classList.remove('open'));
   $('#issueForm').onsubmit=saveIssue;
   $('#dispatchIssue').onclick=dispatchIssue;

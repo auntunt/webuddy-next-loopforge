@@ -1,5 +1,8 @@
 import React, {
+  Suspense,
   createContext,
+  lazy,
+  memo,
   useContext,
   useEffect,
   useId,
@@ -32,7 +35,7 @@ import {
   presentationTitle,
   exportPresentation,
 } from "./presentation.js";
-import WebuddyActionCard from "./WebuddyActionCard";
+const WebuddyActionCard = lazy(() => import("./WebuddyActionCard"));
 import "./artifact-preview.css";
 
 const Check = (props) => <HarnessIcon name="check" {...props} />;
@@ -210,8 +213,16 @@ export function CodeBlock({ language, source }) {
     } catch {
       parsed = { title: "项目环境核验" };
     }
-    return <WebuddyActionCard spec={parsed} projectId={projectId} />;
+    return (
+      <Suspense fallback={null}>
+        <WebuddyActionCard spec={parsed} projectId={projectId} />
+      </Suspense>
+    );
   }
+  return <CodeBlockBody language={language} source={source} />;
+}
+
+function CodeBlockBody({ language, source }) {
   const [preview, setPreview] = useState(
     ["svg", "mermaid", "html", "slides", "ppt"].includes(language),
   );
@@ -370,7 +381,7 @@ const uploadArchiveHintRe =
 const livePreviewHintRe =
   /(端口\s*\d+\s*上没有正在监听|没有正在监听的开发服务器|无法启动这个服务|看不到本地后台|打开本地后台|localhost:\d+|\/admin\.html)/i;
 
-export function RichContent({ message, assets = emptyAssets, projectId = "" }) {
+export const RichContent = memo(function RichContent({ message, assets = emptyAssets, projectId = "" }) {
   const text = typeof message === "string" ? message : visibleText(message);
   const context = useMemo(() => ({ assets, projectId }), [assets, projectId]);
   const hasExplicitCard = Boolean(text) && text.includes("```webuddy-card");
@@ -407,6 +418,7 @@ export function RichContent({ message, assets = emptyAssets, projectId = "" }) {
     <MarkdownAssets.Provider value={context}>
       <div className="markdown">
         {markdown}
+        <Suspense fallback={null}>
         {showAutoPreviewCard ? (
           <WebuddyActionCard
             spec={{ type: "live_preview" }}
@@ -431,10 +443,11 @@ export function RichContent({ message, assets = emptyAssets, projectId = "" }) {
             autoDetected
           />
         ) : null}
+        </Suspense>
       </div>
     </MarkdownAssets.Provider>
   );
-}
+});
 
 // Full-window viewer shared by chat images, artifact previews and SOP node
 // files. Double-click an image to open; Esc closes.

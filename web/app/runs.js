@@ -243,7 +243,19 @@ function renderRuns(){
   $('#runListCount')&&($('#runListCount').textContent=`${runs.length} 条`);const list=$('#runList');
   const focusedRow=document.activeElement?.closest?.('#runList .run-card'),focusedPart=focusedRow&&['.run-view-btn','.run-del-btn'].find(s=>document.activeElement.matches(s));
   const pagedRuns=paginateList('runs', runs);
-  list.innerHTML=pagedRuns.items.map(r=>runRowHTML(r,workflows)).join('')||`<div class="run-list-empty">${runIconSlot('search',17,'run-glyph')}<b>没有匹配的运行</b><p>换个关键词，或到需求列表查看对应需求的执行结果。</p></div>`;
+  const hasRunFilter=!!(state.runQuery||state.runWorkflowFilter||(state.runFilter&&state.runFilter!=='all'));
+  const runEmptyCTA=hasRunFilter
+    ? `<button type="button" class="button ghost small" id="resetRunFiltersBtn" style="margin-top:8px">清空筛选</button>`
+    : `<button type="button" class="button primary small" id="emptyRunsGotoIssuesBtn" style="margin-top:8px">前往需求列表</button>`;
+  list.innerHTML=pagedRuns.items.map(r=>runRowHTML(r,workflows)).join('')||`<div class="run-list-empty">${runIconSlot('search',17,'run-glyph')}<b>没有匹配的运行</b><p>换个关键词，或到需求列表查看对应需求的执行结果。</p>${runEmptyCTA}</div>`;
+  list.querySelector('#resetRunFiltersBtn')?.addEventListener('click',()=>{
+    state.runQuery='';state.runWorkflowFilter='';state.runFilter='all';
+    if($('#runSearch'))$('#runSearch').value='';
+    if($('#runWorkflowFilter'))$('#runWorkflowFilter').value='';
+    $$('[data-run-filter]').forEach(x=>x.classList.toggle('active',x.dataset.runFilter==='all'));
+    resetListPage('runs');renderRuns();
+  });
+  list.querySelector('#emptyRunsGotoIssuesBtn')?.addEventListener('click',()=>{if(typeof switchView==='function')switchView('issues')});
   const pager=$('#runPager');
   pager.innerHTML=`<span class="run-total">共 ${runs.length} 条</span>${pagerHTML('runs', pagedRuns)}`;
   hydrateRunIcons($('#runsView'));

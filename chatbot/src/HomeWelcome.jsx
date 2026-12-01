@@ -161,7 +161,6 @@ export default function HomeWelcome({ onOpenView, hasProjects = true, onCreatePr
               }}
             >
               <div style={{ fontSize: 15, fontWeight: 600 }}>
-                <span style={{ marginRight: 6 }}>{item.icon}</span>
                 {item.title}
               </div>
               <div style={{ fontSize: 12.5, color: "var(--muted, #5f6368)", lineHeight: 1.5 }}>

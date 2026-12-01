@@ -3,7 +3,7 @@
   const kbState = {
     repos: [],
     repoPath: localStorage.getItem('webuddy.kb.repoPath') || '',
-    tab: 'blueprint', // blueprint | er | statecharts | docs | chain | impact | questions | flows | tables | evidence
+    tab: (function(){ try { return sessionStorage.getItem('webuddy.kb.tab') || 'blueprint'; } catch (_) { return 'blueprint'; } })(), // blueprint | er | statecharts | docs | chain | impact | questions | flows | tables | evidence
     overview: null,
     statecharts: null,
     searchQuery: '',
@@ -93,8 +93,8 @@
         kbState.repoPath = r.localPath;
         localStorage.setItem('webuddy.kb.repoPath', kbState.repoPath);
         notify((imported.reused ? '已切换到本地项目：' : '已导入本地项目：') + r.projectName);
-        if (typeof window.boot === 'function') {
-          try { await window.boot(); } catch (_) {}
+        if (typeof window.reloadShellProjects === 'function') {
+          try { await window.reloadShellProjects(); } catch (_) {}
         }
         await loadKnowledgeBaseView();
       }
@@ -1157,6 +1157,7 @@
     root.querySelector('#wbKbMoreTabSelect')?.addEventListener('change', e => {
       if (!e.target.value) return;
       kbState.tab = e.target.value;
+      try { sessionStorage.setItem('webuddy.kb.tab', kbState.tab); } catch (_) {}
       if (kbState.tab === 'questions' && kbState.questions === null) loadQuestions();
       else render();
     });
@@ -1166,13 +1167,24 @@
       if (typeof window.switchView === 'function') window.switchView('projects');
       setTimeout(() => { if (typeof window.openProjectWizard === 'function') window.openProjectWizard(); }, 80);
     });
-    root.querySelector('#wbDocQuickFilter')?.addEventListener('input', e => {
-      const pos = e.target.selectionStart;
-      kbState.docQuickFilter = e.target.value;
-      render();
-      const el = document.getElementById('wbDocQuickFilter');
-      if (el) { el.focus(); try { el.setSelectionRange(pos, pos); } catch (_) {} }
-    });
+    const docFilterInput = root.querySelector('#wbDocQuickFilter');
+    if (docFilterInput) {
+      let composing = false;
+      const applyDocQuickFilter = () => {
+        kbState.docQuickFilter = docFilterInput.value;
+        const q = (kbState.docQuickFilter || '').trim().toLowerCase();
+        root.querySelectorAll('[data-open-doc]').forEach(el => {
+          const text = ((el.textContent || '') + ' ' + (el.dataset.openDoc || '')).toLowerCase();
+          el.style.display = (!q || text.includes(q)) ? '' : 'none';
+        });
+      };
+      docFilterInput.addEventListener('compositionstart', () => { composing = true; });
+      docFilterInput.addEventListener('compositionend', () => { composing = false; applyDocQuickFilter(); });
+      docFilterInput.addEventListener('input', e => {
+        if (composing || e.isComposing) return;
+        applyDocQuickFilter();
+      });
+    }
     root.querySelector('#wbConfirmPageBtn')?.addEventListener('click', e => confirmCurrentPage(e.currentTarget.dataset.pageId));
 
     const chainInput = root.querySelector('#wbChainQueryInput');

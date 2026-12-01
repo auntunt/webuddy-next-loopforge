@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { memo, useEffect, useRef, useState } from "react";
 import HarnessIcon from "./HarnessIcon";
 import { api } from "./api";
 import { ArtifactPreview, RichContent } from "./RichContent";
@@ -224,7 +224,7 @@ export default function ArtifactPanel({
   // finished reply is still loading and the dispatch is briefly nowhere.
   const watched = useRef({ key: null, ids: [] });
   useEffect(() => {
-    if (!selectedAgent) return;
+    if (!open || !selectedAgent) return;
     const seen = watched.current;
     if (seen.key !== selectedAgent.key) {
       seen.key = selectedAgent.key;
@@ -245,7 +245,7 @@ export default function ArtifactPanel({
       });
       return;
     }
-  });
+  }, [open, selectedAgent, subagents]);
   // The browser shows a desktop-width page, so it widens the pane like an
   // opened SOP node and restores the width afterwards.
   const layout = useArtifactPanelLayout(

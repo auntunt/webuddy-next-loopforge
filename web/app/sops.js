@@ -870,7 +870,8 @@ function renderSOPCatalog(){
   bindSOPCatalogEvents(sopCatalog);
   const workflows=renderSkillPreviewPanel(unified);
   const before=sopCatalogMotion.snapshot(sopCatalog),focus=sopCatalogFocus(sopCatalog);
-  sopCatalog.innerHTML=workflows.map(w=>wbSkillCard(w,metrics)).join('')||`<div class="empty-properties sop-empty"><b>当前场景下暂无 Skill，可切换「全部场景」或点击下方展开更多扩展模板。</b></div>`;
+  sopCatalog.innerHTML=workflows.map(w=>wbSkillCard(w,metrics)).join('')||`<div class="empty-properties sop-empty"><b>当前场景下暂无 Skill，可切换「全部场景」或展开更多扩展模板。</b><div style="margin-top:10px"><button type="button" class="button ghost small" id="sopEmptyResetSceneBtn">查看全部场景</button></div></div>`;
+  sopCatalog.querySelector('#sopEmptyResetSceneBtn')?.addEventListener('click',()=>{wbSkillUI.scene='all';renderSOPCatalog()});
   let extraHost=$('#wbSkillExtraHost');
   if(!extraHost&&sopCatalog.parentElement){
     extraHost=document.createElement('div');

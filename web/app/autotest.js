@@ -263,7 +263,10 @@
   }
 
   async function deleteCase(caseId) {
-    if (!window.confirm('确认删除该固化回归用例吗？')) return;
+    const ok = typeof window.afConfirm === 'function'
+      ? await window.afConfirm({ title: '删除测试用例', message: '确认删除该固化回归用例吗？', danger: true, confirmText: '删除' })
+      : window.confirm('确认删除该固化回归用例吗？');
+    if (!ok) return;
     try {
       await reqJSON('/api/webuddy/autotest/cases/' + encodeURIComponent(caseId), { method: 'DELETE' });
       atState.toastMsg = '已删除测试用例。';

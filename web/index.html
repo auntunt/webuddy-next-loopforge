@@ -56,7 +56,6 @@
     @media (prefers-reduced-motion:reduce){.boot-loader-spin{animation:none}.boot-loader{transition:none}}
   </style>
   <script src="/boot.js"></script>
-  <script src="/i18n-en.js?v=20261127r46"></script>
   <script src="/i18n.js"></script>
 </head>
 <body class="booting">
@@ -196,13 +195,12 @@
       </div>
     </nav>
 
-    <div class="sidebar-bottom" style="display:none!important" hidden><button type="button" id="managementEntry" class="management-entry" data-jump="settings"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg><span>设置</span></button><details class="collab-settings"><summary aria-label="设置"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7"><path d="m9 3-1 3-3 1 1 3-2 2 2 2-1 3 3 1 1 3h6l1-3 3-1-1-3 2-2-2-2 1-3-3-1-1-3z"/><circle cx="12" cy="12" r="3"/></svg><span>设置</span></summary><div><button data-jump="settings">个人配置与模型</button><button data-jump="runners">执行机器</button></div></details></div>
   </aside>
 
   <div class="shell-main">
   <!-- 顶栏：页面上下文 + 全局项目切换 + 关键操作 -->
   <header class="topbar">
-    <div class="page-context"><b id="pageTitle">AI 工作台</b><span>／ Agent 原生研发协作平台</span></div>
+    <div class="page-context"><b id="pageTitle">AI 工作台</b></div>
     <button id="commandPaletteTrigger" class="command-trigger" type="button"><span><svg class="agent-icon harness-icon" data-icon="search" data-icon-motion="idle" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg></span><b>搜索需求、运行、SOP 或 Agent</b><kbd>⌘K</kbd></button>
     <div class="topbar-spacer"></div>
     <div class="topbar-project" id="topbarTenantWrap" style="margin-right:6px">

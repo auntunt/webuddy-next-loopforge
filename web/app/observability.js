@@ -343,37 +343,53 @@ function setObsScope(scope){
   resetListPages('obs-');
   applyObsFilter();
 }
+let obsReqSeq=0;
 async function switchObsTab(tab){
   tab=obsNormalizeTab(tab);
   state.obsTab=tab;
+  try{sessionStorage.setItem('webuddy.obs.tab',tab)}catch(_){}
   $$('#obsTabs .obs-tab').forEach(x=>x.classList.toggle('active',x.dataset.obsTab===tab));
-  if(tab==='delivery'&&!state.obsAnalyticsFull){
-    const host=$('#obsBody');
-    if(host)host.innerHTML=`<div class="obs-pane active"><div class="detail-empty">正在加载交付数据…</div></div>`;
-    try{
-      state.analytics=await api('/api/analytics'+analyticsQuery({overview:false}),{silent:true});
-      state.obsAnalyticsFull=true;
-    }catch(e){toast(e.message)}
-  }
   renderObservability();
+  if(tab==='delivery'&&!state.obsAnalyticsFull){
+    const seq=++obsReqSeq;
+    const host=$('#obsBody');
+    if(host&&!state.analytics)host.innerHTML=`<div class="obs-pane active"><div class="detail-empty">正在加载交付数据…</div></div>`;
+    else if(host)host.style.opacity='0.65';
+    try{
+      const next=await api('/api/analytics'+analyticsQuery({overview:false}),{silent:true});
+      if(seq!==obsReqSeq)return;
+      state.analytics=next;
+      state.obsAnalyticsFull=true;
+    }catch(e){if(seq===obsReqSeq)toast(e.message)}
+    finally{if(host)host.style.opacity='';}
+    if(seq===obsReqSeq)renderObservability();
+  }
 }
 async function refreshObs(){
   if(refreshObsPending)return refreshObsPending;
+  const seq=++obsReqSeq;
   refreshObsPending=(async()=>{
     ensureObsUserFilter();
     const host=$('#obsBody');
-    if(host)host.innerHTML=`<div class="obs-pane active"><div class="detail-empty">正在加载用量数据…</div></div>`;
+    if(host&&!state.analytics)host.innerHTML=`<div class="obs-pane active"><div class="detail-empty">正在加载用量数据…</div></div>`;
+    else if(host)host.style.opacity='0.65';
     state.obsAnalyticsFull=false;
     try{
       const opt={silent:true};
       const overview=state.obsTab!=='delivery';
       const analytics=await api('/api/analytics'+analyticsQuery({overview}),opt);
+      if(seq!==obsReqSeq)return;
       state.analytics=analytics;
       if(!overview)state.obsAnalyticsFull=true;
-    }catch(e){toast(e.message)}
-    finally{refreshObsPending=null}
-    renderObservability();
-    refreshObsCrossProject().then(()=>{if(activeViewName()==='observability')renderObservability()});
+    }catch(e){if(seq===obsReqSeq)toast(e.message)}
+    finally{
+      refreshObsPending=null;
+      if(host)host.style.opacity='';
+    }
+    if(seq===obsReqSeq){
+      renderObservability();
+      refreshObsCrossProject().then(()=>{if(seq===obsReqSeq&&activeViewName()==='observability')renderObservability()});
+    }
   })();
   return refreshObsPending;
 }
@@ -404,16 +420,23 @@ async function refreshObsCrossProject(){
   }catch(e){state.obsCrossProject=null}
 }
 async function applyObsFilter(){
+  const seq=++obsReqSeq;
+  const host=$('#obsBody');
+  if(host&&state.analytics)host.style.opacity='0.65';
   try{
     const overview=state.obsTab!=='delivery';
     const [analytics]=await Promise.all([
       api('/api/analytics'+analyticsQuery({overview}),{silent:true}),
     ]);
+    if(seq!==obsReqSeq)return;
     state.analytics=analytics;
     state.obsAnalyticsFull=!overview;
-  }catch(e){toast(e.message)}
-  renderObservability();
-  refreshObsCrossProject().then(()=>{if(activeViewName()==='observability')renderObservability()});
+  }catch(e){if(seq===obsReqSeq)toast(e.message)}
+  finally{if(host)host.style.opacity='';}
+  if(seq===obsReqSeq){
+    renderObservability();
+    refreshObsCrossProject().then(()=>{if(seq===obsReqSeq&&activeViewName()==='observability')renderObservability()});
+  }
 }
 function obsUserName(id){
   if(!id||id==='unassigned')return '未分配';
@@ -617,7 +640,9 @@ function renderSelfHealReviewPanel(panel){
   });
   panel.querySelectorAll('[data-sh-review]').forEach(btn=>btn.addEventListener('click',async()=>{
     const id=btn.dataset.shReview;
-    const note=window.prompt('记录本次复盘固化结论（可留空）：','已确认根因并固化到平台规则');
+    const note=typeof window.afPrompt==='function'
+      ? await window.afPrompt({title:'复盘固化结论',message:'记录本次复盘固化结论（可留空）：',defaultValue:'已确认根因并固化到平台规则'})
+      : window.prompt('记录本次复盘固化结论（可留空）：','已确认根因并固化到平台规则');
     if(note===null)return;
     try{
       await api(`/api/webuddy/selfheal/incidents/${encodeURIComponent(id)}/review`,{method:'POST',body:JSON.stringify({reviewNote:note})});

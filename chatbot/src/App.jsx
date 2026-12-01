@@ -1,4 +1,7 @@
 import React, {
+  Suspense,
+  lazy,
+  memo,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -42,7 +45,7 @@ import {
   ImageLightbox,
 } from "./RichContent";
 import { DraftCard } from "./SidePanel";
-import ArtifactPanel from "./ArtifactPanel";
+const ArtifactPanel = lazy(() => import("./ArtifactPanel"));
 import { useWorkspaceChanges } from "./useWorkspaceChanges";
 import { localId } from "./local-id.js";
 import RunAlerts from "./RunAlerts";
@@ -82,7 +85,7 @@ import PermissionPicker, { normalizeApprovalMode } from "./PermissionPicker";
 import { useComposerOptions } from "./composer-preferences.js";
 import { EXECUTORS, conversationEngine, engineBrand } from "./engines.js";
 import { effortOptions } from "./effort.js";
-import QuickAccessWizard from "./QuickAccessWizard";
+const QuickAccessWizard = lazy(() => import("./QuickAccessWizard"));
 import HarnessSelect from "./HarnessSelect";
 import SandboxPicker from "./SandboxPicker";
 import ExecutionMachinePicker from "./ExecutionMachinePicker";
@@ -227,7 +230,7 @@ function ReplyHeading({ message, steps }) {
     </div>
   );
 }
-function AssistantTurn({ message, steps, assets, projectId, sessionId, local, readOnly, onCLIInstall }) {
+const AssistantTurn = memo(function AssistantTurn({ message, steps, assets, projectId, sessionId, local, readOnly, onCLIInstall }) {
   const reply = parseReply(message);
   const answer = hasTextSegments(steps)
     ? finalReply(reply.message, steps)
@@ -255,7 +258,7 @@ function AssistantTurn({ message, steps, assets, projectId, sessionId, local, re
       ) : null}
     </>
   );
-}
+});
 function LiveMessage({ live, generation, finished = false, local = false, readOnly = false }) {
   const steps = live.activity || [];
   const textual = hasTextSegments(steps);
@@ -333,6 +336,7 @@ export default function App() {
     [dialog, setDialog] = useState(null),
     [issueContextOpen, setIssueContextOpen] = useState(false),
     [query, setQuery] = useState(""),
+    [searchIdx, setSearchIdx] = useState(0),
     [archived, setArchived] = useState(false),
     [mineOnly, setMineOnly] = useState(false),
     [collapsedProjects, setCollapsedProjects] = useState({}),
@@ -2662,6 +2666,7 @@ export default function App() {
         </div>
       </main>
       {artifactPresence.mounted ? (
+        <Suspense fallback={null}>
         <ArtifactPanel
           open={artifactPanelVisible}
           operationContext={operationContext}
@@ -2682,6 +2687,7 @@ export default function App() {
           onAddElement={chat.readOnly ? null : addElementReference}
           onClose={() => setPanel(false)}
         />
+        </Suspense>
       ) : null}
       <IssueContext
         chat={chat}
@@ -2758,16 +2764,35 @@ export default function App() {
             ) : null
           }
         >
-          {dialog.type === "search" ? (
+          {dialog.type === "search" ? (() => {
+            const flatResults = searchGroups.flatMap((g) => g.sessions);
+            const activeFlatIdx = flatResults.length ? Math.min(searchIdx, flatResults.length - 1) : -1;
+            const activeSessionId = activeFlatIdx >= 0 ? flatResults[activeFlatIdx]?.id : null;
+            return (
             <>
               <label className="dialog-search">
                 <HarnessIcon name="search" size={17} />
                 <input
                   autoFocus
                   aria-label="搜索会话名称"
-                  placeholder="搜索会话名称或项目"
+                  placeholder="搜索会话名称或项目（↑↓ 选择，Enter 打开）"
                   value={query}
-                  onChange={(e) => setQuery(e.target.value)}
+                  onChange={(e) => { setQuery(e.target.value); setSearchIdx(0); }}
+                  onKeyDown={(e) => {
+                    if (!flatResults.length) return;
+                    if (e.key === "ArrowDown") {
+                      e.preventDefault();
+                      setSearchIdx((i) => (i + 1) % flatResults.length);
+                    } else if (e.key === "ArrowUp") {
+                      e.preventDefault();
+                      setSearchIdx((i) => (i - 1 + flatResults.length) % flatResults.length);
+                    } else if (e.key === "Enter" && activeSessionId) {
+                      e.preventDefault();
+                      chat.open(activeSessionId);
+                      closeDialog();
+                      setQuery("");
+                    }
+                  }}
                 />
               </label>
               <div className="search-results">
@@ -2780,6 +2805,8 @@ export default function App() {
                     {group.sessions.map((s) => (
                       <button
                         key={s.id}
+                        className={s.id === activeSessionId ? "active" : undefined}
+                        style={s.id === activeSessionId ? { background: "var(--surface-hover, rgba(99,102,241,0.10))" } : undefined}
                         onClick={() => {
                           chat.open(s.id);
                           closeDialog();
@@ -2803,7 +2830,8 @@ export default function App() {
                 ) : null}
               </div>
             </>
-          ) : dialog.type === "rename" ? (
+            );
+          })() : dialog.type === "rename" ? (
             <label className="field">
               会话名称
               <input
@@ -2896,64 +2924,74 @@ export default function App() {
           onClose={() => setImagePreview(null)}
         />
       ) : null}
-      <QuickAccessWizard
-        open={quickAccessOpen}
-        initialProjectMode={quickAccessMode}
-        runners={chat.runners}
-        user={chat.user}
-        projects={chat.projects}
-        projectId={chat.projectId}
-        defaultModel={chat.model}
-        sponsoredModel={chat.sponsoredModel}
-        sponsoredModels={chat.sponsoredModels}
-        onClose={() => {
-          setQuickAccessMode("auto");
-          closeQuickAccess();
-        }}
-        onOpenView={(view) => navigate(view)}
-        onCredentialsSaved={chat.refreshCredentials}
-        onCompleted={async (nextProjectId) => {
-          await chat.refresh();
-          if (nextProjectId) await chat.selectProject(nextProjectId);
-        }}
-      />
-      <CreateGroupModal
-        open={createGroupOpen}
-        projects={chat.projects}
-        defaultProjectId={chat.projectId}
-        users={chat.users}
-        onClose={() => setCreateGroupOpen(false)}
-        onCreated={(created) => {
-          if (created?.id) {
+      {quickAccessOpen ? (
+        <Suspense fallback={null}>
+          <QuickAccessWizard
+            open={quickAccessOpen}
+            initialProjectMode={quickAccessMode}
+            runners={chat.runners}
+            user={chat.user}
+            projects={chat.projects}
+            projectId={chat.projectId}
+            defaultModel={chat.model}
+            sponsoredModel={chat.sponsoredModel}
+            sponsoredModels={chat.sponsoredModels}
+            onClose={() => {
+              setQuickAccessMode("auto");
+              closeQuickAccess();
+            }}
+            onOpenView={(view) => navigate(view)}
+            onCredentialsSaved={chat.refreshCredentials}
+            onCompleted={async (nextProjectId) => {
+              await chat.refresh();
+              if (nextProjectId) await chat.selectProject(nextProjectId);
+            }}
+          />
+        </Suspense>
+      ) : null}
+      {createGroupOpen ? (
+        <CreateGroupModal
+          open={createGroupOpen}
+          projects={chat.projects}
+          defaultProjectId={chat.projectId}
+          users={chat.users}
+          onClose={() => setCreateGroupOpen(false)}
+          onCreated={(created) => {
+            if (created?.id) {
+              chat.refreshSessions?.();
+              chat.open(created.id);
+            }
+          }}
+        />
+      ) : null}
+      {groupModalOpen ? (
+        <GroupCollabModal
+          open={groupModalOpen}
+          session={chat.session}
+          projectId={chat.projectId}
+          users={chat.users}
+          onClose={() => setGroupModalOpen(false)}
+          onUpdated={(next) => {
+            chat.setSession(next);
             chat.refreshSessions?.();
-            chat.open(created.id);
-          }
-        }}
-      />
-      <GroupCollabModal
-        open={groupModalOpen}
-        session={chat.session}
-        projectId={chat.projectId}
-        users={chat.users}
-        onClose={() => setGroupModalOpen(false)}
-        onUpdated={(next) => {
-          chat.setSession(next);
-          chat.refreshSessions?.();
-        }}
-      />
-      <SplitTopicModal
-        open={!!splitTarget}
-        session={chat.session}
-        messageIndex={splitTarget?.index ?? 0}
-        snippet={splitTarget?.snippet || ""}
-        onClose={() => setSplitTarget(null)}
-        onCreated={(res) => {
-          if (res?.branch?.id) {
-            chat.refreshSessions?.();
-            chat.open(res.branch.id);
-          }
-        }}
-      />
+          }}
+        />
+      ) : null}
+      {splitTarget ? (
+        <SplitTopicModal
+          open={!!splitTarget}
+          session={chat.session}
+          messageIndex={splitTarget?.index ?? 0}
+          snippet={splitTarget?.snippet || ""}
+          onClose={() => setSplitTarget(null)}
+          onCreated={(res) => {
+            if (res?.branch?.id) {
+              chat.refreshSessions?.();
+              chat.open(res.branch.id);
+            }
+          }}
+        />
+      ) : null}
     </div>
     </AgentBrowserLinks.Provider>
   );

@@ -85,6 +85,7 @@
 
   if (lang !== 'en') return;
 
+  function initEnglishRuntime() {
   const dict = window.LF_I18N_EN || {};
   const HAN = /[\u3400-\u9fff\u300c\u300d\uff0c\u3002\uff1a\uff08\uff09\u3001\uff1b\uff01\uff1f]/;
   const SKIP = new Set(['SCRIPT', 'STYLE', 'TEXTAREA', 'CODE', 'PRE', 'NOSCRIPT']);
@@ -213,4 +214,15 @@
   window.confirm = message => nativeConfirm(translate(String(message ?? '')));
   window.alert = message => nativeAlert(translate(String(message ?? '')));
   window.prompt = (message, value) => nativePrompt(translate(String(message ?? '')), value);
+  }
+
+  if (window.LF_I18N_EN) {
+    initEnglishRuntime();
+  } else {
+    const s = document.createElement('script');
+    s.src = '/i18n-en.js?v=20261127r46';
+    s.onload = () => initEnglishRuntime();
+    s.onerror = () => initEnglishRuntime();
+    (document.head || document.documentElement).appendChild(s);
+  }
 })();
