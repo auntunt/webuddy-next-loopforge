@@ -435,18 +435,18 @@
     <section id="sopsView" class="view page-view">
       <div class="page-heading">
         <div>
-          <div class="scope-switch" data-scope-for="sop" role="tablist" aria-label="SOP 范围">
+          <div class="scope-switch" data-scope-for="sop" role="tablist" aria-label="SOP 范围" hidden>
             <button type="button" data-scope="project" class="on">本项目<span data-scope-count="sop-project">0</span></button>
             <button type="button" data-scope="shared">团队共享<span data-scope-count="sop-shared">0</span></button>
             <button type="button" data-scope="generic">内置<span data-scope-count="sop-generic">0</span></button>
           </div>
-          <h1>SOP 流程</h1><p class="sop-explainer">选一条现成流程，点一下就能自动跑完。</p>
+          <h1>场景 Skill（SOP）</h1><p class="sop-explainer">内化 Pstack 研发规范：按场景预览阶段与门禁，需要改动时直接在工作台口头调整。</p>
         </div>
-        <div class="heading-actions"><button id="refreshSOPs" class="button ghost" type="button">↻ 刷新</button><button id="newSOP" class="button primary" type="button">＋ 新建 SOP</button></div>
+        <div class="heading-actions"><button id="refreshSOPs" class="button ghost" type="button">刷新</button><button id="newSOP" class="button primary" type="button" hidden>新建 SOP</button></div>
       </div>
       <div class="sop-page">
-        <div id="sopOverview" class="sop-overview"></div>
-        <div class="sop-toolbar">
+        <div id="sopOverview" class="sop-overview" hidden></div>
+        <div class="sop-toolbar" hidden>
           <div id="sopStats" class="issue-stats sop-stats"></div>
           <div class="sop-toolbar-filters"><select id="sopHealthFilter" class="select"><option value="all">全部健康状态</option><option value="active">正在运行</option><option value="closed">成功完成</option><option value="blocked">存在失败</option><option value="never">从未运行</option></select><select id="sopSort" class="select"><option value="recent">最近运行</option><option value="runs">运行次数</option><option value="closure">成功率</option><option value="failures">失败数</option></select></div>
         </div>
