@@ -970,36 +970,101 @@
                     ? '还差 1 步：点「🚀 提交合并申请」'
                     : '还差 2 步：核对改动后点「✅ 通过并签收」→ 提交合并申请';
 
+    const s1Status = isStale
+      ? { cls: 'fail', icon: '↻', label: '代码已变更' }
+      : hasUncovered
+        ? { cls: 'unknown', icon: '!', label: '未完整覆盖' }
+        : (r.verdict === 'fail' || blockingList.length > 0)
+          ? { cls: 'fail', icon: '✕', label: '阻断 ' + blockingList.length }
+          : r.verdict === 'pass'
+            ? { cls: 'pass', icon: '✓', label: 'AI 通过' }
+            : { cls: 'unknown', icon: '?', label: '待核实' };
+    const s2Status = isRejected
+      ? { cls: 'fail', icon: '↩', label: '已打回返工' }
+      : hasCurrentFb
+        ? { cls: 'pass', icon: '✓', label: '同伴已签收' }
+        : isAuthorSelfBlocked
+          ? { cls: 'unknown', icon: '⏳', label: '待同伴复核' }
+          : { cls: 'unknown', icon: '○', label: '待签收' };
+    const s3Status = isMerged
+      ? { cls: 'pass', icon: '✓', label: '已合入' }
+      : canDeliverPR
+        ? { cls: 'pass', icon: '🚀', label: r.deliveredPr ? '待合并 PR' : '可提交 PR' }
+        : { cls: 'unknown', icon: '🔒', label: '门禁锁定' };
+
+    const stepPill = (num, title, st) => {
+      const tone = st.cls === 'pass'
+        ? 'border-color:rgba(16,185,129,0.4);background:rgba(16,185,129,0.08);color:#047857'
+        : st.cls === 'fail'
+          ? 'border-color:rgba(239,68,68,0.4);background:rgba(239,68,68,0.08);color:#b91c1c'
+          : 'border-color:rgba(245,158,11,0.38);background:rgba(245,158,11,0.08);color:#b45309';
+      return (
+        '<div style="display:inline-flex;align-items:center;gap:7px;padding:6px 11px;border-radius:10px;border:1px solid;' + tone + ';font-size:12px;font-weight:600">' +
+          '<span style="display:inline-flex;align-items:center;justify-content:center;width:18px;height:18px;border-radius:999px;background:currentColor;color:#fff;font-size:10.5px;font-weight:700">' + st.icon + '</span>' +
+          '<span style="opacity:0.75">' + num + ' ' + title + '</span>' +
+          '<span>' + esc(st.label) + '</span>' +
+        '</div>'
+      );
+    };
+
+    const compactDetailChips = [];
+    if (hasUncovered) {
+      compactDetailChips.push(
+        '<details style="display:inline-block">' +
+          '<summary class="wb-badge unknown" style="cursor:pointer;list-style:none">⚠️ 未覆盖说明 ▾</summary>' +
+          '<div style="margin-top:6px">' + uncoveredWarnHTML + '</div>' +
+        '</details>'
+      );
+    }
+    if (r.round > 1 && r.delta) {
+      compactDetailChips.push(
+        '<span class="wb-badge pass" title="第 ' + r.round + ' 轮复审差量">🔄 第' + r.round + '轮 · 已修 ' + (r.delta.fixedItems || []).length + ' · 仍存 ' + (r.delta.persistedItems || []).length + ' · 新增 ' + (r.delta.newItems || []).length + '</span>'
+      );
+    }
+    if (r.carry && r.carry.length) {
+      compactDetailChips.push(
+        '<details style="display:inline-block">' +
+          '<summary class="wb-badge fail" style="cursor:pointer;list-style:none">📌 上轮待验证 (' + r.carry.length + ') ▾</summary>' +
+          '<div style="margin-top:6px">' + carryHTML + '</div>' +
+        '</details>'
+      );
+    }
+    if (receiptHTML) {
+      compactDetailChips.push(
+        '<details style="display:inline-block">' +
+          '<summary class="wb-badge info" style="cursor:pointer;list-style:none">🪪 ' + (hasCurrentFb ? '签收凭证' : '自查记录') + ' ▾</summary>' +
+          '<div style="margin-top:6px">' + receiptHTML + '</div>' +
+        '</details>'
+      );
+    }
+
     const focusedReviewWorkbenchHTML =
       activeJobBannerHTML +
-      '<div class="wb-panel" style="border-color:rgba(37,99,235,0.28);padding:14px">' +
-        '<div style="margin-bottom:8px;padding:6px 10px;border-radius:8px;background:rgba(37,99,235,0.06);border:1px solid rgba(37,99,235,0.18);font-size:12.5px;color:#1e40af;font-weight:600">👉 ' + esc(plainProgressLine) + '</div>' +
-        '<div class="wb-item-top" style="margin-bottom:10px;flex-wrap:wrap;gap:8px">' +
-          '<div>' +
+      '<div class="wb-panel" style="border-color:rgba(37,99,235,0.24);padding:14px">' +
+        '<div class="wb-item-top" style="margin-bottom:10px;flex-wrap:wrap;gap:8px;align-items:center">' +
+          '<div style="min-width:0;flex:1">' +
             '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">' +
-              '<h3 style="margin:0;font-size:15.5px">🧠 ' + esc(r.title) + '</h3>' +
-              verdictBadge(r.verdict) +
-              (isStale && !isMerged ? '<span class="wb-badge fail">代码已改动，需重查</span>' : '') +
-              (!r.complete ? '<span class="wb-badge unknown">未完整覆盖</span>' : '') +
+              '<h3 style="margin:0;font-size:15.5px">' + esc(r.title) + '</h3>' +
+              '<span class="wb-meta" style="font-size:12px">' + orderedFiles.length + ' 文件 · +' + totalAddLines + ' / -' + totalDelLines + '</span>' +
             '</div>' +
-            '<div style="font-size:12.5px;color:var(--muted,#475569);margin-top:4px;line-height:1.5">' + esc(summaryTakeaway) + '</div>' +
-            uncoveredWarnHTML +
           '</div>' +
-          '<div class="wb-actions" style="flex-wrap:wrap">' +
-            '<button type="button" class="button ghost small" id="wbCrJumpKB" title="在当前页右侧浮动展开业务说明，不离开代码审查">🗺️ 业务说明</button>' +
-            '<button type="button" class="button ghost small" id="wbCrJumpAutoTest" title="在当前页右侧浮动自动点一遍页面，结果自动关联本审查">🧪 自动点一遍页面</button>' +
-            (r.projectId ? '<button type="button" class="button ghost small" id="wbCrJumpPreview" title="在当前页右侧浮动预览运行中的应用，不跳离代码审查">🌐 实时预览</button>' : '') +
+          '<div class="wb-actions" style="flex-wrap:wrap;gap:6px">' +
+            '<button type="button" class="button ghost small" id="wbCrJumpKB" title="右侧浮动展开业务说明">🗺️ 业务说明</button>' +
+            '<button type="button" class="button ghost small" id="wbCrJumpAutoTest" title="右侧浮动运行自动化验证">🧪 自动验证</button>' +
+            (r.projectId ? '<button type="button" class="button ghost small" id="wbCrJumpPreview" title="右侧浮动实时预览">🌐 实时预览</button>' : '') +
           '</div>' +
         '</div>' +
-        (r.round > 1 && r.delta
-          ? '<div style="margin-bottom:10px;padding:7px 10px;border-radius:8px;background:rgba(16,185,129,0.08);border:1px solid rgba(16,185,129,0.3);font-size:12px;display:flex;gap:10px;flex-wrap:wrap;align-items:center">' +
-              '<strong>🔄 第 ' + r.round + ' 轮复审差量</strong>' +
-              '<span class="wb-badge pass">疑似已修 ' + (r.delta.fixedItems || []).length + '</span>' +
-              '<span class="wb-badge fail">仍存在 ' + (r.delta.persistedItems || []).length + '</span>' +
-              '<span class="wb-badge unknown">新增 ' + (r.delta.newItems || []).length + '</span>' +
-            '</div>'
+        '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:8px 10px;border-radius:10px;background:var(--bg-subtle,rgba(148,163,184,0.07));border:1px solid var(--line,#e2e8f0);margin-bottom:10px">' +
+          stepPill('①', 'AI 审查', s1Status) +
+          '<span style="color:var(--muted,#94a3b8);font-weight:700">→</span>' +
+          stepPill('②', '同伴签收', s2Status) +
+          '<span style="color:var(--muted,#94a3b8);font-weight:700">→</span>' +
+          stepPill('③', '合并交付', s3Status) +
+          '<span style="margin-left:auto;font-size:12px;color:var(--muted,#475569)" title="' + esc(plainProgressLine) + '">' + esc(plainProgressLine) + '</span>' +
+        '</div>' +
+        (compactDetailChips.length
+          ? '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-start;margin-bottom:10px">' + compactDetailChips.join('') + '</div>'
           : '') +
-        carryHTML +
         '<div style="display:grid;grid-template-columns:minmax(220px,260px) minmax(0,1fr);gap:12px;align-items:start">' +
           '<div style="max-height:520px;overflow:auto;padding-right:4px">' +
             leftFindingsHTML +
@@ -1013,7 +1078,6 @@
       '<div style="display:flex;flex-direction:column;gap:12px">' +
         supersededBannerHTML +
         staleBannerHTML +
-        receiptHTML +
         focusedReviewWorkbenchHTML +
         '<div class="wb-panel" style="padding:14px">' +
           '<div class="wb-item-top" style="margin-bottom:8px;flex-wrap:wrap;gap:8px">' +
