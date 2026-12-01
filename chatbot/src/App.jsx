@@ -351,6 +351,15 @@ export default function App() {
     [quickAccessOpen, setQuickAccessOpen] = useState(
       () => new URLSearchParams(location.search).get("quickAccess") === "1",
     ),
+    [pendingSkillPrompt, setPendingSkillPrompt] = useState(() => {
+      try {
+        const raw = sessionStorage.getItem("webuddy.pendingSkillPrompt") || "";
+        if (raw) sessionStorage.removeItem("webuddy.pendingSkillPrompt");
+        return raw;
+      } catch {
+        return "";
+      }
+    }),
     [theme, setTheme] = useState(() => readThemePreference(localStorage)),
     [environmentVisibility, setEnvironmentVisibility] = useState(() => readJSON(environmentVisibilityKey, {}));
   const environmentPreferenceOwner = String(chat.user?.id || "guest");
@@ -657,8 +666,9 @@ export default function App() {
         const promptText = String(event.data.prompt || "");
         if (pid) chat.startProjectDraft(pid);
         if (promptText) {
+          setPendingSkillPrompt(promptText);
           setText(promptText);
-          setTimeout(() => input.current?.focus?.(), 80);
+          setTimeout(() => input.current?.focus?.(), 100);
         }
         return;
       }
@@ -673,6 +683,13 @@ export default function App() {
     window.addEventListener("message", listener);
     return () => window.removeEventListener("message", listener);
   }, [chat.startProjectDraft]);
+  useEffect(() => {
+    if (!pendingSkillPrompt || !chat.user || draftReady.current !== draftKey) return;
+    setText(pendingSkillPrompt);
+    setPendingSkillPrompt("");
+    setTimeout(() => input.current?.focus?.(), 60);
+  }, [pendingSkillPrompt, chat.user, draftKey]);
+
   useEffect(() => {
     if (
       !issueMention ||

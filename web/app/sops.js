@@ -387,7 +387,8 @@ function classifySOPScene(w){
   const hay=`${w?.id||''} ${w?.name||''} ${w?.description||''}`.toLowerCase();
   if(/debug|排障|缺陷|bug/.test(hay))return '线上缺陷定位与速修';
   if(/subtract|refactor|减法|重构/.test(hay))return '架构减法与安全重构';
-  if(/prove|audit|review|审查|体检/.test(hay))return '发版前独立体检';
+  if(/prove|audit|dual.*review|独立评审|体检/.test(hay))return '发版前独立体检';
+  if(/delivery|tdd|交付|开发/.test(hay))return '存量功能开发交付';
   if(/intake|recall|grill|澄清|需求/.test(hay))return '需求澄清定型';
   return '存量功能开发交付';
 }
@@ -400,6 +401,7 @@ function openSkillInWorkbench(w,mode='edit'){
   const prompt=mode==='run'
     ? `请按「${w.name}」（Skill ID: ${w.id}）的标准阶段执行以下任务：\n流程阶段：${stageList}\n\n任务目标：`
     : `我想口头调整项目 Skill「${w.name}」（ID: ${w.id}）。\n当前阶段：${stageList}\n\n请先帮我保留原有底线门禁，再按我的以下要求修改它的步骤或规则：\n- `;
+  try{sessionStorage.setItem('webuddy.pendingSkillPrompt',prompt);}catch(_){}
   if(typeof switchView==='function')switchView('collaboration');
   const send=()=>{
     const frame=document.getElementById('chatNextFrame')||document.getElementById('collaborationFrame')||document.querySelector('iframe[src*="native-chat"]');
@@ -407,8 +409,8 @@ function openSkillInWorkbench(w,mode='edit'){
       frame?.contentWindow?.postMessage({type:'agentflow-chat-skill-prompt',projectId:pid,workflowId:w.id,workflowName:w.name,mode,prompt},location.origin);
     }catch(_){}
   };
-  setTimeout(send,120);
-  setTimeout(send,650);
+  setTimeout(send,150);
+  setTimeout(send,700);
   toast(mode==='run'?`已在工作台载入「${w.name}」，输入任务目标即可开始`:`已在工作台载入「${w.name}」，直接口头说明修改要求即可`,'ok');
 }
 window.openSkillInWorkbench=openSkillInWorkbench;
