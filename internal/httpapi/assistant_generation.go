@@ -635,6 +635,12 @@ func (h *assistantHandlers) steerGeneration(c *gin.Context) {
 		return
 	}
 	message := probe.Messages[0]
+	approvalMode := normalizeAssistantApprovalMode(body.ApprovalMode)
+	if pid := strings.TrimSpace(session.ProjectID); pid != "" {
+		if proj, ok := h.repo.Project(pid); ok && proj.FullAutonomy {
+			approvalMode = AssistantApprovalAuto
+		}
+	}
 	steer := domain.AssistantSteer{
 		Content:           message.Content,
 		Attachments:       message.Attachments,
@@ -642,7 +648,7 @@ func (h *assistantHandlers) steerGeneration(c *gin.Context) {
 		Model:             model,
 		RequireExactModel: body.RequireExactModel,
 		Effort:            body.Effort,
-		ApprovalMode:      normalizeAssistantApprovalMode(body.ApprovalMode),
+		ApprovalMode:      approvalMode,
 		ActorID:           user.ID,
 		ActorName:         user.LoginName,
 		TriggerID:         rand.Text(),

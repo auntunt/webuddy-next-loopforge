@@ -359,6 +359,11 @@ func (h *assistantHandlers) buildWorkbenchContext(c *gin.Context, req *assistant
 			break
 		}
 	}
+	if pid := strings.TrimSpace(req.ProjectID); pid != "" {
+		if proj, ok := h.repo.Project(pid); ok && proj.FullAutonomy {
+			req.ApprovalMode = AssistantApprovalAuto
+		}
+	}
 	context.WriteString(delegationContext(req, prefs, normalizeAssistantApprovalMode(req.ApprovalMode), hasSOP))
 	context.WriteString(assistantInstructionsContext(prefs))
 	if len(req.roles) > 0 {

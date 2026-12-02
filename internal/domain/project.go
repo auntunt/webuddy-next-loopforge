@@ -26,6 +26,11 @@ type Project struct {
 	OwnerID             int64             `json:"ownerId,omitempty"`
 	Members             []ProjectMember   `json:"members,omitempty"`
 	RunEval             RunEvalPolicy     `json:"runEval,omitempty"`
+	// FullAutonomy enables full-hosted autonomous mode for this project:
+	// SOP agents are pre-authorized to install project dependencies, start local
+	// test servers, run end-to-end verification, and push feature branches / PRs
+	// without pausing for routine confirmation; AI chats default to auto approval.
+	FullAutonomy bool `json:"fullAutonomy,omitempty"`
 	// Deprecated project-level credential fields are kept only so old payloads
 	// can be decoded and scrubbed by the schema migration.
 	GitToken                     string    `json:"-"`

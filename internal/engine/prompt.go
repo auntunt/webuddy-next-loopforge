@@ -75,6 +75,16 @@ func applyPromptPlaceholders(st *repo.Store, wf domain.WorkflowDefinition, node 
 				}
 			}
 		}
+		if pid := strings.TrimSpace(run.ExecutionContext.ProjectID); pid != "" {
+			if proj, ok := st.Project(pid); ok && proj.FullAutonomy {
+				prompt += "\n\n## 项目全托管自主执行授权（Full Autonomy）\n\n" +
+					"本项目已开启「全托管自主研发模式」，你已获得以下完整权限，请直接自主完成闭环，**不要**因常规工程步骤提交 `decision=\"human\"` 暂停等待人工确认：\n" +
+					"1. **依赖与构建**：若工作区缺少 `node_modules`、Python/Go 依赖，直接执行 `npm ci` / `npm install`、`pip install` 或 `go mod download` 安装，无需请示。\n" +
+					"2. **本地服务与真实验证**：可直接启动项目本地开发/测试服务（如 `npm start` / 临时端口）执行单测、接口 curl、或无头浏览器点击流与控制台检查，验证完成后清理临时进程。\n" +
+					"3. **独立分支与交付**：可在本次新建的独立功能分支上自由提交、推送并按基线分支发起 PR，严禁直接推送 `main`/`master`。\n" +
+					"4. **唯一允许暂停的情形**：仅当仓库与需求业务完全不匹配，或遇到不可逆的生产数据破坏/真实密钥缺失时，才允许提交 `decision=\"human\"`。\n"
+			}
+		}
 	}
 	upstream := upstreamNodeOutputs(wf, node, run)
 	if len(upstream) > 0 && !strings.Contains(prompt, "{{upstream}}") {
