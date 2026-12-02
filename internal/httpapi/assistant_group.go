@@ -223,6 +223,10 @@ func (h *assistantHandlers) splitSessionTopic(c *gin.Context) {
 	if rootID == "" {
 		rootID = source.ID
 	}
+	branchExec := source.ExecutionTarget
+	if branchExec == nil {
+		branchExec = h.defaultGroupExecutionTarget(current.ID)
+	}
 	branch := domain.AssistantSession{
 		ID:               branchID,
 		UserID:           current.ID,
@@ -233,6 +237,7 @@ func (h *assistantHandlers) splitSessionTopic(c *gin.Context) {
 		Model:            source.Model,
 		Effort:           source.Effort,
 		Executor:         h.forkExecutor(c, source, current.ID),
+		ExecutionTarget:  branchExec,
 		Messages:         prefix,
 		GroupMode:        body.AsGroup && projectID != "",
 		MentionOnly:      body.AsGroup && body.MentionOnly,
@@ -348,15 +353,16 @@ func (h *assistantHandlers) createGroupSession(c *gin.Context) {
 	now := time.Now().UTC()
 	intro := "已创建项目协作群「" + title + "」。\n\n团队成员可直接在本群讨论；需要 AI 查代码、改代码或跑验证时，在消息中写 `@Webuddy` 或点击「@AI 执行」。"
 	sess := domain.AssistantSession{
-		ID:             newAssistantSessionID(),
-		UserID:         current.ID,
-		ProjectID:      projectID,
-		Title:          title,
-		TitleEdited:    true,
-		GroupMode:      true,
-		MentionOnly:    mentionOnly,
-		InvitedUserIDs: invited,
-		Participants:   participants,
+		ID:              newAssistantSessionID(),
+		UserID:          current.ID,
+		ProjectID:       projectID,
+		Title:           title,
+		TitleEdited:     true,
+		GroupMode:       true,
+		MentionOnly:     mentionOnly,
+		InvitedUserIDs:  invited,
+		Participants:    participants,
+		ExecutionTarget: h.defaultGroupExecutionTarget(current.ID),
 		Messages: []domain.AssistantMessage{
 			{
 				Role:        "assistant",
@@ -418,14 +424,15 @@ func (h *assistantHandlers) ensureIssueGroupSession(c *gin.Context) {
 	}
 	intro += "\n\n协作提示：团队成员可直接在群内讨论；需要 AI 查代码、改代码或跑验证时，在消息中写 `@Webuddy` 或点击「@AI 执行」。"
 	sess := domain.AssistantSession{
-		ID:          newAssistantSessionID(),
-		UserID:      current.ID,
-		ProjectID:   issue.ProjectID,
-		IssueID:     issue.ID,
-		Title:       title,
-		TitleEdited: true,
-		GroupMode:   true,
-		MentionOnly: true,
+		ID:              newAssistantSessionID(),
+		UserID:          current.ID,
+		ProjectID:       issue.ProjectID,
+		IssueID:         issue.ID,
+		Title:           title,
+		TitleEdited:     true,
+		GroupMode:       true,
+		MentionOnly:     true,
+		ExecutionTarget: h.defaultGroupExecutionTarget(current.ID),
 		Participants: []domain.AssistantParticipant{
 			{ID: current.ID, Name: current.LoginName},
 		},

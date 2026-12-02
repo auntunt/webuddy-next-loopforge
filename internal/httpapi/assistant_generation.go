@@ -77,7 +77,7 @@ func (h *assistantHandlers) startGeneration(c *gin.Context) {
 		return
 	}
 	old, _ := h.repo.AssistantSession(ownerID, req.SessionID)
-	if old.ID != "" && old.ExecutionLocked() {
+	if old.ID != "" && old.ExecutionLocked() && !canUpgradeLegacyGroupExecution(old) {
 		if req.ExecutionTarget != nil && *req.ExecutionTarget != old.Execution() {
 			c.JSON(409, gin.H{"error": "会话执行机器已固定，不能更换"})
 			return
@@ -85,11 +85,21 @@ func (h *assistantHandlers) startGeneration(c *gin.Context) {
 		target := old.Execution()
 		req.ExecutionTarget = &target
 	} else {
+		requestedTarget := draftExecutionTarget(old, req.ExecutionTarget)
+		if canUpgradeLegacyGroupExecution(old) && (requestedTarget == nil || requestedTarget.Pool != domain.ExecutionModeRunner) {
+			if auto := h.defaultGroupExecutionTarget(stored.ID); auto != nil {
+				requestedTarget = auto
+			}
+		}
 		var targetErr error
-		req.ExecutionTarget, targetErr = h.newExecutionTarget(stored.ID, req.ProjectID, draftExecutionTarget(old, req.ExecutionTarget))
+		req.ExecutionTarget, targetErr = h.newExecutionTarget(stored.ID, req.ProjectID, requestedTarget)
 		if targetErr != nil {
 			c.JSON(400, gin.H{"error": targetErr.Error()})
 			return
+		}
+		if canUpgradeLegacyGroupExecution(old) && req.ExecutionTarget != nil {
+			old.ExecutionTarget = req.ExecutionTarget
+			_ = saveAssistantConversation(h.repo, ownerID, old)
 		}
 	}
 	slashCmd := isWorkbenchSlashCommand(lastAssistantUserContent(req.Messages))

@@ -51,6 +51,62 @@ func (h *assistantHandlers) newExecutionTarget(userID int64, projectID string, r
 	return &target, nil
 }
 
+// defaultGroupExecutionTarget selects an online conversation-capable runner
+// accessible to userID (preferring the user's own runner, then a shared online
+// runner) so newly created or unexecuted group sessions bind to a real executor
+// instead of falling back to "服务端本机（需配 API Key）".
+func (h *assistantHandlers) defaultGroupExecutionTarget(userID int64) *domain.AssistantExecutionTarget {
+	if h == nil || h.repo == nil {
+		return nil
+	}
+	runners := h.repo.Runners()
+	var bestShared, bestOwn *domain.Runner
+	for i := range runners {
+		r := runners[i]
+		if !domain.CanUserUseRunner(r, userID) || !r.SupportsConversationCLI() {
+			continue
+		}
+		if r.Status != "online" {
+			continue
+		}
+		if r.OwnerUserID == userID && userID > 0 {
+			if bestOwn == nil {
+				cp := r
+				bestOwn = &cp
+			}
+		} else if domain.IsSharedHostRunner(r) {
+			if bestShared == nil {
+				cp := r
+				bestShared = &cp
+			}
+		}
+	}
+	chosen := bestOwn
+	if chosen == nil {
+		chosen = bestShared
+	}
+	if chosen == nil {
+		return nil
+	}
+	return &domain.AssistantExecutionTarget{
+		Pool:     domain.ExecutionModeRunner,
+		RunnerID: chosen.ID,
+	}
+}
+
+// canUpgradeLegacyGroupExecution reports whether an existing group session was
+// created before groups auto-bound an executor (ExecutionTarget == nil) and has
+// never run a real CLI turn or workspace yet.
+func canUpgradeLegacyGroupExecution(old domain.AssistantSession) bool {
+	return old.ID != "" &&
+		old.GroupMode &&
+		old.ExecutionTarget == nil &&
+		old.RunID == "" &&
+		old.WorkspaceRunID == "" &&
+		len(old.OwnWorkspaceRunIDs) == 0 &&
+		old.Executor == ""
+}
+
 // Use a machine's login only for its owner or the shared host runner.
 func (h *assistantHandlers) assistantUsesRunnerLogin(userID int64, target *domain.AssistantExecutionTarget, engine string) bool {
 	return h.assistantLoginRunner(userID, target, engine).ID != ""
