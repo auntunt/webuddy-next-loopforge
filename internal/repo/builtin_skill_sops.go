@@ -125,7 +125,12 @@ func skillBuiltinTemplates() []GenericTemplate {
 			Nodes: []domain.WorkflowNode{
 				makeNode("red", "1. Red：编写失败单测契约", "skill-tdd-red", 100, "tdd-red.md"),
 				makeNode("green", "2. Green：最小实现跑绿", "skill-tdd-green", 340, "tdd-green.md"),
-				makeNode("refactor", "3. Refactor：清理与回归验收", "skill-tdd-refactor", 580, "tdd-refactor.md"),
+				func() domain.WorkflowNode {
+					n := makeNode("refactor", "3. Refactor：清理与回归验收", "skill-tdd-refactor", 580, "tdd-refactor.md")
+					n.RejectTo = "green"
+					n.MaxReworks = 2
+					return n
+				}(),
 			},
 			Edges: []domain.WorkflowEdge{
 				{ID: "e1", Source: "red", Target: "green", When: "success"},
@@ -190,7 +195,12 @@ func skillBuiltinTemplates() []GenericTemplate {
 			UpdatedAt:   now,
 			Nodes: []domain.WorkflowNode{
 				makeNode("grill", "1. 图谱摸底与决策树拷问", "skill-grill-interviewer", 100, "grill-spec-draft.md"),
-				makeGate("freeze", "2. 人工关口：规格冻结确认", 340),
+				func() domain.WorkflowNode {
+					n := makeGate("freeze", "2. 人工关口：规格冻结确认", 340)
+					n.RejectTo = "grill"
+					n.MaxReworks = 2
+					return n
+				}(),
 				makeNode("deliver", "3. 按冻结规格落地与验收", "skill-grill-builder", 580, "spec-delivery.md"),
 			},
 			Edges: []domain.WorkflowEdge{
@@ -221,7 +231,12 @@ func skillBuiltinTemplates() []GenericTemplate {
 			UpdatedAt:   now,
 			Nodes: []domain.WorkflowNode{
 				makeNode("worktree-dev", "1. 隔离分支小步开发与单测", "skill-wt-dev", 100, "worktree-dev.md"),
-				makeNode("autotest-gate", "2. 真机回归与三合一证据验收", "skill-wt-verify", 380, "autotest-evidence.md"),
+				func() domain.WorkflowNode {
+					n := makeNode("autotest-gate", "2. 真机回归与三合一证据验收", "skill-wt-verify", 380, "autotest-evidence.md")
+					n.RejectTo = "worktree-dev"
+					n.MaxReworks = 2
+					return n
+				}(),
 			},
 			Edges: []domain.WorkflowEdge{
 				{ID: "e1", Source: "worktree-dev", Target: "autotest-gate", When: "success"},

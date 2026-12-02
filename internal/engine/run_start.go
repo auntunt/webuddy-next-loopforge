@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	goruntime "runtime"
@@ -245,9 +246,22 @@ func (e *Engine) selectSOPExecutionTarget(executionContext *domain.TelemetryCont
 	}
 }
 
+func isLoopbackCloneURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	return host == "127.0.0.1" || host == "localhost" || host == "::1"
+}
+
 func hasControlPlaneHostedLocalRepo(repositories []domain.RepositoryContext) bool {
 	for _, rc := range repositories {
-		if strings.TrimSpace(rc.CloneURL) != "" {
+		clone := strings.TrimSpace(rc.CloneURL)
+		if clone != "" {
+			if isLoopbackCloneURL(clone) {
+				return true
+			}
 			continue
 		}
 		lp := strings.TrimSpace(rc.LocalPath)

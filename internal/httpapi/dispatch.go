@@ -129,6 +129,20 @@ func dispatchIssue(d *deps, req dispatchRequest) (domain.Task, error) {
 	if len(boundRepositories) > 0 && legacyIssueDefaultBranch(branchSelection.BaseBranch, boundRepositories[0]) {
 		branchSelection.BaseBranch = ""
 	}
+	if len(branchSelection.RepositoryBranches) > 0 && len(boundRepositories) > 0 {
+		repoByID := make(map[string]domain.Repository, len(boundRepositories))
+		for _, r := range boundRepositories {
+			repoByID[r.ID] = r
+		}
+		cleaned := make(map[string]string, len(branchSelection.RepositoryBranches))
+		for rid, br := range branchSelection.RepositoryBranches {
+			if r, ok := repoByID[rid]; ok && legacyIssueDefaultBranch(br, r) {
+				continue
+			}
+			cleaned[rid] = br
+		}
+		branchSelection.RepositoryBranches = cleaned
+	}
 	if err := normalizeIssueRepositoryBranches(&branchSelection, boundRepositories); err != nil {
 		return domain.Task{}, HTTPError{http.StatusBadRequest, err.Error()}
 	}

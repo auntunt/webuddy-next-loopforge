@@ -101,7 +101,12 @@ func pstackBuiltinTemplates() []GenericTemplate {
 			UpdatedAt:   now,
 			Nodes: []domain.WorkflowNode{
 				makeNode("implement", "小步实现 (Unit Build)", "pstack-implement", 100, "unit-implementation.md"),
-				makeNode("prove", "实证验收 (Prove It Works)", "pstack-prove", 340, "proof-report.md"),
+				func() domain.WorkflowNode {
+					n := makeNode("prove", "实证验收 (Prove It Works)", "pstack-prove", 340, "proof-report.md")
+					n.RejectTo = "implement"
+					n.MaxReworks = 2
+					return n
+				}(),
 				makeNode("encode", "经验固化 (Encode Lessons)", "pstack-encode", 580, "lessons-encoded.md"),
 			},
 			Edges: []domain.WorkflowEdge{
@@ -164,7 +169,12 @@ func pstackBuiltinTemplates() []GenericTemplate {
 			Nodes: []domain.WorkflowNode{
 				makeNode("scan", "冗余盘点 (Redundancy Scan)", "pstack-scan", 100, "redundancy-scan.md"),
 				makeNode("prune", "分步瘦身 (Incremental Prune)", "pstack-prune", 340, "prune-changes.md"),
-				makeNode("verify", "回归证明 (Regression Prove)", "pstack-verify", 580, "regression-proof.md"),
+				func() domain.WorkflowNode {
+					n := makeNode("verify", "回归证明 (Regression Prove)", "pstack-verify", 580, "regression-proof.md")
+					n.RejectTo = "prune"
+					n.MaxReworks = 2
+					return n
+				}(),
 			},
 			Edges: []domain.WorkflowEdge{
 				{ID: "e1", Source: "scan", Target: "prune", When: "success"},
@@ -202,6 +212,50 @@ func pstackBuiltinTemplates() []GenericTemplate {
 	attachSkills(&t4)
 
 	return []GenericTemplate{t1, t2, t3, t4}
+}
+
+// applyDefaultReworkTargets fills missing RejectTo/MaxReworks on standard
+// verification/review nodes so quality gates automatically route defects back
+// to the upstream implementation node instead of terminating the whole run.
+func applyDefaultReworkTargets(wf *domain.WorkflowDefinition) bool {
+	if wf == nil || len(wf.Nodes) < 2 {
+		return false
+	}
+	hasNode := make(map[string]bool, len(wf.Nodes))
+	for _, n := range wf.Nodes {
+		hasNode[n.ID] = true
+	}
+	reworkPairs := map[string][]string{
+		"review":        {"implement", "build"},
+		"test":          {"implement", "build"},
+		"verify":        {"prune", "implement", "build"},
+		"prove":         {"implement"},
+		"autotest-gate": {"worktree-dev"},
+		"refactor":      {"green"},
+		"freeze":        {"grill"},
+	}
+	changed := false
+	for i := range wf.Nodes {
+		n := &wf.Nodes[i]
+		if strings.TrimSpace(n.RejectTo) != "" || strings.TrimSpace(n.OnFailure) == "fail" {
+			continue
+		}
+		candidates, ok := reworkPairs[n.ID]
+		if !ok {
+			continue
+		}
+		for _, target := range candidates {
+			if target != n.ID && hasNode[target] {
+				n.RejectTo = target
+				if n.MaxReworks < 2 {
+					n.MaxReworks = 2
+				}
+				changed = true
+				break
+			}
+		}
+	}
+	return changed
 }
 
 func isCodeBuddyOnlyModel(model string) bool {
@@ -270,9 +324,19 @@ func (s *Store) EnsurePstackSOPsAndCodexDefaults() {
 					changed = true
 				}
 			}
+			if applyDefaultReworkTargets(&tpl.Workflow) {
+				changed = true
+			}
 			if changed {
 				_ = s.PutGenericTemplate(tpl)
 			}
+		}
+	}
+
+	// 2b. Backfill missing RejectTo/MaxReworks on existing project-cloned workflows
+	for _, wf := range s.Workflows() {
+		if applyDefaultReworkTargets(&wf) {
+			_ = s.PutWorkflow(wf)
 		}
 	}
 

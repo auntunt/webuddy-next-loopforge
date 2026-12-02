@@ -249,6 +249,80 @@ function failedNodePassCalloutHTML(runId,node,nr){
 function failedNodeRetryCalloutHTML(runId,node,nr){
   return failedNodeRecoveryCalloutHTML(runId,node,nr);
 }
+function upstreamReworkOptions(runId,node){
+  const run=cachedRun(runId);
+  const wf=run?.workflowSnapshot?.nodes?.length?run.workflowSnapshot:(state.data.workflows||[]).find(w=>w.id===run?.workflowId);
+  const nodes=wf?.nodes||[];
+  if(!node?.id||nodes.length<2)return {upstream:[],defaultTarget:null};
+  const idx=nodes.findIndex(n=>n.id===node.id);
+  const upstream=idx>0?nodes.slice(0,idx):[];
+  if(!upstream.length)return {upstream:[],defaultTarget:null};
+  const byRejectTo=node.rejectTo?upstream.find(n=>n.id===node.rejectTo):null;
+  const defaultTarget=byRejectTo||upstream[upstream.length-1];
+  return {upstream,defaultTarget};
+}
+async function rejectFailedNodeToUpstream(runId,nodeId,btn){
+  if(!runId||!nodeId)return toast('缺少节点信息，无法打回','err');
+  if(queuedRunActionBlocked(runId))return;
+  const issue=(state.data.issues||[]).find(i=>i.id===issueIdForRun(runId))||state.issueDetailData?.issue;
+  const blocked=issueExecutionBlocked(issue);if(blocked)return toast(blocked,'err');
+  const root=btn?.closest?.('[data-human-context-root]')||document;
+  const select=root.querySelector('[data-reject-target]');
+  const targetId=select?.value||btn?.dataset?.target||'';
+  if(!targetId)return toast('请选择要打回的上游节点','err');
+  const run=cachedRun(runId);
+  const wf=run?.workflowSnapshot?.nodes?.length?run.workflowSnapshot:(state.data.workflows||[]).find(w=>w.id===run?.workflowId);
+  const targetNode=(wf?.nodes||[]).find(n=>n.id===targetId);
+  const nr=run?.nodes?.[nodeId];
+  const gate=nr?.gateResult;
+  const parts=[];
+  if(gate?.reason)parts.push(gate.reason);
+  else if(nr?.error)parts.push(nr.error);
+  if(gate?.summary)parts.push('摘要：'+gate.summary);
+  if(gate?.findings?.length){
+    parts.push('待修复问题：\n'+gate.findings.map((f,i)=>`${i+1}. ${f.title||'缺陷'}${f.evidence?'：'+f.evidence:''}`).join('\n'));
+  }
+  const extra=readHumanContext(btn);
+  const reason=(parts.join('\n')||'下游验收/评审未通过，请根据报告修复后重新提交').slice(0,1800);
+  if(!await afConfirm({title:'打回上游节点修复',message:`确定将本次失败证据带回上游步骤「${targetNode?.name||targetId}」重新修复，并重置其后所有步骤吗？`,confirmText:'确认打回修复'}))return;
+  if(btn)btn.disabled=true;
+  try{
+    await runAction(runId,'reject',withHumanContext({nodeId,targetId,reason,context:extra}));
+  }finally{
+    if(btn)btn.disabled=false;
+  }
+}
+function runRepoMismatchCalloutHTML(r,ctx){
+  const issue=ctx?.issue;
+  if(!r?.id||!issue?.id)return '';
+  const runRepoId=String(r.repository?.repositoryId||'').trim();
+  const project=(state.data.projects||[]).find(p=>p.id===issue.projectId);
+  const issueRepoId=String(issue.repositoryId||project?.defaultRepositoryId||'').trim();
+  if(!runRepoId||!issueRepoId||runRepoId===issueRepoId)return '';
+  const newRepo=(state.data.repositories||[]).find(x=>x.id===issueRepoId);
+  const oldName=r.repository?.name||runRepoId;
+  const newName=newRepo?.name||issueRepoId;
+  return `<div class="approval-callout failed" style="border-color:rgba(217,119,6,.35);background:rgba(245,158,11,.08)"><div class="callout-head"><div class="callout-title-row"><span class="callout-badge" style="background:#d97706;color:#fff">仓库已变更</span><b class="callout-title">本次运行冻结的是旧仓库「${escapeHTML(oldName)}」</b></div></div><div class="callout-content"><p class="callout-text">当前需求已改绑为新仓库 <b>${escapeHTML(newName)}</b>。在本次旧运行里「重跑节点」或「打回修复」仍会继续使用旧仓库；如需按新仓库执行，请直接重新发起 SOP。</p></div><div class="ap-buttons"><button type="button" class="button primary small" data-relaunch-new-repo="${escapeHTML(r.id)}" data-issue-id="${escapeHTML(issue.id)}">按新仓库「${escapeHTML(newName)}」重新发起 SOP</button></div></div>`;
+}
+async function relaunchRunWithCurrentRepo(runId,issueId,btn){
+  if(!issueId)return;
+  const r=cachedRun(runId);
+  if(!await afConfirm({title:'按新仓库重新发起 SOP',message:'将自动取消当前旧仓库运行（如仍在活跃），并按需求当前绑定的新仓库发起一次全新 SOP 运行。是否继续？',confirmText:'确认重新发起'}))return;
+  if(btn)btn.disabled=true;
+  try{
+    if(r&&['queued','running','waiting'].includes(r.status)){
+      await api(`/api/runs/${encodeURIComponent(runId)}/cancel`,{method:'POST',body:'{}'}).catch(()=>{});
+    }
+    const task=await api(`/api/issues/${encodeURIComponent(issueId)}/dispatch`,{method:'POST',body:JSON.stringify({rerun:true})});
+    toast('已按新仓库发起全新 SOP 运行','ok');
+    await Promise.all([refreshIssues(),refreshRuns(true)]).catch(()=>{});
+    if(task?.runId){openRun(task.runId)}
+  }catch(e){
+    toast(e.message||'重新发起失败','err');
+  }finally{
+    if(btn)btn.disabled=false;
+  }
+}
 function failedNodeRecoveryCalloutHTML(runId,node,nr){
   const nodeTitle=escapeHTML(node?.name||node?.id||'当前节点');
   const gate=nr?.gateResult;
@@ -272,14 +346,20 @@ function failedNodeRecoveryCalloutHTML(runId,node,nr){
     sections.push(`<div class="callout-section"><strong class="callout-label">失败信息</strong><pre class="callout-error-pre">${escapeHTML(nr.error)}</pre>${credentialActionHTML(nr.error)}</div>`);
   }
   const isScript=isScriptWorkflowNode(node);
+  const {upstream,defaultTarget}=upstreamReworkOptions(runId,node);
+  const rejectControls=defaultTarget
+    ? `${upstream.length>1?`<select class="select small" data-reject-target aria-label="选择打回上游步骤" style="width:auto;min-width:130px">${upstream.map(u=>`<option value="${escapeHTML(u.id)}"${u.id===defaultTarget.id?' selected':''}>打回：${escapeHTML(u.name||u.id)}</option>`).join('')}</select>`:''}<button type="button" class="button primary" data-reject-failed="${escapeHTML(runId)}" data-node="${escapeHTML(node?.id||'')}" data-target="${escapeHTML(defaultTarget.id)}">带着失败意见打回「${escapeHTML(defaultTarget.name||defaultTarget.id)}」修复</button>`
+    : '';
   const hint=isScript
     ? '重试会重新执行本步骤。如果确认可跳过该硬脚本检查，也可选择例外放行并继续下游（该步骤将被记录为未验证跳过）。'
-    : '补充信息后只会重跑当前节点及其下游；已成功的上游步骤不会重跑。';
+    : (defaultTarget
+      ? '重跑当前节点不会修改上游代码；若需上游节点根据上述失败证据直接修复代码，请点击「打回修复」。'
+      : '补充信息后只会重跑当前节点及其下游；已成功的上游步骤不会重跑。');
   sections.push(`<p class="callout-hint">${hint}</p>`);
   const field=isScript?'':humanContextFieldHTML();
   const buttons=isScript
-    ? `<button type="button" class="button primary" data-resume-run="${escapeHTML(runId)}">重试</button><button type="button" class="button ghost" data-pass-node="${escapeHTML(runId)}" data-node="${escapeHTML(node?.id||'')}">跳过这项检查并继续（例外放行）</button>`
-    : `<button type="button" class="button primary" data-resume-run="${escapeHTML(runId)}">补充信息，重跑当前节点</button>${canManuallyPassFailedNode(cachedRun(runId))?`<button type="button" class="button ghost" data-pass-node="${escapeHTML(runId)}" data-node="${escapeHTML(node?.id||'')}">跳过这项检查并继续（例外放行）</button>`:''}`;
+    ? `<button type="button" class="button primary" data-resume-run="${escapeHTML(runId)}">重试</button>${rejectControls}<button type="button" class="button ghost" data-pass-node="${escapeHTML(runId)}" data-node="${escapeHTML(node?.id||'')}">跳过这项检查并继续（例外放行）</button>`
+    : `${rejectControls}<button type="button" class="button ${defaultTarget?'ghost':'primary'}" data-resume-run="${escapeHTML(runId)}">补充信息，重跑当前节点</button>${canManuallyPassFailedNode(cachedRun(runId))?`<button type="button" class="button ghost" data-pass-node="${escapeHTML(runId)}" data-node="${escapeHTML(node?.id||'')}">跳过这项检查并继续（例外放行）</button>`:''}`;
 
   return `<div class="approval-callout failed" data-human-context-root><div class="callout-head"><div class="callout-title-row"><span class="callout-badge failed">执行异常</span><b class="callout-title">节点已失败</b><span class="callout-node-name">步骤：<b>${nodeTitle}</b></span></div></div><div class="callout-content">${sections.join('')}</div>${field}<div class="ap-buttons">${buttons}</div></div>`;
 }
