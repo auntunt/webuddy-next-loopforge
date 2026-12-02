@@ -259,11 +259,24 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 		// and incremental KB scan & stale page update for succeeded runs!
 		defaultEventHub.publish("run_changed", pid, settled.ID)
 		if settled.Status == "succeeded" {
-			go func(runID string) {
+			go func(runID, projID string) {
 				ctx, cancel := context.WithTimeout(context.Background(), 50*time.Second)
 				defer cancel()
-				_, _ = d.createGitHubPRFromRunPatch(ctx, runID, 0)
-			}(settled.ID)
+				if mr, err := d.createGitHubPRFromRunPatch(ctx, runID, 0); err == nil && strings.TrimSpace(mr.URL) != "" {
+					if latest, ok := s.Run(runID); ok {
+						now := time.Now().UTC()
+						latest.Events = append(latest.Events, domain.RunEvent{
+							ID:        "ev-" + strconv.FormatInt(now.UnixNano(), 10),
+							RunID:     runID,
+							Type:      "autonomy.pr_created",
+							Message:   "🤖 全托管交付：已自动推送独立分支并创建 GitHub PR，等待人类审阅合入：" + mr.URL,
+							Timestamp: now,
+						})
+						_ = s.PutRun(latest)
+					}
+					defaultEventHub.publish("run_changed", projID, runID)
+				}
+			}(settled.ID, pid)
 			// Only trigger async KB batch sync when this run targets a repository and is not a read-only audit/intake SOP.
 			if len(settled.RepositoryContexts()) > 0 && settled.WorkflowID != repo.PstackProveAuditWorkflowID && settled.WorkflowID != repo.PstackRecallIntakeWorkflowID {
 				_ = d.startAsyncKBBatchUpdate("sop-auto-sync", pid, 3, "", false)

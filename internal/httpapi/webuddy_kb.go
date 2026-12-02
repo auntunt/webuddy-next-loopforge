@@ -216,6 +216,10 @@ func (h *webuddyKBHandlers) scan(c *gin.Context) {
 				h.deps.refreshRemoteRepoMirror(c.Request.Context(), r, rp, actorUID)
 				break
 			}
+			if strings.TrimRight(strings.TrimSpace(r.LocalPath), "/") == rp && strings.TrimSpace(r.CloneURL) != "" {
+				_ = h.deps.syncLocalPathFromRemote(c.Request.Context(), r, actorUID)
+				break
+			}
 		}
 	}
 	raw, err := h.svc.Scan(c.Request.Context(), rp)

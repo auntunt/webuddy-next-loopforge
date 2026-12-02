@@ -299,6 +299,7 @@ func (d *deps) runWebuddyKBBatchUpdate(ctx context.Context, actor, projectID str
 	if repoPath == "" {
 		return kbBatchUpdateReceipt{}, fmt.Errorf("当前项目尚未挂载本地代码仓库，无法执行服务端知识库增量更新")
 	}
+	d.syncProjectKBReposFromRemote(ctx, pid, 0)
 	if limit <= 0 {
 		limit = 2
 	}

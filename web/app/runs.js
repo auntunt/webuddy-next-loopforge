@@ -1227,6 +1227,35 @@ function bindRunDetailTabs(run,host){
   if(restoreButton)restoreButton.onclick=()=>selectTab('workspace');
   syncRunWorkspaceRestoreButton(run,host);
 }
+function deliveryReviewSummaryCardHTML(r,ctx,runProject){
+  if(!r||r.status!=='succeeded'||r.kind==='workspace')return '';
+  const events=Array.isArray(r.events)?r.events:[];
+  const takeovers=events.filter(e=>e.type==='autonomy.takeover').length;
+  const selfHeals=events.filter(e=>e.type==='autonomy.self_heal').length;
+  const reworks=events.filter(e=>e.type==='autonomy.rework'||e.type==='gate.rejected').length;
+  const autoCount=takeovers+selfHeals+reworks;
+  const autoSummary=autoCount>0
+    ? `AI 自主托底 ${autoCount} 次（接管 ${takeovers} · 自愈 ${selfHeals} · 返工 ${reworks}）`
+    : '一次顺畅通过，零阻塞';
+  const repoName=r.repository?.name||'代码仓库';
+  const workBranch=r.repository?.workBranch||'';
+  const baseBranch=r.repository?.baseBranch||r.repository?.defaultBranch||'';
+  const branchText=workBranch?(baseBranch?`${workBranch} → ${baseBranch}`:workBranch):(baseBranch||'默认分支');
+  const arts=Array.isArray(r.artifacts)?r.artifacts:[];
+  const latestReport=[...arts].reverse().find(a=>/\.md$/i.test(a.path||a.name||'')&&!/patch/i.test(a.name||''));
+  const issue=ctx?.issue;
+  const prUrl=String(issue?.deliveryMrUrl||(issue?.deliveryMrs||[])[0]?.url||'').trim();
+  const prNum=prUrl.match(/\/pull\/(\d+)/)?.[1]||'';
+  const prAction=prUrl
+    ? `<a class="button primary small" href="${escapeHTML(prUrl)}" target="_blank" rel="noopener noreferrer">🔗 查看并审阅 GitHub PR${prNum?' #'+escapeHTML(prNum):''}</a>`
+    : (r.repository?.provider==='github'||String(r.repository?.cloneUrl||'').includes('github.com')
+      ? `<button type="button" class="button primary small" data-create-github-pr="${escapeHTML(r.id)}">🚀 一键创建 GitHub PR</button>`
+      : '');
+  const reportBtn=latestReport?`<button type="button" class="button ghost small" data-artifact="${escapeHTML(latestReport.id)}">📄 审阅交付报告 (${escapeHTML(latestReport.path||latestReport.name)})</button>`:'';
+  const diffBtn=`<button type="button" class="button ghost small" data-jump-run-tab="workspace">🔍 查看代码 Diff</button>`;
+  const autonomyPill=runProject?.fullAutonomy?'<span class="callout-badge" style="background:#059669;color:#fff">🤖 全托管托底交付</span>':'<span class="callout-badge" style="background:#059669;color:#fff">交付完成</span>';
+  return `<div class="approval-callout" style="border-color:rgba(16,185,129,.35);background:linear-gradient(135deg,rgba(16,185,129,.07),rgba(59,130,246,.04));margin-bottom:14px"><div class="callout-head"><div class="callout-title-row">${autonomyPill}<b class="callout-title">本次 SOP 已完成交付，等待人类最终审阅确认</b></div></div><div class="callout-content" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px;margin:6px 0 10px"><div><strong class="callout-label">交付仓库与分支</strong><p class="callout-text" style="margin:2px 0 0"><b>${escapeHTML(repoName)}</b> · <code>${escapeHTML(branchText)}</code></p></div><div><strong class="callout-label">AI 自动托底记录</strong><p class="callout-text" style="margin:2px 0 0">${escapeHTML(autoSummary)}</p></div><div><strong class="callout-label">可溯源证据快照</strong><p class="callout-text" style="margin:2px 0 0">${arts.length} 份不可变产物与完整日志</p></div></div><div class="ap-buttons" style="flex-wrap:wrap;gap:8px">${prAction}${reportBtn}${diffBtn}</div></div>`;
+}
 function renderRunDetail(r){
   const host=$('#runDetail');if(!r){host.innerHTML='<div class="empty-properties"><div>◷</div><b>选择一次运行</b><p>节点状态、产物和执行轨迹会显示在这里</p></div>';delete host.dataset.runId;delete host.dataset.nodeId;return}
   let savedHumanContext=null;
@@ -1293,9 +1322,11 @@ function renderRunDetail(r){
   const childCallout=r.status==='queued'?'':childSOPCalloutHTML(r);if(childCallout)host.querySelector('.run-detail-header')?.insertAdjacentHTML('afterend',childCallout);
   const repoMismatchCallout=typeof runRepoMismatchCalloutHTML==='function'?runRepoMismatchCalloutHTML(r,ctx):'';
   if(repoMismatchCallout)host.querySelector('.run-detail-header')?.insertAdjacentHTML('afterend',repoMismatchCallout);
+  const runProject=(state.data.projects||[]).find(p=>p.id===(r.executionContext?.projectId||ctx.issue?.projectId));
+  const deliveryReviewCard=!nonSOP&&r.status==='succeeded'?deliveryReviewSummaryCardHTML(r,ctx,runProject):'';
+  if(deliveryReviewCard)host.querySelector('.run-detail-header')?.insertAdjacentHTML('afterend',deliveryReviewCard);
   if(pg.child){const note=`<p class="child-sop-trace-note">这是 SOP 节点，下面显示的是子 SOP 运行 <code>${escapeHTML(pg.runId.slice(-12))}</code> 全部节点的内容。</p>`;host.querySelectorAll('.trace-section>.section-heading,.worker-log-section>.section-heading').forEach(h=>h.insertAdjacentHTML('afterend',note))}
   const runMeta=host.querySelector('.run-header-meta');
-  const runProject=(state.data.projects||[]).find(p=>p.id===(r.executionContext?.projectId||ctx.issue?.projectId));
   const autonomyChip=runProject?.fullAutonomy?'<span class="run-meta-chip" style="background:rgba(16,185,129,.12);color:#047857;border-color:rgba(16,185,129,.35)" title="AI 自动处理常规确认、异常自愈与缺陷返工；您随时可暂停、取消或补充指令介入">🤖 全托管自愈已开启</span>':'';
   if(runMeta)runMeta.insertAdjacentHTML('beforeend',`${autonomyChip}${taskTriggerBadge(ctx.task)}<span class="run-meta-chip">Sandbox <code>${escapeHTML(r.sandboxId||'—')}</code></span>`);
   const nodeSandbox=host.querySelector('.runtime-details span:first-child');if(nodeSandbox)nodeSandbox.remove();
@@ -1308,6 +1339,7 @@ function renderRunDetail(r){
   host.querySelectorAll('[data-reject-failed]').forEach(b=>b.onclick=()=>rejectFailedNodeToUpstream(b.dataset.rejectFailed,b.dataset.node,b));
   host.querySelectorAll('[data-reject-target]').forEach(sel=>sel.onchange=()=>{const root=sel.closest('[data-human-context-root]');const btn=root?.querySelector('[data-reject-failed]');if(btn){btn.dataset.target=sel.value;const label=(sel.options[sel.selectedIndex]?.textContent||'').replace(/^打回：/,'');btn.textContent=`带着失败意见打回「${label||sel.value}」修复`}});
   host.querySelectorAll('[data-relaunch-new-repo]').forEach(b=>b.onclick=()=>relaunchRunWithCurrentRepo(b.dataset.relaunchNewRepo,b.dataset.issueId,b));
+  host.querySelectorAll('[data-jump-run-tab]').forEach(b=>b.onclick=()=>{host.querySelector(`[data-run-tab="${CSS.escape(b.dataset.jumpRunTab)}"]`)?.click()});
   host.dataset.runId=r.id;host.dataset.nodeId=state.selectedRunNode||'';host.dataset.controlSignature=runControlSignature(r);
   paintRunActivationProgress(r.id);
   bindWorkspacePane(r,host.querySelector('[data-run-pane="workspace"]'));

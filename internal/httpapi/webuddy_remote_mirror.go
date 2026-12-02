@@ -208,12 +208,74 @@ func (d *deps) refreshRemoteRepoMirror(ctx context.Context, r domain.Repository,
 	cctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
 
-	fetchCmd := exec.CommandContext(cctx, "git", "-C", mirrorDir, "fetch", "--depth", "1", "origin")
+	branch := strings.TrimSpace(r.DefaultBranch)
+	fetchArgs := []string{"-C", mirrorDir, "fetch", "--depth", "1", "origin"}
+	if branch != "" {
+		fetchArgs = append(fetchArgs, branch)
+	}
+	fetchCmd := exec.CommandContext(cctx, "git", fetchArgs...)
 	fetchCmd.Env = env
 	if err := fetchCmd.Run(); err == nil {
 		resetCmd := exec.CommandContext(cctx, "git", "-C", mirrorDir, "reset", "--hard", "FETCH_HEAD")
 		resetCmd.Env = env
 		_ = resetCmd.Run()
+	}
+}
+
+// syncLocalPathFromRemote pulls the latest configured branch from r.CloneURL
+// into a repo's server-side LocalPath (preserving untracked .tmh/ and node_modules/)
+// so the shared KB always reflects recent commits merged to the remote branch.
+func (d *deps) syncLocalPathFromRemote(ctx context.Context, r domain.Repository, actorUID int64) bool {
+	lp := strings.TrimSpace(r.LocalPath)
+	cloneURL := strings.TrimSpace(r.CloneURL)
+	if lp == "" || cloneURL == "" {
+		return false
+	}
+	u, err := url.Parse(cloneURL)
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "" || host == "127.0.0.1" || host == "localhost" || host == "::1" {
+		return false
+	}
+	ex, _, _, isGit := inspectLocalRepo(lp)
+	if !ex || !isGit {
+		return false
+	}
+	mu := mirrorMutex(lp)
+	mu.Lock()
+	defer mu.Unlock()
+
+	user, tok := d.resolveGitCredForHost(ctx, u.Host, d.repoCandidateUIDs(r, actorUID)...)
+	env := gitAuthEnvForURL(cloneURL, user, tok)
+	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+
+	branch := strings.TrimSpace(r.DefaultBranch)
+	fetchArgs := []string{"-C", lp, "fetch", "--depth", "1", cloneURL}
+	if branch != "" {
+		fetchArgs = append(fetchArgs, branch)
+	}
+	fetchCmd := exec.CommandContext(cctx, "git", fetchArgs...)
+	fetchCmd.Env = env
+	if err := fetchCmd.Run(); err != nil {
+		return false
+	}
+	// Reset tracked files to FETCH_HEAD; untracked directories (.tmh/, node_modules/) remain untouched.
+	resetCmd := exec.CommandContext(cctx, "git", "-C", lp, "reset", "--hard", "FETCH_HEAD")
+	resetCmd.Env = env
+	return resetCmd.Run() == nil
+}
+
+func (d *deps) syncProjectKBReposFromRemote(ctx context.Context, projectID string, actorUID int64) {
+	if d == nil || d.repo == nil || strings.TrimSpace(projectID) == "" {
+		return
+	}
+	for _, r := range d.repo.Repositories() {
+		if r.ProjectID == projectID && strings.TrimSpace(r.LocalPath) != "" && strings.TrimSpace(r.CloneURL) != "" {
+			_ = d.syncLocalPathFromRemote(ctx, r, actorUID)
+		}
 	}
 }
 
