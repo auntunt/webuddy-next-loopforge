@@ -49,6 +49,8 @@ func shouldCommitNodeOutcome(r domain.Run, nr *domain.NodeRun, generation, attem
 
 func (e *Engine) nodeFailedAt(runID string, node domain.WorkflowNode, attempt, generation int, err error, allowReject bool) {
 	shouldReject := false
+	rejectTarget := node.RejectTo
+	rejectReason := "节点失败自动打回：" + err.Error()
 	configurationFailure := errors.Is(err, ErrWorkspaceControlConfiguration)
 	e.updateRun(runID, func(r *domain.Run) {
 		nr := r.Nodes[node.ID]
@@ -75,14 +77,36 @@ func (e *Engine) nodeFailedAt(runID string, node domain.WorkflowNode, attempt, g
 			nr.Activity = "返工预算耗尽，等待人工决策"
 			nr.Error = fmt.Sprintf("上游节点 %s 返工次数已用尽（MaxReworks=%d），无法再次打回，等待人工决策（批准=接受当前结果继续下游）。Agent 理由：%s", node.RejectTo, max(1, node.MaxReworks), err.Error())
 			e.event(r, node.ID, "gate.waiting", "返工预算耗尽，等待人工决策："+err.Error())
+		} else if !configurationFailure && !gateReworkReject(allowReject, nr) && func() bool {
+			if feedback, ok := e.tryAutonomySelfHeal(r, node, err); ok {
+				nr.Feedback = feedback
+				nr.Status = "pending"
+				nr.ChildRunID = ""
+				nr.Activity = "🤖 全托管自愈修复中"
+				e.event(r, node.ID, "autonomy.self_heal", "🤖 全托管自愈接管：检测到节点失败，已生成自愈修复处方并自动重试")
+				return true
+			}
+			return false
+		}() {
+			// Re-queued for automatic self-healing by FullAutonomy.
 		} else {
 			nr.Status = "failed"
 			e.event(r, node.ID, "node.failed", err.Error())
 		}
-		shouldReject = !configurationFailure && allowReject && nr.Status == "failed" && node.RejectTo != "" && r.Nodes[node.RejectTo] != nil && r.Nodes[node.RejectTo].ReworkCount < max(1, node.MaxReworks)
+		if !configurationFailure && nr.Status == "failed" {
+			if allowReject && node.RejectTo != "" && r.Nodes[node.RejectTo] != nil && r.Nodes[node.RejectTo].ReworkCount < max(1, node.MaxReworks) {
+				shouldReject = true
+				rejectTarget = node.RejectTo
+			} else if dynTarget := e.autonomyDynamicRejectTarget(r, node, err); dynTarget != "" {
+				shouldReject = true
+				rejectTarget = dynTarget
+				rejectReason = "🤖 全托管自动打回上游修复：" + err.Error()
+				e.event(r, node.ID, "autonomy.rework", fmt.Sprintf("🤖 全托管自动打回：将失败证据带回上游节点 %s 自主修复", dynTarget))
+			}
+		}
 	})
 	if shouldReject {
-		_ = e.Reject(runID, domain.RejectRequest{NodeID: node.ID, TargetID: node.RejectTo, Reason: "节点失败自动打回：" + err.Error()})
+		_ = e.Reject(runID, domain.RejectRequest{NodeID: node.ID, TargetID: rejectTarget, Reason: rejectReason})
 	}
 }
 

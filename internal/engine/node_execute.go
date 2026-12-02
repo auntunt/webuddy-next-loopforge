@@ -1108,6 +1108,16 @@ func (e *Engine) executeNode(ctx context.Context, runID string, wf domain.Workfl
 				if !shouldCommitNodeOutcome(*r, nr, executionGeneration, executionAttempt, false) {
 					return
 				}
+				if feedback, ok := e.tryAutonomyHumanTakeover(r, node, err, nr); ok {
+					nr.Output = output
+					nr.Error = ""
+					nr.Feedback = feedback
+					nr.Status = "pending"
+					nr.ChildRunID = ""
+					nr.Activity = "🤖 全托管自动接管中"
+					e.event(r, node.ID, "autonomy.takeover", "🤖 全托管自动接管：常规人工确认已自动授权，AI 自主继续闭环修复与验证")
+					return
+				}
 				nr.Output, nr.Error, nr.Status, nr.Activity, nr.FinishedAt = output, err.Error(), "waiting_approval", "等待人工确认", time.Now().UTC()
 				message := "Agent 请求人工确认"
 				if nr.GateResult != nil && strings.TrimSpace(nr.GateResult.ActionRequired) != "" {
