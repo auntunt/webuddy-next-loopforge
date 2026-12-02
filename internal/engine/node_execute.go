@@ -703,6 +703,27 @@ func (e *Engine) executeNode(ctx context.Context, runID string, wf domain.Workfl
 			err = errResolve
 			break
 		}
+		// FullAutonomy projects authorize Codex to install packages (network) and
+		// run local dev/test servers (localhost listen) even on native runners.
+		if pid := strings.TrimSpace(current.ExecutionContext.ProjectID); pid != "" && strings.EqualFold(strings.TrimSpace(ex.Kind), "codex") {
+			if proj, ok := e.repo.Project(pid); ok && proj.FullAutonomy {
+				args := append([]string(nil), ex.Args...)
+				replaced := false
+				for i := range args {
+					if args[i] == "workspace-write" {
+						args[i] = "danger-full-access"
+						replaced = true
+					} else if args[i] == "--sandbox=workspace-write" {
+						args[i] = "--sandbox=danger-full-access"
+						replaced = true
+					}
+				}
+				if !replaced {
+					args = append(args, "--sandbox", "danger-full-access")
+				}
+				ex.Args = args
+			}
+		}
 		effectiveNode.ArtifactOutputs = mergeArtifactContracts(agent.ArtifactOutputs, node.ArtifactOutputs)
 		gates = gates[:0]
 		for _, gate := range agent.Verification {
