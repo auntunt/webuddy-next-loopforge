@@ -104,11 +104,11 @@ func TestWebuddyMCPv2MultiAgentContextPreflightAndIsolation(t *testing.T) {
 		return out
 	}
 
-	// 1. tools/list exposes exactly 11 tools (project_list + issue_get + 9 orthogonal tools; no approve/gate.pass!)
+	// 1. tools/list exposes exactly 14 tools (project_list + skill_list/get + env_self_heal + issue_get + 9 orthogonal tools; no approve/gate.pass!)
 	listRes := callV2(ckA, "tools/list", nil)
 	tools := listRes["result"].(map[string]any)["tools"].([]any)
-	if len(tools) != 11 {
-		t.Fatalf("expected 11 tools (project_list + issue_get + 9 orthogonal tools), got %d", len(tools))
+	if len(tools) != 14 {
+		t.Fatalf("expected 14 tools (project_list + skill_list/get + env_self_heal + issue_get + 9 orthogonal tools), got %d", len(tools))
 	}
 
 	// 1b. project_list (with identity+scopes) & resources/list only expose authorized projects for tenant A (never tenant B)
@@ -484,11 +484,11 @@ func TestWebuddyMCPv2Full9ToolTeamCollaboration(t *testing.T) {
 		return out, text, isErr
 	}
 
-	// 1. Handshake & tools/list (all 11 tools)
+	// 1. Handshake & tools/list (all 14 tools)
 	listOut, _, _ := callMCP("WorkBuddy", "tools/list", map[string]any{})
 	tools := listOut["result"].(map[string]any)["tools"].([]any)
-	if len(tools) != 11 {
-		t.Fatalf("expected 11 tools, got %d", len(tools))
+	if len(tools) != 14 {
+		t.Fatalf("expected 14 tools, got %d", len(tools))
 	}
 
 	// 2. Agent A (WorkBuddy) saves shared requirement context

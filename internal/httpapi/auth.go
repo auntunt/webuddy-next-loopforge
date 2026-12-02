@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"crypto/sha256"
 	"crypto/subtle"
 	"errors"
 	"fmt"
@@ -11,9 +12,11 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"agentflow/internal/auth"
+	"agentflow/internal/repo"
 
 	"github.com/gin-gonic/gin"
 )
@@ -30,6 +33,89 @@ const authSessionTTL = 7 * 24 * time.Hour
 // AuthTime 为零值（历史 Cookie、网关透传身份）时视为未过期，避免误伤。
 func authSessionExpired(user *auth.User) bool {
 	return user != nil && !user.AuthTime.IsZero() && time.Since(user.AuthTime) > authSessionTTL
+}
+
+// sessionRevocationStore tracks explicitly logged-out signed session cookies
+// until their natural authSessionTTL expires so replayed cookies are rejected
+// immediately server-side.
+type sessionRevocationStore struct {
+	mu      sync.Mutex
+	entries map[[32]byte]time.Time
+}
+
+func newSessionRevocationStore() *sessionRevocationStore {
+	return &sessionRevocationStore{entries: make(map[[32]byte]time.Time)}
+}
+
+func (s *sessionRevocationStore) revoke(rawCookie string, ttl time.Duration) {
+	if s == nil || strings.TrimSpace(rawCookie) == "" {
+		return
+	}
+	now := time.Now().UTC()
+	sum := sha256.Sum256([]byte(rawCookie))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.entries == nil {
+		s.entries = make(map[[32]byte]time.Time)
+	}
+	if len(s.entries) > 1024 {
+		for k, exp := range s.entries {
+			if now.After(exp) {
+				delete(s.entries, k)
+			}
+		}
+	}
+	s.entries[sum] = now.Add(ttl)
+}
+
+func (s *sessionRevocationStore) isRevoked(rawCookie string) bool {
+	if s == nil || strings.TrimSpace(rawCookie) == "" {
+		return false
+	}
+	now := time.Now().UTC()
+	sum := sha256.Sum256([]byte(rawCookie))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	exp, ok := s.entries[sum]
+	if !ok {
+		return false
+	}
+	if now.After(exp) {
+		delete(s.entries, sum)
+		return false
+	}
+	return true
+}
+
+func (d deps) revokeSessionToken(rawCookie string) {
+	if d.revokedSessions != nil {
+		d.revokedSessions.revoke(rawCookie, authSessionTTL)
+	}
+}
+
+func (d deps) isSessionRevoked(rawCookie string) bool {
+	return d.revokedSessions != nil && d.revokedSessions.isRevoked(rawCookie)
+}
+
+func (d deps) isPlatformAdminLogin(loginName string) bool {
+	if strings.TrimSpace(loginName) == "" {
+		return false
+	}
+	if d.repo != nil {
+		return d.repo.IsPlatformAdmin(loginName)
+	}
+	return repo.IsAllowlistedPlatformAdmin(loginName)
+}
+
+func (d deps) isUserDisabled(userID int64, loginName string) bool {
+	if userID <= 0 {
+		return false
+	}
+	if d.isPlatformAdminLogin(loginName) {
+		return false
+	}
+	rec, ok := defaultGovStore.getUserRecord(userID)
+	return ok && rec.Disabled
 }
 
 type authHandlers struct {
@@ -92,6 +178,10 @@ func (h *authHandlers) authLocal(c *gin.Context) {
 	u, ok := h.repo.UserByLoginName(login)
 	if !ok {
 		c.JSON(http.StatusNotFound, map[string]string{"error": "本地验收用户不存在"})
+		return
+	}
+	if h.isUserDisabled(u.ID, u.LoginName) {
+		c.JSON(http.StatusForbidden, map[string]string{"error": "账号已被停用，请联系管理员"})
 		return
 	}
 	user := &auth.User{ID: u.ID, StaffID: u.StaffID, LoginName: u.LoginName, ChineseName: u.ChineseName, DeptID: u.DeptID, DeptName: u.DeptName, AuthTime: time.Now().UTC(), AvatarURL: auth.AvatarURL(u.LoginName, 100)}
@@ -227,19 +317,24 @@ func (h *authHandlers) authCurrent(c *gin.Context) {
 			AuthTime:    time.Now().UTC(),
 		}
 		h.syncAuthUserRecord(user, "gateway")
-		user.AvatarURL = auth.AvatarURL(user.LoginName, 100)
-		if token, signErr := h.getAuthClient().SignUser(user); signErr == nil && token != "" {
-			h.setAuthCookie(c.Writer, c.Request, token)
+		if h.isUserDisabled(user.ID, user.LoginName) {
+			h.clearAuthCookie(c.Writer, c.Request)
+		} else {
+			user.AvatarURL = auth.AvatarURL(user.LoginName, 100)
+			if token, signErr := h.getAuthClient().SignUser(user); signErr == nil && token != "" {
+				h.setAuthCookie(c.Writer, c.Request, token)
+			}
+			c.JSON(http.StatusOK, map[string]any{"user": h.annotateUser(user), "authRequired": authRequired(), "appDomain": h.getAuthClient().Config().AppDomain})
+			return
 		}
-		c.JSON(http.StatusOK, map[string]any{"user": h.annotateUser(user), "authRequired": authRequired(), "appDomain": h.getAuthClient().Config().AppDomain})
-		return
 	}
 
 	// 2. 检查业务 Cookie (agentflow_user)
 	cookie, err := r.Cookie(authCookieName)
 	if err == nil && cookie != nil && cookie.Value != "" {
-		user, parseErr := h.getAuthClient().ParseSignedUser(cookie.Value)
-		if parseErr == nil && user != nil && !user.IsGuest {
+		if h.isSessionRevoked(cookie.Value) {
+			h.clearAuthCookie(c.Writer, r)
+		} else if user, parseErr := h.getAuthClient().ParseSignedUser(cookie.Value); parseErr == nil && user != nil && !user.IsGuest {
 			// 会话超过 authSessionTTL：清掉过期 Cookie 并落到下面的访客分支。
 			// 否则这里会用原始 AuthTime 重新签发一个"看起来仍然登录"的 Cookie，
 			// 而受保护接口按同一时长判定 401，用户将永久卡在启动失败页面上。
@@ -250,11 +345,15 @@ func (h *authHandlers) authCurrent(c *gin.Context) {
 					h.syncAuthUserRecord(user, "cookie")
 					user.AvatarURL = auth.AvatarURL(user.LoginName, 100)
 				}
-				if token, signErr := h.getAuthClient().SignUser(user); signErr == nil && token != "" {
-					h.setAuthCookie(c.Writer, c.Request, token)
+				if h.isUserDisabled(user.ID, user.LoginName) {
+					h.clearAuthCookie(c.Writer, r)
+				} else {
+					if token, signErr := h.getAuthClient().SignUser(user); signErr == nil && token != "" {
+						h.setAuthCookie(c.Writer, c.Request, token)
+					}
+					c.JSON(http.StatusOK, map[string]any{"user": h.annotateUser(user), "authRequired": authRequired(), "appDomain": h.getAuthClient().Config().AppDomain})
+					return
 				}
-				c.JSON(http.StatusOK, map[string]any{"user": h.annotateUser(user), "authRequired": authRequired(), "appDomain": h.getAuthClient().Config().AppDomain})
-				return
 			}
 		}
 	}
@@ -319,6 +418,9 @@ func (h *authHandlers) authExchange(c *gin.Context) {
 }
 
 func (h *authHandlers) authLogout(c *gin.Context) {
+	if cookie, err := c.Request.Cookie(authCookieName); err == nil && cookie != nil && cookie.Value != "" {
+		h.revokeSessionToken(cookie.Value)
+	}
 	h.clearAuthCookie(c.Writer, c.Request)
 	c.JSON(http.StatusOK, map[string]any{"user": auth.FallbackGuestUser()})
 }

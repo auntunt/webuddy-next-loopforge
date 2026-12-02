@@ -1105,7 +1105,15 @@ func (h *catalogHandlers) workflows(c *gin.Context) {
 	}
 	if c.Request.Method == http.MethodPut {
 		var v domain.WorkflowDefinition
-		if decode(c, &v) && v.ID != "" {
+		if !decode(c, &v) {
+			return
+		}
+		v.ID = strings.TrimSpace(v.ID)
+		if v.ID == "" {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "SOP 标识不能为空"})
+			return
+		}
+		{
 			if (isCanonicalPresetWorkflowID(v.ID) || v.Generic) && authRequired() && !h.isPlatformAdmin(c.Request) {
 				c.JSON(http.StatusForbidden, gin.H{"error": "平台预设 SOP 仅限平台管理员修改，请先复制到当前租户后再定制"})
 				return

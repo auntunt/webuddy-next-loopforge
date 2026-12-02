@@ -104,6 +104,10 @@ func (h *authHandlers) authPassword(c *gin.Context) {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "Invalid username or password"})
 		return
 	}
+	if h.isUserDisabled(u.ID, u.LoginName) {
+		c.JSON(http.StatusForbidden, gin.H{"error": "账号已被停用，请联系管理员"})
+		return
+	}
 	user := domainUserToAuth(u)
 	token, err := h.getAuthClient().SignUser(user)
 	if err != nil {

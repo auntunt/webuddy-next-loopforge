@@ -13,41 +13,66 @@ import (
 )
 
 func TestWebuddyKBImportArchiveZipCreatesProjectAndGuardsZipSlip(t *testing.T) {
-	t.Setenv("AGENTFLOW_WORKSPACES", t.TempDir())
+	wsDir := t.TempDir()
+	t.Setenv("AGENTFLOW_WORKSPACES", wsDir)
 
-	// Build an in-memory .zip with a single top-level wrapper folder + a ZipSlip attempt
-	var zipBuf bytes.Buffer
-	zw := zip.NewWriter(&zipBuf)
-	addZipFile := func(name, content string) {
-		w, err := zw.Create(name)
+	makeZip := func(files map[string]string) []byte {
+		var zipBuf bytes.Buffer
+		zw := zip.NewWriter(&zipBuf)
+		for name, content := range files {
+			w, err := zw.Create(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _ = w.Write([]byte(content))
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return zipBuf.Bytes()
+	}
+
+	upload := func(h http.Handler, zipData []byte) *httptest.ResponseRecorder {
+		var body bytes.Buffer
+		mw := multipart.NewWriter(&body)
+		fw, err := mw.CreateFormFile("file", "demo-app.zip")
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, _ = w.Write([]byte(content))
-	}
-	addZipFile("demo-app/README.md", "# Demo App\n")
-	addZipFile("demo-app/main.go", "package main\nfunc main(){}\n")
-	addZipFile("../evil.txt", "should-be-ignored")
-	if err := zw.Close(); err != nil {
-		t.Fatal(err)
-	}
+		_, _ = fw.Write(zipData)
+		_ = mw.WriteField("name", "压缩包演示项目")
+		_ = mw.Close()
 
-	var body bytes.Buffer
-	mw := multipart.NewWriter(&body)
-	fw, err := mw.CreateFormFile("file", "demo-app.zip")
-	if err != nil {
-		t.Fatal(err)
+		req := httptest.NewRequest(http.MethodPost, "/api/webuddy/kb/import-archive", &body)
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		return w
 	}
-	_, _ = fw.Write(zipBuf.Bytes())
-	_ = mw.WriteField("name", "压缩包演示项目")
-	_ = mw.Close()
 
 	f := cvBNewHTTPFixture(t)
-	req := httptest.NewRequest(http.MethodPost, "/api/webuddy/kb/import-archive", &body)
-	req.Header.Set("Content-Type", mw.FormDataContentType())
-	w := httptest.NewRecorder()
-	f.h.ServeHTTP(w, req)
 
+	// 1. Archive containing a Zip-Slip traversal entry must be rejected outright with 400.
+	slipZip := makeZip(map[string]string{
+		"demo-app/README.md": "# Demo App\n",
+		"../evil.txt":        "should-be-rejected",
+	})
+	wSlip := upload(f.h, slipZip)
+	if wSlip.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on Zip-Slip archive, got %d: %s", wSlip.Code, wSlip.Body.String())
+	}
+	if _, err := os.Stat(filepath.Join(wsDir, "evil.txt")); err == nil {
+		t.Fatalf("zipslip guard failed: evil.txt should not be extracted")
+	}
+
+	// 2. Clean single-root archive (with OS metadata junk filtered out) succeeds with 200.
+	cleanZip := makeZip(map[string]string{
+		"demo-app/README.md":  "# Demo App\n",
+		"demo-app/main.go":    "package main\nfunc main(){}\n",
+		"__MACOSX/._main.go":  "apple-double",
+		"demo-app/.DS_Store":  "finder-junk",
+	})
+	w := upload(f.h, cleanZip)
 	if w.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
 	}
@@ -65,10 +90,6 @@ func TestWebuddyKBImportArchiveZipCreatesProjectAndGuardsZipSlip(t *testing.T) {
 	// Single-root unwrap: main.go should live directly under localPath
 	if _, err := os.Stat(filepath.Join(localPath, "main.go")); err != nil {
 		t.Fatalf("expected unwrapped main.go at %s: %v", localPath, err)
-	}
-	// ZipSlip file must NOT exist in parent directory
-	if _, err := os.Stat(filepath.Join(filepath.Dir(localPath), "evil.txt")); err == nil {
-		t.Fatalf("zipslip guard failed: evil.txt should not be extracted")
 	}
 	proj, _ := res["project"].(map[string]any)
 	if proj["name"] != "压缩包演示项目" {

@@ -1,6 +1,7 @@
 package gitwork
 
 import (
+	"bytes"
 	"context"
 	"os/exec"
 	"strings"
@@ -12,18 +13,38 @@ import (
 // name (e.g. "master" or "main"), or "" if unreachable or auth-gated.
 func DetectRemoteDefaultBranch(ctx context.Context, cloneURL string) string {
 	cloneURL = strings.TrimSpace(cloneURL)
-	if cloneURL == "" {
+	if cloneURL == "" || strings.HasPrefix(cloneURL, "-") {
 		return ""
 	}
-	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	probeCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(probeCtx, "git", "ls-remote", "--symref", cloneURL, "HEAD")
-	cmd.Env = append(cmd.Environ(), "GIT_TERMINAL_PROMPT=0")
-	out, err := cmd.Output()
-	if err != nil {
+
+	cmd := exec.Command("git", "ls-remote", "--symref", "--", cloneURL, "HEAD")
+	setProbeProcessGroup(cmd)
+	cmd.Env = append(cmd.Environ(),
+		"GIT_TERMINAL_PROMPT=0",
+		"GIT_SSH_COMMAND=ssh -o BatchMode=yes -o ConnectTimeout=3 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null",
+	)
+	var stdout bytes.Buffer
+	cmd.Stdout = &stdout
+	if err := cmd.Start(); err != nil {
 		return ""
 	}
-	for _, line := range strings.Split(string(out), "\n") {
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			return ""
+		}
+	case <-probeCtx.Done():
+		killProbeProcessGroup(cmd)
+		<-done
+		return ""
+	}
+
+	for _, line := range strings.Split(stdout.String(), "\n") {
 		line = strings.TrimSpace(line)
 		if !strings.HasPrefix(line, "ref: refs/heads/") {
 			continue

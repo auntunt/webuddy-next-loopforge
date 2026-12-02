@@ -29,8 +29,19 @@ func (h *projectsHandlers) projects(c *gin.Context) {
 		if !decode(c, &body) {
 			return
 		}
+		body.ID = strings.TrimSpace(body.ID)
+		body.Name = strings.TrimSpace(body.Name)
+		body.Key = strings.TrimSpace(body.Key)
 		if body.ID == "" || body.Name == "" {
 			c.JSON(400, map[string]string{"error": "id and name are required"})
+			return
+		}
+		if len(body.ID) > 128 || strings.ContainsAny(body.ID, "/\\ \t\r\n") || strings.Contains(body.ID, "..") {
+			c.JSON(400, map[string]string{"error": "项目标识不能包含路径符号、空格或超过 128 个字符"})
+			return
+		}
+		if len([]rune(body.Name)) > 200 {
+			c.JSON(400, map[string]string{"error": "项目名称不能超过 200 个字符"})
 			return
 		}
 		v := body.Project

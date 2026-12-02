@@ -406,10 +406,30 @@ func (h *usersHandlers) removePlatformAdminLogin(login string) error {
 // ---------- Direct Code Archive (.zip / .tar.gz) Upload & Auto-Setup ----------
 
 const (
-	maxArchiveUploadBytes     = 100 << 20 // 100 MB upload limit
-	maxArchiveExtractBytes    = 300 << 20 // 300 MB uncompressed guard
-	maxArchiveExtractFiles    = 12000
+	maxArchiveUploadBytes  = 100 << 20 // 100 MB upload limit
+	maxArchiveExtractBytes = 300 << 20 // 300 MB uncompressed guard
+	maxArchiveExtractFiles = 12000
 )
+
+// projectArchiveUploadMu serializes concurrent archive uploads targeting the
+// same project so double-click / burst uploads never race on destDir swap or
+// .git/.tmh backup restoration.
+var (
+	projectArchiveLocksMu sync.Mutex
+	projectArchiveLocks   = map[string]*sync.Mutex{}
+)
+
+func lockProjectArchiveUpload(storageKey string) func() {
+	projectArchiveLocksMu.Lock()
+	mu, ok := projectArchiveLocks[storageKey]
+	if !ok {
+		mu = &sync.Mutex{}
+		projectArchiveLocks[storageKey] = mu
+	}
+	projectArchiveLocksMu.Unlock()
+	mu.Lock()
+	return mu.Unlock
+}
 
 // resolveUploadedReposDir returns the persistent host-backed root directory for
 // uploaded code archives. It honors WEBUDDY_UPLOADED_REPOS_DIR first, then
@@ -500,6 +520,8 @@ func (h *webuddyEnvHandlers) uploadProjectArchive(c *gin.Context) {
 	// Destination directory OUTSIDE workspaces/ so Webuddy's workspace retention cleaner never sweeps it
 	// and never falls back to os.Getwd() (which would write into /app inside a container).
 	storageKey := projectStorageKey(pid)
+	unlockArchive := lockProjectArchiveUpload(storageKey)
+	defer unlockArchive()
 	baseDir := resolveUploadedReposDir()
 	if err := os.MkdirAll(baseDir, 0o755); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
@@ -700,20 +722,51 @@ func sanitizeProjectSlug(s string) string {
 	return out
 }
 
-func safeArchiveJoin(root, name string) (string, bool) {
-	clean := filepath.Clean(strings.ReplaceAll(name, "\\", "/"))
-	if clean == "." || clean == "" || strings.HasPrefix(clean, "/") || strings.HasPrefix(clean, "..") {
-		return "", false
+func isArchiveOSJunkPart(part string) bool {
+	lower := strings.ToLower(part)
+	return part == "__MACOSX" || lower == ".ds_store" || lower == "thumbs.db" || lower == "desktop.ini" || strings.HasPrefix(part, "._")
+}
+
+func classifyArchivePath(root, name string) (target string, skip bool, err error) {
+	normalized := strings.ReplaceAll(strings.TrimSpace(name), "\\", "/")
+	if normalized == "" || normalized == "." || normalized == "./" {
+		return "", true, nil
+	}
+	if strings.HasPrefix(normalized, "/") {
+		return "", false, fmt.Errorf("安全策略拒绝：压缩包包含非法绝对路径条目 %q", name)
+	}
+	for _, rawPart := range strings.Split(normalized, "/") {
+		if rawPart == ".." {
+			return "", false, fmt.Errorf("安全策略拒绝：压缩包包含非法路径穿越条目 %q", name)
+		}
+	}
+	clean := filepath.Clean(normalized)
+	if clean == "." || clean == "" {
+		return "", true, nil
+	}
+	if strings.HasPrefix(clean, "/") || strings.HasPrefix(clean, "..") {
+		return "", false, fmt.Errorf("安全策略拒绝：压缩包包含非法路径穿越条目 %q", name)
 	}
 	parts := strings.Split(clean, string(filepath.Separator))
 	for _, p := range parts {
-		if p == ".." || p == "__MACOSX" {
-			return "", false
+		if p == ".." {
+			return "", false, fmt.Errorf("安全策略拒绝：压缩包包含非法路径穿越条目 %q", name)
+		}
+		if isArchiveOSJunkPart(p) {
+			return "", true, nil
 		}
 	}
-	target := filepath.Join(root, clean)
-	rel, err := filepath.Rel(root, target)
-	if err != nil || strings.HasPrefix(rel, "..") {
+	target = filepath.Join(root, clean)
+	rel, relErr := filepath.Rel(root, target)
+	if relErr != nil || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
+		return "", false, fmt.Errorf("安全策略拒绝：压缩包包含非法路径穿越条目 %q", name)
+	}
+	return target, false, nil
+}
+
+func safeArchiveJoin(root, name string) (string, bool) {
+	target, skip, err := classifyArchivePath(root, name)
+	if err != nil || skip {
 		return "", false
 	}
 	return target, true
@@ -728,11 +781,14 @@ func extractZipSafe(zipPath, destDir string) (int, error) {
 	var totalBytes int64
 	count := 0
 	for _, f := range r.File {
-		if f.FileInfo().IsDir() || f.Mode()&os.ModeSymlink != 0 {
+		if f.Mode()&os.ModeSymlink != 0 {
 			continue
 		}
-		target, ok := safeArchiveJoin(destDir, f.Name)
-		if !ok {
+		target, skip, pathErr := classifyArchivePath(destDir, f.Name)
+		if pathErr != nil {
+			return count, pathErr
+		}
+		if skip || f.FileInfo().IsDir() {
 			continue
 		}
 		count++
@@ -787,11 +843,14 @@ func extractTarGzSafe(tgzPath, destDir string) (int, error) {
 		if err != nil {
 			return count, err
 		}
-		if hdr.Typeflag != tar.TypeReg {
+		if hdr.Typeflag == tar.TypeSymlink || hdr.Typeflag == tar.TypeLink {
 			continue
 		}
-		target, ok := safeArchiveJoin(destDir, hdr.Name)
-		if !ok {
+		target, skip, pathErr := classifyArchivePath(destDir, hdr.Name)
+		if pathErr != nil {
+			return count, pathErr
+		}
+		if skip || hdr.Typeflag != tar.TypeReg {
 			continue
 		}
 		count++
@@ -852,7 +911,7 @@ func unwrapSingleRootDir(stageDir string) string {
 }
 
 func ensureLocalGitRepo(dir string) string {
-	run := func(args ...string) string {
+	run := func(args ...string) (string, error) {
 		cmd := exec.Command("git", args...)
 		cmd.Dir = dir
 		cmd.Env = append(os.Environ(),
@@ -861,13 +920,13 @@ func ensureLocalGitRepo(dir string) string {
 			"GIT_COMMITTER_NAME=Webuddy",
 			"GIT_COMMITTER_EMAIL=webuddy@local",
 		)
-		out, _ := cmd.CombinedOutput()
-		return strings.TrimSpace(string(out))
+		out, err := cmd.CombinedOutput()
+		return strings.TrimSpace(string(out)), err
 	}
 	firstInit := false
 	if _, err := os.Stat(filepath.Join(dir, ".git")); err != nil {
 		firstInit = true
-		run("init", "-b", "main")
+		_, _ = run("init", "-b", "main")
 	}
 	// Never track internal .tmh KB caches or macOS Finder files in project git history:
 	// tracking .tmh SQLite files causes binary-file patch failures and polluted diffs.
@@ -889,17 +948,23 @@ func ensureLocalGitRepo(dir string) string {
 		_ = os.WriteFile(excludePath, []byte(excludeText), 0o644)
 	}
 	if !firstInit {
-		run("rm", "-r", "-f", "--cached", "--ignore-unmatch", ".tmh")
+		_, _ = run("rm", "-r", "-f", "--cached", "--ignore-unmatch", ".tmh")
 	}
-	head := run("rev-parse", "--short=10", "HEAD")
-	if firstInit || head == "" {
-		run("add", "-A")
-		run("commit", "-m", "init: imported from code archive")
-		return run("rev-parse", "--short=10", "HEAD")
+	head, headErr := run("rev-parse", "--short=10", "HEAD")
+	if firstInit || headErr != nil || head == "" {
+		_, _ = run("add", "-A")
+		_, _ = run("commit", "-m", "init: imported from code archive")
+		if h, err := run("rev-parse", "--short=10", "HEAD"); err == nil {
+			return h
+		}
+		return ""
 	}
-	if status := run("status", "--porcelain"); status != "" {
-		run("add", "-A")
-		run("commit", "-m", "update: re-imported from code archive")
+	if status, _ := run("status", "--porcelain"); status != "" {
+		_, _ = run("add", "-A")
+		_, _ = run("commit", "-m", "update: re-imported from code archive")
 	}
-	return run("rev-parse", "--short=10", "HEAD")
+	if h, err := run("rev-parse", "--short=10", "HEAD"); err == nil {
+		return h
+	}
+	return ""
 }

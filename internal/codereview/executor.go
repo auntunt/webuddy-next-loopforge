@@ -481,6 +481,33 @@ type RunAutomatedReviewInput struct {
 	Async          bool   `json:"async,omitempty"`
 }
 
+// looksLikeUnifiedDiff performs a lightweight structural check so plain chat
+// prose or arbitrary text pasted into the diff field is rejected immediately
+// instead of spawning a CLI reviewer and timing out.
+func looksLikeUnifiedDiff(diff string) bool {
+	hasMinusHeader := false
+	hasPlusHeader := false
+	for _, line := range strings.Split(diff, "\n") {
+		line = strings.TrimSuffix(line, "\r")
+		if strings.HasPrefix(line, "diff --git ") ||
+			strings.HasPrefix(line, "@@ ") ||
+			strings.HasPrefix(line, "GIT binary patch") ||
+			(strings.HasPrefix(line, "Binary files ") && strings.HasSuffix(line, " differ")) {
+			return true
+		}
+		if strings.HasPrefix(line, "--- ") {
+			hasMinusHeader = true
+		}
+		if strings.HasPrefix(line, "+++ ") {
+			hasPlusHeader = true
+		}
+		if hasMinusHeader && hasPlusHeader {
+			return true
+		}
+	}
+	return false
+}
+
 // ProgressFunc receives live batch progress updates during automated review.
 type ProgressFunc func(completed, total int, currentHeader string)
 
@@ -607,6 +634,12 @@ func (s *Service) RunAutomatedReviewWithProgress(ctx context.Context, input RunA
 
 	if strings.TrimSpace(diff) == "" {
 		return domain.CodeReviewRecord{}, apperr.New(apperr.Invalid, "请提供 Unified Diff 或指定有改动的本地 Git 仓库")
+	}
+	if len(diff) > 10<<20 {
+		return domain.CodeReviewRecord{}, apperr.New(apperr.Invalid, "Unified Diff 体积超过 10MB 上限，请按模块拆分后再审查")
+	}
+	if repoPath == "" && !looksLikeUnifiedDiff(diff) {
+		return domain.CodeReviewRecord{}, apperr.New(apperr.Invalid, "提交的内容不是有效的 Unified Diff（请粘贴 git diff 输出，需包含 diff --git、---/+++ 或 @@ 变更块，请勿直接粘贴聊天文本）")
 	}
 
 	batches := PackDiffParts(diff, PartSize)
@@ -740,16 +773,32 @@ func (s *Service) RunAutomatedReviewWithProgress(ctx context.Context, input RunA
 
 	// Round 2+ zero-token SHA256 reuse: batches identical to a previously passed
 	// part whose changed files are NOT referenced in prevBlocking are inherited directly.
-	// If any prevBlocking item is generic (mentions no file path), disable reuse for safety.
+	// If any prevBlocking item does not reference an actual changed file in this diff
+	// (e.g., generic feedback such as "v2.0 缺少权限/审计校验", or a file deleted to evade
+	// review), disable reuse for safety so every batch is re-reviewed.
 	prevPassedSHA := map[string]bool{}
 	blockingJoined := strings.ToLower(strings.Join(prevBlocking, "\n"))
+	allDiffFiles := ExtractChangedFilesFromDiff(diff)
+	blockingMentionsDiffFile := func(lower string) bool {
+		for _, f := range allDiffFiles {
+			fl := strings.ToLower(strings.TrimSpace(f))
+			base := strings.ToLower(filepath.Base(fl))
+			if fl != "" && strings.Contains(lower, fl) {
+				return true
+			}
+			if len(base) >= 3 && strings.Contains(base, ".") && strings.Contains(lower, base) {
+				return true
+			}
+		}
+		return false
+	}
 	genericBlocking := false
 	for _, pb := range prevBlocking {
 		lower := strings.ToLower(strings.TrimSpace(pb))
 		if lower == "" {
 			continue
 		}
-		if !strings.ContainsAny(lower, "/.") {
+		if !blockingMentionsDiffFile(lower) {
 			genericBlocking = true
 			break
 		}

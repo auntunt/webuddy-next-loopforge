@@ -155,6 +155,9 @@ func (d deps) requestUserWithTokenPolicy(r *http.Request, allowBearer bool) (*au
 			token, valid := d.repo.ActiveAPITokenByHash(hex.EncodeToString(sum[:]), time.Now().UTC())
 			if valid {
 				if stored, exists := d.repo.User(token.UserID); exists {
+					if d.isUserDisabled(stored.ID, stored.LoginName) {
+						return nil, "", tokenScopePolicy{}, false
+					}
 					pol := tokenScopePolicy{ProjectIDs: token.ProjectIDs, Scopes: token.Scopes}
 					if len(pol.ProjectIDs) == 0 && len(pol.Scopes) == 0 {
 						pol = defaultMCPv2Store.getTokenPolicy(token.ID)
@@ -167,6 +170,10 @@ func (d deps) requestUserWithTokenPolicy(r *http.Request, allowBearer bool) (*au
 	}
 	cookie, err := r.Cookie(authCookieName)
 	if err != nil || cookie.Value == "" {
+		u, ok := d.previewLocalAuthUser()
+		return u, "", tokenScopePolicy{}, ok
+	}
+	if d.isSessionRevoked(cookie.Value) {
 		u, ok := d.previewLocalAuthUser()
 		return u, "", tokenScopePolicy{}, ok
 	}
@@ -185,6 +192,9 @@ func (d deps) requestUserWithTokenPolicy(r *http.Request, allowBearer bool) (*au
 		user.ChineseName = stored.ChineseName
 		user.DeptID = stored.DeptID
 		user.DeptName = stored.DeptName
+	}
+	if d.isUserDisabled(user.ID, user.LoginName) {
+		return nil, "", tokenScopePolicy{}, false
 	}
 	return user, "", tokenScopePolicy{}, true
 }

@@ -307,8 +307,11 @@ func extractZipArchive(zipPath, destDir string) (int, error) {
 		if f.FileInfo().Mode()&os.ModeSymlink != 0 {
 			continue
 		}
-		target, ok := kbSafeArchiveJoin(destDir, f.Name)
-		if !ok {
+		target, skip, pathErr := classifyArchivePath(destDir, f.Name)
+		if pathErr != nil {
+			return fileCount, pathErr
+		}
+		if skip {
 			continue
 		}
 		if f.FileInfo().IsDir() {
@@ -373,8 +376,11 @@ func extractTarGzArchive(tarPath, destDir string) (int, error) {
 		if hdr.Typeflag == tar.TypeSymlink || hdr.Typeflag == tar.TypeLink {
 			continue
 		}
-		target, ok := kbSafeArchiveJoin(destDir, hdr.Name)
-		if !ok {
+		target, skip, pathErr := classifyArchivePath(destDir, hdr.Name)
+		if pathErr != nil {
+			return fileCount, pathErr
+		}
+		if skip {
 			continue
 		}
 		if hdr.Typeflag == tar.TypeDir {

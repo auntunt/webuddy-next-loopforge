@@ -49,6 +49,7 @@ type deps struct {
 	api        http.Handler
 	// passwordAttempts is this server's brute-force budget (auth_password.go).
 	passwordAttempts *passwordLimiter
+	revokedSessions  *sessionRevocationStore
 	envProber        *envprobe.ProbeManager
 	runnerProfiles   *stdsync.Map
 	runnerControls   *runnerControlHub
@@ -142,6 +143,7 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 		sync:             syncSvc,
 		authClient:       auth.NewClientFromEnv(),
 		passwordAttempts: newPasswordLimiter(),
+		revokedSessions:  newSessionRevocationStore(),
 		envProber:        envprobe.NewProbeManager(envprobe.DefaultProbeTTL),
 		runnerProfiles:   &stdsync.Map{},
 	}

@@ -279,12 +279,22 @@ func (h issuesHandlers) issues(c *gin.Context) {
 				v.AssigneeUserID = current.ID
 			}
 		}
+		v.ProjectID = strings.TrimSpace(v.ProjectID)
+		v.Title = strings.TrimSpace(v.Title)
 		if v.ProjectID == "" || v.Title == "" {
 			c.JSON(400, map[string]string{"error": "projectId and title are required"})
 			return
 		}
+		if len([]rune(v.Title)) > 500 {
+			c.JSON(400, map[string]string{"error": "需求标题不能超过 500 个字符"})
+			return
+		}
+		v.Status = strings.TrimSpace(v.Status)
 		if v.Status == "" {
 			v.Status = "backlog"
+		} else if !isValidIssueStatus(v.Status) && !(found && v.Status == existing.Status) {
+			c.JSON(400, map[string]string{"error": "无效的需求状态: " + v.Status})
+			return
 		}
 		if v.Priority == "" {
 			v.Priority = "medium"
@@ -550,6 +560,15 @@ func (h issuesHandlers) appendStoredOperation(c *gin.Context, issueID, action, d
 	}
 	saved, _ := h.repo.Issue(issueID)
 	return saved, nil
+}
+
+func isValidIssueStatus(status string) bool {
+	switch status {
+	case "backlog", "todo", "in_progress", "in_review", "done", "closed", "blocked", "cancelled":
+		return true
+	default:
+		return false
+	}
 }
 
 func issueStatusName(status string) string {
