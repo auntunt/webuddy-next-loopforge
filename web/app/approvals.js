@@ -323,6 +323,132 @@ async function relaunchRunWithCurrentRepo(runId,issueId,btn){
     if(btn)btn.disabled=false;
   }
 }
+function failedNodeRemediationPlans(runId,node,nr){
+  const run=cachedRun(runId);
+  const projectId=run?.executionContext?.projectId||run?.workflowSnapshot?.projectId||'';
+  const project=(state.data.projects||[]).find(p=>p.id===projectId);
+  const gate=nr?.gateResult;
+  const raw=[gate?.reason,gate?.summary,nr?.error,...(gate?.findings||[]).map(f=>`${f.title||''} ${f.evidence||''}`)].filter(Boolean).join('\n');
+  const lower=raw.toLowerCase();
+  const plans=[];
+  let diagnosis='';
+
+  const isNetworkBlocked=/eai_again|enotfound|无法解析|dns|etimedout|本地服务监听.*拒绝|eperm.*listen/.test(lower);
+  const isMissingDeps=/cannot find module|module_not_found|exit 127|退出码 127|command not found|缺失|vue-cli-service/.test(lower);
+  const isPortBusy=/eaddrinuse|address already in use|端口.*占用/.test(lower);
+  const isGitAuth=/checkout is missing|not a git repository|authentication failed|permission denied|403|401/.test(lower);
+
+  if(isNetworkBlocked){
+    diagnosis='检测到执行沙箱屏蔽了外网 DNS 或本机端口监听，导致依赖安装、远端推送或本地服务启动受阻。';
+    if(project&&!project.fullAutonomy){
+      plans.push({
+        id:'enable-autonomy-retry',
+        primary:true,
+        label:`⚡ 一键开启「${project.name||project.id}」全托管模式（放开网络与监听）并重跑`,
+        action:'enable_autonomy_retry',
+        projectId:project.id,
+        context:'已为本项目开启全托管自主模式并放开沙箱外网与本机监听权限；请直接执行依赖安装（若官方源慢自动切 https://registry.npmmirror.com）、完成构建与验证，并推送独立工作分支。'
+      });
+    }else{
+      plans.push({
+        id:'mirror-retry',
+        primary:true,
+        label:'🔧 自动切换镜像源重试依赖安装与构建',
+        action:'apply_context_retry',
+        context:'检测到外网/DNS 抖动，请使用国内镜像源 `npm install --registry=https://registry.npmmirror.com --no-audit --no-fund` 重试依赖安装并完成构建验证；若远端推送仍受限于网络，保留完整本地提交与 patch 产物由控制面代为交付。'
+      });
+    }
+    plans.push({
+      id:'accept-static-retry',
+      primary:false,
+      label:'📋 仅按本地提交与静态检查交付（跳过联网装包）',
+      action:'apply_context_retry',
+      context:'当前执行机处于离线/受限网络环境，无法联网安装依赖或直连远端 Git；请基于已完成的本地分支提交、静态语法与 diff 校验结果直接总结交付物并提交 pass（后续由控制面代推 PR）。'
+    });
+  }else if(isMissingDeps){
+    diagnosis='工作区尚未安装项目依赖（node_modules 或构建 CLI 缺失）。';
+    plans.push({
+      id:'install-deps-retry',
+      primary:true,
+      label:'🔧 自动填入「先安装依赖（含镜像源回退）再构建验证」并重跑',
+      action:'apply_context_retry',
+      context:'请先在仓库目录执行 `npm install --no-audit --no-fund`（若遇网络慢则加 `--registry=https://registry.npmmirror.com`）补齐缺失依赖，再重新执行构建与测试验证后提交 pass。'
+    });
+  }else if(isPortBusy){
+    diagnosis='本地测试服务默认端口已被占用，导致验收服务启动失败。';
+    plans.push({
+      id:'random-port-retry',
+      primary:true,
+      label:'🔧 自动填入「改用随机空闲端口启动验收」并重跑',
+      action:'apply_context_retry',
+      context:'默认端口已被占用，请改用随机空闲端口（如 PORT=39123 或 PORT=0）启动本地服务完成测试验收，结束后清理临时进程并提交 pass。'
+    });
+  }else if(isGitAuth){
+    diagnosis='代码仓库拉取或鉴权失败，通常是 Git 访问令牌缺失、过期或仓库地址仅本机可达。';
+    plans.push({
+      id:'open-git-settings',
+      primary:true,
+      label:'🔑 前往配置 Git 凭证',
+      action:'open_settings'
+    });
+  }else{
+    diagnosis='AI 已定位到具体失败原因与证据，你可以一键应用最小修复指令重跑，或打回上游实现节点修正。';
+    plans.push({
+      id:'smart-fix-retry',
+      primary:true,
+      label:'✨ 一键填入 AI 根因修复指引并重跑',
+      action:'apply_context_retry',
+      context:'请阅读本次失败原因、证据与工作区报告，直接针对根因实施最小代码修复、重新运行验证命令确认通过后提交 pass。'
+    });
+  }
+  return {diagnosis,plans};
+}
+function failedNodeRemediationHTML(runId,node,nr){
+  const {diagnosis,plans}=failedNodeRemediationPlans(runId,node,nr);
+  if(!plans.length)return '';
+  const btns=plans.map(p=>`<button type="button" class="button ${p.primary?'primary':'ghost'} small" data-remediate-plan="${escapeHTML(p.action)}" data-run-id="${escapeHTML(runId)}" data-project-id="${escapeHTML(p.projectId||'')}" data-context="${escapeHTML(p.context||'')}">${escapeHTML(p.label)}</button>`).join('');
+  return `<div class="callout-section" style="margin-top:10px;padding:10px 12px;border-radius:10px;background:rgba(79,70,229,.06);border:1px solid rgba(79,70,229,.22)"><strong class="callout-label" style="color:#4338ca">💡 AI 诊断与一键调整方案</strong><p class="callout-text" style="margin:4px 0 8px">${escapeHTML(diagnosis)}</p><div class="ap-buttons" style="flex-wrap:wrap;gap:8px;margin-top:0">${btns}</div></div>`;
+}
+async function executeRemediationPlan(btn){
+  const action=btn?.dataset?.remediatePlan||'';
+  const runId=btn?.dataset?.runId||'';
+  const projectId=btn?.dataset?.projectId||'';
+  const context=btn?.dataset?.context||'';
+  if(!action)return;
+  if(action==='open_settings'){
+    if(typeof openPersonalSettings==='function')openPersonalSettings();
+    else if(typeof switchView==='function')switchView('settings');
+    return;
+  }
+  if(btn)btn.disabled=true;
+  try{
+    if(action==='enable_autonomy_retry'&&projectId){
+      const proj=(state.data.projects||[]).find(p=>p.id===projectId);
+      if(proj){
+        const saved=await api('/api/projects',{method:'PUT',body:JSON.stringify({...proj,fullAutonomy:true})});
+        if(saved&&saved.id){
+          const idx=(state.data.projects||[]).findIndex(p=>p.id===saved.id);
+          if(idx>=0)state.data.projects[idx]=saved;
+        }
+        toast(`已为「${proj.name||projectId}」开启全托管模式（放开网络与监听权限）`,'ok');
+      }
+    }
+    if(action==='enable_autonomy_retry'||action==='apply_context_retry'){
+      const root=btn.closest('[data-human-context-root]');
+      const ta=root?.querySelector('textarea[data-human-context]');
+      if(ta&&context){
+        ta.value=context;
+        const details=ta.closest('details');
+        if(details)details.open=true;
+      }
+      await resumeRun(runId,btn);
+    }
+  }catch(e){
+    toast(e.message||'应用调整方案失败','err');
+  }finally{
+    if(btn)btn.disabled=false;
+  }
+}
 function failedNodeRecoveryCalloutHTML(runId,node,nr){
   const nodeTitle=escapeHTML(node?.name||node?.id||'当前节点');
   const gate=nr?.gateResult;
@@ -355,6 +481,7 @@ function failedNodeRecoveryCalloutHTML(runId,node,nr){
     : (defaultTarget
       ? '重跑当前节点不会修改上游代码；若需上游节点根据上述失败证据直接修复代码，请点击「打回修复」。'
       : '补充信息后只会重跑当前节点及其下游；已成功的上游步骤不会重跑。');
+  sections.push(failedNodeRemediationHTML(runId,node,nr));
   sections.push(`<p class="callout-hint">${hint}</p>`);
   const field=isScript?'':humanContextFieldHTML();
   const buttons=isScript

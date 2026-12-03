@@ -1299,7 +1299,7 @@ function renderRunDetail(r){
   const headerActions=host.querySelector('.run-header-actions');if(r.status==='running'&&headerActions)headerActions.querySelector('[data-cancel-run]')?.insertAdjacentHTML('beforebegin','<button class="button ghost small" data-pause-run>暂停运行</button>');
   const nonSOP=r.kind==='workspace'||runIsGroupMode(r);
   if(nonSOP){
-    host.querySelectorAll('[data-open-flow],[data-pause-run],[data-resume-run],[data-refresh-run-sop],[data-rerun-from-here],[data-pass-node],[data-approve],[data-reject],[data-reject-failed],[data-reject-target],[data-relaunch-new-repo],[data-retry-node],[data-decline-retry]').forEach(el=>el.remove());
+    host.querySelectorAll('[data-open-flow],[data-pause-run],[data-resume-run],[data-refresh-run-sop],[data-rerun-from-here],[data-pass-node],[data-approve],[data-reject],[data-reject-failed],[data-reject-target],[data-relaunch-new-repo],[data-remediate-plan],[data-retry-node],[data-decline-retry]').forEach(el=>el.remove());
     if(runIsGroupMode(r))host.querySelector('[data-cancel-run]')?.remove();
   }
   const waitId=waitingNodeId(r);
@@ -1339,6 +1339,7 @@ function renderRunDetail(r){
   host.querySelectorAll('[data-reject-failed]').forEach(b=>b.onclick=()=>rejectFailedNodeToUpstream(b.dataset.rejectFailed,b.dataset.node,b));
   host.querySelectorAll('[data-reject-target]').forEach(sel=>sel.onchange=()=>{const root=sel.closest('[data-human-context-root]');const btn=root?.querySelector('[data-reject-failed]');if(btn){btn.dataset.target=sel.value;const label=(sel.options[sel.selectedIndex]?.textContent||'').replace(/^打回：/,'');btn.textContent=`带着失败意见打回「${label||sel.value}」修复`}});
   host.querySelectorAll('[data-relaunch-new-repo]').forEach(b=>b.onclick=()=>relaunchRunWithCurrentRepo(b.dataset.relaunchNewRepo,b.dataset.issueId,b));
+  host.querySelectorAll('[data-remediate-plan]').forEach(b=>b.onclick=()=>executeRemediationPlan(b));
   host.querySelectorAll('[data-jump-run-tab]').forEach(b=>b.onclick=()=>{host.querySelector(`[data-run-tab="${CSS.escape(b.dataset.jumpRunTab)}"]`)?.click()});
   host.dataset.runId=r.id;host.dataset.nodeId=state.selectedRunNode||'';host.dataset.controlSignature=runControlSignature(r);
   paintRunActivationProgress(r.id);
