@@ -375,6 +375,7 @@ func (h issuesHandlers) issues(c *gin.Context) {
 			return
 		}
 		stored, _ := h.repo.Issue(v.ID)
+		defaultEventHub.publish("issue_changed", stored.ProjectID, stored.ID)
 		h.writeIssueView(c, 200, stored)
 		return
 	}

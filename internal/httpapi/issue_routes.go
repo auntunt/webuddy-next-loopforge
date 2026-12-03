@@ -327,6 +327,10 @@ func (h issuesHandlers) dispatchIssueRoute(c *gin.Context, issue domain.Issue) {
 		detail = "重新运行 SOP"
 	}
 	_, _ = h.appendStoredOperation(c, issue.ID, "dispatch", detail)
+	defaultEventHub.publish("issue_changed", issue.ProjectID, issue.ID)
+	if strings.TrimSpace(task.RunID) != "" {
+		defaultEventHub.publish("run_changed", issue.ProjectID, task.RunID)
+	}
 	c.JSON(201, publicTask(task))
 }
 
@@ -351,6 +355,9 @@ func (h issuesHandlers) deleteIssue(c *gin.Context, issue domain.Issue) {
 	}
 	if err == nil {
 		err = h.repo.DeleteIssueAfterRunCleanup(issue.ID, mode)
+	}
+	if err == nil {
+		defaultEventHub.publish("issue_changed", issue.ProjectID, issue.ID)
 	}
 	if err != nil {
 		switch {

@@ -181,6 +181,11 @@ func (h *runsHandlers) runs(c *gin.Context) {
 			respond(c, err)
 			return
 		}
+		pubPID := strings.TrimSpace(v.ExecutionContext.ProjectID)
+		if pubPID == "" {
+			pubPID = strings.TrimSpace(req.ProjectID)
+		}
+		defaultEventHub.publish("run_changed", pubPID, v.ID)
 		c.JSON(201, publicRun(v, false))
 		return
 	}
@@ -260,9 +265,17 @@ func (h *runsHandlers) run(c *gin.Context) {
 			c.JSON(200, publicRun(v, false))
 			return
 		}
+		var runBeforeDelete domain.Run
+		var hasBeforeDelete bool
+		if h.repo != nil {
+			runBeforeDelete, hasBeforeDelete = h.repo.RunState(id)
+		}
 		if err := h.engine.DeleteRun(id); err != nil {
 			respond(c, err)
 			return
+		}
+		if hasBeforeDelete {
+			defaultEventHub.publish("run_changed", runProjectIDForEvent(runBeforeDelete), id)
 		}
 		c.JSON(200, map[string]string{"status": "deleted"})
 	case "/api/runs/:id/telemetry":
@@ -351,7 +364,11 @@ func (h *runsHandlers) run(c *gin.Context) {
 			if rejectBlockedIssueRun(h.deps, c, id) {
 				return
 			}
-			respond(c, h.engine.Approve(id, req.NodeID, req.Context, decisionExpectation(req.NodeID, req.Expected)...))
+			err := h.engine.Approve(id, req.NodeID, req.Context, decisionExpectation(req.NodeID, req.Expected)...)
+			if err == nil {
+				h.publishRunEvent("approval_changed", id)
+			}
+			respond(c, err)
 		}
 	case "/api/runs/:id/reject":
 		var req domain.RejectRequest
@@ -359,7 +376,11 @@ func (h *runsHandlers) run(c *gin.Context) {
 			if rejectBlockedIssueRun(h.deps, c, id) {
 				return
 			}
-			respond(c, h.engine.Reject(id, req, decisionExpectation(req.NodeID, req.Expected)...))
+			err := h.engine.Reject(id, req, decisionExpectation(req.NodeID, req.Expected)...)
+			if err == nil {
+				h.publishRunEvent("approval_changed", id)
+			}
+			respond(c, err)
 		}
 	case "/api/runs/:id/retry":
 		var req domain.HumanDecision
@@ -370,19 +391,35 @@ func (h *runsHandlers) run(c *gin.Context) {
 			if h.prepareRunActivationWorkspace(c, id) {
 				return
 			}
-			respond(c, h.engine.RetryContext(c.Request.Context(), id, req.NodeID, req.Reason, req.Context, decisionExpectation(req.NodeID, req.Expected)...))
+			err := h.engine.RetryContext(c.Request.Context(), id, req.NodeID, req.Reason, req.Context, decisionExpectation(req.NodeID, req.Expected)...)
+			if err == nil {
+				h.publishRunEvent("run_changed", id)
+			}
+			respond(c, err)
 		}
 	case "/api/runs/:id/decline-retry":
 		var req struct {
 			NodeID string `json:"nodeId"`
 		}
 		if decode(c, &req) {
-			respond(c, h.engine.DeclineRetry(id, req.NodeID))
+			err := h.engine.DeclineRetry(id, req.NodeID)
+			if err == nil {
+				h.publishRunEvent("run_changed", id)
+			}
+			respond(c, err)
 		}
 	case "/api/runs/:id/cancel":
-		respond(c, h.engine.Cancel(id))
+		err := h.engine.Cancel(id)
+		if err == nil {
+			h.publishRunEvent("run_changed", id)
+		}
+		respond(c, err)
 	case "/api/runs/:id/pause":
-		respond(c, h.engine.Pause(id))
+		err := h.engine.Pause(id)
+		if err == nil {
+			h.publishRunEvent("run_changed", id)
+		}
+		respond(c, err)
 	case "/api/runs/:id/resume":
 		var req domain.HumanDecision
 		if decode(c, &req) {
@@ -392,20 +429,49 @@ func (h *runsHandlers) run(c *gin.Context) {
 			if h.prepareRunActivationWorkspace(c, id) {
 				return
 			}
-			respond(c, h.engine.ResumePausedContext(c.Request.Context(), id, req.Context))
+			err := h.engine.ResumePausedContext(c.Request.Context(), id, req.Context)
+			if err == nil {
+				h.publishRunEvent("run_changed", id)
+			}
+			respond(c, err)
 		}
 	case "/api/runs/:id/refresh-sop":
-		respond(c, h.engine.RefreshRunSOP(id))
+		err := h.engine.RefreshRunSOP(id)
+		if err == nil {
+			h.publishRunEvent("run_changed", id)
+		}
+		respond(c, err)
 	case "/api/runs/:id/pass":
 		var req domain.HumanDecision
 		if decode(c, &req) {
 			if rejectBlockedIssueRun(h.deps, c, id) {
 				return
 			}
-			respond(c, h.engine.Pass(id, req.NodeID, req.Context))
+			err := h.engine.Pass(id, req.NodeID, req.Context)
+			if err == nil {
+				h.publishRunEvent("approval_changed", id)
+			}
+			respond(c, err)
 		}
 	default:
 		c.Status(http.StatusNotFound)
+	}
+}
+
+func runProjectIDForEvent(run domain.Run) string {
+	pid := strings.TrimSpace(run.ExecutionContext.ProjectID)
+	if pid == "" {
+		pid = strings.TrimSpace(run.WorkflowSnapshot.ProjectID)
+	}
+	return pid
+}
+
+func (h *runsHandlers) publishRunEvent(kind, runID string) {
+	if h == nil || h.repo == nil {
+		return
+	}
+	if r, ok := h.repo.RunState(runID); ok {
+		defaultEventHub.publish(kind, runProjectIDForEvent(r), runID)
 	}
 }
 

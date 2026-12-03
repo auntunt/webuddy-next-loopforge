@@ -441,6 +441,8 @@
       es.addEventListener('run_changed', onPush);
       es.addEventListener('group_message', onPush);
       es.addEventListener('approval_changed', onPush);
+      es.addEventListener('issue_changed', onPush);
+      es.addEventListener('workflow_changed', onPush);
       es.onerror = () => {
         sseConnected = false;
         try { es.close(); } catch (_) {}

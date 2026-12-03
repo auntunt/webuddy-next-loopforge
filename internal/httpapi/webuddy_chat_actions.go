@@ -411,6 +411,7 @@ func (h *webuddyEnvHandlers) sopQuickCreate(c *gin.Context) {
 	if !wf.Generic {
 		_ = defaultTenantStore.bindWorkflowTenant(wf.ID, h.currentActiveTenant(c.Request))
 	}
+	defaultEventHub.publish("workflow_changed", wf.ProjectID, wf.ID)
 	c.JSON(http.StatusOK, gin.H{
 		"ok":       true,
 		"workflow": wf,

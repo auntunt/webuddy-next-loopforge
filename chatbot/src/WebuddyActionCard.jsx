@@ -1,5 +1,19 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { api } from "./api";
+import {
+  findSyncedIssueState,
+  findSyncedSopState,
+  formatElapsedSeconds,
+  getProjectCardLink,
+  getRunStatusMeta,
+  normalizeMatchText,
+  notifyParentTasksChanged,
+  recordProjectIssue,
+  recordProjectRun,
+  recordProjectWorkflow,
+  refreshProjectActionState,
+  useProjectActionState,
+} from "./projectActionSync";
 
 export default function WebuddyActionCard(props) {
   if (props?.spec?.type === "issue_confirm") {
@@ -32,60 +46,216 @@ function jumpParentHash(hash) {
   window.location.hash = hash;
 }
 
+function useLiveNow(active) {
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    if (!active) return undefined;
+    setNowMs(Date.now());
+    const tick = () => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      setNowMs(Date.now());
+    };
+    const timer = setInterval(tick, 1000);
+    return () => clearInterval(timer);
+  }, [active]);
+  return nowMs;
+}
+
+function formatIssueStatusLabel(status) {
+  switch (String(status || "").toLowerCase()) {
+    case "in_progress":
+      return "进行中";
+    case "in_review":
+      return "待验收";
+    case "done":
+      return "已完成";
+    case "closed":
+      return "已关闭";
+    case "blocked":
+      return "已受阻";
+    case "cancelled":
+    case "canceled":
+      return "已取消";
+    case "todo":
+    case "backlog":
+      return "待处理";
+    default:
+      return "";
+  }
+}
+
+function resolveRunSopName(run, sops = []) {
+  if (!run) return "SOP";
+  if (run.workflowSnapshot?.name) return run.workflowSnapshot.name;
+  if (run.workflowName) return run.workflowName;
+  const matched = (sops || []).find((w) => w && w.id === run.workflowId);
+  if (matched?.name) return matched.name;
+  return run.workflowId || "SOP";
+}
+
+function runToneColors(tone) {
+  switch (tone) {
+    case "running":
+      return {
+        dot: "#4f46e5",
+        border: "rgba(99, 102, 241, 0.42)",
+        bg: "linear-gradient(180deg, rgba(238, 242, 255, 0.94), rgba(255, 255, 255, 0.98))",
+        badgeBg: "#e0e7ff",
+        badgeColor: "#3730a3",
+      };
+    case "warning":
+      return {
+        dot: "#d97706",
+        border: "rgba(217, 119, 6, 0.42)",
+        bg: "linear-gradient(180deg, rgba(255, 251, 235, 0.96), rgba(255, 255, 255, 0.98))",
+        badgeBg: "#fef3c7",
+        badgeColor: "#92400e",
+      };
+    case "error":
+      return {
+        dot: "#dc2626",
+        border: "rgba(220, 38, 38, 0.38)",
+        bg: "linear-gradient(180deg, rgba(254, 242, 242, 0.94), rgba(255, 255, 255, 0.98))",
+        badgeBg: "#fee2e2",
+        badgeColor: "#991b1b",
+      };
+    case "muted":
+      return {
+        dot: "#64748b",
+        border: "rgba(148, 163, 184, 0.45)",
+        bg: "linear-gradient(180deg, rgba(248, 250, 252, 0.96), rgba(255, 255, 255, 0.98))",
+        badgeBg: "#e2e8f0",
+        badgeColor: "#475569",
+      };
+    default:
+      return {
+        dot: "#16a34a",
+        border: "rgba(22, 163, 74, 0.4)",
+        bg: "linear-gradient(180deg, rgba(240, 253, 244, 0.94), rgba(255, 255, 255, 0.98))",
+        badgeBg: "#dcfce7",
+        badgeColor: "#15803d",
+      };
+  }
+}
+
+function ActiveProjectSopBanner({ run, sops, nowMs }) {
+  if (!run) return null;
+  const meta = getRunStatusMeta(run);
+  const sopName = resolveRunSopName(run, sops);
+  const elapsed = meta.running ? formatElapsedSeconds(run.createdAt, nowMs) : "";
+  const targetHash = meta.waiting
+    ? "#/approvals"
+    : `#/runs/${encodeURIComponent(run.id)}`;
+  return (
+    <div
+      data-testid="project-active-sop-banner"
+      style={{
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "space-between",
+        gap: 8,
+        flexWrap: "wrap",
+        marginBottom: 10,
+        padding: "7px 10px",
+        borderRadius: 9,
+        background: meta.waiting ? "#fffbeb" : "#eff6ff",
+        border: meta.waiting ? "1px solid #fcd34d" : "1px solid #bfdbfe",
+        fontSize: 12,
+        color: meta.waiting ? "#92400e" : "#1e3a8a",
+      }}
+    >
+      <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+        <span
+          style={{
+            width: 8,
+            height: 8,
+            borderRadius: "50%",
+            background: meta.waiting ? "#d97706" : "#2563eb",
+            display: "inline-block",
+            flexShrink: 0,
+          }}
+        />
+        <span>
+          当前项目同步状态：<strong>{sopName}</strong> · {meta.label}
+          {elapsed ? ` · ${elapsed}` : ""}
+        </span>
+      </span>
+      <button
+        type="button"
+        onClick={() => jumpParentHash(targetHash)}
+        style={{
+          appearance: "none",
+          border: meta.waiting ? "1px solid #f59e0b" : "1px solid #93c5fd",
+          borderRadius: 7,
+          padding: "3px 9px",
+          fontSize: 11.5,
+          fontWeight: 600,
+          cursor: "pointer",
+          background: "#ffffff",
+          color: meta.waiting ? "#b45309" : "#1d4ed8",
+        }}
+      >
+        {meta.waiting ? "前往确认 ↗" : "查看进度 ↗"}
+      </button>
+    </div>
+  );
+}
+
 function IssueConfirmCard({ spec = null, projectId = "" }) {
   const targetProjectId = (spec && spec.projectId) || projectId || "";
   const [title, setTitle] = useState((spec && spec.title) || "");
   const [description, setDescription] = useState((spec && spec.description) || "");
-  const [sops, setSops] = useState([]);
-  const [repos, setRepos] = useState([]);
   const [workflowId, setWorkflowId] = useState((spec && spec.suggestedSopId) || "");
   const [repositoryId, setRepositoryId] = useState("");
-  const [loadingMeta, setLoadingMeta] = useState(true);
   const [submitting, setSubmitting] = useState(false);
-  const [createdIssue, setCreatedIssue] = useState(null);
-  const [startedRun, setStartedRun] = useState(null);
   const [error, setError] = useState("");
+
+  const projectState = useProjectActionState(targetProjectId);
+  const sops = projectState.workflows;
+  const repos = projectState.repositories;
+  const loadingMeta = !projectState.loaded && projectState.loading;
 
   const impactedModules = Array.isArray(spec?.impactedModules)
     ? spec.impactedModules.filter(Boolean)
     : [];
 
   useEffect(() => {
-    let active = true;
-    api("/api/bootstrap")
-      .then((boot) => {
-        if (!active) return;
-        const allWfs = Array.isArray(boot?.workflows) ? boot.workflows : [];
-        const usableSops = allWfs.filter(
-          (w) =>
-            (w.status === "published" || !w.status) &&
-            (w.generic || w.shared || !targetProjectId || w.projectId === targetProjectId)
-        );
-        setSops(usableSops);
-        const allRepos = Array.isArray(boot?.repositories) ? boot.repositories : [];
-        const projRepos = targetProjectId
-          ? allRepos.filter((r) => r.projectId === targetProjectId)
-          : allRepos;
-        setRepos(projRepos);
-        if (projRepos.length > 0) {
-          setRepositoryId(projRepos[0].id);
+    if (repos.length > 0 && !repos.some((r) => r.id === repositoryId)) {
+      setRepositoryId(repos[0].id);
+    }
+    if (!workflowId && sops.length > 0) {
+      if (spec?.suggestedSopId) {
+        const matched = sops.find((w) => w.id === spec.suggestedSopId);
+        if (matched) {
+          setWorkflowId(matched.id);
+          return;
         }
-        if (spec?.suggestedSopId) {
-          const matched = usableSops.find((w) => w.id === spec.suggestedSopId);
-          if (matched) setWorkflowId(matched.id);
-        } else if (usableSops.length > 0) {
-          const pstackDef = usableSops.find((w) => w.id === "pstack-verifiable-delivery");
-          if (pstackDef) setWorkflowId(pstackDef.id);
-        }
-      })
-      .catch(() => {})
-      .finally(() => {
-        if (active) setLoadingMeta(false);
-      });
-    return () => {
-      active = false;
-    };
-  }, [targetProjectId, spec?.suggestedSopId]);
+      }
+      const pstackDef = sops.find((w) => w.id === "pstack-verifiable-delivery");
+      if (pstackDef) setWorkflowId(pstackDef.id);
+    }
+  }, [repos, repositoryId, sops, workflowId, spec?.suggestedSopId]);
+
+  const cardKey = normalizeMatchText(spec?.issueId || spec?.title)
+    ? `issue:${normalizeMatchText(spec?.issueId || spec?.title)}`
+    : "";
+  const savedLink = cardKey ? getProjectCardLink(targetProjectId, cardKey) : null;
+  const synced = findSyncedIssueState(projectState, {
+    spec,
+    currentTitle: title,
+    workflowId,
+    link: savedLink,
+  });
+
+  const createdIssue = synced.issue;
+  const startedRun = synced.run;
+  const activeProjectRun = !startedRun ? synced.activeProjectRun : null;
+  const runMeta = startedRun ? getRunStatusMeta(startedRun) : null;
+  const needsClock = Boolean(
+    runMeta?.running ||
+      (activeProjectRun && getRunStatusMeta(activeProjectRun).running),
+  );
+  const nowMs = useLiveNow(needsClock);
 
   async function submitIssue(andRun) {
     if (!title.trim()) {
@@ -115,13 +285,18 @@ function IssueConfirmCard({ spec = null, projectId = "" }) {
         method: "POST",
         body: JSON.stringify(payload),
       });
-      setCreatedIssue(issue);
+      recordProjectIssue(targetProjectId, issue, cardKey);
       if (andRun && workflowId && issue?.id) {
         const dispatched = await api(`/api/issues/${encodeURIComponent(issue.id)}/dispatch`, {
           method: "POST",
           body: JSON.stringify({ workflowId }),
         });
-        setStartedRun(dispatched?.run || (dispatched?.runId ? { id: dispatched.runId } : dispatched));
+        recordProjectRun(
+          targetProjectId,
+          dispatched?.run || dispatched,
+          cardKey,
+          issue.id,
+        );
       }
     } catch (err) {
       setError(err?.message || "创建需求失败");
@@ -131,15 +306,24 @@ function IssueConfirmCard({ spec = null, projectId = "" }) {
   }
 
   async function triggerRunAfterCreate() {
-    if (!workflowId || !createdIssue?.id) return;
+    const targetWf = workflowId || createdIssue?.workflowId || "";
+    if (!targetWf || !createdIssue?.id) return;
     setSubmitting(true);
     setError("");
     try {
       const dispatched = await api(`/api/issues/${encodeURIComponent(createdIssue.id)}/dispatch`, {
         method: "POST",
-        body: JSON.stringify({ workflowId }),
+        body: JSON.stringify({
+          workflowId: targetWf,
+          rerun: Boolean(startedRun),
+        }),
       });
-      setStartedRun(dispatched?.run || (dispatched?.runId ? { id: dispatched.runId } : dispatched));
+      recordProjectRun(
+        targetProjectId,
+        dispatched?.run || dispatched,
+        cardKey,
+        createdIssue.id,
+      );
     } catch (err) {
       setError(err?.message || "启动 SOP 执行失败");
     } finally {
@@ -147,21 +331,55 @@ function IssueConfirmCard({ spec = null, projectId = "" }) {
     }
   }
 
-  const done = Boolean(createdIssue);
+  const done = Boolean(createdIssue || startedRun);
+  const palette = done
+    ? runToneColors(runMeta ? runMeta.tone : "success")
+    : {
+        dot: "#4f46e5",
+        border: "rgba(99, 102, 241, 0.32)",
+        bg: "linear-gradient(180deg, rgba(238, 242, 255, 0.85), rgba(255, 255, 255, 0.98))",
+        badgeBg: "#e0e7ff",
+        badgeColor: "#4338ca",
+      };
+  const elapsedLabel =
+    startedRun && runMeta?.running
+      ? formatElapsedSeconds(startedRun.createdAt, nowMs)
+      : "";
+  const issueKeyLabel = createdIssue
+    ? createdIssue.key ||
+      (createdIssue.number ? `#${createdIssue.number}` : createdIssue.id)
+    : "";
+  const issueStatusLabel = createdIssue
+    ? formatIssueStatusLabel(createdIssue.status)
+    : "";
+  const runSopName = startedRun ? resolveRunSopName(startedRun, sops) : "";
+  const canLaunchRun = Boolean(
+    createdIssue &&
+      (workflowId || createdIssue.workflowId) &&
+      (!startedRun ||
+        runMeta?.key === "failed" ||
+        runMeta?.key === "cancelled"),
+  );
+
+  const badgeText = done
+    ? startedRun
+      ? `${runMeta.label}${elapsedLabel ? ` · ${elapsedLabel}` : ""}`
+      : issueStatusLabel
+        ? `已同步至需求列表 · ${issueStatusLabel}`
+        : "已同步至需求列表"
+    : "工作台 ↔ 知识库 ↔ 需求联动";
+
   return (
     <div
       className="webuddy-action-card"
+      data-sync-state={done ? (runMeta?.key || "created") : "pending"}
       style={{
         marginTop: 12,
         marginBottom: 8,
         padding: "14px 16px",
         borderRadius: 14,
-        border: done
-          ? "1px solid rgba(22, 163, 74, 0.4)"
-          : "1px solid rgba(99, 102, 241, 0.32)",
-        background: done
-          ? "linear-gradient(180deg, rgba(240, 253, 244, 0.94), rgba(255, 255, 255, 0.98))"
-          : "linear-gradient(180deg, rgba(238, 242, 255, 0.85), rgba(255, 255, 255, 0.98))",
+        border: `1px solid ${palette.border}`,
+        background: palette.bg,
         boxShadow: "0 2px 10px rgba(15, 23, 42, 0.05)",
       }}
     >
@@ -181,30 +399,39 @@ function IssueConfirmCard({ spec = null, projectId = "" }) {
               width: 10,
               height: 10,
               borderRadius: "50%",
-              background: done ? "#16a34a" : "#4f46e5",
+              background: palette.dot,
+              boxShadow: runMeta?.running
+                ? "0 0 0 3px rgba(79, 70, 229, 0.22)"
+                : "none",
               display: "inline-block",
               flexShrink: 0,
             }}
           />
           <strong style={{ fontSize: 13.5, color: "#0f172a" }}>
-            {done
-              ? `已规范化建单 · ${createdIssue.key || createdIssue.id}`
-              : "AI 识别到可执行需求 · 确认后规范建单"}
+            {createdIssue
+              ? `已规范化建单 · ${issueKeyLabel}`
+              : startedRun
+                ? `SOP 已同步执行 · ${runSopName}`
+                : "AI 识别到可执行需求 · 确认后规范建单"}
           </strong>
         </div>
         <span
           style={{
             fontSize: 11,
             fontWeight: 600,
-            color: done ? "#15803d" : "#4338ca",
-            background: done ? "#dcfce7" : "#e0e7ff",
+            color: palette.badgeColor,
+            background: palette.badgeBg,
             padding: "2px 8px",
             borderRadius: 999,
           }}
         >
-          {done ? (startedRun ? "已建单并启动 SOP" : "已同步至需求列表") : "工作台 ↔ 知识库 ↔ 需求联动"}
+          {badgeText}
         </span>
       </div>
+
+      {!done && activeProjectRun ? (
+        <ActiveProjectSopBanner run={activeProjectRun} sops={sops} nowMs={nowMs} />
+      ) : null}
 
       {impactedModules.length > 0 ? (
         <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", marginBottom: 10 }}>
@@ -323,17 +550,26 @@ function IssueConfirmCard({ spec = null, projectId = "" }) {
           style={{
             padding: "9px 11px",
             borderRadius: 9,
-            background: "rgba(255,255,255,0.85)",
-            border: "1px solid rgba(22,163,74,0.22)",
+            background: "rgba(255,255,255,0.88)",
+            border: `1px solid ${palette.border}`,
             marginBottom: 10,
             fontSize: 12.5,
             color: "#1e293b",
           }}
         >
-          <div style={{ fontWeight: 600 }}>✅ {createdIssue.title}</div>
+          <div style={{ fontWeight: 600 }}>
+            ✅ {createdIssue ? createdIssue.title : title || runSopName}
+          </div>
           {startedRun ? (
-            <div style={{ marginTop: 4, fontSize: 12, color: "#15803d" }}>
-              🚀 已自动触发 SOP 执行（Run ID: <code>{startedRun.id}</code>）
+            <div style={{ marginTop: 5, fontSize: 12, color: palette.badgeColor, display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+              <span>
+                {runMeta.running ? "🚀" : runMeta.waiting ? "⏸" : runMeta.key === "failed" ? "❌" : "✅"}{" "}
+                {runSopName} · <strong>{runMeta.label}</strong>
+                {elapsedLabel ? ` · ${elapsedLabel}` : ""}
+              </span>
+              <code style={{ fontSize: 11, background: "rgba(15,23,42,0.06)", padding: "1px 6px", borderRadius: 5, color: "#334155" }}>
+                {startedRun.id}
+              </code>
             </div>
           ) : null}
         </div>
@@ -389,24 +625,55 @@ function IssueConfirmCard({ spec = null, projectId = "" }) {
           </>
         ) : (
           <>
-            <button
-              type="button"
-              onClick={() => jumpParentHash("#/issues")}
-              style={{
-                appearance: "none",
-                border: "none",
-                borderRadius: 9,
-                padding: "7px 14px",
-                fontSize: 12.5,
-                fontWeight: 600,
-                cursor: "pointer",
-                background: "#16a34a",
-                color: "#ffffff",
-              }}
-            >
-              🔗 前往需求列表查看
-            </button>
-            {!startedRun && workflowId ? (
+            {startedRun ? (
+              <button
+                type="button"
+                onClick={() =>
+                  jumpParentHash(
+                    runMeta?.waiting
+                      ? "#/approvals"
+                      : `#/runs/${encodeURIComponent(startedRun.id)}`,
+                  )
+                }
+                style={{
+                  appearance: "none",
+                  border: "none",
+                  borderRadius: 9,
+                  padding: "7px 14px",
+                  fontSize: 12.5,
+                  fontWeight: 600,
+                  cursor: "pointer",
+                  background: runMeta?.waiting
+                    ? "#d97706"
+                    : runMeta?.running
+                      ? "#4f46e5"
+                      : "#16a34a",
+                  color: "#ffffff",
+                }}
+              >
+                {runMeta?.waiting ? "⏸ 前往人工确认" : "🔗 查看 SOP 运行进度"}
+              </button>
+            ) : null}
+            {createdIssue ? (
+              <button
+                type="button"
+                onClick={() => jumpParentHash("#/issues")}
+                style={{
+                  appearance: "none",
+                  border: startedRun ? "1px solid #cbd5e1" : "none",
+                  borderRadius: 9,
+                  padding: "7px 14px",
+                  fontSize: 12.5,
+                  fontWeight: 600,
+                  cursor: "pointer",
+                  background: startedRun ? "#ffffff" : "#16a34a",
+                  color: startedRun ? "#334155" : "#ffffff",
+                }}
+              >
+                🔗 前往需求列表查看
+              </button>
+            ) : null}
+            {canLaunchRun ? (
               <button
                 type="button"
                 disabled={submitting}
@@ -423,7 +690,7 @@ function IssueConfirmCard({ spec = null, projectId = "" }) {
                   color: "#15803d",
                 }}
               >
-                ▶ 立即按 SOP 启动执行
+                {startedRun ? "🔄 重新按 SOP 执行" : "▶ 立即按 SOP 启动执行"}
               </button>
             ) : null}
           </>
@@ -439,7 +706,7 @@ function SopConfirmCard({ spec = null, projectId = "" }) {
   const [name, setName] = useState((spec && spec.name) || (spec && spec.title) || "");
   const [description, setDescription] = useState((spec && spec.description) || "");
   const [generic, setGeneric] = useState(Boolean(spec?.generic));
-  const [steps, setSteps] = useState(
+  const [steps] = useState(
     Array.isArray(spec?.steps) && spec.steps.length > 0
       ? spec.steps.map((s, idx) =>
           typeof s === "string"
@@ -451,35 +718,51 @@ function SopConfirmCard({ spec = null, projectId = "" }) {
           { name: "执行与实证验证", prompt: "按规范实施改动并附带真实命令与验证证据。" },
         ]
   );
-  const [sops, setSops] = useState([]);
   const [selectedSopId, setSelectedSopId] = useState((spec && spec.sopId) || "");
   const [runInput, setRunInput] = useState((spec && spec.input) || (spec && spec.description) || "");
   const [submitting, setSubmitting] = useState(false);
-  const [createdWf, setCreatedWf] = useState(null);
-  const [startedRun, setStartedRun] = useState(null);
   const [error, setError] = useState("");
 
+  const projectState = useProjectActionState(targetProjectId);
+  const sops = projectState.workflows;
+
+  const initialMode = (spec && spec.mode) === "run" ? "run" : "create";
+  const cardKey = normalizeMatchText(
+    spec?.sopId || spec?.name || spec?.title || spec?.input,
+  )
+    ? `sop:${initialMode}:${normalizeMatchText(
+        spec?.sopId || spec?.name || spec?.title || spec?.input,
+      )}`
+    : "";
+  const savedLink = cardKey ? getProjectCardLink(targetProjectId, cardKey) : null;
+  const synced = findSyncedSopState(projectState, {
+    spec,
+    mode,
+    name,
+    selectedSopId,
+    runInput,
+    link: savedLink,
+  });
+
+  const createdWf = synced.workflow;
+  const startedRun = synced.run;
+  const activeProjectRun = !startedRun ? synced.activeProjectRun : null;
+  const runMeta = startedRun ? getRunStatusMeta(startedRun) : null;
+  const needsClock = Boolean(
+    runMeta?.running ||
+      (activeProjectRun && getRunStatusMeta(activeProjectRun).running),
+  );
+  const nowMs = useLiveNow(needsClock);
+
   useEffect(() => {
-    let active = true;
-    api("/api/bootstrap")
-      .then((boot) => {
-        if (!active) return;
-        const allWfs = Array.isArray(boot?.workflows) ? boot.workflows : [];
-        const usable = allWfs.filter(
-          (w) =>
-            (w.status === "published" || !w.status) &&
-            (w.generic || w.shared || !targetProjectId || w.projectId === targetProjectId)
-        );
-        setSops(usable);
-        if (!selectedSopId && usable.length > 0) {
-          setSelectedSopId(usable[0].id);
-        }
-      })
-      .catch(() => {});
-    return () => {
-      active = false;
-    };
-  }, [targetProjectId, selectedSopId]);
+    if (createdWf?.id && !selectedSopId) {
+      setSelectedSopId(createdWf.id);
+      return;
+    }
+    if (!selectedSopId && sops.length > 0) {
+      setSelectedSopId(sops[0].id);
+    }
+  }, [createdWf?.id, selectedSopId, sops]);
 
   async function handleCreateSop() {
     if (!name.trim()) {
@@ -499,9 +782,10 @@ function SopConfirmCard({ spec = null, projectId = "" }) {
           steps,
         }),
       });
-      setCreatedWf(res?.workflow || { id: "new-sop", name: name.trim() });
-      if (res?.workflow?.id) {
-        setSelectedSopId(res.workflow.id);
+      const wf = res?.workflow || { id: "new-sop", name: name.trim(), projectId: targetProjectId };
+      recordProjectWorkflow(targetProjectId, wf, cardKey);
+      if (wf.id) {
+        setSelectedSopId(wf.id);
       }
     } catch (err) {
       setError(err?.message || "构建 SOP 失败");
@@ -511,7 +795,8 @@ function SopConfirmCard({ spec = null, projectId = "" }) {
   }
 
   async function handleRunSop() {
-    if (!selectedSopId) {
+    const wfId = selectedSopId || createdWf?.id || "";
+    if (!wfId) {
       setError("请选择要执行的 SOP");
       return;
     }
@@ -521,12 +806,12 @@ function SopConfirmCard({ spec = null, projectId = "" }) {
       const run = await api("/api/runs", {
         method: "POST",
         body: JSON.stringify({
-          workflowId: selectedSopId,
+          workflowId: wfId,
           projectId: targetProjectId,
-          input: runInput.trim() || `按 SOP (${selectedSopId}) 执行当前项目任务`,
+          input: runInput.trim() || `按 SOP (${wfId}) 执行当前项目任务`,
         }),
       });
-      setStartedRun(run);
+      recordProjectRun(targetProjectId, run, cardKey);
     } catch (err) {
       setError(err?.message || "启动 SOP 执行失败");
     } finally {
@@ -535,21 +820,32 @@ function SopConfirmCard({ spec = null, projectId = "" }) {
   }
 
   const isDone = mode === "create" ? Boolean(createdWf) : Boolean(startedRun);
+  const palette = isDone
+    ? runToneColors(startedRun ? runMeta.tone : "success")
+    : {
+        dot: "#0284c7",
+        border: "rgba(14, 165, 233, 0.34)",
+        bg: "linear-gradient(180deg, rgba(240, 249, 255, 0.88), rgba(255, 255, 255, 0.98))",
+        badgeBg: "#e0f2fe",
+        badgeColor: "#0369a1",
+      };
+  const elapsedLabel =
+    startedRun && runMeta?.running
+      ? formatElapsedSeconds(startedRun.createdAt, nowMs)
+      : "";
+  const runSopName = startedRun ? resolveRunSopName(startedRun, sops) : "";
 
   return (
     <div
       className="webuddy-action-card"
+      data-sync-state={isDone ? (runMeta?.key || "created") : "pending"}
       style={{
         marginTop: 12,
         marginBottom: 8,
         padding: "14px 16px",
         borderRadius: 14,
-        border: isDone
-          ? "1px solid rgba(22, 163, 74, 0.4)"
-          : "1px solid rgba(14, 165, 233, 0.34)",
-        background: isDone
-          ? "linear-gradient(180deg, rgba(240, 253, 244, 0.94), rgba(255, 255, 255, 0.98))"
-          : "linear-gradient(180deg, rgba(240, 249, 255, 0.88), rgba(255, 255, 255, 0.98))",
+        border: `1px solid ${palette.border}`,
+        background: palette.bg,
         boxShadow: "0 2px 10px rgba(15, 23, 42, 0.05)",
       }}
     >
@@ -569,7 +865,10 @@ function SopConfirmCard({ spec = null, projectId = "" }) {
               width: 10,
               height: 10,
               borderRadius: "50%",
-              background: isDone ? "#16a34a" : "#0284c7",
+              background: palette.dot,
+              boxShadow: runMeta?.running
+                ? "0 0 0 3px rgba(79, 70, 229, 0.22)"
+                : "none",
               display: "inline-block",
               flexShrink: 0,
             }}
@@ -580,23 +879,29 @@ function SopConfirmCard({ spec = null, projectId = "" }) {
                 ? `SOP 已规范构建并发布 · ${createdWf.name}`
                 : "AI 识别到可沉淀流程 · 确认构建标准 SOP"
               : startedRun
-              ? `SOP 已启动执行 · ${startedRun.id}`
-              : "一键使用 SOP 执行任务"}
+                ? `SOP ${runMeta.label} · ${runSopName}`
+                : "一键使用 SOP 执行任务"}
           </strong>
         </div>
         <span
           style={{
             fontSize: 11,
             fontWeight: 600,
-            color: isDone ? "#15803d" : "#0369a1",
-            background: isDone ? "#dcfce7" : "#e0f2fe",
+            color: palette.badgeColor,
+            background: palette.badgeBg,
             padding: "2px 8px",
             borderRadius: 999,
           }}
         >
-          默认执行器：Codex
+          {startedRun
+            ? `${runMeta.label}${elapsedLabel ? ` · ${elapsedLabel}` : ""}`
+            : "默认执行器：Codex"}
         </span>
       </div>
+
+      {!isDone && activeProjectRun ? (
+        <ActiveProjectSopBanner run={activeProjectRun} sops={sops} nowMs={nowMs} />
+      ) : null}
 
       {mode === "create" ? (
         !createdWf ? (
@@ -721,14 +1026,16 @@ function SopConfirmCard({ spec = null, projectId = "" }) {
           style={{
             padding: "9px 11px",
             borderRadius: 9,
-            background: "rgba(255,255,255,0.85)",
-            border: "1px solid rgba(22,163,74,0.22)",
+            background: "rgba(255,255,255,0.88)",
+            border: `1px solid ${palette.border}`,
             marginBottom: 10,
             fontSize: 12.5,
-            color: "#15803d",
+            color: palette.badgeColor,
           }}
         >
-          🚀 已启动 SOP 运行实例（Run ID: <code>{startedRun.id}</code>）
+          {runMeta.running ? "🚀" : runMeta.waiting ? "⏸" : runMeta.key === "failed" ? "❌" : "✅"}{" "}
+          {runSopName} · <strong>{runMeta.label}</strong>
+          {elapsedLabel ? ` · ${elapsedLabel}` : ""}（Run ID: <code>{startedRun.id}</code>）
         </div>
       )}
 
@@ -780,7 +1087,10 @@ function SopConfirmCard({ spec = null, projectId = "" }) {
               </button>
               <button
                 type="button"
-                onClick={() => setMode("run")}
+                onClick={() => {
+                  if (createdWf?.id) setSelectedSopId(createdWf.id);
+                  setMode("run");
+                }}
                 style={{
                   appearance: "none",
                   border: "1px solid #86efac",
@@ -817,23 +1127,57 @@ function SopConfirmCard({ spec = null, projectId = "" }) {
             {submitting ? "正在启动..." : "▶ 立即按此 SOP 启动执行"}
           </button>
         ) : (
-          <button
-            type="button"
-            onClick={() => jumpParentHash(startedRun?.id ? "#/runs/" + encodeURIComponent(startedRun.id) : "#/runs")}
-            style={{
-              appearance: "none",
-              border: "none",
-              borderRadius: 9,
-              padding: "7px 14px",
-              fontSize: 12.5,
-              fontWeight: 600,
-              cursor: "pointer",
-              background: "#16a34a",
-              color: "#ffffff",
-            }}
-          >
-            🔗 前往运行视图查看进度
-          </button>
+          <>
+            <button
+              type="button"
+              onClick={() =>
+                jumpParentHash(
+                  runMeta?.waiting
+                    ? "#/approvals"
+                    : startedRun?.id
+                      ? "#/runs/" + encodeURIComponent(startedRun.id)
+                      : "#/runs",
+                )
+              }
+              style={{
+                appearance: "none",
+                border: "none",
+                borderRadius: 9,
+                padding: "7px 14px",
+                fontSize: 12.5,
+                fontWeight: 600,
+                cursor: "pointer",
+                background: runMeta?.waiting
+                  ? "#d97706"
+                  : runMeta?.running
+                    ? "#4f46e5"
+                    : "#16a34a",
+                color: "#ffffff",
+              }}
+            >
+              {runMeta?.waiting ? "⏸ 前往人工确认" : "🔗 前往运行视图查看进度"}
+            </button>
+            {runMeta?.key === "failed" || runMeta?.key === "cancelled" ? (
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={handleRunSop}
+                style={{
+                  appearance: "none",
+                  border: "1px solid #cbd5e1",
+                  borderRadius: 9,
+                  padding: "7px 13px",
+                  fontSize: 12.5,
+                  fontWeight: 600,
+                  cursor: submitting ? "wait" : "pointer",
+                  background: "#ffffff",
+                  color: "#334155",
+                }}
+              >
+                🔄 重新按此 SOP 执行
+              </button>
+            ) : null}
+          </>
         )}
       </div>
     </div>
@@ -1302,6 +1646,14 @@ function UploadArchiveCard({ spec = null, projectId = "", autoDetected = false }
         throw new Error(data?.error || `上传失败 (HTTP ${res.status})`);
       }
       setReceipt(data);
+      void refreshProjectActionState(targetProjectId, {
+        includeBootstrap: true,
+        forceBootstrap: true,
+      });
+      notifyParentTasksChanged(targetProjectId);
+      window.dispatchEvent(
+        new CustomEvent("webuddy:kb-updated", { detail: { projectId: targetProjectId } }),
+      );
     } catch (err) {
       setError(err?.message || "上传失败");
     } finally {
