@@ -100,7 +100,7 @@ function runnerRuntimeHTML(runner,runtime,shared){
   const disabled=runtime.status==='disabled';
   const icon=window.AgentFlowAssistantModels?.cliIcon(provider);
   const canCfg=!shared&&runnerSupportsRemoteCLIConfig(provider)&&runner.status==='online';
-  return `<div class="runner-runtime-row ${disabled?'off':''}">
+  return `<div class="runner-runtime-row${disabled?' off':''}${canCfg?' has-cfg':''}">
     <label class="runner-runtime-label">
       <input type="checkbox" data-runner-cli="${safeKey}" ${disabled?'':'checked'} ${shared?'disabled':''} aria-label="启用 ${label}">
       <span class="runner-runtime-icon ${provider}" aria-hidden="true">${icon?`<img src="${icon}" alt="">`:''}</span>

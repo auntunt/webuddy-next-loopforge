@@ -2593,7 +2593,7 @@ html[data-theme="dark"] #runnersView{--rv-term:#0a0a0b;--rv-codex:#3f3f46}
 #runnersView .runner-pool-status:empty{display:none}
 #runnersView .runner-pool-status.warn{padding:3px 10px;border:1px solid var(--rv-warn-line);border-radius:8px;background:var(--rv-warn-fill);color:var(--rv-warn)}
 #runnersView .runner-pool-status.warn::before{background:var(--rv-warn);box-shadow:none}
-#runnersView .runner-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(400px,100%),1fr));gap:16px}
+#runnersView .runner-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(460px,100%),1fr));gap:16px}
 #runnersView .runner-empty{grid-column:1/-1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;min-height:96px;border:1px dashed var(--hui-border-strong);border-radius:14px;color:var(--rv-muted);font-size:12.5px;text-align:center}
 #runnersView .runner-empty b{color:var(--rv-text);font-size:13px;font-weight:500}
 #runnersView .runner-card{--runner-auth-width:104px;min-width:0;padding:16px;overflow:visible;border:1px solid var(--rv-line);border-radius:14px;background:var(--rv-surface);box-shadow:none;transition:border-color .16s}
@@ -2617,6 +2617,7 @@ html[data-theme="dark"] #runnersView{--rv-term:#0a0a0b;--rv-codex:#3f3f46}
 #runnersView .runner-check-update .harness-icon{width:12px;height:12px}
 #runnersView .runner-runtime-list{margin-top:14px;border-top:1px solid var(--rv-line-soft)}
 #runnersView :is(.runner-runtime-heading,.runner-runtime-row){display:grid;grid-template-columns:minmax(0,1fr) var(--runner-auth-width) 30px;align-items:center;gap:8px}
+#runnersView .runner-runtime-row.has-cfg{grid-template-columns:minmax(0,1fr) auto var(--runner-auth-width) 30px}
 #runnersView .runner-runtime-heading{min-height:30px;padding-top:4px;color:var(--rv-muted);font-size:11px;font-weight:500}
 #runnersView .runner-auth-help{display:inline-flex;align-items:center;justify-self:start;gap:4px;min-height:24px;padding:0;border:0;border-radius:4px;background:none;color:inherit;font:inherit;cursor:pointer}
 #runnersView .runner-auth-help:is(:hover,:focus-visible){color:var(--rv-text)}

@@ -286,6 +286,14 @@ function showRunDetail(id){
   }
   api(`/api/runs/${encodeURIComponent(id)}`,{silent:!!summary}).then(async r=>{
     if(state.selectedRun!==id)return;
+    const neededIssueId=r?.executionContext?.issueId||'';
+    if(neededIssueId&&!(state.data.issues||[]).some(x=>x.id===neededIssueId)){
+      try{
+        const allIssues=await api('/api/issues',{silent:true});
+        if(Array.isArray(allIssues))state.data.issues=allIssues;
+      }catch(_){}
+    }
+    if(state.selectedRun!==id)return;
     await loadRunMachineMetadata(r);
     if(state.selectedRun!==id)return;
     state.activeRun=r;
