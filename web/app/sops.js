@@ -500,6 +500,8 @@ async function quickRunSkillNow(w,taskText){
         wfId=cloned.id;
       }
     }
+    const projRepos=(state.data?.repositories||[]).filter(r=>r.projectId===state.projectFilter);
+    const defaultRepoId=projRepos[0]?.id||'';
     const issue=await api('/api/issues',{
       method:'POST',
       body:JSON.stringify({
@@ -507,26 +509,25 @@ async function quickRunSkillNow(w,taskText){
         status:'backlog',
         kind:'requirement',
         workflowId:wfId,
+        repositoryId:defaultRepoId,
+        repositoryIds:defaultRepoId?[defaultRepoId]:[],
         title:text.slice(0,60),
         description:text,
         priority:'medium',
       }),
     });
-    const run=await api('/api/runs',{
+    const task=await api(`/api/issues/${encodeURIComponent(issue.id)}/dispatch`,{
       method:'POST',
-      body:JSON.stringify({
-        workflowId:wfId,
-        projectId:state.projectFilter,
-        issueId:issue.id,
-        input:text,
-      }),
+      body:JSON.stringify({workflowId:wfId}),
     });
     wbSkillUI.quickRunOpen=false;
     wbSkillUI.quickRunInput='';
     toast(`已按「${title}」启动执行`,'ok');
-    if(typeof refreshRuns==='function')refreshRuns(true).catch(()=>{});
-    if(run?.id){
-      location.hash='#/runs/'+encodeURIComponent(run.id);
+    await Promise.all([refreshIssues(),refreshRuns(true)]).catch(()=>{});
+    if(task?.runId){
+      openRunFromId(task.runId,{forceRuns:true});
+    }else{
+      openIssueDetail(issue.id,'sop');
     }
   }catch(err){
     toast(err?.message||'启动 Skill 失败','err');

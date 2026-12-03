@@ -112,11 +112,16 @@
     if (!root.innerHTML.trim()) {
       root.innerHTML = '<div class="wb-page"><div class="wb-header"><div><h1>知识库</h1><p class="wb-subtitle">正在加载项目知识图谱…</p></div></div></div>';
     }
+    kbState.reqSeq = (kbState.reqSeq || 0) + 1;
+    const mySeq = kbState.reqSeq;
+    const expectedPid = (window.state && window.state.projectFilter) || '';
     kbState.repoLoadError = '';
     try {
       const repoData = await reqJSON('/api/webuddy/kb/repos');
+      if (mySeq !== kbState.reqSeq || ((window.state && window.state.projectFilter) || '') !== expectedPid) return;
       kbState.repos = repoData.repos || [];
     } catch (err) {
+      if (mySeq !== kbState.reqSeq) return;
       kbState.repoLoadError = (err && err.message) || '加载仓库列表失败';
       if (!Array.isArray(kbState.repos)) kbState.repos = [];
       if (kbState.repos.length === 0) {
@@ -179,6 +184,7 @@
         needStatecharts ? reqJSON('/api/webuddy/kb/statecharts' + q).catch(() => ({ charts: [] })) : Promise.resolve(kbState.statecharts),
         reqJSON('/api/webuddy/tasks/active').catch(() => ({ tasks: [] })),
       ]);
+      if (mySeq !== kbState.reqSeq || ((window.state && window.state.projectFilter) || '') !== expectedPid) return;
       kbState.overview = ov;
       if (needStatecharts) kbState.statecharts = sc;
       kbState.batchRunning = Boolean((activeTasks.tasks || []).some(t =>
@@ -1058,13 +1064,19 @@
     const repoSelectHTML =
       '<select id="wbKbProjectSelect" aria-label="选择已导入项目仓库" style="min-width:240px">' +
         (kbState.repos.length === 0
-          ? '<option value="">尚未导入代码仓库，请先新建项目并绑定仓库</option>'
-          : kbState.repos.map(r => {
+          ? '<option value="">尚未导入代码仓库，请先绑定仓库</option>'
+          : ((!kbState.repoPath ? '<option value="" selected>当前项目尚未就绪仓库（可先绑定或切换）</option>' : '') +
+            kbState.repos.map(r => {
               const tag = !r.exists ? '（目录不存在）' : r.hasGraph ? ' · 已建图谱' : r.hasKb ? ' · 有知识页' : ' · 待扫描';
               return '<option value="' + esc(r.localPath) + '" ' + (r.localPath === kbState.repoPath ? 'selected' : '') + '>' + esc(r.projectName + tag) + '</option>';
-            }).join('')) +
+            }).join(''))) +
       '</select>' +
-      (kbState.repos.length === 0 ? '<button type="button" class="button primary" id="wbKbGotoNewProjBtn">新建项目并绑定仓库 →</button>' : '');
+      ((kbState.repos.length === 0 || !kbState.repoPath) ? '<button type="button" class="button primary" id="wbKbGotoNewProjBtn">绑定 / 导入代码仓库 →</button>' : '');
+    const repoErrorBanner = kbState.repoLoadError
+      ? '<div style="margin-bottom:12px;padding:10px 14px;border-radius:10px;background:rgba(220,38,38,.08);border:1px solid rgba(220,38,38,.28);display:flex;align-items:center;justify-content:space-between;gap:12px"><span style="color:#b91c1c;font-size:13px">⚠️ 加载仓库列表失败：' + esc(kbState.repoLoadError) + '</span><button type="button" class="button ghost small" id="wbKbRetryLoadBtn">重试加载</button></div>'
+      : (!kbState.repoPath && !ov.built
+        ? '<div style="margin-bottom:12px;padding:12px 14px;border-radius:10px;background:rgba(79,70,229,.06);border:1px solid rgba(79,70,229,.22);display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap"><span style="font-size:13px">当前项目尚未就绪本地代码仓库（如刚绑定远端仓库，后台正在异步镜像克隆，稍后刷新即可查看图谱）。</span><button type="button" class="button ghost small" id="wbKbRetryLoadBtn">刷新检查</button></div>'
+        : '');
 
     const scCount = (kbState.statecharts && Array.isArray(kbState.statecharts.charts)) ? kbState.statecharts.charts.length : 0;
     const extraTabs = [
@@ -1105,8 +1117,11 @@
           '</select>' +
           '<span class="wb-meta" style="font-size:12px">' + ((ov.domains || []).length) + ' 域 · ' + (ov.flowCount || 0) + ' 流程 · ' + (ov.tableCount || 0) + ' 表</span>' +
         '</div>' +
+        repoErrorBanner +
         bodyHTML +
       '</div>';
+
+    root.querySelector('#wbKbRetryLoadBtn')?.addEventListener('click', () => loadKnowledgeBaseView());
 
     const projSel = root.querySelector('#wbKbProjectSelect');
     if (projSel) {

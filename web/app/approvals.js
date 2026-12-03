@@ -316,7 +316,7 @@ async function relaunchRunWithCurrentRepo(runId,issueId,btn){
     const task=await api(`/api/issues/${encodeURIComponent(issueId)}/dispatch`,{method:'POST',body:JSON.stringify({rerun:true})});
     toast('已按新仓库发起全新 SOP 运行','ok');
     await Promise.all([refreshIssues(),refreshRuns(true)]).catch(()=>{});
-    if(task?.runId){openRun(task.runId)}
+    if(task?.runId){openRunFromId(task.runId,{forceRuns:true})}
   }catch(e){
     toast(e.message||'重新发起失败','err');
   }finally{
@@ -334,20 +334,21 @@ function failedNodeRemediationPlans(runId,node,nr){
   let diagnosis='';
 
   const isNetworkBlocked=/eai_again|enotfound|无法解析|dns|etimedout|本地服务监听.*拒绝|eperm.*listen/.test(lower);
-  const isMissingDeps=/cannot find module|module_not_found|exit 127|退出码 127|command not found|缺失|vue-cli-service/.test(lower);
+  const isMissingDeps=/cannot find module|module_not_found|exit 127|退出码 127|command not found|缺少依赖|依赖缺失|node_modules.*缺|vue-cli-service/.test(lower);
   const isPortBusy=/eaddrinuse|address already in use|端口.*占用/.test(lower);
-  const isGitAuth=/checkout is missing|not a git repository|authentication failed|permission denied|403|401/.test(lower);
+  const isGitAuth=/checkout is missing|not a git repository|authentication failed|permission denied|\b403\b|\b401\b/.test(lower);
+  const canManageProj=project&&(state.currentUser?.isAdmin||Number(project.ownerId)===Number(state.currentUser?.id));
 
   if(isNetworkBlocked){
-    diagnosis='检测到执行沙箱屏蔽了外网 DNS 或本机端口监听，导致依赖安装、远端推送或本地服务启动受阻。';
-    if(project&&!project.fullAutonomy){
+    diagnosis='疑似外网 DNS 抖动、镜像不可达或沙箱网络/监听受限，导致依赖安装、远端推送或本地服务启动失败。';
+    if(project&&!project.fullAutonomy&&canManageProj){
       plans.push({
         id:'enable-autonomy-retry',
         primary:true,
-        label:`⚡ 一键开启「${project.name||project.id}」全托管模式（放开网络与监听）并重跑`,
+        label:`⚡ 开启「${project.name||project.id}」全托管（Codex 放开网络/监听）并重跑`,
         action:'enable_autonomy_retry',
         projectId:project.id,
-        context:'已为本项目开启全托管自主模式并放开沙箱外网与本机监听权限；请直接执行依赖安装（若官方源慢自动切 https://registry.npmmirror.com）、完成构建与验证，并推送独立工作分支。'
+        context:'已为本项目开启全托管自主模式（Codex 沙箱已放开外网与本机监听）；请直接执行依赖安装（若官方源慢自动切 https://registry.npmmirror.com）、完成构建与验证，并推送独立工作分支。'
       });
     }else{
       plans.push({
@@ -361,9 +362,9 @@ function failedNodeRemediationPlans(runId,node,nr){
     plans.push({
       id:'accept-static-retry',
       primary:false,
-      label:'📋 仅按本地提交与静态检查交付（跳过联网装包）',
+      label:'📋 仅生成静态检查交付报告并转人工确认（不跳过验收结论）',
       action:'apply_context_retry',
-      context:'当前执行机处于离线/受限网络环境，无法联网安装依赖或直连远端 Git；请基于已完成的本地分支提交、静态语法与 diff 校验结果直接总结交付物并提交 pass（后续由控制面代推 PR）。'
+      context:'当前执行机处于离线/受限网络环境，无法联网安装依赖或直连远端 Git；请基于已完成的本地分支提交、静态语法与 diff 校验结果生成清晰报告，明确标注“未联网构建验证，需人工复核”后提交 human 等待人类确认。'
     });
   }else if(isMissingDeps){
     diagnosis='工作区尚未安装项目依赖（node_modules 或构建 CLI 缺失）。';
@@ -392,11 +393,11 @@ function failedNodeRemediationPlans(runId,node,nr){
       action:'open_settings'
     });
   }else{
-    diagnosis='AI 已定位到具体失败原因与证据，你可以一键应用最小修复指令重跑，或打回上游实现节点修正。';
+    diagnosis='未匹配到特定环境模板，可一键附加通用根因排查指令重跑，或直接打回上游实现节点修正。';
     plans.push({
       id:'smart-fix-retry',
-      primary:true,
-      label:'✨ 一键填入 AI 根因修复指引并重跑',
+      primary:false,
+      label:'✨ 附加根因排查指引并重跑当前节点',
       action:'apply_context_retry',
       context:'请阅读本次失败原因、证据与工作区报告，直接针对根因实施最小代码修复、重新运行验证命令确认通过后提交 pass。'
     });
@@ -407,7 +408,7 @@ function failedNodeRemediationHTML(runId,node,nr){
   const {diagnosis,plans}=failedNodeRemediationPlans(runId,node,nr);
   if(!plans.length)return '';
   const btns=plans.map(p=>`<button type="button" class="button ${p.primary?'primary':'ghost'} small" data-remediate-plan="${escapeHTML(p.action)}" data-run-id="${escapeHTML(runId)}" data-project-id="${escapeHTML(p.projectId||'')}" data-context="${escapeHTML(p.context||'')}">${escapeHTML(p.label)}</button>`).join('');
-  return `<div class="callout-section" style="margin-top:10px;padding:10px 12px;border-radius:10px;background:rgba(79,70,229,.06);border:1px solid rgba(79,70,229,.22)"><strong class="callout-label" style="color:#4338ca">💡 AI 诊断与一键调整方案</strong><p class="callout-text" style="margin:4px 0 8px">${escapeHTML(diagnosis)}</p><div class="ap-buttons" style="flex-wrap:wrap;gap:8px;margin-top:0">${btns}</div></div>`;
+  return `<div class="callout-section" style="margin-top:10px;padding:10px 12px;border-radius:10px;background:rgba(79,70,229,.06);border:1px solid rgba(79,70,229,.22)"><strong class="callout-label" style="color:#4338ca">💡 常见原因匹配与一键调整方案</strong><p class="callout-text" style="margin:4px 0 8px">${escapeHTML(diagnosis)}</p><div class="ap-buttons" style="flex-wrap:wrap;gap:8px;margin-top:0">${btns}</div></div>`;
 }
 async function executeRemediationPlan(btn){
   const action=btn?.dataset?.remediatePlan||'';
@@ -425,12 +426,18 @@ async function executeRemediationPlan(btn){
     if(action==='enable_autonomy_retry'&&projectId){
       const proj=(state.data.projects||[]).find(p=>p.id===projectId);
       if(proj){
+        const ok=await afConfirm({
+          title:`开启「${proj.name||projectId}」全托管模式`,
+          message:'开启后，该项目后续的 Codex 执行器将放开外网与本机监听权限（Docker 外层网络策略仍以宿主机配置为准），且 AI 对话默认自动执行常规工具调用。是否确认开启并立即重跑？',
+          confirmText:'确认开启并重跑'
+        });
+        if(!ok)return;
         const saved=await api('/api/projects',{method:'PUT',body:JSON.stringify({...proj,fullAutonomy:true})});
         if(saved&&saved.id){
           const idx=(state.data.projects||[]).findIndex(p=>p.id===saved.id);
           if(idx>=0)state.data.projects[idx]=saved;
         }
-        toast(`已为「${proj.name||projectId}」开启全托管模式（放开网络与监听权限）`,'ok');
+        toast(`已为「${proj.name||projectId}」开启全托管模式`,'ok');
       }
     }
     if(action==='enable_autonomy_retry'||action==='apply_context_retry'){
@@ -441,7 +448,7 @@ async function executeRemediationPlan(btn){
         const details=ta.closest('details');
         if(details)details.open=true;
       }
-      await resumeRun(runId,btn);
+      await resumeRun(runId,btn,context);
     }
   }catch(e){
     toast(e.message||'应用调整方案失败','err');
@@ -873,12 +880,26 @@ async function renderApprovals(background=false){
     }
   }
   updateApprovalBadge();
-  $('#approvalStats').innerHTML=`<span class="issue-stat"><b>${items.length}</b> 条待确认</span>`;
+  const failedRuns=scopedRuns((state.data.runs||[]).filter(r=>{
+    if(r.status!=='failed')return false;
+    if(r.kind==='workspace'||r.workflowSnapshot?.collaborationMode==='group')return false;
+    const uid=state.currentUser&&!state.currentUser.isGuest?Number(state.currentUser.id):0;
+    const rid=Number(r.executionContext?.responsibleUserId||0);
+    return !uid||rid===0||rid===uid;
+  })).slice(0,12);
+  $('#approvalStats').innerHTML=`<span class="issue-stat"><b>${items.length}</b> 条待确认</span>${failedRuns.length?`<span class="issue-stat" style="color:#dc2626"><b>${failedRuns.length}</b> 条执行失败待处理</span>`:''}`;
   state.approvalItems=items;pruneApprovalSelection(items);
   const batch=$('#approvalBatch');
   if(batch){batch.innerHTML=approvalBatchBarHTML(items);batch.hidden=!batch.innerHTML;bindApprovalBatch()}
   const host=$('#approvalList');
-  host.innerHTML=items.map(approvalCardHTML).join('')||`<div class="approval-empty"><div class="empty-box"><span class="ap-empty-icon">${huiIcon('check')}</span><b>没有需要你拍板的需求</b><p>流程停在人工确认节点时会出现在这里。</p></div></div>`;
+  const failedSectionHTML=failedRuns.length
+    ? `<div style="margin-top:${items.length?18:0}px"><div style="font-size:13px;font-weight:700;color:#dc2626;margin:0 0 10px">⚠️ 执行失败 · 待你处理（${failedRuns.length}）</div>${failedRuns.map(r=>{
+        const title=escapeHTML(r.workflowName||r.workflowSnapshot?.name||r.workflowId||r.id);
+        const errText=escapeHTML((r.error||'节点执行失败，点击进入查看 AI 诊断与一键调整方案').slice(0,180));
+        return `<div class="approval-card" style="border-color:rgba(220,38,38,.28);margin-bottom:10px"><div class="ap-head"><div class="ap-title-row"><span class="callout-badge failed">执行失败</span><b>${title}</b></div><div class="ap-actions"><button type="button" class="button primary small" data-open-logs="${escapeHTML(r.id)}">查看诊断并一键修复 →</button><button type="button" class="button ghost small" data-cancel-run="${escapeHTML(r.id)}">取消归档</button></div></div><p style="margin:6px 0 0;font-size:12px;color:var(--muted)">${errText}</p></div>`;
+      }).join('')}</div>`
+    : '';
+  host.innerHTML=(items.map(approvalCardHTML).join('')+failedSectionHTML)||`<div class="approval-empty"><div class="empty-box"><span class="ap-empty-icon">${huiIcon('check')}</span><b>没有需要你拍板或处理异常的需求</b><p>流程停在人工确认节点或发生异常失败时会出现在这里。</p></div></div>`;
   host.querySelectorAll('[data-open-issue]').forEach(b=>b.onclick=()=>openIssueDetail(b.dataset.openIssue,'sop'));
   host.querySelectorAll('[data-open-logs]').forEach(b=>b.onclick=()=>openRunFromId(b.dataset.openLogs,{forceRuns:true}));
   host.querySelectorAll('[data-cancel-run]').forEach(b=>b.onclick=()=>{closeApprovalMoreMenus();cancelRunFlow(b.dataset.cancelRun)});

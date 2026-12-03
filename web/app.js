@@ -1362,12 +1362,19 @@ function bind(){
   const issueDrawer=$('#issueDetailDrawer');
   if(issueDrawer&&issueDrawer.parentElement!==document.body)document.body.appendChild(issueDrawer);
   $$('[data-close-drawer]').forEach(el=>el.onclick=closeIssueDrawer);
-  $('#projectSwitcher').onchange=async e=>{
-    if(!await confirmAssetLeave()){e.target.value=state.projectFilter||'';return}
+  window.switchProject=async function switchProject(projectId,opts={}){
+    const nextPid=String(projectId||'');
+    if(!opts.skipConfirm&&!await confirmAssetLeave()){
+      const sw=$('#projectSwitcher');
+      if(sw)sw.value=state.projectFilter||'';
+      return false;
+    }
     const frame=$('#chatNextFrame');
-    if(frame?.contentWindow)frame.contentWindow.postMessage({type:'agentflow-project-context',projectId:e.target.value},location.origin);
+    if(frame?.contentWindow)frame.contentWindow.postMessage({type:'agentflow-project-context',projectId:nextPid},location.origin);
     closeScheduleJobModal();
-    state.projectFilter=e.target.value;state.selectedIssue=null;
+    state.projectFilter=nextPid;state.selectedIssue=null;
+    const sw=$('#projectSwitcher');
+    if(sw&&sw.value!==nextPid)sw.value=nextPid;
     if(state.currentView==='aiSchedules')refreshAISchedules();
     localStorage.setItem('agentflow.activeProject',state.projectFilter);
     if($('#botsView')?.classList.contains('active'))loadBots();
@@ -1385,6 +1392,10 @@ function bind(){
     if($('#onboardingView')?.classList.contains('active')&&typeof loadOnboardingView==='function')loadOnboardingView();
     if(typeof refreshWebuddyFloatingReview==='function')refreshWebuddyFloatingReview();
     if($('#sopsView').classList.contains('active'))refreshWorkflowMetrics();
+    return true;
+  };
+  $('#projectSwitcher').onchange=async e=>{
+    await window.switchProject(e.target.value,{fromSwitcher:true});
   };
   document.querySelectorAll('[data-scope-for]').forEach(bar=>{
     bar.querySelectorAll('[data-scope]').forEach(btn=>btn.onclick=()=>{
@@ -1644,7 +1655,7 @@ function settingsSidebarExpanded(){
 }
 let settingsSidebarEntryFrame=0;
 let settingsSidebarWasManaged=false;
-const settingsManagementViews=['settings','assistant','projects','bots','runs','aiSchedules','agents','mcp','rules','skills','runners','dockerfiles','environments','sandboxes','guide','platform'];
+const settingsManagementViews=['settings','assistant','projects','bots','aiSchedules','agents','mcp','rules','skills','runners','dockerfiles','environments','sandboxes','guide','platform'];
 const settingsRouteMotion=matchMedia('(prefers-reduced-motion: reduce)');
 let settingsRouteTransition=null;
 let settingsRouteApplying=false;
@@ -1989,6 +2000,7 @@ function switchView(name){
   state.currentView=name;
   if(name!=='runs')stopQueuedRunRefresh();
   $$('.nav[data-view]').forEach(n=>n.classList.toggle('active',settingsNavMatches(n,name)));
+  $$('.nav[data-nav-match]').forEach(n=>n.classList.toggle('active',n.dataset.navMatch===name));
   syncAssetTypeTabs(name);
   $$('.view').forEach(v=>v.classList.remove('active'));
   $(`#${target}View`).classList.add('active');
@@ -2004,7 +2016,7 @@ function switchView(name){
   setSettingsSidebarExpanded(!narrowSettings?isPureManagement:staying?settingsSidebarExpanded():!!prevView&&!isSettingsManagementView(previous));
   $('#managementEntry')?.classList.toggle('active', isPureManagement);
   $('#railSettingsEntry')?.classList.toggle('active', isPureManagement);
-  const noSidebarViews = ['issues', 'approvals', 'observability', 'codereview', 'autotest', 'knowledgebase', 'onboarding', 'sops', 'flow', 'platform'];
+  const noSidebarViews = ['issues', 'runs', 'approvals', 'observability', 'codereview', 'autotest', 'knowledgebase', 'onboarding', 'sops', 'flow', 'platform'];
   document.body.classList.toggle('no-sidebar', noSidebarViews.includes(name));
   document.body.classList.toggle('chat-next-active', name==='collaboration');
   if(name==='collaboration')mountNativeChat();

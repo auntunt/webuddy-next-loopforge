@@ -132,15 +132,25 @@
     atState.errorMsg = '';
     try {
       const pid = currentProjectId();
+      atState.reqSeq = (atState.reqSeq || 0) + 1;
+      const mySeq = atState.reqSeq;
       const q = pid ? '?projectId=' + encodeURIComponent(pid) : '';
       if (!atState.draftByProject) atState.draftByProject = {};
       if (atState.lastProjectId && atState.lastProjectId !== pid) {
         atState.draftByProject[atState.lastProjectId] = { ...atState.draft };
         const restored = atState.draftByProject[pid];
-        atState.draft = restored ? { ...restored } : { name: '', baseUrl: '', preconditionUrl: '', stepsText: '' };
+        atState.draft = restored ? { ...restored } : {
+          title: '',
+          baseUrl: '',
+          preconditionUrl: '',
+          naturalRequirement: '',
+          customStepsJson: '',
+          advancedSteps: false,
+        };
       }
       atState.lastProjectId = pid;
       const data = await reqJSON('/api/webuddy/autotest/overview' + q);
+      if (mySeq !== atState.reqSeq || currentProjectId() !== pid) return;
       atState.overview = data;
       atState.cases = data.cases || [];
       atState.runs = data.recentRuns || [];

@@ -77,7 +77,11 @@ func TestAutonomySelfHealAndDynamicReject(t *testing.T) {
 		ID: "custom-wf",
 		Nodes: []domain.WorkflowNode{
 			{ID: "implement", Type: "agent"},
-			{ID: "review", Type: "agent"}, // no RejectTo configured!
+			{ID: "unrelated-sibling", Type: "agent"}, // sits right before review in array, but NOT an ancestor!
+			{ID: "review", Type: "agent"},            // no RejectTo configured!
+		},
+		Edges: []domain.WorkflowEdge{
+			{Source: "implement", Target: "review"},
 		},
 	}
 	r := &domain.Run{
@@ -85,25 +89,26 @@ func TestAutonomySelfHealAndDynamicReject(t *testing.T) {
 		WorkflowSnapshot: wf,
 		ExecutionContext: domain.TelemetryContext{ProjectID: "auto-p"},
 		Nodes: map[string]*domain.NodeRun{
-			"implement": {Status: "succeeded", ReworkCount: 0},
-			"review":    {Status: "failed"},
+			"implement":         {Status: "succeeded", ReworkCount: 0},
+			"unrelated-sibling": {Status: "succeeded", ReworkCount: 0},
+			"review":            {Status: "failed"},
 		},
 	}
 
 	// Self-heal generates mirror registry hint on EAI_AGAIN.
-	fb, ok := e.tryAutonomySelfHeal(r, wf.Nodes[1], errors.New("npm ERR! EAI_AGAIN registry.npmjs.org"))
+	fb, ok := e.tryAutonomySelfHeal(r, wf.Nodes[2], errors.New("npm ERR! EAI_AGAIN registry.npmjs.org"))
 	if !ok || !strings.Contains(fb, "npmmirror") {
 		t.Fatalf("expected npmmirror prescription, got ok=%v fb=%q", ok, fb)
 	}
 
-	// Dynamic reject routes failed review back to preceding implement node.
-	if target := e.autonomyDynamicRejectTarget(r, wf.Nodes[1], errors.New("unit test failed")); target != "implement" {
+	// Dynamic reject routes failed review back to true DAG ancestor 'implement', NOT array sibling 'unrelated-sibling'.
+	if target := e.autonomyDynamicRejectTarget(r, wf.Nodes[2], errors.New("unit test failed")); target != "implement" {
 		t.Fatalf("expected dynamic reject target 'implement', got %q", target)
 	}
 
 	// Respects ReworkCount cap (2).
 	r.Nodes["implement"].ReworkCount = 2
-	if target := e.autonomyDynamicRejectTarget(r, wf.Nodes[1], errors.New("unit test failed")); target != "" {
+	if target := e.autonomyDynamicRejectTarget(r, wf.Nodes[2], errors.New("unit test failed")); target != "" {
 		t.Fatalf("expected empty target after rework cap reached, got %q", target)
 	}
 }

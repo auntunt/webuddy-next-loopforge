@@ -1244,17 +1244,32 @@ function deliveryReviewSummaryCardHTML(r,ctx,runProject){
   const arts=Array.isArray(r.artifacts)?r.artifacts:[];
   const latestReport=[...arts].reverse().find(a=>/\.md$/i.test(a.path||a.name||'')&&!/patch/i.test(a.name||''));
   const issue=ctx?.issue;
-  const prUrl=String(issue?.deliveryMrUrl||(issue?.deliveryMrs||[])[0]?.url||'').trim();
+  const prCreatedEv=[...events].reverse().find(e=>e.type==='autonomy.pr_created');
+  const prFailedEv=[...events].reverse().find(e=>e.type==='autonomy.pr_failed');
+  const evPrUrl=prCreatedEv?.message?.match(/https:\/\/github\.com\/[^\s]+/)?.[0]||'';
+  const prUrl=String(evPrUrl||issue?.deliveryMrUrl||(issue?.deliveryMrs||[])[0]?.url||'').trim();
   const prNum=prUrl.match(/\/pull\/(\d+)/)?.[1]||'';
+  const isGitHubRepo=r.repository?.provider==='github'||String(r.repository?.cloneUrl||'').includes('github.com');
+  const prFailed=!prUrl&&!!prFailedEv;
   const prAction=prUrl
     ? `<a class="button primary small" href="${escapeHTML(prUrl)}" target="_blank" rel="noopener noreferrer">🔗 查看并审阅 GitHub PR${prNum?' #'+escapeHTML(prNum):''}</a>`
-    : (r.repository?.provider==='github'||String(r.repository?.cloneUrl||'').includes('github.com')
-      ? `<button type="button" class="button primary small" data-create-github-pr="${escapeHTML(r.id)}">🚀 一键创建 GitHub PR</button>`
+    : (isGitHubRepo
+      ? `<button type="button" class="button primary small" data-create-github-pr="${escapeHTML(r.id)}">${prFailed?'🔄 重试创建 GitHub PR':'🚀 一键创建 GitHub PR'}</button>`
       : '');
   const reportBtn=latestReport?`<button type="button" class="button ghost small" data-artifact="${escapeHTML(latestReport.id)}">📄 审阅交付报告 (${escapeHTML(latestReport.path||latestReport.name)})</button>`:'';
   const diffBtn=`<button type="button" class="button ghost small" data-jump-run-tab="workspace">🔍 查看代码 Diff</button>`;
-  const autonomyPill=runProject?.fullAutonomy?'<span class="callout-badge" style="background:#059669;color:#fff">🤖 全托管托底交付</span>':'<span class="callout-badge" style="background:#059669;color:#fff">交付完成</span>';
-  return `<div class="approval-callout" style="border-color:rgba(16,185,129,.35);background:linear-gradient(135deg,rgba(16,185,129,.07),rgba(59,130,246,.04));margin-bottom:14px"><div class="callout-head"><div class="callout-title-row">${autonomyPill}<b class="callout-title">本次 SOP 已完成交付，等待人类最终审阅确认</b></div></div><div class="callout-content" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px;margin:6px 0 10px"><div><strong class="callout-label">交付仓库与分支</strong><p class="callout-text" style="margin:2px 0 0"><b>${escapeHTML(repoName)}</b> · <code>${escapeHTML(branchText)}</code></p></div><div><strong class="callout-label">AI 自动托底记录</strong><p class="callout-text" style="margin:2px 0 0">${escapeHTML(autoSummary)}</p></div><div><strong class="callout-label">可溯源证据快照</strong><p class="callout-text" style="margin:2px 0 0">${arts.length} 份不可变产物与完整日志</p></div></div><div class="ap-buttons" style="flex-wrap:wrap;gap:8px">${prAction}${reportBtn}${diffBtn}</div></div>`;
+  const autonomyPill=prFailed
+    ? '<span class="callout-badge failed">PR 待重试</span>'
+    : (runProject?.fullAutonomy?'<span class="callout-badge" style="background:#059669;color:#fff">🤖 全托管托底交付</span>':'<span class="callout-badge" style="background:#059669;color:#fff">执行完成</span>');
+  const headline=prFailed
+    ? 'SOP 执行已完成，但自动创建 GitHub PR 失败（补丁已安全保存，可一键重试）'
+    : (prUrl
+      ? '本次 SOP 已完成交付并创建 PR，等待人类最终审阅合入'
+      : '本次 SOP 执行已完成，代码补丁已就绪（等待创建 PR 或人工确认）');
+  const prFailBanner=prFailed?`<p class="callout-text" style="margin:0 0 8px;color:#b91c1c;font-size:12px">${escapeHTML(prFailedEv.message||'')}</p>`:'';
+  const borderCol=prFailed?'rgba(220,38,38,.35)':'rgba(16,185,129,.35)';
+  const bgStyle=prFailed?'rgba(220,38,38,.05)':'linear-gradient(135deg,rgba(16,185,129,.07),rgba(59,130,246,.04))';
+  return `<div class="approval-callout" style="border-color:${borderCol};background:${bgStyle};margin-bottom:14px"><div class="callout-head"><div class="callout-title-row">${autonomyPill}<b class="callout-title">${headline}</b></div></div>${prFailBanner}<div class="callout-content" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px;margin:6px 0 10px"><div><strong class="callout-label">交付仓库与分支</strong><p class="callout-text" style="margin:2px 0 0"><b>${escapeHTML(repoName)}</b> · <code>${escapeHTML(branchText)}</code></p></div><div><strong class="callout-label">AI 自动托底记录</strong><p class="callout-text" style="margin:2px 0 0">${escapeHTML(autoSummary)}</p></div><div><strong class="callout-label">可溯源证据快照</strong><p class="callout-text" style="margin:2px 0 0">${arts.length} 份不可变产物与完整日志</p></div></div><div class="ap-buttons" style="flex-wrap:wrap;gap:8px">${prAction}${reportBtn}${diffBtn}</div></div>`;
 }
 function renderRunDetail(r){
   const host=$('#runDetail');if(!r){host.innerHTML='<div class="empty-properties"><div>◷</div><b>选择一次运行</b><p>节点状态、产物和执行轨迹会显示在这里</p></div>';delete host.dataset.runId;delete host.dataset.nodeId;return}

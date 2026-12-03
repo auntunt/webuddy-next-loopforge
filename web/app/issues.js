@@ -756,14 +756,14 @@ function defaultSOPForIssue(issue){
   return inRunnable('requirement-development-production')?'requirement-development-production':(runnable[0]?.id||'requirement-development-production');
 }
 function bindIssueTriggers(root=document){root.querySelectorAll('[data-trigger-issue]').forEach(button=>{button.onclick=e=>{e.stopPropagation();e.preventDefault();triggerIssue(button.dataset.triggerIssue)}})}
-async function resumeRun(runId,fromEl){
+async function resumeRun(runId,fromEl,overrideContext){
   if(!runId)return toast('没有可继续的运行');
   const issue=(state.data.issues||[]).find(i=>i.id===issueIdForRun(runId));
   const blocked=issueExecutionBlocked(issue);if(blocked)return toast(blocked);
   const run=cachedRun(runId);
   if(queuedRunActionBlocked(runId))return;
   if(run?.status==='cancelled')return toast('已取消的运行不能重试');
-  let context=readHumanContext(fromEl);
+  let context=String(overrideContext||'').trim()||readHumanContext(fromEl);
   if(!context && !fromEl?.closest?.('[data-human-context-root]') && runRetryNeedsContext(run)){
     const typed=await afPrompt({title:'补充执行上下文',message:'可补充上下文后再从失败节点继续（例如单测失败用例名）。留空则直接重试，取消则中止。',placeholder:'例如：修复某用例或调整依赖',defaultValue:''});
     if(typed===null)return;

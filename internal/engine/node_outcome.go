@@ -98,11 +98,13 @@ func (e *Engine) nodeFailedAt(runID string, node domain.WorkflowNode, attempt, g
 			if allowReject && node.RejectTo != "" && r.Nodes[node.RejectTo] != nil && r.Nodes[node.RejectTo].ReworkCount < max(1, node.MaxReworks) {
 				shouldReject = true
 				rejectTarget = node.RejectTo
-			} else if dynTarget := e.autonomyDynamicRejectTarget(r, node, err); dynTarget != "" {
-				shouldReject = true
-				dynamicReject = true
-				rejectTarget = dynTarget
-				rejectReason = "🤖 全托管自动打回上游修复：" + err.Error()
+			} else if allowReject && !isMaxTurnsErr(err) {
+				if dynTarget := e.autonomyDynamicRejectTarget(r, node, err); dynTarget != "" {
+					shouldReject = true
+					dynamicReject = true
+					rejectTarget = dynTarget
+					rejectReason = "🤖 全托管自动打回上游修复：" + err.Error()
+				}
 			}
 		}
 	})
@@ -390,7 +392,9 @@ func (e *Engine) finishAt(id string, generation int, status, msg string) {
 	// Resolving MRs calls Gongfeng, so it runs outside the run state lock.
 	if delivered != nil {
 		mrs := e.deliveryMRsFromRun(*delivered)
-		if len(mrs) == 0 && e.runUsesOnlyLocalArchiveRepos(*delivered) {
+		if len(mrs) == 0 {
+			// Never mark an issue merged/done without actual MR/PR evidence;
+			// async PR delivery will upgrade it once the PR is actually created.
 			_ = e.repo.MarkIssuePatchReadyFromSOP(delivered.ExecutionContext.IssueID, deliveredAt)
 		} else {
 			_ = e.repo.MarkIssueDeliveredFromSOPMRs(delivered.ExecutionContext.IssueID, mrs, deliveredAt)

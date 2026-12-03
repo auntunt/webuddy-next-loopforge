@@ -65,7 +65,7 @@ func isAutonomyHardStop(text string) bool {
 func buildAutonomyPrescription(reason string) string {
 	lower := strings.ToLower(reason)
 	var tips []string
-	if strings.Contains(lower, "cannot find module") || strings.Contains(lower, "module_not_found") || strings.Contains(lower, "缺少") && strings.Contains(lower, "依赖") {
+	if strings.Contains(lower, "cannot find module") || strings.Contains(lower, "module_not_found") || (strings.Contains(lower, "缺少") && strings.Contains(lower, "依赖")) {
 		tips = append(tips, "先在仓库目录执行 `npm install --no-audit --no-fund`（如遇源慢则加 `--registry=https://registry.npmmirror.com`）补齐缺失依赖，再继续测试与启动服务。")
 	}
 	if strings.Contains(lower, "eai_again") || strings.Contains(lower, "etimedout") || strings.Contains(lower, "enotfound") {
@@ -130,38 +130,76 @@ func (e *Engine) tryAutonomySelfHeal(r *domain.Run, node domain.WorkflowNode, er
 	return buildAutonomyPrescription(err.Error()), true
 }
 
-// autonomyDynamicRejectTarget finds the closest upstream agent node when a
-// FullAutonomy workflow node fails without an explicit RejectTo configured.
+// autonomyDynamicRejectTarget finds the closest true DAG upstream agent node
+// via wf.Edges when a FullAutonomy workflow node fails without an explicit RejectTo.
+// Returns "" if there is no unique closest ancestor or on infrastructure/max-turns errors.
 func (e *Engine) autonomyDynamicRejectTarget(r *domain.Run, node domain.WorkflowNode, err error) string {
 	if !e.projectFullAutonomy(r) || r == nil || node.RejectTo != "" || err == nil {
 		return ""
 	}
-	if isAutonomyHardStop(err.Error()) {
+	if isAutonomyHardStop(err.Error()) || isMaxTurnsErr(err) {
 		return ""
 	}
 	wf := workflowForRun(e.repo, *r)
-	idx := -1
-	for i, n := range wf.Nodes {
-		if n.ID == node.ID {
-			idx = i
-			break
-		}
+	nodeByID := make(map[string]domain.WorkflowNode, len(wf.Nodes))
+	for _, n := range wf.Nodes {
+		nodeByID[n.ID] = n
 	}
-	if idx <= 0 {
-		return ""
+	incoming := map[string][]string{}
+	for _, edge := range wf.Edges {
+		incoming[edge.Target] = append(incoming[edge.Target], edge.Source)
 	}
 	limit := autonomyDefaultMaxReworks
 	if node.MaxReworks > 0 {
 		limit = node.MaxReworks
 	}
-	for i := idx - 1; i >= 0; i-- {
-		cand := wf.Nodes[i]
-		if cand.Type != "agent" {
-			continue
+	// BFS backwards along real DAG edges to find the closest eligible ancestor agent(s).
+	visited := map[string]bool{node.ID: true}
+	frontier := incoming[node.ID]
+	for len(frontier) > 0 {
+		var nextFrontier []string
+		var eligible []string
+		for _, id := range frontier {
+			if visited[id] {
+				continue
+			}
+			visited[id] = true
+			cand, ok := nodeByID[id]
+			if ok && cand.Type == "agent" {
+				if nr := r.Nodes[cand.ID]; nr != nil && nr.ReworkCount < limit {
+					eligible = append(eligible, cand.ID)
+				}
+			}
+			nextFrontier = append(nextFrontier, incoming[id]...)
 		}
-		if nr := r.Nodes[cand.ID]; nr != nil && nr.ReworkCount < limit {
-			return cand.ID
+		if len(eligible) == 1 {
+			return eligible[0]
 		}
+		if len(eligible) > 1 {
+			// Ambiguous parallel upstream branches: do not guess which branch caused failure.
+			return ""
+		}
+		frontier = nextFrontier
 	}
 	return ""
+}
+
+// AppendRunEventIfGeneration appends a run event safely under the engine run lock
+// only when the run still matches the expected status and generation.
+func (e *Engine) AppendRunEventIfGeneration(runID, expectedStatus string, expectedGen int, eventType, message string) bool {
+	if e == nil || strings.TrimSpace(runID) == "" {
+		return false
+	}
+	appended := false
+	e.updateRun(runID, func(r *domain.Run) {
+		if expectedStatus != "" && r.Status != expectedStatus {
+			return
+		}
+		if expectedGen > 0 && r.Generation != expectedGen {
+			return
+		}
+		e.event(r, "", eventType, message)
+		appended = true
+	})
+	return appended
 }

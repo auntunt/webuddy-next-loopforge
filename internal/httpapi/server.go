@@ -262,19 +262,29 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 			go func(runID, projID string, settledGen int) {
 				ctx, cancel := context.WithTimeout(context.Background(), 50*time.Second)
 				defer cancel()
-				if mr, err := d.createGitHubPRFromRunPatch(ctx, runID, 0); err == nil && strings.TrimSpace(mr.URL) != "" {
-					if latest, ok := s.Run(runID); ok && latest.Status == "succeeded" && latest.Generation == settledGen {
-						now := time.Now().UTC()
-						latest.Events = append(latest.Events, domain.RunEvent{
-							ID:        "ev-" + strconv.FormatInt(now.UnixNano(), 10),
-							RunID:     runID,
-							Type:      "autonomy.pr_created",
-							Message:   "🤖 全托管交付：已自动推送独立分支并创建 GitHub PR，等待人类审阅合入：" + mr.URL,
-							Timestamp: now,
-						})
-						_ = s.PutRun(latest)
-					}
+				mr, err := d.createGitHubPRFromRunPatch(ctx, runID, 0)
+				if err == nil && strings.TrimSpace(mr.URL) != "" {
+					d.engine.AppendRunEventIfGeneration(
+						runID,
+						"succeeded",
+						settledGen,
+						"autonomy.pr_created",
+						"🤖 全托管交付：已自动推送独立分支并创建 GitHub PR，等待人类审阅合入："+mr.URL,
+					)
 					defaultEventHub.publish("run_changed", projID, runID)
+				} else if err != nil {
+					msg := strings.TrimSpace(err.Error())
+					// Only record a visible PR failure when this run actually targeted a GitHub repo with a patch.
+					if msg != "" && !strings.Contains(msg, "未关联 GitHub 代码仓库") && !strings.Contains(msg, "没有可提交的代码变更补丁") {
+						d.engine.AppendRunEventIfGeneration(
+							runID,
+							"succeeded",
+							settledGen,
+							"autonomy.pr_failed",
+							"⚠️ 自动创建 GitHub PR 失败（SOP 代码补丁已保存，可点击重试）："+msg,
+						)
+						defaultEventHub.publish("run_changed", projID, runID)
+					}
 				}
 			}(settled.ID, pid, settled.Generation)
 			// Only trigger async KB batch sync when this run targets a repository and is not a read-only audit/intake SOP.

@@ -81,13 +81,11 @@ func (h *webuddyKBHandlers) repos(c *gin.Context) {
 		}
 		lp := strings.TrimSpace(r.LocalPath)
 		if lp == "" && h.deps != nil {
-			lp = h.deps.effectiveKBRepoPath(c.Request.Context(), r, actorUID, true, false)
-			if lp != "" {
-				if _, hg0, hkb0, _ := inspectLocalRepo(lp); !hg0 && !hkb0 {
-					scanCtx, cancel := context.WithTimeout(c.Request.Context(), 12*time.Second)
-					_, _ = h.svc.Scan(scanCtx, lp)
-					cancel()
-				}
+			// Non-blocking lookup: never run synchronous git clone or 12s scan inside GET /kb/repos.
+			lp = h.deps.effectiveKBRepoPath(c.Request.Context(), r, actorUID, false, false)
+			if lp == "" && strings.TrimSpace(r.CloneURL) != "" {
+				h.deps.triggerAsyncKBRepoMirror(r, actorUID)
+				continue
 			}
 		}
 		if lp == "" {

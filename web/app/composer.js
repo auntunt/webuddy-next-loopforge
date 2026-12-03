@@ -189,27 +189,28 @@ function reqFooterNote(){
   return reqUsesSOP()?'可直接「创建并立即执行」启动 SOP，也可先去对话澄清或仅保存草稿':'不绑定 SOP，定时任务也不会自动认领；以后想跑 SOP 可在详情里选择';
 }
 function renderReqFooter(){
-  const creating=!!state.reqCreating;
+  const creatingMode=state.reqCreating||'';
+  const creating=!!creatingMode;
   const reason=reqDescription()?'':'先写一句需求';
   const useSOP=reqUsesSOP();
   const create=$('#reqCreate'),chat=$('#reqCreateChat'),start=$('#reqCreateAndStart');
   if(create){
     create.disabled=creating||!!reason;
     create.title=reason||'仅保存为需求记录，暂不启动执行';
-    create.innerHTML=creating==='issue'?'<span class="req-spin" aria-hidden="true"></span>正在创建…':'创建需求';
+    create.innerHTML=creatingMode==='issue'?'<span class="req-spin" aria-hidden="true"></span>正在创建…':'创建需求';
   }
   if(chat){
     chat.disabled=creating||!!reason;
     chat.title=reason||'建单后打开 AI 工作台，新对话里已 @ 这个需求';
     chat.classList.toggle('primary',!useSOP);
     chat.classList.toggle('ghost',useSOP);
-    chat.innerHTML=creating==='chat'?'<span class="req-spin" aria-hidden="true"></span>正在创建…':`${reqIcon('chat')}创建并去对话澄清`;
+    chat.innerHTML=creatingMode==='chat'?'<span class="req-spin" aria-hidden="true"></span>正在创建…':`${reqIcon('chat')}创建并去对话澄清`;
   }
   if(start){
     start.hidden=!useSOP;
     start.disabled=creating||!!reason||!useSOP;
     start.title=reason||'创建需求并立即启动所选 SOP 执行';
-    start.innerHTML=creating==='start'?'<span class="req-spin" aria-hidden="true"></span>正在启动…':'⚡ 创建并立即执行';
+    start.innerHTML=creatingMode==='start'?'<span class="req-spin" aria-hidden="true"></span>正在启动…':'⚡ 创建并立即执行';
   }
   const note=$('#reqComposerHint');
   if(note)note.textContent=reqFooterNote();
@@ -483,14 +484,15 @@ async function createIssueFromChat(target,mode){
     renderIssues();
     if(dispatchError){
       toast(`需求已创建，但启动执行受阻：${dispatchError}（已为你打开需求，处理后可直接继续）`,'err');
-      openIssueDetail(issue.id,'sop');
+      const needsClarify=/澄清|clarif/i.test(dispatchError);
+      openIssueDetail(issue.id,needsClarify?'clarify':'sop');
       return;
     }
     if(syncError)toast('已在平台建单，TAPD 同步失败：'+syncError,'err');
     else if(startedRunId)toast('已创建需求并立即启动 SOP 执行','ok');
     else if(target==='tapd')toast(`已创建需求并同步 TAPD ${issue.externalRef?.externalId||''}`,'ok');
     else toast(toChat?'已创建需求，在对话里继续澄清':(useSOP?'任务已保存（尚未自动启动），可在详情里触发 SOP 开始执行':'已创建需求（不使用 SOP）'),'ok');
-    if(startedRunId)openRun(startedRunId);
+    if(startedRunId)openRunFromId(startedRunId,{forceRuns:true});
     else if(toChat)openIssueInChat(issue);
     else openIssueDetail(issue.id);
   }catch(err){toast(err.message,'err')}

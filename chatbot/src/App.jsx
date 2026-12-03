@@ -703,6 +703,7 @@ export default function App() {
       if (event.data?.type === "agentflow-chat-open-session") {
         const sid = String(event.data.sessionId || "").trim();
         if (sid) {
+          try { sessionStorage.removeItem("webuddy.pendingOpenSessionId"); } catch {}
           chat.refreshSessions?.();
           chat.open(sid);
         }
@@ -2166,7 +2167,17 @@ export default function App() {
           <HomeWelcome
             onOpenView={navigate}
             onStartTask={() => {
-              input.current?.focus?.();
+              if (!text.trim()) {
+                setText("请帮我实现 / 修复以下需求，先确认改动范围后按 SOP 执行并交付 PR：\n");
+              }
+              setTimeout(() => {
+                const el = input.current;
+                if (el) {
+                  el.focus?.();
+                  const len = el.value?.length || 0;
+                  el.setSelectionRange?.(len, len);
+                }
+              }, 20);
             }}
             hasProjects={(chat.projects || []).length > 0}
             onCreateProject={(intent) => {

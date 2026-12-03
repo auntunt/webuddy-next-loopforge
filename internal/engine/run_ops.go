@@ -306,6 +306,9 @@ func (e *Engine) Reject(runID string, req domain.RejectRequest, expected ...Node
 	if r.Nodes[target] == nil {
 		return fmt.Errorf("reject target not found")
 	}
+	if target != req.NodeID && len(wf.Edges) > 0 && !ancestors(wf, req.NodeID)[target] {
+		return fmt.Errorf("reject target %s is not an upstream ancestor of %s", target, req.NodeID)
+	}
 	for _, n := range wf.Nodes {
 		if n.ID == req.NodeID && n.MaxReworks > 0 && r.Nodes[target].ReworkCount >= n.MaxReworks {
 			return fmt.Errorf("rework limit reached")

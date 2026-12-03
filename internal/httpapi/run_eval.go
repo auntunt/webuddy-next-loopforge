@@ -160,6 +160,27 @@ func (h *runsHandlers) startRunEval(c *gin.Context) {
 	c.JSON(http.StatusAccepted, rec)
 }
 
+func (h *runsHandlers) convergeOrphanRunEval(id string, rec domain.RunEvalRecord) domain.RunEvalRecord {
+	if rec.Status != domain.RunEvalRunning {
+		return rec
+	}
+	hub := h.evalHub()
+	hub.mu.Lock()
+	job := hub.jobs[id]
+	hub.mu.Unlock()
+	if job != nil {
+		return rec
+	}
+	// Orphan running record after server restart: converge to failed so clients never loop SSE reconnects.
+	rec.Status = domain.RunEvalFailed
+	if strings.TrimSpace(rec.Error) == "" {
+		rec.Error = "服务重启导致评测中断，请点击重新评测"
+	}
+	rec.FinishedAt = time.Now().UTC()
+	_ = h.repo.PutRunEval(rec)
+	return rec
+}
+
 func (h *runsHandlers) getRunEval(c *gin.Context) {
 	id := c.Param("id")
 	if !h.repo.RunExists(id) {
@@ -167,6 +188,7 @@ func (h *runsHandlers) getRunEval(c *gin.Context) {
 		return
 	}
 	if rec, ok := h.repo.LatestRunEval(id); ok {
+		rec = h.convergeOrphanRunEval(id, rec)
 		c.JSON(http.StatusOK, rec)
 		return
 	}
@@ -194,6 +216,7 @@ func (h *runsHandlers) streamRunEval(c *gin.Context) {
 	hub.mu.Unlock()
 	if job == nil {
 		if rec, ok := h.repo.LatestRunEval(id); ok {
+			rec = h.convergeOrphanRunEval(id, rec)
 			c.Header("Content-Type", "text/event-stream; charset=utf-8")
 			c.Status(http.StatusOK)
 			writeSSE(c, "done", rec)

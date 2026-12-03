@@ -29,8 +29,12 @@ function paintRunActivationProgress(id){
   });
 }
 
-async function waitForRunWorkspaceRestore(id, isCurrent=()=>true){
+async function waitForRunWorkspaceRestore(id, isCurrent=()=>true, maxWaitMs=180000){
+  const started=Date.now();
   for(;;){
+    if(Date.now()-started>maxWaitMs){
+      throw new Error('工作区恢复等待超时（3 分钟），后台可能仍在恢复中，请稍后重试或检查运行日志');
+    }
     await new Promise(resolve=>setTimeout(resolve,1000));
     if(!isCurrent())return;
     const status=await api(`/api/runs/${encodeURIComponent(id)}/workspace/restore`,{silent:true});

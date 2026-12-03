@@ -262,7 +262,7 @@ func (d *deps) syncLocalPathFromRemote(ctx context.Context, r domain.Repository,
 	if err := fetchCmd.Run(); err != nil {
 		return false
 	}
-	// Protect non-managed local dev directories from losing uncommitted edits.
+	// Protect non-managed local dev directories from losing uncommitted edits or unpushed commits.
 	isManagedArchive := strings.Contains(filepath.ToSlash(lp), "/uploaded-repos/") || strings.Contains(filepath.ToSlash(lp), "/.webuddy-uploaded-repos/")
 	if !isManagedArchive {
 		stCmd := exec.CommandContext(cctx, "git", "-C", lp, "status", "--porcelain", "--untracked-files=no")
@@ -270,11 +270,75 @@ func (d *deps) syncLocalPathFromRemote(ctx context.Context, r domain.Repository,
 		if out, err := stCmd.Output(); err != nil || len(bytes.TrimSpace(out)) > 0 {
 			return false
 		}
+		// Never discard unpushed local commits: check ahead/behind counts vs FETCH_HEAD.
+		revCmd := exec.CommandContext(cctx, "git", "-C", lp, "rev-list", "--left-right", "--count", "HEAD...FETCH_HEAD")
+		revCmd.Env = env
+		if revOut, err := revCmd.Output(); err == nil {
+			fields := strings.Fields(strings.TrimSpace(string(revOut)))
+			if len(fields) == 2 && fields[0] != "0" {
+				// Local branch is ahead of remote; do not reset or overwrite user's commits.
+				return false
+			}
+		}
+		// Fast-forward only on non-managed repos so history is never rewritten.
+		ffCmd := exec.CommandContext(cctx, "git", "-C", lp, "merge", "--ff-only", "FETCH_HEAD")
+		ffCmd.Env = env
+		return ffCmd.Run() == nil
 	}
-	// Reset tracked files to FETCH_HEAD; untracked directories (.tmh/, node_modules/) remain untouched.
+	// Managed platform archive directory: reset tracked files to FETCH_HEAD; untracked (.tmh/, node_modules/) remain untouched.
 	resetCmd := exec.CommandContext(cctx, "git", "-C", lp, "reset", "--hard", "FETCH_HEAD")
 	resetCmd.Env = env
 	return resetCmd.Run() == nil
+}
+
+var (
+	kbMirrorAsyncMu    sync.Mutex
+	kbMirrorInFlight   = map[string]bool{}
+	kbMirrorFailUntil  = map[string]time.Time{}
+)
+
+// triggerAsyncKBRepoMirror launches a background mirror clone+scan without blocking GET /kb/repos,
+// using a 5-minute negative cache when cloning fails so broken credentials don't stall every page load.
+func (d *deps) triggerAsyncKBRepoMirror(r domain.Repository, actorUID int64) string {
+	key := strings.TrimSpace(r.ID)
+	if key == "" {
+		return "idle"
+	}
+	now := time.Now()
+	kbMirrorAsyncMu.Lock()
+	if kbMirrorInFlight[key] {
+		kbMirrorAsyncMu.Unlock()
+		return "cloning"
+	}
+	if until, ok := kbMirrorFailUntil[key]; ok && now.Before(until) {
+		kbMirrorAsyncMu.Unlock()
+		return "failed_cached"
+	}
+	kbMirrorInFlight[key] = true
+	kbMirrorAsyncMu.Unlock()
+
+	go func() {
+		defer func() {
+			kbMirrorAsyncMu.Lock()
+			delete(kbMirrorInFlight, key)
+			kbMirrorAsyncMu.Unlock()
+		}()
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		lp := d.effectiveKBRepoPath(ctx, r, actorUID, true, false)
+		if lp == "" {
+			kbMirrorAsyncMu.Lock()
+			kbMirrorFailUntil[key] = time.Now().Add(5 * time.Minute)
+			kbMirrorAsyncMu.Unlock()
+			return
+		}
+		kbMirrorAsyncMu.Lock()
+		delete(kbMirrorFailUntil, key)
+		kbMirrorAsyncMu.Unlock()
+		svc := webuddykb.NewService()
+		_, _ = svc.Scan(ctx, lp)
+	}()
+	return "cloning"
 }
 
 func (d *deps) syncProjectKBReposFromRemote(ctx context.Context, projectID string, actorUID int64) {

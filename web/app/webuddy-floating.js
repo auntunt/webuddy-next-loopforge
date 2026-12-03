@@ -254,12 +254,13 @@
       sessions.forEach(s => {
         const gen = s && (s.generating || s.status === 'running' || s.activeGeneration);
         if (gen) {
+          const chatProjObj = projectsList.find(p => p.id === s.projectId);
           activeChats.push({
             id: 'chat-' + s.id,
             sessionId: s.id,
             kind: 'chat',
             projectId: s.projectId || '',
-            projectName: s.projectId || '',
+            projectName: chatProjObj ? chatProjObj.name : (s.projectId || ''),
             title: 'AI 对话处理中：' + (s.title || '当前会话'),
             status: 'running',
             progress: '后台持续推理中，点击回到该会话',
@@ -363,13 +364,17 @@
         const targetPid = btn.getAttribute('data-wb-project') || '';
         const targetRun = btn.getAttribute('data-wb-run') || '';
         if (targetPid && window.state && window.state.projectFilter !== targetPid) {
-          const switcher = document.getElementById('projectSwitcher') || document.getElementById('projectFilter');
-          if (switcher && [...switcher.options].some(o => o.value === targetPid)) {
-            switcher.value = targetPid;
-            switcher.dispatchEvent(new Event('change', { bubbles: true }));
+          if (typeof window.switchProject === 'function') {
+            window.switchProject(targetPid, { skipConfirm: true });
           } else {
-            window.state.projectFilter = targetPid;
-            try { localStorage.setItem('agentflow.activeProject', targetPid); } catch (_) {}
+            const switcher = document.getElementById('projectSwitcher') || document.getElementById('projectFilter');
+            if (switcher && [...switcher.options].some(o => o.value === targetPid)) {
+              switcher.value = targetPid;
+              switcher.dispatchEvent(new Event('change', { bubbles: true }));
+            } else {
+              window.state.projectFilter = targetPid;
+              try { localStorage.setItem('agentflow.activeProject', targetPid); } catch (_) {}
+            }
           }
         }
         if (hash && hash.startsWith('#/collaboration?session=')) {
@@ -380,8 +385,12 @@
           if (typeof window.switchView === 'function') window.switchView('collaboration');
           if (sid) {
             const msg = { type: 'agentflow-chat-open-session', sessionId: sid };
-            window.postMessage(msg, location.origin);
-            document.querySelector('iframe')?.contentWindow?.postMessage(msg, location.origin);
+            const sendToChat = () => {
+              const chatFrame = document.getElementById('chatNextFrame');
+              chatFrame?.contentWindow?.postMessage(msg, location.origin);
+            };
+            sendToChat();
+            setTimeout(sendToChat, 250);
           }
         } else if (hash) {
           location.hash = hash;
