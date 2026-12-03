@@ -777,15 +777,25 @@
       </div>
 
       <div class="runner-onboarding panel">
-        <div class="panel-heading"><h2>接入新机器</h2><span class="runner-platforms">macOS / Linux</span></div>
+        <div class="panel-heading">
+          <h2>接入新机器</h2>
+          <div style="display:flex;align-items:center;gap:6px">
+            <button type="button" class="button primary small" id="runnerOsTabUnix" data-runner-os-tab="unix">macOS / Linux / WSL2</button>
+            <button type="button" class="button ghost small" id="runnerOsTabWin" data-runner-os-tab="windows">Windows (PowerShell)</button>
+          </div>
+        </div>
         <ol class="runner-steps">
           <li><span class="runner-step-no">1</span><div><b>安装 CLI</b><small>claude / codex 等</small></div></li>
           <li><span class="runner-step-no">2</span><div><b>执行接入命令</b><small>绑定码 10 分钟有效</small></div></li>
           <li><span class="runner-step-no">3</span><div><b>选择认证来源</b><small>Claude Code、Codex 和 Antigravity 可用账号登录</small></div></li>
         </ol>
-        <div class="runner-command-box">
+        <div class="runner-command-box" id="runnerBindBoxUnix">
           <pre id="bindCliCommand" class="mono">(curl -fsSL --connect-timeout 5 <span id="bindHttpsOrigin">https://</span>/runners/install.sh || curl -fsSL <span id="bindHttpOrigin">http://</span>/runners/install.sh) | bash -s -- --server <span id="bindServerHost"></span> --token <span id="bindToken">生成中…</span> --service</pre>
           <button id="copyBindCommand" class="button dark small" type="button">复制命令</button>
+        </div>
+        <div class="runner-command-box" id="runnerBindBoxWin" hidden>
+          <pre id="bindWinCommand" class="mono">powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; &amp; ([scriptblock]::Create((irm '<span id="bindWinHttpsOrigin">https://</span>/runners/install.ps1'))) -Server '<span id="bindWinServerOrigin">https://</span>' -Token '<span id="bindWinToken">生成中…</span>' -Service"</pre>
+          <button id="copyBindWinCommand" class="button dark small" type="button">复制命令</button>
         </div>
         <div class="runner-command-foot">
           <p class="runner-command-note"><span aria-hidden="true">✓</span>仅主动连接平台，不开放本机端口</p>

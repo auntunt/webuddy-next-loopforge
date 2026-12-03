@@ -135,12 +135,35 @@ function renderRunnersView(){
   const httpsOrigin=`https://${host}`,httpOrigin=`http://${host}`;
   const bindHTTPS=$('#bindHttpsOrigin'),bindHTTP=$('#bindHttpOrigin'),bindHost=$('#bindServerHost');
   if(bindHTTPS)bindHTTPS.textContent=httpsOrigin;if(bindHTTP)bindHTTP.textContent=httpOrigin;if(bindHost)bindHost.textContent=host;
+  const tokenVal=state.runnerBindCode?.code||'生成中…';
   const tokenSpan=$('#bindToken');
-  if(tokenSpan)tokenSpan.textContent=state.runnerBindCode?.code||'生成中…';
+  if(tokenSpan)tokenSpan.textContent=tokenVal;
+  const winHttps=$('#bindWinHttpsOrigin'),winSrv=$('#bindWinServerOrigin'),winTok=$('#bindWinToken');
+  if(winHttps)winHttps.textContent=httpsOrigin;if(winSrv)winSrv.textContent=httpsOrigin;if(winTok)winTok.textContent=tokenVal;
+  const setRunnerOsTab=(os)=>{
+    state.runnerBindOS=os==='windows'?'windows':'unix';
+    const isWin=state.runnerBindOS==='windows';
+    const boxU=$('#runnerBindBoxUnix'),boxW=$('#runnerBindBoxWin');
+    const tabU=$('#runnerOsTabUnix'),tabW=$('#runnerOsTabWin');
+    if(boxU)boxU.hidden=isWin;
+    if(boxW)boxW.hidden=!isWin;
+    if(tabU){tabU.classList.toggle('primary',!isWin);tabU.classList.toggle('ghost',isWin);}
+    if(tabW){tabW.classList.toggle('primary',isWin);tabW.classList.toggle('ghost',!isWin);}
+  };
+  if(!state.runnerBindOS)setRunnerOsTab(/Windows/i.test(navigator.userAgent||'')?'windows':'unix');
+  else setRunnerOsTab(state.runnerBindOS);
+  const tabU=$('#runnerOsTabUnix'),tabW=$('#runnerOsTabWin');
+  if(tabU)tabU.onclick=()=>setRunnerOsTab('unix');
+  if(tabW)tabW.onclick=()=>setRunnerOsTab('windows');
   const copyBtn=$('#copyBindCommand');
   if(copyBtn)copyBtn.onclick=()=>{
     const text=$('#bindCliCommand')?.innerText||'';
     runnerCopyCommand(copyBtn,text,'已复制，10 分钟内有效');
+  };
+  const copyWinBtn=$('#copyBindWinCommand');
+  if(copyWinBtn)copyWinBtn.onclick=()=>{
+    const text=$('#bindWinCommand')?.innerText||'';
+    runnerCopyCommand(copyWinBtn,text,'已复制 Windows PowerShell 接入命令（10 分钟内有效）');
   };
   const uninstallHTTPS=$('#uninstallHttpsOrigin'),uninstallHTTP=$('#uninstallHttpOrigin');
   if(uninstallHTTPS)uninstallHTTPS.textContent=httpsOrigin;if(uninstallHTTP)uninstallHTTP.textContent=httpOrigin;

@@ -104,9 +104,9 @@ func binaryDownloadPlatform(c *gin.Context) (targetOS, targetArch string, ok boo
 		targetArch = "amd64"
 	}
 	switch targetOS {
-	case "darwin", "linux":
+	case "darwin", "linux", "windows":
 	default:
-		c.JSON(http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("unsupported os %q (darwin, linux)", targetOS)})
+		c.JSON(http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("unsupported os %q (darwin, linux, windows)", targetOS)})
 		return "", "", false
 	}
 	switch targetArch {

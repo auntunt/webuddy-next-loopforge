@@ -15,7 +15,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 )
 
@@ -256,20 +255,10 @@ func (m *runnerLoginManager) locked(ctx context.Context, source runnerLoginSourc
 		return runnerLoginSnapshot{}, err
 	}
 	defer file.Close()
-	for {
-		if err = syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err == nil {
-			break
-		}
-		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN) {
-			return runnerLoginSnapshot{}, err
-		}
-		select {
-		case <-ctx.Done():
-			return runnerLoginSnapshot{}, ctx.Err()
-		case <-time.After(25 * time.Millisecond):
-		}
+	if err := flockExclusive(ctx, file); err != nil {
+		return runnerLoginSnapshot{}, err
 	}
-	defer syscall.Flock(int(file.Fd()), syscall.LOCK_UN)
+	defer flockUnlock(file)
 	return fn(e, path+".pending")
 }
 
