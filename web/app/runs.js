@@ -1233,10 +1233,13 @@ function deliveryReviewSummaryCardHTML(r,ctx,runProject){
   const takeovers=events.filter(e=>e.type==='autonomy.takeover').length;
   const selfHeals=events.filter(e=>e.type==='autonomy.self_heal').length;
   const reworks=events.filter(e=>e.type==='autonomy.rework'||e.type==='gate.rejected').length;
+  const nodeRetries=Object.values(r.nodes||{}).reduce((sum,n)=>sum+Math.max(0,(Number(n?.attempt)||1)-1),0);
   const autoCount=takeovers+selfHeals+reworks;
   const autoSummary=autoCount>0
     ? `AI 自主托底 ${autoCount} 次（接管 ${takeovers} · 自愈 ${selfHeals} · 返工 ${reworks}）`
-    : '一次顺畅通过，零阻塞';
+    : (nodeRetries>0
+      ? `经 ${nodeRetries} 次自动重试后通过，人工零介入`
+      : '一次顺畅通过，零阻塞');
   const repoName=r.repository?.name||'代码仓库';
   const workBranch=r.repository?.workBranch||'';
   const baseBranch=r.repository?.baseBranch||r.repository?.defaultBranch||'';

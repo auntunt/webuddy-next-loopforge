@@ -293,6 +293,10 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 			}
 		}
 	}
+	if d.repo != nil {
+		// Silent Auto-Healer boot sweep: migrate retired project default SOPs (e.g. generic-backend-delivery).
+		d.silentHealAllProjectsOnBoot()
+	}
 	api := &Server{
 		deps:            d,
 		notifications:   &notificationHandlers{deps: d, service: notifications},

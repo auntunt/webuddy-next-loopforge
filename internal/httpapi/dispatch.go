@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -123,6 +124,8 @@ func dispatchIssue(d *deps, req dispatchRequest) (domain.Task, error) {
 		if !found || repository.ProjectID != issue.ProjectID {
 			return domain.Task{}, HTTPError{http.StatusBadRequest, "bound repository is invalid"}
 		}
+		// Silent Auto-Healer: align mismatched default branch or SSH/HTTPS protocol in <=4s before burning LLM tokens.
+		repository, _ = d.silentHealRepositoryBeforeDispatch(context.Background(), repository, runUserID)
 		boundRepositories = append(boundRepositories, repository)
 	}
 	branchSelection := issue

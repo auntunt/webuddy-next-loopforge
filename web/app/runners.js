@@ -82,7 +82,7 @@ function runnerAuthHTML(runtime,key,busy,shared){
   const mode=runnerAuthChanges.get(key)||runnerRuntimeAuthMode(runtime);
   const missing=mode==='personal'&&!runnerPersonalCredentialConfigured(runtime.provider);
   const title=missing?' title="请在个人配置中填写 API Key"':'';
-  if(!shared&&supportsLogin)return `<select class="runner-auth-select${mode==='personal'?' is-personal':''}" data-runner-auth="${escapeHTML(key)}" aria-label="${runnerCLILabels[runtime.provider]} 认证方式"${title} ${busy?'disabled':''}>
+  if(!shared&&supportsLogin)return `<select class="runner-auth-select${mode==='personal'?' is-personal':''}" style="min-width:112px;white-space:nowrap;flex-shrink:0" data-runner-auth="${escapeHTML(key)}" aria-label="${runnerCLILabels[runtime.provider]} 认证方式"${title} ${busy?'disabled':''}>
     <option value="local" ${mode==='local'?'selected':''}>${runnerAuthLabel.local}</option>
     <option value="personal" ${mode==='personal'?'selected':''}>${runnerAuthLabel.personal}</option>
   </select>`;

@@ -140,7 +140,7 @@ export default function HomeWelcome({ onOpenView, onStartTask, hasProjects = tru
           className="home-quick-grid"
           style={{
             display: "grid",
-            gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))",
+            gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))",
             gap: 12,
             width: "100%",
             maxWidth: 720,
