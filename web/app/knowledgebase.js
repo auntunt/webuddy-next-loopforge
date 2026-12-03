@@ -112,11 +112,17 @@
     if (!root.innerHTML.trim()) {
       root.innerHTML = '<div class="wb-page"><div class="wb-header"><div><h1>知识库</h1><p class="wb-subtitle">正在加载项目知识图谱…</p></div></div></div>';
     }
+    kbState.repoLoadError = '';
     try {
       const repoData = await reqJSON('/api/webuddy/kb/repos');
       kbState.repos = repoData.repos || [];
-    } catch (_) {
-      kbState.repos = [];
+    } catch (err) {
+      kbState.repoLoadError = (err && err.message) || '加载仓库列表失败';
+      if (!Array.isArray(kbState.repos)) kbState.repos = [];
+      if (kbState.repos.length === 0) {
+        render();
+        return;
+      }
     }
     if (kbState.repos.length === 0) {
       kbState.repoPath = '';
@@ -126,23 +132,42 @@
       render();
       return;
     }
+    const activePid = (window.state && window.state.projectFilter) || '';
     const storedPath = localStorage.getItem('webuddy.kb.repoPath') || '';
-    if (storedPath && kbState.repos.some(r => r.localPath === storedPath && r.exists)) {
+    if (storedPath && kbState.repos.some(r => r.localPath === storedPath && r.exists && (!activePid || r.projectId === activePid))) {
       kbState.repoPath = storedPath;
-    } else if (!kbState.repos.some(r => r.localPath === kbState.repoPath && r.exists)) {
+    } else if (!kbState.repos.some(r => r.localPath === kbState.repoPath && r.exists && (!activePid || r.projectId === activePid))) {
       kbState.repoPath = '';
     }
-    const activePid = (window.state && window.state.projectFilter) || '';
     const currentRepo = kbState.repos.find(r => r.localPath === kbState.repoPath && r.exists);
-    const currentMatchesActive = Boolean(currentRepo && (!activePid || currentRepo.projectId === activePid));
-    const matchActive = activePid && kbState.repos.find(r => r.projectId === activePid && r.exists);
-    if (!currentMatchesActive && matchActive) {
-      kbState.repoPath = matchActive.localPath;
-      localStorage.setItem('webuddy.kb.repoPath', kbState.repoPath);
+    const matchActive = activePid ? kbState.repos.find(r => r.projectId === activePid && r.exists) : null;
+    if (activePid) {
+      if (!currentRepo || currentRepo.projectId !== activePid) {
+        if (matchActive) {
+          kbState.repoPath = matchActive.localPath;
+          localStorage.setItem('webuddy.kb.repoPath', kbState.repoPath);
+        } else {
+          // Project has no bound/ready repository yet — never bleed another project's KB!
+          kbState.repoPath = '';
+          kbState.overview = null;
+          kbState.statecharts = null;
+          kbState.batchRunning = false;
+          render();
+          return;
+        }
+      }
     } else if (!currentRepo && kbState.repos.length > 0) {
       const preferred = kbState.repos.find(r => r.exists && r.hasGraph) || kbState.repos.find(r => r.exists) || kbState.repos[0];
       kbState.repoPath = preferred.localPath;
       localStorage.setItem('webuddy.kb.repoPath', kbState.repoPath);
+    }
+    if (kbState.lastLoadedRepoPath !== kbState.repoPath) {
+      kbState.lastLoadedRepoPath = kbState.repoPath;
+      kbState.statecharts = null;
+      kbState.searchHits = null;
+      kbState.docContent = null;
+      kbState.chainResult = null;
+      kbState.impactResult = null;
     }
     try {
       const q = kbState.repoPath ? ('?repoPath=' + encodeURIComponent(kbState.repoPath)) : '';
@@ -1091,6 +1116,10 @@
           localStorage.setItem('webuddy.kb.repoPath', kbState.repoPath);
           const pickedRepo = kbState.repos.find(r => r.localPath === kbState.repoPath);
           if (pickedRepo && pickedRepo.projectId && window.state) {
+            if (typeof window.switchProject === 'function' && window.state.projectFilter !== pickedRepo.projectId) {
+              window.switchProject(pickedRepo.projectId);
+              return;
+            }
             window.state.projectFilter = pickedRepo.projectId;
             try { localStorage.setItem('agentflow.activeProject', pickedRepo.projectId); } catch (_) {}
             const globalSel = document.getElementById('projectSwitcher') || document.getElementById('projectFilter');
@@ -1100,6 +1129,7 @@
             }
           }
           kbState.reqSeq++;
+          kbState.statecharts = null;
           kbState.searchHits = null;
           kbState.docContent = null;
           kbState.docInlinePin = null;

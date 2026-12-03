@@ -1245,6 +1245,7 @@ function bind(){
   $$('.requirement-close').forEach(b=>b.onclick=()=>closeRequirementComposer());
   $('#reqCreate').onclick=()=>createIssueFromChat();
   $('#reqCreateChat').onclick=()=>createIssueFromChat(undefined,'chat');
+  const reqStartBtn=$('#reqCreateAndStart');if(reqStartBtn)reqStartBtn.onclick=()=>createIssueFromChat(undefined,'start');
   $('#reqRepoChipToggle').onclick=e=>{e.stopPropagation();toggleReqRepoPopover()};
   $$('#reqTarget [data-req-target]').forEach(b=>b.onclick=()=>setReqTarget(b.dataset.reqTarget));
   $$('#reqDelivery [data-req-delivery]').forEach(b=>b.onclick=()=>setReqDelivery(b.dataset.reqDelivery));

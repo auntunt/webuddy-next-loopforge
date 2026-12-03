@@ -840,7 +840,8 @@ function bindApprovalMoreMenus(host){
   document.addEventListener('scroll',e=>{if(!(e.target instanceof Element&&e.target.closest('.ap-more-menu')))closeApprovalMoreMenus()},true);
 }
 async function renderApprovals(background=false){
-  if(!background){try{const [runs,tasks,issues]=await Promise.all([api('/api/runs'),api('/api/tasks'),api('/api/issues')]);state.data.runs=runs;state.data.tasks=tasks;state.data.issues=issues}catch(e){toast(e.message,'err')}}
+  let fetchOk=true;
+  if(!background){try{const [runs,tasks,issues]=await Promise.all([api('/api/runs'),api('/api/tasks'),api('/api/issues')]);state.data.runs=runs;state.data.tasks=tasks;state.data.issues=issues}catch(e){fetchOk=false;toast(e.message,'err')}}
   try{
     const pid=encodeURIComponent(state.projectFilter||'');
     const crData=await api('/api/codereview/reviews?projectId='+pid+'&limit=50',{silent:true});
@@ -861,8 +862,16 @@ async function renderApprovals(background=false){
     }catch(e){}
     return summary;
   }))).filter(r=>r.status==='waiting');
-  $('#approvalLiveState').classList.toggle('active',items.length>0);
-  const updated=$('#approvalLiveState [data-updated]');if(updated)updated.textContent=`更新于 ${new Date().toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'})}`;
+  $('#approvalLiveState').classList.toggle('active',items.length>0&&fetchOk);
+  const updated=$('#approvalLiveState [data-updated]');
+  if(updated){
+    if(fetchOk){
+      state.lastApprovalsSyncText=`更新于 ${new Date().toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'})}`;
+      updated.textContent=state.lastApprovalsSyncText;
+    }else{
+      updated.textContent=(state.lastApprovalsSyncText?`${state.lastApprovalsSyncText} · `:'')+'连接异常，重试中';
+    }
+  }
   updateApprovalBadge();
   $('#approvalStats').innerHTML=`<span class="issue-stat"><b>${items.length}</b> 条待确认</span>`;
   state.approvalItems=items;pruneApprovalSelection(items);

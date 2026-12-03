@@ -599,13 +599,13 @@ function renderSkillPreviewPanel(unified){
       : `<div style="font-size:12.5px;color:var(--muted)">暂无阶段定义</div>`;
 
     const nodeDetailHTML=activeNode
-      ? `<div style="margin-top:8px;padding:10px 12px;border-radius:8px;border:1px solid var(--line,#e2e8f0);background:var(--panel,#fff);font-size:12.5px;line-height:1.6">`
-        +`<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px">`
-        +`<strong>阶段 ${wbSkillUI.selectedNodeIdx+1}：${escapeHTML(activeNode.name||activeNode.id)}</strong>`
+      ? `<details style="margin-top:8px;padding:8px 12px;border-radius:8px;border:1px solid var(--line,#e2e8f0);background:var(--panel,#fff);font-size:12.5px;line-height:1.6">`
+        +`<summary style="cursor:pointer;display:flex;align-items:center;justify-content:space-between;gap:8px;font-weight:600;list-style:none">`
+        +`<span>阶段 ${wbSkillUI.selectedNodeIdx+1}：${escapeHTML(activeNode.name||activeNode.id)} <span style="font-weight:400;font-size:11.5px;color:var(--muted)">（点击展开阶段要求）</span></span>`
         +`<span style="font-size:11.5px;color:var(--muted)">${activeNode.type==='approval'?'人工确认门禁':(activeAgent?`执行角色：${escapeHTML(activeAgent.name)}`:'自动执行阶段')}</span>`
-        +`</div>`
-        +`<div style="color:var(--muted,#475569);white-space:pre-wrap">${escapeHTML(String(activeNode.taskPrompt||activeAgent?.prompt||activeAgent?.description||'按本阶段标准产出交付物并完成校验。').slice(0,420))}</div>`
-        +`</div>`
+        +`</summary>`
+        +`<div style="margin-top:6px;color:var(--muted,#475569);white-space:pre-wrap">${escapeHTML(String(activeNode.taskPrompt||activeAgent?.prompt||activeAgent?.description||'按本阶段标准产出交付物并完成校验。').slice(0,420))}</div>`
+        +`</details>`
       : '';
 
     const quickRunHTML=wbSkillUI.quickRunOpen
@@ -665,9 +665,9 @@ function renderSkillPreviewPanel(unified){
           +`<p style="margin:5px 0 0;font-size:12.5px;color:var(--muted,#475569);line-height:1.5">${escapeHTML(skillDisplayDesc(selected))}</p>`
         +`</div>`
         +`<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">`
-          +`<button type="button" class="button primary small" id="wbSkillEditInChat">在工作台口头调整</button>`
-          +`<button type="button" class="button ghost small" id="wbSkillToggleQuickRun">用此 Skill 立即执行</button>`
-          +`<button type="button" class="button ghost small" id="wbSkillOpenRawCanvas" style="color:var(--muted)">查看底层画布</button>`
+          +`<button type="button" class="button primary small" id="wbSkillToggleQuickRun">⚡ 用此流程立即执行</button>`
+          +`<button type="button" class="button ghost small" id="wbSkillEditInChat">在工作台口头调整</button>`
+          +`<button type="button" class="button ghost small" id="wbSkillOpenRawCanvas" style="color:var(--muted)">配置底层画布</button>`
         +`</div>`
       +`</div>`
       +pipelineHTML
@@ -871,7 +871,7 @@ function renderSOPCatalog(){
   const workflows=renderSkillPreviewPanel(unified);
   const before=sopCatalogMotion.snapshot(sopCatalog),focus=sopCatalogFocus(sopCatalog);
   sopCatalog.innerHTML=workflows.map(w=>wbSkillCard(w,metrics)).join('')||`<div class="empty-properties sop-empty"><b>当前场景下暂无 Skill，可切换「全部场景」或展开更多扩展模板。</b><div style="margin-top:10px"><button type="button" class="button ghost small" id="sopEmptyResetSceneBtn">查看全部场景</button></div></div>`;
-  sopCatalog.querySelector('#sopEmptyResetSceneBtn')?.addEventListener('click',()=>{wbSkillUI.scene='all';renderSOPCatalog()});
+  sopCatalog.querySelector('#sopEmptyResetSceneBtn')?.addEventListener('click',()=>{wbSkillUI.scene='全部场景';renderSOPCatalog()});
   let extraHost=$('#wbSkillExtraHost');
   if(!extraHost&&sopCatalog.parentElement){
     extraHost=document.createElement('div');

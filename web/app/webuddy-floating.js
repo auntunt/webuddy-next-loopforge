@@ -256,13 +256,14 @@
         if (gen) {
           activeChats.push({
             id: 'chat-' + s.id,
+            sessionId: s.id,
             kind: 'chat',
             projectId: s.projectId || '',
             projectName: s.projectId || '',
             title: 'AI 对话处理中：' + (s.title || '当前会话'),
             status: 'running',
-            progress: '后台持续推理中，可自由切换其他页面',
-            urlHash: '#/collaboration',
+            progress: '后台持续推理中，点击回到该会话',
+            urlHash: '#/collaboration?session=' + encodeURIComponent(s.id),
             elapsedSec: 0,
           });
         }
@@ -371,7 +372,20 @@
             try { localStorage.setItem('agentflow.activeProject', targetPid); } catch (_) {}
           }
         }
-        if (hash) location.hash = hash;
+        if (hash && hash.startsWith('#/collaboration?session=')) {
+          const sid = decodeURIComponent(hash.split('session=')[1] || '');
+          if (sid) {
+            try { sessionStorage.setItem('webuddy.pendingOpenSessionId', sid); } catch (_) {}
+          }
+          if (typeof window.switchView === 'function') window.switchView('collaboration');
+          if (sid) {
+            const msg = { type: 'agentflow-chat-open-session', sessionId: sid };
+            window.postMessage(msg, location.origin);
+            document.querySelector('iframe')?.contentWindow?.postMessage(msg, location.origin);
+          }
+        } else if (hash) {
+          location.hash = hash;
+        }
         if (hash === '#/approvals') {
           if (typeof window.switchView === 'function') window.switchView('approvals');
           if (targetRun && typeof window.focusApprovalRunCard === 'function') {

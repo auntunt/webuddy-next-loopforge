@@ -495,6 +495,7 @@ export default function App() {
   // Workspace and localhost addresses in replies open in the side panel's
   // Agent browser: the user's own browser cannot reach the execution machine.
   const [browserRequest, setBrowserRequest] = useState(null);
+  const pendingQuickIntentRef = useRef("");
   useEffect(() => setBrowserRequest(null), [chat.activeId]);
   const openAgentBrowser = useCallback((url) => {
     setBrowserRequest({ id: `${Date.now()}-${Math.random()}`, url });
@@ -2164,8 +2165,12 @@ export default function App() {
         ) : (
           <HomeWelcome
             onOpenView={navigate}
+            onStartTask={() => {
+              input.current?.focus?.();
+            }}
             hasProjects={(chat.projects || []).length > 0}
-            onCreateProject={() => {
+            onCreateProject={(intent) => {
+              pendingQuickIntentRef.current = typeof intent === "string" ? intent : "";
               setQuickAccessMode("create");
               setQuickAccessOpen(true);
             }}
@@ -2631,18 +2636,18 @@ export default function App() {
                         disabled={!text.trim() || !hasComposerExecutor || chat.submitting || composerLoading || uploading}
                         onClick={() => submit(true)}
                         title={
-                          hasAIMention(text, chat.users, references)
-                            ? "已 @AI/角色，直接发送也会触发执行"
+                          hasAIMention(text, chat.users, references) || attachments.length > 0
+                            ? "已附带文件或 @AI/角色，发送后将交由 AI 处理"
                             : "平时直接发送仅团队讨论；点击此处立即唤醒 AI 执行"
                         }
                         style={{
                           padding: "4px 9px",
                           borderRadius: 7,
                           border: "1px solid var(--accent, #684ce9)",
-                          background: hasAIMention(text, chat.users, references)
+                          background: hasAIMention(text, chat.users, references) || attachments.length > 0
                             ? "var(--accent, #684ce9)"
                             : "color-mix(in srgb, var(--accent, #684ce9) 12%, transparent)",
-                          color: hasAIMention(text, chat.users, references)
+                          color: hasAIMention(text, chat.users, references) || attachments.length > 0
                             ? "#fff"
                             : "var(--accent, #4f46e5)",
                           fontSize: 12,
@@ -2960,8 +2965,15 @@ export default function App() {
             onOpenView={(view) => navigate(view)}
             onCredentialsSaved={chat.refreshCredentials}
             onCompleted={async (nextProjectId) => {
+              const savedIntent = pendingQuickIntentRef.current;
+              pendingQuickIntentRef.current = "";
               await chat.refresh();
               if (nextProjectId) await chat.selectProject(nextProjectId);
+              if (savedIntent && savedIntent !== "start-task") {
+                navigate(savedIntent, nextProjectId ? { projectId: nextProjectId } : {});
+              } else if (savedIntent === "start-task") {
+                setTimeout(() => input.current?.focus?.(), 80);
+              }
             }}
           />
         </Suspense>

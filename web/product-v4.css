@@ -125,16 +125,18 @@ body.no-sidebar .platform-sidebar {
 /* 小栏通用按钮样式 */
 .platform-rail .rail-btn {
   position: relative;
-  width: 44px !important;
-  height: 44px !important;
-  min-height: 44px !important;
-  padding: 0 !important;
+  width: 50px !important;
+  height: 46px !important;
+  min-height: 46px !important;
+  padding: 2px 0 !important;
   margin: 0 auto !important;
   border: 0 !important;
-  border-radius: 12px !important;
+  border-radius: 10px !important;
   background: transparent !important;
   color: var(--rail-muted) !important;
   display: flex !important;
+  flex-direction: column !important;
+  gap: 2px !important;
   align-items: center !important;
   justify-content: center !important;
   cursor: pointer;
@@ -145,8 +147,8 @@ body.no-sidebar .platform-sidebar {
 }
 .platform-rail .rail-btn svg {
   display: block;
-  width: 20px;
-  height: 20px;
+  width: 18px;
+  height: 18px;
   flex-shrink: 0;
 }
 .platform-rail .rail-btn:hover {
@@ -284,8 +286,19 @@ html[data-theme="dark"] .platform-rail [data-tooltip]::before {
   flex-shrink: 0;
 }
 
-/* 图标栏固定为图标，不提供展开成文字行的开关。 */
+/* 图标栏保留短文字微标签，新用户无需悬停盲猜图标。 */
 .platform-rail .rail-label {
+  display: block;
+  font-size: 10px;
+  line-height: 1.1;
+  font-weight: 500;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+  max-width: 50px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.platform-rail .rail-user .rail-label {
   display: none;
 }
 @media (prefers-reduced-motion: reduce) {

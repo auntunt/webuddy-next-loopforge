@@ -133,6 +133,13 @@
     try {
       const pid = currentProjectId();
       const q = pid ? '?projectId=' + encodeURIComponent(pid) : '';
+      if (!atState.draftByProject) atState.draftByProject = {};
+      if (atState.lastProjectId && atState.lastProjectId !== pid) {
+        atState.draftByProject[atState.lastProjectId] = { ...atState.draft };
+        const restored = atState.draftByProject[pid];
+        atState.draft = restored ? { ...restored } : { name: '', baseUrl: '', preconditionUrl: '', stepsText: '' };
+      }
+      atState.lastProjectId = pid;
       const data = await reqJSON('/api/webuddy/autotest/overview' + q);
       atState.overview = data;
       atState.cases = data.cases || [];
@@ -291,8 +298,14 @@
         body: '{}',
       });
       const iss = res.issue || {};
-      atState.toastMsg = `🚨 已创建待裁定缺陷单「${iss.title || iss.id}」（可在左侧「需求」列表直接指派修复 SOP）。`;
+      atState.createdIssueId = iss.id || '';
+      atState.toastMsg = `🚨 已创建缺陷单「${iss.title || iss.id}」，正在为你打开该需求以便直接启动修复…`;
+      if (typeof window.refreshIssues === 'function') await window.refreshIssues().catch(() => {});
       await refreshOverview();
+      if (iss.id && typeof window.openIssueDetail === 'function') {
+        if (typeof window.switchView === 'function') window.switchView('issues');
+        window.openIssueDetail(iss.id, 'overview');
+      }
     } catch (e) {
       atState.errorMsg = e.message;
     } finally {

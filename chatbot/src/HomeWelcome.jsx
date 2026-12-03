@@ -45,6 +45,13 @@ function TitleSweep() {
 
 const quickEntries = [
   {
+    view: "start-task",
+    primary: true,
+    title: "⚡ 提需求 / 修 Bug",
+    desc: "一句话描述需求或报错，AI 自动改代码、跑验证并交付 PR",
+    cta: "立即开始 →",
+  },
+  {
     view: "knowledgebase",
     title: "了解项目",
     desc: "看业务架构、模块说明与源码定位（只读，不会改代码）",
@@ -64,7 +71,7 @@ const quickEntries = [
   },
 ];
 
-export default function HomeWelcome({ onOpenView, hasProjects = true, onCreateProject }) {
+export default function HomeWelcome({ onOpenView, onStartTask, hasProjects = true, onCreateProject }) {
   return (
     <div className="welcome home-welcome">
       <div className="home-welcome-lockup">
@@ -145,13 +152,27 @@ export default function HomeWelcome({ onOpenView, hasProjects = true, onCreatePr
               key={item.view}
               type="button"
               data-home-entry={item.view}
-              onClick={() => (!hasProjects && typeof onCreateProject === "function" ? onCreateProject() : onOpenView(item.view))}
+              onClick={() => {
+                if (!hasProjects && typeof onCreateProject === "function") {
+                  onCreateProject(item.view);
+                  return;
+                }
+                if (item.view === "start-task" && typeof onStartTask === "function") {
+                  onStartTask();
+                  return;
+                }
+                onOpenView(item.view);
+              }}
               style={{
                 textAlign: "left",
                 padding: "14px 16px",
                 borderRadius: 12,
-                border: "1px solid var(--line, var(--hui-border, #e2e8f0))",
-                background: "var(--surface, var(--hui-surface, #fff))",
+                border: item.primary
+                  ? "1.5px solid var(--accent, #684ce9)"
+                  : "1px solid var(--line, var(--hui-border, #e2e8f0))",
+                background: item.primary
+                  ? "color-mix(in srgb, var(--accent, #684ce9) 6%, var(--surface, #fff))"
+                  : "var(--surface, var(--hui-surface, #fff))",
                 color: "var(--text, var(--hui-text, #191c1f))",
                 cursor: "pointer",
                 display: "flex",
