@@ -40,14 +40,14 @@
 | :--- | :--- | :--- |
 | **📊 TMH 多语言代码图谱 (`webuddy_core`)** | Agent 不懂存量业务边界、幻觉改坏状态流转 | 零外部第三方依赖内置引擎；覆盖 Go / Python / TS / JS / Node HTTP / NestJS / Next.js / Rust / Java / C# / PHP / SQL；自动抽取**业务域 · 核心流程 · 数据表 · 确定性业务状态机 (Statecharts)**，自动生成术语表、架构决策、踩坑指南与待决问题，支持 `file:line` 源码行级溯源核验；远端 GitHub/GitLab 仓库自动浅克隆镜像并实时扫描。 |
 | **🔍 Review 2.0 深度可信审查与人工减负导读** | 大改动 Diff 漏审、人工复审找文件与行号心智负担重 | 14K 智能分批 + Hunk `[L行号]` 精准标注 + 过滤推断边的 TMH 业务上下文注入 + 多轮复审差量清单；前端内置**「人工审查减负导读」**（`🔴 必看 / 🟡 业务 / 折叠非核心`），支持**站内高亮展开源码、`Cursor / VS Code` 精确行号深链**与一键跳 TMH 图谱/真机回归/实时预览；严格交付门禁拦截未签收或覆盖不全的审查。 |
-| **🔌 松耦合多 Agent `/mcp/v2`（9 个正交工具）** | 研发习惯留在 Cursor / WorkBuddy / Codex，不愿被绑定到新工作流 | 提供 `POST /mcp/v2` 标准 JSON-RPC 端点，暴露 `context_save/get`、`kb_search/impact/chain`、`review_run/get`、`verify_run/get` 共 9 个正交工具；支持按 `repoRemote` 自动定位项目、乐观锁版本化协作、租户隔离、`.env/密钥` 敏感文件拦截与调用审计，且绝不向外部 Agent 暴露 `approve/gate.pass` 放行权。 |
+| **🔌 松耦合多 Agent `/mcp/v2`（14 个原子工具）** | 研发习惯留在 Cursor / WorkBuddy / Codex，不愿被绑定到新工作流 | 提供 `POST /mcp/v2` 标准 JSON-RPC 端点，暴露 `project_list`、`skill_list/get`、`env_self_heal`、`issue_get`、`context_save/get`、`kb_search/impact/chain`、`review_run/get`、`verify_run/get` 共 **14 个原子工具**；支持本地 IDE 毫秒级预检（`mode=preflight`）、按 `repoRemote` 自动定位项目、乐观锁协作、租户隔离、敏感文件拦截与调用审计，且绝不向外部 Agent 暴露 `approve/gate.pass` 放行权。 |
 | **🧭 可视化 SOP 流水线 & `pstack` 纪律** | 纯对话交付不可复现、多人团队缺乏统一工程标准 | 可视化画布编排 **Agent · 脚本 · 人工关口 · 子 SOP · 预览构建** 节点；内置 4 条通用交付 SOP 与 4 条 `pstack` 工程纪律 SOP（现状核对、小步迭代、实证审查、减法重构），支持一键克隆定制为租户共享模板。 |
 | **🏅 6 维 Trace 智能评测 & 经验自动沉淀** | 跑完不知道 SOP 哪里低效、踩坑经验随运行流失 | 完结运行支持一键触发大模型全链路 Trace 评测（控制流健康、耗时、工具效率、Token、错误恢复、交付完整 6 维打分），生成**一键可回写 SOP 治理补丁**；产出 `knowledge.md` / `lessons-encoded.md` 自动去重入库至**租户共享知识中心**。 |
-| **🚀 全场景代码接入 & 控制面 PR 交付** | 内网私有 GitLab 难接入、隔离沙箱无外网无法提 PR | 原生支持 **GitHub、自建私有 GitLab HTTP(S)（含内网 IPv4 端口）、Git SSH、本地目录及 `.zip/.tar.gz` 压缩包上传**；即使 WSL2 / 内网 Runner 处于无外网隔离环境，控制面也可基于 `repository-patch` 自动或一键推送分支并创建真实 GitHub PR（凭据全程走内存环境变量作用域头，零命令行或配置落盘泄露）。 |
+| **🚀 全场景代码接入 & 控制面 PR 交付** | 内网私有 GitLab / Gitee 难接入、隔离沙箱无外网无法提 PR | 原生支持 **GitHub、Gitee、自建私有 GitLab/Gitea HTTP(S)（含局域网 IPv4 端口，严格拦截回环/云元数据 SSRF）、Git SSH、本地目录及 `.zip/.tar.gz` 压缩包上传**（含并发锁、Zip-Slip 整包拒收与炸弹防护）；自动纠偏 GitHub/Gitee 浏览器子路径链接；控制面支持基于 `repository-patch` 推送分支并创建真实 PR（凭据全程内存作用域头，零落盘泄露）。 |
 | **🏢 企业多租户隔离 & 细粒度 RBAC** | 多团队共用一套平台导致项目、知识库与指标串租 | 独立团队空间无刷秒切、邀请码准入、成员角色权限管控；项目、代码知识库、共享知识中心、会话记录、SOP 指标与环境概览均严格按租户隔离，非管理员自动脱敏并收敛特权入口。 |
 | **🖥️ 实时应用预览 & 内置 Web IDE** | 后端/前端改动无法在浏览器当场验收 | 支持一键拉起项目服务并通过 `/app-preview/<projectId>/` HTTPS 安全代理内嵌交互预览；运行详情内置 **VS Code Web 工作区**，随时检视与接管沙箱文件。 |
 | **🧪 AI 自动化测试与五步自愈工作台** | 自动化脚本写得慢、UI 微调易碎、纯 AI 每次现跑贵且慢 | 内置 Headless Chrome CDP 真机引擎，支持**前置登录态直接注入 + 自然语言真机固化（日常 0-Token 秒级回归 + 全步骤截图）**；定位失败自动触发**五步诊断（服务探活 → 驱动存活 → 弹窗消解 → 跨页语义防火墙 → 三维控件身份证 ≥ 0.80 门禁）**、快照一键回滚、上下文判例库沉淀及异常一键转缺陷单。 |
-| **⚡ 零 Token 测试机与网关管控 (`/runner` / `/test`)** | 多台 Linux / WSL2 测试机需反复 SSH 改配置、官方登录与自建网关冲突 | 聊天框发 `/runner add` / `/runner sync` / `/runner config` / `/test run` 零 Token 瞬时管控；**官方 OAuth 登录与自定义网关零耦合一键切换**，自动隔离冲突 `auth.json` 并实时过滤上游不可用模型，支持远程 OTA 热升级。 |
+| **⚡ 三端原生执行机与静默自愈 (`/runner` / `/test`)** | 多台 macOS / Linux / Windows 机器需反复配环境、断链或默认分支漂移导致任务失败 | 原生支持 **macOS、Linux（含 WSL2）与 Windows 原生 `.exe`（无需 WSL2，PowerShell 一键装机+开机计划任务）**；聊天框发 `/runner` / `/test` 零 Token 管控；内置 **Silent Auto-Healer 静默自愈中心**（自动修复失效 SOP 绑定与远端默认分支对齐）及**全托管自主模式（FullAutonomy，仅平台管理员可启用）**。 |
 
 ---
 
@@ -85,7 +85,9 @@ flowchart LR
 
 ## 三分钟快速部署
 
-准备一台装有 **Git** 的 Linux 或 macOS 机器（安装脚本会自动检测并按需引导补装 Docker、Docker Compose、Python 3 与 curl；支持 `WEBUDDY_YES=1` 全自动非交互安装）：
+### 1. 平台服务端部署（Linux / macOS / Windows WSL2）
+
+准备一台装有 **Git** 的 **Linux** 或 **macOS** 服务器/本机（Windows 部署服务端请在 **WSL2 + Docker Desktop** 中执行；安装脚本会自动检测并按需引导补装 Docker、Docker Compose、Python 3 与 curl；支持 `WEBUDDY_YES=1` 全自动非交互安装）：
 
 ```bash
 git clone https://github.com/auntunt/webuddy-next-loopforge.git
@@ -99,6 +101,8 @@ cd webuddy-next-loopforge
 2. 启动 `mysql`（库名 `webuddy`）与 `platform`（默认监听 `0.0.0.0:8090`）；
 3. 健康检查通过后自动执行增量 Schema 迁移（含 `webuddy_code_reviews`、观测指标列与多租户存储初始化）；
 4. 自动输出公网、局域网与本机可访问的工作台地址。
+
+> **轻量服务器部署提示**：如果服务器配置较低（如 2C4G），可在 `.env` 中设置 `AGENTFLOW_EXECUTE_RUNS=false`（或 `AGENTFLOW_LOCAL_EXECUTION=false`），让服务端仅承担轻量控制面（知识库、需求、门禁与 MCP 网关），把编译与代码执行全部卸载到开发者的三端个人执行机或本地 IDE。
 
 ### 国内镜像测速与源码构建模式
 
@@ -123,20 +127,33 @@ GOPROXY=https://goproxy.cn,direct NPM_REGISTRY=https://registry.npmmirror.com ./
 ./start.sh release    # 切回预编译发布镜像模式
 ```
 
+### 2. 三端个人执行机（Runner）一键安装与使用（macOS / Linux / Windows 原生）
+
+登录 Webuddy 后进入 **「执行机 / 接入新机器」**，界面会自动识别当前系统并生成带 10 分钟有效绑定码的一键接入命令（也可手动切换 `macOS / Linux / WSL2` 与 `Windows (PowerShell)` 标签）。执行机**仅主动出站连接平台，不开放任何本机端口**，Agent CLI 凭据与代码算力完全留在个人电脑上：
+
+| 终端平台 | 支持架构 | 一键安装并后台常驻命令 | 运行目录 / 自启与卸载 |
+| :--- | :--- | :--- | :--- |
+| **macOS** | Apple Silicon (`arm64`) / Intel (`amd64`) | `curl -fsSL https://<平台域名>/runners/install.sh \| bash -s -- --server https://<平台域名> --token <绑定码> --service` | 自动注册 `launchd` 后台常驻；页面提供一键卸载命令 |
+| **Linux / WSL2** | `amd64` / `arm64` | `curl -fsSL https://<平台域名>/runners/install.sh \| bash -s -- --server https://<平台域名> --token <绑定码> --service` | 自动注册 `systemd` 用户服务（无 systemd 时后台守护）；自动复用本机已登录 CLI |
+| **Windows 原生（无需 WSL2）** | `amd64` / `arm64`（原生 `.exe`） | `powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; & ([scriptblock]::Create((irm 'https://<平台域名>/runners/install.ps1'))) -Server 'https://<平台域名>' -Token '<绑定码>' -Service"` | 安装至 `%LOCALAPPDATA%\Webuddy\bin` 并加入 `PATH`、解除 SmartScreen 限制、注册开机计划任务 `WebuddyRunner`（引导令牌不落盘至启动脚本）；日志位于 `%LOCALAPPDATA%\Webuddy\logs\`；停止卸载：`Stop-Process -Name agentflow-runner -Force; Unregister-ScheduledTask -TaskName WebuddyRunner -Confirm:$false` |
+
+> **三端纯本地 IDE + `/mcp/v2` 免装执行机模式**：macOS / Linux / Windows 上使用 Cursor、Claude Code、Codex、WorkBuddy、Windsurf 的开发者，也可不装执行机——直接在 IDE 中配置 MCP 端点 `https://<平台域名>/mcp/v2`（携带个人 API Token），即可在本地写代码、本地启动调试、本地 `review_run(mode=preflight)` 毫秒级自检并直接提交 PR。
+
 ---
 
 ## 全场景代码源与执行机接入
 
 ### 1. 四种代码接入方式（新建项目向导第 2 步直达）
-- **GitHub 仓库**：在「设置 → Git 配置」粘贴 GitHub Personal Access Token（或启用 OAuth），粘贴 `https://github.com/owner/repo` 即可绑定、自动镜像扫描知识库，并支持控制面自动/一键创建 GitHub PR。
-- **自建私有 GitLab / Gitea HTTP(S)**：原生支持企业内网域名或 IPv4 端口地址（如 `http://127.0.0.1:8929/group/repo.git`、`https://gitlab.corp.local/team/app.git`）配合主机级 HTTP 访问令牌。
-- **Git SSH 仓库**：支持 `git@host:group/repo.git` 与自定义端口 `ssh://git@host:port/group/repo.git`，平台内置 SSH 主机指纹信任管理。
-- **零 Git 代码压缩包直传**：在建项向导或项目设置直接拖拽上传 `.zip` / `.tar.gz` / `.tgz` 源码包，自动持久化解压至 `${WEBUDDY_DATA_DIR}/uploaded-repos` 并触发全量 TMH 图谱构建。
+- **GitHub / Gitee 仓库**：在「设置 → Git 配置」粘贴个人访问令牌（或启用 GitHub OAuth），粘贴 `https://github.com/owner/repo`、`https://gitee.com/owner/repo`、`git clone ...` 甚至浏览器子页面链接（`/blob/...`、`/tree/...`、`/pull/...`）均可自动归一化绑定、镜像扫描知识库，并支持控制面自动/一键创建 PR。
+- **自建私有 GitLab / Gitea HTTP(S)**：原生支持企业局域网域名或内网 IPv4 端口地址（如 `http://192.168.10.20:8929/group/repo.git`、`https://gitlab.corp.local/team/app.git`）配合主机级 HTTP 访问令牌（安全策略默认拦截本机回环与云元数据 SSRF）。
+- **Git SSH 仓库**：支持 `git@host:group/repo.git` 与自定义端口 `ssh://git@host:port/group/repo.git`，平台内置 SSH 主机指纹信任管理与非交互超时保护。
+- **零 Git 代码压缩包直传**：在建项向导或项目设置直接拖拽上传 `.zip` / `.tar.gz` / `.tgz` 源码包（内置项目级并发上传锁、Zip-Slip/Tar-Slip 整包拒收、解压炸弹与文件数上限防护、自动过滤 `__MACOSX`/`.DS_Store`），自动持久化解压至 `${WEBUDDY_DATA_DIR}/uploaded-repos` 并触发全量 TMH 图谱构建。
 
-### 2. 22 种编程 Agent CLI 与独立执行机（Runner）
-平台支持两类执行算力：
-- **内置 Docker 沙箱**：开箱即用，每次对话工作区或 SOP 运行分配独立隔离容器；
-- **一行命令接入外部 Runner 执行机**（Linux / macOS / Windows WSL2）：在「平台管理 → 执行机」生成绑定命令，即可将团队服务器或开发机接入控制面，直接复用本机已登录的 **Codex、Claude Code、CodeBuddy、OpenCode、Cursor CLI、Gemini CLI** 等 22 种 CLI 算力与内网测试环境。
+### 2. 22 种编程 Agent CLI 与三端执行算力
+平台支持三类执行算力，按项目与会话自由组合：
+- **内置 Docker 沙箱**：服务端开箱即用，每次对话工作区或 SOP 运行分配独立隔离容器；
+- **三端独立 Runner 执行机（macOS / Linux / Windows 原生 `.exe`）**：一行命令将个人电脑或测试机接入控制面，直接复用本机已登录的 **Codex、Claude Code、CodeBuddy、OpenCode、Cursor CLI、Gemini CLI** 等 22 种 CLI 算力与内网测试环境；
+- **全托管自主模式（FullAutonomy）**：由**平台管理员**在项目设置中按需开启，支持 AI 自主补齐依赖、启停本地测试服务、自动自愈接管与上游返工（受硬停机安全红线保护，绝不绕过错仓、缺密或高危删库操作）。
 
 ---
 

@@ -91,10 +91,21 @@ cd webuddy-next-loopforge
 
 ---
 
-## Repositories & Runners
+## Repositories & Cross-Platform Runners (macOS / Linux / Windows)
 
-- **4 Repository Onboarding Modes**: GitHub PAT/OAuth (`https://github.com/owner/repo`), self-hosted HTTP(S) GitLab/Gitea (`http://127.0.0.1:8929/group/repo.git` or LAN domain), Git SSH (`git@host:group/repo.git`), and direct `.zip` / `.tar.gz` archive uploads.
-- **Docker Sandboxes & 1-Line Connected Runners**: Run steps in isolated Docker containers or connect Linux, macOS, or Windows WSL2 Runner machines to reuse local CLI logins (**Codex, Claude Code, CodeBuddy, OpenCode, Cursor CLI, Gemini CLI**, etc.) and private network access.
+- **4 Repository Onboarding Modes**: GitHub & Gitee (`https://github.com/owner/repo`, `https://gitee.com/owner/repo`, with automatic browser `/tree`/`/blob`/`/pull` URL normalization), self-hosted LAN HTTP(S) GitLab/Gitea (`http://192.168.10.20:8929/group/repo.git`, with loopback & cloud-metadata SSRF protection), Git SSH (`git@host:group/repo.git`), and direct `.zip` / `.tar.gz` archive uploads (with concurrency lock, strict Zip-Slip rejection, and archive bomb guards).
+- **Server Deployment**: Run `./start.sh` on Linux, macOS, or Windows (via WSL2 + Docker Desktop). For lightweight servers (e.g. 2C4G), set `AGENTFLOW_EXECUTE_RUNS=false` to keep the server as a low-overhead control plane + `/mcp/v2` gateway (14 atomic tools) while offloading execution to local IDEs or personal Runners.
+- **Native 3-Platform Runner Onboarding (Outbound HTTPS Only, Zero Open Ports)**:
+  - **macOS (`arm64` / `amd64`) & Linux / WSL2 (`amd64` / `arm64`)**:
+    ```bash
+    curl -fsSL https://<your-host>/runners/install.sh | bash -s -- --server https://<your-host> --token <bind-code> --service
+    ```
+  - **Native Windows (`.exe` via PowerShell — No WSL2 Required)**:
+    ```powershell
+    powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; & ([scriptblock]::Create((irm 'https://<your-host>/runners/install.ps1'))) -Server 'https://<your-host>' -Token '<bind-code>' -Service"
+    ```
+    Installs native `agentflow-runner.exe` + `agentflow-gate-mcp.exe` into `%LOCALAPPDATA%\Webuddy\bin`, updates user `PATH`, registers logon Scheduled Task `WebuddyRunner` (without persisting bootstrap tokens in plaintext), and writes logs to `%LOCALAPPDATA%\Webuddy\logs\`. Uninstall: `Stop-Process -Name agentflow-runner -Force; Unregister-ScheduledTask -TaskName WebuddyRunner -Confirm:$false`.
+  - **Local IDE + `/mcp/v2` (macOS / Linux / Windows)**: Connect Cursor, Claude Code, Codex, WorkBuddy, or Windsurf directly to `POST https://<your-host>/mcp/v2` with a personal API token to query KB/context, run zero-cost `review_run(mode=preflight)` checks, and open PRs locally.
 
 ---
 
