@@ -1261,6 +1261,11 @@ function deliveryReviewSummaryCardHTML(r,ctx,runProject){
       : '');
   const reportBtn=latestReport?`<button type="button" class="button ghost small" data-artifact="${escapeHTML(latestReport.id)}">📄 审阅交付报告 (${escapeHTML(latestReport.path||latestReport.name)})</button>`:'';
   const diffBtn=`<button type="button" class="button ghost small" data-jump-run-tab="workspace">🔍 查看代码 Diff</button>`;
+  const kbBtn=`<button type="button" class="button ghost small" data-open-delivery-kb="${escapeHTML(runProject?.id||r.executionContext?.projectId||'')}">📚 查看知识沉淀</button>`;
+  const groupBtn=issue?.id?`<button type="button" class="button ghost small" data-open-delivery-group="${escapeHTML(issue.id)}">💬 团队群聊协作</button>`:'';
+  const issueCell=issue?.id
+    ? `<div><strong class="callout-label">关联需求</strong><p class="callout-text" style="margin:2px 0 0"><button type="button" class="link-btn" data-open-delivery-issue="${escapeHTML(issue.id)}" style="padding:0;border:0;background:none;color:var(--accent,#4f46e5);font-weight:600;cursor:pointer;text-align:left">${escapeHTML((issue.key||('#'+issue.number))+' · '+(issue.title||'查看需求详情'))}</button></p></div>`
+    : '';
   const autonomyPill=prFailed
     ? '<span class="callout-badge failed">PR 待重试</span>'
     : (runProject?.fullAutonomy?'<span class="callout-badge" style="background:#059669;color:#fff">🤖 全托管托底交付</span>':'<span class="callout-badge" style="background:#059669;color:#fff">执行完成</span>');
@@ -1272,7 +1277,7 @@ function deliveryReviewSummaryCardHTML(r,ctx,runProject){
   const prFailBanner=prFailed?`<p class="callout-text" style="margin:0 0 8px;color:#b91c1c;font-size:12px">${escapeHTML(prFailedEv.message||'')}</p>`:'';
   const borderCol=prFailed?'rgba(220,38,38,.35)':'rgba(16,185,129,.35)';
   const bgStyle=prFailed?'rgba(220,38,38,.05)':'linear-gradient(135deg,rgba(16,185,129,.07),rgba(59,130,246,.04))';
-  return `<div class="approval-callout" style="border-color:${borderCol};background:${bgStyle};margin-bottom:14px"><div class="callout-head"><div class="callout-title-row">${autonomyPill}<b class="callout-title">${headline}</b></div></div>${prFailBanner}<div class="callout-content" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px;margin:6px 0 10px"><div><strong class="callout-label">交付仓库与分支</strong><p class="callout-text" style="margin:2px 0 0"><b>${escapeHTML(repoName)}</b> · <code>${escapeHTML(branchText)}</code></p></div><div><strong class="callout-label">AI 自动托底记录</strong><p class="callout-text" style="margin:2px 0 0">${escapeHTML(autoSummary)}</p></div><div><strong class="callout-label">可溯源证据快照</strong><p class="callout-text" style="margin:2px 0 0">${arts.length} 份不可变产物与完整日志</p></div></div><div class="ap-buttons" style="flex-wrap:wrap;gap:8px">${prAction}${reportBtn}${diffBtn}</div></div>`;
+  return `<div class="approval-callout" style="border-color:${borderCol};background:${bgStyle};margin-bottom:14px"><div class="callout-head"><div class="callout-title-row">${autonomyPill}<b class="callout-title">${headline}</b></div></div>${prFailBanner}<div class="callout-content" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:10px;margin:6px 0 10px">${issueCell}<div><strong class="callout-label">交付仓库与分支</strong><p class="callout-text" style="margin:2px 0 0"><b>${escapeHTML(repoName)}</b> · <code>${escapeHTML(branchText)}</code></p></div><div><strong class="callout-label">AI 自动托底记录</strong><p class="callout-text" style="margin:2px 0 0">${escapeHTML(autoSummary)}</p></div><div><strong class="callout-label">知识沉淀与证据</strong><p class="callout-text" style="margin:2px 0 0">${arts.length} 份不可变产物 · 已触发知识库增量更新</p></div></div><div class="ap-buttons" style="flex-wrap:wrap;gap:8px">${prAction}${groupBtn}${kbBtn}${reportBtn}${diffBtn}</div></div>`;
 }
 function renderRunDetail(r){
   const host=$('#runDetail');if(!r){host.innerHTML='<div class="empty-properties"><div>◷</div><b>选择一次运行</b><p>节点状态、产物和执行轨迹会显示在这里</p></div>';delete host.dataset.runId;delete host.dataset.nodeId;return}
@@ -1359,6 +1364,9 @@ function renderRunDetail(r){
   host.querySelectorAll('[data-relaunch-new-repo]').forEach(b=>b.onclick=()=>relaunchRunWithCurrentRepo(b.dataset.relaunchNewRepo,b.dataset.issueId,b));
   host.querySelectorAll('[data-remediate-plan]').forEach(b=>b.onclick=()=>executeRemediationPlan(b));
   host.querySelectorAll('[data-jump-run-tab]').forEach(b=>b.onclick=()=>{host.querySelector(`[data-run-tab="${CSS.escape(b.dataset.jumpRunTab)}"]`)?.click()});
+  host.querySelectorAll('[data-open-delivery-issue]').forEach(b=>b.onclick=()=>openIssueDetail(b.dataset.openDeliveryIssue,'sop'));
+  host.querySelectorAll('[data-open-delivery-group]').forEach(b=>b.onclick=()=>{if(typeof window.openIssueGroupRoom==='function')window.openIssueGroupRoom(b.dataset.openDeliveryGroup)});
+  host.querySelectorAll('[data-open-delivery-kb]').forEach(b=>b.onclick=async()=>{const pid=b.dataset.openDeliveryKb;if(pid&&typeof window.switchProject==='function'&&state.projectFilter!==pid)await window.switchProject(pid,{skipConfirm:true});switchView('knowledgebase')});
   host.dataset.runId=r.id;host.dataset.nodeId=state.selectedRunNode||'';host.dataset.controlSignature=runControlSignature(r);
   paintRunActivationProgress(r.id);
   bindWorkspacePane(r,host.querySelector('[data-run-pane="workspace"]'));

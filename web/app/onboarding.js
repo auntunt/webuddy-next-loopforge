@@ -49,8 +49,8 @@
         body: JSON.stringify({
           jsonrpc: '2.0',
           id: 1,
-          method: 'tools/call',
-          params: { name: 'kb_search', arguments: { query: 'SM4', limit: 1 } },
+          method: 'tools/list',
+          params: {},
         }),
       }),
     ]);
@@ -197,7 +197,7 @@
     const unimportedMCPs = allMCPs.filter(m => !importedMcpSet.has(m.name.toLowerCase()) && !importedMcpSet.has(('ext-' + m.name).toLowerCase()));
     const ready = !envState.overviewError && onlineRunners.length > 0 && totalCLIs > 0 && (okCLIs > 0 || badCLIs < totalCLIs);
 
-    const kbWarn = envState.mcp && envState.mcp.ok === false;
+    const kbWarn = envState.mcp && envState.mcp.status === 'error';
     const allHealthy = ready && badCLIs === 0 && !kbWarn;
     const statusBanner =
       '<div class="wb-panel" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;border-color:' + (allHealthy ? 'rgba(16,185,129,0.45)' : 'rgba(245,158,11,0.55)') + '">' +
