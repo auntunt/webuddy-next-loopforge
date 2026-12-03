@@ -170,14 +170,14 @@ func (h *webuddyEnvHandlers) activeTasks(c *gin.Context) {
 					elapsed = 0
 				}
 				tasks = append(tasks, WebuddyLiveTask{
-					ID:          "run-" + run.ID,
+					ID:          "sop-run-" + run.ID,
 					Kind:        "sop",
 					ProjectID:   pid,
 					ProjectName: projName,
-					Title:       "SOP 执行：" + title,
+					Title:       "SOP：" + title,
 					Status:      "running",
-					Progress:    "状态：" + st,
-					URLHash:     "#/sops",
+					Progress:    "SOP 流程执行中",
+					URLHash:     "#/runs/" + run.ID,
 					StartedAt:   run.CreatedAt.Format(time.RFC3339),
 					UpdatedAt:   run.UpdatedAt.Format(time.RFC3339),
 					ElapsedSec:  elapsed,

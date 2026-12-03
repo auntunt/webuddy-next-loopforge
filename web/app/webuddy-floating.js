@@ -174,7 +174,10 @@
     const list = [];
     const seen = new Set();
     const pushUnique = t => {
-      if (!t || !t.id || seen.has(t.id)) return;
+      if (!t || !t.id) return;
+      const key = t.runId ? ('run:' + t.runId) : String(t.id).replace(/^(sop-run-|run-)/, 'run:');
+      if (seen.has(key) || seen.has(t.id)) return;
+      seen.add(key);
       seen.add(t.id);
       list.push(t);
     };
