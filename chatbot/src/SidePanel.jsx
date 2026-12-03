@@ -42,7 +42,8 @@ function useCountdown(expiresAt) {
       if (typeof document !== "undefined" && document.hidden) return;
       setNow(Date.now());
     }, 1000);
-    return () => clearInterval(timer);
+    const visibleArtifacts = artifacts.filter((a) => !/\.webuddy-card$/i.test(String(a?.name || a?.title || "")));
+  return () => clearInterval(timer);
   }, [deadline]);
   if (Number.isNaN(deadline)) return null;
   return Math.max(0, Math.ceil((deadline - now) / 1000));
@@ -114,7 +115,8 @@ export function DraftCard({
         .finally(() => {
           if (current) setLoadingRepositories(false);
         });
-    return () => {
+    const visibleArtifacts = artifacts.filter((a) => !/\.webuddy-card$/i.test(String(a?.name || a?.title || "")));
+  return () => {
       current = false;
     };
   }, [artifact.id, isImport, projectId]);
@@ -148,6 +150,7 @@ export function DraftCard({
       : artifact.kind === "sop"
         ? GitBranch
         : Check;
+  const visibleArtifacts = artifacts.filter((a) => !/\.webuddy-card$/i.test(String(a?.name || a?.title || "")));
   return (
     <div className="draft-card">
       <Title
@@ -425,7 +428,8 @@ export default function SidePanel({
       if (typeof document !== "undefined" && document.hidden) return;
       void load();
     }, 4000);
-    return () => clearInterval(timer);
+    const visibleArtifacts = artifacts.filter((a) => !/\.webuddy-card$/i.test(String(a?.name || a?.title || "")));
+  return () => clearInterval(timer);
   }, [
     projectId,
     runs.some(
@@ -505,6 +509,7 @@ export default function SidePanel({
       setError(e.message);
     }
   }
+  const visibleArtifacts = artifacts.filter((a) => !/\.webuddy-card$/i.test(String(a?.name || a?.title || "")));
   return (
     <aside className="side-panel" aria-label="产物与 SOP">
       <header className="panel-tabs">
@@ -563,7 +568,7 @@ export default function SidePanel({
                   "个人对话"}
               </small>
             </div>
-            {!artifacts.length ? (
+            {!visibleArtifacts.length ? (
               <div className="panel-empty">
                 <File size={28} />
                 <h3>产物会显示在这里</h3>
@@ -574,7 +579,7 @@ export default function SidePanel({
               </div>
             ) : (
               <div className="artifact-list">
-                {artifacts.map((artifact) => (
+                {visibleArtifacts.map((artifact) => (
                   <button
                     className="artifact-row"
                     key={artifact.id}

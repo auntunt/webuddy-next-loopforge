@@ -1096,6 +1096,7 @@
           '<div class="wb-toolbar">' +
             repoSelectHTML +
             '<button type="button" class="button ' + (ov.built ? 'ghost' : 'primary') + '" id="wbKbScanBtn" ' + (kbState.scanning ? 'disabled' : '') + '>' + (kbState.scanning ? '扫描中…' : (ov.built ? '更新图谱' : '扫描图谱')) + '</button>' +
+            '<button type="button" class="button ghost" id="wbKbCustomPathBtn" title="支持只扫描某个子目录（如 server/）或独立模块路径，无需绑定完整项目">📂 局部/子目录扫描</button>' +
             (ov.built
               ? '<button type="button" class="button ' + (unanalyzedCount > 0 ? 'primary' : 'ghost') + '" id="wbKbBatchAiBtn" ' + (kbState.batchRunning ? 'disabled' : '') + '>' +
                   (kbState.batchRunning ? '后台补全中…' : (unanalyzedCount > 0 ? ('AI 补全知识 (' + unanalyzedCount + ')') : 'AI 增量刷新')) +
@@ -1122,6 +1123,24 @@
       '</div>';
 
     root.querySelector('#wbKbRetryLoadBtn')?.addEventListener('click', () => loadKnowledgeBaseView());
+    root.querySelector('#wbKbCustomPathBtn')?.addEventListener('click', async () => {
+      const base = kbState.repoPath || '';
+      const val = typeof window.afPrompt === 'function'
+        ? await window.afPrompt({
+            title: '自由扫描子目录或局部代码路径',
+            message: '无需完整 Git 项目：输入相对当前仓库的子目录（如 server 或 src/billing）或服务器绝对路径，即可立即建立局部知识图谱。',
+            defaultValue: base ? (base.replace(/\/+$/, '') + '/server') : ''
+          })
+        : '';
+      if (!val || !String(val).trim()) return;
+      let target = String(val).trim();
+      if (!target.startsWith('/') && base) {
+        target = base.replace(/\/+$/, '') + '/' + target.replace(/^\/+/, '');
+      }
+      kbState.repoPath = target;
+      kbState.statecharts = null;
+      await scanRepo();
+    });
 
     const projSel = root.querySelector('#wbKbProjectSelect');
     if (projSel) {

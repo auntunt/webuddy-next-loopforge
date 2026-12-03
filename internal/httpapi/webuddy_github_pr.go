@@ -457,3 +457,105 @@ func openOrFindGitHubPullRequest(ctx context.Context, token, owner, repo, title,
 	}
 	return 0, "", "", fmt.Errorf("创建 GitHub PR 失败: %s", msg)
 }
+
+func (h *runsHandlers) mergeGitHubPR(c *gin.Context) {
+	runID := strings.TrimSpace(c.Param("id"))
+	user, ok := h.requestUser(c.Request, true)
+	if !ok {
+		return
+	}
+	run, found := h.repo.RunState(runID)
+	if !found {
+		c.JSON(http.StatusNotFound, gin.H{"error": "运行不存在"})
+		return
+	}
+	var issue domain.Issue
+	var hasIssue bool
+	if iid := strings.TrimSpace(run.ExecutionContext.IssueID); iid != "" {
+		issue, hasIssue = h.repo.Issue(iid)
+	}
+	prURL := ""
+	if hasIssue {
+		prURL = strings.TrimSpace(issue.DeliveryMRURL)
+	}
+	if prURL == "" {
+		for _, ev := range run.Events {
+			if ev.Type == "autonomy.pr_created" {
+				if idx := strings.Index(ev.Message, "https://github.com/"); idx >= 0 {
+					prURL = strings.TrimSpace(ev.Message[idx:])
+					break
+				}
+			}
+		}
+	}
+	u, err := url.Parse(prURL)
+	if err != nil || !strings.Contains(strings.ToLower(u.Host), "github.com") {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "当前运行没有可合入的 GitHub PR"})
+		return
+	}
+	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+	if len(parts) < 4 || parts[2] != "pull" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "GitHub PR 地址格式无效: " + prURL})
+		return
+	}
+	owner, repoName, prNum := parts[0], parts[1], parts[3]
+	pid := strings.TrimSpace(run.ExecutionContext.ProjectID)
+	if hasIssue && pid == "" {
+		pid = issue.ProjectID
+	}
+	candidates := []int64{user.ID, run.ExecutionContext.ResponsibleUserID}
+	if pid != "" {
+		if p, ok := h.repo.Project(pid); ok && p.OwnerID > 0 {
+			candidates = append(candidates, p.OwnerID)
+		}
+	}
+	_, gitToken := h.deps.resolveGitCredForHost(c.Request.Context(), "github.com", candidates...)
+	if strings.TrimSpace(gitToken) == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "未找到可用的 GitHub 访问令牌，请先在个人配置中绑定 GitHub Token"})
+		return
+	}
+	apiBase := "https://api.github.com"
+	if strings.EqualFold(u.Host, "github.com") == false {
+		apiBase = "https://" + u.Host + "/api/v3"
+	}
+	bodyBytes, _ := json.Marshal(map[string]any{"merge_method": "merge"})
+	req, err := http.NewRequestWithContext(c.Request.Context(), http.MethodPut, fmt.Sprintf("%s/repos/%s/%s/pulls/%s/merge", apiBase, owner, repoName, prNum), bytes.NewReader(bodyBytes))
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	req.Header.Set("Authorization", "Bearer "+gitToken)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		c.JSON(http.StatusBadGateway, gin.H{"error": "请求 GitHub Merge API 失败: " + err.Error()})
+		return
+	}
+	defer resp.Body.Close()
+	respRaw, _ := io.ReadAll(io.LimitReader(resp.Body, 32*1024))
+	var mergeResp struct {
+		Merged  bool   `json:"merged"`
+		Message string `json:"message"`
+	}
+	_ = json.Unmarshal(respRaw, &mergeResp)
+	if resp.StatusCode != http.StatusOK && !strings.Contains(strings.ToLower(mergeResp.Message), "already merged") {
+		msg := strings.TrimSpace(mergeResp.Message)
+		if msg == "" {
+			msg = fmt.Sprintf("HTTP %d", resp.StatusCode)
+		}
+		c.JSON(http.StatusBadRequest, gin.H{"error": "合并 GitHub PR 失败: " + msg})
+		return
+	}
+	if hasIssue {
+		mr := domain.DeliveryMR{URL: prURL, State: "merged"}
+		_ = h.repo.MarkIssueDeliveredFromSOPMRs(issue.ID, []domain.DeliveryMR{mr}, time.Now().UTC())
+	}
+	h.engine.AppendRunEventIfGeneration(runID, "", 0, "autonomy.pr_merged", "✅ 已在 Webuddy 站内一键合入 GitHub PR #"+prNum+"，并自动触发知识库增量同步："+prURL)
+	if pid != "" {
+		_ = h.deps.startAsyncKBBatchUpdate("pr-merge-sync", pid, 3, "", false)
+	}
+	defaultEventHub.publish("run_changed", pid, runID)
+	c.JSON(http.StatusOK, gin.H{"ok": true, "merged": true, "url": prURL, "prNumber": prNum})
+}

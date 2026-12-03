@@ -111,6 +111,15 @@ func (f *assistantModeEventFilter) visible(s *AgentToolSession, ev assistantStre
 
 func workspaceIntegrationCatalog(s *AgentToolSession) []agentToolDescriptor {
 	out := []agentToolDescriptor{{Name: "workbench_platform_mode", Description: "切回平台模式，在同一执行机器续接当前原生会话并恢复平台管理工具；工作区和历史保留。", InputSchema: json.RawMessage(`{"type":"object","properties":{},"additionalProperties":false}`), Kind: "workspace"}}
+	for _, raw := range webuddyAssistantToolSpecs() {
+		name, _ := raw["name"].(string)
+		switch name {
+		case "webuddy_list_sops", "webuddy_kb_overview", "webuddy_kb_search", "webuddy_kb_chain":
+			desc, _ := raw["description"].(string)
+			schema, _ := raw["inputSchema"].(json.RawMessage)
+			out = append(out, agentToolDescriptor{Name: name, Description: desc, InputSchema: schema, Kind: "workspace"})
+		}
+	}
 	out = append(out, mainBotBrowserTools(s)...)
 	return append(out, publishArtifactDescriptor(s, true))
 }

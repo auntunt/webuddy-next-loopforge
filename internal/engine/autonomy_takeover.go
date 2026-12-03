@@ -74,6 +74,9 @@ func buildAutonomyPrescription(reason string) string {
 	if strings.Contains(lower, "eaddrinuse") || strings.Contains(lower, "address already in use") {
 		tips = append(tips, "检测到默认端口被占用，改用随机空闲端口（如 `PORT=39123` 或 `PORT=0`）启动本地服务并验收，结束后清理进程。")
 	}
+	if strings.Contains(lower, "could not read username") || strings.Contains(lower, "gh auth status") || strings.Contains(lower, "no such device or address") {
+		tips = append(tips, "检测到沙箱内无 GitHub 远端推送凭证，请勿继续在沙箱内执行 `git push`；保留完整本地提交与 `repository-patch` 产物并直接提交 `pass`，由控制面自动代推分支并创建 GitHub PR。")
+	}
 	if len(tips) == 0 {
 		tips = append(tips, "请直接根据上述失败原因与工作区交付报告定位根因、实施最小修复、重新运行验证命令并提交 `pass`；不要因常规工程步骤再次暂停请求人工确认。")
 	}

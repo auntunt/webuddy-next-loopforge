@@ -336,7 +336,7 @@ function failedNodeRemediationPlans(runId,node,nr){
   const isNetworkBlocked=/eai_again|enotfound|无法解析|dns|etimedout|本地服务监听.*拒绝|eperm.*listen/.test(lower);
   const isMissingDeps=/cannot find module|module_not_found|exit 127|退出码 127|command not found|缺少依赖|依赖缺失|node_modules.*缺|vue-cli-service/.test(lower);
   const isPortBusy=/eaddrinuse|address already in use|端口.*占用/.test(lower);
-  const isGitAuth=/checkout is missing|not a git repository|authentication failed|permission denied|\b403\b|\b401\b/.test(lower);
+  const isGitAuth=/checkout is missing|not a git repository|authentication failed|permission denied|could not read username|no such device or address|gh auth status|\b403\b|\b401\b/.test(lower);
   const canManageProj=project&&(state.currentUser?.isAdmin||Number(project.ownerId)===Number(state.currentUser?.id));
 
   if(isNetworkBlocked){
@@ -385,11 +385,18 @@ function failedNodeRemediationPlans(runId,node,nr){
       context:'默认端口已被占用，请改用随机空闲端口（如 PORT=39123 或 PORT=0）启动本地服务完成测试验收，结束后清理临时进程并提交 pass。'
     });
   }else if(isGitAuth){
-    diagnosis='代码仓库拉取或鉴权失败，通常是 Git 访问令牌缺失、过期或仓库地址仅本机可达。';
+    diagnosis='沙箱内执行 git push / gh 鉴权失败（未注入个人令牌），可让 AI 仅保留本地提交与补丁后由控制面代推 PR，或检查个人 Git 凭证。';
+    plans.push({
+      id:'control-plane-push-retry',
+      primary:true,
+      label:'🚀 跳过沙箱 git push，保留本地提交并由控制面代推 PR',
+      action:'apply_context_retry',
+      context:'沙箱内无 GitHub 远端推送凭证，请勿继续执行 `git push` 或 `gh pr create`；保留完整本地分支提交与 `repository-patch` 产物，直接提交 `pass` 由平台控制面自动推送分支并创建 PR。'
+    });
     plans.push({
       id:'open-git-settings',
-      primary:true,
-      label:'🔑 前往配置 Git 凭证',
+      primary:false,
+      label:'🔑 检查个人 Git 凭证配置',
       action:'open_settings'
     });
   }else{
@@ -814,7 +821,7 @@ function approvalCardHTML(r){
   const more=`<div class="ap-more"><button type="button" class="ap-more-toggle" data-ap-more title="更多操作" aria-label="更多操作" aria-haspopup="menu" aria-expanded="false">${huiIcon('more-horizontal')}</button><div class="ap-more-menu" role="menu" hidden><button type="button" class="ap-menu-item danger" role="menuitem" data-cancel-run="${escapeHTML(r.id)}">${huiIcon('close')}<span>取消流程</span></button></div></div>`;
   const decision=r.pauseRequested?pausedRunPanelHTML(r):humanDecisionPanelHTML(r.id,nodeId,r.nodes?.[nodeId],node,r.workflowSnapshot?.nodes||[]);
   const reviewEvidence=webuddyApprovalReviewHTML(r,issue,title);
-  return `<div class="ap-card${approvalSelectable(r)&&approvalSelection().has(approvalKey(r.id,waitingNodeId(r)))?' is-selected':''}" data-approval-run-id="${escapeHTML(r.id)}"><div class="ap-card-head">${approvalSelectBoxHTML(r)}<div class="ap-main"><div class="ap-head"><b>${escapeHTML(title)}</b>${approvalStatusBadgeHTML(r.pauseRequested)}</div><div class="ap-meta">${keyHTML}${sep}${r.pauseRequested?'暂停于':'卡在'}「${escapeHTML(node?.name||nodeId||'确认')}」${sep}已等待 ${relativeTime(r.createdAt)}</div></div><div class="ap-side">${sideButton}${!r.pauseRequested?refreshRunSOPButtonHTML(r):''}${more}</div></div>${(reviewEvidence||decision)?`<div class="ap-body">${reviewEvidence}${decision}</div>`:''}</div>`;
+  return `<div class="ap-card${approvalSelectable(r)&&approvalSelection().has(approvalKey(r.id,waitingNodeId(r)))?' is-selected':''}" data-approval-run-id="${escapeHTML(r.id)}"><div class="ap-card-head">${approvalSelectBoxHTML(r)}<div class="ap-main"><div class="ap-head"><b>${escapeHTML(title)}</b>${approvalStatusBadgeHTML(r.pauseRequested)}</div><div class="ap-meta">${keyHTML}${sep}${r.pauseRequested?'暂停于':'卡在'}「${escapeHTML(node?.name||nodeId||'确认')}」${sep}已等待 ${escapeHTML(relativeTime(r.createdAt).replace(/前$/,''))}</div></div><div class="ap-side">${sideButton}${!r.pauseRequested?refreshRunSOPButtonHTML(r):''}${more}</div></div>${(reviewEvidence||decision)?`<div class="ap-body">${reviewEvidence}${decision}</div>`:''}</div>`;
 }
 function closeApprovalMoreMenus(except){
   document.querySelectorAll('#approvalsView .ap-more.is-open').forEach(more=>{
@@ -894,9 +901,14 @@ async function renderApprovals(background=false){
   const host=$('#approvalList');
   const failedSectionHTML=failedRuns.length
     ? `<div style="margin-top:${items.length?18:0}px"><div style="font-size:13px;font-weight:700;color:#dc2626;margin:0 0 10px">⚠️ 执行失败 · 待你处理（${failedRuns.length}）</div>${failedRuns.map(r=>{
-        const title=escapeHTML(r.workflowName||r.workflowSnapshot?.name||r.workflowId||r.id);
-        const errText=escapeHTML((r.error||'节点执行失败，点击进入查看 AI 诊断与一键调整方案').slice(0,180));
-        return `<div class="approval-card" style="border-color:rgba(220,38,38,.28);margin-bottom:10px"><div class="ap-head" style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap"><div class="ap-title-row" style="display:flex;align-items:center;gap:8px;min-width:0"><span class="callout-badge failed" style="flex-shrink:0">执行失败</span><b style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${title}</b></div><div class="ap-actions" style="display:flex;align-items:center;gap:8px;flex-shrink:0"><button type="button" class="button primary small" data-open-logs="${escapeHTML(r.id)}">查看诊断并一键修复 →</button><button type="button" class="button ghost small" data-cancel-run="${escapeHTML(r.id)}">忽略此失败</button></div></div><p style="margin:6px 0 0;font-size:12px;color:var(--muted)">${errText}</p></div>`;
+        const issue=issueForRun(r);
+        const issueTag=issue?(issue.key||`#${issue.number}`):'';
+        const title=escapeHTML(issue?.title||r.workflowName||r.workflowSnapshot?.name||r.workflowId||r.id);
+        const failedNode=Object.entries(r.nodes||{}).find(([,nr])=>nr&&nr.status==='failed');
+        const failedNodeName=failedNode?((r.workflowSnapshot?.nodes||[]).find(n=>n.id===failedNode[0])?.name||failedNode[0]):'';
+        const subMeta=[issueTag,r.workflowName||r.workflowSnapshot?.name||'',failedNodeName?`卡在「${failedNodeName}」`:''].filter(Boolean).join(' · ');
+        const errText=escapeHTML((r.error||failedNode?.[1]?.error||'节点执行失败，点击进入查看 AI 诊断与一键调整方案').slice(0,180));
+        return `<div class="approval-card" style="border-color:rgba(220,38,38,.28);margin-bottom:10px;padding:12px 14px;border-radius:12px;border:1px solid rgba(220,38,38,.28);background:var(--surface,#fff)"><div class="ap-head" style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap"><div class="ap-title-row" style="display:flex;align-items:center;gap:8px;min-width:0"><span class="callout-badge failed" style="flex-shrink:0;padding:2px 8px;border-radius:999px;background:rgba(220,38,38,.12);color:#dc2626;font-size:11.5px;font-weight:600">执行失败</span><b style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${title}</b></div><div class="ap-actions" style="display:flex;align-items:center;gap:8px;flex-shrink:0"><button type="button" class="button primary small" data-open-logs="${escapeHTML(r.id)}">查看诊断并一键修复 →</button><button type="button" class="button ghost small" data-cancel-run="${escapeHTML(r.id)}">忽略此失败</button></div></div>${subMeta?`<div style="margin:4px 0 0;font-size:12px;color:var(--muted)">${escapeHTML(subMeta)}</div>`:''}<p style="margin:4px 0 0;font-size:12px;color:var(--muted)">${errText}</p></div>`;
       }).join('')}</div>`
     : '';
   host.innerHTML=(items.map(approvalCardHTML).join('')+failedSectionHTML)||`<div class="approval-empty"><div class="empty-box"><span class="ap-empty-icon">${huiIcon('check')}</span><b>没有需要你拍板或处理异常的需求</b><p>流程停在人工确认节点或发生异常失败时会出现在这里。</p></div></div>`;

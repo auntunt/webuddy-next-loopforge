@@ -259,7 +259,7 @@ const AssistantTurn = memo(function AssistantTurn({ message, steps, assets, proj
     </>
   );
 });
-function LiveMessage({ live, generation, finished = false, local = false, readOnly = false }) {
+function LiveMessage({ live, generation, projectId = "", finished = false, local = false, readOnly = false }) {
   const steps = live.activity || [];
   const textual = hasTextSegments(steps);
   // A streamed paragraph followed by tool calls stays in the process above;
@@ -295,7 +295,7 @@ function LiveMessage({ live, generation, finished = false, local = false, readOn
           />
         </div>
       )}
-      {answer ? <RichContent message={answer} /> : null}
+      {answer ? <RichContent message={answer} projectId={projectId} /> : null}
       {!finished && !local && !readOnly && generation?.id ? <GenerationDiagnostics sessionId={generation.sessionId} generationId={generation.id} compact /> : null}
       {finished ? (
         <p className="reply-stopped">
@@ -953,10 +953,19 @@ export default function App() {
       savedApprovalMode = draftApproval.mode;
       saveApproval(sessionApprovalScope(saved), { mode: savedApprovalMode });
     } : undefined;
+    const prevText = text;
+    const prevAttachments = attachments;
+    const prevReferences = references;
+    if (visibleDraft.current.key === draftKey) {
+      setText("");
+      setAttachments([]);
+      setReferences([]);
+      if (input.current) input.current.style.height = "";
+    }
     const ok = await chat.send({
-      text,
-      attachments,
-      references,
+      text: prevText,
+      attachments: prevAttachments,
+      references: prevReferences,
       approvalMode: approval,
       onSessionCreated,
       isDraftActive: draftApproval ? () => visibleDraft.current.key === draftKey &&
@@ -964,6 +973,11 @@ export default function App() {
     }).finally(() => {
       if (savingDraftApproval.current === draftApproval) savingDraftApproval.current = null;
     });
+    if (!ok && visibleDraft.current.key === draftKey && !text) {
+      setText(prevText);
+      setAttachments(prevAttachments);
+      setReferences(prevReferences);
+    }
     const visible = visibleDraft.current;
     if (ok) {
       const clearedDraft = clearDraftIfUnchanged(draftKey, snapshot);
@@ -2118,7 +2132,7 @@ export default function App() {
               {/* The live reply belongs right under its question. Alerts stay
                   last, so a finished reply does not jump above them. */}
               {chat.busy ? (
-                <LiveMessage live={chat.live} generation={chat.generation} local={chat.local} readOnly={chat.readOnly} />
+                <LiveMessage live={chat.live} generation={chat.generation} projectId={chat.project || ""} local={chat.local} readOnly={chat.readOnly} />
               ) : chat.generation &&
                 !generationStored(messages, chat.generation) &&
                 !["completed", "running"].includes(chat.generation.status) &&
@@ -2127,6 +2141,7 @@ export default function App() {
                 <LiveMessage
                   live={chat.live}
                   generation={chat.generation}
+                  projectId={chat.project || ""}
                   finished
                   local={chat.local}
                   readOnly={chat.readOnly}

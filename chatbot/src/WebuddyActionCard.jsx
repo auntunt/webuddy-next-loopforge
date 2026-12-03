@@ -1828,8 +1828,14 @@ function UploadArchiveCard({ spec = null, projectId = "", autoDetected = false }
   );
 }
 
+function resolveCardProjectId(spec, propPid) {
+  const raw = String((spec && spec.projectId) || "").trim();
+  if (raw && !/^<.*>$/.test(raw) && raw !== "undefined" && raw !== "null") return raw;
+  return String(propPid || "").trim();
+}
+
 function KBUpdateCard({ spec = null, projectId = "", autoDetected = false }) {
-  const targetProjectId = (spec && spec.projectId) || projectId || "";
+  const targetProjectId = resolveCardProjectId(spec, projectId);
   const [status, setStatus] = useState(null);
   const [loading, setLoading] = useState(true);
   const [updating, setUpdating] = useState(false);
@@ -1839,12 +1845,15 @@ function KBUpdateCard({ spec = null, projectId = "", autoDetected = false }) {
   const [error, setError] = useState("");
 
   const fetchStatus = useCallback(async () => {
+    if (!targetProjectId) {
+      setLoading(false);
+      setError("");
+      return;
+    }
     setLoading(true);
     setError("");
     try {
-      const q = targetProjectId
-        ? `?projectId=${encodeURIComponent(targetProjectId)}`
-        : "";
+      const q = `?projectId=${encodeURIComponent(targetProjectId)}`;
       const data = await api(`/api/webuddy/kb/status${q}`);
       setStatus(data);
     } catch (err) {
@@ -2283,7 +2292,7 @@ function EnvConfirmCard({
   projectId = "",
   autoDetected = false,
 }) {
-  const targetProjectId = (spec && spec.projectId) || projectId || "";
+  const targetProjectId = resolveCardProjectId(spec, projectId);
   const [readiness, setReadiness] = useState(null);
   const [loading, setLoading] = useState(true);
   const [configuring, setConfiguring] = useState(false);
