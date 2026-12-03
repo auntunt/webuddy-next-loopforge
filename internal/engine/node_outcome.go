@@ -49,6 +49,7 @@ func shouldCommitNodeOutcome(r domain.Run, nr *domain.NodeRun, generation, attem
 
 func (e *Engine) nodeFailedAt(runID string, node domain.WorkflowNode, attempt, generation int, err error, allowReject bool) {
 	shouldReject := false
+	dynamicReject := false
 	rejectTarget := node.RejectTo
 	rejectReason := "节点失败自动打回：" + err.Error()
 	configurationFailure := errors.Is(err, ErrWorkspaceControlConfiguration)
@@ -99,14 +100,18 @@ func (e *Engine) nodeFailedAt(runID string, node domain.WorkflowNode, attempt, g
 				rejectTarget = node.RejectTo
 			} else if dynTarget := e.autonomyDynamicRejectTarget(r, node, err); dynTarget != "" {
 				shouldReject = true
+				dynamicReject = true
 				rejectTarget = dynTarget
 				rejectReason = "🤖 全托管自动打回上游修复：" + err.Error()
-				e.event(r, node.ID, "autonomy.rework", fmt.Sprintf("🤖 全托管自动打回：将失败证据带回上游节点 %s 自主修复", dynTarget))
 			}
 		}
 	})
 	if shouldReject {
-		_ = e.Reject(runID, domain.RejectRequest{NodeID: node.ID, TargetID: rejectTarget, Reason: rejectReason})
+		if rejectErr := e.Reject(runID, domain.RejectRequest{NodeID: node.ID, TargetID: rejectTarget, Reason: rejectReason}); rejectErr == nil && dynamicReject {
+			e.updateRun(runID, func(r *domain.Run) {
+				e.event(r, node.ID, "autonomy.rework", fmt.Sprintf("🤖 全托管自动打回：将失败证据带回上游节点 %s 自主修复", rejectTarget))
+			})
+		}
 	}
 }
 

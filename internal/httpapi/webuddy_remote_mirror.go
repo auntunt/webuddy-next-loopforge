@@ -262,6 +262,15 @@ func (d *deps) syncLocalPathFromRemote(ctx context.Context, r domain.Repository,
 	if err := fetchCmd.Run(); err != nil {
 		return false
 	}
+	// Protect non-managed local dev directories from losing uncommitted edits.
+	isManagedArchive := strings.Contains(filepath.ToSlash(lp), "/uploaded-repos/") || strings.Contains(filepath.ToSlash(lp), "/.webuddy-uploaded-repos/")
+	if !isManagedArchive {
+		stCmd := exec.CommandContext(cctx, "git", "-C", lp, "status", "--porcelain", "--untracked-files=no")
+		stCmd.Env = env
+		if out, err := stCmd.Output(); err != nil || len(bytes.TrimSpace(out)) > 0 {
+			return false
+		}
+	}
 	// Reset tracked files to FETCH_HEAD; untracked directories (.tmh/, node_modules/) remain untouched.
 	resetCmd := exec.CommandContext(cctx, "git", "-C", lp, "reset", "--hard", "FETCH_HEAD")
 	resetCmd.Env = env

@@ -1299,7 +1299,7 @@ function renderRunDetail(r){
   const headerActions=host.querySelector('.run-header-actions');if(r.status==='running'&&headerActions)headerActions.querySelector('[data-cancel-run]')?.insertAdjacentHTML('beforebegin','<button class="button ghost small" data-pause-run>暂停运行</button>');
   const nonSOP=r.kind==='workspace'||runIsGroupMode(r);
   if(nonSOP){
-    host.querySelectorAll('[data-open-flow],[data-pause-run],[data-resume-run],[data-refresh-run-sop],[data-rerun-from-here],[data-pass-node],[data-approve],[data-reject],[data-retry-node],[data-decline-retry]').forEach(el=>el.remove());
+    host.querySelectorAll('[data-open-flow],[data-pause-run],[data-resume-run],[data-refresh-run-sop],[data-rerun-from-here],[data-pass-node],[data-approve],[data-reject],[data-reject-failed],[data-reject-target],[data-relaunch-new-repo],[data-retry-node],[data-decline-retry]').forEach(el=>el.remove());
     if(runIsGroupMode(r))host.querySelector('[data-cancel-run]')?.remove();
   }
   const waitId=waitingNodeId(r);

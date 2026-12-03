@@ -150,12 +150,16 @@ func (e *Engine) autonomyDynamicRejectTarget(r *domain.Run, node domain.Workflow
 	if idx <= 0 {
 		return ""
 	}
+	limit := autonomyDefaultMaxReworks
+	if node.MaxReworks > 0 {
+		limit = node.MaxReworks
+	}
 	for i := idx - 1; i >= 0; i-- {
 		cand := wf.Nodes[i]
 		if cand.Type != "agent" {
 			continue
 		}
-		if nr := r.Nodes[cand.ID]; nr != nil && nr.ReworkCount < autonomyDefaultMaxReworks {
+		if nr := r.Nodes[cand.ID]; nr != nil && nr.ReworkCount < limit {
 			return cand.ID
 		}
 	}

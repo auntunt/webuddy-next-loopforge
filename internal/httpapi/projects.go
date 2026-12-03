@@ -24,7 +24,8 @@ func (h *projectsHandlers) projects(c *gin.Context) {
 	if r.Method == http.MethodPut || r.Method == http.MethodPost {
 		var body struct {
 			domain.Project
-			TAPDClear bool `json:"tapdClear"`
+			FullAutonomy *bool `json:"fullAutonomy"`
+			TAPDClear    bool  `json:"tapdClear"`
 		}
 		if !decode(c, &body) {
 			return
@@ -191,6 +192,11 @@ func (h *projectsHandlers) projects(c *gin.Context) {
 			v.RunEval = existing.RunEval
 		} else if !v.RunEval.IsZero() {
 			v.RunEval = domain.EffectiveRunEvalPolicy(v.RunEval)
+		}
+		if body.FullAutonomy != nil {
+			v.FullAutonomy = *body.FullAutonomy
+		} else if existing, ok := h.repo.Project(v.ID); ok {
+			v.FullAutonomy = existing.FullAutonomy
 		}
 		if err := h.repo.PutProject(v); err != nil {
 			respond(c, err)
