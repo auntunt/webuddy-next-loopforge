@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"net"
 	"net/url"
 	"os"
 	"os/exec"
@@ -46,9 +47,16 @@ func isSyntheticOrLocalLoopbackHost(rawURL string) bool {
 	if err != nil {
 		return true
 	}
-	h := strings.ToLower(strings.TrimSpace(u.Hostname()))
-	if h == "" || h == "localhost" || h == "127.0.0.1" || h == "::1" || h == "git.example.com" || h == "unfamiliar.example.org" {
+	h := strings.ToLower(strings.TrimSpace(strings.Trim(u.Hostname(), "[]")))
+	if h == "" || h == "localhost" || strings.HasSuffix(h, ".localhost") ||
+		h == "metadata.google.internal" || h == "metadata.goog" || h == "instance-data" ||
+		h == "git.example.com" || h == "unfamiliar.example.org" {
 		return true
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		if ip.IsLoopback() || ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() {
+			return true
+		}
 	}
 	for _, suf := range []string{".example.com", ".example.org", ".example.net", ".invalid", ".test"} {
 		if strings.HasSuffix(h, suf) || h == strings.TrimPrefix(suf, ".") {

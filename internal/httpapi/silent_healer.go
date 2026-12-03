@@ -2,10 +2,10 @@ package httpapi
 
 import (
 	"agentflow/internal/domain"
+	"agentflow/internal/gitwork"
 	"agentflow/internal/repo"
 	"context"
 	"net/url"
-	"os/exec"
 	"strings"
 	"time"
 )
@@ -75,52 +75,52 @@ func (d *deps) normalizeSSHToHTTPSIfCredentialAvailable(ctx context.Context, clo
 
 // silentHealRepositoryBeforeDispatch runs a fast (<=4s) preflight probe against
 // r.CloneURL to silently fix common git mismatches before burning LLM tokens:
-//  1. Converts SSH URL to HTTPS when an HTTPS token is configured for that host.
-//  2. Auto-detects the remote's actual default branch via `git ls-remote --symref`
-//     when r.DefaultBranch is empty or does not exist on the remote.
+//  1. Uses HTTPS transport for this dispatch when the actor has an HTTPS token
+//     configured for that host, WITHOUT permanently overwriting the shared
+//     team repository CloneURL in the database (so SSH-only teammates are unaffected).
+//  2. Auto-detects the remote's actual default branch via bounded process-group
+//     `git ls-remote --symref` when r.DefaultBranch is empty or missing remotely.
 func (d *deps) silentHealRepositoryBeforeDispatch(ctx context.Context, r domain.Repository, actorUID int64) (domain.Repository, []string) {
 	if d == nil || d.repo == nil {
 		return r, nil
 	}
 	var actions []string
-	changed := false
+	origCloneURL := r.CloneURL
 	candidateUIDs := d.repoCandidateUIDs(r, actorUID)
 
-	if converted, ok := d.normalizeSSHToHTTPSIfCredentialAvailable(ctx, r.CloneURL, candidateUIDs...); ok && converted != r.CloneURL {
+	effectiveCloneURL := strings.TrimSpace(r.CloneURL)
+	if converted, ok := d.normalizeSSHToHTTPSIfCredentialAvailable(ctx, effectiveCloneURL, candidateUIDs...); ok && converted != effectiveCloneURL {
+		effectiveCloneURL = converted
 		r.CloneURL = converted
-		changed = true
-		actions = append(actions, "已自动将 SSH 仓库地址对齐为 HTTPS 令牌通道")
+		actions = append(actions, "本次派单已自动使用 HTTPS 令牌通道（保留团队原 SSH 仓库配置）")
 	}
 
-	cloneURL := strings.TrimSpace(r.CloneURL)
-	if cloneURL == "" {
+	if effectiveCloneURL == "" || strings.HasPrefix(effectiveCloneURL, "-") {
 		return r, actions
 	}
-	u, err := url.Parse(cloneURL)
-	if err != nil {
-		return r, actions
-	}
-	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
-	if host == "" || host == "127.0.0.1" || host == "localhost" || host == "::1" {
+	if strings.HasPrefix(effectiveCloneURL, "git@") {
+		hostPart, _, ok := strings.Cut(strings.TrimPrefix(effectiveCloneURL, "git@"), ":")
+		if !ok || isSyntheticOrLocalLoopbackHost("https://"+strings.TrimSpace(hostPart)+"/x") {
+			return r, actions
+		}
+	} else if isSyntheticOrLocalLoopbackHost(effectiveCloneURL) {
 		return r, actions
 	}
 
 	probeCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
-	user, tok := d.resolveGitCredForHost(probeCtx, u.Host, candidateUIDs...)
-	env := gitAuthEnvForURL(cloneURL, user, tok)
+	var env []string
+	if u, err := url.Parse(effectiveCloneURL); err == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Host != "" {
+		user, tok := d.resolveGitCredForHost(probeCtx, u.Host, candidateUIDs...)
+		env = gitAuthEnvForURL(effectiveCloneURL, user, tok)
+	}
 
-	cmd := exec.CommandContext(probeCtx, "git", "ls-remote", "--symref", cloneURL, "HEAD", "refs/heads/*")
-	cmd.Env = env
-	out, err := cmd.Output()
+	out, err := gitwork.ProbeRemoteRefs(probeCtx, effectiveCloneURL, env, "HEAD", "refs/heads/*")
 	if err != nil {
-		if changed {
-			_ = d.repo.PutRepository(r)
-		}
 		return r, actions
 	}
 
-	remoteDefault, branches := parseLsRemoteBranches(string(out))
+	remoteDefault, branches := parseLsRemoteBranches(out)
 	curDefault := strings.TrimSpace(r.DefaultBranch)
 	if remoteDefault != "" && (curDefault == "" || (len(branches) > 0 && !branches[curDefault])) {
 		oldDefault := curDefault
@@ -128,12 +128,11 @@ func (d *deps) silentHealRepositoryBeforeDispatch(ctx context.Context, r domain.
 		if strings.TrimSpace(r.IntegrateBranch) == oldDefault && oldDefault != "" {
 			r.IntegrateBranch = remoteDefault
 		}
-		changed = true
+		// Persist only the repaired branch names, preserving the shared CloneURL.
+		toSave := r
+		toSave.CloneURL = origCloneURL
+		_ = d.repo.PutRepository(toSave)
 		actions = append(actions, "已自动将仓库默认分支对齐为远端真实分支 "+remoteDefault)
-	}
-
-	if changed {
-		_ = d.repo.PutRepository(r)
 	}
 	return r, actions
 }

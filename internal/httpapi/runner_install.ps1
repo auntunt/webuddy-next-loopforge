@@ -12,6 +12,12 @@ try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::
   try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch {}
 }
 
+function Quote-PsSingle {
+  param([string]$Value)
+  if ($null -eq $Value) { return "''" }
+  return "'" + ($Value -replace "'", "''") + "'"
+}
+
 if (-not $Server) {
   $Server = $env:AGENTFLOW_SERVER_URL
 }
@@ -77,17 +83,20 @@ if ($userPath -notlike "*$binDir*") {
   $env:Path = "$env:Path;$binDir"
 }
 
-# 4. Write launcher script (persists env & flags cleanly)
-$runnerArgs = @("-server", $Server, "-concurrency", "$Concurrency", "-workspace", $wsDir)
-if ($Token) { $runnerArgs += @("-token", $Token) }
-if ($Name) { $runnerArgs += @("-name", $Name) }
-$argLine = ($runnerArgs | ForEach-Object { '"' + ($_ -replace '"', '\"') + '"' }) -join " "
+# 4. Write launcher script safely with PowerShell single-quote escaping.
+#    Never persist the one-time bootstrap -token to disk: pass it only via
+#    process environment on initial launch so durable credentials live in state.json.
+$persistedArgs = @("-server", $Server, "-concurrency", "$Concurrency", "-workspace", $wsDir)
+if ($Name) { $persistedArgs += @("-name", $Name) }
+$quotedArgs = ($persistedArgs | ForEach-Object { Quote-PsSingle $_ }) -join " "
 
-@"
-`$env:AGENTFLOW_GATE_MCP_BINARY = "$gateExe"
-`$env:AGENTFLOW_SERVER_URL = "$Server"
-& "$runnerExe" $argLine
-"@ | Set-Content -Path $runScript -Encoding UTF8
+$launcherLines = @(
+  '$ErrorActionPreference = ''Stop'''
+  ('$env:AGENTFLOW_GATE_MCP_BINARY = ' + (Quote-PsSingle $gateExe))
+  ('$env:AGENTFLOW_SERVER_URL = ' + (Quote-PsSingle $Server))
+  ('& ' + (Quote-PsSingle $runnerExe) + ' ' + $quotedArgs + ' >> ' + (Quote-PsSingle $logFile) + ' 2>> ' + (Quote-PsSingle $errFile))
+)
+$launcherLines | Set-Content -Path $runScript -Encoding UTF8
 
 # 5. Start as background service or foreground
 if ($Service) {
@@ -101,8 +110,14 @@ if ($Service) {
   } catch {
     Write-Host "[Webuddy] 计划任务注册跳过（将以普通后台进程启动）：$($_.Exception.Message)" -ForegroundColor Yellow
   }
-  Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$runScript`"" -RedirectStandardOutput $logFile -RedirectStandardError $errFile -WindowStyle Hidden
-  Start-Sleep -Seconds 2
+  $prevTokenEnv = $env:AGENTFLOW_RUNNER_BOOTSTRAP_TOKEN
+  try {
+    if ($Token) { $env:AGENTFLOW_RUNNER_BOOTSTRAP_TOKEN = $Token }
+    Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$runScript`"" -WindowStyle Hidden
+    Start-Sleep -Seconds 2
+  } finally {
+    $env:AGENTFLOW_RUNNER_BOOTSTRAP_TOKEN = $prevTokenEnv
+  }
   $proc = Get-Process -Name "agentflow-runner" -ErrorAction SilentlyContinue
   if ($proc) {
     Write-Host "[Webuddy] Windows 原生执行机已启动并连接平台！(PID: $($proc.Id))" -ForegroundColor Green
@@ -113,7 +128,9 @@ if ($Service) {
     if (Test-Path $errFile) { Get-Content $errFile -Tail 20 }
   }
 } else {
+  $fgArgs = @($persistedArgs)
+  if ($Token) { $fgArgs += @("-token", $Token) }
   Write-Host "[Webuddy] 正在前台启动 Windows 原生执行机（按 Ctrl+C 退出）..." -ForegroundColor Green
   $env:AGENTFLOW_GATE_MCP_BINARY = $gateExe
-  & $runnerExe @runnerArgs
+  & $runnerExe @fgArgs
 }

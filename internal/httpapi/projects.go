@@ -193,6 +193,11 @@ func (h *projectsHandlers) projects(c *gin.Context) {
 		} else if !v.RunEval.IsZero() {
 			v.RunEval = domain.EffectiveRunEvalPolicy(v.RunEval)
 		}
+		enablingFullAutonomy := body.FullAutonomy != nil && *body.FullAutonomy && (!exists || !existing.FullAutonomy)
+		if enablingFullAutonomy && authRequired() && !h.isPlatformAdmin(r) {
+			c.JSON(http.StatusForbidden, gin.H{"error": "开启「全托管自主模式」涉及无沙箱执行与免审批权限，仅平台管理员可启用"})
+			return
+		}
 		if body.FullAutonomy != nil {
 			v.FullAutonomy = *body.FullAutonomy
 		} else if existing, ok := h.repo.Project(v.ID); ok {

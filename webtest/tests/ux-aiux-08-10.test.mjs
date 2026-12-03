@@ -153,6 +153,6 @@ test('Pstack Scene Skills: sops.js provides 5 scene filters, read-only stage pre
   assert.match(sopsSrc, /架构减法与安全重构/);
   assert.match(sopsSrc, /发版前独立体检/);
   assert.match(sopsSrc, /在工作台口头调整/);
-  assert.match(sopsSrc, /用此 Skill 立即执行/);
+  assert.match(sopsSrc, /用此流程立即执行/);
   assert.match(sopsSrc, /agentflow-chat-skill-prompt/);
 });
