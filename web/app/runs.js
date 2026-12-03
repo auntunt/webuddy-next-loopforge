@@ -1219,18 +1219,42 @@ async function createRunGitHubPR(runId,btn){
     if(btn){btn.disabled=false;btn.textContent=orig}
   }
 }
-async function mergeRunGitHubPR(runId,btn){
+async function mergeRunGitHubPR(runId,btn,withRelease=false){
   if(!runId||btn?.disabled)return;
-  if(!await afConfirm({title:'一键合入 GitHub PR',message:'确认将此 PR 合入基线分支，并自动同步触发知识库增量更新？',confirmText:'确认合并并同步知识库'}))return;
+  let releaseTag='';
+  if(withRelease){
+    const input=await afPrompt({title:'合入 PR 并自动发版（可选 Tag）',message:'确认合入 PR 并自动创建 GitHub Release（自动生成 Release Notes）？留空则自动生成时间戳版本号（如 v20261204-prX）：',defaultValue:''});
+    if(input===null||input===undefined)return;
+    releaseTag=String(input||'').trim();
+  }else{
+    if(!await afConfirm({title:'一键合入 GitHub PR',message:'确认将此 PR 合入基线分支，并自动同步触发知识库增量更新？（仅合入，不自动打版本 Tag）',confirmText:'确认合并并同步知识库'}))return;
+  }
   const orig=btn?btn.textContent:'';
-  if(btn){btn.disabled=true;btn.textContent='正在合并 PR…'}
+  if(btn){btn.disabled=true;btn.textContent=withRelease?'正在合并并发版…':'正在合并 PR…'}
   try{
-    const res=await api(`/api/runs/${encodeURIComponent(runId)}/merge-pr`,{method:'POST',body:'{}'});
-    toast(`已合入 GitHub PR #${res?.prNumber||''}，并已触发知识库增量更新`,'ok');
+    const res=await api(`/api/runs/${encodeURIComponent(runId)}/merge-pr`,{method:'POST',body:JSON.stringify({autoRelease:!!withRelease,releaseTag})});
+    if(res?.releaseUrl)toast(`已合入 PR #${res?.prNumber||''} 并自动发布 ${res?.releaseTag||''}！`,'ok');
+    else if(withRelease&&res?.releaseErr)toast(`PR #${res?.prNumber||''} 已合入，但自动发版跳过：${res.releaseErr}`,'ok');
+    else toast(`已合入 GitHub PR #${res?.prNumber||''}，并已触发知识库增量更新`,'ok');
     await Promise.all([refreshIssues(),refreshRuns(true)]).catch(()=>{});
     if(state.activeRun?.id===runId)showRunDetail(runId);
   }catch(err){
     toast(err?.message||'合并 GitHub PR 失败','err');
+    if(btn){btn.disabled=false;btn.textContent=orig}
+  }
+}
+async function markRunPatchDelivered(runId,btn){
+  if(!runId||btn?.disabled)return;
+  if(!await afConfirm({title:'确认补丁已交付闭环',message:'确认该代码补丁已在线下/内网仓库应用合入，并将关联需求标记为「已交付闭环」同时沉淀知识库？',confirmText:'确认已完成交付'}))return;
+  const orig=btn?btn.textContent:'';
+  if(btn){btn.disabled=true;btn.textContent='正在闭环…'}
+  try{
+    await api(`/api/runs/${encodeURIComponent(runId)}/mark-delivered`,{method:'POST',body:'{}'});
+    toast('已标记需求交付闭环并触发知识库同步','ok');
+    await Promise.all([refreshIssues(),refreshRuns(true)]).catch(()=>{});
+    if(state.activeRun?.id===runId)showRunDetail(runId);
+  }catch(err){
+    toast(err?.message||'标记交付失败','err');
     if(btn){btn.disabled=false;btn.textContent=orig}
   }
 }
@@ -1276,19 +1300,28 @@ function deliveryReviewSummaryCardHTML(r,ctx,runProject){
   const issue=ctx?.issue;
   const prCreatedEv=[...events].reverse().find(e=>e.type==='autonomy.pr_created');
   const prMergedEv=[...events].reverse().find(e=>e.type==='autonomy.pr_merged');
+  const releaseCreatedEv=[...events].reverse().find(e=>e.type==='autonomy.release_created');
   const prFailedEv=[...events].reverse().find(e=>e.type==='autonomy.pr_failed');
   const evPrUrl=prCreatedEv?.message?.match(/https:\/\/github\.com\/[^\s]+/)?.[0]||'';
+  const releaseUrl=releaseCreatedEv?.message?.match(/https:\/\/github\.com\/[^\s]+/)?.[0]||'';
   const prUrl=String(evPrUrl||issue?.deliveryMrUrl||(issue?.deliveryMrs||[])[0]?.url||'').trim();
+  const isHttpPR=/^https?:\/\//i.test(prUrl);
   const prMerged=Boolean(prMergedEv||issue?.deliveryState==='merged'||(issue?.deliveryMrs||[]).some(m=>m.state==='merged'));
   const prNum=prUrl.match(/\/pull\/(\d+)/)?.[1]||'';
   const isGitHubRepo=r.repository?.provider==='github'||String(r.repository?.cloneUrl||'').includes('github.com');
-  const prFailed=!prUrl&&!!prFailedEv;
-  const prAction=prUrl
+  const hasNonEmptyPatch=Boolean(patchArtifact&&(Number(patchArtifact.size)||0)>32);
+  const prFailed=!isHttpPR&&!!prFailedEv;
+  const releaseBadge=releaseUrl?`<a class="button ghost small" href="${escapeHTML(releaseUrl)}" target="_blank" rel="noopener noreferrer">🏷 查看已发版 Release</a>`:'';
+  const prAction=isHttpPR
     ? (`<a class="button ${prMerged?'ghost':'primary'} small" href="${escapeHTML(prUrl)}" target="_blank" rel="noopener noreferrer">🔗 ${prMerged?'查看已合入 PR':'查看并审阅 GitHub PR'}${prNum?' #'+escapeHTML(prNum):''}</a>`
-      + (!prMerged?`<button type="button" class="button primary small" data-merge-github-pr="${escapeHTML(r.id)}">✅ 一键合入 PR${prNum?' #'+escapeHTML(prNum):''}</button>`:'<span class="callout-badge" style="background:#059669;color:#fff">✅ PR 已合入</span>'))
-    : (isGitHubRepo
+      + (!prMerged
+        ? `<button type="button" class="button primary small" data-merge-github-pr="${escapeHTML(r.id)}">✅ 一键合入 PR${prNum?' #'+escapeHTML(prNum):''}</button><button type="button" class="button ghost small" data-merge-release-pr="${escapeHTML(r.id)}" title="可选功能：合入 PR 后自动创建 GitHub Release 并生成版本说明">🚀 合入并自动发版</button>`
+        : `<span class="callout-badge" style="background:#059669;color:#fff">✅ PR 已合入</span>${releaseBadge}`))
+    : (isGitHubRepo&&hasNonEmptyPatch
       ? `<button type="button" class="button primary small" data-create-github-pr="${escapeHTML(r.id)}">${prFailed?'🔄 重试创建 GitHub PR':'🚀 一键创建 GitHub PR'}</button>`
-      : '');
+      : (prMerged
+        ? '<span class="callout-badge" style="background:#059669;color:#fff">✅ 补丁已交付闭环</span>'
+        : (issue?.id&&hasNonEmptyPatch?`<button type="button" class="button primary small" data-mark-patch-delivered="${escapeHTML(r.id)}">✅ 确认补丁已合入闭环</button>`:'')));
   const reportBtn=latestReport?`<button type="button" class="button ghost small" data-artifact="${escapeHTML(latestReport.id)}">📄 审阅交付报告 (${escapeHTML(latestReport.path||latestReport.name)})</button>`:'';
   const diffBtn=(runWorkspaceWasCleaned(r)&&patchArtifact)
     ? `<button type="button" class="button ghost small" data-artifact="${escapeHTML(patchArtifact.id)}">🔍 查看代码 Diff</button>`
@@ -1391,7 +1424,9 @@ function renderRunDetail(r){
   host.querySelectorAll('[data-run-node]').forEach(b=>b.onclick=()=>selectRunNode(b.dataset.runNode));host.querySelectorAll('[data-tel-adapter]').forEach(b=>b.onclick=()=>{if((state.runTelemetryAdapter||'live')===b.dataset.telAdapter)return;state.runTelemetryAdapter=b.dataset.telAdapter;state.runTelemetry=null;renderRunDetail(state.activeRun||r)});host.querySelector('[data-logs-load]')?.addEventListener('click',()=>loadRunLogs(pg.runId,pg.nodeId,false));host.querySelector('[data-logs-more]')?.addEventListener('click',()=>loadRunLogs(pg.runId,pg.nodeId,true));host.querySelector('[data-tel-load]')?.addEventListener('click',()=>loadRunTelemetry(pg.runId,pg.nodeId,false));host.querySelector('[data-tel-more]')?.addEventListener('click',()=>loadRunTelemetry(pg.runId,pg.nodeId,true));host.querySelector('[data-open-issue]')?.addEventListener('click',ev=>{ev.preventDefault();ev.stopPropagation();openIssueDetail(ev.currentTarget.dataset.openIssue||issueId,'sop')});host.querySelectorAll('[data-rerun-from-here]').forEach(b=>b.onclick=()=>openRerunFromNode(state.activeRun||r,b.dataset.rerunFromHere));host.querySelector('[data-copy-run]')?.addEventListener('click',()=>copyText(r.id,'Run ID 已复制'));host.querySelector('[data-export-logs]')?.addEventListener('click',()=>downloadRunLogs(r.id));host.querySelector('[data-copy-output]')?.addEventListener('click',()=>copyText(displayNodeOutput(nr.output),'节点输出已复制'));host.querySelector('[data-open-flow]')?.addEventListener('click',()=>{state.workflow=clone(state.data.workflows.find(w=>w.id===r.workflowId)||wf);state.selectedNode=selected?.id||null;switchView('flow');renderAll()});host.querySelector('[data-cancel-run]')?.addEventListener('click',async ()=>{if(await afConfirm({title:'取消运行确认',message:r.status==='queued'?'确定取消排队？此运行将不会启动，之后可删除记录。':'确定取消这次运行？正在执行的节点会被终止。',confirmText:r.status==='queued'?'取消排队':'确认取消',isDanger:true}))runAction(r.id,'cancel',{})});host.querySelector('[data-delete-run]')?.addEventListener('click',()=>deleteRun(r.id));host.querySelectorAll('[data-resume-run]').forEach(b=>b.addEventListener('click',ev=>resumeRun(b.dataset.resumeRun||r.id,ev.currentTarget)));host.querySelectorAll('[data-pass-node]').forEach(b=>b.onclick=()=>passFailedNode(b.dataset.passNode,b.dataset.node,b));host.querySelectorAll('[data-artifact]').forEach(b=>b.onclick=()=>previewArtifact(state.activeRun||r,b.dataset.artifact));host.querySelectorAll('[data-approve]').forEach(b=>b.onclick=()=>runAction(r.id,'approve',withHumanContext({nodeId:b.dataset.approve,context:readHumanContext(b)})));host.querySelectorAll('[data-reject]').forEach(b=>b.onclick=async ()=>{const reason=await afPrompt({title:'打回返工',message:'请输入打回原因：',defaultValue:'验证未通过，请修复后重新提交'});if(reason!==null&&reason!==undefined)runAction(r.id,'reject',withHumanContext({nodeId:b.dataset.reject,targetId:b.dataset.target,reason,context:readHumanContext(b)}))});host.querySelectorAll('[data-retry-node]').forEach(b=>b.onclick=()=>retryWaitingNode(r.id,b.dataset.retryNode,b));host.querySelectorAll('[data-decline-retry]').forEach(b=>b.onclick=()=>declineRetry(r.id,b.dataset.declineRetry));host.querySelectorAll('[data-realign-run]').forEach(b=>b.onclick=()=>realignBaseline(b.dataset.realignRun));
   host.querySelector('[data-pause-run]')?.addEventListener('click',()=>pauseRun(r.id));bindPausedResumeActions(host);host.querySelectorAll('[data-refresh-run-sop]').forEach(b=>b.onclick=()=>refreshRunSOP(b.dataset.refreshRunSop));
   host.querySelectorAll('[data-create-github-pr]').forEach(b=>b.onclick=()=>createRunGitHubPR(b.dataset.createGithubPr,b));
-  host.querySelectorAll('[data-merge-github-pr]').forEach(b=>b.onclick=()=>mergeRunGitHubPR(b.dataset.mergeGithubPr,b));
+  host.querySelectorAll('[data-merge-github-pr]').forEach(b=>b.onclick=()=>mergeRunGitHubPR(b.dataset.mergeGithubPr,b,false));
+  host.querySelectorAll('[data-merge-release-pr]').forEach(b=>b.onclick=()=>mergeRunGitHubPR(b.dataset.mergeReleasePr,b,true));
+  host.querySelectorAll('[data-mark-patch-delivered]').forEach(b=>b.onclick=()=>markRunPatchDelivered(b.dataset.markPatchDelivered,b));
   host.querySelectorAll('[data-reject-failed]').forEach(b=>b.onclick=()=>rejectFailedNodeToUpstream(b.dataset.rejectFailed,b.dataset.node,b));
   host.querySelectorAll('[data-reject-target]').forEach(sel=>sel.onchange=()=>{const root=sel.closest('[data-human-context-root]');const btn=root?.querySelector('[data-reject-failed]');if(btn){btn.dataset.target=sel.value;const label=(sel.options[sel.selectedIndex]?.textContent||'').replace(/^打回：/,'');btn.textContent=`带着失败意见打回「${label||sel.value}」修复`}});
   host.querySelectorAll('[data-relaunch-new-repo]').forEach(b=>b.onclick=()=>relaunchRunWithCurrentRepo(b.dataset.relaunchNewRepo,b.dataset.issueId,b));

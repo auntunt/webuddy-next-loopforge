@@ -17,7 +17,7 @@ import { EXECUTORS, personalEngineConfigured } from "./engines.js";
 import { openCredentialSettings } from "./credentials";
 import "./quick-access-wizard.css";
 
-const DEFAULT_SOP_ID = "generic-backend-delivery";
+const DEFAULT_SOP_ID = "pstack-verifiable-delivery";
 const CREDENTIALS_REQUIRED = "请先添加一个 Git 凭据或执行器。";
 
 // Display names for the models users without their own key may use.

@@ -801,9 +801,13 @@
           <p class="runner-command-note"><span aria-hidden="true">✓</span>仅主动连接平台，不开放本机端口</p>
           <details class="runner-uninstall">
             <summary>卸载执行器</summary>
-            <div class="runner-command-box compact">
+            <div class="runner-command-box compact" id="uninstallBoxUnix">
               <pre class="mono">(curl -fsSL --connect-timeout 5 <span id="uninstallHttpsOrigin">https://</span>/runners/install.sh || curl -fsSL <span id="uninstallHttpOrigin">http://</span>/runners/install.sh) | bash -s -- --uninstall</pre>
               <button id="copyUninstallCommand" class="button ghost small" type="button">复制</button>
+            </div>
+            <div class="runner-command-box compact" id="uninstallBoxWin" hidden>
+              <pre class="mono">powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; &amp; ([scriptblock]::Create((irm '<span id="uninstallWinOrigin">https://</span>/runners/install.ps1'))) -Uninstall"</pre>
+              <button id="copyUninstallWinCommand" class="button ghost small" type="button">复制</button>
             </div>
           </details>
         </div>

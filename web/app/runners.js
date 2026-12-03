@@ -132,21 +132,24 @@ function runnerCopyCommand(btn,text,message){
 function renderRunnersView(){
   const list=$('#runnersList');if(!list)return;
   const host=location.host;
-  const httpsOrigin=`https://${host}`,httpOrigin=`http://${host}`;
+  const httpsOrigin=`https://${host}`,httpOrigin=`http://${host}`,curOrigin=location.origin||httpsOrigin;
   const bindHTTPS=$('#bindHttpsOrigin'),bindHTTP=$('#bindHttpOrigin'),bindHost=$('#bindServerHost');
   if(bindHTTPS)bindHTTPS.textContent=httpsOrigin;if(bindHTTP)bindHTTP.textContent=httpOrigin;if(bindHost)bindHost.textContent=host;
   const tokenVal=state.runnerBindCode?.code||'生成中…';
   const tokenSpan=$('#bindToken');
   if(tokenSpan)tokenSpan.textContent=tokenVal;
-  const winHttps=$('#bindWinHttpsOrigin'),winSrv=$('#bindWinServerOrigin'),winTok=$('#bindWinToken');
-  if(winHttps)winHttps.textContent=httpsOrigin;if(winSrv)winSrv.textContent=httpsOrigin;if(winTok)winTok.textContent=tokenVal;
+  const winHttps=$('#bindWinHttpsOrigin'),winSrv=$('#bindWinServerOrigin'),winTok=$('#bindWinToken'),unWin=$('#uninstallWinOrigin');
+  if(winHttps)winHttps.textContent=curOrigin;if(winSrv)winSrv.textContent=curOrigin;if(winTok)winTok.textContent=tokenVal;if(unWin)unWin.textContent=curOrigin;
   const setRunnerOsTab=(os)=>{
     state.runnerBindOS=os==='windows'?'windows':'unix';
     const isWin=state.runnerBindOS==='windows';
     const boxU=$('#runnerBindBoxUnix'),boxW=$('#runnerBindBoxWin');
+    const unBoxU=$('#uninstallBoxUnix'),unBoxW=$('#uninstallBoxWin');
     const tabU=$('#runnerOsTabUnix'),tabW=$('#runnerOsTabWin');
     if(boxU)boxU.hidden=isWin;
     if(boxW)boxW.hidden=!isWin;
+    if(unBoxU)unBoxU.hidden=isWin;
+    if(unBoxW)unBoxW.hidden=!isWin;
     if(tabU){tabU.classList.toggle('primary',!isWin);tabU.classList.toggle('ghost',isWin);}
     if(tabW){tabW.classList.toggle('primary',isWin);tabW.classList.toggle('ghost',!isWin);}
   };
@@ -171,6 +174,11 @@ function renderRunnersView(){
   if(copyUnBtn)copyUnBtn.onclick=(e)=>{
     const text=e.currentTarget.parentElement?.querySelector('pre')?.innerText||'';
     runnerCopyCommand(copyUnBtn,text,'已复制卸载命令');
+  };
+  const copyUnWinBtn=$('#copyUninstallWinCommand');
+  if(copyUnWinBtn)copyUnWinBtn.onclick=(e)=>{
+    const text=e.currentTarget.parentElement?.querySelector('pre')?.innerText||'';
+    runnerCopyCommand(copyUnWinBtn,text,'已复制 Windows PowerShell 卸载命令');
   };
   const runners=state.runners||[];
   const defaultId=state.defaultRunnerId||'';

@@ -149,6 +149,16 @@ func buildRunnerInstallCommand(host, code string) string {
 	return fmt.Sprintf("(curl -fsSL --connect-timeout 5 https://%s/runners/install.sh || curl -fsSL http://%s/runners/install.sh) | bash -s -- --server %s --token %s --service", host, host, host, code)
 }
 
+func buildRunnerWindowsInstallCommand(origin, code string) string {
+	origin = strings.TrimRight(strings.TrimSpace(origin), "/")
+	if origin == "" {
+		origin = "https://webuddy.bbstack.date"
+	} else if !strings.HasPrefix(origin, "http://") && !strings.HasPrefix(origin, "https://") {
+		origin = "https://" + origin
+	}
+	return fmt.Sprintf(`powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; & ([scriptblock]::Create((irm '%s/runners/install.ps1'))) -Server '%s' -Token '%s' -Service"`, origin, origin, code)
+}
+
 // ---------- Control-Plane Host Gateway Template ----------
 
 type hostGatewaySummary struct {
@@ -512,7 +522,7 @@ func (d *deps) executeWorkbenchRunnerOp(ctx context.Context, user domain.User, o
 			}
 		}
 		b.WriteString("\n**快捷管理指令（直接发送，0 Token 毫秒级生效）：**\n")
-		b.WriteString("- `/runner add` — 生成接入新测试机（Linux / macOS / WSL2）的一键安装命令\n")
+		b.WriteString("- `/runner add` — 生成接入新测试机（macOS / Linux / Windows 原生 PowerShell）的一键安装命令\n")
 		b.WriteString("- `/runner sync all`（或 `/runner sync WSL2`）— 一键将主控网关配置同步到测试机并自动清理冲突 `auth.json`\n")
 		b.WriteString("- `/runner use <名称>`（如 `/runner use WSL2` 或 `/runner use cloud`）— 切换默认执行机器\n")
 		b.WriteString("- `/runner config <名称> codex model=gpt-6.2-sol` — 远程查看或修改测试机 CLI 默认模型/网关\n")
@@ -528,13 +538,21 @@ func (d *deps) executeWorkbenchRunnerOp(ctx context.Context, user domain.User, o
 			return "❌ " + err.Error()
 		}
 		cmd := buildRunnerInstallCommand(originHost, code)
+		winOrigin := originHost
+		if pub := strings.TrimSpace(os.Getenv("AGENTFLOW_PUBLIC_URL")); strings.HasPrefix(pub, "http://") && strings.Contains(pub, originHost) {
+			winOrigin = "http://" + originHost
+		}
+		winCmd := buildRunnerWindowsInstallCommand(winOrigin, code)
 		var b strings.Builder
-		b.WriteString("### ➕ 接入新测试机（Linux / macOS / Windows WSL2）\n\n")
-		fmt.Fprintf(&b, "已为您签发一次性安全绑定码（有效期至 `%s`），在目标机器终端粘贴执行以下单行命令即可自动接入并注册后台守护服务：\n\n", exp.Local().Format("15:04:05"))
+		b.WriteString("### ➕ 接入新执行机器（macOS / Linux / Windows 原生）\n\n")
+		fmt.Fprintf(&b, "已为您签发一次性安全绑定码（有效期至 `%s`），请按目标机器系统选择执行：\n\n", exp.Local().Format("15:04:05"))
+		b.WriteString("**1. macOS / Linux / WSL2 终端：**\n")
 		fmt.Fprintf(&b, "```bash\n%s\n```\n\n", cmd)
+		b.WriteString("**2. Windows 原生（PowerShell，无需安装 WSL2）：**\n")
+		fmt.Fprintf(&b, "```powershell\n%s\n```\n\n", winCmd)
 		b.WriteString("**接入后无需再手工改机器上的配置文件：**\n")
 		b.WriteString("1. 机器上线后直接在这里发送 `/runner sync <机器名>`，即可一键下发与主控相同的专用网关配置并清理冲突登录态；\n")
-		b.WriteString("2. 或前往 **平台底座 → 执行机器** 页面，点击对应 CLI 行的 **「配置网关」** 可视化修改网关地址、令牌与默认模型。")
+		b.WriteString("2. 或前往 **设置 → 执行机器** 页面，点击对应 CLI 行的 **「配置网关」** 可视化修改网关地址、令牌与默认模型。")
 		return b.String()
 
 	case "use", "default", "switch", "切换":

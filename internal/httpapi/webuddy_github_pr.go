@@ -474,6 +474,23 @@ func (h *runsHandlers) mergeGitHubPR(c *gin.Context) {
 	if iid := strings.TrimSpace(run.ExecutionContext.IssueID); iid != "" {
 		issue, hasIssue = h.repo.Issue(iid)
 	}
+	pid := strings.TrimSpace(run.WorkflowSnapshot.ProjectID)
+	if pid == "" {
+		pid = strings.TrimSpace(run.ExecutionContext.ProjectID)
+	}
+	if hasIssue && pid == "" {
+		pid = strings.TrimSpace(issue.ProjectID)
+	}
+	if authRequired() && pid != "" && !h.requireProjectWriter(c, pid) {
+		return
+	}
+	var reqBody struct {
+		AutoRelease bool   `json:"autoRelease"`
+		ReleaseTag  string `json:"releaseTag"`
+		ReleaseName string `json:"releaseName"`
+	}
+	_ = c.ShouldBindJSON(&reqBody)
+
 	prURL := ""
 	if hasIssue {
 		prURL = strings.TrimSpace(issue.DeliveryMRURL)
@@ -499,10 +516,6 @@ func (h *runsHandlers) mergeGitHubPR(c *gin.Context) {
 		return
 	}
 	owner, repoName, prNum := parts[0], parts[1], parts[3]
-	pid := strings.TrimSpace(run.ExecutionContext.ProjectID)
-	if hasIssue && pid == "" {
-		pid = issue.ProjectID
-	}
 	candidates := []int64{user.ID, run.ExecutionContext.ResponsibleUserID}
 	if pid != "" {
 		if p, ok := h.repo.Project(pid); ok && p.OwnerID > 0 {
@@ -515,7 +528,7 @@ func (h *runsHandlers) mergeGitHubPR(c *gin.Context) {
 		return
 	}
 	apiBase := "https://api.github.com"
-	if strings.EqualFold(u.Host, "github.com") == false {
+	if !strings.EqualFold(u.Host, "github.com") {
 		apiBase = "https://" + u.Host + "/api/v3"
 	}
 	bodyBytes, _ := json.Marshal(map[string]any{"merge_method": "merge"})
@@ -553,9 +566,107 @@ func (h *runsHandlers) mergeGitHubPR(c *gin.Context) {
 		_ = h.repo.MarkIssueDeliveredFromSOPMRs(issue.ID, []domain.DeliveryMR{mr}, time.Now().UTC())
 	}
 	h.engine.AppendRunEventIfGeneration(runID, "", 0, "autonomy.pr_merged", "✅ 已在 Webuddy 站内一键合入 GitHub PR #"+prNum+"，并自动触发知识库增量同步："+prURL)
+
+	releaseURL := ""
+	releaseTag := strings.TrimSpace(reqBody.ReleaseTag)
+	releaseErr := ""
+	if reqBody.AutoRelease || releaseTag != "" {
+		if releaseTag == "" {
+			releaseTag = fmt.Sprintf("v%s-pr%s", time.Now().UTC().Format("20060102.1504"), prNum)
+		}
+		relTitle := strings.TrimSpace(reqBody.ReleaseName)
+		if relTitle == "" {
+			if hasIssue && strings.TrimSpace(issue.Title) != "" {
+				relTitle = fmt.Sprintf("%s (%s)", releaseTag, strings.TrimSpace(issue.Title))
+			} else {
+				relTitle = fmt.Sprintf("Release %s (PR #%s)", releaseTag, prNum)
+			}
+		}
+		relPayload := map[string]any{
+			"tag_name":               releaseTag,
+			"name":                   relTitle,
+			"generate_release_notes": true,
+		}
+		if baseBr := strings.TrimSpace(run.Repository.BaseBranch); baseBr != "" {
+			relPayload["target_commitish"] = baseBr
+		}
+		relBytes, _ := json.Marshal(relPayload)
+		relReq, rErr := http.NewRequestWithContext(c.Request.Context(), http.MethodPost, fmt.Sprintf("%s/repos/%s/%s/releases", apiBase, owner, repoName), bytes.NewReader(relBytes))
+		if rErr == nil {
+			relReq.Header.Set("Authorization", "Bearer "+gitToken)
+			relReq.Header.Set("Accept", "application/vnd.github+json")
+			relReq.Header.Set("Content-Type", "application/json")
+			relReq.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+			if relResp, doErr := http.DefaultClient.Do(relReq); doErr == nil {
+				relRaw, _ := io.ReadAll(io.LimitReader(relResp.Body, 32*1024))
+				relResp.Body.Close()
+				var relObj struct {
+					HTMLURL string `json:"html_url"`
+					Message string `json:"message"`
+				}
+				_ = json.Unmarshal(relRaw, &relObj)
+				if relResp.StatusCode == http.StatusCreated && strings.TrimSpace(relObj.HTMLURL) != "" {
+					releaseURL = strings.TrimSpace(relObj.HTMLURL)
+					h.engine.AppendRunEventIfGeneration(runID, "", 0, "autonomy.release_created", "🚀 已自动创建 GitHub Release "+releaseTag+"："+releaseURL)
+				} else {
+					releaseErr = firstNonEmpty(strings.TrimSpace(relObj.Message), fmt.Sprintf("HTTP %d", relResp.StatusCode))
+				}
+			} else {
+				releaseErr = doErr.Error()
+			}
+		}
+	}
+
 	if pid != "" {
 		_ = h.deps.startAsyncKBBatchUpdate("pr-merge-sync", pid, 3, "", false)
 	}
 	defaultEventHub.publish("run_changed", pid, runID)
-	c.JSON(http.StatusOK, gin.H{"ok": true, "merged": true, "url": prURL, "prNumber": prNum})
+	c.JSON(http.StatusOK, gin.H{
+		"ok":         true,
+		"merged":     true,
+		"url":        prURL,
+		"prNumber":   prNum,
+		"releaseUrl": releaseURL,
+		"releaseTag": releaseTag,
+		"releaseErr": releaseErr,
+	})
+}
+
+func (h *runsHandlers) markRunPatchDelivered(c *gin.Context) {
+	runID := strings.TrimSpace(c.Param("id"))
+	if _, ok := h.requestUser(c.Request, true); !ok {
+		return
+	}
+	run, found := h.repo.RunState(runID)
+	if !found {
+		c.JSON(http.StatusNotFound, gin.H{"error": "运行不存在"})
+		return
+	}
+	iid := strings.TrimSpace(run.ExecutionContext.IssueID)
+	issue, hasIssue := h.repo.Issue(iid)
+	pid := strings.TrimSpace(run.WorkflowSnapshot.ProjectID)
+	if pid == "" {
+		pid = strings.TrimSpace(run.ExecutionContext.ProjectID)
+	}
+	if hasIssue && pid == "" {
+		pid = strings.TrimSpace(issue.ProjectID)
+	}
+	if authRequired() && pid != "" && !h.requireProjectWriter(c, pid) {
+		return
+	}
+	if !hasIssue {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "当前运行未绑定需求，无需确认补丁闭环"})
+		return
+	}
+	mr := domain.DeliveryMR{URL: "patch://" + runID, State: "merged"}
+	if err := h.repo.MarkIssueDeliveredFromSOPMRs(issue.ID, []domain.DeliveryMR{mr}, time.Now().UTC()); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	h.engine.AppendRunEventIfGeneration(runID, "", 0, "autonomy.pr_merged", "✅ 已确认代码补丁线下合入并完成交付闭环，已自动触发知识库增量同步")
+	if pid != "" {
+		_ = h.deps.startAsyncKBBatchUpdate("patch-delivered-sync", pid, 3, "", false)
+	}
+	defaultEventHub.publish("run_changed", pid, runID)
+	c.JSON(http.StatusOK, gin.H{"ok": true, "delivered": true, "issueId": issue.ID})
 }

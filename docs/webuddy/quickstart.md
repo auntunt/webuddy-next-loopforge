@@ -56,10 +56,10 @@ GOPROXY=https://goproxy.cn,direct NPM_REGISTRY=https://registry.npmmirror.com ./
    - **私有 GitLab / Gitea HTTP(S)**：支持企业内网域名及 IPv4 端口地址（如 `http://10.0.0.8:8929/group/repo.git`）；
    - **Git SSH**：支持标准 `git@host:group/repo.git` 及非标端口 `ssh://git@host:port/group/repo.git`；
    - **零 Git 压缩包直传**：直接上传 `.zip` / `.tar.gz` 源码包，系统自动解压持久化并构建 TMH 代码图谱。
-3. **接入执行算力（可选）**：
-   - 平台自带内置沙箱，也可在工作台聊天框直接发送 `/runner add` 生成一行命令，将本机、测试服务器或 **Windows WSL2** 接入为专属执行机（详见 [测试机与网关管控指南](./runners-and-gateways.md)）。
-4. **跑通首个端到端闭环**：
-   - 在 **知识库** 查看自动生成的业务域、流程链路与状态机图谱；
-   - 在 **工作台** 与 Main Bot 对话澄清需求并一键发起 SOP；
-   - 在 **代码审查** 查看 14K 分批全量 AI 审查结论；
+3. **接入三端执行算力（可选，支持 macOS / Linux / 原生 Windows）**：
+   - 平台自带内置沙箱，也可在「设置 → 执行机器」或工作台聊天框直接发送 `/runner add` 生成一行命令，将 **macOS、Linux（含 WSL2）或原生 Windows（PowerShell `.exe`，无需安装 WSL2）** 电脑接入为专属执行机（详见 [执行机与网关管控指南](./runners-and-gateways.md)）。
+4. **跑通首个端到端研发交付闭环**：
+   - 在 **知识库** 查看自动生成的业务域、流程链路与状态机图谱（Monorepo 或局部模块可直接点 **「📂 局部/子目录扫描」** 自由建库，无需强制整仓）；
+   - 在 **工作台** 用口语化许愿与 Main Bot 对话澄清需求、在交互卡片自定义参数并一键派发 SOP（或在项目群聊中 `@AI` 多人协作）；
+   - 在 **运行详情 / 代码审查** 查看 14K 分批全量 AI 审查结论，点击 **「🚀 一键创建 GitHub PR」** → **「✅ 一键合入 PR」**（或可选 **「🚀 合入并自动发版」** 自动打 Tag 发布 GitHub Release），系统自动同步更新知识库完成经验沉淀闭环；
    - 在 **自动化测试** 用自然语言生成并真机固化首条 0-Token 回归用例（详见 [AI 自动化测试与五步自愈指南](./autotest-self-healing.md)）。

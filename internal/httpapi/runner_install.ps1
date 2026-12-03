@@ -3,13 +3,38 @@
   [string]$Token = "",
   [string]$Name = "",
   [int]$Concurrency = 2,
-  [switch]$Service
+  [switch]$Service,
+  [switch]$Uninstall
 )
 
 $ErrorActionPreference = "Stop"
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
 try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13 } catch {
   try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch {}
+}
+try {
+  $sysProxy = [System.Net.WebRequest]::GetSystemWebProxy()
+  if ($sysProxy) {
+    $sysProxy.Credentials = [System.Net.CredentialCache]::DefaultNetworkCredentials
+    [System.Net.WebRequest]::DefaultWebProxy = $sysProxy
+  }
+} catch {}
+
+$baseDir = Join-Path $env:LOCALAPPDATA "Webuddy"
+$binDir = Join-Path $baseDir "bin"
+$logDir = Join-Path $baseDir "logs"
+$wsDir = Join-Path $baseDir "workspaces"
+
+if ($Uninstall) {
+  Write-Host "[Webuddy] 正在停止并卸载 Windows 原生执行机..." -ForegroundColor Yellow
+  Get-Process -Name "agentflow-runner" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+  try { Unregister-ScheduledTask -TaskName "WebuddyRunner" -Confirm:$false -ErrorAction SilentlyContinue } catch {}
+  Start-Sleep -Milliseconds 500
+  foreach ($f in @((Join-Path $binDir "agentflow-runner.exe"), (Join-Path $binDir "agentflow-gate-mcp.exe"), (Join-Path $baseDir "start-runner.ps1"))) {
+    if (Test-Path $f) { Remove-Item -Force -Path $f -ErrorAction SilentlyContinue }
+  }
+  Write-Host "[Webuddy] 已完成停止与卸载（工作区与日志保留在 $baseDir，如需彻底清除可手动删除该目录）。" -ForegroundColor Green
+  exit 0
 }
 
 function Quote-PsSingle {
@@ -37,10 +62,6 @@ $archRaw = ($env:PROCESSOR_ARCHITECTURE + "").ToLower()
 $arch = "amd64"
 if ($archRaw -match "arm64") { $arch = "arm64" }
 
-$baseDir = Join-Path $env:LOCALAPPDATA "Webuddy"
-$binDir = Join-Path $baseDir "bin"
-$logDir = Join-Path $baseDir "logs"
-$wsDir = Join-Path $baseDir "workspaces"
 New-Item -ItemType Directory -Force -Path $binDir, $logDir, $wsDir | Out-Null
 
 $runnerExe = Join-Path $binDir "agentflow-runner.exe"

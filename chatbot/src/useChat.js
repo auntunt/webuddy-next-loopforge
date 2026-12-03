@@ -388,6 +388,16 @@ export function useChat() {
       if (ev.origin !== window.location.origin) return;
       if (ev.data?.type === "webuddy-sse-event" && ev.data?.event?.type === "group_message") {
         void refreshSessions().catch(() => {});
+        const targetSid = ev.data?.event?.entityId || ev.data?.event?.id || "";
+        if (currentId.current && (!targetSid || targetSid === currentId.current) && !submittingRef.current) {
+          void api(sessionPath(currentId.current))
+            .then((fresh) => {
+              if (fresh?.id && fresh.id === currentId.current && !submittingRef.current) {
+                setSession(fresh);
+              }
+            })
+            .catch(() => {});
+        }
       }
     };
     if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVis);

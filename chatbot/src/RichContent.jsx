@@ -216,7 +216,21 @@ export function CodeBlock({ language, source }) {
     try {
       parsed = JSON.parse(source);
     } catch {
-      parsed = { title: "项目环境核验" };
+      return (
+        <div
+          style={{
+            margin: "10px 0",
+            padding: "12px 14px",
+            borderRadius: 12,
+            border: "1px dashed #cbd5e1",
+            background: "#f8fafc",
+            color: "#64748b",
+            fontSize: 12.5,
+          }}
+        >
+          ⏳ 正在组装交互卡片…
+        </div>
+      );
     }
     return (
       <Suspense fallback={null}>

@@ -26,6 +26,12 @@ func serveGateMCPBinary(c *gin.Context) {
 	if pattern := strings.TrimSpace(os.Getenv("AGENTFLOW_GATE_MCP_BINARY")); pattern != "" {
 		path := strings.ReplaceAll(strings.ReplaceAll(pattern, "{os}", targetOS), "{arch}", targetArch)
 		info, err := os.Stat(path)
+		if (err != nil || info.IsDir() || info.Size() == 0) && targetOS == "windows" && !strings.HasSuffix(strings.ToLower(path), ".exe") {
+			if exeInfo, exeErr := os.Stat(path + ".exe"); exeErr == nil && !exeInfo.IsDir() && exeInfo.Size() > 0 {
+				path = path + ".exe"
+				info, err = exeInfo, nil
+			}
+		}
 		if err != nil || info.IsDir() || info.Size() == 0 {
 			c.JSON(http.StatusNotFound, map[string]string{"error": fmt.Sprintf("gate MCP binary %s/%s is not deployed", targetOS, targetArch)})
 			return

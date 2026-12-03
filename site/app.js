@@ -36,14 +36,15 @@ cd webuddy-next-loopforge
   }
 }
 
-# 9 个正交工具（按 git remote 自动定位项目，按需即插即用）：
+# 14 个原子工具（按 git remote 自动定位项目，按需即插即用）：
+# 0. project_list / skill_list / skill_get / env_self_heal / issue_get
 # 1. context_save / context_get   跨 Agent 乐观锁共享需求与设计上下文
 # 2. kb_search / kb_impact / kb_chain  查 TMH 业务图谱、改前影响面与源码证据链
 # 3. review_run / review_get      preflight 预审或 commit 正式审查（含多轮差量）
 # 4. verify_run / verify_get      触发 0-Token 真机回归并查询带截图的实证结果`,
-    runner: `# 在工作台聊天框直接发送（0 Token 毫秒级管控测试机）：
+    runner: `# 在工作台聊天框直接发送（0 Token 毫秒级管控三端执行机）：
 /runner                                   # 查看在线测试机与 CLI 认证状态
-/runner add                               # 生成接入新机器（Linux/macOS/WSL2）单行命令
+/runner add                               # 同时生成 macOS/Linux 与 Windows PowerShell 一键接入命令
 /runner sync all                          # 一键下发网关配置并隔离冲突 auth.json
 /runner config WSL2 codex model=gpt-6-sol # 远程切换默认模型
 /runner config WSL2 codex mode=official   # 零耦合一键切回官方 OAuth 登录
@@ -137,10 +138,10 @@ cd webuddy-next-loopforge
     {
       id: 'runners',
       title: '3. 测试机与网关零耦合管控',
-      keywords: 'runner 测试机 wsl2 网关 官方登录 oauth codex claude ota /runner',
+      keywords: 'runner 测试机 执行机 windows powershell wsl2 网关 官方登录 oauth codex claude ota /runner',
       html: `
-        <h1>测试机（Runner）接入与网关 / 官方登录零耦合管控指南</h1>
-        <blockquote>灵感源自 Eta“聊天即管控、零 Token 瞬时执行”，无需频繁 SSH 登机器改配置。</blockquote>
+        <h1>执行机（Runner）三端接入与网关 / 官方登录零耦合管控指南</h1>
+        <blockquote>灵感源自 Eta“聊天即管控、零 Token 瞬时执行”，无需频繁 SSH 登机器改配置；同时支持 macOS、Linux 与 Windows 原生 PowerShell（无需 WSL2）。</blockquote>
         <h2>官方 OAuth 登录与自定义网关零耦合</h2>
         <table>
           <thead><tr><th>工作模式</th><th>适用场景</th><th>生效方式</th></tr></thead>
@@ -151,7 +152,7 @@ cd webuddy-next-loopforge
         </table>
         <h2>/runner 零 Token 指令速查</h2>
         <pre><code>/runner                                   # 查看所有测试机在线状态与认证方式
-/runner add                               # 生成 10 分钟有效的单行接入命令
+/runner add                               # 同时生成 macOS/Linux 与 Windows PowerShell 接入命令
 /runner use WSL2                          # 切换默认执行机器（传 cloud 切回云端）
 /runner sync all                          # 一键下发主控网关配置到所有在线测试机
 /runner config WSL2 codex model=gpt-6-sol # 远程修改默认模型

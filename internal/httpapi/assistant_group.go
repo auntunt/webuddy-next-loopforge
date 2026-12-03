@@ -5,12 +5,15 @@ import (
 	"encoding/hex"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"agentflow/internal/domain"
 
 	"github.com/gin-gonic/gin"
 )
+
+var assistantGroupNoteMu sync.Mutex
 
 func newShareToken() string {
 	var buf [16]byte
@@ -130,11 +133,6 @@ func (h *assistantHandlers) postGroupNote(c *gin.Context) {
 		c.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
 		return
 	}
-	item, loadErr := loadAssistantConversation(h.repo, ownerID, id)
-	if loadErr != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "对话不存在"})
-		return
-	}
 	var body struct {
 		Content string `json:"content"`
 	}
@@ -144,6 +142,13 @@ func (h *assistantHandlers) postGroupNote(c *gin.Context) {
 	text := strings.TrimSpace(body.Content)
 	if text == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "请输入讨论内容"})
+		return
+	}
+	assistantGroupNoteMu.Lock()
+	item, loadErr := loadAssistantConversation(h.repo, ownerID, id)
+	if loadErr != nil {
+		assistantGroupNoteMu.Unlock()
+		c.JSON(http.StatusNotFound, gin.H{"error": "对话不存在"})
 		return
 	}
 	now := time.Now().UTC()
@@ -160,7 +165,9 @@ func (h *assistantHandlers) postGroupNote(c *gin.Context) {
 		item.Title = truncateRunes(text, 28)
 	}
 	item.UpdatedAt = now
-	if err := saveAssistantConversation(h.repo, ownerID, item); err != nil {
+	saveErr := saveAssistantConversation(h.repo, ownerID, item)
+	assistantGroupNoteMu.Unlock()
+	if saveErr != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "发送讨论消息失败"})
 		return
 	}

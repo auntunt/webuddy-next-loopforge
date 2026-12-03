@@ -105,7 +105,7 @@ http_headers = { "x-actor" = "team" }
 	}
 
 	addReply := chatSlash("/runner add")
-	if !strings.Contains(addReply.Message, "/runners/install.sh") || !strings.Contains(addReply.Message, "bind-") {
+	if !strings.Contains(addReply.Message, "/runners/install.sh") || !strings.Contains(addReply.Message, "/runners/install.ps1") || !strings.Contains(addReply.Message, "bind-") {
 		t.Fatalf("unexpected /runner add output: %s", addReply.Message)
 	}
 

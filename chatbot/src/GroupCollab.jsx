@@ -2,25 +2,23 @@ import React, { useEffect, useState } from "react";
 import { api, sessionPath, visibleText, write } from "./api";
 import { authorFor } from "./Participants";
 
-export function hasAIMention(text, users = [], references = []) {
-  if (Array.isArray(references) && references.length > 0) return true;
+export function hasAIMention(text, users = [], _references = []) {
   const raw = String(text || "");
-  if (/(?:^|\s)@(?:webuddy|ai|助手|bot)(?=$|\s|[，。！？,.:;])/i.test(raw)) {
+  if (/(?:^|\s)@(?:webuddy|ai|助手|bot|codex|claude|gemini|cursor|antigravity)(?=$|\s|[，。！？,.:;])/i.test(raw)) {
     return true;
   }
-  const humanNames = new Set();
+  const humanNames = new Set(["all", "所有人", "全体成员", "here"]);
   for (const u of users || []) {
     if (u?.loginName) humanNames.add(String(u.loginName).trim().toLowerCase());
     if (u?.name) humanNames.add(String(u.name).trim().toLowerCase());
   }
+  const aiRoleHint = /(?:需求|方案|设计|评审|审查|测试|实现|重构|架构|交付|sop|agent)/i;
   const re = /(?:^|\s)@([^\s@，。！？,.:;]+)/g;
   let match;
   while ((match = re.exec(raw)) !== null) {
     const token = String(match[1] || "").trim().toLowerCase();
-    if (!token) continue;
-    // Any @mention that is not a human teammate (e.g. @需求定型, @独立评审, @Codex)
-    // is an AI role/skill invocation and should trigger the AI immediately.
-    if (!humanNames.has(token)) return true;
+    if (!token || humanNames.has(token)) continue;
+    if (aiRoleHint.test(token)) return true;
   }
   return false;
 }

@@ -1,10 +1,10 @@
-# 测试机（Runner）接入与网关 / 官方登录零耦合管控指南
+# 执行机（Runner）三端原生接入与网关 / 官方登录零耦合管控指南
 
-> 灵感源自 Eta 的“聊天即管控、零 Token 瞬时执行”体验：无需频繁 SSH 登录多台 Linux / macOS / Windows WSL2 测试机改配置文件，直接在 Webuddy 工作台或聊天框完成测试机接入、网关下发、官方登录切换与远程 OTA 升级。
+> 灵感源自 Eta 的“聊天即管控、零 Token 瞬时执行”体验：无需频繁 SSH 登录多台 **macOS / Linux / Windows 原生机器**改配置文件，直接在 Webuddy 工作台或聊天框完成三端执行机接入、网关下发、官方登录切换与远程 OTA 升级。
 
 ---
 
-## 1. 一行命令接入新测试机（Linux / macOS / WSL2）
+## 1. 一行命令接入三端执行机（macOS / Linux / Windows 原生 PowerShell）
 
 在工作台聊天框直接发送（**0 Token 消耗**）：
 
@@ -12,7 +12,22 @@
 /runner add
 ```
 
-系统会签发一个 10 分钟有效的一次性安全绑定码并生成单行安装命令。在目标机器终端粘贴执行，即可自动下载 `agentflow-runner` 并注册为后台守护服务。
+或进入 **「设置 → 执行机器」**（界面会根据浏览器自动切换 `macOS / Linux / WSL2` 与 `Windows (PowerShell)` 标签）。系统会签发一个 10 分钟有效的一次性安全绑定码并生成双端一键命令：
+
+- **macOS (`arm64` / `amd64`) & Linux / WSL2 (`amd64` / `arm64`)**：
+  ```bash
+  (curl -fsSL --connect-timeout 5 https://<平台域名>/runners/install.sh || curl -fsSL http://<平台域名>/runners/install.sh) | bash -s -- --server <平台域名> --token <绑定码> --service
+  ```
+- **Windows 原生 `.exe`（无需安装 WSL2，自动继承系统代理并自适应 HTTP/HTTPS）**：
+  ```powershell
+  powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; & ([scriptblock]::Create((irm 'https://<平台域名>/runners/install.ps1'))) -Server 'https://<平台域名>' -Token '<绑定码>' -Service"
+  ```
+  - 自动下载 `agentflow-runner.exe` 与 `agentflow-gate-mcp.exe` 至 `%LOCALAPPDATA%\Webuddy\bin` 并加入用户 `PATH`；
+  - 自动执行 `Unblock-File` 解除 SmartScreen 拦截，注册 Windows 登录自启计划任务 `WebuddyRunner`（一次性引导令牌仅通过首次环境变量传递，绝不写入 `start-runner.ps1` 明文）；
+  - **Windows 一键卸载**：
+    ```powershell
+    powershell -NoProfile -ExecutionPolicy Bypass -Command "& ([scriptblock]::Create((irm 'https://<平台域名>/runners/install.ps1'))) -Uninstall"
+    ```
 
 ---
 

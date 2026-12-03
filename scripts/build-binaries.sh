@@ -44,12 +44,13 @@ flags=(-p="$jobs" -trimpath -ldflags=-s\ -w)
 # shared dependencies compile and the links run in parallel.
 build() {
   local suffix="$1"; shift
-  local staging
+  local staging ext=""
+  [[ "${GOOS:-}" == "windows" ]] && ext=".exe"
   staging="$(mktemp -d "$output/.build.XXXXXX")"
   go build "${flags[@]}" -o "$staging/" "$@" || { rm -rf "$staging"; return 1; }
   local package
   for package in "$@"; do
-    mv "$staging/${package##*/}" "$output/${package##*/}$suffix"
+    mv "$staging/${package##*/}$ext" "$output/${package##*/}$suffix"
   done
   rmdir "$staging"
 }
@@ -58,7 +59,7 @@ printf 'Building with %s parallel jobs\n' "$jobs"
 if [[ $mode != platform ]]; then
   printf '\nBuilding agentflow-mcp and loopforge-account for the platform…\n'
   build '' ./cmd/agentflow-mcp ./cmd/loopforge-account
-  for target_os in linux darwin; do
+  for target_os in linux darwin windows; do
     for target_arch in amd64 arm64; do
       printf '\nBuilding agentflow-runner and agentflow-gate-mcp (%s/%s)…\n' "$target_os" "$target_arch"
       GOOS="$target_os" GOARCH="$target_arch" build "-$target_os-$target_arch" ./cmd/agentflow-runner ./cmd/agentflow-gate-mcp

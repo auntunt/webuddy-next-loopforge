@@ -157,7 +157,7 @@ function projectAdminHash(id,tab){return id?`#/projects/${encodeURIComponent(id)
 function projectPeopleIds(p){return [...new Set([p?.ownerId,...(p?.members||[]).map(m=>m.userId)].map(Number).filter(Boolean))]}
 function defaultNewProjectWorkflowId(){
   const choices=(state.data?.workflows||[]).filter(w=>w.generic||!w.projectId||w.shared);
-  return choices.find(w=>w.id==='generic-backend-delivery')?.id||choices[0]?.id||'';
+  return choices.find(w=>w.id==='pstack-verifiable-delivery')?.id||choices.find(w=>w.id==='generic-backend-delivery')?.id||choices[0]?.id||'';
 }
 function blankProjectDraft(){return {id:'',key:'',name:'',description:'',color:PROJECT_SWATCHES[0],ownerId:Number(state.currentUser?.id)||'',workflowId:defaultNewProjectWorkflowId(),defaultRepositoryId:'',businessDomainId:'',members:[],runEval:defaultRunEval(),tapdWorkspaceId:'',tapdIterationId:'',tapdClear:false}}
 function projectDraftFrom(project){const d=clone(project)||{};d.members=(d.members||[]).filter(m=>Number(m.userId)!==Number(d.ownerId)).map(m=>({userId:Number(m.userId)||0,role:'member'}));d.tapdClear=false;return d}
@@ -545,7 +545,7 @@ function projectDefaultSOPField(project){
   const choices=(state.data.workflows||[]).filter(w=>w.generic||!w.projectId||w.projectId===project.id||w.shared);
   let current=String(project.workflowId||'').trim();
   if(!project.id&&(!current||!choices.some(w=>w.id===current))){
-    current=choices.find(w=>w.id==='generic-backend-delivery')?.id||choices[0]?.id||'';
+    current=choices.find(w=>w.id==='pstack-verifiable-delivery')?.id||choices.find(w=>w.id==='generic-backend-delivery')?.id||choices[0]?.id||'';
     if(current&&project)project.workflowId=current;
   }
   const missing=current&&!choices.some(w=>w.id===current);

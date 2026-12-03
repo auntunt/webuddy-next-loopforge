@@ -9,7 +9,7 @@
 | 指令 | 说明 |
 | :--- | :--- |
 | `/runner` | 查看所有测试机在线状态、默认执行机与 CLI 认证方式 |
-| `/runner add` | 生成 10 分钟有效的测试机单行安装与绑定命令 |
+| `/runner add` | 生成 10 分钟有效的双端一键接入命令（同时输出 `macOS / Linux / WSL2` Bash 命令与 `Windows 原生 PowerShell` 命令） |
 | `/runner use <名称\|cloud>` | 切换默认执行机或切回平台云端执行池 |
 | `/runner sync [名称\|all] [codex\|claude]` | 同步主控网关配置并隔离冲突 OAuth 文件 |
 | `/runner config <名称> [codex\|claude] [model=...] [mode=official]` | 远程查询或修改测试机 CLI 配置 / 切回官方登录 |
@@ -19,9 +19,9 @@
 
 ---
 
-## 2. 松耦合多 Agent `/mcp/v2` 端点（9 个正交工具）
+## 2. 松耦合多 Agent `/mcp/v2` 端点（14 个原子工具）
 
-为支持研发团队在不改变原有工具习惯的前提下，将 Webuddy 的**业务图谱、上下文记忆、深度可信 Review 与真机回归能力**挂载进 **Cursor、WorkBuddy、Claude Code、Codex** 等任意支持 MCP 的外部 Agent，平台提供统一的 `POST /mcp/v2`（JSON-RPC 2.0）端点：
+为支持研发团队在不改变原有工具习惯的前提下，将 Webuddy 的**项目导航、技能资产、环境自愈、业务图谱、上下文记忆、深度可信 Review 与真机回归能力**挂载进 **Cursor、WorkBuddy、Claude Code、Codex** 等任意支持 MCP 的外部 Agent，平台提供统一的 `POST /mcp/v2`（JSON-RPC 2.0）端点：
 
 ```json
 {
@@ -36,10 +36,15 @@
 }
 ```
 
-### 9 个正交工具清单（支持按 `repoRemote` 自动定位项目，无需强制先建工单）
+### 14 个原子工具清单（支持按 `repoRemote` 自动定位项目，无需强制先建工单）
 
 | 能力域 | 工具名 | 说明 |
 | :--- | :--- | :--- |
+| **项目与技能发现** | `project_list` | 列出当前凭据可见的项目、仓库远端地址与默认分支 |
+| **项目与技能发现** | `skill_list` | 列出平台内置与团队共享的工程技能（Skills）目录 |
+| **项目与技能发现** | `skill_get` | 按 ID 拉取指定工程技能的完整规则与执行模板 |
+| **环境与需求协同** | `env_self_heal` | 自动探测并静默修复项目默认 SOP 绑定、远端默认分支漂移与知识库就绪状态 |
+| **环境与需求协同** | `issue_get` | 按需求单号（如 `WEEARN-12`）或 ID 读取需求详情、关联 PR 与交付状态 |
 | **跨 Agent 上下文** | `context_save` | 保存版本化需求/设计上下文，支持 `expected_revision` 乐观锁防并发覆盖 |
 | **跨 Agent 上下文** | `context_get` | 拉取最新或指定版本的上下文摘要与来源（例如从 WorkBuddy 无缝带入 Cursor） |
 | **TMH 业务图谱** | `kb_search` | 检索业务域、流程、数据表、接口与知识页 |
@@ -83,10 +88,15 @@
 - `POST /api/webuddy/autotest/runs/:id/create-issue` — 将异常待裁定运行记录一键升级为项目缺陷单
 - `GET  /api/webuddy/autotest/precedents` — 查询项目上下文判例库
 
-### 测试机与 CLI 配置（Runner Workbench）
+### 测试机、脚本分发与 PR 交付闭环（Runner & PR Delivery）
+- `GET  /runners/install.sh` / `GET /runners/install.ps1` — 分发 macOS/Linux Bash 安装脚本与 Windows 原生 PowerShell 安装/卸载脚本
+- `GET  /runners/agentflow-runner?os=<darwin|linux|windows>&arch=<amd64|arm64>` — 分发三端原生 Runner 二进制（含 Windows `.exe`）
 - `GET  /api/runners/:id/cli-config?provider=codex` — 远程读取测试机 CLI 配置与可用模型列表
 - `PUT  /api/runners/:id/cli-config` — 远程更新网关、默认模型、同步主控或切回官方 OAuth 登录
 - `POST /api/runners/bind-codes` — 签发一次性测试机安全绑定码
+- `POST /api/runs/:id/create-pr` — 控制面基于运行补丁安全推送分支并创建 GitHub PR
+- `POST /api/runs/:id/merge-pr` — 站内一键合入 GitHub PR（支持可选 `{"autoRelease":true,"releaseTag":"v1.0.0"}` 自动创建 GitHub Release 并同步刷新知识库）
+- `POST /api/runs/:id/mark-delivered` — 非 GitHub / 内网补丁确认线下合入后一键完成需求交付闭环并同步知识库
 
 ### 代码图谱与实时预览（KB & Preview）
 - `GET  /api/webuddy/kb/overview` / `POST /api/webuddy/kb/scan` / `POST /api/webuddy/kb/chain`

@@ -637,8 +637,13 @@ func (h *agentToolGateway) callWebuddyAssistantTool(ctx context.Context, session
 				if !defaultTenantStore.presetSOPEnabledInTenant(activeTID, wf.ID) {
 					continue
 				}
-			} else if defaultTenantStore.workflowTenant(wf) != activeTID {
-				continue
+			} else {
+				if defaultTenantStore.workflowTenant(wf) != activeTID {
+					continue
+				}
+				if pid != "" && wf.ProjectID != "" && wf.ProjectID != pid && !wf.Shared {
+					continue
+				}
 			}
 			list = append(list, sopBrief{
 				ID:          wf.ID,
@@ -678,34 +683,64 @@ func (h *agentToolGateway) callWebuddyAssistantTool(ctx context.Context, session
 		return mcpToolTextResult(string(out), false), nil
 	}
 
-	// Resolve repoPath strictly for the authorized session project
+	// Resolve repoPaths strictly for the authorized session project (supports multi-repo projects)
 	if msg, ok := checkProjectPerm(pid, false); !ok {
 		return mcpToolTextResult(msg, true), nil
 	}
-	repoPath := ""
-	for _, r := range h.repo.Repositories() {
-		if r.ProjectID == pid && strings.TrimSpace(r.LocalPath) != "" {
-			repoPath = strings.TrimSpace(r.LocalPath)
-			break
-		}
+	targetRepoID := strArg("repositoryId")
+	type mountedRepo struct {
+		ID   string `json:"repositoryId"`
+		Name string `json:"repositoryName"`
+		Path string `json:"-"`
 	}
-	if repoPath == "" {
+	var mounted []mountedRepo
+	for _, r := range h.repo.Repositories() {
+		if r.ProjectID != pid || strings.TrimSpace(r.LocalPath) == "" {
+			continue
+		}
+		if targetRepoID != "" && r.ID != targetRepoID && !strings.EqualFold(r.Name, targetRepoID) {
+			continue
+		}
+		mounted = append(mounted, mountedRepo{ID: r.ID, Name: r.Name, Path: strings.TrimSpace(r.LocalPath)})
+	}
+	if len(mounted) == 0 {
 		return mcpToolTextResult("当前项目未挂载本地知识库目录，可先在环境接入页一键挂载。", true), nil
 	}
 
 	svc := webuddykb.NewService()
-	var raw json.RawMessage
-	var err error
-	switch name {
-	case "webuddy_kb_overview":
-		raw, err = svc.Overview(ctx, repoPath)
-	case "webuddy_kb_search":
-		raw, err = svc.Search(ctx, repoPath, strArg("query"), intArg("limit", 20))
-	case "webuddy_kb_chain":
-		raw, err = svc.Chain(ctx, repoPath, strArg("query"), intArg("flows", 6))
+	runKB := func(repoPath string) (json.RawMessage, error) {
+		switch name {
+		case "webuddy_kb_overview":
+			return svc.Overview(ctx, repoPath)
+		case "webuddy_kb_search":
+			return svc.Search(ctx, repoPath, strArg("query"), intArg("limit", 20))
+		case "webuddy_kb_chain":
+			return svc.Chain(ctx, repoPath, strArg("query"), intArg("flows", 6))
+		}
+		return nil, fmt.Errorf("unsupported kb tool %s", name)
 	}
-	if err != nil {
-		return mcpToolTextResult(err.Error(), true), nil
+	if len(mounted) == 1 {
+		raw, err := runKB(mounted[0].Path)
+		if err != nil {
+			return mcpToolTextResult(err.Error(), true), nil
+		}
+		return mcpToolTextResult(string(raw), false), nil
 	}
-	return mcpToolTextResult(string(raw), false), nil
+	type multiRepoKBItem struct {
+		RepositoryID   string          `json:"repositoryId"`
+		RepositoryName string          `json:"repositoryName"`
+		Data           json.RawMessage `json:"data,omitempty"`
+		Error          string          `json:"error,omitempty"`
+	}
+	var items []multiRepoKBItem
+	for _, mr := range mounted {
+		raw, err := runKB(mr.Path)
+		if err != nil {
+			items = append(items, multiRepoKBItem{RepositoryID: mr.ID, RepositoryName: mr.Name, Error: err.Error()})
+			continue
+		}
+		items = append(items, multiRepoKBItem{RepositoryID: mr.ID, RepositoryName: mr.Name, Data: raw})
+	}
+	agg, _ := json.Marshal(map[string]any{"ok": true, "multiRepository": true, "repositories": items})
+	return mcpToolTextResult(string(agg), false), nil
 }

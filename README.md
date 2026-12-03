@@ -38,12 +38,12 @@
 
 | 核心模块 | 解决什么痛点 | Webuddy 2.0 工程实现 |
 | :--- | :--- | :--- |
-| **📊 TMH 多语言代码图谱 (`webuddy_core`)** | Agent 不懂存量业务边界、幻觉改坏状态流转 | 零外部第三方依赖内置引擎；覆盖 Go / Python / TS / JS / Node HTTP / NestJS / Next.js / Rust / Java / C# / PHP / SQL；自动抽取**业务域 · 核心流程 · 数据表 · 确定性业务状态机 (Statecharts)**，自动生成术语表、架构决策、踩坑指南与待决问题，支持 `file:line` 源码行级溯源核验；远端 GitHub/GitLab 仓库自动浅克隆镜像并实时扫描。 |
+| **📊 TMH 多语言代码图谱 (`webuddy_core`)** | Agent 不懂存量业务边界、幻觉改坏状态流转、必须整仓才能建库太死板 | 零外部第三方依赖内置引擎；覆盖 Go / Python / TS / JS / Node HTTP / NestJS / Next.js / Rust / Java / C# / PHP / SQL；自动抽取**业务域 · 核心流程 · 数据表 · 确定性业务状态机 (Statecharts)**；支持**整仓镜像、多仓聚合检索及 `📂 局部/子目录扫描`**（Monorepo 子包或局部目录无需强绑完整项目即可独立建库），支持 `file:line` 源码行级溯源核验。 |
 | **🔍 Review 2.0 深度可信审查与人工减负导读** | 大改动 Diff 漏审、人工复审找文件与行号心智负担重 | 14K 智能分批 + Hunk `[L行号]` 精准标注 + 过滤推断边的 TMH 业务上下文注入 + 多轮复审差量清单；前端内置**「人工审查减负导读」**（`🔴 必看 / 🟡 业务 / 折叠非核心`），支持**站内高亮展开源码、`Cursor / VS Code` 精确行号深链**与一键跳 TMH 图谱/真机回归/实时预览；严格交付门禁拦截未签收或覆盖不全的审查。 |
 | **🔌 松耦合多 Agent `/mcp/v2`（14 个原子工具）** | 研发习惯留在 Cursor / WorkBuddy / Codex，不愿被绑定到新工作流 | 提供 `POST /mcp/v2` 标准 JSON-RPC 端点，暴露 `project_list`、`skill_list/get`、`env_self_heal`、`issue_get`、`context_save/get`、`kb_search/impact/chain`、`review_run/get`、`verify_run/get` 共 **14 个原子工具**；支持本地 IDE 毫秒级预检（`mode=preflight`）、按 `repoRemote` 自动定位项目、乐观锁协作、租户隔离、敏感文件拦截与调用审计，且绝不向外部 Agent 暴露 `approve/gate.pass` 放行权。 |
 | **🧭 可视化 SOP 流水线 & `pstack` 纪律** | 纯对话交付不可复现、多人团队缺乏统一工程标准 | 可视化画布编排 **Agent · 脚本 · 人工关口 · 子 SOP · 预览构建** 节点；内置 4 条通用交付 SOP 与 4 条 `pstack` 工程纪律 SOP（现状核对、小步迭代、实证审查、减法重构），支持一键克隆定制为租户共享模板。 |
 | **🏅 6 维 Trace 智能评测 & 经验自动沉淀** | 跑完不知道 SOP 哪里低效、踩坑经验随运行流失 | 完结运行支持一键触发大模型全链路 Trace 评测（控制流健康、耗时、工具效率、Token、错误恢复、交付完整 6 维打分），生成**一键可回写 SOP 治理补丁**；产出 `knowledge.md` / `lessons-encoded.md` 自动去重入库至**租户共享知识中心**。 |
-| **🚀 全场景代码接入 & 控制面 PR 交付** | 内网私有 GitLab / Gitee 难接入、隔离沙箱无外网无法提 PR | 原生支持 **GitHub、Gitee、自建私有 GitLab/Gitea HTTP(S)（含局域网 IPv4 端口，严格拦截回环/云元数据 SSRF）、Git SSH、本地目录及 `.zip/.tar.gz` 压缩包上传**（含并发锁、Zip-Slip 整包拒收与炸弹防护）；自动纠偏 GitHub/Gitee 浏览器子路径链接；控制面支持基于 `repository-patch` 推送分支并创建真实 PR（凭据全程内存作用域头，零落盘泄露）。 |
+| **🚀 全场景代码接入 & PR 合并/可选自动发版闭环** | 内网私有 GitLab / Gitee 难接入、沙箱无外网无法提 PR、合入与发版来回切页面 | 原生支持 **GitHub、Gitee、自建私有 GitLab/Gitea HTTP(S)（含局域网 IPv4 端口，严格拦截回环/云元数据 SSRF）、Git SSH、本地目录及 `.zip/.tar.gz` 压缩包上传**；控制面支持基于 `repository-patch` **一键推送创建 PR、`✅ 一键合入 PR` 及可选 `🚀 合入并自动发版`（自动创建 GitHub Release 与版本说明）**，非 GitHub 补丁亦支持一键确认线下合入闭环并自动沉淀知识库。 |
 | **🏢 企业多租户隔离 & 细粒度 RBAC** | 多团队共用一套平台导致项目、知识库与指标串租 | 独立团队空间无刷秒切、邀请码准入、成员角色权限管控；项目、代码知识库、共享知识中心、会话记录、SOP 指标与环境概览均严格按租户隔离，非管理员自动脱敏并收敛特权入口。 |
 | **🖥️ 实时应用预览 & 内置 Web IDE** | 后端/前端改动无法在浏览器当场验收 | 支持一键拉起项目服务并通过 `/app-preview/<projectId>/` HTTPS 安全代理内嵌交互预览；运行详情内置 **VS Code Web 工作区**，随时检视与接管沙箱文件。 |
 | **🧪 AI 自动化测试与五步自愈工作台** | 自动化脚本写得慢、UI 微调易碎、纯 AI 每次现跑贵且慢 | 内置 Headless Chrome CDP 真机引擎，支持**前置登录态直接注入 + 自然语言真机固化（日常 0-Token 秒级回归 + 全步骤截图）**；定位失败自动触发**五步诊断（服务探活 → 驱动存活 → 弹窗消解 → 跨页语义防火墙 → 三维控件身份证 ≥ 0.80 门禁）**、快照一键回滚、上下文判例库沉淀及异常一键转缺陷单。 |
@@ -55,11 +55,11 @@
 
 ```mermaid
 flowchart LR
-    A["需求录入 / 对话澄清"] --> B["TMH 代码图谱定位<br/>(业务域 · 状态机 · 影响面)"]
-    B --> C["SOP 沙箱流水线执行<br/>(22 种 Agent CLI + 确定性脚本)"]
-    C --> D["14K 分批 AI 代码审查<br/>+ 人工验收关口"]
-    D --> E["控制面一键/自动创建 PR<br/>+ 实时应用预览"]
-    E --> F["6 维 Trace 智能评测<br/>+ 共享知识中心自动沉淀"]
+    A["口语许愿 / 团队群聊 @AI"] --> B["需求自定义卡片<br/>+ TMH 业务图谱定位"]
+    B --> C["SOP 沙箱构建与测试<br/>(22 种 Agent CLI + 脚本门禁)"]
+    C --> D["14K 分批 AI 代码审查<br/>+ 实时应用预览"]
+    D --> E["控制面一键创建 PR<br/>+ 一键合入 / 可选自动发版"]
+    E --> F["6 维 Trace 智能评测<br/>+ 知识库增量同步沉淀"]
     F -. "反哺下一轮需求" .-> B
 ```
 
@@ -135,7 +135,7 @@ GOPROXY=https://goproxy.cn,direct NPM_REGISTRY=https://registry.npmmirror.com ./
 | :--- | :--- | :--- | :--- |
 | **macOS** | Apple Silicon (`arm64`) / Intel (`amd64`) | `curl -fsSL https://<平台域名>/runners/install.sh \| bash -s -- --server https://<平台域名> --token <绑定码> --service` | 自动注册 `launchd` 后台常驻；页面提供一键卸载命令 |
 | **Linux / WSL2** | `amd64` / `arm64` | `curl -fsSL https://<平台域名>/runners/install.sh \| bash -s -- --server https://<平台域名> --token <绑定码> --service` | 自动注册 `systemd` 用户服务（无 systemd 时后台守护）；自动复用本机已登录 CLI |
-| **Windows 原生（无需 WSL2）** | `amd64` / `arm64`（原生 `.exe`） | `powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; & ([scriptblock]::Create((irm 'https://<平台域名>/runners/install.ps1'))) -Server 'https://<平台域名>' -Token '<绑定码>' -Service"` | 安装至 `%LOCALAPPDATA%\Webuddy\bin` 并加入 `PATH`、解除 SmartScreen 限制、注册开机计划任务 `WebuddyRunner`（引导令牌不落盘至启动脚本）；日志位于 `%LOCALAPPDATA%\Webuddy\logs\`；停止卸载：`Stop-Process -Name agentflow-runner -Force; Unregister-ScheduledTask -TaskName WebuddyRunner -Confirm:$false` |
+| **Windows 原生（无需 WSL2）** | `amd64` / `arm64`（原生 `.exe`） | `powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; & ([scriptblock]::Create((irm 'https://<平台域名>/runners/install.ps1'))) -Server 'https://<平台域名>' -Token '<绑定码>' -Service"` | 安装至 `%LOCALAPPDATA%\Webuddy\bin` 并加入 `PATH`、自动继承系统代理并解除 SmartScreen 限制、注册开机计划任务 `WebuddyRunner`（引导令牌不落盘至启动脚本，且自适应内网 `http://` 与公网 `https://`）；一键卸载：`powershell -NoProfile -ExecutionPolicy Bypass -Command "& ([scriptblock]::Create((irm 'https://<平台域名>/runners/install.ps1'))) -Uninstall"` |
 
 > **三端纯本地 IDE + `/mcp/v2` 免装执行机模式**：macOS / Linux / Windows 上使用 Cursor、Claude Code、Codex、WorkBuddy、Windsurf 的开发者，也可不装执行机——直接在 IDE 中配置 MCP 端点 `https://<平台域名>/mcp/v2`（携带个人 API Token），即可在本地写代码、本地启动调试、本地 `review_run(mode=preflight)` 毫秒级自检并直接提交 PR。
 

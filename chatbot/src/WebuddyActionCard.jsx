@@ -223,7 +223,7 @@ function IssueConfirmCard({ spec = null, projectId = "" }) {
     if (repos.length > 0 && !repos.some((r) => r.id === repositoryId)) {
       setRepositoryId(repos[0].id);
     }
-    if (!workflowId && sops.length > 0) {
+    if (sops.length > 0 && (!workflowId || !sops.some((w) => w.id === workflowId))) {
       if (spec?.suggestedSopId) {
         const matched = sops.find((w) => w.id === spec.suggestedSopId);
         if (matched) {
@@ -232,7 +232,7 @@ function IssueConfirmCard({ spec = null, projectId = "" }) {
         }
       }
       const pstackDef = sops.find((w) => w.id === "pstack-verifiable-delivery");
-      if (pstackDef) setWorkflowId(pstackDef.id);
+      setWorkflowId(pstackDef ? pstackDef.id : sops[0].id);
     }
   }, [repos, repositoryId, sops, workflowId, spec?.suggestedSopId]);
 
@@ -570,6 +570,29 @@ function IssueConfirmCard({ spec = null, projectId = "" }) {
               <code style={{ fontSize: 11, background: "rgba(15,23,42,0.06)", padding: "1px 6px", borderRadius: 5, color: "#334155" }}>
                 {startedRun.id}
               </code>
+            </div>
+          ) : sops.length > 0 ? (
+            <div style={{ marginTop: 7, display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+              <span style={{ fontSize: 11.5, color: "#64748b" }}>选择执行 SOP：</span>
+              <select
+                value={workflowId}
+                onChange={(e) => setWorkflowId(e.target.value)}
+                disabled={submitting}
+                style={{
+                  padding: "4px 8px",
+                  borderRadius: 7,
+                  border: "1px solid #cbd5e1",
+                  fontSize: 12,
+                  background: "#ffffff",
+                  color: "#0f172a",
+                }}
+              >
+                {sops.map((w) => (
+                  <option key={w.id} value={w.id}>
+                    {w.name}
+                  </option>
+                ))}
+              </select>
             </div>
           ) : null}
         </div>
