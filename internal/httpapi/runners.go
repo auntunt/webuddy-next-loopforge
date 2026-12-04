@@ -260,6 +260,21 @@ func (h *runnersHandlers) runnerDefault(c *gin.Context) {
 	}
 	runnerID := h.repo.DefaultRunner(user.ID)
 	runner, found := h.repo.Runner(runnerID)
+	if !found || runnerID == "" || runner.Status != domain.RunnerStatusOnline {
+		// Auto-select the user's own online personal runner when no online default
+		// is configured (especially when the server container has no local CLI/keys).
+		for _, candidate := range h.repo.Runners() {
+			if candidate.OwnerUserID == user.ID && candidate.Status == domain.RunnerStatusOnline && candidate.DefaultSelectionBlocker() == "" {
+				if runnerID == "" {
+					_ = h.repo.SetDefaultRunner(user.ID, candidate.ID, time.Now().UTC())
+				}
+				runnerID = candidate.ID
+				runner = domain.PublicRunner(candidate)
+				found = true
+				break
+			}
+		}
+	}
 	if (!found || runnerID == "") && domain.SharedHostRunnerID() != "" {
 		if shared, ok := h.repo.Runner(domain.SharedHostRunnerID()); ok && shared.Status == domain.RunnerStatusOnline && shared.DefaultSelectionBlocker() == "" {
 			if shared.OwnerUserID != user.ID {
@@ -268,6 +283,11 @@ func (h *runnersHandlers) runnerDefault(c *gin.Context) {
 			runnerID = shared.ID
 			runner = domain.PublicRunner(shared)
 			found = true
+		}
+	}
+	if found && h.runnerProfiles != nil {
+		if prof, ok := h.runnerProfiles.Load(runner.ID); ok {
+			runner.HostProfile = prof
 		}
 	}
 	var poolConfigured bool
@@ -678,6 +698,10 @@ func (h *runnersHandlers) runnerRegister(c *gin.Context) {
 	if err := h.repo.PutRunner(runner); err != nil {
 		c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
+	}
+	// Automatically set a user's first eligible personal runner as their default.
+	if runner.OwnerUserID > 0 && runner.Status == domain.RunnerStatusOnline && runner.DefaultSelectionBlocker() == "" && h.repo.DefaultRunner(runner.OwnerUserID) == "" {
+		_ = h.repo.SetDefaultRunner(runner.OwnerUserID, runner.ID, now)
 	}
 	c.JSON(http.StatusOK, map[string]any{
 		"runnerId":          runner.ID,
