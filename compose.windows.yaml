@@ -1,0 +1,18 @@
+# Windows Docker Desktop overlay for compose.yaml.
+# Keeps all container paths POSIX (/webuddy-data) while persisting data to a
+# Windows host folder (WEBUDDY_HOST_DATA_DIR, default ./.webuddy-data) so
+# PowerShell users can run Webuddy natively without WSL2 or bash.
+services:
+  platform:
+    environment:
+      WEBUDDY_DATA_DIR: /webuddy-data
+      WEBUDDY_UPLOADED_REPOS_DIR: /webuddy-data/uploaded-repos
+      AGENTFLOW_CONVERSATION_DIR: /webuddy-data/conversations
+      HOME: /webuddy-data/home
+      AGENTFLOW_RUNTIME_CLI_DIR: /webuddy-data/cli
+      AGENTFLOW_LOCAL_SANDBOX: ${AGENTFLOW_LOCAL_SANDBOX:-local}
+    command: ["-workspaces", "/webuddy-data/workspaces"]
+    volumes: !override
+      - platform-data:/data
+      - ${WEBUDDY_HOST_DATA_DIR:-./.webuddy-data}:/webuddy-data
+      - /var/run/docker.sock:/var/run/docker.sock

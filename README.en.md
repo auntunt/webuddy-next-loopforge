@@ -94,7 +94,13 @@ cd webuddy-next-loopforge
 ## Repositories & Cross-Platform Runners (macOS / Linux / Windows)
 
 - **4 Repository Onboarding Modes**: GitHub & Gitee (`https://github.com/owner/repo`, `https://gitee.com/owner/repo`, with automatic browser `/tree`/`/blob`/`/pull` URL normalization), self-hosted LAN HTTP(S) GitLab/Gitea (`http://192.168.10.20:8929/group/repo.git`, with loopback & cloud-metadata SSRF protection), Git SSH (`git@host:group/repo.git`), and direct `.zip` / `.tar.gz` archive uploads (with concurrency lock, strict Zip-Slip rejection, and archive bomb guards).
-- **Server Deployment**: Run `./start.sh` on Linux, macOS, or Windows (via WSL2 + Docker Desktop). For lightweight servers (e.g. 2C4G), set `AGENTFLOW_EXECUTE_RUNS=false` to keep the server as a low-overhead control plane + `/mcp/v2` gateway (14 atomic tools) while offloading execution to local IDEs or personal Runners.
+- **Server Deployment**: Run `./start.sh` on Linux, macOS, or WSL2 — or run native Windows PowerShell with Docker Desktop (no WSL2 required):
+  ```powershell
+  git clone https://github.com/auntunt/webuddy-next-loopforge.git
+  cd webuddy-next-loopforge
+  powershell -ExecutionPolicy Bypass -File .\start.ps1
+  ```
+  (`start.ps1` layers `compose.windows.yaml` for Windows Docker Desktop, supports `status | logs | pull | restart | stop | down | dev | release | uninstall`, and benchmarks `ghcr.io` vs `ghcr.nju.edu.cn` automatically.) For lightweight servers (e.g. 2C4G), set `AGENTFLOW_EXECUTE_RUNS=false` to keep the server as a low-overhead control plane + `/mcp/v2` gateway (17 atomic tools) while offloading execution to local IDEs or personal Runners.
 - **Native 3-Platform Runner Onboarding (Outbound HTTPS Only, Zero Open Ports)**:
   - **macOS (`arm64` / `amd64`) & Linux / WSL2 (`amd64` / `arm64`)**:
     ```bash

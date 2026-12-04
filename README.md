@@ -85,15 +85,25 @@ flowchart LR
 
 ## 三分钟快速部署
 
-### 1. 平台服务端部署（Linux / macOS / Windows WSL2）
+### 1. 平台服务端部署（Linux / macOS / Windows 原生 PowerShell）
 
-准备一台装有 **Git** 的 **Linux** 或 **macOS** 服务器/本机（Windows 部署服务端请在 **WSL2 + Docker Desktop** 中执行；安装脚本会自动检测并按需引导补装 Docker、Docker Compose、Python 3 与 curl；支持 `WEBUDDY_YES=1` 全自动非交互安装）：
+**Linux / macOS（或 Windows WSL2）**：准备一台装有 **Git** 的机器（安装脚本会自动检测并按需引导补装 Docker、Docker Compose、Python 3 与 curl；支持 `WEBUDDY_YES=1` 全自动非交互安装）：
 
 ```bash
 git clone https://github.com/auntunt/webuddy-next-loopforge.git
 cd webuddy-next-loopforge
 ./start.sh
 ```
+
+**Windows 原生（PowerShell + Docker Desktop，无需 WSL2）**：打开普通 **PowerShell** 执行：
+
+```powershell
+git clone https://github.com/auntunt/webuddy-next-loopforge.git
+cd webuddy-next-loopforge
+powershell -ExecutionPolicy Bypass -File .\start.ps1
+```
+
+> `start.ps1` 自动加载 [compose.windows.yaml](compose.windows.yaml) 将容器数据持久化到本地 `./.webuddy-data` 目录，并支持完整子命令：`.\start.ps1 status | logs | pull | restart | stop | down | dev | release | uninstall`（国内环境同样自动测速选择 `ghcr.io` 或 `ghcr.nju.edu.cn`，也可手动指定 `$env:MIRROR='ghcr.nju.edu.cn'`）。
 
 `./start.sh` 默认直接拉取预构建多架构发布镜像（`linux/amd64` + `linux/arm64`），无需在本机耗时编译：
 
