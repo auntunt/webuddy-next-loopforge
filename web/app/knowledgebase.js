@@ -1129,6 +1129,9 @@
           '<span class="wb-meta" style="font-size:12px">' + ((ov.domains || []).length) + ' 域 · ' + (ov.flowCount || 0) + ' 流程 · ' + (ov.tableCount || 0) + ' 表</span>' +
         '</div>' +
         repoErrorBanner +
+        ((ov.kbMode === 'doc_fallback' || ov.kbMode === 'partial_fallback')
+          ? '<div style="margin-bottom:12px;padding:10px 14px;border-radius:10px;background:rgba(16,185,129,.08);border:1px solid rgba(16,185,129,.28);display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap"><span style="color:#047857;font-size:13px">🛡️ <strong>已自动启用知识库保底模式（' + (ov.kbMode === 'doc_fallback' ? '非代码 / 纯文档目录' : '残缺或轻代码目录') + '）</strong>：已按目录与文档标题自动提取 ' + (ov.pageCount || 0) + ' 份保底知识页，支持直接全文行号检索与 AI 对话问答。</span></div>'
+          : '') +
         bodyHTML +
       '</div>';
 

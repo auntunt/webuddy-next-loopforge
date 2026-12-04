@@ -11,6 +11,7 @@ Provides deterministic JSON commands:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -326,6 +327,28 @@ def _overview(repo_path: str | None) -> dict:
         for k, v in sorted(dom_counts.items(), key=lambda x: -x[1])
     ]
 
+    kb_mode = "code_graph"
+    if not flows and not tables:
+        if pages:
+            reg_items = list(reg.values()) if isinstance(reg, dict) else []
+            if any(str(v.get("scope") or "").startswith("保底文档") for v in reg_items):
+                kb_mode = "doc_fallback"
+            else:
+                kb_mode = "partial_fallback"
+            if not domains:
+                for pid, info in sorted(reg.items())[:24]:
+                    if not isinstance(info, dict):
+                        continue
+                    files_cnt = len(info.get("files") or [])
+                    domains.append({
+                        "key": pid,
+                        "title": info.get("title") or pid,
+                        "flowCount": max(1, files_cnt),
+                        "fallback": True,
+                    })
+        else:
+            kb_mode = "empty"
+
     source_files = []
     readme_excerpt = ""
     skip_dirs = {".git", ".tmh", "node_modules", "__pycache__", "dist", "build", "target", ".venv", "venv"}
@@ -352,6 +375,7 @@ def _overview(repo_path: str | None) -> dict:
 
     return {
         "built": True,
+        "kbMode": kb_mode,
         "repoPath": str(root),
         "builtAt": time.strftime("%Y-%m-%d %H:%M", time.localtime(gp.stat().st_mtime)),
         "flowCount": len(flows),
@@ -416,6 +440,12 @@ def _scan(repo_path: str) -> dict:
         stats["kbBuild"] = kb_stats
     except Exception:
         pass
+    try:
+        reg_after = _bootstrap_generic_kb_pages(root, kb.load_registry(root))
+        if reg_after:
+            stats["fallbackPages"] = len(reg_after)
+    except Exception:
+        pass
     _write_build_head(root, _kb_git_head(root))
     ov = _overview(str(root))
     ov["scanStats"] = stats
@@ -476,7 +506,13 @@ def _search(repo_path: str | None, query: str, limit: int) -> dict:
             # Fallback source/doc scan when Chinese/expanded queries yield few graph hits
             if len(hits) < limit and expanded_terms:
                 skip_dirs = {".git", ".tmh", "node_modules", "vendor", "dist", "build", "__pycache__"}
-                text_exts = {".go", ".py", ".js", ".jsx", ".ts", ".tsx", ".java", ".cs", ".rs", ".md", ".txt", ".yaml", ".yml", ".json", ".sql"}
+                text_exts = {
+                    ".go", ".py", ".js", ".jsx", ".ts", ".tsx", ".java", ".cs", ".rs",
+                    ".php", ".rb", ".kt", ".c", ".cpp", ".h", ".hpp", ".swift", ".dart", ".lua",
+                    ".md", ".markdown", ".txt", ".rst", ".adoc",
+                    ".yaml", ".yml", ".json", ".toml", ".ini", ".conf", ".cfg", ".csv", ".xml",
+                    ".html", ".css", ".vue", ".svelte", ".proto", ".graphql", ".sql", ".sh", ".ps1",
+                }
                 term_patterns = [
                     (
                         tok,
@@ -498,6 +534,9 @@ def _search(repo_path: str | None, query: str, limit: int) -> dict:
                     if any(part in skip_dirs for part in fp.parts) or not fp.is_file():
                         continue
                     if fp.suffix.lower() not in text_exts or fp.stat().st_size > 200_000:
+                        continue
+                    rel_check = fp.relative_to(root).as_posix()
+                    if _is_sensitive_rel_path(rel_check):
                         continue
                     scanned += 1
                     try:
@@ -1314,23 +1353,65 @@ def _kb_git_head(root: Path) -> str:
 
 
 def _bootstrap_generic_kb_pages(root: Path, reg: dict) -> dict:
-    """When tmh static parser finds 0 pages (e.g. Node.js/TypeScript/PHP/script repos),
-    auto-seed module knowledge pages grouped by source directory so KB update & browsing work."""
+    """Universal KB fallback: when static code-graph parsing finds 0 pages
+    (e.g. pure documentation folders, PRDs, configs, or partial/incomplete code
+    projects), automatically build structured directory/document knowledge pages
+    with headings, excerpts, and file:line indices so KB browsing & QA always work."""
     if reg:
         return reg
     from tmh import kb
-    skip_dirs = {".git", ".tmh", "node_modules", "__pycache__", "dist", "build", "target", ".venv", "venv"}
-    code_exts = {".js", ".ts", ".jsx", ".tsx", ".mjs", ".cjs", ".py", ".go", ".java", ".kt", ".rb", ".php", ".cs", ".rs", ".sql", ".sh", ".yml", ".yaml", ".md"}
-    groups: dict[str, list[tuple[str, int]]] = {}
+    skip_dirs = {".git", ".tmh", "node_modules", "__pycache__", "dist", "build", "target", ".venv", "venv", "vendor"}
+    code_only_exts = {
+        ".js", ".ts", ".jsx", ".tsx", ".mjs", ".cjs", ".py", ".go", ".java", ".kt",
+        ".rb", ".php", ".cs", ".rs", ".c", ".cpp", ".h", ".hpp", ".swift", ".dart",
+        ".lua", ".vue", ".svelte", ".sql", ".sh", ".bat", ".ps1",
+    }
+    doc_config_exts = {
+        ".md", ".markdown", ".txt", ".rst", ".adoc", ".json", ".yaml", ".yml",
+        ".toml", ".ini", ".conf", ".cfg", ".csv", ".tsv", ".xml", ".html", ".css",
+        ".proto", ".graphql",
+    }
+    named_text_files = {"readme", "changelog", "makefile", "dockerfile", "jenkinsfile", "procfile"}
+    supported_exts = code_only_exts | doc_config_exts
+
+    groups: dict[str, list[dict]] = {}
+    code_file_count = 0
+    doc_file_count = 0
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [d for d in sorted(dirnames) if d not in skip_dirs and not d.startswith(".")]
         for fn in sorted(filenames):
-            if fn.startswith(".") or fn == "package-lock.json":
+            if fn.startswith(".") or fn in ("package-lock.json", "yarn.lock", "pnpm-lock.yaml"):
                 continue
             fp = Path(dirpath) / fn
-            if fp.suffix.lower() not in code_exts:
+            ext = fp.suffix.lower()
+            if ext not in supported_exts and fn.lower() not in named_text_files:
                 continue
             rel = fp.relative_to(root).as_posix()
+            if _is_sensitive_rel_path(rel):
+                continue
+            try:
+                if fp.stat().st_size > 512_000:
+                    continue
+                raw_text = fp.read_text(encoding="utf-8", errors="replace")
+            except Exception:
+                continue
+            lines_list = raw_text.splitlines()
+            lines_cnt = max(1, len(lines_list))
+            if ext in code_only_exts:
+                code_file_count += 1
+            else:
+                doc_file_count += 1
+
+            headings: list[str] = []
+            excerpt = ""
+            for ln in lines_list[:80]:
+                s = ln.strip()
+                if not s:
+                    continue
+                if s.startswith("#") and len(headings) < 4:
+                    headings.append(s.lstrip("#").strip()[:80])
+                elif not excerpt and not s.startswith(("---", "```", "<!--", "//", "/*", "*")):
+                    excerpt = s[:140]
             parts = rel.split("/")
             if len(parts) >= 3:
                 grp = f"{parts[0]}/{parts[1]}"
@@ -1338,33 +1419,59 @@ def _bootstrap_generic_kb_pages(root: Path, reg: dict) -> dict:
                 grp = parts[0]
             else:
                 grp = "root"
-            try:
-                lines = len(fp.read_text(encoding="utf-8", errors="replace").splitlines())
-            except Exception:
-                lines = 1
-            groups.setdefault(grp, []).append((rel, max(1, lines)))
+            groups.setdefault(grp, []).append({
+                "rel": rel,
+                "lines": lines_cnt,
+                "headings": headings,
+                "excerpt": excerpt,
+            })
     if not groups:
         return reg
+
+    is_doc_only = code_file_count == 0 and doc_file_count > 0
+    scope_label = "保底文档库" if is_doc_only else "保底目录/残缺代码"
     with _repo_write_lock(root):
         reg = kb.load_registry(root)
         if reg:
             return reg
+        used_slugs: set[str] = set()
         for grp, flist in sorted(groups.items())[:24]:
-            slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", grp).strip("-") or "root"
+            ascii_slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", grp).strip("-")
+            digest = hashlib.md5(grp.encode("utf-8")).hexdigest()[:6]
+            if not ascii_slug or ascii_slug in used_slugs or any(ord(ch) > 127 for ch in grp):
+                slug = f"{ascii_slug or 'dir'}-{digest}"
+            else:
+                slug = ascii_slug
+            used_slugs.add(slug)
             pid = f"mod:{slug}"
             p = kb.page_path(root, pid)
-            facts_lines = [f"- `{rel}:1-{min(lines, 120)}`（共 {lines} 行）" for rel, lines in flist[:25]]
-            facts_md = "## 模块源码清单\n" + "\n".join(facts_lines)
-            meta = {"id": pid, "title": f"模块：{grp}", "summary": "", "status": "未分析"}
-            body = kb.skeleton("mod")
+            facts_lines = []
+            outline_lines = []
+            for fobj in flist[:25]:
+                rel = fobj["rel"]
+                ln_cnt = fobj["lines"]
+                facts_lines.append(f"- `{rel}:1-{min(ln_cnt, 120)}`（共 {ln_cnt} 行）")
+                if fobj["headings"]:
+                    outline_lines.append(f"- **{rel}**：" + " / ".join(fobj["headings"][:3]))
+                elif fobj["excerpt"]:
+                    outline_lines.append(f"- **{rel}**：{fobj['excerpt']}")
+            facts_md = "## 文件与源码清单\n" + "\n".join(facts_lines)
+            summary_txt = f"{scope_label}自动收录 {len(flist)} 份文件（目录：{grp}），支持关键词与行号溯源检索。"
+            body_lines = [
+                "## 自动保底知识摘要",
+                f"> 当前目录未检测到完整后端路由/数据表结构，系统已自动启用 **{scope_label}** 保底模式。",
+                "",
+                "### 收录内容大纲",
+            ] + (outline_lines[:15] or ["- 已收录上述文件，可直接提问或触发 AI 深度补全。"])
+            meta = {"id": pid, "title": f"{'文档' if is_doc_only else '目录'}：{grp}", "summary": summary_txt, "status": "自动保底"}
             p.parent.mkdir(parents=True, exist_ok=True)
-            kb._atomic_text(p, kb.render_page(pid, meta, facts_md, body))
+            kb._atomic_text(p, kb.render_page(pid, meta, facts_md, "\n".join(body_lines)))
             reg[pid] = {
-                "scope": "自动模块",
-                "status": "未分析",
-                "title": f"模块：{grp}",
-                "summary": "",
-                "files": [rel for rel, _ in flist[:25]],
+                "scope": scope_label,
+                "status": "自动保底",
+                "title": meta["title"],
+                "summary": summary_txt,
+                "files": [fobj["rel"] for fobj in flist[:25]],
             }
         kb.save_registry(root, reg, _atomic=True)
     return reg
