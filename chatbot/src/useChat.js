@@ -750,9 +750,45 @@ export function useChat() {
     const listed = engineModels(models, executor);
     const usesProviderCatalog = !!executor && !codeBuddy && (!!agyAccountKey || !listed.length);
     const catalogToLoad = usesProviderCatalog && !providerCatalog ? agyAccountKey || executor : "";
-    const executorModels = usesProviderCatalog
+    const baseExecutorModels = usesProviderCatalog
       ? (providerCatalog?.models || []).filter((model) => concreteModel(model, executor))
       : listed;
+    // Surface the connected Runner's real configured default model and discovered
+    // gateway models (e.g. custom Claude/Codex endpoints) at the top of the picker.
+    const activeRunner = personalMachine || runner;
+    const probeKey = executor === "claude-code" ? "claude" : executor;
+    const runnerCli = !codeBuddy && Array.isArray(activeRunner?.hostProfile?.clis)
+      ? activeRunner.hostProfile.clis.find((c) => c && (c.id === probeKey || c.id === executor))
+      : null;
+    const runnerModelIds = [];
+    if (runnerCli?.defaultModel) runnerModelIds.push(runnerCli.defaultModel);
+    if (Array.isArray(runnerCli?.models)) {
+      for (const mid of runnerCli.models) {
+        if (mid && !runnerModelIds.includes(mid)) runnerModelIds.push(mid);
+      }
+    }
+    const localExtraModels = [];
+    if (runnerModelIds.length > 0) {
+      const prefix = executor === "claude-code" ? "claude-code:" : (executor === "codex" ? "codex:" : "");
+      const family = executor === "claude-code" ? "claude" : (executor === "codex" ? "gpt" : executor);
+      for (const rawId of runnerModelIds) {
+        const prefixedId = prefix && !rawId.startsWith(prefix) ? prefix + rawId : rawId;
+        if (!baseExecutorModels.some((m) => m.id === rawId || m.id === prefixedId)) {
+          localExtraModels.push({
+            id: prefixedId,
+            name: rawId === runnerCli?.defaultModel ? `${rawId}（本机默认）` : rawId,
+            family,
+            engine: executor,
+          });
+        }
+      }
+    }
+    const executorModels = localExtraModels.length > 0
+      ? [...localExtraModels, ...baseExecutorModels]
+      : baseExecutorModels;
+    const runnerDefaultModelId = runnerCli?.defaultModel
+      ? ((executor === "claude-code" ? "claude-code:" : (executor === "codex" ? "codex:" : "")) + runnerCli.defaultModel)
+      : null;
     const sponsored = codeBuddy && missingKey && !user.isGuest && !!sponsoredModel;
     const listedModel = findExecutorModel(executorModels, executor, model);
     const concrete = concreteModel({ id: model }, executor);
@@ -764,8 +800,9 @@ export function useChat() {
     const selectedModel = hasSelectedModel ? model : preferredModel(
       executorModels, executor,
       savedModel?.id,
-      inheritsDefault ? (codeBuddy ? codeBuddyDefault.id : providerCatalog?.default) : null,
+      inheritsDefault ? (codeBuddy ? codeBuddyDefault.id : (runnerDefaultModelId || providerCatalog?.default)) : null,
       draft && !saved ? readComposerPreference(`model.${executor}`) : null,
+      runnerDefaultModelId,
     );
     const availableModel = sponsored && !sponsoredModels.includes(selectedModel) ? sponsoredModel : selectedModel;
     const catalogEntry = findExecutorModel(executorModels, executor, availableModel);
