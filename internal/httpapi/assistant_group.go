@@ -134,14 +134,16 @@ func (h *assistantHandlers) postGroupNote(c *gin.Context) {
 		return
 	}
 	var body struct {
-		Content string `json:"content"`
+		Content     string                       `json:"content"`
+		Attachments []domain.AssistantAttachment `json:"attachments,omitempty"`
+		References  []domain.AssistantReference  `json:"references,omitempty"`
 	}
-	if !decodeLimit(c, &body, 64<<10) {
+	if !decodeLimit(c, &body, 256<<10) {
 		return
 	}
 	text := strings.TrimSpace(body.Content)
-	if text == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "请输入讨论内容"})
+	if text == "" && len(body.Attachments) == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请输入讨论内容或添加附件"})
 		return
 	}
 	assistantGroupNoteMu.Lock()
@@ -153,15 +155,17 @@ func (h *assistantHandlers) postGroupNote(c *gin.Context) {
 	}
 	now := time.Now().UTC()
 	msg := domain.AssistantMessage{
-		Role:       "user",
-		Content:    text,
-		AuthorID:   current.ID,
-		AuthorName: current.LoginName,
-		CreatedAt:  now,
+		Role:        "user",
+		Content:     text,
+		Attachments: body.Attachments,
+		References:  body.References,
+		AuthorID:    current.ID,
+		AuthorName:  current.LoginName,
+		CreatedAt:   now,
 	}
 	item.Messages = append(item.Messages, msg)
 	item.Participants = appendUniqueParticipant(item.Participants, current.ID, current.LoginName)
-	if strings.TrimSpace(item.Title) == "" || item.Title == "新对话" {
+	if (strings.TrimSpace(item.Title) == "" || item.Title == "新对话") && text != "" {
 		item.Title = truncateRunes(text, 28)
 	}
 	item.UpdatedAt = now

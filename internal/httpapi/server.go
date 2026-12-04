@@ -831,6 +831,7 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 	g.POST("/api/runs/:id/eval/apply", api.runs.applyRunEval)
 	g.POST("/api/runs/:id/create-pr", api.runs.createGitHubPR)
 	g.POST("/api/runs/:id/merge-pr", api.runs.mergeGitHubPR)
+	g.POST("/api/runs/:id/revert-pr", api.runs.revertGitHubPR)
 	g.POST("/api/runs/:id/mark-delivered", api.runs.markRunPatchDelivered)
 	g.GET("/api/runs/:id/preview", api.previews.runPreview)
 	g.GET("/api/runs/:id/preview/download", api.previews.downloadRunPreview)

@@ -670,3 +670,144 @@ func (h *runsHandlers) markRunPatchDelivered(c *gin.Context) {
 	defaultEventHub.publish("run_changed", pid, runID)
 	c.JSON(http.StatusOK, gin.H{"ok": true, "delivered": true, "issueId": issue.ID})
 }
+
+func (h *runsHandlers) revertGitHubPR(c *gin.Context) {
+	runID := strings.TrimSpace(c.Param("id"))
+	user, ok := h.requestUser(c.Request, true)
+	if !ok {
+		return
+	}
+	run, found := h.repo.RunState(runID)
+	if !found {
+		c.JSON(http.StatusNotFound, gin.H{"error": "运行不存在"})
+		return
+	}
+	var issue domain.Issue
+	var hasIssue bool
+	if iid := strings.TrimSpace(run.ExecutionContext.IssueID); iid != "" {
+		issue, hasIssue = h.repo.Issue(iid)
+	}
+	pid := strings.TrimSpace(run.WorkflowSnapshot.ProjectID)
+	if pid == "" {
+		pid = strings.TrimSpace(run.ExecutionContext.ProjectID)
+	}
+	if hasIssue && pid == "" {
+		pid = strings.TrimSpace(issue.ProjectID)
+	}
+	if authRequired() && pid != "" && !h.requireProjectWriter(c, pid) {
+		return
+	}
+	prURL := ""
+	if hasIssue {
+		prURL = strings.TrimSpace(issue.DeliveryMRURL)
+	}
+	if prURL == "" {
+		for _, ev := range run.Events {
+			if ev.Type == "autonomy.pr_created" || ev.Type == "autonomy.pr_merged" {
+				if idx := strings.Index(ev.Message, "https://github.com/"); idx >= 0 {
+					prURL = strings.TrimSpace(ev.Message[idx:])
+					break
+				}
+			}
+		}
+	}
+	u, err := url.Parse(prURL)
+	if err != nil || !strings.Contains(strings.ToLower(u.Host), "github.com") {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "当前运行没有可回滚的 GitHub PR"})
+		return
+	}
+	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+	if len(parts) < 4 || parts[2] != "pull" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "GitHub PR 地址格式无效"})
+		return
+	}
+	owner, repoName, prNum := parts[0], parts[1], parts[3]
+	candidates := []int64{user.ID, run.ExecutionContext.ResponsibleUserID}
+	if pid != "" {
+		if p, ok := h.repo.Project(pid); ok && p.OwnerID > 0 {
+			candidates = append(candidates, p.OwnerID)
+		}
+	}
+	gitUser, gitToken := h.deps.resolveGitCredForHost(c.Request.Context(), "github.com", candidates...)
+	if strings.TrimSpace(gitToken) == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "未找到可用的 GitHub 访问令牌，请先在个人配置中绑定 GitHub Token"})
+		return
+	}
+	apiBase := "https://api.github.com"
+	if !strings.EqualFold(u.Host, "github.com") {
+		apiBase = "https://" + u.Host + "/api/v3"
+	}
+	getReq, _ := http.NewRequestWithContext(c.Request.Context(), http.MethodGet, fmt.Sprintf("%s/repos/%s/%s/pulls/%s", apiBase, owner, repoName, prNum), nil)
+	getReq.Header.Set("Authorization", "Bearer "+gitToken)
+	getReq.Header.Set("Accept", "application/vnd.github+json")
+	getResp, err := http.DefaultClient.Do(getReq)
+	if err != nil {
+		c.JSON(http.StatusBadGateway, gin.H{"error": "查询 GitHub PR 失败: " + err.Error()})
+		return
+	}
+	prRaw, _ := io.ReadAll(io.LimitReader(getResp.Body, 64*1024))
+	getResp.Body.Close()
+	var prInfo struct {
+		Merged         bool   `json:"merged"`
+		MergeCommitSHA string `json:"merge_commit_sha"`
+		Title          string `json:"title"`
+		Base           struct {
+			Ref string `json:"ref"`
+		} `json:"base"`
+	}
+	_ = json.Unmarshal(prRaw, &prInfo)
+	if !prInfo.Merged || strings.TrimSpace(prInfo.MergeCommitSHA) == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "该 PR 尚未合入，无需创建回滚 PR"})
+		return
+	}
+	baseBranch := firstNonEmpty(strings.TrimSpace(prInfo.Base.Ref), "main")
+	tmpDir, err := os.MkdirTemp("", "webuddy-revert-*")
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	defer os.RemoveAll(tmpDir)
+
+	cloneURL := fmt.Sprintf("https://%s/%s/%s.git", u.Host, owner, repoName)
+	gitEnv := gitAuthEnvForURL(cloneURL, gitUser, gitToken)
+	runGit := func(dir string, args ...string) (string, error) {
+		cmd := exec.CommandContext(c.Request.Context(), "git", args...)
+		cmd.Dir = dir
+		cmd.Env = gitEnv
+		out, gerr := cmd.CombinedOutput()
+		return strings.TrimSpace(string(out)), gerr
+	}
+	if out, gerr := runGit(tmpDir, "clone", "--depth=20", "--branch", baseBranch, cloneURL, "repo"); gerr != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "克隆仓库准备回滚失败: " + clipBuildOutput([]byte(out))})
+		return
+	}
+	repoDir := filepath.Join(tmpDir, "repo")
+	_, _ = runGit(repoDir, "config", "user.name", firstNonEmpty(user.LoginName, "Webuddy Bot"))
+	_, _ = runGit(repoDir, "config", "user.email", firstNonEmpty(user.LoginName, "webuddy")+"@webuddy.local")
+	revertBranch := fmt.Sprintf("webuddy/revert-pr-%s-%d", prNum, time.Now().UTC().Unix()%100000)
+	if out, gerr := runGit(repoDir, "checkout", "-b", revertBranch); gerr != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "创建回滚分支失败: " + clipBuildOutput([]byte(out))})
+		return
+	}
+	if _, gerr := runGit(repoDir, "revert", "-m", "1", "--no-edit", prInfo.MergeCommitSHA); gerr != nil {
+		_, _ = runGit(repoDir, "revert", "--abort")
+		if out2, gerr2 := runGit(repoDir, "revert", "--no-edit", prInfo.MergeCommitSHA); gerr2 != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "自动回滚存在冲突，请手工处理: " + clipBuildOutput([]byte(out2))})
+			return
+		}
+	}
+	if out, gerr := runGit(repoDir, "push", "origin", revertBranch); gerr != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "推送回滚分支失败: " + clipBuildOutput([]byte(out))})
+		return
+	}
+	prTitle := fmt.Sprintf("Revert #%s: %s", prNum, firstNonEmpty(strings.TrimSpace(prInfo.Title), "Webuddy delivery"))
+	prBody := fmt.Sprintf("由 Webuddy 控制面一键发起的回滚 PR，用于撤销已合入的 PR #%s（`%s`）。", prNum, prInfo.MergeCommitSHA)
+	newNum, newURL, _, perr := openOrFindGitHubPullRequest(c.Request.Context(), gitToken, owner, repoName, prTitle, prBody, revertBranch, baseBranch)
+	if perr != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": perr.Error()})
+		return
+	}
+	h.engine.AppendRunEventIfGeneration(runID, "", 0, "autonomy.pr_reverted", fmt.Sprintf("⏪ 已一键创建回滚 PR #%d（撤销 #%s）：%s", newNum, prNum, newURL))
+	defaultEventHub.publish("run_changed", pid, runID)
+	c.JSON(http.StatusOK, gin.H{"ok": true, "url": newURL, "prNumber": newNum, "branch": revertBranch})
+}

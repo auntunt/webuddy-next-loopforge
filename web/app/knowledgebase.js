@@ -1061,17 +1061,27 @@
     const openQs = ov.openQuestionCount || 0;
     const unanalyzedCount = (ov.pages || []).filter(p => p.status === '未分析' || p.status === 'pending' || p.stale).length;
 
+    let customSubdirs = [];
+    try { customSubdirs = JSON.parse(localStorage.getItem('webuddy.kb.customSubdirs') || '[]'); } catch (_) { customSubdirs = []; }
+    if (!Array.isArray(customSubdirs)) customSubdirs = [];
+    const mergedRepos = kbState.repos.slice();
+    customSubdirs.forEach(p => {
+      if (p && !mergedRepos.some(r => r.localPath === p)) {
+        const seg = String(p).replace(/\/+$/, '').split('/').pop() || p;
+        mergedRepos.push({ localPath: p, projectName: '📂 局部目录 · ' + seg, exists: true, hasGraph: true, customSubdir: true });
+      }
+    });
     const repoSelectHTML =
       '<select id="wbKbProjectSelect" aria-label="选择已导入项目仓库" style="min-width:240px">' +
-        (kbState.repos.length === 0
-          ? '<option value="">尚未导入代码仓库，请先绑定仓库</option>'
+        (mergedRepos.length === 0
+          ? '<option value="">尚未导入代码仓库，可直接点右侧「局部/子目录扫描」或上传共享文档</option>'
           : ((!kbState.repoPath ? '<option value="" selected>当前项目尚未就绪仓库（可先绑定或切换）</option>' : '') +
-            kbState.repos.map(r => {
-              const tag = !r.exists ? '（目录不存在）' : r.hasGraph ? ' · 已建图谱' : r.hasKb ? ' · 有知识页' : ' · 待扫描';
+            mergedRepos.map(r => {
+              const tag = r.customSubdir ? '（局部自由目录）' : (!r.exists ? '（目录不存在）' : r.hasGraph ? ' · 已建图谱' : r.hasKb ? ' · 有知识页' : ' · 待扫描');
               return '<option value="' + esc(r.localPath) + '" ' + (r.localPath === kbState.repoPath ? 'selected' : '') + '>' + esc(r.projectName + tag) + '</option>';
             }).join(''))) +
       '</select>' +
-      ((kbState.repos.length === 0 || !kbState.repoPath) ? '<button type="button" class="button primary" id="wbKbGotoNewProjBtn">绑定 / 导入代码仓库 →</button>' : '');
+      ((mergedRepos.length === 0 || !kbState.repoPath) ? '<button type="button" class="button primary" id="wbKbGotoNewProjBtn">绑定 / 导入代码仓库 →</button>' : '');
     const repoErrorBanner = kbState.repoLoadError
       ? '<div style="margin-bottom:12px;padding:10px 14px;border-radius:10px;background:rgba(220,38,38,.08);border:1px solid rgba(220,38,38,.28);display:flex;align-items:center;justify-content:space-between;gap:12px"><span style="color:#b91c1c;font-size:13px">⚠️ 加载仓库列表失败：' + esc(kbState.repoLoadError) + '</span><button type="button" class="button ghost small" id="wbKbRetryLoadBtn">重试加载</button></div>'
       : (!kbState.repoPath && !ov.built
@@ -1139,6 +1149,13 @@
       }
       kbState.repoPath = target;
       kbState.statecharts = null;
+      localStorage.setItem('webuddy.kb.repoPath', target);
+      try {
+        const saved = JSON.parse(localStorage.getItem('webuddy.kb.customSubdirs') || '[]');
+        const next = Array.isArray(saved) ? saved.filter(x => x !== target) : [];
+        next.unshift(target);
+        localStorage.setItem('webuddy.kb.customSubdirs', JSON.stringify(next.slice(0, 12)));
+      } catch (_) {}
       await scanRepo();
     });
 
@@ -1362,7 +1379,7 @@
         e.preventDefault();
         const fd = new FormData(reqDocForm);
         const picked = kbState.repos.find(r => r.localPath === kbState.repoPath);
-        const pid = picked?.projectId || window.state?.projectFilter || '';
+        const pid = picked?.projectId || window.state?.projectFilter || 'personal-free';
         try {
           const res = await reqJSON('/api/webuddy/kb/requirements', {
             method: 'POST',

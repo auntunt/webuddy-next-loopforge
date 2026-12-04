@@ -19,9 +19,9 @@
 
 ---
 
-## 2. 松耦合多 Agent `/mcp/v2` 端点（14 个原子工具）
+## 2. 云端大脑 + 本地执行 `/mcp/v2` 端点（17 个原子工具）
 
-为支持研发团队在不改变原有工具习惯的前提下，将 Webuddy 的**项目导航、技能资产、环境自愈、业务图谱、上下文记忆、深度可信 Review 与真机回归能力**挂载进 **Cursor、WorkBuddy、Claude Code、Codex** 等任意支持 MCP 的外部 Agent，平台提供统一的 `POST /mcp/v2`（JSON-RPC 2.0）端点：
+为支持研发团队在不改变原有工具习惯的前提下，将 Webuddy 的**项目导航、技能资产、工作台同款上下文简报、需求建单与分发、业务图谱、深度可信 Review 与本地测试实证回传**挂载进 **Cursor、WorkBuddy、Claude Code、Codex** 等任意支持 MCP 的外部 Agent（构建与测试留在个人机器本地，大脑与门禁留在云端 Server），平台提供统一的 `POST /mcp/v2`（JSON-RPC 2.0）端点：
 
 ```json
 {
@@ -36,15 +36,16 @@
 }
 ```
 
-### 14 个原子工具清单（支持按 `repoRemote` 自动定位项目，无需强制先建工单）
+### 17 个原子工具清单（支持按 `repoRemote` 自动定位项目，无需强制先建工单）
 
 | 能力域 | 工具名 | 说明 |
 | :--- | :--- | :--- |
+| **工作台同款简报** | `workbench_brief` | 一键打包下发项目概况、目标/活跃需求、TMH 代码图谱、团队共享经验与推荐 SOP，引导在个人机器本地开发测试 |
 | **项目与技能发现** | `project_list` | 列出当前凭据可见的项目、仓库远端地址与默认分支 |
-| **项目与技能发现** | `skill_list` | 列出平台内置与团队共享的工程技能（Skills）目录 |
-| **项目与技能发现** | `skill_get` | 按 ID 拉取指定工程技能的完整规则与执行模板 |
-| **环境与需求协同** | `env_self_heal` | 自动探测并静默修复项目默认 SOP 绑定、远端默认分支漂移与知识库就绪状态 |
-| **环境与需求协同** | `issue_get` | 按需求单号（如 `WEEARN-12`）或 ID 读取需求详情、关联 PR 与交付状态 |
+| **项目与技能发现** | `skill_list` / `skill_get` | 浏览并拉取平台内置与团队共享的 Pstack 工程技能规范 |
+| **环境与需求分发** | `env_self_heal` | 自动探测并静默修复项目默认 SOP 绑定、远端默认分支漂移与环境状态 |
+| **环境与需求分发** | `issue_get` / `issue_create` | 查询/筛选项目需求列表与详情，或直接从终端创建规范化需求单（与工作台 Chatbox 同源） |
+| **本地测试回传** | `verify_report_local` | 开发者/Agent 在个人本机跑完测试后，将命令、通过状态与日志摘要回传至云端三合一交付证据卡（无需在服务端启动应用） |
 | **跨 Agent 上下文** | `context_save` | 保存版本化需求/设计上下文，支持 `expected_revision` 乐观锁防并发覆盖 |
 | **跨 Agent 上下文** | `context_get` | 拉取最新或指定版本的上下文摘要与来源（例如从 WorkBuddy 无缝带入 Cursor） |
 | **TMH 业务图谱** | `kb_search` | 检索业务域、流程、数据表、接口与知识页 |
@@ -96,6 +97,7 @@
 - `POST /api/runners/bind-codes` — 签发一次性测试机安全绑定码
 - `POST /api/runs/:id/create-pr` — 控制面基于运行补丁安全推送分支并创建 GitHub PR
 - `POST /api/runs/:id/merge-pr` — 站内一键合入 GitHub PR（支持可选 `{"autoRelease":true,"releaseTag":"v1.0.0"}` 自动创建 GitHub Release 并同步刷新知识库）
+- `POST /api/runs/:id/revert-pr` — 已合入 PR 一键生成 Revert 分支并创建 GitHub 回滚 PR（后悔药）
 - `POST /api/runs/:id/mark-delivered` — 非 GitHub / 内网补丁确认线下合入后一键完成需求交付闭环并同步知识库
 
 ### 代码图谱与实时预览（KB & Preview）

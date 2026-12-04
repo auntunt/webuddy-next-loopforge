@@ -279,10 +279,12 @@ func (s *sharedContextStore) listAuditsFiltered(limit int, allow func(mcpAuditEn
 
 func requiredScopeForMCPv2Tool(tool string) (primary string, aliases []string) {
 	switch tool {
-	case "project_list", "skill_list", "skill_get", "env_self_heal":
+	case "project_list", "skill_list", "skill_get", "env_self_heal", "workbench_brief":
 		return "kb:read", []string{"context:read", "context:write", "review:read", "review:run", "verify:read", "verify:run"}
 	case "issue_get":
 		return "context:read", []string{"kb:read", "context:write", "review:read", "review:run", "verify:read", "verify:run"}
+	case "issue_create":
+		return "context:write", nil
 	case "kb_search", "kb_impact", "kb_chain":
 		return "kb:read", nil
 	case "context_get":
@@ -297,6 +299,8 @@ func requiredScopeForMCPv2Tool(tool string) (primary string, aliases []string) {
 		return "verify:read", []string{"verify:run"}
 	case "verify_run":
 		return "verify:run", nil
+	case "verify_report_local":
+		return "verify:run", []string{"context:write", "review:run"}
 	default:
 		return "mcp:unknown", nil
 	}
@@ -1658,6 +1662,265 @@ func (h *webuddyMCPv2Handlers) dispatchTool(
 			"steps":      run.StepResults,
 		}, tgt.ProjectID, run.ID, nil
 
+	case "issue_create":
+		tgt, err := h.resolveAuthorizedTarget(httpReq, args, false)
+		if err != nil {
+			return nil, "", "", err
+		}
+		title := strArg("title")
+		if title == "" {
+			return nil, tgt.ProjectID, "", fmt.Errorf("缺少需求标题 title")
+		}
+		desc := strArg("description")
+		kind := strArg("kind")
+		if kind == "" {
+			kind = "requirement"
+		}
+		prio := strArg("priority")
+		if prio == "" {
+			prio = "medium"
+		}
+		wfID := strArg("workflowId")
+		if wfID == "" {
+			if p, ok := h.repo.Project(tgt.ProjectID); ok && strings.TrimSpace(p.WorkflowID) != "" {
+				wfID = strings.TrimSpace(p.WorkflowID)
+			} else {
+				wfID = "pstack-verifiable-delivery"
+			}
+		}
+		now := time.Now().UTC()
+		issueID := fmt.Sprintf("iss-%d", now.UnixNano())
+		var projKey string
+		if p, ok := h.repo.Project(tgt.ProjectID); ok {
+			projKey = strings.ToUpper(strings.TrimSpace(p.Key))
+		}
+		nextNum := 1
+		for _, existing := range h.repo.Issues() {
+			if existing.ProjectID == tgt.ProjectID && existing.Number >= nextNum {
+				nextNum = existing.Number + 1
+			}
+		}
+		key := fmt.Sprintf("#%d", nextNum)
+		if projKey != "" {
+			key = fmt.Sprintf("%s-%d", projKey, nextNum)
+		}
+		iss := domain.Issue{
+			ID:           issueID,
+			ProjectID:    tgt.ProjectID,
+			Number:       nextNum,
+			Title:        title,
+			Description:  desc,
+			Kind:         kind,
+			Priority:     prio,
+			Status:       "todo",
+			WorkflowID:   wfID,
+			RepositoryID: tgt.RepoID,
+			CreatedAt:    now,
+			UpdatedAt:    now,
+		}
+		if err := h.repo.PutIssue(iss); err != nil {
+			return nil, tgt.ProjectID, "", fmt.Errorf("创建需求失败: %w", err)
+		}
+		defaultEventHub.publish("issue_changed", tgt.ProjectID, iss.ID)
+		return map[string]any{
+			"ok":         true,
+			"issueId":    iss.ID,
+			"key":        key,
+			"projectId":  iss.ProjectID,
+			"title":      iss.Title,
+			"status":     iss.Status,
+			"workflowId": iss.WorkflowID,
+			"message":    fmt.Sprintf("已创建需求 %s（%s），本地开发与测试完成后可用 review_run + verify_report_local 回传证据。", key, iss.Title),
+		}, tgt.ProjectID, iss.ID, nil
+
+	case "workbench_brief":
+		tgt, err := h.resolveAuthorizedTarget(httpReq, args, false)
+		if err != nil {
+			return nil, "", "", err
+		}
+		proj, _ := h.repo.Project(tgt.ProjectID)
+		projKey := strings.ToUpper(strings.TrimSpace(proj.Key))
+		issueKeyOf := func(iss domain.Issue) string {
+			if projKey != "" && iss.Number > 0 {
+				return fmt.Sprintf("%s-%d", projKey, iss.Number)
+			}
+			if iss.Number > 0 {
+				return fmt.Sprintf("#%d", iss.Number)
+			}
+			return iss.ID
+		}
+		issueID := strArg("issueId")
+		query := strArg("query")
+		var targetIssue map[string]any
+		var activeIssues []map[string]any
+		for _, iss := range h.repo.Issues() {
+			if iss.ProjectID != tgt.ProjectID {
+				continue
+			}
+			ikey := issueKeyOf(iss)
+			if issueID != "" && (iss.ID == issueID || strings.EqualFold(ikey, issueID)) {
+				targetIssue = map[string]any{
+					"id":            iss.ID,
+					"key":           ikey,
+					"title":         iss.Title,
+					"description":   iss.Description,
+					"status":        iss.Status,
+					"workflowId":    iss.WorkflowID,
+					"deliveryState": iss.DeliveryState,
+					"deliveryMrUrl": iss.DeliveryMRURL,
+				}
+				if query == "" {
+					query = iss.Title
+				}
+			} else if iss.Status != "done" && iss.Status != "closed" && len(activeIssues) < 8 {
+				activeIssues = append(activeIssues, map[string]any{
+					"id":     iss.ID,
+					"key":    ikey,
+					"title":  iss.Title,
+					"status": iss.Status,
+				})
+			}
+		}
+		var kbSummary any
+		if tgt.RepoPath != "" {
+			svc := webuddykb.NewService()
+			if query != "" {
+				if raw, kerr := svc.Search(ctx, tgt.RepoPath, query, 8); kerr == nil {
+					_ = json.Unmarshal(raw, &kbSummary)
+				}
+			} else {
+				if raw, kerr := svc.Overview(ctx, tgt.RepoPath); kerr == nil {
+					_ = json.Unmarshal(raw, &kbSummary)
+				}
+			}
+		}
+		tid := defaultTenantStore.projectTenant(tgt.ProjectID)
+		var sharedNotes []map[string]any
+		for _, item := range defaultSharedKBStore.list(tid, tgt.ProjectID, query) {
+			if len(sharedNotes) >= 6 {
+				break
+			}
+			sharedNotes = append(sharedNotes, map[string]any{
+				"id":         item.ID,
+				"title":      item.Title,
+				"sourceType": item.SourceType,
+				"summary":    truncateRunes(firstNonEmpty(item.Summary, item.Content), 300),
+			})
+		}
+		var sops []map[string]any
+		for _, wf := range h.repo.Workflows() {
+			if wf.Status != "published" && wf.Status != "" {
+				continue
+			}
+			if wf.ProjectID != "" && wf.ProjectID != tgt.ProjectID && !wf.Shared && !wf.Generic {
+				continue
+			}
+			if len(sops) < 6 {
+				sops = append(sops, map[string]any{
+					"id":    wf.ID,
+					"name":  wf.Name,
+					"scene": classifySkillScene(wf),
+					"steps": len(wf.Nodes),
+				})
+			}
+		}
+		return map[string]any{
+			"ok":            true,
+			"executionMode": "local_first",
+			"project": map[string]any{
+				"id":          proj.ID,
+				"key":         proj.Key,
+				"name":        proj.Name,
+				"description": proj.Description,
+				"workflowId":  proj.WorkflowID,
+			},
+			"targetIssue":     targetIssue,
+			"activeIssues":    activeIssues,
+			"knowledgeGraph":  kbSummary,
+			"sharedKnowledge": sharedNotes,
+			"recommendedSops": sops,
+			"localGuidance":   "云端 Webuddy Server 已为你分发项目知识图谱、需求与团队规范；请在当前本机环境完成代码修改、本地启动与测试，随后调用 review_run(mode=preflight/commit) 与 verify_report_local 将本地验证实证回传至云端证据卡。",
+		}, tgt.ProjectID, issueID, nil
+
+	case "verify_report_local":
+		tgt, err := h.resolveAuthorizedTarget(httpReq, args, false)
+		if err != nil {
+			return nil, "", "", err
+		}
+		title := strArg("title")
+		if title == "" {
+			title = "本地终端验证报告"
+		}
+		status := strings.ToLower(strArg("status"))
+		if status != "passed" && status != "failed" {
+			return nil, tgt.ProjectID, "", fmt.Errorf("status 必须为 passed 或 failed")
+		}
+		command := strArg("command")
+		summary := strArg("summary")
+		durationMs := int64(intArg("durationMs"))
+		if durationMs < 0 {
+			durationMs = 0
+		}
+		reviewID := strArg("reviewId")
+		commitSHA := strArg("commitSha")
+		if reviewID != "" && h.codeReview != nil && h.codeReview.svc != nil {
+			det, derr := h.codeReview.svc.GetReview(reviewID)
+			if derr != nil {
+				return nil, tgt.ProjectID, reviewID, fmt.Errorf("未找到指定的审查记录 (reviewId=%s)", reviewID)
+			}
+			if det.Review.ProjectID != tgt.ProjectID {
+				return nil, tgt.ProjectID, reviewID, fmt.Errorf("无权绑定跨项目的审查记录 (reviewId=%s)", reviewID)
+			}
+			if commitSHA == "" {
+				commitSHA = strings.TrimSpace(det.Review.HeadCommit)
+			}
+		}
+		now := time.Now().UTC()
+		tid := defaultTenantStore.projectTenant(tgt.ProjectID)
+		run := AutoTestRun{
+			ID:           fmt.Sprintf("atr-local-%d", now.UnixNano()),
+			TenantID:     tid,
+			ProjectID:    tgt.ProjectID,
+			CaseID:       "local-mcp-verify",
+			CaseTitle:    title,
+			CaseRevision: 1,
+			Mode:         "local_verify",
+			EngineUsed:   "local-mcp-agent",
+			Status:       status,
+			DurationMs:   durationMs,
+			TokensUsed:   0,
+			TriggerBy:    actor,
+			ReviewID:     reviewID,
+			CommitSHA:    commitSHA,
+			StepResults: []AutoTestStepResult{
+				{
+					StepIndex:     1,
+					StepID:        "local-1",
+					Name:          title,
+					Action:        "local_command",
+					SelectorUsed:  firstNonEmpty(command, "local test suite"),
+					Status:        status,
+					DurationMs:    durationMs,
+					ActualSummary: firstNonEmpty(summary, "已由开发者本机 Agent 完成本地验证并回传"),
+				},
+			},
+			StartedAt:  now,
+			FinishedAt: now,
+		}
+		if err := defaultAutoTestStore.appendRun(run); err != nil {
+			return nil, tgt.ProjectID, "", fmt.Errorf("保存本地验证报告失败: %w", err)
+		}
+		return map[string]any{
+			"ok":        true,
+			"runId":     run.ID,
+			"projectId": run.ProjectID,
+			"status":    run.Status,
+			"engine":    run.EngineUsed,
+			"reviewId":  run.ReviewID,
+			"commitSha": run.CommitSHA,
+			"message":   "本地验证结果已成功回传至 Webuddy 云端证据中心（无需在服务端启动应用）。",
+		}, tgt.ProjectID, run.ID, nil
+
 	case "verify_get":
 		runID := strArg("runId")
 		if runID == "" {
@@ -1940,6 +2203,55 @@ func webuddyMCPv2ToolSpecs() []map[string]any {
 					"caseId":     map[string]any{"type": "string", "description": "列表模式下可选按用例 ID 过滤"},
 					"limit":      map[string]any{"type": "integer", "description": "列表模式下最大返回运行条数（默认 10）"},
 				},
+			},
+		},
+		{
+			"name":        "issue_create",
+			"description": "在 Webuddy 云端创建一条项目需求单（与网页工作台 Chatbox 建单同源），供团队跟踪、评审与沉淀。",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"projectId":   map[string]any{"type": "string", "description": "项目 ID（可留空并传 repoRemote 自动匹配）"},
+					"repoRemote":  map[string]any{"type": "string", "description": "本地 git remote URL"},
+					"title":       map[string]any{"type": "string", "description": "规范化需求标题"},
+					"description": map[string]any{"type": "string", "description": "需求背景、改动范围与验收标准"},
+					"kind":        map[string]any{"type": "string", "description": "requirement | bug | task"},
+					"priority":    map[string]any{"type": "string", "description": "low | medium | high"},
+					"workflowId":  map[string]any{"type": "string", "description": "可选绑定 SOP ID，留空自动使用项目默认 SOP"},
+				},
+				"required": []string{"title"},
+			},
+		},
+		{
+			"name":        "workbench_brief",
+			"description": "一键获取与 Webuddy 工作台 Chatbox 同源的上下文简报：一次性下发项目概况、目标/进行中需求、TMH 代码图谱摘要、团队共享经验与推荐 SOP 清单，并引导在本地机器完成构建与测试。",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"projectId":  map[string]any{"type": "string"},
+					"repoRemote": map[string]any{"type": "string"},
+					"issueId":    map[string]any{"type": "string", "description": "可选目标需求单号或 ID"},
+					"query":      map[string]any{"type": "string", "description": "可选口语化问题或关键词，用于精准检索 TMH 图谱与团队经验"},
+				},
+			},
+		},
+		{
+			"name":        "verify_report_local",
+			"description": "本地测试实证上报：开发者/Agent 在个人机器本地跑完单测、启动本地服务或完成 E2E 验证后，将命令、通过状态与日志摘要回传给 Webuddy Server（可选绑定 reviewId 写入三合一交付证据卡，无需在云端服务器启动应用）。",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"projectId":  map[string]any{"type": "string"},
+					"repoRemote": map[string]any{"type": "string"},
+					"title":      map[string]any{"type": "string", "description": "本次本地验证名称（如：本地单测 + 登录流程验证）"},
+					"command":    map[string]any{"type": "string", "description": "本地执行的命令（如 npm test / go test ./...）"},
+					"status":     map[string]any{"type": "string", "enum": []string{"passed", "failed"}},
+					"summary":    map[string]any{"type": "string", "description": "关键验证结果与输出摘要"},
+					"durationMs": map[string]any{"type": "integer", "description": "本地执行耗时（毫秒）"},
+					"reviewId":   map[string]any{"type": "string", "description": "可选关联代码审查 ID，直接点亮三合一证据卡"},
+					"commitSha":  map[string]any{"type": "string", "description": "可选本地测试对应的 Git Commit SHA"},
+				},
+				"required": []string{"status"},
 			},
 		},
 	}

@@ -327,11 +327,11 @@ func main() {
 		var k1 struct{ ID, Token string }
 		_ = json.Unmarshal(rK1.Body.Bytes(), &k1)
 
-		// A3: tools/list returns all 14 tools (project_list + skill_list/get + env_self_heal + issue_get + 9 orthogonal tools)
+		// A3: tools/list returns all 17 tools
 		listOut, _, listErr := callMCP(k1.Token, "Cursor", "tools/list", map[string]any{})
 		tools := listOut["result"].(map[string]any)["tools"].([]any)
-		if listErr || len(tools) != 14 {
-			t.Fatalf("A3 expected 14 tools, got err=%v len=%d", listErr, len(tools))
+		if listErr || len(tools) != 17 {
+			t.Fatalf("A3 expected 17 tools, got err=%v len=%d", listErr, len(tools))
 		}
 		// A3b: project_list discovers authorized projects + identity without manual ID lookup
 		_, plTxt, plErr := callMCP(k1.Token, "Cursor", "tools/call", map[string]any{

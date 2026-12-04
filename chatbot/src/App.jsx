@@ -912,15 +912,19 @@ export default function App() {
     closeMenu();
   }
   async function sendGroupNote() {
-    if (!chat.session?.id || !text.trim() || noteSending) return;
+    if (!chat.session?.id || (!text.trim() && !attachments.length) || noteSending) return;
     setNoteSending(true);
     try {
       const updated = await writeJSON(`${groupSessionPath(chat.session.id)}/note`, {
         content: text.trim(),
+        attachments: attachments.length ? attachments : undefined,
+        references: references.length ? references : undefined,
       });
       chat.setSession(updated);
       chat.refreshSessions?.();
       setText("");
+      setAttachments([]);
+      setReferences([]);
       clearDraftIfUnchanged(draftKey, draftSnapshot({ text, attachments, references }));
     } catch (err) {
       chat.setError?.(err?.message || "发送讨论消息失败");
@@ -935,8 +939,7 @@ export default function App() {
       chat.session?.mentionOnly &&
       forceAI !== true &&
       !hasAIMention(text, chat.users, references) &&
-      !attachments.length &&
-      text.trim()
+      (text.trim() || attachments.length > 0)
     ) {
       return sendGroupNote();
     }

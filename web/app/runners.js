@@ -189,7 +189,8 @@ function renderRunnersView(){
     let text='',warn=false;
     if(def){
       warn=def.status!=='online';
-      text=warn?'默认机器已离线，新任务会失败。请启动它或切回云端':`在 ${def.name||def.id} 上执行`;
+      const hasBackup=runners.some(r=>r.id!==def.id&&r.status==='online')||pool?.online>0;
+      text=warn?(hasBackup?'默认机器已离线 · 新任务将自动降级至在线备机/云端池':'默认机器已离线，请启动它或切回云端'):`在 ${def.name||def.id} 上执行`;
     }else if(pool?.configured){
       warn=!pool.online;
       text=pool.online?`云端执行 · ${pool.online} 台在线`:'云端暂无在线机器，新任务最多等待 10 分钟';

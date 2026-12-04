@@ -269,10 +269,11 @@ func (h *runnersHandlers) runnerDefault(c *gin.Context) {
 		poolConfigured, poolOnline = h.engine.CloudPoolStatus()
 	}
 	c.JSON(http.StatusOK, map[string]any{
-		"runnerId":  runnerID,
-		"runner":    runner,
-		"online":    found && runner.Status == domain.RunnerStatusOnline,
-		"cloudPool": map[string]any{"configured": poolConfigured, "online": poolOnline},
+		"runnerId":          runnerID,
+		"runner":            runner,
+		"online":            found && runner.Status == domain.RunnerStatusOnline,
+		"fallbackAvailable": poolOnline > 0,
+		"cloudPool":         map[string]any{"configured": poolConfigured, "online": poolOnline},
 		// minRunnerVersion lets the runners page disable「设为默认」with the
 		// same rule PUT /api/runners/default enforces.
 		"minRunnerVersion": domain.RunnerVersionDefaultSelection,

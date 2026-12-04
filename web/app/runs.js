@@ -1243,6 +1243,21 @@ async function mergeRunGitHubPR(runId,btn,withRelease=false){
     if(btn){btn.disabled=false;btn.textContent=orig}
   }
 }
+async function revertRunGitHubPR(runId,btn){
+  if(!runId||btn?.disabled)return;
+  if(!await afConfirm({title:'一键创建回滚 PR（后悔药）',message:'确认基于已合入的提交自动生成 Revert 分支并创建 GitHub 回滚 PR？（仅创建 PR，由你审阅后决定是否合入）',confirmText:'创建回滚 PR'}))return;
+  const orig=btn?btn.textContent:'';
+  if(btn){btn.disabled=true;btn.textContent='正在生成回滚 PR…'}
+  try{
+    const res=await api(`/api/runs/${encodeURIComponent(runId)}/revert-pr`,{method:'POST',body:'{}'});
+    toast(`已创建回滚 PR #${res?.prNumber||''}！`,'ok');
+    await Promise.all([refreshIssues(),refreshRuns(true)]).catch(()=>{});
+    if(state.activeRun?.id===runId)showRunDetail(runId);
+  }catch(err){
+    toast(err?.message||'创建回滚 PR 失败','err');
+    if(btn){btn.disabled=false;btn.textContent=orig}
+  }
+}
 async function markRunPatchDelivered(runId,btn){
   if(!runId||btn?.disabled)return;
   if(!await afConfirm({title:'确认补丁已交付闭环',message:'确认该代码补丁已在线下/内网仓库应用合入，并将关联需求标记为「已交付闭环」同时沉淀知识库？',confirmText:'确认已完成交付'}))return;
@@ -1300,9 +1315,11 @@ function deliveryReviewSummaryCardHTML(r,ctx,runProject){
   const issue=ctx?.issue;
   const prCreatedEv=[...events].reverse().find(e=>e.type==='autonomy.pr_created');
   const prMergedEv=[...events].reverse().find(e=>e.type==='autonomy.pr_merged');
+  const prRevertedEv=[...events].reverse().find(e=>e.type==='autonomy.pr_reverted');
   const releaseCreatedEv=[...events].reverse().find(e=>e.type==='autonomy.release_created');
   const prFailedEv=[...events].reverse().find(e=>e.type==='autonomy.pr_failed');
   const evPrUrl=prCreatedEv?.message?.match(/https:\/\/github\.com\/[^\s]+/)?.[0]||'';
+  const revertPrUrl=prRevertedEv?.message?.match(/https:\/\/github\.com\/[^\s]+/)?.[0]||'';
   const releaseUrl=releaseCreatedEv?.message?.match(/https:\/\/github\.com\/[^\s]+/)?.[0]||'';
   const prUrl=String(evPrUrl||issue?.deliveryMrUrl||(issue?.deliveryMrs||[])[0]?.url||'').trim();
   const isHttpPR=/^https?:\/\//i.test(prUrl);
@@ -1312,11 +1329,14 @@ function deliveryReviewSummaryCardHTML(r,ctx,runProject){
   const hasNonEmptyPatch=Boolean(patchArtifact&&(Number(patchArtifact.size)||0)>32);
   const prFailed=!isHttpPR&&!!prFailedEv;
   const releaseBadge=releaseUrl?`<a class="button ghost small" href="${escapeHTML(releaseUrl)}" target="_blank" rel="noopener noreferrer">🏷 查看已发版 Release</a>`:'';
+  const revertAction=revertPrUrl
+    ? `<a class="button ghost small" href="${escapeHTML(revertPrUrl)}" target="_blank" rel="noopener noreferrer">⏪ 查看回滚 PR</a>`
+    : `<button type="button" class="button ghost small" data-revert-github-pr="${escapeHTML(r.id)}" title="若合并上线后发现问题，一键生成 Revert PR 回滚">⏪ 一键回滚 PR</button>`;
   const prAction=isHttpPR
     ? (`<a class="button ${prMerged?'ghost':'primary'} small" href="${escapeHTML(prUrl)}" target="_blank" rel="noopener noreferrer">🔗 ${prMerged?'查看已合入 PR':'查看并审阅 GitHub PR'}${prNum?' #'+escapeHTML(prNum):''}</a>`
       + (!prMerged
         ? `<button type="button" class="button primary small" data-merge-github-pr="${escapeHTML(r.id)}">✅ 一键合入 PR${prNum?' #'+escapeHTML(prNum):''}</button><button type="button" class="button ghost small" data-merge-release-pr="${escapeHTML(r.id)}" title="可选功能：合入 PR 后自动创建 GitHub Release 并生成版本说明">🚀 合入并自动发版</button>`
-        : `<span class="callout-badge" style="background:#059669;color:#fff">✅ PR 已合入</span>${releaseBadge}`))
+        : `<span class="callout-badge" style="background:#059669;color:#fff">✅ PR 已合入</span>${releaseBadge}${revertAction}`))
     : (isGitHubRepo&&hasNonEmptyPatch
       ? `<button type="button" class="button primary small" data-create-github-pr="${escapeHTML(r.id)}">${prFailed?'🔄 重试创建 GitHub PR':'🚀 一键创建 GitHub PR'}</button>`
       : (prMerged
@@ -1426,6 +1446,7 @@ function renderRunDetail(r){
   host.querySelectorAll('[data-create-github-pr]').forEach(b=>b.onclick=()=>createRunGitHubPR(b.dataset.createGithubPr,b));
   host.querySelectorAll('[data-merge-github-pr]').forEach(b=>b.onclick=()=>mergeRunGitHubPR(b.dataset.mergeGithubPr,b,false));
   host.querySelectorAll('[data-merge-release-pr]').forEach(b=>b.onclick=()=>mergeRunGitHubPR(b.dataset.mergeReleasePr,b,true));
+  host.querySelectorAll('[data-revert-github-pr]').forEach(b=>b.onclick=()=>revertRunGitHubPR(b.dataset.revertGithubPr,b));
   host.querySelectorAll('[data-mark-patch-delivered]').forEach(b=>b.onclick=()=>markRunPatchDelivered(b.dataset.markPatchDelivered,b));
   host.querySelectorAll('[data-reject-failed]').forEach(b=>b.onclick=()=>rejectFailedNodeToUpstream(b.dataset.rejectFailed,b.dataset.node,b));
   host.querySelectorAll('[data-reject-target]').forEach(sel=>sel.onchange=()=>{const root=sel.closest('[data-human-context-root]');const btn=root?.querySelector('[data-reject-failed]');if(btn){btn.dataset.target=sel.value;const label=(sel.options[sel.selectedIndex]?.textContent||'').replace(/^打回：/,'');btn.textContent=`带着失败意见打回「${label||sel.value}」修复`}});
