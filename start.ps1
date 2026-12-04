@@ -55,12 +55,33 @@ function New-RandomHex([int]$Bytes = 24) {
   return ([BitConverter]::ToString($buf) -replace '-', '').ToLowerInvariant()
 }
 
+function Invoke-DockerQuiet([string[]]$ArgsList) {
+  $prev = $ErrorActionPreference
+  $ErrorActionPreference = "Continue"
+  try {
+    & docker @ArgsList 2>&1 | Out-Null
+    return $LASTEXITCODE
+  } finally {
+    $ErrorActionPreference = $prev
+  }
+}
+
+function Invoke-DockerLive([string[]]$ArgsList) {
+  $prev = $ErrorActionPreference
+  $ErrorActionPreference = "Continue"
+  try {
+    & docker @ArgsList
+    return $LASTEXITCODE
+  } finally {
+    $ErrorActionPreference = $prev
+  }
+}
+
 function Ensure-DockerReady {
   if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
     Fail "Docker is not installed. Please install Docker Desktop for Windows (https://docs.docker.com/desktop/setup/install/windows-install/) and rerun .\start.ps1."
   }
-  $null = & docker info 2>$null
-  if ($LASTEXITCODE -ne 0) {
+  if ((Invoke-DockerQuiet @("info")) -ne 0) {
     $desktopExe = Join-Path $env:ProgramFiles "Docker\Docker\Docker Desktop.exe"
     if (Test-Path $desktopExe) {
       Write-Step "Starting Docker Desktop..."
@@ -68,8 +89,7 @@ function Ensure-DockerReady {
       $ready = $false
       for ($i = 0; $i -lt 45; $i++) {
         Start-Sleep -Seconds 2
-        $null = & docker info 2>$null
-        if ($LASTEXITCODE -eq 0) { $ready = $true; break }
+        if ((Invoke-DockerQuiet @("info")) -eq 0) { $ready = $true; break }
       }
       if (-not $ready) {
         Fail "Docker Desktop did not become ready in time. Please open Docker Desktop, wait until it shows Running, and rerun .\start.ps1."
@@ -78,8 +98,7 @@ function Ensure-DockerReady {
       Fail "Docker daemon is not running. Please start Docker Desktop and rerun .\start.ps1."
     }
   }
-  $null = & docker compose version 2>$null
-  if ($LASTEXITCODE -ne 0) {
+  if ((Invoke-DockerQuiet @("compose", "version")) -ne 0) {
     Fail "docker compose plugin is unavailable. Please update Docker Desktop and rerun .\start.ps1."
   }
 }
@@ -174,9 +193,9 @@ function Invoke-Compose {
   } else {
     $env:COMPOSE_FILE = "compose.yaml;compose.windows.yaml"
   }
-  & docker compose --profile platform @ArgsList
-  if ($LASTEXITCODE -ne 0) {
-    Fail "docker compose $($ArgsList -join ' ') failed (exit code $LASTEXITCODE)."
+  $code = Invoke-DockerLive (@("compose", "--profile", "platform") + $ArgsList)
+  if ($code -ne 0) {
+    Fail "docker compose $($ArgsList -join ' ') failed (exit code $code)."
   }
 }
 
@@ -218,8 +237,7 @@ function Pull-PublishedImageWithMirror([hashtable]$Cfg, [string]$Policy = "missi
   }
 
   if ($Policy -eq "missing") {
-    $null = & docker image inspect $img 2>$null
-    if ($LASTEXITCODE -eq 0) {
+    if ((Invoke-DockerQuiet @("image", "inspect", $img)) -eq 0) {
       Write-Host "Using existing local image: $img"
       return
     }
@@ -227,8 +245,7 @@ function Pull-PublishedImageWithMirror([hashtable]$Cfg, [string]$Policy = "missi
 
   if (-not $img.StartsWith("ghcr.io/")) {
     Write-Step "Pulling $img ..."
-    & docker pull $img
-    if ($LASTEXITCODE -ne 0) { Fail "Failed to pull $img." }
+    if ((Invoke-DockerLive @("pull", $img)) -ne 0) { Fail "Failed to pull $img." }
     return
   }
 
@@ -248,17 +265,14 @@ function Pull-PublishedImageWithMirror([hashtable]$Cfg, [string]$Policy = "missi
   if ($mirror -ne "ghcr.io") {
     $mirroredImg = $mirror + $img.Substring("ghcr.io".Length)
     Write-Step "Pulling $mirroredImg (mirror for $img) ..."
-    & docker pull $mirroredImg
-    if ($LASTEXITCODE -eq 0) {
-      & docker tag $mirroredImg $img
-      if ($LASTEXITCODE -eq 0) { return }
+    if ((Invoke-DockerLive @("pull", $mirroredImg)) -eq 0) {
+      if ((Invoke-DockerQuiet @("tag", $mirroredImg, $img)) -eq 0) { return }
     }
     Write-Host "Mirror pull failed, falling back to $img ..." -ForegroundColor Yellow
   }
 
   Write-Step "Pulling $img ..."
-  & docker pull $img
-  if ($LASTEXITCODE -ne 0) {
+  if ((Invoke-DockerLive @("pull", $img)) -ne 0) {
     Fail "Could not pull $img. You can retry with `$env:MIRROR='ghcr.nju.edu.cn'; .\start.ps1 or build from source with .\start.ps1 dev."
   }
 }
@@ -371,7 +385,10 @@ function Install-Or-Start([bool]$BuildFromSource = $false) {
   $port = [int]$cfg["AGENTFLOW_HTTP_PORT"]
   $env:COMPOSE_PATH_SEPARATOR = ";"
   $env:COMPOSE_FILE = $cfg["COMPOSE_FILE"]
-  $runningServices = (& docker compose --profile platform ps --status running --services 2>$null)
+  $prevEap = $ErrorActionPreference
+  $ErrorActionPreference = "Continue"
+  $runningServices = @(& docker compose --profile platform ps --status running --services 2>$null)
+  $ErrorActionPreference = $prevEap
   if (($runningServices -notcontains "platform") -and (Test-PortInUse $port)) {
     Fail "Port $port is already in use. Edit AGENTFLOW_HTTP_PORT in .env to a free port and rerun .\start.ps1."
   }
