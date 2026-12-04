@@ -389,6 +389,32 @@ func (s *tenantStore) userTenantRole(tenantID string, userID int64) (string, boo
 	return tenantMemberRole(t, userID)
 }
 
+func (s *tenantStore) upsertMember(tenantID string, userID int64, role string) error {
+	s.ensureLoaded()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tid := strings.TrimSpace(tenantID)
+	t, ok := s.state.Tenants[tid]
+	if !ok {
+		return fmt.Errorf("租户 %q 不存在", tid)
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	found := false
+	for i := range t.Members {
+		if t.Members[i].UserID == userID {
+			t.Members[i].Role = role
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Members = append(t.Members, TenantMember{UserID: userID, Role: role, JoinedAt: now})
+	}
+	t.UpdatedAt = now
+	s.state.Tenants[tid] = t
+	return s.saveLocked()
+}
+
 func (s *tenantStore) presetSOPEnabledInTenant(tenantID, workflowID string) bool {
 	t, ok := s.getTenant(tenantID)
 	if !ok {

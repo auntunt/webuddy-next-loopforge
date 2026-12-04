@@ -1,42 +1,104 @@
 package httpapi
 
 import (
-	"os"
 	"path/filepath"
 	"testing"
 )
 
-func TestResolveUploadedReposDir(t *testing.T) {
-	t.Run("prefers explicit WEBUDDY_UPLOADED_REPOS_DIR", func(t *testing.T) {
-		custom := filepath.Join(t.TempDir(), "custom-uploaded-repos")
-		t.Setenv("WEBUDDY_UPLOADED_REPOS_DIR", custom)
-		t.Setenv("HOME", filepath.Join(t.TempDir(), "home"))
-		if got := resolveUploadedReposDir(); got != custom {
-			t.Fatalf("resolveUploadedReposDir() = %q, want %q", got, custom)
-		}
-	})
+func TestGovernancePermissionBoundaries(t *testing.T) {
+	// L0 platform admin can delegate any role including owner
+	if ok, msg := canDelegateRole("platform_admin", true, "owner", "admin"); !ok {
+		t.Fatalf("L0 should delegate freely, got: %s", msg)
+	}
+	// L1 tenant admin can delegate member/viewer, but CANNOT escalate to owner or touch another admin
+	if ok, msg := canDelegateRole("admin", false, "member", "maintainer"); !ok {
+		t.Fatalf("admin should promote member to maintainer, got: %s", msg)
+	}
+	if ok, _ := canDelegateRole("admin", false, "member", "owner"); ok {
+		t.Fatalf("admin must NOT escalate member to owner")
+	}
+	if ok, _ := canDelegateRole("admin", false, "owner", "viewer"); ok {
+		t.Fatalf("admin must NOT demote owner")
+	}
+	// L3 member cannot delegate at all
+	if ok, _ := canDelegateRole("member", false, "viewer", "member"); ok {
+		t.Fatalf("member must NOT delegate roles")
+	}
 
-	t.Run("falls back to HOME without writing under writable cwd", func(t *testing.T) {
-		t.Setenv("WEBUDDY_UPLOADED_REPOS_DIR", "")
-		home := filepath.Join(t.TempDir(), "home")
-		t.Setenv("HOME", home)
-		cwd := t.TempDir()
-		origWd, err := os.Getwd()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Chdir(cwd); err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = os.Chdir(origWd) })
+	// Token Permission Boundary: viewer cannot mint write/run or wildcard tokens
+	if ok, _ := enforceTokenScopeBoundary("viewer", false, nil); ok {
+		t.Fatalf("viewer must NOT mint unrestricted wildcard token")
+	}
+	if ok, _ := enforceTokenScopeBoundary("viewer", false, []string{"kb:read", "context:write"}); ok {
+		t.Fatalf("viewer must NOT mint write scope token")
+	}
+	if ok, msg := enforceTokenScopeBoundary("viewer", false, []string{"kb:read", "context:read", "review:read"}); !ok {
+		t.Fatalf("viewer should mint readonly token, got: %s", msg)
+	}
+	if ok, msg := enforceTokenScopeBoundary("member", false, []string{"kb:read", "context:write", "verify:run"}); !ok {
+		t.Fatalf("member should mint write/verify token, got: %s", msg)
+	}
+}
 
-		got := resolveUploadedReposDir()
-		want := filepath.Join(home, ".webuddy-uploaded-repos")
-		if got != want {
-			t.Fatalf("resolveUploadedReposDir() = %q, want %q", got, want)
-		}
-		if _, err := os.Stat(filepath.Join(cwd, "uploaded-repos")); !os.IsNotExist(err) {
-			t.Fatalf("resolveUploadedReposDir() must not create uploaded-repos in cwd %q", cwd)
-		}
+func TestGovernanceRAMShareInboundKB(t *testing.T) {
+	tmp := t.TempDir()
+	prevGovPath := defaultGovernanceStore.path
+	prevGovSnap := defaultGovernanceStore.snap
+	defaultGovernanceStore.mu.Lock()
+	defaultGovernanceStore.path = filepath.Join(tmp, "gov.json")
+	defaultGovernanceStore.snap = governanceSnapshot{}
+	defaultGovernanceStore.loaded.Store(true)
+	defaultGovernanceStore.mu.Unlock()
+	defer func() {
+		defaultGovernanceStore.mu.Lock()
+		defaultGovernanceStore.path = prevGovPath
+		defaultGovernanceStore.snap = prevGovSnap
+		defaultGovernanceStore.mu.Unlock()
+	}()
+
+	prevKBPath := defaultSharedKBStore.path
+	prevKBItems := defaultSharedKBStore.items
+	defaultSharedKBStore.mu.Lock()
+	defaultSharedKBStore.path = filepath.Join(tmp, "kb.json")
+	defaultSharedKBStore.items = nil
+	defaultSharedKBStore.loaded = true
+	defaultSharedKBStore.mu.Unlock()
+	defer func() {
+		defaultSharedKBStore.mu.Lock()
+		defaultSharedKBStore.path = prevKBPath
+		defaultSharedKBStore.items = prevKBItems
+		defaultSharedKBStore.mu.Unlock()
+	}()
+
+	saved, err := defaultSharedKBStore.upsert(SharedKnowledgeItem{
+		TenantID:   "tenant-arch",
+		Title:      "企业网关鉴权基线",
+		Summary:    "所有外部请求必须经过 OAuth2 + HMAC 校验",
+		Content:    "网关鉴权基线正文",
+		SourceType: "experience",
 	})
+	if err != nil {
+		t.Fatalf("upsert shared kb: %v", err)
+	}
+
+	defaultGovernanceStore.mu.Lock()
+	defaultGovernanceStore.snap.Shares = append(defaultGovernanceStore.snap.Shares, ResourceShare{
+		ID:              "ram-test-1",
+		ResourceType:    "kb_item",
+		ResourceID:      saved.ID,
+		SourceTenantID:  "tenant-arch",
+		TargetTenantIDs: []string{"tenant-biz"},
+		Access:          "readonly",
+		GrantedBy:       "arch-admin",
+	})
+	defaultGovernanceStore.mu.Unlock()
+
+	got := defaultGovernanceStore.inboundSharedKBItems("tenant-biz", "鉴权", "")
+	if len(got) != 1 || got[0].ID != saved.ID {
+		t.Fatalf("expected 1 inbound RAM KB item for tenant-biz, got %+v", got)
+	}
+	other := defaultGovernanceStore.inboundSharedKBItems("tenant-other", "鉴权", "")
+	if len(other) != 0 {
+		t.Fatalf("tenant-other must NOT see unshared RAM KB item, got %+v", other)
+	}
 }

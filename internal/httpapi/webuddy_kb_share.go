@@ -421,11 +421,18 @@ func (s *sharedKBStore) remove(tenantID, id string) bool {
 // GET /api/webuddy/kb/shared?q=...&sourceType=...
 func (h *webuddyEnvHandlers) listSharedKB(c *gin.Context) {
 	tid := h.currentActiveTenant(c.Request)
-	items := defaultSharedKBStore.list(tid, c.Query("q"), c.Query("sourceType"))
+	q := c.Query("q")
+	st := c.Query("sourceType")
+	items := defaultSharedKBStore.list(tid, q, st)
+	inbound := defaultGovernanceStore.inboundSharedKBItems(tid, q, st)
+	if len(inbound) > 0 {
+		items = append(items, inbound...)
+	}
 	c.JSON(http.StatusOK, gin.H{
-		"ok":       true,
-		"tenantId": tid,
-		"items":    items,
+		"ok":           true,
+		"tenantId":     tid,
+		"items":        items,
+		"inboundCount": len(inbound),
 	})
 }
 

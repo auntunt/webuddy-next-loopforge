@@ -104,3 +104,10 @@
 - `GET  /api/webuddy/kb/overview` / `POST /api/webuddy/kb/scan` / `POST /api/webuddy/kb/chain`
 - `GET  /api/webuddy/kb/shared` / `POST /api/webuddy/kb/shared`
 - `POST /api/webuddy/preview/start` / `POST /api/webuddy/preview/stop`
+
+### 类 AWS 分级权限治理、跨租户 RAM 分享与 SOP/Skill 版本发布（Governance）
+- `POST /api/webuddy/governance/delegate` — 按 Permission Boundary 向下级委派角色（严禁越权授予高于自身或同级/上级成员权限）
+- `GET  /api/webuddy/governance/shares` / `POST /api/webuddy/governance/shares` / `DELETE /api/webuddy/governance/shares/:id` — 类 AWS RAM 跨租户只读分享（支持 `kb_item` / `kb_project` / `sop` / `skill`）
+- `GET  /api/webuddy/governance/sop-releases` / `POST /api/webuddy/governance/sop-releases` / `POST /api/webuddy/governance/sop-releases/:id/approve` — SOP / Skill 版本提审与管理员审批发布（不可变 `v1/v2`）
+- `PUT  /api/webuddy/governance/sop-pins` — 项目级绑定 `pinned`（锁定版本）或 `latest`（跟随最新）引用模式
+- `GET  /api/webuddy/governance/audit` — 权限委派、跨租户分享与发布审批治理审计台账

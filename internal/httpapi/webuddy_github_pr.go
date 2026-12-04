@@ -42,7 +42,11 @@ func (h *runsHandlers) createGitHubPR(c *gin.Context) {
 	if u, ok := h.requestUser(c.Request, true); ok && u != nil {
 		actorUID = u.ID
 	}
-	mr, err := h.deps.createGitHubPRFromRunPatch(c.Request.Context(), runID, actorUID)
+	var reqBody struct {
+		RepositoryID string `json:"repositoryId"`
+	}
+	_ = c.ShouldBindJSON(&reqBody)
+	mr, err := h.deps.createGitHubPRFromRunPatchForRepo(c.Request.Context(), runID, actorUID, strings.TrimSpace(reqBody.RepositoryID))
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
@@ -121,6 +125,10 @@ func latestRunUnifiedDiff(run domain.Run, repoDir string) string {
 // createGitHubPRFromRunPatch materializes a Runner's repository-patch onto a clean
 // GitHub branch from the control plane and opens (or reuses) a real GitHub Pull Request.
 func (d *deps) createGitHubPRFromRunPatch(ctx context.Context, runID string, actorUID int64) (domain.DeliveryMR, error) {
+	return d.createGitHubPRFromRunPatchForRepo(ctx, runID, actorUID, "")
+}
+
+func (d *deps) createGitHubPRFromRunPatchForRepo(ctx context.Context, runID string, actorUID int64, targetRepoID string) (domain.DeliveryMR, error) {
 	if d == nil || d.repo == nil {
 		return domain.DeliveryMR{}, errors.New("服务未就绪")
 	}
@@ -158,6 +166,9 @@ func (d *deps) createGitHubPRFromRunPatch(ctx context.Context, runID string, act
 	var targetRC domain.RepositoryContext
 	var ghOwner, ghRepo string
 	for _, rc := range run.RepositoryContexts() {
+		if targetRepoID != "" && rc.RepositoryID != targetRepoID && !strings.EqualFold(rc.Name, targetRepoID) {
+			continue
+		}
 		if o, r, ok := parseGitHubOwnerRepo(rc); ok {
 			targetRC, ghOwner, ghRepo = rc, o, r
 			break
@@ -166,6 +177,9 @@ func (d *deps) createGitHubPRFromRunPatch(ctx context.Context, runID string, act
 	if ghOwner == "" && pid != "" {
 		for _, r := range d.repo.Repositories() {
 			if r.ProjectID != pid {
+				continue
+			}
+			if targetRepoID != "" && r.ID != targetRepoID && !strings.EqualFold(r.Name, targetRepoID) {
 				continue
 			}
 			rc := domain.RepositoryContext{
@@ -485,10 +499,12 @@ func (h *runsHandlers) mergeGitHubPR(c *gin.Context) {
 		return
 	}
 	var reqBody struct {
-		AutoRelease bool   `json:"autoRelease"`
-		ReleaseTag  string `json:"releaseTag"`
-		ReleaseName string `json:"releaseName"`
-		ForceMerge  bool   `json:"forceMerge"`
+		AutoRelease  bool   `json:"autoRelease"`
+		ReleaseTag   string `json:"releaseTag"`
+		ReleaseName  string `json:"releaseName"`
+		ForceMerge   bool   `json:"forceMerge"`
+		RepositoryID string `json:"repositoryId"`
+		PRURL        string `json:"prUrl"`
 	}
 	_ = c.ShouldBindJSON(&reqBody)
 
@@ -514,9 +530,27 @@ func (h *runsHandlers) mergeGitHubPR(c *gin.Context) {
 		}
 	}
 
-	prURL := ""
-	if hasIssue {
-		prURL = strings.TrimSpace(issue.DeliveryMRURL)
+	prURL := strings.TrimSpace(reqBody.PRURL)
+	if prURL == "" && hasIssue {
+		if reqBody.RepositoryID != "" {
+			for _, m := range issue.DeliveryMRs {
+				if m.RepositoryID == reqBody.RepositoryID && strings.TrimSpace(m.URL) != "" {
+					prURL = strings.TrimSpace(m.URL)
+					break
+				}
+			}
+		}
+		if prURL == "" {
+			for _, m := range issue.DeliveryMRs {
+				if !strings.EqualFold(m.State, "merged") && strings.TrimSpace(m.URL) != "" {
+					prURL = strings.TrimSpace(m.URL)
+					break
+				}
+			}
+		}
+		if prURL == "" {
+			prURL = strings.TrimSpace(issue.DeliveryMRURL)
+		}
 	}
 	if prURL == "" {
 		for _, ev := range run.Events {
@@ -585,8 +619,19 @@ func (h *runsHandlers) mergeGitHubPR(c *gin.Context) {
 		return
 	}
 	if hasIssue {
-		mr := domain.DeliveryMR{URL: prURL, State: "merged"}
-		_ = h.repo.MarkIssueDeliveredFromSOPMRs(issue.ID, []domain.DeliveryMR{mr}, time.Now().UTC())
+		updatedMRs := make([]domain.DeliveryMR, 0, len(issue.DeliveryMRs)+1)
+		matched := false
+		for _, existing := range issue.DeliveryMRs {
+			if strings.EqualFold(strings.TrimSpace(existing.URL), prURL) {
+				existing.State = "merged"
+				matched = true
+			}
+			updatedMRs = append(updatedMRs, existing)
+		}
+		if !matched {
+			updatedMRs = append(updatedMRs, domain.DeliveryMR{RepositoryID: strings.TrimSpace(reqBody.RepositoryID), URL: prURL, State: "merged"})
+		}
+		_ = h.repo.MarkIssueDeliveredFromSOPMRs(issue.ID, updatedMRs, time.Now().UTC())
 	}
 	h.engine.AppendRunEventIfGeneration(runID, "", 0, "autonomy.pr_merged", "✅ 已在 Webuddy 站内一键合入 GitHub PR #"+prNum+"，并自动触发知识库增量同步："+prURL)
 
@@ -720,9 +765,32 @@ func (h *runsHandlers) revertGitHubPR(c *gin.Context) {
 	if authRequired() && pid != "" && !h.requireProjectWriter(c, pid) {
 		return
 	}
-	prURL := ""
-	if hasIssue {
-		prURL = strings.TrimSpace(issue.DeliveryMRURL)
+	var reqBody struct {
+		RepositoryID string `json:"repositoryId"`
+		PRURL        string `json:"prUrl"`
+	}
+	_ = c.ShouldBindJSON(&reqBody)
+	prURL := strings.TrimSpace(reqBody.PRURL)
+	if prURL == "" && hasIssue {
+		if reqBody.RepositoryID != "" {
+			for _, m := range issue.DeliveryMRs {
+				if m.RepositoryID == reqBody.RepositoryID && strings.TrimSpace(m.URL) != "" {
+					prURL = strings.TrimSpace(m.URL)
+					break
+				}
+			}
+		}
+		if prURL == "" {
+			for _, m := range issue.DeliveryMRs {
+				if !strings.EqualFold(m.State, "merged") && strings.TrimSpace(m.URL) != "" {
+					prURL = strings.TrimSpace(m.URL)
+					break
+				}
+			}
+		}
+		if prURL == "" {
+			prURL = strings.TrimSpace(issue.DeliveryMRURL)
+		}
 	}
 	if prURL == "" {
 		for _, ev := range run.Events {

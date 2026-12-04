@@ -323,6 +323,14 @@ func (h *tokenHandlers) authTokens(c *gin.Context) {
 			c.JSON(http.StatusBadRequest, map[string]string{"error": "有效期必须在 1 到 365 天之间"})
 			return
 		}
+		isAdmin := h.isPlatformAdmin(c.Request)
+		activeTID := defaultTenantStore.activeTenantForUser(user.ID, isAdmin)
+		if role, in := defaultTenantStore.userTenantRole(activeTID, user.ID); in && !isAdmin {
+			if okBound, reason := enforceTokenScopeBoundary(role, isAdmin, input.Scopes); !okBound {
+				c.JSON(http.StatusForbidden, map[string]string{"error": reason})
+				return
+			}
+		}
 		plain, err := newAPIToken()
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, map[string]string{"error": "生成 Token 失败"})
