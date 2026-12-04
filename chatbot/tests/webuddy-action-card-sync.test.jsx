@@ -101,8 +101,8 @@ test("IssueConfirmCard hydrates existing project issue and running SOP on fresh 
   expect(screen.getAllByText(/SOP 执行中/).length).toBeGreaterThan(0);
   expect(screen.getByRole("button", { name: /查看 SOP 运行进度/ })).toBeInTheDocument();
   expect(screen.getByRole("button", { name: /前往需求列表查看/ })).toBeInTheDocument();
-  expect(screen.queryByRole("button", { name: /确认这是需求并建单/ })).not.toBeInTheDocument();
-  expect(screen.queryByRole("button", { name: /建单并立即按 SOP 执行/ })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: /先记下来，稍后再做/ })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: /确认，让 AI 开始做/ })).not.toBeInTheDocument();
 });
 
 test("IssueConfirmCard updates live status when parent shell forwards webuddy-sse-event", async () => {
@@ -227,7 +227,7 @@ test("deduplicates project fetches across sibling cards and syncs edited-title s
   );
 
   await waitFor(() => {
-    expect(screen.getAllByRole("button", { name: /建单并立即按 SOP 执行/ }).length).toBe(2);
+    expect(screen.getAllByRole("button", { name: /确认，让 AI 开始做/ }).length).toBe(2);
   });
   expect(bootstrapCalls).toBe(1);
   expect(issueListCalls).toBe(1);
@@ -236,7 +236,7 @@ test("deduplicates project fetches across sibling cards and syncs edited-title s
   // User edits title before submitting on the first card
   const inputs = screen.getAllByPlaceholderText("输入规范化需求标题...");
   fireEvent.change(inputs[0], { target: { value: "用户手工改后的需求标题" } });
-  fireEvent.click(screen.getAllByRole("button", { name: /建单并立即按 SOP 执行/ })[0]);
+  fireEvent.click(screen.getAllByRole("button", { name: /确认，让 AI 开始做/ })[0]);
 
   await waitFor(() => {
     // Both sibling cards transition immediately to synced state
@@ -288,7 +288,7 @@ test("shows synced active project SOP banner on pending card when another SOP is
   expect(banner.textContent).toContain("pstack · 小步迭代与实证交付 SOP");
   expect(banner.textContent).toContain("SOP 执行中");
   // Still allows creating this distinct requirement
-  expect(screen.getByRole("button", { name: /确认这是需求并建单/ })).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: /先记下来，稍后再做/ })).toBeInTheDocument();
 });
 
 test("SopConfirmCard hydrates published SOP and active run from project state", async () => {

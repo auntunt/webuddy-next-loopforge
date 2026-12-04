@@ -106,7 +106,10 @@ jobs:
           python3 webuddy_core/test_polyglot_structure.py
 
       - name: Build and test the chatbot frontend embedded by the platform binary
-        run: bash scripts/build-chatbot.sh
+        run: |
+          npm --prefix chatbot ci --include=dev --no-audit --no-fund
+          npm --prefix chatbot run build
+          npx --prefix chatbot vitest run tests/webuddy-action-card-sync.test.jsx
 
       - name: Go vet and core Webuddy verification tests
         run: |

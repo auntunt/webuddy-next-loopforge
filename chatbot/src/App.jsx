@@ -680,7 +680,14 @@ export default function App() {
   // new conversation with the requirement already @-mentioned. It waits for
   // the new conversation's draft to load so the draft does not overwrite it.
   const [proMode, setProMode] = useState(() => {
-    try { return localStorage.getItem("webuddy.uiMode") === "pro"; } catch { return false; }
+    try {
+      const saved = localStorage.getItem("webuddy.uiMode");
+      if (saved === "pro") return true;
+      if (saved === "simple") return false;
+      return typeof window !== "undefined" && window.parent === window;
+    } catch {
+      return false;
+    }
   });
   useEffect(() => {
     const listener = (event) => {
