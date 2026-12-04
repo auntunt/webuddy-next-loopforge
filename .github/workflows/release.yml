@@ -109,7 +109,7 @@ jobs:
         run: |
           npm --prefix chatbot ci --include=dev --no-audit --no-fund
           npm --prefix chatbot run build
-          npx --prefix chatbot vitest run tests/webuddy-action-card-sync.test.jsx
+          (cd chatbot && npx vitest run tests/webuddy-action-card-sync.test.jsx)
 
       - name: Go vet and core Webuddy verification tests
         run: |
