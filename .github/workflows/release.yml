@@ -176,6 +176,17 @@ jobs:
       - if: failure()
         run: docker compose logs platform | tail -200
 
+      - name: Package Windows native bundle (zero git-clone)
+        shell: bash
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          mkdir -p /tmp/release-assets/webuddy-v${VERSION}
+          cp start.ps1 compose.yaml compose.windows.yaml README.md README.en.md /tmp/release-assets/webuddy-v${VERSION}/
+          cp -r migrations /tmp/release-assets/webuddy-v${VERSION}/
+          (cd /tmp/release-assets && zip -qr "/tmp/release-assets/webuddy-windows-v${VERSION}.zip" "webuddy-v${VERSION}")
+          ls -lh "/tmp/release-assets/webuddy-windows-v${VERSION}.zip"
+
       - name: Create or update GitHub Release
         shell: bash
         env:
@@ -186,8 +197,22 @@ jobs:
           DIGEST: ${{ steps.push.outputs.digest }}
           PRERELEASE: ${{ needs.verify.outputs.prerelease }}
         run: |
+          win_zip="/tmp/release-assets/webuddy-windows-v${VERSION}.zip"
           notes="$(cat <<EOF
           ## 快速安装（Quick Install）
+
+          ### Windows 原生（PowerShell + Docker Desktop，免 \`git clone\`、免 WSL）
+
+          直接下载下方附件 \`webuddy-windows-v${VERSION}.zip\` 解压，或在 **PowerShell** 一行拉取解压并启动：
+
+          \`\`\`powershell
+          irm https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/webuddy-windows-v${VERSION}.zip -OutFile webuddy.zip
+          Expand-Archive webuddy.zip -DestinationPath .\webuddy -Force
+          cd .\webuddy\webuddy-v${VERSION}
+          powershell -ExecutionPolicy Bypass -File .\start.ps1
+          \`\`\`
+
+          ### Linux / macOS
 
           \`\`\`bash
           git clone --branch ${TAG} https://github.com/${GITHUB_REPOSITORY}.git
@@ -219,6 +244,7 @@ jobs:
           )"
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release edit "${TAG}" --notes "${notes}"
+            gh release upload "${TAG}" "${win_zip}" --clobber
             echo "Release ${TAG} updated; image republished"
             exit 0
           fi
@@ -228,4 +254,4 @@ jobs:
           else
             release_args+=(--latest)
           fi
-          gh release create "${TAG}" "${release_args[@]}"
+          gh release create "${TAG}" "${win_zip}" "${release_args[@]}"
