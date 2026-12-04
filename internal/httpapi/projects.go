@@ -280,9 +280,23 @@ func (h *projectsHandlers) deleteProject(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "项目不存在或已删除"})
 		return
 	}
+	force := strings.EqualFold(strings.TrimSpace(c.Query("force")), "true") || strings.TrimSpace(c.Query("force")) == "1"
 	if blockers := h.projectDeleteBlockers(p.ID); len(blockers) > 0 {
-		c.JSON(http.StatusConflict, gin.H{"error": "项目「" + p.Name + "」还有" + strings.Join(blockers, "、") + "，请先停止后再删除"})
-		return
+		if !force {
+			c.JSON(http.StatusConflict, gin.H{
+				"error":    "项目「" + p.Name + "」还有" + strings.Join(blockers, "、") + "，请先停止后再删除",
+				"code":     "project_delete_blocked",
+				"canForce": "true",
+			})
+			return
+		}
+		if err := h.forceStopProjectBlockers(p.ID, true); err != nil {
+			respond(c, err)
+			return
+		}
+	} else {
+		// Automatically close any lingering background chat workspaces attached to this project.
+		_ = h.forceStopProjectBlockers(p.ID, false)
 	}
 	now := time.Now().UTC()
 	if err := h.repo.SetProjectArchived(p.ID, &now, uid); err != nil {
@@ -337,9 +351,13 @@ func (h *projectsHandlers) projectDeleteBlockers(projectID string) []string {
 	}
 	active := 0
 	for _, run := range h.repo.FilterRunsByProject(runs, projectID) {
-		if !domain.TerminalRunStatus(run.Status) {
-			active++
+		if domain.TerminalRunStatus(run.Status) {
+			continue
 		}
+		if full, ok := h.repo.RunState(run.ID); ok && (full.IsWorkspace() || full.WorkflowID == domain.ConversationWorkspaceWorkflowID) {
+			continue
+		}
+		active++
 	}
 	if active > 0 {
 		out = append(out, strconv.Itoa(active)+" 个未结束的运行")
@@ -354,6 +372,63 @@ func (h *projectsHandlers) projectDeleteBlockers(projectID string) []string {
 		out = append(out, "启用中的定时任务"+strings.Join(jobs, ""))
 	}
 	return out
+}
+
+func (h *projectsHandlers) forceStopProjectBlockers(projectID string, includeNonWorkspace bool) error {
+	now := time.Now().UTC()
+	runs, err := h.repo.RunSummariesFor(domain.AnalyticsFilter{ProjectIDs: []string{projectID}}, "")
+	if err != nil {
+		return err
+	}
+	for _, run := range h.repo.FilterRunsByProject(runs, projectID) {
+		if domain.TerminalRunStatus(run.Status) {
+			continue
+		}
+		full, ok := h.repo.RunState(run.ID)
+		if !ok {
+			continue
+		}
+		isWs := full.IsWorkspace() || full.WorkflowID == domain.ConversationWorkspaceWorkflowID
+		if !includeNonWorkspace && !isWs {
+			continue
+		}
+		if h.engine != nil {
+			_ = h.engine.Cancel(run.ID)
+		}
+		if cur, ok := h.repo.RunState(run.ID); ok && !domain.TerminalRunStatus(cur.Status) {
+			cur.Status = "cancelled"
+			cur.CancelRequested = false
+			cur.PauseRequested = false
+			cur.UpdatedAt = now
+			for _, ns := range cur.Nodes {
+				if ns == nil {
+					continue
+				}
+				switch strings.TrimSpace(ns.Status) {
+				case "running", "waiting", "queued", "paused", "pending":
+					ns.Status = "cancelled"
+					if ns.FinishedAt.IsZero() {
+						ns.FinishedAt = now
+					}
+				}
+			}
+			if err := h.repo.PutRun(cur); err != nil {
+				return err
+			}
+		}
+	}
+	if !includeNonWorkspace {
+		return nil
+	}
+	for _, job := range h.repo.ScheduleJobs() {
+		if job.Enabled && job.ProjectID == projectID {
+			job.Enabled = false
+			if err := h.repo.PutScheduleJob(job); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (h *projectsHandlers) businessDomainAssignment(c *gin.Context) {

@@ -494,14 +494,13 @@ function canDeleteProject(project){
 }
 function projectDeleteRow(project){
   if(!canDeleteProject(project))return '';
-  return paRow('删除项目','项目从列表中移除，需求、运行记录和设置保留，平台管理员可以恢复。有未结束的运行或启用中的定时任务时不能删除。',`<button type="button" class="button danger-outline small" data-project-delete="${escapeHTML(project.id)}">删除项目</button>`,{attrs:' data-pa-row-inline'});
+  return paRow('删除项目','项目从列表中移除，需求、运行记录和设置保留，平台管理员可以恢复。若仍有未结束的运行或定时任务，可确认后强制停止并删除。',`<button type="button" class="button danger-outline small" data-project-delete="${escapeHTML(project.id)}">删除项目</button>`,{attrs:' data-pa-row-inline'});
 }
 async function deleteProjectAdmin(projectId){
   const project=(state.data.projects||[]).find(p=>p.id===projectId);if(!project)return;
   const ok=await afConfirm({title:'删除项目',message:`确定删除项目「${project.name||project.id}」吗？\n\n项目会从列表中移除，需求、运行记录和设置保留，可以恢复；标识 ${project.id} 仍被占用。`,danger:true,confirmText:'确定删除'});
   if(!ok)return;
-  try{
-    await api('/api/projects/'+encodeURIComponent(project.id),{method:'DELETE'});
+  const finishDelete=(forced)=>{
     state.data.projects=(state.data.projects||[]).filter(p=>p.id!==project.id);
     if(state.projectFilter===project.id){
       state.projectFilter=defaultProjectId(state.data.projects,state.currentUser?.id)||'';state.selectedIssue=null;
@@ -510,8 +509,24 @@ async function deleteProjectAdmin(projectId){
     }
     resetProjectAdminDetail();
     history.replaceState(null,'',projectAdminHash(''));
-    renderAll();renderProjectAdmin();toast(`已删除项目「${project.name||project.id}」`,'ok');
-  }catch(err){toast(err.message,'err')}
+    renderAll();renderProjectAdmin();toast(forced?`已强制停止未结束任务并删除项目「${project.name||project.id}」`:`已删除项目「${project.name||project.id}」`,'ok');
+  };
+  try{
+    await api('/api/projects/'+encodeURIComponent(project.id),{method:'DELETE'});
+    finishDelete(false);
+  }catch(err){
+    const msg=String(err?.message||'');
+    if(msg.includes('未结束的运行')||msg.includes('启用中的定时任务')){
+      const forceOk=await afConfirm({title:'存在未结束的任务',message:`${msg}\n\n是否强制停止这些未结束的运行（并停用定时任务）后，立即删除项目「${project.name||project.id}」？`,danger:true,confirmText:'强制停止并删除'});
+      if(!forceOk)return;
+      try{
+        await api('/api/projects/'+encodeURIComponent(project.id)+'?force=1',{method:'DELETE'});
+        finishDelete(true);
+      }catch(err2){toast(err2.message,'err')}
+      return;
+    }
+    toast(msg||'删除失败','err');
+  }
 }
 async function deleteProjectRepository(repoId){
   const repo=(state.data.repositories||[]).find(r=>r.id===repoId);if(!repo)return;

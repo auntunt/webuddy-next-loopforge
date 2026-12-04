@@ -111,6 +111,77 @@ func TestProjectDeleteArchivesAndRestores(t *testing.T) {
 	requestJSONAuthed[domain.Project](t, h, admin, http.MethodDelete, "/api/projects/okr-system", nil, 200)
 }
 
+func TestProjectForceDeleteStopsBlockersAndArchives(t *testing.T) {
+	t.Setenv("AGENTFLOW_AUTH_REQUIRED", "true")
+	t.Setenv("AGENTFLOW_SESSION_SECRET", "project-force-delete-secret")
+	t.Setenv("AGENTFLOW_SCHEDULER_ENABLED", "false")
+	s, err := repo.OpenTest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.Close)
+	owner := domain.User{LoginName: "pfd-owner"}
+	if err := s.PutUser(owner); err != nil {
+		t.Fatal(err)
+	}
+	owner, _ = s.UserByLoginName("pfd-owner")
+	if err := s.PutProject(domain.Project{ID: "force-proj", Name: "强删项目", OwnerID: owner.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PutRun(domain.Run{
+		ID:               "force-run",
+		Status:           "waiting",
+		ExecutionContext: domain.TelemetryContext{ProjectID: "force-proj"},
+		Nodes:            map[string]*domain.NodeRun{"n1": {NodeID: "n1", Status: "waiting"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PutScheduleJob(domain.ScheduleJob{ID: "force-job", Name: "巡检", Enabled: true, ProjectID: "force-proj", Cron: "0 9 * * *"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PutProject(domain.Project{ID: "ws-proj", Name: "仅工作区项目", OwnerID: owner.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PutRun(domain.Run{
+		ID:               "ws-run",
+		Kind:             domain.RunKindWorkspace,
+		WorkflowID:       domain.ConversationWorkspaceWorkflowID,
+		Status:           "running",
+		ExecutionContext: domain.TelemetryContext{ProjectID: "ws-proj"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h := New(s, engine.New(s, runtime.NewManager(filepath.Join(t.TempDir(), "workspaces"))), tracker.NewService(), "", "")
+
+	// Background chat workspace runs must not block project deletion and should be auto-closed.
+	wsDeleted := requestJSONAuthed[domain.Project](t, h, owner, http.MethodDelete, "/api/projects/ws-proj", nil, 200)
+	if wsDeleted.ArchivedAt == nil {
+		t.Fatalf("expected ws-proj archived, got %+v", wsDeleted)
+	}
+	if wr, ok := s.RunState("ws-run"); !ok || wr.Status != "cancelled" {
+		t.Fatalf("expected ws-run auto-cancelled, got ok=%v status=%q", ok, wr.Status)
+	}
+
+	blocked := requestJSONAuthed[map[string]string](t, h, owner, http.MethodDelete, "/api/projects/force-proj", nil, 409)
+	if blocked["canForce"] != "true" {
+		t.Fatalf("expected canForce=true, got %v", blocked)
+	}
+
+	deleted := requestJSONAuthed[domain.Project](t, h, owner, http.MethodDelete, "/api/projects/force-proj?force=1", nil, 200)
+	if deleted.ArchivedAt == nil {
+		t.Fatalf("expected archived project, got %+v", deleted)
+	}
+	r, ok := s.RunState("force-run")
+	if !ok || r.Status != "cancelled" {
+		t.Fatalf("expected force-run cancelled, got ok=%v status=%q", ok, r.Status)
+	}
+	for _, job := range s.ScheduleJobs() {
+		if job.ID == "force-job" && job.Enabled {
+			t.Fatalf("expected force-job disabled after force delete")
+		}
+	}
+}
+
 func TestAssistantTurnContextNamesTheChatProject(t *testing.T) {
 	inProject := assistantTurnContext(assistantRequest{ProjectID: "skillhub"})
 	for _, want := range []string{"本对话属于项目 skillhub", "不要说没有选中项目", "不归属当前项目", "projects_delete", "提供完整仓库地址", "repositories_save"} {
