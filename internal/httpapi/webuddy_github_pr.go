@@ -488,8 +488,31 @@ func (h *runsHandlers) mergeGitHubPR(c *gin.Context) {
 		AutoRelease bool   `json:"autoRelease"`
 		ReleaseTag  string `json:"releaseTag"`
 		ReleaseName string `json:"releaseName"`
+		ForceMerge  bool   `json:"forceMerge"`
 	}
 	_ = c.ShouldBindJSON(&reqBody)
+
+	if !reqBody.ForceMerge && pid != "" {
+		for _, rev := range h.repo.CodeReviews(pid, 30) {
+			if strings.TrimSpace(rev.SupersededBy) != "" {
+				continue
+			}
+			linked := (strings.TrimSpace(rev.RunID) != "" && rev.RunID == runID) ||
+				(hasIssue && strings.TrimSpace(rev.IssueID) != "" && rev.IssueID == issue.ID)
+			if !linked {
+				continue
+			}
+			if strings.EqualFold(rev.Verdict, "fail") || len(rev.Blocking) > 0 {
+				c.JSON(http.StatusConflict, gin.H{
+					"error":       fmt.Sprintf("关联的代码审查「%s」仍有 %d 个阻断项未解除，请先前往「代码审查」处理或显式确认放行合入", firstNonEmpty(rev.Title, rev.ID), len(rev.Blocking)),
+					"gateBlocked": true,
+					"reviewId":    rev.ID,
+				})
+				return
+			}
+			break
+		}
+	}
 
 	prURL := ""
 	if hasIssue {

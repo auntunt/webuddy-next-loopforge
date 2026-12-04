@@ -251,6 +251,49 @@
       },
     }, null, 2);
 
+    const isZeroProject = (ov ? (ov.importedRepos || 0) : 0) === 0 && ((window.state?.data?.projects || []).length === 0);
+    const zeroProjectHero = isZeroProject
+      ? '<div class="wb-panel" style="border-color:rgba(79,70,229,.45);background:linear-gradient(135deg,rgba(79,70,229,.08),rgba(16,185,129,.04))">' +
+          '<div style="display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap">' +
+            '<div>' +
+              '<div style="font-size:17px;font-weight:700">🚀 30 秒上手：只需 1 步即可开始干活</div>' +
+              '<div class="wb-subtitle" style="margin-top:4px">无需先懂 SOP、Runner 或 MCP —— 粘贴一个 Git 链接、拖入代码/文档压缩包，或直接进工作台用大白话提需求即可（云端执行环境已默认就绪）。</div>' +
+            '</div>' +
+            '<div class="wb-actions">' +
+              '<button type="button" class="button primary" data-ob-jump="projects">⚡ 绑定首个代码/文档项目 →</button>' +
+              '<button type="button" class="button ghost" data-ob-jump="collaboration">💬 直接去工作台对话</button>' +
+            '</div>' +
+          '</div>' +
+        '</div>'
+      : '';
+
+    const advancedSection =
+      '<div class="wb-panel" style="border-color:rgba(91,140,255,.35);background:linear-gradient(135deg,rgba(91,140,255,.06),transparent)">' +
+        '<div class="wb-item-top" style="margin-bottom:8px;flex-wrap:wrap;gap:8px">' +
+          '<div>' +
+            '<h3 style="margin:0">⚡ 接入外部 AI 编程工具（Webuddy MCP v2 · 17 个原子工具）</h3>' +
+            '<div class="wb-subtitle" style="margin-top:4px">支持 <b>Cursor</b>、<b>Claude Code</b>、<b>Codex</b>、<b>WorkBuddy</b>、<b>CodeBuddy</b>：云端分发知识图谱与需求，代码构建与本地测试留在个人电脑。</div>' +
+          '</div>' +
+          '<div class="wb-actions">' +
+            '<button type="button" class="button primary" data-ob-jump="guide">⚡ 30 秒一键生成接入配置 →</button>' +
+          '</div>' +
+        '</div>' +
+        '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12.5px;color:var(--muted,#64748b)">' +
+          '<span>MCP 端点：</span><code style="padding:2px 8px;border-radius:6px;background:rgba(15,23,42,.06)">' + esc(mcpUrl) + '</code>' +
+          '<button type="button" class="button ghost small" id="wbObCopyMcpUrl">复制端点</button>' +
+          '<button type="button" class="button ghost small" id="wbObCopyMcp">复制 JSON 模板</button>' +
+        '</div>' +
+        '<details style="margin-top:8px;cursor:pointer">' +
+          '<summary style="font-size:12px;color:var(--muted,#64748b)">查看手动配置模板（推荐点上方「一键生成接入配置」自动填入密钥）</summary>' +
+          '<pre class="wb-code" style="margin-top:6px">' + esc(mcpSnippet) + '</pre>' +
+        '</details>' +
+      '</div>' +
+      '<div><h3 style="margin:6px 0 10px">1. 我的电脑与 AI 工具</h3>' + machinesHtml + '</div>' +
+      '<div class="wb-panel">' +
+        '<div class="wb-item-top" style="margin-bottom:10px"><h3 style="margin:0">2. 一键挂载项目（' + allKBs.length + '）</h3><button type="button" class="button ghost small" data-ob-jump="knowledgebase">看知识库 →</button></div>' +
+        kbsHtml +
+      '</div>';
+
     root.innerHTML =
       '<div class="wb-page">' +
         '<div class="wb-header">' +
@@ -262,35 +305,11 @@
           '</div>' +
         '</div>' +
 
+        zeroProjectHero +
         statusBanner +
-
-        '<div class="wb-panel" style="border-color:rgba(91,140,255,.35);background:linear-gradient(135deg,rgba(91,140,255,.06),transparent)">' +
-          '<div class="wb-item-top" style="margin-bottom:8px;flex-wrap:wrap;gap:8px">' +
-            '<div>' +
-              '<h3 style="margin:0">⚡ 接入外部 AI 编程工具（Webuddy MCP v2）</h3>' +
-              '<div class="wb-subtitle" style="margin-top:4px">支持 <b>Cursor</b>、<b>Claude Code</b>、<b>Codex</b>、<b>WorkBuddy</b>、<b>CodeBuddy</b>：跨工具共享上下文、查业务图谱、代码审查与真机回归。</div>' +
-            '</div>' +
-            '<div class="wb-actions">' +
-              '<button type="button" class="button primary" data-ob-jump="guide">⚡ 30 秒一键生成接入配置 →</button>' +
-            '</div>' +
-          '</div>' +
-          '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12.5px;color:var(--muted,#64748b)">' +
-            '<span>MCP 端点：</span><code style="padding:2px 8px;border-radius:6px;background:rgba(15,23,42,.06)">' + esc(mcpUrl) + '</code>' +
-            '<button type="button" class="button ghost small" id="wbObCopyMcpUrl">复制端点</button>' +
-            '<button type="button" class="button ghost small" id="wbObCopyMcp">复制 JSON 模板</button>' +
-          '</div>' +
-          '<details style="margin-top:8px;cursor:pointer">' +
-            '<summary style="font-size:12px;color:var(--muted,#64748b)">查看手动配置模板（推荐点上方「一键生成接入配置」自动填入密钥）</summary>' +
-            '<pre class="wb-code" style="margin-top:6px">' + esc(mcpSnippet) + '</pre>' +
-          '</details>' +
-        '</div>' +
-
-        '<div><h3 style="margin:6px 0 10px">1. 我的电脑与 AI 工具</h3>' + machinesHtml + '</div>' +
-
-        '<div class="wb-panel">' +
-          '<div class="wb-item-top" style="margin-bottom:10px"><h3 style="margin:0">2. 一键挂载项目（' + allKBs.length + '）</h3><button type="button" class="button ghost small" data-ob-jump="knowledgebase">看知识库 →</button></div>' +
-          kbsHtml +
-        '</div>' +
+        (isZeroProject
+          ? '<details class="wb-panel" style="cursor:pointer"><summary style="font-weight:600;font-size:14px">⚙️ 进阶配置（可选）：接入外部 IDE MCP / 连接个人执行机（macOS · Linux · Windows）</summary><div style="margin-top:12px">' + advancedSection + '</div></details>'
+          : advancedSection) +
 
         (unimportedMCPs.length
           ? '<div class="wb-panel"><h3 style="margin:0 0 8px">3. 发现可导入工具（' + unimportedMCPs.length + '）</h3>' +

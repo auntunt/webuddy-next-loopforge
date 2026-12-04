@@ -48,21 +48,32 @@ func (d *deps) silentHealProjectDefaultWorkflow(p domain.Project) (domain.Projec
 	return p, true
 }
 
-// normalizeSSHToHTTPSIfCredentialAvailable converts git@host:owner/repo.git into
-// https://host/owner/repo.git when the user already configured an HTTPS token for host,
-// avoiding SSH DNS/key failures inside sandboxes.
+// normalizeSSHToHTTPSIfCredentialAvailable converts git@host:owner/repo.git or
+// ssh://[user@]host[:22]/owner/repo.git into https://host/owner/repo.git when the
+// user already configured an HTTPS token for host, avoiding SSH DNS/key failures
+// inside sandboxes.
 func (d *deps) normalizeSSHToHTTPSIfCredentialAvailable(ctx context.Context, cloneURL string, candidateUIDs ...int64) (string, bool) {
 	raw := strings.TrimSpace(cloneURL)
-	if !strings.HasPrefix(raw, "git@") {
+	var host, repoPath string
+	switch {
+	case strings.HasPrefix(raw, "git@"):
+		rest := strings.TrimPrefix(raw, "git@")
+		colon := strings.IndexByte(rest, ':')
+		if colon <= 0 {
+			return raw, false
+		}
+		host = strings.TrimSpace(rest[:colon])
+		repoPath = strings.TrimPrefix(strings.TrimSpace(rest[colon+1:]), "/")
+	case strings.HasPrefix(strings.ToLower(raw), "ssh://"):
+		u, err := url.Parse(raw)
+		if err != nil || strings.TrimSpace(u.Hostname()) == "" {
+			return raw, false
+		}
+		host = strings.TrimSpace(u.Hostname())
+		repoPath = strings.TrimPrefix(strings.TrimSpace(u.Path), "/")
+	default:
 		return raw, false
 	}
-	rest := strings.TrimPrefix(raw, "git@")
-	colon := strings.IndexByte(rest, ':')
-	if colon <= 0 {
-		return raw, false
-	}
-	host := strings.TrimSpace(rest[:colon])
-	repoPath := strings.TrimPrefix(strings.TrimSpace(rest[colon+1:]), "/")
 	if host == "" || repoPath == "" {
 		return raw, false
 	}
@@ -122,7 +133,13 @@ func (d *deps) silentHealRepositoryBeforeDispatch(ctx context.Context, r domain.
 
 	remoteDefault, branches := parseLsRemoteBranches(out)
 	curDefault := strings.TrimSpace(r.DefaultBranch)
-	if remoteDefault != "" && (curDefault == "" || (len(branches) > 0 && !branches[curDefault])) {
+	if remoteDefault == "" && len(branches) == 0 && curDefault == "" {
+		r.DefaultBranch = "main"
+		toSave := r
+		toSave.CloneURL = origCloneURL
+		_ = d.repo.PutRepository(toSave)
+		actions = append(actions, "检测到空仓库（尚无分支），已自动设置默认分支为 main")
+	} else if remoteDefault != "" && (curDefault == "" || (len(branches) > 0 && !branches[curDefault])) {
 		oldDefault := curDefault
 		r.DefaultBranch = remoteDefault
 		if strings.TrimSpace(r.IntegrateBranch) == oldDefault && oldDefault != "" {

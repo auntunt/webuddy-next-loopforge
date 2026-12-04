@@ -47,9 +47,11 @@ func isAutonomyHardStop(text string) bool {
 		return false
 	}
 	hardStops := []string{
-		"仓库不匹配", "错误仓库", "与当前仓库业务不匹配", "目标产品",
-		"api key", "未配置", "权限不足", "unauthorized", "forbidden",
-		"authentication failed", "invalid credentials",
+		"仓库不匹配", "错误仓库", "与当前仓库业务不匹配", "目标产品不匹配",
+		"api key", "未配置 api", "未配置 token", "未配置凭据", "未配置模型", "未配置仓库",
+		"缺少 github", "missing api key", "invalid api key",
+		"401 unauthorized", "403 forbidden", "permission denied (publickey)",
+		"authentication failed", "invalid credentials", "repository not found",
 		"drop table", "drop database", "删除生产", "rm -rf /",
 	}
 	for _, kw := range hardStops {

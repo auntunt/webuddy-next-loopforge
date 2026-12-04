@@ -1232,7 +1232,23 @@ async function mergeRunGitHubPR(runId,btn,withRelease=false){
   const orig=btn?btn.textContent:'';
   if(btn){btn.disabled=true;btn.textContent=withRelease?'正在合并并发版…':'正在合并 PR…'}
   try{
-    const res=await api(`/api/runs/${encodeURIComponent(runId)}/merge-pr`,{method:'POST',body:JSON.stringify({autoRelease:!!withRelease,releaseTag})});
+    let res;
+    try{
+      res=await api(`/api/runs/${encodeURIComponent(runId)}/merge-pr`,{method:'POST',body:JSON.stringify({autoRelease:!!withRelease,releaseTag})});
+    }catch(firstErr){
+      const msg=String(firstErr?.message||'');
+      if(msg.includes('阻断项')){
+        const force=await afConfirm({title:'代码审查门禁拦截提醒',message:msg+'\n\n点击「确认强制放行」将由你作为项目成员显式覆盖合入；点击「取消」则立即跳转到「代码审查」页处理阻断项。',confirmText:'确认强制放行合入',isDanger:true});
+        if(!force){
+          if(typeof switchView==='function')switchView('codereview');
+          if(btn){btn.disabled=false;btn.textContent=orig}
+          return;
+        }
+        res=await api(`/api/runs/${encodeURIComponent(runId)}/merge-pr`,{method:'POST',body:JSON.stringify({autoRelease:!!withRelease,releaseTag,forceMerge:true})});
+      }else{
+        throw firstErr;
+      }
+    }
     if(res?.releaseUrl)toast(`已合入 PR #${res?.prNumber||''} 并自动发布 ${res?.releaseTag||''}！`,'ok');
     else if(withRelease&&res?.releaseErr)toast(`PR #${res?.prNumber||''} 已合入，但自动发版跳过：${res.releaseErr}`,'ok');
     else toast(`已合入 GitHub PR #${res?.prNumber||''}，并已触发知识库增量更新`,'ok');
@@ -1421,7 +1437,7 @@ function renderRunDetail(r){
     const header=host.querySelector('.run-detail-header');header?.insertAdjacentHTML('afterend',pausedRunPanelHTML(r));
     host.querySelector('.node-inspector .approval-callout')?.remove();
     const status=host.querySelector('.run-header-main .status');if(status){status.textContent='已暂停';status.className='status paused'}
-  }else if(!nonSOP&&focusNode&&focusNr&&(focusNr.status==='waiting_approval'||(r.status==='failed'&&focusNr.status==='failed'&&focusNode.type!=='sop'))){
+  }else if(!nonSOP&&focusNode&&focusNr&&(focusNr.status==='waiting_approval'||(r.status==='failed'&&focusNr.status==='failed'))){
     const header=host.querySelector('.run-detail-header');
     const callout=focusNr.status==='waiting_approval'?approvalCalloutHTML(focusNode,focusNr,nodes):failedNodeRecoveryCalloutHTML(r.id,focusNode,focusNr);
     header?.insertAdjacentHTML('afterend',callout);
