@@ -541,7 +541,25 @@ async function closeIssueById(issueId){
     renderIssues();
     toast('需求已关闭','ok');
   }catch(err){
-    toast(err.message,'err');
+    const msg=String(err?.message||'');
+    if(msg.includes('请先停止后再关闭')){
+      const forceOk=await afConfirm({title:'强制停止并关闭需求',message:`${msg}\n\n是否强制停止该需求关联的未结束运行/澄清，并立即关闭需求？`,danger:true,confirmText:'强制停止并关闭'});
+      if(!forceOk)return;
+      try{
+        const updated=await api(`/api/issues/${encodeURIComponent(issueId)}/close?force=1`,{method:'POST'});
+        const idx=(state.data.issues||[]).findIndex(i=>i.id===issueId);
+        if(idx>=0)state.data.issues[idx]=updated;
+        if(state.issueDetailData?.issue?.id===issueId){
+          state.issueDetailData.issue=updated;
+          renderIssueDetailTab();
+        }
+        await refreshRuns();
+        renderIssues();
+        toast('已强制停止相关任务并关闭需求','ok');
+      }catch(err2){toast(err2.message,'err')}
+      return;
+    }
+    toast(msg||'关闭失败','err');
   }
 }
 async function resyncTAPDIssueById(issueId){
@@ -1031,22 +1049,44 @@ async function deleteIssueById(issueId){
   if(state.issueBulkDeleting)return toast('正在批量删除需求，请稍候','info');
   const issue=(state.data.issues||[]).find(i=>i.id===issueId)||state.issueDetailData?.issue;
   if(!issue||issue.id!==issueId)return toast('未找到需求单');
-  if(!issueCanDelete(issue))return toast(issueDeletionBlock(issue).reason,'err');
-  const force=issue.deletionRequiresForce===true;
-  const title=force?'强制删除需求':'删除需求';
-  const external=issue.source==='tapd'||issue.source==='gongfeng';
-  if(!await afConfirm({title,message:`确定${title}「${issue.title||issue.id}」？${issueDeletionWarning(force,external)}`,danger:true,confirmText:force?'确认强制删除':'确认删除'}))return;
-  try{
-    await api(issueDeletePath(issueId,force),{method:'DELETE'});
+  const finishDelete=async(forcedStop)=>{
     state.data.issues=(state.data.issues||[]).filter(i=>i.id!==issueId);
     state.issueSelection?.delete(issueId);
     if(state.issueDetailData?.issue?.id===issueId){closeIssueDrawer();state.issueDetailData=null;state.selectedIssue=null;}
     state.data.tasks=(state.data.tasks||[]).filter(t=>t.issueId!==issueId);
     await refreshRuns();
     renderIssues();
-    toast('需求已删除','ok');
+    toast(forcedStop?'已强制停止相关任务并删除需求':'需求已删除','ok');
+  };
+  const external=issue.source==='tapd'||issue.source==='gongfeng';
+  if(!issueCanDelete(issue)){
+    const reason=issueDeletionBlock(issue)?.reason||'仍有未结束的运行';
+    const stopOk=await afConfirm({title:'强制停止并删除需求',message:`「${issue.title||issue.id}」${reason}。\n\n是否强制停止相关运行/澄清并删除此需求？${issueDeletionWarning(true,external)}`,danger:true,confirmText:'强制停止并删除'});
+    if(!stopOk)return;
+    try{
+      await api(`/api/issues/${encodeURIComponent(issueId)}?force=true&stop=1`,{method:'DELETE'});
+      await finishDelete(true);
+    }catch(err){toast(err.message,'err');await refreshIssues()}
+    return;
+  }
+  const force=issue.deletionRequiresForce===true;
+  const title=force?'强制删除需求':'删除需求';
+  if(!await afConfirm({title,message:`确定${title}「${issue.title||issue.id}」？${issueDeletionWarning(force,external)}`,danger:true,confirmText:force?'确认强制删除':'确认删除'}))return;
+  try{
+    await api(issueDeletePath(issueId,force),{method:'DELETE'});
+    await finishDelete(false);
   }catch(err){
-    toast(err.message,'err');
+    const msg=String(err?.message||'');
+    if(msg.includes('未结束的运行')||msg.includes('未结束的任务')||msg.includes('正在澄清')){
+      const stopOk=await afConfirm({title:'强制停止并删除需求',message:`${msg}\n\n是否强制停止相关运行/澄清并删除需求「${issue.title||issue.id}」？`,danger:true,confirmText:'强制停止并删除'});
+      if(!stopOk)return;
+      try{
+        await api(`/api/issues/${encodeURIComponent(issueId)}?force=true&stop=1`,{method:'DELETE'});
+        await finishDelete(true);
+      }catch(err2){toast(err2.message,'err');await refreshIssues()}
+      return;
+    }
+    toast(msg||'删除失败','err');
     await refreshIssues();
   }
 }

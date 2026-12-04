@@ -140,7 +140,7 @@ func (h *assistantHandlers) endConversationWorkspace(runID string) bool {
 	if domain.TerminalRunStatus(run.Status) {
 		return true
 	}
-	busy := run.Status != "waiting"
+	busy := run.HasActiveNode()
 	for _, node := range run.Nodes {
 		busy = busy || node != nil && (node.Status == "running" || node.Status == "waiting_approval")
 	}

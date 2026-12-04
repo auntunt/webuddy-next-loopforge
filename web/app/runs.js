@@ -1800,13 +1800,25 @@ async function deleteRun(id){
   if(!id)return;
   if(queuedRunActionBlocked(id))return;
   if(!(await afConfirm({title:'删除运行记录',message:'确定删除这条运行记录？其节点状态、日志、产物以及对应执行工作区和沙箱会一并清理，且不可恢复。',danger:true,confirmText:'确定删除'})))return;
+  const finish=async(forced)=>{
+    toast(forced?'已强制停止并删除运行记录':'运行记录已删除','ok');
+    if(state.selectedRun===id){state.selectedRun=null;state.activeRun=null;showRunList()}
+    await Promise.all([refreshRuns(),refreshIssues()]);
+  };
   try{
     await api(`/api/runs/${encodeURIComponent(id)}`,{method:'DELETE'});
-    toast('运行记录已删除');
-    if(state.selectedRun===id){state.selectedRun=null;state.activeRun=null;showRunList()}
-    // Deleting a Run also changes the execution state of its Task/Issue.  Pull
-    // all three collections so the issue list and an open SOP pane cannot keep
-    // rendering the deleted run as “正在启动中”.
-    await Promise.all([refreshRuns(),refreshIssues()]);
-  }catch(e){toast(e.message,'err')}
+    await finish(false);
+  }catch(e){
+    const msg=String(e?.message||'');
+    if(msg.includes('请先停止后再删除')||msg.includes('cancel it before deleting')){
+      const forceOk=await afConfirm({title:'运行尚未结束',message:`${msg}\n\n是否强制停止该运行并立即删除记录？`,danger:true,confirmText:'强制停止并删除'});
+      if(!forceOk)return;
+      try{
+        await api(`/api/runs/${encodeURIComponent(id)}?force=1`,{method:'DELETE'});
+        await finish(true);
+      }catch(e2){toast(e2.message,'err')}
+      return;
+    }
+    toast(msg||'删除失败','err');
+  }
 }

@@ -270,7 +270,6 @@ function assetDeleteBlocked(a){
   if(!a?.id)return '无法删除';
   if(state.assetType==='sandboxes'&&(a.id==='local'||a.id==='generic-docker'))return `内置沙箱 ${a.id} 不能删除`;
   if(state.assetType==='dockerfiles'&&a.id==='generic-backend')return '内置 Dockerfile generic-backend 不能删除';
-  if(a.shared)return `共享状态的${assetKindLabel()}不能删除，请先取消共享`;
   const refs=assetReferenceNames(a);
   if(refs.length)return `${assetKindLabel()}仍被 ${refs.length} 个${assetRefKindLabel()}引用（${refs.join('、')}），请先解除引用`;
   return '';
@@ -282,14 +281,31 @@ async function deleteAsset(id){
   const blocked=assetDeleteBlocked(item);
   if(blocked)return toast(blocked);
   const label=assetKindLabel();
-  if(!await afConfirm({title:`删除${label}确认`,message:`确认删除${label}「${item.name}」？此操作不可恢复。`,confirmText:'确认删除',danger:true}))return;
-  try{
-    await api(`/api/${state.assetType}?id=${encodeURIComponent(id)}`,{method:'DELETE'});
+  const isShared=!!item.shared;
+  const confirmMsg=isShared?`${label}「${item.name}」当前处于共享状态，确定直接取消共享并删除吗？此操作不可恢复。`:`确认删除${label}「${item.name}」？此操作不可恢复。`;
+  if(!await afConfirm({title:isShared?`取消共享并删除${label}`:`删除${label}确认`,message:confirmMsg,confirmText:isShared?'取消共享并删除':'确认删除',danger:true}))return;
+  const finish=async(forced)=>{
     state.data[state.assetType]=(state.data[state.assetType]||[]).filter(x=>x.id!==id);
     if(state.selectedAsset===id)await closeAssetDetail({force:true});
     else renderAssets();
-    toast(`${label}已删除`);
-  }catch(e){toast(e.message||'删除失败')}
+    toast(forced?`已取消共享并删除${label}`:`${label}已删除`,'ok');
+  };
+  try{
+    await api(`/api/${state.assetType}?id=${encodeURIComponent(id)}${isShared?'&force=1':''}`,{method:'DELETE'});
+    await finish(isShared);
+  }catch(e){
+    const msg=String(e?.message||'');
+    if(!isShared&&msg.includes('共享状态')){
+      const forceOk=await afConfirm({title:`取消共享并删除${label}`,message:`${label}「${item.name}」当前处于共享状态，确定直接取消共享并删除吗？`,confirmText:'取消共享并删除',danger:true});
+      if(!forceOk)return;
+      try{
+        await api(`/api/${state.assetType}?id=${encodeURIComponent(id)}&force=1`,{method:'DELETE'});
+        await finish(true);
+      }catch(e2){toast(e2.message||'删除失败','err')}
+      return;
+    }
+    toast(msg||'删除失败','err');
+  }
 }
 function assetKind(){return assetKindLabel()}
 function ruleGlobalFields(a){const on=!!a.global;return `<div class="rule-global-block"><label class="rule-global-row"><span><b>作为全局规则</b><small>开启后选择要生效的 SOP。该 SOP 的每个节点执行时都会带上这条规则。</small></span><input name="global" type="checkbox" class="rule-global-input" role="switch" ${on?'checked':''}></label><div id="ruleSOPPickerWrap" class="rule-global-sops" ${on?'':'hidden'}><label>应用到 SOP</label><div id="ruleSOPPicker" class="repo-picker"></div><div class="json-help">从下拉框添加，点击标签移除。选中的 SOP 在运行时，其全部节点都会注入本规则。</div></div></div>`}

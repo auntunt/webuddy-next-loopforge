@@ -298,8 +298,11 @@ func (h *runnersHandlers) runnerRemove(c *gin.Context) {
 		c.JSON(http.StatusForbidden, map[string]string{"error": "只能移除自己绑定的执行机器"})
 		return
 	}
-	if runner.Status == domain.RunnerStatusOnline {
-		c.JSON(http.StatusConflict, map[string]string{"error": "机器在线，请先在该机器上执行卸载命令，或停止后再移除"})
+	if runner.Status == domain.RunnerStatusOnline && !queryTruthy(c.Query("force")) {
+		c.JSON(http.StatusConflict, map[string]string{
+			"error":    "机器在线，请先在该机器上执行卸载命令，或停止后再移除",
+			"canForce": "true",
+		})
 		return
 	}
 	if err := h.repo.DeregisterRunner(runner.ID, time.Now().UTC()); err != nil && err != repo.ErrRunnerNotFound {

@@ -1113,7 +1113,7 @@ func (r *RunsRepo) DeleteRun(id string) error {
 			return err
 		}
 		if row.Status == "running" || row.Status == "waiting" || row.Status == "queued" {
-			return fmt.Errorf("run %s is %s: cancel it before deleting", id, row.Status)
+			return fmt.Errorf("运行 %s 仍未结束（%s），请先停止后再删除", id, row.Status)
 		}
 		for _, table := range []string{"run_nodes", "run_events", "run_telemetry", "run_logs", "run_artifacts", "run_evals", "run_workspace_checkpoint_chunks", "run_workspace_checkpoints"} {
 			if err := tx.Table(table).Where("run_id = ?", id).Delete(nil).Error; err != nil {

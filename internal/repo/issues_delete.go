@@ -111,6 +111,13 @@ func (s *IssueDeletionState) RequiresForce() bool {
 	return s.Block == nil && (s.hasHistory || s.successful)
 }
 
+func (s *IssueDeletionState) RunIDs() []string {
+	if s == nil {
+		return nil
+	}
+	return append([]string(nil), s.runIDs...)
+}
+
 // IssueDeletionStates checks complete execution history in two bulk queries.
 func (r *IssuesRepo) IssueDeletionStates(issues []domain.Issue) (map[string]*IssueDeletionState, error) {
 	return r.issueDeletionStates(r.DB, issues)
@@ -153,7 +160,7 @@ func (r *IssuesRepo) issueDeletionStates(db *gorm.DB, issues []domain.Issue) (ma
 	}
 
 	expr := r.sqlExecutionContextJSONText("issueId")
-	q := db.Table("runs").Select("id, status, "+expr+" AS issue_id, "+
+	q := db.Table("runs").Select("id, status, kind, workflow_id, "+expr+" AS issue_id, "+
 		"EXISTS (SELECT 1 FROM run_nodes WHERE run_id = runs.id AND status IN ('running', 'pending_input')) AS active_nodes").
 		Where(expr+" IN ?", ids)
 	if len(runIDs) > 0 {
@@ -178,8 +185,12 @@ func (r *IssuesRepo) issueDeletionStates(db *gorm.DB, issues []domain.Issue) (ma
 // issueDeletionRun is a run linked to an issue, either through its execution
 // context or through a legacy task RunID.
 type issueDeletionRun struct {
-	ID, Status, IssueID string
-	ActiveNodes         bool
+	ID, Status, Kind, WorkflowID, IssueID string
+	ActiveNodes                           bool
+}
+
+func (r issueDeletionRun) isWorkspace() bool {
+	return r.Kind == domain.RunKindWorkspace || r.WorkflowID == domain.ConversationWorkspaceWorkflowID
 }
 
 // addTask records one linked task: any task is history, a completed task
@@ -198,7 +209,12 @@ func (s *IssueDeletionState) addTask(taskID, status string) {
 }
 
 // addRun records one linked run and blocks deletion while it is still active.
+// Background chat workspaces do not block deletion or closure.
 func (s *IssueDeletionState) addRun(run issueDeletionRun) {
+	if run.isWorkspace() {
+		s.runIDs = append(s.runIDs, run.ID)
+		return
+	}
 	s.hasHistory = true
 	s.successful = s.successful || run.Status == "succeeded"
 	s.runIDs = append(s.runIDs, run.ID)

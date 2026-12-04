@@ -488,8 +488,8 @@ func (h *catalogHandlers) agent(c *gin.Context) {
 	case "/api/agents/:id":
 		if c.Request.Method == http.MethodDelete {
 			v, _ := h.repo.Agent(id)
-			if v.Shared {
-				c.JSON(http.StatusConflict, map[string]string{"error": "共享状态的角色不能删除，请先取消共享"})
+			if v.Shared && !queryTruthy(c.Query("force")) {
+				c.JSON(http.StatusConflict, map[string]string{"error": "共享状态的角色不能删除，请先取消共享", "canForce": "true"})
 				return
 			}
 			if referencing := h.repo.WorkflowNamesUsingAgent(v); len(referencing) > 0 {
@@ -819,8 +819,8 @@ func (h *catalogHandlers) deleteCatalogAsset(c *gin.Context, kind, notFound stri
 		c.JSON(http.StatusConflict, map[string]string{"error": "内置 Dockerfile generic-backend 不能删除"})
 		return
 	}
-	if shared {
-		c.JSON(http.StatusConflict, map[string]string{"error": fmt.Sprintf("共享状态的%s不能删除，请先取消共享", kind)})
+	if shared && !queryTruthy(c.Query("force")) {
+		c.JSON(http.StatusConflict, map[string]string{"error": fmt.Sprintf("共享状态的%s不能删除，请先取消共享", kind), "canForce": "true"})
 		return
 	}
 	if names := refs(id); len(names) > 0 {

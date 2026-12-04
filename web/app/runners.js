@@ -290,7 +290,19 @@ async function removeRunner(runnerId){
   try{
     await api(`/api/runners/${encodeURIComponent(runnerId)}`,{method:'DELETE'});
     toast('已移除','ok');refreshRunners(true);
-  }catch(err){toast(err.message)}
+  }catch(err){
+    const msg=String(err?.message||'');
+    if(msg.includes('机器在线')){
+      const forceOk=await afConfirm({title:'强制移除在线机器',message:`${msg}\n\n如果该机器已重装、断网或无法登录，可直接从服务端强制注销并吊销其凭证。确定强制移除 ${runner?.name||runnerId} 吗？`,confirmText:'强制移除',danger:true});
+      if(!forceOk)return;
+      try{
+        await api(`/api/runners/${encodeURIComponent(runnerId)}?force=1`,{method:'DELETE'});
+        toast('已强制移除该执行机器','ok');refreshRunners(true);
+      }catch(err2){toast(err2.message,'err')}
+      return;
+    }
+    toast(msg||'移除失败','err');
+  }
 }
 // Mirrors domain.Runner.DefaultSelectionBlocker so the page and
 // PUT /api/runners/default refuse the same machines with the same reason.

@@ -270,6 +270,29 @@ func (h *runsHandlers) run(c *gin.Context) {
 		if h.repo != nil {
 			runBeforeDelete, hasBeforeDelete = h.repo.RunState(id)
 		}
+		if queryTruthy(c.Query("force")) && hasBeforeDelete && (!domain.TerminalRunStatus(runBeforeDelete.Status) || runBeforeDelete.HasActiveNode()) {
+			_ = h.engine.Cancel(id)
+			if cur, ok := h.repo.RunState(id); ok && (!domain.TerminalRunStatus(cur.Status) || cur.HasActiveNode()) {
+				now := time.Now().UTC()
+				cur.Status = "cancelled"
+				cur.CancelRequested = false
+				cur.PauseRequested = false
+				cur.UpdatedAt = now
+				for _, ns := range cur.Nodes {
+					if ns == nil {
+						continue
+					}
+					switch strings.TrimSpace(ns.Status) {
+					case "running", "waiting", "waiting_approval", "pending_input", "queued", "paused", "pending":
+						ns.Status = "cancelled"
+						if ns.FinishedAt.IsZero() {
+							ns.FinishedAt = now
+						}
+					}
+				}
+				_ = h.repo.PutRun(cur)
+			}
+		}
 		if err := h.engine.DeleteRun(id); err != nil {
 			respond(c, err)
 			return

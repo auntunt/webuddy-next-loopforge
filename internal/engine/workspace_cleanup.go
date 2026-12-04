@@ -312,7 +312,7 @@ func (e *Engine) DeleteRun(runID string) error {
 		return fmt.Errorf("run not found")
 	}
 	if run.Status == "running" || run.Status == "waiting" || run.Status == "queued" {
-		return fmt.Errorf("run %s is %s: cancel it before deleting", runID, run.Status)
+		return fmt.Errorf("运行 %s 仍未结束（%s），请先停止后再删除", runID, run.Status)
 	}
 	if run.HasActiveNode() {
 		return fmt.Errorf("运行 %s 仍有未结束的节点，请先停止后再删除", runID)

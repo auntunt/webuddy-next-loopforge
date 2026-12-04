@@ -475,14 +475,29 @@ async function deleteAgent(id){
   const a=(state.data.agents||[]).find(x=>x.id===id);
   if(!a)return toast('角色不存在或已删除');
   if(!await afConfirm({title:'删除角色确认',message:`确认删除角色「${a.name}」？此操作不可恢复。`,confirmText:'确认删除',isDanger:true}))return;
-  try{
-    await api(`/api/agents/${encodeURIComponent(id)}`,{method:'DELETE'});
+  const finish=(forced)=>{
     state.data.agents=state.data.agents.filter(x=>x.id!==id);
     if(state.selectedAgent===id)state.selectedAgent=null;
     if(state.agentDraft&&state.agentDraft.id===id)state.agentDraft=null;
     renderAgents();renderCanvas();
-    toast('角色已删除')
-  }catch(e){toast(e.message||'删除失败')}
+    toast(forced?'已取消共享并删除角色':'角色已删除','ok');
+  };
+  try{
+    await api(`/api/agents/${encodeURIComponent(id)}`,{method:'DELETE'});
+    finish(false);
+  }catch(e){
+    const msg=String(e?.message||'');
+    if(msg.includes('共享状态')){
+      const forceOk=await afConfirm({title:'取消共享并删除角色',message:`角色「${a.name}」当前处于共享状态，确定直接取消共享并删除吗？此操作不可恢复。`,confirmText:'取消共享并删除',danger:true});
+      if(!forceOk)return;
+      try{
+        await api(`/api/agents/${encodeURIComponent(id)}?force=1`,{method:'DELETE'});
+        finish(true);
+      }catch(e2){toast(e2.message||'删除失败','err')}
+      return;
+    }
+    toast(msg||'删除失败','err');
+  }
 }
 async function cloneAgent(id){
   const src=id?(state.data.agents||[]).find(a=>a.id===id):state.data.agents.find(a=>a.id===state.selectedAgent);

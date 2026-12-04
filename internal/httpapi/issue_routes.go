@@ -185,6 +185,10 @@ func (h issuesHandlers) reopenIssue(c *gin.Context, issue domain.Issue) {
 
 func (h issuesHandlers) closeIssue(c *gin.Context, issue domain.Issue) {
 	alreadyClosed := issue.ManuallyClosed()
+	forceStop := queryTruthy(c.Query("force")) || queryTruthy(c.Query("stop"))
+	if forceStop {
+		h.stopIssueActiveWork(issue.ID)
+	}
 	// The busy guard reads Task status, which trails a finished Run until the
 	// next sync; without this a just-succeeded requirement answers 409.
 	if h.tasks != nil {
@@ -334,11 +338,80 @@ func (h issuesHandlers) dispatchIssueRoute(c *gin.Context, issue domain.Issue) {
 	c.JSON(201, publicTask(task))
 }
 
+func queryTruthy(v string) bool {
+	s := strings.TrimSpace(v)
+	return s == "1" || strings.EqualFold(s, "true")
+}
+
+func (h issuesHandlers) stopIssueActiveWork(issueID string) {
+	now := time.Now().UTC()
+	if cur, ok := h.repo.Issue(issueID); ok {
+		if cur.Clarification.Status == "analyzing" {
+			_, _ = h.repo.PatchIssue(issueID, func(it *domain.Issue) error {
+				if it.Clarification.Status == "analyzing" {
+					it.Clarification.Status = "cancelled"
+				}
+				return nil
+			})
+		}
+		if states, err := h.repo.IssueDeletionStates([]domain.Issue{cur}); err == nil {
+			if st := states[issueID]; st != nil {
+				for _, runID := range st.RunIDs() {
+					h.forceCancelRun(runID, now)
+				}
+			}
+		}
+	}
+	for _, t := range h.repo.Tasks() {
+		if t.IssueID != issueID {
+			continue
+		}
+		switch t.Status {
+		case "completed", "succeeded", "failed", "cancelled":
+		default:
+			if t.RunID != "" {
+				h.forceCancelRun(t.RunID, now)
+			}
+			t.Status = "cancelled"
+			_ = h.repo.PutTask(t)
+		}
+	}
+}
+
+func (h issuesHandlers) forceCancelRun(runID string, now time.Time) {
+	if h.engine != nil {
+		_ = h.engine.Cancel(runID)
+	}
+	if cur, ok := h.repo.RunState(runID); ok && (!domain.TerminalRunStatus(cur.Status) || cur.HasActiveNode()) {
+		cur.Status = "cancelled"
+		cur.CancelRequested = false
+		cur.PauseRequested = false
+		cur.UpdatedAt = now
+		for _, ns := range cur.Nodes {
+			if ns == nil {
+				continue
+			}
+			switch strings.TrimSpace(ns.Status) {
+			case "running", "waiting", "waiting_approval", "pending_input", "queued", "paused", "pending":
+				ns.Status = "cancelled"
+				if ns.FinishedAt.IsZero() {
+					ns.FinishedAt = now
+				}
+			}
+		}
+		_ = h.repo.PutRun(cur)
+	}
+}
+
 // deleteIssue checks all execution history before cleaning any settled run.
 func (h issuesHandlers) deleteIssue(c *gin.Context, issue domain.Issue) {
 	mode := repo.IssueDeleteNormal
-	if c.Query("force") == "true" {
+	forceStop := queryTruthy(c.Query("stop"))
+	if queryTruthy(c.Query("force")) || forceStop {
 		mode = repo.IssueDeleteForce
+	}
+	if forceStop {
+		h.stopIssueActiveWork(issue.ID)
 	}
 	// Same as close: Task status trails a just-cancelled Run until the next
 	// sync, which would answer 409 "正在执行 SOP" for a stopped requirement.
@@ -347,7 +420,11 @@ func (h issuesHandlers) deleteIssue(c *gin.Context, issue domain.Issue) {
 	}
 	ids, err := h.repo.IssueDeletionRuns(issue.ID, mode)
 	if err == nil {
+		now := time.Now().UTC()
 		for _, id := range ids {
+			if cur, ok := h.repo.RunState(id); ok && (cur.IsWorkspace() || cur.WorkflowID == domain.ConversationWorkspaceWorkflowID) && !domain.TerminalRunStatus(cur.Status) {
+				h.forceCancelRun(id, now)
+			}
 			if err = h.engine.DeleteRun(id); err != nil {
 				break
 			}
