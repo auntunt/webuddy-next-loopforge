@@ -649,9 +649,9 @@
         '<div style="font-size:13px">' + esc(f.detail) + '</div>' +
         '<div class="wb-form-row">' +
           '<select class="wb-finding-verdict">' +
-            '<option value="unassessed" selected>待核实 (unassessed)</option>' +
-            '<option value="valid">有效问题 (valid)</option>' +
-            '<option value="false_positive">误报 (false_positive)</option>' +
+            '<option value="unassessed" selected>未确认</option>' +
+            '<option value="valid">确实有问题</option>' +
+            '<option value="false_positive">AI 误判</option>' +
           '</select>' +
           '<input type="text" class="wb-finding-reason" placeholder="填写判断依据（有效/误报必填）">' +
         '</div>' +

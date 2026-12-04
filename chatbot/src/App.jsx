@@ -679,12 +679,19 @@ export default function App() {
   // A requirement handed over by the workbench ("创建并去对话澄清") opens a
   // new conversation with the requirement already @-mentioned. It waits for
   // the new conversation's draft to load so the draft does not overwrite it.
+  const [proMode, setProMode] = useState(() => {
+    try { return localStorage.getItem("webuddy.uiMode") === "pro"; } catch { return false; }
+  });
   useEffect(() => {
     const listener = (event) => {
       if (
         event.source !== window.parent ||
         event.origin !== location.origin
       ) return;
+      if (event.data?.type === "webuddy-ui-mode") {
+        setProMode(event.data.mode === "pro");
+        return;
+      }
       if (event.data?.type === "agentflow-chat-resume-quick-access") {
         setQuickAccessOpen(true);
         return;
@@ -2592,7 +2599,7 @@ export default function App() {
                         e.target.value = "";
                       }}
                     />
-                    {hasComposerExecutor && chat.executors.length > 0 && !pinnedExecutor && !chat.submitting ? (
+                    {proMode && hasComposerExecutor && chat.executors.length > 0 && !pinnedExecutor && !chat.submitting ? (
                       <PermissionPicker
                         label="CLI"
                         disabled={composerLoading}
@@ -2626,22 +2633,26 @@ export default function App() {
                         input.current?.focus();
                       }}
                     />
-                    <PermissionPicker
-                      label="思考强度"
-                      disabled={composerLoading || !hasComposerExecutor}
-                      options={effortOptions(selectedModel)}
-                      value={chat.effort}
-                      onSelect={chat.setEffort}
-                      open={menu?.type === "effort"}
-                      onOpenChange={(open) => setMenu(open ? { type: "effort" } : null)}
-                    />
-                    <PermissionPicker
-                      disabled={sessionLoading}
-                      value={approval}
-                      onSelect={setApproval}
-                      open={menu?.type === "approval"}
-                      onOpenChange={(open) => setMenu(open ? { type: "approval" } : null)}
-                    />
+                    {proMode ? (
+                      <>
+                        <PermissionPicker
+                          label="思考强度"
+                          disabled={composerLoading || !hasComposerExecutor}
+                          options={effortOptions(selectedModel)}
+                          value={chat.effort}
+                          onSelect={chat.setEffort}
+                          open={menu?.type === "effort"}
+                          onOpenChange={(open) => setMenu(open ? { type: "effort" } : null)}
+                        />
+                        <PermissionPicker
+                          disabled={sessionLoading}
+                          value={approval}
+                          onSelect={setApproval}
+                          open={menu?.type === "approval"}
+                          onOpenChange={(open) => setMenu(open ? { type: "approval" } : null)}
+                        />
+                      </>
+                    ) : null}
                     <span className="toolbar-spacer" />
                     {uploading ? (
                       <span className="upload-status">上传中…</span>
@@ -2659,7 +2670,7 @@ export default function App() {
                         <HarnessIcon name="chat-stop" size={14} />
                       </button>
                     ) : null}
-                    {chat.session?.groupMode && chat.session?.mentionOnly && !chat.readOnly ? (
+                    {proMode && chat.session?.groupMode && chat.session?.mentionOnly && !chat.readOnly ? (
                       <button
                         type="button"
                         disabled={!text.trim() || !hasComposerExecutor || chat.submitting || composerLoading || uploading}

@@ -496,54 +496,59 @@ function IssueConfirmCard({ spec = null, projectId = "" }) {
               resize: "vertical",
             }}
           />
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
-            <label style={{ display: "grid", gap: 4, fontSize: 11.5, color: "#475569" }}>
-              <span>交付方式 / 推荐 SOP</span>
-              <select
-                value={workflowId}
-                onChange={(e) => setWorkflowId(e.target.value)}
-                disabled={loadingMeta}
-                style={{
-                  padding: "6px 8px",
-                  borderRadius: 8,
-                  border: "1px solid #cbd5e1",
-                  fontSize: 12,
-                  background: "#ffffff",
-                  color: "#0f172a",
-                }}
-              >
-                <option value="">不使用 SOP（轻量直接交付）</option>
-                {sops.map((w) => (
-                  <option key={w.id} value={w.id}>
-                    {w.name}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label style={{ display: "grid", gap: 4, fontSize: 11.5, color: "#475569" }}>
-              <span>关联代码仓库</span>
-              <select
-                value={repositoryId}
-                onChange={(e) => setRepositoryId(e.target.value)}
-                disabled={loadingMeta}
-                style={{
-                  padding: "6px 8px",
-                  borderRadius: 8,
-                  border: "1px solid #cbd5e1",
-                  fontSize: 12,
-                  background: "#ffffff",
-                  color: "#0f172a",
-                }}
-              >
-                {repos.length === 0 ? <option value="">暂未绑定仓库（宽松模式）</option> : null}
-                {repos.map((r) => (
-                  <option key={r.id} value={r.id}>
-                    {r.name}
-                  </option>
-                ))}
-              </select>
-            </label>
-          </div>
+          <details style={{ fontSize: 12, color: "#475569" }}>
+            <summary style={{ cursor: "pointer", userSelect: "none", fontSize: 12, color: "#64748b" }}>
+              ⚙️ 调整执行流程 / 关联仓库（可选，默认已自动匹配）
+            </summary>
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, marginTop: 8 }}>
+              <label style={{ display: "grid", gap: 4, fontSize: 11.5, color: "#475569" }}>
+                <span>执行方式 / 推荐流程</span>
+                <select
+                  value={workflowId}
+                  onChange={(e) => setWorkflowId(e.target.value)}
+                  disabled={loadingMeta}
+                  style={{
+                    padding: "6px 8px",
+                    borderRadius: 8,
+                    border: "1px solid #cbd5e1",
+                    fontSize: 12,
+                    background: "#ffffff",
+                    color: "#0f172a",
+                  }}
+                >
+                  <option value="">轻量直接处理</option>
+                  {sops.map((w) => (
+                    <option key={w.id} value={w.id}>
+                      {w.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label style={{ display: "grid", gap: 4, fontSize: 11.5, color: "#475569" }}>
+                <span>关联代码仓库</span>
+                <select
+                  value={repositoryId}
+                  onChange={(e) => setRepositoryId(e.target.value)}
+                  disabled={loadingMeta}
+                  style={{
+                    padding: "6px 8px",
+                    borderRadius: 8,
+                    border: "1px solid #cbd5e1",
+                    fontSize: 12,
+                    background: "#ffffff",
+                    color: "#0f172a",
+                  }}
+                >
+                  {repos.length === 0 ? <option value="">无需代码仓库（纯文档/通用）</option> : null}
+                  {repos.map((r) => (
+                    <option key={r.id} value={r.id}>
+                      {r.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+          </details>
         </div>
       ) : (
         <div
@@ -607,24 +612,6 @@ function IssueConfirmCard({ spec = null, projectId = "" }) {
       <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
         {!done ? (
           <>
-            <button
-              type="button"
-              disabled={submitting}
-              onClick={() => submitIssue(false)}
-              style={{
-                appearance: "none",
-                border: "none",
-                borderRadius: 9,
-                padding: "7px 14px",
-                fontSize: 12.5,
-                fontWeight: 600,
-                cursor: submitting ? "wait" : "pointer",
-                background: "#4f46e5",
-                color: "#ffffff",
-              }}
-            >
-              {submitting ? "正在建单..." : "✅ 确认这是需求并建单"}
-            </button>
             {workflowId ? (
               <button
                 type="button"
@@ -632,19 +619,37 @@ function IssueConfirmCard({ spec = null, projectId = "" }) {
                 onClick={() => submitIssue(true)}
                 style={{
                   appearance: "none",
-                  border: "1px solid #c7d2fe",
+                  border: "none",
                   borderRadius: 9,
-                  padding: "7px 13px",
+                  padding: "7px 14px",
                   fontSize: 12.5,
                   fontWeight: 600,
                   cursor: submitting ? "wait" : "pointer",
-                  background: "#eef2ff",
-                  color: "#4338ca",
+                  background: "#4f46e5",
+                  color: "#ffffff",
                 }}
               >
-                🚀 建单并立即按 SOP 执行
+                {submitting ? "正在启动..." : "🚀 确认，让 AI 开始做"}
               </button>
             ) : null}
+            <button
+              type="button"
+              disabled={submitting}
+              onClick={() => submitIssue(false)}
+              style={{
+                appearance: "none",
+                border: workflowId ? "1px solid #c7d2fe" : "none",
+                borderRadius: 9,
+                padding: "7px 13px",
+                fontSize: 12.5,
+                fontWeight: 600,
+                cursor: submitting ? "wait" : "pointer",
+                background: workflowId ? "#eef2ff" : "#4f46e5",
+                color: workflowId ? "#4338ca" : "#ffffff",
+              }}
+            >
+              {submitting ? "正在保存..." : (workflowId ? "先记下来，稍后再做" : "✅ 确认记录此任务")}
+            </button>
           </>
         ) : (
           <>

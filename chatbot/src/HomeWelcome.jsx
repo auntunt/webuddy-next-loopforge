@@ -2,7 +2,7 @@ import React, { useId } from "react";
 import HomeLogo from "./HomeLogo";
 import "./home-welcome.css";
 
-const subtitle = "让 AI 真正看懂存量系统，守住代码审查底线。";
+const subtitle = "像和同事聊天一样交代任务——查资料、写方案、改代码与验收，直接说就行。";
 
 function TitleSweep() {
   const identity = useId().replaceAll(":", "");
@@ -47,27 +47,27 @@ const quickEntries = [
   {
     view: "start-task",
     primary: true,
-    title: "⚡ 提需求 / 修 Bug",
-    desc: "一句话描述需求或报错，AI 自动改代码、跑验证并交付 PR",
+    title: "⚡ 直接交代任务 / 提需求",
+    desc: "用大白话描述想做什么或遇到什么问题，AI 自动规划执行并交成果",
     cta: "立即开始 →",
   },
   {
     view: "knowledgebase",
-    title: "了解项目",
-    desc: "看业务架构、模块说明与源码定位（只读，不会改代码）",
-    cta: "打开知识库 →",
+    title: "📚 查看资料与项目",
+    desc: "浏览已上传的文档、业务说明与项目结构（只读查看，不会改动文件）",
+    cta: "打开资料库 →",
   },
   {
     view: "codereview",
-    title: "检查代码",
-    desc: "一键查改动风险、人工签收通过或打回返工",
-    cta: "进入代码审查 →",
+    title: "🔍 检查修改与风险",
+    desc: "一键查改动有没有隐患，满意就确认采用，不满意让 AI 重改",
+    cta: "查看检查 →",
   },
   {
     view: "autotest",
-    title: "验证功能",
-    desc: "用真机浏览器自动点一遍核心流程并核验截图",
-    cta: "进入自动化测试 →",
+    title: "🧪 自动点一遍页面",
+    desc: "让 AI 用真实浏览器自动把核心流程点一遍并截图给你验收",
+    cta: "进入验证 →",
   },
 ];
 

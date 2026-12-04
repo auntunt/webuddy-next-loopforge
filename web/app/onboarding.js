@@ -197,19 +197,20 @@
     const unimportedMCPs = allMCPs.filter(m => !importedMcpSet.has(m.name.toLowerCase()) && !importedMcpSet.has(('ext-' + m.name).toLowerCase()));
     const ready = !envState.overviewError && onlineRunners.length > 0 && totalCLIs > 0 && (okCLIs > 0 || badCLIs < totalCLIs);
 
+    const isZeroProject = (ov ? (ov.importedRepos || 0) : 0) === 0 && ((window.state?.data?.projects || []).length === 0);
     const kbWarn = envState.mcp && envState.mcp.status === 'error';
-    const allHealthy = ready && badCLIs === 0 && !kbWarn;
+    const allHealthy = (ready || isZeroProject) && badCLIs === 0 && !kbWarn;
     const statusBanner =
       '<div class="wb-panel" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;border-color:' + (allHealthy ? 'rgba(16,185,129,0.45)' : 'rgba(245,158,11,0.55)') + '">' +
         '<div>' +
           '<div style="font-size:17px;font-weight:700">' +
             (envState.overviewError
               ? '🔴 环境读取失败'
-              : ready
-                ? ((badCLIs > 0 || kbWarn) ? '🟡 基本可用（存在 ' + (badCLIs + (kbWarn ? 1 : 0)) + ' 项待修复提醒）' : '🟢 环境已就绪，可以直接干活')
+              : (ready || isZeroProject)
+                ? ((badCLIs > 0 || kbWarn) ? '🟡 基本可用（存在 ' + (badCLIs + (kbWarn ? 1 : 0)) + ' 项待修复提醒）' : (isZeroProject ? '🟢 云端助手已就绪，可直接开始对话' : '🟢 环境已就绪，可以直接干活'))
                 : '🟡 请先连接一台执行机器') +
           '</div>' +
-          '<div class="wb-subtitle" style="margin-top:2px">在线机器 ' + onlineRunners.length + ' 台 · 已挂载项目 ' + (ov ? ov.importedRepos : 0) + ' 个 · 知识库服务' + esc(envState.mcp.detail) + '</div>' +
+          '<div class="wb-subtitle" style="margin-top:2px">' + (isZeroProject ? '无需配置本机环境 · 绑定首个项目或直接聊天即可开始' : ('在线机器 ' + onlineRunners.length + ' 台 · 已挂载项目 ' + (ov ? ov.importedRepos : 0) + ' 个 · 知识库服务' + esc(envState.mcp.detail))) + '</div>' +
         '</div>' +
         '<div class="wb-actions">' +
           ((!ov || ov.isAdmin !== false)
@@ -251,7 +252,6 @@
       },
     }, null, 2);
 
-    const isZeroProject = (ov ? (ov.importedRepos || 0) : 0) === 0 && ((window.state?.data?.projects || []).length === 0);
     const zeroProjectHero = isZeroProject
       ? '<div class="wb-panel" style="border-color:rgba(79,70,229,.45);background:linear-gradient(135deg,rgba(79,70,229,.08),rgba(16,185,129,.04))">' +
           '<div style="display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap">' +

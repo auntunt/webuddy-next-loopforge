@@ -5,9 +5,9 @@ import { usePanelPresence } from "./usePanelPresence";
 import "./permission-picker.css";
 
 const modes = [
-  { id: "confirm", icon: "gate", label: "请求批准", detail: "工作区文件和命令自动执行；平台写入由你确认，外部工具写入需要授权。" },
-  { id: "assisted", icon: "confirmation-check", label: "帮我批准", detail: "工作区文件和命令自动执行；git push 等外部写入命令由 AI 审查直接批准或拒绝；平台写入未通过审查时交给你确认。" },
-  { id: "auto", icon: "priority-bolt", label: "完全权限", tone: "danger", detail: "工作区文件和命令自动执行；平台及外部操作使用当前账号权限直接执行。" },
+  { id: "confirm", icon: "gate", label: "改前问我（安全）", detail: "日常查资料和草稿自动完成；真正写入或提交前都会先弹窗让你确认。" },
+  { id: "assisted", icon: "confirmation-check", label: "小事直接做，大事问我", detail: "常规步骤由 AI 复核后自动放行；存在风险或把握不足的操作交给你拍板。" },
+  { id: "auto", icon: "priority-bolt", label: "全权代办", tone: "danger", detail: "授权 AI 全程自主推进并完成操作，无需中途反复确认。" },
 ];
 
 export function normalizeApprovalMode(value) {

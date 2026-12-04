@@ -2113,3 +2113,31 @@ function switchView(name){
   }
 }
 function renderAll(){renderUserBadge();renderPlatformNav();renderObsTabs();renderProjectSwitcher();renderIssues();renderSOPCatalog();renderWorkflowMeta();renderCanvas();renderProperties();renderAgents();renderAssets();renderMCPManagement();renderRuns();renderSync();renderProjectAdmin();renderDashboard();renderGuide();updateApprovalBadge();showDirectRunButton($('#flowView').classList.contains('active'))}
+
+(function initWebuddyUiMode(){
+  const KEY='webuddy.uiMode';
+  function applyMode(mode){
+    const isSimple=mode!=='pro';
+    document.body.classList.toggle('wb-simple-mode',isSimple);
+    const lbl=document.getElementById('railModeLabel');
+    const btn=document.getElementById('railModeToggle');
+    if(lbl)lbl.textContent=isSimple?'专业版':'极简版';
+    if(btn)btn.setAttribute('data-tooltip',isSimple?'切换为研发专业模式（显示 SOP、代码审查、自动化测试与团队管理）':'切回极简模式（像 ChatGPT 一样清爽）');
+    try{localStorage.setItem(KEY,isSimple?'simple':'pro')}catch(_){}
+    document.querySelectorAll('iframe').forEach(fr=>{
+      try{fr.contentWindow?.postMessage({type:'webuddy-ui-mode',mode:isSimple?'simple':'pro'},location.origin)}catch(_){}
+    });
+    if(typeof loadKnowledgeBaseView==='function'&&document.getElementById('knowledgebaseView')?.classList.contains('active')){
+      try{window.renderKnowledgeBaseView?.()}catch(_){}
+    }
+  }
+  window.setWebuddyUiMode=applyMode;
+  window.getWebuddyUiMode=()=>document.body.classList.contains('wb-simple-mode')?'simple':'pro';
+  const saved=(()=>{try{return localStorage.getItem(KEY)}catch(_){return null}})();
+  applyMode(saved==='pro'?'pro':'simple');
+  document.getElementById('railModeToggle')?.addEventListener('click',()=>{
+    const next=document.body.classList.contains('wb-simple-mode')?'pro':'simple';
+    applyMode(next);
+    if(typeof toast==='function')toast(next==='pro'?'已切换至研发专业模式':'已切换至极简模式（清爽无黑话）','ok');
+  });
+})();

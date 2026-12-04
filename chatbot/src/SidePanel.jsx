@@ -511,7 +511,7 @@ export default function SidePanel({
   }
   const visibleArtifacts = artifacts.filter((a) => !/\.webuddy-card$/i.test(String(a?.name || a?.title || "")));
   return (
-    <aside className="side-panel" aria-label="产物与 SOP">
+    <aside className="side-panel" aria-label="文件与预览">
       <header className="panel-tabs">
         <SlidingTabs aria-label="右侧面板">
           <button
@@ -523,9 +523,9 @@ export default function SidePanel({
             }}
           >
             <Folder size={14} />
-            产物
-            {artifacts.length ? (
-              <span className="count">{artifacts.length}</span>
+            文件与预览
+            {visibleArtifacts.length ? (
+              <span className="count">{visibleArtifacts.length}</span>
             ) : null}
           </button>
           <button
@@ -537,7 +537,7 @@ export default function SidePanel({
             }}
           >
             <GitBranch size={14} />
-            SOP
+            自动化流程
           </button>
         </SlidingTabs>
         <IconButton label="关闭侧边栏" onClick={onClose}>

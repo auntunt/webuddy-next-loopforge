@@ -92,25 +92,25 @@
       </button>
 
       <!-- 3. 流程模板 (SOP) -->
-      <button class="rail-btn nav" data-view="sops" data-nav-match="flow" data-tooltip="执行流程 (SOP)" aria-label="流程模板">
+      <button class="rail-btn nav" data-view="sops" data-pro-only="1" data-nav-match="flow" data-tooltip="执行流程 (SOP)" aria-label="流程模板">
         <svg class="agent-icon harness-icon" data-icon="workflow" data-icon-motion="idle" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle class="node-a" cx="6" cy="6" r="2.2" fill="currentColor" fill-opacity="0"/><circle class="node-b" cx="6" cy="18" r="2.2" fill="currentColor" fill-opacity="0"/><circle class="node-c" cx="18" cy="12" r="2.2" fill="currentColor" fill-opacity="0"/><path pathLength="1" d="M8.2 6C12 6 14 8.2 16.45 10.45M8.2 18C12 18 14 15.8 16.45 13.55"/><path class="signal" pathLength="1" d="M8.2 6C12 6 14 8.2 16.45 10.45M8.2 18C12 18 14 15.8 16.45 13.55" opacity="0" stroke-width="2.5"/></svg>
         <span class="rail-label">流程</span>
       </button>
 
       <!-- 4. 知识库与代码图谱 (Webuddy Core) -->
-      <button class="rail-btn nav" data-view="knowledgebase" data-tooltip="知识库与图谱" aria-label="知识库">
+      <button class="rail-btn nav" data-view="knowledgebase" data-tooltip="知识库与资料" aria-label="知识库">
         <svg class="agent-icon harness-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
-        <span class="rail-label">知识库</span>
+        <span class="rail-label">资料库</span>
       </button>
 
       <!-- 5. 代码审查 (Webuddy Core) -->
-      <button class="rail-btn nav" data-view="codereview" data-tooltip="代码审查" aria-label="代码审查">
+      <button class="rail-btn nav" data-view="codereview" data-pro-only="1" data-tooltip="代码审查" aria-label="代码审查">
         <svg class="agent-icon harness-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/><line x1="14" y1="4" x2="10" y2="20"/></svg>
         <span class="rail-label">审查</span>
       </button>
 
       <!-- 5.5 自动化测试与五步自愈 (Webuddy AutoTest) -->
-      <button class="rail-btn nav" data-view="autotest" data-tooltip="自动化测试" aria-label="自动化测试">
+      <button class="rail-btn nav" data-view="autotest" data-pro-only="1" data-tooltip="自动化测试" aria-label="自动化测试">
         <svg class="agent-icon harness-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M9 3h6"/><path d="M10 3v5.2L5.2 17a2 2 0 0 0 1.75 3h10.1a2 2 0 0 0 1.75-3L14 8.2V3"/><path d="M8.5 14h7"/></svg>
         <span class="rail-label">测试</span>
       </button>
@@ -123,13 +123,13 @@
       </button>
 
       <!-- 7. 效能统计 -->
-      <button class="rail-btn nav" data-view="observability" data-tooltip="统计与用量" aria-label="统计">
+      <button class="rail-btn nav" data-view="observability" data-pro-only="1" data-tooltip="统计与用量" aria-label="统计">
         <svg class="agent-icon harness-icon" data-icon="chart" data-icon-motion="idle" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M4 19V5"/><path d="M4 19h16"/><path d="M8 17V9"/><path d="M12 17V7"/><path d="M16 17v-5"/></svg>
         <span class="rail-label">统计</span>
       </button>
 
       <!-- 9. 团队与租户管理 -->
-      <button class="rail-btn nav" data-view="platform" data-tooltip="团队管理" aria-label="团队管理">
+      <button class="rail-btn nav" data-view="platform" data-pro-only="1" data-tooltip="团队管理" aria-label="团队管理">
         <svg class="agent-icon harness-icon" data-icon="users" data-icon-motion="idle" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="9" cy="8" r="3"/><path d="M3 20v-1a6 6 0 0 1 12 0v1"/><path d="M16 5a3 3 0 0 1 0 6"/><path d="M17 14a5 5 0 0 1 4 5v1"/></svg>
         <span class="rail-label">团队</span>
       </button>
@@ -137,6 +137,12 @@
 
     <div class="rail-bottom">
       <div class="rail-divider" role="separator"></div>
+
+      <!-- 极简模式 / 研发专业模式一键切换 -->
+      <button class="rail-btn" id="railModeToggle" type="button" data-tooltip="切换研发专业模式 / 极简模式" aria-label="切换界面模式">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12 3l1.9 5.8L20 11l-6.1 2.2L12 19l-1.9-5.8L4 11l6.1-2.2z"/></svg>
+        <span class="rail-label" id="railModeLabel">专业版</span>
+      </button>
 
       <!-- 设置 -->
       <button class="rail-btn nav" id="railSettingsEntry" data-view="settings" data-tooltip="设置" aria-label="设置" aria-controls="settingsSidebar" aria-expanded="false">
