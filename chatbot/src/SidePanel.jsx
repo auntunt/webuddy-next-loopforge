@@ -42,8 +42,7 @@ function useCountdown(expiresAt) {
       if (typeof document !== "undefined" && document.hidden) return;
       setNow(Date.now());
     }, 1000);
-    const visibleArtifacts = artifacts.filter((a) => !/\.webuddy-card$/i.test(String(a?.name || a?.title || "")));
-  return () => clearInterval(timer);
+    return () => clearInterval(timer);
   }, [deadline]);
   if (Number.isNaN(deadline)) return null;
   return Math.max(0, Math.ceil((deadline - now) / 1000));
@@ -115,8 +114,7 @@ export function DraftCard({
         .finally(() => {
           if (current) setLoadingRepositories(false);
         });
-    const visibleArtifacts = artifacts.filter((a) => !/\.webuddy-card$/i.test(String(a?.name || a?.title || "")));
-  return () => {
+    return () => {
       current = false;
     };
   }, [artifact.id, isImport, projectId]);
@@ -150,7 +148,6 @@ export function DraftCard({
       : artifact.kind === "sop"
         ? GitBranch
         : Check;
-  const visibleArtifacts = artifacts.filter((a) => !/\.webuddy-card$/i.test(String(a?.name || a?.title || "")));
   return (
     <div className="draft-card">
       <Title
@@ -428,8 +425,7 @@ export default function SidePanel({
       if (typeof document !== "undefined" && document.hidden) return;
       void load();
     }, 4000);
-    const visibleArtifacts = artifacts.filter((a) => !/\.webuddy-card$/i.test(String(a?.name || a?.title || "")));
-  return () => clearInterval(timer);
+    return () => clearInterval(timer);
   }, [
     projectId,
     runs.some(
