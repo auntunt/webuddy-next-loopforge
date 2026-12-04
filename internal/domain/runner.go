@@ -177,7 +177,10 @@ type Runner struct {
 	RunLimit   int             `json:"runLimit"`
 	Status     string          `json:"status"`
 	Runtimes   []RunnerRuntime `json:"runtimes,omitempty"`
-	LastSeenAt *time.Time      `json:"lastSeenAt,omitempty"`
+	// HostProfile carries live CLI probe status (populated in memory by runner
+	// heartbeats) so the chat composer can automatically prefer healthy CLIs.
+	HostProfile any        `json:"hostProfile,omitempty"`
+	LastSeenAt  *time.Time `json:"lastSeenAt,omitempty"`
 	// OwnerUserID is the user who bound this machine via bind-cli.sh; the
 	// personal 执行器 page lists machines by owner.
 	OwnerUserID      int64      `json:"ownerUserId,omitempty"`

@@ -695,23 +695,44 @@ export function useChat() {
     accessibleMachines.find(machine =>
       machine.runtimes?.some(runtime => runtime.authMode !== "personal"),
     );
+  const runnerCliProbe = (providerId) => {
+    const clis = runner?.hostProfile?.clis;
+    if (!Array.isArray(clis) || !clis.length) return null;
+    const probeKey = providerId === "claude-code" ? "claude" : providerId;
+    return clis.find(c => c && (c.id === probeKey || c.id === providerId)) || null;
+  };
   const availableExecutors = EXECUTORS.flatMap(item => {
-    const local = ["codex", "claude-code", "agy"].includes(item.id) &&
-      runner?.runtimes?.some(runtime => runtime.provider === item.id && runtime.authMode !== "personal");
-    if (local) return [{ ...item, detail: "使用执行机器上的本机登录态。" }];
+    const localRuntime = ["codex", "claude-code", "agy"].includes(item.id)
+      ? runner?.runtimes?.find(runtime => runtime.provider === item.id && runtime.authMode !== "personal")
+      : null;
+    if (localRuntime) {
+      const cli = runnerCliProbe(item.id);
+      const probeStatus = cli?.probeStatus || "";
+      const probeFailed = localRuntime.status === "disabled" ||
+        probeStatus === "auth_error" || probeStatus === "error" || probeStatus === "model_error";
+      const probeOk = probeStatus === "ok";
+      const detail = probeFailed
+        ? "本机 CLI 登录或探活异常，建议切换其他可用引擎。"
+        : (cli?.defaultModel ? `使用本机登录态（${cli.defaultModel}）。` : "使用执行机器上的本机登录态。");
+      return [{ ...item, detail, _healthRank: probeOk ? 0 : (probeFailed ? 2 : 1), _probeFailed: probeFailed }];
+    }
     const configured = catalogEngines.find(engine => engine.id === item.id)?.configured ??
       personalEngineConfigured(user, item.id);
-    return configured || (item.id === "codebuddy" && sponsoredModel) ? [item] : [];
-  });
+    return configured || (item.id === "codebuddy" && sponsoredModel) ? [{ ...item, _healthRank: 1, _probeFailed: false }] : [];
+  }).sort((a, b) => (a._healthRank ?? 1) - (b._healthRank ?? 1));
   // Drafts can use any available executor. A recorded conversation keeps its
   // executor even if its authentication changes.
   const availableExecutor = id => availableExecutors.find(item => item.id === id);
-  const preferred = !activeId && !draftExecutorPicked.current && availableExecutor(accountDefaults?.executor);
+  const healthyFallback = availableExecutors.find(item => !item._probeFailed);
+  const selectedEntry = availableExecutor(selection.executor);
+  const preferredEntry = !activeId && !draftExecutorPicked.current ? availableExecutor(accountDefaults?.executor) : null;
+  const preferred = preferredEntry && !(preferredEntry._probeFailed && healthyFallback) ? preferredEntry : null;
+  const activeSelected = selectedEntry && !(selectedEntry._probeFailed && healthyFallback && !draftExecutorPicked.current) ? selectedEntry : null;
   const keepSessionExecutor = activeId && (session?.id !== activeId || submitting ||
     generation?.status === "running" || conversationEngine(session?.messages, models, session?.executor) ||
     (session?.executionTarget?.pool === "runner" && !executionMachines.machinesReady));
   const executor = keepSessionExecutor || !user || user.isGuest ? selection.executor :
-    (preferred || availableExecutor(selection.executor) || availableExecutors[0])?.id || "";
+    (preferred || activeSelected || healthyFallback || availableExecutors[0])?.id || "";
   const { model, effort } = executor === selection.executor ? selection : { model: null, effort: null };
   function resolveComposerModel(
     { executor, model, effort }, conversation, draft,

@@ -240,6 +240,13 @@ func (h *runnersHandlers) runners(c *gin.Context) {
 		}
 		list = mine
 	}
+	if h.runnerProfiles != nil {
+		for i := range list {
+			if prof, ok := h.runnerProfiles.Load(list[i].ID); ok {
+				list[i].HostProfile = prof
+			}
+		}
+	}
 	c.JSON(http.StatusOK, list)
 }
 

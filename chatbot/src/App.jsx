@@ -2606,7 +2606,7 @@ export default function App() {
                         e.target.value = "";
                       }}
                     />
-                    {proMode && hasComposerExecutor && chat.executors.length > 0 && !pinnedExecutor && !chat.submitting ? (
+                    {hasComposerExecutor && chat.executors.length > 0 && !pinnedExecutor && !chat.submitting ? (
                       <PermissionPicker
                         label="CLI"
                         disabled={composerLoading}
