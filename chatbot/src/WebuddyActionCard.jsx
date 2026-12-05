@@ -2009,13 +2009,16 @@ function KBUpdateCard({ spec = null, projectId = "", autoDetected = false }) {
   const total = Number(cov.total || 0);
   const confirmed = Number(cov.confirmed || 0);
   const draft = Number(cov.draft || 0);
+  const factsOnly = Number(cov.factsOnly || 0);
   const analyzed = Number(cov.analyzed || confirmed + draft);
+  const covered = total > 0 ? Math.min(total, analyzed + factsOnly) : analyzed + factsOnly;
   const pending = Number(cov.pending || 0);
   const stale = Number(cov.stale || 0);
   const remaining = pending + stale;
-  const pct = total > 0 ? Math.min(100, Math.round((analyzed / total) * 100)) : 0;
+  const pct = total > 0 ? Math.min(100, Math.round((covered / total) * 100)) : 0;
   const confirmedPct = total > 0 ? Math.min(100, Math.round((confirmed / total) * 100)) : 0;
-  const draftPct = Math.max(0, pct - confirmedPct);
+  const draftPct = total > 0 ? Math.min(100 - confirmedPct, Math.round((draft / total) * 100)) : 0;
+  const factsOnlyPct = Math.max(0, pct - confirmedPct - draftPct);
 
   const displayPages =
     batchPages.length > 0
@@ -2124,7 +2127,7 @@ function KBUpdateCard({ spec = null, projectId = "", autoDetected = false }) {
               }}
             >
               <span>
-                <strong>已分析 {analyzed}</strong> / 共 {total} 页（{pct}%）
+                <strong>{factsOnly > 0 && analyzed === 0 ? `已覆盖 ${covered}` : `已分析 ${covered}`}</strong> / 共 {total} 页（{pct}%）
                 {batchDelta > 0 ? (
                   <span style={{ color: "#15803d", fontWeight: 600, marginLeft: 6 }}>
                     本次新增 +{batchDelta} 页
@@ -2132,7 +2135,8 @@ function KBUpdateCard({ spec = null, projectId = "", autoDetected = false }) {
                 ) : null}
               </span>
               <span style={{ color: "#64748b" }}>
-                已确认 {confirmed} · 待确认 {draft} · 未分析 {pending}
+                已确认 {confirmed} · 待确认 {draft}
+                {factsOnly > 0 ? ` · 结构保底 ${factsOnly}` : ""} · 未分析 {pending}
                 {stale > 0 ? ` · 过期 ${stale}` : ""}
               </span>
             </div>
@@ -2150,6 +2154,9 @@ function KBUpdateCard({ spec = null, projectId = "", autoDetected = false }) {
               ) : null}
               {draftPct > 0 ? (
                 <div style={{ width: `${draftPct}%`, background: "#2563eb", transition: "width 0.3s" }} />
+              ) : null}
+              {factsOnlyPct > 0 ? (
+                <div style={{ width: `${factsOnlyPct}%`, background: "#38bdf8", transition: "width 0.3s" }} />
               ) : null}
             </div>
           </div>
