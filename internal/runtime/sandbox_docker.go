@@ -461,6 +461,71 @@ func inspectDockerWorkspaceMounts(ctx context.Context, name string) (*dockerWork
 	return workspace, nil
 }
 
+type dockerSelfMount struct {
+	Source      string `json:"Source"`
+	Destination string `json:"Destination"`
+}
+
+var (
+	dockerSelfMountsOnce sync.Once
+	dockerSelfMountsList []dockerSelfMount
+)
+
+func loadDockerSelfMounts() []dockerSelfMount {
+	dockerSelfMountsOnce.Do(func() {
+		if _, err := os.Stat("/.dockerenv"); err != nil {
+			return
+		}
+		host, err := os.Hostname()
+		if err != nil || strings.TrimSpace(host) == "" {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		out, err := exec.CommandContext(ctx, "docker", "inspect", strings.TrimSpace(host), "--format", "{{json .Mounts}}").Output()
+		if err != nil {
+			return
+		}
+		var raw []dockerSelfMount
+		if err := json.Unmarshal(out, &raw); err != nil {
+			return
+		}
+		var filtered []dockerSelfMount
+		for _, m := range raw {
+			src := strings.TrimRight(strings.TrimSpace(m.Source), "/")
+			dst := strings.TrimRight(strings.TrimSpace(m.Destination), "/")
+			if src == "" || dst == "" || src == dst {
+				continue
+			}
+			filtered = append(filtered, dockerSelfMount{Source: src, Destination: dst})
+		}
+		sort.Slice(filtered, func(i, j int) bool {
+			return len(filtered[i].Destination) > len(filtered[j].Destination)
+		})
+		dockerSelfMountsList = filtered
+	})
+	return dockerSelfMountsList
+}
+
+// dockerHostBindSource translates a path inside the platform container (such as
+// /webuddy-data/cli on Windows Docker Desktop) to the Docker-daemon host bind
+// source path reported by inspecting the platform container's own mounts.
+func dockerHostBindSource(containerPath string) string {
+	cleaned := filepath.Clean(strings.TrimSpace(containerPath))
+	if cleaned == "" || cleaned == "." {
+		return containerPath
+	}
+	for _, m := range loadDockerSelfMounts() {
+		if cleaned == m.Destination {
+			return m.Source
+		}
+		if strings.HasPrefix(cleaned, m.Destination+"/") {
+			return m.Source + cleaned[len(m.Destination):]
+		}
+	}
+	return containerPath
+}
+
 func dockerBindMatchesWorkspace(source, workspace string) bool {
 	if strings.TrimSpace(source) == "" || strings.TrimSpace(workspace) == "" {
 		return false
@@ -473,7 +538,11 @@ func dockerBindMatchesWorkspace(source, workspace string) bool {
 	if err != nil {
 		return false
 	}
-	return filepath.Clean(got) == filepath.Clean(want)
+	if filepath.Clean(got) == filepath.Clean(want) {
+		return true
+	}
+	mapped := dockerHostBindSource(want)
+	return mapped != want && filepath.Clean(got) == filepath.Clean(mapped)
 }
 
 // dockerSandboxesUnder maps sandbox container name -> workspace directory name
@@ -752,7 +821,7 @@ func (s *dockerSandbox) start(ctx context.Context, recreate bool) error {
 		return err
 	}
 	image := built
-	args := []string{"create", "--name", name, "--init", "--cap-drop=ALL", "--security-opt", "no-new-privileges", "-v", workspace + ":/workspace"}
+	args := []string{"create", "--name", name, "--init", "--cap-drop=ALL", "--security-opt", "no-new-privileges", "-v", dockerHostBindSource(workspace) + ":/workspace"}
 	// Native installs own private (0700) workspaces as the service user.
 	// A root image without DAC capabilities cannot access another UID's bind.
 	// Run default/root images as that user; retain explicit non-root image users.
@@ -781,7 +850,8 @@ func (s *dockerSandbox) start(ctx context.Context, recreate bool) error {
 		args = append(args, "--network", network)
 	}
 	if root := s.requirements.ConversationRoot; root != "" {
-		args = append(args, "-v", root+":"+root+":ro", "-v", filepath.Join(root, "home")+":"+filepath.Join(root, "home"), "-v", workspace+":"+filepath.Join(root, "ws"))
+		homeDir := filepath.Join(root, "home")
+		args = append(args, "-v", dockerHostBindSource(root)+":"+root+":ro", "-v", dockerHostBindSource(homeDir)+":"+homeDir, "-v", dockerHostBindSource(workspace)+":"+filepath.Join(root, "ws"))
 		guards, err := conversationGuardMounts(root)
 		if err != nil {
 			return err
@@ -797,7 +867,7 @@ func (s *dockerSandbox) start(ctx context.Context, recreate bool) error {
 		if err := os.MkdirAll(cliDir, 0o755); err != nil {
 			return fmt.Errorf("prepare runtime CLI directory: %w", err)
 		}
-		args = append(args, "--mount", "type=bind,src="+cliDir+",dst="+cliDir+",readonly")
+		args = append(args, "--mount", "type=bind,src="+dockerHostBindSource(cliDir)+",dst="+cliDir+",readonly")
 	}
 	if p.ReadOnlyRootFS {
 		args = append(args, "--read-only", "--tmpfs", "/tmp:rw,noexec,nosuid,size=256m")

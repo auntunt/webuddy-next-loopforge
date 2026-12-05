@@ -80,10 +80,10 @@ func conversationGuardMounts(root string) ([]string, error) {
 	}
 	var mounts []string
 	for _, parent := range parents {
-		mounts = append(mounts, "-v", parent+":"+parent)
+		mounts = append(mounts, "-v", dockerHostBindSource(parent)+":"+parent)
 	}
 	for _, file := range files {
-		mounts = append(mounts, "-v", file+":"+file+":ro")
+		mounts = append(mounts, "-v", dockerHostBindSource(file)+":"+file+":ro")
 	}
 	return mounts, nil
 }

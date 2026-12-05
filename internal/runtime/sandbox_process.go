@@ -565,7 +565,7 @@ func dockerAgentStateMountRequirements(requirements SandboxRequirements) ([]stri
 			return nil, fmt.Errorf("Agent CLI state path is not a directory: %s", state.path)
 		}
 		target := filepath.ToSlash(filepath.Join("/root", filepath.Base(state.path)))
-		args = append(args, "--mount", "type=bind,src="+state.path+",dst="+target)
+		args = append(args, "--mount", "type=bind,src="+dockerHostBindSource(state.path)+",dst="+target)
 		for _, name := range state.files {
 			stateFile := filepath.Join(filepath.Dir(state.path), name)
 			fileInfo, fileErr := os.Stat(stateFile)
@@ -573,7 +573,7 @@ func dockerAgentStateMountRequirements(requirements SandboxRequirements) ([]stri
 				if !fileInfo.Mode().IsRegular() {
 					return nil, fmt.Errorf("Agent CLI state path is not a regular file: %s", stateFile)
 				}
-				args = append(args, "--mount", "type=bind,src="+stateFile+",dst=/root/"+name)
+				args = append(args, "--mount", "type=bind,src="+dockerHostBindSource(stateFile)+",dst=/root/"+name)
 			} else if !os.IsNotExist(fileErr) {
 				return nil, fileErr
 			}
