@@ -173,6 +173,7 @@ export function collectArtifacts(session) {
     );
     for (const [index, match] of [...blocks].entries()) {
       const label = match[1].trim();
+      if (/^webuddy-card\b/i.test(label)) continue;
       const language = label.split(/\s/)[0].toLowerCase();
       const type = ["mermaid", "svg", "html", "slides", "ppt"].includes(
         language,

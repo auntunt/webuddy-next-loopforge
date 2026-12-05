@@ -202,7 +202,7 @@ function ActiveProjectSopBanner({ run, sops, nowMs }) {
 }
 
 function IssueConfirmCard({ spec = null, projectId = "" }) {
-  const targetProjectId = (spec && spec.projectId) || projectId || "";
+  const targetProjectId = resolveCardProjectId(spec, projectId);
   const [title, setTitle] = useState((spec && spec.title) || "");
   const [description, setDescription] = useState((spec && spec.description) || "");
   const [workflowId, setWorkflowId] = useState((spec && spec.suggestedSopId) || "");
@@ -222,6 +222,8 @@ function IssueConfirmCard({ spec = null, projectId = "" }) {
   useEffect(() => {
     if (repos.length > 0 && !repos.some((r) => r.id === repositoryId)) {
       setRepositoryId(repos[0].id);
+    } else if (repos.length === 0 && repositoryId) {
+      setRepositoryId("");
     }
     if (sops.length > 0 && (!workflowId || !sops.some((w) => w.id === workflowId))) {
       if (spec?.suggestedSopId) {
@@ -277,9 +279,10 @@ function IssueConfirmCard({ spec = null, projectId = "" }) {
         priority: "medium",
       };
       if (workflowId) payload.workflowId = workflowId;
-      if (repositoryId) {
-        payload.repositoryId = repositoryId;
-        payload.repositoryIds = [repositoryId];
+      const validRepo = repos.find((r) => r.id === repositoryId && (!r.projectId || r.projectId === targetProjectId));
+      if (validRepo) {
+        payload.repositoryId = validRepo.id;
+        payload.repositoryIds = [validRepo.id];
       }
       const issue = await api("/api/issues", {
         method: "POST",
@@ -1857,9 +1860,11 @@ function UploadArchiveCard({ spec = null, projectId = "", autoDetected = false }
 }
 
 function resolveCardProjectId(spec, propPid) {
+  const active = String(propPid || "").trim();
+  if (active && active !== "undefined" && active !== "null") return active;
   const raw = String((spec && spec.projectId) || "").trim();
   if (raw && !/^<.*>$/.test(raw) && raw !== "undefined" && raw !== "null") return raw;
-  return String(propPid || "").trim();
+  return "";
 }
 
 function KBUpdateCard({ spec = null, projectId = "", autoDetected = false }) {

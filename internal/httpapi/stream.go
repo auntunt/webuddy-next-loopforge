@@ -155,7 +155,9 @@ func (h *streamHandlers) chatClarify(c *gin.Context) {
 		ids := issue.EffectiveRepositoryIDs()
 		if len(ids) == 0 {
 			if project, ok := h.repo.Project(issue.ProjectID); ok && project.DefaultRepositoryID != "" {
-				ids = []string{project.DefaultRepositoryID}
+				if defRepo, rOk := h.repo.Repository(project.DefaultRepositoryID); rOk && defRepo.ProjectID == issue.ProjectID {
+					ids = []string{defRepo.ID}
+				}
 			}
 		}
 		var repositories []domain.Repository

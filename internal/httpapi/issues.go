@@ -686,7 +686,9 @@ func (h issuesHandlers) bindIssueRepositories(v *domain.Issue) error {
 	ids := v.EffectiveRepositoryIDs()
 	if len(ids) == 0 {
 		if project, ok := h.repo.Project(v.ProjectID); ok && strings.TrimSpace(project.DefaultRepositoryID) != "" {
-			ids = []string{project.DefaultRepositoryID}
+			if defRepo, rOk := h.repo.Repository(project.DefaultRepositoryID); rOk && defRepo.ProjectID == v.ProjectID {
+				ids = []string{defRepo.ID}
+			}
 		}
 	}
 	repositories := make([]domain.Repository, 0, len(ids))
