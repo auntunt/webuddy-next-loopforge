@@ -396,7 +396,8 @@ const missingSandboxRe =
 const kbUpdateHintRe =
   /(知识库.*(未分析|待确认|无法通过\s*Git|无法.*更新)|未分析.*知识|继续更新.*知识库)/i;
 const uploadArchiveHintRe =
-  /(没有绑定(代码)?仓库|压缩包导入|代码压缩包|尚未绑定仓库|未绑定.*仓库)/i;
+  /(项目(还|尚)?(没有|未)绑定(任何)?(Git|代码)?仓库|(还|尚)(没有|未)绑定(任何)?(Git|代码)?仓库|压缩包导入|上传代码压缩包)/i;
+const repoDeleteContextRe = /(解绑并删除|删除旧仓库|删除仓库|移除仓库|解绑仓库)/;
 const livePreviewHintRe =
   /(端口\s*\d+\s*上没有正在监听|没有正在监听的开发服务器|无法启动这个服务|看不到本地后台|打开本地后台|localhost:\d+|\/admin\.html)/i;
 
@@ -404,22 +405,25 @@ export const RichContent = memo(function RichContent({ message, assets = emptyAs
   const text = typeof message === "string" ? message : visibleText(message);
   const context = useMemo(() => ({ assets, projectId }), [assets, projectId]);
   const hasExplicitCard = Boolean(text) && text.includes("```webuddy-card");
+  const hasDrafts = Boolean(message && typeof message === "object" && Array.isArray(message.drafts) && message.drafts.length > 0);
+  const suppressAutoCards = hasExplicitCard || hasDrafts;
   const showAutoPreviewCard =
-    Boolean(text) && !hasExplicitCard && livePreviewHintRe.test(text);
+    Boolean(text) && !suppressAutoCards && livePreviewHintRe.test(text);
   const showAutoUploadCard =
     Boolean(text) &&
-    !hasExplicitCard &&
+    !suppressAutoCards &&
     !showAutoPreviewCard &&
+    !repoDeleteContextRe.test(text) &&
     uploadArchiveHintRe.test(text);
   const showAutoEnvCard =
     Boolean(text) &&
-    !hasExplicitCard &&
+    !suppressAutoCards &&
     !showAutoPreviewCard &&
     !showAutoUploadCard &&
     missingSandboxRe.test(text);
   const showAutoKBCard =
     Boolean(text) &&
-    !hasExplicitCard &&
+    !suppressAutoCards &&
     !showAutoPreviewCard &&
     !showAutoUploadCard &&
     !showAutoEnvCard &&
