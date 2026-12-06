@@ -28,6 +28,9 @@ func ConfigureConversationSandbox(ctx context.Context, sandbox Sandbox, root str
 	if p, ok := unwrapSandbox(sandbox).(*processSandbox); ok {
 		return configureProcessConversationSandbox(p, root)
 	}
+	if _, ok := unwrapSandbox(sandbox).(*localSandbox); ok {
+		return os.MkdirAll(filepath.Join(root, "home"), 0700)
+	}
 	s, ok := unwrapSandbox(sandbox).(*dockerSandbox)
 	if !ok {
 		return fmt.Errorf("对话工作区只支持 Docker 或 native 沙箱")
@@ -141,7 +144,7 @@ func resolveNativeConversationBinary(provider string) (string, error) {
 			return candidate, nil
 		}
 	}
-	for _, candidate := range []string{"/usr/local/bin/" + binary, "/usr/bin/" + binary} {
+	for _, candidate := range []string{"/opt/homebrew/bin/" + binary, "/usr/local/bin/" + binary, "/usr/bin/" + binary} {
 		if fileIsExecutable(candidate) {
 			return candidate, nil
 		}
@@ -153,9 +156,10 @@ func resolveNativeConversationBinary(provider string) (string, error) {
 }
 
 func ensureConversationCLI(ctx context.Context, sandbox Sandbox, provider, home string) (string, error) {
-	if _, native := unwrapSandbox(sandbox).(*processSandbox); native {
-		// A native workspace runs the execution machine's own CLI, matching
-		// how the platform mode resolves host binaries.
+	switch unwrapSandbox(sandbox).(type) {
+	case *processSandbox, *localSandbox:
+		// A native or local-fallback workspace runs the execution machine's own
+		// CLI, matching how the platform mode resolves host binaries.
 		return resolveNativeConversationBinary(provider)
 	}
 	s, ok := unwrapSandbox(sandbox).(*dockerSandbox)

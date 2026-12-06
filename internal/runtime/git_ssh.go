@@ -99,7 +99,7 @@ func BindTerminalGitSSH(ctx context.Context, sandbox Sandbox, command *CommandSp
 		command.environment["GIT_SSH_COMMAND"] = terminalGitSSHUnavailable
 		return func() {}, nil
 	}
-	root, err := os.MkdirTemp("/tmp", "lf-term-ssh-")
+	root, err := os.MkdirTemp("", "lf-term-ssh-")
 	if err != nil {
 		return nil, err
 	}

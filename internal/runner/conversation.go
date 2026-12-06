@@ -116,7 +116,8 @@ func (d *Daemon) conversationProcess(ctx context.Context, request domain.RunnerW
 			return sb, finish, nil
 		}
 	}
-	result, err := d.conversationProcesses.Handle(ctx, root, workspace, request.Sandbox, req, forward, factory)
+	effectiveSandbox := d.effectiveSandboxSpec(ctx, request.Sandbox, "conversation "+request.RunID)
+	result, err := d.conversationProcesses.Handle(ctx, root, workspace, effectiveSandbox, req, forward, factory)
 	if err != nil {
 		return runnerWorkspaceError(err)
 	}

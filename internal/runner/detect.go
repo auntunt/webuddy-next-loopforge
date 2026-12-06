@@ -83,6 +83,11 @@ func extraSearchPaths() []string {
 	paths := []string{
 		filepath.Join(home, ".local", "bin"),
 		filepath.Join(home, "bin"),
+		filepath.Join(home, ".volta", "bin"),
+		filepath.Join(home, ".bun", "bin"),
+		filepath.Join(home, ".local", "share", "mise", "shims"),
+		filepath.Join(home, ".asdf", "shims"),
+		filepath.Join(home, ".local", "share", "fnm", "aliases", "default", "bin"),
 		"/opt/homebrew/bin",
 		"/usr/local/bin",
 	}
@@ -95,6 +100,38 @@ func extraSearchPaths() []string {
 		}
 	}
 	return paths
+}
+
+// enrichProcessPath appends existing user-local binary directories (Homebrew,
+// nvm, volta, bun, mise, ~/.local/bin) to the daemon's PATH so launchd/systemd
+// services can resolve Node shebangs (#!/usr/bin/env node), npx, and Agent CLIs.
+func enrichProcessPath() {
+	if strings.HasSuffix(os.Args[0], ".test") {
+		return
+	}
+	current := os.Getenv("PATH")
+	existing := map[string]bool{}
+	parts := filepath.SplitList(current)
+	for _, p := range parts {
+		if p != "" {
+			existing[filepath.Clean(p)] = true
+		}
+	}
+	changed := false
+	for _, dir := range extraSearchPaths() {
+		clean := filepath.Clean(dir)
+		if existing[clean] {
+			continue
+		}
+		if info, err := os.Stat(clean); err == nil && info.IsDir() {
+			parts = append(parts, clean)
+			existing[clean] = true
+			changed = true
+		}
+	}
+	if changed {
+		_ = os.Setenv("PATH", strings.Join(parts, string(os.PathListSeparator)))
+	}
 }
 
 // lookupCLI resolves a binary name against PATH first, then the common

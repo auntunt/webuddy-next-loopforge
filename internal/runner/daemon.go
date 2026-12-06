@@ -157,11 +157,12 @@ func (d *Daemon) Run(ctx context.Context) error {
 	if err := d.ensureRegistered(ctx); err != nil {
 		return err
 	}
+	enrichProcessPath()
 	d.refreshRuntimes(ctx)
 	claimCtx, cancelClaim := context.WithCancel(ctx)
 	defer cancelClaim()
 	d.cancelClaimLoop = cancelClaim
-	if goruntime.GOOS == "darwin" && !d.cfg.DisableAutoUpdate {
+	if goruntime.GOOS != "linux" && !d.cfg.DisableAutoUpdate {
 		d.dockerHelperSyncDone = make(chan struct{})
 	}
 	go d.rescanLoop(ctx, 5*time.Minute)
@@ -298,6 +299,7 @@ func (d *Daemon) ensureRegistered(ctx context.Context) error {
 }
 
 func (d *Daemon) registerLocked(ctx context.Context, runnerID string) error {
+	enrichProcessPath()
 	d.refreshRuntimes(ctx)
 	name := d.cfg.Name
 	if name == "" {
@@ -394,7 +396,8 @@ func (d *Daemon) rescanLoop(ctx context.Context, interval time.Duration) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			d.refreshRuntimes(ctx)
+			enrichProcessPath()
+	d.refreshRuntimes(ctx)
 			if d.dockerHelperSyncDone != nil {
 				helperSynced = d.refreshDockerRunnerHelper(ctx, helperSynced)
 			}
@@ -675,6 +678,9 @@ func cleanupDockerWorkspace(ctx context.Context, workspace string) error {
 	if _, err := exec.LookPath("docker"); err != nil {
 		return nil
 	}
+	if !runnerDockerAvailable(ctx) {
+		return nil
+	}
 	// A task container mounts runs/<run>/<node>, while this cleanup targets
 	// runs/<run>. Enumerate only runner-owned containers, then match their bind
 	// mount sources against the run directory so crash-orphaned node containers
@@ -794,6 +800,7 @@ func (d *Daemon) executeTerminal(ctx context.Context, task domain.RunnerTask) ex
 			servers = task.Invocation.Assets.MCPServers
 		}
 		bound, _, _ := runtime.PrepareMCPServers(domain.AgentAssetBundle{MCPServers: servers, MCPFiles: task.Invocation.Assets.MCPFiles}, d.mcpTarget(false, task.Invocation.GitHTTPCredentials))
+		bound, _ = runtime.WithoutUnprovisionableMCP(sandbox, bound)
 		if err := runtime.ProvisionMCPAssets(ctx, sandbox, workspace, bound, nil); err != nil {
 			return execResult{status: domain.RunnerTaskFailed, errMsg: fmt.Sprintf("provision MCP: %v", err)}
 		}
@@ -882,6 +889,7 @@ func (d *Daemon) executeInvocation(ctx context.Context, task domain.RunnerTask) 
 	if err != nil {
 		return execResult{status: domain.RunnerTaskFailed, errMsg: fmt.Sprintf("bind MCP credentials: %v", err)}, nil
 	}
+	boundAssets, _ = runtime.WithoutUnprovisionableMCP(sandbox, boundAssets)
 	if err := runtime.ProvisionMCPAssets(ctx, sandbox, workspace, boundAssets, nil); err != nil {
 		return execResult{status: domain.RunnerTaskFailed, errMsg: fmt.Sprintf("provision MCP: %v", err)}, nil
 	}
@@ -1007,6 +1015,20 @@ func (d *Daemon) executeInvocation(ctx context.Context, task domain.RunnerTask) 
 		}
 		for key, value := range mcpEnv {
 			commandEnv[key] = value
+		}
+		if (sandbox == nil || strings.EqualFold(driver, "local")) && strings.TrimSpace(mcpEnv["AGENTFLOW_BIN"]) != "" {
+			binDir := filepath.Dir(mcpEnv["AGENTFLOW_BIN"])
+			basePath := commandEnv["PATH"]
+			if basePath == "" {
+				basePath = os.Getenv("PATH")
+			}
+			if !strings.Contains(basePath, binDir) {
+				if basePath != "" {
+					commandEnv["PATH"] = basePath + string(os.PathListSeparator) + binDir
+				} else {
+					commandEnv["PATH"] = binDir
+				}
+			}
 		}
 		argv = runtime.BindMCPCallArgv(sandbox, argv)
 	}
@@ -1477,6 +1499,8 @@ func resolveCommandPath(argv []string) []string {
 		return argv
 	}
 	if resolved, err := exec.LookPath(argv[0]); err == nil {
+		argv[0] = resolved
+	} else if resolved, ok := lookupCLI(argv[0]); ok {
 		argv[0] = resolved
 	}
 	return argv

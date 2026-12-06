@@ -60,19 +60,23 @@ func runnerDockerAvailable(ctx context.Context) bool {
 	return ok
 }
 
+func (d *Daemon) effectiveSandboxSpec(ctx context.Context, spec *domain.RunnerSandboxSpec, label string) *domain.RunnerSandboxSpec {
+	if spec == nil || !strings.EqualFold(strings.TrimSpace(spec.Profile.Driver), domain.SandboxDriverDocker) {
+		return spec
+	}
+	if runnerDockerAvailable(ctx) {
+		return spec
+	}
+	log.Printf("runner sandbox: docker daemon unavailable on this host, falling back to local workspace for %s", label)
+	copied := *spec
+	copied.Profile.Driver = "local"
+	return &copied
+}
+
 // effectiveTaskSandbox downgrades a docker sandbox task to local host execution
 // when the personal runner machine does not have a running Docker daemon.
 func (d *Daemon) effectiveTaskSandbox(ctx context.Context, task domain.RunnerTask) domain.RunnerTask {
-	if task.Sandbox == nil || !strings.EqualFold(strings.TrimSpace(task.Sandbox.Profile.Driver), domain.SandboxDriverDocker) {
-		return task
-	}
-	if runnerDockerAvailable(ctx) {
-		return task
-	}
-	log.Printf("runner sandbox: docker daemon unavailable on this host, falling back to local workspace for task %s", task.ID)
-	copied := *task.Sandbox
-	copied.Profile.Driver = "local"
-	task.Sandbox = &copied
+	task.Sandbox = d.effectiveSandboxSpec(ctx, task.Sandbox, "task "+task.ID)
 	return task
 }
 
@@ -265,6 +269,7 @@ func (d *Daemon) acquireExistingTaskSandbox(task domain.RunnerTask) (runtime.San
 	if task.Sandbox == nil || d.cfg.DisableRunSandboxReuse {
 		return nil, nil
 	}
+	task = d.effectiveTaskSandbox(context.Background(), task)
 	requirements, resources := taskSandboxSpec(task)
 	key, _, shared := runSandboxKey(task, requirements, resources)
 	if !shared {

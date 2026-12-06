@@ -67,6 +67,7 @@ func (d *Daemon) executeSandboxProcess(ctx context.Context, task domain.RunnerTa
 			batcher.addLine("system", event.Message)
 		}
 	}
+	command.OwnProcessGroup = true
 	go func() {
 		output, err := sandbox.Exec(execCtx, command, sink)
 		done <- outcome{output: output, err: err}
