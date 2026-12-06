@@ -339,3 +339,272 @@ pre.error-log {
 ::-webkit-scrollbar-track {
   background: transparent !important;
 }
+
+/* ==========================================================================
+   Linear × T3 Code 2-Column SOP Run Detail Layout
+   Transforms stacked boxed cards into an open primary canvas + sticky inspector
+   ========================================================================== */
+.run-detail-main {
+  background: var(--bg) !important;
+  padding: 0 !important;
+  gap: 0 !important;
+}
+
+.run-detail-header {
+  background: var(--bg) !important;
+  border: none !important;
+  border-bottom: 1px solid var(--line) !important;
+  border-radius: 0 !important;
+  padding: 16px 28px 18px !important;
+  margin: 0 !important;
+  box-shadow: none !important;
+}
+
+.run-detail-topbar {
+  margin-bottom: 12px !important;
+  gap: 10px !important;
+}
+
+.run-breadcrumb {
+  font-size: 12px !important;
+  color: var(--muted) !important;
+}
+
+.run-header-main {
+  align-items: flex-start !important;
+  gap: 16px !important;
+}
+
+.run-header-main h2 {
+  font-size: 19px !important;
+  font-weight: 600 !important;
+  letter-spacing: -0.025em !important;
+  line-height: 1.3 !important;
+  margin: 0 0 4px !important;
+  color: var(--text-strong) !important;
+}
+
+.run-header-main p {
+  font-size: 12.5px !important;
+  color: var(--muted) !important;
+  margin: 0 !important;
+  max-width: 780px;
+  display: -webkit-box;
+  -webkit-line-clamp: 1;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+/* 2-Column Linear Grid */
+.t3-run-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 292px;
+  align-items: start;
+  min-height: calc(100vh - 160px);
+}
+
+@media (max-width: 1120px) {
+  .t3-run-split {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .t3-run-inspector {
+    border-left: none !important;
+    border-top: 1px solid var(--line) !important;
+    position: static !important;
+    min-height: auto !important;
+  }
+}
+
+.t3-run-primary {
+  min-width: 0;
+  padding: 20px 28px 48px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.t3-run-inspector {
+  position: sticky;
+  top: 0;
+  min-height: calc(100vh - 160px);
+  padding: 20px 20px 36px;
+  border-left: 1px solid var(--line);
+  background: var(--bg-soft);
+  display: flex;
+  flex-direction: column;
+  gap: 22px;
+}
+
+.t3-inspector-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.t3-inspector-heading {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--muted-2);
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--line);
+}
+
+/* Right Inspector: stacked Linear property list (replaces 3 giant KPI boxes) */
+.t3-run-inspector .run-context-grid {
+  display: flex !important;
+  flex-direction: column !important;
+  gap: 12px !important;
+  padding: 0 !important;
+  margin: 0 !important;
+  background: transparent !important;
+  border: none !important;
+  box-shadow: none !important;
+}
+
+.t3-run-inspector .run-context-grid > div {
+  padding: 0 0 12px !important;
+  border: none !important;
+  border-bottom: 1px solid var(--line) !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+  box-shadow: none !important;
+}
+
+.t3-run-inspector .run-context-grid > div:last-child {
+  border-bottom: none !important;
+  padding-bottom: 0 !important;
+}
+
+.t3-run-inspector .run-context-grid span {
+  font-size: 11px !important;
+  color: var(--muted) !important;
+}
+
+.t3-run-inspector .run-context-grid b {
+  font-size: 13.5px !important;
+  font-weight: 600 !important;
+  font-family: var(--t3-font-mono) !important;
+  color: var(--text-strong) !important;
+}
+
+/* Right Inspector: vertical metadata stack (replaces 7 noisy header chips) */
+.t3-run-inspector .run-header-meta {
+  display: flex !important;
+  flex-direction: column !important;
+  align-items: stretch !important;
+  gap: 6px !important;
+  margin: 0 !important;
+  padding: 0 !important;
+}
+
+.t3-run-inspector .run-meta-chip {
+  display: flex !important;
+  align-items: center !important;
+  justify-content: space-between !important;
+  gap: 6px !important;
+  padding: 6px 9px !important;
+  border-radius: 6px !important;
+  border: 1px solid var(--line) !important;
+  background: var(--panel) !important;
+  font-size: 11.5px !important;
+  color: var(--muted) !important;
+  word-break: break-all;
+}
+
+.t3-run-inspector .run-meta-chip code {
+  color: var(--text) !important;
+  font-size: 11.5px !important;
+}
+
+/* De-cluttered Failure & Approval Callout (no half-screen red/purple boxes!) */
+.t3-run-primary .approval-callout {
+  background: var(--panel) !important;
+  border: 1px solid var(--line) !important;
+  border-left: 3px solid var(--red) !important;
+  border-radius: 9px !important;
+  padding: 14px 16px !important;
+  margin: 0 !important;
+  box-shadow: none !important;
+}
+
+.t3-run-primary .approval-callout pre,
+.t3-run-primary .approval-callout .callout-error-box {
+  background: #09090b !important;
+  color: #f4f4f5 !important;
+  border: 1px solid #27272a !important;
+  border-radius: 7px !important;
+  padding: 10px 12px !important;
+  font-family: var(--t3-font-mono) !important;
+  font-size: 12px !important;
+  max-height: 110px !important;
+  overflow: auto !important;
+}
+
+/* Strip nested purple advice box inside failure callout into a clean neutral row */
+.t3-run-primary .approval-callout [style*="rgba(99,102,241"],
+.t3-run-primary .approval-callout [style*="rgba(124,58,237"],
+.t3-run-primary .approval-callout .remediation-card,
+.t3-run-primary .approval-callout .remediation-plan-box {
+  background: var(--bg-soft) !important;
+  border: 1px solid var(--line) !important;
+  border-radius: 7px !important;
+  padding: 10px 12px !important;
+}
+
+/* Clean flat segmented tab bar */
+.t3-run-primary .run-section-label {
+  padding: 0 0 10px !important;
+  margin: 0 !important;
+  border-bottom: 1px solid var(--line) !important;
+  background: transparent !important;
+}
+
+.t3-run-primary .run-tabs {
+  background: var(--bg-soft) !important;
+  border: 1px solid var(--line) !important;
+  border-radius: 8px !important;
+  padding: 2px !important;
+  gap: 2px !important;
+}
+
+.t3-run-primary .run-tab {
+  border-radius: 6px !important;
+  font-size: 12px !important;
+  font-weight: 500 !important;
+  padding: 5px 11px !important;
+  color: var(--muted) !important;
+}
+
+.t3-run-primary .run-tab.active {
+  background: var(--panel) !important;
+  color: var(--text-strong) !important;
+  box-shadow: inset 0 0 0 1px var(--line) !important;
+}
+
+/* Clean flat pipeline topology & node inspector */
+.t3-run-primary .run-graph-section,
+.t3-run-primary .node-inspector,
+.t3-run-primary .node-artifacts,
+.t3-run-primary .trace-section,
+.t3-run-primary .worker-log-section {
+  background: var(--panel) !important;
+  border: 1px solid var(--line) !important;
+  border-radius: 10px !important;
+  padding: 16px 18px !important;
+  box-shadow: none !important;
+}
+
+.t3-run-primary .graph-node {
+  background: var(--bg-soft) !important;
+  border: 1px solid var(--line) !important;
+  border-radius: 8px !important;
+  box-shadow: none !important;
+}
+
+.t3-run-primary .graph-node.selected {
+  background: var(--panel) !important;
+  border-color: var(--text) !important;
+  box-shadow: 0 0 0 1px var(--text) !important;
+}

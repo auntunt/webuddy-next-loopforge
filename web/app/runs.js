@@ -1454,6 +1454,44 @@ function renderRunDetail(r){
   const autonomyChip=runProject?.fullAutonomy?'<span class="run-meta-chip" style="background:rgba(16,185,129,.12);color:#047857;border-color:rgba(16,185,129,.35)" title="AI 自动处理常规确认、异常自愈与缺陷返工；您随时可暂停、取消或补充指令介入">🤖 全托管自愈已开启</span>':'';
   if(runMeta)runMeta.insertAdjacentHTML('beforeend',`${autonomyChip}${taskTriggerBadge(ctx.task)}<span class="run-meta-chip">Sandbox <code>${escapeHTML(r.sandboxId||'—')}</code></span>`);
   const nodeSandbox=host.querySelector('.runtime-details span:first-child');if(nodeSandbox)nodeSandbox.remove();
+  // Linear / T3 Code 2-column structural layout: clean open primary canvas on left, sticky properties inspector on right.
+  const detailMain=host.querySelector('.run-detail-main');
+  const detailHeader=detailMain?.querySelector('.run-detail-header');
+  if(detailMain&&detailHeader){
+    const split=document.createElement('div');
+    split.className='t3-run-split';
+    const primary=document.createElement('div');
+    primary.className='t3-run-primary';
+    const inspector=document.createElement('aside');
+    inspector.className='t3-run-inspector';
+    inspector.setAttribute('aria-label','运行属性与元数据');
+    // Move everything after header into left primary column.
+    let sib=detailHeader.nextSibling;
+    while(sib){
+      const next=sib.nextSibling;
+      primary.appendChild(sib);
+      sib=next;
+    }
+    // Move KPI summary & metadata chips into right Linear-style property inspector.
+    const kpiGrid=primary.querySelector('.run-context-grid');
+    if(kpiGrid){
+      const sec=document.createElement('div');
+      sec.className='t3-inspector-section';
+      sec.innerHTML='<div class="t3-inspector-heading">运行概览</div>';
+      sec.appendChild(kpiGrid);
+      inspector.appendChild(sec);
+    }
+    if(runMeta){
+      const metaSec=document.createElement('div');
+      metaSec.className='t3-inspector-section';
+      metaSec.innerHTML='<div class="t3-inspector-heading">执行环境与元数据</div>';
+      metaSec.appendChild(runMeta);
+      inspector.appendChild(metaSec);
+    }
+    split.appendChild(primary);
+    split.appendChild(inspector);
+    detailMain.appendChild(split);
+  }
   const graph=host.querySelector('.run-graph');if(graph){graph.querySelectorAll('.graph-arrow').forEach(arrow=>arrow.remove());const stages=workflowStages(runIsGroupMode(r)?{...wf,nodes:graphNodes}:wf);graph.classList.add('is-staged');stages.forEach((stage,index)=>{const column=document.createElement('div');column.className='graph-stage'+(stage.length>1?' is-parallel':'');const caption=document.createElement('span');caption.className='graph-stage-label';const captionName=document.createElement('span');captionName.className='graph-stage-name';captionName.textContent=`阶段 ${index+1}${stage.length>1?` · 并行 ${stage.length}`:''}`;caption.append(captionName);const stageTime=stageTimeLabel(r,stage);if(stageTime){const stageTimeEl=document.createElement('em');stageTimeEl.className='graph-stage-time';stageTimeEl.textContent=stageTime;caption.append(stageTimeEl)}column.append(caption);for(const node of stage){const button=graph.querySelector(`[data-run-node="${CSS.escape(node.id)}"]`),parents=(wf.edges||[]).filter(edge=>edge.target===node.id).map(edge=>nodes.find(item=>item.id===edge.source)?.name).filter(Boolean);if(!button)continue;if(parents.length)button.querySelector('small').append(` · 上游 ${parents.join('、')}`);column.append(button)}if(column.children.length>1)graph.append(column)})}
   host.querySelector('[data-run-back]')?.addEventListener('click',()=>showRunList());
   bindRunDetailTabs(r,host);
