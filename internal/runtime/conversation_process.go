@@ -554,7 +554,7 @@ func (p *ConversationProcessPool) start(ctx context.Context, root, workspace str
 				return ConversationProcessResult{}, err
 			}
 		}
-		if profile.Driver != domain.SandboxDriverDocker && profile.Driver != domain.SandboxDriverBwrap && profile.Driver != domain.SandboxDriverSeatbelt {
+		if profile.Driver != domain.SandboxDriverDocker && profile.Driver != domain.SandboxDriverBwrap && profile.Driver != domain.SandboxDriverSeatbelt && profile.Driver != domain.SandboxDriverLocal {
 			return ConversationProcessResult{}, fmt.Errorf("对话工作区只支持 Docker 或 native 沙箱")
 		}
 		resolved := *spec
@@ -596,9 +596,9 @@ func (p *ConversationProcessPool) start(ctx context.Context, root, workspace str
 	command = command.WithPrivateHomeDir(filepath.Join(root, "home"))
 	command.AgentCLI.SystemPromptFile = conversationRemap(command.AgentCLI.SystemPromptFile, req.SourceRoot, root)
 	command.WorkingDir = filepath.Join(root, "ws")
-	if spec != nil && spec.Profile.Driver == domain.SandboxDriverSeatbelt {
-		// macOS seatbelt has no mount namespace to map <root>/ws onto the run
-		// workspace, so point the sandboxed CLI directly at the run workspace.
+	if spec != nil && (spec.Profile.Driver == domain.SandboxDriverSeatbelt || spec.Profile.Driver == domain.SandboxDriverLocal) {
+		// macOS seatbelt and local fallback have no mount namespace to map <root>/ws onto the run
+		// workspace, so point the CLI directly at the run workspace.
 		switch {
 		case sb != nil && strings.TrimSpace(sb.Workspace()) != "":
 			command.WorkingDir = sb.Workspace()

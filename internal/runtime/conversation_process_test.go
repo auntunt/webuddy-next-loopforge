@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"agentflow/internal/domain"
 	"context"
 	"errors"
 	"os"
@@ -442,5 +443,65 @@ func TestConversationProcessPollReturnsCancellation(t *testing.T) {
 				t.Fatalf("cancelled poll returned %v", err)
 			}
 		})
+	}
+}
+
+func TestConversationProcessLocalSandboxFallbackUsesRunWorkspace(t *testing.T) {
+	root := t.TempDir()
+	workspace := t.TempDir()
+	binDir := t.TempDir()
+	cliScript := filepath.Join(binDir, "codebuddy")
+	script := `#!/bin/sh
+set -e
+printf 'PWD=%s\nHOME=%s\n' "$(pwd -P)" "$HOME"
+printf 'ok\n' > created.txt
+`
+	if err := os.WriteFile(cliScript, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AGENTFLOW_CODEBUDDY_BIN", cliScript)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	factory := func(_ context.Context, nativeRoot string) (Sandbox, func(), error) {
+		sb := &localSandbox{
+			id:        "conv-local-fallback",
+			workspace: workspace,
+		}
+		if err := ConfigureConversationSandbox(ctx, sb, nativeRoot); err != nil {
+			return nil, nil, err
+		}
+		return WithSandboxCredentials(sb, RunCredentials{}), func() {}, nil
+	}
+
+	pool := &ConversationProcessPool{}
+	spec := &domain.RunnerSandboxSpec{Profile: domain.SandboxProfile{ID: "generic-docker", Driver: domain.SandboxDriverLocal}}
+	start, err := pool.Handle(ctx, root, workspace, spec, ConversationProcessRequest{
+		Operation: "start",
+		Command:   &ConversationCommand{Provider: "codebuddy", Argv: []string{"codebuddy"}},
+	}, nil, factory)
+	if err != nil {
+		t.Fatalf("start local-fallback conversation failed: %v", err)
+	}
+
+	got := conversationPoll(t, pool, ctx, root, start.ID)
+
+	absHome, err := filepath.Abs(filepath.Join(root, "home"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolvedWS, err := filepath.EvalSymlinks(workspace)
+	if err != nil {
+		resolvedWS = workspace
+	}
+	if !strings.Contains(got, "PWD="+resolvedWS) {
+		t.Fatalf("local fallback cwd mismatch: want PWD=%s in:\n%s", resolvedWS, got)
+	}
+	if !strings.Contains(got, "HOME="+absHome) {
+		t.Fatalf("local fallback HOME mismatch: want HOME=%s in:\n%s", absHome, got)
+	}
+	if data, err := os.ReadFile(filepath.Join(workspace, "created.txt")); err != nil || string(data) != "ok\n" {
+		t.Fatalf("workspace file not created: data=%q err=%v", string(data), err)
 	}
 }
