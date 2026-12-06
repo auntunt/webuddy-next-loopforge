@@ -370,12 +370,16 @@ func (s *Service) CreateReview(ctx context.Context, input CreateReviewInput, act
 		}
 		origBase := baseCommit
 		var err error
-		baseCommit, err = gitOutput(ctx, repoPath, "rev-parse", "--verify", "--end-of-options", origBase+"^{commit}")
-		if err != nil {
-			if origBase == "HEAD~1" {
-				baseCommit = gitEmptyTreeHash
-			} else {
-				return domain.CodeReviewRecord{}, apperr.New(apperr.Invalid, "无法解析基准提交: "+err.Error())
+		if origBase == gitEmptyTreeHash {
+			baseCommit = gitEmptyTreeHash
+		} else {
+			baseCommit, err = gitOutput(ctx, repoPath, "rev-parse", "--verify", "--end-of-options", origBase+"^{commit}")
+			if err != nil {
+				if origBase == "HEAD~1" {
+					baseCommit = gitEmptyTreeHash
+				} else {
+					return domain.CodeReviewRecord{}, apperr.New(apperr.Invalid, "无法解析基准提交: "+err.Error())
+				}
 			}
 		}
 		headCommit, err = gitOutput(ctx, repoPath, "rev-parse", "--verify", "--end-of-options", headCommit+"^{commit}")

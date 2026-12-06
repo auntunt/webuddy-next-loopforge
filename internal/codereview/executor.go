@@ -623,14 +623,18 @@ func (s *Service) RunAutomatedReviewWithProgress(ctx context.Context, input RunA
 			}
 		}
 		origBase := baseCommit
-		baseCommit, err = gitOutput(ctx, repoPath, "-c", "core.fsmonitor=", "rev-parse", "--verify", "--end-of-options", origBase+"^{commit}")
-		if err != nil {
-			// Single-commit repos (e.g. imported code archives) have no HEAD~1;
-			// fall back to Git's empty tree hash so the initial commit can be reviewed cleanly.
-			if origBase == "HEAD~1" {
-				baseCommit = gitEmptyTreeHash
-			} else {
-				return domain.CodeReviewRecord{}, apperr.New(apperr.Invalid, "无法解析基准提交: "+err.Error())
+		if origBase == gitEmptyTreeHash {
+			baseCommit = gitEmptyTreeHash
+		} else {
+			baseCommit, err = gitOutput(ctx, repoPath, "-c", "core.fsmonitor=", "rev-parse", "--verify", "--end-of-options", origBase+"^{commit}")
+			if err != nil {
+				// Single-commit repos (e.g. imported code archives) have no HEAD~1;
+				// fall back to Git's empty tree hash so the initial commit can be reviewed cleanly.
+				if origBase == "HEAD~1" {
+					baseCommit = gitEmptyTreeHash
+				} else {
+					return domain.CodeReviewRecord{}, apperr.New(apperr.Invalid, "无法解析基准提交: "+err.Error())
+				}
 			}
 		}
 		args := gitDiffRangeArgs(baseCommit, headCommit, excludeNoisyDiffFiles...)

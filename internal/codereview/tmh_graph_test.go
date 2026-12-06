@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -310,5 +311,68 @@ func TestBuildTMHCodeMapFiltersNoisyGenericCallersAndNonCodeFiles(t *testing.T) 
 	}
 	if len(refs[0].Via) != 1 || refs[0].Via[0] != "ScanCatalog" {
 		t.Fatalf("expected only ScanCatalog in via after removing 'main', got %+v", refs[0].Via)
+	}
+}
+
+func TestRereviewSingleCommitRepoWithEmptyTreeBase(t *testing.T) {
+	repoDir := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repoDir}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, out)
+		}
+	}
+	runGit("init")
+	runGit("config", "user.email", "test@example.com")
+	runGit("config", "user.name", "Test")
+	if err := os.WriteFile(filepath.Join(repoDir, "app.go"), []byte("package main\nfunc main() {}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "app.go")
+	runGit("commit", "-m", "initial import")
+
+	store, err := repo.OpenTest()
+	if err != nil {
+		t.Fatalf("OpenTest: %v", err)
+	}
+	defer store.Close()
+
+	seq := 0
+	svc := codereview.NewService(store, func() string {
+		seq++
+		return fmt.Sprintf("rev-single-%d", seq)
+	})
+	diag := &retryAndSynthDiagnoser{}
+	r1, err := svc.RunAutomatedReview(context.Background(), codereview.RunAutomatedReviewInput{
+		ProjectID: "proj-single",
+		Title:     "单提交导入项目审查",
+		RepoPath:  repoDir,
+		Writer:    "developer",
+		Reviewer:  "codex",
+	}, "tester", diag)
+	if err != nil {
+		t.Fatalf("Round 1 RunAutomatedReview: %v", err)
+	}
+	const emptyTree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+	if r1.BaseCommit != emptyTree {
+		t.Fatalf("expected BaseCommit=%s, got %q", emptyTree, r1.BaseCommit)
+	}
+
+	r2, err := svc.RunAutomatedReview(context.Background(), codereview.RunAutomatedReviewInput{
+		ProjectID:      "proj-single",
+		ParentReviewID: r1.ID,
+		Title:          r1.Title,
+		RepoPath:       repoDir,
+		BaseRef:        r1.BaseCommit,
+		HeadRef:        "HEAD",
+		Writer:         "developer",
+		Reviewer:       "codex",
+	}, "tester", diag)
+	if err != nil {
+		t.Fatalf("Round 2 RunAutomatedReview with empty tree BaseCommit failed: %v", err)
+	}
+	if r2.Round != 2 || r2.BaseCommit != emptyTree || r2.Verdict != "pass" {
+		t.Fatalf("unexpected Round 2 review: %+v", r2)
 	}
 }
