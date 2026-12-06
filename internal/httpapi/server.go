@@ -467,6 +467,10 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 	api.runs.assistant = asst
 	api.runners.assistant = asst
 	api.schedule.assistant = asst
+	api.stream.assistant = asst
+	if api.codeReview != nil {
+		api.codeReview.assistant = asst
+	}
 	api.notifications.service.GenerateReport = asst.generateSOPReport
 	if api.notifications.service.Interactions != nil {
 		api.notifications.service.Interactions.Generate = asst.generateBotReply

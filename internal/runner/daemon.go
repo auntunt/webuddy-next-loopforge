@@ -761,6 +761,7 @@ func (d *Daemon) taskWorkspace(task domain.RunnerTask) string {
 // workspace. This is the remote-terminal capability used by workflow scripts
 // and verification gates.
 func (d *Daemon) executeTerminal(ctx context.Context, task domain.RunnerTask) execResult {
+	task = d.effectiveTaskSandbox(ctx, task)
 	workspace := d.taskWorkspace(task)
 	if err := os.MkdirAll(workspace, 0o755); err != nil {
 		return execResult{status: domain.RunnerTaskFailed, errMsg: fmt.Sprintf("workspace %s: %v", workspace, err)}
@@ -842,6 +843,7 @@ func (d *Daemon) mcpTarget(requireCredentials bool, hostCredentials ...map[strin
 // On success it uploads the declared artifact files so the engine can
 // continue its verification pipeline.
 func (d *Daemon) executeInvocation(ctx context.Context, task domain.RunnerTask) (execResult, map[string]string) {
+	task = d.effectiveTaskSandbox(ctx, task)
 	inv := task.Invocation
 	workspace := d.taskWorkspace(task)
 	if err := os.MkdirAll(workspace, 0o755); err != nil {

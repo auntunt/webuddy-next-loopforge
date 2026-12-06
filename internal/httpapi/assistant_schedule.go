@@ -219,19 +219,53 @@ func scheduleLoginRunner(r *repo.Store, userID int64, engine string) domain.Runn
 	if r == nil || userID <= 0 || !assistantSupportsRunnerLogin(engine) {
 		return domain.Runner{}
 	}
-	id := r.DefaultRunner(userID)
-	if id == "" {
-		id = domain.SharedHostRunnerID()
+	compatible := func(machine domain.Runner) bool {
+		return machine.ID != "" &&
+			domain.CanUserUseRunner(machine, userID) &&
+			machine.SupportsCLISettings() &&
+			machine.SupportsProvider(engine) &&
+			runnerUsesLocalLogin(machine, engine)
 	}
-	if id == "" {
-		return domain.Runner{}
+	if id := strings.TrimSpace(r.DefaultRunner(userID)); id != "" {
+		machine, ok := r.Runner(id)
+		if !ok || !compatible(machine) {
+			return domain.Runner{}
+		}
+		return machine
 	}
-	machine, ok := r.Runner(id)
-	if !ok || !domain.CanUserUseRunner(machine, userID) || !machine.SupportsCLISettings() ||
-		!machine.SupportsProvider(engine) || !runnerUsesLocalLogin(machine, engine) {
-		return domain.Runner{}
+	// When no default runner is pinned yet, prefer an online personal runner owned by userID.
+	for _, candidate := range r.Runners() {
+		if candidate.OwnerUserID == userID && candidate.Status == domain.RunnerStatusOnline && compatible(candidate) {
+			return candidate
+		}
 	}
-	return machine
+	if id := strings.TrimSpace(domain.SharedHostRunnerID()); id != "" {
+		if machine, ok := r.Runner(id); ok && compatible(machine) {
+			return machine
+		}
+	}
+	return domain.Runner{}
+}
+
+// scheduleAnyLoginRunner picks an online local-login Runner for userID,
+// preferring preferredEngine if specified and falling back to any healthy CLI
+// enabled on the user's online Runner.
+func scheduleAnyLoginRunner(r *repo.Store, userID int64, preferredEngine string) (domain.Runner, string) {
+	candidates := []string{}
+	if pref := strings.TrimSpace(preferredEngine); pref != "" {
+		candidates = append(candidates, pref)
+	}
+	for _, eng := range []string{assistantEngineClaude, assistantEngineCodex, assistantEngineCodeBuddy} {
+		if eng != preferredEngine {
+			candidates = append(candidates, eng)
+		}
+	}
+	for _, eng := range candidates {
+		if machine := scheduleLoginRunner(r, userID, eng); machine.ID != "" && machine.Status == domain.RunnerStatusOnline {
+			return machine, eng
+		}
+	}
+	return domain.Runner{}, ""
 }
 
 func scheduleHasPersonalCredential(r *repo.Store, user domain.User, engine string) bool {

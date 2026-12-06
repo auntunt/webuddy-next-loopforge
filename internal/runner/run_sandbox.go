@@ -6,6 +6,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log"
+	"os/exec"
 	"path"
 	"strings"
 	"sync"
@@ -31,6 +33,49 @@ type runSandbox struct {
 	lastUsed time.Time
 }
 
+var (
+	runnerDockerCheckMu    sync.Mutex
+	runnerDockerCheckedAt  time.Time
+	runnerDockerReachable  bool
+)
+
+func runnerDockerAvailable(ctx context.Context) bool {
+	runnerDockerCheckMu.Lock()
+	if !runnerDockerCheckedAt.IsZero() && time.Since(runnerDockerCheckedAt) < 30*time.Second {
+		ok := runnerDockerReachable
+		runnerDockerCheckMu.Unlock()
+		return ok
+	}
+	runnerDockerCheckMu.Unlock()
+
+	probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	err := exec.CommandContext(probeCtx, "docker", "info", "--format", "{{.ServerVersion}}").Run()
+	ok := err == nil
+
+	runnerDockerCheckMu.Lock()
+	runnerDockerCheckedAt = time.Now()
+	runnerDockerReachable = ok
+	runnerDockerCheckMu.Unlock()
+	return ok
+}
+
+// effectiveTaskSandbox downgrades a docker sandbox task to local host execution
+// when the personal runner machine does not have a running Docker daemon.
+func (d *Daemon) effectiveTaskSandbox(ctx context.Context, task domain.RunnerTask) domain.RunnerTask {
+	if task.Sandbox == nil || !strings.EqualFold(strings.TrimSpace(task.Sandbox.Profile.Driver), domain.SandboxDriverDocker) {
+		return task
+	}
+	if runnerDockerAvailable(ctx) {
+		return task
+	}
+	log.Printf("runner sandbox: docker daemon unavailable on this host, falling back to local workspace for task %s", task.ID)
+	copied := *task.Sandbox
+	copied.Profile.Driver = "local"
+	task.Sandbox = &copied
+	return task
+}
+
 // acquireTaskSandbox returns the sandbox a task executes in and the function
 // to call when the task is done. Tasks of a shared run checkout reuse one
 // sandbox per definition; other tasks get a throwaway one.
@@ -38,6 +83,7 @@ func (d *Daemon) acquireTaskSandbox(ctx context.Context, task domain.RunnerTask)
 	if task.Sandbox == nil {
 		return nil, nil, fmt.Errorf("frozen run sandbox definition is required")
 	}
+	task = d.effectiveTaskSandbox(ctx, task)
 	requirements, resources := taskSandboxSpec(task)
 	key, id, shared := runSandboxKey(task, requirements, resources)
 	if !shared || d.cfg.DisableRunSandboxReuse {

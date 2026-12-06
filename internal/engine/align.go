@@ -126,6 +126,9 @@ func (e *AlignConflictError) RenderBlocks() string {
 }
 
 func ShouldAlignIntegrate(r domain.RepositoryContext) bool {
+	if strings.EqualFold(strings.TrimSpace(r.Provider), "archive") {
+		return false
+	}
 	integ := domain.NormalizeBranchName(r.IntegrateBranch)
 	def := domain.NormalizeBranchName(r.DefaultBranch)
 	return integ != "" && def != "" && !domain.SameGitBranch(integ, def)

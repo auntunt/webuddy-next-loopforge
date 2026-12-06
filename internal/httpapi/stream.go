@@ -28,6 +28,7 @@ import (
 // 每仓库串行锁）。issues 领域经注入的指针发起 clarify。
 type streamHandlers struct {
 	*deps
+	assistant       *assistantHandlers
 	clarifyMu       stdsync.Mutex
 	clarifyCancels  map[string]context.CancelFunc
 	clarifyRepoMu   stdsync.Mutex
@@ -422,11 +423,27 @@ func (h *streamHandlers) executeClarify(ctx context.Context, issue domain.Issue,
 		return nil, "", nil, responsibleErr
 	}
 	modelID, err := resolveFeatureModel(responsible, request.Model)
+	var clarifyLoginRunner domain.Runner
+	if err != nil && h.assistant != nil {
+		reqEngine, reqID := "", ""
+		if strings.TrimSpace(request.Model) != "" {
+			reqEngine, reqID = assistantModelEngine(strings.TrimSpace(request.Model))
+		}
+		if runner, resolvedEngine := scheduleAnyLoginRunner(h.repo, responsible.ID, reqEngine); runner.ID != "" {
+			clarifyLoginRunner = runner
+			if reqID == "" {
+				reqID = assistantDefaultModel
+			}
+			modelID = resolvedEngine + ":" + reqID
+			err = nil
+		}
+	}
 	if err != nil {
 		return nil, "", nil, err
 	}
 	cli, model := assistantModelEngine(modelID)
-	useCodeBuddy := cli == assistantEngineCodeBuddy
+	useRunnerLogin := clarifyLoginRunner.ID != ""
+	useCodeBuddy := cli == assistantEngineCodeBuddy && !useRunnerLogin
 	var bin, invocationRoot string
 	if useCodeBuddy {
 		bin, err = resolveCodeBuddyBin()
@@ -718,10 +735,23 @@ func (h *streamHandlers) executeClarify(ctx context.Context, issue domain.Issue,
 			_, raw, captured, err := h.runClarifyTurn(modelCtx, workDir, bin, model, prompt, clarifyID, sessionID, homeDir, resume, credentials, emit, turnOpts)
 			return raw, captured, err
 		}
-		return runAssistantCLI(modelCtx, assistantCLIRequest{
+		cliReq := assistantCLIRequest{
 			Prompt: prompt, SystemPrompt: systemPrompt, Model: modelID, UserID: responsible.ID,
 			SessionRoot: invocationRoot, SessionID: sessionID, Resume: resume, Native: true, MCPConfig: toolFiles.MCPConfig,
-		}, responsible, func(event assistantStreamEvent) {
+			RunnerLogin: useRunnerLogin,
+		}
+		if useRunnerLogin && h.assistant != nil {
+			cliReq.RemoteBinary = true
+			sess := &AgentToolSession{
+				ChatOwnerID:       responsible.ID,
+				ChatSessionID:     "clarify-" + clarifyID,
+				ExecutionRunnerID: clarifyLoginRunner.ID,
+				RuntimeMode:       domain.AssistantModePlatform,
+				runnerLogin:       true,
+			}
+			cliReq.Execute = h.assistant.conversationExecutor(sess, invocationRoot)
+		}
+		return runAssistantCLI(modelCtx, cliReq, responsible, func(event assistantStreamEvent) {
 			if event.Kind == "tool" && event.Tool != "" {
 				emit("thought", map[string]string{"kind": "tool", "tool": event.Tool, "text": "正在调用 " + event.Tool})
 			} else if event.Kind == "thinking" && event.Text != "" {

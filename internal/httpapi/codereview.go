@@ -36,6 +36,7 @@ type codeReviewJob struct {
 // endpoints over HTTP.
 type codeReviewHandlers struct {
 	*deps
+	assistant *assistantHandlers
 	svc       *codereview.Service
 	diagnoser codereview.BatchDiagnoser
 	jobsMu    sync.Mutex
@@ -642,6 +643,24 @@ func (h *codeReviewHandlers) executors(c *gin.Context) {
 		host, _ = os.Hostname()
 	}
 	execs := codereview.DetectExecutors()
+	// Merge healthy CLIs reported by the current user's online Runner so
+	// keyless control-plane Docker containers still surface Review 2.0 engines.
+	if user, ok := h.requestUser(c.Request, true); ok && user != nil && h.repo != nil {
+		for i := range execs {
+			if execs[i].Available && execs[i].LoggedIn {
+				continue
+			}
+			provider := codeReviewExecutorToProvider(execs[i].ID)
+			if provider == "" {
+				continue
+			}
+			if r := scheduleLoginRunner(h.repo, user.ID, provider); r.ID != "" {
+				execs[i].Available = true
+				execs[i].LoggedIn = true
+				execs[i].AuthHint = "在线执行机器 " + r.Name
+			}
+		}
+	}
 	if !isAdmin {
 		for i := range execs {
 			execs[i].Path = ""
@@ -654,6 +673,94 @@ func (h *codeReviewHandlers) executors(c *gin.Context) {
 		"defaultExecutor": codereview.PickDefaultExecutor(execs),
 		"executors":       execs,
 	})
+}
+
+func codeReviewExecutorToProvider(id string) string {
+	switch strings.ToLower(strings.TrimSpace(id)) {
+	case "claude", "claude-code":
+		return assistantEngineClaude
+	case "codex":
+		return assistantEngineCodex
+	case "codebuddy":
+		return assistantEngineCodeBuddy
+	default:
+		return ""
+	}
+}
+
+type runnerFallbackBatchDiagnoser struct {
+	local     codereview.BatchDiagnoser
+	handlers  *codeReviewHandlers
+	user      domain.User
+	hasLocal  bool
+}
+
+func (d *runnerFallbackBatchDiagnoser) DiagnoseBatch(ctx context.Context, req codereview.BatchRequest) (codereview.BatchDiagnosis, error) {
+	if d.hasLocal && d.local != nil {
+		return d.local.DiagnoseBatch(ctx, req)
+	}
+	if d.handlers == nil || d.handlers.assistant == nil || d.handlers.repo == nil || d.user.ID <= 0 {
+		if d.local != nil {
+			return d.local.DiagnoseBatch(ctx, req)
+		}
+		return codereview.BatchDiagnosis{Verdict: "unknown"}, fmt.Errorf("未检测到可用的代码审查执行器，请先连接本地执行机器")
+	}
+	preferred := codeReviewExecutorToProvider(req.Executor)
+	runner, engine := scheduleAnyLoginRunner(d.handlers.repo, d.user.ID, preferred)
+	if runner.ID == "" {
+		if d.local != nil {
+			return d.local.DiagnoseBatch(ctx, req)
+		}
+		return codereview.BatchDiagnosis{Verdict: "unknown"}, fmt.Errorf("未检测到可用的代码审查执行器，请先连接本地执行机器")
+	}
+	root, err := os.MkdirTemp("", "agentflow-codereview-*")
+	if err != nil {
+		return codereview.BatchDiagnosis{Verdict: "unknown"}, err
+	}
+	defer os.RemoveAll(root)
+	modelID := engine + ":" + assistantDefaultModel
+	if m := strings.TrimSpace(req.Model); m != "" && m != assistantDefaultModel && (preferred == "" || preferred == engine) {
+		modelID = engine + ":" + m
+	}
+	sess := &AgentToolSession{
+		ChatOwnerID:       d.user.ID,
+		ChatSessionID:     fmt.Sprintf("cr-%d-%d", time.Now().UnixNano(), req.Index),
+		ExecutionRunnerID: runner.ID,
+		RuntimeMode:       domain.AssistantModePlatform,
+		runnerLogin:       true,
+	}
+	raw, _, err := runAssistantCLI(ctx, assistantCLIRequest{
+		Prompt:       req.Prompt,
+		Model:        modelID,
+		UserID:       d.user.ID,
+		SessionRoot:  root,
+		ReviewOnly:   true,
+		RunnerLogin:  true,
+		RemoteBinary: true,
+		Execute:      d.handlers.assistant.conversationExecutor(sess, root),
+	}, d.user, nil)
+	if err != nil {
+		return codereview.BatchDiagnosis{Verdict: "unknown"}, err
+	}
+	return codereview.ParseBatchDiagnosis(raw)
+}
+
+func (h *codeReviewHandlers) diagnoserForRequest(r *http.Request) codereview.BatchDiagnoser {
+	user, ok := h.requestUser(r, true)
+	if !ok || user == nil || h.assistant == nil || h.repo == nil {
+		return h.diagnoser
+	}
+	domainUser, found := h.repo.User(user.ID)
+	if !found {
+		return h.diagnoser
+	}
+	hasLocal := codereview.PickDefaultExecutor(codereview.DetectExecutors()) != ""
+	return &runnerFallbackBatchDiagnoser{
+		local:    h.diagnoser,
+		handlers: h,
+		user:     domainUser,
+		hasLocal: hasLocal,
+	}
 }
 
 // POST /api/codereview/reviews/run
@@ -692,6 +799,7 @@ func (h *codeReviewHandlers) runAutomated(c *gin.Context) {
 	if actor == "" {
 		actor = "anonymous"
 	}
+	diagnoser := h.diagnoserForRequest(c.Request)
 	if input.Async || c.Query("async") == "1" {
 		jobID := fmt.Sprintf("crjob-%d", time.Now().UnixNano())
 		job := &codeReviewJob{
@@ -721,7 +829,7 @@ func (h *codeReviewHandlers) runAutomated(c *gin.Context) {
 		go func(in codereview.RunAutomatedReviewInput, act string, j *codeReviewJob) {
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
 			defer cancel()
-			rec, err := h.svc.RunAutomatedReviewWithProgress(ctx, in, act, h.diagnoser, func(completed, total int, header string) {
+			rec, err := h.svc.RunAutomatedReviewWithProgress(ctx, in, act, diagnoser, func(completed, total int, header string) {
 				h.jobsMu.Lock()
 				j.CompletedBatches = completed
 				j.TotalBatches = total
@@ -746,7 +854,7 @@ func (h *codeReviewHandlers) runAutomated(c *gin.Context) {
 		c.JSON(http.StatusAccepted, initialSnap)
 		return
 	}
-	rec, err := h.svc.RunAutomatedReview(c.Request.Context(), input, actor, h.diagnoser)
+	rec, err := h.svc.RunAutomatedReview(c.Request.Context(), input, actor, diagnoser)
 	render(c, rec, err)
 }
 

@@ -108,21 +108,21 @@ func (h *runsHandlers) startRunEval(c *gin.Context) {
 	}
 	model, err := resolveFeatureModel(user, req.Model)
 	if err != nil {
-		// Allow users without personal API keys to run Eval via the shared host runner's local CLI login.
-		reqEngine, reqID := assistantModelEngine(strings.TrimSpace(req.Model))
-		if strings.TrimSpace(req.Model) == "" {
-			reqEngine = assistantEngineCodex
+		// Allow users without personal API keys to run Eval via any online Runner's healthy local CLI login.
+		reqEngine, reqID := "", ""
+		if strings.TrimSpace(req.Model) != "" {
+			reqEngine, reqID = assistantModelEngine(strings.TrimSpace(req.Model))
 		}
-		if runner := scheduleLoginRunner(h.repo, user.ID, reqEngine); runner.ID != "" {
+		if runner, resolvedEngine := scheduleAnyLoginRunner(h.repo, user.ID, reqEngine); runner.ID != "" {
 			if reqID == "" || reqID == assistantDefaultModel {
-				reqID = "gpt-6-luna"
-				if reqEngine == assistantEngineCodex {
+				reqID = assistantDefaultModel
+				if resolvedEngine == assistantEngineCodex && domain.IsSharedHostRunner(runner) {
 					if gw := codereview.DiscoverCodexGatewayModels(c.Request.Context()); len(gw) > 0 {
 						reqID = gw[0]
 					}
 				}
 			}
-			model = reqEngine + ":" + reqID
+			model = resolvedEngine + ":" + reqID
 			err = nil
 		}
 	}
