@@ -886,3 +886,21 @@ body.dark .wb-cr-guidance-tab.is-active {
   border-color: #2563eb;
   color: #2563eb;
 }
+
+.wb-cr-decision-banner {
+  border: 1px solid var(--line, #e2e8f0);
+  border-radius: 10px;
+  padding: 10px 12px;
+  margin-bottom: 10px;
+  font-size: 13px;
+}
+
+@keyframes wbCrFlash {
+  0% { box-shadow: 0 0 0 0 rgba(37, 99, 235, 0.55); transform: translateY(-1px); }
+  45% { box-shadow: 0 0 0 6px rgba(37, 99, 235, 0.22); }
+  100% { box-shadow: 0 0 0 0 rgba(37, 99, 235, 0); transform: none; }
+}
+
+.wb-cr-banner-flash {
+  animation: wbCrFlash 1.2s ease-out;
+}

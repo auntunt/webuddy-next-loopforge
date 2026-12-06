@@ -43,6 +43,7 @@
     relationScope: 'file', // file | all
     enriching: false,
     listCollapsed: false,
+    flashDecisionBanner: false,
   };
 
   function draftKey() {
@@ -723,12 +724,17 @@
       (!isMerged && !isStale && !isRejected && !isSuperseded ? '<button type="button" class="button ghost small" id="wbCrExportPatch">📦 下载改动包</button>' : '') +
       '<button type="button" class="button ghost small" id="wbCrPublishSharedKB">📚 存为团队知识</button>';
 
+    const needsRerun = !isMerged && !isSuperseded && (isStale || isRejected || hasUncovered || r.verdict === 'unknown' || (gate.waiting && gate.isStale));
+    const rerunLabel = isRejected
+      ? ('🔄 改完再查一轮（第 ' + ((r.round || 1) + 1) + ' 轮）')
+      : (hasUncovered || r.verdict === 'unknown' ? '🔄 补齐完整审查' : '🔄 重新检查最新代码');
+
     const nextButtons =
-      ((!isMerged && (isStale || isRejected || (gate.waiting && gate.isStale))) && !isSuperseded
-        ? '<button type="button" class="button primary small" id="wbCrRerunReview">' + (isRejected ? '🔄 改完再查一轮（第 ' + ((r.round || 1) + 1) + ' 轮）' : '🔄 重新检查最新代码') + '</button>'
+      (needsRerun
+        ? '<button type="button" class="button primary small" id="wbCrRerunReview" data-cr-action="rerun">' + rerunLabel + '</button>'
         : '') +
       (isRejected
-        ? '<button type="button" class="button ghost small" id="wbCrCopyReworkBtn">📋 复制给 AI 返工</button>'
+        ? '<button type="button" class="button ghost small" id="wbCrCopyReworkBtn" data-cr-action="copy-rework">📋 复制给 AI 返工</button>'
         : '') +
       primaryDeliverBtn +
       (moreActionsList
@@ -1154,6 +1160,119 @@
         '</div>' +
       '</div>';
 
+    const decisionStatusBannerHTML = (() => {
+      if (isMerged || isSuperseded || isStale) return '';
+      if (canDeliverPR) {
+        const prBtnHTML = r.deliveredPr
+          ? '<button type="button" class="button primary small" data-cr-action="merge">✅ 合并 PR</button>'
+          : '<button type="button" class="button primary small" data-cr-action="deliver">🚀 提交合并申请</button>';
+        const gateBtnHTML = gate.waiting
+          ? '<button type="button" class="button ghost small" data-cr-run-id="' + esc(targetRunId) + '" id="wbCrBannerApprovalBtn">前往确认项 →</button>'
+          : '';
+        return (
+          '<div id="wbCrDecisionBanner" class="wb-cr-decision-banner" style="border-color:rgba(16,185,129,0.45);background:rgba(16,185,129,0.08)">' +
+            '<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">' +
+              '<div>' +
+                '<strong style="color:#059669">✅ 人工复核已通过，门禁全部满足！</strong>' +
+                '<div style="font-size:12px;color:var(--muted,#475569);margin-top:2px">AI 全量审查与同伴复核签收均已就绪（共 ' + feedbacks.length + ' 条记录），下一步可直接提交合并或放行运行节点。</div>' +
+              '</div>' +
+              '<div class="wb-actions" style="flex-wrap:wrap">' + prBtnHTML + gateBtnHTML + '</div>' +
+            '</div>' +
+          '</div>'
+        );
+      }
+      if (isRejected) {
+        const latestReject = rejectedFbs[0];
+        return (
+          '<div id="wbCrDecisionBanner" class="wb-cr-decision-banner" style="border-color:rgba(239,68,68,0.45);background:rgba(239,68,68,0.08)">' +
+            '<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">' +
+              '<div>' +
+                '<strong style="color:#dc2626">↩️ 已打回修改 · 交付门禁已锁定</strong>' +
+                '<div style="font-size:12px;color:var(--muted,#475569);margin-top:2px">已记录 ' + esc(latestReject ? latestReject.actor : '') + ' 的打回决议（共 ' + feedbacks.length + ' 条反馈），返工清单已同步；修复代码后点右侧按钮再查一轮。</div>' +
+              '</div>' +
+              '<div class="wb-actions" style="flex-wrap:wrap">' +
+                '<button type="button" class="button ghost small" data-cr-action="copy-rework">📋 复制给 AI 返工</button>' +
+                '<button type="button" class="button primary small" data-cr-action="rerun">' + rerunLabel + '</button>' +
+              '</div>' +
+            '</div>' +
+          '</div>'
+        );
+      }
+      if (selfCurrentFbs.length > 0 || hasCurrentFb) {
+        const latestFb = qualifyingFbs[0] || selfCurrentFbs[0];
+        const remainingReasons = [];
+        if (hasUncovered || r.verdict === 'unknown') {
+          remainingReasons.push('AI 审查存在未完整覆盖批次（当前结论：' + esc(r.verdict || 'unknown') + '），点右侧「🔄 补齐完整审查」重跑一轮即可解锁');
+        }
+        if (blockingList.length > 0) {
+          remainingReasons.push('仍有 ' + blockingList.length + ' 项阻断问题未解决或判定');
+        }
+        if (isAuthorSelfBlocked) {
+          remainingReasons.push('团队模式下发起人本人自查（' + esc(latestFb ? latestFb.actor : '') + '）不能直接放行交付，需邀请其他成员独立复核签收');
+        }
+        return (
+          '<div id="wbCrDecisionBanner" class="wb-cr-decision-banner" style="border-color:rgba(245,158,11,0.5);background:rgba(245,158,11,0.08)">' +
+            '<div style="display:flex;align-items:flex-start;justify-content:space-between;gap:10px;flex-wrap:wrap">' +
+              '<div style="min-width:0;flex:1">' +
+                '<strong style="color:#b45309">✓ 已保存 ' + esc(latestFb ? latestFb.actor : '') + ' 的' + (hasCurrentFb ? '独立复核签收' : '作者自查记录') + '（共 ' + feedbacks.length + ' 条），还差以下门禁条件即可放行：</strong>' +
+                '<ul style="margin:5px 0 0;padding-left:18px;font-size:12px;line-height:1.5;color:var(--fg,#334155)">' +
+                  remainingReasons.map(x => '<li>' + x + '</li>').join('') +
+                '</ul>' +
+              '</div>' +
+              '<div class="wb-actions" style="flex-wrap:wrap">' +
+                ((hasUncovered || r.verdict === 'unknown') ? '<button type="button" class="button primary small" data-cr-action="rerun">🔄 补齐完整审查</button>' : '') +
+                (isAuthorSelfBlocked ? '<button type="button" class="button ghost small" id="wbCrCopyReviewLink">🔗 复制审查链接邀请复核</button>' : '') +
+              '</div>' +
+            '</div>' +
+          '</div>'
+        );
+      }
+      if (hasUncovered || r.verdict === 'unknown') {
+        return (
+          '<div id="wbCrDecisionBanner" class="wb-cr-decision-banner" style="border-color:rgba(245,158,11,0.5);background:rgba(245,158,11,0.08)">' +
+            '<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">' +
+              '<div style="min-width:0;flex:1">' +
+                '<strong style="color:#b45309">⚠️ 当前 AI 审查存在未完整覆盖批次（' + esc(r.verdict || 'unknown') + '）</strong>' +
+                '<div style="font-size:12px;color:var(--muted,#475569);margin-top:2px">' + esc((r.uncovered || []).join('；') || '部分批次未完成诊断，签收后也无法直接放行交付。') + ' 建议直接重跑补齐完整结论。</div>' +
+              '</div>' +
+              '<div class="wb-actions"><button type="button" class="button primary small" data-cr-action="rerun">🔄 补齐完整审查</button></div>' +
+            '</div>' +
+          '</div>'
+        );
+      }
+      return '';
+    })();
+
+    const feedbackFormHTML =
+      '<form id="wbFeedbackForm" class="wb-form" style="gap:10px">' +
+        '<input type="hidden" name="decision" id="wbCrDecisionInput" value="approve">' +
+        '<div style="display:flex;gap:10px;align-items:flex-start;flex-wrap:wrap">' +
+          '<div style="flex:1;min-width:260px">' +
+            '<textarea name="note" id="wbCrFeedbackNote" rows="2" placeholder="写一句复核结论或打回原因（点「通过」时留空会自动按已阅文件生成，无需手填模板）" style="width:100%"></textarea>' +
+          '</div>' +
+          '<div style="display:flex;flex-direction:column;gap:6px;align-items:flex-end">' +
+            '<div class="wb-actions" style="flex-wrap:wrap;gap:6px">' +
+              '<button type="submit" class="button primary" id="wbCrApproveSubmitBtn" data-decision="approve">' + (blockingList.length > 0 ? '先处理 ' + blockingList.length + ' 个阻断项' : '✅ 通过并签收') + '</button>' +
+              '<button type="submit" class="button ghost" data-decision="request_changes" style="color:#b91c1c;border-color:rgba(239,68,68,0.5);background:rgba(239,68,68,0.06)">↩️ 打回修改</button>' +
+              (blockingList.length > 0 ? '<button type="button" class="button ghost small" id="wbCrMarkAllFPBtn" style="color:#0369a1;border-color:rgba(14,165,233,0.45)">✓ 全部阻断项判为误报</button>' : '') +
+            '</div>' +
+            '<div style="display:flex;align-items:center;gap:10px;font-size:11.5px;color:var(--muted,#64748b)">' +
+              '<button type="button" id="wbCrToggleMissedBtn" style="border:none;background:none;color:#2563eb;font-size:11.5px;cursor:pointer;padding:0">＋ 补充遗漏问题</button>' +
+              '<button type="submit" data-decision="comment" style="border:none;background:none;color:#64748b;font-size:11.5px;cursor:pointer;padding:0">💬 仅留备注</button>' +
+            '</div>' +
+          '</div>' +
+        '</div>' +
+        '<div id="wbCrMissedWrap" style="display:none">' +
+          '<textarea name="missed" id="wbCrMissedInput" rows="2" placeholder="输入 AI 漏报的问题（每行一条），填写后点击「↩️ 打回修改」即可同步给研发与 Agent" style="width:100%"></textarea>' +
+        '</div>' +
+        (findings.length
+          ? '<details id="wbCrFindingDetails" style="border:1px dashed var(--line,#e2e8f0);border-radius:8px;padding:8px 10px;background:rgba(148,163,184,0.04)">' +
+              '<summary style="cursor:pointer;font-size:12px;color:var(--muted,#475569);font-weight:600">展开逐项判断明细（共 ' + findings.length + ' 项 · 与上方红绿 Diff 行内批注自动同步）</summary>' +
+              '<div style="display:flex;flex-direction:column;gap:8px;margin-top:8px">' + findingInputs + '</div>' +
+            '</details>'
+          : '') +
+      '</form>';
+
     return (
       '<div style="display:flex;flex-direction:column;gap:12px">' +
         supersededBannerHTML +
@@ -1169,40 +1288,16 @@
             '</div>' +
             '<div class="wb-actions" style="flex-wrap:wrap">' + nextButtons + '</div>' +
           '</div>' +
+          decisionStatusBannerHTML +
           (isMerged
             ? '<div class="wb-empty" style="padding:14px;color:var(--hui-success,#059669);background:rgba(16,185,129,0.06);border-radius:8px">✅ 本次改动已合入主分支，历史审查记录仅供归档查阅。</div>'
             : isSuperseded
             ? '<div class="wb-empty" style="padding:14px;color:var(--muted,#475569);background:rgba(99,102,241,0.06);border-radius:8px">🔁 当前轮次已被更新的复审取代，请前往最新一轮复审进行签收或打回。</div>'
             : isStale
             ? '<div class="wb-empty" style="padding:14px;color:#92400e;background:rgba(245,158,11,0.06);border-radius:8px">当前审查绑定快照已过期（代码或工作区已变更），禁止对过期快照提交人工签收。请点击上方「重新检查最新代码」。</div>'
-            : '<form id="wbFeedbackForm" class="wb-form" style="gap:10px">' +
-                '<input type="hidden" name="decision" id="wbCrDecisionInput" value="approve">' +
-                '<div style="display:flex;gap:10px;align-items:flex-start;flex-wrap:wrap">' +
-                  '<div style="flex:1;min-width:260px">' +
-                    '<textarea name="note" id="wbCrFeedbackNote" rows="2" placeholder="写一句复核结论或打回原因（点「通过」时留空会自动按已阅文件生成，无需手填模板）" style="width:100%"></textarea>' +
-                  '</div>' +
-                  '<div style="display:flex;flex-direction:column;gap:6px;align-items:flex-end">' +
-                    '<div class="wb-actions" style="flex-wrap:wrap;gap:6px">' +
-                      '<button type="submit" class="button primary" id="wbCrApproveSubmitBtn" data-decision="approve">' + (blockingList.length > 0 ? '先处理 ' + blockingList.length + ' 个阻断项' : '✅ 通过并签收') + '</button>' +
-                      '<button type="submit" class="button ghost" data-decision="request_changes" style="color:#b91c1c;border-color:rgba(239,68,68,0.5);background:rgba(239,68,68,0.06)">↩️ 打回修改</button>' +
-                      (blockingList.length > 0 ? '<button type="button" class="button ghost small" id="wbCrMarkAllFPBtn" style="color:#0369a1;border-color:rgba(14,165,233,0.45)">✓ 全部阻断项判为误报</button>' : '') +
-                    '</div>' +
-                    '<div style="display:flex;align-items:center;gap:10px;font-size:11.5px;color:var(--muted,#64748b)">' +
-                      '<button type="button" id="wbCrToggleMissedBtn" style="border:none;background:none;color:#2563eb;font-size:11.5px;cursor:pointer;padding:0">＋ 补充遗漏问题</button>' +
-                      '<button type="submit" data-decision="comment" style="border:none;background:none;color:#64748b;font-size:11.5px;cursor:pointer;padding:0">💬 仅留备注</button>' +
-                    '</div>' +
-                  '</div>' +
-                '</div>' +
-                '<div id="wbCrMissedWrap" style="display:none">' +
-                  '<textarea name="missed" id="wbCrMissedInput" rows="2" placeholder="输入 AI 漏报的问题（每行一条），填写后点击「↩️ 打回修改」即可同步给研发与 Agent" style="width:100%"></textarea>' +
-                '</div>' +
-                (findings.length
-                  ? '<details id="wbCrFindingDetails" style="border:1px dashed var(--line,#e2e8f0);border-radius:8px;padding:8px 10px;background:rgba(148,163,184,0.04)">' +
-                      '<summary style="cursor:pointer;font-size:12px;color:var(--muted,#475569);font-weight:600">展开逐项判断明细（共 ' + findings.length + ' 项 · 与上方红绿 Diff 行内批注自动同步）</summary>' +
-                      '<div style="display:flex;flex-direction:column;gap:8px;margin-top:8px">' + findingInputs + '</div>' +
-                    '</details>'
-                  : '') +
-              '</form>') +
+            : (canDeliverPR
+                ? '<details style="margin-top:8px"><summary style="cursor:pointer;font-size:12px;color:var(--muted,#64748b);font-weight:600">补充一条新的复核意见 ▾</summary><div style="margin-top:8px">' + feedbackFormHTML + '</div></details>'
+                : feedbackFormHTML)) +
         '</div>' +
 
         '<details class="wb-panel" style="cursor:default">' +
@@ -1306,8 +1401,23 @@
         notify(err.message || '复制返工指令失败');
       }
     };
-    root.querySelector('#wbCrCopyReworkBtn')?.addEventListener('click', copyReworkBrief);
     root.querySelector('#wbCrCopyReworkBannerBtn')?.addEventListener('click', copyReworkBrief);
+    root.querySelectorAll('[data-cr-action="copy-rework"]').forEach(el => {
+      el.addEventListener('click', copyReworkBrief);
+    });
+    root.querySelector('#wbCrCopyReviewLink')?.addEventListener('click', async () => {
+      try {
+        if (navigator.clipboard) await navigator.clipboard.writeText(window.location.href);
+        notify('🔗 已复制审查页面链接，发给团队其他成员即可直接复核签收');
+      } catch (_) {
+        notify('请直接复制浏览器地址栏链接分享给团队成员复核');
+      }
+    });
+    root.querySelector('#wbCrBannerApprovalBtn')?.addEventListener('click', ev => {
+      const rid = ev.currentTarget.dataset.crRunId || '';
+      if (rid && typeof window.openApprovalForRun === 'function') window.openApprovalForRun(rid);
+      else if (typeof window.switchView === 'function') window.switchView('approvals');
+    });
 
     const rereviewJobKey = (parentId) => {
       const uid = (window.state && window.state.currentUser && window.state.currentUser.id) || 'guest';
@@ -1450,8 +1560,10 @@
       crState.showCreate = true;
       render();
     };
-    root.querySelector('#wbCrRerunReview')?.addEventListener('click', triggerAuthoritativeRereview);
     root.querySelector('#wbCrRerunBannerBtn')?.addEventListener('click', triggerAuthoritativeRereview);
+    root.querySelectorAll('[data-cr-action="rerun"]').forEach(el => {
+      el.addEventListener('click', triggerAuthoritativeRereview);
+    });
     root.querySelector('#wbCrOpenIssue')?.addEventListener('click', () => {
       const iid = crState.detail?.review?.issueId;
       if (iid && typeof window.switchView === 'function') {
@@ -2540,7 +2652,7 @@
       }
     });
 
-    root.querySelector('#wbCrMergePR')?.addEventListener('click', async e => {
+    const handleMergePR = async e => {
       const btn = e.currentTarget;
       const rev = crState.detail && crState.detail.review;
       if (!rev) return;
@@ -2565,9 +2677,12 @@
         btn.disabled = false;
         btn.textContent = origText;
       }
+    };
+    root.querySelectorAll('#wbCrMergePR, [data-cr-action="merge"]').forEach(btn => {
+      btn.addEventListener('click', handleMergePR);
     });
 
-    root.querySelector('#wbCrDeliverPR')?.addEventListener('click', async e => {
+    const handleDeliverPR = async e => {
       const btn = e.currentTarget;
       const rev = crState.detail && crState.detail.review;
       if (!rev) return;
@@ -2622,6 +2737,9 @@
         btn.disabled = false;
         btn.textContent = origText;
       }
+    };
+    root.querySelectorAll('#wbCrDeliverPR, [data-cr-action="deliver"]').forEach(btn => {
+      btn.addEventListener('click', handleDeliverPR);
     });
 
     root.querySelector('#wbCrCopyFixGuide')?.addEventListener('click', () => {
@@ -2872,10 +2990,39 @@
             }),
           });
           clearJudgeDraft();
-          notify(submitterDec === 'request_changes'
-            ? '↩️ 已打回修改：交付门禁已锁定，返工清单已同步至工单与 MCP v2'
-            : (submitterDec === 'comment' ? '💬 备注已记录（不影响签收状态）' : '✅ 人工复核签收已记录'));
+          crState.flashDecisionBanner = true;
           await loadCodeReviewView();
+          if (submitterDec === 'request_changes') {
+            notify('↩️ 已打回修改：交付门禁已锁定，返工清单已同步至工单与 MCP v2');
+          } else if (submitterDec === 'comment') {
+            notify('💬 备注已记录（不影响签收状态）');
+          } else {
+            const latestDetail = crState.detail || {};
+            const lr = latestDetail.review || {};
+            const lStale = !!latestDetail.stale || !!lr.stale;
+            const lUncovered = !lr.complete || (lr.uncovered || []).length > 0;
+            const lReqPeer = !!latestDetail.peerReviewRequired;
+            const lLogin = String((window.state && window.state.currentUser && window.state.currentUser.loginName) || '').toLowerCase();
+            const lFbs = latestDetail.feedback || [];
+            const lHasPeer = lFbs.some(fb => {
+              if (!fb.current) return false;
+              const d = String(fb.decision || 'approve').toLowerCase();
+              if (d !== 'approve') return false;
+              if (!lReqPeer) return true;
+              const a = String(fb.actor || '').toLowerCase();
+              return a && a !== String(lr.writer || '').toLowerCase() && a !== String(lr.createdBy || '').toLowerCase();
+            });
+            const lCanDeliver = Boolean(!lr.mergedAt && !lStale && !lr.supersededBy && !lUncovered && lr.verdict === 'pass' && lHasPeer && (lr.blocking || []).length === 0);
+            if (lCanDeliver) {
+              notify('✅ 复核签收通过！已解锁交付门禁，可直接提交合并申请');
+            } else if (lUncovered || lr.verdict === 'unknown') {
+              notify('✓ 已记录你的复核意见；当前审查存在未覆盖批次，请点「🔄 补齐完整审查」后再放行');
+            } else if (lReqPeer && !lHasPeer && lLogin && (lLogin === String(lr.writer || '').toLowerCase() || lLogin === String(lr.createdBy || '').toLowerCase())) {
+              notify('✓ 已记录作者自查；团队模式下需其他成员独立复核后解锁合并交付');
+            } else {
+              notify('✅ 人工复核签收已记录');
+            }
+          }
         } catch (err) {
           if (String(err.message || '').includes('阻断项') || String(err.message || '').includes('遗漏')) {
             const det = root.querySelector('#wbCrFindingDetails');
@@ -2884,6 +3031,14 @@
           notify(err.message);
         }
       });
+    }
+    if (crState.flashDecisionBanner) {
+      crState.flashDecisionBanner = false;
+      const decBanner = root.querySelector('#wbCrDecisionBanner');
+      if (decBanner) {
+        decBanner.classList.add('wb-cr-banner-flash');
+        decBanner.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
     }
   }
 
