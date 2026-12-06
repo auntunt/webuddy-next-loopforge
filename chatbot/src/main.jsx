@@ -15,6 +15,7 @@ import "../../web/app/hui-tooltip.js";
 import "./navigation-motion.css";
 import "./composer-context.css";
 import "../../web/app/sliding-tabs.css";
+import "./t3-theme.css";
 class Boundary extends React.Component {
   state = { error: null };
   static getDerivedStateFromError(error) {

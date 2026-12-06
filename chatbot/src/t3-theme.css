@@ -1,0 +1,198 @@
+/* ==========================================================================
+   Webuddy × T3 Code Monochrome Design Layer (chatbot/ workbench)
+   - Ultra-clean monochrome zinc canvas (Light & T3 Signature Dark)
+   - Distraction-free document/stream chat flow (neutral user pills, crisp 1px)
+   - Floating T3 Composer with refined focus ring and obsidian send action
+   - Monospace technical metadata & slim 1px-divided side panels
+   ========================================================================== */
+
+:root {
+  --t3-sans: "Inter", -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+  --t3-mono: "JetBrains Mono", "Geist Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  font-family: var(--t3-sans);
+  --surface: #ffffff;
+  --subtle: #fafafa;
+  --hover: #f4f4f5;
+  --selected: #ededf0;
+  --text: #09090b;
+  --muted: #52525b;
+  --line: #e4e4e7;
+  --accent: #18181b;
+  --on-accent: #ffffff;
+  --error: #e11d48;
+  --user-message-bg: #f4f4f5;
+  --user-message-text: #09090b;
+  --shadow: 0 4px 16px rgba(9, 9, 11, 0.06), 0 1px 2px rgba(9, 9, 11, 0.04);
+
+  /* Sync --hui-* tokens to T3 monochrome */
+  --hui-accent: #18181b;
+  --hui-accent-hover: #27272a;
+  --hui-accent-soft: #f4f4f5;
+  --hui-on-accent: #ffffff;
+  --hui-text: #09090b;
+  --hui-muted: #52525b;
+  --hui-secondary: #52525b;
+  --hui-tertiary: #71717a;
+  --hui-border: #e4e4e7;
+  --hui-border-soft: #f4f4f5;
+  --hui-border-strong: #d4d4d8;
+  --hui-canvas: #ffffff;
+  --hui-soft: #f4f4f5;
+  --hui-surface: #ffffff;
+  --hui-stage: #fafafa;
+  --hui-sans: var(--t3-sans);
+  --hui-mono: var(--t3-mono);
+}
+
+html[data-theme="dark"] {
+  --surface: #09090b;
+  --subtle: #0c0c0f;
+  --hover: #18181b;
+  --selected: #202025;
+  --text: #f4f4f5;
+  --muted: #a1a1aa;
+  --line: #27272a;
+  --accent: #fafafa;
+  --on-accent: #09090b;
+  --error: #f43f5e;
+  --user-message-bg: #18181b;
+  --user-message-text: #fafafa;
+  --shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+
+  --hui-accent: #fafafa;
+  --hui-accent-hover: #e4e4e7;
+  --hui-accent-soft: #27272a;
+  --hui-on-accent: #09090b;
+  --hui-text: #f4f4f5;
+  --hui-muted: #a1a1aa;
+  --hui-secondary: #a1a1aa;
+  --hui-tertiary: #71717a;
+  --hui-border: #27272a;
+  --hui-border-soft: #1f1f23;
+  --hui-border-strong: #3f3f46;
+  --hui-canvas: #09090b;
+  --hui-soft: #18181b;
+  --hui-surface: #111114;
+  --hui-stage: #141418;
+}
+
+body {
+  background: var(--surface);
+  color: var(--text);
+  letter-spacing: -0.008em;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* ---------- Sidebar & Header ---------- */
+.sidebar {
+  background: var(--subtle) !important;
+  border-right: 1px solid var(--line) !important;
+}
+
+.chat-header,
+.topbar-strip {
+  background: var(--surface) !important;
+  border-bottom: 1px solid var(--line) !important;
+}
+
+.session-item {
+  border-radius: 7px !important;
+  transition: background-color 0.12s ease !important;
+}
+
+.session-item.active,
+.session-item[aria-current="page"] {
+  background: var(--selected) !important;
+  box-shadow: inset 0 0 0 1px var(--line) !important;
+}
+
+/* ---------- Distraction-free Chat Thread ---------- */
+.message.user .bubble,
+.user-bubble {
+  background: var(--user-message-bg) !important;
+  color: var(--user-message-text) !important;
+  border: 1px solid var(--line) !important;
+  border-radius: 12px !important;
+  box-shadow: none !important;
+}
+
+.message.assistant .rich-content pre,
+.rich-content pre {
+  background: #0c0c0f !important;
+  color: #f4f4f5 !important;
+  border: 1px solid #27272a !important;
+  border-radius: 9px !important;
+  font-family: var(--t3-mono) !important;
+  font-size: 12.5px !important;
+}
+
+.rich-content code {
+  font-family: var(--t3-mono) !important;
+  font-size: 0.9em;
+}
+
+/* ---------- Floating T3 Code Composer ---------- */
+.composer-box,
+.composer-card,
+.composer-shell {
+  background: var(--hui-surface) !important;
+  border: 1px solid var(--line) !important;
+  border-radius: 14px !important;
+  box-shadow: var(--shadow) !important;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease !important;
+}
+
+.composer-box:focus-within,
+.composer-card:focus-within,
+.composer-shell:focus-within {
+  border-color: var(--hui-border-strong) !important;
+  box-shadow: 0 0 0 1px var(--hui-border-strong), var(--shadow) !important;
+}
+
+.send-btn,
+button.send {
+  background: var(--accent) !important;
+  color: var(--on-accent) !important;
+  border-radius: 999px !important;
+  box-shadow: none !important;
+}
+
+.send-btn:hover:not(:disabled),
+button.send:hover:not(:disabled) {
+  opacity: 0.88;
+}
+
+/* ---------- Right Artifact / Diff / Browser Panel ---------- */
+.side-panel,
+.artifact-panel {
+  background: var(--subtle) !important;
+  border-left: 1px solid var(--line) !important;
+}
+
+.artifact-item,
+.artifact-row {
+  border-radius: 7px !important;
+  border: 1px solid transparent !important;
+}
+
+.artifact-item:hover,
+.artifact-row:hover {
+  background: var(--hover) !important;
+  border-color: var(--line) !important;
+}
+
+/* ---------- Subtle Scrollbars ---------- */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--hui-border-strong);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}

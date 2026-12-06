@@ -1,0 +1,341 @@
+/* ==========================================================================
+   Webuddy × T3 Code Monochrome Design Layer (web/)
+   Inspired by T3 Code / Linear / Vercel Geist:
+   - Pure monochrome zinc surface hierarchy (Light & Signature Dark)
+   - Crisp 1px hairline borders, zero noisy gradients or heavy drop shadows
+   - Restrained semantic accents (emerald / amber / rose) on status dots only
+   - Monospace metadata for Run IDs, branches, SHAs, tokens & file paths
+   ========================================================================== */
+
+:root,
+html[data-theme="dark"] {
+  --t3-font-sans: "Inter", -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+  --t3-font-mono: "JetBrains Mono", "Geist Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  /* T3 Signature Obsidian Zinc Dark */
+  --bg: #09090b;
+  --bg-soft: #0c0c0f;
+  --panel: #111114;
+  --panel-2: #18181b;
+  --panel-3: #27272a;
+  --line: #27272a;
+  --line-strong: #3f3f46;
+  --text: #f4f4f5;
+  --text-strong: #ffffff;
+  --muted: #a1a1aa;
+  --muted-2: #71717a;
+  --hover: rgba(255, 255, 255, 0.05);
+  --shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
+  --glow-blue: 0 0 0 2px rgba(250, 250, 250, 0.16);
+
+  /* Monochrome primary accent + restrained semantic colors */
+  --blue: #fafafa;
+  --blue-soft: rgba(250, 250, 250, 0.09);
+  --blue-dim: #d4d4d8;
+  --purple: #a1a1aa;
+  --green: #22c55e;
+  --amber: #f59e0b;
+  --red: #f43f5e;
+  --accent-gradient: #fafafa;
+  --accent-gradient-soft: rgba(250, 250, 250, 0.06);
+
+  /* Harness UI (--hui-*) sync */
+  --hui-accent: #fafafa;
+  --hui-accent-hover: #e4e4e7;
+  --hui-accent-soft: #27272a;
+  --hui-on-accent: #09090b;
+  --hui-text: #f4f4f5;
+  --hui-muted: #a1a1aa;
+  --hui-secondary: #a1a1aa;
+  --hui-tertiary: #71717a;
+  --hui-border: #27272a;
+  --hui-border-soft: #1f1f23;
+  --hui-border-strong: #3f3f46;
+  --hui-canvas: #09090b;
+  --hui-soft: #18181b;
+  --hui-surface: #111114;
+  --hui-stage: #141418;
+  --hui-sans: var(--t3-font-sans);
+  --hui-mono: var(--t3-font-mono);
+
+  --radius: 10px;
+  --radius-sm: 7px;
+  --radius-xs: 5px;
+}
+
+html[data-theme="light"] {
+  /* T3 Crisp Monochrome Light */
+  --bg: #ffffff;
+  --bg-soft: #fafafa;
+  --panel: #ffffff;
+  --panel-2: #f4f4f5;
+  --panel-3: #e4e4e7;
+  --line: #e4e4e7;
+  --line-strong: #d4d4d8;
+  --text: #09090b;
+  --text-strong: #09090b;
+  --muted: #52525b;
+  --muted-2: #71717a;
+  --hover: rgba(9, 9, 11, 0.045);
+  --shadow: 0 8px 24px rgba(9, 9, 11, 0.06), 0 1px 2px rgba(9, 9, 11, 0.04);
+  --shadow-sm: 0 1px 2px rgba(9, 9, 11, 0.04);
+  --glow-blue: 0 0 0 2px rgba(9, 9, 11, 0.12);
+
+  --blue: #18181b;
+  --blue-soft: rgba(24, 24, 27, 0.06);
+  --blue-dim: #27272a;
+  --purple: #52525b;
+  --green: #16a34a;
+  --amber: #d97706;
+  --red: #e11d48;
+  --accent-gradient: #18181b;
+  --accent-gradient-soft: #f4f4f5;
+
+  --hui-accent: #18181b;
+  --hui-accent-hover: #27272a;
+  --hui-accent-soft: #f4f4f5;
+  --hui-on-accent: #ffffff;
+  --hui-text: #09090b;
+  --hui-muted: #52525b;
+  --hui-secondary: #52525b;
+  --hui-tertiary: #71717a;
+  --hui-border: #e4e4e7;
+  --hui-border-soft: #f4f4f5;
+  --hui-border-strong: #d4d4d8;
+  --hui-canvas: #ffffff;
+  --hui-soft: #f4f4f5;
+  --hui-surface: #ffffff;
+  --hui-stage: #fafafa;
+}
+
+body {
+  font-family: var(--t3-font-sans);
+  letter-spacing: -0.008em;
+}
+
+h1, h2, h3, .page-context b {
+  letter-spacing: -0.02em;
+}
+
+code, pre, .mono, kbd,
+[class*="run-id"], [class*="sha"], [class*="branch"] {
+  font-family: var(--t3-font-mono);
+}
+
+/* ---------- Navigation Rail & Topbar ---------- */
+.platform-rail {
+  background: var(--bg-soft) !important;
+  border-right: 1px solid var(--line) !important;
+}
+
+.rail-btn {
+  border-radius: 8px !important;
+  color: var(--muted) !important;
+  transition: background-color 0.14s ease, color 0.14s ease !important;
+}
+
+.rail-btn:hover {
+  background: var(--hover) !important;
+  color: var(--text) !important;
+}
+
+.rail-btn.active,
+.rail-btn[aria-current="page"] {
+  background: var(--panel-2) !important;
+  color: var(--text-strong) !important;
+  box-shadow: inset 0 0 0 1px var(--line) !important;
+}
+
+.topbar {
+  background: var(--bg) !important;
+  border-bottom: 1px solid var(--line) !important;
+  min-height: 48px !important;
+}
+
+.command-trigger {
+  background: var(--bg-soft) !important;
+  border: 1px solid var(--line) !important;
+  border-radius: 8px !important;
+  color: var(--muted) !important;
+  box-shadow: none !important;
+}
+
+.command-trigger:hover {
+  border-color: var(--line-strong) !important;
+  color: var(--text) !important;
+}
+
+.command-trigger kbd {
+  background: var(--panel) !important;
+  border: 1px solid var(--line) !important;
+  color: var(--muted) !important;
+  border-radius: 4px !important;
+  font-size: 11px !important;
+}
+
+/* Always surface the sleek 1-click theme switcher */
+.theme-toggle {
+  display: inline-flex !important;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px !important;
+  border-radius: 7px !important;
+  border: 1px solid var(--line) !important;
+  background: var(--panel) !important;
+  color: var(--muted) !important;
+  font-size: 12px !important;
+  font-weight: 500 !important;
+  cursor: pointer;
+  transition: border-color 0.14s ease, color 0.14s ease, background-color 0.14s ease;
+}
+
+.theme-toggle:hover {
+  border-color: var(--line-strong) !important;
+  color: var(--text) !important;
+  background: var(--panel-2) !important;
+}
+
+/* ---------- Buttons: T3 High-Contrast Monochrome ---------- */
+.button.primary,
+button.primary {
+  background: var(--hui-accent) !important;
+  color: var(--hui-on-accent) !important;
+  border: 1px solid var(--hui-accent) !important;
+  box-shadow: var(--shadow-sm) !important;
+  border-radius: 7px !important;
+  font-weight: 500 !important;
+}
+
+.button.primary:hover,
+button.primary:hover {
+  background: var(--hui-accent-hover) !important;
+  border-color: var(--hui-accent-hover) !important;
+  box-shadow: none !important;
+  transform: none !important;
+}
+
+.button.ghost,
+button.ghost {
+  background: var(--panel) !important;
+  border: 1px solid var(--line) !important;
+  color: var(--text) !important;
+  border-radius: 7px !important;
+  font-weight: 500 !important;
+}
+
+.button.ghost:hover,
+button.ghost:hover {
+  background: var(--panel-2) !important;
+  border-color: var(--line-strong) !important;
+  transform: none !important;
+}
+
+.button.danger-outline {
+  background: var(--panel) !important;
+  border: 1px solid var(--line) !important;
+  color: var(--red) !important;
+  border-radius: 7px !important;
+}
+
+.button.danger-outline:hover {
+  background: rgba(244, 63, 94, 0.08) !important;
+  border-color: rgba(244, 63, 94, 0.35) !important;
+}
+
+/* ---------- Inputs & Selects ---------- */
+.select, .input, .textarea {
+  background: var(--panel) !important;
+  border: 1px solid var(--line) !important;
+  border-radius: 7px !important;
+  box-shadow: none !important;
+}
+
+.select:hover, .input:hover, .textarea:hover {
+  border-color: var(--line-strong) !important;
+}
+
+.select:focus, .input:focus, .textarea:focus {
+  border-color: var(--text) !important;
+  box-shadow: var(--glow-blue) !important;
+}
+
+/* ---------- Cards, Run Detail & Failure Panels (De-cluttered T3 style) ---------- */
+.card,
+.panel,
+.run-detail-card,
+.run-summary-card,
+.run-kpi-card,
+.run-node-card,
+.issue-card,
+.runner-card,
+.sop-card,
+.metric-card {
+  background: var(--panel) !important;
+  border: 1px solid var(--line) !important;
+  border-radius: 10px !important;
+  box-shadow: none !important;
+}
+
+/* Replace loud pink/red full-bleed error panels with crisp 1px border + 3px left accent */
+.run-error-banner,
+.run-failure-panel,
+.run-failed-box,
+.node-failure-card,
+[class*="failure-panel"],
+[class*="error-banner"] {
+  background: var(--panel) !important;
+  border: 1px solid var(--line) !important;
+  border-left: 3px solid var(--red) !important;
+  border-radius: 10px !important;
+  box-shadow: none !important;
+}
+
+/* Replace purple advice/playbook boxes with clean subtle zinc surface */
+.run-advice-box,
+.failure-advice-box,
+[class*="advice-card"],
+[class*="diagnosis-card"] {
+  background: var(--bg-soft) !important;
+  border: 1px solid var(--line) !important;
+  border-radius: 8px !important;
+}
+
+/* Terminal / Error output console */
+.run-error-code,
+.failure-reason-pre,
+pre.error-log {
+  background: #09090b !important;
+  color: #f4f4f5 !important;
+  border: 1px solid #27272a !important;
+  border-radius: 8px !important;
+  font-family: var(--t3-font-mono) !important;
+  font-size: 12px !important;
+  line-height: 1.55 !important;
+}
+
+/* Badges & Pills: crisp monochrome with restrained status dots */
+.badge,
+.pill,
+.tag,
+.status-pill {
+  border-radius: 6px !important;
+  font-weight: 500 !important;
+  letter-spacing: 0 !important;
+}
+
+/* Scrollbar minimalism */
+::-webkit-scrollbar {
+  width: 6px !important;
+  height: 6px !important;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--line-strong) !important;
+  border-radius: 999px !important;
+  border: none !important;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent !important;
+}

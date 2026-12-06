@@ -97,42 +97,42 @@ function runToneColors(tone) {
   switch (tone) {
     case "running":
       return {
-        dot: "#4f46e5",
-        border: "rgba(99, 102, 241, 0.42)",
-        bg: "linear-gradient(180deg, rgba(238, 242, 255, 0.94), rgba(255, 255, 255, 0.98))",
-        badgeBg: "#e0e7ff",
-        badgeColor: "#3730a3",
+        dot: "#18181b",
+        border: "var(--hui-border, #e4e4e7)",
+        bg: "var(--hui-surface, #ffffff)",
+        badgeBg: "var(--hui-soft, #f4f4f5)",
+        badgeColor: "var(--hui-text, #09090b)",
       };
     case "warning":
       return {
         dot: "#d97706",
-        border: "rgba(217, 119, 6, 0.42)",
-        bg: "linear-gradient(180deg, rgba(255, 251, 235, 0.96), rgba(255, 255, 255, 0.98))",
-        badgeBg: "#fef3c7",
-        badgeColor: "#92400e",
+        border: "var(--hui-border, #e4e4e7)",
+        bg: "var(--hui-surface, #ffffff)",
+        badgeBg: "rgba(217, 119, 6, 0.12)",
+        badgeColor: "#b45309",
       };
     case "error":
       return {
-        dot: "#dc2626",
-        border: "rgba(220, 38, 38, 0.38)",
-        bg: "linear-gradient(180deg, rgba(254, 242, 242, 0.94), rgba(255, 255, 255, 0.98))",
-        badgeBg: "#fee2e2",
-        badgeColor: "#991b1b",
+        dot: "#e11d48",
+        border: "var(--hui-border, #e4e4e7)",
+        bg: "var(--hui-surface, #ffffff)",
+        badgeBg: "rgba(225, 29, 72, 0.10)",
+        badgeColor: "#be123c",
       };
     case "muted":
       return {
-        dot: "#64748b",
-        border: "rgba(148, 163, 184, 0.45)",
-        bg: "linear-gradient(180deg, rgba(248, 250, 252, 0.96), rgba(255, 255, 255, 0.98))",
-        badgeBg: "#e2e8f0",
-        badgeColor: "#475569",
+        dot: "#71717a",
+        border: "var(--hui-border, #e4e4e7)",
+        bg: "var(--hui-surface, #ffffff)",
+        badgeBg: "var(--hui-soft, #f4f4f5)",
+        badgeColor: "var(--hui-muted, #52525b)",
       };
     default:
       return {
         dot: "#16a34a",
-        border: "rgba(22, 163, 74, 0.4)",
-        bg: "linear-gradient(180deg, rgba(240, 253, 244, 0.94), rgba(255, 255, 255, 0.98))",
-        badgeBg: "#dcfce7",
+        border: "var(--hui-border, #e4e4e7)",
+        bg: "var(--hui-surface, #ffffff)",
+        badgeBg: "rgba(22, 163, 74, 0.10)",
         badgeColor: "#15803d",
       };
   }
