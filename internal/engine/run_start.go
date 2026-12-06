@@ -207,20 +207,37 @@ func (e *Engine) startWorkflowDefinition(wf domain.WorkflowDefinition, input str
 	return r, nil
 }
 
+func (e *Engine) onlinePersonalRunnerID(userID int64) string {
+	if userID <= 0 {
+		return ""
+	}
+	if defID := strings.TrimSpace(e.repo.DefaultRunner(userID)); defID != "" {
+		if r, ok := e.repo.Runner(defID); ok && r.Status == domain.RunnerStatusOnline {
+			return defID
+		}
+	}
+	for _, candidate := range e.repo.Runners() {
+		if candidate.OwnerUserID == userID && candidate.Status == domain.RunnerStatusOnline && candidate.DefaultSelectionBlocker() == "" {
+			return candidate.ID
+		}
+	}
+	return ""
+}
+
 func (e *Engine) selectSOPExecutionTarget(executionContext *domain.TelemetryContext, repositories ...domain.RepositoryContext) {
 	if executionContext.ParentRunID == "" && !executionContext.ExecutionPinned {
-		executionContext.ExecutionRunnerID = e.repo.DefaultRunner(executionContext.ResponsibleUserID)
+		executionContext.ExecutionRunnerID = e.onlinePersonalRunnerID(executionContext.ResponsibleUserID)
 		executionContext.WorkspaceRunID = ""
 	}
 	// Archive / local-path-only repositories live on the control-plane host disk
-	// (e.g. /opt/webuddy-loopforge/uploaded-repos/<slug>) and cannot be cloned from
-	// a remote laptop/WSL runner. Route them to the co-located host runner (if online)
-	// or directly to control-plane cloud mode.
+	// (e.g. /webuddy-data/uploaded-repos/<slug>). Prefer a co-located host runner
+	// when online for zero-copy access; otherwise keep the user's online remote
+	// personal runner, which downloads the archive via /runners/repo-archives/:repoId.
 	if !executionContext.ExecutionPinned && hasControlPlaneHostedLocalRepo(repositories) {
 		if hostRunnerID := e.coLocatedHostRunnerID(); hostRunnerID != "" {
 			executionContext.ExecutionRunnerID = hostRunnerID
 		} else if executionContext.ExecutionRunnerID != "" {
-			if runner, ok := e.repo.Runner(executionContext.ExecutionRunnerID); !ok || runner.Status != domain.RunnerStatusOnline || isRemoteNonHostRunner(runner) {
+			if runner, ok := e.repo.Runner(executionContext.ExecutionRunnerID); !ok || runner.Status != domain.RunnerStatusOnline {
 				executionContext.ExecutionRunnerID = ""
 			}
 		}

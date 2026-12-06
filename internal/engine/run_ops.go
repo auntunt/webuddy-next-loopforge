@@ -437,6 +437,46 @@ func (e *Engine) resumeParentAfterChildRecoveryContext(ctx context.Context, chil
 	e.resumeParentAfterChildRecoveryContext(ctx, parentID)
 }
 
+func (e *Engine) rebindRetryExecutionTarget(r *domain.Run, runID string) {
+	if r == nil || r.Status != "failed" || r.ExecutionContext.ParentRunID != "" || r.ExecutionContext.ExecutionPinned {
+		return
+	}
+	currentRunnerID := e.defaultExecutionRunner(*r)
+	if currentRunnerID != "" {
+		if existing, ok := e.repo.Runner(currentRunnerID); ok && existing.Status == domain.RunnerStatusOnline {
+			return
+		}
+	}
+	candidateID := e.onlinePersonalRunnerID(r.ExecutionContext.ResponsibleUserID)
+	if candidateID == "" && hasControlPlaneHostedLocalRepo(r.RepositoryContexts()) {
+		candidateID = e.coLocatedHostRunnerID()
+	}
+	if candidateID == "" || candidateID == currentRunnerID {
+		return
+	}
+	candidate, ok := e.repo.Runner(candidateID)
+	if !ok || candidate.Status != domain.RunnerStatusOnline {
+		return
+	}
+	if currentRunnerID == "" && e.executes() {
+		if err := e.releaseRunEnvironment(runID, false); err != nil {
+			log.Printf("release previous cloud sandbox %s on retry rebind: %v", runID, err)
+		}
+		e.sandboxes.DiscardRunContainer(context.Background(), runID)
+	}
+	r.ExecutionContext.ExecutionMode = domain.ExecutionModeRunner
+	r.ExecutionContext.ExecutionRunnerID = candidate.ID
+	r.ExecutionContext.RunnerWorkspaceLayout = domain.RunnerWorkspaceLayoutShared
+	r.SandboxID = ""
+	r.WorkspaceHost = ""
+	r.WorkspaceRoot = ""
+	label := strings.TrimSpace(candidate.Name)
+	if label == "" {
+		label = candidate.ID
+	}
+	e.event(r, "", "execution.target.rebound", fmt.Sprintf("重试已自动切换至在线执行机器 %s（%s）", label, candidate.ID))
+}
+
 func (e *Engine) retryContext(ctx context.Context, runID, nodeID, reason, humanContext, keepChildRunID string, expected ...NodeExpectation) error {
 	e.stateMu.Lock()
 	defer e.stateMu.Unlock()
@@ -495,6 +535,7 @@ func (e *Engine) retryContext(ctx context.Context, runID, nodeID, reason, humanC
 	if (r.Status == "cancelled" || cleaned) && !explicitNode && !replaySucceeded {
 		return fmt.Errorf("run workspace has been cleaned or scheduled for cleanup; this run can no longer be retried")
 	}
+	e.rebindRetryExecutionTarget(&r, runID)
 	if err := e.validateExecutionReconnect(r, nodeID); err != nil {
 		return err
 	}

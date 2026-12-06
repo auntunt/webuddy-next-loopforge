@@ -87,3 +87,87 @@ func TestArchiveRepoRoutesToCoLocatedHostRunnerAndBindsLocalPath(t *testing.T) {
 		t.Fatalf("expected archive repo LocalPath bound into RunnerInvocation.Repositories, got %+v", inv.Repositories)
 	}
 }
+
+func TestArchiveRepoKeepsRemotePersonalRunnerWithoutCoLocatedHost(t *testing.T) {
+	e, _ := cvEEngine(t)
+	now := time.Now().UTC()
+	remoteMac := domain.Runner{
+		ID:            "runner-mac-personal",
+		Name:          "MacBook Pro",
+		OS:            "darwin",
+		Arch:          "arm64",
+		RunnerVersion: domain.RunnerVersionDefaultSelection,
+		OwnerUserID:   1,
+		Status:        domain.RunnerStatusOnline,
+		CreatedAt:     now,
+		UpdatedAt:     now,
+	}
+	if err := e.repo.PutRunner(remoteMac); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.repo.SetDefaultRunner(1, remoteMac.ID, now); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AGENTFLOW_LOCAL_RUNNER_ID", "")
+
+	archiveDir := t.TempDir()
+	repos := []domain.RepositoryContext{{
+		RepositoryID: "repo-archive-wecollect",
+		Provider:     "archive",
+		Name:         "wecollect-main",
+		LocalPath:    archiveDir,
+		BaseBranch:   "main",
+		WorkspaceDir: "wecollect-main",
+	}}
+	ec := domain.TelemetryContext{ResponsibleUserID: 1, ProjectID: "proj-weco"}
+	e.selectSOPExecutionTarget(&ec, repos...)
+	if ec.ExecutionMode != domain.ExecutionModeRunner || ec.ExecutionRunnerID != remoteMac.ID {
+		t.Fatalf("expected archive repo to stay on remote personal runner %q, got mode=%q runner=%q", remoteMac.ID, ec.ExecutionMode, ec.ExecutionRunnerID)
+	}
+}
+
+func TestResolveRunnerExecutorFallback(t *testing.T) {
+	runner := domain.Runner{
+		ID:     "runner-claude-only",
+		Status: domain.RunnerStatusOnline,
+		Runtimes: []domain.RunnerRuntime{
+			{Provider: "claude-code", Status: "enabled"},
+		},
+	}
+	ex := domain.ExecutorDefinition{ID: "codex", Kind: "codex", Model: "gpt-5-codex", Effort: "high"}
+	got, switched := resolveRunnerExecutorFallback(runner, ex)
+	if !switched || got.Kind != "claude-code" || got.Model != "" || got.Effort != "high" {
+		t.Fatalf("expected fallback to claude-code with cleared model and kept effort, got switched=%v ex=%+v", switched, got)
+	}
+}
+
+func TestRebindRetryExecutionTargetRescuesFailedCloudRun(t *testing.T) {
+	e, _ := cvEEngine(t)
+	now := time.Now().UTC()
+	remoteMac := domain.Runner{
+		ID:            "runner-mac-retry",
+		Name:          "MacBook Pro",
+		OS:            "darwin",
+		Arch:          "arm64",
+		RunnerVersion: domain.RunnerVersionDefaultSelection,
+		OwnerUserID:   1,
+		Status:        domain.RunnerStatusOnline,
+		CreatedAt:     now,
+		UpdatedAt:     now,
+	}
+	if err := e.repo.PutRunner(remoteMac); err != nil {
+		t.Fatal(err)
+	}
+	run := domain.Run{
+		ID:     "run-cloud-failed",
+		Status: "failed",
+		ExecutionContext: domain.TelemetryContext{
+			ResponsibleUserID: 1,
+			ExecutionMode:     domain.ExecutionModeCloud,
+		},
+	}
+	e.rebindRetryExecutionTarget(&run, run.ID)
+	if run.ExecutionContext.ExecutionMode != domain.ExecutionModeRunner || run.ExecutionContext.ExecutionRunnerID != remoteMac.ID {
+		t.Fatalf("expected failed cloud run to rebind to online personal runner %q, got mode=%q runner=%q", remoteMac.ID, run.ExecutionContext.ExecutionMode, run.ExecutionContext.ExecutionRunnerID)
+	}
+}

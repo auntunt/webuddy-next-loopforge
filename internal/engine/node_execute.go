@@ -186,6 +186,44 @@ func (e *Engine) execute(ctx context.Context, runID string) {
 	}
 }
 
+func (e *Engine) preflightCloudNodeCredentials(run domain.Run, wf domain.WorkflowDefinition, node domain.WorkflowNode) error {
+	switch node.Type {
+	case "script", "command", "approval", "sop":
+		return nil
+	}
+	agent, found := workflowAgent(e.repo, wf, node.AgentID)
+	if !found {
+		return nil
+	}
+	ex, err := workflowNodeExecutor(e.repo, wf, node, agent)
+	if err != nil {
+		return nil
+	}
+	if ex.Kind == "" || ex.Kind == "mock" {
+		return nil
+	}
+	creds := e.resolveRunCredentials(run)
+	switch ex.Kind {
+	case "codex":
+		if strings.TrimSpace(creds.Codex.APIKey) == "" {
+			return errors.New("需求责任人未配置 Codex API Key，请在个人配置中配置（或连接本地执行机器使用本机 CLI 登录）")
+		}
+	case "claude-code":
+		if strings.TrimSpace(creds.ClaudeCode.APIKey) == "" {
+			return errors.New("需求责任人未配置 Claude Code API Key，请在个人配置中配置（或连接本地执行机器使用本机 CLI 登录）")
+		}
+	case "codebuddy":
+		if !creds.CodeBuddy.Sponsored && strings.TrimSpace(creds.CodeBuddy.APIKey) == "" {
+			return errors.New("需求责任人未配置 CodeBuddy API Key，请在个人配置中配置（或连接本地执行机器使用本机 CLI 登录）")
+		}
+	default:
+		if runtime.IsAgentCLI(ex.Kind) && strings.TrimSpace(creds.AgentCLI[ex.Kind].APIKey) == "" {
+			return fmt.Errorf("需求责任人未配置 %s API Key，请在个人配置中配置（或连接本地执行机器使用本机 CLI 登录）", runtime.AgentCLILabel(ex.Kind))
+		}
+	}
+	return nil
+}
+
 func resolveNodeExecutor(st *repo.Store, node domain.WorkflowNode, agent domain.AgentDefinition) (domain.ExecutorDefinition, error) {
 	executorID := agent.ExecutorID
 	if executorID == "" {
@@ -434,6 +472,11 @@ func (e *Engine) executeNode(ctx context.Context, runID string, wf domain.Workfl
 	// host and leave the runner CLI outside it.
 	if e.defaultExecutionRunner(current) != "" {
 		acquireProfile = domain.SandboxProfile{ID: profile.ID + "-runner-staging", Name: profile.Name + " staging", Driver: "local"}
+	} else if err := e.preflightCloudNodeCredentials(current, wf, node); err != nil {
+		// Fail fast before creating a Docker container, cloning repositories,
+		// or building Chromium/Playwright when cloud API keys are missing.
+		failNode(err, false)
+		return
 	}
 	sb, created, err := e.acquireRunEnvironment(ctx, current, acquireProfile, requirements, func() {
 		e.observe(runID, node.ID, domain.TelemetryEvent{Category: "sandbox", Name: "workspace.waiting", Phase: "wait", Message: "等待工作区操作完成"})

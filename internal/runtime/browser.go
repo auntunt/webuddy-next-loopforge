@@ -174,6 +174,13 @@ func browserImageName() (string, error) {
 	return "agentflow-browser-" + hex.EncodeToString(h.Sum(nil))[:16], nil
 }
 
+var (
+	browserImageBuildFailedAt time.Time
+	browserImageBuildLastErr  string
+)
+
+const browserImageBuildFailureCooldown = 30 * time.Minute
+
 // EnsureBrowserImage builds the sidecar image once per content hash. It is
 // exported for ensure-chromium style pre-warming.
 func EnsureBrowserImage(ctx context.Context) (string, error) {
@@ -184,11 +191,19 @@ func EnsureBrowserImage(ctx context.Context) (string, error) {
 	browserImageMu.Lock()
 	defer browserImageMu.Unlock()
 	if dockerImageExists(ctx, image) {
+		browserImageBuildFailedAt = time.Time{}
+		browserImageBuildLastErr = ""
 		return image, nil
+	}
+	if !browserImageBuildFailedAt.IsZero() && time.Since(browserImageBuildFailedAt) < browserImageBuildFailureCooldown {
+		return "", fmt.Errorf("browser image build cooling down after recent failure: %s", browserImageBuildLastErr)
 	}
 	if os.Getenv("AGENTFLOW_BROWSER_IMAGE") != "" {
 		if out, err := exec.CommandContext(ctx, "docker", "pull", image).CombinedOutput(); err != nil {
-			return "", fmt.Errorf("docker pull %s: %w: %s", image, err, tailOutput(out))
+			errMsg := fmt.Sprintf("docker pull %s: %v: %s", image, err, tailOutput(out))
+			browserImageBuildFailedAt = time.Now()
+			browserImageBuildLastErr = errMsg
+			return "", fmt.Errorf("%s", errMsg)
 		}
 		return image, nil
 	}
@@ -211,8 +226,13 @@ func EnsureBrowserImage(ctx context.Context) (string, error) {
 		args = append(args, "--build-arg", "NPM_REGISTRY="+registry)
 	}
 	if out, err := exec.CommandContext(ctx, "docker", append(args, dir)...).CombinedOutput(); err != nil {
-		return "", fmt.Errorf("docker build browser image: %w: %s", err, tailOutput(out))
+		errMsg := fmt.Sprintf("docker build browser image: %v: %s", err, tailOutput(out))
+		browserImageBuildFailedAt = time.Now()
+		browserImageBuildLastErr = errMsg
+		return "", fmt.Errorf("%s", errMsg)
 	}
+	browserImageBuildFailedAt = time.Time{}
+	browserImageBuildLastErr = ""
 	return image, nil
 }
 

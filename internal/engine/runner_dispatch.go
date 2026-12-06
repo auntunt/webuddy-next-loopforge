@@ -12,6 +12,7 @@ import (
 
 	"agentflow/internal/domain"
 	"agentflow/internal/gitwork"
+	"agentflow/internal/repo"
 	"agentflow/internal/runtime"
 )
 
@@ -187,10 +188,24 @@ func (e *Engine) dispatchRunnerTask(ctx context.Context, runnerID string, run do
 	if err := e.requireWorkBranchCapabilities(runnerID, run.RepositoryContexts()); err != nil {
 		return "", err
 	}
+	runner, runnerFound := e.repo.Runner(runnerID)
+	if runnerFound && runner.Status == domain.RunnerStatusOnline {
+		if fallbackEx, switched := resolveRunnerExecutorFallback(runner, ex); switched {
+			oldKind := ex.Kind
+			ex = fallbackEx
+			if sink != nil {
+				sink(domain.TelemetryEvent{
+					Category: "sandbox", Name: "runner.cli.fallback", Phase: "progress", Level: "warn",
+					Message:    fmt.Sprintf("执行机器 %s 未启用 %s，已自动切换为本机可用引擎 %s", runner.Name, oldKind, ex.Kind),
+					Attributes: map[string]any{"runnerId": runnerID, "from": oldKind, "to": ex.Kind},
+				})
+			}
+		}
+	}
 	if err := e.requireRunnerProvider(runnerID, ex.Kind); err != nil {
 		return "", err
 	}
-	runner, _ := e.repo.Runner(runnerID)
+	runner, _ = e.repo.Runner(runnerID)
 	authMode := runner.RuntimeAuthMode(ex.Kind)
 	resumeSessionID := resolveRunnerResumeSessionID(run, node.ID, options)
 	invocation := &domain.RunnerInvocation{
@@ -575,7 +590,9 @@ func (e *Engine) validateExecutionReconnect(run domain.Run, nodeID string) error
 			provider = executor.Kind
 		}
 		if !runner.SupportsProvider(provider) {
-			return fmt.Errorf("无法重连原执行环境：执行机器 %s 不再提供 %s", runnerID, provider)
+			if provider == "terminal" || !runnerSupportsAnyAgentFallback(runner) {
+				return fmt.Errorf("无法重连原执行环境：执行机器 %s 不再提供 %s", runnerID, provider)
+			}
 		}
 		return nil
 	}
@@ -901,6 +918,40 @@ func bridgeRunnerEventsToSink(task domain.RunnerTask, events []domain.RunnerTask
 		})
 	}
 	return after
+}
+
+// resolveRunnerExecutorFallback auto-switches an Agent node to a healthy CLI
+// available on the target Runner when the SOP's default executor (e.g. codex)
+// is not installed or enabled on that machine.
+func resolveRunnerExecutorFallback(runner domain.Runner, ex domain.ExecutorDefinition) (domain.ExecutorDefinition, bool) {
+	if runner.SupportsProvider(ex.Kind) {
+		return ex, false
+	}
+	for _, cand := range []string{"claude-code", "codex", "agy", "codebuddy"} {
+		if cand == ex.Kind || !runner.SupportsProvider(cand) {
+			continue
+		}
+		builtIn, ok := repo.BuiltInExecutorForKind(cand)
+		if !ok {
+			continue
+		}
+		if strings.TrimSpace(ex.Effort) != "" {
+			builtIn.Effort = ex.Effort
+		}
+		// Clear incompatible model ID so the fallback CLI uses its local default.
+		builtIn.Model = ""
+		return builtIn, true
+	}
+	return ex, false
+}
+
+func runnerSupportsAnyAgentFallback(runner domain.Runner) bool {
+	for _, cand := range []string{"claude-code", "codex", "agy", "codebuddy"} {
+		if runner.SupportsProvider(cand) {
+			return true
+		}
+	}
+	return false
 }
 
 // requireRunnerProvider validates that the bound runner is online and has the

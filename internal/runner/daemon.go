@@ -766,7 +766,7 @@ func (d *Daemon) executeTerminal(ctx context.Context, task domain.RunnerTask) ex
 		return execResult{status: domain.RunnerTaskFailed, errMsg: fmt.Sprintf("workspace %s: %v", workspace, err)}
 	}
 	if task.Invocation != nil {
-		if err := checkoutInvocationRepositories(ctx, workspace, task.Invocation); err != nil {
+		if err := checkoutInvocationRepositories(withRepoArchiveFetcher(ctx, d.client.DownloadRepositoryArchive), workspace, task.Invocation); err != nil {
 			return execResult{status: domain.RunnerTaskFailed, errMsg: fmt.Sprintf("repository checkout: %v", err)}
 		}
 		if err := writeRunnerHumanContext(workspace, task.Invocation.HumanContext); err != nil {
@@ -847,7 +847,7 @@ func (d *Daemon) executeInvocation(ctx context.Context, task domain.RunnerTask) 
 	if err := os.MkdirAll(workspace, 0o755); err != nil {
 		return execResult{status: domain.RunnerTaskFailed, errMsg: fmt.Sprintf("workspace %s: %v", workspace, err)}, nil
 	}
-	checkoutErr := checkoutInvocationRepositories(ctx, workspace, inv)
+	checkoutErr := checkoutInvocationRepositories(withRepoArchiveFetcher(ctx, d.client.DownloadRepositoryArchive), workspace, inv)
 	repositoryFallback := checkoutErr != nil && inv.RepositoryPreparationFallback && ctx.Err() == nil
 	if checkoutErr != nil {
 		if !repositoryFallback {
@@ -1273,6 +1273,21 @@ func cloneRepository(ctx context.Context, workspace string, repo *domain.RunnerR
 		return fmt.Errorf("clone workspace is not a directory: %s", workspace)
 	}
 	url := strings.TrimSpace(repo.CloneURL)
+	// When the control plane hosts an uploaded .zip/.tar.gz repository on its own
+	// disk, its CloneURL is an absolute path that does not exist on a remote
+	// personal Runner. Stream the archive from the control plane instead.
+	if isLocalFilesystemPath(url) {
+		if _, statErr := os.Stat(url); os.IsNotExist(statErr) {
+			if repoID := strings.TrimSpace(repo.RepositoryID); repoID != "" {
+				if fetcher := repoArchiveFetcherFromContext(ctx); fetcher != nil {
+					if err := fetcher(ctx, repoID, workspace); err != nil {
+						return fmt.Errorf("sync repository archive %s: %w", repoID, err)
+					}
+					return prepareExtractedArchiveGitRepo(ctx, workspace, repo)
+				}
+			}
+		}
+	}
 	if err := gitwork.ValidateRemoteURL(url, true); err != nil {
 		return fmt.Errorf("git clone: %w", err)
 	}

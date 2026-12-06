@@ -1,6 +1,8 @@
 package httpapi
 
 import (
+	"archive/tar"
+	"compress/gzip"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -8,8 +10,10 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	stdsync "sync"
@@ -1331,4 +1335,140 @@ func (h *runnersHandlers) runnerPreviewComplete(c *gin.Context) {
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(c.Request.Body, 1<<20))
 	c.JSON(http.StatusOK, map[string]bool{"ok": true})
+}
+
+// runnerRepoArchiveDownload streams a control-plane-hosted local/archive
+// repository as a .tar.gz bundle to an authenticated Runner so remote personal
+// machines can execute SOP runs against uploaded .zip/.tar.gz repositories.
+func (h *runnersHandlers) runnerRepoArchiveDownload(c *gin.Context) {
+	runner, ok := h.runnerSessionAuth(c)
+	if !ok {
+		return
+	}
+	repoID := strings.TrimSpace(c.Param("repoId"))
+	if repoID == "" {
+		c.JSON(http.StatusBadRequest, map[string]string{"error": "missing repository id"})
+		return
+	}
+	repository, found := h.repo.Repository(repoID)
+	if !found {
+		c.JSON(http.StatusNotFound, map[string]string{"error": "repository not found"})
+		return
+	}
+	// Restrict to control-plane-hosted local/archive repositories.
+	localPath := strings.TrimSpace(repository.LocalPath)
+	if localPath == "" {
+		candidate := strings.TrimSpace(repository.CloneURL)
+		if filepath.IsAbs(candidate) && !strings.Contains(candidate, "://") {
+			localPath = candidate
+		}
+	}
+	if localPath == "" {
+		c.JSON(http.StatusBadRequest, map[string]string{"error": "repository is not a control-plane hosted local archive"})
+		return
+	}
+	absRoot, err := filepath.Abs(localPath)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, map[string]string{"error": "resolve repository path: " + err.Error()})
+		return
+	}
+	info, err := os.Stat(absRoot)
+	if err != nil || !info.IsDir() {
+		c.JSON(http.StatusNotFound, map[string]string{"error": "repository archive directory not found on control plane"})
+		return
+	}
+	// Authorization: shared host runner, platform admin, project owner, or project member.
+	if runner.OwnerUserID > 0 && !domain.IsSharedHostRunner(runner) && strings.TrimSpace(repository.ProjectID) != "" {
+		if user, uok := h.repo.User(runner.OwnerUserID); uok && !h.repo.IsPlatformAdmin(user.LoginName) {
+			if proj, pok := h.repo.Project(repository.ProjectID); pok && proj.OwnerID != user.ID {
+				allowed := false
+				for _, m := range proj.Members {
+					if m.UserID == user.ID {
+						allowed = true
+						break
+					}
+				}
+				if !allowed {
+					c.JSON(http.StatusForbidden, map[string]string{"error": "runner owner does not have access to this repository"})
+					return
+				}
+			}
+		}
+	}
+
+	c.Header("Content-Type", "application/gzip")
+	c.Header("Content-Disposition", fmt.Sprintf(`attachment; filename="%s.tar.gz"`, safeArchiveHeaderName(repository.Name, repoID)))
+	c.Status(http.StatusOK)
+
+	gz := gzip.NewWriter(c.Writer)
+	defer gz.Close()
+	tw := tar.NewWriter(gz)
+	defer tw.Close()
+
+	_ = filepath.WalkDir(absRoot, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return nil
+		}
+		if path == absRoot {
+			return nil
+		}
+		rel, err := filepath.Rel(absRoot, path)
+		if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
+			return nil
+		}
+		fi, err := d.Info()
+		if err != nil {
+			return nil
+		}
+		mode := fi.Mode()
+		if mode&os.ModeSymlink != 0 {
+			// Skip symlinks that could escape the archive root.
+			return nil
+		}
+		if !mode.IsDir() && !mode.IsRegular() {
+			return nil
+		}
+		hdr, err := tar.FileInfoHeader(fi, "")
+		if err != nil {
+			return nil
+		}
+		hdr.Name = filepath.ToSlash(rel)
+		if mode.IsDir() && !strings.HasSuffix(hdr.Name, "/") {
+			hdr.Name += "/"
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			return err
+		}
+		if mode.IsRegular() {
+			f, err := os.Open(path)
+			if err != nil {
+				return nil
+			}
+			_, copyErr := io.Copy(tw, f)
+			_ = f.Close()
+			if copyErr != nil {
+				return copyErr
+			}
+		}
+		return nil
+	})
+}
+
+func safeArchiveHeaderName(name, fallback string) string {
+	raw := strings.TrimSpace(name)
+	if raw == "" {
+		raw = fallback
+	}
+	var b strings.Builder
+	for _, r := range raw {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.' {
+			b.WriteRune(r)
+		} else {
+			b.WriteRune('-')
+		}
+	}
+	if b.Len() == 0 {
+		return "repository"
+	}
+	return b.String()
 }
