@@ -297,6 +297,9 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 		// Silent Auto-Healer boot sweep: migrate retired project default SOPs (e.g. generic-backend-delivery).
 		d.silentHealAllProjectsOnBoot()
 	}
+	crSvc := codereview.NewService(d.repo, randomID)
+	kbSvc := webuddykb.NewService()
+	crSvc.SetGraphProvider(kbSvc)
 	api := &Server{
 		deps:            d,
 		notifications:   &notificationHandlers{deps: d, service: notifications},
@@ -322,8 +325,8 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 		tokens:          &tokenHandlers{deps: d},
 		syncAPI:         &syncHandlers{deps: d},
 		know:            &knowledgeHandlers{deps: d, svc: knowledge.NewService(d.repo, randomID), activity: &knowledgeActivityLog{}},
-		codeReview:      &codeReviewHandlers{deps: d, svc: codereview.NewService(d.repo, randomID)},
-		webuddyKB:       &webuddyKBHandlers{deps: d, svc: webuddykb.NewService()},
+		codeReview:      &codeReviewHandlers{deps: d, svc: crSvc},
+		webuddyKB:       &webuddyKBHandlers{deps: d, svc: kbSvc},
 		webuddyEnv:      &webuddyEnvHandlers{deps: d},
 		webuddyAutoTest: &webuddyAutoTestHandlers{deps: d},
 	}
@@ -705,6 +708,7 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 	g.GET("/api/codereview/reviews/:id/evidence-card", api.codeReview.evidenceCard)
 	g.GET("/api/codereview/reviews/:id/rework-brief", api.codeReview.reworkBrief)
 	g.POST("/api/codereview/reviews/:id/rereview", api.codeReview.rereview)
+	g.POST("/api/codereview/reviews/:id/enrich", api.codeReview.enrich)
 	g.POST("/api/codereview/reviews/:id/publish-pr-comment", api.codeReview.publishPRComment)
 	g.POST("/api/codereview/reviews/:id/feedback", api.codeReview.saveFeedback)
 	g.POST("/api/codereview/reviews/:id/deliver-pr", api.codeReview.deliverPR)

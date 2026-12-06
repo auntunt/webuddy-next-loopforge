@@ -304,6 +304,7 @@ func truncateDiffPreview(diff string) string {
 // Service implements Webuddy's Complete Diff Code Review + Human Feedback loop.
 type Service struct {
 	store Store
+	graph TMHGraphProvider
 	now   func() time.Time
 	newID func() string
 }
@@ -314,6 +315,11 @@ func NewService(store Store, newID func() string) *Service {
 		now:   func() time.Time { return time.Now().UTC() },
 		newID: newID,
 	}
+}
+
+// SetGraphProvider attaches a deterministic TMH code-graph provider (e.g. *webuddykb.Service).
+func (s *Service) SetGraphProvider(provider TMHGraphProvider) {
+	s.graph = provider
 }
 
 // CreateReviewInput accepts either a raw unified diff or a local git repo + ref range.

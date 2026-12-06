@@ -42,6 +42,102 @@ type CodeReviewCarry struct {
 	From   string `json:"from,omitempty"`
 }
 
+// CodeReviewCaller records an upstream file referencing a changed file/symbol.
+type CodeReviewCaller struct {
+	File  string   `json:"file"`
+	Level int      `json:"level"`
+	Via   []string `json:"via,omitempty"`
+	Lines []int    `json:"lines,omitempty"`
+}
+
+// CodeReviewEntrypoint records an endpoint, scheduled job, or listener reachable from changed code.
+type CodeReviewEntrypoint struct {
+	Kind string `json:"kind"` // endpoint | job | listener
+	Name string `json:"name"`
+	File string `json:"file"`
+	Line int    `json:"line,omitempty"`
+}
+
+// CodeReviewFileImpact captures deterministic TMH code-graph relations for one changed file.
+type CodeReviewFileImpact struct {
+	File         string                 `json:"file"`
+	Domain       string                 `json:"domain,omitempty"`
+	Tables       []string               `json:"tables,omitempty"`
+	ReferencedBy []CodeReviewCaller     `json:"referencedBy,omitempty"`
+	Entrypoints  []CodeReviewEntrypoint `json:"entrypoints,omitempty"`
+}
+
+// CodeReviewBusinessFlow records a business flow impacted by the changed code.
+type CodeReviewBusinessFlow struct {
+	Name    string   `json:"name"`
+	Domain  string   `json:"domain,omitempty"`
+	Trigger string   `json:"trigger,omitempty"`
+	File    string   `json:"file,omitempty"`
+	Line    int      `json:"line,omitempty"`
+	Tables  []string `json:"tables,omitempty"`
+}
+
+// CodeReviewStatechartRule records a non-synthesized statechart invariant rule from TMH.
+type CodeReviewStatechartRule struct {
+	Title  string `json:"title,omitempty"`
+	Domain string `json:"domain,omitempty"`
+	Status string `json:"status,omitempty"`
+	Rule   string `json:"rule"`
+	Where  string `json:"where,omitempty"`
+}
+
+// CodeReviewImpactStats summarizes the blast radius across the TMH graph.
+type CodeReviewImpactStats struct {
+	ChangedFiles        int `json:"changedFiles"`
+	UpstreamFiles       int `json:"upstreamFiles"`
+	AffectedEntrypoints int `json:"affectedEntrypoints"`
+	TouchedTables       int `json:"touchedTables"`
+	AffectedFlows       int `json:"affectedFlows"`
+}
+
+// CodeReviewCodeMap holds deterministic TMH relationship data linked to the review diff.
+type CodeReviewCodeMap struct {
+	Available   bool                       `json:"available"`
+	Scanned     bool                       `json:"scanned,omitempty"`
+	Files       []CodeReviewFileImpact     `json:"files,omitempty"`
+	Flows       []CodeReviewBusinessFlow   `json:"flows,omitempty"`
+	Statecharts []CodeReviewStatechartRule `json:"statecharts,omitempty"`
+	Stats       CodeReviewImpactStats      `json:"stats"`
+}
+
+// CodeReviewFeatureGroup groups changed files by functional capability for human review.
+type CodeReviewFeatureGroup struct {
+	Name             string   `json:"name"`
+	Summary          string   `json:"summary"`
+	Risk             string   `json:"risk"` // high | medium | low
+	Files            []string `json:"files,omitempty"`
+	Entrypoints      []string `json:"entrypoints,omitempty"`
+	Tables           []string `json:"tables,omitempty"`
+	HumanCheckpoints []string `json:"humanCheckpoints,omitempty"`
+}
+
+// CodeReviewReadingStep suggests a prioritized file review order to cut cognitive load.
+type CodeReviewReadingStep struct {
+	Step   int    `json:"step"`
+	File   string `json:"file"`
+	Line   int    `json:"line,omitempty"`
+	Role   string `json:"role,omitempty"`
+	Reason string `json:"reason"`
+}
+
+// CodeReviewGuidance holds independent LLM + TMH synthesized change explanations for humans.
+type CodeReviewGuidance struct {
+	Source           string                   `json:"source"` // tmh+llm | llm | tmh_only | diff_only
+	Reviewer         string                   `json:"reviewer,omitempty"`
+	Model            string                   `json:"model,omitempty"`
+	ExecutiveSummary string                   `json:"executiveSummary"`
+	FeatureGroups    []CodeReviewFeatureGroup `json:"featureGroups,omitempty"`
+	ReadingOrder     []CodeReviewReadingStep  `json:"readingOrder,omitempty"`
+	KeyRisks         []string                 `json:"keyRisks,omitempty"`
+	VerifiedGuards   []string                 `json:"verifiedGuards,omitempty"`
+	GeneratedAt      time.Time                `json:"generatedAt"`
+}
+
 // CodeReviewRecord is a complete, tamper-evident diff review record ported from
 // Webuddy's code_review.py core.
 type CodeReviewRecord struct {
@@ -56,8 +152,10 @@ type CodeReviewRecord struct {
 	Carry             []CodeReviewCarry `json:"carry,omitempty"`
 	DeliveredPR       string            `json:"deliveredPr,omitempty"`
 	MergedAt          *time.Time        `json:"mergedAt,omitempty"`
-	TMHContextUsed    bool              `json:"tmhContextUsed,omitempty"`
-	Delta             *CodeReviewDelta  `json:"delta,omitempty"`
+	TMHContextUsed    bool                `json:"tmhContextUsed,omitempty"`
+	Delta             *CodeReviewDelta    `json:"delta,omitempty"`
+	CodeMap           *CodeReviewCodeMap  `json:"codeMap,omitempty"`
+	Guidance          *CodeReviewGuidance `json:"guidance,omitempty"`
 	RepoPath          string           `json:"repoPath,omitempty"`
 	BaseCommit        string           `json:"baseCommit"`
 	HeadCommit        string           `json:"headCommit,omitempty"`

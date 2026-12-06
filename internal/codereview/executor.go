@@ -9,7 +9,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -329,7 +328,7 @@ func NewCLIExecutor() *CLIExecutor {
 	return &CLIExecutor{Timeout: DefaultBatchTimeout}
 }
 
-func (e *CLIExecutor) DiagnoseBatch(ctx context.Context, req BatchRequest) (BatchDiagnosis, error) {
+func (e *CLIExecutor) runCLI(ctx context.Context, req BatchRequest, fullPrompt string) (string, error) {
 	timeout := e.Timeout
 	if timeout <= 0 {
 		timeout = DefaultBatchTimeout
@@ -337,14 +336,13 @@ func (e *CLIExecutor) DiagnoseBatch(ctx context.Context, req BatchRequest) (Batc
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	fullPrompt := req.Prompt + "\n\n" + jsonSchemaInstruction
 	bin, args, err := buildCLIInvocation(req.Executor, req.Model, fullPrompt)
 	if err != nil {
-		return BatchDiagnosis{}, err
+		return "", err
 	}
 	resolvedBin, ok := lookupCLIPath(bin)
 	if !ok {
-		return BatchDiagnosis{}, apperr.Newf(apperr.Unavailable, "审查执行器 %s 未安装或不在 PATH / 常见用户目录中", bin)
+		return "", apperr.Newf(apperr.Unavailable, "审查执行器 %s 未安装或不在 PATH / 常见用户目录中", bin)
 	}
 
 	cmd := exec.CommandContext(cctx, resolvedBin, args...)
@@ -368,15 +366,26 @@ func (e *CLIExecutor) DiagnoseBatch(ctx context.Context, req BatchRequest) (Batc
 		if msg == "" {
 			msg = runErr.Error()
 		}
-		return BatchDiagnosis{Verdict: "unknown", Text: msg}, fmt.Errorf("executor %s failed: %s", req.Executor, msg)
+		return msg, fmt.Errorf("executor %s failed: %s", req.Executor, msg)
 	}
+	return strings.TrimSpace(stdout.String()), nil
+}
 
-	raw := strings.TrimSpace(stdout.String())
+func (e *CLIExecutor) DiagnoseBatch(ctx context.Context, req BatchRequest) (BatchDiagnosis, error) {
+	raw, err := e.runCLI(ctx, req, req.Prompt+"\n\n"+jsonSchemaInstruction)
+	if err != nil {
+		return BatchDiagnosis{Verdict: "unknown", Text: raw}, err
+	}
 	diag, parseErr := ParseBatchDiagnosis(raw)
 	if parseErr != nil {
 		return BatchDiagnosis{Verdict: "unknown", Text: raw}, nil
 	}
 	return diag, nil
+}
+
+// Synthesize runs a read-only CLI turn and returns raw stdout for Review 3.0 guidance synthesis.
+func (e *CLIExecutor) Synthesize(ctx context.Context, req BatchRequest) (string, error) {
+	return e.runCLI(ctx, req, req.Prompt)
 }
 
 func buildCLIInvocation(executor, model, prompt string) (string, []string, error) {
@@ -428,8 +437,6 @@ const jsonSchemaInstruction = `请严格只输出一个 JSON 对象（可用 ` +
   "guide": "修复建议"
 }`
 
-var jsonFenceRE = regexp.MustCompile("(?s)```(?:json)?\\s*(\\{.*?\\})\\s*```")
-
 // ParseBatchDiagnosis extracts structured JSON diagnosis from raw CLI stdout.
 func ParseBatchDiagnosis(raw string) (BatchDiagnosis, error) {
 	trimmed := strings.TrimSpace(raw)
@@ -437,25 +444,26 @@ func ParseBatchDiagnosis(raw string) (BatchDiagnosis, error) {
 		return BatchDiagnosis{Verdict: "unknown"}, fmt.Errorf("empty output")
 	}
 
-	candidates := []string{trimmed}
-	if m := jsonFenceRE.FindStringSubmatch(trimmed); len(m) > 1 {
-		candidates = append([]string{m[1]}, candidates...)
-	}
-	if first, last := strings.IndexByte(trimmed, '{'), strings.LastIndexByte(trimmed, '}'); first >= 0 && last > first {
-		candidates = append(candidates, trimmed[first:last+1])
-	}
-
-	for _, c := range candidates {
+	for _, c := range extractJSONCandidates(trimmed) {
 		var d BatchDiagnosis
-		if err := json.Unmarshal([]byte(c), &d); err == nil {
-			v := normalizeVerdict(d.Verdict)
-			if v == "" {
-				v = "unknown"
-			}
-			d.Verdict = v
-			d.Text = trimmed
-			return d, nil
+		if err := json.Unmarshal([]byte(c), &d); err != nil {
+			continue
 		}
+		hasField := normalizeVerdict(d.Verdict) != "" ||
+			len(d.Blocking) > 0 ||
+			len(d.Advisory) > 0 ||
+			len(d.AC) > 0 ||
+			strings.TrimSpace(d.Evidence) != ""
+		if !hasField {
+			continue
+		}
+		v := normalizeVerdict(d.Verdict)
+		if v == "" {
+			v = "unknown"
+		}
+		d.Verdict = v
+		d.Text = trimmed
+		return d, nil
 	}
 	return BatchDiagnosis{Verdict: "unknown", Text: trimmed}, fmt.Errorf("no valid diagnosis JSON found")
 }
@@ -645,8 +653,12 @@ func (s *Service) RunAutomatedReviewWithProgress(ctx context.Context, input RunA
 	batches := PackDiffParts(diff, PartSize)
 	binary := DetectBinary(diff)
 
-	// Review 2.0: Load TMH business context (filtering synthesized edges) + parent round unresolved blockers & human carry items
+	// Review 2.0/3.0: Load TMH business context (filtering synthesized edges) + deterministic TMH code-graph impact map
 	tmhCtx, tmhUsed := LoadTMHReviewContext(repoPath, diff)
+	codeMap := BuildTMHCodeMap(ctx, s.graph, repoPath, diff)
+	if codeMap != nil && codeMap.Available {
+		tmhUsed = true
+	}
 	round := 1
 	parentReviewID := ""
 	var parentRec *domain.CodeReviewRecord
@@ -813,6 +825,10 @@ func (s *Service) RunAutomatedReviewWithProgress(ctx context.Context, input RunA
 
 	// Build shared context prefix ONCE and prepend it before batch diffs to maximize Prompt Cache hits.
 	var sharedPrefix strings.Builder
+	if tmhMapBlock := FormatTMHCodeMapForPrompt(codeMap); tmhMapBlock != "" {
+		sharedPrefix.WriteString(tmhMapBlock)
+		sharedPrefix.WriteString("\n\n")
+	}
 	if tmhCtx != "" {
 		sharedPrefix.WriteString(tmhCtx)
 		sharedPrefix.WriteString("\n\n")
@@ -889,7 +905,7 @@ func (s *Service) RunAutomatedReviewWithProgress(ctx context.Context, input RunA
 			defer func() { <-sem }()
 			annotated := AnnotateDiffWithHeadLines(batch.Text)
 			prompt := prefixStr + BuildBatchPrompt(idx+1, len(batches), batch.Header, annotated)
-			diag, err := diagnoser.DiagnoseBatch(ctx, BatchRequest{
+			callReq := BatchRequest{
 				Index:    idx + 1,
 				Total:    len(batches),
 				Header:   batch.Header,
@@ -898,7 +914,19 @@ func (s *Service) RunAutomatedReviewWithProgress(ctx context.Context, input RunA
 				RepoPath: repoPath,
 				Executor: reviewer,
 				Model:    strings.TrimSpace(input.Model),
-			})
+			}
+			diag, err := diagnoser.DiagnoseBatch(ctx, callReq)
+			shouldRetryJSON := (err != nil && (strings.Contains(err.Error(), "no valid diagnosis JSON found") || strings.Contains(err.Error(), "empty output"))) ||
+				(err == nil && diag.Verdict == "unknown")
+			if shouldRetryJSON && ctx.Err() == nil {
+				retryReq := callReq
+				retryReq.Prompt = prompt + "\n\n【格式纠偏重试】上一轮输出未包含可解析的 JSON 对象。请不要输出任何多余解释、不要复述思考过程，只严格输出一个合法 JSON 对象（包含 verdict / blocking / advisory / ac / scope / evidence / cause / guide）。"
+				if retryDiag, retryErr := diagnoser.DiagnoseBatch(ctx, retryReq); retryErr == nil && (retryDiag.Verdict == "pass" || retryDiag.Verdict == "fail") {
+					diag, err = retryDiag, nil
+				} else if retryErr != nil {
+					err = retryErr
+				}
+			}
 			if err != nil {
 				reason := strings.TrimSpace(err.Error())
 				if len(reason) > 200 {
@@ -1182,6 +1210,8 @@ func (s *Service) RunAutomatedReviewWithProgress(ctx context.Context, input RunA
 		CreatedAt:         s.now(),
 	}
 	rec.Binding = ComputeBinding(rec)
+	rec.CodeMap = codeMap
+	rec.Guidance = SynthesizeReviewGuidance(ctx, diagnoser, rec, codeMap, input.RequirementContext, baselineSignals, strings.TrimSpace(input.Model))
 
 	if err := s.store.PutCodeReview(rec); err != nil {
 		return domain.CodeReviewRecord{}, err

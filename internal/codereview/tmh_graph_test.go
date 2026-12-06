@@ -1,0 +1,241 @@
+package codereview_test
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"agentflow/internal/codereview"
+	"agentflow/internal/domain"
+	"agentflow/internal/repo"
+)
+
+type stubTMHGraphProvider struct {
+	scanCalls   int
+	impactCalls int
+	chainCalls  int
+}
+
+func (p *stubTMHGraphProvider) Scan(_ context.Context, _ string) (json.RawMessage, error) {
+	p.scanCalls++
+	return json.RawMessage(`{"ok":true}`), nil
+}
+
+func (p *stubTMHGraphProvider) Impact(_ context.Context, _ string, target string, _ int) (json.RawMessage, error) {
+	p.impactCalls++
+	if strings.Contains(target, "auth.go") {
+		return json.RawMessage(`{
+			"codeImpact": {
+				"tables_used": ["sessions", "users"],
+				"referenced_by": [
+					{"file": "internal/httpapi/server.go", "level": 1, "via": ["RequireAuth"], "lines": [108, 224]},
+					{"file": "internal/httpapi/codereview.go", "level": 2, "via": ["actor"], "lines": [46]}
+				],
+				"entrypoints_in_referrers": [
+					{"kind": "endpoint", "method": "POST", "path": "/api/codereview/reviews", "file": "internal/httpapi/server.go", "line": 700}
+				],
+				"jobs_in_referrers": [
+					{"name": "sessionCleanupJob", "file": "internal/jobs/cleanup.go", "line": 31}
+				]
+			},
+			"affectedDomains": [{"domain": "认证鉴权", "flowCount": 2}],
+			"affectedFlows": [
+				{"name": "用户会话校验", "domain": "认证鉴权", "trigger": "POST /api/login", "file": "internal/auth/auth.go", "line": 12, "tables": ["sessions"]}
+			],
+			"affectedTables": [{"name": "audit_logs"}]
+		}`), nil
+	}
+	return json.RawMessage(`{"codeImpact":{},"affectedDomains":[],"affectedFlows":[],"affectedTables":[]}`), nil
+}
+
+func (p *stubTMHGraphProvider) Chain(_ context.Context, _ string, _ string, _ int) (json.RawMessage, error) {
+	p.chainCalls++
+	return json.RawMessage(`{"chain":{"flows":[]}}`), nil
+}
+
+func (p *stubTMHGraphProvider) Statecharts(_ context.Context, _ string) (json.RawMessage, error) {
+	return json.RawMessage(`{}`), nil
+}
+
+func TestBuildTMHCodeMapExtractsCallersEntrypointsFlowsAndStats(t *testing.T) {
+	repoDir := t.TempDir()
+	scDir := filepath.Join(repoDir, ".tmh", "statecharts")
+	if err := os.MkdirAll(scDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(scDir, "auth.json"), []byte(`{"title":"Auth","domain":"认证鉴权","status":"已确认","fact_level":"confirmed","rules":[{"text":"未登录必须返回401","where":"auth.go:22"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(scDir, "fake.json"), []byte(`{"title":"Fake","domain":"认证鉴权","status":"已确认","fact_level":"synthesized","rules":[{"text":"fake rule","where":"fake.go:1"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	diff := "diff --git a/internal/auth/auth.go b/internal/auth/auth.go\n--- a/internal/auth/auth.go\n+++ b/internal/auth/auth.go\n@@ -1,2 +1,3 @@\n+func RequireAuth() bool { return true }\n"
+	prov := &stubTMHGraphProvider{}
+	cm := codereview.BuildTMHCodeMap(context.Background(), prov, repoDir, diff)
+	if cm == nil || !cm.Available {
+		t.Fatalf("expected available CodeMap, got %+v", cm)
+	}
+	if !cm.Scanned || prov.scanCalls != 1 {
+		t.Fatalf("expected initial Scan when graph.db missing, got scanned=%v calls=%d", cm.Scanned, prov.scanCalls)
+	}
+	if cm.Stats.UpstreamFiles != 2 || cm.Stats.AffectedEntrypoints != 2 || cm.Stats.TouchedTables != 3 || cm.Stats.AffectedFlows != 1 {
+		t.Fatalf("unexpected stats: %+v", cm.Stats)
+	}
+	if len(cm.Files) != 1 || cm.Files[0].Domain != "认证鉴权" || len(cm.Files[0].ReferencedBy) != 2 {
+		t.Fatalf("unexpected file impacts: %+v", cm.Files)
+	}
+	if len(cm.Statecharts) != 1 || strings.Contains(cm.Statecharts[0].Rule, "fake") {
+		t.Fatalf("expected only non-synthesized statechart, got %+v", cm.Statecharts)
+	}
+	promptBlock := codereview.FormatTMHCodeMapForPrompt(cm)
+	if !strings.Contains(promptBlock, "internal/httpapi/server.go:L108") || !strings.Contains(promptBlock, "POST /api/codereview/reviews") {
+		t.Fatalf("unexpected formatted prompt block:\n%s", promptBlock)
+	}
+}
+
+func TestParseBatchDiagnosisExtractsLastBalancedJSON(t *testing.T) {
+	raw := "先检查这段代码：{foo: not-json}\n\n" +
+		"参考上下文示例：\n```json\n{\"hello\":\"world\"}\n```\n\n" +
+		"最终结构化审查结论如下（注意大括号 {} 在说明文本中不应干扰解析）：\n" +
+		"```json\n" +
+		"{\n" +
+		"  \"verdict\": \"pass\",\n" +
+		"  \"blocking\": [],\n" +
+		"  \"advisory\": [\"internal/auth/auth.go:10 建议补充边界单测\"],\n" +
+		"  \"ac\": [{\"id\": \"AC-1\", \"result\": \"pass\", \"evidence\": \"auth.go:10\"}],\n" +
+		"  \"scope\": {\"invariants\": [\"保留原有鉴权检查\"]},\n" +
+		"  \"evidence\": \"已核对鉴权逻辑 {ok}\"\n" +
+		"}\n" +
+		"```\n确认完毕。"
+
+	diag, err := codereview.ParseBatchDiagnosis(raw)
+	if err != nil {
+		t.Fatalf("ParseBatchDiagnosis failed: %v", err)
+	}
+	if diag.Verdict != "pass" || len(diag.Advisory) != 1 || diag.Evidence != "已核对鉴权逻辑 {ok}" {
+		t.Fatalf("unexpected diagnosis: %+v", diag)
+	}
+}
+
+type retryAndSynthDiagnoser struct {
+	mu          sync.Mutex
+	batchCalls  int
+	synthCalled bool
+}
+
+func (d *retryAndSynthDiagnoser) DiagnoseBatch(_ context.Context, _ codereview.BatchRequest) (codereview.BatchDiagnosis, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.batchCalls++
+	if d.batchCalls == 1 {
+		return codereview.BatchDiagnosis{Verdict: "unknown", Text: "正在分析中，忘记输出 JSON"}, fmt.Errorf("no valid diagnosis JSON found")
+	}
+	return codereview.BatchDiagnosis{
+		Verdict:  "pass",
+		Advisory: []string{"internal/auth/auth.go:12 可补充日志字段"},
+		Scope:    domain.CodeReviewScope{Invariants: []string{"保留 401 拒绝路径"}},
+		Evidence: "auth.go:12 已核验通过",
+	}, nil
+}
+
+func (d *retryAndSynthDiagnoser) Synthesize(_ context.Context, _ codereview.BatchRequest) (string, error) {
+	d.mu.Lock()
+	d.synthCalled = true
+	d.mu.Unlock()
+	return "```json\n" + `{
+		"executiveSummary": "本次调整了认证拦截守卫并联动 2 个上游 HTTP 入口，鉴权红线保持完整。",
+		"featureGroups": [{
+			"name": "登录与会话鉴权",
+			"summary": "更新 RequireAuth 逻辑，波及 server.go 与 codereview.go",
+			"risk": "high",
+			"files": ["internal/auth/auth.go"],
+			"entrypoints": ["POST /api/codereview/reviews"],
+			"tables": ["sessions"],
+			"humanCheckpoints": ["确认未登录请求仍返回 401"]
+		}],
+		"readingOrder": [{"step": 1, "file": "internal/auth/auth.go", "line": 1, "role": "认证鉴权", "reason": "被 2 个上游引用且影响登录入口"}],
+		"keyRisks": [],
+		"verifiedGuards": ["保留 401 拒绝路径"]
+	}` + "\n```", nil
+}
+
+func TestRunAutomatedReviewRetriesInvalidJSONAndPopulatesGuidance(t *testing.T) {
+	store, err := repo.OpenTest()
+	if err != nil {
+		t.Fatalf("OpenTest: %v", err)
+	}
+	defer store.Close()
+
+	repoDir := t.TempDir()
+	svc := codereview.NewService(store, func() string { return "rev-30-test" })
+	prov := &stubTMHGraphProvider{}
+	svc.SetGraphProvider(prov)
+
+	diag := &retryAndSynthDiagnoser{}
+	diff := "diff --git a/internal/auth/auth.go b/internal/auth/auth.go\n--- a/internal/auth/auth.go\n+++ b/internal/auth/auth.go\n@@ -1,2 +1,3 @@\n+func RequireAuth() bool { return true }\n"
+	rec, err := svc.RunAutomatedReview(context.Background(), codereview.RunAutomatedReviewInput{
+		ProjectID: "proj-3",
+		Title:     "Review 3.0 联动验证",
+		RepoPath:  repoDir,
+		Diff:      diff,
+		Writer:    "developer",
+		Reviewer:  "codex",
+	}, "tester", diag)
+	if err != nil {
+		t.Fatalf("RunAutomatedReview: %v", err)
+	}
+	if diag.batchCalls != 2 {
+		t.Fatalf("expected 1 automatic JSON-format retry (2 total calls), got %d", diag.batchCalls)
+	}
+	if !diag.synthCalled {
+		t.Fatal("expected SynthesisRunner.Synthesize to be invoked")
+	}
+	if rec.Verdict != "pass" || !rec.Complete {
+		t.Fatalf("expected complete pass after JSON retry, got verdict=%s complete=%v uncovered=%v", rec.Verdict, rec.Complete, rec.Uncovered)
+	}
+	if rec.CodeMap == nil || !rec.CodeMap.Available || !rec.TMHContextUsed {
+		t.Fatalf("expected TMH CodeMap populated, got %+v", rec.CodeMap)
+	}
+	if rec.Guidance == nil || rec.Guidance.Source != "tmh+llm" || len(rec.Guidance.FeatureGroups) != 1 || len(rec.Guidance.ReadingOrder) != 1 {
+		t.Fatalf("expected tmh+llm guidance populated, got %+v", rec.Guidance)
+	}
+}
+
+func TestBuildFallbackGuidanceDeterministicWithoutLLM(t *testing.T) {
+	rec := domain.CodeReviewRecord{
+		Reviewer:    "codex",
+		Verdict:     "fail",
+		Blocking:    []string{"internal/auth/auth.go:18 缺少租户隔离校验"},
+		DiffPreview: "diff --git a/internal/auth/auth.go b/internal/auth/auth.go\n--- a/internal/auth/auth.go\n+++ b/internal/auth/auth.go\n@@ -1 +1 @@\n+x\n",
+	}
+	cm := &domain.CodeReviewCodeMap{
+		Available: true,
+		Files: []domain.CodeReviewFileImpact{
+			{
+				File:   "internal/auth/auth.go",
+				Domain: "认证鉴权",
+				Tables: []string{"users"},
+				ReferencedBy: []domain.CodeReviewCaller{
+					{File: "internal/httpapi/server.go", Level: 1, Lines: []int{42}},
+				},
+			},
+		},
+		Stats: domain.CodeReviewImpactStats{ChangedFiles: 1, UpstreamFiles: 1, TouchedTables: 1},
+	}
+	g := codereview.BuildFallbackGuidance(rec, cm, nil)
+	if g == nil || g.Source != "tmh_only" {
+		t.Fatalf("expected tmh_only fallback guidance, got %+v", g)
+	}
+	if len(g.FeatureGroups) != 1 || g.FeatureGroups[0].Risk != "high" {
+		t.Fatalf("expected high-risk feature group, got %+v", g.FeatureGroups)
+	}
+	if len(g.ReadingOrder) != 1 || g.ReadingOrder[0].File != "internal/auth/auth.go" {
+		t.Fatalf("unexpected reading order: %+v", g.ReadingOrder)
+	}
+}

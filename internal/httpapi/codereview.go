@@ -362,6 +362,48 @@ func (h *codeReviewHandlers) issueRequirementContext(issueID string) string {
 	return b.String()
 }
 
+// POST /api/codereview/reviews/:id/enrich
+// Computes/refreshes deterministic TMH CodeMap + independent LLM functional guidance
+// for an existing review record without mutating its tamper-evident Binding.
+func (h *codeReviewHandlers) enrich(c *gin.Context) {
+	id := strings.TrimSpace(c.Param("id"))
+	detail, err := h.svc.GetReview(id)
+	if err != nil {
+		render(c, detail, err)
+		return
+	}
+	pid := strings.TrimSpace(detail.Review.ProjectID)
+	if authRequired() {
+		if pid == "" {
+			c.JSON(http.StatusForbidden, gin.H{"error": "无权操作未归属项目的审查记录"})
+			return
+		}
+		if !h.requireProjectWriter(c, pid) {
+			return
+		}
+	}
+	var req struct {
+		Model string `json:"model"`
+	}
+	_ = c.ShouldBindJSON(&req)
+	if _, err := h.svc.EnrichReview(c.Request.Context(), id, h.diagnoserForRequest(c.Request), strings.TrimSpace(req.Model)); err != nil {
+		render[any](c, nil, err)
+		return
+	}
+	updated, err := h.svc.GetReview(id)
+	if err == nil {
+		updated.PeerReviewRequired = authRequired()
+		if stale, reason := h.svc.VerifyFreshness(c.Request.Context(), updated.Review); stale {
+			updated.Stale = true
+			updated.StaleReason = reason
+			for i := range updated.Feedback {
+				updated.Feedback[i].Current = false
+			}
+		}
+	}
+	render(c, updated, err)
+}
+
 // POST /api/codereview/reviews/:id/rereview
 // Starts Round N+1 explicitly bound to parent review :id, preserving parent's original
 // BaseCommit, RepoPath, IssueID, RunID, and carrying over unresolved & human-rejected items.
@@ -695,27 +737,15 @@ type runnerFallbackBatchDiagnoser struct {
 	hasLocal  bool
 }
 
-func (d *runnerFallbackBatchDiagnoser) DiagnoseBatch(ctx context.Context, req codereview.BatchRequest) (codereview.BatchDiagnosis, error) {
-	if d.hasLocal && d.local != nil {
-		return d.local.DiagnoseBatch(ctx, req)
-	}
-	if d.handlers == nil || d.handlers.assistant == nil || d.handlers.repo == nil || d.user.ID <= 0 {
-		if d.local != nil {
-			return d.local.DiagnoseBatch(ctx, req)
-		}
-		return codereview.BatchDiagnosis{Verdict: "unknown"}, fmt.Errorf("未检测到可用的代码审查执行器，请先连接本地执行机器")
-	}
+func (d *runnerFallbackBatchDiagnoser) runRunnerPrompt(ctx context.Context, req codereview.BatchRequest) (string, error) {
 	preferred := codeReviewExecutorToProvider(req.Executor)
 	runner, engine := scheduleAnyLoginRunner(d.handlers.repo, d.user.ID, preferred)
 	if runner.ID == "" {
-		if d.local != nil {
-			return d.local.DiagnoseBatch(ctx, req)
-		}
-		return codereview.BatchDiagnosis{Verdict: "unknown"}, fmt.Errorf("未检测到可用的代码审查执行器，请先连接本地执行机器")
+		return "", fmt.Errorf("未检测到可用的代码审查执行器，请先连接本地执行机器")
 	}
 	root, err := os.MkdirTemp("", "agentflow-codereview-*")
 	if err != nil {
-		return codereview.BatchDiagnosis{Verdict: "unknown"}, err
+		return "", err
 	}
 	defer os.RemoveAll(root)
 	modelID := engine + ":" + assistantDefaultModel
@@ -739,10 +769,44 @@ func (d *runnerFallbackBatchDiagnoser) DiagnoseBatch(ctx context.Context, req co
 		RemoteBinary: true,
 		Execute:      d.handlers.assistant.conversationExecutor(sess, root),
 	}, d.user, nil)
+	return raw, err
+}
+
+func (d *runnerFallbackBatchDiagnoser) DiagnoseBatch(ctx context.Context, req codereview.BatchRequest) (codereview.BatchDiagnosis, error) {
+	if d.hasLocal && d.local != nil {
+		return d.local.DiagnoseBatch(ctx, req)
+	}
+	if d.handlers == nil || d.handlers.assistant == nil || d.handlers.repo == nil || d.user.ID <= 0 {
+		if d.local != nil {
+			return d.local.DiagnoseBatch(ctx, req)
+		}
+		return codereview.BatchDiagnosis{Verdict: "unknown"}, fmt.Errorf("未检测到可用的代码审查执行器，请先连接本地执行机器")
+	}
+	raw, err := d.runRunnerPrompt(ctx, req)
 	if err != nil {
+		if d.local != nil {
+			return d.local.DiagnoseBatch(ctx, req)
+		}
 		return codereview.BatchDiagnosis{Verdict: "unknown"}, err
 	}
 	return codereview.ParseBatchDiagnosis(raw)
+}
+
+func (d *runnerFallbackBatchDiagnoser) Synthesize(ctx context.Context, req codereview.BatchRequest) (string, error) {
+	if d.hasLocal && d.local != nil {
+		if sr, ok := d.local.(codereview.SynthesisRunner); ok {
+			return sr.Synthesize(ctx, req)
+		}
+		diag, err := d.local.DiagnoseBatch(ctx, req)
+		return diag.Text, err
+	}
+	if d.handlers == nil || d.handlers.assistant == nil || d.handlers.repo == nil || d.user.ID <= 0 {
+		if sr, ok := d.local.(codereview.SynthesisRunner); ok {
+			return sr.Synthesize(ctx, req)
+		}
+		return "", fmt.Errorf("未检测到可用的代码审查执行器，请先连接本地执行机器")
+	}
+	return d.runRunnerPrompt(ctx, req)
 }
 
 func (h *codeReviewHandlers) diagnoserForRequest(r *http.Request) codereview.BatchDiagnoser {
