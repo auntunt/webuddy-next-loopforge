@@ -239,3 +239,76 @@ func TestBuildFallbackGuidanceDeterministicWithoutLLM(t *testing.T) {
 		t.Fatalf("unexpected reading order: %+v", g.ReadingOrder)
 	}
 }
+
+type noiseFilterTMHProvider struct {
+	targets []string
+}
+
+func (p *noiseFilterTMHProvider) Scan(_ context.Context, _ string) (json.RawMessage, error) {
+	return json.RawMessage(`{"ok":true}`), nil
+}
+
+func (p *noiseFilterTMHProvider) Impact(_ context.Context, _ string, target string, _ int) (json.RawMessage, error) {
+	p.targets = append(p.targets, target)
+	if strings.Contains(target, "cmd/wecollect/main.go") {
+		return json.RawMessage(`{
+			"codeImpact": {
+				"referenced_by": [
+					{"file": "integration/wemanage/receiver.patch", "level": 1, "via": ["ScanCatalog"], "lines": [10]},
+					{"file": "internal/localsessions/noise.go", "level": 1, "via": ["main", "index", "message"], "lines": [20]},
+					{"file": "internal/localsessions/catalog.go", "level": 1, "via": ["ScanCatalog", "main"], "lines": [44]}
+				]
+			},
+			"affectedDomains": [{"domain": "会话检索", "flowCount": 1}]
+		}`), nil
+	}
+	return json.RawMessage(`{"codeImpact":{}}`), nil
+}
+
+func (p *noiseFilterTMHProvider) Chain(_ context.Context, _ string, _ string, _ int) (json.RawMessage, error) {
+	return json.RawMessage(`{"chain":{"flows":[]}}`), nil
+}
+
+func (p *noiseFilterTMHProvider) Statecharts(_ context.Context, _ string) (json.RawMessage, error) {
+	return json.RawMessage(`{}`), nil
+}
+
+func TestBuildTMHCodeMapFiltersNoisyGenericCallersAndNonCodeFiles(t *testing.T) {
+	repoDir := t.TempDir()
+	diff := strings.Join([]string{
+		"diff --git a/integration/wemanage/receiver.patch b/integration/wemanage/receiver.patch",
+		"--- a/integration/wemanage/receiver.patch",
+		"+++ b/integration/wemanage/receiver.patch",
+		"@@ -1 +1 @@",
+		"+patch",
+		"diff --git a/site/app.webmanifest b/site/app.webmanifest",
+		"--- a/site/app.webmanifest",
+		"+++ b/site/app.webmanifest",
+		"@@ -1 +1 @@",
+		"+{}",
+		"diff --git a/cmd/wecollect/main.go b/cmd/wecollect/main.go",
+		"--- a/cmd/wecollect/main.go",
+		"+++ b/cmd/wecollect/main.go",
+		"@@ -1 +1 @@",
+		"+func run() {}",
+	}, "\n") + "\n"
+
+	prov := &noiseFilterTMHProvider{}
+	cm := codereview.BuildTMHCodeMap(context.Background(), prov, repoDir, diff)
+	if cm == nil || !cm.Available {
+		t.Fatalf("expected available CodeMap, got %+v", cm)
+	}
+	if len(prov.targets) != 1 || prov.targets[0] != "cmd/wecollect/main.go" {
+		t.Fatalf("expected only cmd/wecollect/main.go to be queried, got %v", prov.targets)
+	}
+	if cm.Stats.UpstreamFiles != 1 {
+		t.Fatalf("expected 1 meaningful upstream file after noise filtering, got %+v", cm.Stats)
+	}
+	refs := cm.Files[0].ReferencedBy
+	if len(refs) != 1 || refs[0].File != "internal/localsessions/catalog.go" {
+		t.Fatalf("expected only catalog.go caller, got %+v", refs)
+	}
+	if len(refs[0].Via) != 1 || refs[0].Via[0] != "ScanCatalog" {
+		t.Fatalf("expected only ScanCatalog in via after removing 'main', got %+v", refs[0].Via)
+	}
+}

@@ -75,6 +75,48 @@ type rawTMHChainPayload struct {
 	} `json:"chain"`
 }
 
+var codeSourceExts = map[string]bool{
+	".go": true, ".ts": true, ".tsx": true, ".js": true, ".jsx": true, ".mjs": true, ".cjs": true,
+	".py": true, ".java": true, ".kt": true, ".rs": true, ".rb": true, ".php": true, ".cs": true,
+	".cpp": true, ".cc": true, ".c": true, ".h": true, ".hpp": true, ".swift": true, ".vue": true,
+	".svelte": true, ".sql": true,
+}
+
+func isCodeSourceFile(fp string) bool {
+	ext := strings.ToLower(filepath.Ext(strings.TrimSpace(fp)))
+	return codeSourceExts[ext]
+}
+
+var genericTMHNoiseSymbols = map[string]bool{
+	"main": true, "init": true, "index": true, "app": true, "message": true, "messages": true,
+	"error": true, "errors": true, "err": true, "data": true, "config": true, "status": true,
+	"state": true, "run": true, "new": true, "get": true, "set": true, "list": true, "test": true,
+	"default": true, "value": true, "values": true, "result": true, "results": true, "item": true,
+	"items": true, "type": true, "name": true, "id": true, "ids": true, "key": true, "keys": true,
+	"file": true, "files": true, "path": true, "url": true, "ctx": true, "req": true, "res": true,
+	"resp": true, "body": true, "args": true, "opts": true, "info": true, "log": true,
+	"render": true, "update": true, "create": true, "delete": true, "save": true, "load": true,
+	"open": true, "close": true, "start": true, "stop": true, "handle": true, "handler": true,
+	"check": true, "parse": true, "format": true, "read": true, "write": true, "send": true,
+	"build": true, "make": true, "copy": true, "len": true, "size": true, "count": true,
+	"time": true, "now": true,
+}
+
+func filterMeaningfulViaSymbols(via []string) (kept []string, hadInput bool) {
+	hadInput = len(via) > 0
+	for _, s := range via {
+		sym := strings.TrimSpace(s)
+		if len(sym) < 3 {
+			continue
+		}
+		if genericTMHNoiseSymbols[strings.ToLower(sym)] {
+			continue
+		}
+		kept = append(kept, sym)
+	}
+	return kept, hadInput
+}
+
 func isLowPriorityReviewFile(fp string) bool {
 	low := strings.ToLower(strings.TrimSpace(fp))
 	return strings.HasSuffix(low, "_test.go") ||
@@ -90,6 +132,9 @@ func isLowPriorityReviewFile(fp string) bool {
 func prioritizeImpactFiles(files []string, maxCount int) []string {
 	var primary, secondary []string
 	for _, f := range files {
+		if !isCodeSourceFile(f) {
+			continue
+		}
 		if isLowPriorityReviewFile(f) {
 			secondary = append(secondary, f)
 		} else {
@@ -280,14 +325,18 @@ func BuildTMHCodeMap(ctx context.Context, provider TMHGraphProvider, repoPath, d
 
 			for _, ref := range parsed.CodeImpact.ReferencedBy {
 				rf := strings.TrimSpace(ref.File)
-				if rf == "" {
+				if rf == "" || rf == fp || !isCodeSourceFile(rf) {
+					continue
+				}
+				meaningfulVia, hadVia := filterMeaningfulViaSymbols(ref.Via)
+				if hadVia && len(meaningfulVia) == 0 {
 					continue
 				}
 				upstreamSeen[rf] = true
 				fi.ReferencedBy = append(fi.ReferencedBy, domain.CodeReviewCaller{
 					File:  rf,
 					Level: ref.Level,
-					Via:   ref.Via,
+					Via:   meaningfulVia,
 					Lines: ref.Lines,
 				})
 				if len(fi.ReferencedBy) >= 12 {

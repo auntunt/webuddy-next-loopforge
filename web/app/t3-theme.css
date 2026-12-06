@@ -646,7 +646,73 @@ pre.error-log {
   color: var(--muted) !important;
 }
 
-/* Review 3.0: TMH CodeMap + Independent LLM Guidance Workbench */
+/* Review 3.0: Simultaneous 3-Pane Code + Summary + TMH Relations Workbench */
+#codereviewRoot .wb-split {
+  grid-template-columns: 230px minmax(0, 1fr);
+  gap: 12px;
+}
+
+#codereviewRoot .wb-split.is-list-collapsed {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+#codereviewRoot .wb-split.is-list-collapsed > .wb-cr-list-panel {
+  display: none;
+}
+
+.wb-cr-exec-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 9px 12px;
+  margin-bottom: 10px;
+  border-radius: 9px;
+  border: 1px solid var(--line, #e2e8f0);
+  background: var(--bg-soft, rgba(148, 163, 184, 0.06));
+}
+
+.wb-cr-ide-grid {
+  display: grid;
+  grid-template-columns: 205px minmax(0, 1.45fr) minmax(290px, 0.95fr);
+  gap: 12px;
+  align-items: start;
+}
+
+@media (max-width: 1220px) {
+  .wb-cr-ide-grid {
+    grid-template-columns: 200px minmax(0, 1fr);
+  }
+  .wb-cr-ide-grid > .wb-cr-side-summary {
+    grid-column: 1 / -1;
+  }
+}
+
+@media (max-width: 820px) {
+  .wb-cr-ide-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.wb-cr-side-summary {
+  border: 1px solid var(--line, #e2e8f0);
+  border-radius: 10px;
+  padding: 10px 12px;
+  background: var(--surface, rgba(255, 255, 255, 0.55));
+  max-height: 620px;
+  overflow: auto;
+  min-width: 0;
+}
+
+.wb-cr-current-focus-card {
+  border: 1px solid rgba(37, 99, 235, 0.35);
+  border-radius: 9px;
+  padding: 9px 11px;
+  margin-bottom: 10px;
+  background: rgba(37, 99, 235, 0.06);
+}
+
 .wb-cr-guidance-panel {
   border: 1px solid var(--line, #e2e8f0);
   border-radius: 10px;
@@ -764,15 +830,9 @@ body.dark .wb-cr-guidance-tab.is-active {
 }
 
 .wb-cr-graph-grid {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 10px;
-}
-
-@media (max-width: 960px) {
-  .wb-cr-graph-grid {
-    grid-template-columns: 1fr;
-  }
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
 }
 
 .wb-cr-graph-col {

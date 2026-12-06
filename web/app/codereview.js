@@ -42,6 +42,7 @@
     guidanceTab: 'features', // features | relations
     relationScope: 'file', // file | all
     enriching: false,
+    listCollapsed: false,
   };
 
   function draftKey() {
@@ -1075,111 +1076,45 @@
       );
     }
 
-    const guidancePanelHTML = (() => {
+    const execBannerHTML = (() => {
       const stats = (codeMap && codeMap.stats) || {};
       const tmhBadge = codeMap
-        ? '<span class="wb-badge pass" title="TMH 静态代码图谱确定性Facts">📐 TMH 代码图谱 · ' + (stats.changedFiles || orderedFiles.length) + '文件 / ↑' + (stats.upstreamFiles || 0) + '调用方 / ' + (stats.affectedEntrypoints || 0) + '入口 / ' + (stats.touchedTables || 0) + '表</span>'
-        : '<span class="wb-badge unknown">📐 TMH 图谱：待生成</span>';
+        ? '<span class="wb-badge pass" title="TMH 静态代码图谱确定性Facts">📐 TMH · ' + (stats.changedFiles || orderedFiles.length) + '文件 / ↑' + (stats.upstreamFiles || 0) + '调用方 / ' + (stats.affectedEntrypoints || 0) + '入口 / ' + (stats.touchedTables || 0) + '表</span>'
+        : '<span class="wb-badge unknown">📐 TMH：待扫描</span>';
       const llmBadge = guidance
         ? '<span class="wb-badge ' + (guidance.source === 'tmh+llm' || guidance.source === 'llm' ? 'info' : 'unknown') + '">' +
             (guidance.source === 'tmh+llm' ? '🤖 TMH+独立LLM导读' : guidance.source === 'llm' ? '🤖 独立LLM导读' : guidance.source === 'tmh_only' ? '📐 TMH规则导读' : '📝 改动结构导读') +
             (guidance.reviewer ? ' · ' + esc(guidance.reviewer) : '') +
           '</span>'
-        : '<span class="wb-badge unknown">🤖 尚未生成功能导读</span>';
-
-      const activeTab = crState.guidanceTab || 'features';
-      const renderFeatureTabBody = () => {
-        if (!guidance) {
-          return '<div style="font-size:12.5px;color:var(--muted,#64748b);padding:6px 2px">当前为旧版审查记录，点击右上角「✨ 生成/刷新 TMH+LLM 导读」即可补充 TMH 上下游代码关系、业务功能分组与建议阅读顺序（不篡改原审查凭证）。</div>';
-        }
-        const readingHTML = (guidance.readingOrder && guidance.readingOrder.length)
-          ? '<div style="margin-bottom:10px">' +
-              '<div style="font-size:11.5px;font-weight:700;color:var(--muted,#64748b);margin-bottom:5px">🧭 推荐阅读路径（点击直接定位下方 Diff）</div>' +
-              '<div class="wb-cr-reading-strip">' +
-                guidance.readingOrder.map(st =>
-                  '<button type="button" class="wb-cr-reading-step" data-file="' + esc(st.file) + '" data-line="' + (st.line || 1) + '">' +
-                    '<span style="font-weight:700;color:#2563eb">#' + st.step + '</span>' +
-                    '<span style="font-weight:600">' + esc((st.file || '').split('/').pop() || st.file) + '</span>' +
-                    (st.role ? '<span class="wb-badge unknown" style="font-size:10px">' + esc(st.role) + '</span>' : '') +
-                    (st.reason ? '<span style="color:var(--muted,#64748b)">— ' + esc(st.reason) + '</span>' : '') +
-                  '</button>'
-                ).join('') +
-              '</div>' +
-            '</div>'
-          : '';
-        const groupsHTML = (guidance.featureGroups && guidance.featureGroups.length)
-          ? '<div class="wb-cr-feature-grid">' +
-              guidance.featureGroups.map(g => {
-                const rk = g.risk === 'high' ? 'high' : (g.risk === 'low' ? 'low' : 'medium');
-                const rkBadge = rk === 'high' ? '<span class="wb-badge fail">🔴 高风险联动</span>' : (rk === 'low' ? '<span class="wb-badge unknown">⚪ 辅助</span>' : '<span class="wb-badge info">🟡 核心业务</span>');
-                return '<div class="wb-cr-feature-card risk-' + rk + '">' +
-                  '<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap">' +
-                    '<strong style="font-size:13px">🧩 ' + esc(g.name) + '</strong>' + rkBadge +
-                  '</div>' +
-                  '<div style="font-size:12px;line-height:1.5;color:var(--fg,#334155)">' + esc(g.summary) + '</div>' +
-                  ((g.files && g.files.length)
-                    ? '<div style="display:flex;gap:4px;flex-wrap:wrap">' +
-                        g.files.map(fp => '<button type="button" class="wb-cr-file-chip" data-file="' + esc(fp) + '" data-line="1">📄 ' + esc(fp.split('/').pop()) + '</button>').join('') +
-                      '</div>'
-                    : '') +
-                  ((g.entrypoints && g.entrypoints.length) || (g.tables && g.tables.length)
-                    ? '<div style="display:flex;gap:4px;flex-wrap:wrap;font-size:11px">' +
-                        (g.entrypoints || []).slice(0, 3).map(ep => '<span class="wb-badge unknown">🌐 ' + esc(ep) + '</span>').join('') +
-                        (g.tables || []).slice(0, 3).map(tb => '<span class="wb-badge info">🗄️ ' + esc(tb) + '</span>').join('') +
-                      '</div>'
-                    : '') +
-                  ((g.humanCheckpoints && g.humanCheckpoints.length)
-                    ? '<div style="font-size:11.5px;border-top:1px dashed var(--line,#e2e8f0);padding-top:5px;margin-top:2px">' +
-                        '<div style="font-weight:600;color:var(--muted,#64748b);margin-bottom:2px">👀 人类只需确认：</div>' +
-                        '<ul style="margin:0;padding-left:16px">' + g.humanCheckpoints.map(cp => '<li>' + esc(cp) + '</li>').join('') + '</ul>' +
-                      '</div>'
-                    : '') +
-                '</div>';
-              }).join('') +
-            '</div>'
-          : '';
-        const riskGuardHTML = ((guidance.keyRisks && guidance.keyRisks.length) || (guidance.verifiedGuards && guidance.verifiedGuards.length))
-          ? '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:10px">' +
-              '<div class="wb-cr-graph-col">' +
-                '<div class="wb-cr-graph-col-title" style="color:#dc2626">⚠️ 需人类拍板风险（' + ((guidance.keyRisks && guidance.keyRisks.length) || 0) + '）</div>' +
-                ((guidance.keyRisks && guidance.keyRisks.length)
-                  ? '<ul style="margin:0;padding-left:16px;font-size:12px;line-height:1.5">' + guidance.keyRisks.map(x => '<li>' + esc(x) + '</li>').join('') + '</ul>'
-                  : '<div style="font-size:12px;color:var(--muted,#64748b)">无高危待拍板项</div>') +
-              '</div>' +
-              '<div class="wb-cr-graph-col">' +
-                '<div class="wb-cr-graph-col-title" style="color:#059669">🛡️ 已核实守卫与红线（' + ((guidance.verifiedGuards && guidance.verifiedGuards.length) || 0) + '）</div>' +
-                ((guidance.verifiedGuards && guidance.verifiedGuards.length)
-                  ? '<ul style="margin:0;padding-left:16px;font-size:12px;line-height:1.5">' + guidance.verifiedGuards.map(x => '<li>' + esc(x) + '</li>').join('') + '</ul>'
-                  : '<div style="font-size:12px;color:var(--muted,#64748b)">暂无额外守卫记录</div>') +
-              '</div>' +
-            '</div>'
-          : '';
-        return '<div class="wb-cr-exec-summary">' + esc(guidance.executiveSummary || summaryTakeaway) + '</div>' +
-          readingHTML + groupsHTML + riskGuardHTML;
-      };
-
+        : '<span class="wb-badge unknown">🤖 导读待生成</span>';
+      const leadText = (guidance && guidance.executiveSummary) ? guidance.executiveSummary : summaryTakeaway;
       return (
-        '<div class="wb-cr-guidance-panel" id="wbCrGuidancePanel">' +
-          '<div class="wb-cr-guidance-head">' +
-            '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">' +
-              '<strong style="font-size:13.5px">🧠 可信导读 · 功能联动与 TMH 代码关系</strong>' +
-              tmhBadge + llmBadge +
+        '<div class="wb-cr-exec-banner" id="wbCrExecBanner">' +
+          '<div style="flex:1;min-width:260px">' +
+            '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:4px">' +
+              '<strong style="font-size:12.5px">🧠 可信导读与影响总结</strong>' + tmhBadge + llmBadge +
             '</div>' +
-            '<div class="wb-actions">' +
-              '<button type="button" class="button ghost small" id="wbCrEnrichBtn" ' + (crState.enriching ? 'disabled' : '') + '>' +
-                (crState.enriching ? '⏳ 正在分析代码关系与导读…' : (guidance || codeMap ? '🔄 刷新 TMH+LLM 导读' : '✨ 生成 TMH+LLM 导读')) +
-              '</button>' +
-            '</div>' +
+            '<div style="font-size:12.5px;line-height:1.5;color:var(--fg,#334155)">' + esc(leadText) + '</div>' +
           '</div>' +
-          '<div class="wb-cr-guidance-tabs">' +
-            '<button type="button" class="wb-cr-guidance-tab ' + (activeTab === 'features' ? 'is-active' : '') + '" data-gtab="features">🧩 功能改动导读 & 阅读路径</button>' +
-            '<button type="button" class="wb-cr-guidance-tab ' + (activeTab === 'relations' ? 'is-active' : '') + '" data-gtab="relations">🕸️ TMH 代码关系与影响面联动</button>' +
+          '<div class="wb-actions" style="flex-shrink:0">' +
+            '<button type="button" class="button ghost small" id="wbCrEnrichBtn" ' + (crState.enriching ? 'disabled' : '') + '>' +
+              (crState.enriching ? '⏳ 正在分析…' : (guidance || codeMap ? '🔄 刷新导读' : '✨ 生成 TMH+LLM 导读')) +
+            '</button>' +
           '</div>' +
-          '<div id="wbCrGuidanceFeaturesBody" style="display:' + (activeTab === 'features' ? 'block' : 'none') + '">' + renderFeatureTabBody() + '</div>' +
-          '<div id="wbCrGuidanceRelationsBody" style="display:' + (activeTab === 'relations' ? 'block' : 'none') + '"></div>' +
         '</div>'
       );
     })();
+
+    const activeSideTab = crState.guidanceTab || 'features';
+    const sideSummaryShellHTML =
+      '<div class="wb-cr-side-summary" id="wbCrSideSummary">' +
+        '<div class="wb-cr-guidance-tabs" style="margin-bottom:8px;padding-bottom:6px">' +
+          '<button type="button" class="wb-cr-guidance-tab ' + (activeSideTab === 'features' ? 'is-active' : '') + '" data-gtab="features">🧩 总结与导读</button>' +
+          '<button type="button" class="wb-cr-guidance-tab ' + (activeSideTab === 'relations' ? 'is-active' : '') + '" data-gtab="relations">🕸️ 代码关系</button>' +
+        '</div>' +
+        '<div id="wbCrSideSummaryBody" style="display:' + (activeSideTab === 'features' ? 'block' : 'none') + '"></div>' +
+        '<div id="wbCrSideRelationsBody" style="display:' + (activeSideTab === 'relations' ? 'block' : 'none') + '"></div>' +
+      '</div>';
 
     const focusedReviewWorkbenchHTML =
       activeJobBannerHTML +
@@ -1208,13 +1143,14 @@
         (compactDetailChips.length
           ? '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-start;margin-bottom:10px">' + compactDetailChips.join('') + '</div>'
           : '') +
-        guidancePanelHTML +
-        '<div style="display:grid;grid-template-columns:minmax(220px,260px) minmax(0,1fr);gap:12px;align-items:start">' +
-          '<div style="max-height:520px;overflow:auto;padding-right:4px">' +
+        execBannerHTML +
+        '<div class="wb-cr-ide-grid">' +
+          '<div style="max-height:620px;overflow:auto;padding-right:4px">' +
             leftFindingsHTML +
             leftFilesHTML +
           '</div>' +
           '<div id="wbCrMainReader" data-repo="' + esc(absRepoBase) + '" data-default-file="' + esc(defaultFile) + '" style="min-width:0"></div>' +
+          sideSummaryShellHTML +
         '</div>' +
       '</div>';
 
@@ -1321,16 +1257,22 @@
         '<div class="wb-header">' +
           '<div><h1>代码审查</h1><p class="wb-subtitle">选好项目，点一下让 AI 自动检查最新代码改动。</p></div>' +
           '<div class="wb-actions">' +
+            '<button type="button" class="button ghost small" id="wbCrToggleListBtn">' + (crState.listCollapsed ? '☰ 展开列表' : '◧ 收起列表') + '</button>' +
             '<button type="button" class="button ghost" id="wbRefreshCR">刷新</button>' +
             '<button type="button" class="button primary" id="wbNewCRBtn">⚡ 发起审查</button>' +
           '</div>' +
         '</div>' +
         renderSummary() +
-        '<div class="wb-split">' +
-          '<div class="wb-panel"><h3>审查列表</h3><div class="wb-list">' + listHTML + '</div></div>' +
+        '<div class="wb-split ' + (crState.listCollapsed ? 'is-list-collapsed' : '') + '">' +
+          '<div class="wb-panel wb-cr-list-panel"><h3>审查列表</h3><div class="wb-list">' + listHTML + '</div></div>' +
           '<div>' + renderDetail() + '</div>' +
         '</div>' +
       '</div>';
+
+    root.querySelector('#wbCrToggleListBtn')?.addEventListener('click', () => {
+      crState.listCollapsed = !crState.listCollapsed;
+      render();
+    });
 
     root.querySelector('#wbRefreshCR')?.addEventListener('click', loadCodeReviewView);
     root.querySelector('#wbNewCRBtn')?.addEventListener('click', () => { crState.showCreate = true; render(); });
@@ -1996,13 +1938,136 @@
       let focusedChangedFile = mainReader.dataset.defaultFile || '';
       let srcStart = 1;
       let srcEnd = 40;
+      const activeFileImpactByPath = {};
+      if (curReview && curReview.codeMap && Array.isArray(curReview.codeMap.files)) {
+        curReview.codeMap.files.forEach(fi => {
+          if (fi && fi.file) activeFileImpactByPath[fi.file] = fi;
+        });
+      }
+
+      const renderSideSummary = (selectedChangedFp) => {
+        const sumBody = root.querySelector('#wbCrSideSummaryBody');
+        if (!sumBody) return;
+        const g = curReview && curReview.guidance ? curReview.guidance : null;
+        const cm = (curReview && curReview.codeMap && curReview.codeMap.available) ? curReview.codeMap : null;
+        const curFp = selectedChangedFp || focusedChangedFile || '';
+        const curImpact = activeFileImpactByPath[curFp] || null;
+        const groups = (g && g.featureGroups) || [];
+        const matchedGroup = groups.find(fg => (fg.files || []).includes(curFp)) || null;
+
+        let currentCardHTML = '';
+        if (curFp) {
+          const callers = (curImpact && curImpact.referencedBy) || [];
+          const eps = (curImpact && curImpact.entrypoints) || [];
+          const tbls = (curImpact && curImpact.tables) || [];
+          const rk = matchedGroup && matchedGroup.risk === 'high' ? 'high' : (matchedGroup && matchedGroup.risk === 'low' ? 'low' : 'medium');
+          const rkBadge = matchedGroup
+            ? '<span class="wb-badge ' + (rk === 'high' ? 'fail' : rk === 'low' ? 'unknown' : 'info') + '">' + (rk === 'high' ? '🔴 高风险联动' : rk === 'low' ? '⚪ 辅助' : '🟡 核心业务') + '</span>'
+            : (curImpact && curImpact.domain ? '<span class="wb-badge info">' + esc(curImpact.domain) + '</span>' : '');
+          currentCardHTML =
+            '<div class="wb-cr-current-focus-card">' +
+              '<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;margin-bottom:5px">' +
+                '<strong style="font-size:12.5px">📌 当前文件：' + esc(curFp.split('/').pop() || curFp) + '</strong>' + rkBadge +
+              '</div>' +
+              (matchedGroup
+                ? '<div style="font-size:12px;font-weight:600;margin-bottom:3px">🧩 ' + esc(matchedGroup.name) + '</div>' +
+                  '<div style="font-size:11.5px;line-height:1.45;color:var(--fg,#334155);margin-bottom:6px">' + esc(matchedGroup.summary) + '</div>' +
+                  ((matchedGroup.humanCheckpoints && matchedGroup.humanCheckpoints.length)
+                    ? '<div style="font-size:11.5px;margin-bottom:6px"><span style="font-weight:600;color:var(--muted,#64748b)">👀 重点确认：</span>' +
+                        '<ul style="margin:2px 0 0;padding-left:16px">' + matchedGroup.humanCheckpoints.map(cp => '<li>' + esc(cp) + '</li>').join('') + '</ul>' +
+                      '</div>'
+                    : '')
+                : '<div style="font-size:11.5px;color:var(--muted,#64748b);margin-bottom:6px">' + esc(curFp) + '</div>') +
+              (callers.length
+                ? '<div style="font-size:11px;margin-top:4px">' +
+                    '<div style="font-weight:600;color:var(--muted,#64748b);margin-bottom:4px">⬆️ 上游调用方 (' + callers.length + ' · 点击看上游源码)</div>' +
+                    '<div style="display:flex;gap:4px;flex-wrap:wrap">' +
+                      callers.slice(0, 6).map(c => {
+                        const ln = (c.lines && c.lines[0]) ? c.lines[0] : 1;
+                        return '<button type="button" class="wb-cr-file-chip wb-cr-side-src" data-file="' + esc(c.file) + '" data-line="' + ln + '" title="' + esc(c.file) + ':' + ln + '">' + esc(c.file.split('/').pop()) + ':' + ln + ((c.via && c.via.length) ? ' (' + esc(c.via[0]) + ')' : '') + '</button>';
+                      }).join('') +
+                    '</div>' +
+                  '</div>'
+                : '') +
+              ((eps.length || tbls.length)
+                ? '<div style="display:flex;gap:4px;flex-wrap:wrap;margin-top:6px">' +
+                    eps.slice(0, 3).map(ep => '<span class="wb-badge unknown" style="font-size:10.5px">🌐 ' + esc(ep.name) + '</span>').join('') +
+                    tbls.slice(0, 3).map(tb => '<span class="wb-badge info" style="font-size:10.5px">🗄️ ' + esc(tb) + '</span>').join('') +
+                  '</div>'
+                : '') +
+            '</div>';
+        }
+
+        if (!g && !cm) {
+          sumBody.innerHTML = currentCardHTML +
+            '<div style="font-size:12px;color:var(--muted,#64748b);padding:6px 2px">暂无 AI 导读与 TMH 关系数据，点击上方「✨ 生成 TMH+LLM 导读」即可补充功能总结、阅读顺序与上下游调用方。</div>';
+        } else {
+          const readingHTML = (g && g.readingOrder && g.readingOrder.length)
+            ? '<div style="margin-bottom:10px">' +
+                '<div style="font-size:11.5px;font-weight:700;color:var(--muted,#64748b);margin-bottom:5px">🧭 推荐阅读顺序</div>' +
+                '<div style="display:flex;flex-direction:column;gap:4px">' +
+                  g.readingOrder.map(st =>
+                    '<button type="button" class="wb-cr-reading-step ' + (st.file === curFp ? 'is-active' : '') + '" data-file="' + esc(st.file) + '" data-line="' + (st.line || 1) + '">' +
+                      '<span style="font-weight:700;color:#2563eb">#' + st.step + '</span>' +
+                      '<span style="font-weight:600">' + esc((st.file || '').split('/').pop() || st.file) + '</span>' +
+                      (st.reason ? '<span style="color:var(--muted,#64748b);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">— ' + esc(st.reason) + '</span>' : '') +
+                    '</button>'
+                  ).join('') +
+                '</div>' +
+              '</div>'
+            : '';
+
+          const otherGroups = groups.filter(fg => fg !== matchedGroup);
+          const otherGroupsHTML = otherGroups.length
+            ? '<div style="margin-bottom:10px">' +
+                '<div style="font-size:11.5px;font-weight:700;color:var(--muted,#64748b);margin-bottom:5px">🧩 其余功能改动分组 (' + otherGroups.length + ')</div>' +
+                '<div style="display:flex;flex-direction:column;gap:6px">' +
+                  otherGroups.map(fg => {
+                    const rk = fg.risk === 'high' ? 'high' : (fg.risk === 'low' ? 'low' : 'medium');
+                    return '<div class="wb-cr-feature-card risk-' + rk + '" style="padding:8px 10px">' +
+                      '<div style="display:flex;align-items:center;justify-content:space-between;gap:4px;flex-wrap:wrap"><strong style="font-size:12px">' + esc(fg.name) + '</strong><span class="wb-badge ' + (rk === 'high' ? 'fail' : rk === 'low' ? 'unknown' : 'info') + '">' + (fg.files || []).length + ' 文件</span></div>' +
+                      '<div style="font-size:11.5px;color:var(--muted,#475569);line-height:1.45">' + esc(fg.summary) + '</div>' +
+                      ((fg.files && fg.files.length)
+                        ? '<div style="display:flex;gap:4px;flex-wrap:wrap">' + fg.files.slice(0, 5).map(fp => '<button type="button" class="wb-cr-file-chip" data-file="' + esc(fp) + '" data-line="1">' + esc(fp.split('/').pop()) + '</button>').join('') + '</div>'
+                        : '') +
+                    '</div>';
+                  }).join('') +
+                '</div>' +
+              '</div>'
+            : '';
+
+          const risks = (g && g.keyRisks) || [];
+          const guards = (g && g.verifiedGuards) || [];
+          const riskGuardHTML = (risks.length || guards.length)
+            ? '<div style="display:flex;flex-direction:column;gap:8px">' +
+                (risks.length
+                  ? '<div class="wb-cr-graph-col"><div class="wb-cr-graph-col-title" style="color:#dc2626">⚠️ 需拍板风险 (' + risks.length + ')</div><ul style="margin:0;padding-left:16px;font-size:11.5px;line-height:1.45">' + risks.map(x => '<li>' + esc(x) + '</li>').join('') + '</ul></div>'
+                  : '') +
+                (guards.length
+                  ? '<div class="wb-cr-graph-col"><div class="wb-cr-graph-col-title" style="color:#059669">🛡️ 已核实守卫 (' + guards.length + ')</div><ul style="margin:0;padding-left:16px;font-size:11.5px;line-height:1.45">' + guards.map(x => '<li>' + esc(x) + '</li>').join('') + '</ul></div>'
+                  : '') +
+              '</div>'
+            : '';
+
+          sumBody.innerHTML = currentCardHTML + readingHTML + otherGroupsHTML + riskGuardHTML;
+        }
+
+        sumBody.querySelectorAll('.wb-cr-reading-step, .wb-cr-file-chip').forEach(btn => {
+          btn.addEventListener('click', () => {
+            const fp = btn.dataset.file || '';
+            if (!fp) return;
+            const mode = btn.classList.contains('wb-cr-side-src') ? 'source' : 'diff';
+            openFileInReader(fp, Number(btn.dataset.line || 1), mode);
+          });
+        });
+      };
 
       const renderRelationGraph = (selectedChangedFp) => {
-        const relBody = root.querySelector('#wbCrGuidanceRelationsBody');
+        const relBody = root.querySelector('#wbCrSideRelationsBody');
         if (!relBody) return;
         const cm = (curReview && curReview.codeMap && curReview.codeMap.available) ? curReview.codeMap : null;
         if (!cm) {
-          relBody.innerHTML = '<div style="font-size:12.5px;color:var(--muted,#64748b);padding:6px 2px">暂无 TMH 静态代码关系数据。点击右上角「✨ 生成/刷新 TMH+LLM 导读」即可扫描仓库图谱与上下游调用链。</div>';
+          relBody.innerHTML = '<div style="font-size:12px;color:var(--muted,#64748b);padding:6px 2px">暂无 TMH 静态代码关系数据。点击上方「✨ 生成 TMH+LLM 导读」即可扫描仓库图谱与上下游调用链。</div>';
           return;
         }
         const scopeMode = crState.relationScope || 'file';
@@ -2043,12 +2108,11 @@
         const flows = cm.flows || [];
         const statecharts = cm.statecharts || [];
         const scopeToggleHTML =
-          '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px">' +
-            '<div style="display:flex;gap:6px;align-items:center">' +
-              '<button type="button" class="button ghost small wb-cr-rel-scope ' + (scopeMode === 'file' ? 'is-active' : '') + '" data-scope="file">仅看当前选中文件' + (selectedChangedFp ? '（' + esc(selectedChangedFp.split('/').pop()) + '）' : '') + '</button>' +
-              '<button type="button" class="button ghost small wb-cr-rel-scope ' + (scopeMode === 'all' ? 'is-active' : '') + '" data-scope="all">查看全部改动影响面</button>' +
+          '<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;margin-bottom:8px">' +
+            '<div style="display:flex;gap:5px;align-items:center">' +
+              '<button type="button" class="button ghost small wb-cr-rel-scope ' + (scopeMode === 'file' ? 'is-active' : '') + '" data-scope="file">当前文件' + (selectedChangedFp ? '（' + esc(selectedChangedFp.split('/').pop()) + '）' : '') + '</button>' +
+              '<button type="button" class="button ghost small wb-cr-rel-scope ' + (scopeMode === 'all' ? 'is-active' : '') + '" data-scope="all">全部改动</button>' +
             '</div>' +
-            '<span style="font-size:11.5px;color:var(--muted,#64748b)">点击任意上游调用方或入口节点，可直接在下方源码阅读器定位</span>' +
           '</div>';
 
         const leftEntryHTML =
@@ -2070,12 +2134,12 @@
                   '</button>'
                 ).join('')
               : '') +
-            ((entrypoints.length === 0 && flows.length === 0) ? '<div style="font-size:11.5px;color:var(--muted,#64748b)">未检测到波及的外部路由或后台任务入口</div>' : '') +
+            ((entrypoints.length === 0 && flows.length === 0) ? '<div style="font-size:11.5px;color:var(--muted,#64748b)">无直接匹配的外部入口或业务链</div>' : '') +
           '</div>';
 
         const centerChangedHTML =
           '<div class="wb-cr-graph-col">' +
-            '<div class="wb-cr-graph-col-title">✏️ 本次改动文件 (' + allMapFiles.length + ')</div>' +
+            '<div class="wb-cr-graph-col-title">✏️ 关联改动文件 (' + allMapFiles.length + ')</div>' +
             (allMapFiles.length
               ? allMapFiles.map(fi => {
                   const isAct = fi.file === (activeImpact && activeImpact.file);
@@ -2089,7 +2153,7 @@
 
         const rightCallersHTML =
           '<div class="wb-cr-graph-col">' +
-            '<div class="wb-cr-graph-col-title">⬆️ 上游调用方 (' + callers.length + ')</div>' +
+            '<div class="wb-cr-graph-col-title">⬆️ 上游调用方（点开在中间看源码）(' + callers.length + ')</div>' +
             (callers.length
               ? callers.map(c => {
                   const ln = (c.lines && c.lines[0]) ? c.lines[0] : 1;
@@ -2098,13 +2162,13 @@
                     '<div style="font-size:10.5px;color:var(--muted,#64748b)">第 ' + (c.level || 1) + ' 层引用' + ((c.via && c.via.length) ? ' · via ' + esc(c.via.join(', ')) : '') + '</div>' +
                   '</button>';
                 }).join('')
-              : '<div style="font-size:11.5px;color:var(--muted,#64748b)">当前作用域无上游跨文件引用方</div>') +
+              : '<div style="font-size:11.5px;color:var(--muted,#64748b)">无高置信上游跨文件调用方</div>') +
           '</div>';
 
         const extraFootHTML = (tables.length || statecharts.length)
-          ? '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;font-size:11.5px;align-items:center">' +
-              tables.map(tb => '<span class="wb-badge info">🗄️ 表: ' + esc(tb) + '</span>').join('') +
-              statecharts.slice(0, 4).map(sc => '<span class="wb-badge ' + (sc.status === '已确认' ? 'pass' : 'unknown') + '" title="' + esc(sc.rule) + '">📌 ' + esc(sc.domain || sc.title || '状态机') + ': ' + esc(String(sc.rule || '').slice(0, 48)) + '</span>').join('') +
+          ? '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;font-size:11px;align-items:center">' +
+              tables.map(tb => '<span class="wb-badge info">🗄️ ' + esc(tb) + '</span>').join('') +
+              statecharts.slice(0, 4).map(sc => '<span class="wb-badge ' + (sc.status === '已确认' ? 'pass' : 'unknown') + '" title="' + esc(sc.rule) + '">📌 ' + esc(sc.domain || sc.title || '状态机') + ': ' + esc(String(sc.rule || '').slice(0, 44)) + '</span>').join('') +
             '</div>'
           : '';
 
@@ -2128,18 +2192,21 @@
       };
 
       const syncRelationHighlight = (fp) => {
-        if (fileImpactByPath[fp]) {
-          focusedChangedFile = fp;
+        try {
+          if (activeFileImpactByPath[fp] || fileRows.some(row => row.dataset.file === fp)) {
+            focusedChangedFile = fp;
+          }
+          renderSideSummary(focusedChangedFile);
+          renderRelationGraph(focusedChangedFile);
+        } catch (err) {
+          console.error('syncRelationHighlight error:', err);
         }
-        root.querySelectorAll('.wb-cr-reading-step').forEach(el => {
-          el.classList.toggle('is-active', el.dataset.file === fp);
-        });
-        renderRelationGraph(focusedChangedFile);
       };
 
       const openFileInReader = async (filePath, targetLine, preferredMode) => {
         if (!filePath) {
           mainReader.innerHTML = '<div style="padding:24px;text-align:center;color:var(--muted,#64748b);border:1px dashed var(--line,#e2e8f0);border-radius:10px">当前审查无关联文件改动</div>';
+          syncRelationHighlight('');
           return;
         }
         activeFile = filePath;
@@ -2244,7 +2311,7 @@
                 '<button type="button" id="wbCrMarkReadNext" style="border:1px solid #10b981;background:' + (isRead ? '#059669' : 'rgba(16,185,129,0.18)') + ';color:#ecfdf5;border-radius:6px;padding:2px 10px;font-size:11.5px;cursor:pointer">' + (isRead ? '✓ 已阅（点看下一个）' : '✓ 标记已阅并看下一个') + '</button>' +
               '</div>' +
             '</div>' +
-            '<div class="wb-peek-body" style="max-height:460px;overflow:auto;padding:6px 0"></div>' +
+            '<div class="wb-peek-body" style="max-height:560px;overflow:auto;padding:6px 0"></div>' +
           '</div>';
 
         const bodyEl = mainReader.querySelector('.wb-peek-body');
@@ -2327,19 +2394,11 @@
           const tab = tb.dataset.gtab || 'features';
           crState.guidanceTab = tab;
           root.querySelectorAll('.wb-cr-guidance-tab').forEach(x => x.classList.toggle('is-active', x.dataset.gtab === tab));
-          const featEl = root.querySelector('#wbCrGuidanceFeaturesBody');
-          const relEl = root.querySelector('#wbCrGuidanceRelationsBody');
-          if (featEl) featEl.style.display = tab === 'features' ? 'block' : 'none';
+          const sumEl = root.querySelector('#wbCrSideSummaryBody');
+          const relEl = root.querySelector('#wbCrSideRelationsBody');
+          if (sumEl) sumEl.style.display = tab === 'features' ? 'block' : 'none';
           if (relEl) relEl.style.display = tab === 'relations' ? 'block' : 'none';
-          if (tab === 'relations') renderRelationGraph(focusedChangedFile);
-        });
-      });
-
-      root.querySelectorAll('.wb-cr-reading-step, .wb-cr-file-chip').forEach(btn => {
-        btn.addEventListener('click', () => {
-          const fp = btn.dataset.file || '';
-          if (!fp) return;
-          openFileInReader(fp, Number(btn.dataset.line || 1), 'diff');
+          syncRelationHighlight(activeFile || focusedChangedFile);
         });
       });
 
