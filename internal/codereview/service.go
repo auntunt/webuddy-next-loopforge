@@ -551,6 +551,26 @@ func (s *Service) ListReviews(projectID string, limit int) []domain.CodeReviewRe
 	return s.store.CodeReviews(strings.TrimSpace(projectID), limit)
 }
 
+// ReviewDeliveryContext summarizes authoritative backend delivery gate state,
+// workspace review mode (solo vs team peer-review), and bound git target.
+type ReviewDeliveryContext struct {
+	GatePassed           bool   `json:"gatePassed"`
+	GateState            string `json:"gateState"` // superseded | stale | changes_requested | approved | awaiting_signoff
+	GateReason           string `json:"gateReason"`
+	HasQualifyingSignoff bool   `json:"hasQualifyingSignoff"`
+	SoloMode             bool   `json:"soloMode"`
+	WritableMembers      int    `json:"writableMembers"`
+	DeliveryMode         string `json:"deliveryMode"` // remote_pr | patch_only
+	RemoteProject        string `json:"remoteProject,omitempty"`
+	RemoteProvider       string `json:"remoteProvider,omitempty"` // github | gongfeng | gitea | git
+	SourceBranch         string `json:"sourceBranch,omitempty"`
+	TargetBranch         string `json:"targetBranch,omitempty"`
+	DeliveredPR          string `json:"deliveredPr,omitempty"`
+	CanDeliverPR         bool   `json:"canDeliverPr"`
+	CanMergePR           bool   `json:"canMergePr"`
+	CanExportPatch       bool   `json:"canExportPatch"`
+}
+
 // ReviewDetail returns a review, its immutable feedback snapshot, and all feedback rows.
 type ReviewDetail struct {
 	Review             domain.CodeReviewRecord     `json:"review"`
@@ -559,6 +579,7 @@ type ReviewDetail struct {
 	Stale              bool                        `json:"stale,omitempty"`
 	StaleReason        string                      `json:"staleReason,omitempty"`
 	PeerReviewRequired bool                        `json:"peerReviewRequired,omitempty"`
+	Delivery           *ReviewDeliveryContext      `json:"delivery,omitempty"`
 }
 
 func gitDiffRangeArgs(baseCommit, headCommit string, extra ...string) []string {

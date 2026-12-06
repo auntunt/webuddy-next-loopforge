@@ -198,7 +198,8 @@ func (h *codeReviewHandlers) get(c *gin.Context) {
 		}
 	}
 	if err == nil {
-		detail.PeerReviewRequired = authRequired()
+		enforcePeer, _ := h.peerReviewRequiredForProject(detail.Review.ProjectID)
+		detail.PeerReviewRequired = enforcePeer
 		if stale, reason := h.svc.VerifyFreshness(c.Request.Context(), detail.Review); stale {
 			detail.Stale = true
 			detail.StaleReason = reason
@@ -206,6 +207,7 @@ func (h *codeReviewHandlers) get(c *gin.Context) {
 				detail.Feedback[i].Current = false
 			}
 		}
+		detail.Delivery = h.buildDeliveryContext(c.Request.Context(), detail)
 	}
 	render(c, detail, err)
 }
@@ -392,7 +394,8 @@ func (h *codeReviewHandlers) enrich(c *gin.Context) {
 	}
 	updated, err := h.svc.GetReview(id)
 	if err == nil {
-		updated.PeerReviewRequired = authRequired()
+		enforcePeer, _ := h.peerReviewRequiredForProject(updated.Review.ProjectID)
+		updated.PeerReviewRequired = enforcePeer
 		if stale, reason := h.svc.VerifyFreshness(c.Request.Context(), updated.Review); stale {
 			updated.Stale = true
 			updated.StaleReason = reason
@@ -400,6 +403,7 @@ func (h *codeReviewHandlers) enrich(c *gin.Context) {
 				updated.Feedback[i].Current = false
 			}
 		}
+		updated.Delivery = h.buildDeliveryContext(c.Request.Context(), updated)
 	}
 	render(c, updated, err)
 }
@@ -1041,6 +1045,162 @@ type reviewGateEvaluation struct {
 	HumanMissed              []string `json:"humanMissed,omitempty"`
 }
 
+func (h *codeReviewHandlers) peerReviewRequiredForProject(projectID string) (bool, int) {
+	if !authRequired() {
+		return false, 1
+	}
+	pid := strings.TrimSpace(projectID)
+	tid := DefaultTenantID
+	if pid != "" {
+		tid = defaultTenantStore.projectTenant(pid)
+	}
+	seen := map[int64]struct{}{}
+	countUser := func(uid int64) {
+		if uid <= 0 {
+			return
+		}
+		if h.repo != nil {
+			if u, ok := h.repo.User(uid); ok && h.isUserDisabled(u.ID, u.LoginName) {
+				return
+			}
+		}
+		seen[uid] = struct{}{}
+	}
+
+	tn, ok := defaultTenantStore.getTenant(tid)
+	if ok {
+		if tn.OwnerID > 0 {
+			countUser(tn.OwnerID)
+		}
+		for _, m := range tn.Members {
+			if strings.EqualFold(strings.TrimSpace(m.Role), "viewer") {
+				continue
+			}
+			countUser(m.UserID)
+		}
+	}
+	if pid != "" && h.repo != nil {
+		if proj, pok := h.repo.Project(pid); pok {
+			if proj.OwnerID > 0 {
+				countUser(proj.OwnerID)
+			}
+			for _, m := range proj.Members {
+				rl := strings.ToLower(strings.TrimSpace(m.Role))
+				if rl == "viewer" || rl == "reporter" {
+					continue
+				}
+				countUser(m.UserID)
+			}
+		}
+	}
+	if len(seen) == 0 && h.repo != nil {
+		for _, u := range h.repo.Users() {
+			if h.isUserDisabled(u.ID, u.LoginName) {
+				continue
+			}
+			seen[u.ID] = struct{}{}
+		}
+	}
+	writable := len(seen)
+	if writable <= 0 {
+		writable = 1
+	}
+	return writable >= 2, writable
+}
+
+func (h *codeReviewHandlers) resolveDeliveryTarget(ctx context.Context, r domain.CodeReviewRecord, overrideTarget, overrideSource string) (remoteProject, remoteProvider, sourceBranch, targetBranch string) {
+	pid := strings.TrimSpace(r.ProjectID)
+	targetBranch = strings.TrimSpace(overrideTarget)
+	revRepoClean := strings.TrimRight(strings.TrimSpace(r.RepoPath), "/")
+	var matchedRepo domain.Repository
+	var hasMatchedRepo bool
+	if h.repo != nil && pid != "" {
+		for _, repoItem := range h.repo.Repositories() {
+			if repoItem.ProjectID != pid || strings.TrimSpace(repoItem.GongfengProjectID) == "" {
+				continue
+			}
+			localClean := strings.TrimRight(strings.TrimSpace(repoItem.LocalPath), "/")
+			if revRepoClean != "" && localClean == revRepoClean {
+				matchedRepo = repoItem
+				hasMatchedRepo = true
+				break
+			}
+			if !hasMatchedRepo {
+				matchedRepo = repoItem
+				hasMatchedRepo = true
+			}
+		}
+	}
+	if hasMatchedRepo {
+		remoteProject = strings.TrimSpace(matchedRepo.GongfengProjectID)
+		if targetBranch == "" && strings.TrimSpace(matchedRepo.DefaultBranch) != "" {
+			targetBranch = strings.TrimSpace(matchedRepo.DefaultBranch)
+		}
+		lowerProv := strings.ToLower(strings.TrimSpace(matchedRepo.Provider))
+		lowerURL := strings.ToLower(strings.TrimSpace(matchedRepo.WebURL + " " + matchedRepo.CloneURL))
+		switch {
+		case strings.Contains(lowerProv, "github") || strings.Contains(lowerURL, "github.com"):
+			remoteProvider = "github"
+		case strings.Contains(lowerProv, "gitea") || strings.Contains(lowerURL, ":3000"):
+			remoteProvider = "gitea"
+		case strings.Contains(lowerProv, "gongfeng") || strings.Contains(lowerURL, "git.woa.com"):
+			remoteProvider = "gongfeng"
+		case remoteProject != "":
+			remoteProvider = "git"
+		}
+	}
+	if targetBranch == "" {
+		targetBranch = "main"
+	}
+
+	sourceBranch = strings.TrimSpace(overrideSource)
+	if sourceBranch == "" && r.RunID != "" && h.repo != nil {
+		if run, ok := h.repo.Run(r.RunID); ok && strings.TrimSpace(run.Repository.WorkBranch) != "" {
+			sourceBranch = strings.TrimSpace(run.Repository.WorkBranch)
+		}
+	}
+	if sourceBranch == "" && revRepoClean != "" {
+		if out, gerr := exec.CommandContext(ctx, "git", "-C", revRepoClean, "symbolic-ref", "--short", "HEAD").Output(); gerr == nil {
+			cand := strings.TrimSpace(string(out))
+			if cand != "" && cand != targetBranch && cand != "main" && cand != "master" {
+				sourceBranch = cand
+			}
+		}
+	}
+	return remoteProject, remoteProvider, sourceBranch, targetBranch
+}
+
+func (h *codeReviewHandlers) buildDeliveryContext(ctx context.Context, detail codereview.ReviewDetail) *codereview.ReviewDeliveryContext {
+	r := detail.Review
+	ev := h.evaluateReviewState(ctx, detail)
+	peerReq, writableCnt := h.peerReviewRequiredForProject(r.ProjectID)
+	remoteProject, remoteProvider, srcBranch, targetBranch := h.resolveDeliveryTarget(ctx, r, "", "")
+	deliveryMode := "patch_only"
+	if remoteProject != "" && h.sync != nil {
+		deliveryMode = "remote_pr"
+	}
+	isMerged := r.MergedAt != nil
+	isSuperseded := strings.TrimSpace(r.SupersededBy) != ""
+	ready := ev.GatePassed && !ev.Stale && !isSuperseded
+	return &codereview.ReviewDeliveryContext{
+		GatePassed:           ev.GatePassed,
+		GateState:            ev.State,
+		GateReason:           ev.Reason,
+		HasQualifyingSignoff: ev.HasQualifyingPeerSignoff,
+		SoloMode:             !peerReq,
+		WritableMembers:      writableCnt,
+		DeliveryMode:         deliveryMode,
+		RemoteProject:        remoteProject,
+		RemoteProvider:       remoteProvider,
+		SourceBranch:         srcBranch,
+		TargetBranch:         targetBranch,
+		DeliveredPR:          strings.TrimSpace(r.DeliveredPR),
+		CanDeliverPR:         ready && !isMerged && deliveryMode == "remote_pr",
+		CanMergePR:           ready && !isMerged && deliveryMode == "remote_pr",
+		CanExportPatch:       ready,
+	}
+}
+
 func (h *codeReviewHandlers) evaluateReviewState(ctx context.Context, detail codereview.ReviewDetail) reviewGateEvaluation {
 	r := detail.Review
 	if strings.TrimSpace(r.SupersededBy) != "" {
@@ -1059,7 +1219,7 @@ func (h *codeReviewHandlers) evaluateReviewState(ctx context.Context, detail cod
 		}
 	}
 
-	enforcePeerReview := authRequired()
+	enforcePeerReview, _ := h.peerReviewRequiredForProject(r.ProjectID)
 	// Group current decisive feedbacks by actor (rows are ordered DESC by created_at; first seen is latest).
 	// Comment-only feedbacks are skipped so a follow-up comment NEVER overwrites a prior request_changes or approve!
 	latestByActor := make(map[string]domain.CodeReviewFeedback)
@@ -1266,10 +1426,14 @@ func (h *codeReviewHandlers) evaluateReviewState(ctx context.Context, detail cod
 		}
 	}
 	if hasQualifyingSignoff {
+		reason := "人工复核签收通过（单人空间模式）"
+		if enforcePeerReview {
+			reason = "同行人工复核签收通过"
+		}
 		return reviewGateEvaluation{
 			State:                    "approved",
 			GatePassed:               true,
-			Reason:                   "同行人工复核签收通过",
+			Reason:                   reason,
 			HasQualifyingPeerSignoff: true,
 		}
 	}
@@ -1335,7 +1499,8 @@ func (h *codeReviewHandlers) deliverPR(c *gin.Context) {
 		return
 	}
 
-	desc := buildReviewPREvidenceBody(detail, authRequired())
+	enforcePeer, _ := h.peerReviewRequiredForProject(detail.Review.ProjectID)
+	desc := buildReviewPREvidenceBody(detail, enforcePeer)
 	title := strings.TrimSpace(input.Title)
 	if title == "" {
 		title = strings.TrimSpace(detail.Review.Title)
@@ -1344,31 +1509,7 @@ func (h *codeReviewHandlers) deliverPR(c *gin.Context) {
 		title = "Webuddy 交付变更"
 	}
 
-	// Resolve remote project & default target branch matching the exact reviewed repository first.
-	remoteProject := ""
-	defaultTarget := strings.TrimSpace(input.TargetBranch)
-	revRepoClean := strings.TrimRight(strings.TrimSpace(detail.Review.RepoPath), "/")
-	if h.repo != nil && pid != "" {
-		for _, r := range h.repo.Repositories() {
-			if r.ProjectID != pid || strings.TrimSpace(r.GongfengProjectID) == "" {
-				continue
-			}
-			localClean := strings.TrimRight(strings.TrimSpace(r.LocalPath), "/")
-			if revRepoClean != "" && localClean == revRepoClean {
-				remoteProject = strings.TrimSpace(r.GongfengProjectID)
-				if defaultTarget == "" && strings.TrimSpace(r.DefaultBranch) != "" {
-					defaultTarget = strings.TrimSpace(r.DefaultBranch)
-				}
-				break
-			}
-			if remoteProject == "" {
-				remoteProject = strings.TrimSpace(r.GongfengProjectID)
-				if defaultTarget == "" && strings.TrimSpace(r.DefaultBranch) != "" {
-					defaultTarget = strings.TrimSpace(r.DefaultBranch)
-				}
-			}
-		}
-	}
+	remoteProject, _, srcBranch, defaultTarget := h.resolveDeliveryTarget(c.Request.Context(), detail.Review, input.TargetBranch, input.SourceBranch)
 
 	// Graceful fallback for local/archive-imported repositories with no remote.
 	if remoteProject == "" || h.sync == nil {
@@ -1381,26 +1522,9 @@ func (h *codeReviewHandlers) deliverPR(c *gin.Context) {
 		return
 	}
 
-	srcBranch := strings.TrimSpace(input.SourceBranch)
-	if srcBranch == "" && detail.Review.RunID != "" && h.repo != nil {
-		if run, ok := h.repo.Run(detail.Review.RunID); ok && strings.TrimSpace(run.Repository.WorkBranch) != "" {
-			srcBranch = strings.TrimSpace(run.Repository.WorkBranch)
-		}
-	}
-	if srcBranch == "" && revRepoClean != "" {
-		if out, gerr := exec.CommandContext(c.Request.Context(), "git", "-C", revRepoClean, "symbolic-ref", "--short", "HEAD").Output(); gerr == nil {
-			cand := strings.TrimSpace(string(out))
-			if cand != "" && cand != defaultTarget && cand != "main" && cand != "master" {
-				srcBranch = cand
-			}
-		}
-	}
 	if srcBranch == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "请填写要提交 PR 的源分支名（例如 feature/...）"})
 		return
-	}
-	if defaultTarget == "" {
-		defaultTarget = "main"
 	}
 	if okBranch, branchReason := h.svc.VerifyBranchHead(c.Request.Context(), detail.Review, srcBranch); !okBranch {
 		c.JSON(http.StatusConflict, gin.H{"error": branchReason, "blocked": true})
@@ -1469,56 +1593,21 @@ func (h *codeReviewHandlers) mergePR(c *gin.Context) {
 	if !h.evaluateDeliveryGate(c, detail) {
 		return
 	}
-	remoteProject := ""
-	defaultTarget := strings.TrimSpace(input.TargetBranch)
-	revRepoClean := strings.TrimRight(strings.TrimSpace(detail.Review.RepoPath), "/")
-	if h.repo != nil && pid != "" {
-		for _, r := range h.repo.Repositories() {
-			if r.ProjectID != pid || strings.TrimSpace(r.GongfengProjectID) == "" {
-				continue
-			}
-			if revRepoClean != "" && strings.TrimRight(strings.TrimSpace(r.LocalPath), "/") == revRepoClean {
-				remoteProject = strings.TrimSpace(r.GongfengProjectID)
-				if defaultTarget == "" && strings.TrimSpace(r.DefaultBranch) != "" {
-					defaultTarget = strings.TrimSpace(r.DefaultBranch)
-				}
-				break
-			}
-			if remoteProject == "" {
-				remoteProject = strings.TrimSpace(r.GongfengProjectID)
-				if defaultTarget == "" && strings.TrimSpace(r.DefaultBranch) != "" {
-					defaultTarget = strings.TrimSpace(r.DefaultBranch)
-				}
-			}
-		}
-	}
+	remoteProject, _, srcBranch, defaultTarget := h.resolveDeliveryTarget(c.Request.Context(), detail.Review, input.TargetBranch, input.SourceBranch)
 	if remoteProject == "" || h.sync == nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "当前项目未绑定远端 GitHub/工蜂仓库，无法执行远端 PR 合并"})
 		return
-	}
-	srcBranch := strings.TrimSpace(input.SourceBranch)
-	if srcBranch == "" && detail.Review.RunID != "" && h.repo != nil {
-		if run, ok := h.repo.Run(detail.Review.RunID); ok && strings.TrimSpace(run.Repository.WorkBranch) != "" {
-			srcBranch = strings.TrimSpace(run.Repository.WorkBranch)
-		}
-	}
-	if srcBranch == "" && revRepoClean != "" {
-		if out, gerr := exec.CommandContext(c.Request.Context(), "git", "-C", revRepoClean, "symbolic-ref", "--short", "HEAD").Output(); gerr == nil {
-			srcBranch = strings.TrimSpace(string(out))
-		}
 	}
 	if srcBranch == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "请指定要合并的源分支名"})
 		return
 	}
-	if defaultTarget == "" {
-		defaultTarget = "main"
-	}
 	if okBranch, branchReason := h.svc.VerifyBranchHead(c.Request.Context(), detail.Review, srcBranch); !okBranch {
 		c.JSON(http.StatusConflict, gin.H{"error": branchReason, "blocked": true})
 		return
 	}
-	desc := buildReviewPREvidenceBody(detail, authRequired())
+	enforcePeer, _ := h.peerReviewRequiredForProject(detail.Review.ProjectID)
+	desc := buildReviewPREvidenceBody(detail, enforcePeer)
 	title := strings.TrimSpace(input.Title)
 	if title == "" {
 		title = strings.TrimSpace(detail.Review.Title)
