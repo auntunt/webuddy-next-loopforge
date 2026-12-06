@@ -1052,7 +1052,9 @@ function bind(){
   };
   $$('.canvas-view-toggle [data-flow-view]').forEach(btn=>btn.onclick=()=>setFlowView(btn.dataset.flowView));
   const refreshRunnersBtn=$('#refreshRunners');if(refreshRunnersBtn)refreshRunnersBtn.onclick=()=>refreshRunners();
-  $('#themeToggle').onclick=toggleTheme;renderThemeToggle();
+  $('#themeToggle').onclick=toggleTheme;
+  const railThemeBtn=$('#railThemeToggle');if(railThemeBtn)railThemeBtn.onclick=toggleTheme;
+  renderThemeToggle();
   const profileWrap = $('#userProfileWrap');
   const userBadge = $('#userBadge');
   const credentialsButton = $('#userCredentialsButton');

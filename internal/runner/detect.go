@@ -83,6 +83,7 @@ func extraSearchPaths() []string {
 	paths := []string{
 		filepath.Join(home, ".local", "bin"),
 		filepath.Join(home, "bin"),
+		filepath.Join(home, ".kimi-code", "bin"),
 		filepath.Join(home, ".volta", "bin"),
 		filepath.Join(home, ".bun", "bin"),
 		filepath.Join(home, ".local", "share", "mise", "shims"),

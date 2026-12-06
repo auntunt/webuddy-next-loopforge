@@ -702,8 +702,8 @@ export function useChat() {
     return clis.find(c => c && (c.id === probeKey || c.id === providerId)) || null;
   };
   const availableExecutors = EXECUTORS.flatMap(item => {
-    const localRuntime = ["codex", "claude-code", "agy"].includes(item.id)
-      ? runner?.runtimes?.find(runtime => runtime.provider === item.id && runtime.authMode !== "personal")
+    const localRuntime = item.id !== "codebuddy"
+      ? runner?.runtimes?.find(runtime => runtime.provider === item.id && runtime.status !== "disabled" && runtime.authMode !== "personal")
       : null;
     if (localRuntime) {
       const cli = runnerCliProbe(item.id);
