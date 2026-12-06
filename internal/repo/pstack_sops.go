@@ -226,9 +226,9 @@ func applyDefaultReworkTargets(wf *domain.WorkflowDefinition) bool {
 		hasNode[n.ID] = true
 	}
 	reworkPairs := map[string][]string{
-		"review":        {"implement", "build"},
+		"review":        {"implement", "build", "design"},
 		"test":          {"implement", "build"},
-		"verify":        {"prune", "implement", "build"},
+		"verify":        {"prune", "implement", "build", "design"},
 		"prove":         {"implement"},
 		"autotest-gate": {"worktree-dev"},
 		"refactor":      {"green"},
@@ -333,7 +333,12 @@ func (s *Store) EnsurePstackSOPsAndCodexDefaults() {
 		}
 	}
 
-	// 2b. Backfill missing RejectTo/MaxReworks on existing project-cloned workflows
+	// 2b. Backfill missing RejectTo/MaxReworks on generic templates & project-cloned workflows
+	for _, tpl := range s.GenericTemplates() {
+		if applyDefaultReworkTargets(&tpl.Workflow) {
+			_ = s.PutGenericTemplate(tpl)
+		}
+	}
 	for _, wf := range s.Workflows() {
 		if applyDefaultReworkTargets(&wf) {
 			_ = s.PutWorkflow(wf)
