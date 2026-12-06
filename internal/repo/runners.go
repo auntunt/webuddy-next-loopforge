@@ -490,13 +490,27 @@ func (r *RunnersRepo) RunnerTaskControl(id string) (domain.RunnerTask, bool) {
 }
 
 func (r *RunnersRepo) RunnerTasks() []domain.RunnerTask {
-	var rows []runnerTaskRow
-	if err := r.DB.Order("created_at DESC").Limit(200).Find(&rows).Error; err != nil {
+	var idRows []runnerTaskRow
+	if err := r.DB.Select("id").Order("created_at DESC").Limit(200).Find(&idRows).Error; err != nil || len(idRows) == 0 {
 		return []domain.RunnerTask{}
 	}
-	out := make([]domain.RunnerTask, 0, len(rows))
+	ids := make([]string, 0, len(idRows))
+	for _, row := range idRows {
+		ids = append(ids, row.ID)
+	}
+	var rows []runnerTaskRow
+	if err := r.DB.Where("id IN ?", ids).Find(&rows).Error; err != nil {
+		return []domain.RunnerTask{}
+	}
+	byID := make(map[string]runnerTaskRow, len(rows))
 	for _, row := range rows {
-		out = append(out, runnerTaskFromRow(row))
+		byID[row.ID] = row
+	}
+	out := make([]domain.RunnerTask, 0, len(ids))
+	for _, id := range ids {
+		if row, ok := byID[id]; ok {
+			out = append(out, runnerTaskFromRow(row))
+		}
 	}
 	return out
 }
@@ -545,6 +559,7 @@ func (r *RunnersRepo) ClaimRunnerTask(runnerID string, providers []string, now t
 	err := r.DB.Transaction(func(tx *gorm.DB) error {
 		var rows []runnerTaskRow
 		if err := r.locking(tx).
+			Select("id", "attempt").
 			Where("status = ? AND (runner_id = '' OR runner_id = ?) AND provider IN ?", domain.RunnerTaskQueued, runnerID, allowed).
 			Order("created_at").Limit(1).
 			Find(&rows).Error; err != nil {

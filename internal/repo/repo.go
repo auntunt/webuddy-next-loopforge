@@ -244,6 +244,9 @@ func Open(dsn string) (*Store, error) {
 	if !strings.Contains(dsn, "parseTime=") {
 		dsn += "&parseTime=true&loc=UTC"
 	}
+	if !strings.Contains(dsn, "sort_buffer_size=") {
+		dsn += "&sort_buffer_size=16777216"
+	}
 	db, err := gorm.Open(mysql.Open(dsn), &gorm.Config{TranslateError: true, Logger: logger.Default.LogMode(logger.Silent)})
 	if err != nil {
 		return nil, fmt.Errorf("mysql open: %w", err)
