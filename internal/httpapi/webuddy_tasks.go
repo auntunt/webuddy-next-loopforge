@@ -259,6 +259,7 @@ func (d *deps) startAsyncKBBatchUpdate(actor, projectID string, limit int, query
 		}
 		totalAdded := 0
 		lastTitle := ""
+		lastFailedErr := ""
 		var lastCov kbCoverageSnapshot
 		zeroStreak := 0
 
@@ -282,6 +283,9 @@ func (d *deps) startAsyncKBBatchUpdate(actor, projectID string, limit int, query
 				lastTitle = receipt.UpdatedPages[len(receipt.UpdatedPages)-1].Title
 			} else {
 				zeroStreak++
+				if len(receipt.FailedPages) > 0 && len(receipt.FailedPages[0].Errors) > 0 {
+					lastFailedErr = strings.Join(receipt.FailedPages[0].Errors, "；")
+				}
 			}
 			if !runAll || receipt.Remaining <= 0 || zeroStreak >= 2 {
 				break
@@ -309,7 +313,11 @@ func (d *deps) startAsyncKBBatchUpdate(actor, projectID string, limit int, query
 				"",
 			)
 		} else {
-			defaultTaskRegistry.finish(taskID, "error", "本次未写入新页面", "模型校验未通过或上游限流，可稍后重试")
+			errDetail := "模型校验未通过或上游限流，可稍后重试"
+			if lastFailedErr != "" {
+				errDetail = lastFailedErr
+			}
+			defaultTaskRegistry.finish(taskID, "error", "本次未写入新页面", errDetail)
 		}
 	}()
 

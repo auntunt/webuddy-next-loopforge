@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	stdsync "sync"
@@ -20,6 +21,7 @@ import (
 	apidocs "agentflow/docs/api"
 	"agentflow/internal/application"
 	"agentflow/internal/auth"
+	"agentflow/internal/builtinagent"
 	"agentflow/internal/codereview"
 	"agentflow/internal/config"
 	"agentflow/internal/domain"
@@ -51,9 +53,12 @@ type deps struct {
 	passwordAttempts *passwordLimiter
 	revokedSessions  *sessionRevocationStore
 	envProber        *envprobe.ProbeManager
-	runnerProfiles   *stdsync.Map
-	runnerControls   *runnerControlHub
-	runners          *runnersHandlers
+	runnerProfiles    *stdsync.Map
+	runnerControls    *runnerControlHub
+	runners           *runnersHandlers
+	assistant         *assistantHandlers
+	kbBuiltinComplete func(context.Context, builtinagent.CompletionRequest) builtinagent.CompletionResult
+	kbRunnerComplete  func(context.Context, domain.User, domain.Runner, string, string) (string, error)
 }
 
 // configureSync 是跨领域共享的依赖配置行为（mcp/issues/sync 都调用）。
@@ -192,32 +197,13 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 		}
 		tid := defaultTenantStore.projectTenant(pid)
 		// 1. Auto-harvest the latest non-empty knowledge.md / lessons-encoded.md artifact from this SOP run
+		// (or deliver.md / design.md for succeeded product/design SOP runs without a separate knowledge file)
 		// into the Tenant Shared KB (deduplicated to 1 entry per run).
-		var latestKnowledge *domain.Artifact
-		for i := range settled.Artifacts {
-			art := settled.Artifacts[i]
-			ap := strings.ToLower(strings.TrimSpace(art.Path))
-			an := strings.ToLower(strings.TrimSpace(art.Name))
-			isLessonDoc := ap == domain.KnowledgeArtifactBasename ||
-				strings.HasSuffix(ap, "/"+domain.KnowledgeArtifactBasename) ||
-				an == domain.KnowledgeArtifactBasename ||
-				ap == "lessons-encoded.md" ||
-				strings.HasSuffix(ap, "/lessons-encoded.md") ||
-				an == "lessons-encoded" ||
-				an == "lessons-encoded.md"
-			if !isLessonDoc {
-				continue
-			}
-			if strings.TrimSpace(art.Content) == "" {
-				continue
-			}
-			cp := art
-			latestKnowledge = &cp
-		}
+		latestKnowledge, isDeliveryFallback := selectSettledRunKnowledgeArtifact(settled)
 		if latestKnowledge != nil {
 			title, summary, _, body := parseKBMdFrontmatter(latestKnowledge.Content, "")
 			tl := strings.ToLower(strings.TrimSpace(title))
-			if tl == "" || tl == "knowledge" || tl == "knowledge.md" || tl == "知识沉淀" || tl == "经验总结" {
+			if tl == "" || tl == "knowledge" || tl == "knowledge.md" || tl == "deliver" || tl == "deliver.md" || tl == "delivery" || tl == "delivery.md" || tl == "design" || tl == "design.md" || tl == "知识沉淀" || tl == "经验总结" {
 				topic := strings.TrimSpace(settled.WorkflowSnapshot.Name)
 				if settled.ExecutionContext.IssueID != "" {
 					if iss, ok := s.Issue(settled.ExecutionContext.IssueID); ok && strings.TrimSpace(iss.Title) != "" {
@@ -226,12 +212,18 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 				}
 				if settled.Status == "failed" {
 					title = "SOP 踩坑沉淀：" + topic
+				} else if isDeliveryFallback {
+					title = "SOP 方案交付：" + topic
 				} else {
 					title = "SOP 交付沉淀：" + topic
 				}
 			}
+			body = strings.TrimSpace(body)
+			if runes := []rune(body); len(runes) > 24000 {
+				body = string(runes[:24000]) + "\n\n…（内容较长，完整交付物请在对应 SOP 运行记录中查看）"
+			}
 			if summary == "" {
-				runes := []rune(strings.TrimSpace(body))
+				runes := []rune(body)
 				if len(runes) > 90 {
 					summary = string(runes[:90]) + "…"
 				} else {
@@ -239,8 +231,22 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 				}
 			}
 			tags := []string{projName, "SOP沉淀", settled.WorkflowSnapshot.Name}
+			if isDeliveryFallback {
+				tags = append(tags, "SOP交付")
+			}
 			if settled.Status == "failed" {
 				tags = append(tags, "失败复盘")
+			}
+			relName := filepath.Base(strings.TrimSpace(latestKnowledge.Path))
+			if relName == "" || relName == "." {
+				relName = filepath.Base(strings.TrimSpace(latestKnowledge.Name))
+			}
+			if relName == "" || relName == "." {
+				relName = domain.KnowledgeArtifactBasename
+			}
+			author := "SOP自动沉淀"
+			if isDeliveryFallback {
+				author = "SOP交付归档"
 			}
 			_, _ = defaultSharedKBStore.upsert(SharedKnowledgeItem{
 				TenantID:          tid,
@@ -250,9 +256,9 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 				SourceType:        "sop_lesson",
 				SourceProjectID:   pid,
 				SourceProjectName: projName,
-				SourceRelPath:     "runs/" + settled.ID + "/knowledge.md",
+				SourceRelPath:     "runs/" + settled.ID + "/" + relName,
 				Tags:              tags,
-				Author:            "SOP自动沉淀",
+				Author:            author,
 			})
 		}
 		// 2. Auto-trigger GitHub PR creation (when runner sandbox has no direct GitHub access)
@@ -467,6 +473,7 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 
 	api.botIdentities = &botIdentityHandlers{deps: d, publicURL: api.notifications.service.PublicURL}
 	asst := &assistantHandlers{deps: d, runnerControls: runnerControls, sourceRoot: assistantSourceRoot(), notifications: api.notifications, identities: api.botIdentities, attachmentSweepWake: make(chan struct{}, 1)}
+	d.assistant = asst
 	api.runs.assistant = asst
 	api.runners.assistant = asst
 	api.schedule.assistant = asst
@@ -1261,4 +1268,56 @@ func basicAuth(user, pass string) gin.HandlerFunc {
 		}
 		c.Next()
 	}
+}
+
+func artifactMatchesBasenames(art domain.Artifact, names ...string) bool {
+	ap := strings.ToLower(strings.TrimSpace(art.Path))
+	an := strings.ToLower(strings.TrimSpace(art.Name))
+	for _, n := range names {
+		nl := strings.ToLower(n)
+		stem := strings.TrimSuffix(nl, ".md")
+		if ap == nl || strings.HasSuffix(ap, "/"+nl) || an == nl || (stem != nl && an == stem) {
+			return true
+		}
+	}
+	return false
+}
+
+// selectSettledRunKnowledgeArtifact picks the primary knowledge artifact to harvest into Shared KB:
+// 1) latest non-empty knowledge.md / lessons-encoded.md for any settled run
+// 2) for succeeded runs without a separate knowledge artifact, latest non-empty deliver.md/delivery.md,
+// falling back to design.md so product/design SOP outputs are still archived in Shared KB.
+func selectSettledRunKnowledgeArtifact(settled domain.Run) (*domain.Artifact, bool) {
+	var lessonArt, deliverArt, designArt *domain.Artifact
+	for i := range settled.Artifacts {
+		art := settled.Artifacts[i]
+		if strings.TrimSpace(art.Content) == "" {
+			continue
+		}
+		if artifactMatchesBasenames(art, domain.KnowledgeArtifactBasename, "lessons-encoded.md") {
+			cp := art
+			lessonArt = &cp
+			continue
+		}
+		if settled.Status != "succeeded" {
+			continue
+		}
+		if artifactMatchesBasenames(art, "deliver.md", "delivery.md") {
+			cp := art
+			deliverArt = &cp
+		} else if artifactMatchesBasenames(art, "design.md") {
+			cp := art
+			designArt = &cp
+		}
+	}
+	if lessonArt != nil {
+		return lessonArt, false
+	}
+	if deliverArt != nil {
+		return deliverArt, true
+	}
+	if designArt != nil {
+		return designArt, true
+	}
+	return nil, false
 }

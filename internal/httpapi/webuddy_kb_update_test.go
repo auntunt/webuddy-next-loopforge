@@ -1,10 +1,14 @@
 package httpapi
 
 import (
+	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
+	"agentflow/internal/builtinagent"
 	"agentflow/internal/domain"
 	"agentflow/internal/repo"
 )
@@ -83,5 +87,193 @@ func TestSyncProjectKBFilesToShared_SkipsStubsAndSyncsAnalyzed(t *testing.T) {
 	items := defaultSharedKBStore.list(DefaultTenantID, "", "kb_page")
 	if len(items) != 2 {
 		t.Fatalf("expected 2 shared items in store, got %d", len(items))
+	}
+}
+
+func TestCompleteKBPromptFallsBackToOnlinePersonalRunner(t *testing.T) {
+	origTenantStore := defaultTenantStore
+	defaultTenantStore = &tenantStore{path: filepath.Join(t.TempDir(), "tenants.json")}
+	t.Cleanup(func() { defaultTenantStore = origTenantStore })
+
+	s, err := repo.OpenTest()
+	if err != nil {
+		t.Fatalf("OpenTest: %v", err)
+	}
+	defer s.Close()
+
+	alice := domain.User{ID: 101, StaffID: 101, LoginName: "alice", ChineseName: "Alice"}
+	if err := s.PutUser(alice); err != nil {
+		t.Fatalf("PutUser: %v", err)
+	}
+	if err := s.PutProject(domain.Project{ID: "proj-weco", Name: "WeCollect"}); err != nil {
+		t.Fatalf("PutProject: %v", err)
+	}
+	defaultTenantStore.ensureUserInDefaultTenant(alice.ID, false)
+	if err := defaultTenantStore.bindProjectTenant("proj-weco", DefaultTenantID); err != nil {
+		t.Fatalf("bindProjectTenant: %v", err)
+	}
+
+	runner := domain.Runner{
+		ID:            "runner-alice-mac",
+		Name:          "alice-mac",
+		OwnerUserID:   alice.ID,
+		Status:        domain.RunnerStatusOnline,
+		RunnerVersion: domain.RunnerVersionCLISettings,
+		Runtimes: []domain.RunnerRuntime{
+			{Provider: assistantEngineCodex, AuthMode: domain.RuntimeAuthLocal},
+		},
+	}
+	if err := s.PutRunner(runner); err != nil {
+		t.Fatalf("PutRunner: %v", err)
+	}
+
+	var runnerCalls int
+	d := &deps{
+		repo: s,
+		kbBuiltinComplete: func(context.Context, builtinagent.CompletionRequest) builtinagent.CompletionResult {
+			return builtinagent.CompletionResult{Error: "未配置内置模型 API Key"}
+		},
+		kbRunnerComplete: func(_ context.Context, u domain.User, r domain.Runner, eng, prompt string) (string, error) {
+			runnerCalls++
+			if u.ID != alice.ID || r.ID != runner.ID || eng != assistantEngineCodex {
+				t.Fatalf("unexpected runner target: user=%d runner=%s engine=%s", u.ID, r.ID, eng)
+			}
+			if !strings.Contains(prompt, "PAGE_BODY") {
+				t.Fatalf("prompt missing user payload: %s", prompt)
+			}
+			return "TITLE: 登录入口\nSUMMARY: 处理登录认证流程\n---\n## 概览\n核心入口见 `cmd/wecollect/main.go:1-20`。", nil
+		},
+	}
+
+	for _, actor := range []string{"alice", "sop-auto-sync"} {
+		txt, model, fatalNoModel, err := d.completeKBPrompt(
+			context.Background(),
+			"proj-weco",
+			actor,
+			"page-entry",
+			"SYSTEM_SPEC",
+			"PAGE_BODY",
+			5*time.Second,
+		)
+		if err != nil {
+			t.Fatalf("actor=%s unexpected err: %v", actor, err)
+		}
+		if fatalNoModel {
+			t.Fatalf("actor=%s expected fatalNoModel=false", actor)
+		}
+		if model != "runner:alice-mac/codex" {
+			t.Fatalf("actor=%s model = %q, want %q", actor, model, "runner:alice-mac/codex")
+		}
+		if _, parseErr := parseKBGeneratedPage(txt); parseErr != nil {
+			t.Fatalf("actor=%s parseKBGeneratedPage: %v", actor, parseErr)
+		}
+	}
+	if runnerCalls != 2 {
+		t.Fatalf("runnerCalls = %d, want 2", runnerCalls)
+	}
+}
+
+func TestResolveKBRunnerCandidateEnforcesTenantIsolation(t *testing.T) {
+	origTenantStore := defaultTenantStore
+	defaultTenantStore = &tenantStore{path: filepath.Join(t.TempDir(), "tenants.json")}
+	t.Cleanup(func() { defaultTenantStore = origTenantStore })
+
+	s, err := repo.OpenTest()
+	if err != nil {
+		t.Fatalf("OpenTest: %v", err)
+	}
+	defer s.Close()
+
+	userA := domain.User{ID: 201, StaffID: 201, LoginName: "tenant_a_user"}
+	userB := domain.User{ID: 202, StaffID: 202, LoginName: "tenant_b_user"}
+	for _, u := range []domain.User{userA, userB} {
+		if err := s.PutUser(u); err != nil {
+			t.Fatalf("PutUser: %v", err)
+		}
+	}
+	tidA := defaultTenantStore.ensureUserTenantMembership(userA.ID, userA.LoginName, false, false)
+	_ = defaultTenantStore.ensureUserTenantMembership(userB.ID, userB.LoginName, false, false)
+	if err := s.PutProject(domain.Project{ID: "proj-tenant-a", Name: "Tenant A Project"}); err != nil {
+		t.Fatalf("PutProject: %v", err)
+	}
+	if err := defaultTenantStore.bindProjectTenant("proj-tenant-a", tidA); err != nil {
+		t.Fatalf("bindProjectTenant: %v", err)
+	}
+
+	if err := s.PutRunner(domain.Runner{
+		ID:            "runner-b",
+		Name:          "b-mac",
+		OwnerUserID:   userB.ID,
+		Status:        domain.RunnerStatusOnline,
+		RunnerVersion: domain.RunnerVersionCLISettings,
+		Runtimes: []domain.RunnerRuntime{
+			{Provider: assistantEngineCodex, AuthMode: domain.RuntimeAuthLocal},
+		},
+	}); err != nil {
+		t.Fatalf("PutRunner: %v", err)
+	}
+
+	d := &deps{
+		repo: s,
+		kbRunnerComplete: func(context.Context, domain.User, domain.Runner, string, string) (string, error) {
+			return "unused", nil
+		},
+	}
+
+	if _, runner, _ := d.resolveKBRunnerCandidate("proj-tenant-a", "sop-auto-sync"); runner.ID != "" {
+		t.Fatalf("expected tenant isolation to block cross-tenant runner %q", runner.ID)
+	}
+	if _, runner, _ := d.resolveKBRunnerCandidate("proj-tenant-a", "tenant_b_user"); runner.ID != "" {
+		t.Fatalf("expected tenant isolation to block unauthorized actor runner %q", runner.ID)
+	}
+}
+
+func TestSelectSettledRunKnowledgeArtifact(t *testing.T) {
+	runWithKnowledge := domain.Run{
+		Status: "succeeded",
+		Artifacts: []domain.Artifact{
+			{Name: "design.md", Path: "design.md", Content: "# Design"},
+			{Name: "deliver.md", Path: "deliver.md", Content: "# Deliver"},
+			{Name: "knowledge.md", Path: "knowledge.md", Content: "# Knowledge"},
+		},
+	}
+	art, fallback := selectSettledRunKnowledgeArtifact(runWithKnowledge)
+	if art == nil || fallback || art.Name != "knowledge.md" {
+		t.Fatalf("got (%+v, %v), want knowledge.md with fallback=false", art, fallback)
+	}
+
+	runWithDeliver := domain.Run{
+		Status: "succeeded",
+		Artifacts: []domain.Artifact{
+			{Name: "design.md", Path: "design.md", Content: "# Design"},
+			{Name: "deliver.md", Path: "deliver.md", Content: "# Deliver"},
+		},
+	}
+	art, fallback = selectSettledRunKnowledgeArtifact(runWithDeliver)
+	if art == nil || !fallback || art.Name != "deliver.md" {
+		t.Fatalf("got (%+v, %v), want deliver.md with fallback=true", art, fallback)
+	}
+
+	runWithDesignOnly := domain.Run{
+		Status: "succeeded",
+		Artifacts: []domain.Artifact{
+			{Name: "design", Path: ".agentflow/design.md", Content: "# Full Design"},
+		},
+	}
+	art, fallback = selectSettledRunKnowledgeArtifact(runWithDesignOnly)
+	if art == nil || !fallback || art.Path != ".agentflow/design.md" {
+		t.Fatalf("got (%+v, %v), want design.md fallback", art, fallback)
+	}
+
+	failedWithoutKnowledge := domain.Run{
+		Status: "failed",
+		Artifacts: []domain.Artifact{
+			{Name: "deliver.md", Path: "deliver.md", Content: "# Partial Deliver"},
+			{Name: "design.md", Path: "design.md", Content: "# Partial Design"},
+		},
+	}
+	art, _ = selectSettledRunKnowledgeArtifact(failedWithoutKnowledge)
+	if art != nil {
+		t.Fatalf("expected failed run without knowledge.md to return nil, got %+v", art)
 	}
 }

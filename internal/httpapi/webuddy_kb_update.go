@@ -5,11 +5,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"agentflow/internal/builtinagent"
+	"agentflow/internal/domain"
 	"agentflow/internal/webuddykb"
 
 	"github.com/gin-gonic/gin"
@@ -348,7 +351,7 @@ func (d *deps) runWebuddyKBBatchUpdate(ctx context.Context, actor, projectID str
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			pageReceipt, usedModel, errs := synthesizeAndCommitKBPage(ctx, svc, repoPath, actor, job)
+			pageReceipt, usedModel, errs := d.synthesizeAndCommitKBPage(ctx, svc, pid, repoPath, actor, job)
 			mu.Lock()
 			defer mu.Unlock()
 			if usedModel != "" && receipt.Model == "" {
@@ -382,7 +385,139 @@ func (d *deps) runWebuddyKBBatchUpdate(ctx context.Context, actor, projectID str
 	return receipt, nil
 }
 
-func synthesizeAndCommitKBPage(ctx context.Context, svc *webuddykb.Service, repoPath, actor string, job kbNextJob) (kbUpdatedPageReceipt, string, []string) {
+func (d *deps) resolveKBRunnerCandidate(projectID, actor string) (domain.User, domain.Runner, string) {
+	if d == nil || d.repo == nil {
+		return domain.User{}, domain.Runner{}, ""
+	}
+	if d.assistant == nil && d.kbRunnerComplete == nil {
+		return domain.User{}, domain.Runner{}, ""
+	}
+	tid := ""
+	if strings.TrimSpace(projectID) != "" {
+		tid = defaultTenantStore.projectTenant(strings.TrimSpace(projectID))
+	}
+	allowedForProject := func(u domain.User) bool {
+		if strings.TrimSpace(projectID) == "" || tid == "" || d.isPlatformAdminLogin(u.LoginName) {
+			return true
+		}
+		_, ok := defaultTenantStore.userTenantRole(tid, u.ID)
+		return ok
+	}
+
+	if a := strings.TrimSpace(actor); a != "" {
+		var actorUser domain.User
+		var foundActor bool
+		if u, ok := d.repo.UserByLoginName(a); ok {
+			actorUser = u
+			foundActor = true
+		} else if strings.HasPrefix(a, "user-") {
+			if uid, err := strconv.ParseInt(strings.TrimPrefix(a, "user-"), 10, 64); err == nil && uid > 0 {
+				actorUser, foundActor = d.repo.User(uid)
+			}
+		}
+		if foundActor && allowedForProject(actorUser) {
+			if machine, eng := scheduleAnyLoginRunner(d.repo, actorUser.ID, ""); machine.ID != "" {
+				return actorUser, machine, eng
+			}
+		}
+	}
+
+	seenUsers := map[int64]struct{}{}
+	for _, candidate := range d.repo.Runners() {
+		if candidate.Status != domain.RunnerStatusOnline || candidate.OwnerUserID <= 0 {
+			continue
+		}
+		if _, seen := seenUsers[candidate.OwnerUserID]; seen {
+			continue
+		}
+		seenUsers[candidate.OwnerUserID] = struct{}{}
+		u, ok := d.repo.User(candidate.OwnerUserID)
+		if !ok || !allowedForProject(u) {
+			continue
+		}
+		if machine, eng := scheduleAnyLoginRunner(d.repo, u.ID, ""); machine.ID != "" {
+			return u, machine, eng
+		}
+	}
+	return domain.User{}, domain.Runner{}, ""
+}
+
+func (d *deps) completeKBPrompt(ctx context.Context, projectID, actor, pageID, sysPrompt, userPrompt string, timeout time.Duration) (text, model string, fatalNoModel bool, err error) {
+	req := builtinagent.CompletionRequest{
+		SystemPrompt: sysPrompt,
+		UserPrompt:   userPrompt,
+		MaxTokens:    2400,
+		Temperature:  0.15,
+		Timeout:      timeout,
+	}
+	var res builtinagent.CompletionResult
+	if d != nil && d.kbBuiltinComplete != nil {
+		res = d.kbBuiltinComplete(ctx, req)
+	} else {
+		res = builtinagent.Default().Complete(ctx, req)
+	}
+	if res.Error == "" && strings.TrimSpace(res.Text) != "" {
+		return res.Text, res.Model, false, nil
+	}
+
+	u, runner, engine := d.resolveKBRunnerCandidate(projectID, actor)
+	if runner.ID == "" {
+		return "", res.Model, true, fmt.Errorf("内置模型调用失败: %s（且未找到在线个人执行机器可接力）", res.Error)
+	}
+
+	fullPrompt := sysPrompt + "\n\n" + userPrompt
+	runnerModelLabel := fmt.Sprintf("runner:%s/%s", runner.Name, engine)
+	runnerTimeout := 120 * time.Second
+	if timeout > runnerTimeout {
+		runnerTimeout = timeout
+	}
+	callCtx, cancel := context.WithTimeout(ctx, runnerTimeout)
+	defer cancel()
+
+	if d.kbRunnerComplete != nil {
+		raw, callErr := d.kbRunnerComplete(callCtx, u, runner, engine, fullPrompt)
+		if callErr != nil || strings.TrimSpace(raw) == "" {
+			if callErr == nil {
+				callErr = fmt.Errorf("返回内容为空")
+			}
+			return "", runnerModelLabel, false, fmt.Errorf("在线执行机器(%s/%s)调用失败: %v", runner.Name, engine, callErr)
+		}
+		return raw, runnerModelLabel, false, nil
+	}
+
+	root, mkErr := os.MkdirTemp("", "agentflow-kb-update-*")
+	if mkErr != nil {
+		return "", runnerModelLabel, false, mkErr
+	}
+	defer os.RemoveAll(root)
+
+	sess := &AgentToolSession{
+		ChatOwnerID:       u.ID,
+		ChatSessionID:     fmt.Sprintf("kb-%s-%d", strings.TrimSpace(pageID), time.Now().UnixNano()),
+		ExecutionRunnerID: runner.ID,
+		RuntimeMode:       domain.AssistantModePlatform,
+		runnerLogin:       true,
+	}
+	raw, _, callErr := runAssistantCLI(callCtx, assistantCLIRequest{
+		Prompt:       fullPrompt,
+		Model:        engine + ":" + assistantDefaultModel,
+		UserID:       u.ID,
+		SessionRoot:  root,
+		ReviewOnly:   true,
+		RunnerLogin:  true,
+		RemoteBinary: true,
+		Execute:      d.assistant.conversationExecutor(sess, root),
+	}, u, nil)
+	if callErr != nil || strings.TrimSpace(raw) == "" {
+		if callErr == nil {
+			callErr = fmt.Errorf("返回内容为空")
+		}
+		return "", runnerModelLabel, false, fmt.Errorf("在线执行机器(%s/%s)调用失败: %v", runner.Name, engine, callErr)
+	}
+	return raw, runnerModelLabel, false, nil
+}
+
+func (d *deps) synthesizeAndCommitKBPage(ctx context.Context, svc *webuddykb.Service, projectID, repoPath, actor string, job kbNextJob) (kbUpdatedPageReceipt, string, []string) {
 	secList := strings.Join(job.RequiredSections, "、")
 	sysPrompt := "你是严谨的代码知识库架构师，负责把源码上下文提炼成简洁、可信溯源的中文知识库页面。\n" +
 		"严格遵守以下输出格式（不要输出 JSON，不要用代码块包裹全文）：\n" +
@@ -410,21 +545,18 @@ func synthesizeAndCommitKBPage(ctx context.Context, svc *webuddykb.Service, repo
 	userPrompt := baseUserPrompt
 
 	for attempt := 0; attempt < 2; attempt++ {
-		res := builtinagent.Default().Complete(ctx, builtinagent.CompletionRequest{
-			SystemPrompt: sysPrompt,
-			UserPrompt:   userPrompt,
-			MaxTokens:    2400,
-			Temperature:  0.15,
-			Timeout:      75 * time.Second,
-		})
-		if res.Model != "" {
-			usedModel = res.Model
+		rawText, modelName, fatalNoModel, compErr := d.completeKBPrompt(ctx, projectID, actor, job.PageID, sysPrompt, userPrompt, 75*time.Second)
+		if modelName != "" {
+			usedModel = modelName
 		}
-		if res.Error != "" || strings.TrimSpace(res.Text) == "" {
-			lastErrs = []string{fmt.Sprintf("内置模型调用失败: %s", res.Error)}
+		if compErr != nil {
+			lastErrs = []string{compErr.Error()}
+			if fatalNoModel {
+				break
+			}
 			continue
 		}
-		gen, err := parseKBGeneratedPage(res.Text)
+		gen, err := parseKBGeneratedPage(rawText)
 		if err != nil {
 			lastErrs = []string{err.Error()}
 			userPrompt = baseUserPrompt + "\n\n上次输出格式校验失败：" + err.Error() + "\n请严格按 TITLE: / SUMMARY: / --- / ## 标题 纯文本格式重新输出（严禁使用代码块包裹全文，严禁输出 JSON）。"
