@@ -43,7 +43,7 @@ type NotificationReportRequest struct {
 }
 
 type NotificationDelivery struct {
-	ReportRequest string `json:"-" gorm:"type:text"`
+	ReportRequest string `json:"-" gorm:"type:longtext"`
 	ReportState   string `json:"reportState,omitempty" gorm:"size:32"`
 	ReportModel   string `json:"reportModel,omitempty" gorm:"size:191"`
 	ReportError   string `json:"reportError,omitempty" gorm:"size:255"`
@@ -62,7 +62,7 @@ type NotificationDelivery struct {
 	TargetID      string     `json:"-" gorm:"type:text"`
 	TargetType    string     `json:"targetType,omitempty" gorm:"size:16"`
 	TargetName    string     `json:"targetName" gorm:"size:255"`
-	Content       string     `json:"-" gorm:"type:text"`
+	Content       string     `json:"-" gorm:"type:longtext"`
 	Status        string     `json:"status" gorm:"size:40;index:idx_notification_due,priority:1"`
 	Attempts      int        `json:"attempts"`
 	Attempt       int        `json:"-"`

@@ -25,13 +25,13 @@ type BotInteraction struct {
 	SessionID      string    `json:"sessionId" gorm:"index;size:64"`
 	SenderID       string    `json:"senderId" gorm:"size:191"`
 	RequestID      string    `json:"-" gorm:"size:191"`
-	Content        string    `json:"content" gorm:"type:text"`
-	Quote          string    `json:"quote,omitempty" gorm:"type:text"`
+	Content        string    `json:"content" gorm:"type:longtext"`
+	Quote          string    `json:"quote,omitempty" gorm:"type:longtext"`
 	Action         string    `json:"action,omitempty" gorm:"size:32"`
 	CardTaskID     string    `json:"cardTaskId,omitempty" gorm:"size:128"`
 	DeliveryID     string    `json:"deliveryId,omitempty" gorm:"size:64"`
 	Status         string    `json:"status" gorm:"index:idx_bot_queue,priority:2;size:32"`
-	Reply          string    `json:"reply,omitempty" gorm:"type:text"`
+	Reply          string    `json:"reply,omitempty" gorm:"type:longtext"`
 	LastError      string    `json:"lastError,omitempty" gorm:"size:255"`
 	CreatedAt      time.Time `json:"createdAt" gorm:"index:idx_bot_queue,priority:3"`
 	UpdatedAt      time.Time `json:"updatedAt"`

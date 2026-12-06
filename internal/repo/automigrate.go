@@ -55,6 +55,48 @@ func autoMigrateIncremental(db *gorm.DB) error {
 			}
 		}
 	}
+	if db.Dialector.Name() == "mysql" {
+		if err := widenMySQLTextColumns(db); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// widenMySQLTextColumns upgrades legacy 64 KB MySQL TEXT columns that store
+// large markdown artifacts, diffs, prompts, or CLI stream payloads to LONGTEXT
+// so >64 KB deliverables never trigger Error 1406 and freeze an active SOP run.
+func widenMySQLTextColumns(db *gorm.DB) error {
+	targets := [][2]string{
+		{"run_artifacts", "content"},
+		{"runs", "input"},
+		{"runs", "human_context"},
+		{"run_events", "message"},
+		{"run_previews", "error_text"},
+		{"runner_task_events", "data"},
+		{"assistant_preferences", "instructions"},
+		{"bot_interactions", "content"},
+		{"bot_interactions", "quote"},
+		{"bot_interactions", "reply"},
+		{"notification_deliveries", "content"},
+		{"notification_deliveries", "report_request"},
+	}
+	for _, tc := range targets {
+		table, col := tc[0], tc[1]
+		var dataType string
+		err := db.Raw(
+			`SELECT LOWER(DATA_TYPE) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ? LIMIT 1`,
+			table, col,
+		).Scan(&dataType).Error
+		if err != nil || dataType == "" || dataType == "longtext" || dataType == "json" || dataType == "longblob" {
+			continue
+		}
+		if dataType == "text" || dataType == "mediumtext" || dataType == "tinytext" {
+			if err := db.Exec(fmt.Sprintf("ALTER TABLE `%s` MODIFY COLUMN `%s` LONGTEXT", table, col)).Error; err != nil {
+				return fmt.Errorf("widen %s.%s to LONGTEXT: %w", table, col, err)
+			}
+		}
+	}
 	return nil
 }
 

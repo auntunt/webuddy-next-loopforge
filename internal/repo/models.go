@@ -358,8 +358,8 @@ type runRow struct {
 	AdmissionState     string     `gorm:"column:admission_state;size:32"`
 	QueueEntered       *time.Time `gorm:"column:queue_entered_at;index:idx_runs_quota_bucket,priority:3"`
 	Revision           int        `gorm:"column:revision"`
-	Input              string     `gorm:"column:input;type:text"`
-	HumanContext       string     `gorm:"column:human_context;type:text"`
+	Input              string     `gorm:"column:input;type:longtext"`
+	HumanContext       string     `gorm:"column:human_context;type:longtext"`
 	CancelRequested    bool       `gorm:"column:cancel_requested"`
 	PauseRequested     bool       `gorm:"column:pause_requested"`
 	SandboxID          string     `gorm:"column:sandbox_id;size:64"`
@@ -402,7 +402,7 @@ type runEventRow struct {
 	EventID string     `gorm:"column:event_id;size:64"`
 	NodeID  string     `gorm:"column:node_id;size:64"`
 	Type    string     `gorm:"column:type;size:64"`
-	Message string     `gorm:"column:message;type:text"`
+	Message string     `gorm:"column:message;type:longtext"`
 	Payload []byte     `gorm:"column:payload;type:json"`
 	Ts      *time.Time `gorm:"column:ts"`
 }
@@ -436,7 +436,7 @@ type runArtifactRow struct {
 	SizeBytes     int64      `gorm:"column:size_bytes"`
 	SHA256        string     `gorm:"column:sha256;size:64"`
 	RepositoryDir string     `gorm:"column:repository_dir;size:128"`
-	Content       string     `gorm:"column:content;type:text"`
+	Content       string     `gorm:"column:content;type:longtext"`
 	Created       *time.Time `gorm:"column:created_at"`
 }
 
@@ -474,7 +474,7 @@ type runPreviewRow struct {
 	BackendURL        string     `gorm:"column:backend_url;size:1024"`
 	OwnerRunnerID     string     `gorm:"column:owner_runner_id;size:64"`
 	ScreenshotKey     string     `gorm:"column:screenshot_key;size:1024"`
-	ErrorText         string     `gorm:"column:error_text;type:text"`
+	ErrorText         string     `gorm:"column:error_text;type:longtext"`
 	UploadTokenHash   string     `gorm:"column:upload_token_hash;size:64"`
 	UploadMaxBytes    int64      `gorm:"column:upload_max_bytes"`
 	UploadExpiresAt   *time.Time `gorm:"column:upload_expires_at"`
@@ -580,7 +580,7 @@ type runnerTaskEventRow struct {
 	TaskID string     `gorm:"column:task_id;primaryKey;size:64"`
 	Seq    int64      `gorm:"column:seq;primaryKey"`
 	Type   string     `gorm:"column:type;size:32"`
-	Data   string     `gorm:"column:data;type:text"`
+	Data   string     `gorm:"column:data;type:longtext"`
 	Ts     *time.Time `gorm:"column:ts"`
 }
 
@@ -600,7 +600,7 @@ type assistantPreferenceRow struct {
 	ProactiveRoles bool       `gorm:"column:proactive_roles;not null;default:false"`
 	ProactiveSOPs  bool       `gorm:"column:proactive_sops;not null;default:false"`
 	SteerOnSend    bool       `gorm:"column:steer_on_send;not null;default:false"`
-	Instructions   string     `gorm:"column:instructions;type:text"`
+	Instructions   string     `gorm:"column:instructions;type:longtext"`
 	UpdatedAt      *time.Time `gorm:"column:updated_at"`
 }
 

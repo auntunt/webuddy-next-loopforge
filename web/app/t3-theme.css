@@ -608,3 +608,40 @@ pre.error-log {
   border-color: var(--text) !important;
   box-shadow: 0 0 0 1px var(--text) !important;
 }
+
+/* Fix artifact card text truncation/wrapping cleanly inside narrow 2-column primary pane */
+.t3-run-primary .node-artifact-card {
+  display: flex !important;
+  align-items: center !important;
+  gap: 10px !important;
+  text-align: left !important;
+  width: 100% !important;
+  padding: 10px 12px !important;
+  background: var(--bg-soft) !important;
+  border: 1px solid var(--line) !important;
+  border-radius: 8px !important;
+}
+
+.t3-run-primary .node-artifact-card > div {
+  flex: 1 1 auto !important;
+  min-width: 0 !important;
+  display: flex !important;
+  flex-direction: column !important;
+  gap: 2px !important;
+}
+
+.t3-run-primary .node-artifact-card b,
+.t3-run-primary .node-artifact-card span,
+.t3-run-primary .node-artifact-card small {
+  display: block !important;
+  overflow: hidden !important;
+  text-overflow: ellipsis !important;
+  white-space: nowrap !important;
+}
+
+.t3-run-primary .node-artifact-card > i {
+  flex-shrink: 0 !important;
+  font-style: normal !important;
+  font-size: 12px !important;
+  color: var(--muted) !important;
+}
