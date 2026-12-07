@@ -233,7 +233,7 @@ function Pull-PublishedImageWithMirror([hashtable]$Cfg, [string]$Policy = "missi
   $img = if ($Cfg.ContainsKey("WEBUDDY_IMAGE") -and $Cfg["WEBUDDY_IMAGE"]) {
     $Cfg["WEBUDDY_IMAGE"]
   } else {
-    "ghcr.io/auntunt/webuddy-next-loopforge:2.0.0"
+    "ghcr.io/auntunt/webuddy-next-loopforge:2.1.0"
   }
 
   if ($Policy -eq "missing") {

@@ -34,7 +34,7 @@ RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache
 FROM node:22-bookworm-slim
 ARG CODEBUDDY_PACKAGE=@tencent-ai/codebuddy-code@2.167.0
 ARG NPM_REGISTRY=
-RUN --mount=type=cache,target=/root/.npm apt-get update && apt-get install -y --no-install-recommends ca-certificates git openssh-client bash curl ripgrep chromium \
+RUN --mount=type=cache,target=/root/.npm apt-get update && apt-get install -y --no-install-recommends ca-certificates git openssh-client bash curl ripgrep chromium build-essential pkg-config unzip \
  && rm -rf /var/lib/apt/lists/* \
  && sh -ec 'if [ -n "$NPM_REGISTRY" ]; then export npm_config_registry="$NPM_REGISTRY"; fi; npm install -g --no-audit --no-fund @openai/codex@0.162.1 @deepseek-ai/dsh@0.2.2-rc.1 @wecom/cli@1.3.4 && wecom-cli --version && if [ -n "$CODEBUDDY_PACKAGE" ]; then npm install -g --no-audit --no-fund "$CODEBUDDY_PACKAGE"; fi'
 # A relocatable Python that sandboxes of images without python3 mount for the

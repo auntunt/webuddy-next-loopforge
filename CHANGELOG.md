@@ -2,6 +2,14 @@
 
 Platform releases use `vX.Y.Z` tags and publish `ghcr.io/tencent/loopforge`. LoopForge Local packages use `local-vX.Y.Z` tags and are published by manually running the `release-local` workflow.
 
+## 2.1.0 — Code Review 3.0, Multi-Forge PR Delivery, Lucide Icon System & Runner Hardening
+
+- **Code Review 3.0 & Post-Signoff Delivery Loop**: Added TMH static code-graph call relations (`↑callers`, entrypoints, tables) alongside independent LLM functional guidance and a side-by-side source/summary reader. Promoted the delivery action stepper card to the top once signed off, added local/archive delivery completion (`POST /api/codereview/reviews/:id/complete`), surfaced exact gate reasons cleanly, and fixed PR submission recovery & double-submit guards.
+- **Multi-Forge PR & Merge Support**: Added direct PR creation, review evidence posting, and one-click gated PR merge for **Gitea / Forgejo, GitBucket, GitLab, and Bitbucket** in addition to GitHub and Gongfeng.
+- **Self-Hosted Lucide Icon System & UI Overhaul**: Replaced emoji icons across `web/` with a CSP-safe self-hosted Lucide v1.88.0 SVG icon library (`web/app/icons.js`), introduced T3 Code monochrome dark/light theme tokens, a collapsible left-rail theme switch, and a 2-column Linear/T3 Code SOP Run inspector.
+- **KB, MySQL & Runner Reliability**: Widened large MySQL artifact storage to `LONGTEXT` and eliminated MySQL sort buffer exhaustion in runner task claims; added personal-runner fallback for KB synthesis, archive syncing to remote runners, host bind translation for Docker-in-Docker sandboxes, and Windows PowerShell 5.1 stderr handling fixes.
+- **Release Image Toolchain Fix**: Bundled `build-essential`, `pkg-config`, and `unzip` in the runtime image so `scripts/test-runtime-image.sh` C/C++/Make/archive checks pass reliably.
+
 ## Unreleased
 
 - On macOS `/bin/bash` 3.2, a missing local image or a failed automatic mirror pull no longer aborts `./start.sh` before the official image pull.
