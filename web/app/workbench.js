@@ -21,9 +21,13 @@ function openRunFromId(id,opts={}){
 function updateApprovalBadge(){
   const n=approvalItems().length;
   const badge=$('#approvalNavBadge');
-  if(!badge)return;
-  badge.hidden=!n;
-  badge.textContent=n||'';
+  if(badge){badge.hidden=!n;badge.textContent=n||'';}
+  if(typeof document!=='undefined'){
+    document.querySelectorAll('[data-review-hub-count="approvals"]').forEach(el=>{
+      el.hidden=!n;
+      el.textContent=n||'';
+    });
+  }
 }
 
 // ================= 个人凭证 =================

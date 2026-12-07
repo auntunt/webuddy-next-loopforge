@@ -276,6 +276,7 @@
       return;
     }
     host.innerHTML = renderDetail();
+    syncReviewHubCounts();
     bindDetailEvents(root);
   }
 
@@ -1420,6 +1421,13 @@
         '</div>' +
       '</div>';
 
+    const inlineSopOptionHTML = (gate.waiting && gate.nodeId && targetRunId && !gate.isStale && !isStale && !isAuthorSelfBlocked)
+      ? '<label class="wb-cr-inline-sop-opt">' +
+          '<input type="checkbox" id="wbCrAlsoApproveSOP" checked>' +
+          '<span>签收通过后同步放行关联 SOP 门禁「' + esc(gate.nodeName || '人工确认') + '」</span>' +
+        '</label>'
+      : '';
+
     const feedbackFormHTML =
       '<form id="wbFeedbackForm" class="wb-form" style="gap:8px">' +
         '<input type="hidden" name="decision" id="wbCrDecisionInput" value="approve">' +
@@ -1432,6 +1440,7 @@
             '<button type="submit" class="button ghost small" data-decision="request_changes" style="color:#ef4444;border-color:rgba(239,68,68,0.45)">' + ic('undo-2', 13) + ' 打回修改</button>' +
           '</div>' +
         '</div>' +
+        inlineSopOptionHTML +
         '<div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;font-size:11.5px;color:var(--muted,#94a3b8)">' +
           (blockingList.length > 0 ? '<button type="button" id="wbCrMarkAllFPBtn" style="border:none;background:none;color:#38bdf8;font-size:11.5px;cursor:pointer;padding:0">' + ic('check', 12) + ' 全部阻断项判为误报</button>' : '') +
           '<button type="button" id="wbCrToggleMissedBtn" style="border:none;background:none;color:#60a5fa;font-size:11.5px;cursor:pointer;padding:0">＋ 补充遗漏</button>' +
@@ -1483,13 +1492,16 @@
         '<button type="button" class="button ghost small" data-cr-action="copy-evidence-md">' + ic('clipboard-copy', 13) + ' 复制 PR 证据卡</button>' +
         (isRemotePRMode ? '<button type="button" class="button ghost small" data-cr-action="publish-pr-comment">' + ic('message-square', 13) + ' 回写 PR 评论</button>' : '') +
         '<button type="button" class="button ghost small" id="wbCrPublishSharedKB" data-cr-action="publish-shared-kb">' + ic('book-open', 13) + ' 存为团队知识</button>' +
+        (gate.waiting && gate.nodeId && targetRunId && !gate.isStale ? '<button type="button" class="button ghost small" id="wbCrDeliveryApprovalBtn" data-run-id="' + esc(targetRunId) + '" data-cr-run-id="' + esc(targetRunId) + '">' + ic('shield-check', 13) + ' 查看流程确认详情</button>' : '') +
         (r.issueId ? '<button type="button" class="button ghost small" id="wbCrOpenIssue">打开关联需求</button>' : '') +
         (targetRunId ? '<button type="button" class="button ghost small" id="wbCrOpenRun">打开关联运行</button>' : '') +
         (!isRemotePRMode ? '<button type="button" class="button ghost small" data-cr-action="bind-remote">' + ic('link-2', 13) + ' 绑定 Git 仓库开启 PR</button>' : '');
 
-      const approvalBtnHTML = gate.waiting
-        ? '<button type="button" class="button ghost small" id="wbCrDeliveryApprovalBtn" data-run-id="' + esc(targetRunId) + '" data-cr-run-id="' + esc(targetRunId) + '">放行关联 SOP →</button>'
-        : '';
+      const approvalBtnHTML = (gate.waiting && gate.nodeId && targetRunId && !gate.isStale)
+        ? '<button type="button" class="button primary small" id="wbCrApproveLinkedSOPBtn" data-run-id="' + esc(targetRunId) + '" data-node-id="' + esc(gate.nodeId) + '">' + ic('check-circle-2', 13) + ' 一键放行 SOP（' + esc(gate.nodeName || '人工门禁') + '）</button>'
+        : (gate.waiting && targetRunId
+            ? '<button type="button" class="button ghost small" id="wbCrDeliveryApprovalBtn" data-run-id="' + esc(targetRunId) + '" data-cr-run-id="' + esc(targetRunId) + '">查看流程确认</button>'
+            : '');
 
       let bodyHTML = '';
       if (isMerged) {
@@ -1764,6 +1776,21 @@
     );
   }
 
+  function syncReviewHubCounts() {
+    const crPending = (crState.reviews || []).filter(r =>
+      r && !r.mergedAt && !r.supersededBy && !['merged', 'superseded'].includes(String(r.effectiveStatus || '').toLowerCase())
+    ).length;
+    const apPending = typeof window.approvalItems === 'function' ? window.approvalItems().length : 0;
+    document.querySelectorAll('[data-review-hub-count="codereview"]').forEach(el => {
+      el.hidden = !crPending;
+      el.textContent = crPending || '';
+    });
+    document.querySelectorAll('[data-review-hub-count="approvals"]').forEach(el => {
+      el.hidden = !apPending;
+      el.textContent = apPending || '';
+    });
+  }
+
   function syncListItemAndKPI(review) {
     const root = document.getElementById('codereviewRoot');
     if (!root) return;
@@ -1781,6 +1808,7 @@
         }
       }
     }
+    syncReviewHubCounts();
   }
 
   function render() {
@@ -1792,6 +1820,16 @@
 
     root.innerHTML =
       '<div class="wb-page">' +
+        '<div class="wb-review-hub-tabs" role="tablist" aria-label="审查工作区">' +
+          '<button type="button" role="tab" class="wb-review-hub-tab is-active" data-review-hub="codereview" aria-selected="true">' +
+            '<span>代码审查</span>' +
+            '<span class="wb-review-hub-count" data-review-hub-count="codereview" hidden></span>' +
+          '</button>' +
+          '<button type="button" role="tab" class="wb-review-hub-tab" data-review-hub="approvals" aria-selected="false">' +
+            '<span>流程确认</span>' +
+            '<span class="wb-review-hub-count is-warn" data-review-hub-count="approvals" hidden></span>' +
+          '</button>' +
+        '</div>' +
         '<div class="wb-header">' +
           '<div><h1>代码审查</h1><p class="wb-subtitle">选好项目，点一下让 AI 自动检查最新代码改动。</p></div>' +
           '<div class="wb-actions">' +
@@ -1806,6 +1844,7 @@
           '<div id="wbCrDetailHost">' + renderDetail() + '</div>' +
         '</div>' +
       '</div>';
+    syncReviewHubCounts();
 
     root.querySelector('#wbCrToggleListBtn')?.addEventListener('click', ev => {
       crState.listCollapsed = !crState.listCollapsed;
@@ -1887,6 +1926,39 @@
         if (rid && typeof window.openApprovalForRun === 'function') window.openApprovalForRun(rid);
         else if (typeof window.switchView === 'function') window.switchView('approvals');
       });
+    });
+    root.querySelector('#wbCrApproveLinkedSOPBtn')?.addEventListener('click', async ev => {
+      const btn = ev.currentTarget;
+      const runId = btn.dataset.runId || '';
+      const nodeId = btn.dataset.nodeId || '';
+      if (!runId || !nodeId) return;
+      const origHTML = btn.innerHTML;
+      btn.disabled = true;
+      btn.innerHTML = ic('loader-2', 13, { spin: true }) + ' 放行中…';
+      try {
+        await reqJSON('/api/runs/' + encodeURIComponent(runId) + '/approve', {
+          method: 'POST',
+          body: JSON.stringify({ nodeId }),
+        });
+        invalidateReviewCache(crState.selectedId);
+        try {
+          const runs = await reqJSON('/api/runs');
+          if (Array.isArray(runs) && window.state && window.state.data) {
+            window.state.data.runs = runs;
+            if (typeof window.updateApprovalBadge === 'function') window.updateApprovalBadge();
+          }
+        } catch (_) {}
+        if (crState.selectedId) await selectReview(crState.selectedId, { force: true });
+        syncReviewHubCounts();
+        notify('已放行关联 SOP 门禁，流程继续执行');
+      } catch (err) {
+        notify((err && err.message) || '放行 SOP 门禁失败');
+      } finally {
+        if (document.body.contains(btn)) {
+          btn.disabled = false;
+          btn.innerHTML = origHTML;
+        }
+      }
     });
 
     const rereviewJobKey = (parentId) => {
@@ -3823,6 +3895,10 @@
             noteVal = '已通过站内代码审查工作台完成人工核对，确认无阻断风险，签收通过。';
           }
         }
+        const alsoApproveSOP = submitterDec === 'approve' && Boolean(fbForm.querySelector('#wbCrAlsoApproveSOP')?.checked);
+        const linkedGateRunId = (crState.linkedRun && crState.linkedRun.id) || (crState.detail && crState.detail.review && crState.detail.review.runId) || '';
+        const linkedGateInfo = inspectApprovalGate(crState.linkedRun, crState.detail && crState.detail.review);
+        const linkedGateNodeId = linkedGateInfo.nodeId || '';
         const submitBtns = [...fbForm.querySelectorAll('button[type="submit"]')];
         const activeBtn = (e.submitter && submitBtns.includes(e.submitter)) ? e.submitter : submitBtns[0];
         const origBtnHTML = activeBtn ? activeBtn.innerHTML : '';
@@ -3842,6 +3918,26 @@
               note: noteVal,
             }),
           });
+          let sopReleasedInline = false;
+          let sopReleaseErr = '';
+          if (alsoApproveSOP && linkedGateRunId && linkedGateNodeId) {
+            try {
+              await reqJSON('/api/runs/' + encodeURIComponent(linkedGateRunId) + '/approve', {
+                method: 'POST',
+                body: JSON.stringify({ nodeId: linkedGateNodeId, context: noteVal }),
+              });
+              sopReleasedInline = true;
+              try {
+                const runs = await reqJSON('/api/runs');
+                if (Array.isArray(runs) && window.state && window.state.data) {
+                  window.state.data.runs = runs;
+                  if (typeof window.updateApprovalBadge === 'function') window.updateApprovalBadge();
+                }
+              } catch (_) {}
+            } catch (sopErr) {
+              sopReleaseErr = (sopErr && sopErr.message) || 'SOP 放行失败';
+            }
+          }
           clearJudgeDraft();
           invalidateReviewCache(crState.selectedId);
           crState.flashDecisionBanner = true;
@@ -3869,7 +3965,11 @@
               return a && a !== String(lr.writer || '').toLowerCase() && a !== String(lr.createdBy || '').toLowerCase();
             });
             const lCanDeliver = ld ? !!ld.gatePassed : Boolean(!lr.mergedAt && !lStale && !lr.supersededBy && !lUncovered && lr.verdict === 'pass' && lHasPeer && (lr.blocking || []).length === 0);
-            if (lCanDeliver) {
+            if (sopReleasedInline) {
+              notify('复核签收通过，并已同步放行关联 SOP 门禁！');
+            } else if (sopReleaseErr) {
+              notify('复核签收已保存，但关联 SOP 门禁放行失败：' + sopReleaseErr);
+            } else if (lCanDeliver) {
               const modeAction = (ld && ld.deliveryMode === 'remote_pr') ? '提交并合并 PR' : '下载 Patch 或确认本地交付完结';
               notify('复核签收通过！交付门禁已解锁，可在顶部操作栏直接' + modeAction);
             } else if (lUncovered || lr.verdict === 'unknown') {
@@ -3903,6 +4003,7 @@
     }
   }
 
+  window.wbReviewStatusBadge = reviewStatusBadge;
   window.loadCodeReviewView = loadCodeReviewView;
   window.openWebuddyCodeReview = async function (reviewId) {
     crState.selectedId = reviewId || '';

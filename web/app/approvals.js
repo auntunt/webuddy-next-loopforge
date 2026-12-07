@@ -40,23 +40,51 @@ function webuddyReviewStaleInfo(r,rev){
   const isStale=Boolean(latestGateTs>0&&revTs>0&&revTs<latestGateTs);
   return {isStale,latestGateTs,revTs};
 }
+function webuddyReviewBadgeMeta(rev){
+  if(!rev)return {cls:'unknown',label:'待人工核对',tone:'neutral'};
+  const eff=String(rev.effectiveStatus||'').toLowerCase();
+  const hDec=String(rev.humanDecision||'').toLowerCase();
+  const blockingLen=Array.isArray(rev.blocking)?rev.blocking.length:0;
+  const verdict=String(rev.verdict||'').toLowerCase();
+  if(eff==='merged'||rev.mergedAt){
+    const label=(rev.deliveredPr&&rev.deliveredPr!=='local-delivered')?'已合并':'已交付';
+    return {cls:'pass',label,tone:'pass'};
+  }
+  if(eff==='superseded'||rev.supersededBy){
+    return {cls:'unknown',label:'已取代',tone:'neutral'};
+  }
+  if(eff==='changes_requested'||hDec==='request_changes'){
+    return {cls:'fail',label:'已打回',tone:'fail'};
+  }
+  if(eff==='approved'||rev.humanSignedOff||hDec==='approve'){
+    return {cls:'pass',label:'已签收',tone:'pass'};
+  }
+  if(eff==='fail'||verdict==='fail'||blockingLen>0){
+    return {cls:'fail',label:blockingLen>0?`阻断 ${blockingLen} 项`:'阻断',tone:'fail'};
+  }
+  if(eff==='pass'||verdict==='pass'){
+    return {cls:'pass',label:'AI 通过',tone:'pass'};
+  }
+  return {cls:'unknown',label:'待人工核对',tone:'neutral'};
+}
 function webuddyApprovalReviewHTML(r,issue,title){
   const rev=webuddyReviewMatchForRun(r,issue,state.webuddyReviews||[]);
   if(!rev){
     return `<div class="wb-finding-card wb-ap-review-box" style="margin-bottom:10px;border-style:dashed"><div class="wb-item-top"><span style="font-size:12.5px;color:var(--muted)">关联代码审查证据：当前运行尚未关联代码审查记录</span><button type="button" class="button ghost small" data-wb-new-review-run="${escapeHTML(r.id)}" data-wb-new-review-issue="${escapeHTML(issue?.id||'')}" data-wb-new-review-title="${escapeHTML(title||'')}">为此运行发起代码审查</button></div></div>`;
   }
   const stale=webuddyReviewStaleInfo(r,rev);
-  const badge=rev.verdict==='pass'?'pass':rev.verdict==='fail'?'fail':'unknown';
-  const verdictLabel=rev.verdict==='pass'?'审查通过':rev.verdict==='fail'?`阻断 ${(rev.blocking||[]).length} 项`:'待核实';
-  const baseShort=(rev.baseCommit||'').slice(0,10)||'—';
-  const headShort=(rev.headCommit||'').slice(0,10)||'—';
-  const diffShort=(rev.diffSha256||'').slice(0,12)||'—';
-  const bindShort=(rev.binding||'').slice(0,12)||'—';
-  const borderColor=stale.isStale?'rgba(245,158,11,0.6)':rev.verdict==='fail'?'rgba(239,68,68,0.5)':'rgba(16,185,129,0.4)';
+  const meta=webuddyReviewBadgeMeta(rev);
+  const borderColor=stale.isStale
+    ?'rgba(245,158,11,0.6)'
+    :meta.tone==='fail'
+      ?'rgba(239,68,68,0.5)'
+      :meta.tone==='pass'
+        ?'rgba(16,185,129,0.4)'
+        :'var(--line, rgba(148,163,184,0.35))';
   return `<div class="wb-finding-card wb-ap-review-box" style="margin-bottom:10px;border-color:${borderColor}">`+
     `<div class="wb-item-top">`+
-      `<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap"><strong style="font-size:12.5px">代码审查：${escapeHTML(rev.title)}</strong><span class="wb-badge ${badge}">${verdictLabel}</span>${stale.isStale?'<span class="wb-badge fail">已过期</span>':''}</div>`+
-      `<div class="wb-actions">${stale.isStale?`<button type="button" class="button primary small" data-wb-new-review-run="${escapeHTML(r.id)}" data-wb-new-review-issue="${escapeHTML(issue?.id||'')}" data-wb-new-review-title="${escapeHTML(rev.title.replace(/（返工复审）$/,'')+'（返工复审）')}">重新审查</button>`:''}<button type="button" class="button ghost small" data-wb-open-review="${escapeHTML(rev.id)}">看详情</button></div>`+
+      `<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap"><strong style="font-size:12.5px">代码审查：${escapeHTML(rev.title)}</strong><span class="wb-badge ${meta.cls}">${meta.label}</span>${stale.isStale?'<span class="wb-badge fail">已过期</span>':''}</div>`+
+      `<div class="wb-actions">${stale.isStale?`<button type="button" class="button primary small" data-wb-new-review-run="${escapeHTML(r.id)}" data-wb-new-review-issue="${escapeHTML(issue?.id||'')}" data-wb-new-review-title="${escapeHTML(rev.title.replace(/（返工复审）$/,'')+'（返工复审）')}">重新审查</button>`:''}<button type="button" class="button ghost small" data-wb-open-review="${escapeHTML(rev.id)}">去代码审查</button></div>`+
     `</div>`+
     (stale.isStale?`<div style="font-size:12px;color:#b45309;margin-top:4px">${window.wbIcon?wbIcon('alert-triangle',13):''} 代码有新改动，请点右侧重新审查。</div>`:'')+
   `</div>`;
@@ -80,32 +108,20 @@ window.openApprovalForRun=async function(runId){
     toast('未在当前「待我确认」中找到该运行的等待节点（可能已处理或尚未到达人工确认）','err');
   }
 };
-async function renderWebuddyReviewApprovals(waitingRuns){
+async function renderWebuddyReviewApprovals(_waitingRuns){
   const host=$('#webuddyReviewApprovals');
-  if(!host)return;
-  try{
+  if(host){
+    host.innerHTML='';
+    host.hidden=true;
+  }
+  if(typeof document!=='undefined'){
     const reviews=Array.isArray(state.webuddyReviews)?state.webuddyReviews:[];
-    if(!reviews.length){host.innerHTML='';return}
-    host.innerHTML=`<div class="wb-panel"><div class="wb-item-top" style="margin-bottom:10px"><div><h3 style="margin:0">代码审查记录（${reviews.length}）</h3><p class="wb-subtitle" style="margin:2px 0 0">审批请点上方卡片，这里仅看审查结果。</p></div><button type="button" class="button ghost small" id="wbApOpenCR">去代码审查</button></div><div style="display:flex;flex-direction:column;gap:8px">${reviews.slice(0,8).map(r=>{
-      const badge=r.verdict==='pass'?'pass':r.verdict==='fail'?'fail':'unknown';
-      const label=r.verdict==='pass'?'审查通过':r.verdict==='fail'?`阻断 ${(r.blocking||[]).length} 项`:'待核实';
-      const wr=webuddyMatchWaitingRunForReview(r,waitingRuns);
-      const stale=wr?webuddyReviewStaleInfo(wr,r).isStale:false;
-      const linkMeta=(r.issueId?`关联需求 ${escapeHTML(r.issueId)}`:r.runId?`关联运行 ${escapeHTML(r.runId.slice(0,12))}`:'独立审查');
-      const gateTag=wr?(stale?'<span class="wb-badge fail">旧版本已过期</span>':'<span class="wb-badge info">上方待确认</span>'):`<span class="wb-badge unknown">${r.issueId||r.runId?'未到人工确认':'独立记录'}</span>`;
-      const actionBtn=wr
-        ?`<button type="button" class="button primary small" data-wb-focus-run="${escapeHTML(wr.id)}">定位到上方确认项 ↑</button><button type="button" class="button ghost small" data-wb-open-review="${escapeHTML(r.id)}">查看审查</button>`
-        :`<button type="button" class="button ghost small" data-wb-open-review="${escapeHTML(r.id)}">查看审查详情</button>`;
-      return `<div class="wb-finding-card" style="flex-direction:row;align-items:center;justify-content:space-between;gap:12px"><div><div style="font-size:13px;font-weight:600">${escapeHTML(r.title)}</div><div class="wb-meta"><span>${linkMeta}</span><span>${escapeHTML(r.writer)} → ${escapeHTML(r.reviewer)}</span><span>${r.totalParts} 批</span></div></div><div class="wb-actions">${gateTag}<span class="wb-badge ${badge}">${label}</span>${actionBtn}</div></div>`;
-    }).join('')}</div></div>`;
-    host.querySelector('#wbApOpenCR')?.addEventListener('click',()=>switchView('codereview'));
-    host.querySelectorAll('[data-wb-focus-run]').forEach(btn=>btn.addEventListener('click',()=>{
-      focusApprovalRunCard(btn.dataset.wbFocusRun);
-    }));
-    host.querySelectorAll('[data-wb-open-review]').forEach(btn=>btn.addEventListener('click',()=>{
-      if(typeof window.openWebuddyCodeReview==='function')window.openWebuddyCodeReview(btn.dataset.wbOpenReview);
-    }));
-  }catch(_){host.innerHTML=''}
+    const crPending=reviews.filter(r=>r&&!r.mergedAt&&!r.supersededBy&&!['merged','superseded'].includes(String(r.effectiveStatus||'').toLowerCase())).length;
+    document.querySelectorAll('[data-review-hub-count="codereview"]').forEach(el=>{
+      el.hidden=!crPending;
+      el.textContent=crPending||'';
+    });
+  }
 }
 
 // ================= 待办验收 =================

@@ -1836,7 +1836,7 @@ function setSettingsSidebarExpanded(expanded){
     });
   }
 }
-function viewTitles(){return {management:'设置',collaboration:'Webuddy 工作台',issues:'需求列表',aiSchedules:'定时任务',bots:'通道管理',assistant:'AI 助手',runs:'运行记录',approvals:'待我确认',codereview:'代码审查',autotest:'自动化测试',knowledgebase:'知识库',onboarding:'环境接入',sops:'流程模板',flow:'流程设计',agents:'角色定义',mcp:'能力资产',rules:'能力资产',skills:'能力资产',dockerfiles:'环境资产',environments:'环境资产',sandboxes:'环境资产',observability:'统计',projects:'项目配置',platform:'平台管理',runners:'执行机器',settings:'个人配置',access:'MCP 接入与访问密钥',guide:'MCP 接入与访问密钥'}}
+function viewTitles(){return {management:'设置',collaboration:'Webuddy 工作台',issues:'需求列表',aiSchedules:'定时任务',bots:'通道管理',assistant:'AI 助手',runs:'运行记录',approvals:'审查 · 流程确认',codereview:'审查',autotest:'自动化测试',knowledgebase:'知识库',onboarding:'环境接入',sops:'流程模板',flow:'流程设计',agents:'角色定义',mcp:'能力资产',rules:'能力资产',skills:'能力资产',dockerfiles:'环境资产',environments:'环境资产',sandboxes:'环境资产',observability:'统计',projects:'项目配置',platform:'平台管理',runners:'执行机器',settings:'个人配置',access:'MCP 接入与访问密钥',guide:'MCP 接入与访问密钥'}}
 // 设置侧栏只列一级入口；被合并进同一页的子视图（能力资产、环境资产的类型 Tab，
 // 从流程模板打开的流程设计）按 data-nav-match 高亮它们所属的入口。
 function settingsNavMatches(btn,name){return btn.dataset.view===name||String(btn.dataset.navMatch||'').split(/\s+/).includes(name)}
@@ -2009,7 +2009,7 @@ function switchView(name){
   state.currentView=name;
   if(name!=='runs')stopQueuedRunRefresh();
   $$('.nav[data-view]').forEach(n=>n.classList.toggle('active',settingsNavMatches(n,name)));
-  $$('.nav[data-nav-match]').forEach(n=>n.classList.toggle('active',n.dataset.navMatch===name));
+  $$('.nav[data-nav-match]:not([data-view])').forEach(n=>n.classList.toggle('active',String(n.dataset.navMatch||'').split(/\s+/).includes(name)));
   syncAssetTypeTabs(name);
   $$('.view').forEach(v=>v.classList.remove('active'));
   $(`#${target}View`).classList.add('active');
@@ -2131,7 +2131,7 @@ function renderAll(){renderUserBadge();renderPlatformNav();renderObsTabs();rende
     const lbl=document.getElementById('railModeLabel');
     const btn=document.getElementById('railModeToggle');
     if(lbl)lbl.textContent=isSimple?'专业版':'极简版';
-    if(btn)btn.setAttribute('data-tooltip',isSimple?'切换为研发专业模式（显示 SOP、代码审查、自动化测试与团队管理）':'切回极简模式（像 ChatGPT 一样清爽）');
+    if(btn)btn.setAttribute('data-tooltip',isSimple?'切换为研发专业模式（显示流程、统计与团队管理）':'切回极简模式（像 ChatGPT 一样清爽）');
     try{localStorage.setItem(KEY,isSimple?'simple':'pro')}catch(_){}
     document.querySelectorAll('iframe').forEach(fr=>{
       try{fr.contentWindow?.postMessage({type:'webuddy-ui-mode',mode:isSimple?'simple':'pro'},location.origin)}catch(_){}
@@ -2148,5 +2148,11 @@ function renderAll(){renderUserBadge();renderPlatformNav();renderObsTabs();rende
     const next=document.body.classList.contains('wb-simple-mode')?'pro':'simple';
     applyMode(next);
     if(typeof toast==='function')toast(next==='pro'?'已切换至研发专业模式':'已切换至极简模式（清爽无黑话）','ok');
+  });
+  document.addEventListener('click',ev=>{
+    const tab=ev.target instanceof Element?ev.target.closest('[data-review-hub]'):null;
+    if(!tab)return;
+    const target=tab.dataset.reviewHub;
+    if(target==='codereview'||target==='approvals')switchView(target);
   });
 })();
