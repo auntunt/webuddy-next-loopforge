@@ -1099,10 +1099,15 @@
       const srcBr = (delivery && delivery.sourceBranch) || ((crState.linkedRun && crState.linkedRun.repository && crState.linkedRun.repository.workBranch) || '');
       const tgtBr = (delivery && delivery.targetBranch) || 'main';
 
+      const nextUnmergedRev = (crState.reviews || []).find(item => item && item.id !== r.id && !item.mergedAt && !item.supersededBy);
+      const nextReviewBtnHTML = nextUnmergedRev
+        ? '<button type="button" class="button ghost small" data-cr-action="next-review" data-review-id="' + esc(nextUnmergedRev.id) + '">查看下一条待审 →</button>'
+        : '';
+
       const s1State = isRejected ? 'blocked' : (r.verdict === 'pass' ? 'done' : 'active');
-      const s2State = isRejected ? 'blocked' : ((gatePassed && (hasCurrentFb || !isAuthorSelfBlocked)) ? 'done' : 'active');
-      const s3State = (isMerged || deliveredPRUrl) ? 'done' : (canExportPatch ? 'active' : 'locked');
-      const s4State = isMerged ? 'done' : ((isRemotePRMode && canMergePR) ? 'active' : 'locked');
+      const s2State = isRejected ? 'blocked' : ((gatePassed && (hasCurrentFb || !isAuthorSelfBlocked)) ? 'done' : ((hasCurrentFb || selfCurrentFbs.length > 0) ? 'active' : 'active'));
+      const s3State = isMerged ? 'done' : (deliveredPRUrl ? 'done' : (canExportPatch ? 'active' : 'locked'));
+      const s4State = isMerged ? 'done' : (gatePassed ? 'active' : 'locked');
       const pill = (label, st) => '<span class="wb-cr-step-pill is-' + st + '">' + label + '</span>';
 
       const overflowItems =
@@ -1121,11 +1126,16 @@
 
       let bodyHTML = '';
       if (isMerged) {
+        const isLocalDone = deliveredPRUrl === 'local-delivered';
+        const doneText = isLocalDone
+          ? ' 本次变更已完成本地交付并完结，关联需求已自动关闭'
+          : ' 本次变更已合入主分支，关联需求已自动完结交付';
         bodyHTML =
           '<div class="wb-cr-unified-row">' +
-            '<div style="color:#10b981;font-weight:600;font-size:13.5px">' + ic('git-merge', 14) + ' 本次变更已合入主分支，关联需求已自动完结交付</div>' +
+            '<div style="color:#10b981;font-weight:600;font-size:13.5px">' + ic(isLocalDone ? 'check-circle-2' : 'git-merge', 14) + doneText + '</div>' +
             '<div class="wb-actions">' +
               (deliveredPRUrl && deliveredPRUrl.startsWith('http') ? '<a class="button primary small" href="' + esc(deliveredPRUrl) + '" target="_blank" rel="noopener" style="text-decoration:none">查看 PR ' + ic('external-link', 12) + '</a>' : '') +
+              nextReviewBtnHTML +
               approvalBtnHTML +
             '</div>' +
           '</div>';
@@ -1153,39 +1163,52 @@
       } else if (gatePassed) {
         const latestFb = qualifyingFbs[0] || selfCurrentFbs[0] || null;
         const signoffText = latestFb
-          ? (ic('check-circle-2', 14) + ' ' + esc(latestFb.actor) + (isSoloMode ? ' 已签收放行' : ' 已独立复核通过'))
+          ? (ic('check-circle-2', 14) + ' ' + esc(latestFb.actor) + (isSoloMode ? ' 已签收通过' : ' 已独立复核通过'))
           : (ic('check-circle-2', 14) + ' 审查与门禁已全部就绪');
         if (isRemotePRMode) {
-          const branchText = '<code>' + esc(srcBr || '当前工作分支') + '</code> → <code>' + esc(tgtBr) + '</code>';
-          if (deliveredPRUrl) {
+          if (deliveredPRUrl && deliveredPRUrl !== 'local-delivered') {
+            const branchText = '<code>' + esc(srcBr || '当前工作分支') + '</code> → <code>' + esc(tgtBr) + '</code>';
             const prLinkHTML = deliveredPRUrl.startsWith('http')
               ? '<a href="' + esc(deliveredPRUrl) + '" target="_blank" rel="noopener" style="color:#60a5fa;text-decoration:none;font-weight:600">查看 PR ' + ic('external-link', 12) + '</a>'
               : '<code>' + esc(deliveredPRUrl) + '</code>';
             bodyHTML =
               '<div class="wb-cr-unified-row">' +
-                '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:13px">' +
-                  '<strong style="color:#10b981">' + signoffText + '</strong>' +
-                  '<span class="wb-badge info">' + esc(providerLabel) + '</span>' +
-                  '<span><code>' + esc(remoteRepoName || '-') + '</code> · ' + branchText + '</span>' +
-                  prLinkHTML +
+                '<div style="display:flex;flex-direction:column;gap:4px">' +
+                  '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:13px">' +
+                    '<strong style="color:#10b981">' + signoffText + '</strong>' +
+                    '<span class="wb-badge info">' + esc(providerLabel) + '</span>' +
+                    '<span><code>' + esc(remoteRepoName || '-') + '</code> · ' + branchText + '</span>' +
+                    prLinkHTML +
+                  '</div>' +
+                  '<div style="font-size:12px;color:var(--muted,#94a3b8)">PR 已创建并附带审查凭证，下一步：确认合并到主分支并完结本次需求</div>' +
                 '</div>' +
                 '<div class="wb-actions">' +
-                  '<button type="button" class="button primary small" id="wbCrMergePR" data-cr-action="merge">' + ic('git-merge', 13) + ' 合并 PR 到 ' + esc(tgtBr) + '</button>' +
+                  '<button type="button" class="button primary small" id="wbCrMergePR" data-cr-action="merge">' + ic('git-merge', 13) + ' 确认合并 PR 到 ' + esc(tgtBr) + '</button>' +
                   '<button type="button" class="button ghost small" data-cr-action="publish-pr-comment">' + ic('message-square', 13) + ' 同步证据到 PR 评论</button>' +
                   approvalBtnHTML +
                 '</div>' +
               '</div>';
           } else {
             bodyHTML =
-              '<div class="wb-cr-unified-row">' +
-                '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:13px">' +
-                  '<strong style="color:#10b981">' + signoffText + '</strong>' +
-                  '<span class="wb-badge info">' + esc(providerLabel) + '</span>' +
-                  '<span><code>' + esc(remoteRepoName || '-') + '</code> · ' + branchText + '</span>' +
+              '<div class="wb-cr-unified-row" style="align-items:flex-end">' +
+                '<div style="display:flex;flex-direction:column;gap:6px;flex:1;min-width:260px">' +
+                  '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:13px">' +
+                    '<strong style="color:#10b981">' + signoffText + '</strong>' +
+                    '<span class="wb-badge info">' + esc(providerLabel) + '</span>' +
+                    '<code>' + esc(remoteRepoName || '-') + '</code>' +
+                  '</div>' +
+                  '<div style="font-size:12px;color:var(--muted,#94a3b8)">下一步：确认工作分支并一键提交 PR（自动推送分支并附带审查凭证），或直接一键合并。</div>' +
+                  '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:12px">' +
+                    '<span style="color:var(--muted,#94a3b8)">分支</span>' +
+                    '<input type="text" id="wbCrDeliverSrcBranch" class="input" value="' + esc(srcBr) + '" placeholder="源分支名（例如 feature/fix-1）" style="width:170px;height:28px;font-size:12px;padding:2px 8px">' +
+                    '<span>→</span>' +
+                    '<input type="text" id="wbCrDeliverTgtBranch" class="input" value="' + esc(tgtBr) + '" placeholder="main" style="width:110px;height:28px;font-size:12px;padding:2px 8px">' +
+                  '</div>' +
                 '</div>' +
                 '<div class="wb-actions">' +
                   '<button type="button" class="button primary small" id="wbCrDeliverPR" data-cr-action="deliver">' + ic('git-pull-request', 13) + ' 提交 PR（附审查凭证）</button>' +
-                  '<button type="button" class="button ghost small" id="wbCrMergePR" data-cr-action="merge">' + ic('git-merge', 13) + ' 一键合并到 ' + esc(tgtBr) + '</button>' +
+                  '<button type="button" class="button ghost small" id="wbCrMergePR" data-cr-action="merge">' + ic('git-merge', 13) + ' 一键提交并合并到 ' + esc(tgtBr) + '</button>' +
+                  '<button type="button" class="button ghost small" data-cr-action="complete-local">' + ic('check-circle-2', 13) + ' 仅标记已交付完结</button>' +
                   approvalBtnHTML +
                 '</div>' +
               '</div>';
@@ -1193,12 +1216,16 @@
         } else {
           bodyHTML =
             '<div class="wb-cr-unified-row">' +
-              '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:13px">' +
-                '<strong style="color:#10b981">' + signoffText + '</strong>' +
-                '<span style="font-size:12px;color:var(--muted,#94a3b8)">当前为本地/压缩包仓库（支持下载 Patch 或绑定 GitHub / Gitea / GitBucket / GitLab / Bitbucket 开启 PR）</span>' +
+              '<div style="display:flex;flex-direction:column;gap:4px">' +
+                '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:13px">' +
+                  '<strong style="color:#10b981">' + signoffText + '</strong>' +
+                  '<span class="wb-badge unknown">本地/压缩包仓库</span>' +
+                '</div>' +
+                '<div style="font-size:12px;color:var(--muted,#94a3b8)">签收已通过！当前仓库未绑定远端 Git，下一步可下载 Patch、直接确认本地交付完结，或绑定远端仓库提交 PR。</div>' +
               '</div>' +
               '<div class="wb-actions">' +
-                '<button type="button" class="button primary small" data-cr-action="export-patch">' + ic('download', 13) + ' 下载已签收 Patch</button>' +
+                '<button type="button" class="button primary small" data-cr-action="complete-local">' + ic('check-circle-2', 13) + ' 确认本地交付并完结</button>' +
+                '<button type="button" class="button ghost small" data-cr-action="export-patch">' + ic('download', 13) + ' 下载已签收 Patch</button>' +
                 '<button type="button" class="button ghost small" data-cr-action="bind-remote">' + ic('link-2', 13) + ' 绑定 Git 仓库开启 PR</button>' +
                 approvalBtnHTML +
               '</div>' +
@@ -1216,6 +1243,23 @@
             '</div>' +
           '</div>' +
           '<details style="margin-top:8px"><summary style="cursor:pointer;font-size:11.5px;color:var(--muted,#94a3b8)">展开操作表单（可由复核人提交） ▾</summary><div style="margin-top:8px">' + feedbackFormHTML + '</div></details>';
+      } else if (hasCurrentFb || selfCurrentFbs.length > 0) {
+        const latestFb = qualifyingFbs[0] || selfCurrentFbs[0] || null;
+        const missingRepoBinding = !r.repoPath || !r.baseCommit || r.baseCommit === 'manual-diff' || !r.headCommit;
+        const recoveryActions =
+          (hasUncovered || r.verdict === 'unknown' ? '<button type="button" class="button primary small" data-cr-action="rerun">' + rerunLabel + '</button>' : '') +
+          (missingRepoBinding ? '<button type="button" class="button primary small" data-cr-action="open-new-review">' + ic('play', 13) + ' 基于代码仓库发起新审查</button>' : '') +
+          (canExportPatch ? '<button type="button" class="button ghost small" data-cr-action="export-patch">' + ic('download', 13) + ' 下载 Patch</button>' : '') +
+          approvalBtnHTML;
+        bodyHTML =
+          '<div class="wb-cr-unified-row">' +
+            '<div style="display:flex;flex-direction:column;gap:4px;flex:1;min-width:240px">' +
+              '<div style="color:#f59e0b;font-size:13px"><strong>' + ic('alert-triangle', 13) + ' 已记录 ' + esc(latestFb ? latestFb.actor : '你') + ' 的签收，但交付门禁暂未解锁</strong></div>' +
+              '<div style="font-size:12.5px;color:var(--fg,#cbd5e1)">' + esc(deliveryReason || '请按提示补齐前置条件后再发起 PR / 交付。') + '</div>' +
+            '</div>' +
+            '<div class="wb-actions">' + recoveryActions + '</div>' +
+          '</div>' +
+          '<details style="margin-top:8px"><summary style="cursor:pointer;font-size:11.5px;color:var(--muted,#94a3b8)">补充一条新的复核意见 ▾</summary><div style="margin-top:8px">' + feedbackFormHTML + '</div></details>';
       } else {
         bodyHTML = feedbackFormHTML;
       }
@@ -1247,9 +1291,9 @@
               '<span class="wb-cr-step-arrow">→</span>' +
               pill('② 签收', s2State) +
               '<span class="wb-cr-step-arrow">→</span>' +
-              pill(isRemotePRMode ? '③ 提交 PR' : '③ 导出 Patch', s3State) +
+              pill(isRemotePRMode ? '③ 提交 PR' : '③ 导出/交付', s3State) +
               '<span class="wb-cr-step-arrow">→</span>' +
-              pill('④ 合并', s4State) +
+              pill(isRemotePRMode ? '④ 合并' : '④ 完结', s4State) +
             '</div>' +
             '<div style="display:flex;align-items:center;gap:8px">' +
               '<span class="wb-badge info" style="font-size:11px">' + (isSoloMode ? '单人空间' : '团队复核') + '</span>' +
@@ -1265,12 +1309,14 @@
       );
     })();
 
+    const promoteActionTop = Boolean(isMerged || isRejected || gatePassed || isAuthorSelfBlocked || hasCurrentFb || selfCurrentFbs.length > 0);
     return (
       '<div style="display:flex;flex-direction:column;gap:12px">' +
         supersededBannerHTML +
         staleBannerHTML +
+        (promoteActionTop ? unifiedActionCardHTML : '') +
         focusedReviewWorkbenchHTML +
-        unifiedActionCardHTML +
+        (promoteActionTop ? '' : unifiedActionCardHTML) +
 
         '<details class="wb-panel" style="cursor:default">' +
           '<summary style="cursor:pointer;font-weight:700;font-size:13.5px;display:flex;align-items:center;justify-content:space-between">' +
@@ -2682,22 +2728,46 @@
       btn.addEventListener('click', handleExportPatch);
     });
 
+    const readBranchInputs = () => {
+      const del = (crState.detail && crState.detail.delivery) || {};
+      const srcEl = root.querySelector('#wbCrDeliverSrcBranch');
+      const tgtEl = root.querySelector('#wbCrDeliverTgtBranch');
+      const sourceBranch = String((srcEl ? srcEl.value : '') || del.sourceBranch || (crState.linkedRun && crState.linkedRun.repository && crState.linkedRun.repository.workBranch) || '').trim();
+      const targetBranch = String((tgtEl ? tgtEl.value : '') || del.targetBranch || '').trim();
+      return { sourceBranch, targetBranch };
+    };
+
     const handleMergePR = async e => {
       const btn = e.currentTarget;
       const rev = crState.detail && crState.detail.review;
       if (!rev) return;
+      const branches = readBranchInputs();
+      let srcBranch = branches.sourceBranch;
+      const deliveredRef = String(((crState.detail && crState.detail.delivery && crState.detail.delivery.deliveredPr) || rev.deliveredPr || '')).trim();
+      if (!srcBranch && !deliveredRef) {
+        const srcEl = root.querySelector('#wbCrDeliverSrcBranch');
+        if (srcEl) {
+          srcEl.focus();
+          notify('请先填写源分支名后再一键合并 PR');
+          return;
+        }
+        const manualBranch = typeof window.afPrompt === 'function'
+          ? await window.afPrompt({ title: '填写源分支名', message: '请输入要合并 PR 的源分支名（例如 feature/fix-1）：', placeholder: 'feature/fix-1' })
+          : '';
+        if (!manualBranch || !manualBranch.trim()) return;
+        srcBranch = manualBranch.trim();
+      }
       const okMerge = typeof window.afConfirm === 'function'
         ? await window.afConfirm({ title: '合并 PR 确认', message: '确认将此合并申请（PR）合入主分支，并完结本次需求吗？', danger: true, confirmText: '确认合并' })
         : window.confirm('确认将此合并申请（PR）合入主分支，并完结本次需求吗？');
       if (!okMerge) return;
-      const srcBranch = (crState.linkedRun && crState.linkedRun.repository && crState.linkedRun.repository.workBranch) || '';
       btn.disabled = true;
       const origHTML = btn.innerHTML;
       btn.textContent = '合并中…';
       try {
         const res = await reqJSON('/api/codereview/reviews/' + encodeURIComponent(rev.id) + '/merge-pr', {
           method: 'POST',
-          body: JSON.stringify({ sourceBranch: srcBranch, title: rev.title }),
+          body: JSON.stringify({ sourceBranch: srcBranch, targetBranch: branches.targetBranch, title: rev.title }),
         });
         notify(res.message || 'PR 已合并并完结本次需求');
         await loadCodeReviewView();
@@ -2716,7 +2786,8 @@
       const btn = e.currentTarget;
       const rev = crState.detail && crState.detail.review;
       if (!rev) return;
-      const srcBranch = (crState.linkedRun && crState.linkedRun.repository && crState.linkedRun.repository.workBranch) || '';
+      const branches = readBranchInputs();
+      const srcBranch = branches.sourceBranch;
       btn.disabled = true;
       const origHTML = btn.innerHTML;
       btn.textContent = '提交中…';
@@ -2725,7 +2796,7 @@
         try {
           res = await reqJSON('/api/codereview/reviews/' + encodeURIComponent(rev.id) + '/deliver-pr', {
             method: 'POST',
-            body: JSON.stringify({ sourceBranch: srcBranch, title: rev.title }),
+            body: JSON.stringify({ sourceBranch: srcBranch, targetBranch: branches.targetBranch, title: rev.title }),
           });
         } catch (firstErr) {
           if (!srcBranch && String(firstErr.message || '').includes('源分支名')) {
@@ -2735,7 +2806,7 @@
             if (!manualBranch || !manualBranch.trim()) throw firstErr;
             res = await reqJSON('/api/codereview/reviews/' + encodeURIComponent(rev.id) + '/deliver-pr', {
               method: 'POST',
-              body: JSON.stringify({ sourceBranch: manualBranch.trim(), title: rev.title }),
+              body: JSON.stringify({ sourceBranch: manualBranch.trim(), targetBranch: branches.targetBranch, title: rev.title }),
             });
           } else {
             throw firstErr;
@@ -2765,11 +2836,53 @@
         }
       } finally {
         btn.disabled = false;
-        btn.textContent = origText;
+        btn.innerHTML = origHTML;
       }
     };
     root.querySelectorAll('#wbCrDeliverPR, [data-cr-action="deliver"]').forEach(btn => {
       btn.addEventListener('click', handleDeliverPR);
+    });
+
+    const handleCompleteLocal = async e => {
+      const btn = e.currentTarget;
+      const rev = crState.detail && crState.detail.review;
+      if (!rev) return;
+      const okComplete = typeof window.afConfirm === 'function'
+        ? await window.afConfirm({ title: '确认本地交付完结', message: '确认已完成本地代码/Patch 交付，并完结本次审查与关联需求？', confirmText: '确认完结' })
+        : window.confirm('确认已完成本地代码/Patch 交付，并完结本次审查与关联需求？');
+      if (!okComplete) return;
+      btn.disabled = true;
+      const origHTML = btn.innerHTML;
+      btn.textContent = '完结中…';
+      try {
+        const res = await reqJSON('/api/codereview/reviews/' + encodeURIComponent(rev.id) + '/complete', {
+          method: 'POST',
+          body: JSON.stringify({}),
+        });
+        notify(res.message || '已确认本地交付并完结本次审查');
+        await loadCodeReviewView();
+      } catch (err) {
+        notify(err.message || '完结本地交付失败');
+      } finally {
+        btn.disabled = false;
+        btn.innerHTML = origHTML;
+      }
+    };
+    root.querySelectorAll('[data-cr-action="complete-local"]').forEach(btn => {
+      btn.addEventListener('click', handleCompleteLocal);
+    });
+    root.querySelectorAll('[data-cr-action="next-review"]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const rid = btn.dataset.reviewId;
+        if (rid) selectReview(rid);
+      });
+    });
+    root.querySelectorAll('[data-cr-action="open-new-review"]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        crState.showCreate = true;
+        crState.submitError = '';
+        render();
+      });
     });
 
     root.querySelector('#wbCrCopyFixGuide')?.addEventListener('click', () => {
@@ -2980,8 +3093,10 @@
           if (decInput) decInput.value = clickedDecision;
         });
       });
+      let fbSubmitting = false;
       fbForm.addEventListener('submit', async e => {
         e.preventDefault();
+        if (fbSubmitting) return;
         const fd = new FormData(fbForm);
         const submitterDec = (e.submitter && e.submitter.dataset && e.submitter.dataset.decision) || clickedDecision || String(fd.get('decision') || 'approve');
         if (submitterDec === 'approve') {
@@ -3036,6 +3151,12 @@
             noteVal = '已通过站内代码审查工作台完成人工核对，确认无阻断风险，签收通过。';
           }
         }
+        const submitBtns = [...fbForm.querySelectorAll('button[type="submit"]')];
+        const activeBtn = (e.submitter && submitBtns.includes(e.submitter)) ? e.submitter : submitBtns[0];
+        const origBtnHTML = activeBtn ? activeBtn.innerHTML : '';
+        fbSubmitting = true;
+        submitBtns.forEach(b => { b.disabled = true; });
+        if (activeBtn) activeBtn.innerHTML = ic('loader-2', 13, { spin: true }) + ' 提交中…';
         try {
           await reqJSON('/api/codereview/reviews/' + encodeURIComponent(crState.selectedId) + '/feedback', {
             method: 'POST',
@@ -3076,14 +3197,14 @@
             });
             const lCanDeliver = ld ? !!ld.gatePassed : Boolean(!lr.mergedAt && !lStale && !lr.supersededBy && !lUncovered && lr.verdict === 'pass' && lHasPeer && (lr.blocking || []).length === 0);
             if (lCanDeliver) {
-              const modeAction = (ld && ld.deliveryMode === 'remote_pr') ? '提交并合并 PR' : '下载已签收 Patch';
-              notify('复核签收通过！交付门禁已解锁，可直接' + modeAction);
+              const modeAction = (ld && ld.deliveryMode === 'remote_pr') ? '提交并合并 PR' : '下载 Patch 或确认本地交付完结';
+              notify('复核签收通过！交付门禁已解锁，可在顶部操作栏直接' + modeAction);
             } else if (lUncovered || lr.verdict === 'unknown') {
               notify('已记录你的复核意见；当前审查存在未覆盖批次，请点「补齐完整审查」后再放行');
             } else if (lReqPeer && !lSolo && !lHasPeer && lLogin && (lLogin === String(lr.writer || '').toLowerCase() || lLogin === String(lr.createdBy || '').toLowerCase())) {
               notify('已记录作者自查；团队模式下需其他成员独立复核后解锁合并交付');
             } else {
-              notify('人工复核签收已记录');
+              notify((ld && ld.gateReason) || '人工复核签收已记录');
             }
           }
         } catch (err) {
@@ -3092,6 +3213,10 @@
             if (det) det.open = true;
           }
           notify(err.message);
+        } finally {
+          fbSubmitting = false;
+          submitBtns.forEach(b => { b.disabled = false; });
+          if (activeBtn && document.body.contains(activeBtn)) activeBtn.innerHTML = origBtnHTML;
         }
       });
     }

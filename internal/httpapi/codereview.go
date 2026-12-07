@@ -1756,6 +1756,66 @@ func (h *codeReviewHandlers) mergePR(c *gin.Context) {
 	})
 }
 
+// POST /api/codereview/reviews/:id/complete
+// Human-only gated completion for local / archive-imported repositories without a remote Git PR:
+// verifies human caller and delivery gate pass, marks the review delivered/merged, and closes any linked Issue.
+func (h *codeReviewHandlers) completeLocalDelivery(c *gin.Context) {
+	id := strings.TrimSpace(c.Param("id"))
+	detail, err := h.svc.GetReview(id)
+	if err != nil {
+		render(c, detail, err)
+		return
+	}
+	_, isHuman := h.actor(c.Request)
+	if !isHuman || c.GetHeader("X-Webuddy-Executor") != "" || strings.HasPrefix(strings.ToLower(strings.TrimSpace(c.GetHeader("Authorization"))), "bearer ") {
+		c.JSON(http.StatusForbidden, gin.H{"error": "确认交付完结必须由团队成员人工触发，外部 Agent / API Token 无权自动完结交付"})
+		return
+	}
+	pid := strings.TrimSpace(detail.Review.ProjectID)
+	if authRequired() {
+		if pid == "" || !h.requireProjectWriter(c, pid) {
+			return
+		}
+	}
+	if detail.Review.MergedAt != nil {
+		c.JSON(http.StatusOK, gin.H{
+			"ok":          true,
+			"completed":   true,
+			"merged":      true,
+			"deliveredPr": strings.TrimSpace(detail.Review.DeliveredPR),
+			"issueId":     detail.Review.IssueID,
+			"issueClosed": false,
+			"message":     "本次审查已完成交付并归档。",
+		})
+		return
+	}
+	if !h.evaluateDeliveryGate(c, detail) {
+		return
+	}
+	updatedRec := detail.Review
+	now := time.Now().UTC()
+	updatedRec.MergedAt = &now
+	if strings.TrimSpace(updatedRec.DeliveredPR) == "" {
+		updatedRec.DeliveredPR = "local-delivered"
+	}
+	_ = h.repo.PutCodeReview(updatedRec)
+	issueClosed := false
+	if updatedRec.IssueID != "" && h.repo != nil {
+		if derr := h.repo.MarkIssueDelivered(updatedRec.IssueID, updatedRec.DeliveredPR, now); derr == nil {
+			issueClosed = true
+		}
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"ok":          true,
+		"completed":   true,
+		"merged":      true,
+		"deliveredPr": updatedRec.DeliveredPR,
+		"issueId":     updatedRec.IssueID,
+		"issueClosed": issueClosed,
+		"message":     "已确认本地交付并完结本次审查。",
+	})
+}
+
 // GET /api/codereview/reviews/:id/patch
 // Exports a tamper-evident .patch artifact with review + human signoff metadata
 // so local/archive-imported repos without a remote still have a complete delivery handoff.

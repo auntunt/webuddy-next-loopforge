@@ -720,6 +720,7 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 	g.POST("/api/codereview/reviews/:id/feedback", api.codeReview.saveFeedback)
 	g.POST("/api/codereview/reviews/:id/deliver-pr", api.codeReview.deliverPR)
 	g.POST("/api/codereview/reviews/:id/merge-pr", api.codeReview.mergePR)
+	g.POST("/api/codereview/reviews/:id/complete", api.codeReview.completeLocalDelivery)
 	g.GET("/api/codereview/reviews/:id/patch", api.codeReview.exportPatch)
 	g.GET("/api/codereview/summary", api.codeReview.summary)
 	g.GET("/api/codereview/tmh-impact", api.codeReview.tmhImpactReport)
