@@ -10,7 +10,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"time"
 
@@ -81,8 +80,6 @@ type evidenceAutoTestSection struct {
 	Healed      bool     `json:"healed,omitempty"`
 	Screenshots []string `json:"screenshots,omitempty"`
 }
-
-var githubPRURLRE = regexp.MustCompile(`^https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/(\d+)/?$`)
 
 func escapeMarkdownCell(s string) string {
 	s = strings.ReplaceAll(s, "\r", " ")
@@ -164,7 +161,14 @@ func (h *codeReviewHandlers) buildEvidenceCard(ctx context.Context, detail coder
 	if rec.IssueID != "" && h.repo != nil {
 		if iss, ok := h.repo.Issue(rec.IssueID); ok {
 			cand := strings.TrimSpace(iss.DeliveryMRURL)
-			if githubPRURLRE.MatchString(cand) {
+			if _, okRef := parseForgePRURL(cand); okRef {
+				prURL = cand
+			}
+		}
+	}
+	if prURL == "" {
+		if cand := strings.TrimSpace(rec.DeliveredPR); cand != "" {
+			if _, okRef := parseForgePRURL(cand); okRef {
 				prURL = cand
 			}
 		}
@@ -419,6 +423,32 @@ func (h *codeReviewHandlers) evidenceCard(c *gin.Context) {
 	c.JSON(http.StatusOK, card)
 }
 
+func (h *codeReviewHandlers) projectOwnsForgeRepo(projectID string, ref gitForgePRRef) bool {
+	if h.repo == nil || strings.TrimSpace(projectID) == "" {
+		return false
+	}
+	if ref.Provider == "github" && h.projectOwnsGitHubRepo(projectID, ref.Owner, ref.Repo) {
+		return true
+	}
+	for _, r := range h.repo.Repositories() {
+		if r.ProjectID != projectID {
+			continue
+		}
+		fr, ok := parseForgeRepoFromRepository(r)
+		if !ok {
+			continue
+		}
+		if !strings.EqualFold(fr.FullPath, ref.FullPath) {
+			continue
+		}
+		if fr.Host != "" && ref.Host != "" && !strings.EqualFold(forgeBareHost(fr.Host), forgeBareHost(ref.Host)) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
 // POST /api/codereview/reviews/:id/publish-pr-comment
 func (h *codeReviewHandlers) publishPRComment(c *gin.Context) {
 	id := strings.TrimSpace(c.Param("id"))
@@ -446,38 +476,38 @@ func (h *codeReviewHandlers) publishPRComment(c *gin.Context) {
 	if prURL == "" {
 		prURL = card.PRURL
 	}
-	m := githubPRURLRE.FindStringSubmatch(prURL)
-	if len(m) != 4 {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "请提供有效的 GitHub PR 地址（如 https://github.com/owner/repo/pull/123）"})
+	ref, okRef := parseForgePRURL(prURL)
+	if !okRef {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请提供有效的 PR / MR 地址（支持 GitHub / Gitea / GitBucket / GitLab / Bitbucket，如 http://host/owner/repo/pulls/1）"})
 		return
 	}
-	owner, repoName, prNum := m[1], m[2], m[3]
-	if strings.Contains(owner, "..") || strings.Contains(repoName, "..") {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "非法的 GitHub 仓库路径"})
-		return
-	}
-	if !h.projectOwnsGitHubRepo(det.Review.ProjectID, owner, repoName) {
-		c.JSON(http.StatusForbidden, gin.H{"error": fmt.Sprintf("目标仓库 %s/%s 未绑定到当前项目，禁止向无关仓库回写审查证据", owner, repoName)})
+	if !h.projectOwnsForgeRepo(det.Review.ProjectID, ref) {
+		c.JSON(http.StatusForbidden, gin.H{"error": fmt.Sprintf("目标仓库 %s 未绑定到当前项目，禁止向无关仓库回写审查证据", ref.FullPath)})
 		return
 	}
 
-	// Strictly use the caller's own GitHub credential — never borrow project owner's token.
+	// Strictly use the caller's own Git credential — never borrow another user's token.
 	var callerUID int64
 	if u, ok := h.requestUser(c.Request, true); ok && u != nil && u.ID > 0 {
 		callerUID = u.ID
 	}
 	if callerUID == 0 {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "请先登录后再使用个人 GitHub 凭据回写 PR 评论"})
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "请先登录后再使用个人 Git 凭据回写 PR 评论"})
 		return
 	}
-	_, gitToken := h.deps.resolveGitCredForHost(c.Request.Context(), "github.com", callerUID)
+	gitUser, gitToken := h.deps.resolveForgeCred(c.Request.Context(), ref.Host, callerUID)
 	if strings.TrimSpace(gitToken) == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "未找到当前登录用户的 GitHub Token，请先在「个人配置 -> Git 配置」绑定个人 GitHub Token"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("未找到当前登录用户针对 %s 的 Git Token，请先在「个人配置 -> Git 配置」绑定个人令牌", ref.Host)})
 		return
 	}
 
 	marker := fmt.Sprintf("<!-- webuddy-evidence:%s -->", escapeMarkdownCell(card.ReviewID))
-	commentURL, err := upsertGitHubPRComment(c.Request.Context(), owner, repoName, prNum, gitToken, marker, card.Markdown)
+	var commentURL string
+	if ref.Provider == "github" {
+		commentURL, err = upsertGitHubPRComment(c.Request.Context(), ref.Owner, ref.Repo, ref.Number, gitToken, marker, card.Markdown)
+	} else {
+		commentURL, err = forgeUpsertPRComment(c.Request.Context(), ref, gitUser, gitToken, marker, card.Markdown)
+	}
 	if err != nil {
 		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
 		return

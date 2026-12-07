@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"strconv"
 	"strings"
 	"unicode"
 )
@@ -37,6 +38,47 @@ func validateFlexibleGitHost(hostname string) error {
 		}
 	}
 	return nil
+}
+
+// FlexibleGitHostScope normalizes an HTTPS or self-hosted LAN HTTP Git host[:port]
+// when loose project onboarding is enabled, allowing private LAN IPs while still
+// blocking loopback/metadata SSRF, query strings, paths, and embedded credentials.
+func FlexibleGitHostScope(raw string) (string, error) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	scheme := ""
+	if sc, rest, ok := strings.Cut(s, "://"); ok {
+		if sc != "https" && sc != "http" {
+			return "", errHTTPSHost
+		}
+		scheme = sc
+		s = rest
+	}
+	s = strings.TrimSuffix(s, "/")
+	if s == "" || strings.ContainsAny(s, "/@?#*%[] \t\r\n") {
+		return "", errHTTPSHost
+	}
+	host, port := s, ""
+	if strings.Contains(s, ":") {
+		h, p, err := net.SplitHostPort(s)
+		if err != nil {
+			return "", errHTTPSHost
+		}
+		n, err := strconv.Atoi(p)
+		if err != nil || n < 1 || n > 65535 || strconv.Itoa(n) != p {
+			return "", errHTTPSHost
+		}
+		host = h
+		if !((scheme == "https" && n == 443) || (scheme == "http" && n == 80) || (scheme == "" && n == 443)) {
+			port = p
+		}
+	}
+	if err := validateFlexibleGitHost(host); err != nil {
+		return "", err
+	}
+	if port == "" {
+		return host, nil
+	}
+	return host + ":" + port, nil
 }
 
 // normalizeGitHostPath cleans common clueless-user mistakes such as pasting a

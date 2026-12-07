@@ -1108,45 +1108,55 @@ func (h *codeReviewHandlers) peerReviewRequiredForProject(projectID string) (boo
 	return writable >= 2, writable
 }
 
-func (h *codeReviewHandlers) resolveDeliveryTarget(ctx context.Context, r domain.CodeReviewRecord, overrideTarget, overrideSource string) (remoteProject, remoteProvider, sourceBranch, targetBranch string) {
+func (h *codeReviewHandlers) resolveDeliveryTarget(ctx context.Context, r domain.CodeReviewRecord, overrideTarget, overrideSource string) (remoteProject, remoteProvider, sourceBranch, targetBranch string, forgeRepo *gitForgeRepo) {
 	pid := strings.TrimSpace(r.ProjectID)
 	targetBranch = strings.TrimSpace(overrideTarget)
 	revRepoClean := strings.TrimRight(strings.TrimSpace(r.RepoPath), "/")
 	var matchedRepo domain.Repository
+	var matchedForge gitForgeRepo
 	var hasMatchedRepo bool
 	if h.repo != nil && pid != "" {
 		for _, repoItem := range h.repo.Repositories() {
-			if repoItem.ProjectID != pid || strings.TrimSpace(repoItem.GongfengProjectID) == "" {
+			if repoItem.ProjectID != pid {
+				continue
+			}
+			fr, okForge := parseForgeRepoFromRepository(repoItem)
+			if !okForge && strings.TrimSpace(repoItem.GongfengProjectID) == "" {
 				continue
 			}
 			localClean := strings.TrimRight(strings.TrimSpace(repoItem.LocalPath), "/")
-			if revRepoClean != "" && localClean == revRepoClean {
+			mirrorClean := strings.TrimRight(remoteMirrorDirForRepo(repoItem), "/")
+			exactMatch := revRepoClean != "" && (localClean == revRepoClean || (mirrorClean != "" && mirrorClean == revRepoClean))
+			if exactMatch {
 				matchedRepo = repoItem
+				if okForge {
+					matchedForge = fr
+				}
 				hasMatchedRepo = true
 				break
 			}
 			if !hasMatchedRepo {
 				matchedRepo = repoItem
+				if okForge {
+					matchedForge = fr
+				}
 				hasMatchedRepo = true
 			}
 		}
 	}
 	if hasMatchedRepo {
-		remoteProject = strings.TrimSpace(matchedRepo.GongfengProjectID)
 		if targetBranch == "" && strings.TrimSpace(matchedRepo.DefaultBranch) != "" {
 			targetBranch = strings.TrimSpace(matchedRepo.DefaultBranch)
 		}
-		lowerProv := strings.ToLower(strings.TrimSpace(matchedRepo.Provider))
-		lowerURL := strings.ToLower(strings.TrimSpace(matchedRepo.WebURL + " " + matchedRepo.CloneURL))
-		switch {
-		case strings.Contains(lowerProv, "github") || strings.Contains(lowerURL, "github.com"):
-			remoteProvider = "github"
-		case strings.Contains(lowerProv, "gitea") || strings.Contains(lowerURL, ":3000"):
-			remoteProvider = "gitea"
-		case strings.Contains(lowerProv, "gongfeng") || strings.Contains(lowerURL, "git.woa.com"):
-			remoteProvider = "gongfeng"
-		case remoteProject != "":
-			remoteProvider = "git"
+		if matchedForge.Provider != "" {
+			forgeRepo = &matchedForge
+			remoteProvider = matchedForge.Provider
+			remoteProject = firstNonEmpty(strings.TrimSpace(matchedRepo.GongfengProjectID), matchedForge.FullPath)
+		} else {
+			remoteProject = strings.TrimSpace(matchedRepo.GongfengProjectID)
+			if remoteProject != "" {
+				remoteProvider = "git"
+			}
 		}
 	}
 	if targetBranch == "" {
@@ -1167,16 +1177,25 @@ func (h *codeReviewHandlers) resolveDeliveryTarget(ctx context.Context, r domain
 			}
 		}
 	}
-	return remoteProject, remoteProvider, sourceBranch, targetBranch
+	return remoteProject, remoteProvider, sourceBranch, targetBranch, forgeRepo
 }
 
 func (h *codeReviewHandlers) buildDeliveryContext(ctx context.Context, detail codereview.ReviewDetail) *codereview.ReviewDeliveryContext {
 	r := detail.Review
 	ev := h.evaluateReviewState(ctx, detail)
 	peerReq, writableCnt := h.peerReviewRequiredForProject(r.ProjectID)
-	remoteProject, remoteProvider, srcBranch, targetBranch := h.resolveDeliveryTarget(ctx, r, "", "")
+	remoteProject, remoteProvider, srcBranch, targetBranch, forgeRepo := h.resolveDeliveryTarget(ctx, r, "", "")
 	deliveryMode := "patch_only"
-	if remoteProject != "" && h.sync != nil {
+	if forgeRepo != nil {
+		switch forgeRepo.Provider {
+		case "github", "gongfeng", "git":
+			if remoteProject != "" && h.sync != nil {
+				deliveryMode = "remote_pr"
+			}
+		default:
+			deliveryMode = "remote_pr"
+		}
+	} else if remoteProject != "" && h.sync != nil {
 		deliveryMode = "remote_pr"
 	}
 	isMerged := r.MergedAt != nil
@@ -1509,15 +1528,16 @@ func (h *codeReviewHandlers) deliverPR(c *gin.Context) {
 		title = "Webuddy 交付变更"
 	}
 
-	remoteProject, _, srcBranch, defaultTarget := h.resolveDeliveryTarget(c.Request.Context(), detail.Review, input.TargetBranch, input.SourceBranch)
+	remoteProject, _, srcBranch, defaultTarget, forgeRepo := h.resolveDeliveryTarget(c.Request.Context(), detail.Review, input.TargetBranch, input.SourceBranch)
+	useForgeDirect := forgeRepo != nil && forgeRepo.Provider != "" && forgeRepo.Provider != "github" && forgeRepo.Provider != "gongfeng" && forgeRepo.Provider != "git"
 
 	// Graceful fallback for local/archive-imported repositories with no remote.
-	if remoteProject == "" || h.sync == nil {
+	if !useForgeDirect && (remoteProject == "" || h.sync == nil) {
 		c.JSON(http.StatusOK, gin.H{
 			"mode":        "patch_only",
 			"patchUrl":    "/api/codereview/reviews/" + id + "/patch",
 			"description": desc,
-			"message":     "当前项目为本地/压缩包导入仓库（未绑定 GitHub/工蜂远端），已生成带审查与签收凭证的交付 Patch，可直接一键下载交付。",
+			"message":     "当前项目为本地/压缩包导入仓库（未绑定 GitHub/Gitea/GitBucket/GitLab/Bitbucket/工蜂远端），已生成带审查与签收凭证的交付 Patch，可直接一键下载交付。",
 		})
 		return
 	}
@@ -1531,9 +1551,24 @@ func (h *codeReviewHandlers) deliverPR(c *gin.Context) {
 		return
 	}
 
-	mr, err := h.sync.CreateBranchPRForProject(pid, remoteProject, srcBranch, defaultTarget, title, desc)
-	if err != nil {
-		c.JSON(http.StatusBadGateway, gin.H{"error": "创建远端 PR/MR 失败: " + err.Error()})
+	var mr domain.DeliveryMR
+	var prErr error
+	if useForgeDirect {
+		gitUser, gitToken := h.resolveForgeCredForReview(c, pid, forgeRepo.Host)
+		if strings.TrimSpace(gitToken) == "" {
+			c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("未找到远端 Git 仓库 (%s) 的访问令牌，请在「个人配置 -> Git 配置」添加对应主机的个人访问令牌 (PAT)", forgeRepo.Host)})
+			return
+		}
+		if pushErr := ensureBranchPushedToOrigin(c.Request.Context(), detail.Review.RepoPath, forgeRepo.CloneURL, gitUser, gitToken, srcBranch); pushErr != nil {
+			c.JSON(http.StatusBadGateway, gin.H{"error": pushErr.Error()})
+			return
+		}
+		mr, prErr = forgeCreateOrFindPR(c.Request.Context(), *forgeRepo, gitUser, gitToken, srcBranch, defaultTarget, title, desc)
+	} else {
+		mr, prErr = h.sync.CreateBranchPRForProject(pid, remoteProject, srcBranch, defaultTarget, title, desc)
+	}
+	if prErr != nil {
+		c.JSON(http.StatusBadGateway, gin.H{"error": "创建远端 PR/MR 失败: " + prErr.Error()})
 		return
 	}
 	prRef := strings.TrimSpace(mr.URL)
@@ -1563,9 +1598,22 @@ func (h *codeReviewHandlers) deliverPR(c *gin.Context) {
 	})
 }
 
+func (h *codeReviewHandlers) resolveForgeCredForReview(c *gin.Context, projectID, host string) (string, string) {
+	var candidates []int64
+	if u, ok := h.requestUser(c.Request, true); ok && u != nil && u.ID > 0 {
+		candidates = append(candidates, u.ID)
+	}
+	if h.repo != nil && strings.TrimSpace(projectID) != "" {
+		if proj, ok := h.repo.Project(strings.TrimSpace(projectID)); ok && proj.OwnerID > 0 {
+			candidates = append(candidates, proj.OwnerID)
+		}
+	}
+	return h.deps.resolveForgeCred(c.Request.Context(), host, candidates...)
+}
+
 // POST /api/codereview/reviews/:id/merge-pr
 // Human-only gated PR merge: verifies human caller, delivery gate pass, and branch HEAD
-// match before merging the PR on GitHub/Gongfeng and closing the linked Issue as delivered.
+// match before merging the PR on GitHub/Gitea/GitBucket/GitLab/Bitbucket/Gongfeng and closing the linked Issue.
 func (h *codeReviewHandlers) mergePR(c *gin.Context) {
 	id := strings.TrimSpace(c.Param("id"))
 	detail, err := h.svc.GetReview(id)
@@ -1593,9 +1641,10 @@ func (h *codeReviewHandlers) mergePR(c *gin.Context) {
 	if !h.evaluateDeliveryGate(c, detail) {
 		return
 	}
-	remoteProject, _, srcBranch, defaultTarget := h.resolveDeliveryTarget(c.Request.Context(), detail.Review, input.TargetBranch, input.SourceBranch)
-	if remoteProject == "" || h.sync == nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "当前项目未绑定远端 GitHub/工蜂仓库，无法执行远端 PR 合并"})
+	remoteProject, _, srcBranch, defaultTarget, forgeRepo := h.resolveDeliveryTarget(c.Request.Context(), detail.Review, input.TargetBranch, input.SourceBranch)
+	useForgeDirect := forgeRepo != nil && forgeRepo.Provider != "" && forgeRepo.Provider != "github" && forgeRepo.Provider != "gongfeng" && forgeRepo.Provider != "git"
+	if !useForgeDirect && (remoteProject == "" || h.sync == nil) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "当前项目未绑定远端 Git 仓库（GitHub/Gitea/GitBucket/GitLab/Bitbucket/工蜂），无法执行远端 PR 合并"})
 		return
 	}
 	if srcBranch == "" {
@@ -1612,7 +1661,22 @@ func (h *codeReviewHandlers) mergePR(c *gin.Context) {
 	if title == "" {
 		title = strings.TrimSpace(detail.Review.Title)
 	}
-	mrURL, merr := h.sync.EnsureAndMergeBranchMR(remoteProject, srcBranch, defaultTarget, title, desc)
+	var mrURL string
+	var merr error
+	if useForgeDirect {
+		gitUser, gitToken := h.resolveForgeCredForReview(c, pid, forgeRepo.Host)
+		if strings.TrimSpace(gitToken) == "" {
+			c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("未找到远端 Git 仓库 (%s) 的访问令牌，请在「个人配置 -> Git 配置」添加对应主机的个人访问令牌 (PAT)", forgeRepo.Host)})
+			return
+		}
+		if pushErr := ensureBranchPushedToOrigin(c.Request.Context(), detail.Review.RepoPath, forgeRepo.CloneURL, gitUser, gitToken, srcBranch); pushErr != nil {
+			c.JSON(http.StatusBadGateway, gin.H{"error": pushErr.Error()})
+			return
+		}
+		mrURL, merr = forgeMergePR(c.Request.Context(), *forgeRepo, gitUser, gitToken, srcBranch, defaultTarget, title, desc)
+	} else {
+		mrURL, merr = h.sync.EnsureAndMergeBranchMR(remoteProject, srcBranch, defaultTarget, title, desc)
+	}
 	if merr != nil {
 		c.JSON(http.StatusBadGateway, gin.H{"error": "合并远端 PR/MR 失败: " + merr.Error()})
 		return

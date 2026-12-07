@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -50,7 +51,11 @@ func (h *usersHandlers) gitHTTPCredentials(c *gin.Context) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
-		if err := h.repo.SaveGitHTTPCredential(id, input.ID, cred); err != nil {
+		saveCred := h.repo.SaveGitHTTPCredential
+		if _, strictErr := gitwork.HTTPSHostScope(input.Host); strictErr != nil {
+			saveCred = h.repo.SaveGitHTTPCredentialFlexible
+		}
+		if err := saveCred(id, input.ID, cred); err != nil {
 			respondGitHTTPCredentialError(c, err)
 			return
 		}
@@ -95,10 +100,43 @@ func respondGitHTTPCredentialError(c *gin.Context, err error) {
 	}
 }
 
+func (h *usersHandlers) hasBoundLooseGitHost(rawInput, scopedHost string) bool {
+	if h == nil || h.repo == nil || !defaultGovStore.getPolicy().AllowLooseProjects {
+		return false
+	}
+	wantPlainHTTP := strings.HasPrefix(strings.ToLower(strings.TrimSpace(rawInput)), "http://")
+	for _, r := range h.repo.Repositories() {
+		for _, rawURL := range []string{r.CloneURL, r.WebURL} {
+			u, err := url.Parse(strings.TrimSpace(rawURL))
+			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+				continue
+			}
+			repoScope, err := gitwork.FlexibleGitHostScope(u.Scheme + "://" + u.Host)
+			if err != nil {
+				continue
+			}
+			if !strings.EqualFold(repoScope, scopedHost) {
+				continue
+			}
+			if wantPlainHTTP && !strings.EqualFold(u.Scheme, "http") {
+				continue
+			}
+			return true
+		}
+	}
+	return false
+}
+
 // gitHTTPCredentialFromInput validates the form. The platform defaults to
 // GitHub for github.com and "other" elsewhere.
 func (h *usersHandlers) gitHTTPCredentialFromInput(ctx context.Context, userID int64, input gitHTTPCredentialInput) (domain.GitHTTPCredentialSecret, error) {
 	host, err := gitwork.HTTPSHostScope(input.Host)
+	if err != nil {
+		if flexHost, flexErr := gitwork.FlexibleGitHostScope(input.Host); flexErr == nil && h.hasBoundLooseGitHost(input.Host, flexHost) {
+			host = flexHost
+			err = nil
+		}
+	}
 	if err != nil {
 		return domain.GitHTTPCredentialSecret{}, err
 	}

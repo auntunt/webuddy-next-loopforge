@@ -3,7 +3,7 @@ const GIT_HTTP_PLATFORMS = [['github', 'GitHub / GitHub Enterprise'], ['gitlab',
 // Mirrors gitwork.HTTPSHostScope closely enough to prefill the form; the server
 // remains the authority on what a host scope is.
 function gitHTTPHostScope(raw) {
-  let host = String(raw || '').trim().toLowerCase().replace(/^https:\/\//, '').replace(/\/$/, '');
+  let host = String(raw || '').trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/$/, '');
   if (host.endsWith(':443')) host = host.slice(0, -4);
   return host;
 }
@@ -40,7 +40,7 @@ function openGitHTTPCredentials(options = {}) {
     <button type="button" class="credential-btn primary" data-http-cred-add disabled>添加令牌</button>
     <form class="git-ssh-key-form" hidden>
       <h3></h3>
-      ${credentialFieldHTML({label:'HTTPS 主机', name:'host', type:'text', placeholder:'github.com 或 gitlab.example.org:8443', hint:'只填主机名，可附带端口；令牌只提供给这台主机。'})}
+      ${credentialFieldHTML({label:'Git 服务主机', name:'host', type:'text', placeholder:'github.com、192.168.33.139:3000 或 gitlab.example.org:8443', hint:'填写已接入仓库的主机（可带端口）；支持 GitHub / Gitea / GitBucket / GitLab / Bitbucket，令牌仅发送给该主机。'})}
       <label class="credential-field">
         <span>平台</span>
         <div class="credential-input is-plain">

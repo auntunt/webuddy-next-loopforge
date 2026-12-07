@@ -100,10 +100,20 @@ func (r *UsersRepo) GitHTTPCredentials(userID int64) ([]domain.GitHTTPCredential
 // is empty, otherwise updates that credential; an empty token keeps the
 // stored one. The host of an existing credential cannot change.
 func (r *UsersRepo) SaveGitHTTPCredential(userID int64, existingID string, input domain.GitHTTPCredentialSecret) error {
+	return r.saveGitHTTPCredentialWithScope(userID, existingID, input, gitwork.HTTPSHostScope)
+}
+
+// SaveGitHTTPCredentialFlexible saves a personal Git HTTP(S) credential allowing
+// self-hosted LAN/HTTP hosts validated by gitwork.FlexibleGitHostScope.
+func (r *UsersRepo) SaveGitHTTPCredentialFlexible(userID int64, existingID string, input domain.GitHTTPCredentialSecret) error {
+	return r.saveGitHTTPCredentialWithScope(userID, existingID, input, gitwork.FlexibleGitHostScope)
+}
+
+func (r *UsersRepo) saveGitHTTPCredentialWithScope(userID int64, existingID string, input domain.GitHTTPCredentialSecret, scopeFn func(string) (string, error)) error {
 	if existingID == domain.ManagedGitHTTPCredentialID {
 		return ErrGitHTTPCredentialManaged
 	}
-	host, err := gitwork.HTTPSHostScope(input.Host)
+	host, err := scopeFn(input.Host)
 	if err != nil {
 		return err
 	}
@@ -159,10 +169,14 @@ func (r *UsersRepo) DeleteGitHTTPCredential(userID int64, id string) error {
 // GitHTTPCredentialForHost returns the user's credential for exactly one
 // host[:port], refreshing a managed OAuth token first.
 func (r *UsersRepo) GitHTTPCredentialForHost(ctx context.Context, userID int64, host string) (domain.GitHTTPCredentialSecret, bool) {
-	host, err := gitwork.HTTPSHostScope(host)
+	normalized, err := gitwork.HTTPSHostScope(host)
+	if err != nil {
+		normalized, err = gitwork.FlexibleGitHostScope(host)
+	}
 	if err != nil || userID <= 0 {
 		return domain.GitHTTPCredentialSecret{}, false
 	}
+	host = normalized
 	var row gitHTTPCredentialRow
 	if err := r.DB.Where("user_id = ? AND id = ?", userID, gitHTTPCredentialID(host)).Limit(1).Find(&row).Error; err != nil {
 		return domain.GitHTTPCredentialSecret{}, false
