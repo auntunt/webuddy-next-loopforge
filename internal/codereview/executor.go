@@ -319,6 +319,36 @@ func PickDefaultExecutor(execs []ExecutorInfo) string {
 	return ""
 }
 
+// PickLoggedInExecutor selects the first locally available executor that also has
+// local authentication credentials configured.
+func PickLoggedInExecutor(execs []ExecutorInfo) string {
+	for _, ex := range execs {
+		if ex.Available && ex.LoggedIn {
+			return ex.ID
+		}
+	}
+	return ""
+}
+
+// HasLoggedInLocalExecutor reports whether the requested executor (or any executor
+// when preferred is empty/"auto") is both installed locally and logged in.
+func HasLoggedInLocalExecutor(execs []ExecutorInfo, preferred string) bool {
+	pref := strings.ToLower(strings.TrimSpace(preferred))
+	if pref == "claude-code" {
+		pref = "claude"
+	}
+	if pref == "" || pref == "auto" {
+		return PickLoggedInExecutor(execs) != ""
+	}
+	for _, ex := range execs {
+		id := strings.ToLower(strings.TrimSpace(ex.ID))
+		if id == pref && ex.Available && ex.LoggedIn {
+			return true
+		}
+	}
+	return false
+}
+
 // CLIExecutor invokes real coding-agent CLIs in non-interactive review mode.
 type CLIExecutor struct {
 	Timeout time.Duration
@@ -347,6 +377,7 @@ func (e *CLIExecutor) runCLI(ctx context.Context, req BatchRequest, fullPrompt s
 
 	cmd := exec.CommandContext(cctx, resolvedBin, args...)
 	cmd.WaitDelay = 5 * time.Second
+	cmd.Stdin = strings.NewReader("")
 	cmd.Env = expandedCLIEnv(resolvedBin)
 	if strings.TrimSpace(req.RepoPath) != "" {
 		cmd.Dir = strings.TrimSpace(req.RepoPath)
@@ -425,7 +456,9 @@ func buildCLIInvocation(executor, model, prompt string) (string, []string, error
 	}
 }
 
-const jsonSchemaInstruction = `请严格只输出一个 JSON 对象（可用 ` + "```json" + ` 包裹），字段如下：
+// BatchJSONSchemaInstruction enforces structured batch review JSON output across both
+// local CLIs and remote Personal Runner diagnosers.
+const BatchJSONSchemaInstruction = `请严格只输出一个 JSON 对象（可用 ` + "```json" + ` 包裹），字段如下：
 {
   "verdict": "pass" | "fail" | "unknown",
   "blocking": ["文件:行号 触发条件与实际影响（仅阻断项）"],
@@ -436,6 +469,8 @@ const jsonSchemaInstruction = `请严格只输出一个 JSON 对象（可用 ` +
   "cause": "失败根因（verdict=fail 时必填）",
   "guide": "修复建议"
 }`
+
+const jsonSchemaInstruction = BatchJSONSchemaInstruction
 
 // ParseBatchDiagnosis extracts structured JSON diagnosis from raw CLI stdout.
 func ParseBatchDiagnosis(raw string) (BatchDiagnosis, error) {
@@ -529,6 +564,12 @@ func (s *Service) RunAutomatedReview(ctx context.Context, input RunAutomatedRevi
 	return s.RunAutomatedReviewWithProgress(ctx, input, actor, diagnoser, nil)
 }
 
+// DefaultExecutorProvider may be implemented by a BatchDiagnoser that can resolve
+// an online remote/runner executor when no logged-in local CLI exists.
+type DefaultExecutorProvider interface {
+	DefaultExecutor() string
+}
+
 // RunAutomatedReviewWithProgress executes an automated review and emits live
 // batch progress updates via onProgress.
 func (s *Service) RunAutomatedReviewWithProgress(ctx context.Context, input RunAutomatedReviewInput, actor string, diagnoser BatchDiagnoser, onProgress ProgressFunc) (domain.CodeReviewRecord, error) {
@@ -537,7 +578,16 @@ func (s *Service) RunAutomatedReviewWithProgress(ctx context.Context, input RunA
 	}
 	reviewer := strings.TrimSpace(input.Reviewer)
 	if reviewer == "" || strings.EqualFold(reviewer, "auto") {
-		reviewer = PickDefaultExecutor(DetectExecutors())
+		execs := DetectExecutors()
+		reviewer = PickLoggedInExecutor(execs)
+		if reviewer == "" {
+			if dep, ok := diagnoser.(DefaultExecutorProvider); ok && dep != nil {
+				reviewer = strings.TrimSpace(dep.DefaultExecutor())
+			}
+		}
+		if reviewer == "" {
+			reviewer = PickDefaultExecutor(execs)
+		}
 	}
 	if reviewer == "" {
 		return domain.CodeReviewRecord{}, apperr.New(apperr.Invalid, "服务端未检测到可用的代码审查执行器，请先安装并登录任一 CLI（如 codex / claude / codebuddy / opencode）")

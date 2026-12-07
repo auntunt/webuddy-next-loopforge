@@ -376,3 +376,96 @@ func TestRereviewSingleCommitRepoWithEmptyTreeBase(t *testing.T) {
 		t.Fatalf("unexpected Round 2 review: %+v", r2)
 	}
 }
+
+type flakySynthDiagnoser struct {
+	calls int
+}
+
+func (d *flakySynthDiagnoser) DiagnoseBatch(_ context.Context, _ codereview.BatchRequest) (codereview.BatchDiagnosis, error) {
+	return codereview.BatchDiagnosis{Verdict: "pass", Evidence: "ok"}, nil
+}
+
+func (d *flakySynthDiagnoser) Synthesize(_ context.Context, _ codereview.BatchRequest) (string, error) {
+	d.calls++
+	if d.calls == 1 {
+		return "好的，下面开始分析本次改动（忘记输出 JSON 对象）。", nil
+	}
+	return "```json\n" + `{
+		"executiveSummary": "核心逻辑已重构，测试通过。",
+		"featureGroups": [{"name": "采集器", "summary": "更新本地会话扫描", "risk": "medium", "files": ["internal/localsessions/catalog.go"], "entrypoints": [], "tables": [], "humanCheckpoints": ["确认扫描路径白名单"]}],
+		"readingOrder": [{"step": 1, "file": "internal/localsessions/catalog.go", "line": 1, "role": "采集器", "reason": "核心业务改动"}],
+		"keyRisks": [],
+		"verifiedGuards": ["只读访问"]
+	}` + "\n```", nil
+}
+
+func TestSynthesizeReviewGuidanceRetriesInvalidJSONAndRecovers(t *testing.T) {
+	rec := domain.CodeReviewRecord{
+		Reviewer:    "codex",
+		Verdict:     "pass",
+		Complete:    true,
+		TotalParts:  1,
+		DiffPreview: "diff --git a/internal/localsessions/catalog.go b/internal/localsessions/catalog.go\n--- a/internal/localsessions/catalog.go\n+++ b/internal/localsessions/catalog.go\n@@ -1 +1 @@\n+func Scan() {}\n",
+	}
+	cm := &domain.CodeReviewCodeMap{Available: true}
+	diag := &flakySynthDiagnoser{}
+	g := codereview.SynthesizeReviewGuidance(context.Background(), diag, rec, cm, "", nil, "")
+	if diag.calls != 2 {
+		t.Fatalf("expected 1 retry (2 total Synthesize calls), got %d", diag.calls)
+	}
+	if g == nil || g.Source != "tmh+llm" {
+		t.Fatalf("expected tmh+llm guidance after retry, got %+v", g)
+	}
+	if !strings.Contains(g.ExecutiveSummary, "核心逻辑已重构") {
+		t.Fatalf("unexpected executiveSummary: %q", g.ExecutiveSummary)
+	}
+}
+
+func TestBuildFallbackGuidanceRanksProductionAheadOfTestdata(t *testing.T) {
+	rec := domain.CodeReviewRecord{
+		Reviewer: "codex",
+		Verdict:  "unknown",
+		DiffPreview: strings.Join([]string{
+			"diff --git a/internal/wecollectui/testdata/browser.py b/internal/wecollectui/testdata/browser.py",
+			"--- a/internal/wecollectui/testdata/browser.py",
+			"+++ b/internal/wecollectui/testdata/browser.py",
+			"@@ -1 +1 @@",
+			"+pass",
+			"diff --git a/internal/wecollectui/files.go b/internal/wecollectui/files.go",
+			"--- a/internal/wecollectui/files.go",
+			"+++ b/internal/wecollectui/files.go",
+			"@@ -1 +1 @@",
+			"+func Serve() {}",
+		}, "\n") + "\n",
+	}
+	g := codereview.BuildFallbackGuidance(rec, nil, nil)
+	if g == nil || len(g.ReadingOrder) < 2 {
+		t.Fatalf("expected at least 2 reading order steps, got %+v", g)
+	}
+	if g.ReadingOrder[0].File != "internal/wecollectui/files.go" {
+		t.Fatalf("expected production file files.go ranked #1 ahead of testdata/browser.py, got %+v", g.ReadingOrder)
+	}
+}
+
+func TestHasLoggedInLocalExecutorRequiresLoggedIn(t *testing.T) {
+	unlogged := []codereview.ExecutorInfo{
+		{ID: "codex", Available: true, LoggedIn: false},
+		{ID: "claude", Available: false, LoggedIn: false},
+	}
+	if codereview.HasLoggedInLocalExecutor(unlogged, "") {
+		t.Fatal("expected HasLoggedInLocalExecutor=false when codex is unlogged-in")
+	}
+	if codereview.HasLoggedInLocalExecutor(unlogged, "codex") {
+		t.Fatal("expected HasLoggedInLocalExecutor(codex)=false when codex is unlogged-in")
+	}
+	if got := codereview.PickLoggedInExecutor(unlogged); got != "" {
+		t.Fatalf("expected PickLoggedInExecutor empty, got %q", got)
+	}
+
+	logged := []codereview.ExecutorInfo{
+		{ID: "codex", Available: true, LoggedIn: true},
+	}
+	if !codereview.HasLoggedInLocalExecutor(logged, "codex") || !codereview.HasLoggedInLocalExecutor(logged, "auto") {
+		t.Fatal("expected HasLoggedInLocalExecutor=true when codex is available and logged in")
+	}
+}

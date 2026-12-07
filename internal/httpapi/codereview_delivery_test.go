@@ -2,13 +2,20 @@ package httpapi
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"agentflow/internal/codereview"
+	"agentflow/internal/domain"
 	"agentflow/internal/engine"
 	"agentflow/internal/repo"
 	"agentflow/internal/runtime"
@@ -306,5 +313,227 @@ func TestMultiMemberTeamStillEnforcesPeerReview(t *testing.T) {
 	wDelivOK := doAuthed(http.MethodPost, "/api/codereview/reviews/"+rev.ID+"/deliver-pr", map[string]any{}, bobCk)
 	if wDelivOK.Code != http.StatusOK {
 		t.Fatalf("expected 200 OK after peer signoff, got %d %s", wDelivOK.Code, wDelivOK.Body.String())
+	}
+}
+
+type failingUnloggedLocalDiagnoser struct {
+	batchCalls int
+	synthCalls int
+}
+
+func (d *failingUnloggedLocalDiagnoser) DiagnoseBatch(_ context.Context, _ codereview.BatchRequest) (codereview.BatchDiagnosis, error) {
+	d.batchCalls++
+	return codereview.BatchDiagnosis{Verdict: "unknown"}, fmt.Errorf("executor codex failed: not logged in")
+}
+
+func (d *failingUnloggedLocalDiagnoser) Synthesize(_ context.Context, _ codereview.BatchRequest) (string, error) {
+	d.synthCalls++
+	return "", fmt.Errorf("executor codex failed: not logged in")
+}
+
+func TestRunnerFallbackSkipsUnloggedLocalAndAppendsSchema(t *testing.T) {
+	localStub := &failingUnloggedLocalDiagnoser{}
+	var seenBatchPrompts []string
+	var seenSynthPrompts []string
+	diag := &runnerFallbackBatchDiagnoser{
+		local: localStub,
+		localExecs: []codereview.ExecutorInfo{
+			{ID: "codex", Available: true, LoggedIn: false},
+		},
+		runnerExec: func(_ context.Context, req codereview.BatchRequest) (string, error) {
+			if req.Header == "review-guidance-synthesis" {
+				seenSynthPrompts = append(seenSynthPrompts, req.Prompt)
+				return "```json\n{\"executiveSummary\":\"Runner 导读生成成功\",\"featureGroups\":[{\"name\":\"Core\",\"summary\":\"ok\",\"risk\":\"low\",\"files\":[\"main.go\"],\"humanCheckpoints\":[\"ok\"]}],\"readingOrder\":[{\"step\":1,\"file\":\"main.go\",\"line\":1,\"role\":\"Core\",\"reason\":\"main\"}]}\n```", nil
+			}
+			seenBatchPrompts = append(seenBatchPrompts, req.Prompt)
+			return "```json\n{\"verdict\":\"pass\",\"blocking\":[],\"advisory\":[],\"evidence\":\"runner verified\"}\n```", nil
+		},
+	}
+
+	bDiag, err := diag.DiagnoseBatch(context.Background(), codereview.BatchRequest{
+		Index:    1,
+		Total:    1,
+		Header:   "diff --git a/main.go b/main.go",
+		Prompt:   "请审查 main.go 的变更",
+		Executor: "codex",
+	})
+	if err != nil {
+		t.Fatalf("DiagnoseBatch failed: %v", err)
+	}
+	if localStub.batchCalls != 0 {
+		t.Fatalf("expected unlogged local CLI to be skipped, got %d local batch calls", localStub.batchCalls)
+	}
+	if bDiag.Verdict != "pass" {
+		t.Fatalf("expected verdict=pass from runner fallback, got %+v", bDiag)
+	}
+	if len(seenBatchPrompts) != 1 || !strings.Contains(seenBatchPrompts[0], `"verdict": "pass" | "fail" | "unknown"`) {
+		t.Fatalf("expected BatchJSONSchemaInstruction appended to runner prompt, got %v", seenBatchPrompts)
+	}
+
+	g := codereview.SynthesizeReviewGuidance(context.Background(), diag, domain.CodeReviewRecord{
+		Reviewer:    "codex",
+		Verdict:     "pass",
+		Complete:    true,
+		DiffPreview: "diff --git a/main.go b/main.go\n--- a/main.go\n+++ b/main.go\n@@ -1 +1 @@\n+func main(){}\n",
+	}, &domain.CodeReviewCodeMap{Available: true}, "", nil, "")
+	if localStub.synthCalls != 0 {
+		t.Fatalf("expected unlogged local Synthesize to be skipped, got %d local synth calls", localStub.synthCalls)
+	}
+	if len(seenSynthPrompts) != 1 || g == nil || g.Source != "tmh+llm" {
+		t.Fatalf("expected tmh+llm guidance via runner fallback, got %+v", g)
+	}
+}
+
+func TestRereviewUsesDiagnoserForRequestNotRawLocalDiagnoser(t *testing.T) {
+	t.Setenv("AGENTFLOW_AUTH_REQUIRED", "1")
+	t.Setenv("AGENTFLOW_SESSION_SECRET", "rereview-runner-secret")
+	t.Setenv("WEBUDDY_SIGNUP_ENABLED", "1")
+	t.Setenv("WEBUDDY_UPLOADED_REPOS_DIR", t.TempDir())
+	t.Setenv("HOME", t.TempDir())
+	gitBin, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatalf("git not found: %v", err)
+	}
+	gitOnlyDir := t.TempDir()
+	if err := os.Symlink(gitBin, filepath.Join(gitOnlyDir, "git")); err != nil {
+		t.Fatalf("symlink git: %v", err)
+	}
+	t.Setenv("PATH", gitOnlyDir)
+
+	origTenantStore := defaultTenantStore
+	defaultTenantStore = &tenantStore{path: filepath.Join(t.TempDir(), "tenants.json")}
+	t.Cleanup(func() { defaultTenantStore = origTenantStore })
+
+	store, err := repo.OpenTest()
+	if err != nil {
+		t.Fatalf("OpenTest: %v", err)
+	}
+	defer store.Close()
+
+	srv := New(store, engine.New(store, runtime.NewManager(filepath.Join(t.TempDir(), "workspaces"))), tracker.NewService(), "", "")
+
+	// Register user & create project + repo archive.
+	regBody, _ := json.Marshal(map[string]any{"login": "rereviewer", "password": "Passw0rd1!", "name": "Rereviewer"})
+	wReg := httptest.NewRecorder()
+	reqReg := httptest.NewRequest(http.MethodPost, "http://example.com/api/auth/register", bytes.NewReader(regBody))
+	reqReg.Header.Set("Content-Type", "application/json")
+	reqReg.Header.Set("Origin", "http://example.com")
+	srv.ServeHTTP(wReg, reqReg)
+	var authCk *http.Cookie
+	for _, ck := range wReg.Result().Cookies() {
+		if ck.Name == authCookieName {
+			authCk = ck
+			break
+		}
+	}
+	if authCk == nil {
+		t.Fatal("missing auth cookie")
+	}
+	var regOut struct {
+		User struct {
+			ID int64 `json:"id"`
+		} `json:"user"`
+	}
+	_ = json.Unmarshal(wReg.Body.Bytes(), &regOut)
+
+	doAuthed := func(method, path string, body any) *httptest.ResponseRecorder {
+		var buf bytes.Buffer
+		if body != nil {
+			_ = json.NewEncoder(&buf).Encode(body)
+		}
+		req := httptest.NewRequest(method, "http://example.com"+path, &buf)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", "http://example.com")
+		req.AddCookie(authCk)
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, req)
+		return w
+	}
+
+	if wProj := doAuthed(http.MethodPost, "/api/projects", map[string]any{"id": "rr-proj", "name": "Rereview Proj"}); wProj.Code != http.StatusOK {
+		t.Fatalf("create project: %d %s", wProj.Code, wProj.Body.String())
+	}
+	v1 := buildTestZip(t, map[string]string{"app/main.go": "package main\nfunc main(){}\n"})
+	wUp := uploadArchiveReqWithCookie(t, srv, "rr-proj", "v1.zip", v1, authCk)
+	if wUp.Code != http.StatusOK {
+		t.Fatalf("upload: %d %s", wUp.Code, wUp.Body.String())
+	}
+	var upRes struct {
+		LocalPath string `json:"localPath"`
+	}
+	_ = json.Unmarshal(wUp.Body.Bytes(), &upRes)
+
+	wRev := doAuthed(http.MethodPost, "/api/codereview/reviews", map[string]any{
+		"projectId": "rr-proj",
+		"repoPath":  upRes.LocalPath,
+		"baseRef":   "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+		"headRef":   "HEAD",
+		"reviewer":  "codex",
+	})
+	if wRev.Code != http.StatusOK {
+		t.Fatalf("create parent review: %d %s", wRev.Code, wRev.Body.String())
+	}
+	var parentRev struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(wRev.Body.Bytes(), &parentRev)
+
+	// Register an online personal Runner supporting codex local-login for this user,
+	// with a failing local diagnoser installed on codeReviewHandlers to prove
+	// /rereview uses diagnoserForRequest (runnerFallbackBatchDiagnoser) rather than raw h.diagnoser.
+	runnerID := "runner-rr-1"
+	now := time.Now().UTC()
+	_ = store.PutRunner(domain.Runner{
+		ID:            runnerID,
+		Name:          "MacBook-Pro",
+		OwnerUserID:   regOut.User.ID,
+		RunnerVersion: domain.RunnerVersionCLISettings,
+		Status:        domain.RunnerStatusOnline,
+		LastSeenAt:    &now,
+		Runtimes: []domain.RunnerRuntime{
+			{
+				Provider:   assistantEngineCodex,
+				BinaryPath: "/usr/local/bin/codex",
+				Status:     "ready",
+				AuthMode:   domain.RuntimeAuthLocal,
+			},
+		},
+	})
+
+	rawLocal := &failingUnloggedLocalDiagnoser{}
+	sharedDeps := &deps{repo: store}
+	sharedDeps.assistant = &assistantHandlers{deps: sharedDeps}
+	h := &codeReviewHandlers{
+		deps:      sharedDeps,
+		assistant: sharedDeps.assistant,
+		svc:       codereview.NewService(store, func() string { return "rev-next" }),
+		diagnoser: rawLocal,
+	}
+	reqHTTP := httptest.NewRequest(http.MethodPost, "http://example.com/api/codereview/reviews/"+parentRev.ID+"/rereview", nil)
+	reqHTTP.AddCookie(authCk)
+	selected := h.diagnoserForRequest(reqHTTP)
+	rf, ok := selected.(*runnerFallbackBatchDiagnoser)
+	if !ok {
+		t.Fatalf("expected diagnoserForRequest to return *runnerFallbackBatchDiagnoser, got %T", selected)
+	}
+	if def := rf.DefaultExecutor(); def != "codex" {
+		t.Fatalf("expected DefaultExecutor()=codex via online runner, got %q", def)
+	}
+
+	// Test full router path (with 150ms ctx so it exercises /rereview handler end-to-end quickly
+	// without invoking any raw local CLI since PATH="" and HOME is empty).
+	rctx, rcancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer rcancel()
+	reqRereview := httptest.NewRequest(http.MethodPost, "http://example.com/api/codereview/reviews/"+parentRev.ID+"/rereview", strings.NewReader(`{}`)).WithContext(rctx)
+	reqRereview.Header.Set("Content-Type", "application/json")
+	reqRereview.Header.Set("Origin", "http://example.com")
+	reqRereview.AddCookie(authCk)
+	wRR := httptest.NewRecorder()
+	srv.ServeHTTP(wRR, reqRereview)
+	if wRR.Code == http.StatusNotFound || wRR.Code == http.StatusForbidden {
+		t.Fatalf("unexpected route/auth status from /rereview: %d %s", wRR.Code, wRR.Body.String())
+	}
+	if rawLocal.batchCalls != 0 || rawLocal.synthCalls != 0 {
+		t.Fatalf("expected raw unlogged local diagnoser not to be called directly, got batch=%d synth=%d", rawLocal.batchCalls, rawLocal.synthCalls)
 	}
 }

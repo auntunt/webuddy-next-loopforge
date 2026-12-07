@@ -118,10 +118,18 @@ func filterMeaningfulViaSymbols(via []string) (kept []string, hadInput bool) {
 }
 
 func isLowPriorityReviewFile(fp string) bool {
-	low := strings.ToLower(strings.TrimSpace(fp))
+	low := filepath.ToSlash(strings.ToLower(strings.TrimSpace(fp)))
+	base := filepath.Base(low)
 	return strings.HasSuffix(low, "_test.go") ||
 		strings.Contains(low, ".test.") ||
 		strings.Contains(low, ".spec.") ||
+		strings.HasPrefix(base, "test_") ||
+		strings.Contains(low, "/testdata/") ||
+		strings.HasPrefix(low, "testdata/") ||
+		strings.Contains(low, "/fixtures/") ||
+		strings.Contains(low, "/mocks/") ||
+		strings.Contains(low, "/__mocks__/") ||
+		strings.Contains(low, "/__tests__/") ||
 		strings.HasSuffix(low, ".md") ||
 		strings.HasSuffix(low, ".css") ||
 		strings.HasSuffix(low, ".svg") ||

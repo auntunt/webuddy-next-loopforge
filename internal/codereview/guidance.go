@@ -428,7 +428,7 @@ func SynthesizeReviewGuidance(ctx context.Context, diagnoser BatchDiagnoser, rec
 		return fallback
 	}
 
-	synthCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	synthCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
 	defer cancel()
 
 	prompt := buildGuidanceSynthesisPrompt(rec, cm, reqCtx, baselineSignals)
@@ -448,6 +448,15 @@ func SynthesizeReviewGuidance(ctx context.Context, diagnoser BatchDiagnoser, rec
 	}
 
 	parsed, perr := ParseGuidanceJSON(raw)
+	if (perr != nil || parsed == nil) && synthCtx.Err() == nil {
+		retryReq := req
+		retryReq.Prompt = prompt + "\n\n【格式纠偏重试】上一轮输出未包含可解析的 JSON 对象，请严格只输出一个合法 JSON 对象，不要包含多余前后缀。"
+		if retryRaw, rerr := sr.Synthesize(synthCtx, retryReq); rerr == nil && strings.TrimSpace(retryRaw) != "" {
+			if retryParsed, rperr := ParseGuidanceJSON(retryRaw); rperr == nil && retryParsed != nil {
+				parsed, perr = retryParsed, nil
+			}
+		}
+	}
 	if perr != nil || parsed == nil {
 		return fallback
 	}

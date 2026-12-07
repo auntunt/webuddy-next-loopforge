@@ -722,7 +722,7 @@
       ? '<div class="wb-panel" style="border-color:rgba(99,102,241,0.45);background:rgba(99,102,241,0.06)">' +
           '<div class="wb-item-top" style="margin-bottom:4px">' +
             '<div style="display:flex;align-items:center;gap:8px"><strong style="color:#3730a3">🔁 当前审查已被新轮次取代</strong><span class="wb-badge info">第 ' + (r.round || 1) + ' 轮历史记录</span></div>' +
-            '<button type="button" class="button primary small" id="wbCrOpenSupersededBtn" data-review-id="' + esc(r.supersededBy) + '">查看最新一轮复审 →</button>' +
+            '<button type="button" class="button primary small" id="wbCrOpenSupersededBtn" data-cr-action="open-superseded" data-review-id="' + esc(r.supersededBy) + '">查看最新一轮复审 →</button>' +
           '</div>' +
           '<div style="font-size:12.5px;color:#4338ca">本轮记录仅作历史留档，交付与签收请以最新一轮审查（<code>' + esc(r.supersededBy) + '</code>）为准。</div>' +
         '</div>'
@@ -946,16 +946,6 @@
         '</div>' +
       '</div>';
 
-    const uncoveredWarnHTML = hasUncovered
-      ? '<div style="margin-top:6px;padding:6px 10px;border-radius:7px;background:rgba(245,158,11,0.1);border:1px solid rgba(245,158,11,0.35);color:#92400e;font-size:12px">⚠️ AI 审查存在未完整覆盖批次或待核实项：' + esc((r.uncovered || []).join('；') || '请人工逐项核对核心改动后签收') + '</div>'
-      : '';
-    const carryHTML = (r.carry || []).length
-      ? '<div style="margin-bottom:10px;padding:8px 10px;border-radius:8px;background:rgba(239,68,68,0.06);border:1px solid rgba(239,68,68,0.28);font-size:12px">' +
-          '<strong style="color:#991b1b">📌 本轮继承上轮待验证项（' + r.carry.length + ' 项，含人工打回/遗漏问题）</strong>' +
-          '<ul style="margin:4px 0 0;padding-left:18px;color:#7f1d1d">' + r.carry.map(c => '<li>' + esc(c.detail) + '</li>').join('') + '</ul>' +
-        '</div>'
-      : '';
-
     const activeJobBannerHTML = (crState.activeJob && crState.activeJob.jobId)
       ? '<div class="wb-panel" id="wbCrActiveJobBanner" style="margin-bottom:10px;border-color:rgba(99,102,241,0.45);background:rgba(99,102,241,0.08);padding:10px 12px">' +
           '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">' +
@@ -969,105 +959,23 @@
         '</div>'
       : '';
 
-    const plainProgressLine = isMerged
-      ? '✅ 已完成：本次改动已合入主分支'
-      : isSuperseded
-      ? '已有更新的一轮检查，点上方「查看最新一轮复审」继续'
-      : isStale
-        ? '代码又改过了，点「🔄 重新检查最新代码」再继续'
-        : isRejected
-          ? (r.issueId ? '返工清单已写入需求 ' + r.issueId + ' 等待开发助手读取：点「📋 复制给 AI 返工」，改完后再查一轮' : '返工清单已保存等待开发助手读取：点「📋 复制给 AI 返工」，改完后再查一轮')
-          : hasUncovered
-            ? '审查未完整覆盖全部文件，暂不可放行：请补充完整检查后再签收'
-            : r.verdict === 'fail' || blockingList.length > 0
-              ? '存在 ' + blockingList.length + ' 个阻断项，暂不可交付：请先核实判断或打回返工'
-              : isAuthorSelfBlocked
-                ? '作者自查不可放行：请邀请其他团队成员独立复核签收后再交付'
-                : r.deliveredPr && canDeliverPR
-                  ? '还差 1 步：确认无误后点「✅ 合并 PR」完成本次需求'
-                  : canDeliverPR
-                    ? '还差 1 步：点「🚀 提交合并申请」'
-                    : '还差 2 步：核对改动后点「✅ 通过并签收」→ 提交合并申请';
-
-    const s1Status = isStale
-      ? { cls: 'fail', icon: '↻', label: '代码已变更' }
-      : hasUncovered
-        ? { cls: 'unknown', icon: '!', label: '未完整覆盖' }
-        : (r.verdict === 'fail' || blockingList.length > 0)
-          ? { cls: 'fail', icon: '✕', label: '阻断 ' + blockingList.length }
-          : r.verdict === 'pass'
-            ? { cls: 'pass', icon: '✓', label: 'AI 通过' }
-            : { cls: 'unknown', icon: '?', label: '待核实' };
-    const s2Status = isRejected
-      ? { cls: 'fail', icon: '↩', label: '已打回返工' }
-      : hasCurrentFb
-        ? { cls: 'pass', icon: '✓', label: '同伴已签收' }
-        : isAuthorSelfBlocked
-          ? { cls: 'unknown', icon: '⏳', label: '待同伴复核' }
-          : { cls: 'unknown', icon: '○', label: '待签收' };
-    const s3Status = isMerged
-      ? { cls: 'pass', icon: '✓', label: '已合入' }
-      : canDeliverPR
-        ? { cls: 'pass', icon: '🚀', label: r.deliveredPr ? '待合并 PR' : '可提交 PR' }
-        : { cls: 'unknown', icon: '🔒', label: '门禁锁定' };
-
-    const stepPill = (num, title, st) => {
-      const tone = st.cls === 'pass'
-        ? 'border-color:rgba(16,185,129,0.4);background:rgba(16,185,129,0.08);color:#047857'
-        : st.cls === 'fail'
-          ? 'border-color:rgba(239,68,68,0.4);background:rgba(239,68,68,0.08);color:#b91c1c'
-          : 'border-color:rgba(245,158,11,0.38);background:rgba(245,158,11,0.08);color:#b45309';
-      return (
-        '<div style="display:inline-flex;align-items:center;gap:7px;padding:6px 11px;border-radius:10px;border:1px solid;' + tone + ';font-size:12px;font-weight:600">' +
-          '<span style="display:inline-flex;align-items:center;justify-content:center;width:18px;height:18px;border-radius:999px;background:currentColor;color:#fff;font-size:10.5px;font-weight:700">' + st.icon + '</span>' +
-          '<span style="opacity:0.75">' + num + ' ' + title + '</span>' +
-          '<span>' + esc(st.label) + '</span>' +
-        '</div>'
-      );
-    };
-
-    const compactDetailChips = [];
-    if (hasUncovered) {
-      compactDetailChips.push(
-        '<details style="display:inline-block">' +
-          '<summary class="wb-badge unknown" style="cursor:pointer;list-style:none">未覆盖说明 ▾</summary>' +
-          '<div style="margin-top:6px">' + uncoveredWarnHTML + '</div>' +
-        '</details>'
-      );
-    }
-    if (r.round > 1 && r.delta) {
-      compactDetailChips.push(
-        '<span class="wb-badge pass" title="第 ' + r.round + ' 轮复审差量">第' + r.round + '轮 · 已修 ' + (r.delta.fixedItems || []).length + ' · 仍存 ' + (r.delta.persistedItems || []).length + ' · 新增 ' + (r.delta.newItems || []).length + '</span>'
-      );
-    }
-    if (r.carry && r.carry.length) {
-      compactDetailChips.push(
-        '<details style="display:inline-block">' +
-          '<summary class="wb-badge fail" style="cursor:pointer;list-style:none">上轮待验证 (' + r.carry.length + ') ▾</summary>' +
-          '<div style="margin-top:6px">' + carryHTML + '</div>' +
-        '</details>'
-      );
-    }
-    if (receiptHTML) {
-      compactDetailChips.push(
-        '<details style="display:inline-block">' +
-          '<summary class="wb-badge info" style="cursor:pointer;list-style:none">' + (hasCurrentFb ? '签收凭证' : '自查记录') + ' ▾</summary>' +
-          '<div style="margin-top:6px">' + receiptHTML + '</div>' +
-        '</details>'
-      );
-    }
-
     const execBannerHTML = (() => {
       const stats = (codeMap && codeMap.stats) || {};
       const tmhBadge = codeMap
         ? '<span class="wb-badge pass" title="TMH 静态代码图谱确定性Facts">📐 TMH · ' + (stats.changedFiles || orderedFiles.length) + '文件 / ↑' + (stats.upstreamFiles || 0) + '调用方 / ' + (stats.affectedEntrypoints || 0) + '入口 / ' + (stats.touchedTables || 0) + '表</span>'
         : '<span class="wb-badge unknown">📐 TMH：待扫描</span>';
+      const isLLMSynth = Boolean(guidance && (guidance.source === 'tmh+llm' || guidance.source === 'llm'));
+      const isFallbackRule = Boolean(guidance && !isLLMSynth);
       const llmBadge = guidance
-        ? '<span class="wb-badge ' + (guidance.source === 'tmh+llm' || guidance.source === 'llm' ? 'info' : 'unknown') + '">' +
+        ? '<span class="wb-badge ' + (isLLMSynth ? 'info' : 'unknown') + '">' +
             (guidance.source === 'tmh+llm' ? '🤖 TMH+独立LLM导读' : guidance.source === 'llm' ? '🤖 独立LLM导读' : guidance.source === 'tmh_only' ? '📐 TMH规则导读' : '📝 改动结构导读') +
             (guidance.reviewer ? ' · ' + esc(guidance.reviewer) : '') +
           '</span>'
         : '<span class="wb-badge unknown">🤖 导读待生成</span>';
+      const enrichBtnCls = (isFallbackRule || !guidance) ? 'button primary small' : 'button ghost small';
+      const enrichBtnText = crState.enriching
+        ? '⏳ 正在分析…'
+        : (isFallbackRule ? '✨ 升级为独立 LLM 导读' : ((guidance || codeMap) ? '🔄 刷新导读' : '✨ 生成 TMH+LLM 导读'));
       const leadText = (guidance && guidance.executiveSummary) ? guidance.executiveSummary : summaryTakeaway;
       return (
         '<div class="wb-cr-exec-banner" id="wbCrExecBanner">' +
@@ -1078,8 +986,8 @@
             '<div style="font-size:12.5px;line-height:1.5;color:var(--fg,#334155)">' + esc(leadText) + '</div>' +
           '</div>' +
           '<div class="wb-actions" style="flex-shrink:0">' +
-            '<button type="button" class="button ghost small" id="wbCrEnrichBtn" ' + (crState.enriching ? 'disabled' : '') + '>' +
-              (crState.enriching ? '⏳ 正在分析…' : (guidance || codeMap ? '🔄 刷新导读' : '✨ 生成 TMH+LLM 导读')) +
+            '<button type="button" class="' + enrichBtnCls + '" id="wbCrEnrichBtn" ' + (crState.enriching ? 'disabled' : '') + '>' +
+              enrichBtnText +
             '</button>' +
           '</div>' +
         '</div>'
@@ -1097,6 +1005,11 @@
         '<div id="wbCrSideRelationsBody" style="display:' + (activeSideTab === 'relations' ? 'block' : 'none') + '"></div>' +
       '</div>';
 
+    const roundNum = Math.max(1, r.round || 1);
+    const deltaSummaryPillHTML = (r.round > 1 && r.delta)
+      ? '<span class="wb-badge pass" title="第 ' + roundNum + ' 轮复审差量">已修 ' + (r.delta.fixedItems || []).length + ' · 仍存 ' + (r.delta.persistedItems || []).length + ' · 新增 ' + (r.delta.newItems || []).length + '</span>'
+      : '';
+
     const focusedReviewWorkbenchHTML =
       activeJobBannerHTML +
       '<div class="wb-panel" style="border-color:rgba(37,99,235,0.24);padding:14px">' +
@@ -1104,7 +1017,9 @@
           '<div style="min-width:0;flex:1">' +
             '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">' +
               '<h3 style="margin:0;font-size:15.5px">' + esc(r.title) + '</h3>' +
+              '<span class="wb-badge ' + (isSuperseded ? 'unknown' : 'info') + '">第 ' + roundNum + ' 轮' + (isSuperseded ? ' · 已取代' : '') + '</span>' +
               '<span class="wb-meta" style="font-size:12px">' + orderedFiles.length + ' 文件 · +' + totalAddLines + ' / -' + totalDelLines + '</span>' +
+              deltaSummaryPillHTML +
             '</div>' +
           '</div>' +
           '<div class="wb-actions" style="flex-wrap:wrap;gap:6px">' +
@@ -1113,17 +1028,6 @@
             (r.projectId ? '<button type="button" class="button ghost small" id="wbCrJumpPreview" title="右侧浮动实时预览">实时预览</button>' : '') +
           '</div>' +
         '</div>' +
-        '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:8px 10px;border-radius:10px;background:var(--bg-subtle,rgba(148,163,184,0.07));border:1px solid var(--line,#e2e8f0);margin-bottom:10px">' +
-          stepPill('①', 'AI 审查', s1Status) +
-          '<span style="color:var(--muted,#94a3b8);font-weight:700">→</span>' +
-          stepPill('②', '同伴签收', s2Status) +
-          '<span style="color:var(--muted,#94a3b8);font-weight:700">→</span>' +
-          stepPill('③', '合并交付', s3Status) +
-          '<span style="margin-left:auto;font-size:12px;color:var(--muted,#475569)" title="' + esc(plainProgressLine) + '">' + esc(plainProgressLine) + '</span>' +
-        '</div>' +
-        (compactDetailChips.length
-          ? '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-start;margin-bottom:10px">' + compactDetailChips.join('') + '</div>'
-          : '') +
         execBannerHTML +
         '<div class="wb-cr-ide-grid">' +
           '<div style="max-height:620px;overflow:auto;padding-right:4px">' +
@@ -1215,7 +1119,7 @@
         bodyHTML =
           '<div class="wb-cr-unified-row">' +
             '<div style="color:#818cf8;font-weight:600;font-size:13.5px">🔁 当前审查已被最新一轮复审（<code>' + esc(r.supersededBy) + '</code>）取代</div>' +
-            '<button type="button" class="button primary small" id="wbCrOpenSupersededBtn" data-review-id="' + esc(r.supersededBy) + '">查看最新一轮复审 →</button>' +
+            '<button type="button" class="button primary small" data-cr-action="open-superseded" data-review-id="' + esc(r.supersededBy) + '">查看最新一轮复审 →</button>' +
           '</div>';
       } else if (isStale) {
         bodyHTML =
@@ -1302,6 +1206,25 @@
         bodyHTML = feedbackFormHTML;
       }
 
+      const inlineHintBlocks = [];
+      if (hasUncovered && !isMerged && !isSuperseded && !isStale && !isRejected) {
+        const firstUncov = String((r.uncovered || [])[0] || 'AI 审查存在未完整覆盖批次').split('\n')[0].slice(0, 96);
+        inlineHintBlocks.push(
+          '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px;padding:6px 10px;border-radius:8px;background:rgba(245,158,11,0.1);border:1px solid rgba(245,158,11,0.35);font-size:12px;color:#b45309">' +
+            '<span style="min-width:0;flex:1">⚠️ ' + esc(firstUncov) + ((r.uncovered || []).length > 1 ? '（共 ' + r.uncovered.length + ' 项）' : '') + '</span>' +
+            '<button type="button" class="button ghost small" data-cr-action="rerun" style="flex-shrink:0">' + rerunLabel + '</button>' +
+          '</div>'
+        );
+      }
+      if (r.carry && r.carry.length) {
+        inlineHintBlocks.push(
+          '<details style="margin-bottom:8px;font-size:12px">' +
+            '<summary style="cursor:pointer;color:#b91c1c;font-weight:600">📌 继承上轮待验证 (' + r.carry.length + ') ▾</summary>' +
+            '<ul style="margin:4px 0 0;padding-left:18px;color:#991b1b">' + r.carry.map(c => '<li>' + esc(c.detail) + '</li>').join('') + '</ul>' +
+          '</details>'
+        );
+      }
+
       return (
         '<div id="wbCrUnifiedActionCard" class="wb-panel wb-cr-unified-card">' +
           '<div class="wb-cr-stepper-bar">' +
@@ -1322,6 +1245,7 @@
               '</details>' +
             '</div>' +
           '</div>' +
+          inlineHintBlocks.join('') +
           bodyHTML +
         '</div>'
       );
@@ -1369,17 +1293,46 @@
     );
   }
 
+  function formatShortTime(ts) {
+    if (!ts) return '';
+    const d = new Date(ts);
+    if (isNaN(d.getTime())) return '';
+    const pad = n => String(n).padStart(2, '0');
+    return pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+  }
+
   function render() {
     const root = document.getElementById('codereviewRoot');
     if (!root) return;
     const listHTML = crState.reviews.length === 0
       ? '<div class="wb-empty">暂无审查记录</div>'
-      : crState.reviews.map(r =>
-          '<button type="button" class="wb-list-item ' + (r.id === crState.selectedId && !crState.showCreate ? 'active' : '') + '" data-cr-id="' + esc(r.id) + '">' +
-            '<div class="wb-item-top"><span class="wb-item-title">' + esc(r.title) + '</span><span class="wb-actions">' + (r.stale ? '<span class="wb-badge fail">已过期</span>' : '') + '<span class="wb-badge ' + (r.source === 'manual' ? 'unknown' : 'pass') + '">' + (r.source === 'manual' ? '手动' : 'AI') + '</span>' + verdictBadge(r.verdict) + '</span></div>' +
-            '<div class="wb-meta"><span>' + esc(r.writer) + ' → ' + esc(r.reviewer) + '</span><span>' + r.totalParts + ' 批</span><span>阻断 ' + (r.blocking || []).length + '</span></div>' +
-          '</button>'
-        ).join('');
+      : crState.reviews.map(r => {
+          const rnd = Math.max(1, r.round || 1);
+          const isSup = Boolean(r.supersededBy);
+          const gSrc = r.guidance && r.guidance.source;
+          const synthTag = (gSrc === 'tmh+llm' || gSrc === 'llm')
+            ? '<span class="wb-badge info" style="font-size:10px;padding:1px 5px">LLM</span>'
+            : (gSrc ? '<span class="wb-badge unknown" style="font-size:10px;padding:1px 5px">规则</span>' : '');
+          const shortTm = formatShortTime(r.createdAt);
+          return (
+            '<button type="button" class="wb-list-item ' + (r.id === crState.selectedId && !crState.showCreate ? 'active' : '') + '" data-cr-id="' + esc(r.id) + '" style="' + (isSup ? 'opacity:0.72' : '') + '">' +
+              '<div class="wb-item-top">' +
+                '<span class="wb-item-title">' + esc(r.title) + '</span>' +
+                '<span class="wb-actions">' +
+                  '<span class="wb-badge ' + (isSup ? 'unknown' : 'info') + '">第' + rnd + '轮' + (isSup ? '·已取代' : '·最新') + '</span>' +
+                  (r.stale ? '<span class="wb-badge fail">已过期</span>' : '') +
+                  verdictBadge(r.verdict) +
+                '</span>' +
+              '</div>' +
+              '<div class="wb-meta">' +
+                '<span>' + esc(r.writer) + ' → ' + esc(r.reviewer) + '</span>' +
+                '<span>' + r.totalParts + ' 批 · 阻断 ' + (r.blocking || []).length + '</span>' +
+                synthTag +
+                (shortTm ? '<span>' + esc(shortTm) + '</span>' : '') +
+              '</div>' +
+            '</button>'
+          );
+        }).join('');
 
     root.innerHTML =
       '<div class="wb-page">' +
@@ -1420,9 +1373,11 @@
       if (rid && typeof window.openApprovalForRun === 'function') window.openApprovalForRun(rid);
       else if (typeof window.switchView === 'function') window.switchView('approvals');
     });
-    root.querySelector('#wbCrOpenSupersededBtn')?.addEventListener('click', ev => {
-      const nextId = ev.currentTarget.dataset.reviewId || '';
-      if (nextId) selectReview(nextId);
+    root.querySelectorAll('#wbCrOpenSupersededBtn, [data-cr-action="open-superseded"]').forEach(btn => {
+      btn.addEventListener('click', ev => {
+        const nextId = ev.currentTarget.dataset.reviewId || '';
+        if (nextId) selectReview(nextId);
+      });
     });
     const copyReworkBrief = async () => {
       if (!crState.selectedId) return;

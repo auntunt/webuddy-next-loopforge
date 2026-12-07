@@ -466,6 +466,7 @@ func (h *codeReviewHandlers) rereview(c *gin.Context) {
 	if input.Reviewer == "" {
 		input.Reviewer = parentDetail.Review.Reviewer
 	}
+	diagnoser := h.diagnoserForRequest(c.Request)
 	if input.Async {
 		jobID := fmt.Sprintf("crjob-%d", time.Now().UnixNano())
 		job := &codeReviewJob{
@@ -483,10 +484,10 @@ func (h *codeReviewHandlers) rereview(c *gin.Context) {
 		initialSnap := *job
 		h.jobsMu.Unlock()
 
-		go func(in codereview.RunAutomatedReviewInput, act string, j *codeReviewJob) {
+		go func(in codereview.RunAutomatedReviewInput, act string, diag codereview.BatchDiagnoser, j *codeReviewJob) {
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
 			defer cancel()
-			rec, runErr := h.svc.RunAutomatedReviewWithProgress(ctx, in, act, h.diagnoser, func(completed, total int, hdr string) {
+			rec, runErr := h.svc.RunAutomatedReviewWithProgress(ctx, in, act, diag, func(completed, total int, hdr string) {
 				h.jobsMu.Lock()
 				j.CompletedBatches = completed
 				j.TotalBatches = total
@@ -506,11 +507,11 @@ func (h *codeReviewHandlers) rereview(c *gin.Context) {
 			j.CurrentHeader = "复审完成"
 			cp := rec
 			j.Review = &cp
-		}(input, actor, job)
+		}(input, actor, diagnoser, job)
 		c.JSON(http.StatusAccepted, initialSnap)
 		return
 	}
-	rec, runErr := h.svc.RunAutomatedReview(c.Request.Context(), input, actor, h.diagnoser)
+	rec, runErr := h.svc.RunAutomatedReview(c.Request.Context(), input, actor, diagnoser)
 	render(c, rec, runErr)
 }
 
@@ -735,13 +736,43 @@ func codeReviewExecutorToProvider(id string) string {
 }
 
 type runnerFallbackBatchDiagnoser struct {
-	local     codereview.BatchDiagnoser
-	handlers  *codeReviewHandlers
-	user      domain.User
-	hasLocal  bool
+	local      codereview.BatchDiagnoser
+	handlers   *codeReviewHandlers
+	user       domain.User
+	localExecs []codereview.ExecutorInfo
+	runnerExec func(ctx context.Context, req codereview.BatchRequest) (string, error)
+}
+
+func (d *runnerFallbackBatchDiagnoser) canRunOnRunner() bool {
+	if d.runnerExec != nil {
+		return true
+	}
+	return d.handlers != nil && d.handlers.assistant != nil && d.handlers.repo != nil && d.user.ID > 0
+}
+
+func (d *runnerFallbackBatchDiagnoser) DefaultExecutor() string {
+	if id := codereview.PickLoggedInExecutor(d.localExecs); id != "" {
+		return id
+	}
+	if d.handlers != nil && d.handlers.repo != nil && d.user.ID > 0 {
+		if r, eng := scheduleAnyLoginRunner(d.handlers.repo, d.user.ID, ""); r.ID != "" {
+			switch eng {
+			case assistantEngineClaude:
+				return "claude"
+			case assistantEngineCodex:
+				return "codex"
+			case assistantEngineCodeBuddy:
+				return "codebuddy"
+			}
+		}
+	}
+	return ""
 }
 
 func (d *runnerFallbackBatchDiagnoser) runRunnerPrompt(ctx context.Context, req codereview.BatchRequest) (string, error) {
+	if d.runnerExec != nil {
+		return d.runnerExec(ctx, req)
+	}
 	preferred := codeReviewExecutorToProvider(req.Executor)
 	runner, engine := scheduleAnyLoginRunner(d.handlers.repo, d.user.ID, preferred)
 	if runner.ID == "" {
@@ -777,18 +808,29 @@ func (d *runnerFallbackBatchDiagnoser) runRunnerPrompt(ctx context.Context, req 
 }
 
 func (d *runnerFallbackBatchDiagnoser) DiagnoseBatch(ctx context.Context, req codereview.BatchRequest) (codereview.BatchDiagnosis, error) {
-	if d.hasLocal && d.local != nil {
-		return d.local.DiagnoseBatch(ctx, req)
+	localReady := codereview.HasLoggedInLocalExecutor(d.localExecs, req.Executor)
+	if localReady && d.local != nil {
+		diag, err := d.local.DiagnoseBatch(ctx, req)
+		if err == nil && (diag.Verdict == "pass" || diag.Verdict == "fail") {
+			return diag, nil
+		}
+		if !d.canRunOnRunner() {
+			return diag, err
+		}
 	}
-	if d.handlers == nil || d.handlers.assistant == nil || d.handlers.repo == nil || d.user.ID <= 0 {
+	if !d.canRunOnRunner() {
 		if d.local != nil {
 			return d.local.DiagnoseBatch(ctx, req)
 		}
 		return codereview.BatchDiagnosis{Verdict: "unknown"}, fmt.Errorf("未检测到可用的代码审查执行器，请先连接本地执行机器")
 	}
-	raw, err := d.runRunnerPrompt(ctx, req)
+	runnerReq := req
+	if !strings.Contains(runnerReq.Prompt, `"verdict"`) {
+		runnerReq.Prompt = runnerReq.Prompt + "\n\n" + codereview.BatchJSONSchemaInstruction
+	}
+	raw, err := d.runRunnerPrompt(ctx, runnerReq)
 	if err != nil {
-		if d.local != nil {
+		if localReady && d.local != nil {
 			return d.local.DiagnoseBatch(ctx, req)
 		}
 		return codereview.BatchDiagnosis{Verdict: "unknown"}, err
@@ -797,14 +839,24 @@ func (d *runnerFallbackBatchDiagnoser) DiagnoseBatch(ctx context.Context, req co
 }
 
 func (d *runnerFallbackBatchDiagnoser) Synthesize(ctx context.Context, req codereview.BatchRequest) (string, error) {
-	if d.hasLocal && d.local != nil {
+	localReady := codereview.HasLoggedInLocalExecutor(d.localExecs, req.Executor)
+	if localReady && d.local != nil {
+		var raw string
+		var err error
 		if sr, ok := d.local.(codereview.SynthesisRunner); ok {
-			return sr.Synthesize(ctx, req)
+			raw, err = sr.Synthesize(ctx, req)
+		} else {
+			diag, derr := d.local.DiagnoseBatch(ctx, req)
+			raw, err = diag.Text, derr
 		}
-		diag, err := d.local.DiagnoseBatch(ctx, req)
-		return diag.Text, err
+		if err == nil && strings.TrimSpace(raw) != "" {
+			return raw, nil
+		}
+		if !d.canRunOnRunner() {
+			return raw, err
+		}
 	}
-	if d.handlers == nil || d.handlers.assistant == nil || d.handlers.repo == nil || d.user.ID <= 0 {
+	if !d.canRunOnRunner() {
 		if sr, ok := d.local.(codereview.SynthesisRunner); ok {
 			return sr.Synthesize(ctx, req)
 		}
@@ -822,12 +874,12 @@ func (h *codeReviewHandlers) diagnoserForRequest(r *http.Request) codereview.Bat
 	if !found {
 		return h.diagnoser
 	}
-	hasLocal := codereview.PickDefaultExecutor(codereview.DetectExecutors()) != ""
+	execs := codereview.DetectExecutors()
 	return &runnerFallbackBatchDiagnoser{
-		local:    h.diagnoser,
-		handlers: h,
-		user:     domainUser,
-		hasLocal: hasLocal,
+		local:      h.diagnoser,
+		handlers:   h,
+		user:       domainUser,
+		localExecs: execs,
 	}
 }
 
