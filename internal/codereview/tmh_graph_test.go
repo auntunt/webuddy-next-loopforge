@@ -419,6 +419,39 @@ func TestSynthesizeReviewGuidanceRetriesInvalidJSONAndRecovers(t *testing.T) {
 	if !strings.Contains(g.ExecutiveSummary, "核心逻辑已重构") {
 		t.Fatalf("unexpected executiveSummary: %q", g.ExecutiveSummary)
 	}
+	if g.FallbackReason != "" {
+		t.Fatalf("expected empty FallbackReason after recovery, got %q", g.FallbackReason)
+	}
+}
+
+type failingSynthDiagnoser struct {
+	err error
+}
+
+func (d *failingSynthDiagnoser) DiagnoseBatch(_ context.Context, _ codereview.BatchRequest) (codereview.BatchDiagnosis, error) {
+	return codereview.BatchDiagnosis{Verdict: "unknown"}, d.err
+}
+
+func (d *failingSynthDiagnoser) Synthesize(_ context.Context, _ codereview.BatchRequest) (string, error) {
+	return "", d.err
+}
+
+func TestSynthesizeReviewGuidanceSurfacesFallbackReasonOnTimeout(t *testing.T) {
+	rec := domain.CodeReviewRecord{
+		ID:         "rev-timeout-1",
+		Reviewer:   "codex",
+		Verdict:    "pass",
+		Complete:   true,
+		TotalParts: 1,
+	}
+	cm := &domain.CodeReviewCodeMap{Available: true}
+	g := codereview.SynthesizeReviewGuidance(context.Background(), &failingSynthDiagnoser{err: context.DeadlineExceeded}, rec, cm, "", nil, "")
+	if g == nil || g.Source != "tmh_only" {
+		t.Fatalf("expected tmh_only fallback on timeout, got %+v", g)
+	}
+	if !strings.Contains(g.FallbackReason, "超时") {
+		t.Fatalf("expected Chinese timeout fallbackReason, got %q", g.FallbackReason)
+	}
 }
 
 func TestBuildFallbackGuidanceRanksProductionAheadOfTestdata(t *testing.T) {

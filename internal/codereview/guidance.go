@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -418,6 +419,24 @@ func buildGuidanceSynthesisPrompt(rec domain.CodeReviewRecord, cm *domain.CodeRe
 	return b.String()
 }
 
+func summarizeGuidanceFailure(err error, emptyRaw bool) string {
+	if err != nil {
+		msg := strings.TrimSpace(err.Error())
+		low := strings.ToLower(msg)
+		if strings.Contains(low, "context deadline exceeded") || strings.Contains(low, "timeout") {
+			return "独立 LLM 调用超时，请检查执行器网关/WebSocket 或切换可用执行机器后重试"
+		}
+		if r := []rune(msg); len(r) > 160 {
+			msg = string(r[:160]) + "…"
+		}
+		return "独立 LLM 调用失败：" + msg
+	}
+	if emptyRaw {
+		return "独立 LLM 返回空内容，已回退规则导读"
+	}
+	return "独立 LLM 返回内容未包含合法导读 JSON，已回退规则导读"
+}
+
 // SynthesizeReviewGuidance uses an independent LLM (via SynthesisRunner)
 // grounded on TMH CodeMap + batch findings to produce human-friendly functional guidance,
 // falling back deterministically if the LLM runner does not support synthesis or fails.
@@ -425,6 +444,7 @@ func SynthesizeReviewGuidance(ctx context.Context, diagnoser BatchDiagnoser, rec
 	fallback := BuildFallbackGuidance(rec, cm, baselineSignals)
 	sr, ok := diagnoser.(SynthesisRunner)
 	if !ok || sr == nil {
+		fallback.FallbackReason = "当前未配置支持独立 LLM 导读的执行器，已使用规则导读"
 		return fallback
 	}
 
@@ -444,6 +464,8 @@ func SynthesizeReviewGuidance(ctx context.Context, diagnoser BatchDiagnoser, rec
 
 	raw, err := sr.Synthesize(synthCtx, req)
 	if err != nil || strings.TrimSpace(raw) == "" {
+		log.Printf("codereview guidance LLM synthesis failed (review=%s executor=%s): err=%v rawEmpty=%v", rec.ID, rec.Reviewer, err, strings.TrimSpace(raw) == "")
+		fallback.FallbackReason = summarizeGuidanceFailure(err, strings.TrimSpace(raw) == "")
 		return fallback
 	}
 
@@ -455,9 +477,13 @@ func SynthesizeReviewGuidance(ctx context.Context, diagnoser BatchDiagnoser, rec
 			if retryParsed, rperr := ParseGuidanceJSON(retryRaw); rperr == nil && retryParsed != nil {
 				parsed, perr = retryParsed, nil
 			}
+		} else if rerr != nil {
+			err = rerr
 		}
 	}
 	if perr != nil || parsed == nil {
+		log.Printf("codereview guidance LLM JSON parse failed (review=%s executor=%s): err=%v", rec.ID, rec.Reviewer, perr)
+		fallback.FallbackReason = summarizeGuidanceFailure(err, false)
 		return fallback
 	}
 

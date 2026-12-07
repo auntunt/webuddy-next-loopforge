@@ -135,6 +135,7 @@ type CodeReviewGuidance struct {
 	ReadingOrder     []CodeReviewReadingStep  `json:"readingOrder,omitempty"`
 	KeyRisks         []string                 `json:"keyRisks,omitempty"`
 	VerifiedGuards   []string                 `json:"verifiedGuards,omitempty"`
+	FallbackReason   string                   `json:"fallbackReason,omitempty"`
 	GeneratedAt      time.Time                `json:"generatedAt"`
 }
 

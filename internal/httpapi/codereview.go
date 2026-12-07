@@ -785,18 +785,29 @@ func (d *runnerFallbackBatchDiagnoser) DefaultExecutor() string {
 	return ""
 }
 
-func (d *runnerFallbackBatchDiagnoser) runRunnerPrompt(ctx context.Context, req codereview.BatchRequest) (string, error) {
+func (d *runnerFallbackBatchDiagnoser) runRunnerWithEngine(ctx context.Context, req codereview.BatchRequest, forcedEngine string) (string, string, error) {
 	if d.runnerExec != nil {
-		return d.runnerExec(ctx, req)
+		raw, err := d.runnerExec(ctx, req)
+		return raw, req.Executor, err
 	}
-	preferred := codeReviewExecutorToProvider(req.Executor)
-	runner, engine := scheduleAnyLoginRunner(d.handlers.repo, d.user.ID, preferred)
+	preferred := strings.TrimSpace(forcedEngine)
+	if preferred == "" {
+		preferred = codeReviewExecutorToProvider(req.Executor)
+	}
+	var runner domain.Runner
+	var engine string
+	if strings.TrimSpace(forcedEngine) != "" {
+		runner = scheduleLoginRunner(d.handlers.repo, d.user.ID, preferred)
+		engine = preferred
+	} else {
+		runner, engine = scheduleAnyLoginRunner(d.handlers.repo, d.user.ID, preferred)
+	}
 	if runner.ID == "" {
-		return "", fmt.Errorf("未检测到可用的代码审查执行器，请先连接本地执行机器")
+		return "", "", fmt.Errorf("未检测到可用的代码审查执行器，请先连接本地执行机器")
 	}
 	root, err := os.MkdirTemp("", "agentflow-codereview-*")
 	if err != nil {
-		return "", err
+		return "", engine, err
 	}
 	defer os.RemoveAll(root)
 	modelID := engine + ":" + assistantDefaultModel
@@ -820,6 +831,11 @@ func (d *runnerFallbackBatchDiagnoser) runRunnerPrompt(ctx context.Context, req 
 		RemoteBinary: true,
 		Execute:      d.handlers.assistant.conversationExecutor(sess, root),
 	}, d.user, nil)
+	return raw, engine, err
+}
+
+func (d *runnerFallbackBatchDiagnoser) runRunnerPrompt(ctx context.Context, req codereview.BatchRequest) (string, error) {
+	raw, _, err := d.runRunnerWithEngine(ctx, req, "")
 	return raw, err
 }
 
@@ -878,7 +894,35 @@ func (d *runnerFallbackBatchDiagnoser) Synthesize(ctx context.Context, req coder
 		}
 		return "", fmt.Errorf("未检测到可用的代码审查执行器，请先连接本地执行机器")
 	}
-	return d.runRunnerPrompt(ctx, req)
+	// Reserve enough context budget so a secondary online engine can run if the primary stalls.
+	primaryCtx := ctx
+	var cancelPrimary context.CancelFunc
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) > 85*time.Second {
+		primaryCtx, cancelPrimary = context.WithTimeout(ctx, 70*time.Second)
+	}
+	raw, usedEng, err := d.runRunnerWithEngine(primaryCtx, req, "")
+	if cancelPrimary != nil {
+		cancelPrimary()
+	}
+	if err == nil && strings.TrimSpace(raw) != "" {
+		return raw, nil
+	}
+	if d.runnerExec == nil && ctx.Err() == nil && d.handlers != nil && d.handlers.repo != nil {
+		for _, alt := range []string{assistantEngineClaude, assistantEngineCodex, assistantEngineCodeBuddy} {
+			if alt == usedEng {
+				continue
+			}
+			altRunner := scheduleLoginRunner(d.handlers.repo, d.user.ID, alt)
+			if altRunner.ID == "" || altRunner.Status != domain.RunnerStatusOnline {
+				continue
+			}
+			altRaw, _, altErr := d.runRunnerWithEngine(ctx, req, alt)
+			if altErr == nil && strings.TrimSpace(altRaw) != "" {
+				return altRaw, nil
+			}
+		}
+	}
+	return raw, err
 }
 
 func (h *codeReviewHandlers) diagnoserForRequest(r *http.Request) codereview.BatchDiagnoser {

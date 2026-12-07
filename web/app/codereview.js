@@ -1352,6 +1352,9 @@
         ? (ic('loader-2', 13, { spin: true }) + ' 正在分析…')
         : (isFallbackRule ? (ic('cpu', 13) + ' 升级为独立 LLM 导读') : ((guidance || codeMap) ? (ic('refresh-cw', 13) + ' 刷新导读') : (ic('cpu', 13) + ' 生成 TMH+LLM 导读')));
       const leadText = (guidance && guidance.executiveSummary) ? guidance.executiveSummary : summaryTakeaway;
+      const fallbackNoteHTML = (isFallbackRule && guidance && guidance.fallbackReason)
+        ? '<div style="margin-top:4px;font-size:11.5px;color:#b45309;display:flex;align-items:center;gap:4px">' + ic('alert-triangle', 12) + '<span>' + esc(guidance.fallbackReason) + '</span></div>'
+        : '';
       return (
         '<div class="wb-cr-exec-banner" id="wbCrExecBanner">' +
           '<div style="flex:1;min-width:260px">' +
@@ -1359,6 +1362,7 @@
               '<strong style="font-size:12.5px">' + ic('book-open-check', 14) + ' 可信导读与影响总结</strong>' + tmhBadge + llmBadge +
             '</div>' +
             '<div style="font-size:12.5px;line-height:1.5;color:var(--fg,#334155)">' + esc(leadText) + '</div>' +
+            fallbackNoteHTML +
           '</div>' +
           '<div class="wb-actions" style="flex-shrink:0">' +
             '<button type="button" class="' + enrichBtnCls + '" id="wbCrEnrichBtn" ' + (crState.enriching ? 'disabled' : '') + '>' +
@@ -3259,7 +3263,12 @@
             if (idx >= 0) crState.reviews[idx] = updatedDetail.review;
             syncListItemAndKPI(updatedDetail.review);
           }
-          notify('已生成 TMH 代码关系图谱与独立 LLM 功能导读');
+          const g = updatedDetail && updatedDetail.review && updatedDetail.review.guidance;
+          if (g && (g.source === 'tmh+llm' || g.source === 'llm')) {
+            notify('已生成 TMH 代码关系图谱与独立 LLM 功能导读');
+          } else {
+            notify('独立 LLM 导读未完成，已保留规则导读' + (g && g.fallbackReason ? '：' + g.fallbackReason : ''));
+          }
         } catch (err) {
           notify('生成 TMH+LLM 导读失败：' + (err && err.message || '未知错误'));
         } finally {

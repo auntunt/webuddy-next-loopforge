@@ -424,7 +424,14 @@ func buildCLIInvocation(executor, model, prompt string) (string, []string, error
 	m := strings.TrimSpace(model)
 	switch execID {
 	case "codex":
-		args := []string{"exec", "--sandbox", "read-only", "--skip-git-repo-check"}
+		args := []string{
+			"exec", "--sandbox", "read-only", "--skip-git-repo-check",
+			"-c", "features.responses_websockets=false",
+			"-c", "features.responses_websockets_v2=false",
+		}
+		if ap := detectCodexActiveProvider(); ap != "" {
+			args = append(args, "-c", "model_providers."+ap+".supports_websockets=false")
+		}
 		if m != "" {
 			args = append(args, "-m", m)
 		}
@@ -1289,6 +1296,54 @@ var (
 	codexGwModels  []string
 	codexGwUntil   time.Time
 )
+
+func parseCodexActiveProvider(raw string) string {
+	section := ""
+	for _, ln := range strings.Split(raw, "\n") {
+		line := strings.TrimSpace(ln)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
+			section = strings.TrimSpace(line[1 : len(line)-1])
+			continue
+		}
+		if section != "" {
+			continue
+		}
+		eq := strings.IndexByte(line, '=')
+		if eq < 0 {
+			continue
+		}
+		if strings.TrimSpace(line[:eq]) == "model_provider" {
+			v := strings.TrimSpace(line[eq+1:])
+			if idx := strings.Index(v, " #"); idx >= 0 {
+				v = strings.TrimSpace(v[:idx])
+			}
+			v = strings.Trim(v, `"'`)
+			for i := 0; i < len(v); i++ {
+				ch := v[i]
+				if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-') {
+					return ""
+				}
+			}
+			return v
+		}
+	}
+	return ""
+}
+
+func detectCodexActiveProvider() string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
+	raw, err := os.ReadFile(filepath.Join(home, ".codex", "config.toml"))
+	if err != nil {
+		return ""
+	}
+	return parseCodexActiveProvider(string(raw))
+}
 
 func parseCodexGatewayConfig(raw string) (baseURL, token, defaultModel string, ok bool) {
 	var activeProvider string
