@@ -502,6 +502,8 @@ func (s *Service) EnrichReview(ctx context.Context, id string, diagnoser BatchDi
 		return domain.CodeReviewRecord{}, apperr.New(apperr.NotFound, "审查记录不存在")
 	}
 
+	s.InvalidateFreshness(id, rec.RepoPath)
+	defer s.InvalidateFreshness(id, rec.RepoPath)
 	diff := rec.DiffPreview
 	repoPath := strings.TrimSpace(rec.RepoPath)
 	if repoPath != "" && strings.TrimSpace(rec.BaseCommit) != "" && strings.TrimSpace(rec.BaseCommit) != "manual-diff" {

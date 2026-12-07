@@ -44,6 +44,8 @@ def parse(rp: str, text: str | None) -> dict:
         result['diagnostics'].append({'status': 'unknown', 'kind': 'parse', 'file': rp,
                                       'line': getattr(error, 'lineno', 0) or 0, 'message': str(error)})
         return result
+    from .python_routes import endpoints
+    result["endpoints"].extend(endpoints(tree, rp))
     module = _module(rp)
     owners, scopes, methods = {}, {}, []
 

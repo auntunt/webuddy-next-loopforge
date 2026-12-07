@@ -14,6 +14,7 @@ from collections import defaultdict
 from pathlib import Path
 
 from .fsutil import iter_files, read_text, rel
+from .jsts import map_jsts
 
 JAVA_CLASS = re.compile(r"^\s*(?:public\s+|protected\s+|private\s+)?(?:abstract\s+|final\s+|static\s+)*(class|interface|enum|@interface|record)\s+(\w+)")
 CS_CLASS = re.compile(r"^\s*(?:\[[^\]]*\]\s*)*(?:public\s+|internal\s+|protected\s+|private\s+)?(?:abstract\s+|sealed\s+|static\s+|partial\s+)*(class|interface|enum|struct|record)\s+(\w+)(?:<[^>]*>)?\s*(?:\([^)]*\))?\s*(?::\s*([^{]+))?")
@@ -259,7 +260,7 @@ def map_sql_file(rp: str, text: str, m: dict) -> None:
         m["db_objects"].append({"kind": mm.group(1).upper(), "name": name, "file": rp, "line": line})
 
 
-MAP_SUFFIXES = (".go", ".java", ".xml", ".cs", ".vb", ".aspx", ".ascx", ".asmx", ".svc", ".sql", ".properties", ".yml", ".yaml", ".config", ".json", ".py")
+MAP_SUFFIXES = (".js", ".ts", ".jsx", ".tsx", ".mjs", ".cjs", ".prisma", ".go", ".java", ".xml", ".cs", ".vb", ".aspx", ".ascx", ".asmx", ".svc", ".sql", ".properties", ".yml", ".yaml", ".config", ".json", ".py")
 LIST_KEYS = ("endpoints", "entrypoints", "jobs", "listeners", "services", "entities", "data_access", "db_objects", "configs", "diagnostics")
 
 
@@ -287,7 +288,9 @@ def map_file(rp: str, name: str, suf: str, text: str | None) -> dict:
                             m["tables"][table].add(rp)
                             m["db_objects"].append({"kind": "TABLE", "name": table, "file": rp, "line": sql["line"]})
     if text is not None:
-        if suf == ".java":
+        if suf in (".js", ".ts", ".jsx", ".tsx", ".mjs", ".cjs", ".prisma"):
+            map_jsts(rp, text, m)
+        elif suf == ".java":
             map_java(rp, text, m)
         elif suf == ".go":
             from .golang import map_go
@@ -307,6 +310,8 @@ def map_file(rp: str, name: str, suf: str, text: str | None) -> dict:
         if (name.startswith(("application", "bootstrap", "appsettings", "web.config", "app.config", "jdbc", "db", "datasource"))
                 and suf in (".properties", ".yml", ".yaml", ".config", ".json", ".xml")):
             m["configs"].append(rp)
+    from .symbols import meaningful
+    m["symbols"] = {k: v for k, v in m["symbols"].items() if meaningful(k)}
     m["tables"] = {k: sorted(v) for k, v in m["tables"].items()}
     m["symbols"] = dict(m["symbols"])
     return m

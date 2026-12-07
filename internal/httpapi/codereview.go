@@ -77,7 +77,7 @@ func (h *codeReviewHandlers) list(c *gin.Context) {
 			}
 			items := h.svc.ListReviews(pid, limit)
 			h.svc.VerifyFreshnessList(c.Request.Context(), items)
-			c.JSON(http.StatusOK, gin.H{"reviews": items})
+			c.JSON(http.StatusOK, gin.H{"reviews": h.reviewListResponse(items)})
 			return
 		}
 		// Fetch broader window before tenant filtering so other tenants don't starve results.
@@ -96,12 +96,12 @@ func (h *codeReviewHandlers) list(c *gin.Context) {
 			}
 		}
 		h.svc.VerifyFreshnessList(c.Request.Context(), scoped)
-		c.JSON(http.StatusOK, gin.H{"reviews": scoped})
+		c.JSON(http.StatusOK, gin.H{"reviews": h.reviewListResponse(scoped)})
 		return
 	}
 	items := h.svc.ListReviews(pid, limit)
 	h.svc.VerifyFreshnessList(c.Request.Context(), items)
-	c.JSON(http.StatusOK, gin.H{"reviews": items})
+	c.JSON(http.StatusOK, gin.H{"reviews": h.reviewListResponse(items)})
 }
 
 func (h *codeReviewHandlers) resolveAndAuthorizeProject(c *gin.Context, projectID, repoPath, runID, issueID string) (string, bool) {
@@ -200,20 +200,26 @@ func (h *codeReviewHandlers) get(c *gin.Context) {
 	if err == nil {
 		enforcePeer, _ := h.peerReviewRequiredForProject(detail.Review.ProjectID)
 		detail.PeerReviewRequired = enforcePeer
-		if stale, reason := h.svc.VerifyFreshness(c.Request.Context(), detail.Review); stale {
+		if stale, reason := h.svc.VerifyFreshnessCached(c.Request.Context(), detail.Review); stale {
 			detail.Stale = true
 			detail.StaleReason = reason
 			for i := range detail.Feedback {
 				detail.Feedback[i].Current = false
 			}
 		}
+		detail.FreshnessChecked = true
 		detail.Delivery = h.buildDeliveryContext(c.Request.Context(), detail)
+		detail.LifecycleFields = h.reviewLifecycle(detail, defaultAutoTestStore.reviewVerificationSnapshot(detail.Review.ProjectID))
 	}
 	render(c, detail, err)
 }
 
 // POST /api/codereview/reviews/:id/feedback
 func (h *codeReviewHandlers) saveFeedback(c *gin.Context) {
+	if d, err := h.svc.GetReview(c.Param("id")); err == nil {
+		h.svc.InvalidateFreshness(d.Review.ID, d.Review.RepoPath)
+		defer h.svc.InvalidateFreshness(d.Review.ID, d.Review.RepoPath)
+	}
 	var input codereview.FeedbackInput
 	if !decode(c, &input) {
 		return
@@ -368,6 +374,10 @@ func (h *codeReviewHandlers) issueRequirementContext(issueID string) string {
 // Computes/refreshes deterministic TMH CodeMap + independent LLM functional guidance
 // for an existing review record without mutating its tamper-evident Binding.
 func (h *codeReviewHandlers) enrich(c *gin.Context) {
+	if d, err := h.svc.GetReview(c.Param("id")); err == nil {
+		h.svc.InvalidateFreshness(d.Review.ID, d.Review.RepoPath)
+		defer h.svc.InvalidateFreshness(d.Review.ID, d.Review.RepoPath)
+	}
 	id := strings.TrimSpace(c.Param("id"))
 	detail, err := h.svc.GetReview(id)
 	if err != nil {
@@ -403,7 +413,9 @@ func (h *codeReviewHandlers) enrich(c *gin.Context) {
 				updated.Feedback[i].Current = false
 			}
 		}
+		updated.FreshnessChecked = true
 		updated.Delivery = h.buildDeliveryContext(c.Request.Context(), updated)
+		updated.LifecycleFields = h.reviewLifecycle(updated, defaultAutoTestStore.reviewVerificationSnapshot(updated.Review.ProjectID))
 	}
 	render(c, updated, err)
 }
@@ -412,6 +424,10 @@ func (h *codeReviewHandlers) enrich(c *gin.Context) {
 // Starts Round N+1 explicitly bound to parent review :id, preserving parent's original
 // BaseCommit, RepoPath, IssueID, RunID, and carrying over unresolved & human-rejected items.
 func (h *codeReviewHandlers) rereview(c *gin.Context) {
+	if d, err := h.svc.GetReview(c.Param("id")); err == nil {
+		h.svc.InvalidateFreshness(d.Review.ID, d.Review.RepoPath)
+		defer h.svc.InvalidateFreshness(d.Review.ID, d.Review.RepoPath)
+	}
 	parentID := strings.TrimSpace(c.Param("id"))
 	parentDetail, err := h.svc.GetReview(parentID)
 	if err != nil {
@@ -451,14 +467,14 @@ func (h *codeReviewHandlers) rereview(c *gin.Context) {
 		RequirementContext:    reqCtx,
 		TeamExperienceContext: h.teamExperienceContext(pid),
 		Title:                 parentDetail.Review.Title,
-		RepoPath:       parentDetail.Review.RepoPath,
-		BaseRef:        parentDetail.Review.BaseCommit,
-		HeadRef:        strings.TrimSpace(req.HeadRef),
-		WriterKind:     parentDetail.Review.WriterKind,
-		Writer:         parentDetail.Review.Writer,
-		Reviewer:       strings.TrimSpace(req.Reviewer),
-		Model:          strings.TrimSpace(req.Model),
-		Async:          req.Async || c.Query("async") == "1",
+		RepoPath:              parentDetail.Review.RepoPath,
+		BaseRef:               parentDetail.Review.BaseCommit,
+		HeadRef:               strings.TrimSpace(req.HeadRef),
+		WriterKind:            parentDetail.Review.WriterKind,
+		Writer:                parentDetail.Review.Writer,
+		Reviewer:              strings.TrimSpace(req.Reviewer),
+		Model:                 strings.TrimSpace(req.Model),
+		Async:                 req.Async || c.Query("async") == "1",
 	}
 	if input.HeadRef == "" {
 		input.HeadRef = "HEAD"
@@ -1234,7 +1250,7 @@ func (h *codeReviewHandlers) resolveDeliveryTarget(ctx context.Context, r domain
 
 func (h *codeReviewHandlers) buildDeliveryContext(ctx context.Context, detail codereview.ReviewDetail) *codereview.ReviewDeliveryContext {
 	r := detail.Review
-	ev := h.evaluateReviewState(ctx, detail)
+	ev := h.evaluateReviewState(ctx, detail, false)
 	peerReq, writableCnt := h.peerReviewRequiredForProject(r.ProjectID)
 	remoteProject, remoteProvider, srcBranch, targetBranch, forgeRepo := h.resolveDeliveryTarget(ctx, r, "", "")
 	deliveryMode := "patch_only"
@@ -1272,7 +1288,7 @@ func (h *codeReviewHandlers) buildDeliveryContext(ctx context.Context, detail co
 	}
 }
 
-func (h *codeReviewHandlers) evaluateReviewState(ctx context.Context, detail codereview.ReviewDetail) reviewGateEvaluation {
+func (h *codeReviewHandlers) evaluateReviewState(ctx context.Context, detail codereview.ReviewDetail, live ...bool) reviewGateEvaluation {
 	r := detail.Review
 	if strings.TrimSpace(r.SupersededBy) != "" {
 		return reviewGateEvaluation{
@@ -1281,7 +1297,15 @@ func (h *codeReviewHandlers) evaluateReviewState(ctx context.Context, detail cod
 			Reason:     fmt.Sprintf("当前审查已被更新的复审记录（%s）取代，请以最新一轮审查为准。", r.SupersededBy),
 		}
 	}
-	if isStale, staleReason := h.svc.VerifyFreshness(ctx, r); isStale {
+	check := h.svc.VerifyFreshness
+	if len(live) > 0 && !live[0] {
+		check = h.svc.VerifyFreshnessCached
+	}
+	isStale, staleReason := detail.Stale, detail.StaleReason
+	if len(live) == 0 || live[0] || !detail.FreshnessChecked {
+		isStale, staleReason = check(ctx, r)
+	}
+	if isStale {
 		return reviewGateEvaluation{
 			State:      "stale",
 			GatePassed: false,
@@ -1542,6 +1566,10 @@ func (h *codeReviewHandlers) evaluateDeliveryGate(c *gin.Context, detail coderev
 // and creates a remote PR/MR (without auto-merging) or returns patch_only mode
 // for archive/local-only repositories without a configured remote.
 func (h *codeReviewHandlers) deliverPR(c *gin.Context) {
+	if d, err := h.svc.GetReview(c.Param("id")); err == nil {
+		h.svc.InvalidateFreshness(d.Review.ID, d.Review.RepoPath)
+		defer h.svc.InvalidateFreshness(d.Review.ID, d.Review.RepoPath)
+	}
 	id := strings.TrimSpace(c.Param("id"))
 	detail, err := h.svc.GetReview(id)
 	if err != nil {
@@ -1667,6 +1695,10 @@ func (h *codeReviewHandlers) resolveForgeCredForReview(c *gin.Context, projectID
 // Human-only gated PR merge: verifies human caller, delivery gate pass, and branch HEAD
 // match before merging the PR on GitHub/Gitea/GitBucket/GitLab/Bitbucket/Gongfeng and closing the linked Issue.
 func (h *codeReviewHandlers) mergePR(c *gin.Context) {
+	if d, err := h.svc.GetReview(c.Param("id")); err == nil {
+		h.svc.InvalidateFreshness(d.Review.ID, d.Review.RepoPath)
+		defer h.svc.InvalidateFreshness(d.Review.ID, d.Review.RepoPath)
+	}
 	id := strings.TrimSpace(c.Param("id"))
 	detail, err := h.svc.GetReview(id)
 	if err != nil {
@@ -1760,6 +1792,10 @@ func (h *codeReviewHandlers) mergePR(c *gin.Context) {
 // Human-only gated completion for local / archive-imported repositories without a remote Git PR:
 // verifies human caller and delivery gate pass, marks the review delivered/merged, and closes any linked Issue.
 func (h *codeReviewHandlers) completeLocalDelivery(c *gin.Context) {
+	if d, err := h.svc.GetReview(c.Param("id")); err == nil {
+		h.svc.InvalidateFreshness(d.Review.ID, d.Review.RepoPath)
+		defer h.svc.InvalidateFreshness(d.Review.ID, d.Review.RepoPath)
+	}
 	id := strings.TrimSpace(c.Param("id"))
 	detail, err := h.svc.GetReview(id)
 	if err != nil {
@@ -1887,4 +1923,82 @@ func (h *codeReviewHandlers) exportPatch(c *gin.Context) {
 	}, detail.Review.ID)
 	c.Header("Content-Disposition", fmt.Sprintf(`attachment; filename="webuddy-review-%s.patch"`, safeID))
 	c.Data(http.StatusOK, "text/x-patch; charset=utf-8", []byte(b.String()))
+}
+
+// reviewListResponse loads feedback and verification data once per project.
+func (h *codeReviewHandlers) reviewListResponse(items []domain.CodeReviewRecord) []codereview.ReviewResponse {
+	out := make([]codereview.ReviewResponse, 0, len(items))
+	feedback := map[string][]domain.CodeReviewFeedback{}
+	snapshots := map[string]reviewVerificationSnapshot{}
+	for _, r := range items {
+		if _, ok := snapshots[r.ProjectID]; !ok {
+			snapshots[r.ProjectID] = defaultAutoTestStore.reviewVerificationSnapshot(r.ProjectID)
+			feedback[r.ProjectID] = h.repo.CodeReviewFeedbacksByProject(r.ProjectID)
+		}
+		d := codereview.ReviewDetail{Review: r, Stale: r.Stale}
+		for _, f := range feedback[r.ProjectID] {
+			if f.ReviewID == r.ID {
+				f.Current = !r.Stale && r.Binding != "" && f.Binding == r.Binding
+				d.Feedback = append(d.Feedback, f)
+			}
+		}
+		out = append(out, codereview.ReviewResponse{CodeReviewRecord: r, LifecycleFields: h.reviewLifecycle(d, snapshots[r.ProjectID])})
+	}
+	return out
+}
+func (h *codeReviewHandlers) reviewLifecycle(d codereview.ReviewDetail, snapshot reviewVerificationSnapshot) codereview.LifecycleFields {
+	r := d.Review
+	fields := codereview.LifecycleFields{VerificationSummary: snapshot.summary(r)}
+	peer, _ := h.peerReviewRequiredForProject(r.ProjectID)
+	seen := map[string]bool{}
+	for _, f := range d.Feedback {
+		if d.Stale || r.Stale || !f.Current {
+			continue
+		}
+		dec := codereview.NormalizeFeedbackDecision(f)
+		if dec == "comment" {
+			if fields.HumanDecision == "" {
+				fields.HumanDecision = "comment"
+			}
+			continue
+		}
+		actor := strings.ToLower(strings.TrimSpace(f.Actor))
+		if actor == "" {
+			actor = f.ID
+		}
+		if seen[actor] {
+			continue
+		}
+		seen[actor] = true
+		reject := dec == "request_changes" || len(f.Missed) > 0
+		judgments := map[string]string{}
+		for _, j := range f.Findings {
+			judgments[j.ID] = j.Verdict
+			if strings.HasPrefix(j.ID, "blocking:") && strings.EqualFold(j.Verdict, "valid") {
+				reject = true
+			}
+		}
+		if reject {
+			fields.HumanDecision = "request_changes"
+			fields.HumanSignedOff = false
+			continue
+		}
+		if fields.HumanDecision == "request_changes" {
+			continue
+		}
+		if dec == "approve" {
+			fields.HumanDecision = "approve"
+			cleared := true
+			for i := range r.Blocking {
+				if !strings.EqualFold(judgments[fmt.Sprintf("blocking:%d", i)], "false_positive") {
+					cleared = false
+				}
+			}
+			if cleared && (!peer || !isAuthorOrWriterActor(r, f.Actor)) {
+				fields.HumanSignedOff = true
+			}
+		}
+	}
+	fields.EffectiveStatus = codereview.ComputeEffectiveStatus(r, fields.HumanDecision, fields.HumanSignedOff)
+	return fields
 }

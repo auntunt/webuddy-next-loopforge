@@ -1093,3 +1093,74 @@ body.dark .wb-cr-guidance-tab.is-active {
 .wb-dot-success { background: #10b981; }
 .wb-dot-info { background: #3b82f6; }
 .wb-dot-muted { background: #94a3b8; }
+
+/* Neutral / muted status badge (for superseded & awaiting human check without alarming orange) */
+.wb-badge.neutral {
+  background: rgba(148, 163, 184, 0.14);
+  color: var(--muted, #64748b);
+  border: 1px solid rgba(148, 163, 184, 0.24);
+}
+
+[data-theme="dark"] .wb-badge.neutral {
+  background: rgba(148, 163, 184, 0.12);
+  color: #a1a1aa;
+  border-color: rgba(148, 163, 184, 0.22);
+}
+
+/* Compact live verification pill in Code Review header & AutoTest slide-over context */
+.wb-cr-verify-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  border: 1px solid var(--line, #e2e8f0);
+  background: var(--bg-soft, rgba(148, 163, 184, 0.08));
+  color: var(--muted, #64748b);
+  transition: border-color 0.14s ease, background-color 0.14s ease;
+}
+
+.wb-cr-verify-pill:hover {
+  border-color: var(--line-strong, #cbd5e1);
+}
+
+.wb-cr-verify-pill.is-pass {
+  border-color: rgba(16, 185, 129, 0.38);
+  background: rgba(16, 185, 129, 0.12);
+  color: #059669;
+}
+
+.wb-cr-verify-pill.is-fail {
+  border-color: rgba(239, 68, 68, 0.38);
+  background: rgba(239, 68, 68, 0.12);
+  color: #dc2626;
+}
+
+.wb-cr-verify-pill.is-partial {
+  border-color: rgba(245, 158, 11, 0.38);
+  background: rgba(245, 158, 11, 0.12);
+  color: #b45309;
+}
+
+[data-theme="dark"] .wb-cr-verify-pill.is-pass {
+  color: #34d399;
+}
+
+[data-theme="dark"] .wb-cr-verify-pill.is-fail {
+  color: #f87171;
+}
+
+[data-theme="dark"] .wb-cr-verify-pill.is-partial {
+  color: #fbbf24;
+}
+
+.wb-cr-at-context {
+  border: 1px solid var(--line, #e2e8f0);
+  border-radius: 10px;
+  padding: 12px 14px;
+  margin-bottom: 12px;
+  background: var(--bg-soft, rgba(148, 163, 184, 0.05));
+}

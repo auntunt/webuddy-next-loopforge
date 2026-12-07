@@ -24,9 +24,9 @@ type TMHGraphProvider interface {
 
 type rawTMHImpactPayload struct {
 	CodeImpact struct {
-		TablesUsed       []string `json:"tables_used"`
-		TableUsers       []string `json:"table_users"`
-		ReferencedBy     []struct {
+		TablesUsed   []string `json:"tables_used"`
+		TableUsers   []string `json:"table_users"`
+		ReferencedBy []struct {
 			File  string   `json:"file"`
 			Level int      `json:"level"`
 			Via   []string `json:"via"`
@@ -88,18 +88,130 @@ func isCodeSourceFile(fp string) bool {
 }
 
 var genericTMHNoiseSymbols = map[string]bool{
-	"main": true, "init": true, "index": true, "app": true, "message": true, "messages": true,
-	"error": true, "errors": true, "err": true, "data": true, "config": true, "status": true,
-	"state": true, "run": true, "new": true, "get": true, "set": true, "list": true, "test": true,
-	"default": true, "value": true, "values": true, "result": true, "results": true, "item": true,
-	"items": true, "type": true, "name": true, "id": true, "ids": true, "key": true, "keys": true,
-	"file": true, "files": true, "path": true, "url": true, "ctx": true, "req": true, "res": true,
-	"resp": true, "body": true, "args": true, "opts": true, "info": true, "log": true,
-	"render": true, "update": true, "create": true, "delete": true, "save": true, "load": true,
-	"open": true, "close": true, "start": true, "stop": true, "handle": true, "handler": true,
-	"check": true, "parse": true, "format": true, "read": true, "write": true, "send": true,
-	"build": true, "make": true, "copy": true, "len": true, "size": true, "count": true,
-	"time": true, "now": true,
+	"main":     true,
+	"init":     true,
+	"index":    true,
+	"app":      true,
+	"message":  true,
+	"messages": true,
+	"error":    true,
+	"errors":   true,
+	"err":      true,
+	"data":     true,
+	"config":   true,
+	"status":   true,
+	"state":    true,
+	"run":      true,
+	"new":      true,
+	"get":      true,
+	"set":      true,
+	"list":     true,
+	"test":     true,
+	"default":  true,
+	"value":    true,
+	"values":   true,
+	"result":   true,
+	"results":  true,
+	"item":     true,
+	"items":    true,
+	"type":     true,
+	"name":     true,
+	"id":       true,
+	"ids":      true,
+	"key":      true,
+	"keys":     true,
+	"file":     true,
+	"files":    true,
+	"path":     true,
+	"url":      true,
+	"ctx":      true,
+	"req":      true,
+	"res":      true,
+	"resp":     true,
+	"body":     true,
+	"args":     true,
+	"opts":     true,
+	"info":     true,
+	"log":      true,
+	"render":   true,
+	"update":   true,
+	"create":   true,
+	"delete":   true,
+	"save":     true,
+	"load":     true,
+	"open":     true,
+	"close":    true,
+	"start":    true,
+	"stop":     true,
+	"handle":   true,
+	"handler":  true,
+	"check":    true,
+	"parse":    true,
+	"format":   true,
+	"read":     true,
+	"write":    true,
+	"send":     true,
+	"build":    true,
+	"make":     true,
+	"copy":     true,
+	"len":      true,
+	"size":     true,
+	"count":    true,
+	"time":     true,
+	"now":      true,
+	"server":   true,
+	"client":   true,
+	"helper":   true,
+	"utils":    true,
+	"common":   true,
+	"base":     true,
+	"core":     true,
+	"route":    true,
+	"router":   true,
+	"routes":   true,
+	"model":    true,
+	"models":   true,
+	"schema":   true,
+	"query":    true,
+	"response": true,
+	"request":  true,
+	"payload":  true,
+	"output":   true,
+	"input":    true,
+	"options":  true,
+	"context":  true,
+	"service":  true,
+	"store":    true,
+	"cache":    true,
+	"user":     true,
+	"users":    true,
+	"token":    true,
+	"event":    true,
+	"events":   true,
+	"action":   true,
+	"actions":  true,
+	"dispatch": true,
+	"execute":  true,
+	"process":  true,
+	"verify":   true,
+	"validate": true,
+	"string":   true,
+	"strings":  true,
+	"bytes":    true,
+	"setup":    true,
+	"next":     true,
+	"prev":     true,
+	"done":     true,
+	"true":     true,
+	"false":    true,
+	"null":     true,
+	"none":     true,
+	"nil":      true,
+	"self":     true,
+	"this":     true,
+	"super":    true,
+	"props":    true,
+	"children": true,
 }
 
 func filterMeaningfulViaSymbols(via []string) (kept []string, hadInput bool) {
@@ -160,6 +272,12 @@ func formatTMHEntryName(e rawTMHEntry) string {
 	method := strings.TrimSpace(e.Method)
 	path := strings.TrimSpace(e.Path)
 	name := strings.TrimSpace(e.Name)
+	if strings.EqualFold(e.Kind, "cli") && method == "" {
+		method = "CLI"
+		if path == "" {
+			path = name
+		}
+	}
 	if method != "" && path != "" {
 		return strings.ToUpper(method) + " " + path
 	}

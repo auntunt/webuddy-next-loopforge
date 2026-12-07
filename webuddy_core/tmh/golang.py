@@ -21,6 +21,7 @@ from pathlib import Path
 
 from . import domains as dommod
 from .fsutil import read_text
+from .symbols import meaningful
 
 FUNC = re.compile(r"^func\s*(?:\(\s*(\w+)?\s*\*?\s*(\w+)(?:\[[^\]]*\])?\s*\)\s*)?(\w+)\s*(?:\[[^\]]*\])?\s*\(", re.M)
 TYPE = re.compile(r"^(?:type\s+|[ \t]+)(\w+)(?:\[[^\]\n]*\])?\s+(struct|interface)\s*\{", re.M)
@@ -475,7 +476,7 @@ def map_go(rp: str, text: str, m: dict) -> None:
     # match lowercase verbs and r.Method(verb, ...). chi `x.Route("/p",
     # func(r chi.Router){...})` scopes a path prefix and `x.Group(func...)`
     # only middleware, in both cases for the literal's parameter name.
-    rx = ROUTE_CHI if any("go-chi/chi" in p for _, p in imports(text)) else ROUTE
+    rx = ROUTE_CHI
 
     def scan_routes(start: int, end: int, local: dict, depth: int) -> None:
         i = start
@@ -503,9 +504,10 @@ def map_go(rp: str, text: str, m: dict) -> None:
             i = j + 1
             if not rm:
                 continue
-            k = ln.find("(", rm.end() - 1)
-            e = _close(ln, k)
-            args = _split(ln[k + 1:e] if e > 0 else ln[k + 1:])
+            line_start = j - len(ln)
+            k = line_start + ln.find("(", rm.end() - 1)
+            e = _close(masked, k)
+            args = _split(cm[k + 1:e] if e > k else cm[k + 1:j])
             if not args:
                 continue
             raw = rm.group(2)
@@ -520,19 +522,40 @@ def map_go(rp: str, text: str, m: dict) -> None:
                 a0 = args[0].strip()
             if not a0.startswith('"') or len(args) < 2:
                 continue
-            if verb in ("ANY", "HANDLEFUNC"):
+            if verb in ("ANY", "HANDLEFUNC", "HANDLE"):
                 verb = "ANY"
             handler = args[-1].strip()
-            if not re.match(r"^[A-Za-z_][\w.]*$", handler):
-                continue
+            if handler.startswith("func"):
+                handler = "inline_%d" % line_no
+            elif not re.match(r"^[A-Za-z_][\w.]*$", handler):
+                if raw == "Handle":
+                    handler = "handler_%d" % line_no
+                else:
+                    continue
+            methods = re.search(r'\.Methods\(([^)]*)\)', ln)
+            if methods:
+                verb = ",".join(re.findall(r'"([A-Z]+)"', methods.group(1))) or verb
             if "." not in handler:
                 handler = "%s.%s" % (pkg, handler)
-            path = mapmod._join_path(local.get(rm.group(1), ""), a0.strip('"'))
+            raw_path = a0.strip('"')
+            if raw in ("Handle", "HandleFunc") and re.match(r"^[A-Z]+ /", raw_path):
+                verb, raw_path = raw_path.split(" ", 1)
+            path = mapmod._join_path(local.get(rm.group(1), ""), raw_path)
             stack = "net/http" if raw == "HandleFunc" else ("chi" if raw in CHI_VERBS else "gin")
             m["endpoints"].append({"method": verb, "path": path, "handler": handler, "file": rp,
                                    "line": line_no, "stack": stack})
 
     for fm in FUNC.finditer(cm):
+        name = fm.group(3)
+        line = cm.count("\n", 0, fm.start()) + 1
+        if meaningful(name):
+            m["symbols"][name].append({"file": rp, "line": line, "kind": "function", "fqn": pkg + "." + name})
+        if pkg == "main" and name == "main" and not fm.group(2):
+            m["endpoints"].append({"kind": "cli", "method": "CLI", "path": str(Path(rp).parent) if "/" in rp else "main",
+                                   "handler": "main.main", "file": rp, "line": line, "stack": "go-main"})
+        if name == "ServeHTTP" and fm.group(2):
+            m["endpoints"].append({"kind": "entrypoint", "method": "ANY", "path": "<dispatcher:" + fm.group(2) + ">",
+                                   "handler": fm.group(2) + ".ServeHTTP", "file": rp, "line": line, "stack": "net/http"})
         po = cm.find("(", fm.end() - 1)
         pcl = _close(cm, po)
         bs = _body_start(masked, pcl + 1) if pcl > 0 else -1

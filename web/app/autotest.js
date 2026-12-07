@@ -114,8 +114,9 @@
       .wb-at-btn.warn { border-color: rgba(245,158,11,.5); color: #b45309; background: rgba(245,158,11,.08); }
       .wb-at-btn.danger { border-color: rgba(239,68,68,.45); color: #dc2626; }
       .wb-at-btn:disabled { opacity: .55; cursor: not-allowed; }
-      .wb-at-banner { padding: 10px 14px; border-radius: 10px; margin-bottom: 14px; font-size: 12.5px; display: flex; justify-content: space-between; align-items: center; }
+      .wb-at-banner { padding: 10px 14px; border-radius: 10px; margin-bottom: 14px; font-size: 12.5px; display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
       .wb-at-banner.busy { background: rgba(37,99,235,.09); border: 1px solid rgba(37,99,235,.3); color: #1d4ed8; }
+      .wb-at-banner.info { background: rgba(37,99,235,.07); border: 1px solid rgba(37,99,235,.26); color: var(--fg, #1e293b); }
       .wb-at-banner.ok { background: rgba(16,185,129,.1); border: 1px solid rgba(16,185,129,.35); color: #047857; }
       .wb-at-banner.err { background: rgba(239,68,68,.09); border: 1px solid rgba(239,68,68,.35); color: #b91c1c; }
     `;
@@ -172,6 +173,13 @@
       if (!atState.draft.preconditionUrl && data.suggestedAuthPath) {
         atState.draft.preconditionUrl = data.suggestedAuthPath;
       }
+      const pendingCtx = window.__wbPendingAutoTestContext;
+      if (pendingCtx && (!pendingCtx.projectId || !pid || pendingCtx.projectId === pid)) {
+        if (!atState.draft.title && pendingCtx.title) atState.draft.title = pendingCtx.title;
+        if (!atState.draft.baseUrl && pendingCtx.baseUrl) atState.draft.baseUrl = pendingCtx.baseUrl;
+        if (!atState.draft.preconditionUrl && pendingCtx.preconditionUrl) atState.draft.preconditionUrl = pendingCtx.preconditionUrl;
+        if (!atState.draft.naturalRequirement && pendingCtx.naturalRequirement) atState.draft.naturalRequirement = pendingCtx.naturalRequirement;
+      }
     } catch (e) {
       atState.errorMsg = e.message || String(e);
     } finally {
@@ -193,7 +201,10 @@
         method: 'POST',
         body: JSON.stringify(pendingReviewId ? { reviewId: pendingReviewId } : {}),
       });
-      if (pendingReviewId) window.__wbPendingReviewId = '';
+      if (pendingReviewId) {
+        window.__wbPendingReviewId = '';
+        window.__wbPendingAutoTestContext = null;
+      }
       const r = res.run || {};
       const linkNote = r.reviewId ? `（已自动关联至代码审查 ${r.reviewId} 的三合一证据卡）` : '';
       if (r.status === 'healed' && r.healDiff) {
@@ -226,7 +237,10 @@
         method: 'POST',
         body: JSON.stringify({ projectId: currentProjectId(), reviewId: pendingReviewId || undefined }),
       });
-      if (pendingReviewId) window.__wbPendingReviewId = '';
+      if (pendingReviewId) {
+        window.__wbPendingReviewId = '';
+        window.__wbPendingAutoTestContext = null;
+      }
       const linkedRuns = (res.runs || []).filter(x => x && x.reviewId);
       const linkNote = linkedRuns.length > 0 ? `（已自动关联 ${linkedRuns.length} 条结果至代码审查 ${linkedRuns[0].reviewId}）` : '';
       atState.toastMsg = `全量回归完成：共执行 ${res.total} 条，通过 ${res.passed} 条，AI 自愈 ${res.healed} 条，待裁定异常 ${res.failed} 条。${linkNote}`;
@@ -350,17 +364,31 @@
     atState.errorMsg = '';
     render();
     try {
+      const pendingReviewId = String(window.__wbPendingReviewId || '').trim();
+      const pendingCtx = window.__wbPendingAutoTestContext || null;
       const res = await reqJSON('/api/webuddy/autotest/cases/generate', {
         method: 'POST',
         body: JSON.stringify({
-          projectId: currentProjectId(),
+          projectId: currentProjectId() || (pendingCtx && pendingCtx.projectId) || '',
+          reviewId: pendingReviewId || undefined,
           title: d.title,
           baseUrl: d.baseUrl,
           preconditionUrl: d.preconditionUrl,
+          linkedIssueId: (pendingCtx && pendingCtx.issueId) || '',
           naturalRequirement: d.naturalRequirement,
           steps: parsedSteps,
         }),
       });
+      if (pendingReviewId && res.case && res.case.id && (!res.run || !res.run.reviewId)) {
+        try {
+          await reqJSON('/api/webuddy/autotest/cases/' + encodeURIComponent(res.case.id) + '/run', {
+            method: 'POST',
+            body: JSON.stringify({ reviewId: pendingReviewId }),
+          });
+          window.__wbPendingReviewId = '';
+          window.__wbPendingAutoTestContext = null;
+        } catch (_) {}
+      }
       atState.showCreateModal = false;
       atState.selectedCaseId = res.case ? res.case.id : '';
       atState.toastMsg = `已真机验证并固化确定性用例「${res.case?.title || ''}」（Rev 1，采集控件数字身份证并完成首轮截图存证）！后续回归 0 Token 秒级执行。`;
@@ -705,7 +733,7 @@
         </div>
 
         ${atState.busy ? `<div class="wb-at-banner busy"><span>${esc(atState.busyText)}</span></div>` : ''}
-        ${window.__wbPendingReviewId ? `<div class="wb-at-banner info"><span>本次运行将自动关联至代码审查 <code>${esc(window.__wbPendingReviewId)}</code> 的交付证据（执行一次后自动清空）</span><button class="wb-at-btn" id="wbAtCancelLinkReview" style="padding:2px 8px;">取消关联</button></div>` : ''}
+        ${window.__wbPendingReviewId ? `<div class="wb-at-banner info"><span>本次验证已预绑定代码审查 <code>${esc(window.__wbPendingReviewId)}</code>${window.__wbPendingAutoTestContext && window.__wbPendingAutoTestContext.entrypoints && window.__wbPendingAutoTestContext.entrypoints.length ? ' · 波及入口：' + esc(window.__wbPendingAutoTestContext.entrypoints.slice(0, 3).join('、')) : ''}</span><div style="display:flex;gap:6px;"><button class="wb-at-btn" id="wbAtBackToReviewBtn" style="padding:2px 8px;">返回代码审查</button><button class="wb-at-btn" id="wbAtCancelLinkReview" style="padding:2px 8px;">取消关联</button></div></div>` : ''}
         ${atState.toastMsg ? `<div class="wb-at-banner ok"><span>${esc(atState.toastMsg)}</span><button class="wb-at-btn" id="wbAtClearToast" style="padding:2px 8px;">知道了</button></div>` : ''}
         ${atState.errorMsg ? `<div class="wb-at-banner err"><span>${esc(atState.errorMsg)}</span></div>` : ''}
 
@@ -821,8 +849,14 @@
         }
       };
     }
+    on('#wbAtBackToReviewBtn', () => {
+      const rid = String(window.__wbPendingReviewId || '').trim();
+      if (rid && typeof window.openWebuddyCodeReview === 'function') window.openWebuddyCodeReview(rid);
+      else if (typeof window.switchView === 'function') window.switchView('codereview');
+    });
     on('#wbAtCancelLinkReview', () => {
       window.__wbPendingReviewId = '';
+      window.__wbPendingAutoTestContext = null;
       render();
     });
     on('#wbAtClearToast', () => {

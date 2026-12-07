@@ -560,3 +560,45 @@ func TestWorktreeDirtyIgnoresTMHAndDefaultBranchMergeBase(t *testing.T) {
 		t.Fatalf("expected VerifyFreshness to also catch untracked_draft.go, got stale=%v reason=%s", stale, reason)
 	}
 }
+
+type cleanUnknownDiagnoser struct{ fail bool }
+
+func (d cleanUnknownDiagnoser) DiagnoseBatch(_ context.Context, req codereview.BatchRequest) (codereview.BatchDiagnosis, error) {
+	if d.fail && req.Index == 2 {
+		return codereview.BatchDiagnosis{}, fmt.Errorf("executor unavailable")
+	}
+	return codereview.BatchDiagnosis{Verdict: "unknown", Evidence: "Inspected batch: no blocking defects"}, nil
+}
+func TestCodeReviewFourCleanBatches(t *testing.T) {
+	for _, mode := range []string{"clean", "error", "binary"} {
+		t.Run(mode, func(t *testing.T) {
+			store, err := repo.OpenTest()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			svc := codereview.NewService(store, func() string { return "four-" + mode })
+			diff := ""
+			for i := 0; i < 4; i++ {
+				diff += fmt.Sprintf("diff --git a/file%d.go b/file%d.go\n--- a/file%d.go\n+++ b/file%d.go\n@@ -1 +1 @@\n+", i, i, i, i) + strings.Repeat("// inspected padding\n", 900)
+			}
+			if mode == "binary" {
+				diff += "diff --git a/image.png b/image.png\nBinary files a/image.png and b/image.png differ\n"
+			}
+			rec, err := svc.RunAutomatedReview(context.Background(), codereview.RunAutomatedReviewInput{ProjectID: "p", Diff: diff, Writer: "codex", Reviewer: "claude"}, "alice", cleanUnknownDiagnoser{mode == "error"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rec.TotalParts != 4 {
+				t.Fatalf("want 4 batches got %d", rec.TotalParts)
+			}
+			want := "pass"
+			if mode != "clean" {
+				want = "unknown"
+			}
+			if rec.Verdict != want {
+				t.Fatalf("want %s got %s uncovered=%v", want, rec.Verdict, rec.Uncovered)
+			}
+		})
+	}
+}

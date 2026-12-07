@@ -15,7 +15,7 @@ from pathlib import Path
 from .config import tmh_dir
 from .fsutil import open_db
 
-SCHEMA_VERSION = "8"
+SCHEMA_VERSION = "9"
 
 
 class ParseCache:

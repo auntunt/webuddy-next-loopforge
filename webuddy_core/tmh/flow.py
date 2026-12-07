@@ -793,7 +793,7 @@ def build_flows(root: Path, project_map: dict | None = None, index: dict | None 
                 if len(hits) == 1:
                     cls = hits[0]
         trig = "%s %s" % (e["method"], e["path"]) if e["stack"] != "wcf/asmx" else "SOAP %s" % e["path"]
-        entries.append({"kind": "接口", "trigger": trig, "class": cls, "method": meth, "file": e["file"], "line": e["line"],
+        entries.append({"kind": e.get("kind", "接口"), "trigger": trig, "class": cls, "method": meth, "file": e["file"], "line": e["line"],
                         **{k: e[k] for k in ("scope", "url", "limitations", "registration", "candidate_class") if k in e}})
     for j in m["jobs"]:
         if j["class"] and j["file"].endswith(".go"):

@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"agentflow/internal/apperr"
@@ -25,8 +26,8 @@ const PartSize = 30000
 const gitEmptyTreeHash = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 
 var (
-	binaryFileLineRE  = regexp.MustCompile(`(?m)^Binary files .* differ$`)
-	hardcodedSecretRE = regexp.MustCompile(`(sk_live_[A-Za-z0-9]{8,}|sk-[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{20,}|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----)`)
+	binaryFileLineRE   = regexp.MustCompile(`(?m)^Binary files .* differ$`)
+	hardcodedSecretRE  = regexp.MustCompile(`(sk_live_[A-Za-z0-9]{8,}|sk-[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{20,}|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----)`)
 	tmhDiffExcludeArgs = []string{"--", ".", ":!.tmh", ":!.tmh/**", ":!**/.tmh/**"}
 	// Shared noisy-file exclusions used both during AI review batching and freshness checks.
 	excludeNoisyDiffFiles = []string{
@@ -222,7 +223,7 @@ func DetectBinary(diff string) bool {
 // BuildBatchPrompt builds the exact Webuddy per-batch independent review prompt.
 func BuildBatchPrompt(index, total int, header, text string) string {
 	return fmt.Sprintf(
-		"审查分批 %d/%d：%s\n仅对本批及其调用关系形成结论；可只读查看工作树核对上下文。"+
+		"审查分批 %d/%d：%s\n未看到其他批次不是本批输出 unknown 的理由。仅对本批及其调用关系形成结论；可只读查看工作树核对上下文。"+
 			"不要修改代码或把代码阅读当作实测。不相关验收项不填入 ac，不能以未阅读部分推断通过。\n"+
 			"阻断问题须写明文件、行号、触发条件和实际影响，区分本次引入与既有问题；安全边界、权限、硬编码密钥/凭证（必须定级为阻断 blocking）和数据写入优先检查。"+
 			"复审仅追踪尚未解决的问题及新差异，不重复已解决项，不以风格建议阻断交付。\n"+
@@ -303,10 +304,13 @@ func truncateDiffPreview(diff string) string {
 
 // Service implements Webuddy's Complete Diff Code Review + Human Feedback loop.
 type Service struct {
-	store Store
-	graph TMHGraphProvider
-	now   func() time.Time
-	newID func() string
+	freshnessMu         sync.Mutex
+	freshness           map[freshnessKey]freshnessEntry
+	freshnessGeneration uint64
+	store               Store
+	graph               TMHGraphProvider
+	now                 func() time.Time
+	newID               func() string
 }
 
 func NewService(store Store, newID func() string) *Service {
@@ -324,33 +328,35 @@ func (s *Service) SetGraphProvider(provider TMHGraphProvider) {
 
 // CreateReviewInput accepts either a raw unified diff or a local git repo + ref range.
 type CreateReviewInput struct {
-	ProjectID   string                `json:"projectId"`
-	IssueID     string                `json:"issueId"`
-	RunID       string                `json:"runId"`
-	Title       string                `json:"title"`
-	RepoPath    string                `json:"repoPath"`
-	BaseRef     string                `json:"baseRef"`
-	HeadRef     string                `json:"headRef"`
-	Diff        string                `json:"diff"`
-	WriterKind  string                `json:"writerKind"` // human | agent
-	Writer      string                `json:"writer"`
-	Reviewer    string                `json:"reviewer"`
-	Model       string                `json:"model"`
-	Verdict     string                `json:"verdict"` // pass | fail | unknown (optional)
-	Blocking    []string              `json:"blocking"`
-	Advisory    []string              `json:"advisory"`
-	AC          []domain.CodeReviewAC `json:"ac"`
+	ProjectID   string                 `json:"projectId"`
+	IssueID     string                 `json:"issueId"`
+	RunID       string                 `json:"runId"`
+	Title       string                 `json:"title"`
+	RepoPath    string                 `json:"repoPath"`
+	BaseRef     string                 `json:"baseRef"`
+	HeadRef     string                 `json:"headRef"`
+	Diff        string                 `json:"diff"`
+	WriterKind  string                 `json:"writerKind"` // human | agent
+	Writer      string                 `json:"writer"`
+	Reviewer    string                 `json:"reviewer"`
+	Model       string                 `json:"model"`
+	Verdict     string                 `json:"verdict"` // pass | fail | unknown (optional)
+	Blocking    []string               `json:"blocking"`
+	Advisory    []string               `json:"advisory"`
+	AC          []domain.CodeReviewAC  `json:"ac"`
 	Scope       domain.CodeReviewScope `json:"scope"`
-	Evidence    string                `json:"evidence"`
-	Cause       string                `json:"cause"`
-	Guide       string                `json:"guide"`
-	PartVerdict []string              `json:"partVerdicts"`
-	ManualEntry bool                  `json:"-"`
+	Evidence    string                 `json:"evidence"`
+	Cause       string                 `json:"cause"`
+	Guide       string                 `json:"guide"`
+	PartVerdict []string               `json:"partVerdicts"`
+	ManualEntry bool                   `json:"-"`
 }
 
 // CreateReview splits the complete diff into tamper-evident batches, verifies
 // base commit integrity and binary patches, and persists the review record.
 func (s *Service) CreateReview(ctx context.Context, input CreateReviewInput, actor string) (domain.CodeReviewRecord, error) {
+	s.InvalidateFreshness("", input.RepoPath)
+	defer s.InvalidateFreshness("", input.RepoPath)
 	diff := input.Diff
 	providedDiff := strings.TrimSpace(diff) != ""
 	baseCommit := strings.TrimSpace(input.BaseRef)
@@ -573,6 +579,8 @@ type ReviewDeliveryContext struct {
 
 // ReviewDetail returns a review, its immutable feedback snapshot, and all feedback rows.
 type ReviewDetail struct {
+	LifecycleFields
+	FreshnessChecked   bool                        `json:"-"`
 	Review             domain.CodeReviewRecord     `json:"review"`
 	Snapshot           *domain.CodeReviewSnapshot  `json:"snapshot"`
 	Feedback           []domain.CodeReviewFeedback `json:"feedback"`
@@ -609,7 +617,11 @@ func isHexCommitSHA(s string) bool {
 // git rev-parse / git status per repoPath and skipping already-merged or superseded
 // historical records. This eliminates N*4 git subprocess storms on list endpoints.
 func (s *Service) VerifyFreshnessList(ctx context.Context, items []domain.CodeReviewRecord) {
+	s.freshnessMu.Lock()
+	generation := s.freshnessGeneration
+	s.freshnessMu.Unlock()
 	type repoSnap struct {
+		statusErr  bool
 		missing    bool
 		headErr    bool
 		curHead    string
@@ -633,62 +645,76 @@ func (s *Service) VerifyFreshnessList(ctx context.Context, items []domain.CodeRe
 			return snap
 		}
 		snap.curHead = curHead
-		dirty, _ := WorktreeDirtyFiles(ctx, repoPath)
+		dirty, err := WorktreeDirtyFiles(ctx, repoPath)
+		snap.statusErr = err != nil
 		snap.dirtyFiles = dirty
 		cache[repoPath] = snap
 		return snap
 	}
 
+	digests := map[freshnessKey]freshnessEntry{}
 	for i := range items {
-		rec := &items[i]
-		// Historical merged or superseded reviews do not need live git probing.
-		if rec.MergedAt != nil || strings.TrimSpace(rec.SupersededBy) != "" {
-			continue
-		}
-		repoPath := strings.TrimSpace(rec.RepoPath)
-		headCommit := strings.TrimSpace(rec.HeadCommit)
-		baseCommit := strings.TrimSpace(rec.BaseCommit)
-		if repoPath == "" || headCommit == "" || baseCommit == "manual-diff" {
-			continue
-		}
-		snap := getSnap(repoPath)
-		if snap.missing {
-			rec.Stale = true
-			rec.StaleReason = "审查关联仓库目录已不存在或被移动，签收与交付凭证已失效，请重新发起代码审查"
-			continue
-		}
-		if snap.headErr {
-			rec.Stale = true
-			rec.StaleReason = "无法校验审查关联仓库当前 HEAD，签收凭证已失效，请重新发起代码审查"
-			continue
-		}
-		if snap.curHead != headCommit {
-			shortCur := snap.curHead
-			if len(shortCur) > 10 {
-				shortCur = shortCur[:10]
+		func(rec *domain.CodeReviewRecord) {
+			if entry, ok, _ := s.cachedFreshness(*rec); ok {
+				rec.Stale, rec.StaleReason = entry.stale, entry.reason
+				return
 			}
-			shortRec := headCommit
-			if len(shortRec) > 10 {
-				shortRec = shortRec[:10]
+			rec.Stale, rec.StaleReason = false, ""
+			// Historical merged or superseded reviews do not need live git probing.
+			if rec.MergedAt != nil || strings.TrimSpace(rec.SupersededBy) != "" {
+				return
 			}
-			rec.Stale = true
-			rec.StaleReason = fmt.Sprintf("代码仓库已变更（审查基于 %s，当前 HEAD 为 %s），历史签收已失效，请重新发起代码审查", shortRec, shortCur)
-			continue
-		}
-		if len(snap.dirtyFiles) > 0 {
-			rec.Stale = true
-			rec.StaleReason = fmt.Sprintf("代码仓库存在未提交的工作区修改（%s），历史签收已失效，请提交并重新发起代码审查", formatDirtyFilesHint(snap.dirtyFiles))
-			continue
-		}
-		// When both baseCommit and headCommit are immutable 40-char SHAs, HEAD matches,
-		// and worktree is clean, git diff base..head is content-addressed and immutable.
-		if isHexCommitSHA(baseCommit) && isHexCommitSHA(headCommit) {
-			continue
-		}
-		if stale, reason := s.VerifyFreshness(ctx, *rec); stale {
-			rec.Stale = true
-			rec.StaleReason = reason
-		}
+			defer func(rec *domain.CodeReviewRecord, generation uint64) {
+				s.storeFreshness(*rec, rec.Stale, rec.StaleReason, generation)
+			}(rec, generation)
+			repoPath := strings.TrimSpace(rec.RepoPath)
+			headCommit := strings.TrimSpace(rec.HeadCommit)
+			baseCommit := strings.TrimSpace(rec.BaseCommit)
+			if repoPath == "" || headCommit == "" || baseCommit == "manual-diff" {
+				return
+			}
+			snap := getSnap(repoPath)
+			if snap.missing {
+				rec.Stale = true
+				rec.StaleReason = "审查关联仓库目录已不存在或被移动，签收与交付凭证已失效，请重新发起代码审查"
+				return
+			}
+			if snap.headErr {
+				rec.Stale = true
+				rec.StaleReason = "无法校验审查关联仓库当前 HEAD，签收凭证已失效，请重新发起代码审查"
+				return
+			}
+			if snap.curHead != headCommit {
+				shortCur := snap.curHead
+				if len(shortCur) > 10 {
+					shortCur = shortCur[:10]
+				}
+				shortRec := headCommit
+				if len(shortRec) > 10 {
+					shortRec = shortRec[:10]
+				}
+				rec.Stale = true
+				rec.StaleReason = fmt.Sprintf("代码仓库已变更（审查基于 %s，当前 HEAD 为 %s），历史签收已失效，请重新发起代码审查", shortRec, shortCur)
+				return
+			}
+			if snap.statusErr {
+				rec.Stale, rec.StaleReason = true, "无法校验审查关联仓库工作区状态，请重试"
+				return
+			}
+			if len(snap.dirtyFiles) > 0 {
+				rec.Stale = true
+				rec.StaleReason = fmt.Sprintf("代码仓库存在未提交的工作区修改（%s），历史签收已失效，请提交并重新发起代码审查", formatDirtyFilesHint(snap.dirtyFiles))
+				return
+			}
+			key := freshnessKeyFor(*rec)
+			key.id = ""
+			result, ok := digests[key]
+			if !ok {
+				result.stale, result.reason = verifyFreshnessDigest(ctx, *rec)
+				digests[key] = result
+			}
+			rec.Stale, rec.StaleReason = result.stale, result.reason
+		}(&items[i])
 	}
 }
 
@@ -720,9 +746,17 @@ func (s *Service) VerifyFreshness(ctx context.Context, rec domain.CodeReviewReco
 		return true, fmt.Sprintf("代码仓库已变更（审查基于 %s，当前 HEAD 为 %s），历史签收已失效，请重新发起代码审查", shortRec, shortCur)
 	}
 	dirtyFiles, statusErr := WorktreeDirtyFiles(ctx, repoPath)
-	if statusErr == nil && len(dirtyFiles) > 0 {
+	if statusErr != nil {
+		return true, "无法校验审查关联仓库工作区状态，请重试"
+	}
+	if len(dirtyFiles) > 0 {
 		return true, fmt.Sprintf("代码仓库存在未提交的工作区修改（%s），历史签收已失效，请提交并重新发起代码审查", formatDirtyFilesHint(dirtyFiles))
 	}
+	return verifyFreshnessDigest(ctx, rec)
+}
+
+func verifyFreshnessDigest(ctx context.Context, rec domain.CodeReviewRecord) (bool, string) {
+	repoPath, baseCommit, headCommit := strings.TrimSpace(rec.RepoPath), strings.TrimSpace(rec.BaseCommit), strings.TrimSpace(rec.HeadCommit)
 	if rec.DiffSHA256 != "" && baseCommit != "" {
 		matched := false
 		for _, excludes := range [][]string{tmhDiffExcludeArgs, excludeNoisyDiffFiles} {
@@ -1142,11 +1176,11 @@ func (s *Service) FeedbackSummaryWithOptions(projectID string, excludeAuthor boo
 
 func normalizeVerdict(v string) string {
 	switch strings.ToLower(strings.TrimSpace(v)) {
-	case "pass":
+	case "pass", "passed", "ok", "approved", "lgtm", "clean", "no_issues", "通过":
 		return "pass"
-	case "fail":
+	case "fail", "failed", "blocked", "reject", "rejected", "不通过", "阻断":
 		return "fail"
-	case "unknown":
+	case "unknown", "partial", "unverified", "uncertain":
 		return "unknown"
 	default:
 		return ""

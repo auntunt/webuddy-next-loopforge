@@ -357,6 +357,7 @@ def build_polyglot_structure(root: Path) -> dict:
     existing_triggers: set[str] = set()
     existing_ids: set[str] = set()
     existing_tables: set[str] = set()
+    canonical_tables = {}
     if not graph_path(root).exists():
         graph_build(root, use_cache=True)
     if graph_path(root).exists():
@@ -370,6 +371,7 @@ def build_polyglot_structure(root: Path) -> dict:
             for n in g.nodes("tbl"):
                 if n.get("name"):
                     existing_tables.add(str(n["name"]).lower())
+                    canonical_tables[str(n["name"]).lower()] = str(n["name"])
         except Exception:
             pass
 
@@ -394,6 +396,8 @@ def build_polyglot_structure(root: Path) -> dict:
             "errors": [],
         }
 
+    for flow in new_flows:
+        flow["tables"] = {canonical_tables.get(name.lower(), name): ops for name, ops in flow["tables"].items()}
     proposal_to_apply = {"flows": new_flows, "tables": new_tables}
     proposal_text = json.dumps(proposal_to_apply, ensure_ascii=False, indent=2)
     struct_path = root / ".tmh" / "knowledge" / "structure.json"

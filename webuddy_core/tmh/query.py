@@ -15,8 +15,9 @@ from pathlib import Path
 from . import config as cfgmod
 from .fsutil import iter_files, read_text, rel
 from .mapper import build_map
+from .symbols import _GENERIC_NOISE_SYMBOLS, meaningful
 
-SOURCE_SUFFIXES = {".go", ".java", ".cs", ".vb", ".xml", ".jsp", ".aspx", ".ascx", ".cshtml", ".js", ".ts", ".vue", ".html", ".sql", ".properties", ".yml", ".yaml", ".config", ".ftl", ".py"}
+SOURCE_SUFFIXES = {".jsx", ".tsx", ".mjs", ".cjs", ".rs", ".rb", ".php", ".kt", ".kts", ".prisma", ".go", ".java", ".cs", ".vb", ".xml", ".jsp", ".aspx", ".ascx", ".cshtml", ".js", ".ts", ".vue", ".html", ".sql", ".properties", ".yml", ".yaml", ".config", ".ftl", ".py"}
 
 
 def load_map(root: Path, rebuild: bool = False) -> dict:
@@ -84,9 +85,10 @@ def _names_defined_in(m: dict, rp: str) -> set[str]:
     for da in m.get("data_access", []):
         if da["file"] == rp and da.get("namespace"):
             names.add(da["namespace"].rsplit(".", 1)[-1])
+    names = {n for n in names if meaningful(n)}
     if not names and "." in rp:
         names.add(rp.rsplit("/", 1)[-1].split(".")[0])
-    return {n for n in names if len(n) >= 3}
+    return {n for n in names if meaningful(n)}
 
 
 def impact(root: Path, target: str, depth: int = 3, limit: int = 80) -> dict:
@@ -121,7 +123,7 @@ def impact(root: Path, target: str, depth: int = 3, limit: int = 80) -> dict:
         if p.suffix.lower() in SOURCE_SUFFIXES:
             t = read_text(p)
             if t:
-                texts[rel(root, p)] = t
+                texts[rel(root, p)] = "\n".join("" if line.lstrip().startswith(("//", "#", "/*", "*")) else line for line in t.splitlines())
     if not tgt_path.is_file() and not res["defined_in"]:
         short_name = target.rsplit(".", 1)[-1].strip()
         if short_name:
@@ -137,7 +139,7 @@ def impact(root: Path, target: str, depth: int = 3, limit: int = 80) -> dict:
                     seeds |= _names_defined_in(m, df)
     reached: dict[str, dict] = {}
     known_files = set(res["defined_in"]) | set(res["table_users"])
-    frontier, seen_names = set(seeds), set()
+    frontier, seen_names = {n for n in seeds if meaningful(n)}, set()
     for level in range(1, depth + 1):
         names = frontier - seen_names
         if not names:
@@ -157,7 +159,29 @@ def impact(root: Path, target: str, depth: int = 3, limit: int = 80) -> dict:
         frontier = nxt
     res["referenced_by"] = sorted(reached.values(), key=lambda r: (r["level"], r["file"]))[:limit]
     files = set(reached) | known_files
-    res["entrypoints_in_referrers"] = [e for e in m.get("endpoints", []) if e["file"] in files][:limit]
+    entries = list(m.get("endpoints", [])) + list(m.get("entrypoints", []))
+    from .graph import Graph, graph_path
+    if graph_path(root).exists():
+        graph = Graph(root)
+        try:
+            for node in graph.nodes("ep"):
+                data = node.get("data") or {}
+                trigger = node.get("name", "")
+                method, _, path = trigger.partition(" ")
+                entries.append(dict(node, kind=data.get("entry_kind", "entrypoint"),
+                                    method=data.get("method", method if path else ""),
+                                    path=data.get("path", path), name=data.get("handler", trigger)))
+        finally:
+            graph.db.close()
+    unique = {}
+    for e in entries:
+        if e.get("file") not in files:
+            continue
+        ep = {"kind": e.get("kind", "http"), "method": e.get("method", ""), "path": e.get("path", ""),
+              "name": e.get("name") or e.get("handler") or e.get("class") or "", "file": e["file"], "line": e.get("line", 0)}
+        key = (ep["file"], ep["line"], ep["method"], ep["path"] or ep["name"])
+        unique.setdefault(key, ep)
+    res["entrypoints_in_referrers"] = list(unique.values())[:limit]
     res["jobs_in_referrers"] = [j for j in m.get("jobs", []) if j["file"] in files][:limit]
     res["listeners_in_referrers"] = [j for j in m.get("listeners", []) if j["file"] in files][:limit]
     return res

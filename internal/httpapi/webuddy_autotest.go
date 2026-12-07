@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"agentflow/internal/codereview"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -122,19 +123,19 @@ type DiagnosticCheckItem struct {
 }
 
 type FiveStepDiagnosis struct {
-	Triggered          bool                  `json:"triggered"`
-	Checks             []DiagnosticCheckItem `json:"checks"`
-	RootCauseCategory  string                `json:"rootCauseCategory"` // ENV_UNAVAILABLE | DRIVER_DISCONNECTED | POPUP_BLOCKED | CROSS_PAGE_REDIRECT_BLOCKED | LOCATOR_DRIFT_HEALED | LOW_CONFIDENCE_REJECTED | BUSINESS_ASSERTION_FAILED
-	Confidence         float64               `json:"confidence"`
-	Threshold          float64               `json:"threshold"`
-	SemanticScore      float64               `json:"semanticScore,omitempty"`
-	ContextScore       float64               `json:"contextScore,omitempty"`
-	StructureScore     float64               `json:"structureScore,omitempty"`
-	OldSelector        string                `json:"oldSelector,omitempty"`
-	CandidateSelector  string                `json:"candidateSelector,omitempty"`
-	CandidateText      string                `json:"candidateText,omitempty"`
-	Decision           string                `json:"decision"`
-	TokensUsed         int                   `json:"tokensUsed,omitempty"`
+	Triggered         bool                  `json:"triggered"`
+	Checks            []DiagnosticCheckItem `json:"checks"`
+	RootCauseCategory string                `json:"rootCauseCategory"` // ENV_UNAVAILABLE | DRIVER_DISCONNECTED | POPUP_BLOCKED | CROSS_PAGE_REDIRECT_BLOCKED | LOCATOR_DRIFT_HEALED | LOW_CONFIDENCE_REJECTED | BUSINESS_ASSERTION_FAILED
+	Confidence        float64               `json:"confidence"`
+	Threshold         float64               `json:"threshold"`
+	SemanticScore     float64               `json:"semanticScore,omitempty"`
+	ContextScore      float64               `json:"contextScore,omitempty"`
+	StructureScore    float64               `json:"structureScore,omitempty"`
+	OldSelector       string                `json:"oldSelector,omitempty"`
+	CandidateSelector string                `json:"candidateSelector,omitempty"`
+	CandidateText     string                `json:"candidateText,omitempty"`
+	Decision          string                `json:"decision"`
+	TokensUsed        int                   `json:"tokensUsed,omitempty"`
 }
 
 type AutoTestStepResult struct {
@@ -654,7 +655,7 @@ func scoreElementPortrait(expected ElementPortrait, cand ElementPortrait) (total
 	domScore = tokenOverlapScore(expected.DOMPath, cand.DOMPath)
 	total = 0.48*sem + 0.32*ctxScore + 0.20*domScore
 	total = math.Round(total*1000) / 1000
-	return total, math.Round(sem*100)/100, math.Round(ctxScore*100)/100, math.Round(domScore*100)/100
+	return total, math.Round(sem*100) / 100, math.Round(ctxScore*100) / 100, math.Round(domScore*100) / 100
 }
 
 func normalizePagePathForFirewall(p string) string {
@@ -1334,6 +1335,7 @@ func extractFirstJSONObject(s string) string {
 }
 
 type generateAutoTestInput struct {
+	ReviewID           string         `json:"reviewId,omitempty"`
 	ProjectID          string         `json:"projectId"`
 	Title              string         `json:"title"`
 	NaturalRequirement string         `json:"naturalRequirement"`
@@ -1637,6 +1639,7 @@ func (h *webuddyAutoTestHandlers) generateAndSolidifyCase(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
+	run = h.bindReviewIfMatched(run, pid, input.ReviewID)
 	c.JSON(http.StatusOK, gin.H{"ok": true, "case": tc, "run": run})
 }
 
@@ -2336,4 +2339,87 @@ func (h *agentToolGateway) runWebuddyAutoTestManageTool(ctx context.Context, ses
 		out, _ := json.Marshal(map[string]any{"ok": true, "markdown": md})
 		return mcpToolTextResult(string(out), false), nil
 	}
+}
+
+type reviewVerificationSnapshot struct {
+	cases []AutoTestCase
+	runs  []AutoTestRun
+}
+
+func (s *autoTestStore) reviewVerificationSnapshot(pid string) reviewVerificationSnapshot {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ensureLoadedLocked()
+	var out reviewVerificationSnapshot
+	for _, c := range s.data.Cases {
+		if c.ProjectID == pid {
+			out.cases = append(out.cases, c)
+		}
+	}
+	for _, r := range s.data.Runs {
+		if r.ProjectID == pid {
+			out.runs = append(out.runs, r)
+		}
+	}
+	sort.SliceStable(out.runs, func(i, j int) bool { return autoTestRunTime(out.runs[i]).After(autoTestRunTime(out.runs[j])) })
+	return out
+}
+func autoTestRunTime(r AutoTestRun) time.Time {
+	if !r.FinishedAt.IsZero() {
+		return r.FinishedAt
+	}
+	return r.StartedAt
+}
+func (s reviewVerificationSnapshot) summary(rec domain.CodeReviewRecord) codereview.VerificationSummary {
+	out := codereview.VerificationSummary{Status: "unverified"}
+	var latest time.Time
+	seen := map[string]bool{}
+	for _, r := range s.runs {
+		if r.ReviewID != rec.ID || rec.ID == "" || (rec.HeadCommit != "" && r.CommitSHA != "" && !strings.EqualFold(rec.HeadCommit, r.CommitSHA)) {
+			continue
+		}
+		key := r.CaseID
+		if key == "" {
+			key = r.ID
+		}
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out.Total++
+		if r.Status == "passed" || r.Status == "healed" {
+			out.Passed++
+		}
+		if t := autoTestRunTime(r); t.After(latest) {
+			latest = t
+		}
+	}
+	executed := out.Total
+	if out.Total == 0 {
+		out.Total = len(s.cases)
+		for _, c := range s.cases {
+			if c.LastStatus != "" && c.LastStatus != "never" {
+				executed++
+			}
+			if c.LastStatus == "passed" || c.LastStatus == "healed" {
+				out.Passed++
+			}
+		}
+		if len(s.runs) > 0 {
+			latest = autoTestRunTime(s.runs[0])
+		}
+	}
+	if out.Total > 0 && executed > 0 {
+		if out.Passed == out.Total {
+			out.Status = "passed"
+		} else if out.Passed == 0 {
+			out.Status = "failed"
+		} else {
+			out.Status = "partial"
+		}
+	}
+	if !latest.IsZero() {
+		out.LastRunAt = latest.UTC().Format(time.RFC3339)
+	}
+	return out
 }

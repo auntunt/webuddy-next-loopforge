@@ -486,6 +486,7 @@ func ParseBatchDiagnosis(raw string) (BatchDiagnosis, error) {
 		}
 		hasField := normalizeVerdict(d.Verdict) != "" ||
 			len(d.Blocking) > 0 ||
+			len(d.Scope.New)+len(d.Scope.Regression)+len(d.Scope.Invariants) > 0 ||
 			len(d.Advisory) > 0 ||
 			len(d.AC) > 0 ||
 			strings.TrimSpace(d.Evidence) != ""
@@ -497,6 +498,7 @@ func ParseBatchDiagnosis(raw string) (BatchDiagnosis, error) {
 			v = "unknown"
 		}
 		d.Verdict = v
+		normalizeBatchDiagnosis(&d)
 		d.Text = trimmed
 		return d, nil
 	}
@@ -505,23 +507,23 @@ func ParseBatchDiagnosis(raw string) (BatchDiagnosis, error) {
 
 // RunAutomatedReviewInput triggers a real batched AI code review via a CLI executor.
 type RunAutomatedReviewInput struct {
-	ProjectID          string `json:"projectId"`
-	IssueID            string `json:"issueId"`
-	RunID              string `json:"runId"`
+	ProjectID             string `json:"projectId"`
+	IssueID               string `json:"issueId"`
+	RunID                 string `json:"runId"`
 	ParentReviewID        string `json:"parentReviewId,omitempty"`
 	RequirementContext    string `json:"requirementContext,omitempty"`
 	TeamExperienceContext string `json:"teamExperienceContext,omitempty"`
 	Title                 string `json:"title"`
-	RepoPath       string `json:"repoPath"`
-	DefaultBranch  string `json:"defaultBranch,omitempty"`
-	BaseRef        string `json:"baseRef"`
-	HeadRef        string `json:"headRef"`
-	Diff           string `json:"diff"`
-	WriterKind     string `json:"writerKind"`
-	Writer         string `json:"writer"`
-	Reviewer       string `json:"reviewer"` // codex | claude | codebuddy | opencode
-	Model          string `json:"model"`
-	Async          bool   `json:"async,omitempty"`
+	RepoPath              string `json:"repoPath"`
+	DefaultBranch         string `json:"defaultBranch,omitempty"`
+	BaseRef               string `json:"baseRef"`
+	HeadRef               string `json:"headRef"`
+	Diff                  string `json:"diff"`
+	WriterKind            string `json:"writerKind"`
+	Writer                string `json:"writer"`
+	Reviewer              string `json:"reviewer"` // codex | claude | codebuddy | opencode
+	Model                 string `json:"model"`
+	Async                 bool   `json:"async,omitempty"`
 }
 
 // looksLikeUnifiedDiff performs a lightweight structural check so plain chat
@@ -573,6 +575,8 @@ type DefaultExecutorProvider interface {
 // RunAutomatedReviewWithProgress executes an automated review and emits live
 // batch progress updates via onProgress.
 func (s *Service) RunAutomatedReviewWithProgress(ctx context.Context, input RunAutomatedReviewInput, actor string, diagnoser BatchDiagnoser, onProgress ProgressFunc) (domain.CodeReviewRecord, error) {
+	s.InvalidateFreshness("", input.RepoPath)
+	defer s.InvalidateFreshness("", input.RepoPath)
 	if diagnoser == nil {
 		diagnoser = NewCLIExecutor()
 	}
@@ -974,7 +978,7 @@ func (s *Service) RunAutomatedReviewWithProgress(ctx context.Context, input RunA
 				(err == nil && diag.Verdict == "unknown")
 			if shouldRetryJSON && ctx.Err() == nil {
 				retryReq := callReq
-				retryReq.Prompt = prompt + "\n\n【格式纠偏重试】上一轮输出未包含可解析的 JSON 对象。请不要输出任何多余解释、不要复述思考过程，只严格输出一个合法 JSON 对象（包含 verdict / blocking / advisory / ac / scope / evidence / cause / guide）。"
+				retryReq.Prompt = prompt + "\n\n【格式纠偏重试】若本批没有发现安全、权限、密钥、数据或逻辑阻断缺陷，请输出 verdict: pass，不要因其他批次或 AC 清单缺失而输出 unknown。上一轮输出未形成有效结论。请不要输出任何多余解释、不要复述思考过程，只严格输出一个合法 JSON 对象（包含 verdict / blocking / advisory / ac / scope / evidence / cause / guide）。"
 				if retryDiag, retryErr := diagnoser.DiagnoseBatch(ctx, retryReq); retryErr == nil && (retryDiag.Verdict == "pass" || retryDiag.Verdict == "fail") {
 					diag, err = retryDiag, nil
 				} else if retryErr != nil {
@@ -988,6 +992,9 @@ func (s *Service) RunAutomatedReviewWithProgress(ctx context.Context, input RunA
 				}
 				batchErrors[idx] = reason
 				diag.Verdict = "unknown"
+			}
+			if err == nil && batchErrors[idx] == "" {
+				normalizeBatchDiagnosis(&diag)
 			}
 			if diag.Verdict != "pass" && diag.Verdict != "fail" {
 				diag.Verdict = "unknown"

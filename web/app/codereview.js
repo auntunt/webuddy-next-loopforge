@@ -52,7 +52,42 @@
     enriching: false,
     listCollapsed: false,
     flashDecisionBanner: false,
+    _lastProjectId: '',
   };
+
+  // In-memory caches to make switching reviews, files, and tabs instant (<16ms)
+  const detailCache = new Map();      // reviewId -> { detail, linkedRun, ts }
+  const diffParseCache = new Map();   // `${reviewId}::${diffSha}` -> { fileStatsMap, totalAddLines, totalDelLines, fileDiffRowsMap }
+  const diffFileCache = new Map();    // `${reviewId}::${filePath}` -> rows[]
+  const sourceFileCache = new Map();  // `${repoPath}::${filePath}::${start}::${end}` -> data
+  const evidenceCardCache = new Map();// reviewId -> card
+
+  function cacheSet(map, key, val, maxEntries) {
+    if (map.has(key)) map.delete(key);
+    else if (map.size >= (maxEntries || 60)) {
+      const oldest = map.keys().next().value;
+      if (oldest !== undefined) map.delete(oldest);
+    }
+    map.set(key, val);
+  }
+
+  function invalidateReviewCache(reviewId) {
+    if (!reviewId) return;
+    detailCache.delete(reviewId);
+    evidenceCardCache.delete(reviewId);
+    const prefix = reviewId + '::';
+    for (const k of diffFileCache.keys()) {
+      if (k.startsWith(prefix)) diffFileCache.delete(k);
+    }
+  }
+
+  function clearAllReviewCaches() {
+    detailCache.clear();
+    diffParseCache.clear();
+    diffFileCache.clear();
+    sourceFileCache.clear();
+    evidenceCardCache.clear();
+  }
 
   function draftKey() {
     return currentProjectId() || '__all__';
@@ -171,7 +206,7 @@
     return { hasRun: true, waiting, nodeId, nodeName, status, isStale, latestGateTs };
   }
 
-  async function resolveLinkedRun(review) {
+  async function resolveLinkedRun(review, signal) {
     if (!review || (!review.runId && !review.issueId)) return null;
     let targetRunId = review.runId || '';
     if (!targetRunId && review.issueId) {
@@ -185,82 +220,92 @@
     }
     if (!targetRunId) return null;
     try {
-      const full = await reqJSON('/api/runs/' + encodeURIComponent(targetRunId));
+      const full = await reqJSON('/api/runs/' + encodeURIComponent(targetRunId), signal ? { signal } : {});
       if (full && full.id) return full;
-    } catch (_) {}
+    } catch (err) {
+      if (err && err.name === 'AbortError') throw err;
+    }
     return crState.runs.find(rn => rn.id === targetRunId) || null;
+  }
+
+  let loadViewSeq = 0;
+  let selectSeq = 0;
+  let selectAbort = null;
+
+  function detailSignature(detail, linkedRun) {
+    if (!detail || !detail.review) return '';
+    const r = detail.review;
+    const vs = r.verificationSummary || {};
+    return [
+      r.id,
+      r.effectiveStatus || '',
+      r.verdict || '',
+      r.humanSignedOff ? 1 : 0,
+      r.humanDecision || '',
+      r.mergedAt || '',
+      r.supersededBy || '',
+      r.deliveredPr || '',
+      r.stale || detail.stale ? 1 : 0,
+      r.diffSha256 || '',
+      (r.blocking || []).length,
+      (detail.feedback || []).length,
+      (r.guidance && r.guidance.generatedAt) || '',
+      (r.codeMap && r.codeMap.available) ? 1 : 0,
+      vs.status || '',
+      vs.passed || 0,
+      vs.total || 0,
+      vs.lastRunAt || '',
+      (detail.delivery && detail.delivery.gatePassed) ? 1 : 0,
+      (linkedRun && linkedRun.status) || '',
+    ].join('|');
+  }
+
+  function syncActiveListItemDOM(selectedId) {
+    const root = document.getElementById('codereviewRoot');
+    if (!root) return;
+    root.querySelectorAll('.wb-list-item[data-cr-id]').forEach(btn => {
+      btn.classList.toggle('active', !crState.showCreate && btn.dataset.crId === selectedId);
+    });
+  }
+
+  function renderDetailHost() {
+    const root = document.getElementById('codereviewRoot');
+    const host = root && root.querySelector('#wbCrDetailHost');
+    if (!root || !host) {
+      render();
+      return;
+    }
+    host.innerHTML = renderDetail();
+    bindDetailEvents(root);
   }
 
   async function loadCodeReviewView() {
     const root = document.getElementById('codereviewRoot');
     if (!root) return;
+    const myLoadSeq = ++loadViewSeq;
+    const rawPid = currentProjectId();
+    const pid = encodeURIComponent(rawPid);
+    if (crState._lastProjectId !== rawPid) {
+      crState._lastProjectId = rawPid;
+      clearAllReviewCaches();
+      crState.detail = null;
+      crState.linkedRun = null;
+      crState.reviews = [];
+    }
     if (crState.reviews.length === 0) {
       crState.loading = true;
       render();
     }
     try {
-      const pid = encodeURIComponent(currentProjectId());
-      const shellData = (window.state && window.state.data) || {};
-      const [listData, sumData, execData, repoData, issuesData, tasksData, runsData] = await Promise.all([
+      // Primary fast path: load list + summary without blocking on secondary metadata
+      const [listData, sumData] = await Promise.all([
         reqJSON('/api/codereview/reviews?projectId=' + pid),
         reqJSON('/api/codereview/summary?projectId=' + pid),
-        reqJSON('/api/codereview/executors').catch(() => ({ executors: [] })),
-        reqJSON('/api/webuddy/kb/repos').catch(() => ({ repos: [] })),
-        Array.isArray(shellData.issues) && shellData.issues.length ? Promise.resolve(shellData.issues) : reqJSON('/api/issues').catch(() => []),
-        Array.isArray(shellData.tasks) && shellData.tasks.length ? Promise.resolve(shellData.tasks) : reqJSON('/api/tasks').catch(() => []),
-        Array.isArray(shellData.runs) && shellData.runs.length ? Promise.resolve(shellData.runs) : reqJSON('/api/runs').catch(() => []),
       ]);
+      if (myLoadSeq !== loadViewSeq || currentProjectId() !== rawPid) return;
       crState.reviews = listData.reviews || [];
       crState.summary = sumData;
-      crState.executors = execData.executors || [];
-      crState.canPickDir = !!execData.canPickDir;
-      crState.serverHost = execData.host || repoData.host || '';
-      crState.repos = repoData.repos || [];
-      // Dynamically pick the first available & logged-in reviewer (never hardcode a specific CLI).
-      if (crState.executors.length > 0) {
-        const d0 = activeDraft();
-        const curExec = crState.executors.find(ex => ex.id === d0.reviewer);
-        if (!curExec || !curExec.available || !curExec.loggedIn) {
-          const defId = execData.defaultExecutor || '';
-          const best =
-            (defId && crState.executors.find(ex => ex.id === defId && ex.available)) ||
-            crState.executors.find(ex => ex.available && ex.loggedIn) ||
-            crState.executors.find(ex => ex.available);
-          if (best) d0.reviewer = best.id;
-        }
-      }
-      const rawPid = currentProjectId();
-      crState.issues = (Array.isArray(issuesData) ? issuesData : []).filter(x => !rawPid || x.projectId === rawPid).slice(0, 30);
-      crState.tasks = Array.isArray(tasksData) ? tasksData : [];
-      const projectIssueIds = new Set(crState.issues.map(i => i.id));
-      const projectRunIds = new Set(crState.tasks.filter(t => t.runId && projectIssueIds.has(t.issueId)).map(t => t.runId));
-      crState.runs = (Array.isArray(runsData) ? runsData : []).filter(x => {
-        if (!rawPid) return true;
-        return x.projectId === rawPid
-          || (x.executionContext && x.executionContext.projectId === rawPid)
-          || (x.repository && x.repository.projectId === rawPid)
-          || projectRunIds.has(x.id);
-      }).slice(0, 30);
-      const matchActive = rawPid && crState.repos.find(r => r.projectId === rawPid && r.exists);
-      if (matchActive) {
-        if (crState.selectedRepoPath !== matchActive.localPath) {
-          crState.selectedRepoPath = matchActive.localPath;
-          const d = activeDraft();
-          d.baseRef = '';
-          d.headRef = 'HEAD';
-          await loadGitRefs(crState.selectedRepoPath);
-        }
-      } else if (rawPid) {
-        // Active project has no local repository: clear stale selection from previous project.
-        crState.selectedRepoPath = '';
-        crState.gitRefs = { isGit: false, branches: [], commits: [] };
-      } else if (!crState.selectedRepoPath && crState.repos.length > 0) {
-        const hit = crState.repos.find(r => r.exists && r.isGit) || crState.repos[0];
-        if (hit) {
-          crState.selectedRepoPath = hit.localPath;
-          await loadGitRefs(crState.selectedRepoPath);
-        }
-      }
+
       if (crState.selectedId && !crState.reviews.some(r => r.id === crState.selectedId)) {
         crState.selectedId = '';
         crState.detail = null;
@@ -269,64 +314,235 @@
       if (!crState.selectedId && crState.reviews.length > 0) {
         crState.selectedId = crState.reviews[0].id;
       }
-      if (crState.selectedId) {
-        crState.detail = await reqJSON('/api/codereview/reviews/' + encodeURIComponent(crState.selectedId));
-        crState.linkedRun = await resolveLinkedRun(crState.detail && crState.detail.review);
-      } else {
+      if (crState.selectedId && detailCache.has(crState.selectedId)) {
+        const cached = detailCache.get(crState.selectedId);
+        crState.detail = cached.detail;
+        crState.linkedRun = cached.linkedRun;
+      } else if (!crState.selectedId) {
         crState.detail = null;
         crState.linkedRun = null;
       }
-    } catch (err) {
-      notify(err.message);
-    } finally {
       crState.loading = false;
+      render();
+
+      // Kick off selected review detail & secondary metadata in parallel (non-blocking)
+      if (crState.selectedId && !crState.showCreate) {
+        selectReview(crState.selectedId, { fromLoadView: true });
+      }
+
+      const shellData = (window.state && window.state.data) || {};
+      Promise.all([
+        reqJSON('/api/codereview/executors').catch(() => ({ executors: [] })),
+        reqJSON('/api/webuddy/kb/repos').catch(() => ({ repos: [] })),
+        Array.isArray(shellData.issues) && shellData.issues.length ? Promise.resolve(shellData.issues) : reqJSON('/api/issues').catch(() => []),
+        Array.isArray(shellData.tasks) && shellData.tasks.length ? Promise.resolve(shellData.tasks) : reqJSON('/api/tasks').catch(() => []),
+        Array.isArray(shellData.runs) && shellData.runs.length ? Promise.resolve(shellData.runs) : reqJSON('/api/runs').catch(() => []),
+      ]).then(async ([execData, repoData, issuesData, tasksData, runsData]) => {
+        if (myLoadSeq !== loadViewSeq || currentProjectId() !== rawPid) return;
+        crState.executors = execData.executors || [];
+        crState.canPickDir = !!execData.canPickDir;
+        crState.serverHost = execData.host || repoData.host || '';
+        crState.repos = repoData.repos || [];
+        if (crState.executors.length > 0) {
+          const d0 = activeDraft();
+          const curExec = crState.executors.find(ex => ex.id === d0.reviewer);
+          if (!curExec || !curExec.available || !curExec.loggedIn) {
+            const defId = execData.defaultExecutor || '';
+            const best =
+              (defId && crState.executors.find(ex => ex.id === defId && ex.available)) ||
+              crState.executors.find(ex => ex.available && ex.loggedIn) ||
+              crState.executors.find(ex => ex.available);
+            if (best) d0.reviewer = best.id;
+          }
+        }
+        crState.issues = (Array.isArray(issuesData) ? issuesData : []).filter(x => !rawPid || x.projectId === rawPid).slice(0, 30);
+        crState.tasks = Array.isArray(tasksData) ? tasksData : [];
+        const projectIssueIds = new Set(crState.issues.map(i => i.id));
+        const projectRunIds = new Set(crState.tasks.filter(t => t.runId && projectIssueIds.has(t.issueId)).map(t => t.runId));
+        crState.runs = (Array.isArray(runsData) ? runsData : []).filter(x => {
+          if (!rawPid) return true;
+          return x.projectId === rawPid
+            || (x.executionContext && x.executionContext.projectId === rawPid)
+            || (x.repository && x.repository.projectId === rawPid)
+            || projectRunIds.has(x.id);
+        }).slice(0, 30);
+
+        const matchActive = rawPid && crState.repos.find(r => r.projectId === rawPid && r.exists);
+        if (matchActive) {
+          if (crState.selectedRepoPath !== matchActive.localPath) {
+            crState.selectedRepoPath = matchActive.localPath;
+            const d = activeDraft();
+            d.baseRef = '';
+            d.headRef = 'HEAD';
+            await loadGitRefs(crState.selectedRepoPath);
+          }
+        } else if (rawPid) {
+          crState.selectedRepoPath = '';
+          crState.gitRefs = { isGit: false, branches: [], commits: [] };
+        } else if (!crState.selectedRepoPath && crState.repos.length > 0) {
+          const hit = crState.repos.find(r => r.exists && r.isGit) || crState.repos[0];
+          if (hit) {
+            crState.selectedRepoPath = hit.localPath;
+            await loadGitRefs(crState.selectedRepoPath);
+          }
+        }
+        if (myLoadSeq !== loadViewSeq || currentProjectId() !== rawPid) return;
+        if (crState.showCreate) {
+          renderDetailHost();
+        } else if (crState.detail && crState.detail.review && !crState.linkedRun && crState.detail.review.issueId) {
+          resolveLinkedRun(crState.detail.review).then(lr => {
+            if (lr && crState.detail && crState.detail.review && crState.detail.review.id === crState.selectedId) {
+              crState.linkedRun = lr;
+              renderDetailHost();
+            }
+          }).catch(() => {});
+        }
+      }).catch(() => {});
+    } catch (err) {
+      crState.loading = false;
+      notify(err.message);
       render();
     }
   }
 
-  let selectSeq = 0;
-  let selectAbort = null;
-
-  async function selectReview(id) {
+  async function selectReview(id, opts) {
+    const o = opts || {};
     const seq = ++selectSeq;
     const reqPid = currentProjectId();
     crState.selectedId = id;
     try { sessionStorage.setItem('webuddy.cr.selectedId', id || ''); } catch (_) {}
     crState.showCreate = false;
+
+    // Optimistically update active list item immediately (<16ms)
+    syncActiveListItemDOM(id);
+
+    const cached = detailCache.get(id);
+    const renderedSig = (crState.detail && crState.detail.review && crState.detail.review.id === id)
+      ? detailSignature(crState.detail, crState.linkedRun)
+      : '';
+    if (cached && !o.force) {
+      crState.detail = cached.detail;
+      crState.linkedRun = cached.linkedRun;
+      if (!o.fromLoadView || !renderedSig) {
+        renderDetailHost();
+      }
+    } else if (!o.fromLoadView || !renderedSig) {
+      // Instant placeholder from list item while fetching detail
+      const listRec = crState.reviews.find(x => x.id === id);
+      const host = document.querySelector('#codereviewRoot #wbCrDetailHost');
+      if (host) {
+        host.innerHTML =
+          '<div class="wb-panel" style="padding:18px">' +
+            '<div style="display:flex;align-items:center;gap:8px;margin-bottom:8px">' +
+              ic('loader-2', 14, { spin: true }) +
+              '<strong style="font-size:14px">' + esc((listRec && listRec.title) || '正在加载审查详情…') + '</strong>' +
+              (listRec ? reviewStatusBadge(listRec) : '') +
+            '</div>' +
+            '<div style="font-size:12.5px;color:var(--muted,#64748b)">正在读取改动快照与审查详情…</div>' +
+          '</div>';
+      }
+    }
+
     if (selectAbort) { try { selectAbort.abort(); } catch (_) {} }
     selectAbort = typeof AbortController === 'function' ? new AbortController() : null;
+    const signal = selectAbort ? selectAbort.signal : undefined;
     try {
-      const detail = await reqJSON('/api/codereview/reviews/' + encodeURIComponent(id), selectAbort ? { signal: selectAbort.signal } : {});
-      const linkedRun = await resolveLinkedRun(detail && detail.review);
+      const detail = await reqJSON('/api/codereview/reviews/' + encodeURIComponent(id), signal ? { signal } : {});
+      const linkedRun = await resolveLinkedRun(detail && detail.review, signal);
       if (seq !== selectSeq || crState.selectedId !== id || currentProjectId() !== reqPid) return;
+      cacheSet(detailCache, id, { detail, linkedRun, ts: Date.now() }, 50);
+      if (detail && detail.review) {
+        ['effectiveStatus', 'humanSignedOff', 'humanDecision', 'verificationSummary'].forEach(k => {
+          if (detail.review[k] === undefined && detail[k] !== undefined) detail.review[k] = detail[k];
+        });
+      }
+      const nextSig = detailSignature(detail, linkedRun);
+      const curDisplayedSig = (crState.detail && crState.detail.review && crState.detail.review.id === id)
+        ? detailSignature(crState.detail, crState.linkedRun)
+        : '';
+      if (detail && detail.review) {
+        const idx = crState.reviews.findIndex(x => x.id === detail.review.id);
+        if (idx >= 0) crState.reviews[idx] = detail.review;
+        if (!cached || o.force || nextSig !== curDisplayedSig) {
+          syncListItemAndKPI(detail.review);
+        }
+      }
       crState.detail = detail;
       crState.linkedRun = linkedRun;
+      if (!cached || o.force || nextSig !== curDisplayedSig || !renderedSig) {
+        renderDetailHost();
+      }
     } catch (err) {
       if (seq !== selectSeq || (err && err.name === 'AbortError')) return;
-      notify(err.message);
+      if (!cached) notify(err.message);
     }
-    render();
   }
 
-  function verdictBadge(v) {
-    const norm = v || 'unknown';
-    const label = norm === 'pass' ? '通过' : norm === 'fail' ? '阻断' : '未定/待核实';
-    return '<span class="wb-badge ' + esc(norm) + '">' + label + '</span>';
+  function reviewStatusBadge(r) {
+    if (!r) return '<span class="wb-badge neutral">待人工核对</span>';
+    const eff = String(r.effectiveStatus || '').toLowerCase();
+    const hDec = String(r.humanDecision || '').toLowerCase();
+    const blockingLen = Array.isArray(r.blocking) ? r.blocking.length : 0;
+    const verdict = String(r.verdict || '').toLowerCase();
+
+    if (eff === 'merged' || r.mergedAt) {
+      const label = (r.deliveredPr && r.deliveredPr !== 'local-delivered') ? '已合并' : '已交付';
+      return '<span class="wb-badge pass">' + label + '</span>';
+    }
+    if (eff === 'superseded' || r.supersededBy) {
+      return '<span class="wb-badge neutral">已取代</span>';
+    }
+    if (eff === 'changes_requested' || hDec === 'request_changes') {
+      return '<span class="wb-badge fail">已打回</span>';
+    }
+    if (eff === 'approved' || r.humanSignedOff || hDec === 'approve') {
+      return '<span class="wb-badge pass">已签收</span>';
+    }
+    if (eff === 'fail' || verdict === 'fail' || blockingLen > 0) {
+      return '<span class="wb-badge fail">' + (blockingLen > 0 ? ('阻断 ' + blockingLen) : '阻断') + '</span>';
+    }
+    if (eff === 'pass' || verdict === 'pass') {
+      return '<span class="wb-badge pass">AI 通过</span>';
+    }
+    return '<span class="wb-badge neutral">待人工核对</span>';
+  }
+
+  function partVerdictBadge(v) {
+    const norm = String(v || '').toLowerCase();
+    if (norm === 'pass') return '<span class="wb-badge pass">通过</span>';
+    if (norm === 'fail') return '<span class="wb-badge fail">阻断</span>';
+    return '<span class="wb-badge neutral">待人工核对</span>';
   }
 
   function renderSummary() {
     const s = crState.summary || {};
-    const rate = s.validRate == null ? '—' : s.validRate + '%';
-    const mins = s.minutes == null ? '—' : s.minutes + ' 分钟';
-    return (
-      '<div class="wb-kpi-grid">' +
-        '<div class="wb-kpi-card"><span class="wb-kpi-label">审查记录</span><span class="wb-kpi-val">' + crState.reviews.length + '</span></div>' +
-        '<div class="wb-kpi-card"><span class="wb-kpi-label">AI 问题有效率</span><span class="wb-kpi-val">' + esc(rate) + '</span></div>' +
-        '<div class="wb-kpi-card"><span class="wb-kpi-label">有效 / 误报 / 待核实</span><span class="wb-kpi-val">' + (s.valid || 0) + ' / ' + (s.falsePositive || 0) + ' / ' + (s.unassessed || 0) + '</span></div>' +
-        '<div class="wb-kpi-card"><span class="wb-kpi-label">人工另行发现遗漏</span><span class="wb-kpi-val">' + (s.missed || 0) + '</span></div>' +
-        '<div class="wb-kpi-card"><span class="wb-kpi-label">累计人工复核耗时</span><span class="wb-kpi-val">' + esc(mins) + '</span></div>' +
-      '</div>'
-    );
+    const all = crState.reviews || [];
+    const active = all.filter(r => !r.supersededBy && String(r.effectiveStatus || '').toLowerCase() !== 'superseded');
+    const supCount = all.length - active.length;
+    const deliveredCount = all.filter(r => r.mergedAt || String(r.effectiveStatus || '').toLowerCase() === 'merged').length;
+    const blockedCount = active.filter(r => {
+      const eff = String(r.effectiveStatus || '').toLowerCase();
+      return eff === 'fail' || eff === 'changes_requested' || r.verdict === 'fail' || (r.blocking || []).length > 0;
+    }).length;
+    const signedCount = active.filter(r => {
+      const eff = String(r.effectiveStatus || '').toLowerCase();
+      return !r.mergedAt && eff !== 'merged' && (eff === 'approved' || r.humanSignedOff || String(r.humanDecision || '').toLowerCase() === 'approve');
+    }).length;
+    const waitingCount = Math.max(0, active.length - deliveredCount - blockedCount - signedCount);
+    const verifiedCount = active.filter(r => r.verificationSummary && (r.verificationSummary.status === 'passed' || r.verificationSummary.status === 'healed')).length;
+    const hasPrecisionData = s.validRate != null || (s.valid || 0) > 0 || (s.falsePositive || 0) > 0 || (s.unassessed || 0) > 0 || (s.missed || 0) > 0 || (s.minutes != null && s.minutes > 0);
+
+    const cards = [
+      '<div class="wb-kpi-card"><span class="wb-kpi-label">活跃审查' + (supCount > 0 ? '（已取代 ' + supCount + '）' : '') + '</span><span class="wb-kpi-val">' + active.length + '</span></div>',
+      '<div class="wb-kpi-card"><span class="wb-kpi-label">' + (signedCount > 0 ? '待核对 / 待交付' : '待人工核对') + '</span><span class="wb-kpi-val">' + (signedCount > 0 ? (waitingCount + ' / ' + signedCount) : waitingCount) + '</span></div>',
+      '<div class="wb-kpi-card"><span class="wb-kpi-label">' + (blockedCount > 0 ? '已交付 / 阻断' : '已完成交付') + '</span><span class="wb-kpi-val">' + (blockedCount > 0 ? (deliveredCount + ' / ' + blockedCount) : deliveredCount) + '</span></div>',
+      '<div class="wb-kpi-card"><span class="wb-kpi-label">自动验证通过</span><span class="wb-kpi-val">' + (active.length > 0 ? (verifiedCount + ' / ' + active.length) : 0) + '</span></div>',
+    ];
+    if (hasPrecisionData) {
+      const rateVal = s.validRate != null ? (s.validRate + '%') : ((s.valid || 0) + ' 有效 / ' + (s.falsePositive || 0) + ' 误报');
+      cards.push('<div class="wb-kpi-card"><span class="wb-kpi-label">AI 问题有效率' + (s.minutes ? ' · ' + s.minutes + '分钟' : '') + '</span><span class="wb-kpi-val">' + esc(rateVal) + '</span></div>');
+    }
+    return '<div class="wb-kpi-grid">' + cards.join('') + '</div>';
   }
 
   function defaultRepoPath() {
@@ -595,6 +811,166 @@
     }
   }
 
+  function getParsedDiffPreview(review) {
+    if (!review) return { fileStatsMap: {}, totalAddLines: 0, totalDelLines: 0, fileDiffRowsMap: new Map() };
+    const diffStr = String(review.diffPreview || '');
+    const key = (review.id || '') + '::' + (review.diffSha256 || ('len:' + diffStr.length));
+    if (diffParseCache.has(key)) return diffParseCache.get(key);
+
+    const fileStatsMap = {};
+    const fileDiffRowsMap = new Map();
+    let totalAddLines = 0;
+    let totalDelLines = 0;
+    let curF = '';
+    let curRows = null;
+    let inH = false;
+    let oldLn = 0;
+    let newLn = 0;
+
+    diffStr.split('\n').forEach(ln => {
+      if (ln.startsWith('diff --git ')) {
+        const idx = ln.indexOf(' b/');
+        curF = idx >= 0 ? ln.slice(idx + 3).trim() : '';
+        inH = false;
+        oldLn = 0;
+        newLn = 0;
+        if (curF) {
+          if (!fileStatsMap[curF]) fileStatsMap[curF] = { add: 0, del: 0 };
+          curRows = fileDiffRowsMap.get(curF);
+          if (!curRows) {
+            curRows = [];
+            fileDiffRowsMap.set(curF, curRows);
+          }
+        } else {
+          curRows = null;
+        }
+        return;
+      }
+      if (!curF || !curRows) return;
+      if (ln.startsWith('+++ ') || ln.startsWith('--- ') || ln.startsWith('index ') || ln.startsWith('new file mode ') || ln.startsWith('deleted file mode ') || ln.startsWith('old mode ') || ln.startsWith('new mode ') || ln.startsWith('similarity index ') || ln.startsWith('rename ')) {
+        return;
+      }
+      const hm = ln.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
+      if (hm) {
+        inH = true;
+        oldLn = Number(hm[1]);
+        newLn = Number(hm[2]);
+        curRows.push({ kind: 'hunk', oldLn: '', newLn: '', text: ln });
+        return;
+      }
+      if (!inH) return;
+      if (ln.startsWith('\\')) {
+        curRows.push({ kind: 'meta', oldLn: '', newLn: '', text: ln });
+        return;
+      }
+      if (ln.startsWith('+') && !ln.startsWith('+++')) {
+        fileStatsMap[curF].add++;
+        totalAddLines++;
+        curRows.push({ kind: 'add', oldLn: '', newLn: newLn, text: ln });
+        newLn++;
+      } else if (ln.startsWith('-') && !ln.startsWith('---')) {
+        fileStatsMap[curF].del++;
+        totalDelLines++;
+        curRows.push({ kind: 'del', oldLn: oldLn, newLn: '', text: ln });
+        oldLn++;
+      } else {
+        curRows.push({ kind: 'ctx', oldLn: oldLn, newLn: newLn, text: ln });
+        oldLn++;
+        newLn++;
+      }
+    });
+
+    const res = { fileStatsMap, totalAddLines, totalDelLines, fileDiffRowsMap };
+    cacheSet(diffParseCache, key, res, 50);
+    return res;
+  }
+
+  function extractTMHAutoTestContext(review, suggestedBaseUrl, suggestedAuthPath) {
+    const rev = review || {};
+    const pid = rev.projectId || currentProjectId() || '';
+    const cm = (rev.codeMap && rev.codeMap.available) ? rev.codeMap : null;
+    const entrypoints = [];
+    const seenEp = new Set();
+    const changedFiles = [];
+    if (cm && Array.isArray(cm.files)) {
+      cm.files.forEach(fi => {
+        if (fi && fi.file) changedFiles.push(fi.file);
+        (fi && fi.entrypoints || []).forEach(ep => {
+          const name = String((ep && ep.name) || '').trim();
+          if (name && !seenEp.has(name)) {
+            seenEp.add(name);
+            entrypoints.push(name);
+          }
+        });
+      });
+    }
+    if (cm && Array.isArray(cm.flows)) {
+      cm.flows.forEach(fl => {
+        const name = String((fl && fl.name) || '').trim();
+        if (name && !seenEp.has(name)) {
+          seenEp.add(name);
+          entrypoints.push(name);
+        }
+      });
+    }
+    if (!changedFiles.length) {
+      const parsed = getParsedDiffPreview(rev);
+      Object.keys(parsed.fileStatsMap).forEach(fp => changedFiles.push(fp));
+    }
+    const baseUrl = String(suggestedBaseUrl || '').trim() ||
+      (pid ? (window.location.origin + '/app-preview/' + encodeURIComponent(pid) + '/') : window.location.origin + '/');
+    const epPart = entrypoints.length ? ('；重点验证 TMH 波及入口：' + entrypoints.slice(0, 5).join('、')) : '';
+    const filePart = changedFiles.length ? ('；涉及改动文件：' + changedFiles.slice(0, 5).map(fp => fp.split('/').pop()).join('、')) : '';
+    return {
+      reviewId: rev.id || '',
+      projectId: pid,
+      issueId: rev.issueId || '',
+      title: '验证：' + (rev.title || '当前代码改动'),
+      baseUrl,
+      preconditionUrl: String(suggestedAuthPath || '').trim(),
+      entrypoints,
+      changedFiles,
+      naturalRequirement: '针对代码审查「' + (rev.title || '当前改动') + '」开展页面冒烟与契约断言' + epPart + filePart,
+    };
+  }
+
+  function getReviewVerificationState(review, evCard) {
+    const vs = (review && review.verificationSummary) || null;
+    const at = (evCard && evCard.autoTest) || null;
+    const status = String((vs && vs.status) || (at && at.status) || '').toLowerCase();
+    const passed = (vs && typeof vs.passed === 'number') ? vs.passed : ((status === 'passed' || status === 'healed') ? 1 : 0);
+    const total = (vs && typeof vs.total === 'number') ? vs.total : (at && at.runId ? 1 : 0);
+    if (status === 'passed' || status === 'healed') {
+      return {
+        tone: 'pass',
+        status,
+        label: '自动验证 · 通过' + (total > 0 ? ' (' + passed + '/' + total + ')' : ''),
+        lastRunAt: (vs && vs.lastRunAt) || '',
+      };
+    }
+    if (status === 'partial') {
+      return {
+        tone: 'partial',
+        status,
+        label: '自动验证 · 部分通过' + (total > 0 ? ' (' + passed + '/' + total + ')' : ''),
+        lastRunAt: (vs && vs.lastRunAt) || '',
+      };
+    }
+    if (status === 'failed') {
+      return { tone: 'fail', status, label: '自动验证 · 失败', lastRunAt: (vs && vs.lastRunAt) || '' };
+    }
+    return { tone: 'neutral', status: 'unverified', label: '自动验证 · 未验证', lastRunAt: '' };
+  }
+
+  function renderVerifyPillHTML(review, evCard) {
+    const v = getReviewVerificationState(review, evCard);
+    const cls = v.tone === 'pass' ? 'is-pass' : (v.tone === 'fail' ? 'is-fail' : (v.tone === 'partial' ? 'is-partial' : ''));
+    const iconName = v.tone === 'pass' ? 'check-circle-2' : (v.tone === 'fail' ? 'x-circle' : 'flask-conical');
+    return '<button type="button" id="wbCrVerifyPill" class="wb-cr-verify-pill ' + cls + '" title="点击打开自动验证抽屉，预绑定项目、预览地址与 TMH 波及入口">' +
+      ic(iconName, 12) + ' ' + esc(v.label) +
+    '</button>';
+  }
+
   function renderDetail() {
     if (crState.showCreate) return renderCreateForm();
     if (!crState.detail || !crState.detail.review) {
@@ -615,7 +991,7 @@
     const staleReason = (crState.detail && crState.detail.staleReason) || r.staleReason || '';
 
     const partsRows = (r.parts || []).map(p =>
-      '<tr><td>#' + p.part + '</td><td class="wb-code" style="border:none;padding:4px;background:transparent">' + esc(p.file) + '</td><td>' + p.characters + '</td><td>' + verdictBadge(p.verdict) + '</td><td><code>' + esc((p.sha256 || '').slice(0, 10)) + '</code></td></tr>'
+      '<tr><td>#' + p.part + '</td><td class="wb-code" style="border:none;padding:4px;background:transparent">' + esc(p.file) + '</td><td>' + p.characters + '</td><td>' + partVerdictBadge(p.verdict) + '</td><td><code>' + esc((p.sha256 || '').slice(0, 10)) + '</code></td></tr>'
     ).join('');
 
     function isSelfFeedback(rec, fb) {
@@ -826,26 +1202,11 @@
       });
     }
 
-    // Parse per-file diff stats (+add/-del) from diffPreview for instant visual risk triage
-    const fileStatsMap = {};
-    let totalAddLines = 0, totalDelLines = 0;
-    {
-      let curF = '';
-      let inH = false;
-      String(r.diffPreview || '').split('\n').forEach(ln => {
-        if (ln.startsWith('diff --git ')) {
-          const idx = ln.indexOf(' b/');
-          curF = idx >= 0 ? ln.slice(idx + 3).trim() : '';
-          inH = false;
-          if (curF && !fileStatsMap[curF]) fileStatsMap[curF] = { add: 0, del: 0 };
-          return;
-        }
-        if (ln.startsWith('@@ ')) { inH = true; return; }
-        if (!inH || !curF) return;
-        if (ln.startsWith('+') && !ln.startsWith('+++')) { fileStatsMap[curF].add++; totalAddLines++; }
-        else if (ln.startsWith('-') && !ln.startsWith('---')) { fileStatsMap[curF].del++; totalDelLines++; }
-      });
-    }
+    // Memoized per-file diff stats (+add/-del) & diff rows from diffPreview
+    const parsedPreview = getParsedDiffPreview(r);
+    const fileStatsMap = parsedPreview.fileStatsMap;
+    const totalAddLines = parsedPreview.totalAddLines;
+    const totalDelLines = parsedPreview.totalDelLines;
 
     const highRiskFiles = [];
     const bizFiles = [];
@@ -1031,8 +1392,10 @@
           '<div style="min-width:0;flex:1">' +
             '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">' +
               '<h3 style="margin:0;font-size:15.5px">' + esc(r.title) + '</h3>' +
-              '<span class="wb-badge ' + (isSuperseded ? 'unknown' : 'info') + '">第 ' + roundNum + ' 轮' + (isSuperseded ? ' · 已取代' : '') + '</span>' +
+              '<span class="wb-badge ' + (isSuperseded ? 'neutral' : 'info') + '">第 ' + roundNum + ' 轮</span>' +
+              reviewStatusBadge(r) +
               '<span class="wb-meta" style="font-size:12px">' + orderedFiles.length + ' 文件 · +' + totalAddLines + ' / -' + totalDelLines + '</span>' +
+              renderVerifyPillHTML(r, evidenceCardCache.get(r.id)) +
               deltaSummaryPillHTML +
             '</div>' +
           '</div>' +
@@ -1361,38 +1724,67 @@
     return pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
   }
 
+  function renderListItemHTML(r) {
+    const rnd = Math.max(1, r.round || 1);
+    const isSup = Boolean(r.supersededBy || String(r.effectiveStatus || '').toLowerCase() === 'superseded');
+    const isMerged = Boolean(r.mergedAt || String(r.effectiveStatus || '').toLowerCase() === 'merged');
+    const gSrc = r.guidance && r.guidance.source;
+    const synthTag = (gSrc === 'tmh+llm' || gSrc === 'llm')
+      ? '<span class="wb-badge info" style="font-size:10px;padding:1px 5px">LLM</span>'
+      : (gSrc ? '<span class="wb-badge neutral" style="font-size:10px;padding:1px 5px">规则</span>' : '');
+    const vs = r.verificationSummary;
+    const verifyTag = (vs && (vs.status === 'passed' || vs.status === 'healed'))
+      ? '<span class="wb-badge pass" style="font-size:10px;padding:1px 5px">已验证</span>'
+      : ((vs && vs.status === 'failed')
+          ? '<span class="wb-badge fail" style="font-size:10px;padding:1px 5px">验证失败</span>'
+          : '');
+    const shortTm = formatShortTime(r.createdAt);
+    return (
+      '<button type="button" class="wb-list-item ' + (r.id === crState.selectedId && !crState.showCreate ? 'active' : '') + '" data-cr-id="' + esc(r.id) + '" style="' + (isSup ? 'opacity:0.72' : '') + '">' +
+        '<div class="wb-item-top">' +
+          '<span class="wb-item-title">' + esc(r.title) + '</span>' +
+          '<span class="wb-actions">' +
+            '<span class="wb-badge ' + (isSup ? 'neutral' : 'info') + '">第' + rnd + '轮' + (isSup ? '' : '·最新') + '</span>' +
+            (r.stale && !isSup && !isMerged ? '<span class="wb-badge fail">已过期</span>' : '') +
+            reviewStatusBadge(r) +
+          '</span>' +
+        '</div>' +
+        '<div class="wb-meta">' +
+          '<span>' + esc(r.writer) + ' → ' + esc(r.reviewer) + '</span>' +
+          '<span>' + r.totalParts + ' 批 · 阻断 ' + (r.blocking || []).length + '</span>' +
+          verifyTag +
+          synthTag +
+          (shortTm ? '<span>' + esc(shortTm) + '</span>' : '') +
+        '</div>' +
+      '</button>'
+    );
+  }
+
+  function syncListItemAndKPI(review) {
+    const root = document.getElementById('codereviewRoot');
+    if (!root) return;
+    const kpiHost = root.querySelector('#wbCrKpiHost');
+    if (kpiHost) kpiHost.innerHTML = renderSummary();
+    if (review && review.id) {
+      const existing = [...root.querySelectorAll('.wb-list-item[data-cr-id]')].find(el => el.dataset.crId === review.id);
+      if (existing) {
+        const tmp = document.createElement('div');
+        tmp.innerHTML = renderListItemHTML(review);
+        const nextBtn = tmp.firstElementChild;
+        if (nextBtn) {
+          nextBtn.addEventListener('click', () => selectReview(nextBtn.dataset.crId));
+          existing.replaceWith(nextBtn);
+        }
+      }
+    }
+  }
+
   function render() {
     const root = document.getElementById('codereviewRoot');
     if (!root) return;
     const listHTML = crState.reviews.length === 0
       ? '<div class="wb-empty">暂无审查记录</div>'
-      : crState.reviews.map(r => {
-          const rnd = Math.max(1, r.round || 1);
-          const isSup = Boolean(r.supersededBy);
-          const gSrc = r.guidance && r.guidance.source;
-          const synthTag = (gSrc === 'tmh+llm' || gSrc === 'llm')
-            ? '<span class="wb-badge info" style="font-size:10px;padding:1px 5px">LLM</span>'
-            : (gSrc ? '<span class="wb-badge unknown" style="font-size:10px;padding:1px 5px">规则</span>' : '');
-          const shortTm = formatShortTime(r.createdAt);
-          return (
-            '<button type="button" class="wb-list-item ' + (r.id === crState.selectedId && !crState.showCreate ? 'active' : '') + '" data-cr-id="' + esc(r.id) + '" style="' + (isSup ? 'opacity:0.72' : '') + '">' +
-              '<div class="wb-item-top">' +
-                '<span class="wb-item-title">' + esc(r.title) + '</span>' +
-                '<span class="wb-actions">' +
-                  '<span class="wb-badge ' + (isSup ? 'unknown' : 'info') + '">第' + rnd + '轮' + (isSup ? '·已取代' : '·最新') + '</span>' +
-                  (r.stale ? '<span class="wb-badge fail">已过期</span>' : '') +
-                  verdictBadge(r.verdict) +
-                '</span>' +
-              '</div>' +
-              '<div class="wb-meta">' +
-                '<span>' + esc(r.writer) + ' → ' + esc(r.reviewer) + '</span>' +
-                '<span>' + r.totalParts + ' 批 · 阻断 ' + (r.blocking || []).length + '</span>' +
-                synthTag +
-                (shortTm ? '<span>' + esc(shortTm) + '</span>' : '') +
-              '</div>' +
-            '</button>'
-          );
-        }).join('');
+      : crState.reviews.map(renderListItemHTML).join('');
 
     root.innerHTML =
       '<div class="wb-page">' +
@@ -1404,29 +1796,52 @@
             '<button type="button" class="button primary" id="wbNewCRBtn">' + ic('play', 13) + ' 发起审查</button>' +
           '</div>' +
         '</div>' +
-        renderSummary() +
+        '<div id="wbCrKpiHost">' + renderSummary() + '</div>' +
         '<div class="wb-split ' + (crState.listCollapsed ? 'is-list-collapsed' : '') + '">' +
           '<div class="wb-panel wb-cr-list-panel"><h3>审查列表</h3><div class="wb-list">' + listHTML + '</div></div>' +
-          '<div>' + renderDetail() + '</div>' +
+          '<div id="wbCrDetailHost">' + renderDetail() + '</div>' +
         '</div>' +
       '</div>';
 
-    root.querySelector('#wbCrToggleListBtn')?.addEventListener('click', () => {
+    root.querySelector('#wbCrToggleListBtn')?.addEventListener('click', ev => {
       crState.listCollapsed = !crState.listCollapsed;
-      render();
+      const split = root.querySelector('.wb-split');
+      if (split) split.classList.toggle('is-list-collapsed', crState.listCollapsed);
+      ev.currentTarget.innerHTML = crState.listCollapsed ? (ic('layout-list', 13) + ' 展开列表') : (ic('panel-left', 13) + ' 收起列表');
     });
 
-    root.querySelector('#wbRefreshCR')?.addEventListener('click', loadCodeReviewView);
-    root.querySelector('#wbNewCRBtn')?.addEventListener('click', () => { crState.showCreate = true; render(); });
-    root.querySelector('#wbEmptyNewCR')?.addEventListener('click', () => { crState.showCreate = true; render(); });
-    root.querySelector('#wbSampleCRBtn')?.addEventListener('click', createSampleReview);
-    root.querySelector('#wbCancelCreateReview')?.addEventListener('click', () => { resetDraft(); crState.showCreate = false; render(); });
+    root.querySelector('#wbRefreshCR')?.addEventListener('click', () => {
+      clearAllReviewCaches();
+      loadCodeReviewView();
+    });
+    root.querySelector('#wbNewCRBtn')?.addEventListener('click', () => {
+      crState.showCreate = true;
+      syncActiveListItemDOM('');
+      renderDetailHost();
+    });
     root.querySelectorAll('[data-cr-id]').forEach(btn => {
       btn.addEventListener('click', () => selectReview(btn.dataset.crId));
     });
+    bindDetailEvents(root);
+  }
+
+  function bindDetailEvents(root) {
+    if (!root) return;
+    root.querySelector('#wbEmptyNewCR')?.addEventListener('click', () => {
+      crState.showCreate = true;
+      syncActiveListItemDOM('');
+      renderDetailHost();
+    });
+    root.querySelector('#wbSampleCRBtn')?.addEventListener('click', createSampleReview);
+    root.querySelector('#wbCancelCreateReview')?.addEventListener('click', () => {
+      resetDraft();
+      crState.showCreate = false;
+      syncActiveListItemDOM(crState.selectedId);
+      renderDetailHost();
+    });
 
     root.querySelectorAll('[data-cr-mode]').forEach(btn => {
-      btn.addEventListener('click', () => { syncDraftFromDOM(); crState.createMode = btn.dataset.crMode; render(); });
+      btn.addEventListener('click', () => { syncDraftFromDOM(); crState.createMode = btn.dataset.crMode; renderDetailHost(); });
     });
     root.querySelector('#wbCrOpenApprovalCard')?.addEventListener('click', ev => {
       const rid = ev.currentTarget.dataset.runId || '';
@@ -1501,9 +1916,11 @@
               crState.activeJob = null;
               crState.rereviewPending = false;
               saveRereviewJob(pid, null);
+              invalidateReviewCache(pid);
+              invalidateReviewCache(finishedId);
               notify('新一轮代码审查已完成');
               await loadCodeReviewView();
-              await selectReview(finishedId);
+              await selectReview(finishedId, { force: true });
               return;
             }
             if (status === 'failed' || status === 'error') {
@@ -1511,10 +1928,10 @@
               crState.rereviewPending = false;
               saveRereviewJob(pid, null);
               notify('复审失败：' + ((st && st.error) || '请稍后重试'));
-              render();
+              renderDetailHost();
               return;
             }
-            render();
+            renderDetailHost();
           } catch (err) {
             const msg = String((err && err.message) || '');
             if (/401|403|未登录|无权/.test(msg)) {
@@ -1585,14 +2002,15 @@
             method: 'POST',
             body: JSON.stringify({ headRef: 'HEAD', async: true }),
           });
+          invalidateReviewCache(r.id);
           if (job && job.jobId) {
             crState.activeJob = job;
             saveRereviewJob(r.id, job);
-            render();
+            renderDetailHost();
             pollCodeReviewJob(job.jobId, r.id);
           } else if (job && (job.review?.id || job.id)) {
             crState.rereviewPending = false;
-            await selectReview(job.review?.id || job.id);
+            await selectReview(job.review?.id || job.id, { force: true });
           }
           return;
         } catch (err) {
@@ -1675,6 +2093,7 @@
           window.open('/app-preview/' + encodeURIComponent(pid) + '/', '_blank', 'noopener');
         } else if (activeTab === 'autotest') {
           if (curRev.id) window.__wbPendingReviewId = curRev.id;
+          window.__wbPendingAutoTestContext = extractTMHAutoTestContext(curRev, '', '');
           closeDrawer();
           if (typeof window.switchView === 'function') window.switchView('autotest');
         } else {
@@ -1757,19 +2176,78 @@
         }
       };
 
-      const renderAutoTestTab = async () => {
-        body.innerHTML = '<div style="padding:18px;color:var(--muted,#64748b)">正在加载项目回归用例…</div>';
+      const refreshReviewVerificationLive = async (reviewId) => {
+        if (!reviewId) return;
+        invalidateReviewCache(reviewId);
         try {
-          const data = await reqJSON('/api/webuddy/autotest/cases?projectId=' + encodeURIComponent(pid));
-          const cases = Array.isArray(data) ? data : (data.cases || []);
+          const [detail, card] = await Promise.all([
+            reqJSON('/api/codereview/reviews/' + encodeURIComponent(reviewId)),
+            reqJSON('/api/codereview/reviews/' + encodeURIComponent(reviewId) + '/evidence-card').catch(() => null),
+          ]);
+          if (card) cacheSet(evidenceCardCache, reviewId, card, 50);
+          if (detail && detail.review) {
+            const linkedRun = await resolveLinkedRun(detail.review);
+            cacheSet(detailCache, reviewId, { detail, linkedRun, ts: Date.now() }, 50);
+            const idx = crState.reviews.findIndex(x => x.id === detail.review.id);
+            if (idx >= 0) crState.reviews[idx] = detail.review;
+            if (crState.selectedId === reviewId) {
+              crState.detail = detail;
+              crState.linkedRun = linkedRun;
+              syncListItemAndKPI(detail.review);
+              renderDetailHost();
+            } else {
+              syncListItemAndKPI(detail.review);
+            }
+          }
+        } catch (_) {}
+      };
+
+      const renderAutoTestTab = async () => {
+        body.innerHTML = '<div style="padding:18px;color:var(--muted,#64748b)">正在加载项目回归用例与预览环境…</div>';
+        try {
+          const ov = await reqJSON('/api/webuddy/autotest/overview?projectId=' + encodeURIComponent(pid));
+          const cases = Array.isArray(ov.cases) ? ov.cases : [];
+          const recentRuns = Array.isArray(ov.recentRuns) ? ov.recentRuns : [];
+          const ctx = extractTMHAutoTestContext(curRev, ov.suggestedBaseUrl, ov.suggestedAuthPath);
+          const chromeOK = ov.chromeAvailable !== false;
+          const matchedReviewRun = recentRuns.find(rn => rn && curRev.id && rn.reviewId === curRev.id) || null;
+
+          const epPillsHTML = ctx.entrypoints.length
+            ? ctx.entrypoints.slice(0, 6).map(ep => '<span class="wb-badge info" style="font-size:11px">' + ic('globe', 11) + ' ' + esc(ep) + '</span>').join('')
+            : (ctx.changedFiles.length
+                ? ctx.changedFiles.slice(0, 5).map(fp => '<span class="wb-badge neutral" style="font-size:11px">' + ic('file-code-2', 11) + ' ' + esc(fp.split('/').pop()) + '</span>').join('')
+                : '<span style="font-size:11.5px;color:var(--muted,#64748b)">暂未提取到特定入口，将按预览首页做端到端核验</span>');
+
           body.innerHTML =
-            '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:12px;flex-wrap:wrap">' +
-              '<div style="font-size:12.5px;color:var(--muted,#475569)">在当前抽屉内直接跑 0-Token 真机回归，结果将自动绑定至审查 <code>' + esc((curRev.id || '').slice(0, 12)) + '</code> 并刷新证据卡。</div>' +
-              (cases.length ? '<button type="button" class="button primary small" id="wbCrDrawerRunSuiteBtn">' + ic('play', 13) + ' 一键全量回归</button>' : '') +
+            '<div class="wb-cr-at-context">' +
+              '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px">' +
+                '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">' +
+                  '<strong style="font-size:13px">' + ic('flask-conical', 14) + ' 预绑定自动验证上下文</strong>' +
+                  '<span class="wb-badge ' + (chromeOK ? 'pass' : 'neutral') + '">' + (chromeOK ? '真机 Chrome 就绪' : 'HTTP 轻量引擎') + '</span>' +
+                  (ctx.projectId ? '<span class="wb-badge info">项目 ' + esc(ctx.projectId) + '</span>' : '') +
+                  (curRev.id ? '<span class="wb-badge neutral">审查 ' + esc(curRev.id.slice(0, 12)) + '</span>' : '') +
+                '</div>' +
+                '<button type="button" class="button primary small" id="wbCrDrawerOneClickVerifyBtn">' + ic('play', 13) + ' 一键验证当前改动</button>' +
+              '</div>' +
+              '<div style="display:grid;grid-template-columns:1.4fr 1fr;gap:8px;margin-bottom:8px">' +
+                '<div><label style="display:block;font-size:11px;color:var(--muted,#64748b);margin-bottom:3px">预览 / 测试地址</label><input type="text" id="wbCrDrawerAtUrl" value="' + esc(ctx.baseUrl) + '" placeholder="https://..." style="width:100%;font-size:12px"></div>' +
+                '<div><label style="display:block;font-size:11px;color:var(--muted,#64748b);margin-bottom:3px">免登录路径（可选）</label><input type="text" id="wbCrDrawerAtAuth" value="' + esc(ctx.preconditionUrl) + '" placeholder="/auth/dev?..." style="width:100%;font-size:12px"></div>' +
+              '</div>' +
+              '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:11.5px">' +
+                '<span style="color:var(--muted,#64748b);font-weight:600">' + (ctx.entrypoints.length ? 'TMH 波及入口：' : '改动文件：') + '</span>' +
+                epPillsHTML +
+              '</div>' +
             '</div>' +
             '<div id="wbCrDrawerAtRunResult" style="margin-bottom:12px"></div>' +
+            '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;flex-wrap:wrap">' +
+              '<strong style="font-size:12.5px">项目固化回归用例 (' + cases.length + ')</strong>' +
+              '<div class="wb-actions">' +
+                '<button type="button" class="button ghost small" id="wbCrDrawerGenCaseBtn">' + ic('plus', 12) + ' 基于当前改动生成并验证</button>' +
+                (cases.length > 1 ? '<button type="button" class="button ghost small" id="wbCrDrawerRunSuiteBtn">' + ic('play', 12) + ' 全部回归</button>' : '') +
+              '</div>' +
+            '</div>' +
             (cases.length === 0
-              ? '<div class="wb-empty" style="padding:18px">当前项目尚未固化回归用例，可点右上角「独立页面打开 ↗」录制首条用例。</div>'
+              ? '<div class="wb-empty" style="padding:18px">当前项目尚未固化回归用例。点击上方「一键验证当前改动」，将自动探测预览页并结合 TMH 波及入口生成首条回归用例并关联证据卡。</div>'
               : '<div style="display:flex;flex-direction:column;gap:8px">' +
                   cases.map(tc =>
                     '<div class="wb-panel" style="padding:10px 12px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">' +
@@ -1777,7 +2255,7 @@
                         '<div style="font-weight:700;font-size:13px">' + esc(tc.title) + '</div>' +
                         '<div style="font-size:11.5px;color:var(--muted,#64748b);margin-top:2px">' + esc(tc.baseUrl || '') + ' · ' + ((tc.steps || []).length) + ' 步</div>' +
                       '</div>' +
-                      '<button type="button" class="button primary small wb-cr-drawer-run-case" data-case-id="' + esc(tc.id) + '">▶ 就地回归</button>' +
+                      '<button type="button" class="button ghost small wb-cr-drawer-run-case" data-case-id="' + esc(tc.id) + '">' + ic('play', 12) + ' 就地回归</button>' +
                     '</div>'
                   ).join('') +
                 '</div>');
@@ -1795,6 +2273,7 @@
                   '<span class="wb-badge info">' + (run.engine === 'headless-chrome-cdp' ? '真机 Chrome' : esc(run.engine || '')) + ' · ' + (run.durationMs || 0) + 'ms · 0 Token</span>' +
                   (run.reviewId ? '<span class="wb-badge pass">已关联本审查</span>' : '') +
                 '</div>' +
+                (run.escalationReason ? '<div style="font-size:12px;color:#dc2626;margin-top:5px">' + esc(run.escalationReason) + '</div>' : '') +
                 (shots.length
                   ? '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">' +
                       shots.map((u, i) => '<a href="' + esc(u) + '" target="_blank" rel="noopener" style="border:1px solid var(--line,#e2e8f0);border-radius:6px;overflow:hidden;width:130px"><img src="' + esc(u) + '" alt="步骤 ' + (i + 1) + '" style="width:100%;height:74px;object-fit:cover;display:block"></a>').join('') +
@@ -1802,6 +2281,90 @@
                   : '') +
               '</div>';
           };
+
+          if (matchedReviewRun) showRunResult(matchedReviewRun);
+
+          const generateAndVerifyCurrentChange = async (triggerBtn, origHTML) => {
+            const targetUrl = String((body.querySelector('#wbCrDrawerAtUrl') || {}).value || '').trim();
+            const authPath = String((body.querySelector('#wbCrDrawerAtAuth') || {}).value || '').trim();
+            if (!targetUrl) {
+              notify('请先填写有效的预览或测试地址 (URL)');
+              return;
+            }
+            triggerBtn.disabled = true;
+            triggerBtn.innerHTML = ic('loader-2', 13, { spin: true }) + ' 正在生成并验证…';
+            try {
+              const gen = await reqJSON('/api/webuddy/autotest/cases/generate', {
+                method: 'POST',
+                body: JSON.stringify({
+                  projectId: pid,
+                  reviewId: curRev.id || '',
+                  title: ctx.title,
+                  baseUrl: targetUrl,
+                  preconditionUrl: authPath,
+                  linkedIssueId: curRev.issueId || '',
+                  naturalRequirement: ctx.naturalRequirement,
+                }),
+              });
+              let finalRun = gen.run || null;
+              if (curRev.id && gen.case && gen.case.id && (!finalRun || !finalRun.reviewId)) {
+                try {
+                  const bound = await reqJSON('/api/webuddy/autotest/cases/' + encodeURIComponent(gen.case.id) + '/run', {
+                    method: 'POST',
+                    body: JSON.stringify({ mode: 'replay_zero_token', reviewId: curRev.id }),
+                  });
+                  if (bound && (bound.run || bound.id)) finalRun = bound.run || bound;
+                } catch (_) {}
+              }
+              if (finalRun) showRunResult(finalRun);
+              notify('已基于当前改动生成自动验证用例并同步证据卡');
+              await refreshReviewVerificationLive(curRev.id);
+              await renderAutoTestTab();
+            } catch (e) {
+              notify('自动验证失败：' + e.message);
+            } finally {
+              if (triggerBtn.isConnected) {
+                triggerBtn.disabled = false;
+                triggerBtn.innerHTML = origHTML;
+              }
+            }
+          };
+
+          const runSuiteLinked = async (triggerBtn, origHTML) => {
+            triggerBtn.disabled = true;
+            triggerBtn.innerHTML = ic('loader-2', 13, { spin: true }) + ' 正在回归验证…';
+            try {
+              const res = await reqJSON('/api/webuddy/autotest/suites/run', {
+                method: 'POST',
+                body: JSON.stringify({ projectId: pid, reviewId: curRev.id || '' }),
+              });
+              const runs = res.runs || [];
+              if (runs[0]) showRunResult(runs[0]);
+              notify('回归验证完成：通过 ' + (res.passed || 0) + ' / 自愈 ' + (res.healed || 0) + ' / 失败 ' + (res.failed || 0));
+              await refreshReviewVerificationLive(curRev.id);
+            } catch (e) {
+              notify('回归验证失败：' + e.message);
+            } finally {
+              if (triggerBtn.isConnected) {
+                triggerBtn.disabled = false;
+                triggerBtn.innerHTML = origHTML;
+              }
+            }
+          };
+
+          body.querySelector('#wbCrDrawerOneClickVerifyBtn')?.addEventListener('click', ev => {
+            const btn = ev.currentTarget;
+            if (cases.length > 0) runSuiteLinked(btn, ic('play', 13) + ' 一键验证当前改动');
+            else generateAndVerifyCurrentChange(btn, ic('play', 13) + ' 一键验证当前改动');
+          });
+          body.querySelector('#wbCrDrawerGenCaseBtn')?.addEventListener('click', ev => {
+            const btn = ev.currentTarget;
+            generateAndVerifyCurrentChange(btn, ic('plus', 12) + ' 基于当前改动生成并验证');
+          });
+          body.querySelector('#wbCrDrawerRunSuiteBtn')?.addEventListener('click', ev => {
+            const btn = ev.currentTarget;
+            runSuiteLinked(btn, ic('play', 12) + ' 全部回归');
+          });
 
           body.querySelectorAll('.wb-cr-drawer-run-case').forEach(btn => {
             btn.addEventListener('click', async () => {
@@ -1815,34 +2378,16 @@
                 });
                 showRunResult(res.run || res);
                 notify('0-Token 真机回归完成并已关联至本审查证据卡');
-                loadCodeReviewView();
+                await refreshReviewVerificationLive(curRev.id);
               } catch (e) {
                 notify('回归失败：' + e.message);
               } finally {
-                btn.disabled = false;
-                btn.textContent = '▶ 就地回归';
+                if (btn.isConnected) {
+                  btn.disabled = false;
+                  btn.innerHTML = ic('play', 12) + ' 就地回归';
+                }
               }
             });
-          });
-          body.querySelector('#wbCrDrawerRunSuiteBtn')?.addEventListener('click', async ev => {
-            const btn = ev.currentTarget;
-            btn.disabled = true;
-            btn.textContent = '全量回归中…';
-            try {
-              const res = await reqJSON('/api/webuddy/autotest/suites/run', {
-                method: 'POST',
-                body: JSON.stringify({ projectId: pid, reviewId: curRev.id || '' }),
-              });
-              const runs = res.runs || [];
-              if (runs[0]) showRunResult(runs[0]);
-              notify('全量回归完成：通过 ' + (res.passed || 0) + ' / 自愈 ' + (res.healed || 0) + ' / 失败 ' + (res.failed || 0));
-              loadCodeReviewView();
-            } catch (e) {
-              notify('全量回归失败：' + e.message);
-            } finally {
-              btn.disabled = false;
-              btn.innerHTML = ic('play', 13) + ' 一键全量回归';
-            }
           });
         } catch (err) {
           body.innerHTML = '<div class="wb-empty" style="padding:18px;color:#92400e">加载回归用例失败：' + esc(err.message) + '</div>';
@@ -1882,6 +2427,7 @@
 
     root.querySelector('#wbCrJumpKB')?.addEventListener('click', () => openCrFloatDrawer('kb'));
     root.querySelector('#wbCrJumpAutoTest')?.addEventListener('click', () => openCrFloatDrawer('autotest'));
+    root.querySelector('#wbCrVerifyPill')?.addEventListener('click', () => openCrFloatDrawer('autotest'));
     root.querySelector('#wbCrJumpPreview')?.addEventListener('click', () => openCrFloatDrawer('preview'));
 
     const publishPRCommentForReview = async (reviewId, presetUrl) => {
@@ -1918,12 +2464,48 @@
     const evBox = root.querySelector('#wbCrEvidenceCardBox');
     if (evBox && evBox.dataset.reviewId) {
       const evReviewId = evBox.dataset.reviewId;
-      reqJSON('/api/codereview/reviews/' + encodeURIComponent(evReviewId) + '/evidence-card').then(card => {
+      const renderEvBox = (card) => {
         if (!evBox.isConnected || evBox.dataset.reviewId !== evReviewId) return;
         const gateCls = card.gatePassed ? 'pass' : 'fail';
-        const signCls = card.signoff && card.signoff.hasQualifyingPeerSignoff ? 'pass' : 'unknown';
+        const signCls = card.signoff && card.signoff.hasQualifyingPeerSignoff ? 'pass' : 'neutral';
         const at = card.autoTest || {};
-        const atCls = (at.status === 'passed' || at.status === 'healed') ? 'pass' : (at.runId ? 'fail' : 'unknown');
+        const revObj = crState.detail && crState.detail.review;
+        const vs = (revObj && revObj.id === evReviewId && revObj.verificationSummary) || null;
+        const effectiveAtStatus = String(at.status || (vs && vs.status) || '').toLowerCase();
+        const atPassed = effectiveAtStatus === 'passed' || effectiveAtStatus === 'healed';
+        const atCls = atPassed ? 'pass' : (effectiveAtStatus === 'failed' ? 'fail' : (effectiveAtStatus === 'partial' ? 'info' : 'neutral'));
+        const atStatusLabel = effectiveAtStatus === 'passed'
+          ? '已通过'
+          : (effectiveAtStatus === 'healed'
+              ? '自愈通过'
+              : (effectiveAtStatus === 'failed'
+                  ? '验证失败'
+                  : (effectiveAtStatus === 'partial' ? '部分通过' : '未验证')));
+        const atDetailParts = [];
+        if (at.runId) {
+          atDetailParts.push(atStatusLabel);
+          atDetailParts.push(at.engine === 'headless-chrome-cdp' ? '真机 Chrome' : 'HTTP 轻量');
+          if (at.durationMs) atDetailParts.push(at.durationMs + 'ms');
+          atDetailParts.push(at.bindingKind === 'review_linked' ? '已关联本审查' : '项目最近验证');
+        } else if (vs && vs.status && vs.status !== 'unverified') {
+          atDetailParts.push(atStatusLabel);
+          if (vs.total) atDetailParts.push(vs.passed + '/' + vs.total);
+        } else {
+          atDetailParts.push('未关联自动验证');
+        }
+
+        const pillEl = root.querySelector('#wbCrVerifyPill');
+        if (pillEl && revObj && revObj.id === evReviewId && (!revObj.verificationSummary || revObj.verificationSummary.status === 'unverified')) {
+          const freshPillHTML = renderVerifyPillHTML(revObj, card);
+          const tmp = document.createElement('div');
+          tmp.innerHTML = freshPillHTML;
+          const nextPill = tmp.firstElementChild;
+          if (nextPill) {
+            nextPill.addEventListener('click', () => openCrFloatDrawer('autotest'));
+            pillEl.replaceWith(nextPill);
+          }
+        }
+
         const safeShotUrl = u => {
           const s = String(u || '').trim();
           return (s.startsWith('/') || s.startsWith('https://')) ? s : '';
@@ -1943,6 +2525,7 @@
             '<h3 style="margin:0;font-size:14.5px">' + ic('award', 15) + ' 三合一交付证据卡（Review + 人工签收 + 真机截图）</h3>' +
             '<div class="wb-actions">' +
               '<span class="wb-badge ' + gateCls + '">' + (card.gatePassed ? (ic('check-circle-2', 12) + ' 门禁通过') : (ic('ban', 12) + ' 门禁拦截')) + '</span>' +
+              (!atPassed ? '<button type="button" class="button ghost small" id="wbCrEvRunAutoTestBtn">' + ic('flask-conical', 13) + ' 去自动验证</button>' : '') +
               '<button type="button" class="button ghost small" id="wbCrCopyEvidenceMd">' + ic('clipboard-copy', 13) + ' 复制 PR 证据卡</button>' +
               '<button type="button" class="button primary small" id="wbCrPublishPRComment" data-cr-action="publish-pr-comment">' + ic('send', 13) + ' 回写至 PR 评论</button>' +
             '</div>' +
@@ -1950,20 +2533,30 @@
           '<div style="display:flex;gap:10px;flex-wrap:wrap;font-size:12.5px">' +
             '<span class="wb-badge ' + (card.review && card.review.verdict === 'pass' ? 'pass' : 'fail') + '">1. 审查: ' + esc((card.review && card.review.verdict) || 'unknown') + ' (第' + ((card.review && card.review.round) || 1) + '轮)</span>' +
             '<span class="wb-badge ' + signCls + '">2. 同行签收: ' + ((card.signoff && card.signoff.hasQualifyingPeerSignoff) ? '已签收' : '待签收') + '</span>' +
-            '<span class="wb-badge ' + atCls + '">3. 回归验证: ' + (at.runId && at.bindingKind === 'review_linked' ? esc(at.status + ' · ' + (at.engine === 'headless-chrome-cdp' ? '真机 Chrome' : 'HTTP 轻量') + ' · ' + at.durationMs + 'ms · 已关联本审查') : '未关联') + '</span>' +
+            '<span class="wb-badge ' + atCls + '">3. 自动验证: ' + esc(atDetailParts.join(' · ')) + '</span>' +
           '</div>' +
           shotsHTML;
+        evBox.querySelector('#wbCrEvRunAutoTestBtn')?.addEventListener('click', () => openCrFloatDrawer('autotest'));
         evBox.querySelector('#wbCrCopyEvidenceMd')?.addEventListener('click', () => {
           navigator.clipboard?.writeText(card.markdown || '').then(() => notify('已复制三合一交付证据卡 Markdown')).catch(() => notify('复制失败'));
         });
         evBox.querySelector('#wbCrPublishPRComment')?.addEventListener('click', () => {
           publishPRCommentForReview(evReviewId, card.prUrl || '');
         });
-      }).catch(err => {
-        if (evBox.isConnected) {
-          evBox.innerHTML = '<div style="font-size:12.5px;color:#dc2626">加载三合一交付证据卡失败：' + esc(err && err.message || '网络异常') + '</div>';
-        }
-      });
+      };
+
+      if (evidenceCardCache.has(evReviewId)) {
+        renderEvBox(evidenceCardCache.get(evReviewId));
+      } else {
+        reqJSON('/api/codereview/reviews/' + encodeURIComponent(evReviewId) + '/evidence-card').then(card => {
+          cacheSet(evidenceCardCache, evReviewId, card, 50);
+          renderEvBox(card);
+        }).catch(err => {
+          if (evBox.isConnected) {
+            evBox.innerHTML = '<div style="font-size:12.5px;color:#dc2626">加载三合一交付证据卡失败：' + esc(err && err.message || '网络异常') + '</div>';
+          }
+        });
+      }
     }
     function extractFileUnifiedDiff(fullDiff, targetFile) {
       if (!fullDiff || !targetFile) return [];
@@ -2376,26 +2969,54 @@
         });
       };
 
+      let sideSummaryRenderedFor = null;
+      let sideRelationsRenderedFor = null;
+      let fileOpenSeq = 0;
+
       const syncRelationHighlight = (fp) => {
         try {
           if (activeFileImpactByPath[fp] || fileRows.some(row => row.dataset.file === fp)) {
             focusedChangedFile = fp;
           }
-          renderSideSummary(focusedChangedFile);
-          renderRelationGraph(focusedChangedFile);
+          const activeTab = crState.guidanceTab || 'features';
+          const targetFp = focusedChangedFile || '';
+          if (activeTab === 'features') {
+            if (sideSummaryRenderedFor !== targetFp) {
+              renderSideSummary(targetFp);
+              sideSummaryRenderedFor = targetFp;
+            }
+          } else {
+            if (sideRelationsRenderedFor !== targetFp + '::' + (crState.relationScope || 'file')) {
+              renderRelationGraph(targetFp);
+              sideRelationsRenderedFor = targetFp + '::' + (crState.relationScope || 'file');
+            }
+          }
         } catch (err) {
           console.error('syncRelationHighlight error:', err);
         }
       };
 
+      const lookupFileDiffRows = (fp) => {
+        if (!curReview || !fp) return [];
+        const normTarget = String(fp).replace(/^\/+/, '');
+        const parsed = getParsedDiffPreview(curReview);
+        if (parsed.fileDiffRowsMap.has(normTarget)) return parsed.fileDiffRowsMap.get(normTarget);
+        for (const [k, rows] of parsed.fileDiffRowsMap.entries()) {
+          if (k === normTarget || k.endsWith('/' + normTarget)) return rows;
+        }
+        const cacheKey = (curReview.id || '') + '::' + normTarget;
+        if (diffFileCache.has(cacheKey)) return diffFileCache.get(cacheKey);
+        return null;
+      };
+
       const openFileInReader = async (filePath, targetLine, preferredMode) => {
+        const myFileSeq = ++fileOpenSeq;
         if (!filePath) {
           mainReader.innerHTML = '<div style="padding:24px;text-align:center;color:var(--muted,#64748b);border:1px dashed var(--line,#e2e8f0);border-radius:10px">当前审查无关联文件改动</div>';
           syncRelationHighlight('');
           return;
         }
         activeFile = filePath;
-        syncRelationHighlight(filePath);
         const lnNum = Math.max(1, Number(targetLine || 1));
         srcStart = Math.max(1, lnNum - 15);
         srcEnd = lnNum + 30;
@@ -2406,25 +3027,21 @@
           row.style.background = isAct ? 'rgba(37,99,235,0.08)' : 'var(--panel,#fff)';
         });
 
-        let diffRows = extractFileUnifiedDiff(curReview && curReview.diffPreview, filePath);
-        if (!diffRows.length && curReview && curReview.id && repoPath) {
-          try {
-            const onDemand = await reqJSON('/api/codereview/reviews/' + encodeURIComponent(curReview.id) + '/diff?file=' + encodeURIComponent(filePath));
-            if (onDemand && onDemand.diff) {
-              diffRows = extractFileUnifiedDiff(onDemand.diff, filePath);
-            }
-          } catch (_) {}
-        }
-        const fileFindings = findingsForFile(curReview, filePath);
-        const mode = preferredMode || (diffRows.length ? 'diff' : 'source');
+        syncRelationHighlight(filePath);
 
-        const renderDiffHTML = () => {
-          if (!diffRows.length) {
-            return '<div style="padding:14px 16px;color:#94a3b8;font-size:12.5px">当前文件未在预览 Diff 中，请点击上方「源码上下文」直接站内阅读。</div>';
+        const cachedDiffRows = lookupFileDiffRows(filePath);
+        const needsDiffFetch = cachedDiffRows === null && Boolean(curReview && curReview.id && repoPath);
+        let diffRows = Array.isArray(cachedDiffRows) ? cachedDiffRows : [];
+        const fileFindings = findingsForFile(curReview, filePath);
+        const mode = preferredMode || ((diffRows.length || needsDiffFetch) ? 'diff' : 'source');
+
+        const renderDiffHTML = (rowsToRender) => {
+          if (!rowsToRender.length) {
+            return '<div style="padding:14px 16px;color:#94a3b8;font-size:12.5px">当前文件未在预览 Diff 中，请点击上方「站内源码上下文」直接站内阅读。</div>';
           }
           const placed = new Set();
           let body = '';
-          diffRows.forEach(row => {
+          rowsToRender.forEach(row => {
             const bg = row.kind === 'add' ? 'rgba(16,185,129,0.16)'
               : row.kind === 'del' ? 'rgba(239,68,68,0.16)'
               : row.kind === 'hunk' ? 'rgba(56,189,248,0.12)' : 'transparent';
@@ -2455,9 +3072,9 @@
             bodyEl.innerHTML = '<div style="padding:14px 16px;color:#94a3b8">当前审查未绑定仓库路径，仅支持查看红绿 Diff。</div>';
             return;
           }
-          bodyEl.innerHTML = '<div style="padding:14px 16px;color:#94a3b8">正在加载 ' + esc(filePath) + ' (L' + srcStart + '–L' + srcEnd + ') …</div>';
-          try {
-            const data = await reqJSON('/api/webuddy/kb/file?repoPath=' + encodeURIComponent(repoPath) + '&path=' + encodeURIComponent(filePath) + '&start=' + srcStart + '&end=' + srcEnd);
+          const srcKey = repoPath + '::' + filePath + '::' + srcStart + '::' + srcEnd;
+          const renderSrcData = (data) => {
+            if (myFileSeq !== fileOpenSeq || !bodyEl.isConnected) return;
             const actualStart = data.start || srcStart;
             const actualEnd = data.end || srcEnd;
             const expandUpBtn = actualStart > 1
@@ -2478,8 +3095,20 @@
               srcEnd += 30;
               loadSourceInto(bodyEl);
             });
+          };
+          if (sourceFileCache.has(srcKey)) {
+            renderSrcData(sourceFileCache.get(srcKey));
+            return;
+          }
+          bodyEl.innerHTML = '<div style="padding:14px 16px;color:#94a3b8">正在加载 ' + esc(filePath) + ' (L' + srcStart + '–L' + srcEnd + ') …</div>';
+          try {
+            const data = await reqJSON('/api/webuddy/kb/file?repoPath=' + encodeURIComponent(repoPath) + '&path=' + encodeURIComponent(filePath) + '&start=' + srcStart + '&end=' + srcEnd);
+            cacheSet(sourceFileCache, srcKey, data, 120);
+            renderSrcData(data);
           } catch (err) {
-            bodyEl.innerHTML = '<div style="padding:14px 16px;color:#f87171">读取源码失败：' + esc(err.message) + '</div>';
+            if (myFileSeq === fileOpenSeq && bodyEl.isConnected) {
+              bodyEl.innerHTML = '<div style="padding:14px 16px;color:#f87171">读取源码失败：' + esc(err.message) + '</div>';
+            }
           }
         };
 
@@ -2500,12 +3129,33 @@
           '</div>';
 
         const bodyEl = mainReader.querySelector('.wb-peek-body');
+        let diffFetched = !needsDiffFetch;
+        const ensureOnDemandDiff = async () => {
+          if (diffFetched || !curReview || !curReview.id || !repoPath) return;
+          diffFetched = true;
+          const normTarget = String(filePath).replace(/^\/+/, '');
+          const cacheKey = curReview.id + '::' + normTarget;
+          try {
+            const onDemand = await reqJSON('/api/codereview/reviews/' + encodeURIComponent(curReview.id) + '/diff?file=' + encodeURIComponent(filePath));
+            const rows = (onDemand && onDemand.diff) ? extractFileUnifiedDiff(onDemand.diff, filePath) : [];
+            cacheSet(diffFileCache, cacheKey, rows, 120);
+            diffRows = rows;
+          } catch (_) {
+            diffRows = [];
+          }
+        };
+
         const showMode = async (m) => {
           mainReader.querySelectorAll('.wb-peek-tab').forEach(tb => {
             tb.style.background = tb.dataset.mode === m ? '#2563eb' : 'transparent';
           });
           if (m === 'diff') {
-            bodyEl.innerHTML = renderDiffHTML();
+            if (!diffFetched) {
+              bodyEl.innerHTML = '<div style="padding:14px 16px;color:#94a3b8">正在按需读取 ' + esc(filePath) + ' 的完整 Diff…</div>';
+              await ensureOnDemandDiff();
+              if (myFileSeq !== fileOpenSeq || !bodyEl.isConnected) return;
+            }
+            bodyEl.innerHTML = renderDiffHTML(diffRows);
             bindInlineJudges(bodyEl);
             const tLine = bodyEl.querySelector('[data-target-line="1"]');
             if (tLine) tLine.scrollIntoView({ block: 'center', behavior: 'smooth' });
@@ -2587,26 +3237,34 @@
         });
       });
 
-      root.querySelector('#wbCrEnrichBtn')?.addEventListener('click', async () => {
+      root.querySelector('#wbCrEnrichBtn')?.addEventListener('click', async ev => {
         if (!curReview || !curReview.id || crState.enriching) return;
+        const btn = ev.currentTarget;
         crState.enriching = true;
-        render();
+        btn.disabled = true;
+        btn.innerHTML = ic('loader-2', 13, { spin: true }) + ' 正在分析…';
         try {
           const updatedDetail = await reqJSON('/api/codereview/reviews/' + encodeURIComponent(curReview.id) + '/enrich', {
             method: 'POST',
             body: JSON.stringify({}),
           });
+          invalidateReviewCache(curReview.id);
           if (updatedDetail && updatedDetail.review) {
+            ['effectiveStatus', 'humanSignedOff', 'humanDecision', 'verificationSummary'].forEach(k => {
+              if (updatedDetail.review[k] === undefined && updatedDetail[k] !== undefined) updatedDetail.review[k] = updatedDetail[k];
+            });
             crState.detail = updatedDetail;
+            cacheSet(detailCache, curReview.id, { detail: updatedDetail, linkedRun: crState.linkedRun, ts: Date.now() }, 50);
             const idx = crState.reviews.findIndex(x => x.id === updatedDetail.review.id);
             if (idx >= 0) crState.reviews[idx] = updatedDetail.review;
+            syncListItemAndKPI(updatedDetail.review);
           }
           notify('已生成 TMH 代码关系图谱与独立 LLM 功能导读');
         } catch (err) {
           notify('生成 TMH+LLM 导读失败：' + (err && err.message || '未知错误'));
         } finally {
           crState.enriching = false;
-          render();
+          renderDetailHost();
         }
       });
     }
@@ -2618,7 +3276,7 @@
       d.baseRef = 'HEAD~1';
       d.headRef = 'HEAD';
       await loadGitRefs(crState.selectedRepoPath);
-      render();
+      renderDetailHost();
     });
 
     const createForm = root.querySelector('#wbCreateReviewForm');
@@ -2633,7 +3291,7 @@
         const lines = s => String(s || '').split('\n').map(x => x.trim()).filter(Boolean);
         const isAuto = crState.createMode === 'auto';
         crState.runningAI = isAuto;
-        if (isAuto) render();
+        if (isAuto) renderDetailHost();
         try {
           const url = isAuto ? '/api/codereview/reviews/run' : '/api/codereview/reviews';
           const isPasteOnly = !!(d.diff && d.diff.trim());
@@ -2664,7 +3322,7 @@
           let created = resp;
           if (isAuto && resp && resp.jobId) {
             crState.activeJob = resp;
-            render();
+            renderDetailHost();
             while (true) {
               await new Promise(resolve => setTimeout(resolve, 2000));
               const st = await reqJSON('/api/codereview/jobs/' + encodeURIComponent(resp.jobId));
@@ -2676,7 +3334,7 @@
               if (st.status === 'failed') {
                 throw new Error(st.error || 'AI 审查执行失败');
               }
-              render();
+              renderDetailHost();
             }
           }
           notify('审查完成（' + created.verdict + '），共 ' + created.totalParts + ' 批');
@@ -2684,6 +3342,7 @@
           crState.activeJob = null;
           crState.showCreate = false;
           crState.selectedId = created.id;
+          invalidateReviewCache(created.id);
           await loadCodeReviewView();
         } catch (err) {
           crState.submitError = err.message;
@@ -2691,7 +3350,7 @@
           notify(err.message);
         } finally {
           crState.runningAI = false;
-          render();
+          renderDetailHost();
         }
       });
     }
@@ -2769,6 +3428,7 @@
           method: 'POST',
           body: JSON.stringify({ sourceBranch: srcBranch, targetBranch: branches.targetBranch, title: rev.title }),
         });
+        invalidateReviewCache(rev.id);
         notify(res.message || 'PR 已合并并完结本次需求');
         await loadCodeReviewView();
       } catch (err) {
@@ -2813,6 +3473,7 @@
           }
         }
         if (res.mode === 'pr_created') {
+          invalidateReviewCache(rev.id);
           const url = (res.mr && res.mr.url) || res.deliveredPr || '';
           notify((res.message || 'PR/MR 已创建') + (url ? '：' + url : ''));
           if (url && url.startsWith('http')) window.open(url, '_blank', 'noopener,noreferrer');
@@ -2859,6 +3520,7 @@
           method: 'POST',
           body: JSON.stringify({}),
         });
+        invalidateReviewCache(rev.id);
         notify(res.message || '已确认本地交付并完结本次审查');
         await loadCodeReviewView();
       } catch (err) {
@@ -2881,7 +3543,8 @@
       btn.addEventListener('click', () => {
         crState.showCreate = true;
         crState.submitError = '';
-        render();
+        syncActiveListItemDOM('');
+        renderDetailHost();
       });
     });
 
@@ -2933,7 +3596,7 @@
         if (rev.verdict === 'pass' && rev.complete) {
           bodyText = `审查通过（共 ${rev.totalParts} 批 Diff 全量覆盖，Base: ${rev.baseCommit || '-'}）。`;
         } else {
-          const statusLabel = rev.verdict === 'fail' ? '阻断未通过' : '待核实 / 未完全覆盖';
+          const statusLabel = rev.verdict === 'fail' ? '阻断未通过' : '待人工核对 / 未完全覆盖';
           bodyText = `审查结论：${statusLabel}（共 ${rev.totalParts} 批，Base: ${rev.baseCommit || '-'}）。` + (uncoveredText ? `\n\n未覆盖/异常说明：\n${uncoveredText}` : '');
         }
       }
@@ -3171,6 +3834,7 @@
             }),
           });
           clearJudgeDraft();
+          invalidateReviewCache(crState.selectedId);
           crState.flashDecisionBanner = true;
           await loadCodeReviewView();
           if (submitterDec === 'request_changes') {
