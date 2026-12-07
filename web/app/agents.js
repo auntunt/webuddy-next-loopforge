@@ -402,7 +402,7 @@ function setAgentCreateStep(step){
   $$('[data-wizard-steps="agent-create"] [data-create-step]').forEach(b=>{
     const k=Number(b.dataset.createStep);
     b.classList.toggle('on',k===n);b.classList.toggle('done',k<n);b.disabled=k>n+1;
-    const num=b.querySelector('.agent-tab-num');if(num)num.textContent=k<n?'✓':String(k);
+    const num=b.querySelector('.agent-tab-num');if(num){if(k<n&&window.wbIcon){num.innerHTML=wbIcon('check',12)}else{num.textContent=String(k)}}
   });
   if(n===3)renderAgentCreateReview();
   syncAgentModalChrome();

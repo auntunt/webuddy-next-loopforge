@@ -1,5 +1,11 @@
 /* Webuddy AI Automated Testing & 5-Step Self-Healing Workbench */
 (function () {
+  function ic(name, size) {
+    return typeof window !== 'undefined' && typeof window.wbIcon === 'function' ? window.wbIcon(name, size || 13) : '';
+  }
+  function dot(tone) {
+    return typeof window !== 'undefined' && typeof window.wbDot === 'function' ? window.wbDot(tone) : '';
+  }
   const atState = {
     loading: false,
     busy: false,
@@ -117,10 +123,10 @@
   }
 
   function statusPill(st) {
-    if (st === 'passed') return '<span class="wb-at-pill ok">● 回归通过</span>';
-    if (st === 'healed') return '<span class="wb-at-pill heal">🩹 五步自愈通过</span>';
-    if (st === 'failed') return '<span class="wb-at-pill err">✕ 异常待裁定</span>';
-    return '<span class="wb-at-pill">⚪ 待运行</span>';
+    if (st === 'passed') return `<span class="wb-at-pill ok">${dot('success')}回归通过</span>`;
+    if (st === 'healed') return `<span class="wb-at-pill heal">${ic('wrench', 12)} 五步自愈通过</span>`;
+    if (st === 'failed') return `<span class="wb-at-pill err">${ic('x', 12)} 异常待裁定</span>`;
+    return `<span class="wb-at-pill">${dot('muted')}待运行</span>`;
   }
 
   async function refreshOverview() {
@@ -191,9 +197,9 @@
       const r = res.run || {};
       const linkNote = r.reviewId ? `（已自动关联至代码审查 ${r.reviewId} 的三合一证据卡）` : '';
       if (r.status === 'healed' && r.healDiff) {
-        atState.toastMsg = `🩹 五步诊断自愈成功！定位器 ${r.healDiff.oldSelector} → ${r.healDiff.newSelector}（置信度 ${r.healDiff.confidence} >= 0.80），已自动生成快照 Rev ${r.healDiff.toRevision}。${linkNote}`;
+        atState.toastMsg = `五步诊断自愈成功！定位器 ${r.healDiff.oldSelector} → ${r.healDiff.newSelector}（置信度 ${r.healDiff.confidence} >= 0.80），已自动生成快照 Rev ${r.healDiff.toRevision}。${linkNote}`;
       } else if (r.status === 'passed') {
-        atState.toastMsg = `✅ 0-Token 真机回归通过（耗时 ${r.durationMs} ms，消耗 ${r.tokensUsed} Token）。${linkNote}`;
+        atState.toastMsg = `0-Token 真机回归通过（耗时 ${r.durationMs} ms，消耗 ${r.tokensUsed} Token）。${linkNote}`;
       } else {
         atState.errorMsg = r.escalationReason || '测试未通过，请查看五步诊断结果或一键转缺陷单。';
       }
@@ -223,7 +229,7 @@
       if (pendingReviewId) window.__wbPendingReviewId = '';
       const linkedRuns = (res.runs || []).filter(x => x && x.reviewId);
       const linkNote = linkedRuns.length > 0 ? `（已自动关联 ${linkedRuns.length} 条结果至代码审查 ${linkedRuns[0].reviewId}）` : '';
-      atState.toastMsg = `⚡ 全量回归完成：共执行 ${res.total} 条，通过 ${res.passed} 条，AI 自愈 ${res.healed} 条，待裁定异常 ${res.failed} 条。${linkNote}`;
+      atState.toastMsg = `全量回归完成：共执行 ${res.total} 条，通过 ${res.passed} 条，AI 自愈 ${res.healed} 条，待裁定异常 ${res.failed} 条。${linkNote}`;
       await refreshOverview();
     } catch (e) {
       atState.errorMsg = e.message;
@@ -248,7 +254,7 @@
       if (res.case && res.case.id) {
         atState.selectedCaseId = res.case.id;
       }
-      atState.toastMsg = `🧪 已生成独立演练副本（原正式用例未改动）并模拟步骤 #${res.mutatedStepIdx} 定位漂移：${res.oldSelector} → ${res.brokenSelector}。现在点击「▶ 立即跑一遍测试」即可观看自愈演练！`;
+      atState.toastMsg = `已生成独立演练副本（原正式用例未改动）并模拟步骤 #${res.mutatedStepIdx} 定位漂移：${res.oldSelector} → ${res.brokenSelector}。现在点击「立即跑一遍测试」即可观看自愈演练！`;
       await refreshOverview();
     } catch (e) {
       atState.errorMsg = e.message;
@@ -270,7 +276,7 @@
         method: 'POST',
         body: JSON.stringify({ targetRevision: targetRev || 0 }),
       });
-      atState.toastMsg = `⏪ 已一键回滚至历史快照 Rev ${res.restoredFromRevision}，并将被回滚的自愈变更记入判例防误修护栏。`;
+      atState.toastMsg = `已一键回滚至历史快照 Rev ${res.restoredFromRevision}，并将被回滚的自愈变更记入判例防误修护栏。`;
       await refreshOverview();
     } catch (e) {
       atState.errorMsg = e.message;
@@ -309,7 +315,7 @@
       });
       const iss = res.issue || {};
       atState.createdIssueId = iss.id || '';
-      atState.toastMsg = `🚨 已创建缺陷单「${iss.title || iss.id}」，正在为你打开该需求以便直接启动修复…`;
+      atState.toastMsg = `已创建缺陷单「${iss.title || iss.id}」，正在为你打开该需求以便直接启动修复…`;
       if (typeof window.refreshIssues === 'function') await window.refreshIssues().catch(() => {});
       await refreshOverview();
       if (iss.id && typeof window.openIssueDetail === 'function') {
@@ -357,7 +363,7 @@
       });
       atState.showCreateModal = false;
       atState.selectedCaseId = res.case ? res.case.id : '';
-      atState.toastMsg = `✨ 已真机验证并固化确定性用例「${res.case?.title || ''}」（Rev 1，采集控件数字身份证并完成首轮截图存证）！后续回归 0 Token 秒级执行。`;
+      atState.toastMsg = `已真机验证并固化确定性用例「${res.case?.title || ''}」（Rev 1，采集控件数字身份证并完成首轮截图存证）！后续回归 0 Token 秒级执行。`;
       await refreshOverview();
     } catch (e) {
       atState.errorMsg = e.message;
@@ -399,7 +405,7 @@
 
   function renderCaseDetail(tc) {
     if (!tc) {
-      return `<div class="wb-at-card"><p style="color:var(--muted);margin:0;">请从左侧选择一条固化用例，或点击右上角「✨ AI 自然语言生成并真机固化」创建首条自动化回归资产。</p></div>`;
+      return `<div class="wb-at-card"><p style="color:var(--muted);margin:0;">请从左侧选择一条固化用例，或点击右上角「AI 自然语言生成并真机固化」创建首条自动化回归资产。</p></div>`;
     }
     const caseRuns = atState.runs.filter(r => r.caseId === tc.id);
     const latestRun = caseRuns[0] || null;
@@ -417,10 +423,10 @@
           ${
             p
               ? `<div class="wb-at-portrait">
-                  <span>🪪 控件身份证：<code>[${esc(p.role || p.tag)}] ${esc(p.text || p.ariaLabel || '无文案')}</code></span>
-                  <span>🛡️ 语义防火墙：<code>${esc(p.pagePathPattern || '/')}</code></span>
-                  ${p.parentContext ? `<span>📍 业务上下文：<code>${esc(p.parentContext)}</code></span>` : ''}
-                  ${p.domPath ? `<span>🌳 层级：<code>${esc(p.domPath)}</code></span>` : ''}
+                  <span>${ic('tag', 12)} 控件身份证：<code>[${esc(p.role || p.tag)}] ${esc(p.text || p.ariaLabel || '无文案')}</code></span>
+                  <span>${ic('shield-check', 12)} 语义防火墙：<code>${esc(p.pagePathPattern || '/')}</code></span>
+                  ${p.parentContext ? `<span>${ic('pin', 12)} 业务上下文：<code>${esc(p.parentContext)}</code></span>` : ''}
+                  ${p.domPath ? `<span>${ic('git-fork', 12)} 层级：<code>${esc(p.domPath)}</code></span>` : ''}
                 </div>`
               : ''
           }
@@ -432,11 +438,11 @@
     if (latestRun) {
       const diffBanner = latestRun.healDiff
         ? `<div class="wb-at-diff">
-            <strong>🩹 AI 五步诊断已完成步骤级自愈并自动保存快照（Rev ${latestRun.healDiff.fromRevision} → Rev ${latestRun.healDiff.toRevision}）</strong><br/>
+            <strong>${ic('wrench', 13)} AI 五步诊断已完成步骤级自愈并自动保存快照（Rev ${latestRun.healDiff.fromRevision} → Rev ${latestRun.healDiff.toRevision}）</strong><br/>
             失效定位器 <code>${esc(latestRun.healDiff.oldSelector)}</code> → 新定位器 <code>${esc(latestRun.healDiff.newSelector)}</code>
             · 三维画像置信度 <strong>${latestRun.healDiff.confidence}</strong>（门禁 ≥ 0.80） · 锚点：${esc(latestRun.healDiff.portraitAnchor)}
             <div style="margin-top:8px;">
-              <button class="wb-at-btn warn" data-at-rollback="${esc(tc.id)}" data-at-rev="${latestRun.healDiff.fromRevision}">⏪ 觉得修得不对？一键回滚至 Rev ${latestRun.healDiff.fromRevision}</button>
+              <button class="wb-at-btn warn" data-at-rollback="${esc(tc.id)}" data-at-rev="${latestRun.healDiff.fromRevision}">${ic('rotate-ccw', 12)} 觉得修得不对？一键回滚至 Rev ${latestRun.healDiff.fromRevision}</button>
             </div>
           </div>`
         : '';
@@ -446,10 +452,10 @@
           const diagHtml =
             sr.diagnosis && sr.diagnosis.checks
               ? `<div class="wb-at-diag">
-                  <div style="font-weight:600;margin-bottom:4px;">🔍 五步诊断结论（${esc(sr.diagnosis.rootCauseCategory)} · 置信度 ${sr.diagnosis.confidence} / 门禁 ${sr.diagnosis.threshold}）：${esc(sr.diagnosis.decision)}</div>
+                  <div style="font-weight:600;margin-bottom:4px;">${ic('search', 12)} 五步诊断结论（${esc(sr.diagnosis.rootCauseCategory)} · 置信度 ${sr.diagnosis.confidence} / 门禁 ${sr.diagnosis.threshold}）：${esc(sr.diagnosis.decision)}</div>
                   ${sr.diagnosis.checks
                     .map(
-                      ck => `<div class="wb-at-diag-row"><span>${ck.passed ? '✅' : '❌'}</span><span><strong>${esc(ck.title)}</strong>：${esc(ck.summary)}</span></div>`
+                      ck => `<div class="wb-at-diag-row"><span>${ck.passed ? ic('check-circle-2', 13) : ic('x-circle', 13)}</span><span><strong>${esc(ck.title)}</strong>：${esc(ck.summary)}</span></div>`
                     )
                     .join('')}
                 </div>`
@@ -457,7 +463,7 @@
           return `
             <div class="wb-at-step">
               <div class="wb-at-step-top">
-                <span>${sr.status === 'passed' ? '✅' : sr.status === 'healed' ? '🩹' : '❌'} 步骤 #${sr.stepIndex} · ${esc(sr.name)}</span>
+                <span>${sr.status === 'passed' ? ic('check-circle-2', 13) : sr.status === 'healed' ? ic('wrench', 13) : ic('x-circle', 13)} 步骤 #${sr.stepIndex} · ${esc(sr.name)}</span>
                 <span style="font-size:11.5px;color:var(--muted);">${sr.durationMs} ms</span>
               </div>
               <div style="font-size:12px;margin-top:4px;color:${sr.error ? '#dc2626' : 'var(--muted)'};">${esc(sr.error || sr.actualSummary || '')}</div>
@@ -490,7 +496,7 @@
               <span class="wb-at-pill">${esc(latestRun.engine || 'cdp')} · ${latestRun.durationMs} ms · ${latestRun.tokensUsed} Token</span>
               ${
                 latestRun.status === 'failed'
-                  ? `<button class="wb-at-btn danger" data-at-escalate="${esc(latestRun.id)}">🚨 一键转缺陷单 (Issue)</button>`
+                  ? `<button class="wb-at-btn danger" data-at-escalate="${esc(latestRun.id)}">${ic('alert-octagon', 12)} 一键转缺陷单 (Issue)</button>`
                   : ''
               }
             </span>
@@ -527,26 +533,26 @@
           <h3>
             <span>${esc(tc.title)} <span class="wb-at-pill">Rev ${tc.currentRevision || 1}</span></span>
             <div style="display:flex;gap:8px;flex-wrap:wrap;">
-              <button class="wb-at-btn primary" data-at-run="${esc(tc.id)}" ${atState.busy ? 'disabled' : ''}>▶ 立即跑一遍测试</button>
+              <button class="wb-at-btn primary" data-at-run="${esc(tc.id)}" ${atState.busy ? 'disabled' : ''}>${ic('play', 12)} 立即跑一遍测试</button>
               ${
                 (tc.revisions || []).length > 1
-                  ? `<button class="wb-at-btn" data-at-rollback="${esc(tc.id)}" ${atState.busy ? 'disabled' : ''}>⏪ 回滚上一版</button>`
+                  ? `<button class="wb-at-btn" data-at-rollback="${esc(tc.id)}" ${atState.busy ? 'disabled' : ''}>${ic('rotate-ccw', 12)} 回滚上一版</button>`
                   : ''
               }
               <details style="display:inline-block">
                 <summary class="wb-at-btn" style="list-style:none;cursor:pointer">⋯ 演练与管理</summary>
                 <div style="display:flex;gap:6px;margin-top:6px;flex-wrap:wrap">
-                  <button class="wb-at-btn warn" data-at-drift="${esc(tc.id)}" ${atState.busy ? 'disabled' : ''} title="演练模式：基于当前用例创建独立演练副本并模拟选择器漂移，不会修改原正式用例">🧪 演练：创建副本模拟改版失效</button>
+                  <button class="wb-at-btn warn" data-at-drift="${esc(tc.id)}" ${atState.busy ? 'disabled' : ''} title="演练模式：基于当前用例创建独立演练副本并模拟选择器漂移，不会修改原正式用例">${ic('flask-conical', 12)} 演练：创建副本模拟改版失效</button>
                   <button class="wb-at-btn danger" data-at-del="${esc(tc.id)}" ${atState.busy ? 'disabled' : ''}>删除用例</button>
                 </div>
               </details>
             </div>
           </h3>
           <div style="font-size:12.5px;color:var(--muted);line-height:1.65;margin-bottom:12px;">
-            <div>🎯 <strong>目标站点</strong>：<a href="${esc(tc.baseUrl)}" target="_blank" rel="noopener">${esc(tc.baseUrl)}</a>
-              ${tc.preconditionUrl ? ` · 🔑 <strong>前置状态直接注入</strong>：<code class="wb-at-mono">${esc(tc.preconditionUrl)}</code>` : ''}
+            <div>${ic('crosshair', 12)} <strong>目标站点</strong>：<a href="${esc(tc.baseUrl)}" target="_blank" rel="noopener">${esc(tc.baseUrl)}</a>
+              ${tc.preconditionUrl ? ` · ${ic('key-round', 12)} <strong>前置状态直接注入</strong>：<code class="wb-at-mono">${esc(tc.preconditionUrl)}</code>` : ''}
             </div>
-            <div>📋 <strong>产技测验收契约</strong>：${esc(tc.naturalRequirement)}</div>
+            <div>${ic('clipboard-check', 12)} <strong>产技测验收契约</strong>：${esc(tc.naturalRequirement)}</div>
           </div>
           <div style="font-size:13px;font-weight:600;margin-bottom:8px;">固化确定性步骤与控件三维数字身份证 (${(tc.steps || []).length} 步)</div>
           ${stepsHtml}
@@ -575,14 +581,14 @@
           </div>
           ${
             r.healDiff
-              ? `<div style="font-size:12px;color:#b45309;margin-top:5px;">🩹 自愈变更：<code>${esc(r.healDiff.oldSelector)}</code> → <code>${esc(r.healDiff.newSelector)}</code> (置信度 ${r.healDiff.confidence})</div>`
+              ? `<div style="font-size:12px;color:#b45309;margin-top:5px;">${ic('wrench', 12)} 自愈变更：<code>${esc(r.healDiff.oldSelector)}</code> → <code>${esc(r.healDiff.newSelector)}</code> (置信度 ${r.healDiff.confidence})</div>`
               : ''
           }
           ${
             r.escalationReason
               ? `<div style="font-size:12px;color:#dc2626;margin-top:5px;display:flex;justify-content:space-between;align-items:center;gap:8px;">
                   <span>${esc(r.escalationReason)}</span>
-                  <button class="wb-at-btn danger" data-at-escalate="${esc(r.id)}">🚨 一键转缺陷单</button>
+                  <button class="wb-at-btn danger" data-at-escalate="${esc(r.id)}">${ic('alert-octagon', 12)} 一键转缺陷单</button>
                 </div>`
               : ''
           }
@@ -600,9 +606,9 @@
       <h3>上下文资产层 · 自动化验收与自愈判例库 (${atState.precedents.length} 条，零人工录入自动沉淀)</h3>
       ${atState.precedents
         .map(p => {
-          let badge = '<span class="wb-at-pill info">📘 验收基线判例</span>';
-          if (p.kind === 'heal_pattern') badge = '<span class="wb-at-pill heal">🩹 自愈演化判例</span>';
-          if (p.kind === 'bad_case_guard') badge = '<span class="wb-at-pill err">🛑 回滚防误修护栏</span>';
+          let badge = `<span class="wb-at-pill info">${ic('book-open', 12)} 验收基线判例</span>`;
+          if (p.kind === 'heal_pattern') badge = `<span class="wb-at-pill heal">${ic('wrench', 12)} 自愈演化判例</span>`;
+          if (p.kind === 'bad_case_guard') badge = `<span class="wb-at-pill err">${ic('shield-alert', 12)} 回滚防误修护栏</span>`;
           return `<div class="wb-at-step">
             <div class="wb-at-step-top">
               <span>${badge} ${esc(p.title)}</span>
@@ -759,7 +765,7 @@
                         </div>`
                           )
                           .join('')
-                      : `<div style="padding:20px;font-size:12.5px;color:var(--muted);">当前项目还没有固化用例。点击右上角「✨ AI 自然语言生成并真机固化」立即跑通首条用例！</div>`
+                      : `<div style="padding:20px;font-size:12.5px;color:var(--muted);">当前项目还没有固化用例。点击右上角「AI 自然语言生成并真机固化」立即跑通首条用例！</div>`
                   }
                 </div>
                 ${renderCaseDetail(selectedCase)}

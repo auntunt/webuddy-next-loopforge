@@ -429,7 +429,7 @@
     bar.querySelector('.target-toggle')?.classList.toggle('ai', S.toAi);
     bar.querySelector('.target-toggle')?.classList.toggle('people', !S.toAi);
     const t = bar.querySelector('.target-toggle');
-    if (t) t.innerHTML = S.toAi ? '✦ AI 回复' : '仅成员';
+    if (t) t.innerHTML = S.toAi ? ((window.wbIcon?wbIcon('cpu',13):'')+'AI 回复') : '仅成员';
   }
 
   function buildComposer() {
@@ -449,7 +449,7 @@
             <button type="button" class="ai-model-toggle ai-mode-toggle" data-mode-toggle title="审批模式"><span data-mode-label>请求批准</span></button>
             <div class="ai-model-menu ai-mode-menu" hidden role="listbox"></div>
           </div>
-          <button class="target-toggle ai" type="button" data-act="target">✦ AI 回复</button>
+          <button class="target-toggle ai" type="button" data-act="target">${window.wbIcon?wbIcon('cpu',13):''}AI 回复</button>
           <span class="grow"></span>
           <button class="send ready" type="button" data-act="send" title="发送">↑</button>
         </div>

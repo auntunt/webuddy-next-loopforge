@@ -1,5 +1,13 @@
 /* Webuddy v2 Code Review & Human Effectiveness Feedback Workbench */
 (function () {
+  function ic(name, size, opts) {
+    if (typeof window === 'undefined' || typeof window.wbIcon !== 'function') return '';
+    return window.wbIcon(name, opts ? Object.assign({ size: size || 13 }, opts) : (size || 13));
+  }
+  function dot(tone) {
+    if (typeof window === 'undefined' || typeof window.wbDot !== 'function') return '';
+    return window.wbDot(tone);
+  }
   function emptyDraft() {
     return {
       title: '',
@@ -373,7 +381,7 @@
           const label = total > 0 ? ('正在审查第 ' + Math.min(done + 1, total) + ' / ' + total + ' 批') : '正在读取 Diff 并打包分批…';
           return (
             '<div class="wb-finding-card" style="margin-bottom:10px;border-color:rgba(59,130,246,0.35);background:rgba(59,130,246,0.05)">' +
-              '<div class="wb-item-top" style="margin-bottom:6px"><strong style="color:#1d4ed8;font-size:13px">⚡ ' + esc(label) + '</strong><span class="wb-meta" style="margin:0">已耗时 ' + (j.elapsedSec || 0) + 's</span></div>' +
+              '<div class="wb-item-top" style="margin-bottom:6px"><strong style="color:#1d4ed8;font-size:13px">' + ic('loader-2', 13, { spin: true }) + ' ' + esc(label) + '</strong><span class="wb-meta" style="margin:0">已耗时 ' + (j.elapsedSec || 0) + 's</span></div>' +
               '<div style="height:6px;border-radius:999px;background:rgba(59,130,246,0.14);overflow:hidden;margin-bottom:6px"><div style="height:100%;width:' + pct + '%;background:#2563eb;transition:width 0.35s ease"></div></div>' +
               '<div style="font-size:12px;color:var(--muted,#6b7280);white-space:normal;word-break:break-word">' + esc(j.currentHeader || '准备中…') + '</div>' +
             '</div>'
@@ -507,7 +515,7 @@
     const signals = detectTamperSignals(parsed);
     const tamperBanner = signals.length
       ? '<div class="wb-finding-card" style="margin-bottom:12px;border-color:rgba(245,158,11,0.45);background:rgba(245,158,11,0.07)">' +
-          '<div class="wb-item-top" style="margin-bottom:6px"><strong style="color:#b45309;font-size:13px">⚠ 人工重点关注 · 疑似门禁或测试弱化 (' + signals.length + ')</strong></div>' +
+          '<div class="wb-item-top" style="margin-bottom:6px"><strong style="color:#b45309;font-size:13px">' + ic('alert-triangle', 14) + ' 人工重点关注 · 疑似门禁或测试弱化 (' + signals.length + ')</strong></div>' +
           signals.map(s =>
             '<div style="font-size:12.5px;line-height:1.5;margin-top:3px"><span class="wb-badge unknown" style="margin-right:6px">' + esc(s.kind) + '</span><code>' + esc(s.file) + '</code> — ' + esc(s.detail) + '</div>'
           ).join('') +
@@ -669,10 +677,10 @@
           const isSelf = requirePeer && isSelfFeedback(r, fb);
           const dec = normalizeFbDecision(fb);
           const decBadge = dec === 'request_changes'
-            ? '<span class="wb-badge fail">↩️ 打回修改</span>'
+            ? '<span class="wb-badge fail">' + ic('undo-2', 12) + ' 打回修改</span>'
             : (dec === 'comment'
-                ? '<span class="wb-badge unknown">💬 仅备注</span>'
-                : '<span class="wb-badge pass">✅ 通过签收</span>');
+                ? '<span class="wb-badge unknown">' + ic('message-square', 12) + ' 仅备注</span>'
+                : '<span class="wb-badge pass">' + ic('check', 12) + ' 通过签收</span>');
           const roleBadge = requirePeer
             ? (isSelf
                 ? '<span class="wb-badge unknown">作者自查·不计放行</span>'
@@ -715,13 +723,13 @@
     const deliveryReason = (delivery && delivery.gateReason) || '';
     const needsRerun = !isMerged && !isSuperseded && (isStale || isRejected || hasUncovered || r.verdict === 'unknown' || (gate.waiting && gate.isStale));
     const rerunLabel = isRejected
-      ? ('🔄 改完再查一轮（第 ' + ((r.round || 1) + 1) + ' 轮）')
-      : (hasUncovered || r.verdict === 'unknown' ? '🔄 补齐完整审查' : '🔄 重新检查最新代码');
+      ? (ic('refresh-cw', 13) + ' 改完再查一轮（第 ' + ((r.round || 1) + 1) + ' 轮）')
+      : (hasUncovered || r.verdict === 'unknown' ? (ic('refresh-cw', 13) + ' 补齐完整审查') : (ic('refresh-cw', 13) + ' 重新检查最新代码'));
 
     const supersededBannerHTML = isSuperseded
       ? '<div class="wb-panel" style="border-color:rgba(99,102,241,0.45);background:rgba(99,102,241,0.06)">' +
           '<div class="wb-item-top" style="margin-bottom:4px">' +
-            '<div style="display:flex;align-items:center;gap:8px"><strong style="color:#3730a3">🔁 当前审查已被新轮次取代</strong><span class="wb-badge info">第 ' + (r.round || 1) + ' 轮历史记录</span></div>' +
+            '<div style="display:flex;align-items:center;gap:8px"><strong style="color:#3730a3">' + ic('repeat-2', 14) + ' 当前审查已被新轮次取代</strong><span class="wb-badge info">第 ' + (r.round || 1) + ' 轮历史记录</span></div>' +
             '<button type="button" class="button primary small" id="wbCrOpenSupersededBtn" data-cr-action="open-superseded" data-review-id="' + esc(r.supersededBy) + '">查看最新一轮复审 →</button>' +
           '</div>' +
           '<div style="font-size:12.5px;color:#4338ca">本轮记录仅作历史留档，交付与签收请以最新一轮审查（<code>' + esc(r.supersededBy) + '</code>）为准。</div>' +
@@ -731,7 +739,7 @@
     const staleBannerHTML = (isStale && !isMerged)
       ? '<div class="wb-panel" style="border-color:rgba(245,158,11,0.55);background:rgba(245,158,11,0.08)">' +
           '<div class="wb-item-top" style="margin-bottom:6px">' +
-            '<div style="display:flex;align-items:center;gap:8px"><strong style="color:#92400e">⚠ 审查快照已过期 · 历史签收已失效</strong><span class="wb-badge fail">已拦截交付/导出</span></div>' +
+            '<div style="display:flex;align-items:center;gap:8px"><strong style="color:#92400e">' + ic('alert-triangle', 14) + ' 审查快照已过期 · 历史签收已失效</strong><span class="wb-badge fail">已拦截交付/导出</span></div>' +
           '</div>' +
           '<div style="font-size:13px;color:#78350f">' + esc(staleReason || '仓库代码或工作区相对本次审查已变化，请基于最新改动重新发起代码审查。') + '</div>' +
         '</div>'
@@ -743,10 +751,10 @@
     const receiptHTML = isRejected
       ? '<div class="wb-panel" style="border-color:rgba(239,68,68,0.55);background:rgba(239,68,68,0.06)">' +
           '<div class="wb-item-top" style="margin-bottom:6px;flex-wrap:wrap;gap:8px">' +
-            '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><strong style="color:#991b1b">↩️ 已打回修改 · 等待返工</strong><span class="wb-badge fail">暂不可交付</span><span class="wb-badge info">' + esc(rejectNoticeText) + '</span></div>' +
+            '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><strong style="color:#991b1b">' + ic('undo-2', 14) + ' 已打回修改 · 等待返工</strong><span class="wb-badge fail">暂不可交付</span><span class="wb-badge info">' + esc(rejectNoticeText) + '</span></div>' +
             '<div class="wb-actions">' +
-              '<button type="button" class="button primary small" id="wbCrCopyReworkBannerBtn">📋 复制给 AI 返工</button>' +
-              (!isSuperseded ? '<button type="button" class="button ghost small" id="wbCrRerunBannerBtn">🔄 改完再查一轮（第 ' + ((r.round || 1) + 1) + ' 轮）</button>' : '') +
+              '<button type="button" class="button primary small" id="wbCrCopyReworkBannerBtn">' + ic('clipboard-copy', 13) + ' 复制给 AI 返工</button>' +
+              (!isSuperseded ? '<button type="button" class="button ghost small" id="wbCrRerunBannerBtn">' + ic('refresh-cw', 13) + ' 改完再查一轮（第 ' + ((r.round || 1) + 1) + ' 轮）</button>' : '') +
             '</div>' +
           '</div>' +
           rejectedFbs.map(fb =>
@@ -762,7 +770,7 @@
       : (qualifyingFbs.length > 0
       ? '<div class="wb-panel" style="border-color:rgba(16,185,129,0.45);background:rgba(16,185,129,0.06)">' +
           '<div class="wb-item-top" style="margin-bottom:6px">' +
-            '<div style="display:flex;align-items:center;gap:8px"><strong style="color:#065f46">✓ 已人工复核签收</strong><span class="wb-badge pass">绑定当前快照</span></div>' +
+            '<div style="display:flex;align-items:center;gap:8px"><strong style="color:#065f46">' + ic('check', 14) + ' 已人工复核签收</strong><span class="wb-badge pass">绑定当前快照</span></div>' +
             '<button type="button" class="button ghost small" id="wbCrCopyBindingFp" data-fp="' + esc(r.binding || '') + '">复制凭证指纹 ' + esc((r.binding || '').slice(0, 10)) + '</button>' +
           '</div>' +
           qualifyingFbs.map(fb =>
@@ -775,7 +783,7 @@
       : (selfCurrentFbs.length > 0
           ? '<div class="wb-panel" style="border-color:rgba(245,158,11,0.5);background:rgba(245,158,11,0.08)">' +
               '<div class="wb-item-top" style="margin-bottom:6px">' +
-                '<div style="display:flex;align-items:center;gap:8px"><strong style="color:#92400e">⚠ 仅收到作者自查备注 · 待同伴复核签收</strong><span class="wb-badge unknown">不可放行交付</span></div>' +
+                '<div style="display:flex;align-items:center;gap:8px"><strong style="color:#92400e">' + ic('alert-triangle', 14) + ' 仅收到作者自查备注 · 待同伴复核签收</strong><span class="wb-badge unknown">不可放行交付</span></div>' +
                 '<button type="button" class="button ghost small" id="wbCrCopyBindingFp" data-fp="' + esc(r.binding || '') + '">复制凭证指纹 ' + esc((r.binding || '').slice(0, 10)) + '</button>' +
               '</div>' +
               '<div style="font-size:13px;color:#78350f;margin-bottom:6px">作者本人提交的自查反馈不能解锁 PR / Patch 交付，请由团队内其他成员完成独立人工复核签收。</div>' +
@@ -865,9 +873,9 @@
       addGuideFile(m ? m[1] : String(p.file || '').replace(/^diff --git\s+/, '').trim());
     });
     const orderedFiles = [
-      ...highRiskFiles.map(fp => ({ fp, tier: 'high', badge: '🔴 必看' })),
-      ...bizFiles.map(fp => ({ fp, tier: 'biz', badge: '🟡 业务' })),
-      ...lowRiskFiles.map(fp => ({ fp, tier: 'low', badge: '⚪ 辅助' })),
+      ...highRiskFiles.map(fp => ({ fp, tier: 'high', badge: '必看' })),
+      ...bizFiles.map(fp => ({ fp, tier: 'biz', badge: '业务' })),
+      ...lowRiskFiles.map(fp => ({ fp, tier: 'low', badge: '辅助' })),
     ];
 
     const summaryTakeaway = (() => {
@@ -889,14 +897,14 @@
 
     const leftFindingsHTML = (blockingList.length || advisoryList.length)
       ? '<div style="margin-bottom:10px">' +
-          '<div style="font-size:11.5px;font-weight:700;color:var(--muted,#64748b);margin-bottom:6px;text-transform:uppercase">🎯 重点核查清单 (' + (blockingList.length + advisoryList.length) + ')</div>' +
+          '<div style="font-size:11.5px;font-weight:700;color:var(--muted,#64748b);margin-bottom:6px;text-transform:uppercase">' + ic('crosshair', 12) + ' 重点核查清单 (' + (blockingList.length + advisoryList.length) + ')</div>' +
           '<div style="display:flex;flex-direction:column;gap:5px">' +
             blockingList.map((item, idx) => {
               const ref = extractFileRef(item);
               const fp = ref ? ref.file : '';
               const ln = ref ? ref.line : 1;
               return '<button type="button" class="wb-cr-nav-item" data-file="' + esc(fp) + '" data-line="' + ln + '" data-mode="diff" data-full-text="' + esc(item) + '" style="text-align:left;padding:7px 9px;border-radius:8px;border:1px solid rgba(239,68,68,0.3);background:rgba(239,68,68,0.05);cursor:pointer;font-size:12px;line-height:1.45">' +
-                '<div style="display:flex;justify-content:space-between;align-items:center;gap:4px;margin-bottom:2px"><span style="color:#dc2626;font-weight:700">🔴 阻断 #' + (idx + 1) + '</span>' + (ref ? '<code style="font-size:10.5px;color:#1d4ed8">L' + ref.line + '</code>' : '') + '</div>' +
+                '<div style="display:flex;justify-content:space-between;align-items:center;gap:4px;margin-bottom:2px"><span style="color:#dc2626;font-weight:700">' + dot('danger') + '阻断 #' + (idx + 1) + '</span>' + (ref ? '<code style="font-size:10.5px;color:#1d4ed8">L' + ref.line + '</code>' : '') + '</div>' +
                 '<div style="color:var(--fg,#0f172a);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden">' + esc(item) + '</div>' +
               '</button>';
             }).join('') +
@@ -905,7 +913,7 @@
               const fp = ref ? ref.file : '';
               const ln = ref ? ref.line : 1;
               return '<button type="button" class="wb-cr-nav-item" data-file="' + esc(fp) + '" data-line="' + ln + '" data-mode="diff" data-full-text="' + esc(item) + '" style="text-align:left;padding:6px 9px;border-radius:8px;border:1px solid var(--line,#e2e8f0);background:var(--panel,#fff);cursor:pointer;font-size:11.5px;line-height:1.4">' +
-                '<div style="display:flex;justify-content:space-between;align-items:center;gap:4px;margin-bottom:2px"><span style="color:#2563eb;font-weight:600">💡 建议 #' + (idx + 1) + '</span>' + (ref ? '<code style="font-size:10.5px;color:#64748b">L' + ref.line + '</code>' : '') + '</div>' +
+                '<div style="display:flex;justify-content:space-between;align-items:center;gap:4px;margin-bottom:2px"><span style="color:#2563eb;font-weight:600">' + ic('lightbulb', 12) + ' 建议 #' + (idx + 1) + '</span>' + (ref ? '<code style="font-size:10.5px;color:#64748b">L' + ref.line + '</code>' : '') + '</div>' +
                 '<div style="color:var(--muted,#475569);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden">' + esc(item) + '</div>' +
               '</button>';
             }).join('') +
@@ -916,7 +924,7 @@
     const leftFilesHTML =
       '<div>' +
         '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">' +
-          '<span style="font-size:11.5px;font-weight:700;color:var(--muted,#64748b)">📁 改动文件 (' + orderedFiles.length + ')</span>' +
+          '<span style="font-size:11.5px;font-weight:700;color:var(--muted,#64748b)">' + ic('folder', 12) + ' 改动文件 (' + orderedFiles.length + ')</span>' +
           '<span id="wbCrReadProgress" style="font-size:11px;font-weight:600;color:#059669">已阅 0/' + orderedFiles.length + '</span>' +
         '</div>' +
         '<div style="display:flex;flex-direction:column;gap:4px">' +
@@ -936,7 +944,7 @@
             return '<div class="wb-cr-file-row" data-file="' + esc(f.fp) + '" style="display:flex;align-items:center;gap:6px;padding:6px 8px;border-radius:8px;border:1px solid ' + (idx === 0 ? '#2563eb' : 'var(--line,#e2e8f0)') + ';background:' + (idx === 0 ? 'rgba(37,99,235,0.06)' : 'var(--panel,#fff)') + ';cursor:pointer">' +
               '<input type="checkbox" class="wb-cr-file-check" data-file="' + esc(f.fp) + '" title="标记此文件已人工复核" style="margin:0;cursor:pointer;flex-shrink:0">' +
               '<div style="flex:1;min-width:0">' +
-                '<div style="font-size:12px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="' + esc(f.fp) + '">' + (f.tier === 'high' ? '🔴 ' : f.tier === 'biz' ? '🟡 ' : '⚪ ') + esc(base) + '</div>' +
+                '<div style="font-size:12px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="' + esc(f.fp) + '">' + dot(f.tier === 'high' ? 'danger' : f.tier === 'biz' ? 'warn' : 'muted') + esc(base) + '</div>' +
                 (dir ? '<div style="font-size:10.5px;color:var(--muted,#64748b);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">' + esc(dir) + '</div>' : '') +
                 blastHTML +
               '</div>' +
@@ -949,7 +957,7 @@
     const activeJobBannerHTML = (crState.activeJob && crState.activeJob.jobId)
       ? '<div class="wb-panel" id="wbCrActiveJobBanner" style="margin-bottom:10px;border-color:rgba(99,102,241,0.45);background:rgba(99,102,241,0.08);padding:10px 12px">' +
           '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">' +
-            '<strong>⏳ ' + esc(crState.activeJob.status === 'timeout' ? '复审仍在后台执行' : crState.activeJob.status === 'disconnected' ? '暂时与服务端失联' : '正在执行新一轮复审…') +
+            '<strong>' + ic('loader-2', 14, { spin: true }) + ' ' + esc(crState.activeJob.status === 'timeout' ? '复审仍在后台执行' : crState.activeJob.status === 'disconnected' ? '暂时与服务端失联' : '正在执行新一轮复审…') +
               (crState.activeJob.totalBatches ? '（' + (crState.activeJob.completedBatches || 0) + '/' + crState.activeJob.totalBatches + ' 批）' : '') +
             '</strong>' +
             (crState.activeJob.status === 'timeout' || crState.activeJob.status === 'disconnected'
@@ -962,26 +970,32 @@
     const execBannerHTML = (() => {
       const stats = (codeMap && codeMap.stats) || {};
       const tmhBadge = codeMap
-        ? '<span class="wb-badge pass" title="TMH 静态代码图谱确定性Facts">📐 TMH · ' + (stats.changedFiles || orderedFiles.length) + '文件 / ↑' + (stats.upstreamFiles || 0) + '调用方 / ' + (stats.affectedEntrypoints || 0) + '入口 / ' + (stats.touchedTables || 0) + '表</span>'
-        : '<span class="wb-badge unknown">📐 TMH：待扫描</span>';
+        ? '<span class="wb-badge pass" title="TMH 静态代码图谱确定性Facts">' + ic('git-fork', 12) + ' TMH · ' + (stats.changedFiles || orderedFiles.length) + '文件 / ↑' + (stats.upstreamFiles || 0) + '调用方 / ' + (stats.affectedEntrypoints || 0) + '入口 / ' + (stats.touchedTables || 0) + '表</span>'
+        : '<span class="wb-badge unknown">' + ic('git-fork', 12) + ' TMH：待扫描</span>';
       const isLLMSynth = Boolean(guidance && (guidance.source === 'tmh+llm' || guidance.source === 'llm'));
       const isFallbackRule = Boolean(guidance && !isLLMSynth);
       const llmBadge = guidance
         ? '<span class="wb-badge ' + (isLLMSynth ? 'info' : 'unknown') + '">' +
-            (guidance.source === 'tmh+llm' ? '🤖 TMH+独立LLM导读' : guidance.source === 'llm' ? '🤖 独立LLM导读' : guidance.source === 'tmh_only' ? '📐 TMH规则导读' : '📝 改动结构导读') +
+            (guidance.source === 'tmh+llm'
+              ? (ic('cpu', 12) + ' TMH+独立LLM导读')
+              : guidance.source === 'llm'
+                ? (ic('cpu', 12) + ' 独立LLM导读')
+                : guidance.source === 'tmh_only'
+                  ? (ic('git-fork', 12) + ' TMH规则导读')
+                  : (ic('file-text', 12) + ' 改动结构导读')) +
             (guidance.reviewer ? ' · ' + esc(guidance.reviewer) : '') +
           '</span>'
-        : '<span class="wb-badge unknown">🤖 导读待生成</span>';
+        : '<span class="wb-badge unknown">' + ic('cpu', 12) + ' 导读待生成</span>';
       const enrichBtnCls = (isFallbackRule || !guidance) ? 'button primary small' : 'button ghost small';
       const enrichBtnText = crState.enriching
-        ? '⏳ 正在分析…'
-        : (isFallbackRule ? '✨ 升级为独立 LLM 导读' : ((guidance || codeMap) ? '🔄 刷新导读' : '✨ 生成 TMH+LLM 导读'));
+        ? (ic('loader-2', 13, { spin: true }) + ' 正在分析…')
+        : (isFallbackRule ? (ic('cpu', 13) + ' 升级为独立 LLM 导读') : ((guidance || codeMap) ? (ic('refresh-cw', 13) + ' 刷新导读') : (ic('cpu', 13) + ' 生成 TMH+LLM 导读')));
       const leadText = (guidance && guidance.executiveSummary) ? guidance.executiveSummary : summaryTakeaway;
       return (
         '<div class="wb-cr-exec-banner" id="wbCrExecBanner">' +
           '<div style="flex:1;min-width:260px">' +
             '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:4px">' +
-              '<strong style="font-size:12.5px">🧠 可信导读与影响总结</strong>' + tmhBadge + llmBadge +
+              '<strong style="font-size:12.5px">' + ic('book-open-check', 14) + ' 可信导读与影响总结</strong>' + tmhBadge + llmBadge +
             '</div>' +
             '<div style="font-size:12.5px;line-height:1.5;color:var(--fg,#334155)">' + esc(leadText) + '</div>' +
           '</div>' +
@@ -998,8 +1012,8 @@
     const sideSummaryShellHTML =
       '<div class="wb-cr-side-summary" id="wbCrSideSummary">' +
         '<div class="wb-cr-guidance-tabs" style="margin-bottom:8px;padding-bottom:6px">' +
-          '<button type="button" class="wb-cr-guidance-tab ' + (activeSideTab === 'features' ? 'is-active' : '') + '" data-gtab="features">🧩 总结与导读</button>' +
-          '<button type="button" class="wb-cr-guidance-tab ' + (activeSideTab === 'relations' ? 'is-active' : '') + '" data-gtab="relations">🕸️ 代码关系</button>' +
+          '<button type="button" class="wb-cr-guidance-tab ' + (activeSideTab === 'features' ? 'is-active' : '') + '" data-gtab="features">' + ic('layers', 13) + ' 总结与导读</button>' +
+          '<button type="button" class="wb-cr-guidance-tab ' + (activeSideTab === 'relations' ? 'is-active' : '') + '" data-gtab="relations">' + ic('network', 13) + ' 代码关系</button>' +
         '</div>' +
         '<div id="wbCrSideSummaryBody" style="display:' + (activeSideTab === 'features' ? 'block' : 'none') + '"></div>' +
         '<div id="wbCrSideRelationsBody" style="display:' + (activeSideTab === 'relations' ? 'block' : 'none') + '"></div>' +
@@ -1047,18 +1061,18 @@
             '<textarea name="note" id="wbCrFeedbackNote" rows="1" placeholder="一句结论（点通过时留空自动生成；打回时写原因）" style="width:100%;min-height:38px;resize:vertical"></textarea>' +
           '</div>' +
           '<div class="wb-actions" style="flex-wrap:wrap;gap:6px;align-items:center">' +
-            '<button type="submit" class="button primary small" id="wbCrApproveSubmitBtn" data-decision="approve">' + (blockingList.length > 0 ? '先处理 ' + blockingList.length + ' 个阻断项' : '✅ 通过并签收') + '</button>' +
-            '<button type="submit" class="button ghost small" data-decision="request_changes" style="color:#ef4444;border-color:rgba(239,68,68,0.45)">↩️ 打回修改</button>' +
+            '<button type="submit" class="button primary small" id="wbCrApproveSubmitBtn" data-decision="approve">' + (blockingList.length > 0 ? '先处理 ' + blockingList.length + ' 个阻断项' : (ic('check', 13) + ' 通过并签收')) + '</button>' +
+            '<button type="submit" class="button ghost small" data-decision="request_changes" style="color:#ef4444;border-color:rgba(239,68,68,0.45)">' + ic('undo-2', 13) + ' 打回修改</button>' +
           '</div>' +
         '</div>' +
         '<div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;font-size:11.5px;color:var(--muted,#94a3b8)">' +
-          (blockingList.length > 0 ? '<button type="button" id="wbCrMarkAllFPBtn" style="border:none;background:none;color:#38bdf8;font-size:11.5px;cursor:pointer;padding:0">✓ 全部阻断项判为误报</button>' : '') +
+          (blockingList.length > 0 ? '<button type="button" id="wbCrMarkAllFPBtn" style="border:none;background:none;color:#38bdf8;font-size:11.5px;cursor:pointer;padding:0">' + ic('check', 12) + ' 全部阻断项判为误报</button>' : '') +
           '<button type="button" id="wbCrToggleMissedBtn" style="border:none;background:none;color:#60a5fa;font-size:11.5px;cursor:pointer;padding:0">＋ 补充遗漏</button>' +
-          '<button type="submit" data-decision="comment" style="border:none;background:none;color:var(--muted,#94a3b8);font-size:11.5px;cursor:pointer;padding:0">💬 仅留备注</button>' +
+          '<button type="submit" data-decision="comment" style="border:none;background:none;color:var(--muted,#94a3b8);font-size:11.5px;cursor:pointer;padding:0">' + ic('message-square', 12) + ' 仅留备注</button>' +
           ((hasUncovered || r.verdict === 'unknown') ? '<span>· AI 存在未覆盖批次，可直接人工确认签收或点右上角 ⋯ 重跑补全</span>' : '') +
         '</div>' +
         '<div id="wbCrMissedWrap" style="display:none">' +
-          '<textarea name="missed" id="wbCrMissedInput" rows="2" placeholder="输入 AI 漏报的问题（每行一条），填写后点击「↩️ 打回修改」即可同步给研发与 Agent" style="width:100%"></textarea>' +
+          '<textarea name="missed" id="wbCrMissedInput" rows="2" placeholder="输入 AI 漏报的问题（每行一条），填写后点击「打回修改」即可同步给研发与 Agent" style="width:100%"></textarea>' +
         '</div>' +
         (findings.length
           ? '<details id="wbCrFindingDetails" style="border:1px dashed var(--line,#334155);border-radius:8px;padding:6px 10px;background:rgba(148,163,184,0.04)">' +
@@ -1092,14 +1106,14 @@
       const pill = (label, st) => '<span class="wb-cr-step-pill is-' + st + '">' + label + '</span>';
 
       const overflowItems =
-        (needsRerun ? '<button type="button" class="button ghost small" data-cr-action="rerun">' + (gatePassed ? '🔄 补全 AI 记录' : rerunLabel) + '</button>' : '') +
-        (canExportPatch ? '<button type="button" class="button ghost small" id="wbCrExportPatch" data-cr-action="export-patch">📦 下载 Patch (.patch)</button>' : '') +
-        '<button type="button" class="button ghost small" data-cr-action="copy-evidence-md">📋 复制 PR 证据卡</button>' +
-        (isRemotePRMode ? '<button type="button" class="button ghost small" data-cr-action="publish-pr-comment">💬 回写 PR 评论</button>' : '') +
-        '<button type="button" class="button ghost small" id="wbCrPublishSharedKB" data-cr-action="publish-shared-kb">📚 存为团队知识</button>' +
+        (needsRerun ? '<button type="button" class="button ghost small" data-cr-action="rerun">' + (gatePassed ? (ic('refresh-cw', 13) + ' 补全 AI 记录') : rerunLabel) + '</button>' : '') +
+        (canExportPatch ? '<button type="button" class="button ghost small" id="wbCrExportPatch" data-cr-action="export-patch">' + ic('download', 13) + ' 下载 Patch (.patch)</button>' : '') +
+        '<button type="button" class="button ghost small" data-cr-action="copy-evidence-md">' + ic('clipboard-copy', 13) + ' 复制 PR 证据卡</button>' +
+        (isRemotePRMode ? '<button type="button" class="button ghost small" data-cr-action="publish-pr-comment">' + ic('message-square', 13) + ' 回写 PR 评论</button>' : '') +
+        '<button type="button" class="button ghost small" id="wbCrPublishSharedKB" data-cr-action="publish-shared-kb">' + ic('book-open', 13) + ' 存为团队知识</button>' +
         (r.issueId ? '<button type="button" class="button ghost small" id="wbCrOpenIssue">打开关联需求</button>' : '') +
         (targetRunId ? '<button type="button" class="button ghost small" id="wbCrOpenRun">打开关联运行</button>' : '') +
-        (!isRemotePRMode ? '<button type="button" class="button ghost small" data-cr-action="bind-remote">🔗 绑定 Git 仓库开启 PR</button>' : '');
+        (!isRemotePRMode ? '<button type="button" class="button ghost small" data-cr-action="bind-remote">' + ic('link-2', 13) + ' 绑定 Git 仓库开启 PR</button>' : '');
 
       const approvalBtnHTML = gate.waiting
         ? '<button type="button" class="button ghost small" id="wbCrDeliveryApprovalBtn" data-run-id="' + esc(targetRunId) + '" data-cr-run-id="' + esc(targetRunId) + '">放行关联 SOP →</button>'
@@ -1109,43 +1123,43 @@
       if (isMerged) {
         bodyHTML =
           '<div class="wb-cr-unified-row">' +
-            '<div style="color:#10b981;font-weight:600;font-size:13.5px">🎉 本次变更已合入主分支，关联需求已自动完结交付</div>' +
+            '<div style="color:#10b981;font-weight:600;font-size:13.5px">' + ic('git-merge', 14) + ' 本次变更已合入主分支，关联需求已自动完结交付</div>' +
             '<div class="wb-actions">' +
-              (deliveredPRUrl && deliveredPRUrl.startsWith('http') ? '<a class="button primary small" href="' + esc(deliveredPRUrl) + '" target="_blank" rel="noopener" style="text-decoration:none">查看 PR ↗</a>' : '') +
+              (deliveredPRUrl && deliveredPRUrl.startsWith('http') ? '<a class="button primary small" href="' + esc(deliveredPRUrl) + '" target="_blank" rel="noopener" style="text-decoration:none">查看 PR ' + ic('external-link', 12) + '</a>' : '') +
               approvalBtnHTML +
             '</div>' +
           '</div>';
       } else if (isSuperseded) {
         bodyHTML =
           '<div class="wb-cr-unified-row">' +
-            '<div style="color:#818cf8;font-weight:600;font-size:13.5px">🔁 当前审查已被最新一轮复审（<code>' + esc(r.supersededBy) + '</code>）取代</div>' +
+            '<div style="color:#818cf8;font-weight:600;font-size:13.5px">' + ic('repeat-2', 14) + ' 当前审查已被最新一轮复审（<code>' + esc(r.supersededBy) + '</code>）取代</div>' +
             '<button type="button" class="button primary small" data-cr-action="open-superseded" data-review-id="' + esc(r.supersededBy) + '">查看最新一轮复审 →</button>' +
           '</div>';
       } else if (isStale) {
         bodyHTML =
           '<div class="wb-cr-unified-row">' +
-            '<div style="color:#f59e0b;font-weight:600;font-size:13.5px">⚠ ' + esc(staleReason || '仓库代码已变化，旧签收已失效，需基于最新代码重新审查') + '</div>' +
-            '<button type="button" class="button primary small" data-cr-action="rerun">🔄 重新检查最新代码</button>' +
+            '<div style="color:#f59e0b;font-weight:600;font-size:13.5px">' + ic('alert-triangle', 14) + ' ' + esc(staleReason || '仓库代码已变化，旧签收已失效，需基于最新代码重新审查') + '</div>' +
+            '<button type="button" class="button primary small" data-cr-action="rerun">' + ic('refresh-cw', 13) + ' 重新检查最新代码</button>' +
           '</div>';
       } else if (isRejected) {
         bodyHTML =
           '<div class="wb-cr-unified-row">' +
-            '<div style="color:#f87171;font-weight:600;font-size:13.5px">↩️ 已打回修改 · 返工清单已同步，等待修复后复审</div>' +
+            '<div style="color:#f87171;font-weight:600;font-size:13.5px">' + ic('undo-2', 14) + ' 已打回修改 · 返工清单已同步，等待修复后复审</div>' +
             '<div class="wb-actions">' +
-              '<button type="button" class="button ghost small" data-cr-action="copy-rework">📋 复制给 AI 返工</button>' +
+              '<button type="button" class="button ghost small" data-cr-action="copy-rework">' + ic('clipboard-copy', 13) + ' 复制给 AI 返工</button>' +
               '<button type="button" class="button primary small" data-cr-action="rerun">' + rerunLabel + '</button>' +
             '</div>' +
           '</div>';
       } else if (gatePassed) {
         const latestFb = qualifyingFbs[0] || selfCurrentFbs[0] || null;
         const signoffText = latestFb
-          ? ('✅ ' + esc(latestFb.actor) + (isSoloMode ? ' 已签收放行' : ' 已独立复核通过'))
-          : '✅ 审查与门禁已全部就绪';
+          ? (ic('check-circle-2', 14) + ' ' + esc(latestFb.actor) + (isSoloMode ? ' 已签收放行' : ' 已独立复核通过'))
+          : (ic('check-circle-2', 14) + ' 审查与门禁已全部就绪');
         if (isRemotePRMode) {
           const branchText = '<code>' + esc(srcBr || '当前工作分支') + '</code> → <code>' + esc(tgtBr) + '</code>';
           if (deliveredPRUrl) {
             const prLinkHTML = deliveredPRUrl.startsWith('http')
-              ? '<a href="' + esc(deliveredPRUrl) + '" target="_blank" rel="noopener" style="color:#60a5fa;text-decoration:none;font-weight:600">查看 PR ↗</a>'
+              ? '<a href="' + esc(deliveredPRUrl) + '" target="_blank" rel="noopener" style="color:#60a5fa;text-decoration:none;font-weight:600">查看 PR ' + ic('external-link', 12) + '</a>'
               : '<code>' + esc(deliveredPRUrl) + '</code>';
             bodyHTML =
               '<div class="wb-cr-unified-row">' +
@@ -1156,8 +1170,8 @@
                   prLinkHTML +
                 '</div>' +
                 '<div class="wb-actions">' +
-                  '<button type="button" class="button primary small" id="wbCrMergePR" data-cr-action="merge">✅ 合并 PR 到 ' + esc(tgtBr) + '</button>' +
-                  '<button type="button" class="button ghost small" data-cr-action="publish-pr-comment">💬 同步证据到 PR 评论</button>' +
+                  '<button type="button" class="button primary small" id="wbCrMergePR" data-cr-action="merge">' + ic('git-merge', 13) + ' 合并 PR 到 ' + esc(tgtBr) + '</button>' +
+                  '<button type="button" class="button ghost small" data-cr-action="publish-pr-comment">' + ic('message-square', 13) + ' 同步证据到 PR 评论</button>' +
                   approvalBtnHTML +
                 '</div>' +
               '</div>';
@@ -1170,8 +1184,8 @@
                   '<span><code>' + esc(remoteRepoName || '-') + '</code> · ' + branchText + '</span>' +
                 '</div>' +
                 '<div class="wb-actions">' +
-                  '<button type="button" class="button primary small" id="wbCrDeliverPR" data-cr-action="deliver">🚀 提交 PR（附审查凭证）</button>' +
-                  '<button type="button" class="button ghost small" id="wbCrMergePR" data-cr-action="merge">✅ 一键合并到 ' + esc(tgtBr) + '</button>' +
+                  '<button type="button" class="button primary small" id="wbCrDeliverPR" data-cr-action="deliver">' + ic('git-pull-request', 13) + ' 提交 PR（附审查凭证）</button>' +
+                  '<button type="button" class="button ghost small" id="wbCrMergePR" data-cr-action="merge">' + ic('git-merge', 13) + ' 一键合并到 ' + esc(tgtBr) + '</button>' +
                   approvalBtnHTML +
                 '</div>' +
               '</div>';
@@ -1184,8 +1198,8 @@
                 '<span style="font-size:12px;color:var(--muted,#94a3b8)">当前为本地/压缩包仓库（支持下载 Patch 或绑定 GitHub / Gitea / GitBucket / GitLab / Bitbucket 开启 PR）</span>' +
               '</div>' +
               '<div class="wb-actions">' +
-                '<button type="button" class="button primary small" data-cr-action="export-patch">📦 下载已签收 Patch</button>' +
-                '<button type="button" class="button ghost small" data-cr-action="bind-remote">🔗 绑定 Git 仓库开启 PR</button>' +
+                '<button type="button" class="button primary small" data-cr-action="export-patch">' + ic('download', 13) + ' 下载已签收 Patch</button>' +
+                '<button type="button" class="button ghost small" data-cr-action="bind-remote">' + ic('link-2', 13) + ' 绑定 Git 仓库开启 PR</button>' +
                 approvalBtnHTML +
               '</div>' +
             '</div>';
@@ -1195,9 +1209,9 @@
         const latestFb = selfCurrentFbs[0];
         bodyHTML =
           '<div class="wb-cr-unified-row">' +
-            '<div style="color:#f59e0b;font-size:13px"><strong>⏳ 已保存 ' + esc(latestFb ? latestFb.actor : '') + ' 的作者自查</strong> · 团队模式下需另一位成员独立复核签收</div>' +
+            '<div style="color:#f59e0b;font-size:13px"><strong>' + ic('clock', 13) + ' 已保存 ' + esc(latestFb ? latestFb.actor : '') + ' 的作者自查</strong> · 团队模式下需另一位成员独立复核签收</div>' +
             '<div class="wb-actions">' +
-              '<button type="button" class="button primary small" id="wbCrCopyReviewLink">🔗 复制链接邀请复核</button>' +
+              '<button type="button" class="button primary small" id="wbCrCopyReviewLink">' + ic('link-2', 13) + ' 复制链接邀请复核</button>' +
               approvalBtnHTML +
             '</div>' +
           '</div>' +
@@ -1211,7 +1225,7 @@
         const firstUncov = String((r.uncovered || [])[0] || 'AI 审查存在未完整覆盖批次').split('\n')[0].slice(0, 96);
         inlineHintBlocks.push(
           '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px;padding:6px 10px;border-radius:8px;background:rgba(245,158,11,0.1);border:1px solid rgba(245,158,11,0.35);font-size:12px;color:#b45309">' +
-            '<span style="min-width:0;flex:1">⚠️ ' + esc(firstUncov) + ((r.uncovered || []).length > 1 ? '（共 ' + r.uncovered.length + ' 项）' : '') + '</span>' +
+            '<span style="min-width:0;flex:1">' + ic('alert-triangle', 13) + ' ' + esc(firstUncov) + ((r.uncovered || []).length > 1 ? '（共 ' + r.uncovered.length + ' 项）' : '') + '</span>' +
             '<button type="button" class="button ghost small" data-cr-action="rerun" style="flex-shrink:0">' + rerunLabel + '</button>' +
           '</div>'
         );
@@ -1219,7 +1233,7 @@
       if (r.carry && r.carry.length) {
         inlineHintBlocks.push(
           '<details style="margin-bottom:8px;font-size:12px">' +
-            '<summary style="cursor:pointer;color:#b91c1c;font-weight:600">📌 继承上轮待验证 (' + r.carry.length + ') ▾</summary>' +
+            '<summary style="cursor:pointer;color:#b91c1c;font-weight:600">' + ic('pin', 12) + ' 继承上轮待验证 (' + r.carry.length + ') ▾</summary>' +
             '<ul style="margin:4px 0 0;padding-left:18px;color:#991b1b">' + r.carry.map(c => '<li>' + esc(c.detail) + '</li>').join('') + '</ul>' +
           '</details>'
         );
@@ -1260,13 +1274,13 @@
 
         '<details class="wb-panel" style="cursor:default">' +
           '<summary style="cursor:pointer;font-weight:700;font-size:13.5px;display:flex;align-items:center;justify-content:space-between">' +
-            '<span>📋 交付证据卡、PR 回写与技术明细（' + r.totalParts + ' 批 · 反馈 ' + feedbacks.length + ' 条）</span>' +
+            '<span>' + ic('clipboard-check', 14) + ' 交付证据卡、PR 回写与技术明细（' + r.totalParts + ' 批 · 反馈 ' + feedbacks.length + ' 条）</span>' +
             '<span style="font-size:12px;color:var(--muted,#64748b);font-weight:400">点击展开</span>' +
           '</summary>' +
           '<div style="display:flex;flex-direction:column;gap:12px;margin-top:12px">' +
             '<div class="wb-panel" id="wbCrEvidenceCardBox" data-review-id="' + esc(r.id) + '" style="border-color:rgba(79,70,229,0.28);background:linear-gradient(180deg,rgba(79,70,229,0.03),transparent)">' +
               '<div class="wb-item-top">' +
-                '<h3 style="margin:0;font-size:14px">🏅 三合一交付证据卡（代码审查 + 人工签收 + 真机回归截图）</h3>' +
+                '<h3 style="margin:0;font-size:14px">' + ic('award', 14) + ' 三合一交付证据卡（代码审查 + 人工签收 + 真机回归截图）</h3>' +
                 '<div class="wb-actions"><span style="font-size:12px;color:var(--muted,#6b7280)">加载中…</span></div>' +
               '</div>' +
             '</div>' +
@@ -1339,9 +1353,9 @@
         '<div class="wb-header">' +
           '<div><h1>代码审查</h1><p class="wb-subtitle">选好项目，点一下让 AI 自动检查最新代码改动。</p></div>' +
           '<div class="wb-actions">' +
-            '<button type="button" class="button ghost small" id="wbCrToggleListBtn">' + (crState.listCollapsed ? '☰ 展开列表' : '◧ 收起列表') + '</button>' +
+            '<button type="button" class="button ghost small" id="wbCrToggleListBtn">' + (crState.listCollapsed ? (ic('layout-list', 13) + ' 展开列表') : (ic('panel-left', 13) + ' 收起列表')) + '</button>' +
             '<button type="button" class="button ghost" id="wbRefreshCR">刷新</button>' +
-            '<button type="button" class="button primary" id="wbNewCRBtn">⚡ 发起审查</button>' +
+            '<button type="button" class="button primary" id="wbNewCRBtn">' + ic('play', 13) + ' 发起审查</button>' +
           '</div>' +
         '</div>' +
         renderSummary() +
@@ -1385,7 +1399,7 @@
         const brief = await reqJSON('/api/codereview/reviews/' + encodeURIComponent(crState.selectedId) + '/rework-brief');
         const md = (brief && brief.markdown) || '';
         if (navigator.clipboard && md) await navigator.clipboard.writeText(md);
-        notify('📋 已复制返工清单，直接粘贴给 AI 或写代码的人即可开始修改');
+        notify('已复制返工清单，直接粘贴给 AI 或写代码的人即可开始修改');
       } catch (err) {
         notify(err.message || '复制返工指令失败');
       }
@@ -1397,7 +1411,7 @@
     root.querySelector('#wbCrCopyReviewLink')?.addEventListener('click', async () => {
       try {
         if (navigator.clipboard) await navigator.clipboard.writeText(window.location.href);
-        notify('🔗 已复制审查页面链接，发给团队其他成员即可直接复核签收');
+        notify('已复制审查页面链接，发给团队其他成员即可直接复核签收');
       } catch (_) {
         notify('请直接复制浏览器地址栏链接分享给团队成员复核');
       }
@@ -1441,7 +1455,7 @@
               crState.activeJob = null;
               crState.rereviewPending = false;
               saveRereviewJob(pid, null);
-              notify('✅ 新一轮代码审查已完成');
+              notify('新一轮代码审查已完成');
               await loadCodeReviewView();
               await selectReview(finishedId);
               return;
@@ -1450,7 +1464,7 @@
               crState.activeJob = null;
               crState.rereviewPending = false;
               saveRereviewJob(pid, null);
-              notify('❌ 复审失败：' + ((st && st.error) || '请稍后重试'));
+              notify('复审失败：' + ((st && st.error) || '请稍后重试'));
               render();
               return;
             }
@@ -1520,7 +1534,7 @@
         crState.rereviewPending = true;
         render();
         try {
-          notify('🔄 正在基于原基准提交发起第 ' + ((r.round || 1) + 1) + ' 轮复审（自动继承打回与遗漏清单）…');
+          notify('正在基于原基准提交发起第 ' + ((r.round || 1) + 1) + ' 轮复审（自动继承打回与遗漏清单）…');
           const job = await reqJSON('/api/codereview/reviews/' + encodeURIComponent(r.id) + '/rereview?async=1', {
             method: 'POST',
             body: JSON.stringify({ headRef: 'HEAD', async: true }),
@@ -1588,13 +1602,13 @@
         '<div id="wbCrFloatDrawer" style="width:min(780px,92vw);height:100vh;background:var(--surface,#fff);color:var(--text,#0f172a);box-shadow:-12px 0 36px rgba(15,23,42,0.22);display:flex;flex-direction:column;overflow:hidden">' +
           '<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:12px 16px;border-bottom:1px solid var(--line,#e2e8f0);background:var(--bg,#f8fafc)">' +
             '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">' +
-              '<button type="button" class="button small wb-cr-drawer-tab" data-tab="kb">🗺️ TMH 业务图谱</button>' +
-              '<button type="button" class="button small wb-cr-drawer-tab" data-tab="autotest">🧪 真机回归</button>' +
-              (pid ? '<button type="button" class="button small wb-cr-drawer-tab" data-tab="preview">🌐 实时预览</button>' : '') +
+              '<button type="button" class="button small wb-cr-drawer-tab" data-tab="kb">' + ic('map', 13) + ' TMH 业务图谱</button>' +
+              '<button type="button" class="button small wb-cr-drawer-tab" data-tab="autotest">' + ic('flask-conical', 13) + ' 真机回归</button>' +
+              (pid ? '<button type="button" class="button small wb-cr-drawer-tab" data-tab="preview">' + ic('globe', 13) + ' 实时预览</button>' : '') +
             '</div>' +
             '<div style="display:flex;align-items:center;gap:8px">' +
               '<button type="button" class="button ghost small" id="wbCrDrawerPopoutBtn" style="font-size:11.5px">独立页面打开 ↗</button>' +
-              '<button type="button" class="button ghost small" id="wbCrDrawerCloseBtn" aria-label="关闭">✕ 关闭</button>' +
+              '<button type="button" class="button ghost small" id="wbCrDrawerCloseBtn" aria-label="关闭">' + ic('x', 13) + ' 关闭</button>' +
             '</div>' +
           '</div>' +
           '<div id="wbCrFloatDrawerBody" style="flex:1;overflow:auto;padding:14px 16px"></div>' +
@@ -1652,17 +1666,17 @@
               '<div class="wb-panel" style="padding:10px;text-align:center"><div style="font-size:11.5px;color:var(--muted,#64748b)">数据表</div><div style="font-size:20px;font-weight:700">' + (tables.length || stats.tables || 0) + '</div></div>' +
             '</div>' +
             (domains.length
-              ? '<div style="margin-bottom:12px"><div style="font-weight:700;font-size:13px;margin-bottom:6px">📦 业务域一览</div><div style="display:flex;flex-wrap:wrap;gap:6px">' +
+              ? '<div style="margin-bottom:12px"><div style="font-weight:700;font-size:13px;margin-bottom:6px">' + ic('package', 13) + ' 业务域一览</div><div style="display:flex;flex-wrap:wrap;gap:6px">' +
                   domains.slice(0, 20).map(d => '<span class="wb-badge info">' + esc(typeof d === 'string' ? d : (d.name || d.title || d.id || '')) + '</span>').join('') +
                 '</div></div>'
               : '') +
             (flows.length
-              ? '<div style="margin-bottom:12px"><div style="font-weight:700;font-size:13px;margin-bottom:6px">🔀 关键业务流程</div><div style="display:flex;flex-direction:column;gap:6px">' +
+              ? '<div style="margin-bottom:12px"><div style="font-weight:700;font-size:13px;margin-bottom:6px">' + ic('git-fork', 13) + ' 关键业务流程</div><div style="display:flex;flex-direction:column;gap:6px">' +
                   flows.slice(0, 12).map(fl => '<div class="wb-panel" style="padding:8px 10px;font-size:12.5px"><strong>' + esc(typeof fl === 'string' ? fl : (fl.name || fl.title || fl.id || '')) + '</strong>' + (fl && fl.summary ? '<div style="color:var(--muted,#64748b);margin-top:2px">' + esc(fl.summary) + '</div>' : '') + '</div>').join('') +
                 '</div></div>'
               : '') +
             (tables.length
-              ? '<div><div style="font-weight:700;font-size:13px;margin-bottom:6px">🗄️ 数据表结构</div><div style="display:flex;flex-wrap:wrap;gap:6px">' +
+              ? '<div><div style="font-weight:700;font-size:13px;margin-bottom:6px">' + ic('database', 13) + ' 数据表结构</div><div style="display:flex;flex-wrap:wrap;gap:6px">' +
                   tables.slice(0, 24).map(tb => '<span class="wb-badge unknown">' + esc(typeof tb === 'string' ? tb : (tb.name || tb.table || tb.id || '')) + '</span>').join('') +
                 '</div></div>'
               : (!domains.length && !flows.length ? '<div class="wb-empty" style="padding:18px">当前仓库尚未构建 TMH 图谱，可点右上角「独立页面打开 ↗」触发首次扫描。</div>' : ''));
@@ -1705,7 +1719,7 @@
           body.innerHTML =
             '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:12px;flex-wrap:wrap">' +
               '<div style="font-size:12.5px;color:var(--muted,#475569)">在当前抽屉内直接跑 0-Token 真机回归，结果将自动绑定至审查 <code>' + esc((curRev.id || '').slice(0, 12)) + '</code> 并刷新证据卡。</div>' +
-              (cases.length ? '<button type="button" class="button primary small" id="wbCrDrawerRunSuiteBtn">🚀 一键全量回归</button>' : '') +
+              (cases.length ? '<button type="button" class="button primary small" id="wbCrDrawerRunSuiteBtn">' + ic('play', 13) + ' 一键全量回归</button>' : '') +
             '</div>' +
             '<div id="wbCrDrawerAtRunResult" style="margin-bottom:12px"></div>' +
             (cases.length === 0
@@ -1730,7 +1744,7 @@
             box.innerHTML =
               '<div class="wb-panel" style="padding:10px 12px;border-color:' + (ok ? 'rgba(16,185,129,0.45)' : 'rgba(239,68,68,0.45)') + ';background:' + (ok ? 'rgba(16,185,129,0.06)' : 'rgba(239,68,68,0.06)') + '">' +
                 '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">' +
-                  '<strong>' + (ok ? '✅ 回归通过' : '❌ 回归失败') + ' · ' + esc(run.caseTitle || '') + '</strong>' +
+                  '<strong>' + (ok ? (ic('check-circle-2', 14) + ' 回归通过') : (ic('x-circle', 14) + ' 回归失败')) + ' · ' + esc(run.caseTitle || '') + '</strong>' +
                   '<span class="wb-badge ' + (ok ? 'pass' : 'fail') + '">' + esc(run.status) + '</span>' +
                   '<span class="wb-badge info">' + (run.engine === 'headless-chrome-cdp' ? '真机 Chrome' : esc(run.engine || '')) + ' · ' + (run.durationMs || 0) + 'ms · 0 Token</span>' +
                   (run.reviewId ? '<span class="wb-badge pass">已关联本审查</span>' : '') +
@@ -1754,7 +1768,7 @@
                   body: JSON.stringify({ mode: 'replay_zero_token', reviewId: curRev.id || '' }),
                 });
                 showRunResult(res.run || res);
-                notify('✅ 0-Token 真机回归完成并已关联至本审查证据卡');
+                notify('0-Token 真机回归完成并已关联至本审查证据卡');
                 loadCodeReviewView();
               } catch (e) {
                 notify('回归失败：' + e.message);
@@ -1781,7 +1795,7 @@
               notify('全量回归失败：' + e.message);
             } finally {
               btn.disabled = false;
-              btn.textContent = '🚀 一键全量回归';
+              btn.innerHTML = ic('play', 13) + ' 一键全量回归';
             }
           });
         } catch (err) {
@@ -1849,7 +1863,7 @@
           method: 'POST',
           body: JSON.stringify({ prUrl: prUrl.trim() }),
         });
-        notify('✅ 审查结论与证据卡已回写至 PR 评论！' + (resp.commentUrl ? ' ' + resp.commentUrl : ''));
+        notify('审查结论与证据卡已回写至 PR 评论！' + (resp.commentUrl ? ' ' + resp.commentUrl : ''));
       } catch (err) {
         notify('回写 PR 评论失败：' + err.message);
       }
@@ -1880,11 +1894,11 @@
           : '';
         evBox.innerHTML =
           '<div class="wb-item-top" style="margin-bottom:8px;flex-wrap:wrap;gap:8px">' +
-            '<h3 style="margin:0;font-size:14.5px">🏅 三合一交付证据卡（Review + 人工签收 + 真机截图）</h3>' +
+            '<h3 style="margin:0;font-size:14.5px">' + ic('award', 15) + ' 三合一交付证据卡（Review + 人工签收 + 真机截图）</h3>' +
             '<div class="wb-actions">' +
-              '<span class="wb-badge ' + gateCls + '">' + (card.gatePassed ? '✅ 门禁通过' : '⛔ 门禁拦截') + '</span>' +
-              '<button type="button" class="button ghost small" id="wbCrCopyEvidenceMd">📋 复制 PR 证据卡</button>' +
-              '<button type="button" class="button primary small" id="wbCrPublishPRComment" data-cr-action="publish-pr-comment">🚀 回写至 PR 评论</button>' +
+              '<span class="wb-badge ' + gateCls + '">' + (card.gatePassed ? (ic('check-circle-2', 12) + ' 门禁通过') : (ic('ban', 12) + ' 门禁拦截')) + '</span>' +
+              '<button type="button" class="button ghost small" id="wbCrCopyEvidenceMd">' + ic('clipboard-copy', 13) + ' 复制 PR 证据卡</button>' +
+              '<button type="button" class="button primary small" id="wbCrPublishPRComment" data-cr-action="publish-pr-comment">' + ic('send', 13) + ' 回写至 PR 评论</button>' +
             '</div>' +
           '</div>' +
           '<div style="display:flex;gap:10px;flex-wrap:wrap;font-size:12.5px">' +
@@ -1986,10 +2000,10 @@
       return (
         '<div style="margin:4px 10px 6px 46px;padding:7px 10px;border-radius:7px;background:' + bg + ';border:1px solid ' + border + ';font-family:inherit;white-space:normal">' +
           '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">' +
-            '<span style="font-weight:700;color:' + (isBlk ? '#fca5a5' : '#93c5fd') + '">' + (isBlk ? '🔴 阻断 #' : '💡 建议 #') + f.index + (f.line ? ' (L' + f.line + ')' : '') + '</span>' +
+            '<span style="font-weight:700;color:' + (isBlk ? '#fca5a5' : '#93c5fd') + '">' + (isBlk ? (dot('danger') + '阻断 #') : (ic('lightbulb', 12) + ' 建议 #')) + f.index + (f.line ? ' (L' + f.line + ')' : '') + '</span>' +
             '<div style="display:flex;gap:5px">' +
-              '<button type="button" class="wb-inline-judge" data-fid="' + esc(f.id) + '" data-verdict="valid" style="border:1px solid #10b981;background:rgba(16,185,129,0.2);color:#6ee7b7;border-radius:5px;padding:1px 7px;font-size:11px;cursor:pointer">✓ 确认有效</button>' +
-              '<button type="button" class="wb-inline-judge" data-fid="' + esc(f.id) + '" data-verdict="false_positive" style="border:1px solid #f59e0b;background:rgba(245,158,11,0.2);color:#fcd34d;border-radius:5px;padding:1px 7px;font-size:11px;cursor:pointer">✕ 误报</button>' +
+              '<button type="button" class="wb-inline-judge" data-fid="' + esc(f.id) + '" data-verdict="valid" style="border:1px solid #10b981;background:rgba(16,185,129,0.2);color:#6ee7b7;border-radius:5px;padding:1px 7px;font-size:11px;cursor:pointer">' + ic('check', 11) + ' 确认有效</button>' +
+              '<button type="button" class="wb-inline-judge" data-fid="' + esc(f.id) + '" data-verdict="false_positive" style="border:1px solid #f59e0b;background:rgba(245,158,11,0.2);color:#fcd34d;border-radius:5px;padding:1px 7px;font-size:11px;cursor:pointer">' + ic('x', 11) + ' 误报</button>' +
               '<button type="button" class="wb-inline-judge" data-fid="' + esc(f.id) + '" data-verdict="unassessed" style="border:1px solid #64748b;background:rgba(100,116,139,0.2);color:#cbd5e1;border-radius:5px;padding:1px 7px;font-size:11px;cursor:pointer">— 忽略</button>' +
             '</div>' +
           '</div>' +
@@ -2087,25 +2101,25 @@
           const tbls = (curImpact && curImpact.tables) || [];
           const rk = matchedGroup && matchedGroup.risk === 'high' ? 'high' : (matchedGroup && matchedGroup.risk === 'low' ? 'low' : 'medium');
           const rkBadge = matchedGroup
-            ? '<span class="wb-badge ' + (rk === 'high' ? 'fail' : rk === 'low' ? 'unknown' : 'info') + '">' + (rk === 'high' ? '🔴 高风险联动' : rk === 'low' ? '⚪ 辅助' : '🟡 核心业务') + '</span>'
+            ? '<span class="wb-badge ' + (rk === 'high' ? 'fail' : rk === 'low' ? 'unknown' : 'info') + '">' + (rk === 'high' ? (dot('danger') + '高风险联动') : rk === 'low' ? (dot('muted') + '辅助') : (dot('warn') + '核心业务')) + '</span>'
             : (curImpact && curImpact.domain ? '<span class="wb-badge info">' + esc(curImpact.domain) + '</span>' : '');
           currentCardHTML =
             '<div class="wb-cr-current-focus-card">' +
               '<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;margin-bottom:5px">' +
-                '<strong style="font-size:12.5px">📌 当前文件：' + esc(curFp.split('/').pop() || curFp) + '</strong>' + rkBadge +
+                '<strong style="font-size:12.5px">' + ic('pin', 12) + ' 当前文件：' + esc(curFp.split('/').pop() || curFp) + '</strong>' + rkBadge +
               '</div>' +
               (matchedGroup
-                ? '<div style="font-size:12px;font-weight:600;margin-bottom:3px">🧩 ' + esc(matchedGroup.name) + '</div>' +
+                ? '<div style="font-size:12px;font-weight:600;margin-bottom:3px">' + ic('layers', 12) + ' ' + esc(matchedGroup.name) + '</div>' +
                   '<div style="font-size:11.5px;line-height:1.45;color:var(--fg,#334155);margin-bottom:6px">' + esc(matchedGroup.summary) + '</div>' +
                   ((matchedGroup.humanCheckpoints && matchedGroup.humanCheckpoints.length)
-                    ? '<div style="font-size:11.5px;margin-bottom:6px"><span style="font-weight:600;color:var(--muted,#64748b)">👀 重点确认：</span>' +
+                    ? '<div style="font-size:11.5px;margin-bottom:6px"><span style="font-weight:600;color:var(--muted,#64748b)">' + ic('eye', 12) + ' 重点确认：</span>' +
                         '<ul style="margin:2px 0 0;padding-left:16px">' + matchedGroup.humanCheckpoints.map(cp => '<li>' + esc(cp) + '</li>').join('') + '</ul>' +
                       '</div>'
                     : '')
                 : '<div style="font-size:11.5px;color:var(--muted,#64748b);margin-bottom:6px">' + esc(curFp) + '</div>') +
               (callers.length
                 ? '<div style="font-size:11px;margin-top:4px">' +
-                    '<div style="font-weight:600;color:var(--muted,#64748b);margin-bottom:4px">⬆️ 上游调用方 (' + callers.length + ' · 点击看上游源码)</div>' +
+                    '<div style="font-weight:600;color:var(--muted,#64748b);margin-bottom:4px">↑ 上游调用方 (' + callers.length + ' · 点击看上游源码)</div>' +
                     '<div style="display:flex;gap:4px;flex-wrap:wrap">' +
                       callers.slice(0, 6).map(c => {
                         const ln = (c.lines && c.lines[0]) ? c.lines[0] : 1;
@@ -2116,8 +2130,8 @@
                 : '') +
               ((eps.length || tbls.length)
                 ? '<div style="display:flex;gap:4px;flex-wrap:wrap;margin-top:6px">' +
-                    eps.slice(0, 3).map(ep => '<span class="wb-badge unknown" style="font-size:10.5px">🌐 ' + esc(ep.name) + '</span>').join('') +
-                    tbls.slice(0, 3).map(tb => '<span class="wb-badge info" style="font-size:10.5px">🗄️ ' + esc(tb) + '</span>').join('') +
+                    eps.slice(0, 3).map(ep => '<span class="wb-badge unknown" style="font-size:10.5px">' + ic('globe', 11) + ' ' + esc(ep.name) + '</span>').join('') +
+                    tbls.slice(0, 3).map(tb => '<span class="wb-badge info" style="font-size:10.5px">' + ic('database', 11) + ' ' + esc(tb) + '</span>').join('') +
                   '</div>'
                 : '') +
             '</div>';
@@ -2125,11 +2139,11 @@
 
         if (!g && !cm) {
           sumBody.innerHTML = currentCardHTML +
-            '<div style="font-size:12px;color:var(--muted,#64748b);padding:6px 2px">暂无 AI 导读与 TMH 关系数据，点击上方「✨ 生成 TMH+LLM 导读」即可补充功能总结、阅读顺序与上下游调用方。</div>';
+            '<div style="font-size:12px;color:var(--muted,#64748b);padding:6px 2px">暂无 AI 导读与 TMH 关系数据，点击上方「生成 TMH+LLM 导读」即可补充功能总结、阅读顺序与上下游调用方。</div>';
         } else {
           const readingHTML = (g && g.readingOrder && g.readingOrder.length)
             ? '<div style="margin-bottom:10px">' +
-                '<div style="font-size:11.5px;font-weight:700;color:var(--muted,#64748b);margin-bottom:5px">🧭 推荐阅读顺序</div>' +
+                '<div style="font-size:11.5px;font-weight:700;color:var(--muted,#64748b);margin-bottom:5px">' + ic('list-ordered', 12) + ' 推荐阅读顺序</div>' +
                 '<div style="display:flex;flex-direction:column;gap:4px">' +
                   g.readingOrder.map(st =>
                     '<button type="button" class="wb-cr-reading-step ' + (st.file === curFp ? 'is-active' : '') + '" data-file="' + esc(st.file) + '" data-line="' + (st.line || 1) + '">' +
@@ -2145,7 +2159,7 @@
           const otherGroups = groups.filter(fg => fg !== matchedGroup);
           const otherGroupsHTML = otherGroups.length
             ? '<div style="margin-bottom:10px">' +
-                '<div style="font-size:11.5px;font-weight:700;color:var(--muted,#64748b);margin-bottom:5px">🧩 其余功能改动分组 (' + otherGroups.length + ')</div>' +
+                '<div style="font-size:11.5px;font-weight:700;color:var(--muted,#64748b);margin-bottom:5px">' + ic('layers', 12) + ' 其余功能改动分组 (' + otherGroups.length + ')</div>' +
                 '<div style="display:flex;flex-direction:column;gap:6px">' +
                   otherGroups.map(fg => {
                     const rk = fg.risk === 'high' ? 'high' : (fg.risk === 'low' ? 'low' : 'medium');
@@ -2166,10 +2180,10 @@
           const riskGuardHTML = (risks.length || guards.length)
             ? '<div style="display:flex;flex-direction:column;gap:8px">' +
                 (risks.length
-                  ? '<div class="wb-cr-graph-col"><div class="wb-cr-graph-col-title" style="color:#dc2626">⚠️ 需拍板风险 (' + risks.length + ')</div><ul style="margin:0;padding-left:16px;font-size:11.5px;line-height:1.45">' + risks.map(x => '<li>' + esc(x) + '</li>').join('') + '</ul></div>'
+                  ? '<div class="wb-cr-graph-col"><div class="wb-cr-graph-col-title" style="color:#dc2626">' + ic('alert-triangle', 12) + ' 需拍板风险 (' + risks.length + ')</div><ul style="margin:0;padding-left:16px;font-size:11.5px;line-height:1.45">' + risks.map(x => '<li>' + esc(x) + '</li>').join('') + '</ul></div>'
                   : '') +
                 (guards.length
-                  ? '<div class="wb-cr-graph-col"><div class="wb-cr-graph-col-title" style="color:#059669">🛡️ 已核实守卫 (' + guards.length + ')</div><ul style="margin:0;padding-left:16px;font-size:11.5px;line-height:1.45">' + guards.map(x => '<li>' + esc(x) + '</li>').join('') + '</ul></div>'
+                  ? '<div class="wb-cr-graph-col"><div class="wb-cr-graph-col-title" style="color:#059669">' + ic('shield-check', 12) + ' 已核实守卫 (' + guards.length + ')</div><ul style="margin:0;padding-left:16px;font-size:11.5px;line-height:1.45">' + guards.map(x => '<li>' + esc(x) + '</li>').join('') + '</ul></div>'
                   : '') +
               '</div>'
             : '';
@@ -2192,7 +2206,7 @@
         if (!relBody) return;
         const cm = (curReview && curReview.codeMap && curReview.codeMap.available) ? curReview.codeMap : null;
         if (!cm) {
-          relBody.innerHTML = '<div style="font-size:12px;color:var(--muted,#64748b);padding:6px 2px">暂无 TMH 静态代码关系数据。点击上方「✨ 生成 TMH+LLM 导读」即可扫描仓库图谱与上下游调用链。</div>';
+          relBody.innerHTML = '<div style="font-size:12px;color:var(--muted,#64748b);padding:6px 2px">暂无 TMH 静态代码关系数据。点击上方「生成 TMH+LLM 导读」即可扫描仓库图谱与上下游调用链。</div>';
           return;
         }
         const scopeMode = crState.relationScope || 'file';
@@ -2242,11 +2256,11 @@
 
         const leftEntryHTML =
           '<div class="wb-cr-graph-col">' +
-            '<div class="wb-cr-graph-col-title">🌐 波及入口 & 业务链路 (' + (entrypoints.length + flows.length) + ')</div>' +
+            '<div class="wb-cr-graph-col-title">' + ic('globe', 12) + ' 波及入口 & 业务链路 (' + (entrypoints.length + flows.length) + ')</div>' +
             (entrypoints.length
               ? entrypoints.map(ep =>
                   '<button type="button" class="wb-cr-rel-node" data-file="' + esc(ep.file) + '" data-line="' + (ep.line || 1) + '" data-mode="source">' +
-                    '<div style="font-weight:600">' + (ep.kind === 'job' ? '⏱️ ' : ep.kind === 'listener' ? '📡 ' : '🌐 ') + esc(ep.name) + '</div>' +
+                    '<div style="font-weight:600">' + (ep.kind === 'job' ? ic('clock', 12) : ep.kind === 'listener' ? ic('activity', 12) : ic('globe', 12)) + ' ' + esc(ep.name) + '</div>' +
                     '<div style="font-size:10.5px;color:var(--muted,#64748b)">' + esc(ep.file) + (ep.line ? ':' + ep.line : '') + '</div>' +
                   '</button>'
                 ).join('')
@@ -2254,7 +2268,7 @@
             (flows.length
               ? flows.slice(0, 6).map(fl =>
                   '<button type="button" class="wb-cr-rel-node" data-file="' + esc(fl.file) + '" data-line="' + (fl.line || 1) + '" data-mode="source">' +
-                    '<div style="font-weight:600">🔗 ' + esc(fl.name) + '</div>' +
+                    '<div style="font-weight:600">' + ic('git-fork', 12) + ' ' + esc(fl.name) + '</div>' +
                     '<div style="font-size:10.5px;color:var(--muted,#64748b)">' + esc(fl.domain || '') + (fl.file ? ' · ' + esc(fl.file) + (fl.line ? ':' + fl.line : '') : '') + '</div>' +
                   '</button>'
                 ).join('')
@@ -2264,12 +2278,12 @@
 
         const centerChangedHTML =
           '<div class="wb-cr-graph-col">' +
-            '<div class="wb-cr-graph-col-title">✏️ 关联改动文件 (' + allMapFiles.length + ')</div>' +
+            '<div class="wb-cr-graph-col-title">' + ic('pencil', 12) + ' 关联改动文件 (' + allMapFiles.length + ')</div>' +
             (allMapFiles.length
               ? allMapFiles.map(fi => {
                   const isAct = fi.file === (activeImpact && activeImpact.file);
                   return '<button type="button" class="wb-cr-rel-node ' + (isAct ? 'is-active' : '') + '" data-file="' + esc(fi.file) + '" data-line="1" data-mode="diff">' +
-                    '<div style="font-weight:600">📄 ' + esc(fi.file.split('/').pop()) + '</div>' +
+                    '<div style="font-weight:600">' + ic('file-code-2', 12) + ' ' + esc(fi.file.split('/').pop()) + '</div>' +
                     '<div style="font-size:10.5px;color:var(--muted,#64748b)">' + esc(fi.domain || fi.file) + ' · ↑' + ((fi.referencedBy && fi.referencedBy.length) || 0) + '</div>' +
                   '</button>';
                 }).join('')
@@ -2278,7 +2292,7 @@
 
         const rightCallersHTML =
           '<div class="wb-cr-graph-col">' +
-            '<div class="wb-cr-graph-col-title">⬆️ 上游调用方（点开在中间看源码）(' + callers.length + ')</div>' +
+            '<div class="wb-cr-graph-col-title">↑ 上游调用方（点开在中间看源码）(' + callers.length + ')</div>' +
             (callers.length
               ? callers.map(c => {
                   const ln = (c.lines && c.lines[0]) ? c.lines[0] : 1;
@@ -2292,8 +2306,8 @@
 
         const extraFootHTML = (tables.length || statecharts.length)
           ? '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;font-size:11px;align-items:center">' +
-              tables.map(tb => '<span class="wb-badge info">🗄️ ' + esc(tb) + '</span>').join('') +
-              statecharts.slice(0, 4).map(sc => '<span class="wb-badge ' + (sc.status === '已确认' ? 'pass' : 'unknown') + '" title="' + esc(sc.rule) + '">📌 ' + esc(sc.domain || sc.title || '状态机') + ': ' + esc(String(sc.rule || '').slice(0, 44)) + '</span>').join('') +
+              tables.map(tb => '<span class="wb-badge info">' + ic('database', 11) + ' ' + esc(tb) + '</span>').join('') +
+              statecharts.slice(0, 4).map(sc => '<span class="wb-badge ' + (sc.status === '已确认' ? 'pass' : 'unknown') + '" title="' + esc(sc.rule) + '">' + ic('pin', 11) + ' ' + esc(sc.domain || sc.title || '状态机') + ': ' + esc(String(sc.rule || '').slice(0, 44)) + '</span>').join('') +
             '</div>'
           : '';
 
@@ -2428,12 +2442,12 @@
           '<div style="border:1px solid var(--line,#e2e8f0);border-radius:10px;overflow:hidden;background:#0f172a;color:#e2e8f0;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;line-height:1.6">' +
             '<div style="display:flex;justify-content:space-between;align-items:center;padding:8px 12px;background:rgba(255,255,255,0.06);border-bottom:1px solid #1e293b;gap:8px;flex-wrap:wrap">' +
               '<div style="display:flex;align-items:center;gap:8px;min-width:0">' +
-                '<span style="font-weight:700;color:#f8fafc;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="' + esc(filePath) + '">📄 ' + esc(filePath) + (fileFindings.length ? ' · ' + fileFindings.length + ' 条批注' : '') + '</span>' +
+                '<span style="font-weight:700;color:#f8fafc;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="' + esc(filePath) + '">' + ic('file-code-2', 13) + ' ' + esc(filePath) + (fileFindings.length ? ' · ' + fileFindings.length + ' 条批注' : '') + '</span>' +
               '</div>' +
               '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">' +
                 '<button type="button" class="wb-peek-tab" data-mode="diff" style="border:1px solid #334155;background:' + (mode === 'diff' ? '#2563eb' : 'transparent') + ';color:#fff;border-radius:6px;padding:2px 9px;font-size:11.5px;cursor:pointer">红绿 Diff + 批注</button>' +
                 '<button type="button" class="wb-peek-tab" data-mode="source" style="border:1px solid #334155;background:' + (mode === 'source' ? '#2563eb' : 'transparent') + ';color:#fff;border-radius:6px;padding:2px 9px;font-size:11.5px;cursor:pointer">站内源码上下文</button>' +
-                '<button type="button" id="wbCrMarkReadNext" style="border:1px solid #10b981;background:' + (isRead ? '#059669' : 'rgba(16,185,129,0.18)') + ';color:#ecfdf5;border-radius:6px;padding:2px 10px;font-size:11.5px;cursor:pointer">' + (isRead ? '✓ 已阅（点看下一个）' : '✓ 标记已阅并看下一个') + '</button>' +
+                '<button type="button" id="wbCrMarkReadNext" style="border:1px solid #10b981;background:' + (isRead ? '#059669' : 'rgba(16,185,129,0.18)') + ';color:#ecfdf5;border-radius:6px;padding:2px 10px;font-size:11.5px;cursor:pointer">' + (isRead ? (ic('check', 12) + ' 已阅（点看下一个）') : (ic('check', 12) + ' 标记已阅并看下一个')) + '</button>' +
               '</div>' +
             '</div>' +
             '<div class="wb-peek-body" style="max-height:560px;overflow:auto;padding:6px 0"></div>' +
@@ -2465,7 +2479,7 @@
           } else {
             notify('全部 ' + fileRows.length + ' 个文件均已人工过目，可直接签收！');
             const btn = mainReader.querySelector('#wbCrMarkReadNext');
-            if (btn) btn.textContent = '✓ 全部文件已阅';
+            if (btn) btn.innerHTML = ic('check-check', 12) + ' 全部文件已阅';
           }
         });
         await showMode(mode);
@@ -2497,7 +2511,7 @@
 
       root.querySelector('#wbCrQuickApproveBtn')?.addEventListener('click', () => {
         if (reviewedSet.size === 0) {
-          notify('请先在右侧至少过目并勾选 1 个改动文件（「✓ 标记已阅」）后再快速签收');
+          notify('请先在右侧至少过目并勾选 1 个改动文件（「标记已阅」）后再快速签收');
           return;
         }
         const fbForm = root.querySelector('#wbFeedbackForm');
@@ -2645,7 +2659,7 @@
         const res = await fetch('/api/codereview/reviews/' + encodeURIComponent(rev.id) + '/patch', { credentials: 'same-origin' });
         if (!res.ok) {
           const errBody = await res.json().catch(() => ({}));
-          notify('⛔ ' + (errBody.error || ('导出 Patch 失败: HTTP ' + res.status)));
+          notify(errBody.error || ('导出 Patch 失败: HTTP ' + res.status));
           if (errBody.stale) await selectReview(rev.id);
           return;
         }
@@ -2659,7 +2673,7 @@
         a.remove();
         setTimeout(() => URL.revokeObjectURL(url), 1000);
       } catch (err) {
-        notify('⛔ ' + (err.message || '导出 Patch 失败'));
+        notify(err.message || '导出 Patch 失败');
       } finally {
         btn.disabled = false;
       }
@@ -2678,20 +2692,20 @@
       if (!okMerge) return;
       const srcBranch = (crState.linkedRun && crState.linkedRun.repository && crState.linkedRun.repository.workBranch) || '';
       btn.disabled = true;
-      const origText = btn.textContent;
+      const origHTML = btn.innerHTML;
       btn.textContent = '合并中…';
       try {
         const res = await reqJSON('/api/codereview/reviews/' + encodeURIComponent(rev.id) + '/merge-pr', {
           method: 'POST',
           body: JSON.stringify({ sourceBranch: srcBranch, title: rev.title }),
         });
-        notify('✅ ' + (res.message || 'PR 已合并并完结本次需求'));
+        notify(res.message || 'PR 已合并并完结本次需求');
         await loadCodeReviewView();
       } catch (err) {
-        notify('⛔ ' + (err.message || '合并 PR 失败'));
+        notify(err.message || '合并 PR 失败');
       } finally {
         btn.disabled = false;
-        btn.textContent = origText;
+        btn.innerHTML = origHTML;
       }
     };
     root.querySelectorAll('#wbCrMergePR, [data-cr-action="merge"]').forEach(btn => {
@@ -2704,7 +2718,7 @@
       if (!rev) return;
       const srcBranch = (crState.linkedRun && crState.linkedRun.repository && crState.linkedRun.repository.workBranch) || '';
       btn.disabled = true;
-      const origText = btn.textContent;
+      const origHTML = btn.innerHTML;
       btn.textContent = '提交中…';
       try {
         let res;
@@ -2729,11 +2743,11 @@
         }
         if (res.mode === 'pr_created') {
           const url = (res.mr && res.mr.url) || res.deliveredPr || '';
-          notify('✅ ' + (res.message || 'PR/MR 已创建') + (url ? '：' + url : ''));
+          notify((res.message || 'PR/MR 已创建') + (url ? '：' + url : ''));
           if (url && url.startsWith('http')) window.open(url, '_blank', 'noopener,noreferrer');
           await loadCodeReviewView();
         } else if (res.mode === 'patch_only') {
-          notify('📦 ' + (res.message || '本地仓库已切换为交付 Patch 下载'));
+          notify(res.message || '本地仓库已切换为交付 Patch 下载');
           if (res.patchUrl) {
             const a = document.createElement('a');
             a.href = res.patchUrl;
@@ -2744,7 +2758,7 @@
           }
         }
       } catch (err) {
-        notify('⛔ ' + (err.message || '发起 PR/MR 失败'));
+        notify(err.message || '发起 PR/MR 失败');
         const fb = root.querySelector('#wbFeedbackForm');
         if (fb && String(err.message || '').includes('人工复核')) {
           fb.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -2823,7 +2837,7 @@
             tags: ['代码审查', rev.verdict || 'review'],
           }),
         });
-        notify('✅ 已沉淀至当前租户「团队共享知识库」，AI 对话与团队成员均可检索');
+        notify('已沉淀至当前租户「团队共享知识库」，AI 对话与团队成员均可检索');
       } catch (err) {
         notify(err.message || '沉淀失败');
       }
@@ -2838,7 +2852,7 @@
         try {
           const card = await reqJSON('/api/codereview/reviews/' + encodeURIComponent(rev.id) + '/evidence-card');
           await navigator.clipboard?.writeText(card.markdown || '');
-          notify('📋 已复制 PR 审查证据卡 Markdown');
+          notify('已复制 PR 审查证据卡 Markdown');
         } catch (err) {
           notify(err.message || '复制 PR 审查证据卡失败');
         }
@@ -2899,7 +2913,7 @@
             if (v !== 'false_positive') unresolved++;
           }
         });
-        approveBtn.textContent = unresolved > 0 ? ('先处理 ' + unresolved + ' 个阻断项') : '✅ 通过并签收';
+        approveBtn.innerHTML = unresolved > 0 ? ('先处理 ' + unresolved + ' 个阻断项') : (ic('check', 13) + ' 通过并签收');
       };
       // Restore snapshot-bound judgment draft (survives refresh & floating AutoTest reload without leaking across snapshots)
       try {
@@ -2950,7 +2964,7 @@
         });
         syncApproveBtnLabel();
         saveJudgeDraft();
-        notify('✓ 已将全部阻断项标为误报，现在直接点「✅ 通过并签收」即可');
+        notify('已将全部阻断项标为误报，现在直接点「通过并签收」即可');
       });
       root.querySelector('#wbCrToggleMissedBtn')?.addEventListener('click', () => {
         const wrap = root.querySelector('#wbCrMissedWrap');
@@ -2982,7 +2996,7 @@
             const det = root.querySelector('#wbCrFindingDetails');
             if (det) det.open = true;
             firstUnresolved.scrollIntoView({ behavior: 'smooth', block: 'center' });
-            notify('请先处理未决的阻断项（可点「✓ 全部阻断项判为误报」或选择「↩️ 打回修改」）');
+            notify('请先处理未决的阻断项（可点「全部阻断项判为误报」或选择「打回修改」）');
             return;
           }
         }
@@ -3011,7 +3025,7 @@
               const wrap = root.querySelector('#wbCrMissedWrap');
               if (wrap) wrap.style.display = 'block';
               fbForm.querySelector('#wbCrFeedbackNote')?.focus();
-              notify('请简要填写一句打回原因，或补充一条遗漏问题后再点「↩️ 打回修改」');
+              notify('请简要填写一句打回原因，或补充一条遗漏问题后再点「打回修改」');
               return;
             }
           } else if (submitterDec === 'comment') {
@@ -3039,9 +3053,9 @@
           crState.flashDecisionBanner = true;
           await loadCodeReviewView();
           if (submitterDec === 'request_changes') {
-            notify('↩️ 已打回修改：交付门禁已锁定，返工清单已同步至工单与 MCP v2');
+            notify('已打回修改：交付门禁已锁定，返工清单已同步至工单与 MCP v2');
           } else if (submitterDec === 'comment') {
-            notify('💬 备注已记录（不影响签收状态）');
+            notify('备注已记录（不影响签收状态）');
           } else {
             const latestDetail = crState.detail || {};
             const lr = latestDetail.review || {};
@@ -3063,13 +3077,13 @@
             const lCanDeliver = ld ? !!ld.gatePassed : Boolean(!lr.mergedAt && !lStale && !lr.supersededBy && !lUncovered && lr.verdict === 'pass' && lHasPeer && (lr.blocking || []).length === 0);
             if (lCanDeliver) {
               const modeAction = (ld && ld.deliveryMode === 'remote_pr') ? '提交并合并 PR' : '下载已签收 Patch';
-              notify('✅ 复核签收通过！交付门禁已解锁，可直接' + modeAction);
+              notify('复核签收通过！交付门禁已解锁，可直接' + modeAction);
             } else if (lUncovered || lr.verdict === 'unknown') {
-              notify('✓ 已记录你的复核意见；当前审查存在未覆盖批次，请点「🔄 补齐完整审查」后再放行');
+              notify('已记录你的复核意见；当前审查存在未覆盖批次，请点「补齐完整审查」后再放行');
             } else if (lReqPeer && !lSolo && !lHasPeer && lLogin && (lLogin === String(lr.writer || '').toLowerCase() || lLogin === String(lr.createdBy || '').toLowerCase())) {
-              notify('✓ 已记录作者自查；团队模式下需其他成员独立复核后解锁合并交付');
+              notify('已记录作者自查；团队模式下需其他成员独立复核后解锁合并交付');
             } else {
-              notify('✅ 人工复核签收已记录');
+              notify('人工复核签收已记录');
             }
           }
         } catch (err) {

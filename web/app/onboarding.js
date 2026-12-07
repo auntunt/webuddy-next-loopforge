@@ -1,5 +1,11 @@
 /* Webuddy 2.0 Zero-Friction Environment Hub (红绿灯一键环境中心) */
 (function () {
+  function ic(name, size) {
+    return typeof window !== 'undefined' && typeof window.wbIcon === 'function' ? window.wbIcon(name, size || 13) : '';
+  }
+  function dot(tone) {
+    return typeof window !== 'undefined' && typeof window.wbDot === 'function' ? window.wbDot(tone) : '';
+  }
   const envState = {
     overview: null,
     overviewError: '',
@@ -85,16 +91,16 @@
     }
     if (cli.probeStatus === 'ok') {
       const sec = cli.probeLatencyMs ? ' ' + (cli.probeLatencyMs / 1000).toFixed(1) + 's' : '';
-      return '<span class="wb-badge pass">✅ ' + esc(cli.id) + (cli.defaultModel ? ' (' + esc(cli.defaultModel) + ')' : '') + sec + '</span>';
+      return '<span class="wb-badge pass">' + ic('check-circle-2', 12) + ' ' + esc(cli.id) + (cli.defaultModel ? ' (' + esc(cli.defaultModel) + ')' : '') + sec + '</span>';
     }
     if (cli.probeStatus === 'auth_error' || cli.probeStatus === 'model_error' || cli.probeStatus === 'error') {
       const shortErr = cli.probeStatus === 'auth_error' ? '账号异常' : cli.probeStatus === 'model_error' ? '模型不可用' : '不可用';
-      return '<span class="wb-badge fail" title="' + esc(cli.probeError || '') + '">❌ ' + esc(cli.id) + ' · ' + shortErr + '</span>';
+      return '<span class="wb-badge fail" title="' + esc(cli.probeError || '') + '">' + ic('x-circle', 12) + ' ' + esc(cli.id) + ' · ' + shortErr + '</span>';
     }
     if (cli.probeStatus === 'probing') {
-      return '<span class="wb-badge info">⏳ ' + esc(cli.id) + ' 检测中</span>';
+      return '<span class="wb-badge info">' + ic('clock', 12) + ' ' + esc(cli.id) + ' 检测中</span>';
     }
-    return '<span class="wb-badge info">● ' + esc(cli.id) + '</span>';
+    return '<span class="wb-badge info">' + dot('info') + esc(cli.id) + '</span>';
   }
 
   function renderMachineCard(name, online, isDefault, runnerId, prof) {
@@ -102,7 +108,7 @@
     const tc = (prof && prof.toolchains) || {};
     const clis = ((prof && prof.clis) || []).filter(c => c.available);
     const hasErr = clis.some(c => c.probeStatus === 'auth_error' || c.probeStatus === 'model_error' || c.probeStatus === 'error');
-    const light = !online ? '⚪' : hasErr ? '🟡' : '🟢';
+    const lightTone = !online ? 'muted' : hasErr ? 'warn' : 'success';
 
     const oneLineSpec = prof
       ? (fmtGB(hw.memTotalMB) + ' 内存 · ' + (tc.docker && tc.docker.available ? 'Docker 正常' : '本地模式'))
@@ -110,7 +116,7 @@
 
     const errNotes = clis
       .filter(c => c.probeError)
-      .map(c => '<div style="font-size:12px;color:#dc2626;margin-top:6px">❌ ' + esc(c.id) + '：' + esc(c.probeError) + '</div>')
+      .map(c => '<div style="font-size:12px;color:#dc2626;margin-top:6px">' + ic('x-circle', 12) + ' ' + esc(c.id) + '：' + esc(c.probeError) + '</div>')
       .join('');
 
     const detailsHtml = prof
@@ -119,10 +125,10 @@
             '<span>CPU ' + esc(hw.cpuCores || '?') + ' 核</span>' +
             '<span>可用内存 ' + fmtGB(hw.memAvailMB) + '</span>' +
             '<span>可用磁盘 ' + esc(hw.diskAvailGB || '-') + 'G</span>' +
-            (tc.git && tc.git.available ? '<span>Git ✓</span>' : '') +
-            (tc.node && tc.node.available ? '<span>Node ✓</span>' : '') +
-            (tc.python && tc.python.available ? '<span>Python ✓</span>' : '') +
-            (tc.playwright && tc.playwright.available ? '<span>Playwright ✓</span>' : '') +
+            (tc.git && tc.git.available ? '<span>Git ' + ic('check', 11) + '</span>' : '') +
+            (tc.node && tc.node.available ? '<span>Node ' + ic('check', 11) + '</span>' : '') +
+            (tc.python && tc.python.available ? '<span>Python ' + ic('check', 11) + '</span>' : '') +
+            (tc.playwright && tc.playwright.available ? '<span>Playwright ' + ic('check', 11) + '</span>' : '') +
           '</div>' +
           clis.map(c => '<div style="font-size:12px;margin-top:4px"><code>' + esc(c.id) + '</code> ' + esc(c.gatewayUrl || c.authHint || '') + (c.models && c.models.length ? ' · 模型: ' + esc(c.models.slice(0, 5).join(', ')) : '') + '</div>').join('') +
         '</details>'
@@ -132,9 +138,9 @@
       '<div class="wb-panel" style="margin-bottom:10px">' +
         '<div class="wb-item-top" style="gap:8px;flex-wrap:wrap">' +
           '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">' +
-            '<span style="font-size:16px">' + light + '</span>' +
+            dot(lightTone) +
             '<b style="font-size:15px">' + esc(name) + '</b>' +
-            (isDefault ? '<span class="wb-badge pass">★ 默认</span>' : '') +
+            (isDefault ? '<span class="wb-badge pass">' + ic('star', 11) + ' 默认</span>' : '') +
             '<span style="font-size:12px;color:var(--muted,#6b7280)">' + esc(oneLineSpec) + '</span>' +
           '</div>' +
           '<div class="wb-actions">' +
@@ -205,16 +211,16 @@
         '<div>' +
           '<div style="font-size:17px;font-weight:700">' +
             (envState.overviewError
-              ? '🔴 环境读取失败'
+              ? (dot('danger') + '环境读取失败')
               : (ready || isZeroProject)
-                ? ((badCLIs > 0 || kbWarn) ? '🟡 基本可用（存在 ' + (badCLIs + (kbWarn ? 1 : 0)) + ' 项待修复提醒）' : (isZeroProject ? '🟢 云端助手已就绪，可直接开始对话' : '🟢 环境已就绪，可以直接干活'))
-                : '🟡 请先连接一台执行机器') +
+                ? ((badCLIs > 0 || kbWarn) ? (dot('warn') + '基本可用（存在 ' + (badCLIs + (kbWarn ? 1 : 0)) + ' 项待修复提醒）') : (isZeroProject ? (dot('success') + '云端助手已就绪，可直接开始对话') : (dot('success') + '环境已就绪，可以直接干活')))
+                : (dot('warn') + '请先连接一台执行机器')) +
           '</div>' +
           '<div class="wb-subtitle" style="margin-top:2px">' + (isZeroProject ? '无需配置本机环境 · 绑定首个项目或直接聊天即可开始' : ('在线机器 ' + onlineRunners.length + ' 台 · 已挂载项目 ' + (ov ? ov.importedRepos : 0) + ' 个 · 知识库服务' + esc(envState.mcp.detail))) + '</div>' +
         '</div>' +
         '<div class="wb-actions">' +
           ((!ov || ov.isAdmin !== false)
-            ? '<button type="button" class="button ghost" id="wbEnvProbeNow"' + (envState.probing ? ' disabled' : '') + '>' + (envState.probing ? '体检中…' : '⚡ 一键体检') + '</button>'
+            ? '<button type="button" class="button ghost" id="wbEnvProbeNow"' + (envState.probing ? ' disabled' : '') + '>' + (envState.probing ? '体检中…' : (ic('activity', 13) + ' 一键体检')) + '</button>'
             : '') +
           '<button type="button" class="button primary" data-ob-jump="collaboration">去工作台干活 →</button>' +
         '</div>' +
@@ -256,12 +262,12 @@
       ? '<div class="wb-panel" style="border-color:rgba(79,70,229,.45);background:linear-gradient(135deg,rgba(79,70,229,.08),rgba(16,185,129,.04))">' +
           '<div style="display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap">' +
             '<div>' +
-              '<div style="font-size:17px;font-weight:700">🚀 30 秒上手：只需 1 步即可开始干活</div>' +
+              '<div style="font-size:17px;font-weight:700">' + ic('play', 15) + ' 30 秒上手：只需 1 步即可开始干活</div>' +
               '<div class="wb-subtitle" style="margin-top:4px">无需先懂 SOP、Runner 或 MCP —— 粘贴一个 Git 链接、拖入代码/文档压缩包，或直接进工作台用大白话提需求即可（云端执行环境已默认就绪）。</div>' +
             '</div>' +
             '<div class="wb-actions">' +
-              '<button type="button" class="button primary" data-ob-jump="projects">⚡ 绑定首个代码/文档项目 →</button>' +
-              '<button type="button" class="button ghost" data-ob-jump="collaboration">💬 直接去工作台对话</button>' +
+              '<button type="button" class="button primary" data-ob-jump="projects">' + ic('folder-open', 13) + ' 绑定首个代码/文档项目 →</button>' +
+              '<button type="button" class="button ghost" data-ob-jump="collaboration">' + ic('message-square', 13) + ' 直接去工作台对话</button>' +
             '</div>' +
           '</div>' +
         '</div>'
@@ -271,11 +277,11 @@
       '<div class="wb-panel" style="border-color:rgba(91,140,255,.35);background:linear-gradient(135deg,rgba(91,140,255,.06),transparent)">' +
         '<div class="wb-item-top" style="margin-bottom:8px;flex-wrap:wrap;gap:8px">' +
           '<div>' +
-            '<h3 style="margin:0">⚡ 接入外部 AI 编程工具（Webuddy MCP v2 · 17 个原子工具）</h3>' +
+            '<h3 style="margin:0">' + ic('plug', 15) + ' 接入外部 AI 编程工具（Webuddy MCP v2 · 17 个原子工具）</h3>' +
             '<div class="wb-subtitle" style="margin-top:4px">支持 <b>Cursor</b>、<b>Claude Code</b>、<b>Codex</b>、<b>WorkBuddy</b>、<b>CodeBuddy</b>：云端分发知识图谱与需求，代码构建与本地测试留在个人电脑。</div>' +
           '</div>' +
           '<div class="wb-actions">' +
-            '<button type="button" class="button primary" data-ob-jump="guide">⚡ 30 秒一键生成接入配置 →</button>' +
+            '<button type="button" class="button primary" data-ob-jump="guide">' + ic('plug', 13) + ' 30 秒一键生成接入配置 →</button>' +
           '</div>' +
         '</div>' +
         '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12.5px;color:var(--muted,#64748b)">' +
@@ -299,7 +305,7 @@
         '<div class="wb-header">' +
           '<div><h1>环境接入</h1><p class="wb-subtitle">一键接入 Cursor / Claude Code / Codex（MCP v2），并挂载项目和切换执行机器。</p></div>' +
           '<div class="wb-actions">' +
-            '<button type="button" class="button primary" data-ob-jump="guide">⚡ 接入 MCP</button>' +
+            '<button type="button" class="button primary" data-ob-jump="guide">' + ic('plug', 13) + ' 接入 MCP</button>' +
             '<button type="button" class="button ghost" data-ob-jump="runners">+ 连接新电脑</button>' +
             '<button type="button" class="button ghost" id="wbEnvRefresh"' + (envState.loading ? ' disabled' : '') + '>' + (envState.loading ? '刷新中…' : '刷新') + '</button>' +
           '</div>' +
@@ -308,7 +314,7 @@
         zeroProjectHero +
         statusBanner +
         (isZeroProject
-          ? '<details class="wb-panel" style="cursor:pointer"><summary style="font-weight:600;font-size:14px">⚙️ 进阶配置（可选）：接入外部 IDE MCP / 连接个人执行机（macOS · Linux · Windows）</summary><div style="margin-top:12px">' + advancedSection + '</div></details>'
+          ? '<details class="wb-panel" style="cursor:pointer"><summary style="font-weight:600;font-size:14px">' + ic('settings', 14) + ' 进阶配置（可选）：接入外部 IDE MCP / 连接个人执行机（macOS · Linux · Windows）</summary><div style="margin-top:12px">' + advancedSection + '</div></details>'
           : advancedSection) +
 
         (unimportedMCPs.length

@@ -518,7 +518,7 @@ function openRunnerCLIConfigModal(runner,runtime){
     panel.innerHTML=`
       <div data-cfg-status style="padding:10px 12px;border-radius:8px;background:var(--surface-2,#f6f7f9);border:1px solid var(--line,#e4e7ec);line-height:1.5;">正在读取测试机当前 ${escapeHTML(label)} 配置…</div>
       <div data-cfg-sync-box hidden style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 12px;border-radius:8px;background:rgba(37,99,235,0.06);border:1px solid rgba(37,99,235,0.22);">
-        <div style="min-width:0;"><b style="display:block;color:var(--ink,#111827);">⚡ 主控同源网关一键下发</b><small data-cfg-sync-desc style="color:var(--muted,#667085);"></small></div>
+        <div style="min-width:0;"><b style="display:block;color:var(--ink,#111827);">${window.wbIcon?wbIcon('plug',13):''}主控同源网关一键下发</b><small data-cfg-sync-desc style="color:var(--muted,#667085);"></small></div>
         <button type="button" class="button primary small" data-cfg-sync-btn style="white-space:nowrap;">一键从主控同步</button>
       </div>
       <div data-cfg-official-box hidden style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 12px;border-radius:8px;background:var(--surface-2,#f6f7f9);border:1px dashed var(--line,#d0d5dd);">
@@ -570,8 +570,8 @@ function openRunnerCLIConfigModal(runner,runtime){
       keyInput.placeholder=st.tokenMasked?`已配置（${st.tokenMasked}），留空保持不变`:'填写网关访问令牌';
       const modelsPreview=(st.discoveredModels||[]).slice(0,8).join(', ')+((st.discoveredModels||[]).length>8?` 等 ${st.discoveredModels.length} 个`:'');
       const conflictHtml=st.conflictingAuth
-        ?'<div style="color:#b42318;margin-top:4px;">⚠️ 检测到残留官方 OAuth 登录文件，建议点击保存或一键同步完成清理。</div>'
-        :(st.clearedAuthBackup?`<div style="color:#027a48;margin-top:4px;">✓ 已自动备份隔离冲突登录文件</div>`:'');
+        ?`<div style="color:#b42318;margin-top:4px;">${window.wbIcon?wbIcon('alert-triangle',13):''}检测到残留官方 OAuth 登录文件，建议点击保存或一键同步完成清理。</div>`
+        :(st.clearedAuthBackup?`<div style="color:#027a48;margin-top:4px;">${window.wbIcon?wbIcon('check',13):''}已自动备份隔离冲突登录文件</div>`:'');
       if(st.hasCustomAuth){
         statusEl.innerHTML=`<div><b>当前模式：</b>自定义网关 <code>${escapeHTML(st.gatewayName||'custom')}</code> · 默认模型 <code>${escapeHTML(st.model||'默认')}</code> · 令牌 <code>${escapeHTML(st.tokenMasked||'未设')}</code></div>${modelsPreview?`<div style="color:var(--muted,#667085);margin-top:2px;">已核验可用模型：${escapeHTML(modelsPreview)}</div>`:''}${conflictHtml}`;
         officialBox.hidden=false;officialBox.style.display='flex';

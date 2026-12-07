@@ -23,10 +23,10 @@ function renderTenantSwitcher(){
   const tenants=state.data?.tenants||[];
   const activeId=state.data?.activeTenantId||'default';
   if(!tenants.length){
-    sw.innerHTML='<option value="default">🏢 默认团队空间</option>';
+    sw.innerHTML='<option value="default">默认团队空间</option>';
     return;
   }
-  sw.innerHTML=tenants.map(t=>`<option value="${escapeHTML(t.id)}" ${t.id===activeId?'selected':''}>🏢 ${escapeHTML(t.name)}</option>`).join('')+'<option value="__manage__">⚙ 管理 / 创建团队…</option>';
+  sw.innerHTML=tenants.map(t=>`<option value="${escapeHTML(t.id)}" ${t.id===activeId?'selected':''}>${escapeHTML(t.name)}</option>`).join('')+'<option value="__manage__">管理 / 创建团队…</option>';
   window.enhanceSelect?.(sw);
   if(!sw._tenantBound){
     sw._tenantBound=true;
@@ -72,7 +72,7 @@ function clarificationNeedsConfirm(i){
 }
 function userCombobox(name,selected,emptyLabel='请选择用户',attributes=''){
   const current=userById(selected),label=current?userDisplay(current):emptyLabel;
-  const options=(state.data.users||[]).map(u=>`<button type="button" class="user-combobox-option${Number(u.id)===Number(selected)?' selected':''}" data-user-option="${u.id}" data-search="${escapeHTML(`${u.loginName||''} ${u.chineseName||''}`.toLowerCase())}"><span>${escapeHTML(userDisplay(u))}</span>${Number(u.id)===Number(selected)?'<i>✓</i>':''}</button>`).join('');
+  const options=(state.data.users||[]).map(u=>`<button type="button" class="user-combobox-option${Number(u.id)===Number(selected)?' selected':''}" data-user-option="${u.id}" data-search="${escapeHTML(`${u.loginName||''} ${u.chineseName||''}`.toLowerCase())}"><span>${escapeHTML(userDisplay(u))}</span>${Number(u.id)===Number(selected)?(window.wbIcon?'<i>'+wbIcon('check',12)+'</i>':''):''}</button>`).join('');
   return `<div class="user-combobox" data-user-combobox><input type="hidden" name="${escapeHTML(name)}" value="${selected?escapeHTML(String(selected)):''}" ${attributes}><button type="button" class="user-combobox-trigger" data-user-combobox-trigger aria-haspopup="listbox" aria-expanded="false"><span>${escapeHTML(label)}</span><i>⌄</i></button><div class="user-combobox-panel" data-user-combobox-panel hidden><input type="search" data-user-combobox-search placeholder="搜索中文名 / 英文名" autocomplete="off"><div class="user-combobox-options" role="listbox">${options}</div><p class="user-combobox-empty" hidden>没有匹配的用户</p></div></div>`;
 }
 function bindUserSearches(root=document){
@@ -85,7 +85,7 @@ function bindUserSearches(root=document){
     panel.onclick=e=>e.stopPropagation();search.onclick=e=>e.stopPropagation();
     const filterUserOpts=()=>{const query=search.value.trim().toLowerCase();let visible=0;box.querySelectorAll('[data-user-option]').forEach(option=>{option.hidden=Boolean(query&&!String(option.dataset.search||'').includes(query));if(!option.hidden)visible++});empty.hidden=visible>0};
     search.oninput=typeof window.debounceSearch==='function'?window.debounceSearch(filterUserOpts):filterUserOpts;
-    box.querySelectorAll('[data-user-option]').forEach(option=>option.onclick=e=>{e.stopPropagation();value.value=option.dataset.userOption;trigger.querySelector('span').textContent=option.querySelector('span').textContent;box.querySelectorAll('[data-user-option]').forEach(o=>{const selected=o===option;o.classList.toggle('selected',selected);o.setAttribute('aria-selected',String(selected));o.querySelector('i')?.remove();if(selected){const mark=document.createElement('i');mark.textContent='✓';o.append(mark)}});const avatar=box.closest('.member-row')?.querySelector('.member-avatar'),user=userById(value.value);if(avatar)avatar.innerHTML=userAvatarHTML(user,48);value.dispatchEvent(new Event('change',{bubbles:true}));close()});
+    box.querySelectorAll('[data-user-option]').forEach(option=>option.onclick=e=>{e.stopPropagation();value.value=option.dataset.userOption;trigger.querySelector('span').textContent=option.querySelector('span').textContent;box.querySelectorAll('[data-user-option]').forEach(o=>{const selected=o===option;o.classList.toggle('selected',selected);o.setAttribute('aria-selected',String(selected));o.querySelector('i')?.remove();if(selected){const mark=document.createElement('i');if(window.wbIcon){mark.innerHTML=wbIcon('check',12)}else{mark.textContent=''}o.append(mark)}});const avatar=box.closest('.member-row')?.querySelector('.member-avatar'),user=userById(value.value);if(avatar)avatar.innerHTML=userAvatarHTML(user,48);value.dispatchEvent(new Event('change',{bubbles:true}));close()});
     box.addEventListener('keydown',e=>{if(e.key==='Escape')close()});
   });
 }

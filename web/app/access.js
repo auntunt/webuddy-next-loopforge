@@ -12,7 +12,7 @@ function accessMcpClientSpec(client,base,token){
   let cursorDeeplink = '';
   try { cursorDeeplink = 'cursor://anysphere.cursor-deeplink/mcp/install?name=webuddy&config=' + encodeURIComponent(btoa(JSON.stringify(cursorCfg))); } catch (_) {}
   const specs={
-    cursor:{label:'Cursor',location:'点上方一键安装（或写入 ~/.cursor/mcp.json）',codeTitle:'mcp.json',code:json,installUrl:cursorDeeplink,installLabel:'⚡ 一键安装到 Cursor',verify:'安装后在 Cursor 设置的 MCP 列表里看到 webuddy 亮绿即可'},
+    cursor:{label:'Cursor',location:'点上方一键安装（或写入 ~/.cursor/mcp.json）',codeTitle:'mcp.json',code:json,installUrl:cursorDeeplink,installLabel:'一键安装到 Cursor',verify:'安装后在 Cursor 设置的 MCP 列表里看到 webuddy 亮绿即可'},
     workbuddy:{label:'WorkBuddy',location:'WorkBuddy MCP 配置',codeTitle:'mcp.json',code:json,verify:'在 WorkBuddy MCP 面板确认 webuddy 已连接'},
     claude:{label:'Claude Code',location:'复制这一行到终端回车即可',codeTitle:'一行终端命令',code:`claude mcp add --transport http --scope user webuddy ${endpoint} --header "Authorization: Bearer ${token}"`,verify:'运行 claude mcp list 确认 webuddy 已连接'},
     codebuddy:{label:'CodeBuddy',location:'CodeBuddy 用户级 MCP 配置',codeTitle:'mcp.json',code:json,verify:'在 CodeBuddy 的 MCP 管理页确认 webuddy 已连接'},
@@ -165,7 +165,7 @@ function accessTokenSetupHTML(token){
         </div>
         <pre id="token-mcp-snippet" style="margin:8px 0;padding:10px 12px;border-radius:8px;background:#0f172a;color:#e2e8f0;font-size:11.5px;line-height:1.45;max-height:150px;overflow:auto;text-align:left;width:100%;white-space:pre;"></pre>
         <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center;width:100%;">
-          <a id="token-install-deeplink" class="button primary" href="#" style="display:none;text-decoration:none">⚡ 一键安装到 Cursor</a>
+          <a id="token-install-deeplink" class="button primary" href="#" style="display:none;text-decoration:none">${window.wbIcon?wbIcon('plug',13):''}一键安装到 Cursor</a>
           <button type="button" class="button primary" data-copy-revealed-config>${huiIcon('copy')}一键复制配置 / 命令</button>
           <button type="button" class="button ghost" data-copy-revealed-prompt>${huiIcon('copy')}复制给 AI 帮我配好</button>
         </div>
@@ -212,7 +212,7 @@ function bindAccessTokenSetup(panel,token){
     if (dlBtn) {
       if (spec.installUrl) {
         dlBtn.href = spec.installUrl;
-        dlBtn.textContent = spec.installLabel || '⚡ 一键安装';
+        dlBtn.innerHTML = (window.wbIcon?wbIcon('plug',13):'') + escapeHTML(spec.installLabel || '一键安装');
         dlBtn.style.display = 'inline-flex';
       } else {
         dlBtn.style.display = 'none';
@@ -281,8 +281,8 @@ function renderAccessTokens(openCreate=false){
   const preConnectHero = reveal ? '' : `<section class="access-card" style="margin-bottom:14px;padding:16px 18px;border:1px solid rgba(91,140,255,.35);border-radius:12px;background:linear-gradient(135deg,rgba(91,140,255,.07),transparent)">
     <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:12px">
       <div>
-        <h2 style="margin:0 0 4px;font-size:16px">⚡ 3 步接入 Webuddy MCP</h2>
-        <p style="margin:0;font-size:13px;color:var(--muted,#64748b)">① 选好你要接入的 AI 工具 → ② 点下方「⚡ 一键生成接入配置」→ ③ Cursor 点一键安装，Claude Code / Codex 复制一行命令回车即可。</p>
+        <h2 style="margin:0 0 4px;font-size:16px">${window.wbIcon?wbIcon('plug',15):''}3 步接入 Webuddy MCP</h2>
+        <p style="margin:0;font-size:13px;color:var(--muted,#64748b)">1) 选好你要接入的 AI 工具 → 2) 点下方「一键生成接入配置」→ 3) Cursor 点一键安装，Claude Code / Codex 复制一行命令回车即可。</p>
       </div>
       <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:12px">
         <span style="color:var(--muted,#64748b)">接入地址：</span>
@@ -300,7 +300,7 @@ function renderAccessTokens(openCreate=false){
   const form = `<form id="accessTokenForm" class="token-create-form" style="display:flex;flex-direction:column;gap:10px">
     <div style="display:flex;gap:10px;align-items:flex-end;flex-wrap:wrap">
       <label style="flex:1;min-width:220px">密钥名称（已自动填好，可直接点右侧按钮）<input class="input" name="name" required maxlength="128" value="${escapeHTML(defaultTokenName)}" placeholder="例如：我的 Cursor 密钥"></label>
-      <button type="submit" class="button ${reveal ? 'ghost' : 'primary'}">⚡ 一键生成接入配置</button>
+      <button type="submit" class="button ${reveal ? 'ghost' : 'primary'}">${window.wbIcon?wbIcon('plug',13):''}一键生成接入配置</button>
     </div>
     <details style="font-size:12.5px;color:var(--muted,#64748b)">
       <summary style="cursor:pointer;user-select:none">高级选项（默认：全部可见项目 · 完整协作 · 90 天）</summary>
@@ -327,7 +327,7 @@ function renderAccessTokens(openCreate=false){
         <h2 id="token-list-title">我的访问密钥</h2>
         <span>${activeCount} 个可用</span>
       </div>
-      <div class="token-list">${rows || '<div class="token-empty">还没有访问密钥，点击上方「⚡ 一键生成接入配置」即可接入 Cursor / Claude Code / Codex。</div>'}</div>
+      <div class="token-list">${rows || '<div class="token-empty">还没有访问密钥，点击上方「一键生成接入配置」即可接入 Cursor / Claude Code / Codex。</div>'}</div>
       ${reveal ? `<details class="token-create-more"><summary class="button ghost small">${huiIcon('plus')}创建新密钥</summary>${form}</details>` : ''}
     </section>`;
   if(reveal) bindAccessTokenSetup(body.querySelector('.token-reveal'),state.revealedToken);
@@ -377,7 +377,7 @@ function commandCatalog(){
   const sops=catalogWorkflows().map(w=>({kind:'SOP',title:w.name,meta:`${w.status==='published'?'已发布':'草稿'} · ${w.nodes?.length||0} 个节点`,action:()=>{state.workflow=clone(w);state.selectedNode=null;switchView('flow')}}));
   const agents=(state.data.agents||[]).map(a=>({kind:'Agent',title:a.name,meta:a.description||a.id,action:()=>{switchView('agents');openAgentWizard(a)}}));
   const actions=[
-    {kind:'操作',title:'⚡ 接入 MCP（Cursor / Claude Code / Codex）',meta:'一键生成 /mcp/v2 配置与命令',action:()=>switchView('guide')},
+    {kind:'操作',title:'接入 MCP（Cursor / Claude Code / Codex）',meta:'一键生成 /mcp/v2 配置与命令',action:()=>switchView('guide')},
     {kind:'操作',title:'新建 SOP',meta:'创建流程草稿',action:openSOPWizard},
   ];
   return [...actions,...pages,...issues,...runs,...sops,...agents];

@@ -920,7 +920,7 @@ html[data-theme="dark"] .canvas{background-color:var(--bg)}
     padding: 0 24px 0 8px;
   }
   .ai-launch b {
-    display: none !important; /* 隐藏文字，保留高质感 ✦ 图标按钮 */
+    display: none !important; /* 隐藏文字，保留图标按钮 */
   }
   .ai-launch {
     padding: 0;

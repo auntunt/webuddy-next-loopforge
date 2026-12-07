@@ -1190,11 +1190,11 @@ function runGitHubPRControlHTML(r,ctx){
   const cachedUrl=(state.runPRUrls&&state.runPRUrls[r.id])||ctx?.issue?.deliveryMrUrl||'';
   if(cachedUrl&&cachedUrl.includes('/pull/')){
     const prNo=cachedUrl.split('/pull/')[1]?.split(/[?#]/)[0]||'';
-    return `<a class="button primary small" href="${escapeHTML(cachedUrl)}" target="_blank" rel="noopener" data-github-pr-link>🔗 查看 GitHub PR${prNo?' #'+escapeHTML(prNo):''}</a>`;
+    return `<a class="button primary small" href="${escapeHTML(cachedUrl)}" target="_blank" rel="noopener" data-github-pr-link>${window.wbIcon?wbIcon('external-link',13):''} 查看 GitHub PR${prNo?' #'+escapeHTML(prNo):''}</a>`;
   }
   const hasPatch=(r.artifacts||[]).some(a=>a&&(a.name==='repository-patch'||String(a.path||'').endsWith('.patch')||String(a.name||'').endsWith('.patch')));
   if(!hasPatch||!['succeeded','failed','waiting'].includes(r.status))return '';
-  return `<button type="button" class="button primary small" data-create-github-pr="${escapeHTML(r.id)}">🚀 推送分支并创建 GitHub PR</button>`;
+  return `<button type="button" class="button primary small" data-create-github-pr="${escapeHTML(r.id)}">${window.wbIcon?wbIcon('git-pull-request',13):''} 推送分支并创建 GitHub PR</button>`;
 }
 async function createRunGitHubPR(runId,btn){
   if(!runId||btn?.disabled)return;
@@ -1344,32 +1344,32 @@ function deliveryReviewSummaryCardHTML(r,ctx,runProject){
   const isGitHubRepo=r.repository?.provider==='github'||String(r.repository?.cloneUrl||'').includes('github.com');
   const hasNonEmptyPatch=Boolean(patchArtifact&&(Number(patchArtifact.size)||0)>32);
   const prFailed=!isHttpPR&&!!prFailedEv;
-  const releaseBadge=releaseUrl?`<a class="button ghost small" href="${escapeHTML(releaseUrl)}" target="_blank" rel="noopener noreferrer">🏷 查看已发版 Release</a>`:'';
+  const releaseBadge=releaseUrl?`<a class="button ghost small" href="${escapeHTML(releaseUrl)}" target="_blank" rel="noopener noreferrer">${window.wbIcon?wbIcon('tag',13):''} 查看已发版 Release</a>`:'';
   const revertAction=revertPrUrl
-    ? `<a class="button ghost small" href="${escapeHTML(revertPrUrl)}" target="_blank" rel="noopener noreferrer">⏪ 查看回滚 PR</a>`
-    : `<button type="button" class="button ghost small" data-revert-github-pr="${escapeHTML(r.id)}" title="若合并上线后发现问题，一键生成 Revert PR 回滚">⏪ 一键回滚 PR</button>`;
+    ? `<a class="button ghost small" href="${escapeHTML(revertPrUrl)}" target="_blank" rel="noopener noreferrer">${window.wbIcon?wbIcon('rotate-ccw',13):''} 查看回滚 PR</a>`
+    : `<button type="button" class="button ghost small" data-revert-github-pr="${escapeHTML(r.id)}" title="若合并上线后发现问题，一键生成 Revert PR 回滚">${window.wbIcon?wbIcon('rotate-ccw',13):''} 一键回滚 PR</button>`;
   const prAction=isHttpPR
-    ? (`<a class="button ${prMerged?'ghost':'primary'} small" href="${escapeHTML(prUrl)}" target="_blank" rel="noopener noreferrer">🔗 ${prMerged?'查看已合入 PR':'查看并审阅 GitHub PR'}${prNum?' #'+escapeHTML(prNum):''}</a>`
+    ? (`<a class="button ${prMerged?'ghost':'primary'} small" href="${escapeHTML(prUrl)}" target="_blank" rel="noopener noreferrer">${window.wbIcon?wbIcon('external-link',13):''} ${prMerged?'查看已合入 PR':'查看并审阅 GitHub PR'}${prNum?' #'+escapeHTML(prNum):''}</a>`
       + (!prMerged
-        ? `<button type="button" class="button primary small" data-merge-github-pr="${escapeHTML(r.id)}">✅ 一键合入 PR${prNum?' #'+escapeHTML(prNum):''}</button><button type="button" class="button ghost small" data-merge-release-pr="${escapeHTML(r.id)}" title="可选功能：合入 PR 后自动创建 GitHub Release 并生成版本说明">🚀 合入并自动发版</button>`
-        : `<span class="callout-badge" style="background:#059669;color:#fff">✅ PR 已合入</span>${releaseBadge}${revertAction}`))
+        ? `<button type="button" class="button primary small" data-merge-github-pr="${escapeHTML(r.id)}">${window.wbIcon?wbIcon('git-merge',13):''} 一键合入 PR${prNum?' #'+escapeHTML(prNum):''}</button><button type="button" class="button ghost small" data-merge-release-pr="${escapeHTML(r.id)}" title="可选功能：合入 PR 后自动创建 GitHub Release 并生成版本说明">${window.wbIcon?wbIcon('tag',13):''} 合入并自动发版</button>`
+        : `<span class="callout-badge" style="background:#059669;color:#fff">${window.wbIcon?wbIcon('git-merge',12):''} PR 已合入</span>${releaseBadge}${revertAction}`))
     : (isGitHubRepo&&hasNonEmptyPatch
-      ? `<button type="button" class="button primary small" data-create-github-pr="${escapeHTML(r.id)}">${prFailed?'🔄 重试创建 GitHub PR':'🚀 一键创建 GitHub PR'}</button>`
+      ? `<button type="button" class="button primary small" data-create-github-pr="${escapeHTML(r.id)}">${prFailed?((window.wbIcon?wbIcon('refresh-cw',13):'')+' 重试创建 GitHub PR'):((window.wbIcon?wbIcon('git-pull-request',13):'')+' 一键创建 GitHub PR')}</button>`
       : (prMerged
-        ? '<span class="callout-badge" style="background:#059669;color:#fff">✅ 补丁已交付闭环</span>'
-        : (issue?.id&&hasNonEmptyPatch?`<button type="button" class="button primary small" data-mark-patch-delivered="${escapeHTML(r.id)}">✅ 确认补丁已合入闭环</button>`:'')));
-  const reportBtn=latestReport?`<button type="button" class="button ghost small" data-artifact="${escapeHTML(latestReport.id)}">📄 审阅交付报告 (${escapeHTML(latestReport.path||latestReport.name)})</button>`:'';
+        ? `<span class="callout-badge" style="background:#059669;color:#fff">${window.wbIcon?wbIcon('check',12):''} 补丁已交付闭环</span>`
+        : (issue?.id&&hasNonEmptyPatch?`<button type="button" class="button primary small" data-mark-patch-delivered="${escapeHTML(r.id)}">${window.wbIcon?wbIcon('check',13):''} 确认补丁已合入闭环</button>`:'')));
+  const reportBtn=latestReport?`<button type="button" class="button ghost small" data-artifact="${escapeHTML(latestReport.id)}">${window.wbIcon?wbIcon('file-text',13):''} 审阅交付报告 (${escapeHTML(latestReport.path||latestReport.name)})</button>`:'';
   const diffBtn=(runWorkspaceWasCleaned(r)&&patchArtifact)
-    ? `<button type="button" class="button ghost small" data-artifact="${escapeHTML(patchArtifact.id)}">🔍 查看代码 Diff</button>`
-    : `<button type="button" class="button ghost small" data-jump-run-tab="workspace">🔍 查看代码 Diff</button>`;
-  const kbBtn=`<button type="button" class="button ghost small" data-open-delivery-kb="${escapeHTML(runProject?.id||r.executionContext?.projectId||'')}">📚 查看知识沉淀</button>`;
-  const groupBtn=issue?.id?`<button type="button" class="button ghost small" data-open-delivery-group="${escapeHTML(issue.id)}">💬 团队群聊协作</button>`:'';
+    ? `<button type="button" class="button ghost small" data-artifact="${escapeHTML(patchArtifact.id)}">${window.wbIcon?wbIcon('code-2',13):''} 查看代码 Diff</button>`
+    : `<button type="button" class="button ghost small" data-jump-run-tab="workspace">${window.wbIcon?wbIcon('code-2',13):''} 查看代码 Diff</button>`;
+  const kbBtn=`<button type="button" class="button ghost small" data-open-delivery-kb="${escapeHTML(runProject?.id||r.executionContext?.projectId||'')}">${window.wbIcon?wbIcon('book-open',13):''} 查看知识沉淀</button>`;
+  const groupBtn=issue?.id?`<button type="button" class="button ghost small" data-open-delivery-group="${escapeHTML(issue.id)}">${window.wbIcon?wbIcon('message-square',13):''} 团队群聊协作</button>`:'';
   const issueCell=issue?.id
     ? `<div><strong class="callout-label">关联需求</strong><p class="callout-text" style="margin:2px 0 0"><button type="button" class="link-btn" data-open-delivery-issue="${escapeHTML(issue.id)}" style="padding:0;border:0;background:none;color:var(--accent,#4f46e5);font-weight:600;cursor:pointer;text-align:left">${escapeHTML((issue.key||('#'+issue.number))+' · '+(issue.title||'查看需求详情'))}</button></p></div>`
     : '';
   const autonomyPill=prFailed
     ? '<span class="callout-badge failed">PR 待重试</span>'
-    : (runProject?.fullAutonomy?'<span class="callout-badge" style="background:#059669;color:#fff">🤖 全托管托底交付</span>':'<span class="callout-badge" style="background:#059669;color:#fff">执行完成</span>');
+    : (runProject?.fullAutonomy?`<span class="callout-badge" style="background:#059669;color:#fff">${window.wbIcon?wbIcon('shield-check',12):''} 全托管托底交付</span>`:'<span class="callout-badge" style="background:#059669;color:#fff">执行完成</span>');
   const headline=prFailed
     ? 'SOP 执行已完成，但自动创建 GitHub PR 失败（补丁已安全保存，可一键重试）'
     : (prUrl
@@ -1451,7 +1451,7 @@ function renderRunDetail(r){
   if(deliveryReviewCard)host.querySelector('.run-detail-header')?.insertAdjacentHTML('afterend',deliveryReviewCard);
   if(pg.child){const note=`<p class="child-sop-trace-note">这是 SOP 节点，下面显示的是子 SOP 运行 <code>${escapeHTML(pg.runId.slice(-12))}</code> 全部节点的内容。</p>`;host.querySelectorAll('.trace-section>.section-heading,.worker-log-section>.section-heading').forEach(h=>h.insertAdjacentHTML('afterend',note))}
   const runMeta=host.querySelector('.run-header-meta');
-  const autonomyChip=runProject?.fullAutonomy?'<span class="run-meta-chip" style="background:rgba(16,185,129,.12);color:#047857;border-color:rgba(16,185,129,.35)" title="AI 自动处理常规确认、异常自愈与缺陷返工；您随时可暂停、取消或补充指令介入">🤖 全托管自愈已开启</span>':'';
+  const autonomyChip=runProject?.fullAutonomy?`<span class="run-meta-chip" style="background:rgba(16,185,129,.12);color:#047857;border-color:rgba(16,185,129,.35)" title="AI 自动处理常规确认、异常自愈与缺陷返工；您随时可暂停、取消或补充指令介入">${window.wbIcon?wbIcon('shield-check',12):''} 全托管自愈已开启</span>`:'';
   if(runMeta)runMeta.insertAdjacentHTML('beforeend',`${autonomyChip}${taskTriggerBadge(ctx.task)}<span class="run-meta-chip">Sandbox <code>${escapeHTML(r.sandboxId||'—')}</code></span>`);
   const nodeSandbox=host.querySelector('.runtime-details span:first-child');if(nodeSandbox)nodeSandbox.remove();
   // Linear / T3 Code 2-column structural layout: clean open primary canvas on left, sticky properties inspector on right.
@@ -1755,8 +1755,8 @@ async function previewArtifact(run,artifactId){
           <div class="artifact-toolbar-left">
             ${isMd ? `
               <div class="artifact-view-mode">
-                <button type="button" class="artifact-mode-btn ${viewMode==='preview'?'active':''}" data-mode="preview">📖 渲染预览</button>
-                <button type="button" class="artifact-mode-btn ${viewMode==='source'?'active':''}" data-mode="source">📄 源码</button>
+                <button type="button" class="artifact-mode-btn ${viewMode==='preview'?'active':''}" data-mode="preview">${window.wbIcon?wbIcon('book-open',13):''} 渲染预览</button>
+                <button type="button" class="artifact-mode-btn ${viewMode==='source'?'active':''}" data-mode="source">${window.wbIcon?wbIcon('file-code-2',13):''} 源码</button>
               </div>
             ` : ''}
             <div class="artifact-evidence-badges">
@@ -1765,8 +1765,8 @@ async function previewArtifact(run,artifactId){
             </div>
           </div>
           <div class="artifact-toolbar-right">
-            <button type="button" class="button ghost small" data-copy-artifact>📋 复制内容</button>
-            <button type="button" class="button ghost small" data-download-artifact>⬇ 下载文件</button>
+            <button type="button" class="button ghost small" data-copy-artifact>${window.wbIcon?wbIcon('copy',13):''} 复制内容</button>
+            <button type="button" class="button ghost small" data-download-artifact>${window.wbIcon?wbIcon('download',13):''} 下载文件</button>
           </div>
         </div>
         <div class="artifact-body">

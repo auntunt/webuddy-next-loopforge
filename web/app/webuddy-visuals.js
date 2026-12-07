@@ -275,13 +275,13 @@
         const cardsHTML = sortedModPages.map(p => {
           const isStale = Boolean(p && p.stale);
           const isDone = isPageAnalyzed(p);
-          const displayStatus = isStale ? '⚠️ 需更新' : (p.status === '已确认' ? '已确认' : (isDone ? p.status : '未分析'));
+          const displayStatus = isStale ? '需更新' : (p.status === '已确认' ? '已确认' : (isDone ? p.status : '未分析'));
           const badgeCls = isStale ? 'unknown' : (p.status === '已确认' ? 'pass' : isDone ? 'info' : '');
           const badgeStyle = !isDone && !isStale ? 'background:#f1f5f9;color:#64748b' : '';
           return (
             '<div class="wb-finding-card" data-mod-open="' + esc(p.path) + '" data-mod-page-id="' + esc(p.pageId || '') + '" data-mod-status="' + esc(p.status || '') + '" style="cursor:pointer;display:flex;flex-direction:column;gap:6px;padding:12px 14px;border-color:' + (isStale ? 'rgba(245,158,11,0.55)' : isDone ? 'rgba(34,197,94,0.45)' : 'var(--line,#e2e8f0)') + ';background:' + (isStale ? 'linear-gradient(180deg,rgba(245,158,11,0.08) 0%,var(--surface,#fff) 100%)' : isDone ? 'linear-gradient(180deg,rgba(34,197,94,0.08) 0%,var(--surface,#fff) 100%)' : 'var(--surface,#fff)') + '">' +
               '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px">' +
-                '<strong style="font-size:13.5px;color:var(--fg,#0f172a)">' + (isStale ? '⚠️ ' : isDone ? '✅ ' : '📄 ') + esc(p.title || p.name || p.path) + '</strong>' +
+                '<strong style="font-size:13.5px;color:var(--fg,#0f172a)">' + (window.wbIcon ? wbIcon(isStale ? 'alert-triangle' : isDone ? 'check-circle-2' : 'file-text', 13) + ' ' : '') + esc(p.title || p.name || p.path) + '</strong>' +
                 '<span class="wb-badge ' + badgeCls + '" style="' + badgeStyle + '">' + esc(displayStatus) + '</span>' +
               '</div>' +
               (isDone || (isStale && p.summary) ? '<div style="font-size:12.5px;color:var(--muted,#334155);line-height:1.5">' + esc(p.summary) + '</div>' : '<div style="font-size:12px;color:var(--muted,#94a3b8)">尚未分析，点击上方「后台继续分析」自动生成带源码证据的业务说明</div>') +
@@ -295,7 +295,7 @@
         const auxDocsHTML = (moduleOnlyPages.length > 0 && auxDocs.length > 0)
           ? '<div style="margin-top:12px;padding-top:10px;border-top:1px dashed var(--line,#e2e8f0);display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12px;color:#64748b">' +
               '<span>辅助知识页：</span>' +
-              auxDocs.map(p => '<button type="button" class="button ghost small" data-mod-open="' + esc(p.path) + '" data-mod-page-id="' + esc(p.pageId || '') + '" data-mod-status="' + esc(p.status || '') + '">📄 ' + esc(p.title || p.name || p.path) + '</button>').join('') +
+              auxDocs.map(p => '<button type="button" class="button ghost small" data-mod-open="' + esc(p.path) + '" data-mod-page-id="' + esc(p.pageId || '') + '" data-mod-status="' + esc(p.status || '') + '">' + (window.wbIcon ? wbIcon('file-text', 12) + ' ' : '') + esc(p.title || p.name || p.path) + '</button>').join('') +
             '</div>'
           : '';
 
@@ -307,7 +307,7 @@
                 '<p class="wb-subtitle" style="margin:3px 0 0">点击任意模块卡片可查看完整业务说明与真实源码 file:line 证据。</p>' +
               '</div>' +
               '<div class="wb-actions">' +
-                '<button type="button" class="button primary small" id="wbModBgUpdateBtn">🚀 后台继续分析 3 页（不阻塞）</button>' +
+                '<button type="button" class="button primary small" id="wbModBgUpdateBtn">' + (window.wbIcon ? wbIcon('play', 12) + ' ' : '') + '后台继续分析 3 页（不阻塞）</button>' +
               '</div>' +
             '</div>' +
             '<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:10px">' +
@@ -350,11 +350,11 @@
               const r = await fetch(url, { credentials: 'same-origin' });
               const d = await r.json();
               const confirmBtn = pageId && pageStatus !== '已确认'
-                ? '<button type="button" class="button primary small" id="wbModDocConfirm" data-page-id="' + esc(pageId) + '">✓ 人工确认此页知识</button>'
+                ? '<button type="button" class="button primary small" id="wbModDocConfirm" data-page-id="' + esc(pageId) + '">' + (window.wbIcon ? wbIcon('check', 12) + ' ' : '') + '人工确认此页知识</button>'
                 : (pageStatus === '已确认' ? '<span class="wb-badge pass">已人工确认</span>' : '');
               viewer.innerHTML =
                 '<div class="wb-panel">' +
-                  '<div class="wb-item-top" style="margin-bottom:8px;gap:8px;flex-wrap:wrap"><strong>📄 ' + esc(docPath) + '</strong><div style="display:flex;align-items:center;gap:8px">' + confirmBtn + '<button type="button" class="button ghost small" id="wbModDocClose">关闭</button></div></div>' +
+                  '<div class="wb-item-top" style="margin-bottom:8px;gap:8px;flex-wrap:wrap"><strong>' + (window.wbIcon ? wbIcon('file-text', 13) + ' ' : '') + esc(docPath) + '</strong><div style="display:flex;align-items:center;gap:8px">' + confirmBtn + '<button type="button" class="button ghost small" id="wbModDocClose">关闭</button></div></div>' +
                   '<pre style="white-space:pre-wrap;word-break:break-word;font-size:12.5px;line-height:1.6;background:#f8fafc;padding:12px;border-radius:10px;border:1px solid #e2e8f0;max-height:480px;overflow:auto">' + esc(d.content || d.error || '无内容') + '</pre>' +
                 '</div>';
               viewer.querySelector('#wbModDocClose')?.addEventListener('click', () => { viewer.innerHTML = ''; });
@@ -968,7 +968,7 @@
               '<div class="wb-item-top" style="margin-bottom:10px">' +
                 '<div><h3 style="margin:0">' + esc(chart.title) + '</h3><p class="wb-subtitle" style="margin:2px 0 0">' + esc(chart.sourceLabel) + ' · 点击任意状态节点精准定位代码行</p></div>' +
                 '<div class="wb-actions">' +
-                  '<button type="button" class="button primary small" id="wbScWalkBtn">' + (scState.walking ? '⏹ 停止演示' : '▶ 走一遍') + '</button>' +
+                  '<button type="button" class="button primary small" id="wbScWalkBtn">' + (scState.walking ? ((window.wbIcon ? wbIcon('square', 11) + ' ' : '') + '停止演示') : ((window.wbIcon ? wbIcon('play', 11) + ' ' : '') + '走一遍')) + '</button>' +
                   '<button type="button" class="button ghost small" id="wbScZoomOut" title="缩小">−</button>' +
                   '<span class="wb-meta">' + Math.round(scState.zoom * 100) + '%</span>' +
                   '<button type="button" class="button ghost small" id="wbScZoomIn" title="放大">+</button>' +

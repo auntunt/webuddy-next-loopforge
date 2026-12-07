@@ -210,7 +210,7 @@ function renderReqFooter(){
     start.hidden=!useSOP;
     start.disabled=creating||!!reason||!useSOP;
     start.title=reason||'创建需求并立即启动所选 SOP 执行';
-    start.innerHTML=creatingMode==='start'?'<span class="req-spin" aria-hidden="true"></span>正在启动…':'⚡ 创建并立即执行';
+    start.innerHTML=creatingMode==='start'?'<span class="req-spin" aria-hidden="true"></span>正在启动…':`${window.wbIcon?wbIcon('play',13):''}创建并立即执行`;
   }
   const note=$('#reqComposerHint');
   if(note)note.textContent=reqFooterNote();

@@ -666,7 +666,7 @@ function renderSkillPreviewPanel(unified){
           +`<p style="margin:5px 0 0;font-size:12.5px;color:var(--muted,#475569);line-height:1.5">${escapeHTML(skillDisplayDesc(selected))}</p>`
         +`</div>`
         +`<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">`
-          +`<button type="button" class="button primary small" id="wbSkillToggleQuickRun">⚡ 用此流程立即执行</button>`
+          +`<button type="button" class="button primary small" id="wbSkillToggleQuickRun">${window.wbIcon?wbIcon('play',13):''}用此流程立即执行</button>`
           +`<button type="button" class="button ghost small" id="wbSkillEditInChat">在工作台口头调整</button>`
           +`<button type="button" class="button ghost small" id="wbSkillOpenRawCanvas" style="color:var(--muted)">配置底层画布</button>`
         +`</div>`
@@ -786,7 +786,7 @@ function renderGenericRequirementRows(w,executors,loading=false){
     hint:loading?'正在检查任务责任人的执行器配置。':'请关闭后重新打开，重试执行器检查。'
   }];
   const rows=[...executorRows,...sopResourceRequirements(w),...genericRequirementRows(w)];
-  host.innerHTML=rows.map(r=>`<div class="req-row ${r.status?'':r.ok?'ok':'missing'}"><span class="req-mark">${r.status?'…':r.ok?'✓':'!'}</span><div><b>${escapeHTML(r.label)}</b><p>${escapeHTML(r.hint)}${r.nodeId?` · 节点「${escapeHTML(workflowNodeName(w,r.nodeId))}」`:''}</p></div><span class="req-state">${r.status||(r.ok?'已配置':'未配置')}</span>${r.fix?`<button type="button" class="button ghost small" data-fix-requirement="${escapeHTML(r.key)}">${escapeHTML(r.fixLabel)}</button>`:''}</div>`).join('')||'<div class="req-row ok"><span class="req-mark">✓</span><div><b>无额外依赖</b><p>复制到本项目后即可直接运行。</p></div></div>';
+  host.innerHTML=rows.map(r=>`<div class="req-row ${r.status?'':r.ok?'ok':'missing'}"><span class="req-mark">${r.status?'…':r.ok?(window.wbIcon?wbIcon('check',12):''):'!'}</span><div><b>${escapeHTML(r.label)}</b><p>${escapeHTML(r.hint)}${r.nodeId?` · 节点「${escapeHTML(workflowNodeName(w,r.nodeId))}」`:''}</p></div><span class="req-state">${r.status||(r.ok?'已配置':'未配置')}</span>${r.fix?`<button type="button" class="button ghost small" data-fix-requirement="${escapeHTML(r.key)}">${escapeHTML(r.fixLabel)}</button>`:''}</div>`).join('')||`<div class="req-row ok"><span class="req-mark">${window.wbIcon?wbIcon('check',12):''}</span><div><b>无额外依赖</b><p>复制到本项目后即可直接运行。</p></div></div>`;
   host.querySelectorAll('[data-fix-requirement]').forEach(btn=>btn.onclick=()=>openGenericRequirementTarget(btn.dataset.fixRequirement));
 }
 async function openGenericTemplateEditor(id){

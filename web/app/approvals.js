@@ -58,7 +58,7 @@ function webuddyApprovalReviewHTML(r,issue,title){
       `<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap"><strong style="font-size:12.5px">代码审查：${escapeHTML(rev.title)}</strong><span class="wb-badge ${badge}">${verdictLabel}</span>${stale.isStale?'<span class="wb-badge fail">已过期</span>':''}</div>`+
       `<div class="wb-actions">${stale.isStale?`<button type="button" class="button primary small" data-wb-new-review-run="${escapeHTML(r.id)}" data-wb-new-review-issue="${escapeHTML(issue?.id||'')}" data-wb-new-review-title="${escapeHTML(rev.title.replace(/（返工复审）$/,'')+'（返工复审）')}">重新审查</button>`:''}<button type="button" class="button ghost small" data-wb-open-review="${escapeHTML(rev.id)}">看详情</button></div>`+
     `</div>`+
-    (stale.isStale?`<div style="font-size:12px;color:#b45309;margin-top:4px">⚠️ 代码有新改动，请点右侧重新审查。</div>`:'')+
+    (stale.isStale?`<div style="font-size:12px;color:#b45309;margin-top:4px">${window.wbIcon?wbIcon('alert-triangle',13):''} 代码有新改动，请点右侧重新审查。</div>`:'')+
   `</div>`;
 }
 function focusApprovalRunCard(runId){
@@ -345,7 +345,8 @@ function failedNodeRemediationPlans(runId,node,nr){
       plans.push({
         id:'enable-autonomy-retry',
         primary:true,
-        label:`⚡ 开启「${project.name||project.id}」全托管（Codex 放开网络/监听）并重跑`,
+        icon:'shield-check',
+        label:`开启「${project.name||project.id}」全托管（Codex 放开网络/监听）并重跑`,
         action:'enable_autonomy_retry',
         projectId:project.id,
         context:'已为本项目开启全托管自主模式（Codex 沙箱已放开外网与本机监听）；请直接执行依赖安装（若官方源慢自动切 https://registry.npmmirror.com）、完成构建与验证，并推送独立工作分支。'
@@ -354,7 +355,8 @@ function failedNodeRemediationPlans(runId,node,nr){
       plans.push({
         id:'mirror-retry',
         primary:true,
-        label:'🔧 自动切换镜像源重试依赖安装与构建',
+        icon:'wrench',
+        label:'自动切换镜像源重试依赖安装与构建',
         action:'apply_context_retry',
         context:'检测到外网/DNS 抖动，请使用国内镜像源 `npm install --registry=https://registry.npmmirror.com --no-audit --no-fund` 重试依赖安装并完成构建验证；若远端推送仍受限于网络，保留完整本地提交与 patch 产物由控制面代为交付。'
       });
@@ -362,7 +364,8 @@ function failedNodeRemediationPlans(runId,node,nr){
     plans.push({
       id:'accept-static-retry',
       primary:false,
-      label:'📋 仅生成静态检查交付报告并转人工确认（不跳过验收结论）',
+      icon:'clipboard-check',
+      label:'仅生成静态检查交付报告并转人工确认（不跳过验收结论）',
       action:'apply_context_retry',
       context:'当前执行机处于离线/受限网络环境，无法联网安装依赖或直连远端 Git；请基于已完成的本地分支提交、静态语法与 diff 校验结果生成清晰报告，明确标注“未联网构建验证，需人工复核”后提交 human 等待人类确认。'
     });
@@ -371,7 +374,8 @@ function failedNodeRemediationPlans(runId,node,nr){
     plans.push({
       id:'install-deps-retry',
       primary:true,
-      label:'🔧 自动填入「先安装依赖（含镜像源回退）再构建验证」并重跑',
+      icon:'wrench',
+      label:'自动填入「先安装依赖（含镜像源回退）再构建验证」并重跑',
       action:'apply_context_retry',
       context:'请先在仓库目录执行 `npm install --no-audit --no-fund`（若遇网络慢则加 `--registry=https://registry.npmmirror.com`）补齐缺失依赖，再重新执行构建与测试验证后提交 pass。'
     });
@@ -380,7 +384,8 @@ function failedNodeRemediationPlans(runId,node,nr){
     plans.push({
       id:'random-port-retry',
       primary:true,
-      label:'🔧 自动填入「改用随机空闲端口启动验收」并重跑',
+      icon:'wrench',
+      label:'自动填入「改用随机空闲端口启动验收」并重跑',
       action:'apply_context_retry',
       context:'默认端口已被占用，请改用随机空闲端口（如 PORT=39123 或 PORT=0）启动本地服务完成测试验收，结束后清理临时进程并提交 pass。'
     });
@@ -389,14 +394,16 @@ function failedNodeRemediationPlans(runId,node,nr){
     plans.push({
       id:'control-plane-push-retry',
       primary:true,
-      label:'🚀 跳过沙箱 git push，保留本地提交并由控制面代推 PR',
+      icon:'git-pull-request',
+      label:'跳过沙箱 git push，保留本地提交并由控制面代推 PR',
       action:'apply_context_retry',
       context:'沙箱内无 GitHub 远端推送凭证，请勿继续执行 `git push` 或 `gh pr create`；保留完整本地分支提交与 `repository-patch` 产物，直接提交 `pass` 由平台控制面自动推送分支并创建 PR。'
     });
     plans.push({
       id:'open-git-settings',
       primary:false,
-      label:'🔑 检查个人 Git 凭证配置',
+      icon:'key-round',
+      label:'检查个人 Git 凭证配置',
       action:'open_settings'
     });
   }else{
@@ -404,7 +411,8 @@ function failedNodeRemediationPlans(runId,node,nr){
     plans.push({
       id:'smart-fix-retry',
       primary:false,
-      label:'✨ 附加根因排查指引并重跑当前节点',
+      icon:'refresh-cw',
+      label:'附加根因排查指引并重跑当前节点',
       action:'apply_context_retry',
       context:'请阅读本次失败原因、证据与工作区报告，直接针对根因实施最小代码修复、重新运行验证命令确认通过后提交 pass。'
     });
@@ -414,8 +422,8 @@ function failedNodeRemediationPlans(runId,node,nr){
 function failedNodeRemediationHTML(runId,node,nr){
   const {diagnosis,plans}=failedNodeRemediationPlans(runId,node,nr);
   if(!plans.length)return '';
-  const btns=plans.map(p=>`<button type="button" class="button ${p.primary?'primary':'ghost'} small" data-remediate-plan="${escapeHTML(p.action)}" data-run-id="${escapeHTML(runId)}" data-project-id="${escapeHTML(p.projectId||'')}" data-context="${escapeHTML(p.context||'')}">${escapeHTML(p.label)}</button>`).join('');
-  return `<div class="callout-section" style="margin-top:10px;padding:10px 12px;border-radius:10px;background:rgba(79,70,229,.06);border:1px solid rgba(79,70,229,.22)"><strong class="callout-label" style="color:#4338ca">💡 常见原因匹配与一键调整方案</strong><p class="callout-text" style="margin:4px 0 8px">${escapeHTML(diagnosis)}</p><div class="ap-buttons" style="flex-wrap:wrap;gap:8px;margin-top:0">${btns}</div></div>`;
+  const btns=plans.map(p=>`<button type="button" class="button ${p.primary?'primary':'ghost'} small" data-remediate-plan="${escapeHTML(p.action)}" data-run-id="${escapeHTML(runId)}" data-project-id="${escapeHTML(p.projectId||'')}" data-context="${escapeHTML(p.context||'')}">${p.icon&&window.wbIcon?wbIcon(p.icon,12)+' ':''}${escapeHTML(p.label)}</button>`).join('');
+  return `<div class="callout-section" style="margin-top:10px;padding:10px 12px;border-radius:10px;background:rgba(79,70,229,.06);border:1px solid rgba(79,70,229,.22)"><strong class="callout-label" style="color:#4338ca">${window.wbIcon?wbIcon('lightbulb',13):''} 常见原因匹配与一键调整方案</strong><p class="callout-text" style="margin:4px 0 8px">${escapeHTML(diagnosis)}</p><div class="ap-buttons" style="flex-wrap:wrap;gap:8px;margin-top:0">${btns}</div></div>`;
 }
 async function executeRemediationPlan(btn){
   const action=btn?.dataset?.remediatePlan||'';
@@ -900,7 +908,7 @@ async function renderApprovals(background=false){
   if(batch){batch.innerHTML=approvalBatchBarHTML(items);batch.hidden=!batch.innerHTML;bindApprovalBatch()}
   const host=$('#approvalList');
   const failedSectionHTML=failedRuns.length
-    ? `<div style="margin-top:${items.length?18:0}px"><div style="font-size:13px;font-weight:700;color:#dc2626;margin:0 0 10px">⚠️ 执行失败 · 待你处理（${failedRuns.length}）</div>${failedRuns.map(r=>{
+    ? `<div style="margin-top:${items.length?18:0}px"><div style="font-size:13px;font-weight:700;color:#dc2626;margin:0 0 10px">${window.wbIcon?wbIcon('alert-triangle',14):''} 执行失败 · 待你处理（${failedRuns.length}）</div>${failedRuns.map(r=>{
         const issue=issueForRun(r);
         const issueTag=issue?(issue.key||`#${issue.number}`):'';
         const title=escapeHTML(issue?.title||r.workflowName||r.workflowSnapshot?.name||r.workflowId||r.id);

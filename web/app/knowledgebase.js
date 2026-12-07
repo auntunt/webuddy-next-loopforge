@@ -1,5 +1,8 @@
 /* Webuddy v2 Knowledge Base & Code Graph Workbench */
 (function () {
+  function ic(name, size) {
+    return typeof window !== 'undefined' && typeof window.wbIcon === 'function' ? window.wbIcon(name, size || 13) : '';
+  }
   const kbState = {
     repos: [],
     repoPath: localStorage.getItem('webuddy.kb.repoPath') || '',
@@ -621,7 +624,7 @@
               (currentPageMeta ? '<span class="wb-badge ' + (currentPageMeta.status === '已确认' ? 'pass' : 'info') + '">' + esc(currentPageMeta.status || '待确认') + '</span>' : '') +
             '</div>' +
             '<div class="wb-actions">' +
-              (canConfirm ? '<button type="button" class="button primary small" id="wbConfirmPageBtn" data-page-id="' + esc(currentPageMeta.pageId) + '">✓ 人工确认此页知识</button>' : '') +
+              (canConfirm ? '<button type="button" class="button primary small" id="wbConfirmPageBtn" data-page-id="' + esc(currentPageMeta.pageId) + '">' + ic('check', 13) + ' 人工确认此页知识</button>' : '') +
               '<span class="wb-meta">共 ' + doc.totalLines + ' 行</span>' +
               '<button type="button" class="button ghost small" id="wbToggleDocRaw">' + (kbState.docRawMode ? '富文本阅读' : '原始 Markdown') + '</button>' +
             '</div>' +
@@ -655,18 +658,25 @@
   function renderSharedKBTab() {
     const items = kbState.sharedItems || [];
     const typeLabels = {
-      kb_page: '📚 项目知识页',
-      code_review: '🔎 代码审查沉淀',
-      experience: '💡 团队经验',
-      sop_lesson: '🧭 SOP 经验',
-      requirement_doc: '📄 需求文档',
+      kb_page: '项目知识页',
+      code_review: '代码审查沉淀',
+      experience: '团队经验',
+      sop_lesson: 'SOP 经验',
+      requirement_doc: '需求文档',
+    };
+    const typeIcons = {
+      kb_page: 'book-open',
+      code_review: 'search',
+      experience: 'lightbulb',
+      sop_lesson: 'compass',
+      requirement_doc: 'file-text',
     };
     const reqConflicts = kbState.reqConflicts || [];
     const reqFormHTML = kbState.showReqForm
       ? '<form id="wbReqDocForm" style="display:grid;gap:8px;padding:14px;border-radius:12px;border:1px solid rgba(37,99,235,0.35);background:rgba(37,99,235,0.03);margin-bottom:14px">' +
           '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">' +
-            '<strong style="font-size:13px">📄 上传或粘贴项目需求文档（保存后触发关键词预警（实验），人工确认后才作为审查参考）</strong>' +
-            '<label class="button ghost small" style="cursor:pointer;margin:0">📂 选择 .md/.txt 文件<input type="file" id="wbReqDocFileInput" accept=".md,.txt,.markdown" style="display:none"></label>' +
+            '<strong style="font-size:13px">' + ic('file-text', 14) + ' 上传或粘贴项目需求文档（保存后触发关键词预警（实验），人工确认后才作为审查参考）</strong>' +
+            '<label class="button ghost small" style="cursor:pointer;margin:0">' + ic('folder-open', 13) + ' 选择 .md/.txt 文件<input type="file" id="wbReqDocFileInput" accept=".md,.txt,.markdown" style="display:none"></label>' +
           '</div>' +
           '<input name="title" id="wbReqDocTitle" type="text" placeholder="需求文档标题（如：报销系统 V2 业务需求规格）" required style="padding:8px 10px;border-radius:8px;border:1px solid #cbd5e1;font-size:13px">' +
           '<input name="docUrl" type="text" placeholder="可选：在线文档链接（如飞书 / Notion / 语雀链接）" style="padding:7px 10px;border-radius:8px;border:1px solid #cbd5e1;font-size:12.5px">' +
@@ -678,7 +688,7 @@
       : '';
     const conflictsHTML = reqConflicts.length > 0
       ? '<div style="margin-bottom:14px;padding:12px 14px;border-radius:12px;border:1px solid rgba(239,68,68,0.45);background:rgba(239,68,68,0.05)">' +
-          '<div style="font-weight:700;font-size:13.5px;color:#991b1b;margin-bottom:8px">⚠️ 关键词预警（实验）：发现 ' + reqConflicts.length + ' 处需求与代码可能不一致（仅供参考，需人工核实）</div>' +
+          '<div style="font-weight:700;font-size:13.5px;color:#991b1b;margin-bottom:8px">' + ic('alert-triangle', 14) + ' 关键词预警（实验）：发现 ' + reqConflicts.length + ' 处需求与代码可能不一致（仅供参考，需人工核实）</div>' +
           '<div style="display:grid;gap:8px">' +
             reqConflicts.map(cf =>
               '<div style="padding:10px 12px;border-radius:8px;background:#fff;border:1px solid rgba(239,68,68,0.22);font-size:12.5px">' +
@@ -708,27 +718,27 @@
     const cardsHTML = kbState.sharedLoading
       ? '<div class="wb-empty">正在加载当前租户共享知识库…</div>'
       : items.length === 0
-      ? '<div class="wb-empty">当前租户暂无共享知识。点击上方「📤 同步当前项目知识到团队」或「+ 沉淀团队经验」即可跨项目共享并供 AI 自动检索。</div>'
+      ? '<div class="wb-empty">当前租户暂无共享知识。点击上方「同步当前项目知识」或「+ 沉淀团队经验」即可跨项目共享并供 AI 自动检索。</div>'
       : '<div style="display:grid;gap:10px">' +
           items.map(it => {
             const hist = Array.isArray(it.history) ? it.history : [];
             const conflictBadge = it.conflict
-              ? '<span class="wb-badge fail">⚠️ 冲突</span>'
+              ? '<span class="wb-badge fail">' + ic('alert-triangle', 12) + ' 冲突</span>'
               : '';
             const historyBadge = hist.length > 0
-              ? '<span class="wb-badge info">🕘 历史 v' + (it.version || (hist.length + 1)) + '（含 ' + hist.length + ' 版旧值）</span>'
+              ? '<span class="wb-badge info">' + ic('history', 12) + ' 历史 v' + (it.version || (hist.length + 1)) + '（含 ' + hist.length + ' 版旧值）</span>'
               : '';
             const hitBadge = (it.hitCount || 0) > 1
               ? '<span class="wb-badge unknown">×' + it.hitCount + ' 次去重命中</span>'
               : '';
             const conflictBar = it.conflict
               ? '<div style="margin:6px 0;padding:6px 10px;border-radius:8px;background:rgba(239,68,68,0.06);border:1px solid rgba(239,68,68,0.28);font-size:12px;color:#991b1b;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">' +
-                  '<span>⚠️ ' + esc(it.conflictNote || '新旧版本或需求与代码存在冲突，请核对') + '</span>' +
+                  '<span>' + ic('alert-triangle', 13) + ' ' + esc(it.conflictNote || '新旧版本或需求与代码存在冲突，请核对') + '</span>' +
                   '<button type="button" class="button ghost small" data-resolve-conflict="' + esc(it.id) + '" style="padding:2px 8px;font-size:11px">标记已核对</button>' +
                 '</div>'
               : '';
             const historyBox = hist.length > 0
-              ? '<details style="margin-top:6px"><summary style="cursor:pointer;font-size:12px;color:#0369a1">🕘 查看历史旧值（' + hist.length + ' 个历史版本）</summary>' +
+              ? '<details style="margin-top:6px"><summary style="cursor:pointer;font-size:12px;color:#0369a1">' + ic('history', 12) + ' 查看历史旧值（' + hist.length + ' 个历史版本）</summary>' +
                   '<div style="display:grid;gap:6px;margin-top:6px">' +
                     hist.map(h =>
                       '<div style="padding:8px 10px;border-radius:8px;background:#f8fafc;border:1px solid #e2e8f0;font-size:12px">' +
@@ -741,14 +751,14 @@
               : '';
             const verifiedBadge = it.sourceType === 'requirement_doc'
               ? (it.verifiedByHuman
-                  ? '<span class="wb-badge pass">✅ 已人工确认（审查生效）</span>'
-                  : '<span class="wb-badge unknown">⏳ 待确认（暂不作审查约束）</span><button type="button" class="button ghost small" data-confirm-kb="' + esc(it.id) + '" style="padding:1px 7px;font-size:11px">✅ 确认生效</button>')
-              : (it.verifiedByHuman ? '<span class="wb-badge pass">✅ 已人工确认</span>' : '');
+                  ? '<span class="wb-badge pass">' + ic('check-circle-2', 12) + ' 已人工确认（审查生效）</span>'
+                  : '<span class="wb-badge unknown">' + ic('clock', 12) + ' 待确认（暂不作审查约束）</span><button type="button" class="button ghost small" data-confirm-kb="' + esc(it.id) + '" style="padding:1px 7px;font-size:11px">' + ic('check', 11) + ' 确认生效</button>')
+              : (it.verifiedByHuman ? '<span class="wb-badge pass">' + ic('check-circle-2', 12) + ' 已人工确认</span>' : '');
             return '<div style="padding:14px 16px;border-radius:12px;border:1px solid ' + (it.conflict ? 'rgba(239,68,68,0.45)' : 'var(--line,#e2e8f0)') + ';background:#fff">' +
               '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px">' +
                 '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">' +
                   '<strong style="font-size:14px">' + esc(it.title) + '</strong>' +
-                  '<span class="wb-badge pass">' + esc(typeLabels[it.sourceType] || it.sourceType) + '</span>' +
+                  '<span class="wb-badge pass">' + ic(typeIcons[it.sourceType] || 'file-text', 12) + ' ' + esc(typeLabels[it.sourceType] || it.sourceType) + '</span>' +
                   verifiedBadge +
                   conflictBadge +
                   historyBadge +
@@ -772,10 +782,10 @@
     return (
       '<div class="wb-panel">' +
         '<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:12px">' +
-          '<div><h3 style="margin:0">🌐 租户级团队共享知识库</h3><p class="wb-subtitle" style="margin:2px 0 0">打回教训自动去重沉淀、保留新旧历史与冲突标记，支持需求文档与代码冲突检测。</p></div>' +
+          '<div><h3 style="margin:0">' + ic('globe', 15) + ' 租户级团队共享知识库</h3><p class="wb-subtitle" style="margin:2px 0 0">打回教训自动去重沉淀、保留新旧历史与冲突标记，支持需求文档与代码冲突检测。</p></div>' +
           '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
-            '<button type="button" class="button primary" id="wbSharedSyncProjBtn">📤 同步当前项目知识</button>' +
-            '<button type="button" class="button ghost" id="wbReqToggleFormBtn">' + (kbState.showReqForm ? '收起需求文档' : '📄 关联需求文档') + '</button>' +
+            '<button type="button" class="button primary" id="wbSharedSyncProjBtn">' + ic('upload', 13) + ' 同步当前项目知识</button>' +
+            '<button type="button" class="button ghost" id="wbReqToggleFormBtn">' + (kbState.showReqForm ? '收起需求文档' : (ic('file-text', 13) + ' 关联需求文档')) + '</button>' +
             '<button type="button" class="button" id="wbSharedToggleFormBtn">' + (kbState.showSharedForm ? '收起表单' : '+ 沉淀团队经验') + '</button>' +
           '</div>' +
         '</div>' +
@@ -809,7 +819,7 @@
       const aiBox = res.aiAnswer
         ? '<div class="wb-finding-card" style="margin-bottom:12px;border-color:rgba(37,99,235,0.4);background:var(--panel)">' +
             '<div class="wb-item-top" style="margin-bottom:6px">' +
-              '<strong style="font-size:14px">✨ AI 回答</strong>' +
+              '<strong style="font-size:14px">' + ic('cpu', 14) + ' AI 回答</strong>' +
               '<span class="wb-meta" style="font-size:12px" title="' + esc(res.aiModel || '') + '">' + esc(friendlyModelLabel(res.aiModel)) + (res.aiLatencyMs ? ' · ' + (res.aiLatencyMs / 1000).toFixed(1) + 's' : '') + '</span>' +
             '</div>' +
             '<div style="font-size:14px;line-height:1.65;white-space:pre-line">' + esc(cleanPlainAI(res.aiAnswer)) + '</div>' +
@@ -834,7 +844,7 @@
         '<p class="wb-subtitle" style="margin-bottom:12px">输入一句业务问题，AI 结合图谱 3 句话直答并定位源码。</p>' +
         '<div class="wb-toolbar" style="margin-bottom:12px">' +
           '<input type="text" id="wbChainQueryInput" value="' + esc(kbState.chainQuery) + '" placeholder="例如：怎么验证输入格式是对的、审批驳回怎么走…" style="min-width:320px;flex:1">' +
-          '<button type="button" class="button primary" id="wbRunChainBtn" ' + (kbState.chainLoading ? 'disabled' : '') + '>' + (kbState.chainLoading ? 'AI 思考中…' : '✨ 问 AI') + '</button>' +
+          '<button type="button" class="button primary" id="wbRunChainBtn" ' + (kbState.chainLoading ? 'disabled' : '') + '>' + (kbState.chainLoading ? 'AI 思考中…' : (ic('search', 13) + ' 问 AI')) + '</button>' +
         '</div>' +
         pinBox +
         chainResultHTML +
@@ -856,7 +866,7 @@
       outHTML =
         (res.aiSummary
           ? '<div class="wb-finding-card" style="margin-bottom:12px;border-color:rgba(37,99,235,0.4);background:var(--panel)">' +
-              '<div class="wb-item-top" style="margin-bottom:4px"><strong style="font-size:13.5px">✨ AI 影响结论</strong><span class="wb-meta" style="font-size:12px" title="' + esc(res.aiModel || '') + '">' + esc(friendlyModelLabel(res.aiModel)) + '</span></div>' +
+              '<div class="wb-item-top" style="margin-bottom:4px"><strong style="font-size:13.5px">' + ic('cpu', 14) + ' AI 影响结论</strong><span class="wb-meta" style="font-size:12px" title="' + esc(res.aiModel || '') + '">' + esc(friendlyModelLabel(res.aiModel)) + '</span></div>' +
               '<div style="font-size:13.5px;line-height:1.6;white-space:pre-line">' + esc(cleanPlainAI(res.aiSummary)) + '</div>' +
             '</div>'
           : '') +
@@ -1068,7 +1078,7 @@
     customSubdirs.forEach(p => {
       if (p && !mergedRepos.some(r => r.localPath === p)) {
         const seg = String(p).replace(/\/+$/, '').split('/').pop() || p;
-        mergedRepos.push({ localPath: p, projectName: '📂 局部目录 · ' + seg, exists: true, hasGraph: true, customSubdir: true });
+        mergedRepos.push({ localPath: p, projectName: '局部目录 · ' + seg, exists: true, hasGraph: true, customSubdir: true });
       }
     });
     const repoSelectHTML =
@@ -1083,7 +1093,7 @@
       '</select>' +
       ((mergedRepos.length === 0 || !kbState.repoPath) ? '<button type="button" class="button primary" id="wbKbGotoNewProjBtn">绑定 / 导入代码仓库 →</button>' : '');
     const repoErrorBanner = kbState.repoLoadError
-      ? '<div style="margin-bottom:12px;padding:10px 14px;border-radius:10px;background:rgba(220,38,38,.08);border:1px solid rgba(220,38,38,.28);display:flex;align-items:center;justify-content:space-between;gap:12px"><span style="color:#b91c1c;font-size:13px">⚠️ 加载仓库列表失败：' + esc(kbState.repoLoadError) + '</span><button type="button" class="button ghost small" id="wbKbRetryLoadBtn">重试加载</button></div>'
+      ? '<div style="margin-bottom:12px;padding:10px 14px;border-radius:10px;background:rgba(220,38,38,.08);border:1px solid rgba(220,38,38,.28);display:flex;align-items:center;justify-content:space-between;gap:12px"><span style="color:#b91c1c;font-size:13px">' + ic('alert-triangle', 14) + ' 加载仓库列表失败：' + esc(kbState.repoLoadError) + '</span><button type="button" class="button ghost small" id="wbKbRetryLoadBtn">重试加载</button></div>'
       : (!kbState.repoPath && !ov.built
         ? '<div style="margin-bottom:12px;padding:12px 14px;border-radius:10px;background:rgba(79,70,229,.06);border:1px solid rgba(79,70,229,.22);display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap"><span style="font-size:13px">当前项目尚未就绪本地代码仓库（如刚绑定远端仓库，后台正在异步镜像克隆，稍后刷新即可查看图谱）。</span><button type="button" class="button ghost small" id="wbKbRetryLoadBtn">刷新检查</button></div>'
         : '');
@@ -1108,7 +1118,7 @@
             repoSelectHTML +
             '<button type="button" class="button primary" id="wbKbQuickUploadBtn">+ 上传文档 / 资料</button>' +
             '<button type="button" class="button ' + (ov.built ? 'ghost' : 'primary') + '" id="wbKbScanBtn" ' + (kbState.scanning ? 'disabled' : '') + '>' + (kbState.scanning ? '扫描中…' : (ov.built ? '更新图谱' : '扫描图谱')) + '</button>' +
-            '<button type="button" class="button ghost" id="wbKbCustomPathBtn" title="支持只扫描某个子目录（如 server/）或独立文档目录，无需绑定完整项目">📂 扫描文件夹</button>' +
+            '<button type="button" class="button ghost" id="wbKbCustomPathBtn" title="支持只扫描某个子目录（如 server/）或独立文档目录，无需绑定完整项目">' + ic('folder-open', 13) + ' 扫描文件夹</button>' +
             (ov.built
               ? '<button type="button" class="button ' + (unanalyzedCount > 0 ? 'primary' : 'ghost') + '" id="wbKbBatchAiBtn" ' + (kbState.batchRunning ? 'disabled' : '') + '>' +
                   (kbState.batchRunning ? '后台补全中…' : (unanalyzedCount > 0 ? ('AI 补全知识 (' + unanalyzedCount + ')') : 'AI 增量刷新')) +
@@ -1132,7 +1142,7 @@
         '</div>' +
         repoErrorBanner +
         ((ov.kbMode === 'doc_fallback' || ov.kbMode === 'partial_fallback')
-          ? '<div style="margin-bottom:12px;padding:10px 14px;border-radius:10px;background:rgba(16,185,129,.08);border:1px solid rgba(16,185,129,.28);display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap"><span style="color:#047857;font-size:13px">🛡️ <strong>已自动启用知识库保底模式（' + (ov.kbMode === 'doc_fallback' ? '非代码 / 纯文档目录' : '残缺或轻代码目录') + '）</strong>：已按目录与文档标题自动提取 ' + (ov.pageCount || 0) + ' 份保底知识页，支持直接全文行号检索与 AI 对话问答。</span></div>'
+          ? '<div style="margin-bottom:12px;padding:10px 14px;border-radius:10px;background:rgba(16,185,129,.08);border:1px solid rgba(16,185,129,.28);display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap"><span style="color:#047857;font-size:13px">' + ic('shield-check', 14) + ' <strong>已自动启用知识库保底模式（' + (ov.kbMode === 'doc_fallback' ? '非代码 / 纯文档目录' : '残缺或轻代码目录') + '）</strong>：已按目录与文档标题自动提取 ' + (ov.pageCount || 0) + ' 份保底知识页，支持直接全文行号检索与 AI 对话问答。</span></div>'
           : '') +
         bodyHTML +
       '</div>';
@@ -1224,7 +1234,7 @@
           body: JSON.stringify({ projectId: pid, limit: 3, async: true, all: true }),
         });
         if (res && res.ok) {
-          notify('✨ 已启动后台知识补全与溯源校验，右下角胶囊实时显示进度，完成后本页自动刷新');
+          notify('已启动后台知识补全与溯源校验，右下角胶囊实时显示进度，完成后本页自动刷新');
           window.dispatchEvent(new CustomEvent('webuddy:tasks-changed'));
         }
       } catch (err) {
@@ -1427,7 +1437,7 @@
       btn.addEventListener('click', async () => {
         try {
           await reqJSON('/api/webuddy/kb/shared/' + encodeURIComponent(btn.dataset.confirmKb) + '/confirm', { method: 'POST' });
-          notify('✅ 已人工确认，该需求文档将在后续代码审查中作为参考资料');
+          notify('已人工确认，该需求文档将在后续代码审查中作为参考资料');
           loadSharedKB();
         } catch (err) {
           notify(err.message || '确认失败');
@@ -1454,7 +1464,7 @@
         tmhBox.innerHTML =
           '<details style="padding:12px 14px;border-radius:12px;border:1px solid rgba(79,70,229,0.28);background:linear-gradient(180deg,rgba(79,70,229,0.04),transparent)"' + (rep.totalReviews > 0 ? ' open' : '') + '>' +
             '<summary style="cursor:pointer;font-weight:700;font-size:13.5px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">' +
-              '<span>📊 业务图谱（TMH）历史观察数据（非对照实验 · 共 ' + (rep.totalReviews || 0) + ' 次审查）</span>' +
+              '<span>' + ic('bar-chart-2', 14) + ' 业务图谱（TMH）历史观察数据（非对照实验 · 共 ' + (rep.totalReviews || 0) + ' 次审查）</span>' +
               '<span>' + (deltaPills || '<span class="wb-badge unknown">' + (rep.sampleSufficient ? '已达每组 ≥10 条样本' : '每组满 10 条样本后显示差值结论') + '</span>') + '</span>' +
             '</summary>' +
             '<table style="width:100%;border-collapse:collapse;font-size:12.5px;margin-top:10px">' +

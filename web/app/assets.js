@@ -410,7 +410,7 @@ function skillFileIcon(path){
   if(['json','yaml','yml','toml','xml'].includes(ext))return '{}';
   if(['sh','bash','py','js','ts','go','rs','css','html','sql','lua','rb','java','c','cpp','h'].includes(ext))return '<>';
   if(['zip','tar','gz','tgz','bz2','xz'].includes(ext))return 'ZIP';
-  return '📄';
+  return 'FILE';
 }
 function skillFilePreviewable(path){
   const ext=path.toLowerCase().split('.').pop()||'';
@@ -458,7 +458,7 @@ function skillFileRowsHTML(a){
       const child=node.dirs[d];
       const full=prefix+d;
       const collapsed=state.skillTreeCollapsed.has(full);
-      html.push(`<div class="skill-tree-row" data-tree-toggle="${escapeHTML(full)}" style="padding-left:${depth*14+4}px"><span class="skill-tree-caret">${collapsed?'▸':'▾'}</span><span class="skill-file-icon">📁</span><code class="skill-tree-dirname">${escapeHTML(d)}/</code><span class="chip">${countFiles(child)}</span></div>`);
+      html.push(`<div class="skill-tree-row" data-tree-toggle="${escapeHTML(full)}" style="padding-left:${depth*14+4}px"><span class="skill-tree-caret">${collapsed?'▸':'▾'}</span><span class="skill-file-icon">${window.wbIcon?wbIcon('folder',13):''}</span><code class="skill-tree-dirname">${escapeHTML(d)}/</code><span class="chip">${countFiles(child)}</span></div>`);
       if(!collapsed){
         html.push('<div class="skill-tree-children">');
         render(child,depth+1,full+'/');
@@ -516,12 +516,12 @@ async function uploadSkillFiles(input){
   const finishOk=data=>{
     const i=(state.data.skills||[]).findIndex(x=>x.id===id);
     if(i>=0)state.data.skills[i]=data;else state.data.skills.push(data);
-    setSkillUploadStatus(`<div class="skill-upload-ok">✓ 已替换为 ${files.length} 个文件 · ${totalLabel}（${new Date().toLocaleTimeString()}）</div>`);
+    setSkillUploadStatus(`<div class="skill-upload-ok">${window.wbIcon?wbIcon('check',13):''}已替换为 ${files.length} 个文件 · ${totalLabel}（${new Date().toLocaleTimeString()}）</div>`);
     renderAssets();renderProperties();
     toast(`已替换为 ${files.length} 个文件`,'ok');
   };
   const showFail=err=>{
-    setSkillUploadStatus(`<div class="skill-upload-err">✕ ${escapeHTML(err.message)}。现有文件未改动。</div>`);
+    setSkillUploadStatus(`<div class="skill-upload-err">${window.wbIcon?wbIcon('x',13):''}${escapeHTML(err.message)}。现有文件未改动。</div>`);
     toast(err.message,'err',8000);
   };
 
@@ -585,7 +585,7 @@ async function uploadSkillFiles(input){
   },220);
   const watchdog=setTimeout(()=>{
     ctrl.abort();
-    setSkillUploadStatus('<div class="skill-upload-err">✕ 上传超过 15 秒未完成，已中止。浏览器读取/发送文件被环境阻断（常见于安全管控软件）。现有文件未改动。</div>');
+    setSkillUploadStatus(`<div class="skill-upload-err">${window.wbIcon?wbIcon('x',13):''}上传超过 15 秒未完成，已中止。浏览器读取/发送文件被环境阻断（常见于安全管控软件）。现有文件未改动。</div>`);
   },15000);
   try{
     const res=await fetchP;
@@ -597,7 +597,7 @@ async function uploadSkillFiles(input){
   }catch(err){
     clearTimeout(watchdog);clearInterval(ticker);
     if(cancelled||err.name==='AbortError'){
-      if(!cancelled)setSkillUploadStatus('<div class="skill-upload-err">✕ 上传超过 15 秒未完成，已中止。浏览器读取/发送文件被环境阻断（常见于安全管控软件）。现有文件未改动。</div>');
+      if(!cancelled)setSkillUploadStatus(`<div class="skill-upload-err">${window.wbIcon?wbIcon('x',13):''}上传超过 15 秒未完成，已中止。浏览器读取/发送文件被环境阻断（常见于安全管控软件）。现有文件未改动。</div>`);
       else setSkillUploadStatus('<div class="skill-upload-err">已取消上传，现有文件未改动。</div>');
     }else{
       showFail(err);
@@ -644,11 +644,11 @@ async function uploadSkillMd(input){
     if(!res.ok)throw new Error(data.error||`HTTP ${res.status}`);
     const i=(state.data.skills||[]).findIndex(x=>x.id===id);
     if(i>=0)state.data.skills[i]=data;else state.data.skills.push(data);
-    setSkillUploadStatus(`<div class="skill-upload-ok">✓ 已覆盖为仅 SKILL.md · ${fmtBytes(file.size)}（${new Date().toLocaleTimeString()}）</div>`);
+    setSkillUploadStatus(`<div class="skill-upload-ok">${window.wbIcon?wbIcon('check',13):''}已覆盖为仅 SKILL.md · ${fmtBytes(file.size)}（${new Date().toLocaleTimeString()}）</div>`);
     renderAssets();renderProperties();
     toast('已覆盖为仅 SKILL.md','ok');
   }catch(err){
-    setSkillUploadStatus(`<div class="skill-upload-err">✕ ${escapeHTML(err.message)}。现有文件未改动。</div>`);
+    setSkillUploadStatus(`<div class="skill-upload-err">${window.wbIcon?wbIcon('x',13):''}${escapeHTML(err.message)}。现有文件未改动。</div>`);
     toast(err.message,'err',8000);
   }finally{
     skillUploadButtons(false);

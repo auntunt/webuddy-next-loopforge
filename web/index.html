@@ -147,7 +147,7 @@
 
       <!-- 极简模式 / 研发专业模式一键切换 -->
       <button class="rail-btn" id="railModeToggle" type="button" data-tooltip="切换研发专业模式 / 极简模式" aria-label="切换界面模式">
-        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12 3l1.9 5.8L20 11l-6.1 2.2L12 19l-1.9-5.8L4 11l6.1-2.2z"/></svg>
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M21 4h-7"/><path d="M10 4H3"/><path d="M21 12h-9"/><path d="M8 12H3"/><path d="M21 20h-5"/><path d="M12 20H3"/><path d="M14 2v4"/><path d="M8 10v4"/><path d="M16 18v4"/></svg>
         <span class="rail-label" id="railModeLabel">专业版</span>
       </button>
 
@@ -220,7 +220,7 @@
       <select id="projectSwitcher" class="select project-global-switch" aria-label="切换项目" title="全局切换项目：需求、执行与交付数据按项目过滤"></select>
     </div>
     <div class="top-actions">
-      <button id="topbarMcpBtn" class="button ghost small" type="button" data-jump="guide" hidden title="30 秒一键接入 Cursor / Claude Code / Codex（Webuddy /mcp/v2）">⚡ 接入 MCP</button>
+      <button id="topbarMcpBtn" class="button ghost small" type="button" data-jump="guide" hidden title="30 秒一键接入 Cursor / Claude Code / Codex（Webuddy /mcp/v2）"><svg class="wb-ic" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"/></svg> 接入 MCP</button>
       <div id="langToggle" class="lang-switch" role="radiogroup" aria-label="中文 / English" data-i18n-skip>
         <button type="button" role="radio" data-lang-value="zh" aria-checked="true">中</button>
         <button type="button" role="radio" data-lang-value="en" aria-checked="false">EN</button>
@@ -278,7 +278,7 @@
           <div id="dashActive" class="dash-list"></div>
         </div>
         <div class="sh-card dash-col-right">
-          <div class="sh-card-title"><span class="sh-card-icon green">✓</span>最近结果</div>
+          <div class="sh-card-title"><span class="sh-card-icon green"><svg class="wb-ic" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M20 6 9 17l-5-5"/></svg></span>最近结果</div>
           <div id="dashResults" class="dash-list"></div>
         </div>
       </div>
@@ -811,7 +811,7 @@
           <button id="copyBindWinCommand" class="button dark small" type="button">复制命令</button>
         </div>
         <div class="runner-command-foot">
-          <p class="runner-command-note"><span aria-hidden="true">✓</span>仅主动连接平台，不开放本机端口</p>
+          <p class="runner-command-note"><span aria-hidden="true"><svg class="wb-ic" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg> </span>仅主动连接平台，不开放本机端口</p>
           <details class="runner-uninstall">
             <summary>卸载执行器</summary>
             <div class="runner-command-box compact" id="uninstallBoxUnix">
@@ -1014,7 +1014,7 @@
         <span id="reqComposerHint" class="req-foot-note" aria-live="polite"></span>
         <button id="reqCreate" type="button" class="button" title="先写一句需求">创建需求</button>
         <button id="reqCreateChat" type="button" class="button ghost" title="先写一句需求"><svg class="agent-icon harness-icon" data-icon="chat" width="13" height="13" aria-hidden="true"></svg>创建并去对话澄清</button>
-        <button id="reqCreateAndStart" type="button" class="button primary" title="先写一句需求">⚡ 创建并立即执行</button>
+        <button id="reqCreateAndStart" type="button" class="button primary" title="先写一句需求"><svg class="wb-ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><polygon points="6 3 20 12 6 21 6 3"/></svg> 创建并立即执行</button>
       </footer>
     </div>
   </div>
@@ -1277,7 +1277,7 @@
             </select>
           </div>
           <button type="button" class="button ghost small" id="codeEditorCopy">复制</button>
-          <button type="button" class="button ghost small" id="codeEditorFullscreen" title="切换全屏">⛶ 全屏</button>
+          <button type="button" class="button ghost small" id="codeEditorFullscreen" title="切换全屏"><svg class="wb-ic" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" x2="14" y1="3" y2="10"/><line x1="3" x2="10" y1="21" y2="14"/></svg> 全屏</button>
         </div>
       </div>
       <div class="code-editor-body">
@@ -1342,6 +1342,7 @@
   </div>
   <div id="revisionModal" class="modal"><div class="modal-card revision-card"><button type="button" class="modal-close" id="revisionClose">×</button><div class="wizard-head"><div><p class="eyebrow">版本历史</p><h2 id="revisionTitle">版本历史</h2><p>对比上一版并回退。回退会生成新版本，不会改已经跑完的记录。</p></div></div><div id="revisionList" class="revision-list"></div><pre id="revisionDiff" class="revision-diff">选择一个历史版本查看差异。</pre><div class="wizard-actions"><button type="button" class="button ghost" id="revisionClose2">关闭</button><button type="button" class="button primary" id="revisionRestore" disabled>回退到此版本</button></div></div></div>
   <script src="/app.js?v=20261127r49"></script>
+  <script src="/app/icons.js?v=20261207lucide1"></script>
   <script src="/app/assistant-models.js"></script>
   <script src="/app/access.js?v=20261130p0"></script>
   <script src="/app/dashboards.js"></script>

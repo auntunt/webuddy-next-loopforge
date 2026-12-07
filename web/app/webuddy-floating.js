@@ -297,12 +297,16 @@
     if (fState.mode === 'minimized') {
       const top = running[0] || waiting[0] || recentDone[0];
       const isDone = active.length === 0;
+      const pillIc = window.wbIcon
+        ? (isDone ? wbIcon(top.status === 'error' ? 'alert-triangle' : 'check-circle-2', 13) : (top.status === 'waiting' ? wbIcon('pause', 13) : ''))
+        : '';
       const label = isDone
-        ? (top.status === 'error' ? '⚠️ 任务异常 · ' : '✅ 已完成 · ') + top.title
-        : (top.status === 'waiting' ? '⏸ 待确认 · ' : '') + top.title + (top.elapsedSec > 0 ? ' · ' + fmtSec(top.elapsedSec) : '');
+        ? (top.status === 'error' ? '任务异常 · ' : '已完成 · ') + top.title
+        : (top.status === 'waiting' ? '待确认 · ' : '') + top.title + (top.elapsedSec > 0 ? ' · ' + fmtSec(top.elapsedSec) : '');
       host.innerHTML =
         '<button type="button" class="wb-live-pill' + (isDone ? ' is-done' : '') + '" id="wbLivePillBtn" title="点击展开后台活跃任务（不阻塞当前工作）">' +
           '<span class="wb-live-dot"></span>' +
+          pillIc +
           '<span class="wb-live-pill-text">' + esc(label) + '</span>' +
           (active.length > 0 ? '<span class="wb-live-badge">' + active.length + ' 活跃</span>' : '') +
         '</button>';
@@ -315,12 +319,12 @@
 
     const itemsHTML = visible.map(t => {
       const stLabel = t.status === 'running'
-        ? '<span style="color:#4f46e5;font-weight:600">● 执行中' + (t.elapsedSec > 0 ? ' · ' + fmtSec(t.elapsedSec) : '') + '</span>'
+        ? '<span style="color:#4f46e5;font-weight:600">' + (window.wbDot ? wbDot('info') : '') + ' 执行中' + (t.elapsedSec > 0 ? ' · ' + fmtSec(t.elapsedSec) : '') + '</span>'
         : t.status === 'waiting'
-          ? '<span style="color:#d97706;font-weight:600">⏸ 待确认</span>'
+          ? '<span style="color:#d97706;font-weight:600">' + (window.wbIcon ? wbIcon('pause', 12) : '') + '待确认</span>'
           : t.status === 'done'
-            ? '<span style="color:#15803d;font-weight:600">✓ 已完成</span>'
-            : '<span style="color:#dc2626;font-weight:600">✕ 异常</span>';
+            ? '<span style="color:#15803d;font-weight:600">' + (window.wbIcon ? wbIcon('check', 12) : '') + '已完成</span>'
+            : '<span style="color:#dc2626;font-weight:600">' + (window.wbIcon ? wbIcon('x', 12) : '') + '异常</span>';
       return (
         '<div class="wb-live-item ' + esc(t.status) + '">' +
           '<div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:4px">' +

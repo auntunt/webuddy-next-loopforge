@@ -686,11 +686,11 @@ function gitTokenDetailHTML(kind,user){
 function gitTokenEditorHTML(kind,user){
   const failure=gitTokenFailure(gitTokenVerifyFor({id:state.currentUser?.id})?.result);
   const nextStep=failure?'':`<div style="margin:12px 0 10px;padding:12px 14px;border-radius:10px;border:1px solid rgba(16,185,129,.35);background:rgba(16,185,129,.06);display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
-      <div style="font-size:13px;line-height:1.5"><b>✅ GitHub 已连接，下一步：新建项目或绑定仓库</b><div style="color:var(--muted,#64748b);font-size:12.5px">想让 GitHub 仓库作为独立项目出现在工作台和项目列表，请点「⚡ 从 GitHub 新建项目」；想挂到已有项目下，点「管理已有项目」。</div></div>
+      <div style="font-size:13px;line-height:1.5"><b>${window.wbIcon?wbIcon('check-circle-2',14):''} GitHub 已连接，下一步：新建项目或绑定仓库</b><div style="color:var(--muted,#64748b);font-size:12.5px">想让 GitHub 仓库作为独立项目出现在工作台和项目列表，请点「从 GitHub 新建项目」；想挂到已有项目下，点「管理已有项目」。</div></div>
       <div style="display:flex;gap:8px;flex-wrap:wrap">
-        <button type="button" class="credential-btn primary" data-credential-act="new-project-from-github">⚡ 从 GitHub 新建项目 →</button>
-        <button type="button" class="credential-btn secondary" data-credential-act="goto-projects">📦 管理已有项目</button>
-        <button type="button" class="credential-btn secondary" data-credential-act="goto-kb">📚 去知识库</button>
+        <button type="button" class="credential-btn primary" data-credential-act="new-project-from-github">${window.wbIcon?wbIcon('plus',13):''} 从 GitHub 新建项目 →</button>
+        <button type="button" class="credential-btn secondary" data-credential-act="goto-projects">${window.wbIcon?wbIcon('package',13):''} 管理已有项目</button>
+        <button type="button" class="credential-btn secondary" data-credential-act="goto-kb">${window.wbIcon?wbIcon('book-open',13):''} 去知识库</button>
       </div>
     </div>`;
   return `<div class="credential-editor-form is-detail">
@@ -830,7 +830,7 @@ async function loadWebuddyLocalExecutors(panel){
     const builtinCard=builtin?`<div class="credential-row" style="border-top:1px dashed var(--line,rgba(148,163,184,0.25));margin-top:6px;padding-top:8px"><div class="credential-row-main" style="flex-direction:column;align-items:stretch;gap:8px">
       <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
         <div class="credential-row-who">
-          <b>🤖 Webuddy 内置 Agent <span class="wb-badge ${builtin.ready?'pass':'unknown'}" style="margin-left:6px">${builtin.mode==='custom'?'自定义模型':builtin.mode==='openrouter_free'?'OpenRouter 免费大模型':builtin.ready?'已就绪':'未配置'}</span></b>
+          <b>${window.wbIcon?wbIcon('cpu',14):''} Webuddy 内置 Agent <span class="wb-badge ${builtin.ready?'pass':'unknown'}" style="margin-left:6px">${builtin.mode==='custom'?'自定义模型':builtin.mode==='openrouter_free'?'OpenRouter 免费大模型':builtin.ready?'已就绪':'未配置'}</span></b>
           <small>${escapeHTML(builtin.modeLabel||'')} ${builtin.activeModel?`· 当前优选 <code>${escapeHTML(builtin.activeModel)}</code>`:''}</small>
         </div>
       </div>
@@ -848,8 +848,8 @@ async function loadWebuddyLocalExecutors(panel){
 
     const cliPill=(c)=>{
       if(!c.available)return '';
-      if(c.probeStatus==='ok')return `<span class="wb-badge pass" style="margin-right:4px">✅ ${escapeHTML(c.id)}${c.defaultModel?` (${escapeHTML(c.defaultModel)})`:''}</span>`;
-      if(c.probeStatus==='auth_error'||c.probeStatus==='model_error'||c.probeStatus==='error')return `<span class="wb-badge fail" style="margin-right:4px" title="${escapeHTML(c.probeError||'')}">❌ ${escapeHTML(c.id)} 异常</span>`;
+      if(c.probeStatus==='ok')return `<span class="wb-badge pass" style="margin-right:4px">${window.wbIcon?wbIcon('check-circle-2',12):''} ${escapeHTML(c.id)}${c.defaultModel?` (${escapeHTML(c.defaultModel)})`:''}</span>`;
+      if(c.probeStatus==='auth_error'||c.probeStatus==='model_error'||c.probeStatus==='error')return `<span class="wb-badge fail" style="margin-right:4px" title="${escapeHTML(c.probeError||'')}">${window.wbIcon?wbIcon('x-circle',12):''} ${escapeHTML(c.id)} 异常</span>`;
       return `<span class="wb-badge info" style="margin-right:4px">● ${escapeHTML(c.id)}</span>`;
     };
 
@@ -860,7 +860,7 @@ async function loadWebuddyLocalExecutors(panel){
       return `<div class="credential-row"><div class="credential-row-main">
         ${credentialLogo({icon:'monitor'})}
         <div class="credential-row-who">
-          <b>🟢 ${escapeHTML(r.name)} ${r.isDefault?'<span class="wb-badge pass" style="margin-left:6px">★ 默认 · 网页直接调这台电脑</span>':''}</b>
+          <b>${window.wbDot?wbDot('success'):''}${escapeHTML(r.name)} ${r.isDefault?`<span class="wb-badge pass" style="margin-left:6px">${window.wbIcon?wbIcon('star',11):''} 默认 · 网页直接调这台电脑</span>`:''}</b>
           <small style="margin-top:4px;display:block">${pills}</small>
         </div>
         <div class="credential-row-end" style="display:flex;gap:6px;align-items:center">
@@ -1916,7 +1916,7 @@ async function loadPlatformTenants(host){
               <input type="checkbox" data-preset-chk="${t.id}" value="${escapeHTML(p.id)}" ${t.presetSopPolicy!=='selected'||enabledSet.has(p.id)?'checked':''} ${t.presetSopPolicy!=='selected'?'disabled':''}>
               <span><b>${escapeHTML(p.name)}</b> <span style="color:#64748b">(${p.steps}步 · 只读预设)</span></span>
             </label>
-            ${canManage?`<button type="button" class="button" data-clone-preset="${t.id}:${p.id}" style="padding:3px 9px;font-size:11.5px;white-space:nowrap">📋 复制到本租户定制</button>`:''}
+            ${canManage?`<button type="button" class="button" data-clone-preset="${t.id}:${p.id}" style="padding:3px 9px;font-size:11.5px;white-space:nowrap">${window.wbIcon?wbIcon('copy',12):''} 复制到本租户定制</button>`:''}
           </div>
         `).join('');
 
@@ -1924,7 +1924,7 @@ async function loadPlatformTenants(host){
           <div style="padding:16px;border-radius:14px;border:${isActive?'2px solid #4f46e5':'1px solid var(--line,#e2e8f0)'};background:var(--surface,#fff)">
             <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px">
               <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-                <strong style="font-size:15px">🏢 ${escapeHTML(t.name)}</strong>
+                <strong style="font-size:15px">${window.wbIcon?wbIcon('building-2',15):''} ${escapeHTML(t.name)}</strong>
                 <code style="font-size:11px;color:#475569;background:#f1f5f9;padding:2px 6px;border-radius:5px">${escapeHTML(t.id)}</code>
                 ${isActive?'<span style="padding:2px 8px;border-radius:999px;background:#dcfce7;color:#15803d;font-size:11.5px;font-weight:600">● 当前活跃空间</span>':''}
                 <span style="font-size:12px;color:#64748b">${t.projectCount||0} 个项目 · ${t.memberCount||0} 名成员 · 我的角色: ${escapeHTML(t.myRole)}</span>
@@ -1936,7 +1936,7 @@ async function loadPlatformTenants(host){
             </div>
             <div style="display:grid;grid-template-columns:1fr 1.2fr;gap:14px;margin-top:10px">
               <div>
-                <div style="font-size:12.5px;font-weight:600;margin-bottom:6px">👥 团队成员与权限</div>
+                <div style="font-size:12.5px;font-weight:600;margin-bottom:6px">${window.wbIcon?wbIcon('users',13):''} 团队成员与权限</div>
                 <div style="display:grid;gap:6px;margin-bottom:8px">${membersHTML}</div>
                 ${canManage?`
                   <form data-add-member-form="${escapeHTML(t.id)}" style="display:flex;gap:6px;flex-wrap:wrap">
@@ -1952,7 +1952,7 @@ async function loadPlatformTenants(host){
               </div>
               <div>
                 <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px">
-                  <span style="font-size:12.5px;font-weight:600">🧭 平台预设 SOP 策略（隔离与定制）</span>
+                  <span style="font-size:12.5px;font-weight:600">${window.wbIcon?wbIcon('compass',13):''} 平台预设 SOP 策略（隔离与定制）</span>
                   ${canManage?`
                     <select data-preset-policy="${escapeHTML(t.id)}" style="padding:3px 8px;border-radius:7px;border:1px solid #cbd5e1;font-size:11.5px">
                       <option value="inherit_all" ${t.presetSopPolicy!=='selected'?'selected':''}>继承全部平台预设 SOP</option>
@@ -2022,7 +2022,7 @@ async function loadPlatformTenants(host){
           if(r?.workflow&&Array.isArray(state.data?.workflows)&&!state.data.workflows.some(w=>w.id===r.workflow.id)){
             state.data.workflows.unshift(r.workflow);
           }
-          showFb(`✅ 已复制为本租户专属 SOP：${r.workflow?.name||r.workflow?.id}（可在 SOP 页面自由定制）`,false);
+          showFb(`已复制为本租户专属 SOP：${r.workflow?.name||r.workflow?.id}（可在 SOP 页面自由定制）`,false);
         }catch(err){showFb(err.message||'复制失败',true)}
       });
     }catch(err){
@@ -2542,7 +2542,7 @@ async function loadPlatformAdmins(host){
     if(!filtered.length){
       list.innerHTML=`
         <div class="platform-empty-state">
-          <div class="platform-empty-icon">🔍</div>
+          <div class="platform-empty-icon">${window.wbIcon?wbIcon('search',24):''}</div>
           <b>未找到符合条件的管理员</b>
           <p>${(allRows&&allRows.length)?'请尝试更换搜索关键字或重置筛选条件。':'还没有配置平台管理员。'}</p>
         </div>
@@ -2690,7 +2690,7 @@ function renderUserProfilePopover() {
       <div class="upp-guest-body">
         ${authErr ? `
           <div class="upp-alert-warn">
-            <b>⚠️ 认证换票未通过</b><br>此前统一认证票据已失效，请点击下方按钮重新登录。
+            <b>${window.wbIcon?wbIcon('alert-triangle',14):''} 认证换票未通过</b><br>此前统一认证票据已失效，请点击下方按钮重新登录。
           </div>
         ` : `
           <p class="upp-guest-desc">登录后可在「个人配置」添加 Git 凭据和执行器。</p>

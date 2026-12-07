@@ -482,7 +482,14 @@ function renderMarkdown(md){
         i++;
         alertLines.push(lines[i].replace(/^>\s?/, ''));
       }
-      const titleIcons={note:'ℹ️ NOTE', tip:'💡 TIP', important:'🟣 IMPORTANT', warning:'⚠️ WARNING', caution:'🛑 CAUTION'};
+      const icFn=(typeof window!=='undefined'&&window.wbIcon)?window.wbIcon:null;
+      const titleIcons={
+        note:(icFn?icFn('info',13):'')+'NOTE',
+        tip:(icFn?icFn('lightbulb',13):'')+'TIP',
+        important:(icFn?icFn('alert-octagon',13):'')+'IMPORTANT',
+        warning:(icFn?icFn('alert-triangle',13):'')+'WARNING',
+        caution:(icFn?icFn('alert-octagon',13):'')+'CAUTION'
+      };
       const titleText=titleIcons[kind]||kind.toUpperCase();
       out.push(`<div class="md-alert md-alert-${kind}"><div class="md-alert-title">${titleText}</div><div class="md-alert-content">${renderMarkdown(alertLines.join('\n'))}</div></div>`);
       continue;
@@ -1438,7 +1445,7 @@ function bindGlobalModals(){
       const card=codeModal.querySelector('.code-editor-card');
       if(card){
         card.classList.toggle('fullscreen');
-        fullscreenBtn.textContent=card.classList.contains('fullscreen')?'缩回窗口':'⛶ 全屏';
+        fullscreenBtn.innerHTML=card.classList.contains('fullscreen')?'缩回窗口':(((typeof window!=='undefined'&&window.wbIcon)?window.wbIcon('maximize-2',13):'')+'全屏');
       }
     });
 
