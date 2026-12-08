@@ -542,6 +542,8 @@ func (s *Service) CreateReview(ctx context.Context, input CreateReviewInput, act
 		CreatedBy:         actor,
 		CreatedAt:         s.now(),
 	}
+	rec.RiskTier = ClassifyRiskTier(rec, diff)
+	rec.BlindSpots = DetectBlindSpots(rec, diff)
 	rec.Binding = ComputeBinding(rec)
 
 	if err := s.store.PutCodeReview(rec); err != nil {
@@ -664,8 +666,10 @@ func (s *Service) VerifyFreshnessList(ctx context.Context, items []domain.CodeRe
 			if rec.MergedAt != nil || strings.TrimSpace(rec.SupersededBy) != "" {
 				return
 			}
+			exempt409 := false
+			exemptReason := ""
 			defer func(rec *domain.CodeReviewRecord, generation uint64) {
-				s.storeFreshness(*rec, rec.Stale, rec.StaleReason, generation)
+				s.storeFreshness(*rec, rec.Stale, exempt409, exemptReason, rec.StaleReason, generation)
 			}(rec, generation)
 			repoPath := strings.TrimSpace(rec.RepoPath)
 			headCommit := strings.TrimSpace(rec.HeadCommit)
@@ -684,7 +688,21 @@ func (s *Service) VerifyFreshnessList(ctx context.Context, items []domain.CodeRe
 				rec.StaleReason = "无法校验审查关联仓库当前 HEAD，签收凭证已失效，请重新发起代码审查"
 				return
 			}
+			if snap.statusErr {
+				rec.Stale, rec.StaleReason = true, "无法校验审查关联仓库工作区状态，请重试"
+				return
+			}
+			if len(snap.dirtyFiles) > 0 {
+				rec.Stale = true
+				rec.StaleReason = fmt.Sprintf("代码仓库存在未提交的工作区修改（%s），历史签收已失效，请提交并重新发起代码审查", formatDirtyFilesHint(snap.dirtyFiles))
+				return
+			}
 			if snap.curHead != headCommit {
+				if commentOnly, reason := checkCommentOrFormatOnlyAdvance(ctx, repoPath, headCommit, snap.curHead); commentOnly {
+					exempt409 = true
+					exemptReason = reason
+					return
+				}
 				shortCur := snap.curHead
 				if len(shortCur) > 10 {
 					shortCur = shortCur[:10]
@@ -695,15 +713,6 @@ func (s *Service) VerifyFreshnessList(ctx context.Context, items []domain.CodeRe
 				}
 				rec.Stale = true
 				rec.StaleReason = fmt.Sprintf("代码仓库已变更（审查基于 %s，当前 HEAD 为 %s），历史签收已失效，请重新发起代码审查", shortRec, shortCur)
-				return
-			}
-			if snap.statusErr {
-				rec.Stale, rec.StaleReason = true, "无法校验审查关联仓库工作区状态，请重试"
-				return
-			}
-			if len(snap.dirtyFiles) > 0 {
-				rec.Stale = true
-				rec.StaleReason = fmt.Sprintf("代码仓库存在未提交的工作区修改（%s），历史签收已失效，请提交并重新发起代码审查", formatDirtyFilesHint(snap.dirtyFiles))
 				return
 			}
 			key := freshnessKeyFor(*rec)
@@ -718,23 +727,60 @@ func (s *Service) VerifyFreshnessList(ctx context.Context, items []domain.CodeRe
 	}
 }
 
+func checkCommentOrFormatOnlyAdvance(ctx context.Context, repoPath, reviewedHead, curHead string) (bool, string) {
+	if repoPath == "" || reviewedHead == "" || curHead == "" || reviewedHead == curHead {
+		return false, ""
+	}
+	deltaDiff, err := gitOutputRaw(ctx, repoPath, gitDiffRangeArgs(reviewedHead, curHead, tmhDiffExcludeArgs...)...)
+	if err != nil {
+		return false, ""
+	}
+	if IsCommentOrFormatOnlyDiff(deltaDiff) {
+		return true, "COMMENT_OR_FORMAT_ONLY"
+	}
+	return false, ""
+}
+
 // VerifyFreshness checks whether the repository referenced by rec still matches the
 // reviewed snapshot (same HEAD commit, clean working tree outside .tmh/, matching diff digest).
 func (s *Service) VerifyFreshness(ctx context.Context, rec domain.CodeReviewRecord) (bool, string) {
+	stale, _, _, reason := s.verifyFreshness(ctx, rec, false)
+	return stale, reason
+}
+
+// VerifyFreshnessWithExemption checks freshness and detects pure comment/format-only
+// follow-up commits that qualify for 409 exemption (COMMENT_OR_FORMAT_ONLY).
+func (s *Service) VerifyFreshnessWithExemption(ctx context.Context, rec domain.CodeReviewRecord) (stale bool, exempt409 bool, exemptReason string, reason string) {
+	return s.verifyFreshness(ctx, rec, true)
+}
+
+func (s *Service) verifyFreshness(ctx context.Context, rec domain.CodeReviewRecord, allowCommentExemption bool) (stale bool, exempt409 bool, exemptReason string, reason string) {
 	repoPath := strings.TrimSpace(rec.RepoPath)
 	headCommit := strings.TrimSpace(rec.HeadCommit)
 	baseCommit := strings.TrimSpace(rec.BaseCommit)
 	if repoPath == "" || headCommit == "" || baseCommit == "manual-diff" {
-		return false, ""
+		return false, false, "", ""
 	}
 	if _, err := os.Stat(repoPath); err != nil {
-		return true, "审查关联仓库目录已不存在或被移动，签收与交付凭证已失效，请重新发起代码审查"
+		return true, false, "", "审查关联仓库目录已不存在或被移动，签收与交付凭证已失效，请重新发起代码审查"
 	}
 	curHead, err := gitOutput(ctx, repoPath, "-c", "core.fsmonitor=", "rev-parse", "--verify", "--end-of-options", "HEAD^{commit}")
 	if err != nil {
-		return true, "无法校验审查关联仓库当前 HEAD，签收凭证已失效，请重新发起代码审查"
+		return true, false, "", "无法校验审查关联仓库当前 HEAD，签收凭证已失效，请重新发起代码审查"
+	}
+	dirtyFiles, statusErr := WorktreeDirtyFiles(ctx, repoPath)
+	if statusErr != nil {
+		return true, false, "", "无法校验审查关联仓库工作区状态，请重试"
+	}
+	if len(dirtyFiles) > 0 {
+		return true, false, "", fmt.Sprintf("代码仓库存在未提交的工作区修改（%s），历史签收已失效，请提交并重新发起代码审查", formatDirtyFilesHint(dirtyFiles))
 	}
 	if curHead != headCommit {
+		if allowCommentExemption {
+			if commentOnly, exReason := checkCommentOrFormatOnlyAdvance(ctx, repoPath, headCommit, curHead); commentOnly {
+				return false, true, exReason, ""
+			}
+		}
 		shortCur := curHead
 		if len(shortCur) > 10 {
 			shortCur = shortCur[:10]
@@ -743,16 +789,10 @@ func (s *Service) VerifyFreshness(ctx context.Context, rec domain.CodeReviewReco
 		if len(shortRec) > 10 {
 			shortRec = shortRec[:10]
 		}
-		return true, fmt.Sprintf("代码仓库已变更（审查基于 %s，当前 HEAD 为 %s），历史签收已失效，请重新发起代码审查", shortRec, shortCur)
+		return true, false, "", fmt.Sprintf("代码仓库已变更（审查基于 %s，当前 HEAD 为 %s），历史签收已失效，请重新发起代码审查", shortRec, shortCur)
 	}
-	dirtyFiles, statusErr := WorktreeDirtyFiles(ctx, repoPath)
-	if statusErr != nil {
-		return true, "无法校验审查关联仓库工作区状态，请重试"
-	}
-	if len(dirtyFiles) > 0 {
-		return true, fmt.Sprintf("代码仓库存在未提交的工作区修改（%s），历史签收已失效，请提交并重新发起代码审查", formatDirtyFilesHint(dirtyFiles))
-	}
-	return verifyFreshnessDigest(ctx, rec)
+	st, r := verifyFreshnessDigest(ctx, rec)
+	return st, false, "", r
 }
 
 func verifyFreshnessDigest(ctx context.Context, rec domain.CodeReviewRecord) (bool, string) {
@@ -872,6 +912,9 @@ func (s *Service) VerifyBranchHead(ctx context.Context, rec domain.CodeReviewRec
 		return false, fmt.Sprintf("无法校验交付源分支 %q 的提交与审查快照一致性: %v", branch, err)
 	}
 	if resolved != headCommit {
+		if commentOnly, _ := checkCommentOrFormatOnlyAdvance(ctx, repoPath, headCommit, resolved); commentOnly {
+			return true, ""
+		}
 		return false, fmt.Sprintf("交付源分支 %q 最新提交 (%s) 与代码审查绑定提交 (%s) 不一致，已拦截 PR 提交", branch, resolved[:min(10, len(resolved))], headCommit[:min(10, len(headCommit))])
 	}
 	return true, ""
@@ -1004,13 +1047,15 @@ func (s *Service) SaveFeedback(reviewID, actor string, isHuman bool, input Feedb
 		return domain.CodeReviewFeedback{}, apperr.New(apperr.Conflict, "AI Review 已变化，请重新打开后记录")
 	}
 
-	expected := make(map[string]struct{}, len(snap.Findings))
+	expected := make(map[string]domain.CodeReviewFinding, len(snap.Findings))
 	for _, f := range snap.Findings {
-		expected[f.ID] = struct{}{}
+		expected[f.ID] = f
 	}
 	seen := make(map[string]struct{}, len(input.Findings))
+	normalizedFindings := make([]domain.CodeReviewFindingJudgment, 0, len(expected))
 	for _, j := range input.Findings {
-		if _, ok := expected[j.ID]; !ok {
+		findingMeta, ok := expected[j.ID]
+		if !ok {
 			return domain.CodeReviewFeedback{}, apperr.New(apperr.Invalid, "逐项判断须对应原问题: "+j.ID)
 		}
 		if _, dup := seen[j.ID]; dup {
@@ -1019,14 +1064,35 @@ func (s *Service) SaveFeedback(reviewID, actor string, isHuman bool, input Feedb
 		if j.Verdict != "valid" && j.Verdict != "false_positive" && j.Verdict != "unassessed" {
 			return domain.CodeReviewFeedback{}, apperr.New(apperr.Invalid, "无效的问题判断状态: "+j.Verdict)
 		}
-		if len([]rune(j.Reason)) > 2000 || (j.Verdict != "unassessed" && strings.TrimSpace(j.Reason) == "") {
-			return domain.CodeReviewFeedback{}, apperr.New(apperr.Invalid, "已判断项需要填写依据: "+j.ID)
+		if len([]rune(j.Reason)) > 2000 {
+			return domain.CodeReviewFeedback{}, apperr.New(apperr.Invalid, "判断依据不能超过 2000 字: "+j.ID)
+		}
+		// Strictly enforce non-empty reason on blocking findings ONLY;
+		// advisory items never require a non-empty reason.
+		isBlocking := findingMeta.Kind == "blocking" || strings.HasPrefix(j.ID, "blocking:")
+		if isBlocking && j.Verdict != "unassessed" && strings.TrimSpace(j.Reason) == "" {
+			return domain.CodeReviewFeedback{}, apperr.New(apperr.Invalid, "已判断的阻断项需要填写依据: "+j.ID)
 		}
 		seen[j.ID] = struct{}{}
+		normalizedFindings = append(normalizedFindings, j)
 	}
-	if len(seen) != len(expected) {
-		return domain.CodeReviewFeedback{}, apperr.New(apperr.Invalid, "每条 AI 问题都须保留判断，未判断请选待核实")
+	for _, f := range snap.Findings {
+		if _, ok := seen[f.ID]; ok {
+			continue
+		}
+		// Advisory items omitted by the client default to unassessed without blocking signoff;
+		// blocking items must always be explicitly accounted for.
+		if f.Kind == "advisory" || strings.HasPrefix(f.ID, "advisory:") {
+			normalizedFindings = append(normalizedFindings, domain.CodeReviewFindingJudgment{
+				ID:      f.ID,
+				Verdict: "unassessed",
+			})
+			seen[f.ID] = struct{}{}
+			continue
+		}
+		return domain.CodeReviewFeedback{}, apperr.New(apperr.Invalid, "每条阻断问题都须保留判断，未判断请选待核实")
 	}
+	input.Findings = normalizedFindings
 
 	hasValidBlocker := false
 	unassessedBlockers := 0

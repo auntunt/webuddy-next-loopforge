@@ -283,3 +283,29 @@ func validateInsightUsageAmounts(u domain.InsightUsage) string {
 	}
 	return ""
 }
+
+// GET /api/insights/v1/tickets/:id/budget
+func (h *insightsHandlers) ticketBudget(c *gin.Context) {
+	scope, ok := resolveTicketScope(h.deps, c.Param("id"))
+	if !ok {
+		c.JSON(http.StatusNotFound, gin.H{"error": "未找到目标工单或运行"})
+		return
+	}
+	if authRequired() && scope.ProjectID != "" && !h.requireProjectReader(c, scope.ProjectID) {
+		return
+	}
+	c.JSON(http.StatusOK, buildTicketBudgetProjection(h.deps, scope))
+}
+
+// GET /api/insights/v1/tickets/:id/roi
+func (h *insightsHandlers) ticketROI(c *gin.Context) {
+	scope, ok := resolveTicketScope(h.deps, c.Param("id"))
+	if !ok {
+		c.JSON(http.StatusNotFound, gin.H{"error": "未找到目标工单或运行"})
+		return
+	}
+	if authRequired() && scope.ProjectID != "" && !h.requireProjectReader(c, scope.ProjectID) {
+		return
+	}
+	c.JSON(http.StatusOK, buildTicketROILedger(h.deps, scope))
+}

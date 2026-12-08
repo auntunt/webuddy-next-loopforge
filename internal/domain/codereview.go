@@ -139,25 +139,58 @@ type CodeReviewGuidance struct {
 	GeneratedAt      time.Time                `json:"generatedAt"`
 }
 
+// BlindSpotItem records a static-analysis / TMH blind spot requiring developer acknowledgement
+// before the review can be pushed to business stakeholders for signoff.
+type BlindSpotItem struct {
+	ID          string `json:"id"`
+	Kind        string `json:"kind"` // dynamic_sql | reflection | stored_proc | cross_repo_rpc | depth_truncated | unknown
+	Title       string `json:"title"`
+	File        string `json:"file,omitempty"`
+	Line        int    `json:"line,omitempty"`
+	Anchor      string `json:"anchor,omitempty"`
+	Description string `json:"description"`
+	Status      string `json:"status"` // unacknowledged | acknowledged
+	AckedBy     string `json:"ackedBy,omitempty"`
+	AckNote     string `json:"ackNote,omitempty"`
+	AckAction   string `json:"ackAction,omitempty"` // manual_verified | spot_check
+	Verifier    string `json:"verifier,omitempty"`
+	AckedAt     string `json:"ackedAt,omitempty"`
+}
+
+// PickupReceipt records an authentic external IDE wb_task_pickup acknowledgement.
+type PickupReceipt struct {
+	Client     string `json:"client,omitempty"`
+	Actor      string `json:"actor,omitempty"`
+	PickedUpAt string `json:"pickedUpAt"`
+	TicketID   string `json:"ticketId,omitempty"`
+}
+
 // CodeReviewRecord is a complete, tamper-evident diff review record ported from
 // Webuddy's code_review.py core.
 type CodeReviewRecord struct {
-	ID                string            `json:"id"`
-	ProjectID         string            `json:"projectId"`
-	IssueID           string            `json:"issueId,omitempty"`
-	RunID             string            `json:"runId,omitempty"`
-	Title             string            `json:"title"`
-	Round             int               `json:"round,omitempty"`
-	ParentReviewID    string            `json:"parentReviewId,omitempty"`
-	SupersededBy      string            `json:"supersededBy,omitempty"`
-	Carry             []CodeReviewCarry `json:"carry,omitempty"`
-	DeliveredPR       string            `json:"deliveredPr,omitempty"`
-	MergedAt          *time.Time        `json:"mergedAt,omitempty"`
-	TMHContextUsed    bool                `json:"tmhContextUsed,omitempty"`
-	Delta             *CodeReviewDelta    `json:"delta,omitempty"`
-	CodeMap           *CodeReviewCodeMap  `json:"codeMap,omitempty"`
-	Guidance          *CodeReviewGuidance `json:"guidance,omitempty"`
-	RepoPath          string           `json:"repoPath,omitempty"`
+	ID                    string              `json:"id"`
+	ProjectID             string              `json:"projectId"`
+	IssueID               string              `json:"issueId,omitempty"`
+	RunID                 string              `json:"runId,omitempty"`
+	Title                 string              `json:"title"`
+	Round                 int                 `json:"round,omitempty"`
+	ParentReviewID        string              `json:"parentReviewId,omitempty"`
+	SupersededBy          string              `json:"supersededBy,omitempty"`
+	Carry                 []CodeReviewCarry   `json:"carry,omitempty"`
+	DeliveredPR           string              `json:"deliveredPr,omitempty"`
+	MergedAt              *time.Time          `json:"mergedAt,omitempty"`
+	TMHContextUsed        bool                `json:"tmhContextUsed,omitempty"`
+	Delta                 *CodeReviewDelta    `json:"delta,omitempty"`
+	CodeMap               *CodeReviewCodeMap  `json:"codeMap,omitempty"`
+	Guidance              *CodeReviewGuidance `json:"guidance,omitempty"`
+	RiskTier              string              `json:"riskTier,omitempty"` // FAST_TRACK | RED_LINE
+	BlindSpots            []BlindSpotItem     `json:"blindSpots,omitempty"`
+	PickupReceipt         *PickupReceipt      `json:"pickupReceipt,omitempty"`
+	BusinessSignoffStatus string              `json:"businessSignoffStatus,omitempty"` // "" | pushed | signed_off
+	BusinessSignoffBy     string              `json:"businessSignoffBy,omitempty"`
+	BusinessSignoffAt     *time.Time          `json:"businessSignoffAt,omitempty"`
+	BusinessEndorsement   string              `json:"businessEndorsement,omitempty"`
+	RepoPath              string              `json:"repoPath,omitempty"`
 	BaseCommit        string           `json:"baseCommit"`
 	HeadCommit        string           `json:"headCommit,omitempty"`
 	DiffSHA256        string           `json:"diffSha256"`
