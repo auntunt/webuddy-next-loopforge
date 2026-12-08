@@ -6,6 +6,9 @@ import (
 	"time"
 )
 
+// DefaultWorkBranchPrefix is the prefix used for platform-generated work branches.
+const DefaultWorkBranchPrefix = "feature/"
+
 // DefaultWorkBranch names the git work branch for an issue run. Gongfeng issues
 // use fix-issue-{iid}; TAPD stories use story-{tapdId}; platform requirements use
 // requirement-{number}. The suffix is a local timestamp that keeps branch names

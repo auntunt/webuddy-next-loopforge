@@ -1,6 +1,7 @@
 package repo
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -243,11 +244,17 @@ func (r *AssistantRepo) PutAssistantSession(userID int64, v domain.AssistantSess
 	})
 }
 
-// retryAssistantDeadlock runs a transaction that locks a possibly missing
-// session row. Locking two missing IDs can deadlock their shared InnoDB index
-// gap. MySQL has rolled back the entire victim transaction, so retry only that
-// explicit error; unknown commit/connection failures are not replayed.
-func (r *AssistantRepo) retryAssistantDeadlock(transaction func() error) error {
+// RetryDeadlock runs a transaction that may hit a MySQL InnoDB gap-lock deadlock
+// (error 1213) and retries only that explicit error.
+func RetryDeadlock(transaction func() error) error {
+	return RetryDeadlockContext(context.Background(), transaction)
+}
+
+// RetryDeadlockContext is RetryDeadlock with cancellation support.
+func RetryDeadlockContext(ctx context.Context, transaction func() error) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var err error
 	for attempt := 0; attempt < 6; attempt++ {
 		err = transaction()
@@ -256,12 +263,16 @@ func (r *AssistantRepo) retryAssistantDeadlock(transaction func() error) error {
 			return err
 		}
 		select {
-		case <-r.DB.Statement.Context.Done():
-			return r.DB.Statement.Context.Err()
+		case <-ctx.Done():
+			return ctx.Err()
 		case <-time.After(time.Duration(1<<attempt) * 5 * time.Millisecond):
 		}
 	}
 	return err
+}
+
+func (r *AssistantRepo) retryAssistantDeadlock(transaction func() error) error {
+	return RetryDeadlockContext(r.DB.Statement.Context, transaction)
 }
 
 // SetAssistantSessionGeneratedTitle replaces a new session's prompt title

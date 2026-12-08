@@ -1,11 +1,15 @@
 package runner
 
 import (
+	"crypto/sha256"
+	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 
@@ -25,6 +29,9 @@ func prepareInvocationWorkspace(workspace string, inv *domain.RunnerInvocation) 
 	// input file; chmod/write/chmod must not interleave.
 	unlock := lockInvocationWorkspace(workspace)
 	defer unlock()
+	if err := runtime.RemoveArtifactInputs(workspace, inv.StaleInputs); err != nil {
+		return err
+	}
 	if _, err := runtime.RestoreMissingWorkspaceArtifacts(workspace, inv.ArchivedFiles); err != nil {
 		return fmt.Errorf("restore archived outputs: %w", err)
 	}
@@ -84,19 +91,69 @@ func writeInputFile(workspace string, input domain.RunnerInputFile) error {
 // collectTaskOutputs reports the requested output files, the
 // repository-patch inventory of every checkout, and workspace facts. It runs
 // after success and failure alike so a failed node keeps its diagnostics.
-func collectTaskOutputs(workspace string, inv *domain.RunnerInvocation) *domain.RunnerTaskOutputs {
+func collectTaskOutputs(workspace string, inv *domain.RunnerInvocation, baselines ...runtime.ArtifactOutputBaseline) *domain.RunnerTaskOutputs {
 	if inv == nil || !inv.ReportOutputs {
 		return nil
 	}
 	out := &domain.RunnerTaskOutputs{}
 	if inv.RecoverOutputs {
-		out.Recovered = recoverOutputFiles(workspace, inv.OutputFiles)
+		out.Recovered = recoverOutputFiles(workspace, inv.OutputFiles, inv.FreshOutputFiles)
 	}
 	out.Files, out.TooLarge = readOutputFiles(workspace, inv.OutputFiles)
+	if len(baselines) != 0 && len(baselines[0]) != 0 {
+		markFreshTaskOutputs(workspace, out, baselines[0], inv.RetainedOutputSHA256)
+	}
 	out.Patches = collectPatchInventories(workspace, patchInventoryDirs(inv))
 	frontend, evidence := domain.DetectFrontendProject(workspace)
 	out.Facts = &domain.RunnerWorkspaceFacts{Frontend: frontend, FrontendEvidence: evidence}
 	return out
+}
+
+func markFreshTaskOutputs(workspace string, out *domain.RunnerTaskOutputs, baseline runtime.ArtifactOutputBaseline, retained map[string]string) {
+	out.FileErrors = map[string]string{}
+	root, err := os.OpenRoot(workspace)
+	if err == nil {
+		defer root.Close()
+	}
+	for rel := range baseline {
+		var info os.FileInfo
+		statErr := err
+		if statErr == nil {
+			info, statErr = root.Lstat(rel)
+		}
+		switch {
+		case errors.Is(statErr, fs.ErrNotExist):
+			delete(out.Files, rel)
+			continue
+		case statErr != nil:
+			out.FileErrors[rel] = statErr.Error()
+		case !info.Mode().IsRegular():
+			out.FileErrors[rel] = "output is not a regular file"
+		case baseline.Unchanged(rel, info):
+			if matchesRetainedOutput(root, rel, retained[rel]) {
+				continue
+			}
+			out.FileErrors[rel] = runtime.ErrStaleArtifactOutput.Error()
+		default:
+			out.FreshOutputFiles = append(out.FreshOutputFiles, rel)
+			continue
+		}
+		delete(out.Files, rel)
+	}
+}
+
+func matchesRetainedOutput(root *os.Root, rel, digest string) bool {
+	if digest == "" {
+		return false
+	}
+	file, err := root.Open(rel)
+	if err != nil {
+		return false
+	}
+	defer file.Close()
+	hash := sha256.New()
+	n, err := io.Copy(hash, io.LimitReader(file, domain.MaxSOPArtifactBytes+1))
+	return err == nil && n <= domain.MaxSOPArtifactBytes && fmt.Sprintf("%x", hash.Sum(nil)) == digest
 }
 
 // readOutputFiles reads every safe, regular output file within the upload
@@ -162,10 +219,10 @@ func collectPatchInventories(workspace string, dirs []string) map[string]string 
 
 // recoverOutputFiles moves a missing root-level output into place when the
 // Agent wrote a file with the same name elsewhere in the workspace.
-func recoverOutputFiles(workspace string, outputs []string) []string {
+func recoverOutputFiles(workspace string, outputs []string, replayOutputs []string) []string {
 	var recovered []string
 	for _, rel := range outputs {
-		if !domain.SafeWorkspaceRelPath(rel) {
+		if !domain.SafeWorkspaceRelPath(rel) || slices.Contains(replayOutputs, rel) {
 			continue
 		}
 		dest := filepath.Join(workspace, filepath.FromSlash(rel))

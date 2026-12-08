@@ -164,13 +164,13 @@ func TestRepositoryPatchParsingAndGateResultErrors(t *testing.T) {
 		t.Fatal("invalid diff header split")
 	}
 	workspace := t.TempDir()
-	if result, err := readGateResultFrom(workspaceOutputs(workspace), "missing"); err != nil || result != nil {
+	if result, err := readGateResultFrom(newWorkspaceOutputs(workspace), "missing"); err != nil || result != nil {
 		t.Fatalf("missing gate result=%v err=%v", result, err)
 	}
 	if err := os.WriteFile(filepath.Join(workspace, "gate.json"), []byte("{"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := readGateResultFrom(workspaceOutputs(workspace), "gate.json"); err == nil {
+	if _, err := readGateResultFrom(newWorkspaceOutputs(workspace), "gate.json"); err == nil {
 		t.Fatal("invalid gate JSON accepted")
 	}
 	if formatElapsedCN(2*time.Hour) != "120 分钟" {

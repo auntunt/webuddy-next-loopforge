@@ -11,21 +11,21 @@ import (
 	"time"
 )
 
-func (e *Engine) persistControlDecision(runID string, r domain.Run, expected ...NodeExpectation) error {
+func (e *Engine) persistControlDecision(runID string, r domain.Run, guardRevision bool) error {
 	if r.Status == "running" {
 		r.CancelRequested = false
 		r.PauseRequested = false
 	}
-	// pause_requested is not part of the run snapshot write. Clear it whenever
-	// the decision itself released the pause, including a group that stays
-	// waiting because nothing was in flight.
-	if len(expected) == 0 && !r.PauseRequested && !r.CancelRequested {
+	// pause_requested/cancel_requested are not part of PutRun's snapshot write.
+	// PutRunAtRevision clears them atomically inside the revision-guarded
+	// transaction. Only an unguarded PutRun needs an explicit ClearRunControl.
+	if !guardRevision && !r.PauseRequested && !r.CancelRequested {
 		if err := e.repo.ClearRunControl(runID); err != nil {
 			return err
 		}
 	}
 	var err error
-	if len(expected) > 0 {
+	if guardRevision {
 		err = e.repo.PutRunAtRevision(r, r.Revision)
 	} else {
 		err = e.repo.PutRun(r)
@@ -107,6 +107,12 @@ func (e *Engine) Cancel(runID string) error {
 // its workspace. The worker settles at a human decision point where an
 // operator can add context and continue the interrupted node.
 func (e *Engine) Pause(runID string) error {
+	// A pause that lands after the run settled at an ordinary human gate has
+	// nothing to interrupt: the gate already stops the run at a human decision.
+	// Rejecting it keeps the stale flag from blocking the decision itself.
+	if current, ok := e.repo.RunState(runID); ok && current.Status == "waiting" && parkedAtOrdinaryGate(current) {
+		return fmt.Errorf("运行正在等待人工确认，无需暂停")
+	}
 	r, err := e.repo.RequestRunPause(runID)
 	if err != nil {
 		return err
@@ -161,7 +167,7 @@ func (e *Engine) Approve(runID, nodeID, humanContext string, expected ...NodeExp
 		return err
 	}
 	n := r.Nodes[nodeID]
-	if n == nil || n.Status != "waiting_approval" {
+	if n == nil || n.Status != "waiting_approval" || (!r.AcceptsApproval() && !stalePauseAtGate(r, n)) {
 		return fmt.Errorf("node is not waiting for approval")
 	}
 	n.Status = "succeeded"
@@ -175,7 +181,9 @@ func (e *Engine) Approve(runID, nodeID, humanContext string, expected ...NodeExp
 	e.event(&r, nodeID, "gate.approved", "人工门禁已通过")
 	appendControlTelemetry(&r, nodeID, "gate.approved", "人工门禁已通过")
 	r.Status = "running"
-	return e.persistControlDecision(runID, r, expected...)
+	// Older clients can omit the node expectation. The run revision still
+	// protects a pause or cancellation that arrived after this approval read.
+	return e.persistControlDecision(runID, r, true)
 }
 
 // Pass marks a failed (or paused) node as succeeded so downstream can
@@ -265,7 +273,7 @@ func (e *Engine) pass(runID, nodeID, humanContext string, expected ...NodeExpect
 	r.PauseRequested = false
 	r.Status = "running"
 	markRunRelationsRunning(e.repo, r)
-	return e.persistControlDecision(runID, r, expected...)
+	return e.persistControlDecision(runID, r, len(expected) > 0)
 }
 
 func (e *Engine) Reject(runID string, req domain.RejectRequest, expected ...NodeExpectation) error {
@@ -316,6 +324,15 @@ func (e *Engine) Reject(runID string, req domain.RejectRequest, expected ...Node
 	}
 	reset := descendants(wf, target)
 	reset[target] = true
+	if req.NodeID != "" && req.NodeID != target {
+		if descendants(wf, req.NodeID)[target] {
+			return fmt.Errorf("reject target %s is downstream of %s", target, req.NodeID)
+		}
+		reset[req.NodeID] = true
+	}
+	if !workflowUpstreamSucceeded(wf, r, target) {
+		return fmt.Errorf("reject target %s has unfinished upstream nodes", target)
+	}
 	overlayLatestNodeBindings(e.repo, &r, reset)
 	var stale []string
 	interrupted := map[string]bool{}
@@ -327,9 +344,11 @@ func (e *Engine) Reject(runID string, req domain.RejectRequest, expected ...Node
 				// attempt is abandoned, and the rerun must count as a new attempt
 				// rather than continue the interrupted one.
 				interrupted[id] = true
-				nr.Activity = ""
 			}
 			nr.Status = "pending"
+			nr.Activity = ""
+			nr.ResumeSessionID = ""
+			nr.GateResult = nil
 			nr.Error = ""
 			nr.Output = ""
 			nr.ChildRunID = ""
@@ -346,7 +365,7 @@ func (e *Engine) Reject(runID string, req domain.RejectRequest, expected ...Node
 	appendControlTelemetry(&r, req.NodeID, "gate.rejected", fmt.Sprintf("打回到 %s：%s", target, req.Reason))
 	r.Status = "running"
 	e.cancelLiveChildRuns(stale)
-	if err := e.persistControlDecision(runID, r, expected...); err != nil {
+	if err := e.persistControlDecision(runID, r, len(expected) > 0); err != nil {
 		return err
 	}
 	e.cancelNodeExecutions(runID, interrupted)
@@ -370,6 +389,16 @@ func (e *Engine) RetryContext(ctx context.Context, runID, nodeID, reason, humanC
 	}
 	e.resumeParentAfterChildRecoveryContext(ctx, runID)
 	return nil
+}
+
+// ShouldDeferRestoreUntilAdmitted avoids opening a reclaimed checkout for a
+// run likely to queue. Execution rechecks the cleanup marker after admission.
+func (e *Engine) ShouldDeferRestoreUntilAdmitted(run domain.Run) bool {
+	if run.WorkspaceCleanedAt.IsZero() {
+		return false
+	}
+	queued, err := e.repo.RunWouldQueueOnAdmission(run)
+	return err == nil && queued
 }
 
 // cancelLiveChildRuns stops child SOP runs whose parent node was reset and no
@@ -532,32 +561,19 @@ func (e *Engine) retryContext(ctx context.Context, runID, nodeID, reason, humanC
 		return fmt.Errorf("cannot replay node %s: an upstream node has not succeeded", nodeID)
 	}
 	cleaned := !r.WorkspaceCleanedAt.IsZero()
-	if (r.Status == "cancelled" || cleaned) && !explicitNode && !replaySucceeded {
+	if !explicitNode && !replaySucceeded && (r.Status == "cancelled" || cleaned && !e.hasSavedWorkspaceCheckpoint(runID)) {
 		return fmt.Errorf("run workspace has been cleaned or scheduled for cleanup; this run can no longer be retried")
 	}
 	e.rebindRetryExecutionTarget(&r, runID)
 	if err := e.validateExecutionReconnect(r, nodeID); err != nil {
 		return err
 	}
-	if cleaned {
+	deferRestore := e.ShouldDeferRestoreUntilAdmitted(r)
+	if cleaned && !deferRestore {
 		if err := e.restoreCheckpointBeforeExecution(ctx, r); err != nil {
 			return err
 		}
 		r, _ = e.repo.RunState(runID)
-
-		if runnerID := e.defaultExecutionRunner(r); runnerID != "" {
-			cleanupID := "rt-cleanup-" + safeRunnerPath(runID)
-			if task, exists := e.repo.RunnerTask(cleanupID); exists {
-				switch task.Status {
-				case domain.RunnerTaskQueued:
-					if err := e.repo.CancelRunnerTask(cleanupID, time.Now().UTC()); err != nil {
-						return err
-					}
-				case domain.RunnerTaskLeased, domain.RunnerTaskRunning:
-					return fmt.Errorf("run workspace cleanup is still active; retry after it finishes")
-				}
-			}
-		}
 		if err := e.repo.ResetRunWorkspaceCleanup(runID); err != nil {
 			return err
 		}
@@ -586,7 +602,7 @@ func (e *Engine) retryContext(ctx context.Context, runID, nodeID, reason, humanC
 	}
 	reset := descendants(r.WorkflowSnapshot, nodeID)
 	reset[nodeID] = true
-	if e.executes() && len(reset) >= len(r.WorkflowSnapshot.Nodes) {
+	if e.executes() && !deferRestore && len(reset) >= len(r.WorkflowSnapshot.Nodes) {
 		// Replaying the whole SOP against the previous attempt's container
 		// inherits whatever that attempt broke or filled up, and the container
 		// would otherwise survive until the run finally succeeds. Dropping the
@@ -670,30 +686,28 @@ func (e *Engine) retryContext(ctx context.Context, runID, nodeID, reason, humanC
 		}
 	}
 	e.cancelLiveChildRuns(stale)
-	return e.persistControlDecision(runID, r, expected...)
+	return e.persistControlDecision(runID, r, len(expected) > 0)
 }
 
 // ResumePaused continues every node interrupted by an operator pause. It is a
 // separate operation from Retry so ordinary approval gates remain untouched.
 // Child SOP runs paused together with the parent are resumed with it.
-// Children are resumed first so a resumed parent never waits on a child that
-// is still paused.
+// Children resume immediately when the parent still holds its slot. After
+// idle reclaim, the parent resumes them once it is admitted again.
 func (e *Engine) ResumePaused(runID, humanContext string, expected ...NodeExpectation) error {
 	return e.ResumePausedContext(context.Background(), runID, humanContext, expected...)
 }
 
 // ResumePausedContext retains workspace ownership while restoring a paused SOP.
 func (e *Engine) ResumePausedContext(ctx context.Context, runID, humanContext string, expected ...NodeExpectation) error {
-	if len(expected) > 0 {
-		r, ok := e.repo.RunState(runID)
-		if !ok {
-			return fmt.Errorf("run not found")
-		}
-		if err := checkNodeExpectation(r, expected); err != nil {
-			return err
-		}
+	r, ok := e.repo.RunState(runID)
+	if !ok {
+		return fmt.Errorf("run not found")
 	}
-	if r, ok := e.repo.RunState(runID); ok && r.Status == "waiting" && r.PauseRequested {
+	if err := checkNodeExpectation(r, expected); err != nil {
+		return err
+	}
+	if r.Status == "waiting" && r.PauseRequested {
 		for _, nr := range r.Nodes {
 			if !isUserPausedNode(nr) || nr.ChildRunID == "" {
 				continue
@@ -706,17 +720,27 @@ func (e *Engine) ResumePausedContext(ctx context.Context, runID, humanContext st
 			case "running":
 				return fmt.Errorf("子 SOP %s 仍在停止当前任务，请稍后再继续", child.ID)
 			case "waiting":
-				if err := e.ResumePausedContext(ctx, child.ID, humanContext); err != nil {
-					return fmt.Errorf("继续子 SOP %s：%w", child.ID, err)
+				if !resumeChildrenAfterAdmission(r) {
+					if err := e.ResumePausedContext(ctx, child.ID, humanContext); err != nil {
+						return fmt.Errorf("继续子 SOP %s：%w", child.ID, err)
+					}
 				}
 			}
 		}
 	}
-	if err := e.RestoreConversationWorkspaceIfNeeded(ctx, runID); err != nil {
-		return err
+	if !e.ShouldDeferRestoreUntilAdmitted(r) {
+		if err := e.RestoreConversationWorkspaceIfNeeded(ctx, runID); err != nil {
+			return err
+		}
 	}
 	return e.resumePaused(runID, humanContext, expected...)
 }
+
+func resumeChildrenAfterAdmission(run domain.Run) bool {
+	return run.AdmissionState == "released" || run.AdmissionState == "unstarted" || !run.WorkspaceCleanedAt.IsZero()
+}
+
+const resumePausedChildActivity = "等待继续子 SOP"
 
 // childRunIDs lists the child SOP runs referenced by the run's SOP nodes.
 func childRunIDs(r domain.Run) []string {
@@ -753,27 +777,22 @@ func (e *Engine) resumePaused(runID, humanContext string, expected ...NodeExpect
 	if len(activeRunnerTasks) > 0 {
 		return fmt.Errorf("执行机器仍在停止当前任务，请等待远端进程退出后再继续")
 	}
-	paused := make([]string, 0)
-	for id, nr := range r.Nodes {
-		if isUserPausedNode(nr) {
-			paused = append(paused, id)
-		}
-	}
-	// Returning from group mode deliberately leaves a pending SOP node, rather
-	// than an interrupted worker. Recognize that explicit checkpoint, including
-	// records created before this fix, without approving ordinary human gates.
-	if len(paused) == 0 && !r.IsWorkspace() {
-		for i := len(r.Events) - 1; i >= 0; i-- {
-			ev := r.Events[i]
-			if ev.Type == "group.sop_restored" {
-				if nr := r.Nodes[ev.NodeID]; nr != nil && nr.Status == "pending" && nr.Activity == "切回 SOP，等待继续" && replayUpstreamSucceeded(r, ev.NodeID) {
-					paused = append(paused, ev.NodeID)
-				}
-				break
-			}
-		}
-	}
+	paused := pauseCheckpoints(r)
 	if len(paused) == 0 {
+		// A pause flag left on a run parked at an ordinary human gate is stale:
+		// the pause raced with the gate (or outlived a crash window), and the
+		// gate already stops the run at a human decision. Drop the flag so the
+		// decision becomes available again — resume must not approve the gate.
+		if !r.CancelRequested && parkedAtOrdinaryGate(r) {
+			r.PauseRequested = false
+			e.event(&r, "", "run.resumed", "已解除暂停：运行仍在等待人工确认")
+			appendControlTelemetry(&r, "", "run.resumed", "已解除暂停：运行仍在等待人工确认")
+			if err := e.repo.PutRunAtRevision(r, r.Revision); err != nil {
+				return err
+			}
+			e.publish(runID)
+			return nil
+		}
 		// Pause can land after the active step has already finished: the last
 		// node succeeded and the scheduler exited, or group collaboration was
 		// already idle. The pause flag is set, but no node is parked at
@@ -801,7 +820,7 @@ func (e *Engine) resumePaused(runID, humanContext string, expected ...NodeExpect
 		if r.Status == "running" {
 			markRunRelationsRunning(e.repo, r)
 		}
-		return e.persistControlDecision(runID, r, expected...)
+		return e.persistControlDecision(runID, r, len(expected) > 0)
 	}
 	if e.executes() {
 		var err error
@@ -835,6 +854,9 @@ func (e *Engine) resumePaused(runID, humanContext string, expected ...NodeExpect
 		nr.Status = "pending"
 		nr.Error = ""
 		nr.Activity = ""
+		if nr.ChildRunID != "" && resumeChildrenAfterAdmission(r) {
+			nr.Activity = resumePausedChildActivity
+		}
 		nr.FinishedAt = time.Time{}
 		nr.Feedback = ""
 		nr.ResumeSessionID = ""
@@ -853,7 +875,7 @@ func (e *Engine) resumePaused(runID, humanContext string, expected ...NodeExpect
 	e.event(&r, paused[0], "run.resumed", message)
 	appendControlTelemetry(&r, paused[0], "run.resumed", message)
 	markRunRelationsRunning(e.repo, r)
-	return e.persistControlDecision(runID, r, expected...)
+	return e.persistControlDecision(runID, r, len(expected) > 0)
 }
 
 // RefreshRunSOP replaces a stopped Run's frozen graph with the latest
@@ -913,7 +935,64 @@ func (e *Engine) RefreshRunSOP(runID string) error {
 }
 
 func isUserPausedNode(nr *domain.NodeRun) bool {
-	return nr != nil && nr.Status == "waiting_approval" && strings.Contains(nr.Activity, "用户暂停")
+	if nr == nil || nr.Status != "waiting_approval" {
+		return false
+	}
+	activity := strings.ToLower(nr.Activity)
+	return strings.Contains(nr.Activity, "用户暂停") || strings.Contains(activity, "paused by user")
+}
+
+// pauseCheckpoints lists the nodes the resume flow treats as pause landing
+// points: nodes parked by a user pause, plus a pending restored-SOP
+// checkpoint. Ordinary human gates are deliberately absent — a gate is a
+// decision point, not a pause checkpoint.
+func pauseCheckpoints(r domain.Run) []string {
+	paused := make([]string, 0)
+	for id, nr := range r.Nodes {
+		if isUserPausedNode(nr) {
+			paused = append(paused, id)
+		}
+	}
+	// Returning from group mode deliberately leaves a pending LOOP node,
+	// rather than an interrupted worker. Recognize that explicit checkpoint,
+	// including records created before this fix, without treating ordinary
+	// human gates as checkpoints.
+	if len(paused) == 0 && !r.IsWorkspace() {
+		for i := len(r.Events) - 1; i >= 0; i-- {
+			ev := r.Events[i]
+			if ev.Type == "group.sop_restored" {
+				if nr := r.Nodes[ev.NodeID]; nr != nil && nr.Status == "pending" && nr.Activity == "切回 SOP，等待继续" && replayUpstreamSucceeded(r, ev.NodeID) {
+					paused = append(paused, ev.NodeID)
+				}
+				break
+			}
+		}
+	}
+	return paused
+}
+
+// parkedAtOrdinaryGate reports whether the run is stopped at a waiting human
+// decision that is not a pause checkpoint: an ordinary gate (or a similar
+// waiting_approval node) with nothing a pause could still interrupt. A pause
+// landing in that state is superseded by the gate — keeping the flag set would
+// block the very decision the gate is waiting for.
+func parkedAtOrdinaryGate(r domain.Run) bool {
+	return !r.HasActiveNode() && hasWaiting(r.WorkflowSnapshot, r) && len(pauseCheckpoints(r)) == 0
+}
+
+// stalePauseAtGate reports whether a pending pause flag must not block
+// approving node n. A pause that parked a checkpoint anywhere keeps the gate
+// closed: resume (or Pass for scripts) is that checkpoint's designated
+// continuation. A flag with no checkpoint left behind only raced with the
+// gate; the approval must go through and clear it, mirroring Reject.
+func stalePauseAtGate(r domain.Run, n *domain.NodeRun) bool {
+	if !r.PauseRequested || r.CancelRequested {
+		return false
+	}
+	if r.Status != "running" && r.Status != "waiting" {
+		return false
+	}
+	return !isUserPausedNode(n) && parkedAtOrdinaryGate(r)
 }
 
 // resumeUnpausedGraph clears a pause that did not interrupt a node.

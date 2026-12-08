@@ -1,12 +1,18 @@
 package runtime
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
 	"sync"
+	"time"
 
 	"agentflow/internal/domain"
 )
+
+// ConversationTerminalResultDrain is how long a process may stay open after
+// emitting its terminal protocol result before the runtime stops it.
+const ConversationTerminalResultDrain = 2500 * time.Millisecond
 
 type toolUseBuf struct {
 	id, name, sessionID, parentID string
@@ -84,6 +90,54 @@ func (o *ProtocolObserver) Finalize(success bool) {
 		message = "executor exited without terminal result; deferring to gate verification"
 	}
 	o.adapter.emit(domain.TelemetryEvent{Category: "lifecycle", Name: "agent.completed", Phase: "finish", Level: level, Message: message})
+}
+
+// SOPDrainDeadline signals when a Runner can stop any SOP executor process
+// that remains alive after emitting its terminal protocol result.
+func (o *ProtocolObserver) SOPDrainDeadline(ctx context.Context) <-chan struct{} {
+	if o == nil || o.adapter == nil {
+		return nil
+	}
+	terminal := o.adapter.Completed()
+	stop := make(chan struct{})
+	go func() {
+		select {
+		case <-terminal:
+			timer := time.NewTimer(ConversationTerminalResultDrain)
+			defer timer.Stop()
+			select {
+			case <-timer.C:
+				close(stop)
+			case <-ctx.Done():
+			}
+		case <-ctx.Done():
+		}
+	}()
+	return stop
+}
+
+func (o *ProtocolObserver) SOPResultError() error {
+	if o == nil || o.adapter == nil || !o.adapter.Failed() {
+		return nil
+	}
+	return executorReportedError(o.adapter.Result(), "")
+}
+
+func isSubmitGateToolName(name string) bool {
+	name = strings.TrimSpace(name)
+	if name == "submit_gate_result" {
+		return true
+	}
+	for _, sep := range []string{"__", ":", "/", ".", "_"} {
+		suffix := sep + "submit_gate_result"
+		if strings.HasSuffix(name, suffix) {
+			prefix := strings.TrimRight(strings.TrimSuffix(name, suffix), "_:/. ")
+			if prefix != "" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func newProtocolAdapter(ex domain.ExecutorDefinition, sink EventSink) *protocolAdapter {
@@ -368,10 +422,7 @@ func (a *protocolAdapter) handleCodexJSON(raw map[string]any) {
 		id := stringValue(item["id"])
 		switch itemType {
 		case "command_execution", "mcp_tool_call", "tool_call":
-			name := stringValue(item["command"])
-			if name == "" {
-				name = stringValue(item["name"])
-			}
+			name := firstNonEmpty(stringValue(item["command"]), stringValue(item["name"]), stringValue(item["tool"]))
 			msg := summarizeToolCall(name, item)
 			success := int64Value(item["exit_code"]) == 0 && stringValue(item["status"]) != "failed"
 			if phase == "finish" {

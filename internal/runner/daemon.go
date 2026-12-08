@@ -822,13 +822,21 @@ func (d *Daemon) executeTerminal(ctx context.Context, task domain.RunnerTask) ex
 		defer cleanup()
 		command = runtime.WithCommandEnvironment(command, gitEnv)
 	}
+	var baseline runtime.ArtifactOutputBaseline
+	if task.Invocation != nil {
+		var err error
+		baseline, err = runtime.SnapshotArtifactOutputs(workspace, task.Invocation.FreshOutputFiles)
+		if err != nil {
+			return execResult{status: domain.RunnerTaskFailed, errMsg: fmt.Sprintf("check prior outputs: %v", err)}
+		}
+	}
 	var result execResult
 	if sandbox != nil {
 		result = d.executeSandboxProcess(ctx, task, sandbox, command)
 	} else {
 		result = d.executeProcess(ctx, task, command.Argv, runtime.CommandEnvironment(command))
 	}
-	result.outputs = collectTaskOutputs(workspace, task.Invocation)
+	result.outputs = collectTaskOutputs(workspace, task.Invocation, baseline)
 	return result
 }
 
@@ -1032,6 +1040,11 @@ func (d *Daemon) executeInvocation(ctx context.Context, task domain.RunnerTask) 
 		}
 		argv = runtime.BindMCPCallArgv(sandbox, argv)
 	}
+	var baseline runtime.ArtifactOutputBaseline
+	baseline, err = runtime.SnapshotArtifactOutputs(workspace, inv.FreshOutputFiles)
+	if err != nil {
+		return execResult{status: domain.RunnerTaskFailed, errMsg: fmt.Sprintf("check prior outputs: %v", err)}, nil
+	}
 	var result execResult
 	if sandbox != nil {
 		command := prepared.Command
@@ -1041,7 +1054,7 @@ func (d *Daemon) executeInvocation(ctx context.Context, task domain.RunnerTask) 
 	} else {
 		result = d.executeProcess(ctx, task, argv, commandEnv)
 	}
-	result.outputs = collectTaskOutputs(workspace, inv)
+	result.outputs = collectTaskOutputs(workspace, inv, baseline)
 	if result.status != domain.RunnerTaskSuccess {
 		return result, nil
 	}
@@ -1523,7 +1536,7 @@ func (d *Daemon) defaultWorkspace(taskID string) string {
 }
 
 // runnerVersion is reported at registration; it matches the module build.
-var runnerVersion = domain.RunnerVersionCodeBuddyBaseURL
+var runnerVersion = domain.RunnerVersionReworkArtifacts
 
 // Version returns the runner build version reported at registration.
 func Version() string { return runnerVersion }
