@@ -11,9 +11,11 @@ test('codereview.js enforces strict quick-approve, base:L parsing, sessionStorag
   assert.doesNotMatch(src, /cursor:\/\//, 'must not render cursor:// links');
   assert.doesNotMatch(src, /vscode:\/\//, 'must not render vscode:// links');
 
-  // 2. Unified deliverable gate strictly requires not-merged + not-stale + not-rejected + not-superseded + complete/covered + pass + qualifying peer signoff + 0 blocking
+  // 2. Unified deliverable gate in deriveReviewViewModel strictly requires not-merged + not-stale + not-rejected + not-superseded + complete/covered + 0 unacknowledged blindspots + pass + qualifying peer signoff + 0 blocking
+  assert.match(src, /function deriveReviewViewModel\(detail, linkedRun\)/, 'must consolidate state derivation in deriveReviewViewModel');
   assert.match(src, /const hasUncovered = !r\.complete \|\| \(r\.uncovered \|\| \[\]\)\.length > 0;/);
-  assert.match(src, /const canDeliverPR = Boolean\(!isMerged && !isStale && !isRejected && !isSuperseded && !hasUncovered && r\.verdict === 'pass' && hasCurrentFb && blockingList\.length === 0\);/);
+  assert.match(src, /const gatePassed = rawDisplayState[\s\S]{0,240}!isStale && !isRejected && !isSuperseded && !hasUncovered && unacknowledgedBlindSpots === 0 && r\.verdict === 'pass' && hasCurrentFb && blockingList\.length === 0/);
+  assert.match(src, /const canDeliverPR = hasAction\('deliver_pr',[\s\S]{0,120}!isMerged && gatePassed && isRemotePRMode/);
   assert.doesNotMatch(src, /const canQuickApprove\b/, 'dead canQuickApprove must be removed');
   assert.match(src, /if \(reviewedSet\.size === 0\)/, 'quick approve must require at least 1 reviewed file');
   // AIUX 05: merged & superseded reviews must not show active feedback form
