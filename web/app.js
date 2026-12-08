@@ -2063,6 +2063,8 @@ function switchView(name){
     }else{
       const activeBtn=$$('.platform-sidebar .nav[data-view]').find(btn=>settingsNavMatches(btn,name));
       if(activeBtn){
+        const advGroup=activeBtn.closest('details');
+        if(advGroup&&!advGroup.open)advGroup.open=true;
         const navRect=nav.getBoundingClientRect(), btnRect=activeBtn.getBoundingClientRect();
         if(btnRect.top < navRect.top || btnRect.bottom > navRect.bottom){
           activeBtn.scrollIntoView({block:'nearest',behavior:'instant'});
@@ -2087,7 +2089,10 @@ function switchView(name){
   if(name==='sops'){if(!staying&&state.data){sopCatalogMotion.reset();renderSOPCatalog()}refreshWorkflowMetrics()}
   if(name==='dashboard')refreshDashboard()
   if(name==='approvals')renderApprovals(false)
-  if(name==='codereview'&&typeof loadCodeReviewView==='function')loadCodeReviewView()
+  if(name==='codereview'){
+    ensureMobileCodeReviewGuard();
+    if(typeof loadCodeReviewView==='function')loadCodeReviewView();
+  }
   if(name==='autotest'&&typeof loadAutoTestView==='function')loadAutoTestView()
   if(name==='knowledgebase'&&typeof loadKnowledgeBaseView==='function')loadKnowledgeBaseView()
   if(name==='onboarding'&&typeof loadOnboardingView==='function')loadOnboardingView()
@@ -2120,6 +2125,20 @@ function switchView(name){
     if(!state.workflow?.nodes?.some(n=>n.id===state.selectedNode))state.selectedNode=null;
     renderWorkflowMeta();renderCanvas();renderProperties();setFlowView('canvas');refreshGenericWorkflowRoles();
   }
+}
+function ensureMobileCodeReviewGuard(){
+  const view=$('#codereviewView');
+  if(!view)return;
+  const existing=$('#wbMobileDiffGuard');
+  const isNarrow=window.innerWidth<=768;
+  if(!isNarrow){if(existing)existing.hidden=true;return}
+  if(existing){if(existing.dataset.dismissed!=='1')existing.hidden=false;return}
+  const guard=document.createElement('div');
+  guard.id='wbMobileDiffGuard';
+  guard.style.cssText='margin:8px 12px;padding:10px 12px;border-radius:10px;border:1px solid rgba(217,119,6,0.45);background:rgba(245,158,11,0.12);color:var(--fg,#0f172a);font-size:12.5px;display:flex;align-items:flex-start;justify-content:space-between;gap:10px';
+  guard.innerHTML=`<div style="display:flex;align-items:flex-start;gap:8px;line-height:1.5">${window.wbIcon?wbIcon('monitor',15):''}<div><b>移动端友好提示</b>：长代码 Diff 建议在桌面端宽屏深度审阅；移动端可优先查看下方风险摘要并完成关键拍板。</div></div><button type="button" class="button ghost small" data-dismiss-mobile-guard style="flex-shrink:0">知道了</button>`;
+  guard.querySelector('[data-dismiss-mobile-guard]')?.addEventListener('click',()=>{guard.dataset.dismissed='1';guard.hidden=true});
+  view.prepend(guard);
 }
 function renderAll(){renderUserBadge();renderPlatformNav();renderObsTabs();renderProjectSwitcher();renderIssues();renderSOPCatalog();renderWorkflowMeta();renderCanvas();renderProperties();renderAgents();renderAssets();renderMCPManagement();renderRuns();renderSync();renderProjectAdmin();renderDashboard();renderGuide();updateApprovalBadge();showDirectRunButton($('#flowView').classList.contains('active'))}
 

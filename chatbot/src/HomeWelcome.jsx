@@ -2,7 +2,7 @@ import React, { useId } from "react";
 import HomeLogo from "./HomeLogo";
 import "./home-welcome.css";
 
-const subtitle = "像和同事聊天一样交代任务——查资料、写方案、改代码与验收，直接说就行。";
+const subtitle = "AI 开发者的认知驾驶舱与安全防线——不替代你写代码，先帮你读懂祖传代码、守住红线、看清每次改动的影响与收益。";
 
 function TitleSweep() {
   const identity = useId().replaceAll(":", "");
@@ -43,31 +43,49 @@ function TitleSweep() {
   );
 }
 
+function EntryIcon({ name }) {
+  const props = { width: 16, height: 16, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: 1.85, strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": true };
+  if (name === "zap") {
+    return <svg {...props}><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" /></svg>;
+  }
+  if (name === "book") {
+    return <svg {...props}><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" /><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" /></svg>;
+  }
+  if (name === "shield") {
+    return <svg {...props}><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" /><path d="m9 12 2 2 4-4" /></svg>;
+  }
+  return <svg {...props}><path d="M9 3h6" /><path d="M10 3v5l-4.5 7.5A2 2 0 0 0 7.2 19h9.6a2 2 0 0 0 1.7-3.5L14 8V3" /></svg>;
+}
+
 const quickEntries = [
   {
-    view: "start-task",
-    primary: true,
-    title: "⚡ 直接交代任务 / 提需求",
-    desc: "用大白话描述想做什么或遇到什么问题，AI 自动规划执行并交成果",
-    cta: "立即开始 →",
-  },
-  {
     view: "knowledgebase",
-    title: "📚 查看资料与项目",
-    desc: "浏览已上传的文档、业务说明与项目结构（只读查看，不会改动文件）",
-    cta: "打开资料库 →",
+    icon: "book",
+    title: "项目知识空间与祖传防线",
+    desc: "只读沉淀架构、业务状态流、团队规范与避坑经验，先摸清依赖影响再动代码。",
+    cta: "打开项目知识空间 →",
   },
   {
     view: "codereview",
-    title: "🔍 检查修改与风险",
-    desc: "一键查改动有没有隐患，满意就确认采用，不满意让 AI 重改",
-    cta: "查看检查 →",
+    icon: "shield",
+    title: "寄生式安全熔断与逻辑审查",
+    desc: "基于业务基线审阅每次 AI Diff，红线硬阻断、建议项不干扰，拒绝无依据放行。",
+    cta: "进入审查中心 →",
   },
   {
     view: "autotest",
-    title: "🧪 自动点一遍页面",
-    desc: "让 AI 用真实浏览器自动把核心流程点一遍并截图给你验收",
-    cta: "进入验证 →",
+    icon: "flask",
+    title: "端到端自动验证与 ROI 账本",
+    desc: "真实浏览器自动回归关键路径、前后轨迹对比并核算耗时与成本收益。",
+    cta: "查看验证与账本 →",
+  },
+  {
+    view: "start-task",
+    primary: true,
+    icon: "zap",
+    title: "自然语言发起研发需求",
+    desc: "用大白话说明要做什么，自动继承项目规则与基线上下文并实时追踪执行。",
+    cta: "立即开始 →",
   },
 ];
 
@@ -181,8 +199,9 @@ export default function HomeWelcome({ onOpenView, onStartTask, hasProjects = tru
                 transition: "border-color .15s ease, transform .15s ease",
               }}
             >
-              <div style={{ fontSize: 15, fontWeight: 600 }}>
-                {item.title}
+              <div style={{ fontSize: 15, fontWeight: 600, display: "flex", alignItems: "center", gap: 8 }}>
+                <EntryIcon name={item.icon} />
+                <span>{item.title}</span>
               </div>
               <div style={{ fontSize: 12.5, color: "var(--muted, #5f6368)", lineHeight: 1.5 }}>
                 {item.desc}

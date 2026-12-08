@@ -33,7 +33,7 @@
   --hui-text: #09090b;
   --hui-muted: #52525b;
   --hui-secondary: #52525b;
-  --hui-tertiary: #71717a;
+  --hui-tertiary: #52525b;
   --hui-border: #e4e4e7;
   --hui-border-soft: #f4f4f5;
   --hui-border-strong: #d4d4d8;
@@ -51,7 +51,7 @@ html[data-theme="dark"] {
   --hover: #18181b;
   --selected: #202025;
   --text: #f4f4f5;
-  --muted: #a1a1aa;
+  --muted: #b4b4bd;
   --line: #27272a;
   --accent: #fafafa;
   --on-accent: #09090b;

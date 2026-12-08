@@ -129,8 +129,9 @@
         align-items: center;
         justify-content: space-between;
         padding: 11px 14px;
-        background: var(--hui-text-strong, #0f172a);
+        background: #1e293b;
         color: #f8fafc;
+        border-bottom: 1px solid rgba(148, 163, 184, 0.22);
         font-size: 13px;
         font-weight: 600;
       }
@@ -161,6 +162,30 @@
         padding: 2px 8px;
         font-size: 11px;
         cursor: pointer;
+      }
+      html[data-theme="dark"] .wb-live-panel,
+      body.dark .wb-live-panel {
+        background: var(--panel, #111827);
+        border-color: var(--line, #334155);
+        color: var(--fg, #f1f5f9);
+      }
+      html[data-theme="dark"] .wb-live-panel-body,
+      body.dark .wb-live-panel-body {
+        background: var(--bg, #0b1120);
+      }
+      html[data-theme="dark"] .wb-live-item,
+      body.dark .wb-live-item {
+        background: var(--panel, #1e293b);
+        border-color: var(--line, #334155);
+        color: var(--fg, #f1f5f9);
+      }
+      html[data-theme="dark"] .wb-live-item-title,
+      body.dark .wb-live-item-title { color: var(--fg, #f8fafc); }
+      html[data-theme="dark"] .wb-live-jump-btn,
+      body.dark .wb-live-jump-btn {
+        background: rgba(148, 163, 184, 0.14);
+        border-color: rgba(148, 163, 184, 0.35);
+        color: #e2e8f0;
       }
       .wb-live-item.running { border-left: 3px solid #4f46e5; }
       .wb-live-item.waiting { border-left: 3px solid #d97706; }
@@ -234,6 +259,13 @@
         const pid = r.projectId || r.executionContext?.projectId || '';
         const projObj = projectsList.find(p => p.id === pid);
         const projLabel = projObj ? projObj.name : (pid || 'SOP');
+        const totalTokens = Number(r.usage?.totalTokens || 0);
+        const tokenLimit = Number(r.tokenBudget || r.executionContext?.tokenBudget || 0);
+        const tokenLabel = totalTokens > 0
+          ? ('Token ' + (totalTokens >= 1000 ? (totalTokens / 1000).toFixed(1) + 'k' : totalTokens) + (tokenLimit > 0 ? ' / ' + Math.round(tokenLimit / 1000) + 'k' : ''))
+          : '';
+        const circuitBroken = Boolean(r.circuitBroken || /circuit|预算熔断|token.*limit/i.test(String(r.error || '')));
+        const sopDetail = [tokenLabel, circuitBroken ? '已触发 Token 熔断保护' : ''].filter(Boolean).join(' · ');
         activeSopRuns.push({
           id: 'sop-run-' + r.id,
           runId: r.id,
@@ -243,6 +275,7 @@
           title: 'SOP：' + (r.workflowName || r.workflowId || r.input || r.id.slice(-8)),
           status: isRunning ? 'running' : (isWaiting ? 'waiting' : 'error'),
           progress: isRunning ? 'SOP 流程执行中' : (isWaiting ? '等待人工审批 / 确认（点击直达）' : (r.error || 'SOP 执行失败，请前往处理')),
+          detail: sopDetail,
           urlHash: isWaiting ? '#/approvals' : '#/runs/' + encodeURIComponent(r.id),
           elapsedSec: isRunning ? elapsed : 0,
         });

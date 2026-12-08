@@ -36,6 +36,7 @@ function mergeLiveRun(id,incoming,payload){
   return {...(old||{}),...incoming,pauseRequested:Boolean(incoming.pauseRequested),cancelRequested:Boolean(incoming.cancelRequested),workflowSnapshot:(old?.workflowSnapshot?.id?old.workflowSnapshot:incoming.workflowSnapshot),telemetry,nodes};
 }
 function applyRunPayload(run,{list=true}={}){
+  if(typeof syncChildRunCache==='function')syncChildRunCache(run);
   if(state.selectedRun&&run?.id!==state.selectedRun)return;
   state.activeRun=run;state.selectedRun=run.id;
   const i=(state.data.runs||[]).findIndex(x=>x.id===run.id);
@@ -296,7 +297,10 @@ function showRunDetail(id){
     if(state.selectedRun!==id)return;
     await loadRunMachineMetadata(r);
     if(state.selectedRun!==id)return;
+    if(typeof syncChildRunCache==='function')syncChildRunCache(r);
+    if(typeof clearStaleChildRunCache==='function')clearStaleChildRunCache(r);
     state.activeRun=r;
+    if(typeof refreshChildRuns==='function')refreshChildRuns(r,{force:true});
     if(shouldPatchRunLive(r))patchRunLive(r);else renderRunDetail(r);
     if(['queued','running','waiting'].includes(r.status))startLiveRun(r.id);else stopLiveRun();
   }).catch(e=>toast(e.message,'err'));
@@ -328,7 +332,10 @@ function selectRun(id,keepPages=false){
     if(state.selectedRun!==id)return;
     await loadRunMachineMetadata(r);
     if(state.selectedRun!==id)return;
+    if(typeof syncChildRunCache==='function')syncChildRunCache(r);
+    if(typeof clearStaleChildRunCache==='function')clearStaleChildRunCache(r);
     state.activeRun=r;
+    if(typeof refreshChildRuns==='function')refreshChildRuns(r,{force:true});
     renderRuns();
     if(shouldPatchRunLive(r))patchRunLive(r);else renderRunDetail(r);
     if(['queued','running','waiting'].includes(r.status))startLiveRun(r.id);else stopLiveRun();
@@ -339,6 +346,8 @@ function runControlSignature(r){return `${r?.status||''}:${Boolean(r?.pauseReque
 function runControlToast(run,message){return run?.status==='queued'?'已进入项目排队，获得名额后自动启动':run?.status==='running'?message:`当前状态：${runDisplayStatus(run)}`}
 async function syncRunControlState(runId){
   const run=await api(`/api/runs/${encodeURIComponent(runId)}`,{silent:true});
+  if(typeof syncChildRunCache==='function')syncChildRunCache(run);
+  if(typeof clearStaleChildRunCache==='function')clearStaleChildRunCache(run);
   patchCachedRun(runId,run);
   if(!(state.data.runs||[]).some(r=>r.id===runId))state.data.runs=sortRunsDescending([run,...(state.data.runs||[])]);
   const relevant=state.selectedRun===runId||(state.drawerOpen&&state.issueDetailData?.run?.id===runId);
@@ -610,7 +619,8 @@ function patchRunLive(r){
   const selected=state.selectedRunNode,nr=r.nodes?.[selected]||{};
   /** 保留现有元素，让连续日志更新不重启动效。 */
   const inspectorRunning=nodeInspectorIsRunning(r,selected);
-  const inspectorStatus=host.querySelector('.node-inspector .status');if(inspectorStatus){inspectorStatus.className=`status node-inspector-status ${nr.status||'pending'}${inspectorRunning?' is-running':''}`;inspectorStatus.textContent=statusText(nr.status)||'待执行'}
+  const inspectorSkipped=isSkippedCheckNode(r,selected);
+  const inspectorStatus=host.querySelector('.node-inspector .status');if(inspectorStatus){inspectorStatus.className=`status node-inspector-status ${inspectorSkipped?'waiting_approval':(nr.status||'pending')}${inspectorRunning?' is-running':''}`;inspectorStatus.innerHTML=inspectorSkipped?`${window.wbIcon?wbIcon('alert-triangle',12):''} 已跳过检查 · 未验证 / 例外放行`:(statusText(nr.status)||'待执行');if(inspectorSkipped)inspectorStatus.setAttribute('style','background:rgba(245,158,11,0.14);color:#d97706;border:1px solid rgba(217,119,6,0.45);display:inline-flex;align-items:center;gap:4px');else inspectorStatus.removeAttribute('style')}
   const facts=host.querySelectorAll('.node-facts b');
   if(facts[0])facts[0].textContent=String(nr.attempt||0);
   if(facts[1])facts[1].textContent=String(nr.reworkCount||0);
@@ -1041,8 +1051,51 @@ function runPageTarget(r,nodeId){
   return child?{runId:child,nodeId:'',child:true}:{runId:r?.id||'',nodeId:nodeId||'',child:false};
 }
 function childRunState(id){return state.childRuns?.[id]?.run||null}
-/** 子流程控制标记变化也要刷新父节点，及时停止或恢复活动动效。 */
-function childRunSignature(run){return `${run?.status}:${Boolean(run?.pauseRequested)}:${Boolean(run?.cancelRequested)}|${Object.entries(run?.nodes||{}).map(([k,v])=>`${k}:${v?.status}`).sort().join(',')}`}
+function syncChildRunCache(run){
+  if(!run?.id)return;
+  state.childRuns=state.childRuns||{};
+  const isChild=Boolean(run.executionContext?.parentRunId)||Boolean(state.childRuns[run.id]);
+  if(isChild){
+    state.childRuns[run.id]={run,at:Date.now(),loading:false};
+  }
+}
+function clearStaleChildRunCache(run){
+  if(!state.childRuns)return;
+  if(!run){state.childRuns={};return}
+  const activeIds=new Set(Object.values(run.nodes||{}).map(n=>n?.childRunId).filter(Boolean));
+  const now=Date.now();
+  for(const [id,entry] of Object.entries(state.childRuns)){
+    if(activeIds.has(id)){
+      if(entry?.run&&(now-(entry.at||0)>15000||(['running','waiting','queued'].includes(entry.run.status)&&now-(entry.at||0)>2500))){
+        state.childRuns[id]={...entry,at:0};
+      }
+      continue;
+    }
+    if(now-(entry?.at||0)>60000||Object.keys(state.childRuns).length>40){
+      delete state.childRuns[id];
+    }
+  }
+}
+/** 子流程控制标记及节点尝试/返工/错误变化也要刷新父节点。 */
+function childRunSignature(run){return `${run?.status}:${Boolean(run?.pauseRequested)}:${Boolean(run?.cancelRequested)}|${Object.entries(run?.nodes||{}).map(([k,v])=>`${k}:${v?.status}:${v?.attempt||0}:${v?.reworkCount||0}:${v?.error||''}`).sort().join(',')}`}
+function isSkippedCheckNode(run,nodeId){
+  if(!run||!nodeId)return false;
+  const nr=run.nodes?.[nodeId];
+  if(!nr)return false;
+  if(nr.skipped||nr.bypassed||String(nr.activity||'').includes('人工通过')||String(nr.activity||'').includes('例外放行'))return true;
+  const events=Array.isArray(run.events)?run.events:[];
+  const nodeEvents=events.filter(e=>e?.nodeId===nodeId);
+  const lastOutcome=[...nodeEvents].reverse().find(e=>['node.passed','node.succeeded','node.started','node.retry','node.failed'].includes(e?.type));
+  return lastOutcome?.type==='node.passed';
+}
+function runStepStatusText(run,nodeId,nr){
+  if(isSkippedCheckNode(run,nodeId))return '已跳过检查 · 未验证 / 例外放行';
+  return statusText(nr?.status)||'待执行';
+}
+function skippedCheckRunCount(run){
+  const nodes=run?.workflowSnapshot?.nodes||Object.keys(run?.nodes||{}).map(id=>({id}));
+  return nodes.filter(n=>isSkippedCheckNode(run,n.id)).length;
+}
 // Where the child SOP needs attention: a pending human decision first, then a failure, then the running node.
 function childRunFocus(child){
   if(!child)return null;
@@ -1053,7 +1106,8 @@ function childRunFocus(child){
 }
 function graphNodeView(r,nodeId){
   const x=r.nodes?.[nodeId]||{};
-  const view={cls:x.status||'pending',text:`${statusText(x.status)||'待执行'} · attempt ${x.attempt||0}`};
+  const skipped=isSkippedCheckNode(r,nodeId);
+  const view={cls:skipped?'waiting_approval':(x.status||'pending'),text:`${skipped?'已跳过检查 · 未验证 / 例外放行':(statusText(x.status)||'待执行')} · attempt ${x.attempt||0}`};
   const focus=x.childRunId&&x.status==='running'?childRunFocus(childRunState(x.childRunId)):null;
   if(focus?.node){
     if(focus.status!=='running')view.cls=focus.status;
@@ -1088,20 +1142,53 @@ function runNodeIcon(kind){
   const name=types[kind]?.icon||'bot';
   return typeof flowPalette!=='undefined'?flowPalette.icon(name,16):'';
 }
-function refreshChildRuns(r){
+function childRunNeedsRefresh(r,nodeId,cached,force=false){
+  if(force||!cached?.run)return true;
+  const parentNode=r?.nodes?.[nodeId];
+  const live=['running','waiting','queued'].includes(cached.run.status)||parentNode?.status==='running';
+  if(!live)return Date.now()-(cached.at||0)>=15000&&r?.status==='failed';
+  return Date.now()-(cached.at||0)>=2500;
+}
+function shouldPollFailedParentAfterChildSucceeded(r){
+  if(!r||r.status!=='failed')return false;
+  return Object.values(r.nodes||{}).some(x=>x?.childRunId&&x.status==='failed'&&childRunState(x.childRunId)?.status==='succeeded');
+}
+function refreshFailedParentRun(runId){
+  if(!runId||state.parentRunRefreshing===runId)return;
+  state.parentRunRefreshing=runId;
+  api(`/api/runs/${encodeURIComponent(runId)}`,{silent:true}).then(fresh=>{
+    if(fresh?.id&&state.selectedRun===runId){
+      applyRunPayload(fresh,{list:true});
+      renderRunDetail(state.activeRun);
+    }
+  }).catch(()=>{}).finally(()=>{if(state.parentRunRefreshing===runId)state.parentRunRefreshing=null});
+}
+function hasUnsettledChildRuns(r){
+  return Object.values(r?.nodes||{}).some(x=>{
+    if(!x?.childRunId)return false;
+    const child=childRunState(x.childRunId);
+    return !child||['queued','running','waiting'].includes(child.status)||x.status==='running'||(x.status==='failed'&&child.status==='succeeded');
+  });
+}
+function refreshChildRuns(r,{force=false}={}){
   state.childRuns=state.childRuns||{};
-  const ids=[...new Set(Object.values(r?.nodes||{}).map(n=>n?.childRunId).filter(Boolean))];
-  for(const id of ids){
+  const entries=Object.entries(r?.nodes||{}).filter(([,n])=>Boolean(n?.childRunId));
+  const ids=[...new Set(entries.map(([,n])=>n.childRunId))];
+  for(const [nodeId,n] of entries){
+    const id=n.childRunId;
     const cached=state.childRuns[id];
-    const live=!cached?.run||['running','waiting','queued'].includes(cached.run.status);
-    if(cached?.loading||(cached&&(!live||Date.now()-cached.at<4000)))continue;
+    if(cached?.loading||!childRunNeedsRefresh(r,nodeId,cached,force))continue;
     const before=cached?.run?childRunSignature(cached.run):'';
     state.childRuns[id]={...(cached||{}),loading:true,at:Date.now()};
     api(`/api/runs/${encodeURIComponent(id)}`,{silent:true}).then(run=>{
       state.childRuns[id]={run,at:Date.now(),loading:false};
-      if(childRunSignature(run)!==before&&state.activeRun?.id===r.id&&state.selectedRun===r.id)renderRunDetail(state.activeRun);
+      if(state.activeRun?.id===r.id&&state.selectedRun===r.id){
+        if(childRunSignature(run)!==before)renderRunDetail(state.activeRun);
+        if(shouldPollFailedParentAfterChildSucceeded(state.activeRun))refreshFailedParentRun(r.id);
+      }
     }).catch(()=>{state.childRuns[id]={...(cached||{}),loading:false,at:Date.now()}});
   }
+  if(shouldPollFailedParentAfterChildSucceeded(r))refreshFailedParentRun(r.id);
   return ids;
 }
 // A parent run's own stream stays quiet while its child waits or runs, so poll the child here.
@@ -1109,16 +1196,16 @@ function watchChildRuns(r){
   const ids=refreshChildRuns(r);
   if(state.childRunTimer&&state.childRunWatch===r.id)return;
   clearInterval(state.childRunTimer);state.childRunTimer=null;
-  if(!ids.length||!['queued','running','waiting'].includes(r.status))return;
+  if(!ids.length||(!['queued','running','waiting'].includes(r.status)&&!hasUnsettledChildRuns(r)))return;
   state.childRunWatch=r.id;
   state.childRunTimer=setInterval(()=>{
     if(document.hidden)return;
     const run=state.activeRun;
     if(activeViewName()!=='runs'||$('#runsDetailSection')?.hidden)return;
-    if(!run||run.id!==r.id||state.selectedRun!==r.id||!['running','waiting'].includes(run.status)){clearInterval(state.childRunTimer);state.childRunTimer=null;return}
+    if(!run||run.id!==r.id||state.selectedRun!==r.id||(!['running','waiting'].includes(run.status)&&!hasUnsettledChildRuns(run))){clearInterval(state.childRunTimer);state.childRunTimer=null;return}
     refreshChildRuns(run);
     if(runPageTarget(run,state.selectedRunNode).child)refreshRunPagesDelta(run.id);
-  },4000);
+  },3000);
 }
 function childSOPPanelHTML(r,nodeId){
   const x=r?.nodes?.[nodeId];
@@ -1126,7 +1213,7 @@ function childSOPPanelHTML(r,nodeId){
   const child=childRunState(x.childRunId);
   const open=`<button type="button" class="button ghost small" data-open-child-run="${escapeHTML(x.childRunId)}">打开子 SOP 运行</button>`;
   if(!child)return `<div class="child-sop-panel"><div class="child-sop-head"><b>子 SOP 运行</b>${open}</div><p class="muted">正在加载子 SOP 状态…</p></div>`;
-  const rows=(child.workflowSnapshot?.nodes||[]).map(n=>{const c=child.nodes?.[n.id]||{};return `<div class="child-sop-row"><span>${escapeHTML(n.name||n.id)}</span><span class="status ${escapeHTML(c.status||'pending')}">${statusText(c.status)||'待执行'}</span>${c.status==='failed'&&c.error?`<small>${escapeHTML(String(c.error).slice(0,200))}</small>`:''}</div>`}).join('');
+  const rows=(child.workflowSnapshot?.nodes||[]).map(n=>{const c=child.nodes?.[n.id]||{};const skipped=isSkippedCheckNode(child,n.id);const stText=skipped?'已跳过检查 · 未验证 / 例外放行':(statusText(c.status)||'待执行');const stStyle=skipped?' style="background:rgba(245,158,11,0.14);color:#d97706;border:1px solid rgba(217,119,6,0.45)"':'';return `<div class="child-sop-row"><span>${escapeHTML(n.name||n.id)}</span><span class="status ${skipped?'waiting_approval':escapeHTML(c.status||'pending')}"${stStyle}>${stText}</span>${c.status==='failed'&&c.error?`<small>${escapeHTML(String(c.error).slice(0,200))}</small>`:''}</div>`}).join('');
   return `<div class="child-sop-panel"><div class="child-sop-head"><b>子 SOP：${escapeHTML(child.workflowSnapshot?.name||child.workflowId||'')}</b><span class="status ${runDisplayStatusClass(child)}">${runDisplayStatus(child)}</span>${open}</div>${rows}</div>`;
 }
 function childSOPCalloutHTML(r){
@@ -1136,7 +1223,7 @@ function childSOPCalloutHTML(r){
     if(x.status!=='running'&&!(x.status==='failed'&&r.status==='failed'))continue;
     const child=childRunState(x.childRunId);
     if(!child){
-      if(x.status==='failed'){const parentName=(r.workflowSnapshot?.nodes||[]).find(n=>n.id===nodeId)?.name||nodeId;out.push(`<div class="child-sop-callout failed"><div><b>「${escapeHTML(parentName)}」里的子 SOP 失败了</b><p>在子 SOP 运行里重试或手动通过后，父流程会继续。</p></div><button type="button" class="button primary small" data-open-child-run="${escapeHTML(x.childRunId)}">查看子 SOP 运行</button></div>`);}
+      if(x.status==='failed'){const parentName=(r.workflowSnapshot?.nodes||[]).find(n=>n.id===nodeId)?.name||nodeId;out.push(`<div class="child-sop-callout failed"><div><b>「${escapeHTML(parentName)}」里的子 SOP 失败了</b><p>请在子 SOP 运行中修复重试，或按例外放行跳过硬检查后，父流程会继续。</p></div><button type="button" class="button primary small" data-open-child-run="${escapeHTML(x.childRunId)}">查看子 SOP 运行</button></div>`);}
       continue;
     }
     const focus=childRunFocus(child);
@@ -1144,7 +1231,7 @@ function childSOPCalloutHTML(r){
     const parentName=(r.workflowSnapshot?.nodes||[]).find(n=>n.id===nodeId)?.name||nodeId,childName=child.workflowSnapshot?.name||child.workflowId||'';
     const nodeName=focus.node.name||focus.node.id,err=child.nodes?.[focus.node.id]?.error||'';
     const title=focus.status==='waiting_approval'?`「${parentName}」里的子 SOP 在等人工审批`:`「${parentName}」里的子 SOP 失败了`;
-    const detail=focus.status==='waiting_approval'?`子 SOP「${childName}」的节点「${nodeName}」需要人工判断，审批在子 SOP 运行里处理，处理完父流程会自动继续。`:`子 SOP「${childName}」在节点「${nodeName}」失败${err?`：${String(err).slice(0,200)}`:''}。在子 SOP 运行里重试或手动通过后，父流程会继续。`;
+    const detail=focus.status==='waiting_approval'?`子 SOP「${childName}」的节点「${nodeName}」需要人工判断，审批在子 SOP 运行里处理，处理完父流程会自动继续。`:`子 SOP「${childName}」在节点「${nodeName}」失败${err?`：${String(err).slice(0,200)}`:''}。请在子 SOP 运行中修复重试，或按例外放行跳过检查后，父流程会继续。`;
     out.push(`<div class="child-sop-callout ${focus.status}"><div><b>${escapeHTML(title)}</b><p>${escapeHTML(detail)}</p></div><button type="button" class="button primary small" data-open-child-run="${escapeHTML(x.childRunId)}">${focus.status==='waiting_approval'?'去审批':'查看子 SOP 运行'}</button></div>`);
   }
   return out.join('');
@@ -1367,17 +1454,22 @@ function deliveryReviewSummaryCardHTML(r,ctx,runProject){
   const issueCell=issue?.id
     ? `<div><strong class="callout-label">关联需求</strong><p class="callout-text" style="margin:2px 0 0"><button type="button" class="link-btn" data-open-delivery-issue="${escapeHTML(issue.id)}" style="padding:0;border:0;background:none;color:var(--accent,#4f46e5);font-weight:600;cursor:pointer;text-align:left">${escapeHTML((issue.key||('#'+issue.number))+' · '+(issue.title||'查看需求详情'))}</button></p></div>`
     : '';
+  const skippedChecks=skippedCheckRunCount(r);
   const autonomyPill=prFailed
     ? '<span class="callout-badge failed">PR 待重试</span>'
-    : (runProject?.fullAutonomy?`<span class="callout-badge" style="background:#059669;color:#fff">${window.wbIcon?wbIcon('shield-check',12):''} 全托管托底交付</span>`:'<span class="callout-badge" style="background:#059669;color:#fff">执行完成</span>');
+    : (skippedChecks>0
+      ? `<span class="callout-badge" style="background:rgba(245,158,11,0.16);color:#d97706;border:1px solid rgba(217,119,6,0.45)">${window.wbIcon?wbIcon('alert-triangle',12):''} 含未验证跳过检查（${skippedChecks}）</span>`
+      : (runProject?.fullAutonomy?`<span class="callout-badge" style="background:#059669;color:#fff">${window.wbIcon?wbIcon('shield-check',12):''} 全托管托底交付</span>`:'<span class="callout-badge" style="background:#059669;color:#fff">执行完成</span>'));
   const headline=prFailed
     ? 'SOP 执行已完成，但自动创建 GitHub PR 失败（补丁已安全保存，可一键重试）'
-    : (prUrl
-      ? '本次 SOP 已完成交付并创建 PR，等待人类最终审阅合入'
-      : '本次 SOP 执行已完成，代码补丁已就绪（等待创建 PR 或人工确认）');
+    : (skippedChecks>0
+      ? `本次 SOP 已完成，但有 ${skippedChecks} 项脚本检查被例外放行（未验证）`
+      : (prUrl
+        ? '本次 SOP 已完成交付并创建 PR，等待人类最终审阅合入'
+        : '本次 SOP 执行已完成，代码补丁已就绪（等待创建 PR 或人工确认）'));
   const prFailBanner=prFailed?`<p class="callout-text" style="margin:0 0 8px;color:#b91c1c;font-size:12px">${escapeHTML(prFailedEv.message||'')}</p>`:'';
-  const borderCol=prFailed?'rgba(220,38,38,.35)':'rgba(16,185,129,.35)';
-  const bgStyle=prFailed?'rgba(220,38,38,.05)':'linear-gradient(135deg,rgba(16,185,129,.07),rgba(59,130,246,.04))';
+  const borderCol=prFailed?'rgba(220,38,38,.35)':(skippedChecks>0?'rgba(217,119,6,.45)':'rgba(16,185,129,.35)');
+  const bgStyle=prFailed?'rgba(220,38,38,.05)':(skippedChecks>0?'rgba(245,158,11,.08)':'linear-gradient(135deg,rgba(16,185,129,.07),rgba(59,130,246,.04))');
   return `<div class="approval-callout" style="border-color:${borderCol};background:${bgStyle};margin-bottom:14px"><div class="callout-head"><div class="callout-title-row">${autonomyPill}<b class="callout-title">${headline}</b></div></div>${prFailBanner}<div class="callout-content" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:10px;margin:6px 0 10px">${issueCell}<div><strong class="callout-label">交付仓库与分支</strong><p class="callout-text" style="margin:2px 0 0"><b>${escapeHTML(repoName)}</b> · <code>${escapeHTML(branchText)}</code></p></div><div><strong class="callout-label">AI 自动托底记录</strong><p class="callout-text" style="margin:2px 0 0">${escapeHTML(autoSummary)}</p></div><div><strong class="callout-label">知识沉淀与证据</strong><p class="callout-text" style="margin:2px 0 0">${arts.length} 份不可变产物 · 已触发知识库增量更新</p></div></div><div class="ap-buttons" style="flex-wrap:wrap;gap:8px">${prAction}${groupBtn}${kbBtn}${reportBtn}${diffBtn}</div></div>`;
 }
 function renderRunDetail(r){
@@ -1385,12 +1477,18 @@ function renderRunDetail(r){
   let savedHumanContext=null;
   if(host.dataset.runId===r.id){
     const existingTa=host.querySelector('textarea[data-human-context]');
-    if(existingTa&&(existingTa.value||document.activeElement===existingTa)){
+    const existingTarget=host.querySelector('select[data-reject-target]');
+    const detailsOpen=Boolean(existingTa?.closest('details')?.open);
+    if((existingTa&&(existingTa.value||document.activeElement===existingTa||detailsOpen))||existingTarget){
       savedHumanContext={
-        value:existingTa.value,
-        focused:document.activeElement===existingTa,
-        selStart:typeof existingTa.selectionStart==='number'?existingTa.selectionStart:existingTa.value.length,
-        selEnd:typeof existingTa.selectionEnd==='number'?existingTa.selectionEnd:existingTa.value.length,
+        hasTa:Boolean(existingTa),
+        value:existingTa?existingTa.value:'',
+        focused:Boolean(existingTa&&document.activeElement===existingTa),
+        selStart:existingTa&&typeof existingTa.selectionStart==='number'?existingTa.selectionStart:(existingTa?existingTa.value.length:0),
+        selEnd:existingTa&&typeof existingTa.selectionEnd==='number'?existingTa.selectionEnd:(existingTa?existingTa.value.length:0),
+        selDir:existingTa?.selectionDirection||'none',
+        detailsOpen,
+        rejectTargetValue:existingTarget?existingTarget.value:null,
       };
     }
   }
@@ -1417,7 +1515,7 @@ function renderRunDetail(r){
   const runTabs=['overview:概览','trace:实时轨迹','logs:Worker日志','workspace:工作区'];
   if(previewEnabled)runTabs.push('preview:前端预览');
   runTabs.push('eval:智能评测');
-  host.innerHTML=`<div class="run-detail-main"><header class="run-detail-header"><div class="run-detail-topbar"><button class="button ghost small run-back-inline" data-run-back>← 返回运行列表</button><div class="run-breadcrumb"><span>${issueRef}</span><i>›</i><span>${escapeHTML(wf.name)}</span></div>${r.executionContext?.parentRunId?`<button class="button ghost small" data-open-parent-run="${escapeHTML(r.executionContext.parentRunId)}">↑ 返回父 SOP 运行</button>`:''}<div class="run-header-actions">${runGitHubPRControlHTML(r,ctx)}${issueId?`<button class="button primary small" data-open-issue="${escapeHTML(issueId)}">打开需求</button>`:''}${!r.pauseRequested?refreshRunSOPButtonHTML(r):''}<button class="button ghost small" data-open-flow>查看流程定义</button>${['queued','running','waiting'].includes(r.status)?'<button class="button danger-outline small" data-cancel-run>取消运行</button>':'<button class="button danger-outline small" data-delete-run>删除记录</button>'}</div></div><div class="run-header-main"><div><h2>${escapeHTML(ctx.issue?.title||wf.name)}</h2><p>${escapeHTML(r.input||'无运行输入')}</p></div><div class="run-status-wrap">${workspaceRestoreButtonHTML()}<span class="status ${runDisplayStatusClass(r)}">${runDisplayStatus(r)}</span>${r.status==='failed'&&!gongfengIssueClosed(ctx.issue)?'<button class="button primary small" data-resume-run>↻ 重试运行</button>':''}${canManuallyPassFailedNode(r)&&!gongfengIssueClosed(ctx.issue)?`<button class="button ghost small" data-pass-node="${escapeHTML(r.id)}" data-node="${escapeHTML(failedNodeId(r))}">手动通过</button>`:''}</div></div><div class="run-header-meta"><span class="run-meta-chip run-id-chip" title="${escapeHTML(r.id)}">Run <code>${escapeHTML(r.id.slice(-12))}</code><button type="button" class="run-id-copy" data-copy-run title="复制完整 Run ID" aria-label="复制 Run ID"><svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M10.5 5.5V3.5A1.5 1.5 0 0 0 9 2H3.5A1.5 1.5 0 0 0 2 3.5V9A1.5 1.5 0 0 0 3.5 10.5H5.5"/></svg></button></span>${runModeChipHTML(r,wf)}${runExecutionChipHTML(r)}<span class="run-meta-chip"><svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2" style="vertical-align:-1px;margin-right:4px;"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>启动于 ${new Date(r.createdAt).toLocaleString()}</span><span class="run-meta-chip" title="${escapeHTML(runTimingTitle(r))}"><svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2" style="vertical-align:-1px;margin-right:4px;"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>执行 ${runElapsed(r)}${runWallNote(r)}</span></div></header><div class="run-section-label"><b>执行详情</b><div class="run-section-label-actions"><button class="button ghost small" data-export-logs title="下载本次运行全部节点的 Worker 日志">导出全部日志</button><div class="run-tabs" role="tablist">${runTabs.map(t=>{const[k,label]=t.split(':');return `<button class="run-tab ${runDetailTab===k?'active':''}" data-run-tab="${k}">${label}</button>`}).join('')}</div></div></div><div class="run-pane" data-run-pane="overview" ${runDetailTab==='overview'?'':'hidden'}><section class="run-context-grid">${runProgressCellHTML(r,wf,progress,graphNodes)}<div data-run-usage>${liveUsageHTML(r)}</div><div><span>交付物</span><b>${(r.artifacts||[]).length} 个不可变快照</b><small>按节点和尝试次数保留版本</small></div></section></section>${alignPanelHTML}${runIsGroupMode(r)?`<details class="run-sop-snapshot"><summary><div><b>已冷冻 SOP 快照</b><span>历史协作 · ${graphNodes.length} 个节点可展开审计</span></div></summary>`:''}<section class="run-graph-section"><div class="section-heading"><div><h3>节点执行拓扑</h3><span>点击节点查看该节点的输出、产物和执行事件</span></div><div class="graph-legend"><span><i class="succeeded"></i>完成</span><span><i class="running"></i>运行中</span><span><i class="waiting_approval"></i>待审批</span><span><i></i>未开始</span></div></div><div class="run-graph">${graphNodes.map((n,index)=>{const gv=graphNodeView(r,n.id),meta=nodeMeta(n),arts=(r.artifacts||[]).filter(a=>a.nodeId===n.id).length;return `${index?'<span class="graph-arrow">→</span>':''}<button class="graph-node ${gv.cls} ${state.selectedRunNode===n.id?'selected':''}" data-run-node="${escapeHTML(n.id)}"><span class="node-icon ${meta.kind}">${runNodeIcon(meta.kind)}</span><div><b>${escapeHTML(n.name)}</b><small>${escapeHTML(gv.text)}</small></div>${arts?`<em>${arts} 产物</em>`:''}</button>`}).join('')}</div></section><div class="node-drilldown"><section class="node-inspector"><div class="section-heading"><div class="node-inspector-title"><h3>${escapeHTML(selected?.name||'节点详情')}</h3><span class="node-activity-inline${inspectorRunning?' is-running':''}" ${nr.activity?'':'hidden'}>当前活动：<b>${escapeHTML(nr.activity||'')}</b></span><span class="node-inspector-model">${escapeHTML(nr.provider||'未分配')}${nr.model?` · ${escapeHTML(nr.model)}`:''}</span></div><span class="status node-inspector-status ${nr.status||'pending'}${inspectorRunning?' is-running':''}">${statusText(nr.status)||'待执行'}</span></div><div class="node-facts"><div><span>执行次数</span><b>${nr.attempt||0}</b></div><div><span>返工</span><b>${nr.reworkCount||0}</b></div><div><span>Token</span><b>${formatTokens(nr.usage?.totalTokens)}</b></div><div><span>工具调用</span><b>${nr.toolCalls||0}</b></div></div>${childSOPPanelHTML(r,selected?.id)}${gateResultCardHTML(nr)}${canRerunFromHere(r,selected?.id)?`<div class="node-rerun-row"><button type="button" class="button ghost small" data-rerun-from-here="${escapeHTML(selected.id)}">从这里重跑</button><small>保留上游结果，从本节点及下游重跑</small></div>`:''}${nr.output?`<div class="node-output"><div><b>节点输出</b><button data-copy-output>复制</button></div><pre>${escapeHTML(displayNodeOutput(nr.output))}</pre></div>`:'<div class="node-output empty"><b>节点输出</b><p>节点完成后，结构化输出会显示在这里。</p></div>'}<div class="runtime-details"><span>Sandbox <code>${escapeHTML(nr.sandboxId||'—')}</code></span><span>Session <code>${escapeHTML(nr.sessionId||'—')}</code></span></div></section><section class="node-artifacts"><div class="section-heading"><div><h3>节点交付物</h3><span>${nodeArtifacts.length} 个版本</span></div></div><div class="node-artifact-list">${nodeArtifacts.map(a=>`<button class="node-artifact-card" data-artifact="${escapeHTML(a.id)}"><span class="artifact-file-icon">${a.mediaType==='application/json'?'{}':'MD'}</span><div><b>${escapeHTML(a.name)}</b><span>${escapeHTML(a.path)}</span><small>attempt ${a.attempt} · ${Math.max(1,Math.ceil((a.size||0)/1024))} KB · ${(a.sha256||'').slice(0,10)}</small></div><i>预览 ›</i></button>`).join('')||'<div class="empty-inline"><span>◇</span><p>此节点还没有登记交付物</p></div>'}</div></section></div>${runIsGroupMode(r)?'</details>':''}</div><div class="run-pane" data-run-pane="trace" ${runDetailTab==='trace'?'':'hidden'}><section class="trace-section"><div class="section-heading"><div><h3>${telemetrySectionTitle(telAdapter)}</h3><span>${telPage?`${telemetry.length} 条已加载`:'加载最近 100 条'}</span></div><div class="trace-heading-actions">${telemetrySourceTabs(telAdapter,'data-tel-adapter')}${telPage?.hasMore?`<button class="button ghost small" data-tel-more>加载更早的 100 条</button>`:''}</div></div><div class="telemetry-feed">${telPage?([...telemetry].reverse().map(telemetryItemHTML).join('')||`<div class="empty-inline"><p>${telemetryEmptyHint(telAdapter)}</p></div>`):'<div class="empty-inline"><p>正在加载轨迹…</p></div>'}</div></section></div><div class="run-pane" data-run-pane="logs" ${runDetailTab==='logs'?'':'hidden'}><section class="worker-log-section"><div class="section-heading"><div><h3>Worker 日志</h3><span>${logPage?`${visibleWorkerLogs(logPage.items).length} 条调用`:(logBusy?'正在接收…':'实时加载最近调用')}</span></div><div class="worker-log-heading-actions">${logPage?.hasMore?`<button class="button ghost small" data-logs-more>加载更早的 100 条</button>`:''}</div></div><div class="worker-log-feed">${logPage?(visibleWorkerLogs(logPage.items).map(logLineHTML).join('')||'<div class="empty-inline"><p>该节点没有日志</p></div>'):'<div class="empty-inline"><p>正在加载 Worker 实时日志…</p></div>'}</div></section></div></div>`;  host.querySelector('.run-detail-main')?.insertAdjacentHTML('beforeend',`<div class="run-pane" data-run-pane="workspace" ${runDetailTab==='workspace'?'':'hidden'}>${workspacePaneHTML(r)}</div>${previewEnabled?`<div class="run-pane" data-run-pane="preview" ${runDetailTab==='preview'?'':'hidden'}>${previewPaneHTML(r)}</div>`:''}<div class="run-pane" data-run-pane="eval" ${runDetailTab==='eval'?'':'hidden'}>${runEvalPaneHTML(r)}</div>`);
+  host.innerHTML=`<div class="run-detail-main"><header class="run-detail-header"><div class="run-detail-topbar"><button class="button ghost small run-back-inline" data-run-back>← 返回运行列表</button><div class="run-breadcrumb"><span>${issueRef}</span><i>›</i><span>${escapeHTML(wf.name)}</span></div>${r.executionContext?.parentRunId?`<button class="button ghost small" data-open-parent-run="${escapeHTML(r.executionContext.parentRunId)}">↑ 返回父 SOP 运行</button>`:''}<div class="run-header-actions">${runGitHubPRControlHTML(r,ctx)}${issueId?`<button class="button primary small" data-open-issue="${escapeHTML(issueId)}">打开需求</button>`:''}${!r.pauseRequested?refreshRunSOPButtonHTML(r):''}<button class="button ghost small" data-open-flow>查看流程定义</button>${['queued','running','waiting'].includes(r.status)?'<button class="button danger-outline small" data-cancel-run>取消运行</button>':'<button class="button danger-outline small" data-delete-run>删除记录</button>'}</div></div><div class="run-header-main"><div><h2>${escapeHTML(ctx.issue?.title||wf.name)}</h2><p>${escapeHTML(r.input||'无运行输入')}</p></div><div class="run-status-wrap">${workspaceRestoreButtonHTML()}<span class="status ${runDisplayStatusClass(r)}">${runDisplayStatus(r)}</span>${r.status==='failed'&&!gongfengIssueClosed(ctx.issue)?'<button class="button primary small" data-resume-run>↻ 重试运行</button>':''}${canManuallyPassFailedNode(r)&&!gongfengIssueClosed(ctx.issue)?`<button class="button ghost small" style="color:#d97706;border-color:rgba(217,119,6,0.45);background:rgba(245,158,11,0.1);display:inline-flex;align-items:center;gap:4px" data-pass-node="${escapeHTML(r.id)}" data-node="${escapeHTML(failedNodeId(r))}">${window.wbIcon?wbIcon('alert-triangle',12):''} 跳过这项检查并继续（未验证）</button>`:''}</div></div><div class="run-header-meta"><span class="run-meta-chip run-id-chip" title="${escapeHTML(r.id)}">Run <code>${escapeHTML(r.id.slice(-12))}</code><button type="button" class="run-id-copy" data-copy-run title="复制完整 Run ID" aria-label="复制 Run ID"><svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M10.5 5.5V3.5A1.5 1.5 0 0 0 9 2H3.5A1.5 1.5 0 0 0 2 3.5V9A1.5 1.5 0 0 0 3.5 10.5H5.5"/></svg></button></span>${runModeChipHTML(r,wf)}${runExecutionChipHTML(r)}<span class="run-meta-chip"><svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2" style="vertical-align:-1px;margin-right:4px;"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>启动于 ${new Date(r.createdAt).toLocaleString()}</span><span class="run-meta-chip" title="${escapeHTML(runTimingTitle(r))}"><svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2" style="vertical-align:-1px;margin-right:4px;"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>执行 ${runElapsed(r)}${runWallNote(r)}</span></div></header><div class="run-section-label"><b>执行详情</b><div class="run-section-label-actions"><button class="button ghost small" data-export-logs title="下载本次运行全部节点的 Worker 日志">导出全部日志</button><div class="run-tabs" role="tablist">${runTabs.map(t=>{const[k,label]=t.split(':');return `<button class="run-tab ${runDetailTab===k?'active':''}" data-run-tab="${k}">${label}</button>`}).join('')}</div></div></div><div class="run-pane" data-run-pane="overview" ${runDetailTab==='overview'?'':'hidden'}><section class="run-context-grid">${runProgressCellHTML(r,wf,progress,graphNodes)}<div data-run-usage>${liveUsageHTML(r)}</div><div><span>交付物</span><b>${(r.artifacts||[]).length} 个不可变快照</b><small>按节点和尝试次数保留版本</small></div></section></section>${alignPanelHTML}${runIsGroupMode(r)?`<details class="run-sop-snapshot"><summary><div><b>已冷冻 SOP 快照</b><span>历史协作 · ${graphNodes.length} 个节点可展开审计</span></div></summary>`:''}<section class="run-graph-section"><div class="section-heading"><div><h3>节点执行拓扑</h3><span>点击节点查看该节点的输出、产物和执行事件</span></div><div class="graph-legend"><span><i class="succeeded"></i>完成</span><span><i class="running"></i>运行中</span><span><i class="waiting_approval"></i>待审批</span><span><i></i>未开始</span></div></div><div class="run-graph">${graphNodes.map((n,index)=>{const gv=graphNodeView(r,n.id),meta=nodeMeta(n),arts=(r.artifacts||[]).filter(a=>a.nodeId===n.id).length;return `${index?'<span class="graph-arrow">→</span>':''}<button class="graph-node ${gv.cls} ${state.selectedRunNode===n.id?'selected':''}" data-run-node="${escapeHTML(n.id)}"><span class="node-icon ${meta.kind}">${runNodeIcon(meta.kind)}</span><div><b>${escapeHTML(n.name)}</b><small>${escapeHTML(gv.text)}</small></div>${arts?`<em>${arts} 产物</em>`:''}</button>`}).join('')}</div></section><div class="node-drilldown"><section class="node-inspector"><div class="section-heading"><div class="node-inspector-title"><h3>${escapeHTML(selected?.name||'节点详情')}</h3><span class="node-activity-inline${inspectorRunning?' is-running':''}" ${nr.activity?'':'hidden'}>当前活动：<b>${escapeHTML(nr.activity||'')}</b></span><span class="node-inspector-model">${escapeHTML(nr.provider||'未分配')}${nr.model?` · ${escapeHTML(nr.model)}`:''}</span></div><span class="status node-inspector-status ${isSkippedCheckNode(r,selected?.id)?'waiting_approval':(nr.status||'pending')}${inspectorRunning?' is-running':''}"${isSkippedCheckNode(r,selected?.id)?' style="background:rgba(245,158,11,0.14);color:#d97706;border:1px solid rgba(217,119,6,0.45);display:inline-flex;align-items:center;gap:4px"':''}>${isSkippedCheckNode(r,selected?.id)?`${window.wbIcon?wbIcon('alert-triangle',12):''} 已跳过检查 · 未验证 / 例外放行`:(statusText(nr.status)||'待执行')}</span></div><div class="node-facts"><div><span>执行次数</span><b>${nr.attempt||0}</b></div><div><span>返工</span><b>${nr.reworkCount||0}</b></div><div><span>Token</span><b>${formatTokens(nr.usage?.totalTokens)}</b></div><div><span>工具调用</span><b>${nr.toolCalls||0}</b></div></div>${childSOPPanelHTML(r,selected?.id)}${gateResultCardHTML(nr)}${canRerunFromHere(r,selected?.id)?`<div class="node-rerun-row"><button type="button" class="button ghost small" data-rerun-from-here="${escapeHTML(selected.id)}">从这里重跑</button><small>保留上游结果，从本节点及下游重跑</small></div>`:''}${nr.output?`<div class="node-output"><div><b>节点输出</b><button data-copy-output>复制</button></div><pre>${escapeHTML(displayNodeOutput(nr.output))}</pre></div>`:'<div class="node-output empty"><b>节点输出</b><p>节点完成后，结构化输出会显示在这里。</p></div>'}<div class="runtime-details"><span>Sandbox <code>${escapeHTML(nr.sandboxId||'—')}</code></span><span>Session <code>${escapeHTML(nr.sessionId||'—')}</code></span></div></section><section class="node-artifacts"><div class="section-heading"><div><h3>节点交付物</h3><span>${nodeArtifacts.length} 个版本</span></div></div><div class="node-artifact-list">${nodeArtifacts.map(a=>`<button class="node-artifact-card" data-artifact="${escapeHTML(a.id)}"><span class="artifact-file-icon">${a.mediaType==='application/json'?'{}':'MD'}</span><div><b>${escapeHTML(a.name)}</b><span>${escapeHTML(a.path)}</span><small>attempt ${a.attempt} · ${Math.max(1,Math.ceil((a.size||0)/1024))} KB · ${(a.sha256||'').slice(0,10)}</small></div><i>预览 ›</i></button>`).join('')||'<div class="empty-inline"><span>◇</span><p>此节点还没有登记交付物</p></div>'}</div></section></div>${runIsGroupMode(r)?'</details>':''}</div><div class="run-pane" data-run-pane="trace" ${runDetailTab==='trace'?'':'hidden'}><section class="trace-section"><div class="section-heading"><div><h3>${telemetrySectionTitle(telAdapter)}</h3><span>${telPage?`${telemetry.length} 条已加载`:'加载最近 100 条'}</span></div><div class="trace-heading-actions">${telemetrySourceTabs(telAdapter,'data-tel-adapter')}${telPage?.hasMore?`<button class="button ghost small" data-tel-more>加载更早的 100 条</button>`:''}</div></div><div class="telemetry-feed">${telPage?([...telemetry].reverse().map(telemetryItemHTML).join('')||`<div class="empty-inline"><p>${telemetryEmptyHint(telAdapter)}</p></div>`):'<div class="empty-inline"><p>正在加载轨迹…</p></div>'}</div></section></div><div class="run-pane" data-run-pane="logs" ${runDetailTab==='logs'?'':'hidden'}><section class="worker-log-section"><div class="section-heading"><div><h3>Worker 日志</h3><span>${logPage?`${visibleWorkerLogs(logPage.items).length} 条调用`:(logBusy?'正在接收…':'实时加载最近调用')}</span></div><div class="worker-log-heading-actions">${logPage?.hasMore?`<button class="button ghost small" data-logs-more>加载更早的 100 条</button>`:''}</div></div><div class="worker-log-feed">${logPage?(visibleWorkerLogs(logPage.items).map(logLineHTML).join('')||'<div class="empty-inline"><p>该节点没有日志</p></div>'):'<div class="empty-inline"><p>正在加载 Worker 实时日志…</p></div>'}</div></section></div></div>`;  host.querySelector('.run-detail-main')?.insertAdjacentHTML('beforeend',`<div class="run-pane" data-run-pane="workspace" ${runDetailTab==='workspace'?'':'hidden'}>${workspacePaneHTML(r)}</div>${previewEnabled?`<div class="run-pane" data-run-pane="preview" ${runDetailTab==='preview'?'':'hidden'}>${previewPaneHTML(r)}</div>`:''}<div class="run-pane" data-run-pane="eval" ${runDetailTab==='eval'?'':'hidden'}>${runEvalPaneHTML(r)}</div>`);
   if(keepFrame){const fresh=host.querySelector('iframe[data-vscode-frame]');if(fresh)fresh.replaceWith(existingFrame);}
   if(keepPreview){const fresh=host.querySelector('iframe[data-preview-frame]');if(fresh)fresh.replaceWith(existingPreviewFrame);}
   const headerActions=host.querySelector('.run-header-actions');if(r.status==='running'&&headerActions)headerActions.querySelector('[data-cancel-run]')?.insertAdjacentHTML('beforebegin','<button class="button ghost small" data-pause-run>暂停运行</button>');
@@ -1525,12 +1623,19 @@ function renderRunDetail(r){
   bindRunEvalPane(r,host);
   if(runDetailTab==='eval')loadRunEval(r.id);
   if(savedHumanContext){
+    if(savedHumanContext.rejectTargetValue!==null){
+      const restoredTarget=host.querySelector('select[data-reject-target]');
+      if(restoredTarget&&[...restoredTarget.options].some(o=>o.value===savedHumanContext.rejectTargetValue)){
+        restoredTarget.value=savedHumanContext.rejectTargetValue;
+      }
+    }
     const restoredTa=host.querySelector('textarea[data-human-context]');
     if(restoredTa){
+      if(savedHumanContext.detailsOpen){const d=restoredTa.closest('details');if(d)d.open=true}
       restoredTa.value=savedHumanContext.value;
       if(savedHumanContext.focused){
-        restoredTa.focus();
-        try{restoredTa.setSelectionRange(savedHumanContext.selStart,savedHumanContext.selEnd)}catch(_){}
+        restoredTa.focus({preventScroll:true});
+        try{restoredTa.setSelectionRange(savedHumanContext.selStart,savedHumanContext.selEnd,savedHumanContext.selDir)}catch(_){}
       }
     }
   }

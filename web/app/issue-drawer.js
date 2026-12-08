@@ -229,11 +229,37 @@ function renderIssueDetailTab(){
   const clarifyKey=state.issueDetailTab==='clarify'?issueClarifyViewKey(issue,project):'';
   if(clarifyKey&&clarifyKey===renderedIssueClarifyKey&&host.querySelector?.('.clarify-workspace'))return;
   const clarifyDraft=clarifyKey?captureIssueClarifyDraft(host):null;
-  const savedHumanCtx=host.querySelector?.('textarea[data-human-context]')?.value||'';
-  const humanCtxFocused=document.activeElement===host.querySelector?.('textarea[data-human-context]');
+  const existingHumanTa=host.querySelector?.('textarea[data-human-context]');
+  const existingRejectTarget=host.querySelector?.('select[data-reject-target]');
+  const humanDetailsOpen=Boolean(existingHumanTa?.closest('details')?.open);
+  const savedHumanCtx=(existingHumanTa&&(existingHumanTa.value||document.activeElement===existingHumanTa||humanDetailsOpen))||existingRejectTarget
+    ? {
+        value:existingHumanTa?existingHumanTa.value:'',
+        focused:Boolean(existingHumanTa&&document.activeElement===existingHumanTa),
+        selStart:existingHumanTa&&typeof existingHumanTa.selectionStart==='number'?existingHumanTa.selectionStart:(existingHumanTa?existingHumanTa.value.length:0),
+        selEnd:existingHumanTa&&typeof existingHumanTa.selectionEnd==='number'?existingHumanTa.selectionEnd:(existingHumanTa?existingHumanTa.value.length:0),
+        selDir:existingHumanTa?.selectionDirection||'none',
+        detailsOpen:humanDetailsOpen,
+        rejectTargetValue:existingRejectTarget?existingRejectTarget.value:null,
+      }
+    : null;
   const panes={conversations:'<div class="detail-empty">正在加载关联会话…</div>',overview:overviewPane(issue,data),operations:operationsPane(issue),clarify:clarifyPane(issue,project),sop:sopPane(issue,data),artifacts:artifactsPane(data),delivery:deliveryPane(issue,data),acceptance:acceptancePane(issue,data),activity:activityPane(issue,data)};
   host.innerHTML=panes[state.issueDetailTab]||'<div class="detail-empty">暂无内容</div>';
-  if(savedHumanCtx){const ta=host.querySelector('textarea[data-human-context]');if(ta){ta.value=savedHumanCtx;if(humanCtxFocused)ta.focus()}}
+  if(savedHumanCtx){
+    if(savedHumanCtx.rejectTargetValue!==null){
+      const target=host.querySelector('select[data-reject-target]');
+      if(target&&[...target.options].some(o=>o.value===savedHumanCtx.rejectTargetValue))target.value=savedHumanCtx.rejectTargetValue;
+    }
+    const ta=host.querySelector('textarea[data-human-context]');
+    if(ta){
+      if(savedHumanCtx.detailsOpen){const d=ta.closest('details');if(d)d.open=true}
+      ta.value=savedHumanCtx.value;
+      if(savedHumanCtx.focused){
+        ta.focus({preventScroll:true});
+        try{ta.setSelectionRange(savedHumanCtx.selStart,savedHumanCtx.selEnd,savedHumanCtx.selDir)}catch(_){}
+      }
+    }
+  }
   if(state.issueDetailTab==='conversations')void renderIssueConversations(issue,host);
   renderedIssueClarifyKey=clarifyKey;
   host.querySelectorAll('[data-edit-issue]').forEach(b=>b.onclick=()=>{closeIssueDrawer();openIssue(issue)});
@@ -586,7 +612,7 @@ function issueProgressActionsHTML(issue,run,{includeIssueActions=false}={}){
     const runId=escapeHTML(run.id);
     if(!gongfengIssueClosed(issue)&&!run.pauseRequested)workflowActions.push(refreshRunSOPButtonHTML(run));
     if(!issueExecutionBlocked(issue)){
-      if(canManuallyPassFailedNode(run))workflowActions.push(`<button class="button ghost small" data-pass-node="${runId}" data-node="${escapeHTML(failedNodeId(run))}">手动通过失败脚本</button>`);
+      if(canManuallyPassFailedNode(run))workflowActions.push(`<button class="button ghost small" style="color:#d97706;border-color:rgba(217,119,6,0.45);background:rgba(245,158,11,0.1);display:inline-flex;align-items:center;gap:4px" data-pass-node="${runId}" data-node="${escapeHTML(failedNodeId(run))}">${window.wbIcon?wbIcon('alert-triangle',12):''} 跳过这项检查并继续（未验证）</button>`);
       if(run.status==='failed')workflowActions.push(triggerSOPButton(issue,{ghost:true,text:'整条 SOP 从头触发'}));
     }
     logActions.push(`<button class="button ghost small" data-open-logs="${runId}">查看运行与日志</button>`);
@@ -995,7 +1021,7 @@ function formatActivityTime(ts){
 function activityEventLabel(type){
   return ({
     'run.started':'开始执行','run.failed':'执行失败','run.succeeded':'执行完成','run.cancelled':'已取消',
-    'node.started':'节点开始','node.failed':'节点失败','node.retry':'准备重试','node.succeeded':'节点完成','node.passed':'人工通过节点',
+    'node.started':'节点开始','node.failed':'节点失败','node.retry':'准备重试','node.succeeded':'节点完成','node.passed':'已跳过检查 · 未验证 / 例外放行',
     'task.created':'创建任务'
   }[type]||String(type||'').replace(/^node\./,'节点 · ').replace(/^run\./,'运行 · '));
 }

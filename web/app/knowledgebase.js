@@ -3,10 +3,70 @@
   function ic(name, size) {
     return typeof window !== 'undefined' && typeof window.wbIcon === 'function' ? window.wbIcon(name, size || 13) : '';
   }
+  const KB_VIEW_PREFS_KEY = 'webuddy.kb.viewPrefs';
+  const KB_ALL_VIEWS = [
+    { id: 'docs', label: '项目知识空间', simpleLabel: '项目知识空间' },
+    { id: 'blueprint', label: '看架构', simpleLabel: '资料总览' },
+    { id: 'statecharts', label: '业务状态与数据流', simpleLabel: '业务状态与数据流' },
+    { id: 'impact', label: '查改动影响', simpleLabel: '查改动影响' },
+    { id: 'chain', label: '问业务链路', simpleLabel: '问资料 / 查链路' },
+    { id: 'shared', label: '团队共享资料', simpleLabel: '团队共享资料' },
+    { id: 'er', label: '数据 ER 图', simpleLabel: '数据 ER 图' },
+    { id: 'flows', label: '业务流程列表', simpleLabel: '业务流程列表' },
+    { id: 'tables', label: '数据表清单', simpleLabel: '数据表清单' },
+    { id: 'questions', label: '待澄清问题', simpleLabel: '待澄清问题' },
+    { id: 'evidence', label: '源码行号核验', simpleLabel: '源码行号核验' },
+  ];
+  const KB_VALID_VIEW_IDS = new Set(KB_ALL_VIEWS.map(v => v.id));
+  const KB_DEFAULT_VIEW_PREFS = {
+    pinned: ['docs', 'blueprint', 'statecharts', 'impact', 'chain', 'shared'],
+    defaultTab: 'docs',
+  };
+
+  function readKbViewPrefs() {
+    const def = { pinned: KB_DEFAULT_VIEW_PREFS.pinned.slice(), defaultTab: KB_DEFAULT_VIEW_PREFS.defaultTab };
+    try {
+      const raw = JSON.parse(localStorage.getItem(KB_VIEW_PREFS_KEY) || 'null');
+      if (!raw || typeof raw !== 'object') return def;
+      const pinned = Array.isArray(raw.pinned)
+        ? raw.pinned.filter((id, idx, arr) => KB_VALID_VIEW_IDS.has(id) && arr.indexOf(id) === idx)
+        : def.pinned;
+      const defaultTab = KB_VALID_VIEW_IDS.has(raw.defaultTab) ? raw.defaultTab : def.defaultTab;
+      return {
+        pinned: pinned.length ? pinned : def.pinned,
+        defaultTab,
+      };
+    } catch (_) {
+      return def;
+    }
+  }
+
+  function writeKbViewPrefs(prefs) {
+    try {
+      const validPinned = Array.isArray(prefs?.pinned)
+        ? prefs.pinned.filter((id, idx, arr) => KB_VALID_VIEW_IDS.has(id) && arr.indexOf(id) === idx)
+        : KB_DEFAULT_VIEW_PREFS.pinned.slice();
+      const defaultTab = KB_VALID_VIEW_IDS.has(prefs?.defaultTab) ? prefs.defaultTab : KB_DEFAULT_VIEW_PREFS.defaultTab;
+      localStorage.setItem(KB_VIEW_PREFS_KEY, JSON.stringify({
+        pinned: validPinned.length ? validPinned : KB_DEFAULT_VIEW_PREFS.pinned.slice(),
+        defaultTab,
+      }));
+    } catch (_) {}
+  }
+
   const kbState = {
     repos: [],
     repoPath: localStorage.getItem('webuddy.kb.repoPath') || '',
-    tab: (function(){ try { return sessionStorage.getItem('webuddy.kb.tab') || 'blueprint'; } catch (_) { return 'blueprint'; } })(), // blueprint | er | statecharts | docs | chain | impact | questions | flows | tables | evidence
+    tab: (function () {
+      try {
+        const s = sessionStorage.getItem('webuddy.kb.tab');
+        if (s && KB_VALID_VIEW_IDS.has(s)) return s;
+      } catch (_) {}
+      return readKbViewPrefs().defaultTab || 'docs';
+    })(), // docs | blueprint | statecharts | impact | chain | shared | er | flows | tables | questions | evidence
+    _initializedTab: false,
+    showViewPrefs: false,
+    projectKnowledge: { projectId: '', loading: false, error: '', data: null, previewId: '' },
     overview: null,
     statecharts: null,
     searchQuery: '',
@@ -109,9 +169,42 @@
     }
   }
 
+  function activeProjectId() {
+    const selectedRepo = kbState.repos.find(r => r.localPath === kbState.repoPath);
+    return (selectedRepo && selectedRepo.projectId) || (window.state && window.state.projectFilter) || '';
+  }
+
+  async function loadProjectKnowledge(pid, force) {
+    const projectId = String(pid || activeProjectId() || '').trim();
+    if (!projectId) {
+      kbState.projectKnowledge = { projectId: '', loading: false, error: '', data: null, previewId: '' };
+      return;
+    }
+    if (!force && kbState.projectKnowledge.loading && kbState.projectKnowledge.projectId === projectId) return;
+    if (!force && kbState.projectKnowledge.data && kbState.projectKnowledge.projectId === projectId) return;
+    const prevPreview = kbState.projectKnowledge.projectId === projectId ? kbState.projectKnowledge.previewId : '';
+    kbState.projectKnowledge = { projectId, loading: true, error: '', data: kbState.projectKnowledge.projectId === projectId ? kbState.projectKnowledge.data : null, previewId: prevPreview };
+    render();
+    try {
+      const data = await reqJSON('/api/webuddy/kb/project-knowledge?projectId=' + encodeURIComponent(projectId));
+      if (kbState.projectKnowledge.projectId !== projectId) return;
+      kbState.projectKnowledge = { projectId, loading: false, error: '', data, previewId: prevPreview };
+    } catch (err) {
+      if (kbState.projectKnowledge.projectId !== projectId) return;
+      kbState.projectKnowledge = { projectId, loading: false, error: (err && err.message) || '加载项目经验与规则失败', data: null, previewId: '' };
+    }
+    render();
+  }
+
   async function loadKnowledgeBaseView() {
     const root = document.getElementById('knowledgebaseRoot');
     if (!root) return;
+    if (!kbState._initializedTab) {
+      kbState._initializedTab = true;
+      let sessionTab = '';
+      try { sessionTab = sessionStorage.getItem('webuddy.kb.tab') || ''; } catch (_) {}
+      kbState.tab = (sessionTab && KB_VALID_VIEW_IDS.has(sessionTab)) ? sessionTab : (readKbViewPrefs().defaultTab || 'docs');
+    }
     if (!root.innerHTML.trim()) {
       root.innerHTML = '<div class="wb-page"><div class="wb-header"><div><h1>知识库</h1><p class="wb-subtitle">正在加载项目知识图谱…</p></div></div></div>';
     }
@@ -128,6 +221,7 @@
       kbState.repoLoadError = (err && err.message) || '加载仓库列表失败';
       if (!Array.isArray(kbState.repos)) kbState.repos = [];
       if (kbState.repos.length === 0) {
+        if (expectedPid && kbState.tab === 'docs') void loadProjectKnowledge(expectedPid);
         render();
         return;
       }
@@ -137,6 +231,7 @@
       kbState.overview = null;
       kbState.statecharts = null;
       kbState.batchRunning = false;
+      if (expectedPid && kbState.tab === 'docs') void loadProjectKnowledge(expectedPid);
       render();
       return;
     }
@@ -160,6 +255,7 @@
           kbState.overview = null;
           kbState.statecharts = null;
           kbState.batchRunning = false;
+          if (kbState.tab === 'docs') void loadProjectKnowledge(activePid);
           render();
           return;
         }
@@ -177,10 +273,9 @@
       kbState.chainResult = null;
       kbState.impactResult = null;
     }
+    const selectedPid = activeProjectId();
     try {
       const q = kbState.repoPath ? ('?repoPath=' + encodeURIComponent(kbState.repoPath)) : '';
-      const selectedRepo = kbState.repos.find(r => r.localPath === kbState.repoPath);
-      const selectedPid = (selectedRepo && selectedRepo.projectId) || activePid || '';
       const needStatecharts = kbState.tab === 'statecharts';
       const [ov, sc, activeTasks] = await Promise.all([
         reqJSON('/api/webuddy/kb/overview' + q),
@@ -195,6 +290,13 @@
       ));
     } catch (err) {
       notify(err.message);
+    }
+    if (kbState.tab === 'docs' && selectedPid) {
+      void loadProjectKnowledge(selectedPid);
+    } else if (kbState.tab === 'shared' && !kbState.sharedItems) {
+      void loadSharedKB();
+    } else if (kbState.tab === 'questions' && kbState.questions === null) {
+      void loadQuestions();
     }
     render();
   }
@@ -526,6 +628,156 @@
     render();
   }
 
+  function renderProjectKnowledgePanel() {
+    const pid = activeProjectId();
+    const pk = kbState.projectKnowledge || {};
+    if (!pid) {
+      return (
+        '<section id="wbProjectKnowledgePanel" class="wb-panel" style="margin-bottom:14px">' +
+          '<div class="wb-item-top" style="margin-bottom:6px">' +
+            '<h3 style="margin:0;display:inline-flex;align-items:center;gap:6px">' + ic('book-open-check', 15) + ' 本项目已沉淀经验 / 规则</h3>' +
+          '</div>' +
+          '<div class="wb-empty" style="padding:12px">选择或关联项目后，可在此查看该项目沉淀的经验教训、代码审查规范与绑定规则/技能。</div>' +
+        '</section>'
+      );
+    }
+
+    const d = (pk.projectId === pid && pk.data) ? pk.data : null;
+    const experiences = Array.isArray(d?.experiences) ? d.experiences : [];
+    const rules = Array.isArray(d?.rules) ? d.rules : [];
+    const skills = Array.isArray(d?.skills) ? d.skills : [];
+    const conflictsCount = Number(d?.conflictsCount || 0);
+    const revisionCount = Number(d?.revisionCount || 0);
+
+    const expTypeLabel = t => ({
+      experience: '项目经验',
+      sop_lesson: 'SOP 教训',
+      code_review: '审查沉淀',
+    }[String(t || '').toLowerCase()] || '经验沉淀');
+    const expTypeIcon = t => ({
+      experience: 'lightbulb',
+      sop_lesson: 'compass',
+      code_review: 'search',
+    }[String(t || '').toLowerCase()] || 'book-open');
+
+    const headerBadges = d
+      ? '<span class="wb-badge info">' + experiences.length + ' 条经验</span>' +
+        '<span class="wb-badge info">' + rules.length + ' 条规则</span>' +
+        '<span class="wb-badge info">' + skills.length + ' 项技能</span>' +
+        (revisionCount > 0 ? '<span class="wb-badge unknown">' + ic('history', 11) + ' ' + revisionCount + ' 次修订</span>' : '') +
+        (conflictsCount > 0 ? '<span class="wb-badge fail">' + ic('alert-triangle', 11) + ' ' + conflictsCount + ' 处冲突</span>' : '')
+      : '';
+
+    let body = '';
+    if (pk.loading && !d) {
+      body = '<div class="wb-empty" style="padding:12px">正在加载本项目已沉淀经验与规则…</div>';
+    } else if (pk.error && !d) {
+      body = '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 0">' +
+        '<span class="wb-badge fail">' + ic('alert-triangle', 12) + ' ' + esc(pk.error) + '</span>' +
+        '<button type="button" class="button ghost small" id="wbRefreshProjKbBtn">重试</button>' +
+      '</div>';
+    } else {
+      const expHTML = experiences.length === 0
+        ? '<div class="wb-empty" style="padding:12px">暂无项目级经验沉淀（可在「团队共享资料」沉淀经验，或在代码核验时一键钉为永久业务底线）。</div>'
+        : '<div style="display:grid;gap:8px">' +
+            experiences.map(it => {
+              const hist = Array.isArray(it.history) ? it.history : [];
+              const ver = Number(it.version || 0) || (hist.length + 1);
+              const hasRev = ver > 1 || hist.length > 0;
+              const isPreview = pk.previewId === it.id;
+              return (
+                '<div class="wb-finding-card" style="padding:10px 12px;border-color:' + (it.conflict ? 'rgba(239,68,68,0.45)' : 'var(--line,#e2e8f0)') + ';background:var(--panel)">' +
+                  '<div class="wb-item-top" style="gap:8px;flex-wrap:wrap">' +
+                    '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0">' +
+                      '<strong style="font-size:13px">' + esc(it.title || '未命名经验') + '</strong>' +
+                      '<span class="wb-badge info">' + ic(expTypeIcon(it.sourceType), 11) + ' ' + esc(expTypeLabel(it.sourceType)) + '</span>' +
+                      (hasRev ? '<span class="wb-badge unknown">' + ic('history', 11) + ' v' + ver + (hist.length ? ' · ' + hist.length + ' 版历史' : '') + '</span>' : '') +
+                      (it.conflict ? '<span class="wb-badge fail">' + ic('alert-triangle', 11) + ' 冲突待核对</span>' : '') +
+                      (it.verifiedByHuman ? '<span class="wb-badge pass">' + ic('check-circle-2', 11) + ' 已确认</span>' : '<span class="wb-badge unknown">' + ic('clock', 11) + ' 待确认</span>') +
+                    '</div>' +
+                    '<div class="wb-actions" style="gap:6px;flex-wrap:wrap">' +
+                      '<button type="button" class="button ghost small" data-pk-preview="' + esc(it.id) + '">' + ic('eye', 12) + ' ' + (isPreview ? '收起预览' : '预览') + '</button>' +
+                      (!it.verifiedByHuman ? '<button type="button" class="button primary small" data-pk-confirm="' + esc(it.id) + '">' + ic('check', 12) + ' 确认生效</button>' : '') +
+                      (it.conflict ? '<button type="button" class="button ghost small" data-pk-resolve="' + esc(it.id) + '">' + ic('check-circle-2', 12) + ' 标记已核对</button>' : '') +
+                      '<button type="button" class="button ghost small" data-pk-jump-shared="' + esc(it.id) + '" data-pk-title="' + esc(it.title || '') + '">' + ic('external-link', 12) + ' 共享库</button>' +
+                    '</div>' +
+                  '</div>' +
+                  (it.conflict && it.conflictNote ? '<div style="margin-top:6px;font-size:12px;color:#b45309">' + ic('alert-triangle', 12) + ' ' + esc(it.conflictNote) + '</div>' : '') +
+                  (it.summary ? '<div style="margin-top:5px;font-size:12.5px;color:var(--muted)">' + esc(it.summary) + '</div>' : '') +
+                  (isPreview
+                    ? '<div style="margin-top:8px;padding-top:8px;border-top:1px solid var(--line,#e2e8f0)">' +
+                        (it.content ? '<pre class="wb-code" style="max-height:180px;white-space:pre-wrap">' + esc(it.content) + '</pre>' : '<div class="wb-meta">暂无正文内容</div>') +
+                        (hist.length ? '<div style="margin-top:6px;font-size:12px;color:var(--muted)">历史修订（' + hist.length + ' 版）：' + hist.map(h => 'v' + h.version + (h.updatedAt ? ' (' + esc(h.updatedAt) + ')' : '')).join(' · ') + '</div>' : '') +
+                      '</div>'
+                    : '') +
+                '</div>'
+              );
+            }).join('') +
+          '</div>';
+
+      const rulesHTML = rules.length === 0
+        ? '<div class="wb-meta">暂无项目绑定规则</div>'
+        : '<div style="display:grid;gap:6px">' +
+            rules.map(r =>
+              '<div style="padding:8px 10px;border-radius:8px;border:1px solid var(--line,#e2e8f0);background:var(--panel)">' +
+                '<div class="wb-item-top" style="gap:6px;flex-wrap:wrap">' +
+                  '<strong style="font-size:12.5px">' + ic('shield-check', 12) + ' ' + esc(r.name || r.id) + '</strong>' +
+                  '<div class="wb-actions" style="gap:4px">' +
+                    (r.global ? '<span class="wb-badge pass">全局规则</span>' : '<span class="wb-badge info">项目规则</span>') +
+                    (r.priority ? '<span class="wb-badge unknown">P' + esc(r.priority) + '</span>' : '') +
+                  '</div>' +
+                '</div>' +
+                (r.description ? '<div style="font-size:12px;color:var(--muted);margin-top:3px">' + esc(r.description) + '</div>' : '') +
+                (r.content ? '<details style="margin-top:4px"><summary style="cursor:pointer;font-size:11.5px;color:var(--accent,#4f46e5)">查看规则正文</summary><pre class="wb-code" style="margin-top:4px;max-height:150px;white-space:pre-wrap">' + esc(r.content) + '</pre></details>' : '') +
+              '</div>'
+            ).join('') +
+          '</div>';
+
+      const skillsHTML = skills.length === 0
+        ? '<div class="wb-meta">暂无项目绑定技能</div>'
+        : '<div style="display:grid;gap:6px">' +
+            skills.map(sk =>
+              '<div style="padding:8px 10px;border-radius:8px;border:1px solid var(--line,#e2e8f0);background:var(--panel)">' +
+                '<div class="wb-item-top" style="gap:6px;flex-wrap:wrap">' +
+                  '<strong style="font-size:12.5px">' + ic('wrench', 12) + ' ' + esc(sk.name || sk.id) + '</strong>' +
+                  '<span class="wb-badge info">项目技能</span>' +
+                '</div>' +
+                (sk.description ? '<div style="font-size:12px;color:var(--muted);margin-top:3px">' + esc(sk.description) + '</div>' : '') +
+                (sk.content ? '<details style="margin-top:4px"><summary style="cursor:pointer;font-size:11.5px;color:var(--accent,#4f46e5)">查看技能说明</summary><pre class="wb-code" style="margin-top:4px;max-height:150px;white-space:pre-wrap">' + esc(sk.content) + '</pre></details>' : '') +
+              '</div>'
+            ).join('') +
+          '</div>';
+
+      body =
+        '<div style="display:grid;grid-template-columns:minmax(260px,1.5fr) minmax(220px,1fr);gap:14px;align-items:start">' +
+          '<div style="min-width:0">' +
+            '<div class="wb-meta" style="margin-bottom:6px"><strong>经验与教训沉淀（experience / sop_lesson / code_review）</strong></div>' +
+            expHTML +
+          '</div>' +
+          '<div style="min-width:0;display:grid;gap:10px">' +
+            '<div><div class="wb-meta" style="margin-bottom:6px"><strong>项目绑定规则 (' + rules.length + ')</strong></div>' + rulesHTML + '</div>' +
+            '<div><div class="wb-meta" style="margin-bottom:6px"><strong>项目绑定技能 (' + skills.length + ')</strong></div>' + skillsHTML + '</div>' +
+          '</div>' +
+        '</div>';
+    }
+
+    return (
+      '<section id="wbProjectKnowledgePanel" class="wb-panel" style="margin-bottom:14px">' +
+        '<div class="wb-item-top" style="margin-bottom:10px;gap:8px;flex-wrap:wrap">' +
+          '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">' +
+            '<h3 style="margin:0;display:inline-flex;align-items:center;gap:6px">' + ic('book-open-check', 15) + ' 本项目已沉淀经验 / 规则</h3>' +
+            headerBadges +
+          '</div>' +
+          '<div class="wb-actions" style="gap:6px">' +
+            '<button type="button" class="button ghost small" id="wbRefreshProjKbBtn">' + ic('refresh-cw', 12) + ' 刷新</button>' +
+            '<button type="button" class="button ghost small" id="wbJumpSharedKbBtn">' + ic('globe', 12) + ' 前往团队共享库</button>' +
+          '</div>' +
+        '</div>' +
+        body +
+      '</section>'
+    );
+  }
+
   function renderDocsTab(ov) {
     const builtins = (ov && ov.builtinDocs) || [];
     const allPages = (ov && ov.pages) || [];
@@ -636,7 +888,7 @@
         '</div>'
       : '<div class="wb-panel wb-empty">点击左侧核心文档、项目知识页或内置领域知识（国密改造、数据库方言、信创 .NET 等）进行富文本 Wiki 阅读，支持人工确认、相对链接跳转与源码行号直跳。</div>';
 
-    return '<div class="wb-split"><div class="wb-panel">' + leftHTML + '</div><div>' + rightHTML + '</div></div>';
+    return renderProjectKnowledgePanel() + '<div class="wb-split"><div class="wb-panel">' + leftHTML + '</div><div>' + rightHTML + '</div></div>';
   }
 
   async function loadSharedKB() {
@@ -1099,21 +1351,52 @@
         : '');
 
     const scCount = (kbState.statecharts && Array.isArray(kbState.statecharts.charts)) ? kbState.statecharts.charts.length : 0;
-    const extraTabs = [
-      { id: 'er', label: '数据 ER 图' },
-      { id: 'flows', label: '业务流程列表' },
-      { id: 'tables', label: '数据表清单' },
-      { id: 'questions', label: '待澄清问题' + (openQs ? ' (' + openQs + ')' : '') },
-      { id: 'docs', label: '知识文档（AI/参考）' },
-      { id: 'evidence', label: '源码行号核验' },
-    ];
-    const activeExtra = extraTabs.find(t => t.id === kbState.tab);
-
     const isSimpleOrDoc = document.body.classList.contains('wb-simple-mode') || ov.kbMode === 'doc_fallback' || ov.kbMode === 'empty';
+    const prefs = readKbViewPrefs();
+    const pinnedSet = new Set(prefs.pinned);
+    const viewLabel = v => {
+      const base = isSimpleOrDoc && v.simpleLabel ? v.simpleLabel : v.label;
+      if (v.id === 'statecharts' && scCount) return base + ' (' + scCount + ')';
+      if (v.id === 'questions' && openQs) return base + ' (' + openQs + ')';
+      return base;
+    };
+    const pinnedTabs = KB_ALL_VIEWS.filter(v => pinnedSet.has(v.id));
+    const extraTabs = KB_ALL_VIEWS.filter(v => !pinnedSet.has(v.id));
+    const activeExtra = extraTabs.find(t => t.id === kbState.tab);
+    const viewPrefsPopoverHTML = kbState.showViewPrefs
+      ? '<div id="wbKbViewPrefsPopover" role="dialog" aria-label="自定义视角" style="position:absolute;right:0;top:calc(100% + 6px);z-index:60;width:340px;max-width:90vw;padding:12px 14px;border-radius:12px;border:1px solid var(--line,#cbd5e1);background:var(--panel,#fff);color:var(--text,#0f172a);box-shadow:0 12px 32px rgba(15,23,42,0.18)">' +
+          '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px">' +
+            '<strong style="font-size:13px;display:inline-flex;align-items:center;gap:6px">' + ic('sliders-horizontal', 13) + ' 自定义视角（' + KB_ALL_VIEWS.length + ' 项）</strong>' +
+            '<div style="display:flex;gap:6px">' +
+              '<button type="button" class="button ghost small" id="wbKbResetViewPrefsBtn" style="padding:2px 8px;font-size:11.5px">恢复默认</button>' +
+              '<button type="button" class="button ghost small" id="wbKbCloseViewPrefsBtn" aria-label="关闭" style="padding:2px 6px">' + ic('x', 13) + '</button>' +
+            '</div>' +
+          '</div>' +
+          '<p style="margin:0 0 8px;font-size:11.5px;color:var(--muted,#64748b)">勾选固定在顶部标签栏，未勾选自动收进「更多视角」，并可设置默认打开的视角。</p>' +
+          '<div style="display:grid;gap:5px;max-height:320px;overflow-y:auto">' +
+            KB_ALL_VIEWS.map(v => {
+              const isPinned = pinnedSet.has(v.id);
+              const isDef = prefs.defaultTab === v.id;
+              return (
+                '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:5px 8px;border-radius:8px;border:1px solid var(--line,#e2e8f0)">' +
+                  '<label style="display:flex;align-items:center;gap:7px;font-size:12.5px;cursor:pointer;flex:1;min-width:0">' +
+                    '<input type="checkbox" data-kb-pin-toggle="' + esc(v.id) + '"' + (isPinned ? ' checked' : '') + '>' +
+                    '<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(v.label) + '</span>' +
+                  '</label>' +
+                  '<button type="button" class="button ' + (isDef ? 'primary' : 'ghost') + ' small" data-kb-set-default="' + esc(v.id) + '" style="padding:2px 8px;font-size:11px;flex-shrink:0">' +
+                    (isDef ? (ic('check', 11) + ' 默认') : '设为默认') +
+                  '</button>' +
+                '</div>'
+              );
+            }).join('') +
+          '</div>' +
+        '</div>'
+      : '';
+
     root.innerHTML =
       '<div class="wb-page">' +
         '<div class="wb-header">' +
-          '<div><h1>' + (isSimpleOrDoc ? '我的资料与知识库' : '知识库') + '</h1><p class="wb-subtitle">' + (isSimpleOrDoc ? '上传文档、扫描任意文件夹，直接向 AI 提问并沉淀团队经验。' : '看架构、业务状态与数据流、查改动影响、问业务逻辑，3 秒定位到代码。') + '</p></div>' +
+          '<div><h1>' + (isSimpleOrDoc ? '我的资料与知识库' : '知识库') + '</h1><p class="wb-subtitle">' + (isSimpleOrDoc ? '上传文档、扫描任意文件夹，直接向 AI 提问并沉淀团队经验。' : '项目知识空间、看架构、业务状态与数据流、查改动影响，3 秒定位到代码。') + '</p></div>' +
           '<div class="wb-toolbar">' +
             repoSelectHTML +
             '<button type="button" class="button primary" id="wbKbQuickUploadBtn">+ 上传文档 / 资料</button>' +
@@ -1128,17 +1411,21 @@
             '<button type="button" class="button ghost" id="wbKbSearchBtn">搜索</button>' +
           '</div>' +
         '</div>' +
-        '<div class="wb-tabs" style="align-items:center">' +
-          '<button type="button" class="wb-tab ' + (kbState.tab === 'blueprint' ? 'active' : '') + '" data-kb-tab="blueprint">' + (isSimpleOrDoc ? '资料总览' : '看架构') + '</button>' +
-          (isSimpleOrDoc ? '' : '<button type="button" class="wb-tab ' + (kbState.tab === 'statecharts' ? 'active' : '') + '" data-kb-tab="statecharts">业务状态与数据流' + (scCount ? ' (' + scCount + ')' : '') + '</button>') +
-          (isSimpleOrDoc ? '' : '<button type="button" class="wb-tab ' + (kbState.tab === 'impact' ? 'active' : '') + '" data-kb-tab="impact">查改动影响</button>') +
-          '<button type="button" class="wb-tab ' + (kbState.tab === 'chain' ? 'active' : '') + '" data-kb-tab="chain">' + (isSimpleOrDoc ? '问资料 / 查链路' : '问业务链路') + '</button>' +
-          '<button type="button" class="wb-tab ' + (kbState.tab === 'shared' ? 'active' : '') + '" data-kb-tab="shared">团队共享资料</button>' +
-          (isSimpleOrDoc ? '' : ('<select id="wbKbMoreTabSelect" aria-label="更多视角" style="margin-left:auto;min-width:150px;height:32px;font-size:13px">' +
-            '<option value="">更多视角</option>' +
-            extraTabs.map(t => '<option value="' + t.id + '"' + (activeExtra && activeExtra.id === t.id ? ' selected' : '') + '>' + esc(t.label) + '</option>').join('') +
-          '</select>')) +
-          '<span class="wb-meta" style="font-size:12px;' + (isSimpleOrDoc ? 'margin-left:auto' : '') + '">' + (isSimpleOrDoc ? ((ov.pageCount || 0) + ' 份知识页') : (((ov.domains || []).length) + ' 域 · ' + (ov.flowCount || 0) + ' 流程 · ' + (ov.tableCount || 0) + ' 表')) + '</span>' +
+        '<div class="wb-tabs" style="align-items:center;position:relative">' +
+          pinnedTabs.map(v =>
+            '<button type="button" class="wb-tab ' + (kbState.tab === v.id ? 'active' : '') + '" data-kb-tab="' + esc(v.id) + '">' + esc(viewLabel(v)) + '</button>'
+          ).join('') +
+          (extraTabs.length
+            ? ('<select id="wbKbMoreTabSelect" aria-label="更多视角" style="margin-left:auto;min-width:140px;height:32px;font-size:13px">' +
+                '<option value="">更多视角</option>' +
+                extraTabs.map(t => '<option value="' + esc(t.id) + '"' + (activeExtra && activeExtra.id === t.id ? ' selected' : '') + '>' + esc(viewLabel(t)) + '</option>').join('') +
+              '</select>')
+            : '') +
+          '<span class="wb-meta" style="font-size:12px;' + (extraTabs.length ? '' : 'margin-left:auto') + '">' + (isSimpleOrDoc ? ((ov.pageCount || 0) + ' 份知识页') : (((ov.domains || []).length) + ' 域 · ' + (ov.flowCount || 0) + ' 流程 · ' + (ov.tableCount || 0) + ' 表')) + '</span>' +
+          '<div id="wbKbViewPrefsWrap" style="position:relative;display:inline-flex;align-items:center">' +
+            '<button type="button" class="button ghost small" id="wbKbViewPrefsBtn" aria-haspopup="dialog" aria-expanded="' + (kbState.showViewPrefs ? 'true' : 'false') + '">' + ic('sliders-horizontal', 13) + ' 自定义视角</button>' +
+            viewPrefsPopoverHTML +
+          '</div>' +
         '</div>' +
         repoErrorBanner +
         ((ov.kbMode === 'doc_fallback' || ov.kbMode === 'partial_fallback')
@@ -1209,6 +1496,7 @@
           kbState.impactResult = null;
           kbState.evidenceResult = null;
           kbState.questions = null;
+          kbState.projectKnowledge = { projectId: '', loading: false, error: '', data: null, previewId: '' };
           loadKnowledgeBaseView();
         }
       });
@@ -1255,23 +1543,123 @@
       render();
       reqJSON('/api/webuddy/kb/statecharts' + q).then(sc => { kbState.statecharts = sc; render(); }).catch(() => { kbState.statecharts = { charts: [] }; render(); });
     };
+    const selectKbTab = nextTab => {
+      if (!nextTab || !KB_VALID_VIEW_IDS.has(nextTab)) return;
+      kbState.tab = nextTab;
+      kbState.showViewPrefs = false;
+      try { sessionStorage.setItem('webuddy.kb.tab', kbState.tab); } catch (_) {}
+      if (kbState.tab === 'questions' && kbState.questions === null) loadQuestions();
+      else if (kbState.tab === 'shared') loadSharedKB();
+      else if (kbState.tab === 'statecharts') ensureStatecharts();
+      else if (kbState.tab === 'docs') {
+        const pid = activeProjectId();
+        if (pid && (!kbState.projectKnowledge?.data || kbState.projectKnowledge.projectId !== pid)) {
+          loadProjectKnowledge(pid);
+        } else {
+          render();
+        }
+      } else render();
+    };
     root.querySelectorAll('[data-kb-tab]').forEach(btn => {
-      btn.addEventListener('click', () => {
-        kbState.tab = btn.dataset.kbTab;
-        try { sessionStorage.setItem('webuddy.kb.tab', kbState.tab); } catch (_) {}
-        if (kbState.tab === 'questions' && kbState.questions === null) loadQuestions();
-        else if (kbState.tab === 'shared') loadSharedKB();
-        else if (kbState.tab === 'statecharts') ensureStatecharts();
-        else render();
-      });
+      btn.addEventListener('click', () => selectKbTab(btn.dataset.kbTab));
     });
     root.querySelector('#wbKbMoreTabSelect')?.addEventListener('change', e => {
       if (!e.target.value) return;
-      kbState.tab = e.target.value;
+      selectKbTab(e.target.value);
+    });
+    root.querySelector('#wbKbViewPrefsBtn')?.addEventListener('click', e => {
+      e.stopPropagation();
+      kbState.showViewPrefs = !kbState.showViewPrefs;
+      render();
+    });
+    root.querySelector('#wbKbCloseViewPrefsBtn')?.addEventListener('click', () => {
+      kbState.showViewPrefs = false;
+      render();
+    });
+    root.querySelector('#wbKbResetViewPrefsBtn')?.addEventListener('click', () => {
+      writeKbViewPrefs(KB_DEFAULT_VIEW_PREFS);
+      kbState.tab = KB_DEFAULT_VIEW_PREFS.defaultTab;
       try { sessionStorage.setItem('webuddy.kb.tab', kbState.tab); } catch (_) {}
-      if (kbState.tab === 'questions' && kbState.questions === null) loadQuestions();
-      else if (kbState.tab === 'statecharts') ensureStatecharts();
-      else render();
+      notify('已恢复默认知识库视角与顺序');
+      render();
+    });
+    root.querySelectorAll('[data-kb-pin-toggle]').forEach(inp => {
+      inp.addEventListener('change', () => {
+        const id = inp.dataset.kbPinToggle;
+        const cur = readKbViewPrefs();
+        const set = new Set(cur.pinned);
+        if (inp.checked) {
+          set.add(id);
+        } else {
+          if (set.size <= 1) {
+            inp.checked = true;
+            notify('顶部至少保留 1 个常用视角');
+            return;
+          }
+          set.delete(id);
+        }
+        const nextPinned = KB_ALL_VIEWS.map(v => v.id).filter(vid => set.has(vid));
+        writeKbViewPrefs({ pinned: nextPinned, defaultTab: cur.defaultTab });
+        render();
+      });
+    });
+    root.querySelectorAll('[data-kb-set-default]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const id = btn.dataset.kbSetDefault;
+        if (!KB_VALID_VIEW_IDS.has(id)) return;
+        const cur = readKbViewPrefs();
+        writeKbViewPrefs({ pinned: cur.pinned, defaultTab: id });
+        const label = KB_ALL_VIEWS.find(v => v.id === id)?.label || id;
+        notify('已将「' + label + '」设为默认视角');
+        render();
+      });
+    });
+
+    root.querySelector('#wbRefreshProjKbBtn')?.addEventListener('click', () => {
+      loadProjectKnowledge(activeProjectId(), true);
+    });
+    root.querySelector('#wbJumpSharedKbBtn')?.addEventListener('click', () => {
+      kbState.sharedQuery = '';
+      selectKbTab('shared');
+    });
+    root.querySelectorAll('[data-pk-preview]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const id = btn.dataset.pkPreview;
+        kbState.projectKnowledge.previewId = kbState.projectKnowledge.previewId === id ? '' : id;
+        render();
+      });
+    });
+    root.querySelectorAll('[data-pk-confirm]').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        const id = btn.dataset.pkConfirm;
+        if (!id) return;
+        try {
+          await reqJSON('/api/webuddy/kb/shared/' + encodeURIComponent(id) + '/confirm', { method: 'POST' });
+          notify('已确认生效，将在后续代码审查中作为项目参考/底线');
+          await loadProjectKnowledge(activeProjectId(), true);
+        } catch (err) {
+          notify(err.message || '确认失败');
+        }
+      });
+    });
+    root.querySelectorAll('[data-pk-resolve]').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        const id = btn.dataset.pkResolve;
+        if (!id) return;
+        try {
+          await reqJSON('/api/webuddy/kb/shared/' + encodeURIComponent(id) + '/resolve-conflict', { method: 'POST' });
+          notify('已标记该条经验冲突已核对');
+          await loadProjectKnowledge(activeProjectId(), true);
+        } catch (err) {
+          notify(err.message || '操作失败');
+        }
+      });
+    });
+    root.querySelectorAll('[data-pk-jump-shared]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        kbState.sharedQuery = btn.dataset.pkTitle || '';
+        selectKbTab('shared');
+      });
     });
     root.querySelector('#wbDocScopeFilter')?.addEventListener('change', e => { kbState.docScopeFilter = e.target.value; render(); });
     root.querySelector('#wbDocStatusFilter')?.addEventListener('change', e => { kbState.docStatusFilter = e.target.value; render(); });
@@ -1604,5 +1992,22 @@
     }
   });
 
+  if (typeof document !== 'undefined') {
+    document.addEventListener('pointerdown', e => {
+      if (!kbState.showViewPrefs) return;
+      const wrap = document.getElementById('wbKbViewPrefsWrap');
+      if (wrap && e.target instanceof Element && wrap.contains(e.target)) return;
+      kbState.showViewPrefs = false;
+      render();
+    });
+    document.addEventListener('keydown', e => {
+      if (e.key === 'Escape' && kbState.showViewPrefs) {
+        kbState.showViewPrefs = false;
+        render();
+      }
+    });
+  }
+
   window.loadKnowledgeBaseView = loadKnowledgeBaseView;
+  window.renderKnowledgeBaseView = render;
 })();

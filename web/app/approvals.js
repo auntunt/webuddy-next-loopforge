@@ -255,7 +255,7 @@ function failedResumePanelHTML(run){
     ? `<div class="callout-section" style="margin-bottom:8px"><strong class="callout-label">失败节点：${escapeHTML(nodeName)}</strong><p class="callout-text">${escapeHTML(errReason)}</p>${credentialActionHTML(errReason)}</div>`
     : `<p class="callout-hint" style="margin:0 0 8px">步骤「${escapeHTML(nodeName)}」执行失败，${isScript?'可直接重试或例外跳过检查。':'请补充上下文后重跑当前节点。'}</p>`;
   const bypassBtn=canManuallyPassFailedNode(run)
-    ? `<button type="button" class="button ghost small" data-pass-node="${escapeHTML(runId)}" data-node="${escapeHTML(node?.id||'')}">跳过这项检查并继续（例外放行）</button>`
+    ? `<button type="button" class="button ghost small" style="color:#d97706;border-color:rgba(217,119,6,0.45);background:rgba(245,158,11,0.1);display:inline-flex;align-items:center;gap:4px" data-pass-node="${escapeHTML(runId)}" data-node="${escapeHTML(node?.id||'')}">${window.wbIcon?wbIcon('alert-triangle',12):''} 跳过这项检查并继续（例外放行）</button>`
     : '';
   return `<div class="human-decision" data-human-context-root>${reasonHTML}${field}<div class="ap-buttons"><button type="button" class="button primary small" data-resume-run="${escapeHTML(runId)}">${retry}失败节点</button>${bypassBtn}</div></div>`;
 }
@@ -523,8 +523,8 @@ function failedNodeRecoveryCalloutHTML(runId,node,nr){
   sections.push(`<p class="callout-hint">${hint}</p>`);
   const field=isScript?'':humanContextFieldHTML();
   const buttons=isScript
-    ? `<button type="button" class="button primary" data-resume-run="${escapeHTML(runId)}">重试</button>${rejectControls}<button type="button" class="button ghost" data-pass-node="${escapeHTML(runId)}" data-node="${escapeHTML(node?.id||'')}">跳过这项检查并继续（例外放行）</button>`
-    : `${rejectControls}<button type="button" class="button ${defaultTarget?'ghost':'primary'}" data-resume-run="${escapeHTML(runId)}">补充信息，重跑当前节点</button>${canManuallyPassFailedNode(cachedRun(runId))?`<button type="button" class="button ghost" data-pass-node="${escapeHTML(runId)}" data-node="${escapeHTML(node?.id||'')}">跳过这项检查并继续（例外放行）</button>`:''}`;
+    ? `<button type="button" class="button primary" data-resume-run="${escapeHTML(runId)}">重试</button>${rejectControls}<button type="button" class="button ghost" style="color:#d97706;border-color:rgba(217,119,6,0.45);background:rgba(245,158,11,0.1);display:inline-flex;align-items:center;gap:4px" data-pass-node="${escapeHTML(runId)}" data-node="${escapeHTML(node?.id||'')}">${window.wbIcon?wbIcon('alert-triangle',12):''} 跳过这项检查并继续（例外放行）</button>`
+    : `${rejectControls}<button type="button" class="button ${defaultTarget?'ghost':'primary'}" data-resume-run="${escapeHTML(runId)}">补充信息，重跑当前节点</button>${canManuallyPassFailedNode(cachedRun(runId))?`<button type="button" class="button ghost" style="color:#d97706;border-color:rgba(217,119,6,0.45);background:rgba(245,158,11,0.1);display:inline-flex;align-items:center;gap:4px" data-pass-node="${escapeHTML(runId)}" data-node="${escapeHTML(node?.id||'')}">${window.wbIcon?wbIcon('alert-triangle',12):''} 跳过这项检查并继续（例外放行）</button>`:''}`;
 
   return `<div class="approval-callout failed" data-human-context-root><div class="callout-head"><div class="callout-title-row"><span class="callout-badge failed">执行异常</span><b class="callout-title">节点已失败</b><span class="callout-node-name">步骤：<b>${nodeTitle}</b></span></div></div><div class="callout-content">${sections.join('')}</div>${field}<div class="ap-buttons">${buttons}</div></div>`;
 }
@@ -599,8 +599,8 @@ function pausedRunPanelHTML(run){
     ? '当前没有被打断的步骤。继续后会接着执行尚未完成的节点；如果流程已经走完，运行会正常结束。'
     : agentPaused
     ? `Agent 将优先接续原有 CLI 对话；若暂停前尚未建立会话，则在原工作区重新启动${scriptPaused?'；脚本会保留工作区并从头重新执行':''}。补充信息只会提供给 Agent。`
-    : '脚本会保留当前工作区并从头重新执行；不会恢复已终止的进程，也不需要补充信息。如果脚本卡在重跑也解决不了的问题上，也可以手动通过并继续下游。';
-  const passButton=pausedScriptNode&&!restored?`<button class="button ghost" data-pass-node="${escapeHTML(run.id)}" data-node="${escapeHTML(pausedScriptNode.id)}" title="跳过当前检查直接继续后续步骤，可随时重来">跳过此步直接继续</button>`:'';
+    : '脚本会保留当前工作区并从头重新执行；不会恢复已终止的进程，也不需要补充信息。如果脚本卡在重跑也解决不了的问题上，也可选择跳过该检查（将记录为已跳过检查 · 未验证 / 例外放行）。';
+  const passButton=pausedScriptNode&&!restored?`<button class="button ghost" style="color:#d97706;border-color:rgba(217,119,6,0.45);background:rgba(245,158,11,0.1);display:inline-flex;align-items:center;gap:4px" data-pass-node="${escapeHTML(run.id)}" data-node="${escapeHTML(pausedScriptNode.id)}" title="跳过当前检查直接继续后续步骤（将记录为未验证 / 例外放行），可随时重来">${window.wbIcon?wbIcon('alert-triangle',12):''} 跳过这项检查并继续（未验证）</button>`:'';
   const resumeLabel='直接继续';
   return `<div class="approval-callout paused-run-callout" data-human-context-root><div class="callout-head"><div class="callout-title-row"><span class="callout-badge human">运行已暂停</span><b class="callout-title">流程已暂停执行</b></div></div><div class="callout-content"><p class="callout-text">${detail}</p></div>${agentPaused?humanContextFieldHTML():''}<div class="ap-buttons"><button class="button primary" data-resume-paused="${escapeHTML(run.id)}">${resumeLabel}</button>${passButton}${refreshRunSOPButtonHTML(run)}</div></div>`;
 }
@@ -674,7 +674,18 @@ function bindPausedResumeActions(root){
 async function refreshRunSOP(runId){
   let current;
   try{current=await api(`/api/runs/${encodeURIComponent(runId)}`,{silent:true})}catch(e){return toast(e.message,'err')}
-  const latest=(state.data.workflows||[]).find(w=>w.id===current?.workflowId);
+  let latest=(state.data.workflows||[]).find(w=>w.id===current?.workflowId);
+  if(current?.workflowId){
+    try{
+      const freshWf=await api(`/api/workflows/${encodeURIComponent(current.workflowId)}`,{silent:true});
+      if(freshWf?.id){
+        latest=freshWf;
+        const wfIdx=(state.data.workflows||[]).findIndex(w=>w.id===freshWf.id);
+        if(wfIdx>=0)state.data.workflows[wfIdx]=freshWf;
+        else if(Array.isArray(state.data.workflows))state.data.workflows.push(freshWf);
+      }
+    }catch(_){}
+  }
   if(!latest)return toast('未找到最新 SOP','err');
   if(Number(latest.version||0)===Number(current.workflowSnapshot?.version||0)&&Number(latest.revision||0)===Number(current.workflowSnapshot?.revision||0))return toast('当前运行已使用最新 SOP');
   if(!await afConfirm({title:'更新 SOP 确认',message:'确定把当前运行更新为最新 SOP？已完成的同名节点和产物会保留，新节点会加入待执行；当前运行环境保持不变。',confirmText:'确认更新'}))return;
@@ -845,7 +856,8 @@ function approvalCardHTML(r){
   const more=`<div class="ap-more"><button type="button" class="ap-more-toggle" data-ap-more title="更多操作" aria-label="更多操作" aria-haspopup="menu" aria-expanded="false">${huiIcon('more-horizontal')}</button><div class="ap-more-menu" role="menu" hidden><button type="button" class="ap-menu-item danger" role="menuitem" data-cancel-run="${escapeHTML(r.id)}">${huiIcon('close')}<span>取消流程</span></button></div></div>`;
   const decision=r.pauseRequested?pausedRunPanelHTML(r):humanDecisionPanelHTML(r.id,nodeId,r.nodes?.[nodeId],node,r.workflowSnapshot?.nodes||[]);
   const reviewEvidence=webuddyApprovalReviewHTML(r,issue,title);
-  return `<div class="ap-card${approvalSelectable(r)&&approvalSelection().has(approvalKey(r.id,waitingNodeId(r)))?' is-selected':''}" data-approval-run-id="${escapeHTML(r.id)}"><div class="ap-card-head">${approvalSelectBoxHTML(r)}<div class="ap-main"><div class="ap-head"><b>${escapeHTML(title)}</b>${approvalStatusBadgeHTML(r.pauseRequested)}</div><div class="ap-meta">${keyHTML}${sep}${r.pauseRequested?'暂停于':'卡在'}「${escapeHTML(node?.name||nodeId||'确认')}」${sep}已等待 ${escapeHTML(relativeTime(r.createdAt).replace(/前$/,''))}</div></div><div class="ap-side">${sideButton}${!r.pauseRequested?refreshRunSOPButtonHTML(r):''}${more}</div></div>${(reviewEvidence||decision)?`<div class="ap-body">${reviewEvidence}${decision}</div>`:''}</div>`;
+  const cardNoteKey=`${approvalKey(r.id,nodeId)}:${r.nodes?.[nodeId]?.attempt??0}:${r.pauseRequested?'paused':'waiting'}`;
+  return `<div class="ap-card${approvalSelectable(r)&&approvalSelection().has(approvalKey(r.id,waitingNodeId(r)))?' is-selected':''}" data-approval-run-id="${escapeHTML(r.id)}" data-ap-note-key="${escapeHTML(cardNoteKey)}"><div class="ap-card-head">${approvalSelectBoxHTML(r)}<div class="ap-main"><div class="ap-head"><b>${escapeHTML(title)}</b>${approvalStatusBadgeHTML(r.pauseRequested)}</div><div class="ap-meta">${keyHTML}${sep}${r.pauseRequested?'暂停于':'卡在'}「${escapeHTML(node?.name||nodeId||'确认')}」${sep}已等待 ${escapeHTML(relativeTime(r.createdAt).replace(/前$/,''))}</div></div><div class="ap-side">${sideButton}${!r.pauseRequested?refreshRunSOPButtonHTML(r):''}${more}</div></div>${(reviewEvidence||decision)?`<div class="ap-body">${reviewEvidence}${decision}</div>`:''}</div>`;
 }
 function closeApprovalMoreMenus(except){
   document.querySelectorAll('#approvalsView .ap-more.is-open').forEach(more=>{
@@ -923,6 +935,25 @@ async function renderApprovals(background=false){
   const batch=$('#approvalBatch');
   if(batch){batch.innerHTML=approvalBatchBarHTML(items);batch.hidden=!batch.innerHTML;bindApprovalBatch()}
   const host=$('#approvalList');
+  const savedCardInputs=new Map();
+  host.querySelectorAll('.ap-card[data-ap-note-key]').forEach(card=>{
+    const noteKey=card.dataset.apNoteKey;
+    if(!noteKey)return;
+    const ta=card.querySelector('textarea[data-human-context]');
+    const target=card.querySelector('select[data-reject-target]');
+    const detailsOpen=Boolean(ta?.closest('details')?.open);
+    if((ta&&(ta.value||document.activeElement===ta||detailsOpen))||target){
+      savedCardInputs.set(noteKey,{
+        value:ta?ta.value:'',
+        detailsOpen,
+        focused:Boolean(ta&&document.activeElement===ta),
+        selStart:ta&&typeof ta.selectionStart==='number'?ta.selectionStart:(ta?ta.value.length:0),
+        selEnd:ta&&typeof ta.selectionEnd==='number'?ta.selectionEnd:(ta?ta.value.length:0),
+        selDir:ta?.selectionDirection||'none',
+        rejectTargetValue:target?target.value:null,
+      });
+    }
+  });
   const failedSectionHTML=failedRuns.length
     ? `<div style="margin-top:${items.length?18:0}px"><div style="font-size:13px;font-weight:700;color:#dc2626;margin:0 0 10px">${window.wbIcon?wbIcon('alert-triangle',14):''} 执行失败 · 待你处理（${failedRuns.length}）</div>${failedRuns.map(r=>{
         const issue=issueForRun(r);
@@ -944,5 +975,25 @@ async function renderApprovals(background=false){
   bindApprovalMoreMenus(host);
   host.querySelectorAll('[data-ap-select]').forEach(box=>{box.onchange=()=>{const key=approvalKey(box.dataset.apSelect,box.dataset.apNode);if(box.checked)approvalSelection().add(key);else approvalSelection().delete(key);refreshApprovalBatchUI()}});
   bindWaitingActions(host);
+  if(savedCardInputs.size){
+    host.querySelectorAll('.ap-card[data-ap-note-key]').forEach(card=>{
+      const saved=savedCardInputs.get(card.dataset.apNoteKey);
+      if(!saved)return;
+      if(saved.rejectTargetValue!==null){
+        const target=card.querySelector('select[data-reject-target]');
+        if(target&&[...target.options].some(o=>o.value===saved.rejectTargetValue))target.value=saved.rejectTargetValue;
+      }
+      const ta=card.querySelector('textarea[data-human-context]');
+      if(ta){
+        if(saved.detailsOpen){const d=ta.closest('details');if(d)d.open=true}
+        ta.value=saved.value;
+        ta.dispatchEvent(new Event('input',{bubbles:true}));
+        if(saved.focused){
+          ta.focus({preventScroll:true});
+          try{ta.setSelectionRange(saved.selStart,saved.selEnd,saved.selDir)}catch(_){}
+        }
+      }
+    });
+  }
   void renderWebuddyReviewApprovals(items);
 }
