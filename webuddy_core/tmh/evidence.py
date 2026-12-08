@@ -13,10 +13,52 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
+import os
 import time
+from contextlib import contextmanager
 from pathlib import Path
+from threading import Lock
 
 GENESIS = "0" * 64
+_fallback_lock = Lock()
+
+
+@contextmanager
+def _append_lock(path: Path):
+    """Serialize writers on a stable sibling file, including creation of the log."""
+    real_path = path.resolve()
+    lock_path = real_path.with_name(real_path.name + ".lock")
+    if lock_path.is_symlink():
+        raise ValueError("证据包锁文件不能是符号链接")
+    flags = os.O_RDWR | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+    with os.fdopen(os.open(lock_path, flags, 0o666), "a+b") as lock:
+        try:
+            import fcntl
+        except ImportError:
+            try:
+                import msvcrt
+            except ImportError:
+                with _fallback_lock:
+                    yield
+                return
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        yield  # closing the descriptor releases either OS lock
+
+
+def _append_line(path: Path, record: dict) -> None:
+    """Append under the caller's lock, repairing a missing final delimiter."""
+    line = json.dumps(record, ensure_ascii=True, allow_nan=False).encode("ascii") + b"\n"
+    with path.open("a+b") as stream:
+        if stream.seek(0, 2):
+            stream.seek(-1, 2)
+            if stream.read(1) != b"\n":
+                line = b"\n" + line
+        stream.write(line)
+        stream.flush()
 
 
 def now() -> str:
@@ -24,11 +66,22 @@ def now() -> str:
 
 
 def canon(obj) -> str:
-    return json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return json.dumps(obj, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":"))
 
 
 def digest(rec: dict) -> str:
     return hashlib.sha256(canon({k: v for k, v in rec.items() if k != "hash"}).encode("utf-8")).hexdigest()
+
+
+def _reject_non_finite(value: str):
+    raise ValueError("记录包含非有限数：" + value)
+
+
+def _finite_float(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        _reject_non_finite(value)
+    return number
 
 
 def read(path: Path) -> list[dict]:
@@ -36,24 +89,35 @@ def read(path: Path) -> list[dict]:
     if not path.exists():
         return []
     out = []
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if line.strip():
-            try:
-                out.append(json.loads(line))
-            except ValueError:
-                out.append({"kind": "unreadable", "raw": line[:200]})
+    for line in path.read_bytes().split(b"\n"):
+        line = line.removesuffix(b"\r")
+        if not line.strip(b" \t"):
+            continue
+        try:
+            record = json.loads(line.decode("utf-8"), parse_constant=_reject_non_finite, parse_float=_finite_float)
+        except (ValueError, RecursionError):
+            record = None
+        if not isinstance(record, dict):
+            record = {"kind": "unreadable", "_unreadable": True, "raw": line.decode("utf-8", errors="replace")[:200]}
+        out.append(record)
     return out
 
 
 def check(recs: list[dict]) -> tuple[bool, str]:
     """(intact, problem): every record's hash matches its content and links to the one before it."""
+    if not isinstance(recs, list):
+        return False, "记录字段不是列表"
     prev = GENESIS
     for i, r in enumerate(recs, 1):
-        if r.get("kind") == "unreadable":
+        if not isinstance(r, dict) or r.get("_unreadable") or r.get("kind") == "unreadable":
             return False, "第 %d 条记录不是合法 JSON（被改过）" % i
-        if r.get("seq") != i or r.get("prev") != prev:
+        if type(r.get("seq")) is not int or r["seq"] != i or not isinstance(r.get("prev"), str) or r["prev"] != prev:
             return False, "第 %d 条记录的顺序或前一条哈希对不上（有记录被删除、插入或调换）" % i
-        if digest(r) != r.get("hash"):
+        try:
+            matches = isinstance(r.get("hash"), str) and digest(r) == r["hash"]
+        except (TypeError, ValueError, RecursionError):  # includes unencodable lone surrogates
+            matches = False
+        if not matches:
             return False, "第 %d 条记录（%s）的内容和哈希对不上（被改过）" % (i, r.get("kind"))
         prev = r["hash"]
     return True, ""
@@ -65,17 +129,21 @@ def head(recs: list[dict]) -> str:
 
 def append(path: Path, kind: str, by: str, data: dict) -> dict:
     """Add one record. Refuses to extend a chain that no longer checks out: a broken package stays visibly broken."""
-    path = Path(path)
-    recs = read(path)
-    ok, why = check(recs)
-    if not ok:
-        raise ValueError("证据包已被改动，不能再追加：%s" % why)
-    rec = {"seq": len(recs) + 1, "ts": now(), "kind": kind, "by": by or "", "data": data, "prev": head(recs)}
-    rec["hash"] = digest(rec)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "a", encoding="utf-8") as f:
-        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-    return rec
+    if not isinstance(kind, str) or kind == "unreadable":
+        raise ValueError("记录类型非法或为保留字：unreadable")
+    by = by or ""
+    canon([by, data])  # Validate caller input before creating the directory or lock.
+    real_path = Path(path).resolve()
+    real_path.parent.mkdir(parents=True, exist_ok=True)
+    with _append_lock(real_path):
+        recs = read(real_path)
+        ok, why = check(recs)
+        if not ok:
+            raise ValueError("证据包已被改动，不能再追加：%s" % why)
+        rec = {"seq": len(recs) + 1, "ts": now(), "kind": kind, "by": by, "data": data, "prev": head(recs)}
+        rec["hash"] = digest(rec)
+        _append_line(real_path, rec)
+        return rec
 
 
 def latest(recs: list[dict], kind: str) -> dict | None:
@@ -111,15 +179,20 @@ def page(title: str, body: str, extra_css: str = "") -> str:
 
 
 # ---------------------------------------------------------------- export for third parties
-# The package leaves webuddy as an in-toto Statement v1 (https://in-toto.io/Statement/v1): the subject is the
+# The package leaves tmh as an in-toto Statement v1 (https://in-toto.io/Statement/v1): the subject is the
 # chain's head hash (and the commit the change landed in, when known), the predicate carries every record, so
-# anyone can recompute the chain without webuddy. The hashes carry no key: a file that is consistent with itself
+# anyone can recompute the chain without tmh. The hashes carry no key: a file that is consistent with itself
 # proves nothing on its own, since whoever edits a record can recompute every hash after it. What proves the
 # records were not changed is a hash the client wrote down when it signed (the sign-off page shows it) still being
 # in the chain, with the same records before it.
 STATEMENT = "https://in-toto.io/Statement/v1"
-PREDICATE = "https://webuddy.ai/evidence/v1"
+PREDICATE = "https://tmh.dev/evidence/v1"
+ACCEPTED_PREDICATES = frozenset({PREDICATE, "https://webuddy.ai/evidence/v1"})
 MIN_ANCHOR = 32  # hex characters of a kept hash we accept: shorter prefixes can be matched by trial edits
+
+
+def _statement_integrity(subject: list, summary: object) -> str:
+    return hashlib.sha256(canon({"subject": subject, "summary": summary}).encode("utf-8")).hexdigest()
 
 
 def statement(name: str, recs: list[dict], summary: dict, commit: str = "") -> dict:
@@ -127,7 +200,9 @@ def statement(name: str, recs: list[dict], summary: dict, commit: str = "") -> d
     if commit and len(commit) == 40:
         subject.append({"name": name + " 的代码提交", "digest": {"gitCommit": commit}})
     return {"_type": STATEMENT, "subject": subject, "predicateType": PREDICATE,
-            "predicate": {"exported": now(), "summary": summary, "records": recs}}
+            "predicate": {"exported": now(), "summary": summary,
+                          "integrity": _statement_integrity(subject, summary),
+                          "records": recs}}
 
 
 def payload(st: dict) -> bytes:
@@ -140,17 +215,22 @@ def check_signature(st: dict, key: str = "") -> tuple[str, str]:
     provider's fingerprint. Asking for a key makes a missing or uncheckable signature a failure, never a pass."""
     sig = st.get("signature")
     key = (key or "").strip()
-    if not sig:
+    if sig is None:
         if key:
             return "bad", "你要求签名出自 %s，但文件里没有签名：签名可能被去掉了" % key
         return "none", "没有签名：证明不了这份文件是谁导出的"
-    if not isinstance(sig, dict) or not sig.get("sig"):
+    if not isinstance(sig, dict) or not isinstance(sig.get("sig"), str) or not sig["sig"]:
         return "bad", "签名字段不完整：文件被改过"
-    from . import sign
+    try:
+        from . import sign
+    except ImportError:
+        return ("bad" if key else "unverifiable"), "未安装签名验证模块；所以没法确认签名%s" % ("，按你的要求判为不可信" if key else "")
     try:
         ok, fp = sign.verify(sig, payload(st))
     except sign.Unverifiable as e:
         return ("bad" if key else "unverifiable"), "%s；所以没法确认签名%s" % (e, "，按你的要求判为不可信" if key else "")
+    except (TypeError, ValueError, AttributeError, RecursionError):
+        return "bad", "签名或声明内容格式非法"
     if not ok:
         return "bad", "签名不对：文件在签名之后被改过，或签名是伪造的"
     if key and fp != key:
@@ -168,10 +248,18 @@ def verify_statement(st: dict, anchor: str = "", key: str = "", marked: bool = F
     def done(verdict):
         return verdict, (out if marked else [n for _, n in out])
 
-    if st.get("_type") != STATEMENT or st.get("predicateType") != PREDICATE:
-        out.append(("✗", "不是 webuddy 导出的证据包（类型不对）"))
+    if (not isinstance(st, dict) or not isinstance(st.get("_type"), str) or st["_type"] != STATEMENT
+            or not isinstance(st.get("predicateType"), str) or st["predicateType"] not in ACCEPTED_PREDICATES):
+        out.append(("✗", "不是 tmh 导出的证据包（类型不对）"))
         return done("bad")
-    recs = (st.get("predicate") or {}).get("records") or []
+    predicate = st.get("predicate")
+    if not isinstance(predicate, dict) or not isinstance(predicate.get("records"), list):
+        out.append(("✗", "声明缺少合法的 predicate.records 记录列表"))
+        return done("bad")
+    recs = predicate["records"]
+    if not recs:
+        out.append(("✗", "证据链为空，无法通过校验"))
+        return done("bad")
     ok, why = check(recs)
     if not ok:
         out.append(("✗", why))
@@ -181,10 +269,32 @@ def verify_statement(st: dict, anchor: str = "", key: str = "", marked: bool = F
     out.append(({"good": "✓", "none": "!", "unverifiable": "!"}.get(sv, "✗"), sn))
     if sv in ("bad", "other-key"):
         return done("bad")
-    sha = next((x["digest"].get("sha256") for x in st.get("subject") or [] if "sha256" in (x.get("digest") or {})), "")
+    subjects = st.get("subject")
+    if not isinstance(subjects, list) or any(
+        not isinstance(x, dict) or not isinstance(x.get("digest"), dict)
+        or ("sha256" in x["digest"] and not isinstance(x["digest"]["sha256"], str))
+        or ("gitCommit" in x["digest"] and (
+            not isinstance(x["digest"]["gitCommit"], str)
+            or len(x["digest"]["gitCommit"]) != 40
+            or any(c not in "0123456789abcdefABCDEF" for c in x["digest"]["gitCommit"])
+        ))
+        for x in subjects
+    ):
+        out.append(("✗", "声明的 subject 或 digest 字段格式非法"))
+        return done("bad")
+    sha = next((x["digest"]["sha256"] for x in subjects if "sha256" in x["digest"]), None)
+    if sha is None:
+        out.append(("✗", "声明缺少 sha256 摘要"))
+        return done("bad")
     if sha != head(recs):
         out.append(("✗", "声明里的摘要 %s 和记录算出来的 %s 对不上" % (sha[:12], head(recs)[:12])))
         return done("bad")
+    expected_integrity = predicate.get("integrity")
+    if expected_integrity is not None:
+        if (not isinstance(expected_integrity, str)
+                or _statement_integrity(subjects, predicate.get("summary")) != expected_integrity):
+            out.append(("✗", "声明的 subject / summary / gitCommit 摘要对不上（被篡改）"))
+            return done("bad")
     if not anchor:
         out.append(("!", "没有核对你另外记下的哈希：文件只证明自身前后一致，改过记录的人也能重算出一致的文件"))
         return done("consistent")

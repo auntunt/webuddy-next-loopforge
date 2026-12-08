@@ -19,9 +19,13 @@ CONTROL = {"if", "for", "while", "switch", "catch", "synchronized", "using", "lo
            "new", "else", "try", "finally", "do", "throw", "when", "base", "this", "super", "get", "set",
            "fixed", "checked", "unchecked", "nameof", "typeof", "sizeof", "default", "await", "yield"}
 CLASS_HEAD = re.compile(r"\b(class|interface|enum|record|struct)\s+(\w+)(?:\s*<[^>{]*>)?([^{]*)$", re.S)
-METHOD_HEAD = re.compile(r"(\w+)\s*(?:<[^>()]*>)?\s*\(([^()]*(?:\([^()]*\)[^()]*)*)\)\s*(?:throws\s+[\w.,\s]+|:\s*(?:base|this)\s*\([^)]*\)|where\s+[^{]+)?\s*$", re.S)
+MAX_DECLARATION_HEAD = 8192
+PAREN_CONTENT = r"(?:[^()]|\([^()]*\))*"
+METHOD_HEAD = re.compile(
+    rf"\b(\w+)(?:\s*<[^<>()]*>)?\s*\(({PAREN_CONTENT})\)"
+    r"(?:\s*throws\s+[\w.]+(?:\s*,\s*[\w.]+)*|\s*:\s*(?:base|this)\s*\([^)]*\)|\s*where\s+[^{}]+)?$", re.S)
 FIELD_DECL = re.compile(r"(?:^|\s)([A-Za-z_][\w.]*)(?:\s*<[^;=()]*>)?(?:\[\])?\s+(\w+)\s*(?:=[^;]*)?$", re.S)
-ANNOTATION = re.compile(r"@\w+(?:\.\w+)*(?:\s*\([^()]*(?:\([^()]*\)[^()]*)*\))?")
+ANNOTATION = re.compile(rf"@\w+(?:\.\w+)*(?:\s*\({PAREN_CONTENT}\))?")
 # Notes that CFR/Procyon/Vineflower/JD put above members of decompiled code: never a business description.
 DECOMPILER_NOTE = re.compile(r"^(WARNING\b|Exception decompiling|Decompiled\b|Decompilation\b|Enabled (aggressive|force)|Could not load|Loose catch|Converted monitor|"
                              r"Unable to fully|This method has failed|Lifted jumps|Inlined |Renamed from|Duplicate member|Illegal identifiers|Jad\b|JD-Core|"
@@ -55,20 +59,23 @@ def mask(text: str, strings: bool = True) -> str:
             j = n if j < 0 else j + 2
             blank(i, j)
             i = j
-        elif c == '"' and text.startswith('"""', i):
-            j = text.find('"""', i + 3)
-            j = n if j < 0 else j + 3
-            if strings:
-                blank(i + 1, j - 1)
-            i = j
         elif c == '"':
             verbatim = i > 0 and text[i - 1] == "@"
+            if not verbatim and text.startswith('"""', i):
+                j = i + 3
+                while j < n and not text.startswith('"""', j):
+                    j += 2 if text[j] == "\\" else 1
+                end = min(n, j + 3)
+                if strings:
+                    blank(i + 1, end - 1 if j < n else n)
+                i = end
+                continue
             j = i + 1
             while j < n:
                 if verbatim and text[j] == '"' and j + 1 < n and text[j + 1] == '"':
                     j += 2
                     continue
-                if not verbatim and text[j] == "\\":
+                if not verbatim and text[j] == "\\" and j + 1 < n and text[j + 1] != "\n":
                     j += 2
                     continue
                 if text[j] == '"' or (not verbatim and text[j] == "\n"):
@@ -177,19 +184,20 @@ def parse_source(rp: str, text: str, lang: str) -> list[dict]:
             i += 1
             continue
         head = masked[seg_start:i]
-        raw_annos = _clean_head(cmasked[seg_start:i])[0] if "@" in head or "[" in head else ""
+        bounded_head = len(head) <= MAX_DECLARATION_HEAD
+        raw_annos = _clean_head(cmasked[seg_start:i])[0] if bounded_head and ("@" in head or "[" in head) else ""
         top = stack[-1] if stack else None
         in_class_body = top is not None and top[0] == "class"
         in_method = any(k == "method" for k, _ in stack)
         if c == "{":
             kind = ("block", None)
-            if not in_method:
+            if not in_method and bounded_head:
                 annos, h = _clean_head(head)
                 annos = raw_annos or annos
                 cm = CLASS_HEAD.search(h)
                 if cm and (top is None or in_class_body or top[0] == "block"):
                     line = masked.count("\n", 0, seg_start + len(head) - len(head.lstrip())) + 1
-                    bases = [b for b in re.split(r"[\s,:]+|extends|implements", cm.group(3)) if b and b not in ("extends", "implements", "where")]
+                    bases = [b for b in re.split(r"[\s,:]+|\bextends\b|\bimplements\b", cm.group(3)) if b and b not in ("extends", "implements", "where")]
                     cls = {"name": cm.group(2), "kind": cm.group(1), "fqn": (pkg + "." if pkg else "") + cm.group(2), "file": rp, "line": line,
                            "bases": [_strip_generics(b) for b in bases], "head": " ".join(cm.group(3).split())[:400], "annos": annos, "fields": {}, "methods": {}, "lang": lang,
                            "comment": _comment_above(lines, line)}
@@ -217,7 +225,7 @@ def parse_source(rp: str, text: str, lang: str) -> list[dict]:
                 k, obj = stack.pop()
                 if k == "method":
                     obj["body_end"] = i
-        elif c == ";" and in_class_body:
+        elif c == ";" and in_class_body and bounded_head:
             _, h = _clean_head(head)
             h = re.sub(r"=.*$", "", h, flags=re.S).strip()
             toks = h.split()
@@ -260,7 +268,10 @@ def build_index(root: Path, cache=None) -> dict:
         suf = p.suffix.lower()
         if suf not in (".java", ".cs", ".go", ".py") or p.name.endswith("_test.go"):
             continue
-        rp = rel(root, p)
+        try:
+            rp = rel(root, p)
+        except (ValueError, RuntimeError, OSError):
+            continue
         if suf == ".py":
             part = cache.get("python-index", rp, p, lambda text: python_index.parse(rp, text)) if cache is not None else python_index.parse(rp, read_text(p))
             part = part or python_index.parse(rp, None)

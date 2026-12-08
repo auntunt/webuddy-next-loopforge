@@ -2,7 +2,11 @@
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 from pathlib import Path
+
+from .fsutil import is_safe_regular_file, read_regular_bytes, replace_file
 
 TMH_DIR = ".tmh"
 
@@ -45,20 +49,62 @@ def tmh_dir(root: Path) -> Path:
     return root / TMH_DIR
 
 
+def _config_path(root: Path) -> Path:
+    directory = tmh_dir(root)
+    path = directory / "config.json"
+    try:
+        if directory.is_symlink() or path.is_symlink() or not path.resolve().is_relative_to(root):
+            raise ValueError(".tmh/config.json must be a regular repository file")
+        if path.exists() and not is_safe_regular_file(root, path):
+            raise ValueError(".tmh/config.json must be a regular repository file")
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(f".tmh/config.json: {exc}") from exc
+    return path
+
+
+def _invalid_constant(value):
+    raise ValueError(f"invalid JSON constant {value}")
+
+
 def load(root: Path) -> dict:
-    p = tmh_dir(root) / "config.json"
+    root = root.resolve()
+    p = _config_path(root)
     cfg = json.loads(json.dumps(DEFAULT_CONFIG))
-    if p.exists():
-        user = json.loads(p.read_text(encoding="utf-8"))
-        _merge(cfg, user)
+    if not p.exists():
+        return cfg
+    try:
+        raw = read_regular_bytes(p, p.lstat().st_size, root=root)
+        if raw is None:
+            raise ValueError("cannot read regular file")
+        user = json.loads(raw.decode("utf-8"), parse_constant=_invalid_constant)
+    except (OSError, ValueError) as exc:
+        raise ValueError(f".tmh/config.json: {exc}") from exc
+    if not isinstance(user, dict):
+        raise ValueError(".tmh/config.json must contain a JSON object")
+    for section in ("project", "source", "target", "commands", "integrations", "scan"):
+        if section in user and not isinstance(user[section], dict):
+            raise ValueError(f".tmh/config.json: {section} must be an object")
+    for key in ("scan.exclude", "scan.disabled_rules", "protected", "commands.extra_checks"):
+        parent, _, name = key.rpartition(".")
+        section = user.get(parent, {}) if parent else user
+        if name in section and not (isinstance(section[name], list) and all(isinstance(v, str) for v in section[name])):
+            raise ValueError(f".tmh/config.json: {key} must be a list of strings")
+    _merge(cfg, user)
     return cfg
 
 
 def save(root: Path, cfg: dict) -> Path:
-    d = tmh_dir(root)
-    d.mkdir(parents=True, exist_ok=True)
-    p = d / "config.json"
-    p.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    p = _config_path(root.resolve())
+    p.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(cfg, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+    fd, name = tempfile.mkstemp(dir=p.parent)
+    temp = Path(name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(payload)
+        replace_file(temp, p)
+    finally:
+        temp.unlink(missing_ok=True)
     return p
 
 
@@ -76,5 +122,5 @@ def lookup(cfg: dict, dotted: str) -> str:
         if not isinstance(cur, dict) or part not in cur:
             return "unknown"
         cur = cur[part]
-    return str(cur)
+    return "unknown" if cur is None else str(cur)
 

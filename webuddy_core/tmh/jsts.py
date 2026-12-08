@@ -6,12 +6,18 @@ from .symbols import meaningful
 
 def map_jsts(rp, text, m):
     from .codeindex import mask
+    rp_posix = str(rp).replace('\\', '/')
     cm = mask(text, strings=False)
+
     def line(pos):
         return cm.count('\n', 0, pos) + 1
+
     def endpoint(method, path, pos, name='', stack='javascript'):
-        m['endpoints'].append(dict(kind='http', method=method.upper(), path=path,
-                                  handler=name or 'inline_%d' % line(pos), file=rp, line=line(pos), stack=stack))
+        m['endpoints'].append(dict(
+            kind='http', method=method.upper(), path=path,
+            handler=name or 'inline_%d' % line(pos), file=rp, line=line(pos), stack=stack,
+        ))
+
     for match in re.finditer(r'\b(?:export\s+(?:default\s+)?(?:async\s+)?(?:function|class|const|let|var)\s+|(?:module\.exports|exports)\.)([A-Za-z_$][\w$]*)', cm):
         name = match.group(1)
         if meaningful(name):
@@ -34,8 +40,8 @@ def map_jsts(rp, text, m):
     prefix = controller.group(1).strip('/') if controller else ''
     for match in re.finditer(r'@(Get|Post|Put|Patch|Delete|Head|Options|All)\s*\(\s*(?:[\'"]([^\'"]*)[\'"])?\s*\)', cm):
         endpoint(match.group(1), '/' + '/'.join(x for x in (prefix, (match.group(2) or '').strip('/')) if x), match.start(), stack='nestjs')
-    if PurePosixPath(rp).name in ('route.ts', 'route.js', 'route.tsx', 'route.jsx'):
-        dirs = list(PurePosixPath(rp).parts[:-1])
+    if PurePosixPath(rp_posix).name in ('route.ts', 'route.js', 'route.tsx', 'route.jsx'):
+        dirs = list(PurePosixPath(rp_posix).parts[:-1])
         if 'app' in dirs:
             dirs = dirs[dirs.index('app') + 1:]
         path = '/' + '/'.join(p for p in dirs if not (p.startswith('(') and p.endswith(')')))
@@ -43,7 +49,7 @@ def map_jsts(rp, text, m):
             endpoint(match.group(1), path, match.start(), match.group(1), 'nextjs')
     for match in re.finditer(r'\b(?:http|https)\.createServer\s*\(', cm):
         endpoint('ANY', '<dispatcher>', match.start(), stack='node-http')
-    for match in re.finditer(r'\bCREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?["`]?([\w]+)|\bmodel\s+(\w+)\s*\{|@Entity\s*\(\s*[\'"]([^\'"]+)', cm, re.I):
+    for match in re.finditer(r'\bCREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:["`\[]?\w+["`\]]?\.)?["`\[]?([\w]+)["`\]]?|\bmodel\s+(\w+)\s*\{|@Entity\s*\(\s*[\'"]([^\'"]+)', cm, re.I):
         name = next(x for x in match.groups() if x)
         m['tables'][name.upper()].add(rp)
     for match in re.finditer(r'@Entity\s*\(\s*\)\s*(?:export\s+)?class\s+(\w+)', cm):

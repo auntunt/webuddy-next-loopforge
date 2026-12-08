@@ -14,14 +14,36 @@ FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 SCOPES = FUNCTIONS + (ast.ClassDef, ast.Lambda)
 SQL_METHODS = {'execute', 'executemany', 'executescript'}
 HTTP_METHODS = {'GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS', 'TRACE', 'CONNECT'}
+_SAFE_FUNC_DECORATORS = frozenset({'staticmethod', 'property', 'classmethod'})
+_SAFE_CLASS_DECORATORS = frozenset({'dataclass'})
+
+
+def _dec_name(node: ast.AST) -> str:
+    fn = node.func if isinstance(node, ast.Call) else node
+    if isinstance(fn, ast.Name):
+        return fn.id
+    if isinstance(fn, ast.Attribute):
+        return fn.attr
+    return ''
+
+
+def _is_callable_method(child: ast.AST, parent_node: ast.AST) -> bool:
+    if any(_dec_name(d) not in _SAFE_FUNC_DECORATORS for d in getattr(child, 'decorator_list', ())):
+        return False
+    if isinstance(parent_node, ast.ClassDef):
+        if any(_dec_name(d) not in _SAFE_CLASS_DECORATORS for d in parent_node.decorator_list):
+            return False
+    return True
 
 
 def _own(nodes):
     """Walk a body's statements without treating nested declarations as executed calls."""
-    for node in nodes:
+    stack = list(reversed(list(nodes)))
+    while stack:
+        node = stack.pop()
         yield node
         if not isinstance(node, SCOPES):
-            yield from _own(ast.iter_child_nodes(node))
+            stack.extend(reversed(list(ast.iter_child_nodes(node))))
 
 
 def _names(target):
@@ -35,17 +57,22 @@ def _module(rp):
 
 def parse(rp: str, text: str | None) -> dict:
     """JSON-serializable classes/endpoints/diagnostics for one repository-relative file."""
-    result = {'classes': [], 'endpoints': [], 'diagnostics': []}
+    result = {'classes': [], 'endpoints': [], 'tables': [], 'diagnostics': []}
     try:
         if text is None:
             raise ValueError('源文件不可读取或超出读取限制')
         tree = ast.parse(text, filename=rp)
+        return _analyze(rp, text, tree)
     except (SyntaxError, ValueError, RecursionError) as error:
         result['diagnostics'].append({'status': 'unknown', 'kind': 'parse', 'file': rp,
                                       'line': getattr(error, 'lineno', 0) or 0, 'message': str(error)})
         return result
-    from .python_routes import endpoints
-    result["endpoints"].extend(endpoints(tree, rp))
+
+
+def _analyze(rp, text, tree):
+    from .python_routes import extract_routes_and_tables
+    eps, tbls = extract_routes_and_tables(tree, rp)
+    result = {'classes': [], 'endpoints': eps, 'tables': tbls, 'diagnostics': []}
     module = _module(rp)
     owners, scopes, methods = {}, {}, []
 
@@ -60,17 +87,24 @@ def parse(rp: str, text: str | None) -> dict:
 
     def collect(node, qual, parent, kind):
         scope = {'node': node, 'qual': qual, 'parent': parent, 'kind': kind, 'symbols': {}, 'self': None}
+        scope['exportable'] = kind in ('module', 'class') and (parent is None or parent['exportable'])
         scopes[id(node)] = scope
         own = owner(qual, kind, node)
-        def bind(name, value):
-            scope['symbols'].setdefault(name, []).append(value)
+        def bind(name, value, *, dedupe_identical: bool = False):
+            bucket = scope['symbols'].setdefault(name, [])
+            if dedupe_identical and value in bucket:
+                return
+            bucket.append(value)
         if isinstance(node, FUNCTIONS):
-            args = [*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs]
+            pos_args = [*node.args.posonlyargs, *node.args.args]
+            args = [*pos_args, *node.args.kwonlyargs]
             args += [a for a in (node.args.vararg, node.args.kwarg) if a]
             for arg in args:
                 bind(arg.arg, ('unknown', '参数'))
-            if parent and parent['kind'] == 'class' and node.args.args:
-                scope['self'] = node.args.args[0].arg
+            static = any(isinstance(d, ast.Name) and d.id == 'staticmethod' or
+                         isinstance(d, ast.Attribute) and d.attr == 'staticmethod' for d in node.decorator_list)
+            if parent and parent['kind'] == 'class' and pos_args and not static:
+                scope['self'] = pos_args[0].arg
         for child in _own(node.body):
             if isinstance(child, FUNCTIONS):
                 childqual = (qual + '.' if qual else '') + child.name
@@ -82,9 +116,8 @@ def parse(rp: str, text: str | None) -> dict:
                           'end_line': child.end_lineno, 'body_line': child.lineno, 'body': source, 'masked': '',
                           'params': params, 'annos': '', 'comment': ast.get_docstring(child) or '',
                           'python_calls': [], 'python_sql': [], 'python_unresolved': [], 'lang': 'python',
-                          'python_export': module + '.' + childqual}
-                method['python_callable'] = not child.decorator_list and not (
-                    isinstance(node, ast.ClassDef) and node.decorator_list)
+                          'python_export': module + '.' + childqual if scope['exportable'] else ''}
+                method['python_callable'] = _is_callable_method(child, node)
                 own['methods'].setdefault(child.name, []).append(method)
                 childscope = collect(child, childqual, scope, 'scope')
                 methods.append((method, childscope))
@@ -95,15 +128,27 @@ def parse(rp: str, text: str | None) -> dict:
                 childscope['bases'] = child.bases
             elif isinstance(child, ast.Import):
                 for alias in child.names:
-                    bind(alias.asname or alias.name.split('.')[0], ('import', alias.name if alias.asname else alias.name.split('.')[0]))
+                    key_name = alias.asname or alias.name.split('.')[0]
+                    target_mod = alias.name if alias.asname else alias.name.split('.')[0]
+                    bind(key_name, ('import', target_mod), dedupe_identical=not alias.asname)
             elif isinstance(child, ast.ImportFrom):
                 prefix = child.module or ''
                 if child.level:
                     package = module.split('.') if rp.endswith('/__init__.py') else module.split('.')[:-1]
-                    package = package[:max(0, len(package) - child.level + 1)]
+                    if child.level > len(package) + 1:
+                        for alias in child.names:
+                            bind(alias.asname or alias.name, ('unknown', '相对导入越界'))
+                        continue
+                    package = package[:len(package) - child.level + 1]
                     prefix = '.'.join(package + ([prefix] if prefix else []))
                 for alias in child.names:
                     bind(alias.asname or alias.name, ('import', (prefix + '.' if prefix else '') + alias.name))
+            elif isinstance(child, ast.ExceptHandler) and child.name:
+                bind(child.name, ('unknown', '异常绑定'))
+            elif isinstance(child, (ast.MatchAs, ast.MatchStar)) and child.name:
+                bind(child.name, ('unknown', '模式匹配绑定'))
+            elif isinstance(child, ast.MatchMapping) and child.rest:
+                bind(child.rest, ('unknown', '模式匹配绑定'))
             elif isinstance(child, ast.Name) and isinstance(child.ctx, (ast.Store, ast.Del)):
                 bind(child.id, ('unknown', '局部赋值/删除'))
         return scope
@@ -118,39 +163,45 @@ def parse(rp: str, text: str | None) -> dict:
                 return values[0] if len(values) == 1 else ('unknown', '同名绑定不唯一')
             current = current['parent']
             # A class namespace is not a lexical enclosing scope of a method.
-            if current and current['kind'] == 'class':
+            while current and current['kind'] == 'class':
                 current = current['parent']
         return ('builtin', name) if name in vars(builtins) else ('unknown', '目标不在可证明的词法作用域')
 
     replaced = {}
 
     def target(scope, expr):
-        if isinstance(expr, ast.Name):
-            return lookup(scope, expr.id)
-        if isinstance(expr, ast.Attribute):
-            if isinstance(expr.value, ast.Name) and expr.value.id == scope.get('self'):
-                # Rebinding the receiver or assigning that method name is dynamic.
-                if len(scope['symbols'].get(expr.value.id, [])) != 1:
-                    return ('unknown', '实例接收者被重新绑定')
-                cls = scope['parent']
-                key = owners['py:' + rp + '::' + cls['qual']]['name']
-                if expr.attr in replaced.get(key, set()) or '*' in replaced.get(key, set()):
-                    return ('unknown', '实例或类的方法被动态替换')
-                if any(isinstance(n, ast.Attribute) and isinstance(n.ctx, ast.Store) and
-                       isinstance(n.value, ast.Name) and n.value.id == expr.value.id and n.attr == expr.attr
-                       for n in _own(scope['node'].body)):
-                    return ('unknown', '实例方法被动态赋值')
-                values = cls['symbols'].get(expr.attr, [])
-                return values[0] if len(values) == 1 and values[0][0] == 'function' else ('unknown', '实例方法未在此类中唯一声明')
-            kind, value = target(scope, expr.value)
+        attrs = []
+        while isinstance(expr, ast.Attribute):
+            attrs.append(expr.attr)
+            expr = expr.value
+        if not isinstance(expr, ast.Name):
+            return ('unknown', '动态属性或外部接收者' if attrs else '动态调用表达式')
+
+        kind, value = lookup(scope, expr.id)
+        if attrs and expr.id == scope.get('self'):
+            attr = attrs.pop()
+            if len(scope['symbols'].get(expr.id, [])) != 1:
+                return ('unknown', '实例接收者被重新绑定')
+            cls = scope['parent']
+            key = 'py:' + rp + '::' + cls['qual']
+            if attr in replaced.get(key, ()) or '*' in replaced.get(key, ()):
+                return ('unknown', '实例或类的方法被动态替换')
+            values = cls['symbols'].get(attr, [])
+            if len(values) != 1 or values[0][0] != 'function':
+                return ('unknown', '实例方法未在此类中唯一声明')
+            kind, value = values[0]
+        while attrs:
+            attr = attrs.pop()
             if kind == 'import':
-                return ('import', value + '.' + expr.attr)
+                value = '.'.join([value, attr, *reversed(attrs)])
+                break
             if kind == 'class':
-                members = owners.get(value, {}).get('methods', {}).get(expr.attr, [])
-                if len(members) == 1 and expr.attr not in replaced.get(value, set()) and '*' not in replaced.get(value, set()):
-                    return ('function', value + '.' + expr.attr)
+                members = owners.get(value, {}).get('methods', {}).get(attr, [])
+                if len(members) == 1 and attr not in replaced.get(value, ()) and '*' not in replaced.get(value, ()):
+                    kind, value = 'function', value + '.' + attr
+                    continue
             return ('unknown', '动态属性或外部接收者')
-        return ('unknown', '动态调用表达式')
+        return kind, value
 
     for scope in scopes.values():
         for n in _own(scope['node'].body):
@@ -215,6 +266,18 @@ def parse(rp: str, text: str | None) -> dict:
                 else:
                     method['python_unresolved'].append(dict(record, why='动态 SQL 未解析；不能据此断言没有数据影响'))
                 continue
+            if (isinstance(call.func, ast.Attribute) and call.func.attr in SQL_METHODS | {'raw'}
+                    and call.args and isinstance(call.args[0], ast.Call)
+                    and target(scope, call.args[0].func) == ('import', 'sqlalchemy.text')
+                    and call.args[0].args and isinstance(call.args[0].args[0], ast.Constant)
+                    and isinstance(call.args[0].args[0].value, str)):
+                method['python_sql'].append({'sql': call.args[0].args[0].value, 'file': rp, 'line': call.lineno})
+                continue
+            if (target(scope, call.func) == ('import', 'sqlalchemy.text')
+                    and call.args and isinstance(call.args[0], ast.Constant)
+                    and isinstance(call.args[0].value, str)):
+                method['python_sql'].append({'sql': call.args[0].value, 'file': rp, 'line': call.lineno})
+                continue
             kind, value = target(scope, call.func)
             if kind in ('function', 'import'):
                 method['python_calls'].append(dict(record, **({'target': value} if kind == 'function' else {'import_target': value})))
@@ -251,7 +314,8 @@ def link(classes: dict) -> None:
                 continue
             for methods in cls['methods'].values():
                 for method in methods:
-                    exports.setdefault(method['python_export'], []).append(cls['name'] + '.' + method['name'])
+                    if method['python_export']:
+                        exports.setdefault(method['python_export'], []).append(cls['name'] + '.' + method['name'])
                     keys.setdefault(cls['name'] + '.' + method['name'], []).append(method)
     for methods in keys.values():
         for method in methods:
