@@ -776,3 +776,429 @@
   accent-color: var(--blue, #2563eb);
   cursor: pointer;
 }
+
+/* ==========================================================================
+   Webuddy 2.0: 5-Dimensional Orthogonal Visual State Spec
+   1. execution succeeded (!= verified/approved) -> .state-executed (slate/sky outline)
+   2. model_advisory (purple-gray, NEVER green)   -> .state-advisory
+   3. stale (dashed amber border)                 -> .state-stale
+   4. skipped / 已跳过·未验证 (amber diagonal stripe, NEVER green) -> .state-skipped
+   5. human signoff (emerald green shield)        -> .state-signoff
+   ========================================================================== */
+.wb-badge.state-executed,
+.wb-state-executed {
+  background: rgba(14, 165, 233, 0.12);
+  color: #0369a1;
+  border: 1px solid rgba(14, 165, 233, 0.36);
+}
+[data-theme="dark"] .wb-badge.state-executed,
+[data-theme="dark"] .wb-state-executed {
+  background: rgba(56, 189, 248, 0.14);
+  color: #7dd3fc;
+  border-color: rgba(56, 189, 248, 0.38);
+}
+
+.wb-badge.state-advisory,
+.wb-state-advisory {
+  background: rgba(124, 111, 165, 0.14);
+  color: #5b5180;
+  border: 1px solid rgba(124, 111, 165, 0.36);
+}
+[data-theme="dark"] .wb-badge.state-advisory,
+[data-theme="dark"] .wb-state-advisory {
+  background: rgba(139, 128, 178, 0.18);
+  color: #c8bfe8;
+  border-color: rgba(167, 155, 212, 0.38);
+}
+
+.wb-badge.state-stale,
+.wb-state-stale {
+  background: rgba(245, 158, 11, 0.1);
+  color: #b45309;
+  border: 1.5px dashed #d97706;
+}
+[data-theme="dark"] .wb-badge.state-stale,
+[data-theme="dark"] .wb-state-stale {
+  background: rgba(245, 158, 11, 0.12);
+  color: #fcd34d;
+  border-color: #f59e0b;
+}
+
+.wb-badge.state-skipped,
+.wb-state-skipped {
+  background: repeating-linear-gradient(
+    -45deg,
+    rgba(245, 158, 11, 0.14),
+    rgba(245, 158, 11, 0.14) 6px,
+    rgba(245, 158, 11, 0.28) 6px,
+    rgba(245, 158, 11, 0.28) 12px
+  );
+  color: #92400e;
+  border: 1px solid rgba(217, 119, 6, 0.55);
+}
+[data-theme="dark"] .wb-badge.state-skipped,
+[data-theme="dark"] .wb-state-skipped {
+  color: #fde68a;
+  border-color: rgba(251, 191, 36, 0.55);
+}
+
+.wb-badge.state-signoff,
+.wb-state-signoff {
+  background: rgba(16, 185, 129, 0.14);
+  color: #047857;
+  border: 1px solid rgba(16, 185, 129, 0.44);
+}
+[data-theme="dark"] .wb-badge.state-signoff,
+[data-theme="dark"] .wb-state-signoff {
+  background: rgba(16, 185, 129, 0.18);
+  color: #6ee7b7;
+  border-color: rgba(52, 211, 153, 0.45);
+}
+
+/* Risk Tier & AST 409 Exemption Badges */
+.wb-badge.tier-fast {
+  background: rgba(59, 130, 246, 0.12);
+  color: #1d4ed8;
+  border: 1px solid rgba(59, 130, 246, 0.34);
+}
+[data-theme="dark"] .wb-badge.tier-fast {
+  color: #93c5fd;
+  border-color: rgba(96, 165, 250, 0.38);
+}
+.wb-badge.tier-redline {
+  background: rgba(239, 68, 68, 0.14);
+  color: #b91c1c;
+  border: 1px solid rgba(239, 68, 68, 0.45);
+}
+[data-theme="dark"] .wb-badge.tier-redline {
+  color: #fca5a5;
+  border-color: rgba(248, 113, 113, 0.48);
+}
+
+/* Blind-Spot-First Banner & Dev Ack Gate */
+.wb-cr-blindspot-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  color: var(--text);
+}
+.wb-cr-blindspot-strip.has-pending {
+  border-color: rgba(245, 158, 11, 0.55);
+  border-left: 3px solid var(--amber, #f59e0b);
+  background: rgba(245, 158, 11, 0.06);
+}
+.wb-cr-blindspot-strip.is-clear {
+  border-color: rgba(16, 185, 129, 0.4);
+  border-left: 3px solid var(--green, #10b981);
+}
+.wb-cr-blindspot-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.wb-cr-blindspot-counts {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-strong);
+}
+.wb-cr-blindspot-item {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 9px 11px;
+  background: var(--bg-soft);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.wb-cr-blindspot-item.is-acked {
+  border-color: rgba(16, 185, 129, 0.35);
+}
+
+/* Clickable file:line jump anchor */
+.wb-cr-line-anchor {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--line-strong);
+  background: var(--blue-soft);
+  color: var(--blue);
+  font-family: var(--mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.wb-cr-line-anchor:hover {
+  border-color: var(--blue);
+}
+
+/* Per-Ticket Token Budget Bar (80% warning / 100% tripped) */
+.wb-budget-bar-wrap {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 10px 12px;
+  background: var(--panel);
+  color: var(--text);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.wb-budget-bar-wrap.is-warning {
+  border-color: rgba(245, 158, 11, 0.55);
+  background: rgba(245, 158, 11, 0.06);
+}
+.wb-budget-bar-wrap.is-tripped {
+  border-color: rgba(239, 68, 68, 0.55);
+  background: rgba(239, 68, 68, 0.08);
+}
+.wb-budget-track {
+  height: 7px;
+  border-radius: 999px;
+  background: var(--panel-2);
+  overflow: hidden;
+  border: 1px solid var(--line);
+}
+.wb-budget-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--blue, #3b82f6);
+  transition: width 0.25s ease;
+}
+.wb-budget-bar-wrap.is-warning .wb-budget-fill {
+  background: #f59e0b;
+}
+.wb-budget-bar-wrap.is-tripped .wb-budget-fill {
+  background: #ef4444;
+}
+
+/* Unified Delivery Verification Sheet: Trace Replay Card (Business Lens) */
+.wb-tr-card {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 14px 16px;
+  background: var(--panel);
+  color: var(--text);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.wb-tr-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.wb-tr-slot-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px dashed var(--line-strong);
+  background: var(--bg-soft);
+  font-size: 12px;
+  color: var(--text);
+}
+.wb-tr-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+.wb-tr-table th,
+.wb-tr-table td {
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--line);
+  text-align: left;
+  vertical-align: top;
+  color: var(--text);
+}
+.wb-tr-table th {
+  background: var(--bg-soft);
+  color: var(--muted);
+  font-weight: 600;
+  font-size: 12px;
+}
+.wb-tr-row-diff {
+  background: rgba(239, 68, 68, 0.06);
+}
+.wb-tr-before {
+  color: #b91c1c;
+  background: rgba(239, 68, 68, 0.08);
+  padding: 3px 7px;
+  border-radius: 5px;
+  font-size: 12px;
+  display: inline-block;
+}
+.wb-tr-after {
+  color: var(--text-strong);
+  background: var(--panel-2);
+  border: 1px solid var(--line-strong);
+  padding: 3px 7px;
+  border-radius: 5px;
+  font-size: 12px;
+  font-weight: 600;
+  display: inline-block;
+}
+[data-theme="dark"] .wb-tr-before {
+  color: #fca5a5;
+  background: rgba(239, 68, 68, 0.18);
+}
+.wb-tr-match-fold {
+  border: 1px solid rgba(16, 185, 129, 0.32);
+  background: rgba(16, 185, 129, 0.06);
+  border-radius: 8px;
+  padding: 8px 10px;
+}
+.wb-tr-match-fold summary {
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+  color: #047857;
+  list-style: none;
+}
+[data-theme="dark"] .wb-tr-match-fold summary {
+  color: #6ee7b7;
+}
+
+/* 1-Ticket ROI Ledger Card */
+.wb-roi-card {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 14px 16px;
+  background: var(--panel);
+  color: var(--text);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.wb-roi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+  gap: 10px;
+}
+.wb-roi-metric {
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 10px 12px;
+  background: var(--bg-soft);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.wb-roi-metric-label {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.wb-roi-metric-val {
+  font-size: 19px;
+  font-weight: 700;
+  color: var(--text-strong);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Eject to Local Cursor Modal */
+.wb-modal-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 1300;
+  background: rgba(9, 9, 11, 0.56);
+  backdrop-filter: blur(2px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+.wb-modal {
+  width: min(640px, 94vw);
+  max-height: 90vh;
+  overflow-y: auto;
+  background: var(--panel);
+  color: var(--text);
+  border: 1px solid var(--line-strong);
+  border-radius: 12px;
+  box-shadow: var(--shadow);
+  padding: 18px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.wb-eject-cmd {
+  font-family: var(--mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+  font-size: 12px;
+  line-height: 1.5;
+  padding: 9px 11px;
+  border-radius: 8px;
+  border: 1px solid var(--line-strong);
+  background: var(--bg-soft);
+  color: var(--text-strong);
+  word-break: break-all;
+}
+
+/* Dark-mode contrast safety overrides for all Code Review semantic surfaces */
+[data-theme="dark"] .wb-cr-unified-card,
+[data-theme="dark"] .wb-cr-exec-banner,
+[data-theme="dark"] .wb-cr-decision-banner {
+  color: var(--text);
+}
+[data-theme="dark"] .wb-cr-status-ok { color: #6ee7b7; }
+[data-theme="dark"] .wb-cr-status-warn { color: #fcd34d; }
+[data-theme="dark"] .wb-cr-status-err { color: #fca5a5; }
+[data-theme="dark"] .wb-cr-status-info { color: #93c5fd; }
+[data-theme="dark"] .wb-cr-status-muted { color: var(--muted); }
+.wb-cr-status-ok { color: #047857; }
+.wb-cr-status-warn { color: #b45309; }
+.wb-cr-status-err { color: #b91c1c; }
+.wb-cr-status-info { color: #1d4ed8; }
+.wb-cr-status-muted { color: var(--muted); }
+
+/* Clean themed boxes replacing hardcoded light rgba(255,255,255,...) cards */
+.wb-cr-note-box {
+  font-size: 13px;
+  background: var(--panel);
+  color: var(--text);
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  padding: 8px 10px;
+}
+.wb-cr-banner-card {
+  border-radius: 10px;
+  padding: 12px 14px;
+  background: var(--panel);
+  color: var(--text);
+  border: 1px solid var(--line);
+}
+.wb-cr-banner-card.is-superseded {
+  border-color: rgba(124, 111, 165, 0.45);
+  background: rgba(124, 111, 165, 0.08);
+}
+.wb-cr-banner-card.is-stale {
+  border: 1.5px dashed #d97706;
+  background: rgba(245, 158, 11, 0.08);
+}
+.wb-cr-banner-card.is-rejected {
+  border-color: rgba(239, 68, 68, 0.48);
+  background: rgba(239, 68, 68, 0.07);
+}
+.wb-cr-banner-card.is-approved {
+  border-color: rgba(16, 185, 129, 0.45);
+  background: rgba(16, 185, 129, 0.07);
+}
+.wb-cr-banner-card.is-warn {
+  border-color: rgba(245, 158, 11, 0.48);
+  background: rgba(245, 158, 11, 0.08);
+}
+

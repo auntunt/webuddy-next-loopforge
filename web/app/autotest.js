@@ -108,17 +108,17 @@
       .wb-at-field label { display: block; font-size: 12.5px; font-weight: 600; margin-bottom: 5px; }
       .wb-at-field input, .wb-at-field textarea { width: 100%; box-sizing: border-box; padding: 8px 11px; font-size: 13px; border: 1px solid var(--line, #d4d4d8); border-radius: 8px; background: var(--bg, #fff); color: var(--fg, #18181b); }
       .wb-at-btn { padding: 7px 13px; border-radius: 8px; font-size: 12.5px; font-weight: 600; border: 1px solid var(--line, #d4d4d8); background: var(--panel, #fff); color: var(--fg, #18181b); cursor: pointer; display: inline-flex; align-items: center; gap: 6px; }
-      .wb-at-btn:hover:not(:disabled) { border-color: var(--accent, #2563eb); color: var(--accent, #2563eb); }
-      .wb-at-btn.primary { background: var(--accent, #2563eb); border-color: var(--accent, #2563eb); color: #fff; }
+      .wb-at-btn:hover:not(:disabled) { border-color: var(--blue, #2563eb); color: var(--blue, #2563eb); }
+      .wb-at-btn.primary { background: var(--blue, #2563eb); border-color: var(--blue, #2563eb); color: #fff; }
       .wb-at-btn.primary:hover:not(:disabled) { opacity: .92; color: #fff; }
-      .wb-at-btn.warn { border-color: rgba(245,158,11,.5); color: #b45309; background: rgba(245,158,11,.08); }
-      .wb-at-btn.danger { border-color: rgba(239,68,68,.45); color: #dc2626; }
+      .wb-at-btn.warn { border-color: rgba(245,158,11,.5); color: var(--amber, #b45309); background: rgba(245,158,11,.08); }
+      .wb-at-btn.danger { border-color: rgba(239,68,68,.45); color: var(--red, #dc2626); }
       .wb-at-btn:disabled { opacity: .55; cursor: not-allowed; }
       .wb-at-banner { padding: 10px 14px; border-radius: 10px; margin-bottom: 14px; font-size: 12.5px; display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
-      .wb-at-banner.busy { background: rgba(37,99,235,.09); border: 1px solid rgba(37,99,235,.3); color: #1d4ed8; }
-      .wb-at-banner.info { background: rgba(37,99,235,.07); border: 1px solid rgba(37,99,235,.26); color: var(--fg, #1e293b); }
-      .wb-at-banner.ok { background: rgba(16,185,129,.1); border: 1px solid rgba(16,185,129,.35); color: #047857; }
-      .wb-at-banner.err { background: rgba(239,68,68,.09); border: 1px solid rgba(239,68,68,.35); color: #b91c1c; }
+      .wb-at-banner.busy { background: var(--blue-soft, rgba(37,99,235,.09)); border: 1px solid rgba(59,130,246,.35); color: var(--blue, #1d4ed8); }
+      .wb-at-banner.info { background: var(--blue-soft, rgba(37,99,235,.07)); border: 1px solid rgba(59,130,246,.3); color: var(--text, #1e293b); }
+      .wb-at-banner.ok { background: rgba(16,185,129,.12); border: 1px solid rgba(16,185,129,.35); color: var(--green, #047857); }
+      .wb-at-banner.err { background: rgba(239,68,68,.1); border: 1px solid rgba(239,68,68,.35); color: var(--red, #b91c1c); }
     `;
     document.head.appendChild(st);
   }
@@ -126,6 +126,7 @@
   function statusPill(st) {
     if (st === 'passed') return `<span class="wb-at-pill ok">${dot('success')}回归通过</span>`;
     if (st === 'healed') return `<span class="wb-at-pill heal">${ic('wrench', 12)} 五步自愈通过</span>`;
+    if (st === 'skipped') return `<span class="wb-badge state-skipped">${ic('alert-triangle', 12)} 已跳过·未验证</span>`;
     if (st === 'failed') return `<span class="wb-at-pill err">${ic('x', 12)} 异常待裁定</span>`;
     return `<span class="wb-at-pill">${dot('muted')}待运行</span>`;
   }
@@ -265,10 +266,11 @@
         method: 'POST',
         body: '{}',
       });
-      if (res.case && res.case.id) {
-        atState.selectedCaseId = res.case.id;
+      const drillId = res.drillCaseId || (res.case && res.case.id) || '';
+      if (drillId) {
+        atState.selectedCaseId = drillId;
       }
-      atState.toastMsg = `已生成独立演练副本（原正式用例未改动）并模拟步骤 #${res.mutatedStepIdx} 定位漂移：${res.oldSelector} → ${res.brokenSelector}。现在点击「立即跑一遍测试」即可观看自愈演练！`;
+      atState.toastMsg = `已基于原用例生成隔离演练副本 ${esc(drillId || '')}（原正式用例 ${esc(res.sourceCaseId || caseId)} 与修订链零改动），并模拟步骤 #${res.mutatedStepIdx} 定位漂移：${res.oldSelector} → ${res.brokenSelector}。点击「立即跑一遍测试」即可在演练副本上观看自愈！`;
       await refreshOverview();
     } catch (e) {
       atState.errorMsg = e.message;
@@ -433,7 +435,7 @@
 
   function renderCaseDetail(tc) {
     if (!tc) {
-      return `<div class="wb-at-card"><p style="color:var(--muted);margin:0;">请从左侧选择一条固化用例，或点击右上角「AI 自然语言生成并真机固化」创建首条自动化回归资产。</p></div>`;
+      return `<div class="wb-at-card"><p style="color:var(--muted);margin:0;">请从左侧选择一条固化用例，或点击右上角「新建页面测试」创建首条自动化回归资产。</p></div>`;
     }
     const caseRuns = atState.runs.filter(r => r.caseId === tc.id);
     const latestRun = caseRuns[0] || null;
@@ -559,7 +561,7 @@
       <div>
         <div class="wb-at-card">
           <h3>
-            <span>${esc(tc.title)} <span class="wb-at-pill">Rev ${tc.currentRevision || 1}</span></span>
+            <span>${esc(tc.title)} <span class="wb-at-pill">Rev ${tc.currentRevision || 1}</span>${tc.isDrillCopy ? ` <span class="wb-at-pill heal">${ic('flask-conical', 11)} 演练副本 · 隔离自 ${esc(tc.sourceCaseId || '')}</span>` : ''}</span>
             <div style="display:flex;gap:8px;flex-wrap:wrap;">
               <button class="wb-at-btn primary" data-at-run="${esc(tc.id)}" ${atState.busy ? 'disabled' : ''}>${ic('play', 12)} 立即跑一遍测试</button>
               ${
@@ -570,7 +572,7 @@
               <details style="display:inline-block">
                 <summary class="wb-at-btn" style="list-style:none;cursor:pointer">⋯ 演练与管理</summary>
                 <div style="display:flex;gap:6px;margin-top:6px;flex-wrap:wrap">
-                  <button class="wb-at-btn warn" data-at-drift="${esc(tc.id)}" ${atState.busy ? 'disabled' : ''} title="演练模式：基于当前用例创建独立演练副本并模拟选择器漂移，不会修改原正式用例">${ic('flask-conical', 12)} 演练：创建副本模拟改版失效</button>
+                  <button class="wb-at-btn warn" data-at-drift="${esc(tc.id)}" ${atState.busy ? 'disabled' : ''} title="演练模式：基于当前用例创建独立演练副本并模拟选择器漂移，不会修改原正式用例">${ic('flask-conical', 12)} 演练：创建隔离副本模拟漂移</button>
                   <button class="wb-at-btn danger" data-at-del="${esc(tc.id)}" ${atState.busy ? 'disabled' : ''}>删除用例</button>
                 </div>
               </details>
@@ -654,13 +656,13 @@
     const d = atState.draft;
     return `
       <div class="wb-at-modal-mask" id="wbAtModalMask">
-        <div class="wb-at-modal" role="dialog" aria-modal="true" aria-labelledby="wbAtCreateModalTitle">
+        <div class="wb-at-modal" role="dialog" aria-modal="true" aria-labelledby="wbAtCreateModalTitle" aria-describedby="wbAtCreateModalDesc">
           <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
             <h2 id="wbAtCreateModalTitle" style="margin:0;font-size:17px;">新建页面测试</h2>
             <button type="button" class="wb-at-btn" id="wbAtCloseModal" aria-label="关闭新建验证用例弹窗">关闭</button>
           </div>
           ${atState.errorMsg ? `<div class="wb-at-banner err" role="alert" style="margin-bottom:12px"><span>${esc(atState.errorMsg)}</span></div>` : ''}
-          <p style="font-size:12.5px;color:var(--muted);margin:0 0 12px;line-height:1.55;">
+          <p id="wbAtCreateModalDesc" style="font-size:12.5px;color:var(--muted);margin:0 0 12px;line-height:1.55;">
             填好测试地址和要验证的功能，系统会自动用真机浏览器跑一遍并保存为可重复执行的测试用例。
           </p>
           <form id="wbAtCreateForm">
@@ -787,13 +789,14 @@
                           </div>
                           <div class="wb-at-item-meta">
                             ${statusPill(c.lastStatus)}
+                            ${c.isDrillCopy ? '<span class="wb-at-pill heal">演练副本</span>' : ''}
                             <span>通过率 ${c.stats?.passRate ?? 0}%</span>
                             <span>${(c.steps || []).length} 步</span>
                           </div>
                         </div>`
                           )
                           .join('')
-                      : `<div style="padding:20px;font-size:12.5px;color:var(--muted);">当前项目还没有固化用例。点击右上角「AI 自然语言生成并真机固化」立即跑通首条用例！</div>`
+                      : `<div style="padding:20px;font-size:12.5px;color:var(--muted);">当前项目还没有固化用例。点击右上角「新建页面测试」立即跑通首条用例！</div>`
                   }
                 </div>
                 ${renderCaseDetail(selectedCase)}
@@ -842,10 +845,27 @@
     on('#wbAtCancelBtn', closeCreateModal);
     const modalMask = root.querySelector('#wbAtModalMask');
     if (modalMask) {
+      modalMask.onclick = ev => {
+        if (ev.target === modalMask) closeCreateModal();
+      };
       modalMask.onkeydown = ev => {
         if (ev.key === 'Escape') {
           ev.preventDefault();
           closeCreateModal();
+          return;
+        }
+        if (ev.key === 'Tab') {
+          const focusables = [...modalMask.querySelectorAll('button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])')];
+          if (!focusables.length) return;
+          const first = focusables[0];
+          const last = focusables[focusables.length - 1];
+          if (ev.shiftKey && document.activeElement === first) {
+            ev.preventDefault();
+            last.focus();
+          } else if (!ev.shiftKey && document.activeElement === last) {
+            ev.preventDefault();
+            first.focus();
+          }
         }
       };
     }
