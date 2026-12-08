@@ -266,7 +266,11 @@ async function projectWizardStartIssues(){
   if(switcher){renderProjectSwitcher();switcher.value=id;switcher.dispatchEvent(new Event('change',{bubbles:true}))}
   else{state.projectFilter=id;localStorage.setItem('agentflow.activeProject',id)}
   switchView('issues');
-  if(typeof openRequirementWizard==='function')openRequirementWizard();
+  if(typeof openRequirementWizard==='function'){
+    openRequirementWizard();
+    requestAnimationFrame(()=>$('#chatInput')?.focus());
+    setTimeout(()=>$('#chatInput')?.focus(),40);
+  }
 }
 async function projectWizardOpenSettings(){
   const id=projectWizard?.projectId;if(!id)return;

@@ -26,7 +26,7 @@
   --text: #191c1f;
   --user-message-bg: #e8f3fe;
   --user-message-text: #0c264a;
-  --muted: #5f6368;
+  --muted: #4b5563;
   --line: #ededee;
   --shadow: 0 5px 20px #00000009, 0 2px 4px #00000003;
   --accent: #191c1f;
@@ -2509,7 +2509,7 @@ a.project-entry {
   --text: #e7e7e8;
   --user-message-bg: #20364f;
   --user-message-text: #dcecff;
-  --muted: #929298;
+  --muted: #b4b4bd;
   --line: #303030;
   --accent: #e0e0e0;
   --on-accent: #222;

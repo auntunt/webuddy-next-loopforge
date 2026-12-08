@@ -54,11 +54,22 @@ function selectedReqRepositoryId(){
 function fillReqWorkflow(preferred){
   const select=$('#reqWorkflow');
   if(!select)return;
+  if(!(state.data?.workflows||[]).length&&typeof ensureWorkflowCatalogLoaded==='function'&&!fillReqWorkflow._loading){
+    fillReqWorkflow._loading=true;
+    ensureWorkflowCatalogLoaded().then(list=>{
+      fillReqWorkflow._loading=false;
+      if(Array.isArray(list)&&list.length&&requirementComposerOpen()){
+        fillReqWorkflow(preferred);
+        renderReqDelivery();
+        renderReqFooter();
+      }
+    }).catch(()=>{fillReqWorkflow._loading=false});
+  }
   const opts=runnableWorkflowOptions();
   const preferredId=String(preferred||select.value||'').trim();
   const fallback=defaultSOPForIssue({projectId:state.projectFilter,kind:'requirement'});
   const selected=opts.some(w=>w.id===preferredId)?preferredId:(opts.some(w=>w.id===fallback)?fallback:(opts[0]?.id||''));
-  select.innerHTML=opts.map(w=>`<option value="${escapeHTML(w.id)}" ${w.id===selected?'selected':''}>${escapeHTML(w.name)}</option>`).join('')||'<option value="">暂无可选 SOP</option>';
+  select.innerHTML=opts.map(w=>`<option value="${escapeHTML(w.id)}" ${w.id===selected?'selected':''}>${escapeHTML(w.name)}</option>`).join('')||'<option value="">暂无可选流程</option>';
   if(selected)select.value=selected;
   window.enhanceSelect?.(select)?.refresh?.();
 }
@@ -140,14 +151,50 @@ function renderReqRepositoryPicker(){
   syncReqBaseBranch();
   renderReqRepoChip();
 }
-// 分支规则沿用 updateIssueBaseBranchInput；弹窗里把长说明收进悬浮提示，只在多仓时留一行短提示。
+// 多仓库时渲染分仓分支输入框，不再静默置灰无法提示。
 function syncReqBaseBranch(){
-  const input=$('#reqBaseBranch'),hint=$('#reqBaseBranchHint');
-  updateIssueBaseBranchInput(input,hint,selectedReqRepositoryIds());
+  const input=$('#reqBaseBranch'),hint=$('#reqBaseBranchHint'),multiHost=$('#reqMultiRepoBranches');
+  const ids=selectedReqRepositoryIds();
+  const preserved=selectedReqRepositoryBranches();
+  updateIssueBaseBranchInput(input,hint,ids);
   if(!input||!hint)return;
   input.title=hint.textContent||'';
-  hint.textContent=input.disabled?'只选一个仓库时可指定分支，否则从各自主分支新建':'';
-  hint.hidden=!hint.textContent;
+  if(ids.length>1){
+    const repos=reqProjectRepositories();
+    hint.textContent=`已选 ${ids.length} 个仓库：请在下方分别为各仓库指定继续开发分支（留空则从各自主分支新建）`;
+    hint.hidden=false;
+    if(multiHost){
+      multiHost.hidden=false;
+      multiHost.innerHTML=ids.map(id=>{
+        const repo=repos.find(r=>r.id===id);
+        const name=repo?.name||id;
+        const val=preserved[id]||'';
+        return `<div class="repository-branch-row" style="display:flex;align-items:center;gap:8px;margin-top:6px"><span style="font-size:12px;min-width:92px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${escapeHTML(name)}">${escapeHTML(name)}</span><input class="input" data-req-repo-branch="${escapeHTML(id)}" value="${escapeHTML(val)}" placeholder="从 ${escapeHTML(repo?.defaultBranch||'main')} 新建或填已有分支" autocomplete="off" style="flex:1;min-width:0;font-size:12px;padding:5px 8px"></div>`;
+      }).join('');
+      multiHost.querySelectorAll('[data-req-repo-branch]').forEach(el=>el.addEventListener('input',()=>persistRequirementComposer()));
+    }
+  }else{
+    hint.textContent='';
+    hint.hidden=true;
+    if(multiHost){multiHost.hidden=true;multiHost.innerHTML=''}
+  }
+}
+function selectedReqRepositoryBranches(){
+  const ids=selectedReqRepositoryIds();
+  if(ids.length===1){
+    const branch=$('#reqBaseBranch')?.value.trim()||'';
+    return branch?{[ids[0]]:branch}:{};
+  }
+  const out={};
+  const multiHost=$('#reqMultiRepoBranches');
+  if(multiHost){
+    multiHost.querySelectorAll('[data-req-repo-branch]').forEach(el=>{
+      const id=el.getAttribute('data-req-repo-branch')||'';
+      const val=el.value.trim();
+      if(id&&val&&ids.includes(id))out[id]=val;
+    });
+  }
+  return out;
 }
 function selectedReqBaseBranch(){
   return selectedReqRepositoryIds().length===1?($('#reqBaseBranch')?.value.trim()||''):'';
@@ -186,7 +233,7 @@ function renderReqContext(){
   renderReqDelivery();
 }
 function reqFooterNote(){
-  return reqUsesSOP()?'可直接「创建并立即执行」启动 SOP，也可先去对话澄清或仅保存草稿':'不绑定 SOP，定时任务也不会自动认领；以后想跑 SOP 可在详情里选择';
+  return reqUsesSOP()?'可直接「创建并立即启动」开始执行，也可先去对话澄清或「仅保存草稿」':'当前不绑定自动化流程，定时任务也不会自动认领；以后想执行可在详情里选择';
 }
 function renderReqFooter(){
   const creatingMode=state.reqCreating||'';
@@ -196,8 +243,8 @@ function renderReqFooter(){
   const create=$('#reqCreate'),chat=$('#reqCreateChat'),start=$('#reqCreateAndStart');
   if(create){
     create.disabled=creating||!!reason;
-    create.title=reason||'仅保存为需求记录，暂不启动执行';
-    create.innerHTML=creatingMode==='issue'?'<span class="req-spin" aria-hidden="true"></span>正在创建…':'创建需求';
+    create.title=reason||'仅保存为需求草稿，暂不启动执行';
+    create.innerHTML=creatingMode==='issue'?'<span class="req-spin" aria-hidden="true"></span>正在保存…':'仅保存草稿';
   }
   if(chat){
     chat.disabled=creating||!!reason;
@@ -209,8 +256,8 @@ function renderReqFooter(){
   if(start){
     start.hidden=!useSOP;
     start.disabled=creating||!!reason||!useSOP;
-    start.title=reason||'创建需求并立即启动所选 SOP 执行';
-    start.innerHTML=creatingMode==='start'?'<span class="req-spin" aria-hidden="true"></span>正在启动…':`${window.wbIcon?wbIcon('play',13):''}创建并立即执行`;
+    start.title=reason||'创建需求并立即启动执行';
+    start.innerHTML=creatingMode==='start'?'<span class="req-spin" aria-hidden="true"></span>正在启动…':`${window.wbIcon?wbIcon('play',13):''} 创建并立即启动`;
   }
   const note=$('#reqComposerHint');
   if(note)note.textContent=reqFooterNote();
@@ -267,9 +314,10 @@ function requirementComposerDirty(){
   return requirementComposerBusy()||!!reqDescription();
 }
 function reqDraftOwnerKey(){
+  const tid=String(state.data?.activeTenantId||state.currentUser?.tenantId||'default');
+  const aid=String(state.data?.activeAccountId||state.currentUser?.accountId||state.currentUser?.username||'default');
   const uid=state.currentUser&&!state.currentUser.isGuest?String(state.currentUser.id||''):'guest';
-  const tid=String(state.data?.activeTenantId||'default');
-  return `${uid}::${tid}`;
+  return `${tid}::${aid}::${uid}`;
 }
 function reqDraftStorageKey(pid){
   const projectId=String(pid||currentProject()?.id||'__none__');
@@ -285,9 +333,13 @@ function persistRequirementComposer(forceClosed=false){
     return;
   }
   const projectId=currentProject()?.id||'';
+  const owner=typeof reqDraftOwnerKey==='function'?reqDraftOwnerKey():'default::default::guest';
+  const storageKey=typeof reqDraftStorageKey==='function'?reqDraftStorageKey(projectId):'agentflow.requirementComposer';
   const draft={
     open:isOpen,
-    owner:reqDraftOwnerKey(),
+    owner,
+    tenantId:String(state.data?.activeTenantId||state.currentUser?.tenantId||'default'),
+    accountId:String(state.data?.activeAccountId||state.currentUser?.accountId||state.currentUser?.username||'default'),
     projectId,
     input:$('#chatInput')?.value||'',
     target:state.reqTarget||'local',
@@ -298,12 +350,13 @@ function persistRequirementComposer(forceClosed=false){
     playbookId:selectedReqPlaybookId(),
     updatedAt:Date.now(),
   };
-  try{localStorage.setItem(reqDraftStorageKey(projectId),JSON.stringify(draft))}catch{}
+  try{localStorage.setItem(storageKey,JSON.stringify(draft))}catch{}
   try{sessionStorage.setItem('agentflow.requirementComposer',JSON.stringify(draft))}catch{}
 }
 function clearRequirementComposer(pid){
   const projectId=String(pid||currentProject()?.id||'');
-  try{localStorage.removeItem(reqDraftStorageKey(projectId))}catch{}
+  const key=reqDraftStorageKey(projectId);
+  try{localStorage.removeItem(key)}catch{}
   try{localStorage.removeItem('webuddy.reqDraft.'+(projectId||'__default__'))}catch{}
   try{sessionStorage.removeItem('agentflow.requirementComposer')}catch{}
 }
@@ -318,16 +371,17 @@ function resetRequirementComposer(){
 function readRequirementComposerDraft(pid){
   const projectId=String(pid||currentProject()?.id||'');
   const owner=reqDraftOwnerKey();
+  const key=reqDraftStorageKey(projectId);
   try{
     const sRaw=JSON.parse(sessionStorage.getItem('agentflow.requirementComposer')||'null');
     if(sRaw&&typeof sRaw==='object'){
       const ownerOk=!sRaw.owner||sRaw.owner===owner;
-      const projOk=!projectId||!sRaw.projectId||sRaw.projectId===projectId;
+      const projOk=(!sRaw.projectId&&sRaw.open===false)||(Boolean(projectId)&&sRaw.projectId===projectId);
       if(ownerOk&&projOk)return sRaw;
     }
   }catch{}
   try{
-    const raw=JSON.parse(localStorage.getItem(reqDraftStorageKey(projectId))||'null');
+    const raw=JSON.parse(localStorage.getItem(key)||'null');
     if(raw&&typeof raw==='object'&&raw.owner===owner&&raw.projectId===projectId)return raw;
   }catch{}
   return null;
@@ -445,6 +499,8 @@ async function createIssueFromChat(target,mode){
   state.reqCreating=toChat?'chat':(toStart?'start':'issue');
   renderReqFooter();
   const project=currentProject();
+  const repoBranches=selectedReqRepositoryBranches();
+  const launchNow=Boolean(toStart&&useSOP&&workflowId);
   try{
     let issue=await api('/api/issues',{method:'POST',body:JSON.stringify({
       projectId:project?.id,
@@ -456,26 +512,30 @@ async function createIssueFromChat(target,mode){
       repositoryId:selectedReqRepositoryId(),
       repositoryIds:selectedReqRepositoryIds(),
       baseBranch:selectedReqBaseBranch(),
+      repositoryBranches:Object.keys(repoBranches).length?repoBranches:undefined,
       assigneeUserId:Number(state.currentUser?.id)||0,
       title:draft.title||'新工作项',
       description:draft.description,
       priority:'medium',
+      launchNow,
     })});
     rememberIssue(issue);
     let syncError='';
     if(target==='tapd'){
       try{issue=await pushExistingIssueToTAPD(issue)}catch(err){syncError=err.message}
     }
-    let startedRunId='';
-    let dispatchError='';
-    if(toStart&&useSOP&&workflowId){
+    let startedRunId=String(issue?.runId||'').trim();
+    let dispatchError=String(issue?.launchError||'').trim();
+    if(launchNow&&!startedRunId&&!dispatchError&&!issue?.launched){
       try{
         const task=await api(`/api/issues/${encodeURIComponent(issue.id)}/dispatch`,{method:'POST',body:JSON.stringify({workflowId})});
         startedRunId=task?.runId||'';
-        await Promise.all([refreshIssues(),refreshRuns(true)]).catch(()=>{});
       }catch(err){
-        dispatchError=err.message||'启动 SOP 失败';
+        dispatchError=err.message||'启动执行失败';
       }
+    }
+    if(launchNow&&(startedRunId||issue?.launched)){
+      await Promise.all([refreshIssues(),refreshRuns(true)]).catch(()=>{});
     }
     state.reqCreating='';
     clearRequirementComposer();
@@ -489,9 +549,9 @@ async function createIssueFromChat(target,mode){
       return;
     }
     if(syncError)toast('已在平台建单，TAPD 同步失败：'+syncError,'err');
-    else if(startedRunId)toast('已创建需求并立即启动 SOP 执行','ok');
+    else if(startedRunId)toast('已创建需求并立即启动执行','ok');
     else if(target==='tapd')toast(`已创建需求并同步 TAPD ${issue.externalRef?.externalId||''}`,'ok');
-    else toast(toChat?'已创建需求，在对话里继续澄清':(useSOP?'任务已保存（尚未自动启动），可在详情里触发 SOP 开始执行':'已创建需求（不使用 SOP）'),'ok');
+    else toast(toChat?'已创建需求，在对话里继续澄清':(useSOP?'已保存为需求草稿（暂未启动），可在详情里触发 SOP 开始执行':'已保存为需求草稿（暂不自动执行）'),'ok');
     if(startedRunId)openRunFromId(startedRunId,{forceRuns:true});
     else if(toChat)openIssueInChat(issue);
     else openIssueDetail(issue.id);

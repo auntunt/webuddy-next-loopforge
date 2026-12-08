@@ -10,7 +10,7 @@
   --hover: #f4f4f5;
   --selected: #f1f1f1;
   --text: #18181b;
-  --muted: #71717a;
+  --muted: #52525b;
   --line: #e5e5e8;
   grid-template-rows: var(--navigation-header-height) minmax(0, 1fr);
   background: var(--surface);
@@ -19,13 +19,13 @@
 [data-theme="dark"] .chat-shell {
   --navigation-rail: #0a0a0b;
   --navigation-border: #36363e;
-  --navigation-secondary: #a1a1aa;
+  --navigation-secondary: #b4b4bd;
   --surface: #141417;
   --subtle: #202025;
   --hover: #25252b;
   --selected: #26262c;
   --text: #ededf0;
-  --muted: #a1a1aa;
+  --muted: #b4b4bd;
   --line: #26262b;
 }
 
