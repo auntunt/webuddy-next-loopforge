@@ -135,9 +135,14 @@
   }
 
   async function reqJSON(url, opts) {
-    const res = await fetch(url, Object.assign({ headers: { 'Content-Type': 'application/json' } }, opts));
+    const res = await fetch(url, Object.assign({ headers: { 'Content-Type': 'application/json' }, credentials: 'same-origin' }, opts));
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error || ('请求失败: ' + res.status));
+    if (!res.ok) {
+      const err = new Error(data.error || ('请求失败: ' + res.status));
+      err.status = res.status;
+      err.payload = data;
+      throw err;
+    }
     return data;
   }
 
@@ -179,8 +184,44 @@
     }
   }
 
-  function inspectApprovalGate(run, review) {
-    if (!run) return { hasRun: false, waiting: false, nodeId: '', nodeName: '', status: '', isStale: false, latestGateTs: 0 };
+  const VIEW_MODEL_FIELDS = [
+    'effectiveStatus',
+    'humanSignedOff',
+    'humanDecision',
+    'verificationSummary',
+    'riskTier',
+    'exempt409',
+    'exempt409Reason',
+    'blindSpots',
+    'unacknowledgedBlindSpots',
+    'hasPickupReceipt',
+    'pickupReceipt',
+    'businessSignoffStatus',
+    'businessEndorsement',
+    'displayState',
+    'allowedActions',
+    'blockingReasons',
+  ];
+
+  function syncMirroredViewModelFields(detail) {
+    if (!detail || !detail.review) return;
+    VIEW_MODEL_FIELDS.forEach(k => {
+      if (detail.review[k] === undefined && detail[k] !== undefined) {
+        detail.review[k] = detail[k];
+      }
+    });
+  }
+
+  function extractFileRef(txt) {
+    const s = String(txt || '');
+    const mBase = s.match(/([A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,8}):base:L(\d+)/);
+    if (mBase) return { file: mBase[1], line: Number(mBase[2]) };
+    const m = s.match(/([A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,8}):(\d+)/);
+    return m ? { file: m[1], line: Number(m[2]) } : null;
+  }
+
+  function inspectApprovalGate(run) {
+    if (!run) return { hasRun: false, waiting: false, nodeId: '', nodeName: '', status: '' };
     const status = String(run.status || '');
     const nodes = run.nodes || {};
     const nodeId = status === 'waiting'
@@ -190,20 +231,170 @@
     const wfNodes = (run.workflowSnapshot && run.workflowSnapshot.nodes) || [];
     const nodeDef = wfNodes.find(n => n.id === nodeId);
     const nodeName = (nodeDef && nodeDef.name) || nodeId;
+    return { hasRun: true, waiting, nodeId, nodeName, status };
+  }
 
-    let latestGateTs = 0;
-    if (waiting) {
-      const wStart = Date.parse((nodes[nodeId] && nodes[nodeId].startedAt) || '');
-      if (wStart > latestGateTs) latestGateTs = wStart;
-      Object.entries(nodes).forEach(([id, nr]) => {
-        if (id === nodeId || !nr) return;
-        const fin = Date.parse(nr.finishedAt || '');
-        if (fin > latestGateTs) latestGateTs = fin;
+  function deriveReviewViewModel(detail, linkedRun) {
+    const d = detail || {};
+    const r = d.review || {};
+    const field = (k, fallback) => {
+      if (r[k] !== undefined && r[k] !== null) return r[k];
+      if (d[k] !== undefined && d[k] !== null) return d[k];
+      return fallback;
+    };
+
+    const rawDisplayState = String(field('displayState', '') || '').toLowerCase();
+    const rawAllowed = field('allowedActions', null);
+    const allowedSet = Array.isArray(rawAllowed) ? new Set(rawAllowed.map(x => String(x || ''))) : null;
+    const hasAction = (act, fallbackBool) => (allowedSet ? allowedSet.has(act) : Boolean(fallbackBool));
+
+    const blindSpots = Array.isArray(field('blindSpots', [])) ? field('blindSpots', []) : [];
+    const unacknowledgedBlindSpots = field('unacknowledgedBlindSpots', null) != null
+      ? Number(field('unacknowledgedBlindSpots', 0))
+      : blindSpots.filter(b => b && b.status !== 'acknowledged').length;
+    const riskTier = String(field('riskTier', '') || '').toUpperCase();
+    const exempt409 = Boolean(field('exempt409', false));
+    const exempt409Reason = String(field('exempt409Reason', '') || '');
+    const hasPickupReceipt = Boolean(field('hasPickupReceipt', false));
+    const pickupReceipt = field('pickupReceipt', null);
+    const businessSignoffStatus = String(field('businessSignoffStatus', '') || '').toLowerCase();
+    const businessEndorsement = String(field('businessEndorsement', '') || '');
+    const blockingReasons = Array.isArray(field('blockingReasons', [])) ? field('blockingReasons', []) : [];
+
+    const feedbacks = d.feedback || [];
+    const requirePeer = Boolean(d.peerReviewRequired);
+    const delivery = d.delivery || null;
+    const isSoloMode = delivery ? Boolean(delivery.soloMode) : !requirePeer;
+    const serverStale = Boolean(d.stale || r.stale);
+    const isStale = rawDisplayState ? rawDisplayState === 'stale' : Boolean(serverStale && !exempt409);
+
+    const normalizeFbDecision = fb => {
+      const dec = String((fb && fb.decision) || '').trim().toLowerCase();
+      if (dec === 'approve' || dec === 'request_changes' || dec === 'comment') return dec;
+      if (fb && fb.missed && fb.missed.length > 0) return 'request_changes';
+      const hasValidBlocker = ((fb && fb.findings) || []).some(f => String(f.id || '').startsWith('blocking:') && String(f.verdict || '').toLowerCase() === 'valid');
+      return hasValidBlocker ? 'request_changes' : 'approve';
+    };
+    const isSelfFeedback = fb => {
+      const a = String((fb && fb.actor) || '').trim().toLowerCase();
+      if (!a) return false;
+      return a === String(r.createdBy || '').trim().toLowerCase() || a === String(r.writer || '').trim().toLowerCase();
+    };
+
+    const latestCurrentByActor = new Map();
+    if (!isStale) {
+      feedbacks.forEach(fb => {
+        if (!fb.current || normalizeFbDecision(fb) === 'comment') return;
+        const ak = String(fb.actor || fb.id || '').trim().toLowerCase();
+        if (!latestCurrentByActor.has(ak)) latestCurrentByActor.set(ak, fb);
       });
     }
-    const revTs = Date.parse((review && review.createdAt) || '');
-    const isStale = Boolean(waiting && latestGateTs > 0 && revTs > 0 && revTs < latestGateTs);
-    return { hasRun: true, waiting, nodeId, nodeName, status, isStale, latestGateTs };
+    const latestCurrentFbs = [...latestCurrentByActor.values()];
+    const rejectedFbs = latestCurrentFbs.filter(fb => normalizeFbDecision(fb) === 'request_changes');
+    const qualifyingFbs = latestCurrentFbs.filter(fb => normalizeFbDecision(fb) === 'approve' && (!requirePeer || !isSelfFeedback(fb)));
+    const selfCurrentFbs = requirePeer
+      ? latestCurrentFbs.filter(fb => normalizeFbDecision(fb) === 'approve' && isSelfFeedback(fb))
+      : [];
+
+    const isMerged = rawDisplayState ? rawDisplayState === 'merged' : Boolean(r.mergedAt);
+    const isSuperseded = rawDisplayState ? rawDisplayState === 'superseded' : Boolean(r.supersededBy);
+    const isRejected = rawDisplayState ? rawDisplayState === 'changes_requested' : rejectedFbs.length > 0;
+    const isBlindSpotsPending = rawDisplayState ? rawDisplayState === 'blindspots_pending' : unacknowledgedBlindSpots > 0;
+    const hasCurrentFb = qualifyingFbs.length > 0 || rawDisplayState === 'approved' || rawDisplayState === 'ready_to_deliver';
+
+    const curLogin = String((window.state && window.state.currentUser && window.state.currentUser.loginName) || '').toLowerCase();
+    const isAuthorSelf = Boolean(curLogin && (curLogin === String(r.writer || '').toLowerCase() || curLogin === String(r.createdBy || '').toLowerCase()));
+    const isAuthorSelfBlocked = Boolean(requirePeer && !isSoloMode && isAuthorSelf && !hasCurrentFb);
+    const hasUncovered = !r.complete || (r.uncovered || []).length > 0;
+    const blockingList = r.blocking || [];
+
+    const gatePassed = rawDisplayState
+      ? rawDisplayState === 'ready_to_deliver'
+      : (delivery ? Boolean(delivery.gatePassed) : Boolean(!isStale && !isRejected && !isSuperseded && !hasUncovered && unacknowledgedBlindSpots === 0 && r.verdict === 'pass' && hasCurrentFb && blockingList.length === 0));
+
+    const isRemotePRMode = delivery ? delivery.deliveryMode === 'remote_pr' : Boolean(r.deliveredPr);
+    const deliveredPRUrl = String((delivery && delivery.deliveredPr) || r.deliveredPr || '').trim();
+    const gate = inspectApprovalGate(linkedRun);
+
+    const canRereview = hasAction('rereview', !isMerged && !isSuperseded);
+    const canEnrich = hasAction('enrich', !isMerged && !isSuperseded);
+    const canAckBlindSpots = hasAction('ack_blindspots', unacknowledgedBlindSpots > 0);
+    const canPushBusinessSignoff = unacknowledgedBlindSpots === 0 && !isMerged && !isSuperseded && !isStale && hasAction('push_business_signoff', true);
+    const canApprove = hasAction('approve', !isMerged && !isSuperseded && !isStale && !isAuthorSelfBlocked);
+    const canRequestChanges = hasAction('request_changes', !isMerged && !isSuperseded);
+    const canComment = hasAction('comment', !isMerged && !isSuperseded);
+    const canDeliverPR = hasAction('deliver_pr', delivery ? delivery.canDeliverPr : (!isMerged && gatePassed && isRemotePRMode));
+    const canMergePR = hasAction('merge_pr', delivery ? delivery.canMergePR : (!isMerged && gatePassed && isRemotePRMode && deliveredPRUrl));
+    const canCompleteLocal = hasAction('complete_local', !isMerged && gatePassed && !isRemotePRMode);
+    const canExportPatch = hasAction('export_patch', delivery ? delivery.canExportPatch : gatePassed);
+    const canEjectCursor = hasAction('eject_cursor', !isMerged && !isSuperseded);
+
+    const displayState = rawDisplayState || (
+      isMerged ? 'merged'
+        : isSuperseded ? 'superseded'
+        : isStale ? 'stale'
+        : isRejected ? 'changes_requested'
+        : unacknowledgedBlindSpots > 0 ? 'blindspots_pending'
+        : blockingList.length > 0 ? 'blocking_unresolved'
+        : gatePassed ? 'ready_to_deliver'
+        : hasCurrentFb ? 'approved'
+        : 'awaiting_signoff'
+    );
+
+    const deliveryReason = (blockingReasons.length > 0 ? blockingReasons.join('；') : '') || (delivery && delivery.gateReason) || '';
+    const needsRerun = !isMerged && !isSuperseded && (isStale || isRejected || hasUncovered || r.verdict === 'unknown') && canRereview;
+
+    return {
+      review: r,
+      displayState,
+      allowedSet,
+      blockingReasons,
+      riskTier,
+      exempt409,
+      exempt409Reason,
+      blindSpots,
+      unacknowledgedBlindSpots,
+      hasPickupReceipt,
+      pickupReceipt,
+      businessSignoffStatus,
+      businessEndorsement,
+      feedbacks,
+      requirePeer,
+      isSoloMode,
+      isStale,
+      staleReason: String(d.staleReason || r.staleReason || ''),
+      isMerged,
+      isSuperseded,
+      isRejected,
+      isBlindSpotsPending,
+      hasCurrentFb,
+      isAuthorSelfBlocked,
+      hasUncovered,
+      gatePassed,
+      isRemotePRMode,
+      deliveredPRUrl,
+      deliveryReason,
+      needsRerun,
+      gate,
+      latestCurrentFbs,
+      rejectedFbs,
+      qualifyingFbs,
+      selfCurrentFbs,
+      normalizeFbDecision,
+      isSelfFeedback,
+      canRereview,
+      canEnrich,
+      canAckBlindSpots,
+      canPushBusinessSignoff,
+      canApprove,
+      canRequestChanges,
+      canComment,
+      canDeliverPR,
+      canMergePR,
+      canCompleteLocal,
+      canExportPatch,
+      canEjectCursor,
+    };
   }
 
   async function resolveLinkedRun(review, signal) {
@@ -238,6 +429,7 @@
     const vs = r.verificationSummary || {};
     return [
       r.id,
+      r.displayState || detail.displayState || '',
       r.effectiveStatus || '',
       r.verdict || '',
       r.humanSignedOff ? 1 : 0,
@@ -246,6 +438,11 @@
       r.supersededBy || '',
       r.deliveredPr || '',
       r.stale || detail.stale ? 1 : 0,
+      r.exempt409 || detail.exempt409 ? 1 : 0,
+      r.riskTier || detail.riskTier || '',
+      r.unacknowledgedBlindSpots != null ? r.unacknowledgedBlindSpots : (detail.unacknowledgedBlindSpots || 0),
+      r.hasPickupReceipt || detail.hasPickupReceipt ? 1 : 0,
+      r.businessSignoffStatus || detail.businessSignoffStatus || '',
       r.diffSha256 || '',
       (r.blocking || []).length,
       (detail.feedback || []).length,
@@ -451,12 +648,8 @@
       const detail = await reqJSON('/api/codereview/reviews/' + encodeURIComponent(id), signal ? { signal } : {});
       const linkedRun = await resolveLinkedRun(detail && detail.review, signal);
       if (seq !== selectSeq || crState.selectedId !== id || currentProjectId() !== reqPid) return;
+      syncMirroredViewModelFields(detail);
       cacheSet(detailCache, id, { detail, linkedRun, ts: Date.now() }, 50);
-      if (detail && detail.review) {
-        ['effectiveStatus', 'humanSignedOff', 'humanDecision', 'verificationSummary'].forEach(k => {
-          if (detail.review[k] === undefined && detail[k] !== undefined) detail.review[k] = detail[k];
-        });
-      }
       const nextSig = detailSignature(detail, linkedRun);
       const curDisplayedSig = (crState.detail && crState.detail.review && crState.detail.review.id === id)
         ? detailSignature(crState.detail, crState.linkedRun)
@@ -481,36 +674,48 @@
 
   function reviewStatusBadge(r) {
     if (!r) return '<span class="wb-badge neutral">待人工核对</span>';
+    const ds = String(r.displayState || '').toLowerCase();
     const eff = String(r.effectiveStatus || '').toLowerCase();
     const hDec = String(r.humanDecision || '').toLowerCase();
     const blockingLen = Array.isArray(r.blocking) ? r.blocking.length : 0;
+    const unacked = Number(r.unacknowledgedBlindSpots || 0);
     const verdict = String(r.verdict || '').toLowerCase();
 
-    if (eff === 'merged' || r.mergedAt) {
+    if (ds === 'merged' || eff === 'merged' || r.mergedAt) {
       const label = (r.deliveredPr && r.deliveredPr !== 'local-delivered') ? '已合并' : '已交付';
-      return '<span class="wb-badge pass">' + label + '</span>';
+      return '<span class="wb-badge state-signoff">' + ic('shield-check', 11) + ' ' + label + '</span>';
     }
-    if (eff === 'superseded' || r.supersededBy) {
+    if (ds === 'superseded' || eff === 'superseded' || r.supersededBy) {
       return '<span class="wb-badge neutral">已取代</span>';
     }
-    if (eff === 'changes_requested' || hDec === 'request_changes') {
+    if (ds === 'stale') {
+      return '<span class="wb-badge state-stale">' + ic('alert-triangle', 11) + ' 已过期</span>';
+    }
+    if (ds === 'changes_requested' || eff === 'changes_requested' || hDec === 'request_changes') {
       return '<span class="wb-badge fail">已打回</span>';
     }
-    if (eff === 'approved' || r.humanSignedOff || hDec === 'approve') {
-      return '<span class="wb-badge pass">已签收</span>';
+    if (ds === 'blindspots_pending' || (!ds && unacked > 0)) {
+      return '<span class="wb-badge state-stale">' + ic('alert-triangle', 11) + ' 盲区待认领' + (unacked > 0 ? ' ' + unacked : '') + '</span>';
     }
-    if (eff === 'fail' || verdict === 'fail' || blockingLen > 0) {
+    if (ds === 'blocking_unresolved' || eff === 'fail' || verdict === 'fail' || blockingLen > 0) {
       return '<span class="wb-badge fail">' + (blockingLen > 0 ? ('阻断 ' + blockingLen) : '阻断') + '</span>';
     }
+    if (ds === 'ready_to_deliver' || ds === 'approved' || eff === 'approved' || r.humanSignedOff || hDec === 'approve') {
+      return '<span class="wb-badge state-signoff">' + ic('shield-check', 11) + ' ' + (ds === 'ready_to_deliver' ? '已签收·可交付' : '已签收') + '</span>';
+    }
+    if (verdict === 'skipped') {
+      return '<span class="wb-badge state-skipped">' + ic('alert-triangle', 11) + ' 已跳过·未验证</span>';
+    }
     if (eff === 'pass' || verdict === 'pass') {
-      return '<span class="wb-badge pass">AI 通过</span>';
+      return '<span class="wb-badge state-executed">' + ic('check', 11) + ' AI 执行完成</span>';
     }
     return '<span class="wb-badge neutral">待人工核对</span>';
   }
 
   function partVerdictBadge(v) {
     const norm = String(v || '').toLowerCase();
-    if (norm === 'pass') return '<span class="wb-badge pass">通过</span>';
+    if (norm === 'pass') return '<span class="wb-badge state-executed">' + ic('check', 11) + ' 执行通过</span>';
+    if (norm === 'skipped') return '<span class="wb-badge state-skipped">' + ic('alert-triangle', 11) + ' 已跳过·未验证</span>';
     if (norm === 'fail') return '<span class="wb-badge fail">阻断</span>';
     return '<span class="wb-badge neutral">待人工核对</span>';
   }
@@ -589,7 +794,7 @@
           '<h3 style="margin:0">发起代码审查</h3>' +
           '<button type="button" class="button ghost small" id="wbCancelCreateReview">关闭</button>' +
         '</div>' +
-        (crState.submitError ? '<div class="wb-finding-card" style="margin-bottom:10px;border-color:rgba(239,68,68,0.4);background:rgba(239,68,68,0.06);max-width:100%;box-sizing:border-box;"><div style="color:#dc2626;font-size:12.5px;line-height:1.5;white-space:normal;word-break:break-word;overflow-wrap:anywhere;"><strong>审查失败：</strong>' + esc(crState.submitError) + '</div></div>' : '') +
+        (crState.submitError ? '<div class="wb-cr-banner-card is-rejected" style="margin-bottom:10px;max-width:100%;box-sizing:border-box;"><div class="wb-cr-status-err" style="font-size:12.5px;line-height:1.5;white-space:normal;word-break:break-word;overflow-wrap:anywhere;"><strong>审查失败：</strong>' + esc(crState.submitError) + '</div></div>' : '') +
         (crState.runningAI && crState.activeJob ? (function () {
           const j = crState.activeJob;
           const total = j.totalBatches || 0;
@@ -597,10 +802,10 @@
           const pct = total > 0 ? Math.min(99, Math.max(5, Math.round((done / total) * 100))) : 8;
           const label = total > 0 ? ('正在审查第 ' + Math.min(done + 1, total) + ' / ' + total + ' 批') : '正在读取 Diff 并打包分批…';
           return (
-            '<div class="wb-finding-card" style="margin-bottom:10px;border-color:rgba(59,130,246,0.35);background:rgba(59,130,246,0.05)">' +
-              '<div class="wb-item-top" style="margin-bottom:6px"><strong style="color:#1d4ed8;font-size:13px">' + ic('loader-2', 13, { spin: true }) + ' ' + esc(label) + '</strong><span class="wb-meta" style="margin:0">已耗时 ' + (j.elapsedSec || 0) + 's</span></div>' +
-              '<div style="height:6px;border-radius:999px;background:rgba(59,130,246,0.14);overflow:hidden;margin-bottom:6px"><div style="height:100%;width:' + pct + '%;background:#2563eb;transition:width 0.35s ease"></div></div>' +
-              '<div style="font-size:12px;color:var(--muted,#6b7280);white-space:normal;word-break:break-word">' + esc(j.currentHeader || '准备中…') + '</div>' +
+            '<div class="wb-cr-banner-card" style="margin-bottom:10px;border-color:var(--blue);background:var(--blue-soft)">' +
+              '<div class="wb-item-top" style="margin-bottom:6px"><strong class="wb-cr-status-info" style="font-size:13px">' + ic('loader-2', 13, { spin: true }) + ' ' + esc(label) + '</strong><span class="wb-meta" style="margin:0">已耗时 ' + (j.elapsedSec || 0) + 's</span></div>' +
+              '<div class="wb-budget-track" style="margin-bottom:6px"><div class="wb-budget-fill" style="width:' + pct + '%"></div></div>' +
+              '<div style="font-size:12px;color:var(--muted);white-space:normal;word-break:break-word">' + esc(j.currentHeader || '准备中…') + '</div>' +
             '</div>'
           );
         })() : '') +
@@ -731,8 +936,8 @@
 
     const signals = detectTamperSignals(parsed);
     const tamperBanner = signals.length
-      ? '<div class="wb-finding-card" style="margin-bottom:12px;border-color:rgba(245,158,11,0.45);background:rgba(245,158,11,0.07)">' +
-          '<div class="wb-item-top" style="margin-bottom:6px"><strong style="color:#b45309;font-size:13px">' + ic('alert-triangle', 14) + ' 人工重点关注 · 疑似门禁或测试弱化 (' + signals.length + ')</strong></div>' +
+      ? '<div class="wb-cr-banner-card is-warn" style="margin-bottom:12px">' +
+          '<div class="wb-item-top" style="margin-bottom:6px"><strong class="wb-cr-status-warn" style="font-size:13px">' + ic('alert-triangle', 14) + ' 人工重点关注 · 疑似门禁或测试弱化 (' + signals.length + ')</strong></div>' +
           signals.map(s =>
             '<div style="font-size:12.5px;line-height:1.5;margin-top:3px"><span class="wb-badge unknown" style="margin-right:6px">' + esc(s.kind) + '</span><code>' + esc(s.file) + '</code> — ' + esc(s.detail) + '</div>'
           ).join('') +
@@ -985,215 +1190,178 @@
         '</div>'
       );
     }
-    const r = crState.detail.review;
+
+    const vm = deriveReviewViewModel(crState.detail, crState.linkedRun);
+    const r = vm.review;
     const snap = crState.detail.snapshot;
-    const feedbacks = crState.detail.feedback || [];
-    const isStale = !!(crState.detail && crState.detail.stale) || !!r.stale;
-    const staleReason = (crState.detail && crState.detail.staleReason) || r.staleReason || '';
+    const feedbacks = vm.feedbacks;
+    const isStale = vm.isStale;
+    const staleReason = vm.staleReason;
+    const isRejected = vm.isRejected;
+    const isSuperseded = vm.isSuperseded;
+    const isMerged = vm.isMerged;
+    const requirePeer = vm.requirePeer;
+    const rejectedFbs = vm.rejectedFbs;
+    const qualifyingFbs = vm.qualifyingFbs;
+    const selfCurrentFbs = vm.selfCurrentFbs;
+    const hasCurrentFb = vm.hasCurrentFb;
+    const isSoloMode = vm.isSoloMode;
+    const hasUncovered = vm.hasUncovered;
+    const isAuthorSelfBlocked = vm.isAuthorSelfBlocked;
+    const gatePassed = vm.gatePassed;
+    const delivery = (crState.detail && crState.detail.delivery) || null;
+    const isRemotePRMode = vm.isRemotePRMode;
+    const deliveredPRUrl = vm.deliveredPRUrl;
+    const deliveryReason = vm.deliveryReason;
+    const needsRerun = vm.needsRerun;
+    const gate = vm.gate;
+    const targetRunId = (crState.linkedRun && crState.linkedRun.id) || r.runId || '';
 
     const partsRows = (r.parts || []).map(p =>
       '<tr><td>#' + p.part + '</td><td class="wb-code" style="border:none;padding:4px;background:transparent">' + esc(p.file) + '</td><td>' + p.characters + '</td><td>' + partVerdictBadge(p.verdict) + '</td><td><code>' + esc((p.sha256 || '').slice(0, 10)) + '</code></td></tr>'
     ).join('');
 
-    function isSelfFeedback(rec, fb) {
-      const a = String((fb && fb.actor) || '').trim().toLowerCase();
-      if (!a) return false;
-      const c = String((rec && rec.createdBy) || '').trim().toLowerCase();
-      const w = String((rec && rec.writer) || '').trim().toLowerCase();
-      return a === c || a === w;
-    }
-
-    function normalizeFbDecision(fb) {
-      const d = String((fb && fb.decision) || '').trim().toLowerCase();
-      if (d === 'approve' || d === 'request_changes' || d === 'comment') return d;
-      if ((fb && fb.missed && fb.missed.length > 0)) return 'request_changes';
-      const hasValidBlocker = ((fb && fb.findings) || []).some(f => String(f.id || '').startsWith('blocking:') && String(f.verdict || '').toLowerCase() === 'valid');
-      return hasValidBlocker ? 'request_changes' : 'approve';
-    }
-
-    const requirePeer = !!(crState.detail && crState.detail.peerReviewRequired);
-    // Keep latest decisive (non-comment) current feedback per actor (mirrors backend evaluateReviewState)
-    const latestCurrentByActor = new Map();
-    if (!isStale) {
-      feedbacks.forEach(fb => {
-        if (!fb.current) return;
-        if (normalizeFbDecision(fb) === 'comment') return;
-        const ak = String(fb.actor || fb.id || '').trim().toLowerCase();
-        if (!latestCurrentByActor.has(ak)) latestCurrentByActor.set(ak, fb);
-      });
-    }
-    const latestCurrentFbs = [...latestCurrentByActor.values()];
-    const rejectedFbs = latestCurrentFbs.filter(fb => normalizeFbDecision(fb) === 'request_changes');
-    const qualifyingFbs = latestCurrentFbs.filter(fb => normalizeFbDecision(fb) === 'approve' && (!requirePeer || !isSelfFeedback(r, fb)));
-    const selfCurrentFbs = requirePeer
-      ? latestCurrentFbs.filter(fb => normalizeFbDecision(fb) === 'approve' && isSelfFeedback(r, fb))
-      : [];
-    const isRejected = rejectedFbs.length > 0;
-    const isSuperseded = Boolean(r.supersededBy);
-    const isMerged = Boolean(r.mergedAt);
-
     const findings = (snap && snap.findings) || [];
-    const findingInputs = findings.map(f =>
-      '<div class="wb-finding-card" data-finding-id="' + esc(f.id) + '">' +
-        '<div class="wb-item-top"><span class="wb-badge ' + (f.kind === 'blocking' ? 'fail' : 'info') + '">' + (f.kind === 'blocking' ? '阻断' : '建议') + ' · ' + esc(f.id) + '</span></div>' +
-        '<div style="font-size:13px">' + esc(f.detail) + '</div>' +
-        '<div class="wb-form-row">' +
-          '<select class="wb-finding-verdict">' +
-            '<option value="unassessed" selected>未确认</option>' +
-            '<option value="valid">确实有问题</option>' +
-            '<option value="false_positive">AI 误判</option>' +
-          '</select>' +
-          '<input type="text" class="wb-finding-reason" placeholder="填写判断依据（有效/误报必填）">' +
-        '</div>' +
-      '</div>'
-    ).join('');
+    const renderFindingCard = f => {
+      const isBlocking = f.kind === 'blocking' || String(f.id || '').startsWith('blocking:');
+      const ref = extractFileRef(f.detail);
+      const lineAnchorHTML = ref
+        ? '<button type="button" class="wb-cr-line-anchor" data-cr-jump-file="' + esc(ref.file) + '" data-cr-jump-line="' + ref.line + '" title="点击跳转到 Diff 对应行">' + ic('crosshair', 11) + ' ' + esc(ref.file) + ':' + ref.line + '</button>'
+        : '';
+      const badgeCls = isBlocking ? 'fail' : 'state-advisory';
+      const badgeLabel = isBlocking ? '阻断' : '建议 (model_advisory)';
+      const reasonPh = isBlocking ? '填写判断依据（有效/误报必填）' : '选填备注（非阻断建议免填理由）';
+      return (
+        '<div class="wb-finding-card" data-finding-id="' + esc(f.id) + '" data-finding-kind="' + (isBlocking ? 'blocking' : 'advisory') + '">' +
+          '<div class="wb-item-top" style="flex-wrap:wrap;gap:6px">' +
+            '<span class="wb-badge ' + badgeCls + '">' + esc(badgeLabel) + ' · ' + esc(f.id) + '</span>' +
+            lineAnchorHTML +
+          '</div>' +
+          '<div style="font-size:13px">' + esc(f.detail) + '</div>' +
+          '<div class="wb-form-row">' +
+            '<select class="wb-finding-verdict">' +
+              '<option value="unassessed" selected>未确认</option>' +
+              '<option value="valid">' + (isBlocking ? '确实有问题' : '已知 / 采纳') + '</option>' +
+              '<option value="false_positive">AI 误判</option>' +
+            '</select>' +
+            '<input type="text" class="wb-finding-reason" placeholder="' + reasonPh + '">' +
+          '</div>' +
+        '</div>'
+      );
+    };
+    const blockingFindings = findings.filter(f => f.kind === 'blocking' || String(f.id || '').startsWith('blocking:'));
+    const advisoryFindings = findings.filter(f => !(f.kind === 'blocking' || String(f.id || '').startsWith('blocking:')));
+    const blockingInputsHTML = blockingFindings.map(renderFindingCard).join('');
+    const advisoryInputsHTML = advisoryFindings.length
+      ? '<details id="wbCrAdvisoryGroup" style="border:1px solid var(--line);border-radius:8px;padding:7px 10px;background:var(--bg-soft)">' +
+          '<summary style="cursor:pointer;display:flex;align-items:center;justify-content:space-between;gap:8px;list-style:none;font-size:12px;font-weight:600;color:var(--text)">' +
+            '<span><span class="wb-badge state-advisory">' + ic('lightbulb', 11) + ' 非阻断建议 (' + advisoryFindings.length + ' · 免填理由)</span></span>' +
+            '<button type="button" class="button ghost small" id="wbCrAckAllAdvisoryBtn" style="font-size:11px;padding:2px 8px">' + ic('check-check', 12) + ' 全部建议已知</button>' +
+          '</summary>' +
+          '<div style="display:flex;flex-direction:column;gap:8px;margin-top:8px">' + advisoryFindings.map(renderFindingCard).join('') + '</div>' +
+        '</details>'
+      : '';
 
     const fbHistory = feedbacks.length === 0
       ? '<div class="wb-empty" style="padding:12px">暂无人工复核效果记录</div>'
       : feedbacks.map(fb => {
-          const isSelf = requirePeer && isSelfFeedback(r, fb);
-          const dec = normalizeFbDecision(fb);
+          const isSelf = requirePeer && vm.isSelfFeedback(fb);
+          const dec = vm.normalizeFbDecision(fb);
           const decBadge = dec === 'request_changes'
             ? '<span class="wb-badge fail">' + ic('undo-2', 12) + ' 打回修改</span>'
             : (dec === 'comment'
-                ? '<span class="wb-badge unknown">' + ic('message-square', 12) + ' 仅备注</span>'
-                : '<span class="wb-badge pass">' + ic('check', 12) + ' 通过签收</span>');
+                ? '<span class="wb-badge neutral">' + ic('message-square', 12) + ' 仅备注</span>'
+                : '<span class="wb-badge state-signoff">' + ic('shield-check', 12) + ' 通过签收</span>');
           const roleBadge = requirePeer
             ? (isSelf
-                ? '<span class="wb-badge unknown">作者自查·不计放行</span>'
+                ? '<span class="wb-badge state-skipped">作者自查·不计放行</span>'
                 : '<span class="wb-badge info">独立复核</span>')
             : '';
           return '<div class="wb-finding-card">' +
-            '<div class="wb-item-top"><div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap"><strong>' + esc(fb.actor) + '</strong>' + decBadge + roleBadge + '</div><span class="wb-badge ' + (fb.current ? 'pass' : (isStale ? 'fail' : 'unknown')) + '">' + (fb.current ? '绑定当前快照' : (isStale ? '已作废（代码已变更）' : '历史快照')) + '</span></div>' +
+            '<div class="wb-item-top"><div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap"><strong>' + esc(fb.actor) + '</strong>' + decBadge + roleBadge + '</div><span class="wb-badge ' + (fb.current ? 'state-signoff' : (isStale ? 'state-stale' : 'neutral')) + '">' + (fb.current ? '绑定当前快照' : (isStale ? '已作废（代码已变更）' : '历史快照')) + '</span></div>' +
             '<div class="wb-meta"><span>耗时 ' + fb.minutes + ' 分钟</span><span>遗漏 ' + (fb.missed || []).length + ' 项</span><span>' + esc(new Date(fb.createdAt).toLocaleString()) + '</span></div>' +
             '<div style="font-size:13px">' + esc(fb.note) + '</div>' +
           '</div>';
         }).join('');
 
     const gateTrackHTML = window.WebuddyVisuals ? window.WebuddyVisuals.renderReviewGateTrack(r, crState.summary) : '';
-    const hasCurrentFb = qualifyingFbs.length > 0;
-    const linkedTask = !!(r.issueId || r.runId);
-    const gate = inspectApprovalGate(crState.linkedRun, r);
-    const runStatusMap = {
-      queued: '排队中',
-      running: '执行中',
-      waiting: '等待人工确认',
-      succeeded: '已完成',
-      failed: '已失败',
-      cancelled: '已取消',
-    };
-    const runStatusText = runStatusMap[gate.status] || gate.status || '未知';
-    const targetRunId = (crState.linkedRun && crState.linkedRun.id) || r.runId || '';
-
-    const delivery = (crState.detail && crState.detail.delivery) || null;
-    const isSoloMode = delivery ? !!delivery.soloMode : !requirePeer;
-    const curLogin = String((window.state && window.state.currentUser && window.state.currentUser.loginName) || '').toLowerCase();
-    const isAuthorSelf = Boolean(curLogin && (curLogin === String(r.writer || '').toLowerCase() || curLogin === String(r.createdBy || '').toLowerCase()));
-    const hasUncovered = !r.complete || (r.uncovered || []).length > 0;
-    const isAuthorSelfBlocked = Boolean(requirePeer && !isSoloMode && isAuthorSelf && !hasCurrentFb);
-    const gatePassed = delivery ? !!delivery.gatePassed : Boolean(!isStale && !isRejected && !isSuperseded && !hasUncovered && r.verdict === 'pass' && hasCurrentFb && blockingList.length === 0);
-    const isRemotePRMode = delivery ? delivery.deliveryMode === 'remote_pr' : Boolean(r.deliveredPr);
-    const deliveredPRUrl = String((delivery && delivery.deliveredPr) || r.deliveredPr || '').trim();
-    const canDeliverPR = delivery ? !!delivery.canDeliverPr : Boolean(!isMerged && gatePassed && isRemotePRMode);
-    const canMergePR = delivery ? !!delivery.canMergePR : Boolean(!isMerged && gatePassed && isRemotePRMode && deliveredPRUrl);
-    const canExportPatch = delivery ? !!delivery.canExportPatch : Boolean(gatePassed);
-    const deliveryReason = (delivery && delivery.gateReason) || '';
-    const needsRerun = !isMerged && !isSuperseded && (isStale || isRejected || hasUncovered || r.verdict === 'unknown' || (gate.waiting && gate.isStale));
     const rerunLabel = isRejected
       ? (ic('refresh-cw', 13) + ' 改完再查一轮（第 ' + ((r.round || 1) + 1) + ' 轮）')
       : (hasUncovered || r.verdict === 'unknown' ? (ic('refresh-cw', 13) + ' 补齐完整审查') : (ic('refresh-cw', 13) + ' 重新检查最新代码'));
 
     const supersededBannerHTML = isSuperseded
-      ? '<div class="wb-panel" style="border-color:rgba(99,102,241,0.45);background:rgba(99,102,241,0.06)">' +
+      ? '<div class="wb-cr-banner-card is-superseded">' +
           '<div class="wb-item-top" style="margin-bottom:4px">' +
-            '<div style="display:flex;align-items:center;gap:8px"><strong style="color:#3730a3">' + ic('repeat-2', 14) + ' 当前审查已被新轮次取代</strong><span class="wb-badge info">第 ' + (r.round || 1) + ' 轮历史记录</span></div>' +
+            '<div style="display:flex;align-items:center;gap:8px"><strong class="wb-cr-status-info">' + ic('repeat-2', 14) + ' 当前审查已被新轮次取代</strong><span class="wb-badge neutral">第 ' + (r.round || 1) + ' 轮历史记录</span></div>' +
             '<button type="button" class="button primary small" id="wbCrOpenSupersededBtn" data-cr-action="open-superseded" data-review-id="' + esc(r.supersededBy) + '">查看最新一轮复审 →</button>' +
           '</div>' +
-          '<div style="font-size:12.5px;color:#4338ca">本轮记录仅作历史留档，交付与签收请以最新一轮审查（<code>' + esc(r.supersededBy) + '</code>）为准。</div>' +
+          '<div style="font-size:12.5px;color:var(--muted)">本轮记录仅作历史留档，交付与签收请以最新一轮审查（<code>' + esc(r.supersededBy) + '</code>）为准。</div>' +
         '</div>'
       : '';
 
     const staleBannerHTML = (isStale && !isMerged)
-      ? '<div class="wb-panel" style="border-color:rgba(245,158,11,0.55);background:rgba(245,158,11,0.08)">' +
+      ? '<div class="wb-cr-banner-card is-stale">' +
           '<div class="wb-item-top" style="margin-bottom:6px">' +
-            '<div style="display:flex;align-items:center;gap:8px"><strong style="color:#92400e">' + ic('alert-triangle', 14) + ' 审查快照已过期 · 历史签收已失效</strong><span class="wb-badge fail">已拦截交付/导出</span></div>' +
+            '<div style="display:flex;align-items:center;gap:8px"><strong class="wb-cr-status-warn">' + ic('alert-triangle', 14) + ' 审查快照已过期 · 实质改动 409 门禁锁</strong><span class="wb-badge state-stale">已拦截交付/导出</span></div>' +
           '</div>' +
-          '<div style="font-size:13px;color:#78350f">' + esc(staleReason || '仓库代码或工作区相对本次审查已变化，请基于最新改动重新发起代码审查。') + '</div>' +
+          '<div style="font-size:13px;color:var(--text)">' + esc(staleReason || '仓库代码或工作区相对本次审查已发生实质变更，请基于最新改动重新发起代码审查。') + '</div>' +
         '</div>'
       : '';
 
-    const rejectNoticeText = r.issueId && r.projectId
-      ? ('返工清单已写入需求 ' + r.issueId + ' 并保存，等待开发助手读取')
-      : '返工清单已保存，等待开发助手读取（或复制发给写代码的人）';
+    const pickupStatusBadgeHTML = vm.hasPickupReceipt
+      ? '<span class="wb-badge state-signoff">' + ic('check-circle-2', 11) + ' 开发助手已领取处理中' + (vm.pickupReceipt && vm.pickupReceipt.client ? (' · ' + esc(vm.pickupReceipt.client)) : '') + '</span>'
+      : '<span class="wb-badge state-executed">' + ic('clock', 11) + ' 返工清单已保存，等待开发助手读取</span>';
     const receiptHTML = isRejected
-      ? '<div class="wb-panel" style="border-color:rgba(239,68,68,0.55);background:rgba(239,68,68,0.06)">' +
+      ? '<div class="wb-cr-banner-card is-rejected">' +
           '<div class="wb-item-top" style="margin-bottom:6px;flex-wrap:wrap;gap:8px">' +
-            '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><strong style="color:#991b1b">' + ic('undo-2', 14) + ' 已打回修改 · 等待返工</strong><span class="wb-badge fail">暂不可交付</span><span class="wb-badge info">' + esc(rejectNoticeText) + '</span></div>' +
+            '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><strong class="wb-cr-status-err">' + ic('undo-2', 14) + ' 已打回修改 · 等待返工</strong><span class="wb-badge fail">暂不可交付</span>' + pickupStatusBadgeHTML + '</div>' +
             '<div class="wb-actions">' +
+              (!vm.hasPickupReceipt ? '<button type="button" class="button ghost small" id="wbCrMarkPickupBtn">' + ic('check', 12) + ' 确认开发助手已读取</button>' : '') +
               '<button type="button" class="button primary small" id="wbCrCopyReworkBannerBtn">' + ic('clipboard-copy', 13) + ' 复制给 AI 返工</button>' +
-              (!isSuperseded ? '<button type="button" class="button ghost small" id="wbCrRerunBannerBtn">' + ic('refresh-cw', 13) + ' 改完再查一轮（第 ' + ((r.round || 1) + 1) + ' 轮）</button>' : '') +
+              (!isSuperseded && vm.canRereview ? '<button type="button" class="button ghost small" id="wbCrRerunBannerBtn" ' + (crState.rereviewPending ? 'disabled' : '') + '>' + ic('refresh-cw', 13) + ' 改完再查一轮（第 ' + ((r.round || 1) + 1) + ' 轮）</button>' : '') +
             '</div>' +
           '</div>' +
           rejectedFbs.map(fb =>
             '<div style="margin-bottom:6px">' +
               '<div class="wb-meta" style="margin-bottom:4px"><span>打回人：<b>' + esc(fb.actor) + '</b></span><span>人工遗漏：' + (fb.missed || []).length + ' 项</span><span>' + esc(new Date(fb.createdAt).toLocaleString()) + '</span></div>' +
-              (fb.note ? '<div style="font-size:13px;background:rgba(255,255,255,0.85);border:1px solid rgba(239,68,68,0.28);border-radius:8px;padding:8px 10px;color:#7f1d1d">' + esc(fb.note) + '</div>' : '') +
+              (fb.note ? '<div class="wb-cr-note-box">' + esc(fb.note) + '</div>' : '') +
               ((fb.missed || []).length
-                ? '<ul style="margin:6px 0 0;padding-left:18px;font-size:12.5px;color:#991b1b">' + fb.missed.map(m => '<li>' + esc(m) + '</li>').join('') + '</ul>'
+                ? '<ul style="margin:6px 0 0;padding-left:18px;font-size:12.5px" class="wb-cr-status-err">' + fb.missed.map(m => '<li>' + esc(m) + '</li>').join('') + '</ul>'
                 : '') +
             '</div>'
           ).join('') +
         '</div>'
       : (qualifyingFbs.length > 0
-      ? '<div class="wb-panel" style="border-color:rgba(16,185,129,0.45);background:rgba(16,185,129,0.06)">' +
+      ? '<div class="wb-cr-banner-card is-approved">' +
           '<div class="wb-item-top" style="margin-bottom:6px">' +
-            '<div style="display:flex;align-items:center;gap:8px"><strong style="color:#065f46">' + ic('check', 14) + ' 已人工复核签收</strong><span class="wb-badge pass">绑定当前快照</span></div>' +
+            '<div style="display:flex;align-items:center;gap:8px"><strong class="wb-cr-status-ok">' + ic('shield-check', 14) + ' 已人工复核签收</strong><span class="wb-badge state-signoff">绑定当前快照</span></div>' +
             '<button type="button" class="button ghost small" id="wbCrCopyBindingFp" data-fp="' + esc(r.binding || '') + '">复制凭证指纹 ' + esc((r.binding || '').slice(0, 10)) + '</button>' +
           '</div>' +
           qualifyingFbs.map(fb =>
             '<div style="margin-bottom:6px">' +
               '<div class="wb-meta" style="margin-bottom:4px"><span>签收人：<b>' + esc(fb.actor) + '</b>（' + (requirePeer ? '独立同伴复核' : '复核人') + '）</span><span>复核耗时：' + fb.minutes + ' 分钟</span><span>发现遗漏：' + (fb.missed || []).length + ' 项</span><span>' + esc(new Date(fb.createdAt).toLocaleString()) + '</span></div>' +
-              (fb.note ? '<div style="font-size:13px;background:rgba(255,255,255,0.75);border:1px solid rgba(16,185,129,0.25);border-radius:8px;padding:8px 10px">' + esc(fb.note) + '</div>' : '') +
+              (fb.note ? '<div class="wb-cr-note-box">' + esc(fb.note) + '</div>' : '') +
             '</div>'
           ).join('') +
         '</div>'
       : (selfCurrentFbs.length > 0
-          ? '<div class="wb-panel" style="border-color:rgba(245,158,11,0.5);background:rgba(245,158,11,0.08)">' +
+          ? '<div class="wb-cr-banner-card is-warn">' +
               '<div class="wb-item-top" style="margin-bottom:6px">' +
-                '<div style="display:flex;align-items:center;gap:8px"><strong style="color:#92400e">' + ic('alert-triangle', 14) + ' 仅收到作者自查备注 · 待同伴复核签收</strong><span class="wb-badge unknown">不可放行交付</span></div>' +
+                '<div style="display:flex;align-items:center;gap:8px"><strong class="wb-cr-status-warn">' + ic('alert-triangle', 14) + ' 仅收到作者自查备注 · 待同伴复核签收</strong><span class="wb-badge state-skipped">不可放行交付</span></div>' +
                 '<button type="button" class="button ghost small" id="wbCrCopyBindingFp" data-fp="' + esc(r.binding || '') + '">复制凭证指纹 ' + esc((r.binding || '').slice(0, 10)) + '</button>' +
               '</div>' +
-              '<div style="font-size:13px;color:#78350f;margin-bottom:6px">作者本人提交的自查反馈不能解锁 PR / Patch 交付，请由团队内其他成员完成独立人工复核签收。</div>' +
+              '<div style="font-size:13px;color:var(--text);margin-bottom:6px">作者本人提交的自查反馈不能解锁 PR / Patch 交付，请由团队内其他成员完成独立人工复核签收。</div>' +
               selfCurrentFbs.map(fb =>
                 '<div style="margin-bottom:4px">' +
                   '<div class="wb-meta" style="margin-bottom:4px"><span>自查人：<b>' + esc(fb.actor) + '</b></span><span>耗时：' + fb.minutes + ' 分钟</span><span>' + esc(new Date(fb.createdAt).toLocaleString()) + '</span></div>' +
-                  (fb.note ? '<div style="font-size:13px;background:rgba(255,255,255,0.75);border:1px solid rgba(245,158,11,0.3);border-radius:8px;padding:8px 10px">' + esc(fb.note) + '</div>' : '') +
+                  (fb.note ? '<div class="wb-cr-note-box">' + esc(fb.note) + '</div>' : '') +
                 '</div>'
               ).join('') +
             '</div>'
           : ''));
 
-    const quickReasonPills = [
-      { label: '核心逻辑与边界核对记录模板', text: '已逐行核对正式代码与配置变更文件，说明具体核对的文件、边界条件与测试验证结论：' },
-      { label: 'AI 阻断项属实，需返工', text: '已核实 AI 提出的阻断问题属实，需退回修复后重新发起审查。' },
-      { label: 'AI 提示为误报，业务允许', text: '已结合业务上下文核对，AI 提示属于误报，原因如下：' },
-      { label: '发现 AI 遗漏边界条件', text: '已人工补充核查，发现 AI 遗漏边界场景，已在上方遗漏项中记录。' },
-    ].map((p, idx) =>
-      '<button type="button" class="button ghost small wb-cr-reason-pill" data-reason="' + esc(p.text) + '" style="border-style:dashed;font-size:12px">+ ' + esc(p.label) + '</button>'
-    ).join('');
-
     const blockingList = r.blocking || [];
     const advisoryList = r.advisory || [];
-
-    // Human-Review Cognitive Load Reducer: extract file:line or file:base:L40 refs (no IDE protocol links)
-    const extractFileRef = txt => {
-      const s = String(txt || '');
-      const mBase = s.match(/([A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,8}):base:L(\d+)/);
-      if (mBase) return { file: mBase[1], line: Number(mBase[2]) };
-      const m = s.match(/([A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,8}):(\d+)/);
-      return m ? { file: m[1], line: Number(m[2]) } : null;
-    };
-
     const codeMap = (r && r.codeMap && r.codeMap.available) ? r.codeMap : null;
     const guidance = (r && r.guidance) ? r.guidance : null;
     const fileImpactByPath = {};
@@ -1203,7 +1371,6 @@
       });
     }
 
-    // Memoized per-file diff stats (+add/-del) & diff rows from diffPreview
     const parsedPreview = getParsedDiffPreview(r);
     const fileStatsMap = parsedPreview.fileStatsMap;
     const totalAddLines = parsedPreview.totalAddLines;
@@ -1240,12 +1407,139 @@
       ...lowRiskFiles.map(fp => ({ fp, tier: 'low', badge: '辅助' })),
     ];
 
+    // Confirmed impact anchors for Blind-Spot-First Banner
+    const confirmedAnchors = [];
+    const seenAnchorKey = new Set();
+    if (codeMap && Array.isArray(codeMap.files)) {
+      codeMap.files.forEach(fi => {
+        (fi.referencedBy || []).forEach(c => {
+          const ln = (c.lines && c.lines[0]) ? c.lines[0] : 1;
+          const k = c.file + ':' + ln;
+          if (!seenAnchorKey.has(k)) {
+            seenAnchorKey.add(k);
+            confirmedAnchors.push({ file: c.file, line: ln });
+          }
+        });
+        (fi.entrypoints || []).forEach(ep => {
+          if (ep && ep.file) {
+            const ln = ep.line || 1;
+            const k = ep.file + ':' + ln;
+            if (!seenAnchorKey.has(k)) {
+              seenAnchorKey.add(k);
+              confirmedAnchors.push({ file: ep.file, line: ln });
+            }
+          }
+        });
+      });
+    }
+    if (confirmedAnchors.length === 0) {
+      orderedFiles.slice(0, 6).forEach(f => {
+        const k = f.fp + ':1';
+        if (!seenAnchorKey.has(k)) {
+          seenAnchorKey.add(k);
+          confirmedAnchors.push({ file: f.fp, line: 1 });
+        }
+      });
+    }
+    const confirmedBlastCount = Math.max(
+      confirmedAnchors.length,
+      Number((codeMap && codeMap.stats && ((codeMap.stats.upstreamFiles || 0) + (codeMap.stats.affectedEntrypoints || 0))) || 0)
+    );
+
+    const blindSpotKindLabel = kind => {
+      const m = {
+        dynamic_sql: '动态 SQL 盲区',
+        reflection: '反射/动态调用',
+        stored_proc: '存储过程盲区',
+        cross_repo_rpc: '跨仓 RPC 调用',
+        depth_truncated: '调用深度截断',
+        unknown: '未穿透动态边界',
+      };
+      return m[String(kind || '').toLowerCase()] || '未穿透静态盲区';
+    };
+
+    const blindSpots = vm.blindSpots;
+    const unackedBS = vm.unacknowledgedBlindSpots;
+    const pushBizDisabled = unackedBS > 0 || !vm.canPushBusinessSignoff || vm.businessSignoffStatus === 'signed_off';
+    const pushBizTitle = unackedBS > 0
+      ? ('尚有 ' + unackedBS + ' 处技术盲区未经研发认领，请先完成研发兜底后再推送业务方')
+      : (vm.isStale ? '代码已变更 (409 门禁锁)，请先重新审查' : '推送脱敏业务摘要与临界核验单给业务方签字');
+
+    const blindSpotStripHTML =
+      '<div id="wbCrBlindspotStrip" class="wb-cr-blindspot-strip ' + (unackedBS > 0 ? 'has-pending' : 'is-clear') + '">' +
+        '<div class="wb-cr-blindspot-head">' +
+          '<div class="wb-cr-blindspot-counts">' +
+            '<span>' + ic('check-circle-2', 14) + ' 已确认波及 ' + confirmedBlastCount + ' 处（带 file:line）</span>' +
+            '<span style="color:var(--muted)">｜</span>' +
+            '<span class="' + (unackedBS > 0 ? 'wb-cr-status-warn' : 'wb-cr-status-ok') + '">' +
+              ic(unackedBS > 0 ? 'alert-triangle' : 'shield-check', 14) +
+              ' 未穿透盲区 ' + unackedBS + ' 处' + (blindSpots.length > 0 && unackedBS === 0 ? '（已全部研发认领兜底）' : '') +
+            '</span>' +
+          '</div>' +
+          '<div class="wb-actions">' +
+            (vm.businessSignoffStatus === 'pushed' ? '<span class="wb-badge info">' + ic('send', 11) + ' 已推送业务方签字</span>' : '') +
+            (vm.businessSignoffStatus === 'signed_off' ? '<span class="wb-badge state-signoff">' + ic('shield-check', 11) + ' 业务方已签字</span>' : '') +
+            '<button type="button" class="button primary small" id="wbCrPushBizSignoffBtn" data-cr-action="push-business-signoff" ' + (pushBizDisabled ? 'disabled' : '') + ' title="' + esc(pushBizTitle) + '">' +
+              ic(unackedBS > 0 ? 'lock' : 'send', 12) + ' 推送业务方签字' + (unackedBS > 0 ? '（需先认领 ' + unackedBS + ' 处盲区）' : '') +
+            '</button>' +
+          '</div>' +
+        '</div>' +
+        (confirmedAnchors.length
+          ? '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:11.5px">' +
+              '<span style="color:var(--muted);font-weight:600">波及锚点：</span>' +
+              confirmedAnchors.slice(0, 8).map(a =>
+                '<button type="button" class="wb-cr-line-anchor" data-cr-jump-file="' + esc(a.file) + '" data-cr-jump-line="' + a.line + '">' + esc(a.file) + ':' + a.line + '</button>'
+              ).join('') +
+            '</div>'
+          : '') +
+        (blindSpots.length
+          ? '<div style="display:flex;flex-direction:column;gap:8px">' +
+              blindSpots.map(bs => {
+                const acked = bs.status === 'acknowledged';
+                const bsLine = bs.line ? Number(bs.line) : 1;
+                return (
+                  '<div class="wb-cr-blindspot-item ' + (acked ? 'is-acked' : '') + '" data-bs-id="' + esc(bs.id) + '">' +
+                    '<div class="wb-item-top" style="flex-wrap:wrap;gap:6px">' +
+                      '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">' +
+                        '<span class="wb-badge ' + (acked ? 'state-signoff' : 'state-stale') + '">' +
+                          ic(acked ? 'shield-check' : 'alert-triangle', 11) + ' ' + esc(blindSpotKindLabel(bs.kind)) +
+                        '</span>' +
+                        '<strong>' + esc(bs.title || bs.id) + '</strong>' +
+                        (bs.file ? '<button type="button" class="wb-cr-line-anchor" data-cr-jump-file="' + esc(bs.file) + '" data-cr-jump-line="' + bsLine + '">' + esc(bs.file) + ':' + bsLine + '</button>' : '') +
+                      '</div>' +
+                      (acked
+                        ? '<span class="wb-badge state-signoff">已兜底认领 · ' + esc(bs.ackedBy || '研发') + '</span>'
+                        : '<span class="wb-badge fail">未认领 · 锁死业务签字</span>') +
+                    '</div>' +
+                    (bs.description ? '<div style="font-size:12px;color:var(--muted)">' + esc(bs.description) + '</div>' : '') +
+                    (acked
+                      ? '<div style="font-size:12px" class="wb-cr-status-ok">' +
+                          '认领动作：' + esc(bs.ackAction === 'spot_check' ? '登记抽查' : '人工核查兜底') +
+                          (bs.verifier ? ' · 验证人：' + esc(bs.verifier) : '') +
+                          (bs.ackNote ? ' · 说明：' + esc(bs.ackNote) : '') +
+                        '</div>'
+                      : '<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">' +
+                          '<select class="wb-bs-action" style="font-size:12px;padding:4px 8px;border-radius:6px;border:1px solid var(--line-strong);background:var(--panel);color:var(--text)">' +
+                            '<option value="manual_verified">我已人工核查，兜底负责</option>' +
+                            '<option value="spot_check">登记抽查动作与验证人</option>' +
+                          '</select>' +
+                          '<input type="text" class="wb-bs-verifier" placeholder="验证人（选填）" style="width:130px;font-size:12px;padding:4px 8px;border-radius:6px;border:1px solid var(--line-strong);background:var(--panel);color:var(--text)">' +
+                          '<input type="text" class="wb-bs-note" placeholder="必填：填写核查范围或兜底说明…" style="flex:1;min-width:190px;font-size:12px;padding:4px 8px;border-radius:6px;border:1px solid var(--line-strong);background:var(--panel);color:var(--text)">' +
+                          '<button type="button" class="button primary small wb-bs-ack-btn" data-bs-ack-id="' + esc(bs.id) + '">' + ic('check', 12) + ' 确认兜底认领</button>' +
+                        '</div>') +
+                  '</div>'
+                );
+              }).join('') +
+            '</div>'
+          : '') +
+      '</div>';
+
     const summaryTakeaway = (() => {
       const parts = [];
       if (blockingList.length > 0) {
         parts.push('发现 ' + blockingList.length + ' 项阻断风险，建议先点左侧红标项逐一核对。');
       } else if (r.verdict === 'pass') {
-        parts.push('AI 未发现阻断项，共改动 ' + orderedFiles.length + ' 个文件（+' + totalAddLines + ' / -' + totalDelLines + ' 行），快速过目核心文件即可一键签收。');
+        parts.push('AI 执行未发现阻断项，共改动 ' + orderedFiles.length + ' 个文件（+' + totalAddLines + ' / -' + totalDelLines + ' 行），快速过目核心文件后由人工签收。');
       } else {
         parts.push('共改动 ' + orderedFiles.length + ' 个文件（+' + totalAddLines + ' / -' + totalDelLines + ' 行），请人工核对下方高风险片段。');
       }
@@ -1259,26 +1553,33 @@
 
     const leftFindingsHTML = (blockingList.length || advisoryList.length)
       ? '<div style="margin-bottom:10px">' +
-          '<div style="font-size:11.5px;font-weight:700;color:var(--muted,#64748b);margin-bottom:6px;text-transform:uppercase">' + ic('crosshair', 12) + ' 重点核查清单 (' + (blockingList.length + advisoryList.length) + ')</div>' +
+          '<div style="font-size:11.5px;font-weight:700;color:var(--muted);margin-bottom:6px;text-transform:uppercase">' + ic('crosshair', 12) + ' 重点核查清单 (' + (blockingList.length + advisoryList.length) + ')</div>' +
           '<div style="display:flex;flex-direction:column;gap:5px">' +
             blockingList.map((item, idx) => {
               const ref = extractFileRef(item);
               const fp = ref ? ref.file : '';
               const ln = ref ? ref.line : 1;
-              return '<button type="button" class="wb-cr-nav-item" data-file="' + esc(fp) + '" data-line="' + ln + '" data-mode="diff" data-full-text="' + esc(item) + '" style="text-align:left;padding:7px 9px;border-radius:8px;border:1px solid rgba(239,68,68,0.3);background:rgba(239,68,68,0.05);cursor:pointer;font-size:12px;line-height:1.45">' +
-                '<div style="display:flex;justify-content:space-between;align-items:center;gap:4px;margin-bottom:2px"><span style="color:#dc2626;font-weight:700">' + dot('danger') + '阻断 #' + (idx + 1) + '</span>' + (ref ? '<code style="font-size:10.5px;color:#1d4ed8">L' + ref.line + '</code>' : '') + '</div>' +
-                '<div style="color:var(--fg,#0f172a);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden">' + esc(item) + '</div>' +
+              return '<button type="button" class="wb-cr-nav-item" data-file="' + esc(fp) + '" data-line="' + ln + '" data-mode="diff" data-full-text="' + esc(item) + '" style="text-align:left;padding:7px 9px;border-radius:8px;border:1px solid rgba(239,68,68,0.34);background:rgba(239,68,68,0.06);color:var(--text);cursor:pointer;font-size:12px;line-height:1.45">' +
+                '<div style="display:flex;justify-content:space-between;align-items:center;gap:4px;margin-bottom:2px"><span class="wb-cr-status-err" style="font-weight:700">' + dot('danger') + '阻断 #' + (idx + 1) + '</span>' + (ref ? '<code class="wb-cr-status-info" style="font-size:10.5px">' + esc(ref.file.split('/').pop()) + ':' + ref.line + '</code>' : '') + '</div>' +
+                '<div style="color:var(--text);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden">' + esc(item) + '</div>' +
               '</button>';
             }).join('') +
-            advisoryList.map((item, idx) => {
-              const ref = extractFileRef(item);
-              const fp = ref ? ref.file : '';
-              const ln = ref ? ref.line : 1;
-              return '<button type="button" class="wb-cr-nav-item" data-file="' + esc(fp) + '" data-line="' + ln + '" data-mode="diff" data-full-text="' + esc(item) + '" style="text-align:left;padding:6px 9px;border-radius:8px;border:1px solid var(--line,#e2e8f0);background:var(--panel,#fff);cursor:pointer;font-size:11.5px;line-height:1.4">' +
-                '<div style="display:flex;justify-content:space-between;align-items:center;gap:4px;margin-bottom:2px"><span style="color:#2563eb;font-weight:600">' + ic('lightbulb', 12) + ' 建议 #' + (idx + 1) + '</span>' + (ref ? '<code style="font-size:10.5px;color:#64748b">L' + ref.line + '</code>' : '') + '</div>' +
-                '<div style="color:var(--muted,#475569);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden">' + esc(item) + '</div>' +
-              '</button>';
-            }).join('') +
+            (advisoryList.length
+              ? '<details style="border:1px solid var(--line);border-radius:8px;padding:4px 6px;background:var(--bg-soft)">' +
+                  '<summary style="cursor:pointer;font-size:11.5px;font-weight:600;color:var(--muted)">' + ic('lightbulb', 12) + ' 建议项 (' + advisoryList.length + ' · 折叠)</summary>' +
+                  '<div style="display:flex;flex-direction:column;gap:4px;margin-top:5px">' +
+                    advisoryList.map((item, idx) => {
+                      const ref = extractFileRef(item);
+                      const fp = ref ? ref.file : '';
+                      const ln = ref ? ref.line : 1;
+                      return '<button type="button" class="wb-cr-nav-item" data-file="' + esc(fp) + '" data-line="' + ln + '" data-mode="diff" data-full-text="' + esc(item) + '" style="text-align:left;padding:6px 8px;border-radius:7px;border:1px solid var(--line);background:var(--panel);color:var(--text);cursor:pointer;font-size:11.5px;line-height:1.4">' +
+                        '<div style="display:flex;justify-content:space-between;align-items:center;gap:4px;margin-bottom:2px"><span class="wb-badge state-advisory" style="padding:0 6px;font-size:10.5px">' + ic('lightbulb', 11) + ' 建议 #' + (idx + 1) + '</span>' + (ref ? '<code style="font-size:10.5px;color:var(--muted)">L' + ref.line + '</code>' : '') + '</div>' +
+                        '<div style="color:var(--muted);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden">' + esc(item) + '</div>' +
+                      '</button>';
+                    }).join('') +
+                  '</div>' +
+                '</details>'
+              : '') +
           '</div>' +
         '</div>'
       : '';
@@ -1286,8 +1587,8 @@
     const leftFilesHTML =
       '<div>' +
         '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">' +
-          '<span style="font-size:11.5px;font-weight:700;color:var(--muted,#64748b)">' + ic('folder', 12) + ' 改动文件 (' + orderedFiles.length + ')</span>' +
-          '<span id="wbCrReadProgress" style="font-size:11px;font-weight:600;color:#059669">已阅 0/' + orderedFiles.length + '</span>' +
+          '<span style="font-size:11.5px;font-weight:700;color:var(--muted)">' + ic('folder', 12) + ' 改动文件 (' + orderedFiles.length + ')</span>' +
+          '<span id="wbCrReadProgress" class="wb-cr-status-ok" style="font-size:11px;font-weight:600">已阅 0/' + orderedFiles.length + '</span>' +
         '</div>' +
         '<div style="display:flex;flex-direction:column;gap:4px">' +
           orderedFiles.map((f, idx) => {
@@ -1299,45 +1600,58 @@
             const dir = f.fp.includes('/') ? f.fp.slice(0, f.fp.lastIndexOf('/')) : '';
             const blastHTML = (callerCnt > 0 || entryCnt > 0)
               ? '<div style="display:flex;gap:4px;margin-top:2px;flex-wrap:wrap">' +
-                  (callerCnt > 0 ? '<span style="font-size:10px;padding:0 5px;border-radius:4px;background:rgba(37,99,235,0.12);color:#2563eb">↑' + callerCnt + ' 调用方</span>' : '') +
-                  (entryCnt > 0 ? '<span style="font-size:10px;padding:0 5px;border-radius:4px;background:rgba(245,158,11,0.14);color:#b45309">' + entryCnt + ' 入口</span>' : '') +
+                  (callerCnt > 0 ? '<span class="wb-badge info" style="font-size:10px;padding:0 5px">↑' + callerCnt + ' 调用方</span>' : '') +
+                  (entryCnt > 0 ? '<span class="wb-badge state-stale" style="font-size:10px;padding:0 5px">' + entryCnt + ' 入口</span>' : '') +
                 '</div>'
               : '';
-            return '<div class="wb-cr-file-row" data-file="' + esc(f.fp) + '" style="display:flex;align-items:center;gap:6px;padding:6px 8px;border-radius:8px;border:1px solid ' + (idx === 0 ? '#2563eb' : 'var(--line,#e2e8f0)') + ';background:' + (idx === 0 ? 'rgba(37,99,235,0.06)' : 'var(--panel,#fff)') + ';cursor:pointer">' +
+            return '<div class="wb-cr-file-row" data-file="' + esc(f.fp) + '" style="display:flex;align-items:center;gap:6px;padding:6px 8px;border-radius:8px;border:1px solid ' + (idx === 0 ? 'var(--blue)' : 'var(--line)') + ';background:' + (idx === 0 ? 'var(--blue-soft)' : 'var(--panel)') + ';color:var(--text);cursor:pointer">' +
               '<input type="checkbox" class="wb-cr-file-check" data-file="' + esc(f.fp) + '" title="标记此文件已人工复核" style="margin:0;cursor:pointer;flex-shrink:0">' +
               '<div style="flex:1;min-width:0">' +
                 '<div style="font-size:12px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="' + esc(f.fp) + '">' + dot(f.tier === 'high' ? 'danger' : f.tier === 'biz' ? 'warn' : 'muted') + esc(base) + '</div>' +
-                (dir ? '<div style="font-size:10.5px;color:var(--muted,#64748b);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">' + esc(dir) + '</div>' : '') +
+                (dir ? '<div style="font-size:10.5px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">' + esc(dir) + '</div>' : '') +
                 blastHTML +
               '</div>' +
-              '<span style="font-size:10.5px;white-space:nowrap;flex-shrink:0"><span style="color:#059669">+' + st.add + '</span> <span style="color:#dc2626">-' + st.del + '</span></span>' +
+              '<span style="font-size:10.5px;white-space:nowrap;flex-shrink:0"><span class="wb-cr-status-ok">+' + st.add + '</span> <span class="wb-cr-status-err">-' + st.del + '</span></span>' +
             '</div>';
           }).join('') +
         '</div>' +
       '</div>';
 
     const activeJobBannerHTML = (crState.activeJob && crState.activeJob.jobId)
-      ? '<div class="wb-panel" id="wbCrActiveJobBanner" style="margin-bottom:10px;border-color:rgba(99,102,241,0.45);background:rgba(99,102,241,0.08);padding:10px 12px">' +
-          '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">' +
-            '<strong>' + ic('loader-2', 14, { spin: true }) + ' ' + esc(crState.activeJob.status === 'timeout' ? '复审仍在后台执行' : crState.activeJob.status === 'disconnected' ? '暂时与服务端失联' : '正在执行新一轮复审…') +
-              (crState.activeJob.totalBatches ? '（' + (crState.activeJob.completedBatches || 0) + '/' + crState.activeJob.totalBatches + ' 批）' : '') +
-            '</strong>' +
-            (crState.activeJob.status === 'timeout' || crState.activeJob.status === 'disconnected'
-              ? '<button type="button" class="button primary small" id="wbCrResumePollBtn">继续查看进度</button>'
-              : '<span class="wb-badge info">' + esc(crState.activeJob.currentHeader || '分析代码改动中') + '</span>') +
-          '</div>' +
-        '</div>'
+      ? (function () {
+          const j = crState.activeJob;
+          const total = j.totalBatches || 0;
+          const done = j.completedBatches || 0;
+          const pct = total > 0 ? Math.min(99, Math.max(6, Math.round((done / total) * 100))) : 10;
+          const stLow = String(j.status || '').toLowerCase();
+          const label = stLow === 'timeout'
+            ? '复审耗时较长，仍在后台继续执行'
+            : stLow === 'disconnected'
+              ? '暂时与服务端失联，后台复审可能仍在执行'
+              : ('正在执行新一轮复审' + (total ? '（' + done + '/' + total + ' 批）' : '…'));
+          return (
+            '<div class="wb-cr-banner-card" id="wbCrActiveJobBanner" style="border-color:var(--blue);background:var(--blue-soft)">' +
+              '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px">' +
+                '<strong class="wb-cr-status-info">' + ic('loader-2', 14, { spin: stLow !== 'timeout' && stLow !== 'disconnected' }) + ' ' + esc(label) + '</strong>' +
+                (stLow === 'timeout' || stLow === 'disconnected'
+                  ? '<button type="button" class="button primary small" id="wbCrResumePollBtn">继续查看进度</button>'
+                  : '<span class="wb-badge info">' + esc(j.currentHeader || '分析代码改动中') + '</span>') +
+              '</div>' +
+              '<div class="wb-budget-track"><div class="wb-budget-fill" style="width:' + pct + '%"></div></div>' +
+            '</div>'
+          );
+        })()
       : '';
 
     const execBannerHTML = (() => {
       const stats = (codeMap && codeMap.stats) || {};
       const tmhBadge = codeMap
-        ? '<span class="wb-badge pass" title="TMH 静态代码图谱确定性Facts">' + ic('git-fork', 12) + ' TMH · ' + (stats.changedFiles || orderedFiles.length) + '文件 / ↑' + (stats.upstreamFiles || 0) + '调用方 / ' + (stats.affectedEntrypoints || 0) + '入口 / ' + (stats.touchedTables || 0) + '表</span>'
-        : '<span class="wb-badge unknown">' + ic('git-fork', 12) + ' TMH：待扫描</span>';
+        ? '<span class="wb-badge state-executed" title="TMH 静态代码图谱确定性Facts">' + ic('git-fork', 12) + ' TMH · ' + (stats.changedFiles || orderedFiles.length) + '文件 / ↑' + (stats.upstreamFiles || 0) + '调用方 / ' + (stats.affectedEntrypoints || 0) + '入口 / ' + (stats.touchedTables || 0) + '表</span>'
+        : '<span class="wb-badge neutral">' + ic('git-fork', 12) + ' TMH：待扫描</span>';
       const isLLMSynth = Boolean(guidance && (guidance.source === 'tmh+llm' || guidance.source === 'llm'));
       const isFallbackRule = Boolean(guidance && !isLLMSynth);
       const llmBadge = guidance
-        ? '<span class="wb-badge ' + (isLLMSynth ? 'info' : 'unknown') + '">' +
+        ? '<span class="wb-badge ' + (isLLMSynth ? 'state-advisory' : 'neutral') + '">' +
             (guidance.source === 'tmh+llm'
               ? (ic('cpu', 12) + ' TMH+独立LLM导读')
               : guidance.source === 'llm'
@@ -1347,14 +1661,14 @@
                   : (ic('file-text', 12) + ' 改动结构导读')) +
             (guidance.reviewer ? ' · ' + esc(guidance.reviewer) : '') +
           '</span>'
-        : '<span class="wb-badge unknown">' + ic('cpu', 12) + ' 导读待生成</span>';
+        : '<span class="wb-badge neutral">' + ic('cpu', 12) + ' 导读待生成</span>';
       const enrichBtnCls = (isFallbackRule || !guidance) ? 'button primary small' : 'button ghost small';
       const enrichBtnText = crState.enriching
         ? (ic('loader-2', 13, { spin: true }) + ' 正在分析…')
         : (isFallbackRule ? (ic('cpu', 13) + ' 升级为独立 LLM 导读') : ((guidance || codeMap) ? (ic('refresh-cw', 13) + ' 刷新导读') : (ic('cpu', 13) + ' 生成 TMH+LLM 导读')));
       const leadText = (guidance && guidance.executiveSummary) ? guidance.executiveSummary : summaryTakeaway;
       const fallbackNoteHTML = (isFallbackRule && guidance && guidance.fallbackReason)
-        ? '<div style="margin-top:4px;font-size:11.5px;color:#b45309;display:flex;align-items:center;gap:4px">' + ic('alert-triangle', 12) + '<span>' + esc(guidance.fallbackReason) + '</span></div>'
+        ? '<div class="wb-cr-status-warn" style="margin-top:4px;font-size:11.5px;display:flex;align-items:center;gap:4px">' + ic('alert-triangle', 12) + '<span>' + esc(guidance.fallbackReason) + '</span></div>'
         : '';
       return (
         '<div class="wb-cr-exec-banner" id="wbCrExecBanner">' +
@@ -1362,11 +1676,11 @@
             '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:4px">' +
               '<strong style="font-size:12.5px">' + ic('book-open-check', 14) + ' 可信导读与影响总结</strong>' + tmhBadge + llmBadge +
             '</div>' +
-            '<div style="font-size:12.5px;line-height:1.5;color:var(--fg,#334155)">' + esc(leadText) + '</div>' +
+            '<div style="font-size:12.5px;line-height:1.5;color:var(--text)">' + esc(leadText) + '</div>' +
             fallbackNoteHTML +
           '</div>' +
           '<div class="wb-actions" style="flex-shrink:0">' +
-            '<button type="button" class="' + enrichBtnCls + '" id="wbCrEnrichBtn" ' + (crState.enriching ? 'disabled' : '') + '>' +
+            '<button type="button" class="' + enrichBtnCls + '" id="wbCrEnrichBtn" ' + (crState.enriching || !vm.canEnrich ? 'disabled' : '') + '>' +
               enrichBtnText +
             '</button>' +
           '</div>' +
@@ -1387,24 +1701,37 @@
 
     const roundNum = Math.max(1, r.round || 1);
     const deltaSummaryPillHTML = (r.round > 1 && r.delta)
-      ? '<span class="wb-badge pass" title="第 ' + roundNum + ' 轮复审差量">已修 ' + (r.delta.fixedItems || []).length + ' · 仍存 ' + (r.delta.persistedItems || []).length + ' · 新增 ' + (r.delta.newItems || []).length + '</span>'
+      ? '<span class="wb-badge state-executed" title="第 ' + roundNum + ' 轮复审差量">已修 ' + (r.delta.fixedItems || []).length + ' · 仍存 ' + (r.delta.persistedItems || []).length + ' · 新增 ' + (r.delta.newItems || []).length + '</span>'
       : '';
+    const riskTierBadgeHTML = vm.riskTier === 'RED_LINE'
+      ? '<span class="wb-badge tier-redline" title="触及 DDL / 资金状态机 / 鉴权 / 断言红线，强制独立他审">' + ic('shield-alert', 11) + ' RED_LINE · 高危红线</span>'
+      : (vm.riskTier === 'FAST_TRACK'
+          ? '<span class="wb-badge tier-fast" title="低危低摩擦快速通道">' + ic('check', 11) + ' FAST_TRACK · 低危快通</span>'
+          : '');
+    const exempt409BadgeHTML = vm.exempt409
+      ? '<span class="wb-badge state-signoff" title="AST 仅检测到注释或格式微调，原签收继续有效">' + ic('shield-check', 11) + ' AST 纯注释豁免 409</span>'
+      : (isStale
+          ? '<span class="wb-badge state-stale" title="检测到实质代码改动，409 门禁锁已激活">' + ic('lock', 11) + ' 实质改动 409 门禁锁</span>'
+          : '');
 
     const focusedReviewWorkbenchHTML =
       activeJobBannerHTML +
-      '<div class="wb-panel" style="border-color:rgba(37,99,235,0.24);padding:14px">' +
+      '<div class="wb-panel" style="padding:14px">' +
         '<div class="wb-item-top" style="margin-bottom:10px;flex-wrap:wrap;gap:8px;align-items:center">' +
           '<div style="min-width:0;flex:1">' +
             '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">' +
               '<h3 style="margin:0;font-size:15.5px">' + esc(r.title) + '</h3>' +
               '<span class="wb-badge ' + (isSuperseded ? 'neutral' : 'info') + '">第 ' + roundNum + ' 轮</span>' +
               reviewStatusBadge(r) +
+              riskTierBadgeHTML +
+              exempt409BadgeHTML +
               '<span class="wb-meta" style="font-size:12px">' + orderedFiles.length + ' 文件 · +' + totalAddLines + ' / -' + totalDelLines + '</span>' +
               renderVerifyPillHTML(r, evidenceCardCache.get(r.id)) +
               deltaSummaryPillHTML +
             '</div>' +
           '</div>' +
           '<div class="wb-actions" style="flex-wrap:wrap;gap:6px">' +
+            (vm.canEjectCursor ? '<button type="button" class="button ghost small" id="wbCrEjectCursorBtn" title="暂停云端并拉回本地 Cursor 接管">' + ic('terminal', 13) + ' Eject to Local Cursor</button>' : '') +
             '<button type="button" class="button ghost small" id="wbCrJumpKB" title="右侧浮动展开业务说明">业务说明</button>' +
             '<button type="button" class="button ghost small" id="wbCrJumpAutoTest" title="右侧浮动运行自动化验证">自动验证</button>' +
             (r.projectId ? '<button type="button" class="button ghost small" id="wbCrJumpPreview" title="右侧浮动实时预览">实时预览</button>' : '') +
@@ -1421,7 +1748,7 @@
         '</div>' +
       '</div>';
 
-    const inlineSopOptionHTML = (gate.waiting && gate.nodeId && targetRunId && !gate.isStale && !isStale && !isAuthorSelfBlocked)
+    const inlineSopOptionHTML = (gate.waiting && gate.nodeId && targetRunId && !isStale && !isAuthorSelfBlocked)
       ? '<label class="wb-cr-inline-sop-opt">' +
           '<input type="checkbox" id="wbCrAlsoApproveSOP" checked>' +
           '<span>签收通过后同步放行关联 SOP 门禁「' + esc(gate.nodeName || '人工确认') + '」</span>' +
@@ -1436,26 +1763,27 @@
             '<textarea name="note" id="wbCrFeedbackNote" rows="1" placeholder="一句结论（点通过时留空自动生成；打回时写原因）" style="width:100%;min-height:38px;resize:vertical"></textarea>' +
           '</div>' +
           '<div class="wb-actions" style="flex-wrap:wrap;gap:6px;align-items:center">' +
-            '<button type="submit" class="button primary small" id="wbCrApproveSubmitBtn" data-decision="approve">' + (blockingList.length > 0 ? '先处理 ' + blockingList.length + ' 个阻断项' : (ic('check', 13) + ' 通过并签收')) + '</button>' +
-            '<button type="submit" class="button ghost small" data-decision="request_changes" style="color:#ef4444;border-color:rgba(239,68,68,0.45)">' + ic('undo-2', 13) + ' 打回修改</button>' +
+            '<button type="submit" class="button primary small" id="wbCrApproveSubmitBtn" data-decision="approve" ' + (!vm.canApprove ? 'disabled' : '') + '>' + (blockingFindings.length > 0 ? '先处理 ' + blockingFindings.length + ' 个阻断项' : (ic('shield-check', 13) + ' 通过并签收')) + '</button>' +
+            '<button type="submit" class="button ghost small" data-decision="request_changes" ' + (!vm.canRequestChanges ? 'disabled' : '') + ' style="color:var(--red);border-color:rgba(239,68,68,0.45)">' + ic('undo-2', 13) + ' 打回修改</button>' +
           '</div>' +
         '</div>' +
         inlineSopOptionHTML +
-        '<div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;font-size:11.5px;color:var(--muted,#94a3b8)">' +
-          (blockingList.length > 0 ? '<button type="button" id="wbCrMarkAllFPBtn" style="border:none;background:none;color:#38bdf8;font-size:11.5px;cursor:pointer;padding:0">' + ic('check', 12) + ' 全部阻断项判为误报</button>' : '') +
-          '<button type="button" id="wbCrToggleMissedBtn" style="border:none;background:none;color:#60a5fa;font-size:11.5px;cursor:pointer;padding:0">＋ 补充遗漏</button>' +
-          '<button type="submit" data-decision="comment" style="border:none;background:none;color:var(--muted,#94a3b8);font-size:11.5px;cursor:pointer;padding:0">' + ic('message-square', 12) + ' 仅留备注</button>' +
+        '<div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;font-size:11.5px;color:var(--muted)">' +
+          (blockingFindings.length > 0 ? '<button type="button" id="wbCrMarkAllFPBtn" style="border:none;background:none;color:var(--blue);font-size:11.5px;cursor:pointer;padding:0">' + ic('check', 12) + ' 全部阻断项判为误报</button>' : '') +
+          '<button type="button" id="wbCrToggleMissedBtn" style="border:none;background:none;color:var(--blue);font-size:11.5px;cursor:pointer;padding:0">＋ 补充遗漏</button>' +
+          '<button type="submit" data-decision="comment" ' + (!vm.canComment ? 'disabled' : '') + ' style="border:none;background:none;color:var(--muted);font-size:11.5px;cursor:pointer;padding:0">' + ic('message-square', 12) + ' 仅留备注</button>' +
           ((hasUncovered || r.verdict === 'unknown') ? '<span>· AI 存在未覆盖批次，可直接人工确认签收或点右上角 ⋯ 重跑补全</span>' : '') +
         '</div>' +
         '<div id="wbCrMissedWrap" style="display:none">' +
           '<textarea name="missed" id="wbCrMissedInput" rows="2" placeholder="输入 AI 漏报的问题（每行一条），填写后点击「打回修改」即可同步给研发与 Agent" style="width:100%"></textarea>' +
         '</div>' +
-        (findings.length
-          ? '<details id="wbCrFindingDetails" style="border:1px dashed var(--line,#334155);border-radius:8px;padding:6px 10px;background:rgba(148,163,184,0.04)">' +
-              '<summary style="cursor:pointer;font-size:11.5px;color:var(--muted,#94a3b8);font-weight:600">展开逐项判断明细（' + findings.length + ' 项 · 与上方 Diff 行内批注同步）</summary>' +
-              '<div style="display:flex;flex-direction:column;gap:8px;margin-top:8px">' + findingInputs + '</div>' +
+        advisoryInputsHTML +
+        (blockingFindings.length
+          ? '<details id="wbCrFindingDetails" style="border:1px dashed var(--line-strong);border-radius:8px;padding:6px 10px;background:var(--bg-soft)">' +
+              '<summary style="cursor:pointer;font-size:11.5px;color:var(--muted);font-weight:600">展开阻断项判断明细（' + blockingFindings.length + ' 项 · 与上方 Diff 行内批注同步）</summary>' +
+              '<div style="display:flex;flex-direction:column;gap:8px;margin-top:8px">' + blockingInputsHTML + '</div>' +
             '</details>'
-          : '') +
+          : '<div id="wbCrFindingDetails" style="display:none"></div>') +
       '</form>';
 
     const unifiedActionCardHTML = (() => {
@@ -1481,23 +1809,23 @@
         : '';
 
       const s1State = isRejected ? 'blocked' : (r.verdict === 'pass' ? 'done' : 'active');
-      const s2State = isRejected ? 'blocked' : ((gatePassed && (hasCurrentFb || !isAuthorSelfBlocked)) ? 'done' : ((hasCurrentFb || selfCurrentFbs.length > 0) ? 'active' : 'active'));
-      const s3State = isMerged ? 'done' : (deliveredPRUrl ? 'done' : (canExportPatch ? 'active' : 'locked'));
+      const s2State = isRejected ? 'blocked' : ((gatePassed && (hasCurrentFb || !isAuthorSelfBlocked)) ? 'done' : 'active');
+      const s3State = isMerged ? 'done' : (deliveredPRUrl ? 'done' : (vm.canExportPatch ? 'active' : 'locked'));
       const s4State = isMerged ? 'done' : (gatePassed ? 'active' : 'locked');
       const pill = (label, st) => '<span class="wb-cr-step-pill is-' + st + '">' + label + '</span>';
 
       const overflowItems =
-        (needsRerun ? '<button type="button" class="button ghost small" data-cr-action="rerun">' + (gatePassed ? (ic('refresh-cw', 13) + ' 补全 AI 记录') : rerunLabel) + '</button>' : '') +
-        (canExportPatch ? '<button type="button" class="button ghost small" id="wbCrExportPatch" data-cr-action="export-patch">' + ic('download', 13) + ' 下载 Patch (.patch)</button>' : '') +
+        (needsRerun ? '<button type="button" class="button ghost small" data-cr-action="rerun" ' + (crState.rereviewPending ? 'disabled' : '') + '>' + (gatePassed ? (ic('refresh-cw', 13) + ' 补全 AI 记录') : rerunLabel) + '</button>' : '') +
+        (vm.canExportPatch ? '<button type="button" class="button ghost small" id="wbCrExportPatch" data-cr-action="export-patch">' + ic('download', 13) + ' 下载 Patch (.patch)</button>' : '') +
         '<button type="button" class="button ghost small" data-cr-action="copy-evidence-md">' + ic('clipboard-copy', 13) + ' 复制 PR 证据卡</button>' +
         (isRemotePRMode ? '<button type="button" class="button ghost small" data-cr-action="publish-pr-comment">' + ic('message-square', 13) + ' 回写 PR 评论</button>' : '') +
         '<button type="button" class="button ghost small" id="wbCrPublishSharedKB" data-cr-action="publish-shared-kb">' + ic('book-open', 13) + ' 存为团队知识</button>' +
-        (gate.waiting && gate.nodeId && targetRunId && !gate.isStale ? '<button type="button" class="button ghost small" id="wbCrDeliveryApprovalBtn" data-run-id="' + esc(targetRunId) + '" data-cr-run-id="' + esc(targetRunId) + '">' + ic('shield-check', 13) + ' 查看流程确认详情</button>' : '') +
+        (gate.waiting && gate.nodeId && targetRunId ? '<button type="button" class="button ghost small" id="wbCrDeliveryApprovalBtn" data-run-id="' + esc(targetRunId) + '" data-cr-run-id="' + esc(targetRunId) + '">' + ic('shield-check', 13) + ' 查看流程确认详情</button>' : '') +
         (r.issueId ? '<button type="button" class="button ghost small" id="wbCrOpenIssue">打开关联需求</button>' : '') +
         (targetRunId ? '<button type="button" class="button ghost small" id="wbCrOpenRun">打开关联运行</button>' : '') +
         (!isRemotePRMode ? '<button type="button" class="button ghost small" data-cr-action="bind-remote">' + ic('link-2', 13) + ' 绑定 Git 仓库开启 PR</button>' : '');
 
-      const approvalBtnHTML = (gate.waiting && gate.nodeId && targetRunId && !gate.isStale)
+      const approvalBtnHTML = (gate.waiting && gate.nodeId && targetRunId && !isStale)
         ? '<button type="button" class="button primary small" id="wbCrApproveLinkedSOPBtn" data-run-id="' + esc(targetRunId) + '" data-node-id="' + esc(gate.nodeId) + '">' + ic('check-circle-2', 13) + ' 一键放行 SOP（' + esc(gate.nodeName || '人工门禁') + '）</button>'
         : (gate.waiting && targetRunId
             ? '<button type="button" class="button ghost small" id="wbCrDeliveryApprovalBtn" data-run-id="' + esc(targetRunId) + '" data-cr-run-id="' + esc(targetRunId) + '">查看流程确认</button>'
@@ -1511,7 +1839,7 @@
           : ' 本次变更已合入主分支，关联需求已自动完结交付';
         bodyHTML =
           '<div class="wb-cr-unified-row">' +
-            '<div style="color:#10b981;font-weight:600;font-size:13.5px">' + ic(isLocalDone ? 'check-circle-2' : 'git-merge', 14) + doneText + '</div>' +
+            '<div class="wb-cr-status-ok" style="font-weight:600;font-size:13.5px">' + ic(isLocalDone ? 'shield-check' : 'git-merge', 14) + doneText + '</div>' +
             '<div class="wb-actions">' +
               (deliveredPRUrl && deliveredPRUrl.startsWith('http') ? '<a class="button primary small" href="' + esc(deliveredPRUrl) + '" target="_blank" rel="noopener" style="text-decoration:none">查看 PR ' + ic('external-link', 12) + '</a>' : '') +
               nextReviewBtnHTML +
@@ -1521,48 +1849,48 @@
       } else if (isSuperseded) {
         bodyHTML =
           '<div class="wb-cr-unified-row">' +
-            '<div style="color:#818cf8;font-weight:600;font-size:13.5px">' + ic('repeat-2', 14) + ' 当前审查已被最新一轮复审（<code>' + esc(r.supersededBy) + '</code>）取代</div>' +
+            '<div class="wb-cr-status-info" style="font-weight:600;font-size:13.5px">' + ic('repeat-2', 14) + ' 当前审查已被最新一轮复审（<code>' + esc(r.supersededBy) + '</code>）取代</div>' +
             '<button type="button" class="button primary small" data-cr-action="open-superseded" data-review-id="' + esc(r.supersededBy) + '">查看最新一轮复审 →</button>' +
           '</div>';
       } else if (isStale) {
         bodyHTML =
           '<div class="wb-cr-unified-row">' +
-            '<div style="color:#f59e0b;font-weight:600;font-size:13.5px">' + ic('alert-triangle', 14) + ' ' + esc(staleReason || '仓库代码已变化，旧签收已失效，需基于最新代码重新审查') + '</div>' +
-            '<button type="button" class="button primary small" data-cr-action="rerun">' + ic('refresh-cw', 13) + ' 重新检查最新代码</button>' +
+            '<div class="wb-cr-status-warn" style="font-weight:600;font-size:13.5px">' + ic('alert-triangle', 14) + ' ' + esc(staleReason || '实质代码已变化 (409 门禁锁)，旧签收已失效，请重新审查') + '</div>' +
+            '<button type="button" class="button primary small" data-cr-action="rerun" ' + (crState.rereviewPending ? 'disabled' : '') + '>' + ic('refresh-cw', 13) + ' 重新检查最新代码</button>' +
           '</div>';
       } else if (isRejected) {
         bodyHTML =
           '<div class="wb-cr-unified-row">' +
-            '<div style="color:#f87171;font-weight:600;font-size:13.5px">' + ic('undo-2', 14) + ' 已打回修改 · 返工清单已同步，等待修复后复审</div>' +
+            '<div class="wb-cr-status-err" style="font-weight:600;font-size:13.5px">' + ic('undo-2', 14) + ' 已打回修改 · ' + (vm.hasPickupReceipt ? '开发助手已领取处理中' : '返工清单已保存，等待开发助手读取') + '</div>' +
             '<div class="wb-actions">' +
               '<button type="button" class="button ghost small" data-cr-action="copy-rework">' + ic('clipboard-copy', 13) + ' 复制给 AI 返工</button>' +
-              '<button type="button" class="button primary small" data-cr-action="rerun">' + rerunLabel + '</button>' +
+              '<button type="button" class="button primary small" data-cr-action="rerun" ' + (crState.rereviewPending ? 'disabled' : '') + '>' + rerunLabel + '</button>' +
             '</div>' +
           '</div>';
       } else if (gatePassed) {
         const latestFb = qualifyingFbs[0] || selfCurrentFbs[0] || null;
         const signoffText = latestFb
-          ? (ic('check-circle-2', 14) + ' ' + esc(latestFb.actor) + (isSoloMode ? ' 已签收通过' : ' 已独立复核通过'))
-          : (ic('check-circle-2', 14) + ' 审查与门禁已全部就绪');
+          ? (ic('shield-check', 14) + ' ' + esc(latestFb.actor) + (isSoloMode ? ' 已签收通过' : ' 已独立复核通过'))
+          : (ic('shield-check', 14) + ' 审查与门禁已全部就绪');
         if (isRemotePRMode) {
           if (deliveredPRUrl && deliveredPRUrl !== 'local-delivered') {
             const branchText = '<code>' + esc(srcBr || '当前工作分支') + '</code> → <code>' + esc(tgtBr) + '</code>';
             const prLinkHTML = deliveredPRUrl.startsWith('http')
-              ? '<a href="' + esc(deliveredPRUrl) + '" target="_blank" rel="noopener" style="color:#60a5fa;text-decoration:none;font-weight:600">查看 PR ' + ic('external-link', 12) + '</a>'
+              ? '<a href="' + esc(deliveredPRUrl) + '" target="_blank" rel="noopener" class="wb-cr-status-info" style="text-decoration:none;font-weight:600">查看 PR ' + ic('external-link', 12) + '</a>'
               : '<code>' + esc(deliveredPRUrl) + '</code>';
             bodyHTML =
               '<div class="wb-cr-unified-row">' +
                 '<div style="display:flex;flex-direction:column;gap:4px">' +
                   '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:13px">' +
-                    '<strong style="color:#10b981">' + signoffText + '</strong>' +
+                    '<strong class="wb-cr-status-ok">' + signoffText + '</strong>' +
                     '<span class="wb-badge info">' + esc(providerLabel) + '</span>' +
                     '<span><code>' + esc(remoteRepoName || '-') + '</code> · ' + branchText + '</span>' +
                     prLinkHTML +
                   '</div>' +
-                  '<div style="font-size:12px;color:var(--muted,#94a3b8)">PR 已创建并附带审查凭证，下一步：确认合并到主分支并完结本次需求</div>' +
+                  '<div style="font-size:12px;color:var(--muted)">PR 已创建并附带审查凭证，下一步：确认合并到主分支并完结本次需求</div>' +
                 '</div>' +
                 '<div class="wb-actions">' +
-                  '<button type="button" class="button primary small" id="wbCrMergePR" data-cr-action="merge">' + ic('git-merge', 13) + ' 确认合并 PR 到 ' + esc(tgtBr) + '</button>' +
+                  '<button type="button" class="button primary small" id="wbCrMergePR" data-cr-action="merge" ' + (!vm.canMergePR ? 'disabled' : '') + '>' + ic('git-merge', 13) + ' 确认合并 PR 到 ' + esc(tgtBr) + '</button>' +
                   '<button type="button" class="button ghost small" data-cr-action="publish-pr-comment">' + ic('message-square', 13) + ' 同步证据到 PR 评论</button>' +
                   approvalBtnHTML +
                 '</div>' +
@@ -1572,20 +1900,20 @@
               '<div class="wb-cr-unified-row" style="align-items:flex-end">' +
                 '<div style="display:flex;flex-direction:column;gap:6px;flex:1;min-width:260px">' +
                   '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:13px">' +
-                    '<strong style="color:#10b981">' + signoffText + '</strong>' +
+                    '<strong class="wb-cr-status-ok">' + signoffText + '</strong>' +
                     '<span class="wb-badge info">' + esc(providerLabel) + '</span>' +
                     '<code>' + esc(remoteRepoName || '-') + '</code>' +
                   '</div>' +
-                  '<div style="font-size:12px;color:var(--muted,#94a3b8)">下一步：确认工作分支并一键提交 PR（自动推送分支并附带审查凭证），或直接一键合并。</div>' +
+                  '<div style="font-size:12px;color:var(--muted)">下一步：确认工作分支并一键提交 PR（自动推送分支并附带审查凭证），或直接一键合并。</div>' +
                   '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:12px">' +
-                    '<span style="color:var(--muted,#94a3b8)">分支</span>' +
+                    '<span style="color:var(--muted)">分支</span>' +
                     '<input type="text" id="wbCrDeliverSrcBranch" class="input" value="' + esc(srcBr) + '" placeholder="源分支名（例如 feature/fix-1）" style="width:170px;height:28px;font-size:12px;padding:2px 8px">' +
                     '<span>→</span>' +
                     '<input type="text" id="wbCrDeliverTgtBranch" class="input" value="' + esc(tgtBr) + '" placeholder="main" style="width:110px;height:28px;font-size:12px;padding:2px 8px">' +
                   '</div>' +
                 '</div>' +
                 '<div class="wb-actions">' +
-                  '<button type="button" class="button primary small" id="wbCrDeliverPR" data-cr-action="deliver">' + ic('git-pull-request', 13) + ' 提交 PR（附审查凭证）</button>' +
+                  '<button type="button" class="button primary small" id="wbCrDeliverPR" data-cr-action="deliver" ' + (!vm.canDeliverPR ? 'disabled' : '') + '>' + ic('git-pull-request', 13) + ' 提交 PR（附审查凭证）</button>' +
                   '<button type="button" class="button ghost small" id="wbCrMergePR" data-cr-action="merge">' + ic('git-merge', 13) + ' 一键提交并合并到 ' + esc(tgtBr) + '</button>' +
                   '<button type="button" class="button ghost small" data-cr-action="complete-local">' + ic('check-circle-2', 13) + ' 仅标记已交付完结</button>' +
                   approvalBtnHTML +
@@ -1597,48 +1925,48 @@
             '<div class="wb-cr-unified-row">' +
               '<div style="display:flex;flex-direction:column;gap:4px">' +
                 '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:13px">' +
-                  '<strong style="color:#10b981">' + signoffText + '</strong>' +
-                  '<span class="wb-badge unknown">本地/压缩包仓库</span>' +
+                  '<strong class="wb-cr-status-ok">' + signoffText + '</strong>' +
+                  '<span class="wb-badge neutral">本地/压缩包仓库</span>' +
                 '</div>' +
-                '<div style="font-size:12px;color:var(--muted,#94a3b8)">签收已通过！当前仓库未绑定远端 Git，下一步可下载 Patch、直接确认本地交付完结，或绑定远端仓库提交 PR。</div>' +
+                '<div style="font-size:12px;color:var(--muted)">签收已通过！当前仓库未绑定远端 Git，下一步可下载 Patch、直接确认本地交付完结，或绑定远端仓库提交 PR。</div>' +
               '</div>' +
               '<div class="wb-actions">' +
-                '<button type="button" class="button primary small" data-cr-action="complete-local">' + ic('check-circle-2', 13) + ' 确认本地交付并完结</button>' +
+                '<button type="button" class="button primary small" data-cr-action="complete-local" ' + (!vm.canCompleteLocal ? 'disabled' : '') + '>' + ic('check-circle-2', 13) + ' 确认本地交付并完结</button>' +
                 '<button type="button" class="button ghost small" data-cr-action="export-patch">' + ic('download', 13) + ' 下载已签收 Patch</button>' +
                 '<button type="button" class="button ghost small" data-cr-action="bind-remote">' + ic('link-2', 13) + ' 绑定 Git 仓库开启 PR</button>' +
                 approvalBtnHTML +
               '</div>' +
             '</div>';
         }
-        bodyHTML += '<details style="margin-top:8px"><summary style="cursor:pointer;font-size:11.5px;color:var(--muted,#94a3b8)">补充一条新的复核意见 ▾</summary><div style="margin-top:8px">' + feedbackFormHTML + '</div></details>';
+        bodyHTML += '<details style="margin-top:8px"><summary style="cursor:pointer;font-size:11.5px;color:var(--muted)">补充一条新的复核意见 ▾</summary><div style="margin-top:8px">' + feedbackFormHTML + '</div></details>';
       } else if (isAuthorSelfBlocked) {
         const latestFb = selfCurrentFbs[0];
         bodyHTML =
           '<div class="wb-cr-unified-row">' +
-            '<div style="color:#f59e0b;font-size:13px"><strong>' + ic('clock', 13) + ' 已保存 ' + esc(latestFb ? latestFb.actor : '') + ' 的作者自查</strong> · 团队模式下需另一位成员独立复核签收</div>' +
+            '<div class="wb-cr-status-warn" style="font-size:13px"><strong>' + ic('clock', 13) + ' 已保存 ' + esc(latestFb ? latestFb.actor : '') + ' 的作者自查</strong> · 团队模式下需另一位成员独立复核签收</div>' +
             '<div class="wb-actions">' +
               '<button type="button" class="button primary small" id="wbCrCopyReviewLink">' + ic('link-2', 13) + ' 复制链接邀请复核</button>' +
               approvalBtnHTML +
             '</div>' +
           '</div>' +
-          '<details style="margin-top:8px"><summary style="cursor:pointer;font-size:11.5px;color:var(--muted,#94a3b8)">展开操作表单（可由复核人提交） ▾</summary><div style="margin-top:8px">' + feedbackFormHTML + '</div></details>';
-      } else if (hasCurrentFb || selfCurrentFbs.length > 0) {
+          '<details style="margin-top:8px"><summary style="cursor:pointer;font-size:11.5px;color:var(--muted)">展开操作表单（可由复核人提交） ▾</summary><div style="margin-top:8px">' + feedbackFormHTML + '</div></details>';
+      } else if (hasCurrentFb || selfCurrentFbs.length > 0 || vm.isBlindSpotsPending) {
         const latestFb = qualifyingFbs[0] || selfCurrentFbs[0] || null;
         const missingRepoBinding = !r.repoPath || !r.baseCommit || r.baseCommit === 'manual-diff' || !r.headCommit;
         const recoveryActions =
-          (hasUncovered || r.verdict === 'unknown' ? '<button type="button" class="button primary small" data-cr-action="rerun">' + rerunLabel + '</button>' : '') +
+          (hasUncovered || r.verdict === 'unknown' ? '<button type="button" class="button primary small" data-cr-action="rerun" ' + (crState.rereviewPending ? 'disabled' : '') + '>' + rerunLabel + '</button>' : '') +
           (missingRepoBinding ? '<button type="button" class="button primary small" data-cr-action="open-new-review">' + ic('play', 13) + ' 基于代码仓库发起新审查</button>' : '') +
-          (canExportPatch ? '<button type="button" class="button ghost small" data-cr-action="export-patch">' + ic('download', 13) + ' 下载 Patch</button>' : '') +
+          (vm.canExportPatch ? '<button type="button" class="button ghost small" data-cr-action="export-patch">' + ic('download', 13) + ' 下载 Patch</button>' : '') +
           approvalBtnHTML;
         bodyHTML =
           '<div class="wb-cr-unified-row">' +
             '<div style="display:flex;flex-direction:column;gap:4px;flex:1;min-width:240px">' +
-              '<div style="color:#f59e0b;font-size:13px"><strong>' + ic('alert-triangle', 13) + ' 已记录 ' + esc(latestFb ? latestFb.actor : '你') + ' 的签收，但交付门禁暂未解锁</strong></div>' +
-              '<div style="font-size:12.5px;color:var(--fg,#cbd5e1)">' + esc(deliveryReason || '请按提示补齐前置条件后再发起 PR / 交付。') + '</div>' +
+              '<div class="wb-cr-status-warn" style="font-size:13px"><strong>' + ic('alert-triangle', 13) + ' ' + (latestFb ? ('已记录 ' + esc(latestFb.actor) + ' 的签收，但交付门禁暂未解锁') : '存在前置门禁条件未满足') + '</strong></div>' +
+              '<div style="font-size:12.5px;color:var(--text)">' + esc(deliveryReason || '请按提示补齐前置条件后再发起 PR / 交付。') + '</div>' +
             '</div>' +
             '<div class="wb-actions">' + recoveryActions + '</div>' +
           '</div>' +
-          '<details style="margin-top:8px"><summary style="cursor:pointer;font-size:11.5px;color:var(--muted,#94a3b8)">补充一条新的复核意见 ▾</summary><div style="margin-top:8px">' + feedbackFormHTML + '</div></details>';
+          '<details style="margin-top:8px"' + (!hasCurrentFb ? ' open' : '') + '><summary style="cursor:pointer;font-size:11.5px;color:var(--muted)">' + (hasCurrentFb ? '补充一条新的复核意见 ▾' : '人工复核操作表单 ▾') + '</summary><div style="margin-top:8px">' + feedbackFormHTML + '</div></details>';
       } else {
         bodyHTML = feedbackFormHTML;
       }
@@ -1647,17 +1975,22 @@
       if (hasUncovered && !isMerged && !isSuperseded && !isStale && !isRejected) {
         const firstUncov = String((r.uncovered || [])[0] || 'AI 审查存在未完整覆盖批次').split('\n')[0].slice(0, 96);
         inlineHintBlocks.push(
-          '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px;padding:6px 10px;border-radius:8px;background:rgba(245,158,11,0.1);border:1px solid rgba(245,158,11,0.35);font-size:12px;color:#b45309">' +
+          '<div class="wb-cr-banner-card is-warn" style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px;padding:6px 10px;font-size:12px">' +
             '<span style="min-width:0;flex:1">' + ic('alert-triangle', 13) + ' ' + esc(firstUncov) + ((r.uncovered || []).length > 1 ? '（共 ' + r.uncovered.length + ' 项）' : '') + '</span>' +
-            '<button type="button" class="button ghost small" data-cr-action="rerun" style="flex-shrink:0">' + rerunLabel + '</button>' +
+            '<button type="button" class="button ghost small" data-cr-action="rerun" style="flex-shrink:0" ' + (crState.rereviewPending ? 'disabled' : '') + '>' + rerunLabel + '</button>' +
           '</div>'
         );
       }
       if (r.carry && r.carry.length) {
         inlineHintBlocks.push(
           '<details style="margin-bottom:8px;font-size:12px">' +
-            '<summary style="cursor:pointer;color:#b91c1c;font-weight:600">' + ic('pin', 12) + ' 继承上轮待验证 (' + r.carry.length + ') ▾</summary>' +
-            '<ul style="margin:4px 0 0;padding-left:18px;color:#991b1b">' + r.carry.map(c => '<li>' + esc(c.detail) + '</li>').join('') + '</ul>' +
+            '<summary style="cursor:pointer;font-weight:600" class="wb-cr-status-err">' + ic('pin', 12) + ' 继承上轮待验证 (' + r.carry.length + ') ▾</summary>' +
+            '<ul style="margin:4px 0 0;padding-left:18px" class="wb-cr-status-err">' +
+              r.carry.map(c => {
+                const ref = extractFileRef(c.detail);
+                return '<li>' + esc(c.detail) + (ref ? ' <button type="button" class="wb-cr-line-anchor" data-cr-jump-file="' + esc(ref.file) + '" data-cr-jump-line="' + ref.line + '">' + esc(ref.file) + ':' + ref.line + '</button>' : '') + '</li>';
+              }).join('') +
+            '</ul>' +
           '</details>'
         );
       }
@@ -1693,20 +2026,25 @@
       '<div style="display:flex;flex-direction:column;gap:12px">' +
         supersededBannerHTML +
         staleBannerHTML +
+        receiptHTML +
+        blindSpotStripHTML +
+        '<div id="wbCrBudgetHost" data-ticket-id="' + esc(r.issueId || targetRunId || r.id) + '" data-project-id="' + esc(r.projectId || '') + '"></div>' +
         (promoteActionTop ? unifiedActionCardHTML : '') +
         focusedReviewWorkbenchHTML +
         (promoteActionTop ? '' : unifiedActionCardHTML) +
+        '<div id="wbCrTraceReplayHost" data-review-id="' + esc(r.id) + '"></div>' +
+        '<div id="wbCrRoiLedgerHost" data-ticket-id="' + esc(r.issueId || targetRunId || r.id) + '" data-review-id="' + esc(r.id) + '"></div>' +
 
         '<details class="wb-panel" style="cursor:default">' +
           '<summary style="cursor:pointer;font-weight:700;font-size:13.5px;display:flex;align-items:center;justify-content:space-between">' +
             '<span>' + ic('clipboard-check', 14) + ' 交付证据卡、PR 回写与技术明细（' + r.totalParts + ' 批 · 反馈 ' + feedbacks.length + ' 条）</span>' +
-            '<span style="font-size:12px;color:var(--muted,#64748b);font-weight:400">点击展开</span>' +
+            '<span style="font-size:12px;color:var(--muted);font-weight:400">点击展开</span>' +
           '</summary>' +
           '<div style="display:flex;flex-direction:column;gap:12px;margin-top:12px">' +
-            '<div class="wb-panel" id="wbCrEvidenceCardBox" data-review-id="' + esc(r.id) + '" style="border-color:rgba(79,70,229,0.28);background:linear-gradient(180deg,rgba(79,70,229,0.03),transparent)">' +
+            '<div class="wb-panel" id="wbCrEvidenceCardBox" data-review-id="' + esc(r.id) + '">' +
               '<div class="wb-item-top">' +
                 '<h3 style="margin:0;font-size:14px">' + ic('award', 14) + ' 三合一交付证据卡（代码审查 + 人工签收 + 真机回归截图）</h3>' +
-                '<div class="wb-actions"><span style="font-size:12px;color:var(--muted,#6b7280)">加载中…</span></div>' +
+                '<div class="wb-actions"><span style="font-size:12px;color:var(--muted)">加载中…</span></div>' +
               '</div>' +
             '</div>' +
             gateTrackHTML +
@@ -1717,7 +2055,7 @@
               '<span>Diff SHA256: <code>' + esc((r.diffSha256 || '').slice(0, 12)) + '</code></span>' +
               '<span>Binding: <code>' + esc((r.binding || '').slice(0, 12)) + '</code></span>' +
             '</div>' +
-            ((r.uncovered || []).length ? '<div style="color:#f59e0b;font-size:12.5px">未覆盖提示：' + esc(r.uncovered.join('；')) + '</div>' : '') +
+            ((r.uncovered || []).length ? '<div class="wb-cr-status-warn" style="font-size:12.5px">未覆盖提示：' + esc(r.uncovered.join('；')) + '</div>' : '') +
             '<div>' +
               '<h4 style="margin:0 0 6px;font-size:13px">分批覆盖清单（共 ' + r.totalParts + ' 批）</h4>' +
               '<table class="wb-table"><thead><tr><th>批次</th><th>文件头</th><th>字符数</th><th>结论</th><th>SHA256</th></tr></thead><tbody>' + partsRows + '</tbody></table>' +
@@ -1742,18 +2080,23 @@
 
   function renderListItemHTML(r) {
     const rnd = Math.max(1, r.round || 1);
-    const isSup = Boolean(r.supersededBy || String(r.effectiveStatus || '').toLowerCase() === 'superseded');
-    const isMerged = Boolean(r.mergedAt || String(r.effectiveStatus || '').toLowerCase() === 'merged');
+    const ds = String(r.displayState || '').toLowerCase();
+    const isSup = Boolean(ds === 'superseded' || r.supersededBy || String(r.effectiveStatus || '').toLowerCase() === 'superseded');
+    const isMerged = Boolean(ds === 'merged' || r.mergedAt || String(r.effectiveStatus || '').toLowerCase() === 'merged');
+    const isStaleItem = Boolean(ds ? ds === 'stale' : (r.stale && !r.exempt409 && !isSup && !isMerged));
     const gSrc = r.guidance && r.guidance.source;
     const synthTag = (gSrc === 'tmh+llm' || gSrc === 'llm')
-      ? '<span class="wb-badge info" style="font-size:10px;padding:1px 5px">LLM</span>'
+      ? '<span class="wb-badge state-advisory" style="font-size:10px;padding:1px 5px">LLM</span>'
       : (gSrc ? '<span class="wb-badge neutral" style="font-size:10px;padding:1px 5px">规则</span>' : '');
     const vs = r.verificationSummary;
     const verifyTag = (vs && (vs.status === 'passed' || vs.status === 'healed'))
-      ? '<span class="wb-badge pass" style="font-size:10px;padding:1px 5px">已验证</span>'
+      ? '<span class="wb-badge state-executed" style="font-size:10px;padding:1px 5px">自动执行通过</span>'
       : ((vs && vs.status === 'failed')
           ? '<span class="wb-badge fail" style="font-size:10px;padding:1px 5px">验证失败</span>'
-          : '');
+          : ((vs && vs.status === 'skipped') ? '<span class="wb-badge state-skipped" style="font-size:10px;padding:1px 5px">已跳过·未验证</span>' : ''));
+    const tierTag = String(r.riskTier || '').toUpperCase() === 'RED_LINE'
+      ? '<span class="wb-badge tier-redline" style="font-size:10px;padding:1px 5px">红线</span>'
+      : '';
     const shortTm = formatShortTime(r.createdAt);
     return (
       '<button type="button" class="wb-list-item ' + (r.id === crState.selectedId && !crState.showCreate ? 'active' : '') + '" data-cr-id="' + esc(r.id) + '" style="' + (isSup ? 'opacity:0.72' : '') + '">' +
@@ -1761,7 +2104,8 @@
           '<span class="wb-item-title">' + esc(r.title) + '</span>' +
           '<span class="wb-actions">' +
             '<span class="wb-badge ' + (isSup ? 'neutral' : 'info') + '">第' + rnd + '轮' + (isSup ? '' : '·最新') + '</span>' +
-            (r.stale && !isSup && !isMerged ? '<span class="wb-badge fail">已过期</span>' : '') +
+            tierTag +
+            (isStaleItem && ds !== 'stale' ? '<span class="wb-badge state-stale">已过期</span>' : '') +
             reviewStatusBadge(r) +
           '</span>' +
         '</div>' +
@@ -1986,9 +2330,9 @@
             const st = await reqJSON('/api/codereview/jobs/' + encodeURIComponent(jobId));
             netErrors = 0;
             const status = String((st && st.status) || '').toLowerCase();
-            const finishedId = (st && st.review && st.review.id) || (st && st.reviewId) || '';
+            const finishedId = (st && st.review && st.review.id) || '';
             crState.activeJob = st;
-            if ((status === 'succeeded' || status === 'done' || status === 'completed') && finishedId) {
+            if (status === 'succeeded' && finishedId) {
               crState.activeJob = null;
               crState.rereviewPending = false;
               saveRereviewJob(pid, null);
@@ -1999,7 +2343,7 @@
               await selectReview(finishedId, { force: true });
               return;
             }
-            if (status === 'failed' || status === 'error') {
+            if (status === 'failed') {
               crState.activeJob = null;
               crState.rereviewPending = false;
               saveRereviewJob(pid, null);
@@ -2010,7 +2354,8 @@
             renderDetailHost();
           } catch (err) {
             const msg = String((err && err.message) || '');
-            if (/401|403|未登录|无权/.test(msg)) {
+            const code = err && err.status;
+            if (code === 401 || code === 403 || /401|403|未登录|无权/.test(msg)) {
               crState.activeJob = null;
               crState.rereviewPending = false;
               saveRereviewJob(pid, null);
@@ -2018,7 +2363,7 @@
               render();
               return;
             }
-            if (/404|不存在|not found/i.test(msg)) {
+            if (code === 404 || /404|不存在|not found/i.test(msg)) {
               crState.activeJob = null;
               crState.rereviewPending = false;
               saveRereviewJob(pid, null);
@@ -2242,13 +2587,13 @@
                   ).join('')
                 : '<div style="font-size:12px;color:var(--muted,#64748b)">未找到匹配“' + esc(q) + '”的图谱条目</div>';
             } catch (e) {
-              resEl.innerHTML = '<div style="font-size:12px;color:#b91c1c">检索失败：' + esc(e.message) + '</div>';
+              resEl.innerHTML = '<div class="wb-cr-status-err" style="font-size:12px">检索失败：' + esc(e.message) + '</div>';
             }
           };
           body.querySelector('#wbCrDrawerKbSearchBtn')?.addEventListener('click', doSearch);
           body.querySelector('#wbCrDrawerKbQuery')?.addEventListener('keydown', ev => { if (ev.key === 'Enter') doSearch(); });
         } catch (err) {
-          body.innerHTML = '<div class="wb-empty" style="padding:18px;color:#92400e">加载 TMH 业务图谱失败：' + esc(err.message) + '</div>';
+          body.innerHTML = '<div class="wb-empty wb-cr-status-warn" style="padding:18px">加载 TMH 业务图谱失败：' + esc(err.message) + '</div>';
         }
       };
 
@@ -2349,7 +2694,7 @@
                   '<span class="wb-badge info">' + (run.engine === 'headless-chrome-cdp' ? '真机 Chrome' : esc(run.engine || '')) + ' · ' + (run.durationMs || 0) + 'ms · 0 Token</span>' +
                   (run.reviewId ? '<span class="wb-badge pass">已关联本审查</span>' : '') +
                 '</div>' +
-                (run.escalationReason ? '<div style="font-size:12px;color:#dc2626;margin-top:5px">' + esc(run.escalationReason) + '</div>' : '') +
+                (run.escalationReason ? '<div class="wb-cr-status-err" style="font-size:12px;margin-top:5px">' + esc(run.escalationReason) + '</div>' : '') +
                 (shots.length
                   ? '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">' +
                       shots.map((u, i) => '<a href="' + esc(u) + '" target="_blank" rel="noopener" style="border:1px solid var(--line,#e2e8f0);border-radius:6px;overflow:hidden;width:130px"><img src="' + esc(u) + '" alt="步骤 ' + (i + 1) + '" style="width:100%;height:74px;object-fit:cover;display:block"></a>').join('') +
@@ -2466,7 +2811,7 @@
             });
           });
         } catch (err) {
-          body.innerHTML = '<div class="wb-empty" style="padding:18px;color:#92400e">加载回归用例失败：' + esc(err.message) + '</div>';
+          body.innerHTML = '<div class="wb-empty wb-cr-status-warn" style="padding:18px">加载回归用例失败：' + esc(err.message) + '</div>';
         }
       };
 
@@ -2477,11 +2822,15 @@
         }
         const url = '/app-preview/' + encodeURIComponent(pid) + '/';
         body.innerHTML =
-          '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px">' +
-            '<code style="font-size:12px;color:var(--muted,#64748b)">' + esc(url) + '</code>' +
-            '<button type="button" class="button ghost small" id="wbCrDrawerReloadPreview">↻ 刷新预览</button>' +
+          '<div class="wb-tr-slot-bar" style="margin-bottom:8px">' +
+            '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">' +
+              '<span class="wb-badge info">' + ic('globe', 11) + ' 轻量选配预览：1/2 槽位</span>' +
+              '<span class="wb-badge state-executed">' + ic('clock', 11) + ' 短租约 15:00</span>' +
+              '<span style="font-size:11.5px;color:var(--muted)">老系统可直接用「临界真单红黑核验单」完成签收</span>' +
+            '</div>' +
+            '<button type="button" class="button ghost small" id="wbCrDrawerReloadPreview">' + ic('refresh-cw', 12) + ' 刷新预览</button>' +
           '</div>' +
-          '<iframe id="wbCrDrawerPreviewFrame" src="' + esc(url) + '" style="width:100%;height:calc(100vh - 130px);border:1px solid var(--line,#e2e8f0);border-radius:8px;background:#fff"></iframe>';
+          '<iframe id="wbCrDrawerPreviewFrame" src="' + esc(url) + '" style="width:100%;height:calc(100vh - 170px);border:1px solid var(--line);border-radius:8px;background:var(--panel)"></iframe>';
         body.querySelector('#wbCrDrawerReloadPreview')?.addEventListener('click', () => {
           const fr = body.querySelector('#wbCrDrawerPreviewFrame');
           if (fr) fr.src = url + (url.includes('?') ? '&' : '?') + '_t=' + Date.now();
@@ -2629,8 +2978,288 @@
           renderEvBox(card);
         }).catch(err => {
           if (evBox.isConnected) {
-            evBox.innerHTML = '<div style="font-size:12.5px;color:#dc2626">加载三合一交付证据卡失败：' + esc(err && err.message || '网络异常') + '</div>';
+            evBox.innerHTML = '<div class="wb-cr-status-err" style="font-size:12.5px">加载三合一交付证据卡失败：' + esc(err && err.message || '网络异常') + '</div>';
           }
+        });
+      }
+    }
+
+    // Eject to Local Cursor Modal
+    const openEjectCursorModal = async () => {
+      const rev = (crState.detail && crState.detail.review) || {};
+      if (!rev.id) return;
+      const oldMask = document.getElementById('wbCrEjectModalMask');
+      if (oldMask) oldMask.remove();
+
+      const mask = document.createElement('div');
+      mask.id = 'wbCrEjectModalMask';
+      mask.className = 'wb-modal-mask';
+      mask.innerHTML =
+        '<div class="wb-modal" role="dialog" aria-modal="true" aria-labelledby="wbCrEjectTitle">' +
+          '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px">' +
+            '<h3 id="wbCrEjectTitle" style="margin:0;font-size:16px">' + ic('terminal', 15) + ' Eject to Local Cursor（本地热插拔接管）</h3>' +
+            '<button type="button" class="button ghost small" id="wbCrEjectClose">' + ic('x', 13) + ' 关闭</button>' +
+          '</div>' +
+          '<div id="wbCrEjectBody" style="font-size:13px;color:var(--muted)">正在暂停云端托管并打包本地接管上下文（分支 / Diff / 盲区 / 阻断诊断）…</div>' +
+        '</div>';
+      document.body.appendChild(mask);
+
+      const closeModal = () => {
+        mask.remove();
+        document.removeEventListener('keydown', onEsc);
+      };
+      const onEsc = ev => { if (ev.key === 'Escape') closeModal(); };
+      document.addEventListener('keydown', onEsc);
+      mask.addEventListener('click', ev => { if (ev.target === mask) closeModal(); });
+      mask.querySelector('#wbCrEjectClose')?.addEventListener('click', closeModal);
+
+      const bodyEl = mask.querySelector('#wbCrEjectBody');
+      try {
+        let res;
+        try {
+          res = await reqJSON('/api/codereview/reviews/' + encodeURIComponent(rev.id) + '/eject', {
+            method: 'POST',
+            body: JSON.stringify({}),
+          });
+        } catch (firstErr) {
+          const spaceId = rev.issueId || (crState.linkedRun && crState.linkedRun.id) || '';
+          if (spaceId) {
+            res = await reqJSON('/api/spaces/' + encodeURIComponent(spaceId) + '/eject', {
+              method: 'POST',
+              body: JSON.stringify({}),
+            });
+          } else {
+            throw firstErr;
+          }
+        }
+        const gitCmd = res.gitCheckoutCommand || ('git checkout ' + (res.branch || 'HEAD'));
+        const mcpCmd = res.mcpCommand || ('wb_task_pickup(ticket="' + (res.ticketId || rev.id) + '", ejectToLocal=true)');
+        const deepLink = String(res.cursorDeepLink || '').trim();
+        const bsList = Array.isArray(res.blindSpots) ? res.blindSpots : [];
+        const blkList = Array.isArray(res.blockingFindings) ? res.blockingFindings : [];
+        bodyEl.innerHTML =
+          '<div style="display:flex;flex-direction:column;gap:10px;color:var(--text)">' +
+            '<div class="wb-cr-banner-card is-approved" style="padding:9px 11px;font-size:12.5px">' +
+              ic('check-circle-2', 14) + ' <strong>已锁定分支并导出本地接管包</strong>' +
+              (res.runPaused ? ' · 云端运行已安全暂停' : '') +
+              (res.ticketId ? (' · 票据 <code>' + esc(res.ticketId) + '</code>') : '') +
+            '</div>' +
+            '<div>' +
+              '<div style="font-size:12px;color:var(--muted);margin-bottom:4px">1. 本地检出工作分支：</div>' +
+              '<div class="wb-eject-cmd">' + esc(gitCmd) + '</div>' +
+            '</div>' +
+            '<div>' +
+              '<div style="font-size:12px;color:var(--muted);margin-bottom:4px">2. Cursor / IDE 内通过 MCP v2 热插拔加载上下文：</div>' +
+              '<div class="wb-eject-cmd">' + esc(mcpCmd) + '</div>' +
+            '</div>' +
+            ((blkList.length || bsList.length || res.failureDiagnosis)
+              ? '<div class="wb-cr-note-box" style="font-size:12px">' +
+                  (res.failureDiagnosis ? ('<div><strong>诊断摘要：</strong>' + esc(res.failureDiagnosis) + '</div>') : '') +
+                  '<div><strong>已打包携带：</strong>阻断项 ' + blkList.length + ' 项 · 技术盲区 ' + bsList.length + ' 处</div>' +
+                '</div>'
+              : '') +
+            '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:flex-end;margin-top:4px">' +
+              '<button type="button" class="button ghost small" id="wbCrEjectCopyAll">' + ic('clipboard-copy', 12) + ' 一键复制检出 + MCP 指令</button>' +
+              (deepLink ? '<a class="button primary small" href="' + esc(deepLink) + '" style="text-decoration:none">' + ic('external-link', 12) + ' 在本地 Cursor 打开</a>' : '') +
+            '</div>' +
+          '</div>';
+        bodyEl.querySelector('#wbCrEjectCopyAll')?.addEventListener('click', () => {
+          const txt = gitCmd + '\n' + mcpCmd;
+          navigator.clipboard?.writeText(txt).then(() => notify('已复制本地 Cursor 接管指令，本地修改 Push 后将自动续跑')).catch(() => {});
+        });
+      } catch (err) {
+        bodyEl.innerHTML = '<div class="wb-cr-banner-card is-rejected wb-cr-status-err">打包 Eject 上下文失败：' + esc(err.message || '请稍后重试') + '</div>';
+      }
+    };
+    root.querySelector('#wbCrEjectCursorBtn')?.addEventListener('click', openEjectCursorModal);
+
+    // Blind-Spot Developer Acknowledgment + Hard-Locked Business Signoff Push
+    root.querySelectorAll('.wb-bs-ack-btn').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        const rev = crState.detail && crState.detail.review;
+        const bsId = btn.dataset.bsAckId || '';
+        const itemEl = btn.closest('.wb-cr-blindspot-item');
+        if (!rev || !bsId || !itemEl) return;
+        const action = itemEl.querySelector('.wb-bs-action')?.value || 'manual_verified';
+        const verifier = String(itemEl.querySelector('.wb-bs-verifier')?.value || '').trim();
+        const note = String(itemEl.querySelector('.wb-bs-note')?.value || '').trim();
+        if (!note) {
+          itemEl.querySelector('.wb-bs-note')?.focus();
+          notify('请先填写盲区人工核查或兜底说明（必填）');
+          return;
+        }
+        const orig = btn.innerHTML;
+        btn.disabled = true;
+        btn.innerHTML = ic('loader-2', 12, { spin: true }) + ' 认领中…';
+        try {
+          const resp = await reqJSON('/api/codereview/reviews/' + encodeURIComponent(rev.id) + '/blindspots/ack', {
+            method: 'POST',
+            body: JSON.stringify({ blindSpotId: bsId, action, note, verifier }),
+          });
+          invalidateReviewCache(rev.id);
+          if (resp && resp.review && crState.detail) {
+            crState.detail.review = Object.assign({}, crState.detail.review, resp.review);
+            crState.detail.blindSpots = resp.blindSpots || resp.review.blindSpots;
+            crState.detail.unacknowledgedBlindSpots = resp.unacknowledgedBlindSpots;
+          }
+          notify(resp.unacknowledgedBlindSpots === 0
+            ? '全部技术盲区已完成研发兜底认领，现已解锁「推送业务方签字」'
+            : ('已认领该盲区，还剩 ' + resp.unacknowledgedBlindSpots + ' 处待认领'));
+          await selectReview(rev.id, { force: true });
+        } catch (err) {
+          notify(err.message || '盲区认领失败');
+          if (btn.isConnected) {
+            btn.disabled = false;
+            btn.innerHTML = orig;
+          }
+        }
+      });
+    });
+
+    root.querySelector('#wbCrPushBizSignoffBtn')?.addEventListener('click', async ev => {
+      const btn = ev.currentTarget;
+      const rev = crState.detail && crState.detail.review;
+      if (!rev) return;
+      const vmNow = deriveReviewViewModel(crState.detail, crState.linkedRun);
+      if (vmNow.unacknowledgedBlindSpots > 0) {
+        notify('尚有 ' + vmNow.unacknowledgedBlindSpots + ' 处技术盲区未经研发认领，禁止推送业务方签字');
+        return;
+      }
+      const orig = btn.innerHTML;
+      btn.disabled = true;
+      btn.innerHTML = ic('loader-2', 12, { spin: true }) + ' 推送中…';
+      try {
+        await reqJSON('/api/codereview/reviews/' + encodeURIComponent(rev.id) + '/push-business-signoff', {
+          method: 'POST',
+          body: JSON.stringify({}),
+        });
+        invalidateReviewCache(rev.id);
+        notify('已生成脱敏业务背书并推送给业务方签字');
+        await selectReview(rev.id, { force: true });
+      } catch (err) {
+        notify(err.message || '推送业务方签字失败');
+        if (btn.isConnected) {
+          btn.disabled = false;
+          btn.innerHTML = orig;
+        }
+      }
+    });
+
+    root.querySelector('#wbCrMarkPickupBtn')?.addEventListener('click', async ev => {
+      const btn = ev.currentTarget;
+      const rev = crState.detail && crState.detail.review;
+      if (!rev) return;
+      btn.disabled = true;
+      try {
+        await reqJSON('/api/codereview/reviews/' + encodeURIComponent(rev.id) + '/pickup-receipt', {
+          method: 'POST',
+          body: JSON.stringify({ client: 'cursor-ide', ticketId: rev.issueId || rev.id }),
+        });
+        invalidateReviewCache(rev.id);
+        notify('已记录开发助手真实领取回执');
+        await selectReview(rev.id, { force: true });
+      } catch (err) {
+        notify(err.message || '更新领取状态失败');
+        btn.disabled = false;
+      }
+    });
+
+    // Per-Ticket Token Budget Bar
+    const budgetHost = root.querySelector('#wbCrBudgetHost');
+    if (budgetHost && budgetHost.dataset.ticketId) {
+      const ticketId = budgetHost.dataset.ticketId;
+      const renderBudget = (b) => {
+        if (!budgetHost.isConnected || !b || !b.tokenLimit) return;
+        const pct = Math.min(100, Math.round(Number(b.usagePct || ((b.tokensUsed || 0) / b.tokenLimit) * 100)));
+        const status = String(b.status || (pct >= 100 ? 'tripped' : (pct >= 80 ? 'warning' : 'normal'))).toLowerCase();
+        const isTripped = status === 'tripped' || Boolean(b.circuitBroken);
+        const isWarn = !isTripped && (status === 'warning' || pct >= 80);
+        const wrapCls = isTripped ? 'is-tripped' : (isWarn ? 'is-warning' : '');
+        const spaceTarget = b.spaceId || ticketId;
+        budgetHost.innerHTML =
+          '<div class="wb-budget-bar-wrap ' + wrapCls + '">' +
+            '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">' +
+              '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12.5px">' +
+                '<strong>' + ic(isTripped ? 'alert-octagon' : 'activity', 13) + ' 单工单 Token 预算</strong>' +
+                '<span>已用 ' + Number(b.tokensUsed || 0).toLocaleString() + ' / 上限 ' + Number(b.tokenLimit || 0).toLocaleString() + ' Tokens (' + pct + '%)</span>' +
+                (b.costCny ? '<span class="wb-badge neutral">¥' + Number(b.costCny).toFixed(2) + '</span>' : '') +
+                (isTripped ? '<span class="wb-badge fail">已触达熔断上限 · 自动暂停</span>' : (isWarn ? '<span class="wb-badge state-stale">80% 琥珀警戒</span>' : '')) +
+              '</div>' +
+              (isTripped || isWarn
+                ? '<div class="wb-actions">' +
+                    '<button type="button" class="button ghost small" id="wbCrBudgetIncreaseBtn">' + ic('plus', 12) + ' 申请追加额度继续</button>' +
+                    '<button type="button" class="button primary small" id="wbCrBudgetEjectBtn">' + ic('terminal', 12) + ' Eject to Local Cursor</button>' +
+                  '</div>'
+                : '') +
+            '</div>' +
+            '<div class="wb-budget-track"><div class="wb-budget-fill" style="width:' + pct + '%"></div></div>' +
+          '</div>';
+        budgetHost.querySelector('#wbCrBudgetEjectBtn')?.addEventListener('click', openEjectCursorModal);
+        budgetHost.querySelector('#wbCrBudgetIncreaseBtn')?.addEventListener('click', async () => {
+          try {
+            const updated = await reqJSON('/api/spaces/' + encodeURIComponent(spaceTarget) + '/budget', {
+              method: 'PUT',
+              body: JSON.stringify({ additionalTokens: 50000, resetCircuitBreaker: true }),
+            });
+            notify('已追加 50,000 Tokens 额度并解除熔断');
+            renderBudget(updated);
+          } catch (err) {
+            notify(err.message || '申请追加额度失败');
+          }
+        });
+      };
+      reqJSON('/api/insights/v1/tickets/' + encodeURIComponent(ticketId) + '/budget')
+        .then(renderBudget)
+        .catch(() => {
+          reqJSON('/api/spaces/' + encodeURIComponent(ticketId) + '/budget').then(renderBudget).catch(() => {});
+        });
+    }
+
+    // Unified Delivery Sheet: Trace Replay Card & 1-Ticket ROI Ledger Card
+    const traceHost = root.querySelector('#wbCrTraceReplayHost');
+    if (traceHost && window.WebuddyTraceReplayCard && crState.detail && crState.detail.review) {
+      const vmNow = deriveReviewViewModel(crState.detail, crState.linkedRun);
+      window.WebuddyTraceReplayCard.fetchAndRender(traceHost, {
+        review: crState.detail.review,
+        detail: crState.detail,
+        projectId: crState.detail.review.projectId || currentProjectId(),
+        unacknowledgedBlindSpots: vmNow.unacknowledgedBlindSpots,
+        businessSignoffStatus: vmNow.businessSignoffStatus,
+        businessEndorsement: vmNow.businessEndorsement,
+        onSignedOff: async () => {
+          const rev = crState.detail.review;
+          if (vmNow.unacknowledgedBlindSpots > 0) {
+            notify('尚有未认领的技术盲区，请先完成研发兜底');
+            return;
+          }
+          const fbFormEl = root.querySelector('#wbFeedbackForm');
+          if (fbFormEl) {
+            const noteEl = fbFormEl.querySelector('#wbCrFeedbackNote');
+            if (noteEl && !noteEl.value.trim()) {
+              noteEl.value = '已通过 60 秒临界真单红黑核验单核对，差异符合业务预期，签字确认。';
+            }
+            fbFormEl.requestSubmit();
+          } else if (rev && rev.id) {
+            await reqJSON('/api/codereview/reviews/' + encodeURIComponent(rev.id) + '/push-business-signoff', {
+              method: 'POST',
+              body: JSON.stringify({ note: '60 秒临界真单核验确认' }),
+            });
+            await selectReview(rev.id, { force: true });
+          }
+        },
+      });
+    }
+
+    const roiHost = root.querySelector('#wbCrRoiLedgerHost');
+    if (roiHost && window.WebuddyROILedgerCard && crState.detail && crState.detail.review) {
+      const rev = crState.detail.review;
+      const tid = roiHost.dataset.ticketId || rev.issueId || rev.id;
+      if (tid) {
+        window.WebuddyROILedgerCard.fetchAndRender(roiHost, {
+          ticketId: tid,
+          spaceId: rev.issueId || '',
+          projectId: rev.projectId || currentProjectId(),
+          review: rev,
         });
       }
     }
@@ -2825,13 +3454,13 @@
               '</div>' +
               (matchedGroup
                 ? '<div style="font-size:12px;font-weight:600;margin-bottom:3px">' + ic('layers', 12) + ' ' + esc(matchedGroup.name) + '</div>' +
-                  '<div style="font-size:11.5px;line-height:1.45;color:var(--fg,#334155);margin-bottom:6px">' + esc(matchedGroup.summary) + '</div>' +
+                  '<div style="font-size:11.5px;line-height:1.45;color:var(--text);margin-bottom:6px">' + esc(matchedGroup.summary) + '</div>' +
                   ((matchedGroup.humanCheckpoints && matchedGroup.humanCheckpoints.length)
-                    ? '<div style="font-size:11.5px;margin-bottom:6px"><span style="font-weight:600;color:var(--muted,#64748b)">' + ic('eye', 12) + ' 重点确认：</span>' +
+                    ? '<div style="font-size:11.5px;margin-bottom:6px"><span style="font-weight:600;color:var(--muted)">' + ic('eye', 12) + ' 重点确认：</span>' +
                         '<ul style="margin:2px 0 0;padding-left:16px">' + matchedGroup.humanCheckpoints.map(cp => '<li>' + esc(cp) + '</li>').join('') + '</ul>' +
                       '</div>'
                     : '')
-                : '<div style="font-size:11.5px;color:var(--muted,#64748b);margin-bottom:6px">' + esc(curFp) + '</div>') +
+                : '<div style="font-size:11.5px;color:var(--muted);margin-bottom:6px">' + esc(curFp) + '</div>') +
               (callers.length
                 ? '<div style="font-size:11px;margin-top:4px">' +
                     '<div style="font-weight:600;color:var(--muted,#64748b);margin-bottom:4px">↑ 上游调用方 (' + callers.length + ' · 点击看上游源码)</div>' +
@@ -2862,9 +3491,9 @@
                 '<div style="display:flex;flex-direction:column;gap:4px">' +
                   g.readingOrder.map(st =>
                     '<button type="button" class="wb-cr-reading-step ' + (st.file === curFp ? 'is-active' : '') + '" data-file="' + esc(st.file) + '" data-line="' + (st.line || 1) + '">' +
-                      '<span style="font-weight:700;color:#2563eb">#' + st.step + '</span>' +
+                      '<span class="wb-cr-status-info" style="font-weight:700">#' + st.step + '</span>' +
                       '<span style="font-weight:600">' + esc((st.file || '').split('/').pop() || st.file) + '</span>' +
-                      (st.reason ? '<span style="color:var(--muted,#64748b);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">— ' + esc(st.reason) + '</span>' : '') +
+                      (st.reason ? '<span style="color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">— ' + esc(st.reason) + '</span>' : '') +
                     '</button>'
                   ).join('') +
                 '</div>' +
@@ -2874,13 +3503,13 @@
           const otherGroups = groups.filter(fg => fg !== matchedGroup);
           const otherGroupsHTML = otherGroups.length
             ? '<div style="margin-bottom:10px">' +
-                '<div style="font-size:11.5px;font-weight:700;color:var(--muted,#64748b);margin-bottom:5px">' + ic('layers', 12) + ' 其余功能改动分组 (' + otherGroups.length + ')</div>' +
+                '<div style="font-size:11.5px;font-weight:700;color:var(--muted);margin-bottom:5px">' + ic('layers', 12) + ' 其余功能改动分组 (' + otherGroups.length + ')</div>' +
                 '<div style="display:flex;flex-direction:column;gap:6px">' +
                   otherGroups.map(fg => {
                     const rk = fg.risk === 'high' ? 'high' : (fg.risk === 'low' ? 'low' : 'medium');
                     return '<div class="wb-cr-feature-card risk-' + rk + '" style="padding:8px 10px">' +
                       '<div style="display:flex;align-items:center;justify-content:space-between;gap:4px;flex-wrap:wrap"><strong style="font-size:12px">' + esc(fg.name) + '</strong><span class="wb-badge ' + (rk === 'high' ? 'fail' : rk === 'low' ? 'unknown' : 'info') + '">' + (fg.files || []).length + ' 文件</span></div>' +
-                      '<div style="font-size:11.5px;color:var(--muted,#475569);line-height:1.45">' + esc(fg.summary) + '</div>' +
+                      '<div style="font-size:11.5px;color:var(--muted);line-height:1.45">' + esc(fg.summary) + '</div>' +
                       ((fg.files && fg.files.length)
                         ? '<div style="display:flex;gap:4px;flex-wrap:wrap">' + fg.files.slice(0, 5).map(fp => '<button type="button" class="wb-cr-file-chip" data-file="' + esc(fp) + '" data-line="1">' + esc(fp.split('/').pop()) + '</button>').join('') + '</div>'
                         : '') +
@@ -2895,10 +3524,10 @@
           const riskGuardHTML = (risks.length || guards.length)
             ? '<div style="display:flex;flex-direction:column;gap:8px">' +
                 (risks.length
-                  ? '<div class="wb-cr-graph-col"><div class="wb-cr-graph-col-title" style="color:#dc2626">' + ic('alert-triangle', 12) + ' 需拍板风险 (' + risks.length + ')</div><ul style="margin:0;padding-left:16px;font-size:11.5px;line-height:1.45">' + risks.map(x => '<li>' + esc(x) + '</li>').join('') + '</ul></div>'
+                  ? '<div class="wb-cr-graph-col"><div class="wb-cr-graph-col-title wb-cr-status-err">' + ic('alert-triangle', 12) + ' 需拍板风险 (' + risks.length + ')</div><ul style="margin:0;padding-left:16px;font-size:11.5px;line-height:1.45">' + risks.map(x => '<li>' + esc(x) + '</li>').join('') + '</ul></div>'
                   : '') +
                 (guards.length
-                  ? '<div class="wb-cr-graph-col"><div class="wb-cr-graph-col-title" style="color:#059669">' + ic('shield-check', 12) + ' 已核实守卫 (' + guards.length + ')</div><ul style="margin:0;padding-left:16px;font-size:11.5px;line-height:1.45">' + guards.map(x => '<li>' + esc(x) + '</li>').join('') + '</ul></div>'
+                  ? '<div class="wb-cr-graph-col"><div class="wb-cr-graph-col-title wb-cr-status-ok">' + ic('shield-check', 12) + ' 已核实守卫 (' + guards.length + ')</div><ul style="margin:0;padding-left:16px;font-size:11.5px;line-height:1.45">' + guards.map(x => '<li>' + esc(x) + '</li>').join('') + '</ul></div>'
                   : '') +
               '</div>'
             : '';
@@ -3019,12 +3648,13 @@
               : '<div style="font-size:11.5px;color:var(--muted,#64748b)">无高置信上游跨文件调用方</div>') +
           '</div>';
 
-        const extraFootHTML = (tables.length || statecharts.length)
-          ? '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;font-size:11px;align-items:center">' +
-              tables.map(tb => '<span class="wb-badge info">' + ic('database', 11) + ' ' + esc(tb) + '</span>').join('') +
-              statecharts.slice(0, 4).map(sc => '<span class="wb-badge ' + (sc.status === '已确认' ? 'pass' : 'unknown') + '" title="' + esc(sc.rule) + '">' + ic('pin', 11) + ' ' + esc(sc.domain || sc.title || '状态机') + ': ' + esc(String(sc.rule || '').slice(0, 44)) + '</span>').join('') +
-            '</div>'
-          : '';
+        const extraFootHTML =
+          '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;font-size:11px;align-items:center">' +
+            tables.map(tb => '<span class="wb-badge info">' + ic('database', 11) + ' ' + esc(tb) + '</span>').join('') +
+            (statecharts.length
+              ? statecharts.slice(0, 4).map(sc => '<span class="wb-badge ' + (sc.status === '已确认' ? 'state-signoff' : 'neutral') + '" title="' + esc(sc.rule) + '">' + ic('pin', 11) + ' ' + esc(sc.domain || sc.title || '状态机') + ': ' + esc(String(sc.rule || '').slice(0, 44)) + '</span>').join('')
+              : '<span class="wb-badge neutral">' + ic('info', 11) + ' 未检测到显式代码状态机定义</span>') +
+          '</div>';
 
         relBody.innerHTML = scopeToggleHTML +
           '<div class="wb-cr-graph-grid">' + leftEntryHTML + centerChangedHTML + rightCallersHTML + '</div>' +
@@ -3099,8 +3729,8 @@
 
         fileRows.forEach(row => {
           const isAct = row.dataset.file === filePath;
-          row.style.borderColor = isAct ? '#2563eb' : 'var(--line,#e2e8f0)';
-          row.style.background = isAct ? 'rgba(37,99,235,0.08)' : 'var(--panel,#fff)';
+          row.style.borderColor = isAct ? 'var(--blue)' : 'var(--line)';
+          row.style.background = isAct ? 'var(--blue-soft)' : 'var(--panel)';
         });
 
         syncRelationHighlight(filePath);
@@ -3280,6 +3910,16 @@
           openFileInReader(targetFile, Number(navBtn.dataset.line || 1), navBtn.dataset.mode || 'diff');
         });
       });
+      root.querySelectorAll('.wb-cr-line-anchor').forEach(anchorBtn => {
+        anchorBtn.addEventListener('click', ev => {
+          ev.stopPropagation();
+          const targetFile = anchorBtn.dataset.crJumpFile || '';
+          const targetLine = Number(anchorBtn.dataset.crJumpLine || 1);
+          if (!targetFile) return;
+          mainReader.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+          openFileInReader(targetFile, targetLine, 'diff');
+        });
+      });
 
       root.querySelector('#wbCrQuickApproveBtn')?.addEventListener('click', () => {
         if (reviewedSet.size === 0) {
@@ -3404,18 +4044,24 @@
           if (isAuto && resp && resp.jobId) {
             crState.activeJob = resp;
             renderDetailHost();
-            while (true) {
+            let completed = false;
+            for (let i = 0; i < 120; i++) {
               await new Promise(resolve => setTimeout(resolve, 2000));
               const st = await reqJSON('/api/codereview/jobs/' + encodeURIComponent(resp.jobId));
               crState.activeJob = st;
-              if (st.status === 'succeeded' && st.review) {
+              const status = String((st && st.status) || '').toLowerCase();
+              if (status === 'succeeded' && st && st.review && st.review.id) {
                 created = st.review;
+                completed = true;
                 break;
               }
-              if (st.status === 'failed') {
-                throw new Error(st.error || 'AI 审查执行失败');
+              if (status === 'failed') {
+                throw new Error((st && st.error) || 'AI 审查执行失败');
               }
               renderDetailHost();
+            }
+            if (!completed) {
+              throw new Error('AI 审查仍在后台运行（超时未完成），请稍后刷新列表查看结果');
             }
           }
           notify('审查完成（' + created.verdict + '），共 ' + created.totalParts + ' 批');
@@ -3735,8 +4381,9 @@
       const curRev = crState.detail.review || {};
       const curSnap = crState.detail.snapshot || {};
       const judgeUid = (window.state && window.state.currentUser && (window.state.currentUser.id || window.state.currentUser.loginName || window.state.currentUser.email)) || 'anon';
-      const judgeSnapHash = String(curSnap.binding || curSnap.diffSha || curSnap.hash || curRev.diffSha || curRev.baseCommit || 'v0');
-      const judgeDraftKey = 'webuddy.cr.judgeDraft.' + judgeUid + '.' + (currentProjectId() || '__all__') + '.' + String(curRev.id || '') + '.' + judgeSnapHash;
+      const judgeProjectId = curRev.projectId || currentProjectId() || '__all__';
+      const judgeDiffSha = String(curRev.diffSha256 || curSnap.binding || curSnap.diffSha || curSnap.hash || curRev.diffSha || curRev.baseCommit || 'v0');
+      const judgeDraftKey = 'webuddy.cr.judgeDraft.' + judgeUid + '.' + judgeProjectId + '.' + String(curRev.id || '') + '.' + judgeDiffSha;
       const saveJudgeDraft = () => {
         try {
           const findingsMap = {};
@@ -3754,10 +4401,13 @@
             missed: fbForm.querySelector('#wbCrMissedInput')?.value || '',
             minutes: fbForm.querySelector('input[name="minutes"]')?.value || '',
           };
-          sessionStorage.setItem(judgeDraftKey, JSON.stringify(payload));
+          const raw = JSON.stringify(payload);
+          try { localStorage.setItem(judgeDraftKey, raw); } catch (_) {}
+          try { sessionStorage.setItem(judgeDraftKey, raw); } catch (_) {}
         } catch (_) {}
       };
       const clearJudgeDraft = () => {
+        try { localStorage.removeItem(judgeDraftKey); } catch (_) {}
         try { sessionStorage.removeItem(judgeDraftKey); } catch (_) {}
       };
       const syncApproveBtnLabel = () => {
@@ -3770,11 +4420,13 @@
             if (v !== 'false_positive') unresolved++;
           }
         });
-        approveBtn.innerHTML = unresolved > 0 ? ('先处理 ' + unresolved + ' 个阻断项') : (ic('check', 13) + ' 通过并签收');
+        approveBtn.innerHTML = unresolved > 0 ? ('先处理 ' + unresolved + ' 个阻断项') : (ic('shield-check', 13) + ' 通过并签收');
       };
-      // Restore snapshot-bound judgment draft (survives refresh & floating AutoTest reload without leaking across snapshots)
+      // Restore snapshot-bound judgment draft (persisted by account+project+reviewId+diffSha256)
       try {
-        const rawDraft = sessionStorage.getItem(judgeDraftKey);
+        const rawDraft = (function () {
+          try { return localStorage.getItem(judgeDraftKey) || sessionStorage.getItem(judgeDraftKey); } catch (_) { return sessionStorage.getItem(judgeDraftKey); }
+        })();
         if (rawDraft) {
           const parsed = JSON.parse(rawDraft);
           if (parsed && typeof parsed === 'object') {
@@ -3805,6 +4457,20 @@
       fbForm.addEventListener('input', saveJudgeDraft);
       fbForm.addEventListener('change', saveJudgeDraft);
       fbForm.querySelectorAll('.wb-finding-verdict').forEach(sel => sel.addEventListener('change', syncApproveBtnLabel));
+      root.querySelector('#wbCrAckAllAdvisoryBtn')?.addEventListener('click', ev => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        let count = 0;
+        fbForm.querySelectorAll('[data-finding-kind="advisory"]').forEach(card => {
+          const sel = card.querySelector('.wb-finding-verdict');
+          if (sel) {
+            sel.value = 'valid';
+            count++;
+          }
+        });
+        saveJudgeDraft();
+        notify('已将全部 ' + count + ' 条建议项标为已知（免填理由，不阻塞签收）');
+      });
       root.querySelector('#wbCrMarkAllFPBtn')?.addEventListener('click', async () => {
         const reason = typeof window.afPrompt === 'function'
           ? await window.afPrompt({ title: '批量标记误报', message: '请输入将这些阻断项判定为误报的一句话理由：', defaultValue: '结合业务上下文核对，确认均为误报' })
@@ -3861,12 +4527,15 @@
         }
         const findings = [];
         fbForm.querySelectorAll('[data-finding-id]').forEach(card => {
+          const fid = String(card.dataset.findingId || '');
+          const isBlocking = fid.startsWith('blocking:') || card.dataset.findingKind === 'blocking';
           const verdict = card.querySelector('.wb-finding-verdict').value;
           let reason = String(card.querySelector('.wb-finding-reason').value || '').trim();
-          if (verdict !== 'unassessed' && !reason) {
+          // Only blocking findings require non-empty reason when assessed; advisory findings NEVER require reason (#36 §2)
+          if (isBlocking && verdict !== 'unassessed' && !reason) {
             reason = verdict === 'valid' ? '人工核对确认有效' : '结合业务上下文确认为误报';
           }
-          findings.push({ id: card.dataset.findingId, verdict, reason });
+          findings.push({ id: fid, verdict, reason });
         });
         const missed = String(fd.get('missed') || '').split('\n').map(x => x.trim()).filter(Boolean);
         let minutesVal = parseInt(fd.get('minutes'), 10);
@@ -3897,7 +4566,7 @@
         }
         const alsoApproveSOP = submitterDec === 'approve' && Boolean(fbForm.querySelector('#wbCrAlsoApproveSOP')?.checked);
         const linkedGateRunId = (crState.linkedRun && crState.linkedRun.id) || (crState.detail && crState.detail.review && crState.detail.review.runId) || '';
-        const linkedGateInfo = inspectApprovalGate(crState.linkedRun, crState.detail && crState.detail.review);
+        const linkedGateInfo = inspectApprovalGate(crState.linkedRun);
         const linkedGateNodeId = linkedGateInfo.nodeId || '';
         const submitBtns = [...fbForm.querySelectorAll('button[type="submit"]')];
         const activeBtn = (e.submitter && submitBtns.includes(e.submitter)) ? e.submitter : submitBtns[0];
@@ -3943,41 +4612,26 @@
           crState.flashDecisionBanner = true;
           await loadCodeReviewView();
           if (submitterDec === 'request_changes') {
-            notify('已打回修改：交付门禁已锁定，返工清单已同步至工单与 MCP v2');
+            notify('已打回修改：返工清单已保存，等待开发助手读取');
           } else if (submitterDec === 'comment') {
             notify('备注已记录（不影响签收状态）');
           } else {
-            const latestDetail = crState.detail || {};
-            const lr = latestDetail.review || {};
-            const ld = latestDetail.delivery || null;
-            const lStale = !!latestDetail.stale || !!lr.stale;
-            const lUncovered = !lr.complete || (lr.uncovered || []).length > 0;
-            const lReqPeer = !!latestDetail.peerReviewRequired;
-            const lSolo = ld ? !!ld.soloMode : !lReqPeer;
-            const lLogin = String((window.state && window.state.currentUser && window.state.currentUser.loginName) || '').toLowerCase();
-            const lFbs = latestDetail.feedback || [];
-            const lHasPeer = lFbs.some(fb => {
-              if (!fb.current) return false;
-              const d = String(fb.decision || 'approve').toLowerCase();
-              if (d !== 'approve') return false;
-              if (!lReqPeer) return true;
-              const a = String(fb.actor || '').toLowerCase();
-              return a && a !== String(lr.writer || '').toLowerCase() && a !== String(lr.createdBy || '').toLowerCase();
-            });
-            const lCanDeliver = ld ? !!ld.gatePassed : Boolean(!lr.mergedAt && !lStale && !lr.supersededBy && !lUncovered && lr.verdict === 'pass' && lHasPeer && (lr.blocking || []).length === 0);
+            const latestVm = deriveReviewViewModel(crState.detail, crState.linkedRun);
             if (sopReleasedInline) {
               notify('复核签收通过，并已同步放行关联 SOP 门禁！');
             } else if (sopReleaseErr) {
               notify('复核签收已保存，但关联 SOP 门禁放行失败：' + sopReleaseErr);
-            } else if (lCanDeliver) {
-              const modeAction = (ld && ld.deliveryMode === 'remote_pr') ? '提交并合并 PR' : '下载 Patch 或确认本地交付完结';
+            } else if (latestVm.gatePassed) {
+              const modeAction = latestVm.isRemotePRMode ? '提交并合并 PR' : '下载 Patch 或确认本地交付完结';
               notify('复核签收通过！交付门禁已解锁，可在顶部操作栏直接' + modeAction);
-            } else if (lUncovered || lr.verdict === 'unknown') {
+            } else if (latestVm.isBlindSpotsPending) {
+              notify('复核签收已保存；尚有 ' + latestVm.unacknowledgedBlindSpots + ' 处技术盲区待研发认领后方可执行推送与交付');
+            } else if (latestVm.hasUncovered || latestVm.review.verdict === 'unknown') {
               notify('已记录你的复核意见；当前审查存在未覆盖批次，请点「补齐完整审查」后再放行');
-            } else if (lReqPeer && !lSolo && !lHasPeer && lLogin && (lLogin === String(lr.writer || '').toLowerCase() || lLogin === String(lr.createdBy || '').toLowerCase())) {
+            } else if (latestVm.isAuthorSelfBlocked) {
               notify('已记录作者自查；团队模式下需其他成员独立复核后解锁合并交付');
             } else {
-              notify((ld && ld.gateReason) || '人工复核签收已记录');
+              notify(latestVm.deliveryReason || '人工复核签收已记录');
             }
           }
         } catch (err) {
