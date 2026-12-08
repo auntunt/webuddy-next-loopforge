@@ -2146,16 +2146,19 @@ function renderAll(){renderUserBadge();renderPlatformNav();renderObsTabs();rende
   const KEY='webuddy.uiMode';
   function applyMode(mode){
     const isSimple=mode!=='pro';
-    document.body.classList.toggle('wb-simple-mode',isSimple);
-    const lbl=document.getElementById('railModeLabel');
-    const btn=document.getElementById('railModeToggle');
+    document.body?.classList?.toggle?.('wb-simple-mode',isSimple);
+    const lbl=typeof document.getElementById==='function'?document.getElementById('railModeLabel'):null;
+    const btn=typeof document.getElementById==='function'?document.getElementById('railModeToggle'):null;
     if(lbl)lbl.textContent=isSimple?'专业版':'极简版';
-    if(btn)btn.setAttribute('data-tooltip',isSimple?'切换为研发专业模式（显示流程、统计与团队管理）':'切回极简模式（像 ChatGPT 一样清爽）');
+    if(btn&&typeof btn.setAttribute==='function')btn.setAttribute('data-tooltip',isSimple?'切换为研发专业模式（显示流程、统计与团队管理）':'切回极简模式（像 ChatGPT 一样清爽）');
     try{localStorage.setItem(KEY,isSimple?'simple':'pro')}catch(_){}
-    document.querySelectorAll('iframe').forEach(fr=>{
-      try{fr.contentWindow?.postMessage({type:'webuddy-ui-mode',mode:isSimple?'simple':'pro'},location.origin)}catch(_){}
-    });
-    if(typeof loadKnowledgeBaseView==='function'&&document.getElementById('knowledgebaseView')?.classList.contains('active')){
+    if(typeof document.querySelectorAll==='function'){
+      document.querySelectorAll('iframe').forEach(fr=>{
+        try{fr.contentWindow?.postMessage({type:'webuddy-ui-mode',mode:isSimple?'simple':'pro'},location.origin)}catch(_){}
+      });
+    }
+    const kbView=typeof document.getElementById==='function'?document.getElementById('knowledgebaseView'):null;
+    if(typeof loadKnowledgeBaseView==='function'&&kbView?.classList?.contains?.('active')){
       try{window.renderKnowledgeBaseView?.()}catch(_){}
     }
   }

@@ -1963,21 +1963,24 @@
 
   // Live incremental refresh while background KB batch analysis is running,
   // so completed module cards appear in real time instead of staying frozen until the whole batch finishes.
-  setInterval(async () => {
-    if (document.hidden || !kbState.batchRunning || !kbState.repoPath) return;
-    const root = document.getElementById('knowledgebaseRoot');
-    if (!root || root.offsetParent === null) return;
-    // Never wipe user input while they are actively typing in a form/search field inside KB.
-    const act = document.activeElement;
-    if (act && root.contains(act) && /^(INPUT|TEXTAREA|SELECT)$/i.test(act.tagName)) return;
-    try {
-      const ov = await reqJSON('/api/webuddy/kb/overview?repoPath=' + encodeURIComponent(kbState.repoPath));
-      if (ov) {
-        kbState.overview = ov;
-        render();
-      }
-    } catch (_) {}
-  }, 8000);
+  if (typeof document !== 'undefined' && typeof document.createElement === 'function' && typeof fetch === 'function') {
+    const kbLiveTimer = setInterval(async () => {
+      if (document.hidden || !kbState.batchRunning || !kbState.repoPath) return;
+      const root = document.getElementById('knowledgebaseRoot');
+      if (!root || root.offsetParent === null) return;
+      // Never wipe user input while they are actively typing in a form/search field inside KB.
+      const act = document.activeElement;
+      if (act && root.contains(act) && /^(INPUT|TEXTAREA|SELECT)$/i.test(act.tagName)) return;
+      try {
+        const ov = await reqJSON('/api/webuddy/kb/overview?repoPath=' + encodeURIComponent(kbState.repoPath));
+        if (ov) {
+          kbState.overview = ov;
+          render();
+        }
+      } catch (_) {}
+    }, 8000);
+    if (kbLiveTimer && typeof kbLiveTimer.unref === 'function') kbLiveTimer.unref();
+  }
 
   window.addEventListener('webuddy:kb-updated', e => {
     kbState.batchRunning = false;

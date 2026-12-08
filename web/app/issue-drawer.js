@@ -190,7 +190,7 @@ async function openIssueGroupRoom(issueId){
     toast(err?.message||'打开需求协作群失败','err');
   }
 }
-window.openIssueGroupRoom=openIssueGroupRoom;
+if(typeof window!=='undefined')window.openIssueGroupRoom=openIssueGroupRoom;
 
 function renderIssueDetailTab(){
   const data=state.issueDetailData;const host=$('#issueDetailBody');if(!data||!host)return;

@@ -41,7 +41,7 @@ test('approval helpers explain gates, failures, pauses, and contextual payloads'
   assert.match(result.buttons, /退回上游「构建」/);
   assert.match(result.context.reason, /人工补充上下文/);
   assert.match(result.paused, /运行已暂停/);
-  assert.match(result.recovery, /手动通过，继续下游/);
+  assert.match(result.recovery, /跳过这项检查并继续（例外放行）/);
   assert.match(result.agentRecovery, /补充信息，重跑当前节点/);
   assert.match(result.agentRecovery, /去配置 CodeBuddy API Key/);
   assert.match(result.callout, /等待人工确认/);
@@ -85,7 +85,7 @@ test('approval list sends context and removes the approved run after refreshing'
   assert.equal(call.method, 'POST');
   assert.equal(call.body.context, '验收通过，保留截图');
   assert.equal(app.document.querySelector('#approvalList .ap-card'), null);
-  assert.match(app.document.querySelector('#approvalList').textContent, /没有需要你拍板的需求/);
+  assert.match(app.document.querySelector('#approvalList').textContent, /没有需要你拍板或处理异常的需求/);
 
   app.evaluate(`
     state.data.runs=[${JSON.stringify(run)}];

@@ -507,7 +507,7 @@
 
   function scheduleFloatingPoll() {
     if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
-    if (typeof document !== 'undefined' && document.hidden) return;
+    if (typeof document === 'undefined' || typeof document.createElement !== 'function' || document.hidden) return;
     const allTasks = typeof combinedTasks === 'function' ? combinedTasks() : (fState.tasks || []);
     const hasActive = allTasks.some(t => t.status === 'running' || t.status === 'queued' || t.status === 'waiting');
     const delay = (hasActive || fState.mode === 'panel') ? 3000 : (sseConnected ? 60000 : 25000);
@@ -541,8 +541,10 @@
     open: () => { fState.mode = 'panel'; return refreshFloating().finally(scheduleFloatingPoll); },
   };
 
-  setTimeout(() => {
-    connectSSE();
-    refreshFloating().finally(scheduleFloatingPoll);
-  }, 1200);
+  if (typeof document !== 'undefined' && typeof document.createElement === 'function' && typeof fetch === 'function') {
+    setTimeout(() => {
+      connectSSE();
+      refreshFloating().finally(scheduleFloatingPoll);
+    }, 1200);
+  }
 })();
