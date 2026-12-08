@@ -202,10 +202,8 @@
         method: 'POST',
         body: JSON.stringify(pendingReviewId ? { reviewId: pendingReviewId } : {}),
       });
-      if (pendingReviewId) {
-        window.__wbPendingReviewId = '';
-        window.__wbPendingAutoTestContext = null;
-      }
+      if (pendingReviewId) window.__wbPendingReviewId = '';
+      if (pendingReviewId) window.__wbPendingAutoTestContext = null;
       const r = res.run || {};
       const linkNote = r.reviewId ? `（已自动关联至代码审查 ${r.reviewId} 的三合一证据卡）` : '';
       if (r.status === 'healed' && r.healDiff) {
@@ -238,10 +236,8 @@
         method: 'POST',
         body: JSON.stringify({ projectId: currentProjectId(), reviewId: pendingReviewId || undefined }),
       });
-      if (pendingReviewId) {
-        window.__wbPendingReviewId = '';
-        window.__wbPendingAutoTestContext = null;
-      }
+      if (pendingReviewId) window.__wbPendingReviewId = '';
+      if (pendingReviewId) window.__wbPendingAutoTestContext = null;
       const linkedRuns = (res.runs || []).filter(x => x && x.reviewId);
       const linkNote = linkedRuns.length > 0 ? `（已自动关联 ${linkedRuns.length} 条结果至代码审查 ${linkedRuns[0].reviewId}）` : '';
       atState.toastMsg = `全量回归完成：共执行 ${res.total} 条，通过 ${res.passed} 条，AI 自愈 ${res.healed} 条，待裁定异常 ${res.failed} 条。${linkNote}`;

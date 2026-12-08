@@ -1834,9 +1834,9 @@
       let bodyHTML = '';
       if (isMerged) {
         const isLocalDone = deliveredPRUrl === 'local-delivered';
-        const doneText = isLocalDone
-          ? ' 本次变更已完成本地交付并完结，关联需求已自动关闭'
-          : ' 本次变更已合入主分支，关联需求已自动完结交付';
+        const doneText = !isLocalDone
+          ? ' 本次变更已合入主分支，关联需求已自动完结交付'
+          : ' 本次变更已完成本地交付并完结，关联需求已自动关闭';
         bodyHTML =
           '<div class="wb-cr-unified-row">' +
             '<div class="wb-cr-status-ok" style="font-weight:600;font-size:13.5px">' + ic(isLocalDone ? 'shield-check' : 'git-merge', 14) + doneText + '</div>' +
@@ -1847,9 +1847,10 @@
             '</div>' +
           '</div>';
       } else if (isSuperseded) {
+        const supersededText = ' 当前审查已被更新的复审取代（<code>' + esc(r.supersededBy) + '</code>）';
         bodyHTML =
           '<div class="wb-cr-unified-row">' +
-            '<div class="wb-cr-status-info" style="font-weight:600;font-size:13.5px">' + ic('repeat-2', 14) + ' 当前审查已被最新一轮复审（<code>' + esc(r.supersededBy) + '</code>）取代</div>' +
+            '<div class="wb-cr-status-info" style="font-weight:600;font-size:13.5px">' + ic('repeat-2', 14) + supersededText + '</div>' +
             '<button type="button" class="button primary small" data-cr-action="open-superseded" data-review-id="' + esc(r.supersededBy) + '">查看最新一轮复审 →</button>' +
           '</div>';
       } else if (isStale) {
