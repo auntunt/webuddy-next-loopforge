@@ -13,38 +13,46 @@ import re
 from collections import defaultdict
 from pathlib import Path
 
+from .codeindex import mask
 from .fsutil import iter_files, read_text, rel
 from .jsts import map_jsts
+from .symbols import meaningful
 
 JAVA_CLASS = re.compile(r"^\s*(?:public\s+|protected\s+|private\s+)?(?:abstract\s+|final\s+|static\s+)*(class|interface|enum|@interface|record)\s+(\w+)")
 CS_CLASS = re.compile(r"^\s*(?:\[[^\]]*\]\s*)*(?:public\s+|internal\s+|protected\s+|private\s+)?(?:abstract\s+|sealed\s+|static\s+|partial\s+)*(class|interface|enum|struct|record)\s+(\w+)(?:<[^>]*>)?\s*(?:\([^)]*\))?\s*(?::\s*([^{]+))?")
 SPRING_MAP = re.compile(r"@(Request|Get|Post|Put|Delete|Patch)Mapping\s*(\((.*)\))?")
-ANNO_PATH = re.compile(r"(?:value\s*=\s*|path\s*=\s*)?\{?\s*\"([^\"]*)\"")
-JAVA_METHOD = re.compile(r"^\s*(?:public|protected|private)?\s*(?:static\s+)?(?:final\s+)?(?:synchronized\s+)?[\w<>\[\],.? ]+\s+(\w+)\s*\(")
+JAVA_METHOD = re.compile(
+    r"^\s*(?:(?:public|protected|private|static|final|synchronized|abstract|native|default)\s+)*"
+    r"(?:<[^();{}]+>\s+)?[\w.$]+(?:\s*<[^();{}]+>)?(?:\s*\[\s*\])*\s+(\w+)\s*\("
+)
 CS_METHOD = re.compile(r"^\s*public\s+(?:async\s+|virtual\s+|override\s+|static\s+)*([\w<>\[\],.? ]+)\s+(\w+)\s*\(")
-TABLE_REF = re.compile(r"\b(?:FROM|JOIN|INTO|UPDATE|MERGE\s+INTO|DELETE\s+FROM)\s+([A-Za-z_][\w$#]*(?:\.[A-Za-z_][\w$#]*)?)", re.I)
+IDENT = r'(?:`[^`\s]+`|"[^"\s]+"|\[[^\]\s]+\]|[A-Za-z_][\w$#]*)'
+TABLE_REF = re.compile(rf"\b(?:FROM|JOIN|INTO|UPDATE|MERGE\s+INTO|DELETE\s+FROM)\s+({IDENT}(?:\s*\.\s*{IDENT})?)", re.I)
 SQL_KEYWORDS = {"select", "where", "set", "values", "dual", "the", "a", "an", "table", "lateral", "unnest", "each", "if", "exists"}
-MYBATIS_STMT = re.compile(r"<(select|insert|update|delete)\b[^>]*\bid\s*=\s*\"(\w+)\"", re.I)
+MYBATIS_STMT = re.compile(r"<(select|insert|update|delete)\b[^>]*\bid\s*=\s*['\"](\w+)['\"]", re.I)
 
 
 def _norm_table(t: str) -> str:
-    t = t.strip("`\"[]").split(".")[-1]
-    return t.upper()
+    parts = re.split(r"\.(?![^\[]*\]|[^`]*`|[^\"]*\")", t.strip())
+    return parts[-1].strip().strip('`"[]').upper()
 
 
 def _tables_in(sql: str) -> set[str]:
     out = set()
     for m in TABLE_REF.finditer(sql):
         t = m.group(1)
-        if t.lower() in SQL_KEYWORDS or t.startswith(("#", "$")) or len(t) < 2:
+        norm = _norm_table(t)
+        if norm.lower() in SQL_KEYWORDS or t.startswith(("#", "$")) or len(norm) < 2:
             continue
-        out.add(_norm_table(t))
+        out.add(norm)
     # Old-style comma joins: FROM A a, B b WHERE ...
-    for m in re.finditer(r"\bFROM\s+([A-Za-z_][\w$#.]*(?:\s+(?:AS\s+)?\w+)?(?:\s*,\s*[A-Za-z_][\w$#.]*(?:\s+(?:AS\s+)?\w+)?)+)", sql, re.I):
+    from_item = rf"{IDENT}(?:\s*\.\s*{IDENT})?(?:\s+(?:AS\s+)?\w+)?"
+    for m in re.finditer(rf"\bFROM\s+({from_item}(?:\s*,\s*{from_item})+)", sql, re.I):
         for part in m.group(1).split(",")[1:]:
             t = part.split()[0]
-            if t.lower() not in SQL_KEYWORDS and len(t) >= 2:
-                out.add(_norm_table(t))
+            norm = _norm_table(t)
+            if norm.lower() not in SQL_KEYWORDS and len(norm) >= 2:
+                out.add(norm)
     return out
 
 
@@ -53,41 +61,110 @@ def _join_path(a: str, b: str) -> str:
     return p if p != "/" or not (a or b) else "/"
 
 
-def map_java(rp: str, text: str, m: dict) -> None:
+def _java_declarations(text):
+    """Consume leading annotations and yield the remaining declaration with its source line."""
     lines = text.splitlines()
-    pending: list[str] = []
-    class_path = ""
-    current_class = ""
-    is_controller = False
+    pending = []
+    i = 0
+    annotation = re.compile(r"@(?!interface\b)[\w.]+")
+    tokens = re.compile(r'"(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)*\'|[()]')
+    while i < len(lines):
+        line = lines[i].strip()
+        i += 1
+        while (match := annotation.match(line)):
+            end = match.end()
+            rest = line[end:].lstrip()
+            if rest.startswith("("):
+                parts = [line[:end]]
+                depth = 0
+                while True:
+                    for token in tokens.finditer(rest):
+                        depth += (token[0] == "(") - (token[0] == ")")
+                        if depth == 0:
+                            break
+                    if depth == 0:
+                        parts.append(rest[:token.end()])
+                        rest = rest[token.end():].lstrip()
+                        break
+                    parts.append(rest)
+                    if i == len(lines):
+                        return
+                    rest = lines[i]
+                    i += 1
+                pending.append(" ".join(parts))
+            else:
+                pending.append(line[:end])
+            line = rest
+        if line:
+            yield i, line, pending
+            pending = []
+
+
+def _mapping_paths(args):
+    string = r'"(?:[^"\\]|\\.)*"'
+    paths = re.search(r'(?:\b(?:path|value)\s*=\s*|^\s*)(\{(?:[^}"]|%s)*\}|%s)' % (string, string), args)
+    if paths:
+        return [s[1:-1] for s in re.findall(string, paths[1])] or [""]
+    return [""]
+
+
+def map_java(rp: str, text: str, m: dict) -> None:
+    masked_braces = mask(text, strings=True).splitlines()
+    text = mask(text, strings=False)
+    # Stack items: [body_depth, entered_body, class_name, is_controller, class_paths, class_verbs]
+    class_stack: list[list] = []
     pkg = ""
-    for i, line in enumerate(lines, 1):
-        s = line.strip()
-        if s.startswith("package "):
-            pkg = s[8:].rstrip(";").strip()
-        if s.startswith("@"):
-            pending.append(s)
-            # Annotation alone on the line: keep collecting.
-            if not JAVA_CLASS.match(line):
-                continue
+    depth = 0
+    prev_line_idx = 0
+
+    def _sync_depth_to(target_line: int) -> None:
+        nonlocal depth, prev_line_idx
+        while prev_line_idx < target_line - 1 and prev_line_idx < len(masked_braces):
+            ln_m = masked_braces[prev_line_idx]
+            prev_line_idx += 1
+            for ch in ln_m:
+                if ch == "{":
+                    depth += 1
+                    for entry in class_stack:
+                        if not entry[1] and depth >= entry[0]:
+                            entry[1] = True
+                elif ch == "}":
+                    depth = max(0, depth - 1)
+                    while class_stack and class_stack[-1][1] and depth < class_stack[-1][0]:
+                        class_stack.pop()
+
+    for i, line, pending in _java_declarations(text):
+        _sync_depth_to(i)
+        if line.startswith("package "):
+            pkg = line[8:].rstrip(";").strip()
         cm = JAVA_CLASS.match(line)
-        if cm and not current_class:
-            current_class = cm.group(2)
-            fq = (pkg + "." if pkg else "") + current_class
-            m["symbols"][current_class].append({"file": rp, "line": i, "kind": cm.group(1), "fqn": fq})
+        if cm:
+            cname = cm.group(2)
+            fq = (pkg + "." if pkg else "") + cname
+            m["symbols"][cname].append({"file": rp, "line": i, "kind": cm.group(1), "fqn": fq})
             annos = " ".join(pending)
-            is_controller = "@RestController" in annos or "@Controller" in annos
+            is_ctrl = "@RestController" in annos or "@Controller" in annos
+            c_paths = [""]
+            c_verbs = ["ANY"]
             for a in pending:
                 sm = SPRING_MAP.search(a)
                 if sm and sm.group(1) == "Request" and sm.group(3):
-                    pm = ANNO_PATH.search(sm.group(3))
-                    class_path = pm.group(1) if pm else ""
+                    c_paths = _mapping_paths(sm.group(3))
+                    c_verbs = re.findall(r"\bRequestMethod\.(\w+)", sm.group(3)) or ["ANY"]
+            ws = re.search(r"@WebServlet\s*\((.*)\)", annos)
+            if ws:
+                ws_paths = _mapping_paths(ws.group(1))
+                if ws_paths == [""] and ws.group(1).strip():
+                    ws_paths = [ws.group(1).strip()[:80]]
+                for wsp in ws_paths:
+                    m["endpoints"].append({"method": "ANY", "path": wsp or "/" + cname, "handler": fq, "file": rp, "line": i, "stack": "servlet"})
             if "@Service" in annos:
                 m["services"].append({"class": fq, "file": rp, "line": i})
             if "@Entity" in annos:
                 tm = re.search(r"@Table\s*\(\s*name\s*=\s*\"(\w+)\"", annos)
                 en = re.search(r"@Entity\s*\(\s*(?:name\s*=\s*)?\"(\w+)\"", annos)
-                table = (tm.group(1) if tm else en.group(1) if en else current_class).upper()
-                m["entities"].append({"class": fq, "table": table, "file": rp, "line": i, "jpql": en.group(1) if en else current_class})
+                table = (tm.group(1) if tm else en.group(1) if en else cname).upper()
+                m["entities"].append({"class": fq, "table": table, "file": rp, "line": i, "jpql": en.group(1) if en else cname})
                 m["tables"][table].add(rp)
             if re.search(r"\b(implements\s+[\w, ]*\bJob\b|extends\s+QuartzJobBean)", line):
                 m["jobs"].append({"kind": "Quartz", "class": fq, "file": rp, "line": i, "schedule": ""})
@@ -95,11 +172,13 @@ def map_java(rp: str, text: str, m: dict) -> None:
                 m["listeners"].append({"kind": "JMS MessageListener", "class": fq, "file": rp, "line": i, "target": ""})
             if re.search(r"extends\s+(HttpServlet|Action|DispatchAction|ActionSupport)\b", line):
                 m["entrypoints"].append({"kind": "Servlet/Action 类", "class": fq, "file": rp, "line": i})
-            pending = []
+            class_stack.append([depth + 1, False, cname, is_ctrl, c_paths, c_verbs])
+            _sync_depth_to(i + 1)
             continue
-        if pending:
+        if pending and class_stack:
+            _, _, current_class, is_controller, class_paths, class_verbs = class_stack[-1]
             annos = " ".join(pending)
-            mm = JAVA_METHOD.match(line)
+            mm = JAVA_METHOD.match(line) if len(line) <= 2000 else None
             if mm:
                 method = mm.group(1)
                 if is_controller:
@@ -109,12 +188,13 @@ def map_java(rp: str, text: str, m: dict) -> None:
                             continue
                         verb = sm.group(1).upper()
                         args = sm.group(3) or ""
-                        pm = ANNO_PATH.search(args)
-                        sub = pm.group(1) if pm else ""
-                        if verb == "REQUEST":
-                            vm = re.search(r"RequestMethod\.(\w+)", args)
-                            verb = vm.group(1) if vm else "ANY"
-                        m["endpoints"].append({"method": verb, "path": _join_path(class_path, sub), "handler": "%s.%s" % (current_class, method), "file": rp, "line": i, "stack": "spring"})
+                        verbs = (re.findall(r"\bRequestMethod\.(\w+)", args) or class_verbs) if verb == "REQUEST" else [verb]
+                        for prefix in class_paths:
+                            for sub in _mapping_paths(args):
+                                for http_method in verbs:
+                                    m["endpoints"].append({"method": http_method, "path": _join_path(prefix, sub),
+                                                           "handler": "%s.%s" % (current_class, method), "file": rp,
+                                                           "line": i, "stack": "spring"})
                 sch = re.search(r"@Scheduled\s*\((.*)\)", annos)
                 if sch:
                     m["jobs"].append({"kind": "@Scheduled", "class": "%s.%s" % (current_class, method), "file": rp, "line": i, "schedule": sch.group(1)[:80]})
@@ -124,21 +204,23 @@ def map_java(rp: str, text: str, m: dict) -> None:
                 ws = re.search(r"@WebServlet\s*\((.*)\)", annos)
                 if ws:
                     m["endpoints"].append({"method": "ANY", "path": ws.group(1)[:80], "handler": current_class, "file": rp, "line": i, "stack": "servlet"})
-                pending = []
-            elif not s.startswith("@") and s and not s.startswith("//"):
-                pending = []
+        _sync_depth_to(i + 1)
+
     for t in _tables_in(_sql_strings(text)):
         m["tables"][t].add(rp)
 
 
 def _sql_strings(text: str) -> str:
-    """Concatenate string literals that look like SQL (ADO.NET / JDBC code)."""
-    lits = re.findall(r"\"((?:[^\"\\]|\\.)*)\"", text)
-    return "\n".join(l for l in lits if re.search(r"\b(select|insert|update|delete)\b", l, re.I))
+    """Concatenate string literals (including Java text blocks) that look like SQL."""
+    lits = [
+        g1 if g1 else g2
+        for g1, g2 in re.findall(r'"""((?:\\[\s\S]|(?!"")[^\\])*)"""|"((?:[^"\\\n]|\\.)*)"', text)
+    ]
+    return "\n".join(l for l in lits if re.search(r"\b(select|insert|update|delete|replace|merge)\b", l, re.I))
 
 
 def map_mybatis(rp: str, text: str, m: dict) -> None:
-    ns = re.search(r"<mapper[^>]*namespace\s*=\s*\"([^\"]+)\"", text)
+    ns = re.search(r"<mapper\b[^>]*\bnamespace\s*=\s*['\"]([^'\">]+)['\"]", text)
     if not ns:
         return
     stmts = []
@@ -183,8 +265,14 @@ def map_csharp(rp: str, text: str, m: dict) -> None:
         nm = re.match(r"namespace\s+([\w.]+)", s)
         if nm:
             ns = nm.group(1)
-        if s.startswith("[") and not CS_CLASS.match(line):
-            pending.append(s)
+        while s.startswith("["):
+            attr = re.match(r'\[(?:"[^"]*"|[^\]"])*\]', s)
+            if not attr:
+                break
+            pending.append(attr[0])
+            s = s[attr.end():].lstrip()
+            line = s
+        if not s:
             continue
         cm = CS_CLASS.match(line)
         if cm:
@@ -220,13 +308,13 @@ def map_csharp(rp: str, text: str, m: dict) -> None:
         if mm and current:
             annos = " ".join(pending)
             ret, meth = mm.group(1), mm.group(2)
-            if is_ctrl and (re.search(r"ActionResult|IHttpActionResult|IActionResult|JsonResult|HttpResponseMessage|ViewResult", ret)
+            if is_ctrl and not re.search(r"\bNonAction(?:Attribute)?\b", annos) and (re.search(r"ActionResult|IHttpActionResult|IActionResult|JsonResult|HttpResponseMessage|ViewResult", ret)
                             or re.search(r"\[Http(Get|Post|Put|Delete|Patch)\b", annos)):  # ASP.NET Core actions returning their own types
                 verb = re.search(r"\[Http(Get|Post|Put|Delete|Patch)", annos)
                 route = re.search(r"\[(?:Route|Http\w+)\(\s*\"([^\"]*)\"", annos)
                 ctrl = current[:-10] if current.endswith("Controller") else current
                 path = route.group(1) if route else (route_prefix if verb and route_prefix else route_prefix + "/" + meth if route_prefix else "/%s/%s" % (ctrl, meth))  # [HttpGet] with no template: the controller's route
-                if route and route_prefix and not path.startswith("~"):
+                if route and route_prefix and not path.startswith(("~", "/")):
                     path = route_prefix + "/" + path
                 m["endpoints"].append({"method": verb.group(1).upper() if verb else "ANY", "path": "/" + path.lstrip("~/"), "handler": "%s.%s" % (current, meth), "file": rp, "line": i, "stack": "aspnet"})
             if "[OperationContract" in annos or "[WebMethod" in annos:
@@ -274,6 +362,12 @@ def map_file(rp: str, name: str, suf: str, text: str | None) -> dict:
         part = parse(rp, text)
         m["diagnostics"].extend(part["diagnostics"])
         m["endpoints"].extend(part["endpoints"])
+        for tbl in part.get("tables", []):
+            table = _norm_table(tbl["name"])
+            m["tables"][table].add(rp)
+            m["db_objects"].append({"kind": tbl.get("kind", "TABLE"), "name": table, "file": rp, "line": tbl.get("line", 0)})
+            if tbl.get("class"):
+                m["entities"].append({"class": tbl["class"], "table": table, "file": rp, "line": tbl.get("line", 0)})
         for cls in part["classes"]:
             for name, methods in cls["methods"].items():
                 for method in methods:
@@ -282,7 +376,7 @@ def map_file(rp: str, name: str, suf: str, text: str | None) -> dict:
                     for sql in method["python_sql"]:
                         for table in _tables_in(sql["sql"]):
                             m["tables"][table].add(rp)
-                        ddl = re.match(r"\s*CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([A-Za-z_]\w*)", sql["sql"], re.I)
+                        ddl = re.match(rf"\s*CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:{IDENT}\s*\.\s*)*({IDENT})", sql["sql"], re.I)
                         if ddl:
                             table = _norm_table(ddl.group(1))
                             m["tables"][table].add(rp)
@@ -310,11 +404,41 @@ def map_file(rp: str, name: str, suf: str, text: str | None) -> dict:
         if (name.startswith(("application", "bootstrap", "appsettings", "web.config", "app.config", "jdbc", "db", "datasource"))
                 and suf in (".properties", ".yml", ".yaml", ".config", ".json", ".xml")):
             m["configs"].append(rp)
-    from .symbols import meaningful
-    m["symbols"] = {k: v for k, v in m["symbols"].items() if meaningful(k)}
     m["tables"] = {k: sorted(v) for k, v in m["tables"].items()}
-    m["symbols"] = dict(m["symbols"])
+    m["symbols"] = {k: v for k, v in m["symbols"].items() if meaningful(k)}
     return m
+
+
+def _valid_map_part(part) -> bool:
+    if not isinstance(part, dict):
+        return False
+    for key in LIST_KEYS:
+        rows = part.get(key)
+        item_type = str if key == "configs" else dict
+        if not isinstance(rows, list) or not all(isinstance(row, item_type) for row in rows):
+            return False
+    required = {"endpoints": ("method", "path", "handler", "stack"), "entrypoints": ("kind", "class"),
+                "jobs": ("kind", "class"), "listeners": ("kind", "class"), "services": ("class",),
+                "entities": ("class", "table"), "data_access": ("kind", "namespace"), "db_objects": ("kind", "name")}
+    for key, fields in required.items():
+        for row in part[key]:
+            if not all(isinstance(row.get(field), str) for field in ("file", *fields)):
+                return False
+            if key != "data_access" and not isinstance(row.get("line"), int):
+                return False
+    for row in part["data_access"]:
+        statements = row.get("statements")
+        if not isinstance(statements, list) or not all(isinstance(st, dict) and isinstance(st.get("id"), str)
+                                                        and isinstance(st.get("tables"), list) for st in statements):
+            return False
+    for key, item_type in (("tables", str), ("symbols", dict)):
+        groups = part.get(key)
+        if not isinstance(groups, dict) or not all(
+            isinstance(rows, list) and all(isinstance(row, item_type) for row in rows)
+            for rows in groups.values()
+        ):
+            return False
+    return True
 
 
 def build_map(root: Path, cache=None) -> dict:
@@ -328,7 +452,12 @@ def build_map(root: Path, cache=None) -> dict:
             continue
         rp = rel(root, p)
         if cache is not None:
-            part = cache.get("map", rp, p, lambda text: map_file(rp, p.name, suf, text))
+            try:
+                part = cache.get("map-v2", rp, p, lambda text: map_file(rp, p.name, suf, text))
+            except (ValueError, TypeError):
+                part = None
+            if not _valid_map_part(part):
+                part = map_file(rp, p.name, suf, read_text(p))
         else:
             part = map_file(rp, p.name, suf, read_text(p))
         if not part:
@@ -347,7 +476,7 @@ def build_map(root: Path, cache=None) -> dict:
         m["entities"] = [e for e in m["entities"] if not e.get("override")]
     struts_supplement(root, m, cache)
     m["tables"] = {k: sorted(v) for k, v in sorted(tables.items())}
-    m["symbols"] = {k: v for k, v in sorted(symbols.items())}
+    m["symbols"] = {k: v for k, v in sorted(symbols.items()) if meaningful(k)}
     return m
 
 
@@ -394,7 +523,7 @@ def struts_supplement(root: Path, m: dict, cache=None) -> None:
                                  "handler": cls + "." + method, "file": rp, "line": 0, "stack": "struts",
                                  "registration": "Struts XML action: " + rp,
                                  "limitations": ["HTTP verb and action extension depend on runtime Struts configuration"]})
-    if not configs and not parsed_xml:
+    if not parsed_xml and not diagnostics:
         return
     m["endpoints"] = [e for e in m["endpoints"] if not (e.get("stack") == "struts" and e["file"] in parsed_xml)] + explicit
     seen = {(e["handler"], e["file"]) for e in m["endpoints"]}

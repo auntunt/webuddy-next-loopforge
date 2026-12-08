@@ -17,14 +17,17 @@ SQL, and background work started from main (`go pkg.Func(...)`) or cron (`AddFun
 from __future__ import annotations
 
 import re
+from collections import Counter
 from pathlib import Path
 
 from . import domains as dommod
 from .fsutil import read_text
 from .symbols import meaningful
 
-FUNC = re.compile(r"^func\s*(?:\(\s*(\w+)?\s*\*?\s*(\w+)(?:\[[^\]]*\])?\s*\)\s*)?(\w+)\s*(?:\[[^\]]*\])?\s*\(", re.M)
-TYPE = re.compile(r"^(?:type\s+|[ \t]+)(\w+)(?:\[[^\]\n]*\])?\s+(struct|interface)\s*\{", re.M)
+GENERIC = r"(?:\[(?:[^\]\[\n]|\[[^\]\n]*\])*\])?"
+FUNC = re.compile(rf"^func[ \t]*(?:\([ \t]*(?:(\w+)[ \t]+)?(?:\*[ \t]*)?(\w+){GENERIC}[ \t]*\)[ \t]*)?"
+                  rf"(\w+){GENERIC}[ \t]*\(", re.M)
+TYPE = re.compile(rf"^(?:type[ \t]+|[ \t]+)(\w+){GENERIC}[ \t]+(struct|interface)[ \t]*\{{", re.M)
 IMPORT_ONE = re.compile(r"^import\s+(?:([\w.]+)\s+)?\"([^\"]+)\"", re.M)
 IMPORT_BLOCK = re.compile(r"^import\s*\((.*?)^\)", re.M | re.S)
 BUILTIN = {"string", "int", "int8", "int16", "int32", "int64", "uint", "uint8", "uint16", "uint32", "uint64", "float32", "float64",
@@ -45,9 +48,11 @@ ROUTE = re.compile(r"\b(\w+)\s*\.\s*(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS|Any|
 # Route/Group take a func literal whose parameter receives the path prefix.
 ROUTE_CHI = re.compile(r"\b(\w+)\s*\.\s*(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS|Any|Handle|HandleFunc|"
                        r"Get|Post|Put|Delete|Patch|Head|Options|Method)\s*\(")
-CHI_CALL = re.compile(r"\b(\w+)\s*\.\s*(Route|Group)\s*\(\s*(?:\"([^\"]*)\"\s*,\s*)?func\s*\(\s*(\w+)")
+# The mask preserves quote delimiters and offsets; recover literal values from the source.
+PATH_LITERAL = r'["`]([^"`]*)["`]'
+CHI_CALL = re.compile(rf"\b(\w+)\s*\.\s*(Route|Group)\s*\(\s*(?:{PATH_LITERAL}\s*,\s*)?func\s*\(\s*(\w+)")
 CHI_VERBS = {"Get", "Post", "Put", "Delete", "Patch", "Head", "Options", "Method"}
-GROUP = re.compile(r"\b(\w+)\s*:?=\s*(\w+)\s*\.\s*Group\s*\(\s*\"([^\"]*)\"")
+GROUP = re.compile(rf"\b(\w+)\s*:?=\s*(\w+)\s*\.\s*Group\s*\(\s*{PATH_LITERAL}")
 
 
 # ---------------------------------------------------------------- parsing (per file, cacheable)
@@ -65,19 +70,28 @@ def _close(text: str, i: int, o: str = "(", c: str = ")") -> int:
 
 
 def _split(s: str) -> list:
-    out, cur, depth = [], "", 0
-    for ch in s:
-        if ch in "([{":
+    out, start, depth = [], 0, 0
+    quote = ""
+    escaped = False
+    for i, ch in enumerate(s):
+        if quote:
+            if escaped:
+                escaped = False
+            elif quote != "`" and ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = ""
+        elif ch in ('"', "'", "`"):
+            quote = ch
+        elif ch in "([{":
             depth += 1
         elif ch in ")]}":
             depth -= 1
-        if ch == "," and depth == 0:
-            out.append(cur)
-            cur = ""
-        else:
-            cur += ch
-    if cur.strip():
-        out.append(cur)
+        elif ch == "," and depth == 0:
+            out.append(s[start:i])
+            start = i + 1
+    if s[start:].strip():
+        out.append(s[start:])
     return out
 
 
@@ -137,9 +151,11 @@ def _locals(masked: str) -> dict:
         out.setdefault(v, ("type", t))
     for v, t in re.findall(r"\b(\w+)\s*:?=\s*new\(\s*([\w.]+)\s*\)", masked):
         out.setdefault(v, ("type", t))
-    for v, f in re.findall(r"\b(\w+)(?:\s*,\s*\w+)*\s*:=\s*([A-Za-z_]\w*(?:\.\w+)?)\s*\(", masked):
-        if v != "_" and f.split(".")[-1] not in KEYWORDS:
-            out.setdefault(v, ("call", f))
+    if ":=" in masked:
+        call = r"(?:^|[;{]|\b(?:if|for|switch)\b)[ \t]*(\w+)(?:[ \t]*,[ \t]*\w+)*[ \t]*:=[ \t]*([A-Za-z_]\w*(?:\.\w+)?)[ \t]*\("
+        for v, f in re.findall(call, masked, re.M):
+            if v != "_" and f.split(".")[-1] not in KEYWORDS:
+                out.setdefault(v, ("call", f))
     return {k: v for k, v in out.items() if k not in KEYWORDS and k != "_"}
 
 
@@ -190,7 +206,7 @@ def parse(rp: str, text: str) -> list:
     cmasked = mask(text, strings=False)
     lines = text.splitlines()
     pm = re.search(r"^\s*package\s+(\w+)", masked, re.M)
-    pkg = pm.group(1) if pm else "main"
+    pkg = pm.group(1) if pm else ""
     d = rp.rsplit("/", 1)[0] if "/" in rp else ""
     base = {"lang": "go", "gopkg": pkg, "godir": d, "file": rp, "head": "", "annos": ""}
     pc = dict(base, name="", kind="package", line=1, fields={}, methods={}, bases=[], comment="", goimports=imports(cmasked))
@@ -209,8 +225,10 @@ def parse(rp: str, text: str) -> list:
             ps.setdefault(rv, rt)
         doc = _comment_above(lines, line)
         doc = re.sub(r"^%s\b[\s:：-]*" % re.escape(name), "", doc).strip()  # Go doc comments open with the name
+        nl = masked.find("\n", pcl)
+        ret_end = bs if bs > 0 else (nl if nl >= 0 else len(masked))
         meth = {"name": name, "class": rt or "", "file": rp, "line": line, "params": ps, "annos": "", "comment": doc,
-                "ret": _results(masked[pcl + 1: bs if bs > 0 else masked.find("\n", pcl)])}
+                "ret": _results(masked[pcl + 1:ret_end])}
         if bs > 0:
             be = _close(masked, bs, "{", "}")
             if be < 0:
@@ -266,8 +284,11 @@ def go_modules(root: Path) -> dict:
         if p.name == "go.mod":
             mm = re.search(r"^module\s+(\S+)", read_text(p) or "", re.M)
             if mm:
-                d = rel(root, p.parent)
-                out[mm.group(1)] = "" if d in (".", "") else d
+                try:
+                    d = rel(root, p.parent)
+                except (ValueError, RuntimeError, OSError):
+                    continue
+                out[mm.group(1).strip('"')] = "" if d in (".", "") else d
     return out
 
 
@@ -326,12 +347,20 @@ def link(classes: dict, root: Path) -> dict:
     mods = go_modules(root)
     pkg_of = {}
     for c in frags:
-        if c["kind"] == "package":
+        if c["kind"] == "package" and c["gopkg"]:
             pkg_of.setdefault(c["godir"], c["gopkg"])
+    for c in frags:
+        pkg_of.setdefault(c["godir"], "main")
     seen = {}
     for d, p in pkg_of.items():
         seen.setdefault(p, []).append(d)
     gname = {d: (p if len(seen[p]) == 1 else (d or p)) for d, p in pkg_of.items()}
+
+    while len(set(gname.values())) < len(gname):
+        counts = Counter(gname.values())
+        for d, key in gname.items():
+            if counts[key] > 1:
+                gname[d] = d or "."
 
     def dir_of(path: str) -> str | None:
         for mp, md in sorted(mods.items(), key=lambda x: -len(x[0])):
@@ -344,21 +373,22 @@ def link(classes: dict, root: Path) -> dict:
     files: dict = {}
     for c in frags:
         d = c["godir"]
+        pkg = c["gopkg"] or pkg_of[d]
         if c["kind"] == "package":
-            key = gname.get(d, c["gopkg"])
+            key = gname[d]
             al = {}
             for a, p in c.get("goimports") or []:
                 dd = dir_of(p)
                 if dd is not None and dd in gname and a not in ("_", "."):
                     al[a or pkg_of[dd]] = gname[dd]
-            al[c["gopkg"]] = key
+            al[pkg] = key
             files[c["file"]] = {"dir": d, "pkg": key, "aliases": al}
         else:
-            key = "%s.%s" % (gname.get(d, c["gopkg"]), c["name"])
+            key = "%s.%s" % (gname[d], c["name"])
         o = owners.get(key)
         if o is None:
-            o = owners[key] = dict(c, name=key, fields=dict(c["fields"]), methods={}, bases=list(c["bases"]),
-                                   fqn=(d.replace("/", ".") + "." if d else "") + (c["name"] or c["gopkg"]), short=c["name"] or c["gopkg"])
+            o = owners[key] = dict(c, gopkg=pkg, name=key, fields=dict(c["fields"]), methods={}, bases=list(c["bases"]),
+                                   fqn=(d.replace("/", ".") + "." if d else "") + (c["name"] or pkg), short=c["name"] or pkg)
             o.pop("goimports", None)
         elif c["kind"] != "type" and o["kind"] in ("type", "package") and c["kind"] != "package":
             o.update(kind=c["kind"], file=c["file"], line=c["line"], comment=c["comment"])
@@ -472,92 +502,109 @@ def map_go(rp: str, text: str, m: dict) -> None:
     for t in mapmod._tables_in("\n".join(x for x in lits if SQL_TEXT.match(x))):
         if not CATALOG.match(t):
             m["tables"][t].add(rp)
-    # Routes: gin/net-http `x.GET("/p", h)`; files importing go-chi/chi also
-    # match lowercase verbs and r.Method(verb, ...). chi `x.Route("/p",
-    # func(r chi.Router){...})` scopes a path prefix and `x.Group(func...)`
-    # only middleware, in both cases for the literal's parameter name.
+    # Routes: gin/echo/fiber/net-http/chi `x.GET("/p", h)`, `x.Get("/p", h)`.
     rx = ROUTE_CHI
+
+    def add_route(rm, args, local, line_no, tail_line=""):
+        if len(args) < 2:
+            return
+        raw = rm.group(2)
+        verb = raw.upper()
+
+        def literal(arg):
+            arg = arg.strip()
+            return arg[1:-1] if len(arg) >= 2 and arg[0] in ('"', "`") and arg[-1] == arg[0] else None
+
+        if verb == "METHOD" or (verb == "HANDLE" and len(args) >= 3):
+            method = literal(args[0])
+            if method is None or len(args) < 3:
+                return
+            verb, args = method.upper(), args[1:]
+        route = literal(args[0])
+        if route is None:
+            return
+        handler = args[-1].strip()
+        if handler.startswith("func"):
+            handler = "inline_%d" % line_no
+        elif not re.fullmatch(r"[A-Za-z_][\w.]*", handler):
+            if raw == "Handle":
+                handler = "handler_%d" % line_no
+            else:
+                return
+        if verb in ("ANY", "HANDLEFUNC", "HANDLE"):
+            verb = "ANY"
+        methods_m = re.search(r'\.Methods\(([^)]*)\)', tail_line)
+        if methods_m:
+            verb = ",".join(re.findall(r'"([A-Z]+)"', methods_m.group(1))) or verb
+        if "." not in handler:
+            handler = f"{pkg}.{handler}"
+        if raw in ("Handle", "HandleFunc") and re.match(r"^[A-Z]+ /", route):
+            verb, route = route.split(" ", 1)
+        path = mapmod._join_path(local.get(rm.group(1), ""), route)
+        stack = "net/http" if raw in ("HandleFunc", "Handle") else ("chi" if raw in CHI_VERBS else "gin")
+        m["endpoints"].append({"method": verb, "path": path, "handler": handler, "file": rp,
+                               "line": line_no, "stack": stack})
 
     def scan_routes(start: int, end: int, local: dict, depth: int) -> None:
         i = start
         while i < end:
-            j = cm.find("\n", i, end)
+            j = masked.find("\n", i, end)
             if j < 0:
                 j = end
-            ln = cm[i:j]
-            line_no = cm.count("\n", 0, i) + 1
-            call = CHI_CALL.search(ln)
-            if call and depth < 8:
-                ob = masked.find("{", i + call.end(), end)
-                cb = _close(masked, ob, "{", "}") if 0 <= ob < end else -1
-                if cb > ob >= 0 and cb <= end:
+            ln = masked[i:j]
+            original = cm[i:j]
+            line_no = masked.count("\n", 0, i) + 1
+            matches = sorted((mt for pattern in (GROUP, CHI_CALL, rx) for mt in pattern.finditer(ln)),
+                             key=lambda mt: mt.start())
+            for match in matches:
+                if match.re is rx:
+                    opening = match.end() - 1
+                    closing = _close(masked, i + opening)
+                    if closing >= 0:
+                        args_str = cm[i + opening + 1:closing]
+                        tail_end = masked.find("\n", closing)
+                        tail_line = cm[closing:tail_end if tail_end >= 0 else len(cm)]
+                    else:
+                        args_str = original[opening + 1:]
+                        tail_line = ""
+                    add_route(match, _split(args_str), local, line_no, tail_line)
+                elif match.re is GROUP:
+                    prefix = original[match.start(3):match.end(3)]
+                    local[match[1]] = mapmod._join_path(local.get(match[2], ""), prefix)
+                elif depth < 8:
+                    ob = masked.find("{", i + match.end(), end)
+                    cb = _close(masked, ob, "{", "}") if ob >= 0 else -1
+                    if ob < 0 or cb <= ob or cb > end:
+                        continue
                     sub = dict(local)
-                    sub[call.group(4)] = (mapmod._join_path(local.get(call.group(1), ""), call.group(3))
-                                          if call.group(3) else local.get(call.group(1), ""))
+                    prefix = original[match.start(3):match.end(3)] if match[3] is not None else ""
+                    parent = local.get(match[1], "")
+                    sub[match[4]] = mapmod._join_path(parent, prefix) if prefix else parent
                     scan_routes(ob + 1, cb, sub, depth + 1)
                     i = cb + 1
-                    continue
-            gm = GROUP.search(ln)
-            if gm:
-                local[gm.group(1)] = mapmod._join_path(local.get(gm.group(2), ""), gm.group(3)) if gm.group(3) else local.get(gm.group(2), "")
-            rm = rx.search(ln)
-            i = j + 1
-            if not rm:
-                continue
-            line_start = j - len(ln)
-            k = line_start + ln.find("(", rm.end() - 1)
-            e = _close(masked, k)
-            args = _split(cm[k + 1:e] if e > k else cm[k + 1:j])
-            if not args:
-                continue
-            raw = rm.group(2)
-            verb = raw.upper()
-            a0 = args[0].strip()
-            if verb == "METHOD":
-                if len(args) < 3 or not a0.startswith('"'):
-                    continue
-                verb, args, a0 = a0.strip('"').upper(), args[1:], args[1].strip()
-            elif verb == "HANDLE" and len(args) >= 3 and a0.startswith('"'):
-                verb, args = a0.strip('"').upper(), args[1:]
-                a0 = args[0].strip()
-            if not a0.startswith('"') or len(args) < 2:
-                continue
-            if verb in ("ANY", "HANDLEFUNC", "HANDLE"):
-                verb = "ANY"
-            handler = args[-1].strip()
-            if handler.startswith("func"):
-                handler = "inline_%d" % line_no
-            elif not re.match(r"^[A-Za-z_][\w.]*$", handler):
-                if raw == "Handle":
-                    handler = "handler_%d" % line_no
-                else:
-                    continue
-            methods = re.search(r'\.Methods\(([^)]*)\)', ln)
-            if methods:
-                verb = ",".join(re.findall(r'"([A-Z]+)"', methods.group(1))) or verb
-            if "." not in handler:
-                handler = "%s.%s" % (pkg, handler)
-            raw_path = a0.strip('"')
-            if raw in ("Handle", "HandleFunc") and re.match(r"^[A-Z]+ /", raw_path):
-                verb, raw_path = raw_path.split(" ", 1)
-            path = mapmod._join_path(local.get(rm.group(1), ""), raw_path)
-            stack = "net/http" if raw == "HandleFunc" else ("chi" if raw in CHI_VERBS else "gin")
-            m["endpoints"].append({"method": verb, "path": path, "handler": handler, "file": rp,
-                                   "line": line_no, "stack": stack})
+                    break
+            else:
+                i = j + 1
 
-    for fm in FUNC.finditer(cm):
+    for fm in FUNC.finditer(masked):
         name = fm.group(3)
-        line = cm.count("\n", 0, fm.start()) + 1
+        fn_line = masked.count("\n", 0, fm.start()) + 1
         if meaningful(name):
-            m["symbols"][name].append({"file": rp, "line": line, "kind": "function", "fqn": pkg + "." + name})
+            m["symbols"][name].append({"file": rp, "line": fn_line, "kind": "function", "fqn": pkg + "." + name})
         if pkg == "main" and name == "main" and not fm.group(2):
-            m["endpoints"].append({"kind": "cli", "method": "CLI", "path": str(Path(rp).parent) if "/" in rp else "main",
-                                   "handler": "main.main", "file": rp, "line": line, "stack": "go-main"})
+            m["endpoints"].append({
+                "kind": "cli", "method": "CLI",
+                "path": str(Path(rp).parent) if "/" in rp else "main",
+                "handler": "main.main", "file": rp, "line": fn_line, "stack": "go-main",
+            })
         if name == "ServeHTTP" and fm.group(2):
-            m["endpoints"].append({"kind": "entrypoint", "method": "ANY", "path": "<dispatcher:" + fm.group(2) + ">",
-                                   "handler": fm.group(2) + ".ServeHTTP", "file": rp, "line": line, "stack": "net/http"})
-        po = cm.find("(", fm.end() - 1)
-        pcl = _close(cm, po)
+            m["endpoints"].append({
+                "kind": "entrypoint", "method": "ANY",
+                "path": "<dispatcher:" + fm.group(2) + ">",
+                "handler": fm.group(2) + ".ServeHTTP", "file": rp, "line": fn_line, "stack": "net/http",
+            })
+        po = fm.end() - 1
+        pcl = _close(masked, po)
         bs = _body_start(masked, pcl + 1) if pcl > 0 else -1
         be = _close(masked, bs, "{", "}") if bs > 0 else -1
         if be < 0:

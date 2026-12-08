@@ -45,19 +45,26 @@ def status_of(reg: dict, pid: str) -> str:
 # ---- reading --------------------------------------------------------------------------
 def read(root: Path, pids: list[str], budget: int = 30000) -> str:
     """Pages exactly as they are on disk. Whole pages; what does not fit is listed, not cut."""
-    reg = kb.load_registry(root)
+    reg = None
     out, used, rest = [], 0, []
+    included = False
     for pid in dict.fromkeys(pids):
-        p = kb.page_path(root, pid) if (pid == "index" or ":" in pid) else kb.kdir(root) / pid
-        if not p.exists():
-            out.append("<!-- %s：没有这个知识页 -->" % pid)
+        try:
+            p = kb.page_path(root, pid) if (pid == "index" or ":" in pid) else kb.kdir(root) / pid
+            text = kb._read_page(root, p)
+        except UnicodeDecodeError:
+            raise
+        except (KeyError, OSError, ValueError, RuntimeError):
+            out.append("<!-- %s：没有这个知识页或路径被拒绝 -->" % pid)
             continue
-        text = p.read_text(encoding="utf-8")
+        if reg is None:
+            reg = kb.load_registry(root)
         head = "<!-- 知识页 %s · %s · %s -->" % (pid, status_of(reg, pid) if pid in reg else "自由页", p.relative_to(root).as_posix())
-        if out and used + len(text) > budget:
+        if included and used + len(text) > budget:
             rest.append("%s（%s，%d 字）" % (pid, p.relative_to(root).as_posix(), len(text)))
             continue
         out += [head, text.rstrip("\n"), ""]
+        included = True
         used += len(text)
     if rest:
         out.append("<!-- 超出预算未展开（原文未截断，需要时再按 id 读取）：%s -->" % "、".join(rest))
@@ -128,19 +135,33 @@ def _cells(line: str) -> list[str]:
     return [c.strip() for c in re.split(r"(?<!\\)\|", s[1:-1])]
 
 
+def _question_header(lines):
+    """Locate the table header and the question column in either table format."""
+    for i, line in enumerate(lines[:-1]):
+        cells = _cells(line)
+        if len(cells) < 4 or cells[0] not in ("问题", "#", "编号"):
+            continue
+        divider = _cells(lines[i + 1])
+        if len(divider) == len(cells) and all(re.fullmatch(r":?-+:?", c) for c in divider):
+            return i, int(cells[0] in ("#", "编号") and len(cells) >= 5)
+    return -1, 0
+
+
 def questions(root: Path) -> list[dict]:
     """Rows of open-questions.md, numbered in file order (#1 is the first row; rows are only ever appended)."""
     p = _qpath(root)
     if not p.exists():
         return []
     out, n = [], 0
-    for i, line in enumerate(p.read_text(encoding="utf-8").splitlines()):
-        c = _cells(line)
-        if len(c) < 4 or c[0] in ("问题", "") or set(c[0]) <= set("-: "):
+    lines = p.read_text(encoding="utf-8").splitlines()
+    header, offset = _question_header(lines)
+    for i, line in enumerate(lines):
+        c = _cells(line)[offset:]
+        if i == header or len(c) < 4 or not c[0] or set(c[0]) <= set("-: "):
             continue
         n += 1
         ans = c[3]
-        out.append({"n": n, "line": i, "question": c[0], "pages": re.findall(r"(?:dom|flow|tbl|mod):[\w.\-一-鿿]+|\bindex\b", c[1]),
+        out.append({"n": n, "line": i, "question": c[0], "pages": re.findall(r"(?:dom|flow|tbl|mod):[\w./\-一-鿿]+|\bindex\b", c[1]),
                     "pages_text": c[1], "who": c[2], "answer": ans, "open": not ans.startswith("已答复")})
     return out
 
@@ -152,16 +173,30 @@ def _esc(s: str) -> str:
 def ask(root: Path, question: str, pages: list[str], who: str = "", by: str = "agent") -> int:
     """Append a question for the business side; returns its number. Same open question twice is not added again."""
     question = _esc(question)
-    for q in questions(root):
-        if q["open"] and q["question"] == question:
-            return q["n"]
     p = _qpath(root)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    text = p.read_text(encoding="utf-8") if p.exists() else kb.FREE_PAGES[QFILE]
-    row = "| %s | %s | %s | 未答复（%s 提出，%s） |" % (question, "、".join(pages) or "—", _esc(who) or "待指定", _esc(by), time.strftime("%Y-%m-%d"))
-    p.write_text(text.rstrip("\n") + "\n" + row + "\n", encoding="utf-8")
+    with kb._Lock(tmh_dir(root) / "cache" / "kb.lock"):
+        qs = questions(root)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        contents = p.read_text(encoding="utf-8") if p.exists() else kb.FREE_PAGES[QFILE]
+        lines = contents.splitlines()
+        _, offset = _question_header(lines)
+        for q in qs:
+            if q["open"] and q["question"] == question:
+                new = [pid for pid in dict.fromkeys(pages) if pid not in q["pages"]]
+                if new:
+                    cells = _cells(lines[q["line"]])
+                    links = q["pages_text"]
+                    cells[offset + 1] = "、".join(([links] if links not in ("", "—") else []) + new)
+                    lines[q["line"]] = "| " + " | ".join(cells) + " |"
+                    kb._atomic_text(p, "\n".join(lines) + "\n")
+                return q["n"]
+        n = len(qs) + 1
+        cells = [question, "、".join(dict.fromkeys(pages)) or "—", _esc(who) or "待指定",
+                 "未答复（%s 提出，%s）" % (_esc(by), time.strftime("%Y-%m-%d"))]
+        if offset:
+            cells.insert(0, str(n))
+        kb._atomic_text(p, contents.rstrip("\n") + "\n| " + " | ".join(cells) + " |\n")
     activity.log(root, "question", question, detail="涉及：%s；要问：%s" % ("、".join(pages) or "—", who or "待指定"))
-    n = len(questions(root))
     _event(root, "ask", n=n, question=question, by=by, who=who)
     return n
 
@@ -170,46 +205,50 @@ def answer(root: Path, n: int, text: str, by: str) -> dict:
     """Record a person's answer verbatim: in the question row and on every page it concerns; queue those pages for revision."""
     if not by or by == "agent":
         raise ValueError("答复要记在具体的人名下（--who 姓名）")
-    qs = questions(root)
-    q = next((x for x in qs if x["n"] == n), None)
-    if not q:
-        raise KeyError("没有第 %d 个问题" % n)
-    day = time.strftime("%Y-%m-%d")
-    p = _qpath(root)
-    lines = p.read_text(encoding="utf-8").splitlines()
-    c = _cells(lines[q["line"]])
-    c[3] = "已答复（%s，%s）：%s" % (_esc(by), day, _esc(text))
-    lines[q["line"]] = "| " + " | ".join(c) + " |"
-    p.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    entry = "- %s %s 答复（问题 #%d：%s）：\n\n  %s\n" % (day, by, n, q["question"], text.strip().replace("\n", "\n  "))
-    written = []
     with kb._Lock(tmh_dir(root) / "cache" / "kb.lock"):
+        q = next((x for x in questions(root) if x["n"] == n), None)
+        if not q:
+            raise KeyError("没有第 %d 个问题" % n)
+        day = time.strftime("%Y-%m-%d")
+        p = _qpath(root)
+        lines = p.read_text(encoding="utf-8").splitlines()
+        cells = _cells(lines[q["line"]])
+        _, offset = _question_header(lines)
+        cells[offset + 3] = "已答复（%s，%s）：%s" % (_esc(by), day, _esc(text))
+        lines[q["line"]] = "| " + " | ".join(cells) + " |"
+        entry = "- %s %s 答复（问题 #%d：%s）：\n\n  %s\n" % (day, by, n, q["question"], text.strip().replace("\n", "\n  "))
         reg = kb.load_registry(root)
-        for pid in q["pages"]:
+        updates = {}
+        for pid in dict.fromkeys(q["pages"]):
             pp = kb.page_path(root, pid)
-            if not pp.exists():
-                continue
-            t = pp.read_text(encoding="utf-8")
-            if ANSWER_HEAD in t:
-                t = t.rstrip("\n") + "\n" + entry
-            else:
+            t = kb._read_page(root, pp)
+            headings = [(i, title) for i, level, title in kb._headings(t) if level == 2]
+            section = next((i for i, title in headings if title == "业务方答复"), None)
+            if section is None:
                 t = t.rstrip("\n") + "\n\n" + ANSWER_HEAD + "\n\n" + "（业务方的原话，修订页面时据此改正文和【待确认】标记；本节保留，不要改写。）\n\n" + entry
-            pp.write_text(t, encoding="utf-8")
+            else:
+                end = next((i for i, _ in headings if i > section), None)
+                parts = t.splitlines(keepends=True)
+                if entry not in "".join(parts[section + 1:end]):
+                    tail = "".join(parts[end:]) if end is not None else ""
+                    t = "".join(parts[:end]).rstrip("\n") + "\n" + entry + ("\n" if tail else "") + tail
+            updates[pid] = (pp, t)
             r = reg.setdefault(pid, {"status": kb.STATUS_NEW, "scope": "答复"})
             r["revise"] = "问题 #%d 已答复" % n
             r["pinned"] = True
-            written.append(pid)
-        kb.save_registry(root, reg)
+        for pp, updated in updates.values():
+            kb._publish_page(root, pp, updated)
+        kb.save_registry(root, reg, _atomic=True)
+        kb._atomic_text(p, "\n".join(lines) + "\n")
     activity.log(root, "decision", "%s 答复了问题 #%d" % (by, n), detail="%s\n\n%s" % (q["question"], text))
     _event(root, "answer", n=n, question=q["question"], by=by)
-    return {"n": n, "pages": written}
+    return {"n": n, "pages": list(updates)}
 
 
 def stats(root: Path) -> dict:
     qs = questions(root)
     reg = kb.load_registry(root)
-    t = _tlog(root)
-    rows = [json.loads(x) for x in t.read_text(encoding="utf-8").splitlines() if x.strip()] if t.exists() else []
+    rows = _jsonl(root, "triage.jsonl")
     return {"questions_open": sum(q["open"] for q in qs), "questions_answered": sum(not q["open"] for q in qs),
             "confirmed": sum(1 for r in reg.values() if r.get("status") == kb.STATUS_OK and not r.get("stale")),
             "revise": sum(1 for r in reg.values() if r.get("revise")),
@@ -289,15 +328,20 @@ def choose(conf: dict, state: str, question: str, options: list[str]) -> dict:
     idx = LETTERS.index(m.group(0)) if m and LETTERS.index(m.group(0)) < len(opts) else None
     probs = None
     lp = ((ch.get("logprobs") or {}).get("content") or [{}])[0].get("top_logprobs") or []
-    if lp:
-        w = [0.0] * len(opts)
-        for t in lp:
-            k = (t.get("token") or "").strip().upper()
-            if len(k) == 1 and k in LETTERS[:len(opts)]:
-                w[LETTERS.index(k)] = max(w[LETTERS.index(k)], math.exp(t.get("logprob", -99)))
-        if sum(w):
-            probs = [x / sum(w) for x in w]
-            idx = max(range(len(opts)), key=lambda i: probs[i])
+    scores = {}
+    for token in lp:
+        letter = (token.get("token") or "").strip().upper()
+        score = token.get("logprob")
+        if len(letter) == 1 and letter in LETTERS[:len(opts)] and isinstance(score, (int, float)) and math.isfinite(score):
+            scores[letter] = max(scores.get(letter, -math.inf), score)
+    if scores:
+        best = max(scores, key=scores.get)
+        if idx is None or len(scores) == len(opts):
+            idx = LETTERS.index(best)
+        if len(scores) == len(opts):
+            weights = [math.exp(scores[k] - scores[best]) for k in LETTERS[:len(opts)]]
+            total = sum(weights)
+            probs = [w / total for w in weights]
     if idx is None:
         raise ValueError("模型没有给出有效选项：%r" % text[:40])
     return {"index": idx, "choice": opts[idx], "p": probs[idx] if probs else None, "probs": probs}
@@ -336,8 +380,11 @@ def triage(root: Path, request: str, use_model: bool = True, budget: int = 24000
         must_human = True
         reasons.append("涉及%s，需要人确认" % "、".join(dict.fromkeys(sens)))
     marks = 0
+    _answer_boilerplate = "（业务方的原话，修订页面时据此改正文和【待确认】标记；本节保留，不要改写。）"
     for p in c["pages"]:
-        marks += len(re.findall(r"【推断】|【待确认】", kb.page_path(root, p).read_text(encoding="utf-8")))
+        page_txt = kb.page_path(root, p).read_text(encoding="utf-8")
+        page_txt = kb.FACTS_RX.sub("", page_txt).replace(_answer_boilerplate, "")
+        marks += len(re.findall(r"【推断】|【待确认】", page_txt))
     cap = "低" if (weak or not c["pages"]) else ("中" if unconfirmed or marks else "高")
     if weak:
         reasons.append("%d 个相关页面还没有业务说明或已过期" % len(weak))
@@ -348,8 +395,8 @@ def triage(root: Path, request: str, use_model: bool = True, budget: int = 24000
     res = {"id": uuid.uuid4().hex[:8], "request": request, "chain": {k: c[k] for k in ("domains", "flows", "tables")}, "status": st, "open_questions": c["questions"],
            "verdict": "需要人判断", "confidence": cap, "answer": "", "basis": [], "questions": [], "reasons": reasons,
            "model": "", "must_human": must_human, "to_write": [p for p in c["flows"] if st.get(p) in (kb.STATUS_NEW, "过期")]}
-    conf = router_conf(root)
-    if use_model and conf["ready"] and c["pages"]:
+    conf = router_conf(root) if use_model else {}
+    if conf.get("ready") and c["pages"]:
         try:
             state = "需求：%s\n\n%s" % (request, chain_text(root, c))
             r = choose(conf, state, "这个需求应该怎么处理？", [x[1] for x in ROUTES])
@@ -357,18 +404,21 @@ def triage(root: Path, request: str, use_model: bool = True, budget: int = 24000
             titles = [kb.load_registry(root).get(p, {}).get("title") or p for p in c["pages"]]
             b = choose(conf, state, "结论主要依据哪一页？", titles + ["以上都不是"])
             res["basis"] = [c["pages"][b["index"]]] if b["index"] < len(c["pages"]) else []
-            t = titles[b["index"]] if res["basis"] else (titles[0] if titles else request)
+            t = titles[b["index"]] if res["basis"] else ""
+            if not res["basis"]:
+                res["must_human"] = must_human = True
+                reasons.append("模型没有选出支持结论的知识页，需要人判断")
             who = ""
-            if route == "ask":
+            if route == "ask" and res["basis"]:
                 cands = list(dict.fromkeys([q["who"] for q in questions(root) if q["who"] and q["who"] != "待指定"]))[:20] + ["需求提出人", "待指定"]
                 who = choose(conf, state, "这个问题应该问谁？", cands)["choice"]
-                res["questions"].append({"question": "需求“%s”：「%s」相关的业务规则是什么？" % (request, t), "pages": res["basis"] or c["pages"][:1], "who": who})
+                res["questions"].append({"question": "需求“%s”：「%s」相关的业务规则是什么？" % (request, t), "pages": res["basis"], "who": who})
             res["model"] = conf["model"]
             res["route"], res["route_p"] = route, r["p"]
-            res["verdict"] = ROUTE_VERDICT[route]
+            res["verdict"] = ROUTE_VERDICT[route] if res["basis"] else "需要人判断"
             mc = "中" if r["p"] is None else ("高" if r["p"] >= 0.85 else "中" if r["p"] >= 0.6 else "低")
             res["confidence"] = max(mc, cap, key=LEVELS.index)  # the lower of the two
-            res["answer"] = ROUTE_ANSWER[route].format(t=t, w=who or "业务方")
+            res["answer"] = ROUTE_ANSWER[route].format(t=t, w=who or "业务方") if res["basis"] else reasons[-1]
             if r["p"] is not None:
                 res["reasons"].append("转发模型选“%s”的概率 %.0f%%" % (ROUTES[r["index"]][1].split("：")[0], r["p"] * 100))
         except Exception as e:  # the rules still give a usable answer
@@ -428,11 +478,14 @@ def _jsonl(root: Path, name: str) -> list[dict]:
     if not p.exists():
         return []
     out = []
-    for x in p.read_text(encoding="utf-8").splitlines():
-        try:
-            out.append(json.loads(x))
-        except ValueError:
-            continue
+    with p.open("rb") as stream:
+        for line in stream:
+            try:
+                row = json.loads(line.decode("utf-8"))
+            except ValueError:
+                continue
+            if isinstance(row, dict):
+                out.append(row)
     return out
 
 

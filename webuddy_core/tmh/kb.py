@@ -30,10 +30,14 @@ import hashlib
 import os
 import re
 import tempfile
+import stat
+import uuid
 import threading
 import time
 from collections import Counter, defaultdict
+from contextlib import closing, contextmanager
 from pathlib import Path
+from textwrap import dedent
 
 _LOCK_LOCAL = threading.local()
 
@@ -97,7 +101,120 @@ def page_path(root: Path, pid: str) -> Path:
         return k / "index.md"
     kind, _, name = pid.partition(":")
     safe = re.sub(r"[^\w.一-鿿-]+", "_", name.strip("/").strip(".") or "root")
+    # Keep the historical root-module name and reserve "~" for encoded IDs.
+    if pid != "mod:." and (safe != name or pid == "mod:root"):
+        safe += "~" + hashlib.sha256(pid.encode("utf-8")).hexdigest()[:16]
     return k / {"dom": "domains", "flow": "flows", "tbl": "entities", "mod": "modules"}[kind] / (safe + ".md")
+
+
+def _migrate_page_paths(root: Path, pids) -> bool:
+    """Preserve registered pages created under the old lossy filename scheme."""
+    by_legacy = defaultdict(dict)
+    for pid in pids:
+        if page_kind(pid) not in SECTIONS:
+            continue
+        path = page_path(root, pid)
+        legacy = path.with_name(path.stem.partition("~")[0] + path.suffix)
+        by_legacy[legacy][pid] = path
+    moved = False
+    for legacy, paths in by_legacy.items():
+        if not any(path != legacy and not path.exists() for path in paths.values()):
+            continue
+        try:
+            original = _read_page(root, legacy, newline="")
+        except FileNotFoundError:
+            continue
+        owner = _page_content(original)[0].get("id")
+        if not owner:
+            if len(paths) > 1:
+                raise ValueError(f"{legacy} 对应多个知识页，请先补全文件头 id")
+            owner = next(iter(paths))
+        destination = paths.get(owner)
+        if destination and destination != legacy:
+            _check_page_path(root, destination)
+            if not destination.exists():
+                legacy.rename(destination)
+                moved = True
+    return moved
+
+
+def _check_page_path(root: Path, path: Path) -> None:
+    directory = kdir(root)
+    if not path.is_relative_to(directory) or ".." in path.relative_to(directory).parts:
+        raise ValueError(f"知识页路径越界：{path}")
+    for component in (path, *path.parents):
+        if component == root:
+            break
+        if component.is_symlink():
+            raise ValueError(f"知识页路径包含符号链接：{component}")
+    if not path.resolve().is_relative_to(directory.resolve()):
+        raise ValueError(f"知识页路径越界：{path}")
+
+
+@contextmanager
+def _page_parent(root: Path, path: Path, *, create=False):
+    """Pin the checked directory while opening or replacing its page."""
+    _check_page_path(root, path)
+    if os.open not in os.supports_dir_fd or not hasattr(os, "O_NOFOLLOW"):
+        if create:
+            path.parent.mkdir(parents=True, exist_ok=True)
+        yield None
+        return
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(root.resolve(), flags)
+    try:
+        for part in path.parent.relative_to(root).parts:
+            if create:
+                try:
+                    os.mkdir(part, dir_fd=fd)
+                except FileExistsError:
+                    pass
+            child = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _read_page(root: Path, path: Path, *, newline=None) -> str:
+    with _page_parent(root, path) as directory:
+        if directory is None:
+            with path.open(encoding="utf-8", newline=newline) as source:
+                return source.read()
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        with os.fdopen(os.open(path.name, flags, dir_fd=directory), encoding="utf-8", newline=newline) as source:
+            if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                raise ValueError(f"知识页不是普通文件：{path}")
+            return source.read()
+
+
+def _publish_page(root: Path, path: Path, text: str) -> None:
+    with _page_parent(root, path, create=True) as directory:
+        if directory is None:
+            _atomic_text(path, text)
+            return
+        try:
+            mode = os.stat(path.name, dir_fd=directory, follow_symlinks=False).st_mode
+        except FileNotFoundError:
+            mode = None
+        if mode is not None and not stat.S_ISREG(mode):
+            raise ValueError(f"知识页不是普通文件：{path}")
+        tmp = "." + uuid.uuid4().hex + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666, dir_fd=directory)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", errors="replace", newline="") as output:
+                if mode is not None:
+                    os.fchmod(fd, mode & 0o777)
+                output.write(text)
+                output.flush()
+                os.fsync(fd)
+            os.replace(tmp, path.name, src_dir_fd=directory, dst_dir_fd=directory)
+        finally:
+            try:
+                os.unlink(tmp, dir_fd=directory)
+            except FileNotFoundError:
+                pass
 
 
 def page_kind(pid: str) -> str:
@@ -194,26 +311,28 @@ def _reg_path(root: Path) -> Path:
 
 def load_registry(root: Path) -> dict:
     p = _reg_path(root)
-    if p.exists():
+    try:
+        reg = json.loads(_read_page(root, p))
+    except FileNotFoundError:
+        return {}
+    except ValueError as exc:
+        raise ValueError(f"{p} 不是有效的 UTF-8 JSON：{exc}") from exc
+    if not isinstance(reg, dict) or any(not isinstance(record, dict) for record in reg.values()):
+        raise ValueError(f"{p} 必须是以知识页 ID 为键、记录对象为值的 JSON 对象")
+    for pid, record in reg.items():
+        if "learning" not in record:
+            continue
         try:
-            reg = json.loads(p.read_text(encoding="utf-8"))
-            if isinstance(reg, dict):
-                for pid, record in reg.items():
-                    if not isinstance(record, dict) or "learning" not in record:
-                        continue
-                    try:
-                        text = page_path(root, pid).read_bytes().decode("utf-8")
-                    except (OSError, UnicodeError, KeyError):
-                        text = None
-                    status = confirmation_status(record, text)
-                    if status != record.get("status"):
-                        record["status"] = status
-                        if status == "需更新":
-                            record["stale"] = True
-            return reg
-        except ValueError:
-            pass
-    return {}
+            page = page_path(root, pid)
+            text = _read_page(root, page, newline="")
+        except (OSError, ValueError, KeyError):
+            text = None
+        status = confirmation_status(record, text)
+        if status != record.get("status"):
+            record["status"] = status
+            if status == "需更新":
+                record["stale"] = True
+    return reg
 
 
 def confirmation_status(record: dict, text: str | None) -> str:
@@ -233,11 +352,15 @@ def confirmation_status(record: dict, text: str | None) -> str:
 
 def _atomic_text(path: Path, text: str) -> None:
     """Strict atomic publication: never fall back to overwriting the destination."""
+    _atomic_bytes(path, text.encode("utf-8", "replace"))
+
+
+def _atomic_bytes(path: Path, content: bytes) -> None:
     fd, name = tempfile.mkstemp(prefix="." + path.name + ".", suffix=".tmp", dir=path.parent)
     tmp = Path(name)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="") as output:
-            output.write(text)
+        with os.fdopen(fd, "wb") as output:
+            output.write(content)
             output.flush()
             os.fsync(output.fileno())
         if path.exists():
@@ -250,11 +373,12 @@ def _atomic_text(path: Path, text: str) -> None:
 def save_registry(root: Path, reg: dict, *, _atomic: bool = False) -> None:
     p = _reg_path(root)
     p.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(dict(sorted(reg.items())), ensure_ascii=True, allow_nan=False, indent=1)
     if _atomic:
-        _atomic_text(p, json.dumps(dict(sorted(reg.items())), ensure_ascii=False, indent=1))
+        _atomic_text(p, text)
         return
     tmp = p.with_suffix(".tmp")
-    tmp.write_text(json.dumps(dict(sorted(reg.items())), ensure_ascii=False, indent=1), encoding="utf-8")
+    tmp.write_text(text, encoding="utf-8")
     replace_file(tmp, p)
 
 
@@ -263,10 +387,26 @@ def _page_content(text: str) -> tuple[dict, str]:
     meta, body = {}, text
     front = re.match(r"\A---\r?\n(.*?)\r?\n---\r?\n", text, re.S)
     if front:
-        for line in front.group(1).splitlines():
-            k, _, v = line.partition(":")
-            if k.strip():
-                meta[k.strip()] = v.strip()
+        # The registry uses flat string fields. Accept indented YAML scalar
+        # continuations without requiring a YAML dependency in the CLI.
+        lines = front.group(1).splitlines()
+        i = 0
+        while i < len(lines):
+            key, sep, value = lines[i].partition(":")
+            i += 1
+            if not sep or not key or key[0].isspace():
+                continue
+            continuation = []
+            while i < len(lines) and (not lines[i].strip() or lines[i][0].isspace()):
+                continuation.append(lines[i])
+                i += 1
+            value = value.strip()
+            if re.fullmatch(r"[>|][+-]?", value):
+                block = dedent("\n".join(continuation)).strip("\n")
+                value = re.sub(r"(?<=\S)\n(?=\S)", " ", block) if value.startswith(">") else block
+            elif continuation:
+                value = " ".join(part.strip() for part in [value, *continuation] if part.strip())
+            meta[key.strip()] = value
         body = text[front.end():]
     else:  # notes written before the knowledge base existed: "状态：待确认" line
         sm = re.search(r"^状态[:：]\s*(\S+)", text, re.M)
@@ -289,23 +429,40 @@ def parse_page(text: str) -> dict:
     meta, body = _page_content(text)
     facts = FACTS_RX.search(body)
     understanding = FACTS_RX.sub("", body)
-    title = re.search(r"^#\s+(.+)$", understanding, re.M)
-    if title and "title" not in meta:
-        meta["title"] = title.group(1).strip()
-    understanding = re.sub(r"^#\s+.+\n+", "", understanding.lstrip("\n"), count=1) if title else understanding
+    lines = understanding.splitlines(keepends=True)
+    for i, level, heading in _headings(understanding):
+        if level == 1:
+            meta.setdefault("title", heading)
+            if not "".join(lines[:i]).strip():
+                understanding = "".join(lines[i + 1:])
+            break
     return {"meta": meta, "facts": facts.group(0) if facts else "", "body": understanding.strip("\n")}
 
 
+def _headings(body: str):
+    """Yield line index, level and title for page/section headings outside fences."""
+    fence = ""
+    for i, line in enumerate(body.splitlines()):
+        marker = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
+        if fence:
+            if marker and marker[1].startswith(fence) and not marker[2].strip():
+                fence = ""
+        elif marker:
+            fence = marker[1]
+        else:
+            heading = re.match(r"^(#{1,2})[ \t]+(.+?)\s*$", line)
+            if heading:
+                yield i, len(heading[1]), re.sub(r"[ \t]+#+$", "", heading[2])
+
+
 def sections_of(body: str) -> dict:
-    out, cur = {}, None
-    for line in body.splitlines():
-        h = re.match(r"^##\s+(.+?)\s*$", line)
-        if h:
-            cur = h.group(1)
-            out[cur] = []
-        elif cur:
-            out[cur].append(line)
-    return {k: "\n".join(v).strip() for k, v in out.items()}
+    lines = body.splitlines()
+    starts = [(i, title) for i, level, title in _headings(body) if level == 2]
+    out = {}
+    for index, (i, title) in enumerate(starts):
+        end = starts[index + 1][0] if index + 1 < len(starts) else len(lines)
+        out[title] = "\n".join(lines[i + 1:end]).strip()
+    return out
 
 
 def render_page(pid: str, meta: dict, facts: str, body: str) -> str:
@@ -343,7 +500,7 @@ def scope(g: Graph, cfg: dict) -> dict:
     for f in flows:
         by_dom[f["domain"]].append(f)
     for d, fl in by_dom.items():
-        fl.sort(key=lambda n: -flow_score(n))
+        fl.sort(key=lambda n: (-flow_score(n), n["id"]))
         for f in fl[:per_dom]:
             if kcfg.get("all_flows") or flow_score(f) > 0:
                 out[f["id"]] = "核心业务流"
@@ -548,8 +705,11 @@ class Facts:
 
     # index
     def _index(self, pid: str) -> str:
-        from .discover import discover
-        disc = discover(self.root)
+        try:
+            from .discover import discover
+            disc = discover(self.root)
+        except ImportError:
+            disc = {}
         cnt = Counter(n["kind"] for n in self.g.nodes())
         eps = Counter(n["data"].get("entry_kind") for n in self.g.nodes("ep"))
         out = ["> 规模：模块 %d，源文件 %d，类 %d，方法 %d；入口 %s；表 %d；业务流 %d；业务域 %d。" % (
@@ -590,23 +750,49 @@ def build(root: Path, use_cache: bool = True) -> dict:
         return _build_locked(root, use_cache, None)
 
 
-def _build_locked(root: Path, use_cache: bool, proposal_text: str | None) -> dict:
-    """Rebuild the graph, refresh facts blocks, and recompute which pages are stale."""
-    from . import graph as graphmod
-    t0 = time.time()
-    res = graphmod.build(root, use_cache=use_cache, proposal_text=proposal_text)
-    if proposal_text is not None:
-        _atomic_text(kdir(root) / "structure.json", proposal_text)
-    g = Graph(root)
+def refresh_auto_facts(
+    root: Path,
+    *,
+    use_cache: bool = True,
+    rebuild_graph: bool = True,
+    pids: list[str] | None = None,
+) -> dict:
+    """Silently refresh auto-generated `tmh:facts` blocks and exact stale markers without touching human prose."""
+    cache = tmh_dir(root) / "cache"
+    cache.mkdir(parents=True, exist_ok=True)
+    with _Lock(cache / "kb.lock"):
+        if rebuild_graph or not graph_path(root).exists():
+            return _build_locked(root, use_cache, None, target_pids=pids)
+        return _refresh_facts_from_graph_locked(root, target_pids=pids)
+
+
+sync = refresh_auto_facts
+
+
+def _ensure_free_pages(root: Path, k: Path) -> None:
+    for name, text in FREE_PAGES.items():
+        fp = k / name
+        _check_page_path(root, fp)
+        if not fp.exists():
+            _publish_page(root, fp, text)
+
+
+def _sync_registry_and_facts_locked(
+    root: Path,
+    g: Graph,
+    flows_json: dict,
+    *,
+    target_pids: list[str] | None = None,
+) -> tuple[dict, list[str], list[str], list[str], list[str]]:
     cfg = load_cfg(root)
     k = kdir(root)
     k.mkdir(parents=True, exist_ok=True)
-    for name, text in FREE_PAGES.items():
-        if not (k / name).exists():
-            (k / name).write_text(text, encoding="utf-8")
+    _ensure_free_pages(root, k)
     hashes = g.hashes()
     sc = scope(g, cfg)
     reg = load_registry(root)
+    if _migrate_page_paths(root, reg.keys() | sc.keys()):
+        reg = load_registry(root)  # Recheck learning digests at their final paths.
     # pick up pages that exist on disk (e.g. notes written before the KB, or pages added by hand)
     for sub, kind in (("flows", "flow"), ("entities", "tbl"), ("domains", "dom"), ("modules", "mod")):
         for p in (k / sub).glob("*.md") if (k / sub).is_dir() else []:
@@ -617,8 +803,11 @@ def _build_locked(root: Path, use_cache: bool, proposal_text: str | None) -> dic
                 reg[pid] = {"status": STATUS_NEW}
     for pid in sc:
         reg.setdefault(pid, {"status": STATUS_NEW})
-    facts = Facts(root, g, reg, res["flows"])
-    stale, gone = [], []
+    facts = Facts(root, g, reg, flows_json)
+    selected = set(target_pids) if target_pids is not None else None
+    stale, gone, auto_recovered, refreshed_facts = [], [], [], []
+    now_str = time.strftime("%Y-%m-%d %H:%M")
+    commit_str = (git_head(root) or "")[:10]
     for pid in list(reg):
         r = reg[pid]
         if pid != "index" and pid not in hashes:
@@ -629,22 +818,93 @@ def _build_locked(root: Path, use_cache: bool, proposal_text: str | None) -> dic
         r["scope"] = sc.get(pid) or (r.get("scope") if r.get("pinned") or r.get("status", STATUS_NEW) != STATUS_NEW else "")
         anchors = anchors_of(g, pid)
         if r.get("anchors") and r["status"] != STATUS_NEW:
-            changed = [a for a, h in r["anchors"].items() if hashes.get(a) != h]
+            changed = [a for a, h in r["anchors"].items() if anchors.get(a) != h]
             added = [a for a in anchors if a not in r["anchors"]]
             if changed or added:
                 r["stale"] = sorted(changed + added)
                 stale.append(pid)
-            else:
+            elif isinstance(r.get("stale"), list):
                 r.pop("stale", None)
+                auto_recovered.append(pid)
+            elif r.get("stale"):
+                # Preserve non-anchor stale markers (e.g. learning content-digest mismatch).
+                stale.append(pid)
+        elif r.get("stale"):
+            stale.append(pid)
     for pid, r in reg.items():
         if r.get("orphan"):
             continue
-        _write_facts(root, pid, facts)
+        if selected is not None and pid not in selected:
+            continue
+        if _write_facts(root, pid, facts):
+            refreshed_facts.append(pid)
+            r["facts_refreshed_at"] = now_str
+            if commit_str:
+                r["facts_commit"] = commit_str
     save_registry(root, reg)
-    write_build_facts(root, g, res["flows"].get("flows", []))
+    return reg, stale, gone, refreshed_facts, auto_recovered
+
+
+def _refresh_facts_from_graph_locked(root: Path, *, target_pids: list[str] | None = None) -> dict:
+    t0 = time.time()
+    fj = tmh_dir(root) / "flows.json"
+    flows_json = {}
+    if fj.is_file() and not fj.is_symlink():
+        try:
+            flows_json = json.loads(fj.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            flows_json = {}
+    g = Graph(root)
+    with closing(g.db):
+        reg, stale, gone, refreshed_facts, auto_recovered = _sync_registry_and_facts_locked(
+            root, g, flows_json if isinstance(flows_json, dict) else {}, target_pids=target_pids
+        )
     st = coverage(reg)
-    out = {"graph": {k_: v for k_, v in res.items() if k_ not in ("map", "flows")}, "coverage": st, "stale": stale, "orphans": gone,
-           "seconds": round(time.time() - t0, 1)}
+    return {
+        "graph": {"reused": True},
+        "coverage": st,
+        "stale": stale,
+        "stale_count": int(st.get("total", {}).get("过期", 0)),
+        "refreshed_facts": refreshed_facts,
+        "auto_recovered": auto_recovered,
+        "orphans": gone,
+        "seconds": round(time.time() - t0, 1),
+    }
+
+
+def _build_locked(root: Path, use_cache: bool, proposal_text: str | None, *, target_pids: list[str] | None = None) -> dict:
+    """Rebuild the graph, refresh facts blocks, and recompute which pages are stale."""
+    from . import graph as graphmod, polyglot_structure
+    t0 = time.time()
+    res = graphmod.build(root, use_cache=use_cache, proposal_text=proposal_text)
+    if proposal_text is not None:
+        _atomic_text(kdir(root) / "structure.json", proposal_text.encode("utf-8", "backslashreplace").decode("utf-8"))
+    elif not (res.get("flows") or {}).get("flows"):
+        try:
+            poly = polyglot_structure.build_polyglot_structure(root)
+            if poly.get("applied"):
+                fj = tmh_dir(root) / "flows.json"
+                if fj.is_file() and not fj.is_symlink():
+                    res["flows"] = json.loads(fj.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    g = Graph(root)
+    with closing(g.db):
+        reg, stale, gone, refreshed_facts, auto_recovered = _sync_registry_and_facts_locked(
+            root, g, res["flows"], target_pids=target_pids
+        )
+        write_build_facts(root, g, res["flows"].get("flows", []))
+    st = coverage(reg)
+    out = {
+        "graph": {k_: v for k_, v in res.items() if k_ not in ("map", "flows")},
+        "coverage": st,
+        "stale": stale,
+        "stale_count": int(st.get("total", {}).get("过期", 0)),
+        "refreshed_facts": refreshed_facts,
+        "auto_recovered": auto_recovered,
+        "orphans": gone,
+        "seconds": round(time.time() - t0, 1),
+    }
     return out
 
 
@@ -662,6 +922,10 @@ def anchors_of(g: Graph, pid: str) -> dict:
         ids += [e["dst"] for e in g.out(pid, "entry")]
     elif n["kind"] == "tbl":
         ids += [e["dst"] for e in g.out(pid, "has_state")]
+    elif n["kind"] == "mod":
+        module = pid.partition(":")[2]
+        members = g.db.execute("SELECT id, hash FROM nodes WHERE module=? AND kind IN ('file','fn','cls')", (module,))
+        return {pid: n["hash"], **dict(members)}
     out = {}
     for i in ids:
         x = g.node(i)
@@ -677,12 +941,20 @@ def stale_nodes(pid: str, record: dict) -> list[str]:
     return [node.split(":", 1)[-1] for node in nodes if node != pid] or (["自身"] if nodes else [])
 
 
-def _write_facts(root: Path, pid: str, facts: Facts) -> None:
+def _write_facts(root: Path, pid: str, facts: Facts) -> bool:
+    r = facts.reg.get(pid, {})
+    learning = r.get("learning")
+    if isinstance(learning, dict):
+        # Never clobber an in-flight human-authorized learning publication or break an unstale confirmed digest.
+        if learning.get("pending") or (r.get("status") == STATUS_OK and not r.get("stale")):
+            return False
     p = page_path(root, pid)
-    old = p.read_text(encoding="utf-8") if p.exists() else ""
+    try:
+        old = _read_page(root, p)
+    except FileNotFoundError:
+        old = ""
     pg = parse_page(old) if old else {"meta": {}, "facts": "", "body": ""}
     meta = dict(pg["meta"])
-    r = facts.reg.get(pid, {})
     meta["id"] = pid
     meta["title"] = r.get("title") or meta.get("title") or facts.title(pid)
     if r.get("summary"):
@@ -692,8 +964,9 @@ def _write_facts(root: Path, pid: str, facts: Facts) -> None:
     body = pg["body"] or skeleton(page_kind(pid))
     new = render_page(pid, meta, facts.build(pid), body)
     if new != old:
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(new, encoding="utf-8")
+        _publish_page(root, p, new)
+        return True
+    return False
 
 
 def coverage(reg: dict) -> dict:
@@ -780,7 +1053,7 @@ def next_jobs(root: Path, n: int = 1, who: str = "agent", only: str | None = Non
                 continue
             claims[pid] = {"by": who, "at": now}
             picked.append(pid)
-        cp.write_text(json.dumps(claims, ensure_ascii=False), encoding="utf-8")
+        _atomic_text(cp, json.dumps(claims, ensure_ascii=True, allow_nan=False))
         save_registry(root, reg)
     for pid in picked:
         if pid != "structure" and not page_path(root, pid).exists():  # on-demand page: write its facts now
@@ -805,7 +1078,8 @@ def release_claims(root: Path, prefix: str) -> None:
         return
     with _Lock(tmh_dir(root) / "cache" / "kb.lock"):
         claims = json.loads(cp.read_text(encoding="utf-8"))
-        cp.write_text(json.dumps({k: v for k, v in claims.items() if not str(v.get("by", "")).startswith(prefix)}, ensure_ascii=False), encoding="utf-8")
+        claims = {k: v for k, v in claims.items() if not str(v.get("by", "")).startswith(prefix)}
+        _atomic_text(cp, json.dumps(claims, ensure_ascii=True, allow_nan=False))
 
 
 def add_pages(root: Path, pids: list[str], why: str = "按需") -> None:
@@ -872,10 +1146,11 @@ def pack(root: Path, pid: str, budget: int | None = None) -> str:
     add("页面事实与来源（已写在页面里）", pg["facts"].replace(FACTS_START, "").replace(FACTS_END, ""), must=True)
     if kind == "index":
         add("项目构建事实（tmh 从构建、部署和配置文件读出）", build_facts_md(root), must=True)
+    changed_nodes = r["stale"] if isinstance(r.get("stale"), list) else []
     if r.get("stale") and pg["body"]:
         add("这一页过去的说明（只需按变化修订，不必重写）", pg["body"], must=True)
-        add("自上次分析后变化的代码节点", "\n".join("- " + s for s in r["stale"]), must=True)
-        also = mentions(root, g, r["stale"], exclude=p)
+        add("自上次分析后变化的代码节点", "\n".join("- " + s for s in changed_nodes), must=True)
+        also = mentions(root, g, changed_nodes, exclude=p)
         if also:
             add("其他提到这些代码的知识页（核对后一并修正，例如坑、待确认问题、上层页面）", "\n".join("- %s：%s" % kv for kv in also.items()), must=True)
     if kind == "flow":
@@ -885,8 +1160,8 @@ def pack(root: Path, pid: str, budget: int | None = None) -> str:
                 break
         steps = [g.node(e["dst"]) for e in g.out(pid, "step")]
         steps = [s for s in steps if s and s["file"] and s["data"].get("lines")]
-        if r.get("stale"):
-            steps.sort(key=lambda s: s["id"] not in r["stale"])
+        if changed_nodes:
+            steps.sort(key=lambda s: s["id"] not in changed_nodes)
         else:
             steps.sort(key=lambda s: ({"entry": 0, "service": 1, "dao": 2}.get(s["data"].get("layer"), 1), -len(s["data"].get("rules", []))))
         sqls = [g.node(e["dst"]) for e in g.out(pid, "step")]
@@ -1032,7 +1307,7 @@ def validate_content(root: Path, pid: str, text: str) -> tuple[list[str], dict]:
     if not meta.get("title") or meta.get("title") == pid:
         errs.append("文件头缺少 title（业务名称）")
     secs = sections_of(pg["body"])
-    heads = re.findall(r"^##\s+(.+?)\s*$", pg["body"], re.M)
+    heads = [title for _, level, title in _headings(pg["body"]) if level == 2]
     dup = sorted({h for h in heads if heads.count(h) > 1})
     if dup:
         errs.append("二级标题重复：%s（模板骨架要替换掉，不要在后面追加）" % "、".join(dup))
@@ -1060,10 +1335,17 @@ def validate_content(root: Path, pid: str, text: str) -> tuple[list[str], dict]:
 
 def _finish_claim(root: Path, pid: str) -> None:
     cp = _claims_path(root)
-    if cp.exists():
+    try:
         claims = json.loads(cp.read_text(encoding="utf-8"))
-        claims.pop(pid, None)
-        cp.write_text(json.dumps(claims, ensure_ascii=False), encoding="utf-8")
+    except FileNotFoundError:
+        return
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(f"{cp} 不是有效的 UTF-8 JSON") from exc
+    if not isinstance(claims, dict):
+        raise ValueError(f"{cp} 必须是以知识页 ID 为键的 JSON 对象")
+    if pid in claims:
+        del claims[pid]
+        _atomic_text(cp, json.dumps(claims, ensure_ascii=True, allow_nan=False))
 
 
 def done(root: Path, pid: str, who: str = "agent") -> tuple[bool, list[str]]:
@@ -1084,31 +1366,47 @@ def done(root: Path, pid: str, who: str = "agent") -> tuple[bool, list[str]]:
                 draft.unlink()
             activity.log(root, "change", "结构提案入库", detail=f"图谱 {res['graph']['nodes']} 个节点", cmd="tmh kb done")
         return True, res["graph"]["structure_duplicates"]
-    errs, info = validate(root, pid)
-    if errs:
-        return False, errs
-    g = Graph(root)
     with _Lock(tmh_dir(root) / "cache" / "kb.lock"):
+        errs, info = validate(root, pid)
+        if errs:
+            return False, errs
         reg = load_registry(root)
         r = reg.setdefault(pid, {"scope": "按需"})
         was_stale = bool(r.get("stale"))
-        r.update({"status": STATUS_DRAFT, "title": info["title"], "summary": info["summary"], "anchors": anchors_of(g, pid),
+        g = Graph(root)
+        with closing(g.db):
+            anchors = anchors_of(g, pid)
+        r.update({"status": STATUS_DRAFT, "title": info["title"], "summary": info["summary"], "anchors": anchors,
                   "updated": time.strftime("%Y-%m-%d %H:%M"), "commit": (git_head(root) or "")[:10], "by": who})
         r.pop("stale", None)
         r.pop("revise", None)
         r["pack_chars"] = r.get("pack_chars", 0) + len(pack(root, pid))
-        save_registry(root, reg)
-        _finish_claim(root, pid)
-    _restamp(root, pid, reg)
-    if pid.startswith("dom:"):
-        from . import domains as dommod
-        st = dommod.load(root)
-        if pid[4:] in st["domains"] and info["title"]:
-            st["domains"][pid[4:]]["title"] = info["title"]
-            st["domains"][pid[4:]].pop("auto", None)
-            dommod.domains_path(root).write_text(json.dumps(st, ensure_ascii=False, indent=1), encoding="utf-8")
-    activity.log(root, "change", "%s%s：%s" % ("修订" if was_stale else "写成", KIND_NAME[page_kind(pid)], info["title"]),
-                 detail=info["summary"], page=pid, cmd="tmh kb done")
+
+        paths = [page_path(root, pid), _reg_path(root), _claims_path(root)]
+        if pid.startswith("dom:"):
+            from . import domains as dommod
+            paths.append(dommod.domains_path(root))
+        before = {p: p.read_bytes() if p.exists() else None for p in paths}
+        try:
+            _restamp(root, pid, reg)
+            _finish_claim(root, pid)
+            if pid.startswith("dom:"):
+                st = dommod.load(root)
+                if pid[4:] in st["domains"] and info["title"]:
+                    domain = st["domains"][pid[4:]]
+                    domain["title"] = info["title"]
+                    domain.pop("auto", None)
+                    _atomic_text(dommod.domains_path(root), json.dumps(st, ensure_ascii=True, allow_nan=False, indent=1))
+            save_registry(root, reg, _atomic=True)
+            activity.log(root, "change", "%s%s：%s" % ("修订" if was_stale else "写成", KIND_NAME[page_kind(pid)], info["title"]),
+                         detail=info["summary"], page=pid, cmd="tmh kb done")
+        except BaseException:
+            for path, original in before.items():
+                if original is None:
+                    path.unlink(missing_ok=True)
+                elif not path.exists() or path.read_bytes() != original:
+                    _atomic_bytes(path, original)
+            raise
     return True, []
 
 
@@ -1121,6 +1419,17 @@ def manual_confirmation_source(state: dict, read_text):
     if not head:
         raise ValueError("知识页面登记字段已变化，请先修复并重新核对")
     return text, head
+
+
+def _require_analyzed(text: str) -> None:
+    page = parse_page(text)
+    if page["meta"].get("status") == STATUS_NEW:
+        raise ValueError("知识页未分析，请先完成正文再确认")
+    body = page["body"]
+    headings = {i for i, _, _ in _headings(body)}
+    if not any(i not in headings and not PLACEHOLDER.fullmatch(line)
+               for i, line in enumerate(body.splitlines())):
+        raise ValueError("知识页正文为空或仍是模板，请先完成分析")
 
 
 def confirm(root: Path, pid: str, who: str, note: str = "", *,
@@ -1136,10 +1445,13 @@ def confirm(root: Path, pid: str, who: str, note: str = "", *,
         reg = load_registry(root)
         if pid not in reg:
             raise KeyError(pid)
+        page = page_path(root, pid)
+        if reg[pid].get("status") == STATUS_NEW:
+            raise ValueError("知识页未分析，请先完成正文再确认")
         state = reg[pid].get("learning")
         if isinstance(state, dict):
-            page = page_path(root, pid)
-            before, head = manual_confirmation_source(state, lambda: page.read_bytes().decode("utf-8"))
+            before, head = manual_confirmation_source(state, lambda: _read_page(root, page, newline=""))
+            _require_analyzed(before)
             newline, metadata = head.group(1), head.group(2)
             if re.search(r"^status:", metadata, re.M):
                 metadata = re.sub(r"^status:[^\r\n]*", "status: " + STATUS_OK, metadata, flags=re.M)
@@ -1158,9 +1470,18 @@ def confirm(root: Path, pid: str, who: str, note: str = "", *,
                 reg[pid].pop("stale", None)
             _atomic_text(page, text)
             managed = True
+        else:
+            _require_analyzed(_read_page(root, page))
         reg[pid]["status"] = STATUS_OK
+        reg[pid].pop("stale", None)
         reg[pid]["confirmed_by"] = who
         reg[pid]["confirmed_at"] = time.strftime("%Y-%m-%d %H:%M")
+        if graph_path(root).exists():
+            g = Graph(root)
+            try:
+                reg[pid]["anchors"] = anchors_of(g, pid)
+            finally:
+                g.db.close()
         if note:
             reg[pid]["confirm_note"] = note if managed else note[:500]
         save_registry(root, reg, _atomic=managed)
@@ -1182,6 +1503,9 @@ def _confirm_learning(root: Path, pid: str, who: str, note: str, request: dict) 
     current = hashlib.sha256(page.read_bytes()).hexdigest()
     if current not in (receipt["draft_sha256"], receipt["final_sha256"]):
         raise ValueError("待确认正文已变化")
+    if record.get("status") == STATUS_NEW:
+        raise ValueError("知识页未分析，请先完成正文再确认")
+    _require_analyzed(receipt["final_content"])
     request["recheck"]()
     _atomic_text(page, receipt["final_content"])
     request["recheck"]()
@@ -1216,7 +1540,7 @@ def _restamp(root: Path, pid: str, reg: dict) -> None:
     for k in ("title", "summary"):
         if r.get(k):
             meta[k] = r[k]
-    p.write_text(render_page(pid, meta, pg["facts"], pg["body"]), encoding="utf-8")
+    _publish_page(root, p, render_page(pid, meta, pg["facts"], pg["body"]))
 
 
 # ---- display ----------------------------------------------------------------------------
@@ -1281,9 +1605,12 @@ def build_facts_md(root: Path) -> str:
 
 
 def write_build_facts(root: Path, g: Graph | None = None, flows: list | None = None) -> dict:
-    from . import buildinfo
-    b = buildinfo.analyze(root, g=g, flows=flows)
+    try:
+        from . import buildinfo
+        b = buildinfo.analyze(root, g=g, flows=flows)
+    except ImportError:
+        b = {}
     p = tmh_dir(root) / "cache" / "build.json"
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(b, ensure_ascii=False), encoding="utf-8")
+    p.write_text(json.dumps(b, ensure_ascii=True, allow_nan=False), encoding="utf-8")
     return b

@@ -97,14 +97,25 @@ def verify_files(root, manifest):
 
 
 def export(repo, commit, root, folder):
+    top = git(repo, 'rev-parse', '--show-toplevel', raw=True).removesuffix(b'\n')
+    if Path(os.fsdecode(top)).resolve() != Path(repo).resolve():
+        raise ValueError('来源必须是 Git 仓库根目录')
     entries, ignored = [], []
     for record in git(repo, 'ls-tree', '-rz', '--full-tree', commit, raw=True).split(b'\0'):
         if not record:
             continue
         meta, filename = record.split(b'\t', 1)
         mode, kind, oid = meta.split()
-        name = filename.decode('utf-8', 'strict')
-        safe_path(name)
+        try:
+            name = filename.decode('utf-8')
+        except UnicodeDecodeError:
+            ignored.append({'path': filename.decode('utf-8', 'backslashreplace'), 'reason': '文件名不是 UTF-8'})
+            continue
+        try:
+            safe_path(name)
+        except ValueError as exc:
+            ignored.append({'path': name, 'reason': str(exc)})
+            continue
         reason = excluded(name)
         if kind != b'blob' or mode not in (b'100644', b'100755'):
             reason = '符号链接/子模块/特殊文件尚不支持，未跟随读取'
@@ -183,9 +194,16 @@ def make_index(root, original, path, manifest):
         finally:
             g.db.close()
         for name, record in kb.load_registry(root).items():
+            if record.get('orphan'):
+                continue
             p = kb.page_path(root, name)
-            if p.is_file():
-                add('knowledge', record.get('title') or name, '@knowledge/' + p.relative_to(kb.kdir(root)).as_posix(), 1, p.read_text(encoding='utf-8'))
+            rel = '@knowledge/' + p.relative_to(kb.kdir(root)).as_posix()
+            try:
+                body = p.read_text(encoding='utf-8')
+            except (UnicodeDecodeError, OSError) as exc:
+                unindexed.append({'path': rel, 'reason': f'知识页读取失败：{exc}'})
+                continue
+            add('knowledge', record.get('title') or name, rel, 1, body)
         db.execute('CREATE INDEX doc_path ON documents(path)')
         db.commit()
     finally:
@@ -198,13 +216,13 @@ def build(folder):
     from . import kb
     from .config import load
     folder = Path(folder).resolve()
-    request = json.loads((folder / 'request.json').read_text())
+    request = json.loads((folder / 'request.json').read_text(encoding='utf-8'))
     actual_analyzer = analyzer_version()
     if request['analyzer'] != actual_analyzer:
         raise ValueError('分析器与固定输入不一致，请新建知识版本')
     original, root = folder / 'source', folder / 'analysis'
     checkpoint = folder / 'checkpoint.json'
-    state = json.loads(checkpoint.read_text()) if checkpoint.exists() else {}
+    state = json.loads(checkpoint.read_text(encoding='utf-8')) if checkpoint.exists() else {}
     if state and state.get('identity') != digest(request):
         raise ValueError('构建检查点不属于本次固定输入')
     state['identity'] = digest(request)
@@ -224,7 +242,7 @@ def build(folder):
             raise ValueError('来源使用保留命名空间 @knowledge，无法无歧义发布')
         atomic(folder / 'source-manifest.json', manifest)
         save('exported', exported=True, excluded=ignored)
-    manifest = json.loads((folder / 'source-manifest.json').read_text())
+    manifest = json.loads((folder / 'source-manifest.json').read_text(encoding='utf-8'))
     verify_files(original, manifest)
     if analyzer_version() != actual_analyzer:
         raise ValueError('构建期间分析器发生变化，拒绝发布')

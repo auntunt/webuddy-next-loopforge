@@ -12,7 +12,9 @@ that file; titles and assignments there always win.
 from __future__ import annotations
 
 import json
+import os
 import re
+import tempfile
 from collections import Counter, defaultdict
 from pathlib import Path
 
@@ -30,7 +32,7 @@ LAYER_WORDS = {"controller", "controllers", "service", "services", "impl", "web"
                "app", "server", "servers", "router", "routers", "mux", "internal", "cmd", "pkg", "vendor", "test",
                "tests", "middleware"}
 
-_ROUTE_PATH = re.compile(r"\s+(/[^\s?]*)")
+_ROUTE_PATH = re.compile(r"(?:^|\s+)(/[^\s?]*)")
 _ROUTE_VER = re.compile(r"^v\d+$")
 
 
@@ -55,11 +57,18 @@ def load(root: Path) -> dict:
     if p.exists():
         try:
             d = json.loads(p.read_text(encoding="utf-8"))
-            d.setdefault("domains", {})
-            d.setdefault("assign", {})
+            if not isinstance(d, dict):
+                raise ValueError("顶层必须是对象")
+            for field in ("domains", "assign"):
+                if not isinstance(d.setdefault(field, {}), dict):
+                    raise ValueError("%s 必须是对象" % field)
+            if not all(isinstance(domain, dict) for domain in d["domains"].values()):
+                raise ValueError("域定义必须是对象")
+            if not all(isinstance(target, str) for target in d["assign"].values()):
+                raise ValueError("分配的域 ID 必须是字符串")
             return d
-        except ValueError:
-            pass
+        except (ValueError, RecursionError) as exc:
+            raise ValueError("domains.json 已损坏或格式非法，已拒绝自动覆写以防丢失人工划分：%s" % exc) from exc
     return {"_说明": "业务域划分。可以改 title（域名称）和 assign（业务流 → 域）；tmh 重建时保留这里的划分，只为新业务流分配域。",
             "domains": {}, "assign": {}}
 
@@ -67,6 +76,11 @@ def load(root: Path) -> dict:
 def _slug(s: str) -> str:
     s = re.sub(r"[^\w一-鿿]+", "-", s).strip("-").lower()
     return s[:40] or "domain"
+
+
+def _winner(scores):
+    """Highest score, with the lexically first key winning ties."""
+    return max(sorted(scores), key=scores.__getitem__)
 
 
 class _UF:
@@ -90,14 +104,15 @@ def _source_module(flow: dict) -> str:
     """A convention entry's module is its source directory; shared tables never merge modules."""
     if flow.get("scope") != "source-backed-action-candidate":
         return ""
-    return flow.get("file", "").replace("\\", "/").split("/")[0]
+    first, separator, _ = flow.get("file", "").replace("\\", "/").partition("/")
+    return first if separator else ""
 
 
 def cluster(flows: list[dict], nodes: dict) -> tuple[list[list[str]], dict]:
     """Automatic clusters of flow ids, plus each flow's business key."""
     modules = defaultdict(list)
     rest = []
-    for f in flows:
+    for f in sorted(flows, key=lambda flow: flow["id"]):
         mod = _source_module(f)
         (modules[mod].append(f) if mod else rest.append(f))
     flows = rest
@@ -107,7 +122,10 @@ def cluster(flows: list[dict], nodes: dict) -> tuple[list[list[str]], dict]:
         fd = nodes.get("fn:" + f["handler"], {}).get("data", {})
         cls = fd.get("cls", "")
         bkey = fd.get("bkey") or (nodes.get(cls, {}).get("data", {}).get("bkey") if cls else None)  # Go package functions: their file
-        raw = bkey or f["handler"].split(".")[0].lower()
+        parts = f["handler"].lower().split(".")
+        raw = bkey or parts[0]
+        if not bkey and raw in LAYER_WORDS:
+            raw = next((s for s in parts[:-1] if s and s not in LAYER_WORDS), raw)
         # Go receiver/package names often say "handler"/"server": the route path
         # names the business area better. Keep a real bkey when there is one.
         keys[f["id"]] = raw if raw and len(raw) > 2 and raw not in LAYER_WORDS else (route_key(f.get("trigger", "")) or raw)
@@ -131,12 +149,12 @@ def cluster(flows: list[dict], nodes: dict) -> tuple[list[list[str]], dict]:
                 for t, ops in f["crud"].items():
                     if set(ops) & set("CUD"):
                         writes[t][g] += 1
-        gkey = {g: Counter(keys[f["id"]] for f in fl).most_common(1)[0][0] for g, fl in gflows.items()}
+        gkey = {g: _winner(Counter(keys[f["id"]] for f in fl)) for g, fl in gflows.items()}
         owner = {}
         for t, c in writes.items():  # a table belongs to the group named after it (USERS ↔ user), else to its main writer
             words = set(t.lower().split("_"))
             named = [g for g in c if gkey[g] in words or gkey[g] + "s" in words or gkey[g] + "es" in words]
-            owner[t] = max(named, key=lambda g: c[g]) if named else c.most_common(1)[0][0]
+            owner[t] = max(sorted(named or c), key=c.__getitem__)
         changed = False
         for g, fl in gflows.items():
             owns = [t for t, o in owner.items() if o == g]
@@ -149,7 +167,7 @@ def cluster(flows: list[dict], nodes: dict) -> tuple[list[list[str]], dict]:
                     if owner.get(t) not in (None, g):
                         mine[t] += 3 if set(ops) & set("CUD") else 1
             if mine:
-                uf.union(owner[mine.most_common(1)[0][0]], g)
+                uf.union(owner[_winner(mine)], g)
                 changed = True
         if not changed:
             break
@@ -168,8 +186,10 @@ def assign(root: Path, flows: list[dict], nodes: dict, common_pkg: list[str]) ->
     doms, asg = state["domains"], state["assign"]
     live = {f["id"] for f in flows}
     for fid in list(asg):
-        if fid not in live:
+        if live and fid not in live:
             del asg[fid]
+    for target in asg.values():
+        doms.setdefault(target, {"title": target, "key": target, "auto": False})
     for f in flows:
         if "domain" in f and f["id"] not in asg:
             target = f["domain"]
@@ -179,9 +199,9 @@ def assign(root: Path, flows: list[dict], nodes: dict, common_pkg: list[str]) ->
     for g in groups:
         votes = Counter(asg[f] for f in g if f in asg)
         if votes:
-            target = votes.most_common(1)[0][0]
+            target = _winner(votes)
         else:
-            key = Counter(keys[f] for f in g).most_common(1)[0][0]
+            key = _winner(Counter(keys[f] for f in g))
             target = _slug(key)
             base, k = target, 2
             while target in doms:
@@ -193,13 +213,14 @@ def assign(root: Path, flows: list[dict], nodes: dict, common_pkg: list[str]) ->
     for did in list(doms):
         if did not in set(asg.values()) and doms[did].get("auto"):
             del doms[did]
-    fl_by = {f["id"]: f for f in flows}
     # tables follow the domain that writes them most (then reads)
-    score = defaultdict(Counter)
-    for fid, did in asg.items():
-        for t, ops in fl_by[fid]["crud"].items():
-            score[t][did] += 3 if set(ops) & set("CUD") else 1
-    table_dom = {t: c.most_common(1)[0][0] for t, c in score.items()}
+    score = defaultdict(dict)
+    for f in flows:
+        did = asg[f["id"]]
+        for t, ops in f["crud"].items():
+            writes, reads = score[t].get(did, (0, 0))
+            score[t][did] = (writes + bool(set("CUD").intersection(ops)), reads + ("R" in ops))
+    table_dom = {t: _winner(c) for t, c in score.items()}
     # code follows the flows that reach it; code reached from several domains is shared
     code_dom = {}
     reach = defaultdict(set)
@@ -216,7 +237,7 @@ def assign(root: Path, flows: list[dict], nodes: dict, common_pkg: list[str]) ->
         if cls:
             cls_votes[cls][did] += 1
     for cls, c in cls_votes.items():
-        code_dom[cls] = c.most_common(1)[0][0] if len(c) == 1 else SHARED
+        code_dom[cls] = next(iter(c)) if len(c) == 1 else SHARED
     out = {}
     for did, d in doms.items():
         out[did] = {"title": d.get("title") or did, "key": d.get("key", ""),
@@ -225,5 +246,14 @@ def assign(root: Path, flows: list[dict], nodes: dict, common_pkg: list[str]) ->
     state["domains"], state["assign"] = doms, dict(sorted(asg.items()))
     p = domains_path(root)
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(state, ensure_ascii=False, indent=1), encoding="utf-8")
+    stream = tempfile.NamedTemporaryFile(mode="w", dir=p.parent, encoding="utf-8", delete=False)
+    temp = Path(stream.name)
+    try:
+        with stream:
+            json.dump(state, stream, ensure_ascii=False, indent=1)
+        if p.exists():
+            os.chmod(temp, p.stat().st_mode & 0o777)
+        os.replace(temp, p)
+    finally:
+        temp.unlink(missing_ok=True)
     return {"domains": out, "code_domain": code_dom}

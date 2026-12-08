@@ -16,13 +16,34 @@ KINDS = ("接口", "定时任务", "消息监听", "约定入口（待核实）"
 MODEL = "模型提出"
 PARSED = "工具解析"
 # Brackets are part of paths such as app/api/[id]/route.ts.
-REFERENCE = re.compile(r"((?:[\w./\\\[\]@-]|\([\w-]+\)/)+\.\w+|Dockerfile|Makefile):(\d+)(?:-(\d+))?")
+# In running prose, whitespace separates a bare citation from its context.
+# A standalone reference or a backtick-delimited path may contain spaces.
+_PATH_CHAR = r"(?:[\w./\\\[\]@-]|\([\w-]+\)/)"
+_PLAIN_FILE = rf"(?!\d{{1,3}}(?:\.\d{{1,3}}){{3}}:\d)(?:{_PATH_CHAR}+\.\w+|Dockerfile|Makefile)"
+_SPACED_FILE = rf"{_PATH_CHAR}+(?: +{_PATH_CHAR}+)+\.\w+"
+_LOCATION = r":(\d+)(?:-(\d+))?"
+REFERENCE = re.compile(rf"((?<=`){_SPACED_FILE}|\A{_SPACED_FILE}(?=:\d+(?:-\d+)?\Z)|{_PLAIN_FILE}){_LOCATION}")
 KEY = re.compile(r"[\w-]+")
 EXAMPLE = {"flows": [{"id": "collect-company", "name": "采集客户信息", "kind": "接口",
                       "trigger": "POST /api/collect", "entry": "app/api/collect/route.ts:12",
                       "steps": [{"name": "读取客户", "where": "lib/collect.ts:30-35"}],
                       "tables": {"COMPANY": "R"}, "domain": "collect"}],
            "tables": [{"name": "COMPANY", "where": "db/schema.sql:12"}]}
+
+
+def _source_lines(text):
+    lines = re.split(r"\r\n|\r|\n", text)
+    if not lines[-1]:
+        lines.pop()
+    return lines
+
+
+def _sensitive(path):
+    name = path.name.casefold()
+    return (name in {".env", "secrets.json", "credentials.json", "id_rsa", "id_ed25519", "id_ecdsa"}
+            or name.startswith(".env.")
+            or name.endswith((".key", ".pem", ".p12", ".pfx", ".crt", ".cer", ".jks", ".keystore"))
+            or any(part.casefold() in {"secrets", "credentials", ".ssh", ".git"} for part in path.parts))
 
 
 def evidence(root, where, *, allowed=None, relocate=None):
@@ -33,13 +54,20 @@ def evidence(root, where, *, allowed=None, relocate=None):
     file, first, last = m.groups()
     path = Path(file)
     fp = root / path
-    if path.is_absolute() or ".." in path.parts or not fp.resolve().is_relative_to(root.resolve()):
+    base = root.resolve()
+    try:
+        resolved = fp.resolve()
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(f"{where}（无法解析证据路径）") from exc
+    if path.is_absolute() or ".." in path.parts or not resolved.is_relative_to(base):
         raise ValueError(f"{where}（须引用项目内文件）")
-    if not fp.is_file():
+    if _sensitive(path) or _sensitive(resolved.relative_to(base)):
+        raise ValueError(f"{where}（不能引用凭据或敏感文件）")
+    if not resolved.is_file():
         raise ValueError(f"{where}（文件不存在）")
     if allowed is not None and file not in allowed:
         raise ValueError(f"{where}（不属于索引源码）")
-    lines = (read_text(fp) or "").splitlines()
+    lines = _source_lines(read_text(resolved) or "")
     start, end = int(first), int(last or first)
     if relocate:
         start, end = relocate(file, start, end, lines)
@@ -61,6 +89,7 @@ def validate(root: Path, text: str, parsed_tables, parsed_flows, source_files, p
         return result
     from .kb import page_path
     known = set(parsed_tables)
+    known_ci = {t.lower(): t for t in known}
     page_names = {}
     for name in parsed_tables:
         page_names[page_path(root, "tbl:" + name).name.casefold()] = name
@@ -95,8 +124,14 @@ def validate(root: Path, text: str, parsed_tables, parsed_flows, source_files, p
                     return start, end
                 ref = old_refs[where]
                 start, end = ref["line"], ref["end"]
-                old = decode_source(previous.source_bytes(file))
-            before = old.splitlines()
+                try:
+                    raw = previous.source_bytes(file)
+                except Exception as exc:
+                    raise ValueError(f"{where}（原源码不可读，请重新核验证据）") from exc
+                old = decode_source(raw) if raw is not None else None
+                if old is None:
+                    raise ValueError(f"{where}（缺少原源码，请重新核验证据）")
+            before = _source_lines(old)
             if not 1 <= start <= end <= len(before):
                 raise ValueError(f"{where}（原文件行号越界或倒序）")
             if file not in changes:
@@ -110,7 +145,12 @@ def validate(root: Path, text: str, parsed_tables, parsed_flows, source_files, p
                     continue
                 if tag == "equal":
                     spans.append((c + max(start - 1, a) - a, c + min(end, b) - a))
-                else:
+                elif tag == "replace":
+                    if a <= start - 1 and end <= b:
+                        old_text = "\n".join(before[start - 1:end])
+                        new_text = "\n".join(lines[c:d])
+                        if SequenceMatcher(None, old_text, new_text).ratio() < 0.45:
+                            raise ValueError(f"{where}（所引内容已被替换，请重新核验证据）")
                     spans.append((c, d))
             if not spans:
                 raise ValueError(f"{where}（所引行已删除或超出原文件）")
@@ -142,7 +182,7 @@ def validate(root: Path, text: str, parsed_tables, parsed_flows, source_files, p
                 if group == "tables":
                     fields(row, "where")
                     ref, code = cite(row["where"], refs)
-                    if value in known:
+                    if value in known or value.lower() in known_ci:
                         duplicates.append(f"{label}：已有工具解析的表")
                     else:
                         filename = page_path(root, nid).name.casefold()
@@ -151,6 +191,7 @@ def validate(root: Path, text: str, parsed_tables, parsed_flows, source_files, p
                         page_names[filename] = value
                         tables.append((value, ref, code))
                         known.add(value)
+                        known_ci[value.lower()] = value
                     continue
                 fields(row, "name kind trigger entry domain")
                 if not KEY.fullmatch(value) or value != value.lower() or not KEY.fullmatch(row["domain"]):
@@ -166,11 +207,18 @@ def validate(root: Path, text: str, parsed_tables, parsed_flows, source_files, p
                     ref, body = cite(step["where"], refs)
                     citations.append(dict(ref, name=step["name"]))
                     code.append(body)
+                resolved_tables = {}
                 for table, ops in row["tables"].items():
-                    if table not in known:
+                    canonical = table if table in known else known_ci.get(table.lower())
+                    if not canonical:
                         raise ValueError("表不存在：" + table)
                     if not isinstance(ops, str) or not re.fullmatch("[CRUD]+", ops) or len(set(ops)) != len(ops):
                         raise ValueError(f"{table} 操作须为 C、R、U、D 的不重复组合")
+                    if canonical in resolved_tables:
+                        resolved_tables[canonical] = "".join(dict.fromkeys(resolved_tables[canonical] + ops))
+                    else:
+                        resolved_tables[canonical] = ops
+                row["tables"] = resolved_tables
                 if row["trigger"] in triggers or (entry["file"], entry["line"]) in locations:
                     duplicates.append(f"{label}：已有工具解析的入口 {row['trigger']}")
                 elif row["trigger"] in used_triggers or value in parsed_ids:

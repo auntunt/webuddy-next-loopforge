@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 
 from .config import tmh_dir
+from .evidence import _append_line, _append_lock
 
 KINDS = ("command", "finding", "decision", "question", "change", "verify")
 
@@ -22,8 +23,9 @@ def log(root: Path, kind: str, text: str, **extra) -> None:
     rec = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S"), "kind": kind, "text": text}
     rec.update({k: v for k, v in extra.items() if v not in (None, "", [], {})})
     try:
-        with (x / "activity.jsonl").open("a", encoding="utf-8") as f:
-            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        path = x / "activity.jsonl"
+        with _append_lock(path):
+            _append_line(path, rec)
     except OSError:
         pass
 
@@ -33,9 +35,11 @@ def read(root: Path) -> list[dict]:
     if not p.exists():
         return []
     out = []
-    for line in p.read_text(encoding="utf-8").splitlines():
+    for line in p.read_bytes().split(b"\n"):
         try:
-            out.append(json.loads(line))
-        except ValueError:
+            event = json.loads(line.removesuffix(b"\r").decode("utf-8"))
+        except (ValueError, RecursionError):
             continue
+        if isinstance(event, dict):
+            out.append(event)
     return out

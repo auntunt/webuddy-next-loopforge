@@ -111,7 +111,7 @@ def glossary(root: Path) -> list[tuple[str, str]]:
     if not p.exists():
         return []
     rows = []
-    for line in p.read_text(encoding="utf-8").splitlines():
+    for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
         cells = [c.strip() for c in line.strip().strip("|").split("|")]
         if len(cells) >= 2 and cells[0] and not set(cells[0]) <= set("-: ") and cells[0] != "业务词":
             rows.append((cells[0], cells[1]))
@@ -126,17 +126,29 @@ def _docs(root: Path, g: Graph, reg: dict) -> list[dict]:
         p = kb.page_path(root, pid)
         if not p.exists():
             continue
-        pg = kb.parse_page(p.read_text(encoding="utf-8"))
+        pg = kb.parse_page(p.read_text(encoding="utf-8", errors="replace"))
         # only what a person wrote counts: skeleton headings and （提示） placeholders would match every page
         body = "\n".join(l for l in pg["body"].splitlines() if not re.match(r"\s*(#|（.*）\s*$)", l))
         text = " ".join([pg["meta"].get("title", ""), pg["meta"].get("summary", "")] * 3 + [body, pid])
         docs.append({"id": pid, "type": "page", "text": text, "title": (pg["meta"].get("title", "") + " " + pid).lower()})
+    for fname in ("pitfalls.md", "decisions.md", "glossary.md"):
+        fp = kb.kdir(root) / fname
+        if fp.is_file() and not fp.is_symlink():
+            try:
+                if not fp.resolve().is_relative_to(root.resolve()):
+                    continue
+                raw_txt = fp.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            body_lines = [l for l in raw_txt.splitlines() if l.strip() and not re.match(r"^\s*(?:<!--|[-|: ]+$)", l)]
+            if body_lines:
+                docs.append({"id": fname, "type": "page", "text": "\n".join(body_lines), "title": fname.lower()})
     for n in g.nodes():
         if n["kind"] in ("file", "mod", "ext"):
             continue
         d = n["data"]
         text = " ".join(str(x) for x in (n["name"], n["label"], n["id"], d.get("comment", ""), d.get("trigger", ""), d.get("handler", ""),
-                                         d.get("entity", ""), " ".join(d.get("crud", {}).keys()),
+                                         d.get("entity", ""), " ".join(d["crud"]) if isinstance(d.get("crud"), dict) else "",
                                          " ".join(r.get("msg", "") for r in d["rules"] if isinstance(r, dict)) if isinstance(d.get("rules"), list) else "",
                                          " ".join(d.get("texts") or [])))
         docs.append({"id": n["id"], "type": n["kind"], "text": text, "title": ("%s %s" % (n["name"], n["label"] or "")).lower()})
@@ -150,17 +162,16 @@ _INDEX: dict = {}
 
 def _stamp(root: Path) -> tuple:
     from .graph import graph_path
-    st = []
-    for p in (graph_path(root), kb._reg_path(root), kb.kdir(root) / "glossary.md"):
+    knowledge = kb.kdir(root)
+    paths = [graph_path(root), kb._reg_path(root), *sorted(knowledge.rglob("*.md"))]
+    stamp = []
+    for path in paths:
         try:
-            st.append(int(p.stat().st_mtime))
-        except OSError:
-            st.append(0)
-    newest, n = 0, 0
-    for p in kb.kdir(root).rglob("*.md") if kb.kdir(root).is_dir() else []:
-        n += 1
-        newest = max(newest, int(p.stat().st_mtime))
-    return tuple(st + [newest, n, 3])  # last item: index format
+            stat = path.stat()
+        except FileNotFoundError:
+            continue
+        stamp.append((path.relative_to(root).as_posix(), stat.st_mtime_ns, stat.st_size))
+    return tuple(stamp)
 
 
 def _build(root: Path, g: Graph, reg: dict) -> dict:
@@ -177,9 +188,35 @@ def _build(root: Path, g: Graph, reg: dict) -> dict:
     return {"docs": meta, "post": dict(post)}
 
 
+def _valid_index(ix) -> bool:
+    if not isinstance(ix, dict):
+        return False
+    docs, post = ix.get("docs"), ix.get("post")
+    if not isinstance(docs, list) or not isinstance(post, dict):
+        return False
+    for doc in docs:
+        if (not isinstance(doc, (list, tuple)) or len(doc) != 5
+                or not all(isinstance(x, str) for x in doc[:4])
+                or type(doc[4]) is not int or not 0 <= doc[4] <= 2**63 - 1):
+            return False
+    for term, postings in post.items():
+        if not isinstance(term, str) or not isinstance(postings, list):
+            return False
+        for pair in postings:
+            if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                return False
+            i, count = pair
+            if type(i) is not int or not 0 <= i < len(docs) or type(count) is not int or not 0 < count <= docs[i][4]:
+                return False
+    return True
+
+
 def index(root: Path, g: Graph | None = None, reg: dict | None = None) -> dict:
     import marshal
+    import tempfile
     from .config import tmh_dir
+    if g is not None or reg is not None:
+        return _build(root, g if g is not None else Graph(root), reg if reg is not None else kb.load_registry(root))
     key, stamp = str(Path(root).resolve()), _stamp(root)
     hit = _INDEX.get(key)
     if hit and hit[0] == stamp:
@@ -189,18 +226,22 @@ def index(root: Path, g: Graph | None = None, reg: dict | None = None) -> dict:
     try:
         with open(f, "rb") as fh:
             saved = marshal.load(fh)
-        if saved.get("stamp") == list(stamp):
+        if isinstance(saved, dict) and saved.get("stamp") == list(stamp) and _valid_index(saved.get("ix")):
             ix = saved["ix"]
-    except (OSError, ValueError, EOFError, TypeError, AttributeError):
+    except (OSError, ValueError, EOFError, TypeError, RecursionError):
         ix = None
     if ix is None:
-        ix = _build(root, g or Graph(root), reg if reg is not None else kb.load_registry(root))
+        ix = _build(root, Graph(root), kb.load_registry(root))
         try:
             f.parent.mkdir(parents=True, exist_ok=True)
-            tmp = f.with_suffix(".tmp")
-            with open(tmp, "wb") as fh:
-                marshal.dump({"stamp": list(stamp), "ix": ix}, fh)
-            tmp.replace(f)
+            fh = tempfile.NamedTemporaryFile(dir=f.parent, delete=False)
+            tmp = Path(fh.name)
+            try:
+                with fh:
+                    marshal.dump({"stamp": list(stamp), "ix": ix}, fh)
+                tmp.replace(f)
+            finally:
+                tmp.unlink(missing_ok=True)
         except OSError:
             pass  # a read-only checkout still searches, just without the disk cache
     _INDEX.clear()  # one project's index at a time is plenty for memory
@@ -261,20 +302,32 @@ def search(root: Path, query: str, limit: int = 30, params: dict | None = None) 
         s /= max(1.0, ln / avg) ** p["length_norm"]  # a very long page mentions everything once; don't let length win
         hit = sum(1 for t in qw if len(t) >= 2 and t in title)
         scored.append((s * weight.get(typ, 1.0) * (1 + p["title_hit_boost"] * min(hit, 2)), i))
-    scored.sort(key=lambda x: -x[0])
+    scored.sort(key=lambda x: (-x[0], docs[x[1]][0]))
     # stage 2: which domains do the best hits agree on? Domain pages and nodes vote double.
     votes = defaultdict(float)
     for s, i in scored[:80]:
         nid, typ, _, dm, _ = docs[i]
         if dm:
             votes[dm] += s * (p["domain_vote_dom_double"] if nid.startswith("dom:") else 1)
-    top = sorted(votes.items(), key=lambda x: -x[1])
+    top = sorted(votes.items(), key=lambda x: (-x[1], x[0]))
     keep = {d for d, v in top[:p["domain_top"]] if top and v >= top[0][1] * p["domain_keep_ratio"]}
     if keep and len(top) > len(keep):
         scored = [(s * (p["domain_keep"] if docs[i][3] in keep else (p["domain_penalty"] if docs[i][3] else 1.0)), i)
                   for s, i in scored]
-        scored.sort(key=lambda x: -x[0])
-    return [(s, {"id": docs[i][0], "type": docs[i][1], "title": docs[i][2], "domain": docs[i][3]}) for s, i in scored[:limit]]
+        scored.sort(key=lambda x: (-x[0], docs[x[1]][0]))
+    return [
+        (
+            s,
+            {
+                "id": docs[i][0],
+                "type": docs[i][1],
+                "title": docs[i][2],
+                "domain": docs[i][3],
+                **({"file": f".tmh/knowledge/{docs[i][0]}"} if docs[i][0] in ("pitfalls.md", "decisions.md", "glossary.md") else {}),
+            },
+        )
+        for s, i in scored[:limit]
+    ]
 
 
 # ---- optional graph ranker: personalized PageRank over the knowledge graph -----
@@ -337,7 +390,13 @@ def personalized_pagerank(root: Path, seeds, graph: Graph | None = None, damping
         pairs[dst][src] = pairs[dst].get(src, 0.0) + w
 
     raw = dict(seeds) if isinstance(seeds, dict) else dict(seeds or [])
-    p = {nid: float(s) for nid, s in raw.items() if nid in node_ids and float(s or 0.0) > 0}
+    p = {}
+    for nid, value in raw.items():
+        w = float(value or 0.0)
+        if not math.isfinite(w):
+            raise ValueError("PageRank seed weights must be finite")
+        if nid in node_ids and w > 0:
+            p[nid] = w
     total = sum(p.values())
     if total <= 0:
         return {}
@@ -374,7 +433,7 @@ def build_context(root: Path, query: str, budget: int = 8000) -> str:
     reg = kb.load_registry(root)
     hits = search(root, query, limit=40)
     if not hits:
-        return "知识库里没有找到和“%s”相关的内容。换个说法（业务词、URL、类名、表名）再试，或者用 tmh where 按关键词搜代码。" % query
+        return _bounded("知识库里没有找到和“%s”相关的内容。换个说法（业务词、URL、类名、表名）再试，或者用 tmh where 按关键词搜代码。" % query, budget)
     score = defaultdict(float)
     for s, d in hits:
         score[d["id"]] += s
@@ -431,7 +490,7 @@ def build_context(root: Path, query: str, budget: int = 8000) -> str:
         out.append("## 相关业务流")
         for f in flows:
             d = f["data"]
-            items = sorted(d.get("crud", {}).items(), key=lambda x: (not set(x[1]) & set("CUD"), x[0]))  # writes first
+            items = sorted((d["crud"] if isinstance(d.get("crud"), dict) else {}).items(), key=lambda x: (not set(x[1]) & set("CUD"), x[0]))  # writes first
             crud = "、".join("%s(%s)" % (t, o) for t, o in items[:10]) + ("等 %d 张" % len(items) if len(items) > 10 else "")
             name = f["name"] if f["name"] != d.get("trigger") else ""
             out.append("- `%s` %s → `%s` (%s:%d)%s%s" % (d.get("trigger", ""), name, d.get("handler", ""), f["file"], f["line"],
@@ -469,18 +528,21 @@ def build_context(root: Path, query: str, budget: int = 8000) -> str:
     unwritten = [p for p in pages if reg[p].get("status", kb.STATUS_NEW) == kb.STATUS_NEW and not reg[p].get("stale")]
     if unwritten:
         out.append("- 这些页面还没写说明，任务里弄清楚后用 `tmh kb next --page <id>` 补上：" + "、".join(unwritten[:5]))
-    text = "\n".join(out)
-    if len(text) > budget:
-        # Never cut silently: the caller must be able to tell that evidence was
-        # left out and where to read it. The notice is counted against the
-        # budget, so the returned pack still honours its own limit.
-        dropped_chars = len(text) - budget
-        marker = ("\n\n…（预算 %d 字符已满：省略 %d 字符未展开；加大 --budget、用 `tmh context --json` "
-                  "查看结构化清单，或按页面 id 用 `tmh kb read <id>` 读全文。需求原文与原始证据不受影响。）"
-                  % (budget, dropped_chars))
-        keep = max(0, budget - len(marker))
-        cut = text[:keep]
-        if "\n" in cut:
-            cut = cut[: cut.rfind("\n")]
-        text = cut + marker
-    return text
+    return _bounded("\n".join(out), budget)
+
+
+def _bounded(text: str, budget: int) -> str:
+    if budget <= 0 or len(text) <= budget:
+        return text
+    # Reserving room for the count can itself change the number of digits.
+    full_notice = ("\n\n…（预算 %d 字符已满：省略 %%d 字符未展开；加大 --budget、用 `tmh context --json` "
+                   "查看结构化清单，或按页面 id 用 `tmh kb read <id>` 读全文。需求原文与原始证据不受影响。）" % budget)
+    for template in (full_notice, "…（省略 %d 字符）"):
+        keep = budget
+        while keep >= 0:
+            marker = template % (len(text) - keep)
+            room = budget - len(marker)
+            if room >= keep:
+                return text[:keep] + marker
+            keep = room
+    return text[:budget - 1] + "…"

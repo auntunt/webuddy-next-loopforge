@@ -9,7 +9,10 @@ BASE = Path(__file__).resolve().parent
 if str(BASE) not in sys.path:
     sys.path.insert(0, str(BASE))
 
-import bridge
+try:
+    from tmh import bridge
+except ImportError:
+    import bridge
 
 
 class TestUniversalKBFallback(unittest.TestCase):

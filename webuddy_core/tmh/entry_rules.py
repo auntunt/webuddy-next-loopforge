@@ -7,8 +7,16 @@ stored in .tmh/entry-rules.json with provenance. Model output is data, never
 executed code; applied entries stay labelled 模型识别入口（待核实）."""
 import hashlib
 import json
+import os
 import re
 from pathlib import Path
+
+from .fsutil import is_safe_regular_file, read_regular_bytes
+
+try:
+    from re import _parser as regex_parser
+except ImportError:  # Python 3.10
+    import sre_parse as regex_parser
 
 RULE_FILE = "entry-rules.json"
 ENTRY_SUFFIXES = ("Action", "Controller", "Servlet", "Job", "Listener", "Endpoint")
@@ -27,19 +35,26 @@ _OVER_BROAD = re.compile(r"^\.\*$|^\.\+$|^\(\?:\.\*\)\*$|^\w*\.\*$")
 
 def uncovered_candidates(classes: dict, covered: set) -> list:
     """Likely entry classes not covered by any flow. `classes` is codeindex's name→[cls] map."""
+    return _uncovered(classes, covered, set())
+
+
+def _uncovered(classes, covered, map_named):
     out = []
     for name, cs in classes.items():
         for c in cs:
-            if c.get("kind") != "class" or name in covered or c["name"] in covered:
+            fqn = c.get("fqn") or name
+            if {name, c.get("name"), fqn} & covered:
                 continue
-            why = ""
-            if name.endswith(ENTRY_SUFFIXES):
+            is_class = c.get("kind") == "class"
+            if is_class and name.endswith(ENTRY_SUFFIXES):
                 why = "命名形态像入口类"
-            elif ENTRY_BASES & set(c.get("bases") or []):
+            elif is_class and ENTRY_BASES & set(c.get("bases") or []):
                 why = "继承了框架入口基类"
-            if not why:
+            elif name in map_named or fqn in map_named:
+                why = "框架配置中登记过"
+            else:
                 continue
-            out.append({"class": c["fqn"] or name, "name": name, "file": c["file"], "bases": list(c.get("bases") or []),
+            out.append({"class": fqn, "name": name, "file": c["file"], "bases": list(c.get("bases") or []),
                         "methods": sorted(c.get("methods") or {}), "why": why,
                         "module": (c["file"].split("/", 1)[0] if "/" in c["file"] else "")})
     out.sort(key=lambda x: (x["module"], x["class"]))
@@ -49,18 +64,34 @@ def uncovered_candidates(classes: dict, covered: set) -> list:
 def coverage(classes: dict, flows: list, map_named: set) -> dict:
     """`map_named`: classes referenced by framework config (web.xml/struts/spring); they count as entry candidates even without a name suffix."""
     covered = {f["handler"].rsplit(".", 1)[0] for f in flows}
-    uncovered = uncovered_candidates(classes, covered | set())
-    extra = []
-    for name in sorted(map_named - covered):
-        for c in classes.get(name, []):
-            if name not in {u["name"] for u in uncovered}:
-                extra.append({"class": c["fqn"] or name, "name": name, "file": c["file"], "bases": list(c.get("bases") or []),
-                              "methods": sorted(c.get("methods") or {}), "why": "框架配置中登记过", "module": c["file"].split("/", 1)[0] if "/" in c["file"] else ""})
-    uncovered += extra
+    uncovered = _uncovered(classes, covered, map_named)
     per_module = {}
     for u in uncovered:
         per_module[u["module"]] = per_module.get(u["module"], 0) + 1
     return {"total": len(uncovered), "per_module": per_module, "uncovered": uncovered}
+
+
+_REPEATS = {regex_parser.MAX_REPEAT, regex_parser.MIN_REPEAT, getattr(regex_parser, "POSSESSIVE_REPEAT", None)}
+
+
+def _check_repeats(tokens, inside_repeat=False):
+    for op, args in tokens:
+        if op in _REPEATS:
+            low, high, child = args
+            if inside_repeat or low > 100 or (high != regex_parser.MAXREPEAT and high > 200):
+                raise ValueError("规则中的正则含嵌套量词或重复次数过大")
+            _check_repeats(child, True)
+        elif op in (regex_parser.SUBPATTERN, regex_parser.ASSERT, regex_parser.ASSERT_NOT):
+            _check_repeats(args[-1], inside_repeat)
+        elif op == getattr(regex_parser, "ATOMIC_GROUP", None):
+            _check_repeats(args, inside_repeat)
+        elif op == regex_parser.BRANCH:
+            for branch in args[1]:
+                _check_repeats(branch, inside_repeat)
+        elif op == regex_parser.GROUPREF_EXISTS:
+            for branch in args[1:]:
+                if branch is not None:
+                    _check_repeats(branch, inside_repeat)
 
 
 def _valid_regex(pattern):
@@ -69,9 +100,10 @@ def _valid_regex(pattern):
     if _OVER_BROAD.match(pattern.strip()):
         raise ValueError("规则中的类匹配过于宽泛：%s" % pattern)
     try:
+        _check_repeats(regex_parser.parse(pattern, 0))
         return re.compile(pattern)
-    except re.error as exc:
-        raise ValueError("规则中的正则不合法：%s" % exc)
+    except (re.error, OverflowError) as exc:
+        raise ValueError("规则中的正则不合法：%s" % exc) from exc
 
 
 def validate_document(doc) -> list:
@@ -85,15 +117,17 @@ def validate_document(doc) -> list:
         if not isinstance(r, dict) or set(r) - {"class_pattern", "extends", "method_visibility", "method_pattern", "url_template", "reason"}:
             raise ValueError("规则含不支持的字段")
         out = {"class_pattern": _valid_regex(r.get("class_pattern")).pattern}
-        if r.get("extends"):
+        if r.get("extends") is not None:
             if not isinstance(r["extends"], str) or len(r["extends"]) > 200:
                 raise ValueError("extends 字段不合法")
             out["extends"] = r["extends"].split(".")[-1]
         if r.get("method_visibility") not in (None, "public"):
             raise ValueError("method_visibility 只支持 public")
-        if r.get("method_pattern"):
+        if r.get("method_visibility") == "public":
+            out["method_visibility"] = "public"
+        if r.get("method_pattern") is not None:
             out["method_pattern"] = _valid_regex(r["method_pattern"]).pattern
-        if r.get("url_template"):
+        if r.get("url_template") is not None:
             if not isinstance(r["url_template"], str) or len(r["url_template"]) > 200:
                 raise ValueError("url_template 字段不合法")
             out["url_template"] = r["url_template"]
@@ -105,13 +139,19 @@ def validate_document(doc) -> list:
 
 
 def load_rules(root: Path):
-    path = Path(root) / ".tmh" / RULE_FILE
-    if not path.exists():
+    resolved = Path(root).resolve()
+    path = resolved / ".tmh" / RULE_FILE
+    try:
+        if not is_safe_regular_file(resolved, path):
+            return None
+        raw = read_regular_bytes(path, root=resolved)
+        if raw is None:
+            return None
+        doc = json.loads(raw.decode("utf-8"))
+        rules = validate_document(doc)
+    except (OSError, ValueError, RecursionError):
         return None
-    doc = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(doc, dict) or not isinstance(doc.get("rules"), list):
-        return None
-    return doc
+    return {**doc, "rules": rules}
 
 
 def apply_rules(root: Path, fb) -> list:
@@ -119,10 +159,7 @@ def apply_rules(root: Path, fb) -> list:
     doc = load_rules(root)
     if not doc:
         return []
-    try:
-        rules = validate_document(doc)
-    except ValueError:
-        return []
+    rules = doc["rules"]
     framework = doc.get("framework", "")
     entries = []
     for name, cs in fb.classes.items():
@@ -147,6 +184,8 @@ def apply_rules(root: Path, fb) -> list:
                                     "limitations": ["模型识别入口（待核实）：%s" % rule["reason"]],
                                     "registration": ".tmh/%s（%s）" % (RULE_FILE, framework)})
                     break
+                else:
+                    continue  # No method emitted an entry; try the next rule.
                 break
     return entries
 
@@ -154,10 +193,16 @@ def apply_rules(root: Path, fb) -> list:
 def summarize(root: Path, m: dict, uncovered: list) -> str:
     """Bounded input for the model: build files, framework config excerpts, top candidates."""
     parts = []
-    for e in m.get("endpoints", [])[:1]:
-        pass  # endpoints are covered already; only evidence sources follow
-    for name in ("pom.xml", "build.xml", "build.gradle", "web.xml", "struts.xml", "struts-config.xml", "applicationContext.xml"):
-        p = next(Path(root).rglob(name), None)
+    names = ("pom.xml", "build.xml", "build.gradle", "web.xml", "struts.xml", "struts-config.xml", "applicationContext.xml")
+    matches = {}
+    for directory, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in {".git", "node_modules", ".tmh"}]
+        for name in set(names).intersection(files):
+            path = Path(directory) / name
+            if (name not in matches or path < matches[name]) and path.is_file():
+                matches[name] = path
+    for name in names:
+        p = matches.get(name)
         if p:
             parts.append("== %s ==\n%s" % (p.relative_to(root), p.read_text(encoding="utf-8", errors="replace")[:4000]))
     for u in uncovered[:MAX_CANDIDATES]:

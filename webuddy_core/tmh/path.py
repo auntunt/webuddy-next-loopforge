@@ -15,8 +15,11 @@ Test files never count as reaching an entry: a change that only adds tests or do
 """
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
+
+from .fsutil import is_safe_regular_file, read_regular_bytes
 
 CODE_EXT = (".java", ".cs", ".vb", ".go", ".kt", ".scala")
 SQL_XML = re.compile(r"<(select|insert|update|delete)\b[^>]*\bid\s*=\s*[\"']([^\"']+)", re.I)
@@ -30,18 +33,23 @@ def _overlap(spans, a, b) -> bool:
 
 def _xml_statements(path: Path) -> list[tuple[str, int, int]]:
     """(statement id, first line, last line) of the MyBatis statements in a mapper file."""
-    try:
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
+    raw = read_regular_bytes(path)
+    if raw is None:
         return []
-    out, cur = [], None
-    for i, l in enumerate(lines, 1):
-        m = SQL_XML.search(l)
-        if m and cur is None:
-            cur = (m.group(2), i)
-        if cur and re.search(r"</(select|insert|update|delete)\s*>", l, re.I):
-            out.append((cur[0], cur[1], i))
-            cur = None
+    source = raw.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+    out = []
+    end = 0
+    line = 1
+    closing = None
+    for tag in re.finditer(r"</(?:select|insert|update|delete)\s*>|" + SQL_XML.pattern, source, re.I):
+        line += source.count("\n", end, tag.start())
+        if closing is None and tag[1]:
+            name, first, closing = tag[2], line, tag[1].lower()
+        elif closing and tag[0][2:].rstrip(" >\t\r\n").lower() == closing:
+            out.append((name, first, line))
+            closing = None
+        line += tag[0].count("\n")
+        end = tag.end()
     return out
 
 
@@ -60,11 +68,15 @@ def resolve_entries(flows: list[dict], names: list[str]) -> tuple[list[dict], li
 
 
 def path_check(root: Path, tid: str = "", entry_names: list[str] | None = None) -> dict:
-    from . import acceptance, codeindex, flow as flowmod
+    from . import codeindex, flow as flowmod
     from .fsutil import git_changed_files, git_changed_lines
-    from .verify import load_baseline, source_changes
     root = root.resolve()
     if entry_names is None:
+        try:
+            from . import acceptance
+        except ImportError:
+            return {"ok": False, "entries": [], "flows": [], "covered": [], "breaks": [], "manual": [],
+                    "problems": ["缺少契约解析模块 tmh.acceptance，无法按任务 ID 读取契约，请显式传入 entry_names"]}
         text = acceptance.find_contract(root, tid).read_text(encoding="utf-8")
         entry_names = acceptance.entries(text)
     res = {"ok": False, "entries": entry_names, "flows": [], "covered": [], "breaks": [], "manual": [], "problems": []}
@@ -77,6 +89,23 @@ def path_check(root: Path, tid: str = "", entry_names: list[str] | None = None) 
     res["flows"] = [f["id"] for f in mine]
     for m in missing:
         res["problems"].append("入口 %s 在业务流里找不到（反射/配置分派的入口图谱看不到，请在契约里改写成可追踪的入口，或把这条 AC 标 L4）" % m)
+    try:
+        from .verify import load_baseline, source_changes
+    except ImportError:
+        def load_baseline(repo):
+            path = repo / ".tmh/baseline.json"
+            if is_safe_regular_file(repo, path):
+                try:
+                    raw = read_regular_bytes(path, path.lstat().st_size, root=repo)
+                    data = json.loads(raw) if raw is not None else None
+                    return data if isinstance(data, dict) else None
+                except (ValueError, OSError):
+                    pass
+            return None
+
+        def source_changes(paths):
+            return [p for p in paths if not p.startswith(".tmh/")]
+
     base = load_baseline(root)
     head = base.get("head") if base else None
     files = git_changed_files(root, head)
@@ -136,8 +165,7 @@ def path_check(root: Path, tid: str = "", entry_names: list[str] | None = None) 
                         res["breaks"].append("%s:%d %s 属于契约外的业务流 %s（改到别的业务了，或契约入口没写全）" % (f, a, lab, other[lab]))
                     else:
                         res["breaks"].append("%s:%d %s 没有任何入口调用到它（平行实现：写了但没接上）" % (f, a, lab))
-        elif f.endswith(".xml") and _xml_statements(root / f):
-            stm = _xml_statements(root / f)
+        elif f.endswith(".xml") and is_safe_regular_file(root, root / f) and (stm := _xml_statements(root / f)):
             for a, b in hunks:
                 inside = [s for s in stm if s[1] <= b and s[2] >= a]
                 if not inside:
