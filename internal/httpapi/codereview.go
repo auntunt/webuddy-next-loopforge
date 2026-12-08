@@ -200,7 +200,8 @@ func (h *codeReviewHandlers) get(c *gin.Context) {
 	if err == nil {
 		enforcePeer, _ := h.peerReviewRequiredForProject(detail.Review.ProjectID)
 		detail.PeerReviewRequired = enforcePeer
-		if stale, reason := h.svc.VerifyFreshnessCached(c.Request.Context(), detail.Review); stale {
+		stale, exempt409, exemptReason, reason := h.svc.VerifyFreshnessCachedEx(c.Request.Context(), detail.Review)
+		if stale {
 			detail.Stale = true
 			detail.StaleReason = reason
 			for i := range detail.Feedback {
@@ -209,7 +210,12 @@ func (h *codeReviewHandlers) get(c *gin.Context) {
 		}
 		detail.FreshnessChecked = true
 		detail.Delivery = h.buildDeliveryContext(c.Request.Context(), detail)
-		detail.LifecycleFields = h.reviewLifecycle(detail, defaultAutoTestStore.reviewVerificationSnapshot(detail.Review.ProjectID))
+		lf := h.reviewLifecycle(detail, defaultAutoTestStore.reviewVerificationSnapshot(detail.Review.ProjectID))
+		if exempt409 {
+			lf.Exempt409 = true
+			lf.Exempt409Reason = exemptReason
+		}
+		detail.LifecycleFields = lf
 	}
 	render(c, detail, err)
 }
@@ -234,7 +240,7 @@ func (h *codeReviewHandlers) saveFeedback(c *gin.Context) {
 				return
 			}
 		}
-		if stale, reason := h.svc.VerifyFreshness(c.Request.Context(), detail.Review); stale {
+		if stale, _, _, reason := h.svc.VerifyFreshnessWithExemption(c.Request.Context(), detail.Review); stale {
 			c.JSON(http.StatusConflict, gin.H{"error": reason, "stale": true})
 			return
 		}
@@ -406,7 +412,8 @@ func (h *codeReviewHandlers) enrich(c *gin.Context) {
 	if err == nil {
 		enforcePeer, _ := h.peerReviewRequiredForProject(updated.Review.ProjectID)
 		updated.PeerReviewRequired = enforcePeer
-		if stale, reason := h.svc.VerifyFreshness(c.Request.Context(), updated.Review); stale {
+		stale, exempt409, exemptReason, reason := h.svc.VerifyFreshnessWithExemption(c.Request.Context(), updated.Review)
+		if stale {
 			updated.Stale = true
 			updated.StaleReason = reason
 			for i := range updated.Feedback {
@@ -415,7 +422,12 @@ func (h *codeReviewHandlers) enrich(c *gin.Context) {
 		}
 		updated.FreshnessChecked = true
 		updated.Delivery = h.buildDeliveryContext(c.Request.Context(), updated)
-		updated.LifecycleFields = h.reviewLifecycle(updated, defaultAutoTestStore.reviewVerificationSnapshot(updated.Review.ProjectID))
+		lf := h.reviewLifecycle(updated, defaultAutoTestStore.reviewVerificationSnapshot(updated.Review.ProjectID))
+		if exempt409 {
+			lf.Exempt409 = true
+			lf.Exempt409Reason = exemptReason
+		}
+		updated.LifecycleFields = lf
 	}
 	render(c, updated, err)
 }
@@ -1341,7 +1353,10 @@ func (h *codeReviewHandlers) evaluateReviewState(ctx context.Context, detail cod
 			Reason:     fmt.Sprintf("当前审查已被更新的复审记录（%s）取代，请以最新一轮审查为准。", r.SupersededBy),
 		}
 	}
-	check := h.svc.VerifyFreshness
+	check := func(c context.Context, rec domain.CodeReviewRecord) (bool, string) {
+		st, _, _, rsn := h.svc.VerifyFreshnessWithExemption(c, rec)
+		return st, rsn
+	}
 	if len(live) > 0 && !live[0] {
 		check = h.svc.VerifyFreshnessCached
 	}
@@ -1986,15 +2001,87 @@ func (h *codeReviewHandlers) reviewListResponse(items []domain.CodeReviewRecord)
 				d.Feedback = append(d.Feedback, f)
 			}
 		}
-		out = append(out, codereview.ReviewResponse{CodeReviewRecord: r, LifecycleFields: h.reviewLifecycle(d, snapshots[r.ProjectID])})
+		lf := h.reviewLifecycle(d, snapshots[r.ProjectID])
+		_, exempt409, exemptReason, _ := h.svc.VerifyFreshnessCachedEx(context.Background(), r)
+		if !r.Stale && exempt409 {
+			lf.Exempt409 = true
+			lf.Exempt409Reason = exemptReason
+		}
+		out = append(out, codereview.ReviewResponse{CodeReviewRecord: r, LifecycleFields: lf})
 	}
 	return out
 }
+
+// reviewPickupReceipt returns true ONLY when an authentic IDE wb_task_pickup receipt
+// exists for this review (explicitly recorded on the review or logged by MCP wb_task_pickup).
+// Saving rework context (rework:<id>) NEVER fabricates a pickup receipt.
+func (h *codeReviewHandlers) reviewPickupReceipt(r domain.CodeReviewRecord) (*domain.PickupReceipt, bool) {
+	if r.PickupReceipt != nil && strings.TrimSpace(r.PickupReceipt.PickedUpAt) != "" {
+		cp := *r.PickupReceipt
+		return &cp, true
+	}
+	if defaultMCPv2Store != nil {
+		if entries, ok := defaultMCPv2Store.getContext(r.ProjectID, "pickup:"+r.ID, ""); ok && len(entries) > 0 {
+			e := entries[0]
+			return &domain.PickupReceipt{
+				Client:     e.Client,
+				Actor:      e.UpdatedBy,
+				PickedUpAt: e.UpdatedAt.UTC().Format(time.RFC3339),
+				TicketID:   firstNonEmpty(r.IssueID, r.ID),
+			}, true
+		}
+		audits := defaultMCPv2Store.listAuditsFiltered(200, func(a mcpAuditEntry) bool {
+			if a.Status != "ok" || a.Tool != "wb_task_pickup" {
+				return false
+			}
+			if r.ProjectID != "" && a.ProjectID != "" && a.ProjectID != r.ProjectID {
+				return false
+			}
+			ref := strings.TrimSpace(a.ResourceRef)
+			return ref == r.ID || (r.IssueID != "" && ref == r.IssueID) || strings.Contains(ref, r.ID)
+		})
+		if len(audits) > 0 {
+			a := audits[0]
+			return &domain.PickupReceipt{
+				Client:     a.ClientInfo,
+				Actor:      a.Actor,
+				PickedUpAt: a.Timestamp.UTC().Format(time.RFC3339),
+				TicketID:   firstNonEmpty(r.IssueID, r.ID),
+			}, true
+		}
+	}
+	return nil, false
+}
+
 func (h *codeReviewHandlers) reviewLifecycle(d codereview.ReviewDetail, snapshot reviewVerificationSnapshot) codereview.LifecycleFields {
 	r := d.Review
-	fields := codereview.LifecycleFields{VerificationSummary: snapshot.summary(r)}
+	riskTier := strings.TrimSpace(r.RiskTier)
+	if riskTier == "" {
+		riskTier = codereview.ClassifyRiskTier(r, r.DiffPreview)
+	}
+	blindSpots := codereview.DetectBlindSpots(r, r.DiffPreview)
+	if blindSpots == nil {
+		blindSpots = []domain.BlindSpotItem{}
+	}
+	unacked := codereview.CountUnacknowledgedBlindSpots(blindSpots)
+	receipt, hasPickup := h.reviewPickupReceipt(r)
+
+	fields := codereview.LifecycleFields{
+		VerificationSummary:      snapshot.summary(r),
+		RiskTier:                 riskTier,
+		BlindSpots:               blindSpots,
+		UnacknowledgedBlindSpots: unacked,
+		HasPickupReceipt:         hasPickup,
+		PickupReceipt:            receipt,
+		BusinessSignoffStatus:    strings.TrimSpace(r.BusinessSignoffStatus),
+		BusinessEndorsement:      strings.TrimSpace(r.BusinessEndorsement),
+		AllowedActions:           []string{},
+		BlockingReasons:          []string{},
+	}
 	peer, _ := h.peerReviewRequiredForProject(r.ProjectID)
 	seen := map[string]bool{}
+	hasValidBlocker := false
+	allBlockingCleared := len(r.Blocking) == 0
 	for _, f := range d.Feedback {
 		if d.Stale || r.Stale || !f.Current {
 			continue
@@ -2020,6 +2107,7 @@ func (h *codeReviewHandlers) reviewLifecycle(d codereview.ReviewDetail, snapshot
 			judgments[j.ID] = j.Verdict
 			if strings.HasPrefix(j.ID, "blocking:") && strings.EqualFold(j.Verdict, "valid") {
 				reject = true
+				hasValidBlocker = true
 			}
 		}
 		if reject {
@@ -2040,9 +2128,363 @@ func (h *codeReviewHandlers) reviewLifecycle(d codereview.ReviewDetail, snapshot
 			}
 			if cleared && (!peer || !isAuthorOrWriterActor(r, f.Actor)) {
 				fields.HumanSignedOff = true
+				allBlockingCleared = true
 			}
 		}
 	}
 	fields.EffectiveStatus = codereview.ComputeEffectiveStatus(r, fields.HumanDecision, fields.HumanSignedOff)
+
+	isMerged := r.MergedAt != nil
+	isSuperseded := strings.TrimSpace(r.SupersededBy) != ""
+	isStale := d.Stale || r.Stale
+
+	if unacked > 0 {
+		fields.BlockingReasons = append(fields.BlockingReasons, fmt.Sprintf("尚有 %d 处技术盲区未经研发认领，请先完成研发兜底后再推送业务方", unacked))
+	}
+	if isStale {
+		if msg := strings.TrimSpace(firstNonEmpty(d.StaleReason, r.StaleReason)); msg != "" {
+			fields.BlockingReasons = append(fields.BlockingReasons, msg)
+		} else {
+			fields.BlockingReasons = append(fields.BlockingReasons, "代码快照已变更，原签收已失效（409），请重新发起代码审查")
+		}
+	}
+	if fields.HumanDecision == "request_changes" || hasValidBlocker {
+		fields.BlockingReasons = append(fields.BlockingReasons, "人工复核已打回或确认存在有效阻断项，请修复后发起复审")
+	} else if !allBlockingCleared && len(r.Blocking) > 0 {
+		fields.BlockingReasons = append(fields.BlockingReasons, fmt.Sprintf("尚有 %d 个阻断项未完成核实", len(r.Blocking)))
+	}
+	if d.Delivery != nil && !d.Delivery.GatePassed && strings.TrimSpace(d.Delivery.GateReason) != "" {
+		already := false
+		for _, br := range fields.BlockingReasons {
+			if br == d.Delivery.GateReason {
+				already = true
+				break
+			}
+		}
+		if !already {
+			fields.BlockingReasons = append(fields.BlockingReasons, d.Delivery.GateReason)
+		}
+	}
+
+	// Single authoritative View-Model displayState + allowedActions derivation
+	switch {
+	case isMerged:
+		fields.DisplayState = "merged"
+	case isSuperseded:
+		fields.DisplayState = "superseded"
+	case isStale:
+		fields.DisplayState = "stale"
+		fields.AllowedActions = append(fields.AllowedActions, "rereview", "eject_cursor")
+	case fields.HumanDecision == "request_changes" || hasValidBlocker:
+		fields.DisplayState = "changes_requested"
+		fields.AllowedActions = append(fields.AllowedActions, "rereview", "comment", "eject_cursor")
+	case unacked > 0:
+		fields.DisplayState = "blindspots_pending"
+		fields.AllowedActions = append(fields.AllowedActions, "ack_blindspots", "rereview", "enrich", "comment", "request_changes", "eject_cursor")
+	case len(r.Blocking) > 0 && !allBlockingCleared:
+		fields.DisplayState = "blocking_unresolved"
+		fields.AllowedActions = append(fields.AllowedActions, "push_business_signoff", "approve", "request_changes", "comment", "rereview", "enrich", "eject_cursor")
+	case d.Delivery != nil && d.Delivery.GatePassed:
+		if fields.HumanSignedOff {
+			fields.DisplayState = "approved"
+		} else {
+			fields.DisplayState = "ready_to_deliver"
+		}
+		fields.AllowedActions = append(fields.AllowedActions, "push_business_signoff", "approve", "request_changes", "comment", "rereview", "enrich", "export_patch", "complete_local")
+		if d.Delivery.CanDeliverPR {
+			fields.AllowedActions = append(fields.AllowedActions, "deliver_pr", "merge_pr")
+		}
+	default:
+		fields.DisplayState = "awaiting_signoff"
+		fields.AllowedActions = append(fields.AllowedActions, "push_business_signoff", "approve", "request_changes", "comment", "rereview", "enrich", "eject_cursor")
+	}
 	return fields
+}
+
+// POST /api/codereview/reviews/:id/blindspots/ack
+func (h *codeReviewHandlers) ackBlindSpots(c *gin.Context) {
+	id := strings.TrimSpace(c.Param("id"))
+	detail, err := h.svc.GetReview(id)
+	if err != nil {
+		render(c, detail, err)
+		return
+	}
+	pid := strings.TrimSpace(detail.Review.ProjectID)
+	if authRequired() {
+		if pid == "" {
+			c.JSON(http.StatusForbidden, gin.H{"error": "无权操作未归属项目的审查记录"})
+			return
+		}
+		if !h.requireProjectWriter(c, pid) {
+			return
+		}
+	}
+	actor, isHuman := h.actor(c.Request)
+	if !isHuman || c.GetHeader("X-Webuddy-Executor") != "" || strings.HasPrefix(strings.ToLower(strings.TrimSpace(c.GetHeader("Authorization"))), "bearer ") {
+		c.JSON(http.StatusForbidden, gin.H{"error": "技术盲区认领必须由研发人员人工确认，外部 Agent / Token 不可代签"})
+		return
+	}
+	var req struct {
+		BlindSpotID  string   `json:"blindSpotId"`
+		BlindSpotIDs []string `json:"blindSpotIds"`
+		AckAll       bool     `json:"ackAll"`
+		Action       string   `json:"action"` // manual_verified | spot_check
+		Note         string   `json:"note"`
+		Verifier     string   `json:"verifier"`
+	}
+	if !decode(c, &req) {
+		return
+	}
+	note := strings.TrimSpace(req.Note)
+	if note == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请填写人工核查或抽查说明"})
+		return
+	}
+	action := strings.TrimSpace(req.Action)
+	if action == "" {
+		action = "manual_verified"
+	}
+	if action != "manual_verified" && action != "spot_check" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "action 仅支持 manual_verified 或 spot_check"})
+		return
+	}
+	verifier := strings.TrimSpace(req.Verifier)
+	if verifier == "" {
+		verifier = actor
+	}
+
+	spots := codereview.DetectBlindSpots(detail.Review, detail.Review.DiffPreview)
+	targets := map[string]bool{}
+	if bsID := strings.TrimSpace(req.BlindSpotID); bsID != "" {
+		targets[bsID] = true
+	}
+	for _, bsID := range req.BlindSpotIDs {
+		if t := strings.TrimSpace(bsID); t != "" {
+			targets[t] = true
+		}
+	}
+	if !req.AckAll && len(targets) == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请指定要认领的 blindSpotId 或设置 ackAll=true"})
+		return
+	}
+
+	now := time.Now().UTC().Format(time.RFC3339)
+	matched := 0
+	for i := range spots {
+		if req.AckAll || targets[spots[i].ID] {
+			spots[i].Status = "acknowledged"
+			spots[i].AckedBy = actor
+			spots[i].AckNote = note
+			spots[i].AckAction = action
+			spots[i].Verifier = verifier
+			spots[i].AckedAt = now
+			matched++
+		}
+	}
+	if matched == 0 {
+		c.JSON(http.StatusNotFound, gin.H{"error": "未找到匹配的技术盲区条目"})
+		return
+	}
+	updatedRec := detail.Review
+	updatedRec.BlindSpots = spots
+	if err := h.repo.PutCodeReview(updatedRec); err != nil {
+		respond(c, err)
+		return
+	}
+	h.svc.InvalidateFreshness(updatedRec.ID, updatedRec.RepoPath)
+	updatedDetail, _ := h.svc.GetReview(updatedRec.ID)
+	updatedDetail.Delivery = h.buildDeliveryContext(c.Request.Context(), updatedDetail)
+	updatedDetail.LifecycleFields = h.reviewLifecycle(updatedDetail, defaultAutoTestStore.reviewVerificationSnapshot(updatedRec.ProjectID))
+	c.JSON(http.StatusOK, gin.H{
+		"ok":                       true,
+		"reviewId":                 updatedRec.ID,
+		"blindSpots":               updatedDetail.BlindSpots,
+		"unacknowledgedBlindSpots": updatedDetail.UnacknowledgedBlindSpots,
+		"review":                   codereview.ReviewResponse{CodeReviewRecord: updatedDetail.Review, LifecycleFields: updatedDetail.LifecycleFields},
+	})
+}
+
+// POST /api/codereview/reviews/:id/push-business-signoff
+// Hard-locks with 422 if unacknowledgedBlindSpots > 0.
+func (h *codeReviewHandlers) pushBusinessSignoff(c *gin.Context) {
+	id := strings.TrimSpace(c.Param("id"))
+	detail, err := h.svc.GetReview(id)
+	if err != nil {
+		render(c, detail, err)
+		return
+	}
+	pid := strings.TrimSpace(detail.Review.ProjectID)
+	if authRequired() {
+		if pid == "" {
+			c.JSON(http.StatusForbidden, gin.H{"error": "无权操作未归属项目的审查记录"})
+			return
+		}
+		if !h.requireProjectWriter(c, pid) {
+			return
+		}
+	}
+	actor, isHuman := h.actor(c.Request)
+	if !isHuman {
+		c.JSON(http.StatusForbidden, gin.H{"error": "推送业务方签字必须由研发成员触发"})
+		return
+	}
+	if stale, _, _, reason := h.svc.VerifyFreshnessWithExemption(c.Request.Context(), detail.Review); stale {
+		c.JSON(http.StatusConflict, gin.H{"error": reason, "stale": true, "blocked": true})
+		return
+	}
+	spots := codereview.DetectBlindSpots(detail.Review, detail.Review.DiffPreview)
+	unacked := codereview.CountUnacknowledgedBlindSpots(spots)
+	if unacked > 0 {
+		c.JSON(http.StatusUnprocessableEntity, gin.H{
+			"error":                    fmt.Sprintf("尚有 %d 处技术盲区未经研发认领，请先完成研发兜底后再推送业务方", unacked),
+			"code":                     "UNACKNOWLEDGED_BLIND_SPOTS",
+			"blocked":                  true,
+			"unacknowledgedBlindSpots": unacked,
+		})
+		return
+	}
+	var req struct {
+		Note string `json:"note"`
+	}
+	_ = c.ShouldBindJSON(&req)
+	endorsement := codereview.BuildBusinessEndorsement(detail.Review, spots)
+	if note := strings.TrimSpace(req.Note); note != "" {
+		endorsement = endorsement + " 补充说明：" + note
+	}
+	now := time.Now().UTC()
+	updatedRec := detail.Review
+	updatedRec.BlindSpots = spots
+	updatedRec.BusinessSignoffStatus = "pushed"
+	updatedRec.BusinessSignoffBy = actor
+	updatedRec.BusinessSignoffAt = &now
+	updatedRec.BusinessEndorsement = endorsement
+	if err := h.repo.PutCodeReview(updatedRec); err != nil {
+		respond(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"ok":                    true,
+		"reviewId":              updatedRec.ID,
+		"businessSignoffStatus": updatedRec.BusinessSignoffStatus,
+		"businessEndorsement":   updatedRec.BusinessEndorsement,
+		"pushedBy":              updatedRec.BusinessSignoffBy,
+		"pushedAt":              now.Format(time.RFC3339),
+	})
+}
+
+// POST /api/codereview/reviews/:id/pickup-receipt
+// Records an authentic external IDE wb_task_pickup receipt so UI can upgrade
+// status from "waiting for IDE" to "picked up by IDE".
+func (h *codeReviewHandlers) recordPickupReceipt(c *gin.Context) {
+	id := strings.TrimSpace(c.Param("id"))
+	detail, err := h.svc.GetReview(id)
+	if err != nil {
+		render(c, detail, err)
+		return
+	}
+	pid := strings.TrimSpace(detail.Review.ProjectID)
+	if authRequired() {
+		if pid == "" || !h.requireProjectReader(c, pid) {
+			return
+		}
+	}
+	var req struct {
+		Client   string `json:"client"`
+		TicketID string `json:"ticketId"`
+	}
+	_ = c.ShouldBindJSON(&req)
+	actor, _ := h.actor(c.Request)
+	client := strings.TrimSpace(req.Client)
+	if client == "" {
+		client = firstNonEmpty(strings.TrimSpace(c.GetHeader("X-MCP-Client")), strings.TrimSpace(c.GetHeader("User-Agent")), "cursor-ide")
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	receipt := &domain.PickupReceipt{
+		Client:     client,
+		Actor:      actor,
+		PickedUpAt: now,
+		TicketID:   firstNonEmpty(strings.TrimSpace(req.TicketID), detail.Review.IssueID, detail.Review.ID),
+	}
+	updatedRec := detail.Review
+	updatedRec.PickupReceipt = receipt
+	if err := h.repo.PutCodeReview(updatedRec); err != nil {
+		respond(c, err)
+		return
+	}
+	if defaultMCPv2Store != nil && pid != "" {
+		_, _ = defaultMCPv2Store.saveContext(pid, "pickup:"+updatedRec.ID, fmt.Sprintf("picked up by %s at %s", client, now), []string{"pickup", "review:" + updatedRec.ID}, 0, actor, client)
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"ok":               true,
+		"hasPickupReceipt": true,
+		"pickupReceipt":    receipt,
+	})
+}
+
+// POST /api/codereview/reviews/:id/eject
+// Exports review context, rework items, and blind spots for local Cursor takeover,
+// pausing any active linked SOP run if running.
+func (h *codeReviewHandlers) ejectToCursor(c *gin.Context) {
+	id := strings.TrimSpace(c.Param("id"))
+	detail, err := h.svc.GetReview(id)
+	if err != nil {
+		render(c, detail, err)
+		return
+	}
+	pid := strings.TrimSpace(detail.Review.ProjectID)
+	if authRequired() {
+		if pid == "" || !h.requireProjectWriter(c, pid) {
+			return
+		}
+	}
+	actor, _ := h.actor(c.Request)
+	r := detail.Review
+	runPaused := false
+	if strings.TrimSpace(r.RunID) != "" && h.engine != nil {
+		if err := h.engine.Pause(r.RunID); err == nil {
+			runPaused = true
+			if h.repo != nil {
+				defaultEventHub.publish("run_changed", pid, r.RunID)
+			}
+		}
+	}
+	_, _, srcBranch, targetBranch, forgeRepo := h.resolveDeliveryTarget(c.Request.Context(), r, "", "")
+	cloneURL := ""
+	if forgeRepo != nil {
+		cloneURL = domain.StripURLCredentials(forgeRepo.CloneURL)
+	}
+	ticketID := firstNonEmpty(r.IssueID, r.ID)
+	spots := codereview.DetectBlindSpots(r, r.DiffPreview)
+	brief := h.buildReworkBrief(c.Request.Context(), detail)
+
+	ctxKey := "eject:" + ticketID
+	if defaultMCPv2Store != nil && pid != "" {
+		_, _ = defaultMCPv2Store.saveContext(pid, ctxKey, brief.Markdown, []string{"eject", "cursor", "review:" + r.ID}, 0, actor, "webuddy-eject")
+	}
+	gitCmd := "git status"
+	if srcBranch != "" {
+		gitCmd = fmt.Sprintf("git fetch origin && git checkout %s", srcBranch)
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"ok":                 true,
+		"ejected":            true,
+		"ticketId":           ticketID,
+		"projectId":          pid,
+		"runId":              r.RunID,
+		"runPaused":          runPaused,
+		"branch":             srcBranch,
+		"baseBranch":         firstNonEmpty(targetBranch, "main"),
+		"repoCloneUrl":       cloneURL,
+		"repoPath":           r.RepoPath,
+		"mcpCommand":         fmt.Sprintf(`wb_task_pickup(ticket=%q, ejectToLocal=true)`, ticketID),
+		"gitCheckoutCommand": gitCmd,
+		"cursorDeepLink":     fmt.Sprintf("cursor://webuddy.mcp/pickup?ticketId=%s&projectId=%s", ticketID, pid),
+		"contextKey":         ctxKey,
+		"latestReviewId":     r.ID,
+		"blindSpots":         spots,
+		"blockingFindings":   brief.MustFixItems,
+		"failureDiagnosis":   brief.GateReason,
+		"diffPreview":        r.DiffPreview,
+		"exportedAt":         time.Now().UTC().Format(time.RFC3339),
+	})
 }

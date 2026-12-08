@@ -1277,6 +1277,8 @@ func (s *Service) RunAutomatedReviewWithProgress(ctx context.Context, input RunA
 		CreatedBy:         actor,
 		CreatedAt:         s.now(),
 	}
+	rec.RiskTier = ClassifyRiskTier(rec, diff)
+	rec.BlindSpots = DetectBlindSpots(rec, diff)
 	rec.Binding = ComputeBinding(rec)
 	rec.CodeMap = codeMap
 	rec.Guidance = SynthesizeReviewGuidance(ctx, diagnoser, rec, codeMap, input.RequirementContext, baselineSignals, strings.TrimSpace(input.Model))

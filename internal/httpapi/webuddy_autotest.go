@@ -101,6 +101,8 @@ type AutoTestCase struct {
 	BaseURL            string             `json:"baseUrl"`
 	PreconditionURL    string             `json:"preconditionUrl,omitempty"`
 	LinkedIssueID      string             `json:"linkedIssueId,omitempty"`
+	IsDrillCopy        bool               `json:"isDrillCopy,omitempty"`
+	SourceCaseID       string             `json:"sourceCaseId,omitempty"`
 	Tags               []string           `json:"tags,omitempty"`
 	Steps              []AutoTestStep     `json:"steps"`
 	CurrentRevision    int                `json:"currentRevision"`
@@ -1809,6 +1811,9 @@ func (h *webuddyAutoTestHandlers) runSuiteHandler(c *gin.Context) {
 	var runs []AutoTestRun
 	passed, healed, failed := 0, 0, 0
 	for _, tc := range cases {
+		if tc.IsDrillCopy {
+			continue
+		}
 		r, _, err := h.executeCase(c.Request.Context(), tc, "replay_zero_token", actor, false, true)
 		if err != nil {
 			runs = append(runs, AutoTestRun{
@@ -1897,6 +1902,8 @@ func (h *webuddyAutoTestHandlers) injectUIDriftHandler(c *gin.Context) {
 	drillCase := orig
 	drillCase.ID = fmt.Sprintf("%s-drill-%d", orig.ID, now.UnixNano()%1000000)
 	drillCase.Title = "[演练副本] " + strings.TrimPrefix(orig.Title, "[演练副本] ")
+	drillCase.IsDrillCopy = true
+	drillCase.SourceCaseID = orig.ID
 	drillCase.Steps = drillSteps
 	drillCase.CurrentRevision = orig.CurrentRevision + 1
 	drillCase.CreatedAt = now

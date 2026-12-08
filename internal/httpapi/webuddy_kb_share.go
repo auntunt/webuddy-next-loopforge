@@ -11,6 +11,8 @@ import (
 	"sync"
 	"time"
 
+	"agentflow/internal/domain"
+
 	"github.com/gin-gonic/gin"
 )
 
@@ -994,4 +996,209 @@ func (h *webuddyEnvHandlers) listRequirementConflicts(c *gin.Context) {
 		"docs":      docs,
 		"conflicts": conflicts,
 	})
+}
+
+// GET /api/webuddy/kb/project-knowledge?projectId=...&q=...
+// Aggregates project-scoped shared KB entries (experience, sop_lesson, code_review, kb_page,
+// requirement_doc with revision/conflict metadata) together with project-bound Rules & Skills.
+func (h *webuddyEnvHandlers) projectKnowledge(c *gin.Context) {
+	tid := h.currentActiveTenant(c.Request)
+	pid := strings.TrimSpace(c.Query("projectId"))
+	if pid == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请指定 projectId"})
+		return
+	}
+	if authRequired() {
+		if defaultTenantStore.projectTenant(pid) != tid {
+			c.JSON(http.StatusForbidden, gin.H{"error": "当前租户无权查看目标项目的知识空间"})
+			return
+		}
+		if !h.requireProjectReader(c, pid) {
+			return
+		}
+	}
+	projName := ""
+	if h.repo != nil {
+		if p, ok := h.repo.Project(pid); ok {
+			projName = p.Name
+		}
+	}
+	q := c.Query("q")
+	allItems := defaultSharedKBStore.list(tid, q, "")
+	experiences := make([]SharedKnowledgeItem, 0)
+	kbPages := make([]SharedKnowledgeItem, 0)
+	requirementDocs := make([]SharedKnowledgeItem, 0)
+	scopedItems := make([]SharedKnowledgeItem, 0)
+	conflictsCount := 0
+	revisionCount := 0
+
+	for _, it := range allItems {
+		if it.SourceProjectID != pid {
+			continue
+		}
+		scopedItems = append(scopedItems, it)
+		if it.Conflict {
+			conflictsCount++
+		}
+		revisionCount += len(it.History)
+		switch strings.ToLower(strings.TrimSpace(it.SourceType)) {
+		case "experience", "sop_lesson", "code_review":
+			experiences = append(experiences, it)
+		case "kb_page":
+			kbPages = append(kbPages, it)
+		case "requirement_doc":
+			requirementDocs = append(requirementDocs, it)
+		default:
+			experiences = append(experiences, it)
+		}
+	}
+
+	rules := []domain.RuleDefinition{}
+	skills := []domain.SkillDefinition{}
+	if h.repo != nil {
+		for _, r := range h.repo.Rules() {
+			if r.ProjectID == pid {
+				rules = append(rules, r)
+			}
+		}
+		for _, sk := range h.repo.Skills() {
+			if sk.ProjectID == pid {
+				skills = append(skills, sk)
+			}
+		}
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"ok":              true,
+		"tenantId":        tid,
+		"projectId":       pid,
+		"projectName":     projName,
+		"experiences":     experiences,
+		"kbPages":         kbPages,
+		"requirementDocs": requirementDocs,
+		"items":           scopedItems,
+		"conflictsCount":  conflictsCount,
+		"revisionCount":   revisionCount,
+		"rules":           rules,
+		"skills":          skills,
+	})
+}
+
+// POST /api/webuddy/kb/shared/pin-baseline
+// Business 1-click "Pin as Permanent Redline" endpoint: stores a human-verified
+// experience baseline in SharedKB and binds a permanent project Rule when projectId is set.
+func (h *webuddyEnvHandlers) pinSharedBaseline(c *gin.Context) {
+	tid := h.currentActiveTenant(c.Request)
+	actor := "业务核验人"
+	if user, ok := h.requestUser(c.Request, true); ok && user != nil {
+		if authRequired() && !h.isPlatformAdmin(c.Request) {
+			if role, in := defaultTenantStore.userTenantRole(tid, user.ID); !in || role == "viewer" {
+				c.JSON(http.StatusForbidden, gin.H{"error": "只读访客无法钉选永久业务底线"})
+				return
+			}
+		}
+		if strings.TrimSpace(user.LoginName) != "" {
+			actor = strings.TrimSpace(user.LoginName)
+		}
+	} else if authRequired() {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "请先登录"})
+		return
+	}
+
+	var req struct {
+		ProjectID    string   `json:"projectId"`
+		Title        string   `json:"title"`
+		Summary      string   `json:"summary"`
+		Content      string   `json:"content"`
+		CaseID       string   `json:"caseId"`
+		ReviewID     string   `json:"reviewId"`
+		EvidenceRefs []string `json:"evidenceRefs"`
+		Tags         []string `json:"tags"`
+	}
+	if !decode(c, &req) {
+		return
+	}
+	pid := strings.TrimSpace(req.ProjectID)
+	title := strings.TrimSpace(req.Title)
+	if title == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "底线规则标题不能为空"})
+		return
+	}
+	if pid != "" && authRequired() {
+		if defaultTenantStore.projectTenant(pid) != tid || !h.requireProjectWriter(c, pid) {
+			return
+		}
+	}
+	projName := ""
+	if pid != "" && h.repo != nil {
+		if p, ok := h.repo.Project(pid); ok {
+			projName = p.Name
+		}
+	}
+	summary := strings.TrimSpace(req.Summary)
+	content := strings.TrimSpace(req.Content)
+	if summary == "" {
+		summary = title
+	}
+	if content == "" {
+		content = summary
+	}
+	tags := mergeUniqueStrings(req.Tags, []string{"永久业务底线", "pinned-baseline", "redline"})
+	if projName != "" {
+		tags = mergeUniqueStrings(tags, []string{projName})
+	}
+	refs := append([]string(nil), req.EvidenceRefs...)
+	if cid := strings.TrimSpace(req.CaseID); cid != "" {
+		refs = mergeUniqueStrings(refs, []string{"case:" + cid})
+	}
+	if rid := strings.TrimSpace(req.ReviewID); rid != "" {
+		refs = mergeUniqueStrings(refs, []string{"review:" + rid})
+	}
+
+	item, err := defaultSharedKBStore.upsert(SharedKnowledgeItem{
+		TenantID:          tid,
+		Title:             title,
+		Summary:           summary,
+		Content:           content,
+		SourceType:        "experience",
+		SourceProjectID:   pid,
+		SourceProjectName: projName,
+		EvidenceRefs:      refs,
+		Tags:              tags,
+		Author:            actor,
+		VerifiedByHuman:   true,
+		VerifiedBy:        actor,
+	})
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+
+	var rulePtr *domain.RuleDefinition
+	if pid != "" && h.repo != nil {
+		if _, exists := h.repo.Project(pid); exists {
+			ruleID := "redline-" + strings.TrimPrefix(item.ID, "skb-")
+			rule := domain.RuleDefinition{
+				ID:          ruleID,
+				Name:        title,
+				ProjectID:   pid,
+				Description: summary,
+				Content:     content,
+				Priority:    100,
+				UpdatedAt:   time.Now().UTC(),
+			}
+			if putErr := h.repo.PutRule(rule); putErr == nil {
+				rulePtr = &rule
+			}
+		}
+	}
+
+	resp := gin.H{
+		"ok":   true,
+		"item": item,
+	}
+	if rulePtr != nil {
+		resp["rule"] = rulePtr
+	}
+	c.JSON(http.StatusOK, resp)
 }

@@ -223,6 +223,7 @@ func (h issuesHandlers) issues(c *gin.Context) {
 			SyncTarget string  `json:"syncTarget"`
 			TapdID     *string `json:"tapdId"`
 			BaseBranch *string `json:"baseBranch"`
+			LaunchNow  *bool   `json:"launchNow"`
 		}
 		if !decode(c, &req) {
 			return
@@ -349,7 +350,7 @@ func (h issuesHandlers) issues(c *gin.Context) {
 					}
 					stored, _ = h.repo.Issue(stored.ID)
 				}
-				h.writeIssueView(c, 200, stored)
+				h.finishIssueSaveResponse(c, stored, req.LaunchNow)
 				return
 			case "", "local":
 				if v.Kind == "" {
@@ -376,9 +377,69 @@ func (h issuesHandlers) issues(c *gin.Context) {
 		}
 		stored, _ := h.repo.Issue(v.ID)
 		defaultEventHub.publish("issue_changed", stored.ProjectID, stored.ID)
+		h.finishIssueSaveResponse(c, stored, req.LaunchNow)
+		return
+	}
+}
+
+func (h issuesHandlers) finishIssueSaveResponse(c *gin.Context, stored domain.Issue, launchNow *bool) {
+	if launchNow == nil {
 		h.writeIssueView(c, 200, stored)
 		return
 	}
+	launched := false
+	var launchErrMsg string
+	var launchedTask *domain.Task
+	var runID string
+
+	if *launchNow {
+		var triggerUserID int64
+		if current, ok := h.requestUser(c.Request, true); ok && current != nil && current.ID > 0 {
+			triggerUserID = current.ID
+		}
+		task, err := dispatchIssue(h.deps, dispatchRequest{
+			IssueID:       stored.ID,
+			WorkflowID:    stored.WorkflowID,
+			TriggerUserID: triggerUserID,
+			TriggerOrigin: "launch_now",
+		})
+		if err != nil {
+			launchErrMsg = err.Error()
+		} else {
+			launched = true
+			pub := publicTask(task)
+			launchedTask = &pub
+			runID = task.RunID
+			linkDispatchingConversation(h.deps, c.Request, triggerUserID, stored)
+			_, _ = h.appendStoredOperation(c, stored.ID, "dispatch", "创建并立即启动 SOP")
+			if latest, ok := h.repo.Issue(stored.ID); ok {
+				stored = latest
+			}
+			defaultEventHub.publish("issue_changed", stored.ProjectID, stored.ID)
+			if strings.TrimSpace(task.RunID) != "" {
+				defaultEventHub.publish("run_changed", stored.ProjectID, task.RunID)
+			}
+		}
+	}
+
+	views, err := h.issueDeletionViews([]domain.Issue{stored})
+	if err != nil {
+		respond(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, struct {
+		issueDeletionView
+		Launched    bool         `json:"launched"`
+		RunID       string       `json:"runId,omitempty"`
+		Task        *domain.Task `json:"task,omitempty"`
+		LaunchError string       `json:"launchError,omitempty"`
+	}{
+		issueDeletionView: views[0],
+		Launched:          launched,
+		RunID:             runID,
+		Task:              launchedTask,
+		LaunchError:       launchErrMsg,
+	})
 }
 
 // mergeIssueEdit fills fields the editor left empty from the stored issue.

@@ -2,13 +2,16 @@ package httpapi
 
 import (
 	"fmt"
+	"math"
 	"mime"
 	"net/http"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"agentflow/internal/codereview"
 	"agentflow/internal/domain"
 	"agentflow/internal/repo"
 
@@ -668,4 +671,536 @@ func (h *spacesHandlers) attachment(c *gin.Context) {
 	c.Header("Cache-Control", "private, max-age=86400")
 	c.Header("Content-Disposition", mime.FormatMediaType(disposition, map[string]string{"filename": record.Name}))
 	http.ServeContent(c.Writer, c.Request, record.Name, info.ModTime(), file)
+}
+
+// ---------- Per-Ticket Token Budget, Circuit Breaker, 1-Ticket ROI & Eject to Local Cursor ----------
+
+const defaultTicketTokenLimit int64 = 100000
+
+type ticketBudgetConfig struct {
+	TokenLimit    int64
+	CircuitBroken bool
+	PauseReason   string
+}
+
+type ticketBudgetStore struct {
+	mu      sync.RWMutex
+	configs map[string]ticketBudgetConfig
+}
+
+var defaultTicketBudgetStore = &ticketBudgetStore{
+	configs: make(map[string]ticketBudgetConfig),
+}
+
+func (s *ticketBudgetStore) get(key string) ticketBudgetConfig {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	cfg, ok := s.configs[key]
+	if !ok || cfg.TokenLimit <= 0 {
+		cfg.TokenLimit = defaultTicketTokenLimit
+	}
+	return cfg
+}
+
+func (s *ticketBudgetStore) update(key string, fn func(*ticketBudgetConfig)) ticketBudgetConfig {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cfg, ok := s.configs[key]
+	if !ok || cfg.TokenLimit <= 0 {
+		cfg.TokenLimit = defaultTicketTokenLimit
+	}
+	fn(&cfg)
+	if cfg.TokenLimit <= 0 {
+		cfg.TokenLimit = defaultTicketTokenLimit
+	}
+	s.configs[key] = cfg
+	return cfg
+}
+
+type ticketBudgetProjection struct {
+	OK                  bool     `json:"ok"`
+	TicketID            string   `json:"ticketId"`
+	SpaceID             string   `json:"spaceId,omitempty"`
+	ProjectID           string   `json:"projectId"`
+	RunID               string   `json:"runId,omitempty"`
+	TokensUsed          int64    `json:"tokensUsed"`
+	TokenLimit          int64    `json:"tokenLimit"`
+	WarningThresholdPct int      `json:"warningThresholdPct"`
+	UsagePct            float64  `json:"usagePct"`
+	CostUSD             float64  `json:"costUsd"`
+	CostCNY             float64  `json:"costCny"`
+	Status              string   `json:"status"` // normal | warning | tripped
+	CircuitBroken       bool     `json:"circuitBroken"`
+	Paused              bool     `json:"paused"`
+	PauseReason         string   `json:"pauseReason,omitempty"`
+	Actions             []string `json:"actions"`
+}
+
+type ticketROILedger struct {
+	OK                        bool      `json:"ok"`
+	TicketID                  string    `json:"ticketId"`
+	IssueNumber               int       `json:"issueNumber,omitempty"`
+	Title                     string    `json:"title"`
+	ProjectID                 string    `json:"projectId"`
+	TokensUsed                int64     `json:"tokensUsed"`
+	CostUSD                   float64   `json:"costUsd"`
+	CostCNY                   float64   `json:"costCny"`
+	ExecutionMinutes          float64   `json:"executionMinutes"`
+	EstimatedManualHoursSaved float64   `json:"estimatedManualHoursSaved"`
+	BlockingDefectsCaught     int       `json:"blockingDefectsCaught"`
+	BlindSpotsAcknowledged    int       `json:"blindSpotsAcknowledged"`
+	NewGuardrailsPinned       int       `json:"newGuardrailsPinned"`
+	AutoTestPassed            int       `json:"autoTestPassed"`
+	DeliveryMode              string    `json:"deliveryMode"`
+	DeliveredPR               string    `json:"deliveredPr,omitempty"`
+	ROIMultiple               float64   `json:"roiMultiple"`
+	GeneratedAt               time.Time `json:"generatedAt"`
+}
+
+type resolvedTicketScope struct {
+	TicketID  string
+	SpaceID   string
+	ProjectID string
+	Issue     *domain.Issue
+	Runs      []domain.Run
+	LatestRun *domain.Run
+}
+
+func resolveTicketScope(d *deps, id string) (resolvedTicketScope, bool) {
+	id = strings.TrimSpace(id)
+	if id == "" || d == nil || d.repo == nil {
+		return resolvedTicketScope{}, false
+	}
+	var out resolvedTicketScope
+	seenRun := map[string]bool{}
+	addRun := func(r domain.Run) {
+		if r.ID == "" || seenRun[r.ID] {
+			return
+		}
+		seenRun[r.ID] = true
+		out.Runs = append(out.Runs, r)
+		if out.LatestRun == nil || r.UpdatedAt.After(out.LatestRun.UpdatedAt) {
+			cp := r
+			out.LatestRun = &cp
+		}
+	}
+
+	if iss, ok := d.repo.Issue(id); ok {
+		out.TicketID = iss.ID
+		out.ProjectID = iss.ProjectID
+		out.Issue = &iss
+		if sp, ok := d.repo.SpaceByIssue(iss.ID); ok {
+			out.SpaceID = sp.ID
+		}
+	} else if room, ok := d.repo.Room(id); ok {
+		out.SpaceID = room.ID
+		out.ProjectID = room.ProjectID
+		if sp, ok := d.repo.Space(room.ID); ok && sp.IssueID != "" {
+			out.TicketID = sp.IssueID
+			if iss, iok := d.repo.Issue(sp.IssueID); iok {
+				out.Issue = &iss
+			}
+		}
+		if out.TicketID == "" {
+			out.TicketID = room.ID
+		}
+		for _, dm := range d.repo.DispatchMessages(room.ID) {
+			if dm.RunID != "" {
+				if run, rok := d.repo.RunView(dm.RunID); rok {
+					addRun(run)
+				} else if run, rok := d.repo.RunState(dm.RunID); rok {
+					addRun(run)
+				}
+			}
+		}
+	} else if run, ok := d.repo.RunView(id); ok {
+		addRun(run)
+		out.ProjectID = firstNonEmpty(run.ExecutionContext.ProjectID, run.WorkflowSnapshot.ProjectID)
+		out.TicketID = firstNonEmpty(run.ExecutionContext.IssueID, run.ID)
+		if run.ExecutionContext.IssueID != "" {
+			if iss, iok := d.repo.Issue(run.ExecutionContext.IssueID); iok {
+				out.Issue = &iss
+			}
+			if sp, sok := d.repo.SpaceByIssue(run.ExecutionContext.IssueID); sok {
+				out.SpaceID = sp.ID
+			}
+		}
+	} else {
+		return resolvedTicketScope{}, false
+	}
+
+	if out.Issue != nil {
+		for _, r := range d.repo.Runs() {
+			if r.ExecutionContext.IssueID == out.Issue.ID {
+				if view, ok := d.repo.RunView(r.ID); ok {
+					addRun(view)
+				} else {
+					addRun(r)
+				}
+			}
+		}
+	}
+	return out, true
+}
+
+func sumRunUsage(run domain.Run) (tokens int64, costUSD float64, seconds float64) {
+	tokens = run.Usage.TotalTokens
+	costUSD = run.Usage.CostUSD
+	var nodeTokens int64
+	var nodeCost float64
+	for _, nr := range run.Nodes {
+		if nr == nil {
+			continue
+		}
+		nodeTokens += nr.Usage.TotalTokens
+		nodeCost += nr.Usage.CostUSD
+		if !nr.StartedAt.IsZero() {
+			end := nr.FinishedAt
+			if end.IsZero() {
+				end = time.Now().UTC()
+			}
+			if dur := end.Sub(nr.StartedAt); dur > 0 {
+				seconds += dur.Seconds()
+			}
+		}
+	}
+	if tokens == 0 {
+		tokens = nodeTokens
+	}
+	if costUSD == 0 {
+		costUSD = nodeCost
+	}
+	return tokens, costUSD, seconds
+}
+
+func buildTicketBudgetProjection(d *deps, scope resolvedTicketScope) ticketBudgetProjection {
+	cfg := defaultTicketBudgetStore.get(scope.TicketID)
+	var tokensUsed int64
+	var costUSD float64
+	paused := false
+	for _, r := range scope.Runs {
+		t, c, _ := sumRunUsage(r)
+		tokensUsed += t
+		costUSD += c
+		if r.PauseRequested || r.Status == "paused" || r.Status == "waiting" {
+			paused = true
+		}
+	}
+	if tokensUsed >= cfg.TokenLimit && !cfg.CircuitBroken {
+		cfg = defaultTicketBudgetStore.update(scope.TicketID, func(c *ticketBudgetConfig) {
+			c.CircuitBroken = true
+			c.PauseReason = fmt.Sprintf("单工单 Token 消耗已达到熔断上限（%d / %d）并自动暂停", tokensUsed, c.TokenLimit)
+		})
+		if d != nil && d.engine != nil {
+			for _, r := range scope.Runs {
+				if r.Status == "running" || r.Status == "queued" {
+					if err := d.engine.Pause(r.ID); err == nil {
+						paused = true
+					}
+				}
+			}
+		}
+	}
+	usagePct := 0.0
+	if cfg.TokenLimit > 0 {
+		usagePct = math.Round((float64(tokensUsed)/float64(cfg.TokenLimit))*1000) / 10
+	}
+	status := "normal"
+	if cfg.CircuitBroken || tokensUsed >= cfg.TokenLimit {
+		status = "tripped"
+	} else if usagePct >= 80.0 {
+		status = "warning"
+	}
+	runID := ""
+	if scope.LatestRun != nil {
+		runID = scope.LatestRun.ID
+	}
+	return ticketBudgetProjection{
+		OK:                  true,
+		TicketID:            scope.TicketID,
+		SpaceID:             scope.SpaceID,
+		ProjectID:           scope.ProjectID,
+		RunID:               runID,
+		TokensUsed:          tokensUsed,
+		TokenLimit:          cfg.TokenLimit,
+		WarningThresholdPct: 80,
+		UsagePct:            usagePct,
+		CostUSD:             math.Round(costUSD*10000) / 10000,
+		CostCNY:             math.Round(costUSD*domain.AnalyticsUSDToCNY*100) / 100,
+		Status:              status,
+		CircuitBroken:       cfg.CircuitBroken || tokensUsed >= cfg.TokenLimit,
+		Paused:              paused,
+		PauseReason:         cfg.PauseReason,
+		Actions:             []string{"increase_budget", "eject_cursor"},
+	}
+}
+
+func buildTicketROILedger(d *deps, scope resolvedTicketScope) ticketROILedger {
+	var tokensUsed int64
+	var costUSD, totalSeconds float64
+	for _, r := range scope.Runs {
+		t, c, s := sumRunUsage(r)
+		tokensUsed += t
+		costUSD += c
+		totalSeconds += s
+	}
+	title := scope.TicketID
+	issueNumber := 0
+	deliveredPR := ""
+	if scope.Issue != nil {
+		title = scope.Issue.Title
+		issueNumber = scope.Issue.Number
+		deliveredPR = strings.TrimSpace(scope.Issue.DeliveryMRURL)
+	}
+
+	blockingCaught := 0
+	blindSpotsAcked := 0
+	deliveryMode := "patch_only"
+	if d != nil && d.repo != nil && scope.ProjectID != "" {
+		reviews := d.repo.CodeReviews(scope.ProjectID, 100)
+		for _, rev := range reviews {
+			if scope.Issue != nil && rev.IssueID != scope.Issue.ID {
+				continue
+			}
+			blockingCaught += len(rev.Blocking)
+			for _, bs := range rev.BlindSpots {
+				if bs.Status == "acknowledged" {
+					blindSpotsAcked++
+				}
+			}
+			if deliveredPR == "" && strings.TrimSpace(rev.DeliveredPR) != "" {
+				deliveredPR = strings.TrimSpace(rev.DeliveredPR)
+			}
+			if strings.Contains(deliveredPR, "http") || strings.Contains(deliveredPR, "#") {
+				deliveryMode = "remote_pr"
+			}
+		}
+	}
+
+	tid := DefaultTenantID
+	if scope.ProjectID != "" {
+		tid = defaultTenantStore.projectTenant(scope.ProjectID)
+	}
+	newGuardrailsPinned := 0
+	for _, it := range defaultSharedKBStore.list(tid, "", "experience") {
+		if scope.ProjectID != "" && it.SourceProjectID != scope.ProjectID {
+			continue
+		}
+		for _, tg := range it.Tags {
+			if tg == "pinned-baseline" || tg == "永久业务底线" {
+				newGuardrailsPinned++
+				break
+			}
+		}
+	}
+
+	autoTestPassed := 0
+	for _, run := range defaultAutoTestStore.listRuns(tid, scope.ProjectID, "", 100) {
+		if run.Status == "passed" || run.Status == "healed" {
+			autoTestPassed++
+		}
+	}
+
+	execMinutes := math.Round((totalSeconds/60.0)*10) / 10
+	costCNY := math.Round(costUSD*domain.AnalyticsUSDToCNY*100) / 100
+	manualHoursSaved := 0.0
+	if len(scope.Runs) > 0 || blockingCaught > 0 || autoTestPassed > 0 || deliveredPR != "" {
+		manualHoursSaved = 2.0 + float64(blockingCaught)*0.5 + float64(blindSpotsAcked)*0.5 + float64(autoTestPassed)*0.5
+	}
+	roiMultiple := 0.0
+	if manualHoursSaved > 0 {
+		denom := costCNY
+		if denom < 1.0 {
+			denom = 1.0
+		}
+		roiMultiple = math.Round(((manualHoursSaved*300.0)/denom)*10) / 10
+	}
+
+	return ticketROILedger{
+		OK:                        true,
+		TicketID:                  scope.TicketID,
+		IssueNumber:               issueNumber,
+		Title:                     title,
+		ProjectID:                 scope.ProjectID,
+		TokensUsed:                tokensUsed,
+		CostUSD:                   math.Round(costUSD*10000) / 10000,
+		CostCNY:                   costCNY,
+		ExecutionMinutes:          execMinutes,
+		EstimatedManualHoursSaved: math.Round(manualHoursSaved*10) / 10,
+		BlockingDefectsCaught:     blockingCaught,
+		BlindSpotsAcknowledged:    blindSpotsAcked,
+		NewGuardrailsPinned:       newGuardrailsPinned,
+		AutoTestPassed:            autoTestPassed,
+		DeliveryMode:              deliveryMode,
+		DeliveredPR:               deliveredPR,
+		ROIMultiple:               roiMultiple,
+		GeneratedAt:               time.Now().UTC(),
+	}
+}
+
+// GET / PUT /api/spaces/:id/budget
+func (h *spacesHandlers) budget(c *gin.Context) {
+	room, _, ok := h.loadSpace(c, c.Request.Method != http.MethodGet)
+	if !ok {
+		return
+	}
+	scope, found := resolveTicketScope(h.deps, room.ID)
+	if !found {
+		c.JSON(http.StatusNotFound, gin.H{"error": "未找到对应的工单或需求空间"})
+		return
+	}
+	if c.Request.Method == http.MethodPut {
+		var req struct {
+			TokenLimit          int64 `json:"tokenLimit"`
+			AdditionalTokens    int64 `json:"additionalTokens"`
+			ResetCircuitBreaker bool  `json:"resetCircuitBreaker"`
+		}
+		if !decode(c, &req) {
+			return
+		}
+		defaultTicketBudgetStore.update(scope.TicketID, func(cfg *ticketBudgetConfig) {
+			if req.TokenLimit > 0 {
+				cfg.TokenLimit = req.TokenLimit
+			}
+			if req.AdditionalTokens > 0 {
+				cfg.TokenLimit += req.AdditionalTokens
+			}
+			if req.ResetCircuitBreaker || req.AdditionalTokens > 0 || req.TokenLimit > 0 {
+				cfg.CircuitBroken = false
+				cfg.PauseReason = ""
+			}
+		})
+	}
+	c.JSON(http.StatusOK, buildTicketBudgetProjection(h.deps, scope))
+}
+
+// GET /api/spaces/:id/roi
+func (h *spacesHandlers) roi(c *gin.Context) {
+	room, _, ok := h.loadSpace(c, false)
+	if !ok {
+		return
+	}
+	scope, found := resolveTicketScope(h.deps, room.ID)
+	if !found {
+		c.JSON(http.StatusNotFound, gin.H{"error": "未找到对应的工单或需求空间"})
+		return
+	}
+	c.JSON(http.StatusOK, buildTicketROILedger(h.deps, scope))
+}
+
+// POST /api/spaces/:id/eject
+// Pauses active cloud SOP run(s), persists context to MCP v2 store, and exports
+// branch, diff, failure diagnosis, and blind-spot payload for local Cursor takeover.
+func (h *spacesHandlers) eject(c *gin.Context) {
+	room, space, ok := h.loadSpace(c, true)
+	if !ok {
+		return
+	}
+	scope, _ := resolveTicketScope(h.deps, room.ID)
+	if scope.TicketID == "" {
+		scope.TicketID = firstNonEmpty(space.IssueID, room.ID)
+		scope.ProjectID = room.ProjectID
+	}
+
+	runPaused := false
+	runID := ""
+	branch := ""
+	baseBranch := "main"
+	repoCloneURL := ""
+	repoPath := ""
+	failureDiag := ""
+
+	for _, r := range scope.Runs {
+		if runID == "" {
+			runID = r.ID
+		}
+		for _, rc := range r.RepositoryContexts() {
+			if branch == "" {
+				branch = firstNonEmpty(rc.WorkBranch, rc.BaseBranch)
+			}
+			if rc.BaseBranch != "" {
+				baseBranch = rc.BaseBranch
+			}
+			if repoCloneURL == "" && rc.CloneURL != "" {
+				repoCloneURL = domain.StripURLCredentials(rc.CloneURL)
+			}
+			if repoPath == "" && rc.LocalPath != "" {
+				repoPath = rc.LocalPath
+			}
+		}
+		if failureDiag == "" {
+			for _, nr := range r.Nodes {
+				if nr != nil && strings.TrimSpace(nr.Error) != "" {
+					failureDiag = strings.TrimSpace(nr.Error)
+					break
+				}
+			}
+		}
+		if h.engine != nil && (r.Status == "running" || r.Status == "waiting" || r.Status == "queued") {
+			if err := h.engine.Pause(r.ID); err == nil {
+				runPaused = true
+				defaultEventHub.publish("run_changed", room.ProjectID, r.ID)
+			}
+		}
+	}
+
+	var latestReviewID string
+	var blindSpots []domain.BlindSpotItem
+	var blockingFindings []string
+	var diffPreview string
+	if h.repo != nil {
+		for _, rev := range h.repo.CodeReviews(room.ProjectID, 50) {
+			if scope.Issue != nil && rev.IssueID != "" && rev.IssueID != scope.Issue.ID {
+				continue
+			}
+			latestReviewID = rev.ID
+			blindSpots = codereview.DetectBlindSpots(rev, rev.DiffPreview)
+			blockingFindings = append([]string(nil), rev.Blocking...)
+			diffPreview = rev.DiffPreview
+			if branch == "" && rev.RepoPath != "" {
+				repoPath = rev.RepoPath
+			}
+			break
+		}
+	}
+	if blindSpots == nil {
+		blindSpots = []domain.BlindSpotItem{}
+	}
+	if blockingFindings == nil {
+		blockingFindings = []string{}
+	}
+
+	_, actor := h.rooms.roomActor(c)
+	ctxKey := "eject:" + scope.TicketID
+	if defaultMCPv2Store != nil && room.ProjectID != "" {
+		summaryText := fmt.Sprintf("Ejected ticket %s (space %s, branch %s)\nDiagnosis: %s", scope.TicketID, room.ID, branch, failureDiag)
+		_, _ = defaultMCPv2Store.saveContext(room.ProjectID, ctxKey, summaryText, []string{"eject", "cursor", "ticket:" + scope.TicketID}, 0, actor, "webuddy-eject")
+	}
+	gitCmd := "git status"
+	if branch != "" {
+		gitCmd = fmt.Sprintf("git fetch origin && git checkout %s", branch)
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"ok":                 true,
+		"ejected":            true,
+		"ticketId":           scope.TicketID,
+		"spaceId":            room.ID,
+		"projectId":          room.ProjectID,
+		"runId":              runID,
+		"runPaused":          runPaused,
+		"branch":             branch,
+		"baseBranch":         baseBranch,
+		"repoCloneUrl":       repoCloneURL,
+		"repoPath":           repoPath,
+		"mcpCommand":         fmt.Sprintf(`wb_task_pickup(ticket=%q, ejectToLocal=true)`, scope.TicketID),
+		"gitCheckoutCommand": gitCmd,
+		"cursorDeepLink":     fmt.Sprintf("cursor://webuddy.mcp/pickup?ticketId=%s&projectId=%s", scope.TicketID, room.ProjectID),
+		"contextKey":         ctxKey,
+		"latestReviewId":     latestReviewID,
+		"blindSpots":         blindSpots,
+		"blockingFindings":   blockingFindings,
+		"failureDiagnosis":   failureDiag,
+		"diffPreview":        diffPreview,
+		"exportedAt":         time.Now().UTC().Format(time.RFC3339),
+	})
 }
