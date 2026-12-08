@@ -155,13 +155,13 @@ function renderReqRepositoryPicker(){
 function syncReqBaseBranch(){
   const input=$('#reqBaseBranch'),hint=$('#reqBaseBranchHint'),multiHost=$('#reqMultiRepoBranches');
   const ids=selectedReqRepositoryIds();
-  const preserved=selectedReqRepositoryBranches();
+  const preserved=typeof selectedReqRepositoryBranches==='function'?selectedReqRepositoryBranches():{};
   updateIssueBaseBranchInput(input,hint,ids);
   if(!input||!hint)return;
   input.title=hint.textContent||'';
   if(ids.length>1){
-    const repos=reqProjectRepositories();
-    hint.textContent=`已选 ${ids.length} 个仓库：请在下方分别为各仓库指定继续开发分支（留空则从各自主分支新建）`;
+    const repos=typeof reqProjectRepositories==='function'?reqProjectRepositories():[];
+    hint.textContent=`已选 ${ids.length} 个仓库（只选一个仓库时可指定分支）：请在下方分别为各仓库指定继续开发分支，留空则从各自主分支新建`;
     hint.hidden=false;
     if(multiHost){
       multiHost.hidden=false;
@@ -355,8 +355,8 @@ function persistRequirementComposer(forceClosed=false){
 }
 function clearRequirementComposer(pid){
   const projectId=String(pid||currentProject()?.id||'');
-  const key=reqDraftStorageKey(projectId);
-  try{localStorage.removeItem(key)}catch{}
+  const key=typeof reqDraftStorageKey==='function'?reqDraftStorageKey(projectId):'';
+  if(key)try{localStorage.removeItem(key)}catch{}
   try{localStorage.removeItem('webuddy.reqDraft.'+(projectId||'__default__'))}catch{}
   try{sessionStorage.removeItem('agentflow.requirementComposer')}catch{}
 }
@@ -499,7 +499,7 @@ async function createIssueFromChat(target,mode){
   state.reqCreating=toChat?'chat':(toStart?'start':'issue');
   renderReqFooter();
   const project=currentProject();
-  const repoBranches=selectedReqRepositoryBranches();
+  const repoBranches=typeof selectedReqRepositoryBranches==='function'?selectedReqRepositoryBranches():{};
   const launchNow=Boolean(toStart&&useSOP&&workflowId);
   try{
     let issue=await api('/api/issues',{method:'POST',body:JSON.stringify({
