@@ -57,9 +57,21 @@ type Run struct {
 
 const RunKindWorkspace = "workspace"
 const ConversationWorkspaceWorkflowID = "conversation-workspace"
+const MaxSOPArtifactBytes = 20 << 20
+
+// AcceptsApproval allows genuine waiting gates, including gates in a parallel
+// run that's still active. Paused and terminal runs use recovery actions.
+func (r Run) AcceptsApproval() bool {
+	return (r.Status == "running" || r.Status == "waiting") && !r.PauseRequested && !r.CancelRequested
+}
 
 // IsWorkspace distinguishes an on-demand chat workspace from a scheduled SOP.
 func (r Run) IsWorkspace() bool { return r.Kind == RunKindWorkspace }
+
+// UsesConversationWorkspace includes a dispatched SOP and its child runs.
+func (r Run) UsesConversationWorkspace() bool {
+	return r.ExecutionContext.ExecutionPinned && r.ExecutionContext.WorkspaceRunID != "" && !r.IsWorkspace()
+}
 
 // IsPersonalWorkspace identifies a workspace whose access is scoped to its owner.
 func (r Run) IsPersonalWorkspace() bool {
@@ -249,5 +261,26 @@ type Artifact struct {
 	// RepositoryDir records which run repository workspace the artifact was
 	// collected from (empty = run workspace root, where SOP deliverables live).
 	RepositoryDir string    `json:"repositoryDir,omitempty"`
+	Stale         bool      `json:"stale,omitempty"` // derived from the current node attempt
 	CreatedAt     time.Time `json:"createdAt"`
+}
+
+// ArtifactIsStale identifies outputs from an inactive execution attempt.
+func (r Run) ArtifactIsStale(a Artifact) bool {
+	n := r.Nodes[a.NodeID]
+	// Run-level handoffs and legacy records without node state are unversioned.
+	if n == nil {
+		return false
+	}
+	if n.Status != "succeeded" && n.Status != "waiting_approval" {
+		return true
+	}
+	return n.Attempt != a.Attempt && !(a.Attempt == 0 && n.Attempt == 1)
+}
+
+// MarkStaleArtifacts retains history while identifying outputs from inactive attempts.
+func (r *Run) MarkStaleArtifacts() {
+	for i := range r.Artifacts {
+		r.Artifacts[i].Stale = r.ArtifactIsStale(r.Artifacts[i])
+	}
 }

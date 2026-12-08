@@ -158,7 +158,17 @@ func sandboxResourcesFromSnapshot(snapshot *domain.RunnerSandboxSpec) runtime.Sa
 
 func (e *Engine) acquireRunEnvironment(ctx context.Context, run domain.Run, profile domain.SandboxProfile, requirements runtime.SandboxRequirements, onWorkspaceBusy ...func()) (*runEnvironment, bool, error) {
 	needsRestore := !run.WorkspaceCleanedAt.IsZero()
-	if !needsRestore && !sharesWorkspace(run) && e.defaultExecutionRunner(run) == "" {
+	if !needsRestore && sharesWorkspace(run) {
+		if owner, ok := e.repo.RunState(workspaceRunID(run)); ok {
+			needsRestore = !owner.WorkspaceCleanedAt.IsZero()
+			if !needsRestore && e.defaultExecutionRunner(owner) == "" {
+				if _, saved := e.repo.WorkspaceCheckpoint(owner.ID); saved {
+					_, err := os.Stat(e.sandboxes.RunWorkspace(owner.ID))
+					needsRestore = os.IsNotExist(err)
+				}
+			}
+		}
+	} else if !needsRestore && e.defaultExecutionRunner(run) == "" {
 		if _, saved := e.repo.WorkspaceCheckpoint(run.ID); saved {
 			_, err := os.Stat(e.sandboxes.RunWorkspace(run.ID))
 			needsRestore = os.IsNotExist(err)
@@ -180,6 +190,15 @@ func (e *Engine) acquireRunEnvironment(ctx context.Context, run domain.Run, prof
 	if err := e.adoptForeignWorkspace(current); err != nil {
 		return nil, false, err
 	}
+	// Recording a run event takes stateMu, which idle reclamation holds while
+	// it takes runEnvMu; write it after runEnvMu is released.
+	var reclaimed string
+	defer func() {
+		if reclaimed != "" {
+			e.AppendRunEvent(run.ID, "sandbox.orphans_reclaimed", reclaimed)
+			e.observe(run.ID, "", domain.TelemetryEvent{Category: "sandbox", Name: "sandbox.orphans_reclaimed", Phase: "finish", Level: "warn", Message: reclaimed})
+		}
+	}()
 	e.runEnvMu.Lock()
 	defer e.runEnvMu.Unlock()
 	// Credentials are resolved from the responsible user on every entry. The
@@ -209,11 +228,19 @@ func (e *Engine) acquireRunEnvironment(ctx context.Context, run domain.Run, prof
 	}
 	e.runEnvs[run.ID] = env
 	first, err := e.repo.BindRunWorkspace(run.ID, e.instanceID, run.Generation, e.workspaceHost, e.sandboxes.Root())
+	if errors.Is(err, repo.ErrRunWorkspaceBound) && sharesWorkspace(current) {
+		// The owner may have restored its checkout on this worker. A child
+		// or borrowed SOP follows the binding checked during startup.
+		err = e.repo.RebindRunWorkspace(run.ID, e.instanceID, run.Generation, e.workspaceHost, e.sandboxes.Root())
+	}
 	if err == nil && !current.WorkspaceCleanedAt.IsZero() {
 		// Legacy runs without an archive are rebuilt by normal execution, not
 		// restored by the preflight. Once a real sandbox exists, clear the old
 		// cleanup marker so follow-up writes and checkpoint capture can use it.
 		err = e.repo.ResetRunWorkspaceCleanup(run.ID)
+	}
+	if err == nil {
+		reclaimed, err = reclaimOrphanedWorkload(ctx, sandbox)
 	}
 	if err != nil {
 		delete(e.runEnvs, run.ID)
@@ -221,6 +248,23 @@ func (e *Engine) acquireRunEnvironment(ctx context.Context, run domain.Run, prof
 		return nil, false, err
 	}
 	return env, first, nil
+}
+
+// reclaimOrphanedWorkload makes sure no agent of an earlier owner of this
+// sandbox (a worker that crashed, drained or lost its lease) still writes the
+// workspace or uses the same CLI session before this owner continues. It
+// returns the run event to record once runEnvMu is released.
+func reclaimOrphanedWorkload(ctx context.Context, sandbox runtime.Sandbox) (string, error) {
+	leftovers, err := runtime.ReclaimOrphanedWorkload(ctx, sandbox)
+	switch {
+	case err != nil:
+		return "", err
+	case leftovers > 0:
+		return fmt.Sprintf("沙箱内仍有 %d 个上一执行实例遗留的进程，已停止沙箱容器后再继续，避免旧 Agent 并发写工作区", leftovers), nil
+	case leftovers < 0:
+		return "无法确认沙箱内是否有上一执行实例遗留的进程，已停止沙箱容器后再继续", nil
+	}
+	return "", nil
 }
 
 func (e *Engine) resolveRunCredentials(run domain.Run) runtime.RunCredentials {

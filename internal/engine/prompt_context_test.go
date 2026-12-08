@@ -26,3 +26,20 @@ func TestRunContextReachesRolesAndNodeTaskPromptDoesNot(t *testing.T) {
 		}
 	}
 }
+
+func TestPromptArtifactPlaceholderIgnoresStaleArtifacts(t *testing.T) {
+	t.Parallel()
+	wf := domain.WorkflowDefinition{Edges: []domain.WorkflowEdge{{Source: "source", Target: "report"}}}
+	node := domain.WorkflowNode{ID: "report"}
+	run := domain.Run{WorkflowSnapshot: wf, Nodes: map[string]*domain.NodeRun{
+		"source": {Status: "succeeded", Attempt: 2},
+	}, Artifacts: []domain.Artifact{
+		{NodeID: "source", Attempt: 1, Name: "classification", Content: "old report"},
+		{NodeID: "source", Attempt: 2, Name: "classification", Content: "new report"},
+	}}
+	role := &domain.AgentDefinition{Prompt: "{{artifact.source.classification}}"}
+	got := applyPromptPlaceholders(nil, wf, node, role, run)
+	if strings.Contains(got, "old report") || !strings.Contains(got, "new report") {
+		t.Fatalf("prompt artifact selection = %q", got)
+	}
+}

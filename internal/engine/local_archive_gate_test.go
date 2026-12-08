@@ -21,7 +21,7 @@ func TestDetectArtifactBlockerReason(t *testing.T) {
 			{Name: "summary-report", Path: "summary-report.md", Required: true},
 		},
 	}
-	got := detectArtifactBlockerReason(workspaceOutputs(ws), domain.Run{}, node, "")
+	got := detectArtifactBlockerReason(newWorkspaceOutputs(ws), domain.Run{}, node, "")
 	if got == "" {
 		t.Fatal("expected blocker reason for blocked summary-report.md, got empty")
 	}
@@ -29,7 +29,7 @@ func TestDetectArtifactBlockerReason(t *testing.T) {
 	if err := os.WriteFile(reportPath, []byte("# 交付完成报告\n\n已完成路由修复并通过全部回归验证。\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if clean := detectArtifactBlockerReason(workspaceOutputs(ws), domain.Run{}, node, ""); clean != "" {
+	if clean := detectArtifactBlockerReason(newWorkspaceOutputs(ws), domain.Run{}, node, ""); clean != "" {
 		t.Fatalf("expected clean report to have empty blocker, got %q", clean)
 	}
 }

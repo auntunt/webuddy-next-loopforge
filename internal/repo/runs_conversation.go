@@ -2,6 +2,7 @@ package repo
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
 	"time"
 
@@ -10,6 +11,39 @@ import (
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
+
+// HasWorkspaceSOPRuns reports whether another run relies on this workspace.
+// A status-filtered check counts waiting SOPs that still hold a top-level slot.
+// An unfiltered check still protects the workspace from deletion.
+func (r *RunsRepo) HasWorkspaceSOPRuns(runID string, statuses ...string) (bool, error) {
+	query := r.workspaceSOPRuns(r.DB, runID, statuses)
+	if len(statuses) > 0 {
+		query = r.workspaceSOPRunsHoldingCheckout(query)
+	}
+	return workspaceSOPRunExists(query)
+}
+
+func (r *RunsRepo) workspaceSOPRunsHoldingCheckout(query *gorm.DB) *gorm.DB {
+	parent := "COALESCE(quota_parent_run_id, " + r.sqlExecutionContextJSONText("parentRunId") + ", '')"
+	return query.Where("status <> ? OR ("+parent+" = '' AND (admission_state IS NULL OR admission_state <> ?))", "waiting", "released")
+}
+
+func (r *RunsRepo) workspaceSOPRuns(tx *gorm.DB, runID string, statuses []string) *gorm.DB {
+	query := tx.Model(&runRow{}).Where(r.sqlExecutionContextJSONText("workspaceRunId")+" = ?", runID)
+	if len(statuses) > 0 {
+		query = query.Where("status IN ?", statuses)
+	}
+	return query
+}
+
+func workspaceSOPRunExists(query *gorm.DB) (bool, error) {
+	var run runRow
+	err := query.Select("id").Take(&run).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return false, nil
+	}
+	return err == nil, err
+}
 
 // updateConversationWorkspaceRun rewrites only the named JSON columns of a
 // conversation workspace run under its row lock, so a concurrent conversation

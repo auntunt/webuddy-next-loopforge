@@ -121,7 +121,7 @@ func TestArtifactFilesValidationCollectionAndRecovery(t *testing.T) {
 	if err := validateArtifactContracts(workspace, run, invalid); err == nil {
 		t.Fatal("invalid artifact accepted")
 	}
-	if _, err := collectArtifactsMode(workspaceOutputs(workspace), run, invalid, "", false); err == nil {
+	if _, err := collectArtifactsMode(newWorkspaceOutputs(workspace), run, invalid, "", false); err == nil {
 		t.Fatal("invalid collection accepted")
 	}
 	if got, err := collectArtifactsBestEffort(workspace, run, invalid, ""); err != nil || len(got) != 0 {
@@ -259,7 +259,7 @@ func TestSOPHandoffArchiveInputsInheritanceAndDiffs(t *testing.T) {
 
 func TestWorkspaceCleanupDecisionHelpers(t *testing.T) {
 	now := time.Now().UTC()
-	run := domain.Run{Status: "failed", UpdatedAt: now.Add(-idleFailedRunContainerTTL - time.Minute), Nodes: map[string]*domain.NodeRun{"n": {Status: "failed"}}}
+	run := domain.Run{Status: "failed", UpdatedAt: now.Add(-idleTerminalRunContainerTTL - time.Minute), Nodes: map[string]*domain.NodeRun{"n": {Status: "failed"}}}
 	if !runContainerIdle(run, now) {
 		t.Fatal("old failed run not idle")
 	}
@@ -277,8 +277,8 @@ func TestWorkspaceCleanupDecisionHelpers(t *testing.T) {
 	}
 	run.Nodes["n"].Status = "failed"
 	run.Status = "succeeded"
-	if runContainerIdle(run, now) {
-		t.Fatal("succeeded run idle")
+	if !runContainerIdle(run, now) {
+		t.Fatal("old succeeded run not idle")
 	}
 	run.Status = "failed"
 	run.WorkspaceCleanedAt = now

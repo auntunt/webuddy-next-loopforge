@@ -283,6 +283,7 @@ func (e *Engine) dispatchRunnerTask(ctx context.Context, runnerID string, run do
 		invocation.Artifacts = nil
 		invocation.ReportOutputs = true
 		invocation.Inputs = reported.inputs
+		invocation.StaleInputs = reported.staleInputs
 		invocation.OutputFiles = artifactOutputFiles(run, node)
 		for _, optDoc := range []string{domain.KnowledgeArtifactBasename, "lessons-encoded.md"} {
 			foundOpt := false
@@ -299,6 +300,7 @@ func (e *Engine) dispatchRunnerTask(ctx context.Context, runnerID string, run do
 		if path := strings.TrimSpace(options.GateResultPath); path != "" {
 			invocation.OutputFiles = append(invocation.OutputFiles, path)
 		}
+		reported.requireFreshOutputs(invocation)
 		invocation.RecoverOutputs = normalizeExecutionScope(node.ExecutionScope) != domain.ExecutionScopeRepositories
 	}
 	invocation.MCPCallServers = e.resolveScriptMCPAssets(run.ExecutionContext.ProjectID, run.ExecutionContext.ResponsibleUserID).MCPServers
@@ -473,11 +475,13 @@ func (e *Engine) dispatchRunnerScript(ctx context.Context, runnerID string, run 
 		invocation.ArtifactDirectory = ""
 		invocation.ReportOutputs = true
 		invocation.Inputs = reported.inputs
+		invocation.StaleInputs = reported.staleInputs
 		for _, contract := range artifacts {
 			if rel, ok := artifactRelPath(artifactDirectory, contract.Path); ok {
 				invocation.OutputFiles = append(invocation.OutputFiles, rel)
 			}
 		}
+		reported.requireFreshOutputs(invocation)
 		invocation.RecoverOutputs = strings.TrimSpace(artifactDirectory) == ""
 	}
 	task := domain.RunnerTask{

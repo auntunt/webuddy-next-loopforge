@@ -15,6 +15,17 @@ const maxSOPNesting = 6
 
 var errSOPArtifactWrite = errors.New("保存子 SOP 产物失败")
 
+type sopArtifactWriteError struct {
+	msg   string
+	cause error
+}
+
+func (e sopArtifactWriteError) Error() string { return e.msg + ": " + e.cause.Error() }
+func (e sopArtifactWriteError) Unwrap() error { return e.cause }
+func (e sopArtifactWriteError) Is(target error) bool {
+	return target == errSOPArtifactWrite
+}
+
 func (e *Engine) executeSOPNode(ctx context.Context, runID string, wf domain.WorkflowDefinition, node domain.WorkflowNode, attempt, generation int) {
 	fail := func(err error) {
 		if err == nil {
@@ -42,6 +53,14 @@ func (e *Engine) executeSOPNode(ctx context.Context, runID string, wf domain.Wor
 	if _, found := e.repo.Workflow(childID); !found {
 		fail(fmt.Errorf("SOP 流程 %q 不存在", childID))
 		return
+	}
+	// An SOP node does not acquire a sandbox itself. Restore the checkout
+	// before its child can start in it.
+	if !parent.WorkspaceCleanedAt.IsZero() {
+		if err := e.restoreCheckpointForExecution(ctx, parent, nil); err != nil {
+			fail(err)
+			return
+		}
 	}
 	var child domain.Run
 	if nr := parent.Nodes[node.ID]; nr != nil && nr.ChildRunID != "" {
@@ -97,6 +116,12 @@ func (e *Engine) executeSOPNode(ctx context.Context, runID string, wf domain.Wor
 			Attributes: map[string]any{"childRunId": child.ID, "sopWorkflowId": childID},
 		})
 	} else {
+		if nr := parent.Nodes[node.ID]; nr != nil && nr.Activity == resumePausedChildActivity && child.Status == "waiting" && child.PauseRequested {
+			if err := e.ResumePausedContext(ctx, child.ID, nr.Feedback); err != nil {
+				fail(fmt.Errorf("继续子 SOP %s：%w", child.ID, err))
+				return
+			}
+		}
 		e.updateRun(runID, func(r *domain.Run) {
 			if nr := r.Nodes[node.ID]; nr != nil {
 				nr.Activity = "正在执行子 SOP " + childID
@@ -142,7 +167,7 @@ func (e *Engine) executeSOPNode(ctx context.Context, runID string, wf domain.Wor
 	}
 	if err != nil {
 		if ctx.Err() == nil {
-			e.nodeFailedAt(runID, node, attempt, generation, fmt.Errorf("%w：%w", errSOPArtifactWrite, err), false)
+			e.nodeFailedAt(runID, node, attempt, generation, sopArtifactWriteError{msg: errSOPArtifactWrite.Error(), cause: err}, false)
 		}
 		return
 	}

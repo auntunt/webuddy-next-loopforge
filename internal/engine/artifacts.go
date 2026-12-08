@@ -7,7 +7,6 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,6 +14,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 )
 
 const maxArtifactBytes = 1 << 20
@@ -24,14 +24,10 @@ const maxArtifactBytes = 1 << 20
 var artifactSeq atomic.Uint64
 
 func materializeInputs(workspace string, wf domain.WorkflowDefinition, node domain.WorkflowNode, run domain.Run) (string, error) {
-	sources := map[string]bool{}
-	for _, edge := range wf.Edges {
-		if edge.Target == node.ID {
-			sources[edge.Source] = true
-		}
+	sources, selected, stale := selectArtifactInputs(wf, node, run)
+	if err := runtime.RemoveArtifactInputs(workspace, stale); err != nil {
+		return "", err
 	}
-	prior := ancestors(wf, node.ID)
-	selected := latestInputArtifacts(run.Artifacts, sources, prior)
 	var manifest strings.Builder
 	for _, artifact := range selected {
 		if artifact.Name == "repository-patch" {
@@ -203,39 +199,41 @@ func removeUntrackedHostLeak(host, path string) {
 	}
 }
 
-func (e *Engine) freezeAvailableArtifacts(runID string, node domain.WorkflowNode, workspace string, reported *reportedOutputs, output string) {
+func (e *Engine) freezeAvailableArtifacts(runID string, node domain.WorkflowNode, attempt, generation int, workspace string, outputs nodeOutputs, output string) []domain.Artifact {
 	current, ok := e.repo.RunState(runID)
-	if !ok {
-		return
+	if !ok || !shouldCommitNodeOutcome(current, current.Nodes[node.ID], generation, attempt, false) {
+		return nil
 	}
-	var outputs nodeOutputs = workspaceOutputs(workspace)
-	recovered := []string(nil)
-	if reported != nil {
-		outputs = reported
-		recovered = reported.takeRecovered()
-	} else {
-		recovered = recoverMisplacedArtifacts(workspace, current.Repository.LocalPath, node)
-	}
+	recovered := recoverNodeOutputs(outputs, workspace, current.Repository.LocalPath, node)
 	if len(recovered) > 0 {
 		e.observe(runID, node.ID, domain.TelemetryEvent{Category: "artifact", Name: "artifact.recovered", Phase: "progress", Message: "失败路径收回交付物：" + strings.Join(recovered, "；")})
 	}
 	artifacts, err := collectArtifactsMode(outputs, current, node, output, true)
 	if err != nil || len(artifacts) == 0 {
-		return
+		return nil
 	}
-	e.updateRun(runID, func(r *domain.Run) {
+	saved := false
+	updated := e.updateRunAt(runID, false, func(r *domain.Run) {
+		if !shouldCommitNodeOutcome(*r, r.Nodes[node.ID], generation, attempt, false) {
+			return
+		}
 		r.Artifacts = append(r.Artifacts, artifacts...)
+		saved = true
 	})
+	if !updated || !saved {
+		return nil
+	}
 	for _, artifact := range artifacts {
 		e.observe(runID, node.ID, domain.TelemetryEvent{Category: "artifact", Name: "artifact.published", Phase: "finish", Message: artifact.Name, Attributes: map[string]any{"artifactId": artifact.ID, "path": artifact.Path, "mediaType": artifact.MediaType, "size": artifact.Size, "sha256": artifact.SHA256}})
 	}
+	return artifacts
 }
 
 // validateArtifactContracts is deliberately run before verification gates.
 // Gates may inspect declared files, but they must never be used to manufacture
 // a missing deliverable that the Agent was required to produce.
 func validateArtifactContracts(workspace string, run domain.Run, node domain.WorkflowNode) error {
-	return validateArtifactOutputs(workspaceOutputs(workspace), run, node)
+	return validateArtifactOutputs(newWorkspaceOutputs(workspace), run, node)
 }
 
 func validateArtifactOutputs(outputs nodeOutputs, run domain.Run, node domain.WorkflowNode) error {
@@ -253,10 +251,11 @@ func validateArtifactOutputs(outputs nodeOutputs, run domain.Run, node domain.Wo
 			if contract.Name == "" || !ok {
 				return fmt.Errorf("invalid artifact %q path %q", contract.Name, contract.Path)
 			}
+			if !contract.Required {
+				continue
+			}
 			if _, err := outputs.readFile(rel); err != nil {
 				switch {
-				case errors.Is(err, fs.ErrNotExist) && !contract.Required:
-					continue
 				case errors.Is(err, errOutputNotRegular):
 					return fmt.Errorf("%s (%s) is not a regular file", contract.Name, rc.WorkspaceDir)
 				case errors.Is(err, errOutputTooLarge):
@@ -270,11 +269,11 @@ func validateArtifactOutputs(outputs nodeOutputs, run domain.Run, node domain.Wo
 }
 
 func collectArtifacts(workspace string, run domain.Run, node domain.WorkflowNode, output string) ([]domain.Artifact, error) {
-	return collectArtifactsMode(workspaceOutputs(workspace), run, node, output, false)
+	return collectArtifactsMode(newWorkspaceOutputs(workspace), run, node, output, false)
 }
 
 func collectArtifactsBestEffort(workspace string, run domain.Run, node domain.WorkflowNode, output string) ([]domain.Artifact, error) {
-	return collectArtifactsMode(workspaceOutputs(workspace), run, node, output, true)
+	return collectArtifactsMode(newWorkspaceOutputs(workspace), run, node, output, true)
 }
 
 func collectArtifactsMode(outputs nodeOutputs, run domain.Run, node domain.WorkflowNode, output string, bestEffort bool) ([]domain.Artifact, error) {
@@ -285,7 +284,7 @@ func collectArtifactsMode(outputs nodeOutputs, run domain.Run, node domain.Workf
 	contracts := node.ArtifactOutputs
 	out := make([]domain.Artifact, 0, len(contracts)+2)
 	if len(contracts) == 0 && !bestEffort {
-		out = append(out, newArtifact(run.ID, node.ID, attempt, "result", "result.md", "text/markdown", []byte(output)))
+		out = append(out, newArtifact(run.ID, node.ID, attempt, "result", "result.md", "text/markdown", boundArtifactPayload([]byte(output))))
 	}
 	contractTargets := []domain.RepositoryContext{{}}
 	if normalizeExecutionScope(node.ExecutionScope) == domain.ExecutionScopeRepositories {
@@ -306,7 +305,7 @@ func collectArtifactsMode(outputs nodeOutputs, run domain.Run, node domain.Workf
 			clean := filepath.Clean(contract.Path)
 			content, err := outputs.readFile(rel)
 			if err != nil {
-				if bestEffort || errors.Is(err, fs.ErrNotExist) && !contract.Required {
+				if bestEffort || !contract.Required {
 					continue
 				}
 				if errors.Is(err, errOutputTooLarge) {
@@ -362,6 +361,9 @@ func collectArtifactsMode(outputs nodeOutputs, run domain.Run, node domain.Workf
 		if len(patch) == 0 {
 			continue
 		}
+		if len(patch) > domain.MaxSOPArtifactBytes {
+			continue
+		}
 		name := "repository.patch"
 		if rc.WorkspaceDir != "" {
 			name = fmt.Sprintf("repository-%s.patch", rc.WorkspaceDir)
@@ -374,9 +376,73 @@ func collectArtifactsMode(outputs nodeOutputs, run domain.Run, node domain.Workf
 		if bestEffort {
 			return nil, nil
 		}
-		out = append(out, newArtifact(run.ID, node.ID, attempt, "result", "result.md", "text/markdown", []byte(output)))
+		out = append(out, newArtifact(run.ID, node.ID, attempt, "result", "result.md", "text/markdown", boundArtifactPayload([]byte(output))))
 	}
 	return out, nil
+}
+
+func boundArtifactPayload(body []byte) []byte {
+	if len(body) <= domain.MaxSOPArtifactBytes {
+		return body
+	}
+	const notice = "\n\n... [truncated: exceeded 20 MiB artifact limit]\n"
+	limit := domain.MaxSOPArtifactBytes - len(notice)
+	if limit < 0 {
+		limit = 0
+	}
+	for limit > 0 && !utf8.RuneStart(body[limit]) {
+		limit--
+	}
+	return append(append([]byte(nil), body[:limit]...), notice...)
+}
+
+// Historical outputs remain auditable. Only the current successful attempt can
+// supply artifacts to downstream nodes.
+func currentNodeArtifacts(run domain.Run) []domain.Artifact {
+	var active []domain.Artifact
+	for _, artifact := range run.Artifacts {
+		if node := run.Nodes[artifact.NodeID]; node != nil && node.Status != "succeeded" {
+			continue
+		}
+		if !run.ArtifactIsStale(artifact) {
+			active = append(active, artifact)
+		}
+	}
+	return active
+}
+
+func selectArtifactInputs(wf domain.WorkflowDefinition, node domain.WorkflowNode, run domain.Run) (map[string]bool, []domain.Artifact, []string) {
+	direct := map[string]bool{}
+	for _, edge := range wf.Edges {
+		if edge.Target == node.ID {
+			direct[edge.Source] = true
+		}
+	}
+	prior := ancestors(wf, node.ID)
+	selected := latestInputArtifacts(currentNodeArtifacts(run), direct, prior)
+	paths := map[string]bool{}
+	for _, artifact := range selected {
+		paths[artifactInputRelPath(run, artifact)] = true
+	}
+	var stale []string
+	for _, artifact := range run.Artifacts {
+		if artifact.Name == "repository-patch" || !run.ArtifactIsStale(artifact) {
+			continue
+		}
+		// Retire a producer's previous inputs when that producer restarts.
+		// Its old aliases can still be in the shared checkout even though
+		// the producer is not an ancestor of itself.
+		if artifact.NodeID != node.ID && !includeArtifact(direct, prior, artifact) {
+			continue
+		}
+		rel := artifactInputRelPath(run, artifact)
+		if !paths[rel] {
+			stale = append(stale, rel)
+			paths[rel] = true
+		}
+	}
+	sort.Strings(stale)
+	return direct, selected, stale
 }
 
 func latestInputArtifacts(artifacts []domain.Artifact, direct, prior map[string]bool) []domain.Artifact {
