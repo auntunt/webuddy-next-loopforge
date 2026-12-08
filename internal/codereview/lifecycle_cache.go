@@ -118,7 +118,7 @@ type LifecycleFields struct {
 }
 type ReviewResponse struct {
 	domain.CodeReviewRecord
-	LifecycleFields
+	LifecycleFields LifecycleFields `json:"-"`
 }
 
 func (r ReviewResponse) MarshalJSON() ([]byte, error) {
