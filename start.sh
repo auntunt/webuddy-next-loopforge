@@ -63,7 +63,7 @@ PY
   restart) compose restart platform ;;
   export-offline)
     out="${1:-webuddy-offline-bundle.tar.gz}"
-    img="${WEBUDDY_IMAGE:-ghcr.io/auntunt/webuddy-next-loopforge:2.1.0}"
+    img="${WEBUDDY_IMAGE:-ghcr.io/auntunt/webuddy-next-loopforge:2.2.0}"
     select_docker_access || docker_access_fail 'Docker is not running, or this user cannot access it.'
     echo "Exporting offline bundle (${img} + mysql:8.4) -> ${out} ..."
     docker_access pull "${img}" && docker_access pull mysql:8.4
