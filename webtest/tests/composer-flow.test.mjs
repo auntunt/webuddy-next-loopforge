@@ -33,7 +33,9 @@ test('the composer gates on the description and creates an undispatched issue wi
   assert.equal($('#reqCreate').disabled, false);
   assert.equal($('#reqCreateChat').disabled, false);
   assert.equal($('#reqCharCount').textContent, '27 字');
-  assert.match($('#reqComposerHint').textContent, /可直接「创建并立即执行」启动 SOP/);
+  assert.match($('#reqComposerHint').textContent, /可直接「创建并立即启动」开始执行/);
+  assert.match($('#reqCreate').textContent, /仅保存草稿/);
+  assert.match($('#reqCreateAndStart').textContent, /创建并立即启动/);
   assert.equal($('[data-req-delivery="sop"]').getAttribute('aria-checked'), 'true', 'SOP delivery is the default');
   assert.equal($('#reqWorkflowField').hidden, false);
   const workflowId = $('#reqWorkflow').value;
