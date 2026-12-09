@@ -5,6 +5,7 @@ import (
 	"math"
 	"mime"
 	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -1195,6 +1196,7 @@ func (h *spacesHandlers) eject(c *gin.Context) {
 		"mcpCommand":         fmt.Sprintf(`wb_task_pickup(ticket=%q, ejectToLocal=true)`, scope.TicketID),
 		"gitCheckoutCommand": gitCmd,
 		"cursorDeepLink":     fmt.Sprintf("cursor://webuddy.mcp/pickup?ticketId=%s&projectId=%s", scope.TicketID, room.ProjectID),
+		"companionDeepLink":  buildCompanionEjectDeepLink(scope.TicketID, room.ProjectID, latestReviewID, room.ID, branch, baseBranch, repoCloneURL, repoPath),
 		"contextKey":         ctxKey,
 		"latestReviewId":     latestReviewID,
 		"blindSpots":         blindSpots,
@@ -1203,4 +1205,33 @@ func (h *spacesHandlers) eject(c *gin.Context) {
 		"diffPreview":        diffPreview,
 		"exportedAt":         time.Now().UTC().Format(time.RFC3339),
 	})
+}
+
+func buildCompanionEjectDeepLink(ticketID, projectID, reviewID, spaceID, branch, baseBranch, repoCloneURL, repoPath string) string {
+	q := url.Values{}
+	if strings.TrimSpace(ticketID) != "" {
+		q.Set("ticketId", strings.TrimSpace(ticketID))
+	}
+	if strings.TrimSpace(projectID) != "" {
+		q.Set("projectId", strings.TrimSpace(projectID))
+	}
+	if strings.TrimSpace(reviewID) != "" {
+		q.Set("reviewId", strings.TrimSpace(reviewID))
+	}
+	if strings.TrimSpace(spaceID) != "" {
+		q.Set("spaceId", strings.TrimSpace(spaceID))
+	}
+	if strings.TrimSpace(branch) != "" {
+		q.Set("branch", strings.TrimSpace(branch))
+	}
+	if strings.TrimSpace(baseBranch) != "" {
+		q.Set("baseBranch", strings.TrimSpace(baseBranch))
+	}
+	if strings.TrimSpace(repoCloneURL) != "" {
+		q.Set("repoCloneUrl", strings.TrimSpace(repoCloneURL))
+	}
+	if strings.TrimSpace(repoPath) != "" {
+		q.Set("repoPath", strings.TrimSpace(repoPath))
+	}
+	return "webuddy://eject?" + q.Encode()
 }

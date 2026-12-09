@@ -1,0 +1,244 @@
+package companion
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+)
+
+// EjectWakeRequest requests pulling an eject payload (if online) -> creating/reusing
+// a local worktree -> waking a Desktop IDE or TUI CLI.
+type EjectWakeRequest struct {
+	ReviewID   string `json:"reviewId,omitempty"`
+	SpaceID    string `json:"spaceId,omitempty"`
+	TicketID   string `json:"ticketId,omitempty"`
+	ProjectID  string `json:"projectId,omitempty"`
+	Branch     string `json:"branch,omitempty"`
+	BaseBranch string `json:"baseBranch,omitempty"`
+	CloneURL   string `json:"cloneUrl,omitempty"`
+	RepoPath   string `json:"repoPath,omitempty"`
+	Tool       string `json:"tool,omitempty"`
+	File       string `json:"file,omitempty"`
+	Line       int    `json:"line,omitempty"`
+	Prompt     string `json:"prompt,omitempty"`
+	ServerURL  string `json:"serverUrl,omitempty"`
+	InTerminal bool   `json:"inTerminal,omitempty"`
+	NoWake     bool   `json:"noWake,omitempty"`
+}
+
+// DoctorReport describes the local companion readiness and discovered tools.
+type DoctorReport struct {
+	ServerURL         string     `json:"serverUrl"`
+	TokenConfigured   bool       `json:"tokenConfigured"`
+	RemoteReachable   bool       `json:"remoteReachable"`
+	RemoteAuthOK      bool       `json:"remoteAuthOk"`
+	RemoteUser        string     `json:"remoteUser,omitempty"`
+	RemoteError       string     `json:"remoteError,omitempty"`
+	Tools             []ToolInfo `json:"tools"`
+	TMHAvailable      bool       `json:"tmhAvailable"`
+	TMHCommand        string     `json:"tmhCommand,omitempty"`
+	ProtocolInstalled bool       `json:"protocolInstalled"`
+	ProtocolAppPath   string     `json:"protocolAppPath,omitempty"`
+	WorktreeCount     int        `json:"worktreeCount"`
+	WorktreeRoot      string     `json:"worktreeRoot"`
+}
+
+// Service coordinates Companion config, remote Webuddy client, worktrees, PTYs, and runner.
+type Service struct {
+	mu        sync.RWMutex
+	cfg       Config
+	Client    *Client
+	Worktrees *WorktreeManager
+	PTYs      *PTYManager
+	Runner    *RunnerBridge
+}
+
+// NewService constructs a ready-to-use Companion Service from loaded config.
+func NewService(cfg Config) (*Service, error) {
+	wt, err := NewWorktreeManager(&cfg)
+	if err != nil {
+		return nil, err
+	}
+	svc := &Service{
+		cfg:       cfg,
+		Client:    NewClient(cfg.ServerURL, cfg.APIToken),
+		Worktrees: wt,
+		PTYs:      NewPTYManager(),
+		Runner:    NewRunnerBridge(),
+	}
+	return svc, nil
+}
+
+// Config returns a copy of current configuration.
+func (s *Service) Config() Config {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.cfg
+}
+
+// UpdateConfig updates configuration in memory and persists it to disk.
+func (s *Service) UpdateConfig(next Config) error {
+	normalizeConfig(&next)
+	if err := SaveConfig(next); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.cfg = next
+	s.Client = NewClient(next.ServerURL, next.APIToken)
+	s.mu.Unlock()
+	s.Worktrees.UpdateConfig(next)
+	return nil
+}
+
+// Tools returns discovered local tools.
+func (s *Service) Tools() []ToolInfo {
+	return DiscoverTools()
+}
+
+// EjectAndWake orchestrates Eject -> Worktree -> Wake tool.
+func (s *Service) EjectAndWake(ctx context.Context, req EjectWakeRequest) (*DeepLinkResult, error) {
+	cfg := s.Config()
+	client := s.Client
+	if strings.TrimSpace(req.ServerURL) != "" && strings.TrimRight(req.ServerURL, "/") != cfg.ServerURL {
+		client = NewClient(req.ServerURL, cfg.APIToken)
+	}
+
+	var payload *EjectPayload
+	synced := false
+	if req.ReviewID != "" {
+		if p, err := client.EjectReview(ctx, req.ReviewID); err == nil {
+			payload = p
+			synced = true
+		}
+	} else if req.SpaceID != "" {
+		if p, err := client.EjectSpace(ctx, req.SpaceID); err == nil {
+			payload = p
+			synced = true
+		}
+	}
+
+	wtReq := EnsureWorktreeRequest{
+		ProjectID:  req.ProjectID,
+		TicketID:   req.TicketID,
+		ReviewID:   req.ReviewID,
+		SpaceID:    req.SpaceID,
+		RepoPath:   req.RepoPath,
+		CloneURL:   req.CloneURL,
+		Branch:     req.Branch,
+		BaseBranch: req.BaseBranch,
+		Prompt:     req.Prompt,
+	}
+	if payload != nil {
+		wtReq.TicketID = firstNonEmptyStr(payload.TicketID, wtReq.TicketID)
+		wtReq.ProjectID = firstNonEmptyStr(payload.ProjectID, wtReq.ProjectID)
+		wtReq.ReviewID = firstNonEmptyStr(payload.LatestReviewID, wtReq.ReviewID)
+		wtReq.SpaceID = firstNonEmptyStr(payload.SpaceID, wtReq.SpaceID)
+		wtReq.Branch = firstNonEmptyStr(payload.Branch, wtReq.Branch)
+		wtReq.BaseBranch = firstNonEmptyStr(payload.BaseBranch, wtReq.BaseBranch)
+		wtReq.CloneURL = firstNonEmptyStr(payload.RepoCloneURL, wtReq.CloneURL)
+		wtReq.RepoPath = firstNonEmptyStr(payload.RepoPath, wtReq.RepoPath)
+		wtReq.MCPCommand = payload.MCPCommand
+		wtReq.Diagnosis = payload.FailureDiagnosis
+		wtReq.BlockingFindings = payload.BlockingFindings
+		wtReq.BlindSpots = payload.BlindSpots
+		wtReq.DiffPreview = payload.DiffPreview
+	}
+
+	// Best-effort match local repo from remote repository list when repoPath is not set locally.
+	if wtReq.RepoPath == "" && wtReq.ProjectID != "" && wtReq.CloneURL == "" {
+		if repos, err := client.ListRepositories(ctx); err == nil {
+			for _, rp := range repos {
+				if rp.ProjectID == wtReq.ProjectID {
+					wtReq.CloneURL = rp.CloneURL
+					wtReq.RepoName = rp.Name
+					wtReq.RepoID = rp.ID
+					if wtReq.RepoPath == "" {
+						wtReq.RepoPath = rp.LocalPath
+					}
+					break
+				}
+			}
+		}
+	}
+	// Fallback to current working directory if it is a git repo and no repo mapping exists.
+	if wtReq.RepoPath == "" && wtReq.CloneURL == "" {
+		if cwd, err := os.Getwd(); err == nil {
+			if _, statErr := os.Stat(filepath.Join(cwd, ".git")); statErr == nil {
+				wtReq.RepoPath = cwd
+			}
+		}
+	}
+
+	entry, err := s.Worktrees.EnsureWorktree(ctx, wtReq)
+	if err != nil {
+		return nil, err
+	}
+
+	res := &DeepLinkResult{
+		Action:       "eject",
+		Worktree:     entry,
+		ServerSynced: synced,
+		Message:      fmt.Sprintf("Worktree ready at %s (%s)", entry.Path, entry.Branch),
+	}
+	if req.NoWake {
+		return res, nil
+	}
+
+	tool := firstNonEmptyStr(req.Tool, PreferredDefaultDesktop(cfg, s.Tools()))
+	if isTUIID(tool) {
+		prompt := req.Prompt
+		if prompt == "" && entry.HandoffPath != "" {
+			prompt = "请先阅读 .webuddy-handoff.md 中的交接诊断、阻断项与技术盲区，再继续修复当前分支。"
+		}
+		if err := WakeTUIInNativeTerminal(ctx, tool, cfg.DefaultTerminal, entry.Path, prompt); err != nil {
+			return res, err
+		}
+	} else {
+		if err := WakeDesktop(ctx, tool, entry.Path, req.File, req.Line); err != nil {
+			return res, err
+		}
+	}
+	res.WokeTool = tool
+	res.Message = fmt.Sprintf("Ready & woke %s in %s", tool, entry.Path)
+	return res, nil
+}
+
+// Doctor probes local environment, tools, TMH, protocol registration, and remote server.
+func (s *Service) Doctor(ctx context.Context) DoctorReport {
+	cfg := s.Config()
+	tools := s.Tools()
+	tmhCmd, tmhArgs, pyPath, hasTMH := DetectTMH(cfg, "")
+	protoOK, protoPath := IsProtocolInstalled()
+	wtList := s.Worktrees.List(ctx, s.PTYs.List())
+
+	rep := DoctorReport{
+		ServerURL:         cfg.ServerURL,
+		TokenConfigured:   cfg.HasAPIToken(),
+		Tools:             tools,
+		TMHAvailable:      hasTMH,
+		ProtocolInstalled: protoOK,
+		ProtocolAppPath:   protoPath,
+		WorktreeCount:     len(wtList),
+		WorktreeRoot:      cfg.WorktreeRoot,
+	}
+	if hasTMH {
+		rep.TMHCommand = strings.TrimSpace(tmhCmd + " " + strings.Join(tmhArgs, " "))
+		if pyPath != "" {
+			rep.TMHCommand += " (PYTHONPATH=" + pyPath + ")"
+		}
+	}
+
+	if _, err := s.Client.Health(ctx); err != nil {
+		rep.RemoteError = err.Error()
+		return rep
+	}
+	rep.RemoteReachable = true
+	if u, err := s.Client.CurrentUser(ctx); err == nil && u != nil {
+		rep.RemoteAuthOK = !u.IsGuest
+		rep.RemoteUser = firstNonEmptyStr(u.ChineseName, u.LoginName)
+	}
+	return rep
+}

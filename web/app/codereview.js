@@ -3036,6 +3036,10 @@
         const gitCmd = res.gitCheckoutCommand || ('git checkout ' + (res.branch || 'HEAD'));
         const mcpCmd = res.mcpCommand || ('wb_task_pickup(ticket="' + (res.ticketId || rev.id) + '", ejectToLocal=true)');
         const deepLink = String(res.cursorDeepLink || '').trim();
+        let companionLink = String(res.companionDeepLink || '').trim();
+        if (companionLink && !/[?&]server=/.test(companionLink) && window.location && window.location.origin) {
+          companionLink += (companionLink.includes('?') ? '&' : '?') + 'server=' + encodeURIComponent(window.location.origin);
+        }
         const bsList = Array.isArray(res.blindSpots) ? res.blindSpots : [];
         const blkList = Array.isArray(res.blockingFindings) ? res.blockingFindings : [];
         bodyEl.innerHTML =
@@ -3061,7 +3065,8 @@
               : '') +
             '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:flex-end;margin-top:4px">' +
               '<button type="button" class="button ghost small" id="wbCrEjectCopyAll">' + ic('clipboard-copy', 12) + ' 一键复制检出 + MCP 指令</button>' +
-              (deepLink ? '<a class="button primary small" href="' + esc(deepLink) + '" style="text-decoration:none">' + ic('external-link', 12) + ' 在本地 Cursor 打开</a>' : '') +
+              (deepLink ? '<a class="button ghost small" href="' + esc(deepLink) + '" style="text-decoration:none">' + ic('external-link', 12) + ' 在本地 Cursor 打开</a>' : '') +
+              (companionLink ? '<a class="button primary small" href="' + esc(companionLink) + '" style="text-decoration:none">' + ic('zap', 12) + ' 唤醒 Webuddy Companion</a>' : '') +
             '</div>' +
           '</div>';
         bodyEl.querySelector('#wbCrEjectCopyAll')?.addEventListener('click', () => {

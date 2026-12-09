@@ -1,0 +1,542 @@
+package companion
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Client communicates with a remote Webuddy control plane over HTTP.
+type Client struct {
+	baseURL string
+	token   string
+	http    *http.Client
+}
+
+// NewClient creates a remote Webuddy API client.
+func NewClient(baseURL, token string) *Client {
+	return &Client{
+		baseURL: strings.TrimRight(strings.TrimSpace(baseURL), "/"),
+		token:   strings.TrimSpace(token),
+		http:    &http.Client{Timeout: 15 * time.Second},
+	}
+}
+
+type HealthInfo struct {
+	OK      bool   `json:"ok"`
+	Status  string `json:"status,omitempty"`
+	Version string `json:"version,omitempty"`
+	Raw     string `json:"raw,omitempty"`
+}
+
+type UserInfo struct {
+	ID          int64  `json:"id"`
+	LoginName   string `json:"loginName"`
+	ChineseName string `json:"chineseName,omitempty"`
+	IsGuest     bool   `json:"isGuest,omitempty"`
+	IsAdmin     bool   `json:"isAdmin,omitempty"`
+}
+
+type ProjectItem struct {
+	ID                  string `json:"id"`
+	Key                 string `json:"key"`
+	Name                string `json:"name"`
+	Description         string `json:"description"`
+	DefaultRepositoryID string `json:"defaultRepositoryId,omitempty"`
+}
+
+type RepoItem struct {
+	ID            string `json:"id"`
+	ProjectID     string `json:"projectId"`
+	Provider      string `json:"provider"`
+	Name          string `json:"name"`
+	CloneURL      string `json:"cloneUrl,omitempty"`
+	WebURL        string `json:"webUrl,omitempty"`
+	DefaultBranch string `json:"defaultBranch"`
+	LocalPath     string `json:"localPath,omitempty"`
+}
+
+type IssueItem struct {
+	ID           string `json:"id"`
+	ProjectID    string `json:"projectId"`
+	Number       int    `json:"number"`
+	Title        string `json:"title"`
+	Description  string `json:"description"`
+	Status       string `json:"status"`
+	Priority     string `json:"priority"`
+	RepositoryID string `json:"repositoryId,omitempty"`
+	UpdatedAt    string `json:"updatedAt,omitempty"`
+}
+
+type RunItem struct {
+	ID        string `json:"id"`
+	ProjectID string `json:"projectId,omitempty"`
+	IssueID   string `json:"issueId,omitempty"`
+	Status    string `json:"status"`
+	Title     string `json:"title,omitempty"`
+	Branch    string `json:"branch,omitempty"`
+	CreatedAt string `json:"createdAt,omitempty"`
+	UpdatedAt string `json:"updatedAt,omitempty"`
+}
+
+type BlindSpotItem struct {
+	ID       string `json:"id,omitempty"`
+	Title    string `json:"title,omitempty"`
+	Summary  string `json:"summary,omitempty"`
+	File     string `json:"file,omitempty"`
+	Line     int    `json:"line,omitempty"`
+	Severity string `json:"severity,omitempty"`
+	Status   string `json:"status,omitempty"`
+}
+
+type ReviewItem struct {
+	ID         string          `json:"id"`
+	ProjectID  string          `json:"projectId"`
+	IssueID    string          `json:"issueId,omitempty"`
+	RunID      string          `json:"runId,omitempty"`
+	Title      string          `json:"title"`
+	Status     string          `json:"status"`
+	Verdict    string          `json:"verdict,omitempty"`
+	RiskTier   string          `json:"riskTier,omitempty"`
+	RepoPath   string          `json:"repoPath,omitempty"`
+	Round      int             `json:"round,omitempty"`
+	Blocking   []string        `json:"blocking,omitempty"`
+	BlindSpots []BlindSpotItem `json:"blindSpots,omitempty"`
+	CreatedAt  string          `json:"createdAt,omitempty"`
+}
+
+type EjectPayload struct {
+	OK                 bool            `json:"ok"`
+	Ejected            bool            `json:"ejected"`
+	TicketID           string          `json:"ticketId"`
+	SpaceID            string          `json:"spaceId,omitempty"`
+	ProjectID          string          `json:"projectId"`
+	RunID              string          `json:"runId,omitempty"`
+	RunPaused          bool            `json:"runPaused"`
+	Branch             string          `json:"branch"`
+	BaseBranch         string          `json:"baseBranch"`
+	RepoCloneURL       string          `json:"repoCloneUrl"`
+	RepoPath           string          `json:"repoPath"`
+	MCPCommand         string          `json:"mcpCommand"`
+	GitCheckoutCommand string          `json:"gitCheckoutCommand"`
+	CursorDeepLink     string          `json:"cursorDeepLink,omitempty"`
+	CompanionDeepLink  string          `json:"companionDeepLink,omitempty"`
+	ContextKey         string          `json:"contextKey,omitempty"`
+	LatestReviewID     string          `json:"latestReviewId,omitempty"`
+	BlindSpots         []BlindSpotItem `json:"blindSpots,omitempty"`
+	BlockingFindings   []string        `json:"blockingFindings,omitempty"`
+	FailureDiagnosis   string          `json:"failureDiagnosis,omitempty"`
+	DiffPreview        string          `json:"diffPreview,omitempty"`
+	ExportedAt         string          `json:"exportedAt,omitempty"`
+}
+
+// RemoteSnapshot bundles synchronized entities and non-fatal sync warnings.
+type RemoteSnapshot struct {
+	ServerURL    string        `json:"serverUrl"`
+	Reachable    bool          `json:"reachable"`
+	AuthOK       bool          `json:"authOk"`
+	FetchedAt    string        `json:"fetchedAt"`
+	Health       HealthInfo    `json:"health"`
+	User         *UserInfo     `json:"user,omitempty"`
+	Projects     []ProjectItem `json:"projects"`
+	Repositories []RepoItem    `json:"repositories"`
+	Issues       []IssueItem   `json:"issues"`
+	Runs         []RunItem     `json:"runs"`
+	Reviews      []ReviewItem  `json:"reviews"`
+	Warnings     []string      `json:"warnings,omitempty"`
+}
+
+// Health checks GET /api/health.
+func (c *Client) Health(ctx context.Context) (HealthInfo, error) {
+	var out HealthInfo
+	body, status, err := c.do(ctx, http.MethodGet, "/api/health", nil)
+	if err != nil {
+		return out, err
+	}
+	if status >= 400 {
+		return out, fmt.Errorf("health returned HTTP %d: %s", status, strings.TrimSpace(string(body)))
+	}
+	if err := json.Unmarshal(body, &out); err != nil {
+		out.OK = status == http.StatusOK
+		out.Raw = strings.TrimSpace(string(body))
+		return out, nil
+	}
+	if !out.OK && strings.EqualFold(out.Status, "ok") {
+		out.OK = true
+	}
+	return out, nil
+}
+
+// CurrentUser fetches GET /api/auth/current.
+func (c *Client) CurrentUser(ctx context.Context) (*UserInfo, error) {
+	body, status, err := c.do(ctx, http.MethodGet, "/api/auth/current", nil)
+	if err != nil {
+		return nil, err
+	}
+	if status >= 400 {
+		return nil, fmt.Errorf("auth/current returned HTTP %d", status)
+	}
+	var wrap struct {
+		User *UserInfo `json:"user"`
+	}
+	if err := json.Unmarshal(body, &wrap); err == nil && wrap.User != nil {
+		return wrap.User, nil
+	}
+	var direct UserInfo
+	if err := json.Unmarshal(body, &direct); err == nil && (direct.LoginName != "" || direct.ID != 0) {
+		return &direct, nil
+	}
+	return nil, errors.New("unauthenticated or guest session")
+}
+
+// ListProjects fetches GET /api/projects.
+func (c *Client) ListProjects(ctx context.Context) ([]ProjectItem, error) {
+	var items []ProjectItem
+	if err := c.getJSON(ctx, "/api/projects", &items); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+// ListRepositories fetches GET /api/repositories.
+func (c *Client) ListRepositories(ctx context.Context) ([]RepoItem, error) {
+	var items []RepoItem
+	if err := c.getJSON(ctx, "/api/repositories", &items); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+// ListIssues fetches GET /api/issues.
+func (c *Client) ListIssues(ctx context.Context, projectID string) ([]IssueItem, error) {
+	path := "/api/issues"
+	if strings.TrimSpace(projectID) != "" {
+		path += "?projectId=" + url.QueryEscape(strings.TrimSpace(projectID))
+	}
+	body, status, err := c.do(ctx, http.MethodGet, path, nil)
+	if err != nil {
+		return nil, err
+	}
+	if status >= 400 {
+		return nil, fmt.Errorf("GET %s returned HTTP %d: %s", path, status, extractAPIError(body))
+	}
+	var direct []IssueItem
+	if err := json.Unmarshal(body, &direct); err == nil {
+		return direct, nil
+	}
+	var wrap struct {
+		Issues []IssueItem `json:"issues"`
+	}
+	if err := json.Unmarshal(body, &wrap); err == nil {
+		return wrap.Issues, nil
+	}
+	return nil, fmt.Errorf("decode issues: unexpected JSON shape")
+}
+
+// ListRuns fetches GET /api/runs.
+func (c *Client) ListRuns(ctx context.Context, projectID string) ([]RunItem, error) {
+	path := "/api/runs"
+	if strings.TrimSpace(projectID) != "" {
+		path += "?projectId=" + url.QueryEscape(strings.TrimSpace(projectID))
+	}
+	body, status, err := c.do(ctx, http.MethodGet, path, nil)
+	if err != nil {
+		return nil, err
+	}
+	if status >= 400 {
+		return nil, fmt.Errorf("GET %s returned HTTP %d: %s", path, status, extractAPIError(body))
+	}
+	var rawItems []map[string]any
+	if err := json.Unmarshal(body, &rawItems); err != nil {
+		var wrap struct {
+			Runs []map[string]any `json:"runs"`
+		}
+		if wErr := json.Unmarshal(body, &wrap); wErr != nil {
+			return nil, fmt.Errorf("decode runs: %w", err)
+		}
+		rawItems = wrap.Runs
+	}
+	out := make([]RunItem, 0, len(rawItems))
+	for _, m := range rawItems {
+		item := RunItem{
+			ID:        strField(m, "id"),
+			Status:    strField(m, "status"),
+			Title:     strField(m, "title", "workflowName", "name"),
+			ProjectID: strField(m, "projectId"),
+			IssueID:   strField(m, "issueId"),
+			CreatedAt: strField(m, "createdAt"),
+			UpdatedAt: strField(m, "updatedAt"),
+		}
+		if ec, ok := m["executionContext"].(map[string]any); ok {
+			if item.ProjectID == "" {
+				item.ProjectID = strField(ec, "projectId")
+			}
+			if item.IssueID == "" {
+				item.IssueID = strField(ec, "issueId")
+			}
+			if item.Branch == "" {
+				item.Branch = strField(ec, "workBranch", "branch")
+			}
+		}
+		out = append(out, item)
+	}
+	return out, nil
+}
+
+// ListReviews fetches GET /api/codereview/reviews.
+func (c *Client) ListReviews(ctx context.Context, projectID string, limit int) ([]ReviewItem, error) {
+	q := url.Values{}
+	if strings.TrimSpace(projectID) != "" {
+		q.Set("projectId", strings.TrimSpace(projectID))
+	}
+	if limit > 0 {
+		q.Set("limit", strconv.Itoa(limit))
+	}
+	path := "/api/codereview/reviews"
+	if encoded := q.Encode(); encoded != "" {
+		path += "?" + encoded
+	}
+	var wrap struct {
+		Reviews []ReviewItem `json:"reviews"`
+	}
+	if err := c.getJSON(ctx, path, &wrap); err != nil {
+		return nil, err
+	}
+	return wrap.Reviews, nil
+}
+
+// EjectReview invokes POST /api/codereview/reviews/:id/eject.
+func (c *Client) EjectReview(ctx context.Context, reviewID string) (*EjectPayload, error) {
+	var out EjectPayload
+	path := "/api/codereview/reviews/" + url.PathEscape(strings.TrimSpace(reviewID)) + "/eject"
+	if err := c.postJSON(ctx, path, map[string]any{}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// EjectSpace invokes POST /api/spaces/:id/eject.
+func (c *Client) EjectSpace(ctx context.Context, spaceID string) (*EjectPayload, error) {
+	var out EjectPayload
+	path := "/api/spaces/" + url.PathEscape(strings.TrimSpace(spaceID)) + "/eject"
+	if err := c.postJSON(ctx, path, map[string]any{}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// TriggerRereview triggers POST /api/codereview/reviews/:id/rereview.
+func (c *Client) TriggerRereview(ctx context.Context, reviewID string) (map[string]any, error) {
+	var out map[string]any
+	path := "/api/codereview/reviews/" + url.PathEscape(strings.TrimSpace(reviewID)) + "/rereview"
+	if err := c.postJSON(ctx, path, map[string]any{}, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// SyncSnapshot fetches remote state concurrently and collects partial errors as warnings.
+func (c *Client) SyncSnapshot(ctx context.Context, projectID string) RemoteSnapshot {
+	snap := RemoteSnapshot{
+		ServerURL:    c.baseURL,
+		FetchedAt:    time.Now().UTC().Format(time.RFC3339),
+		Projects:     []ProjectItem{},
+		Repositories: []RepoItem{},
+		Issues:       []IssueItem{},
+		Runs:         []RunItem{},
+		Reviews:      []ReviewItem{},
+	}
+	if c.baseURL == "" {
+		snap.Warnings = append(snap.Warnings, "未配置 ServerURL")
+		return snap
+	}
+
+	var mu sync.Mutex
+	addWarn := func(label string, err error) {
+		if err == nil {
+			return
+		}
+		mu.Lock()
+		snap.Warnings = append(snap.Warnings, fmt.Sprintf("%s: %v", label, err))
+		mu.Unlock()
+	}
+
+	health, hErr := c.Health(ctx)
+	if hErr != nil {
+		addWarn("health", hErr)
+		return snap
+	}
+	snap.Reachable = true
+	snap.Health = health
+
+	var wg sync.WaitGroup
+	wg.Add(6)
+
+	go func() {
+		defer wg.Done()
+		u, err := c.CurrentUser(ctx)
+		if err != nil {
+			addWarn("auth", err)
+			return
+		}
+		mu.Lock()
+		snap.User = u
+		snap.AuthOK = !u.IsGuest
+		mu.Unlock()
+	}()
+	go func() {
+		defer wg.Done()
+		items, err := c.ListProjects(ctx)
+		if err != nil {
+			addWarn("projects", err)
+			return
+		}
+		mu.Lock()
+		snap.Projects = items
+		mu.Unlock()
+	}()
+	go func() {
+		defer wg.Done()
+		items, err := c.ListRepositories(ctx)
+		if err != nil {
+			addWarn("repositories", err)
+			return
+		}
+		mu.Lock()
+		snap.Repositories = items
+		mu.Unlock()
+	}()
+	go func() {
+		defer wg.Done()
+		items, err := c.ListIssues(ctx, projectID)
+		if err != nil {
+			addWarn("issues", err)
+			return
+		}
+		mu.Lock()
+		snap.Issues = items
+		mu.Unlock()
+	}()
+	go func() {
+		defer wg.Done()
+		items, err := c.ListRuns(ctx, projectID)
+		if err != nil {
+			addWarn("runs", err)
+			return
+		}
+		mu.Lock()
+		snap.Runs = items
+		mu.Unlock()
+	}()
+	go func() {
+		defer wg.Done()
+		items, err := c.ListReviews(ctx, projectID, 40)
+		if err != nil {
+			addWarn("reviews", err)
+			return
+		}
+		mu.Lock()
+		snap.Reviews = items
+		mu.Unlock()
+	}()
+	wg.Wait()
+	return snap
+}
+
+func (c *Client) getJSON(ctx context.Context, path string, dest any) error {
+	body, status, err := c.do(ctx, http.MethodGet, path, nil)
+	if err != nil {
+		return err
+	}
+	if status >= 400 {
+		return fmt.Errorf("GET %s returned HTTP %d: %s", path, status, extractAPIError(body))
+	}
+	if err := json.Unmarshal(body, dest); err != nil {
+		return fmt.Errorf("decode %s: %w", path, err)
+	}
+	return nil
+}
+
+func (c *Client) postJSON(ctx context.Context, path string, payload any, dest any) error {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	body, status, err := c.do(ctx, http.MethodPost, path, bytes.NewReader(raw))
+	if err != nil {
+		return err
+	}
+	if status >= 400 {
+		return fmt.Errorf("POST %s returned HTTP %d: %s", path, status, extractAPIError(body))
+	}
+	if dest != nil && len(body) > 0 {
+		if err := json.Unmarshal(body, dest); err != nil {
+			return fmt.Errorf("decode %s: %w", path, err)
+		}
+	}
+	return nil
+}
+
+func (c *Client) do(ctx context.Context, method, path string, body io.Reader) ([]byte, int, error) {
+	if c.baseURL == "" {
+		return nil, 0, errors.New("server URL is empty")
+	}
+	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, body)
+	if err != nil {
+		return nil, 0, err
+	}
+	req.Header.Set("Accept", "application/json")
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	return data, resp.StatusCode, err
+}
+
+func extractAPIError(body []byte) string {
+	var e struct {
+		Error   string `json:"error"`
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal(body, &e); err == nil {
+		if e.Error != "" {
+			return e.Error
+		}
+		if e.Message != "" {
+			return e.Message
+		}
+	}
+	txt := strings.TrimSpace(string(body))
+	if len(txt) > 200 {
+		txt = txt[:200] + "..."
+	}
+	return txt
+}
+
+func strField(m map[string]any, keys ...string) string {
+	for _, k := range keys {
+		if v, ok := m[k]; ok && v != nil {
+			if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+				return strings.TrimSpace(s)
+			}
+		}
+	}
+	return ""
+}

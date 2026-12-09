@@ -1,0 +1,407 @@
+package companion
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
+)
+
+// ToolKind categorizes local wakeable developer tools.
+type ToolKind string
+
+const (
+	ToolKindTUI      ToolKind = "tui"
+	ToolKindDesktop  ToolKind = "desktop"
+	ToolKindTerminal ToolKind = "terminal"
+)
+
+// ToolInfo describes an auto-discovered local CLI or desktop application.
+type ToolInfo struct {
+	ID        string   `json:"id"`
+	Name      string   `json:"name"`
+	Kind      ToolKind `json:"kind"`
+	Available bool     `json:"available"`
+	Path      string   `json:"path,omitempty"`
+	Hint      string   `json:"hint,omitempty"`
+}
+
+// DiscoverTools probes installed TUI CLIs, Desktop IDEs, and Terminal apps.
+func DiscoverTools() []ToolInfo {
+	shellBin := strings.TrimSpace(os.Getenv("SHELL"))
+	if shellBin == "" {
+		if runtime.GOOS == "windows" {
+			shellBin = "powershell"
+		} else {
+			shellBin = "/bin/zsh"
+		}
+	}
+
+	tools := []ToolInfo{
+		probeCLI("claude", "Claude Code", ToolKindTUI, "claude"),
+		probeCLI("codex", "Codex CLI", ToolKindTUI, "codex"),
+		probeCLI("gemini", "Gemini CLI", ToolKindTUI, "gemini"),
+		probeCLI("opencode", "OpenCode", ToolKindTUI, "opencode"),
+		{
+			ID:        "shell",
+			Name:      "Shell (" + filepath.Base(shellBin) + ")",
+			Kind:      ToolKindTUI,
+			Available: true,
+			Path:      shellBin,
+			Hint:      "Interactive local shell inside worktree",
+		},
+		probeAppOrCLI("cursor", "Cursor", ToolKindDesktop, "cursor", []string{"/Applications/Cursor.app", "~/Applications/Cursor.app"}),
+		probeAppOrCLI("antigravity", "Antigravity", ToolKindDesktop, "antigravity", []string{"/Applications/Antigravity.app", "~/Applications/Antigravity.app"}),
+		probeAppOrCLI("vscode", "VS Code", ToolKindDesktop, "code", []string{"/Applications/Visual Studio Code.app", "~/Applications/Visual Studio Code.app"}),
+		probeAppOrCLI("crommacode", "CrommaCode", ToolKindDesktop, "crommacode", []string{"/Applications/CrommaCode.app", "~/Applications/CrommaCode.app"}),
+		probeFinder(),
+		probeAppOrCLI("iterm", "iTerm2", ToolKindTerminal, "", []string{"/Applications/iTerm.app", "~/Applications/iTerm.app"}),
+		probeAppOrCLI("ghostty", "Ghostty", ToolKindTerminal, "ghostty", []string{"/Applications/Ghostty.app", "~/Applications/Ghostty.app"}),
+		probeAppOrCLI("warp", "Warp", ToolKindTerminal, "", []string{"/Applications/Warp.app", "~/Applications/Warp.app"}),
+		probeAppOrCLI("terminal", "macOS Terminal", ToolKindTerminal, "", []string{"/System/Applications/Utilities/Terminal.app", "/Applications/Utilities/Terminal.app"}),
+	}
+	return tools
+}
+
+// PreferredDefaultTUI chooses the first available configured or known TUI CLI.
+func PreferredDefaultTUI(cfg Config, tools []ToolInfo) string {
+	avail := map[string]bool{}
+	for _, t := range tools {
+		if t.Available && t.Kind == ToolKindTUI {
+			avail[t.ID] = true
+		}
+	}
+	if cfg.DefaultTUI != "" && avail[cfg.DefaultTUI] {
+		return cfg.DefaultTUI
+	}
+	for _, id := range []string{"claude", "codex", "gemini", "opencode", "shell"} {
+		if avail[id] {
+			return id
+		}
+	}
+	return "shell"
+}
+
+// PreferredDefaultDesktop chooses the first available Desktop IDE.
+func PreferredDefaultDesktop(cfg Config, tools []ToolInfo) string {
+	avail := map[string]bool{}
+	for _, t := range tools {
+		if t.Available && (t.Kind == ToolKindDesktop || t.Kind == ToolKindTerminal) {
+			avail[t.ID] = true
+		}
+	}
+	if cfg.DefaultDesktop != "" && avail[cfg.DefaultDesktop] {
+		return cfg.DefaultDesktop
+	}
+	for _, id := range []string{"cursor", "antigravity", "vscode", "crommacode", "terminal", "finder"} {
+		if avail[id] {
+			return id
+		}
+	}
+	return "finder"
+}
+
+// BuildTUICommand resolves binary path and argv safely for a TUI CLI.
+func BuildTUICommand(toolID, worktreePath, prompt string) (string, []string, error) {
+	id := strings.ToLower(strings.TrimSpace(toolID))
+	if id == "" {
+		id = "shell"
+	}
+	prompt = strings.TrimSpace(prompt)
+	switch id {
+	case "claude":
+		bin := findBinary("claude")
+		if bin == "" {
+			return "", nil, errors.New("claude CLI not found")
+		}
+		if prompt != "" {
+			return bin, []string{prompt}, nil
+		}
+		return bin, nil, nil
+	case "codex":
+		bin := findBinary("codex")
+		if bin == "" {
+			return "", nil, errors.New("codex CLI not found")
+		}
+		if prompt != "" {
+			return bin, []string{prompt}, nil
+		}
+		return bin, nil, nil
+	case "gemini":
+		bin := findBinary("gemini")
+		if bin == "" {
+			return "", nil, errors.New("gemini CLI not found")
+		}
+		if prompt != "" {
+			return bin, []string{"-i", prompt}, nil
+		}
+		return bin, nil, nil
+	case "opencode":
+		bin := findBinary("opencode")
+		if bin == "" {
+			return "", nil, errors.New("opencode CLI not found")
+		}
+		if prompt != "" {
+			return bin, []string{"--prompt", prompt}, nil
+		}
+		return bin, nil, nil
+	case "shell", "zsh", "bash":
+		sh := strings.TrimSpace(os.Getenv("SHELL"))
+		if sh == "" {
+			sh = "/bin/zsh"
+		}
+		return sh, []string{"-l"}, nil
+	default:
+		return "", nil, fmt.Errorf("unknown TUI tool %q", toolID)
+	}
+}
+
+// WakeDesktop opens a local Desktop IDE or Terminal directly onto worktreePath (and optional file:line).
+func WakeDesktop(ctx context.Context, appID, worktreePath, filePath string, line int) error {
+	worktreePath = strings.TrimSpace(worktreePath)
+	if worktreePath == "" {
+		return errors.New("worktree path is required")
+	}
+	id := strings.ToLower(strings.TrimSpace(appID))
+	if id == "" {
+		id = "cursor"
+	}
+
+	targetFile := resolveTargetFile(worktreePath, filePath)
+	switch id {
+	case "cursor", "vscode", "code":
+		cliName := "cursor"
+		appName := "Cursor"
+		if id == "vscode" || id == "code" {
+			cliName = "code"
+			appName = "Visual Studio Code"
+		}
+		if bin := findBinary(cliName); bin != "" {
+			args := []string{worktreePath}
+			if targetFile != "" {
+				gotoArg := targetFile
+				if line > 0 {
+					gotoArg += ":" + strconv.Itoa(line)
+				}
+				args = append(args, "--goto", gotoArg)
+			}
+			cmd := exec.CommandContext(ctx, bin, args...)
+			cmd.Dir = worktreePath
+			if err := cmd.Start(); err == nil {
+				go func() { _ = cmd.Wait() }()
+				return nil
+			}
+		}
+		if runtime.GOOS == "darwin" {
+			return runOpenApp(ctx, appName, worktreePath)
+		}
+		return fmt.Errorf("%s CLI not found", cliName)
+	case "antigravity", "crommacode":
+		appName := "Antigravity"
+		cliName := "antigravity"
+		if id == "crommacode" {
+			appName = "CrommaCode"
+			cliName = "crommacode"
+		}
+		if bin := findBinary(cliName); bin != "" {
+			cmd := exec.CommandContext(ctx, bin, worktreePath)
+			cmd.Dir = worktreePath
+			if err := cmd.Start(); err == nil {
+				go func() { _ = cmd.Wait() }()
+				return nil
+			}
+		}
+		if runtime.GOOS == "darwin" {
+			return runOpenApp(ctx, appName, worktreePath)
+		}
+		return fmt.Errorf("%s not found", appName)
+	case "finder":
+		if runtime.GOOS == "darwin" {
+			return exec.CommandContext(ctx, "open", worktreePath).Run()
+		}
+		if runtime.GOOS == "linux" {
+			return exec.CommandContext(ctx, "xdg-open", worktreePath).Run()
+		}
+		return errors.New("finder is only supported on macOS/Linux")
+	case "terminal", "iterm", "ghostty", "warp":
+		return WakeTUIInNativeTerminal(ctx, "shell", id, worktreePath, "")
+	default:
+		return fmt.Errorf("unsupported desktop app %q", appID)
+	}
+}
+
+// WakeTUIInNativeTerminal opens a new native terminal window running the chosen TUI CLI in worktreePath.
+func WakeTUIInNativeTerminal(ctx context.Context, toolID, terminalApp, worktreePath, prompt string) error {
+	bin, args, err := BuildTUICommand(toolID, worktreePath, prompt)
+	if err != nil {
+		return err
+	}
+	if runtime.GOOS != "darwin" {
+		return fmt.Errorf("native terminal pop-out is currently implemented for macOS (CLI ready: %s %v)", bin, args)
+	}
+
+	term := strings.ToLower(strings.TrimSpace(terminalApp))
+	if term == "" {
+		if appExists("/Applications/iTerm.app") {
+			term = "iterm"
+		} else {
+			term = "terminal"
+		}
+	}
+
+	// Build shell line with single-quoted arguments.
+	parts := []string{"cd " + shellQuote(worktreePath)}
+	if strings.TrimSpace(toolID) != "shell" || prompt != "" {
+		cmdParts := make([]string, 0, 1+len(args))
+		cmdParts = append(cmdParts, shellQuote(bin))
+		for _, a := range args {
+			cmdParts = append(cmdParts, shellQuote(a))
+		}
+		parts = append(parts, strings.Join(cmdParts, " "))
+	}
+	fullCmd := strings.Join(parts, " && ")
+
+	switch term {
+	case "iterm":
+		script := fmt.Sprintf(`tell application "iTerm"
+	activate
+	if (count of windows) = 0 then
+		create window with default profile
+	else
+		tell current window to create tab with default profile
+	end if
+	tell current session of current window
+		write text %s
+	end tell
+end tell`, appleScriptString(fullCmd))
+		return exec.CommandContext(ctx, "osascript", "-e", script).Run()
+	case "ghostty":
+		if binGhostty := findBinary("ghostty"); binGhostty != "" {
+			cmd := exec.CommandContext(ctx, binGhostty, "--working-directory="+worktreePath, "-e", bin)
+			return cmd.Start()
+		}
+		return runOpenApp(ctx, "Ghostty", worktreePath)
+	case "warp":
+		return runOpenApp(ctx, "Warp", worktreePath)
+	default:
+		script := fmt.Sprintf(`tell application "Terminal"
+	activate
+	do script %s
+end tell`, appleScriptString(fullCmd))
+		return exec.CommandContext(ctx, "osascript", "-e", script).Run()
+	}
+}
+
+// AttachTUIInteractive runs a TUI CLI attached to the current process stdio until exit.
+func AttachTUIInteractive(ctx context.Context, toolID, worktreePath, prompt string, extraEnv []string) error {
+	bin, args, err := BuildTUICommand(toolID, worktreePath, prompt)
+	if err != nil {
+		return err
+	}
+	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.Dir = worktreePath
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if len(extraEnv) > 0 {
+		cmd.Env = append(os.Environ(), extraEnv...)
+	}
+	return cmd.Run()
+}
+
+func runOpenApp(ctx context.Context, appName, path string) error {
+	out, err := exec.CommandContext(ctx, "open", "-a", appName, path).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("open -a %s: %v (%s)", appName, err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func probeCLI(id, name string, kind ToolKind, binName string) ToolInfo {
+	p := findBinary(binName)
+	return ToolInfo{
+		ID:        id,
+		Name:      name,
+		Kind:      kind,
+		Available: p != "",
+		Path:      p,
+	}
+}
+
+func probeAppOrCLI(id, name string, kind ToolKind, binName string, appPaths []string) ToolInfo {
+	if binName != "" {
+		if p := findBinary(binName); p != "" {
+			return ToolInfo{ID: id, Name: name, Kind: kind, Available: true, Path: p}
+		}
+	}
+	if runtime.GOOS == "darwin" {
+		for _, p := range appPaths {
+			ep := expandHome(p)
+			if appExists(ep) {
+				return ToolInfo{ID: id, Name: name, Kind: kind, Available: true, Path: ep}
+			}
+		}
+	}
+	return ToolInfo{ID: id, Name: name, Kind: kind, Available: false}
+}
+
+func probeFinder() ToolInfo {
+	if runtime.GOOS == "darwin" {
+		return ToolInfo{ID: "finder", Name: "Finder", Kind: ToolKindDesktop, Available: true, Path: "/usr/bin/open"}
+	}
+	p := findBinary("xdg-open")
+	return ToolInfo{ID: "finder", Name: "File Manager", Kind: ToolKindDesktop, Available: p != "", Path: p}
+}
+
+func findBinary(name string) string {
+	if p, err := exec.LookPath(name); err == nil {
+		return p
+	}
+	candidates := []string{
+		filepath.Join("/opt/homebrew/bin", name),
+		filepath.Join("/usr/local/bin", name),
+		expandHome(filepath.Join("~/.local/bin", name)),
+	}
+	if nvmMatches, err := filepath.Glob(expandHome("~/.nvm/versions/node/*/bin/" + name)); err == nil && len(nvmMatches) > 0 {
+		sort.Strings(nvmMatches)
+		// Prefer newest version lexicographically.
+		candidates = append(candidates, nvmMatches[len(nvmMatches)-1])
+	}
+	for _, c := range candidates {
+		if info, err := os.Stat(c); err == nil && !info.IsDir() {
+			return c
+		}
+	}
+	return ""
+}
+
+func appExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
+func resolveTargetFile(worktreePath, filePath string) string {
+	filePath = strings.TrimSpace(filePath)
+	if filePath == "" {
+		return ""
+	}
+	if filepath.IsAbs(filePath) {
+		return filePath
+	}
+	return filepath.Join(worktreePath, filePath)
+}
+
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'"'"'`) + "'"
+}
+
+func appleScriptString(s string) string {
+	replacer := strings.NewReplacer(`\`, `\\`, `"`, `\"`)
+	return `"` + replacer.Replace(s) + `"`
+}

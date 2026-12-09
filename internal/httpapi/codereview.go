@@ -2479,6 +2479,7 @@ func (h *codeReviewHandlers) ejectToCursor(c *gin.Context) {
 		"mcpCommand":         fmt.Sprintf(`wb_task_pickup(ticket=%q, ejectToLocal=true)`, ticketID),
 		"gitCheckoutCommand": gitCmd,
 		"cursorDeepLink":     fmt.Sprintf("cursor://webuddy.mcp/pickup?ticketId=%s&projectId=%s", ticketID, pid),
+		"companionDeepLink":  buildCompanionEjectDeepLink(ticketID, pid, r.ID, "", srcBranch, firstNonEmpty(targetBranch, "main"), cloneURL, r.RepoPath),
 		"contextKey":         ctxKey,
 		"latestReviewId":     r.ID,
 		"blindSpots":         spots,

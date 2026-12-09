@@ -1,0 +1,131 @@
+package companion
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+)
+
+func TestServerOriginGuardConfigRedactionAndPTYWS(t *testing.T) {
+	t.Setenv("WEBUDDY_COMPANION_HOME", t.TempDir())
+	t.Setenv("WEBUDDY_COMPANION_DISABLE_KEYRING", "1")
+
+	cfg := DefaultConfig()
+	cfg.APIToken = "wb_super_secret_token_123456"
+	svc, err := NewService(cfg)
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	defer svc.PTYs.CloseAll()
+
+	ts := httptest.NewServer(NewServer(svc))
+	defer ts.Close()
+
+	// 1. Non-loopback Origin must be rejected with 403.
+	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/state", nil)
+	req.Header.Set("Origin", "https://evil.example.com")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for foreign origin, got %d", resp.StatusCode)
+	}
+
+	// 2. /api/state redacts API token.
+	resp, err = http.Get(ts.URL + "/api/state")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stateBody struct {
+		Config          Config `json:"config"`
+		TokenConfigured bool   `json:"tokenConfigured"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&stateBody); err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if !stateBody.TokenConfigured || strings.Contains(stateBody.Config.APIToken, "secret") {
+		t.Fatalf("expected redacted token in /api/state, got %+v", stateBody)
+	}
+
+	// 3. Start an embedded shell PTY session and verify WebSocket stream + echo.
+	wtDir := t.TempDir()
+	startPayload, _ := json.Marshal(map[string]any{
+		"path": wtDir,
+		"tool": "shell",
+		"cols": 80,
+		"rows": 24,
+	})
+	resp, err = http.Post(ts.URL+"/api/pty/sessions", "application/json", bytes.NewReader(startPayload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var startRes struct {
+		OK      bool              `json:"ok"`
+		Session PTYSessionSummary `json:"session"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&startRes); err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if !startRes.OK || startRes.Session.ID == "" {
+		t.Fatalf("unexpected PTY start response: %+v", startRes)
+	}
+
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws/pty/" + startRes.Session.ID
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("ws dial failed: %v", err)
+	}
+	defer conn.Close()
+
+	if err := conn.WriteJSON(map[string]any{"type": "data", "data": "echo COMPANION_PTY_OK\r"}); err != nil {
+		t.Fatalf("ws write failed: %v", err)
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	var collected strings.Builder
+	found := false
+	for time.Now().Before(deadline) {
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		var msg struct {
+			Type string `json:"type"`
+			Data string `json:"data"`
+		}
+		if err := conn.ReadJSON(&msg); err != nil {
+			break
+		}
+		if msg.Type == "data" {
+			collected.WriteString(msg.Data)
+			if strings.Contains(collected.String(), "COMPANION_PTY_OK") {
+				found = true
+				break
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("did not receive PTY echo output; got: %q", collected.String())
+	}
+
+	_ = svc.PTYs.Kill(startRes.Session.ID)
+	// Also smoke-test EjectAndWake no-wake path on a temp git repo.
+	repoDir := initTempGitRepo(t)
+	res, err := svc.EjectAndWake(context.Background(), EjectWakeRequest{
+		RepoPath: repoDir,
+		TicketID: "ISS-88",
+		Branch:   "feat/smoke",
+		NoWake:   true,
+	})
+	if err != nil || res.Worktree == nil {
+		t.Fatalf("EjectAndWake failed: res=%+v err=%v", res, err)
+	}
+}

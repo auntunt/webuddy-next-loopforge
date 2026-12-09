@@ -1,0 +1,614 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Webuddy Companion · 本地工作台与工具唤醒控制台</title>
+<style>
+  :root {
+    --bg: #0d1117;
+    --panel: #161b22;
+    --panel-2: #1c232d;
+    --border: #2c3543;
+    --text: #e6edf3;
+    --muted: #8b949e;
+    --accent: #388bfd;
+    --accent-soft: rgba(56,139,253,.14);
+    --green: #3fb950;
+    --yellow: #d29922;
+    --red: #f85149;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; background: var(--bg); color: var(--text); font-family: var(--sans); font-size: 13px; }
+  .shell { display: grid; grid-template-rows: 48px 1fr; height: 100vh; }
+  .topbar {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 0 14px; background: var(--panel); border-bottom: 1px solid var(--border); gap: 12px;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 14px; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px;
+    border-radius: 999px; font-size: 11.5px; border: 1px solid var(--border); background: var(--panel-2); color: var(--muted);
+  }
+  .pill.ok { color: var(--green); border-color: rgba(63,185,80,.35); }
+  .pill.warn { color: var(--yellow); border-color: rgba(210,153,34,.35); }
+  .pill.err { color: var(--red); border-color: rgba(248,81,73,.35); }
+  .btn {
+    border: 1px solid var(--border); background: var(--panel-2); color: var(--text);
+    padding: 5px 10px; border-radius: 6px; cursor: pointer; font-size: 12px; display: inline-flex; align-items: center; gap: 5px;
+  }
+  .btn:hover { border-color: var(--accent); background: var(--accent-soft); }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+  .btn.primary:hover { filter: brightness(1.08); }
+  .btn.danger { color: var(--red); }
+  .main { display: grid; grid-template-columns: 310px 1fr 310px; min-height: 0; }
+  .col { display: flex; flex-direction: column; min-height: 0; border-right: 1px solid var(--border); background: var(--panel); }
+  .col:last-child { border-right: none; border-left: 1px solid var(--border); }
+  .center { display: flex; flex-direction: column; min-height: 0; background: var(--bg); }
+  .sec-hd {
+    padding: 10px 12px; border-bottom: 1px solid var(--border); display: flex; align-items: center; justify-content: space-between;
+    font-weight: 600; font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em;
+  }
+  .scroll { overflow-y: auto; padding: 8px; flex: 1; min-height: 0; }
+  .card {
+    padding: 9px 10px; border-radius: 8px; border: 1px solid transparent; cursor: pointer;
+    margin-bottom: 6px; background: rgba(255,255,255,.02);
+  }
+  .card:hover { background: var(--panel-2); border-color: var(--border); }
+  .card.active { background: var(--accent-soft); border-color: var(--accent); }
+  .card-title { font-weight: 600; display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .card-sub { color: var(--muted); font-size: 11.5px; margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; flex-shrink: 0; }
+  .dot.working { background: var(--green); box-shadow: 0 0 6px var(--green); }
+  .dot.needs_input { background: var(--yellow); box-shadow: 0 0 6px var(--yellow); }
+  .dot.ready { background: var(--accent); }
+  .dot.idle { background: #484f58; }
+  .wake-bar {
+    padding: 10px 14px; border-bottom: 1px solid var(--border); background: var(--panel);
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  }
+  .wake-group { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .tabs { display: flex; gap: 6px; padding: 6px 12px; border-bottom: 1px solid var(--border); background: var(--panel); overflow-x: auto; }
+  .tab {
+    padding: 4px 10px; border-radius: 6px; border: 1px solid var(--border); background: var(--panel-2);
+    cursor: pointer; font-size: 12px; display: inline-flex; align-items: center; gap: 6px; white-space: nowrap;
+  }
+  .tab.active { border-color: var(--accent); background: var(--accent-soft); }
+  .term-wrap { flex: 1; display: flex; flex-direction: column; min-height: 0; padding: 10px 14px; }
+  .term-screen {
+    flex: 1; background: #090c10; border: 1px solid var(--border); border-radius: 8px;
+    padding: 10px 12px; font-family: var(--mono); font-size: 12.5px; line-height: 1.45;
+    overflow-y: auto; white-space: pre-wrap; word-break: break-word; outline: none; color: #dbe2ea;
+  }
+  .term-input-bar { display: flex; gap: 8px; margin-top: 8px; }
+  .term-input-bar input {
+    flex: 1; background: var(--panel); border: 1px solid var(--border); border-radius: 6px;
+    color: var(--text); padding: 7px 10px; font-family: var(--mono); font-size: 12px;
+  }
+  .box { border: 1px solid var(--border); border-radius: 8px; padding: 10px; margin-bottom: 10px; background: var(--panel-2); }
+  .box h4 { margin: 0 0 6px; font-size: 12px; color: var(--muted); }
+  pre.mini { margin: 0; font-family: var(--mono); font-size: 11px; white-space: pre-wrap; word-break: break-word; color: #c9d1d9; max-height: 190px; overflow-y: auto; }
+  .modal-mask { position: fixed; inset: 0; background: rgba(0,0,0,.6); display: none; align-items: center; justify-content: center; z-index: 40; }
+  .modal-mask.open { display: flex; }
+  .modal { width: 540px; max-width: 94vw; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 16px; }
+  .field { margin-bottom: 10px; }
+  .field label { display: block; font-size: 11.5px; color: var(--muted); margin-bottom: 4px; }
+  .field input, .field textarea {
+    width: 100%; background: var(--bg); border: 1px solid var(--border); border-radius: 6px;
+    color: var(--text); padding: 7px 9px; font-size: 12.5px; font-family: var(--sans);
+  }
+  .empty-hint { color: var(--muted); padding: 14px 8px; font-size: 12px; line-height: 1.6; }
+</style>
+</head>
+<body>
+<div class="shell">
+  <header class="topbar">
+    <div class="brand">
+      <span>⚡ Webuddy Companion</span>
+      <span id="remotePill" class="pill">远端检查中…</span>
+      <span id="protoPill" class="pill">协议检查中…</span>
+      <span id="runnerPill" class="pill">Runner: 待机</span>
+    </div>
+    <div style="display:flex;gap:8px;align-items:center">
+      <button class="btn" id="btnRefresh">↻ 刷新同步</button>
+      <button class="btn" id="btnInstallProto">🔗 注册 webuddy:// 协议</button>
+      <button class="btn" id="btnRunnerToggle">▶ 启动 Runner</button>
+      <button class="btn" id="btnSettings">⚙ 设置</button>
+    </div>
+  </header>
+
+  <div class="main">
+    <!-- Left Column: Parallel Worktrees & Remote Webuddy Queue -->
+    <aside class="col">
+      <div class="sec-hd">
+        <span>隔离 Worktrees</span>
+        <button class="btn" id="btnNewWT" style="padding:2px 8px">+ 新建</button>
+      </div>
+      <div id="wtList" class="scroll" style="max-height:46%"></div>
+
+      <div class="sec-hd" style="border-top:1px solid var(--border)">
+        <span>远端 Webuddy 审查 / 需求</span>
+        <span id="remoteCount" style="font-weight:400">0</span>
+      </div>
+      <div id="remoteList" class="scroll"></div>
+    </aside>
+
+    <!-- Center Stage: Wake Bar + Live TUI PTY Sessions -->
+    <main class="center">
+      <div class="wake-bar">
+        <div>
+          <div id="activeWtTitle" style="font-weight:700;font-size:13.5px">未选择 Worktree</div>
+          <div id="activeWtPath" style="font-size:11.5px;color:var(--muted)">请在左侧选择一个 Worktree，或从远端任务点击 Eject</div>
+        </div>
+        <div class="wake-group" id="wakeButtons"></div>
+      </div>
+
+      <div class="tabs" id="ptyTabs"></div>
+
+      <div class="term-wrap">
+        <div id="termScreen" class="term-screen" tabindex="0">选择一个 Worktree 后点击上方 TUI 工具（Claude Code / Codex / Gemini / Shell）即可在此处内嵌运行，或点击「弹到系统终端」/「Cursor / Antigravity」唤醒桌面应用。</div>
+        <div class="term-input-bar">
+          <input id="termInput" placeholder="在此输入指令并回车发送到当前 TUI 会话（也可直接在上方黑框内打字 / 按 Ctrl+C）…" />
+          <button class="btn" id="btnTermSend">发送</button>
+          <button class="btn" id="btnTermCtrlC">Ctrl+C</button>
+          <button class="btn danger" id="btnTermKill">关闭会话</button>
+        </div>
+      </div>
+    </main>
+
+    <!-- Right Column: Diff, TMH Risk Check & Handoff Inspector -->
+    <aside class="col">
+      <div class="sec-hd">
+        <span>本地预检 & 上下文</span>
+        <button class="btn primary" id="btnRiskCheck" style="padding:2px 8px">🛡 TMH 预检</button>
+      </div>
+      <div class="scroll">
+        <div class="box">
+          <h4>TMH 80/20 本地风险预检</h4>
+          <div id="riskBox" style="font-size:12px;color:var(--muted)">点击右上角「TMH 预检」零 Token 检查当前改动（FAST_TRACK / RED_LINE）。</div>
+        </div>
+        <div class="box">
+          <h4>Git 改动摘要</h4>
+          <pre id="diffBox" class="mini">暂无数据</pre>
+        </div>
+        <div class="box">
+          <h4>交接包 (.webuddy-handoff.md)</h4>
+          <pre id="handoffBox" class="mini">暂无交接包</pre>
+        </div>
+      </div>
+    </aside>
+  </div>
+</div>
+
+<!-- Settings Modal -->
+<div class="modal-mask" id="settingsModal">
+  <div class="modal">
+    <h3 style="margin:0 0 12px">Companion 连接与映射设置</h3>
+    <div class="field"><label>Webuddy 控制面 URL</label><input id="cfgServerUrl" /></div>
+    <div class="field"><label>API Bearer Token（留空保持不变）</label><input id="cfgApiToken" type="password" placeholder="可在 Webuddy 个人设置 -> API Tokens 生成" /></div>
+    <div class="field"><label>Worktree 存放根目录</label><input id="cfgWtRoot" /></div>
+    <div class="field"><label>本地仓库映射 JSON（{"repoId或仓库名": "/本地绝对路径"}）</label><textarea id="cfgRepoPaths" rows="3"></textarea></div>
+    <div class="field"><label>Runner Bootstrap Token（可选，用于本机一键拉起 agentflow-runner）</label><input id="cfgRunnerTok" type="password" /></div>
+    <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:12px">
+      <button class="btn" id="btnCloseSettings">取消</button>
+      <button class="btn primary" id="btnSaveSettings">保存设置</button>
+    </div>
+  </div>
+</div>
+
+<!-- New Worktree Modal -->
+<div class="modal-mask" id="newWtModal">
+  <div class="modal">
+    <h3 style="margin:0 0 12px">新建 / 绑定隔离 Git Worktree</h3>
+    <div class="field"><label>本地仓库目录</label><input id="newWtRepo" placeholder="/Users/.../my-repo" /></div>
+    <div class="field"><label>工作分支名</label><input id="newWtBranch" placeholder="feat/fix-something" /></div>
+    <div class="field"><label>基线分支（可选，默认 HEAD）</label><input id="newWtBase" placeholder="main" /></div>
+    <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:12px">
+      <button class="btn" id="btnCloseNewWt">取消</button>
+      <button class="btn primary" id="btnCreateNewWt">创建 Worktree</button>
+    </div>
+  </div>
+</div>
+
+<script>
+const state = {
+  data: null,
+  remote: null,
+  selectedWtId: '',
+  selectedSessionId: '',
+  ws: null,
+  buffers: {}
+};
+
+function esc(s) {
+  return String(s || '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+}
+
+function stripAnsi(str) {
+  return str.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '').replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '');
+}
+
+async function api(url, opts = {}) {
+  const res = await fetch(url, {
+    headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
+    ...opts
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+  return data;
+}
+
+async function loadState() {
+  state.data = await api('/api/state');
+  renderState();
+  if (!state.selectedWtId && state.data.worktrees.length) {
+    selectWorktree(state.data.worktrees[0].id);
+  } else if (state.selectedWtId) {
+    loadDiff(state.selectedWtId);
+  }
+}
+
+async function loadRemote() {
+  state.remote = await api('/api/remote');
+  renderRemote();
+}
+
+function renderState() {
+  const d = state.data;
+  if (!d) return;
+
+  const protoPill = document.getElementById('protoPill');
+  if (d.protocolInstalled) {
+    protoPill.className = 'pill ok';
+    protoPill.textContent = 'webuddy:// 已就绪';
+  } else {
+    protoPill.className = 'pill warn';
+    protoPill.textContent = 'webuddy:// 未注册';
+  }
+
+  const rPill = document.getElementById('runnerPill');
+  const rBtn = document.getElementById('btnRunnerToggle');
+  if (d.runner && d.runner.running) {
+    rPill.className = 'pill ok';
+    rPill.textContent = 'Runner: 运行中 (' + d.runner.concurrency + ' 并发)';
+    rBtn.textContent = '■ 停止 Runner';
+  } else {
+    rPill.className = 'pill';
+    rPill.textContent = 'Runner: 待机';
+    rBtn.textContent = '▶ 启动 Runner';
+  }
+
+  const wtEl = document.getElementById('wtList');
+  if (!d.worktrees.length) {
+    wtEl.innerHTML = '<div class="empty-hint">暂无受管 Worktree。<br>可点右上角「+ 新建」，或在下方远端审查/需求里点「Eject 到本地」。</div>';
+  } else {
+    wtEl.innerHTML = d.worktrees.map(wt => `
+      <div class="card ${wt.id === state.selectedWtId ? 'active' : ''}" data-wt-id="${esc(wt.id)}">
+        <div class="card-title">
+          <span><span class="dot ${esc(wt.sessionState)}"></span> ${esc(wt.title || wt.branch)}</span>
+          <span style="font-size:11px;color:var(--muted)">${wt.dirtyCount > 0 ? wt.dirtyCount + ' 改动' : 'clean'}</span>
+        </div>
+        <div class="card-sub">${esc(wt.branch)} · ${esc(wt.path)}</div>
+      </div>
+    `).join('');
+    wtEl.querySelectorAll('[data-wt-id]').forEach(el => {
+      el.onclick = () => selectWorktree(el.dataset.wtId);
+    });
+  }
+
+  renderWakeBar();
+  renderTabs();
+}
+
+function renderRemote() {
+  const rm = state.remote;
+  if (!rm) return;
+  const pill = document.getElementById('remotePill');
+  if (!rm.reachable) {
+    pill.className = 'pill err';
+    pill.textContent = '远端离线 (' + rm.serverUrl + ')';
+  } else if (rm.authOk && rm.user) {
+    pill.className = 'pill ok';
+    pill.textContent = '在线 · ' + (rm.user.chineseName || rm.user.loginName);
+  } else {
+    pill.className = 'pill warn';
+    pill.textContent = '远端可达 (需 Token 登录)';
+  }
+
+  const items = [];
+  (rm.reviews || []).forEach(r => items.push({ kind: 'REVIEW', id: r.id, projectId: r.projectId, title: r.title || r.id, sub: (r.verdict || r.status) + ' · ' + (r.riskTier || ''), reviewId: r.id, ticketId: r.issueId || r.id, repoPath: r.repoPath || '' }));
+  (rm.issues || []).filter(i => !['done','closed','cancelled'].includes(i.status)).forEach(i => items.push({ kind: 'ISSUE', id: i.id, projectId: i.projectId, title: '#' + i.number + ' ' + i.title, sub: i.status + ' · ' + i.priority, ticketId: i.id }));
+  (rm.runs || []).slice(0, 15).forEach(r => items.push({ kind: 'RUN', id: r.id, projectId: r.projectId, title: r.title || r.id, sub: r.status + (r.branch ? ' · ' + r.branch : ''), ticketId: r.issueId || r.id, branch: r.branch || '' }));
+
+  document.getElementById('remoteCount').textContent = String(items.length);
+  const el = document.getElementById('remoteList');
+  if (!items.length) {
+    el.innerHTML = '<div class="empty-hint">暂无远端待处理任务。如未配置 Token，请点击右上角「⚙ 设置」。</div>';
+    return;
+  }
+  el.innerHTML = items.map((it, idx) => `
+    <div class="card">
+      <div class="card-title">
+        <span>[${esc(it.kind)}] ${esc(it.title)}</span>
+      </div>
+      <div class="card-sub">${esc(it.sub)}</div>
+      <div style="margin-top:6px;display:flex;gap:6px">
+        <button class="btn primary" data-eject-idx="${idx}" style="padding:3px 8px;font-size:11px">⚡ Eject 到本地</button>
+      </div>
+    </div>
+  `).join('');
+  el.querySelectorAll('[data-eject-idx]').forEach(btn => {
+    btn.onclick = async () => {
+      const it = items[Number(btn.dataset.ejectIdx)];
+      btn.disabled = true;
+      btn.textContent = '拉取中…';
+      try {
+        const res = await api('/api/eject', {
+          method: 'POST',
+          body: JSON.stringify({
+            reviewId: it.reviewId || '',
+            ticketId: it.ticketId || '',
+            projectId: it.projectId || '',
+            branch: it.branch || '',
+            repoPath: it.repoPath || '',
+            noWake: true
+          })
+        });
+        await loadState();
+        if (res.worktree && res.worktree.id) selectWorktree(res.worktree.id);
+      } catch (e) {
+        alert('Eject 失败：' + e.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '⚡ Eject 到本地';
+      }
+    };
+  });
+}
+
+function renderWakeBar() {
+  const bar = document.getElementById('wakeButtons');
+  const tools = (state.data && state.data.tools) || [];
+  const wt = (state.data && state.data.worktrees || []).find(w => w.id === state.selectedWtId);
+  document.getElementById('activeWtTitle').textContent = wt ? (wt.title + ' (' + wt.branch + ')') : '未选择 Worktree';
+  document.getElementById('activeWtPath').textContent = wt ? wt.path : '请在左侧选择一个 Worktree';
+
+  if (!wt) {
+    bar.innerHTML = '';
+    return;
+  }
+  const availTUIs = tools.filter(t => t.available && t.kind === 'tui');
+  const availDesktop = tools.filter(t => t.available && (t.kind === 'desktop' || t.kind === 'terminal')).slice(0, 5);
+
+  bar.innerHTML =
+    availTUIs.map(t => `<button class="btn primary" data-pty-tool="${esc(t.id)}">▶ ${esc(t.name)}</button>`).join('') +
+    `<button class="btn" id="btnPopTerm">↗ 弹到系统终端</button>` +
+    availDesktop.map(t => `<button class="btn" data-desk-tool="${esc(t.id)}">🖥 ${esc(t.name)}</button>`).join('');
+
+  bar.querySelectorAll('[data-pty-tool]').forEach(btn => {
+    btn.onclick = () => startPTY(wt.id, btn.dataset.ptyTool);
+  });
+  bar.querySelectorAll('[data-desk-tool]').forEach(btn => {
+    btn.onclick = () => wakeDesktop(wt.id, btn.dataset.deskTool, false);
+  });
+  const pop = document.getElementById('btnPopTerm');
+  if (pop) pop.onclick = () => wakeDesktop(wt.id, '', true);
+}
+
+function renderTabs() {
+  const el = document.getElementById('ptyTabs');
+  const list = (state.data && state.data.sessions) || [];
+  if (!list.length) {
+    el.innerHTML = '<span style="color:var(--muted);font-size:11.5px">暂无运行中的内嵌 TUI 会话</span>';
+    return;
+  }
+  el.innerHTML = list.map(s => `
+    <div class="tab ${s.id === state.selectedSessionId ? 'active' : ''}" data-sess-id="${esc(s.id)}">
+      <span class="dot ${esc(s.state)}"></span>
+      <span>${esc(s.toolId)} · ${esc(s.worktreePath.split('/').pop())}</span>
+    </div>
+  `).join('');
+  el.querySelectorAll('[data-sess-id]').forEach(t => {
+    t.onclick = () => attachPTY(t.dataset.sessId);
+  });
+}
+
+async function selectWorktree(id) {
+  state.selectedWtId = id;
+  renderState();
+  loadDiff(id);
+}
+
+async function loadDiff(id) {
+  try {
+    const res = await api('/api/worktrees/' + encodeURIComponent(id) + '/diff');
+    document.getElementById('diffBox').textContent = res.diff.diffStat || res.diff.statusShort || '工作区干净';
+    document.getElementById('handoffBox').textContent = res.handoff || '该 Worktree 无交接文档';
+  } catch (e) {
+    document.getElementById('diffBox').textContent = e.message;
+  }
+}
+
+async function startPTY(worktreeId, tool) {
+  try {
+    const res = await api('/api/pty/sessions', {
+      method: 'POST',
+      body: JSON.stringify({ worktreeId, tool, cols: 110, rows: 32 })
+    });
+    await loadState();
+    attachPTY(res.session.id);
+  } catch (e) {
+    alert('启动 TUI 失败：' + e.message);
+  }
+}
+
+function attachPTY(sessionId) {
+  state.selectedSessionId = sessionId;
+  renderTabs();
+  if (state.ws) {
+    try { state.ws.close(); } catch {}
+    state.ws = null;
+  }
+  const screen = document.getElementById('termScreen');
+  screen.textContent = state.buffers[sessionId] || '';
+  const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
+  const ws = new WebSocket(proto + location.host + '/ws/pty/' + encodeURIComponent(sessionId));
+  ws.onmessage = ev => {
+    const msg = JSON.parse(ev.data);
+    if (msg.type === 'data') {
+      const clean = stripAnsi(msg.data);
+      state.buffers[sessionId] = (state.buffers[sessionId] || '') + clean;
+      if (state.buffers[sessionId].length > 120000) {
+        state.buffers[sessionId] = state.buffers[sessionId].slice(-100000);
+      }
+      if (state.selectedSessionId === sessionId) {
+        screen.textContent = state.buffers[sessionId];
+        screen.scrollTop = screen.scrollHeight;
+      }
+    } else if (msg.type === 'exit') {
+      loadState();
+    }
+  };
+  state.ws = ws;
+  screen.focus();
+}
+
+async function wakeDesktop(worktreeId, tool, inTerminal) {
+  try {
+    await api('/api/wake', {
+      method: 'POST',
+      body: JSON.stringify({ worktreeId, tool, inTerminal })
+    });
+  } catch (e) {
+    alert('唤醒失败：' + e.message);
+  }
+}
+
+document.getElementById('btnTermSend').onclick = () => {
+  const inp = document.getElementById('termInput');
+  if (state.ws && state.ws.readyState === 1) {
+    state.ws.send(JSON.stringify({ type: 'data', data: inp.value + '\r' }));
+    inp.value = '';
+  }
+};
+document.getElementById('termInput').addEventListener('keydown', e => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    document.getElementById('btnTermSend').click();
+  }
+});
+document.getElementById('termScreen').addEventListener('keydown', e => {
+  if (!state.ws || state.ws.readyState !== 1) return;
+  if (e.ctrlKey && e.key.toLowerCase() === 'c') {
+    e.preventDefault();
+    state.ws.send(JSON.stringify({ type: 'data', data: '\x03' }));
+    return;
+  }
+  if (e.key === 'Enter') { e.preventDefault(); state.ws.send(JSON.stringify({ type: 'data', data: '\r' })); return; }
+  if (e.key === 'Backspace') { e.preventDefault(); state.ws.send(JSON.stringify({ type: 'data', data: '\x7f' })); return; }
+  if (e.key.length === 1 && !e.metaKey) {
+    e.preventDefault();
+    state.ws.send(JSON.stringify({ type: 'data', data: e.key }));
+  }
+});
+document.getElementById('btnTermCtrlC').onclick = () => {
+  if (state.ws && state.ws.readyState === 1) state.ws.send(JSON.stringify({ type: 'data', data: '\x03' }));
+};
+document.getElementById('btnTermKill').onclick = async () => {
+  if (!state.selectedSessionId) return;
+  await api('/api/pty/sessions/' + encodeURIComponent(state.selectedSessionId), { method: 'DELETE' });
+  state.selectedSessionId = '';
+  await loadState();
+};
+
+document.getElementById('btnRiskCheck').onclick = async () => {
+  if (!state.selectedWtId) return;
+  const box = document.getElementById('riskBox');
+  box.textContent = '正在执行本地 TMH 预检…';
+  try {
+    const res = await api('/api/worktrees/' + encodeURIComponent(state.selectedWtId) + '/risk-check', { method: 'POST' });
+    box.innerHTML = `<strong>[${esc(res.engine)}] Tier: ${esc(res.tier)}</strong><div style="margin-top:4px">${esc(res.summary)}</div>`;
+  } catch (e) {
+    box.textContent = '预检失败: ' + e.message;
+  }
+};
+
+document.getElementById('btnRefresh').onclick = () => { loadState(); loadRemote(); };
+document.getElementById('btnInstallProto').onclick = async () => {
+  try {
+    const res = await api('/api/install-protocol', { method: 'POST', body: '{}' });
+    alert('已注册 webuddy:// 协议到: ' + res.path);
+    loadState();
+  } catch (e) {
+    alert('注册失败: ' + e.message);
+  }
+};
+document.getElementById('btnRunnerToggle').onclick = async () => {
+  try {
+    const running = state.data && state.data.runner && state.data.runner.running;
+    await api(running ? '/api/runner/stop' : '/api/runner/start', { method: 'POST' });
+    loadState();
+  } catch (e) {
+    alert('Runner 操作失败: ' + e.message);
+  }
+};
+
+document.getElementById('btnSettings').onclick = () => {
+  const c = (state.data && state.data.config) || {};
+  document.getElementById('cfgServerUrl').value = c.serverUrl || '';
+  document.getElementById('cfgApiToken').value = '';
+  document.getElementById('cfgWtRoot').value = c.worktreeRoot || '';
+  document.getElementById('cfgRepoPaths').value = JSON.stringify(c.repoPaths || {}, null, 2);
+  document.getElementById('cfgRunnerTok').value = '';
+  document.getElementById('settingsModal').classList.add('open');
+};
+document.getElementById('btnCloseSettings').onclick = () => document.getElementById('settingsModal').classList.remove('open');
+document.getElementById('btnSaveSettings').onclick = async () => {
+  try {
+    const repoPaths = JSON.parse(document.getElementById('cfgRepoPaths').value || '{}');
+    const body = {
+      serverUrl: document.getElementById('cfgServerUrl').value,
+      worktreeRoot: document.getElementById('cfgWtRoot').value,
+      repoPaths
+    };
+    const tok = document.getElementById('cfgApiToken').value.trim();
+    if (tok) body.apiToken = tok;
+    const rTok = document.getElementById('cfgRunnerTok').value.trim();
+    if (rTok) body.runner = { bootstrapToken: rTok, enabled: true };
+    await api('/api/config', { method: 'PUT', body: JSON.stringify(body) });
+    document.getElementById('settingsModal').classList.remove('open');
+    loadState();
+    loadRemote();
+  } catch (e) {
+    alert('保存失败: ' + e.message);
+  }
+};
+
+document.getElementById('btnNewWT').onclick = () => document.getElementById('newWtModal').classList.add('open');
+document.getElementById('btnCloseNewWt').onclick = () => document.getElementById('newWtModal').classList.remove('open');
+document.getElementById('btnCreateNewWt').onclick = async () => {
+  try {
+    const res = await api('/api/worktrees', {
+      method: 'POST',
+      body: JSON.stringify({
+        repoPath: document.getElementById('newWtRepo').value.trim(),
+        branch: document.getElementById('newWtBranch').value.trim(),
+        baseBranch: document.getElementById('newWtBase').value.trim()
+      })
+    });
+    document.getElementById('newWtModal').classList.remove('open');
+    await loadState();
+    if (res.worktree && res.worktree.id) selectWorktree(res.worktree.id);
+  } catch (e) {
+    alert('创建失败: ' + e.message);
+  }
+};
+
+loadState();
+loadRemote();
+setInterval(() => { loadState().catch(() => {}); }, 8000);
+</script>
+</body>
+</html>

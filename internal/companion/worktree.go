@@ -1,0 +1,602 @@
+package companion
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+// WorktreeEntry is the persisted record of a managed isolated worktree.
+type WorktreeEntry struct {
+	ID          string `json:"id"`
+	ProjectID   string `json:"projectId,omitempty"`
+	TicketID    string `json:"ticketId,omitempty"`
+	ReviewID    string `json:"reviewId,omitempty"`
+	SpaceID     string `json:"spaceId,omitempty"`
+	Title       string `json:"title,omitempty"`
+	RepoPath    string `json:"repoPath"`
+	CloneURL    string `json:"cloneUrl,omitempty"`
+	Path        string `json:"path"`
+	Branch      string `json:"branch"`
+	BaseBranch  string `json:"baseBranch,omitempty"`
+	HandoffPath string `json:"handoffPath,omitempty"`
+	CreatedAt   string `json:"createdAt"`
+	LastUsedAt  string `json:"lastUsedAt"`
+}
+
+// WorktreeStatus enriches a WorktreeEntry with live git & session state.
+type WorktreeStatus struct {
+	WorktreeEntry
+	Exists         bool     `json:"exists"`
+	CurrentBranch  string   `json:"currentBranch,omitempty"`
+	DirtyCount     int      `json:"dirtyCount"`
+	ChangedFiles   []string `json:"changedFiles,omitempty"`
+	LastCommit     string   `json:"lastCommit,omitempty"`
+	SessionState   string   `json:"sessionState"` // working | needs_input | ready | idle
+	ActiveSessions int      `json:"activeSessions"`
+}
+
+// EnsureWorktreeRequest describes inputs to create or reuse an isolated worktree.
+type EnsureWorktreeRequest struct {
+	ProjectID        string
+	TicketID         string
+	ReviewID         string
+	SpaceID          string
+	Title            string
+	RepoPath         string
+	RepoID           string
+	RepoName         string
+	CloneURL         string
+	Branch           string
+	BaseBranch       string
+	Diagnosis        string
+	MCPCommand       string
+	BlockingFindings []string
+	BlindSpots       []BlindSpotItem
+	Prompt           string
+	DiffPreview      string
+}
+
+// DiffInfo captures live git working tree changes.
+type DiffInfo struct {
+	Branch       string   `json:"branch"`
+	StatusShort  string   `json:"statusShort"`
+	DiffStat     string   `json:"diffStat"`
+	ChangedFiles []string `json:"changedFiles"`
+}
+
+// WorktreeManager manages local Git worktrees and context handoff injection.
+type WorktreeManager struct {
+	mu      sync.Mutex
+	cfg     *Config
+	entries map[string]WorktreeEntry
+}
+
+// NewWorktreeManager initializes a manager backed by WorktreesIndexPath().
+func NewWorktreeManager(cfg *Config) (*WorktreeManager, error) {
+	m := &WorktreeManager{
+		cfg:     cfg,
+		entries: map[string]WorktreeEntry{},
+	}
+	if err := m.load(); err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
+// UpdateConfig swaps the underlying config reference.
+func (m *WorktreeManager) UpdateConfig(cfg Config) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	*m.cfg = cfg
+}
+
+// EnsureWorktree resolves or clones the repo, creates or reuses an isolated worktree,
+// and injects .webuddy-handoff.md (ignored via .git/info/exclude so git status stays clean).
+func (m *WorktreeManager) EnsureWorktree(ctx context.Context, req EnsureWorktreeRequest) (*WorktreeEntry, error) {
+	m.mu.Lock()
+	cfg := *m.cfg
+	m.mu.Unlock()
+
+	repoRoot, err := m.resolveOrCloneRepo(ctx, cfg, req)
+	if err != nil {
+		return nil, err
+	}
+
+	branch := strings.TrimSpace(req.Branch)
+	if branch == "" {
+		slug := sanitizeSlug(firstNonEmptyStr(req.TicketID, req.Title, req.ReviewID, "task"))
+		branch = "webuddy/" + slug
+	}
+	baseBranch := strings.TrimSpace(req.BaseBranch)
+
+	var wtPath string
+	// Reuse existing worktree if branch is already checked out anywhere in this repo.
+	if existingWT, err := findWorktreeForBranch(ctx, repoRoot, branch); err == nil && existingWT != "" {
+		wtPath = existingWT
+	} else {
+		_ = runGit(ctx, repoRoot, "fetch", "origin")
+		repoSlug := sanitizeSlug(filepath.Base(repoRoot))
+		taskSlug := sanitizeSlug(firstNonEmptyStr(req.TicketID, branch))
+		wtPath = filepath.Join(cfg.WorktreeRoot, repoSlug, taskSlug)
+		if err := os.MkdirAll(filepath.Dir(wtPath), 0o755); err != nil {
+			return nil, err
+		}
+
+		if st, statErr := os.Stat(wtPath); statErr == nil && st.IsDir() {
+			// Directory exists; verify it is already a git worktree.
+			if _, topErr := gitOutput(ctx, wtPath, "rev-parse", "--show-toplevel"); topErr != nil {
+				return nil, fmt.Errorf("target worktree directory exists and is not a git worktree: %s", wtPath)
+			}
+		} else {
+			if err := addGitWorktree(ctx, repoRoot, wtPath, branch, baseBranch); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	commonGitDir, err := gitCommonDir(ctx, wtPath)
+	if err == nil && commonGitDir != "" {
+		_ = ensureGitExclude(commonGitDir, []string{".webuddy-handoff.md", ".webuddy-tmh-mcp.json"})
+	}
+
+	handoffPath := filepath.Join(wtPath, ".webuddy-handoff.md")
+	if req.TicketID != "" || req.Diagnosis != "" || len(req.BlockingFindings) > 0 || len(req.BlindSpots) > 0 || req.Prompt != "" {
+		content := renderHandoffMarkdown(req, branch, wtPath)
+		_ = os.WriteFile(handoffPath, []byte(content), 0o600)
+	}
+	if _, _, _, hasTMH := DetectTMH(cfg, wtPath); hasTMH {
+		_ = writeTMHMCPSnippet(wtPath, cfg)
+	}
+
+	now := time.Now().UTC().Format(time.RFC3339)
+	entryID := makeEntryID(repoRoot, branch, wtPath)
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	prev, exists := m.entries[entryID]
+	createdAt := now
+	if exists && prev.CreatedAt != "" {
+		createdAt = prev.CreatedAt
+	}
+	entry := WorktreeEntry{
+		ID:          entryID,
+		ProjectID:   firstNonEmptyStr(req.ProjectID, prev.ProjectID),
+		TicketID:    firstNonEmptyStr(req.TicketID, prev.TicketID),
+		ReviewID:    firstNonEmptyStr(req.ReviewID, prev.ReviewID),
+		SpaceID:     firstNonEmptyStr(req.SpaceID, prev.SpaceID),
+		Title:       firstNonEmptyStr(req.Title, req.TicketID, branch, prev.Title),
+		RepoPath:    repoRoot,
+		CloneURL:    firstNonEmptyStr(req.CloneURL, prev.CloneURL),
+		Path:        wtPath,
+		Branch:      branch,
+		BaseBranch:  firstNonEmptyStr(baseBranch, prev.BaseBranch),
+		HandoffPath: handoffPath,
+		CreatedAt:   createdAt,
+		LastUsedAt:  now,
+	}
+	m.entries[entryID] = entry
+	if err := m.saveLocked(); err != nil {
+		return nil, err
+	}
+	return &entry, nil
+}
+
+// Get returns a worktree entry by ID or path.
+func (m *WorktreeManager) Get(idOrPath string) (*WorktreeEntry, bool) {
+	q := strings.TrimSpace(idOrPath)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if e, ok := m.entries[q]; ok {
+		cp := e
+		return &cp, true
+	}
+	for _, e := range m.entries {
+		if e.Path == q || e.TicketID == q || e.Branch == q {
+			cp := e
+			return &cp, true
+		}
+	}
+	return nil, false
+}
+
+// List returns live status for every tracked worktree.
+func (m *WorktreeManager) List(ctx context.Context, sessions []PTYSessionSummary) []WorktreeStatus {
+	m.mu.Lock()
+	snapshot := make([]WorktreeEntry, 0, len(m.entries))
+	for _, e := range m.entries {
+		snapshot = append(snapshot, e)
+	}
+	m.mu.Unlock()
+
+	sessionStateByWT := map[string]string{}
+	sessionCountByWT := map[string]int{}
+	for _, s := range sessions {
+		sessionCountByWT[s.WorktreePath]++
+		if s.State == "needs_input" {
+			sessionStateByWT[s.WorktreePath] = "needs_input"
+		} else if s.State == "working" && sessionStateByWT[s.WorktreePath] != "needs_input" {
+			sessionStateByWT[s.WorktreePath] = "working"
+		}
+	}
+
+	out := make([]WorktreeStatus, 0, len(snapshot))
+	for _, e := range snapshot {
+		st := WorktreeStatus{
+			WorktreeEntry:  e,
+			SessionState:   "idle",
+			ActiveSessions: sessionCountByWT[e.Path],
+		}
+		if info, err := os.Stat(e.Path); err == nil && info.IsDir() {
+			st.Exists = true
+			if br, bErr := gitOutput(ctx, e.Path, "rev-parse", "--abbrev-ref", "HEAD"); bErr == nil {
+				st.CurrentBranch = strings.TrimSpace(br)
+			}
+			if commit, cErr := gitOutput(ctx, e.Path, "log", "-1", "--oneline"); cErr == nil {
+				st.LastCommit = strings.TrimSpace(commit)
+			}
+			if statusOut, sErr := gitOutput(ctx, e.Path, "status", "--porcelain"); sErr == nil {
+				lines := splitNonEmptyLines(statusOut)
+				st.DirtyCount = len(lines)
+				st.ChangedFiles = parsePorcelainPaths(lines)
+			}
+			if activeState, ok := sessionStateByWT[e.Path]; ok {
+				st.SessionState = activeState
+			} else if st.DirtyCount > 0 {
+				st.SessionState = "ready"
+			}
+		}
+		out = append(out, st)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].LastUsedAt > out[j].LastUsedAt
+	})
+	return out
+}
+
+// DiffStat gathers git status and diff stat for a worktree.
+func (m *WorktreeManager) DiffStat(ctx context.Context, wtPath, baseBranch string) (DiffInfo, error) {
+	info := DiffInfo{}
+	if br, err := gitOutput(ctx, wtPath, "rev-parse", "--abbrev-ref", "HEAD"); err == nil {
+		info.Branch = strings.TrimSpace(br)
+	}
+	if st, err := gitOutput(ctx, wtPath, "status", "--short"); err == nil {
+		info.StatusShort = strings.TrimSpace(st)
+		info.ChangedFiles = parsePorcelainPaths(splitNonEmptyLines(st))
+	}
+	diffArgs := []string{"diff", "--stat"}
+	if strings.TrimSpace(baseBranch) != "" {
+		if _, err := gitOutput(ctx, wtPath, "rev-parse", "--verify", baseBranch); err == nil {
+			diffArgs = []string{"diff", "--stat", baseBranch + "...HEAD"}
+		}
+	}
+	if ds, err := gitOutput(ctx, wtPath, diffArgs...); err == nil {
+		info.DiffStat = strings.TrimSpace(ds)
+	}
+	return info, nil
+}
+
+// Remove deletes the git worktree on disk (if present) and removes its metadata entry.
+func (m *WorktreeManager) Remove(ctx context.Context, idOrPath string, force bool) error {
+	entry, ok := m.Get(idOrPath)
+	if !ok {
+		return fmt.Errorf("worktree %q not found", idOrPath)
+	}
+	if _, err := os.Stat(entry.Path); err == nil && entry.RepoPath != "" {
+		args := []string{"worktree", "remove"}
+		if force {
+			args = append(args, "--force")
+		}
+		args = append(args, entry.Path)
+		if err := runGit(ctx, entry.RepoPath, args...); err != nil {
+			return err
+		}
+	}
+	m.mu.Lock()
+	delete(m.entries, entry.ID)
+	err := m.saveLocked()
+	m.mu.Unlock()
+	return err
+}
+
+func (m *WorktreeManager) resolveOrCloneRepo(ctx context.Context, cfg Config, req EnsureWorktreeRequest) (string, error) {
+	if resolved := cfg.ResolveRepoPath(req.RepoPath, req.RepoID, req.RepoName, req.CloneURL); resolved != "" {
+		top, err := gitOutput(ctx, resolved, "rev-parse", "--show-toplevel")
+		if err != nil {
+			return "", fmt.Errorf("path %s is not a git repository: %w", resolved, err)
+		}
+		return strings.TrimSpace(top), nil
+	}
+	cloneURL := strings.TrimSpace(req.CloneURL)
+	if cloneURL == "" {
+		return "", errors.New("no local repoPath matched and no cloneUrl provided (configure mapping via `webuddy-companion config map-repo`)")
+	}
+	if !strings.HasPrefix(cloneURL, "http://") && !strings.HasPrefix(cloneURL, "https://") && !strings.HasPrefix(cloneURL, "ssh://") && !strings.HasPrefix(cloneURL, "git@") && !strings.HasPrefix(cloneURL, "file://") {
+		return "", fmt.Errorf("unsupported clone URL scheme: %s", cloneURL)
+	}
+	repoName := req.RepoName
+	if repoName == "" {
+		repoName = strings.TrimSuffix(filepath.Base(strings.TrimRight(cloneURL, "/")), ".git")
+	}
+	target := filepath.Join(cfg.RepoCacheRoot, sanitizeSlug(repoName))
+	if st, err := os.Stat(filepath.Join(target, ".git")); err == nil && st.IsDir() {
+		return target, nil
+	}
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		return "", err
+	}
+	cmd := exec.CommandContext(ctx, "git", "clone", cloneURL, target)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return "", fmt.Errorf("git clone failed: %v (%s)", err, strings.TrimSpace(string(out)))
+	}
+	return target, nil
+}
+
+func addGitWorktree(ctx context.Context, repoRoot, wtPath, branch, baseBranch string) error {
+	// 1. Local branch already exists.
+	if _, err := gitOutput(ctx, repoRoot, "show-ref", "--verify", "refs/heads/"+branch); err == nil {
+		return runGit(ctx, repoRoot, "worktree", "add", wtPath, branch)
+	}
+	// 2. Remote origin/<branch> exists.
+	if _, err := gitOutput(ctx, repoRoot, "show-ref", "--verify", "refs/remotes/origin/"+branch); err == nil {
+		return runGit(ctx, repoRoot, "worktree", "add", "-b", branch, wtPath, "origin/"+branch)
+	}
+	// 3. Create new branch from baseBranch or HEAD.
+	startPoint := "HEAD"
+	if baseBranch != "" {
+		if _, err := gitOutput(ctx, repoRoot, "rev-parse", "--verify", baseBranch); err == nil {
+			startPoint = baseBranch
+		} else if _, err := gitOutput(ctx, repoRoot, "rev-parse", "--verify", "origin/"+baseBranch); err == nil {
+			startPoint = "origin/" + baseBranch
+		}
+	}
+	return runGit(ctx, repoRoot, "worktree", "add", "-b", branch, wtPath, startPoint)
+}
+
+func findWorktreeForBranch(ctx context.Context, repoRoot, branch string) (string, error) {
+	out, err := gitOutput(ctx, repoRoot, "worktree", "list", "--porcelain")
+	if err != nil {
+		return "", err
+	}
+	var currentWT string
+	targetRef := "refs/heads/" + branch
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "worktree ") {
+			currentWT = strings.TrimPrefix(line, "worktree ")
+		} else if strings.HasPrefix(line, "branch ") {
+			ref := strings.TrimPrefix(line, "branch ")
+			if ref == targetRef && currentWT != "" {
+				return currentWT, nil
+			}
+		} else if line == "" {
+			currentWT = ""
+		}
+	}
+	return "", nil
+}
+
+func gitCommonDir(ctx context.Context, repoDir string) (string, error) {
+	raw, err := gitOutput(ctx, repoDir, "rev-parse", "--git-common-dir")
+	if err != nil {
+		return "", err
+	}
+	d := strings.TrimSpace(raw)
+	if !filepath.IsAbs(d) {
+		d = filepath.Join(repoDir, d)
+	}
+	return filepath.Clean(d), nil
+}
+
+func ensureGitExclude(commonGitDir string, patterns []string) error {
+	excludePath := filepath.Join(commonGitDir, "info", "exclude")
+	if err := os.MkdirAll(filepath.Dir(excludePath), 0o755); err != nil {
+		return err
+	}
+	existing, _ := os.ReadFile(excludePath)
+	seen := map[string]bool{}
+	for _, line := range strings.Split(string(existing), "\n") {
+		seen[strings.TrimSpace(line)] = true
+	}
+	var toAdd []string
+	for _, p := range patterns {
+		if !seen[p] {
+			toAdd = append(toAdd, p)
+		}
+	}
+	if len(toAdd) == 0 {
+		return nil
+	}
+	content := string(existing)
+	if content != "" && !strings.HasSuffix(content, "\n") {
+		content += "\n"
+	}
+	content += strings.Join(toAdd, "\n") + "\n"
+	return os.WriteFile(excludePath, []byte(content), 0o644)
+}
+
+func writeTMHMCPSnippet(wtPath string, cfg Config) error {
+	_, _, pyPath, ok := DetectTMH(cfg, wtPath)
+	if !ok {
+		return nil
+	}
+	args := []string{"-m", "tmh", "mcp", "--repo", wtPath}
+	envMap := map[string]string{}
+	if pyPath != "" {
+		envMap["PYTHONPATH"] = pyPath
+	}
+	snippet := map[string]any{
+		"mcpServers": map[string]any{
+			"tmh": map[string]any{
+				"command": "python3",
+				"args":    args,
+				"env":     envMap,
+			},
+		},
+	}
+	raw, err := json.MarshalIndent(snippet, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(wtPath, ".webuddy-tmh-mcp.json"), raw, 0o600)
+}
+
+func renderHandoffMarkdown(req EnsureWorktreeRequest, branch, wtPath string) string {
+	var b strings.Builder
+	b.WriteString("# Webuddy Local Handoff Context\n\n")
+	if req.TicketID != "" {
+		b.WriteString(fmt.Sprintf("- **Ticket**: `%s`\n", req.TicketID))
+	}
+	if req.ProjectID != "" {
+		b.WriteString(fmt.Sprintf("- **Project**: `%s`\n", req.ProjectID))
+	}
+	if req.ReviewID != "" {
+		b.WriteString(fmt.Sprintf("- **Review**: `%s`\n", req.ReviewID))
+	}
+	b.WriteString(fmt.Sprintf("- **Branch**: `%s`\n", branch))
+	b.WriteString(fmt.Sprintf("- **Worktree**: `%s`\n", wtPath))
+	if req.MCPCommand != "" {
+		b.WriteString(fmt.Sprintf("- **MCP Pickup**: `%s`\n", req.MCPCommand))
+	}
+	if req.Diagnosis != "" {
+		b.WriteString("\n## Diagnosis\n\n" + req.Diagnosis + "\n")
+	}
+	if len(req.BlockingFindings) > 0 {
+		b.WriteString("\n## Blocking Findings\n\n")
+		for _, item := range req.BlockingFindings {
+			b.WriteString("- " + item + "\n")
+		}
+	}
+	if len(req.BlindSpots) > 0 {
+		b.WriteString("\n## Technical Blind Spots\n\n")
+		for _, bs := range req.BlindSpots {
+			loc := bs.File
+			if bs.Line > 0 {
+				loc = fmt.Sprintf("%s:%d", bs.File, bs.Line)
+			}
+			b.WriteString(fmt.Sprintf("- [%s] **%s** (%s) %s\n", firstNonEmptyStr(bs.Severity, "info"), bs.Title, loc, bs.Summary))
+		}
+	}
+	if req.Prompt != "" {
+		b.WriteString("\n## Initial Instructions\n\n" + req.Prompt + "\n")
+	}
+	return b.String()
+}
+
+func (m *WorktreeManager) load() error {
+	raw, err := os.ReadFile(WorktreesIndexPath())
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	var list []WorktreeEntry
+	if err := json.Unmarshal(raw, &list); err != nil {
+		return err
+	}
+	for _, e := range list {
+		if e.ID != "" {
+			m.entries[e.ID] = e
+		}
+	}
+	return nil
+}
+
+func (m *WorktreeManager) saveLocked() error {
+	if err := os.MkdirAll(filepath.Dir(WorktreesIndexPath()), 0o700); err != nil {
+		return err
+	}
+	list := make([]WorktreeEntry, 0, len(m.entries))
+	for _, e := range m.entries {
+		list = append(list, e)
+	}
+	sort.Slice(list, func(i, j int) bool {
+		return list[i].LastUsedAt > list[j].LastUsedAt
+	})
+	raw, err := json.MarshalIndent(list, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(WorktreesIndexPath(), raw, 0o600)
+}
+
+func runGit(ctx context.Context, dir string, args ...string) error {
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("git %s: %v (%s)", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func gitOutput(ctx context.Context, dir string, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("git %s: %v (%s)", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+	}
+	return string(out), nil
+}
+
+var slugRe = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
+
+func sanitizeSlug(s string) string {
+	s = strings.TrimSpace(s)
+	s = strings.ReplaceAll(s, "/", "-")
+	s = slugRe.ReplaceAllString(s, "-")
+	s = strings.Trim(s, "-.")
+	if s == "" {
+		return "task"
+	}
+	if len(s) > 64 {
+		return s[:64]
+	}
+	return s
+}
+
+func makeEntryID(repoRoot, branch, wtPath string) string {
+	return sanitizeSlug(filepath.Base(repoRoot) + "--" + branch + "--" + filepath.Base(wtPath))
+}
+
+func splitNonEmptyLines(raw string) []string {
+	var out []string
+	for _, line := range strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n") {
+		if strings.TrimSpace(line) != "" {
+			out = append(out, line)
+		}
+	}
+	return out
+}
+
+func parsePorcelainPaths(lines []string) []string {
+	out := make([]string, 0, len(lines))
+	for _, line := range lines {
+		if len(line) > 3 {
+			out = append(out, strings.TrimSpace(line[3:]))
+		} else {
+			out = append(out, strings.TrimSpace(line))
+		}
+	}
+	return out
+}
+
+func firstNonEmptyStr(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
