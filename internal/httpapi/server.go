@@ -265,34 +265,56 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 		// and incremental KB scan & stale page update for succeeded runs!
 		defaultEventHub.publish("run_changed", pid, settled.ID)
 		if settled.Status == "succeeded" {
-			go func(runID, projID string, settledGen int) {
-				ctx, cancel := context.WithTimeout(context.Background(), 50*time.Second)
+			go func(runSnapshot domain.Run, projID string) {
+				ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 				defer cancel()
-				mr, err := d.createGitHubPRFromRunPatch(ctx, runID, 0)
-				if err == nil && strings.TrimSpace(mr.URL) != "" {
-					d.engine.AppendRunEventIfGeneration(
-						runID,
-						"succeeded",
-						settledGen,
-						"autonomy.pr_created",
-						"🤖 全托管交付：已自动推送独立分支并创建 GitHub PR，等待人类审阅合入："+mr.URL,
-					)
-					defaultEventHub.publish("run_changed", projID, runID)
-				} else if err != nil {
-					msg := strings.TrimSpace(err.Error())
-					// Only record a visible PR failure when this run actually targeted a GitHub repo with a patch.
-					if msg != "" && !strings.Contains(msg, "未关联 GitHub 代码仓库") && !strings.Contains(msg, "没有可提交的代码变更补丁") {
+				rcs := runSnapshot.RepositoryContexts()
+				seenRepos := map[string]bool{}
+				var repoIDs []string
+				for _, rc := range rcs {
+					rid := strings.TrimSpace(rc.RepositoryID)
+					key := firstNonEmpty(rid, strings.TrimSpace(rc.Name), strings.TrimSpace(rc.CloneURL))
+					if key != "" && seenRepos[key] {
+						continue
+					}
+					if key != "" {
+						seenRepos[key] = true
+					}
+					repoIDs = append(repoIDs, rid)
+				}
+				if len(repoIDs) == 0 {
+					repoIDs = []string{""}
+				}
+				for _, rid := range repoIDs {
+					mr, err := d.createGitHubPRFromRunPatchForRepo(ctx, runSnapshot.ID, 0, rid)
+					if err == nil && strings.TrimSpace(mr.URL) != "" {
 						d.engine.AppendRunEventIfGeneration(
-							runID,
+							runSnapshot.ID,
 							"succeeded",
-							settledGen,
-							"autonomy.pr_failed",
-							"⚠️ 自动创建 GitHub PR 失败（SOP 代码补丁已保存，可点击重试）："+msg,
+							runSnapshot.Generation,
+							"autonomy.pr_created",
+							"🤖 全托管交付：已自动推送独立分支并创建 PR/MR，等待人类审阅合入："+mr.URL,
 						)
-						defaultEventHub.publish("run_changed", projID, runID)
+						defaultEventHub.publish("run_changed", projID, runSnapshot.ID)
+					} else if err != nil {
+						msg := strings.TrimSpace(err.Error())
+						if msg != "" &&
+							!strings.Contains(msg, "未关联可推送的远端 Git 代码仓库") &&
+							!strings.Contains(msg, "未关联 GitHub 代码仓库") &&
+							!strings.Contains(msg, "没有可提交的代码变更") &&
+							!strings.Contains(msg, "补丁中的变更已存在于目标基线分支") {
+							d.engine.AppendRunEventIfGeneration(
+								runSnapshot.ID,
+								"succeeded",
+								runSnapshot.Generation,
+								"autonomy.pr_failed",
+								"⚠️ 自动创建 PR/MR 失败（代码变更已保存，可点击重试）："+msg,
+							)
+							defaultEventHub.publish("run_changed", projID, runSnapshot.ID)
+						}
 					}
 				}
-			}(settled.ID, pid, settled.Generation)
+			}(settled, pid)
 			// Only trigger async KB batch sync when this run targets a repository and is not a read-only audit/intake SOP.
 			if len(settled.RepositoryContexts()) > 0 && settled.WorkflowID != repo.PstackProveAuditWorkflowID && settled.WorkflowID != repo.PstackRecallIntakeWorkflowID {
 				_ = d.startAsyncKBBatchUpdate("sop-auto-sync", pid, 3, "", false)

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -31,6 +32,7 @@ func TestParseForgePRURLAndRepoDetection(t *testing.T) {
 		number   string
 	}{
 		{"https://github.com/octocat/hello-world/pull/42", "github", "octocat/hello-world", "42"},
+		{"https://gitee.com/zhaozes/comp-upload-table-web-test/pulls/12", "gitee", "zhaozes/comp-upload-table-web-test", "12"},
 		{"http://192.168.33.139:3000/cloudwave/ai-seat-gateway/pulls/7", "gitea", "cloudwave/ai-seat-gateway", "7"},
 		{"http://gitbucket.local:8080/cloudwave/app/pull/15", "gitbucket", "cloudwave/app", "15"},
 		{"https://bitbucket.org/team/repo/pull-requests/9", "bitbucket", "team/repo", "9"},
@@ -76,10 +78,107 @@ func TestParseForgePRURLAndRepoDetection(t *testing.T) {
 	if !ok || frGB.Provider != "gitbucket" || frGB.FullPath != "team/demo" {
 		t.Fatalf("unexpected parsed gitbucket repo: ok=%v fr=%+v", ok, frGB)
 	}
+
+	giteeRepo := domain.Repository{
+		ID:            "repo-gitee",
+		Provider:      "https",
+		WebURL:        "https://gitee.com/zhaozes/comp-upload-table-web-test",
+		CloneURL:      "https://gitee.com/zhaozes/comp-upload-table-web-test",
+		DefaultBranch: "master",
+	}
+	frGT, ok := parseForgeRepoFromRepository(giteeRepo)
+	if !ok || frGT.Provider != "gitee" || frGT.FullPath != "zhaozes/comp-upload-table-web-test" || frGT.Host != "gitee.com" {
+		t.Fatalf("unexpected parsed gitee repo: ok=%v fr=%+v", ok, frGT)
+	}
 }
 
 func TestForgePRFlow_GiteaAndGitBucketAndGitLabAndBitbucket(t *testing.T) {
 	ctx := context.Background()
+
+	// 0. Gitee mock server + token verification
+	t.Run("Gitee", func(t *testing.T) {
+		var mu sync.Mutex
+		var createdTitle, commentBody string
+		var mergedCalled bool
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/api/v5/user" && r.URL.Query().Get("access_token") == "gitee-pat":
+				_, _ = w.Write([]byte(`{"login":"zhaoze"}`))
+			case r.Method == http.MethodGet && r.URL.Path == "/api/v5/repos/zhaozes/demo/pulls":
+				_, _ = w.Write([]byte(`[]`))
+			case r.Method == http.MethodPost && r.URL.Path == "/api/v5/repos/zhaozes/demo/pulls":
+				var in map[string]string
+				_ = json.NewDecoder(r.Body).Decode(&in)
+				if in["access_token"] != "gitee-pat" {
+					http.Error(w, "unauthorized", http.StatusUnauthorized)
+					return
+				}
+				createdTitle = in["title"]
+				w.WriteHeader(http.StatusCreated)
+				_, _ = w.Write([]byte(`{"number":6,"html_url":"https://gitee.com/zhaozes/demo/pulls/6"}`))
+			case r.Method == http.MethodGet && r.URL.Path == "/api/v5/repos/zhaozes/demo/pulls/6/comments":
+				_, _ = w.Write([]byte(`[]`))
+			case r.Method == http.MethodPost && r.URL.Path == "/api/v5/repos/zhaozes/demo/pulls/6/comments":
+				var in map[string]string
+				_ = json.NewDecoder(r.Body).Decode(&in)
+				commentBody = in["body"]
+				w.WriteHeader(http.StatusCreated)
+				_, _ = w.Write([]byte(`{"id":88}`))
+			case r.Method == http.MethodPut && r.URL.Path == "/api/v5/repos/zhaozes/demo/pulls/6/merge":
+				var in map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&in)
+				if in["access_token"] != "gitee-pat" {
+					http.Error(w, "unauthorized", http.StatusUnauthorized)
+					return
+				}
+				mergedCalled = true
+				_, _ = w.Write([]byte(`{"merged":true}`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer ts.Close()
+
+		oldVerify := giteeVerifyBase
+		oldVerifyClient := gitHTTPVerifyClient
+		oldForgeBase := forgeTestAPIBase
+		giteeVerifyBase = ts.URL
+		gitHTTPVerifyClient = func() *http.Client { return ts.Client() }
+		forgeTestAPIBase = ts.URL
+		defer func() {
+			giteeVerifyBase = oldVerify
+			gitHTTPVerifyClient = oldVerifyClient
+			forgeTestAPIBase = oldForgeBase
+		}()
+
+		vres := verifyGitHTTPToken(ctx, domain.GitHTTPCredentialSecret{
+			GitHTTPCredential: domain.GitHTTPCredential{Host: "gitee.com", Platform: domain.GitPlatformOther},
+			Token:             "gitee-pat",
+		})
+		if !vres.Valid || vres.Login != "zhaoze" {
+			t.Fatalf("expected valid gitee token verification, got %+v", vres)
+		}
+
+		fr := gitForgeRepo{Provider: "gitee", Origin: "https://gitee.com", Host: "gitee.com", Owner: "zhaozes", Repo: "demo", FullPath: "zhaozes/demo"}
+		mr, err := forgeCreateOrFindPR(ctx, fr, "oauth2", "gitee-pat", "feat/ui", "master", "Upgrade Vue3", "review body")
+		if err != nil || mr.IID != 6 || createdTitle != "Upgrade Vue3" {
+			t.Fatalf("Gitee create PR failed: mr=%+v err=%v title=%q", mr, err, createdTitle)
+		}
+		ref, okRef := parseForgePRURL(mr.URL)
+		if !okRef || ref.Provider != "gitee" {
+			t.Fatalf("expected gitee PR ref, got ok=%v ref=%+v", okRef, ref)
+		}
+		cURL, err := forgeUpsertPRComment(ctx, ref, "oauth2", "gitee-pat", "<!-- marker -->", "<!-- marker -->\nGitee OK")
+		if err != nil || !strings.Contains(cURL, "#note_88") || !strings.Contains(commentBody, "Gitee OK") {
+			t.Fatalf("Gitee comment failed: url=%q err=%v body=%q", cURL, err, commentBody)
+		}
+		mergedURL, err := forgeMergePR(ctx, fr, "oauth2", "gitee-pat", "feat/ui", "master", "Merge Vue3", "evidence")
+		if err != nil || !mergedCalled || !strings.HasSuffix(mergedURL, "/pulls/6") {
+			t.Fatalf("Gitee merge failed: url=%q err=%v mergedCalled=%v", mergedURL, err, mergedCalled)
+		}
+	})
 
 	// 1. Gitea mock server
 	t.Run("Gitea", func(t *testing.T) {
@@ -477,5 +576,187 @@ func TestLoosePolicyAllowsLANGiteaCredentialAndBlocksLoopbackSSRF(t *testing.T) 
 		if wBad.Code != http.StatusBadRequest {
 			t.Fatalf("expected 400 for blocked/unbound host %q, got %d %s", blockedHost, wBad.Code, wBad.Body.String())
 		}
+	}
+}
+
+func TestCreateAndMergeRunPR_GiteeAndAlreadyPushedWorkBranch(t *testing.T) {
+	f := cvBNewHTTPFixture(t)
+	if err := f.s.PutProject(domain.Project{ID: "gitee-proj", OwnerID: f.user.ID, Name: "Gitee Proj"}); err != nil {
+		t.Fatalf("PutProject: %v", err)
+	}
+	if err := f.s.PutRepository(domain.Repository{
+		ID:            "repo-gitee-1",
+		ProjectID:     "gitee-proj",
+		Provider:      "https",
+		Name:          "comp-upload-table-web-test",
+		WebURL:        "https://gitee.com/zhaozes/comp-upload-table-web-test",
+		CloneURL:      "https://gitee.com/zhaozes/comp-upload-table-web-test",
+		DefaultBranch: "master",
+	}); err != nil {
+		t.Fatalf("PutRepository: %v", err)
+	}
+	if err := f.s.SaveGitHTTPCredentialFlexible(f.user.ID, "", domain.GitHTTPCredentialSecret{
+		GitHTTPCredential: domain.GitHTTPCredential{
+			Name:     "Gitee PAT",
+			Platform: domain.GitPlatformOther,
+			Host:     "gitee.com",
+			Username: "zhaoze",
+		},
+		Token: "gitee-secret-pat",
+	}); err != nil {
+		t.Fatalf("SaveGitHTTPCredentialFlexible: %v", err)
+	}
+
+	// Build a local bare repo seeded with README.md on master, and compute a real unified diff.
+	bareDir := filepath.Join(t.TempDir(), "bare.git")
+	runGitCmd(t, "", "init", "--bare", "--initial-branch=master", bareDir)
+	workSeed := t.TempDir()
+	runGitCmd(t, "", "clone", bareDir, workSeed)
+	runGitCmd(t, workSeed, "config", "user.name", "Tester")
+	runGitCmd(t, workSeed, "config", "user.email", "tester@example.com")
+	if err := os.WriteFile(filepath.Join(workSeed, "README.md"), []byte("# Base\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitCmd(t, workSeed, "add", "README.md")
+	runGitCmd(t, workSeed, "commit", "-m", "init master")
+	runGitCmd(t, workSeed, "push", "-u", "origin", "master")
+
+	// Prepare a patch in a temporary branch without pushing it yet (Case A).
+	if err := os.WriteFile(filepath.Join(workSeed, "README.md"), []byte("# Base\n\nUpdated by SOP\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	patchBytes := []byte("diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1 +1,3 @@\n # Base\n+\n+Updated by SOP\n")
+	// Reset workSeed and push an already-committed feature branch for Case B (no patch artifact).
+	runGitCmd(t, workSeed, "checkout", "--", "README.md")
+	runGitCmd(t, workSeed, "checkout", "-b", "feature/coding-done")
+	if err := os.WriteFile(filepath.Join(workSeed, "coding.txt"), []byte("coded directly\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitCmd(t, workSeed, "add", "coding.txt")
+	runGitCmd(t, workSeed, "commit", "-m", "coding commit")
+	runGitCmd(t, workSeed, "push", "-u", "origin", "feature/coding-done")
+
+	var mu sync.Mutex
+	prSeq := 0
+	var createdHeads []string
+	var mergedPRs []string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v5/repos/zhaozes/comp-upload-table-web-test/pulls":
+			_, _ = w.Write([]byte(`[]`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v5/repos/zhaozes/comp-upload-table-web-test/pulls":
+			var in map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&in)
+			prSeq++
+			createdHeads = append(createdHeads, in["head"]+"->"+in["base"])
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(fmt.Sprintf(`{"number":%d,"html_url":"https://gitee.com/zhaozes/comp-upload-table-web-test/pulls/%d"}`, prSeq, prSeq)))
+		case r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/merge"):
+			mergedPRs = append(mergedPRs, r.URL.Path)
+			_, _ = w.Write([]byte(`{"merged":true}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	oldForgeBase := forgeTestAPIBase
+	oldRewrite := gitTestRepoRewrite
+	forgeTestAPIBase = ts.URL
+	gitTestRepoRewrite = func(raw string) string {
+		if strings.Contains(raw, "gitee.com/zhaozes/comp-upload-table-web-test") {
+			return bareDir
+		}
+		return raw
+	}
+	t.Cleanup(func() {
+		forgeTestAPIBase = oldForgeBase
+		gitTestRepoRewrite = oldRewrite
+	})
+
+	// Case A: SOP run with repository-patch creates PR on Gitee and updates Issue, then merges via merge-pr.
+	if err := f.s.PutIssue(domain.Issue{
+		ID:        "iss-gitee-a",
+		ProjectID: "gitee-proj",
+		Number:    1,
+		Title:     "Upgrade component to Vue 3",
+		Status:    "in_progress",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.s.PutRun(domain.Run{
+		ID:               "run-gitee-patch",
+		Status:           "succeeded",
+		WorkflowID:       "pstack-verifiable-delivery",
+		WorkflowSnapshot: domain.WorkflowDefinition{ID: "pstack-verifiable-delivery", ProjectID: "gitee-proj", Name: "小步交付 SOP"},
+		ExecutionContext: domain.TelemetryContext{
+			ProjectID:         "gitee-proj",
+			IssueID:           "iss-gitee-a",
+			ResponsibleUserID: f.user.ID,
+		},
+		Repository: domain.RepositoryContext{
+			RepositoryID:  "repo-gitee-1",
+			Name:          "comp-upload-table-web-test",
+			Provider:      "https",
+			WebURL:        "https://gitee.com/zhaozes/comp-upload-table-web-test",
+			CloneURL:      "https://gitee.com/zhaozes/comp-upload-table-web-test",
+			DefaultBranch: "master",
+			BaseBranch:    "master",
+		},
+		Artifacts: []domain.Artifact{{
+			ID:      "art-patch-1",
+			NodeID:  "implement",
+			Name:    "repository-patch",
+			Content: "files 1\n\n--- unified diff ---\n" + string(patchBytes),
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	wCreate := cvBRequest(t, f, http.MethodPost, "/api/runs/run-gitee-patch/create-pr", map[string]any{}, true)
+	if wCreate.Code != http.StatusOK || !strings.Contains(wCreate.Body.String(), "https://gitee.com/zhaozes/comp-upload-table-web-test/pulls/1") {
+		t.Fatalf("create-pr Gitee patch flow failed: HTTP %d %s", wCreate.Code, wCreate.Body.String())
+	}
+	issAfter, _ := f.s.Issue("iss-gitee-a")
+	if len(issAfter.DeliveryMRs) != 1 || issAfter.DeliveryMRs[0].URL != "https://gitee.com/zhaozes/comp-upload-table-web-test/pulls/1" {
+		t.Fatalf("expected issue delivery MR linked, got %+v", issAfter.DeliveryMRs)
+	}
+
+	wMerge := cvBRequest(t, f, http.MethodPost, "/api/runs/run-gitee-patch/merge-pr", map[string]any{}, true)
+	if wMerge.Code != http.StatusOK || len(mergedPRs) != 1 {
+		t.Fatalf("merge-pr Gitee flow failed: HTTP %d %s merged=%v", wMerge.Code, wMerge.Body.String(), mergedPRs)
+	}
+
+	// Case B: Conversation workspace / post-coding run without repository-patch, with remote workBranch already pushed.
+	if err := f.s.PutRun(domain.Run{
+		ID:               "run-gitee-coding",
+		Kind:             domain.RunKindWorkspace,
+		Status:           "waiting",
+		WorkflowSnapshot: domain.WorkflowDefinition{ProjectID: "gitee-proj"},
+		ExecutionContext: domain.TelemetryContext{
+			ProjectID:         "gitee-proj",
+			ResponsibleUserID: f.user.ID,
+		},
+		Repository: domain.RepositoryContext{
+			RepositoryID:  "repo-gitee-1",
+			Name:          "comp-upload-table-web-test",
+			Provider:      "https",
+			WebURL:        "https://gitee.com/zhaozes/comp-upload-table-web-test",
+			CloneURL:      "https://gitee.com/zhaozes/comp-upload-table-web-test",
+			DefaultBranch: "master",
+			BaseBranch:    "master",
+			WorkBranch:    "feature/coding-done",
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	wCreateB := cvBRequest(t, f, http.MethodPost, "/api/runs/run-gitee-coding/create-pr", map[string]any{}, true)
+	if wCreateB.Code != http.StatusOK || !strings.Contains(wCreateB.Body.String(), "https://gitee.com/zhaozes/comp-upload-table-web-test/pulls/2") {
+		t.Fatalf("create-pr Gitee post-coding branch flow failed: HTTP %d %s", wCreateB.Code, wCreateB.Body.String())
+	}
+	if len(createdHeads) != 2 || createdHeads[1] != "feature/coding-done->master" {
+		t.Fatalf("unexpected PR heads: %v", createdHeads)
 	}
 }

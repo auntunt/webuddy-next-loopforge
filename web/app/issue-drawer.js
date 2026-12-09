@@ -287,6 +287,16 @@ function renderIssueDetailTab(){
   host.querySelectorAll('[data-resume-run]').forEach(b=>b.onclick=()=>resumeRun(b.dataset.resumeRun,b));
   host.querySelectorAll('[data-pause-run]').forEach(b=>b.onclick=()=>pauseRun(b.dataset.pauseRun));
   host.querySelectorAll('[data-open-run]').forEach(b=>b.onclick=e=>{e.stopPropagation();openRunFromId(b.dataset.openRun,{forceRuns:true})});
+  host.querySelectorAll('[data-drawer-create-pr]').forEach(b=>b.onclick=async()=>{
+    if(typeof window.createRunPR==='function'&&await window.createRunPR(b.dataset.drawerCreatePr,b)){
+      await openIssueDetail(issue.id,state.issueDetailTab).catch(()=>{});
+    }
+  });
+  host.querySelectorAll('[data-drawer-merge-pr]').forEach(b=>b.onclick=async()=>{
+    if(typeof window.mergeRunPR==='function'&&await window.mergeRunPR(b.dataset.drawerMergePr,b,false)){
+      await openIssueDetail(issue.id,state.issueDetailTab).catch(()=>{});
+    }
+  });
   host.querySelectorAll('[data-open-logs]').forEach(b=>b.onclick=()=>openRunFromId(b.dataset.openLogs,{forceRuns:true}));
   host.querySelectorAll('[data-export-logs]').forEach(b=>b.onclick=()=>downloadRunLogs(b.dataset.exportLogs));
   host.querySelectorAll('[data-artifact]').forEach(b=>b.onclick=()=>previewArtifact(data.run,b.dataset.artifact));
@@ -801,12 +811,17 @@ function conversationWorkBranchNames(issue,data){
 // 分支名保留斜杠（与 GitHub、工蜂自己的链接一致），其他字符照常编码。
 function gongfengRefPath(ref){return encodeURIComponent(String(ref||'')).replace(/%2F/gi,'/')}
 function conversationRepoIsGitHub(webUrl){try{return new URL(String(webUrl||'')).hostname.toLowerCase()==='github.com'}catch{return false}}
-function conversationRepoPlatform(webUrl){return conversationRepoIsGitHub(webUrl)?'GitHub':'工蜂'}
+function conversationRepoIsGitee(webUrl){try{return new URL(String(webUrl||'')).hostname.toLowerCase()==='gitee.com'}catch{return false}}
+function conversationRepoPlatform(webUrl){
+  if(conversationRepoIsGitHub(webUrl))return 'GitHub';
+  if(conversationRepoIsGitee(webUrl))return 'Gitee';
+  return '工蜂';
+}
 // 仓库网页地址 + 分支 → 分支页；有基线分支时链到对比页，直接看这次改了什么。
 function gongfengBranchLinks(webUrl,work,base){
   const root=String(webUrl||'').trim().replace(/\.git$/,'').replace(/\/+$/,'');
   if(!root||!work||safeURL(root)==='#')return{tree:'',compare:''};
-  const sep=conversationRepoIsGitHub(root)?'':'/-';
+  const sep=(conversationRepoIsGitHub(root)||conversationRepoIsGitee(root))?'':'/-';
   return{tree:`${root}${sep}/tree/${gongfengRefPath(work)}`,compare:base&&base!==work?`${root}${sep}/compare/${gongfengRefPath(base)}...${gongfengRefPath(work)}`:''};
 }
 const conversationMRBadgeTone={merged:'success',integrated:'success',opened:'info',reopened:'info',closed:'neutral'};
@@ -865,14 +880,38 @@ function conversationHeadState(issue){
 // 对话里直接改代码的需求没有 SOP 节点，执行进展展示对话交付：阶段、会话入口、各仓库的分支与 MR。
 function conversationDeliveryHTML(issue,data){
   const head0=conversationHeadState(issue);
-  const actions=[conversationSessionButton(issue,data),reopenDeliveredButton(issue,{cls:'button ghost small'})].join('');
+  const actions=[conversationSessionButton(issue,data),drawerRunPRButtonsHTML(issue,data),reopenDeliveredButton(issue,{cls:'button ghost small'})].filter(Boolean).join('');
   const head=`<div class="issue-outcome conv-outcome ${escapeHTML(head0.tone)}"><span class="conv-outcome-kicker">对话交付</span><b>${escapeHTML(head0.label)}</b><p>${escapeHTML(head0.hint||'')}</p>${actions?`<div class="issue-outcome-actions">${actions}</div>`:''}</div>`;
   return `<div class="detail-section">${head}</div><div class="detail-section"><h3>代码交付<span class="sub">对话工作区直接改代码，没有 SOP 运行</span></h3>${conversationRepoCards(issue,data)}</div>`;
 }
+function drawerRunPRButtonsHTML(issue,data){
+  const run=data?.run;
+  if(!run?.id)return '';
+  const pid=run.workflowSnapshot?.projectId||run.executionContext?.projectId||issue?.projectId||'';
+  const rcs=[...deliveryRepositories(issue,run),...(run.repositories||[]),...(run.repository?[run.repository]:[]),...(state.data.repositories||[]).filter(x=>pid&&x.projectId===pid)];
+  const remoteCheck=typeof window.isRemoteForgeRepo==='function'
+    ? window.isRemoteForgeRepo
+    : rc=>Boolean(rc&&(rc.provider==='github'||rc.provider==='gitee'||String(rc.cloneUrl||rc.webUrl||'').match(/^https?:\/\//i)));
+  if(!rcs.some(remoteCheck))return '';
+  const evPR=(typeof window.extractPRURLFromText==='function')?window.extractPRURLFromText([...(run.events||[])].reverse().find(e=>e.type==='autonomy.pr_created')?.message||''):'';
+  const prUrl=String(evPR||issue?.deliveryMrUrl||(issue?.deliveryMrs||[])[0]?.url||'').trim();
+  const prNo=(typeof window.extractPRNumber==='function')?window.extractPRNumber(prUrl):(prUrl.match(/(?:pull|pulls|pull-requests|merge_requests)\/(\d+)/)?.[1]||'');
+  const prMerged=Boolean(issue?.deliveryState==='merged'||(issue?.deliveryMrs||[]).some(m=>m.state==='merged')||(run.events||[]).some(e=>e.type==='autonomy.pr_merged'));
+  if(prUrl){
+    return `<a class="button primary small" href="${escapeHTML(safeURL(prUrl))}" target="_blank" rel="noopener noreferrer">${prMerged?'查看已合入 PR':'查看并审阅 PR'}${prNo?' #'+escapeHTML(prNo):''} ↗</a>${prMerged?'<span class="hui-badge" data-size="sm" data-tone="success"><span class="hui-badge-label">PR 已合入</span></span>':`<button type="button" class="button primary small" data-drawer-merge-pr="${escapeHTML(run.id)}">一键合入 PR${prNo?' #'+escapeHTML(prNo):''}</button>`}`;
+  }
+  const hasPatch=(run.artifacts||[]).some(a=>a&&(a.name==='repository-patch'||/\.patch$/i.test(a.path||a.name||'')));
+  const hasWorkBranch=rcs.some(rc=>Boolean(String(rc?.workBranch||'').trim()));
+  const canCreate=run.kind==='workspace'||((hasPatch||hasWorkBranch)&&['succeeded','waiting','failed'].includes(run.status));
+  if(!canCreate)return '';
+  return `<button type="button" class="button primary small" data-drawer-create-pr="${escapeHTML(run.id)}">推送分支并创建 PR</button>`;
+}
 // 对话需求的代码交付：与执行进展同一套仓库卡片，交付方式指向会话，不链到没有节点的工作区运行。
 function deliveryPane(issue,data){
+  const prActs=drawerRunPRButtonsHTML(issue,data);
   if(!conversationWorkspaceIssue(issue,data.run))return sopDeliveryPane(issue,data);
-  return `<div class="detail-section"><h3>代码仓库与分支<span class="sub">对话工作区检出的仓库</span></h3>${conversationRepoCards(issue,data)}</div><div class="detail-section"><h3>交付方式<span class="sub">在对话工作区里直接改代码，没有 SOP 运行</span></h3><div class="issue-outcome-actions">${conversationSessionButton(issue,data)||'<span class="muted">没有关联的会话</span>'}</div></div>`;
+  const acts=[conversationSessionButton(issue,data)||'<span class="muted">没有关联的会话</span>',prActs].filter(Boolean).join('');
+  return `<div class="detail-section"><h3>代码仓库与分支<span class="sub">对话工作区检出的仓库</span></h3>${conversationRepoCards(issue,data)}</div><div class="detail-section"><h3>交付方式<span class="sub">在对话工作区里直接改代码，没有 SOP 运行</span></h3><div class="issue-outcome-actions">${acts}</div></div>`;
 }
 function noSOPPaneHTML(issue){
   const opts=runnableWorkflowOptions();
@@ -968,7 +1007,8 @@ function sopDeliveryPane(issue,data){
   const frozenBranches=[...new Set(frozen.map(r=>r.baseBranch).filter(Boolean))];
   const ctx=run?.executionContext;
   const runFacts=`<div class="detail-grid">${drawerFact('Run ID',run?run.id.slice(-14):'—')}${drawerFact('Task ID',data.task?data.task.id.slice(-10):'—')}${drawerFact('触发方式',escapeHTML(taskTriggerInfo(data.task).label))}${drawerFact('状态',run?`<span class="status ${runDisplayStatusClass(run)}">${runDisplayStatus(run)}</span>`:'—')}${drawerFact('执行仓库',escapeHTML(frozen.map(r=>r.name).filter(Boolean).join('、')||'—'))}${drawerFact('冻结目标主分支',escapeHTML(frozenBranches.join('、')||'—'))}${drawerFact('Trace ID',ctx?.traceId?ctx.traceId.slice(-14):'—')}</div>`;
-  return `<div class="detail-section"><h3>代码仓库与分支${repos.length>1?`<span class="sub">${repos.length} 个仓库</span>`:''}</h3>${repoFacts}</div><div class="detail-section"><h3>交付运行上下文<span class="sub">发起时冻结的仓库与 Trace 关联</span></h3>${run?runFacts+'<div style="margin-top:10px"><button class="button ghost small" data-open-run="'+escapeHTML(run.id)+'">查看运行详情与产物 →</button></div>':'<div class="detail-empty">尚未发起交付运行</div>'}</div>${run?.input?`<div class="detail-section"><h3>任务输入</h3><div class="detail-desc">${escapeHTML(run.input)}</div></div>`:''}`;
+  const prActs=drawerRunPRButtonsHTML(issue,data);
+  return `<div class="detail-section"><h3>代码仓库与分支${repos.length>1?`<span class="sub">${repos.length} 个仓库</span>`:''}</h3>${repoFacts}</div><div class="detail-section"><h3>交付运行上下文<span class="sub">发起时冻结的仓库与 Trace 关联</span></h3>${run?runFacts+'<div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap;align-items:center"><button class="button ghost small" data-open-run="'+escapeHTML(run.id)+'">查看运行详情与产物 →</button>'+prActs+'</div>':'<div class="detail-empty">尚未发起交付运行</div>'}</div>${run?.input?`<div class="detail-section"><h3>任务输入</h3><div class="detail-desc">${escapeHTML(run.input)}</div></div>`:''}`;
 }
 // Execution order of a SOP's nodes, same rule as orderNodesByEdges in
 // internal/repo/requirement.go: stable topological sort over the edges, array

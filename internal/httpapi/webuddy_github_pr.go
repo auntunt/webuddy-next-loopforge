@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -19,6 +20,15 @@ import (
 
 	"github.com/gin-gonic/gin"
 )
+
+var (
+	prURLInTextPattern = regexp.MustCompile(`https?://[^\s<>"')]+/(?:pull|pulls|pull-requests|-/merge_requests|merge_requests)/\d+(?:[/?#][^\s<>"')]*)?`)
+	gitTestRepoRewrite func(string) string
+)
+
+func extractPRURLFromMessage(msg string) string {
+	return strings.TrimSpace(prURLInTextPattern.FindString(msg))
+}
 
 func (h *runsHandlers) createGitHubPR(c *gin.Context) {
 	runID := strings.TrimSpace(c.Param("id"))
@@ -51,6 +61,21 @@ func (h *runsHandlers) createGitHubPR(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
+	if h.engine != nil && strings.TrimSpace(mr.URL) != "" {
+		alreadyRecorded := false
+		for _, ev := range run.Events {
+			if ev.Type == "autonomy.pr_created" && strings.Contains(ev.Message, mr.URL) {
+				alreadyRecorded = true
+				break
+			}
+		}
+		if !alreadyRecorded {
+			h.engine.AppendRunEventIfGeneration(runID, "", 0, "autonomy.pr_created", "🤖 已推送独立分支并创建 PR/MR，等待审阅合入："+mr.URL)
+		}
+	}
+	if pid != "" {
+		defaultEventHub.publish("run_changed", pid, runID)
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"ok":  true,
 		"mr":  mr,
@@ -58,24 +83,36 @@ func (h *runsHandlers) createGitHubPR(c *gin.Context) {
 	})
 }
 
+func resolveRemoteForgeRepo(rc domain.RepositoryContext) (gitForgeRepo, bool) {
+	fr, ok := parseForgeRepoFromRepository(domain.Repository{
+		ID:                rc.RepositoryID,
+		Provider:          rc.Provider,
+		Name:              rc.Name,
+		GongfengProjectID: rc.GongfengProjectID,
+		WebURL:            rc.WebURL,
+		CloneURL:          rc.CloneURL,
+		DefaultBranch:     rc.DefaultBranch,
+		LocalPath:         rc.WorkspaceDir,
+	})
+	if !ok || strings.TrimSpace(fr.Origin) == "" || fr.Provider == "gongfeng" {
+		return gitForgeRepo{}, false
+	}
+	target := firstNonEmpty(strings.TrimSpace(fr.CloneURL), strings.TrimSpace(fr.WebURL))
+	if target == "" {
+		return gitForgeRepo{}, false
+	}
+	if isSyntheticOrLocalLoopbackHost(target) && strings.TrimSpace(forgeTestAPIBase) == "" && gitTestRepoRewrite == nil {
+		return gitForgeRepo{}, false
+	}
+	return fr, true
+}
+
 func parseGitHubOwnerRepo(rc domain.RepositoryContext) (owner, repo string, ok bool) {
-	if strings.HasPrefix(rc.GongfengProjectID, "github:") {
-		parts := strings.Split(strings.TrimPrefix(rc.GongfengProjectID, "github:"), "/")
-		if len(parts) >= 2 && parts[0] != "" && parts[1] != "" {
-			return parts[0], strings.TrimSuffix(parts[1], ".git"), true
-		}
+	fr, valid := resolveRemoteForgeRepo(rc)
+	if !valid || fr.Provider != "github" {
+		return "", "", false
 	}
-	for _, raw := range []string{rc.CloneURL, rc.WebURL} {
-		u, err := url.Parse(strings.TrimSpace(raw))
-		if err != nil || !strings.EqualFold(u.Hostname(), "github.com") {
-			continue
-		}
-		parts := strings.Split(strings.Trim(u.Path, "/"), "/")
-		if len(parts) >= 2 && parts[0] != "" && parts[1] != "" {
-			return parts[0], strings.TrimSuffix(parts[1], ".git"), true
-		}
-	}
-	return "", "", false
+	return fr.Owner, fr.Repo, true
 }
 
 func extractUnifiedDiffFromArtifactContent(raw string) string {
@@ -101,6 +138,11 @@ func extractUnifiedDiffFromArtifactContent(raw string) string {
 }
 
 func latestRunUnifiedDiff(run domain.Run, repoDir string) string {
+	diff, _ := runUnifiedDiffStatus(run, repoDir)
+	return diff
+}
+
+func runUnifiedDiffStatus(run domain.Run, repoDir string) (string, bool) {
 	for i := len(run.Artifacts) - 1; i >= 0; i-- {
 		a := run.Artifacts[i]
 		if repoDir != "" && a.RepositoryDir != "" && a.RepositoryDir != repoDir {
@@ -111,19 +153,25 @@ func latestRunUnifiedDiff(run domain.Run, repoDir string) string {
 			continue
 		}
 		if diff := extractUnifiedDiffFromArtifactContent(a.Content); diff != "" {
-			return diff
+			return diff, strings.Contains(a.Content, "\n... (diff truncated at ")
 		}
 	}
 	for i := len(run.Artifacts) - 1; i >= 0; i-- {
-		if diff := extractUnifiedDiffFromArtifactContent(run.Artifacts[i].Content); diff != "" {
-			return diff
+		a := run.Artifacts[i]
+		isPatch := a.Name == "repository-patch" || strings.HasSuffix(strings.ToLower(a.Path), ".patch") || strings.HasSuffix(strings.ToLower(a.Name), ".patch")
+		if !isPatch {
+			continue
+		}
+		if diff := extractUnifiedDiffFromArtifactContent(a.Content); diff != "" {
+			return diff, strings.Contains(a.Content, "\n... (diff truncated at ")
 		}
 	}
-	return ""
+	return "", false
 }
 
-// createGitHubPRFromRunPatch materializes a Runner's repository-patch onto a clean
-// GitHub branch from the control plane and opens (or reuses) a real GitHub Pull Request.
+// createGitHubPRFromRunPatch materializes a Runner's repository-patch (or live workspace /
+// already-pushed work branch) onto a remote branch and opens (or reuses) a PR/MR on any
+// supported remote Git forge (GitHub, Gitee, GitLab, Gitea, GitBucket, Bitbucket).
 func (d *deps) createGitHubPRFromRunPatch(ctx context.Context, runID string, actorUID int64) (domain.DeliveryMR, error) {
 	return d.createGitHubPRFromRunPatchForRepo(ctx, runID, actorUID, "")
 }
@@ -150,31 +198,19 @@ func (d *deps) createGitHubPRFromRunPatchForRepo(ctx context.Context, runID stri
 		}
 	}
 
-	// Only return an existing GitHub PR idempotently when this exact run already created one
-	// (check run events or matching workBranch), so reruns never silently reuse a stale PR.
-	if actorUID == 0 {
-		for _, ev := range run.Events {
-			if ev.Type == "autonomy.pr_created" {
-				if idx := strings.Index(ev.Message, "https://github.com/"); idx >= 0 {
-					existingURL := strings.TrimSpace(ev.Message[idx:])
-					return domain.DeliveryMR{URL: existingURL, State: "open"}, nil
-				}
-			}
-		}
-	}
-
 	var targetRC domain.RepositoryContext
-	var ghOwner, ghRepo string
+	var fr gitForgeRepo
+	var hasForge bool
 	for _, rc := range run.RepositoryContexts() {
 		if targetRepoID != "" && rc.RepositoryID != targetRepoID && !strings.EqualFold(rc.Name, targetRepoID) {
 			continue
 		}
-		if o, r, ok := parseGitHubOwnerRepo(rc); ok {
-			targetRC, ghOwner, ghRepo = rc, o, r
+		if parsed, ok := resolveRemoteForgeRepo(rc); ok {
+			targetRC, fr, hasForge = rc, parsed, true
 			break
 		}
 	}
-	if ghOwner == "" && pid != "" {
+	if !hasForge && pid != "" {
 		for _, r := range d.repo.Repositories() {
 			if r.ProjectID != pid {
 				continue
@@ -191,19 +227,30 @@ func (d *deps) createGitHubPRFromRunPatchForRepo(ctx context.Context, runID stri
 				CloneURL:          r.CloneURL,
 				DefaultBranch:     r.DefaultBranch,
 			}
-			if o, repoName, ok := parseGitHubOwnerRepo(rc); ok {
-				targetRC, ghOwner, ghRepo = rc, o, repoName
+			if parsed, ok := resolveRemoteForgeRepo(rc); ok {
+				targetRC, fr, hasForge = rc, parsed, true
 				break
 			}
 		}
 	}
-	if ghOwner == "" || ghRepo == "" {
-		return domain.DeliveryMR{}, errors.New("当前运行未关联 GitHub 代码仓库")
+	if !hasForge || fr.Host == "" || fr.FullPath == "" {
+		return domain.DeliveryMR{}, errors.New("当前运行未关联可推送的远端 Git 代码仓库")
 	}
 
-	diff := latestRunUnifiedDiff(run, targetRC.WorkspaceDir)
-	if strings.TrimSpace(diff) == "" {
-		return domain.DeliveryMR{}, errors.New("当前运行没有可提交的代码变更补丁（repository-patch）")
+	// Only return an existing PR idempotently when this exact run already recorded one for this repo.
+	if actorUID == 0 {
+		for _, ev := range run.Events {
+			if ev.Type == "autonomy.pr_created" {
+				if existingURL := extractPRURLFromMessage(ev.Message); existingURL != "" && strings.Contains(strings.ToLower(existingURL), "/"+strings.ToLower(fr.FullPath)+"/") {
+					return domain.DeliveryMR{
+						RepositoryID: targetRC.RepositoryID,
+						Repository:   fr.Repo,
+						URL:          existingURL,
+						State:        "opened",
+					}, nil
+				}
+			}
+		}
 	}
 
 	candidates := []int64{actorUID, run.ExecutionContext.ResponsibleUserID}
@@ -215,28 +262,66 @@ func (d *deps) createGitHubPRFromRunPatchForRepo(ctx context.Context, runID stri
 			candidates = append(candidates, p.OwnerID)
 		}
 	}
-	gitUser, gitToken := d.resolveGitCredForHost(ctx, "github.com", candidates...)
+	gitUser, gitToken := d.resolveForgeCred(ctx, fr.Host, candidates...)
 	if strings.TrimSpace(gitToken) == "" {
-		return domain.DeliveryMR{}, errors.New("未找到可用的 GitHub 访问令牌，请先在「设置 -> Git 配置」中绑定 GitHub Token")
+		return domain.DeliveryMR{}, fmt.Errorf("未找到远端 Git 仓库 (%s) 的访问令牌，请先在「个人设置 -> Git 访问令牌」中为 %s 绑定个人访问令牌 (PAT)", fr.Host, fr.Host)
+	}
+	pushUser := forgeGitUsername(fr.Provider, gitUser)
+
+	prTitle := strings.TrimSpace(run.WorkflowSnapshot.Name)
+	if hasIssue && strings.TrimSpace(issue.Title) != "" {
+		prTitle = strings.TrimSpace(issue.Title)
+	}
+	if prTitle == "" && strings.TrimSpace(run.Input) != "" {
+		prTitle = strings.TrimSpace(run.Input)
+		if runes := []rune(prTitle); len(runes) > 72 {
+			prTitle = string(runes[:72]) + "…"
+		}
+	}
+	if prTitle == "" {
+		prTitle = "chore: automated delivery from Webuddy (" + run.ID + ")"
 	}
 
-	cloneURL := fmt.Sprintf("https://github.com/%s/%s.git", ghOwner, ghRepo)
-	env := gitAuthEnvForURL(cloneURL, gitUser, gitToken)
+	diff, diffTruncated := runUnifiedDiffStatus(run, targetRC.WorkspaceDir)
+	preferredBase := firstNonEmpty(strings.TrimSpace(targetRC.BaseBranch), strings.TrimSpace(targetRC.DefaultBranch), "main")
+	workBranch := strings.TrimSpace(targetRC.WorkBranch)
+	actualBase := preferredBase
+	branchReadyOnRemote := false
 
-	tmpDir, err := os.MkdirTemp("", "webuddy-gh-pr-*")
-	if err != nil {
-		return domain.DeliveryMR{}, fmt.Errorf("创建临时工作目录失败: %w", err)
-	}
-	defer os.RemoveAll(tmpDir)
-
-	opCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	opCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
 
-	preferredBase := strings.TrimSpace(targetRC.BaseBranch)
-	if preferredBase == "" {
-		preferredBase = strings.TrimSpace(targetRC.DefaultBranch)
+	// Path 1: If patch is missing or truncated while the workspace may still be live (e.g. right after coding),
+	// try pushing the live workspace branch directly.
+	if (strings.TrimSpace(diff) == "" || diffTruncated) && d.engine != nil && (run.IsWorkspace() || run.Status == "waiting" || run.Status == "failed" || run.Status == "running") {
+		var pushUID int64
+		for _, uid := range candidates {
+			if uid > 0 {
+				pushUID = uid
+				break
+			}
+		}
+		if pushUID > 0 {
+			if heads, pushErr := d.engine.PushConversationWorkspace(opCtx, run.ID, pushUID, firstNonEmpty(gitUser, "Webuddy Bot"), "webuddy-bot@webuddy.local", prTitle, ""); pushErr == nil {
+				for _, h := range heads {
+					matchesRepo := (targetRC.RepositoryID != "" && h.RepositoryID == targetRC.RepositoryID) ||
+						(targetRC.Name != "" && strings.EqualFold(h.Name, targetRC.Name)) ||
+						len(heads) == 1
+					if matchesRepo && strings.TrimSpace(h.WorkBranch) != "" {
+						workBranch = strings.TrimSpace(h.WorkBranch)
+						branchReadyOnRemote = true
+						break
+					}
+				}
+			}
+		}
 	}
 
+	remoteTarget := strings.TrimSpace(fr.CloneURL)
+	if gitTestRepoRewrite != nil {
+		remoteTarget = gitTestRepoRewrite(remoteTarget)
+	}
+	env := gitAuthEnvForURL(fr.CloneURL, pushUser, gitToken)
 	runGit := func(dir string, args ...string) (string, error) {
 		cmd := exec.CommandContext(opCtx, "git", args...)
 		if dir != "" {
@@ -253,100 +338,129 @@ func (d *deps) createGitHubPRFromRunPatchForRepo(ctx context.Context, runID stri
 		return strings.TrimSpace(out.String()), nil
 	}
 
-	repoDir := filepath.Join(tmpDir, "repo")
-	cloned := false
-	if preferredBase != "" {
-		if _, err := runGit("", "clone", "--depth", "20", "--branch", preferredBase, cloneURL, repoDir); err == nil {
-			cloned = true
-		} else {
-			_ = os.RemoveAll(repoDir)
-		}
-	}
-	if !cloned {
-		if _, err := runGit("", "clone", "--depth", "20", cloneURL, repoDir); err != nil {
-			return domain.DeliveryMR{}, fmt.Errorf("克隆 GitHub 仓库失败: %v", err)
-		}
-	}
-
-	actualBase, err := runGit(repoDir, "rev-parse", "--abbrev-ref", "HEAD")
-	if err != nil || actualBase == "" || actualBase == "HEAD" {
-		if preferredBase != "" {
-			actualBase = preferredBase
-		} else {
-			actualBase = "main"
-		}
-	}
-
-	workBranch := strings.TrimSpace(targetRC.WorkBranch)
-	autoGeneratedBranch := false
-	if workBranch == "" || workBranch == actualBase {
-		suffix := sanitizeRepoSlug(run.ID)
-		if len(suffix) > 20 {
-			suffix = suffix[len(suffix)-20:]
-		}
-		workBranch = "webuddy/pr-" + suffix
-		autoGeneratedBranch = true
-	}
-
-	// If continuing an existing work branch, fetch and build on top of remote HEAD so we never overwrite collaborators' commits.
-	reusedRemoteBranch := false
-	if !autoGeneratedBranch {
-		if _, fetchErr := runGit(repoDir, "fetch", "--depth", "20", "origin", workBranch); fetchErr == nil {
-			if _, coErr := runGit(repoDir, "checkout", "-B", workBranch, "FETCH_HEAD"); coErr == nil {
-				reusedRemoteBranch = true
+	// Path 2: Check whether the agent already committed and pushed a work branch ahead of base.
+	if !branchReadyOnRemote && strings.TrimSpace(diff) == "" {
+		if workBranch != "" && workBranch != preferredBase && remoteTarget != "" {
+			if lsOut, lsErr := runGit("", "ls-remote", "--heads", remoteTarget, workBranch, preferredBase); lsErr == nil && lsOut != "" {
+				var workSHA, baseSHA string
+				for _, line := range strings.Split(lsOut, "\n") {
+					fields := strings.Fields(line)
+					if len(fields) < 2 {
+						continue
+					}
+					switch fields[1] {
+					case "refs/heads/" + workBranch:
+						workSHA = fields[0]
+					case "refs/heads/" + preferredBase:
+						baseSHA = fields[0]
+					}
+				}
+				if workSHA != "" && workSHA != baseSHA {
+					branchReadyOnRemote = true
+				}
 			}
 		}
-	}
-	if !reusedRemoteBranch {
-		if _, err := runGit(repoDir, "checkout", "-B", workBranch); err != nil {
-			return domain.DeliveryMR{}, fmt.Errorf("创建工作分支 %s 失败: %v", workBranch, err)
+		if !branchReadyOnRemote {
+			return domain.DeliveryMR{}, errors.New("当前运行没有可提交的代码变更（既无 repository-patch 补丁，也未检测到已推送的工作分支改动）")
 		}
 	}
 
-	patchFile := filepath.Join(tmpDir, "changes.patch")
-	if err := os.WriteFile(patchFile, []byte(diff), 0o600); err != nil {
-		return domain.DeliveryMR{}, fmt.Errorf("写入补丁文件失败: %w", err)
-	}
+	// Path 3: Materialize repository-patch onto a clean clone and push to remote.
+	if !branchReadyOnRemote {
+		if diffTruncated {
+			return domain.DeliveryMR{}, errors.New("当前代码补丁超过 512KB 已被截断且运行工作区已回收，请在工作区仍保留时点击提交 PR，或下载补丁手工合入")
+		}
+		tmpDir, err := os.MkdirTemp("", "webuddy-forge-pr-*")
+		if err != nil {
+			return domain.DeliveryMR{}, fmt.Errorf("创建临时工作目录失败: %w", err)
+		}
+		defer os.RemoveAll(tmpDir)
 
-	if _, err := runGit(repoDir, "apply", "--3way", "--whitespace=nowarn", patchFile); err != nil {
-		if _, err2 := runGit(repoDir, "apply", "--whitespace=nowarn", patchFile); err2 != nil {
-			return domain.DeliveryMR{}, fmt.Errorf("应用代码补丁失败（基线可能已变更）: %v", err2)
+		repoDir := filepath.Join(tmpDir, "repo")
+		cloned := false
+		if preferredBase != "" {
+			if _, err := runGit("", "clone", "--depth", "20", "--branch", preferredBase, remoteTarget, repoDir); err == nil {
+				cloned = true
+			} else {
+				_ = os.RemoveAll(repoDir)
+			}
+		}
+		if !cloned {
+			if _, err := runGit("", "clone", "--depth", "20", remoteTarget, repoDir); err != nil {
+				return domain.DeliveryMR{}, fmt.Errorf("克隆远端 Git 仓库失败: %v", err)
+			}
+		}
+
+		if cur, err := runGit(repoDir, "rev-parse", "--abbrev-ref", "HEAD"); err == nil && cur != "" && cur != "HEAD" {
+			actualBase = cur
+		}
+
+		autoGeneratedBranch := false
+		if workBranch == "" || workBranch == actualBase {
+			suffix := sanitizeRepoSlug(run.ID)
+			if len(suffix) > 20 {
+				suffix = suffix[len(suffix)-20:]
+			}
+			workBranch = "webuddy/pr-" + suffix
+			autoGeneratedBranch = true
+		}
+
+		reusedRemoteBranch := false
+		if !autoGeneratedBranch {
+			if _, fetchErr := runGit(repoDir, "fetch", "--depth", "20", "origin", workBranch); fetchErr == nil {
+				if _, coErr := runGit(repoDir, "checkout", "-B", workBranch, "FETCH_HEAD"); coErr == nil {
+					reusedRemoteBranch = true
+				}
+			}
+		}
+		if !reusedRemoteBranch {
+			if _, err := runGit(repoDir, "checkout", "-B", workBranch); err != nil {
+				return domain.DeliveryMR{}, fmt.Errorf("创建工作分支 %s 失败: %v", workBranch, err)
+			}
+		}
+
+		patchFile := filepath.Join(tmpDir, "changes.patch")
+		if err := os.WriteFile(patchFile, []byte(diff), 0o600); err != nil {
+			return domain.DeliveryMR{}, fmt.Errorf("写入补丁文件失败: %w", err)
+		}
+
+		if _, err := runGit(repoDir, "apply", "--3way", "--whitespace=nowarn", patchFile); err != nil {
+			if _, err2 := runGit(repoDir, "apply", "--whitespace=nowarn", patchFile); err2 != nil {
+				return domain.DeliveryMR{}, fmt.Errorf("应用代码补丁失败（基线可能已变更）: %v", err2)
+			}
+		}
+
+		_, _ = runGit(repoDir, "config", "user.name", "Webuddy Bot")
+		_, _ = runGit(repoDir, "config", "user.email", "webuddy-bot@users.noreply.github.com")
+		if _, err := runGit(repoDir, "add", "-A"); err != nil {
+			return domain.DeliveryMR{}, fmt.Errorf("暂存变更失败: %v", err)
+		}
+		statusOut, _ := runGit(repoDir, "status", "--porcelain")
+		if strings.TrimSpace(statusOut) == "" {
+			return domain.DeliveryMR{}, errors.New("补丁中的变更已存在于目标基线分支，无需重复提交")
+		}
+
+		commitMsg := prTitle + "\n\nDelivered by Webuddy Run " + run.ID
+		if _, err := runGit(repoDir, "commit", "-m", commitMsg); err != nil {
+			return domain.DeliveryMR{}, fmt.Errorf("提交 Git 变更失败: %v", err)
+		}
+
+		pushArgs := []string{"push", "origin", "HEAD:refs/heads/" + workBranch}
+		if autoGeneratedBranch {
+			pushArgs = []string{"push", "--force-with-lease", "origin", "HEAD:refs/heads/" + workBranch}
+		}
+		if _, err := runGit(repoDir, pushArgs...); err != nil {
+			return domain.DeliveryMR{}, fmt.Errorf("推送分支 %s 到远端仓库失败: %v", workBranch, err)
 		}
 	}
 
-	_, _ = runGit(repoDir, "config", "user.name", "Webuddy Bot")
-	_, _ = runGit(repoDir, "config", "user.email", "webuddy-bot@users.noreply.github.com")
-	if _, err := runGit(repoDir, "add", "-A"); err != nil {
-		return domain.DeliveryMR{}, fmt.Errorf("暂存变更失败: %v", err)
-	}
-	statusOut, _ := runGit(repoDir, "status", "--porcelain")
-	if strings.TrimSpace(statusOut) == "" {
-		return domain.DeliveryMR{}, errors.New("补丁中的变更已存在于目标基线分支，无需重复提交")
+	if workBranch == "" || workBranch == actualBase {
+		return domain.DeliveryMR{}, fmt.Errorf("工作分支与目标分支相同 (%s)，无法创建 PR", actualBase)
 	}
 
-	prTitle := strings.TrimSpace(run.WorkflowSnapshot.Name)
-	if hasIssue && strings.TrimSpace(issue.Title) != "" {
-		prTitle = strings.TrimSpace(issue.Title)
-	}
-	if prTitle == "" {
-		prTitle = "chore: automated delivery from Webuddy SOP (" + run.ID + ")"
-	}
-	commitMsg := prTitle + "\n\nDelivered by Webuddy Run " + run.ID
-	if _, err := runGit(repoDir, "commit", "-m", commitMsg); err != nil {
-		return domain.DeliveryMR{}, fmt.Errorf("提交 Git 变更失败: %v", err)
-	}
-
-	pushArgs := []string{"push", "origin", "HEAD:refs/heads/" + workBranch}
-	if autoGeneratedBranch {
-		pushArgs = []string{"push", "--force-with-lease", "origin", "HEAD:refs/heads/" + workBranch}
-	}
-	if _, err := runGit(repoDir, pushArgs...); err != nil {
-		return domain.DeliveryMR{}, fmt.Errorf("推送分支 %s 到 GitHub 失败: %v", workBranch, err)
-	}
-
-	prBody := fmt.Sprintf("## Webuddy 自动化交付 PR\n\n- **关联运行**: `%s`\n- **SOP 流程**: %s\n- **源分支**: `%s` → `%s`\n",
+	prBody := fmt.Sprintf("## Webuddy 自动化交付 PR\n\n- **关联运行**: `%s`\n- **流程 / 模式**: %s\n- **源分支**: `%s` → `%s`\n",
 		run.ID,
-		strings.TrimSpace(run.WorkflowSnapshot.Name),
+		firstNonEmpty(strings.TrimSpace(run.WorkflowSnapshot.Name), strings.TrimSpace(run.Kind)),
 		workBranch,
 		actualBase,
 	)
@@ -354,26 +468,49 @@ func (d *deps) createGitHubPRFromRunPatchForRepo(ctx context.Context, runID stri
 		prBody += fmt.Sprintf("- **关联需求**: #%d %s\n", issue.Number, strings.TrimSpace(issue.Title))
 	}
 
-	prNum, prURL, prState, err := openOrFindGitHubPullRequest(opCtx, gitToken, ghOwner, ghRepo, prTitle, prBody, workBranch, actualBase)
-	if err != nil {
-		return domain.DeliveryMR{}, err
-	}
-
-	mr := domain.DeliveryMR{
-		RepositoryID: targetRC.RepositoryID,
-		Repository:   ghRepo,
-		Project:      "github:" + ghOwner + "/" + ghRepo,
-		IID:          prNum,
-		URL:          prURL,
-		State:        prState,
-		TargetBranch: actualBase,
+	var mr domain.DeliveryMR
+	if fr.Provider == "github" {
+		ghAPIBase := strings.TrimRight(githubAPIBase, "/")
+		if !strings.EqualFold(fr.Host, "github.com") {
+			ghAPIBase = fr.Origin + "/api/v3"
+		}
+		if strings.TrimSpace(forgeTestAPIBase) != "" {
+			ghAPIBase = strings.TrimRight(strings.TrimSpace(forgeTestAPIBase), "/")
+		}
+		prNum, prURL, prState, perr := openOrFindGitHubPullRequest(opCtx, ghAPIBase, gitToken, fr.Owner, fr.Repo, prTitle, prBody, workBranch, actualBase)
+		if perr != nil {
+			return domain.DeliveryMR{}, perr
+		}
+		mr = domain.DeliveryMR{
+			RepositoryID: targetRC.RepositoryID,
+			Repository:   fr.Repo,
+			Project:      "github:" + fr.FullPath,
+			IID:          prNum,
+			URL:          prURL,
+			State:        prState,
+			TargetBranch: actualBase,
+		}
+	} else {
+		createdMR, perr := forgeCreateOrFindPR(opCtx, fr, pushUser, gitToken, workBranch, actualBase, prTitle, prBody)
+		if perr != nil {
+			return domain.DeliveryMR{}, perr
+		}
+		createdMR.RepositoryID = targetRC.RepositoryID
+		createdMR.Repository = fr.Repo
+		if createdMR.Project == "" {
+			createdMR.Project = fr.FullPath
+		}
+		if createdMR.TargetBranch == "" {
+			createdMR.TargetBranch = actualBase
+		}
+		mr = createdMR
 	}
 
 	if hasIssue {
 		list := issue.DeliveryMRList()
 		replaced := false
 		for idx := range list {
-			if list[idx].URL == mr.URL || list[idx].Project == mr.Project {
+			if list[idx].URL == mr.URL || (list[idx].Project != "" && list[idx].Project == mr.Project) {
 				list[idx] = mr
 				replaced = true
 				break
@@ -389,7 +526,7 @@ func (d *deps) createGitHubPRFromRunPatchForRepo(ctx context.Context, runID stri
 		}
 		issue.AppendOperation(domain.IssueOperation{
 			ActorUserID: actorUID,
-			Action:      "create_github_pr",
+			Action:      "create_pr",
 			Detail:      mr.URL,
 		})
 		_ = d.repo.PutIssue(issue)
@@ -398,8 +535,11 @@ func (d *deps) createGitHubPRFromRunPatchForRepo(ctx context.Context, runID stri
 	return mr, nil
 }
 
-func openOrFindGitHubPullRequest(ctx context.Context, token, owner, repo, title, body, headBranch, baseBranch string) (int, string, string, error) {
-	apiBase := "https://api.github.com"
+func openOrFindGitHubPullRequest(ctx context.Context, apiBase, token, owner, repo, title, body, headBranch, baseBranch string) (int, string, string, error) {
+	if strings.TrimSpace(apiBase) == "" {
+		apiBase = "https://api.github.com"
+	}
+	apiBase = strings.TrimRight(apiBase, "/")
 	payload, _ := json.Marshal(map[string]any{
 		"title": title,
 		"body":  body,
@@ -555,68 +695,124 @@ func (h *runsHandlers) mergeGitHubPR(c *gin.Context) {
 	if prURL == "" {
 		for _, ev := range run.Events {
 			if ev.Type == "autonomy.pr_created" {
-				if idx := strings.Index(ev.Message, "https://github.com/"); idx >= 0 {
-					prURL = strings.TrimSpace(ev.Message[idx:])
+				if foundURL := extractPRURLFromMessage(ev.Message); foundURL != "" {
+					prURL = foundURL
 					break
 				}
 			}
 		}
 	}
-	u, err := url.Parse(prURL)
-	if err != nil || !strings.Contains(strings.ToLower(u.Host), "github.com") {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "当前运行没有可合入的 GitHub PR"})
+	ref, okRef := parseForgePRURL(prURL)
+	if !okRef || ref.Host == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "当前运行没有可合入的远端 PR/MR"})
 		return
 	}
-	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
-	if len(parts) < 4 || parts[2] != "pull" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "GitHub PR 地址格式无效: " + prURL})
-		return
-	}
-	owner, repoName, prNum := parts[0], parts[1], parts[3]
+	prNum := ref.Number
 	candidates := []int64{user.ID, run.ExecutionContext.ResponsibleUserID}
 	if pid != "" {
 		if p, ok := h.repo.Project(pid); ok && p.OwnerID > 0 {
 			candidates = append(candidates, p.OwnerID)
 		}
 	}
-	_, gitToken := h.deps.resolveGitCredForHost(c.Request.Context(), "github.com", candidates...)
+	gitUser, gitToken := h.deps.resolveForgeCred(c.Request.Context(), ref.Host, candidates...)
 	if strings.TrimSpace(gitToken) == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "未找到可用的 GitHub 访问令牌，请先在个人配置中绑定 GitHub Token"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("未找到 %s 的访问令牌，请在「个人设置 -> Git 访问令牌」绑定 PAT", ref.Host)})
 		return
 	}
-	apiBase := "https://api.github.com"
-	if !strings.EqualFold(u.Host, "github.com") {
-		apiBase = "https://" + u.Host + "/api/v3"
-	}
-	bodyBytes, _ := json.Marshal(map[string]any{"merge_method": "merge"})
-	req, err := http.NewRequestWithContext(c.Request.Context(), http.MethodPut, fmt.Sprintf("%s/repos/%s/%s/pulls/%s/merge", apiBase, owner, repoName, prNum), bytes.NewReader(bodyBytes))
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-		return
-	}
-	req.Header.Set("Authorization", "Bearer "+gitToken)
-	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		c.JSON(http.StatusBadGateway, gin.H{"error": "请求 GitHub Merge API 失败: " + err.Error()})
-		return
-	}
-	defer resp.Body.Close()
-	respRaw, _ := io.ReadAll(io.LimitReader(resp.Body, 32*1024))
-	var mergeResp struct {
-		Merged  bool   `json:"merged"`
-		Message string `json:"message"`
-	}
-	_ = json.Unmarshal(respRaw, &mergeResp)
-	if resp.StatusCode != http.StatusOK && !strings.Contains(strings.ToLower(mergeResp.Message), "already merged") {
-		msg := strings.TrimSpace(mergeResp.Message)
-		if msg == "" {
-			msg = fmt.Sprintf("HTTP %d", resp.StatusCode)
+
+	releaseURL := ""
+	releaseTag := strings.TrimSpace(reqBody.ReleaseTag)
+	releaseErr := ""
+	if ref.Provider == "github" {
+		apiBase := "https://api.github.com"
+		if !strings.EqualFold(ref.Host, "github.com") {
+			apiBase = ref.Origin + "/api/v3"
 		}
-		c.JSON(http.StatusBadRequest, gin.H{"error": "合并 GitHub PR 失败: " + msg})
-		return
+		if strings.TrimSpace(forgeTestAPIBase) != "" {
+			apiBase = strings.TrimRight(strings.TrimSpace(forgeTestAPIBase), "/")
+		}
+		bodyBytes, _ := json.Marshal(map[string]any{"merge_method": "merge"})
+		req, err := http.NewRequestWithContext(c.Request.Context(), http.MethodPut, fmt.Sprintf("%s/repos/%s/%s/pulls/%s/merge", apiBase, ref.Owner, ref.Repo, prNum), bytes.NewReader(bodyBytes))
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			return
+		}
+		req.Header.Set("Authorization", "Bearer "+gitToken)
+		req.Header.Set("Accept", "application/vnd.github+json")
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			c.JSON(http.StatusBadGateway, gin.H{"error": "请求 GitHub Merge API 失败: " + err.Error()})
+			return
+		}
+		defer resp.Body.Close()
+		respRaw, _ := io.ReadAll(io.LimitReader(resp.Body, 32*1024))
+		var mergeResp struct {
+			Merged  bool   `json:"merged"`
+			Message string `json:"message"`
+		}
+		_ = json.Unmarshal(respRaw, &mergeResp)
+		if resp.StatusCode != http.StatusOK && !strings.Contains(strings.ToLower(mergeResp.Message), "already merged") {
+			msg := strings.TrimSpace(mergeResp.Message)
+			if msg == "" {
+				msg = fmt.Sprintf("HTTP %d", resp.StatusCode)
+			}
+			c.JSON(http.StatusBadRequest, gin.H{"error": "合并 GitHub PR 失败: " + msg})
+			return
+		}
+		if reqBody.AutoRelease || releaseTag != "" {
+			if releaseTag == "" {
+				releaseTag = fmt.Sprintf("v%s-pr%s", time.Now().UTC().Format("20060102.1504"), prNum)
+			}
+			relTitle := strings.TrimSpace(reqBody.ReleaseName)
+			if relTitle == "" {
+				if hasIssue && strings.TrimSpace(issue.Title) != "" {
+					relTitle = fmt.Sprintf("%s (%s)", releaseTag, strings.TrimSpace(issue.Title))
+				} else {
+					relTitle = fmt.Sprintf("Release %s (PR #%s)", releaseTag, prNum)
+				}
+			}
+			relPayload := map[string]any{
+				"tag_name":               releaseTag,
+				"name":                   relTitle,
+				"generate_release_notes": true,
+			}
+			if baseBr := strings.TrimSpace(run.Repository.BaseBranch); baseBr != "" {
+				relPayload["target_commitish"] = baseBr
+			}
+			relBytes, _ := json.Marshal(relPayload)
+			relReq, rErr := http.NewRequestWithContext(c.Request.Context(), http.MethodPost, fmt.Sprintf("%s/repos/%s/%s/releases", apiBase, ref.Owner, ref.Repo), bytes.NewReader(relBytes))
+			if rErr == nil {
+				relReq.Header.Set("Authorization", "Bearer "+gitToken)
+				relReq.Header.Set("Accept", "application/vnd.github+json")
+				relReq.Header.Set("Content-Type", "application/json")
+				relReq.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+				if relResp, doErr := http.DefaultClient.Do(relReq); doErr == nil {
+					relRaw, _ := io.ReadAll(io.LimitReader(relResp.Body, 32*1024))
+					relResp.Body.Close()
+					var relObj struct {
+						HTMLURL string `json:"html_url"`
+						Message string `json:"message"`
+					}
+					_ = json.Unmarshal(relRaw, &relObj)
+					if relResp.StatusCode == http.StatusCreated && strings.TrimSpace(relObj.HTMLURL) != "" {
+						releaseURL = strings.TrimSpace(relObj.HTMLURL)
+						h.engine.AppendRunEventIfGeneration(runID, "", 0, "autonomy.release_created", "🚀 已自动创建 GitHub Release "+releaseTag+"："+releaseURL)
+					} else {
+						releaseErr = firstNonEmpty(strings.TrimSpace(relObj.Message), fmt.Sprintf("HTTP %d", relResp.StatusCode))
+					}
+				} else {
+					releaseErr = doErr.Error()
+				}
+			}
+		}
+	} else {
+		mergeTitle := firstNonEmpty(strings.TrimSpace(issue.Title), strings.TrimSpace(run.WorkflowSnapshot.Name), "Webuddy PR #"+prNum)
+		if merr := forgeMergePRByRef(c.Request.Context(), ref, forgeGitUsername(ref.Provider, gitUser), gitToken, mergeTitle, ""); merr != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": merr.Error()})
+			return
+		}
 	}
 	if hasIssue {
 		updatedMRs := make([]domain.DeliveryMR, 0, len(issue.DeliveryMRs)+1)
@@ -633,57 +829,7 @@ func (h *runsHandlers) mergeGitHubPR(c *gin.Context) {
 		}
 		_ = h.repo.MarkIssueDeliveredFromSOPMRs(issue.ID, updatedMRs, time.Now().UTC())
 	}
-	h.engine.AppendRunEventIfGeneration(runID, "", 0, "autonomy.pr_merged", "✅ 已在 Webuddy 站内一键合入 GitHub PR #"+prNum+"，并自动触发知识库增量同步："+prURL)
-
-	releaseURL := ""
-	releaseTag := strings.TrimSpace(reqBody.ReleaseTag)
-	releaseErr := ""
-	if reqBody.AutoRelease || releaseTag != "" {
-		if releaseTag == "" {
-			releaseTag = fmt.Sprintf("v%s-pr%s", time.Now().UTC().Format("20060102.1504"), prNum)
-		}
-		relTitle := strings.TrimSpace(reqBody.ReleaseName)
-		if relTitle == "" {
-			if hasIssue && strings.TrimSpace(issue.Title) != "" {
-				relTitle = fmt.Sprintf("%s (%s)", releaseTag, strings.TrimSpace(issue.Title))
-			} else {
-				relTitle = fmt.Sprintf("Release %s (PR #%s)", releaseTag, prNum)
-			}
-		}
-		relPayload := map[string]any{
-			"tag_name":               releaseTag,
-			"name":                   relTitle,
-			"generate_release_notes": true,
-		}
-		if baseBr := strings.TrimSpace(run.Repository.BaseBranch); baseBr != "" {
-			relPayload["target_commitish"] = baseBr
-		}
-		relBytes, _ := json.Marshal(relPayload)
-		relReq, rErr := http.NewRequestWithContext(c.Request.Context(), http.MethodPost, fmt.Sprintf("%s/repos/%s/%s/releases", apiBase, owner, repoName), bytes.NewReader(relBytes))
-		if rErr == nil {
-			relReq.Header.Set("Authorization", "Bearer "+gitToken)
-			relReq.Header.Set("Accept", "application/vnd.github+json")
-			relReq.Header.Set("Content-Type", "application/json")
-			relReq.Header.Set("X-GitHub-Api-Version", "2022-11-28")
-			if relResp, doErr := http.DefaultClient.Do(relReq); doErr == nil {
-				relRaw, _ := io.ReadAll(io.LimitReader(relResp.Body, 32*1024))
-				relResp.Body.Close()
-				var relObj struct {
-					HTMLURL string `json:"html_url"`
-					Message string `json:"message"`
-				}
-				_ = json.Unmarshal(relRaw, &relObj)
-				if relResp.StatusCode == http.StatusCreated && strings.TrimSpace(relObj.HTMLURL) != "" {
-					releaseURL = strings.TrimSpace(relObj.HTMLURL)
-					h.engine.AppendRunEventIfGeneration(runID, "", 0, "autonomy.release_created", "🚀 已自动创建 GitHub Release "+releaseTag+"："+releaseURL)
-				} else {
-					releaseErr = firstNonEmpty(strings.TrimSpace(relObj.Message), fmt.Sprintf("HTTP %d", relResp.StatusCode))
-				}
-			} else {
-				releaseErr = doErr.Error()
-			}
-		}
-	}
+	h.engine.AppendRunEventIfGeneration(runID, "", 0, "autonomy.pr_merged", "✅ 已在 Webuddy 站内一键合入 PR #"+prNum+"，并自动触发知识库增量同步："+prURL)
 
 	if pid != "" {
 		_ = h.deps.startAsyncKBBatchUpdate("pr-merge-sync", pid, 3, "", false)
@@ -893,7 +1039,7 @@ func (h *runsHandlers) revertGitHubPR(c *gin.Context) {
 	}
 	prTitle := fmt.Sprintf("Revert #%s: %s", prNum, firstNonEmpty(strings.TrimSpace(prInfo.Title), "Webuddy delivery"))
 	prBody := fmt.Sprintf("由 Webuddy 控制面一键发起的回滚 PR，用于撤销已合入的 PR #%s（`%s`）。", prNum, prInfo.MergeCommitSHA)
-	newNum, newURL, _, perr := openOrFindGitHubPullRequest(c.Request.Context(), gitToken, owner, repoName, prTitle, prBody, revertBranch, baseBranch)
+	newNum, newURL, _, perr := openOrFindGitHubPullRequest(c.Request.Context(), apiBase, gitToken, owner, repoName, prTitle, prBody, revertBranch, baseBranch)
 	if perr != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": perr.Error()})
 		return

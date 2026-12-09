@@ -1267,24 +1267,48 @@ function runModeChipHTML(r,wf){if(r?.kind==='workspace')return '<span class="run
   return `<span class="run-meta-chip">SOP v${wf.version||1}</span>`;
 }
 
+function isRemoteForgeRepo(rc){
+  if(!rc)return false;
+  const p=String(rc.provider||'').toLowerCase();
+  if(['github','gitee','gitlab','gitea','gitbucket','bitbucket','bitbucket_server'].includes(p))return true;
+  const gf=String(rc.gongfengProjectId||'');
+  if(gf.startsWith('github:')||gf.startsWith('gitee:')||gf.startsWith('gitlab:'))return true;
+  const u=String(rc.cloneUrl||rc.webUrl||'').trim();
+  if(!/^https?:\/\//i.test(u))return false;
+  try{
+    const h=new URL(u).hostname.toLowerCase();
+    return !['localhost','127.0.0.1','0.0.0.0','::1','git.example.com','unfamiliar.example.org'].includes(h);
+  }catch(_){return false}
+}
+function extractPRURLFromText(text){
+  const m=String(text||'').match(/https?:\/\/[^\s<>"')]+\/(?:pull|pulls|pull-requests|-\/merge_requests|merge_requests)\/\d+(?:[/?#][^\s<>"')]*)?/);
+  return m?m[0]:'';
+}
+function extractPRNumber(url){
+  const m=String(url||'').match(/(?:pull|pulls|pull-requests|merge_requests)\/(\d+)/);
+  return m?m[1]:'';
+}
 function runGitHubPRControlHTML(r,ctx){
-  if(!r||r.kind==='workspace')return '';
+  if(!r)return '';
   const pid=r.workflowSnapshot?.projectId||r.executionContext?.projectId||ctx?.project?.id||'';
   const rcs=[...(r.repositories||[]),...(r.repository?[r.repository]:[])];
   const projRepos=(state.data.repositories||[]).filter(x=>pid&&x.projectId===pid);
-  const isGH=rcs.some(rc=>rc&&(rc.provider==='github'||String(rc.gongfengProjectId||'').startsWith('github:')||String(rc.cloneUrl||rc.webUrl||'').includes('github.com/')))||projRepos.some(x=>x.provider==='github'||String(x.gongfengProjectId||'').startsWith('github:')||String(x.cloneUrl||x.webUrl||'').includes('github.com/'));
-  if(!isGH)return '';
-  const cachedUrl=(state.runPRUrls&&state.runPRUrls[r.id])||ctx?.issue?.deliveryMrUrl||'';
-  if(cachedUrl&&cachedUrl.includes('/pull/')){
-    const prNo=cachedUrl.split('/pull/')[1]?.split(/[?#]/)[0]||'';
-    return `<a class="button primary small" href="${escapeHTML(cachedUrl)}" target="_blank" rel="noopener" data-github-pr-link>${window.wbIcon?wbIcon('external-link',13):''} 查看 GitHub PR${prNo?' #'+escapeHTML(prNo):''}</a>`;
+  const hasRemoteForge=[...rcs,...projRepos].some(isRemoteForgeRepo);
+  if(!hasRemoteForge)return '';
+  const evPR=extractPRURLFromText([...(r.events||[])].reverse().find(e=>e.type==='autonomy.pr_created')?.message||'');
+  const cachedUrl=(state.runPRUrls&&state.runPRUrls[r.id])||evPR||ctx?.issue?.deliveryMrUrl||'';
+  const prNo=extractPRNumber(cachedUrl);
+  if(cachedUrl&&prNo){
+    return `<a class="button primary small" href="${escapeHTML(cachedUrl)}" target="_blank" rel="noopener" data-github-pr-link>${window.wbIcon?wbIcon('external-link',13):''} 查看 PR #${escapeHTML(prNo)}</a>`;
   }
   const hasPatch=(r.artifacts||[]).some(a=>a&&(a.name==='repository-patch'||String(a.path||'').endsWith('.patch')||String(a.name||'').endsWith('.patch')));
-  if(!hasPatch||!['succeeded','failed','waiting'].includes(r.status))return '';
-  return `<button type="button" class="button primary small" data-create-github-pr="${escapeHTML(r.id)}">${window.wbIcon?wbIcon('git-pull-request',13):''} 推送分支并创建 GitHub PR</button>`;
+  const hasWorkBranch=rcs.some(rc=>Boolean(String(rc?.workBranch||'').trim()));
+  const canCreate=r.kind==='workspace'||((hasPatch||hasWorkBranch)&&['succeeded','failed','waiting'].includes(r.status));
+  if(!canCreate)return '';
+  return `<button type="button" class="button primary small" data-create-github-pr="${escapeHTML(r.id)}">${window.wbIcon?wbIcon('git-pull-request',13):''} 推送分支并创建 PR</button>`;
 }
 async function createRunGitHubPR(runId,btn){
-  if(!runId||btn?.disabled)return;
+  if(!runId||btn?.disabled)return false;
   const orig=btn?btn.textContent:'';
   if(btn){btn.disabled=true;btn.textContent='正在推送并创建 PR…'}
   try{
@@ -1294,27 +1318,30 @@ async function createRunGitHubPR(runId,btn){
       state.runPRUrls=state.runPRUrls||{};
       state.runPRUrls[runId]=url;
       try{state.data.issues=await api('/api/issues',{silent:true})}catch(_){}
-      toast(`GitHub PR 创建成功：${url}`,'ok');
+      await refreshRuns(true).catch(()=>{});
+      toast(`PR 创建成功：${url}`,'ok');
       if(state.activeRun?.id===runId)renderRunDetail(state.activeRun);
-      return;
+      return true;
     }
     toast('已完成推送','ok');
+    return true;
   }catch(err){
     await Promise.all([refreshIssues(),refreshRuns(true)]).catch(()=>{});
     if(state.activeRun?.id===runId)showRunDetail(runId);
-    toast(err?.message||'创建 GitHub PR 失败','err');
+    toast(err?.message||'创建 PR 失败','err');
     if(btn){btn.disabled=false;btn.textContent=orig}
+    return false;
   }
 }
 async function mergeRunGitHubPR(runId,btn,withRelease=false){
-  if(!runId||btn?.disabled)return;
+  if(!runId||btn?.disabled)return false;
   let releaseTag='';
   if(withRelease){
     const input=await afPrompt({title:'合入 PR 并自动发版（可选 Tag）',message:'确认合入 PR 并自动创建 GitHub Release（自动生成 Release Notes）？留空则自动生成时间戳版本号（如 v20261204-prX）：',defaultValue:''});
-    if(input===null||input===undefined)return;
+    if(input===null||input===undefined)return false;
     releaseTag=String(input||'').trim();
   }else{
-    if(!await afConfirm({title:'一键合入 GitHub PR',message:'确认将此 PR 合入基线分支，并自动同步触发知识库增量更新？（仅合入，不自动打版本 Tag）',confirmText:'确认合并并同步知识库'}))return;
+    if(!await afConfirm({title:'一键合入 PR',message:'确认将此 PR 合入基线分支，并自动同步触发知识库增量更新？（仅合入，不自动打版本 Tag）',confirmText:'确认合并并同步知识库'}))return false;
   }
   const orig=btn?btn.textContent:'';
   if(btn){btn.disabled=true;btn.textContent=withRelease?'正在合并并发版…':'正在合并 PR…'}
@@ -1329,7 +1356,7 @@ async function mergeRunGitHubPR(runId,btn,withRelease=false){
         if(!force){
           if(typeof switchView==='function')switchView('codereview');
           if(btn){btn.disabled=false;btn.textContent=orig}
-          return;
+          return false;
         }
         res=await api(`/api/runs/${encodeURIComponent(runId)}/merge-pr`,{method:'POST',body:JSON.stringify({autoRelease:!!withRelease,releaseTag,forceMerge:true})});
       }else{
@@ -1338,14 +1365,21 @@ async function mergeRunGitHubPR(runId,btn,withRelease=false){
     }
     if(res?.releaseUrl)toast(`已合入 PR #${res?.prNumber||''} 并自动发布 ${res?.releaseTag||''}！`,'ok');
     else if(withRelease&&res?.releaseErr)toast(`PR #${res?.prNumber||''} 已合入，但自动发版跳过：${res.releaseErr}`,'ok');
-    else toast(`已合入 GitHub PR #${res?.prNumber||''}，并已触发知识库增量更新`,'ok');
+    else toast(`已合入 PR #${res?.prNumber||''}，并已触发知识库增量更新`,'ok');
     await Promise.all([refreshIssues(),refreshRuns(true)]).catch(()=>{});
     if(state.activeRun?.id===runId)showRunDetail(runId);
+    return true;
   }catch(err){
-    toast(err?.message||'合并 GitHub PR 失败','err');
+    toast(err?.message||'合并 PR 失败','err');
     if(btn){btn.disabled=false;btn.textContent=orig}
+    return false;
   }
 }
+window.isRemoteForgeRepo=isRemoteForgeRepo;
+window.extractPRURLFromText=extractPRURLFromText;
+window.extractPRNumber=extractPRNumber;
+window.createRunPR=createRunGitHubPR;
+window.mergeRunPR=mergeRunGitHubPR;
 async function revertRunGitHubPR(runId,btn){
   if(!runId||btn?.disabled)return;
   if(!await afConfirm({title:'一键创建回滚 PR（后悔药）',message:'确认基于已合入的提交自动生成 Revert 分支并创建 GitHub 回滚 PR？（仅创建 PR，由你审阅后决定是否合入）',confirmText:'创建回滚 PR'}))return;
@@ -1421,27 +1455,32 @@ function deliveryReviewSummaryCardHTML(r,ctx,runProject){
   const prRevertedEv=[...events].reverse().find(e=>e.type==='autonomy.pr_reverted');
   const releaseCreatedEv=[...events].reverse().find(e=>e.type==='autonomy.release_created');
   const prFailedEv=[...events].reverse().find(e=>e.type==='autonomy.pr_failed');
-  const evPrUrl=prCreatedEv?.message?.match(/https:\/\/github\.com\/[^\s]+/)?.[0]||'';
-  const revertPrUrl=prRevertedEv?.message?.match(/https:\/\/github\.com\/[^\s]+/)?.[0]||'';
+  const evPrUrl=extractPRURLFromText(prCreatedEv?.message||'');
+  const revertPrUrl=extractPRURLFromText(prRevertedEv?.message||'');
   const releaseUrl=releaseCreatedEv?.message?.match(/https:\/\/github\.com\/[^\s]+/)?.[0]||'';
   const prUrl=String(evPrUrl||issue?.deliveryMrUrl||(issue?.deliveryMrs||[])[0]?.url||'').trim();
   const isHttpPR=/^https?:\/\//i.test(prUrl);
   const prMerged=Boolean(prMergedEv||issue?.deliveryState==='merged'||(issue?.deliveryMrs||[]).some(m=>m.state==='merged'));
-  const prNum=prUrl.match(/\/pull\/(\d+)/)?.[1]||'';
-  const isGitHubRepo=r.repository?.provider==='github'||String(r.repository?.cloneUrl||'').includes('github.com');
+  const prNum=extractPRNumber(prUrl);
+  const pid=r.workflowSnapshot?.projectId||r.executionContext?.projectId||runProject?.id||'';
+  const rcs=[...(r.repositories||[]),...(r.repository?[r.repository]:[])];
+  const projRepos=(state.data.repositories||[]).filter(x=>pid&&x.projectId===pid);
+  const hasRemoteForge=[...rcs,...projRepos].some(isRemoteForgeRepo);
+  const isGitHubPR=prUrl.includes('github.com/');
   const hasNonEmptyPatch=Boolean(patchArtifact&&(Number(patchArtifact.size)||0)>32);
+  const hasWorkBranch=rcs.some(rc=>Boolean(String(rc?.workBranch||'').trim()));
   const prFailed=!isHttpPR&&!!prFailedEv;
   const releaseBadge=releaseUrl?`<a class="button ghost small" href="${escapeHTML(releaseUrl)}" target="_blank" rel="noopener noreferrer">${window.wbIcon?wbIcon('tag',13):''} 查看已发版 Release</a>`:'';
-  const revertAction=revertPrUrl
+  const revertAction=!isGitHubPR?'':(revertPrUrl
     ? `<a class="button ghost small" href="${escapeHTML(revertPrUrl)}" target="_blank" rel="noopener noreferrer">${window.wbIcon?wbIcon('rotate-ccw',13):''} 查看回滚 PR</a>`
-    : `<button type="button" class="button ghost small" data-revert-github-pr="${escapeHTML(r.id)}" title="若合并上线后发现问题，一键生成 Revert PR 回滚">${window.wbIcon?wbIcon('rotate-ccw',13):''} 一键回滚 PR</button>`;
+    : `<button type="button" class="button ghost small" data-revert-github-pr="${escapeHTML(r.id)}" title="若合并上线后发现问题，一键生成 Revert PR 回滚">${window.wbIcon?wbIcon('rotate-ccw',13):''} 一键回滚 PR</button>`);
   const prAction=isHttpPR
-    ? (`<a class="button ${prMerged?'ghost':'primary'} small" href="${escapeHTML(prUrl)}" target="_blank" rel="noopener noreferrer">${window.wbIcon?wbIcon('external-link',13):''} ${prMerged?'查看已合入 PR':'查看并审阅 GitHub PR'}${prNum?' #'+escapeHTML(prNum):''}</a>`
+    ? (`<a class="button ${prMerged?'ghost':'primary'} small" href="${escapeHTML(prUrl)}" target="_blank" rel="noopener noreferrer">${window.wbIcon?wbIcon('external-link',13):''} ${prMerged?'查看已合入 PR':'查看并审阅 PR'}${prNum?' #'+escapeHTML(prNum):''}</a>`
       + (!prMerged
-        ? `<button type="button" class="button primary small" data-merge-github-pr="${escapeHTML(r.id)}">${window.wbIcon?wbIcon('git-merge',13):''} 一键合入 PR${prNum?' #'+escapeHTML(prNum):''}</button><button type="button" class="button ghost small" data-merge-release-pr="${escapeHTML(r.id)}" title="可选功能：合入 PR 后自动创建 GitHub Release 并生成版本说明">${window.wbIcon?wbIcon('tag',13):''} 合入并自动发版</button>`
+        ? `<button type="button" class="button primary small" data-merge-github-pr="${escapeHTML(r.id)}">${window.wbIcon?wbIcon('git-merge',13):''} 一键合入 PR${prNum?' #'+escapeHTML(prNum):''}</button>`+(isGitHubPR?`<button type="button" class="button ghost small" data-merge-release-pr="${escapeHTML(r.id)}" title="可选功能：合入 PR 后自动创建 GitHub Release 并生成版本说明">${window.wbIcon?wbIcon('tag',13):''} 合入并自动发版</button>`:'')
         : `<span class="callout-badge" style="background:#059669;color:#fff">${window.wbIcon?wbIcon('git-merge',12):''} PR 已合入</span>${releaseBadge}${revertAction}`))
-    : (isGitHubRepo&&hasNonEmptyPatch
-      ? `<button type="button" class="button primary small" data-create-github-pr="${escapeHTML(r.id)}">${prFailed?((window.wbIcon?wbIcon('refresh-cw',13):'')+' 重试创建 GitHub PR'):((window.wbIcon?wbIcon('git-pull-request',13):'')+' 一键创建 GitHub PR')}</button>`
+    : (hasRemoteForge&&(hasNonEmptyPatch||hasWorkBranch)
+      ? `<button type="button" class="button primary small" data-create-github-pr="${escapeHTML(r.id)}">${prFailed?((window.wbIcon?wbIcon('refresh-cw',13):'')+' 重试创建 PR'):((window.wbIcon?wbIcon('git-pull-request',13):'')+' 一键创建 PR')}</button>`
       : (prMerged
         ? `<span class="callout-badge" style="background:#059669;color:#fff">${window.wbIcon?wbIcon('check',12):''} 补丁已交付闭环</span>`
         : (issue?.id&&hasNonEmptyPatch?`<button type="button" class="button primary small" data-mark-patch-delivered="${escapeHTML(r.id)}">${window.wbIcon?wbIcon('check',13):''} 确认补丁已合入闭环</button>`:'')));
@@ -1461,7 +1500,7 @@ function deliveryReviewSummaryCardHTML(r,ctx,runProject){
       ? `<span class="callout-badge" style="background:rgba(245,158,11,0.16);color:#d97706;border:1px solid rgba(217,119,6,0.45)">${window.wbIcon?wbIcon('alert-triangle',12):''} 含未验证跳过检查（${skippedChecks}）</span>`
       : (runProject?.fullAutonomy?`<span class="callout-badge" style="background:#059669;color:#fff">${window.wbIcon?wbIcon('shield-check',12):''} 全托管托底交付</span>`:'<span class="callout-badge" style="background:#059669;color:#fff">执行完成</span>'));
   const headline=prFailed
-    ? 'SOP 执行已完成，但自动创建 GitHub PR 失败（补丁已安全保存，可一键重试）'
+    ? 'SOP 执行已完成，但自动创建 PR 失败（代码变更已保存，可一键重试）'
     : (skippedChecks>0
       ? `本次 SOP 已完成，但有 ${skippedChecks} 项脚本检查被例外放行（未验证）`
       : (prUrl
