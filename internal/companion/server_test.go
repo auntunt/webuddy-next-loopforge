@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -217,4 +219,99 @@ func TestServerOriginGuardConfigRedactionAndPTYWS(t *testing.T) {
 	if distResp.StatusCode != http.StatusOK {
 		t.Fatalf("GET /api/distill/report status=%d", distResp.StatusCode)
 	}
+}
+
+func TestServerGitKBAndWorkspaceEndpoints(t *testing.T) {
+	t.Setenv("WEBUDDY_COMPANION_HOME", t.TempDir())
+	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.Error(w, "offline", http.StatusServiceUnavailable) }))
+	defer remote.Close()
+	cfg := DefaultConfig()
+	cfg.ServerURL = remote.URL
+	svc, err := NewService(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.PTYs.CloseAll()
+	handler := NewServer(svc)
+	call := func(method, path string, body any, status int) []byte {
+		t.Helper()
+		raw, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(method, path, bytes.NewReader(raw))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != status {
+			t.Fatalf("%s %s: %d %s", method, path, rec.Code, rec.Body.String())
+		}
+		return rec.Body.Bytes()
+	}
+	kbPath := filepath.Join(t.TempDir(), "kb")
+	call("PUT", "/api/config", map[string]string{"gitKbRepoUrl": "", "gitKbBranch": "docs", "gitKbLocalPath": kbPath}, 200)
+	loaded, err := LoadConfig()
+	if err != nil || loaded.GitKBBranch != "docs" || loaded.GitKBLocalPath != kbPath || loaded.GitKBRepoURL != "" {
+		t.Fatalf("persisted config: %+v %v", loaded, err)
+	}
+	call("POST", "/api/kb/git/publish", GitKBPublishRequest{Title: "API Note", Content: "Useful knowledge for workspace", Tags: []string{"api"}}, 200)
+	call("POST", "/api/kb/git/publish", GitKBPublishRequest{Title: "missing content"}, 400)
+	var syncBody struct {
+		OK     bool            `json:"ok"`
+		Result GitKBSyncResult `json:"result"`
+	}
+	if err := json.Unmarshal(call("POST", "/api/kb/git/sync", nil, 200), &syncBody); err != nil {
+		t.Fatal(err)
+	}
+	if !syncBody.OK || syncBody.Result.SnippetCount != 1 {
+		t.Fatalf("sync: %+v", syncBody)
+	}
+	var kb struct {
+		Snippets []ContextSnippet `json:"snippets"`
+		Warnings []string         `json:"warnings"`
+	}
+	if err := json.Unmarshal(call("GET", "/api/kb?q=API", nil, 200), &kb); err != nil {
+		t.Fatal(err)
+	}
+	if len(kb.Snippets) != 1 || kb.Snippets[0].Source != "git_kb" {
+		t.Fatalf("kb: %+v", kb)
+	}
+	workspace := initTempGitRepo(t)
+	var materialized struct {
+		Result MaterializeContextResult `json:"result"`
+	}
+	if err := json.Unmarshal(call("POST", "/api/context/materialize", MaterializeContextRequest{WorktreePath: workspace, Snippets: kb.Snippets}, 200), &materialized); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(materialized.Result.ContextFilePath)
+	if err != nil || !strings.Contains(string(raw), "Useful knowledge for workspace") {
+		t.Fatalf("context: %s %v", raw, err)
+	}
+	var risk RiskCheckResult
+	if err := json.Unmarshal(call("POST", "/api/risk-check", map[string]string{"workspacePath": workspace}, 200), &risk); err != nil || risk.Engine == "" {
+		t.Fatalf("risk: %+v %v", risk, err)
+	}
+	call("POST", "/api/risk-check", map[string]string{}, 400)
+	call("POST", "/api/risk-check", map[string]string{"workspacePath": filepath.Join(workspace, "missing")}, 400)
+	call("POST", "/api/risk-check", map[string]string{"workspacePath": filepath.Join(workspace, "README.md")}, 400)
+	call("POST", "/api/risk-check", map[string]string{"worktreeId": "missing", "workspacePath": workspace}, 404)
+	entry, err := svc.Worktrees.EnsureWorktree(context.Background(), EnsureWorktreeRequest{RepoPath: workspace, Branch: "test/kb", BaseBranch: "main"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	call("POST", "/api/risk-check", map[string]string{"worktreeId": entry.ID}, 200)
+	call("POST", "/api/worktrees/"+entry.ID+"/risk-check", nil, 200)
+	// A listing failure is a warning; other KB sources still remain available.
+	call("PUT", "/api/config", map[string]string{"gitKbRepoUrl": "/nonexistent/kb.git", "gitKbLocalPath": filepath.Join(workspace, "README.md")}, 200)
+	loaded, err = LoadConfig()
+	if err != nil || loaded.GitKBRepoURL != "/nonexistent/kb.git" {
+		t.Fatalf("repo URL persistence: %+v %v", loaded, err)
+	}
+	if err := json.Unmarshal(call("GET", "/api/kb", nil, 200), &kb); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.Join(kb.Warnings, " "), "git_kb:") {
+		t.Fatalf("missing warning: %+v", kb)
+	}
+	call("POST", "/api/kb/git/sync", nil, 502)
 }

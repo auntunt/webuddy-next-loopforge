@@ -11,7 +11,7 @@ import (
 )
 
 const (
-	defaultServerURL     = "http://192.168.33.94:8090"
+	defaultServerURL     = "http://192.168.33.139:8095"
 	defaultListenAddr    = "127.0.0.1:17390"
 	defaultConcurrency   = 3
 	keyringService       = "webuddy-companion"
@@ -31,6 +31,9 @@ type RunnerSettings struct {
 
 // Config stores local Webuddy Companion settings persisted in ~/.webuddy-companion/config.json.
 type Config struct {
+	GitKBRepoURL    string            `json:"gitKbRepoUrl,omitempty"`
+	GitKBBranch     string            `json:"gitKbBranch,omitempty"`
+	GitKBLocalPath  string            `json:"gitKbLocalPath,omitempty"`
 	ServerURL       string            `json:"serverUrl"`
 	APIToken        string            `json:"apiToken,omitempty"`
 	WorktreeRoot    string            `json:"worktreeRoot"`
@@ -70,11 +73,13 @@ func WorktreesIndexPath() string {
 func DefaultConfig() Config {
 	home := HomeDir()
 	return Config{
-		ServerURL:     defaultServerURL,
-		WorktreeRoot:  filepath.Join(home, "worktrees"),
-		RepoCacheRoot: filepath.Join(home, "repos"),
-		RepoPaths:     map[string]string{},
-		ListenAddr:    defaultListenAddr,
+		GitKBBranch:    "main",
+		GitKBLocalPath: filepath.Join(home, "team-kb"),
+		ServerURL:      defaultServerURL,
+		WorktreeRoot:   filepath.Join(home, "worktrees"),
+		RepoCacheRoot:  filepath.Join(home, "repos"),
+		RepoPaths:      map[string]string{},
+		ListenAddr:     defaultListenAddr,
 		Runner: RunnerSettings{
 			Concurrency:   defaultConcurrency,
 			WorkspaceRoot: filepath.Join(home, "runner-workspaces"),
@@ -120,6 +125,16 @@ func LoadConfig() (Config, error) {
 	if env := strings.TrimSpace(os.Getenv("WEBUDDY_TMH_ROOT")); env != "" {
 		cfg.TMHRoot = env
 	}
+	if env := strings.TrimSpace(os.Getenv("WEBUDDY_GIT_KB_REPO")); env != "" {
+		cfg.GitKBRepoURL = env
+	}
+	if env := strings.TrimSpace(os.Getenv("WEBUDDY_GIT_KB_BRANCH")); env != "" {
+		cfg.GitKBBranch = env
+	}
+	if env := strings.TrimSpace(os.Getenv("WEBUDDY_GIT_KB_PATH")); env != "" {
+		cfg.GitKBLocalPath = env
+	}
+	normalizeConfig(&cfg)
 	return cfg, nil
 }
 
@@ -200,6 +215,12 @@ func (c Config) ResolveRepoPath(explicitPath, repoID, repoName, cloneURL string)
 
 func normalizeConfig(cfg *Config) {
 	home := HomeDir()
+	cfg.GitKBBranch = firstNonEmptyStr(cfg.GitKBBranch, "main")
+	if strings.TrimSpace(cfg.GitKBLocalPath) == "" {
+		cfg.GitKBLocalPath = filepath.Join(home, "team-kb")
+	} else {
+		cfg.GitKBLocalPath = expandHome(cfg.GitKBLocalPath)
+	}
 	cfg.ServerURL = strings.TrimRight(strings.TrimSpace(cfg.ServerURL), "/")
 	if cfg.ServerURL == "" {
 		cfg.ServerURL = defaultServerURL

@@ -81,6 +81,9 @@ func NewServer(svc *Service) http.Handler {
 
 	r.PUT("/api/config", func(c *gin.Context) {
 		var body struct {
+			GitKBRepoURL    *string           `json:"gitKbRepoUrl"`
+			GitKBBranch     *string           `json:"gitKbBranch"`
+			GitKBLocalPath  *string           `json:"gitKbLocalPath"`
 			ServerURL       *string           `json:"serverUrl"`
 			APIToken        *string           `json:"apiToken"`
 			WorktreeRoot    *string           `json:"worktreeRoot"`
@@ -96,6 +99,15 @@ func NewServer(svc *Service) http.Handler {
 			return
 		}
 		next := svc.Config()
+		if body.GitKBRepoURL != nil {
+			next.GitKBRepoURL = strings.TrimSpace(*body.GitKBRepoURL)
+		}
+		if body.GitKBBranch != nil {
+			next.GitKBBranch = strings.TrimSpace(*body.GitKBBranch)
+		}
+		if body.GitKBLocalPath != nil {
+			next.GitKBLocalPath = strings.TrimSpace(*body.GitKBLocalPath)
+		}
 		if body.ServerURL != nil {
 			next.ServerURL = strings.TrimSpace(*body.ServerURL)
 		}
@@ -207,6 +219,36 @@ func NewServer(svc *Service) http.Handler {
 			return
 		}
 		res, err := RunRiskCheck(c.Request.Context(), svc.Config(), wt.Path, wt.BaseBranch)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			return
+		}
+		c.JSON(http.StatusOK, res)
+	})
+
+	r.POST("/api/risk-check", func(c *gin.Context) {
+		var body struct {
+			WorktreeID    string `json:"worktreeId"`
+			WorkspacePath string `json:"workspacePath"`
+		}
+		if err := c.ShouldBindJSON(&body); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		dirPath, baseBranch := expandHome(body.WorkspacePath), ""
+		if strings.TrimSpace(body.WorktreeID) != "" {
+			wt, ok := svc.Worktrees.Get(body.WorktreeID)
+			if !ok {
+				c.JSON(http.StatusNotFound, gin.H{"error": "worktree not found"})
+				return
+			}
+			dirPath, baseBranch = wt.Path, wt.BaseBranch
+		}
+		if st, err := os.Stat(dirPath); err != nil || !st.IsDir() {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "worktreeId or an existing workspacePath directory is required"})
+			return
+		}
+		res, err := RunRiskCheck(c.Request.Context(), svc.Config(), dirPath, baseBranch)
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 			return
@@ -387,6 +429,28 @@ func NewServer(svc *Service) http.Handler {
 		c.JSON(http.StatusOK, gin.H{"ok": true, "runner": svc.Runner.Status(svc.Config().Runner)})
 	})
 
+	r.POST("/api/kb/git/sync", func(c *gin.Context) {
+		res, err := (GitKBStore{cfg: svc.Config()}).Sync(c.Request.Context())
+		if err != nil {
+			c.JSON(http.StatusBadGateway, gin.H{"error": redactSecrets(err.Error())})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"ok": true, "result": res})
+	})
+	r.POST("/api/kb/git/publish", func(c *gin.Context) {
+		var req GitKBPublishRequest
+		if err := c.ShouldBindJSON(&req); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		res, err := (GitKBStore{cfg: svc.Config()}).Publish(c.Request.Context(), req)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": redactSecrets(err.Error())})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"ok": true, "result": res})
+	})
+
 	r.GET("/api/kb", func(c *gin.Context) {
 		pid := strings.TrimSpace(c.Query("projectId"))
 		q := strings.TrimSpace(c.Query("q"))
@@ -394,6 +458,11 @@ func NewServer(svc *Service) http.Handler {
 
 		var snippets []ContextSnippet
 		var warnings []string
+		if items, err := (GitKBStore{cfg: svc.Config()}).List(q); err == nil {
+			snippets = append(snippets, items...)
+		} else {
+			warnings = append(warnings, "git_kb: "+redactSecrets(err.Error()))
+		}
 
 		if saved, err := LoadTasteStore(); err == nil {
 			for _, a := range saved {
