@@ -5,6 +5,7 @@ import (
 	_ "embed"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/url"
@@ -18,6 +19,12 @@ import (
 
 //go:embed ui/index.html
 var controlDeckHTML []byte
+
+//go:embed ui/vendor/xterm.js
+var xtermJS []byte
+
+//go:embed ui/vendor/xterm.css
+var xtermCSS []byte
 
 // NewServer creates the local loopback Control Deck HTTP + WebSocket handler.
 func NewServer(svc *Service) http.Handler {
@@ -34,6 +41,14 @@ func NewServer(svc *Service) http.Handler {
 
 	r.GET("/", func(c *gin.Context) {
 		c.Data(http.StatusOK, "text/html; charset=utf-8", controlDeckHTML)
+	})
+
+	r.GET("/vendor/xterm.js", func(c *gin.Context) {
+		c.Data(http.StatusOK, "application/javascript; charset=utf-8", xtermJS)
+	})
+
+	r.GET("/vendor/xterm.css", func(c *gin.Context) {
+		c.Data(http.StatusOK, "text/css; charset=utf-8", xtermCSS)
 	})
 
 	r.GET("/api/health", func(c *gin.Context) {
@@ -370,6 +385,176 @@ func NewServer(svc *Service) http.Handler {
 	r.POST("/api/runner/stop", func(c *gin.Context) {
 		svc.Runner.Stop()
 		c.JSON(http.StatusOK, gin.H{"ok": true, "runner": svc.Runner.Status(svc.Config().Runner)})
+	})
+
+	r.GET("/api/kb", func(c *gin.Context) {
+		pid := strings.TrimSpace(c.Query("projectId"))
+		q := strings.TrimSpace(c.Query("q"))
+		ctx := c.Request.Context()
+
+		var snippets []ContextSnippet
+		var warnings []string
+
+		if saved, err := LoadTasteStore(); err == nil {
+			for _, a := range saved {
+				if a.Status != "approved" && a.Status != "published" {
+					continue
+				}
+				if q != "" && !strings.Contains(strings.ToLower(a.Title+" "+a.Rule), strings.ToLower(q)) {
+					continue
+				}
+				snippets = append(snippets, ContextSnippet{
+					ID:       a.ID,
+					Source:   "taste",
+					Category: a.Dimension,
+					Title:    a.Title,
+					Summary:  a.SourceTool,
+					Content:  a.Rule,
+					Tags:     []string{a.Dimension, a.SourceTool},
+				})
+			}
+		}
+
+		if shared, err := svc.Client.ListSharedKB(ctx, q, ""); err == nil {
+			for _, it := range shared {
+				snippets = append(snippets, ContextSnippet{
+					ID:       it.ID,
+					Source:   "shared_kb",
+					Category: it.SourceType,
+					Title:    it.Title,
+					Summary:  it.Summary,
+					Content:  firstNonEmptyStr(it.Content, it.Summary),
+					Tags:     it.Tags,
+				})
+			}
+		} else {
+			warnings = append(warnings, "shared_kb: "+err.Error())
+		}
+
+		if pid != "" {
+			if projKB, err := svc.Client.GetProjectKnowledge(ctx, pid, q); err == nil {
+				for _, it := range projKB {
+					snippets = append(snippets, ContextSnippet{
+						ID:       it.ID,
+						Source:   "project_kb",
+						Category: firstNonEmptyStr(it.SourceType, "project"),
+						Title:    it.Title,
+						Summary:  it.Summary,
+						Content:  firstNonEmptyStr(it.Content, it.Summary),
+						Tags:     it.Tags,
+					})
+				}
+			} else {
+				warnings = append(warnings, "project_kb: "+err.Error())
+			}
+		}
+
+		if rules, err := svc.Client.ListRules(ctx); err == nil {
+			for _, rl := range rules {
+				if !rl.Enabled {
+					continue
+				}
+				if q != "" && !strings.Contains(strings.ToLower(rl.Name+" "+rl.Description+" "+rl.Content), strings.ToLower(q)) {
+					continue
+				}
+				snippets = append(snippets, ContextSnippet{
+					ID:       rl.ID,
+					Source:   "rule",
+					Category: firstNonEmptyStr(rl.Scope, "rule"),
+					Title:    rl.Name,
+					Summary:  rl.Description,
+					Content:  firstNonEmptyStr(rl.Content, rl.Description),
+				})
+			}
+		} else {
+			warnings = append(warnings, "rules: "+err.Error())
+		}
+
+		if snippets == nil {
+			snippets = []ContextSnippet{}
+		}
+		c.JSON(http.StatusOK, gin.H{"ok": true, "snippets": snippets, "warnings": warnings})
+	})
+
+	r.POST("/api/context/materialize", func(c *gin.Context) {
+		var req MaterializeContextRequest
+		if err := c.ShouldBindJSON(&req); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		res, err := MaterializeContext(c.Request.Context(), svc.Worktrees, svc.PTYs, req)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"ok": true, "result": res})
+	})
+
+	r.GET("/api/distill/report", func(c *gin.Context) {
+		summary := HarvestLocalSessions(nil)
+		saved, _ := LoadTasteStore()
+		var remoteKB []SharedKBItem
+		if items, err := svc.Client.ListSharedKB(c.Request.Context(), "", ""); err == nil {
+			remoteKB = items
+		}
+		rep := AnalyzeDistillation(summary, remoteKB, saved)
+		c.JSON(http.StatusOK, gin.H{
+			"ok":       true,
+			"report":   rep,
+			"sessions": summary.Sessions,
+			"warnings": summary.Warnings,
+		})
+	})
+
+	r.POST("/api/distill/atoms", func(c *gin.Context) {
+		var atom TasteAtom
+		if err := c.ShouldBindJSON(&atom); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		saved, err := UpsertTasteAtom(atom)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"ok": true, "atom": saved})
+	})
+
+	r.POST("/api/distill/publish", func(c *gin.Context) {
+		var body struct {
+			Atom      TasteAtom `json:"atom"`
+			ProjectID string    `json:"projectId"`
+		}
+		if err := c.ShouldBindJSON(&body); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		if strings.TrimSpace(body.Atom.Rule) == "" {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "atom.rule is required"})
+			return
+		}
+		resp, err := svc.Client.PublishSharedKB(c.Request.Context(), PublishSharedKBRequest{
+			Title:           firstNonEmptyStr(body.Atom.Title, truncateRunes(body.Atom.Rule, 36)),
+			Summary:         fmt.Sprintf("由 Webuddy Companion 从 %s 会话蒸馏 (%s)", firstNonEmptyStr(body.Atom.SourceTool, "local"), body.Atom.Dimension),
+			Content:         body.Atom.Rule,
+			SourceType:      "experience",
+			SourceProjectID: body.ProjectID,
+			Tags:            []string{"taste", body.Atom.Dimension, firstNonEmptyStr(body.Atom.SourceTool, "local")},
+		})
+		if err != nil {
+			c.JSON(http.StatusBadGateway, gin.H{"error": "发布到远端 Webuddy 失败: " + err.Error()})
+			return
+		}
+		body.Atom.Status = "published"
+		if item, ok := resp["item"].(map[string]any); ok {
+			body.Atom.SharedKBID = strField(item, "id")
+		}
+		saved, sErr := UpsertTasteAtom(body.Atom)
+		if sErr != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": sErr.Error()})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"ok": true, "atom": saved, "remote": resp})
 	})
 
 	r.POST("/api/install-protocol", func(c *gin.Context) {

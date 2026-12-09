@@ -3,9 +3,11 @@
 Webuddy Companion 是面向本地多 Worktree 与本地 AI 工具唤醒的轻量级伴生客户端（参考 Orca 理念，基于现有 Go 栈单二进制构建，无 Electron 膨胀）：
 
 - 连接远端 Webuddy 控制面（默认 `http://192.168.33.94:8090`），同步项目、需求、SOP 运行与代码审查队列
+- **桌面 TUI 多分屏指挥台**：基于仓内 `@xterm/xterm` 原生真终端渲染，支持 `1×1 / 1×2 / 2×2` 分屏并自动记录简洁命令轨迹
+- **零 MCP 原生知识嵌入**：直接把 Webuddy 共享知识库、项目规范与个人品味压缩挂载为 `.webuddy/context.md`（写入 `.git/info/exclude`，不污染 `git status`），省去跨仓库 MCP 拉取的冗余 Token
+- **桌面 Agent 会话采集与自我蒸馏图谱（Taste Graph）**：只读扫描 Claude Code、Codex CLI、Cursor、WorkBuddy 与 Companion 会话记录，按 6 大工程维度拆分「品味规则」，生成覆盖率图谱与盲区诊断，支持一键确认为本地品味或同步发布到 Webuddy 共享知识库
 - 自动发现并唤醒本地 TUI CLI（`claude` / `codex` / `gemini` / `opencode` / `shell`）与桌面应用（`Cursor` / `Antigravity` / `VS Code` / `CrommaCode` / `iTerm2` / `Terminal`）
-- 按任务维护隔离的 Git Worktree，自动注入 `.webuddy-handoff.md`（写入 `.git/info/exclude`，不污染 `git status`）
-- 支持浏览器 `webuddy://eject?...` 一键唤醒，以及本地零 Token `TMH risk-check` 预检和内嵌 `agentflow-runner` 托管开关
+- 按任务维护隔离的 Git Worktree，支持浏览器 `webuddy://eject?...` 一键唤醒、本地零 Token `TMH risk-check` 预检及内嵌 `agentflow-runner` 托管开关
 
 ## 1. 编译与诊断
 

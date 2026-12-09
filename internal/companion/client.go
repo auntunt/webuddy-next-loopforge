@@ -344,6 +344,137 @@ func (c *Client) TriggerRereview(ctx context.Context, reviewID string) (map[stri
 	return out, nil
 }
 
+// SharedKBItem represents an item from Webuddy shared or project knowledge base.
+type SharedKBItem struct {
+	ID                string   `json:"id"`
+	Title             string   `json:"title"`
+	Summary           string   `json:"summary,omitempty"`
+	Content           string   `json:"content,omitempty"`
+	SourceType        string   `json:"sourceType,omitempty"`
+	SourceProjectID   string   `json:"sourceProjectId,omitempty"`
+	SourceProjectName string   `json:"sourceProjectName,omitempty"`
+	Tags              []string `json:"tags,omitempty"`
+	Confirmed         bool     `json:"confirmed,omitempty"`
+	Conflict          bool     `json:"conflict,omitempty"`
+	UpdatedAt         string   `json:"updatedAt,omitempty"`
+}
+
+// PublishSharedKBRequest publishes a distilled taste or engineering lesson to Webuddy Shared KB.
+type PublishSharedKBRequest struct {
+	Title             string   `json:"title"`
+	Summary           string   `json:"summary,omitempty"`
+	Content           string   `json:"content"`
+	SourceType        string   `json:"sourceType,omitempty"`
+	SourceProjectID   string   `json:"sourceProjectId,omitempty"`
+	SourceProjectName string   `json:"sourceProjectName,omitempty"`
+	Tags              []string `json:"tags,omitempty"`
+	EvidenceRefs      []string `json:"evidenceRefs,omitempty"`
+}
+
+// RuleItem represents a platform or project rule definition from GET /api/rules.
+type RuleItem struct {
+	ID          string `json:"id"`
+	ProjectID   string `json:"projectId,omitempty"`
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	Content     string `json:"content,omitempty"`
+	Scope       string `json:"scope,omitempty"`
+	Enabled     bool   `json:"enabled"`
+}
+
+// ListSharedKB fetches GET /api/webuddy/kb/shared.
+func (c *Client) ListSharedKB(ctx context.Context, query, sourceType string) ([]SharedKBItem, error) {
+	q := url.Values{}
+	if strings.TrimSpace(query) != "" {
+		q.Set("q", strings.TrimSpace(query))
+	}
+	if strings.TrimSpace(sourceType) != "" {
+		q.Set("sourceType", strings.TrimSpace(sourceType))
+	}
+	path := "/api/webuddy/kb/shared"
+	if encoded := q.Encode(); encoded != "" {
+		path += "?" + encoded
+	}
+	var wrap struct {
+		Items []SharedKBItem `json:"items"`
+	}
+	if err := c.getJSON(ctx, path, &wrap); err != nil {
+		return nil, err
+	}
+	if wrap.Items == nil {
+		return []SharedKBItem{}, nil
+	}
+	return wrap.Items, nil
+}
+
+// PublishSharedKB invokes POST /api/webuddy/kb/shared.
+func (c *Client) PublishSharedKB(ctx context.Context, req PublishSharedKBRequest) (map[string]any, error) {
+	var out map[string]any
+	if err := c.postJSON(ctx, "/api/webuddy/kb/shared", req, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// GetProjectKnowledge fetches GET /api/webuddy/kb/project-knowledge for a project.
+func (c *Client) GetProjectKnowledge(ctx context.Context, projectID, query string) ([]SharedKBItem, error) {
+	pid := strings.TrimSpace(projectID)
+	if pid == "" {
+		return []SharedKBItem{}, nil
+	}
+	q := url.Values{}
+	q.Set("projectId", pid)
+	if strings.TrimSpace(query) != "" {
+		q.Set("q", strings.TrimSpace(query))
+	}
+	var wrap struct {
+		Items           []SharedKBItem `json:"items"`
+		Experiences     []SharedKBItem `json:"experiences"`
+		KBPages         []SharedKBItem `json:"kbPages"`
+		RequirementDocs []SharedKBItem `json:"requirementDocs"`
+	}
+	if err := c.getJSON(ctx, "/api/webuddy/kb/project-knowledge?"+q.Encode(), &wrap); err != nil {
+		return nil, err
+	}
+	if len(wrap.Items) > 0 {
+		return wrap.Items, nil
+	}
+	merged := make([]SharedKBItem, 0, len(wrap.Experiences)+len(wrap.KBPages)+len(wrap.RequirementDocs))
+	merged = append(merged, wrap.Experiences...)
+	merged = append(merged, wrap.KBPages...)
+	merged = append(merged, wrap.RequirementDocs...)
+	return merged, nil
+}
+
+// ListRules fetches GET /api/rules.
+func (c *Client) ListRules(ctx context.Context) ([]RuleItem, error) {
+	body, status, err := c.do(ctx, http.MethodGet, "/api/rules", nil)
+	if err != nil {
+		return nil, err
+	}
+	if status >= 400 {
+		return nil, fmt.Errorf("GET /api/rules returned HTTP %d: %s", status, extractAPIError(body))
+	}
+	var direct []RuleItem
+	if err := json.Unmarshal(body, &direct); err == nil {
+		return direct, nil
+	}
+	var wrap struct {
+		Rules []RuleItem `json:"rules"`
+		Items []RuleItem `json:"items"`
+	}
+	if err := json.Unmarshal(body, &wrap); err == nil {
+		if wrap.Rules != nil {
+			return wrap.Rules, nil
+		}
+		if wrap.Items != nil {
+			return wrap.Items, nil
+		}
+		return []RuleItem{}, nil
+	}
+	return nil, fmt.Errorf("decode rules: unexpected JSON shape")
+}
+
 // SyncSnapshot fetches remote state concurrently and collects partial errors as warnings.
 func (c *Client) SyncSnapshot(ctx context.Context, projectID string) RemoteSnapshot {
 	snap := RemoteSnapshot{

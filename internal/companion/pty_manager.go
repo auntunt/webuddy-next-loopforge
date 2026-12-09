@@ -1,11 +1,13 @@
 package companion
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -31,20 +33,22 @@ type PTYSessionSummary struct {
 
 // PTYSession supervises a single interactive local TUI CLI over a PTY.
 type PTYSession struct {
-	mu           sync.Mutex
-	id           string
-	worktreeID   string
-	worktreePath string
-	toolID       string
-	commandStr   string
-	cmd          *exec.Cmd
-	ptmx         *os.File
-	startedAt    time.Time
-	lastOutputAt time.Time
-	exited       bool
-	exitCode     *int
-	ring         []byte
-	subs         map[chan []byte]struct{}
+	mu             sync.Mutex
+	id             string
+	worktreeID     string
+	worktreePath   string
+	toolID         string
+	commandStr     string
+	cmd            *exec.Cmd
+	ptmx           *os.File
+	startedAt      time.Time
+	lastOutputAt   time.Time
+	exited         bool
+	exitCode       *int
+	ring           []byte
+	subs           map[chan []byte]struct{}
+	transcriptPath string
+	inputBuf       strings.Builder
 }
 
 // PTYManager owns active interactive TUI PTY sessions for the Control Deck UI.
@@ -83,17 +87,34 @@ func (m *PTYManager) Start(worktreeID, worktreePath, toolID, prompt string, cols
 
 	id := fmt.Sprintf("pty-%d-%d", time.Now().Unix(), m.seq.Add(1))
 	now := time.Now().UTC()
+	transcriptPath := filepath.Join(HomeDir(), "sessions", id+".jsonl")
 	sess := &PTYSession{
-		id:           id,
-		worktreeID:   worktreeID,
-		worktreePath: worktreePath,
-		toolID:       toolID,
-		commandStr:   strings.TrimSpace(bin + " " + strings.Join(args, " ")),
-		cmd:          cmd,
-		ptmx:         ptmx,
-		startedAt:    now,
-		lastOutputAt: now,
-		subs:         map[chan []byte]struct{}{},
+		id:             id,
+		worktreeID:     worktreeID,
+		worktreePath:   worktreePath,
+		toolID:         toolID,
+		commandStr:     strings.TrimSpace(bin + " " + strings.Join(args, " ")),
+		cmd:            cmd,
+		ptmx:           ptmx,
+		startedAt:      now,
+		lastOutputAt:   now,
+		subs:           map[chan []byte]struct{}{},
+		transcriptPath: transcriptPath,
+	}
+	sess.appendTranscript(map[string]any{
+		"type":         "meta",
+		"id":           id,
+		"tool":         toolID,
+		"worktreeId":   worktreeID,
+		"worktreePath": worktreePath,
+		"startedAt":    now.Format(time.RFC3339),
+	})
+	if strings.TrimSpace(prompt) != "" {
+		sess.appendTranscript(map[string]any{
+			"type": "user",
+			"text": redactSecrets(strings.TrimSpace(prompt)),
+			"ts":   now.Format(time.RFC3339),
+		})
 	}
 
 	m.mu.Lock()
@@ -198,11 +219,14 @@ func (s *PTYSession) Summary() PTYSessionSummary {
 	}
 }
 
-// Write forwards user input bytes to the PTY.
+// Write forwards user input bytes to the PTY and logs line-buffered prompts cleanly.
 func (s *PTYSession) Write(data []byte) error {
 	s.mu.Lock()
 	ptmx := s.ptmx
 	exited := s.exited
+	if !exited && ptmx != nil {
+		s.captureUserInputLocked(data)
+	}
 	s.mu.Unlock()
 	if exited || ptmx == nil {
 		return errors.New("session exited")
@@ -281,6 +305,8 @@ func (s *PTYSession) markExited(code int) {
 	s.mu.Lock()
 	s.exited = true
 	s.exitCode = &code
+	leftover := strings.TrimSpace(s.inputBuf.String())
+	s.inputBuf.Reset()
 	for ch := range s.subs {
 		close(ch)
 		delete(s.subs, ch)
@@ -290,4 +316,76 @@ func (s *PTYSession) markExited(code int) {
 		s.ptmx = nil
 	}
 	s.mu.Unlock()
+
+	if len(leftover) >= 4 {
+		s.appendTranscript(map[string]any{
+			"type": "user",
+			"text": redactSecrets(leftover),
+			"ts":   time.Now().UTC().Format(time.RFC3339),
+		})
+	}
+	s.appendTranscript(map[string]any{
+		"type": "exit",
+		"code": code,
+		"ts":   time.Now().UTC().Format(time.RFC3339),
+	})
+}
+
+func (s *PTYSession) captureUserInputLocked(data []byte) {
+	inEscape := false
+	for _, b := range data {
+		if inEscape {
+			if (b >= '@' && b <= '~') || b == 0x07 {
+				inEscape = false
+			}
+			continue
+		}
+		if b == 0x1b {
+			inEscape = true
+			continue
+		}
+		switch b {
+		case '\r', '\n':
+			line := strings.TrimSpace(s.inputBuf.String())
+			s.inputBuf.Reset()
+			if len([]rune(line)) >= 4 {
+				go s.appendTranscript(map[string]any{
+					"type": "user",
+					"text": redactSecrets(line),
+					"ts":   time.Now().UTC().Format(time.RFC3339),
+				})
+			}
+		case 0x7f, 0x08:
+			cur := []rune(s.inputBuf.String())
+			if len(cur) > 0 {
+				s.inputBuf.Reset()
+				s.inputBuf.WriteString(string(cur[:len(cur)-1]))
+			}
+		case 0x03:
+			s.inputBuf.Reset()
+		default:
+			if b >= 0x20 || b == '\t' {
+				s.inputBuf.WriteByte(b)
+			}
+		}
+	}
+}
+
+func (s *PTYSession) appendTranscript(rec map[string]any) {
+	if s.transcriptPath == "" {
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(s.transcriptPath), 0o700); err != nil {
+		return
+	}
+	line, err := json.Marshal(rec)
+	if err != nil {
+		return
+	}
+	f, err := os.OpenFile(s.transcriptPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	_, _ = f.Write(append(line, '\n'))
 }

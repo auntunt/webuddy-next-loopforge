@@ -128,4 +128,71 @@ func TestServerOriginGuardConfigRedactionAndPTYWS(t *testing.T) {
 	if err != nil || res.Worktree == nil {
 		t.Fatalf("EjectAndWake failed: res=%+v err=%v", res, err)
 	}
+
+	// 4. Verify vendored xterm assets are served.
+	for _, assetPath := range []string{"/vendor/xterm.js", "/vendor/xterm.css"} {
+		aResp, err := http.Get(ts.URL + assetPath)
+		if err != nil {
+			t.Fatalf("GET %s: %v", assetPath, err)
+		}
+		_ = aResp.Body.Close()
+		if aResp.StatusCode != http.StatusOK {
+			t.Fatalf("expected 200 for %s, got %d", assetPath, aResp.StatusCode)
+		}
+	}
+
+	// 5. Verify Taste atom creation -> /api/kb listing -> /api/context/materialize.
+	atomPayload, _ := json.Marshal(TasteAtom{
+		Dimension:  "coding_taste",
+		Title:      "测试品味规则",
+		Rule:       "必须保持轻量单二进制，禁止引入重型容器。",
+		SourceTool: "manual",
+		Status:     "approved",
+	})
+	resp, err = http.Post(ts.URL+"/api/distill/atoms", "application/json", bytes.NewReader(atomPayload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/distill/atoms status=%d", resp.StatusCode)
+	}
+
+	kbResp, err := http.Get(ts.URL + "/api/kb")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var kbBody struct {
+		OK       bool             `json:"ok"`
+		Snippets []ContextSnippet `json:"snippets"`
+	}
+	if err := json.NewDecoder(kbResp.Body).Decode(&kbBody); err != nil {
+		t.Fatal(err)
+	}
+	_ = kbResp.Body.Close()
+	if !kbBody.OK || len(kbBody.Snippets) == 0 {
+		t.Fatalf("expected approved taste snippet in /api/kb, got %+v", kbBody)
+	}
+
+	matPayload, _ := json.Marshal(MaterializeContextRequest{
+		WorktreeID: res.Worktree.ID,
+		Snippets:   kbBody.Snippets,
+	})
+	matResp, err := http.Post(ts.URL+"/api/context/materialize", "application/json", bytes.NewReader(matPayload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = matResp.Body.Close()
+	if matResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/context/materialize status=%d", matResp.StatusCode)
+	}
+
+	distResp, err := http.Get(ts.URL + "/api/distill/report")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = distResp.Body.Close()
+	if distResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/distill/report status=%d", distResp.StatusCode)
+	}
 }

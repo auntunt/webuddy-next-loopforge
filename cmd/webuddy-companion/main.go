@@ -77,6 +77,8 @@ func run(args []string) error {
 		return runDoctor(ctx, svc)
 	case "install-protocol":
 		return runInstallProtocol(rest)
+	case "distill":
+		return runDistillCmd(ctx, svc, rest)
 	case "runner":
 		return runRunnerCmd(ctx, svc)
 	default:
@@ -352,6 +354,42 @@ func runRunnerCmd(ctx context.Context, svc *companion.Service) error {
 	return nil
 }
 
+func runDistillCmd(ctx context.Context, svc *companion.Service, args []string) error {
+	fs := flag.NewFlagSet("distill", flag.ContinueOnError)
+	asJSON := fs.Bool("json", false, "output full JSON distillation report")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	summary := companion.HarvestLocalSessions(nil)
+	saved, _ := companion.LoadTasteStore()
+	var remoteKB []companion.SharedKBItem
+	rCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	if items, err := svc.Client.ListSharedKB(rCtx, "", ""); err == nil {
+		remoteKB = items
+	}
+	rep := companion.AnalyzeDistillation(summary, remoteKB, saved)
+	if *asJSON {
+		printJSON(rep)
+		return nil
+	}
+	fmt.Printf("Webuddy 自我蒸馏体检报告 | 完整度得分: %d%%\n", rep.OverallScore)
+	fmt.Printf("扫描桌面/TUI会话: Claude=%d Codex=%d Cursor=%d WorkBuddy=%d Companion=%d (共 %d 条消息)\n\n",
+		rep.SessionCounts["claude"], rep.SessionCounts["codex"], rep.SessionCounts["cursor"],
+		rep.SessionCounts["workbuddy"], rep.SessionCounts["companion"], rep.TotalMessages)
+	for _, d := range rep.Dimensions {
+		fmt.Printf("- %-18s [%3d%% | %-9s] 已蒸馏=%d 候选=%d 云端KB=%d\n",
+			d.Label, d.Saturation, d.Status, d.DistilledCount, d.CandidateCount, d.RemoteKBCount)
+	}
+	if len(rep.BlindSpotAdvice) > 0 {
+		fmt.Println("\n盲区建议:")
+		for _, adv := range rep.BlindSpotAdvice {
+			fmt.Println("  *", adv)
+		}
+	}
+	return nil
+}
+
 func daemonHealthy(baseURL string) bool {
 	c := &http.Client{Timeout: 800 * time.Millisecond}
 	resp, err := c.Get(baseURL + "/api/health")
@@ -395,6 +433,7 @@ func printUsage() {
   webuddy-companion worktree <subcmd>   管理 Worktree (list | new | rm | risk-check)
   webuddy-companion config <subcmd>     查看或配置远端地址、Token 与仓库映射 (show | set | map-repo)
   webuddy-companion doctor              诊断远端连通性、本地 TUI/IDE 工具、TMH 与协议注册状态
+  webuddy-companion distill [--json]    扫描 Claude/Codex/Cursor/WorkBuddy 会话并生成自我蒸馏覆盖图谱
   webuddy-companion install-protocol    注册系统 webuddy:// 协议处理器 (macOS .app / Linux .desktop)
   webuddy-companion runner              以后台模式启动内嵌 agentflow-runner
 `)
