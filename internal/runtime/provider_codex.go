@@ -36,6 +36,10 @@ func (codexProvider) Prepare(in providerInvocation) (CommandSpec, error) {
 		// Docker and bwrap are the isolation boundary. Codex's own bubblewrap
 		// sandbox cannot create another user namespace inside them.
 		argv = withCodexSandboxMode(argv, "danger-full-access")
+	} else if !codexHasNetworkAccess(argv) {
+		// Local runners keep workspace-write isolation but still need outbound DNS/HTTPS
+		// so build and package commands (npm/go/pip) can reach registries.
+		argv = append(argv, "-c", "sandbox_workspace_write.network_access=true")
 	}
 	if sessionID := strings.TrimSpace(in.Options.ResumeSessionID); sessionID != "" {
 		// `resume` is a subcommand of `codex exec`; all exec options must precede it.
@@ -75,6 +79,15 @@ func withCodexSandboxMode(argv []string, mode string) []string {
 func codexHasReasoningEffort(argv []string) bool {
 	for _, arg := range argv {
 		if strings.Contains(arg, "model_reasoning_effort") {
+			return true
+		}
+	}
+	return false
+}
+
+func codexHasNetworkAccess(argv []string) bool {
+	for _, arg := range argv {
+		if strings.Contains(arg, "sandbox_workspace_write.network_access") {
 			return true
 		}
 	}
