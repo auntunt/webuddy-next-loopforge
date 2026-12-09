@@ -1,0 +1,178 @@
+export interface ConfigView {
+  serverUrl: string;
+  apiToken?: string;
+  worktreeRoot: string;
+  repoCacheRoot?: string;
+  repoPaths?: Record<string, string>;
+  defaultTui?: string;
+  defaultDesktop?: string;
+  listenAddr: string;
+  tmhRoot?: string;
+  runner?: {
+    enabled: boolean;
+    bootstrapToken?: string;
+    name?: string;
+    concurrency?: number;
+  };
+}
+
+export interface ToolInfo {
+  id: string;
+  name: string;
+  kind: 'tui' | 'desktop' | 'terminal';
+  available: boolean;
+  path?: string;
+  hint?: string;
+}
+
+export interface WorktreeStatus {
+  id: string;
+  projectId?: string;
+  ticketId?: string;
+  reviewId?: string;
+  title: string;
+  repoPath: string;
+  path: string;
+  branch: string;
+  baseBranch?: string;
+  handoffPath?: string;
+  exists: boolean;
+  currentBranch?: string;
+  dirtyCount: number;
+  changedFiles?: string[];
+  lastCommit?: string;
+  sessionState: 'working' | 'needs_input' | 'ready' | 'idle';
+  activeSessions: number;
+}
+
+export interface PTYSessionSummary {
+  id: string;
+  worktreeId?: string;
+  worktreePath: string;
+  toolId: string;
+  command: string;
+  state: 'working' | 'needs_input' | 'exited';
+  startedAt: string;
+  lastOutputAt?: string;
+  exitCode?: number;
+}
+
+export interface RunnerStatus {
+  running: boolean;
+  serverUrl?: string;
+  concurrency?: number;
+  version?: string;
+  lastError?: string;
+}
+
+export interface StateResponse {
+  config: ConfigView;
+  tokenConfigured: boolean;
+  tools: ToolInfo[];
+  worktrees: WorktreeStatus[];
+  sessions: PTYSessionSummary[];
+  runner: RunnerStatus;
+  protocolInstalled: boolean;
+  tmhAvailable: boolean;
+}
+
+export interface RemoteSnapshot {
+  serverUrl: string;
+  reachable: boolean;
+  authOk: boolean;
+  user?: {
+    id: number;
+    loginName: string;
+    chineseName?: string;
+  };
+  issues: Array<{
+    id: string;
+    projectId: string;
+    number: number;
+    title: string;
+    status: string;
+    priority: string;
+  }>;
+  reviews: Array<{
+    id: string;
+    projectId: string;
+    issueId?: string;
+    title: string;
+    status: string;
+    verdict?: string;
+    riskTier?: string;
+    repoPath?: string;
+  }>;
+  runs: Array<{
+    id: string;
+    projectId?: string;
+    issueId?: string;
+    status: string;
+    title?: string;
+    branch?: string;
+  }>;
+}
+
+export interface ContextSnippet {
+  id: string;
+  source: 'taste' | 'shared_kb' | 'project_kb' | 'rule';
+  category?: string;
+  title: string;
+  summary?: string;
+  content: string;
+  tags?: string[];
+}
+
+export interface MaterializeResult {
+  contextFilePath: string;
+  snippetCount: number;
+  charCount: number;
+  estimatedTokens: number;
+  mcpBaselineTokens: number;
+  injectedSessionId?: string;
+}
+
+export interface RiskCheckResult {
+  engine: string;
+  tier: string;
+  changedFiles?: string[];
+  reasons?: string[];
+  summary: string;
+}
+
+export interface TasteAtom {
+  id: string;
+  dimension: string;
+  title: string;
+  rule: string;
+  evidenceQuote?: string;
+  sourceTool: string;
+  sourceSessionId?: string;
+  project?: string;
+  frequency: number;
+  confidence: number;
+  status: 'candidate' | 'approved' | 'published' | 'dismissed';
+  sharedKbId?: string;
+  updatedAt?: string;
+}
+
+export interface DimensionCoverage {
+  id: string;
+  label: string;
+  description: string;
+  distilledCount: number;
+  candidateCount: number;
+  remoteKbCount: number;
+  saturation: number;
+  status: 'distilled' | 'partial' | 'blindspot';
+}
+
+export interface DistillationReport {
+  generatedAt: string;
+  overallScore: number;
+  sessionCounts: Record<string, number>;
+  totalMessages: number;
+  dimensions: DimensionCoverage[];
+  atoms: TasteAtom[];
+  blindSpotAdvice: string[];
+}

@@ -9,7 +9,17 @@ Webuddy Companion 是面向本地多 Worktree 与本地 AI 工具唤醒的轻量
 - 自动发现并唤醒本地 TUI CLI（`claude` / `codex` / `gemini` / `opencode` / `shell`）与桌面应用（`Cursor` / `Antigravity` / `VS Code` / `CrommaCode` / `iTerm2` / `Terminal`）
 - 按任务维护隔离的 Git Worktree，支持浏览器 `webuddy://eject?...` 一键唤醒、本地零 Token `TMH risk-check` 预检及内嵌 `agentflow-runner` 托管开关
 
-## 1. 编译与诊断
+## 1. 原生桌面软件（Wails + React/TS，推荐日常打开）
+
+```bash
+# 打包内置 webuddy-companion Sidecar 的 macOS 原生客户端（约 18MB，零 Electron）
+./desktop/scripts/build.sh
+
+# 直接打开原生桌面 App（支持深/浅色模式、⌘K 命令面板、多窗格 @xterm/xterm、自我蒸馏图谱）
+open "./desktop/build/bin/Webuddy Companion.app"
+```
+
+## 2. 编译命令行与环境诊断
 
 ```bash
 go build -o bin/webuddy-companion ./cmd/webuddy-companion

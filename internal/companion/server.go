@@ -605,9 +605,19 @@ func Serve(ctx context.Context, svc *Service, addr string) error {
 func loopbackOriginGuard() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		origin := strings.TrimSpace(c.GetHeader("Origin"))
-		if origin != "" && !isAllowedLoopbackOrigin(origin) {
-			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "forbidden non-loopback origin"})
-			return
+		if origin != "" {
+			if !isAllowedLoopbackOrigin(origin) {
+				c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "forbidden non-loopback origin"})
+				return
+			}
+			c.Header("Access-Control-Allow-Origin", origin)
+			c.Header("Vary", "Origin")
+			c.Header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+			c.Header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+			if c.Request.Method == http.MethodOptions {
+				c.AbortWithStatus(http.StatusNoContent)
+				return
+			}
 		}
 		c.Next()
 	}
@@ -621,8 +631,11 @@ func isAllowedLoopbackOrigin(origin string) bool {
 	if err != nil {
 		return false
 	}
+	if strings.EqualFold(u.Scheme, "wails") {
+		return true
+	}
 	host := strings.ToLower(u.Hostname())
-	return host == "127.0.0.1" || host == "localhost" || host == "::1"
+	return host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "wails.localhost" || host == "wails"
 }
 
 func isLoopbackListenAddr(addr string) bool {

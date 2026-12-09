@@ -1,0 +1,110 @@
+import type {
+  ContextSnippet,
+  DistillationReport,
+  MaterializeResult,
+  PTYSessionSummary,
+  RemoteSnapshot,
+  RiskCheckResult,
+  StateResponse,
+  TasteAtom,
+} from './types';
+
+declare global {
+  interface Window {
+    go?: {
+      main?: {
+        App?: {
+          GetBridgeURL: () => Promise<string>;
+          PickRepoFolder: () => Promise<string>;
+          OpenExternalURL: (url: string) => Promise<void>;
+          HandleDeepLink: (url: string) => Promise<void>;
+        };
+      };
+    };
+    runtime?: {
+      EventsOn?: (eventName: string, cb: (...args: unknown[]) => void) => () => void;
+    };
+  }
+}
+
+let cachedBridgeURL = '';
+
+export async function getBridgeURL(): Promise<string> {
+  if (cachedBridgeURL) return cachedBridgeURL;
+  try {
+    const url = await window.go?.main?.App?.GetBridgeURL();
+    if (url) {
+      cachedBridgeURL = url.replace(/\/$/, '');
+      return cachedBridgeURL;
+    }
+  } catch {
+    // fallback in browser dev preview
+  }
+  cachedBridgeURL = 'http://127.0.0.1:17390';
+  return cachedBridgeURL;
+}
+
+export async function getWSBase(): Promise<string> {
+  const httpURL = await getBridgeURL();
+  return httpURL.replace(/^http/i, 'ws');
+}
+
+export async function pickRepoFolder(): Promise<string> {
+  if (window.go?.main?.App?.PickRepoFolder) {
+    return await window.go.main.App.PickRepoFolder();
+  }
+  return '';
+}
+
+async function req<T>(path: string, opts: RequestInit = {}): Promise<T> {
+  const base = await getBridgeURL();
+  const res = await fetch(base + path, {
+    headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
+    ...opts,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error((data as { error?: string }).error || `HTTP ${res.status}`);
+  }
+  return data as T;
+}
+
+export const companionApi = {
+  fetchState: () => req<StateResponse>('/api/state'),
+  fetchRemote: (projectId = '') =>
+    req<RemoteSnapshot>('/api/remote' + (projectId ? `?projectId=${encodeURIComponent(projectId)}` : '')),
+  fetchKB: (projectId = '', q = '') =>
+    req<{ ok: boolean; snippets: ContextSnippet[] }>(
+      `/api/kb?projectId=${encodeURIComponent(projectId)}&q=${encodeURIComponent(q)}`,
+    ),
+  materializeContext: (body: {
+    worktreeId: string;
+    snippets: ContextSnippet[];
+    injectSessionId?: string;
+  }) => req<{ ok: boolean; result: MaterializeResult }>('/api/context/materialize', { method: 'POST', body: JSON.stringify(body) }),
+  createWorktree: (body: { repoPath: string; branch: string; baseBranch?: string }) =>
+    req<{ ok: boolean; worktree: { id: string } }>('/api/worktrees', { method: 'POST', body: JSON.stringify(body) }),
+  removeWorktree: (id: string) =>
+    req<{ ok: boolean }>(`/api/worktrees/${encodeURIComponent(id)}?force=1`, { method: 'DELETE' }),
+  fetchDiff: (id: string) =>
+    req<{ diff: { diffStat: string; statusShort: string }; handoff: string }>(`/api/worktrees/${encodeURIComponent(id)}/diff`),
+  runRiskCheck: (id: string) =>
+    req<RiskCheckResult>(`/api/worktrees/${encodeURIComponent(id)}/risk-check`, { method: 'POST' }),
+  ejectRemote: (body: { reviewId?: string; ticketId?: string; projectId?: string; repoPath?: string; noWake?: boolean }) =>
+    req<{ worktree?: { id: string } }>('/api/eject', { method: 'POST', body: JSON.stringify(body) }),
+  wakeDesktop: (body: { worktreeId: string; tool?: string; inTerminal?: boolean }) =>
+    req<{ ok: boolean }>('/api/wake', { method: 'POST', body: JSON.stringify(body) }),
+  startPTY: (body: { worktreeId: string; tool: string; cols: number; rows: number }) =>
+    req<{ ok: boolean; session: PTYSessionSummary }>('/api/pty/sessions', { method: 'POST', body: JSON.stringify(body) }),
+  killPTY: (id: string) => req<{ ok: boolean }>(`/api/pty/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  fetchDistillReport: () => req<{ ok: boolean; report: DistillationReport }>('/api/distill/report?refresh=1'),
+  saveTasteAtom: (atom: Partial<TasteAtom>) =>
+    req<{ ok: boolean; atom: TasteAtom }>('/api/distill/atoms', { method: 'POST', body: JSON.stringify(atom) }),
+  publishTasteAtom: (atom: TasteAtom, projectId = '') =>
+    req<{ ok: boolean; atom: TasteAtom }>('/api/distill/publish', { method: 'POST', body: JSON.stringify({ atom, projectId }) }),
+  updateConfig: (body: Record<string, unknown>) =>
+    req<{ ok: boolean }>('/api/config', { method: 'PUT', body: JSON.stringify(body) }),
+  toggleRunner: (running: boolean) =>
+    req<{ ok: boolean }>(running ? '/api/runner/stop' : '/api/runner/start', { method: 'POST' }),
+  installProtocol: () => req<{ ok: boolean; path: string }>('/api/install-protocol', { method: 'POST', body: '{}' }),
+};

@@ -40,6 +40,28 @@ func TestServerOriginGuardConfigRedactionAndPTYWS(t *testing.T) {
 		t.Fatalf("expected 403 for foreign origin, got %d", resp.StatusCode)
 	}
 
+	// 1b. Wails origin and OPTIONS preflight must succeed with CORS headers.
+	wailsReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/state", nil)
+	wailsReq.Header.Set("Origin", "wails://wails")
+	wailsResp, err := http.DefaultClient.Do(wailsReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = wailsResp.Body.Close()
+	if wailsResp.StatusCode != http.StatusOK || wailsResp.Header.Get("Access-Control-Allow-Origin") != "wails://wails" {
+		t.Fatalf("expected 200 and Access-Control-Allow-Origin for wails://wails, got %d (%q)", wailsResp.StatusCode, wailsResp.Header.Get("Access-Control-Allow-Origin"))
+	}
+	optReq, _ := http.NewRequest(http.MethodOptions, ts.URL+"/api/state", nil)
+	optReq.Header.Set("Origin", "wails://wails")
+	optResp, err := http.DefaultClient.Do(optReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = optResp.Body.Close()
+	if optResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("expected 204 for OPTIONS preflight, got %d", optResp.StatusCode)
+	}
+
 	// 2. /api/state redacts API token.
 	resp, err = http.Get(ts.URL + "/api/state")
 	if err != nil {
