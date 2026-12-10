@@ -760,7 +760,7 @@ func (knowledgeSubmissionRow) TableName() string { return "knowledge_submissions
 
 // allModels lists every table for the sqlite test schema (AutoMigrate).
 func allModels() []any {
-	return []any{domain.BotUserBinding{}, domain.BotBindingChallenge{}, domain.BotConnection{}, domain.BotConversation{}, domain.BotInteraction{}, notificationBotRow{}, botCredentialRow{}, domain.NotificationDelivery{},
+	return []any{collabTopicRow{}, collabSourceRow{}, collabEntryRow{}, domain.BotUserBinding{}, domain.BotBindingChallenge{}, domain.BotConnection{}, domain.BotConversation{}, domain.BotInteraction{}, notificationBotRow{}, botCredentialRow{}, domain.NotificationDelivery{},
 		userRow{}, localAccountRow{}, userConfigRow{}, gitSSHKeyRow{}, gitHTTPCredentialRow{}, authIntegrationRow{}, platformCodeBuddyKeyRow{}, apiTokenRow{}, genericTemplateRow{},
 		insightSourceRow{}, insightExecutionRow{},
 		projectRow{}, projectMemberRow{}, repositoryRow{}, businessDomainRow{}, businessDomainAssignmentRow{},
@@ -781,3 +781,57 @@ func allModels() []any {
 		PlatformGitSSHHost{},
 	}
 }
+
+type collabTopicRow struct {
+	ID            string `gorm:"primaryKey;size:96"`
+	ProjectID     string `gorm:"index;size:96"`
+	RepositoryID  string `gorm:"type:text"`
+	Slug          string `gorm:"uniqueIndex;size:160"`
+	Title         string `gorm:"type:text"`
+	Status        string `gorm:"type:text"`
+	DocMarkdown   string `gorm:"type:longtext"`
+	BaseBranch    string `gorm:"type:text"`
+	HeadCommitSHA string `gorm:"type:text"`
+	DocRepoPath   string `gorm:"type:text"`
+	CreatedBy     string `gorm:"type:text"`
+	UpdatedBy     string `gorm:"type:text"`
+	CreatedAt     time.Time
+	UpdatedAt     time.Time
+}
+
+func (collabTopicRow) TableName() string { return "collab_topics" }
+
+type collabSourceRow struct {
+	ID               string `gorm:"primaryKey;size:96"`
+	TopicID          string `gorm:"index;uniqueIndex:idx_collab_source_name;size:96"`
+	FileName         string `gorm:"size:200;uniqueIndex:idx_collab_source_name"`
+	MimeType         string `gorm:"type:text"`
+	SizeBytes        int64
+	StoragePath      string `gorm:"type:text"`
+	RepoRelativePath string `gorm:"type:text"`
+	Caption          string `gorm:"type:text"`
+	UploadedBy       string `gorm:"type:text"`
+	CreatedAt        time.Time
+}
+
+func (collabSourceRow) TableName() string { return "collab_sources" }
+
+type collabEntryRow struct {
+	ID                string `gorm:"primaryKey;size:96"`
+	TopicID           string `gorm:"index;size:96"`
+	Kind              string `gorm:"type:text"`
+	AuthorName        string `gorm:"type:text"`
+	AuthorKind        string `gorm:"type:text"`
+	AgentName         string `gorm:"type:text"`
+	CommitSHA         string `gorm:"type:text"`
+	Summary           string `gorm:"type:text"`
+	BodyMarkdown      string `gorm:"type:longtext"`
+	SessionTranscript string `gorm:"type:longtext"`
+	ItemsJSON         string `gorm:"type:longtext"`
+	DroppedAt         *time.Time
+	DroppedBy         string `gorm:"type:text"`
+	CreatedAt         time.Time
+	UpdatedAt         time.Time
+}
+
+func (collabEntryRow) TableName() string { return "collab_entries" }

@@ -1,6 +1,7 @@
 package companion
 
 import (
+	"agentflow/internal/domain"
 	"context"
 	_ "embed"
 	"encoding/json"
@@ -51,6 +52,84 @@ func NewServer(svc *Service) http.Handler {
 		c.Data(http.StatusOK, "text/css; charset=utf-8", xtermCSS)
 	})
 
+	r.GET("/api/collab/topics", func(c *gin.Context) {
+		out, err := svc.Client.ListCollabTopics(c.Request.Context(), c.Query("projectId"))
+		if err != nil {
+			c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+			return
+		}
+		if out == nil {
+			out = []domain.CollabTopic{}
+		}
+		c.JSON(http.StatusOK, gin.H{"ok": true, "topics": out})
+	})
+	r.GET("/api/collab/topics/:id", func(c *gin.Context) {
+		out, err := svc.Client.GetCollabTopic(c.Request.Context(), c.Param("id"))
+		if err != nil {
+			c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+			return
+		}
+		if out.Sources == nil {
+			out.Sources = []domain.CollabSource{}
+		}
+		if out.Entries == nil {
+			out.Entries = []domain.CollabEntry{}
+		}
+		c.JSON(http.StatusOK, gin.H{"ok": true, "topic": out.Topic, "sources": out.Sources, "entries": out.Entries})
+	})
+	r.POST("/api/collab/topics/:id/drop", func(c *gin.Context) {
+		var body struct {
+			EntryID       string `json:"entryId"`
+			WorkspacePath string `json:"workspacePath"`
+			SyncDoc       *bool  `json:"syncDoc"`
+			SyncSources   *bool  `json:"syncSources"`
+		}
+		if err := c.ShouldBindJSON(&body); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		if _, err := collabWorkspace(body.WorkspacePath); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		syncDoc, syncSources := true, true
+		if body.SyncDoc != nil {
+			syncDoc = *body.SyncDoc
+		}
+		if body.SyncSources != nil {
+			syncSources = *body.SyncSources
+		}
+		out, err := svc.DropCollabTopic(c.Request.Context(), CollabDropRequest{
+			TopicID:       c.Param("id"),
+			EntryID:       body.EntryID,
+			WorkspacePath: body.WorkspacePath,
+			SyncDoc:       syncDoc,
+			SyncSources:   syncSources,
+		})
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"ok": true, "result": out})
+	})
+	r.POST("/api/collab/topics/:id/receipt", func(c *gin.Context) {
+		var req CollabFixReceiptRequest
+		if err := c.ShouldBindJSON(&req); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		req.TopicID = c.Param("id")
+		if _, err := collabWorkspace(req.WorkspacePath); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		out, err := svc.PostCollabFixReceipt(c.Request.Context(), req)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			return
+		}
+		c.JSON(http.StatusCreated, gin.H{"ok": true, "entry": out})
+	})
 	r.GET("/api/health", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"ok": true, "service": "webuddy-companion"})
 	})

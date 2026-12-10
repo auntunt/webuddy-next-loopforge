@@ -1,6 +1,7 @@
 package companion
 
 import (
+	"agentflow/internal/domain"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -670,4 +671,58 @@ func strField(m map[string]any, keys ...string) string {
 		}
 	}
 	return ""
+}
+
+// CollabTopicDetail is the platform's topic detail response.
+type CollabTopicDetail struct {
+	Topic   domain.CollabTopic    `json:"topic"`
+	Sources []domain.CollabSource `json:"sources"`
+	Entries []domain.CollabEntry  `json:"entries"`
+}
+
+func collabAPIPath(topicID string) string { return "/api/collab/topics/" + url.PathEscape(topicID) }
+func (c *Client) ListCollabTopics(ctx context.Context, projectID string) ([]domain.CollabTopic, error) {
+	var out []domain.CollabTopic
+	err := c.getJSON(ctx, "/api/collab/topics?projectId="+url.QueryEscape(projectID), &out)
+	return out, err
+}
+func (c *Client) GetCollabTopic(ctx context.Context, topicID string) (CollabTopicDetail, error) {
+	var out CollabTopicDetail
+	err := c.getJSON(ctx, collabAPIPath(topicID), &out)
+	return out, err
+}
+func (c *Client) BuildCollabDrop(ctx context.Context, topicID, entryID string) (domain.CollabDropBundle, error) {
+	var out struct {
+		Bundle domain.CollabDropBundle `json:"bundle"`
+	}
+	err := c.postJSON(ctx, collabAPIPath(topicID)+"/entries/"+url.PathEscape(entryID)+"/build-drop", struct{}{}, &out)
+	return out.Bundle, err
+}
+func (c *Client) CreateCollabEntry(ctx context.Context, topicID string, req domain.CollabEntry) (domain.CollabEntry, error) {
+	var out domain.CollabEntry
+	err := c.postJSON(ctx, collabAPIPath(topicID)+"/entries", req, &out)
+	return out, err
+}
+func (c *Client) DownloadCollabSource(ctx context.Context, topicID, sourceID string) ([]byte, string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+collabAPIPath(topicID)+"/sources/"+url.PathEscape(sourceID)+"/raw", nil)
+	if err != nil {
+		return nil, "", err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.token)
+	res, err := c.http.Do(req)
+	if err != nil {
+		return nil, "", err
+	}
+	defer res.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(res.Body, (15<<20)+1))
+	if err != nil {
+		return nil, "", err
+	}
+	if res.StatusCode >= 400 {
+		return nil, "", fmt.Errorf("download source returned HTTP %d: %s", res.StatusCode, extractAPIError(data))
+	}
+	if len(data) > 15<<20 {
+		return nil, "", errors.New("source exceeds 15 MB")
+	}
+	return data, res.Header.Get("Content-Type"), nil
 }

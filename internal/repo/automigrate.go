@@ -69,6 +69,7 @@ func autoMigrateIncremental(db *gorm.DB) error {
 // so >64 KB deliverables never trigger Error 1406 and freeze an active SOP run.
 func widenMySQLTextColumns(db *gorm.DB) error {
 	targets := [][2]string{
+		{"collab_topics", "doc_markdown"}, {"collab_entries", "body_markdown"}, {"collab_entries", "session_transcript"}, {"collab_entries", "items_json"},
 		{"run_artifacts", "content"},
 		{"runs", "input"},
 		{"runs", "human_context"},
@@ -103,7 +104,7 @@ func widenMySQLTextColumns(db *gorm.DB) error {
 
 func needsUTF8MB4Table(model any) bool {
 	switch model.(type) {
-	case domain.BotInteraction, runArtifactRow:
+	case domain.BotInteraction, runArtifactRow, collabTopicRow, collabSourceRow, collabEntryRow:
 		return true
 	}
 	return false

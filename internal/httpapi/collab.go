@@ -1,0 +1,475 @@
+package httpapi
+
+import (
+	"agentflow/internal/domain"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"io"
+	"mime"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+	"unicode"
+
+	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
+	"gorm.io/gorm"
+)
+
+type collabHandlers struct{ *deps }
+
+const collabMaxSource = 15 << 20
+
+func collabError(c *gin.Context, status int, err error) { c.JSON(status, gin.H{"error": err.Error()}) }
+func (h *collabHandlers) actor(c *gin.Context) string {
+	if u, ok := h.requestUser(c.Request, true); ok {
+		if u.ChineseName != "" {
+			return u.ChineseName
+		}
+		return u.LoginName
+	}
+	return ""
+}
+func (h *collabHandlers) topic(c *gin.Context) (domain.CollabTopic, bool) {
+	t, ok, err := h.repo.GetCollabTopic(c.Param("id"))
+	if err != nil {
+		collabError(c, 500, err)
+		return t, false
+	}
+	if !ok {
+		collabError(c, 404, errors.New("topic not found"))
+		return t, false
+	}
+	if t.ProjectID != "" {
+		if c.Request.Method == http.MethodGet {
+			ok = h.requireProjectReader(c, t.ProjectID)
+		} else {
+			ok = h.requireProjectWriter(c, t.ProjectID)
+		}
+	}
+	return t, ok
+}
+func collabSourcesURL(sources []domain.CollabSource) {
+	for i := range sources {
+		sources[i].DownloadURL = "/api/collab/topics/" + sources[i].TopicID + "/sources/" + sources[i].ID + "/raw"
+	}
+}
+func (h *collabHandlers) list(c *gin.Context) {
+	topics, err := h.repo.ListCollabTopics(c.Query("projectId"))
+	if err != nil {
+		collabError(c, 500, err)
+		return
+	}
+	if u, ok := h.requestUser(c.Request, true); authRequired() && ok && !h.isPlatformAdmin(c.Request) {
+		filtered := make([]domain.CollabTopic, 0, len(topics))
+		for _, t := range topics {
+			if t.ProjectID == "" || h.projectMemberReads(t.ProjectID, u.ID) {
+				filtered = append(filtered, t)
+			}
+		}
+		topics = filtered
+	}
+	c.JSON(200, topics)
+}
+func (h *collabHandlers) detail(c *gin.Context) {
+	t, ok := h.topic(c)
+	if !ok {
+		return
+	}
+	sources, err := h.repo.ListCollabSources(t.ID)
+	if err != nil {
+		collabError(c, 500, err)
+		return
+	}
+	entries, err := h.repo.ListCollabEntries(t.ID)
+	if err != nil {
+		collabError(c, 500, err)
+		return
+	}
+	collabSourcesURL(sources)
+	c.JSON(200, gin.H{"topic": t, "sources": sources, "entries": entries})
+}
+
+type collabTopicInput struct {
+	Title         *string `json:"title"`
+	Status        *string `json:"status"`
+	DocMarkdown   *string `json:"docMarkdown"`
+	BaseBranch    *string `json:"baseBranch"`
+	HeadCommitSHA *string `json:"headCommitSha"`
+	ProjectID     *string `json:"projectId"`
+	RepositoryID  *string `json:"repositoryId"`
+}
+
+func (h *collabHandlers) saveTopic(c *gin.Context) {
+	t := domain.CollabTopic{Status: "draft"}
+	create := c.Request.Method == http.MethodPost
+	if !create {
+		var ok bool
+		t, ok = h.topic(c)
+		if !ok {
+			return
+		}
+	}
+	var in collabTopicInput
+	if err := c.ShouldBindJSON(&in); err != nil {
+		collabError(c, 400, err)
+		return
+	}
+	for _, p := range []struct {
+		dst *string
+		src *string
+	}{{&t.Title, in.Title}, {&t.Status, in.Status}, {&t.DocMarkdown, in.DocMarkdown}, {&t.BaseBranch, in.BaseBranch}, {&t.HeadCommitSHA, in.HeadCommitSHA}, {&t.ProjectID, in.ProjectID}, {&t.RepositoryID, in.RepositoryID}} {
+		if p.src != nil {
+			*p.dst = *p.src
+		}
+	}
+	t.Title = strings.TrimSpace(t.Title)
+	if t.Title == "" || (t.Status != "draft" && t.Status != "active" && t.Status != "resolved") {
+		collabError(c, 400, errors.New("title and valid status are required"))
+		return
+	}
+	if !h.requireProjectWriter(c, t.ProjectID) {
+		return
+	}
+	t.UpdatedBy = h.actor(c)
+	var err error
+	status := 200
+	if create {
+		t.ID = "ct_" + uuid.NewString()
+		t.Slug = t.ID
+		t.DocRepoPath = ".webuddy/topics/" + t.Slug + "/doc.md"
+		t.CreatedBy = t.UpdatedBy
+		t, err = h.repo.CreateCollabTopic(t)
+		status = 201
+	} else {
+		t, err = h.repo.UpdateCollabTopic(t)
+	}
+	if err != nil {
+		collabError(c, 500, err)
+		return
+	}
+	c.JSON(status, t)
+}
+func (h *collabHandlers) deleteTopic(c *gin.Context) {
+	t, ok := h.topic(c)
+	if !ok {
+		return
+	}
+	sources, err := h.repo.ListCollabSources(t.ID)
+	if err != nil {
+		collabError(c, 500, err)
+		return
+	}
+	for _, s := range sources {
+		if err := os.Remove(s.StoragePath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			collabError(c, 500, err)
+			return
+		}
+	}
+	if err := h.repo.DeleteCollabTopic(t.ID); err != nil {
+		collabError(c, 500, err)
+		return
+	}
+	c.JSON(200, gin.H{"ok": true})
+}
+func collabSafeFilename(name string) (string, error) {
+	// Reject traversal rather than silently accepting a different destination.
+	if strings.Contains(name, "..") || strings.ContainsAny(name, "/\\") {
+		return "", errors.New("invalid fileName: path traversal")
+	}
+	name = filepath.Base(strings.TrimSpace(name))
+	name = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, name)
+	if name == "" || name == "." || len(name) > 200 {
+		return "", errors.New("invalid fileName")
+	}
+	return name, nil
+}
+func (h *collabHandlers) upload(c *gin.Context) {
+	t, ok := h.topic(c)
+	if !ok {
+		return
+	}
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 22<<20)
+	var data []byte
+	var name, contentType, caption, uploader string
+	var err error
+	if strings.HasPrefix(c.GetHeader("Content-Type"), "multipart/form-data") {
+		if err = c.Request.ParseMultipartForm(1 << 20); err != nil {
+			collabError(c, 400, err)
+			return
+		}
+		defer c.Request.MultipartForm.RemoveAll()
+		file, header, e := c.Request.FormFile("file")
+		if e != nil {
+			collabError(c, 400, e)
+			return
+		}
+		defer file.Close()
+		_, params, e := mime.ParseMediaType(header.Header.Get("Content-Disposition"))
+		if e != nil {
+			collabError(c, 400, e)
+			return
+		}
+		name = params["filename"]
+		contentType = header.Header.Get("Content-Type")
+		caption = c.Request.FormValue("caption")
+		uploader = c.Request.FormValue("uploadedBy")
+		data, err = io.ReadAll(io.LimitReader(file, collabMaxSource+1))
+	} else {
+		var in struct {
+			FileName      string `json:"fileName"`
+			MimeType      string `json:"mimeType"`
+			ContentBase64 string `json:"contentBase64"`
+			Caption       string `json:"caption"`
+			UploadedBy    string `json:"uploadedBy"`
+		}
+		if e := c.ShouldBindJSON(&in); e != nil {
+			collabError(c, 400, e)
+			return
+		}
+		name, contentType, caption, uploader = in.FileName, in.MimeType, in.Caption, in.UploadedBy
+		data, err = base64.StdEncoding.DecodeString(in.ContentBase64)
+	}
+	if err != nil {
+		collabError(c, 400, err)
+		return
+	}
+	if len(data) > collabMaxSource {
+		collabError(c, 413, errors.New("source exceeds 15 MB"))
+		return
+	}
+	name, err = collabSafeFilename(name)
+	if err != nil {
+		collabError(c, 400, err)
+		return
+	}
+	if contentType == "" {
+		contentType = http.DetectContentType(data)
+	}
+	if _, _, err = mime.ParseMediaType(contentType); err != nil {
+		collabError(c, 400, err)
+		return
+	}
+	root := os.Getenv("WEBUDDY_DATA_DIR")
+	if root == "" {
+		root = os.Getenv("AGENTFLOW_DATA_DIR")
+	}
+	if root == "" {
+		root = filepath.Join(os.TempDir(), "webuddy-data")
+	}
+	id := "cs_" + uuid.NewString()
+	dir := filepath.Join(root, "collab-sources", t.ID)
+	if err = os.MkdirAll(dir, 0700); err != nil {
+		collabError(c, 500, err)
+		return
+	}
+	path := filepath.Join(dir, id+"_"+name)
+	if err = os.WriteFile(path, data, 0600); err != nil {
+		collabError(c, 500, err)
+		return
+	}
+	if uploader == "" {
+		uploader = h.actor(c)
+	}
+	source, err := h.repo.CreateCollabSource(domain.CollabSource{ID: id, TopicID: t.ID, FileName: name, MimeType: contentType, SizeBytes: int64(len(data)), StoragePath: path, RepoRelativePath: ".webuddy/topics/" + t.Slug + "/sources/" + name, Caption: caption, UploadedBy: uploader})
+	if err != nil {
+		cleanup := os.Remove(path)
+		if cleanup == nil && errors.Is(err, gorm.ErrDuplicatedKey) {
+			collabError(c, 409, errors.New("fileName already attached"))
+			return
+		}
+		collabError(c, 500, errors.Join(err, cleanup))
+		return
+	}
+	sources := []domain.CollabSource{source}
+	collabSourcesURL(sources)
+	c.JSON(201, sources[0])
+}
+func (h *collabHandlers) source(c *gin.Context) {
+	t, ok := h.topic(c)
+	if !ok {
+		return
+	}
+	s, ok, err := h.repo.GetCollabSource(t.ID, c.Param("sourceId"))
+	if err != nil {
+		collabError(c, 500, err)
+		return
+	}
+	if !ok {
+		collabError(c, 404, errors.New("source not found"))
+		return
+	}
+	if c.Request.Method == http.MethodDelete {
+		if err = os.Remove(s.StoragePath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			collabError(c, 500, err)
+			return
+		}
+		if err = h.repo.DeleteCollabSource(t.ID, s.ID); err != nil {
+			collabError(c, 500, err)
+			return
+		}
+		c.JSON(200, gin.H{"ok": true})
+		return
+	}
+	file, err := os.Open(s.StoragePath)
+	if err != nil {
+		collabError(c, 500, err)
+		return
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		collabError(c, 500, err)
+		return
+	}
+	c.Header("Content-Type", s.MimeType)
+	c.Header("X-Content-Type-Options", "nosniff")
+	c.Header("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": s.FileName}))
+	http.ServeContent(c.Writer, c.Request, s.FileName, info.ModTime(), file)
+}
+
+var collabBullet = regexp.MustCompile(`^\s*(?:\d+\.|[-*])\s+(.+)$`)
+
+func (h *collabHandlers) createEntry(c *gin.Context) {
+	t, ok := h.topic(c)
+	if !ok {
+		return
+	}
+	var e domain.CollabEntry
+	if err := c.ShouldBindJSON(&e); err != nil {
+		collabError(c, 400, err)
+		return
+	}
+	switch e.Kind {
+	case "comment", "ai_audit", "ai_session", "fix_receipt":
+	default:
+		collabError(c, 400, errors.New("invalid entry kind"))
+		return
+	}
+	if e.AuthorKind == "" {
+		e.AuthorKind = "human"
+		if e.Kind == "ai_audit" || e.Kind == "ai_session" {
+			e.AuthorKind = "ai"
+		}
+	}
+	if e.AuthorKind != "human" && e.AuthorKind != "ai" {
+		collabError(c, 400, errors.New("invalid authorKind"))
+		return
+	}
+	e.ID = "ce_" + uuid.NewString()
+	e.TopicID = t.ID
+	e.DroppedAt = nil
+	e.DroppedBy = ""
+	if e.AuthorName == "" {
+		e.AuthorName = h.actor(c)
+	}
+	if e.Kind == "ai_audit" && len(e.Items) == 0 {
+		for _, line := range strings.Split(e.BodyMarkdown, "\n") {
+			if m := collabBullet.FindStringSubmatch(line); m != nil {
+				e.Items = append(e.Items, domain.CollabAuditItem{ID: fmt.Sprintf("item-%d", len(e.Items)+1), Text: m[1]})
+			}
+		}
+	}
+	for i := range e.Items {
+		if e.Items[i].ID == "" {
+			e.Items[i].ID = fmt.Sprintf("item-%d", i+1)
+		}
+	}
+	e, err := h.repo.CreateCollabEntry(e)
+	if err != nil {
+		collabError(c, 500, err)
+		return
+	}
+	c.JSON(201, e)
+}
+func (h *collabHandlers) editEntry(c *gin.Context) {
+	t, ok := h.topic(c)
+	if !ok {
+		return
+	}
+	e, ok, err := h.repo.GetCollabEntry(t.ID, c.Param("entryId"))
+	if err != nil {
+		collabError(c, 500, err)
+		return
+	}
+	if !ok {
+		collabError(c, 404, errors.New("entry not found"))
+		return
+	}
+	if c.Request.Method == http.MethodPatch {
+		var in struct {
+			Summary      *string `json:"summary"`
+			BodyMarkdown *string `json:"bodyMarkdown"`
+			Items        []struct {
+				ID        string  `json:"id"`
+				Checked   *bool   `json:"checked"`
+				Dismissed *bool   `json:"dismissed"`
+				HumanNote *string `json:"humanNote"`
+			} `json:"items"`
+		}
+		if err = c.ShouldBindJSON(&in); err != nil {
+			collabError(c, 400, err)
+			return
+		}
+		if in.Summary != nil {
+			e.Summary = *in.Summary
+		}
+		if in.BodyMarkdown != nil {
+			e.BodyMarkdown = *in.BodyMarkdown
+		}
+		for _, item := range in.Items {
+			found := false
+			for i := range e.Items {
+				if e.Items[i].ID != item.ID {
+					continue
+				}
+				found = true
+				if item.Checked != nil {
+					e.Items[i].Checked = *item.Checked
+				}
+				if item.Dismissed != nil {
+					e.Items[i].Dismissed = *item.Dismissed
+				}
+				if item.HumanNote != nil {
+					e.Items[i].HumanNote = *item.HumanNote
+				}
+			}
+			if !found {
+				collabError(c, 400, fmt.Errorf("unknown audit item %q", item.ID))
+				return
+			}
+		}
+		e, err = h.repo.UpdateCollabEntry(e)
+		if err != nil {
+			collabError(c, 500, err)
+			return
+		}
+		c.JSON(200, e)
+		return
+	}
+	sources, err := h.repo.ListCollabSources(t.ID)
+	if err != nil {
+		collabError(c, 500, err)
+		return
+	}
+	collabSourcesURL(sources)
+	now := time.Now().UTC()
+	e.DroppedAt = &now
+	e.DroppedBy = h.actor(c)
+	e, err = h.repo.UpdateCollabEntry(e)
+	if err != nil {
+		collabError(c, 500, err)
+		return
+	}
+	b := domain.BuildCollabDropBundle(t, &e, sources)
+	c.JSON(200, gin.H{"bundle": b})
+}

@@ -81,6 +81,7 @@ func (d deps) getAuthClient() *auth.Client {
 // 领域 handler 一律以指针持有：deps 是共享指针，schedule 服务装配后
 // 对所有领域可见；需要跨领域协作的领域（issues → tasks/stream）显式注入。
 type Server struct {
+	collab *collabHandlers
 	*deps
 	auth            *authHandlers // auth.go
 	github          *githubHandlers
@@ -322,6 +323,7 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 		skillhub:        &skillhubHandlers{deps: d, client: newSkillhubClientFromEnv()},
 		issues:          &issuesHandlers{deps: d, tasks: tasks, stream: stream},
 		tasks:           tasks,
+		collab:          &collabHandlers{deps: d},
 		runs:            &runsHandlers{deps: d, runnerControls: runnerControls, evalJobs: newRunEvalHub()},
 		previews:        &previewsHandlers{deps: d},
 		browser:         &browserHandlers{deps: d, runnerControls: runnerControls},
@@ -404,6 +406,17 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 	g.POST("/api/notification-deliveries/:deliveryId/retry", api.notifications.retry)
 
 	// --- auth & users ---
+	g.GET("/api/collab/topics", api.collab.list)
+	g.POST("/api/collab/topics", api.collab.saveTopic)
+	g.GET("/api/collab/topics/:id", api.collab.detail)
+	g.PUT("/api/collab/topics/:id", api.collab.saveTopic)
+	g.DELETE("/api/collab/topics/:id", api.collab.deleteTopic)
+	g.POST("/api/collab/topics/:id/sources", api.collab.upload)
+	g.GET("/api/collab/topics/:id/sources/:sourceId/raw", api.collab.source)
+	g.DELETE("/api/collab/topics/:id/sources/:sourceId", api.collab.source)
+	g.POST("/api/collab/topics/:id/entries", api.collab.createEntry)
+	g.PATCH("/api/collab/topics/:id/entries/:entryId", api.collab.editEntry)
+	g.POST("/api/collab/topics/:id/entries/:entryId/build-drop", api.collab.editEntry)
 	g.GET("/api/health", api.health)
 	g.GET("/api/webuddy/events", api.webuddyEvents)
 	g.GET("/api/auth/current", api.auth.authCurrent)

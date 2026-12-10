@@ -962,6 +962,7 @@ async function boot(){
       else if(state.selectedRun)showRunList();
       return;
     }
+    if(name==='collab')loadCollabView();
     if(name==='flow')applyFlowRoute();
     if(name==='agents')applyAgentRoute();
     if(isProjectSharedAsset(name))applyAssetRoute();
@@ -1836,7 +1837,7 @@ function setSettingsSidebarExpanded(expanded){
     });
   }
 }
-function viewTitles(){return {management:'设置',collaboration:'Webuddy 工作台',issues:'需求列表',aiSchedules:'定时任务',bots:'通道管理',assistant:'AI 助手',runs:'运行记录',approvals:'审查 · 流程确认',codereview:'审查',autotest:'自动化测试',knowledgebase:'知识库',onboarding:'环境接入',sops:'流程模板',flow:'流程设计',agents:'角色定义',mcp:'能力资产',rules:'能力资产',skills:'能力资产',dockerfiles:'环境资产',environments:'环境资产',sandboxes:'环境资产',observability:'统计',projects:'项目配置',platform:'平台管理',runners:'执行机器',settings:'个人配置',access:'MCP 接入与访问密钥',guide:'MCP 接入与访问密钥'}}
+function viewTitles(){return {collab:'协作文档',management:'设置',collaboration:'Webuddy 工作台',issues:'需求列表',aiSchedules:'定时任务',bots:'通道管理',assistant:'AI 助手',runs:'运行记录',approvals:'审查 · 流程确认',codereview:'审查',autotest:'自动化测试',knowledgebase:'知识库',onboarding:'环境接入',sops:'流程模板',flow:'流程设计',agents:'角色定义',mcp:'能力资产',rules:'能力资产',skills:'能力资产',dockerfiles:'环境资产',environments:'环境资产',sandboxes:'环境资产',observability:'统计',projects:'项目配置',platform:'平台管理',runners:'执行机器',settings:'个人配置',access:'MCP 接入与访问密钥',guide:'MCP 接入与访问密钥'}}
 // 设置侧栏只列一级入口；被合并进同一页的子视图（能力资产、环境资产的类型 Tab，
 // 从流程模板打开的流程设计）按 data-nav-match 高亮它们所属的入口。
 function settingsNavMatches(btn,name){return btn.dataset.view===name||String(btn.dataset.navMatch||'').split(/\s+/).includes(name)}
@@ -1849,6 +1850,7 @@ function syncAssetTypeTabs(name){
 }
 function activeViewName(){if(state.currentView)return state.currentView;const el=document.querySelector('.view.active');return el?el.id.replace(/View$/,''):''}
 function restoredView(){
+  if(location.hash.startsWith('#collab:') || (!location.hash && new URL(location.href).searchParams.get('view')==='collab')) return 'collab';
   const titles=viewTitles();
   const hash=(location.hash||'').replace(/^#\/?/,'').split(/[/?]/)[0];
   if(hash==='access')return 'guide';
@@ -1952,6 +1954,7 @@ function syncRunHash(id){
 function persistView(name,push=false){
   localStorage.setItem('agentflow.activeView',name);
   let next=`#/${name}`;
+  if(name==='collab'){const id=collabLinkedTopic();if(id)next='#collab:'+encodeURIComponent(id);}
   if(name==='settings'&&location.hash===QUICK_ACCESS_EXECUTOR_SETTINGS)next=QUICK_ACCESS_EXECUTOR_SETTINGS;
   if(name==='runs'){
     const linked=runRouteId();
@@ -2025,7 +2028,7 @@ function switchView(name){
   setSettingsSidebarExpanded(!narrowSettings?isPureManagement:staying?settingsSidebarExpanded():!!prevView&&!isSettingsManagementView(previous));
   $('#managementEntry')?.classList.toggle('active', isPureManagement);
   $('#railSettingsEntry')?.classList.toggle('active', isPureManagement);
-  const noSidebarViews = ['issues', 'runs', 'approvals', 'observability', 'codereview', 'autotest', 'knowledgebase', 'onboarding', 'sops', 'flow', 'platform'];
+  const noSidebarViews = ['collab', 'issues', 'runs', 'approvals', 'observability', 'codereview', 'autotest', 'knowledgebase', 'onboarding', 'sops', 'flow', 'platform'];
   document.body.classList.toggle('no-sidebar', noSidebarViews.includes(name));
   document.body.classList.toggle('chat-next-active', name==='collaboration');
   if(name==='collaboration')mountNativeChat();
@@ -2083,6 +2086,7 @@ function switchView(name){
   }
   if(name==='issues'){refreshIssues();renderSync();const issueId=new URL(location.href).searchParams.get('issueId');if(issueId)openIssueDetail(issueId)}
 
+  if(name==='collab' && typeof loadCollabView==='function') loadCollabView();
   if(name==='aiSchedules'){renderScheduleJobs();refreshAISchedules()}
   if(name==='bots')loadBots();
   if(name==='assistant')loadAssistantSettings();

@@ -34,6 +34,7 @@
   <link rel="stylesheet" href="/app/flow-canvas.css?v=20261109cli">
   <link rel="stylesheet" href="/app/assistant-settings.css">
   <link rel="stylesheet" href="/preferences.css">
+  <link rel="stylesheet" href="/app/collab.css">
   <link rel="stylesheet" href="/app/issues-list.css">
   <link rel="stylesheet" href="/app/requirement-wizard.css?v=20261116nosop">
   <link rel="stylesheet" href="/app/assets-harness.css">
@@ -81,6 +82,7 @@
       </button>
 
       <!-- 2. 需求（工单） -->
+      <button class="rail-btn nav" data-view="collab" data-tooltip="协作文档" aria-label="协作文档"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M14 3H6v18h12V7zM14 3v5h4M9 12h6M9 16h6"/></svg></button>
       <button class="rail-btn nav" data-view="issues" data-tooltip="需求与任务" aria-label="需求">
         <svg class="agent-icon harness-icon" data-icon="form" data-icon-motion="idle" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><rect x="4" y="3.5" width="16" height="17" rx="2"/><path d="M8 8h8"/><path class="form-fields" d="M8 12h8M8 16h5"/></svg>
         <span class="rail-label">需求</span>
@@ -335,6 +337,7 @@
     </section>
 
     <!-- 需求与 Issue -->
+    <section id="collabView" class="view page-view"><div class="page-heading"><h1>协作文档</h1></div><div id="collabRoot"></div></section>
     <section id="issuesView" class="view page-view">
       <div class="page-heading issue-heading">
         <div><p class="eyebrow">需求与缺陷</p><h1>需求列表</h1><p>查看每条需求的执行结果。失败的点进去看卡在哪，再决定重试或修改。</p></div>
@@ -1405,6 +1408,7 @@
   <script src="/app/hover-ink.js"></script>
   <script src="/app/sidebar-mode-motion.js"></script>
   <script src="/app/sliding-tabs.js?v=20261121lang1"></script>
+  <script src="/app/collab.js"></script>
   <script src="/app/start.js"></script>
   </div>
   </div>
