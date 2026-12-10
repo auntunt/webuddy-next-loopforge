@@ -11,7 +11,7 @@ import (
 )
 
 const (
-	defaultServerURL     = "http://192.168.33.139:8095"
+	defaultServerURL     = "https://buddy.cloudwaveai.cn"
 	defaultListenAddr    = "127.0.0.1:17390"
 	defaultConcurrency   = 3
 	keyringService       = "webuddy-companion"
