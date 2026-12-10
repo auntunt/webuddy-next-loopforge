@@ -58,6 +58,44 @@ func collabSourcesURL(sources []domain.CollabSource) {
 		sources[i].DownloadURL = "/api/collab/topics/" + sources[i].TopicID + "/sources/" + sources[i].ID + "/raw"
 	}
 }
+func (h *collabHandlers) syncState(c *gin.Context) {
+	topics, err := h.repo.ListCollabTopics(c.Query("projectId"))
+	if err != nil {
+		collabError(c, 500, err)
+		return
+	}
+	if u, ok := h.requestUser(c.Request, true); authRequired() && ok && !h.isPlatformAdmin(c.Request) {
+		filtered := make([]domain.CollabTopic, 0, len(topics))
+		for _, t := range topics {
+			if t.ProjectID == "" || h.projectMemberReads(t.ProjectID, u.ID) {
+				filtered = append(filtered, t)
+			}
+		}
+		topics = filtered
+	}
+	var latest time.Time
+	var totalSources, totalEntries int64
+	for _, t := range topics {
+		if t.UpdatedAt.After(latest) {
+			latest = t.UpdatedAt
+		}
+		totalSources += t.SourceCount
+		totalEntries += t.EntryCount
+	}
+	latestStr := ""
+	if !latest.IsZero() {
+		latestStr = latest.UTC().Format(time.RFC3339Nano)
+	}
+	rev := fmt.Sprintf("t%d-s%d-e%d-%d", len(topics), totalSources, totalEntries, latest.UTC().UnixNano())
+	c.JSON(200, gin.H{
+		"revision":        rev,
+		"topicCount":      len(topics),
+		"sourceCount":     totalSources,
+		"entryCount":      totalEntries,
+		"latestUpdatedAt": latestStr,
+	})
+}
+
 func (h *collabHandlers) list(c *gin.Context) {
 	topics, err := h.repo.ListCollabTopics(c.Query("projectId"))
 	if err != nil {
@@ -95,13 +133,14 @@ func (h *collabHandlers) detail(c *gin.Context) {
 }
 
 type collabTopicInput struct {
-	Title         *string `json:"title"`
-	Status        *string `json:"status"`
-	DocMarkdown   *string `json:"docMarkdown"`
-	BaseBranch    *string `json:"baseBranch"`
-	HeadCommitSHA *string `json:"headCommitSha"`
-	ProjectID     *string `json:"projectId"`
-	RepositoryID  *string `json:"repositoryId"`
+	Title             *string `json:"title"`
+	Status            *string `json:"status"`
+	DocMarkdown       *string `json:"docMarkdown"`
+	BaseBranch        *string `json:"baseBranch"`
+	HeadCommitSHA     *string `json:"headCommitSha"`
+	ProjectID         *string `json:"projectId"`
+	RepositoryID      *string `json:"repositoryId"`
+	ExpectedUpdatedAt *string `json:"expectedUpdatedAt"`
 }
 
 func (h *collabHandlers) saveTopic(c *gin.Context) {
@@ -118,6 +157,14 @@ func (h *collabHandlers) saveTopic(c *gin.Context) {
 	if err := c.ShouldBindJSON(&in); err != nil {
 		collabError(c, 400, err)
 		return
+	}
+	if !create && in.ExpectedUpdatedAt != nil && strings.TrimSpace(*in.ExpectedUpdatedAt) != "" {
+		if expected, pErr := time.Parse(time.RFC3339Nano, strings.TrimSpace(*in.ExpectedUpdatedAt)); pErr == nil {
+			if t.UpdatedAt.UTC().Truncate(time.Millisecond).After(expected.UTC().Truncate(time.Millisecond)) {
+				c.JSON(http.StatusConflict, gin.H{"error": "文档已被其他协作者更新，请刷新后再保存", "current": t})
+				return
+			}
+		}
 	}
 	for _, p := range []struct {
 		dst *string

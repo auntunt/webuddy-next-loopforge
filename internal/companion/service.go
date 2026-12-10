@@ -54,6 +54,7 @@ type Service struct {
 	Worktrees *WorktreeManager
 	PTYs      *PTYManager
 	Runner    *RunnerBridge
+	syncer    *syncCoordinator
 }
 
 // NewService constructs a ready-to-use Companion Service from loaded config.
@@ -68,6 +69,7 @@ func NewService(cfg Config) (*Service, error) {
 		Worktrees: wt,
 		PTYs:      NewPTYManager(),
 		Runner:    NewRunnerBridge(),
+		syncer:    &syncCoordinator{},
 	}
 	return svc, nil
 }

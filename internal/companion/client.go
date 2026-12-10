@@ -681,6 +681,11 @@ type CollabTopicDetail struct {
 }
 
 func collabAPIPath(topicID string) string { return "/api/collab/topics/" + url.PathEscape(topicID) }
+func (c *Client) CollabSyncState(ctx context.Context, projectID string) (CollabSyncState, error) {
+	var out CollabSyncState
+	err := c.getJSON(ctx, "/api/collab/sync-state?projectId="+url.QueryEscape(projectID), &out)
+	return out, err
+}
 func (c *Client) ListCollabTopics(ctx context.Context, projectID string) ([]domain.CollabTopic, error) {
 	var out []domain.CollabTopic
 	err := c.getJSON(ctx, "/api/collab/topics?projectId="+url.QueryEscape(projectID), &out)

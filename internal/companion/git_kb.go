@@ -28,6 +28,7 @@ type GitKBSyncResult struct {
 	SnippetCount int              `json:"snippetCount"`
 	HeadSHA      string           `json:"headSha"`
 	SyncedAt     string           `json:"syncedAt"`
+	Unchanged    bool             `json:"unchanged,omitempty"`
 	Snippets     []ContextSnippet `json:"snippets"`
 }
 type GitKBPublishRequest struct {
@@ -41,11 +42,12 @@ type GitKBPublishRequest struct {
 	Push         bool     `json:"push"`
 }
 type GitKBPublishResult struct {
-	FilePath     string `json:"filePath"`
-	RelativePath string `json:"relativePath"`
-	Branch       string `json:"branch"`
-	CommitSHA    string `json:"commitSha"`
-	Pushed       bool   `json:"pushed"`
+	FilePath       string `json:"filePath"`
+	RelativePath   string `json:"relativePath"`
+	Branch         string `json:"branch"`
+	CommitSHA      string `json:"commitSha"`
+	Pushed         bool   `json:"pushed"`
+	FallbackBranch bool   `json:"fallbackBranch,omitempty"`
 }
 
 type gitKBMetadata struct {
@@ -158,6 +160,7 @@ func (s GitKBStore) Sync(ctx context.Context) (*GitKBSyncResult, error) {
 		return nil, err
 	}
 	branch := s.cfg.GitKBBranch
+	unchanged := false
 	if s.cfg.GitKBRepoURL != "" {
 		if _, err := gitOutput(ctx, filepath.Dir(root), "check-ref-format", "--branch", branch); err != nil {
 			return nil, err
@@ -176,24 +179,36 @@ func (s GitKBStore) Sync(ctx context.Context) (*GitKBSyncResult, error) {
 			if strings.TrimSpace(status) != "" {
 				return nil, errors.New("KB working tree has uncommitted changes; commit or stash your edits before syncing")
 			}
-			if err := runGit(ctx, root, "fetch", "origin", branch); err != nil {
-				return nil, err
-			}
 			current, err := gitOutput(ctx, root, "branch", "--show-current")
 			if err != nil {
 				return nil, err
 			}
-			if strings.TrimSpace(current) != branch {
-				if _, err := gitOutput(ctx, root, "show-ref", "--verify", "refs/heads/"+branch); err == nil {
-					if err := runGit(ctx, root, "checkout", branch); err != nil {
-						return nil, err
+			localHead, _ := gitOutput(ctx, root, "rev-parse", "HEAD")
+			// Fast-path: probe remote ref via ls-remote to avoid redundant fetch/pull storms.
+			if strings.TrimSpace(current) == branch && strings.TrimSpace(localHead) != "" {
+				if lsOut, lsErr := gitOutput(ctx, root, "ls-remote", "origin", "refs/heads/"+branch); lsErr == nil {
+					if fields := strings.Fields(lsOut); len(fields) > 0 && fields[0] == strings.TrimSpace(localHead) {
+						unchanged = true
 					}
-				} else if err := runGit(ctx, root, "checkout", "-b", branch, "FETCH_HEAD"); err != nil {
-					return nil, err
 				}
 			}
-			if err := runGit(ctx, root, "pull", "--ff-only", "origin", branch); err != nil {
-				return nil, err
+			if !unchanged {
+				if err := runGit(ctx, root, "fetch", "origin", branch); err != nil {
+					return nil, err
+				}
+				if strings.TrimSpace(current) != branch {
+					if _, err := gitOutput(ctx, root, "show-ref", "--verify", "refs/heads/"+branch); err == nil {
+						if err := runGit(ctx, root, "checkout", branch); err != nil {
+							return nil, err
+						}
+					} else if err := runGit(ctx, root, "checkout", "-b", branch, "FETCH_HEAD"); err != nil {
+						return nil, err
+					}
+				}
+				if err := runGit(ctx, root, "pull", "--rebase", "origin", branch); err != nil {
+					_ = runGit(ctx, root, "rebase", "--abort")
+					return nil, err
+				}
 			}
 		}
 	} else if err := os.MkdirAll(root, 0o755); err != nil {
@@ -210,7 +225,7 @@ func (s GitKBStore) Sync(ctx context.Context) (*GitKBSyncResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &GitKBSyncResult{RepoURL: s.cfg.GitKBRepoURL, Branch: branch, LocalPath: root, SnippetCount: len(snippets), HeadSHA: strings.TrimSpace(head), SyncedAt: time.Now().UTC().Format(time.RFC3339), Snippets: snippets}, nil
+	return &GitKBSyncResult{RepoURL: s.cfg.GitKBRepoURL, Branch: branch, LocalPath: root, SnippetCount: len(snippets), HeadSHA: strings.TrimSpace(head), SyncedAt: time.Now().UTC().Format(time.RFC3339), Unchanged: unchanged, Snippets: snippets}, nil
 }
 
 func gitKBSlug(value string) string {
@@ -250,6 +265,10 @@ func (s GitKBStore) Publish(ctx context.Context, req GitKBPublishRequest) (*GitK
 	category := firstNonEmptyStr(strings.Join(parts, "/"), "experiences")
 	rel := category + "/" + slug + ".md"
 	path := filepath.Join(root, filepath.FromSlash(rel))
+	if _, statErr := os.Stat(path); statErr == nil {
+		rel = fmt.Sprintf("%s/%s-%x.md", category, slug, time.Now().UnixNano()&0xffffff)
+		path = filepath.Join(root, filepath.FromSlash(rel))
+	}
 	// Reject symlinks in the destination path so a category cannot escape the KB.
 	cursor := root
 	for _, part := range append([]string{""}, strings.Split(rel, "/")...) {
@@ -310,10 +329,45 @@ func (s GitKBStore) Publish(ctx context.Context, req GitKBPublishRequest) (*GitK
 			if res.Branch == "" {
 				return nil, errors.New("cannot push KB from detached HEAD; publish with createBranch")
 			}
-			if err := runGit(ctx, root, "push", "-u", "origin", res.Branch); err != nil {
-				return nil, err
+			if req.CreateBranch {
+				if err := runGit(ctx, root, "push", "-u", "origin", res.Branch); err != nil {
+					return nil, err
+				}
+				res.Pushed = true
+			} else {
+				var pushErr error
+				for attempt := 0; attempt < 3; attempt++ {
+					if pushErr = runGit(ctx, root, "push", "-u", "origin", res.Branch); pushErr == nil {
+						res.Pushed = true
+						break
+					}
+					if fetchErr := runGit(ctx, root, "fetch", "origin", res.Branch); fetchErr != nil {
+						break
+					}
+					if rebaseErr := runGit(ctx, root, "rebase", "origin/"+res.Branch); rebaseErr != nil {
+						_ = runGit(ctx, root, "rebase", "--abort")
+						fallback := fmt.Sprintf("kb/%s-%d", slug, time.Now().UnixNano())
+						if err := runGit(ctx, root, "checkout", "-b", fallback); err != nil {
+							return nil, fmt.Errorf("kb push conflict and fallback branch failed: %w", err)
+						}
+						if err := runGit(ctx, root, "push", "-u", "origin", fallback); err != nil {
+							_ = runGit(ctx, root, "checkout", res.Branch)
+							return nil, fmt.Errorf("kb push fallback failed: %w", err)
+						}
+						res.Branch = fallback
+						res.FallbackBranch = true
+						res.Pushed = true
+						_ = runGit(ctx, root, "checkout", s.cfg.GitKBBranch)
+						break
+					}
+					if sha, sErr := gitOutput(ctx, root, "rev-parse", "HEAD"); sErr == nil {
+						res.CommitSHA = strings.TrimSpace(sha)
+					}
+				}
+				if !res.Pushed {
+					return nil, pushErr
+				}
 			}
-			res.Pushed = true
 		}
 	}
 	return res, nil

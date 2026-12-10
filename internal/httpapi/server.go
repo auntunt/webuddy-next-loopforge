@@ -406,6 +406,7 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 	g.POST("/api/notification-deliveries/:deliveryId/retry", api.notifications.retry)
 
 	// --- auth & users ---
+	g.GET("/api/collab/sync-state", api.collab.syncState)
 	g.GET("/api/collab/topics", api.collab.list)
 	g.POST("/api/collab/topics", api.collab.saveTopic)
 	g.GET("/api/collab/topics/:id", api.collab.detail)

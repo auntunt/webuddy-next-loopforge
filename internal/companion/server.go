@@ -52,6 +52,10 @@ func NewServer(svc *Service) http.Handler {
 		c.Data(http.StatusOK, "text/css; charset=utf-8", xtermCSS)
 	})
 
+	r.GET("/api/sync/status", func(c *gin.Context) {
+		force := c.Query("force") == "1" || c.Query("force") == "true"
+		c.JSON(http.StatusOK, gin.H{"ok": true, "sync": svc.SyncStatus(c.Request.Context(), force)})
+	})
 	r.GET("/api/collab/topics", func(c *gin.Context) {
 		out, err := svc.Client.ListCollabTopics(c.Request.Context(), c.Query("projectId"))
 		if err != nil {
@@ -730,6 +734,7 @@ func Serve(ctx context.Context, svc *Service, addr string) error {
 	if !isLoopbackListenAddr(addr) {
 		return errors.New("companion server only permits binding to loopback addresses (127.0.0.1 / localhost)")
 	}
+	svc.StartBackgroundSync(ctx)
 	srv := &http.Server{
 		Addr:              addr,
 		Handler:           NewServer(svc),

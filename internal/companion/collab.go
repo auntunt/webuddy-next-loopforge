@@ -21,14 +21,16 @@ type CollabDropRequest struct {
 	SyncSources   bool   `json:"syncSources"`
 }
 type CollabDropResult struct {
-	TopicID       string   `json:"topicId"`
-	TopicSlug     string   `json:"topicSlug"`
-	EntryID       string   `json:"entryId"`
-	WorkspacePath string   `json:"workspacePath"`
-	DropFilePath  string   `json:"dropFilePath"`
-	DocFilePath   string   `json:"docFilePath"`
-	SyncedSources []string `json:"syncedSources"`
-	PromptText    string   `json:"promptText"`
+	TopicID          string   `json:"topicId"`
+	TopicSlug        string   `json:"topicSlug"`
+	EntryID          string   `json:"entryId"`
+	WorkspacePath    string   `json:"workspacePath"`
+	DropFilePath     string   `json:"dropFilePath"`
+	DocFilePath      string   `json:"docFilePath"`
+	SyncedSources    []string `json:"syncedSources"`
+	PromptText       string   `json:"promptText"`
+	WorkspaceHeadSHA string   `json:"workspaceHeadSha,omitempty"`
+	HeadMatches      bool     `json:"headMatches"`
 }
 type CollabFixReceiptRequest struct {
 	TopicID       string `json:"topicId"`
@@ -167,6 +169,15 @@ func (s *Service) DropCollabTopic(ctx context.Context, req CollabDropRequest) (C
 	if err = collabWrite(root, ".webuddy/drop-active.md", []byte(out.PromptText)); err != nil {
 		return out, err
 	}
+	if commonDir, gErr := gitCommonDir(ctx, workspace); gErr == nil {
+		_ = ensureGitExclude(commonDir, []string{".webuddy/drop-active.md", ".webuddy/context.md", ".webuddy/topics/"})
+		if wsHead, hErr := gitOutput(ctx, workspace, "rev-parse", "--short", "HEAD"); hErr == nil {
+			out.WorkspaceHeadSHA = strings.TrimSpace(wsHead)
+		}
+	}
+	out.HeadMatches = t.HeadCommitSHA == "" || out.WorkspaceHeadSHA == "" ||
+		strings.HasPrefix(out.WorkspaceHeadSHA, t.HeadCommitSHA) ||
+		strings.HasPrefix(t.HeadCommitSHA, out.WorkspaceHeadSHA)
 	return out, nil
 }
 func (s *Service) PostCollabFixReceipt(ctx context.Context, req CollabFixReceiptRequest) (domain.CollabEntry, error) {

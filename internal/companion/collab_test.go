@@ -249,6 +249,9 @@ func TestCollabServerRoutes(t *testing.T) {
 	if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &dropResp) != nil || !dropResp.OK || dropResp.Result.DocFilePath == "" {
 		t.Fatalf("unexpected drop envelope code=%d body=%s", rec.Code, rec.Body.String())
 	}
+	if statusOut, err := exec.Command("git", "-C", ws, "status", "--porcelain").CombinedOutput(); err != nil || strings.TrimSpace(string(statusOut)) != "" {
+		t.Fatalf("drop polluted git working tree: err=%v status=%q", err, string(statusOut))
+	}
 
 	recBody, _ := json.Marshal(map[string]any{"workspacePath": ws, "summary": "done"})
 	req = httptest.NewRequest(http.MethodPost, "/api/collab/topics/ct_srv/receipt", bytes.NewReader(recBody))

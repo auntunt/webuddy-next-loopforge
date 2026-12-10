@@ -156,3 +156,41 @@ func TestGitKBConfig(t *testing.T) {
 		t.Fatalf("env: %+v", loaded)
 	}
 }
+
+func TestGitKBConcurrentPublishRebaseRetryAndLsRemoteFastPath(t *testing.T) {
+	ctx := context.Background()
+	seed := initTempGitRepo(t)
+	remote := filepath.Join(t.TempDir(), "team-kb.git")
+	for _, args := range [][]string{{"init", "--bare", remote}, {"remote", "add", "origin", remote}, {"push", "-u", "origin", "main"}} {
+		if err := runGit(ctx, seed, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	devA := GitKBStore{cfg: Config{GitKBRepoURL: remote, GitKBBranch: "main", GitKBLocalPath: filepath.Join(t.TempDir(), "kb-a")}}
+	devB := GitKBStore{cfg: Config{GitKBRepoURL: remote, GitKBBranch: "main", GitKBLocalPath: filepath.Join(t.TempDir(), "kb-b")}}
+	if _, err := devA.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := devB.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Second sync with unchanged remote must hit ls-remote fast-path.
+	fast, err := devB.Sync(ctx)
+	if err != nil || !fast.Unchanged {
+		t.Fatalf("expected ls-remote unchanged fast-path, got %+v err=%v", fast, err)
+	}
+	// Device A pushes to main; Device B (still on old HEAD) publishes concurrently without pulling first.
+	resA, err := devA.Publish(ctx, GitKBPublishRequest{Title: "规则A", Category: "rules", Content: "时效 90 天", Commit: true, Push: true})
+	if err != nil || !resA.Pushed || resA.Branch != "main" {
+		t.Fatalf("devA publish: %+v err=%v", resA, err)
+	}
+	resB, err := devB.Publish(ctx, GitKBPublishRequest{Title: "规则B", Category: "rules", Content: "题别与题型分离", Commit: true, Push: true})
+	if err != nil || !resB.Pushed || resB.Branch != "main" || resB.FallbackBranch {
+		t.Fatalf("devB rebase-retry publish failed: %+v err=%v", resB, err)
+	}
+	// Device A syncs and must see both rules with zero conflicts.
+	afterA, err := devA.Sync(ctx)
+	if err != nil || afterA.Unchanged || afterA.SnippetCount != 2 {
+		t.Fatalf("devA after sync: %+v err=%v", afterA, err)
+	}
+}
