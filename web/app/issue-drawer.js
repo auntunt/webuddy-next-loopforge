@@ -297,6 +297,7 @@ function renderIssueDetailTab(){
       await openIssueDetail(issue.id,state.issueDetailTab).catch(()=>{});
     }
   });
+  window.checkRunMergePermissions?.(host);
   host.querySelectorAll('[data-open-logs]').forEach(b=>b.onclick=()=>openRunFromId(b.dataset.openLogs,{forceRuns:true}));
   host.querySelectorAll('[data-export-logs]').forEach(b=>b.onclick=()=>downloadRunLogs(b.dataset.exportLogs));
   host.querySelectorAll('[data-artifact]').forEach(b=>b.onclick=()=>previewArtifact(data.run,b.dataset.artifact));
@@ -898,7 +899,7 @@ function drawerRunPRButtonsHTML(issue,data){
   const prNo=(typeof window.extractPRNumber==='function')?window.extractPRNumber(prUrl):(prUrl.match(/(?:pull|pulls|pull-requests|merge_requests)\/(\d+)/)?.[1]||'');
   const prMerged=Boolean(issue?.deliveryState==='merged'||(issue?.deliveryMrs||[]).some(m=>m.state==='merged')||(run.events||[]).some(e=>e.type==='autonomy.pr_merged'));
   if(prUrl){
-    return `<a class="button primary small" href="${escapeHTML(safeURL(prUrl))}" target="_blank" rel="noopener noreferrer">${prMerged?'查看已合入 PR':'查看并审阅 PR'}${prNo?' #'+escapeHTML(prNo):''} ↗</a>${prMerged?'<span class="hui-badge" data-size="sm" data-tone="success"><span class="hui-badge-label">PR 已合入</span></span>':`<button type="button" class="button primary small" data-drawer-merge-pr="${escapeHTML(run.id)}">一键合入 PR${prNo?' #'+escapeHTML(prNo):''}</button>`}`;
+    return `<a class="button primary small" href="${escapeHTML(safeURL(prUrl))}" target="_blank" rel="noopener noreferrer">${prMerged?'查看已合入 PR':'查看并审阅 PR'}${prNo?' #'+escapeHTML(prNo):''} ↗</a>${prMerged?'<span class="hui-badge" data-size="sm" data-tone="success"><span class="hui-badge-label">PR 已合入</span></span>':`<button type="button" class="button primary small" data-drawer-merge-pr="${escapeHTML(run.id)}" data-pr-url="${escapeHTML(prUrl)}" disabled>一键合入 PR${prNo?' #'+escapeHTML(prNo):''}</button>`}`;
   }
   const hasPatch=(run.artifacts||[]).some(a=>a&&(a.name==='repository-patch'||/\.patch$/i.test(a.path||a.name||'')));
   const hasWorkBranch=rcs.some(rc=>Boolean(String(rc?.workBranch||'').trim()));

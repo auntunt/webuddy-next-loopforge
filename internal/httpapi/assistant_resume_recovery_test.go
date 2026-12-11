@@ -99,6 +99,7 @@ func TestResumeRecoverableOnlyForUnusableJournals(t *testing.T) {
 		errors.New("status code 429: rate limit exceeded"),
 		errors.New("status 401 unauthorized"),
 		errors.New("insufficient_quota"),
+		errors.New(`invalid_request_error: Unsupported custom tool: 'exec'. Only 'apply_patch' is supported.`),
 		errAssistantCredentialRejected,
 		errAssistantCLIMissing,
 		assistantCredentialError{engine: "codex"},
