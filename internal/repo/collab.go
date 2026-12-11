@@ -9,11 +9,11 @@ import (
 )
 
 func collabTopicFromRow(r collabTopicRow) domain.CollabTopic {
-	v := domain.CollabTopic{ID: r.ID, ProjectID: r.ProjectID, RepositoryID: r.RepositoryID, Slug: r.Slug, Title: r.Title, Status: r.Status, DocMarkdown: r.DocMarkdown, BaseBranch: r.BaseBranch, HeadCommitSHA: r.HeadCommitSHA, DocRepoPath: r.DocRepoPath, CreatedBy: r.CreatedBy, UpdatedBy: r.UpdatedBy, CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt}
+	v := domain.CollabTopic{ID: r.ID, ProjectID: r.ProjectID, RepositoryID: r.RepositoryID, Slug: r.Slug, Title: r.Title, Status: r.Status, DocMarkdown: r.DocMarkdown, BaseBranch: r.BaseBranch, HeadCommitSHA: r.HeadCommitSHA, DocRepoPath: r.DocRepoPath, MetricsJSON: r.MetricsJSON, CreatedBy: r.CreatedBy, UpdatedBy: r.UpdatedBy, CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt}
 	return v
 }
 func collabTopicToRow(v domain.CollabTopic) collabTopicRow {
-	r := collabTopicRow{ID: v.ID, ProjectID: v.ProjectID, RepositoryID: v.RepositoryID, Slug: v.Slug, Title: v.Title, Status: v.Status, DocMarkdown: v.DocMarkdown, BaseBranch: v.BaseBranch, HeadCommitSHA: v.HeadCommitSHA, DocRepoPath: v.DocRepoPath, CreatedBy: v.CreatedBy, UpdatedBy: v.UpdatedBy, CreatedAt: v.CreatedAt, UpdatedAt: v.UpdatedAt}
+	r := collabTopicRow{ID: v.ID, ProjectID: v.ProjectID, RepositoryID: v.RepositoryID, Slug: v.Slug, Title: v.Title, Status: v.Status, DocMarkdown: v.DocMarkdown, BaseBranch: v.BaseBranch, HeadCommitSHA: v.HeadCommitSHA, DocRepoPath: v.DocRepoPath, MetricsJSON: v.MetricsJSON, CreatedBy: v.CreatedBy, UpdatedBy: v.UpdatedBy, CreatedAt: v.CreatedAt, UpdatedAt: v.UpdatedAt}
 	return r
 }
 func (s *Store) ListCollabTopics(projectID string) ([]domain.CollabTopic, error) {

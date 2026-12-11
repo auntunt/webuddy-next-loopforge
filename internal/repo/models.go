@@ -793,6 +793,7 @@ type collabTopicRow struct {
 	BaseBranch    string `gorm:"type:text"`
 	HeadCommitSHA string `gorm:"type:text"`
 	DocRepoPath   string `gorm:"type:text"`
+	MetricsJSON   string `gorm:"type:text"`
 	CreatedBy     string `gorm:"type:text"`
 	UpdatedBy     string `gorm:"type:text"`
 	CreatedAt     time.Time

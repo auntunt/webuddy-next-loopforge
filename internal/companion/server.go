@@ -134,6 +134,20 @@ func NewServer(svc *Service) http.Handler {
 		}
 		c.JSON(http.StatusCreated, gin.H{"ok": true, "entry": out})
 	})
+	r.POST("/api/collab/topics/:id/promote-rule", func(c *gin.Context) {
+		var req CollabPromoteRuleRequest
+		if err := c.ShouldBindJSON(&req); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		req.TopicID = c.Param("id")
+		out, err := svc.PromoteCollabRule(c.Request.Context(), req)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"ok": true, "result": out})
+	})
 	r.GET("/api/health", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"ok": true, "service": "webuddy-companion"})
 	})

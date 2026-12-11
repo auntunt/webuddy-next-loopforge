@@ -219,3 +219,64 @@ func (s *Service) PostCollabFixReceipt(ctx context.Context, req CollabFixReceipt
 	}
 	return s.Client.CreateCollabEntry(ctx, req.TopicID, domain.CollabEntry{Kind: "fix_receipt", AuthorKind: "human", AuthorName: req.AuthorName, CommitSHA: commit, Summary: req.Summary, BodyMarkdown: req.Summary + "\n\n```diff\n" + evidence + "\n```"})
 }
+
+type CollabPromoteRuleRequest struct {
+	TopicID       string   `json:"topicId"`
+	Title         string   `json:"title"`
+	Category      string   `json:"category"`
+	Content       string   `json:"content"`
+	Tags          []string `json:"tags"`
+	WorkspacePath string   `json:"workspacePath,omitempty"`
+	WriteReviewMD bool     `json:"writeReviewMd,omitempty"`
+}
+
+type CollabPromoteRuleResult struct {
+	KBResult     *GitKBPublishResult `json:"kbResult"`
+	ReviewMDPath string              `json:"reviewMdPath,omitempty"`
+}
+
+// PromoteCollabRule compounds a decided rule into team-kb (via rebase-retry) and optionally workspace REVIEW.md.
+func (s *Service) PromoteCollabRule(ctx context.Context, req CollabPromoteRuleRequest) (CollabPromoteRuleResult, error) {
+	var out CollabPromoteRuleResult
+	title := strings.TrimSpace(req.Title)
+	content := strings.TrimSpace(req.Content)
+	if title == "" || content == "" {
+		return out, errors.New("title and content are required")
+	}
+	category := firstNonEmptyStr(strings.TrimSpace(req.Category), "rules")
+	tags := append([]string{"collab-rule"}, req.Tags...)
+	if req.TopicID != "" {
+		tags = append(tags, req.TopicID)
+	}
+	kbRes, err := (GitKBStore{cfg: s.Config()}).Publish(ctx, GitKBPublishRequest{
+		Title:        title,
+		Category:     category,
+		Content:      content,
+		Summary:      "从协作议题固化的团队硬规则",
+		Tags:         tags,
+		Commit:       true,
+		CreateBranch: false,
+		Push:         true,
+	})
+	if err != nil {
+		return out, err
+	}
+	out.KBResult = kbRes
+	if req.WriteReviewMD && strings.TrimSpace(req.WorkspacePath) != "" {
+		if ws, wErr := collabWorkspace(req.WorkspacePath); wErr == nil {
+			reviewPath := filepath.Join(ws, "REVIEW.md")
+			existing, _ := os.ReadFile(reviewPath)
+			block := fmt.Sprintf("\n## %s\n\n%s\n", title, content)
+			if len(existing) == 0 {
+				block = "# Repository Review Rules (REVIEW.md)\n" + block
+			}
+			if !strings.Contains(string(existing), title) {
+				if err := os.WriteFile(reviewPath, append(existing, []byte(block)...), 0o644); err != nil {
+					return out, err
+				}
+			}
+			out.ReviewMDPath = reviewPath
+		}
+	}
+	return out, nil
+}

@@ -140,6 +140,7 @@ type collabTopicInput struct {
 	HeadCommitSHA     *string `json:"headCommitSha"`
 	ProjectID         *string `json:"projectId"`
 	RepositoryID      *string `json:"repositoryId"`
+	MetricsJSON       *string `json:"metricsJson"`
 	ExpectedUpdatedAt *string `json:"expectedUpdatedAt"`
 }
 
@@ -169,7 +170,7 @@ func (h *collabHandlers) saveTopic(c *gin.Context) {
 	for _, p := range []struct {
 		dst *string
 		src *string
-	}{{&t.Title, in.Title}, {&t.Status, in.Status}, {&t.DocMarkdown, in.DocMarkdown}, {&t.BaseBranch, in.BaseBranch}, {&t.HeadCommitSHA, in.HeadCommitSHA}, {&t.ProjectID, in.ProjectID}, {&t.RepositoryID, in.RepositoryID}} {
+	}{{&t.Title, in.Title}, {&t.Status, in.Status}, {&t.DocMarkdown, in.DocMarkdown}, {&t.BaseBranch, in.BaseBranch}, {&t.HeadCommitSHA, in.HeadCommitSHA}, {&t.ProjectID, in.ProjectID}, {&t.RepositoryID, in.RepositoryID}, {&t.MetricsJSON, in.MetricsJSON}} {
 		if p.src != nil {
 			*p.dst = *p.src
 		}
@@ -420,15 +421,42 @@ func (h *collabHandlers) createEntry(c *gin.Context) {
 		e.AuthorName = h.actor(c)
 	}
 	if e.Kind == "ai_audit" && len(e.Items) == 0 {
+		fileLocRe := regexp.MustCompile("`([a-zA-Z0-9_./-]+\\.[a-zA-Z0-9]+(?::\\d+)?)`")
 		for _, line := range strings.Split(e.BodyMarkdown, "\n") {
 			if m := collabBullet.FindStringSubmatch(line); m != nil {
-				e.Items = append(e.Items, domain.CollabAuditItem{ID: fmt.Sprintf("item-%d", len(e.Items)+1), Text: m[1]})
+				text := strings.TrimSpace(m[1])
+				cat, sev := classifyAuditItem(text)
+				loc := ""
+				if fm := fileLocRe.FindStringSubmatch(text); fm != nil {
+					loc = fm[1]
+				}
+				e.Items = append(e.Items, domain.CollabAuditItem{
+					ID:             fmt.Sprintf("item-%d", len(e.Items)+1),
+					Text:           text,
+					Category:       cat,
+					Severity:       sev,
+					FilePath:       loc,
+					VerifierStatus: "verified",
+				})
 			}
 		}
 	}
 	for i := range e.Items {
 		if e.Items[i].ID == "" {
 			e.Items[i].ID = fmt.Sprintf("item-%d", i+1)
+		}
+		if e.Items[i].Category == "" {
+			e.Items[i].Category, e.Items[i].Severity = classifyAuditItem(e.Items[i].Text)
+		}
+		if e.Items[i].Severity == "" {
+			if e.Items[i].Category == "bug" {
+				e.Items[i].Severity = "medium"
+			} else {
+				e.Items[i].Severity = "low"
+			}
+		}
+		if e.Items[i].VerifierStatus == "" {
+			e.Items[i].VerifierStatus = "verified"
 		}
 	}
 	e, err := h.repo.CreateCollabEntry(e)
@@ -458,6 +486,8 @@ func (h *collabHandlers) editEntry(c *gin.Context) {
 			BodyMarkdown *string `json:"bodyMarkdown"`
 			Items        []struct {
 				ID        string  `json:"id"`
+				Category  *string `json:"category"`
+				Severity  *string `json:"severity"`
 				Checked   *bool   `json:"checked"`
 				Dismissed *bool   `json:"dismissed"`
 				HumanNote *string `json:"humanNote"`
@@ -480,6 +510,12 @@ func (h *collabHandlers) editEntry(c *gin.Context) {
 					continue
 				}
 				found = true
+				if item.Category != nil && (*item.Category == "bug" || *item.Category == "nit" || *item.Category == "pre_existing") {
+					e.Items[i].Category = *item.Category
+				}
+				if item.Severity != nil && (*item.Severity == "high" || *item.Severity == "medium" || *item.Severity == "low") {
+					e.Items[i].Severity = *item.Severity
+				}
 				if item.Checked != nil {
 					e.Items[i].Checked = *item.Checked
 				}
@@ -519,4 +555,18 @@ func (h *collabHandlers) editEntry(c *gin.Context) {
 	}
 	b := domain.BuildCollabDropBundle(t, &e, sources)
 	c.JSON(200, gin.H{"bundle": b})
+}
+
+func classifyAuditItem(text string) (category, severity string) {
+	lower := strings.ToLower(text)
+	switch {
+	case strings.Contains(lower, "[pre-existing]") || strings.Contains(lower, "[pre_existing]") || strings.Contains(text, "历史遗留") || strings.Contains(text, "既有问题"):
+		return "pre_existing", "low"
+	case strings.Contains(lower, "[nit]") || strings.Contains(text, "微调") || strings.Contains(text, "样式") || strings.Contains(text, "风格") || strings.Contains(text, "可选"):
+		return "nit", "low"
+	case strings.Contains(lower, "[high]") || strings.Contains(lower, "[p0]") || strings.Contains(lower, "[bug]") || strings.Contains(text, "高危") || strings.Contains(text, "严重") || strings.Contains(text, "安全") || strings.Contains(text, "矛盾") || strings.Contains(text, "过期") || strings.Contains(text, "缺失"):
+		return "bug", "high"
+	default:
+		return "bug", "medium"
+	}
 }

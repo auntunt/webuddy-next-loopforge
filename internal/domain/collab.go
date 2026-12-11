@@ -17,6 +17,7 @@ type CollabTopic struct {
 	BaseBranch    string    `json:"baseBranch"`
 	HeadCommitSHA string    `json:"headCommitSha"`
 	DocRepoPath   string    `json:"docRepoPath"`
+	MetricsJSON   string    `json:"metricsJson,omitempty"`
 	CreatedBy     string    `json:"createdBy"`
 	UpdatedBy     string    `json:"updatedBy"`
 	CreatedAt     time.Time `json:"createdAt"`
@@ -41,11 +42,15 @@ type CollabSource struct {
 }
 
 type CollabAuditItem struct {
-	ID        string `json:"id"`
-	Text      string `json:"text"`
-	Checked   bool   `json:"checked"`
-	Dismissed bool   `json:"dismissed"`
-	HumanNote string `json:"humanNote"`
+	ID             string `json:"id"`
+	Text           string `json:"text"`
+	Category       string `json:"category,omitempty"`       // bug | nit | pre_existing
+	Severity       string `json:"severity,omitempty"`       // high | medium | low
+	FilePath       string `json:"filePath,omitempty"`       // e.g. exam/generator.py:42
+	VerifierStatus string `json:"verifierStatus,omitempty"` // verified | unverified
+	Checked        bool   `json:"checked"`
+	Dismissed      bool   `json:"dismissed"`
+	HumanNote      string `json:"humanNote"`
 }
 
 type CollabEntry struct {
@@ -82,12 +87,58 @@ func BuildCollabDropBundle(topic CollabTopic, entry *CollabEntry, sources []Coll
 	p.WriteString("## 待处理审计项与人工批注\n已划掉项明确排除，不得重新加入本次任务。\n")
 	if entry != nil {
 		fmt.Fprintf(&p, "卡片：%s\n验收 Commit SHA：%s\n%s\n", entry.ID, entry.CommitSHA, entry.Summary)
-		for _, item := range entry.Items {
-			if item.Dismissed {
-				continue
+		// Rank high-signal bugs first, then nits, then pre-existing items (Anthropic Code Review pattern).
+		rank := func(it CollabAuditItem) int {
+			cat := it.Category
+			if cat == "" {
+				cat = "bug"
 			}
+			base := 0
+			switch cat {
+			case "bug":
+				base = 0
+			case "nit":
+				base = 10
+			case "pre_existing":
+				base = 20
+			}
+			switch it.Severity {
+			case "high":
+				return base + 0
+			case "medium":
+				return base + 1
+			default:
+				return base + 2
+			}
+		}
+		active := make([]CollabAuditItem, 0, len(entry.Items))
+		for _, item := range entry.Items {
+			if !item.Dismissed {
+				active = append(active, item)
+			}
+		}
+		for i := 0; i < len(active); i++ {
+			for j := i + 1; j < len(active); j++ {
+				if rank(active[j]) < rank(active[i]) {
+					active[i], active[j] = active[j], active[i]
+				}
+			}
+		}
+		for _, item := range active {
 			b.ActiveItems = append(b.ActiveItems, item)
-			fmt.Fprintf(&p, "- %s\n  人工批注：%s\n", item.Text, item.HumanNote)
+			cat := item.Category
+			if cat == "" {
+				cat = "bug"
+			}
+			sev := item.Severity
+			if sev == "" {
+				sev = "medium"
+			}
+			loc := ""
+			if item.FilePath != "" {
+				loc = " (`" + item.FilePath + "`)"
+			}
+			fmt.Fprintf(&p, "- [%s/%s]%s %s\n  人工批注：%s\n", strings.ToUpper(cat), strings.ToUpper(sev), loc, item.Text, item.HumanNote)
 		}
 		if entry.Kind != "ai_audit" {
 			fmt.Fprintf(&p, "\n%s\n", entry.BodyMarkdown)
@@ -100,7 +151,7 @@ func BuildCollabDropBundle(topic CollabTopic, entry *CollabEntry, sources []Coll
 	for _, s := range sources {
 		fmt.Fprintf(&p, "- %s — %s\n", s.RepoRelativePath, s.Caption)
 	}
-	fmt.Fprintf(&p, "\n## 文档正文\n%s\n\n## 系统性排查要求\n先阅读文档与源头素材，核对验收 Commit SHA。沿调用链核实问题与影响范围，遵循人工批注，仅处理未划掉项。保留原始附件，不压缩或删减。完成针对性测试，报告修改、验证证据与未解决事项，再发布修复回执。\n", topic.DocMarkdown)
+	fmt.Fprintf(&p, "\n## 文档正文\n%s\n\n## 系统性排查与防漂移要求（Anthropic Review 准则）\n1. 先阅读文档、源头素材与仓库 REVIEW.md（若存在），核对验收 Commit SHA。\n2. **同类问题全仓横扫（Same-Bug Sweep）**：每修复一条 BUG 项，必须检索整个仓库/PR 中是否存在同类实例并一次性修全，避免只改单点遗漏其他文件。\n3. **增量聚焦（Delta Focus）**：严格按上述高信号 BUG 项与人工批注执行，严禁擅自恢复已划掉项或顺带大改无关历史代码。\n4. 保留原始附件不压缩删减；完成针对性测试并记录验证证据后，回传修复回执。\n", topic.DocMarkdown)
 	b.PromptMarkdown = p.String()
 	return b
 }
