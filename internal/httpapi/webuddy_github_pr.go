@@ -673,12 +673,16 @@ func (h *runsHandlers) mergeGitHubPR(c *gin.Context) {
 		ReleaseTag   string `json:"releaseTag"`
 		ReleaseName  string `json:"releaseName"`
 		ForceMerge   bool   `json:"forceMerge"`
+		CheckOnly    bool   `json:"checkOnly"`
 		RepositoryID string `json:"repositoryId"`
 		PRURL        string `json:"prUrl"`
 	}
-	_ = c.ShouldBindJSON(&reqBody)
+	if err := c.ShouldBindJSON(&reqBody); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "无效的合入请求"})
+		return
+	}
 
-	if !reqBody.ForceMerge && pid != "" {
+	if !reqBody.CheckOnly && !reqBody.ForceMerge && pid != "" {
 		for _, rev := range h.repo.CodeReviews(pid, 30) {
 			if strings.TrimSpace(rev.SupersededBy) != "" {
 				continue
@@ -750,6 +754,33 @@ func (h *runsHandlers) mergeGitHubPR(c *gin.Context) {
 		return
 	}
 
+	if ref.Provider == "github" {
+		apiBase := "https://api.github.com"
+		if !strings.EqualFold(ref.Host, "github.com") {
+			apiBase = ref.Origin + "/api/v3"
+		}
+		if forgeTestAPIBase != "" {
+			apiBase = strings.TrimRight(forgeTestAPIBase, "/")
+		}
+		allowed, err := githubRepositoryMergePermission(c.Request.Context(), apiBase, gitToken, ref.Owner, ref.Repo)
+		if err != nil {
+			c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+			return
+		}
+		if reqBody.CheckOnly {
+			c.JSON(http.StatusOK, gin.H{"canMerge": allowed, "reason": githubMergePermissionReason(allowed)})
+			return
+		}
+		if !allowed {
+			c.JSON(http.StatusForbidden, gin.H{"error": githubMergePermissionReason(false), "code": "UPSTREAM_MERGE_PERMISSION_REQUIRED"})
+			return
+		}
+	}
+	if reqBody.CheckOnly {
+		c.JSON(http.StatusOK, gin.H{"canMerge": true})
+		return
+	}
+
 	releaseURL := ""
 	releaseTag := strings.TrimSpace(reqBody.ReleaseTag)
 	releaseErr := ""
@@ -785,6 +816,9 @@ func (h *runsHandlers) mergeGitHubPR(c *gin.Context) {
 		_ = json.Unmarshal(respRaw, &mergeResp)
 		if resp.StatusCode != http.StatusOK && !strings.Contains(strings.ToLower(mergeResp.Message), "already merged") {
 			msg := strings.TrimSpace(mergeResp.Message)
+			if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusForbidden {
+				msg = "GitHub 拒绝合并，请检查当前令牌对上游仓库的写入权限及分支保护规则；已提交的 PR 不受影响"
+			}
 			if msg == "" {
 				msg = fmt.Sprintf("HTTP %d", resp.StatusCode)
 			}

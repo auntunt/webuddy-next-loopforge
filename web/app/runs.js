@@ -1333,6 +1333,32 @@ async function createRunGitHubPR(runId,btn){
     return false;
   }
 }
+// Read-only preflight: never offer merge actions until permissions are known.
+async function checkRunMergePermissions(host){
+  const checks=new Map();
+  host.querySelectorAll('[data-drawer-merge-pr],[data-merge-github-pr],[data-merge-release-pr]').forEach(async btn=>{
+    const runId=btn.dataset.drawerMergePr||btn.dataset.mergeGithubPr||btn.dataset.mergeReleasePr;
+    const prUrl=btn.dataset.prUrl||'';
+    const original=btn.textContent;
+    btn.disabled=true;
+    btn.textContent='检查合并权限…';
+    const key=JSON.stringify([runId,prUrl]);
+    if(!checks.has(key))checks.set(key,api(`/api/runs/${encodeURIComponent(runId)}/merge-pr`,{method:'POST',body:JSON.stringify({checkOnly:true,prUrl})}));
+    try{
+      const result=await checks.get(key);
+      if(!btn.isConnected)return;
+      btn.disabled=result.canMerge!==true;
+      btn.textContent=result.canMerge===true?original:'等待维护者合并';
+      btn.title=result.reason||'';
+      if(result.canMerge!==true&&btn.dataset.mergeReleasePr)btn.hidden=true;
+    }catch(err){
+      if(!btn.isConnected)return;
+      btn.textContent='合并权限未确认';
+      btn.title=err?.message||'请稍后重新打开页面';
+    }
+  });
+}
+window.checkRunMergePermissions=checkRunMergePermissions;
 async function mergeRunGitHubPR(runId,btn,withRelease=false){
   if(!runId||btn?.disabled)return false;
   let releaseTag='';
@@ -1348,7 +1374,7 @@ async function mergeRunGitHubPR(runId,btn,withRelease=false){
   try{
     let res;
     try{
-      res=await api(`/api/runs/${encodeURIComponent(runId)}/merge-pr`,{method:'POST',body:JSON.stringify({autoRelease:!!withRelease,releaseTag})});
+      res=await api(`/api/runs/${encodeURIComponent(runId)}/merge-pr`,{method:'POST',body:JSON.stringify({autoRelease:!!withRelease,releaseTag,prUrl:btn?.dataset.prUrl||''})});
     }catch(firstErr){
       const msg=String(firstErr?.message||'');
       if(msg.includes('阻断项')){
@@ -1358,7 +1384,7 @@ async function mergeRunGitHubPR(runId,btn,withRelease=false){
           if(btn){btn.disabled=false;btn.textContent=orig}
           return false;
         }
-        res=await api(`/api/runs/${encodeURIComponent(runId)}/merge-pr`,{method:'POST',body:JSON.stringify({autoRelease:!!withRelease,releaseTag,forceMerge:true})});
+        res=await api(`/api/runs/${encodeURIComponent(runId)}/merge-pr`,{method:'POST',body:JSON.stringify({autoRelease:!!withRelease,releaseTag,forceMerge:true,prUrl:btn?.dataset.prUrl||''})});
       }else{
         throw firstErr;
       }
@@ -1477,7 +1503,7 @@ function deliveryReviewSummaryCardHTML(r,ctx,runProject){
   const prAction=isHttpPR
     ? (`<a class="button ${prMerged?'ghost':'primary'} small" href="${escapeHTML(prUrl)}" target="_blank" rel="noopener noreferrer">${window.wbIcon?wbIcon('external-link',13):''} ${prMerged?'查看已合入 PR':'查看并审阅 PR'}${prNum?' #'+escapeHTML(prNum):''}</a>`
       + (!prMerged
-        ? `<button type="button" class="button primary small" data-merge-github-pr="${escapeHTML(r.id)}">${window.wbIcon?wbIcon('git-merge',13):''} 一键合入 PR${prNum?' #'+escapeHTML(prNum):''}</button>`+(isGitHubPR?`<button type="button" class="button ghost small" data-merge-release-pr="${escapeHTML(r.id)}" title="可选功能：合入 PR 后自动创建 GitHub Release 并生成版本说明">${window.wbIcon?wbIcon('tag',13):''} 合入并自动发版</button>`:'')
+        ? `<button type="button" class="button primary small" data-merge-github-pr="${escapeHTML(r.id)}" data-pr-url="${escapeHTML(prUrl)}" disabled>${window.wbIcon?wbIcon('git-merge',13):''} 一键合入 PR${prNum?' #'+escapeHTML(prNum):''}</button>`+(isGitHubPR?`<button type="button" class="button ghost small" data-merge-release-pr="${escapeHTML(r.id)}" data-pr-url="${escapeHTML(prUrl)}" disabled title="可选功能：合入 PR 后自动创建 GitHub Release 并生成版本说明">${window.wbIcon?wbIcon('tag',13):''} 合入并自动发版</button>`:'')
         : `<span class="callout-badge" style="background:#059669;color:#fff">${window.wbIcon?wbIcon('git-merge',12):''} PR 已合入</span>${releaseBadge}${revertAction}`))
     : (hasRemoteForge&&(hasNonEmptyPatch||hasWorkBranch)
       ? `<button type="button" class="button primary small" data-create-github-pr="${escapeHTML(r.id)}">${prFailed?((window.wbIcon?wbIcon('refresh-cw',13):'')+' 重试创建 PR'):((window.wbIcon?wbIcon('git-pull-request',13):'')+' 一键创建 PR')}</button>`
@@ -1637,6 +1663,7 @@ function renderRunDetail(r){
   host.querySelectorAll('[data-create-github-pr]').forEach(b=>b.onclick=()=>createRunGitHubPR(b.dataset.createGithubPr,b));
   host.querySelectorAll('[data-merge-github-pr]').forEach(b=>b.onclick=()=>mergeRunGitHubPR(b.dataset.mergeGithubPr,b,false));
   host.querySelectorAll('[data-merge-release-pr]').forEach(b=>b.onclick=()=>mergeRunGitHubPR(b.dataset.mergeReleasePr,b,true));
+  checkRunMergePermissions(host);
   host.querySelectorAll('[data-revert-github-pr]').forEach(b=>b.onclick=()=>revertRunGitHubPR(b.dataset.revertGithubPr,b));
   host.querySelectorAll('[data-mark-patch-delivered]').forEach(b=>b.onclick=()=>markRunPatchDelivered(b.dataset.markPatchDelivered,b));
   host.querySelectorAll('[data-reject-failed]').forEach(b=>b.onclick=()=>rejectFailedNodeToUpstream(b.dataset.rejectFailed,b.dataset.node,b));
