@@ -67,6 +67,78 @@ func NewServer(svc *Service) http.Handler {
 		}
 		c.JSON(http.StatusOK, gin.H{"ok": true, "topics": out})
 	})
+	r.POST("/api/collab/topics", func(c *gin.Context) {
+		var body map[string]any
+		if err := c.ShouldBindJSON(&body); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		out, err := svc.Client.CreateCollabTopic(c.Request.Context(), body)
+		if err != nil {
+			c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+			return
+		}
+		c.JSON(http.StatusCreated, gin.H{"ok": true, "topic": out})
+	})
+	r.PUT("/api/collab/topics/:id", func(c *gin.Context) {
+		var body map[string]any
+		if err := c.ShouldBindJSON(&body); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		out, err := svc.Client.UpdateCollabTopic(c.Request.Context(), c.Param("id"), body)
+		if err != nil {
+			c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"ok": true, "topic": out})
+	})
+	r.DELETE("/api/collab/topics/:id", func(c *gin.Context) {
+		if err := svc.Client.DeleteCollabTopic(c.Request.Context(), c.Param("id")); err != nil {
+			c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"ok": true})
+	})
+	r.POST("/api/collab/topics/:id/sources", func(c *gin.Context) {
+		var body map[string]any
+		if err := c.ShouldBindJSON(&body); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		out, err := svc.Client.UploadCollabSourceJSON(c.Request.Context(), c.Param("id"), body)
+		if err != nil {
+			c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+			return
+		}
+		c.JSON(http.StatusCreated, gin.H{"ok": true, "source": out})
+	})
+	r.POST("/api/collab/topics/:id/entries", func(c *gin.Context) {
+		var req domain.CollabEntry
+		if err := c.ShouldBindJSON(&req); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		out, err := svc.Client.CreateCollabEntry(c.Request.Context(), c.Param("id"), req)
+		if err != nil {
+			c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+			return
+		}
+		c.JSON(http.StatusCreated, gin.H{"ok": true, "entry": out})
+	})
+	r.PATCH("/api/collab/topics/:id/entries/:entryId", func(c *gin.Context) {
+		var body map[string]any
+		if err := c.ShouldBindJSON(&body); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		out, err := svc.Client.PatchCollabEntry(c.Request.Context(), c.Param("id"), c.Param("entryId"), body)
+		if err != nil {
+			c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"ok": true, "entry": out})
+	})
 	r.GET("/api/collab/topics/:id", func(c *gin.Context) {
 		out, err := svc.Client.GetCollabTopic(c.Request.Context(), c.Param("id"))
 		if err != nil {
@@ -779,7 +851,7 @@ func loopbackOriginGuard() gin.HandlerFunc {
 			}
 			c.Header("Access-Control-Allow-Origin", origin)
 			c.Header("Vary", "Origin")
-			c.Header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+			c.Header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 			c.Header("Access-Control-Allow-Headers", "Content-Type, Authorization")
 			if c.Request.Method == http.MethodOptions {
 				c.AbortWithStatus(http.StatusNoContent)
