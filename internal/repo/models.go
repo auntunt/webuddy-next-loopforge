@@ -760,7 +760,7 @@ func (knowledgeSubmissionRow) TableName() string { return "knowledge_submissions
 
 // allModels lists every table for the sqlite test schema (AutoMigrate).
 func allModels() []any {
-	return []any{collabTopicRow{}, collabSourceRow{}, collabEntryRow{}, domain.BotUserBinding{}, domain.BotBindingChallenge{}, domain.BotConnection{}, domain.BotConversation{}, domain.BotInteraction{}, notificationBotRow{}, botCredentialRow{}, domain.NotificationDelivery{},
+	return []any{collabTopicRow{}, collabSourceRow{}, collabEntryRow{}, collabDispatchRunRow{}, collabInterventionRow{}, domain.BotUserBinding{}, domain.BotBindingChallenge{}, domain.BotConnection{}, domain.BotConversation{}, domain.BotInteraction{}, notificationBotRow{}, botCredentialRow{}, domain.NotificationDelivery{},
 		userRow{}, localAccountRow{}, userConfigRow{}, gitSSHKeyRow{}, gitHTTPCredentialRow{}, authIntegrationRow{}, platformCodeBuddyKeyRow{}, apiTokenRow{}, genericTemplateRow{},
 		insightSourceRow{}, insightExecutionRow{},
 		projectRow{}, projectMemberRow{}, repositoryRow{}, businessDomainRow{}, businessDomainAssignmentRow{},
@@ -807,6 +807,10 @@ type collabSourceRow struct {
 	TopicID          string `gorm:"index;uniqueIndex:idx_collab_source_name;size:96"`
 	FileName         string `gorm:"size:200;uniqueIndex:idx_collab_source_name"`
 	MimeType         string `gorm:"type:text"`
+	MediaKind        string `gorm:"size:32"`
+	Status           string `gorm:"size:32"`
+	DerivedText      string `gorm:"type:longtext"`
+	SHA256           string `gorm:"index;size:64"`
 	SizeBytes        int64
 	StoragePath      string `gorm:"type:text"`
 	RepoRelativePath string `gorm:"type:text"`
@@ -816,6 +820,37 @@ type collabSourceRow struct {
 }
 
 func (collabSourceRow) TableName() string { return "collab_sources" }
+
+type collabDispatchRunRow struct {
+	ID             string `gorm:"primaryKey;size:96"`
+	TopicID        string `gorm:"index;size:96"`
+	BuilderModel   string `gorm:"type:text"`
+	BuilderFamily  string `gorm:"size:64"`
+	ReviewerModel  string `gorm:"type:text"`
+	ReviewerFamily string `gorm:"size:64"`
+	Heterogeneous  bool
+	Attempt        int
+	Verdict        string `gorm:"size:32"`
+	GapTag         string `gorm:"size:128"`
+	CreatedBy      string `gorm:"type:text"`
+	CreatedAt      time.Time
+}
+
+func (collabDispatchRunRow) TableName() string { return "collab_dispatch_runs" }
+
+type collabInterventionRow struct {
+	ID        string `gorm:"primaryKey;size:96"`
+	TopicID   string `gorm:"index;size:96"`
+	EntryID   string `gorm:"size:96"`
+	Kind      string `gorm:"size:32"`
+	GapTag    string `gorm:"index;size:128"`
+	Summary   string `gorm:"type:text"`
+	ActorName string `gorm:"type:text"`
+	Resolved  bool
+	CreatedAt time.Time
+}
+
+func (collabInterventionRow) TableName() string { return "collab_interventions" }
 
 type collabEntryRow struct {
 	ID                string `gorm:"primaryKey;size:96"`

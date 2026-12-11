@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -101,6 +102,16 @@ func NewServer(svc *Service) http.Handler {
 		c.JSON(http.StatusOK, gin.H{"ok": true})
 	})
 	r.POST("/api/collab/topics/:id/sources", func(c *gin.Context) {
+		ct := c.GetHeader("Content-Type")
+		if strings.HasPrefix(strings.ToLower(ct), "multipart/form-data") {
+			out, err := svc.Client.ProxyCollabMultipartUpload(c.Request.Context(), c.Param("id"), ct, c.Request.Body)
+			if err != nil {
+				c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+				return
+			}
+			c.JSON(http.StatusCreated, gin.H{"ok": true, "source": out})
+			return
+		}
 		var body map[string]any
 		if err := c.ShouldBindJSON(&body); err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
@@ -112,6 +123,21 @@ func NewServer(svc *Service) http.Handler {
 			return
 		}
 		c.JSON(http.StatusCreated, gin.H{"ok": true, "source": out})
+	})
+	r.GET("/api/collab/topics/:id/sources/:sourceId/raw", func(c *gin.Context) {
+		resp, err := svc.Client.StreamCollabSourceRaw(c.Request.Context(), c.Param("id"), c.Param("sourceId"), c.GetHeader("Range"))
+		if err != nil {
+			c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+			return
+		}
+		defer resp.Body.Close()
+		for _, hdr := range []string{"Content-Type", "Content-Length", "Content-Range", "Accept-Ranges", "Content-Disposition", "Last-Modified", "ETag"} {
+			if v := resp.Header.Get(hdr); v != "" {
+				c.Header(hdr, v)
+			}
+		}
+		c.Status(resp.StatusCode)
+		_, _ = io.Copy(c.Writer, resp.Body)
 	})
 	r.POST("/api/collab/topics/:id/entries", func(c *gin.Context) {
 		var req domain.CollabEntry
@@ -151,6 +177,27 @@ func NewServer(svc *Service) http.Handler {
 			return
 		}
 		c.JSON(http.StatusOK, out)
+	})
+	r.GET("/api/collab/rstack-summary", func(c *gin.Context) {
+		out, err := svc.Client.GetCollabRstackSummary(c.Request.Context(), c.Query("topicId"))
+		if err != nil {
+			c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+			return
+		}
+		c.JSON(http.StatusOK, out)
+	})
+	r.POST("/api/collab/dispatch-runs", func(c *gin.Context) {
+		var body map[string]any
+		if err := c.ShouldBindJSON(&body); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		out, err := svc.Client.RecordCollabDispatchRun(c.Request.Context(), body)
+		if err != nil {
+			c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+			return
+		}
+		c.JSON(http.StatusCreated, out)
 	})
 	r.GET("/api/collab/topics/:id", func(c *gin.Context) {
 		out, err := svc.Client.GetCollabTopic(c.Request.Context(), c.Param("id"))

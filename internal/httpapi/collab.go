@@ -5,7 +5,6 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"io"
 	"mime"
 	"net/http"
 	"os"
@@ -246,12 +245,27 @@ func (h *collabHandlers) upload(c *gin.Context) {
 	if !ok {
 		return
 	}
-	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 22<<20)
-	var data []byte
+	isMultipart := strings.HasPrefix(strings.ToLower(c.GetHeader("Content-Type")), "multipart/form-data")
+	if isMultipart {
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, collabMaxMultipartSource+(4<<20))
+	} else {
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 22<<20)
+	}
 	var name, contentType, caption, uploader string
+	var storagePath, hexHash, sniffMime string
+	var sizeBytes int64
+	var headSample []byte
 	var err error
-	if strings.HasPrefix(c.GetHeader("Content-Type"), "multipart/form-data") {
-		if err = c.Request.ParseMultipartForm(1 << 20); err != nil {
+	root := os.Getenv("WEBUDDY_DATA_DIR")
+	if root == "" {
+		root = os.Getenv("AGENTFLOW_DATA_DIR")
+	}
+	if root == "" {
+		root = filepath.Join(os.TempDir(), "webuddy-data")
+	}
+	blobsDir := filepath.Join(root, "collab-blobs")
+	if isMultipart {
+		if err = c.Request.ParseMultipartForm(4 << 20); err != nil {
 			collabError(c, 400, err)
 			return
 		}
@@ -271,7 +285,15 @@ func (h *collabHandlers) upload(c *gin.Context) {
 		contentType = header.Header.Get("Content-Type")
 		caption = c.Request.FormValue("caption")
 		uploader = c.Request.FormValue("uploadedBy")
-		data, err = io.ReadAll(io.LimitReader(file, collabMaxSource+1))
+		storagePath, hexHash, sniffMime, sizeBytes, headSample, err = streamToContentAddressedFile(file, blobsDir, collabMaxMultipartSource)
+		if err != nil {
+			if strings.Contains(err.Error(), "exceeds") {
+				collabError(c, 413, err)
+			} else {
+				collabError(c, 400, err)
+			}
+			return
+		}
 	} else {
 		var in struct {
 			FileName      string `json:"fileName"`
@@ -285,57 +307,66 @@ func (h *collabHandlers) upload(c *gin.Context) {
 			return
 		}
 		name, contentType, caption, uploader = in.FileName, in.MimeType, in.Caption, in.UploadedBy
+		var data []byte
 		data, err = base64.StdEncoding.DecodeString(in.ContentBase64)
-	}
-	if err != nil {
-		collabError(c, 400, err)
-		return
-	}
-	if len(data) > collabMaxSource {
-		collabError(c, 413, errors.New("source exceeds 15 MB"))
-		return
+		if err != nil {
+			collabError(c, 400, err)
+			return
+		}
+		if len(data) > collabMaxSource {
+			collabError(c, 413, errors.New("source exceeds 15 MB"))
+			return
+		}
+		storagePath, hexHash, sniffMime, sizeBytes, headSample, err = streamToContentAddressedFile(strings.NewReader(string(data)), blobsDir, collabMaxSource)
+		if err != nil {
+			collabError(c, 500, err)
+			return
+		}
 	}
 	name, err = collabSafeFilename(name)
 	if err != nil {
 		collabError(c, 400, err)
 		return
 	}
-	if contentType == "" {
-		contentType = http.DetectContentType(data)
+	if contentType == "" || contentType == "application/octet-stream" {
+		if extMime := mime.TypeByExtension(filepath.Ext(name)); extMime != "" {
+			contentType = extMime
+		} else if sniffMime != "" {
+			contentType = sniffMime
+		} else {
+			contentType = "application/octet-stream"
+		}
 	}
 	if _, _, err = mime.ParseMediaType(contentType); err != nil {
-		collabError(c, 400, err)
-		return
+		contentType = "application/octet-stream"
 	}
-	root := os.Getenv("WEBUDDY_DATA_DIR")
-	if root == "" {
-		root = os.Getenv("AGENTFLOW_DATA_DIR")
-	}
-	if root == "" {
-		root = filepath.Join(os.TempDir(), "webuddy-data")
-	}
+	mediaKind := detectCollabMediaKind(contentType, name)
+	derivedText := buildDerivedText(mediaKind, name, caption, sizeBytes, headSample)
 	id := "cs_" + uuid.NewString()
-	dir := filepath.Join(root, "collab-sources", t.ID)
-	if err = os.MkdirAll(dir, 0700); err != nil {
-		collabError(c, 500, err)
-		return
-	}
-	path := filepath.Join(dir, id+"_"+name)
-	if err = os.WriteFile(path, data, 0600); err != nil {
-		collabError(c, 500, err)
-		return
-	}
 	if uploader == "" {
 		uploader = h.actor(c)
 	}
-	source, err := h.repo.CreateCollabSource(domain.CollabSource{ID: id, TopicID: t.ID, FileName: name, MimeType: contentType, SizeBytes: int64(len(data)), StoragePath: path, RepoRelativePath: ".webuddy/topics/" + t.Slug + "/sources/" + name, Caption: caption, UploadedBy: uploader})
+	source, err := h.repo.CreateCollabSource(domain.CollabSource{
+		ID:               id,
+		TopicID:          t.ID,
+		FileName:         name,
+		MimeType:         contentType,
+		MediaKind:        mediaKind,
+		Status:           "ready",
+		DerivedText:      derivedText,
+		SHA256:           hexHash,
+		SizeBytes:        sizeBytes,
+		StoragePath:      storagePath,
+		RepoRelativePath: ".webuddy/topics/" + t.Slug + "/sources/" + name,
+		Caption:          caption,
+		UploadedBy:       uploader,
+	})
 	if err != nil {
-		cleanup := os.Remove(path)
-		if cleanup == nil && errors.Is(err, gorm.ErrDuplicatedKey) {
+		if errors.Is(err, gorm.ErrDuplicatedKey) {
 			collabError(c, 409, errors.New("fileName already attached"))
 			return
 		}
-		collabError(c, 500, errors.Join(err, cleanup))
+		collabError(c, 500, err)
 		return
 	}
 	sources := []domain.CollabSource{source}
@@ -469,6 +500,17 @@ func (h *collabHandlers) createEntry(c *gin.Context) {
 	if err != nil {
 		collabError(c, 500, err)
 		return
+	}
+	if e.Stance == "disagree" {
+		_, _ = h.repo.CreateCollabIntervention(domain.CollabIntervention{
+			ID:        "civ_" + uuid.NewString(),
+			TopicID:   t.ID,
+			EntryID:   e.ID,
+			Kind:      "disagree",
+			GapTag:    t.ID,
+			Summary:   truncateText(e.Summary+" "+e.BodyMarkdown, 140),
+			ActorName: e.AuthorName,
+		})
 	}
 	c.JSON(201, e)
 }

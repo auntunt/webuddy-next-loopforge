@@ -87,11 +87,15 @@ func (s *Store) UpdateCollabTopic(v domain.CollabTopic) (domain.CollabTopic, err
 	return v, err
 }
 func collabSourceFromRow(r collabSourceRow) domain.CollabSource {
-	v := domain.CollabSource{ID: r.ID, TopicID: r.TopicID, FileName: r.FileName, MimeType: r.MimeType, SizeBytes: r.SizeBytes, StoragePath: r.StoragePath, RepoRelativePath: r.RepoRelativePath, Caption: r.Caption, UploadedBy: r.UploadedBy, CreatedAt: r.CreatedAt}
+	status := r.Status
+	if status == "" {
+		status = "ready"
+	}
+	v := domain.CollabSource{ID: r.ID, TopicID: r.TopicID, FileName: r.FileName, MimeType: r.MimeType, MediaKind: r.MediaKind, Status: status, DerivedText: r.DerivedText, SHA256: r.SHA256, SizeBytes: r.SizeBytes, StoragePath: r.StoragePath, RepoRelativePath: r.RepoRelativePath, Caption: r.Caption, UploadedBy: r.UploadedBy, CreatedAt: r.CreatedAt}
 	return v
 }
 func collabSourceToRow(v domain.CollabSource) collabSourceRow {
-	r := collabSourceRow{ID: v.ID, TopicID: v.TopicID, FileName: v.FileName, MimeType: v.MimeType, SizeBytes: v.SizeBytes, StoragePath: v.StoragePath, RepoRelativePath: v.RepoRelativePath, Caption: v.Caption, UploadedBy: v.UploadedBy, CreatedAt: v.CreatedAt}
+	r := collabSourceRow{ID: v.ID, TopicID: v.TopicID, FileName: v.FileName, MimeType: v.MimeType, MediaKind: v.MediaKind, Status: v.Status, DerivedText: v.DerivedText, SHA256: v.SHA256, SizeBytes: v.SizeBytes, StoragePath: v.StoragePath, RepoRelativePath: v.RepoRelativePath, Caption: v.Caption, UploadedBy: v.UploadedBy, CreatedAt: v.CreatedAt}
 	return r
 }
 func (s *Store) ListCollabSources(topicID string) ([]domain.CollabSource, error) {
@@ -203,4 +207,68 @@ func (s *Store) DeleteCollabTopic(id string) error {
 }
 func (s *Store) DeleteCollabSource(topicID, sourceID string) error {
 	return s.DB.Where("topic_id = ? AND id = ?", topicID, sourceID).Delete(&collabSourceRow{}).Error
+}
+
+func (s *Store) CreateCollabDispatchRun(v domain.CollabDispatchRun) (domain.CollabDispatchRun, error) {
+	v.CreatedAt = time.Now().UTC()
+	r := collabDispatchRunRow{
+		ID: v.ID, TopicID: v.TopicID, BuilderModel: v.BuilderModel, BuilderFamily: v.BuilderFamily,
+		ReviewerModel: v.ReviewerModel, ReviewerFamily: v.ReviewerFamily, Heterogeneous: v.Heterogeneous,
+		Attempt: v.Attempt, Verdict: v.Verdict, GapTag: v.GapTag, CreatedBy: v.CreatedBy, CreatedAt: v.CreatedAt,
+	}
+	return v, s.DB.Create(&r).Error
+}
+
+func (s *Store) ListCollabDispatchRuns(topicID string, limit int) ([]domain.CollabDispatchRun, error) {
+	q := s.DB.Model(&collabDispatchRunRow{}).Order("created_at DESC")
+	if topicID != "" {
+		q = q.Where("topic_id = ?", topicID)
+	}
+	if limit > 0 {
+		q = q.Limit(limit)
+	}
+	var rows []collabDispatchRunRow
+	if err := q.Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	out := make([]domain.CollabDispatchRun, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, domain.CollabDispatchRun{
+			ID: r.ID, TopicID: r.TopicID, BuilderModel: r.BuilderModel, BuilderFamily: r.BuilderFamily,
+			ReviewerModel: r.ReviewerModel, ReviewerFamily: r.ReviewerFamily, Heterogeneous: r.Heterogeneous,
+			Attempt: r.Attempt, Verdict: r.Verdict, GapTag: r.GapTag, CreatedBy: r.CreatedBy, CreatedAt: r.CreatedAt,
+		})
+	}
+	return out, nil
+}
+
+func (s *Store) CreateCollabIntervention(v domain.CollabIntervention) (domain.CollabIntervention, error) {
+	v.CreatedAt = time.Now().UTC()
+	r := collabInterventionRow{
+		ID: v.ID, TopicID: v.TopicID, EntryID: v.EntryID, Kind: v.Kind, GapTag: v.GapTag,
+		Summary: v.Summary, ActorName: v.ActorName, Resolved: v.Resolved, CreatedAt: v.CreatedAt,
+	}
+	return v, s.DB.Create(&r).Error
+}
+
+func (s *Store) ListCollabInterventions(topicID string, limit int) ([]domain.CollabIntervention, error) {
+	q := s.DB.Model(&collabInterventionRow{}).Order("created_at DESC")
+	if topicID != "" {
+		q = q.Where("topic_id = ?", topicID)
+	}
+	if limit > 0 {
+		q = q.Limit(limit)
+	}
+	var rows []collabInterventionRow
+	if err := q.Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	out := make([]domain.CollabIntervention, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, domain.CollabIntervention{
+			ID: r.ID, TopicID: r.TopicID, EntryID: r.EntryID, Kind: r.Kind, GapTag: r.GapTag,
+			Summary: r.Summary, ActorName: r.ActorName, Resolved: r.Resolved, CreatedAt: r.CreatedAt,
+		})
+	}
+	return out, nil
 }

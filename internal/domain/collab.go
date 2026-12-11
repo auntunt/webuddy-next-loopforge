@@ -32,6 +32,10 @@ type CollabSource struct {
 	TopicID          string    `json:"topicId"`
 	FileName         string    `json:"fileName"`
 	MimeType         string    `json:"mimeType"`
+	MediaKind        string    `json:"mediaKind,omitempty"`   // image | video | audio | pdf | markdown | file
+	Status           string    `json:"status,omitempty"`      // uploaded | processing | ready | failed
+	DerivedText      string    `json:"derivedText,omitempty"` // AI-readable digest or extracted text
+	SHA256           string    `json:"sha256,omitempty"`
 	SizeBytes        int64     `json:"sizeBytes"`
 	StoragePath      string    `json:"-"`
 	RepoRelativePath string    `json:"repoRelativePath"`
@@ -39,6 +43,35 @@ type CollabSource struct {
 	UploadedBy       string    `json:"uploadedBy"`
 	CreatedAt        time.Time `json:"createdAt"`
 	DownloadURL      string    `json:"downloadUrl,omitempty"`
+}
+
+// CollabDispatchRun records rstack-inspired agent-lead handoff & heterogeneous review telemetry.
+type CollabDispatchRun struct {
+	ID             string    `json:"id"`
+	TopicID        string    `json:"topicId"`
+	BuilderModel   string    `json:"builderModel"`
+	BuilderFamily  string    `json:"builderFamily"`
+	ReviewerModel  string    `json:"reviewerModel,omitempty"`
+	ReviewerFamily string    `json:"reviewerFamily,omitempty"`
+	Heterogeneous  bool      `json:"heterogeneous"`
+	Attempt        int       `json:"attempt"`
+	Verdict        string    `json:"verdict"` // pending | passed | rework
+	GapTag         string    `json:"gapTag,omitempty"`
+	CreatedBy      string    `json:"createdBy"`
+	CreatedAt      time.Time `json:"createdAt"`
+}
+
+// CollabIntervention records rstack-inspired friction points so repeated issues auto-suggest team rules.
+type CollabIntervention struct {
+	ID        string    `json:"id"`
+	TopicID   string    `json:"topicId"`
+	EntryID   string    `json:"entryId,omitempty"`
+	Kind      string    `json:"kind"` // disagree | rework | manual_override
+	GapTag    string    `json:"gapTag"`
+	Summary   string    `json:"summary"`
+	ActorName string    `json:"actorName"`
+	Resolved  bool      `json:"resolved"`
+	CreatedAt time.Time `json:"createdAt"`
 }
 
 type CollabAuditItem struct {
@@ -85,7 +118,7 @@ type CollabDropBundle struct {
 func BuildCollabDropBundle(topic CollabTopic, entry *CollabEntry, sources []CollabSource) CollabDropBundle {
 	b := CollabDropBundle{Topic: topic, Entry: entry, Sources: sources, ActiveItems: []CollabAuditItem{}}
 	var p strings.Builder
-	fmt.Fprintf(&p, "# 协作议题：%s\n\n## 议题元数据\n议题：%s\n仓库：%s\n基线分支：%s\n验收 Commit SHA：%s\n\n", topic.Title, topic.ID, topic.RepositoryID, topic.BaseBranch, topic.HeadCommitSHA)
+	fmt.Fprintf(&p, "# 协作议题：%s\n\n## 记忆与规则优先级（团队强制）\n全局约定 > 团队规则 > 仓库现状 > 个人 AI 记忆（冲突时优先遵守团队规则）。\n\n## 议题元数据\n议题：%s\n仓库：%s\n基线分支：%s\n验收 Commit SHA：%s\n\n", topic.Title, topic.ID, topic.RepositoryID, topic.BaseBranch, topic.HeadCommitSHA)
 	p.WriteString("## 待处理审计项与人工批注\n已划掉项明确排除，不得重新加入本次任务。\n")
 	if entry != nil {
 		fmt.Fprintf(&p, "卡片：%s\n验收 Commit SHA：%s\n%s\n", entry.ID, entry.CommitSHA, entry.Summary)

@@ -744,6 +744,62 @@ func (c *Client) OrchestrateCollab(ctx context.Context, req map[string]any) (map
 	err := c.postJSON(ctx, "/api/collab/orchestrate", req, &out)
 	return out, err
 }
+func (c *Client) GetCollabRstackSummary(ctx context.Context, topicID string) (map[string]any, error) {
+	var out map[string]any
+	q := ""
+	if topicID != "" {
+		q = "?topicId=" + url.QueryEscape(topicID)
+	}
+	err := c.getJSON(ctx, "/api/collab/rstack-summary"+q, &out)
+	return out, err
+}
+func (c *Client) RecordCollabDispatchRun(ctx context.Context, req map[string]any) (map[string]any, error) {
+	var out map[string]any
+	err := c.postJSON(ctx, "/api/collab/dispatch-runs", req, &out)
+	return out, err
+}
+func (c *Client) ProxyCollabMultipartUpload(ctx context.Context, topicID, contentType string, body io.Reader) (domain.CollabSource, error) {
+	var out domain.CollabSource
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+collabAPIPath(topicID)+"/sources", body)
+	if err != nil {
+		return out, err
+	}
+	req.Header.Set("Content-Type", contentType)
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+	client := &http.Client{Timeout: 5 * time.Minute}
+	res, err := client.Do(req)
+	if err != nil {
+		return out, err
+	}
+	defer res.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(res.Body, 2<<20))
+	if err != nil {
+		return out, err
+	}
+	if res.StatusCode >= 400 {
+		return out, fmt.Errorf("upload returned HTTP %d: %s", res.StatusCode, extractAPIError(raw))
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return out, err
+	}
+	return out, nil
+}
+func (c *Client) StreamCollabSourceRaw(ctx context.Context, topicID, sourceID, rangeHeader string) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+collabAPIPath(topicID)+"/sources/"+url.PathEscape(sourceID)+"/raw", nil)
+	if err != nil {
+		return nil, err
+	}
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+	if rangeHeader != "" {
+		req.Header.Set("Range", rangeHeader)
+	}
+	client := &http.Client{Timeout: 5 * time.Minute}
+	return client.Do(req)
+}
 func (c *Client) DownloadCollabSource(ctx context.Context, topicID, sourceID string) ([]byte, string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+collabAPIPath(topicID)+"/sources/"+url.PathEscape(sourceID)+"/raw", nil)
 	if err != nil {
