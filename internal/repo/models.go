@@ -820,6 +820,8 @@ func (collabSourceRow) TableName() string { return "collab_sources" }
 type collabEntryRow struct {
 	ID                string `gorm:"primaryKey;size:96"`
 	TopicID           string `gorm:"index;size:96"`
+	ParentEntryID     string `gorm:"index;size:96"`
+	Stance            string `gorm:"size:32"`
 	Kind              string `gorm:"type:text"`
 	AuthorName        string `gorm:"type:text"`
 	AuthorKind        string `gorm:"type:text"`

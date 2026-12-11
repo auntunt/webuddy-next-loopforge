@@ -125,7 +125,7 @@ func (s *Store) CreateCollabSource(v domain.CollabSource) (domain.CollabSource, 
 	return v, err
 }
 func collabEntryFromRow(r collabEntryRow) (domain.CollabEntry, error) {
-	v := domain.CollabEntry{ID: r.ID, TopicID: r.TopicID, Kind: r.Kind, AuthorName: r.AuthorName, AuthorKind: r.AuthorKind, AgentName: r.AgentName, CommitSHA: r.CommitSHA, Summary: r.Summary, BodyMarkdown: r.BodyMarkdown, SessionTranscript: r.SessionTranscript, DroppedAt: r.DroppedAt, DroppedBy: r.DroppedBy, CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt}
+	v := domain.CollabEntry{ID: r.ID, TopicID: r.TopicID, ParentEntryID: r.ParentEntryID, Stance: r.Stance, Kind: r.Kind, AuthorName: r.AuthorName, AuthorKind: r.AuthorKind, AgentName: r.AgentName, CommitSHA: r.CommitSHA, Summary: r.Summary, BodyMarkdown: r.BodyMarkdown, SessionTranscript: r.SessionTranscript, DroppedAt: r.DroppedAt, DroppedBy: r.DroppedBy, CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt}
 	if err := json.Unmarshal([]byte(r.ItemsJSON), &v.Items); err != nil {
 		return v, err
 	}
@@ -135,7 +135,7 @@ func collabEntryFromRow(r collabEntryRow) (domain.CollabEntry, error) {
 	return v, nil
 }
 func collabEntryToRow(v domain.CollabEntry) (collabEntryRow, error) {
-	r := collabEntryRow{ID: v.ID, TopicID: v.TopicID, Kind: v.Kind, AuthorName: v.AuthorName, AuthorKind: v.AuthorKind, AgentName: v.AgentName, CommitSHA: v.CommitSHA, Summary: v.Summary, BodyMarkdown: v.BodyMarkdown, SessionTranscript: v.SessionTranscript, DroppedAt: v.DroppedAt, DroppedBy: v.DroppedBy, CreatedAt: v.CreatedAt, UpdatedAt: v.UpdatedAt}
+	r := collabEntryRow{ID: v.ID, TopicID: v.TopicID, ParentEntryID: v.ParentEntryID, Stance: v.Stance, Kind: v.Kind, AuthorName: v.AuthorName, AuthorKind: v.AuthorKind, AgentName: v.AgentName, CommitSHA: v.CommitSHA, Summary: v.Summary, BodyMarkdown: v.BodyMarkdown, SessionTranscript: v.SessionTranscript, DroppedAt: v.DroppedAt, DroppedBy: v.DroppedBy, CreatedAt: v.CreatedAt, UpdatedAt: v.UpdatedAt}
 	b, err := json.Marshal(v.Items)
 	if err != nil {
 		return r, err

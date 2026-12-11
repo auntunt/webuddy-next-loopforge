@@ -56,6 +56,8 @@ type CollabAuditItem struct {
 type CollabEntry struct {
 	ID                string            `json:"id"`
 	TopicID           string            `json:"topicId"`
+	ParentEntryID     string            `json:"parentEntryId,omitempty"`
+	Stance            string            `json:"stance,omitempty"` // agree | disagree | question | proposal | decision
 	Kind              string            `json:"kind"`
 	AuthorName        string            `json:"authorName"`
 	AuthorKind        string            `json:"authorKind"`

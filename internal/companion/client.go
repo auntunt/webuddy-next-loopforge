@@ -739,6 +739,11 @@ func (c *Client) CreateCollabEntry(ctx context.Context, topicID string, req doma
 	err := c.postJSON(ctx, collabAPIPath(topicID)+"/entries", req, &out)
 	return out, err
 }
+func (c *Client) OrchestrateCollab(ctx context.Context, req map[string]any) (map[string]any, error) {
+	var out map[string]any
+	err := c.postJSON(ctx, "/api/collab/orchestrate", req, &out)
+	return out, err
+}
 func (c *Client) DownloadCollabSource(ctx context.Context, topicID, sourceID string) ([]byte, string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+collabAPIPath(topicID)+"/sources/"+url.PathEscape(sourceID)+"/raw", nil)
 	if err != nil {

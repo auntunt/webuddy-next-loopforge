@@ -398,14 +398,20 @@ func (h *collabHandlers) createEntry(c *gin.Context) {
 		return
 	}
 	switch e.Kind {
-	case "comment", "ai_audit", "ai_session", "fix_receipt":
+	case "comment", "ai_audit", "ai_session", "fix_receipt", "debate_reply", "orchestrator_note":
 	default:
 		collabError(c, 400, errors.New("invalid entry kind"))
 		return
 	}
+	switch e.Stance {
+	case "", "agree", "disagree", "question", "proposal", "decision":
+	default:
+		collabError(c, 400, errors.New("invalid stance"))
+		return
+	}
 	if e.AuthorKind == "" {
 		e.AuthorKind = "human"
-		if e.Kind == "ai_audit" || e.Kind == "ai_session" {
+		if e.Kind == "ai_audit" || e.Kind == "ai_session" || e.Kind == "orchestrator_note" {
 			e.AuthorKind = "ai"
 		}
 	}

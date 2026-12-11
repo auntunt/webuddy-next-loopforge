@@ -139,6 +139,19 @@ func NewServer(svc *Service) http.Handler {
 		}
 		c.JSON(http.StatusOK, gin.H{"ok": true, "entry": out})
 	})
+	r.POST("/api/collab/orchestrate", func(c *gin.Context) {
+		var body map[string]any
+		if err := c.ShouldBindJSON(&body); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		out, err := svc.Client.OrchestrateCollab(c.Request.Context(), body)
+		if err != nil {
+			c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+			return
+		}
+		c.JSON(http.StatusOK, out)
+	})
 	r.GET("/api/collab/topics/:id", func(c *gin.Context) {
 		out, err := svc.Client.GetCollabTopic(c.Request.Context(), c.Param("id"))
 		if err != nil {
