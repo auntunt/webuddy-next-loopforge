@@ -253,6 +253,12 @@ func (d *deps) createGitHubPRFromRunPatchForRepo(ctx context.Context, runID stri
 		}
 	}
 
+	if fr.Provider == "github" {
+		if _, err := githubDeliveryHead(fr, ""); err != nil {
+			return domain.DeliveryMR{}, err
+		}
+	}
+
 	candidates := []int64{actorUID, run.ExecutionContext.ResponsibleUserID}
 	if hasIssue && issue.AssigneeUserID > 0 {
 		candidates = append(candidates, issue.AssigneeUserID)
@@ -477,7 +483,11 @@ func (d *deps) createGitHubPRFromRunPatchForRepo(ctx context.Context, runID stri
 		if strings.TrimSpace(forgeTestAPIBase) != "" {
 			ghAPIBase = strings.TrimRight(strings.TrimSpace(forgeTestAPIBase), "/")
 		}
-		prNum, prURL, prState, perr := openOrFindGitHubPullRequest(opCtx, ghAPIBase, gitToken, fr.Owner, fr.Repo, prTitle, prBody, workBranch, actualBase)
+		headBranch, headErr := githubDeliveryHead(fr, workBranch)
+		if headErr != nil {
+			return domain.DeliveryMR{}, headErr
+		}
+		prNum, prURL, prState, perr := openOrFindGitHubPullRequest(opCtx, ghAPIBase, gitToken, fr.Owner, fr.Repo, prTitle, prBody, headBranch, actualBase)
 		if perr != nil {
 			return domain.DeliveryMR{}, perr
 		}
@@ -535,6 +545,22 @@ func (d *deps) createGitHubPRFromRunPatchForRepo(ctx context.Context, runID stri
 	return mr, nil
 }
 
+// githubDeliveryHead separates a configured fork push remote from the upstream
+// PR target. GitHub requires owner:branch for a cross-repository PR.
+func githubDeliveryHead(target gitForgeRepo, branch string) (string, error) {
+	push, ok := parseForgeRepoFromRepository(domain.Repository{Provider: "github", CloneURL: target.CloneURL})
+	if !ok || !strings.EqualFold(push.Host, target.Host) {
+		return "", errors.New("GitHub 推送仓库与 PR 目标主机不一致，请检查仓库配置")
+	}
+	if strings.EqualFold(push.FullPath, target.FullPath) {
+		return branch, nil
+	}
+	if strings.Contains(push.Owner, "/") {
+		return "", errors.New("GitHub fork 所有者无效，请检查仓库配置")
+	}
+	return push.Owner + ":" + branch, nil
+}
+
 func openOrFindGitHubPullRequest(ctx context.Context, apiBase, token, owner, repo, title, body, headBranch, baseBranch string) (int, string, string, error) {
 	if strings.TrimSpace(apiBase) == "" {
 		apiBase = "https://api.github.com"
@@ -585,7 +611,11 @@ func openOrFindGitHubPullRequest(ctx context.Context, apiBase, token, owner, rep
 	if resp.StatusCode == http.StatusUnprocessableEntity {
 		q := url.Values{}
 		q.Set("state", "open")
-		q.Set("head", owner+":"+headBranch)
+		qualifiedHead := headBranch
+		if !strings.Contains(qualifiedHead, ":") {
+			qualifiedHead = owner + ":" + qualifiedHead
+		}
+		q.Set("head", qualifiedHead)
 		q.Set("base", baseBranch)
 		listReq, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("%s/repos/%s/%s/pulls?%s", apiBase, owner, repo, q.Encode()), nil)
 		if err == nil {
