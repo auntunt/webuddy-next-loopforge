@@ -744,6 +744,11 @@ func (c *Client) OrchestrateCollab(ctx context.Context, req map[string]any) (map
 	err := c.postJSON(ctx, "/api/collab/orchestrate", req, &out)
 	return out, err
 }
+func (c *Client) PolishCollabPrompt(ctx context.Context, req map[string]any) (map[string]any, error) {
+	var out map[string]any
+	err := c.postJSON(ctx, "/api/collab/polish-prompt", req, &out)
+	return out, err
+}
 func (c *Client) GetCollabRstackSummary(ctx context.Context, topicID string) (map[string]any, error) {
 	var out map[string]any
 	q := ""

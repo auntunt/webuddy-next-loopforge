@@ -178,6 +178,19 @@ func NewServer(svc *Service) http.Handler {
 		}
 		c.JSON(http.StatusOK, out)
 	})
+	r.POST("/api/collab/polish-prompt", func(c *gin.Context) {
+		var body map[string]any
+		if err := c.ShouldBindJSON(&body); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		out, err := svc.Client.PolishCollabPrompt(c.Request.Context(), body)
+		if err != nil {
+			c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+			return
+		}
+		c.JSON(http.StatusOK, out)
+	})
 	r.GET("/api/collab/rstack-summary", func(c *gin.Context) {
 		out, err := svc.Client.GetCollabRstackSummary(c.Request.Context(), c.Query("topicId"))
 		if err != nil {
