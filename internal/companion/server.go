@@ -798,7 +798,7 @@ func isAllowedLoopbackOrigin(origin string) bool {
 	if err != nil {
 		return false
 	}
-	if strings.EqualFold(u.Scheme, "wails") {
+	if strings.EqualFold(u.Scheme, "wails") || strings.EqualFold(u.Scheme, "t3code") || strings.EqualFold(u.Scheme, "t3code-dev") {
 		return true
 	}
 	host := strings.ToLower(u.Hostname())
