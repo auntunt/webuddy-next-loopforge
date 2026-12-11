@@ -2,6 +2,8 @@ package httpapi
 
 import (
 	"agentflow/internal/domain"
+	"agentflow/internal/knowledge"
+	"agentflow/internal/webuddykb"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -19,7 +21,11 @@ import (
 	"gorm.io/gorm"
 )
 
-type collabHandlers struct{ *deps }
+type collabHandlers struct {
+	*deps
+	knowSvc *knowledge.Service
+	codeKB  *webuddykb.Service
+}
 
 const collabMaxSource = 15 << 20
 

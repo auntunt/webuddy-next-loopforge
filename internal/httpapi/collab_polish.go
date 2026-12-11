@@ -51,18 +51,31 @@ func (h *collabHandlers) polishPrompt(c *gin.Context) {
 		}
 	}
 
-	// Pick up to 3 most relevant snippets (on-demand progressive disclosure)
-	hits := make([]string, 0, 3)
-	rawLower := strings.ToLower(raw)
-	for _, s := range in.KBSnippets {
-		if len(hits) >= 3 {
+	// Real on-demand retrieval across BOTH Human Knowledge Docs + Team Rules + Code KB
+	matchedSources, totalIndexed := h.searchDualKB(c.Request.Context(), raw, "", "", 4)
+	hits := make([]string, 0, 4)
+	for _, item := range matchedSources {
+		if len(hits) >= 4 {
 			break
 		}
-		if strings.Contains(strings.ToLower(s), rawLower) || len(hits) < 3 {
-			hits = append(hits, truncateText(s, 140))
+		hits = append(hits, truncateText(item.Title+"："+item.Snippet, 140))
+	}
+	// Fallback to caller-supplied snippets only if dual-KB returned nothing
+	if len(hits) == 0 && len(in.KBSnippets) > 0 {
+		rawLower := strings.ToLower(raw)
+		for _, s := range in.KBSnippets {
+			if len(hits) >= 3 {
+				break
+			}
+			if strings.Contains(strings.ToLower(s), rawLower) || len(hits) < 3 {
+				hits = append(hits, truncateText(s, 140))
+			}
 		}
 	}
-	totalKB := in.TotalKBCount
+	totalKB := totalIndexed
+	if totalKB < in.TotalKBCount {
+		totalKB = in.TotalKBCount
+	}
 	if totalKB < len(hits) {
 		totalKB = len(hits)
 	}
@@ -105,6 +118,7 @@ func (h *collabHandlers) polishPrompt(c *gin.Context) {
 		"rawText":        raw,
 		"polishedPrompt": polished,
 		"kbHits":         hits,
+		"matchedSources": matchedSources,
 		"totalKbCount":   totalKB,
 		"savedPct":       savedPct,
 	})

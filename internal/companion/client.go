@@ -749,6 +749,29 @@ func (c *Client) PolishCollabPrompt(ctx context.Context, req map[string]any) (ma
 	err := c.postJSON(ctx, "/api/collab/polish-prompt", req, &out)
 	return out, err
 }
+func (c *Client) GetCollabDevices(ctx context.Context) (map[string]any, error) {
+	var out map[string]any
+	err := c.getJSON(ctx, "/api/collab/devices", &out)
+	return out, err
+}
+func (c *Client) SearchCollabKB(ctx context.Context, req map[string]any) (map[string]any, error) {
+	var out map[string]any
+	err := c.postJSON(ctx, "/api/collab/kb/search", req, &out)
+	return out, err
+}
+func (c *Client) GetCollabKBDocument(ctx context.Context, source, docPath, projectID string) (map[string]any, error) {
+	var out map[string]any
+	q := url.Values{}
+	if source != "" {
+		q.Set("source", source)
+	}
+	q.Set("path", docPath)
+	if projectID != "" {
+		q.Set("projectId", projectID)
+	}
+	err := c.getJSON(ctx, "/api/collab/kb/document?"+q.Encode(), &out)
+	return out, err
+}
 func (c *Client) GetCollabRstackSummary(ctx context.Context, topicID string) (map[string]any, error) {
 	var out map[string]any
 	q := ""

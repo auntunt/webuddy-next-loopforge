@@ -191,6 +191,35 @@ func NewServer(svc *Service) http.Handler {
 		}
 		c.JSON(http.StatusOK, out)
 	})
+	r.GET("/api/collab/devices", func(c *gin.Context) {
+		out, err := svc.Client.GetCollabDevices(c.Request.Context())
+		if err != nil {
+			c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+			return
+		}
+		c.JSON(http.StatusOK, out)
+	})
+	r.POST("/api/collab/kb/search", func(c *gin.Context) {
+		var body map[string]any
+		if err := c.ShouldBindJSON(&body); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		out, err := svc.Client.SearchCollabKB(c.Request.Context(), body)
+		if err != nil {
+			c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+			return
+		}
+		c.JSON(http.StatusOK, out)
+	})
+	r.GET("/api/collab/kb/document", func(c *gin.Context) {
+		out, err := svc.Client.GetCollabKBDocument(c.Request.Context(), c.Query("source"), c.Query("path"), c.Query("projectId"))
+		if err != nil {
+			c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+			return
+		}
+		c.JSON(http.StatusOK, out)
+	})
 	r.GET("/api/collab/rstack-summary", func(c *gin.Context) {
 		out, err := svc.Client.GetCollabRstackSummary(c.Request.Context(), c.Query("topicId"))
 		if err != nil {

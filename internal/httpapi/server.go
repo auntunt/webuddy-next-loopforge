@@ -307,6 +307,7 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 	crSvc := codereview.NewService(d.repo, randomID)
 	kbSvc := webuddykb.NewService()
 	crSvc.SetGraphProvider(kbSvc)
+	knowSvc := knowledge.NewService(d.repo, randomID)
 	api := &Server{
 		deps:            d,
 		notifications:   &notificationHandlers{deps: d, service: notifications},
@@ -323,7 +324,7 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 		skillhub:        &skillhubHandlers{deps: d, client: newSkillhubClientFromEnv()},
 		issues:          &issuesHandlers{deps: d, tasks: tasks, stream: stream},
 		tasks:           tasks,
-		collab:          &collabHandlers{deps: d},
+		collab:          &collabHandlers{deps: d, knowSvc: knowSvc, codeKB: kbSvc},
 		runs:            &runsHandlers{deps: d, runnerControls: runnerControls, evalJobs: newRunEvalHub()},
 		previews:        &previewsHandlers{deps: d},
 		browser:         &browserHandlers{deps: d, runnerControls: runnerControls},
@@ -332,7 +333,7 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 		schedule:        &scheduleHandlers{deps: d},
 		tokens:          &tokenHandlers{deps: d},
 		syncAPI:         &syncHandlers{deps: d},
-		know:            &knowledgeHandlers{deps: d, svc: knowledge.NewService(d.repo, randomID), activity: &knowledgeActivityLog{}},
+		know:            &knowledgeHandlers{deps: d, svc: knowSvc, activity: &knowledgeActivityLog{}},
 		codeReview:      &codeReviewHandlers{deps: d, svc: crSvc},
 		webuddyKB:       &webuddyKBHandlers{deps: d, svc: kbSvc},
 		webuddyEnv:      &webuddyEnvHandlers{deps: d},
@@ -407,6 +408,9 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 
 	// --- auth & users ---
 	g.GET("/api/collab/sync-state", api.collab.syncState)
+	g.GET("/api/collab/devices", api.collab.devices)
+	g.POST("/api/collab/kb/search", api.collab.kbSearch)
+	g.GET("/api/collab/kb/document", api.collab.kbDocument)
 	g.POST("/api/collab/orchestrate", api.collab.orchestrate)
 	g.POST("/api/collab/polish-prompt", api.collab.polishPrompt)
 	g.GET("/api/collab/rstack-summary", api.collab.rstackSummary)
