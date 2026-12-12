@@ -28,6 +28,9 @@ func collabTestServer(t *testing.T) (http.Handler, *repo.Store) {
 	t.Cleanup(func() { store.Close() })
 	h := &collabHandlers{deps: &deps{repo: store}}
 	r := gin.New()
+	r.POST("/api/collab/kb/search", h.kbSearch)
+	r.POST("/api/collab/orchestrate", h.orchestrate)
+	r.POST("/api/collab/polish-prompt", h.polishPrompt)
 	r.GET("/api/collab/topics", h.list)
 	r.POST("/api/collab/topics", h.saveTopic)
 	r.GET("/api/collab/topics/:id", h.detail)

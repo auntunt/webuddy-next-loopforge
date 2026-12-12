@@ -133,8 +133,28 @@ func (h *collabHandlers) detail(c *gin.Context) {
 		collabError(c, 500, err)
 		return
 	}
+	t.EntryCount = int64(len(entries))
+	t.SourceCount = int64(len(sources))
 	collabSourcesURL(sources)
 	c.JSON(200, gin.H{"topic": t, "sources": sources, "entries": entries})
+}
+
+// ListCollabEntries returns oldest first. A decision closes earlier objections.
+func collabConsensus(t domain.CollabTopic, entries []domain.CollabEntry) (decision int, open []domain.CollabEntry) {
+	decision = -1
+	for i, e := range entries {
+		switch e.Stance {
+		case "decision":
+			decision = i
+			open = nil
+		case "disagree":
+			open = append(open, e)
+		}
+	}
+	if t.Status == "resolved" {
+		open = nil
+	}
+	return decision, open
 }
 
 type collabTopicInput struct {

@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"agentflow/internal/domain"
 	"agentflow/internal/knowledge"
@@ -43,7 +44,7 @@ type collabBoundaryColumn struct {
 type collabKBSearchItem struct {
 	ID        string `json:"id"`
 	Title     string `json:"title"`
-	Kind      string `json:"kind"`     // "human_doc" | "team_rule" | "code_ref" | "topic_doc"
+	Kind      string `json:"kind"`     // "human_doc" | "team_rule" | "code_ref" | "topic_doc" | "topic_draft"
 	Audience  string `json:"audience"` // "human" | "both" | "agent"
 	Source    string `json:"source"`
 	Path      string `json:"path"`
@@ -155,7 +156,19 @@ func (h *collabHandlers) kbSearch(c *gin.Context) {
 	if limit <= 0 || limit > 20 {
 		limit = 10
 	}
-	items, totalIndexed := h.searchDualKB(c.Request.Context(), strings.TrimSpace(in.Query), strings.TrimSpace(in.ProjectID), strings.TrimSpace(in.RepoPath), limit)
+	projectID, repoPath := strings.TrimSpace(in.ProjectID), strings.TrimSpace(in.RepoPath)
+	if projectID != "" && !h.requireProjectReader(c, projectID) {
+		return
+	}
+	if repoPath != "" && authRequired() {
+		kb := webuddyKBHandlers{deps: h.deps}
+		var ok bool
+		repoPath, ok = kb.resolveAuthorizedKBRepo(c, repoPath, false)
+		if !ok {
+			return
+		}
+	}
+	items, totalIndexed := h.searchDualKB(c.Request.Context(), strings.TrimSpace(in.Query), projectID, repoPath, limit, h.collabSearchScope(c))
 	c.JSON(200, gin.H{
 		"ok":           true,
 		"query":        strings.TrimSpace(in.Query),
@@ -242,9 +255,33 @@ func (h *collabHandlers) kbDocument(c *gin.Context) {
 	collabError(c, 404, fmt.Errorf("document not found"))
 }
 
+type collabKBScope struct {
+	canRead      func(string) bool
+	forPolish    bool
+	excludeTopic string
+}
+
+func (h *collabHandlers) collabSearchScope(c *gin.Context) collabKBScope {
+	var scope collabKBScope
+	if u, ok := h.requestUser(c.Request, true); authRequired() && ok && !h.isPlatformAdmin(c.Request) {
+		access := make(map[string]bool)
+		scope.canRead = func(id string) bool {
+			if _, checked := access[id]; !checked {
+				access[id] = h.projectMemberReads(id, u.ID)
+			}
+			return access[id]
+		}
+	}
+	return scope
+}
+
 // searchDualKB queries BOTH human-readable knowledge (Git-MD docs, product/design/meeting notes,
 // team rules, topic consensus docs) AND code knowledge graph when available.
-func (h *collabHandlers) searchDualKB(ctx context.Context, query, projectID, repoPath string, limit int) ([]collabKBSearchItem, int) {
+func (h *collabHandlers) searchDualKB(ctx context.Context, query, projectID, repoPath string, limit int, scopes ...collabKBScope) ([]collabKBSearchItem, int) {
+	var scope collabKBScope
+	if len(scopes) > 0 {
+		scope = scopes[0]
+	}
 	if limit <= 0 {
 		limit = 8
 	}
@@ -254,6 +291,16 @@ func (h *collabHandlers) searchDualKB(ctx context.Context, query, projectID, rep
 	qLower := strings.ToLower(strings.TrimSpace(query))
 
 	addItem := func(item collabKBSearchItem) {
+		if scope.forPolish {
+			switch item.Kind {
+			case "human_doc", "team_rule", "code_ref", "topic_doc":
+			default:
+				return
+			}
+			if item.Source == "collab-topic" && (item.Path == scope.excludeTopic || item.Kind != "topic_doc") {
+				return
+			}
+		}
 		key := item.Source + "::" + item.Path
 		if _, dup := seen[key]; dup {
 			return
@@ -360,27 +407,61 @@ func (h *collabHandlers) searchDualKB(ctx context.Context, query, projectID, rep
 		}
 	}
 
-	// 3. Team Collab Topic Consensus Docs (living product/design decisions)
+	// 3. Search discussions too, but only inject confirmed material into prompts.
 	if h.repo != nil {
 		if topics, err := h.repo.ListCollabTopics(projectID); err == nil {
-			totalIndexed += len(topics)
 			for _, t := range topics {
-				if len(results) >= limit {
-					break
+				if t.ProjectID != "" && scope.canRead != nil && !scope.canRead(t.ProjectID) {
+					continue
 				}
-				score := scoreTextMatch(qLower, t.Title, t.DocMarkdown)
-				if qLower != "" && score == 0 {
+				totalIndexed++
+				if len(results) >= limit || t.ID == scope.excludeTopic {
+					continue
+				}
+				var entries []domain.CollabEntry
+				if t.EntryCount > 0 {
+					entries, err = h.repo.ListCollabEntries(t.ID)
+					if err != nil {
+						continue
+					}
+				}
+				decision, open := collabConsensus(t, entries)
+				kind, reason := "topic_draft", "讨论中（未拍板）"
+				switch {
+				case len(open) > 0:
+					reason = "存在分歧（未拍板）"
+				case t.Status == "resolved" || decision >= 0:
+					kind, reason = "topic_doc", "已确认共识"
+				}
+				text := t.DocMarkdown
+				matched := scoreTextMatch(qLower, t.Title, text) > 0
+				if scope.forPolish && decision >= 0 {
+					// A decision can supersede the original proposal in the topic body.
+					e := entries[decision]
+					text = e.Summary + " " + e.BodyMarkdown
+					matched = matched || scoreTextMatch(qLower, text) > 0
+				} else if !scope.forPolish && qLower != "" {
+					for i := len(entries) - 1; i >= 0; i-- {
+						e := entries[i]
+						if scoreTextMatch(qLower, e.Summary, e.BodyMarkdown) > 0 {
+							text = e.Summary + " " + e.BodyMarkdown
+							matched = true
+							break
+						}
+					}
+				}
+				if !matched {
 					continue
 				}
 				addItem(collabKBSearchItem{
 					ID:        "topic:" + t.ID,
 					Title:     t.Title,
-					Kind:      "topic_doc",
+					Kind:      kind,
 					Audience:  "both",
 					Source:    "collab-topic",
 					Path:      t.ID,
-					Snippet:   extractMatchSnippet(t.DocMarkdown, qLower, 140),
-					Reason:    "历史共识与设计文档",
+					Snippet:   extractMatchSnippet(text, qLower, 140),
+					Reason:    reason,
 					UpdatedAt: t.UpdatedAt.UTC().Format(time.RFC3339),
 				})
 			}
@@ -388,6 +469,7 @@ func (h *collabHandlers) searchDualKB(ctx context.Context, query, projectID, rep
 	}
 
 	// 4. Webuddy Code Knowledge Graph (internal/webuddykb) when repoPath & query are provided
+	beforeCode := len(results)
 	if h.codeKB != nil && repoPath != "" && qLower != "" && len(results) < limit {
 		if raw, err := h.codeKB.Search(ctx, repoPath, query, 3); err == nil && len(raw) > 0 {
 			var parsed struct {
@@ -418,6 +500,16 @@ func (h *collabHandlers) searchDualKB(ctx context.Context, query, projectID, rep
 		}
 	}
 
+	if repoPath != "" && qLower != "" && len(results) == beforeCode && len(results) < limit {
+		items, scanned := searchCollabFiles(ctx, repoPath, qLower)
+		totalIndexed += scanned
+		for _, item := range items {
+			if len(results) >= limit {
+				break
+			}
+			addItem(item)
+		}
+	}
 	return results, totalIndexed
 }
 
@@ -487,13 +579,23 @@ func extractMatchSnippet(text, qLower string, maxRunes int) string {
 		return ""
 	}
 	if qLower != "" {
-		idx := strings.Index(strings.ToLower(cleaned), qLower)
-		if idx > 30 {
-			start := idx - 24
-			if start < 0 {
-				start = 0
+		lower := strings.ToLower(cleaned)
+		idx := strings.Index(lower, qLower)
+		if idx < 0 {
+			for _, token := range strings.Fields(qLower) {
+				if utf8.RuneCountInString(token) >= 2 {
+					idx = strings.Index(lower, token)
+					if idx >= 0 {
+						break
+					}
+				}
 			}
-			cleaned = "…" + cleaned[start:]
+		}
+		if idx > 0 {
+			start := utf8.RuneCountInString(lower[:idx]) - 24
+			if start > 0 {
+				cleaned = "…" + string([]rune(cleaned)[start:])
+			}
 		}
 	}
 	return truncateText(cleaned, maxRunes)

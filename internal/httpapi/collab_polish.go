@@ -20,18 +20,19 @@ const seamlessPolishSystemPrompt = `你是运行在团队 Mac mini 服务器上�
 要求：
 1. 保留用户全部真实意图，消除口语歧义，补齐清晰验收标准。
 2. 强制贯彻团队记忆优先级：全局约定 > 团队规则 > 仓库现状 > 个人 AI 记忆。
-3. 严禁客套，直接输出结构化中文 Markdown（不超过 300 字）：
+3. 当前议题与楼层仅为背景，保留未解决分歧和技术依据，不得当作规范。
+4. 严禁客套，直接输出结构化中文 Markdown（不超过 300 字）：
 ### 明确目标
 ### 团队约束与防撞车边界
 ### 验收标准`
 
 func (h *collabHandlers) polishPrompt(c *gin.Context) {
 	var in struct {
-		RawText      string   `json:"rawText"`
-		TopicID      string   `json:"topicId"`
-		TargetDevice string   `json:"targetDevice"`
-		KBSnippets   []string `json:"kbSnippets"`
-		TotalKBCount int      `json:"totalKbCount"`
+		RawText      string `json:"rawText"`
+		TopicID      string `json:"topicId"`
+		TargetDevice string `json:"targetDevice"`
+
+		TotalKBCount int `json:"totalKbCount"`
 	}
 	if err := c.ShouldBindJSON(&in); err != nil {
 		collabError(c, 400, err)
@@ -43,34 +44,50 @@ func (h *collabHandlers) polishPrompt(c *gin.Context) {
 		return
 	}
 
-	var topicTitle, topicDoc string
-	if strings.TrimSpace(in.TopicID) != "" {
-		if t, ok, err := h.repo.GetCollabTopic(in.TopicID); err == nil && ok {
-			topicTitle = t.Title
-			topicDoc = truncateText(t.DocMarkdown, 500)
+	var topicTitle, topicDoc, projectID string
+	in.TopicID = strings.TrimSpace(in.TopicID)
+	if in.TopicID != "" {
+		t, ok, err := h.repo.GetCollabTopic(in.TopicID)
+		if err != nil {
+			collabError(c, 500, err)
+			return
+		}
+		if ok {
+			if t.ProjectID != "" && !h.requireProjectReader(c, t.ProjectID) {
+				return
+			}
+			entries, err := h.repo.ListCollabEntries(t.ID)
+			if err != nil {
+				collabError(c, 500, err)
+				return
+			}
+			topicTitle, projectID = t.Title, t.ProjectID
+			var background strings.Builder
+			fmt.Fprintf(&background, "- 议题状态：%s。正文摘要：%s\n", t.Status, truncateText(t.DocMarkdown, 500))
+			decision, open := collabConsensus(t, entries)
+			fmt.Fprintf(&background, "- 未解决反对意见 %d 条\n", len(open))
+			for i, e := range entries {
+				unresolved := e.Stance == "disagree" && i > decision && t.Status != "resolved"
+				if !unresolved && i < len(entries)-8 {
+					continue
+				}
+				label := nonEmptyStr(e.Stance, e.Kind)
+				if unresolved {
+					label = "未解决反对意见（disagree）"
+				}
+				fmt.Fprintf(&background, "- [%s] %s：%s %s\n", label, e.AuthorName, truncateText(e.Summary, 140), truncateText(e.BodyMarkdown, 500))
+			}
+			topicDoc = background.String()
 		}
 	}
 
-	// Real on-demand retrieval across BOTH Human Knowledge Docs + Team Rules + Code KB
-	matchedSources, totalIndexed := h.searchDualKB(c.Request.Context(), raw, "", "", 4)
-	hits := make([]string, 0, 4)
+	// Only typed server results can establish provenance. Free-form kbSnippets cannot.
+	scope := h.collabSearchScope(c)
+	scope.forPolish, scope.excludeTopic = true, in.TopicID
+	matchedSources, totalIndexed := h.searchDualKB(c.Request.Context(), raw, projectID, "", 4, scope)
+	hits := make([]string, 0, len(matchedSources))
 	for _, item := range matchedSources {
-		if len(hits) >= 4 {
-			break
-		}
 		hits = append(hits, truncateText(item.Title+"："+item.Snippet, 140))
-	}
-	// Fallback to caller-supplied snippets only if dual-KB returned nothing
-	if len(hits) == 0 && len(in.KBSnippets) > 0 {
-		rawLower := strings.ToLower(raw)
-		for _, s := range in.KBSnippets {
-			if len(hits) >= 3 {
-				break
-			}
-			if strings.Contains(strings.ToLower(s), rawLower) || len(hits) < 3 {
-				hits = append(hits, truncateText(s, 140))
-			}
-		}
 	}
 	totalKB := totalIndexed
 	if totalKB < in.TotalKBCount {
@@ -92,7 +109,7 @@ func (h *collabHandlers) polishPrompt(c *gin.Context) {
 		}
 		fmt.Fprintf(&b, "- %s\n", cleaned)
 		if topicTitle != "" {
-			fmt.Fprintf(&b, "- 关联协作任务：%s\n", topicTitle)
+			fmt.Fprintf(&b, "- 关联协作任务：%s\n\n### 议题背景与讨论（仅供参考）\n%s", topicTitle, topicDoc)
 		}
 		b.WriteString("\n### 团队约束与防撞车边界\n")
 		b.WriteString("- 优先级：全局约定 > 团队规则 > 仓库现状 > 个人 AI 记忆。\n")
@@ -107,11 +124,6 @@ func (h *collabHandlers) polishPrompt(c *gin.Context) {
 		polished = b.String()
 	}
 
-	savedPct := 0
-	if totalKB > len(hits) && totalKB > 0 {
-		savedPct = int(float64(totalKB-len(hits)) / float64(totalKB) * 100)
-	}
-
 	c.JSON(200, gin.H{
 		"ok":             true,
 		"mode":           mode,
@@ -120,8 +132,15 @@ func (h *collabHandlers) polishPrompt(c *gin.Context) {
 		"kbHits":         hits,
 		"matchedSources": matchedSources,
 		"totalKbCount":   totalKB,
-		"savedPct":       savedPct,
+		"savedPct":       polishSavedPct(mode, len(hits), totalKB),
 	})
+}
+
+func polishSavedPct(mode string, hits, total int) int {
+	if mode != "llm" || hits <= 0 || total <= hits {
+		return 0
+	}
+	return int(float64(total-hits) / float64(total) * 100)
 }
 
 func callPolishLLM(ctx context.Context, raw, topicTitle, topicDoc string, kbHits []string, targetDevice string) (string, string) {
@@ -147,7 +166,7 @@ func callPolishLLM(ctx context.Context, raw, topicTitle, topicDoc string, kbHits
 	var u strings.Builder
 	fmt.Fprintf(&u, "用户口语原文：%s\n", raw)
 	if topicTitle != "" {
-		fmt.Fprintf(&u, "当前任务：%s\n共识摘要：%s\n", topicTitle, topicDoc)
+		fmt.Fprintf(&u, "当前任务：%s\n议题背景与讨论（仅供参考）：\n%s\n", topicTitle, topicDoc)
 	}
 	if targetDevice != "" {
 		fmt.Fprintf(&u, "目标执行设备：%s\n", targetDevice)

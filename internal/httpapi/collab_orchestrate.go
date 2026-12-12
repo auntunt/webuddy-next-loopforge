@@ -26,7 +26,7 @@ const masterOrchestratorSystemPrompt = `你是团队无限画布上的「服务�
 ### 最新共识更新
 （2-4 条要点）
 ### 分歧与防撞车提醒
-（如有反对意见或并行重叠则点明，无则写“暂无明显分歧，当前并行边界清晰”）
+（如有反对意见或并行重叠则点明，证据不足时明确说明，禁止推断并行边界清晰）
 ### 建议下一步
 （1-2 条直接可执行的动作）`
 
@@ -114,29 +114,15 @@ func (h *collabHandlers) orchestrate(c *gin.Context) {
 		return
 	}
 
-	// Collect context digest & active debates
-	var disagreements []domain.CollabEntry
-	var llmSessions []domain.CollabEntry
-	var recentComments []domain.CollabEntry
-	for _, e := range entries {
-		if e.Stance == "disagree" {
-			disagreements = append(disagreements, e)
-		}
-		if e.Kind == "ai_session" {
-			llmSessions = append(llmSessions, e)
-		} else if e.Kind == "comment" || e.Kind == "debate_reply" {
-			recentComments = append(recentComments, e)
-		}
-	}
-
+	_, disagreements := collabConsensus(t, entries)
 	orchestratorBody, usedMode := callMasterOrchestratorLLM(c.Request.Context(), t, cmd, entries, sources)
 	if strings.TrimSpace(orchestratorBody) == "" {
 		usedMode = "structured"
-		orchestratorBody = buildStructuredOrchestration(t, actor, cmd, llmSessions, recentComments, disagreements, sources)
+		orchestratorBody = buildStructuredOrchestration(entries, disagreements, sources)
 	}
 
 	// Append synthesized update cleanly to the topic consensus doc when command is provided
-	stamp := time.Now().Format("01-02 15:04")
+	stamp := time.Now().Local().Format("01-02 15:04")
 	var docBuilder strings.Builder
 	docBuilder.WriteString(strings.TrimSpace(t.DocMarkdown))
 	if docBuilder.Len() > 0 {
@@ -156,7 +142,9 @@ func (h *collabHandlers) orchestrate(c *gin.Context) {
 	}
 
 	summaryTitle := "总控 AI 已完成最新统筹整理"
-	if in.Mode == "resolve_debate" {
+	if usedMode == "structured" {
+		summaryTitle = "讨论汇总" + structuredNotice
+	} else if in.Mode == "resolve_debate" {
 		summaryTitle = "总控 AI 已完成分歧盖楼定案"
 	} else if cmd != "" {
 		runes := []rune(cmd)
@@ -168,7 +156,7 @@ func (h *collabHandlers) orchestrate(c *gin.Context) {
 	}
 
 	stance := ""
-	if in.Mode == "resolve_debate" {
+	if usedMode == "llm" && in.Mode == "resolve_debate" {
 		stance = "decision"
 	}
 	entry, err := h.repo.CreateCollabEntry(domain.CollabEntry{
@@ -189,6 +177,20 @@ func (h *collabHandlers) orchestrate(c *gin.Context) {
 		return
 	}
 
+	// The model call can take seconds. Include concurrent changes and the new note.
+	entries, err = h.repo.ListCollabEntries(t.ID)
+	if err != nil {
+		collabError(c, 500, err)
+		return
+	}
+	sources, err = h.repo.ListCollabSources(t.ID)
+	if err != nil {
+		collabError(c, 500, err)
+		return
+	}
+	t.EntryCount = int64(len(entries))
+	t.SourceCount = int64(len(sources))
+	_, disagreements = collabConsensus(t, entries)
 	c.JSON(200, gin.H{
 		"ok":          true,
 		"mode":        usedMode,
@@ -225,7 +227,7 @@ func callMasterOrchestratorLLM(
 	}
 
 	var userPrompt strings.Builder
-	fmt.Fprintf(&userPrompt, "当前共识议题：%s\n现有共识文档：\n%s\n\n", topic.Title, truncateText(topic.DocMarkdown, 1200))
+	fmt.Fprintf(&userPrompt, "当前议题：%s\n议题文档：\n%s\n\n", topic.Title, truncateText(topic.DocMarkdown, 1200))
 	if command != "" {
 		fmt.Fprintf(&userPrompt, "主控最新指令：%s\n\n", command)
 	}
@@ -284,44 +286,21 @@ func callMasterOrchestratorLLM(
 	return strings.TrimSpace(parsed.Choices[0].Message.Content), "llm"
 }
 
-func buildStructuredOrchestration(
-	topic domain.CollabTopic,
-	actor string,
-	command string,
-	llmSessions []domain.CollabEntry,
-	comments []domain.CollabEntry,
-	disagreements []domain.CollabEntry,
-	sources []domain.CollabSource,
-) string {
+const structuredNotice = "（结构化整理 · 未启用模型推理）"
+
+func buildStructuredOrchestration(entries, disagreements []domain.CollabEntry, sources []domain.CollabSource) string {
 	var b strings.Builder
-	b.WriteString("### 最新共识更新\n")
-	if command != "" {
-		fmt.Fprintf(&b, "- **主控指令（%s）**：%s\n", actor, command)
-	}
-	if len(llmSessions) > 0 {
-		last := llmSessions[len(llmSessions)-1]
-		fmt.Fprintf(&b, "- **已吸收本地 AI 结论（%s · %s）**：%s\n", last.AuthorName, last.AgentName, truncateText(last.Summary+" — "+last.BodyMarkdown, 140))
-	}
-	if len(comments) > 0 {
-		last := comments[len(comments)-1]
-		fmt.Fprintf(&b, "- **最新团队讨论（%s）**：%s\n", last.AuthorName, truncateText(last.BodyMarkdown, 120))
-	}
-	if len(sources) > 0 {
-		fmt.Fprintf(&b, "- **关联素材**：已同步 %d 份截图/参考附件供全员本地 AI 读取。\n", len(sources))
-	}
-
-	b.WriteString("\n### 分歧与防撞车提醒\n")
-	if len(disagreements) > 0 {
-		fmt.Fprintf(&b, "- 当前检测到 **%d 条反对/分歧盖楼**，建议主控点开对应卡片拍板定案：\n", len(disagreements))
-		for _, d := range disagreements {
-			fmt.Fprintf(&b, "  - %s 提出异议：%s\n", d.AuthorName, truncateText(d.BodyMarkdown, 90))
+	discussions := 0
+	for _, e := range entries {
+		if e.Kind == "comment" || e.Kind == "debate_reply" {
+			discussions++
 		}
-	} else {
-		b.WriteString("- 暂无未解决的反对意见，当前团队并行边界清晰，可放心派发给本地 AI 推进。\n")
 	}
-
-	b.WriteString("\n### 建议下一步\n")
-	fmt.Fprintf(&b, "- 点开右侧「%s」共识卡，点击「交给我的 AI 开始做」即可自动带上本轮最新共识与团队规则。\n", topic.Title)
+	fmt.Fprintf(&b, "### 讨论汇总%s\n- 讨论 %d 条\n- 未解决反对意见 %d 条\n- 附件 %d 份\n", structuredNotice, discussions, len(disagreements), len(sources))
+	for _, e := range disagreements {
+		fmt.Fprintf(&b, "  - %s：%s\n", e.AuthorName, truncateText(e.Summary+" "+e.BodyMarkdown, 260))
+	}
+	b.WriteString("\n当前证据有限，请补充讨论或由负责人人工确认后再派发。\n")
 	return b.String()
 }
 
