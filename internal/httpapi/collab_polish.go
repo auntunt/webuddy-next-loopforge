@@ -1,13 +1,7 @@
 package httpapi
 
 import (
-	"bytes"
-	"context"
-	"encoding/json"
 	"fmt"
-	"io"
-	"net/http"
-	"os"
 	"strings"
 	"time"
 
@@ -97,7 +91,11 @@ func (h *collabHandlers) polishPrompt(c *gin.Context) {
 		totalKB = len(hits)
 	}
 
-	polished, mode := callPolishLLM(c.Request.Context(), raw, topicTitle, topicDoc, hits, in.TargetDevice)
+	prompt := polishUserPrompt(raw, topicTitle, topicDoc, hits, in.TargetDevice)
+	polished, model := h.completeCollab(c.Request.Context(), seamlessPolishSystemPrompt, prompt, collabOverrideOptions{
+		maxTokens: 450, temperature: 0.2, timeout: 10 * time.Second, responseLimit: 128 * 1024,
+	})
+	mode := "llm"
 	if strings.TrimSpace(polished) == "" {
 		mode = "structured"
 		var b strings.Builder
@@ -127,6 +125,7 @@ func (h *collabHandlers) polishPrompt(c *gin.Context) {
 	c.JSON(200, gin.H{
 		"ok":             true,
 		"mode":           mode,
+		"model":          model,
 		"rawText":        raw,
 		"polishedPrompt": polished,
 		"kbHits":         hits,
@@ -143,26 +142,7 @@ func polishSavedPct(mode string, hits, total int) int {
 	return int(float64(total-hits) / float64(total) * 100)
 }
 
-func callPolishLLM(ctx context.Context, raw, topicTitle, topicDoc string, kbHits []string, targetDevice string) (string, string) {
-	apiKey := strings.TrimSpace(os.Getenv("WEBUDDY_ORCHESTRATOR_API_KEY"))
-	if apiKey == "" {
-		apiKey = strings.TrimSpace(os.Getenv("OPENAI_API_KEY"))
-	}
-	if apiKey == "" {
-		return "", "structured"
-	}
-	baseURL := strings.TrimSpace(os.Getenv("WEBUDDY_ORCHESTRATOR_BASE_URL"))
-	if baseURL == "" {
-		baseURL = strings.TrimSpace(os.Getenv("OPENAI_BASE_URL"))
-	}
-	if baseURL == "" {
-		baseURL = "https://api.openai.com/v1"
-	}
-	model := strings.TrimSpace(os.Getenv("WEBUDDY_ORCHESTRATOR_MODEL"))
-	if model == "" {
-		model = "gpt-4o-mini"
-	}
-
+func polishUserPrompt(raw, topicTitle, topicDoc string, kbHits []string, targetDevice string) string {
 	var u strings.Builder
 	fmt.Fprintf(&u, "用户口语原文：%s\n", raw)
 	if topicTitle != "" {
@@ -178,44 +158,5 @@ func callPolishLLM(ctx context.Context, raw, topicTitle, topicDoc string, kbHits
 		}
 	}
 
-	body, _ := json.Marshal(map[string]any{
-		"model": model,
-		"messages": []map[string]string{
-			{"role": "system", "content": seamlessPolishSystemPrompt},
-			{"role": "user", "content": u.String()},
-		},
-		"temperature": 0.2,
-		"max_tokens":  450,
-	})
-	reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, strings.TrimRight(baseURL, "/")+"/chat/completions", bytes.NewReader(body))
-	if err != nil {
-		return "", "structured"
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+apiKey)
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return "", "structured"
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", "structured"
-	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 128*1024))
-	if err != nil {
-		return "", "structured"
-	}
-	var parsed struct {
-		Choices []struct {
-			Message struct {
-				Content string `json:"content"`
-			} `json:"message"`
-		} `json:"choices"`
-	}
-	if err := json.Unmarshal(data, &parsed); err != nil || len(parsed.Choices) == 0 {
-		return "", "structured"
-	}
-	return strings.TrimSpace(parsed.Choices[0].Message.Content), "llm"
+	return u.String()
 }

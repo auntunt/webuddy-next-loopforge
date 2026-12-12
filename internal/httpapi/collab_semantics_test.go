@@ -1,23 +1,33 @@
 package httpapi
 
 import (
+	"context"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"agentflow/internal/builtinagent"
 	"agentflow/internal/domain"
 )
 
 func collabOfflineServer(t *testing.T) http.Handler {
 	t.Helper()
+	return collabModelServer(t, &deps{kbBuiltinComplete: func(context.Context, builtinagent.CompletionRequest) builtinagent.CompletionResult {
+		return builtinagent.CompletionResult{Error: "offline"}
+	}})
+}
+
+func collabModelServer(t *testing.T, d *deps) http.Handler {
+	t.Helper()
 	t.Setenv("WEBUDDY_ORCHESTRATOR_API_KEY", "")
 	t.Setenv("OPENAI_API_KEY", "")
 	t.Setenv("WEBUDDY_TEAM_KB_DIR", t.TempDir())
-	h, _ := collabTestServer(t)
+	h, _ := collabServerWithDeps(t, d)
 	return h
 }
 
@@ -171,5 +181,97 @@ func TestCollabLocalKBSearch(t *testing.T) {
 	hits, n := searchCollabFiles(t.Context(), root, "budget")
 	if n != 150 || len(hits) > 150 || len(hits) == 0 {
 		t.Fatalf("scanned %d, matched %d", n, len(hits))
+	}
+}
+
+func TestCollabBuiltinCompletion(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		result builtinagent.CompletionResult
+		mode   string
+	}{
+		{"success", builtinagent.CompletionResult{Text: "  模型回复  ", Model: "gateway-model"}, "llm"},
+		{"error", builtinagent.CompletionResult{Text: "部分回复", Model: "failed-model", Error: "unavailable"}, "structured"},
+		{"blank", builtinagent.CompletionResult{Text: " \n ", Model: "empty-model"}, "structured"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls []builtinagent.CompletionRequest
+			d := &deps{}
+			d.kbBuiltinComplete = func(_ context.Context, req builtinagent.CompletionRequest) builtinagent.CompletionResult {
+				calls = append(calls, req)
+				return tc.result
+			}
+			h := collabModelServer(t, d)
+			const command = "若证据不足请明确写出缺什么，未经确认不要建议派发"
+			o := collabDecode[struct {
+				Mode, Model string
+				Entry       domain.CollabEntry
+			}](t, collabRequest(t, h, "POST", "/api/collab/orchestrate", map[string]string{"command": command}, 200))
+			p := collabDecode[struct {
+				Mode, Model, PolishedPrompt string
+				SavedPct                    *int
+			}](t, collabRequest(t, h, "POST", "/api/collab/polish-prompt", map[string]any{"rawText": command, "totalKbCount": 100}, 200))
+			if len(calls) != 2 || calls[0].SystemPrompt != masterOrchestratorSystemPrompt || calls[1].SystemPrompt != seamlessPolishSystemPrompt {
+				t.Fatalf("unexpected requests: %+v", calls)
+			}
+			for _, req := range calls {
+				if !strings.Contains(req.UserPrompt, command) || req.MaxTokens != 800 || req.Temperature != 0.2 || req.Timeout != 18*time.Second {
+					t.Fatalf("unexpected request: %+v", req)
+				}
+			}
+			if o.Mode != tc.mode || p.Mode != tc.mode {
+				t.Fatalf("unexpected modes: %s, %s", o.Mode, p.Mode)
+			}
+			if tc.mode == "llm" {
+				if o.Model != tc.result.Model || p.Model != tc.result.Model || o.Entry.BodyMarkdown != "模型回复" || p.PolishedPrompt != "模型回复" {
+					t.Fatalf("unexpected completion: %+v %+v", o, p)
+				}
+			} else if o.Model != "" || p.Model != "" || !strings.Contains(o.Entry.BodyMarkdown, structuredNotice) || !strings.Contains(p.PolishedPrompt, command) || p.SavedPct == nil || *p.SavedPct != 0 {
+				t.Fatalf("unexpected fallback: %+v %+v", o, p)
+			}
+		})
+	}
+}
+
+type collabTestTransport func(*http.Request) (*http.Response, error)
+
+func (f collabTestTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestCollabOverridePriority(t *testing.T) {
+	calls := 0
+	h := collabModelServer(t, &deps{kbBuiltinComplete: func(context.Context, builtinagent.CompletionRequest) builtinagent.CompletionResult {
+		calls++
+		return builtinagent.CompletionResult{Text: "内置回复", Model: "builtin"}
+	}})
+	original := http.DefaultClient
+	t.Cleanup(func() { http.DefaultClient = original })
+	var requests int
+	http.DefaultClient = &http.Client{Transport: collabTestTransport(func(r *http.Request) (*http.Response, error) {
+		requests++
+		w := httptest.NewRecorder()
+		switch r.Header.Get("Authorization") {
+		case "Bearer primary":
+			fmt.Fprint(w, `{"model":"override","choices":[{"message":{"content":"显式回复"}}]}`)
+		case "Bearer secondary":
+			w.WriteHeader(http.StatusServiceUnavailable)
+		default:
+			t.Error("unexpected authorization")
+			w.WriteHeader(http.StatusUnauthorized)
+		}
+		return w.Result(), nil
+	})}
+	t.Setenv("WEBUDDY_ORCHESTRATOR_BASE_URL", "https://override.invalid/v1")
+	t.Setenv("OPENAI_API_KEY", "secondary")
+	for i, tc := range []struct {
+		key, model, reply string
+		wantCalls         int
+	}{{"primary", "override", "显式回复", 0}, {"", "builtin", "内置回复", 1}} {
+		t.Setenv("WEBUDDY_ORCHESTRATOR_API_KEY", tc.key)
+		out := collabDecode[struct{ Mode, Model, PolishedPrompt string }](t, collabRequest(t, h, "POST", "/api/collab/polish-prompt", map[string]string{"rawText": "检查登录"}, 200))
+		if out.Mode != "llm" || out.Model != tc.model || out.PolishedPrompt != tc.reply || calls != tc.wantCalls || requests != i+1 {
+			t.Fatalf("unexpected override result: %+v, builtin calls=%d", out, calls)
+		}
 	}
 }
