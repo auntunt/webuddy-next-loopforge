@@ -1,6 +1,7 @@
 package companion
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -100,6 +101,21 @@ func (m *WorktreeManager) UpdateConfig(cfg Config) {
 	*m.cfg = cfg
 }
 
+var repoLocks sync.Map // absolute repo or clone path -> *sync.Mutex
+
+func lockRepo(path string) func() {
+	if abs, err := filepath.Abs(path); err == nil {
+		path = abs
+	}
+	if physical, err := filepath.EvalSymlinks(path); err == nil {
+		path = physical
+	}
+	v, _ := repoLocks.LoadOrStore(path, &sync.Mutex{})
+	mu := v.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
+}
+
 // EnsureWorktree resolves or clones the repo, creates or reuses an isolated worktree,
 // and injects .webuddy-handoff.md (ignored via .git/info/exclude so git status stays clean).
 func (m *WorktreeManager) EnsureWorktree(ctx context.Context, req EnsureWorktreeRequest) (*WorktreeEntry, error) {
@@ -112,6 +128,7 @@ func (m *WorktreeManager) EnsureWorktree(ctx context.Context, req EnsureWorktree
 		return nil, err
 	}
 
+	defer lockRepo(repoRoot)()
 	branch := strings.TrimSpace(req.Branch)
 	if branch == "" {
 		slug := sanitizeSlug(firstNonEmptyStr(req.TicketID, req.Title, req.ReviewID, "task"))
@@ -144,6 +161,10 @@ func (m *WorktreeManager) EnsureWorktree(ctx context.Context, req EnsureWorktree
 		}
 	}
 
+	// Match Git's physical path on reuse (e.g. /var -> /private/var on macOS).
+	if physical, err := filepath.EvalSymlinks(wtPath); err == nil {
+		wtPath = physical
+	}
 	commonGitDir, err := gitCommonDir(ctx, wtPath)
 	if err == nil && commonGitDir != "" {
 		_ = ensureGitExclude(commonGitDir, []string{".webuddy-handoff.md", ".webuddy-tmh-mcp.json"})
@@ -320,7 +341,7 @@ func (m *WorktreeManager) resolveOrCloneRepo(ctx context.Context, cfg Config, re
 	if cloneURL == "" {
 		return "", errors.New("no local repoPath matched and no cloneUrl provided (configure mapping via `webuddy-companion config map-repo`)")
 	}
-	if !strings.HasPrefix(cloneURL, "http://") && !strings.HasPrefix(cloneURL, "https://") && !strings.HasPrefix(cloneURL, "ssh://") && !strings.HasPrefix(cloneURL, "git@") && !strings.HasPrefix(cloneURL, "file://") {
+	if !supportedCloneURL(cloneURL) {
 		return "", fmt.Errorf("unsupported clone URL scheme: %s", cloneURL)
 	}
 	repoName := req.RepoName
@@ -328,15 +349,15 @@ func (m *WorktreeManager) resolveOrCloneRepo(ctx context.Context, cfg Config, re
 		repoName = strings.TrimSuffix(filepath.Base(strings.TrimRight(cloneURL, "/")), ".git")
 	}
 	target := filepath.Join(cfg.RepoCacheRoot, sanitizeSlug(repoName))
+	defer lockRepo(target)()
 	if st, err := os.Stat(filepath.Join(target, ".git")); err == nil && st.IsDir() {
 		return target, nil
 	}
 	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 		return "", err
 	}
-	cmd := exec.CommandContext(ctx, "git", "clone", cloneURL, target)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return "", fmt.Errorf("git clone failed: %v (%s)", err, strings.TrimSpace(string(out)))
+	if err := runGit(ctx, "", "clone", "--", cloneURL, target); err != nil {
+		return "", err
 	}
 	return target, nil
 }
@@ -527,25 +548,53 @@ func (m *WorktreeManager) saveLocked() error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(WorktreesIndexPath(), raw, 0o600)
+	return writeFileAtomic(WorktreesIndexPath(), raw, 0o600)
+}
+
+func supportedCloneURL(raw string) bool {
+	for _, prefix := range []string{"http://", "https://", "ssh://", "git@", "file://"} {
+		if strings.HasPrefix(raw, prefix) && len(raw) > len(prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func gitCommand(ctx context.Context, dir string, args ...string) (*exec.Cmd, context.CancelFunc) {
+	cancel := context.CancelFunc(func() {})
+	if _, ok := ctx.Deadline(); !ok {
+		timeout := 2 * time.Minute
+		if len(args) > 0 {
+			switch args[0] {
+			case "clone", "fetch", "pull", "push":
+				timeout = 5 * time.Minute
+			}
+		}
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+	}
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Dir = dir
+	cmd.WaitDelay = 3 * time.Second
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GCM_INTERACTIVE=never")
+	if os.Getenv("GIT_SSH_COMMAND") == "" {
+		cmd.Env = append(cmd.Env, "GIT_SSH_COMMAND=ssh -o BatchMode=yes -o ConnectTimeout=15")
+	}
+	return cmd, cancel
 }
 
 func runGit(ctx context.Context, dir string, args ...string) error {
-	cmd := exec.CommandContext(ctx, "git", args...)
-	cmd.Dir = dir
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("git %s: %v (%s)", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
-	}
-	return nil
+	_, err := gitOutput(ctx, dir, args...)
+	return err
 }
 
 func gitOutput(ctx context.Context, dir string, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, "git", args...)
-	cmd.Dir = dir
-	out, err := cmd.CombinedOutput()
+	cmd, cancel := gitCommand(ctx, dir, args...)
+	defer cancel()
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
 	if err != nil {
-		return "", fmt.Errorf("git %s: %v (%s)", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+		return "", fmt.Errorf("git %s: %w (%s)", strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
 	}
 	return string(out), nil
 }

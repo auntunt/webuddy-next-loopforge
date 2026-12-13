@@ -22,6 +22,7 @@ type SyncStatusSnapshot struct {
 	SourceCount     int    `json:"sourceCount"`
 	EntryCount      int    `json:"entryCount"`
 	LatestUpdatedAt string `json:"latestUpdatedAt,omitempty"`
+	KBDirty         bool   `json:"kbDirty,omitempty"`
 	KBHeadSHA       string `json:"kbHeadSha,omitempty"`
 	KBSnippetCount  int    `json:"kbSnippetCount"`
 	KBLastSyncedAt  string `json:"kbLastSyncedAt,omitempty"`
@@ -32,60 +33,112 @@ type SyncStatusSnapshot struct {
 }
 
 type syncCoordinator struct {
-	mu       sync.RWMutex
-	lastPoll time.Time
-	snapshot SyncStatusSnapshot
+	mu                   sync.Mutex
+	inflight             *sync.WaitGroup
+	lastPoll, lastCollab time.Time
+	refreshing           bool
+	snapshot             SyncStatusSnapshot
 }
 
+var pollHook func()
+
 func (s *Service) SyncStatus(ctx context.Context, force bool) SyncStatusSnapshot {
-	if s.syncer == nil {
-		s.syncer = &syncCoordinator{}
+	if force {
+		return s.pollSyncOnce(ctx)
 	}
-	s.syncer.mu.RLock()
-	fresh := !force && time.Since(s.syncer.lastPoll) < 10*time.Second && !s.syncer.lastPoll.IsZero()
-	snap := s.syncer.snapshot
-	s.syncer.mu.RUnlock()
-	if fresh {
+	sc := s.syncer
+	sc.mu.Lock()
+	snap := sc.snapshot
+	if sc.inflight != nil || sc.refreshing || time.Since(sc.lastCollab) < 10*time.Second {
+		sc.mu.Unlock()
 		return snap
 	}
-	return s.pollSyncOnce(ctx)
+	started := time.Now()
+	sc.refreshing = true
+	sc.mu.Unlock()
+	s.refreshCollab(ctx, &snap)
+	sc.mu.Lock()
+	sc.refreshing = false
+	if sc.inflight == nil && !sc.lastPoll.After(started) {
+		sc.snapshot = snap
+		sc.lastCollab = time.Now()
+	}
+	snap = sc.snapshot
+	sc.mu.Unlock()
+	return snap
+}
+
+func (s *Service) refreshCollab(ctx context.Context, next *SyncStatusSnapshot) {
+	next.LastPolledAt = time.Now().UTC().Format(time.RFC3339)
+	if client := s.API(); client != nil {
+		st, err := client.CollabSyncState(ctx, "")
+		if err != nil {
+			next.CollabError = err.Error()
+			return
+		}
+		next.CollabError = ""
+		next.CollabRevision = st.Revision
+		next.TopicCount = st.TopicCount
+		next.SourceCount = st.SourceCount
+		next.EntryCount = st.EntryCount
+		next.LatestUpdatedAt = st.LatestUpdatedAt
+	}
 }
 
 func (s *Service) pollSyncOnce(ctx context.Context) SyncStatusSnapshot {
-	if s.syncer == nil {
-		s.syncer = &syncCoordinator{}
+	sc := s.syncer
+	sc.mu.Lock()
+	if wg := sc.inflight; wg != nil {
+		sc.mu.Unlock()
+		wg.Wait()
+		sc.mu.Lock()
+		defer sc.mu.Unlock()
+		return sc.snapshot
 	}
-	next := SyncStatusSnapshot{
-		LastPolledAt: time.Now().UTC().Format(time.RFC3339),
+	prev := sc.snapshot
+	if time.Since(sc.lastPoll) < 5*time.Second {
+		sc.mu.Unlock()
+		return prev
 	}
-	if s.Client != nil {
-		st, err := s.Client.CollabSyncState(ctx, "")
-		if err != nil {
-			next.CollabError = err.Error()
-		} else {
-			next.CollabRevision = st.Revision
-			next.TopicCount = st.TopicCount
-			next.SourceCount = st.SourceCount
-			next.EntryCount = st.EntryCount
-			next.LatestUpdatedAt = st.LatestUpdatedAt
-		}
+	wg := new(sync.WaitGroup)
+	wg.Add(1)
+	sc.inflight = wg
+	sc.mu.Unlock()
+	if pollHook != nil {
+		pollHook()
 	}
+	next := SyncStatusSnapshot{}
+	s.refreshCollab(ctx, &next)
 	cfg := s.Config()
 	if cfg.GitKBRepoURL != "" || cfg.GitKBLocalPath != "" {
-		res, err := (GitKBStore{cfg: cfg}).Sync(ctx)
-		if err != nil {
-			next.KBError = err.Error()
-		} else if res != nil {
+		store := GitKBStore{cfg: cfg}
+		gitKBMu.Lock()
+		res, err := store.syncLocked(ctx, false)
+		if err == nil {
 			next.KBHeadSHA = res.HeadSHA
-			next.KBSnippetCount = res.SnippetCount
+			next.KBDirty = res.Dirty
 			next.KBLastSyncedAt = res.SyncedAt
 			next.KBUnchanged = res.Unchanged
+			if res.HeadSHA != "" && res.HeadSHA == prev.KBHeadSHA && !prev.KBDirty && !res.Dirty && prev.KBError == "" {
+				next.KBSnippetCount = prev.KBSnippetCount
+			} else {
+				var items []ContextSnippet
+				items, _, err = store.listLocked("")
+				next.KBSnippetCount = len(items)
+			}
+		}
+		gitKBMu.Unlock()
+		if err != nil {
+			next.KBError = err.Error()
 		}
 	}
-	s.syncer.mu.Lock()
-	s.syncer.snapshot = next
-	s.syncer.lastPoll = time.Now()
-	s.syncer.mu.Unlock()
+	sc.mu.Lock()
+	sc.snapshot = next
+	sc.lastPoll = time.Now()
+	sc.lastCollab = sc.lastPoll
+	sc.inflight = nil
+	wg.Done()
+	sc.mu.Unlock()
 	return next
 }
 

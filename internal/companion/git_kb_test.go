@@ -89,7 +89,7 @@ func TestGitKBPublishSync(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeKBTestFile(t, second.cfg.GitKBLocalPath, res.RelativePath, "local edits")
-	if _, err := second.Sync(ctx); err == nil || !strings.Contains(err.Error(), "commit or stash") {
+	if dirty, err := second.Sync(ctx); err != nil || !dirty.Dirty || len(dirty.DirtyFiles) != 1 || dirty.DirtyFiles[0] != res.RelativePath {
 		t.Fatalf("dirty sync: %v", err)
 	}
 	raw, err := os.ReadFile(filepath.Join(second.cfg.GitKBLocalPath, res.RelativePath))
@@ -192,5 +192,112 @@ func TestGitKBConcurrentPublishRebaseRetryAndLsRemoteFastPath(t *testing.T) {
 	afterA, err := devA.Sync(ctx)
 	if err != nil || afterA.Unchanged || afterA.SnippetCount != 2 {
 		t.Fatalf("devA after sync: %+v err=%v", afterA, err)
+	}
+}
+
+func TestGitKBFallbackBranchDoesNotWedgeSync(t *testing.T) {
+	ctx := t.Context()
+	seed := initTempGitRepo(t)
+	remote := filepath.Join(t.TempDir(), "remote.git")
+	for _, args := range [][]string{{"init", "--bare", remote}, {"remote", "add", "origin", remote}, {"push", "-u", "origin", "main"}} {
+		if err := runGit(ctx, seed, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	device := func() GitKBStore {
+		store := GitKBStore{cfg: Config{GitKBRepoURL: remote, GitKBBranch: "main", GitKBLocalPath: filepath.Join(t.TempDir(), "kb")}}
+		if _, err := store.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		return store
+	}
+	a, b := device(), device()
+	req := GitKBPublishRequest{Title: "同名规则", Content: "A", Commit: true, Push: true}
+	if r, err := a.Publish(ctx, req); err != nil || !r.Pushed {
+		t.Fatalf("A: %+v %v", r, err)
+	}
+	req.Content = "B"
+	r, err := b.Publish(ctx, req)
+	if err != nil || !r.FallbackBranch || !r.Pushed {
+		t.Fatalf("B: %+v %v", r, err)
+	}
+	res, err := b.Sync(ctx)
+	if err != nil || res.SnippetCount != 1 || !strings.HasSuffix(res.Snippets[0].Content, "\nA") {
+		t.Fatalf("sync: %+v %v", res, err)
+	}
+	branch, err := gitOutput(ctx, b.cfg.GitKBLocalPath, "branch", "--show-current")
+	if err != nil || strings.TrimSpace(branch) != "main" {
+		t.Fatalf("branch: %s %v", branch, err)
+	}
+	ref, err := gitOutput(ctx, b.cfg.GitKBLocalPath, "ls-remote", "origin", r.Branch)
+	if err != nil || !strings.Contains(ref, r.CommitSHA) {
+		t.Fatalf("fallback: %s %v", ref, err)
+	}
+}
+
+func TestSyncDirtyTreeIsNonFatal(t *testing.T) {
+	store := GitKBStore{cfg: Config{GitKBLocalPath: initTempGitRepo(t), GitKBRepoURL: "file:///unreachable"}}
+	r, err := store.Publish(t.Context(), GitKBPublishRequest{Title: "未提交", Content: "draft", Commit: false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := store.Sync(t.Context())
+	if err != nil || !res.Dirty || len(res.DirtyFiles) != 1 || res.DirtyFiles[0] != r.RelativePath {
+		t.Fatalf("%+v %v", res, err)
+	}
+}
+
+func TestGitKBListToleratesBadFrontmatter(t *testing.T) {
+	root := t.TempDir()
+	store := GitKBStore{cfg: Config{GitKBLocalPath: root}}
+	bad := "---\ntitle: [unclosed\n---\nbody"
+	writeKBTestFile(t, root, "a.md", "# Valid")
+	writeKBTestFile(t, root, "b.md", bad)
+	writeKBTestFile(t, root, "large.md", strings.Repeat("a", 1<<20+1))
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 6 {
+			if _, err := store.Sync(t.Context()); err != nil {
+				t.Error(err)
+			}
+		}
+	}()
+	for range 6 {
+		items, err := store.List("")
+		if err != nil || len(items) != 2 || items[1].Content != bad {
+			t.Errorf("list: %v %v", items, err)
+		}
+	}
+	<-done
+	_, warnings, err := store.list("")
+	if err != nil || len(warnings) != 2 {
+		t.Fatalf("warnings: %v %v", warnings, err)
+	}
+}
+
+func TestGitKBPublishDedup(t *testing.T) {
+	root := initTempGitRepo(t)
+	store := GitKBStore{cfg: Config{GitKBLocalPath: root}}
+	req := GitKBPublishRequest{Title: "Same", Category: "rules", Content: "rule", Commit: true}
+	first, err := store.Publish(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	count := func() string {
+		n, err := gitOutput(t.Context(), root, "rev-list", "--count", "HEAD")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	before := count()
+	second, err := store.Publish(t.Context(), req)
+	if err != nil || !second.Deduplicated || first.FilePath != second.FilePath || count() != before {
+		t.Fatalf("%+v %v", second, err)
+	}
+	files, err := os.ReadDir(filepath.Join(root, "rules"))
+	if err != nil || len(files) != 1 {
+		t.Fatalf("%v %v", files, err)
 	}
 }

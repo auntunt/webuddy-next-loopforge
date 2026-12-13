@@ -51,7 +51,7 @@ func TestCollabDropAndReceipt(t *testing.T) {
 		}
 	}))
 	defer remote.Close()
-	svc := &Service{Client: NewClient(remote.URL, "token")}
+	svc := &Service{client: NewClient(remote.URL, "token")}
 	ctx := context.Background()
 	workspace := t.TempDir()
 	out, err := svc.DropCollabTopic(ctx, CollabDropRequest{TopicID: topic.ID, WorkspacePath: workspace, SyncDoc: true, SyncSources: true})
@@ -81,7 +81,7 @@ func TestCollabDropAndReceipt(t *testing.T) {
 	if strings.Contains(string(prompt), "不要处理这个风险") {
 		t.Fatal("dismissed item in drop")
 	}
-	list, err := svc.Client.ListCollabTopics(ctx, "")
+	list, err := svc.API().ListCollabTopics(ctx, "")
 	if err != nil || len(list) != 1 {
 		t.Fatal("list failed", err)
 	}
@@ -138,7 +138,7 @@ func TestCollabDropRejectsUnsafePaths(t *testing.T) {
 			}
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { json.NewEncoder(w).Encode(detail) }))
 			defer server.Close()
-			svc := &Service{Client: NewClient(server.URL, "token")}
+			svc := &Service{client: NewClient(server.URL, "token")}
 			workspace := t.TempDir()
 			if tc.symlink {
 				if err := os.Symlink(t.TempDir(), filepath.Join(workspace, ".webuddy")); err != nil {
@@ -159,7 +159,7 @@ func TestCollabDocOnlyDrop(t *testing.T) {
 		json.NewEncoder(w).Encode(CollabTopicDetail{Topic: domain.CollabTopic{ID: "ct_doc", Slug: "doc", DocMarkdown: "仅文档"}})
 	}))
 	defer server.Close()
-	svc := &Service{Client: NewClient(server.URL, "")}
+	svc := &Service{client: NewClient(server.URL, "")}
 	out, err := svc.DropCollabTopic(context.Background(), CollabDropRequest{TopicID: "ct_doc", WorkspacePath: t.TempDir()})
 	if err != nil {
 		t.Fatal(err)
@@ -203,7 +203,7 @@ func TestCollabServerRoutes(t *testing.T) {
 				w.Write(want)
 			}))
 			defer remote.Close()
-			h := NewServer(&Service{Client: NewClient(remote.URL, "")})
+			h := NewServer(&Service{client: NewClient(remote.URL, "")})
 			rec := httptest.NewRecorder()
 			h.ServeHTTP(rec, httptest.NewRequest(tc.method, path, strings.NewReader(tc.body)))
 			if rec.Code != tc.status || !bytes.Equal(rec.Body.Bytes(), want) {
@@ -235,7 +235,7 @@ func TestCollabServerRoutes(t *testing.T) {
 		}
 	}))
 	defer remote.Close()
-	svc := &Service{Client: NewClient(remote.URL, "")}
+	svc := &Service{client: NewClient(remote.URL, "")}
 	h := NewServer(svc)
 
 	req := httptest.NewRequest(http.MethodGet, "/api/collab/topics", nil)
@@ -256,10 +256,10 @@ func TestCollabServerRoutes(t *testing.T) {
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	var detailResp struct {
-		OK      bool                   `json:"ok"`
-		Topic   domain.CollabTopic     `json:"topic"`
-		Sources []domain.CollabSource  `json:"sources"`
-		Entries []domain.CollabEntry   `json:"entries"`
+		OK      bool                  `json:"ok"`
+		Topic   domain.CollabTopic    `json:"topic"`
+		Sources []domain.CollabSource `json:"sources"`
+		Entries []domain.CollabEntry  `json:"entries"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &detailResp); err != nil || !detailResp.OK || detailResp.Topic.ID != "ct_srv" || detailResp.Sources == nil {
 		t.Fatalf("unexpected detail envelope: %s", rec.Body.String())

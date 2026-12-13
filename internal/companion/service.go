@@ -3,6 +3,7 @@ package companion
 import (
 	"context"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -50,7 +51,9 @@ type DoctorReport struct {
 type Service struct {
 	mu        sync.RWMutex
 	cfg       Config
-	Client    *Client
+	client    *Client
+	saveMu    sync.Mutex
+	publishMu sync.Mutex
 	Worktrees *WorktreeManager
 	PTYs      *PTYManager
 	Runner    *RunnerBridge
@@ -65,7 +68,7 @@ func NewService(cfg Config) (*Service, error) {
 	}
 	svc := &Service{
 		cfg:       cfg,
-		Client:    NewClient(cfg.ServerURL, cfg.APIToken),
+		client:    NewClient(cfg.ServerURL, cfg.APIToken),
 		Worktrees: wt,
 		PTYs:      NewPTYManager(),
 		Runner:    NewRunnerBridge(),
@@ -78,18 +81,32 @@ func NewService(cfg Config) (*Service, error) {
 func (s *Service) Config() Config {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.cfg
+	cfg := s.cfg
+	cfg.RepoPaths = maps.Clone(cfg.RepoPaths)
+	return cfg
+}
+
+// API returns a stable server and token pair for an operation.
+func (s *Service) API() *Client {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.client
 }
 
 // UpdateConfig updates configuration in memory and persists it to disk.
 func (s *Service) UpdateConfig(next Config) error {
+	s.saveMu.Lock()
+	defer s.saveMu.Unlock()
+	if err := validateConfig(next); err != nil {
+		return err
+	}
 	normalizeConfig(&next)
 	if err := SaveConfig(next); err != nil {
 		return err
 	}
 	s.mu.Lock()
 	s.cfg = next
-	s.Client = NewClient(next.ServerURL, next.APIToken)
+	s.client = NewClient(next.ServerURL, next.APIToken)
 	s.mu.Unlock()
 	s.Worktrees.UpdateConfig(next)
 	return nil
@@ -103,7 +120,7 @@ func (s *Service) Tools() []ToolInfo {
 // EjectAndWake orchestrates Eject -> Worktree -> Wake tool.
 func (s *Service) EjectAndWake(ctx context.Context, req EjectWakeRequest) (*DeepLinkResult, error) {
 	cfg := s.Config()
-	client := s.Client
+	client := s.API()
 	if strings.TrimSpace(req.ServerURL) != "" && strings.TrimRight(req.ServerURL, "/") != cfg.ServerURL {
 		client = NewClient(req.ServerURL, cfg.APIToken)
 	}
@@ -233,12 +250,12 @@ func (s *Service) Doctor(ctx context.Context) DoctorReport {
 		}
 	}
 
-	if _, err := s.Client.Health(ctx); err != nil {
+	if _, err := s.API().Health(ctx); err != nil {
 		rep.RemoteError = err.Error()
 		return rep
 	}
 	rep.RemoteReachable = true
-	if u, err := s.Client.CurrentUser(ctx); err == nil && u != nil {
+	if u, err := s.API().CurrentUser(ctx); err == nil && u != nil {
 		rep.RemoteAuthOK = !u.IsGuest
 		rep.RemoteUser = firstNonEmptyStr(u.ChineseName, u.LoginName)
 	}

@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -155,21 +156,29 @@ func SaveTasteStore(atoms []TasteAtom) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(TasteStorePath(), raw, 0o600)
+	return writeFileAtomic(TasteStorePath(), raw, 0o600)
 }
 
-// UpsertTasteAtom creates or updates a curated Taste atom in taste.json.
-func UpsertTasteAtom(atom TasteAtom) (TasteAtom, error) {
-	atoms, err := LoadTasteStore()
-	if err != nil {
-		return atom, err
-	}
+func ensureAtomIdentity(atom *TasteAtom) {
 	if strings.TrimSpace(atom.Dimension) == "" {
 		atom.Dimension = classifyTasteDimension(atom.Rule + " " + atom.Title)
 	}
 	if strings.TrimSpace(atom.ID) == "" {
 		atom.ID = hashAtomID(atom.Dimension, atom.Rule)
 	}
+}
+
+var tasteMu sync.Mutex
+
+// UpsertTasteAtom creates or updates a curated Taste atom in taste.json.
+func UpsertTasteAtom(atom TasteAtom) (TasteAtom, error) {
+	tasteMu.Lock()
+	defer tasteMu.Unlock()
+	atoms, err := LoadTasteStore()
+	if err != nil {
+		return atom, err
+	}
+	ensureAtomIdentity(&atom)
 	if strings.TrimSpace(atom.Status) == "" {
 		atom.Status = "approved"
 	}

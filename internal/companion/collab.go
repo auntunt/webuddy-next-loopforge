@@ -3,10 +3,11 @@ package companion
 import (
 	"agentflow/internal/domain"
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
+	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -61,7 +62,7 @@ var collabSlugPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]*$`)
 
 // Refuse symlinks in destination components, including existing leaf files.
 // OpenRoot additionally confines writes even if a component changes during sync.
-func collabWrite(root *os.Root, rel string, data []byte) error {
+func prepareCollabWrite(root *os.Root, rel string) error {
 	parts := strings.Split(filepath.ToSlash(rel), "/")
 	for i := range parts {
 		path := filepath.Join(parts[:i+1]...)
@@ -74,6 +75,33 @@ func collabWrite(root *os.Root, rel string, data []byte) error {
 		}
 	}
 	if err := root.MkdirAll(filepath.Dir(rel), 0755); err != nil {
+		return err
+	}
+	return nil
+}
+
+func collabWriteStream(root *os.Root, rel string, r io.Reader, max int64) (int64, error) {
+	if err := prepareCollabWrite(root, rel); err != nil {
+		return 0, err
+	}
+	tmp := filepath.Join(filepath.Dir(rel), ".tmp-"+rand.Text())
+	f, err := root.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
+	if err != nil {
+		return 0, err
+	}
+	defer root.Remove(tmp)
+	n, err := io.Copy(f, io.LimitReader(r, max+1))
+	if err = errors.Join(err, f.Close()); err != nil {
+		return n, err
+	}
+	if n > max {
+		return n, fmt.Errorf("source exceeds %d bytes", max)
+	}
+	return n, root.Rename(tmp, rel)
+}
+
+func collabWrite(root *os.Root, rel string, data []byte) error {
+	if err := prepareCollabWrite(root, rel); err != nil {
 		return err
 	}
 	f, err := root.OpenFile(rel, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
@@ -89,7 +117,8 @@ func (s *Service) DropCollabTopic(ctx context.Context, req CollabDropRequest) (C
 	if err != nil {
 		return out, err
 	}
-	detail, err := s.Client.GetCollabTopic(ctx, req.TopicID)
+	client := s.API()
+	detail, err := client.GetCollabTopic(ctx, req.TopicID)
 	if err != nil {
 		return out, err
 	}
@@ -122,7 +151,7 @@ func (s *Service) DropCollabTopic(ctx context.Context, req CollabDropRequest) (C
 	}
 	bundle := domain.BuildCollabDropBundle(t, nil, detail.Sources)
 	if entryID != "" {
-		bundle, err = s.Client.BuildCollabDrop(ctx, t.ID, entryID)
+		bundle, err = client.BuildCollabDrop(ctx, t.ID, entryID)
 		if err != nil {
 			return out, err
 		}
@@ -147,11 +176,13 @@ func (s *Service) DropCollabTopic(ctx context.Context, req CollabDropRequest) (C
 	paths.WriteString("\n## 已同步的本地源头素材\n")
 	if req.SyncSources {
 		for _, source := range detail.Sources {
-			data, _, err := s.Client.DownloadCollabSource(ctx, t.ID, source.ID)
+			resp, err := client.StreamCollabSourceRaw(ctx, t.ID, source.ID, "")
 			if err != nil {
 				return out, err
 			}
-			if err = collabWrite(root, source.RepoRelativePath, data); err != nil {
+			_, err = collabWriteStream(root, source.RepoRelativePath, resp.Body, 200<<20)
+			resp.Body.Close()
+			if err != nil {
 				return out, err
 			}
 			absolute := filepath.Join(workspace, filepath.FromSlash(source.RepoRelativePath))
@@ -187,12 +218,8 @@ func (s *Service) PostCollabFixReceipt(ctx context.Context, req CollabFixReceipt
 		return out, err
 	}
 	git := func(args ...string) (string, error) {
-		cmd := exec.CommandContext(ctx, "git", append([]string{"-C", workspace}, args...)...)
-		b, err := cmd.CombinedOutput()
-		if err != nil {
-			return "", fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, b)
-		}
-		return strings.TrimSpace(string(b)), nil
+		out, err := gitOutput(ctx, workspace, args...)
+		return strings.TrimSpace(out), err
 	}
 	commit, err := git("rev-parse", "--short", "HEAD")
 	if err != nil {
@@ -217,7 +244,7 @@ func (s *Service) PostCollabFixReceipt(ctx context.Context, req CollabFixReceipt
 			return out, err
 		}
 	}
-	return s.Client.CreateCollabEntry(ctx, req.TopicID, domain.CollabEntry{Kind: "fix_receipt", AuthorKind: "human", AuthorName: req.AuthorName, CommitSHA: commit, Summary: req.Summary, BodyMarkdown: req.Summary + "\n\n```diff\n" + evidence + "\n```"})
+	return s.API().CreateCollabEntry(ctx, req.TopicID, domain.CollabEntry{Kind: "fix_receipt", AuthorKind: "human", AuthorName: req.AuthorName, CommitSHA: commit, Summary: req.Summary, BodyMarkdown: req.Summary + "\n\n```diff\n" + evidence + "\n```"})
 }
 
 type CollabPromoteRuleRequest struct {

@@ -3,6 +3,7 @@ package companion
 import (
 	"encoding/json"
 	"errors"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -31,6 +32,7 @@ type RunnerSettings struct {
 
 // Config stores local Webuddy Companion settings persisted in ~/.webuddy-companion/config.json.
 type Config struct {
+	envOverrides    map[string]string `json:"-"`
 	GitKBRepoURL    string            `json:"gitKbRepoUrl,omitempty"`
 	GitKBBranch     string            `json:"gitKbBranch,omitempty"`
 	GitKBLocalPath  string            `json:"gitKbLocalPath,omitempty"`
@@ -113,29 +115,62 @@ func LoadConfig() (Config, error) {
 		}
 	}
 
-	if env := strings.TrimSpace(os.Getenv("WEBUDDY_SERVER_URL")); env != "" {
-		cfg.ServerURL = strings.TrimRight(env, "/")
-	}
-	if env := strings.TrimSpace(os.Getenv("WEBUDDY_API_TOKEN")); env != "" {
-		cfg.APIToken = env
-	}
-	if env := strings.TrimSpace(os.Getenv("WEBUDDY_LISTEN_ADDR")); env != "" {
-		cfg.ListenAddr = env
-	}
-	if env := strings.TrimSpace(os.Getenv("WEBUDDY_TMH_ROOT")); env != "" {
-		cfg.TMHRoot = env
-	}
-	if env := strings.TrimSpace(os.Getenv("WEBUDDY_GIT_KB_REPO")); env != "" {
-		cfg.GitKBRepoURL = env
-	}
-	if env := strings.TrimSpace(os.Getenv("WEBUDDY_GIT_KB_BRANCH")); env != "" {
-		cfg.GitKBBranch = env
-	}
-	if env := strings.TrimSpace(os.Getenv("WEBUDDY_GIT_KB_PATH")); env != "" {
-		cfg.GitKBLocalPath = env
+	cfg.envOverrides = make(map[string]string)
+	fields := configEnvFields(&cfg)
+	for key, ptr := range fields {
+		if value := strings.TrimSpace(os.Getenv(key)); value != "" {
+			*ptr = value
+			cfg.envOverrides[key] = value
+		}
 	}
 	normalizeConfig(&cfg)
+	for key := range cfg.envOverrides {
+		cfg.envOverrides[key] = *fields[key]
+	}
 	return cfg, nil
+}
+
+func configEnvFields(c *Config) map[string]*string {
+	return map[string]*string{
+		"WEBUDDY_SERVER_URL": &c.ServerURL, "WEBUDDY_API_TOKEN": &c.APIToken,
+		"WEBUDDY_LISTEN_ADDR": &c.ListenAddr, "WEBUDDY_TMH_ROOT": &c.TMHRoot,
+		"WEBUDDY_GIT_KB_REPO": &c.GitKBRepoURL, "WEBUDDY_GIT_KB_BRANCH": &c.GitKBBranch, "WEBUDDY_GIT_KB_PATH": &c.GitKBLocalPath,
+	}
+}
+
+var errServerURL = errors.New("serverUrl requires an http or https URL with a host")
+var errGitURL = errors.New("unsupported gitKbRepoUrl scheme")
+
+func validateConfig(cfg Config) error {
+	u, err := url.Parse(strings.TrimSpace(cfg.ServerURL))
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" {
+		return errServerURL
+	}
+	if cfg.GitKBRepoURL != "" && !supportedCloneURL(cfg.GitKBRepoURL) {
+		return errGitURL
+	}
+	return nil
+}
+
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	f, err := os.CreateTemp(filepath.Dir(path), ".tmp-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	if _, err = f.Write(data); err == nil {
+		err = f.Sync()
+	}
+	if err == nil {
+		err = f.Chmod(perm)
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
 }
 
 // SaveConfig writes configuration to disk (with mode 0600) and stores secrets in keyring when available.
@@ -146,12 +181,34 @@ func SaveConfig(cfg Config) error {
 	}
 
 	persisted := cfg
+	keepToken := false
+	if len(cfg.envOverrides) > 0 {
+		previous := DefaultConfig()
+		raw, err := os.ReadFile(ConfigPath())
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if len(raw) > 0 {
+			if err := json.Unmarshal(raw, &previous); err != nil {
+				return err
+			}
+		}
+		fields, old := configEnvFields(&persisted), configEnvFields(&previous)
+		for key, value := range cfg.envOverrides {
+			if *fields[key] == value {
+				*fields[key] = *old[key]
+				if key == "WEBUDDY_API_TOKEN" {
+					keepToken = true
+				}
+			}
+		}
+	}
 	if !keyringDisabled() {
-		if strings.TrimSpace(cfg.APIToken) != "" {
+		if !keepToken && strings.TrimSpace(cfg.APIToken) != "" {
 			if err := keyring.Set(keyringService, keyringAPITokenUser, cfg.APIToken); err == nil {
 				persisted.APIToken = ""
 			}
-		} else {
+		} else if !keepToken {
 			_ = keyring.Delete(keyringService, keyringAPITokenUser)
 		}
 		if strings.TrimSpace(cfg.Runner.BootstrapToken) != "" {
@@ -167,7 +224,7 @@ func SaveConfig(cfg Config) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(ConfigPath(), data, 0o600)
+	return writeFileAtomic(ConfigPath(), data, 0o600)
 }
 
 // Redacted returns a copy safe for displaying in CLI/UI responses without exposing raw secrets.
@@ -241,9 +298,7 @@ func normalizeConfig(cfg *Config) {
 	if strings.TrimSpace(cfg.ListenAddr) == "" {
 		cfg.ListenAddr = defaultListenAddr
 	}
-	if cfg.Runner.Concurrency <= 0 {
-		cfg.Runner.Concurrency = defaultConcurrency
-	}
+	cfg.Runner.Concurrency = min(16, max(1, cfg.Runner.Concurrency))
 	if strings.TrimSpace(cfg.Runner.WorkspaceRoot) == "" {
 		cfg.Runner.WorkspaceRoot = filepath.Join(home, "runner-workspaces")
 	} else {

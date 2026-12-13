@@ -58,9 +58,9 @@ func NewServer(svc *Service) http.Handler {
 		c.JSON(http.StatusOK, gin.H{"ok": true, "sync": svc.SyncStatus(c.Request.Context(), force)})
 	})
 	r.GET("/api/collab/topics", func(c *gin.Context) {
-		out, err := svc.Client.ListCollabTopics(c.Request.Context(), c.Query("projectId"))
+		out, err := svc.API().ListCollabTopics(c.Request.Context(), c.Query("projectId"))
 		if err != nil {
-			c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+			writeProxyError(c, err)
 			return
 		}
 		if out == nil {
@@ -74,9 +74,9 @@ func NewServer(svc *Service) http.Handler {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
-		out, err := svc.Client.CreateCollabTopic(c.Request.Context(), body)
+		out, err := svc.API().CreateCollabTopic(c.Request.Context(), body)
 		if err != nil {
-			c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+			writeProxyError(c, err)
 			return
 		}
 		c.JSON(http.StatusCreated, gin.H{"ok": true, "topic": out})
@@ -87,16 +87,16 @@ func NewServer(svc *Service) http.Handler {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
-		out, err := svc.Client.UpdateCollabTopic(c.Request.Context(), c.Param("id"), body)
+		out, err := svc.API().UpdateCollabTopic(c.Request.Context(), c.Param("id"), body)
 		if err != nil {
-			c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+			writeProxyError(c, err)
 			return
 		}
 		c.JSON(http.StatusOK, gin.H{"ok": true, "topic": out})
 	})
 	r.DELETE("/api/collab/topics/:id", func(c *gin.Context) {
-		if err := svc.Client.DeleteCollabTopic(c.Request.Context(), c.Param("id")); err != nil {
-			c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+		if err := svc.API().DeleteCollabTopic(c.Request.Context(), c.Param("id")); err != nil {
+			writeProxyError(c, err)
 			return
 		}
 		c.JSON(http.StatusOK, gin.H{"ok": true})
@@ -104,9 +104,9 @@ func NewServer(svc *Service) http.Handler {
 	r.POST("/api/collab/topics/:id/sources", func(c *gin.Context) {
 		ct := c.GetHeader("Content-Type")
 		if strings.HasPrefix(strings.ToLower(ct), "multipart/form-data") {
-			out, err := svc.Client.ProxyCollabMultipartUpload(c.Request.Context(), c.Param("id"), ct, c.Request.Body)
+			out, err := svc.API().ProxyCollabMultipartUpload(c.Request.Context(), c.Param("id"), ct, c.Request.Body)
 			if err != nil {
-				c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+				writeProxyError(c, err)
 				return
 			}
 			c.JSON(http.StatusCreated, gin.H{"ok": true, "source": out})
@@ -117,17 +117,17 @@ func NewServer(svc *Service) http.Handler {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
-		out, err := svc.Client.UploadCollabSourceJSON(c.Request.Context(), c.Param("id"), body)
+		out, err := svc.API().UploadCollabSourceJSON(c.Request.Context(), c.Param("id"), body)
 		if err != nil {
-			c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+			writeProxyError(c, err)
 			return
 		}
 		c.JSON(http.StatusCreated, gin.H{"ok": true, "source": out})
 	})
 	r.GET("/api/collab/topics/:id/sources/:sourceId/raw", func(c *gin.Context) {
-		resp, err := svc.Client.StreamCollabSourceRaw(c.Request.Context(), c.Param("id"), c.Param("sourceId"), c.GetHeader("Range"))
+		resp, err := svc.API().StreamCollabSourceRaw(c.Request.Context(), c.Param("id"), c.Param("sourceId"), c.GetHeader("Range"))
 		if err != nil {
-			c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+			writeProxyError(c, err)
 			return
 		}
 		defer resp.Body.Close()
@@ -140,9 +140,9 @@ func NewServer(svc *Service) http.Handler {
 		_, _ = io.Copy(c.Writer, resp.Body)
 	})
 	r.GET("/api/collab/topics/:id/delivery-sheet", func(c *gin.Context) {
-		out, err := svc.Client.GetCollabDeliverySheet(c.Request.Context(), c.Param("id"))
+		out, err := svc.API().GetCollabDeliverySheet(c.Request.Context(), c.Param("id"))
 		if err != nil {
-			writeDeliveryProxyError(c, err)
+			writeProxyError(c, err)
 			return
 		}
 		c.JSON(http.StatusOK, out)
@@ -153,9 +153,9 @@ func NewServer(svc *Service) http.Handler {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
-		out, err := svc.Client.CreateCollabDeliveryCandidate(c.Request.Context(), c.Param("id"), body)
+		out, err := svc.API().CreateCollabDeliveryCandidate(c.Request.Context(), c.Param("id"), body)
 		if err != nil {
-			writeDeliveryProxyError(c, err)
+			writeProxyError(c, err)
 			return
 		}
 		c.JSON(http.StatusCreated, out)
@@ -166,9 +166,9 @@ func NewServer(svc *Service) http.Handler {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
-		out, err := svc.Client.RecordCollabAcceptance(c.Request.Context(), c.Param("id"), body)
+		out, err := svc.API().RecordCollabAcceptance(c.Request.Context(), c.Param("id"), body)
 		if err != nil {
-			writeDeliveryProxyError(c, err)
+			writeProxyError(c, err)
 			return
 		}
 		c.JSON(http.StatusCreated, out)
@@ -179,9 +179,9 @@ func NewServer(svc *Service) http.Handler {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
-		out, err := svc.Client.CreateCollabEntry(c.Request.Context(), c.Param("id"), req)
+		out, err := svc.API().CreateCollabEntry(c.Request.Context(), c.Param("id"), req)
 		if err != nil {
-			c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+			writeProxyError(c, err)
 			return
 		}
 		c.JSON(http.StatusCreated, gin.H{"ok": true, "entry": out})
@@ -192,9 +192,9 @@ func NewServer(svc *Service) http.Handler {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
-		out, err := svc.Client.PatchCollabEntry(c.Request.Context(), c.Param("id"), c.Param("entryId"), body)
+		out, err := svc.API().PatchCollabEntry(c.Request.Context(), c.Param("id"), c.Param("entryId"), body)
 		if err != nil {
-			c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+			writeProxyError(c, err)
 			return
 		}
 		c.JSON(http.StatusOK, gin.H{"ok": true, "entry": out})
@@ -205,9 +205,9 @@ func NewServer(svc *Service) http.Handler {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
-		out, err := svc.Client.OrchestrateCollab(c.Request.Context(), body)
+		out, err := svc.API().OrchestrateCollab(c.Request.Context(), body)
 		if err != nil {
-			c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+			writeProxyError(c, err)
 			return
 		}
 		c.JSON(http.StatusOK, out)
@@ -218,17 +218,17 @@ func NewServer(svc *Service) http.Handler {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
-		out, err := svc.Client.PolishCollabPrompt(c.Request.Context(), body)
+		out, err := svc.API().PolishCollabPrompt(c.Request.Context(), body)
 		if err != nil {
-			c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+			writeProxyError(c, err)
 			return
 		}
 		c.JSON(http.StatusOK, out)
 	})
 	r.GET("/api/collab/devices", func(c *gin.Context) {
-		out, err := svc.Client.GetCollabDevices(c.Request.Context())
+		out, err := svc.API().GetCollabDevices(c.Request.Context())
 		if err != nil {
-			c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+			writeProxyError(c, err)
 			return
 		}
 		c.JSON(http.StatusOK, out)
@@ -239,25 +239,25 @@ func NewServer(svc *Service) http.Handler {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
-		out, err := svc.Client.SearchCollabKB(c.Request.Context(), body)
+		out, err := svc.API().SearchCollabKB(c.Request.Context(), body)
 		if err != nil {
-			c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+			writeProxyError(c, err)
 			return
 		}
 		c.JSON(http.StatusOK, out)
 	})
 	r.GET("/api/collab/kb/document", func(c *gin.Context) {
-		out, err := svc.Client.GetCollabKBDocument(c.Request.Context(), c.Query("source"), c.Query("path"), c.Query("projectId"))
+		out, err := svc.API().GetCollabKBDocument(c.Request.Context(), c.Query("source"), c.Query("path"), c.Query("projectId"))
 		if err != nil {
-			c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+			writeProxyError(c, err)
 			return
 		}
 		c.JSON(http.StatusOK, out)
 	})
 	r.GET("/api/collab/rstack-summary", func(c *gin.Context) {
-		out, err := svc.Client.GetCollabRstackSummary(c.Request.Context(), c.Query("topicId"))
+		out, err := svc.API().GetCollabRstackSummary(c.Request.Context(), c.Query("topicId"))
 		if err != nil {
-			c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+			writeProxyError(c, err)
 			return
 		}
 		c.JSON(http.StatusOK, out)
@@ -268,17 +268,17 @@ func NewServer(svc *Service) http.Handler {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
-		out, err := svc.Client.RecordCollabDispatchRun(c.Request.Context(), body)
+		out, err := svc.API().RecordCollabDispatchRun(c.Request.Context(), body)
 		if err != nil {
-			c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+			writeProxyError(c, err)
 			return
 		}
 		c.JSON(http.StatusCreated, out)
 	})
 	r.GET("/api/collab/topics/:id", func(c *gin.Context) {
-		out, err := svc.Client.GetCollabTopic(c.Request.Context(), c.Param("id"))
+		out, err := svc.API().GetCollabTopic(c.Request.Context(), c.Param("id"))
 		if err != nil {
-			c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+			writeProxyError(c, err)
 			return
 		}
 		if out.Sources == nil {
@@ -319,7 +319,12 @@ func NewServer(svc *Service) http.Handler {
 			SyncSources:   syncSources,
 		})
 		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			var upstream *HTTPStatusError
+			if errors.As(err, &upstream) {
+				writeProxyError(c, err)
+			} else {
+				c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			}
 			return
 		}
 		c.JSON(http.StatusOK, gin.H{"ok": true, "result": out})
@@ -337,7 +342,12 @@ func NewServer(svc *Service) http.Handler {
 		}
 		out, err := svc.PostCollabFixReceipt(c.Request.Context(), req)
 		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			var upstream *HTTPStatusError
+			if errors.As(err, &upstream) {
+				writeProxyError(c, err)
+			} else {
+				c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			}
 			return
 		}
 		c.JSON(http.StatusCreated, gin.H{"ok": true, "entry": out})
@@ -380,7 +390,7 @@ func NewServer(svc *Service) http.Handler {
 
 	r.GET("/api/remote", func(c *gin.Context) {
 		projectID := strings.TrimSpace(c.Query("projectId"))
-		snap := svc.Client.SyncSnapshot(c.Request.Context(), projectID)
+		snap := svc.API().SyncSnapshot(c.Request.Context(), projectID)
 		c.JSON(http.StatusOK, snap)
 	})
 
@@ -397,7 +407,10 @@ func NewServer(svc *Service) http.Handler {
 			DefaultTerminal *string           `json:"defaultTerminal"`
 			RepoPaths       map[string]string `json:"repoPaths"`
 			TMHRoot         *string           `json:"tmhRoot"`
-			Runner          *RunnerSettings   `json:"runner"`
+			Runner          *struct {
+				RunnerSettings
+				Concurrency *int `json:"concurrency"`
+			} `json:"runner"`
 		}
 		if err := c.ShouldBindJSON(&body); err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
@@ -441,8 +454,8 @@ func NewServer(svc *Service) http.Handler {
 			if body.Runner.BootstrapToken != "" && !strings.Contains(body.Runner.BootstrapToken, "...") && body.Runner.BootstrapToken != "********" {
 				next.Runner.BootstrapToken = body.Runner.BootstrapToken
 			}
-			if body.Runner.Concurrency > 0 {
-				next.Runner.Concurrency = body.Runner.Concurrency
+			if body.Runner.Concurrency != nil {
+				next.Runner.Concurrency = *body.Runner.Concurrency
 			}
 			if body.Runner.Name != "" {
 				next.Runner.Name = body.Runner.Name
@@ -450,7 +463,11 @@ func NewServer(svc *Service) http.Handler {
 			next.Runner.Enabled = body.Runner.Enabled
 		}
 		if err := svc.UpdateConfig(next); err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			status := http.StatusInternalServerError
+			if errors.Is(err, errServerURL) || errors.Is(err, errGitURL) {
+				status = http.StatusBadRequest
+			}
+			c.JSON(status, gin.H{"error": err.Error()})
 			return
 		}
 		c.JSON(http.StatusOK, gin.H{"ok": true, "config": svc.Config().Redacted()})
@@ -761,92 +778,7 @@ func NewServer(svc *Service) http.Handler {
 		q := strings.TrimSpace(c.Query("q"))
 		ctx := c.Request.Context()
 
-		var snippets []ContextSnippet
-		var warnings []string
-		if items, err := (GitKBStore{cfg: svc.Config()}).List(q); err == nil {
-			snippets = append(snippets, items...)
-		} else {
-			warnings = append(warnings, "git_kb: "+redactSecrets(err.Error()))
-		}
-
-		if saved, err := LoadTasteStore(); err == nil {
-			for _, a := range saved {
-				if a.Status != "approved" && a.Status != "published" {
-					continue
-				}
-				if q != "" && !strings.Contains(strings.ToLower(a.Title+" "+a.Rule), strings.ToLower(q)) {
-					continue
-				}
-				snippets = append(snippets, ContextSnippet{
-					ID:       a.ID,
-					Source:   "taste",
-					Category: a.Dimension,
-					Title:    a.Title,
-					Summary:  a.SourceTool,
-					Content:  a.Rule,
-					Tags:     []string{a.Dimension, a.SourceTool},
-				})
-			}
-		}
-
-		if shared, err := svc.Client.ListSharedKB(ctx, q, ""); err == nil {
-			for _, it := range shared {
-				snippets = append(snippets, ContextSnippet{
-					ID:       it.ID,
-					Source:   "shared_kb",
-					Category: it.SourceType,
-					Title:    it.Title,
-					Summary:  it.Summary,
-					Content:  firstNonEmptyStr(it.Content, it.Summary),
-					Tags:     it.Tags,
-				})
-			}
-		} else {
-			warnings = append(warnings, "shared_kb: "+err.Error())
-		}
-
-		if pid != "" {
-			if projKB, err := svc.Client.GetProjectKnowledge(ctx, pid, q); err == nil {
-				for _, it := range projKB {
-					snippets = append(snippets, ContextSnippet{
-						ID:       it.ID,
-						Source:   "project_kb",
-						Category: firstNonEmptyStr(it.SourceType, "project"),
-						Title:    it.Title,
-						Summary:  it.Summary,
-						Content:  firstNonEmptyStr(it.Content, it.Summary),
-						Tags:     it.Tags,
-					})
-				}
-			} else {
-				warnings = append(warnings, "project_kb: "+err.Error())
-			}
-		}
-
-		if rules, err := svc.Client.ListRules(ctx); err == nil {
-			for _, rl := range rules {
-				if !rl.Enabled {
-					continue
-				}
-				if q != "" && !strings.Contains(strings.ToLower(rl.Name+" "+rl.Description+" "+rl.Content), strings.ToLower(q)) {
-					continue
-				}
-				snippets = append(snippets, ContextSnippet{
-					ID:       rl.ID,
-					Source:   "rule",
-					Category: firstNonEmptyStr(rl.Scope, "rule"),
-					Title:    rl.Name,
-					Summary:  rl.Description,
-					Content:  firstNonEmptyStr(rl.Content, rl.Description),
-				})
-			}
-		} else {
-			warnings = append(warnings, "rules: "+err.Error())
-		}
-
-		if snippets == nil {
-			snippets = []ContextSnippet{}
-		}
+		snippets, warnings := svc.aggregateKB(ctx, pid, q)
 		c.JSON(http.StatusOK, gin.H{"ok": true, "snippets": snippets, "warnings": warnings})
 	})
 
@@ -868,7 +800,7 @@ func NewServer(svc *Service) http.Handler {
 		summary := HarvestLocalSessions(nil)
 		saved, _ := LoadTasteStore()
 		var remoteKB []SharedKBItem
-		if items, err := svc.Client.ListSharedKB(c.Request.Context(), "", ""); err == nil {
+		if items, err := svc.API().ListSharedKB(c.Request.Context(), "", ""); err == nil {
 			remoteKB = items
 		}
 		rep := AnalyzeDistillation(summary, remoteKB, saved)
@@ -907,7 +839,21 @@ func NewServer(svc *Service) http.Handler {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "atom.rule is required"})
 			return
 		}
-		resp, err := svc.Client.PublishSharedKB(c.Request.Context(), PublishSharedKBRequest{
+		svc.publishMu.Lock()
+		defer svc.publishMu.Unlock()
+		ensureAtomIdentity(&body.Atom)
+		atoms, err := LoadTasteStore()
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			return
+		}
+		for _, a := range atoms {
+			if a.ID == body.Atom.ID && a.Status == "published" && a.SharedKBID != "" {
+				c.JSON(http.StatusOK, gin.H{"ok": true, "atom": a, "remote": gin.H{"deduplicated": true, "item": gin.H{"id": a.SharedKBID}}})
+				return
+			}
+		}
+		resp, err := svc.API().PublishSharedKB(c.Request.Context(), PublishSharedKBRequest{
 			Title:           firstNonEmptyStr(body.Atom.Title, truncateRunes(body.Atom.Rule, 36)),
 			Summary:         fmt.Sprintf("由 Webuddy Companion 从 %s 会话蒸馏 (%s)", firstNonEmptyStr(body.Atom.SourceTool, "local"), body.Atom.Dimension),
 			Content:         body.Atom.Rule,
@@ -916,7 +862,7 @@ func NewServer(svc *Service) http.Handler {
 			Tags:            []string{"taste", body.Atom.Dimension, firstNonEmptyStr(body.Atom.SourceTool, "local")},
 		})
 		if err != nil {
-			c.JSON(http.StatusBadGateway, gin.H{"error": "发布到远端 Webuddy 失败: " + err.Error()})
+			writeProxyError(c, err)
 			return
 		}
 		body.Atom.Status = "published"
@@ -1025,7 +971,7 @@ func isLoopbackListenAddr(addr string) bool {
 // Unused import guard for json if needed by callers.
 var _ = json.Marshal
 
-func writeDeliveryProxyError(c *gin.Context, err error) {
+func writeProxyError(c *gin.Context, err error) {
 	var upstream *HTTPStatusError
 	if errors.As(err, &upstream) && upstream.StatusCode >= 400 && upstream.StatusCode < 500 {
 		if json.Valid(upstream.body) {

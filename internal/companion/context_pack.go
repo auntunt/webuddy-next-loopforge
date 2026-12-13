@@ -100,20 +100,20 @@ func MaterializeContext(ctx context.Context, wtMgr *WorktreeManager, ptyMgr *PTY
 		return nil, err
 	}
 	ctxFile := filepath.Join(ctxDir, contextFileName)
-	markdown := renderContextPackMarkdown(req)
+	markdown, mounted := renderContextPackMarkdown(req)
 	if err := os.WriteFile(ctxFile, []byte(markdown), 0o600); err != nil {
 		return nil, err
 	}
 
 	estTok := EstimateTokens(markdown)
-	baseline := mcpSchemaOverheadTok + estTok + len(req.Snippets)*mcpRoundtripOverhead
+	baseline := mcpSchemaOverheadTok + estTok + mounted*mcpRoundtripOverhead
 	if len(req.Snippets) == 0 && strings.TrimSpace(req.ExtraNote) == "" {
 		baseline = estTok
 	}
 
 	res := &MaterializeContextResult{
 		ContextFilePath:   ctxFile,
-		SnippetCount:      len(req.Snippets),
+		SnippetCount:      mounted,
 		CharCount:         len([]rune(markdown)),
 		EstimatedTokens:   estTok,
 		MCPBaselineTokens: baseline,
@@ -134,7 +134,7 @@ func MaterializeContext(ctx context.Context, wtMgr *WorktreeManager, ptyMgr *PTY
 	return res, nil
 }
 
-func renderContextPackMarkdown(req MaterializeContextRequest) string {
+func renderContextPackMarkdown(req MaterializeContextRequest) (string, int) {
 	var b strings.Builder
 	b.WriteString("# Webuddy Embedded Knowledge Context\n\n")
 	b.WriteString(fmt.Sprintf("> Generated locally by Webuddy Companion at %s (Zero-MCP direct mount)\n\n", time.Now().UTC().Format(time.RFC3339)))
@@ -145,13 +145,27 @@ func renderContextPackMarkdown(req MaterializeContextRequest) string {
 
 	if len(req.Snippets) == 0 {
 		b.WriteString("_No knowledge snippets selected yet._\n")
-		return b.String()
+		return b.String(), 0
 	}
 
-	for i, sn := range req.Snippets {
+	seen := make(map[[2]string]bool)
+	unique := make([]ContextSnippet, 0, len(req.Snippets))
+	for _, sn := range req.Snippets {
+		key := [2]string{sn.Source, sn.ID}
+		if sn.ID == "" {
+			key = [2]string{"", sn.Title}
+		}
+		if key[1] != "" && seen[key] {
+			continue
+		}
+		seen[key] = true
+		unique = append(unique, sn)
+	}
+	for i, sn := range unique {
+		var section strings.Builder
 		srcLabel := firstNonEmptyStr(sn.Source, "knowledge")
 		title := firstNonEmptyStr(sn.Title, sn.ID, fmt.Sprintf("Item %d", i+1))
-		b.WriteString(fmt.Sprintf("## [%s] %s\n", srcLabel, title))
+		section.WriteString(fmt.Sprintf("## [%s] %s\n", srcLabel, title))
 		if sn.Category != "" || len(sn.Tags) > 0 {
 			meta := []string{}
 			if sn.Category != "" {
@@ -160,20 +174,25 @@ func renderContextPackMarkdown(req MaterializeContextRequest) string {
 			if len(sn.Tags) > 0 {
 				meta = append(meta, "标签: "+strings.Join(sn.Tags, ", "))
 			}
-			b.WriteString("_" + strings.Join(meta, " · ") + "_\n\n")
+			section.WriteString("_" + strings.Join(meta, " · ") + "_\n\n")
 		}
 		if sum := strings.TrimSpace(sn.Summary); sum != "" && sum != strings.TrimSpace(sn.Content) {
-			b.WriteString("**摘要**：" + truncateRunes(redactSecrets(sum), 320) + "\n\n")
+			section.WriteString("**摘要**：" + truncateRunes(redactSecrets(sum), 320) + "\n\n")
 		}
 		body := strings.TrimSpace(sn.Content)
 		if body == "" {
 			body = strings.TrimSpace(sn.Summary)
 		}
 		if body != "" {
-			b.WriteString(truncateRunes(redactSecrets(body), maxSnippetBodyRunes) + "\n\n")
+			section.WriteString(truncateRunes(redactSecrets(body), maxSnippetBodyRunes) + "\n\n")
 		}
+		if EstimateTokens(b.String()+section.String()) > 12000 {
+			fmt.Fprintf(&b, "> 另有 %d 条因 token 预算未挂载\n", len(unique)-i)
+			return b.String(), i
+		}
+		b.WriteString(section.String())
 	}
-	return b.String()
+	return b.String(), len(unique)
 }
 
 func truncateRunes(s string, max int) string {

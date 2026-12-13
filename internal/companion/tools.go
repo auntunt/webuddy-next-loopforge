@@ -283,8 +283,7 @@ end tell`, appleScriptString(fullCmd))
 		return exec.CommandContext(ctx, "osascript", "-e", script).Run()
 	case "ghostty":
 		if binGhostty := findBinary("ghostty"); binGhostty != "" {
-			cmd := exec.CommandContext(ctx, binGhostty, "--working-directory="+worktreePath, "-e", bin)
-			return cmd.Start()
+			return startDetached(binGhostty, "--working-directory="+worktreePath, "-e", bin)
 		}
 		return runOpenApp(ctx, "Ghostty", worktreePath)
 	case "warp":
@@ -404,4 +403,14 @@ func shellQuote(s string) string {
 func appleScriptString(s string) string {
 	replacer := strings.NewReplacer(`\`, `\\`, `"`, `\"`)
 	return `"` + replacer.Replace(s) + `"`
+}
+
+func startDetached(name string, args ...string) error {
+	cmd := exec.Command(name, args...)
+	detachProcess(cmd)
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go cmd.Wait()
+	return nil
 }

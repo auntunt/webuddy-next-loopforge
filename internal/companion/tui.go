@@ -50,7 +50,7 @@ func RunTUI(ctx context.Context, svc *Service) error {
 		rCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 		defer cancel()
 		worktrees = svc.Worktrees.List(rCtx, svc.PTYs.List())
-		snap = svc.Client.SyncSnapshot(rCtx, "")
+		snap = svc.API().SyncSnapshot(rCtx, "")
 		remoteItems = buildRemoteQueue(snap)
 		if selWT >= len(worktrees) && len(worktrees) > 0 {
 			selWT = len(worktrees) - 1

@@ -1,9 +1,11 @@
 package companion
 
 import (
+	"agentflow/internal/textmatch"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -19,9 +21,12 @@ import (
 type GitKBStore struct{ cfg Config }
 
 // Serialize Git operations across the short-lived stores created by HTTP handlers.
-var gitKBMu sync.Mutex
+var gitKBMu sync.RWMutex
 
 type GitKBSyncResult struct {
+	Dirty        bool             `json:"dirty,omitempty"`
+	DirtyFiles   []string         `json:"dirtyFiles,omitempty"`
+	Warnings     []string         `json:"warnings,omitempty"`
 	RepoURL      string           `json:"repoUrl"`
 	Branch       string           `json:"branch"`
 	LocalPath    string           `json:"localPath"`
@@ -42,6 +47,7 @@ type GitKBPublishRequest struct {
 	Push         bool     `json:"push"`
 }
 type GitKBPublishResult struct {
+	Deduplicated   bool   `json:"deduplicated,omitempty"`
 	FilePath       string `json:"filePath"`
 	RelativePath   string `json:"relativePath"`
 	Branch         string `json:"branch"`
@@ -59,15 +65,27 @@ type gitKBMetadata struct {
 }
 
 func (s GitKBStore) List(query string) ([]ContextSnippet, error) {
+	items, _, err := s.list(query)
+	return items, err
+}
+
+func (s GitKBStore) list(query string) ([]ContextSnippet, []string, error) {
+	gitKBMu.RLock()
+	defer gitKBMu.RUnlock()
+	return s.listLocked(query)
+}
+
+func (s GitKBStore) listLocked(query string) ([]ContextSnippet, []string, error) {
+	var warnings []string
 	normalizeConfig(&s.cfg)
 	snippets := []ContextSnippet{}
 	root := s.cfg.GitKBLocalPath
 	if st, err := os.Stat(root); errors.Is(err, os.ErrNotExist) {
-		return snippets, nil
+		return snippets, nil, nil
 	} else if err != nil {
-		return nil, err
+		return nil, nil, err
 	} else if !st.IsDir() {
-		return nil, fmt.Errorf("KB path is not a directory: %s", root)
+		return nil, nil, fmt.Errorf("KB path is not a directory: %s", root)
 	}
 	query = strings.ToLower(strings.TrimSpace(query))
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
@@ -83,7 +101,19 @@ func (s GitKBStore) List(query string) ([]ContextSnippet, error) {
 		if d.Type()&os.ModeSymlink != 0 || !strings.EqualFold(filepath.Ext(path), ".md") {
 			return nil
 		}
-		raw, err := os.ReadFile(path)
+		if !d.Type().IsRegular() {
+			return nil
+		}
+		f, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		raw, err := io.ReadAll(io.LimitReader(f, (1<<20)+1))
+		if len(raw) > 1<<20 {
+			warnings = append(warnings, d.Name()+": exceeds 1 MiB")
+			return nil
+		}
 		if err != nil {
 			return err
 		}
@@ -102,7 +132,9 @@ func (s GitKBStore) List(query string) ([]ContextSnippet, error) {
 			for i := 1; i < len(lines); i++ {
 				if strings.TrimSpace(lines[i]) == "---" {
 					if err := yaml.Unmarshal([]byte(strings.Join(lines[1:i], "\n")), &meta); err != nil {
-						return fmt.Errorf("%s: invalid frontmatter: %w", rel, err)
+						warnings = append(warnings, rel+": invalid frontmatter")
+						meta = gitKBMetadata{}
+						break
 					}
 					content = strings.Join(lines[i+1:], "\n")
 					break
@@ -139,17 +171,21 @@ func (s GitKBStore) List(query string) ([]ContextSnippet, error) {
 			}
 		}
 		sn := ContextSnippet{ID: "git_kb:" + rel, Source: "git_kb", Title: firstNonEmptyStr(title, fallback), Category: firstNonEmptyStr(meta.Category, category), Summary: meta.Summary, Tags: tags, Content: strings.TrimSpace(content)}
-		if query == "" || strings.Contains(strings.ToLower(strings.Join([]string{sn.Title, sn.Summary, sn.Category, strings.Join(sn.Tags, " "), sn.Content}, " ")), query) {
+		if textmatch.Score(query, sn.Title, sn.Summary, sn.Category, strings.Join(sn.Tags, " "), sn.Content) > 0 {
 			snippets = append(snippets, sn)
 		}
 		return nil
 	})
-	return snippets, err
+	return snippets, warnings, err
 }
 
 func (s GitKBStore) Sync(ctx context.Context) (*GitKBSyncResult, error) {
 	gitKBMu.Lock()
 	defer gitKBMu.Unlock()
+	return s.syncLocked(ctx, true)
+}
+
+func (s GitKBStore) syncLocked(ctx context.Context, withSnippets bool) (*GitKBSyncResult, error) {
 	normalizeConfig(&s.cfg)
 	root, err := filepath.Abs(s.cfg.GitKBLocalPath)
 	if err != nil {
@@ -161,7 +197,20 @@ func (s GitKBStore) Sync(ctx context.Context) (*GitKBSyncResult, error) {
 	}
 	branch := s.cfg.GitKBBranch
 	unchanged := false
-	if s.cfg.GitKBRepoURL != "" {
+	var dirty []string
+	if _, err := os.Stat(filepath.Join(root, ".git")); err == nil {
+		status, err := gitOutput(ctx, root, "status", "--porcelain", "-z", "--no-renames", "--untracked-files=all")
+		if err != nil {
+			return nil, err
+		}
+		for _, line := range strings.Split(status, "\x00") {
+			if len(line) > 3 {
+				dirty = append(dirty, line[3:])
+			}
+		}
+	}
+	// Keep unpublished edits intact, including untracked files.
+	if len(dirty) == 0 && s.cfg.GitKBRepoURL != "" {
 		if _, err := gitOutput(ctx, filepath.Dir(root), "check-ref-format", "--branch", branch); err != nil {
 			return nil, err
 		}
@@ -172,13 +221,6 @@ func (s GitKBStore) Sync(ctx context.Context) (*GitKBSyncResult, error) {
 		} else if err != nil {
 			return nil, err
 		} else {
-			status, err := gitOutput(ctx, root, "status", "--porcelain")
-			if err != nil {
-				return nil, err
-			}
-			if strings.TrimSpace(status) != "" {
-				return nil, errors.New("KB working tree has uncommitted changes; commit or stash your edits before syncing")
-			}
 			current, err := gitOutput(ctx, root, "branch", "--show-current")
 			if err != nil {
 				return nil, err
@@ -221,11 +263,12 @@ func (s GitKBStore) Sync(ctx context.Context) (*GitKBSyncResult, error) {
 			return nil, err
 		}
 	}
-	snippets, err := s.List("")
-	if err != nil {
-		return nil, err
+	res := &GitKBSyncResult{RepoURL: s.cfg.GitKBRepoURL, Branch: branch, LocalPath: root, HeadSHA: strings.TrimSpace(head), SyncedAt: time.Now().UTC().Format(time.RFC3339), Unchanged: unchanged, Dirty: len(dirty) > 0, DirtyFiles: dirty}
+	if withSnippets {
+		res.Snippets, res.Warnings, err = s.listLocked("")
+		res.SnippetCount = len(res.Snippets)
 	}
-	return &GitKBSyncResult{RepoURL: s.cfg.GitKBRepoURL, Branch: branch, LocalPath: root, SnippetCount: len(snippets), HeadSHA: strings.TrimSpace(head), SyncedAt: time.Now().UTC().Format(time.RFC3339), Unchanged: unchanged, Snippets: snippets}, nil
+	return res, err
 }
 
 func gitKBSlug(value string) string {
@@ -265,10 +308,6 @@ func (s GitKBStore) Publish(ctx context.Context, req GitKBPublishRequest) (*GitK
 	category := firstNonEmptyStr(strings.Join(parts, "/"), "experiences")
 	rel := category + "/" + slug + ".md"
 	path := filepath.Join(root, filepath.FromSlash(rel))
-	if _, statErr := os.Stat(path); statErr == nil {
-		rel = fmt.Sprintf("%s/%s-%x.md", category, slug, time.Now().UnixNano()&0xffffff)
-		path = filepath.Join(root, filepath.FromSlash(rel))
-	}
 	// Reject symlinks in the destination path so a category cannot escape the KB.
 	cursor := root
 	for _, part := range append([]string{""}, strings.Split(rel, "/")...) {
@@ -278,6 +317,25 @@ func (s GitKBStore) Publish(ctx context.Context, req GitKBPublishRequest) (*GitK
 		} else if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return nil, err
 		}
+	}
+	if raw, err := os.ReadFile(path); err == nil {
+		_, body, hasFront := strings.Cut(string(raw), "\n---\n")
+		if !hasFront {
+			body = string(raw)
+		}
+		if strings.TrimSpace(body) == strings.TrimSpace("# "+title+"\n\n"+content) {
+			res := &GitKBPublishResult{FilePath: path, RelativePath: rel, Deduplicated: true}
+			if _, err := os.Stat(filepath.Join(root, ".git")); err == nil {
+				branch, _ := gitOutput(ctx, root, "branch", "--show-current")
+				sha, _ := gitOutput(ctx, root, "log", "-1", "--format=%H", "--", rel)
+				res.Branch, res.CommitSHA = strings.TrimSpace(branch), strings.TrimSpace(sha)
+			}
+			return res, nil
+		}
+		rel = fmt.Sprintf("%s/%s-%x.md", category, slug, time.Now().UnixNano())
+		path = filepath.Join(root, filepath.FromSlash(rel))
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, err
@@ -290,7 +348,7 @@ func (s GitKBStore) Publish(ctx context.Context, req GitKBPublishRequest) (*GitK
 	if err != nil {
 		return nil, err
 	}
-	if err := os.WriteFile(path, []byte("---\n"+string(front)+"---\n\n# "+title+"\n\n"+content+"\n"), 0o644); err != nil {
+	if err := writeFileAtomic(path, []byte("---\n"+string(front)+"---\n\n# "+title+"\n\n"+content+"\n"), 0o644); err != nil {
 		return nil, err
 	}
 	res := &GitKBPublishResult{FilePath: path, RelativePath: rel}
@@ -357,7 +415,12 @@ func (s GitKBStore) Publish(ctx context.Context, req GitKBPublishRequest) (*GitK
 						res.Branch = fallback
 						res.FallbackBranch = true
 						res.Pushed = true
-						_ = runGit(ctx, root, "checkout", s.cfg.GitKBBranch)
+						if err := runGit(ctx, root, "checkout", s.cfg.GitKBBranch); err != nil {
+							return nil, err
+						}
+						if err := runGit(ctx, root, "reset", "--keep", "origin/"+s.cfg.GitKBBranch); err != nil {
+							return nil, err
+						}
 						break
 					}
 					if sha, sErr := gitOutput(ctx, root, "rev-parse", "HEAD"); sErr == nil {

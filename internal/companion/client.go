@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -16,8 +18,24 @@ import (
 	"time"
 )
 
+var apiTransport = func() *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.MaxIdleConnsPerHost = 16
+	t.IdleConnTimeout = 90 * time.Second
+	t.TLSHandshakeTimeout = 10 * time.Second
+	t.ResponseHeaderTimeout = 30 * time.Second
+	return t
+}()
+
+type syncCacheEntry struct {
+	etag  string
+	state CollabSyncState
+}
+
 // Client communicates with a remote Webuddy control plane over HTTP.
 type Client struct {
+	cacheMu sync.Mutex
+	states  map[string]syncCacheEntry
 	baseURL string
 	token   string
 	http    *http.Client
@@ -26,9 +44,10 @@ type Client struct {
 // NewClient creates a remote Webuddy API client.
 func NewClient(baseURL, token string) *Client {
 	return &Client{
+		states:  make(map[string]syncCacheEntry),
 		baseURL: strings.TrimRight(strings.TrimSpace(baseURL), "/"),
 		token:   strings.TrimSpace(token),
-		http:    &http.Client{Timeout: 15 * time.Second},
+		http:    &http.Client{Transport: apiTransport, Timeout: 15 * time.Second},
 	}
 }
 
@@ -635,12 +654,17 @@ func (c *Client) doJSON(ctx context.Context, method, path string, payload any, d
 }
 
 func (c *Client) do(ctx context.Context, method, path string, body io.Reader) ([]byte, int, error) {
+	data, status, _, err := c.doConditional(ctx, method, path, body, "")
+	return data, status, err
+}
+
+func (c *Client) doConditional(ctx context.Context, method, path string, body io.Reader, etag string) ([]byte, int, string, error) {
 	if c.baseURL == "" {
-		return nil, 0, errors.New("server URL is empty")
+		return nil, 0, "", errors.New("server URL is empty")
 	}
 	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, body)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, "", err
 	}
 	req.Header.Set("Accept", "application/json")
 	if body != nil {
@@ -649,13 +673,57 @@ func (c *Client) do(ctx context.Context, method, path string, body io.Reader) ([
 	if c.token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.token)
 	}
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return nil, 0, err
+	if etag != "" {
+		req.Header.Set("If-None-Match", etag)
 	}
-	defer resp.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	return data, resp.StatusCode, err
+	limit := int64(4 << 20)
+	if method == http.MethodGet && strings.HasPrefix(path, "/api/collab/topics") {
+		limit = 16 << 20
+	}
+	var data []byte
+	resp, err := doWithRetry(c.http, req, func(resp *http.Response) error {
+		defer resp.Body.Close()
+		var readErr error
+		data, readErr = io.ReadAll(io.LimitReader(resp.Body, limit+1))
+		if int64(len(data)) > limit {
+			return fmt.Errorf("%s %s: response exceeds %d MiB", method, path, limit>>20)
+		}
+		return readErr
+	})
+	if err != nil {
+		return nil, 0, "", err
+	}
+	return data, resp.StatusCode, resp.Header.Get("ETag"), nil
+}
+
+// A nil consume hands the live body to the caller. Never replay a partial stream.
+func doWithRetry(client *http.Client, req *http.Request, consume func(*http.Response) error) (*http.Response, error) {
+	for attempt := 0; ; attempt++ {
+		resp, err := client.Do(req)
+		transient := false
+		if err == nil {
+			switch resp.StatusCode {
+			case 502, 503, 504:
+				transient = true
+			}
+			if consume != nil {
+				err = consume(resp)
+			}
+		}
+		var netErr net.Error
+		if req.Method != http.MethodGet || attempt >= 2 || (!transient && !errors.As(err, &netErr) && !errors.Is(err, io.ErrUnexpectedEOF)) {
+			return resp, err
+		}
+		if resp != nil && consume == nil {
+			resp.Body.Close()
+		}
+		delay := []time.Duration{200 * time.Millisecond, 600 * time.Millisecond}[attempt]
+		select {
+		case <-req.Context().Done():
+			return nil, req.Context().Err()
+		case <-time.After(delay*3/4 + rand.N(delay/2)):
+		}
+	}
 }
 
 func extractAPIError(body []byte) string {
@@ -698,10 +766,33 @@ type CollabTopicDetail struct {
 
 func collabAPIPath(topicID string) string { return "/api/collab/topics/" + url.PathEscape(topicID) }
 func (c *Client) CollabSyncState(ctx context.Context, projectID string) (CollabSyncState, error) {
+	c.cacheMu.Lock()
+	cached := c.states[projectID]
+	c.cacheMu.Unlock()
+	path := "/api/collab/sync-state?projectId=" + url.QueryEscape(projectID)
+	raw, status, etag, err := c.doConditional(ctx, http.MethodGet, path, nil, cached.etag)
 	var out CollabSyncState
-	err := c.getJSON(ctx, "/api/collab/sync-state?projectId="+url.QueryEscape(projectID), &out)
-	return out, err
+	if err != nil {
+		return out, err
+	}
+	if status == http.StatusNotModified {
+		if cached.etag == "" {
+			return out, errors.New("sync state missing for 304")
+		}
+		return cached.state, nil
+	}
+	if status >= 400 {
+		return out, &HTTPStatusError{StatusCode: status, body: raw, Message: extractAPIError(raw)}
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return out, err
+	}
+	c.cacheMu.Lock()
+	c.states[projectID] = syncCacheEntry{etag: etag, state: out}
+	c.cacheMu.Unlock()
+	return out, nil
 }
+
 func (c *Client) ListCollabTopics(ctx context.Context, projectID string) ([]domain.CollabTopic, error) {
 	var out []domain.CollabTopic
 	err := c.getJSON(ctx, "/api/collab/topics?projectId="+url.QueryEscape(projectID), &out)
@@ -820,7 +911,7 @@ func (c *Client) ProxyCollabMultipartUpload(ctx context.Context, topicID, conten
 	if c.token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.token)
 	}
-	client := &http.Client{Timeout: 5 * time.Minute}
+	client := &http.Client{Transport: apiTransport, Timeout: 5 * time.Minute}
 	res, err := client.Do(req)
 	if err != nil {
 		return out, err
@@ -831,7 +922,7 @@ func (c *Client) ProxyCollabMultipartUpload(ctx context.Context, topicID, conten
 		return out, err
 	}
 	if res.StatusCode >= 400 {
-		return out, fmt.Errorf("upload returned HTTP %d: %s", res.StatusCode, extractAPIError(raw))
+		return out, &HTTPStatusError{StatusCode: res.StatusCode, body: raw, Message: extractAPIError(raw)}
 	}
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return out, err
@@ -849,29 +940,18 @@ func (c *Client) StreamCollabSourceRaw(ctx context.Context, topicID, sourceID, r
 	if rangeHeader != "" {
 		req.Header.Set("Range", rangeHeader)
 	}
-	client := &http.Client{Timeout: 5 * time.Minute}
-	return client.Do(req)
-}
-func (c *Client) DownloadCollabSource(ctx context.Context, topicID, sourceID string) ([]byte, string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+collabAPIPath(topicID)+"/sources/"+url.PathEscape(sourceID)+"/raw", nil)
+	client := &http.Client{Transport: apiTransport, Timeout: 5 * time.Minute}
+	resp, err := doWithRetry(client, req, nil)
 	if err != nil {
-		return nil, "", err
+		return nil, err
 	}
-	req.Header.Set("Authorization", "Bearer "+c.token)
-	res, err := c.http.Do(req)
-	if err != nil {
-		return nil, "", err
+	if resp.StatusCode >= 400 || resp.StatusCode == http.StatusNotModified {
+		defer resp.Body.Close()
+		raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		if err != nil {
+			return nil, err
+		}
+		return nil, &HTTPStatusError{StatusCode: resp.StatusCode, body: raw, Message: fmt.Sprintf("source returned HTTP %d: %s", resp.StatusCode, extractAPIError(raw))}
 	}
-	defer res.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(res.Body, (15<<20)+1))
-	if err != nil {
-		return nil, "", err
-	}
-	if res.StatusCode >= 400 {
-		return nil, "", fmt.Errorf("download source returned HTTP %d: %s", res.StatusCode, extractAPIError(data))
-	}
-	if len(data) > 15<<20 {
-		return nil, "", errors.New("source exceeds 15 MB")
-	}
-	return data, res.Header.Get("Content-Type"), nil
+	return resp, nil
 }

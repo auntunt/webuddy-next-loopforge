@@ -365,7 +365,7 @@ func runDistillCmd(ctx context.Context, svc *companion.Service, args []string) e
 	var remoteKB []companion.SharedKBItem
 	rCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
-	if items, err := svc.Client.ListSharedKB(rCtx, "", ""); err == nil {
+	if items, err := svc.API().ListSharedKB(rCtx, "", ""); err == nil {
 		remoteKB = items
 	}
 	rep := companion.AnalyzeDistillation(summary, remoteKB, saved)
