@@ -7,6 +7,7 @@ import (
 
 	"agentflow/internal/domain"
 
+	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
 
@@ -45,12 +46,24 @@ func (r *CodeReviewRepo) CodeReviews(projectID string, limit int) []domain.CodeR
 	if limit <= 0 {
 		limit = 50
 	}
-	var rows []codeReviewRow
-	q := r.DB.Order("created_at DESC").Limit(limit)
+	q := r.DB.Limit(limit)
 	if pid := strings.TrimSpace(projectID); pid != "" {
 		q = q.Where("project_id = ?", pid)
 	}
-	if err := q.Find(&rows).Error; err != nil {
+	return loadCodeReviews(q)
+}
+
+// CodeReviewsForIssue filters before any project-wide pagination.
+func (r *CodeReviewRepo) CodeReviewsForIssue(projectID, issueID string) []domain.CodeReviewRecord {
+	if projectID == "" || issueID == "" {
+		return nil
+	}
+	return loadCodeReviews(r.DB.Where("project_id = ? AND "+r.sqlPayloadJSONText("issueId")+" = ?", projectID, issueID))
+}
+
+func loadCodeReviews(q *gorm.DB) []domain.CodeReviewRecord {
+	var rows []codeReviewRow
+	if err := q.Order("created_at DESC").Find(&rows).Error; err != nil {
 		return []domain.CodeReviewRecord{}
 	}
 	out := make([]domain.CodeReviewRecord, 0, len(rows))

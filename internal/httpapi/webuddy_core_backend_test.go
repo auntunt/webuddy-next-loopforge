@@ -136,12 +136,28 @@ func TestCoreBackendViewModelBlindSpotLockAndPickupReceipt(t *testing.T) {
 	if wAck.Code != http.StatusOK {
 		t.Fatalf("ack blindspots failed: %d %s", wAck.Code, wAck.Body.String())
 	}
-	wPushOK := doReq(http.MethodPost, "/api/codereview/reviews/"+created.ID+"/push-business-signoff", map[string]any{})
+	wPushOK := doReq(http.MethodPost, "/api/codereview/reviews/"+created.ID+"/push-business-signoff", map[string]any{"note": "请复核订单流程"})
 	if wPushOK.Code != http.StatusOK {
 		t.Fatalf("expected 200 push-business-signoff after ack, got %d %s", wPushOK.Code, wPushOK.Body.String())
 	}
 	if strings.Contains(wPushOK.Body.String(), "dynamic_sql") {
 		t.Fatalf("business endorsement must not leak raw technical jargon: %s", wPushOK.Body.String())
+	}
+
+	// Revising a pushed verification must not leave a stale full endorsement.
+	wSample := doReq(http.MethodPost, "/api/codereview/reviews/"+created.ID+"/blindspots/ack", map[string]any{
+		"ackAll": true, "action": "spot_check", "note": "仅抽查订单查询", "verifier": "lisi",
+	})
+	var revised struct {
+		Review domain.CodeReviewRecord `json:"review"`
+	}
+	if wSample.Code != http.StatusOK || json.Unmarshal(wSample.Body.Bytes(), &revised) != nil {
+		t.Fatalf("spot check failed: %d %s", wSample.Code, wSample.Body.String())
+	}
+	text := revised.Review.BusinessEndorsement
+	if !strings.Contains(text, "抽查") || !strings.Contains(text, "lisi") || !strings.Contains(text, "请复核订单流程") ||
+		strings.Contains(text, "核查全部") || strings.Contains(text, "确认风险可控") {
+		t.Fatalf("unexpected revised endorsement: %s", text)
 	}
 
 	// Advisory feedback without reason + reject saves rework:<id> context, STILL hasPickupReceipt == false!

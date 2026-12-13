@@ -171,3 +171,24 @@ func TestSaveFeedbackRelaxesAdvisoryReasonOnly(t *testing.T) {
 		t.Fatalf("expected auto-filled advisory:1 so total 3 findings, got %+v", fb.Findings)
 	}
 }
+
+func TestBuildBusinessEndorsementSpotCheckDistinction(t *testing.T) {
+	spots := []domain.BlindSpotItem{
+		{Status: "acknowledged", AckAction: "manual_verified", Verifier: "Lin"},
+		{Status: "acknowledged", AckAction: "manual_verified", AckedBy: "Chen"},
+	}
+	build := func() string { return codereview.BuildBusinessEndorsement(domain.CodeReviewRecord{}, spots) }
+	if got := build(); !strings.Contains(got, "核查全部 2 处") || !strings.Contains(got, "确认风险可控") {
+		t.Fatalf("full verification: %s", got)
+	}
+	spots[1].AckAction = "spot_check"
+	got := build()
+	for _, want := range []string{"人工核查 1 处", "抽查 1 处", "未覆盖范围", "1 处未完整核查", "Chen", "业务方独立确认"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in %q", want, got)
+		}
+	}
+	if strings.Contains(got, "核查全部") || strings.Contains(got, "确认风险可控") {
+		t.Errorf("sampling overstated: %s", got)
+	}
+}

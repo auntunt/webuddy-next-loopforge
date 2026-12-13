@@ -2287,6 +2287,11 @@ func (h *codeReviewHandlers) ackBlindSpots(c *gin.Context) {
 	}
 	updatedRec := detail.Review
 	updatedRec.BlindSpots = spots
+	// A later spot check can supersede a full verification already pushed to business.
+	if updatedRec.BusinessEndorsement != "" {
+		_, note, _ := strings.Cut(updatedRec.BusinessEndorsement, " 补充说明：")
+		updatedRec.BusinessEndorsement = businessEndorsement(updatedRec, note)
+	}
 	if err := h.repo.PutCodeReview(updatedRec); err != nil {
 		respond(c, err)
 		return
@@ -2302,6 +2307,14 @@ func (h *codeReviewHandlers) ackBlindSpots(c *gin.Context) {
 		"unacknowledgedBlindSpots": updatedDetail.UnacknowledgedBlindSpots,
 		"review":                   codereview.ReviewResponse{CodeReviewRecord: updatedDetail.Review, LifecycleFields: updatedDetail.LifecycleFields},
 	})
+}
+
+func businessEndorsement(rec domain.CodeReviewRecord, note string) string {
+	endorsement := codereview.BuildBusinessEndorsement(rec, rec.BlindSpots)
+	if note = strings.TrimSpace(note); note != "" {
+		endorsement += " 补充说明：" + note
+	}
+	return endorsement
 }
 
 // POST /api/codereview/reviews/:id/push-business-signoff
@@ -2347,17 +2360,13 @@ func (h *codeReviewHandlers) pushBusinessSignoff(c *gin.Context) {
 		Note string `json:"note"`
 	}
 	_ = c.ShouldBindJSON(&req)
-	endorsement := codereview.BuildBusinessEndorsement(detail.Review, spots)
-	if note := strings.TrimSpace(req.Note); note != "" {
-		endorsement = endorsement + " 补充说明：" + note
-	}
 	now := time.Now().UTC()
 	updatedRec := detail.Review
 	updatedRec.BlindSpots = spots
 	updatedRec.BusinessSignoffStatus = "pushed"
 	updatedRec.BusinessSignoffBy = actor
 	updatedRec.BusinessSignoffAt = &now
-	updatedRec.BusinessEndorsement = endorsement
+	updatedRec.BusinessEndorsement = businessEndorsement(updatedRec, req.Note)
 	if err := h.repo.PutCodeReview(updatedRec); err != nil {
 		respond(c, err)
 		return

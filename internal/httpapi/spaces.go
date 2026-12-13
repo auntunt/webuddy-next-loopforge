@@ -6,6 +6,7 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -752,6 +753,7 @@ type ticketROILedger struct {
 	BlindSpotsAcknowledged    int       `json:"blindSpotsAcknowledged"`
 	NewGuardrailsPinned       int       `json:"newGuardrailsPinned"`
 	AutoTestPassed            int       `json:"autoTestPassed"`
+	AutoTestHealed            int       `json:"autoTestHealed"`
 	DeliveryMode              string    `json:"deliveryMode"`
 	DeliveredPR               string    `json:"deliveredPr,omitempty"`
 	ROIMultiple               float64   `json:"roiMultiple"`
@@ -936,6 +938,55 @@ func buildTicketBudgetProjection(d *deps, scope resolvedTicketScope) ticketBudge
 	}
 }
 
+func ticketVerificationCounts(projectID string, reviewIDs, commits map[string]bool) (autoTestPassed, autoTestHealed, newGuardrailsPinned int) {
+	if projectID == "" || (len(reviewIDs) == 0 && len(commits) == 0) {
+		return 0, 0, 0
+	}
+	tid := defaultTenantStore.projectTenant(projectID)
+	evidence := map[string]bool{}
+	for id := range reviewIDs {
+		evidence["review:"+id] = true
+	}
+	// Use the retained history before applying any project-wide display limit.
+	seen := map[string]bool{}
+	for _, run := range defaultAutoTestStore.reviewVerificationSnapshot(projectID).runs {
+		if run.TenantID != "" && run.TenantID != tid {
+			continue
+		}
+		if !reviewIDs[strings.TrimSpace(run.ReviewID)] && !commits[strings.TrimSpace(run.CommitSHA)] {
+			continue
+		}
+		id := strings.TrimSpace(run.ID)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		evidence["run:"+id] = true
+		if run.CaseID != "" {
+			evidence["case:"+run.CaseID] = true
+		}
+		if run.Status == "passed" || run.Status == "healed" {
+			autoTestPassed++
+		}
+		if run.Status == "healed" {
+			autoTestHealed++
+		}
+	}
+	for _, it := range defaultSharedKBStore.list(tid, "", "experience") {
+		if it.SourceProjectID != projectID {
+			continue
+		}
+		linked := commits[strings.TrimSpace(it.Commit)]
+		for _, ref := range it.EvidenceRefs {
+			linked = linked || evidence[strings.TrimSpace(ref)]
+		}
+		if linked && (slices.Contains(it.Tags, "pinned-baseline") || slices.Contains(it.Tags, "永久业务底线")) {
+			newGuardrailsPinned++
+		}
+	}
+	return autoTestPassed, autoTestHealed, newGuardrailsPinned
+}
+
 func buildTicketROILedger(d *deps, scope resolvedTicketScope) ticketROILedger {
 	var tokensUsed int64
 	var costUSD, totalSeconds float64
@@ -945,10 +996,25 @@ func buildTicketROILedger(d *deps, scope resolvedTicketScope) ticketROILedger {
 		costUSD += c
 		totalSeconds += s
 	}
+	reviewIDs := map[string]bool{}
+	commits := map[string]bool{}
+	addCommit := func(ref string) {
+		if ref = strings.TrimSpace(ref); ref != "" {
+			commits[ref] = true
+		}
+	}
+	issueID := scope.TicketID
 	title := scope.TicketID
 	issueNumber := 0
 	deliveredPR := ""
 	if scope.Issue != nil {
+		issueID = scope.Issue.ID
+		if scope.Issue.RepositoryBranches == nil {
+			addCommit(scope.Issue.BaseBranch)
+		}
+		for _, branch := range scope.Issue.RepositoryBranches {
+			addCommit(branch)
+		}
 		title = scope.Issue.Title
 		issueNumber = scope.Issue.Number
 		deliveredPR = strings.TrimSpace(scope.Issue.DeliveryMRURL)
@@ -958,11 +1024,15 @@ func buildTicketROILedger(d *deps, scope resolvedTicketScope) ticketROILedger {
 	blindSpotsAcked := 0
 	deliveryMode := "patch_only"
 	if d != nil && d.repo != nil && scope.ProjectID != "" {
-		reviews := d.repo.CodeReviews(scope.ProjectID, 100)
+		reviews := d.repo.CodeReviewsForIssue(scope.ProjectID, issueID)
 		for _, rev := range reviews {
-			if scope.Issue != nil && rev.IssueID != scope.Issue.ID {
+			if rev.IssueID != issueID {
 				continue
 			}
+			if id := strings.TrimSpace(rev.ID); id != "" {
+				reviewIDs[id] = true
+			}
+			addCommit(rev.HeadCommit)
 			blockingCaught += len(rev.Blocking)
 			for _, bs := range rev.BlindSpots {
 				if bs.Status == "acknowledged" {
@@ -978,29 +1048,7 @@ func buildTicketROILedger(d *deps, scope resolvedTicketScope) ticketROILedger {
 		}
 	}
 
-	tid := DefaultTenantID
-	if scope.ProjectID != "" {
-		tid = defaultTenantStore.projectTenant(scope.ProjectID)
-	}
-	newGuardrailsPinned := 0
-	for _, it := range defaultSharedKBStore.list(tid, "", "experience") {
-		if scope.ProjectID != "" && it.SourceProjectID != scope.ProjectID {
-			continue
-		}
-		for _, tg := range it.Tags {
-			if tg == "pinned-baseline" || tg == "永久业务底线" {
-				newGuardrailsPinned++
-				break
-			}
-		}
-	}
-
-	autoTestPassed := 0
-	for _, run := range defaultAutoTestStore.listRuns(tid, scope.ProjectID, "", 100) {
-		if run.Status == "passed" || run.Status == "healed" {
-			autoTestPassed++
-		}
-	}
+	autoTestPassed, autoTestHealed, newGuardrailsPinned := ticketVerificationCounts(scope.ProjectID, reviewIDs, commits)
 
 	execMinutes := math.Round((totalSeconds/60.0)*10) / 10
 	costCNY := math.Round(costUSD*domain.AnalyticsUSDToCNY*100) / 100
@@ -1009,12 +1057,8 @@ func buildTicketROILedger(d *deps, scope resolvedTicketScope) ticketROILedger {
 		manualHoursSaved = 2.0 + float64(blockingCaught)*0.5 + float64(blindSpotsAcked)*0.5 + float64(autoTestPassed)*0.5
 	}
 	roiMultiple := 0.0
-	if manualHoursSaved > 0 {
-		denom := costCNY
-		if denom < 1.0 {
-			denom = 1.0
-		}
-		roiMultiple = math.Round(((manualHoursSaved*300.0)/denom)*10) / 10
+	if manualHoursSaved > 0 && costCNY > 0 {
+		roiMultiple = math.Round((manualHoursSaved*300.0/costCNY)*10) / 10
 	}
 
 	return ticketROILedger{
@@ -1032,6 +1076,7 @@ func buildTicketROILedger(d *deps, scope resolvedTicketScope) ticketROILedger {
 		BlindSpotsAcknowledged:    blindSpotsAcked,
 		NewGuardrailsPinned:       newGuardrailsPinned,
 		AutoTestPassed:            autoTestPassed,
+		AutoTestHealed:            autoTestHealed,
 		DeliveryMode:              deliveryMode,
 		DeliveredPR:               deliveredPR,
 		ROIMultiple:               roiMultiple,

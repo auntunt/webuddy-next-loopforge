@@ -244,15 +244,24 @@ func CountUnacknowledgedBlindSpots(items []domain.BlindSpotItem) int {
 	return n
 }
 
-// BuildBusinessEndorsement creates a jargon-free summary for business stakeholders
-// confirming developer acknowledgement of all technical blind spots.
+// BuildBusinessEndorsement distinguishes complete verification from sampling.
 func BuildBusinessEndorsement(rec domain.CodeReviewRecord, blindSpots []domain.BlindSpotItem) string {
 	if len(blindSpots) == 0 {
 		return "研发已完成影响面核验，当前变更无未穿透的技术边界。"
 	}
+	verified, sampled := 0, 0
 	actors := make([]string, 0, len(blindSpots))
 	seen := make(map[string]bool)
 	for _, bs := range blindSpots {
+		if bs.Status != "acknowledged" {
+			continue
+		}
+		switch bs.AckAction {
+		case "manual_verified":
+			verified++
+		case "spot_check":
+			sampled++
+		}
 		name := strings.TrimSpace(bs.Verifier)
 		if name == "" {
 			name = strings.TrimSpace(bs.AckedBy)
@@ -265,6 +274,9 @@ func BuildBusinessEndorsement(rec domain.CodeReviewRecord, blindSpots []domain.B
 	who := "研发团队"
 	if len(actors) > 0 {
 		who = strings.Join(actors, "、")
+	}
+	if remaining := len(blindSpots) - verified; remaining > 0 {
+		return fmt.Sprintf("研发（%s）已完成人工核查 %d 处，抽查 %d 处。仍有 %d 处未完整核查，尚未验证全覆盖，未覆盖范围及相关风险需由业务方独立确认。", who, verified, sampled, remaining)
 	}
 	return fmt.Sprintf("研发（%s）已人工兜底核查全部 %d 处动态逻辑与外部调用边界，确认风险可控。", who, len(blindSpots))
 }
