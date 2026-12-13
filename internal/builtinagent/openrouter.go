@@ -3,6 +3,7 @@ package builtinagent
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"regexp"
 	"sort"
@@ -17,6 +18,8 @@ const (
 	catalogTTL        = 6 * time.Hour
 )
 
+var openRouterBaseURL = OpenRouterBaseURL
+
 type FreeModelInfo struct {
 	ID            string  `json:"id"`
 	Name          string  `json:"name"`
@@ -26,9 +29,11 @@ type FreeModelInfo struct {
 }
 
 type OpenRouterCatalog struct {
-	mu        sync.RWMutex
-	models    []FreeModelInfo
-	fetchedAt time.Time
+	mu          sync.Mutex
+	lastAttempt time.Time
+	inflight    bool
+	models      []FreeModelInfo
+	fetchedAt   time.Time
 }
 
 func NewOpenRouterCatalog() *OpenRouterCatalog {
@@ -42,31 +47,34 @@ func (c *OpenRouterCatalog) TopFreeModels(ctx context.Context, limit int) []Free
 	if limit <= 0 {
 		limit = 5
 	}
-	c.mu.RLock()
-	if len(c.models) > 0 && time.Since(c.fetchedAt) < catalogTTL {
-		out := sliceCopy(c.models, limit)
-		c.mu.RUnlock()
-		return out
-	}
-	c.mu.RUnlock()
-
-	fetched, err := fetchOpenRouterFreeModels(ctx)
-	if err == nil && len(fetched) > 0 {
-		c.mu.Lock()
-		c.models = fetched
-		c.fetchedAt = time.Now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.inflight && time.Since(c.fetchedAt) >= catalogTTL && time.Since(c.lastAttempt) >= 5*time.Minute && ctx.Err() == nil {
+		c.inflight = true
+		done := make(chan struct{})
+		base := openRouterBaseURL
+		go func() {
+			models, err := fetchOpenRouterFreeModels(context.WithoutCancel(ctx), base)
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			c.inflight = false
+			c.lastAttempt = time.Now()
+			if err == nil && len(models) > 0 {
+				c.models = models
+				c.fetchedAt = c.lastAttempt
+			}
+			close(done)
+		}()
 		c.mu.Unlock()
-		return sliceCopy(fetched, limit)
+		select {
+		case <-ctx.Done():
+		case <-done:
+		}
+		c.mu.Lock()
 	}
-
-	c.mu.RLock()
 	if len(c.models) > 0 {
-		out := sliceCopy(c.models, limit)
-		c.mu.RUnlock()
-		return out
+		return sliceCopy(c.models, limit)
 	}
-	c.mu.RUnlock()
-
 	return []FreeModelInfo{
 		{ID: "openrouter/free", Name: "OpenRouter Free Auto-Router", ContextLength: 128000},
 	}
@@ -97,21 +105,21 @@ type orModelsPayload struct {
 	} `json:"data"`
 }
 
-func fetchOpenRouterFreeModels(ctx context.Context) ([]FreeModelInfo, error) {
-	tctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+func fetchOpenRouterFreeModels(ctx context.Context, base string) ([]FreeModelInfo, error) {
+	tctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(tctx, http.MethodGet, OpenRouterBaseURL+"/models", nil)
+	req, err := http.NewRequestWithContext(tctx, http.MethodGet, base+"/models", nil)
 	if err != nil {
 		return nil, err
 	}
-	client := &http.Client{Timeout: 8 * time.Second}
+	client := &http.Client{}
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, err
+		return nil, fmt.Errorf("openrouter models HTTP %d", resp.StatusCode)
 	}
 	var payload orModelsPayload
 	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {

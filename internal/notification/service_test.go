@@ -327,3 +327,23 @@ func TestUnifiedSOPSetupFailureUsesStandardReminder(t *testing.T) {
 		t.Fatalf("%+v %s", items, f.content)
 	}
 }
+
+func TestSendReusesSessionsCache(t *testing.T) {
+	svc, f, bot, _ := serviceFixture(t)
+	calls := 0
+	f.onSessions = func() { calls++ }
+	// The fixture already queued the first delivery.
+	for _, id := range []string{"second", "third"} {
+		if err := svc.Store.CreateNotificationDelivery(domain.NotificationDelivery{ID: id, BotID: bot.ID, ProjectID: bot.ProjectID, TargetID: bot.Target.ID, Status: "pending", Content: id, CreatedAt: time.Now().UTC(), NextAttemptAt: time.Now().UTC()}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 3 {
+		if ok, err := svc.ProcessOne(t.Context()); err != nil || !ok {
+			t.Fatalf("processed=%v: %v", ok, err)
+		}
+	}
+	if calls != 1 || f.sent != 3 {
+		t.Fatalf("sessions=%d sends=%d", calls, f.sent)
+	}
+}

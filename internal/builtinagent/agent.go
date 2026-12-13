@@ -5,12 +5,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -25,14 +27,14 @@ type CustomConfig struct {
 }
 
 type PublicStatus struct {
-	Ready        bool            `json:"ready"`
-	Mode         string          `json:"mode"` // "custom" | "openrouter_free" | "local_gateway" | "unconfigured"
-	ModeLabel    string          `json:"modeLabel"`
-	ActiveModel  string          `json:"activeModel,omitempty"`
-	FreeModels   []FreeModelInfo `json:"freeModels,omitempty"`
-	HasOpenRouter bool           `json:"hasOpenRouter"`
-	Custom       CustomConfig    `json:"custom"`
-	CustomHasKey bool            `json:"customHasKey"`
+	Ready         bool            `json:"ready"`
+	Mode          string          `json:"mode"` // "custom" | "openrouter_free" | "local_gateway" | "unconfigured"
+	ModeLabel     string          `json:"modeLabel"`
+	ActiveModel   string          `json:"activeModel,omitempty"`
+	FreeModels    []FreeModelInfo `json:"freeModels,omitempty"`
+	HasOpenRouter bool            `json:"hasOpenRouter"`
+	Custom        CustomConfig    `json:"custom"`
+	CustomHasKey  bool            `json:"customHasKey"`
 }
 
 type CompletionRequest struct {
@@ -49,6 +51,7 @@ type CompletionResult struct {
 	Provider    string   `json:"provider"` // "custom" | "openrouter_free" | "local_gateway" | "codex_cli"
 	LatencyMs   int64    `json:"latencyMs"`
 	TriedModels []string `json:"triedModels,omitempty"`
+	ErrorCode   string   `json:"errorCode,omitempty"`
 	Error       string   `json:"error,omitempty"`
 }
 
@@ -57,6 +60,7 @@ type Manager struct {
 	configPath string
 	mu         sync.RWMutex
 	custom     CustomConfig
+	cooldown   map[string]time.Time
 }
 
 var (
@@ -79,6 +83,7 @@ func Default() *Manager {
 func NewManager(configPath string) *Manager {
 	m := &Manager{
 		catalog:    NewOpenRouterCatalog(),
+		cooldown:   make(map[string]time.Time),
 		configPath: configPath,
 	}
 	m.loadCustomFromDisk()
@@ -244,96 +249,100 @@ func (m *Manager) Complete(ctx context.Context, req CompletionRequest) Completio
 	var tried []string
 	var lastErr error
 
-	// Tier 1: Custom Model (UI saved or WEBUDDY_LLM_* env)
-	if custom, _ := m.effectiveCustomConfig(); custom.BaseURL != "" && custom.APIKey != "" {
-		model := custom.Model
-		if model == "" {
-			model = "gpt-4o-mini"
+	deadline, _ := tctx.Deadline()
+	attemptContext := func() (context.Context, context.CancelFunc) {
+		remaining := time.Until(deadline)
+		// Once a previous attempt has used its share, let fallback use the reserve.
+		if remaining > 2*time.Second {
+			remaining -= 2 * time.Second
+		}
+		return context.WithTimeout(tctx, min(perModelTimeout, remaining))
+	}
+	attempt := func(provider, model string, call func(context.Context) (string, error)) (CompletionResult, bool) {
+		if tctx.Err() != nil {
+			return CompletionResult{}, false
 		}
 		tried = append(tried, model)
-		if txt, err := callOpenAICompatible(tctx, custom.BaseURL, custom.APIKey, model, req, nil); err == nil && txt != "" {
-			return CompletionResult{
-				Text:        txt,
-				Model:       model,
-				Provider:    "custom",
-				LatencyMs:   time.Since(start).Milliseconds(),
-				TriedModels: tried,
-			}
-		} else {
+		actx, stop := attemptContext()
+		defer stop()
+		txt, err := call(actx)
+		if actx.Err() != nil {
+			err = actx.Err()
+		}
+		if err == nil && strings.TrimSpace(txt) == "" {
+			err = errEmptyCompletion
+		}
+		if err != nil {
 			lastErr = err
+			return CompletionResult{}, false
+		}
+		return CompletionResult{Text: strings.TrimSpace(txt), Model: model, Provider: provider, LatencyMs: time.Since(start).Milliseconds(), TriedModels: tried}, true
+	}
+	compatible := func(provider string, cfg CustomConfig) (CompletionResult, bool) {
+		return attempt(provider, cfg.Model, func(ctx context.Context) (string, error) {
+			return callOpenAICompatible(ctx, cfg.BaseURL, cfg.APIKey, cfg.Model, req, nil)
+		})
+	}
+	if custom, _ := m.effectiveCustomConfig(); custom.BaseURL != "" && custom.APIKey != "" {
+		if custom.Model == "" {
+			custom.Model = "gpt-4o-mini"
+		}
+		if res, ok := compatible("custom", custom); ok {
+			return res
 		}
 	}
 
-	// Tier 2: OpenRouter Free Large-Parameter Pool with automatic failover
-	// Always reserve the final attempt for openrouter/free auto-router if top models fail.
-	if orKey := strings.TrimSpace(os.Getenv("OPENROUTER_API_KEY")); orKey != "" {
-		rawCands := m.catalog.TopFreeModels(tctx, 3)
+	if orKey := strings.TrimSpace(os.Getenv("OPENROUTER_API_KEY")); orKey != "" && tctx.Err() == nil {
+		// Bound the wait for a cold catalog even when only the reserve remains.
+		catalogCtx, stop := context.WithTimeout(tctx, max(0, time.Until(deadline)-2*time.Second))
+		candidates := m.catalog.TopFreeModels(catalogCtx, 3)
+		stop()
 		tryList := make([]string, 0, 3)
-		hasAuto := false
-		for _, c := range rawCands {
-			if len(tryList) >= 2 && c.ID != "openrouter/free" {
-				continue
+		m.mu.RLock()
+		for _, c := range candidates {
+			if len(tryList) < 2 && c.ID != "openrouter/free" && !time.Now().Before(m.cooldown[c.ID]) {
+				tryList = append(tryList, c.ID)
 			}
-			if c.ID == "openrouter/free" {
-				hasAuto = true
+		}
+		m.mu.RUnlock()
+		tryList = append(tryList, "openrouter/free")
+		headers := map[string]string{"HTTP-Referer": "https://webuddy.bbstack.date", "X-Title": "Webuddy Built-in Agent"}
+		for _, id := range tryList {
+			if tctx.Err() != nil {
+				break
 			}
-			tryList = append(tryList, c.ID)
-		}
-		if !hasAuto {
-			tryList = append(tryList, "openrouter/free")
-		}
-		headers := map[string]string{
-			"HTTP-Referer": "https://webuddy.bbstack.date",
-			"X-Title":      "Webuddy Built-in Agent",
-		}
-		for _, modelID := range tryList {
-			tried = append(tried, modelID)
-			perModelCtx, perCancel := context.WithTimeout(tctx, perModelTimeout)
-			txt, err := callChatCompletions(perModelCtx, OpenRouterBaseURL, orKey, modelID, req, headers)
-			perCancel()
-			if err == nil && strings.TrimSpace(txt) != "" {
-				return CompletionResult{
-					Text:        strings.TrimSpace(txt),
-					Model:       modelID,
-					Provider:    "openrouter_free",
-					LatencyMs:   time.Since(start).Milliseconds(),
-					TriedModels: tried,
+			res, ok := attempt("openrouter_free", id, func(ctx context.Context) (string, error) {
+				return callChatCompletions(ctx, openRouterBaseURL, orKey, id, req, headers)
+			})
+			if ok {
+				return res
+			}
+			var status *httpStatusError
+			if errors.As(lastErr, &status) && (status.Status == 429 || status.Status == 503) {
+				until := time.Now().Add(max(status.RetryAfter, time.Minute))
+				m.mu.Lock()
+				if until.After(m.cooldown[id]) {
+					m.cooldown[id] = until
 				}
+				m.mu.Unlock()
 			}
-			lastErr = err
 		}
 	}
-
-	// Tier 3: Local ~/.codex/config.toml gateway or OPENAI_API_KEY
 	if local := loadLocalCodexGateway(); local.BaseURL != "" && local.APIKey != "" {
-		tried = append(tried, local.Model)
-		if txt, err := callOpenAICompatible(tctx, local.BaseURL, local.APIKey, local.Model, req, nil); err == nil && txt != "" {
-			return CompletionResult{
-				Text:        txt,
-				Model:       local.Model,
-				Provider:    "local_gateway",
-				LatencyMs:   time.Since(start).Milliseconds(),
-				TriedModels: tried,
-			}
-		} else {
-			lastErr = err
+		if res, ok := compatible("local_gateway", local); ok {
+			return res
 		}
 	}
-
-	// Tier 4: codex exec CLI fallback
-	if txt, err := callCodexExecFallback(tctx, req.SystemPrompt+"\n\n"+req.UserPrompt); err == nil && txt != "" {
-		tried = append(tried, "codex-cli")
-		return CompletionResult{
-			Text:        txt,
-			Model:       "codex-cli",
-			Provider:    "codex_cli",
-			LatencyMs:   time.Since(start).Milliseconds(),
-			TriedModels: tried,
+	if tctx.Err() == nil && envprobe.LookupBinary("codex") != "" {
+		if res, ok := attempt("codex_cli", "codex-cli", func(ctx context.Context) (string, error) {
+			return callCodexExecFallback(ctx, req.SystemPrompt+"\n\n"+req.UserPrompt)
+		}); ok {
+			return res
 		}
-	} else if lastErr == nil {
-		lastErr = err
 	}
-
+	if tctx.Err() != nil {
+		lastErr = tctx.Err()
+	}
 	errMsg := "AI 暂不可用"
 	if lastErr != nil {
 		errMsg = lastErr.Error()
@@ -345,6 +354,7 @@ func (m *Manager) Complete(ctx context.Context, req CompletionRequest) Completio
 		LatencyMs:   time.Since(start).Milliseconds(),
 		TriedModels: tried,
 		Error:       errMsg,
+		ErrorCode:   completionErrorCode(lastErr),
 	}
 }
 
@@ -427,11 +437,56 @@ func loadLocalCodexGateway() CustomConfig {
 	return CustomConfig{}
 }
 
+var errEmptyCompletion = errors.New("模型返回空内容")
+
+type httpStatusError struct {
+	Status     int
+	RetryAfter time.Duration
+	Body       string
+}
+
+func (e *httpStatusError) Error() string { return fmt.Sprintf("HTTP %d: %s", e.Status, e.Body) }
+
+func retryAfter(value string) time.Duration {
+	if n, err := strconv.ParseUint(value, 10, 33); err == nil {
+		return time.Duration(n) * time.Second
+	}
+	if at, err := http.ParseTime(value); err == nil {
+		return max(0, time.Until(at))
+	}
+	return 0
+}
+
+func completionErrorCode(err error) string {
+	var status *httpStatusError
+	switch {
+	case err == nil:
+		return "not_configured"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	case errors.Is(err, errEmptyCompletion):
+		return "empty"
+	case errors.As(err, &status):
+		switch status.Status {
+		case 429:
+			return "rate_limited"
+		case 401, 403:
+			return "auth"
+		}
+	}
+	return "upstream"
+}
+
 func callOpenAICompatible(ctx context.Context, baseURL, token, model string, req CompletionRequest, extraHeaders map[string]string) (string, error) {
 	// Try standard /chat/completions first, then /responses (for Codex gateways)
 	txt, err := callChatCompletions(ctx, baseURL, token, model, req, extraHeaders)
-	if err == nil && strings.TrimSpace(txt) != "" {
-		return strings.TrimSpace(txt), nil
+	var status *httpStatusError
+	if !errors.As(err, &status) {
+		return txt, err
+	}
+	body := strings.ToLower(status.Body)
+	if status.Status != 404 && status.Status != 405 && !(status.Status == 400 && (strings.Contains(body, "unsupported") || strings.Contains(body, "unknown"))) {
+		return "", err
 	}
 	respBody := map[string]any{
 		"model":             model,
@@ -442,20 +497,7 @@ func callOpenAICompatible(ctx context.Context, baseURL, token, model string, req
 		},
 		"stream": false,
 	}
-	txt2, err2 := postJSON(ctx, strings.TrimRight(baseURL, "/")+"/responses", token, respBody, extraHeaders)
-	if err2 == nil && strings.TrimSpace(txt2) != "" {
-		return strings.TrimSpace(txt2), nil
-	}
-	if err != nil && err2 != nil {
-		return "", fmt.Errorf("chat: %v; responses: %v", err, err2)
-	}
-	if err2 != nil {
-		return "", err2
-	}
-	if err != nil {
-		return "", err
-	}
-	return "", fmt.Errorf("模型返回空内容")
+	return postJSON(ctx, strings.TrimRight(baseURL, "/")+"/responses", token, respBody, extraHeaders)
 }
 
 func callChatCompletions(ctx context.Context, baseURL, token, model string, req CompletionRequest, extraHeaders map[string]string) (string, error) {
@@ -496,11 +538,11 @@ func postJSON(ctx context.Context, endpoint, token string, body any, extraHeader
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 400))
-		return "", fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
+		return "", &httpStatusError{Status: resp.StatusCode, RetryAfter: retryAfter(resp.Header.Get("Retry-After")), Body: strings.TrimSpace(string(b))}
 	}
 	ct := strings.ToLower(resp.Header.Get("Content-Type"))
 	if strings.Contains(ct, "text/event-stream") {
-		return parseSSE(resp.Body), nil
+		return parseSSE(resp.Body)
 	}
 	payload, err := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
 	if err != nil {
@@ -509,26 +551,38 @@ func postJSON(ctx context.Context, endpoint, token string, body any, extraHeader
 	return extractText(payload), nil
 }
 
-func parseSSE(r io.Reader) string {
+func parseSSE(r io.Reader) (string, error) {
 	var sb strings.Builder
 	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 0, 64<<10), 1<<20)
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
 		if !strings.HasPrefix(line, "data:") {
 			continue
 		}
 		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		if data == "" || data == "[DONE]" {
+		if data == "[DONE]" {
+			break
+		}
+		if data == "" {
 			continue
 		}
 		var ev struct {
-			Delta string `json:"delta"`
+			Delta   string `json:"delta"`
+			Choices []struct{ Delta struct{ Content string } }
 		}
-		if json.Unmarshal([]byte(data), &ev) == nil && ev.Delta != "" {
-			sb.WriteString(ev.Delta)
+		if json.Unmarshal([]byte(data), &ev) == nil {
+			if ev.Delta != "" {
+				sb.WriteString(ev.Delta)
+			} else if len(ev.Choices) > 0 {
+				sb.WriteString(ev.Choices[0].Delta.Content)
+			}
 		}
 	}
-	return strings.TrimSpace(sb.String())
+	if err := sc.Err(); err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(sb.String()), nil
 }
 
 func extractText(payload []byte) string {

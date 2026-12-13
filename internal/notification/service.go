@@ -6,15 +6,28 @@ import (
 	"agentflow/internal/repo"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"time"
+
+	"gorm.io/gorm"
 )
 
+type sessionEntry struct {
+	chats      []domain.BotChat
+	at         time.Time
+	botID      string
+	credential [32]byte
+}
+
 type Service struct {
+	sessionMu      sync.Mutex
+	sessions       map[string]sessionEntry
 	Store          *repo.Store
 	Provider       Provider
 	GenerateReport ReportGenerator
@@ -38,6 +51,10 @@ func (s *Service) Sessions(ctx context.Context, bot domain.NotificationBot) ([]d
 	if err != nil {
 		return nil, err
 	}
+	return s.refreshSessions(ctx, bot, secret)
+}
+
+func (s *Service) refreshSessions(ctx context.Context, bot domain.NotificationBot, secret string) ([]domain.BotChat, error) {
 	chats, err := s.Provider.Sessions(ctx, bot.BotID, secret)
 	health := "ready"
 	if err != nil {
@@ -50,7 +67,27 @@ func (s *Service) Sessions(ctx context.Context, bot domain.NotificationBot) ([]d
 	if updateErr := s.Store.SetNotificationBotHealth(bot.ID, health); updateErr != nil && err == nil {
 		return nil, updateErr
 	}
-	return chats, err
+	s.sessionMu.Lock()
+	defer s.sessionMu.Unlock()
+	if err != nil {
+		delete(s.sessions, bot.ID)
+		return chats, err
+	}
+	if s.sessions == nil {
+		s.sessions = make(map[string]sessionEntry)
+	}
+	s.sessions[bot.ID] = sessionEntry{chats: append([]domain.BotChat(nil), chats...), at: time.Now(), botID: bot.BotID, credential: sha256.Sum256([]byte(secret))}
+	return chats, nil
+}
+
+func (s *Service) sendSessions(ctx context.Context, bot domain.NotificationBot, secret string) ([]domain.BotChat, error) {
+	s.sessionMu.Lock()
+	cached, ok := s.sessions[bot.ID]
+	s.sessionMu.Unlock()
+	if ok && cached.botID == bot.BotID && cached.credential == sha256.Sum256([]byte(secret)) && time.Since(cached.at) < time.Minute {
+		return cached.chats, nil
+	}
+	return s.refreshSessions(ctx, bot, secret)
 }
 
 var errNotificationExpired = errors.New("节点已无需人工处理")
@@ -58,13 +95,25 @@ var errNotificationExpired = errors.New("节点已无需人工处理")
 func (s *Service) Send(ctx context.Context, bot domain.NotificationBot, targetID, content string) error {
 	return s.send(ctx, bot, targetID, content, nil)
 }
-func (s *Service) send(ctx context.Context, bot domain.NotificationBot, targetID, content string, beforeSend func() error, delivery ...domain.NotificationDelivery) error {
+func (s *Service) send(ctx context.Context, bot domain.NotificationBot, targetID, content string, beforeSend func() error, delivery ...domain.NotificationDelivery) (err error) {
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
 	if !bot.Enabled {
 		return errors.New("机器人已停用")
 	}
-	chats, err := s.Sessions(ctx, bot)
+	secret, err := s.secret(bot)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		var pe *ProviderError
+		if errors.As(err, &pe) && pe.Code == 404 {
+			s.sessionMu.Lock()
+			delete(s.sessions, bot.ID)
+			s.sessionMu.Unlock()
+		}
+	}()
+	chats, err := s.sendSessions(ctx, bot, secret)
 	if err != nil {
 		return err
 	}
@@ -76,10 +125,6 @@ func (s *Service) send(ctx context.Context, bot domain.NotificationBot, targetID
 	}
 	if !found {
 		return &ProviderError{Code: 404, Message: "接收会话当前不可用，请与机器人互动后刷新列表"}
-	}
-	secret, err := s.secret(bot)
-	if err != nil {
-		return err
 	}
 	if beforeSend != nil {
 		if err := beforeSend(); err != nil {
@@ -143,8 +188,11 @@ func (s *Service) ProcessOne(ctx context.Context) (bool, error) {
 		return finish("expired", "通知已超过有效期")
 	}
 	bot, err := s.Store.NotificationBot(item.BotID)
-	if err != nil {
+	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return finish("cancelled", "机器人已删除")
+	}
+	if err != nil {
+		return true, err
 	}
 	if !bot.Enabled {
 		return finish("cancelled", "机器人已停用")

@@ -38,3 +38,35 @@ func TestEmbeddedBridgeResolutionWithoutSourceTree(t *testing.T) {
 		t.Fatalf("expected source=embedded outside source tree, got %q (path=%q)", source, svc.BridgePath)
 	}
 }
+
+func TestKBMutationInvalidatesOverview(t *testing.T) {
+	t.Setenv("WEBUDDY_KB_NO_WORKER", "1")
+	root := t.TempDir()
+	script := filepath.Join(root, "python")
+	if err := os.WriteFile(script, []byte(`#!/bin/sh
+printf x >> "$0.count"
+echo '{}'
+`), 0700); err != nil {
+		t.Fatal(err)
+	}
+	svc := &Service{PythonBin: script, BridgePath: script}
+	overview := func(want string) {
+		t.Helper()
+		if _, err := svc.Overview(t.Context(), root); err != nil {
+			t.Fatal(err)
+		}
+		if calls, err := os.ReadFile(script + ".count"); err != nil || string(calls) != want {
+			t.Fatalf("calls %q, want %q: %v", calls, want, err)
+		}
+	}
+	overview("x")
+	overview("x")
+	before := RepoFingerprint(root)
+	if _, err := svc.KBCommit(t.Context(), root+"/.", "page", "title", "summary", "body", "user"); err != nil {
+		t.Fatal(err)
+	}
+	if RepoFingerprint(root) == before {
+		t.Fatal("fingerprint unchanged after commit")
+	}
+	overview("xxx")
+}

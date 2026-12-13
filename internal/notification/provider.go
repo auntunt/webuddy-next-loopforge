@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"strconv"
+	"sync"
 	"time"
 )
 
@@ -44,6 +45,8 @@ func failure(code int) *ProviderError {
 // CLIProvider keeps service discovery and message encoding inside the official CLI.
 // Only the signed bootstrap is implemented here to support platform-side credential setup without a TTY.
 type CLIProvider struct {
+	tokenMu sync.Mutex
+	tokens  map[string]cachedToken
 	HTTP    *http.Client
 	Binary  string
 	authURL string
@@ -52,7 +55,35 @@ type CLIProvider struct {
 func NewCLIProvider() *CLIProvider {
 	return &CLIProvider{HTTP: &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, Binary: "wecom-cli", authURL: "https://qyapi.weixin.qq.com/cgi-bin/aibot/cli/get_cli_config"}
 }
+
+type cachedToken struct {
+	value      string
+	credential [32]byte
+	at         time.Time
+}
+
 func (p *CLIProvider) token(ctx context.Context, botID, secret string) (string, error) {
+	credential := sha256.Sum256([]byte(secret))
+	p.tokenMu.Lock()
+	cached, ok := p.tokens[botID]
+	p.tokenMu.Unlock()
+	if ok && cached.credential == credential && time.Since(cached.at) < 5*time.Minute {
+		return cached.value, nil
+	}
+	token, err := p.fetchToken(ctx, botID, secret)
+	if err != nil {
+		return "", err
+	}
+	p.tokenMu.Lock()
+	if p.tokens == nil {
+		p.tokens = make(map[string]cachedToken)
+	}
+	p.tokens[botID] = cachedToken{value: token, credential: credential, at: time.Now()}
+	p.tokenMu.Unlock()
+	return token, nil
+}
+
+func (p *CLIProvider) fetchToken(ctx context.Context, botID, secret string) (string, error) {
 	random := make([]byte, 12)
 	if _, err := rand.Read(random); err != nil {
 		return "", err
@@ -118,8 +149,15 @@ func (p *CLIProvider) call(ctx context.Context, botID, secret string, args ...st
 		if parseErr != nil {
 			return nil, parseErr
 		}
-		if code == 853004 && attempt == 0 {
-			continue
+		if code == 853004 {
+			p.tokenMu.Lock()
+			if p.tokens[botID].value == token {
+				delete(p.tokens, botID)
+			}
+			p.tokenMu.Unlock()
+			if attempt == 0 {
+				continue
+			}
 		}
 		if code != 0 {
 			return nil, failure(code)

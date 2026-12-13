@@ -214,8 +214,9 @@ func TestCollabBuiltinCompletion(t *testing.T) {
 			if len(calls) != 2 || calls[0].SystemPrompt != masterOrchestratorSystemPrompt || calls[1].SystemPrompt != seamlessPolishSystemPrompt {
 				t.Fatalf("unexpected requests: %+v", calls)
 			}
-			for _, req := range calls {
-				if !strings.Contains(req.UserPrompt, command) || req.MaxTokens != 800 || req.Temperature != 0.2 || req.Timeout != 18*time.Second {
+			for i, req := range calls {
+				want := []collabOverrideOptions{{maxTokens: 700, temperature: 0.3, timeout: 18 * time.Second}, {maxTokens: 450, temperature: 0.2, timeout: 10 * time.Second}}[i]
+				if !strings.Contains(req.UserPrompt, command) || req.MaxTokens != want.maxTokens || req.Temperature != want.temperature || req.Timeout <= 0 || req.Timeout > want.timeout {
 					t.Fatalf("unexpected request: %+v", req)
 				}
 			}
@@ -273,5 +274,17 @@ func TestCollabOverridePriority(t *testing.T) {
 		if out.Mode != "llm" || out.Model != tc.model || out.PolishedPrompt != tc.reply || calls != tc.wantCalls || requests != i+1 {
 			t.Fatalf("unexpected override result: %+v, builtin calls=%d", out, calls)
 		}
+	}
+}
+
+func TestCollabPolishHonorsBudget(t *testing.T) {
+	h := collabModelServer(t, &deps{kbBuiltinComplete: func(ctx context.Context, _ builtinagent.CompletionRequest) builtinagent.CompletionResult {
+		<-ctx.Done()
+		return builtinagent.CompletionResult{Error: "timeout"}
+	}})
+	start := time.Now()
+	out := collabDecode[struct{ Mode, FallbackReason string }](t, collabRequest(t, h, "POST", "/api/collab/polish-prompt", map[string]string{"rawText": "检查登录"}, 200))
+	if elapsed := time.Since(start); elapsed >= 11*time.Second || out.Mode != "structured" || out.FallbackReason != "timeout" {
+		t.Fatalf("polish took %v: %+v", elapsed, out)
 	}
 }

@@ -101,7 +101,7 @@ func (h *collabHandlers) polishPrompt(c *gin.Context) {
 	}
 
 	prompt := polishUserPrompt(raw, topicTitle, promptDoc, hits, in.TargetDevice)
-	polished, model := h.completeCollab(c.Request.Context(), seamlessPolishSystemPrompt, prompt, collabOverrideOptions{
+	polished, model, reason := h.completeCollab(c.Request.Context(), seamlessPolishSystemPrompt, prompt, collabOverrideOptions{
 		maxTokens: 450, temperature: 0.2, timeout: 10 * time.Second, responseLimit: 128 * 1024,
 	})
 	mode := "llm"
@@ -131,7 +131,7 @@ func (h *collabHandlers) polishPrompt(c *gin.Context) {
 		polished = b.String()
 	}
 
-	c.JSON(200, gin.H{
+	response := gin.H{
 		"ok":             true,
 		"mode":           mode,
 		"model":          model,
@@ -141,7 +141,11 @@ func (h *collabHandlers) polishPrompt(c *gin.Context) {
 		"matchedSources": matchedSources,
 		"totalKbCount":   totalKB,
 		"savedPct":       polishSavedPct(mode, len(hits), totalKB),
-	})
+	}
+	if mode == "structured" {
+		response["fallbackReason"] = reason
+	}
+	c.JSON(200, response)
 }
 
 func polishSavedPct(mode string, hits, total int) int {

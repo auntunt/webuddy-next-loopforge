@@ -1,16 +1,10 @@
 package httpapi
 
 import (
-	"agentflow/internal/builtinagent"
 	"agentflow/internal/domain"
 	"agentflow/internal/repo"
-	"bytes"
-	"context"
 	"encoding/json"
 	"fmt"
-	"io"
-	"net/http"
-	"os"
 	"strings"
 	"time"
 
@@ -122,7 +116,7 @@ func (h *collabHandlers) orchestrate(c *gin.Context) {
 
 	_, disagreements := collabConsensus(t, entries)
 	prompt := masterOrchestratorPrompt(t, cmd, entries, sources)
-	orchestratorBody, model := h.completeCollab(c.Request.Context(), masterOrchestratorSystemPrompt, prompt, collabOverrideOptions{
+	orchestratorBody, model, reason := h.completeCollab(c.Request.Context(), masterOrchestratorSystemPrompt, prompt, collabOverrideOptions{
 		maxTokens: 700, temperature: 0.3, timeout: 18 * time.Second, responseLimit: 256 * 1024,
 	})
 	usedMode := "llm"
@@ -217,14 +211,18 @@ func (h *collabHandlers) orchestrate(c *gin.Context) {
 	t.EntryCount = int64(len(entries))
 	t.SourceCount = int64(len(sources))
 	_, disagreements = collabConsensus(t, entries)
-	c.JSON(200, gin.H{
+	response := gin.H{
 		"ok":          true,
 		"mode":        usedMode,
 		"model":       model,
 		"topic":       t,
 		"entry":       entry,
 		"openDebates": len(disagreements),
-	})
+	}
+	if usedMode == "structured" {
+		response["fallbackReason"] = reason
+	}
+	c.JSON(200, response)
 }
 
 func truncateHeadTail(s string, head, tail int) string {
@@ -312,96 +310,6 @@ func masterOrchestratorPrompt(
 	}
 
 	return userPrompt.String()
-}
-
-type collabOverrideOptions struct {
-	maxTokens     int
-	temperature   float64
-	timeout       time.Duration
-	responseLimit int64
-}
-
-func (h *collabHandlers) completeCollab(ctx context.Context, system, user string, opts collabOverrideOptions) (text, model string) {
-	apiKey := strings.TrimSpace(os.Getenv("WEBUDDY_ORCHESTRATOR_API_KEY"))
-	if apiKey == "" {
-		apiKey = strings.TrimSpace(os.Getenv("OPENAI_API_KEY"))
-	}
-	if apiKey != "" {
-		if text, model := completeCollabOverride(ctx, apiKey, system, user, opts); text != "" {
-			return text, model
-		}
-	}
-	req := builtinagent.CompletionRequest{
-		SystemPrompt: system, UserPrompt: user,
-		MaxTokens: 800, Temperature: 0.2, Timeout: 18 * time.Second,
-	}
-	var res builtinagent.CompletionResult
-	if h.deps != nil && h.deps.kbBuiltinComplete != nil {
-		res = h.deps.kbBuiltinComplete(ctx, req)
-	} else {
-		res = builtinagent.Default().Complete(ctx, req)
-	}
-	if res.Error != "" || strings.TrimSpace(res.Text) == "" {
-		return "", ""
-	}
-	return strings.TrimSpace(res.Text), res.Model
-}
-
-func completeCollabOverride(ctx context.Context, apiKey, system, user string, opts collabOverrideOptions) (string, string) {
-	baseURL := strings.TrimSpace(os.Getenv("WEBUDDY_ORCHESTRATOR_BASE_URL"))
-	if baseURL == "" {
-		baseURL = strings.TrimSpace(os.Getenv("OPENAI_BASE_URL"))
-	}
-	if baseURL == "" {
-		baseURL = "https://api.openai.com/v1"
-	}
-	model := strings.TrimSpace(os.Getenv("WEBUDDY_ORCHESTRATOR_MODEL"))
-	if model == "" {
-		model = "gpt-4o-mini"
-	}
-
-	reqBody, _ := json.Marshal(map[string]any{
-		"model": model,
-		"messages": []map[string]string{
-			{"role": "system", "content": system},
-			{"role": "user", "content": user},
-		},
-		"temperature": opts.temperature,
-		"max_tokens":  opts.maxTokens,
-	})
-	reqCtx, cancel := context.WithTimeout(ctx, opts.timeout)
-	defer cancel()
-	httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, strings.TrimRight(baseURL, "/")+"/chat/completions", bytes.NewReader(reqBody))
-	if err != nil {
-		return "", ""
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("Authorization", "Bearer "+apiKey)
-
-	resp, err := http.DefaultClient.Do(httpReq)
-	if err != nil {
-		return "", ""
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", ""
-	}
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, opts.responseLimit))
-	if err != nil {
-		return "", ""
-	}
-	var parsed struct {
-		Model   string `json:"model"`
-		Choices []struct {
-			Message struct {
-				Content string `json:"content"`
-			} `json:"message"`
-		} `json:"choices"`
-	}
-	if err := json.Unmarshal(raw, &parsed); err != nil || len(parsed.Choices) == 0 {
-		return "", ""
-	}
-	return strings.TrimSpace(parsed.Choices[0].Message.Content), nonEmptyStr(parsed.Model, model)
 }
 
 const structuredNotice = "（结构化整理 · 未启用模型推理）"

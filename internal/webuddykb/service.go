@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"agentflow/internal/apperr"
@@ -401,11 +402,19 @@ var kbOverviewCache = struct {
 	entries map[string]kbMtimeCacheEntry
 }{entries: make(map[string]kbMtimeCacheEntry)}
 
-func invalidateKBOverviewCache(repoPath string) {
-	p := strings.TrimSpace(repoPath)
-	kbOverviewCache.mu.Lock()
-	delete(kbOverviewCache.entries, "overview|"+p)
-	kbOverviewCache.mu.Unlock()
+var repoGen sync.Map // cleaned repository path -> *atomic.Uint64
+
+func bumpRepoGeneration(p string) {
+	gen, _ := repoGen.LoadOrStore(filepath.Clean(p), new(atomic.Uint64))
+	gen.(*atomic.Uint64).Add(1)
+}
+
+func (s *Service) runMutation(ctx context.Context, p, body string, args ...string) (json.RawMessage, error) {
+	raw, err := s.runJSONWithStdin(ctx, body, args...)
+	if err == nil {
+		bumpRepoGeneration(p)
+	}
+	return raw, err
 }
 
 // RepoFingerprint returns a cheap filesystem fingerprint covering graph.db and
@@ -423,6 +432,11 @@ func RepoFingerprint(repoPath string) string {
 			fmt.Fprintf(&b, "%s:missing|", rel)
 		}
 	}
+	var generation uint64
+	if gen, ok := repoGen.Load(filepath.Clean(p)); ok {
+		generation = gen.(*atomic.Uint64).Load()
+	}
+	fmt.Fprintf(&b, "gen:%d|", generation)
 	return b.String()
 }
 
@@ -458,9 +472,7 @@ func (s *Service) Scan(ctx context.Context, repoPath string) (json.RawMessage, e
 	if p == "" {
 		return nil, apperr.New(apperr.Invalid, "请提供要扫描的本地代码仓库路径")
 	}
-	raw, err := s.runJSON(ctx, "scan", "--repo", p)
-	invalidateKBOverviewCache(p)
-	return raw, err
+	return s.runMutation(ctx, p, "", "scan", "--repo", p)
 }
 
 func (s *Service) Search(ctx context.Context, repoPath, query string, limit int) (json.RawMessage, error) {
@@ -685,33 +697,33 @@ func (s *Service) VerifyEvidence(ctx context.Context, repoPath, ref string) (jso
 							return nil, apperr.New(apperr.Invalid, fmt.Sprintf("文件过大（超过 2MB），无法直接核验: %s", filePart))
 						}
 						if raw, rerr := os.ReadFile(resolved); rerr == nil {
-						lines := splitLinesPreserve(raw)
-						if startLine <= len(lines) {
-							if endLine > len(lines) {
-								endLine = len(lines)
-							}
-							var b strings.Builder
-							for ln := startLine; ln <= endLine; ln++ {
-								if b.Len() > 0 {
-									b.WriteByte('\n')
+							lines := splitLinesPreserve(raw)
+							if startLine <= len(lines) {
+								if endLine > len(lines) {
+									endLine = len(lines)
 								}
-								fmt.Fprintf(&b, "%d: %s", ln, lines[ln-1])
+								var b strings.Builder
+								for ln := startLine; ln <= endLine; ln++ {
+									if b.Len() > 0 {
+										b.WriteByte('\n')
+									}
+									fmt.Fprintf(&b, "%d: %s", ln, lines[ln-1])
+								}
+								where := fmt.Sprintf("%s:%d", filePart, startLine)
+								if endLine > startLine {
+									where = fmt.Sprintf("%s:%d-%d", filePart, startLine, endLine)
+								}
+								if out, merr := json.Marshal(map[string]any{
+									"valid":   true,
+									"where":   where,
+									"file":    filePart,
+									"line":    startLine,
+									"end":     endLine,
+									"snippet": b.String(),
+								}); merr == nil {
+									return json.RawMessage(out), nil
+								}
 							}
-							where := fmt.Sprintf("%s:%d", filePart, startLine)
-							if endLine > startLine {
-								where = fmt.Sprintf("%s:%d-%d", filePart, startLine, endLine)
-							}
-							if out, merr := json.Marshal(map[string]any{
-								"valid":   true,
-								"where":   where,
-								"file":    filePart,
-								"line":    startLine,
-								"end":     endLine,
-								"snippet": b.String(),
-							}); merr == nil {
-								return json.RawMessage(out), nil
-							}
-						}
 						}
 					}
 				}
@@ -774,7 +786,7 @@ func (s *Service) AskQuestion(ctx context.Context, repoPath, question, pages, wh
 	if strings.TrimSpace(who) != "" {
 		args = append(args, "--who", strings.TrimSpace(who))
 	}
-	return s.runJSON(ctx, args...)
+	return s.runMutation(ctx, p, "", args...)
 }
 
 func (s *Service) AnswerQuestion(ctx context.Context, repoPath string, num int, text, by string) (json.RawMessage, error) {
@@ -787,7 +799,7 @@ func (s *Service) AnswerQuestion(ctx context.Context, repoPath string, num int, 
 	if strings.TrimSpace(by) != "" {
 		args = append(args, "--by", strings.TrimSpace(by))
 	}
-	return s.runJSON(ctx, args...)
+	return s.runMutation(ctx, p, "", args...)
 }
 
 func (s *Service) ConfirmPage(ctx context.Context, repoPath, pageID, by string) (json.RawMessage, error) {
@@ -800,7 +812,7 @@ func (s *Service) ConfirmPage(ctx context.Context, repoPath, pageID, by string) 
 	if strings.TrimSpace(by) != "" {
 		args = append(args, "--by", strings.TrimSpace(by))
 	}
-	return s.runJSON(ctx, args...)
+	return s.runMutation(ctx, p, "", args...)
 }
 
 func (s *Service) KBStatus(ctx context.Context, repoPath string) (json.RawMessage, error) {
@@ -842,5 +854,5 @@ func (s *Service) KBCommit(ctx context.Context, repoPath, pageID, title, summary
 	if w := strings.TrimSpace(who); w != "" {
 		args = append(args, "--who", w)
 	}
-	return s.runJSONWithStdin(ctx, body, args...)
+	return s.runMutation(ctx, p, body, args...)
 }
