@@ -822,6 +822,11 @@ type collabSourceRow struct {
 func (collabSourceRow) TableName() string { return "collab_sources" }
 
 type collabDispatchRunRow struct {
+	RequestID    string `gorm:"size:96;index"`
+	TargetDevice string `gorm:"type:text"`
+	InstanceID   string `gorm:"type:text"`
+	ThreadID     string `gorm:"type:text"`
+
 	ID             string `gorm:"primaryKey;size:96"`
 	TopicID        string `gorm:"index;size:96"`
 	BuilderModel   string `gorm:"type:text"`

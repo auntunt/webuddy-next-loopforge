@@ -4,21 +4,57 @@ import (
 	"agentflow/internal/domain"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
+	"strings"
 	"time"
 )
 
+type CollabRepo struct{ *deps }
+
+// SQLite returns MAX(datetime) as text, while MySQL returns time.Time.
+type activityTime time.Time
+
+func (a *activityTime) Scan(value any) error {
+	switch v := value.(type) {
+	case time.Time:
+		*a = activityTime(v)
+	case []byte:
+		return a.Scan(string(v))
+	case string:
+		for _, layout := range []string{time.RFC3339Nano, "2006-01-02 15:04:05Z07:00", "2006-01-02 15:04:05"} {
+			if parsed, err := time.Parse(layout, v); err == nil {
+				*a = activityTime(parsed)
+				return nil
+			}
+		}
+		return fmt.Errorf("invalid activity time %q", v)
+	default:
+		return fmt.Errorf("unexpected activity time %T", value)
+	}
+	return nil
+}
+
 func collabTopicFromRow(r collabTopicRow) domain.CollabTopic {
-	v := domain.CollabTopic{ID: r.ID, ProjectID: r.ProjectID, RepositoryID: r.RepositoryID, Slug: r.Slug, Title: r.Title, Status: r.Status, DocMarkdown: r.DocMarkdown, BaseBranch: r.BaseBranch, HeadCommitSHA: r.HeadCommitSHA, DocRepoPath: r.DocRepoPath, MetricsJSON: r.MetricsJSON, CreatedBy: r.CreatedBy, UpdatedBy: r.UpdatedBy, CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt}
+	v := domain.CollabTopic{LastActivityAt: r.UpdatedAt, ID: r.ID, ProjectID: r.ProjectID, RepositoryID: r.RepositoryID, Slug: r.Slug, Title: r.Title, Status: r.Status, DocMarkdown: r.DocMarkdown, BaseBranch: r.BaseBranch, HeadCommitSHA: r.HeadCommitSHA, DocRepoPath: r.DocRepoPath, MetricsJSON: r.MetricsJSON, CreatedBy: r.CreatedBy, UpdatedBy: r.UpdatedBy, CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt}
 	return v
 }
 func collabTopicToRow(v domain.CollabTopic) collabTopicRow {
 	r := collabTopicRow{ID: v.ID, ProjectID: v.ProjectID, RepositoryID: v.RepositoryID, Slug: v.Slug, Title: v.Title, Status: v.Status, DocMarkdown: v.DocMarkdown, BaseBranch: v.BaseBranch, HeadCommitSHA: v.HeadCommitSHA, DocRepoPath: v.DocRepoPath, MetricsJSON: v.MetricsJSON, CreatedBy: v.CreatedBy, UpdatedBy: v.UpdatedBy, CreatedAt: v.CreatedAt, UpdatedAt: v.UpdatedAt}
 	return r
 }
-func (s *Store) ListCollabTopics(projectID string) ([]domain.CollabTopic, error) {
-	q := s.DB
+func (r *CollabRepo) ListCollabTopics(projectID string) ([]domain.CollabTopic, error) {
+	return r.collabTopics(projectID, false)
+}
+func (r *CollabRepo) CollabTopicDigests(projectID string) ([]domain.CollabTopic, error) {
+	return r.collabTopics(projectID, true)
+}
+func (r *CollabRepo) collabTopics(projectID string, digest bool) ([]domain.CollabTopic, error) {
+	q := r.DB
+	if digest {
+		q = q.Select("id, project_id, status, updated_at")
+	}
 	if projectID != "" {
 		q = q.Where("project_id = ?", projectID)
 	}
@@ -40,12 +76,13 @@ func (s *Store) ListCollabTopics(projectID string) ([]domain.CollabTopic, error)
 			TopicID string
 			Total   int64
 			Audits  int64
+			LastAt  activityTime `gorm:"type:datetime"`
 		}
 		var sources, entries []counts
-		if err := s.DB.Model(&collabSourceRow{}).Select("topic_id, COUNT(*) AS total").Where("topic_id IN ?", ids).Group("topic_id").Scan(&sources).Error; err != nil {
+		if err := r.DB.Model(&collabSourceRow{}).Select("topic_id, COUNT(*) AS total, MAX(created_at) AS last_at").Where("topic_id IN ?", ids).Group("topic_id").Scan(&sources).Error; err != nil {
 			return nil, err
 		}
-		if err := s.DB.Model(&collabEntryRow{}).Select("topic_id, COUNT(*) AS total, SUM(CASE WHEN kind = 'ai_audit' THEN 1 ELSE 0 END) AS audits").Where("topic_id IN ?", ids).Group("topic_id").Scan(&entries).Error; err != nil {
+		if err := r.DB.Model(&collabEntryRow{}).Select("topic_id, COUNT(*) AS total, SUM(CASE WHEN kind = 'ai_audit' THEN 1 ELSE 0 END) AS audits, MAX(updated_at) AS last_at").Where("topic_id IN ?", ids).Group("topic_id").Scan(&entries).Error; err != nil {
 			return nil, err
 		}
 		sm, em := map[string]counts{}, map[string]counts{}
@@ -56,6 +93,11 @@ func (s *Store) ListCollabTopics(projectID string) ([]domain.CollabTopic, error)
 			em[c.TopicID] = c
 		}
 		for i := range out {
+			for _, at := range []time.Time{time.Time(sm[out[i].ID].LastAt), time.Time(em[out[i].ID].LastAt)} {
+				if at.After(out[i].LastActivityAt) {
+					out[i].LastActivityAt = at
+				}
+			}
 			out[i].SourceCount = sm[out[i].ID].Total
 			out[i].EntryCount = em[out[i].ID].Total
 			out[i].AuditCount = em[out[i].ID].Audits
@@ -63,9 +105,9 @@ func (s *Store) ListCollabTopics(projectID string) ([]domain.CollabTopic, error)
 	}
 	return out, nil
 }
-func (s *Store) GetCollabTopic(id string) (domain.CollabTopic, bool, error) {
+func (r *CollabRepo) GetCollabTopic(id string) (domain.CollabTopic, bool, error) {
 	var row collabTopicRow
-	err := s.DB.Where("id = ?", id).Take(&row).Error
+	err := r.DB.Where("id = ?", id).Take(&row).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return domain.CollabTopic{}, false, nil
 	}
@@ -74,17 +116,24 @@ func (s *Store) GetCollabTopic(id string) (domain.CollabTopic, bool, error) {
 	}
 	return collabTopicFromRow(row), true, nil
 }
-func (s *Store) CreateCollabTopic(v domain.CollabTopic) (domain.CollabTopic, error) {
+func (r *CollabRepo) CreateCollabTopic(v domain.CollabTopic) (domain.CollabTopic, error) {
 	v.CreatedAt = time.Now().UTC()
-	v.UpdatedAt = time.Now().UTC()
-	r := collabTopicToRow(v)
-	err := s.DB.Create(&r).Error
+	v.UpdatedAt = time.Now().UTC().Truncate(time.Millisecond)
+	v.LastActivityAt = v.UpdatedAt
+	row := collabTopicToRow(v)
+	err := r.DB.Create(&row).Error
 	return v, err
 }
-func (s *Store) UpdateCollabTopic(v domain.CollabTopic) (domain.CollabTopic, error) {
-	v.UpdatedAt = time.Now().UTC()
-	r := collabTopicToRow(v)
-	err := s.DB.Model(&r).Select("*").Omit("created_at").Updates(&r).Error
+func (r *CollabRepo) UpdateCollabTopic(v domain.CollabTopic) (domain.CollabTopic, error) {
+	// Studio compares millisecond revisions. Even adjacent saves must advance.
+	next := v.UpdatedAt.Truncate(time.Millisecond).Add(time.Millisecond)
+	v.UpdatedAt = time.Now().UTC().Truncate(time.Millisecond)
+	if v.UpdatedAt.Before(next) {
+		v.UpdatedAt = next
+	}
+	v.LastActivityAt = v.UpdatedAt
+	row := collabTopicToRow(v)
+	err := r.DB.Model(&row).Select("*").Omit("created_at").UpdateColumns(&row).Error
 	return v, err
 }
 func collabSourceFromRow(r collabSourceRow) domain.CollabSource {
@@ -99,8 +148,8 @@ func collabSourceToRow(v domain.CollabSource) collabSourceRow {
 	r := collabSourceRow{ID: v.ID, TopicID: v.TopicID, FileName: v.FileName, MimeType: v.MimeType, MediaKind: v.MediaKind, Status: v.Status, DerivedText: v.DerivedText, SHA256: v.SHA256, SizeBytes: v.SizeBytes, StoragePath: v.StoragePath, RepoRelativePath: v.RepoRelativePath, Caption: v.Caption, UploadedBy: v.UploadedBy, CreatedAt: v.CreatedAt}
 	return r
 }
-func (s *Store) ListCollabSources(topicID string) ([]domain.CollabSource, error) {
-	q := s.DB.Where("topic_id = ?", topicID)
+func (r *CollabRepo) ListCollabSources(topicID string) ([]domain.CollabSource, error) {
+	q := r.DB.Where("topic_id = ?", topicID)
 	var rows []collabSourceRow
 	if err := q.Order("created_at ASC, id ASC").Find(&rows).Error; err != nil {
 		return nil, err
@@ -112,9 +161,9 @@ func (s *Store) ListCollabSources(topicID string) ([]domain.CollabSource, error)
 	}
 	return out, nil
 }
-func (s *Store) GetCollabSource(topicID, id string) (domain.CollabSource, bool, error) {
+func (r *CollabRepo) GetCollabSource(topicID, id string) (domain.CollabSource, bool, error) {
 	var row collabSourceRow
-	err := s.DB.Where("topic_id = ? AND id = ?", topicID, id).Take(&row).Error
+	err := r.DB.Where("topic_id = ? AND id = ?", topicID, id).Take(&row).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return domain.CollabSource{}, false, nil
 	}
@@ -123,10 +172,10 @@ func (s *Store) GetCollabSource(topicID, id string) (domain.CollabSource, bool, 
 	}
 	return collabSourceFromRow(row), true, nil
 }
-func (s *Store) CreateCollabSource(v domain.CollabSource) (domain.CollabSource, error) {
+func (r *CollabRepo) CreateCollabSource(v domain.CollabSource) (domain.CollabSource, error) {
 	v.CreatedAt = time.Now().UTC()
-	r := collabSourceToRow(v)
-	err := s.DB.Create(&r).Error
+	row := collabSourceToRow(v)
+	err := r.DB.Create(&row).Error
 	return v, err
 }
 func collabEntryFromRow(r collabEntryRow) (domain.CollabEntry, error) {
@@ -151,8 +200,8 @@ func collabEntryToRow(v domain.CollabEntry) (collabEntryRow, error) {
 	r.ItemsJSON = string(b)
 	return r, nil
 }
-func (s *Store) ListCollabEntries(topicID string) ([]domain.CollabEntry, error) {
-	q := s.DB.Where("topic_id = ?", topicID)
+func (r *CollabRepo) ListCollabEntries(topicID string) ([]domain.CollabEntry, error) {
+	q := r.DB.Where("topic_id = ?", topicID)
 	var rows []collabEntryRow
 	if err := q.Order("created_at ASC, id ASC").Find(&rows).Error; err != nil {
 		return nil, err
@@ -167,9 +216,9 @@ func (s *Store) ListCollabEntries(topicID string) ([]domain.CollabEntry, error) 
 	}
 	return out, nil
 }
-func (s *Store) GetCollabEntry(topicID, id string) (domain.CollabEntry, bool, error) {
+func (r *CollabRepo) GetCollabEntry(topicID, id string) (domain.CollabEntry, bool, error) {
 	var row collabEntryRow
-	err := s.DB.Where("topic_id = ? AND id = ?", topicID, id).Take(&row).Error
+	err := r.DB.Where("topic_id = ? AND id = ?", topicID, id).Take(&row).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return domain.CollabEntry{}, false, nil
 	}
@@ -179,27 +228,27 @@ func (s *Store) GetCollabEntry(topicID, id string) (domain.CollabEntry, bool, er
 	v, err := collabEntryFromRow(row)
 	return v, err == nil, err
 }
-func (s *Store) CreateCollabEntry(v domain.CollabEntry) (domain.CollabEntry, error) {
+func (r *CollabRepo) CreateCollabEntry(v domain.CollabEntry) (domain.CollabEntry, error) {
 	v.CreatedAt = time.Now().UTC()
 	v.UpdatedAt = time.Now().UTC()
-	r, err := collabEntryToRow(v)
+	row, err := collabEntryToRow(v)
 	if err != nil {
 		return v, err
 	}
-	err = s.DB.Create(&r).Error
+	err = r.DB.Create(&row).Error
 	return v, err
 }
-func (s *Store) UpdateCollabEntry(v domain.CollabEntry) (domain.CollabEntry, error) {
+func (r *CollabRepo) UpdateCollabEntry(v domain.CollabEntry) (domain.CollabEntry, error) {
 	v.UpdatedAt = time.Now().UTC()
-	r, err := collabEntryToRow(v)
+	row, err := collabEntryToRow(v)
 	if err != nil {
 		return v, err
 	}
-	err = s.DB.Model(&r).Select("*").Omit("created_at").Updates(&r).Error
+	err = r.DB.Model(&row).Select("*").Omit("created_at").Updates(&row).Error
 	return v, err
 }
-func (s *Store) DeleteCollabTopic(id string) error {
-	return s.DB.Transaction(func(tx *gorm.DB) error {
+func (r *CollabRepo) DeleteCollabTopic(id string) error {
+	return r.DB.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Where("topic_id = ?", id).Delete(&collabSourceRow{}).Error; err != nil {
 			return err
 		}
@@ -209,24 +258,37 @@ func (s *Store) DeleteCollabTopic(id string) error {
 		return tx.Where("id = ?", id).Delete(&collabTopicRow{}).Error
 	})
 }
-func (s *Store) DeleteCollabSource(topicID, sourceID string) error {
-	return s.DB.Where("topic_id = ? AND id = ?", topicID, sourceID).Delete(&collabSourceRow{}).Error
+func (r *CollabRepo) DeleteCollabSource(topicID, sourceID string) error {
+	return r.DB.Where("topic_id = ? AND id = ?", topicID, sourceID).Delete(&collabSourceRow{}).Error
 }
 
-func (s *Store) CreateCollabDispatchRun(v domain.CollabDispatchRun) (domain.CollabDispatchRun, error) {
+func (r *CollabRepo) CreateCollabDispatchRun(v domain.CollabDispatchRun) (domain.CollabDispatchRun, error) {
 	v.CreatedAt = time.Now().UTC()
-	r := collabDispatchRunRow{
+	row := collabDispatchRunRow{
+		RequestID: v.RequestID, TargetDevice: v.TargetDevice, InstanceID: v.InstanceID, ThreadID: v.ThreadID,
 		ID: v.ID, TopicID: v.TopicID, BuilderModel: v.BuilderModel, BuilderFamily: v.BuilderFamily,
 		ReviewerModel: v.ReviewerModel, ReviewerFamily: v.ReviewerFamily, Heterogeneous: v.Heterogeneous,
 		Attempt: v.Attempt, Verdict: v.Verdict, GapTag: v.GapTag, CreatedBy: v.CreatedBy, CreatedAt: v.CreatedAt,
 	}
-	return v, s.DB.Create(&r).Error
+	return v, r.DB.Create(&row).Error
 }
 
-func (s *Store) ListCollabDispatchRuns(topicID string, limit int) ([]domain.CollabDispatchRun, error) {
-	q := s.DB.Model(&collabDispatchRunRow{}).Order("created_at DESC")
-	if topicID != "" {
-		q = q.Where("topic_id = ?", topicID)
+func (r *CollabRepo) ListCollabDispatchRuns(topicID string, limit int) ([]domain.CollabDispatchRun, error) {
+	if topicID == "" {
+		return r.listCollabDispatchRuns(nil, limit)
+	}
+	return r.listCollabDispatchRuns([]string{topicID}, limit)
+}
+func (r *CollabRepo) ListCollabDispatchRunsForTopics(ids []string, limit int) ([]domain.CollabDispatchRun, error) {
+	if len(ids) == 0 {
+		return []domain.CollabDispatchRun{}, nil
+	}
+	return r.listCollabDispatchRuns(ids, limit)
+}
+func (r *CollabRepo) listCollabDispatchRuns(ids []string, limit int) ([]domain.CollabDispatchRun, error) {
+	q := r.DB.Model(&collabDispatchRunRow{}).Order("created_at DESC")
+	if len(ids) > 0 {
+		q = q.Where("topic_id IN ?", ids)
 	}
 	if limit > 0 {
 		q = q.Limit(limit)
@@ -237,28 +299,36 @@ func (s *Store) ListCollabDispatchRuns(topicID string, limit int) ([]domain.Coll
 	}
 	out := make([]domain.CollabDispatchRun, 0, len(rows))
 	for _, r := range rows {
-		out = append(out, domain.CollabDispatchRun{
-			ID: r.ID, TopicID: r.TopicID, BuilderModel: r.BuilderModel, BuilderFamily: r.BuilderFamily,
-			ReviewerModel: r.ReviewerModel, ReviewerFamily: r.ReviewerFamily, Heterogeneous: r.Heterogeneous,
-			Attempt: r.Attempt, Verdict: r.Verdict, GapTag: r.GapTag, CreatedBy: r.CreatedBy, CreatedAt: r.CreatedAt,
-		})
+		out = append(out, dispatchFromRow(r))
 	}
 	return out, nil
 }
 
-func (s *Store) CreateCollabIntervention(v domain.CollabIntervention) (domain.CollabIntervention, error) {
+func (r *CollabRepo) CreateCollabIntervention(v domain.CollabIntervention) (domain.CollabIntervention, error) {
 	v.CreatedAt = time.Now().UTC()
-	r := collabInterventionRow{
+	row := collabInterventionRow{
 		ID: v.ID, TopicID: v.TopicID, EntryID: v.EntryID, Kind: v.Kind, GapTag: v.GapTag,
 		Summary: v.Summary, ActorName: v.ActorName, Resolved: v.Resolved, CreatedAt: v.CreatedAt,
 	}
-	return v, s.DB.Create(&r).Error
+	return v, r.DB.Create(&row).Error
 }
 
-func (s *Store) ListCollabInterventions(topicID string, limit int) ([]domain.CollabIntervention, error) {
-	q := s.DB.Model(&collabInterventionRow{}).Order("created_at DESC")
-	if topicID != "" {
-		q = q.Where("topic_id = ?", topicID)
+func (r *CollabRepo) ListCollabInterventions(topicID string, limit int) ([]domain.CollabIntervention, error) {
+	if topicID == "" {
+		return r.listCollabInterventions(nil, limit)
+	}
+	return r.listCollabInterventions([]string{topicID}, limit)
+}
+func (r *CollabRepo) ListCollabInterventionsForTopics(ids []string, limit int) ([]domain.CollabIntervention, error) {
+	if len(ids) == 0 {
+		return []domain.CollabIntervention{}, nil
+	}
+	return r.listCollabInterventions(ids, limit)
+}
+func (r *CollabRepo) listCollabInterventions(ids []string, limit int) ([]domain.CollabIntervention, error) {
+	q := r.DB.Model(&collabInterventionRow{}).Order("created_at DESC")
+	if len(ids) > 0 {
+		q = q.Where("topic_id IN ?", ids)
 	}
 	if limit > 0 {
 		q = q.Limit(limit)
@@ -286,4 +356,63 @@ func WithCollabTopicLock(s *Store, topicID string, write func(*Store) error) err
 		}
 		return write(newStore(tx))
 	})
+}
+
+func dispatchFromRow(r collabDispatchRunRow) domain.CollabDispatchRun {
+	return domain.CollabDispatchRun{
+		RequestID: r.RequestID, TargetDevice: r.TargetDevice, InstanceID: r.InstanceID, ThreadID: r.ThreadID,
+		ID: r.ID, TopicID: r.TopicID, BuilderModel: r.BuilderModel, BuilderFamily: r.BuilderFamily,
+		ReviewerModel: r.ReviewerModel, ReviewerFamily: r.ReviewerFamily, Heterogeneous: r.Heterogeneous,
+		Attempt: r.Attempt, Verdict: r.Verdict, GapTag: r.GapTag, CreatedBy: r.CreatedBy, CreatedAt: r.CreatedAt,
+	}
+}
+
+func (r *CollabRepo) CollabDispatchByRequest(topicID, requestID string) (domain.CollabDispatchRun, bool, error) {
+	var row collabDispatchRunRow
+	err := r.DB.Where("topic_id = ? AND request_id = ?", topicID, requestID).Take(&row).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return domain.CollabDispatchRun{}, false, nil
+	}
+	return dispatchFromRow(row), err == nil, err
+}
+func (r *CollabRepo) MaxCollabDispatchAttempt(topicID string) (int, error) {
+	var n int
+	err := r.DB.Model(&collabDispatchRunRow{}).Select("COALESCE(MAX(attempt),0)").Where("topic_id = ?", topicID).Scan(&n).Error
+	return n, err
+}
+func (r *CollabRepo) CountCollabSourcesByStoragePath(path string) (int64, error) {
+	var n int64
+	err := r.DB.Model(&collabSourceRow{}).Where("storage_path = ?", path).Count(&n).Error
+	return n, err
+}
+
+// Search needs entry-only matches and consensus order, but no transcripts or metadata.
+func (r *CollabRepo) CollabSearchEntries(ids []string) (map[string][]domain.CollabEntry, error) {
+	out := make(map[string][]domain.CollabEntry)
+	if len(ids) == 0 {
+		return out, nil
+	}
+	var rows []collabEntryRow
+	err := r.DB.Select("topic_id, stance, summary, body_markdown").Where("topic_id IN ?", ids).Order("created_at ASC, id ASC").Find(&rows).Error
+	for _, row := range rows {
+		out[row.TopicID] = append(out[row.TopicID], domain.CollabEntry{Stance: row.Stance, Summary: row.Summary, BodyMarkdown: row.BodyMarkdown})
+	}
+	return out, err
+}
+
+// CollabMatchingEntryTopics prefilters discussion-only hits without fetching
+// entry bodies for every topic. The caller applies the full textmatch score.
+func (r *CollabRepo) CollabMatchingEntryTopics(ids, tokens []string, limit int) ([]string, error) {
+	if len(ids) == 0 || len(tokens) == 0 || limit <= 0 {
+		return nil, nil
+	}
+	predicates := make([]string, 0, len(tokens))
+	args := make([]any, 0, len(tokens)*2)
+	for _, token := range tokens {
+		predicates = append(predicates, "INSTR(LOWER(summary), ?) > 0 OR INSTR(LOWER(body_markdown), ?) > 0")
+		args = append(args, token, token)
+	}
+	var hits []string
+	err := r.DB.Model(&collabEntryRow{}).Where("topic_id IN ?", ids).Where(strings.Join(predicates, " OR "), args...).Group("topic_id").Order("MAX(updated_at) DESC, topic_id").Limit(limit).Pluck("topic_id", &hits).Error
+	return hits, err
 }

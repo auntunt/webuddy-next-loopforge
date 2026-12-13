@@ -15,6 +15,7 @@ import (
 )
 
 type createDeliveryCandidateInput struct {
+	RequestID          string   `json:"requestId,omitempty"`
 	VersionLabel       string   `json:"versionLabel"`       // optional; auto-generated "V{n+1}" if empty
 	CommitOrRef        string   `json:"commitOrRef"`        // required (trimmed)
 	ReviewID           string   `json:"reviewId"`           // optional
@@ -31,6 +32,7 @@ type createDeliveryCandidateInput struct {
 }
 
 type recordAcceptanceInput struct {
+	RequestID   string `json:"requestId,omitempty"`
 	CandidateID string `json:"candidateId"` // required
 	Stage       string `json:"stage"`       // required: tech_ready | business_accepted | returned
 	ActorName   string `json:"actorName"`   // optional; falls back to h.actor(c)
@@ -40,6 +42,8 @@ type recordAcceptanceInput struct {
 }
 
 type deliveryError struct {
+	code    string
+	current *domain.CollabTopic
 	status  int
 	message string
 	unacked int
@@ -58,6 +62,12 @@ func writeDeliveryResult(c *gin.Context, result any, err error) {
 		return
 	}
 	body := gin.H{"error": problem.message}
+	if problem.code != "" {
+		body["code"] = problem.code
+	}
+	if problem.current != nil {
+		body["current"] = problem.current
+	}
 	if problem.unacked > 0 {
 		body["unacknowledgedBlindSpots"] = problem.unacked
 	}
@@ -87,6 +97,7 @@ func (h *collabHandlers) createCandidate(c *gin.Context) {
 		return
 	}
 	v := domain.DeliveryCandidate{
+		RequestID: strings.TrimSpace(in.RequestID), RecordedBy: h.actor(c),
 
 		ID:                 "dc_" + uuid.NewString(),
 		VersionLabel:       strings.TrimSpace(in.VersionLabel),
@@ -115,7 +126,8 @@ func (h *collabHandlers) createCandidate(c *gin.Context) {
 		collabError(c, 400, errors.New("invalid verificationStatus"))
 		return
 	}
-	err := repo.WithCollabTopicLock(h.repo, t.ID, func(tx *repo.Store) error {
+	replay := false
+	err := withCollabWrite(h.repo, t, func(tx *repo.Store, _ domain.CollabTopic) error {
 		entries, err := tx.ListCollabEntries(t.ID)
 		if err != nil {
 			return err
@@ -128,6 +140,11 @@ func (h *collabHandlers) createCandidate(c *gin.Context) {
 			var old domain.DeliveryCandidate
 			if err := json.Unmarshal([]byte(e.MetaJSON), &old); err != nil {
 				return err
+			}
+			if v.RequestID != "" && old.RequestID == v.RequestID {
+				v = old
+				replay = true
+				return nil
 			}
 			existing[e.ID] = old
 			if old.InvalidatedByCandidateID == "" {
@@ -176,6 +193,10 @@ func (h *collabHandlers) createCandidate(c *gin.Context) {
 		}
 		return nil
 	})
+	if replay && err == nil {
+		c.JSON(200, v)
+		return
+	}
 	writeDeliveryResult(c, v, err)
 }
 
@@ -190,6 +211,7 @@ func (h *collabHandlers) recordAcceptance(c *gin.Context) {
 		return
 	}
 	r := domain.AcceptanceReceipt{
+		RequestID: strings.TrimSpace(in.RequestID), RecordedBy: h.actor(c),
 		ID:          "ar_" + uuid.NewString(),
 		CandidateID: strings.TrimSpace(in.CandidateID),
 		Stage:       in.Stage,
@@ -206,7 +228,28 @@ func (h *collabHandlers) recordAcceptance(c *gin.Context) {
 		collabError(c, 400, errors.New("note is required when returning a candidate"))
 		return
 	}
-	err := repo.WithCollabTopicLock(h.repo, t.ID, func(tx *repo.Store) error {
+	replay := false
+	err := withCollabWrite(h.repo, t, func(tx *repo.Store, _ domain.CollabTopic) error {
+		if r.RequestID != "" {
+			entries, err := tx.ListCollabEntries(t.ID)
+			if err != nil {
+				return err
+			}
+			for _, entry := range entries {
+				if entry.Kind != domain.CollabEntryKindAcceptanceReceipt {
+					continue
+				}
+				var old domain.AcceptanceReceipt
+				if err := json.Unmarshal([]byte(entry.MetaJSON), &old); err != nil {
+					return err
+				}
+				if old.RequestID == r.RequestID {
+					r = old
+					replay = true
+					return nil
+				}
+			}
+		}
 		e, ok, err := tx.GetCollabEntry(t.ID, r.CandidateID)
 		if err != nil {
 			return err
@@ -226,6 +269,9 @@ func (h *collabHandlers) recordAcceptance(c *gin.Context) {
 			return &deliveryError{status: 400, message: "invalid env"}
 		}
 		if r.Stage == domain.AcceptanceStageBusinessAccepted {
+			if v.VerificationStatus == domain.VerificationFailed {
+				return &deliveryError{status: 422, code: "candidate_failed", message: "验证失败的候选不能记录业务验收，请登记修复后的新候选"}
+			}
 			if v.InvalidatedByCandidateID != "" {
 				return &deliveryError{status: 409, message: "cannot accept a superseded candidate; verify and accept the current candidate instead"}
 			}
@@ -247,6 +293,10 @@ func (h *collabHandlers) recordAcceptance(c *gin.Context) {
 			BodyMarkdown:  fmt.Sprintf("### %s\n\n%s：%s", summary, r.ActorName, r.Note),
 		}, r)
 	})
+	if replay && err == nil {
+		c.JSON(200, r)
+		return
+	}
 	writeDeliveryResult(c, r, err)
 }
 

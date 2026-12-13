@@ -19,6 +19,11 @@ import (
 
 func collabTestServer(t *testing.T) (http.Handler, *repo.Store) {
 	t.Helper()
+	return collabServerWithDeps(t, &deps{})
+}
+
+func collabServerWithDeps(t *testing.T, d *deps) (http.Handler, *repo.Store) {
+	t.Helper()
 	t.Setenv("WEBUDDY_DATA_DIR", t.TempDir())
 	t.Setenv("AGENTFLOW_AUTH_REQUIRED", "false")
 	store, err := repo.OpenTest()
@@ -26,7 +31,8 @@ func collabTestServer(t *testing.T) (http.Handler, *repo.Store) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { store.Close() })
-	h := &collabHandlers{deps: &deps{repo: store}}
+	d.repo = store
+	h := &collabHandlers{deps: d}
 	r := gin.New()
 	r.POST("/api/collab/kb/search", h.kbSearch)
 	r.POST("/api/collab/orchestrate", h.orchestrate)
@@ -42,6 +48,9 @@ func collabTestServer(t *testing.T) (http.Handler, *repo.Store) {
 	r.POST("/api/collab/topics/:id/entries", h.createEntry)
 	r.PATCH("/api/collab/topics/:id/entries/:entryId", h.editEntry)
 	r.POST("/api/collab/topics/:id/entries/:entryId/build-drop", h.editEntry)
+	r.GET("/api/collab/topics/:id/delivery-sheet", h.deliverySheet)
+	r.POST("/api/collab/topics/:id/candidates", h.createCandidate)
+	r.POST("/api/collab/topics/:id/accept", h.recordAcceptance)
 	return r, store
 }
 func collabRequest(t *testing.T, h http.Handler, method, path string, body any, status int) []byte {

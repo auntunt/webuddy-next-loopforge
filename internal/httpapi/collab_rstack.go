@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"agentflow/internal/domain"
+	"agentflow/internal/repo"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
@@ -57,7 +59,9 @@ func inferModelFamily(model string) string {
 	}
 }
 
-// streamToContentAddressedFile streams r to a SHA256 content-addressed file under blobsDir without buffering the full payload in RAM.
+var collabBlobMu sync.Mutex
+
+// Stage the upload outside the lock. The caller publishes or removes the temporary file.
 func streamToContentAddressedFile(r io.Reader, blobsDir string, maxBytes int64) (storagePath, hexHash, sniffMime string, size int64, headSample []byte, err error) {
 	if err = os.MkdirAll(blobsDir, 0o700); err != nil {
 		return "", "", "", 0, nil, err
@@ -110,17 +114,11 @@ func streamToContentAddressedFile(r io.Reader, blobsDir string, maxBytes int64) 
 		return "", "", "", size, nil, err
 	}
 	hexHash = hex.EncodeToString(hasher.Sum(nil))
-	finalPath := filepath.Join(blobsDir, hexHash)
-	if _, statErr := os.Stat(finalPath); os.IsNotExist(statErr) {
-		if err = os.Rename(tmpPath, finalPath); err != nil {
-			return "", "", "", size, nil, err
-		}
-		cleanupTmp = false
-	}
+	cleanupTmp = false
 	if len(headSample) > 0 {
 		sniffMime = http.DetectContentType(headSample)
 	}
-	return finalPath, hexHash, sniffMime, size, headSample, nil
+	return tmpPath, hexHash, sniffMime, size, headSample, nil
 }
 
 func buildDerivedText(mediaKind, fileName, caption string, sizeBytes int64, headSample []byte) string {
@@ -151,6 +149,10 @@ func buildDerivedText(mediaKind, fileName, caption string, sizeBytes int64, head
 
 func (h *collabHandlers) recordDispatchRun(c *gin.Context) {
 	var in struct {
+		RequestID     string `json:"requestId"`
+		TargetDevice  string `json:"targetDevice"`
+		ThreadID      string `json:"threadId"`
+		InstanceID    string `json:"instanceId"`
 		TopicID       string `json:"topicId"`
 		BuilderModel  string `json:"builderModel"`
 		ReviewerModel string `json:"reviewerModel"`
@@ -165,8 +167,10 @@ func (h *collabHandlers) recordDispatchRun(c *gin.Context) {
 		collabError(c, 400, fmt.Errorf("topicId is required"))
 		return
 	}
-	existing, _ := h.repo.ListCollabDispatchRuns(in.TopicID, 50)
-	attempt := len(existing) + 1
+	t, ok := h.topicByID(c, in.TopicID)
+	if !ok {
+		return
+	}
 	bFam := inferModelFamily(in.BuilderModel)
 	rFam := inferModelFamily(in.ReviewerModel)
 	hetero := rFam != "unknown" && bFam != "unknown" && rFam != bFam
@@ -174,7 +178,8 @@ func (h *collabHandlers) recordDispatchRun(c *gin.Context) {
 	if verdict == "" {
 		verdict = "pending"
 	}
-	run, err := h.repo.CreateCollabDispatchRun(domain.CollabDispatchRun{
+	run := domain.CollabDispatchRun{
+		RequestID: strings.TrimSpace(in.RequestID), TargetDevice: in.TargetDevice, ThreadID: in.ThreadID, InstanceID: in.InstanceID,
 		ID:             "cdr_" + uuid.NewString(),
 		TopicID:        in.TopicID,
 		BuilderModel:   in.BuilderModel,
@@ -182,31 +187,73 @@ func (h *collabHandlers) recordDispatchRun(c *gin.Context) {
 		ReviewerModel:  in.ReviewerModel,
 		ReviewerFamily: rFam,
 		Heterogeneous:  hetero,
-		Attempt:        attempt,
-		Verdict:        verdict,
-		GapTag:         strings.TrimSpace(in.GapTag),
-		CreatedBy:      h.actor(c),
+
+		Verdict:   verdict,
+		GapTag:    strings.TrimSpace(in.GapTag),
+		CreatedBy: h.actor(c),
+	}
+	status := 201
+	err := withCollabWrite(h.repo, t, func(tx *repo.Store, _ domain.CollabTopic) error {
+		if run.RequestID != "" {
+			old, found, err := tx.CollabDispatchByRequest(t.ID, run.RequestID)
+			if err != nil {
+				return err
+			}
+			if found {
+				run = old
+				status = 200
+				return nil
+			}
+		}
+		last, err := tx.MaxCollabDispatchAttempt(t.ID)
+		if err != nil {
+			return err
+		}
+		run.Attempt = last + 1
+		run, err = tx.CreateCollabDispatchRun(run)
+		return err
 	})
 	if err != nil {
-		collabError(c, 500, err)
+		writeDeliveryResult(c, nil, err)
 		return
 	}
-	c.JSON(201, gin.H{"ok": true, "run": run})
+	c.JSON(status, gin.H{"ok": true, "run": run})
 }
 
 func (h *collabHandlers) rstackSummary(c *gin.Context) {
 	topicID := strings.TrimSpace(c.Query("topicId"))
-	runs, err := h.repo.ListCollabDispatchRuns(topicID, 100)
+	var runs []domain.CollabDispatchRun
+	var interventions []domain.CollabIntervention
+	var err error
+	if topicID != "" {
+		if _, ok := h.topicByID(c, topicID); !ok {
+			return
+		}
+	}
+	if topicID == "" && authRequired() && !h.isPlatformAdmin(c.Request) {
+		topics, e := h.repo.CollabTopicDigests("")
+		if e != nil {
+			collabError(c, 500, e)
+			return
+		}
+		var ids []string
+		for _, t := range h.readableTopics(c, topics) {
+			ids = append(ids, t.ID)
+		}
+		runs, err = h.repo.ListCollabDispatchRunsForTopics(ids, 100)
+		if err == nil {
+			interventions, err = h.repo.ListCollabInterventionsForTopics(ids, 100)
+		}
+	} else {
+		runs, err = h.repo.ListCollabDispatchRuns(topicID, 100)
+		if err == nil {
+			interventions, err = h.repo.ListCollabInterventions(topicID, 100)
+		}
+	}
 	if err != nil {
 		collabError(c, 500, err)
 		return
 	}
-	interventions, err := h.repo.ListCollabInterventions(topicID, 100)
-	if err != nil {
-		collabError(c, 500, err)
-		return
-	}
-
 	passedFirst := 0
 	heteroCount := 0
 	for _, r := range runs {

@@ -47,6 +47,8 @@ func IsValidAcceptanceStage(v string) bool {
 
 // DeliveryCandidate is a concrete artifact/version offered for verification & acceptance.
 type DeliveryCandidate struct {
+	RequestID                string    `json:"requestId,omitempty"`
+	RecordedBy               string    `json:"recordedBy,omitempty"`
 	ID                       string    `json:"id"`
 	VersionLabel             string    `json:"versionLabel"`                // e.g. V1, V2, V3
 	CommitOrRef              string    `json:"commitOrRef"`                 // commit SHA, tag, PR ref, or package ref
@@ -67,6 +69,8 @@ type DeliveryCandidate struct {
 
 // AcceptanceReceipt is an append-only signoff or return record bound to a specific candidateId.
 type AcceptanceReceipt struct {
+	RequestID               string    `json:"requestId,omitempty"`
+	RecordedBy              string    `json:"recordedBy,omitempty"`
 	ID                      string    `json:"id"`
 	CandidateID             string    `json:"candidateId"`
 	Stage                   string    `json:"stage"` // tech_ready | business_accepted | returned

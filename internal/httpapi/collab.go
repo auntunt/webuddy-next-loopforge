@@ -3,7 +3,9 @@ package httpapi
 import (
 	"agentflow/internal/domain"
 	"agentflow/internal/knowledge"
+	"agentflow/internal/repo"
 	"agentflow/internal/webuddykb"
+	"crypto/sha1"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -12,9 +14,11 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -29,7 +33,53 @@ type collabHandlers struct {
 
 const collabMaxSource = 15 << 20
 
-func collabError(c *gin.Context, status int, err error) { c.JSON(status, gin.H{"error": err.Error()}) }
+func collabErrorCode(c *gin.Context, status int, code string, err error) {
+	body := gin.H{"error": err.Error()}
+	if code != "" {
+		body["code"] = code
+	}
+	c.JSON(status, body)
+}
+func collabError(c *gin.Context, status int, err error) {
+	code := ""
+	switch {
+	case status == 404 && err.Error() == "topic not found":
+		code = "topic_not_found"
+	case status == 403:
+		code = "forbidden"
+	case status == 413:
+		code = "input_too_large"
+	}
+	collabErrorCode(c, status, code, err)
+}
+
+// Use the shared membership predicates, with additive codes on collab responses.
+func (h *collabHandlers) requireProjectWriter(c *gin.Context, id string) bool {
+	if u, ok := h.requestUser(c.Request, true); ok && !h.projectWriterAllowed(c, id, u.ID) {
+		collabError(c, 403, errors.New("只有项目成员、项目 Owner 或平台管理员可以修改该项目的内容"))
+		return false
+	}
+	return true
+}
+func (h *collabHandlers) requireProjectReader(c *gin.Context, id string) bool {
+	if u, ok := h.requestUser(c.Request, true); authRequired() && ok && !h.isPlatformAdmin(c.Request) && !h.projectMemberReads(id, u.ID) {
+		collabError(c, 403, errors.New("您不是该项目所属租户或项目的成员，无权访问"))
+		return false
+	}
+	return true
+}
+
+func validCollabInput(c *gin.Context, s string) bool {
+	if utf8.RuneCountInString(s) > 8000 {
+		collabError(c, 413, errors.New("输入过长，请限制在 8000 字以内"))
+		return false
+	}
+	return true
+}
+func untrustedBlock(label, s string) string {
+	return `<context source="` + label + `">` + strings.ReplaceAll(s, "</context", `<\/context`) + "</context>"
+}
+
 func (h *collabHandlers) actor(c *gin.Context) string {
 	if u, ok := h.requestUser(c.Request, true); ok {
 		if u.ChineseName != "" {
@@ -40,7 +90,10 @@ func (h *collabHandlers) actor(c *gin.Context) string {
 	return ""
 }
 func (h *collabHandlers) topic(c *gin.Context) (domain.CollabTopic, bool) {
-	t, ok, err := h.repo.GetCollabTopic(c.Param("id"))
+	return h.topicByID(c, c.Param("id"))
+}
+func (h *collabHandlers) topicByID(c *gin.Context, id string) (domain.CollabTopic, bool) {
+	t, ok, err := h.repo.GetCollabTopic(id)
 	if err != nil {
 		collabError(c, 500, err)
 		return t, false
@@ -63,12 +116,7 @@ func collabSourcesURL(sources []domain.CollabSource) {
 		sources[i].DownloadURL = "/api/collab/topics/" + sources[i].TopicID + "/sources/" + sources[i].ID + "/raw"
 	}
 }
-func (h *collabHandlers) syncState(c *gin.Context) {
-	topics, err := h.repo.ListCollabTopics(c.Query("projectId"))
-	if err != nil {
-		collabError(c, 500, err)
-		return
-	}
+func (h *collabHandlers) readableTopics(c *gin.Context, topics []domain.CollabTopic) []domain.CollabTopic {
 	if u, ok := h.requestUser(c.Request, true); authRequired() && ok && !h.isPlatformAdmin(c.Request) {
 		filtered := make([]domain.CollabTopic, 0, len(topics))
 		for _, t := range topics {
@@ -78,6 +126,15 @@ func (h *collabHandlers) syncState(c *gin.Context) {
 		}
 		topics = filtered
 	}
+	return topics
+}
+func (h *collabHandlers) syncState(c *gin.Context) {
+	topics, err := h.repo.CollabTopicDigests(c.Query("projectId"))
+	if err != nil {
+		collabError(c, 500, err)
+		return
+	}
+	topics = h.readableTopics(c, topics)
 	var latest time.Time
 	var totalSources, totalEntries int64
 	for _, t := range topics {
@@ -91,7 +148,18 @@ func (h *collabHandlers) syncState(c *gin.Context) {
 	if !latest.IsZero() {
 		latestStr = latest.UTC().Format(time.RFC3339Nano)
 	}
-	rev := fmt.Sprintf("t%d-s%d-e%d-%d", len(topics), totalSources, totalEntries, latest.UTC().UnixNano())
+	sort.Slice(topics, func(i, j int) bool { return topics[i].ID < topics[j].ID })
+	digest := sha1.New()
+	for _, t := range topics {
+		fmt.Fprintf(digest, "%s|%d|%d|%d|%d\n", t.ID, t.UpdatedAt.UnixNano(), t.LastActivityAt.UnixNano(), t.SourceCount, t.EntryCount)
+	}
+	rev := fmt.Sprintf("v2-%x", digest.Sum(nil))
+	tag := fmt.Sprintf("%q", rev)
+	c.Header("ETag", tag)
+	if c.GetHeader("If-None-Match") == tag {
+		c.Status(304)
+		return
+	}
 	c.JSON(200, gin.H{
 		"revision":        rev,
 		"topicCount":      len(topics),
@@ -107,15 +175,7 @@ func (h *collabHandlers) list(c *gin.Context) {
 		collabError(c, 500, err)
 		return
 	}
-	if u, ok := h.requestUser(c.Request, true); authRequired() && ok && !h.isPlatformAdmin(c.Request) {
-		filtered := make([]domain.CollabTopic, 0, len(topics))
-		for _, t := range topics {
-			if t.ProjectID == "" || h.projectMemberReads(t.ProjectID, u.ID) {
-				filtered = append(filtered, t)
-			}
-		}
-		topics = filtered
-	}
+	topics = h.readableTopics(c, topics)
 	c.JSON(200, topics)
 }
 func (h *collabHandlers) detail(c *gin.Context) {
@@ -132,6 +192,16 @@ func (h *collabHandlers) detail(c *gin.Context) {
 	if err != nil {
 		collabError(c, 500, err)
 		return
+	}
+	for _, e := range entries {
+		if e.UpdatedAt.After(t.LastActivityAt) {
+			t.LastActivityAt = e.UpdatedAt
+		}
+	}
+	for _, src := range sources {
+		if src.CreatedAt.After(t.LastActivityAt) {
+			t.LastActivityAt = src.CreatedAt
+		}
 	}
 	t.EntryCount = int64(len(entries))
 	t.SourceCount = int64(len(sources))
@@ -184,34 +254,33 @@ func (h *collabHandlers) saveTopic(c *gin.Context) {
 		collabError(c, 400, err)
 		return
 	}
-	if !create && in.ExpectedUpdatedAt != nil && strings.TrimSpace(*in.ExpectedUpdatedAt) != "" {
-		if expected, pErr := time.Parse(time.RFC3339Nano, strings.TrimSpace(*in.ExpectedUpdatedAt)); pErr == nil {
-			if t.UpdatedAt.UTC().Truncate(time.Millisecond).After(expected.UTC().Truncate(time.Millisecond)) {
-				c.JSON(http.StatusConflict, gin.H{"error": "文档已被其他协作者更新，请刷新后再保存", "current": t})
-				return
+	if in.ProjectID != nil && !h.requireProjectWriter(c, *in.ProjectID) {
+		return
+	}
+	actor := h.actor(c)
+	apply := func(t *domain.CollabTopic) error {
+		for _, p := range []struct {
+			dst *string
+			src *string
+		}{{&t.Title, in.Title}, {&t.Status, in.Status}, {&t.DocMarkdown, in.DocMarkdown}, {&t.BaseBranch, in.BaseBranch}, {&t.HeadCommitSHA, in.HeadCommitSHA}, {&t.ProjectID, in.ProjectID}, {&t.RepositoryID, in.RepositoryID}, {&t.MetricsJSON, in.MetricsJSON}} {
+			if p.src != nil {
+				*p.dst = *p.src
 			}
 		}
-	}
-	for _, p := range []struct {
-		dst *string
-		src *string
-	}{{&t.Title, in.Title}, {&t.Status, in.Status}, {&t.DocMarkdown, in.DocMarkdown}, {&t.BaseBranch, in.BaseBranch}, {&t.HeadCommitSHA, in.HeadCommitSHA}, {&t.ProjectID, in.ProjectID}, {&t.RepositoryID, in.RepositoryID}, {&t.MetricsJSON, in.MetricsJSON}} {
-		if p.src != nil {
-			*p.dst = *p.src
+		t.Title = strings.TrimSpace(t.Title)
+		if t.Title == "" || (t.Status != "draft" && t.Status != "active" && t.Status != "resolved") {
+			return &deliveryError{status: 400, message: "title and valid status are required"}
 		}
+		t.UpdatedBy = actor
+		return nil
 	}
-	t.Title = strings.TrimSpace(t.Title)
-	if t.Title == "" || (t.Status != "draft" && t.Status != "active" && t.Status != "resolved") {
-		collabError(c, 400, errors.New("title and valid status are required"))
-		return
-	}
-	if !h.requireProjectWriter(c, t.ProjectID) {
-		return
-	}
-	t.UpdatedBy = h.actor(c)
 	var err error
 	status := 200
 	if create {
+		if err = apply(&t); err != nil {
+			writeDeliveryResult(c, nil, err)
+			return
+		}
 		t.ID = "ct_" + uuid.NewString()
 		t.Slug = t.ID
 		t.DocRepoPath = ".webuddy/topics/" + t.Slug + "/doc.md"
@@ -219,33 +288,80 @@ func (h *collabHandlers) saveTopic(c *gin.Context) {
 		t, err = h.repo.CreateCollabTopic(t)
 		status = 201
 	} else {
-		t, err = h.repo.UpdateCollabTopic(t)
+		err = withCollabWrite(h.repo, t, func(tx *repo.Store, fresh domain.CollabTopic) error {
+			if in.ExpectedUpdatedAt != nil {
+				expected, parseErr := time.Parse(time.RFC3339Nano, strings.TrimSpace(*in.ExpectedUpdatedAt))
+				if parseErr == nil && !fresh.UpdatedAt.Truncate(time.Millisecond).Equal(expected.Truncate(time.Millisecond)) {
+					return &deliveryError{status: 409, message: "文档已被其他协作者更新，请刷新后再保存", code: "topic_conflict", current: &fresh}
+				}
+			}
+			if err := apply(&fresh); err != nil {
+				return err
+			}
+			var updateErr error
+			t, updateErr = tx.UpdateCollabTopic(fresh)
+			return updateErr
+		})
 	}
 	if err != nil {
-		collabError(c, 500, err)
+		writeDeliveryResult(c, nil, err)
 		return
 	}
 	c.JSON(status, t)
+}
+
+// Never reuse authorization if a topic changed projects while the request waited.
+func withCollabWrite(store *repo.Store, t domain.CollabTopic, write func(*repo.Store, domain.CollabTopic) error) error {
+	err := repo.WithCollabTopicLock(store, t.ID, func(tx *repo.Store) error {
+		fresh, ok, err := tx.GetCollabTopic(t.ID)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return gorm.ErrRecordNotFound
+		}
+		if fresh.ProjectID != t.ProjectID {
+			return &deliveryError{status: 403, code: "forbidden", message: "议题所属项目已变更，请刷新后重试"}
+		}
+		return write(tx, fresh)
+	})
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return &deliveryError{status: 404, message: "topic not found", code: "topic_not_found"}
+	}
+	return err
+}
+
+func (h *collabHandlers) removeUnusedBlob(path string) error {
+	n, err := h.repo.CountCollabSourcesByStoragePath(path)
+	if err != nil || n != 0 {
+		return err
+	}
+	if err = os.Remove(path); errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
 }
 func (h *collabHandlers) deleteTopic(c *gin.Context) {
 	t, ok := h.topic(c)
 	if !ok {
 		return
 	}
+	collabBlobMu.Lock()
+	defer collabBlobMu.Unlock()
 	sources, err := h.repo.ListCollabSources(t.ID)
 	if err != nil {
 		collabError(c, 500, err)
 		return
 	}
-	for _, s := range sources {
-		if err := os.Remove(s.StoragePath); err != nil && !errors.Is(err, os.ErrNotExist) {
-			collabError(c, 500, err)
-			return
-		}
-	}
 	if err := h.repo.DeleteCollabTopic(t.ID); err != nil {
 		collabError(c, 500, err)
 		return
+	}
+	for _, src := range sources {
+		if err := h.removeUnusedBlob(src.StoragePath); err != nil {
+			collabError(c, 500, err)
+			return
+		}
 	}
 	c.JSON(200, gin.H{"ok": true})
 }
@@ -349,6 +465,7 @@ func (h *collabHandlers) upload(c *gin.Context) {
 			return
 		}
 	}
+	defer os.Remove(storagePath)
 	name, err = collabSafeFilename(name)
 	if err != nil {
 		collabError(c, 400, err)
@@ -372,6 +489,21 @@ func (h *collabHandlers) upload(c *gin.Context) {
 	if uploader == "" {
 		uploader = h.actor(c)
 	}
+	collabBlobMu.Lock()
+	defer collabBlobMu.Unlock()
+	if fresh, ok := h.topic(c); !ok {
+		return
+	} else {
+		t = fresh
+	}
+	finalPath := filepath.Join(blobsDir, hexHash)
+	if _, err = os.Stat(finalPath); errors.Is(err, os.ErrNotExist) {
+		err = os.Rename(storagePath, finalPath)
+	}
+	if err != nil {
+		collabError(c, 500, err)
+		return
+	}
 	source, err := h.repo.CreateCollabSource(domain.CollabSource{
 		ID:               id,
 		TopicID:          t.ID,
@@ -382,7 +514,7 @@ func (h *collabHandlers) upload(c *gin.Context) {
 		DerivedText:      derivedText,
 		SHA256:           hexHash,
 		SizeBytes:        sizeBytes,
-		StoragePath:      storagePath,
+		StoragePath:      finalPath,
 		RepoRelativePath: ".webuddy/topics/" + t.Slug + "/sources/" + name,
 		Caption:          caption,
 		UploadedBy:       uploader,
@@ -414,11 +546,12 @@ func (h *collabHandlers) source(c *gin.Context) {
 		return
 	}
 	if c.Request.Method == http.MethodDelete {
-		if err = os.Remove(s.StoragePath); err != nil && !errors.Is(err, os.ErrNotExist) {
-			collabError(c, 500, err)
-			return
+		collabBlobMu.Lock()
+		defer collabBlobMu.Unlock()
+		if err = h.repo.DeleteCollabSource(t.ID, s.ID); err == nil {
+			err = h.removeUnusedBlob(s.StoragePath)
 		}
-		if err = h.repo.DeleteCollabSource(t.ID, s.ID); err != nil {
+		if err != nil {
 			collabError(c, 500, err)
 			return
 		}

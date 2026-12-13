@@ -7,24 +7,25 @@ import (
 )
 
 type CollabTopic struct {
-	ID            string    `json:"id"`
-	ProjectID     string    `json:"projectId"`
-	RepositoryID  string    `json:"repositoryId"`
-	Slug          string    `json:"slug"`
-	Title         string    `json:"title"`
-	Status        string    `json:"status"`
-	DocMarkdown   string    `json:"docMarkdown"`
-	BaseBranch    string    `json:"baseBranch"`
-	HeadCommitSHA string    `json:"headCommitSha"`
-	DocRepoPath   string    `json:"docRepoPath"`
-	MetricsJSON   string    `json:"metricsJson,omitempty"`
-	CreatedBy     string    `json:"createdBy"`
-	UpdatedBy     string    `json:"updatedBy"`
-	CreatedAt     time.Time `json:"createdAt"`
-	UpdatedAt     time.Time `json:"updatedAt"`
-	SourceCount   int64     `json:"sourceCount"`
-	EntryCount    int64     `json:"entryCount"`
-	AuditCount    int64     `json:"auditCount"`
+	LastActivityAt time.Time `json:"lastActivityAt,omitempty"`
+	ID             string    `json:"id"`
+	ProjectID      string    `json:"projectId"`
+	RepositoryID   string    `json:"repositoryId"`
+	Slug           string    `json:"slug"`
+	Title          string    `json:"title"`
+	Status         string    `json:"status"`
+	DocMarkdown    string    `json:"docMarkdown"`
+	BaseBranch     string    `json:"baseBranch"`
+	HeadCommitSHA  string    `json:"headCommitSha"`
+	DocRepoPath    string    `json:"docRepoPath"`
+	MetricsJSON    string    `json:"metricsJson,omitempty"`
+	CreatedBy      string    `json:"createdBy"`
+	UpdatedBy      string    `json:"updatedBy"`
+	CreatedAt      time.Time `json:"createdAt"`
+	UpdatedAt      time.Time `json:"updatedAt"`
+	SourceCount    int64     `json:"sourceCount"`
+	EntryCount     int64     `json:"entryCount"`
+	AuditCount     int64     `json:"auditCount"`
 }
 
 type CollabSource struct {
@@ -47,6 +48,11 @@ type CollabSource struct {
 
 // CollabDispatchRun records rstack-inspired agent-lead handoff & heterogeneous review telemetry.
 type CollabDispatchRun struct {
+	RequestID    string `json:"requestId,omitempty"`
+	TargetDevice string `json:"targetDevice,omitempty"`
+	InstanceID   string `json:"instanceId,omitempty"`
+	ThreadID     string `json:"threadId,omitempty"`
+
 	ID             string    `json:"id"`
 	TopicID        string    `json:"topicId"`
 	BuilderModel   string    `json:"builderModel"`

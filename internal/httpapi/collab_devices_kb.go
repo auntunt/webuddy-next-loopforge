@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"agentflow/internal/textmatch"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -8,8 +9,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
-	"unicode/utf8"
 
 	"agentflow/internal/domain"
 	"agentflow/internal/knowledge"
@@ -95,7 +96,7 @@ func (h *collabHandlers) devices(c *gin.Context) {
 		runners := domain.PublicRunners(h.repo.Runners())
 		for _, r := range runners {
 			online := strings.EqualFold(strings.TrimSpace(r.Status), "online")
-			if online && r.LastSeenAt != nil && time.Since(*r.LastSeenAt) > 5*time.Minute {
+			if online && r.LastSeenAt != nil && time.Since(*r.LastSeenAt) > runnerOfflineThreshold {
 				online = false
 			}
 			status := "offline"
@@ -181,6 +182,9 @@ func (h *collabHandlers) kbDocument(c *gin.Context) {
 	source := strings.TrimSpace(c.Query("source"))
 	docPath := strings.TrimSpace(c.Query("path"))
 	projectID := strings.TrimSpace(c.Query("projectId"))
+	if projectID != "" && !h.requireProjectReader(c, projectID) {
+		return
+	}
 	if docPath == "" {
 		collabError(c, 400, fmt.Errorf("path is required"))
 		return
@@ -221,6 +225,9 @@ func (h *collabHandlers) kbDocument(c *gin.Context) {
 	// 2. Topic consensus document
 	if source == "collab-topic" && h.repo != nil {
 		if t, ok, err := h.repo.GetCollabTopic(docPath); err == nil && ok {
+			if t.ProjectID != "" && !h.requireProjectReader(c, t.ProjectID) {
+				return
+			}
 			c.JSON(200, gin.H{
 				"ok":      true,
 				"source":  source,
@@ -290,7 +297,12 @@ func (h *collabHandlers) searchDualKB(ctx context.Context, query, projectID, rep
 	totalIndexed := 0
 	qLower := strings.ToLower(strings.TrimSpace(query))
 
-	addItem := func(item collabKBSearchItem) {
+	type candidate struct {
+		item            collabKBSearchItem
+		score, priority int
+	}
+	var candidates []candidate
+	addItem := func(item collabKBSearchItem, priority, score int) {
 		if scope.forPolish {
 			switch item.Kind {
 			case "human_doc", "team_rule", "code_ref", "topic_doc":
@@ -301,22 +313,13 @@ func (h *collabHandlers) searchDualKB(ctx context.Context, query, projectID, rep
 				return
 			}
 		}
-		key := item.Source + "::" + item.Path
-		if _, dup := seen[key]; dup {
-			return
-		}
-		seen[key] = struct{}{}
-		results = append(results, item)
+		candidates = append(candidates, candidate{item, score, priority})
 	}
-
 	// 1. Upstream Webuddy Human Knowledge Base (internal/knowledge)
 	if h.knowSvc != nil && qLower != "" {
 		if out, err := h.knowSvc.Search(ctx, projectID, query, nil); err == nil {
 			totalIndexed += len(out.Result.Results)
 			for _, hit := range out.Result.Results {
-				if len(results) >= limit {
-					break
-				}
 				kind := "human_doc"
 				audience := "both"
 				if strings.Contains(strings.ToLower(hit.Path), "rule") || strings.Contains(hit.Title, "规范") || strings.Contains(hit.Title, "规则") {
@@ -331,45 +334,19 @@ func (h *collabHandlers) searchDualKB(ctx context.Context, query, projectID, rep
 					Path:     hit.Path,
 					Snippet:  truncateText(strings.TrimSpace(hit.Snippet), 160),
 					Reason:   "命中团队人类知识库",
-				})
+				}, 0, scoreTextMatch(qLower, hit.Title, hit.Path, hit.Snippet))
 			}
 		}
 	}
 
 	// 2. Local Team Git-MD KB directory (human-readable markdown docs + team rules)
 	if root := resolveTeamKBDir(); root != "" {
-		type scoredDoc struct {
-			item  collabKBSearchItem
-			score int
-		}
-		var scored []scoredDoc
-		_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
-			if err != nil {
-				return nil
-			}
-			if d.IsDir() {
-				if strings.HasPrefix(d.Name(), ".") || d.Name() == "node_modules" {
-					return filepath.SkipDir
-				}
-				return nil
-			}
-			if !strings.HasSuffix(strings.ToLower(d.Name()), ".md") {
-				return nil
-			}
+		for _, doc := range teamKBDocs(root) {
 			totalIndexed++
-			rel, err := filepath.Rel(root, p)
-			if err != nil {
-				return nil
-			}
-			raw, err := os.ReadFile(p)
-			if err != nil {
-				return nil
-			}
-			text := string(raw)
-			title := extractMarkdownTitle(rel, text)
+			rel, title, text := doc.rel, doc.title, doc.text
 			score := scoreTextMatch(qLower, title, rel, text)
-			if qLower != "" && score == 0 {
-				return nil
+			if score == 0 {
+				continue
 			}
 			kind := "human_doc"
 			audience := "both"
@@ -377,53 +354,65 @@ func (h *collabHandlers) searchDualKB(ctx context.Context, query, projectID, rep
 			if strings.Contains(relLower, "rule") || strings.Contains(relLower, "convention") || strings.Contains(title, "规范") || strings.Contains(title, "红线") {
 				kind = "team_rule"
 			}
-			info, _ := d.Info()
-			updated := ""
-			if info != nil {
-				updated = info.ModTime().UTC().Format(time.RFC3339)
-			}
-			scored = append(scored, scoredDoc{
-				score: score,
-				item: collabKBSearchItem{
-					ID:        "local-kb:" + rel,
-					Title:     title,
-					Kind:      kind,
-					Audience:  audience,
-					Source:    "local-team-kb",
-					Path:      filepath.ToSlash(rel),
-					Snippet:   extractMatchSnippet(text, qLower, 150),
-					Reason:    matchReasonLabel(kind, qLower),
-					UpdatedAt: updated,
-				},
-			})
-			return nil
-		})
-		sort.Slice(scored, func(i, j int) bool { return scored[i].score > scored[j].score })
-		for _, s := range scored {
-			if len(results) >= limit {
-				break
-			}
-			addItem(s.item)
+			updated := doc.mod.UTC().Format(time.RFC3339)
+			addItem(collabKBSearchItem{
+				ID:        "local-kb:" + rel,
+				Title:     title,
+				Kind:      kind,
+				Audience:  audience,
+				Source:    "local-team-kb",
+				Path:      filepath.ToSlash(rel),
+				Snippet:   extractMatchSnippet(text, qLower, 150),
+				Reason:    matchReasonLabel(kind, qLower),
+				UpdatedAt: updated,
+			}, 1, score)
 		}
 	}
-
 	// 3. Search discussions too, but only inject confirmed material into prompts.
 	if h.repo != nil {
 		if topics, err := h.repo.ListCollabTopics(projectID); err == nil {
+			var ids, discussionOnly []string
+			visible := topics[:0]
+			scores := make(map[string]int)
 			for _, t := range topics {
 				if t.ProjectID != "" && scope.canRead != nil && !scope.canRead(t.ProjectID) {
 					continue
 				}
 				totalIndexed++
-				if len(results) >= limit || t.ID == scope.excludeTopic {
+				if t.ID == scope.excludeTopic {
 					continue
 				}
-				var entries []domain.CollabEntry
-				if t.EntryCount > 0 {
-					entries, err = h.repo.ListCollabEntries(t.ID)
-					if err != nil {
-						continue
-					}
+				visible = append(visible, t)
+				scores[t.ID] = scoreTextMatch(qLower, t.Title, t.DocMarkdown)
+				if t.EntryCount == 0 {
+					continue
+				}
+				if scores[t.ID] > 0 {
+					ids = append(ids, t.ID)
+				} else {
+					discussionOnly = append(discussionOnly, t.ID)
+				}
+			}
+			// Spend the consensus lookup budget on the strongest document matches first.
+			sort.SliceStable(ids, func(i, j int) bool { return scores[ids[i]] > scores[ids[j]] })
+			budget := 3 * limit
+			if len(ids) > budget {
+				ids = ids[:budget]
+			}
+			if len(discussionOnly) > 0 && len(ids) < budget {
+				tokens := textmatch.Tokens(qLower)
+				if len(tokens) == 0 {
+					tokens = []string{qLower}
+				}
+				if hits, err := h.repo.CollabMatchingEntryTopics(discussionOnly, tokens, budget-len(ids)); err == nil {
+					ids = append(ids, hits...)
+				}
+			}
+			byTopic, entryErr := h.repo.CollabSearchEntries(ids)
+			for _, t := range visible {
+				entries, loaded := byTopic[t.ID]
+				if t.EntryCount > 0 && (!loaded || entryErr != nil) {
+					continue
 				}
 				decision, open := collabConsensus(t, entries)
 				kind, reason := "topic_draft", "讨论中（未拍板）"
@@ -434,23 +423,23 @@ func (h *collabHandlers) searchDualKB(ctx context.Context, query, projectID, rep
 					kind, reason = "topic_doc", "已确认共识"
 				}
 				text := t.DocMarkdown
-				matched := scoreTextMatch(qLower, t.Title, text) > 0
+				score := scores[t.ID]
 				if scope.forPolish && decision >= 0 {
 					// A decision can supersede the original proposal in the topic body.
 					e := entries[decision]
 					text = e.Summary + " " + e.BodyMarkdown
-					matched = matched || scoreTextMatch(qLower, text) > 0
+					score = max(score, scoreTextMatch(qLower, t.Title, text))
 				} else if !scope.forPolish && qLower != "" {
 					for i := len(entries) - 1; i >= 0; i-- {
 						e := entries[i]
 						if scoreTextMatch(qLower, e.Summary, e.BodyMarkdown) > 0 {
 							text = e.Summary + " " + e.BodyMarkdown
-							matched = true
+							score = max(score, scoreTextMatch(qLower, t.Title, text))
 							break
 						}
 					}
 				}
-				if !matched {
+				if score == 0 {
 					continue
 				}
 				addItem(collabKBSearchItem{
@@ -463,15 +452,25 @@ func (h *collabHandlers) searchDualKB(ctx context.Context, query, projectID, rep
 					Snippet:   extractMatchSnippet(text, qLower, 140),
 					Reason:    reason,
 					UpdatedAt: t.UpdatedAt.UTC().Format(time.RFC3339),
-				})
+				}, 2, score)
 			}
 		}
 	}
 
 	// 4. Webuddy Code Knowledge Graph (internal/webuddykb) when repoPath & query are provided
-	beforeCode := len(results)
-	if h.codeKB != nil && repoPath != "" && qLower != "" && len(results) < limit {
-		if raw, err := h.codeKB.Search(ctx, repoPath, query, 3); err == nil && len(raw) > 0 {
+	if h.codeKB != nil && repoPath != "" && qLower != "" {
+		result := make(chan json.RawMessage, 1)
+		go func() {
+			searchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
+			defer cancel()
+			raw, err := h.codeKB.Search(searchCtx, repoPath, query, 3)
+			if err != nil {
+				raw = nil
+			}
+			result <- raw
+		}()
+		select {
+		case raw := <-result:
 			var parsed struct {
 				Results []struct {
 					Path    string `json:"path"`
@@ -482,9 +481,6 @@ func (h *collabHandlers) searchDualKB(ctx context.Context, query, projectID, rep
 			if json.Unmarshal(raw, &parsed) == nil {
 				totalIndexed += len(parsed.Results)
 				for _, r := range parsed.Results {
-					if len(results) >= limit {
-						break
-					}
 					addItem(collabKBSearchItem{
 						ID:       "code-kb:" + r.Path,
 						Title:    nonEmptyStr(r.Title, filepath.Base(r.Path)),
@@ -494,20 +490,37 @@ func (h *collabHandlers) searchDualKB(ctx context.Context, query, projectID, rep
 						Path:     r.Path,
 						Snippet:  truncateText(strings.TrimSpace(r.Snippet), 140),
 						Reason:   "命中代码知识图谱",
-					})
+					}, 3, scoreTextMatch(qLower, r.Title, r.Path, r.Snippet))
 				}
 			}
+		case <-ctx.Done():
+		case <-time.After(3 * time.Second):
 		}
 	}
-
-	if repoPath != "" && qLower != "" && len(results) == beforeCode && len(results) < limit {
+	if repoPath != "" && qLower != "" {
 		items, scanned := searchCollabFiles(ctx, repoPath, qLower)
 		totalIndexed += scanned
 		for _, item := range items {
-			if len(results) >= limit {
-				break
-			}
-			addItem(item)
+			addItem(item, 4, scoreTextMatch(qLower, item.Title, item.Path, item.Snippet))
+		}
+	}
+	sort.SliceStable(candidates, func(i, j int) bool {
+		a, b := candidates[i], candidates[j]
+		if a.score != b.score {
+			return a.score > b.score
+		}
+		return a.priority < b.priority
+	})
+	for _, hit := range candidates {
+		item := hit.item
+		key := item.Source + "::" + item.Path
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		results = append(results, item)
+		if len(results) == limit {
+			break
 		}
 	}
 	return results, totalIndexed
@@ -546,59 +559,67 @@ func extractMarkdownTitle(relPath, content string) string {
 	return strings.TrimSuffix(base, filepath.Ext(base))
 }
 
-func scoreTextMatch(qLower string, fields ...string) int {
-	if qLower == "" {
-		return 1
-	}
-	tokens := strings.Fields(qLower)
-	if len(tokens) == 0 {
-		tokens = []string{qLower}
-	}
-	score := 0
-	for idx, field := range fields {
-		fLower := strings.ToLower(field)
-		weight := 1
-		if idx == 0 {
-			weight = 3
-		}
-		if strings.Contains(fLower, qLower) {
-			score += 4 * weight
-		}
-		for _, tok := range tokens {
-			if len([]rune(tok)) >= 2 && strings.Contains(fLower, tok) {
-				score += weight
-			}
-		}
-	}
-	return score
+func scoreTextMatch(q string, fields ...string) int { return textmatch.Score(q, fields...) }
+func extractMatchSnippet(text, q string, maxRunes int) string {
+	return textmatch.Snippet(text, q, maxRunes)
 }
 
-func extractMatchSnippet(text, qLower string, maxRunes int) string {
-	cleaned := strings.Join(strings.Fields(text), " ")
-	if cleaned == "" {
-		return ""
-	}
-	if qLower != "" {
-		lower := strings.ToLower(cleaned)
-		idx := strings.Index(lower, qLower)
-		if idx < 0 {
-			for _, token := range strings.Fields(qLower) {
-				if utf8.RuneCountInString(token) >= 2 {
-					idx = strings.Index(lower, token)
-					if idx >= 0 {
-						break
-					}
-				}
-			}
+type teamKBDoc struct {
+	mod              time.Time
+	size             int64
+	rel, title, text string
+}
+
+var teamKBCache struct {
+	mu    sync.RWMutex
+	files map[string]teamKBDoc
+}
+
+// Publish a complete snapshot so deleted documents disappear on the next walk.
+func teamKBDocs(root string) []teamKBDoc {
+	teamKBCache.mu.RLock()
+	previous := teamKBCache.files
+	teamKBCache.mu.RUnlock()
+	next := make(map[string]teamKBDoc)
+	var docs []teamKBDoc
+	_ = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
 		}
-		if idx > 0 {
-			start := utf8.RuneCountInString(lower[:idx]) - 24
-			if start > 0 {
-				cleaned = "…" + string([]rune(cleaned)[start:])
+		if d.IsDir() {
+			if path != root && (strings.HasPrefix(d.Name(), ".") || d.Name() == "node_modules") {
+				return filepath.SkipDir
 			}
+			return nil
 		}
-	}
-	return truncateText(cleaned, maxRunes)
+		if !d.Type().IsRegular() || !strings.EqualFold(filepath.Ext(path), ".md") {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil || info.Size() > 1<<20 {
+			return nil
+		}
+		doc, ok := previous[path]
+		if !ok || doc.size != info.Size() || !doc.mod.Equal(info.ModTime()) {
+			rel, err := filepath.Rel(root, path)
+			if err != nil {
+				return nil
+			}
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				return nil
+			}
+			text := string(raw)
+			doc = teamKBDoc{mod: info.ModTime(), size: info.Size(), rel: rel, title: extractMarkdownTitle(rel, text), text: text}
+		}
+		next[path] = doc
+		docs = append(docs, doc)
+		return nil
+	})
+	teamKBCache.mu.Lock()
+	teamKBCache.files = next
+	teamKBCache.mu.Unlock()
+	return docs
 }
 
 func matchReasonLabel(kind, qLower string) string {
