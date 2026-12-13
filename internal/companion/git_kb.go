@@ -318,6 +318,7 @@ func (s GitKBStore) Publish(ctx context.Context, req GitKBPublishRequest) (*GitK
 			return nil, err
 		}
 	}
+	skipWrite, skipCommit := false, false
 	if raw, err := os.ReadFile(path); err == nil {
 		_, body, hasFront := strings.Cut(string(raw), "\n---\n")
 		if !hasFront {
@@ -325,52 +326,65 @@ func (s GitKBStore) Publish(ctx context.Context, req GitKBPublishRequest) (*GitK
 		}
 		if strings.TrimSpace(body) == strings.TrimSpace("# "+title+"\n\n"+content) {
 			res := &GitKBPublishResult{FilePath: path, RelativePath: rel, Deduplicated: true}
-			if _, err := os.Stat(filepath.Join(root, ".git")); err == nil {
+			if _, err := os.Stat(filepath.Join(root, ".git")); err != nil {
+				return res, nil
+			}
+			pending, _ := gitOutput(ctx, root, "status", "--porcelain", "--", rel)
+			ahead, aheadErr := gitOutput(ctx, root, "rev-list", "--count", "@{u}..HEAD")
+			nothingLeft := strings.TrimSpace(pending) == "" && (!req.Push || (aheadErr == nil && strings.TrimSpace(ahead) == "0"))
+			if !req.Commit || nothingLeft {
 				branch, _ := gitOutput(ctx, root, "branch", "--show-current")
 				sha, _ := gitOutput(ctx, root, "log", "-1", "--format=%H", "--", rel)
 				res.Branch, res.CommitSHA = strings.TrimSpace(branch), strings.TrimSpace(sha)
+				return res, nil
 			}
-			return res, nil
+			skipWrite = true
+			skipCommit = strings.TrimSpace(pending) == ""
+		} else {
+			rel = fmt.Sprintf("%s/%s-%x.md", category, slug, time.Now().UnixNano())
+			path = filepath.Join(root, filepath.FromSlash(rel))
 		}
-		rel = fmt.Sprintf("%s/%s-%x.md", category, slug, time.Now().UnixNano())
-		path = filepath.Join(root, filepath.FromSlash(rel))
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return nil, err
+	if !skipWrite {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			return nil, err
+		}
+		tags := make([]string, len(req.Tags))
+		for i, tag := range req.Tags {
+			tags[i] = redactSecrets(tag)
+		}
+		front, err := yaml.Marshal(gitKBMetadata{Title: title, Category: category, Summary: summary, Tags: tags, UpdatedAt: time.Now().UTC().Format(time.RFC3339Nano)})
+		if err != nil {
+			return nil, err
+		}
+		if err := writeFileAtomic(path, []byte("---\n"+string(front)+"---\n\n# "+title+"\n\n"+content+"\n"), 0o644); err != nil {
+			return nil, err
+		}
 	}
-	tags := make([]string, len(req.Tags))
-	for i, tag := range req.Tags {
-		tags[i] = redactSecrets(tag)
-	}
-	front, err := yaml.Marshal(gitKBMetadata{Title: title, Category: category, Summary: summary, Tags: tags, UpdatedAt: time.Now().UTC().Format(time.RFC3339Nano)})
-	if err != nil {
-		return nil, err
-	}
-	if err := writeFileAtomic(path, []byte("---\n"+string(front)+"---\n\n# "+title+"\n\n"+content+"\n"), 0o644); err != nil {
-		return nil, err
-	}
-	res := &GitKBPublishResult{FilePath: path, RelativePath: rel}
+	res := &GitKBPublishResult{FilePath: path, RelativePath: rel, Deduplicated: skipWrite}
 	if _, err := os.Stat(filepath.Join(root, ".git")); err == nil {
 		if req.Commit {
-			for _, identity := range [][2]string{{"user.name", "Webuddy Companion"}, {"user.email", "webuddy-companion@localhost"}} {
-				if value, err := gitOutput(ctx, root, "config", identity[0]); err != nil || strings.TrimSpace(value) == "" {
-					if err := runGit(ctx, root, "config", "--local", identity[0], identity[1]); err != nil {
+			if !skipCommit {
+				for _, identity := range [][2]string{{"user.name", "Webuddy Companion"}, {"user.email", "webuddy-companion@localhost"}} {
+					if value, err := gitOutput(ctx, root, "config", identity[0]); err != nil || strings.TrimSpace(value) == "" {
+						if err := runGit(ctx, root, "config", "--local", identity[0], identity[1]); err != nil {
+							return nil, err
+						}
+					}
+				}
+				if req.CreateBranch {
+					if err := runGit(ctx, root, "checkout", "-b", fmt.Sprintf("kb/%s-%d", slug, time.Now().UnixNano()), "HEAD"); err != nil {
 						return nil, err
 					}
 				}
-			}
-			if req.CreateBranch {
-				if err := runGit(ctx, root, "checkout", "-b", fmt.Sprintf("kb/%s-%d", slug, time.Now().UnixNano()), "HEAD"); err != nil {
+				if err := runGit(ctx, root, "add", "--", rel); err != nil {
 					return nil, err
 				}
-			}
-			if err := runGit(ctx, root, "add", "--", rel); err != nil {
-				return nil, err
-			}
-			if err := runGit(ctx, root, "commit", "--only", "-m", "kb: "+title, "--", rel); err != nil {
-				return nil, err
+				if err := runGit(ctx, root, "commit", "--only", "-m", "kb: "+title, "--", rel); err != nil {
+					return nil, err
+				}
 			}
 			sha, err := gitOutput(ctx, root, "rev-parse", "HEAD")
 			if err != nil {

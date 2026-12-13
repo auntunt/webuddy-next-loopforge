@@ -47,7 +47,7 @@ func NewClient(baseURL, token string) *Client {
 		states:  make(map[string]syncCacheEntry),
 		baseURL: strings.TrimRight(strings.TrimSpace(baseURL), "/"),
 		token:   strings.TrimSpace(token),
-		http:    &http.Client{Transport: apiTransport, Timeout: 15 * time.Second},
+		http:    &http.Client{Transport: apiTransport, Timeout: 25 * time.Second},
 	}
 }
 

@@ -146,7 +146,7 @@ func validateConfig(cfg Config) error {
 	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" {
 		return errServerURL
 	}
-	if cfg.GitKBRepoURL != "" && !supportedCloneURL(cfg.GitKBRepoURL) {
+	if cfg.GitKBRepoURL != "" && !supportedCloneURL(cfg.GitKBRepoURL) && !filepath.IsAbs(cfg.GitKBRepoURL) {
 		return errGitURL
 	}
 	return nil

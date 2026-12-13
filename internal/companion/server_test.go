@@ -302,9 +302,9 @@ func TestServerGitKBAndWorkspaceEndpoints(t *testing.T) {
 	call("POST", "/api/risk-check", map[string]string{"worktreeId": entry.ID}, 200)
 	call("POST", "/api/worktrees/"+entry.ID+"/risk-check", nil, 200)
 	// A listing failure is a warning; other KB sources still remain available.
-	call("PUT", "/api/config", map[string]string{"gitKbRepoUrl": "file:///nonexistent/kb.git", "gitKbLocalPath": filepath.Join(workspace, "README.md")}, 200)
+	call("PUT", "/api/config", map[string]string{"gitKbRepoUrl": "/nonexistent/kb.git", "gitKbLocalPath": filepath.Join(workspace, "README.md")}, 200)
 	loaded, err = LoadConfig()
-	if err != nil || loaded.GitKBRepoURL != "file:///nonexistent/kb.git" {
+	if err != nil || loaded.GitKBRepoURL != "/nonexistent/kb.git" {
 		t.Fatalf("repo URL persistence: %+v %v", loaded, err)
 	}
 	if err := json.Unmarshal(call("GET", "/api/kb", nil, 200), &kb); err != nil {

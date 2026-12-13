@@ -560,6 +560,27 @@ func supportedCloneURL(raw string) bool {
 	return false
 }
 
+func isNetworkGit(args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	switch args[0] {
+	case "clone", "fetch", "pull", "push", "ls-remote":
+		return true
+	}
+	return false
+}
+
+func hasSSHCommand(ctx context.Context, dir string) bool {
+	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	c := exec.CommandContext(probeCtx, "git", "config", "--get", "core.sshCommand")
+	c.Dir = dir
+	c.WaitDelay = 200 * time.Millisecond
+	out, err := c.Output()
+	return err == nil && len(bytes.TrimSpace(out)) > 0
+}
+
 func gitCommand(ctx context.Context, dir string, args ...string) (*exec.Cmd, context.CancelFunc) {
 	cancel := context.CancelFunc(func() {})
 	if _, ok := ctx.Deadline(); !ok {
@@ -576,7 +597,7 @@ func gitCommand(ctx context.Context, dir string, args ...string) (*exec.Cmd, con
 	cmd.Dir = dir
 	cmd.WaitDelay = 3 * time.Second
 	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GCM_INTERACTIVE=never")
-	if os.Getenv("GIT_SSH_COMMAND") == "" {
+	if os.Getenv("GIT_SSH_COMMAND") == "" && os.Getenv("GIT_SSH") == "" && isNetworkGit(args) && !hasSSHCommand(ctx, dir) {
 		cmd.Env = append(cmd.Env, "GIT_SSH_COMMAND=ssh -o BatchMode=yes -o ConnectTimeout=15")
 	}
 	return cmd, cancel

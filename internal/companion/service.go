@@ -2,6 +2,7 @@ package companion
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -97,7 +98,8 @@ func (s *Service) API() *Client {
 func (s *Service) UpdateConfig(next Config) error {
 	s.saveMu.Lock()
 	defer s.saveMu.Unlock()
-	if err := validateConfig(next); err != nil {
+	prev := s.Config()
+	if err := validateConfig(next); err != nil && !(errors.Is(err, errGitURL) && next.GitKBRepoURL == prev.GitKBRepoURL) {
 		return err
 	}
 	normalizeConfig(&next)

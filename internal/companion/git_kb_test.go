@@ -301,3 +301,50 @@ func TestGitKBPublishDedup(t *testing.T) {
 		t.Fatalf("%v %v", files, err)
 	}
 }
+
+func TestGitKBPublishDedupRetriesUnpushedCommit(t *testing.T) {
+	ctx := t.Context()
+	remote := filepath.Join(t.TempDir(), "remote.git")
+	if err := runGit(ctx, t.TempDir(), "init", "--bare", remote); err != nil {
+		t.Fatal(err)
+	}
+	seed := initTempGitRepo(t)
+	if err := runGit(ctx, seed, "remote", "add", "origin", remote); err != nil {
+		t.Fatal(err)
+	}
+	if err := runGit(ctx, seed, "push", "-u", "origin", "main"); err != nil {
+		t.Fatal(err)
+	}
+	local := filepath.Join(t.TempDir(), "local")
+	store := GitKBStore{cfg: Config{GitKBRepoURL: remote, GitKBBranch: "main", GitKBLocalPath: local}}
+	if _, err := store.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Break origin temporarily so the first publish commits locally but fails push.
+	if err := runGit(ctx, local, "remote", "set-url", "origin", filepath.Join(t.TempDir(), "missing.git")); err != nil {
+		t.Fatal(err)
+	}
+	req := GitKBPublishRequest{Title: "RetryPush", Category: "rules", Content: "body", Commit: true, Push: true}
+	if _, err := store.Publish(ctx, req); err == nil {
+		t.Fatal("expected initial push to fail")
+	}
+	// Restore origin and retry: dedup must not skip pushing the unpushed commit.
+	if err := runGit(ctx, local, "remote", "set-url", "origin", remote); err != nil {
+		t.Fatal(err)
+	}
+	res, err := store.Publish(ctx, req)
+	if err != nil || !res.Pushed {
+		t.Fatalf("retry publish failed: res=%+v err=%v", res, err)
+	}
+	head, err := gitOutput(ctx, local, "rev-parse", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lsRemote, err := gitOutput(ctx, local, "ls-remote", "origin", "refs/heads/main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(strings.TrimSpace(lsRemote), strings.TrimSpace(head)) {
+		t.Fatalf("remote main %q does not match local HEAD %q", lsRemote, head)
+	}
+}
