@@ -70,7 +70,7 @@ func autoMigrateIncremental(db *gorm.DB) error {
 func widenMySQLTextColumns(db *gorm.DB) error {
 	targets := [][2]string{
 		{"collab_topics", "doc_markdown"},
-		{"collab_topics", "metrics_json"}, {"collab_entries", "body_markdown"}, {"collab_entries", "session_transcript"}, {"collab_entries", "items_json"},
+		{"collab_topics", "metrics_json"}, {"collab_entries", "body_markdown"}, {"collab_entries", "session_transcript"}, {"collab_entries", "items_json"}, {"collab_entries", "meta_json"},
 		{"run_artifacts", "content"},
 		{"runs", "input"},
 		{"runs", "human_context"},

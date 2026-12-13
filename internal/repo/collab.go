@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 	"time"
 )
 
@@ -129,7 +130,7 @@ func (s *Store) CreateCollabSource(v domain.CollabSource) (domain.CollabSource, 
 	return v, err
 }
 func collabEntryFromRow(r collabEntryRow) (domain.CollabEntry, error) {
-	v := domain.CollabEntry{ID: r.ID, TopicID: r.TopicID, ParentEntryID: r.ParentEntryID, Stance: r.Stance, Kind: r.Kind, AuthorName: r.AuthorName, AuthorKind: r.AuthorKind, AgentName: r.AgentName, CommitSHA: r.CommitSHA, Summary: r.Summary, BodyMarkdown: r.BodyMarkdown, SessionTranscript: r.SessionTranscript, DroppedAt: r.DroppedAt, DroppedBy: r.DroppedBy, CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt}
+	v := domain.CollabEntry{ID: r.ID, TopicID: r.TopicID, ParentEntryID: r.ParentEntryID, MetaJSON: r.MetaJSON, Stance: r.Stance, Kind: r.Kind, AuthorName: r.AuthorName, AuthorKind: r.AuthorKind, AgentName: r.AgentName, CommitSHA: r.CommitSHA, Summary: r.Summary, BodyMarkdown: r.BodyMarkdown, SessionTranscript: r.SessionTranscript, DroppedAt: r.DroppedAt, DroppedBy: r.DroppedBy, CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt}
 	if err := json.Unmarshal([]byte(r.ItemsJSON), &v.Items); err != nil {
 		return v, err
 	}
@@ -139,7 +140,10 @@ func collabEntryFromRow(r collabEntryRow) (domain.CollabEntry, error) {
 	return v, nil
 }
 func collabEntryToRow(v domain.CollabEntry) (collabEntryRow, error) {
-	r := collabEntryRow{ID: v.ID, TopicID: v.TopicID, ParentEntryID: v.ParentEntryID, Stance: v.Stance, Kind: v.Kind, AuthorName: v.AuthorName, AuthorKind: v.AuthorKind, AgentName: v.AgentName, CommitSHA: v.CommitSHA, Summary: v.Summary, BodyMarkdown: v.BodyMarkdown, SessionTranscript: v.SessionTranscript, DroppedAt: v.DroppedAt, DroppedBy: v.DroppedBy, CreatedAt: v.CreatedAt, UpdatedAt: v.UpdatedAt}
+	r := collabEntryRow{ID: v.ID, TopicID: v.TopicID, ParentEntryID: v.ParentEntryID, MetaJSON: v.MetaJSON, Stance: v.Stance, Kind: v.Kind, AuthorName: v.AuthorName, AuthorKind: v.AuthorKind, AgentName: v.AgentName, CommitSHA: v.CommitSHA, Summary: v.Summary, BodyMarkdown: v.BodyMarkdown, SessionTranscript: v.SessionTranscript, DroppedAt: v.DroppedAt, DroppedBy: v.DroppedBy, CreatedAt: v.CreatedAt, UpdatedAt: v.UpdatedAt}
+	if v.Items == nil {
+		v.Items = []domain.CollabAuditItem{}
+	}
 	b, err := json.Marshal(v.Items)
 	if err != nil {
 		return r, err
@@ -271,4 +275,15 @@ func (s *Store) ListCollabInterventions(topicID string, limit int) ([]domain.Col
 		})
 	}
 	return out, nil
+}
+
+// WithCollabTopicLock serializes delivery writes without changing the document revision.
+func WithCollabTopicLock(s *Store, topicID string, write func(*Store) error) error {
+	return s.DB.Transaction(func(tx *gorm.DB) error {
+		var topic collabTopicRow
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id").Where("id = ?", topicID).Take(&topic).Error; err != nil {
+			return err
+		}
+		return write(newStore(tx))
+	})
 }

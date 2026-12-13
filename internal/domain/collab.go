@@ -87,6 +87,7 @@ type CollabAuditItem struct {
 }
 
 type CollabEntry struct {
+	MetaJSON          string            `json:"metaJson,omitempty"`
 	ID                string            `json:"id"`
 	TopicID           string            `json:"topicId"`
 	ParentEntryID     string            `json:"parentEntryId,omitempty"`

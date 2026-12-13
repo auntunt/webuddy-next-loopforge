@@ -584,13 +584,21 @@ func (c *Client) SyncSnapshot(ctx context.Context, projectID string) RemoteSnaps
 	return snap
 }
 
+type HTTPStatusError struct {
+	StatusCode int
+	Message    string
+	body       []byte
+}
+
+func (e *HTTPStatusError) Error() string { return e.Message }
+
 func (c *Client) getJSON(ctx context.Context, path string, dest any) error {
 	body, status, err := c.do(ctx, http.MethodGet, path, nil)
 	if err != nil {
 		return err
 	}
 	if status >= 400 {
-		return fmt.Errorf("GET %s returned HTTP %d: %s", path, status, extractAPIError(body))
+		return &HTTPStatusError{StatusCode: status, body: body, Message: fmt.Sprintf("GET %s returned HTTP %d: %s", path, status, extractAPIError(body))}
 	}
 	if err := json.Unmarshal(body, dest); err != nil {
 		return fmt.Errorf("decode %s: %w", path, err)
@@ -616,7 +624,7 @@ func (c *Client) doJSON(ctx context.Context, method, path string, payload any, d
 		return err
 	}
 	if status >= 400 {
-		return fmt.Errorf("%s %s returned HTTP %d: %s", method, path, status, extractAPIError(body))
+		return &HTTPStatusError{StatusCode: status, body: body, Message: fmt.Sprintf("%s %s returned HTTP %d: %s", method, path, status, extractAPIError(body))}
 	}
 	if dest != nil && len(body) > 0 {
 		if err := json.Unmarshal(body, dest); err != nil {
@@ -729,6 +737,22 @@ func (c *Client) UploadCollabSourceJSON(ctx context.Context, topicID string, req
 	err := c.postJSON(ctx, collabAPIPath(topicID)+"/sources", req, &out)
 	return out, err
 }
+func (c *Client) GetCollabDeliverySheet(ctx context.Context, topicID string) (domain.UnifiedDeliverySheet, error) {
+	var out domain.UnifiedDeliverySheet
+	err := c.getJSON(ctx, collabAPIPath(topicID)+"/delivery-sheet", &out)
+	return out, err
+}
+func (c *Client) CreateCollabDeliveryCandidate(ctx context.Context, topicID string, req map[string]any) (domain.DeliveryCandidate, error) {
+	var out domain.DeliveryCandidate
+	err := c.postJSON(ctx, collabAPIPath(topicID)+"/candidates", req, &out)
+	return out, err
+}
+func (c *Client) RecordCollabAcceptance(ctx context.Context, topicID string, req map[string]any) (domain.AcceptanceReceipt, error) {
+	var out domain.AcceptanceReceipt
+	err := c.postJSON(ctx, collabAPIPath(topicID)+"/accept", req, &out)
+	return out, err
+}
+
 func (c *Client) PatchCollabEntry(ctx context.Context, topicID, entryID string, req map[string]any) (domain.CollabEntry, error) {
 	var out domain.CollabEntry
 	err := c.doJSON(ctx, http.MethodPatch, collabAPIPath(topicID)+"/entries/"+url.PathEscape(entryID), req, &out)

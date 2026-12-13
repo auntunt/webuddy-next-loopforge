@@ -554,6 +554,10 @@ func (h *collabHandlers) editEntry(c *gin.Context) {
 		collabError(c, 404, errors.New("entry not found"))
 		return
 	}
+	if e.Kind == domain.CollabEntryKindDeliveryCandidate || e.Kind == domain.CollabEntryKindAcceptanceReceipt {
+		collabError(c, 409, errors.New("delivery records cannot be edited"))
+		return
+	}
 	if c.Request.Method == http.MethodPatch {
 		var in struct {
 			Summary      *string `json:"summary"`

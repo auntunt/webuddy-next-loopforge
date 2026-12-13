@@ -853,6 +853,7 @@ type collabInterventionRow struct {
 func (collabInterventionRow) TableName() string { return "collab_interventions" }
 
 type collabEntryRow struct {
+	MetaJSON          string `gorm:"column:meta_json;type:longtext"`
 	ID                string `gorm:"primaryKey;size:96"`
 	TopicID           string `gorm:"index;size:96"`
 	ParentEntryID     string `gorm:"index;size:96"`

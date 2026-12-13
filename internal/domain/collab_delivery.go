@@ -1,0 +1,171 @@
+package domain
+
+import "time"
+
+const (
+	CollabEntryKindDeliveryCandidate = "delivery_candidate"
+	CollabEntryKindAcceptanceReceipt = "acceptance_receipt"
+
+	DeliveryEnvLocalSample      = "local_sample"
+	DeliveryEnvStaging          = "staging"
+	DeliveryEnvCustomerIntranet = "customer_intranet"
+	DeliveryEnvProduction       = "production"
+
+	VerificationUnverified            = "unverified"
+	VerificationPassed                = "passed"
+	VerificationFailed                = "failed"
+	VerificationAcceptedWithException = "accepted_with_exception"
+
+	AcceptanceStageTechReady        = "tech_ready"
+	AcceptanceStageBusinessAccepted = "business_accepted"
+	AcceptanceStageReturned         = "returned"
+)
+
+func IsValidDeliveryEnv(v string) bool {
+	switch v {
+	case DeliveryEnvLocalSample, DeliveryEnvStaging, DeliveryEnvCustomerIntranet, DeliveryEnvProduction:
+		return true
+	}
+	return false
+}
+
+func IsValidVerificationStatus(v string) bool {
+	switch v {
+	case VerificationUnverified, VerificationPassed, VerificationFailed, VerificationAcceptedWithException:
+		return true
+	}
+	return false
+}
+
+func IsValidAcceptanceStage(v string) bool {
+	switch v {
+	case AcceptanceStageTechReady, AcceptanceStageBusinessAccepted, AcceptanceStageReturned:
+		return true
+	}
+	return false
+}
+
+// DeliveryCandidate is a concrete artifact/version offered for verification & acceptance.
+type DeliveryCandidate struct {
+	ID                       string    `json:"id"`
+	VersionLabel             string    `json:"versionLabel"`                // e.g. V1, V2, V3
+	CommitOrRef              string    `json:"commitOrRef"`                 // commit SHA, tag, PR ref, or package ref
+	ReviewID                 string    `json:"reviewId,omitempty"`          // optional link to CodeReviewRecord.ID
+	TargetEnv                string    `json:"targetEnv"`                   // local_sample | staging | customer_intranet | production
+	RequiredTargetEnv        string    `json:"requiredTargetEnv,omitempty"` // final target env still required (e.g. customer_intranet)
+	VerificationStatus       string    `json:"verificationStatus"`          // unverified | passed | failed | accepted_with_exception
+	EvidenceSummary          string    `json:"evidenceSummary"`
+	OwnerName                string    `json:"ownerName,omitempty"`             // next-step responsible person (e.g. "林夏")
+	AffectedItems            []string  `json:"affectedItems,omitempty"`         // explicit items requiring re-verification on supersede
+	AutoTestRunIDs           []string  `json:"autoTestRunIds,omitempty"`        // optional explicit AutoTestRun IDs pinned to this candidate
+	SupersedesCandidateID    string    `json:"supersedesCandidateId,omitempty"` // immediately preceding candidate ID
+	CreatedBy                string    `json:"createdBy"`
+	CreatedAt                time.Time `json:"createdAt"`
+	InvalidatedByCandidateID string    `json:"invalidatedByCandidateId,omitempty"` // set when superseded by a newer candidate
+	InvalidationReason       string    `json:"invalidationReason,omitempty"`
+}
+
+// AcceptanceReceipt is an append-only signoff or return record bound to a specific candidateId.
+type AcceptanceReceipt struct {
+	ID                      string    `json:"id"`
+	CandidateID             string    `json:"candidateId"`
+	Stage                   string    `json:"stage"` // tech_ready | business_accepted | returned
+	ActorName               string    `json:"actorName"`
+	Env                     string    `json:"env"` // local_sample | staging | customer_intranet | production
+	Note                    string    `json:"note"`
+	NextOwner               string    `json:"nextOwner,omitempty"` // optional handoff owner for nextGap
+	CreatedAt               time.Time `json:"createdAt"`
+	PreservedFromSuperseded bool      `json:"preservedFromSuperseded,omitempty"` // computed read-side: true if candidate was superseded
+}
+
+type DeliveryTopicSummary struct {
+	ID            string    `json:"id"`
+	ProjectID     string    `json:"projectId"`
+	RepositoryID  string    `json:"repositoryId,omitempty"`
+	Title         string    `json:"title"`
+	Status        string    `json:"status"` // draft | active | resolved (kept distinct from deliveryStage!)
+	BaseBranch    string    `json:"baseBranch,omitempty"`
+	HeadCommitSHA string    `json:"headCommitSha,omitempty"`
+	UpdatedBy     string    `json:"updatedBy,omitempty"`
+	UpdatedAt     time.Time `json:"updatedAt"`
+}
+
+type DeliveryDecisionRevision struct {
+	RevisionNumber    int        `json:"revisionNumber"` // count of stance=="decision" entries (0 if none)
+	DecisionEntryID   string     `json:"decisionEntryId,omitempty"`
+	Summary           string     `json:"summary,omitempty"`
+	AuthorName        string     `json:"authorName,omitempty"`
+	DecidedAt         *time.Time `json:"decidedAt,omitempty"`
+	OpenDisagreements int        `json:"openDisagreements"`
+	ConsensusState    string     `json:"consensusState"` // discussing | disputed | decided | resolved
+}
+
+type ReverifyItem struct {
+	Item                 string `json:"item"`
+	PreviousCandidateID  string `json:"previousCandidateId"`
+	PreviousVersionLabel string `json:"previousVersionLabel"`
+	PreviousStatus       string `json:"previousStatus"`
+	PreviousEnv          string `json:"previousEnv"`
+	Reason               string `json:"reason"`
+	Resolved             bool   `json:"resolved"`
+}
+
+type DeliveryCodeReviewSummary struct {
+	ReviewID                string          `json:"reviewId"`
+	Found                   bool            `json:"found"`
+	Title                   string          `json:"title,omitempty"`
+	Verdict                 string          `json:"verdict,omitempty"`
+	RiskTier                string          `json:"riskTier,omitempty"`
+	HeadCommit              string          `json:"headCommit,omitempty"`
+	Round                   int             `json:"round,omitempty"`
+	BusinessSignoffStatus   string          `json:"businessSignoffStatus,omitempty"`
+	BlindSpotTotal          int             `json:"blindSpotTotal"`
+	BlindSpotUnacknowledged int             `json:"blindSpotUnacknowledged"`
+	BlindSpotManualVerified int             `json:"blindSpotManualVerified"`
+	BlindSpotSpotChecked    int             `json:"blindSpotSpotChecked"`
+	SpotCheckOnly           bool            `json:"spotCheckOnly"`
+	Endorsement             string          `json:"endorsement,omitempty"`
+	Warning                 string          `json:"warning,omitempty"`
+	BlindSpots              []BlindSpotItem `json:"blindSpots,omitempty"`
+}
+
+type DeliveryAutoTestSummary struct {
+	ID          string    `json:"id"`
+	CandidateID string    `json:"candidateId"`
+	CaseID      string    `json:"caseId"`
+	CaseTitle   string    `json:"caseTitle,omitempty"`
+	Status      string    `json:"status"` // passed | healed | failed
+	Mode        string    `json:"mode,omitempty"`
+	ReviewID    string    `json:"reviewId,omitempty"`
+	CommitSHA   string    `json:"commitSha,omitempty"`
+	DurationMs  int64     `json:"durationMs,omitempty"`
+	FinishedAt  time.Time `json:"finishedAt,omitempty"`
+}
+
+type DeliveryCandidateView struct {
+	DeliveryCandidate
+	IsCurrent      bool                       `json:"isCurrent"`
+	Stale          bool                       `json:"stale"`
+	NeedsReverify  bool                       `json:"needsReverify"`
+	ReverifyReason string                     `json:"reverifyReason,omitempty"`
+	ReverifyItems  []ReverifyItem             `json:"reverifyItems,omitempty"`
+	LatestStage    string                     `json:"latestStage,omitempty"` // "" | tech_ready | business_accepted | returned
+	Receipts       []AcceptanceReceipt        `json:"receipts"`
+	CodeReview     *DeliveryCodeReviewSummary `json:"codeReview,omitempty"`
+	AutoTestRuns   []DeliveryAutoTestSummary  `json:"autoTestRuns"`
+}
+
+type UnifiedDeliverySheet struct {
+	Topic              DeliveryTopicSummary       `json:"topic"`
+	DecisionRevision   DeliveryDecisionRevision   `json:"decisionRevision"`
+	DeliveryStage      string                     `json:"deliveryStage"` // not_started | in_verification | awaiting_target_env | needs_reverify | returned | tech_ready | business_accepted
+	CurrentCandidateID string                     `json:"currentCandidateId,omitempty"`
+	CurrentCandidate   *DeliveryCandidateView     `json:"currentCandidate,omitempty"`
+	Candidates         []DeliveryCandidateView    `json:"candidates"`         // chronological V1..Vn with preserved old evidence
+	AcceptanceReceipts []AcceptanceReceipt        `json:"acceptanceReceipts"` // full append-only receipt log across all candidates
+	LinkedCodeReview   *DeliveryCodeReviewSummary `json:"linkedCodeReview,omitempty"`
+	LinkedAutoTestRuns []DeliveryAutoTestSummary  `json:"linkedAutoTestRuns"` // deduplicated by run.ID, strictly bound to candidates
+	NextOwner          string                     `json:"nextOwner,omitempty"`
+	NextGap            string                     `json:"nextGap"` // deterministic 1-line summary e.g. "样例已绿 · 待客户内网验证 · 责任人：林夏"
+	GeneratedAt        time.Time                  `json:"generatedAt"`
+}

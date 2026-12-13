@@ -1,0 +1,556 @@
+package httpapi
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"agentflow/internal/codereview"
+	"agentflow/internal/domain"
+	"agentflow/internal/repo"
+	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
+)
+
+type createDeliveryCandidateInput struct {
+	VersionLabel       string   `json:"versionLabel"`       // optional; auto-generated "V{n+1}" if empty
+	CommitOrRef        string   `json:"commitOrRef"`        // required (trimmed)
+	ReviewID           string   `json:"reviewId"`           // optional
+	TargetEnv          string   `json:"targetEnv"`          // required: local_sample|staging|customer_intranet|production
+	RequiredTargetEnv  string   `json:"requiredTargetEnv"`  // optional; if set must be valid DeliveryEnv
+	VerificationStatus string   `json:"verificationStatus"` // optional; defaults to "unverified"
+	EvidenceSummary    string   `json:"evidenceSummary"`    // optional
+	OwnerName          string   `json:"ownerName"`          // optional
+	AffectedItems      []string `json:"affectedItems"`      // optional: explicit items needing re-verification
+	AutoTestRunIDs     []string `json:"autoTestRunIds"`     // optional: explicit AutoTestRun IDs
+	InvalidationReason string   `json:"invalidationReason"` // optional: reason applied to superseded prior candidate(s)
+	CreatedBy          string   `json:"createdBy"`          // optional; falls back to h.actor(c)
+	SupersedePrevious  *bool    `json:"supersedePrevious"`  // optional; defaults to true
+}
+
+type recordAcceptanceInput struct {
+	CandidateID string `json:"candidateId"` // required
+	Stage       string `json:"stage"`       // required: tech_ready | business_accepted | returned
+	ActorName   string `json:"actorName"`   // optional; falls back to h.actor(c)
+	Env         string `json:"env"`         // optional; defaults to candidate.TargetEnv
+	Note        string `json:"note"`        // required when stage=="returned"
+	NextOwner   string `json:"nextOwner"`   // optional handoff owner
+}
+
+type deliveryError struct {
+	status  int
+	message string
+	unacked int
+}
+
+func (e *deliveryError) Error() string { return e.message }
+
+func writeDeliveryResult(c *gin.Context, result any, err error) {
+	if err == nil {
+		c.JSON(201, result)
+		return
+	}
+	var problem *deliveryError
+	if !errors.As(err, &problem) {
+		collabError(c, 500, err)
+		return
+	}
+	body := gin.H{"error": problem.message}
+	if problem.unacked > 0 {
+		body["unacknowledgedBlindSpots"] = problem.unacked
+	}
+	c.JSON(problem.status, body)
+}
+
+func appendDeliveryEntry(tx *repo.Store, e domain.CollabEntry, data any) error {
+	raw, err := json.Marshal(data)
+	if err != nil {
+		return err
+	}
+	e.MetaJSON = string(raw)
+	e.AuthorKind = "human"
+	e.Items = []domain.CollabAuditItem{}
+	_, err = tx.CreateCollabEntry(e)
+	return err
+}
+
+func (h *collabHandlers) createCandidate(c *gin.Context) {
+	t, ok := h.topic(c)
+	if !ok {
+		return
+	}
+	var in createDeliveryCandidateInput
+	if err := c.ShouldBindJSON(&in); err != nil {
+		collabError(c, 400, err)
+		return
+	}
+	v := domain.DeliveryCandidate{
+
+		ID:                 "dc_" + uuid.NewString(),
+		VersionLabel:       strings.TrimSpace(in.VersionLabel),
+		CommitOrRef:        strings.TrimSpace(in.CommitOrRef),
+		ReviewID:           strings.TrimSpace(in.ReviewID),
+		TargetEnv:          in.TargetEnv,
+		RequiredTargetEnv:  in.RequiredTargetEnv,
+		VerificationStatus: nonEmptyStr(in.VerificationStatus, domain.VerificationUnverified),
+		EvidenceSummary:    in.EvidenceSummary,
+		OwnerName:          in.OwnerName,
+		AffectedItems:      in.AffectedItems,
+		AutoTestRunIDs:     in.AutoTestRunIDs,
+		CreatedBy:          nonEmptyStr(in.CreatedBy, h.actor(c)),
+	}
+	switch {
+	case v.CommitOrRef == "":
+		collabError(c, 400, errors.New("commitOrRef is required"))
+		return
+	case !domain.IsValidDeliveryEnv(v.TargetEnv):
+		collabError(c, 400, errors.New("invalid targetEnv"))
+		return
+	case v.RequiredTargetEnv != "" && !domain.IsValidDeliveryEnv(v.RequiredTargetEnv):
+		collabError(c, 400, errors.New("invalid requiredTargetEnv"))
+		return
+	case !domain.IsValidVerificationStatus(v.VerificationStatus):
+		collabError(c, 400, errors.New("invalid verificationStatus"))
+		return
+	}
+	err := repo.WithCollabTopicLock(h.repo, t.ID, func(tx *repo.Store) error {
+		entries, err := tx.ListCollabEntries(t.ID)
+		if err != nil {
+			return err
+		}
+		existing := make(map[string]domain.DeliveryCandidate)
+		for _, e := range entries {
+			if e.Kind != domain.CollabEntryKindDeliveryCandidate {
+				continue
+			}
+			var old domain.DeliveryCandidate
+			if err := json.Unmarshal([]byte(e.MetaJSON), &old); err != nil {
+				return err
+			}
+			existing[e.ID] = old
+			if old.InvalidatedByCandidateID == "" {
+				v.SupersedesCandidateID = old.ID
+			}
+		}
+		if v.VersionLabel == "" {
+			v.VersionLabel = fmt.Sprintf("V%d", len(existing)+1)
+		}
+		for _, old := range existing {
+			if strings.EqualFold(old.VersionLabel, v.VersionLabel) {
+				return &deliveryError{status: 409, message: "duplicate versionLabel"}
+			}
+		}
+		v.CreatedAt = time.Now().UTC()
+		summary := fmt.Sprintf("%s · %s · %s", v.VersionLabel, v.TargetEnv, v.VerificationStatus)
+		err = appendDeliveryEntry(tx, domain.CollabEntry{
+
+			ID:            v.ID,
+			TopicID:       t.ID,
+			ParentEntryID: v.SupersedesCandidateID,
+			Kind:          domain.CollabEntryKindDeliveryCandidate,
+			AuthorName:    v.CreatedBy,
+			CommitSHA:     v.CommitOrRef,
+			Summary:       summary,
+			BodyMarkdown:  fmt.Sprintf("### %s\n\n版本：%s\n\n%s", summary, v.CommitOrRef, v.EvidenceSummary),
+		}, v)
+		if err != nil || in.SupersedePrevious != nil && !*in.SupersedePrevious {
+			return err
+		}
+		for _, e := range entries {
+			old, ok := existing[e.ID]
+			if !ok || old.InvalidatedByCandidateID != "" {
+				continue
+			}
+			old.InvalidatedByCandidateID = v.ID
+			old.InvalidationReason = nonEmptyStr(in.InvalidationReason, fmt.Sprintf("已被 %s 替换", v.VersionLabel))
+			raw, err := json.Marshal(old)
+			if err != nil {
+				return err
+			}
+			e.MetaJSON = string(raw)
+			if _, err = tx.UpdateCollabEntry(e); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	writeDeliveryResult(c, v, err)
+}
+
+func (h *collabHandlers) recordAcceptance(c *gin.Context) {
+	t, ok := h.topic(c)
+	if !ok {
+		return
+	}
+	var in recordAcceptanceInput
+	if err := c.ShouldBindJSON(&in); err != nil {
+		collabError(c, 400, err)
+		return
+	}
+	r := domain.AcceptanceReceipt{
+		ID:          "ar_" + uuid.NewString(),
+		CandidateID: strings.TrimSpace(in.CandidateID),
+		Stage:       in.Stage,
+		ActorName:   nonEmptyStr(in.ActorName, h.actor(c)),
+		Env:         in.Env,
+		Note:        in.Note,
+		NextOwner:   in.NextOwner,
+	}
+	if r.CandidateID == "" || !domain.IsValidAcceptanceStage(r.Stage) {
+		collabError(c, 400, errors.New("candidateId and a valid stage are required"))
+		return
+	}
+	if r.Stage == domain.AcceptanceStageReturned && strings.TrimSpace(r.Note) == "" {
+		collabError(c, 400, errors.New("note is required when returning a candidate"))
+		return
+	}
+	err := repo.WithCollabTopicLock(h.repo, t.ID, func(tx *repo.Store) error {
+		e, ok, err := tx.GetCollabEntry(t.ID, r.CandidateID)
+		if err != nil {
+			return err
+		}
+		if !ok || e.Kind != domain.CollabEntryKindDeliveryCandidate {
+			return &deliveryError{status: 404, message: "candidate not found"}
+		}
+		var v domain.DeliveryCandidate
+		if err = json.Unmarshal([]byte(e.MetaJSON), &v); err != nil {
+			return err
+		}
+		r.CandidateID = v.ID
+		if r.Env == "" {
+			r.Env = v.TargetEnv
+		}
+		if !domain.IsValidDeliveryEnv(r.Env) {
+			return &deliveryError{status: 400, message: "invalid env"}
+		}
+		if r.Stage == domain.AcceptanceStageBusinessAccepted {
+			if v.InvalidatedByCandidateID != "" {
+				return &deliveryError{status: 409, message: "cannot accept a superseded candidate; verify and accept the current candidate instead"}
+			}
+			if review := deliveryReview(tx, t.ProjectID, v.ReviewID); review != nil && review.BlindSpotUnacknowledged > 0 {
+				return &deliveryError{status: 422, message: "存在未认领的技术盲区，请先完成研发人工核查后再记录业务验收", unacked: review.BlindSpotUnacknowledged}
+			}
+		}
+		r.CreatedAt = time.Now().UTC()
+		summary := fmt.Sprintf("%s · %s (%s)", r.Stage, v.VersionLabel, r.Env)
+		return appendDeliveryEntry(tx, domain.CollabEntry{
+
+			ID:            r.ID,
+			TopicID:       t.ID,
+			ParentEntryID: v.ID,
+			Kind:          domain.CollabEntryKindAcceptanceReceipt,
+			AuthorName:    r.ActorName,
+			CommitSHA:     v.CommitOrRef,
+			Summary:       summary,
+			BodyMarkdown:  fmt.Sprintf("### %s\n\n%s：%s", summary, r.ActorName, r.Note),
+		}, r)
+	})
+	writeDeliveryResult(c, r, err)
+}
+
+func deliveryReview(store *repo.Store, projectID, id string) *domain.DeliveryCodeReviewSummary {
+	if id == "" {
+		return nil
+	}
+	rec, ok := store.CodeReview(id)
+	if !ok || rec.ProjectID != projectID {
+		return &domain.DeliveryCodeReviewSummary{
+			ReviewID: id,
+			Warning:  "关联的代码审查记录未找到",
+		}
+	}
+	spots := codereview.DetectBlindSpots(rec, rec.DiffPreview)
+	s := &domain.DeliveryCodeReviewSummary{
+		ReviewID:                id,
+		Found:                   true,
+		Title:                   rec.Title,
+		Verdict:                 rec.Verdict,
+		RiskTier:                rec.RiskTier,
+		HeadCommit:              rec.HeadCommit,
+		Round:                   rec.Round,
+		BusinessSignoffStatus:   rec.BusinessSignoffStatus,
+		BlindSpots:              spots,
+		BlindSpotTotal:          len(spots),
+		BlindSpotUnacknowledged: codereview.CountUnacknowledgedBlindSpots(spots),
+		Endorsement:             codereview.BuildBusinessEndorsement(rec, spots),
+	}
+	for _, spot := range spots {
+		if spot.Status != "acknowledged" {
+			continue
+		}
+		switch spot.AckAction {
+		case "manual_verified":
+			s.BlindSpotManualVerified++
+		case "spot_check":
+			s.BlindSpotSpotChecked++
+		}
+	}
+	s.SpotCheckOnly = s.BlindSpotSpotChecked > 0 && s.BlindSpotManualVerified < len(spots)
+	if s.BlindSpotUnacknowledged > 0 {
+		s.Warning = fmt.Sprintf("存在 %d 处未认领技术盲区，阻断业务验收", s.BlindSpotUnacknowledged)
+	} else if s.BlindSpotSpotChecked > 0 {
+		s.Warning = fmt.Sprintf("含 %d 处抽查（spot_check）盲区，未覆盖范围需业务方独立确认", s.BlindSpotSpotChecked)
+	}
+	return s
+}
+
+func deliveryDecision(t domain.CollabTopic, entries []domain.CollabEntry) domain.DeliveryDecisionRevision {
+	idx, open := collabConsensus(t, entries)
+	d := domain.DeliveryDecisionRevision{OpenDisagreements: len(open), ConsensusState: "discussing"}
+	for _, e := range entries {
+		if e.Stance == "decision" {
+			d.RevisionNumber++
+		}
+	}
+	if idx >= 0 {
+		e := entries[idx]
+		d.DecisionEntryID, d.Summary, d.AuthorName, d.DecidedAt = e.ID, e.Summary, e.AuthorName, &e.CreatedAt
+		d.ConsensusState = "decided"
+	}
+	if len(open) > 0 {
+		d.ConsensusState = "disputed"
+	} else if t.Status == "resolved" {
+		d.ConsensusState = "resolved"
+	}
+	return d
+}
+
+func (h *collabHandlers) deliverySheet(c *gin.Context) {
+	t, ok := h.topic(c)
+	if !ok {
+		return
+	}
+	entries, err := h.repo.ListCollabEntries(t.ID)
+	if err != nil {
+		collabError(c, 500, err)
+		return
+	}
+	sheet, err := h.buildUnifiedDeliverySheet(t, entries)
+	if err != nil {
+		collabError(c, 500, err)
+		return
+	}
+	c.JSON(200, sheet)
+}
+
+func (h *collabHandlers) buildUnifiedDeliverySheet(t domain.CollabTopic, entries []domain.CollabEntry) (domain.UnifiedDeliverySheet, error) {
+	s := domain.UnifiedDeliverySheet{
+		Topic: domain.DeliveryTopicSummary{
+			ID:            t.ID,
+			ProjectID:     t.ProjectID,
+			RepositoryID:  t.RepositoryID,
+			Title:         t.Title,
+			Status:        t.Status,
+			BaseBranch:    t.BaseBranch,
+			HeadCommitSHA: t.HeadCommitSHA,
+			UpdatedBy:     t.UpdatedBy,
+			UpdatedAt:     t.UpdatedAt,
+		},
+		DecisionRevision: deliveryDecision(t, entries), GeneratedAt: time.Now().UTC(),
+		Candidates: []domain.DeliveryCandidateView{}, AcceptanceReceipts: []domain.AcceptanceReceipt{}, LinkedAutoTestRuns: []domain.DeliveryAutoTestSummary{},
+		NextOwner: nonEmptyStr(t.UpdatedBy, t.CreatedBy),
+	}
+	index := map[string]int{}
+	for _, e := range entries {
+		switch e.Kind {
+		case domain.CollabEntryKindDeliveryCandidate:
+			var v domain.DeliveryCandidate
+			if err := json.Unmarshal([]byte(e.MetaJSON), &v); err != nil {
+				return s, err
+			}
+			index[v.ID] = len(s.Candidates)
+			s.Candidates = append(s.Candidates, domain.DeliveryCandidateView{
+				DeliveryCandidate: v,
+				Receipts:          []domain.AcceptanceReceipt{},
+				AutoTestRuns:      []domain.DeliveryAutoTestSummary{},
+			})
+			if v.InvalidatedByCandidateID == "" {
+				s.CurrentCandidateID = v.ID
+			}
+		case domain.CollabEntryKindAcceptanceReceipt:
+			var r domain.AcceptanceReceipt
+			if err := json.Unmarshal([]byte(e.MetaJSON), &r); err != nil {
+				return s, err
+			}
+			s.AcceptanceReceipts = append(s.AcceptanceReceipts, r)
+		}
+	}
+	for i := range s.AcceptanceReceipts {
+		r := &s.AcceptanceReceipts[i]
+		if j, ok := index[r.CandidateID]; ok {
+			v := &s.Candidates[j]
+			r.PreservedFromSuperseded = v.InvalidatedByCandidateID != ""
+			v.Receipts = append(v.Receipts, *r)
+			v.LatestStage = r.Stage
+		}
+	}
+	if len(s.Candidates) > 0 && s.CurrentCandidateID == "" {
+		s.CurrentCandidateID = s.Candidates[len(s.Candidates)-1].ID
+	}
+	seen := map[string]bool{}
+	for i := range s.Candidates {
+		v := &s.Candidates[i]
+		v.CodeReview = deliveryReview(h.repo, t.ProjectID, v.ReviewID)
+		for _, run := range defaultAutoTestStore.findRunsForCandidate(t.ProjectID, v.ReviewID, v.CommitOrRef, v.AutoTestRunIDs) {
+			summary := domain.DeliveryAutoTestSummary{
+				ID:          run.ID,
+				CandidateID: v.ID,
+				CaseID:      run.CaseID,
+				CaseTitle:   run.CaseTitle,
+				Status:      run.Status,
+				Mode:        run.Mode,
+				ReviewID:    run.ReviewID,
+				CommitSHA:   run.CommitSHA,
+				DurationMs:  run.DurationMs,
+				FinishedAt:  run.FinishedAt,
+			}
+			v.AutoTestRuns = append(v.AutoTestRuns, summary)
+			if !seen[run.ID] {
+				s.LinkedAutoTestRuns = append(s.LinkedAutoTestRuns, summary)
+				seen[run.ID] = true
+			}
+		}
+		if v.InvalidatedByCandidateID != "" {
+			v.Stale = true
+			if verifiedDelivery(v, "") {
+				v.NeedsReverify = true
+				v.ReverifyReason = v.InvalidationReason
+			}
+		}
+		if v.ID == s.CurrentCandidateID {
+			v.IsCurrent = true
+			s.CurrentCandidate = v
+			s.LinkedCodeReview = v.CodeReview
+			s.NextOwner = nonEmptyStr(v.OwnerName, s.NextOwner)
+			if n := len(v.Receipts); n > 0 {
+				s.NextOwner = nonEmptyStr(v.Receipts[n-1].NextOwner, s.NextOwner)
+			}
+			markReverification(v, s.Candidates[:i], s.DecisionRevision)
+		}
+	}
+	s.DeliveryStage, s.NextGap = computeNextGap(s)
+	return s, nil
+}
+
+func verifiedDelivery(v *domain.DeliveryCandidateView, env string) bool {
+	if v.VerificationStatus == domain.VerificationPassed || v.VerificationStatus == domain.VerificationAcceptedWithException {
+		return true
+	}
+	for _, r := range v.Receipts {
+		if (env == "" || r.Env == env) && (r.Stage == domain.AcceptanceStageTechReady || r.Stage == domain.AcceptanceStageBusinessAccepted) {
+			return true
+		}
+	}
+	return false
+}
+
+func requiredDeliveryEnv(v *domain.DeliveryCandidateView) string {
+	if v.RequiredTargetEnv != "" {
+		return v.RequiredTargetEnv
+	}
+	if v.TargetEnv == domain.DeliveryEnvLocalSample {
+		return domain.DeliveryEnvCustomerIntranet
+	}
+	return v.TargetEnv
+}
+
+func markReverification(v *domain.DeliveryCandidateView, prior []domain.DeliveryCandidateView, d domain.DeliveryDecisionRevision) {
+	for i := len(prior) - 1; i >= 0; i-- {
+		p := &prior[i]
+		if !verifiedDelivery(p, "") {
+			continue
+		}
+		resolved := verifiedDelivery(v, requiredDeliveryEnv(v))
+		items := v.AffectedItems
+		if len(items) == 0 && !resolved {
+			items = []string{fmt.Sprintf("%s (%s) 原有验证结论", p.VersionLabel, deliveryEnvLabel(p.TargetEnv))}
+		}
+		for _, item := range items {
+			v.ReverifyItems = append(v.ReverifyItems, domain.ReverifyItem{
+				Item:                 item,
+				PreviousCandidateID:  p.ID,
+				PreviousVersionLabel: p.VersionLabel,
+				PreviousStatus:       p.VerificationStatus,
+				PreviousEnv:          p.TargetEnv,
+				Reason:               nonEmptyStr(p.InvalidationReason, "新候选变更影响既有验证结论"),
+				Resolved:             resolved,
+			})
+		}
+		if !resolved {
+			v.NeedsReverify = true
+			v.ReverifyReason = nonEmptyStr(p.InvalidationReason, fmt.Sprintf("%s 替换 %s，受影响项须重新验证", v.VersionLabel, p.VersionLabel))
+		}
+		break
+	}
+	if d.DecidedAt != nil && d.DecidedAt.After(v.CreatedAt) {
+		v.Stale = true
+		v.NeedsReverify = true
+		v.ReverifyReason = fmt.Sprintf("议题决定已更新至修订 R%d，当前候选须按最新口径复验", d.RevisionNumber)
+	}
+}
+
+func deliveryEnvLabel(env string) string {
+	switch env {
+	case domain.DeliveryEnvLocalSample:
+		return "本地样例"
+	case domain.DeliveryEnvStaging:
+		return "预发环境"
+	case domain.DeliveryEnvCustomerIntranet:
+		return "客户内网"
+	case domain.DeliveryEnvProduction:
+		return "生产环境"
+	}
+	return env
+}
+
+func computeNextGap(s domain.UnifiedDeliverySheet) (string, string) {
+	suffix := ""
+	if s.NextOwner != "" {
+		suffix = " · 责任人：" + s.NextOwner
+	}
+	v := s.CurrentCandidate
+	if v == nil {
+		if n := s.DecisionRevision.OpenDisagreements; n > 0 {
+			return "not_started", fmt.Sprintf("存在 %d 条未解决分歧 · 待拍板并登记交付候选", n) + suffix
+		}
+		return "not_started", "尚无交付候选 · 待登记 V1 候选与验证证据" + suffix
+	}
+	var last domain.AcceptanceReceipt
+	acceptedTarget := false
+	for _, r := range v.Receipts {
+		last = r
+		if r.Stage == domain.AcceptanceStageBusinessAccepted && (r.Env == domain.DeliveryEnvCustomerIntranet || r.Env == domain.DeliveryEnvProduction) {
+			acceptedTarget = true
+		}
+	}
+	label := v.VersionLabel
+	switch {
+	case v.LatestStage == domain.AcceptanceStageReturned:
+		return "returned", fmt.Sprintf("%s 已退回（%s）· 待修复并登记新候选", label, strings.Join(strings.Fields(last.Note), " ")) + suffix
+	case v.VerificationStatus == domain.VerificationFailed:
+		return "returned", fmt.Sprintf("%s %s 验证失败 · 待修复并重验", label, deliveryEnvLabel(v.TargetEnv)) + suffix
+	case v.CodeReview != nil && v.CodeReview.BlindSpotUnacknowledged > 0:
+		return "in_verification", fmt.Sprintf("%s 存在 %d 处未认领技术盲区 · 待研发人工核查", label, v.CodeReview.BlindSpotUnacknowledged) + suffix
+	case v.NeedsReverify:
+		if len(v.ReverifyItems) > 0 && !v.ReverifyItems[0].Resolved {
+			return "needs_reverify", fmt.Sprintf("%s 变更需重验（%d 项受影响 · 已保留 %s 接收记录）", label, len(v.ReverifyItems), v.ReverifyItems[0].PreviousVersionLabel) + suffix
+		}
+		return "needs_reverify", label + " 须按最新决定重验" + suffix
+	case v.TargetEnv == domain.DeliveryEnvLocalSample && !acceptedTarget &&
+		(v.VerificationStatus == domain.VerificationPassed || v.LatestStage == domain.AcceptanceStageTechReady):
+		return "awaiting_target_env", "样例已绿 · 待" + deliveryEnvLabel(requiredDeliveryEnv(v)) + "验证" + suffix
+	case v.VerificationStatus == domain.VerificationUnverified && v.LatestStage == "":
+		return "in_verification", label + " 待" + deliveryEnvLabel(v.TargetEnv) + "验证" + suffix
+	case v.LatestStage == domain.AcceptanceStageBusinessAccepted:
+		if v.VerificationStatus == domain.VerificationAcceptedWithException {
+			return "business_accepted", fmt.Sprintf("%s 已带例外业务接受（%s）", label, last.Note) + suffix
+		}
+		return "business_accepted", fmt.Sprintf("%s 已在%s完成业务验收", label, deliveryEnvLabel(last.Env)) + suffix
+	case v.CodeReview != nil && v.CodeReview.SpotCheckOnly:
+		return "tech_ready", fmt.Sprintf("%s 技术就绪（含 %d 处抽查）· 待业务方独立确认", label, v.CodeReview.BlindSpotSpotChecked) + suffix
+	default:
+		return "tech_ready", label + " 技术可交 · 待业务方验收确认" + suffix
+	}
+}

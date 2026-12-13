@@ -139,6 +139,40 @@ func NewServer(svc *Service) http.Handler {
 		c.Status(resp.StatusCode)
 		_, _ = io.Copy(c.Writer, resp.Body)
 	})
+	r.GET("/api/collab/topics/:id/delivery-sheet", func(c *gin.Context) {
+		out, err := svc.Client.GetCollabDeliverySheet(c.Request.Context(), c.Param("id"))
+		if err != nil {
+			writeDeliveryProxyError(c, err)
+			return
+		}
+		c.JSON(http.StatusOK, out)
+	})
+	r.POST("/api/collab/topics/:id/candidates", func(c *gin.Context) {
+		var body map[string]any
+		if err := c.ShouldBindJSON(&body); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		out, err := svc.Client.CreateCollabDeliveryCandidate(c.Request.Context(), c.Param("id"), body)
+		if err != nil {
+			writeDeliveryProxyError(c, err)
+			return
+		}
+		c.JSON(http.StatusCreated, out)
+	})
+	r.POST("/api/collab/topics/:id/accept", func(c *gin.Context) {
+		var body map[string]any
+		if err := c.ShouldBindJSON(&body); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		out, err := svc.Client.RecordCollabAcceptance(c.Request.Context(), c.Param("id"), body)
+		if err != nil {
+			writeDeliveryProxyError(c, err)
+			return
+		}
+		c.JSON(http.StatusCreated, out)
+	})
 	r.POST("/api/collab/topics/:id/entries", func(c *gin.Context) {
 		var req domain.CollabEntry
 		if err := c.ShouldBindJSON(&req); err != nil {
@@ -990,3 +1024,16 @@ func isLoopbackListenAddr(addr string) bool {
 
 // Unused import guard for json if needed by callers.
 var _ = json.Marshal
+
+func writeDeliveryProxyError(c *gin.Context, err error) {
+	var upstream *HTTPStatusError
+	if errors.As(err, &upstream) && upstream.StatusCode >= 400 && upstream.StatusCode < 500 {
+		if json.Valid(upstream.body) {
+			c.Data(upstream.StatusCode, "application/json; charset=utf-8", upstream.body)
+		} else {
+			c.JSON(upstream.StatusCode, gin.H{"error": err.Error()})
+		}
+		return
+	}
+	c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+}

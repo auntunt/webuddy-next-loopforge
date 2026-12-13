@@ -2430,3 +2430,41 @@ func (s reviewVerificationSnapshot) summary(rec domain.CodeReviewRecord) coderev
 	}
 	return out
 }
+
+func (s *autoTestStore) findRunsForCandidate(projectID, reviewID, commitOrRef string, explicitIDs []string) []AutoTestRun {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ensureLoadedLocked()
+	pid := strings.TrimSpace(projectID)
+	rid := strings.TrimSpace(reviewID)
+	sha := strings.TrimSpace(commitOrRef)
+	idSet := make(map[string]bool, len(explicitIDs))
+	for _, id := range explicitIDs {
+		if t := strings.TrimSpace(id); t != "" {
+			idSet[t] = true
+		}
+	}
+	var out []AutoTestRun
+	seen := make(map[string]bool)
+	for _, rn := range s.data.Runs {
+		if rn.ID == "" || seen[rn.ID] {
+			continue
+		}
+		if rn.ProjectID != pid {
+			continue
+		}
+		// Explicit pins are project-scoped. For inferred links a matching SHA
+		// must not override a conflicting ticket review, or vice versa.
+		sameReview := rid != "" && rn.ReviewID == rid
+		sameCommit := sha != "" && strings.EqualFold(rn.CommitSHA, sha)
+		matched := idSet[rn.ID] ||
+			(sameReview && (sha == "" || rn.CommitSHA == "" || sameCommit)) ||
+			(sameCommit && (rid == "" || rn.ReviewID == ""))
+		if matched {
+			seen[rn.ID] = true
+			out = append(out, rn)
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool { return autoTestRunTime(out[i]).After(autoTestRunTime(out[j])) })
+	return out
+}

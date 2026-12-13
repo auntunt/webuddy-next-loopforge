@@ -169,6 +169,49 @@ func TestCollabDocOnlyDrop(t *testing.T) {
 	}
 }
 func TestCollabServerRoutes(t *testing.T) {
+	t.Run("delivery contract", func(t *testing.T) {
+		for _, tc := range []struct {
+			method, path, body string
+			status             int
+			response           any
+		}{
+			{"GET", "delivery-sheet", "", 200, domain.UnifiedDeliverySheet{NextGap: "样例已绿 · 待客户内网验证"}},
+			{"POST", "candidates", `{"commitOrRef":"abc","targetEnv":"staging"}`, 201, domain.DeliveryCandidate{ID: "dc_a", VersionLabel: "V1"}},
+			{"POST", "accept", `{"candidateId":"dc_a","stage":"tech_ready"}`, 201, domain.AcceptanceReceipt{CandidateID: "dc_a", Stage: "tech_ready"}},
+			{"POST", "accept", `{"candidateId":"dc_a","stage":"business_accepted"}`, 422, map[string]any{"error": "blocked", "unacknowledgedBlindSpots": 1}},
+			{"POST", "accept", `{"candidateId":"dc_old","stage":"business_accepted"}`, 409, map[string]string{"error": "superseded"}},
+		} {
+			path := "/api/collab/topics/ct_srv/" + tc.path
+			want, err := json.Marshal(tc.response)
+			if err != nil {
+				t.Fatal(err)
+			}
+			remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != tc.method || r.URL.Path != path {
+					t.Errorf("upstream %s %s", r.Method, r.URL.Path)
+				}
+				if tc.body != "" {
+					var body map[string]any
+					if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+						t.Error(err)
+					}
+					if raw, _ := json.Marshal(body); string(raw) != tc.body {
+						t.Errorf("upstream body %s", raw)
+					}
+				}
+				w.WriteHeader(tc.status)
+				w.Write(want)
+			}))
+			defer remote.Close()
+			h := NewServer(&Service{Client: NewClient(remote.URL, "")})
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, httptest.NewRequest(tc.method, path, strings.NewReader(tc.body)))
+			if rec.Code != tc.status || !bytes.Equal(rec.Body.Bytes(), want) {
+				t.Fatalf("%s got %d %s want %d %s", path, rec.Code, rec.Body.String(), tc.status, want)
+			}
+		}
+	})
+
 	topic := domain.CollabTopic{ID: "ct_srv", Slug: "srv", Title: "服务端路由测试", DocMarkdown: "doc body"}
 	entry := domain.CollabEntry{ID: "ce_srv", TopicID: topic.ID, Kind: "ai_audit", Items: []domain.CollabAuditItem{{ID: "i1", Text: "check item"}}}
 	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
