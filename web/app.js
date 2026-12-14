@@ -1118,7 +1118,7 @@ function bind(){
   $('#agentForm').addEventListener('input',()=>renderAgentPreview(state.agentDraft));
   $('#agentForm').addEventListener('change',()=>renderAgentPreview(state.agentDraft)); $('#refreshRuns').onclick=()=>refreshRuns(false);$('#runBackBtn')&&($('#runBackBtn').onclick=()=>showRunList());
 	$('#refreshDashboard').onclick=refreshDashboard;
-	$('#refreshIssues').onclick=refreshIssues;
+	$('#refreshIssues').onclick=()=>refreshIssues({syncMr:true});
 	$('#refreshSOPs').onclick=refreshWorkflowMetrics;
   const debounceSearch=(fn,wait=150)=>{let t=0;return e=>{const el=e&&e.target;if(el&&el.addEventListener&&!el.dataset?.wbImeBound){if(el.dataset)el.dataset.wbImeBound='1';el.addEventListener('compositionend',ce=>{clearTimeout(t);fn(ce)})}if(e&&e.isComposing)return;clearTimeout(t);t=setTimeout(()=>fn(e),wait)}};
   window.debounceSearch=debounceSearch;

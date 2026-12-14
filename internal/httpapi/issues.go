@@ -152,6 +152,9 @@ func (h issuesHandlers) issues(c *gin.Context) {
 	r := c.Request
 	if r.Method == http.MethodGet {
 		h.tasks.syncTasks()
+		if syncMr := strings.TrimSpace(c.Query("syncMr")); (syncMr == "1" || strings.EqualFold(syncMr, "true")) && h.sync != nil {
+			h.sync.RefreshMRDeliveryStatesNow(h.repo)
+		}
 		items := filterIssues(h.repo.Issues(), issueListQuery{
 			ProjectID: strings.TrimSpace(c.Query("projectId")),
 			Status:    strings.TrimSpace(c.Query("status")),

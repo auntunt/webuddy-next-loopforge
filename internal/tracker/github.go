@@ -30,7 +30,16 @@ func (s *Service) githubClient(project string) (*githubClient, error) {
 	var token string
 	if s.projectAuth != nil {
 		for _, repo := range s.projectAuth.Repositories() {
-			if repo.Provider != "github" || repo.GongfengProjectID != project {
+			matched := strings.EqualFold(strings.TrimSpace(repo.GongfengProjectID), project)
+			if !matched {
+				for _, raw := range []string{repo.CloneURL, repo.WebURL} {
+					if rinfo, ok := domain.ParseRepositoryURL(raw); ok && strings.EqualFold(rinfo.Project, project) {
+						matched = true
+						break
+					}
+				}
+			}
+			if !matched {
 				continue
 			}
 			if p, found := s.projectAuth.Project(repo.ProjectID); found {

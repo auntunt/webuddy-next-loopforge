@@ -540,6 +540,12 @@ func (d *deps) createGitHubPRFromRunPatchForRepo(ctx context.Context, runID stri
 			Detail:      mr.URL,
 		})
 		_ = d.repo.PutIssue(issue)
+		if project, iid, parsedURL, ok := domain.ParseDeliveryMRURL(mr.URL); ok {
+			_ = d.repo.EnsureMRDeliveryState(project, iid, parsedURL, issue.ID)
+			if actorUID > 0 {
+				_ = d.repo.SetMRDeliveryRegisteredBy(project, iid, actorUID)
+			}
+		}
 	}
 
 	return mr, nil
