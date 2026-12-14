@@ -103,7 +103,9 @@ func TestAstraReviewPostsCollabEntry(t *testing.T) {
 	if !strings.Contains(got.Error, "diagnostic") {
 		t.Fatal(got.Error)
 	}
-	t.Setenv("PATH", t.TempDir())
+	prevBin := astraCodexBin
+	astraCodexBin = "nonexistent-codex-bin-xyz"
+	t.Cleanup(func() { astraCodexBin = prevBin })
 	got = postAstra(t, h, "review", map[string]any{"workspacePath": dir}, 502)
 	if !strings.Contains(got.Error, "not found") {
 		t.Fatal(got.Error)

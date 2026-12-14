@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -15,12 +17,62 @@ import (
 
 var astraCodexBin = "codex"
 
+func resolveAstraBinary() string {
+	bin := strings.TrimSpace(astraCodexBin)
+	if bin == "" {
+		bin = "codex"
+	}
+	if p, err := exec.LookPath(bin); err == nil && p != "" {
+		return p
+	}
+	if bin == "codex" {
+		if found := findBinary("codex"); found != "" {
+			return found
+		}
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			if matches, _ := filepath.Glob(filepath.Join(home, ".nvm", "versions", "node", "*", "bin", "codex")); len(matches) > 0 {
+				return matches[len(matches)-1]
+			}
+		}
+	}
+	return bin
+}
+
+func astraCommandEnv(binPath string) []string {
+	extras := []string{}
+	if dir := filepath.Dir(binPath); dir != "" && dir != "." {
+		extras = append(extras, dir)
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		extras = append(extras, filepath.Join(home, ".local", "bin"))
+	}
+	extras = append(extras, "/opt/homebrew/bin", "/usr/local/bin")
+	prefix := strings.Join(extras, string(os.PathListSeparator))
+	env := os.Environ()
+	out := make([]string, 0, len(env)+1)
+	replaced := false
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "PATH=") {
+			out = append(out, "PATH="+prefix+string(os.PathListSeparator)+strings.TrimPrefix(kv, "PATH="))
+			replaced = true
+		} else {
+			out = append(out, kv)
+		}
+	}
+	if !replaced {
+		out = append(out, "PATH="+prefix)
+	}
+	return out
+}
+
 // Keep CLI diagnostics out of the shared timeline.
 func runAstra(ctx context.Context, timeout time.Duration, dir string, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, astraCodexBin, args...)
+	bin := resolveAstraBinary()
+	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Dir = dir
+	cmd.Env = astraCommandEnv(bin)
 	cmd.WaitDelay = 3 * time.Second
 	out, err := cmd.Output()
 	if err != nil {
