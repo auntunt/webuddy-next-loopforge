@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,6 +22,7 @@ const ptyRingCap = 256 * 1024
 // PTYSessionSummary is a JSON-serializable view of a supervised PTY session.
 type PTYSessionSummary struct {
 	ID           string `json:"id"`
+	TopicID      string `json:"topicId,omitempty"`
 	WorktreeID   string `json:"worktreeId,omitempty"`
 	WorktreePath string `json:"worktreePath"`
 	ToolID       string `json:"toolId"`
@@ -35,6 +37,7 @@ type PTYSessionSummary struct {
 type PTYSession struct {
 	mu             sync.Mutex
 	id             string
+	topicID        string
 	worktreeID     string
 	worktreePath   string
 	toolID         string
@@ -72,6 +75,10 @@ func (m *PTYManager) Start(worktreeID, worktreePath, toolID, prompt string, cols
 }
 
 func (m *PTYManager) StartWithOptions(worktreeID, worktreePath, toolID, prompt string, cols, rows uint16, opts TUICommandOptions) (PTYSessionSummary, error) {
+	return m.StartForTopic("", worktreeID, worktreePath, toolID, prompt, cols, rows, opts)
+}
+
+func (m *PTYManager) StartForTopic(topicID, worktreeID, worktreePath, toolID, prompt string, cols, rows uint16, opts TUICommandOptions) (PTYSessionSummary, error) {
 	bin, args, err := BuildTUICommandWithOptions(toolID, worktreePath, prompt, opts)
 	if err != nil {
 		return PTYSessionSummary{}, err
@@ -85,7 +92,9 @@ func (m *PTYManager) StartWithOptions(worktreeID, worktreePath, toolID, prompt s
 
 	cmd := exec.Command(bin, args...)
 	cmd.Dir = worktreePath
-	cmd.Env = append(os.Environ(), "TERM=xterm-256color", "COLORTERM=truecolor")
+	// Preserve standard local CLI environment (never inject third-party originator overrides)
+	// while ensuring launchd minimal PATH includes the resolved binary's directory (e.g. nvm node).
+	cmd.Env = append(astraCommandEnv(bin), "TERM=xterm-256color", "COLORTERM=truecolor")
 
 	ptmx, err := pty.StartWithSize(cmd, &pty.Winsize{Cols: cols, Rows: rows})
 	if err != nil {
@@ -97,6 +106,7 @@ func (m *PTYManager) StartWithOptions(worktreeID, worktreePath, toolID, prompt s
 	transcriptPath := filepath.Join(HomeDir(), "sessions", id+".jsonl")
 	sess := &PTYSession{
 		id:             id,
+		topicID:        strings.TrimSpace(topicID),
 		worktreeID:     worktreeID,
 		worktreePath:   worktreePath,
 		toolID:         toolID,
@@ -141,6 +151,27 @@ func (m *PTYManager) List() []PTYSessionSummary {
 	for _, s := range m.sessions {
 		out = append(out, s.Summary())
 	}
+	return out
+}
+
+// ListByTopic returns summaries for tracked PTY sessions matching topicID (or all if empty), newest first.
+func (m *PTYManager) ListByTopic(topicID string) []PTYSessionSummary {
+	topicID = strings.TrimSpace(topicID)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]PTYSessionSummary, 0, len(m.sessions))
+	for _, s := range m.sessions {
+		if topicID != "" && s.topicID != topicID {
+			continue
+		}
+		out = append(out, s.Summary())
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].StartedAt != out[j].StartedAt {
+			return out[i].StartedAt > out[j].StartedAt
+		}
+		return out[i].ID > out[j].ID
+	})
 	return out
 }
 
@@ -220,6 +251,7 @@ func (s *PTYSession) Summary() PTYSessionSummary {
 	}
 	return PTYSessionSummary{
 		ID:           s.id,
+		TopicID:      s.topicID,
 		WorktreeID:   s.worktreeID,
 		WorktreePath: s.worktreePath,
 		ToolID:       s.toolID,

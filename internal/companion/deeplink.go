@@ -190,7 +190,7 @@ func forwardDeepLinkToDaemon(ctx context.Context, addr, rawURL string) (*DeepLin
 
 func isTUIID(id string) bool {
 	switch strings.ToLower(strings.TrimSpace(id)) {
-	case "claude", "codex", "gemini", "opencode", "shell", "zsh", "bash":
+	case "claude", "codex", "gemini", "opencode", "kimi", "kimi-code", "cursor-agent", "shell", "zsh", "bash":
 		return true
 	default:
 		return false

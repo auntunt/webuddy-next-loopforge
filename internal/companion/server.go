@@ -679,10 +679,12 @@ func NewServer(svc *Service) http.Handler {
 
 	launchTUI := func(c *gin.Context) {
 		var body struct {
+			TopicID      string   `json:"topicId"`
 			WorktreeID   string   `json:"worktreeId"`
 			Path         string   `json:"path"`
 			Tool         string   `json:"tool"`
 			Prompt       string   `json:"prompt"`
+			SyncDrop     *bool    `json:"syncDrop"`
 			ApproveForMe bool     `json:"approveForMe"`
 			Images       []string `json:"images"`
 			Cols         uint16   `json:"cols"`
@@ -692,10 +694,19 @@ func NewServer(svc *Service) http.Handler {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
+		body.TopicID = strings.TrimSpace(body.TopicID)
 		wtPath := strings.TrimSpace(body.Path)
 		if body.WorktreeID != "" {
 			if wt, ok := svc.Worktrees.Get(body.WorktreeID); ok {
 				wtPath = wt.Path
+			}
+		}
+		if wtPath == "" && body.TopicID != "" {
+			if resolved, err := svc.resolveLoop(c.Request.Context(), body.TopicID, loopRequest{WorktreeID: body.WorktreeID}); err == nil && resolved.WorkspacePath != "" {
+				wtPath = resolved.WorkspacePath
+				if body.WorktreeID == "" {
+					body.WorktreeID = resolved.WorktreeID
+				}
 			}
 		}
 		if wtPath == "" {
@@ -703,6 +714,17 @@ func NewServer(svc *Service) http.Handler {
 			return
 		}
 		tool := firstNonEmptyStr(body.Tool, PreferredDefaultTUI(svc.Config(), svc.Tools()))
+		shouldDrop := body.TopicID != "" && (body.SyncDrop == nil || *body.SyncDrop)
+		if shouldDrop {
+			if dropOut, err := svc.DropCollabTopic(c.Request.Context(), CollabDropRequest{
+				TopicID:       body.TopicID,
+				WorkspacePath: wtPath,
+				SyncDoc:       true,
+				SyncSources:   true,
+			}); err == nil && strings.TrimSpace(body.Prompt) == "" && strings.TrimSpace(dropOut.PromptText) != "" {
+				body.Prompt = dropOut.PromptText
+			}
+		}
 		if strings.TrimSpace(body.Prompt) == "" && tool != "shell" {
 			for _, name := range []string{".webuddy/collab-drop.md", ".webuddy/task.md", ".webuddy/context.md", ".webuddy-handoff.md"} {
 				if info, err := os.Lstat(filepath.Join(wtPath, name)); err == nil && info.Mode().IsRegular() {
@@ -715,13 +737,16 @@ func NewServer(svc *Service) http.Handler {
 		if strings.EqualFold(tool, "codex") && len(opts.Images) == 0 {
 			opts.Images = discoverCollabImages(wtPath)
 		}
-		sess, err := svc.PTYs.StartWithOptions(body.WorktreeID, wtPath, tool, body.Prompt, body.Cols, body.Rows, opts)
+		sess, err := svc.PTYs.StartForTopic(body.TopicID, body.WorktreeID, wtPath, tool, body.Prompt, body.Cols, body.Rows, opts)
 		if err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
 		c.JSON(http.StatusOK, gin.H{"ok": true, "session": sess})
 	}
+	r.GET("/api/pty/sessions", func(c *gin.Context) {
+		c.JSON(http.StatusOK, gin.H{"ok": true, "sessions": svc.PTYs.ListByTopic(c.Query("topicId"))})
+	})
 	r.POST("/api/pty/sessions", launchTUI)
 	r.POST("/api/sessions", launchTUI)
 

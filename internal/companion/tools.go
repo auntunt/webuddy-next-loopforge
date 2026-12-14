@@ -326,6 +326,27 @@ func BuildTUICommandWithOptions(toolID, worktreePath, prompt string, opts TUICom
 			return bin, []string{"--prompt", prompt}, nil
 		}
 		return bin, nil, nil
+	case "kimi", "kimi-code":
+		bin := findBinary("kimi")
+		if bin == "" {
+			return "", nil, errors.New("kimi CLI not found")
+		}
+		if prompt != "" {
+			return bin, []string{"--prompt", prompt}, nil
+		}
+		return bin, nil, nil
+	case "cursor-agent":
+		bin := findBinary("cursor-agent")
+		if bin == "" {
+			bin = findBinary("agent")
+		}
+		if bin == "" {
+			return "", nil, errors.New("cursor-agent CLI not found")
+		}
+		if prompt != "" {
+			return bin, []string{prompt}, nil
+		}
+		return bin, nil, nil
 	case "shell", "zsh", "bash":
 		sh := strings.TrimSpace(os.Getenv("SHELL"))
 		if sh == "" {
