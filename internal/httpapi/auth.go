@@ -358,6 +358,12 @@ func (h *authHandlers) authCurrent(c *gin.Context) {
 		}
 	}
 
+	// 2.5 检查 Bearer Personal Access Token (afp_...) 供 Companion / CLI / Studio 读取当前登录用户
+	if user, ok := h.requestUser(r, true); ok && user != nil && !user.IsGuest {
+		c.JSON(http.StatusOK, map[string]any{"user": h.annotateUser(user), "authRequired": authRequired(), "appDomain": h.getAuthClient().Config().AppDomain})
+		return
+	}
+
 	// Preview-only: this process is explicitly opted in, auth is off, and a
 	// local acceptance user is configured. Sign that user in so the IP preview
 	// does not sit on the guest session and nag the assistant.

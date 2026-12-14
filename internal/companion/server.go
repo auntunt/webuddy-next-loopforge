@@ -58,6 +58,7 @@ func NewServer(svc *Service) http.Handler {
 		force := c.Query("force") == "1" || c.Query("force") == "true"
 		c.JSON(http.StatusOK, gin.H{"ok": true, "sync": svc.SyncStatus(c.Request.Context(), force)})
 	})
+	r.GET("/api/collab/projects", svc.listAssignedProjects)
 	r.GET("/api/collab/topics", func(c *gin.Context) {
 		out, err := svc.API().ListCollabTopics(c.Request.Context(), c.Query("projectId"))
 		if err != nil {
