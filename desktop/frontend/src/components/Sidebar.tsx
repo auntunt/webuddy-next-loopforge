@@ -27,7 +27,7 @@ interface SidebarProps {
   onOpenNewWorktree: () => void;
   onRefresh: () => void;
   onOpenPalette: () => void;
-  onEjectItem: (item: { reviewId?: string; ticketId?: string; projectId?: string; repoPath?: string }) => void;
+  onEjectItem: (item: { title: string; reviewId?: string; ticketId?: string; projectId?: string; repoPath?: string }) => void;
   onSwitchView: (v: 'tui' | 'distill') => void;
   onToggleTheme: () => void;
   onOpenSettings: () => void;
@@ -178,7 +178,7 @@ export function Sidebar(props: SidebarProps) {
                     e.stopPropagation();
                     props.onDeleteWorktree(wt.id);
                   }}
-                  title="移除 Worktree"
+                  title="移除工作区…" aria-label={`移除工作区 ${wt.title || wt.branch}`}
                   className="hidden h-5 w-5 shrink-0 items-center justify-center rounded text-[var(--sidebar-muted)] hover:bg-[var(--accent)] hover:text-[var(--destructive)] group-hover:flex"
                 >
                   <Trash2 className="h-3 w-3" />
@@ -201,13 +201,14 @@ export function Sidebar(props: SidebarProps) {
               key={it.key}
               onClick={() =>
                 props.onEjectItem({
+                  title: it.title,
                   reviewId: it.reviewId,
                   ticketId: it.ticketId,
                   projectId: it.projectId,
                   repoPath: it.repoPath,
                 })
               }
-              title="点击检出到本地隔离 Worktree"
+              title="在本机继续此任务"
               className="mb-0.5 flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 hover:bg-[var(--sidebar-row-hover)]"
             >
               <span className="shrink-0 rounded border border-[var(--border)] bg-[var(--muted)] px-1 py-0.5 font-mono text-[10px] text-[var(--sidebar-muted)]">

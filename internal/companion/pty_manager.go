@@ -41,6 +41,7 @@ type PTYSession struct {
 	commandStr     string
 	cmd            *exec.Cmd
 	ptmx           *os.File
+	done           chan struct{}
 	startedAt      time.Time
 	lastOutputAt   time.Time
 	exited         bool
@@ -96,6 +97,7 @@ func (m *PTYManager) Start(worktreeID, worktreePath, toolID, prompt string, cols
 		commandStr:     strings.TrimSpace(bin + " " + strings.Join(args, " ")),
 		cmd:            cmd,
 		ptmx:           ptmx,
+		done:           make(chan struct{}),
 		startedAt:      now,
 		lastOutputAt:   now,
 		subs:           map[chan []byte]struct{}{},
@@ -121,7 +123,7 @@ func (m *PTYManager) Start(worktreeID, worktreePath, toolID, prompt string, cols
 	m.sessions[id] = sess
 	m.mu.Unlock()
 
-	go m.pump(sess)
+	go m.pump(sess, ptmx)
 	return sess.Summary(), nil
 }
 
@@ -167,10 +169,11 @@ func (m *PTYManager) CloseAll() {
 	}
 }
 
-func (m *PTYManager) pump(s *PTYSession) {
+func (m *PTYManager) pump(s *PTYSession, ptmx *os.File) {
+	defer close(s.done)
 	buf := make([]byte, 8192)
 	for {
-		n, err := s.ptmx.Read(buf)
+		n, err := ptmx.Read(buf)
 		if n > 0 {
 			chunk := make([]byte, n)
 			copy(chunk, buf[:n])

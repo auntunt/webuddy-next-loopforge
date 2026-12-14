@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -510,8 +511,14 @@ func NewServer(svc *Service) http.Handler {
 	})
 
 	r.DELETE("/api/worktrees/:id", func(c *gin.Context) {
-		force := c.Query("force") == "1" || c.Query("force") == "true"
-		if err := svc.Worktrees.Remove(c.Request.Context(), c.Param("id"), force); err != nil {
+		force := c.Query("force") == "1"
+		keepFiles := c.Query("keepFiles") == "1" || c.Query("keepFiles") == "true"
+		if err := svc.Worktrees.Remove(c.Request.Context(), c.Param("id"), force, keepFiles); err != nil {
+			var dirty *ErrWorktreeDirty
+			if errors.As(err, &dirty) {
+				c.JSON(http.StatusConflict, gin.H{"ok": false, "error": dirty.Error(), "code": "worktree_dirty", "dirtyFiles": dirty.DirtyFiles})
+				return
+			}
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
@@ -652,7 +659,7 @@ func NewServer(svc *Service) http.Handler {
 		c.JSON(http.StatusOK, res)
 	})
 
-	r.POST("/api/pty/sessions", func(c *gin.Context) {
+	launchTUI := func(c *gin.Context) {
 		var body struct {
 			WorktreeID string `json:"worktreeId"`
 			Path       string `json:"path"`
@@ -676,13 +683,23 @@ func NewServer(svc *Service) http.Handler {
 			return
 		}
 		tool := firstNonEmptyStr(body.Tool, PreferredDefaultTUI(svc.Config(), svc.Tools()))
+		if strings.TrimSpace(body.Prompt) == "" && tool != "shell" {
+			for _, name := range []string{".webuddy/collab-drop.md", ".webuddy/task.md", ".webuddy/context.md", ".webuddy-handoff.md"} {
+				if info, err := os.Lstat(filepath.Join(wtPath, name)); err == nil && info.Mode().IsRegular() {
+					body.Prompt = "请先阅读工作区 " + name + "，按交接内容继续执行当前任务并验证结果。"
+					break
+				}
+			}
+		}
 		sess, err := svc.PTYs.Start(body.WorktreeID, wtPath, tool, body.Prompt, body.Cols, body.Rows)
 		if err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
 		c.JSON(http.StatusOK, gin.H{"ok": true, "session": sess})
-	})
+	}
+	r.POST("/api/pty/sessions", launchTUI)
+	r.POST("/api/sessions", launchTUI)
 
 	r.DELETE("/api/pty/sessions/:id", func(c *gin.Context) {
 		if err := svc.PTYs.Kill(c.Param("id")); err != nil {
@@ -787,12 +804,26 @@ func NewServer(svc *Service) http.Handler {
 	})
 
 	r.POST("/api/context/materialize", func(c *gin.Context) {
-		var req MaterializeContextRequest
+		var req struct {
+			MaterializeContextRequest
+			SessionID string `json:"sessionId"`
+		}
 		if err := c.ShouldBindJSON(&req); err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
-		res, err := MaterializeContext(c.Request.Context(), svc.Worktrees, svc.PTYs, req)
+		if req.SessionID != "" {
+			if req.InjectSessionID != "" && req.InjectSessionID != req.SessionID {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "conflicting session IDs"})
+				return
+			}
+			req.InjectSessionID = req.SessionID
+		}
+		res, err := MaterializeContext(c.Request.Context(), svc.Worktrees, svc.PTYs, req.MaterializeContextRequest)
+		if errors.Is(err, ErrSessionWorktreeMismatch) {
+			c.JSON(http.StatusConflict, gin.H{"ok": false, "error": err.Error(), "code": "session_worktree_mismatch"})
+			return
+		}
 		if err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return

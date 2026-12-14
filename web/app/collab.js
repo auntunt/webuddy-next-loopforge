@@ -1,5 +1,64 @@
 // Collaborative topics: Git-backed live doc, source archival, Anthropic-style high-signal AI audit cards, and lightweight batch swipe review.
 const collabUI = {projectId: '', topics: [], detail: null, revision: 0, centerTab: 'doc', swipe: {items: [], index: 0, passed: [], rejected: []}};
+const collabDraftKey = 'webuddy:collab:drafts:v1';
+const collabDrafts = {docDrafts: {}, commentDrafts: {}, commentStance: {}, followUps: {}};
+try {
+  const stored = JSON.parse(sessionStorage.getItem(collabDraftKey));
+  for (const key of Object.keys(collabDrafts)) {
+    if (stored?.[key] && typeof stored[key] === 'object') collabDrafts[key] = stored[key];
+  }
+} catch (_) { /* Storage may be blocked. Keep the in-memory drafts. */ }
+const {docDrafts, commentDrafts, commentStance, followUps} = collabDrafts;
+const collabHandoffs = new Map();
+function collabPersist() {
+  try { sessionStorage.setItem(collabDraftKey, JSON.stringify(collabDrafts)); }
+  catch (_) {
+    if (!collabUI.storageWarning) toast('草稿仅保存在当前页面，刷新前请先保存');
+    collabUI.storageWarning = true;
+  }
+}
+function collabDirty(fields, base) {
+  return Object.entries(fields || {}).some(([key, value]) => key !== 'expectedUpdatedAt' && value !== (base[key] ?? ''));
+}
+function collabIndicators(t) {
+  const label = '有未保存草稿';
+  $('#ctSaveState').textContent = collabDirty(docDrafts[t.id], t) ? label : '';
+  $('#ctCommentState').textContent = collabDirty(commentDrafts[t.id], {kind:'comment', commitSha:t.headCommitSha}) ||
+    commentStance[t.id] || followUps[t.id]?.text ? label : '';
+}
+function collabBindDrafts(t, doc, entry) {
+  const id = t.id;
+  for (const [form, fields] of [[doc, docDrafts[id]], [entry, commentDrafts[id]]]) {
+    for (const [key, value] of Object.entries(fields || {})) {
+      if (form.elements[key]) form.elements[key].value = value;
+    }
+  }
+  entry.elements.stance.value = commentStance[id] || '';
+  doc.oninput = doc.onchange = () => {
+    docDrafts[id] = {...Object.fromEntries(new FormData(doc)), expectedUpdatedAt:docDrafts[id]?.expectedUpdatedAt || t.updatedAt};
+    collabPersist(); collabIndicators(t);
+  };
+  entry.oninput = entry.onchange = () => {
+    const {stance, ...fields} = Object.fromEntries(new FormData(entry));
+    commentDrafts[id] = fields;
+    commentStance[id] = stance;
+    collabPersist(); collabIndicators(t);
+  };
+  collabIndicators(t);
+}
+async function collabSave(t) {
+  const draft = docDrafts[t.id];
+  if (!draft || !collabDirty(draft, t)) return;
+  const saved = await api(collabURL(t.id), {method:'PUT', body:JSON.stringify(draft)});
+  // A later keystroke belongs to the next save, even if this topic is no longer visible.
+  if (docDrafts[t.id] === draft) delete docDrafts[t.id];
+  else if (docDrafts[t.id]) docDrafts[t.id].expectedUpdatedAt = saved.updatedAt;
+  collabPersist();
+  Object.assign(t, saved);
+  const row = collabUI.topics.find(x => x.id === t.id);
+  if (row) Object.assign(row, saved);
+  if (collabUI.detail?.topic.id === t.id) Object.assign(collabUI.detail.topic, saved);
+}
 function collabLinkedTopic() {
   if (location.hash.startsWith('#collab:')) return decodeURIComponent(location.hash.slice(8));
   if (location.hash.startsWith('#/collab/')) return decodeURIComponent(location.hash.slice(9));
@@ -15,19 +74,51 @@ function collabParseMetrics(raw) {
   } catch (_) {}
   return [];
 }
+async function collabFetch(id, silent = false) {
+  const url = collabURL(id);
+  const options = {silent, signal:globalThis.AbortSignal?.timeout?.(12000)};
+  const [detail, sheet, summary] = await Promise.all([
+    api(url, options),
+    api(url + '/delivery-sheet', options).catch(() => null),
+    api('/api/collab/rstack-summary?topicId=' + encodeURIComponent(id), options).catch(() => null),
+  ]);
+  return {...detail, entries:detail.entries || [], sources:detail.sources || [], sheet, run:summary?.recentRuns?.[0], summaryUnavailable:!summary};
+}
+function collabPoll(id) {
+  collabUI.stopPoll?.();
+  const view = $('#collabView');
+  if (!id || !view?.classList.contains('active')) return;
+  let busy = false;
+  const timer = setInterval(async () => {
+    if (document.hidden || busy) return;
+    busy = true;
+    try { await collabRefreshCards(id, true); }
+    catch (_) { if (collabUI.stopPoll === stop) $('#ctSync').textContent = '刷新失败，稍后重试'; }
+    finally { busy = false; }
+  }, 6000);
+  const observer = new MutationObserver(() => { if (!view.classList.contains('active')) stop(); });
+  function stop() {
+    clearInterval(timer);
+    observer.disconnect();
+    collabUI.stopPoll = null;
+  }
+  observer.observe(view, {attributes:true, attributeFilter:['class']});
+  collabUI.stopPoll = stop;
+}
 async function loadCollabView() {
+  collabUI.stopPoll?.();
   const revision = ++collabUI.revision;
   try {
     const topics = await api('/api/collab/topics?projectId=' + encodeURIComponent(collabUI.projectId));
     const id = collabLinkedTopic() || topics[0]?.id;
-    const detail = id ? await api(collabURL(id)) : null;
+    const detail = id ? await collabFetch(id) : null;
     if (revision !== collabUI.revision) return;
     collabUI.topics = topics; collabUI.detail = detail; collabRender();
   } catch (e) { if (revision === collabUI.revision) $('#collabRoot').textContent = e.message; toast(e.message); }
 }
 async function collabSelect(id) {
   const revision = ++collabUI.revision;
-  const detail = await api(collabURL(id));
+  const detail = await collabFetch(id);
   if (revision !== collabUI.revision) return;
   collabUI.detail = detail;
   history.pushState(null, '', '#collab:' + encodeURIComponent(id));
@@ -35,6 +126,7 @@ async function collabSelect(id) {
 }
 function collabRender() {
   const root = $('#collabRoot'), d = collabUI.detail, t = d?.topic;
+  collabPoll(t?.id);
   const esc = escapeHTML;
   const metrics = t ? collabParseMetrics(t.metricsJson) : [];
   root.innerHTML = `<div class="ct-workspace">
@@ -50,22 +142,35 @@ function collabRender() {
         <span class="ct-pill">${(d.entries || []).filter(x => x.kind === 'ai_audit').length} 评审</span>
         ${metrics.map(([k, v]) => `<span class="ct-pill ct-pill-metric"><strong>${esc(k)}</strong> ${esc(String(v))}</span>`).join('')}
       </div>
+      <div class="ct-toolbar" style="flex-wrap:wrap">
+        <span id="ctProgress" role="status"></span>
+        <span id="ctSync" class="ct-muted"></span>
+        <span id="ctSaveState" class="ct-muted" role="status"></span>
+        <button type="submit" form="ctDoc" id="ctSave">保存文档</button>
+        <select id="ctTool" aria-label="处理工具" style="width:auto"><option value="claude">Claude Code</option><option value="codex">Codex</option></select>
+        <button type="button" id="ctStart" class="ct-btn-primary">开始处理</button>
+      </div>
+      <textarea id="ctManual" readonly hidden aria-label="手动复制 Drop 指令" rows="5"></textarea>
       <div class="ct-mode-tabs" role="tablist">
         <button type="button" role="tab" class="ct-tab ${collabUI.centerTab === 'doc' ? 'active' : ''}" data-center-tab="doc">文档 &amp; 源头素材</button>
         <button type="button" role="tab" class="ct-tab ${collabUI.centerTab === 'swipe' ? 'active' : ''}" data-center-tab="swipe">快筛审校视图</button>
       </div>
       <div id="ctDocPane" ${collabUI.centerTab === 'doc' ? '' : 'hidden'}>
-        <form id="ctDoc"><div class="ct-toolbar"><input name="title" aria-label="议题标题" required value="${esc(t.title)}"><select name="status" aria-label="议题状态">${['draft','active','resolved'].map(s => `<option ${s===t.status?'selected':''} value="${s}">${({draft:'草稿',active:'进行中',resolved:'已解决'})[s]}</option>`).join('')}</select><button type="button" id="ctPromoteRule">固化为团队规则</button><button type="button" id="ctDeleteTopic">删除议题</button></div>
+        <form id="ctDoc"><div class="ct-toolbar" style="flex-wrap:wrap"><input name="title" aria-label="议题标题" required value="${esc(t.title)}"><select name="status" aria-label="议题状态">${['draft','active','resolved'].map(s => `<option ${s===t.status?'selected':''} value="${s}">${({draft:'草稿',active:'进行中',resolved:'已解决'})[s]}</option>`).join('')}</select><button type="button" id="ctPromoteRule">固化为团队规则</button><button type="button" id="ctDeleteTopic">删除议题</button></div>
         <div class="ct-toolbar"><code>doc.md</code><button type="button" id="ctPreviewToggle" aria-pressed="false">预览</button></div>
         <textarea id="ctMarkdown" name="docMarkdown" aria-label="文档 Markdown" spellcheck="false">${esc(t.docMarkdown)}</textarea><div id="ctPreview" class="markdown-body" hidden></div>
         <div class="ct-meta"><label>基线分支<input name="baseBranch" value="${esc(t.baseBranch)}"></label><label>验收 Commit SHA<input name="headCommitSha" value="${esc(t.headCommitSha)}"></label><label>仓库 ID<input name="repositoryId" value="${esc(t.repositoryId)}"></label></div>
         <label>产物指标 JSON（可选，如 <code>{"题库总数":572,"基础题":"11%"}</code>）<input name="metricsJson" placeholder='{"题库总数":572,"基础题":"11%"}' value="${esc(t.metricsJson || '')}"></label>
-        <button type="submit" class="ct-btn-primary">保存文档</button><span id="ctSaveState" role="status"></span></form>
+        </form>
         <section class="ct-sources" id="ctSources" tabindex="0" aria-label="源头素材箱，可拖放文件或粘贴图片"><div class="ct-toolbar"><h2>源头素材箱 <code>sources/</code></h2><label class="ct-upload">上传文件<input id="ctFiles" type="file" multiple></label></div><p>拖入文件，或在此粘贴图片 · 每个文件最多 15 MB</p><div id="ctSourceList"></div></section>
       </div>
       <div id="ctSwipePane" ${collabUI.centerTab === 'swipe' ? '' : 'hidden'}></div>
     </main>
-    <aside class="ct-timeline"><form id="ctEntry"><label>时间线<select name="kind"><option value="comment">评论</option><option value="ai_audit">发布 AI 评审卡（自动分级）</option><option value="ai_session">发布 AI 会话卡</option><option value="fix_receipt">修复回执</option></select></label><div class="ct-meta"><label>Agent 名称<input name="agentName" placeholder="如 Claude · 林伊默"></label><label>验收 Commit SHA<input name="commitSha" value="${esc(t.headCommitSha)}"></label></div><label>摘要<input name="summary" placeholder="一句话概括结论"></label><label>内容 Markdown（支持 [BUG]/[NIT]/[PRE-EXISTING] 前缀自动分级）<textarea name="bodyMarkdown" required rows="5"></textarea></label><details><summary>完整 AI 会话记录（可选）</summary><textarea name="sessionTranscript" aria-label="完整 AI 会话记录" rows="5"></textarea></details><button type="submit" class="ct-btn-primary">发布</button></form><div id="ctEntries"></div></aside>` : '<main class="ct-empty">创建议题，开始编写协作文档。</main>'}
+    <aside class="ct-timeline">
+      <div id="ctResult" tabindex="-1"></div>
+      <form id="ctFollow" hidden><label>继续修改<textarea name="text" required rows="4"></textarea></label><button class="ct-btn-primary">提交修改要求</button></form>
+      <form id="ctEntry"><span id="ctCommentState" class="ct-muted" role="status"></span>
+      <label>立场<select name="stance"><option value="">普通评论</option><option value="question">提问</option><option value="disagree">有异议</option><option value="agree">同意</option><option value="proposal">建议</option><option value="decision">决议</option></select></label><label>时间线<select name="kind"><option value="comment">评论</option><option value="ai_audit">发布 AI 评审卡（自动分级）</option><option value="ai_session">发布 AI 会话卡</option><option value="fix_receipt">修复回执</option></select></label><div class="ct-meta"><label>Agent 名称<input name="agentName" placeholder="如 Claude · 林伊默"></label><label>验收 Commit SHA<input name="commitSha" value="${esc(t.headCommitSha)}"></label></div><label>摘要<input name="summary" placeholder="一句话概括结论"></label><label>内容 Markdown（支持 [BUG]/[NIT]/[PRE-EXISTING] 前缀自动分级）<textarea name="bodyMarkdown" required rows="5"></textarea></label><details><summary>完整 AI 会话记录（可选）</summary><textarea name="sessionTranscript" aria-label="完整 AI 会话记录" rows="5"></textarea></details><button type="submit" class="ct-btn-primary">发布</button></form><div id="ctEntries"></div></aside>` : '<main class="ct-empty">创建议题，开始编写协作文档。</main>'}
     </div>`;
   $('#ctProject').onchange = collabAction(async e => {
     collabUI.projectId = e.target.value; collabUI.detail = null;
@@ -78,20 +183,33 @@ function collabRender() {
     collabUI.topics = await api('/api/collab/topics?projectId=' + encodeURIComponent(collabUI.projectId)); await collabSelect(topic.id);
   });
   if (!t) return;
+  const doc = $('#ctDoc'), entry = $('#ctEntry');
+  // HTML strips a leading newline in textarea markup.
+  doc.elements.docMarkdown.value = t.docMarkdown || '';
+  if (!d.sheet || d.summaryUnavailable) $('#ctSync').textContent = '部分进度暂不可用';
+  collabBindDrafts(t, doc, entry);
+  collabBindFollowUp(t);
+  collabRenderProgress();
   root.querySelectorAll('[data-center-tab]').forEach(btn => btn.onclick = () => {
     collabUI.centerTab = btn.dataset.centerTab;
-    collabRender();
+    $('#ctDocPane').hidden = collabUI.centerTab !== 'doc';
+    $('#ctSwipePane').hidden = collabUI.centerTab !== 'swipe';
+    root.querySelectorAll('[data-center-tab]').forEach(tab => tab.classList.toggle('active', tab === btn));
   });
-  $('#ctDoc').onsubmit = collabAction(async e => {
-    e.preventDefault(); const form = e.currentTarget;
-    const payload = Object.fromEntries(new FormData(form));
-    if (collabUI.detail?.topic?.updatedAt) payload.expectedUpdatedAt = collabUI.detail.topic.updatedAt;
-    const saved = await api(collabURL(t.id), {method:'PUT', body:JSON.stringify(payload)});
-    if (collabUI.detail?.topic.id !== t.id) return;
-    collabUI.detail.topic = saved; $('#ctSaveState').textContent = '已保存';
-    const topic = collabUI.topics.find(x => x.id === t.id); if (topic) Object.assign(topic, saved);
-    collabRender();
-    $('#ctSaveState').textContent = '已保存';
+  $('#ctTool').value = collabUI.tool || 'claude';
+  $('#ctTool').onchange = e => { collabUI.tool = e.target.value; };
+  $('#ctStart').onclick = collabAction(() => collabStart(t));
+  doc.onsubmit = collabAction(async e => {
+    e.preventDefault();
+    if ($('#ctSave').disabled) return;
+    const save = $('#ctSave'), start = $('#ctStart');
+    save.disabled = start.disabled = true;
+    try {
+      await collabSave(t);
+      if (collabUI.detail?.topic !== t) return;
+      collabRender();
+      if (!docDrafts[t.id]) $('#ctSaveState').textContent = '已保存';
+    } finally { save.disabled = start.disabled = false; }
   });
   $('#ctPromoteRule').onclick = collabAction(async () => {
     const content = $('#ctMarkdown').value.trim();
@@ -126,10 +244,21 @@ function collabRender() {
     const files = Array.from(e.clipboardData.items).filter(x => x.kind === 'file' && x.type.startsWith('image/')).map(x => x.getAsFile()).filter(Boolean);
     if (files.length) { e.preventDefault(); await collabUpload(files.map(f => new File([f], `${crypto.randomUUID()}-${f.name}`, {type:f.type})), t.id); }
   });
-  $('#ctEntry').onsubmit = collabAction(async e => {
-    e.preventDefault(); const form = e.currentTarget;
-    await api(collabURL(t.id) + '/entries', {method:'POST', body:JSON.stringify(Object.fromEntries(new FormData(form)))});
-    form.reset(); await collabRefreshCards(t.id);
+  entry.onsubmit = collabAction(async e => {
+    e.preventDefault();
+    const draft = commentDrafts[t.id], submit = entry.querySelector('[type=submit]');
+    if (submit.disabled) return;
+    submit.disabled = true;
+    try {
+      await collabPost(t.id, '/entries', Object.fromEntries(new FormData(entry)));
+      if (commentDrafts[t.id] === draft) {
+        delete commentDrafts[t.id]; delete commentStance[t.id]; collabPersist();
+        if (collabUI.detail?.topic.id === t.id) {
+          $('#ctEntry').reset(); collabIndicators(collabUI.detail.topic);
+        }
+      }
+      await collabRefreshCards(t.id);
+    } finally { submit.disabled = false; }
   });
   collabRenderSources(); collabRenderEntries(); collabRenderSwipe(t);
 }
@@ -140,9 +269,24 @@ async function collabUpload(files, topicId) {
     await collabRefreshCards(topicId);
   }
 }
-async function collabRefreshCards(topicId) {
-  const detail = await api(collabURL(topicId)); if (collabUI.detail?.topic.id !== topicId) return;
-  collabUI.detail.sources = detail.sources; collabUI.detail.entries = detail.entries; collabRenderSources(); collabRenderEntries();
+async function collabRefreshCards(topicId, background = false) {
+  const current = collabUI.detail;
+  if (current?.topic.id !== topicId) return;
+  const request = collabUI.refresh = {};
+  const fresh = await collabFetch(topicId, true);
+  if (current !== collabUI.detail || request !== collabUI.refresh ||
+      (background && (document.hidden || !collabUI.stopPoll))) return;
+  // Keep the editor and its optimistic-lock version together until an explicit save/reload.
+  if (fresh.sheet) current.sheet = fresh.sheet;
+  if (!fresh.summaryUnavailable) current.run = fresh.run;
+  $('#ctSync').textContent = !fresh.sheet || fresh.summaryUnavailable ? '部分进度暂不可用' : '';
+  for (const [key, selector, render] of [['sources','#ctSourceList',collabRenderSources], ['entries','#ctEntries',collabRenderEntries]]) {
+    if (JSON.stringify(current[key]) === JSON.stringify(fresh[key])) continue;
+    if (background && $(selector).contains(document.activeElement)) continue;
+    current[key] = fresh[key] || [];
+    render();
+  }
+  collabRenderProgress();
 }
 function collabRenderSources() {
   const {sources, topic} = collabUI.detail;
@@ -192,9 +336,16 @@ function collabRenderAuditGroups(items) {
 }
 function collabRenderEntries() {
   const {entries, topic} = collabUI.detail, esc = escapeHTML;
-  $('#ctEntries').innerHTML = [...entries].reverse().map(e => `<article class="ct-card ct-kind-${esc(e.kind)} ${e.kind === 'fix_receipt' ? 'ct-receipt' : ''}" data-entry="${esc(e.id)}"><header><div class="ct-card-top"><strong>${esc(({comment:'评论',ai_audit:'AI 评审',ai_session:'AI 会话',fix_receipt:'修复回执'})[e.kind])}</strong>${e.commitSha ? `<code class="ct-sha">${esc(e.commitSha)}</code>` : ''}</div><span>${esc(e.agentName || e.authorName)} · ${esc(new Date(e.createdAt).toLocaleString())}</span></header>${e.summary ? `<h3>${esc(e.summary)}</h3>` : ''}${e.kind === 'ai_audit' ? `<div class="ct-checklist">${collabRenderAuditGroups(e.items || [])}</div><div class="ct-card-actions"><button data-save-items>保存批注</button><button data-drop class="ct-btn-primary">生成并复制 Drop 指令</button></div><details><summary>查看评审原文</summary><div class="markdown-body">${renderMarkdown(e.bodyMarkdown)}</div></details>` : `<div class="markdown-body">${renderMarkdown(e.bodyMarkdown)}</div>${e.kind === 'ai_session' ? '<div class="ct-card-actions"><button data-drop class="ct-btn-primary">生成并复制 Drop 指令</button></div>' : ''}`}${e.sessionTranscript ? `<details><summary>查看完整会话</summary><pre>${esc(e.sessionTranscript)}</pre></details>` : ''}</article>`).join('');
+  const list = $('#ctEntries');
+  const editing = new Map(Array.from(list.querySelectorAll('[data-editing]'), card => [card.dataset.entry, card]));
+  list.innerHTML = [...entries].reverse().map(e => `<article class="ct-card ct-kind-${esc(e.kind)} ${e.kind === 'fix_receipt' ? 'ct-receipt' : ''}" data-entry="${esc(e.id)}"><header><div class="ct-card-top"><strong>${esc(({comment:'评论',ai_audit:'AI 评审',ai_session:'AI 会话',fix_receipt:'修复回执',delivery_candidate:'交付候选',acceptance_receipt:'验收记录',debate_reply:'回复',orchestrator_note:'调度记录'})[e.kind] || e.kind)}</strong>${e.commitSha ? `<code class="ct-sha">${esc(e.commitSha)}</code>` : ''}</div><span>${esc(e.agentName || e.authorName)} · ${esc(new Date(e.createdAt).toLocaleString())}</span></header>${e.summary ? `<h3>${esc(e.summary)}</h3>` : ''}${e.kind === 'ai_audit' ? `<div class="ct-checklist">${collabRenderAuditGroups(e.items || [])}</div><div class="ct-card-actions"><button data-save-items>保存批注</button><button data-drop class="ct-btn-primary">生成并复制 Drop 指令</button></div><details><summary>查看评审原文</summary><div class="markdown-body">${renderMarkdown(e.bodyMarkdown)}</div></details>` : `<div class="markdown-body">${renderMarkdown(e.bodyMarkdown)}</div>${e.kind === 'ai_session' ? '<div class="ct-card-actions"><button data-drop class="ct-btn-primary">生成并复制 Drop 指令</button></div>' : ''}`}${e.sessionTranscript ? `<details><summary>查看完整会话</summary><pre>${esc(e.sessionTranscript)}</pre></details>` : ''}</article>`).join('');
   $('#ctEntries').querySelectorAll('[data-entry]').forEach(card => {
     const entryId = card.dataset.entry;
+    if (editing.has(entryId)) {
+      card.replaceWith(editing.get(entryId));
+      return;
+    }
+    card.oninput = card.onchange = () => { card.dataset.editing = 'true'; };
     const save = async () => {
       const items = Array.from(card.querySelectorAll('[data-item]')).map(row => ({
         id: row.dataset.item,
@@ -204,6 +355,7 @@ function collabRenderEntries() {
         humanNote: row.querySelector('[name=humanNote]').value,
       }));
       await api(collabURL(topic.id) + '/entries/' + encodeURIComponent(entryId), {method:'PATCH', body:JSON.stringify({items})});
+      delete card.dataset.editing;
     };
     card.querySelectorAll('[name=dismissed]').forEach(input => input.onchange = () => input.closest('[data-item]').classList.toggle('dismissed', input.checked));
     const saveButton = card.querySelector('[data-save-items]');
@@ -263,5 +415,221 @@ function collabRenderSwipe(topic) {
     await collabRefreshCards(topic.id);
     collabRender();
     toast('已将驳回项发布为评审卡');
+  });
+}
+
+function collabRequestId() {
+  return crypto.randomUUID?.() || Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-');
+}
+function collabPost(id, path, payload) {
+  return api(collabURL(id) + path, {method:'POST', body:JSON.stringify(payload)});
+}
+function collabPrompt({topic:t, entries, sources}) {
+  const context = entries.map(e => [
+    e.kind, e.stance, e.summary, e.kind === 'ai_audit' && e.items?.length ? '' : e.bodyMarkdown,
+    ...(e.items || []).filter(i => !i.dismissed).map(i => [i.text, i.humanNote].join(' ')),
+  ].filter(Boolean).join('\n'));
+  return [
+    '# 协作议题：' + t.title, '议题 ' + t.id, t.repositoryId, t.baseBranch, t.headCommitSha,
+    '请按团队规则和最新决议处理以下文档，将结果、产物位置和验证情况回写到同一议题。',
+    t.docMarkdown, '## 源头素材', ...sources.map(s => s.repoRelativePath || s.fileName),
+    '## 时间线（以最新修改要求为准，排除已划掉的评审项）', ...context,
+  ].filter(Boolean).join('\n\n');
+}
+async function collabStart(t) {
+  const start = $('#ctStart'), save = $('#ctSave'), tool = $('#ctTool').value;
+  if (start.disabled) return;
+  if (!$('#ctDoc').checkValidity()) {
+    $('[data-center-tab="doc"]').click();
+    $('#ctDoc').reportValidity();
+    return;
+  }
+  start.disabled = save.disabled = true;
+  try {
+    await collabSave(t);
+    if (collabUI.detail?.topic !== t) return;
+    collabIndicators(t);
+    if (collabDirty(docDrafts[t.id], t)) throw new Error('保存期间文档有新修改，请再次开始处理');
+    const detail = collabUI.detail, promptMarkdown = collabPrompt(detail);
+    const snapshot = collabSnapshot(detail);
+    $('#ctManual').hidden = true;
+    try {
+      const response = await fetch('http://127.0.0.1:17390' + collabURL(t.id) + '/drop', {
+        method:'POST', credentials:'omit', redirect:'error', signal:AbortSignal.timeout(8000),
+        headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({topicId:t.id, tool, wake:true, promptMarkdown}),
+      });
+      if (!response.ok) throw new Error('Drop 未确认');
+      const result = response.status === 204 ? {} : await response.json();
+      if (result.ok === false || result.error) throw new Error('Drop 未确认');
+    } catch (_) {
+      try {
+        await navigator.clipboard.writeText(promptMarkdown);
+        toast('本机未确认接收。Drop 指令已复制，请检查工具，未启动时粘贴运行');
+      } catch (_) {
+        if (collabUI.detail?.topic === t) {
+          const manual = $('#ctManual');
+          manual.hidden = false; manual.value = promptMarkdown; manual.select();
+          toast('本机未确认接收，请手动复制指令并粘贴到处理工具');
+        }
+      }
+      return;
+    }
+    collabHandoffs.set(t.id, {at:Date.now(), snapshot});
+    if (collabUI.detail?.topic === t) collabRenderProgress();
+    toast('已交给本机 Companion，等待处理结果');
+  } finally { start.disabled = save.disabled = false; }
+}
+
+function collabSnapshot(d) {
+  return JSON.stringify([d.run?.id, d.run?.verdict, d.run?.status, d.sheet?.currentCandidate?.id,
+    d.sheet?.currentCandidate?.verificationStatus, d.entries.findLast(e => e.kind === 'ai_session')?.id,
+    d.entries.findLast(e => ['question','disagree'].includes(e.stance))?.id]);
+}
+function collabProgress(d) {
+  const {topic, entries, run, sheet} = d;
+  const candidate = sheet?.currentCandidate;
+  const ai = entries.findLast(e => e.kind === 'ai_session' && (e.summary || e.bodyMarkdown || e.sessionTranscript));
+  const questions = entries.slice(entries.findLastIndex(e => e.stance === 'decision') + 1)
+    .filter(e => ['question','disagree'].includes(e.stance) && !e.resolved);
+  const handoff = collabHandoffs.get(topic.id);
+  const recent = handoff && Date.now() - handoff.at < 90000 && handoff.snapshot === collabSnapshot(d);
+  const verdict = run?.status || run?.verdict;
+  const resultTime = Math.max(Date.parse(candidate?.createdAt) || 0, Date.parse(ai?.createdAt) || 0);
+  const latestRun = run && (!run.createdAt || Date.parse(run.createdAt) >= resultTime);
+  let status = '';
+  if (recent) status = '正在处理';
+  else if (latestRun && ['failed','error','rework'].includes(verdict)) status = '处理失败';
+  else if (latestRun && ['pending','running','queued'].includes(verdict) &&
+    !(questions.length && Date.parse(questions.at(-1).createdAt) > Date.parse(run.createdAt))) status = '正在处理';
+  else if (candidate?.verificationStatus === 'failed') status = '处理失败';
+  else if (questions.length && topic.status !== 'resolved') status = '需要你补充';
+  else if (candidate || ai) status = '结果已到';
+  return {status, candidate, ai, questions};
+}
+
+function collabResultHTML(d, {candidate:c, ai, questions}) {
+  if (!c && !ai) return '';
+  const esc = escapeHTML;
+  const verified = ({passed:'验证通过',failed:'验证失败',accepted_with_exception:'带例外接受'})[c?.verificationStatus] || '未验证';
+  const accepted = c?.latestStage === 'business_accepted' || d.sheet?.deliveryStage === 'business_accepted';
+  const ref = c?.commitOrRef || ai?.commitSha || d.topic.headCommitSha;
+  const notes = [d.sheet?.nextGap, c?.reverifyReason, ...questions.map(e => e.summary || e.bodyMarkdown)].filter(Boolean);
+  const artifacts = [...(c?.artifacts || []), ...(ai?.artifacts || [])];
+  return `<article class="ct-card" style="overflow-wrap:anywhere">
+    <h2>结果交付卡 · ${esc(c?.versionLabel || 'AI 会话')} · ${verified}</h2>
+    <p>${esc(c?.evidenceSummary || ai?.summary || ai?.bodyMarkdown || '查看时间线中的完整记录')}</p>
+    ${ref ? `<p>版本 <code>${esc(ref)}</code></p>` : ''}
+    ${d.topic.baseBranch ? `<p>基线分支 <code>${esc(d.topic.baseBranch)}</code></p>` : ''}
+    ${artifacts.map(a => `<p>产物 <code>${esc(typeof a === 'string' ? a : a.url || a.path || a.name)}</code></p>`).join('')}
+    ${ai ? '<button type="button" data-session>查看 AI 会话</button>' : ''}
+    ${notes.length ? `<h3>需要你看</h3><ul>${notes.map(note => `<li>${esc(note)}</li>`).join('')}</ul>` : ''}
+    ${!d.sheet ? '<p>交付单暂不可用，请等待刷新后验收</p>' : !c ? '<p>确认时将此会话登记为未验证的本地样例</p>' : ''}
+    <div class="ct-card-actions">
+      <button type="button" class="ct-btn-primary" data-accept ${!d.sheet || c?.verificationStatus === 'failed' || accepted && d.topic.status === 'resolved' ? 'disabled' : ''}>${accepted ? (d.topic.status === 'resolved' ? '已确认完成' : '标记已解决') : '确认完成'}</button>
+      <button type="button" data-follow>继续修改</button>
+    </div></article>`;
+}
+function collabRenderProgress() {
+  const d = collabUI.detail, t = d.topic;
+  const progress = collabProgress(d);
+  const {status, candidate, ai} = progress;
+  const tone = ({正在处理:'info',需要你补充:'warn',处理失败:'error',结果已到:'success'})[status];
+  const bar = $('#ctProgress'), result = $('#ctResult');
+  if (bar.dataset.status !== status) {
+    bar.dataset.status = status;
+    bar.innerHTML = status ? `<span class="hui-badge" data-tone="${tone}">${status}</span>
+      ${status === '处理失败' ? '<button type="button">重试</button>' : status === '结果已到' ? '<a href="#ctResult">查看结果</a>' : ''}` : '';
+    if (bar.querySelector('button')) bar.querySelector('button').onclick = collabAction(() => collabStart(t));
+    if (bar.querySelector('a')) bar.querySelector('a').onclick = e => { e.preventDefault(); result.focus(); result.scrollIntoView(); };
+  }
+  const html = collabResultHTML(d, progress);
+  const key = JSON.stringify([candidate?.id, ai?.id, html]);
+  if (result.renderKey === key) return;
+  result.renderKey = key;
+  result.innerHTML = html;
+  if (!html) return;
+  if (ai) result.querySelector('[data-session]').onclick = () => {
+    $('#ctEntries').querySelector(`[data-entry="${CSS.escape(ai.id)}"]`)?.scrollIntoView();
+  };
+  result.querySelector('[data-accept]').onclick = collabAction(async e => {
+    const button = e.currentTarget;
+    button.disabled = true;
+    try { await collabAccept(t, candidate, ai); }
+    finally { if (button.isConnected) button.disabled = false; }
+  });
+  result.querySelector('[data-follow]').onclick = () => {
+    const form = $('#ctFollow');
+    if (!followUps[t.id]) {
+      followUps[t.id] = {candidateId:candidate?.id, parentEntryId:candidate?.id || ai.id, text:'', requestId:collabRequestId()};
+      collabPersist();
+    }
+    form.hidden = false;
+    form.elements.text.focus();
+  };
+}
+async function collabSetStatus(t, status) {
+  if (t.status === status) return;
+  const saved = await api(collabURL(t.id), {method:'PUT', body:JSON.stringify({status, expectedUpdatedAt:t.updatedAt})});
+  const draft = docDrafts[t.id];
+  if (draft && draft.expectedUpdatedAt === t.updatedAt) {
+    if (draft.status === t.status) draft.status = status;
+    draft.expectedUpdatedAt = saved.updatedAt;
+    collabPersist();
+  }
+  Object.assign(t, saved);
+  const row = collabUI.topics.find(x => x.id === t.id);
+  if (row) row.status = status;
+  if (collabUI.detail?.topic === t) {
+    const statusInput = $('#ctDoc').elements.status;
+    statusInput.value = draft?.status || status;
+    $('.ct-pill-status').textContent = status === 'resolved' ? '已解决' : '进行中';
+  }
+}
+async function collabAccept(t, candidate, ai) {
+  // The receipt API requires an actual candidate, even for a session-only delivery.
+  const c = candidate || await collabPost(t.id, '/candidates', {
+    requestId:'session-' + ai.id, commitOrRef:ai.commitSha || 'ai_session:' + ai.id,
+    targetEnv:'local_sample', verificationStatus:'unverified', supersedePrevious:false,
+    evidenceSummary:ai.summary || ai.bodyMarkdown,
+  });
+  if (c.latestStage !== 'business_accepted') {
+    await collabPost(t.id, '/accept', {candidateId:c.id, stage:'business_accepted', requestId:collabRequestId()});
+    c.latestStage = 'business_accepted';
+  }
+  try {
+    await collabSetStatus(t, 'resolved');
+    if (collabUI.detail?.topic === t) collabRender();
+  }
+  finally { await collabRefreshCards(t.id); }
+}
+function collabBindFollowUp(t) {
+  const form = $('#ctFollow'), id = t.id;
+  form.hidden = !followUps[id];
+  form.elements.text.value = followUps[id]?.text || '';
+  form.oninput = form.onchange = () => {
+    followUps[id].text = form.elements.text.value;
+    collabPersist(); collabIndicators(t);
+  };
+  form.onsubmit = collabAction(async e => {
+    e.preventDefault();
+    const follow = followUps[id], button = form.querySelector('button');
+    if (button.disabled || !follow?.text.trim()) return;
+    button.disabled = form.elements.text.readOnly = true;
+    try {
+      if (follow.candidateId) {
+        await collabPost(id, '/accept', {candidateId:follow.candidateId, stage:'returned', note:follow.text, requestId:follow.requestId});
+      }
+      await collabSetStatus(t, 'active');
+      await collabPost(id, '/entries', {kind:'comment', stance:'disagree', summary:'继续修改',
+        bodyMarkdown:follow.text, parentEntryId:follow.parentEntryId});
+      if (followUps[id] === follow) delete followUps[id];
+      collabPersist();
+      if (collabUI.detail?.topic.id === id) {
+        collabRender();
+      }
+      await collabRefreshCards(id);
+      toast('修改要求已发布到当前议题');
+    } finally { button.disabled = form.elements.text.readOnly = false; }
   });
 }

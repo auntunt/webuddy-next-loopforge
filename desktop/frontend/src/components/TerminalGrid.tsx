@@ -175,7 +175,7 @@ function TerminalPane({ session, active, dark, onFocus, onInject, onKill, onExit
 interface TerminalGridProps {
   sessions: PTYSessionSummary[];
   paneSessionIds: string[];
-  activeSessionId: string;
+  activeSessionId: string | null;
   layoutCount: 1 | 2 | 4;
   dark: boolean;
   worktree: WorktreeStatus | null;
@@ -191,10 +191,14 @@ interface TerminalGridProps {
 
 export function TerminalGrid(props: TerminalGridProps) {
   const { sessions, paneSessionIds, activeSessionId, layoutCount, dark, worktree, tools } = props;
-  const visible = paneSessionIds
-    .slice(0, layoutCount)
+  // Only the selected worktree's running sessions can occupy panes.
+  const orderedIds = new Set([...paneSessionIds, ...sessions.map(s => s.id)]);
+  const visible = Array.from(orderedIds)
     .map(id => sessions.find(s => s.id === id))
-    .filter((s): s is PTYSessionSummary => Boolean(s));
+    .filter((s): s is PTYSessionSummary => Boolean(s))
+    .slice(0, layoutCount);
+  const activeSession = sessions.find(s => s.id === activeSessionId);
+  if (activeSession && !visible.includes(activeSession)) visible[0] = activeSession;
 
   const availTUIs = tools.filter(t => t.available && t.kind === 'tui');
 

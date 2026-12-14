@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { FolderOpen, Link2 } from 'lucide-react';
 import { pickRepoFolder } from '../lib/api';
 import type { ConfigView } from '../lib/types';
@@ -93,12 +93,15 @@ export function SettingsModal({ open, config, onClose, onSave, onInstallProtocol
   const [repoPaths, setRepoPaths] = useState('{}');
   const [runnerToken, setRunnerToken] = useState('');
 
-  useEffect(() => {
-    if (open && config) {
-      setServerUrl(config.serverUrl || '');
+  const wasOpenRef = useRef(false);
+  useLayoutEffect(() => {
+    const opening = open && !wasOpenRef.current;
+    wasOpenRef.current = open;
+    if (opening) {
+      setServerUrl(config?.serverUrl || '');
       setApiToken('');
-      setWtRoot(config.worktreeRoot || '');
-      setRepoPaths(JSON.stringify(config.repoPaths || {}, null, 2));
+      setWtRoot(config?.worktreeRoot || '');
+      setRepoPaths(JSON.stringify(config?.repoPaths || {}, null, 2));
       setRunnerToken('');
     }
   }, [open, config]);
@@ -215,5 +218,42 @@ export function ManualTasteModal({ open, onClose, onSave }: ManualTasteModalProp
         </div>
       </div>
     </div>
+  );
+}
+
+interface RemoveWorktreeModalProps {
+  path: string;
+  dirtyFiles?: string[];
+  busy: boolean;
+  onClose: () => void;
+  onRemove: (mode: 'keep' | 'delete' | 'force') => void;
+}
+
+export function RemoveWorktreeModal({ path, dirtyFiles, busy, onClose, onRemove }: RemoveWorktreeModalProps) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    const el = dialog.current!;
+    el.showModal();
+    return () => el.close();
+  }, []);
+
+  return (
+    <dialog ref={dialog} aria-labelledby="remove-title" onCancel={e => {
+      e.preventDefault();
+      if (!busy) onClose();
+    }} className="m-auto w-[480px] max-w-[94vw] rounded-xl bg-[var(--popover)] p-5 text-[13px] text-[var(--foreground)] shadow-[var(--shadow-popover)] backdrop:bg-black/50">
+      <h3 id="remove-title" className="text-[15px] font-semibold">{dirtyFiles ? '强制删除会丢失以下未提交修改' : '移除工作区'}</h3>
+      <p className="my-3 break-all">{path}</p>
+      {dirtyFiles && (
+        <pre className="mb-3 max-h-[36vh] overflow-auto rounded bg-[var(--background)] p-2">{dirtyFiles.join('\n')}</pre>
+      )}
+      <div className="flex flex-wrap justify-end gap-2">
+        <button disabled={busy} className="rounded-md px-2 py-2 hover:bg-[var(--accent)]" onClick={onClose}>取消</button>
+        <button disabled={busy} className="rounded-md border border-[var(--border)] px-2 py-2 hover:bg-[var(--accent)]" onClick={() => onRemove('keep')}>仅从列表移除（保留本地文件）</button>
+        <button key={dirtyFiles ? 'force' : 'delete'} disabled={busy} className="rounded-md px-2 py-2 text-[var(--destructive)] hover:bg-[var(--accent)]" onClick={() => onRemove(dirtyFiles ? 'force' : 'delete')}>
+          {dirtyFiles ? '强制删除并丢弃修改' : '删除本地工作区'}
+        </button>
+      </div>
+    </dialog>
   );
 }

@@ -173,7 +173,9 @@ func (m *WorktreeManager) EnsureWorktree(ctx context.Context, req EnsureWorktree
 	handoffPath := filepath.Join(wtPath, ".webuddy-handoff.md")
 	if req.TicketID != "" || req.Diagnosis != "" || len(req.BlockingFindings) > 0 || len(req.BlindSpots) > 0 || req.Prompt != "" {
 		content := renderHandoffMarkdown(req, branch, wtPath)
-		_ = os.WriteFile(handoffPath, []byte(content), 0o600)
+		if err := os.WriteFile(handoffPath, []byte(content), 0o600); err != nil {
+			return nil, fmt.Errorf("write task handoff: %w", err)
+		}
 	}
 	if _, _, _, hasTMH := DetectTMH(cfg, wtPath); hasTMH {
 		_ = writeTMHMCPSnippet(wtPath, cfg)
@@ -306,27 +308,67 @@ func (m *WorktreeManager) DiffStat(ctx context.Context, wtPath, baseBranch strin
 	return info, nil
 }
 
-// Remove deletes the git worktree on disk (if present) and removes its metadata entry.
-func (m *WorktreeManager) Remove(ctx context.Context, idOrPath string, force bool) error {
+type ErrWorktreeDirty struct {
+	DirtyFiles []string
+}
+
+func (*ErrWorktreeDirty) Error() string {
+	return "工作区存在未提交修改，请选择仅移出列表或强制删除"
+}
+
+// Remove forgets a worktree and, unless keepFiles is set, removes it from Git.
+func (m *WorktreeManager) Remove(ctx context.Context, idOrPath string, force bool, keepFiles ...bool) error {
 	entry, ok := m.Get(idOrPath)
 	if !ok {
 		return fmt.Errorf("worktree %q not found", idOrPath)
 	}
-	if _, err := os.Stat(entry.Path); err == nil && entry.RepoPath != "" {
-		args := []string{"worktree", "remove"}
-		if force {
-			args = append(args, "--force")
-		}
-		args = append(args, entry.Path)
-		if err := runGit(ctx, entry.RepoPath, args...); err != nil {
+	defer lockRepo(entry.RepoPath)()
+	if current, ok := m.Get(entry.ID); !ok || current.Path != entry.Path {
+		return fmt.Errorf("worktree %q changed during removal", idOrPath)
+	}
+	if len(keepFiles) == 0 || !keepFiles[0] {
+		if err := removeGitWorktree(ctx, entry, force); err != nil {
 			return err
 		}
 	}
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	delete(m.entries, entry.ID)
-	err := m.saveLocked()
-	m.mu.Unlock()
-	return err
+	if err := m.saveLocked(); err != nil {
+		m.entries[entry.ID] = *entry
+		return err
+	}
+	return nil
+}
+
+func removeGitWorktree(ctx context.Context, entry *WorktreeEntry, force bool) error {
+	if _, err := os.Stat(entry.Path); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if entry.RepoPath == "" {
+		return errors.New("missing repository path")
+	}
+	args := []string{"worktree", "remove"}
+	if force {
+		args = append(args, "--force")
+	} else {
+		// NUL delimiters preserve whitespace and newlines in file names.
+		status, err := gitOutput(ctx, entry.Path, "status", "--porcelain", "-z", "--no-renames", "--untracked-files=all", "--ignore-submodules=none")
+		if err != nil {
+			return err
+		}
+		if status != "" {
+			paths := strings.Split(strings.TrimSuffix(status, "\x00"), "\x00")
+			for i, record := range paths {
+				paths[i] = record[3:]
+			}
+			return &ErrWorktreeDirty{DirtyFiles: paths}
+		}
+	}
+	return runGit(ctx, entry.RepoPath, append(args, "--", entry.Path)...)
 }
 
 func (m *WorktreeManager) resolveOrCloneRepo(ctx context.Context, cfg Config, req EnsureWorktreeRequest) (string, error) {

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { BookOpen, BrainCircuit, ExternalLink, GitBranch, Plus, ShieldCheck, Sun, Settings, Terminal, Zap } from 'lucide-react';
 import { Sidebar } from './components/Sidebar';
 import { Topbar } from './components/Topbar';
@@ -6,11 +6,17 @@ import { TerminalGrid } from './components/TerminalGrid';
 import { RightDrawer } from './components/RightDrawer';
 import { TasteGraphView } from './components/TasteGraphView';
 import { CommandPalette, type PaletteCommand } from './components/CommandPalette';
-import { ManualTasteModal, NewWorktreeModal, SettingsModal } from './components/Modals';
-import { companionApi } from './lib/api';
-import type { ContextSnippet, DistillationReport, RemoteSnapshot, RiskCheckResult, StateResponse } from './lib/types';
+import { ManualTasteModal, NewWorktreeModal, RemoveWorktreeModal, SettingsModal } from './components/Modals';
+import { ApiError, companionApi } from './lib/api';
+import type { ContextSnippet, DistillationReport, PTYSessionSummary, RemoteSnapshot, RiskCheckResult, StateResponse } from './lib/types';
 
 const THEME_KEY = 'wb-companion:theme';
+
+function runningSessions(sessions: PTYSessionSummary[], wt: { id: string; path: string } | null) {
+  if (!wt) return [];
+  return sessions.filter(s => s.state !== 'exited' && s.worktreePath === wt.path && (!s.worktreeId || s.worktreeId === wt.id))
+    .sort((a, b) => b.startedAt.localeCompare(a.startedAt) || b.id.localeCompare(a.id));
+}
 
 export default function App() {
   const [dark, setDark] = useState<boolean>(() => localStorage.getItem(THEME_KEY) !== 'light');
@@ -24,7 +30,12 @@ export default function App() {
   const [selectedWtId, setSelectedWtId] = useState('');
   const [layoutCount, setLayoutCount] = useState<1 | 2 | 4>(1);
   const [paneSessionIds, setPaneSessionIds] = useState<string[]>([]);
-  const [activeSessionId, setActiveSessionId] = useState('');
+  const [preferredSessionId, setPreferredSessionId] = useState('');
+  const [removal, setRemoval] = useState<{ id: string; path: string; dirtyFiles?: string[] } | null>(null);
+  const [removing, setRemoving] = useState(false);
+  const stateRequest = useRef(0);
+  const diffRequest = useRef(0);
+  const continuing = useRef(false);
 
   const [kbSnippets, setKbSnippets] = useState<ContextSnippet[]>([]);
   const [selectedKbIds, setSelectedKbIds] = useState<Set<string>>(new Set());
@@ -56,18 +67,14 @@ export default function App() {
   }, [dark]);
 
   const loadState = useCallback(async () => {
+    const request = ++stateRequest.current;
     try {
       const s = await companionApi.fetchState();
-      setStateData(s);
-      setSelectedWtId(cur => cur || s.worktrees[0]?.id || '');
-
-      const validIds = new Set((s.sessions || []).map(x => x.id));
-      setPaneSessionIds(prev => {
-        const kept = prev.filter(id => validIds.has(id));
-        if (kept.length === 0 && s.sessions.length > 0) return [s.sessions[0].id];
-        return kept;
-      });
-      setActiveSessionId(cur => (cur && validIds.has(cur) ? cur : s.sessions[0]?.id || ''));
+      if (request === stateRequest.current) {
+        setStateData(s);
+        setSelectedWtId(cur => s.worktrees.some(w => w.id === cur) ? cur : s.worktrees[0]?.id || '');
+      }
+      return s;
     } catch {
       // bridge starting up
     }
@@ -82,6 +89,9 @@ export default function App() {
   }, []);
 
   const currentWorktree = (stateData?.worktrees || []).find(w => w.id === selectedWtId) || null;
+
+  const sessions = runningSessions(stateData?.sessions || [], currentWorktree);
+  const activeSessionId = sessions.find(s => s.id === preferredSessionId)?.id ?? sessions[0]?.id ?? null;
 
   const loadKB = useCallback(async () => {
     try {
@@ -98,10 +108,12 @@ export default function App() {
   }, [currentWorktree?.projectId, kbQuery]);
 
   const loadDiff = useCallback(async (wtId: string) => {
+    const request = ++diffRequest.current;
     if (!wtId) return;
     try {
       const res = await companionApi.fetchDiff(wtId);
-      setDiffText(res.diff.diffStat || res.diff.statusShort || '工作区干净');
+      if (request !== diffRequest.current) return;
+      setDiffText([res.diff.statusShort, res.diff.diffStat].filter(Boolean).join('\n') || '工作区干净');
       setHandoffText(res.handoff || '');
     } catch {
       // ignore
@@ -123,19 +135,25 @@ export default function App() {
   useEffect(() => {
     loadState();
     loadRemote();
-    const timer = window.setInterval(() => loadState(), 8000);
-    return () => window.clearInterval(timer);
   }, [loadState, loadRemote]);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      loadState();
+      loadDiff(selectedWtId);
+    }, 8000);
+    return () => window.clearInterval(timer);
+  }, [loadState, loadDiff, selectedWtId]);
 
   useEffect(() => {
     loadKB();
   }, [loadKB]);
 
   useEffect(() => {
-    if (selectedWtId) {
-      setRiskResult(null);
-      loadDiff(selectedWtId);
-    }
+    setRiskResult(null);
+    setDiffText('');
+    setHandoffText('');
+    loadDiff(selectedWtId);
   }, [selectedWtId, loadDiff]);
 
   useEffect(() => {
@@ -178,11 +196,11 @@ export default function App() {
   }, [loadState, notify]);
 
   const selectSession = (sid: string) => {
-    setActiveSessionId(sid);
+    setPreferredSessionId(sid);
+    setActiveView('tui');
     setPaneSessionIds(prev => {
-      if (prev.includes(sid)) return prev;
-      if (prev.length < layoutCount) return [...prev, sid];
-      return [sid, ...prev.slice(1)];
+      if (prev.slice(0, layoutCount).includes(sid)) return prev;
+      return [sid, ...prev.filter(id => id !== sid)].slice(0, layoutCount);
     });
   };
 
@@ -193,14 +211,33 @@ export default function App() {
     }
     try {
       const res = await companionApi.startPTY({ worktreeId: currentWorktree.id, tool, cols: 110, rows: 32 });
-      setActiveView('tui');
-      await loadState();
-      if (paneSessionIds.length >= layoutCount && layoutCount < 4) {
+      if (sessions.length >= layoutCount && layoutCount < 4) {
         setLayoutCount(layoutCount === 1 ? 2 : 4);
       }
       selectSession(res.session.id);
+      await loadState();
     } catch (e) {
       notify((e as Error).message, 'err');
+    }
+  };
+
+  const removeWorktree = async (mode: 'keep' | 'delete' | 'force') => {
+    if (!removal || removing || (mode === 'force' && !removal.dirtyFiles)) return;
+    setRemoving(true);
+    try {
+      await companionApi.removeWorktree(removal.id, { keepFiles: mode === 'keep', force: mode === 'force' });
+      setRemoval(null);
+      notify(mode === 'keep' ? '已移出列表，本地文件已保留' : '已删除本地工作区', 'ok');
+      await loadState();
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 409 && e.code === 'worktree_dirty') {
+        setRemoval({ ...removal, dirtyFiles: e.dirtyFiles || [] });
+      } else {
+        setRemoval(null);
+        notify((e as Error).message, 'err');
+      }
+    } finally {
+      setRemoving(false);
     }
   };
 
@@ -273,7 +310,7 @@ export default function App() {
       label: '写入 .webuddy/context.md 并注入活跃 TUI',
       hint: '零 MCP',
       icon: <Zap className="h-3.5 w-3.5" />,
-      run: () => materializeKB(activeSessionId),
+      run: () => activeSessionId ? materializeKB(activeSessionId) : notify('请先启动当前工作区的终端', 'err'),
     },
     {
       id: 'act:distill',
@@ -337,34 +374,52 @@ export default function App() {
           setSelectedWtId(id);
           setActiveView('tui');
         }}
-        onDeleteWorktree={async id => {
-          try {
-            await companionApi.removeWorktree(id);
-            if (selectedWtId === id) setSelectedWtId('');
-            notify('已移除 Worktree', 'ok');
-            loadState();
-          } catch (e) {
-            notify((e as Error).message, 'err');
-          }
+        onDeleteWorktree={id => {
+          const wt = stateData?.worktrees.find(w => w.id === id);
+          if (wt) setRemoval({ id, path: wt.path });
         }}
         onOpenNewWorktree={() => setNewWtOpen(true)}
         onRefresh={() => {
+          loadDiff(selectedWtId);
           loadState();
           loadRemote();
           loadKB();
         }}
         onOpenPalette={() => setPaletteOpen(true)}
-        onEjectItem={async item => {
+        onEjectItem={async ({ title, ...item }) => {
+          if (continuing.current) return;
+          continuing.current = true;
+          notify('正在准备本地工作区…');
           try {
-            const res = await companionApi.ejectRemote({ ...item, noWake: true });
-            notify('已检出到本地 Worktree', 'ok');
-            await loadState();
-            if (res.worktree?.id) {
-              setSelectedWtId(res.worktree.id);
-              setActiveView('tui');
+            const { worktree } = await companionApi.ejectRemote({ ...item, prompt: title, noWake: true });
+            if (!worktree) throw new Error('未能获取本地工作区');
+            const snapshot = await loadState();
+            setSelectedWtId(worktree.id);
+            setActiveView('tui');
+            if (!snapshot) throw new Error('工作区已准备好，请刷新后启动助手');
+            const agents = snapshot.tools.filter(t => t.available && t.kind === 'tui' && t.id !== 'shell');
+            const runningAgents = runningSessions(snapshot.sessions, worktree)
+              .filter(s => agents.some(t => t.id === s.toolId));
+            const existing = runningAgents.find(s => s.id === activeSessionId) ?? runningAgents[0];
+            const agent = agents.find(t => t.id === existing?.toolId)
+              ?? agents.find(t => t.id === snapshot.config.defaultTui) ?? agents[0];
+            if (!agent) throw new Error('工作区已准备好，未检测到可用的 AI 助手');
+            if (existing) {
+              selectSession(existing.id);
+              notify(`已切换到 ${agent.name}，任务交接文件已更新`, 'ok');
+            } else {
+              const { session } = await companionApi.startPTY({
+                worktreeId: worktree.id, tool: agent.id, cols: 110, rows: 32,
+                prompt: '请阅读 .webuddy-handoff.md，继续执行其中的任务并验证结果。',
+              });
+              selectSession(session.id);
+              await loadState();
+              notify(`任务已交给 ${agent.name}`, 'ok');
             }
           } catch (e) {
             notify((e as Error).message, 'err');
+          } finally {
+            continuing.current = false;
           }
         }}
         onSwitchView={setActiveView}
@@ -398,7 +453,7 @@ export default function App() {
           <main className="flex min-w-0 flex-1 flex-col">
             {activeView === 'tui' ? (
               <TerminalGrid
-                sessions={stateData?.sessions || []}
+                sessions={sessions}
                 paneSessionIds={paneSessionIds}
                 activeSessionId={activeSessionId}
                 layoutCount={layoutCount}
@@ -508,6 +563,10 @@ export default function App() {
           }
         }}
       />
+
+      {removal && (
+        <RemoveWorktreeModal {...removal} busy={removing} onClose={() => setRemoval(null)} onRemove={removeWorktree} />
+      )}
 
       <SettingsModal
         open={settingsOpen}

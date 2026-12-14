@@ -56,6 +56,12 @@ export async function pickRepoFolder(): Promise<string> {
   return '';
 }
 
+export class ApiError extends Error {
+  constructor(message: string, readonly status: number, readonly code?: string, readonly dirtyFiles?: string[]) {
+    super(message);
+  }
+}
+
 async function req<T>(path: string, opts: RequestInit = {}): Promise<T> {
   const base = await getBridgeURL();
   const res = await fetch(base + path, {
@@ -64,7 +70,7 @@ async function req<T>(path: string, opts: RequestInit = {}): Promise<T> {
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error((data as { error?: string }).error || `HTTP ${res.status}`);
+    throw new ApiError(data.error || `HTTP ${res.status}`, res.status, data.code, data.dirtyFiles);
   }
   return data as T;
 }
@@ -84,17 +90,19 @@ export const companionApi = {
   }) => req<{ ok: boolean; result: MaterializeResult }>('/api/context/materialize', { method: 'POST', body: JSON.stringify(body) }),
   createWorktree: (body: { repoPath: string; branch: string; baseBranch?: string }) =>
     req<{ ok: boolean; worktree: { id: string } }>('/api/worktrees', { method: 'POST', body: JSON.stringify(body) }),
-  removeWorktree: (id: string) =>
-    req<{ ok: boolean }>(`/api/worktrees/${encodeURIComponent(id)}?force=1`, { method: 'DELETE' }),
+  removeWorktree: (id: string, opts?: { force?: boolean; keepFiles?: boolean }) => {
+    const query = opts?.keepFiles ? '?keepFiles=1' : opts?.force ? '?force=1' : '';
+    return req<{ ok: boolean }>(`/api/worktrees/${encodeURIComponent(id)}${query}`, { method: 'DELETE' });
+  },
   fetchDiff: (id: string) =>
     req<{ diff: { diffStat: string; statusShort: string }; handoff: string }>(`/api/worktrees/${encodeURIComponent(id)}/diff`),
   runRiskCheck: (id: string) =>
     req<RiskCheckResult>(`/api/worktrees/${encodeURIComponent(id)}/risk-check`, { method: 'POST' }),
-  ejectRemote: (body: { reviewId?: string; ticketId?: string; projectId?: string; repoPath?: string; noWake?: boolean }) =>
-    req<{ worktree?: { id: string } }>('/api/eject', { method: 'POST', body: JSON.stringify(body) }),
+  ejectRemote: (body: { reviewId?: string; ticketId?: string; projectId?: string; repoPath?: string; prompt?: string; noWake?: boolean }) =>
+    req<{ worktree?: { id: string; path: string } }>('/api/eject', { method: 'POST', body: JSON.stringify(body) }),
   wakeDesktop: (body: { worktreeId: string; tool?: string; inTerminal?: boolean }) =>
     req<{ ok: boolean }>('/api/wake', { method: 'POST', body: JSON.stringify(body) }),
-  startPTY: (body: { worktreeId: string; tool: string; cols: number; rows: number }) =>
+  startPTY: (body: { worktreeId: string; tool: string; prompt?: string; cols: number; rows: number }) =>
     req<{ ok: boolean; session: PTYSessionSummary }>('/api/pty/sessions', { method: 'POST', body: JSON.stringify(body) }),
   killPTY: (id: string) => req<{ ok: boolean }>(`/api/pty/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   fetchDistillReport: () => req<{ ok: boolean; report: DistillationReport }>('/api/distill/report?refresh=1'),

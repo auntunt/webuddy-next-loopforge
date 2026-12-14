@@ -74,14 +74,43 @@ func EstimateTokens(text string) int {
 	return est
 }
 
+var ErrSessionWorktreeMismatch = errors.New("目标终端会话不属于当前工作区，已拦截注入")
+
 // MaterializeContext writes a token-budgeted .webuddy/context.md inside the target worktree,
 // ignores .webuddy/ in .git/info/exclude so git status stays clean, and optionally sends a
 // short ~30-token activation pointer into a running PTY session.
 func MaterializeContext(ctx context.Context, wtMgr *WorktreeManager, ptyMgr *PTYManager, req MaterializeContextRequest) (*MaterializeContextResult, error) {
-	wtPath := strings.TrimSpace(req.WorktreePath)
+	suppliedPath := strings.TrimSpace(req.WorktreePath)
+	wtPath := suppliedPath
+	resolved := false
 	if req.WorktreeID != "" && wtMgr != nil {
 		if wt, ok := wtMgr.Get(req.WorktreeID); ok {
 			wtPath = wt.Path
+			resolved = true
+		}
+	}
+	sid := strings.TrimSpace(req.InjectSessionID)
+	var sess *PTYSession
+	if sid != "" {
+		if ptyMgr == nil {
+			return nil, errors.New("PTY manager unavailable")
+		}
+		var ok bool
+		sess, ok = ptyMgr.Get(sid)
+		if !ok {
+			return nil, fmt.Errorf("target PTY session %q not found", sid)
+		}
+		session := sess.Summary()
+		sessionPath := filepath.Clean(session.WorktreePath)
+		// Path-only PTYs may bind by the registry's verified path.
+		idMismatch := req.WorktreeID != "" && session.WorktreeID != req.WorktreeID && (session.WorktreeID != "" || !resolved)
+		if idMismatch ||
+			(suppliedPath != "" && filepath.Clean(suppliedPath) != sessionPath) ||
+			(wtPath != "" && filepath.Clean(wtPath) != sessionPath) {
+			return nil, ErrSessionWorktreeMismatch
+		}
+		if session.State == "exited" {
+			return nil, errors.New("target PTY session has exited")
 		}
 	}
 	if wtPath == "" {
@@ -119,11 +148,7 @@ func MaterializeContext(ctx context.Context, wtMgr *WorktreeManager, ptyMgr *PTY
 		MCPBaselineTokens: baseline,
 	}
 
-	if sid := strings.TrimSpace(req.InjectSessionID); sid != "" && ptyMgr != nil {
-		sess, ok := ptyMgr.Get(sid)
-		if !ok {
-			return nil, fmt.Errorf("target PTY session %q not found", sid)
-		}
+	if sess != nil {
 		prompt := "请先阅读并严格遵循工作区 .webuddy/context.md 中已挂载的团队知识与个人品味规范，再继续当前任务。"
 		if err := sess.Write([]byte(prompt + "\r")); err != nil {
 			return nil, fmt.Errorf("inject into PTY session: %w", err)
