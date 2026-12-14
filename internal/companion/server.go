@@ -141,6 +141,7 @@ func NewServer(svc *Service) http.Handler {
 		c.Status(resp.StatusCode)
 		_, _ = io.Copy(c.Writer, resp.Body)
 	})
+	r.GET("/api/collab/topics/:id/artifact-preview", svc.artifactPreview)
 	r.GET("/api/collab/topics/:id/delivery-sheet", func(c *gin.Context) {
 		out, err := svc.API().GetCollabDeliverySheet(c.Request.Context(), c.Param("id"))
 		if err != nil {

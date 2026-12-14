@@ -50,6 +50,10 @@ type PTYSession struct {
 	exited         bool
 	exitCode       *int
 	ring           []byte
+	baseline       *RunBaseline
+	exitOnce       sync.Once
+	exitFiles      []OutcomeFile
+	stoppedByUser  bool
 	subs           map[chan []byte]struct{}
 	transcriptPath string
 	inputBuf       strings.Builder
@@ -96,6 +100,7 @@ func (m *PTYManager) StartForTopic(topicID, worktreeID, worktreePath, toolID, pr
 	// while ensuring launchd minimal PATH includes the resolved binary's directory (e.g. nvm node).
 	cmd.Env = append(astraCommandEnv(bin), "TERM=xterm-256color", "COLORTERM=truecolor")
 
+	baseline := CaptureWorkspaceBaseline(worktreePath)
 	ptmx, err := pty.StartWithSize(cmd, &pty.Winsize{Cols: cols, Rows: rows})
 	if err != nil {
 		return PTYSessionSummary{}, fmt.Errorf("start pty: %w", err)
@@ -106,6 +111,7 @@ func (m *PTYManager) StartForTopic(topicID, worktreeID, worktreePath, toolID, pr
 	transcriptPath := filepath.Join(HomeDir(), "sessions", id+".jsonl")
 	sess := &PTYSession{
 		id:             id,
+		baseline:       baseline,
 		topicID:        strings.TrimSpace(topicID),
 		worktreeID:     worktreeID,
 		worktreePath:   worktreePath,
@@ -246,7 +252,7 @@ func (s *PTYSession) Summary() PTYSessionSummary {
 	state := "working"
 	if s.exited {
 		state = "exited"
-	} else if time.Since(s.lastOutputAt) > 4*time.Second {
+	} else if time.Since(s.lastOutputAt) > 3*time.Second && terminalPrompt(CleanTerminalText(s.ring[max(0, len(s.ring)-4096):])) {
 		state = "needs_input"
 	}
 	return PTYSessionSummary{
@@ -315,9 +321,19 @@ func (s *PTYSession) Subscribe() ([]byte, <-chan []byte, func()) {
 	return backlog, ch, unsub
 }
 
+// SnapshotOutput returns an independent copy of the recent terminal output.
+func (s *PTYSession) SnapshotOutput() []byte {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]byte(nil), s.ring...)
+}
+
 // Close kills the child process and closes the PTY master fd.
 func (s *PTYSession) Close() {
 	s.mu.Lock()
+	if !s.exited {
+		s.stoppedByUser = true
+	}
 	if s.cmd != nil && s.cmd.Process != nil && !s.exited {
 		_ = s.cmd.Process.Kill()
 	}

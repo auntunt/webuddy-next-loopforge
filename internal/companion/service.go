@@ -50,16 +50,17 @@ type DoctorReport struct {
 
 // Service coordinates Companion config, remote Webuddy client, worktrees, PTYs, and runner.
 type Service struct {
-	mu        sync.RWMutex
-	cfg       Config
-	client    *Client
-	saveMu    sync.Mutex
-	publishMu sync.Mutex
-	Worktrees *WorktreeManager
-	PTYs      *PTYManager
-	Loops     *CollabLoops
-	Runner    *RunnerBridge
-	syncer    *syncCoordinator
+	mu            sync.RWMutex
+	cfg           Config
+	client        *Client
+	saveMu        sync.Mutex
+	publishMu     sync.Mutex
+	outcomeEvents sync.Map
+	Worktrees     *WorktreeManager
+	PTYs          *PTYManager
+	Loops         *CollabLoops
+	Runner        *RunnerBridge
+	syncer        *syncCoordinator
 }
 
 // NewService constructs a ready-to-use Companion Service from loaded config.
@@ -77,7 +78,18 @@ func NewService(cfg Config) (*Service, error) {
 		syncer:    &syncCoordinator{},
 	}
 	svc.Loops = newCollabLoops(svc)
-	svc.PTYs.OnSessionExit = svc.Loops.onSessionExit
+	svc.PTYs.OnSessionExit = func(id, worktree string, code int) {
+		// Snapshot before waking a worker that may change the same files.
+		if session, ok := svc.PTYs.Get(id); ok && session.topicID != "" {
+			loop := svc.Loops.Get(session.topicID)
+			// A verified loop can finish just before its terminal closes.
+			if !loop.ownsExit(session) {
+				session.captureExitFiles()
+				go svc.HandlePTYExit(context.Background(), session, code)
+			}
+		}
+		svc.Loops.onSessionExit(id, worktree, code)
+	}
 	return svc, nil
 }
 

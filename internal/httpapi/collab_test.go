@@ -206,3 +206,14 @@ func TestCollabUploadLimitAndEntryKinds(t *testing.T) {
 	}
 	collabRequest(t, h, "POST", base+"/entries", map[string]string{"kind": "invalid"}, 400)
 }
+
+func TestCollabOutcomeMetadataRoundTrip(t *testing.T) {
+	h, store := collabTestServer(t)
+	topic := collabDecode[domain.CollabTopic](t, collabRequest(t, h, "POST", "/api/collab/topics", map[string]string{"title": "成果回写"}, 201))
+	meta := `{"schemaVersion":1,"status":"review","files":[{"path":"报告.md"}]}`
+	entry := collabDecode[domain.CollabEntry](t, collabRequest(t, h, "POST", "/api/collab/topics/"+topic.ID+"/entries", domain.CollabEntry{Kind: "fix_receipt", AuthorKind: "ai", Summary: "生成报告", BodyMarkdown: "验证通过", MetaJSON: meta}, 201))
+	entries, err := store.ListCollabEntries(topic.ID)
+	if err != nil || entry.MetaJSON != meta || len(entries) != 1 || entries[0].MetaJSON != meta {
+		t.Fatal(entry, entries, err)
+	}
+}

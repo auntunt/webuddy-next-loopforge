@@ -19,7 +19,15 @@ import (
 	"agentflow/internal/domain"
 )
 
+// Keep the dirty file inventory on disk for crash recovery, out of API responses.
+type loopDiskState struct {
+	CollabLoopState
+	Baseline *RunBaseline `json:"baseline,omitempty"`
+}
+
 type CollabLoopState struct {
+	baseline *RunBaseline
+
 	ID                     string    `json:"id"`
 	TopicID                string    `json:"topicId"`
 	RequestID              string    `json:"requestId"`
@@ -35,6 +43,7 @@ type CollabLoopState struct {
 	Attempt                int       `json:"attempt"`
 	MaxAttempts            int       `json:"maxAttempts"`
 	MaxDurationSec         int       `json:"maxDurationSec"`
+	ExecutionOutput        string    `json:"executionOutput,omitempty"`
 	LastEvidence           string    `json:"lastEvidence"`
 	LastError              string    `json:"lastError"`
 	HumanQuestion          string    `json:"humanQuestion"`
@@ -46,6 +55,19 @@ type CollabLoopState struct {
 
 func (s CollabLoopState) active() bool {
 	return s.Status == "queued" || s.Status == "running" || s.Status == "verifying"
+}
+
+func (s *CollabLoopState) ownsExit(session *PTYSession) bool {
+	if s == nil {
+		return false
+	}
+	if s.active() {
+		return true
+	}
+	if session.startedAt.IsZero() || session.startedAt.After(s.UpdatedAt) {
+		return false
+	}
+	return s.Status == "done" || s.Status == "waiting_human" && s.LastError == ""
 }
 
 func (s *CollabLoopState) defaults() {
@@ -111,6 +133,7 @@ func (l *CollabLoops) save(s *CollabLoopState) error {
 	s.UpdatedAt = time.Now().UTC()
 	if !s.active() {
 		s.LeaseID = ""
+		s.baseline = nil
 	}
 	// Do not share writable slices with API callers or injected executors.
 	stored := *s
@@ -132,7 +155,11 @@ func (l *CollabLoops) save(s *CollabLoopState) error {
 		return err
 	}
 	defer os.Remove(f.Name())
-	err = json.NewEncoder(f).Encode(next)
+	records := make([]loopDiskState, len(next))
+	for i, state := range next {
+		records[i] = loopDiskState{state, state.baseline}
+	}
+	err = json.NewEncoder(f).Encode(records)
 	if err == nil {
 		err = f.Sync()
 	}
@@ -160,9 +187,14 @@ func (l *CollabLoops) RecoverLoops(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	var states []CollabLoopState
-	if err = json.Unmarshal(raw, &states); err != nil {
+	var records []loopDiskState
+	if err = json.Unmarshal(raw, &records); err != nil {
 		return err
+	}
+	states := make([]CollabLoopState, len(records))
+	for i, rec := range records {
+		states[i] = rec.CollabLoopState
+		states[i].baseline = rec.Baseline
 	}
 	l.states = states
 	for _, s := range states {
@@ -224,6 +256,7 @@ func (l *CollabLoops) StartLoop(s CollabLoopState) (CollabLoopState, error) {
 func (l *CollabLoops) enqueue(s CollabLoopState) (CollabLoopState, error) {
 	s.Status, s.LeaseID, s.StartedAt = "queued", rand.Text(), time.Now().UTC()
 	s.Attempt, s.LastError, s.HumanQuestion = 0, "", ""
+	s.baseline, s.ExecutionOutput, s.LastEvidence = nil, "", ""
 	if err := l.save(&s); err != nil {
 		return s, err
 	}
@@ -341,6 +374,13 @@ func (l *CollabLoops) advance(parent context.Context, initial CollabLoopState) e
 			}
 			return err
 		}
+		if s.Attempt == 1 {
+			base := CaptureWorkspaceBaseline(s.WorkspacePath)
+			s, err = transition(func(s *CollabLoopState) { s.baseline = base })
+			if err != nil || s.ID == "" {
+				return err
+			}
+		}
 		l.dispatch(ctx, s)
 		task := s
 		if s.LastError != "" {
@@ -353,7 +393,12 @@ func (l *CollabLoops) advance(parent context.Context, initial CollabLoopState) e
 			err = errLoopDecision
 		}
 		if err == nil {
-			s, err = transition(func(s *CollabLoopState) { s.Status = "verifying"; s.LastEvidence = output })
+			cleanOutput := CleanTerminalText([]byte(output))
+			s, err = transition(func(s *CollabLoopState) {
+				s.Status = "verifying"
+				s.ExecutionOutput = cleanOutput
+				s.LastEvidence = ""
+			})
 			if err != nil || s.ID == "" {
 				return err
 			}
@@ -366,6 +411,11 @@ func (l *CollabLoops) advance(parent context.Context, initial CollabLoopState) e
 		err = ctx.Err()
 	}
 	failure := err
+	verified := false
+	var files []OutcomeFile
+	if failure == nil {
+		files = DiffWorkspaceSinceBaseline(s.WorkspacePath, s.baseline)
+	}
 	s, err = transition(func(s *CollabLoopState) {
 		previous := s.LastError
 		s.LastEvidence, s.LastError = output, ""
@@ -380,6 +430,7 @@ func (l *CollabLoops) advance(parent context.Context, initial CollabLoopState) e
 		case errors.Is(failure, exec.ErrNotFound) || strings.Contains(s.LastError, "CLI not found on PATH"):
 			s.wait("本机缺少所需命令，请确认执行工具和 PATH")
 		case failure == nil && len(s.PendingFeedback) == 0:
+			verified = true
 			s.Status = "done"
 			if s.RequireHumanAcceptance {
 				s.Status = "waiting_human"
@@ -394,7 +445,11 @@ func (l *CollabLoops) advance(parent context.Context, initial CollabLoopState) e
 		}
 	})
 	if err == nil && s.ID != "" {
-		l.report(parent, s)
+		if verified {
+			l.receipt(parent, s, files, initial.LeaseID)
+		} else {
+			l.report(parent, s)
+		}
 	}
 	return err
 }
@@ -472,26 +527,43 @@ func (l *CollabLoops) report(ctx context.Context, s CollabLoopState) {
 	defer cancel()
 	e := domain.CollabEntry{Kind: "ai_session", AuthorKind: "ai", AgentName: s.Tool, Summary: fmt.Sprintf("第 %d 轮验证通过", s.Attempt), BodyMarkdown: "验证已通过，详细证据保存在本机 Loop 记录中。"}
 	if s.VerifyCmd == "" {
-		e.BodyMarkdown = s.LastEvidence
+		e.BodyMarkdown = CleanTerminalText([]byte(s.LastEvidence))
 	}
 	if s.LastError != "" {
 		e.Kind = "comment"
 		e.Summary = fmt.Sprintf("第 %d 轮未通过验证", s.Attempt)
 		e.BodyMarkdown = "请查看本机 Loop 的验证记录。"
 	}
-	post := func(entry domain.CollabEntry) {
-		if _, err := l.svc.API().CreateCollabEntry(ctx, s.TopicID, entry); err != nil {
-			log.Printf("collab loop %s receipt: %v", s.ID, err)
-		}
-	}
-	if s.HumanQuestion == "" || s.LastError == "" {
-		post(e)
-	}
 	if s.HumanQuestion != "" {
 		e.Kind = "comment"
 		e.Stance = "question"
 		e.Summary = s.HumanQuestion
 		e.BodyMarkdown = s.HumanQuestion
-		post(e)
+	}
+	if _, err := l.svc.API().CreateCollabEntry(ctx, s.TopicID, e); err != nil {
+		log.Printf("collab loop %s receipt: %v", s.ID, err)
+	}
+}
+
+func (l *CollabLoops) receipt(ctx context.Context, s CollabLoopState, files []OutcomeFile, lease string) {
+	summary := fmt.Sprintf("第 %d 轮验证通过", s.Attempt)
+	if s.ExecutionOutput != "" || len(files) > 0 {
+		summary = outcomeSummary(s.ExecutionOutput, files)
+	}
+	detail := fmt.Sprintf("\n\n第 %d 轮验证通过", s.Attempt)
+	if s.ExecutionOutput != summary {
+		detail = s.ExecutionOutput + detail
+	}
+	if evidence := CleanTerminalText([]byte(s.LastEvidence)); evidence != "" {
+		detail += "\n" + evidence
+	}
+	check := "自动审查"
+	if strings.TrimSpace(s.VerifyCmd) != "" {
+		check = "验证命令"
+	}
+	o := TaskOutcome{TopicID: s.TopicID, RunID: s.ID, EventID: "loop:" + lease + ":verified", Source: "loop", Status: "review", Summary: summary, Files: files, Checks: []OutcomeCheck{{Name: check, Status: "passed"}}, Question: s.HumanQuestion}
+	l.svc.postOutcome(ctx, s.Tool, o, strings.TrimSpace(detail))
+	if s.HumanQuestion != "" {
+		l.report(ctx, s)
 	}
 }
