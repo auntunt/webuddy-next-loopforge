@@ -139,7 +139,7 @@ function collabRender() {
         ${t.baseBranch ? `<span class="ct-pill ct-pill-mono">分支 ${esc(t.baseBranch)}</span>` : ''}
         ${t.headCommitSha ? `<span class="ct-pill ct-pill-mono">HEAD ${esc(t.headCommitSha)}</span>` : ''}
         <span class="ct-pill">${(d.sources || []).length} 素材</span>
-        <span class="ct-pill">${(d.entries || []).filter(x => x.kind === 'ai_audit').length} 评审</span>
+        <span class="ct-pill" id="ctReviewCount"></span>
         ${metrics.map(([k, v]) => `<span class="ct-pill ct-pill-metric"><strong>${esc(k)}</strong> ${esc(String(v))}</span>`).join('')}
       </div>
       <div class="ct-toolbar" style="flex-wrap:wrap">
@@ -147,6 +147,7 @@ function collabRender() {
         <span id="ctSync" class="ct-muted"></span>
         <span id="ctSaveState" class="ct-muted" role="status"></span>
         <button type="submit" form="ctDoc" id="ctSave">保存文档</button>
+        <button type="button" id="ctAstraReview">Astra 自动审查</button>
         <select id="ctTool" aria-label="处理工具" style="width:auto"><option value="claude">Claude Code</option><option value="codex">Codex</option></select>
         <button type="button" id="ctStart" class="ct-btn-primary">开始处理</button>
       </div>
@@ -198,6 +199,7 @@ function collabRender() {
   });
   $('#ctTool').value = collabUI.tool || 'claude';
   $('#ctTool').onchange = e => { collabUI.tool = e.target.value; };
+  $('#ctAstraReview').onclick = collabAction(() => collabAstraReview(t));
   $('#ctStart').onclick = collabAction(() => collabStart(t));
   doc.onsubmit = collabAction(async e => {
     e.preventDefault();
@@ -336,9 +338,10 @@ function collabRenderAuditGroups(items) {
 }
 function collabRenderEntries() {
   const {entries, topic} = collabUI.detail, esc = escapeHTML;
+  $('#ctReviewCount').textContent = entries.filter(e => e.kind === 'ai_audit' || e.kind === 'ai_review').length + ' 评审';
   const list = $('#ctEntries');
   const editing = new Map(Array.from(list.querySelectorAll('[data-editing]'), card => [card.dataset.entry, card]));
-  list.innerHTML = [...entries].reverse().map(e => `<article class="ct-card ct-kind-${esc(e.kind)} ${e.kind === 'fix_receipt' ? 'ct-receipt' : ''}" data-entry="${esc(e.id)}"><header><div class="ct-card-top"><strong>${esc(({comment:'评论',ai_audit:'AI 评审',ai_session:'AI 会话',fix_receipt:'修复回执',delivery_candidate:'交付候选',acceptance_receipt:'验收记录',debate_reply:'回复',orchestrator_note:'调度记录'})[e.kind] || e.kind)}</strong>${e.commitSha ? `<code class="ct-sha">${esc(e.commitSha)}</code>` : ''}</div><span>${esc(e.agentName || e.authorName)} · ${esc(new Date(e.createdAt).toLocaleString())}</span></header>${e.summary ? `<h3>${esc(e.summary)}</h3>` : ''}${e.kind === 'ai_audit' ? `<div class="ct-checklist">${collabRenderAuditGroups(e.items || [])}</div><div class="ct-card-actions"><button data-save-items>保存批注</button><button data-drop class="ct-btn-primary">生成并复制 Drop 指令</button></div><details><summary>查看评审原文</summary><div class="markdown-body">${renderMarkdown(e.bodyMarkdown)}</div></details>` : `<div class="markdown-body">${renderMarkdown(e.bodyMarkdown)}</div>${e.kind === 'ai_session' ? '<div class="ct-card-actions"><button data-drop class="ct-btn-primary">生成并复制 Drop 指令</button></div>' : ''}`}${e.sessionTranscript ? `<details><summary>查看完整会话</summary><pre>${esc(e.sessionTranscript)}</pre></details>` : ''}</article>`).join('');
+  list.innerHTML = [...entries].reverse().map(e => `<article class="ct-card ct-kind-${esc(e.kind)} ${e.kind === 'fix_receipt' ? 'ct-receipt' : ''}" data-entry="${esc(e.id)}"><header><div class="ct-card-top"><strong>${esc(({comment:'评论',ai_audit:'AI 评审',ai_review:'代码审查',ai_session:'AI 会话',fix_receipt:'修复回执',delivery_candidate:'交付候选',acceptance_receipt:'验收记录',debate_reply:'回复',orchestrator_note:'调度记录'})[e.kind] || e.kind)}</strong>${e.commitSha ? `<code class="ct-sha">${esc(e.commitSha)}</code>` : ''}</div><span>${esc(e.agentName || e.authorName)} · ${esc(new Date(e.createdAt).toLocaleString())}</span></header>${e.summary ? `<h3>${esc(e.summary)}</h3>` : ''}${e.kind === 'ai_audit' ? `<div class="ct-checklist">${collabRenderAuditGroups(e.items || [])}</div><div class="ct-card-actions"><button data-save-items>保存批注</button><button data-drop class="ct-btn-primary">生成并复制 Drop 指令</button></div><details><summary>查看评审原文</summary><div class="markdown-body">${renderMarkdown(e.bodyMarkdown)}</div></details>` : `<div class="markdown-body">${renderMarkdown(e.bodyMarkdown)}</div>${e.kind === 'ai_session' ? '<div class="ct-card-actions"><button data-drop class="ct-btn-primary">生成并复制 Drop 指令</button></div>' : ''}`}${e.sessionTranscript ? `<details><summary>查看完整会话</summary><pre>${esc(e.sessionTranscript)}</pre></details>` : ''}</article>`).join('');
   $('#ctEntries').querySelectorAll('[data-entry]').forEach(card => {
     const entryId = card.dataset.entry;
     if (editing.has(entryId)) {
@@ -435,6 +438,38 @@ function collabPrompt({topic:t, entries, sources}) {
     t.docMarkdown, '## 源头素材', ...sources.map(s => s.repoRelativePath || s.fileName),
     '## 时间线（以最新修改要求为准，排除已划掉的评审项）', ...context,
   ].filter(Boolean).join('\n\n');
+}
+async function collabAstraReview(t) {
+  const button = $('#ctAstraReview');
+  if (button.disabled) return;
+  const workspacePath = (await afPrompt({
+    title:'Astra 自动审查', label:'本机工作区路径',
+    message:'审查未提交的改动，并将结果发布到当前议题。',
+    defaultValue:button.dataset.workspacePath || '',
+  }))?.trim();
+  if (!workspacePath || collabUI.detail?.topic !== t) return;
+  button.disabled = true;
+  button.textContent = '审查中…';
+  try {
+    let response;
+    try {
+      response = await fetch('http://127.0.0.1:17390' + collabURL(t.id) + '/astra-review', {
+        method:'POST', credentials:'omit', redirect:'error', signal:AbortSignal.timeout(195000),
+        headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({workspacePath, uncommitted:true}),
+      });
+    } catch (err) {
+      toast(err.name === 'TimeoutError' ? '审查请求超时，请刷新议题查看结果' : '无法连接本机 Companion，请确认已启动并允许当前页面访问');
+      return;
+    }
+    const result = await response.json().catch(() => null);
+    if (!response.ok || !result?.ok) throw new Error(result?.error || 'Astra 审查失败，请检查 Companion 版本');
+    button.dataset.workspacePath = workspacePath;
+    await collabRefreshCards(t.id);
+  } finally {
+    button.disabled = false;
+    button.textContent = 'Astra 自动审查';
+  }
 }
 async function collabStart(t) {
   const start = $('#ctStart'), save = $('#ctSave'), tool = $('#ctTool').value;

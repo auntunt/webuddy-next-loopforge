@@ -28,6 +28,7 @@ type CollabDropResult struct {
 	WorkspacePath    string   `json:"workspacePath"`
 	DropFilePath     string   `json:"dropFilePath"`
 	DocFilePath      string   `json:"docFilePath"`
+	ImagePaths       []string `json:"imagePaths,omitempty"`
 	SyncedSources    []string `json:"syncedSources"`
 	PromptText       string   `json:"promptText"`
 	WorkspaceHeadSHA string   `json:"workspaceHeadSha,omitempty"`
@@ -187,6 +188,9 @@ func (s *Service) DropCollabTopic(ctx context.Context, req CollabDropRequest) (C
 			}
 			absolute := filepath.Join(workspace, filepath.FromSlash(source.RepoRelativePath))
 			out.SyncedSources = append(out.SyncedSources, absolute)
+			if isCollabImage(absolute) {
+				out.ImagePaths = append(out.ImagePaths, absolute)
+			}
 			fmt.Fprintf(&paths, "- 相对路径：%s\n  绝对路径：%s\n", source.RepoRelativePath, absolute)
 		}
 	}

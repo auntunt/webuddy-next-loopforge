@@ -217,8 +217,46 @@ func PreferredDefaultDesktop(cfg Config, tools []ToolInfo) string {
 	return "finder"
 }
 
+type TUICommandOptions struct {
+	ApproveForMe bool
+	Images       []string
+}
+
+func isCollabImage(path string) bool {
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".png", ".jpg", ".jpeg", ".webp", ".gif":
+		return true
+	}
+	return false
+}
+
+func discoverCollabImages(worktree string) []string {
+	dir := worktree
+	for _, part := range []string{".webuddy", "sources"} {
+		dir = filepath.Join(dir, part)
+		if info, err := os.Lstat(dir); err != nil || !info.IsDir() {
+			return nil
+		}
+	}
+	files, _ := os.ReadDir(dir)
+	var images []string
+	for _, file := range files {
+		if file.Type().IsRegular() && isCollabImage(file.Name()) {
+			images = append(images, filepath.Join(".webuddy", "sources", file.Name()))
+			if len(images) == 4 {
+				break
+			}
+		}
+	}
+	return images
+}
+
 // BuildTUICommand resolves binary path and argv safely for a TUI CLI.
 func BuildTUICommand(toolID, worktreePath, prompt string) (string, []string, error) {
+	return BuildTUICommandWithOptions(toolID, worktreePath, prompt, TUICommandOptions{})
+}
+
+func BuildTUICommandWithOptions(toolID, worktreePath, prompt string, opts TUICommandOptions) (string, []string, error) {
 	id := strings.ToLower(strings.TrimSpace(toolID))
 	if id == "" {
 		id = "shell"
@@ -239,10 +277,37 @@ func BuildTUICommand(toolID, worktreePath, prompt string) (string, []string, err
 		if bin == "" {
 			return "", nil, errors.New("codex CLI not found")
 		}
-		if prompt != "" {
-			return bin, []string{prompt}, nil
+		var args []string
+		if opts.ApproveForMe {
+			args = append(args, "--approve-for-me")
 		}
-		return bin, nil, nil
+		count := 0
+		for _, image := range opts.Images {
+			if !isCollabImage(image) {
+				continue
+			}
+			if !filepath.IsAbs(image) {
+				image = filepath.Join(worktreePath, image)
+			}
+			path, err := filepath.Abs(image)
+			if err != nil {
+				continue
+			}
+			if info, err := os.Lstat(path); err == nil && info.Mode().IsRegular() {
+				args = append(args, "-i", path)
+				count++
+				if count == 8 {
+					break
+				}
+			}
+		}
+		if prompt != "" {
+			if strings.HasPrefix(prompt, "-") {
+				args = append(args, "--")
+			}
+			args = append(args, prompt)
+		}
+		return bin, args, nil
 	case "gemini":
 		bin := findBinary("gemini")
 		if bin == "" {

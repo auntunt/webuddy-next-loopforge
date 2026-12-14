@@ -1,0 +1,151 @@
+package companion
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"os/exec"
+	"strings"
+	"time"
+
+	"agentflow/internal/domain"
+	"github.com/gin-gonic/gin"
+)
+
+var astraCodexBin = "codex"
+
+// Keep CLI diagnostics out of the shared timeline.
+func runAstra(ctx context.Context, timeout time.Duration, dir string, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, astraCodexBin, args...)
+	cmd.Dir = dir
+	cmd.WaitDelay = 3 * time.Second
+	out, err := cmd.Output()
+	if err != nil {
+		if ctx.Err() != nil {
+			return "", fmt.Errorf("codex %s: %w", args[0], ctx.Err())
+		}
+		if errors.Is(err, exec.ErrNotFound) {
+			return "", errors.New("codex CLI not found on PATH")
+		}
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && len(exit.Stderr) > 0 {
+			return "", fmt.Errorf("codex %s: %w: %s", args[0], err, strings.TrimSpace(string(exit.Stderr)))
+		}
+		return "", fmt.Errorf("codex %s: %w", args[0], err)
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+func (svc *Service) astraReview(c *gin.Context) {
+	var req struct {
+		WorktreeID    string `json:"worktreeId"`
+		WorkspacePath string `json:"workspacePath"`
+		BaseBranch    string `json:"baseBranch"`
+		Commit        string `json:"commit"`
+		Uncommitted   bool   `json:"uncommitted"`
+		Prompt        string `json:"prompt"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	if strings.TrimSpace(req.WorktreeID) != "" {
+		var wt *WorktreeEntry
+		if svc.Worktrees != nil {
+			wt, _ = svc.Worktrees.Get(req.WorktreeID)
+		}
+		if wt == nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "worktree not found"})
+			return
+		}
+		req.WorkspacePath = wt.Path
+	}
+	dir, err := collabWorkspace(req.WorkspacePath)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	mode := "uncommitted"
+	args := []string{"review"}
+	req.Commit = strings.TrimSpace(req.Commit)
+	req.BaseBranch = strings.TrimSpace(req.BaseBranch)
+	switch {
+	case req.Commit != "":
+		mode = "commit"
+		args = append(args, "--commit", req.Commit)
+	case req.BaseBranch != "":
+		mode = "base"
+		args = append(args, "--base", req.BaseBranch)
+	default:
+		args = append(args, "--uncommitted")
+	}
+	if req.Prompt != "" {
+		if strings.HasPrefix(req.Prompt, "-") {
+			args = append(args, "--")
+		}
+		args = append(args, req.Prompt)
+	}
+	ctx := c.Request.Context()
+	review, err := runAstra(ctx, 180*time.Second, dir, args...)
+	if err != nil {
+		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+		return
+	}
+	if review == "" {
+		c.JSON(http.StatusBadGateway, gin.H{"error": "codex review returned no review text"})
+		return
+	}
+	entry, err := svc.API().CreateCollabEntry(ctx, c.Param("id"), domain.CollabEntry{
+		Kind: "ai_review", AuthorKind: "ai", AgentName: "GPT-6.3-Astra Review", Summary: "Astra 自动代码审查", BodyMarkdown: review, CommitSHA: req.Commit,
+	})
+	if err != nil {
+		writeProxyError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"ok": true, "reviewMarkdown": review, "entry": entry, "mode": mode})
+}
+
+func (svc *Service) astraQueue(c *gin.Context) {
+	var req struct {
+		ThreadID      string `json:"threadId"`
+		Message       string `json:"message"`
+		WorkspacePath string `json:"workspacePath"`
+		Resume        *bool  `json:"resume"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	req.ThreadID = strings.TrimSpace(req.ThreadID)
+	if req.ThreadID == "" || strings.TrimSpace(req.Message) == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "threadId and message are required"})
+		return
+	}
+	args := []string{"queue", "--thread", req.ThreadID, "--message", req.Message}
+	if req.Resume == nil || *req.Resume {
+		args = append(args, "--resume")
+	}
+	if req.WorkspacePath != "" {
+		args = append(args, "-C", req.WorkspacePath)
+	}
+	ctx := c.Request.Context()
+	output, err := runAstra(ctx, 30*time.Second, "", args...)
+	if err != nil {
+		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+		return
+	}
+	entry, err := svc.API().CreateCollabEntry(ctx, c.Param("id"), domain.CollabEntry{
+		Kind: "debate_reply", AuthorKind: "ai", AgentName: "GPT-6.3-Astra Queue", Summary: "已追加到运行中会话", BodyMarkdown: req.Message,
+	})
+	result := gin.H{"ok": err == nil, "threadId": req.ThreadID, "queued": true, "output": output}
+	if err != nil {
+		result["error"] = "message already queued, failed to record topic entry: " + err.Error()
+		c.JSON(http.StatusBadGateway, result)
+		return
+	}
+	result["entry"] = entry
+	c.JSON(http.StatusOK, result)
+}

@@ -242,3 +242,26 @@ test('session-only acceptance binds a receipt to an unverified candidate, and re
   assert.equal(calls[1].data.candidateId, 'new');
   assert.equal(topic.status, 'active');
 });
+
+test('Astra review posts the local workspace, refreshes cards and handles offline Companion', async () => {
+  const {context, $, detail, messages} = harness();
+  context.afPrompt = async () => '/local/repo';
+  const button = $('#ctAstraReview');
+  context.fetch = async (url, options) => {
+    assert.equal(url, 'http://127.0.0.1:17390/api/collab/topics/one/astra-review');
+    assert.equal(options.method, 'POST');
+    assert.deepEqual(JSON.parse(options.body), {workspacePath:'/local/repo', uncommitted:true});
+    assert.equal(button.disabled, true);
+    const api = context.api;
+    context.api = async path => path.endsWith('/one') ?
+      {...detail, entries:[{kind:'ai_review', bodyMarkdown:'review content'}]} : api(path);
+    return {ok:true, json:async () => ({ok:true})};
+  };
+  await button.onclick();
+  assert.match($('#ctEntries').innerHTML, /review content/);
+  assert.equal($('#ctReviewCount').textContent, '1 评审');
+  context.fetch = async () => { throw new TypeError('offline'); };
+  await button.onclick();
+  assert.match(messages.at(-1), /无法连接本机 Companion/);
+  assert.equal(button.disabled, false);
+});

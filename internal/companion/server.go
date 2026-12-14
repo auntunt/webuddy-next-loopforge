@@ -290,6 +290,8 @@ func NewServer(svc *Service) http.Handler {
 		}
 		c.JSON(http.StatusOK, gin.H{"ok": true, "topic": out.Topic, "sources": out.Sources, "entries": out.Entries})
 	})
+	r.POST("/api/collab/topics/:id/astra-review", svc.astraReview)
+	r.POST("/api/collab/topics/:id/astra-queue", svc.astraQueue)
 	r.POST("/api/collab/topics/:id/drop", func(c *gin.Context) {
 		var body struct {
 			EntryID       string `json:"entryId"`
@@ -661,12 +663,14 @@ func NewServer(svc *Service) http.Handler {
 
 	launchTUI := func(c *gin.Context) {
 		var body struct {
-			WorktreeID string `json:"worktreeId"`
-			Path       string `json:"path"`
-			Tool       string `json:"tool"`
-			Prompt     string `json:"prompt"`
-			Cols       uint16 `json:"cols"`
-			Rows       uint16 `json:"rows"`
+			WorktreeID   string   `json:"worktreeId"`
+			Path         string   `json:"path"`
+			Tool         string   `json:"tool"`
+			Prompt       string   `json:"prompt"`
+			ApproveForMe bool     `json:"approveForMe"`
+			Images       []string `json:"images"`
+			Cols         uint16   `json:"cols"`
+			Rows         uint16   `json:"rows"`
 		}
 		if err := c.ShouldBindJSON(&body); err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
@@ -691,7 +695,11 @@ func NewServer(svc *Service) http.Handler {
 				}
 			}
 		}
-		sess, err := svc.PTYs.Start(body.WorktreeID, wtPath, tool, body.Prompt, body.Cols, body.Rows)
+		opts := TUICommandOptions{ApproveForMe: body.ApproveForMe, Images: body.Images}
+		if strings.EqualFold(tool, "codex") && len(opts.Images) == 0 {
+			opts.Images = discoverCollabImages(wtPath)
+		}
+		sess, err := svc.PTYs.StartWithOptions(body.WorktreeID, wtPath, tool, body.Prompt, body.Cols, body.Rows, opts)
 		if err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return

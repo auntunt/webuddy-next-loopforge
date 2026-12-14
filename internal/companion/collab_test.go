@@ -58,7 +58,7 @@ func TestCollabDropAndReceipt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if out.EntryID != entry.ID || dropCalls != 1 || len(out.SyncedSources) != 1 {
+	if out.EntryID != entry.ID || dropCalls != 1 || len(out.SyncedSources) != 1 || len(out.ImagePaths) != 1 || out.ImagePaths[0] != out.SyncedSources[0] {
 		t.Fatalf("bad result: %+v", out)
 	}
 	actual, err := os.ReadFile(out.SyncedSources[0])

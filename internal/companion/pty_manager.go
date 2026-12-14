@@ -66,7 +66,11 @@ func NewPTYManager() *PTYManager {
 
 // Start spawns toolID inside worktreePath under a real PTY.
 func (m *PTYManager) Start(worktreeID, worktreePath, toolID, prompt string, cols, rows uint16) (PTYSessionSummary, error) {
-	bin, args, err := BuildTUICommand(toolID, worktreePath, prompt)
+	return m.StartWithOptions(worktreeID, worktreePath, toolID, prompt, cols, rows, TUICommandOptions{})
+}
+
+func (m *PTYManager) StartWithOptions(worktreeID, worktreePath, toolID, prompt string, cols, rows uint16, opts TUICommandOptions) (PTYSessionSummary, error) {
+	bin, args, err := BuildTUICommandWithOptions(toolID, worktreePath, prompt, opts)
 	if err != nil {
 		return PTYSessionSummary{}, err
 	}
