@@ -2,8 +2,10 @@ package companion
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -24,12 +26,114 @@ const (
 
 // ToolInfo describes an auto-discovered local CLI or desktop application.
 type ToolInfo struct {
-	ID        string   `json:"id"`
-	Name      string   `json:"name"`
-	Kind      ToolKind `json:"kind"`
-	Available bool     `json:"available"`
-	Path      string   `json:"path,omitempty"`
-	Hint      string   `json:"hint,omitempty"`
+	ID          string   `json:"id"`
+	Name        string   `json:"name"`
+	Kind        ToolKind `json:"kind"`
+	Available   bool     `json:"available"`
+	Path        string   `json:"path,omitempty"`
+	Hint        string   `json:"hint,omitempty"`
+	ActiveModel string   `json:"activeModel,omitempty"`
+	Proxied     bool     `json:"proxied,omitempty"`
+}
+
+func cleanRoutedModelName(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if i := strings.IndexAny(s, "[@"); i > 0 {
+		s = s[:i]
+	}
+	if i := strings.LastIndex(s, "/"); i >= 0 && i+1 < len(s) {
+		s = s[i+1:]
+	}
+	return strings.TrimSpace(s)
+}
+
+func isLocalOrCustomProxyURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Hostname() == "" {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	return host == "127.0.0.1" || host == "localhost" || host == "::1" || !strings.HasSuffix(host, "anthropic.com")
+}
+
+func detectActiveModel(id string) (string, bool) {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return "", false
+	}
+	switch id {
+	case "claude":
+		cfgDir := strings.TrimSpace(os.Getenv("CLAUDE_CONFIG_DIR"))
+		if cfgDir == "" {
+			cfgDir = filepath.Join(home, ".claude")
+		}
+		raw, err := os.ReadFile(filepath.Join(cfgDir, "settings.json"))
+		if err != nil {
+			return "", false
+		}
+		var doc struct {
+			Model string            `json:"model"`
+			Env   map[string]string `json:"env"`
+		}
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			return "", false
+		}
+		baseURL := strings.TrimSpace(doc.Env["ANTHROPIC_BASE_URL"])
+		if baseURL == "" {
+			baseURL = strings.TrimSpace(os.Getenv("ANTHROPIC_BASE_URL"))
+		}
+		proxied := isLocalOrCustomProxyURL(baseURL)
+		for _, candidate := range []string{
+			doc.Model,
+			doc.Env["ANTHROPIC_MODEL"],
+			doc.Env["ANTHROPIC_DEFAULT_OPUS_MODEL"],
+			doc.Env["ANTHROPIC_DEFAULT_SONNET_MODEL"],
+		} {
+			if m := cleanRoutedModelName(candidate); m != "" {
+				return m, proxied
+			}
+		}
+		return "", proxied
+	case "codex":
+		cfgDir := strings.TrimSpace(os.Getenv("CODEX_HOME"))
+		if cfgDir == "" {
+			cfgDir = filepath.Join(home, ".codex")
+		}
+		raw, err := os.ReadFile(filepath.Join(cfgDir, "config.toml"))
+		if err != nil {
+			return "", false
+		}
+		var model string
+		var proxied bool
+		for _, line := range strings.Split(string(raw), "\n") {
+			trimmed := strings.TrimSpace(line)
+			if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+				continue
+			}
+			if strings.HasPrefix(trimmed, "[") {
+				break
+			}
+			k, v, ok := strings.Cut(trimmed, "=")
+			if !ok {
+				continue
+			}
+			key := strings.TrimSpace(k)
+			val := strings.Trim(strings.TrimSpace(v), `"'`)
+			switch key {
+			case "model":
+				model = cleanRoutedModelName(val)
+			case "model_provider":
+				if val != "" && !strings.EqualFold(val, "openai") {
+					proxied = true
+				}
+			}
+		}
+		return model, proxied
+	}
+	return "", false
 }
 
 // DiscoverTools probes installed TUI CLIs, Desktop IDEs, and Terminal apps.
@@ -65,6 +169,12 @@ func DiscoverTools() []ToolInfo {
 		probeAppOrCLI("ghostty", "Ghostty", ToolKindTerminal, "ghostty", []string{"/Applications/Ghostty.app", "~/Applications/Ghostty.app"}),
 		probeAppOrCLI("warp", "Warp", ToolKindTerminal, "", []string{"/Applications/Warp.app", "~/Applications/Warp.app"}),
 		probeAppOrCLI("terminal", "macOS Terminal", ToolKindTerminal, "", []string{"/System/Applications/Utilities/Terminal.app", "/Applications/Utilities/Terminal.app"}),
+	}
+	for i := range tools {
+		if m, proxied := detectActiveModel(tools[i].ID); m != "" || proxied {
+			tools[i].ActiveModel = m
+			tools[i].Proxied = proxied
+		}
 	}
 	return tools
 }

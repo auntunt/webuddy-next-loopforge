@@ -370,6 +370,10 @@ func NewServer(svc *Service) http.Handler {
 		c.JSON(http.StatusOK, gin.H{"ok": true, "service": "webuddy-companion"})
 	})
 
+	r.GET("/api/tools", func(c *gin.Context) {
+		c.JSON(http.StatusOK, gin.H{"ok": true, "tools": svc.Tools()})
+	})
+
 	r.GET("/api/state", func(c *gin.Context) {
 		cfg := svc.Config()
 		sessions := svc.PTYs.List()
