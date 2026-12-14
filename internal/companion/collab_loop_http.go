@@ -56,6 +56,16 @@ func (svc *Service) resolveLoop(ctx context.Context, id string, r loopRequest) (
 		if s.WorkspacePath == "" {
 			s.WorkspacePath = svc.Config().ResolveRepoPath("", d.Topic.RepositoryID, d.Topic.ProjectID, "")
 		}
+		if s.WorkspacePath == "" && strings.TrimSpace(d.Topic.ProjectID) != "" {
+			full, cloneURL := extractRepoHintFromTopic(d.Topic)
+			probe := CollabAssignedProject{
+				ID:           d.Topic.ProjectID,
+				Name:         d.Topic.ProjectID,
+				RepoFullName: full,
+				CloneURL:     cloneURL,
+			}
+			s.WorkspacePath = matchLocalGitRepo(probe, discoverLocalGitRepos(defaultWorkspaceScanRoots()))
+		}
 		if s.WorkspacePath == "" {
 			return s, errors.New("缺少本机工作区路径，请指定 workspacePath、有效 worktreeId 或配置项目仓库路径")
 		}
