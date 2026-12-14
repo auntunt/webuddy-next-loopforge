@@ -57,6 +57,7 @@ type Service struct {
 	publishMu sync.Mutex
 	Worktrees *WorktreeManager
 	PTYs      *PTYManager
+	Loops     *CollabLoops
 	Runner    *RunnerBridge
 	syncer    *syncCoordinator
 }
@@ -75,6 +76,8 @@ func NewService(cfg Config) (*Service, error) {
 		Runner:    NewRunnerBridge(),
 		syncer:    &syncCoordinator{},
 	}
+	svc.Loops = newCollabLoops(svc)
+	svc.PTYs.OnSessionExit = svc.Loops.onSessionExit
 	return svc, nil
 }
 

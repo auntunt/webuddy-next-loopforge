@@ -292,18 +292,21 @@ func NewServer(svc *Service) http.Handler {
 	})
 	r.POST("/api/collab/topics/:id/astra-review", svc.astraReview)
 	r.POST("/api/collab/topics/:id/astra-queue", svc.astraQueue)
+	svc.registerLoopRoutes(r)
 	r.POST("/api/collab/topics/:id/drop", func(c *gin.Context) {
 		var body struct {
-			EntryID       string `json:"entryId"`
-			WorkspacePath string `json:"workspacePath"`
-			SyncDoc       *bool  `json:"syncDoc"`
-			SyncSources   *bool  `json:"syncSources"`
+			EntryID string `json:"entryId"`
+			loopRequest
+			Wake        bool  `json:"wake"`
+			SyncDoc     *bool `json:"syncDoc"`
+			SyncSources *bool `json:"syncSources"`
 		}
 		if err := c.ShouldBindJSON(&body); err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
-		if _, err := collabWorkspace(body.WorkspacePath); err != nil {
+		s, err := svc.resolveLoop(c.Request.Context(), c.Param("id"), body.loopRequest)
+		if err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
@@ -317,7 +320,7 @@ func NewServer(svc *Service) http.Handler {
 		out, err := svc.DropCollabTopic(c.Request.Context(), CollabDropRequest{
 			TopicID:       c.Param("id"),
 			EntryID:       body.EntryID,
-			WorkspacePath: body.WorkspacePath,
+			WorkspacePath: s.WorkspacePath,
 			SyncDoc:       syncDoc,
 			SyncSources:   syncSources,
 		})
@@ -328,6 +331,18 @@ func NewServer(svc *Service) http.Handler {
 			} else {
 				c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 			}
+			return
+		}
+		if body.Wake {
+			if s.GoalPrompt == "" {
+				s.GoalPrompt = out.PromptText
+			}
+			loop, err := svc.Loops.StartLoop(s)
+			if err != nil {
+				c.JSON(400, gin.H{"error": err.Error()})
+				return
+			}
+			c.JSON(200, gin.H{"ok": true, "result": out, "woke": loop.active(), "loop": loop})
 			return
 		}
 		c.JSON(http.StatusOK, gin.H{"ok": true, "result": out})
@@ -945,6 +960,16 @@ func Serve(ctx context.Context, svc *Service, addr string) error {
 	if !isLoopbackListenAddr(addr) {
 		return errors.New("companion server only permits binding to loopback addresses (127.0.0.1 / localhost)")
 	}
+	// Claim the listener before recovering work. A second launch must not
+	// resume the first Companion's active leases.
+	listener, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	defer listener.Close()
+	if err := svc.Loops.RecoverLoops(ctx); err != nil {
+		return err
+	}
 	svc.StartBackgroundSync(ctx)
 	srv := &http.Server{
 		Addr:              addr,
@@ -959,7 +984,7 @@ func Serve(ctx context.Context, svc *Service, addr string) error {
 		svc.PTYs.CloseAll()
 		svc.Runner.Stop()
 	}()
-	err := srv.ListenAndServe()
+	err = srv.Serve(listener)
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
 	}

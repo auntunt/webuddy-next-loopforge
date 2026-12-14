@@ -220,6 +220,10 @@ func (h *collabHandlers) orchestrate(c *gin.Context) {
 		"openDebates": len(disagreements),
 	}
 	if usedMode == "structured" {
+		if strings.TrimSpace(reason) == "" {
+			reason = "empty"
+		}
+		response["fallback"] = true
 		response["fallbackReason"] = reason
 	}
 	c.JSON(200, response)

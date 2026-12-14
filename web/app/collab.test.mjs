@@ -124,6 +124,14 @@ test('start saves before handoff and offers a complete clipboard instruction whe
   assert.match(copied, /latest/);
   context.fetch = async () => ({ok:true, json:async () => ({ok:true})});
   await $('#ctStart').onclick();
+  assert.notEqual(context.collabProgress(detail).status, '正在处理');
+  detail.workspacePath = '/repo';
+  context.fetch = async (_, opts) => {
+    assert.equal(JSON.parse(opts.body).workspacePath, '/repo');
+    return {ok:true, json:async () => ({ok:true, woke:true, loop:{id:'loop_1', status:'queued'}})};
+  };
+  await $('#ctStart').onclick();
+  assert.equal(detail.run.status, 'running');
   assert.equal(context.collabProgress(detail).status, '正在处理');
 });
 
@@ -264,4 +272,58 @@ test('Astra review posts the local workspace, refreshes cards and handles offlin
   await button.onclick();
   assert.match(messages.at(-1), /无法连接本机 Companion/);
   assert.equal(button.disabled, false);
+});
+
+test('continue dispatches once via Companion and newer runs supersede feedback', async () => {
+  const {context, detail, $, calls, messages} = harness();
+  detail.sheet.currentCandidate = {id:'v1'};
+  detail.entries.push({stance:'disagree', summary:'继续修改', createdAt:'2026-01-02'});
+  detail.run = {status:'running', createdAt:'2026-01-01'};
+  assert.equal(context.collabProgress(detail).status, '需要你补充');
+  detail.run.updatedAt = '2026-01-03';
+  assert.equal(context.collabProgress(detail).status, '正在处理');
+  detail.run = null;
+  context.collabRenderProgress();
+  $('#ctResult').querySelector('[data-follow]').onclick();
+  const form = $('#ctFollow');
+  form.elements.text.value = 'revise';
+  form.oninput();
+  let sent;
+  context.fetch = async (url, opts) => {
+    sent = {url, method:opts.method, ...JSON.parse(opts.body)};
+    return {ok:true, json:async () => ({ok:true, loop:{id:'loop_2',status:'running'}})};
+  };
+  await form.onsubmit(submit);
+  assert.equal(sent.url, 'http://127.0.0.1:17390/api/collab/topics/one/loop/continue');
+  assert.equal(sent.method, 'POST');
+  assert.equal(sent.candidateId, 'v1');
+  assert.ok(sent.requestId);
+  assert.equal(sent.feedback, 'revise');
+  assert.equal(calls.length, 0);
+  assert.equal(detail.run.id, 'loop_2');
+  assert.equal($('#ctProgress').dataset.status, '正在处理');
+  assert.match(messages.at(-1), /已启动后台持续处理/);
+});
+
+test('Companion refusal preserves the draft and does not double-post to the platform', async () => {
+  const {context, detail, $, calls, messages, storage} = harness();
+  detail.sheet.currentCandidate = {id:'v1'};
+  context.collabRenderProgress();
+  $('#ctResult').querySelector('[data-follow]').onclick();
+  const form = $('#ctFollow');
+  form.elements.text.value = 'change';
+  form.oninput();
+  context.fetch = async () => ({ok:false, json:async () => ({error:'Loop 已取消'})});
+  await form.onsubmit(submit);
+  assert.equal(calls.length, 0);
+  assert.equal(messages.at(-1), 'Loop 已取消');
+  assert.equal(JSON.parse(storage.get(storageKey)).followUps.one.text, 'change');
+});
+
+test('polling reconciles local completion with an earlier dispatch', async () => {
+  const {context, topic, detail} = harness();
+  context.collabMarkRunning(topic, {id:'loop_3',status:'queued'});
+  context.fetch = async () => ({ok:true, json:async () => ({loop:{id:'loop_3',status:'done',updatedAt:'2026-02-02'}})});
+  await context.collabRefreshCards(topic.id);
+  assert.equal(context.collabProgress(detail).status, '结果已到');
 });

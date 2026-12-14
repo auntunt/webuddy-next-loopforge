@@ -204,8 +204,10 @@ func TestCollabBuiltinCompletion(t *testing.T) {
 			h := collabModelServer(t, d)
 			const command = "若证据不足请明确写出缺什么，未经确认不要建议派发"
 			o := collabDecode[struct {
-				Mode, Model string
-				Entry       domain.CollabEntry
+				Mode, Model    string
+				Fallback       bool
+				FallbackReason string
+				Entry          domain.CollabEntry
 			}](t, collabRequest(t, h, "POST", "/api/collab/orchestrate", map[string]string{"command": command}, 200))
 			p := collabDecode[struct {
 				Mode, Model, PolishedPrompt string
@@ -227,7 +229,7 @@ func TestCollabBuiltinCompletion(t *testing.T) {
 				if o.Model != tc.result.Model || p.Model != tc.result.Model || o.Entry.BodyMarkdown != "模型回复" || p.PolishedPrompt != "模型回复" {
 					t.Fatalf("unexpected completion: %+v %+v", o, p)
 				}
-			} else if o.Model != "" || p.Model != "" || !strings.Contains(o.Entry.BodyMarkdown, structuredNotice) || !strings.Contains(p.PolishedPrompt, command) || p.SavedPct == nil || *p.SavedPct != 0 {
+			} else if !o.Fallback || o.FallbackReason == "" || o.Model != "" || p.Model != "" || !strings.Contains(o.Entry.BodyMarkdown, structuredNotice) || !strings.Contains(p.PolishedPrompt, command) || p.SavedPct == nil || *p.SavedPct != 0 {
 				t.Fatalf("unexpected fallback: %+v %+v", o, p)
 			}
 		})

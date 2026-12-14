@@ -77,12 +77,23 @@ function collabParseMetrics(raw) {
 async function collabFetch(id, silent = false) {
   const url = collabURL(id);
   const options = {silent, signal:globalThis.AbortSignal?.timeout?.(12000)};
-  const [detail, sheet, summary] = await Promise.all([
+  const handoff = collabHandoffs.get(id);
+  const [detail, sheet, summary, loop] = await Promise.all([
     api(url, options),
     api(url + '/delivery-sheet', options).catch(() => null),
     api('/api/collab/rstack-summary?topicId=' + encodeURIComponent(id), options).catch(() => null),
+    handoff && fetch('http://127.0.0.1:17390' + url + '/loop', {
+      credentials:'omit', redirect:'error', signal:AbortSignal.timeout(2000),
+    }).then(r => r.ok ? r.json() : null).then(r => r?.loop).catch(() => null),
   ]);
-  return {...detail, entries:detail.entries || [], sources:detail.sources || [], sheet, run:summary?.recentRuns?.[0], summaryUnavailable:!summary};
+  let run = summary?.recentRuns?.[0];
+  if (loop && loop.id === handoff.id && handoff === collabHandoffs.get(id)) {
+    if (!run || run.instanceId === loop.id || Date.parse(loop.updatedAt) >= Date.parse(run.createdAt)) {
+      run = {id:loop.id, status:loop.status, updatedAt:loop.updatedAt};
+    }
+    if (!collabLoopActive(loop)) collabHandoffs.delete(id);
+  }
+  return {...detail, entries:detail.entries || [], sources:detail.sources || [], sheet, run, summaryUnavailable:!summary && !loop};
 }
 function collabPoll(id) {
   collabUI.stopPoll?.();
@@ -471,6 +482,17 @@ async function collabAstraReview(t) {
     button.textContent = 'Astra 自动审查';
   }
 }
+function collabMarkRunning(t, loop) {
+  const d = collabUI.detail;
+  if (d?.topic !== t) return;
+  d.run = {id:loop.id, status:'running', createdAt:loop.updatedAt || new Date().toISOString()};
+  collabUI.refresh = null;
+  collabHandoffs.set(t.id, {id:loop.id, at:Date.now(), snapshot:collabSnapshot(d)});
+  collabRenderProgress();
+}
+function collabLoopActive(loop) {
+  return ['queued','running','verifying'].includes(loop?.status);
+}
 async function collabStart(t) {
   const start = $('#ctStart'), save = $('#ctSave'), tool = $('#ctTool').value;
   if (start.disabled) return;
@@ -486,17 +508,26 @@ async function collabStart(t) {
     collabIndicators(t);
     if (collabDirty(docDrafts[t.id], t)) throw new Error('保存期间文档有新修改，请再次开始处理');
     const detail = collabUI.detail, promptMarkdown = collabPrompt(detail);
-    const snapshot = collabSnapshot(detail);
+    const workspacePath = t.workspacePath || detail.workspacePath || detail.run?.workspacePath || state.workspacePath;
+    const worktreeId = t.worktreeId || detail.worktreeId || detail.run?.worktreeId;
+    const requestId = collabRequestId();
     $('#ctManual').hidden = true;
     try {
       const response = await fetch('http://127.0.0.1:17390' + collabURL(t.id) + '/drop', {
         method:'POST', credentials:'omit', redirect:'error', signal:AbortSignal.timeout(8000),
         headers:{'Content-Type':'application/json'},
-        body:JSON.stringify({topicId:t.id, tool, wake:true, promptMarkdown}),
+        body:JSON.stringify({topicId:t.id, tool, wake:true, promptMarkdown, workspacePath, worktreeId, requestId}),
       });
-      if (!response.ok) throw new Error('Drop 未确认');
       const result = response.status === 204 ? {} : await response.json();
-      if (result.ok === false || result.error) throw new Error('Drop 未确认');
+      if (!response.ok) {
+        toast(result.error || '本机未接收处理请求');
+        return;
+      }
+      if (!result.ok || !result.woke || !collabLoopActive(result.loop)) {
+        toast(result.error || '材料已同步，后台未确认启动');
+        return;
+      }
+      collabMarkRunning(t, result.loop);
     } catch (_) {
       try {
         await navigator.clipboard.writeText(promptMarkdown);
@@ -510,9 +541,7 @@ async function collabStart(t) {
       }
       return;
     }
-    collabHandoffs.set(t.id, {at:Date.now(), snapshot});
-    if (collabUI.detail?.topic === t) collabRenderProgress();
-    toast('已交给本机 Companion，等待处理结果');
+    toast('已启动后台持续处理');
   } finally { start.disabled = save.disabled = false; }
 }
 
@@ -531,14 +560,17 @@ function collabProgress(d) {
   const recent = handoff && Date.now() - handoff.at < 90000 && handoff.snapshot === collabSnapshot(d);
   const verdict = run?.status || run?.verdict;
   const resultTime = Math.max(Date.parse(candidate?.createdAt) || 0, Date.parse(ai?.createdAt) || 0);
-  const latestRun = run && (!run.createdAt || Date.parse(run.createdAt) >= resultTime);
+  const runTime = Math.max(Date.parse(run?.updatedAt) || 0, Date.parse(run?.createdAt) || 0);
+  const latestRun = run && (!runTime || runTime >= resultTime);
   let status = '';
   if (recent) status = '正在处理';
+  else if (latestRun && verdict === 'waiting_human') status = '需要你补充';
+  else if (latestRun && verdict === 'done') status = '结果已到';
   else if (latestRun && ['failed','error','rework'].includes(verdict)) status = '处理失败';
-  else if (latestRun && ['pending','running','queued'].includes(verdict) &&
-    !(questions.length && Date.parse(questions.at(-1).createdAt) > Date.parse(run.createdAt))) status = '正在处理';
+  else if (latestRun && ['pending','running','queued','verifying'].includes(verdict) &&
+    !(questions.length && Date.parse(questions.at(-1).createdAt) > runTime)) status = '正在处理';
   else if (candidate?.verificationStatus === 'failed') status = '处理失败';
-  else if (questions.length && topic.status !== 'resolved') status = '需要你补充';
+  else if (questions.some(e => e.summary !== '继续修改' || !(Date.parse(e.createdAt) < resultTime)) && topic.status !== 'resolved') status = '需要你补充';
   else if (candidate || ai) status = '结果已到';
   return {status, candidate, ai, questions};
 }
@@ -606,6 +638,9 @@ function collabRenderProgress() {
 async function collabSetStatus(t, status) {
   if (t.status === status) return;
   const saved = await api(collabURL(t.id), {method:'PUT', body:JSON.stringify({status, expectedUpdatedAt:t.updatedAt})});
+  collabApplyStatus(t, saved, status);
+}
+function collabApplyStatus(t, saved, status) {
   const draft = docDrafts[t.id];
   if (draft && draft.expectedUpdatedAt === t.updatedAt) {
     if (draft.status === t.status) draft.status = status;
@@ -652,19 +687,45 @@ function collabBindFollowUp(t) {
     if (button.disabled || !follow?.text.trim()) return;
     button.disabled = form.elements.text.readOnly = true;
     try {
-      if (follow.candidateId) {
-        await collabPost(id, '/accept', {candidateId:follow.candidateId, stage:'returned', note:follow.text, requestId:follow.requestId});
+      let response;
+      try {
+        response = await fetch('http://127.0.0.1:17390' + collabURL(id) + '/loop/continue', {
+          method:'POST', credentials:'omit', redirect:'error', signal:AbortSignal.timeout(30000),
+          headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({feedback:follow.text, candidateId:follow.candidateId,
+            requestId:follow.requestId, parentEntryId:follow.parentEntryId}),
+        });
+      } catch (err) {
+        if (err.name === 'TimeoutError') throw new Error('本机响应超时，请重试同一修改请求');
+        // Only a transport failure falls back. HTTP refusals are handled below.
       }
-      await collabSetStatus(t, 'active');
-      await collabPost(id, '/entries', {kind:'comment', stance:'disagree', summary:'继续修改',
-        bodyMarkdown:follow.text, parentEntryId:follow.parentEntryId});
+      let loop;
+      if (response) {
+        const result = await response.json();
+        if (!response.ok || !result.ok || !result.loop) throw new Error(result.error || '本机未确认修改请求');
+        loop = result.loop;
+        if (t.status !== 'active') {
+          const fresh = await api(collabURL(id));
+          if (fresh.topic.docMarkdown === t.docMarkdown) collabApplyStatus(t, fresh.topic, 'active');
+          else t.status = 'active';
+        }
+      } else {
+        if (follow.candidateId) {
+          await collabPost(id, '/accept', {candidateId:follow.candidateId, stage:'returned', note:follow.text, requestId:follow.requestId});
+        }
+        await collabSetStatus(t, 'active');
+        await collabPost(id, '/entries', {kind:'comment', stance:'disagree', summary:'继续修改',
+          bodyMarkdown:follow.text, parentEntryId:follow.parentEntryId});
+      }
       if (followUps[id] === follow) delete followUps[id];
       collabPersist();
       if (collabUI.detail?.topic.id === id) {
         collabRender();
       }
-      await collabRefreshCards(id);
-      toast('修改要求已发布到当前议题');
+      if (collabLoopActive(loop)) collabMarkRunning(t, loop);
+      else await collabRefreshCards(id);
+      toast(!loop ? '本机 Companion 不可达，修改要求已发布，请手动开始处理' :
+        collabLoopActive(loop) ? '修改要求已提交，已启动后台持续处理' : '修改要求已记录，当前状态为 ' + loop.status);
     } finally { button.disabled = form.elements.text.readOnly = false; }
   });
 }

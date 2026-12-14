@@ -54,9 +54,11 @@ type PTYSession struct {
 
 // PTYManager owns active interactive TUI PTY sessions for the Control Deck UI.
 type PTYManager struct {
-	mu       sync.Mutex
-	seq      atomic.Uint64
-	sessions map[string]*PTYSession
+	// Set before starting sessions.
+	OnSessionExit func(sessionID, worktreeID string, exitCode int)
+	mu            sync.Mutex
+	seq           atomic.Uint64
+	sessions      map[string]*PTYSession
 }
 
 // NewPTYManager creates an empty PTYManager.
@@ -201,6 +203,9 @@ func (m *PTYManager) pump(s *PTYSession, ptmx *os.File) {
 		}
 	}
 	s.markExited(code)
+	if m.OnSessionExit != nil {
+		m.OnSessionExit(s.id, s.worktreeID, code)
+	}
 }
 
 // Summary computes current session summary including idle/needs_input heuristics.

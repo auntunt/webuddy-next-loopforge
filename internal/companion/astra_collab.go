@@ -71,6 +71,7 @@ func runAstra(ctx context.Context, timeout time.Duration, dir string, args ...st
 	defer cancel()
 	bin := resolveAstraBinary()
 	cmd := exec.CommandContext(ctx, bin, args...)
+	cancelCommandGroup(cmd)
 	cmd.Dir = dir
 	cmd.Env = astraCommandEnv(bin)
 	cmd.WaitDelay = 3 * time.Second
@@ -89,6 +90,14 @@ func runAstra(ctx context.Context, timeout time.Duration, dir string, args ...st
 		return "", fmt.Errorf("codex %s: %w", args[0], err)
 	}
 	return strings.TrimSpace(string(out)), nil
+}
+
+func runAstraReview(ctx context.Context, dir string, args ...string) (string, error) {
+	review, err := runAstra(ctx, 180*time.Second, dir, args...)
+	if err == nil && review == "" {
+		err = errors.New("codex review returned no review text")
+	}
+	return review, err
 }
 
 func (svc *Service) astraReview(c *gin.Context) {
@@ -141,13 +150,9 @@ func (svc *Service) astraReview(c *gin.Context) {
 		args = append(args, req.Prompt)
 	}
 	ctx := c.Request.Context()
-	review, err := runAstra(ctx, 180*time.Second, dir, args...)
+	review, err := runAstraReview(ctx, dir, args...)
 	if err != nil {
 		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
-		return
-	}
-	if review == "" {
-		c.JSON(http.StatusBadGateway, gin.H{"error": "codex review returned no review text"})
 		return
 	}
 	entry, err := svc.API().CreateCollabEntry(ctx, c.Param("id"), domain.CollabEntry{

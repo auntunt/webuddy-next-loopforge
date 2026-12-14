@@ -415,6 +415,7 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 	g.POST("/api/collab/polish-prompt", api.collab.polishPrompt)
 	g.GET("/api/collab/rstack-summary", api.collab.rstackSummary)
 	g.POST("/api/collab/dispatch-runs", api.collab.recordDispatchRun)
+	g.POST("/api/collab/rstack-dispatch", api.collab.recordDispatchRun)
 	g.GET("/api/collab/topics", api.collab.list)
 	g.POST("/api/collab/topics", api.collab.saveTopic)
 	g.GET("/api/collab/topics/:id", api.collab.detail)
