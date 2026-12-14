@@ -82,7 +82,7 @@ func (r *CollabRepo) collabTopics(projectID string, digest bool) ([]domain.Colla
 		if err := r.DB.Model(&collabSourceRow{}).Select("topic_id, COUNT(*) AS total, MAX(created_at) AS last_at").Where("topic_id IN ?", ids).Group("topic_id").Scan(&sources).Error; err != nil {
 			return nil, err
 		}
-		if err := r.DB.Model(&collabEntryRow{}).Select("topic_id, COUNT(*) AS total, SUM(CASE WHEN kind = 'ai_audit' THEN 1 ELSE 0 END) AS audits, MAX(updated_at) AS last_at").Where("topic_id IN ?", ids).Group("topic_id").Scan(&entries).Error; err != nil {
+		if err := r.DB.Model(&collabEntryRow{}).Select("topic_id, COUNT(*) AS total, SUM(CASE WHEN kind IN ('ai_audit','ai_review') THEN 1 ELSE 0 END) AS audits, MAX(updated_at) AS last_at").Where("topic_id IN ?", ids).Group("topic_id").Scan(&entries).Error; err != nil {
 			return nil, err
 		}
 		sm, em := map[string]counts{}, map[string]counts{}

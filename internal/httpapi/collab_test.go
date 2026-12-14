@@ -201,7 +201,7 @@ func TestCollabUploadLimitAndEntryKinds(t *testing.T) {
 	base := "/api/collab/topics/" + topic.ID
 	collabRequest(t, h, "POST", base+"/sources", map[string]string{"fileName": "large.bin", "contentBase64": base64.StdEncoding.EncodeToString(make([]byte, collabMaxSource+1))}, 413)
 	collabRequest(t, h, "POST", base+"/sources", map[string]string{"fileName": "bad.bin", "contentBase64": "not base64"}, 400)
-	for _, kind := range []string{"comment", "ai_session", "fix_receipt"} {
+	for _, kind := range []string{"comment", "ai_session", "ai_review", "fix_receipt"} {
 		collabRequest(t, h, "POST", base+"/entries", map[string]string{"kind": kind, "bodyMarkdown": fmt.Sprintf("%s content", kind)}, 201)
 	}
 	collabRequest(t, h, "POST", base+"/entries", map[string]string{"kind": "invalid"}, 400)
