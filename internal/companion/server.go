@@ -279,19 +279,75 @@ func NewServer(svc *Service) http.Handler {
 		c.JSON(http.StatusCreated, out)
 	})
 	r.GET("/api/collab/topics/:id", func(c *gin.Context) {
-		out, err := svc.API().GetCollabTopic(c.Request.Context(), c.Param("id"))
+		out, err := svc.API().ProxyCollabGet(c.Request.Context(), collabAPIPath(c.Param("id")))
 		if err != nil {
 			writeProxyError(c, err)
 			return
 		}
-		if out.Sources == nil {
-			out.Sources = []domain.CollabSource{}
+		if out == nil {
+			out = map[string]any{}
 		}
-		if out.Entries == nil {
-			out.Entries = []domain.CollabEntry{}
+		if out["sources"] == nil {
+			out["sources"] = []any{}
 		}
-		c.JSON(http.StatusOK, gin.H{"ok": true, "topic": out.Topic, "sources": out.Sources, "entries": out.Entries})
+		if out["entries"] == nil {
+			out["entries"] = []any{}
+		}
+		out["ok"] = true
+		c.JSON(http.StatusOK, out)
 	})
+	proxyCollabPost := func(pathFn func(*gin.Context) string) gin.HandlerFunc {
+		return func(c *gin.Context) {
+			var body map[string]any
+			if c.Request.ContentLength != 0 {
+				if err := c.ShouldBindJSON(&body); err != nil {
+					c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+					return
+				}
+			}
+			if body == nil {
+				body = map[string]any{}
+			}
+			out, err := svc.API().ProxyCollabPost(c.Request.Context(), pathFn(c), body)
+			if err != nil {
+				writeProxyError(c, err)
+				return
+			}
+			c.JSON(http.StatusOK, out)
+		}
+	}
+	r.GET("/api/collab/inbox", func(c *gin.Context) {
+		path := "/api/collab/inbox"
+		if pid := strings.TrimSpace(c.Query("projectId")); pid != "" {
+			path += "?projectId=" + url.QueryEscape(pid)
+		}
+		out, err := svc.API().ProxyCollabGet(c.Request.Context(), path)
+		if err != nil {
+			writeProxyError(c, err)
+			return
+		}
+		c.JSON(http.StatusOK, out)
+	})
+	r.GET("/api/collab/topics/:id/rules", func(c *gin.Context) {
+		path := collabAPIPath(c.Param("id")) + "/rules"
+		if q := strings.TrimSpace(c.Query("q")); q != "" {
+			path += "?q=" + url.QueryEscape(q)
+		}
+		out, err := svc.API().ProxyCollabGet(c.Request.Context(), path)
+		if err != nil {
+			writeProxyError(c, err)
+			return
+		}
+		c.JSON(http.StatusOK, out)
+	})
+	r.POST("/api/collab/topics/:id/freeze-context", proxyCollabPost(func(c *gin.Context) string { return collabAPIPath(c.Param("id")) + "/freeze-context" }))
+	r.POST("/api/collab/topics/:id/dispatch", proxyCollabPost(func(c *gin.Context) string { return collabAPIPath(c.Param("id")) + "/dispatch" }))
+	r.POST("/api/collab/topics/:id/follow-up", proxyCollabPost(func(c *gin.Context) string { return collabAPIPath(c.Param("id")) + "/follow-up" }))
+	r.POST("/api/collab/topics/:id/handoff", proxyCollabPost(func(c *gin.Context) string { return collabAPIPath(c.Param("id")) + "/handoff" }))
+	r.POST("/api/collab/topics/:id/questions/:questionId/reply", proxyCollabPost(func(c *gin.Context) string {
+		return collabAPIPath(c.Param("id")) + "/questions/" + url.PathEscape(c.Param("questionId")) + "/reply"
+	}))
+	r.POST("/api/collab/topics/:id/rules/promote", proxyCollabPost(func(c *gin.Context) string { return collabAPIPath(c.Param("id")) + "/rules/promote" }))
 	r.POST("/api/collab/topics/:id/astra-review", svc.astraReview)
 	r.POST("/api/collab/topics/:id/astra-queue", svc.astraQueue)
 	svc.registerLoopRoutes(r)

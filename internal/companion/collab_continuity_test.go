@@ -357,3 +357,57 @@ func TestPreflightLoopChecksToolAndVerifyCmd(t *testing.T) {
 		t.Fatalf("expected builtin echo with env var to pass preflight, got %v", err)
 	}
 }
+
+func TestCompanionProxiesContinuityRoutesAndDetailFields(t *testing.T) {
+	l, _, _ := loopFixture(t)
+	var seen []string
+	var mu sync.Mutex
+	l.svc.API().http.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		mu.Lock()
+		seen = append(seen, r.Method+" "+r.URL.RequestURI())
+		mu.Unlock()
+		switch {
+		case r.Method == "GET" && r.URL.Path == "/api/collab/topics/ct_1":
+			return jsonResp(200, `{"topic":{"id":"ct_1","title":"demo","contextVersion":2},"sources":[],"entries":[],"questions":[{"questionId":"q1","status":"open","prompt":"保留表头？"}],"commands":[{"id":"cmd_1","kind":"continue","status":"queued"}],"rules":[{"id":"skb_1","version":1,"title":"仅导出已核验"}],"linkedIssue":{"id":"iss_ct_1","key":"EXP-1","status":"in_progress"},"latestRun":{"id":"cdr_1","round":1,"status":"waiting_human"},"notificationConfigured":false}`), nil
+		case r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/dispatch"):
+			return jsonResp(409, `{"code":"topic_conflict","error":"文档已更新"}`), nil
+		default:
+			return jsonResp(200, `{"ok":true,"deliveryState":"queued_for_offline_device"}`), nil
+		}
+	})
+	h := NewServer(l.svc)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest("GET", "/api/collab/topics/ct_1", nil))
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"questionId":"q1"`) || !strings.Contains(w.Body.String(), `"linkedIssue"`) || !strings.Contains(w.Body.String(), `"notificationConfigured":false`) {
+		t.Fatalf("detail proxy stripped fields: %d %s", w.Code, w.Body.String())
+	}
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest("POST", "/api/collab/topics/ct_1/dispatch", strings.NewReader(`{"tool":"codex"}`)))
+	if w.Code != 409 || !strings.Contains(w.Body.String(), `"topic_conflict"`) {
+		t.Fatalf("dispatch proxy lost 409 conflict: %d %s", w.Code, w.Body.String())
+	}
+	for _, tc := range [][2]string{
+		{"POST", "/api/collab/topics/ct_1/follow-up"},
+		{"POST", "/api/collab/topics/ct_1/questions/q1/reply"},
+		{"POST", "/api/collab/topics/ct_1/rules/promote"},
+		{"POST", "/api/collab/topics/ct_1/handoff"},
+		{"GET", "/api/collab/topics/ct_1/rules?q=export"},
+		{"GET", "/api/collab/inbox?projectId=p1"},
+	} {
+		var body io.Reader
+		if tc[0] == "POST" {
+			body = strings.NewReader(`{"feedback":"x","reply":"y"}`)
+		}
+		req := httptest.NewRequest(tc[0], tc[1], body)
+		rw := httptest.NewRecorder()
+		h.ServeHTTP(rw, req)
+		if rw.Code != 200 {
+			t.Fatalf("%s %s -> %d %s", tc[0], tc[1], rw.Code, rw.Body.String())
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seen) != 8 {
+		t.Fatalf("expected 8 proxied calls, got %d: %v", len(seen), seen)
+	}
+}

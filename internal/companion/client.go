@@ -923,6 +923,16 @@ func (c *Client) GetCollabTopicRules(ctx context.Context, topicID, query string)
 	err := c.getJSON(ctx, path, &out)
 	return out.Rules, out.Conflicts, err
 }
+func (c *Client) ProxyCollabGet(ctx context.Context, path string) (map[string]any, error) {
+	var out map[string]any
+	err := c.getJSON(ctx, path, &out)
+	return out, err
+}
+func (c *Client) ProxyCollabPost(ctx context.Context, path string, body any) (map[string]any, error) {
+	var out map[string]any
+	err := c.postJSON(ctx, path, body, &out)
+	return out, err
+}
 func (c *Client) ProxyCollabMultipartUpload(ctx context.Context, topicID, contentType string, body io.Reader) (domain.CollabSource, error) {
 	var out domain.CollabSource
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+collabAPIPath(topicID)+"/sources", body)
