@@ -90,9 +90,17 @@ type SelfUpdater struct {
 }
 
 func newSelfUpdater(svc *Service) *SelfUpdater {
+	client := &http.Client{
+		Transport: apiTransport,
+		Timeout:   5 * time.Minute,
+		// Never follow redirects to an external SSO login host or silently swap auth headers.
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 	u := &SelfUpdater{
 		svc:          svc,
-		httpClient:   &http.Client{Transport: apiTransport, Timeout: 5 * time.Minute},
+		httpClient:   client,
 		initialDelay: defaultUpdateInitialDelay,
 		interval:     defaultUpdateInterval,
 		busyRetry:    defaultUpdateBusyRetry,
@@ -346,8 +354,15 @@ func (u *SelfUpdater) CheckAndApply(ctx context.Context) (UpdateStatus, error) {
 }
 
 func (u *SelfUpdater) endpoint() string {
-	base := strings.TrimRight(strings.TrimSpace(u.svc.Config().ServerURL), "/")
-	return fmt.Sprintf("%s/runners/webuddy-companion?os=%s&arch=%s", base, u.targetOS, u.targetArch)
+	cfg := u.svc.Config()
+	base := strings.TrimRight(strings.TrimSpace(cfg.ServerURL), "/")
+	path := "/runners/webuddy-companion"
+	if cfg.HasAPIToken() {
+		// Authenticated /api/collab/* path passes through SSO-fronting reverse proxies
+		// (e.g. nginx auth_request gateways that redirect non-/api/ paths to SSO login).
+		path = "/api/collab/companion/binary"
+	}
+	return fmt.Sprintf("%s%s?os=%s&arch=%s", base, path, u.targetOS, u.targetArch)
 }
 
 func (u *SelfUpdater) newRequest(ctx context.Context, method, rawURL string) (*http.Request, error) {

@@ -57,7 +57,7 @@ func TestSelfUpdaterStagesWhileBusyAndSwapsWhenIdle(t *testing.T) {
 	busy.Store(true)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/runners/webuddy-companion" {
+		if r.URL.Path != "/api/collab/companion/binary" || r.Header.Get("Authorization") != "Bearer tok-test" {
 			http.NotFound(w, r)
 			return
 		}
@@ -214,7 +214,7 @@ func TestServeReturnsErrUpdateReadyOnManualCheck(t *testing.T) {
 	_ = os.WriteFile(bin, v1, 0o755)
 
 	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/runners/webuddy-companion" {
+		if r.URL.Path == "/api/collab/companion/binary" && r.Header.Get("Authorization") == "Bearer tok-test" {
 			if r.URL.Query().Get("metadata") == "1" {
 				_ = json.NewEncoder(w).Encode(map[string]any{"sha256": sumHex(v2)})
 				return
