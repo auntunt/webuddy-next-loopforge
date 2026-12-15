@@ -10,8 +10,9 @@ import (
 )
 
 const (
-	mrDeliverySyncInterval = 5 * time.Minute
-	mrDeliveryStaleAfter   = 5 * time.Minute
+	mrDeliverySyncInterval     = 1 * time.Minute
+	mrDeliveryStaleAfter       = 1 * time.Minute
+	mrDeliveryManualStaleAfter = 5 * time.Second
 )
 
 // MRDeliveryStore is the persistence surface used by the MR state background sync.
@@ -77,13 +78,28 @@ func (s *Service) SyncMRDeliveryStatesOnce(store MRDeliveryStore) {
 	if s == nil || store == nil {
 		return
 	}
-	s.syncMRDeliveryStates(store)
+	s.syncMRDeliveryStatesWithStale(store, mrDeliveryStaleAfter)
+}
+
+// RefreshMRDeliveryStatesNow runs an on-demand MR/PR state sync with a short
+// cooldown (used by manual UI refresh) so newly merged PRs show up immediately.
+func (s *Service) RefreshMRDeliveryStatesNow(store MRDeliveryStore) {
+	if s == nil || store == nil {
+		return
+	}
+	s.syncMRDeliveryStatesWithStale(store, mrDeliveryManualStaleAfter)
 }
 
 func (s *Service) syncMRDeliveryStates(store MRDeliveryStore) {
+	s.syncMRDeliveryStatesWithStale(store, mrDeliveryStaleAfter)
+}
+
+func (s *Service) syncMRDeliveryStatesWithStale(store MRDeliveryStore, staleAfter time.Duration) {
 	if store == nil {
 		return
 	}
+	s.mrSyncMu.Lock()
+	defer s.mrSyncMu.Unlock()
 	s.deliveryReconcileOnce.Do(func() {
 		if err := store.ReconcileMergedMRDeliveries(); err != nil {
 			log.Printf("mr-delivery reconcile: %v", err)
@@ -104,7 +120,7 @@ func (s *Service) syncMRDeliveryStates(store MRDeliveryStore) {
 	}
 	s.discoverPromoteMRs(store)
 	s.syncWorkCommitsOnDefaultBranch(store)
-	staleBefore := time.Now().UTC().Add(-mrDeliveryStaleAfter)
+	staleBefore := time.Now().UTC().Add(-staleAfter)
 	pending, err := store.MRDeliveryStatesNeedingRefresh(staleBefore)
 	if err != nil {
 		log.Printf("mr-delivery list: %v", err)
@@ -117,13 +133,11 @@ func (s *Service) syncMRDeliveryStates(store MRDeliveryStore) {
 	updated := 0
 	for _, row := range pending {
 		if strings.HasPrefix(row.MRProject, "github:") {
-			if ok, err := s.refreshExternalDelivery(store, row); ok || err != nil {
-				if err != nil {
-					log.Printf("GitHub delivery refresh: %v", err)
-				} else {
-					updated++
-				}
+			if ok, err := s.refreshExternalDelivery(store, row); ok && err == nil {
+				updated++
 				continue
+			} else if err != nil {
+				log.Printf("GitHub external delivery refresh (%s!%d): %v; falling back to repository client", row.MRProject, row.MRIID, err)
 			}
 			if err := s.refreshGitHubDelivery(store, row.MRProject, row.MRIID); err != nil {
 				log.Printf("GitHub delivery refresh: %v", err)

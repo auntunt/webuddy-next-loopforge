@@ -1906,6 +1906,47 @@ func TestCodexInDockerUsesTheContainerAsItsSandbox(t *testing.T) {
 	}
 }
 
+func TestCodexLocalWorkspaceWriteEnablesNetworkAccess(t *testing.T) {
+	ex := domain.ExecutorDefinition{
+		Kind:   "codex",
+		Binary: "codex",
+		Args:   []string{"exec", "--json", "--sandbox", "workspace-write", "--skip-git-repo-check"},
+	}
+	command, err := PrepareProviderCommand(ex, "probe", "local", InvocationOptions{ResumeSessionID: "thread-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !containsArgPair(command.Argv, "-c", "sandbox_workspace_write.network_access=true") {
+		t.Fatalf("local codex should enable sandbox_workspace_write.network_access=true: %v", command.Argv)
+	}
+	if n := len(command.Argv); n < 3 || command.Argv[n-3] != "resume" || command.Argv[n-1] != "probe" {
+		t.Fatalf("resume and prompt must stay last: %v", command.Argv)
+	}
+
+	for _, driver := range []string{"docker", "bwrap"} {
+		isolated, err := PrepareProviderCommand(ex, "probe", driver, InvocationOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if containsArgPair(isolated.Argv, "-c", "sandbox_workspace_write.network_access=true") {
+			t.Fatalf("%s driver should not add sandbox_workspace_write.network_access: %v", driver, isolated.Argv)
+		}
+	}
+
+	explicit := domain.ExecutorDefinition{
+		Kind:   "codex",
+		Binary: "codex",
+		Args:   []string{"exec", "--json", "--sandbox", "workspace-write", "-c", "sandbox_workspace_write.network_access=false"},
+	}
+	overridden, err := PrepareProviderCommand(explicit, "probe", "local", InvocationOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if containsArgPair(overridden.Argv, "-c", "sandbox_workspace_write.network_access=true") {
+		t.Fatalf("explicit network_access override must be preserved: %v", overridden.Argv)
+	}
+}
+
 func TestClaudeNodesCanUseToolsUnattended(t *testing.T) {
 	for _, driver := range []string{"docker", "bwrap", "local"} {
 		ex := domain.ExecutorDefinition{Kind: "claude-code", Binary: "claude", Args: []string{"-p", "--output-format", "stream-json", "--permission-mode", "dontAsk"}}

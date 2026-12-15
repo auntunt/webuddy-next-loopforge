@@ -3,6 +3,7 @@ package httpapi
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"io"
 	"io/fs"
 	"net/http"
@@ -254,6 +255,78 @@ func TestStudioPagesOmitUnsafeOrMissingBuildCommit(t *testing.T) {
 				t.Fatalf("commit %q must not be rendered: %s", commit, rec.Body.String())
 			}
 		})
+	}
+}
+
+func TestStudioPagesHealthAndDiagnosticsShowBuildVersion(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "missing")
+	t.Setenv("WEBUDDY_COMMIT_FILE", missing)
+	t.Setenv("LOOPFORGE_COMMIT_FILE", missing)
+	t.Setenv("WEBUDDY_VERSION_FILE", missing)
+	t.Setenv("LOOPFORGE_COMMIT", "")
+
+	prevVer, prevCommit := BuildVersion, BuildCommit
+	t.Cleanup(func() { BuildVersion, BuildCommit = prevVer, prevCommit })
+	BuildVersion = "0.1.0"
+	BuildCommit = "60FC455aabbccddeeff001122334455667788990"
+	t.Setenv("WEBUDDY_VERSION", "")
+	t.Setenv("WEBUDDY_COMMIT", "")
+
+	static := fstest.MapFS{
+		"index.html": {Data: []byte(`<html><body></body></html>`)},
+	}
+	rec := httptest.NewRecorder()
+	studioFileServer(static).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	want := `class="webuddy-build" title="Webuddy v0.1.0 (60fc455aabbccddeeff001122334455667788990)">v0.1.0 · 60fc455</span>`
+	if !strings.Contains(rec.Body.String(), want) {
+		t.Fatalf("expected version + short commit badge %q, got %s", want, rec.Body.String())
+	}
+
+	env := assistantDiagnosticEnvironment()
+	if env.PlatformVersion != "v0.1.0" {
+		t.Fatalf("expected diagnostic platformVersion v0.1.0, got %q", env.PlatformVersion)
+	}
+	if env.Revision == "" {
+		t.Fatalf("expected diagnostic revision populated")
+	}
+
+	root := t.TempDir()
+	store, err := repo.OpenTest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.Close() })
+	api := New(store, engine.New(store, runtime.NewManager(filepath.Join(root, "workspaces"))), tracker.NewService(), "", "")
+	hRec := httptest.NewRecorder()
+	api.ServeHTTP(hRec, httptest.NewRequest(http.MethodGet, "/api/health", nil))
+	if hRec.Code != http.StatusOK {
+		t.Fatalf("/api/health: %d %s", hRec.Code, hRec.Body.String())
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(hRec.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload["version"] != "v0.1.0" || payload["commit"] != "60fc455aabbccddeeff001122334455667788990" {
+		t.Fatalf("unexpected /api/health metadata: %v", payload)
+	}
+
+	// Unsafe or non-semver versions must be ignored.
+	BuildVersion, BuildCommit = "", ""
+	for _, bad := range []string{"<script>", "v0.1.0;rm", "not-semver", "v01.2.3"} {
+		t.Setenv("WEBUDDY_VERSION", bad)
+		rec := httptest.NewRecorder()
+		studioFileServer(static).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+		if strings.Contains(rec.Body.String(), "webuddy-build") {
+			t.Fatalf("unsafe version %q must not render: %s", bad, rec.Body.String())
+		}
+	}
+
+	// Prerelease version without commit still renders cleanly.
+	t.Setenv("WEBUDDY_VERSION", "v0.1.0-collab")
+	rec = httptest.NewRecorder()
+	studioFileServer(static).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if !strings.Contains(rec.Body.String(), `title="Webuddy v0.1.0-collab">v0.1.0-collab</span>`) {
+		t.Fatalf("expected version-only prerelease badge, got %s", rec.Body.String())
 	}
 }
 

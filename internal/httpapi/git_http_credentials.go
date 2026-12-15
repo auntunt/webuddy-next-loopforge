@@ -25,6 +25,7 @@ import (
 
 // gitHTTPVerifyClient reaches user-configured hosts; tests replace it.
 var gitHTTPVerifyClient = gitegress.Client
+var giteeVerifyBase = "https://gitee.com"
 
 type gitHTTPCredentialInput struct {
 	ID       string `json:"id"`
@@ -190,6 +191,28 @@ func (h *usersHandlers) verifyGitHTTPCredential(c *gin.Context) {
 func verifyGitHTTPToken(ctx context.Context, cred domain.GitHTTPCredentialSecret) gitTokenVerifyResult {
 	if cred.Managed {
 		return verifyGongfengToken(ctx, cred.Token)
+	}
+	if strings.EqualFold(strings.TrimSpace(cred.Host), "gitee.com") {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(giteeVerifyBase, "/")+"/api/v5/user?access_token="+url.QueryEscape(cred.Token), nil)
+		if err != nil {
+			return gitTokenVerifyResult{Error: "无效的校验请求"}
+		}
+		req.Header.Set("Accept", "application/json")
+		res, err := gitHTTPVerifyClient().Do(req)
+		if err != nil {
+			return gitTokenVerifyResult{Error: fmt.Sprintf("无法连接 %s：%v", cred.Host, err)}
+		}
+		defer res.Body.Close()
+		if res.StatusCode != http.StatusOK {
+			return gitTokenVerifyResult{Error: fmt.Sprintf("%s 返回 HTTP %d，请检查令牌", cred.Host, res.StatusCode)}
+		}
+		var user struct {
+			Login string `json:"login"`
+		}
+		if json.NewDecoder(io.LimitReader(res.Body, 64<<10)).Decode(&user) != nil || user.Login == "" {
+			return gitTokenVerifyResult{Error: fmt.Sprintf("%s 返回了无法识别的响应", cred.Host)}
+		}
+		return gitTokenVerifyResult{Valid: true, Login: user.Login}
 	}
 	base := cred.APIBase()
 	if base == "" {

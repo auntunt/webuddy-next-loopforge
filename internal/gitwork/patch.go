@@ -151,7 +151,7 @@ func PatchInventory(workspace string) ([]byte, error) {
 		return nil, nil
 	}
 	if unified, diffErr := diffAgainstBaseline(workspace, sha, "--no-color", "-U3"); diffErr == nil && len(bytes.TrimSpace(unified)) > 0 {
-		const maxInlineDiffBytes = 64 * 1024
+		const maxInlineDiffBytes = 512 * 1024
 		trimmedDiff := unified
 		truncated := false
 		if len(trimmedDiff) > maxInlineDiffBytes {
@@ -163,7 +163,7 @@ func PatchInventory(workspace string) ([]byte, error) {
 		combined.WriteString("\n\n--- unified diff ---\n")
 		combined.Write(trimmedDiff)
 		if truncated {
-			combined.WriteString("\n... (diff truncated at 64KB; inspect workspace for full diff)\n")
+			combined.WriteString("\n... (diff truncated at 512KB; inspect workspace for full diff)\n")
 		}
 		summary = combined.Bytes()
 	}

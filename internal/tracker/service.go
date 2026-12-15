@@ -37,6 +37,7 @@ type Service struct {
 	stopCh                chan struct{}
 	mrTicker              *time.Ticker
 	mrStopCh              chan struct{}
+	mrSyncMu              sync.Mutex
 	deliveryReconcileOnce sync.Once
 	projectAuth           ProjectAuthStore
 }

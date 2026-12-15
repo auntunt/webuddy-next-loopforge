@@ -29,7 +29,9 @@ COPY --exclude=.git . .
 # GOARCH pick the architecture of the binaries that run inside this image.
 RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build GOOS=${TARGETOS} GOARCH=${TARGETARCH} bash scripts/build-binaries.sh --helpers /out
 COPY --from=chatbot /src/web/native-chat/ web/native-chat/
-RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build GOOS=${TARGETOS} GOARCH=${TARGETARCH} bash scripts/build-binaries.sh --platform /out
+ARG WEBUDDY_VERSION=
+ARG WEBUDDY_COMMIT=
+RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build GOOS=${TARGETOS} GOARCH=${TARGETARCH} WEBUDDY_VERSION="${WEBUDDY_VERSION}" WEBUDDY_COMMIT="${WEBUDDY_COMMIT}" bash scripts/build-binaries.sh --platform /out
 
 FROM node:22-bookworm-slim
 ARG CODEBUDDY_PACKAGE=@tencent-ai/codebuddy-code@2.167.0

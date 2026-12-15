@@ -40,7 +40,7 @@ function openGitHTTPCredentials(options = {}) {
     <button type="button" class="credential-btn primary" data-http-cred-add disabled>添加令牌</button>
     <form class="git-ssh-key-form" hidden>
       <h3></h3>
-      ${credentialFieldHTML({label:'Git 服务主机', name:'host', type:'text', placeholder:'github.com、192.168.33.139:3000 或 gitlab.example.org:8443', hint:'填写已接入仓库的主机（可带端口）；支持 GitHub / Gitea / GitBucket / GitLab / Bitbucket，令牌仅发送给该主机。'})}
+      ${credentialFieldHTML({label:'Git 服务主机', name:'host', type:'text', placeholder:'github.com、gitee.com、192.168.33.139:3000 或 gitlab.example.org:8443', hint:'填写已接入仓库的主机（可带端口）；支持 GitHub / Gitee / Gitea / GitBucket / GitLab / Bitbucket，令牌仅发送给该主机。'})}
       <label class="credential-field">
         <span>平台</span>
         <div class="credential-input is-plain">
@@ -86,7 +86,7 @@ function openGitHTTPCredentials(options = {}) {
   function renderList() {
     list.innerHTML = creds.map(cred => {
       const id = escapeHTML(cred.id);
-      const verify = cred.platform !== 'other' || cred.managed ? `<button type="button" class="credential-btn ghost" data-http-cred-verify="${id}">校验令牌</button>` : '';
+      const verify = cred.platform !== 'other' || cred.managed || String(cred.host || '').toLowerCase() === 'gitee.com' ? `<button type="button" class="credential-btn ghost" data-http-cred-verify="${id}">校验令牌</button>` : '';
       const actions = cred.managed
         ? verify
         : deleting === cred.id

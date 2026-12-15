@@ -644,6 +644,11 @@ func (r *DeliveryRepo) branchContextForMRProject(project string) (defaultBranch,
 		if strings.EqualFold(strings.TrimSpace(repo.GongfengProjectID), project) {
 			return strings.TrimSpace(repo.DefaultBranch), strings.TrimSpace(repo.IntegrateBranch)
 		}
+		for _, raw := range []string{repo.CloneURL, repo.WebURL} {
+			if info, ok := domain.ParseRepositoryURL(raw); ok && strings.EqualFold(info.Project, project) {
+				return strings.TrimSpace(repo.DefaultBranch), strings.TrimSpace(repo.IntegrateBranch)
+			}
+		}
 	}
 	return "", integrate
 }
@@ -829,6 +834,25 @@ func (r *DeliveryRepo) DiscoverMRDeliveryStatesFromArtifacts() error {
 	for _, item := range seen {
 		if err := r.EnsureMRDeliveryState(item.project, item.iid, item.url, item.issueID); err != nil {
 			return err
+		}
+	}
+	if r.issues != nil {
+		for _, issue := range r.issues.Issues() {
+			if strings.TrimSpace(issue.ID) == "" || issue.ManuallyClosed() {
+				continue
+			}
+			for _, mr := range issue.DeliveryMRList() {
+				project, iid, parsedURL, ok := domain.ParseDeliveryMRURL(mr.URL)
+				if !ok {
+					continue
+				}
+				if err := r.EnsureMRDeliveryState(project, iid, parsedURL, issue.ID); err != nil {
+					return err
+				}
+				if issue.AssigneeUserID > 0 {
+					_ = r.SetMRDeliveryRegisteredBy(project, iid, issue.AssigneeUserID)
+				}
+			}
 		}
 	}
 	return nil

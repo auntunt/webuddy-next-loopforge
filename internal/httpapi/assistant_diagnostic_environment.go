@@ -33,6 +33,14 @@ func assistantDiagnosticEnvironment() domain.AssistantDiagnosticEnvironment {
 			}
 		}
 	}
+	if ver := buildVersion(); ver != "" {
+		e.PlatformVersion = ver
+	}
+	if e.Revision == "" {
+		if _, full := buildCommit(); full != "" {
+			e.Revision = full
+		}
+	}
 	return e
 }
 

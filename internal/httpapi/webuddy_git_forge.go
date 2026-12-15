@@ -42,6 +42,7 @@ type gitForgePRRef struct {
 
 var (
 	githubPRURLPattern          = regexp.MustCompile(`^https?://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/(\d+)/?$`)
+	giteePRURLPattern           = regexp.MustCompile(`^https?://gitee\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pulls/(\d+)/?$`)
 	giteaPRURLPattern           = regexp.MustCompile(`^(https?://[^/]+)/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pulls/(\d+)/?$`)
 	gitbucketPRURLPattern       = regexp.MustCompile(`^(https?://[^/]+)/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/(\d+)/?$`)
 	bitbucketCloudPRURLPattern  = regexp.MustCompile(`^(https?://[^/]+)/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull-requests/(\d+)/?$`)
@@ -50,6 +51,7 @@ var (
 )
 
 var forgeTestHTTPClient *http.Client
+var forgeTestAPIBase string
 
 func forgeHTTPClient(timeout time.Duration) *http.Client {
 	if forgeTestHTTPClient != nil {
@@ -191,6 +193,8 @@ func parseForgeRepoFromRepository(r domain.Repository) (gitForgeRepo, bool) {
 		switch {
 		case hostname == "github.com" || rawProv == "github":
 			provider = "github"
+		case hostname == "gitee.com" || rawProv == "gitee":
+			provider = "gitee"
 		case hostname == "bitbucket.org" || rawProv == "bitbucket":
 			provider = "bitbucket"
 		case rawProv == "bitbucket_server":
@@ -302,6 +306,21 @@ func parseForgePRURL(rawURL string) (gitForgePRRef, bool) {
 			Repo:     repoName,
 			FullPath: owner + "/" + repoName,
 			Number:   m[3],
+		}, true
+	}
+	if m := giteePRURLPattern.FindStringSubmatch(s); len(m) == 4 {
+		owner, repoName, num := m[1], m[2], m[3]
+		if !sanitizeForgePathSegments([]string{owner, repoName}) {
+			return gitForgePRRef{}, false
+		}
+		return gitForgePRRef{
+			Provider: "gitee",
+			Origin:   "https://gitee.com",
+			Host:     "gitee.com",
+			Owner:    owner,
+			Repo:     repoName,
+			FullPath: owner + "/" + repoName,
+			Number:   num,
 		}, true
 	}
 	if m := giteaPRURLPattern.FindStringSubmatch(s); len(m) == 5 {
@@ -456,7 +475,21 @@ func doForgeJSON(ctx context.Context, method, fullURL, provider, username, token
 	return resp.StatusCode, raw, nil
 }
 
+func forgeGitUsername(provider, username string) string {
+	u := strings.TrimSpace(username)
+	if u != "" && u != domain.GitTokenHTTPUser {
+		return u
+	}
+	if strings.EqualFold(provider, "gitee") || strings.EqualFold(provider, "gitlab") {
+		return "oauth2"
+	}
+	return domain.GitTokenHTTPUser
+}
+
 func forgeAPIBase(fr gitForgeRepo) string {
+	if strings.TrimSpace(forgeTestAPIBase) != "" {
+		return strings.TrimRight(strings.TrimSpace(forgeTestAPIBase), "/")
+	}
 	origin := strings.TrimRight(strings.TrimSpace(fr.Origin), "/")
 	if fr.Provider == "bitbucket" && strings.EqualFold(fr.Host, "bitbucket.org") {
 		return "https://api.bitbucket.org"
@@ -525,6 +558,44 @@ func forgeCreateOrFindPR(ctx context.Context, fr gitForgeRepo, username, token, 
 	base := forgeAPIBase(fr)
 
 	switch prov {
+	case "gitee":
+		listURL := fmt.Sprintf("%s/api/v5/repos/%s/%s/pulls?state=open&head=%s&base=%s&access_token=%s",
+			base, fr.Owner, fr.Repo, url.QueryEscape(src), url.QueryEscape(tgt), url.QueryEscape(token))
+		var pulls []struct {
+			Number  int    `json:"number"`
+			HTMLURL string `json:"html_url"`
+			Head    struct {
+				Ref string `json:"ref"`
+			} `json:"head"`
+			Base struct {
+				Ref string `json:"ref"`
+			} `json:"base"`
+		}
+		if _, _, err := doForgeJSON(ctx, http.MethodGet, listURL, prov, username, token, nil, &pulls); err == nil {
+			for _, p := range pulls {
+				if (p.Head.Ref == "" || p.Head.Ref == src) && (p.Base.Ref == "" || p.Base.Ref == tgt) {
+					prURL := firstNonEmpty(strings.TrimSpace(p.HTMLURL), fmt.Sprintf("%s/%s/pulls/%d", fr.Origin, fr.FullPath, p.Number))
+					return domain.DeliveryMR{Project: "gitee:" + fr.FullPath, IID: p.Number, URL: prURL, State: "opened", GongfengState: "opened", TargetBranch: tgt}, nil
+				}
+			}
+		}
+		createURL := fmt.Sprintf("%s/api/v5/repos/%s/%s/pulls", base, fr.Owner, fr.Repo)
+		var created struct {
+			Number  int    `json:"number"`
+			HTMLURL string `json:"html_url"`
+		}
+		if _, _, err := doForgeJSON(ctx, http.MethodPost, createURL, prov, username, token, map[string]string{
+			"access_token": token,
+			"title":        title,
+			"head":         src,
+			"base":         tgt,
+			"body":         body,
+		}, &created); err != nil {
+			return domain.DeliveryMR{}, fmt.Errorf("gitee 创建 PR 失败: %w", err)
+		}
+		prURL := firstNonEmpty(strings.TrimSpace(created.HTMLURL), fmt.Sprintf("%s/%s/pulls/%d", fr.Origin, fr.FullPath, created.Number))
+		return domain.DeliveryMR{Project: "gitee:" + fr.FullPath, IID: created.Number, URL: prURL, State: "opened", GongfengState: "opened", TargetBranch: tgt}, nil
+
 	case "gitea", "gitbucket":
 		prefix := "/api/v1"
 		if prov == "gitbucket" {
@@ -722,71 +793,114 @@ func forgeMergePR(ctx context.Context, fr gitForgeRepo, username, token, srcBran
 		return "", err
 	}
 	prov := probeGenericForgeProvider(ctx, fr, token)
-	base := forgeAPIBase(fr)
+	ref := gitForgePRRef{
+		Provider: prov,
+		Origin:   fr.Origin,
+		Host:     fr.Host,
+		Owner:    fr.Owner,
+		Repo:     fr.Repo,
+		FullPath: fr.FullPath,
+		Number:   strconv.Itoa(mr.IID),
+	}
 	mergeTitle := strings.TrimSpace(title)
 	if mergeTitle == "" {
 		mergeTitle = fmt.Sprintf("Merge %s into %s", srcBranch, mr.TargetBranch)
 	}
+	if err := forgeMergePRByRef(ctx, ref, username, token, mergeTitle, body); err != nil {
+		return "", err
+	}
+	return mr.URL, nil
+}
 
-	switch prov {
+func forgeMergePRByRef(ctx context.Context, ref gitForgePRRef, username, token, mergeTitle, body string) error {
+	fr := gitForgeRepo{
+		Provider: ref.Provider,
+		Origin:   ref.Origin,
+		Host:     ref.Host,
+		Owner:    ref.Owner,
+		Repo:     ref.Repo,
+		FullPath: ref.FullPath,
+	}
+	base := forgeAPIBase(fr)
+	prNum := strings.TrimSpace(ref.Number)
+	if _, err := strconv.Atoi(prNum); err != nil {
+		return fmt.Errorf("无效的 PR 编号: %s", prNum)
+	}
+	mergeTitle = strings.TrimSpace(mergeTitle)
+	if mergeTitle == "" {
+		mergeTitle = "Merge PR #" + prNum
+	}
+
+	switch ref.Provider {
+	case "gitee":
+		mergeURL := fmt.Sprintf("%s/api/v5/repos/%s/%s/pulls/%s/merge", base, fr.Owner, fr.Repo, prNum)
+		if _, _, err := doForgeJSON(ctx, http.MethodPut, mergeURL, ref.Provider, username, token, map[string]any{
+			"access_token": token,
+			"merge_method": "merge",
+			"title":        mergeTitle,
+		}, nil); err != nil {
+			return fmt.Errorf("Gitee 合并 PR #%s 失败: %w", prNum, err)
+		}
+		return nil
+
 	case "gitea":
-		mergeURL := fmt.Sprintf("%s/api/v1/repos/%s/%s/pulls/%d/merge", base, fr.Owner, fr.Repo, mr.IID)
-		if _, _, err := doForgeJSON(ctx, http.MethodPost, mergeURL, prov, username, token, map[string]any{
+		mergeURL := fmt.Sprintf("%s/api/v1/repos/%s/%s/pulls/%s/merge", base, fr.Owner, fr.Repo, prNum)
+		if _, _, err := doForgeJSON(ctx, http.MethodPost, mergeURL, ref.Provider, username, token, map[string]any{
 			"Do":                  "merge",
 			"merge_title_field":   mergeTitle,
 			"merge_message_field": strings.TrimSpace(body),
 		}, nil); err != nil {
-			return "", fmt.Errorf("Gitea 合并 PR #%d 失败: %w", mr.IID, err)
+			return fmt.Errorf("Gitea 合并 PR #%s 失败: %w", prNum, err)
 		}
-		return mr.URL, nil
+		return nil
 
 	case "gitbucket":
-		mergeURL := fmt.Sprintf("%s/api/v3/repos/%s/%s/pulls/%d/merge", base, fr.Owner, fr.Repo, mr.IID)
-		if _, _, err := doForgeJSON(ctx, http.MethodPut, mergeURL, prov, username, token, map[string]any{
+		mergeURL := fmt.Sprintf("%s/api/v3/repos/%s/%s/pulls/%s/merge", base, fr.Owner, fr.Repo, prNum)
+		if _, _, err := doForgeJSON(ctx, http.MethodPut, mergeURL, ref.Provider, username, token, map[string]any{
 			"commit_title":   mergeTitle,
 			"commit_message": strings.TrimSpace(body),
 		}, nil); err != nil {
-			return "", fmt.Errorf("GitBucket 合并 PR #%d 失败: %w", mr.IID, err)
+			return fmt.Errorf("GitBucket 合并 PR #%s 失败: %w", prNum, err)
 		}
-		return mr.URL, nil
+		return nil
 
 	case "gitlab":
 		encProj := url.PathEscape(fr.FullPath)
-		mergeURL := fmt.Sprintf("%s/api/v4/projects/%s/merge_requests/%d/merge", base, encProj, mr.IID)
-		if _, _, err := doForgeJSON(ctx, http.MethodPut, mergeURL, prov, username, token, map[string]any{
+		mergeURL := fmt.Sprintf("%s/api/v4/projects/%s/merge_requests/%s/merge", base, encProj, prNum)
+		if _, _, err := doForgeJSON(ctx, http.MethodPut, mergeURL, ref.Provider, username, token, map[string]any{
 			"merge_commit_message": mergeTitle,
 		}, nil); err != nil {
-			return "", fmt.Errorf("GitLab 合并 MR !%d 失败: %w", mr.IID, err)
+			return fmt.Errorf("GitLab 合并 MR !%s 失败: %w", prNum, err)
 		}
-		return mr.URL, nil
+		return nil
 
 	case "bitbucket":
-		mergeURL := fmt.Sprintf("%s/2.0/repositories/%s/%s/pullrequests/%d/merge", base, fr.Owner, fr.Repo, mr.IID)
-		if _, _, err := doForgeJSON(ctx, http.MethodPost, mergeURL, prov, username, token, map[string]any{
+		mergeURL := fmt.Sprintf("%s/2.0/repositories/%s/%s/pullrequests/%s/merge", base, fr.Owner, fr.Repo, prNum)
+		if _, _, err := doForgeJSON(ctx, http.MethodPost, mergeURL, ref.Provider, username, token, map[string]any{
 			"message":        mergeTitle,
 			"merge_strategy": "merge_commit",
 		}, nil); err != nil {
-			return "", fmt.Errorf("Bitbucket 合并 PR #%d 失败: %w", mr.IID, err)
+			return fmt.Errorf("Bitbucket 合并 PR #%s 失败: %w", prNum, err)
 		}
-		return mr.URL, nil
+		return nil
 
 	case "bitbucket_server":
-		getURL := fmt.Sprintf("%s/rest/api/1.0/projects/%s/repos/%s/pull-requests/%d", base, fr.Owner, fr.Repo, mr.IID)
+		getURL := fmt.Sprintf("%s/rest/api/1.0/projects/%s/repos/%s/pull-requests/%s", base, fr.Owner, fr.Repo, prNum)
 		var prMeta struct {
 			Version int `json:"version"`
 		}
-		_, _, _ = doForgeJSON(ctx, http.MethodGet, getURL, prov, username, token, nil, &prMeta)
-		mergeURL := fmt.Sprintf("%s/rest/api/1.0/projects/%s/repos/%s/pull-requests/%d/merge?version=%d", base, fr.Owner, fr.Repo, mr.IID, prMeta.Version)
-		if _, _, err := doForgeJSON(ctx, http.MethodPost, mergeURL, prov, username, token, map[string]any{
+		_, _, _ = doForgeJSON(ctx, http.MethodGet, getURL, ref.Provider, username, token, nil, &prMeta)
+		mergeURL := fmt.Sprintf("%s/rest/api/1.0/projects/%s/repos/%s/pull-requests/%s/merge?version=%d", base, fr.Owner, fr.Repo, prNum, prMeta.Version)
+		if _, _, err := doForgeJSON(ctx, http.MethodPost, mergeURL, ref.Provider, username, token, map[string]any{
 			"version": prMeta.Version,
 			"message": mergeTitle,
 		}, nil); err != nil {
-			return "", fmt.Errorf("Bitbucket Server 合并 PR #%d 失败: %w", mr.IID, err)
+			return fmt.Errorf("Bitbucket Server 合并 PR #%s 失败: %w", prNum, err)
 		}
-		return mr.URL, nil
+		return nil
 
 	default:
-		return "", fmt.Errorf("当前远端类型 %s 暂不支持自动合并 PR", prov)
+		return fmt.Errorf("当前远端类型 %s 暂不支持自动合并 PR", ref.Provider)
 	}
 }
 
@@ -806,6 +920,43 @@ func forgeUpsertPRComment(ctx context.Context, ref gitForgePRRef, username, toke
 	}
 
 	switch ref.Provider {
+	case "gitee":
+		listURL := fmt.Sprintf("%s/api/v5/repos/%s/%s/pulls/%s/comments?access_token=%s", base, ref.Owner, ref.Repo, prID, url.QueryEscape(token))
+		var comments []struct {
+			ID      int64  `json:"id"`
+			Body    string `json:"body"`
+			HTMLURL string `json:"html_url"`
+		}
+		var existingID int64
+		if _, _, err := doForgeJSON(ctx, http.MethodGet, listURL, ref.Provider, username, token, nil, &comments); err == nil {
+			for i := len(comments) - 1; i >= 0; i-- {
+				if strings.Contains(comments[i].Body, marker) {
+					existingID = comments[i].ID
+					break
+				}
+			}
+		}
+		method := http.MethodPost
+		targetURL := fmt.Sprintf("%s/api/v5/repos/%s/%s/pulls/%s/comments", base, ref.Owner, ref.Repo, prID)
+		if existingID > 0 {
+			method = http.MethodPatch
+			targetURL = fmt.Sprintf("%s/api/v5/repos/%s/%s/pulls/comments/%d", base, ref.Owner, ref.Repo, existingID)
+		}
+		var out struct {
+			ID      int64  `json:"id"`
+			HTMLURL string `json:"html_url"`
+		}
+		if _, _, err := doForgeJSON(ctx, method, targetURL, ref.Provider, username, token, map[string]string{
+			"access_token": token,
+			"body":         body,
+		}, &out); err != nil {
+			return "", fmt.Errorf("gitee 回写 PR 评论失败: %w", err)
+		}
+		if strings.TrimSpace(out.HTMLURL) != "" {
+			return out.HTMLURL, nil
+		}
+		return fmt.Sprintf("%s/%s/pulls/%s#note_%d", ref.Origin, ref.FullPath, prID, out.ID), nil
+
 	case "gitea", "gitbucket":
 		prefix := "/api/v1"
 		if ref.Provider == "gitbucket" {

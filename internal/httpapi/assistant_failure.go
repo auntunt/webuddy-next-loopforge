@@ -161,6 +161,8 @@ func classifyAssistantFailureText(f domain.AssistantFailure, err error, text str
 		return false
 	}
 	switch {
+	case has("unsupported custom tool", "unsupported tool type", "unsupported tool: "):
+		f.Code, f.Phase, f.Message, f.Suggestion = "PROVIDER_TOOL_INCOMPATIBLE", "provider", "当前模型网关不支持 CLI 使用的工具协议", "请检查本会话实际选择的模型，以及绑定执行机器的模型目录配置；新建会话不会修复工具协议不兼容。"
 	case has("switching an existing conversation", "requires a new conversation", "model-specific state"):
 		f.Code, f.Phase, f.Message, f.Suggestion = "SESSION_MODEL_CONFLICT", "provider", "所选模型不支持在旧对话线程中直接切换，请点击左上角「新对话」后使用", "部分有状态推理模型（如 Fusion）要求从新会话首轮开始调用。"
 	case has("is not supported when using codex", "model_not_in_accessible_catalog", "no auth available", "auth_unavailable", "no available channel"):
