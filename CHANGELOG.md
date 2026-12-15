@@ -2,6 +2,16 @@
 
 Platform releases use `vX.Y.Z` tags and publish `ghcr.io/tencent/loopforge`. LoopForge Local packages use `local-vX.Y.Z` tags and are published by manually running the `release-local` workflow.
 
+## 0.1.0 — First Official Pre-1.0 Release (Version Reset), PR Delivery Sync & Build Version Metadata
+
+> **Versioning note**: Webuddy resets its official server versioning to **`v0.1.0`** to reflect that the platform is still in pre-1.0 development. Earlier internal tags (`v2.0.0`–`v2.2.0`) remain archived in git history for reference and are not deleted.
+
+- **Build Version & Commit Visibility**: Support link-time `-ldflags` injection (`agentflow/internal/httpapi.BuildVersion` / `BuildCommit`) alongside `WEBUDDY_VERSION` / `WEBUDDY_VERSION_FILE` and `WEBUDDY_COMMIT` / `WEBUDDY_COMMIT_FILE` overrides; render `v0.1.0 · <short-sha>` in the page corner badge, include `version` and `commit` on `GET /api/health`, populate `platformVersion` and `revision` in assistant diagnostics, and wire `WEBUDDY_VERSION` / `WEBUDDY_COMMIT` through `scripts/build-binaries.sh`, `Dockerfile`, and `.github/workflows/release.yml`.
+- **Merged GitHub PR Delivery Sync (`3863d5a9`)**: Sync merged GitHub PR status back to tracked issues and trigger live UI refresh.
+- **Upstream PR Permission Guard & Fork Delivery (`f64e64a3`, `0fe6d22e`)**: Check upstream repository permissions before offering one-click PR merge (showing a wait-for-maintainer state when read-only), and properly create/reuse upstream PRs from configured forks with `owner:branch` head refs.
+- **Provider Tool Compatibility Diagnostics (`85ae7700`)**: Classify unsupported provider custom tool errors as `PROVIDER_TOOL_INCOMPATIBLE` with actionable guidance, and guide fork PR delivery when lacking upstream write access.
+- **Multi-Forge Auto-PR & Local Codex Sandbox Network (`a0c9f968`, `5d58ca9f`)**: Enable multi-forge auto-PR and post-coding PR submission, and enable `sandbox_workspace_write.network_access` for the local Codex runner.
+
 ## 2.2.0 — Project Knowledge Space, Review 2.0 Cockpit, Unified TMH Engine & LoopForge v0.4.5 Stability Backports
 
 - **Project Knowledge Space & Customizable Views**: Promoted `项目知识空间` (`docs`) back to a top-level Knowledge Base tab alongside `本项目已沉淀经验 / 规则` (`GET /api/webuddy/kb/project-knowledge`), and added a persistent `localStorage` custom view selector (`webuddy.kb.viewPrefs`) allowing users to pin, fold, or set a default landing lens across all 11 KB views.
