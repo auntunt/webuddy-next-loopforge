@@ -3,9 +3,11 @@ package companion
 import (
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"os/exec"
@@ -16,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"agentflow/internal/domain"
 )
@@ -38,6 +41,12 @@ type CollabLoopState struct {
 	LinkedIssueID          string                 `json:"linkedIssueId,omitempty"`
 	Round                  int                    `json:"round,omitempty"`
 	ContextVersion         int                    `json:"contextVersion,omitempty"`
+	DecisionRevision       int                    `json:"decisionRevision,omitempty"`
+	HasDecisionRevision    bool                   `json:"hasDecisionRevision,omitempty"`
+	ExpectedFiles          []string               `json:"expectedFiles,omitempty"`
+	HasExpectedFiles       bool                   `json:"hasExpectedFiles,omitempty"`
+	DeliveryKind           string                 `json:"deliveryKind,omitempty"`
+	MissingFiles           []string               `json:"missingFiles,omitempty"`
 	RuleRefs               []domain.CollabRuleRef `json:"ruleRefs,omitempty"`
 	RulesMarkdown          string                 `json:"rulesMarkdown,omitempty"`
 	HasRules               bool                   `json:"hasRules,omitempty"`
@@ -129,6 +138,8 @@ func (l *CollabLoops) find(topic, request string) CollabLoopState {
 			s.PendingFeedback = slices.Clone(s.PendingFeedback)
 			s.HistoryFeedback = slices.Clone(s.HistoryFeedback)
 			s.RuleRefs = slices.Clone(s.RuleRefs)
+			s.ExpectedFiles = slices.Clone(s.ExpectedFiles)
+			s.MissingFiles = slices.Clone(s.MissingFiles)
 			s.Requests = slices.Clone(s.Requests)
 			return s
 		}
@@ -184,6 +195,8 @@ func (l *CollabLoops) save(s *CollabLoopState) error {
 	stored.PendingFeedback = slices.Clone(s.PendingFeedback)
 	stored.HistoryFeedback = slices.Clone(s.HistoryFeedback)
 	stored.RuleRefs = slices.Clone(s.RuleRefs)
+	stored.ExpectedFiles = slices.Clone(s.ExpectedFiles)
+	stored.MissingFiles = slices.Clone(s.MissingFiles)
 	next := slices.Clone(l.states)
 	i := slices.IndexFunc(next, func(old CollabLoopState) bool { return old.ID == s.ID })
 	if i < 0 {
@@ -334,6 +347,7 @@ func (l *CollabLoops) enqueue(s CollabLoopState) (CollabLoopState, error) {
 	s.Status, s.LeaseID, s.StartedAt = "queued", rand.Text(), time.Now().UTC()
 	s.Attempt, s.LastError, s.HumanQuestion, s.WaitReason, s.QuestionID = 0, "", "", "", ""
 	s.baseline, s.ExecutionOutput, s.LastEvidence = nil, "", ""
+	s.DeliveryKind, s.MissingFiles = "", nil
 	if err := l.save(&s); err != nil {
 		return s, err
 	}
@@ -661,13 +675,31 @@ func (l *CollabLoops) advance(parent context.Context, initial CollabLoopState) e
 	}
 	failure := err
 	verified := false
+	baseHead := ""
+	if s.baseline != nil {
+		baseHead = strings.TrimSpace(s.baseline.Head)
+	}
+	commitChanged := false
+	if baseHead != "" {
+		if outHead, hErr := gitOutput(ctx, s.WorkspacePath, "rev-parse", "--verify", "HEAD"); hErr == nil {
+			if curHead := strings.TrimSpace(outHead); curHead != "" && curHead != baseHead {
+				commitChanged = true
+			}
+		}
+	}
 	var files []OutcomeFile
+	var missingFiles []string
+	deliveryKind := "artifact"
+	isRealRun := reflect.ValueOf(l.run).Pointer() == reflect.ValueOf(runLoop).Pointer()
 	if failure == nil {
 		files = DiffWorkspaceSinceBaseline(s.WorkspacePath, s.baseline)
+		files, missingFiles, deliveryKind, failure = checkLoopDeliverables(s, files, commitChanged, isRealRun)
 	}
 	s, err = transition(func(s *CollabLoopState) {
 		previous := s.LastError
 		s.LastEvidence, s.LastError = output, ""
+		s.DeliveryKind = deliveryKind
+		s.MissingFiles = slices.Clone(missingFiles)
 		if failure != nil {
 			s.LastError = strings.TrimSpace(failure.Error() + "\n" + output)
 		}
@@ -691,17 +723,27 @@ func (l *CollabLoops) advance(parent context.Context, initial CollabLoopState) e
 			}
 		case s.Attempt >= s.MaxAttempts:
 			s.WaitReason = "budget_exhausted"
-			s.wait(fmt.Sprintf("已用完 %d 轮执行预算", s.MaxAttempts))
+			if len(missingFiles) > 0 {
+				s.wait(fmt.Sprintf("已用完 %d 轮执行预算，仍缺少要求的文件：%s", s.MaxAttempts, strings.Join(missingFiles, "、")))
+			} else {
+				s.wait(fmt.Sprintf("已用完 %d 轮执行预算", s.MaxAttempts))
+			}
 		case failure != nil && previous == s.LastError:
 			s.WaitReason = "repeated_error"
-			s.wait("连续两轮出现相同错误，请检查本机验证记录")
+			if len(missingFiles) > 0 {
+				s.wait(fmt.Sprintf("连续两轮未生成要求的文件：%s", strings.Join(missingFiles, "、")))
+			} else if strings.Contains(failure.Error(), "未产生任何文件改动") {
+				s.wait(failure.Error())
+			} else {
+				s.wait("连续两轮出现相同错误，请检查本机验证记录")
+			}
 		default:
 			s.Status = "queued"
 		}
 	})
 	if err == nil && s.ID != "" {
 		if verified {
-			l.receipt(parent, s, files, initial.LeaseID)
+			l.receipt(parent, s, files, initial.LeaseID, baseHead, commitChanged)
 		} else {
 			l.report(parent, s, initial.LeaseID)
 		}
@@ -909,7 +951,81 @@ func (l *CollabLoops) report(ctx context.Context, s CollabLoopState, lease strin
 	}
 }
 
-func (l *CollabLoops) receipt(ctx context.Context, s CollabLoopState, files []OutcomeFile, lease string) {
+func checkLoopDeliverables(s CollabLoopState, files []OutcomeFile, commitChanged, isRealRun bool) ([]OutcomeFile, []string, string, error) {
+	goalText := strings.TrimSpace(s.BaseGoalPrompt)
+	if goalText == "" {
+		goalText = stripBakedRulesSection(s.GoalPrompt)
+	}
+	expected := s.ExpectedFiles
+	if !s.HasExpectedFiles && isRealRun {
+		expected = domain.ExtractExpectedOutputFiles(goalText, nil)
+	}
+	// Strip any pending feedback/history only for expected-file check? Keep explicit server list authoritative.
+	byPath := map[string]OutcomeFile{}
+	byBase := map[string]OutcomeFile{}
+	hasRealFile := false
+	for _, f := range files {
+		if f.Change == "deleted" {
+			continue
+		}
+		hasRealFile = true
+		byPath[strings.ToLower(filepath.ToSlash(strings.TrimPrefix(f.Path, "./")))] = f
+		byBase[strings.ToLower(filepath.Base(f.Path))] = f
+	}
+	noChanges := domain.LooksLikeNoChangesOutput(s.ExecutionOutput)
+	var missing []string
+	for _, ef := range expected {
+		norm := strings.ToLower(filepath.ToSlash(strings.TrimPrefix(strings.TrimSpace(ef), "./")))
+		if norm == "" {
+			continue
+		}
+		matched, ok := byPath[norm]
+		if !ok {
+			matched, ok = byBase[strings.ToLower(filepath.Base(norm))]
+		}
+		checkRel := ef
+		if ok && matched.Path != "" {
+			checkRel = matched.Path
+		}
+		full := filepath.Join(s.WorkspacePath, filepath.FromSlash(checkRel))
+		info, statErr := os.Stat(full)
+		existsNonEmpty := statErr == nil && info.Mode().IsRegular() && info.Size() > 0
+		if ok && existsNonEmpty {
+			continue
+		}
+		// Allow reusing an already-existing verified file only when the verify command ran or commit changed and agent didn't claim no-changes.
+		if !ok && existsNonEmpty && !noChanges && (strings.TrimSpace(s.VerifyCmd) != "" || commitChanged) {
+			files = append(files, OutcomeFile{Path: ef, Change: "reused", Evidence: "reused verified existing file"})
+			hasRealFile = true
+			continue
+		}
+		missing = append(missing, ef)
+	}
+	if len(missing) > 0 {
+		if !hasRealFile && !commitChanged {
+			return files, missing, "artifact", fmt.Errorf("未生成要求的文件：%s", strings.Join(missing, "、"))
+		}
+		return files, missing, "artifact", fmt.Errorf("未生成或文件为空：%s", strings.Join(missing, "、"))
+	}
+	if !hasRealFile && !commitChanged {
+		if isRealRun {
+			if noChanges {
+				return files, nil, "artifact", errors.New("本轮执行未产生任何文件改动或新提交（工具返回无变更）")
+			}
+			if domain.IsConsultationGoal(goalText, expected) && len([]rune(strings.TrimSpace(s.ExecutionOutput))) >= 12 {
+				return files, nil, "text_answer", nil
+			}
+			if strings.TrimSpace(s.VerifyCmd) == "" {
+				return files, nil, "artifact", errors.New("本轮执行未产生任何文件改动或新提交，无法作为有效交付")
+			}
+		} else if noChanges {
+			return files, nil, "artifact", errors.New("本轮执行未产生任何文件改动或新提交（工具返回无变更）")
+		}
+	}
+	return files, nil, "artifact", nil
+}
+
+func (l *CollabLoops) receipt(ctx context.Context, s CollabLoopState, files []OutcomeFile, lease, baseHead string, commitChanged bool) {
 	summary := fmt.Sprintf("第 %d 轮验证通过", s.Attempt)
 	if s.ExecutionOutput != "" || len(files) > 0 {
 		summary = outcomeSummary(s.ExecutionOutput, files)
@@ -924,6 +1040,8 @@ func (l *CollabLoops) receipt(ctx context.Context, s CollabLoopState, files []Ou
 	check := "自动审查"
 	if strings.TrimSpace(s.VerifyCmd) != "" {
 		check = "验证命令"
+	} else if s.DeliveryKind == "text_answer" {
+		check = "文字答复"
 	}
 	eventID := "loop:" + lease + ":verified"
 	if l.svc != nil && l.svc.Outbox != nil {
@@ -931,14 +1049,22 @@ func (l *CollabLoops) receipt(ctx context.Context, s CollabLoopState, files []Ou
 		if s.DeviceID != "" {
 			devID = s.DeviceID
 		}
+		// Never report an unchanged baseline HEAD as a newly produced commit artifact.
 		commitRef := ""
-		if out, err := gitOutput(ctx, s.WorkspacePath, "rev-parse", "--short", "HEAD"); err == nil {
-			commitRef = strings.TrimSpace(out)
+		baseShort := baseHead
+		if len(baseShort) > 8 {
+			baseShort = baseShort[:8]
 		}
-		artifacts := make([]domain.DeliveryArtifact, 0, len(files))
-		for _, f := range files {
-			artifacts = append(artifacts, domain.DeliveryArtifact{Path: f.Path, Change: f.Change, Evidence: f.Evidence})
+		if commitChanged {
+			if out, err := gitOutput(ctx, s.WorkspacePath, "rev-parse", "--short", "HEAD"); err == nil {
+				commitRef = strings.TrimSpace(out)
+			}
+		} else if baseHead == "" && len(files) > 0 {
+			if out, err := gitOutput(ctx, s.WorkspacePath, "rev-parse", "--short", "HEAD"); err == nil {
+				commitRef = strings.TrimSpace(out)
+			}
 		}
+		artifacts := l.buildUploadedArtifacts(ctx, s, files, lease)
 		appliedRules := s.RuleRefs
 		if appliedRules == nil && s.HasRules {
 			appliedRules = []domain.CollabRuleRef{}
@@ -957,7 +1083,13 @@ func (l *CollabLoops) receipt(ctx context.Context, s CollabLoopState, files []Ou
 			"source":                 "loop",
 			"status":                 "review",
 			"contextVersion":         s.ContextVersion,
+			"decisionRevision":       s.DecisionRevision,
+			"hasDecisionRevision":    s.HasDecisionRevision,
+			"baselineCommit":         baseShort,
+			"commitChanged":          commitChanged,
 			"commitOrRef":            commitRef,
+			"deliveryKind":           s.DeliveryKind,
+			"missingFiles":           s.MissingFiles,
 			"targetEnv":              domain.DeliveryEnvLocalSample,
 			"summary":                summary,
 			"detail":                 strings.TrimSpace(detail),
@@ -990,4 +1122,111 @@ func (l *CollabLoops) receipt(ctx context.Context, s CollabLoopState, files []Ou
 	if s.HumanQuestion != "" {
 		l.report(ctx, s, lease)
 	}
+}
+
+var artifactSafeCharRe = regexp.MustCompile(`[^A-Za-z0-9._-]+`)
+
+func (l *CollabLoops) buildUploadedArtifacts(ctx context.Context, s CollabLoopState, files []OutcomeFile, lease string) []domain.DeliveryArtifact {
+	const (
+		maxUploadedFiles = 10
+		maxUploadBytes   = 2 << 20
+		maxPreviewBytes  = 8192
+		maxPreviewLines  = 40
+	)
+	artifacts := make([]domain.DeliveryArtifact, 0, len(files))
+	leaseTag := lease
+	if len(leaseTag) > 6 {
+		leaseTag = leaseTag[:6]
+	}
+	if leaseTag == "" {
+		leaseTag = "run"
+	}
+	canUpload := l.svc != nil && l.svc.canContactCollabServer()
+	uploaded := 0
+	for _, f := range files {
+		art := domain.DeliveryArtifact{Path: f.Path, Change: f.Change, Evidence: f.Evidence}
+		if f.Change == "deleted" || s.WorkspacePath == "" || !filepath.IsLocal(filepath.FromSlash(f.Path)) {
+			artifacts = append(artifacts, art)
+			continue
+		}
+		file, err := os.OpenInRoot(s.WorkspacePath, filepath.FromSlash(f.Path))
+		if err != nil {
+			artifacts = append(artifacts, art)
+			continue
+		}
+		info, statErr := file.Stat()
+		if statErr != nil || !info.Mode().IsRegular() {
+			_ = file.Close()
+			artifacts = append(artifacts, art)
+			continue
+		}
+		art.SizeBytes = info.Size()
+		var data []byte
+		if info.Size() > 0 && info.Size() <= maxUploadBytes {
+			data, _ = io.ReadAll(io.LimitReader(file, maxUploadBytes))
+		} else if info.Size() > maxUploadBytes {
+			data, _ = io.ReadAll(io.LimitReader(file, maxPreviewBytes))
+		}
+		_ = file.Close()
+
+		// Build a bounded inline diff/text preview (redacted via CleanTerminalText).
+		if f.Change == "modified" {
+			if diffOut, dErr := gitOutput(ctx, s.WorkspacePath, "diff", "--no-color", "--", f.Path); dErr == nil && strings.TrimSpace(diffOut) != "" {
+				art.Preview = clipArtifactPreview(CleanTerminalText([]byte(diffOut)), maxPreviewLines, 3000)
+			}
+		}
+		if art.Preview == "" && len(data) > 0 && utf8.Valid(data[:min(len(data), maxPreviewBytes)]) && !strings.ContainsRune(string(data[:min(len(data), 512)]), '\x00') {
+			sample := data
+			if len(sample) > maxPreviewBytes {
+				sample = sample[:maxPreviewBytes]
+			}
+			art.Preview = clipArtifactPreview(CleanTerminalText(sample), maxPreviewLines, 3000)
+		}
+
+		// Best-effort upload snapshot so browser-only reviewers can open/download under project RBAC.
+		if canUpload && uploaded < maxUploadedFiles && info.Size() <= maxUploadBytes && len(data) == int(info.Size()) {
+			base := artifactSafeCharRe.ReplaceAllString(filepath.Base(f.Path), "_")
+			if base == "" || base == "." {
+				base = "artifact.bin"
+			}
+			attachName := fmt.Sprintf("r%d-%s-%s", max(1, s.Round), leaseTag, base)
+			upCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+			src, upErr := l.svc.API().UploadCollabSourceJSON(upCtx, s.TopicID, map[string]any{
+				"fileName":      attachName,
+				"contentBase64": base64.StdEncoding.EncodeToString(data),
+				"caption":       "artifact:" + f.Path + ":" + leaseTag,
+				"uploadedBy":    s.Tool,
+			})
+			cancel()
+			if upErr == nil && strings.TrimSpace(src.DownloadURL) != "" {
+				art.URL = strings.TrimSpace(src.DownloadURL)
+				uploaded++
+			}
+		}
+		artifacts = append(artifacts, art)
+	}
+	return artifacts
+}
+
+func clipArtifactPreview(text string, maxLines, maxRunes int) string {
+	text = strings.TrimRight(text, "\r\n")
+	if text == "" {
+		return ""
+	}
+	lines := strings.Split(text, "\n")
+	truncated := false
+	if len(lines) > maxLines {
+		lines = lines[:maxLines]
+		truncated = true
+	}
+	joined := strings.Join(lines, "\n")
+	runes := []rune(joined)
+	if len(runes) > maxRunes {
+		joined = string(runes[:maxRunes])
+		truncated = true
+	}
+	if truncated {
+		joined += "\n…"
+	}
+	return joined
 }

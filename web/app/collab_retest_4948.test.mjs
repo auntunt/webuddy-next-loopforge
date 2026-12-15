@@ -203,7 +203,8 @@ test('4: stale V1 receipt never masks round 2 running; incomplete candidate and 
   assert.equal(env.$('#ctProgress').dataset.status, '正在处理');
   assert.match(env.$('#ctProgress').innerHTML, /设备 A 正在处理第 2 轮，可以关闭页面/);
   assert.equal(env.ctx.collabIsPromotableEntry({kind: 'acceptance_receipt', metaJson: JSON.stringify({stage: 'returned'})}), false);
-  assert.equal(env.ctx.collabIsPromotableEntry({kind: 'acceptance_receipt', metaJson: JSON.stringify({stage: 'business_accepted'})}), true);
+  assert.equal(env.ctx.collabIsPromotableEntry({kind: 'acceptance_receipt', metaJson: JSON.stringify({stage: 'business_accepted'})}), false);
+  assert.equal(env.ctx.collabIsPromotableEntry({kind: 'acceptance_receipt', metaJson: JSON.stringify({stage: 'business_accepted', note: '每次开票需填写采购方全称'})}), true);
   assert.equal(env.$('#ctResult').querySelector('[data-accept]').disabled, true);
 
   const envInc = makeEnv({

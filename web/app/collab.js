@@ -272,14 +272,70 @@ function collabWaitDeviceText(prefix, name, suffix) {
   const tail = /[A-Za-z0-9]$/.test(label) ? ' ' + suffix : suffix;
   return prefix + label + tail;
 }
+const collabTrivialReceiptNotes = new Set([
+  'ok', 'lgtm', 'pass', 'passed', 'approved', 'confirm', 'confirmed', 'done', 'yes',
+  '通过', '确认', '确认完成', '同意', '已验收', '验收通过', '没问题', '可以', '好的', '完成',
+  'business_accepted', 'tech_ready',
+]);
+function collabPromotableKind(e) {
+  if (!e) return '';
+  const meta = collabSafeJSON(e.metaJson);
+  if (meta?.isSingleTaskDecision) return '';
+  if (e.stance === 'decision') {
+    const txt = String(e.bodyMarkdown || e.summary || '').trim();
+    return txt ? 'decision' : '';
+  }
+  if (e.kind === 'acceptance_receipt') {
+    if (!meta || meta.stage === 'returned') return '';
+    const note = String(meta.note || '').trim();
+    const lower = note.toLowerCase();
+    if (!note || collabTrivialReceiptNotes.has(lower) || lower.startsWith('business_accepted') || lower.startsWith('tech_ready') || Array.from(note).length < 4) {
+      return '';
+    }
+    return 'receipt';
+  }
+  return '';
+}
 function collabIsPromotableEntry(e) {
-  if (!e) return false;
-  if (e.stance === 'decision') return true;
+  return !!collabPromotableKind(e);
+}
+function collabRuleEntryText(e) {
+  if (!e) return '';
   if (e.kind === 'acceptance_receipt') {
     const meta = collabSafeJSON(e.metaJson);
-    return meta?.stage !== 'returned';
+    return String(meta?.note || '').trim();
   }
-  return false;
+  return String(e.bodyMarkdown || e.summary || '').trim();
+}
+function collabPromotableChoices(entries) {
+  const list = entries || [];
+  const decisions = list.filter(e => collabPromotableKind(e) === 'decision');
+  if (decisions.length) return decisions;
+  return list.filter(e => collabPromotableKind(e) === 'receipt');
+}
+function collabUpdatePromoteHint() {
+  const btn = $('#ctPromoteRule');
+  if (!btn) return;
+  const choices = collabPromotableChoices(collabUI.detail?.entries);
+  if (choices.length === 1) {
+    btn.title = '即将固化：' + collabRuleEntryText(choices[0]).slice(0, 80);
+  } else if (choices.length > 1) {
+    btn.title = `有 ${choices.length} 条正式决议，点击选择要固化的一条`;
+  } else {
+    btn.title = '需先发布正式决议（普通签收凭条与草稿不会自动固化）';
+  }
+}
+function collabArtifactFormat(c) {
+  const exts = new Set(['CSV', 'XLSX', 'XLS', 'PDF', 'JSON', 'DOCX', 'PPTX', 'TSV', 'MD', 'HTML']);
+  for (const a of (c?.artifacts || [])) {
+    const p = String(typeof a === 'string' ? a : (a?.path || a?.name || '')).trim();
+    const dot = p.lastIndexOf('.');
+    if (dot > 0) {
+      const ext = p.slice(dot + 1).toUpperCase();
+      if (exts.has(ext)) return ext;
+    }
+  }
+  return '';
 }
 function collabRender() {
   const root = $('#collabRoot'), d = collabUI.detail, t = d?.topic;
@@ -309,6 +365,7 @@ function collabRender() {
         <button type="button" id="ctStart" class="ct-btn-primary">开始处理</button>
       </div>
       <div id="ctDevicePicker" class="ct-device-picker" hidden></div>
+      <div id="ctPromotePicker" class="ct-device-picker" hidden></div>
       <textarea id="ctManual" readonly hidden aria-label="手动复制 Drop 指令" rows="5"></textarea>
       <div class="ct-mode-tabs" role="tablist">
         <button type="button" role="tab" class="ct-tab ${collabUI.centerTab === 'doc' ? 'active' : ''}" data-center-tab="doc">文档 &amp; 源头素材</button>
@@ -384,20 +441,51 @@ function collabRender() {
       if (!docDrafts[t.id]) $('#ctSaveState').textContent = '已保存';
     } finally { save.disabled = start.disabled = false; }
   });
+  collabUpdatePromoteHint();
   $('#ctPromoteRule').onclick = collabAction(async () => {
-    const entries = collabUI.detail?.entries || [];
-    const saved = entries.findLast(collabIsPromotableEntry);
-    if (!saved) {
-      toast('请先保存并发布正式决议或验收结论，不能直接固化未保存草稿或已退回记录');
+    const choices = collabPromotableChoices(collabUI.detail?.entries);
+    if (!choices.length) {
+      toast('当前议题尚无包含业务规则的正式决议（普通签收凭条、单次答复和草稿不会自动固化）');
       return;
     }
-    const res = await collabPost(t.id, '/rules/promote', {
-      sourceEntryId: saved.id,
-      scope: 'project',
-      approve: true,
+    const doPromote = async entryItem => {
+      const quote = collabRuleEntryText(entryItem).replace(/\s+/g, ' ').slice(0, 80);
+      const res = await collabPost(t.id, '/rules/promote', {
+        sourceEntryId: entryItem.id,
+        scope: 'project',
+        approve: true,
+      });
+      toast(`已固化并批准项目规则（v${res?.item?.version || 1}）：${quote}`);
+      const picker = $('#ctPromotePicker');
+      if (picker) { picker.hidden = true; picker.innerHTML = ''; }
+      await collabRefreshCards(t.id);
+    };
+    if (choices.length === 1) {
+      await doPromote(choices[0]);
+      return;
+    }
+    const picker = $('#ctPromotePicker');
+    if (!picker) {
+      await doPromote(choices.at(-1));
+      return;
+    }
+    const esc = escapeHTML;
+    const latestId = choices.at(-1).id;
+    picker.hidden = false;
+    picker.innerHTML = `<div class="ct-card ct-device-card">
+      <strong>请选择要固化为团队规则的正式决议（共 ${choices.length} 条）</strong>
+      <div class="ct-promote-list">${[...choices].reverse().map(item => {
+        const text = collabRuleEntryText(item).replace(/\s+/g, ' ').slice(0, 140);
+        return `<label class="ct-promote-opt"><input type="radio" name="ctPromoteChoice" value="${esc(item.id)}" ${item.id === latestId ? 'checked' : ''}><span>${esc(text)}</span></label>`;
+      }).join('')}</div>
+      <div class="ct-card-actions"><button type="button" class="ct-btn-primary" id="ctPromoteConfirm">确认固化所选决议</button><button type="button" id="ctPromoteCancel">取消</button></div>
+    </div>`;
+    picker.querySelector('#ctPromoteConfirm').onclick = collabAction(async () => {
+      const selectedId = picker.querySelector('input[name="ctPromoteChoice"]:checked')?.value || latestId;
+      const chosen = choices.find(x => x.id === selectedId) || choices.at(-1);
+      await doPromote(chosen);
     });
-    toast(`已从已保存决议固化并批准项目规则（v${res?.item?.version || 1}）`);
-    await collabRefreshCards(t.id);
+    picker.querySelector('#ctPromoteCancel').onclick = () => { picker.hidden = true; picker.innerHTML = ''; };
   });
   $('#ctPreviewToggle').onclick = () => {
     const editor = $('#ctMarkdown'), preview = $('#ctPreview');
@@ -521,10 +609,12 @@ async function collabRefreshCards(topicId, background = false) {
     render();
   }
   collabRenderProgress();
+  collabUpdatePromoteHint();
 }
 function collabRenderSources() {
   const {sources, topic} = collabUI.detail;
-  $('#ctSourceList').innerHTML = sources.map(s => `<article class="ct-source">${s.mimeType.startsWith('image/') ? `<a href="${escapeHTML(s.downloadUrl)}" target="_blank" rel="noopener"><img src="${escapeHTML(s.downloadUrl)}" alt="${escapeHTML(s.fileName)}" loading="lazy"></a>` : ''}<a href="${escapeHTML(s.downloadUrl)}" download>${escapeHTML(s.fileName)}</a><code>${escapeHTML(s.repoRelativePath)}</code><button data-delete-source="${escapeHTML(s.id)}">删除</button></article>`).join('');
+  const visible = (sources || []).filter(s => !String(s.caption || '').startsWith('artifact:'));
+  $('#ctSourceList').innerHTML = visible.map(s => `<article class="ct-source">${s.mimeType.startsWith('image/') ? `<a href="${escapeHTML(s.downloadUrl)}" target="_blank" rel="noopener"><img src="${escapeHTML(s.downloadUrl)}" alt="${escapeHTML(s.fileName)}" loading="lazy"></a>` : ''}<a href="${escapeHTML(s.downloadUrl)}" download>${escapeHTML(s.fileName)}</a><code>${escapeHTML(s.repoRelativePath)}</code><button data-delete-source="${escapeHTML(s.id)}">删除</button></article>`).join('');
   $('#ctSourceList').querySelectorAll('[data-delete-source]').forEach(button => button.onclick = collabAction(async () => {
     if (!(await afConfirm('删除此附件？'))) return; await api(collabURL(topic.id) + '/sources/' + encodeURIComponent(button.dataset.deleteSource), {method:'DELETE'}); await collabRefreshCards(topic.id);
   }));
@@ -719,6 +809,7 @@ function collabMarkRunning(t, loop) {
   collabUI.refresh = null;
   collabHandoffs.set(t.id, {id:loop.id, at:Date.now(), snapshot:collabSnapshot(d)});
   collabRenderProgress();
+  collabUpdatePromoteHint();
 }
 function collabLoopActive(loop) {
   return ['queued','running','verifying'].includes(loop?.status);
@@ -756,8 +847,8 @@ async function collabStart(t, overrideDeviceId = '') {
     } catch (err) {
       if (err?.status === 404 || String(err?.message || '').includes('HTTP 404')) {
         dispatchRes = null; // Legacy server without /dispatch endpoint.
-      } else if (err?.code === 'no_available_device' || err?.code === 'device_required') {
-        const devices = Array.isArray(err?.body?.devices) ? err.body.devices : (detail.availableDevices || []);
+      } else if (err?.code === 'no_available_device' || err?.code === 'device_required' || err?.code === 'tool_not_supported') {
+        const devices = Array.isArray(err?.body?.devices) ? err.body.devices : (err.code === 'tool_not_supported' ? [] : (detail.availableDevices || []));
         detail.devicePrompt = {
           code: err.code,
           message: err.message || '还没开始，请选择执行设备',
@@ -912,6 +1003,10 @@ function collabProgress(d) {
   const targetDeviceName = run?.targetDeviceName || topic.executorDeviceName || '';
   const devLabel = collabFormatDeviceLabel(targetDeviceName);
   let status = '', headline = '', primaryAction = '';
+  const candStale = !!candidate && (candidate.stale || candidate.needsReverify);
+  const candIncomplete = candidate?.sourceKind === 'loop_verified' && !candidate?.evidenceComplete;
+  const pendingReverify = candStale && candidate.latestStage !== 'returned' && (pendingContinueCmd || (isNewerActiveRound && ['queued','queued_for_device','running','verifying'].includes(verdict)));
+  const staleOldLabel = collabArtifactFormat(candidate) || candidate?.versionLabel || '旧版成果';
   if (recent) {
     status = '正在处理';
     headline = `${targetDeviceName || run?.builderModel || topic.executorTool || 'AI'} 正在处理第 ${run?.round || 1} 轮，可以关闭页面`;
@@ -933,6 +1028,11 @@ function collabProgress(d) {
     status = '需要你补充';
     headline = run?.humanQuestion || '需要业务确认后继续当前任务';
     primaryAction = '答复并继续';
+  } else if (pendingReverify) {
+    const runningNow = verdict === 'running' || verdict === 'verifying';
+    status = runningNow ? '正在处理' : '等待执行设备';
+    headline = `已按旧要求生成 ${staleOldLabel}，正在按新要求验证`;
+    primaryAction = '查看进展';
   } else if (pendingContinueCmd && (candidate?.latestStage === 'returned' || verdict === 'queued' || verdict === 'queued_for_device' || !collabLoopActive(run))) {
     status = '等待执行设备';
     if (!targetDeviceId && !pendingContinueCmd.targetDeviceId) {
@@ -977,9 +1077,19 @@ function collabProgress(d) {
     headline = `${candidate?.versionLabel || '当前版本'} 已通过当前环境验收，下一步由指定负责人处理目标环境验证`;
     primaryAction = '查看下一步';
   } else if (latestRun && (verdict === 'done' || verdict === 'passed')) {
-    status = '结果已到';
-    headline = candidate ? `${candidate.versionLabel} 可验收，${candidate.evidenceSummary || '请查看结果与证据'}` : '已收到执行结果，等待同步交付候选';
-    primaryAction = '查看结果';
+    if (candIncomplete) {
+      status = '处理失败';
+      headline = `${candidate.versionLabel} 证据待补齐，暂不能验收`;
+      primaryAction = '查看结果';
+    } else if (candStale) {
+      status = '需要你补充';
+      headline = candidate.reverifyReason || `${candidate.versionLabel} 基于旧要求，需按新要求复验`;
+      primaryAction = '查看结果';
+    } else {
+      status = '结果已到';
+      headline = candidate ? `${candidate.versionLabel} 可验收，${candidate.evidenceSummary || '请查看结果与证据'}` : '已收到执行结果，等待同步交付候选';
+      primaryAction = '查看结果';
+    }
   } else if (candidate?.verificationStatus === 'failed') {
     status = '处理失败';
     headline = `${candidate.versionLabel} 验证失败，需修复并重验`;
@@ -1001,10 +1111,18 @@ function collabProgress(d) {
     headline = `${candidate?.versionLabel || '当前版本'} 已验收完成，无需再操作`;
     primaryAction = '查看交付记录';
   } else if (candidate || ai) {
-    status = '结果已到';
-    headline = candidate?.latestStage === 'returned'
-      ? `${candidate.versionLabel} 已退回，等待新候选`
-      : `${candidate?.versionLabel || 'AI 会话'} 可验收，请查看结果`;
+    if (candIncomplete) {
+      status = '处理失败';
+      headline = `${candidate.versionLabel} 证据待补齐，暂不能验收`;
+    } else if (candStale) {
+      status = '需要你补充';
+      headline = candidate.reverifyReason || `${candidate.versionLabel} 基于旧要求，需按新要求复验`;
+    } else {
+      status = '结果已到';
+      headline = candidate?.latestStage === 'returned'
+        ? `${candidate.versionLabel} 已退回，等待新候选`
+        : `${candidate?.versionLabel || 'AI 会话'} 可验收，请查看结果`;
+    }
     primaryAction = '查看结果';
   } else {
     headline = '已整理需求，尚未交给 AI';
@@ -1085,7 +1203,7 @@ function collabResultHTML(d, {candidate:c, ai, receipt, questions, accepted, has
   let acceptLabel = '确认完成';
   if (returned) acceptLabel = '已退回，等待新版本';
   else if (notCurrent) acceptLabel = '旧版本不可验收';
-  else if (stale) acceptLabel = '需按最新规则复验';
+  else if (stale) acceptLabel = String(c?.reverifyReason || '').includes('规则') ? '需按最新规则复验' : '需按新要求复验';
   else if (incomplete) acceptLabel = '证据待补齐';
   else if (accepted && hasNextStage) acceptLabel = '记录下一环境验收';
   else if (accepted) acceptLabel = d.topic.status === 'resolved' ? '已确认完成' : '标记已解决';
@@ -1096,7 +1214,15 @@ function collabResultHTML(d, {candidate:c, ai, receipt, questions, accepted, has
     <details><summary>查看产物与技术细节</summary>
       ${ref ? `<p>版本 <code>${esc(ref)}</code></p>` : ''}
       ${d.topic.baseBranch ? `<p>基线分支 <code>${esc(d.topic.baseBranch)}</code></p>` : ''}
-      ${artifacts.map(a => `<p>产物 <code>${esc(typeof a === 'string' ? a : a.url || a.path || a.name)}</code></p>`).join('')}
+      ${artifacts.map(a => {
+        if (typeof a === 'string') return `<p>产物 <code>${esc(a)}</code></p>`;
+        const label = a.path || a.name || a.url || '产物';
+        const rawUrl = typeof a.url === 'string' && a.url.startsWith('/') && !a.url.startsWith('//') ? a.url : '';
+        const viewUrl = rawUrl ? rawUrl + (rawUrl.includes('?') ? '&' : '?') + 'inline=1' : '';
+        const metaTxt = [a.change, a.evidence].filter(Boolean).join(' · ');
+        const preview = a.preview ? `<details class="ct-artifact-preview-box"><summary>预览内容 / 差异</summary><pre class="ct-artifact-preview">${esc(a.preview)}</pre></details>` : '';
+        return `<div class="ct-artifact-row"><p>产物 ${viewUrl ? `<a href="${esc(viewUrl)}" target="_blank" rel="noopener"><code>${esc(label)}</code></a> <a href="${esc(rawUrl)}" download>下载</a>` : `<code>${esc(label)}</code>`}${metaTxt ? ` <span class="ct-muted">（${esc(metaTxt)}）</span>` : ''}</p>${preview}</div>`;
+      }).join('')}
       ${(c?.checks || []).map(ck => `<p>验证：${esc(ck.name)} · ${esc(ck.status)}</p>`).join('')}
     </details>
     ${ai ? '<button type="button" data-session>查看 AI 会话</button>' : ''}
@@ -1118,17 +1244,22 @@ function collabRenderDevicePicker(d, progress) {
     host.renderKey = '';
     return;
   }
-  const devices = prompt.devices?.length ? prompt.devices : (d.availableDevices || []);
+  const devices = prompt.code === 'tool_not_supported'
+    ? (Array.isArray(prompt.devices) ? prompt.devices : [])
+    : (prompt.devices?.length ? prompt.devices : (d.availableDevices || []));
   const key = JSON.stringify([prompt.code, prompt.message, devices.map(x => [x.id, x.name, x.status, x.tools])]);
   host.hidden = false;
   if (host.renderKey === key) return;
   host.renderKey = key;
   const esc = escapeHTML;
+  const emptyDeviceHint = prompt.code === 'tool_not_supported'
+    ? '当前没有在线的已授权设备支持所选执行工具。请在目标电脑安装并启用对应工具，或切换到其他工具后重试。'
+    : '当前没有检测到在线的已授权 Companion 执行设备。请先在目标电脑启动并登录 Companion，再点击刷新重试。';
   host.innerHTML = `<div class="ct-card ct-device-card">
     <strong>${esc(prompt.message || '还没开始，请选择执行设备')}</strong>
     ${devices.length
       ? `<div class="ct-card-actions"><select id="ctDeviceSelect" aria-label="选择执行设备">${devices.map(dev => `<option value="${esc(dev.id)}">${esc(dev.name || dev.id)}${dev.ownerName ? '（' + esc(dev.ownerName) + '）' : ''}${dev.tools?.length ? ' · ' + esc(dev.tools.join('/')) : ''}</option>`).join('')}</select><button type="button" class="ct-btn-primary" id="ctDeviceConfirm">${prompt.unassigned ? '绑定并继续' : '确认并启动'}</button><button type="button" id="ctDeviceRefresh">刷新设备</button></div>`
-      : `<p class="ct-muted">当前没有检测到在线的已授权 Companion 执行设备。请先在目标电脑启动并登录 Companion，再点击刷新重试。</p><div class="ct-card-actions"><button type="button" id="ctDeviceRefresh">刷新设备并重试</button></div>`}
+      : `<p class="ct-muted">${emptyDeviceHint}</p><div class="ct-card-actions"><button type="button" id="ctDeviceRefresh">刷新设备并重试</button></div>`}
   </div>`;
   const confirmBtn = host.querySelector('#ctDeviceConfirm');
   if (confirmBtn) confirmBtn.onclick = collabAction(async () => {
@@ -1160,7 +1291,7 @@ function collabRenderProgress() {
   if ((d.rules || []).length) metaParts.push(`已生效规则 ${d.rules.length} 条`);
   if (d.run?.pendingSyncCount > 0) metaParts.push(`待同步回执 ${d.run.pendingSyncCount} 条`);
   if (d.notificationConfigured === false) metaParts.push('未配置通知通道');
-  const barKey = JSON.stringify([status, headline, primaryAction, metaParts, t.contextVersion, d.pendingDecisionAdoption?.revisionNumber]);
+  const barKey = JSON.stringify([status, headline, primaryAction, metaParts, t.contextVersion, d.pendingDecisionAdoption?.revisionNumber, candidate?.contextVersion, candidate?.evidenceComplete, candidate?.reverifyReason]);
   if (bar.dataset.status !== status || bar.renderKey !== barKey) {
     bar.dataset.status = status;
     bar.renderKey = barKey;
@@ -1253,13 +1384,20 @@ async function collabAccept(t, candidate, ai) {
   const lastEnv = c.receipts?.at(-1)?.env || c.targetEnv || '';
   const needsNextEnv = !!c.requiredTargetEnv && c.requiredTargetEnv !== lastEnv;
   let acceptedEnv = lastEnv;
-  if (c.latestStage !== 'business_accepted') {
-    const receipt = await collabPost(t.id, '/accept', {candidateId:c.id, stage:'business_accepted', requestId:collabRequestId()});
-    c.latestStage = 'business_accepted';
-    acceptedEnv = receipt?.env || c.targetEnv || '';
-  } else if (needsNextEnv) {
-    const receipt = await collabPost(t.id, '/accept', {candidateId:c.id, stage:'business_accepted', env:c.requiredTargetEnv, requestId:collabRequestId()});
-    acceptedEnv = receipt?.env || c.requiredTargetEnv;
+  const expectedCtxVer = t.contextVersion || 0;
+  const expectedDecRev = collabUI.detail?.sheet?.decisionRevision?.revisionNumber || 0;
+  try {
+    if (c.latestStage !== 'business_accepted') {
+      const receipt = await collabPost(t.id, '/accept', {candidateId:c.id, stage:'business_accepted', requestId:collabRequestId(), expectedContextVersion:expectedCtxVer, expectedDecisionRevision:expectedDecRev});
+      c.latestStage = 'business_accepted';
+      acceptedEnv = receipt?.env || c.targetEnv || '';
+    } else if (needsNextEnv) {
+      const receipt = await collabPost(t.id, '/accept', {candidateId:c.id, stage:'business_accepted', env:c.requiredTargetEnv, requestId:collabRequestId(), expectedContextVersion:expectedCtxVer, expectedDecisionRevision:expectedDecRev});
+      acceptedEnv = receipt?.env || c.requiredTargetEnv;
+    }
+  } catch (err) {
+    if (err?.status === 409 || err?.status === 422) await collabRefreshCards(t.id);
+    throw err;
   }
   const hasRemainingEnv = !!c.requiredTargetEnv && c.requiredTargetEnv !== acceptedEnv;
   try {

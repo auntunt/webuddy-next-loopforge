@@ -37,8 +37,10 @@ type recordAcceptanceInput struct {
 	Stage       string `json:"stage"`       // required: tech_ready | business_accepted | returned
 	ActorName   string `json:"actorName"`   // optional; falls back to h.actor(c)
 	Env         string `json:"env"`         // optional; defaults to candidate.TargetEnv
-	Note        string `json:"note"`        // required when stage=="returned"
-	NextOwner   string `json:"nextOwner"`   // optional handoff owner
+	Note                     string `json:"note"`        // required when stage=="returned"
+	NextOwner                string `json:"nextOwner"`   // optional handoff owner
+	ExpectedContextVersion   int    `json:"expectedContextVersion,omitempty"`
+	ExpectedDecisionRevision int    `json:"expectedDecisionRevision,omitempty"`
 }
 
 type deliveryError struct {
@@ -302,8 +304,16 @@ func (h *collabHandlers) recordAcceptance(c *gin.Context) {
 			if latestStage == domain.AcceptanceStageReturned {
 				return &deliveryError{status: 409, code: "candidate_returned", message: "该候选已被退回，请等待修复后的新候选再验收"}
 			}
-			if dec := deliveryDecision(fresh, entries); dec.DecidedAt != nil && dec.DecidedAt.After(v.CreatedAt) {
-				return &deliveryError{status: 409, code: "candidate_stale", message: fmt.Sprintf("议题决定已更新至修订 R%d，当前候选须按最新口径复验后再验收", dec.RevisionNumber)}
+			if in.ExpectedContextVersion > 0 && fresh.ContextVersion > 0 && in.ExpectedContextVersion != fresh.ContextVersion {
+				return &deliveryError{status: 409, code: "candidate_stale", message: fmt.Sprintf("页面基于旧版本要求（v%d），议题已更新至 v%d，请刷新后按最新要求复验再验收", in.ExpectedContextVersion, fresh.ContextVersion)}
+			}
+			if in.ExpectedDecisionRevision > 0 {
+				if curRev, _ := formalDecisionRevision(entries); curRev > in.ExpectedDecisionRevision {
+					return &deliveryError{status: 409, code: "candidate_stale", message: fmt.Sprintf("议题决定已更新至修订 R%d（页面基于 R%d），请刷新后按最新口径复验再验收", curRev, in.ExpectedDecisionRevision)}
+				}
+			}
+			if reason := requirementDriftReason(fresh, entries, v); reason != "" {
+				return &deliveryError{status: 409, code: "candidate_stale", message: reason}
 			}
 			if v.SourceKind == "loop_verified" && !v.EvidenceComplete {
 				missing := missingLoopEvidence(v)
@@ -395,17 +405,67 @@ func deliveryReview(store *repo.Store, projectID, id string) *domain.DeliveryCod
 	return s
 }
 
-func deliveryDecision(t domain.CollabTopic, entries []domain.CollabEntry) domain.DeliveryDecisionRevision {
-	idx, open := collabConsensus(t, entries)
-	d := domain.DeliveryDecisionRevision{OpenDisagreements: len(open), ConsensusState: "discussing"}
-	for _, e := range entries {
-		if e.Stance == "decision" {
-			d.RevisionNumber++
+func isSingleTaskDecisionEntry(e domain.CollabEntry) bool {
+	if strings.TrimSpace(e.MetaJSON) == "" {
+		return false
+	}
+	var m struct {
+		IsSingleTaskDecision bool `json:"isSingleTaskDecision"`
+	}
+	return json.Unmarshal([]byte(e.MetaJSON), &m) == nil && m.IsSingleTaskDecision
+}
+
+func formalDecisionRevision(entries []domain.CollabEntry) (int, *domain.CollabEntry) {
+	rev := 0
+	var latest *domain.CollabEntry
+	for i := range entries {
+		e := &entries[i]
+		if e.Stance == "decision" && !isSingleTaskDecisionEntry(*e) {
+			rev++
+			latest = e
 		}
 	}
-	if idx >= 0 {
-		e := entries[idx]
-		d.DecisionEntryID, d.Summary, d.AuthorName, d.DecidedAt = e.ID, e.Summary, e.AuthorName, &e.CreatedAt
+	return rev, latest
+}
+
+func formalDecisionRevisionAt(entries []domain.CollabEntry, cutoff time.Time) int {
+	rev := 0
+	for _, e := range entries {
+		if e.Stance == "decision" && !isSingleTaskDecisionEntry(e) && !e.CreatedAt.After(cutoff) {
+			rev++
+		}
+	}
+	return rev
+}
+
+func requirementDriftReason(t domain.CollabTopic, entries []domain.CollabEntry, v domain.DeliveryCandidate) string {
+	if v.ContextVersion > 0 && t.ContextVersion > 0 && t.ContextVersion > v.ContextVersion {
+		paths := make([]string, 0, len(v.Artifacts))
+		for _, a := range v.Artifacts {
+			paths = append(paths, a.Path)
+		}
+		if fmtLabel := domain.ArtifactFormatLabel(paths); fmtLabel != "" {
+			return fmt.Sprintf("需求已更新至 v%d（当前成果基于旧要求 v%d 生成 %s），请按新要求验证后再验收", t.ContextVersion, v.ContextVersion, fmtLabel)
+		}
+		return fmt.Sprintf("需求已更新至 v%d（当前成果基于旧要求 v%d），请按新要求验证后再验收", t.ContextVersion, v.ContextVersion)
+	}
+	curRev, latest := formalDecisionRevision(entries)
+	if v.HasDecisionRevision && curRev > v.DecisionRevision {
+		return fmt.Sprintf("议题决定已更新至修订 R%d（当前成果基于 R%d），须按最新口径复验后再验收", curRev, v.DecisionRevision)
+	}
+	if latest != nil && !v.CreatedAt.IsZero() && latest.CreatedAt.After(v.CreatedAt) {
+		return fmt.Sprintf("议题决定已更新至修订 R%d，当前候选须按最新口径复验后再验收", curRev)
+	}
+	return ""
+}
+
+func deliveryDecision(t domain.CollabTopic, entries []domain.CollabEntry) domain.DeliveryDecisionRevision {
+	_, open := collabConsensus(t, entries)
+	d := domain.DeliveryDecisionRevision{OpenDisagreements: len(open), ConsensusState: "discussing"}
+	rev, latest := formalDecisionRevision(entries)
+	d.RevisionNumber = rev
+	if latest != nil {
+		d.DecisionEntryID, d.Summary, d.AuthorName, d.DecidedAt = latest.ID, latest.Summary, latest.AuthorName, &latest.CreatedAt
 		d.ConsensusState = "decided"
 	}
 	if len(open) > 0 {
@@ -441,8 +501,9 @@ func (h *collabHandlers) buildUnifiedDeliverySheet(t domain.CollabTopic, entries
 			ProjectID:     t.ProjectID,
 			RepositoryID:  t.RepositoryID,
 			Title:         t.Title,
-			Status:        t.Status,
-			BaseBranch:    t.BaseBranch,
+			Status:         t.Status,
+			ContextVersion: max(1, t.ContextVersion),
+			BaseBranch:     t.BaseBranch,
 			HeadCommitSHA: t.HeadCommitSHA,
 			UpdatedBy:     t.UpdatedBy,
 			UpdatedAt:     t.UpdatedAt,
@@ -527,6 +588,11 @@ func (h *collabHandlers) buildUnifiedDeliverySheet(t domain.CollabTopic, entries
 				s.NextOwner = nonEmptyStr(v.Receipts[n-1].NextOwner, s.NextOwner)
 			}
 			markReverification(v, s.Candidates[:i], s.DecisionRevision)
+			if reason := requirementDriftReason(t, entries, v.DeliveryCandidate); reason != "" {
+				v.Stale = true
+				v.NeedsReverify = true
+				v.ReverifyReason = reason
+			}
 			if reason := h.ruleDriftReason(t, v.DeliveryCandidate); reason != "" {
 				v.Stale = true
 				v.NeedsReverify = true
@@ -554,9 +620,23 @@ func verifiedDelivery(v *domain.DeliveryCandidateView, env string) bool {
 
 func missingLoopEvidence(v domain.DeliveryCandidate) []string {
 	var missing []string
-	ref := strings.TrimSpace(v.CommitOrRef)
-	if (ref == "" || strings.HasPrefix(ref, "loop:")) && len(v.Artifacts) == 0 {
-		missing = append(missing, "产物文件或提交引用")
+	if len(v.MissingFiles) > 0 {
+		missing = append(missing, "要求的文件（"+strings.Join(v.MissingFiles, "、")+"）")
+	} else if v.DeliveryKind != "text_answer" {
+		ref := strings.TrimSpace(v.CommitOrRef)
+		base := strings.TrimSpace(v.BaselineCommit)
+		sameAsBase := ref != "" && base != "" && (strings.EqualFold(ref, base) || strings.HasPrefix(base, ref) || strings.HasPrefix(ref, base))
+		hasRef := ref != "" && !strings.HasPrefix(ref, "loop:") && !sameAsBase
+		hasFile := false
+		for _, a := range v.Artifacts {
+			if a.Change != "deleted" && strings.TrimSpace(a.Path) != "" {
+				hasFile = true
+				break
+			}
+		}
+		if !hasRef && !hasFile {
+			missing = append(missing, "产物文件或提交引用")
+		}
 	}
 	hasPassed := false
 	for _, ck := range v.Checks {
@@ -594,10 +674,17 @@ func (h *collabHandlers) ruleDriftReason(t domain.CollabTopic, v domain.Delivery
 			return fmt.Sprintf("已应用规则「%s」已更新至 v%d，请按最新团队规则复验", nonEmptyStr(it.Title, ar.ID), it.Version)
 		}
 	}
-	if v.SourceKind == "loop_verified" && !v.CreatedAt.IsZero() {
+	if v.SourceKind == "loop_verified" {
 		current, _ := h.resolveEffectiveRules(t, "", 10)
 		for _, cur := range current {
 			if _, ok := appliedByID[cur.ID]; ok {
+				continue
+			}
+			// Mandatory rules must always have been applied regardless of when the candidate finished.
+			if cur.Mandatory {
+				return fmt.Sprintf("缺少当前生效的强制规则「%s」，请按最新团队规则复验", nonEmptyStr(cur.Title, cur.ID))
+			}
+			if v.CreatedAt.IsZero() {
 				continue
 			}
 			it, found := defaultSharedKBStore.get(tid, cur.ID)

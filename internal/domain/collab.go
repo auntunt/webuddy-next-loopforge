@@ -160,6 +160,7 @@ type CollabRuleRef struct {
 	SourceEntryID   string `json:"sourceEntryId,omitempty"`
 	ApprovedBy      string `json:"approvedBy,omitempty"`
 	ContentHash     string `json:"contentHash,omitempty"`
+	Mandatory       bool   `json:"mandatory,omitempty"`
 }
 
 // CollabRuleConflict records two matched approved rules that appear to contradict each other.

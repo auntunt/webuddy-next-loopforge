@@ -201,15 +201,19 @@ func (h *collabHandlers) detail(c *gin.Context) {
 			t.LastActivityAt = e.UpdatedAt
 		}
 	}
+	visibleSources := make([]domain.CollabSource, 0, len(sources))
 	for _, src := range sources {
 		if src.CreatedAt.After(t.LastActivityAt) {
 			t.LastActivityAt = src.CreatedAt
 		}
+		if !strings.HasPrefix(src.Caption, "artifact:") {
+			visibleSources = append(visibleSources, src)
+		}
 	}
 	t.EntryCount = int64(len(entries))
-	t.SourceCount = int64(len(sources))
-	collabSourcesURL(sources)
-	resp := gin.H{"topic": t, "sources": sources, "entries": entries}
+	t.SourceCount = int64(len(visibleSources))
+	collabSourcesURL(visibleSources)
+	resp := gin.H{"topic": t, "sources": visibleSources, "entries": entries}
 	h.enrichTopicDetail(c, t, entries, resp)
 	c.JSON(200, resp)
 }
@@ -349,14 +353,15 @@ func (h *collabHandlers) saveTopic(c *gin.Context) {
 			if in.ExpectedContextVersion != nil && *in.ExpectedContextVersion > 0 && fresh.ContextVersion > 0 && fresh.ContextVersion != *in.ExpectedContextVersion {
 				return &deliveryError{status: 409, message: "文档版本已更新，请刷新后再保存", code: "topic_conflict", current: &fresh}
 			}
-			prevDoc, prevTitle, prevCriteria, prevVerify := fresh.DocMarkdown, fresh.Title, fresh.AcceptanceCriteria, fresh.VerifyCmd
+			prevDoc, prevCriteria, prevVerify := fresh.DocMarkdown, fresh.AcceptanceCriteria, fresh.VerifyCmd
 			if err := apply(&fresh); err != nil {
 				return err
 			}
 			if fresh.ContextVersion <= 0 {
 				fresh.ContextVersion = 1
 			}
-			if fresh.DocMarkdown != prevDoc || fresh.Title != prevTitle || fresh.AcceptanceCriteria != prevCriteria || fresh.VerifyCmd != prevVerify {
+			// Only business-impacting requirement changes bump ContextVersion; title/metadata edits do not stale deliverables.
+			if fresh.DocMarkdown != prevDoc || fresh.AcceptanceCriteria != prevCriteria || fresh.VerifyCmd != prevVerify {
 				fresh.ContextVersion++
 			}
 			var updateErr error
@@ -630,9 +635,22 @@ func (h *collabHandlers) source(c *gin.Context) {
 		collabError(c, 500, err)
 		return
 	}
-	c.Header("Content-Type", s.MimeType)
+	disp := "attachment"
+	mt := strings.ToLower(strings.TrimSpace(strings.Split(s.MimeType, ";")[0]))
+	if c.Query("inline") == "1" {
+		switch mt {
+		case "text/plain", "text/csv", "text/tab-separated-values", "text/markdown", "application/json", "image/png", "image/jpeg", "image/webp":
+			disp = "inline"
+		}
+	}
+	if strings.HasPrefix(mt, "text/") && !strings.Contains(strings.ToLower(s.MimeType), "charset=") {
+		c.Header("Content-Type", mt+"; charset=utf-8")
+	} else {
+		c.Header("Content-Type", s.MimeType)
+	}
+	c.Header("Content-Security-Policy", "default-src 'none'; sandbox")
 	c.Header("X-Content-Type-Options", "nosniff")
-	c.Header("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": s.FileName}))
+	c.Header("Content-Disposition", mime.FormatMediaType(disp, map[string]string{"filename": s.FileName}))
 	http.ServeContent(c.Writer, c.Request, s.FileName, info.ModTime(), file)
 }
 

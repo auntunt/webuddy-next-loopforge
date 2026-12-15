@@ -25,12 +25,16 @@ type loopRequest struct {
 	RulesMarkdown          string                 `json:"rulesMarkdown,omitempty"`
 	HasRules               bool                   `json:"hasRules,omitempty"`
 	VerifyCmd              string                 `json:"verifyCmd"`
+	ExpectedFiles          []string               `json:"expectedFiles,omitempty"`
+	HasExpectedFiles       bool                   `json:"hasExpectedFiles,omitempty"`
 	RequireHumanAcceptance bool                   `json:"requireHumanAcceptance"`
 	MaxAttempts            int                    `json:"maxAttempts"`
 	MaxDurationSec         int                    `json:"maxDurationSec"`
 	CommandID              string                 `json:"commandId,omitempty"`
 	Round                  int                    `json:"round,omitempty"`
 	ContextVersion         int                    `json:"contextVersion,omitempty"`
+	DecisionRevision       int                    `json:"decisionRevision,omitempty"`
+	HasDecisionRevision    bool                   `json:"hasDecisionRevision,omitempty"`
 	ExpectedUpdatedAt      string                 `json:"expectedUpdatedAt,omitempty"`
 	ExpectedContextVersion int                    `json:"expectedContextVersion,omitempty"`
 	LinkedIssueID          string                 `json:"linkedIssueId,omitempty"`
@@ -39,7 +43,7 @@ type loopRequest struct {
 
 func (svc *Service) resolveLoop(ctx context.Context, id string, r loopRequest) (CollabLoopState, error) {
 	devID, _ := svc.DeviceIdentity()
-	s := CollabLoopState{TopicID: id, RequestID: r.RequestID, DeviceID: devID, CommandID: r.CommandID, Round: r.Round, ContextVersion: r.ContextVersion, LinkedIssueID: r.LinkedIssueID, RuleRefs: r.RuleRefs, RulesMarkdown: r.RulesMarkdown, HasRules: r.HasRules, WorkspacePath: strings.TrimSpace(r.WorkspacePath), WorktreeID: r.WorktreeID, Tool: r.Tool, ThreadID: r.ThreadID, GoalPrompt: r.GoalPrompt, BaseGoalPrompt: r.BasePromptMarkdown, VerifyCmd: r.VerifyCmd, RequireHumanAcceptance: r.RequireHumanAcceptance, MaxAttempts: r.MaxAttempts, MaxDurationSec: r.MaxDurationSec}
+	s := CollabLoopState{TopicID: id, RequestID: r.RequestID, DeviceID: devID, CommandID: r.CommandID, Round: r.Round, ContextVersion: r.ContextVersion, DecisionRevision: r.DecisionRevision, HasDecisionRevision: r.HasDecisionRevision, LinkedIssueID: r.LinkedIssueID, RuleRefs: r.RuleRefs, RulesMarkdown: r.RulesMarkdown, HasRules: r.HasRules, ExpectedFiles: slices.Clone(r.ExpectedFiles), HasExpectedFiles: r.HasExpectedFiles, WorkspacePath: strings.TrimSpace(r.WorkspacePath), WorktreeID: r.WorktreeID, Tool: r.Tool, ThreadID: r.ThreadID, GoalPrompt: r.GoalPrompt, BaseGoalPrompt: r.BasePromptMarkdown, VerifyCmd: r.VerifyCmd, RequireHumanAcceptance: r.RequireHumanAcceptance, MaxAttempts: r.MaxAttempts, MaxDurationSec: r.MaxDurationSec}
 	if s.GoalPrompt == "" {
 		s.GoalPrompt = r.PromptMarkdown
 	}
@@ -217,9 +221,13 @@ func (l *CollabLoops) ApplyRemoteCommand(ctx context.Context, cmd domain.CollabC
 			BasePromptMarkdown: basePrompt,
 			RulesMarkdown:      meta.RulesMarkdown,
 			HasRules:           meta.HasRules,
-			VerifyCmd:          meta.VerifyCmd,
-			ContextVersion:     meta.ContextVersion,
-			RuleRefs:           meta.RuleRefs,
+			VerifyCmd:           meta.VerifyCmd,
+			ExpectedFiles:       meta.ExpectedFiles,
+			HasExpectedFiles:    meta.HasExpectedFiles,
+			ContextVersion:      meta.ContextVersion,
+			DecisionRevision:    meta.DecisionRevision,
+			HasDecisionRevision: meta.HasDecisionRevision,
+			RuleRefs:            meta.RuleRefs,
 		})
 		if err != nil {
 			return current, err
@@ -251,6 +259,17 @@ func (l *CollabLoops) ApplyRemoteCommand(ctx context.Context, cmd domain.CollabC
 	}
 	if meta.ContextVersion > s.ContextVersion {
 		s.ContextVersion = meta.ContextVersion
+		if strings.TrimSpace(meta.BasePromptMarkdown) != "" {
+			s.BaseGoalPrompt = meta.BasePromptMarkdown
+		}
+	}
+	if meta.HasDecisionRevision || meta.DecisionRevision > s.DecisionRevision {
+		s.DecisionRevision = meta.DecisionRevision
+		s.HasDecisionRevision = true
+	}
+	if meta.HasExpectedFiles {
+		s.ExpectedFiles = slices.Clone(meta.ExpectedFiles)
+		s.HasExpectedFiles = true
 	}
 	if meta.HasRules {
 		// Replace rules completely (including empty list when all rules are revoked)
@@ -268,7 +287,7 @@ func (l *CollabLoops) ApplyRemoteCommand(ctx context.Context, cmd domain.CollabC
 	} else if len(meta.RuleRefs) > 0 {
 		s.RuleRefs = slices.Clone(meta.RuleRefs)
 	}
-	if strings.TrimSpace(meta.VerifyCmd) != "" {
+	if meta.HasVerifyCmd || strings.TrimSpace(meta.VerifyCmd) != "" {
 		s.VerifyCmd = strings.TrimSpace(meta.VerifyCmd)
 	}
 	s.CommandID = cmd.ID

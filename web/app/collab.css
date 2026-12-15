@@ -81,6 +81,10 @@
 #collabRoot .ct-device-picker {margin-bottom:10px}
 #collabRoot .ct-device-card {margin-top:0;border-left:4px solid var(--hui-accent);background:var(--hui-soft)}
 #collabRoot .ct-device-card select {width:auto;margin-top:0;min-width:180px}
+#collabRoot .ct-promote-list {display:flex;flex-direction:column;gap:6px;margin:8px 0}
+#collabRoot .ct-promote-opt {display:flex;align-items:flex-start;gap:8px;cursor:pointer;font-size:13px}
+#collabRoot .ct-promote-opt input {width:auto;margin-top:3px}
+#collabRoot .ct-artifact-preview {max-height:220px;overflow:auto;padding:8px;border:1px solid var(--hui-border);border-radius:6px;background:var(--hui-surface);font-size:12px;line-height:1.45;white-space:pre-wrap;word-break:break-word}
 #collabRoot .ct-q-opt {font-size:12px;padding:4px 10px}
 @media(max-width:1200px){#collabRoot .ct-workspace{grid-template-columns:200px minmax(300px,1fr)}#collabRoot .ct-timeline{grid-column:2;border-top:1px solid var(--hui-border)}#collabRoot .ct-topics{grid-row:span 2}}
 @media(max-width:700px){#collabRoot .ct-workspace{display:block}#collabRoot .ct-topics nav{max-height:200px;overflow:auto}#collabRoot .ct-topics,#collabRoot .ct-document{border-right:0;border-bottom:1px solid var(--hui-border)}#collabRoot .ct-toolbar{flex-wrap:wrap}}

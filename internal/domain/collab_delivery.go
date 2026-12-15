@@ -46,10 +46,12 @@ func IsValidAcceptanceStage(v string) bool {
 }
 
 type DeliveryArtifact struct {
-	Path     string `json:"path"`
-	Change   string `json:"change,omitempty"`
-	Evidence string `json:"evidence,omitempty"`
-	URL      string `json:"url,omitempty"`
+	Path      string `json:"path"`
+	Change    string `json:"change,omitempty"`
+	Evidence  string `json:"evidence,omitempty"`
+	URL       string `json:"url,omitempty"`
+	Preview   string `json:"preview,omitempty"`
+	SizeBytes int64  `json:"sizeBytes,omitempty"`
 }
 
 type DeliveryCheck struct {
@@ -67,6 +69,11 @@ type DeliveryCandidate struct {
 	Round                    int                `json:"round,omitempty"`
 	EventID                  string             `json:"eventId,omitempty"`
 	ContextVersion           int                `json:"contextVersion,omitempty"`
+	DecisionRevision         int                `json:"decisionRevision,omitempty"`
+	HasDecisionRevision      bool               `json:"hasDecisionRevision,omitempty"`
+	DeliveryKind             string             `json:"deliveryKind,omitempty"` // "" | artifact | text_answer
+	MissingFiles             []string           `json:"missingFiles,omitempty"`
+	BaselineCommit           string             `json:"baselineCommit,omitempty"`
 	SourceKind               string             `json:"sourceKind,omitempty"` // loop_verified | pty | manual
 	EvidenceComplete         bool               `json:"evidenceComplete,omitempty"`
 	Artifacts                []DeliveryArtifact `json:"artifacts,omitempty"`
@@ -110,8 +117,9 @@ type DeliveryTopicSummary struct {
 	ProjectID     string    `json:"projectId"`
 	RepositoryID  string    `json:"repositoryId,omitempty"`
 	Title         string    `json:"title"`
-	Status        string    `json:"status"` // draft | active | resolved (kept distinct from deliveryStage!)
-	BaseBranch    string    `json:"baseBranch,omitempty"`
+	Status         string    `json:"status"` // draft | active | resolved (kept distinct from deliveryStage!)
+	ContextVersion int       `json:"contextVersion,omitempty"`
+	BaseBranch     string    `json:"baseBranch,omitempty"`
 	HeadCommitSHA string    `json:"headCommitSha,omitempty"`
 	UpdatedBy     string    `json:"updatedBy,omitempty"`
 	UpdatedAt     time.Time `json:"updatedAt"`

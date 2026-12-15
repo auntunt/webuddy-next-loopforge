@@ -80,19 +80,24 @@ func (s *Service) SendDeviceHeartbeat(ctx context.Context) error {
 }
 
 type commandMeta struct {
-	ContextVersion     int                    `json:"contextVersion"`
-	Round              int                    `json:"round"`
-	RunID              string                 `json:"runId"`
-	LinkedIssueID      string                 `json:"linkedIssueId"`
-	VerifyCmd          string                 `json:"verifyCmd"`
-	MaxAttempts        int                    `json:"maxAttempts"`
-	MaxDurationSec     int                    `json:"maxDurationSec"`
-	QuestionID         string                 `json:"questionId"`
-	Prompt             string                 `json:"prompt"`
-	RuleRefs           []domain.CollabRuleRef `json:"ruleRefs"`
-	RulesMarkdown      string                 `json:"rulesMarkdown"`
-	HasRules           bool                   `json:"hasRules"`
-	BasePromptMarkdown string                 `json:"basePromptMarkdown"`
+	ContextVersion      int                    `json:"contextVersion"`
+	DecisionRevision    int                    `json:"decisionRevision"`
+	HasDecisionRevision bool                   `json:"hasDecisionRevision"`
+	Round               int                    `json:"round"`
+	RunID               string                 `json:"runId"`
+	LinkedIssueID       string                 `json:"linkedIssueId"`
+	VerifyCmd           string                 `json:"verifyCmd"`
+	HasVerifyCmd        bool                   `json:"hasVerifyCmd"`
+	ExpectedFiles       []string               `json:"expectedFiles"`
+	HasExpectedFiles    bool                   `json:"hasExpectedFiles"`
+	MaxAttempts         int                    `json:"maxAttempts"`
+	MaxDurationSec      int                    `json:"maxDurationSec"`
+	QuestionID          string                 `json:"questionId"`
+	Prompt              string                 `json:"prompt"`
+	RuleRefs            []domain.CollabRuleRef `json:"ruleRefs"`
+	RulesMarkdown       string                 `json:"rulesMarkdown"`
+	HasRules            bool                   `json:"hasRules"`
+	BasePromptMarkdown  string                 `json:"basePromptMarkdown"`
 }
 
 // PollCollabCommands flushes pending outbound events, claims queued commands for
@@ -129,20 +134,24 @@ func (s *Service) PollCollabCommands(ctx context.Context) int {
 		case "start":
 			// Never accept an arbitrary remote path; resolve strictly from local repo/worktree config.
 			resolved, rErr := s.resolveLoop(ctx, cmd.TopicID, loopRequest{
-				RequestID:          cmd.RequestID,
-				Tool:               cmd.Tool,
-				GoalPrompt:         cmd.PayloadMarkdown,
-				BasePromptMarkdown: meta.BasePromptMarkdown,
-				RulesMarkdown:      meta.RulesMarkdown,
-				HasRules:           meta.HasRules,
-				VerifyCmd:          meta.VerifyCmd,
-				MaxAttempts:        meta.MaxAttempts,
-				MaxDurationSec:     meta.MaxDurationSec,
-				CommandID:          cmd.ID,
-				Round:              max(cmd.TargetRound, meta.Round),
-				ContextVersion:     meta.ContextVersion,
-				LinkedIssueID:      meta.LinkedIssueID,
-				RuleRefs:           meta.RuleRefs,
+				RequestID:           cmd.RequestID,
+				Tool:                cmd.Tool,
+				GoalPrompt:          cmd.PayloadMarkdown,
+				BasePromptMarkdown:  meta.BasePromptMarkdown,
+				RulesMarkdown:       meta.RulesMarkdown,
+				HasRules:            meta.HasRules,
+				VerifyCmd:           meta.VerifyCmd,
+				ExpectedFiles:       meta.ExpectedFiles,
+				HasExpectedFiles:    meta.HasExpectedFiles,
+				MaxAttempts:         meta.MaxAttempts,
+				MaxDurationSec:      meta.MaxDurationSec,
+				CommandID:           cmd.ID,
+				Round:               max(cmd.TargetRound, meta.Round),
+				ContextVersion:      meta.ContextVersion,
+				DecisionRevision:    meta.DecisionRevision,
+				HasDecisionRevision: meta.HasDecisionRevision,
+				LinkedIssueID:       meta.LinkedIssueID,
+				RuleRefs:            meta.RuleRefs,
 			})
 			if rErr != nil {
 				applyErr = rErr
