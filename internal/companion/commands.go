@@ -101,7 +101,7 @@ func (s *Service) PollCollabCommands(ctx context.Context) int {
 	if s.Outbox != nil {
 		s.Outbox.Flush(ctx)
 	}
-	if !s.canContactCollabServer() {
+	if !s.canContactCollabServer() || (s.Updater != nil && s.Updater.IsReady()) {
 		return 0
 	}
 	deviceID, _ := s.DeviceIdentity()

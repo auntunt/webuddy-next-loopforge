@@ -1002,6 +1002,7 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 	g.GET("/deploy/install.ps1", serveBindCLIPS1)
 	g.GET("/runners/agentflow-runner", serveRunnerBinary)
 	g.GET("/runners/agentflow-gate-mcp", serveGateMCPBinary)
+	g.GET("/runners/webuddy-companion", serveCompanionBinary)
 	g.GET("/runners/health", api.health)
 	g.GET("/runners/connect", api.runners.runnerControlConnect)
 	g.POST("/runners/register", api.runners.runnerRegister)
@@ -1021,6 +1022,7 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 	g.GET("/deploy/bind-cli.sh", serveBindCLIScript)
 	g.GET("/deploy/agentflow-runner", serveRunnerBinary)
 	g.GET("/deploy/agentflow-gate-mcp", serveGateMCPBinary)
+	g.GET("/deploy/webuddy-companion", serveCompanionBinary)
 	mcpHandler := mcpserver.New(mcpserver.LocalInvoker{Handler: g}).HTTPHandler()
 	g.Any("/mcp", func(c *gin.Context) {
 		ctx := withConversationSession(c.Request.Context(), c.GetHeader(chatSessionHeader))

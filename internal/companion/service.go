@@ -61,6 +61,7 @@ type Service struct {
 	Loops         *CollabLoops
 	Outbox        *CollabOutbox
 	Runner        *RunnerBridge
+	Updater       *SelfUpdater
 	syncer        *syncCoordinator
 }
 
@@ -80,6 +81,7 @@ func NewService(cfg Config) (*Service, error) {
 	}
 	svc.Outbox = newCollabOutbox(svc)
 	svc.Loops = newCollabLoops(svc)
+	svc.Updater = newSelfUpdater(svc)
 	svc.PTYs.OnSessionExit = func(id, worktree string, code int) {
 		// Snapshot before waking a worker that may change the same files.
 		if session, ok := svc.PTYs.Get(id); ok && session.topicID != "" {

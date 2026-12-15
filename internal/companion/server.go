@@ -463,14 +463,32 @@ func NewServer(svc *Service) http.Handler {
 		if svc.Outbox != nil {
 			pending = svc.Outbox.PendingCount("")
 		}
-		c.JSON(http.StatusOK, gin.H{
+		resp := gin.H{
 			"ok":               true,
 			"service":          "webuddy-companion",
+			"version":          BuildVersion,
+			"commit":           BuildCommit,
 			"deviceId":         devID,
 			"deviceName":       devName,
 			"activeLoops":      svc.Loops.ActiveCount(),
 			"pendingSyncCount": pending,
-		})
+		}
+		if svc.Updater != nil {
+			resp["update"] = svc.Updater.Status()
+		}
+		c.JSON(http.StatusOK, resp)
+	})
+	r.POST("/api/system/check-update", func(c *gin.Context) {
+		if svc.Updater == nil {
+			c.JSON(http.StatusOK, gin.H{"ok": true, "update": UpdateStatus{State: "disabled"}})
+			return
+		}
+		st, err := svc.Updater.CheckAndApply(c.Request.Context())
+		if err != nil {
+			c.JSON(http.StatusOK, gin.H{"ok": false, "error": err.Error(), "update": st})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"ok": true, "update": st})
 	})
 
 	r.GET("/api/tools", func(c *gin.Context) {
@@ -1077,17 +1095,32 @@ func Serve(ctx context.Context, svc *Service, addr string) error {
 		return err
 	}
 	defer listener.Close()
-	if err := svc.Loops.RecoverLoops(ctx); err != nil {
+	serveCtx, serveCancel := context.WithCancel(ctx)
+	defer serveCancel()
+	if err := svc.Loops.RecoverLoops(serveCtx); err != nil {
 		return err
 	}
-	svc.StartBackgroundSync(ctx)
+	svc.StartBackgroundSync(serveCtx)
+	if svc.Updater != nil {
+		svc.Updater.Start(serveCtx)
+		go func() {
+			select {
+			case <-svc.Updater.Ready():
+				// Brief delay so a manual POST /api/system/check-update reply flushes cleanly.
+				time.AfterFunc(150*time.Millisecond, serveCancel)
+			case <-serveCtx.Done():
+			}
+		}()
+	}
 	srv := &http.Server{
 		Addr:              addr,
 		Handler:           NewServer(svc),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
+	shutdownDone := make(chan struct{})
 	go func() {
-		<-ctx.Done()
+		defer close(shutdownDone)
+		<-serveCtx.Done()
 		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(shutCtx)
@@ -1095,6 +1128,11 @@ func Serve(ctx context.Context, svc *Service, addr string) error {
 		svc.Runner.Stop()
 	}()
 	err = srv.Serve(listener)
+	serveCancel()
+	<-shutdownDone
+	if svc.Updater != nil && svc.Updater.IsReady() {
+		return ErrUpdateReady
+	}
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
 	}

@@ -3,8 +3,10 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"os/exec"
@@ -33,6 +35,18 @@ func run(args []string) error {
 	}
 	if cmd == "help" || cmd == "-h" || cmd == "--help" {
 		printUsage()
+		return nil
+	}
+	if cmd == "version" || cmd == "-v" || cmd == "--version" {
+		v := companion.BuildVersion
+		if v == "" {
+			v = "dev"
+		}
+		if companion.BuildCommit != "" {
+			fmt.Printf("webuddy-companion %s (%s)\n", v, companion.BuildCommit)
+		} else {
+			fmt.Printf("webuddy-companion %s\n", v)
+		}
 		return nil
 	}
 
@@ -109,7 +123,12 @@ func runServe(ctx context.Context, svc *companion.Service, args []string, appWin
 		}()
 	}
 	fmt.Printf("Webuddy Companion Control Deck listening at %s\n", targetURL)
-	return companion.Serve(ctx, svc, *addr)
+	if err := companion.Serve(ctx, svc, *addr); errors.Is(err, companion.ErrUpdateReady) {
+		log.Printf("re-executing updated webuddy-companion binary")
+		return reexecSelf(svc.Updater.InstalledPath())
+	} else {
+		return err
+	}
 }
 
 func runWake(ctx context.Context, svc *companion.Service, args []string) error {
@@ -436,5 +455,6 @@ func printUsage() {
   webuddy-companion distill [--json]    扫描 Claude/Codex/Cursor/WorkBuddy 会话并生成自我蒸馏覆盖图谱
   webuddy-companion install-protocol    注册系统 webuddy:// 协议处理器 (macOS .app / Linux .desktop)
   webuddy-companion runner              以后台模式启动内嵌 agentflow-runner
+  webuddy-companion version             查看当前版本与构建提交
 `)
 }

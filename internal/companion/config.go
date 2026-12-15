@@ -48,6 +48,7 @@ type Config struct {
 	DefaultTerminal string            `json:"defaultTerminal,omitempty"`
 	ListenAddr      string            `json:"listenAddr"`
 	TMHRoot         string            `json:"tmhRoot,omitempty"`
+	AutoUpdate      *bool             `json:"autoUpdate,omitempty"`
 	Runner          RunnerSettings    `json:"runner,omitempty"`
 }
 
