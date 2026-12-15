@@ -37,11 +37,36 @@ func (a *activityTime) Scan(value any) error {
 }
 
 func collabTopicFromRow(r collabTopicRow) domain.CollabTopic {
-	v := domain.CollabTopic{LastActivityAt: r.UpdatedAt, ID: r.ID, ProjectID: r.ProjectID, RepositoryID: r.RepositoryID, Slug: r.Slug, Title: r.Title, Status: r.Status, DocMarkdown: r.DocMarkdown, BaseBranch: r.BaseBranch, HeadCommitSHA: r.HeadCommitSHA, DocRepoPath: r.DocRepoPath, MetricsJSON: r.MetricsJSON, CreatedBy: r.CreatedBy, UpdatedBy: r.UpdatedBy, CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt}
+	ctxVer := r.ContextVersion
+	if ctxVer <= 0 {
+		ctxVer = 1
+	}
+	v := domain.CollabTopic{
+		LastActivityAt: r.UpdatedAt, ID: r.ID, ProjectID: r.ProjectID, RepositoryID: r.RepositoryID,
+		LinkedIssueID: r.LinkedIssueID, ExecutorDeviceID: r.ExecutorDeviceID, ExecutorDeviceName: r.ExecutorDeviceName,
+		ExecutorTool: r.ExecutorTool, BoundWorkspaceID: r.BoundWorkspaceID, ActiveRunID: r.ActiveRunID,
+		ActiveRound: r.ActiveRound, ContextVersion: ctxVer, AcceptanceCriteria: r.AcceptanceCriteria,
+		VerifyCmd: r.VerifyCmd, MaxAttempts: r.MaxAttempts, MaxDurationSec: r.MaxDurationSec,
+		Slug: r.Slug, Title: r.Title, Status: r.Status, DocMarkdown: r.DocMarkdown, BaseBranch: r.BaseBranch,
+		HeadCommitSHA: r.HeadCommitSHA, DocRepoPath: r.DocRepoPath, MetricsJSON: r.MetricsJSON,
+		CreatedBy: r.CreatedBy, UpdatedBy: r.UpdatedBy, CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt,
+	}
 	return v
 }
 func collabTopicToRow(v domain.CollabTopic) collabTopicRow {
-	r := collabTopicRow{ID: v.ID, ProjectID: v.ProjectID, RepositoryID: v.RepositoryID, Slug: v.Slug, Title: v.Title, Status: v.Status, DocMarkdown: v.DocMarkdown, BaseBranch: v.BaseBranch, HeadCommitSHA: v.HeadCommitSHA, DocRepoPath: v.DocRepoPath, MetricsJSON: v.MetricsJSON, CreatedBy: v.CreatedBy, UpdatedBy: v.UpdatedBy, CreatedAt: v.CreatedAt, UpdatedAt: v.UpdatedAt}
+	if v.ContextVersion <= 0 {
+		v.ContextVersion = 1
+	}
+	r := collabTopicRow{
+		ID: v.ID, ProjectID: v.ProjectID, RepositoryID: v.RepositoryID,
+		LinkedIssueID: v.LinkedIssueID, ExecutorDeviceID: v.ExecutorDeviceID, ExecutorDeviceName: v.ExecutorDeviceName,
+		ExecutorTool: v.ExecutorTool, BoundWorkspaceID: v.BoundWorkspaceID, ActiveRunID: v.ActiveRunID,
+		ActiveRound: v.ActiveRound, ContextVersion: v.ContextVersion, AcceptanceCriteria: v.AcceptanceCriteria,
+		VerifyCmd: v.VerifyCmd, MaxAttempts: v.MaxAttempts, MaxDurationSec: v.MaxDurationSec,
+		Slug: v.Slug, Title: v.Title, Status: v.Status, DocMarkdown: v.DocMarkdown, BaseBranch: v.BaseBranch,
+		HeadCommitSHA: v.HeadCommitSHA, DocRepoPath: v.DocRepoPath, MetricsJSON: v.MetricsJSON,
+		CreatedBy: v.CreatedBy, UpdatedBy: v.UpdatedBy, CreatedAt: v.CreatedAt, UpdatedAt: v.UpdatedAt,
+	}
 	return r
 }
 func (r *CollabRepo) ListCollabTopics(projectID string) ([]domain.CollabTopic, error) {
@@ -53,7 +78,7 @@ func (r *CollabRepo) CollabTopicDigests(projectID string) ([]domain.CollabTopic,
 func (r *CollabRepo) collabTopics(projectID string, digest bool) ([]domain.CollabTopic, error) {
 	q := r.DB
 	if digest {
-		q = q.Select("id, project_id, status, updated_at")
+		q = q.Select("id, project_id, status, updated_at, context_version, active_round")
 	}
 	if projectID != "" {
 		q = q.Where("project_id = ?", projectID)
@@ -255,6 +280,9 @@ func (r *CollabRepo) DeleteCollabTopic(id string) error {
 		if err := tx.Where("topic_id = ?", id).Delete(&collabEntryRow{}).Error; err != nil {
 			return err
 		}
+		if err := tx.Where("topic_id = ?", id).Delete(&collabCommandRow{}).Error; err != nil {
+			return err
+		}
 		return tx.Where("id = ?", id).Delete(&collabTopicRow{}).Error
 	})
 }
@@ -263,14 +291,21 @@ func (r *CollabRepo) DeleteCollabSource(topicID, sourceID string) error {
 }
 
 func (r *CollabRepo) CreateCollabDispatchRun(v domain.CollabDispatchRun) (domain.CollabDispatchRun, error) {
-	v.CreatedAt = time.Now().UTC()
-	row := collabDispatchRunRow{
-		RequestID: v.RequestID, TargetDevice: v.TargetDevice, InstanceID: v.InstanceID, ThreadID: v.ThreadID,
-		ID: v.ID, TopicID: v.TopicID, BuilderModel: v.BuilderModel, BuilderFamily: v.BuilderFamily,
-		ReviewerModel: v.ReviewerModel, ReviewerFamily: v.ReviewerFamily, Heterogeneous: v.Heterogeneous,
-		Attempt: v.Attempt, Verdict: v.Verdict, GapTag: v.GapTag, CreatedBy: v.CreatedBy, CreatedAt: v.CreatedAt,
+	now := time.Now().UTC()
+	if v.CreatedAt.IsZero() {
+		v.CreatedAt = now
 	}
-	return v, r.DB.Create(&row).Error
+	v.UpdatedAt = now
+	if v.Status == "" {
+		v.Status = v.Verdict
+	}
+	if v.RuleRefsJSON == "" && len(v.RuleRefs) > 0 {
+		if raw, err := json.Marshal(v.RuleRefs); err == nil {
+			v.RuleRefsJSON = string(raw)
+		}
+	}
+	row := dispatchToRow(v)
+	return dispatchFromRow(row), r.DB.Create(&row).Error
 }
 
 func (r *CollabRepo) ListCollabDispatchRuns(topicID string, limit int) ([]domain.CollabDispatchRun, error) {
@@ -286,7 +321,7 @@ func (r *CollabRepo) ListCollabDispatchRunsForTopics(ids []string, limit int) ([
 	return r.listCollabDispatchRuns(ids, limit)
 }
 func (r *CollabRepo) listCollabDispatchRuns(ids []string, limit int) ([]domain.CollabDispatchRun, error) {
-	q := r.DB.Model(&collabDispatchRunRow{}).Order("created_at DESC")
+	q := r.DB.Model(&collabDispatchRunRow{}).Order("round DESC, updated_at DESC, created_at DESC, id DESC")
 	if len(ids) > 0 {
 		q = q.Where("topic_id IN ?", ids)
 	}
@@ -358,13 +393,40 @@ func WithCollabTopicLock(s *Store, topicID string, write func(*Store) error) err
 	})
 }
 
+func dispatchToRow(v domain.CollabDispatchRun) collabDispatchRunRow {
+	return collabDispatchRunRow{
+		RequestID: v.RequestID, TargetDevice: v.TargetDevice, TargetDeviceName: v.TargetDeviceName,
+		InstanceID: v.InstanceID, LeaseID: v.LeaseID, ThreadID: v.ThreadID, Round: v.Round,
+		Status: v.Status, ContextVersion: v.ContextVersion, AdoptedContextVersion: v.AdoptedContextVersion,
+		RuleRefsJSON: v.RuleRefsJSON, CandidateID: v.CandidateID, LinkedIssueID: v.LinkedIssueID,
+		Summary: v.Summary, LastError: v.LastError, UpdatedAt: v.UpdatedAt,
+		ID: v.ID, TopicID: v.TopicID, BuilderModel: v.BuilderModel, BuilderFamily: v.BuilderFamily,
+		ReviewerModel: v.ReviewerModel, ReviewerFamily: v.ReviewerFamily, Heterogeneous: v.Heterogeneous,
+		Attempt: v.Attempt, Verdict: v.Verdict, GapTag: v.GapTag, CreatedBy: v.CreatedBy, CreatedAt: v.CreatedAt,
+	}
+}
+
 func dispatchFromRow(r collabDispatchRunRow) domain.CollabDispatchRun {
-	return domain.CollabDispatchRun{
-		RequestID: r.RequestID, TargetDevice: r.TargetDevice, InstanceID: r.InstanceID, ThreadID: r.ThreadID,
+	out := domain.CollabDispatchRun{
+		RequestID: r.RequestID, TargetDevice: r.TargetDevice, TargetDeviceName: r.TargetDeviceName,
+		InstanceID: r.InstanceID, LeaseID: r.LeaseID, ThreadID: r.ThreadID, Round: r.Round,
+		Status: r.Status, ContextVersion: r.ContextVersion, AdoptedContextVersion: r.AdoptedContextVersion,
+		RuleRefsJSON: r.RuleRefsJSON, CandidateID: r.CandidateID, LinkedIssueID: r.LinkedIssueID,
+		Summary: r.Summary, LastError: r.LastError, UpdatedAt: r.UpdatedAt,
 		ID: r.ID, TopicID: r.TopicID, BuilderModel: r.BuilderModel, BuilderFamily: r.BuilderFamily,
 		ReviewerModel: r.ReviewerModel, ReviewerFamily: r.ReviewerFamily, Heterogeneous: r.Heterogeneous,
 		Attempt: r.Attempt, Verdict: r.Verdict, GapTag: r.GapTag, CreatedBy: r.CreatedBy, CreatedAt: r.CreatedAt,
 	}
+	if out.Status == "" {
+		out.Status = out.Verdict
+	}
+	if out.UpdatedAt.IsZero() {
+		out.UpdatedAt = out.CreatedAt
+	}
+	if strings.TrimSpace(out.RuleRefsJSON) != "" {
+		_ = json.Unmarshal([]byte(out.RuleRefsJSON), &out.RuleRefs)
+	}
+	return out
 }
 
 func (r *CollabRepo) CollabDispatchByRequest(topicID, requestID string) (domain.CollabDispatchRun, bool, error) {

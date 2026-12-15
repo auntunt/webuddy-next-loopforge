@@ -149,15 +149,20 @@ func buildDerivedText(mediaKind, fileName, caption string, sizeBytes int64, head
 
 func (h *collabHandlers) recordDispatchRun(c *gin.Context) {
 	var in struct {
-		RequestID     string `json:"requestId"`
-		TargetDevice  string `json:"targetDevice"`
-		ThreadID      string `json:"threadId"`
-		InstanceID    string `json:"instanceId"`
-		TopicID       string `json:"topicId"`
-		BuilderModel  string `json:"builderModel"`
-		ReviewerModel string `json:"reviewerModel"`
-		Verdict       string `json:"verdict"`
-		GapTag        string `json:"gapTag"`
+		RequestID        string `json:"requestId"`
+		TargetDevice     string `json:"targetDevice"`
+		TargetDeviceName string `json:"targetDeviceName"`
+		ThreadID         string `json:"threadId"`
+		InstanceID       string `json:"instanceId"`
+		LeaseID          string `json:"leaseId"`
+		Round            int    `json:"round"`
+		Status           string `json:"status"`
+		ContextVersion   int    `json:"contextVersion"`
+		TopicID          string `json:"topicId"`
+		BuilderModel     string `json:"builderModel"`
+		ReviewerModel    string `json:"reviewerModel"`
+		Verdict          string `json:"verdict"`
+		GapTag           string `json:"gapTag"`
 	}
 	if err := c.ShouldBindJSON(&in); err != nil {
 		collabError(c, 400, err)
@@ -179,7 +184,9 @@ func (h *collabHandlers) recordDispatchRun(c *gin.Context) {
 		verdict = "pending"
 	}
 	run := domain.CollabDispatchRun{
-		RequestID: strings.TrimSpace(in.RequestID), TargetDevice: in.TargetDevice, ThreadID: in.ThreadID, InstanceID: in.InstanceID,
+		RequestID: strings.TrimSpace(in.RequestID), TargetDevice: in.TargetDevice, TargetDeviceName: in.TargetDeviceName,
+		ThreadID: in.ThreadID, InstanceID: in.InstanceID, LeaseID: in.LeaseID, Round: in.Round,
+		Status: nonEmptyStr(strings.TrimSpace(in.Status), verdict), ContextVersion: in.ContextVersion,
 		ID:             "cdr_" + uuid.NewString(),
 		TopicID:        in.TopicID,
 		BuilderModel:   in.BuilderModel,

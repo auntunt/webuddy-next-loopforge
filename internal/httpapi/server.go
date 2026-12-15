@@ -371,6 +371,7 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 	d.runners = api.runners
 	api.catalog.notifications = api.notifications
 	api.schedule.notifications = api.notifications
+	api.collab.notifications = api.notifications
 	if syncSvc != nil {
 		e.MergeIntoBranch = syncSvc.EnsureAndMergeBranchMR
 		e.FindBranchMR = syncSvc.FindBranchMR
@@ -431,6 +432,10 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 	// --- auth & users ---
 	g.GET("/api/collab/sync-state", api.collab.syncState)
 	g.GET("/api/collab/devices", api.collab.devices)
+	g.POST("/api/collab/devices/heartbeat", api.collab.deviceHeartbeat)
+	g.GET("/api/collab/inbox", api.collab.inbox)
+	g.GET("/api/collab/commands/claim", api.collab.claimCommands)
+	g.POST("/api/collab/commands/:cmdId/ack", api.collab.ackCommand)
 	g.POST("/api/collab/kb/search", api.collab.kbSearch)
 	g.GET("/api/collab/kb/document", api.collab.kbDocument)
 	g.POST("/api/collab/orchestrate", api.collab.orchestrate)
@@ -452,6 +457,14 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 	g.GET("/api/collab/topics/:id/delivery-sheet", api.collab.deliverySheet)
 	g.POST("/api/collab/topics/:id/candidates", api.collab.createCandidate)
 	g.POST("/api/collab/topics/:id/accept", api.collab.recordAcceptance)
+	g.POST("/api/collab/topics/:id/freeze-context", api.collab.freezeContext)
+	g.POST("/api/collab/topics/:id/dispatch", api.collab.dispatchTopic)
+	g.POST("/api/collab/topics/:id/follow-up", api.collab.followUpTopic)
+	g.POST("/api/collab/topics/:id/handoff", api.collab.handoffTopic)
+	g.POST("/api/collab/topics/:id/loop-events", api.collab.ingestLoopEvent)
+	g.POST("/api/collab/topics/:id/questions/:questionId/reply", api.collab.replyQuestion)
+	g.GET("/api/collab/topics/:id/rules", api.collab.listTopicRules)
+	g.POST("/api/collab/topics/:id/rules/promote", api.collab.promoteTopicRule)
 	g.GET("/api/health", api.health)
 	g.GET("/api/webuddy/events", api.webuddyEvents)
 	g.GET("/api/auth/current", api.auth.authCurrent)
@@ -832,6 +845,7 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 	g.POST("/api/webuddy/kb/shared/sync-project", api.webuddyEnv.syncProjectKBToShared)
 	g.POST("/api/webuddy/kb/shared/:id/resolve-conflict", api.webuddyEnv.resolveSharedKBConflict)
 	g.POST("/api/webuddy/kb/shared/:id/confirm", api.webuddyEnv.confirmSharedKB)
+	g.POST("/api/webuddy/kb/shared/:id/revoke", api.webuddyEnv.revokeSharedKB)
 	g.DELETE("/api/webuddy/kb/shared/:id", api.webuddyEnv.deleteSharedKB)
 	// --- AWS-style hierarchical governance, RAM cross-tenant sharing & SOP/Skill releases ---
 	g.POST("/api/webuddy/governance/delegate", api.webuddyEnv.governanceDelegateRole)

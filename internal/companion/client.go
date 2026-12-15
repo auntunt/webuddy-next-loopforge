@@ -901,6 +901,28 @@ func (c *Client) RecordCollabDispatchRun(ctx context.Context, req map[string]any
 	err := c.postJSON(ctx, "/api/collab/dispatch-runs", req, &out)
 	return out, err
 }
+func (c *Client) CollabDeviceHeartbeat(ctx context.Context, req map[string]any) error {
+	return c.postJSON(ctx, "/api/collab/devices/heartbeat", req, nil)
+}
+func (c *Client) ClaimCollabCommands(ctx context.Context, deviceID string) ([]domain.CollabCommand, error) {
+	var out struct {
+		Commands []domain.CollabCommand `json:"commands"`
+	}
+	err := c.getJSON(ctx, "/api/collab/commands/claim?deviceId="+url.QueryEscape(deviceID), &out)
+	return out.Commands, err
+}
+func (c *Client) GetCollabTopicRules(ctx context.Context, topicID, query string) ([]domain.CollabRuleRef, []domain.CollabRuleConflict, error) {
+	var out struct {
+		Rules     []domain.CollabRuleRef      `json:"rules"`
+		Conflicts []domain.CollabRuleConflict `json:"conflicts"`
+	}
+	path := collabAPIPath(topicID) + "/rules"
+	if strings.TrimSpace(query) != "" {
+		path += "?q=" + url.QueryEscape(query)
+	}
+	err := c.getJSON(ctx, path, &out)
+	return out.Rules, out.Conflicts, err
+}
 func (c *Client) ProxyCollabMultipartUpload(ctx context.Context, topicID, contentType string, body io.Reader) (domain.CollabSource, error) {
 	var out domain.CollabSource
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+collabAPIPath(topicID)+"/sources", body)

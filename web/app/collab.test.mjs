@@ -175,7 +175,7 @@ test('accept signs the displayed candidate and resolves without submitting the d
   assert.equal($('#ctDoc').elements.docMarkdown.value, 'unpublished');
 });
 
-test('continue editing preserves the comment and retries a linked follow-up with the same return receipt key', async () => {
+test('continue editing preserves the comment and retries a linked follow-up with the same requestId', async () => {
   const {context, detail, $, calls, storage} = harness();
   detail.sheet.currentCandidate = {id:'v1'};
   context.collabRenderProgress();
@@ -186,17 +186,25 @@ test('continue editing preserves the comment and retries a linked follow-up with
   assert.ok(form.elements.text.focused);
   form.elements.text.value = 'revise';
   form.oninput();
-  const api = context.api;
-  context.api = (url, options) => url.endsWith('/entries') ? Promise.reject(new Error('offline')) : api(url, options);
+  const api = context.api, seenReqIds = [];
+  context.api = (url, options) => {
+    if (url.endsWith('/follow-up')) {
+      seenReqIds.push(JSON.parse(options.body).requestId);
+      return Promise.reject(new Error('offline'));
+    }
+    return api(url, options);
+  };
   await form.onsubmit(submit);
   assert.equal(JSON.parse(storage.get(storageKey)).followUps.one.text, 'revise');
   context.api = api;
   await form.onsubmit(submit);
-  assert.equal(calls[0].data.stage, 'returned');
-  assert.equal(calls[0].data.requestId, calls[1].data.requestId);
-  assert.equal(calls[2].path, '/api/collab/topics/one/entries');
-  assert.equal(calls[2].data.parentEntryId, 'v1');
-  assert.equal(calls[2].data.bodyMarkdown, 'revise');
+  const fuCalls = calls.filter(c => c.path === '/api/collab/topics/one/follow-up');
+  assert.equal(fuCalls.length, 1);
+  assert.equal(fuCalls[0].data.requestId, seenReqIds[0]);
+  assert.equal(fuCalls[0].data.candidateId, 'v1');
+  assert.equal(fuCalls[0].data.parentEntryId, 'v1');
+  assert.equal(fuCalls[0].data.feedback, 'revise');
+  assert.ok(fuCalls[0].data.requestId);
   assert.equal($('#ctEntry').elements.bodyMarkdown.value, 'independent');
 });
 
@@ -274,7 +282,7 @@ test('Astra review posts the local workspace, refreshes cards and handles offlin
   assert.equal(button.disabled, false);
 });
 
-test('continue dispatches once via Companion and newer runs supersede feedback', async () => {
+test('continue queues once on shared server, nudges local Companion poll, and newer runs supersede feedback', async () => {
   const {context, detail, $, calls, messages} = harness();
   detail.sheet.currentCandidate = {id:'v1'};
   detail.entries.push({stance:'disagree', summary:'继续修改', createdAt:'2026-01-02'});
@@ -288,35 +296,47 @@ test('continue dispatches once via Companion and newer runs supersede feedback',
   const form = $('#ctFollow');
   form.elements.text.value = 'revise';
   form.oninput();
-  let sent;
+  const baseApi = context.api;
+  context.api = async (path, options) => {
+    const res = await baseApi(path, options);
+    if (path.endsWith('/follow-up')) {
+      return {ok:true, deviceOnline:true, targetDeviceName:'设备 A', deliveryState:'waiting_device_ack', command:{id:'cmd_1', kind:'continue', status:'queued'}};
+    }
+    return res;
+  };
+  const nudges = [];
   context.fetch = async (url, opts) => {
-    sent = {url, method:opts.method, ...JSON.parse(opts.body)};
-    return {ok:true, json:async () => ({ok:true, loop:{id:'loop_2',status:'running'}})};
+    nudges.push({url, method:opts.method});
+    return {ok:true, json:async () => ({ok:true, applied:1})};
   };
   await form.onsubmit(submit);
-  assert.equal(sent.url, 'http://127.0.0.1:17390/api/collab/topics/one/loop/continue');
-  assert.equal(sent.method, 'POST');
-  assert.equal(sent.candidateId, 'v1');
-  assert.ok(sent.requestId);
-  assert.equal(sent.feedback, 'revise');
-  assert.equal(calls.length, 0);
-  assert.equal(detail.run.id, 'loop_2');
-  assert.equal($('#ctProgress').dataset.status, '正在处理');
-  assert.match(messages.at(-1), /已启动后台持续处理/);
+  const fuCalls = calls.filter(c => c.path === '/api/collab/topics/one/follow-up');
+  assert.equal(fuCalls.length, 1);
+  assert.equal(fuCalls[0].data.candidateId, 'v1');
+  assert.ok(fuCalls[0].data.requestId);
+  assert.equal(fuCalls[0].data.feedback, 'revise');
+  assert.equal(nudges.filter(n => n.url.includes('/loop/continue')).length, 0);
+  assert.ok(nudges.some(n => n.url === 'http://127.0.0.1:17390/api/collab/commands/poll'));
+  assert.match(messages.at(-1), /等待接收/);
 });
 
-test('Companion refusal preserves the draft and does not double-post to the platform', async () => {
-  const {context, detail, $, calls, messages, storage} = harness();
+test('server refusal preserves the follow-up draft and never calls local loop/continue', async () => {
+  const {context, detail, $, messages, storage} = harness();
   detail.sheet.currentCandidate = {id:'v1'};
   context.collabRenderProgress();
   $('#ctResult').querySelector('[data-follow]').onclick();
   const form = $('#ctFollow');
   form.elements.text.value = 'change';
   form.oninput();
-  context.fetch = async () => ({ok:false, json:async () => ({error:'Loop 已取消'})});
+  const baseApi = context.api;
+  context.api = (path, options) => path.endsWith('/follow-up')
+    ? Promise.reject(new Error('不能退回已被替换的旧候选'))
+    : baseApi(path, options);
+  const localCalls = [];
+  context.fetch = async url => { localCalls.push(url); return {ok:true, json:async () => ({ok:true})}; };
   await form.onsubmit(submit);
-  assert.equal(calls.length, 0);
-  assert.equal(messages.at(-1), 'Loop 已取消');
+  assert.equal(localCalls.filter(u => u.includes('/loop/continue')).length, 0);
+  assert.equal(messages.at(-1), '不能退回已被替换的旧候选');
   assert.equal(JSON.parse(storage.get(storageKey)).followUps.one.text, 'change');
 });
 

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"agentflow/internal/domain"
+	"agentflow/internal/textmatch"
 
 	"github.com/gin-gonic/gin"
 )
@@ -49,6 +50,19 @@ type SharedKnowledgeItem struct {
 	ConflictNote      string                    `json:"conflictNote,omitempty"`
 	VerifiedByHuman   bool                      `json:"verifiedByHuman,omitempty"`
 	VerifiedBy        string                    `json:"verifiedBy,omitempty"`
+	Scope             string                    `json:"scope,omitempty"`          // project | org (default: project when SourceProjectID != "")
+	ApprovalStatus    string                    `json:"approvalStatus,omitempty"` // draft | approved | revoked
+	ApprovedBy        string                    `json:"approvedBy,omitempty"`
+	ApprovedAt        string                    `json:"approvedAt,omitempty"`
+	Revoked           bool                      `json:"revoked,omitempty"`
+	RevokedBy         string                    `json:"revokedBy,omitempty"`
+	RevokedAt         string                    `json:"revokedAt,omitempty"`
+	RevokeReason      string                    `json:"revokeReason,omitempty"`
+	ExpiresAt         string                    `json:"expiresAt,omitempty"`
+	SourceTopicID     string                    `json:"sourceTopicId,omitempty"`
+	SourceEntryID     string                    `json:"sourceEntryId,omitempty"`
+	SourceKind        string                    `json:"sourceKind,omitempty"` // decision | acceptance | manual
+	AcceptanceCheck   string                    `json:"acceptanceCheck,omitempty"`
 	DedupKey          string                    `json:"dedupKey,omitempty"`
 	HitCount          int                       `json:"hitCount,omitempty"`
 	CreatedAt         string                    `json:"createdAt"`
@@ -124,6 +138,144 @@ func (s *sharedKBStore) list(tenantID, q, sourceType string) []SharedKnowledgeIt
 	return out
 }
 
+func effectiveSharedKBScope(it SharedKnowledgeItem) string {
+	switch strings.ToLower(strings.TrimSpace(it.Scope)) {
+	case "org":
+		return "org"
+	case "project":
+		return "project"
+	}
+	if strings.TrimSpace(it.SourceProjectID) != "" {
+		return "project"
+	}
+	return "org"
+}
+
+func isSharedKBApproved(it SharedKnowledgeItem) bool {
+	if it.Revoked || strings.EqualFold(it.ApprovalStatus, "revoked") {
+		return false
+	}
+	if strings.EqualFold(it.ApprovalStatus, "approved") {
+		return true
+	}
+	if strings.EqualFold(it.ApprovalStatus, "draft") {
+		return false
+	}
+	return it.VerifiedByHuman
+}
+
+func isSharedKBExpired(it SharedKnowledgeItem, now time.Time) bool {
+	raw := strings.TrimSpace(it.ExpiresAt)
+	if raw == "" {
+		return false
+	}
+	ts, err := time.Parse(time.RFC3339, raw)
+	if err != nil {
+		return false
+	}
+	return now.After(ts)
+}
+
+// listForProject returns non-revoked, non-expired items visible to projectID
+// within tenantID, matching tokenized CJK/ASCII query terms across title,
+// summary, content, and tags. Project-scoped items never leak across projects.
+func (s *sharedKBStore) listForProject(tenantID, projectID, q, sourceType string) []SharedKnowledgeItem {
+	s.ensureLoaded()
+	tid := strings.TrimSpace(tenantID)
+	if tid == "" {
+		tid = DefaultTenantID
+	}
+	pid := strings.TrimSpace(projectID)
+	st := strings.ToLower(strings.TrimSpace(sourceType))
+	tokens := textmatch.Tokens(strings.ToLower(strings.TrimSpace(q)))
+	now := time.Now().UTC()
+
+	type scored struct {
+		item  SharedKnowledgeItem
+		score int
+	}
+	s.mu.RLock()
+	var matches []scored
+	for _, it := range s.items {
+		if it.TenantID != tid {
+			continue
+		}
+		if it.Revoked || strings.EqualFold(it.ApprovalStatus, "revoked") || isSharedKBExpired(it, now) {
+			continue
+		}
+		if st != "" && strings.ToLower(it.SourceType) != st {
+			continue
+		}
+		scope := effectiveSharedKBScope(it)
+		if scope == "project" && (pid == "" || it.SourceProjectID != pid) {
+			continue
+		}
+		sc := 1
+		if len(tokens) > 0 {
+			hay := strings.ToLower(it.Title + " " + it.Summary + " " + it.Content + " " + it.AcceptanceCheck + " " + strings.Join(it.Tags, " "))
+			sc = 0
+			for _, tok := range tokens {
+				if tok == "" {
+					continue
+				}
+				if strings.Contains(hay, tok) {
+					sc += 2
+				}
+			}
+			// Fallback to CJK bigram overlap for concise Chinese queries (e.g. "定时导出" vs "仅导出已核验").
+			if sc == 0 {
+				rawQ := strings.ToLower(strings.TrimSpace(q))
+				runes := []rune(rawQ)
+				for i := 0; i+1 < len(runes); i++ {
+					if runes[i] >= 0x4e00 && runes[i+1] >= 0x4e00 {
+						bg := string(runes[i : i+2])
+						if strings.Contains(hay, bg) {
+							sc++
+						}
+					}
+				}
+			}
+			if sc == 0 {
+				continue
+			}
+		}
+		matches = append(matches, scored{item: it, score: sc})
+	}
+	s.mu.RUnlock()
+
+	sort.Slice(matches, func(i, j int) bool {
+		if matches[i].score != matches[j].score {
+			return matches[i].score > matches[j].score
+		}
+		return matches[i].item.UpdatedAt > matches[j].item.UpdatedAt
+	})
+	out := make([]SharedKnowledgeItem, len(matches))
+	for i, m := range matches {
+		out[i] = m.item
+	}
+	return out
+}
+
+func (s *sharedKBStore) revokeByHuman(tenantID, id, actor, reason string) (SharedKnowledgeItem, bool) {
+	s.ensureLoaded()
+	now := time.Now().UTC().Format(time.RFC3339)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.items {
+		if s.items[i].TenantID == tenantID && s.items[i].ID == id {
+			s.items[i].Revoked = true
+			s.items[i].ApprovalStatus = "revoked"
+			s.items[i].RevokedBy = strings.TrimSpace(actor)
+			s.items[i].RevokedAt = now
+			s.items[i].RevokeReason = strings.TrimSpace(reason)
+			s.items[i].UpdatedAt = now
+			_ = s.saveLocked()
+			return s.items[i], true
+		}
+	}
+	return SharedKnowledgeItem{}, false
+}
+
 func normalizeSharedDedupKey(item SharedKnowledgeItem) string {
 	if strings.TrimSpace(item.DedupKey) != "" {
 		return strings.ToLower(strings.TrimSpace(item.DedupKey))
@@ -167,6 +319,9 @@ func detectSharedKBConflict(oldItem, newItem SharedKnowledgeItem) (bool, string)
 		{"必须鉴权", "无需登录"},
 		{"必须鉴权", "公开访问"},
 		{"禁止匿名", "匿名访问"},
+		{"仅导出已核验", "全部导出"},
+		{"只导出已核验", "全部导出"},
+		{"排除未核验", "包含未核验"},
 	}
 	for _, p := range pairs {
 		if (strings.Contains(oldText, p[0]) && strings.Contains(newText, p[1])) ||
@@ -220,7 +375,7 @@ func (s *sharedKBStore) upsert(item SharedKnowledgeItem) (SharedKnowledgeItem, e
 		}
 	}
 	// 2. Experience / requirement_doc / sop_lesson deduplication by normalized key
-	if matchIdx < 0 && dedupKey != "" && (item.SourceType == "experience" || item.SourceType == "sop_lesson" || item.SourceType == "requirement_doc" || item.SourceType == "code_review") {
+	if matchIdx < 0 && dedupKey != "" && (item.SourceType == "experience" || item.SourceType == "sop_lesson" || item.SourceType == "requirement_doc" || item.SourceType == "code_review" || item.SourceType == "collab_rule") {
 		for i := range s.items {
 			if s.items[i].TenantID != item.TenantID {
 				continue
@@ -395,6 +550,11 @@ func (s *sharedKBStore) confirmByHuman(tenantID, id, actor string) (SharedKnowle
 		if s.items[i].TenantID == tenantID && s.items[i].ID == id {
 			s.items[i].VerifiedByHuman = true
 			s.items[i].VerifiedBy = strings.TrimSpace(actor)
+			s.items[i].ApprovalStatus = "approved"
+			s.items[i].ApprovedBy = strings.TrimSpace(actor)
+			s.items[i].ApprovedAt = time.Now().UTC().Format(time.RFC3339)
+			s.items[i].Revoked = false
+			s.items[i].RevokeReason = ""
 			s.items[i].Conflict = false
 			s.items[i].ConflictNote = ""
 			_ = s.saveLocked()
@@ -422,10 +582,23 @@ func (s *sharedKBStore) remove(tenantID, id string) bool {
 
 // GET /api/webuddy/kb/shared?q=...&sourceType=...
 func (h *webuddyEnvHandlers) listSharedKB(c *gin.Context) {
+	// GET /api/webuddy/kb/shared?q=...&sourceType=...&projectId=...
 	tid := h.currentActiveTenant(c.Request)
 	q := c.Query("q")
 	st := c.Query("sourceType")
-	items := defaultSharedKBStore.list(tid, q, st)
+	pid := strings.TrimSpace(c.Query("projectId"))
+	var items []SharedKnowledgeItem
+	if pid != "" {
+		if authRequired() && !h.isPlatformAdmin(c.Request) {
+			if u, ok := h.requestUser(c.Request, true); !ok || u == nil || !h.projectMemberReads(pid, u.ID) {
+				c.JSON(http.StatusForbidden, gin.H{"error": "无权查看该项目的共享知识"})
+				return
+			}
+		}
+		items = defaultSharedKBStore.listForProject(tid, pid, q, st)
+	} else {
+		items = defaultSharedKBStore.list(tid, q, st)
+	}
 	inbound := defaultGovernanceStore.inboundSharedKBItems(tid, q, st)
 	if len(inbound) > 0 {
 		items = append(items, inbound...)
@@ -464,6 +637,13 @@ func (h *webuddyEnvHandlers) publishSharedKB(c *gin.Context) {
 		Commit            string   `json:"commit"`
 		EvidenceRefs      []string `json:"evidenceRefs"`
 		Tags              []string `json:"tags"`
+		Scope             string   `json:"scope"`
+		SourceTopicID     string   `json:"sourceTopicId"`
+		SourceEntryID     string   `json:"sourceEntryId"`
+		SourceKind        string   `json:"sourceKind"`
+		AcceptanceCheck   string   `json:"acceptanceCheck"`
+		ExpiresAt         string   `json:"expiresAt"`
+		Approve           bool     `json:"approve"`
 	}
 	if !decode(c, &req) {
 		return
@@ -473,6 +653,27 @@ func (h *webuddyEnvHandlers) publishSharedKB(c *gin.Context) {
 		return
 	}
 	srcPid := strings.TrimSpace(req.SourceProjectID)
+	scope := strings.ToLower(strings.TrimSpace(req.Scope))
+	if scope == "" {
+		if srcPid != "" {
+			scope = "project"
+		} else {
+			scope = "org"
+		}
+	}
+	if scope != "project" && scope != "org" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "scope 必须为 project 或 org"})
+		return
+	}
+	explicitOrg := strings.EqualFold(strings.TrimSpace(req.Scope), "org")
+	if scope == "org" && (explicitOrg || strings.EqualFold(strings.TrimSpace(req.SourceType), "collab_rule")) && authRequired() && !h.isPlatformAdmin(c.Request) {
+		if user, ok := h.requestUser(c.Request, true); ok && user != nil {
+			if role, in := defaultTenantStore.userTenantRole(tid, user.ID); !in || (role != "owner" && role != "admin") {
+				c.JSON(http.StatusForbidden, gin.H{"error": "只有组织管理员或平台管理员可以发布组织级规则"})
+				return
+			}
+		}
+	}
 	if srcPid != "" && authRequired() {
 		if defaultTenantStore.projectTenant(srcPid) != tid || !h.requireProjectWriter(c, srcPid) {
 			return
@@ -484,19 +685,43 @@ func (h *webuddyEnvHandlers) publishSharedKB(c *gin.Context) {
 			projName = p.Name
 		}
 	}
+	approvalStatus := ""
+	verified := false
+	approvedBy, approvedAt := "", ""
+	if strings.EqualFold(strings.TrimSpace(req.SourceType), "collab_rule") {
+		if req.Approve {
+			approvalStatus = "approved"
+			verified = true
+			approvedBy = actor
+			approvedAt = time.Now().UTC().Format(time.RFC3339)
+		} else {
+			approvalStatus = "draft"
+		}
+	}
 	item, err := defaultSharedKBStore.upsert(SharedKnowledgeItem{
 		TenantID:          tid,
 		Title:             strings.TrimSpace(req.Title),
 		Summary:           strings.TrimSpace(req.Summary),
 		Content:           strings.TrimSpace(req.Content),
 		SourceType:        strings.TrimSpace(req.SourceType),
-		SourceProjectID:   strings.TrimSpace(req.SourceProjectID),
+		SourceProjectID:   srcPid,
 		SourceProjectName: projName,
 		SourceRelPath:     strings.TrimSpace(req.SourceRelPath),
 		Commit:            strings.TrimSpace(req.Commit),
 		EvidenceRefs:      req.EvidenceRefs,
 		Tags:              req.Tags,
 		Author:            actor,
+		Scope:             scope,
+		ApprovalStatus:    approvalStatus,
+		VerifiedByHuman:   verified,
+		VerifiedBy:        approvedBy,
+		ApprovedBy:        approvedBy,
+		ApprovedAt:        approvedAt,
+		SourceTopicID:     strings.TrimSpace(req.SourceTopicID),
+		SourceEntryID:     strings.TrimSpace(req.SourceEntryID),
+		SourceKind:        strings.TrimSpace(req.SourceKind),
+		AcceptanceCheck:   strings.TrimSpace(req.AcceptanceCheck),
+		ExpiresAt:         strings.TrimSpace(req.ExpiresAt),
 	})
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
@@ -709,7 +934,38 @@ func (h *webuddyEnvHandlers) confirmSharedKB(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"ok": true, "item": item})
 }
 
-// RequirementCodeConflict represents one detected mismatch between a project's uploaded/linked
+// POST /api/webuddy/kb/shared/:id/revoke
+func (h *webuddyEnvHandlers) revokeSharedKB(c *gin.Context) {
+	tid := h.currentActiveTenant(c.Request)
+	actor := "平台成员"
+	if user, ok := h.requestUser(c.Request, true); ok && user != nil {
+		if authRequired() && !h.isPlatformAdmin(c.Request) {
+			if role, in := defaultTenantStore.userTenantRole(tid, user.ID); !in || role == "viewer" {
+				c.JSON(http.StatusForbidden, gin.H{"error": "只读访客无法撤销团队规则"})
+				return
+			}
+		}
+		if strings.TrimSpace(user.LoginName) != "" {
+			actor = strings.TrimSpace(user.LoginName)
+		}
+	} else if authRequired() {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "请先登录"})
+		return
+	}
+	var req struct {
+		Reason string `json:"reason"`
+	}
+	_ = c.ShouldBindJSON(&req)
+	id := strings.TrimSpace(c.Param("id"))
+	item, ok := defaultSharedKBStore.revokeByHuman(tid, id, actor, req.Reason)
+	if !ok {
+		c.JSON(http.StatusNotFound, gin.H{"error": "知识条目不存在"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"ok": true, "item": item})
+}
+
+// RequirementCodeConflict mismatch between a project's uploaded/linked
 // Requirement Document and its scanned TMH code knowledge base.
 type RequirementCodeConflict struct {
 	ID                string `json:"id"`

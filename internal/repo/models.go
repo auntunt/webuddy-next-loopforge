@@ -760,7 +760,7 @@ func (knowledgeSubmissionRow) TableName() string { return "knowledge_submissions
 
 // allModels lists every table for the sqlite test schema (AutoMigrate).
 func allModels() []any {
-	return []any{collabTopicRow{}, collabSourceRow{}, collabEntryRow{}, collabDispatchRunRow{}, collabInterventionRow{}, domain.BotUserBinding{}, domain.BotBindingChallenge{}, domain.BotConnection{}, domain.BotConversation{}, domain.BotInteraction{}, notificationBotRow{}, botCredentialRow{}, domain.NotificationDelivery{},
+	return []any{collabTopicRow{}, collabSourceRow{}, collabEntryRow{}, collabDispatchRunRow{}, collabInterventionRow{}, collabDeviceRow{}, collabCommandRow{}, domain.BotUserBinding{}, domain.BotBindingChallenge{}, domain.BotConnection{}, domain.BotConversation{}, domain.BotInteraction{}, notificationBotRow{}, botCredentialRow{}, domain.NotificationDelivery{},
 		userRow{}, localAccountRow{}, userConfigRow{}, gitSSHKeyRow{}, gitHTTPCredentialRow{}, authIntegrationRow{}, platformCodeBuddyKeyRow{}, apiTokenRow{}, genericTemplateRow{},
 		insightSourceRow{}, insightExecutionRow{},
 		projectRow{}, projectMemberRow{}, repositoryRow{}, businessDomainRow{}, businessDomainAssignmentRow{},
@@ -783,10 +783,22 @@ func allModels() []any {
 }
 
 type collabTopicRow struct {
-	ID            string `gorm:"primaryKey;size:96"`
-	ProjectID     string `gorm:"index;size:96"`
-	RepositoryID  string `gorm:"type:text"`
-	Slug          string `gorm:"uniqueIndex;size:160"`
+	ID                 string `gorm:"primaryKey;size:96"`
+	ProjectID          string `gorm:"index;size:96"`
+	RepositoryID       string `gorm:"type:text"`
+	LinkedIssueID      string `gorm:"index;size:96"`
+	ExecutorDeviceID   string `gorm:"index;size:128"`
+	ExecutorDeviceName string `gorm:"type:text"`
+	ExecutorTool       string `gorm:"size:32"`
+	BoundWorkspaceID   string `gorm:"size:128"`
+	ActiveRunID        string `gorm:"size:96"`
+	ActiveRound        int
+	ContextVersion     int
+	AcceptanceCriteria string `gorm:"type:text"`
+	VerifyCmd          string `gorm:"type:text"`
+	MaxAttempts        int
+	MaxDurationSec     int
+	Slug               string `gorm:"uniqueIndex;size:160"`
 	Title         string `gorm:"type:text"`
 	Status        string `gorm:"type:text"`
 	DocMarkdown   string `gorm:"type:longtext"`
@@ -822,10 +834,22 @@ type collabSourceRow struct {
 func (collabSourceRow) TableName() string { return "collab_sources" }
 
 type collabDispatchRunRow struct {
-	RequestID    string `gorm:"size:96;index"`
-	TargetDevice string `gorm:"type:text"`
-	InstanceID   string `gorm:"type:text"`
-	ThreadID     string `gorm:"type:text"`
+	RequestID             string `gorm:"size:96;index"`
+	TargetDevice          string `gorm:"type:text"`
+	TargetDeviceName      string `gorm:"type:text"`
+	InstanceID            string `gorm:"type:text"`
+	LeaseID               string `gorm:"size:96;index"`
+	ThreadID              string `gorm:"type:text"`
+	Round                 int
+	Status                string `gorm:"size:32"`
+	ContextVersion        int
+	AdoptedContextVersion int
+	RuleRefsJSON          string `gorm:"type:text"`
+	CandidateID           string `gorm:"size:96"`
+	LinkedIssueID         string `gorm:"size:96"`
+	Summary               string `gorm:"type:text"`
+	LastError             string `gorm:"type:text"`
+	UpdatedAt             time.Time
 
 	ID             string `gorm:"primaryKey;size:96"`
 	TopicID        string `gorm:"index;size:96"`
@@ -842,6 +866,51 @@ type collabDispatchRunRow struct {
 }
 
 func (collabDispatchRunRow) TableName() string { return "collab_dispatch_runs" }
+
+type collabDeviceRow struct {
+	ID          string `gorm:"primaryKey;size:128"`
+	OwnerUserID int64  `gorm:"index"`
+	OwnerName   string `gorm:"type:text"`
+	Name        string `gorm:"type:text"`
+	OS          string `gorm:"size:32"`
+	Arch        string `gorm:"size:32"`
+	ToolsJSON   string `gorm:"type:text"`
+	Status      string `gorm:"size:32"`
+	LastSeenAt  time.Time
+	CreatedAt   time.Time
+	UpdatedAt   time.Time
+}
+
+func (collabDeviceRow) TableName() string { return "collab_devices" }
+
+type collabCommandRow struct {
+	ID                    string `gorm:"primaryKey;size:96"`
+	TopicID               string `gorm:"index;size:96"`
+	RequestID             string `gorm:"size:128;index"`
+	Kind                  string `gorm:"size:32"`
+	Status                string `gorm:"size:32;index"`
+	TargetDeviceID        string `gorm:"size:128;index"`
+	TargetRunID           string `gorm:"size:96"`
+	TargetRound           int
+	QuestionID            string `gorm:"size:96"`
+	CandidateID           string `gorm:"size:96"`
+	ParentEntryID         string `gorm:"size:96"`
+	Tool                  string `gorm:"size:32"`
+	PayloadMarkdown       string `gorm:"type:longtext"`
+	MetaJSON              string `gorm:"type:longtext"`
+	CreatedBy             string `gorm:"type:text"`
+	CreatedByUserID       int64
+	ClaimedByDeviceID     string `gorm:"size:128"`
+	ClaimedAt             *time.Time
+	AppliedAt             *time.Time
+	AppliedLeaseID        string `gorm:"size:96"`
+	AppliedContextVersion int
+	RejectReason          string `gorm:"type:text"`
+	CreatedAt             time.Time
+	UpdatedAt             time.Time
+}
+
+func (collabCommandRow) TableName() string { return "collab_commands" }
 
 type collabInterventionRow struct {
 	ID        string `gorm:"primaryKey;size:96"`

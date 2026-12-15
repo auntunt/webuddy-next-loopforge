@@ -209,6 +209,11 @@ func (s *Service) ProcessOne(ctx context.Context) (bool, error) {
 	if item.SourceType == "assistant_task" && !s.Store.AssistantTaskExists(item.ProjectID, item.SourceID) {
 		return finish("cancelled", "AI 助手任务已删除或项目已变更")
 	}
+	if item.SourceType == "collab_topic" && item.SourceID != "" {
+		if t, ok, err := s.Store.GetCollabTopic(item.SourceID); err == nil && (!ok || (t.ProjectID != "" && t.ProjectID != item.ProjectID)) {
+			return finish("cancelled", "协作议题已删除或项目已变更")
+		}
+	}
 	if item.RunID != "" {
 		run, ok := s.Store.RunState(item.RunID)
 		if !ok {
@@ -218,7 +223,7 @@ func (s *Service) ProcessOne(ctx context.Context) (bool, error) {
 			return finish("expired", "节点已无需人工处理")
 		}
 	}
-	if item.EventType == "waiting" && item.WaitingPolicy == "event" {
+	if item.EventType == "waiting" && item.WaitingPolicy == "event" && item.RunID != "" {
 		run, _ := s.Store.RunState(item.RunID)
 		if waitingNodeStale(run, *item) {
 			item.Content += "\n\n此消息记录进入等待的状态；当前该次等待已结束，无需按旧提醒操作。"
@@ -240,6 +245,8 @@ func (s *Service) ProcessOne(ctx context.Context) (bool, error) {
 			link = s.PublicURL + "/#/issues"
 		} else if item.SourceType == "assistant_task" {
 			link = s.PublicURL + "/#/dashboard"
+		} else if item.SourceType == "collab_topic" && item.SourceID != "" {
+			link = s.PublicURL + "/#collab:" + url.PathEscape(item.SourceID)
 		} else {
 			link = s.PublicURL + "/#/runs/" + url.PathEscape(item.RunID)
 		}
@@ -249,7 +256,7 @@ func (s *Service) ProcessOne(ctx context.Context) (bool, error) {
 		content = strings.ReplaceAll(content, "{{url}}", link)
 	}
 	err = s.send(ctx, bot, item.TargetID, content, func() error {
-		if item.EventType != "waiting" || item.WaitingPolicy == "event" {
+		if item.EventType != "waiting" || item.WaitingPolicy == "event" || item.RunID == "" {
 			return nil
 		}
 		run, ok := s.Store.RunState(item.RunID)

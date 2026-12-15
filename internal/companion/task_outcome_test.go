@@ -145,6 +145,21 @@ func TestOutcomePTYExit(t *testing.T) {
 	}
 }
 
+func outcomeLoopEvents(t *testing.T, u *loopUpstream) []map[string]any {
+	t.Helper()
+	var out []map[string]any
+	for _, line := range strings.Split(u.log(), "\n") {
+		if body, ok := strings.CutPrefix(line, "POST /api/collab/topics/t/loop-events "); ok {
+			var ev map[string]any
+			if err := json.Unmarshal([]byte(body), &ev); err != nil {
+				t.Fatal(err)
+			}
+			out = append(out, ev)
+		}
+	}
+	return out
+}
+
 func TestOutcomeLoopReceipt(t *testing.T) {
 	for _, accept := range []bool{false, true} {
 		l, s, u := loopFixture(t)
@@ -163,10 +178,17 @@ func TestOutcomeLoopReceipt(t *testing.T) {
 			want = "waiting_human"
 		}
 		end := loopIdle(t, l, want)
-		entries := outcomeEntries(t, u)
-		var o TaskOutcome
-		if end.ExecutionOutput != "生成报告" || end.LastEvidence != "passed" || len(entries) == 0 || entries[0].Kind != "fix_receipt" || !strings.Contains(entries[0].BodyMarkdown, "passed") || json.Unmarshal([]byte(entries[0].MetaJSON), &o) != nil || o.Source != "loop" || o.Status != "review" || o.Summary != "生成报告" || len(o.Checks) != 1 || len(o.Files) != 1 || strings.Count(u.log(), "fix_receipt") != 1 {
-			t.Fatal(u.log())
+		events := outcomeLoopEvents(t, u)
+		if end.ExecutionOutput != "生成报告" || end.LastEvidence != "passed" || len(events) != 1 {
+			t.Fatalf("accept=%v end=%+v events=%d log=%s", accept, end, len(events), u.log())
+		}
+		ev := events[0]
+		files, _ := ev["files"].([]any)
+		checks, _ := ev["checks"].([]any)
+		if ev["kind"] != "outcome" || ev["source"] != "loop" || ev["status"] != "review" ||
+			ev["summary"] != "生成报告" || !strings.Contains(ev["detail"].(string), "passed") ||
+			ev["eventId"] == "" || len(files) != 1 || len(checks) != 1 {
+			t.Fatalf("unexpected loop-event payload: %#v", ev)
 		}
 	}
 }

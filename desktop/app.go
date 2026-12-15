@@ -46,11 +46,18 @@ func (a *App) shutdown(ctx context.Context) {
 	a.mu.Lock()
 	cmd := a.daemonCmd
 	owns := a.ownsDaemon
+	bridge := a.bridgeURL
 	a.daemonCmd = nil
 	a.ownsDaemon = false
 	a.mu.Unlock()
 
 	if owns && cmd != nil && cmd.Process != nil {
+		// Do not silently kill an active background loop or pending outbox sync
+		// when the user merely closes the desktop window.
+		if bridge != "" && (hasActiveBackgroundWork(bridge) || os.Getenv("WEBUDDY_KEEP_DAEMON_ON_QUIT") == "1") {
+			wailsruntime.LogInfof(ctx, "keeping webuddy-companion running for active background loop/sync")
+			return
+		}
 		_ = cmd.Process.Signal(os.Interrupt)
 		done := make(chan error, 1)
 		go func() { done <- cmd.Wait() }()
@@ -255,4 +262,21 @@ func probeHealth(baseURL string) bool {
 	}
 	_ = resp.Body.Close()
 	return resp.StatusCode == http.StatusOK
+}
+
+func hasActiveBackgroundWork(baseURL string) bool {
+	c := &http.Client{Timeout: 600 * time.Millisecond}
+	resp, err := c.Get(strings.TrimRight(baseURL, "/") + "/api/health")
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	var body struct {
+		ActiveLoops      int `json:"activeLoops"`
+		PendingSyncCount int `json:"pendingSyncCount"`
+	}
+	if json.NewDecoder(resp.Body).Decode(&body) != nil {
+		return false
+	}
+	return body.ActiveLoops > 0 || body.PendingSyncCount > 0
 }

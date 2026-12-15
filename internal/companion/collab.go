@@ -11,15 +11,20 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 	"unicode"
 )
 
+var errCollabTopicConflict = errors.New("文档已被其他协作者更新，请刷新后再启动")
+
 type CollabDropRequest struct {
-	TopicID       string `json:"topicId"`
-	EntryID       string `json:"entryId"`
-	WorkspacePath string `json:"workspacePath"`
-	SyncDoc       bool   `json:"syncDoc"`
-	SyncSources   bool   `json:"syncSources"`
+	TopicID                string `json:"topicId"`
+	EntryID                string `json:"entryId"`
+	WorkspacePath          string `json:"workspacePath"`
+	SyncDoc                bool   `json:"syncDoc"`
+	SyncSources            bool   `json:"syncSources"`
+	ExpectedUpdatedAt      string `json:"expectedUpdatedAt,omitempty"`
+	ExpectedContextVersion int    `json:"expectedContextVersion,omitempty"`
 }
 type CollabDropResult struct {
 	TopicID          string   `json:"topicId"`
@@ -124,6 +129,14 @@ func (s *Service) DropCollabTopic(ctx context.Context, req CollabDropRequest) (C
 		return out, err
 	}
 	t := detail.Topic
+	if raw := strings.TrimSpace(req.ExpectedUpdatedAt); raw != "" {
+		if ts, parseErr := time.Parse(time.RFC3339Nano, raw); parseErr == nil && !t.UpdatedAt.IsZero() && !t.UpdatedAt.Truncate(time.Millisecond).Equal(ts.Truncate(time.Millisecond)) {
+			return out, errCollabTopicConflict
+		}
+	}
+	if req.ExpectedContextVersion > 0 && t.ContextVersion > 0 && t.ContextVersion != req.ExpectedContextVersion {
+		return out, errCollabTopicConflict
+	}
 	if !collabSlugPattern.MatchString(t.Slug) {
 		return out, errors.New("invalid topic slug")
 	}

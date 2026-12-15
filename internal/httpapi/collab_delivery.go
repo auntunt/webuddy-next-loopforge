@@ -229,12 +229,13 @@ func (h *collabHandlers) recordAcceptance(c *gin.Context) {
 		return
 	}
 	replay := false
-	err := withCollabWrite(h.repo, t, func(tx *repo.Store, _ domain.CollabTopic) error {
+	var acceptedCandidate domain.DeliveryCandidate
+	err := withCollabWrite(h.repo, t, func(tx *repo.Store, fresh domain.CollabTopic) error {
+		entries, err := tx.ListCollabEntries(t.ID)
+		if err != nil {
+			return err
+		}
 		if r.RequestID != "" {
-			entries, err := tx.ListCollabEntries(t.ID)
-			if err != nil {
-				return err
-			}
 			for _, entry := range entries {
 				if entry.Kind != domain.CollabEntryKindAcceptanceReceipt {
 					continue
@@ -261,6 +262,7 @@ func (h *collabHandlers) recordAcceptance(c *gin.Context) {
 		if err = json.Unmarshal([]byte(e.MetaJSON), &v); err != nil {
 			return err
 		}
+		acceptedCandidate = v
 		r.CandidateID = v.ID
 		if r.Env == "" {
 			r.Env = v.TargetEnv
@@ -274,6 +276,33 @@ func (h *collabHandlers) recordAcceptance(c *gin.Context) {
 			}
 			if v.InvalidatedByCandidateID != "" {
 				return &deliveryError{status: 409, message: "cannot accept a superseded candidate; verify and accept the current candidate instead"}
+			}
+			currentID := ""
+			latestStage := ""
+			for _, entry := range entries {
+				if entry.Kind == domain.CollabEntryKindDeliveryCandidate {
+					var cand domain.DeliveryCandidate
+					if json.Unmarshal([]byte(entry.MetaJSON), &cand) == nil && cand.InvalidatedByCandidateID == "" {
+						currentID = cand.ID
+					}
+				} else if entry.Kind == domain.CollabEntryKindAcceptanceReceipt {
+					var rec domain.AcceptanceReceipt
+					if json.Unmarshal([]byte(entry.MetaJSON), &rec) == nil && rec.CandidateID == v.ID {
+						latestStage = rec.Stage
+					}
+				}
+			}
+			if currentID != "" && currentID != v.ID {
+				return &deliveryError{status: 409, code: "candidate_not_current", message: "只能验收当前最新候选，请核对最新交付版本"}
+			}
+			if latestStage == domain.AcceptanceStageReturned {
+				return &deliveryError{status: 409, code: "candidate_returned", message: "该候选已被退回，请等待修复后的新候选再验收"}
+			}
+			if dec := deliveryDecision(fresh, entries); dec.DecidedAt != nil && dec.DecidedAt.After(v.CreatedAt) {
+				return &deliveryError{status: 409, code: "candidate_stale", message: fmt.Sprintf("议题决定已更新至修订 R%d，当前候选须按最新口径复验后再验收", dec.RevisionNumber)}
+			}
+			if v.SourceKind == "loop_verified" && v.VerificationStatus == domain.VerificationUnverified && !v.EvidenceComplete {
+				return &deliveryError{status: 422, code: "evidence_incomplete", message: "本轮交付证据尚未齐全，请补齐产物引用与验证证据后再验收"}
 			}
 			if review := deliveryReview(tx, t.ProjectID, v.ReviewID); review != nil && review.BlindSpotUnacknowledged > 0 {
 				return &deliveryError{status: 422, message: "存在未认领的技术盲区，请先完成研发人工核查后再记录业务验收", unacked: review.BlindSpotUnacknowledged}
@@ -296,6 +325,18 @@ func (h *collabHandlers) recordAcceptance(c *gin.Context) {
 	if replay && err == nil {
 		c.JSON(200, r)
 		return
+	}
+	if err == nil && t.LinkedIssueID != "" {
+		switch r.Stage {
+		case domain.AcceptanceStageBusinessAccepted:
+			if acceptedCandidate.RequiredTargetEnv == "" || r.Env == acceptedCandidate.RequiredTargetEnv {
+				h.updateLinkedIssueStatus(t, "done")
+			} else {
+				h.updateLinkedIssueStatus(t, "in_review")
+			}
+		case domain.AcceptanceStageReturned:
+			h.updateLinkedIssueStatus(t, "in_progress")
+		}
 	}
 	writeDeliveryResult(c, r, err)
 }
@@ -588,12 +629,15 @@ func computeNextGap(s domain.UnifiedDeliverySheet) (string, string) {
 			return "needs_reverify", fmt.Sprintf("%s 变更需重验（%d 项受影响 · 已保留 %s 接收记录）", label, len(v.ReverifyItems), v.ReverifyItems[0].PreviousVersionLabel) + suffix
 		}
 		return "needs_reverify", label + " 须按最新决定重验" + suffix
-	case v.TargetEnv == domain.DeliveryEnvLocalSample && !acceptedTarget &&
+	case v.LatestStage != domain.AcceptanceStageBusinessAccepted && v.TargetEnv == domain.DeliveryEnvLocalSample && !acceptedTarget &&
 		(v.VerificationStatus == domain.VerificationPassed || v.LatestStage == domain.AcceptanceStageTechReady):
 		return "awaiting_target_env", "样例已绿 · 待" + deliveryEnvLabel(requiredDeliveryEnv(v)) + "验证" + suffix
 	case v.VerificationStatus == domain.VerificationUnverified && v.LatestStage == "":
 		return "in_verification", label + " 待" + deliveryEnvLabel(v.TargetEnv) + "验证" + suffix
 	case v.LatestStage == domain.AcceptanceStageBusinessAccepted:
+		if v.RequiredTargetEnv != "" && last.Env != v.RequiredTargetEnv {
+			return "awaiting_target_env", fmt.Sprintf("%s 已在%s完成业务验收 · 待%s验证", label, deliveryEnvLabel(last.Env), deliveryEnvLabel(v.RequiredTargetEnv)) + suffix
+		}
 		if v.VerificationStatus == domain.VerificationAcceptedWithException {
 			return "business_accepted", fmt.Sprintf("%s 已带例外业务接受（%s）", label, last.Note) + suffix
 		}

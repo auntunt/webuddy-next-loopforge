@@ -320,15 +320,19 @@ func NewServer(svc *Service) http.Handler {
 			syncSources = *body.SyncSources
 		}
 		out, err := svc.DropCollabTopic(c.Request.Context(), CollabDropRequest{
-			TopicID:       c.Param("id"),
-			EntryID:       body.EntryID,
-			WorkspacePath: s.WorkspacePath,
-			SyncDoc:       syncDoc,
-			SyncSources:   syncSources,
+			TopicID:                c.Param("id"),
+			EntryID:                body.EntryID,
+			WorkspacePath:          s.WorkspacePath,
+			SyncDoc:                syncDoc,
+			SyncSources:            syncSources,
+			ExpectedUpdatedAt:      body.ExpectedUpdatedAt,
+			ExpectedContextVersion: body.ExpectedContextVersion,
 		})
 		if err != nil {
 			var upstream *HTTPStatusError
-			if errors.As(err, &upstream) {
+			if errors.Is(err, errCollabTopicConflict) {
+				c.JSON(http.StatusConflict, gin.H{"error": err.Error(), "code": "topic_conflict"})
+			} else if errors.As(err, &upstream) {
 				writeProxyError(c, err)
 			} else {
 				c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
@@ -343,6 +347,10 @@ func NewServer(svc *Service) http.Handler {
 			if err != nil {
 				c.JSON(400, gin.H{"error": err.Error()})
 				return
+			}
+			if body.CommandID != "" && loop.active() {
+				devID, _ := svc.DeviceIdentity()
+				go svc.enqueueCommandAck(context.Background(), domain.CollabCommand{ID: body.CommandID, TopicID: c.Param("id"), Kind: "start"}, devID, "applied", "", loop)
 			}
 			c.JSON(200, gin.H{"ok": true, "result": out, "woke": loop.active(), "loop": loop})
 			return
@@ -387,7 +395,19 @@ func NewServer(svc *Service) http.Handler {
 		c.JSON(http.StatusOK, gin.H{"ok": true, "result": out})
 	})
 	r.GET("/api/health", func(c *gin.Context) {
-		c.JSON(http.StatusOK, gin.H{"ok": true, "service": "webuddy-companion"})
+		devID, devName := svc.DeviceIdentity()
+		pending := 0
+		if svc.Outbox != nil {
+			pending = svc.Outbox.PendingCount("")
+		}
+		c.JSON(http.StatusOK, gin.H{
+			"ok":               true,
+			"service":          "webuddy-companion",
+			"deviceId":         devID,
+			"deviceName":       devName,
+			"activeLoops":      svc.Loops.ActiveCount(),
+			"pendingSyncCount": pending,
+		})
 	})
 
 	r.GET("/api/tools", func(c *gin.Context) {

@@ -73,5 +73,11 @@
 #collabRoot pre {white-space:pre-wrap;overflow-wrap:anywhere;font-size:12.5px;background:var(--hui-surface);padding:10px;border-radius:8px;border:1px solid var(--hui-border)}
 #collabRoot .ct-empty {padding:50px}
 #collabRoot #ctSaveState {margin-left:10px;font-size:13px}
+#collabRoot #ctProgress {display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;flex:1 1 280px}
+#collabRoot .ct-summary-line {font-size:13px;font-weight:500;color:var(--hui-text)}
+#collabRoot .ct-summary-meta {font-size:12px;color:var(--hui-muted)}
+#collabRoot .ct-summary-meta a {color:var(--hui-accent);text-decoration:none}
+#collabRoot .ct-question-card {border-left:4px solid #d99b26;background:color-mix(in srgb,#d99b26 7%,var(--hui-surface))}
+#collabRoot .ct-q-opt {font-size:12px;padding:4px 10px}
 @media(max-width:1200px){#collabRoot .ct-workspace{grid-template-columns:200px minmax(300px,1fr)}#collabRoot .ct-timeline{grid-column:2;border-top:1px solid var(--hui-border)}#collabRoot .ct-topics{grid-row:span 2}}
 @media(max-width:700px){#collabRoot .ct-workspace{display:block}#collabRoot .ct-topics nav{max-height:200px;overflow:auto}#collabRoot .ct-topics,#collabRoot .ct-document{border-right:0;border-bottom:1px solid var(--hui-border)}#collabRoot .ct-toolbar{flex-wrap:wrap}}

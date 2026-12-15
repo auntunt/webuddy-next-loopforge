@@ -132,6 +132,32 @@ func (h *collabHandlers) devices(c *gin.Context) {
 				Cells:      cells,
 			})
 		}
+		if compDevices, err := h.repo.ListCollabDevices(); err == nil {
+			for _, d := range compDevices {
+				seen := d.LastSeenAt
+				cells := map[string]collabBoundaryCell{
+					"repo":        {State: "unknown", Explanation: "Companion 离线，待恢复后继续"},
+					"human_kb":    {State: "conditional", Explanation: "按引用只读获取已批准规则"},
+					"local_files": {State: "unknown", Explanation: "Companion 离线"},
+					"external":    {State: "denied", Explanation: "外发动作默认禁止，需人工确认"},
+				}
+				if d.Status == "online" {
+					cells["repo"] = collabBoundaryCell{State: "allowed", Explanation: "本机已绑定工作区可执行与验证"}
+					cells["local_files"] = collabBoundaryCell{State: "conditional", Explanation: "仅限本机授权项目目录"}
+				}
+				rows = append(rows, collabDeviceRow{
+					ID:         d.ID,
+					Name:       nonEmptyStr(d.Name, d.ID),
+					OS:         d.OS,
+					Arch:       d.Arch,
+					Status:     d.Status,
+					Role:       "companion",
+					Runtimes:   d.Tools,
+					LastSeenAt: &seen,
+					Cells:      cells,
+				})
+			}
+		}
 	}
 
 	c.JSON(200, gin.H{

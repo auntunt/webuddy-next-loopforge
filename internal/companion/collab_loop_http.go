@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 
 	"agentflow/internal/domain"
@@ -12,21 +13,29 @@ import (
 )
 
 type loopRequest struct {
-	RequestID              string `json:"requestId"`
-	WorkspacePath          string `json:"workspacePath"`
-	WorktreeID             string `json:"worktreeId"`
-	Tool                   string `json:"tool"`
-	ThreadID               string `json:"threadId"`
-	GoalPrompt             string `json:"goalPrompt"`
-	PromptMarkdown         string `json:"promptMarkdown"`
-	VerifyCmd              string `json:"verifyCmd"`
-	RequireHumanAcceptance bool   `json:"requireHumanAcceptance"`
-	MaxAttempts            int    `json:"maxAttempts"`
-	MaxDurationSec         int    `json:"maxDurationSec"`
+	RequestID              string                 `json:"requestId"`
+	WorkspacePath          string                 `json:"workspacePath"`
+	WorktreeID             string                 `json:"worktreeId"`
+	Tool                   string                 `json:"tool"`
+	ThreadID               string                 `json:"threadId"`
+	GoalPrompt             string                 `json:"goalPrompt"`
+	PromptMarkdown         string                 `json:"promptMarkdown"`
+	VerifyCmd              string                 `json:"verifyCmd"`
+	RequireHumanAcceptance bool                   `json:"requireHumanAcceptance"`
+	MaxAttempts            int                    `json:"maxAttempts"`
+	MaxDurationSec         int                    `json:"maxDurationSec"`
+	CommandID              string                 `json:"commandId,omitempty"`
+	Round                  int                    `json:"round,omitempty"`
+	ContextVersion         int                    `json:"contextVersion,omitempty"`
+	ExpectedUpdatedAt      string                 `json:"expectedUpdatedAt,omitempty"`
+	ExpectedContextVersion int                    `json:"expectedContextVersion,omitempty"`
+	LinkedIssueID          string                 `json:"linkedIssueId,omitempty"`
+	RuleRefs               []domain.CollabRuleRef `json:"ruleRefs,omitempty"`
 }
 
 func (svc *Service) resolveLoop(ctx context.Context, id string, r loopRequest) (CollabLoopState, error) {
-	s := CollabLoopState{TopicID: id, RequestID: r.RequestID, WorkspacePath: strings.TrimSpace(r.WorkspacePath), WorktreeID: r.WorktreeID, Tool: r.Tool, ThreadID: r.ThreadID, GoalPrompt: r.GoalPrompt, VerifyCmd: r.VerifyCmd, RequireHumanAcceptance: r.RequireHumanAcceptance, MaxAttempts: r.MaxAttempts, MaxDurationSec: r.MaxDurationSec}
+	devID, _ := svc.DeviceIdentity()
+	s := CollabLoopState{TopicID: id, RequestID: r.RequestID, DeviceID: devID, CommandID: r.CommandID, Round: r.Round, ContextVersion: r.ContextVersion, LinkedIssueID: r.LinkedIssueID, RuleRefs: r.RuleRefs, WorkspacePath: strings.TrimSpace(r.WorkspacePath), WorktreeID: r.WorktreeID, Tool: r.Tool, ThreadID: r.ThreadID, GoalPrompt: r.GoalPrompt, VerifyCmd: r.VerifyCmd, RequireHumanAcceptance: r.RequireHumanAcceptance, MaxAttempts: r.MaxAttempts, MaxDurationSec: r.MaxDurationSec}
 	if s.GoalPrompt == "" {
 		s.GoalPrompt = r.PromptMarkdown
 	}
@@ -157,9 +166,96 @@ func (l *CollabLoops) ContinueLoop(ctx context.Context, id string, f loopFeedbac
 	s.Requests = append(s.Requests, f.RequestID)
 	s.PendingFeedback = append(s.PendingFeedback, f.Feedback)
 	if !s.active() {
+		s.Round++
 		return l.enqueue(s)
 	}
 	err = l.save(&s)
+	return s, err
+}
+
+// ApplyRemoteCommand executes a durable server-queued continue/reply command
+// exactly once without duplicating acceptance or comment entries already
+// recorded atomically by the platform.
+func (l *CollabLoops) ApplyRemoteCommand(ctx context.Context, cmd domain.CollabCommand, meta commandMeta) (CollabLoopState, error) {
+	l.feedbackMu.Lock()
+	defer l.feedbackMu.Unlock()
+	reqID := strings.TrimSpace(cmd.RequestID)
+	if reqID == "" {
+		reqID = cmd.ID
+	}
+	l.mu.Lock()
+	if old := l.find(cmd.TopicID, reqID); old.ID != "" {
+		l.mu.Unlock()
+		return old, nil
+	}
+	current := l.find(cmd.TopicID, "")
+	l.mu.Unlock()
+	if current.Status == "cancelled" {
+		return current, errors.New("Loop 已取消，请重新开始处理")
+	}
+	var seed CollabLoopState
+	if current.ID == "" {
+		d, err := l.svc.API().GetCollabTopic(ctx, cmd.TopicID)
+		if err != nil {
+			return current, err
+		}
+		seed, err = l.svc.resolveLoop(ctx, cmd.TopicID, loopRequest{
+			RequestID:      reqID,
+			Tool:           cmd.Tool,
+			GoalPrompt:     domain.BuildCollabDropBundle(d.Topic, nil, d.Sources).PromptMarkdown,
+			VerifyCmd:      meta.VerifyCmd,
+			ContextVersion: meta.ContextVersion,
+			RuleRefs:       meta.RuleRefs,
+		})
+		if err != nil {
+			return current, err
+		}
+		seed.defaults()
+		seed.ID = "loop_" + rand.Text()
+		seed.Round = max(cmd.TargetRound, 0)
+	}
+	note := strings.TrimSpace(cmd.PayloadMarkdown)
+	if cmd.Kind == "reply" && cmd.QuestionID != "" {
+		note = "人工答复（" + cmd.QuestionID + "）：" + note
+	}
+	if len(meta.RuleRefs) > 0 {
+		var rb strings.Builder
+		rb.WriteString("\n[生效规则引用]")
+		for _, r := range meta.RuleRefs {
+			fmt.Fprintf(&rb, " %s@v%d", r.ID, max(r.Version, 1))
+		}
+		note += rb.String()
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if old := l.find(cmd.TopicID, reqID); old.ID != "" {
+		return old, nil
+	}
+	s := l.find(cmd.TopicID, "")
+	if s.ID == "" {
+		s = seed
+	}
+	if meta.ContextVersion > s.ContextVersion {
+		s.ContextVersion = meta.ContextVersion
+	}
+	if len(meta.RuleRefs) > 0 {
+		s.RuleRefs = meta.RuleRefs
+	}
+	if strings.TrimSpace(meta.VerifyCmd) != "" {
+		s.VerifyCmd = strings.TrimSpace(meta.VerifyCmd)
+	}
+	s.CommandID = cmd.ID
+	s.Requests = append(s.Requests, reqID)
+	s.PendingFeedback = append(s.PendingFeedback, note)
+	if !s.active() {
+		if cmd.Kind == "reply" {
+			s.Round = max(s.Round, cmd.TargetRound)
+		} else {
+			s.Round = max(s.Round, cmd.TargetRound) + 1
+		}
+		return l.enqueue(s)
+	}
+	err := l.save(&s)
 	return s, err
 }
 
@@ -210,5 +306,28 @@ func (svc *Service) registerLoopRoutes(r *gin.Engine) {
 	r.POST(path+"/cancel", func(c *gin.Context) {
 		s, err := svc.Loops.CancelLoop(c.Param("id"))
 		reply(c, s, err)
+	})
+	r.POST(path+"/preflight", func(c *gin.Context) {
+		var req loopRequest
+		if err := c.ShouldBindJSON(&req); err != nil {
+			c.JSON(400, gin.H{"ok": false, "error": err.Error()})
+			return
+		}
+		s, err := svc.resolveLoop(c.Request.Context(), c.Param("id"), req)
+		if err != nil {
+			c.JSON(400, gin.H{"ok": false, "error": err.Error()})
+			return
+		}
+		if err := PreflightLoop(s); err != nil {
+			c.JSON(422, gin.H{"ok": false, "error": err.Error(), "workspacePath": s.WorkspacePath, "tool": s.Tool})
+			return
+		}
+		devID, devName := svc.DeviceIdentity()
+		c.JSON(200, gin.H{"ok": true, "deviceId": devID, "deviceName": devName, "workspacePath": s.WorkspacePath, "tool": s.Tool})
+	})
+	r.POST("/api/collab/commands/poll", func(c *gin.Context) {
+		applied := svc.PollCollabCommands(c.Request.Context())
+		devID, _ := svc.DeviceIdentity()
+		c.JSON(200, gin.H{"ok": true, "deviceId": devID, "applied": applied, "pendingSyncCount": svc.Outbox.PendingCount("")})
 	})
 }

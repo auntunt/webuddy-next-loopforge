@@ -27,8 +27,9 @@ import (
 
 type collabHandlers struct {
 	*deps
-	knowSvc *knowledge.Service
-	codeKB  *webuddykb.Service
+	knowSvc       *knowledge.Service
+	codeKB        *webuddykb.Service
+	notifications *notificationHandlers
 }
 
 const collabMaxSource = 15 << 20
@@ -151,7 +152,7 @@ func (h *collabHandlers) syncState(c *gin.Context) {
 	sort.Slice(topics, func(i, j int) bool { return topics[i].ID < topics[j].ID })
 	digest := sha1.New()
 	for _, t := range topics {
-		fmt.Fprintf(digest, "%s|%d|%d|%d|%d\n", t.ID, t.UpdatedAt.UnixNano(), t.LastActivityAt.UnixNano(), t.SourceCount, t.EntryCount)
+		fmt.Fprintf(digest, "%s|%d|%d|%d|%d|%d|%d\n", t.ID, t.UpdatedAt.UnixNano(), t.LastActivityAt.UnixNano(), t.SourceCount, t.EntryCount, t.ContextVersion, t.ActiveRound)
 	}
 	rev := fmt.Sprintf("v2-%x", digest.Sum(nil))
 	tag := fmt.Sprintf("%q", rev)
@@ -206,7 +207,9 @@ func (h *collabHandlers) detail(c *gin.Context) {
 	t.EntryCount = int64(len(entries))
 	t.SourceCount = int64(len(sources))
 	collabSourcesURL(sources)
-	c.JSON(200, gin.H{"topic": t, "sources": sources, "entries": entries})
+	resp := gin.H{"topic": t, "sources": sources, "entries": entries}
+	h.enrichTopicDetail(c, t, entries, resp)
+	c.JSON(200, resp)
 }
 
 // ListCollabEntries returns oldest first. A decision closes earlier objections.
@@ -228,15 +231,20 @@ func collabConsensus(t domain.CollabTopic, entries []domain.CollabEntry) (decisi
 }
 
 type collabTopicInput struct {
-	Title             *string `json:"title"`
-	Status            *string `json:"status"`
-	DocMarkdown       *string `json:"docMarkdown"`
-	BaseBranch        *string `json:"baseBranch"`
-	HeadCommitSHA     *string `json:"headCommitSha"`
-	ProjectID         *string `json:"projectId"`
-	RepositoryID      *string `json:"repositoryId"`
-	MetricsJSON       *string `json:"metricsJson"`
-	ExpectedUpdatedAt *string `json:"expectedUpdatedAt"`
+	Title                  *string `json:"title"`
+	Status                 *string `json:"status"`
+	DocMarkdown            *string `json:"docMarkdown"`
+	BaseBranch             *string `json:"baseBranch"`
+	HeadCommitSHA          *string `json:"headCommitSha"`
+	ProjectID              *string `json:"projectId"`
+	RepositoryID           *string `json:"repositoryId"`
+	MetricsJSON            *string `json:"metricsJson"`
+	AcceptanceCriteria     *string `json:"acceptanceCriteria"`
+	VerifyCmd              *string `json:"verifyCmd"`
+	MaxAttempts            *int    `json:"maxAttempts"`
+	MaxDurationSec         *int    `json:"maxDurationSec"`
+	ExpectedUpdatedAt      *string `json:"expectedUpdatedAt"`
+	ExpectedContextVersion *int    `json:"expectedContextVersion"`
 }
 
 func (h *collabHandlers) saveTopic(c *gin.Context) {
@@ -254,7 +262,7 @@ func (h *collabHandlers) saveTopic(c *gin.Context) {
 		collabError(c, 400, err)
 		return
 	}
-	if in.ProjectID != nil && !h.requireProjectWriter(c, *in.ProjectID) {
+	if in.ProjectID != nil && strings.TrimSpace(*in.ProjectID) != "" && !h.requireProjectWriter(c, strings.TrimSpace(*in.ProjectID)) {
 		return
 	}
 	actor := h.actor(c)
@@ -262,10 +270,16 @@ func (h *collabHandlers) saveTopic(c *gin.Context) {
 		for _, p := range []struct {
 			dst *string
 			src *string
-		}{{&t.Title, in.Title}, {&t.Status, in.Status}, {&t.DocMarkdown, in.DocMarkdown}, {&t.BaseBranch, in.BaseBranch}, {&t.HeadCommitSHA, in.HeadCommitSHA}, {&t.ProjectID, in.ProjectID}, {&t.RepositoryID, in.RepositoryID}, {&t.MetricsJSON, in.MetricsJSON}} {
+		}{{&t.Title, in.Title}, {&t.Status, in.Status}, {&t.DocMarkdown, in.DocMarkdown}, {&t.BaseBranch, in.BaseBranch}, {&t.HeadCommitSHA, in.HeadCommitSHA}, {&t.ProjectID, in.ProjectID}, {&t.RepositoryID, in.RepositoryID}, {&t.MetricsJSON, in.MetricsJSON}, {&t.AcceptanceCriteria, in.AcceptanceCriteria}, {&t.VerifyCmd, in.VerifyCmd}} {
 			if p.src != nil {
 				*p.dst = *p.src
 			}
+		}
+		if in.MaxAttempts != nil && *in.MaxAttempts >= 0 {
+			t.MaxAttempts = min(*in.MaxAttempts, 10)
+		}
+		if in.MaxDurationSec != nil && *in.MaxDurationSec >= 0 {
+			t.MaxDurationSec = min(*in.MaxDurationSec, 14400)
 		}
 		t.Title = strings.TrimSpace(t.Title)
 		if t.Title == "" || (t.Status != "draft" && t.Status != "active" && t.Status != "resolved") {
@@ -283,6 +297,12 @@ func (h *collabHandlers) saveTopic(c *gin.Context) {
 		}
 		t.ID = "ct_" + uuid.NewString()
 		t.Slug = t.ID
+		t.ContextVersion = 1
+		if t.ProjectID != "" && strings.TrimSpace(t.RepositoryID) == "" {
+			if proj, ok := h.repo.Project(t.ProjectID); ok && strings.TrimSpace(proj.DefaultRepositoryID) != "" {
+				t.RepositoryID = strings.TrimSpace(proj.DefaultRepositoryID)
+			}
+		}
 		t.DocRepoPath = ".webuddy/topics/" + t.Slug + "/doc.md"
 		t.CreatedBy = t.UpdatedBy
 		t, err = h.repo.CreateCollabTopic(t)
@@ -295,8 +315,18 @@ func (h *collabHandlers) saveTopic(c *gin.Context) {
 					return &deliveryError{status: 409, message: "文档已被其他协作者更新，请刷新后再保存", code: "topic_conflict", current: &fresh}
 				}
 			}
+			if in.ExpectedContextVersion != nil && *in.ExpectedContextVersion > 0 && fresh.ContextVersion > 0 && fresh.ContextVersion != *in.ExpectedContextVersion {
+				return &deliveryError{status: 409, message: "文档版本已更新，请刷新后再保存", code: "topic_conflict", current: &fresh}
+			}
+			prevDoc, prevTitle, prevCriteria, prevVerify := fresh.DocMarkdown, fresh.Title, fresh.AcceptanceCriteria, fresh.VerifyCmd
 			if err := apply(&fresh); err != nil {
 				return err
+			}
+			if fresh.ContextVersion <= 0 {
+				fresh.ContextVersion = 1
+			}
+			if fresh.DocMarkdown != prevDoc || fresh.Title != prevTitle || fresh.AcceptanceCriteria != prevCriteria || fresh.VerifyCmd != prevVerify {
+				fresh.ContextVersion++
 			}
 			var updateErr error
 			t, updateErr = tx.UpdateCollabTopic(fresh)
@@ -765,6 +795,12 @@ func (h *collabHandlers) editEntry(c *gin.Context) {
 		return
 	}
 	b := domain.BuildCollabDropBundle(t, &e, sources)
+	rules, conflicts := h.resolveEffectiveRules(t, e.Summary+"\n"+e.BodyMarkdown, 5)
+	if len(rules) > 0 || len(conflicts) > 0 {
+		b.Rules = rules
+		b.Conflicts = conflicts
+		b.PromptMarkdown += "\n" + formatCollabRulesSection(rules, conflicts)
+	}
 	c.JSON(200, gin.H{"bundle": b})
 }
 

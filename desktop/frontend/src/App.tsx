@@ -210,7 +210,8 @@ export default function App() {
       return;
     }
     try {
-      const res = await companionApi.startPTY({ worktreeId: currentWorktree.id, tool, cols: 110, rows: 32 });
+      const boundTopicId = currentWorktree.ticketId?.startsWith('ct_') ? currentWorktree.ticketId : undefined;
+      const res = await companionApi.startPTY({ worktreeId: currentWorktree.id, tool, topicId: boundTopicId, cols: 110, rows: 32 });
       if (sessions.length >= layoutCount && layoutCount < 4) {
         setLayoutCount(layoutCount === 1 ? 2 : 4);
       }

@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -28,29 +29,38 @@ type loopDiskState struct {
 type CollabLoopState struct {
 	baseline *RunBaseline
 
-	ID                     string    `json:"id"`
-	TopicID                string    `json:"topicId"`
-	RequestID              string    `json:"requestId"`
-	LeaseID                string    `json:"leaseId"`
-	WorkspacePath          string    `json:"workspacePath"`
-	WorktreeID             string    `json:"worktreeId"`
-	Tool                   string    `json:"tool"`
-	ThreadID               string    `json:"threadId"`
-	GoalPrompt             string    `json:"goalPrompt"`
-	VerifyCmd              string    `json:"verifyCmd"`
-	RequireHumanAcceptance bool      `json:"requireHumanAcceptance"`
-	Status                 string    `json:"status"`
-	Attempt                int       `json:"attempt"`
-	MaxAttempts            int       `json:"maxAttempts"`
-	MaxDurationSec         int       `json:"maxDurationSec"`
-	ExecutionOutput        string    `json:"executionOutput,omitempty"`
-	LastEvidence           string    `json:"lastEvidence"`
-	LastError              string    `json:"lastError"`
-	HumanQuestion          string    `json:"humanQuestion"`
-	PendingFeedback        []string  `json:"pendingFeedback"`
-	StartedAt              time.Time `json:"startedAt"`
-	UpdatedAt              time.Time `json:"updatedAt"`
-	Requests               []string  `json:"requests,omitempty"`
+	ID                     string                 `json:"id"`
+	TopicID                string                 `json:"topicId"`
+	RequestID              string                 `json:"requestId"`
+	LeaseID                string                 `json:"leaseId"`
+	DeviceID               string                 `json:"deviceId,omitempty"`
+	CommandID              string                 `json:"commandId,omitempty"`
+	LinkedIssueID          string                 `json:"linkedIssueId,omitempty"`
+	Round                  int                    `json:"round,omitempty"`
+	ContextVersion         int                    `json:"contextVersion,omitempty"`
+	RuleRefs               []domain.CollabRuleRef `json:"ruleRefs,omitempty"`
+	WorkspacePath          string                 `json:"workspacePath"`
+	WorktreeID             string                 `json:"worktreeId"`
+	Tool                   string                 `json:"tool"`
+	ThreadID               string                 `json:"threadId"`
+	GoalPrompt             string                 `json:"goalPrompt"`
+	VerifyCmd              string                 `json:"verifyCmd"`
+	RequireHumanAcceptance bool                   `json:"requireHumanAcceptance"`
+	Status                 string                 `json:"status"`
+	Attempt                int                    `json:"attempt"`
+	MaxAttempts            int                    `json:"maxAttempts"`
+	MaxDurationSec         int                    `json:"maxDurationSec"`
+	ExecutionOutput        string                 `json:"executionOutput,omitempty"`
+	LastEvidence           string                 `json:"lastEvidence"`
+	LastError              string                 `json:"lastError"`
+	WaitReason             string                 `json:"waitReason,omitempty"`
+	QuestionID             string                 `json:"questionId,omitempty"`
+	HumanQuestion          string                 `json:"humanQuestion"`
+	PendingFeedback        []string               `json:"pendingFeedback"`
+	PendingSyncCount       int                    `json:"pendingSyncCount,omitempty"`
+	StartedAt              time.Time              `json:"startedAt"`
+	UpdatedAt              time.Time              `json:"updatedAt"`
+	Requests               []string               `json:"requests,omitempty"`
 }
 
 func (s CollabLoopState) active() bool {
@@ -100,6 +110,7 @@ type CollabLoops struct {
 	states      []CollabLoopState
 	workers     map[string]context.CancelFunc
 	run, verify loopAction
+	skipPreflight bool
 }
 
 func newCollabLoops(s *Service) *CollabLoops {
@@ -121,12 +132,38 @@ func (l *CollabLoops) find(topic, request string) CollabLoopState {
 
 func (l *CollabLoops) Get(topic string) *CollabLoopState {
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	s := l.find(topic, "")
+	l.mu.Unlock()
 	if s.ID == "" {
 		return nil
 	}
+	if l.svc != nil && l.svc.Outbox != nil {
+		s.PendingSyncCount = l.svc.Outbox.PendingCount(topic)
+	}
 	return &s
+}
+
+func (l *CollabLoops) ActiveCount() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	n := 0
+	for _, s := range l.states {
+		if s.active() && l.find(s.TopicID, "").ID == s.ID {
+			n++
+		}
+	}
+	return n
+}
+
+func (l *CollabLoops) NeedsSyncPoll() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, s := range l.states {
+		if l.find(s.TopicID, "").ID == s.ID && (s.active() || s.Status == "waiting_human") {
+			return true
+		}
+	}
+	return false
 }
 
 func (l *CollabLoops) save(s *CollabLoopState) error {
@@ -197,6 +234,7 @@ func (l *CollabLoops) RecoverLoops(ctx context.Context) error {
 		states[i].baseline = rec.Baseline
 	}
 	l.states = states
+	var toReport []CollabLoopState
 	for _, s := range states {
 		if !s.active() || l.find(s.TopicID, "").ID != s.ID {
 			continue
@@ -215,9 +253,19 @@ func (l *CollabLoops) RecoverLoops(ctx context.Context) error {
 		if s.active() {
 			l.schedule(s)
 		} else {
-			go l.report(ctx, s)
+			toReport = append(toReport, s)
 		}
 	}
+	l.mu.Unlock()
+	for _, s := range toReport {
+		l.report(ctx, s)
+	}
+	if l.svc != nil && l.svc.Outbox != nil && l.svc.Outbox.PendingCount("") > 0 {
+		flushCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		l.svc.Outbox.Flush(flushCtx)
+		cancel()
+	}
+	l.mu.Lock()
 	return nil
 }
 
@@ -254,8 +302,14 @@ func (l *CollabLoops) StartLoop(s CollabLoopState) (CollabLoopState, error) {
 }
 
 func (l *CollabLoops) enqueue(s CollabLoopState) (CollabLoopState, error) {
+	if s.DeviceID == "" && l.svc != nil {
+		s.DeviceID, _ = l.svc.DeviceIdentity()
+	}
+	if s.Round <= 0 {
+		s.Round = 1
+	}
 	s.Status, s.LeaseID, s.StartedAt = "queued", rand.Text(), time.Now().UTC()
-	s.Attempt, s.LastError, s.HumanQuestion = 0, "", ""
+	s.Attempt, s.LastError, s.HumanQuestion, s.WaitReason, s.QuestionID = 0, "", "", "", ""
 	s.baseline, s.ExecutionOutput, s.LastEvidence = nil, "", ""
 	if err := l.save(&s); err != nil {
 		return s, err
@@ -281,6 +335,9 @@ func (l *CollabLoops) CancelLoop(topic string) (CollabLoopState, error) {
 	}
 	if cancel := l.workers[topic]; cancel != nil {
 		cancel()
+	}
+	if l.svc != nil && l.svc.Outbox != nil {
+		l.enqueueStatusEvent(context.Background(), s, "cancelled", "cancel:"+s.ID+":"+s.UpdatedAt.Format(time.RFC3339Nano))
 	}
 	return s, nil
 }
@@ -374,6 +431,23 @@ func (l *CollabLoops) advance(parent context.Context, initial CollabLoopState) e
 			}
 			return err
 		}
+		if s.Attempt == 1 && !l.skipPreflight && reflect.ValueOf(l.run).Pointer() == reflect.ValueOf(runLoop).Pointer() {
+			if pfErr := PreflightLoop(s); pfErr != nil {
+				reason := "missing_tool"
+				if strings.Contains(pfErr.Error(), "验证命令") {
+					reason = "missing_verify_tool"
+				}
+				s, err = transition(func(s *CollabLoopState) {
+					s.LastError = pfErr.Error()
+					s.WaitReason = reason
+					s.wait(pfErr.Error())
+				})
+				if err == nil && s.ID != "" {
+					l.report(parent, s)
+				}
+				return err
+			}
+		}
 		if s.Attempt == 1 {
 			base := CaptureWorkspaceBaseline(s.WorkspacePath)
 			s, err = transition(func(s *CollabLoopState) { s.baseline = base })
@@ -424,21 +498,27 @@ func (l *CollabLoops) advance(parent context.Context, initial CollabLoopState) e
 		}
 		switch {
 		case ctx.Err() != nil:
+			s.WaitReason = "timeout"
 			s.wait("已达到执行时间上限")
 		case errors.Is(failure, errLoopDecision) || requiresDecision.MatchString(s.LastError):
+			s.WaitReason = "decision_required"
 			s.wait("工具需要人工确认，请查看本机执行记录")
 		case errors.Is(failure, exec.ErrNotFound) || strings.Contains(s.LastError, "CLI not found on PATH"):
+			s.WaitReason = "missing_tool"
 			s.wait("本机缺少所需命令，请确认执行工具和 PATH")
 		case failure == nil && len(s.PendingFeedback) == 0:
 			verified = true
 			s.Status = "done"
 			if s.RequireHumanAcceptance {
 				s.Status = "waiting_human"
+				s.WaitReason = "acceptance_required"
 				s.HumanQuestion = "验证通过，请议题负责人核对本轮交付与目标，确认验收或提出修改意见。"
 			}
 		case s.Attempt >= s.MaxAttempts:
+			s.WaitReason = "budget_exhausted"
 			s.wait(fmt.Sprintf("已用完 %d 轮执行预算", s.MaxAttempts))
 		case failure != nil && previous == s.LastError:
+			s.WaitReason = "repeated_error"
 			s.wait("连续两轮出现相同错误，请检查本机验证记录")
 		default:
 			s.Status = "queued"
@@ -510,7 +590,28 @@ func verifyLoop(ctx context.Context, s CollabLoopState) (string, error) {
 func (l *CollabLoops) dispatch(ctx context.Context, s CollabLoopState) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	data := map[string]any{"topicId": s.TopicID, "requestId": fmt.Sprintf("%s-%d", s.LeaseID, s.Attempt), "instanceId": s.ID, "threadId": s.ThreadID, "builderModel": s.Tool, "verdict": "running"}
+	deviceID, deviceName := s.DeviceID, ""
+	if l.svc != nil {
+		id, name := l.svc.DeviceIdentity()
+		if deviceID == "" {
+			deviceID = id
+		}
+		deviceName = name
+	}
+	data := map[string]any{
+		"topicId":          s.TopicID,
+		"requestId":        fmt.Sprintf("%s-%d", s.LeaseID, s.Attempt),
+		"instanceId":       s.ID,
+		"leaseId":          s.LeaseID,
+		"round":            s.Round,
+		"targetDevice":     deviceID,
+		"targetDeviceName": deviceName,
+		"threadId":         s.ThreadID,
+		"builderModel":     s.Tool,
+		"contextVersion":   s.ContextVersion,
+		"status":           "running",
+		"verdict":          "running",
+	}
 	api := l.svc.API()
 	err := api.postJSON(ctx, "/api/collab/rstack-dispatch", data, nil)
 	var status *HTTPStatusError
@@ -522,8 +623,40 @@ func (l *CollabLoops) dispatch(ctx context.Context, s CollabLoopState) {
 	}
 }
 
+func (l *CollabLoops) enqueueStatusEvent(ctx context.Context, s CollabLoopState, status, eventID string) {
+	if l.svc == nil || l.svc.Outbox == nil {
+		return
+	}
+	devID, devName := l.svc.DeviceIdentity()
+	if s.DeviceID != "" {
+		devID = s.DeviceID
+	}
+	payload, _ := json.Marshal(map[string]any{
+		"eventId":        eventID,
+		"kind":           "status",
+		"deviceId":       devID,
+		"deviceName":     devName,
+		"runId":          s.ID,
+		"leaseId":        s.LeaseID,
+		"round":          s.Round,
+		"attempt":        s.Attempt,
+		"tool":           s.Tool,
+		"source":         "loop",
+		"status":         status,
+		"contextVersion": s.ContextVersion,
+		"error":          s.LastError,
+	})
+	_ = l.svc.Outbox.Enqueue(OutboxEvent{
+		ID:       eventID,
+		TopicID:  s.TopicID,
+		Endpoint: collabAPIPath(s.TopicID) + "/loop-events",
+		Payload:  payload,
+	})
+	l.svc.Outbox.Flush(ctx)
+}
+
 func (l *CollabLoops) report(ctx context.Context, s CollabLoopState) {
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	e := domain.CollabEntry{Kind: "ai_session", AuthorKind: "ai", AgentName: s.Tool, Summary: fmt.Sprintf("第 %d 轮验证通过", s.Attempt), BodyMarkdown: "验证已通过，详细证据保存在本机 Loop 记录中。"}
 	if s.VerifyCmd == "" {
@@ -539,6 +672,52 @@ func (l *CollabLoops) report(ctx context.Context, s CollabLoopState) {
 		e.Stance = "question"
 		e.Summary = s.HumanQuestion
 		e.BodyMarkdown = s.HumanQuestion
+	}
+	if l.svc != nil && l.svc.Outbox != nil && (s.HumanQuestion != "" || s.Status == "failed") {
+		devID, devName := l.svc.DeviceIdentity()
+		if s.DeviceID != "" {
+			devID = s.DeviceID
+		}
+		eventID := fmt.Sprintf("loop:%s:report:%d:%s", s.ID, s.Attempt, s.UpdatedAt.Format("20060102T150405.000Z"))
+		kind := "status"
+		qid := ""
+		if s.HumanQuestion != "" {
+			kind = "question"
+			qid = fmt.Sprintf("q_%s_%d_%d", s.ID, s.Round, s.Attempt)
+		}
+		evBody := map[string]any{
+			"eventId":        eventID,
+			"kind":           kind,
+			"stance":         e.Stance,
+			"deviceId":       devID,
+			"deviceName":     devName,
+			"runId":          s.ID,
+			"leaseId":        s.LeaseID,
+			"round":          s.Round,
+			"attempt":        s.Attempt,
+			"tool":           s.Tool,
+			"source":         "loop",
+			"status":         s.Status,
+			"contextVersion": s.ContextVersion,
+			"summary":        e.Summary,
+			"detail":         e.BodyMarkdown,
+			"error":          s.LastError,
+			"reason":         s.WaitReason,
+			"questionId":     qid,
+			"question":       s.HumanQuestion,
+		}
+		raw, _ := json.Marshal(evBody)
+		fb, _ := json.Marshal(e)
+		_ = l.svc.Outbox.Enqueue(OutboxEvent{
+			ID:           eventID,
+			TopicID:      s.TopicID,
+			Endpoint:     collabAPIPath(s.TopicID) + "/loop-events",
+			Payload:      raw,
+			FallbackPath: collabAPIPath(s.TopicID) + "/entries",
+			FallbackBody: fb,
+		})
+		l.svc.Outbox.Flush(ctx)
+		return
 	}
 	if _, err := l.svc.API().CreateCollabEntry(ctx, s.TopicID, e); err != nil {
 		log.Printf("collab loop %s receipt: %v", s.ID, err)
@@ -561,7 +740,63 @@ func (l *CollabLoops) receipt(ctx context.Context, s CollabLoopState, files []Ou
 	if strings.TrimSpace(s.VerifyCmd) != "" {
 		check = "验证命令"
 	}
-	o := TaskOutcome{TopicID: s.TopicID, RunID: s.ID, EventID: "loop:" + lease + ":verified", Source: "loop", Status: "review", Summary: summary, Files: files, Checks: []OutcomeCheck{{Name: check, Status: "passed"}}, Question: s.HumanQuestion}
+	eventID := "loop:" + lease + ":verified"
+	if l.svc != nil && l.svc.Outbox != nil {
+		devID, devName := l.svc.DeviceIdentity()
+		if s.DeviceID != "" {
+			devID = s.DeviceID
+		}
+		commitRef := ""
+		if out, err := gitOutput(ctx, s.WorkspacePath, "rev-parse", "--short", "HEAD"); err == nil {
+			commitRef = strings.TrimSpace(out)
+		}
+		artifacts := make([]domain.DeliveryArtifact, 0, len(files))
+		for _, f := range files {
+			artifacts = append(artifacts, domain.DeliveryArtifact{Path: f.Path, Change: f.Change, Evidence: f.Evidence})
+		}
+		evBody := map[string]any{
+			"eventId":                eventID,
+			"kind":                   "outcome",
+			"deviceId":               devID,
+			"deviceName":             devName,
+			"runId":                  s.ID,
+			"leaseId":                lease,
+			"round":                  s.Round,
+			"attempt":                s.Attempt,
+			"tool":                   s.Tool,
+			"threadId":               s.ThreadID,
+			"source":                 "loop",
+			"status":                 "review",
+			"contextVersion":         s.ContextVersion,
+			"commitOrRef":            commitRef,
+			"targetEnv":              domain.DeliveryEnvLocalSample,
+			"summary":                summary,
+			"detail":                 strings.TrimSpace(detail),
+			"requireHumanAcceptance": s.RequireHumanAcceptance,
+			"question":               s.HumanQuestion,
+			"questionId":             func() string { if s.HumanQuestion != "" { return fmt.Sprintf("q_%s_accept", lease) }; return "" }(),
+			"reason":                 s.WaitReason,
+			"stance":                 func() string { if s.HumanQuestion != "" { return "question" }; return "" }(),
+			"files":                  artifacts,
+			"checks":                 []domain.DeliveryCheck{{Name: check, Status: "passed"}},
+			"appliedRules":           s.RuleRefs,
+		}
+		raw, _ := json.Marshal(evBody)
+		o := TaskOutcome{TopicID: s.TopicID, RunID: s.ID, EventID: eventID, Source: "loop", Status: "review", Summary: summary, Files: files, Checks: []OutcomeCheck{{Name: check, Status: "passed"}}, Question: s.HumanQuestion}
+		oMeta, _ := json.Marshal(o)
+		fb, _ := json.Marshal(domain.CollabEntry{Kind: "fix_receipt", AuthorKind: "ai", AgentName: s.Tool, CommitSHA: commitRef, Summary: summary, BodyMarkdown: strings.TrimSpace(detail), MetaJSON: string(oMeta)})
+		_ = l.svc.Outbox.Enqueue(OutboxEvent{
+			ID:           eventID,
+			TopicID:      s.TopicID,
+			Endpoint:     collabAPIPath(s.TopicID) + "/loop-events",
+			Payload:      raw,
+			FallbackPath: collabAPIPath(s.TopicID) + "/entries",
+			FallbackBody: fb,
+		})
+		l.svc.Outbox.Flush(ctx)
+		return
+	}
+	o := TaskOutcome{TopicID: s.TopicID, RunID: s.ID, EventID: eventID, Source: "loop", Status: "review", Summary: summary, Files: files, Checks: []OutcomeCheck{{Name: check, Status: "passed"}}, Question: s.HumanQuestion}
 	l.svc.postOutcome(ctx, s.Tool, o, strings.TrimSpace(detail))
 	if s.HumanQuestion != "" {
 		l.report(ctx, s)

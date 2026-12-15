@@ -45,11 +45,34 @@ func IsValidAcceptanceStage(v string) bool {
 	return false
 }
 
+type DeliveryArtifact struct {
+	Path     string `json:"path"`
+	Change   string `json:"change,omitempty"`
+	Evidence string `json:"evidence,omitempty"`
+	URL      string `json:"url,omitempty"`
+}
+
+type DeliveryCheck struct {
+	Name    string `json:"name"`
+	Status  string `json:"status"` // passed | failed | skipped
+	Summary string `json:"summary,omitempty"`
+}
+
 // DeliveryCandidate is a concrete artifact/version offered for verification & acceptance.
 type DeliveryCandidate struct {
-	RequestID                string    `json:"requestId,omitempty"`
-	RecordedBy               string    `json:"recordedBy,omitempty"`
-	ID                       string    `json:"id"`
+	RequestID                string             `json:"requestId,omitempty"`
+	RecordedBy               string             `json:"recordedBy,omitempty"`
+	RunID                    string             `json:"runId,omitempty"`
+	LeaseID                  string             `json:"leaseId,omitempty"`
+	Round                    int                `json:"round,omitempty"`
+	EventID                  string             `json:"eventId,omitempty"`
+	ContextVersion           int                `json:"contextVersion,omitempty"`
+	SourceKind               string             `json:"sourceKind,omitempty"` // loop_verified | pty | manual
+	EvidenceComplete         bool               `json:"evidenceComplete,omitempty"`
+	Artifacts                []DeliveryArtifact `json:"artifacts,omitempty"`
+	Checks                   []DeliveryCheck    `json:"checks,omitempty"`
+	AppliedRules             []CollabRuleRef    `json:"appliedRules,omitempty"`
+	ID                       string             `json:"id"`
 	VersionLabel             string    `json:"versionLabel"`                // e.g. V1, V2, V3
 	CommitOrRef              string    `json:"commitOrRef"`                 // commit SHA, tag, PR ref, or package ref
 	ReviewID                 string    `json:"reviewId,omitempty"`          // optional link to CodeReviewRecord.ID

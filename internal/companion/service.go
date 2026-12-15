@@ -59,6 +59,7 @@ type Service struct {
 	Worktrees     *WorktreeManager
 	PTYs          *PTYManager
 	Loops         *CollabLoops
+	Outbox        *CollabOutbox
 	Runner        *RunnerBridge
 	syncer        *syncCoordinator
 }
@@ -77,6 +78,7 @@ func NewService(cfg Config) (*Service, error) {
 		Runner:    NewRunnerBridge(),
 		syncer:    &syncCoordinator{},
 	}
+	svc.Outbox = newCollabOutbox(svc)
 	svc.Loops = newCollabLoops(svc)
 	svc.PTYs.OnSessionExit = func(id, worktree string, code int) {
 		// Snapshot before waking a worker that may change the same files.

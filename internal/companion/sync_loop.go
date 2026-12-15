@@ -151,18 +151,30 @@ func (s *Service) StartBackgroundSync(ctx context.Context) {
 			return
 		case <-time.After(2 * time.Second):
 			probeCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+			_ = s.SendDeviceHeartbeat(probeCtx)
 			s.pollSyncOnce(probeCtx)
+			s.PollCollabCommands(probeCtx)
 			cancel()
 		}
 		ticker := time.NewTicker(30 * time.Second)
+		cmdTicker := time.NewTicker(5 * time.Second)
 		defer ticker.Stop()
+		defer cmdTicker.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
+			case <-cmdTicker.C:
+				if (s.Loops != nil && s.Loops.NeedsSyncPoll()) || (s.Outbox != nil && s.Outbox.PendingCount("") > 0) {
+					cmdCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+					s.PollCollabCommands(cmdCtx)
+					cancel()
+				}
 			case <-ticker.C:
 				probeCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+				_ = s.SendDeviceHeartbeat(probeCtx)
 				s.pollSyncOnce(probeCtx)
+				s.PollCollabCommands(probeCtx)
 				cancel()
 			}
 		}

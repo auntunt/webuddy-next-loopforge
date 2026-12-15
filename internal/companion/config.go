@@ -33,6 +33,8 @@ type RunnerSettings struct {
 // Config stores local Webuddy Companion settings persisted in ~/.webuddy-companion/config.json.
 type Config struct {
 	envOverrides    map[string]string `json:"-"`
+	DeviceID        string            `json:"deviceId,omitempty"`
+	DeviceName      string            `json:"deviceName,omitempty"`
 	GitKBRepoURL    string            `json:"gitKbRepoUrl,omitempty"`
 	GitKBBranch     string            `json:"gitKbBranch,omitempty"`
 	GitKBLocalPath  string            `json:"gitKbLocalPath,omitempty"`

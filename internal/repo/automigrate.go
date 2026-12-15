@@ -105,7 +105,7 @@ func widenMySQLTextColumns(db *gorm.DB) error {
 
 func needsUTF8MB4Table(model any) bool {
 	switch model.(type) {
-	case domain.BotInteraction, runArtifactRow, collabTopicRow, collabSourceRow, collabEntryRow, collabDispatchRunRow, collabInterventionRow:
+	case domain.BotInteraction, runArtifactRow, collabTopicRow, collabSourceRow, collabEntryRow, collabDispatchRunRow, collabInterventionRow, collabDeviceRow, collabCommandRow:
 		return true
 	}
 	return false

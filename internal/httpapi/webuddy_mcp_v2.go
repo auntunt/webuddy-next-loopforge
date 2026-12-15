@@ -1796,15 +1796,20 @@ func (h *webuddyMCPv2Handlers) dispatchTool(
 		}
 		tid := defaultTenantStore.projectTenant(tgt.ProjectID)
 		var sharedNotes []map[string]any
-		for _, item := range defaultSharedKBStore.list(tid, tgt.ProjectID, query) {
+		for _, item := range defaultSharedKBStore.listForProject(tid, tgt.ProjectID, query, "") {
 			if len(sharedNotes) >= 6 {
 				break
 			}
 			sharedNotes = append(sharedNotes, map[string]any{
-				"id":         item.ID,
-				"title":      item.Title,
-				"sourceType": item.SourceType,
-				"summary":    truncateRunes(firstNonEmpty(item.Summary, item.Content), 300),
+				"id":              item.ID,
+				"title":           item.Title,
+				"version":         max(1, item.Version),
+				"scope":           effectiveSharedKBScope(item),
+				"sourceType":      item.SourceType,
+				"sourceProjectId": item.SourceProjectID,
+				"approved":        isSharedKBApproved(item),
+				"acceptanceCheck": item.AcceptanceCheck,
+				"summary":         truncateRunes(firstNonEmpty(item.Summary, item.Content), 300),
 			})
 		}
 		var sops []map[string]any

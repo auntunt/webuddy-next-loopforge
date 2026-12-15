@@ -8,10 +8,22 @@ import (
 
 type CollabTopic struct {
 	LastActivityAt time.Time `json:"lastActivityAt,omitempty"`
-	ID             string    `json:"id"`
-	ProjectID      string    `json:"projectId"`
-	RepositoryID   string    `json:"repositoryId"`
-	Slug           string    `json:"slug"`
+	ID                 string    `json:"id"`
+	ProjectID          string    `json:"projectId"`
+	RepositoryID       string    `json:"repositoryId"`
+	LinkedIssueID      string    `json:"linkedIssueId,omitempty"`
+	ExecutorDeviceID   string    `json:"executorDeviceId,omitempty"`
+	ExecutorDeviceName string    `json:"executorDeviceName,omitempty"`
+	ExecutorTool       string    `json:"executorTool,omitempty"`
+	BoundWorkspaceID   string    `json:"boundWorkspaceId,omitempty"`
+	ActiveRunID        string    `json:"activeRunId,omitempty"`
+	ActiveRound        int       `json:"activeRound,omitempty"`
+	ContextVersion     int       `json:"contextVersion,omitempty"`
+	AcceptanceCriteria string    `json:"acceptanceCriteria,omitempty"`
+	VerifyCmd          string    `json:"verifyCmd,omitempty"`
+	MaxAttempts        int       `json:"maxAttempts,omitempty"`
+	MaxDurationSec     int       `json:"maxDurationSec,omitempty"`
+	Slug               string    `json:"slug"`
 	Title          string    `json:"title"`
 	Status         string    `json:"status"`
 	DocMarkdown    string    `json:"docMarkdown"`
@@ -48,10 +60,23 @@ type CollabSource struct {
 
 // CollabDispatchRun records rstack-inspired agent-lead handoff & heterogeneous review telemetry.
 type CollabDispatchRun struct {
-	RequestID    string `json:"requestId,omitempty"`
-	TargetDevice string `json:"targetDevice,omitempty"`
-	InstanceID   string `json:"instanceId,omitempty"`
-	ThreadID     string `json:"threadId,omitempty"`
+	RequestID             string           `json:"requestId,omitempty"`
+	TargetDevice          string           `json:"targetDevice,omitempty"`
+	TargetDeviceName      string           `json:"targetDeviceName,omitempty"`
+	InstanceID            string           `json:"instanceId,omitempty"`
+	LeaseID               string           `json:"leaseId,omitempty"`
+	ThreadID              string           `json:"threadId,omitempty"`
+	Round                 int              `json:"round,omitempty"`
+	Status                string           `json:"status,omitempty"` // queued | queued_for_device | running | verifying | waiting_human | done | failed | cancelled
+	ContextVersion        int              `json:"contextVersion,omitempty"`
+	AdoptedContextVersion int              `json:"adoptedContextVersion,omitempty"`
+	RuleRefsJSON          string           `json:"ruleRefsJson,omitempty"`
+	RuleRefs              []CollabRuleRef  `json:"ruleRefs,omitempty"`
+	CandidateID           string           `json:"candidateId,omitempty"`
+	LinkedIssueID         string           `json:"linkedIssueId,omitempty"`
+	Summary               string           `json:"summary,omitempty"`
+	LastError             string           `json:"lastError,omitempty"`
+	UpdatedAt             time.Time        `json:"updatedAt,omitempty"`
 
 	ID             string    `json:"id"`
 	TopicID        string    `json:"topicId"`
@@ -114,11 +139,112 @@ type CollabEntry struct {
 }
 
 type CollabDropBundle struct {
-	Topic          CollabTopic       `json:"topic"`
-	Entry          *CollabEntry      `json:"entry,omitempty"`
-	ActiveItems    []CollabAuditItem `json:"activeItems"`
-	Sources        []CollabSource    `json:"sources"`
-	PromptMarkdown string            `json:"promptMarkdown"`
+	Topic          CollabTopic          `json:"topic"`
+	Entry          *CollabEntry         `json:"entry,omitempty"`
+	ActiveItems    []CollabAuditItem    `json:"activeItems"`
+	Sources        []CollabSource       `json:"sources"`
+	Rules          []CollabRuleRef      `json:"rules,omitempty"`
+	Conflicts      []CollabRuleConflict `json:"conflicts,omitempty"`
+	PromptMarkdown string               `json:"promptMarkdown"`
+}
+
+// CollabRuleRef identifies a specific approved rule version frozen into an execution round.
+type CollabRuleRef struct {
+	ID              string `json:"id"`
+	Version         int    `json:"version"`
+	Scope           string `json:"scope"` // project | org
+	Title           string `json:"title"`
+	Content         string `json:"content,omitempty"`
+	AcceptanceCheck string `json:"acceptanceCheck,omitempty"`
+	SourceTopicID   string `json:"sourceTopicId,omitempty"`
+	SourceEntryID   string `json:"sourceEntryId,omitempty"`
+	ApprovedBy      string `json:"approvedBy,omitempty"`
+	ContentHash     string `json:"contentHash,omitempty"`
+}
+
+// CollabRuleConflict records two matched approved rules that appear to contradict each other.
+type CollabRuleConflict struct {
+	RuleAID string `json:"ruleAId"`
+	RuleBID string `json:"ruleBId"`
+	Reason  string `json:"reason"`
+	Note    string `json:"note,omitempty"`
+}
+
+// CollabLinkedIssue is a lightweight summary of the executable Issue bound to a topic.
+type CollabLinkedIssue struct {
+	ID     string `json:"id"`
+	Key    string `json:"key,omitempty"`
+	Number int    `json:"number,omitempty"`
+	Title  string `json:"title"`
+	Status string `json:"status"`
+	URL    string `json:"url"`
+}
+
+// CollabDevice records an authenticated Companion device owned by a user for execution binding.
+type CollabDevice struct {
+	ID          string    `json:"id"`
+	OwnerUserID int64     `json:"ownerUserId"`
+	OwnerName   string    `json:"ownerName"`
+	Name        string    `json:"name"`
+	OS          string    `json:"os"`
+	Arch        string    `json:"arch"`
+	ToolsJSON   string    `json:"toolsJson,omitempty"`
+	Tools       []string  `json:"tools,omitempty"`
+	Status      string    `json:"status"` // online | offline
+	LastSeenAt  time.Time `json:"lastSeenAt"`
+	CreatedAt   time.Time `json:"createdAt"`
+	UpdatedAt   time.Time `json:"updatedAt"`
+}
+
+// CollabCommand is a durable, claim-once cross-device instruction (start, continue, reply, cancel).
+type CollabCommand struct {
+	ID                    string     `json:"id"`
+	TopicID               string     `json:"topicId"`
+	RequestID             string     `json:"requestId"`
+	Kind                  string     `json:"kind"`   // start | continue | reply | cancel
+	Status                string     `json:"status"` // queued | claimed | applied | superseded | rejected
+	TargetDeviceID        string     `json:"targetDeviceId,omitempty"`
+	TargetRunID           string     `json:"targetRunId,omitempty"`
+	TargetRound           int        `json:"targetRound,omitempty"`
+	QuestionID            string     `json:"questionId,omitempty"`
+	CandidateID           string     `json:"candidateId,omitempty"`
+	ParentEntryID         string     `json:"parentEntryId,omitempty"`
+	Tool                  string     `json:"tool,omitempty"`
+	PayloadMarkdown       string     `json:"payloadMarkdown,omitempty"`
+	MetaJSON              string     `json:"metaJson,omitempty"`
+	CreatedBy             string     `json:"createdBy,omitempty"`
+	CreatedByUserID       int64      `json:"createdByUserId,omitempty"`
+	ClaimedByDeviceID     string     `json:"claimedByDeviceId,omitempty"`
+	ClaimedAt             *time.Time `json:"claimedAt,omitempty"`
+	AppliedAt             *time.Time `json:"appliedAt,omitempty"`
+	AppliedLeaseID        string     `json:"appliedLeaseId,omitempty"`
+	AppliedContextVersion int        `json:"appliedContextVersion,omitempty"`
+	RejectReason          string     `json:"rejectReason,omitempty"`
+	CreatedAt             time.Time  `json:"createdAt"`
+	UpdatedAt             time.Time  `json:"updatedAt"`
+}
+
+// CollabBlockingQuestion is stored inside a stance=="question" CollabEntry.MetaJSON.
+type CollabBlockingQuestion struct {
+	EventID           string   `json:"eventId,omitempty"`
+	QuestionID        string   `json:"questionId"`
+	RunID             string   `json:"runId,omitempty"`
+	LeaseID           string   `json:"leaseId,omitempty"`
+	Round             int      `json:"round,omitempty"`
+	Reason            string   `json:"reason,omitempty"` // decision_required | budget_exhausted | timeout | repeated_error | missing_tool | missing_verify_tool
+	Prompt            string   `json:"prompt"`
+	Options           []string `json:"options,omitempty"`
+	Impact            string   `json:"impact,omitempty"`
+	Assignee          string   `json:"assignee,omitempty"`
+	AllowedUserIDs    []int64  `json:"allowedUserIds,omitempty"`
+	Status            string   `json:"status"` // open | replied | resolved | closed
+	Reply             string   `json:"reply,omitempty"`
+	RepliedBy         string   `json:"repliedBy,omitempty"`
+	RepliedAt         string   `json:"repliedAt,omitempty"`
+	ReplyRequestID    string   `json:"replyRequestId,omitempty"`
+	CommandID         string   `json:"commandId,omitempty"`
+	ResumedLeaseID    string   `json:"resumedLeaseId,omitempty"`
+	AppliedAt         string   `json:"appliedAt,omitempty"`
 }
 
 // BuildCollabDropBundle is shared by the platform and the doc-only companion path.
