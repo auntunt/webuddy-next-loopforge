@@ -132,6 +132,34 @@ func detectActiveModel(id string) (string, bool) {
 			}
 		}
 		return model, proxied
+	case "kimi":
+		for _, rel := range []string{".kimi/config.toml", ".kimi-code/config.toml"} {
+			raw, err := os.ReadFile(filepath.Join(home, rel))
+			if err != nil {
+				continue
+			}
+			for _, line := range strings.Split(string(raw), "\n") {
+				trimmed := strings.TrimSpace(line)
+				if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+					continue
+				}
+				if strings.HasPrefix(trimmed, "[") {
+					break
+				}
+				k, v, ok := strings.Cut(trimmed, "=")
+				if !ok {
+					continue
+				}
+				key := strings.TrimSpace(k)
+				val := strings.Trim(strings.TrimSpace(v), `"'`)
+				if key == "default_model" || key == "model" {
+					if m := cleanRoutedModelName(val); m != "" {
+						return m, false
+					}
+				}
+			}
+		}
+		return "", false
 	}
 	return "", false
 }
@@ -150,7 +178,9 @@ func DiscoverTools() []ToolInfo {
 	tools := []ToolInfo{
 		probeCLI("claude", "Claude Code", ToolKindTUI, "claude"),
 		probeCLI("codex", "Codex CLI", ToolKindTUI, "codex"),
+		probeCLIAny("kimi", "Kimi Code", ToolKindTUI, "kimi", "kimi-code"),
 		probeCLI("gemini", "Gemini CLI", ToolKindTUI, "gemini"),
+		probeCLIAny("cursor-agent", "Cursor CLI", ToolKindTUI, "cursor-agent", "agent"),
 		probeCLI("opencode", "OpenCode", ToolKindTUI, "opencode"),
 		{
 			ID:        "shell",
@@ -190,7 +220,7 @@ func PreferredDefaultTUI(cfg Config, tools []ToolInfo) string {
 	if cfg.DefaultTUI != "" && avail[cfg.DefaultTUI] {
 		return cfg.DefaultTUI
 	}
-	for _, id := range []string{"claude", "codex", "gemini", "opencode", "shell"} {
+	for _, id := range []string{"claude", "codex", "kimi", "gemini", "cursor-agent", "opencode", "shell"} {
 		if avail[id] {
 			return id
 		}
@@ -519,13 +549,26 @@ func runOpenApp(ctx context.Context, appName, path string) error {
 }
 
 func probeCLI(id, name string, kind ToolKind, binName string) ToolInfo {
-	p := findBinary(binName)
+	return probeCLIAny(id, name, kind, binName)
+}
+
+func probeCLIAny(id, name string, kind ToolKind, binNames ...string) ToolInfo {
+	for _, binName := range binNames {
+		if p := findBinary(binName); p != "" {
+			return ToolInfo{
+				ID:        id,
+				Name:      name,
+				Kind:      kind,
+				Available: true,
+				Path:      p,
+			}
+		}
+	}
 	return ToolInfo{
 		ID:        id,
 		Name:      name,
 		Kind:      kind,
-		Available: p != "",
-		Path:      p,
+		Available: false,
 	}
 }
 
@@ -562,6 +605,9 @@ func findBinary(name string) string {
 		filepath.Join("/opt/homebrew/bin", name),
 		filepath.Join("/usr/local/bin", name),
 		expandHome(filepath.Join("~/.local/bin", name)),
+		expandHome(filepath.Join("~/.kimi-code/bin", name)),
+		expandHome(filepath.Join("~/.bun/bin", name)),
+		expandHome(filepath.Join("~/.npm-global/bin", name)),
 	}
 	if nvmMatches, err := filepath.Glob(expandHome("~/.nvm/versions/node/*/bin/" + name)); err == nil && len(nvmMatches) > 0 {
 		sort.Strings(nvmMatches)

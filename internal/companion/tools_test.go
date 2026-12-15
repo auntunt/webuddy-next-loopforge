@@ -79,3 +79,42 @@ func TestDetectActiveModelFromLocalConfigs(t *testing.T) {
 		t.Fatalf("codex got (%q, %v), want (gpt-6.3-astra, true)", codexModel, codexProxied)
 	}
 }
+
+func TestDiscoverToolsProbesKimiAndCursorAgentFromUserDirs(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("PATH", "")
+
+	kimiDir := filepath.Join(home, ".kimi-code", "bin")
+	localBin := filepath.Join(home, ".local", "bin")
+	if err := os.MkdirAll(kimiDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(localBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(kimiDir, "kimi"), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(localBin, "cursor-agent"), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(home, ".kimi"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, ".kimi", "config.toml"), []byte("default_model = \"kimi-code/k3.1-pro\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	tools := DiscoverTools()
+	byID := map[string]ToolInfo{}
+	for _, tool := range tools {
+		byID[tool.ID] = tool
+	}
+	if kimi, ok := byID["kimi"]; !ok || !kimi.Available || kimi.Kind != ToolKindTUI || kimi.ActiveModel != "k3.1-pro" {
+		t.Fatalf("unexpected kimi tool: %+v", kimi)
+	}
+	if cursorAgent, ok := byID["cursor-agent"]; !ok || !cursorAgent.Available || cursorAgent.Kind != ToolKindTUI {
+		t.Fatalf("unexpected cursor-agent tool: %+v", cursorAgent)
+	}
+}
