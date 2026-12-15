@@ -225,6 +225,7 @@ func (s *ramGovernanceStore) inboundSharedKBItems(targetTenantID, q, sourceType 
 	if len(inbound) == 0 {
 		return nil
 	}
+	now := time.Now().UTC()
 	seen := map[string]bool{}
 	var out []SharedKnowledgeItem
 	for _, sh := range inbound {
@@ -233,6 +234,9 @@ func (s *ramGovernanceStore) inboundSharedKBItems(targetTenantID, q, sourceType 
 		}
 		srcItems := defaultSharedKBStore.list(sh.SourceTenantID, q, sourceType)
 		for _, it := range srcItems {
+			if isSharedKBInactive(it, now) {
+				continue
+			}
 			if sh.ResourceType == "kb_item" && it.ID != sh.ResourceID {
 				continue
 			}

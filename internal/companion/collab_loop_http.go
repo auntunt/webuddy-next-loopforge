@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"agentflow/internal/domain"
@@ -19,7 +20,10 @@ type loopRequest struct {
 	Tool                   string                 `json:"tool"`
 	ThreadID               string                 `json:"threadId"`
 	GoalPrompt             string                 `json:"goalPrompt"`
+	BasePromptMarkdown     string                 `json:"basePromptMarkdown,omitempty"`
 	PromptMarkdown         string                 `json:"promptMarkdown"`
+	RulesMarkdown          string                 `json:"rulesMarkdown,omitempty"`
+	HasRules               bool                   `json:"hasRules,omitempty"`
 	VerifyCmd              string                 `json:"verifyCmd"`
 	RequireHumanAcceptance bool                   `json:"requireHumanAcceptance"`
 	MaxAttempts            int                    `json:"maxAttempts"`
@@ -35,9 +39,12 @@ type loopRequest struct {
 
 func (svc *Service) resolveLoop(ctx context.Context, id string, r loopRequest) (CollabLoopState, error) {
 	devID, _ := svc.DeviceIdentity()
-	s := CollabLoopState{TopicID: id, RequestID: r.RequestID, DeviceID: devID, CommandID: r.CommandID, Round: r.Round, ContextVersion: r.ContextVersion, LinkedIssueID: r.LinkedIssueID, RuleRefs: r.RuleRefs, WorkspacePath: strings.TrimSpace(r.WorkspacePath), WorktreeID: r.WorktreeID, Tool: r.Tool, ThreadID: r.ThreadID, GoalPrompt: r.GoalPrompt, VerifyCmd: r.VerifyCmd, RequireHumanAcceptance: r.RequireHumanAcceptance, MaxAttempts: r.MaxAttempts, MaxDurationSec: r.MaxDurationSec}
+	s := CollabLoopState{TopicID: id, RequestID: r.RequestID, DeviceID: devID, CommandID: r.CommandID, Round: r.Round, ContextVersion: r.ContextVersion, LinkedIssueID: r.LinkedIssueID, RuleRefs: r.RuleRefs, RulesMarkdown: r.RulesMarkdown, HasRules: r.HasRules, WorkspacePath: strings.TrimSpace(r.WorkspacePath), WorktreeID: r.WorktreeID, Tool: r.Tool, ThreadID: r.ThreadID, GoalPrompt: r.GoalPrompt, BaseGoalPrompt: r.BasePromptMarkdown, VerifyCmd: r.VerifyCmd, RequireHumanAcceptance: r.RequireHumanAcceptance, MaxAttempts: r.MaxAttempts, MaxDurationSec: r.MaxDurationSec}
 	if s.GoalPrompt == "" {
 		s.GoalPrompt = r.PromptMarkdown
+	}
+	if s.BaseGoalPrompt == "" && s.HasRules {
+		s.BaseGoalPrompt = stripBakedRulesSection(s.GoalPrompt)
 	}
 	if s.WorkspacePath == "" && r.WorktreeID != "" {
 		if wt, ok := svc.Worktrees.Get(r.WorktreeID); ok {
@@ -199,13 +206,20 @@ func (l *CollabLoops) ApplyRemoteCommand(ctx context.Context, cmd domain.CollabC
 		if err != nil {
 			return current, err
 		}
+		basePrompt := strings.TrimSpace(meta.BasePromptMarkdown)
+		if basePrompt == "" {
+			basePrompt = domain.BuildCollabDropBundle(d.Topic, nil, d.Sources).PromptMarkdown
+		}
 		seed, err = l.svc.resolveLoop(ctx, cmd.TopicID, loopRequest{
-			RequestID:      reqID,
-			Tool:           cmd.Tool,
-			GoalPrompt:     domain.BuildCollabDropBundle(d.Topic, nil, d.Sources).PromptMarkdown,
-			VerifyCmd:      meta.VerifyCmd,
-			ContextVersion: meta.ContextVersion,
-			RuleRefs:       meta.RuleRefs,
+			RequestID:          reqID,
+			Tool:               cmd.Tool,
+			GoalPrompt:         basePrompt,
+			BasePromptMarkdown: basePrompt,
+			RulesMarkdown:      meta.RulesMarkdown,
+			HasRules:           meta.HasRules,
+			VerifyCmd:          meta.VerifyCmd,
+			ContextVersion:     meta.ContextVersion,
+			RuleRefs:           meta.RuleRefs,
 		})
 		if err != nil {
 			return current, err
@@ -218,7 +232,7 @@ func (l *CollabLoops) ApplyRemoteCommand(ctx context.Context, cmd domain.CollabC
 	if cmd.Kind == "reply" && cmd.QuestionID != "" {
 		note = "人工答复（" + cmd.QuestionID + "）：" + note
 	}
-	if len(meta.RuleRefs) > 0 {
+	if !meta.HasRules && len(meta.RuleRefs) > 0 {
 		var rb strings.Builder
 		rb.WriteString("\n[生效规则引用]")
 		for _, r := range meta.RuleRefs {
@@ -238,8 +252,21 @@ func (l *CollabLoops) ApplyRemoteCommand(ctx context.Context, cmd domain.CollabC
 	if meta.ContextVersion > s.ContextVersion {
 		s.ContextVersion = meta.ContextVersion
 	}
-	if len(meta.RuleRefs) > 0 {
-		s.RuleRefs = meta.RuleRefs
+	if meta.HasRules {
+		// Replace rules completely (including empty list when all rules are revoked)
+		// and strip any legacy baked rule section from BaseGoalPrompt.
+		s.HasRules = true
+		s.RuleRefs = slices.Clone(meta.RuleRefs)
+		s.RulesMarkdown = meta.RulesMarkdown
+		if strings.TrimSpace(meta.BasePromptMarkdown) != "" {
+			s.BaseGoalPrompt = meta.BasePromptMarkdown
+		} else if strings.TrimSpace(s.BaseGoalPrompt) == "" {
+			s.BaseGoalPrompt = stripBakedRulesSection(s.GoalPrompt)
+		} else {
+			s.BaseGoalPrompt = stripBakedRulesSection(s.BaseGoalPrompt)
+		}
+	} else if len(meta.RuleRefs) > 0 {
+		s.RuleRefs = slices.Clone(meta.RuleRefs)
 	}
 	if strings.TrimSpace(meta.VerifyCmd) != "" {
 		s.VerifyCmd = strings.TrimSpace(meta.VerifyCmd)

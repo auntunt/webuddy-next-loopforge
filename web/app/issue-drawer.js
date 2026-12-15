@@ -7,15 +7,29 @@ function issueClarifying(id){
   const issue=(state.data.issues||[]).find(i=>i.id===id)||state.issueDetailData?.issue;
   return issue?.id===id&&issue?.clarification?.status==='analyzing';
 }
-function closeIssueDrawer(){
+function closeIssueDrawer(keepRoute=false){
   const id=state.issueDetailData?.issue?.id;
   const running=issueClarifying(id);
   state.drawerOpen=false;
   const d=$('#issueDetailDrawer');if(d){d.classList.remove('open');d.setAttribute('aria-hidden','true')}
-  try{
-    const u=new URL(location.href);
-    if(u.searchParams.has('issueId')){u.searchParams.delete('issueId');history.replaceState(null,'',u.pathname+u.search+u.hash)}
-  }catch(_){}
+  if(!keepRoute){
+    try{
+      const u=new URL(location.href);
+      let changed=false;
+      if(u.searchParams.has('issueId')){u.searchParams.delete('issueId');changed=true}
+      const qIdx=(u.hash||'').indexOf('?');
+      if(qIdx>=0){
+        const base=u.hash.slice(0,qIdx);
+        const hp=new URLSearchParams(u.hash.slice(qIdx+1));
+        if(hp.has('issueId')){
+          hp.delete('issueId');
+          u.hash=hp.toString()?`${base}?${hp.toString()}`:base;
+          changed=true;
+        }
+      }
+      if(changed)history.replaceState(null,'',u.pathname+u.search+u.hash);
+    }catch(_){}
+  }
   if(running)toast('澄清继续在后台进行');
 }
 let issueDetailReqSeq=0;

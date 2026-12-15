@@ -18,7 +18,7 @@ func (r *CollabRepo) SaveCollabTopicMetadata(v domain.CollabTopic) error {
 	if v.ContextVersion <= 0 {
 		v.ContextVersion = 1
 	}
-	return r.DB.Model(&collabTopicRow{}).Where("id = ?", v.ID).Updates(map[string]any{
+	return r.DB.Model(&collabTopicRow{}).Where("id = ?", v.ID).UpdateColumns(map[string]any{
 		"linked_issue_id":      v.LinkedIssueID,
 		"executor_device_id":   v.ExecutorDeviceID,
 		"executor_device_name": v.ExecutorDeviceName,
@@ -280,6 +280,15 @@ func (r *CollabRepo) SupersedeQueuedCollabCommands(topicID, oldDeviceID string) 
 		q = q.Where("target_device_id = ?", oldDeviceID)
 	}
 	return q.Updates(map[string]any{"status": "superseded", "updated_at": now}).Error
+}
+
+// SupersedeOtherDeviceCollabCommands supersedes any queued/claimed commands for
+// topicID that are not targeted at keepDeviceID (including unassigned ones).
+func (r *CollabRepo) SupersedeOtherDeviceCollabCommands(topicID, keepDeviceID string) error {
+	now := time.Now().UTC()
+	return r.DB.Model(&collabCommandRow{}).
+		Where("topic_id = ? AND status IN ? AND target_device_id <> ?", topicID, []string{"queued", "claimed"}, keepDeviceID).
+		Updates(map[string]any{"status": "superseded", "updated_at": now}).Error
 }
 
 // ClaimCollabCommands atomically transitions up to limit queued commands

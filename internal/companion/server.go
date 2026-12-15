@@ -355,13 +355,20 @@ func NewServer(svc *Service) http.Handler {
 		var body struct {
 			EntryID string `json:"entryId"`
 			loopRequest
-			Wake        bool  `json:"wake"`
-			SyncDoc     *bool `json:"syncDoc"`
-			SyncSources *bool `json:"syncSources"`
+			TargetDeviceID string `json:"targetDeviceId"`
+			Wake           bool   `json:"wake"`
+			SyncDoc        *bool  `json:"syncDoc"`
+			SyncSources    *bool  `json:"syncSources"`
 		}
 		if err := c.ShouldBindJSON(&body); err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
+		}
+		if wantDev := strings.TrimSpace(body.TargetDeviceID); wantDev != "" {
+			if devID, _ := svc.DeviceIdentity(); devID != "" && devID != wantDev {
+				c.JSON(http.StatusConflict, gin.H{"error": "该任务已分配给其他执行设备", "code": "wrong_device"})
+				return
+			}
 		}
 		s, err := svc.resolveLoop(c.Request.Context(), c.Param("id"), body.loopRequest)
 		if err != nil {

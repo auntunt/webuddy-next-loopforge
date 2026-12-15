@@ -212,6 +212,27 @@ func (h *collabHandlers) recordDispatchRun(c *gin.Context) {
 				return nil
 			}
 		}
+		if run.Status == "running" && run.Round > 0 {
+			if latest, ok, _ := tx.LatestCollabDispatchRun(t.ID); ok && latest.Round == run.Round && (latest.Status == "queued" || latest.Status == "queued_for_device") && (latest.LeaseID == "" || latest.LeaseID == run.LeaseID) {
+				latest.InstanceID = nonEmptyStr(run.InstanceID, latest.InstanceID)
+				latest.LeaseID = nonEmptyStr(run.LeaseID, latest.LeaseID)
+				latest.ThreadID = nonEmptyStr(run.ThreadID, latest.ThreadID)
+				latest.TargetDevice = nonEmptyStr(run.TargetDevice, latest.TargetDevice)
+				latest.TargetDeviceName = nonEmptyStr(run.TargetDeviceName, latest.TargetDeviceName)
+				latest.Status = "running"
+				latest.Verdict = "running"
+				if run.ContextVersion > 0 {
+					latest.AdoptedContextVersion = run.ContextVersion
+				}
+				up, upErr := tx.UpdateCollabDispatchRun(latest)
+				if upErr != nil {
+					return upErr
+				}
+				run = up
+				status = 200
+				return nil
+			}
+		}
 		last, err := tx.MaxCollabDispatchAttempt(t.ID)
 		if err != nil {
 			return err

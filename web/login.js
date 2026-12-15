@@ -50,6 +50,14 @@ $('loginForm').onsubmit = async event => {
     });
     const payload = await response.json();
     if (!response.ok) throw new Error(payload.error || t('操作失败', 'Request failed'));
-    location.replace('/');
+    let target = '/';
+    try {
+      const raw = new URLSearchParams(location.search).get('next') || sessionStorage.getItem('agentflow.postLoginRedirect') || '';
+      sessionStorage.removeItem('agentflow.postLoginRedirect');
+      if (raw.startsWith('/') && !raw.startsWith('//') && !raw.startsWith('/\\') && !raw.startsWith('/login.html')) {
+        target = raw;
+      }
+    } catch (_) {}
+    location.replace(target);
   } catch (err) { error.textContent = err.message; button.disabled = false; }
 };

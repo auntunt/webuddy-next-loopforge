@@ -165,7 +165,7 @@ func (s *Service) StartBackgroundSync(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case <-cmdTicker.C:
-				if (s.Loops != nil && s.Loops.NeedsSyncPoll()) || (s.Outbox != nil && s.Outbox.PendingCount("") > 0) {
+				if s.canContactCollabServer() || (s.Loops != nil && s.Loops.NeedsSyncPoll()) || (s.Outbox != nil && s.Outbox.PendingCount("") > 0) {
 					cmdCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 					s.PollCollabCommands(cmdCtx)
 					cancel()

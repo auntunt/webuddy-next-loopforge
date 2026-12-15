@@ -607,9 +607,22 @@ func (h *agentToolGateway) callWebuddyAssistantTool(ctx context.Context, session
 		if session != nil && session.User.ID > 0 {
 			activeTID = defaultTenantStore.activeTenantForUser(session.User.ID, isAdmin)
 		}
-		items := defaultSharedKBStore.list(activeTID, strArg("query"), "")
-		if len(items) > 12 {
-			items = items[:12]
+		now := time.Now().UTC()
+		rawItems := defaultSharedKBStore.list(activeTID, strArg("query"), "")
+		items := make([]SharedKnowledgeItem, 0, min(len(rawItems), 12))
+		for _, it := range rawItems {
+			if isSharedKBInactive(it, now) {
+				continue
+			}
+			if effectiveSharedKBScope(it) == "project" && strings.TrimSpace(it.SourceProjectID) != "" && authRequired() && !isAdmin {
+				if session == nil || session.User.ID == 0 || !h.projectMemberReads(it.SourceProjectID, session.User.ID) {
+					continue
+				}
+			}
+			items = append(items, it)
+			if len(items) >= 12 {
+				break
+			}
 		}
 		out, _ := json.Marshal(map[string]any{"ok": true, "tenantId": activeTID, "items": items})
 		return mcpToolTextResult(string(out), false), nil

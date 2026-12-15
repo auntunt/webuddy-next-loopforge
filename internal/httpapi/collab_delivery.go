@@ -47,6 +47,7 @@ type deliveryError struct {
 	status  int
 	message string
 	unacked int
+	extra   map[string]any
 }
 
 func (e *deliveryError) Error() string { return e.message }
@@ -70,6 +71,9 @@ func writeDeliveryResult(c *gin.Context, result any, err error) {
 	}
 	if problem.unacked > 0 {
 		body["unacknowledgedBlindSpots"] = problem.unacked
+	}
+	for k, v := range problem.extra {
+		body[k] = v
 	}
 	c.JSON(problem.status, body)
 }
@@ -301,8 +305,12 @@ func (h *collabHandlers) recordAcceptance(c *gin.Context) {
 			if dec := deliveryDecision(fresh, entries); dec.DecidedAt != nil && dec.DecidedAt.After(v.CreatedAt) {
 				return &deliveryError{status: 409, code: "candidate_stale", message: fmt.Sprintf("议题决定已更新至修订 R%d，当前候选须按最新口径复验后再验收", dec.RevisionNumber)}
 			}
-			if v.SourceKind == "loop_verified" && v.VerificationStatus == domain.VerificationUnverified && !v.EvidenceComplete {
-				return &deliveryError{status: 422, code: "evidence_incomplete", message: "本轮交付证据尚未齐全，请补齐产物引用与验证证据后再验收"}
+			if v.SourceKind == "loop_verified" && !v.EvidenceComplete {
+				missing := missingLoopEvidence(v)
+				return &deliveryError{status: 422, code: "evidence_incomplete", message: "本轮交付证据尚未齐全，缺少：" + strings.Join(missing, "、") + "，请补齐后再验收", extra: map[string]any{"missing": missing}}
+			}
+			if reason := h.ruleDriftReason(fresh, v); reason != "" {
+				return &deliveryError{status: 409, code: "candidate_stale", message: reason}
 			}
 			if review := deliveryReview(tx, t.ProjectID, v.ReviewID); review != nil && review.BlindSpotUnacknowledged > 0 {
 				return &deliveryError{status: 422, message: "存在未认领的技术盲区，请先完成研发人工核查后再记录业务验收", unacked: review.BlindSpotUnacknowledged}
@@ -519,6 +527,13 @@ func (h *collabHandlers) buildUnifiedDeliverySheet(t domain.CollabTopic, entries
 				s.NextOwner = nonEmptyStr(v.Receipts[n-1].NextOwner, s.NextOwner)
 			}
 			markReverification(v, s.Candidates[:i], s.DecisionRevision)
+			if reason := h.ruleDriftReason(t, v.DeliveryCandidate); reason != "" {
+				v.Stale = true
+				v.NeedsReverify = true
+				if v.ReverifyReason == "" {
+					v.ReverifyReason = reason
+				}
+			}
 		}
 	}
 	s.DeliveryStage, s.NextGap = computeNextGap(s)
@@ -537,12 +552,69 @@ func verifiedDelivery(v *domain.DeliveryCandidateView, env string) bool {
 	return false
 }
 
+func missingLoopEvidence(v domain.DeliveryCandidate) []string {
+	var missing []string
+	ref := strings.TrimSpace(v.CommitOrRef)
+	if (ref == "" || strings.HasPrefix(ref, "loop:")) && len(v.Artifacts) == 0 {
+		missing = append(missing, "产物文件或提交引用")
+	}
+	hasPassed := false
+	for _, ck := range v.Checks {
+		if ck.Status == "passed" {
+			hasPassed = true
+			break
+		}
+	}
+	if !hasPassed {
+		missing = append(missing, "通过的验证检查")
+	}
+	if len(missing) == 0 {
+		missing = append(missing, "完整验证证据")
+	}
+	return missing
+}
+
+func (h *collabHandlers) ruleDriftReason(t domain.CollabTopic, v domain.DeliveryCandidate) string {
+	if strings.TrimSpace(t.ProjectID) == "" {
+		return ""
+	}
+	if len(v.AppliedRules) == 0 && v.SourceKind != "loop_verified" {
+		return ""
+	}
+	tid := defaultTenantStore.projectTenant(t.ProjectID)
+	now := time.Now().UTC()
+	appliedByID := make(map[string]domain.CollabRuleRef, len(v.AppliedRules))
+	for _, ar := range v.AppliedRules {
+		appliedByID[ar.ID] = ar
+		it, found := defaultSharedKBStore.get(tid, ar.ID)
+		if !found || isSharedKBInactive(it, now) || !isSharedKBApproved(it) {
+			return fmt.Sprintf("已应用规则「%s」已撤销或失效，请按最新团队规则复验", nonEmptyStr(ar.Title, ar.ID))
+		}
+		if max(1, it.Version) > max(1, ar.Version) {
+			return fmt.Sprintf("已应用规则「%s」已更新至 v%d，请按最新团队规则复验", nonEmptyStr(it.Title, ar.ID), it.Version)
+		}
+	}
+	if v.SourceKind == "loop_verified" && !v.CreatedAt.IsZero() {
+		current, _ := h.resolveEffectiveRules(t, "", 10)
+		for _, cur := range current {
+			if _, ok := appliedByID[cur.ID]; ok {
+				continue
+			}
+			it, found := defaultSharedKBStore.get(tid, cur.ID)
+			if !found || strings.TrimSpace(it.ApprovedAt) == "" {
+				continue
+			}
+			if approvedAt, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(it.ApprovedAt)); err == nil && approvedAt.After(v.CreatedAt.Truncate(time.Second)) {
+				return fmt.Sprintf("新增已批准规则「%s」，请按最新团队规则复验", nonEmptyStr(cur.Title, cur.ID))
+			}
+		}
+	}
+	return ""
+}
+
 func requiredDeliveryEnv(v *domain.DeliveryCandidateView) string {
 	if v.RequiredTargetEnv != "" {
 		return v.RequiredTargetEnv
-	}
-	if v.TargetEnv == domain.DeliveryEnvLocalSample {
-		return domain.DeliveryEnvCustomerIntranet
 	}
 	return v.TargetEnv
 }
@@ -609,10 +681,11 @@ func computeNextGap(s domain.UnifiedDeliverySheet) (string, string) {
 		return "not_started", "尚无交付候选 · 待登记 V1 候选与验证证据" + suffix
 	}
 	var last domain.AcceptanceReceipt
+	reqEnv := requiredDeliveryEnv(v)
 	acceptedTarget := false
 	for _, r := range v.Receipts {
 		last = r
-		if r.Stage == domain.AcceptanceStageBusinessAccepted && (r.Env == domain.DeliveryEnvCustomerIntranet || r.Env == domain.DeliveryEnvProduction) {
+		if r.Stage == domain.AcceptanceStageBusinessAccepted && (r.Env == reqEnv || r.Env == domain.DeliveryEnvCustomerIntranet || r.Env == domain.DeliveryEnvProduction) {
 			acceptedTarget = true
 		}
 	}
@@ -622,16 +695,24 @@ func computeNextGap(s domain.UnifiedDeliverySheet) (string, string) {
 		return "returned", fmt.Sprintf("%s 已退回（%s）· 待修复并登记新候选", label, strings.Join(strings.Fields(last.Note), " ")) + suffix
 	case v.VerificationStatus == domain.VerificationFailed:
 		return "returned", fmt.Sprintf("%s %s 验证失败 · 待修复并重验", label, deliveryEnvLabel(v.TargetEnv)) + suffix
+	case v.SourceKind == "loop_verified" && !v.EvidenceComplete:
+		return "in_verification", fmt.Sprintf("%s 证据待补齐 · 缺少%s", label, strings.Join(missingLoopEvidence(v.DeliveryCandidate), "、")) + suffix
 	case v.CodeReview != nil && v.CodeReview.BlindSpotUnacknowledged > 0:
 		return "in_verification", fmt.Sprintf("%s 存在 %d 处未认领技术盲区 · 待研发人工核查", label, v.CodeReview.BlindSpotUnacknowledged) + suffix
 	case v.NeedsReverify:
 		if len(v.ReverifyItems) > 0 && !v.ReverifyItems[0].Resolved {
 			return "needs_reverify", fmt.Sprintf("%s 变更需重验（%d 项受影响 · 已保留 %s 接收记录）", label, len(v.ReverifyItems), v.ReverifyItems[0].PreviousVersionLabel) + suffix
 		}
+		if v.ReverifyReason != "" {
+			return "needs_reverify", label + " 须复验：" + v.ReverifyReason + suffix
+		}
 		return "needs_reverify", label + " 须按最新决定重验" + suffix
 	case v.LatestStage != domain.AcceptanceStageBusinessAccepted && v.TargetEnv == domain.DeliveryEnvLocalSample && !acceptedTarget &&
 		(v.VerificationStatus == domain.VerificationPassed || v.LatestStage == domain.AcceptanceStageTechReady):
-		return "awaiting_target_env", "样例已绿 · 待" + deliveryEnvLabel(requiredDeliveryEnv(v)) + "验证" + suffix
+		if reqEnv != "" && reqEnv != domain.DeliveryEnvLocalSample {
+			return "awaiting_target_env", "样例已绿 · 待" + deliveryEnvLabel(reqEnv) + "验证" + suffix
+		}
+		return "tech_ready", "样例通过，可验收" + suffix
 	case v.VerificationStatus == domain.VerificationUnverified && v.LatestStage == "":
 		return "in_verification", label + " 待" + deliveryEnvLabel(v.TargetEnv) + "验证" + suffix
 	case v.LatestStage == domain.AcceptanceStageBusinessAccepted:

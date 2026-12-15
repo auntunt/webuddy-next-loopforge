@@ -39,11 +39,15 @@ type CollabLoopState struct {
 	Round                  int                    `json:"round,omitempty"`
 	ContextVersion         int                    `json:"contextVersion,omitempty"`
 	RuleRefs               []domain.CollabRuleRef `json:"ruleRefs,omitempty"`
+	RulesMarkdown          string                 `json:"rulesMarkdown,omitempty"`
+	HasRules               bool                   `json:"hasRules,omitempty"`
 	WorkspacePath          string                 `json:"workspacePath"`
 	WorktreeID             string                 `json:"worktreeId"`
 	Tool                   string                 `json:"tool"`
 	ThreadID               string                 `json:"threadId"`
 	GoalPrompt             string                 `json:"goalPrompt"`
+	BaseGoalPrompt         string                 `json:"baseGoalPrompt,omitempty"`
+	HistoryFeedback        []string               `json:"historyFeedback,omitempty"`
 	VerifyCmd              string                 `json:"verifyCmd"`
 	RequireHumanAcceptance bool                   `json:"requireHumanAcceptance"`
 	Status                 string                 `json:"status"`
@@ -123,6 +127,8 @@ func (l *CollabLoops) find(topic, request string) CollabLoopState {
 		s := l.states[i]
 		if s.TopicID == topic && (request == "" || s.RequestID == request || slices.Contains(s.Requests, request)) {
 			s.PendingFeedback = slices.Clone(s.PendingFeedback)
+			s.HistoryFeedback = slices.Clone(s.HistoryFeedback)
+			s.RuleRefs = slices.Clone(s.RuleRefs)
 			s.Requests = slices.Clone(s.Requests)
 			return s
 		}
@@ -176,6 +182,8 @@ func (l *CollabLoops) save(s *CollabLoopState) error {
 	stored := *s
 	stored.Requests = slices.Clone(s.Requests)
 	stored.PendingFeedback = slices.Clone(s.PendingFeedback)
+	stored.HistoryFeedback = slices.Clone(s.HistoryFeedback)
+	stored.RuleRefs = slices.Clone(s.RuleRefs)
 	next := slices.Clone(l.states)
 	i := slices.IndexFunc(next, func(old CollabLoopState) bool { return old.ID == s.ID })
 	if i < 0 {
@@ -234,13 +242,18 @@ func (l *CollabLoops) RecoverLoops(ctx context.Context) error {
 		states[i].baseline = rec.Baseline
 	}
 	l.states = states
-	var toReport []CollabLoopState
+	type pendingReport struct {
+		state CollabLoopState
+		lease string
+	}
+	var toReport []pendingReport
 	for _, s := range states {
 		if !s.active() || l.find(s.TopicID, "").ID != s.ID {
 			continue
 		}
 		s.defaults()
-		s.LeaseID = rand.Text()
+		lease := rand.Text()
+		s.LeaseID = lease
 		if s.Attempt >= s.MaxAttempts || !time.Now().Before(s.deadline()) {
 			s.LastError = "重启时已达到执行轮次或时间上限"
 			s.wait(s.LastError)
@@ -253,12 +266,12 @@ func (l *CollabLoops) RecoverLoops(ctx context.Context) error {
 		if s.active() {
 			l.schedule(s)
 		} else {
-			toReport = append(toReport, s)
+			toReport = append(toReport, pendingReport{state: s, lease: lease})
 		}
 	}
 	l.mu.Unlock()
-	for _, s := range toReport {
-		l.report(ctx, s)
+	for _, item := range toReport {
+		l.report(ctx, item.state, item.lease)
 	}
 	if l.svc != nil && l.svc.Outbox != nil && l.svc.Outbox.PendingCount("") > 0 {
 		flushCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
@@ -289,8 +302,18 @@ func (l *CollabLoops) StartLoop(s CollabLoopState) (CollabLoopState, error) {
 	if s.Tool != "codex" && s.Tool != "claude" {
 		return s, errors.New("tool 必须为 codex 或 claude")
 	}
-	if strings.TrimSpace(s.GoalPrompt) == "" {
+	if strings.TrimSpace(s.GoalPrompt) == "" && strings.TrimSpace(s.BaseGoalPrompt) == "" {
 		return s, errors.New("缺少任务目标 goalPrompt")
+	}
+	if strings.TrimSpace(s.BaseGoalPrompt) == "" {
+		if s.HasRules {
+			s.BaseGoalPrompt = stripBakedRulesSection(s.GoalPrompt)
+		} else {
+			s.BaseGoalPrompt = s.GoalPrompt
+		}
+	}
+	if strings.TrimSpace(s.GoalPrompt) == "" || s.HasRules {
+		s.GoalPrompt = s.effectivePrompt()
 	}
 	dir, err := collabWorkspace(s.WorkspacePath)
 	if err != nil {
@@ -388,9 +411,157 @@ func (l *CollabLoops) schedule(s CollabLoopState) {
 	}()
 }
 
+func (s *CollabLoopState) assignQuestionID() {
+	if s.QuestionID != "" {
+		return
+	}
+	lease := s.LeaseID
+	if lease == "" {
+		lease = rand.Text()
+	}
+	s.QuestionID = fmt.Sprintf("q_%s_%s_%d", s.ID, lease, s.Attempt)
+}
+
 func (s *CollabLoopState) wait(reason string) {
 	s.Status = "waiting_human"
 	s.HumanQuestion = reason + "。请议题负责人确认是否调整目标或验证条件后继续修改。"
+	s.assignQuestionID()
+}
+
+func (s *CollabLoopState) waitQuestion(question string) {
+	q := strings.TrimSpace(question)
+	if q == "" {
+		s.wait("工具需要人工确认，请查看本机执行记录")
+		return
+	}
+	s.Status = "waiting_human"
+	s.HumanQuestion = q
+	s.assignQuestionID()
+}
+
+func extractDecisionQuestion(output, lastErr string) string {
+	extractFrom := func(raw string) string {
+		clean := strings.TrimSpace(CleanTerminalText([]byte(raw)))
+		if clean == "" {
+			return ""
+		}
+		lines := strings.Split(clean, "\n")
+		for i, line := range lines {
+			loc := requiresDecision.FindStringIndex(line)
+			if loc == nil {
+				continue
+			}
+			rest := strings.TrimLeft(line[loc[1]:], ":：-— \t")
+			var parts []string
+			if rest != "" {
+				parts = append(parts, rest)
+			} else {
+				for j := i + 1; j < len(lines) && len(parts) < 3; j++ {
+					t := strings.TrimSpace(lines[j])
+					if t != "" {
+						parts = append(parts, t)
+					}
+				}
+			}
+			joined := strings.TrimSpace(strings.Join(parts, "\n"))
+			if joined != "" {
+				runes := []rune(joined)
+				if len(runes) > 400 {
+					return strings.TrimSpace(string(runes[:400])) + "…"
+				}
+				return joined
+			}
+		}
+		return ""
+	}
+	if q := extractFrom(output); q != "" {
+		return q
+	}
+	trimmedErr := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(lastErr), errLoopDecision.Error()))
+	trimmedErr = strings.TrimLeft(trimmedErr, ":：-— \t\n")
+	return extractFrom(trimmedErr)
+}
+
+func stripBakedRulesSection(prompt string) string {
+	lines := strings.Split(prompt, "\n")
+	var out []string
+	skipping := false
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "## ") {
+			if strings.HasPrefix(trimmed, "## 本次生效的已批准规则") || strings.HasPrefix(trimmed, "## 规则冲突提醒") {
+				skipping = true
+				continue
+			}
+			skipping = false
+		}
+		if !skipping {
+			out = append(out, line)
+		}
+	}
+	return strings.TrimSpace(strings.Join(out, "\n"))
+}
+
+func formatRuleRefsFallback(refs []domain.CollabRuleRef) string {
+	if len(refs) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("## 本次生效的已批准规则\n")
+	for _, r := range refs {
+		fmt.Fprintf(&b, "- [%s@v%d] %s", r.ID, max(r.Version, 1), strings.TrimSpace(r.Title))
+		if strings.TrimSpace(r.Content) != "" {
+			fmt.Fprintf(&b, "：%s", strings.TrimSpace(r.Content))
+		}
+		b.WriteByte('\n')
+		if strings.TrimSpace(r.AcceptanceCheck) != "" {
+			fmt.Fprintf(&b, "  验收项：%s\n", strings.TrimSpace(r.AcceptanceCheck))
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// effectivePrompt rebuilds the executable prompt from separate base goal,
+// current effective rules (omitted cleanly when empty/revoked), and history.
+func (s CollabLoopState) effectivePrompt() string {
+	base := strings.TrimSpace(s.BaseGoalPrompt)
+	if base == "" {
+		base = strings.TrimSpace(s.GoalPrompt)
+		if s.HasRules {
+			base = stripBakedRulesSection(base)
+		}
+	} else if s.HasRules {
+		base = stripBakedRulesSection(base)
+	}
+	var parts []string
+	if base != "" {
+		parts = append(parts, base)
+	}
+	if s.HasRules {
+		if rm := strings.TrimSpace(s.RulesMarkdown); rm != "" {
+			parts = append(parts, rm)
+		} else if len(s.RuleRefs) > 0 {
+			if fb := formatRuleRefsFallback(s.RuleRefs); fb != "" {
+				parts = append(parts, fb)
+			}
+		}
+	} else if len(s.RuleRefs) > 0 {
+		if fb := formatRuleRefsFallback(s.RuleRefs); fb != "" && !strings.Contains(base, "## 本次生效的已批准规则") {
+			parts = append(parts, fb)
+		}
+	}
+	for _, fb := range s.HistoryFeedback {
+		note := strings.TrimSpace(fb)
+		if note == "" {
+			continue
+		}
+		if strings.HasPrefix(note, "人工答复") {
+			parts = append(parts, note)
+		} else {
+			parts = append(parts, "继续修改：\n"+note)
+		}
+	}
+	return strings.Join(parts, "\n\n")
 }
 
 // Re-read pending feedback under the lock at each boundary. Stale completions
@@ -416,10 +587,14 @@ func (l *CollabLoops) advance(parent context.Context, initial CollabLoopState) e
 		s, err = transition(func(s *CollabLoopState) {
 			s.Status = "running"
 			s.Attempt++
+			if strings.TrimSpace(s.BaseGoalPrompt) == "" {
+				s.BaseGoalPrompt = s.GoalPrompt
+			}
 			if len(s.PendingFeedback) > 0 {
-				s.GoalPrompt += "\n继续修改：\n" + strings.Join(s.PendingFeedback, "\n")
+				s.HistoryFeedback = append(s.HistoryFeedback, s.PendingFeedback...)
 				s.PendingFeedback = nil
 			}
+			s.GoalPrompt = s.effectivePrompt()
 		})
 		if err != nil || s.ID == "" {
 			return err
@@ -427,7 +602,7 @@ func (l *CollabLoops) advance(parent context.Context, initial CollabLoopState) e
 		if _, statErr := collabWorkspace(s.WorkspacePath); statErr != nil {
 			s, err = transition(func(s *CollabLoopState) { s.Status = "failed"; s.LastError = statErr.Error() })
 			if err == nil && s.ID != "" {
-				l.report(parent, s)
+				l.report(parent, s, initial.LeaseID)
 			}
 			return err
 		}
@@ -443,7 +618,7 @@ func (l *CollabLoops) advance(parent context.Context, initial CollabLoopState) e
 					s.wait(pfErr.Error())
 				})
 				if err == nil && s.ID != "" {
-					l.report(parent, s)
+					l.report(parent, s, initial.LeaseID)
 				}
 				return err
 			}
@@ -502,7 +677,7 @@ func (l *CollabLoops) advance(parent context.Context, initial CollabLoopState) e
 			s.wait("已达到执行时间上限")
 		case errors.Is(failure, errLoopDecision) || requiresDecision.MatchString(s.LastError):
 			s.WaitReason = "decision_required"
-			s.wait("工具需要人工确认，请查看本机执行记录")
+			s.waitQuestion(extractDecisionQuestion(output, s.LastError))
 		case errors.Is(failure, exec.ErrNotFound) || strings.Contains(s.LastError, "CLI not found on PATH"):
 			s.WaitReason = "missing_tool"
 			s.wait("本机缺少所需命令，请确认执行工具和 PATH")
@@ -528,7 +703,7 @@ func (l *CollabLoops) advance(parent context.Context, initial CollabLoopState) e
 		if verified {
 			l.receipt(parent, s, files, initial.LeaseID)
 		} else {
-			l.report(parent, s)
+			l.report(parent, s, initial.LeaseID)
 		}
 	}
 	return err
@@ -655,9 +830,12 @@ func (l *CollabLoops) enqueueStatusEvent(ctx context.Context, s CollabLoopState,
 	l.svc.Outbox.Flush(ctx)
 }
 
-func (l *CollabLoops) report(ctx context.Context, s CollabLoopState) {
+func (l *CollabLoops) report(ctx context.Context, s CollabLoopState, lease string) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
+	if lease == "" {
+		lease = s.LeaseID
+	}
 	e := domain.CollabEntry{Kind: "ai_session", AuthorKind: "ai", AgentName: s.Tool, Summary: fmt.Sprintf("第 %d 轮验证通过", s.Attempt), BodyMarkdown: "验证已通过，详细证据保存在本机 Loop 记录中。"}
 	if s.VerifyCmd == "" {
 		e.BodyMarkdown = CleanTerminalText([]byte(s.LastEvidence))
@@ -678,12 +856,19 @@ func (l *CollabLoops) report(ctx context.Context, s CollabLoopState) {
 		if s.DeviceID != "" {
 			devID = s.DeviceID
 		}
-		eventID := fmt.Sprintf("loop:%s:report:%d:%s", s.ID, s.Attempt, s.UpdatedAt.Format("20060102T150405.000Z"))
+		leaseKey := lease
+		if leaseKey == "" {
+			leaseKey = s.UpdatedAt.Format("20060102T150405.000Z")
+		}
+		eventID := fmt.Sprintf("loop:%s:report:%s:%d", s.ID, leaseKey, s.Attempt)
 		kind := "status"
 		qid := ""
 		if s.HumanQuestion != "" {
 			kind = "question"
-			qid = fmt.Sprintf("q_%s_%d_%d", s.ID, s.Round, s.Attempt)
+			qid = s.QuestionID
+			if qid == "" {
+				qid = fmt.Sprintf("q_%s_%s_%d", s.ID, leaseKey, s.Attempt)
+			}
 		}
 		evBody := map[string]any{
 			"eventId":        eventID,
@@ -692,7 +877,7 @@ func (l *CollabLoops) report(ctx context.Context, s CollabLoopState) {
 			"deviceId":       devID,
 			"deviceName":     devName,
 			"runId":          s.ID,
-			"leaseId":        s.LeaseID,
+			"leaseId":        lease,
 			"round":          s.Round,
 			"attempt":        s.Attempt,
 			"tool":           s.Tool,
@@ -754,6 +939,10 @@ func (l *CollabLoops) receipt(ctx context.Context, s CollabLoopState, files []Ou
 		for _, f := range files {
 			artifacts = append(artifacts, domain.DeliveryArtifact{Path: f.Path, Change: f.Change, Evidence: f.Evidence})
 		}
+		appliedRules := s.RuleRefs
+		if appliedRules == nil && s.HasRules {
+			appliedRules = []domain.CollabRuleRef{}
+		}
 		evBody := map[string]any{
 			"eventId":                eventID,
 			"kind":                   "outcome",
@@ -779,7 +968,7 @@ func (l *CollabLoops) receipt(ctx context.Context, s CollabLoopState, files []Ou
 			"stance":                 func() string { if s.HumanQuestion != "" { return "question" }; return "" }(),
 			"files":                  artifacts,
 			"checks":                 []domain.DeliveryCheck{{Name: check, Status: "passed"}},
-			"appliedRules":           s.RuleRefs,
+			"appliedRules":           appliedRules,
 		}
 		raw, _ := json.Marshal(evBody)
 		o := TaskOutcome{TopicID: s.TopicID, RunID: s.ID, EventID: eventID, Source: "loop", Status: "review", Summary: summary, Files: files, Checks: []OutcomeCheck{{Name: check, Status: "passed"}}, Question: s.HumanQuestion}
@@ -799,6 +988,6 @@ func (l *CollabLoops) receipt(ctx context.Context, s CollabLoopState, files []Ou
 	o := TaskOutcome{TopicID: s.TopicID, RunID: s.ID, EventID: eventID, Source: "loop", Status: "review", Summary: summary, Files: files, Checks: []OutcomeCheck{{Name: check, Status: "passed"}}, Question: s.HumanQuestion}
 	l.svc.postOutcome(ctx, s.Tool, o, strings.TrimSpace(detail))
 	if s.HumanQuestion != "" {
-		l.report(ctx, s)
+		l.report(ctx, s, lease)
 	}
 }

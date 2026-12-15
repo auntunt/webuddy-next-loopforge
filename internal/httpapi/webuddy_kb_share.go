@@ -63,6 +63,7 @@ type SharedKnowledgeItem struct {
 	SourceEntryID     string                    `json:"sourceEntryId,omitempty"`
 	SourceKind        string                    `json:"sourceKind,omitempty"` // decision | acceptance | manual
 	AcceptanceCheck   string                    `json:"acceptanceCheck,omitempty"`
+	Mandatory         bool                      `json:"mandatory,omitempty"`
 	DedupKey          string                    `json:"dedupKey,omitempty"`
 	HitCount          int                       `json:"hitCount,omitempty"`
 	CreatedAt         string                    `json:"createdAt"`
@@ -174,6 +175,54 @@ func isSharedKBExpired(it SharedKnowledgeItem, now time.Time) bool {
 		return false
 	}
 	return now.After(ts)
+}
+
+func isSharedKBInactive(it SharedKnowledgeItem, now time.Time) bool {
+	return it.Revoked || strings.EqualFold(it.ApprovalStatus, "revoked") || isSharedKBExpired(it, now)
+}
+
+func sharedKBMatchScore(it SharedKnowledgeItem, q string, tokens []string) int {
+	if len(tokens) == 0 && strings.TrimSpace(q) == "" {
+		return 1
+	}
+	hay := strings.ToLower(it.Title + " " + it.Summary + " " + it.Content + " " + it.AcceptanceCheck + " " + it.SourceProjectName + " " + strings.Join(it.Tags, " "))
+	sc := 0
+	for _, tok := range tokens {
+		if tok != "" && strings.Contains(hay, tok) {
+			sc += 2
+		}
+	}
+	if sc == 0 {
+		needle := strings.ToLower(strings.TrimSpace(q))
+		if needle != "" && strings.Contains(hay, needle) {
+			return 1
+		}
+		runes := []rune(needle)
+		for i := 0; i+1 < len(runes); i++ {
+			if runes[i] >= 0x4e00 && runes[i+1] >= 0x4e00 {
+				if strings.Contains(hay, string(runes[i:i+2])) {
+					sc++
+				}
+			}
+		}
+	}
+	return sc
+}
+
+func (s *sharedKBStore) get(tenantID, id string) (SharedKnowledgeItem, bool) {
+	s.ensureLoaded()
+	tid := strings.TrimSpace(tenantID)
+	if tid == "" {
+		tid = DefaultTenantID
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, it := range s.items {
+		if it.TenantID == tid && it.ID == id {
+			return it, true
+		}
+	}
+	return SharedKnowledgeItem{}, false
 }
 
 // listForProject returns non-revoked, non-expired items visible to projectID
@@ -488,9 +537,13 @@ func (s *sharedKBStore) teamExperiencePrompt(tenantID, projectID string, limit i
 	if limit <= 0 {
 		limit = 6
 	}
+	now := time.Now().UTC()
 	items := s.list(tenantID, "", "experience")
 	var picked []SharedKnowledgeItem
 	for _, it := range items {
+		if isSharedKBInactive(it, now) {
+			continue
+		}
 		if projectID != "" && it.SourceProjectID != "" && it.SourceProjectID != projectID {
 			continue
 		}
@@ -522,11 +575,12 @@ func (s *sharedKBStore) requirementDocPrompt(tenantID, projectID string) string 
 	if strings.TrimSpace(projectID) == "" {
 		return ""
 	}
+	now := time.Now().UTC()
 	items := s.list(tenantID, "", "requirement_doc")
 	var b strings.Builder
 	count := 0
 	for _, it := range items {
-		if it.SourceProjectID != projectID || !it.VerifiedByHuman {
+		if isSharedKBInactive(it, now) || it.SourceProjectID != projectID || !it.VerifiedByHuman {
 			continue
 		}
 		body := strings.TrimSpace(it.Content)
@@ -580,28 +634,135 @@ func (s *sharedKBStore) remove(tenantID, id string) bool {
 
 // ---------- HTTP Handlers ----------
 
-// GET /api/webuddy/kb/shared?q=...&sourceType=...
+func (h *webuddyEnvHandlers) sharedKBItemVisible(tid string, userID int64, isAdmin bool, it SharedKnowledgeItem) bool {
+	if effectiveSharedKBScope(it) == "project" && strings.TrimSpace(it.SourceProjectID) != "" {
+		if !isAdmin && defaultTenantStore.projectTenant(it.SourceProjectID) != tid {
+			return false
+		}
+		if authRequired() && !isAdmin {
+			if userID == 0 || !h.projectMemberReads(it.SourceProjectID, userID) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (h *webuddyEnvHandlers) canMutateSharedKB(c *gin.Context, tid, id string) (SharedKnowledgeItem, bool) {
+	item, found := defaultSharedKBStore.get(tid, id)
+	if !found {
+		c.JSON(http.StatusNotFound, gin.H{"error": "共享知识条目不存在"})
+		return SharedKnowledgeItem{}, false
+	}
+	if !authRequired() || h.isPlatformAdmin(c.Request) {
+		return item, true
+	}
+	u, ok := h.requestUser(c.Request, true)
+	if !ok || u == nil {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "请先登录"})
+		return SharedKnowledgeItem{}, false
+	}
+	scope := effectiveSharedKBScope(item)
+	if scope == "org" || strings.TrimSpace(item.SourceProjectID) == "" {
+		role, in := defaultTenantStore.userTenantRole(tid, u.ID)
+		if !in || role == "viewer" {
+			c.JSON(http.StatusForbidden, gin.H{"error": "无权修改团队共享知识"})
+			return SharedKnowledgeItem{}, false
+		}
+		if strings.EqualFold(item.SourceType, "collab_rule") && role != "owner" && role != "admin" {
+			c.JSON(http.StatusForbidden, gin.H{"error": "只有组织管理员或平台管理员可以修改组织级规则"})
+			return SharedKnowledgeItem{}, false
+		}
+		return item, true
+	}
+	if defaultTenantStore.projectTenant(item.SourceProjectID) != tid || !h.projectWriterAllowed(c, item.SourceProjectID, u.ID) {
+		c.JSON(http.StatusForbidden, gin.H{"error": "无权修改其他项目的共享知识"})
+		return SharedKnowledgeItem{}, false
+	}
+	return item, true
+}
+
+// GET /api/webuddy/kb/shared?q=...&sourceType=...&projectId=...
 func (h *webuddyEnvHandlers) listSharedKB(c *gin.Context) {
-	// GET /api/webuddy/kb/shared?q=...&sourceType=...&projectId=...
 	tid := h.currentActiveTenant(c.Request)
+	isAdmin := h.isPlatformAdmin(c.Request)
+	u, loggedIn := h.requestUser(c.Request, true)
+	if authRequired() && (!loggedIn || u == nil) {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "请先登录"})
+		return
+	}
+	if authRequired() && !isAdmin {
+		if _, in := defaultTenantStore.userTenantRole(tid, u.ID); !in {
+			c.JSON(http.StatusForbidden, gin.H{"error": "您不是该租户成员，无权查看共享知识"})
+			return
+		}
+	}
 	q := c.Query("q")
 	st := c.Query("sourceType")
 	pid := strings.TrimSpace(c.Query("projectId"))
+	wantInactive := c.Query("includeInactive") == "1" || c.Query("includeRevoked") == "1"
+	includeInactive := false
+	if wantInactive {
+		if !authRequired() || isAdmin {
+			includeInactive = true
+		} else if pid != "" && h.projectWriterAllowed(c, pid, u.ID) {
+			includeInactive = true
+		} else if role, in := defaultTenantStore.userTenantRole(tid, u.ID); in && (role == "owner" || role == "admin") {
+			includeInactive = true
+		}
+	}
+	now := time.Now().UTC()
 	var items []SharedKnowledgeItem
 	if pid != "" {
-		if authRequired() && !h.isPlatformAdmin(c.Request) {
-			if u, ok := h.requestUser(c.Request, true); !ok || u == nil || !h.projectMemberReads(pid, u.ID) {
+		if authRequired() && !isAdmin {
+			if defaultTenantStore.projectTenant(pid) != tid || !h.projectMemberReads(pid, u.ID) {
 				c.JSON(http.StatusForbidden, gin.H{"error": "无权查看该项目的共享知识"})
 				return
 			}
 		}
-		items = defaultSharedKBStore.listForProject(tid, pid, q, st)
+		if includeInactive {
+			tokens := textmatch.Tokens(strings.ToLower(strings.TrimSpace(q)))
+			for _, it := range defaultSharedKBStore.list(tid, "", st) {
+				scope := effectiveSharedKBScope(it)
+				if scope == "project" && it.SourceProjectID != pid {
+					continue
+				}
+				if sharedKBMatchScore(it, q, tokens) > 0 {
+					items = append(items, it)
+				}
+			}
+		} else {
+			items = defaultSharedKBStore.listForProject(tid, pid, q, st)
+		}
 	} else {
-		items = defaultSharedKBStore.list(tid, q, st)
+		var uid int64
+		if u != nil {
+			uid = u.ID
+		}
+		tokens := textmatch.Tokens(strings.ToLower(strings.TrimSpace(q)))
+		for _, it := range defaultSharedKBStore.list(tid, "", st) {
+			if !includeInactive && isSharedKBInactive(it, now) {
+				continue
+			}
+			if !h.sharedKBItemVisible(tid, uid, isAdmin, it) {
+				continue
+			}
+			if sharedKBMatchScore(it, q, tokens) > 0 {
+				items = append(items, it)
+			}
+		}
 	}
 	inbound := defaultGovernanceStore.inboundSharedKBItems(tid, q, st)
 	if len(inbound) > 0 {
-		items = append(items, inbound...)
+		for _, it := range inbound {
+			if !includeInactive && isSharedKBInactive(it, now) {
+				continue
+			}
+			items = append(items, it)
+		}
+	}
+	if items == nil {
+		items = []SharedKnowledgeItem{}
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"ok":           true,
@@ -642,6 +803,7 @@ func (h *webuddyEnvHandlers) publishSharedKB(c *gin.Context) {
 		SourceEntryID     string   `json:"sourceEntryId"`
 		SourceKind        string   `json:"sourceKind"`
 		AcceptanceCheck   string   `json:"acceptanceCheck"`
+		Mandatory         bool     `json:"mandatory"`
 		ExpiresAt         string   `json:"expiresAt"`
 		Approve           bool     `json:"approve"`
 	}
@@ -675,7 +837,11 @@ func (h *webuddyEnvHandlers) publishSharedKB(c *gin.Context) {
 		}
 	}
 	if srcPid != "" && authRequired() {
-		if defaultTenantStore.projectTenant(srcPid) != tid || !h.requireProjectWriter(c, srcPid) {
+		if defaultTenantStore.projectTenant(srcPid) != tid {
+			c.JSON(http.StatusForbidden, gin.H{"error": "项目不属于当前租户，无权发布共享知识"})
+			return
+		}
+		if !h.requireProjectWriter(c, srcPid) {
 			return
 		}
 	}
@@ -721,6 +887,7 @@ func (h *webuddyEnvHandlers) publishSharedKB(c *gin.Context) {
 		SourceEntryID:     strings.TrimSpace(req.SourceEntryID),
 		SourceKind:        strings.TrimSpace(req.SourceKind),
 		AcceptanceCheck:   strings.TrimSpace(req.AcceptanceCheck),
+		Mandatory:         req.Mandatory,
 		ExpiresAt:         strings.TrimSpace(req.ExpiresAt),
 	})
 	if err != nil {
@@ -825,13 +992,11 @@ func (h *webuddyEnvHandlers) syncProjectKBToShared(c *gin.Context) {
 // DELETE /api/webuddy/kb/shared/:id
 func (h *webuddyEnvHandlers) deleteSharedKB(c *gin.Context) {
 	tid := h.currentActiveTenant(c.Request)
-	if user, ok := h.requestUser(c.Request, true); ok && user != nil && authRequired() && !h.isPlatformAdmin(c.Request) {
-		if role, in := defaultTenantStore.userTenantRole(tid, user.ID); !in || role == "viewer" {
-			c.JSON(http.StatusForbidden, gin.H{"error": "无权删除团队共享知识"})
-			return
-		}
+	id := strings.TrimSpace(c.Param("id"))
+	if _, ok := h.canMutateSharedKB(c, tid, id); !ok {
+		return
 	}
-	if !defaultSharedKBStore.remove(tid, strings.TrimSpace(c.Param("id"))) {
+	if !defaultSharedKBStore.remove(tid, id) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "共享知识条目不存在"})
 		return
 	}
@@ -887,18 +1052,10 @@ func parseKBMdFrontmatter(raw, fallbackTitle string) (title, summary, commit, bo
 // POST /api/webuddy/kb/shared/:id/resolve-conflict
 func (h *webuddyEnvHandlers) resolveSharedKBConflict(c *gin.Context) {
 	tid := h.currentActiveTenant(c.Request)
-	if user, ok := h.requestUser(c.Request, true); ok && user != nil {
-		if authRequired() && !h.isPlatformAdmin(c.Request) {
-			if role, in := defaultTenantStore.userTenantRole(tid, user.ID); !in || role == "viewer" {
-				c.JSON(http.StatusForbidden, gin.H{"error": "只读访客无法核对或清除知识冲突标记"})
-				return
-			}
-		}
-	} else if authRequired() {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "请先登录"})
+	id := strings.TrimSpace(c.Param("id"))
+	if _, ok := h.canMutateSharedKB(c, tid, id); !ok {
 		return
 	}
-	id := strings.TrimSpace(c.Param("id"))
 	item, ok := defaultSharedKBStore.resolveConflict(tid, id)
 	if !ok {
 		c.JSON(http.StatusNotFound, gin.H{"error": "知识条目不存在"})
@@ -910,22 +1067,14 @@ func (h *webuddyEnvHandlers) resolveSharedKBConflict(c *gin.Context) {
 // POST /api/webuddy/kb/shared/:id/confirm
 func (h *webuddyEnvHandlers) confirmSharedKB(c *gin.Context) {
 	tid := h.currentActiveTenant(c.Request)
-	actor := "平台成员"
-	if user, ok := h.requestUser(c.Request, true); ok && user != nil {
-		if authRequired() && !h.isPlatformAdmin(c.Request) {
-			if role, in := defaultTenantStore.userTenantRole(tid, user.ID); !in || role == "viewer" {
-				c.JSON(http.StatusForbidden, gin.H{"error": "只读访客无法确认需求文档或设为审查生效"})
-				return
-			}
-		}
-		if strings.TrimSpace(user.LoginName) != "" {
-			actor = strings.TrimSpace(user.LoginName)
-		}
-	} else if authRequired() {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "请先登录"})
+	id := strings.TrimSpace(c.Param("id"))
+	if _, ok := h.canMutateSharedKB(c, tid, id); !ok {
 		return
 	}
-	id := strings.TrimSpace(c.Param("id"))
+	actor := "平台成员"
+	if user, ok := h.requestUser(c.Request, true); ok && user != nil && strings.TrimSpace(user.LoginName) != "" {
+		actor = strings.TrimSpace(user.LoginName)
+	}
 	item, ok := defaultSharedKBStore.confirmByHuman(tid, id, actor)
 	if !ok {
 		c.JSON(http.StatusNotFound, gin.H{"error": "知识条目不存在"})
@@ -937,26 +1086,18 @@ func (h *webuddyEnvHandlers) confirmSharedKB(c *gin.Context) {
 // POST /api/webuddy/kb/shared/:id/revoke
 func (h *webuddyEnvHandlers) revokeSharedKB(c *gin.Context) {
 	tid := h.currentActiveTenant(c.Request)
-	actor := "平台成员"
-	if user, ok := h.requestUser(c.Request, true); ok && user != nil {
-		if authRequired() && !h.isPlatformAdmin(c.Request) {
-			if role, in := defaultTenantStore.userTenantRole(tid, user.ID); !in || role == "viewer" {
-				c.JSON(http.StatusForbidden, gin.H{"error": "只读访客无法撤销团队规则"})
-				return
-			}
-		}
-		if strings.TrimSpace(user.LoginName) != "" {
-			actor = strings.TrimSpace(user.LoginName)
-		}
-	} else if authRequired() {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "请先登录"})
+	id := strings.TrimSpace(c.Param("id"))
+	if _, ok := h.canMutateSharedKB(c, tid, id); !ok {
 		return
+	}
+	actor := "平台成员"
+	if user, ok := h.requestUser(c.Request, true); ok && user != nil && strings.TrimSpace(user.LoginName) != "" {
+		actor = strings.TrimSpace(user.LoginName)
 	}
 	var req struct {
 		Reason string `json:"reason"`
 	}
 	_ = c.ShouldBindJSON(&req)
-	id := strings.TrimSpace(c.Param("id"))
 	item, ok := defaultSharedKBStore.revokeByHuman(tid, id, actor, req.Reason)
 	if !ok {
 		c.JSON(http.StatusNotFound, gin.H{"error": "知识条目不存在"})

@@ -1797,6 +1797,9 @@ func (h *webuddyMCPv2Handlers) dispatchTool(
 		tid := defaultTenantStore.projectTenant(tgt.ProjectID)
 		var sharedNotes []map[string]any
 		for _, item := range defaultSharedKBStore.listForProject(tid, tgt.ProjectID, query, "") {
+			if strings.EqualFold(item.SourceType, "collab_rule") && !isSharedKBApproved(item) {
+				continue
+			}
 			if len(sharedNotes) >= 6 {
 				break
 			}

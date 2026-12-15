@@ -7,8 +7,10 @@ import (
 	"agentflow/internal/webuddykb"
 	"crypto/sha1"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"mime"
 	"net/http"
 	"os"
@@ -247,6 +249,29 @@ type collabTopicInput struct {
 	ExpectedContextVersion *int    `json:"expectedContextVersion"`
 }
 
+func friendlyCollabTopicDecodeError(err error) error {
+	var typeErr *json.UnmarshalTypeError
+	if errors.As(err, &typeErr) {
+		switch typeErr.Field {
+		case "maxAttempts":
+			return errors.New("参数「最大轮次」格式不正确，请填写 1 到 10 之间的整数（或留空使用默认值）")
+		case "maxDurationSec":
+			return errors.New("参数「超时时间（秒）」格式不正确，请填写 60 到 14400 之间的整数（或留空使用默认值）")
+		case "expectedContextVersion":
+			return errors.New("文档版本号格式不正确，请刷新页面后重试")
+		default:
+			if typeErr.Field != "" {
+				return fmt.Errorf("参数「%s」格式不正确，请检查输入后重试", typeErr.Field)
+			}
+		}
+	}
+	var syntaxErr *json.SyntaxError
+	if errors.As(err, &syntaxErr) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return errors.New("请求内容格式不正确，请刷新页面后重试")
+	}
+	return errors.New("提交的议题参数格式不正确，请检查后重试")
+}
+
 func (h *collabHandlers) saveTopic(c *gin.Context) {
 	t := domain.CollabTopic{Status: "draft"}
 	create := c.Request.Method == http.MethodPost
@@ -259,7 +284,7 @@ func (h *collabHandlers) saveTopic(c *gin.Context) {
 	}
 	var in collabTopicInput
 	if err := c.ShouldBindJSON(&in); err != nil {
-		collabError(c, 400, err)
+		collabErrorCode(c, 400, "invalid_input", friendlyCollabTopicDecodeError(err))
 		return
 	}
 	if in.ProjectID != nil && strings.TrimSpace(*in.ProjectID) != "" && !h.requireProjectWriter(c, strings.TrimSpace(*in.ProjectID)) {
@@ -275,10 +300,16 @@ func (h *collabHandlers) saveTopic(c *gin.Context) {
 				*p.dst = *p.src
 			}
 		}
-		if in.MaxAttempts != nil && *in.MaxAttempts >= 0 {
+		if in.MaxAttempts != nil {
+			if *in.MaxAttempts < 0 {
+				return &deliveryError{status: 400, code: "invalid_input", message: "最大轮次不能为负数，请填写 1 到 10 之间的整数"}
+			}
 			t.MaxAttempts = min(*in.MaxAttempts, 10)
 		}
-		if in.MaxDurationSec != nil && *in.MaxDurationSec >= 0 {
+		if in.MaxDurationSec != nil {
+			if *in.MaxDurationSec < 0 {
+				return &deliveryError{status: 400, code: "invalid_input", message: "超时时间不能为负数，请填写 60 到 14400 之间的整数"}
+			}
 			t.MaxDurationSec = min(*in.MaxDurationSec, 14400)
 		}
 		t.Title = strings.TrimSpace(t.Title)

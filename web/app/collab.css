@@ -10,7 +10,7 @@
 #collabRoot textarea {resize:vertical;line-height:1.65}
 #collabRoot button,#collabRoot .ct-upload {border:1px solid var(--hui-border);border-radius:8px;background:var(--hui-soft);color:var(--hui-text);padding:7px 11px;cursor:pointer;font-size:12.5px;font-weight:500;transition:background .15s,border-color .15s}
 #collabRoot button:hover {background:var(--hui-stage)}
-#collabRoot .ct-btn-primary {background:var(--hui-accent);border-color:var(--hui-accent);color:#fff}
+#collabRoot .ct-btn-primary {background:var(--hui-accent);border-color:var(--hui-accent);color:var(--hui-on-accent)}
 #collabRoot .ct-btn-primary:hover {filter:brightness(1.06);background:var(--hui-accent)}
 #collabRoot :focus-visible {outline:2px solid var(--hui-accent);outline-offset:2px}
 #collabRoot .ct-factbar {display:flex;flex-wrap:wrap;gap:6px;align-items:center;padding:10px 12px;margin-bottom:14px;border:1px solid var(--hui-border);border-radius:10px;background:var(--hui-soft)}
@@ -78,6 +78,9 @@
 #collabRoot .ct-summary-meta {font-size:12px;color:var(--hui-muted)}
 #collabRoot .ct-summary-meta a {color:var(--hui-accent);text-decoration:none}
 #collabRoot .ct-question-card {border-left:4px solid #d99b26;background:color-mix(in srgb,#d99b26 7%,var(--hui-surface))}
+#collabRoot .ct-device-picker {margin-bottom:10px}
+#collabRoot .ct-device-card {margin-top:0;border-left:4px solid var(--hui-accent);background:var(--hui-soft)}
+#collabRoot .ct-device-card select {width:auto;margin-top:0;min-width:180px}
 #collabRoot .ct-q-opt {font-size:12px;padding:4px 10px}
 @media(max-width:1200px){#collabRoot .ct-workspace{grid-template-columns:200px minmax(300px,1fr)}#collabRoot .ct-timeline{grid-column:2;border-top:1px solid var(--hui-border)}#collabRoot .ct-topics{grid-row:span 2}}
 @media(max-width:700px){#collabRoot .ct-workspace{display:block}#collabRoot .ct-topics nav{max-height:200px;overflow:auto}#collabRoot .ct-topics,#collabRoot .ct-document{border-right:0;border-bottom:1px solid var(--hui-border)}#collabRoot .ct-toolbar{flex-wrap:wrap}}

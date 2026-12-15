@@ -95,7 +95,7 @@ async function api(path, options={}) {
     const res = await fetch(path, request);
     const body = await res.json().catch(()=>({}));
     if (!res.ok) {
-      const err=new Error(body.error || `HTTP ${res.status}`);err.code=body.code||'';err.status=res.status;
+      const err=new Error(body.error || `HTTP ${res.status}`);err.code=body.code||'';err.status=res.status;err.body=body;
       if(body.code==='repository_required'&&body.error)toastActions.set(body.error,{label:lfT('绑定仓库','Add repository'),run:()=>typeof openRepositoryModal==='function'&&openRepositoryModal()});
       throw err;
     }
@@ -927,7 +927,13 @@ async function boot(){
       return;
     }
   }
-  if(isGuest&&state.authRequired){location.replace('/login.html');return}
+  if(isGuest&&state.authRequired){
+    const next=(location.pathname||'/')+(location.search||'')+(location.hash||'');
+    const keep=next&&next!=='/'&&!next.startsWith('/login.html');
+    try{if(keep)sessionStorage.setItem('agentflow.postLoginRedirect',next)}catch(_){}
+    location.replace(keep?'/login.html?next='+encodeURIComponent(next):'/login.html');
+    return;
+  }
   renderUserBadge();
 
   const view=restoredView();
@@ -961,6 +967,11 @@ async function boot(){
       if(id){if(state.selectedRun!==id)showRunDetail(id)}
       else if(state.selectedRun)showRunList();
       return;
+    }
+    if(name==='issues'){
+      const id=issueRouteId();
+      if(id){if(state.selectedIssue!==id||!state.drawerOpen)openIssueDetail(id)}
+      else if(state.drawerOpen)closeIssueDrawer(true);
     }
     if(name==='collab')loadCollabView();
     if(name==='flow')applyFlowRoute();
@@ -1873,6 +1884,16 @@ function routePart(index){
 function runRouteId(){
   return routePart(0)==='runs'?routePart(1):'';
 }
+function issueRouteId(){
+  const hash=location.hash||'';
+  const qIdx=hash.indexOf('?');
+  if(qIdx>=0){
+    const p=new URLSearchParams(hash.slice(qIdx+1)).get('issueId');
+    if(p)return p;
+  }
+  if(routePart(0)==='issues'&&routePart(1))return routePart(1);
+  return new URL(location.href).searchParams.get('issueId')||'';
+}
 function flowRouteId(){
   return routePart(0)==='flow'?routePart(1):'';
 }
@@ -1955,6 +1976,7 @@ function persistView(name,push=false){
   localStorage.setItem('agentflow.activeView',name);
   let next=`#/${name}`;
   if(name==='collab'){const id=collabLinkedTopic();if(id)next='#collab:'+encodeURIComponent(id);}
+  if(name==='issues'){const id=issueRouteId();if(id)next='#/issues?issueId='+encodeURIComponent(id);}
   if(name==='settings'&&location.hash===QUICK_ACCESS_EXECUTOR_SETTINGS)next=QUICK_ACCESS_EXECUTOR_SETTINGS;
   if(name==='runs'){
     const linked=runRouteId();
@@ -2033,7 +2055,8 @@ function switchView(name){
   document.body.classList.toggle('chat-next-active', name==='collaboration');
   if(name==='collaboration')mountNativeChat();
   showDirectRunButton(name==='flow');
-  closeIssueDrawer();
+  const pendingIssueId=name==='issues'?issueRouteId():'';
+  closeIssueDrawer(!!pendingIssueId);
   if(name!=='sops'&&typeof hideSOPCardMenu==='function')hideSOPCardMenu();
   if(name==='flow'){
     const routeWfId=routePart(1);
@@ -2084,7 +2107,7 @@ function switchView(name){
     }
     refreshRuns(false,true);
   }
-  if(name==='issues'){refreshIssues();renderSync();const issueId=new URL(location.href).searchParams.get('issueId');if(issueId)openIssueDetail(issueId)}
+  if(name==='issues'){refreshIssues();renderSync();if(pendingIssueId)openIssueDetail(pendingIssueId)}
 
   if(name==='collab' && typeof loadCollabView==='function') loadCollabView();
   if(name==='aiSchedules'){renderScheduleJobs();refreshAISchedules()}

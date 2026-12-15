@@ -202,7 +202,60 @@ func extractBlockingQuestions(entries []domain.CollabEntry) []domain.CollabBlock
 	return out
 }
 
-func (h *collabHandlers) enrichTopicDetail(_ *gin.Context, t domain.CollabTopic, entries []domain.CollabEntry, resp gin.H) {
+func deviceSupportsTool(dev domain.CollabDevice, tool string) bool {
+	want := strings.ToLower(strings.TrimSpace(tool))
+	if want == "" || len(dev.Tools) == 0 {
+		return true
+	}
+	for _, t := range dev.Tools {
+		if strings.EqualFold(strings.TrimSpace(t), want) {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *collabHandlers) eligibleDispatchDevices(c *gin.Context, t domain.CollabTopic, tool string) (ownedCapable, ownedOnline, otherOnline []domain.CollabDevice) {
+	if h.repo == nil {
+		return nil, nil, nil
+	}
+	all, err := h.repo.ListCollabDevices()
+	if err != nil {
+		return nil, nil, nil
+	}
+	if !authRequired() {
+		for _, dev := range all {
+			if dev.Status != "online" {
+				continue
+			}
+			ownedOnline = append(ownedOnline, dev)
+			if deviceSupportsTool(dev, tool) {
+				ownedCapable = append(ownedCapable, dev)
+			}
+		}
+		return ownedCapable, ownedOnline, nil
+	}
+	actorUID := h.actorUserID(c)
+	isAdmin := h.isPlatformAdmin(c.Request)
+	for _, dev := range all {
+		if dev.Status != "online" {
+			continue
+		}
+		if dev.OwnerUserID == actorUID || dev.OwnerUserID == 0 {
+			ownedOnline = append(ownedOnline, dev)
+			if deviceSupportsTool(dev, tool) {
+				ownedCapable = append(ownedCapable, dev)
+			}
+			continue
+		}
+		if isAdmin && (t.ProjectID == "" || h.projectMemberReads(t.ProjectID, dev.OwnerUserID)) && deviceSupportsTool(dev, tool) {
+			otherOnline = append(otherOnline, dev)
+		}
+	}
+	return ownedCapable, ownedOnline, otherOnline
+}
+
+func (h *collabHandlers) enrichTopicDetail(c *gin.Context, t domain.CollabTopic, entries []domain.CollabEntry, resp gin.H) {
 	if li := h.linkedIssueSummary(t); li != nil {
 		resp["linkedIssue"] = li
 	}
@@ -216,6 +269,15 @@ func (h *collabHandlers) enrichTopicDetail(_ *gin.Context, t domain.CollabTopic,
 	resp["rules"] = rules
 	resp["ruleConflicts"] = conflicts
 	resp["notificationConfigured"] = h.hasNotificationChannel(t.ProjectID)
+	if c != nil {
+		ownedCapable, ownedOnline, otherOnline := h.eligibleDispatchDevices(c, t, "")
+		avail := make([]domain.CollabDevice, 0, len(ownedOnline)+len(otherOnline))
+		avail = append(avail, ownedOnline...)
+		if len(ownedCapable) == 0 {
+			avail = append(avail, otherOnline...)
+		}
+		resp["availableDevices"] = avail
+	}
 	if t.ExecutorDeviceID != "" {
 		if dev, ok, err := h.repo.GetCollabDevice(t.ExecutorDeviceID); err == nil && ok {
 			resp["executorDevice"] = dev
@@ -256,11 +318,24 @@ func (h *collabHandlers) resolveEffectiveRules(t domain.CollabTopic, extraQuery 
 	}
 	tid := defaultTenantStore.projectTenant(t.ProjectID)
 	query := strings.TrimSpace(t.Title + " " + extraQuery + " " + truncateText(t.DocMarkdown, 300))
-	candidates := defaultSharedKBStore.listForProject(tid, t.ProjectID, query, "collab_rule")
-	hadQueryMatch := len(candidates) > 0
-	// Also inspect project-scoped approved rules even if phrasing differs slightly (still capped).
-	if !hadQueryMatch {
-		candidates = defaultSharedKBStore.listForProject(tid, t.ProjectID, "", "collab_rule")
+	var candidates []SharedKnowledgeItem
+	matchedIDs := map[string]bool{}
+	if query != "" {
+		candidates = defaultSharedKBStore.listForProject(tid, t.ProjectID, query, "collab_rule")
+		for _, it := range candidates {
+			matchedIDs[it.ID] = true
+		}
+	}
+	// Never blindly inject unrelated rules when the query matches nothing;
+	// only append rules explicitly marked mandatory for this project.
+	for _, it := range defaultSharedKBStore.listForProject(tid, t.ProjectID, "", "collab_rule") {
+		if matchedIDs[it.ID] || !it.Mandatory || !isSharedKBApproved(it) {
+			continue
+		}
+		if effectiveSharedKBScope(it) == "project" && it.SourceProjectID == t.ProjectID {
+			candidates = append(candidates, it)
+			matchedIDs[it.ID] = true
+		}
 	}
 	seen := map[string]bool{}
 	var pickedItems []SharedKnowledgeItem
@@ -272,10 +347,6 @@ func (h *collabHandlers) resolveEffectiveRules(t domain.CollabTopic, extraQuery 
 		}
 		scope := effectiveSharedKBScope(it)
 		if scope == "project" && it.SourceProjectID != t.ProjectID {
-			continue
-		}
-		// Keep unqueried fallback tight: only include org rules on actual query match.
-		if scope == "org" && query != "" && !hadQueryMatch {
 			continue
 		}
 		content := strings.TrimSpace(it.Content)
@@ -352,68 +423,75 @@ func formatCollabRulesSection(rules []domain.CollabRuleRef, conflicts []domain.C
 }
 
 type frozenCollabContext struct {
-	ContextVersion   int                         `json:"contextVersion"`
-	TopicUpdatedAt   time.Time                   `json:"topicUpdatedAt"`
-	DecisionRevision int                         `json:"decisionRevision"`
-	DecisionEntryID  string                      `json:"decisionEntryId,omitempty"`
-	Rules            []domain.CollabRuleRef      `json:"rules"`
-	Conflicts        []domain.CollabRuleConflict `json:"conflicts"`
-	PromptMarkdown   string                      `json:"promptMarkdown"`
-	SnapshotHash     string                      `json:"snapshotHash"`
+	ContextVersion     int                         `json:"contextVersion"`
+	TopicUpdatedAt     time.Time                   `json:"topicUpdatedAt"`
+	DecisionRevision   int                         `json:"decisionRevision"`
+	DecisionEntryID    string                      `json:"decisionEntryId,omitempty"`
+	Rules              []domain.CollabRuleRef      `json:"rules"`
+	Conflicts          []domain.CollabRuleConflict `json:"conflicts"`
+	RulesMarkdown      string                      `json:"rulesMarkdown"`
+	BasePromptMarkdown string                      `json:"basePromptMarkdown"`
+	PromptMarkdown     string                      `json:"promptMarkdown"`
+	SnapshotHash       string                      `json:"snapshotHash"`
 }
 
 func (h *collabHandlers) buildFrozenContext(t domain.CollabTopic, entries []domain.CollabEntry, sources []domain.CollabSource, extraInstruction string) frozenCollabContext {
 	dec := deliveryDecision(t, entries)
 	rules, conflicts := h.resolveEffectiveRules(t, extraInstruction, 5)
-	var b strings.Builder
-	fmt.Fprintf(&b, "# 协作议题：%s\n\n", t.Title)
-	fmt.Fprintf(&b, "## 冻结上下文快照\n- 议题：%s\n- 项目：%s\n- 仓库：%s\n- 基线分支：%s\n- 上下文版本：v%d（更新于 %s）\n- 决议修订：R%d\n",
+	rulesSection := strings.TrimSpace(formatCollabRulesSection(rules, conflicts))
+	var head strings.Builder
+	fmt.Fprintf(&head, "# 协作议题：%s\n\n", t.Title)
+	fmt.Fprintf(&head, "## 冻结上下文快照\n- 议题：%s\n- 项目：%s\n- 仓库：%s\n- 基线分支：%s\n- 上下文版本：v%d（更新于 %s）\n- 决议修订：R%d\n",
 		t.ID, t.ProjectID, t.RepositoryID, t.BaseBranch, max(1, t.ContextVersion), t.UpdatedAt.UTC().Format(time.RFC3339), dec.RevisionNumber)
 	if t.LinkedIssueID != "" {
-		fmt.Fprintf(&b, "- 关联需求：%s\n", t.LinkedIssueID)
+		fmt.Fprintf(&head, "- 关联需求：%s\n", t.LinkedIssueID)
 	}
 	if strings.TrimSpace(t.AcceptanceCriteria) != "" {
-		fmt.Fprintf(&b, "\n## 验收条件\n%s\n", strings.TrimSpace(t.AcceptanceCriteria))
+		fmt.Fprintf(&head, "\n## 验收条件\n%s\n", strings.TrimSpace(t.AcceptanceCriteria))
 	}
-	if ruleSection := formatCollabRulesSection(rules, conflicts); ruleSection != "" {
-		b.WriteString("\n" + ruleSection)
-	}
-	fmt.Fprintf(&b, "\n## 文档正文（已冻结 v%d）\n%s\n", max(1, t.ContextVersion), t.DocMarkdown)
+	var tail strings.Builder
+	fmt.Fprintf(&tail, "\n## 文档正文（已冻结 v%d）\n%s\n", max(1, t.ContextVersion), t.DocMarkdown)
 	if len(sources) > 0 {
-		b.WriteString("\n## 源头素材\n")
+		tail.WriteString("\n## 源头素材\n")
 		for _, s := range sources {
-			fmt.Fprintf(&b, "- %s（%s）\n", nonEmptyStr(s.RepoRelativePath, s.FileName), nonEmptyStr(s.Caption, s.FileName))
+			fmt.Fprintf(&tail, "- %s（%s）\n", nonEmptyStr(s.RepoRelativePath, s.FileName), nonEmptyStr(s.Caption, s.FileName))
 		}
 	}
 	if dec.DecisionEntryID != "" {
 		for _, e := range entries {
 			if e.ID == dec.DecisionEntryID {
-				fmt.Fprintf(&b, "\n## 最新正式决议（R%d）\n%s\n%s\n", dec.RevisionNumber, e.Summary, e.BodyMarkdown)
+				fmt.Fprintf(&tail, "\n## 最新正式决议（R%d）\n%s\n%s\n", dec.RevisionNumber, e.Summary, e.BodyMarkdown)
 				break
 			}
 		}
 	}
 	if _, open := collabConsensus(t, entries); len(open) > 0 {
-		b.WriteString("\n## 未解决意见与修改要求\n")
+		tail.WriteString("\n## 未解决意见与修改要求\n")
 		for _, e := range open {
-			fmt.Fprintf(&b, "- [%s] %s：%s\n", e.AuthorName, e.Summary, e.BodyMarkdown)
+			fmt.Fprintf(&tail, "- [%s] %s：%s\n", e.AuthorName, e.Summary, e.BodyMarkdown)
 		}
 	}
 	if strings.TrimSpace(extraInstruction) != "" {
-		fmt.Fprintf(&b, "\n## 本次追加指示\n%s\n", strings.TrimSpace(extraInstruction))
+		fmt.Fprintf(&tail, "\n## 本次追加指示\n%s\n", strings.TrimSpace(extraInstruction))
 	}
-	b.WriteString("\n## 交付要求\n完成后请将实际改动文件、测试/验证证据及未决问题回写到同一议题。\n")
-	prompt := b.String()
+	tail.WriteString("\n## 交付要求\n完成后请将实际改动文件、测试/验证证据及未决问题回写到同一议题。\n")
+	basePrompt := head.String() + tail.String()
+	prompt := basePrompt
+	if rulesSection != "" {
+		prompt = head.String() + "\n" + rulesSection + "\n" + tail.String()
+	}
 	sum := sha256.Sum256([]byte(prompt))
 	return frozenCollabContext{
-		ContextVersion:   max(1, t.ContextVersion),
-		TopicUpdatedAt:   t.UpdatedAt,
-		DecisionRevision: dec.RevisionNumber,
-		DecisionEntryID:  dec.DecisionEntryID,
-		Rules:            rules,
-		Conflicts:        conflicts,
-		PromptMarkdown:   prompt,
-		SnapshotHash:     hex.EncodeToString(sum[:8]),
+		ContextVersion:     max(1, t.ContextVersion),
+		TopicUpdatedAt:     t.UpdatedAt,
+		DecisionRevision:   dec.RevisionNumber,
+		DecisionEntryID:    dec.DecisionEntryID,
+		Rules:              rules,
+		Conflicts:          conflicts,
+		RulesMarkdown:      rulesSection,
+		BasePromptMarkdown: basePrompt,
+		PromptMarkdown:     prompt,
+		SnapshotHash:       hex.EncodeToString(sum[:8]),
 	}
 }
 
@@ -757,6 +835,7 @@ func (h *collabHandlers) dispatchTopic(c *gin.Context) {
 	if reqDevID == "" {
 		reqDevID = t.ExecutorDeviceID
 	}
+	var ownedCapable, ownedOnline, otherOnline []domain.CollabDevice
 	if reqDevID != "" {
 		if dev, found, err := h.repo.GetCollabDevice(reqDevID); err == nil && found {
 			if reqDevID == t.ExecutorDeviceID || !authRequired() || h.isPlatformAdmin(c.Request) || dev.OwnerUserID == 0 || dev.OwnerUserID == h.actorUserID(c) {
@@ -770,6 +849,29 @@ func (h *collabHandlers) dispatchTopic(c *gin.Context) {
 			collabError(c, 404, errors.New("指定的执行设备尚未注册"))
 			return
 		}
+	} else {
+		ownedCapable, ownedOnline, otherOnline = h.eligibleDispatchDevices(c, t, tool)
+		if len(ownedCapable) == 1 {
+			targetDev = ownedCapable[0]
+			deviceOnline = true
+		}
+	}
+	deviceMissingErr := func(unassigned bool) error {
+		extra := map[string]any{"unassigned": unassigned}
+		switch {
+		case len(ownedCapable) > 1:
+			extra["devices"] = ownedCapable
+			return &deliveryError{status: 409, code: "device_required", message: "检测到多台可用执行设备，请选择执行设备", extra: extra}
+		case len(ownedOnline) > 0:
+			extra["devices"] = ownedOnline
+			return &deliveryError{status: 409, code: "device_required", message: fmt.Sprintf("还没开始，请选择执行设备（当前在线设备不支持 %s）", tool), extra: extra}
+		case len(otherOnline) > 0:
+			extra["devices"] = otherOnline
+			return &deliveryError{status: 409, code: "device_required", message: "还没开始，请选择要派发的执行设备", extra: extra}
+		default:
+			extra["devices"] = []domain.CollabDevice{}
+			return &deliveryError{status: 409, code: "no_available_device", message: "还没开始，请选择执行设备", extra: extra}
+		}
 	}
 
 	var run domain.CollabDispatchRun
@@ -777,6 +879,7 @@ func (h *collabHandlers) dispatchTopic(c *gin.Context) {
 	var frozen frozenCollabContext
 	var updatedTopic domain.CollabTopic
 	alreadyActive := false
+	recovered := false
 	pendingAdoption := false
 	replay := false
 	actor := h.actor(c)
@@ -806,6 +909,60 @@ func (h *collabHandlers) dispatchTopic(c *gin.Context) {
 			return err
 		}
 		if latest, ok, err := tx.LatestCollabDispatchRun(t.ID); err == nil && ok && isActiveCollabRun(latest.Status) {
+			if latest.TargetDevice == "" && fresh.ExecutorDeviceID == "" {
+				// Recover an existing legacy unassigned queued task while preserving original requestId/dedup.
+				if targetDev.ID == "" && reqDevID == "" {
+					return deviceMissingErr(true)
+				}
+				resolvedID := targetDev.ID
+				resolvedName := targetDev.Name
+				if resolvedID == "" {
+					resolvedID = reqDevID
+					resolvedName = nonEmptyStr(strings.TrimSpace(in.DeviceName), reqDevID)
+				}
+				frozen = h.buildFrozenContext(fresh, entries, sources, "")
+				fresh.ExecutorDeviceID = resolvedID
+				fresh.ExecutorDeviceName = resolvedName
+				fresh.ExecutorTool = tool
+				runStatus := "queued"
+				if !deviceOnline {
+					runStatus = "queued_for_device"
+				}
+				latest.TargetDevice = resolvedID
+				latest.TargetDeviceName = resolvedName
+				latest.Status = runStatus
+				latest.Verdict = runStatus
+				latest.RuleRefs = frozen.Rules
+				if rUp, uErr := tx.UpdateCollabDispatchRun(latest); uErr != nil {
+					return uErr
+				} else {
+					run = rUp
+				}
+				cmds, _ := tx.ListCollabCommands(t.ID, 50)
+				for i := len(cmds) - 1; i >= 0; i-- {
+					if (cmds[i].Status == "queued" || cmds[i].Status == "claimed") && cmds[i].TargetDeviceID == "" {
+						cItem := cmds[i]
+						cItem.TargetDeviceID = resolvedID
+						cItem.Status = "queued"
+						cItem.ClaimedByDeviceID = ""
+						cItem.ClaimedAt = nil
+						cItem.PayloadMarkdown = frozen.PromptMarkdown
+						cItem.MetaJSON = mergeCommandRuleMeta(cItem.MetaJSON, frozen)
+						cUp, cErr := tx.UpdateCollabCommand(cItem)
+						if cErr != nil {
+							return cErr
+						}
+						cmd = cUp
+						break
+					}
+				}
+				if err := tx.SaveCollabTopicMetadata(fresh); err != nil {
+					return err
+				}
+				recovered = true
+				updatedTopic = fresh
+				return nil
+			}
 			run = latest
 			alreadyActive = true
 			dec := deliveryDecision(fresh, entries)
@@ -830,6 +987,9 @@ func (h *collabHandlers) dispatchTopic(c *gin.Context) {
 		frozen = h.buildFrozenContext(fresh, entries, sources, "")
 		if in.BlockOnRuleConflict && len(frozen.Conflicts) > 0 {
 			return &deliveryError{status: 409, code: "rule_conflict", message: frozen.Conflicts[0].Reason}
+		}
+		if targetDev.ID == "" && reqDevID == "" {
+			return deviceMissingErr(false)
 		}
 		if fresh.LinkedIssueID == "" && fresh.ProjectID != "" {
 			fresh.LinkedIssueID = "iss_" + fresh.ID
@@ -880,16 +1040,19 @@ func (h *collabHandlers) dispatchTopic(c *gin.Context) {
 			return err
 		}
 		meta, _ := json.Marshal(map[string]any{
-			"contextVersion":   frozen.ContextVersion,
-			"decisionRevision": frozen.DecisionRevision,
-			"snapshotHash":     frozen.SnapshotHash,
-			"ruleRefs":         frozen.Rules,
-			"verifyCmd":        fresh.VerifyCmd,
-			"maxAttempts":      fresh.MaxAttempts,
-			"maxDurationSec":   fresh.MaxDurationSec,
-			"round":            fresh.ActiveRound,
-			"runId":            run.ID,
-			"linkedIssueId":    fresh.LinkedIssueID,
+			"contextVersion":     frozen.ContextVersion,
+			"decisionRevision":   frozen.DecisionRevision,
+			"snapshotHash":       frozen.SnapshotHash,
+			"ruleRefs":           frozen.Rules,
+			"rulesMarkdown":      frozen.RulesMarkdown,
+			"hasRules":           true,
+			"basePromptMarkdown": frozen.BasePromptMarkdown,
+			"verifyCmd":          fresh.VerifyCmd,
+			"maxAttempts":        fresh.MaxAttempts,
+			"maxDurationSec":     fresh.MaxDurationSec,
+			"round":              fresh.ActiveRound,
+			"runId":              run.ID,
+			"linkedIssueId":      fresh.LinkedIssueID,
 		})
 		cmd = domain.CollabCommand{
 			ID:              "cmd_" + uuid.NewString(),
@@ -915,7 +1078,28 @@ func (h *collabHandlers) dispatchTopic(c *gin.Context) {
 		return
 	}
 	if replay {
-		c.JSON(200, gin.H{"ok": true, "replay": true, "run": run, "command": cmd, "promptMarkdown": cmd.PayloadMarkdown, "deviceOnline": deviceOnline})
+		c.JSON(200, gin.H{"ok": true, "replay": true, "run": run, "command": cmd, "promptMarkdown": cmd.PayloadMarkdown, "targetDeviceId": updatedTopic.ExecutorDeviceID, "targetDeviceName": updatedTopic.ExecutorDeviceName, "deviceOnline": deviceOnline})
+		return
+	}
+	if recovered {
+		linkedIssue := h.ensureLinkedIssue(updatedTopic)
+		c.JSON(200, gin.H{
+			"ok":                     true,
+			"recovered":              true,
+			"run":                    run,
+			"command":                cmd,
+			"linkedIssue":            linkedIssue,
+			"contextVersion":         frozen.ContextVersion,
+			"ruleRefs":               frozen.Rules,
+			"rulesMarkdown":          frozen.RulesMarkdown,
+			"hasRules":               true,
+			"basePromptMarkdown":     frozen.BasePromptMarkdown,
+			"promptMarkdown":         frozen.PromptMarkdown,
+			"targetDeviceId":         updatedTopic.ExecutorDeviceID,
+			"targetDeviceName":       updatedTopic.ExecutorDeviceName,
+			"deviceOnline":           deviceOnline,
+			"notificationConfigured": h.hasNotificationChannel(updatedTopic.ProjectID),
+		})
 		return
 	}
 	if alreadyActive {
@@ -939,6 +1123,9 @@ func (h *collabHandlers) dispatchTopic(c *gin.Context) {
 		"decisionRevision":       frozen.DecisionRevision,
 		"snapshotHash":           frozen.SnapshotHash,
 		"ruleRefs":               frozen.Rules,
+		"rulesMarkdown":          frozen.RulesMarkdown,
+		"hasRules":               true,
+		"basePromptMarkdown":     frozen.BasePromptMarkdown,
 		"ruleConflicts":          frozen.Conflicts,
 		"promptMarkdown":         frozen.PromptMarkdown,
 		"targetDeviceId":         updatedTopic.ExecutorDeviceID,
@@ -1040,7 +1227,11 @@ func (h *collabHandlers) followUpTopic(c *gin.Context) {
 		if fresh.Status != "active" {
 			fresh.Status = "active"
 		}
-		rules, _ := h.resolveEffectiveRules(fresh, feedback, 5)
+		rules, conflicts := h.resolveEffectiveRules(fresh, feedback, 5)
+		rulesMarkdown := strings.TrimSpace(formatCollabRulesSection(rules, conflicts))
+		entries, _ := tx.ListCollabEntries(t.ID)
+		sources, _ := tx.ListCollabSources(t.ID)
+		basePrompt := h.buildFrozenContext(fresh, entries, sources, "").BasePromptMarkdown
 		entryMeta, _ := json.Marshal(map[string]any{"loopFeedback": reqID, "queuedCommand": true})
 		if _, err := tx.CreateCollabEntry(domain.CollabEntry{
 			ID:            "ce_" + uuid.NewString(),
@@ -1058,11 +1249,14 @@ func (h *collabHandlers) followUpTopic(c *gin.Context) {
 			return err
 		}
 		cmdMeta, _ := json.Marshal(map[string]any{
-			"contextVersion": max(1, fresh.ContextVersion),
-			"ruleRefs":       rules,
-			"verifyCmd":      fresh.VerifyCmd,
-			"maxAttempts":    fresh.MaxAttempts,
-			"maxDurationSec": fresh.MaxDurationSec,
+			"contextVersion":     max(1, fresh.ContextVersion),
+			"ruleRefs":           rules,
+			"rulesMarkdown":      rulesMarkdown,
+			"hasRules":           true,
+			"basePromptMarkdown": basePrompt,
+			"verifyCmd":          fresh.VerifyCmd,
+			"maxAttempts":        fresh.MaxAttempts,
+			"maxDurationSec":     fresh.MaxDurationSec,
 		})
 		cmd = domain.CollabCommand{
 			ID:              "cmd_" + uuid.NewString(),
@@ -1247,13 +1441,19 @@ func (h *collabHandlers) replyQuestion(c *gin.Context) {
 		}); err != nil {
 			return err
 		}
-		rules, _ := h.resolveEffectiveRules(fresh, reply, 5)
+		rules, conflicts := h.resolveEffectiveRules(fresh, reply, 5)
+		rulesMarkdown := strings.TrimSpace(formatCollabRulesSection(rules, conflicts))
+		sources, _ := tx.ListCollabSources(t.ID)
+		basePrompt := h.buildFrozenContext(fresh, entries, sources, "").BasePromptMarkdown
 		cmdMeta, _ := json.Marshal(map[string]any{
-			"contextVersion": max(1, fresh.ContextVersion),
-			"ruleRefs":       rules,
-			"questionId":     q.QuestionID,
-			"prompt":         q.Prompt,
-			"verifyCmd":      fresh.VerifyCmd,
+			"contextVersion":     max(1, fresh.ContextVersion),
+			"ruleRefs":           rules,
+			"rulesMarkdown":      rulesMarkdown,
+			"hasRules":           true,
+			"basePromptMarkdown": basePrompt,
+			"questionId":         q.QuestionID,
+			"prompt":             q.Prompt,
+			"verifyCmd":          fresh.VerifyCmd,
 		})
 		cmd = domain.CollabCommand{
 			ID:              "cmd_" + uuid.NewString(),
@@ -1318,6 +1518,30 @@ func (h *collabHandlers) replyQuestion(c *gin.Context) {
 	})
 }
 
+func mergeCommandRuleMeta(raw string, frozen frozenCollabContext) string {
+	m := map[string]any{}
+	if strings.TrimSpace(raw) != "" {
+		_ = json.Unmarshal([]byte(raw), &m)
+	}
+	m["contextVersion"] = frozen.ContextVersion
+	m["ruleRefs"] = frozen.Rules
+	m["rulesMarkdown"] = frozen.RulesMarkdown
+	m["hasRules"] = true
+	m["basePromptMarkdown"] = frozen.BasePromptMarkdown
+	out, err := json.Marshal(m)
+	if err != nil {
+		return raw
+	}
+	return string(out)
+}
+
+func handoffTargetRound(kind string, activeRound int) int {
+	if kind == "continue" {
+		return max(0, activeRound-1)
+	}
+	return max(1, activeRound)
+}
+
 // POST /api/collab/topics/:id/handoff
 func (h *collabHandlers) handoffTopic(c *gin.Context) {
 	t, ok := h.topic(c)
@@ -1341,18 +1565,93 @@ func (h *collabHandlers) handoffTopic(c *gin.Context) {
 		collabError(c, 404, errors.New("目标设备未注册，请先在该设备登录 Companion"))
 		return
 	}
+	if authRequired() && !h.isPlatformAdmin(c.Request) && t.ProjectID != "" && dev.OwnerUserID != 0 && !h.projectMemberReads(t.ProjectID, dev.OwnerUserID) {
+		collabError(c, 403, errors.New("目标设备所属成员无权访问该项目，不能转交"))
+		return
+	}
 	actor := h.actor(c)
 	var updated domain.CollabTopic
+	var reassigned []domain.CollabCommand
 	err = withCollabWrite(h.repo, t, func(tx *repo.Store, fresh domain.CollabTopic) error {
 		oldDev := fresh.ExecutorDeviceID
+		entries, _ := tx.ListCollabEntries(t.ID)
+		sources, _ := tx.ListCollabSources(t.ID)
+		frozen := h.buildFrozenContext(fresh, entries, sources, "")
+		allCmds, _ := tx.ListCollabCommands(t.ID, 50)
+		var pending []domain.CollabCommand
+		for _, cm := range allCmds {
+			if (cm.Status == "queued" || cm.Status == "claimed") && cm.TargetDeviceID != dev.ID {
+				pending = append(pending, cm)
+			}
+		}
 		if oldDev != "" && oldDev != dev.ID {
-			if err := tx.SupersedeQueuedCollabCommands(t.ID, oldDev); err != nil {
+			if err := tx.SupersedeOtherDeviceCollabCommands(t.ID, dev.ID); err != nil {
 				return err
+			}
+			fresh.ActiveRound++
+			for _, oldCmd := range pending {
+				if oldCmd.Kind == "cancel" {
+					continue
+				}
+				newCmd := oldCmd
+				newCmd.ID = "cmd_" + uuid.NewString()
+				newCmd.RequestID = fmt.Sprintf("handoff:%s:%s:r%d", nonEmptyStr(oldCmd.RequestID, oldCmd.ID), dev.ID, fresh.ActiveRound)
+				newCmd.Status = "queued"
+				newCmd.TargetDeviceID = dev.ID
+				newCmd.TargetRound = handoffTargetRound(oldCmd.Kind, fresh.ActiveRound)
+				newCmd.ClaimedByDeviceID = ""
+				newCmd.ClaimedAt = nil
+				newCmd.AppliedAt = nil
+				newCmd.AppliedLeaseID = ""
+				newCmd.RejectReason = ""
+				newCmd.MetaJSON = mergeCommandRuleMeta(oldCmd.MetaJSON, frozen)
+				if oldCmd.Kind == "start" {
+					newCmd.PayloadMarkdown = frozen.PromptMarkdown
+				}
+				created, cErr := tx.CreateCollabCommand(newCmd)
+				if cErr != nil {
+					return cErr
+				}
+				reassigned = append(reassigned, created)
+			}
+		} else if oldDev == "" {
+			if fresh.ActiveRound <= 0 {
+				fresh.ActiveRound = 1
+			}
+			for _, oldCmd := range pending {
+				if oldCmd.Kind == "cancel" {
+					continue
+				}
+				// Reassign unassigned queued command in-place, preserving original ID & requestId dedup.
+				oldCmd.Status = "queued"
+				oldCmd.TargetDeviceID = dev.ID
+				oldCmd.TargetRound = handoffTargetRound(oldCmd.Kind, fresh.ActiveRound)
+				oldCmd.ClaimedByDeviceID = ""
+				oldCmd.ClaimedAt = nil
+				oldCmd.MetaJSON = mergeCommandRuleMeta(oldCmd.MetaJSON, frozen)
+				if oldCmd.Kind == "start" {
+					oldCmd.PayloadMarkdown = frozen.PromptMarkdown
+				}
+				upCmd, cErr := tx.UpdateCollabCommand(oldCmd)
+				if cErr != nil {
+					return cErr
+				}
+				reassigned = append(reassigned, upCmd)
 			}
 		}
 		fresh.ExecutorDeviceID = dev.ID
 		fresh.ExecutorDeviceName = dev.Name
-		fresh.ActiveRound++
+		if latest, rOK, _ := tx.LatestCollabDispatchRun(t.ID); rOK && isActiveCollabRun(latest.Status) {
+			latest.TargetDevice = dev.ID
+			latest.TargetDeviceName = dev.Name
+			latest.Round = fresh.ActiveRound
+			if dev.Status == "online" {
+				latest.Status, latest.Verdict = "queued", "queued"
+			} else {
+				latest.Status, latest.Verdict = "queued_for_device", "queued_for_device"
+			}
+			_, _ = tx.UpdateCollabDispatchRun(latest)
+		}
 		if err := tx.SaveCollabTopicMetadata(fresh); err != nil {
 			return err
 		}
@@ -1373,7 +1672,10 @@ func (h *collabHandlers) handoffTopic(c *gin.Context) {
 		writeDeliveryResult(c, nil, err)
 		return
 	}
-	c.JSON(200, gin.H{"ok": true, "topic": updated, "device": dev})
+	if reassigned == nil {
+		reassigned = []domain.CollabCommand{}
+	}
+	c.JSON(200, gin.H{"ok": true, "topic": updated, "device": dev, "commands": reassigned})
 }
 
 type loopEventInput struct {
@@ -1657,18 +1959,17 @@ func (h *collabHandlers) ingestLoopEvent(c *gin.Context) {
 						hasFailedCheck = true
 					}
 				}
-				commitRef := strings.TrimSpace(in.CommitOrRef)
+				rawRef := strings.TrimSpace(in.CommitOrRef)
+				hasArtifact := (rawRef != "" && !strings.HasPrefix(rawRef, "loop:")) || len(in.Files) > 0
+				commitRef := rawRef
 				if commitRef == "" && len(in.Files) > 0 {
 					commitRef = in.Files[0].Path
 				}
-				if commitRef == "" {
-					commitRef = "loop:" + nonEmptyStr(in.LeaseID, in.EventID)
-				}
-				evidenceComplete := (strings.TrimSpace(in.CommitOrRef) != "" || len(in.Files) > 0) && hasPassedCheck && !hasFailedCheck
+				evidenceComplete := hasArtifact && hasPassedCheck && !hasFailedCheck
 				verStatus := domain.VerificationUnverified
 				if hasFailedCheck {
 					verStatus = domain.VerificationFailed
-				} else if in.Source == "loop" && hasPassedCheck {
+				} else if in.Source == "loop" && evidenceComplete {
 					verStatus = domain.VerificationPassed
 				}
 				targetEnv := nonEmptyStr(strings.TrimSpace(in.TargetEnv), domain.DeliveryEnvLocalSample)
@@ -1680,7 +1981,7 @@ func (h *collabHandlers) ingestLoopEvent(c *gin.Context) {
 					reqEnv = ""
 				}
 				rulesUsed := in.AppliedRules
-				if len(rulesUsed) == 0 {
+				if rulesUsed == nil {
 					rulesUsed = run.RuleRefs
 				}
 				cand := domain.DeliveryCandidate{
@@ -1743,12 +2044,23 @@ func (h *collabHandlers) ingestLoopEvent(c *gin.Context) {
 		// Blocking question -> structured CollabBlockingQuestion entry.
 		if in.Question != "" && (in.Kind == "question" || normStatus == "waiting_human") {
 			qid := nonEmptyStr(strings.TrimSpace(in.QuestionID), "q_"+in.EventID)
+			promptText := strings.TrimSpace(in.Question)
 			qExists := false
 			for _, e := range entries {
-				if e.Stance == "question" && strings.Contains(e.MetaJSON, `"questionId":"`+qid+`"`) {
-					qExists = true
+				if e.Stance != "question" || strings.TrimSpace(e.MetaJSON) == "" {
+					continue
+				}
+				var existing domain.CollabBlockingQuestion
+				if json.Unmarshal([]byte(e.MetaJSON), &existing) != nil || existing.QuestionID != qid {
+					continue
+				}
+				if existing.Status == "resolved" && existing.Prompt != "" && existing.Prompt != promptText && existing.EventID != in.EventID {
+					// Defense against legacy clients reusing a resolved questionId for a brand-new question.
+					qid = qid + "_" + in.EventID
 					break
 				}
+				qExists = true
+				break
 			}
 			if !qExists {
 				q := domain.CollabBlockingQuestion{
@@ -1855,6 +2167,7 @@ func (h *collabHandlers) promoteTopicRule(c *gin.Context) {
 		Scope           string `json:"scope"` // project | org
 		Title           string `json:"title"`
 		AcceptanceCheck string `json:"acceptanceCheck"`
+		Mandatory       bool   `json:"mandatory"`
 		ExpiresAt       string `json:"expiresAt"`
 		Approve         *bool  `json:"approve"`
 	}
@@ -1883,6 +2196,13 @@ func (h *collabHandlers) promoteTopicRule(c *gin.Context) {
 		collabError(c, 500, err)
 		return
 	}
+	isReturnedReceipt := func(e domain.CollabEntry) bool {
+		if e.Kind != domain.CollabEntryKindAcceptanceReceipt || strings.TrimSpace(e.MetaJSON) == "" {
+			return false
+		}
+		var rec domain.AcceptanceReceipt
+		return json.Unmarshal([]byte(e.MetaJSON), &rec) == nil && rec.Stage == domain.AcceptanceStageReturned
+	}
 	var src *domain.CollabEntry
 	if id := strings.TrimSpace(in.SourceEntryID); id != "" {
 		for i := range entries {
@@ -1899,9 +2219,13 @@ func (h *collabHandlers) promoteTopicRule(c *gin.Context) {
 			collabError(c, 400, errors.New("只能从已保存的正式决议或验收记录固化为可复用规则"))
 			return
 		}
+		if isReturnedReceipt(*src) {
+			collabError(c, 400, errors.New("已退回的交付记录不能当成已验收结论固化为团队规则"))
+			return
+		}
 	} else {
 		for i := len(entries) - 1; i >= 0; i-- {
-			if entries[i].Stance == "decision" || entries[i].Kind == domain.CollabEntryKindAcceptanceReceipt {
+			if (entries[i].Stance == "decision" || entries[i].Kind == domain.CollabEntryKindAcceptanceReceipt) && !isReturnedReceipt(entries[i]) {
 				src = &entries[i]
 				break
 			}
@@ -1959,6 +2283,7 @@ func (h *collabHandlers) promoteTopicRule(c *gin.Context) {
 		SourceKind:        sourceKind,
 		Scope:             scope,
 		AcceptanceCheck:   strings.TrimSpace(in.AcceptanceCheck),
+		Mandatory:         in.Mandatory,
 		ExpiresAt:         strings.TrimSpace(in.ExpiresAt),
 		ApprovalStatus:    approvalStatus,
 		VerifiedByHuman:   verified,
@@ -2030,6 +2355,7 @@ func (h *collabHandlers) inbox(c *gin.Context) {
 		case sheet.CurrentCandidate != nil && sheet.CurrentCandidate.LatestStage != domain.AcceptanceStageReturned &&
 			(sheet.CurrentCandidate.LatestStage != domain.AcceptanceStageBusinessAccepted || sheet.DeliveryStage == "awaiting_target_env") &&
 			sheet.CurrentCandidate.VerificationStatus != domain.VerificationFailed &&
+			!(sheet.CurrentCandidate.SourceKind == "loop_verified" && !sheet.CurrentCandidate.EvidenceComplete) &&
 			!sheet.CurrentCandidate.Stale && !sheet.CurrentCandidate.NeedsReverify:
 			base.Category = "ready_for_acceptance"
 			base.Headline = fmt.Sprintf("%s 可验收 · %s", sheet.CurrentCandidate.VersionLabel, sheet.NextGap)
