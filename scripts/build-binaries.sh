@@ -68,5 +68,13 @@ if [[ $mode != platform ]]; then
 fi
 if [[ $mode != helpers ]]; then
   printf '\nBuilding agentflow for the platform…\n'
+  platform_ldflags="-s -w"
+  if [[ -n "${WEBUDDY_VERSION:-}" ]]; then
+    platform_ldflags+=" -X agentflow/internal/httpapi.BuildVersion=${WEBUDDY_VERSION}"
+  fi
+  if [[ -n "${WEBUDDY_COMMIT:-}" ]]; then
+    platform_ldflags+=" -X agentflow/internal/httpapi.BuildCommit=${WEBUDDY_COMMIT}"
+  fi
+  flags=(-p="$jobs" -trimpath "-ldflags=${platform_ldflags}")
   build '' ./cmd/agentflow
 fi

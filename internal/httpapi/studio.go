@@ -43,12 +43,52 @@ func stampStudioIndex(static fs.FS, raw []byte) []byte {
 	return []byte(html)
 }
 
+// BuildVersion and BuildCommit may be injected at link time via -ldflags
+// (for example -X agentflow/internal/httpapi.BuildVersion=v0.1.0). Runtime
+// environment variables and baked files still take precedence when set.
+var (
+	BuildVersion string
+	BuildCommit  string
+)
+
 // defaultBuildCommitFile is written by docker build from WEBUDDY_COMMIT (or
 // legacy LOOPFORGE_COMMIT) build-arg, or from git HEAD when none was passed.
 const (
-	defaultBuildCommitFile = "/app/webuddy-commit"
-	legacyBuildCommitFile  = "/app/loopforge-commit"
+	defaultBuildCommitFile  = "/app/webuddy-commit"
+	legacyBuildCommitFile   = "/app/loopforge-commit"
+	defaultBuildVersionFile = "/app/webuddy-version"
 )
+
+var buildVersionPattern = regexp.MustCompile(`^v?(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$`)
+
+// buildVersion returns the normalized SemVer label (prefixed with "v") baked
+// into the binary or supplied via environment/file, or "" when unset/invalid.
+func buildVersion() string {
+	raw := strings.TrimSpace(versionSource())
+	if raw == "" || len(raw) > 64 || !buildVersionPattern.MatchString(raw) {
+		return ""
+	}
+	if !strings.HasPrefix(raw, "v") {
+		raw = "v" + raw
+	}
+	return raw
+}
+
+func versionSource() string {
+	if raw := strings.TrimSpace(os.Getenv("WEBUDDY_VERSION")); raw != "" {
+		return raw
+	}
+	path := strings.TrimSpace(os.Getenv("WEBUDDY_VERSION_FILE"))
+	if path == "" {
+		path = defaultBuildVersionFile
+	}
+	if body, err := os.ReadFile(path); err == nil {
+		if trimmed := strings.TrimSpace(string(body)); trimmed != "" {
+			return trimmed
+		}
+	}
+	return strings.TrimSpace(BuildVersion)
+}
 
 // buildCommit is the git SHA baked into a published image. A short label in
 // the corner is enough to tell two images apart.
@@ -88,20 +128,30 @@ func commitSource() string {
 			}
 		}
 	}
-	return ""
+	return strings.TrimSpace(BuildCommit)
 }
 
 func injectBuildCommit(html string) string {
+	version := buildVersion()
 	short, full := buildCommit()
-	if short == "" || !strings.Contains(html, "</body>") {
+	if (version == "" && short == "") || !strings.Contains(html, "</body>") {
 		return html
+	}
+	text, title := short, "镜像版本 "+full
+	switch {
+	case version != "" && short != "":
+		text = version + " · " + short
+		title = "Webuddy " + version + " (" + full + ")"
+	case version != "":
+		text = version
+		title = "Webuddy " + version
 	}
 	// Inline style: login and vscode pages do not share the workbench stylesheet.
 	// The CSP allows style-src 'unsafe-inline' and forbids inline scripts.
 	label := fmt.Sprintf(
 		`<style>.webuddy-build{position:fixed;right:12px;bottom:8px;z-index:35;margin:0;font:11px/1 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;letter-spacing:.02em;color:#7c7c82;user-select:text}</style><span class="webuddy-build" title="%s">%s</span></body>`,
-		htmlpkg.EscapeString("镜像版本 "+full),
-		htmlpkg.EscapeString(short),
+		htmlpkg.EscapeString(title),
+		htmlpkg.EscapeString(text),
 	)
 	return strings.Replace(html, "</body>", label, 1)
 }

@@ -1062,7 +1062,7 @@ func (s *Server) health(c *gin.Context) {
 	}
 	kbOK, kbReason, kbSource := healthKBCache.ok, healthKBCache.reason, healthKBCache.source
 	healthKBCache.mu.Unlock()
-	c.JSON(http.StatusOK, map[string]any{
+	payload := map[string]any{
 		"status": "ok",
 		"role":   "api",
 		"pid":    os.Getpid(),
@@ -1071,7 +1071,14 @@ func (s *Server) health(c *gin.Context) {
 			"reason":    kbReason,
 			"source":    kbSource,
 		},
-	})
+	}
+	if ver := buildVersion(); ver != "" {
+		payload["version"] = ver
+	}
+	if _, full := buildCommit(); full != "" {
+		payload["commit"] = full
+	}
+	c.JSON(http.StatusOK, payload)
 }
 
 func (s *Server) capabilities(c *gin.Context) {
