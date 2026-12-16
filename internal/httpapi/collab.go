@@ -214,7 +214,7 @@ func (h *collabHandlers) detail(c *gin.Context) {
 	t.EntryCount = int64(len(entries))
 	t.SourceCount = int64(len(visibleSources))
 	collabSourcesURL(visibleSources)
-	resp := gin.H{"topic": t, "sources": visibleSources, "entries": entries}
+	resp := gin.H{"topic": t, "sources": visibleSources, "entries": redactTakeoverEntries(entries)}
 	h.enrichTopicDetail(c, t, entries, resp)
 	c.JSON(200, resp)
 }
@@ -332,24 +332,22 @@ func (h *collabHandlers) saveTopic(c *gin.Context) {
 			writeDeliveryResult(c, nil, err)
 			return
 		}
+		sourceRef := ""
 		if in.SourceRef != nil {
-			if ref := strings.TrimSpace(*in.SourceRef); ref != "" {
-				marker := "`" + ref + "`"
-				if existingList, lErr := h.repo.ListCollabTopics(t.ProjectID); lErr == nil {
-					for _, ex := range existingList {
-						if strings.Contains(ex.DocMarkdown, marker) {
-							c.Header("X-Webuddy-Topic-Reused", "1")
-							c.JSON(200, ex)
-							return
-						}
-					}
-				}
-				if !strings.Contains(t.DocMarkdown, marker) {
-					if strings.TrimSpace(t.DocMarkdown) == "" {
-						t.DocMarkdown = "> 来源：" + marker
-					} else {
-						t.DocMarkdown = strings.TrimRight(t.DocMarkdown, "\n") + "\n\n> 来源：" + marker
-					}
+			sourceRef = strings.TrimSpace(*in.SourceRef)
+		}
+		if sourceRef != "" {
+			if len(sourceRef) > 191 {
+				writeDeliveryResult(c, nil, &deliveryError{status: 400, code: "invalid_input", message: "sourceRef 过长"})
+				return
+			}
+			t.SourceRef = sourceRef
+			marker := "`" + sourceRef + "`"
+			if !strings.Contains(t.DocMarkdown, marker) {
+				if strings.TrimSpace(t.DocMarkdown) == "" {
+					t.DocMarkdown = "> 来源：" + marker
+				} else {
+					t.DocMarkdown = strings.TrimRight(t.DocMarkdown, "\n") + "\n\n> 来源：" + marker
 				}
 			}
 		}
@@ -363,7 +361,21 @@ func (h *collabHandlers) saveTopic(c *gin.Context) {
 		}
 		t.DocRepoPath = ".webuddy/topics/" + t.Slug + "/doc.md"
 		t.CreatedBy = t.UpdatedBy
-		t, err = h.repo.CreateCollabTopic(t)
+		if sourceRef != "" {
+			var wasCreated bool
+			var conflictCount int
+			t, wasCreated, conflictCount, err = h.repo.CreateOrGetCollabTopicBySourceRef(t)
+			if err == nil && !wasCreated {
+				c.Header("X-Webuddy-Topic-Reused", "1")
+				if conflictCount > 1 {
+					c.Header("X-Webuddy-Topic-Conflict-Count", fmt.Sprintf("%d", conflictCount))
+				}
+				c.JSON(200, t)
+				return
+			}
+		} else {
+			t, err = h.repo.CreateCollabTopic(t)
+		}
 		status = 201
 	} else {
 		err = withCollabWrite(h.repo, t, func(tx *repo.Store, fresh domain.CollabTopic) error {

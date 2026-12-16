@@ -760,7 +760,7 @@ func (knowledgeSubmissionRow) TableName() string { return "knowledge_submissions
 
 // allModels lists every table for the sqlite test schema (AutoMigrate).
 func allModels() []any {
-	return []any{collabTopicRow{}, collabSourceRow{}, collabEntryRow{}, collabDispatchRunRow{}, collabInterventionRow{}, collabDeviceRow{}, collabCommandRow{}, domain.BotUserBinding{}, domain.BotBindingChallenge{}, domain.BotConnection{}, domain.BotConversation{}, domain.BotInteraction{}, notificationBotRow{}, botCredentialRow{}, domain.NotificationDelivery{},
+	return []any{collabTopicRow{}, collabSourceRow{}, collabSourceBindingRow{}, collabPrivateNoteRow{}, collabEntryRow{}, collabDispatchRunRow{}, collabInterventionRow{}, collabDeviceRow{}, collabCommandRow{}, domain.BotUserBinding{}, domain.BotBindingChallenge{}, domain.BotConnection{}, domain.BotConversation{}, domain.BotInteraction{}, notificationBotRow{}, botCredentialRow{}, domain.NotificationDelivery{},
 		userRow{}, localAccountRow{}, userConfigRow{}, gitSSHKeyRow{}, gitHTTPCredentialRow{}, authIntegrationRow{}, platformCodeBuddyKeyRow{}, apiTokenRow{}, genericTemplateRow{},
 		insightSourceRow{}, insightExecutionRow{},
 		projectRow{}, projectMemberRow{}, repositoryRow{}, businessDomainRow{}, businessDomainAssignmentRow{},
@@ -787,6 +787,7 @@ type collabTopicRow struct {
 	ProjectID          string `gorm:"index;size:96"`
 	RepositoryID       string `gorm:"type:text"`
 	LinkedIssueID      string `gorm:"index;size:96"`
+	SourceRef          string `gorm:"index;size:191"`
 	ExecutorDeviceID   string `gorm:"index;size:128"`
 	ExecutorDeviceName string `gorm:"type:text"`
 	ExecutorTool       string `gorm:"size:32"`
@@ -813,6 +814,28 @@ type collabTopicRow struct {
 }
 
 func (collabTopicRow) TableName() string { return "collab_topics" }
+
+type collabSourceBindingRow struct {
+	ProjectID string `gorm:"primaryKey;size:96"`
+	SourceRef string `gorm:"primaryKey;size:191"`
+	TopicID   string `gorm:"index;size:96"`
+	CreatedAt time.Time
+}
+
+func (collabSourceBindingRow) TableName() string { return "collab_source_bindings" }
+
+type collabPrivateNoteRow struct {
+	ID              string `gorm:"primaryKey;size:96"`
+	TopicID         string `gorm:"index;size:96"`
+	RequestID       string `gorm:"uniqueIndex;size:128"`
+	SenderUserID    int64  `gorm:"index"`
+	RecipientUserID int64  `gorm:"index"`
+	Body            string `gorm:"type:longtext"`
+	CreatedAt       time.Time
+	UpdatedAt       time.Time
+}
+
+func (collabPrivateNoteRow) TableName() string { return "collab_private_notes" }
 
 type collabSourceRow struct {
 	ID               string `gorm:"primaryKey;size:96"`

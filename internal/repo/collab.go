@@ -43,7 +43,7 @@ func collabTopicFromRow(r collabTopicRow) domain.CollabTopic {
 	}
 	v := domain.CollabTopic{
 		LastActivityAt: r.UpdatedAt, ID: r.ID, ProjectID: r.ProjectID, RepositoryID: r.RepositoryID,
-		LinkedIssueID: r.LinkedIssueID, ExecutorDeviceID: r.ExecutorDeviceID, ExecutorDeviceName: r.ExecutorDeviceName,
+		LinkedIssueID: r.LinkedIssueID, SourceRef: r.SourceRef, ExecutorDeviceID: r.ExecutorDeviceID, ExecutorDeviceName: r.ExecutorDeviceName,
 		ExecutorTool: r.ExecutorTool, BoundWorkspaceID: r.BoundWorkspaceID, ActiveRunID: r.ActiveRunID,
 		ActiveRound: r.ActiveRound, ContextVersion: ctxVer, AcceptanceCriteria: r.AcceptanceCriteria,
 		VerifyCmd: r.VerifyCmd, MaxAttempts: r.MaxAttempts, MaxDurationSec: r.MaxDurationSec,
@@ -59,7 +59,7 @@ func collabTopicToRow(v domain.CollabTopic) collabTopicRow {
 	}
 	r := collabTopicRow{
 		ID: v.ID, ProjectID: v.ProjectID, RepositoryID: v.RepositoryID,
-		LinkedIssueID: v.LinkedIssueID, ExecutorDeviceID: v.ExecutorDeviceID, ExecutorDeviceName: v.ExecutorDeviceName,
+		LinkedIssueID: v.LinkedIssueID, SourceRef: v.SourceRef, ExecutorDeviceID: v.ExecutorDeviceID, ExecutorDeviceName: v.ExecutorDeviceName,
 		ExecutorTool: v.ExecutorTool, BoundWorkspaceID: v.BoundWorkspaceID, ActiveRunID: v.ActiveRunID,
 		ActiveRound: v.ActiveRound, ContextVersion: v.ContextVersion, AcceptanceCriteria: v.AcceptanceCriteria,
 		VerifyCmd: v.VerifyCmd, MaxAttempts: v.MaxAttempts, MaxDurationSec: v.MaxDurationSec,
@@ -283,6 +283,12 @@ func (r *CollabRepo) DeleteCollabTopic(id string) error {
 		if err := tx.Where("topic_id = ?", id).Delete(&collabCommandRow{}).Error; err != nil {
 			return err
 		}
+		if err := tx.Where("topic_id = ?", id).Delete(&collabSourceBindingRow{}).Error; err != nil {
+			return err
+		}
+		if err := tx.Where("topic_id = ?", id).Delete(&collabPrivateNoteRow{}).Error; err != nil {
+			return err
+		}
 		return tx.Where("id = ?", id).Delete(&collabTopicRow{}).Error
 	})
 }
@@ -455,7 +461,7 @@ func (r *CollabRepo) CollabSearchEntries(ids []string) (map[string][]domain.Coll
 		return out, nil
 	}
 	var rows []collabEntryRow
-	err := r.DB.Select("topic_id, stance, summary, body_markdown").Where("topic_id IN ?", ids).Order("created_at ASC, id ASC").Find(&rows).Error
+	err := r.DB.Select("topic_id, stance, summary, body_markdown").Where("topic_id IN ? AND kind <> ?", ids, "takeover_request").Order("created_at ASC, id ASC").Find(&rows).Error
 	for _, row := range rows {
 		out[row.TopicID] = append(out[row.TopicID], domain.CollabEntry{Stance: row.Stance, Summary: row.Summary, BodyMarkdown: row.BodyMarkdown})
 	}
@@ -475,6 +481,6 @@ func (r *CollabRepo) CollabMatchingEntryTopics(ids, tokens []string, limit int) 
 		args = append(args, token, token)
 	}
 	var hits []string
-	err := r.DB.Model(&collabEntryRow{}).Where("topic_id IN ?", ids).Where(strings.Join(predicates, " OR "), args...).Group("topic_id").Order("MAX(updated_at) DESC, topic_id").Limit(limit).Pluck("topic_id", &hits).Error
+	err := r.DB.Model(&collabEntryRow{}).Where("topic_id IN ? AND kind <> ?", ids, "takeover_request").Where(strings.Join(predicates, " OR "), args...).Group("topic_id").Order("MAX(updated_at) DESC, topic_id").Limit(limit).Pluck("topic_id", &hits).Error
 	return hits, err
 }

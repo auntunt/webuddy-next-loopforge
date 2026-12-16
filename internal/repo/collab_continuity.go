@@ -4,6 +4,7 @@ import (
 	"agentflow/internal/domain"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"time"
 
@@ -258,13 +259,34 @@ func (r *CollabRepo) UpdateCollabCommand(c domain.CollabCommand) (domain.CollabC
 }
 
 func (r *CollabRepo) ListCollabCommands(topicID string, limit int) ([]domain.CollabCommand, error) {
-	q := r.DB.Model(&collabCommandRow{}).Where("topic_id = ?", topicID).Order("created_at ASC, id ASC")
-	if limit > 0 {
-		q = q.Limit(limit)
+	return r.ListCollabCommandsByFilter(topicID, nil, "", 0, limit)
+}
+
+// ListCollabCommandsByFilter returns matching commands in chronological ascending order.
+// When limit > 0, it fetches the MOST RECENT limit rows (never truncating active tail rows
+// behind older history) and reverses them back into ascending order. When limit <= 0, all
+// matching rows are returned without truncation.
+func (r *CollabRepo) ListCollabCommandsByFilter(topicID string, statuses []string, kind string, round int, limit int) ([]domain.CollabCommand, error) {
+	q := r.DB.Model(&collabCommandRow{}).Where("topic_id = ?", topicID)
+	if len(statuses) > 0 {
+		q = q.Where("status IN ?", statuses)
+	}
+	if strings.TrimSpace(kind) != "" {
+		q = q.Where("kind = ?", strings.TrimSpace(kind))
+	}
+	if round > 0 {
+		q = q.Where("target_round = ?", round)
 	}
 	var rows []collabCommandRow
-	if err := q.Find(&rows).Error; err != nil {
-		return nil, err
+	if limit > 0 {
+		if err := q.Order("created_at DESC, id DESC").Limit(limit).Find(&rows).Error; err != nil {
+			return nil, err
+		}
+		slices.Reverse(rows)
+	} else {
+		if err := q.Order("created_at ASC, id ASC").Find(&rows).Error; err != nil {
+			return nil, err
+		}
 	}
 	out := make([]domain.CollabCommand, 0, len(rows))
 	for _, row := range rows {
@@ -349,4 +371,173 @@ func (r *CollabRepo) ListPendingCollabCommandsForTopics(topicIDs []string) ([]do
 		out = append(out, collabCommandFromRow(row))
 	}
 	return out, nil
+}
+
+func escapeLikeBang(s string) string {
+	s = strings.ReplaceAll(s, "!", "!!")
+	s = strings.ReplaceAll(s, "%", "!%")
+	s = strings.ReplaceAll(s, "_", "!_")
+	return s
+}
+
+// CreateOrGetCollabTopicBySourceRef atomically binds (project_id, source_ref) -> topic_id
+// inside a database transaction so concurrent submissions never create duplicate topics and
+// later doc_markdown rewrites never break the origin link. Legacy topics carrying the backticked
+// source_ref in doc_markdown are backfilled; historical duplicates are preserved and counted.
+func (r *CollabRepo) CreateOrGetCollabTopicBySourceRef(v domain.CollabTopic) (domain.CollabTopic, bool, int, error) {
+	ref := strings.TrimSpace(v.SourceRef)
+	if ref == "" {
+		created, err := r.CreateCollabTopic(v)
+		return created, err == nil, 0, err
+	}
+	v.SourceRef = ref
+	var result domain.CollabTopic
+	created := false
+	conflictCount := 0
+	txErr := r.DB.Transaction(func(tx *gorm.DB) error {
+		var binding collabSourceBindingRow
+		bErr := tx.Where("project_id = ? AND source_ref = ?", v.ProjectID, ref).Take(&binding).Error
+		if bErr == nil {
+			var existing collabTopicRow
+			tErr := tx.Where("id = ?", binding.TopicID).Take(&existing).Error
+			if tErr == nil {
+				result = collabTopicFromRow(existing)
+				return nil
+			}
+			if !errors.Is(tErr, gorm.ErrRecordNotFound) {
+				return tErr
+			}
+			_ = tx.Where("project_id = ? AND source_ref = ?", v.ProjectID, ref).Delete(&collabSourceBindingRow{}).Error
+		} else if !errors.Is(bErr, gorm.ErrRecordNotFound) {
+			return bErr
+		}
+		marker := "`" + ref + "`"
+		var candidates []collabTopicRow
+		if err := tx.Where("project_id = ? AND (source_ref = ? OR doc_markdown LIKE ? ESCAPE '!')", v.ProjectID, ref, "%"+escapeLikeBang(marker)+"%").
+			Order("created_at ASC, id ASC").Find(&candidates).Error; err != nil {
+			return err
+		}
+		var matches []collabTopicRow
+		for _, cand := range candidates {
+			if cand.SourceRef == ref || strings.Contains(cand.DocMarkdown, marker) {
+				matches = append(matches, cand)
+			}
+		}
+		if len(matches) > 0 {
+			winner := matches[0]
+			conflictCount = len(matches)
+			if winner.SourceRef == "" {
+				winner.SourceRef = ref
+				_ = tx.Model(&collabTopicRow{}).Where("id = ?", winner.ID).UpdateColumn("source_ref", ref).Error
+			}
+			_ = tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&collabSourceBindingRow{
+				ProjectID: v.ProjectID, SourceRef: ref, TopicID: winner.ID, CreatedAt: time.Now().UTC(),
+			}).Error
+			result = collabTopicFromRow(winner)
+			return nil
+		}
+		now := time.Now().UTC()
+		v.CreatedAt = now
+		v.UpdatedAt = now.Truncate(time.Millisecond)
+		v.LastActivityAt = v.UpdatedAt
+		row := collabTopicToRow(v)
+		if err := tx.Create(&row).Error; err != nil {
+			return err
+		}
+		if err := tx.Create(&collabSourceBindingRow{
+			ProjectID: v.ProjectID, SourceRef: ref, TopicID: v.ID, CreatedAt: now,
+		}).Error; err != nil {
+			return err
+		}
+		result = v
+		created = true
+		return nil
+	})
+	if txErr != nil {
+		var binding collabSourceBindingRow
+		if err := r.DB.Where("project_id = ? AND source_ref = ?", v.ProjectID, ref).Take(&binding).Error; err == nil {
+			var existing collabTopicRow
+			if err2 := r.DB.Where("id = ?", binding.TopicID).Take(&existing).Error; err2 == nil {
+				return collabTopicFromRow(existing), false, 0, nil
+			}
+		}
+		return domain.CollabTopic{}, false, 0, txErr
+	}
+	return result, created, conflictCount, nil
+}
+
+func (r *CollabRepo) ListCollabSourceBindings(projectID, exactRef, prefix string) ([]domain.CollabSourceBinding, error) {
+	q := r.DB.Model(&collabSourceBindingRow{})
+	if strings.TrimSpace(projectID) != "" {
+		q = q.Where("project_id = ?", strings.TrimSpace(projectID))
+	}
+	if strings.TrimSpace(exactRef) != "" {
+		q = q.Where("source_ref = ?", strings.TrimSpace(exactRef))
+	} else if strings.TrimSpace(prefix) != "" {
+		q = q.Where("source_ref LIKE ? ESCAPE '!'", escapeLikeBang(strings.TrimSpace(prefix))+"%")
+	}
+	var rows []collabSourceBindingRow
+	if err := q.Order("created_at ASC, topic_id ASC").Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	out := make([]domain.CollabSourceBinding, 0, len(rows))
+	for _, row := range rows {
+		if strings.TrimSpace(prefix) != "" && !strings.HasPrefix(row.SourceRef, strings.TrimSpace(prefix)) {
+			continue
+		}
+		out = append(out, domain.CollabSourceBinding{
+			ProjectID: row.ProjectID, SourceRef: row.SourceRef, TopicID: row.TopicID, CreatedAt: row.CreatedAt,
+		})
+	}
+	return out, nil
+}
+
+func (r *CollabRepo) UpsertCollabPrivateNote(n domain.CollabPrivateNote) (domain.CollabPrivateNote, error) {
+	now := time.Now().UTC()
+	var existing collabPrivateNoteRow
+	err := r.DB.Where("request_id = ?", n.RequestID).Take(&existing).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		row := collabPrivateNoteRow{
+			ID: n.ID, TopicID: n.TopicID, RequestID: n.RequestID,
+			SenderUserID: n.SenderUserID, RecipientUserID: n.RecipientUserID,
+			Body: n.Body, CreatedAt: now, UpdatedAt: now,
+		}
+		if err := r.DB.Create(&row).Error; err != nil {
+			return domain.CollabPrivateNote{}, err
+		}
+		n.CreatedAt, n.UpdatedAt = now, now
+		return n, nil
+	}
+	if err != nil {
+		return domain.CollabPrivateNote{}, err
+	}
+	existing.Body = n.Body
+	existing.UpdatedAt = now
+	if err := r.DB.Model(&existing).UpdateColumns(map[string]any{"body": n.Body, "updated_at": now}).Error; err != nil {
+		return domain.CollabPrivateNote{}, err
+	}
+	return domain.CollabPrivateNote{
+		ID: existing.ID, TopicID: existing.TopicID, RequestID: existing.RequestID,
+		SenderUserID: existing.SenderUserID, RecipientUserID: existing.RecipientUserID,
+		Body: existing.Body, CreatedAt: existing.CreatedAt, UpdatedAt: existing.UpdatedAt,
+	}, nil
+}
+
+func (r *CollabRepo) GetCollabPrivateNoteByRequestID(requestID string) (domain.CollabPrivateNote, bool, error) {
+	if strings.TrimSpace(requestID) == "" {
+		return domain.CollabPrivateNote{}, false, nil
+	}
+	var row collabPrivateNoteRow
+	err := r.DB.Where("request_id = ?", strings.TrimSpace(requestID)).Take(&row).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return domain.CollabPrivateNote{}, false, nil
+	}
+	if err != nil {
+		return domain.CollabPrivateNote{}, false, err
+	}
+	return domain.CollabPrivateNote{
+		ID: row.ID, TopicID: row.TopicID, RequestID: row.RequestID,
+		SenderUserID: row.SenderUserID, RecipientUserID: row.RecipientUserID,
+		Body: row.Body, CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt,
+	}, true, nil
 }

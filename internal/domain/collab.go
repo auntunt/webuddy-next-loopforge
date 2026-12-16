@@ -12,6 +12,7 @@ type CollabTopic struct {
 	ProjectID          string    `json:"projectId"`
 	RepositoryID       string    `json:"repositoryId"`
 	LinkedIssueID      string    `json:"linkedIssueId,omitempty"`
+	SourceRef          string    `json:"sourceRef,omitempty"`
 	ExecutorDeviceID   string    `json:"executorDeviceId,omitempty"`
 	ExecutorDeviceName string    `json:"executorDeviceName,omitempty"`
 	ExecutorTool       string    `json:"executorTool,omitempty"`
@@ -38,6 +39,24 @@ type CollabTopic struct {
 	SourceCount    int64     `json:"sourceCount"`
 	EntryCount     int64     `json:"entryCount"`
 	AuditCount     int64     `json:"auditCount"`
+}
+
+type CollabSourceBinding struct {
+	ProjectID string    `json:"projectId"`
+	SourceRef string    `json:"sourceRef"`
+	TopicID   string    `json:"topicId"`
+	CreatedAt time.Time `json:"createdAt"`
+}
+
+type CollabPrivateNote struct {
+	ID              string    `json:"id"`
+	TopicID         string    `json:"topicId"`
+	RequestID       string    `json:"requestId"`
+	SenderUserID    int64     `json:"senderUserId"`
+	RecipientUserID int64     `json:"recipientUserId"`
+	Body            string    `json:"body"`
+	CreatedAt       time.Time `json:"createdAt"`
+	UpdatedAt       time.Time `json:"updatedAt"`
 }
 
 type CollabSource struct {

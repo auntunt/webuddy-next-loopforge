@@ -458,8 +458,9 @@ func (h *collabHandlers) searchDualKB(ctx context.Context, query, projectID, rep
 				} else if !scope.forPolish && qLower != "" {
 					for i := len(entries) - 1; i >= 0; i-- {
 						e := entries[i]
-						if scoreTextMatch(qLower, e.Summary, e.BodyMarkdown) > 0 {
-							text = e.Summary + " " + e.BodyMarkdown
+						body := stripLegacyPrivateNoteBody(e.BodyMarkdown)
+						if scoreTextMatch(qLower, e.Summary, body) > 0 {
+							text = e.Summary + " " + body
 							score = max(score, scoreTextMatch(qLower, t.Title, text))
 							break
 						}

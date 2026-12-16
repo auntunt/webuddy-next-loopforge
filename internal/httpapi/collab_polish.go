@@ -75,7 +75,7 @@ func (h *collabHandlers) polishPrompt(c *gin.Context) {
 				if unresolved {
 					label = "未解决反对意见（disagree）"
 				}
-				line := fmt.Sprintf("- [%s] %s：%s %s\n", label, e.AuthorName, truncateText(e.Summary, 140), truncateText(e.BodyMarkdown, 500))
+				line := fmt.Sprintf("- [%s] %s：%s %s\n", label, e.AuthorName, truncateText(e.Summary, 140), truncateText(stripLegacyPrivateNoteBody(e.BodyMarkdown), 500))
 				background.WriteString(line)
 				framed.WriteString(untrustedBlock("entry", line))
 			}

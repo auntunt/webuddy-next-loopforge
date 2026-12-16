@@ -114,15 +114,16 @@ func (h *collabHandlers) orchestrate(c *gin.Context) {
 		return
 	}
 
-	_, disagreements := collabConsensus(t, entries)
-	prompt := masterOrchestratorPrompt(t, cmd, entries, sources)
+	safeEntries := redactTakeoverEntries(entries)
+	_, disagreements := collabConsensus(t, safeEntries)
+	prompt := masterOrchestratorPrompt(t, cmd, safeEntries, sources)
 	orchestratorBody, model, reason := h.completeCollab(c.Request.Context(), masterOrchestratorSystemPrompt, prompt, collabOverrideOptions{
 		maxTokens: 700, temperature: 0.3, timeout: 18 * time.Second, responseLimit: 256 * 1024,
 	})
 	usedMode := "llm"
 	if strings.TrimSpace(orchestratorBody) == "" {
 		usedMode = "structured"
-		orchestratorBody = buildStructuredOrchestration(entries, disagreements, sources)
+		orchestratorBody = buildStructuredOrchestration(safeEntries, disagreements, sources)
 	}
 
 	// Keep the original section header with the note, including multiline commands.

@@ -2177,6 +2177,8 @@ export default function App() {
                                   acceptanceCriteria: keepEdits ? base.acceptanceCriteria : (t.acceptanceCriteria || ""),
                                   expectedUpdatedAt: t.updatedAt || "",
                                   expectedContextVersion: t.contextVersion || 0,
+                                  sourceConflict: Boolean(item?.conflict),
+                                  sourceConflictCount: Number(item?.conflictCount || 0),
                                   conflict: false,
                                 };
                               };
@@ -2220,6 +2222,8 @@ export default function App() {
                                     reopenMode: false,
                                     reopenReason: "",
                                     dirty: false,
+                                    sourceConflict: false,
+                                    sourceConflictCount: 0,
                                     conflict: false,
                                   };
                                   setHandoffError("");
@@ -3301,6 +3305,8 @@ export default function App() {
                 expectedUpdatedAt: t.updatedAt || "",
                 expectedContextVersion: t.contextVersion || 0,
                 dirty: false,
+                sourceConflict: Boolean(fresh?.conflict),
+                sourceConflictCount: Number(fresh?.conflictCount || 0),
                 conflict: false,
               } : prev);
             }
@@ -3354,6 +3360,11 @@ export default function App() {
                 <div style={{ fontSize: 12, padding: "8px 10px", borderRadius: 8, background: "rgba(53, 156, 100, 0.12)", color: "#1d6f42", border: "1px solid rgba(53, 156, 100, 0.35)" }}>
                   已完成并验收{handoffTarget.existingVersion ? `（${handoffTarget.existingVersion}）` : ""} · 议题已关闭，重复进入不会自动重跑。
                 </div>
+                {handoffTarget.sourceConflict && handoffTarget.sourceConflictCount > 1 ? (
+                  <div style={{ fontSize: 12, padding: "7px 10px", borderRadius: 8, background: "rgba(217, 119, 6, 0.12)", color: "#92400e", border: "1px solid rgba(217, 119, 6, 0.35)" }}>
+                    检测到历史上有 {handoffTarget.sourceConflictCount} 条议题曾引用同一消息，当前打开最早创建的一条，请核对。
+                  </div>
+                ) : null}
                 <div style={{ fontSize: 12.5 }}><strong>标题：</strong>{handoffTarget.title}</div>
                 {projName ? <div style={{ fontSize: 12, color: "var(--muted, #5f6368)" }}>所属项目：{projName}</div> : null}
                 {handoffTarget.acceptanceCriteria ? (
@@ -3389,9 +3400,16 @@ export default function App() {
             ) : (
               <>
                 {isExisting ? (
-                  <div style={{ fontSize: 12, padding: "8px 10px", borderRadius: 8, background: "color-mix(in srgb, var(--accent, #684ce9) 10%, var(--surface, #fff))", border: "1px solid color-mix(in srgb, var(--accent, #684ce9) 35%, var(--line, #e2e8f0))" }}>
-                    当前进度：{handoffTarget.existingStageLabel || "已有议题"}{handoffTarget.expectedContextVersion ? ` · v${handoffTarget.expectedContextVersion}` : ""}。如需补充要求，修改后点击「更新本次要求」，不会重复创建议题。
-                  </div>
+                  <>
+                    <div style={{ fontSize: 12, padding: "8px 10px", borderRadius: 8, background: "color-mix(in srgb, var(--accent, #684ce9) 10%, var(--surface, #fff))", border: "1px solid color-mix(in srgb, var(--accent, #684ce9) 35%, var(--line, #e2e8f0))" }}>
+                      当前进度：{handoffTarget.existingStageLabel || "已有议题"}{handoffTarget.expectedContextVersion ? ` · v${handoffTarget.expectedContextVersion}` : ""}。如需补充要求，修改后点击「更新本次要求」，不会重复创建议题。
+                    </div>
+                    {handoffTarget.sourceConflict && handoffTarget.sourceConflictCount > 1 ? (
+                      <div style={{ fontSize: 12, padding: "7px 10px", borderRadius: 8, background: "rgba(217, 119, 6, 0.12)", color: "#92400e", border: "1px solid rgba(217, 119, 6, 0.35)" }}>
+                        检测到历史上有 {handoffTarget.sourceConflictCount} 条议题曾引用同一消息，当前打开最早创建的一条，请核对。
+                      </div>
+                    ) : null}
+                  </>
                 ) : (
                   <div style={{ fontSize: 12, color: "var(--muted, #5f6368)" }}>
                     将此群消息转为协作议题并保留原文与来源；若无可用设备，会直接引导你请同事接手。同一条消息重复提交会关联同一议题。
@@ -3604,18 +3622,13 @@ export default function App() {
                       setHandoffSaving(true);
                       setHandoffError("");
                       try {
-                        const marker = `\`${handoffTarget.sourceRef}\``;
-                        let safeDoc = handoffTarget.docMarkdown;
-                        if (String(handoffTarget.origDoc || "").includes(marker) && !safeDoc.includes(marker)) {
-                          safeDoc = `${safeDoc.replace(/\n+$/, "")}\n\n> 来源：${marker}`;
-                        }
                         const resp = await fetch(`/api/collab/topics/${encodeURIComponent(handoffTarget.existingTopicId)}`, {
                           method: "PUT",
                           credentials: "same-origin",
                           headers: { "content-type": "application/json", accept: "application/json" },
                           body: JSON.stringify({
                             title: handoffTarget.title.trim(),
-                            docMarkdown: safeDoc,
+                            docMarkdown: handoffTarget.docMarkdown,
                             acceptanceCriteria: handoffTarget.acceptanceCriteria,
                             expectedUpdatedAt: handoffTarget.expectedUpdatedAt || undefined,
                             expectedContextVersion: handoffTarget.expectedContextVersion || undefined,
