@@ -1665,6 +1665,7 @@ function mountNativeChat(){
             const hp=new URLSearchParams();
             if(typeof message.focus==='string'&&message.focus)hp.set('focus',message.focus);
             if(typeof message.prompt==='string'&&message.prompt)hp.set('prompt',message.prompt);
+            if(typeof message.tool==='string'&&message.tool)hp.set('tool',message.tool);
             const qs=hp.toString();
             cu.hash='#collab:'+encodeURIComponent(message.topicId)+(qs?'?'+qs:'');
           }else{

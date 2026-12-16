@@ -90,7 +90,7 @@
 #collabRoot .ct-inbox-head {display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px;font-size:12px;font-weight:600;color:var(--hui-text)}
 #collabRoot .ct-inbox-pills {display:flex;flex-wrap:wrap;gap:4px;margin-bottom:8px}
 #collabRoot .ct-inbox-pill {display:inline-flex;align-items:center;padding:2px 7px;border-radius:999px;font-size:11px;font-weight:600;border:1px solid color-mix(in srgb,var(--hui-accent) 35%,var(--hui-border));background:var(--hui-surface);color:var(--hui-text)}
-#collabRoot .ct-inbox-pill[data-cat="needs_reply"],#collabRoot .ct-inbox-pill[data-cat="stop_unconfirmed"] {border-color:color-mix(in srgb,#d99b26 55%,var(--hui-border));background:color-mix(in srgb,#d99b26 12%,var(--hui-surface))}
+#collabRoot .ct-inbox-pill[data-cat="needs_reply"],#collabRoot .ct-inbox-pill[data-cat="stop_unconfirmed"],#collabRoot .ct-inbox-pill[data-cat="executor_offline"] {border-color:color-mix(in srgb,#d99b26 55%,var(--hui-border));background:color-mix(in srgb,#d99b26 12%,var(--hui-surface))}
 #collabRoot .ct-inbox-pill[data-cat="ready_for_acceptance"] {border-color:color-mix(in srgb,#359c64 55%,var(--hui-border));background:color-mix(in srgb,#359c64 12%,var(--hui-surface))}
 #collabRoot .ct-inbox-pill[data-cat="takeover_requested"] {border-color:color-mix(in srgb,var(--hui-accent) 55%,var(--hui-border));background:color-mix(in srgb,var(--hui-accent) 12%,var(--hui-surface))}
 #collabRoot .ct-inbox-group-title {font-size:11px;font-weight:600;color:var(--hui-muted);margin:6px 0 4px}
@@ -101,6 +101,7 @@
 #collabRoot .ct-topic-chip {display:inline-block;margin-left:6px;padding:1px 6px;border-radius:999px;font-size:10.5px;font-weight:600;background:color-mix(in srgb,#d99b26 16%,var(--hui-surface));color:var(--hui-text)}
 #collabRoot .ct-topic-chip[data-cat="ready_for_acceptance"] {background:color-mix(in srgb,#359c64 16%,var(--hui-surface))}
 #collabRoot .ct-topic-chip[data-cat="takeover_requested"] {background:color-mix(in srgb,var(--hui-accent) 16%,var(--hui-surface))}
+#collabRoot .ct-topic-chip[data-cat="executor_offline"] {background:color-mix(in srgb,#d99b26 18%,var(--hui-surface))}
 #collabRoot .ct-topics-toggle {display:none;width:100%;margin:8px 0 4px;text-align:left;justify-content:space-between;align-items:center}
 #collabRoot .ct-device-card input[type="text"] {width:auto;min-width:160px;flex:1 1 160px;margin-top:0}
 #collabRoot .ct-error-box {padding:24px;margin:24px;border:1px solid color-mix(in srgb,#d94646 45%,var(--hui-border));border-radius:12px;background:color-mix(in srgb,#d94646 6%,var(--hui-surface))}

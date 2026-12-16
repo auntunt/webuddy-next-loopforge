@@ -250,9 +250,21 @@ func TestCollabRetest9c40Regressions(t *testing.T) {
 	if err := store.DB.Exec("UPDATE collab_devices SET last_seen_at = ?, status = 'offline' WHERE id = ?", time.Now().UTC().Add(-10*time.Minute), "dev_a").Error; err != nil {
 		t.Fatalf("mark dev_a offline: %v", err)
 	}
+	// Offline running handoff without forceImmediate must wait (stop_unconfirmed) and enqueue cancel for dev_a.
 	ho := call(ckAlice, "POST", b3h+"/handoff", map[string]any{"targetDeviceId": "dev_c", "reason": "离线"}, 200)
-	if ho["mayHavePartialProgress"] != true {
-		t.Fatalf("expected mayHavePartialProgress=true: %+v", ho)
+	if ho["mayHavePartialProgress"] != true || ho["awaitingStop"] != true || ho["handoffState"] != "stop_unconfirmed" {
+		t.Fatalf("expected stop_unconfirmed awaitingStop on offline running handoff: %+v", ho)
+	}
+	clC0 := call(ckCarol, "GET", "/api/collab/commands/claim?deviceId=dev_c", nil, 200)
+	for _, raw := range clC0["commands"].([]any) {
+		if raw.(map[string]any)["topicId"] == t3h["id"] {
+			t.Fatalf("expected dev_c to claim 0 before forceImmediate, got %+v", raw)
+		}
+	}
+	// Explicit forceImmediate after review releases dev_c.
+	hoForce := call(ckAlice, "POST", b3h+"/handoff", map[string]any{"targetDeviceId": "dev_c", "forceImmediate": true, "reason": "核对后强行接管"}, 200)
+	if hoForce["awaitingStop"] != false || hoForce["mayHavePartialProgress"] != true {
+		t.Fatalf("expected released forceImmediate handoff: %+v", hoForce)
 	}
 	clC := call(ckCarol, "GET", "/api/collab/commands/claim?deviceId=dev_c", nil, 200)
 	gotC := 0

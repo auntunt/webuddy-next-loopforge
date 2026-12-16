@@ -94,6 +94,7 @@ const inboxCatLabels = {
   ready_for_acceptance: "待验收",
   takeover_requested: "待接手",
   stop_unconfirmed: "待确认停止",
+  executor_offline: "原电脑离线 · 可换机",
   failed: "处理失败",
   needs_reverify: "待复验",
 };
@@ -107,6 +108,7 @@ export default function HomeWelcome({ onOpenView, onStartTask, hasProjects = tru
     ["ready_for_acceptance", "待验收", countOf("readyForAcceptance", "ready_for_acceptance")],
     ["takeover_requested", "待接手", countOf("takeoverRequested", "takeover_requested")],
     ["stop_unconfirmed", "待确认停止", countOf("stopUnconfirmed", "stop_unconfirmed")],
+    ["executor_offline", "可换机", countOf("executorOffline", "executor_offline")],
     ["failed", "处理失败", countOf("failed", "failed")],
   ].filter(([, , n]) => n > 0);
   const mineNeeds = needs.filter((x) => x.forMe);
@@ -214,7 +216,7 @@ export default function HomeWelcome({ onOpenView, onStartTask, hasProjects = tru
                     background:
                       cat === "ready_for_acceptance"
                         ? "rgba(53, 156, 100, 0.12)"
-                        : cat === "needs_reply" || cat === "stop_unconfirmed"
+                        : cat === "needs_reply" || cat === "stop_unconfirmed" || cat === "executor_offline"
                           ? "rgba(217, 155, 38, 0.14)"
                           : "color-mix(in srgb, var(--accent, #684ce9) 12%, transparent)",
                     color: "var(--text, #191c1f)",

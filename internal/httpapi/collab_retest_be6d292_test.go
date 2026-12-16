@@ -270,7 +270,12 @@ func TestCollabRetestBe6d292Regressions(t *testing.T) {
 	}
 	call(ckAlice, http.MethodPost, "/api/collab/commands/"+repCmdID+"/ack", map[string]any{"deviceId": "dev_a", "status": "applied", "runId": "la2", "leaseId": "lea2", "contextVersion": 1}, 200)
 	_ = store.DB.Exec("UPDATE collab_devices SET status = 'offline', last_seen_at = ? WHERE id = 'dev_a'", time.Now().UTC().Add(-5*time.Minute)).Error
-	call(ckAlice, http.MethodPost, "/api/collab/topics/"+id2+"/handoff", map[string]any{"targetDeviceId": "dev_c", "reason": "离线转交"}, 200)
+	// Offline running device after reply ack requires stop_unconfirmed check before forceImmediate release.
+	ho2 := call(ckAlice, http.MethodPost, "/api/collab/topics/"+id2+"/handoff", map[string]any{"targetDeviceId": "dev_c", "reason": "离线转交"}, 200)
+	if ho2["awaitingStop"] != true || ho2["handoffState"] != "stop_unconfirmed" {
+		t.Fatalf("expected stop_unconfirmed on offline running handoff, got %+v", ho2)
+	}
+	call(ckAlice, http.MethodPost, "/api/collab/topics/"+id2+"/handoff", map[string]any{"targetDeviceId": "dev_c", "forceImmediate": true, "reason": "核对后强行接管"}, 200)
 	clC2 := call(ckCarol, http.MethodGet, "/api/collab/commands/claim?deviceId=dev_c", nil, 200)
 	var c2Prompt string
 	for _, raw := range clC2["commands"].([]any) {

@@ -338,6 +338,7 @@ func (h *collabHandlers) saveTopic(c *gin.Context) {
 				if existingList, lErr := h.repo.ListCollabTopics(t.ProjectID); lErr == nil {
 					for _, ex := range existingList {
 						if strings.Contains(ex.DocMarkdown, marker) {
+							c.Header("X-Webuddy-Topic-Reused", "1")
 							c.JSON(200, ex)
 							return
 						}

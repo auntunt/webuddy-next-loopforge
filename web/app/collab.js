@@ -184,6 +184,11 @@ function collabLinkedPrompt() {
   if (fromHash) return fromHash;
   try { return new URL(location.href).searchParams.get('prompt') || ''; } catch (_) { return ''; }
 }
+function collabLinkedTool() {
+  const fromHash = collabHashQuery().get('tool');
+  if (fromHash) return String(fromHash).trim().toLowerCase();
+  try { return String(new URL(location.href).searchParams.get('tool') || '').trim().toLowerCase(); } catch (_) { return ''; }
+}
 function collabSyncProjectScope(topicPid) {
   const pid = String(topicPid || '').trim();
   if (!pid) return;
@@ -234,7 +239,14 @@ async function collabFetchInbox(projectId = '', silent = true) {
 async function refreshCollabInboxBadge() {
   try {
     const res = await api('/api/collab/inbox', {silent:true});
-    if (res && Array.isArray(res.needsAction)) collabUpdateNavBadge(res);
+    if (res && Array.isArray(res.needsAction)) {
+      collabUpdateNavBadge(res);
+      const view = typeof $ === 'function' ? $('#collabView') : null;
+      if (view?.classList?.contains?.('active') && !collabUI.loadError && !collabUI.projectId) {
+        collabUI.inbox = res;
+        collabRenderInbox();
+      }
+    }
   } catch (_) {}
 }
 if (typeof window !== 'undefined') window.refreshCollabInboxBadge = refreshCollabInboxBadge;
@@ -251,6 +263,9 @@ function collabApplyFocus(focus) {
     r?.scrollIntoView?.();
   } else if (f === 'takeover') {
     const el = $('#ctTakeoverCard') || $('#ctDevicePicker');
+    el?.scrollIntoView?.();
+  } else if (f === 'device') {
+    const el = $('#ctDevicePicker');
     el?.scrollIntoView?.();
   }
 }
@@ -299,6 +314,7 @@ async function collabFetch(id, silent = false) {
     canHandoff: detail.canHandoff === true,
     handoffStopState: detail.handoffStopState || '',
     handoffStopReason: detail.handoffStopReason || '',
+    canUndoHandoff: detail.canUndoHandoff === true,
     takeoverRequest: detail.takeoverRequest || null,
     takeoverCandidates: Array.isArray(detail.takeoverCandidates) ? detail.takeoverCandidates : [],
     sheet,
@@ -316,19 +332,50 @@ function collabExtractQuestions(entries) {
   }
   return out;
 }
+async function collabRefreshTopicList(silent = true) {
+  if (collabUI.loadError) return;
+  const pid = collabUI.projectId || '';
+  try {
+    const list = await api('/api/collab/topics?projectId=' + encodeURIComponent(pid), {silent});
+    if (!Array.isArray(list) || (collabUI.projectId || '') !== pid) return;
+    const prevKey = JSON.stringify((collabUI.topics || []).map(x => [x.id, x.title, x.status, x.sourceCount, x.auditCount, x.updatedAt]));
+    const nextKey = JSON.stringify(list.map(x => [x.id, x.title, x.status, x.sourceCount, x.auditCount, x.updatedAt]));
+    collabUI.topics = list;
+    const toggle = typeof $ === 'function' ? $('#ctTopicsToggle') : null;
+    const toggleLabel = toggle?.querySelector?.('span');
+    if (toggleLabel) toggleLabel.textContent = `议题列表（${list.length}）`;
+    const root = typeof $ === 'function' ? $('#collabRoot') : null;
+    const nav = root?.querySelector?.('nav[aria-label="协作议题"]') || root?.querySelector?.('.ct-topics nav') || root?.querySelector?.('nav');
+    if (nav && (prevKey !== nextKey || (list.length > 0 && !nav.querySelector?.('.ct-topic')))) {
+      const prevScroll = Number(nav.scrollTop || 0);
+      const selectedId = collabUI.detail?.topic?.id;
+      const esc = escapeHTML;
+      nav.innerHTML = list.map(topic => `<button class="ct-topic ${topic.id === selectedId ? 'selected' : ''}" data-topic="${esc(topic.id)}"><strong>${esc(topic.title)}<span class="ct-topic-chip" data-topic-badge="${esc(topic.id)}" hidden></span></strong><span>${esc(({draft:'草稿',active:'进行中',resolved:'已解决'})[topic.status] || topic.status)} · ${topic.sourceCount} 素材 · ${topic.auditCount} 评审</span></button>`).join('') || '<p>暂无协作议题</p>';
+      nav.querySelectorAll?.('[data-topic]')?.forEach?.(button => {
+        button.onclick = collabAction(() => collabSelect(button.dataset.topic));
+      });
+      try { nav.scrollTop = prevScroll; } catch (_) {}
+      collabRenderInbox();
+    }
+  } catch (_) {}
+}
 function collabPoll(id) {
   collabUI.stopPoll?.();
   const view = $('#collabView');
-  if (!id || !view?.classList.contains('active')) return;
+  if (!view?.classList.contains('active')) return;
   let busy = false;
   const timer = setInterval(async () => {
     if (document.hidden || busy) return;
     busy = true;
     try {
-      await collabRefreshCards(id, true);
+      if (id) await collabRefreshCards(id, true);
+      await collabRefreshTopicList(true);
       await collabFetchInbox(collabUI.projectId, true);
     }
-    catch (_) { if (collabUI.stopPoll === stop) $('#ctSync').textContent = '刷新失败，稍后重试'; }
+    catch (_) {
+      const syncEl = collabUI.stopPoll === stop ? $('#ctSync') : null;
+      if (syncEl) syncEl.textContent = '刷新失败，稍后重试';
+    }
     finally { busy = false; }
   }, 6000);
   const observer = new MutationObserver(() => { if (!view.classList.contains('active')) stop(); });
@@ -346,6 +393,7 @@ async function loadCollabView() {
   const linkedId = collabLinkedTopic();
   const linkedFocus = collabLinkedFocus();
   const linkedPrompt = collabLinkedPrompt();
+  const linkedTool = collabLinkedTool();
   const revision = ++collabUI.revision;
   try {
     if (linkedId) {
@@ -364,11 +412,20 @@ async function loadCollabView() {
       }
       if (revision !== collabUI.revision) return;
       if (detail?.topic?.projectId) collabSyncProjectScope(detail.topic.projectId);
+      if (linkedTool === 'codex' || linkedTool === 'claude') collabUI.tool = linkedTool;
       if (linkedPrompt === 'takeover' && !detail.run && detail.takeoverRequest?.status !== 'open') {
         const devs = Array.isArray(detail.availableDevices) ? detail.availableDevices : [];
-        detail.devicePrompt = devs.length > 0
-          ? {code: 'device_required', message: '检测到多台可用执行设备，请选择执行设备', devices: devs}
-          : {code: 'no_available_device', message: '当前没有可用的执行设备，请同事接手或连接本机 Companion', devices: []};
+        const wantTool = (linkedTool === 'codex' || linkedTool === 'claude') ? linkedTool : (detail.topic?.executorTool || '');
+        const compat = wantTool ? devs.filter(dev => collabDeviceSupportsTool(dev, wantTool)) : devs;
+        if (compat.length > 1) {
+          detail.devicePrompt = {code: 'device_required', message: '检测到多台可用执行设备，请选择执行设备', devices: compat};
+        } else if (compat.length === 1) {
+          detail.devicePrompt = {code: 'device_required', message: '请确认要使用的执行设备', devices: compat};
+        } else if (devs.length > 0 && wantTool) {
+          detail.devicePrompt = {code: 'tool_not_supported', message: `当前在线设备不支持 ${wantTool}，请切换工具或请同事接手`, devices: []};
+        } else {
+          detail.devicePrompt = {code: 'no_available_device', message: '当前没有可用的执行设备，请同事接手或连接本机 Companion', devices: []};
+        }
       }
       const [topics, inbox] = await Promise.all([
         api('/api/collab/topics?projectId=' + encodeURIComponent(collabUI.projectId)),
@@ -502,6 +559,7 @@ const collabInboxCatLabels = {
   ready_for_acceptance: '待验收',
   takeover_requested: '待接手',
   stop_unconfirmed: '待确认停止',
+  executor_offline: '原电脑离线 · 可换机',
   failed: '处理失败',
   needs_reverify: '待复验',
 };
@@ -538,6 +596,7 @@ function collabRenderInbox() {
     ['ready_for_acceptance', '待验收', countOf('readyForAcceptance', 'ready_for_acceptance')],
     ['takeover_requested', '待接手', countOf('takeoverRequested', 'takeover_requested')],
     ['stop_unconfirmed', '待确认停止', countOf('stopUnconfirmed', 'stop_unconfirmed')],
+    ['executor_offline', '可换机', countOf('executorOffline', 'executor_offline')],
     ['failed', '处理失败', countOf('failed', 'failed')],
     ['needs_reverify', '待复验', countOf('needsReverify', 'needs_reverify')],
   ].filter(([, , n]) => n > 0);
@@ -677,7 +736,13 @@ function collabRender() {
     }
   }
   $('#ctTool').value = defaultTool || 'claude';
-  $('#ctTool').onchange = e => { collabUI.tool = e.target.value; };
+  $('#ctTool').onchange = e => {
+    collabUI.tool = e.target.value;
+    if (collabUI.detail?.devicePrompt && !collabUI.detail.devicePrompt.handoff) {
+      collabUI.detail.devicePrompt = null;
+      collabRenderProgress();
+    }
+  };
   $('#ctAstraReview').onclick = collabAction(() => collabAstraReview(t));
   $('#ctStart').onclick = collabAction(() => collabStart(t));
   doc.onsubmit = collabAction(async e => {
@@ -849,6 +914,7 @@ async function collabRefreshCards(topicId, background = false) {
   if (fresh.canHandoff !== undefined) current.canHandoff = fresh.canHandoff === true;
   current.handoffStopState = fresh.handoffStopState || '';
   current.handoffStopReason = fresh.handoffStopReason || '';
+  current.canUndoHandoff = fresh.canUndoHandoff === true;
   current.takeoverRequest = fresh.takeoverRequest || null;
   if (Array.isArray(fresh.takeoverCandidates)) current.takeoverCandidates = fresh.takeoverCandidates;
   if (fresh.rules) current.rules = fresh.rules;
@@ -1109,10 +1175,26 @@ async function collabStart(t, overrideDeviceId = '') {
       if (err?.status === 404 || String(err?.message || '').includes('HTTP 404')) {
         dispatchRes = null; // Legacy server without /dispatch endpoint.
       } else if (err?.code === 'no_available_device' || err?.code === 'device_required' || err?.code === 'tool_not_supported') {
-        const devices = Array.isArray(err?.body?.devices) ? err.body.devices : (err.code === 'tool_not_supported' ? [] : (detail.availableDevices || []));
+        const rawDevices = Array.isArray(err?.body?.devices) ? err.body.devices : (err.code === 'tool_not_supported' ? [] : (detail.availableDevices || []));
+        let promptCode = err.code;
+        let devices = rawDevices;
+        let promptMsg = err.message || '还没开始，请选择执行设备';
+        if (promptCode === 'device_required' && rawDevices.length > 0 && tool) {
+          const compat = rawDevices.filter(dev => collabDeviceSupportsTool(dev, tool));
+          if (compat.length === 0) {
+            promptCode = 'tool_not_supported';
+            devices = [];
+            promptMsg = `当前在线设备不支持 ${tool}，请切换工具或请同事接手`;
+          } else {
+            devices = compat;
+            if (devices.length === 1 && String(promptMsg).includes('多台')) {
+              promptMsg = '请确认要使用的执行设备';
+            }
+          }
+        }
         detail.devicePrompt = {
-          code: err.code,
-          message: err.message || '还没开始，请选择执行设备',
+          code: promptCode,
+          message: promptMsg,
           devices,
           unassigned: !!err?.body?.unassigned,
         };
@@ -1319,7 +1401,7 @@ function collabProgress(d) {
     primaryAction = d.devicePrompt.handoff ? '切换设备' : '选择设备';
   } else if (stopUnconfirmed) {
     status = '需要你补充';
-    headline = d.handoffStopReason || '原设备未在超时内确认停止，旧进程可能仍在运行；请核对后再决定是否强制接管';
+    headline = d.handoffStopReason || '暂时无法确认原电脑已停止，旧进程可能仍在运行；请核对后再决定是否强制接管';
     primaryAction = '确认接管';
   } else if (openBlocking.length > 0) {
     // Plain discussion decisions never override an open blocking question.
@@ -1471,12 +1553,21 @@ function collabProgress(d) {
   } else if (hasOpenTakeover) {
     const myUID = Number(state.currentUser?.id || 0);
     const isRequester = myUID > 0 && Number(takeoverRequest.requestedByUserId || 0) === myUID;
-    const assigneeLabel = takeoverRequest.assigneeName || '同事';
+    const canAccept = collabCanAcceptTakeover(d);
+    const assigneeUID = Number(takeoverRequest.assigneeUserId || 0);
+    const assigneeLabel = takeoverRequest.assigneeName || (assigneeUID === 0 ? '值班同事' : '同事');
+    const summaryNote = takeoverRequest.taskRequirement || takeoverRequest.note || '';
     status = '等待接手';
-    headline = isRequester
-      ? `等 ${assigneeLabel} 接手，可关闭网页`
-      : `${takeoverRequest.requestedBy || '同事'} 请你接手处理${takeoverRequest.note ? '：' + takeoverRequest.note : ''}`;
-    primaryAction = isRequester ? '查看进展' : '去接手';
+    if (isRequester) {
+      headline = `等 ${assigneeLabel} 接手，可关闭网页`;
+      primaryAction = '查看进展';
+    } else if (!canAccept) {
+      headline = `等 ${assigneeLabel} 接手（已指定给 ${assigneeLabel}）`;
+      primaryAction = '查看进展';
+    } else {
+      headline = `${takeoverRequest.requestedBy || '同事'} ${assigneeUID === 0 ? '请求团队接手处理' : '请你接手处理'}${summaryNote ? '：' + summaryNote : ''}`;
+      primaryAction = '去接手';
+    }
   } else {
     headline = '已整理需求，尚未交给 AI';
     primaryAction = '交给 AI 处理';
@@ -1606,14 +1697,16 @@ function collabRenderDevicePicker(d, progress) {
   const esc = escapeHTML;
   const targetDevId = d.run?.targetDevice || d.topic.executorDeviceId || '';
   if (progress.stopUnconfirmed && d.canHandoff === true && targetDevId) {
-    const key = JSON.stringify(['stop_unconfirmed', progress.headline, targetDevId]);
+    const canUndo = d.canUndoHandoff === true;
+    const key = JSON.stringify(['stop_unconfirmed', progress.headline, targetDevId, canUndo]);
     host.hidden = false;
     if (host.renderKey === key) return;
     host.renderKey = key;
     host.innerHTML = `<div class="ct-card ct-device-card" id="ctStopUnconfirmedCard">
-      <strong>原设备未确认停止</strong>
+      <strong>暂时无法确认原电脑已停止</strong>
       <p class="ct-muted">${esc(progress.headline)}</p>
-      <div class="ct-card-actions"><button type="button" class="ct-btn-primary" id="ctForceTakeover">核对后强制接管</button></div>
+      <p class="ct-muted">系统正在等待原电脑恢复并确认停止；你也可以先核对原设备产物后强制接管，或撤销本次转交。</p>
+      <div class="ct-card-actions"><button type="button" class="ct-btn-primary" id="ctForceTakeover">核对后强制接管</button>${canUndo ? '<button type="button" id="ctUndoHandoff">撤销转交</button>' : ''}</div>
     </div>`;
     const forceBtn = host.querySelector('#ctForceTakeover');
     if (forceBtn) forceBtn.onclick = collabAction(async () => {
@@ -1622,17 +1715,26 @@ function collabRenderDevicePicker(d, progress) {
       toast(`已强行接管至 ${res?.device?.name || targetDevId}`);
       await collabRefreshCards(d.topic.id);
     });
+    const undoBtn = host.querySelector('#ctUndoHandoff');
+    if (undoBtn) undoBtn.onclick = collabAction(async () => {
+      await collabPost(d.topic.id, '/cancel-handoff', {});
+      toast('已撤销本次转交，继续等待原电脑');
+      await collabRefreshCards(d.topic.id);
+    });
     return;
   }
   if (collabCanAcceptTakeover(d) && !d.devicePrompt) {
     const tr = d.takeoverRequest;
-    const key = JSON.stringify(['takeover_open', tr.id, tr.requestedBy, tr.note, d.topic.acceptanceCriteria]);
+    const taskReq = String(tr.taskRequirement || tr.note || '').trim();
+    const privNote = String(tr.privateNote || '').trim();
+    const key = JSON.stringify(['takeover_open', tr.id, tr.requestedBy, taskReq, privNote, d.topic.acceptanceCriteria]);
     host.hidden = false;
     if (host.renderKey === key) return;
     host.renderKey = key;
     host.innerHTML = `<div class="ct-card ct-device-card" id="ctTakeoverCard">
-      <strong>${esc(tr.requestedBy || '同事')} 请你接手此议题</strong>
-      ${tr.note ? `<p>${esc(tr.note)}</p>` : ''}
+      <strong>${esc(tr.requestedBy || '同事')} ${Number(tr.assigneeUserId || 0) === 0 ? '请求团队接手此议题' : '请你接手此议题'}</strong>
+      ${taskReq ? `<p><strong>补充任务要求（AI 执行与验收会带入）：</strong>${esc(taskReq)}</p>` : ''}
+      ${privNote ? `<p class="ct-muted"><strong>仅给接手人的留言（不传给 AI）：</strong>${esc(privNote)}</p>` : ''}
       ${d.topic.acceptanceCriteria ? `<p class="ct-muted">验收条件：${esc(d.topic.acceptanceCriteria)}</p>` : ''}
       <p class="ct-muted">点击接手前不会调起你的私人设备；接手后将使用你本人的已授权设备开始执行。</p>
       <div class="ct-card-actions"><button type="button" class="ct-btn-primary" id="ctAcceptTakeover">接手并开始</button></div>
@@ -1660,8 +1762,18 @@ function collabRenderDevicePicker(d, progress) {
     return;
   }
   const unassigned = !d.topic.executorDeviceId && !(d.run?.targetDevice) && progress.primaryAction === '选择设备';
+  const wasRunningOffline = d.run?.status === 'running' || d.run?.status === 'verifying';
   const offlinePrompt = !unassigned && progress.offlineSwitch
-    ? {code: 'executor_offline', message: progress.hasPendingReply ? '答复已保存，原电脑离线，可切换到其他在线设备继续' : `${collabFormatDeviceLabel(d.run?.targetDeviceName || d.topic.executorDeviceName)} 已离线，可切换到其他在线设备继续`, devices: progress.altDevices || [], handoff: true}
+    ? {
+      code: 'executor_offline',
+      message: progress.hasPendingReply
+        ? '答复已保存，原电脑离线，可切换到其他在线设备继续'
+        : (wasRunningOffline
+          ? `${collabFormatDeviceLabel(d.run?.targetDeviceName || d.topic.executorDeviceName)} 已离线且上一轮仍在运行中，转交后需等待停止确认或核对后强制接管`
+          : `${collabFormatDeviceLabel(d.run?.targetDeviceName || d.topic.executorDeviceName)} 已离线，可切换到其他在线设备继续`),
+      devices: progress.altDevices || [],
+      handoff: true,
+    }
     : null;
   const prompt = d.devicePrompt || (unassigned ? {code: 'no_available_device', message: '还没开始，请选择执行设备', devices: d.availableDevices || [], unassigned: true} : offlinePrompt);
   if (!prompt) {
@@ -1674,18 +1786,19 @@ function collabRenderDevicePicker(d, progress) {
     ? (Array.isArray(prompt.devices) ? prompt.devices : [])
     : (prompt.devices?.length ? prompt.devices : (d.availableDevices || []));
   const candidates = Array.isArray(d.takeoverCandidates) ? d.takeoverCandidates : [];
-  const canRequestTakeover = prompt.code === 'no_available_device' && devices.length === 0 && d.canHandoff === true && !prompt.takeover;
+  const canRequestTakeover = (prompt.code === 'no_available_device' || prompt.code === 'tool_not_supported') && devices.length === 0 && d.canHandoff === true && !prompt.takeover;
   const key = JSON.stringify([prompt.code, prompt.message, !!prompt.handoff, !!prompt.takeover, devices.map(x => [x.id, x.name, x.status, x.tools]), canRequestTakeover, candidates.map(x => [x.userId, x.name, x.isOwner, x.hasOnlineDevice])]);
   host.hidden = false;
   if (host.renderKey === key) return;
   host.renderKey = key;
   const confirmLabel = prompt.takeover ? '使用此设备接手' : (prompt.handoff ? '转交并继续' : (prompt.unassigned ? '绑定并继续' : '确认并启动'));
   const emptyDeviceHint = prompt.code === 'tool_not_supported'
-    ? '当前没有在线的已授权设备支持所选执行工具。请在目标电脑安装并启用对应工具，或切换到其他工具后重试。'
+    ? '当前没有在线的已授权设备支持所选执行工具。你可以切换上方处理工具、直接请同事接手，或在目标电脑启用对应工具后重试。'
     : '当前没有检测到在线的已授权 Companion 执行设备。你可以直接请有权限的同事接手，或在本机启动并登录 Companion 后刷新重试。';
-  const takeoverHTML = canRequestTakeover ? `<div class="ct-card-actions">
-    <select id="ctTakeoverAssignee" aria-label="选择接手同事">${candidates.map(u => `<option value="${esc(String(u.userId))}">${esc(u.name)}${u.isOwner ? '（项目负责人）' : ''}${u.hasOnlineDevice ? ' · 在线可接单' : ''}</option>`).join('')}<option value="0">项目负责人 / 值班人（任意有权限同事）</option></select>
-    <input type="text" id="ctTakeoverNote" placeholder="补充说明（可选）">
+  const takeoverHTML = canRequestTakeover ? `<div class="ct-card-actions" style="flex-wrap:wrap">
+    <select id="ctTakeoverAssignee" aria-label="选择接手同事">${candidates.map(u => `<option value="${esc(String(u.userId))}">${esc(u.name)}${u.isOwner ? '（项目负责人）' : ''}${u.hasOnlineDevice ? ' · 在线可接单' : ''}</option>`).join('')}<option value="0">项目值班人（任意有权限同事）</option></select>
+    <input type="text" id="ctTakeoverNote" aria-label="补充任务要求" placeholder="补充任务要求（AI 执行与验收会带入，可选）">
+    <input type="text" id="ctTakeoverPrivateNote" aria-label="仅给接手人的留言" placeholder="仅给接手人的留言（仅人可见，不传给 AI，可选）">
     <button type="button" class="ct-btn-primary" id="ctRequestTakeover">请同事接手</button>
     <button type="button" id="ctDeviceRefresh">刷新设备并重试</button>
   </div>` : `<div class="ct-card-actions"><button type="button" id="ctDeviceRefresh">刷新设备并重试</button></div>`;
@@ -1698,8 +1811,16 @@ function collabRenderDevicePicker(d, progress) {
   const reqBtn = host.querySelector('#ctRequestTakeover');
   if (reqBtn) reqBtn.onclick = collabAction(async () => {
     const assigneeUserId = Number(host.querySelector('#ctTakeoverAssignee')?.value || 0);
-    const note = String(host.querySelector('#ctTakeoverNote')?.value || '').trim();
-    const res = await collabPost(d.topic.id, '/request-takeover', {requestId: collabRequestId(), assigneeUserId, note});
+    const taskRequirement = String(host.querySelector('#ctTakeoverNote')?.value || '').trim();
+    const privateNote = String(host.querySelector('#ctTakeoverPrivateNote')?.value || '').trim();
+    const res = await collabPost(d.topic.id, '/request-takeover', {
+      requestId: collabRequestId(),
+      assigneeUserId,
+      openToTeam: assigneeUserId === 0,
+      taskRequirement,
+      privateNote,
+      note: taskRequirement,
+    });
     d.devicePrompt = null;
     if (res?.takeoverRequest) d.takeoverRequest = res.takeoverRequest;
     toast(`已请 ${res?.takeoverRequest?.assigneeName || '同事'} 接手，对方可在收件箱看到`);
@@ -1721,7 +1842,9 @@ function collabRenderDevicePicker(d, progress) {
     if (prompt.handoff) {
       const res = await collabPost(d.topic.id, '/handoff', {targetDeviceId: devId, reason: '原执行设备已离线，从网页切换至在线设备'});
       d.devicePrompt = null;
-      toast(res?.awaitingStop ? '正在停止原设备，待确认后由新设备接手' : `已转交至 ${res?.device?.name || devId}`);
+      toast(res?.handoffState === 'stop_unconfirmed'
+        ? '暂时无法确认原电脑已停止，已暂停自动放行'
+        : (res?.awaitingStop ? '正在停止原设备，待确认后由新设备接手' : `已转交至 ${res?.device?.name || devId}`));
       await collabRefreshCards(d.topic.id);
       return;
     }
@@ -1789,7 +1912,8 @@ function collabRenderProgress() {
     if (followLink) followLink.onclick = e => { e.preventDefault(); $('#ctEntries')?.scrollIntoView?.(); };
   }
   const startBtn = $('#ctStart');
-  if (startBtn) startBtn.hidden = status === '已验收完成' || !!progress.hasPendingReply || !!progress.stopUnconfirmed || progress.verdict === 'stopping_old_device';
+  const blockedByOtherTakeover = progress.takeoverRequest?.status === 'open' && !collabCanAcceptTakeover(d);
+  if (startBtn) startBtn.hidden = status === '已验收完成' || !!progress.hasPendingReply || !!progress.stopUnconfirmed || progress.verdict === 'stopping_old_device' || blockedByOtherTakeover;
   collabRenderDevicePicker(d, progress);
   collabRenderQuestions(d, progress);
   const html = collabResultHTML(d, progress);

@@ -145,10 +145,10 @@ func TestCollabRetest4948Regressions(t *testing.T) {
 	// Register 1 owned online device -> auto-matches and preserves doc updatedAt!
 	call(ckAlice, "POST", "/api/collab/devices/heartbeat", map[string]any{"deviceId": "dev_a", "name": "设备 A", "tools": []string{"codex"}}, 200)
 	time.Sleep(10 * time.Millisecond)
-	// Tool mismatch (claude requested, only codex available) -> 409 device_required.
+	// Tool mismatch (claude requested, only codex available) -> 409 tool_not_supported with empty compatible device list.
 	mismatch := call(ckAlice, "POST", "/api/collab/topics/"+tid+"/dispatch", map[string]any{"requestId": "req-mm", "tool": "claude"}, 409)
-	if mismatch["code"] != "device_required" {
-		t.Fatalf("want device_required on tool mismatch, got %v", mismatch)
+	if mismatch["code"] != "tool_not_supported" || len(mismatch["devices"].([]any)) != 0 {
+		t.Fatalf("want tool_not_supported with 0 compatible devices on tool mismatch, got %v", mismatch)
 	}
 	disp1 := call(ckAlice, "POST", "/api/collab/topics/"+tid+"/dispatch", map[string]any{"requestId": "req-1", "tool": "codex"}, 201)
 	if disp1["targetDeviceId"] != "dev_a" || disp1["hasRules"] != true {

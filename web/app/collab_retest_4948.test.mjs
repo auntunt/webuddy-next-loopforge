@@ -185,6 +185,7 @@ test('2: queued run never shows 正在处理; device_required opens picker witho
       }
     },
   });
+  env0.$('#ctTool').value = 'codex';
   await env0.$('#ctStart').onclick();
   assert.equal(env0.fetchCalls.length, 0);
   assert.equal(env0.$('#ctDevicePicker').hidden, false);
