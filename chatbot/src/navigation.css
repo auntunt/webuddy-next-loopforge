@@ -535,7 +535,7 @@
 
   .chat-shell:not(.sidebar-hidden) .brand {
     top: 14px;
-    width: min(var(--sidebar-width), 100%);
+    width: min(var(--sidebar-width), 82vw);
     margin-top: 0;
   }
 
@@ -543,7 +543,7 @@
     top: var(--navigation-header-height);
     bottom: 14px;
     margin-bottom: 0;
-    width: min(var(--sidebar-width), 100%);
+    width: min(var(--sidebar-width), 82vw);
     box-shadow: none;
   }
 

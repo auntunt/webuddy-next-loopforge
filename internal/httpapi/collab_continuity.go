@@ -3,12 +3,15 @@ package httpapi
 import (
 	"agentflow/internal/domain"
 	"agentflow/internal/repo"
+	"context"
 	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
+	"io"
 	"regexp"
 	"slices"
 	"strings"
@@ -203,7 +206,10 @@ func extractBlockingQuestions(entries []domain.CollabEntry) []domain.CollabBlock
 	return out
 }
 
-const collabHandoffCheckNotice = "【转交接力提示】原设备已接单执行，可能已产生部分本地改动或外部副作用。请先核对仓库现状、已有提交与外部状态，确认无需重复执行后再继续完成剩余目标。"
+const (
+	collabHandoffCheckNotice    = "【转交接力提示】原设备已接单执行，可能已产生部分本地改动或外部副作用。请先核对仓库现状、已有提交与外部状态，确认无需重复执行后再继续完成剩余目标。"
+	collabUnconfirmedStopNotice = "【未确认停止强行接管提示】未能确认原设备已退出，旧进程可能仍在运行。接手前请务必核对原设备产物与外部状态，避免重复触发不可逆操作。"
+)
 
 func extractBlockingQuestionsForRound(entries []domain.CollabEntry, activeRound int) []domain.CollabBlockingQuestion {
 	out := extractBlockingQuestions(entries)
@@ -255,7 +261,7 @@ func supersedeStaleBlockingQuestions(tx *repo.Store, entries []domain.CollabEntr
 }
 
 func applyCommandHandoffNotice(metaJSON, text string) string {
-	if strings.TrimSpace(metaJSON) == "" || strings.Contains(text, "【转交接力提示】") {
+	if strings.TrimSpace(metaJSON) == "" || strings.Contains(text, "【转交接力提示】") || strings.Contains(text, "【未确认停止强行接管提示】") {
 		return text
 	}
 	var m struct {
@@ -343,9 +349,6 @@ func (h *collabHandlers) canHandoffTopic(c *gin.Context, t domain.CollabTopic) b
 }
 
 func (h *collabHandlers) enrichTopicDetail(c *gin.Context, t domain.CollabTopic, entries []domain.CollabEntry, resp gin.H) {
-	if h.repo != nil {
-		releaseTimedOutHandoff(h.repo, t)
-	}
 	if li := h.linkedIssueSummary(t); li != nil {
 		resp["linkedIssue"] = li
 	}
@@ -359,23 +362,65 @@ func (h *collabHandlers) enrichTopicDetail(c *gin.Context, t domain.CollabTopic,
 	resp["rules"] = rules
 	resp["ruleConflicts"] = conflicts
 	resp["notificationConfigured"] = h.hasNotificationChannel(t.ProjectID)
+	latest, hasLatest, _ := h.repo.LatestCollabDispatchRun(t.ID)
 	if c != nil {
-		ownedCapable, ownedOnline, otherOnline := h.eligibleDispatchDevices(c, t, "")
+		activeTool := strings.TrimSpace(t.ExecutorTool)
+		if activeTool == "" && hasLatest {
+			activeTool = strings.TrimSpace(latest.BuilderModel)
+		}
+		ownedCapable, ownedOnline, otherOnline := h.eligibleDispatchDevices(c, t, activeTool)
+		execOffline := false
+		if t.ExecutorDeviceID != "" {
+			if ed, ok, _ := h.repo.GetCollabDevice(t.ExecutorDeviceID); ok && ed.Status != "online" {
+				execOffline = true
+			}
+		}
+		seen := map[string]bool{}
 		avail := make([]domain.CollabDevice, 0, len(ownedOnline)+len(otherOnline))
-		avail = append(avail, ownedOnline...)
-		if len(ownedCapable) == 0 {
-			avail = append(avail, otherOnline...)
+		addDev := func(d domain.CollabDevice) {
+			if d.ID != "" && !seen[d.ID] {
+				seen[d.ID] = true
+				avail = append(avail, d)
+			}
+		}
+		hasAltOwnedCapable := false
+		for _, d := range ownedCapable {
+			addDev(d)
+			if d.ID != t.ExecutorDeviceID {
+				hasAltOwnedCapable = true
+			}
+		}
+		if len(ownedCapable) == 0 || (execOffline && !hasAltOwnedCapable) {
+			for _, d := range otherOnline {
+				addDev(d)
+			}
+		}
+		for _, d := range ownedOnline {
+			addDev(d)
 		}
 		resp["availableDevices"] = avail
-		resp["canHandoff"] = h.canHandoffTopic(c, t)
+		canHandoff := h.canHandoffTopic(c, t)
+		resp["canHandoff"] = canHandoff
+		if canHandoff {
+			resp["takeoverCandidates"] = h.projectTakeoverCandidates(c, t, activeTool)
+		}
+	}
+	if _, tr := latestTakeoverRequest(entries); tr != nil {
+		resp["takeoverRequest"] = tr
 	}
 	if t.ExecutorDeviceID != "" {
 		if dev, ok, err := h.repo.GetCollabDevice(t.ExecutorDeviceID); err == nil && ok {
 			resp["executorDevice"] = dev
 		}
 	}
-	if latest, ok, err := h.repo.LatestCollabDispatchRun(t.ID); err == nil && ok {
+	if hasLatest {
 		resp["latestRun"] = latest
+		if stopState, stopReason, _ := computeHandoffStopState(h.repo, latest, cmds); stopState != "" {
+			resp["handoffStopState"] = stopState
+			if stopReason != "" {
+				resp["handoffStopReason"] = stopReason
+			}
+		}
 		dec := deliveryDecision(t, entries)
 		if isActiveCollabRun(latest.Status) && dec.DecidedAt != nil && dec.DecidedAt.After(latest.CreatedAt) {
 			resp["pendingDecisionAdoption"] = gin.H{
@@ -390,7 +435,7 @@ func (h *collabHandlers) enrichTopicDetail(c *gin.Context, t domain.CollabTopic,
 
 func isActiveCollabRun(status string) bool {
 	switch strings.ToLower(strings.TrimSpace(status)) {
-	case "queued", "queued_for_device", "stopping_old_device", "running", "verifying":
+	case "queued", "queued_for_device", "stopping_old_device", "stop_unconfirmed", "running", "verifying":
 		return true
 	}
 	return false
@@ -736,6 +781,38 @@ func (h *collabHandlers) buildFrozenContext(t domain.CollabTopic, entries []doma
 			fmt.Fprintf(&tail, "- [%s] %s：%s\n", e.AuthorName, e.Summary, e.BodyMarkdown)
 		}
 	}
+	seenAnsweredQ := map[string]bool{}
+	var answeredQs []domain.CollabBlockingQuestion
+	for _, e := range entries {
+		if e.Stance != "question" || strings.TrimSpace(e.MetaJSON) == "" {
+			continue
+		}
+		var q domain.CollabBlockingQuestion
+		if json.Unmarshal([]byte(e.MetaJSON), &q) != nil || strings.TrimSpace(q.QuestionID) == "" {
+			continue
+		}
+		if strings.TrimSpace(q.Reply) == "" || seenAnsweredQ[q.QuestionID] {
+			continue
+		}
+		if q.Status != "replied" && q.Status != "resolved" && q.Status != "superseded" {
+			continue
+		}
+		if q.Prompt == "" {
+			q.Prompt = strings.TrimSpace(nonEmptyStr(e.Summary, e.BodyMarkdown))
+		}
+		seenAnsweredQ[q.QuestionID] = true
+		answeredQs = append(answeredQs, q)
+	}
+	if len(answeredQs) > 0 {
+		tail.WriteString("\n## 本次任务已确认的业务答复（仅用于本任务，不作为全员规则）\n")
+		for _, aq := range answeredQs {
+			if by := strings.TrimSpace(aq.RepliedBy); by != "" {
+				fmt.Fprintf(&tail, "- 问：%s\n  答（%s）：%s\n", aq.Prompt, by, strings.TrimSpace(aq.Reply))
+			} else {
+				fmt.Fprintf(&tail, "- 问：%s\n  答：%s\n", aq.Prompt, strings.TrimSpace(aq.Reply))
+			}
+		}
+	}
 	if strings.TrimSpace(extraInstruction) != "" {
 		fmt.Fprintf(&tail, "\n## 本次追加指示\n%s\n", strings.TrimSpace(extraInstruction))
 	}
@@ -1054,10 +1131,11 @@ func (h *collabHandlers) ackCommand(c *gin.Context) {
 					_ = json.Unmarshal([]byte(cur.MetaJSON), &cm)
 					if cm.HandoffCancel || (fresh.ExecutorDeviceID != "" && cur.TargetDeviceID != fresh.ExecutorDeviceID) {
 						if cm.NewRound == 0 || fresh.ActiveRound == 0 || cm.NewRound == fresh.ActiveRound {
-							promoted, _ := promoteAwaitingHandoffCommands(tx, t.ID, fresh.ExecutorDeviceID, "")
-							if run.Status == "stopping_old_device" && (run.TargetDevice == "" || run.TargetDevice == fresh.ExecutorDeviceID) {
+							promoted, _ := promoteAwaitingHandoffCommands(tx, t.ID, fresh.ExecutorDeviceID, "", false)
+							if (run.Status == "stopping_old_device" || run.Status == "stop_unconfirmed") && (run.TargetDevice == "" || run.TargetDevice == fresh.ExecutorDeviceID) {
 								nextSt := nextQueuedRunStatus(tx, fresh.ExecutorDeviceID)
 								run.Status, run.Verdict = nextSt, nextSt
+								run.LastError = ""
 								_, _ = tx.UpdateCollabDispatchRun(run)
 								if promoted > 0 {
 									appendHandoffReleasedNote(tx, t.ID, cur.ID, dev, fresh)
@@ -1335,12 +1413,12 @@ func (h *collabHandlers) dispatchTopic(c *gin.Context) {
 		case len(ownedCapable) > 1:
 			extra["devices"] = ownedCapable
 			return &deliveryError{status: 409, code: "device_required", message: "检测到多台可用执行设备，请选择执行设备", extra: extra}
-		case len(ownedOnline) > 0:
-			extra["devices"] = ownedOnline
-			return &deliveryError{status: 409, code: "device_required", message: fmt.Sprintf("还没开始，请选择执行设备（当前在线设备不支持 %s）", tool), extra: extra}
 		case len(otherOnline) > 0:
 			extra["devices"] = otherOnline
 			return &deliveryError{status: 409, code: "device_required", message: "还没开始，请选择要派发的执行设备", extra: extra}
+		case len(ownedOnline) > 0:
+			extra["devices"] = ownedOnline
+			return &deliveryError{status: 409, code: "device_required", message: fmt.Sprintf("还没开始，请选择执行设备（当前在线设备不支持 %s）", tool), extra: extra}
 		default:
 			extra["devices"] = []domain.CollabDevice{}
 			return &deliveryError{status: 409, code: "no_available_device", message: "还没开始，请选择执行设备", extra: extra}
@@ -1352,6 +1430,7 @@ func (h *collabHandlers) dispatchTopic(c *gin.Context) {
 	var frozen frozenCollabContext
 	var updatedTopic domain.CollabTopic
 	alreadyActive := false
+	pendingReply := false
 	recovered := false
 	pendingAdoption := false
 	replay := false
@@ -1381,7 +1460,19 @@ func (h *collabHandlers) dispatchTopic(c *gin.Context) {
 		if err != nil {
 			return err
 		}
-		if latest, ok, err := tx.LatestCollabDispatchRun(t.ID); err == nil && ok && isActiveCollabRun(latest.Status) {
+		latest, hasLatest, latestErr := tx.LatestCollabDispatchRun(t.ID)
+		allCmds, _ := tx.ListCollabCommands(t.ID, 50)
+		if pendingRC := findPendingReplyOrContinue(allCmds, fresh.ActiveRound); pendingRC != nil {
+			if !hasLatest || latest.Status == "waiting_human" || isActiveCollabRun(latest.Status) || latest.Status == "done" || latest.Status == "review" || latest.Status == "passed" {
+				run = latest
+				cmd = *pendingRC
+				alreadyActive = true
+				pendingReply = pendingRC.Kind == "reply"
+				updatedTopic = fresh
+				return nil
+			}
+		}
+		if latestErr == nil && hasLatest && isActiveCollabRun(latest.Status) {
 			// Defense against legacy rejected runs that remained marked queued with no pending command.
 			if (latest.Status == "queued" || latest.Status == "queued_for_device") && isRunOrphanedByRejection(tx, t.ID, latest.ID) {
 				latest.Status, latest.Verdict = "failed", "failed"
@@ -1563,8 +1654,12 @@ func (h *collabHandlers) dispatchTopic(c *gin.Context) {
 			CreatedByUserID: actorUID,
 		}
 		cmd, err = tx.CreateCollabCommand(cmd)
+		if err != nil {
+			return err
+		}
+		closeOpenTakeoverOnDispatchLocked(tx, entries, actor, actorUID, fresh.ExecutorDeviceID, run.ID, reqID)
 		updatedTopic = fresh
-		return err
+		return nil
 	})
 	if err != nil {
 		writeDeliveryResult(c, nil, err)
@@ -1596,13 +1691,38 @@ func (h *collabHandlers) dispatchTopic(c *gin.Context) {
 		return
 	}
 	if alreadyActive {
-		c.JSON(200, gin.H{
-			"ok":              true,
-			"alreadyActive":   true,
-			"pendingAdoption": pendingAdoption,
-			"run":             run,
-			"message":         "当前已有进行中的执行轮次；新决议将在下一安全阶段采纳",
-		})
+		execOnline := deviceOnline
+		if updatedTopic.ExecutorDeviceID != "" {
+			if ed, ok, _ := h.repo.GetCollabDevice(updatedTopic.ExecutorDeviceID); ok {
+				execOnline = ed.Status == "online"
+			} else {
+				execOnline = false
+			}
+		}
+		msg := "当前已有进行中的执行轮次；新决议将在下一安全阶段采纳"
+		resp := gin.H{
+			"ok":               true,
+			"alreadyActive":    true,
+			"pendingAdoption":  pendingAdoption,
+			"pendingReply":     pendingReply,
+			"run":              run,
+			"targetDeviceId":   updatedTopic.ExecutorDeviceID,
+			"targetDeviceName": updatedTopic.ExecutorDeviceName,
+			"deviceOnline":     execOnline,
+		}
+		if cmd.ID != "" {
+			resp["command"] = cmd
+		}
+		if pendingReply {
+			resp["code"] = "pending_reply_waiting_device"
+			if !execOnline {
+				msg = "答复已保存，原电脑离线，请等待恢复或切换到其他在线设备继续"
+			} else {
+				msg = "答复已保存，正在等待执行设备接收"
+			}
+		}
+		resp["message"] = msg
+		c.JSON(200, resp)
 		return
 	}
 	linkedIssue := h.ensureLinkedIssue(updatedTopic)
@@ -2177,6 +2297,8 @@ func (h *collabHandlers) handoffTopic(c *gin.Context) {
 	mayHavePartialProgress := false
 	awaitingStop := false
 	handoffState := "handed_off"
+	handoffStopState := ""
+	handoffStopReason := ""
 	err = withCollabWrite(h.repo, t, func(tx *repo.Store, fresh domain.CollabTopic) error {
 		oldDev := fresh.ExecutorDeviceID
 		entries, _ := tx.ListCollabEntries(t.ID)
@@ -2194,24 +2316,50 @@ func (h *collabHandlers) handoffTopic(c *gin.Context) {
 			}
 		}
 		latest, hasLatest, _ := tx.LatestCollabDispatchRun(t.ID)
-		if oldDev == dev.ID && hasLatest && latest.Status == "stopping_old_device" {
-			if in.ForceImmediate || shouldReleaseHandoffWait(tx, allCmds) {
-				promoted, _ := promoteAwaitingHandoffCommands(tx, t.ID, dev.ID, "")
+		if oldDev == dev.ID && hasLatest && (latest.Status == "stopping_old_device" || latest.Status == "stop_unconfirmed") {
+			stopState, stopReason, _ := computeHandoffStopState(tx, latest, allCmds)
+			if in.ForceImmediate {
+				unconfirmed := stopState == "stop_unconfirmed" || latest.Status == "stop_unconfirmed"
+				promoted, _ := promoteAwaitingHandoffCommands(tx, t.ID, dev.ID, "", unconfirmed)
 				nextSt := nextQueuedRunStatus(tx, dev.ID)
 				latest.Status, latest.Verdict = nextSt, nextSt
+				latest.LastError = ""
 				_, _ = tx.UpdateCollabDispatchRun(latest)
 				if promoted > 0 {
 					for _, cm := range allCmds {
 						if cm.Status == "awaiting_stop" && cm.TargetDeviceID == dev.ID {
-							cm.Status = "queued"
-							reassigned = append(reassigned, cm)
+							if refreshed, ok, _ := tx.GetCollabCommand(cm.ID); ok {
+								reassigned = append(reassigned, refreshed)
+							} else {
+								cm.Status = "queued"
+								reassigned = append(reassigned, cm)
+							}
 						}
 					}
 				}
 				handoffState = "handed_off"
+				if unconfirmed {
+					mayHavePartialProgress = true
+					_, _ = tx.CreateCollabEntry(domain.CollabEntry{
+						ID:           "ce_" + uuid.NewString(),
+						TopicID:      t.ID,
+						Kind:         "orchestrator_note",
+						AuthorKind:   "human",
+						AuthorName:   actor,
+						Summary:      fmt.Sprintf("已由 %s 确认强行接管至 %s", nonEmptyStr(actor, "负责人"), dev.Name),
+						BodyMarkdown: collabUnconfirmedStopNotice + " " + strings.TrimSpace(in.Reason),
+						Items:        []domain.CollabAuditItem{},
+					})
+				}
 			} else {
 				awaitingStop = true
-				handoffState = "stopping_old_device"
+				handoffStopState = stopState
+				handoffStopReason = stopReason
+				if stopState == "stop_unconfirmed" {
+					handoffState = "stop_unconfirmed"
+				} else {
+					handoffState = "stopping_old_device"
+				}
 			}
 			updated = fresh
 			return nil
@@ -2434,7 +2582,14 @@ func (h *collabHandlers) handoffTopic(c *gin.Context) {
 	if reassigned == nil {
 		reassigned = []domain.CollabCommand{}
 	}
-	c.JSON(200, gin.H{"ok": true, "topic": updated, "device": dev, "commands": reassigned, "mayHavePartialProgress": mayHavePartialProgress, "awaitingStop": awaitingStop, "handoffState": handoffState})
+	resp := gin.H{"ok": true, "topic": updated, "device": dev, "commands": reassigned, "mayHavePartialProgress": mayHavePartialProgress, "awaitingStop": awaitingStop, "handoffState": handoffState}
+	if handoffStopState != "" {
+		resp["handoffStopState"] = handoffStopState
+	}
+	if handoffStopReason != "" {
+		resp["handoffStopReason"] = handoffStopReason
+	}
+	c.JSON(200, resp)
 }
 
 func nextQueuedRunStatus(store *repo.Store, deviceID string) string {
@@ -2446,7 +2601,7 @@ func nextQueuedRunStatus(store *repo.Store, deviceID string) string {
 	return "queued_for_device"
 }
 
-func promoteAwaitingHandoffCommands(tx *repo.Store, topicID, targetDeviceID, activateCmdID string) (int, error) {
+func promoteAwaitingHandoffCommands(tx *repo.Store, topicID, targetDeviceID, activateCmdID string, warnUnconfirmed bool) (int, error) {
 	cmds, err := tx.ListCollabCommands(topicID, 50)
 	if err != nil {
 		return 0, err
@@ -2463,6 +2618,25 @@ func promoteAwaitingHandoffCommands(tx *repo.Store, topicID, targetDeviceID, act
 			continue
 		}
 		cm.Status = "queued"
+		if warnUnconfirmed {
+			m := map[string]any{}
+			if strings.TrimSpace(cm.MetaJSON) != "" {
+				_ = json.Unmarshal([]byte(cm.MetaJSON), &m)
+			}
+			m["stopUnconfirmed"] = true
+			m["sideEffectCheckRequired"] = true
+			m["handoffNotice"] = collabUnconfirmedStopNotice
+			if raw, mErr := json.Marshal(m); mErr == nil {
+				cm.MetaJSON = string(raw)
+			}
+			if !strings.Contains(cm.PayloadMarkdown, collabUnconfirmedStopNotice) {
+				if strings.TrimSpace(cm.PayloadMarkdown) == "" {
+					cm.PayloadMarkdown = collabUnconfirmedStopNotice
+				} else {
+					cm.PayloadMarkdown = collabUnconfirmedStopNotice + "\n\n" + cm.PayloadMarkdown
+				}
+			}
+		}
 		if _, uErr := tx.UpdateCollabCommand(cm); uErr == nil {
 			promoted++
 		}
@@ -2470,7 +2644,9 @@ func promoteAwaitingHandoffCommands(tx *repo.Store, topicID, targetDeviceID, act
 	return promoted, nil
 }
 
-func shouldReleaseHandoffWait(store *repo.Store, cmds []domain.CollabCommand) bool {
+// computeHandoffStopState is strictly read-only: it never mutates commands or runs.
+// It distinguishes "stop_requested", "stop_confirmed", and "stop_unconfirmed".
+func computeHandoffStopState(store *repo.Store, latest domain.CollabDispatchRun, cmds []domain.CollabCommand) (state, reason, cancelID string) {
 	var latestCancel *domain.CollabCommand
 	for i := len(cmds) - 1; i >= 0; i-- {
 		if cmds[i].Kind != "cancel" {
@@ -2481,43 +2657,122 @@ func shouldReleaseHandoffWait(store *repo.Store, cmds []domain.CollabCommand) bo
 		}
 		if json.Unmarshal([]byte(cmds[i].MetaJSON), &cm) == nil && cm.HandoffCancel {
 			latestCancel = &cmds[i]
+			cancelID = cmds[i].ID
 			break
 		}
 	}
-	if latestCancel == nil || latestCancel.Status == "applied" || latestCancel.Status == "superseded" {
-		return true
+	if latest.Status == "stop_unconfirmed" {
+		return "stop_unconfirmed", nonEmptyStr(latest.LastError, "原设备未确认停止，旧进程可能仍在运行；请先核对原设备产物后再决定是否强制接管"), cancelID
 	}
-	if !latestCancel.CreatedAt.IsZero() && time.Since(latestCancel.CreatedAt) > 20*time.Second {
-		return true
-	}
-	if latestCancel.TargetDeviceID != "" {
-		if od, ok, _ := store.GetCollabDevice(latestCancel.TargetDeviceID); !ok || od.Status != "online" {
-			return true
+	if latest.Status == "stopping_old_device" {
+		if latestCancel == nil {
+			return "stop_unconfirmed", "未找到原设备的停止指令，无法确认旧进程是否已退出；请先核对原设备产物后再决定是否强制接管", ""
 		}
+		if latestCancel.Status == "applied" {
+			return "stop_confirmed", "原设备已确认停止", cancelID
+		}
+		if latestCancel.TargetDeviceID != "" && store != nil {
+			if od, ok, _ := store.GetCollabDevice(latestCancel.TargetDeviceID); !ok || od.Status != "online" {
+				label := formatDeviceLabelCN(nonEmptyStr(od.Name, latestCancel.TargetDeviceID))
+				return "stop_unconfirmed", fmt.Sprintf("%s 已离线，无法确认旧进程是否已退出；请先核对原设备产物后再决定是否强制接管", label), cancelID
+			}
+		}
+		if !latestCancel.CreatedAt.IsZero() && time.Since(latestCancel.CreatedAt) > 20*time.Second {
+			label := latestCancel.TargetDeviceID
+			if store != nil && latestCancel.TargetDeviceID != "" {
+				if od, ok, _ := store.GetCollabDevice(latestCancel.TargetDeviceID); ok && od.Name != "" {
+					label = od.Name
+				}
+			}
+			return "stop_unconfirmed", fmt.Sprintf("%s 超过 20 秒未确认停止，旧进程可能仍在运行；请先核对原设备产物后再决定是否强制接管", formatDeviceLabelCN(label)), cancelID
+		}
+		return "stop_requested", "已请求原设备停止，等待确认后才会放行新设备", cancelID
 	}
-	return false
+	if latestCancel != nil && latestCancel.Status == "applied" {
+		return "stop_confirmed", "原设备已确认停止", cancelID
+	}
+	return "", "", ""
 }
 
-func releaseTimedOutHandoff(store *repo.Store, t domain.CollabTopic) {
-	latest, ok, err := store.LatestCollabDispatchRun(t.ID)
-	if err != nil || !ok || latest.Status != "stopping_old_device" {
+// sweepHandoffStopTimeouts runs independently of any HTTP GET request. It marks
+// timed-out or offline-old-device handoffs as stop_unconfirmed without promoting
+// awaiting_stop commands to queued; explicit cancel ack or forceImmediate is required.
+func sweepHandoffStopTimeouts(store *repo.Store) int {
+	if store == nil {
+		return 0
+	}
+	topics, err := store.ListCollabTopics("")
+	if err != nil {
+		return 0
+	}
+	updated := 0
+	for _, t := range topics {
+		if t.Status == "resolved" {
+			continue
+		}
+		latest, ok, err := store.LatestCollabDispatchRun(t.ID)
+		if err != nil || !ok || latest.Status != "stopping_old_device" {
+			continue
+		}
+		_ = withCollabWrite(store, t, func(tx *repo.Store, fresh domain.CollabTopic) error {
+			cur, rOK, _ := tx.LatestCollabDispatchRun(t.ID)
+			if !rOK || cur.Status != "stopping_old_device" {
+				return nil
+			}
+			cmds, _ := tx.ListCollabCommands(t.ID, 50)
+			stopState, stopReason, cancelID := computeHandoffStopState(tx, cur, cmds)
+			if stopState != "stop_unconfirmed" {
+				return nil
+			}
+			cur.Status, cur.Verdict = "stop_unconfirmed", "stop_unconfirmed"
+			cur.LastError = stopReason
+			if _, uErr := tx.UpdateCollabDispatchRun(cur); uErr != nil {
+				return uErr
+			}
+			updated++
+			markerKey := nonEmptyStr(cancelID, cur.ID)
+			marker := `"stopUnconfirmedFor":"` + markerKey + `"`
+			if entries, eErr := tx.ListCollabEntries(t.ID); eErr == nil {
+				for _, e := range entries {
+					if strings.Contains(e.MetaJSON, marker) {
+						return nil
+					}
+				}
+			}
+			noteMeta, _ := json.Marshal(map[string]any{"stopUnconfirmedFor": markerKey, "targetDeviceId": fresh.ExecutorDeviceID})
+			_, _ = tx.CreateCollabEntry(domain.CollabEntry{
+				ID:           "ce_" + uuid.NewString(),
+				TopicID:      t.ID,
+				Kind:         "orchestrator_note",
+				AuthorKind:   "ai",
+				AuthorName:   "system",
+				Summary:      "原设备未确认停止，已暂停自动放行",
+				BodyMarkdown: stopReason,
+				MetaJSON:     string(noteMeta),
+				Items:        []domain.CollabAuditItem{},
+			})
+			return nil
+		})
+	}
+	return updated
+}
+
+func startHandoffStopSweeper(ctx context.Context, store *repo.Store) {
+	if ctx == nil || store == nil || flag.Lookup("test.v") != nil {
 		return
 	}
-	_ = withCollabWrite(store, t, func(tx *repo.Store, fresh domain.CollabTopic) error {
-		cur, rOK, _ := tx.LatestCollabDispatchRun(t.ID)
-		if !rOK || cur.Status != "stopping_old_device" {
-			return nil
+	go func() {
+		ticker := time.NewTicker(2 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				sweepHandoffStopTimeouts(store)
+			}
 		}
-		cmds, _ := tx.ListCollabCommands(t.ID, 50)
-		if !shouldReleaseHandoffWait(tx, cmds) {
-			return nil
-		}
-		_, _ = promoteAwaitingHandoffCommands(tx, t.ID, fresh.ExecutorDeviceID, "")
-		nextSt := nextQueuedRunStatus(tx, fresh.ExecutorDeviceID)
-		cur.Status, cur.Verdict = nextSt, nextSt
-		_, _ = tx.UpdateCollabDispatchRun(cur)
-		return nil
-	})
+	}()
 }
 
 func appendHandoffReleasedNote(tx *repo.Store, topicID, cancelCmdID string, oldDev domain.CollabDevice, fresh domain.CollabTopic) {
@@ -3339,8 +3594,569 @@ func (h *collabHandlers) promoteTopicRule(c *gin.Context) {
 	c.JSON(201, gin.H{"ok": true, "item": item})
 }
 
+func findPendingReplyOrContinue(cmds []domain.CollabCommand, activeRound int) *domain.CollabCommand {
+	for i := len(cmds) - 1; i >= 0; i-- {
+		cm := cmds[i]
+		if cm.Kind != "reply" && cm.Kind != "continue" {
+			continue
+		}
+		if cm.Status != "queued" && cm.Status != "claimed" && cm.Status != "awaiting_stop" {
+			continue
+		}
+		if cm.Kind == "reply" && cm.TargetRound > 0 && activeRound > 0 && cm.TargetRound != activeRound {
+			continue
+		}
+		cp := cm
+		return &cp
+	}
+	return nil
+}
+
+type collabTakeoverRequest struct {
+	ID                string `json:"id"`
+	RequestID         string `json:"requestId"`
+	AcceptRequestID   string `json:"acceptRequestId,omitempty"`
+	Status            string `json:"status"` // open | accepted | cancelled
+	RequestedBy       string `json:"requestedBy"`
+	RequestedByUserID int64  `json:"requestedByUserId"`
+	AssigneeUserID    int64  `json:"assigneeUserId"` // 0 = project owner / duty writer
+	AssigneeName      string `json:"assigneeName"`
+	Note              string `json:"note,omitempty"`
+	CreatedAt         string `json:"createdAt"`
+	AcceptedBy        string `json:"acceptedBy,omitempty"`
+	AcceptedByUserID  int64  `json:"acceptedByUserId,omitempty"`
+	AcceptedDeviceID  string `json:"acceptedDeviceId,omitempty"`
+	AcceptedAt        string `json:"acceptedAt,omitempty"`
+	RunID             string `json:"runId,omitempty"`
+}
+
+type collabTakeoverCandidate struct {
+	UserID          int64  `json:"userId"`
+	Name            string `json:"name"`
+	LoginName       string `json:"loginName,omitempty"`
+	IsOwner         bool   `json:"isOwner,omitempty"`
+	HasOnlineDevice bool   `json:"hasOnlineDevice,omitempty"`
+}
+
+func latestTakeoverRequest(entries []domain.CollabEntry) (*domain.CollabEntry, *collabTakeoverRequest) {
+	for i := len(entries) - 1; i >= 0; i-- {
+		if entries[i].Kind != "takeover_request" || strings.TrimSpace(entries[i].MetaJSON) == "" {
+			continue
+		}
+		var req collabTakeoverRequest
+		if json.Unmarshal([]byte(entries[i].MetaJSON), &req) == nil && req.ID != "" {
+			eCopy := entries[i]
+			return &eCopy, &req
+		}
+	}
+	return nil, nil
+}
+
+func closeOpenTakeoverOnDispatchLocked(tx *repo.Store, entries []domain.CollabEntry, actor string, actorUID int64, deviceID, runID, acceptReqID string) {
+	entry, req := latestTakeoverRequest(entries)
+	if entry == nil || req == nil || req.Status != "open" {
+		return
+	}
+	req.Status = "accepted"
+	req.AcceptedBy = actor
+	req.AcceptedByUserID = actorUID
+	req.AcceptedDeviceID = deviceID
+	req.AcceptedAt = time.Now().UTC().Format(time.RFC3339)
+	req.AcceptRequestID = acceptReqID
+	req.RunID = runID
+	if raw, err := json.Marshal(req); err == nil {
+		entry.MetaJSON = string(raw)
+		_, _ = tx.UpdateCollabEntry(*entry)
+	}
+}
+
+func (h *collabHandlers) projectTakeoverCandidates(c *gin.Context, t domain.CollabTopic, tool string) []collabTakeoverCandidate {
+	out := []collabTakeoverCandidate{}
+	if h.repo == nil || strings.TrimSpace(t.ProjectID) == "" {
+		return out
+	}
+	proj, found := h.repo.Project(t.ProjectID)
+	if !found {
+		return out
+	}
+	actorUID := int64(0)
+	if c != nil {
+		actorUID = h.actorUserID(c)
+	}
+	onlineByUser := map[int64]bool{}
+	if allDevs, err := h.repo.ListCollabDevices(); err == nil {
+		for _, dev := range allDevs {
+			if dev.Status == "online" && dev.OwnerUserID > 0 && deviceSupportsTool(dev, tool) {
+				onlineByUser[dev.OwnerUserID] = true
+			}
+		}
+	}
+	seen := map[int64]bool{}
+	add := func(uid int64, isOwner bool) {
+		if uid <= 0 || uid == actorUID || seen[uid] {
+			return
+		}
+		seen[uid] = true
+		u, ok := h.repo.User(uid)
+		name := fmt.Sprintf("成员#%d", uid)
+		login := ""
+		if ok {
+			name = nonEmptyStr(strings.TrimSpace(u.ChineseName), strings.TrimSpace(u.LoginName))
+			if name == "" {
+				name = fmt.Sprintf("成员#%d", uid)
+			}
+			login = strings.TrimSpace(u.LoginName)
+		}
+		out = append(out, collabTakeoverCandidate{
+			UserID:          uid,
+			Name:            name,
+			LoginName:       login,
+			IsOwner:         isOwner,
+			HasOnlineDevice: onlineByUser[uid],
+		})
+	}
+	if proj.OwnerID > 0 {
+		add(proj.OwnerID, true)
+	}
+	for _, m := range proj.Members {
+		if strings.EqualFold(strings.TrimSpace(m.Role), "viewer") {
+			continue
+		}
+		add(m.UserID, m.UserID == proj.OwnerID)
+	}
+	slices.SortFunc(out, func(a, b collabTakeoverCandidate) int {
+		if a.IsOwner != b.IsOwner {
+			if a.IsOwner {
+				return -1
+			}
+			return 1
+		}
+		if a.HasOnlineDevice != b.HasOnlineDevice {
+			if a.HasOnlineDevice {
+				return -1
+			}
+			return 1
+		}
+		if a.UserID < b.UserID {
+			return -1
+		}
+		if a.UserID > b.UserID {
+			return 1
+		}
+		return 0
+	})
+	return out
+}
+
+// POST /api/collab/topics/:id/request-takeover
+// Allows a browser-only project writer without an authorized device to request
+// a colleague or the project owner/duty writer to take over, without exposing
+// or auto-triggering anyone's private device.
+func (h *collabHandlers) requestTakeover(c *gin.Context) {
+	t, ok := h.topic(c)
+	if !ok {
+		return
+	}
+	var in struct {
+		RequestID      string `json:"requestId"`
+		AssigneeUserID int64  `json:"assigneeUserId"`
+		Note           string `json:"note"`
+	}
+	if err := c.ShouldBindJSON(&in); err != nil {
+		collabError(c, 400, err)
+		return
+	}
+	if !validCollabInput(c, in.Note) {
+		return
+	}
+	reqID := strings.TrimSpace(in.RequestID)
+	if reqID == "" {
+		reqID = "to_" + uuid.NewString()
+	}
+	actor := h.actor(c)
+	actorUID := h.actorUserID(c)
+	assigneeUID := in.AssigneeUserID
+	assigneeName := "项目负责人 / 值班人"
+	if assigneeUID > 0 {
+		if assigneeUID == actorUID && actorUID > 0 {
+			collabError(c, 400, errors.New("不能把接手请求指派给自己"))
+			return
+		}
+		if t.ProjectID != "" && authRequired() {
+			allowed := h.projectMemberWrites(t.ProjectID, assigneeUID)
+			if !allowed {
+				if u, uOK := h.repo.User(assigneeUID); uOK && strings.TrimSpace(u.LoginName) != "" && h.repo.IsPlatformAdmin(u.LoginName) {
+					allowed = true
+				}
+			}
+			if !allowed {
+				collabError(c, 403, errors.New("目标成员无权在该项目执行任务，请选择有写权限的成员或项目负责人"))
+				return
+			}
+		}
+		if u, uOK := h.repo.User(assigneeUID); uOK {
+			assigneeName = nonEmptyStr(strings.TrimSpace(u.ChineseName), strings.TrimSpace(u.LoginName))
+		}
+		if assigneeName == "" {
+			assigneeName = fmt.Sprintf("成员#%d", assigneeUID)
+		}
+	} else if t.ProjectID != "" {
+		if proj, found := h.repo.Project(t.ProjectID); found && proj.OwnerID > 0 && proj.OwnerID != actorUID {
+			assigneeUID = proj.OwnerID
+			if u, uOK := h.repo.User(proj.OwnerID); uOK {
+				assigneeName = nonEmptyStr(strings.TrimSpace(u.ChineseName), strings.TrimSpace(u.LoginName))
+			}
+			if assigneeName == "" {
+				assigneeName = "项目负责人"
+			}
+		}
+	}
+	note := strings.TrimSpace(in.Note)
+	var savedReq collabTakeoverRequest
+	var updated domain.CollabTopic
+	replay := false
+	err := withCollabWrite(h.repo, t, func(tx *repo.Store, fresh domain.CollabTopic) error {
+		if fresh.Status == "resolved" {
+			return &deliveryError{status: 409, code: "topic_resolved", message: "该议题已验收完成，无需请求接手"}
+		}
+		if latest, rOK, _ := tx.LatestCollabDispatchRun(t.ID); rOK && isActiveCollabRun(latest.Status) {
+			return &deliveryError{status: 409, code: "already_active", message: "当前议题已有进行中的执行，无需重复请求接手"}
+		}
+		entries, err := tx.ListCollabEntries(t.ID)
+		if err != nil {
+			return err
+		}
+		if curEntry, curReq := latestTakeoverRequest(entries); curEntry != nil && curReq != nil && curReq.Status == "open" {
+			if curReq.RequestID == reqID || curReq.AssigneeUserID == assigneeUID {
+				savedReq = *curReq
+				replay = true
+				updated = fresh
+				return nil
+			}
+			curReq.Status = "cancelled"
+			if raw, mErr := json.Marshal(curReq); mErr == nil {
+				curEntry.MetaJSON = string(raw)
+				_, _ = tx.UpdateCollabEntry(*curEntry)
+			}
+		}
+		savedReq = collabTakeoverRequest{
+			ID:                "to_" + uuid.NewString(),
+			RequestID:         reqID,
+			Status:            "open",
+			RequestedBy:       nonEmptyStr(actor, "成员"),
+			RequestedByUserID: actorUID,
+			AssigneeUserID:    assigneeUID,
+			AssigneeName:      assigneeName,
+			Note:              note,
+			CreatedAt:         time.Now().UTC().Format(time.RFC3339),
+		}
+		raw, err := json.Marshal(savedReq)
+		if err != nil {
+			return err
+		}
+		body := fmt.Sprintf("请求 **%s** 接手处理本议题。", assigneeName)
+		if note != "" {
+			body += "\n\n" + note
+		}
+		if strings.TrimSpace(fresh.AcceptanceCriteria) != "" {
+			body += "\n\n验收条件：" + strings.TrimSpace(fresh.AcceptanceCriteria)
+		}
+		if _, err := tx.CreateCollabEntry(domain.CollabEntry{
+			ID:           "ce_" + uuid.NewString(),
+			TopicID:      t.ID,
+			Kind:         "takeover_request",
+			AuthorKind:   "human",
+			AuthorName:   nonEmptyStr(actor, "成员"),
+			Summary:      fmt.Sprintf("请 %s 接手处理", assigneeName),
+			BodyMarkdown: body,
+			MetaJSON:     string(raw),
+			Items:        []domain.CollabAuditItem{},
+		}); err != nil {
+			return err
+		}
+		updated = fresh
+		return nil
+	})
+	if err != nil {
+		writeDeliveryResult(c, nil, err)
+		return
+	}
+	status := 201
+	if replay {
+		status = 200
+	}
+	c.JSON(status, gin.H{"ok": true, "replay": replay, "takeoverRequest": savedReq, "topic": updated})
+}
+
+// POST /api/collab/topics/:id/accept-takeover
+// Atomically accepts an open takeover request using the accepting colleague's
+// own authorized device (never auto-triggering another user's device).
+func (h *collabHandlers) acceptTakeover(c *gin.Context) {
+	t, ok := h.topic(c)
+	if !ok {
+		return
+	}
+	var in struct {
+		RequestID string `json:"requestId"`
+		Tool      string `json:"tool"`
+		DeviceID  string `json:"deviceId"`
+	}
+	if err := c.ShouldBindJSON(&in); err != nil && !errors.Is(err, io.EOF) {
+		collabError(c, 400, err)
+		return
+	}
+	explicitReqID := strings.TrimSpace(in.RequestID)
+	reqID := explicitReqID
+	if reqID == "" {
+		reqID = "at_" + uuid.NewString()
+	}
+	tool := strings.TrimSpace(in.Tool)
+	if tool == "" {
+		tool = strings.TrimSpace(t.ExecutorTool)
+	}
+	if tool == "" {
+		_, ownOnline, _ := h.eligibleDispatchDevices(c, t, "")
+		for _, od := range ownOnline {
+			for _, dt := range od.Tools {
+				lt := strings.ToLower(strings.TrimSpace(dt))
+				if lt == "codex" || lt == "claude" {
+					tool = lt
+					break
+				}
+			}
+			if tool != "" {
+				break
+			}
+		}
+		if tool == "" {
+			tool = "codex"
+		}
+	}
+	actor := h.actor(c)
+	actorUID := h.actorUserID(c)
+	isOwnerOrAdmin := h.isProjectOwnerOrAdmin(c, t.ProjectID)
+	isAdmin := h.isPlatformAdmin(c.Request)
+	// Query eligible devices before entering withCollabWrite (which holds a SQLite transaction).
+	ownedCapable, ownedOnline, otherOnline := h.eligibleDispatchDevices(c, t, tool)
+
+	var savedReq collabTakeoverRequest
+	var run domain.CollabDispatchRun
+	var cmd domain.CollabCommand
+	var updated domain.CollabTopic
+	var targetDev domain.CollabDevice
+	deviceOnline := false
+	replay := false
+
+	err := withCollabWrite(h.repo, t, func(tx *repo.Store, fresh domain.CollabTopic) error {
+		entries, err := tx.ListCollabEntries(t.ID)
+		if err != nil {
+			return err
+		}
+		curEntry, curReq := latestTakeoverRequest(entries)
+		if curEntry == nil || curReq == nil {
+			return &deliveryError{status: 404, code: "takeover_not_found", message: "当前没有待接手的请求"}
+		}
+		if curReq.Status == "accepted" && explicitReqID != "" && curReq.AcceptRequestID == explicitReqID {
+			savedReq = *curReq
+			replay = true
+			if r, rOK, _ := tx.LatestCollabDispatchRun(t.ID); rOK {
+				run = r
+			}
+			if oldCmd, cOK, _ := tx.FindCollabCommandByRequest(t.ID, explicitReqID); cOK {
+				cmd = oldCmd
+			}
+			updated = fresh
+			return nil
+		}
+		if curReq.Status != "open" {
+			return &deliveryError{status: 409, code: "takeover_already_accepted", message: fmt.Sprintf("该请求已由 %s 接手", nonEmptyStr(curReq.AcceptedBy, "其他同事"))}
+		}
+		if latest, rOK, _ := tx.LatestCollabDispatchRun(t.ID); rOK && isActiveCollabRun(latest.Status) {
+			return &deliveryError{status: 409, code: "takeover_already_accepted", message: "该议题已有进行中的执行，无需重复接手"}
+		}
+		if authRequired() && !isOwnerOrAdmin && curReq.AssigneeUserID > 0 && curReq.AssigneeUserID != actorUID {
+			return &deliveryError{status: 403, code: "forbidden", message: "该请求已指派给其他同事，仅被指派人、项目负责人或管理员可接手"}
+		}
+		// Resolve device strictly BEFORE flipping takeover status so a failed lookup never locks out another colleague.
+		reqDevID := strings.TrimSpace(in.DeviceID)
+		if reqDevID != "" {
+			dev, found, dErr := tx.GetCollabDevice(reqDevID)
+			if dErr != nil {
+				return dErr
+			}
+			if !found {
+				return &deliveryError{status: 404, message: "指定的执行设备尚未注册"}
+			}
+			if authRequired() && !isAdmin && dev.OwnerUserID != 0 && dev.OwnerUserID != actorUID {
+				return &deliveryError{status: 403, code: "forbidden", message: "接手时只能使用你本人或项目共享的执行设备"}
+			}
+			if len(dev.Tools) > 0 && !deviceSupportsTool(dev, tool) {
+				capList := append([]domain.CollabDevice{}, ownedCapable...)
+				capList = append(capList, otherOnline...)
+				return &deliveryError{
+					status:  409,
+					code:    "tool_not_supported",
+					message: fmt.Sprintf("%s 不支持 %s（仅支持 %s），请切换工具或选择其他设备", formatDeviceLabelCN(dev.Name), tool, strings.Join(dev.Tools, "/")),
+					extra:   map[string]any{"devices": capList, "tool": tool, "deviceId": dev.ID},
+				}
+			}
+			targetDev = dev
+			deviceOnline = dev.Status == "online"
+		} else {
+			switch {
+			case len(ownedCapable) == 1:
+				targetDev = ownedCapable[0]
+				deviceOnline = true
+			case len(ownedCapable) > 1:
+				return &deliveryError{status: 409, code: "device_required", message: "检测到多台可用执行设备，请选择一台用于接手", extra: map[string]any{"devices": ownedCapable, "takeover": true}}
+			case len(otherOnline) > 0:
+				return &deliveryError{status: 409, code: "device_required", message: "请选择一台有权限的在线执行设备用于接手", extra: map[string]any{"devices": otherOnline, "takeover": true}}
+			case len(ownedOnline) > 0:
+				return &deliveryError{status: 409, code: "device_required", message: fmt.Sprintf("当前在线设备不支持 %s，请切换工具或连接兼容设备", tool), extra: map[string]any{"devices": ownedOnline, "takeover": true}}
+			default:
+				return &deliveryError{status: 409, code: "no_available_device", message: "当前没有可用的执行设备，请先启动并登录你的 Companion 再接手", extra: map[string]any{"devices": []domain.CollabDevice{}, "takeover": true}}
+			}
+		}
+
+		sources, err := tx.ListCollabSources(t.ID)
+		if err != nil {
+			return err
+		}
+		frozen := h.buildFrozenContext(fresh, entries, sources, "")
+		if fresh.LinkedIssueID == "" && fresh.ProjectID != "" {
+			fresh.LinkedIssueID = "iss_" + fresh.ID
+		}
+		fresh.ActiveRound++
+		if fresh.ActiveRound > 1 {
+			supersedeStaleBlockingQuestions(tx, entries, fresh.ActiveRound)
+		}
+		fresh.Status = "active"
+		fresh.ExecutorTool = tool
+		fresh.ExecutorDeviceID = targetDev.ID
+		fresh.ExecutorDeviceName = targetDev.Name
+		runStatus := "queued"
+		if !deviceOnline {
+			runStatus = "queued_for_device"
+		}
+		lastAttempt, err := tx.MaxCollabDispatchAttempt(t.ID)
+		if err != nil {
+			return err
+		}
+		ruleRefsJSON, _ := json.Marshal(frozen.Rules)
+		run, err = tx.CreateCollabDispatchRun(domain.CollabDispatchRun{
+			ID:               "cdr_" + uuid.NewString(),
+			RequestID:        reqID,
+			TopicID:          t.ID,
+			TargetDevice:     targetDev.ID,
+			TargetDeviceName: targetDev.Name,
+			Round:            fresh.ActiveRound,
+			Attempt:          lastAttempt + 1,
+			Status:           runStatus,
+			Verdict:          runStatus,
+			BuilderModel:     tool,
+			BuilderFamily:    inferModelFamily(tool),
+			ContextVersion:   frozen.ContextVersion,
+			RuleRefsJSON:     string(ruleRefsJSON),
+			RuleRefs:         frozen.Rules,
+			LinkedIssueID:    fresh.LinkedIssueID,
+			CreatedBy:        actor,
+		})
+		if err != nil {
+			return err
+		}
+		fresh.ActiveRunID = run.ID
+		if err := tx.SaveCollabTopicMetadata(fresh); err != nil {
+			return err
+		}
+		metaMap := map[string]any{
+			"contextVersion":      frozen.ContextVersion,
+			"decisionRevision":    frozen.DecisionRevision,
+			"hasDecisionRevision": true,
+			"snapshotHash":        frozen.SnapshotHash,
+			"ruleRefs":            frozen.Rules,
+			"rulesMarkdown":       frozen.RulesMarkdown,
+			"hasRules":            true,
+			"basePromptMarkdown":  frozen.BasePromptMarkdown,
+			"verifyCmd":           fresh.VerifyCmd,
+			"hasVerifyCmd":        true,
+			"maxAttempts":         fresh.MaxAttempts,
+			"maxDurationSec":      fresh.MaxDurationSec,
+			"round":               fresh.ActiveRound,
+			"runId":               run.ID,
+			"linkedIssueId":       fresh.LinkedIssueID,
+			"takeoverAcceptedBy":  actor,
+		}
+		applyContractMeta(metaMap, frozen.DeliverableContract)
+		metaRaw, _ := json.Marshal(metaMap)
+		cmd, err = tx.CreateCollabCommand(domain.CollabCommand{
+			ID:              "cmd_" + uuid.NewString(),
+			TopicID:         t.ID,
+			RequestID:       reqID,
+			Kind:            "start",
+			Status:          "queued",
+			TargetDeviceID:  targetDev.ID,
+			TargetRunID:     run.ID,
+			TargetRound:     fresh.ActiveRound,
+			Tool:            tool,
+			PayloadMarkdown: frozen.PromptMarkdown,
+			MetaJSON:        string(metaRaw),
+			CreatedBy:       actor,
+			CreatedByUserID: actorUID,
+		})
+		if err != nil {
+			return err
+		}
+		curReq.Status = "accepted"
+		curReq.AcceptedBy = nonEmptyStr(actor, "同事")
+		curReq.AcceptedByUserID = actorUID
+		curReq.AcceptedDeviceID = targetDev.ID
+		curReq.AcceptedAt = time.Now().UTC().Format(time.RFC3339)
+		curReq.AcceptRequestID = reqID
+		curReq.RunID = run.ID
+		rawReq, _ := json.Marshal(curReq)
+		curEntry.MetaJSON = string(rawReq)
+		if _, err := tx.UpdateCollabEntry(*curEntry); err != nil {
+			return err
+		}
+		_, _ = tx.CreateCollabEntry(domain.CollabEntry{
+			ID:           "ce_" + uuid.NewString(),
+			TopicID:      t.ID,
+			Kind:         "orchestrator_note",
+			AuthorKind:   "human",
+			AuthorName:   nonEmptyStr(actor, "同事"),
+			Summary:      fmt.Sprintf("%s 已接手并交给 %s 开始处理", nonEmptyStr(actor, "同事"), formatDeviceLabelCN(targetDev.Name)),
+			BodyMarkdown: fmt.Sprintf("已由 %s 接手，并派发至 `%s`（R%d）。", nonEmptyStr(actor, "同事"), nonEmptyStr(targetDev.Name, targetDev.ID), fresh.ActiveRound),
+			Items:        []domain.CollabAuditItem{},
+		})
+		savedReq = *curReq
+		updated = fresh
+		return nil
+	})
+	if err != nil {
+		writeDeliveryResult(c, nil, err)
+		return
+	}
+	if replay {
+		c.JSON(200, gin.H{"ok": true, "replay": true, "takeoverRequest": savedReq, "run": run, "command": cmd, "topic": updated})
+		return
+	}
+	linkedIssue := h.ensureLinkedIssue(updated)
+	h.updateLinkedIssueStatus(updated, "in_progress")
+	c.JSON(201, gin.H{
+		"ok":               true,
+		"takeoverRequest":  savedReq,
+		"run":              run,
+		"command":          cmd,
+		"topic":            updated,
+		"linkedIssue":      linkedIssue,
+		"targetDeviceId":   targetDev.ID,
+		"targetDeviceName": targetDev.Name,
+		"deviceOnline":     deviceOnline,
+	})
+}
+
 // GET /api/collab/inbox
-// Prioritizes topics that actually require human attention ("需要我处理").
+// Strictly read-only. Prioritizes topics that actually require human attention ("需要我处理").
 func (h *collabHandlers) inbox(c *gin.Context) {
 	topics, err := h.repo.ListCollabTopics(c.Query("projectId"))
 	if err != nil {
@@ -3348,35 +4164,137 @@ func (h *collabHandlers) inbox(c *gin.Context) {
 		return
 	}
 	topics = h.readableTopics(c, topics)
+	actorUID := h.actorUserID(c)
+	actorName := strings.TrimSpace(h.actor(c))
+	actorLogin := ""
+	if u, ok := h.requestUser(c.Request, true); ok && u != nil {
+		actorLogin = strings.TrimSpace(u.LoginName)
+	}
+	isAdmin := h.isPlatformAdmin(c.Request)
+	matchesActor := func(uid int64, name string) bool {
+		if uid > 0 && uid == actorUID {
+			return true
+		}
+		n := strings.TrimSpace(name)
+		if n == "" {
+			return false
+		}
+		return (actorName != "" && strings.EqualFold(n, actorName)) || (actorLogin != "" && strings.EqualFold(n, actorLogin))
+	}
+	projCache := map[string]domain.Project{}
+	userNameCache := map[int64]string{}
+	lookupUserName := func(uid int64) string {
+		if uid <= 0 {
+			return ""
+		}
+		if v, ok := userNameCache[uid]; ok {
+			return v
+		}
+		v := ""
+		if u, ok := h.repo.User(uid); ok {
+			v = nonEmptyStr(strings.TrimSpace(u.ChineseName), strings.TrimSpace(u.LoginName))
+		}
+		userNameCache[uid] = v
+		return v
+	}
 	type inboxItem struct {
 		TopicID                string `json:"topicId"`
 		ProjectID              string `json:"projectId"`
+		ProjectName            string `json:"projectName,omitempty"`
 		Title                  string `json:"title"`
 		LinkedIssueID          string `json:"linkedIssueId,omitempty"`
-		Category               string `json:"category"` // needs_reply | ready_for_acceptance | failed | queued_for_device | running
+		Category               string `json:"category"` // stop_unconfirmed | needs_reply | ready_for_acceptance | takeover_requested | failed | needs_reverify | waiting_takeover | queued_for_device | running
 		Headline               string `json:"headline"`
 		PrimaryAction          string `json:"primaryAction"`
 		URL                    string `json:"url"`
+		Focus                  string `json:"focus,omitempty"`
+		AssigneeName           string `json:"assigneeName,omitempty"`
+		AssigneeUserID         int64  `json:"assigneeUserId,omitempty"`
+		OwnerName              string `json:"ownerName,omitempty"`
+		VersionLabel           string `json:"versionLabel,omitempty"`
+		RequestedBy            string `json:"requestedBy,omitempty"`
+		ForMe                  bool   `json:"forMe"`
+		Scope                  string `json:"scope,omitempty"` // mine | team
 		NotificationConfigured bool   `json:"notificationConfigured"`
+	}
+	summary := map[string]int{
+		"needsReply":         0,
+		"readyForAcceptance": 0,
+		"takeoverRequested":  0,
+		"stopUnconfirmed":    0,
+		"failed":             0,
+		"needsReverify":      0,
+		"totalNeedsAction":   0,
+		"mineCount":          0,
+		"teamCount":          0,
 	}
 	needsAction := []inboxItem{}
 	running := []inboxItem{}
+	addNeeds := func(item inboxItem) {
+		if item.ForMe {
+			item.Scope = "mine"
+			summary["mineCount"]++
+		} else {
+			item.Scope = "team"
+			summary["teamCount"]++
+		}
+		summary["totalNeedsAction"]++
+		switch item.Category {
+		case "needs_reply":
+			summary["needsReply"]++
+		case "ready_for_acceptance":
+			summary["readyForAcceptance"]++
+		case "takeover_requested":
+			summary["takeoverRequested"]++
+		case "stop_unconfirmed":
+			summary["stopUnconfirmed"]++
+		case "failed":
+			summary["failed"]++
+		case "needs_reverify":
+			summary["needsReverify"]++
+		}
+		needsAction = append(needsAction, item)
+	}
 	for _, t := range topics {
 		if t.Status == "resolved" {
 			continue
 		}
-		releaseTimedOutHandoff(h.repo, t)
 		entries, err := h.repo.ListCollabEntries(t.ID)
 		if err != nil {
 			continue
 		}
+		proj, hasProj := projCache[t.ProjectID]
+		if !hasProj && t.ProjectID != "" {
+			if p, ok := h.repo.Project(t.ProjectID); ok {
+				proj = p
+				hasProj = true
+			}
+			projCache[t.ProjectID] = proj
+		}
+		isOwnerOrAdmin := !authRequired() || isAdmin || (hasProj && proj.OwnerID > 0 && proj.OwnerID == actorUID)
+		canWrite := !authRequired() || t.ProjectID == "" || h.projectWriterAllowed(c, t.ProjectID, actorUID)
+		ownerName := ""
+		if hasProj && proj.OwnerID > 0 {
+			ownerName = lookupUserName(proj.OwnerID)
+		}
+		ownerName = nonEmptyStr(ownerName, nonEmptyStr(t.UpdatedBy, t.CreatedBy))
+
 		sheet, _ := h.buildUnifiedDeliverySheet(t, entries)
 		latest, hasRun, _ := h.repo.LatestCollabDispatchRun(t.ID)
+		stopState, stopReason := "", ""
+		if hasRun && (latest.Status == "stopping_old_device" || latest.Status == "stop_unconfirmed") {
+			allCmds, _ := h.repo.ListCollabCommands(t.ID, 50)
+			stopState, stopReason, _ = computeHandoffStopState(h.repo, latest, allCmds)
+		}
 		rawCmds, _ := h.repo.ListPendingCollabCommandsForTopics([]string{t.ID})
 		cmds := make([]domain.CollabCommand, 0, len(rawCmds))
+		hasPendingReply := false
 		for _, cm := range rawCmds {
 			if cm.Kind != "cancel" {
 				cmds = append(cmds, cm)
+				if cm.Kind == "reply" {
+					hasPendingReply = true
+				}
 			}
 		}
 		execOffline := false
@@ -3393,38 +4311,98 @@ func (h *collabHandlers) inbox(c *gin.Context) {
 				break
 			}
 		}
+		_, latestTR := latestTakeoverRequest(entries)
+		var openTR *collabTakeoverRequest
+		if latestTR != nil && latestTR.Status == "open" && (!hasRun || !isActiveCollabRun(latest.Status)) {
+			openTR = latestTR
+		}
 		base := inboxItem{
-			TopicID: t.ID, ProjectID: t.ProjectID, Title: t.Title, LinkedIssueID: t.LinkedIssueID,
+			TopicID: t.ID, ProjectID: t.ProjectID, ProjectName: nonEmptyStr(proj.Name, t.ProjectID),
+			Title: t.Title, LinkedIssueID: t.LinkedIssueID, OwnerName: ownerName,
 			URL: "/#collab:" + t.ID, NotificationConfigured: h.hasNotificationChannel(t.ProjectID),
 		}
 		switch {
+		case hasRun && (latest.Status == "stop_unconfirmed" || (latest.Status == "stopping_old_device" && stopState == "stop_unconfirmed")):
+			base.Category = "stop_unconfirmed"
+			base.Headline = nonEmptyStr(stopReason, "原设备未确认停止，请核对旧端产物后再决定是否强制接管")
+			base.PrimaryAction = "查看并确认接管"
+			base.AssigneeName = nonEmptyStr(latest.CreatedBy, ownerName)
+			base.ForMe = canWrite && (isOwnerOrAdmin || matchesActor(0, latest.CreatedBy) || matchesActor(0, t.CreatedBy))
+			addNeeds(base)
 		case openQ != nil:
 			base.Category = "needs_reply"
 			base.Headline = openQ.Prompt
 			base.PrimaryAction = "答复并继续"
-			needsAction = append(needsAction, base)
+			base.Focus = "questions"
+			base.AssigneeName = nonEmptyStr(openQ.Assignee, nonEmptyStr(t.CreatedBy, ownerName))
+			forMe := false
+			if !authRequired() {
+				forMe = true
+			} else if len(openQ.AllowedUserIDs) > 0 {
+				forMe = slices.Contains(openQ.AllowedUserIDs, actorUID)
+			} else if strings.TrimSpace(openQ.Assignee) != "" {
+				forMe = matchesActor(0, openQ.Assignee)
+			} else {
+				forMe = isOwnerOrAdmin || matchesActor(0, t.CreatedBy)
+			}
+			base.ForMe = canWrite && forMe
+			addNeeds(base)
 		case sheet.CurrentCandidate != nil && sheet.CurrentCandidate.LatestStage != domain.AcceptanceStageReturned &&
 			(sheet.CurrentCandidate.LatestStage != domain.AcceptanceStageBusinessAccepted || sheet.DeliveryStage == "awaiting_target_env") &&
 			sheet.CurrentCandidate.VerificationStatus != domain.VerificationFailed &&
 			!(sheet.CurrentCandidate.SourceKind == "loop_verified" && !sheet.CurrentCandidate.EvidenceComplete) &&
 			!sheet.CurrentCandidate.Stale && !sheet.CurrentCandidate.NeedsReverify:
 			base.Category = "ready_for_acceptance"
+			base.VersionLabel = sheet.CurrentCandidate.VersionLabel
 			base.Headline = fmt.Sprintf("%s 可验收 · %s", sheet.CurrentCandidate.VersionLabel, sheet.NextGap)
 			base.PrimaryAction = "查看结果"
+			base.Focus = "result"
+			base.AssigneeName = nonEmptyStr(t.CreatedBy, nonEmptyStr(t.UpdatedBy, ownerName))
 			if sheet.DeliveryStage == "awaiting_target_env" && sheet.CurrentCandidate.LatestStage == domain.AcceptanceStageBusinessAccepted {
 				base.PrimaryAction = "查看下一步"
 			}
-			needsAction = append(needsAction, base)
+			base.ForMe = canWrite && (!authRequired() || matchesActor(0, t.CreatedBy) || (hasRun && matchesActor(0, latest.CreatedBy)) || isOwnerOrAdmin)
+			addNeeds(base)
+		case openTR != nil:
+			base.AssigneeName = openTR.AssigneeName
+			base.AssigneeUserID = openTR.AssigneeUserID
+			base.RequestedBy = openTR.RequestedBy
+			base.Focus = "takeover"
+			if openTR.RequestedByUserID > 0 && openTR.RequestedByUserID == actorUID {
+				base.Category = "waiting_takeover"
+				base.Headline = fmt.Sprintf("等 %s 接手", nonEmptyStr(openTR.AssigneeName, "同事"))
+				base.PrimaryAction = "查看议题"
+				running = append(running, base)
+			} else {
+				base.Category = "takeover_requested"
+				forMe := canWrite && (openTR.AssigneeUserID == 0 || openTR.AssigneeUserID == actorUID || isOwnerOrAdmin)
+				detailHint := nonEmptyStr(truncateText(openTR.Note, 60), truncateText(t.AcceptanceCriteria, 60))
+				if forMe {
+					base.Headline = fmt.Sprintf("%s 请你接手", nonEmptyStr(openTR.RequestedBy, "同事"))
+				} else {
+					base.Headline = fmt.Sprintf("%s 请求 %s 接手", nonEmptyStr(openTR.RequestedBy, "同事"), nonEmptyStr(openTR.AssigneeName, "同事"))
+				}
+				if detailHint != "" {
+					base.Headline += " · " + detailHint
+				}
+				base.PrimaryAction = "去接手"
+				base.ForMe = forMe
+				addNeeds(base)
+			}
 		case hasRun && latest.Status == "failed":
 			base.Category = "failed"
 			base.Headline = nonEmptyStr(latest.LastError, "执行失败，请检查并重试")
 			base.PrimaryAction = "查看详情"
-			needsAction = append(needsAction, base)
+			base.AssigneeName = nonEmptyStr(latest.CreatedBy, ownerName)
+			base.ForMe = canWrite && (!authRequired() || matchesActor(0, latest.CreatedBy) || matchesActor(0, t.CreatedBy) || isOwnerOrAdmin)
+			addNeeds(base)
 		case hasRun && (latest.Status == "queued" || latest.Status == "queued_for_device") && len(cmds) == 0 && isRunOrphanedByRejection(h.repo, t.ID, latest.ID):
 			base.Category = "failed"
 			base.Headline = nonEmptyStr(latest.LastError, formatDeviceLabelCN(t.ExecutorDeviceName)+" 拒绝了任务，请检查并重试")
 			base.PrimaryAction = "查看详情"
-			needsAction = append(needsAction, base)
+			base.AssigneeName = nonEmptyStr(latest.CreatedBy, ownerName)
+			base.ForMe = canWrite && (!authRequired() || matchesActor(0, latest.CreatedBy) || matchesActor(0, t.CreatedBy) || isOwnerOrAdmin)
+			addNeeds(base)
 		case hasRun && latest.Status == "stopping_old_device":
 			base.Category = "running"
 			base.Headline = "正在停止原设备，尚未接手"
@@ -3432,12 +4410,16 @@ func (h *collabHandlers) inbox(c *gin.Context) {
 			running = append(running, base)
 		case len(cmds) > 0:
 			base.Category = "queued_for_device"
-			if execOffline {
+			if execOffline && hasPendingReply {
+				base.Headline = "答复已保存，原电脑离线，等待恢复或转交其他设备"
+				base.PrimaryAction = "查看进展"
+			} else if execOffline {
 				base.Headline = fmt.Sprintf("%s 已离线，等待恢复或转交其他设备", formatDeviceLabelCN(t.ExecutorDeviceName))
+				base.PrimaryAction = "查看修改要求"
 			} else {
 				base.Headline = fmt.Sprintf("等待执行设备（%s）接收指令", nonEmptyStr(t.ExecutorDeviceName, "未绑定"))
+				base.PrimaryAction = "查看修改要求"
 			}
-			base.PrimaryAction = "查看修改要求"
 			running = append(running, base)
 		case hasRun && (latest.Status == "running" || latest.Status == "verifying"):
 			base.Category = "running"
@@ -3455,15 +4437,21 @@ func (h *collabHandlers) inbox(c *gin.Context) {
 			running = append(running, base)
 		case sheet.CurrentCandidate != nil && sheet.CurrentCandidate.SourceKind == "loop_verified" && !sheet.CurrentCandidate.EvidenceComplete:
 			base.Category = "failed"
+			base.VersionLabel = sheet.CurrentCandidate.VersionLabel
 			base.Headline = fmt.Sprintf("%s 证据待补齐 · 缺少%s", sheet.CurrentCandidate.VersionLabel, strings.Join(missingLoopEvidence(sheet.CurrentCandidate.DeliveryCandidate), "、"))
 			base.PrimaryAction = "查看结果"
-			needsAction = append(needsAction, base)
+			base.Focus = "result"
+			base.ForMe = canWrite && (!authRequired() || matchesActor(0, t.CreatedBy) || isOwnerOrAdmin)
+			addNeeds(base)
 		case sheet.CurrentCandidate != nil && (sheet.CurrentCandidate.Stale || sheet.CurrentCandidate.NeedsReverify):
 			base.Category = "needs_reverify"
+			base.VersionLabel = sheet.CurrentCandidate.VersionLabel
 			base.Headline = nonEmptyStr(sheet.CurrentCandidate.ReverifyReason, "需求已更新，需按新要求复验")
 			base.PrimaryAction = "查看结果"
-			needsAction = append(needsAction, base)
+			base.Focus = "result"
+			base.ForMe = canWrite && (!authRequired() || matchesActor(0, t.CreatedBy) || isOwnerOrAdmin)
+			addNeeds(base)
 		}
 	}
-	c.JSON(200, gin.H{"ok": true, "needsAction": needsAction, "running": running})
+	c.JSON(200, gin.H{"ok": true, "needsAction": needsAction, "running": running, "summary": summary})
 }

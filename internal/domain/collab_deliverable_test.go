@@ -252,3 +252,37 @@ func TestValidateDeliverables(t *testing.T) {
 		t.Fatal("expected contracts with same rules to be equal")
 	}
 }
+
+func TestDeliverableGluedCJKConjunctions(t *testing.T) {
+	cases := []struct {
+		name string
+		text string
+		want []string
+	}{
+		{"he_glued", "请生成销售报表.csv和汇总表.csv", []string{"销售报表.csv", "汇总表.csv"}},
+		{"multi_conj", "请生成a.csv与b.csv及c.csv以及d.csv", []string{"a.csv", "b.csv", "c.csv", "d.csv"}},
+		{"hejie_standalone", "请生成和解记录.csv", []string{"和解记录.csv"}},
+		{"hejie_after_he", "请生成销售报表.csv和和解记录.csv", []string{"销售报表.csv", "和解记录.csv"}},
+		{"hejie_after_dunhao", "请生成销售报表.csv、和解记录.csv", []string{"销售报表.csv", "和解记录.csv"}},
+		{"quoted_then_he", "请生成「销售报表.csv」和汇总表.csv", []string{"销售报表.csv", "汇总表.csv"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d := ParseDeliverableDirective(tc.text, nil)
+			if !slices.Equal(d.ExpectedFiles, tc.want) {
+				t.Fatalf("text=%q got=%v want=%v", tc.text, d.ExpectedFiles, tc.want)
+			}
+		})
+	}
+	cBoth := DeliverableContract{ExpectedFiles: ParseDeliverableDirective("请生成销售报表.csv和汇总表.csv", nil).ExpectedFiles}
+	if miss, viol, _ := ValidateDeliverables(cBoth, []DeliverableFile{{Path: "销售报表.csv", Change: "added"}, {Path: "汇总表.csv", Change: "added"}}, nil); len(miss) != 0 || len(viol) != 0 {
+		t.Fatalf("expected both files pass, miss=%v viol=%v", miss, viol)
+	}
+	if miss, _, _ := ValidateDeliverables(cBoth, []DeliverableFile{{Path: "销售报表.csv", Change: "added"}}, nil); !slices.Equal(miss, []string{"汇总表.csv"}) {
+		t.Fatalf("expected missing 汇总表.csv, got %v", miss)
+	}
+	cHejie := DeliverableContract{ExpectedFiles: ParseDeliverableDirective("请生成和解记录.csv", nil).ExpectedFiles}
+	if miss, _, _ := ValidateDeliverables(cHejie, []DeliverableFile{{Path: "解记录.csv", Change: "added"}}, nil); !slices.Equal(miss, []string{"和解记录.csv"}) {
+		t.Fatalf("expected missing 和解记录.csv when short name given, got %v", miss)
+	}
+}

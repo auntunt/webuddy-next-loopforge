@@ -89,6 +89,7 @@ const initialProject =
 class ComposerModelError extends Error {}
 
 export function useChat() {
+  const [collabInbox, setCollabInbox] = useState(null);
   const stopRequestRef = useRef(null);
   const accountDefaultsRef = useRef(null);
   const draftExecutorPicked = useRef(false);
@@ -408,6 +409,34 @@ export function useChat() {
       if (typeof window !== "undefined") window.removeEventListener("message", onHostSSE);
     };
   }, [ready, refreshSessions]);
+  useEffect(() => {
+    if (!ready || !user || user.isGuest) {
+      setCollabInbox(null);
+      return;
+    }
+    let cancelled = false;
+    const loadInbox = () => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      void api("/api/collab/inbox")
+        .then((res) => {
+          if (!cancelled && res && Array.isArray(res.needsAction)) {
+            setCollabInbox(res);
+          }
+        })
+        .catch(() => {});
+    };
+    loadInbox();
+    const timer = setInterval(loadInbox, 15000);
+    const onVis = () => {
+      if (typeof document !== "undefined" && !document.hidden) loadInbox();
+    };
+    if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVis);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+      if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVis);
+    };
+  }, [ready, user]);
   const titlePrompt = (session?.messages || []).find((message) => message.role === "user")?.content || "";
   useEffect(() => {
     if (!ready || !session?.id || session.titleEdited || session.titleGenerated) return;
@@ -1788,5 +1817,6 @@ export function useChat() {
     decideProposal,
     refresh,
     refreshSessions,
+    collabInbox,
   };
 }

@@ -1,10 +1,12 @@
 // Collaborative topics: Git-backed live doc, source archival, Anthropic-style high-signal AI audit cards, and lightweight batch swipe review.
-const collabUI = {projectId: '', filterInitialized: false, topics: [], detail: null, revision: 0, centerTab: 'doc', swipe: {items: [], index: 0, passed: [], rejected: []}};
+const collabUI = {projectId: '', filterInitialized: false, topics: [], detail: null, inbox: null, loadError: '', topicsCollapsed: false, topicsToggled: false, revision: 0, centerTab: 'doc', swipe: {items: [], index: 0, passed: [], rejected: []}};
 function collabProjects() { return state.data?.projects || []; }
 function collabValidProject(id) { return !!id && collabProjects().some(p => p.id === id); }
 function collabResolveCreateProject(explicit) {
   if (collabValidProject(explicit)) return explicit;
   if (collabValidProject(collabUI.projectId)) return collabUI.projectId;
+  if (collabUI.projectId && collabUI.detail?.topic?.projectId === collabUI.projectId) return collabUI.projectId;
+  if (collabValidProject(collabUI.detail?.topic?.projectId)) return collabUI.detail.topic.projectId;
   if (collabValidProject(state.projectFilter)) return state.projectFilter;
   const list = collabProjects();
   if (list.length === 1) return list[0].id;
@@ -155,10 +157,102 @@ async function collabSave(t) {
   if (row) Object.assign(row, saved);
   if (collabUI.detail?.topic.id === t.id) Object.assign(collabUI.detail.topic, saved);
 }
+function collabHashQuery() {
+  const hash = String(location.hash || '');
+  const qIdx = hash.indexOf('?');
+  try { return new URL('http://x/?' + (qIdx >= 0 ? hash.slice(qIdx + 1) : '')).searchParams; }
+  catch (_) { return {get: () => null}; }
+}
 function collabLinkedTopic() {
-  if (location.hash.startsWith('#collab:')) return decodeURIComponent(location.hash.slice(8));
-  if (location.hash.startsWith('#/collab/')) return decodeURIComponent(location.hash.slice(9));
-  return new URL(location.href).searchParams.get('topicId') || '';
+  const hash = String(location.hash || '');
+  const base = hash.split('?')[0];
+  if (base.startsWith('#collab:')) {
+    try { return decodeURIComponent(base.slice(8)); } catch (_) { return base.slice(8); }
+  }
+  if (base.startsWith('#/collab/')) {
+    try { return decodeURIComponent(base.slice(9)); } catch (_) { return base.slice(9); }
+  }
+  try { return new URL(location.href).searchParams.get('topicId') || ''; } catch (_) { return ''; }
+}
+function collabLinkedFocus() {
+  const fromHash = collabHashQuery().get('focus');
+  if (fromHash) return fromHash;
+  try { return new URL(location.href).searchParams.get('focus') || ''; } catch (_) { return ''; }
+}
+function collabLinkedPrompt() {
+  const fromHash = collabHashQuery().get('prompt');
+  if (fromHash) return fromHash;
+  try { return new URL(location.href).searchParams.get('prompt') || ''; } catch (_) { return ''; }
+}
+function collabSyncProjectScope(topicPid) {
+  const pid = String(topicPid || '').trim();
+  if (!pid) return;
+  collabUI.projectId = pid;
+  collabUI.filterInitialized = true;
+  if (typeof state !== 'undefined' && state) state.projectFilter = pid;
+  try { localStorage.setItem('agentflow.activeProject', pid); } catch (_) {}
+  const sw = typeof $ === 'function' ? $('#projectSwitcher') : null;
+  if (sw && sw.value !== pid) sw.value = pid;
+  if (typeof renderProjectSwitcher === 'function') renderProjectSwitcher();
+  try {
+    const u = new URL(location.href);
+    if (u.searchParams.has('projectId') && u.searchParams.get('projectId') !== pid) {
+      u.searchParams.set('projectId', pid);
+      history.replaceState(history.state, '', u.pathname + u.search + location.hash);
+    }
+  } catch (_) {}
+  try {
+    const frame = typeof $ === 'function' ? $('#chatNextFrame') : null;
+    if (frame?.contentWindow) frame.contentWindow.postMessage({type:'agentflow-project-context', projectId:pid}, location.origin);
+  } catch (_) {}
+}
+function collabUpdateNavBadge(inbox) {
+  const badge = typeof $ === 'function' ? $('#collabNavBadge') : null;
+  if (!badge) return;
+  const total = Number(inbox?.summary?.totalNeedsAction ?? (Array.isArray(inbox?.needsAction) ? inbox.needsAction.length : 0));
+  if (total > 0) {
+    badge.textContent = total > 99 ? '99+' : String(total);
+    badge.hidden = false;
+  } else {
+    badge.textContent = '';
+    badge.hidden = true;
+  }
+}
+async function collabFetchInbox(projectId = '', silent = true) {
+  try {
+    const qs = projectId ? '?projectId=' + encodeURIComponent(projectId) : '';
+    const res = await api('/api/collab/inbox' + qs, {silent});
+    if (res && Array.isArray(res.needsAction)) {
+      collabUI.inbox = res;
+      if (!projectId) collabUpdateNavBadge(res);
+      collabRenderInbox();
+      return res;
+    }
+  } catch (_) {}
+  return null;
+}
+async function refreshCollabInboxBadge() {
+  try {
+    const res = await api('/api/collab/inbox', {silent:true});
+    if (res && Array.isArray(res.needsAction)) collabUpdateNavBadge(res);
+  } catch (_) {}
+}
+if (typeof window !== 'undefined') window.refreshCollabInboxBadge = refreshCollabInboxBadge;
+function collabApplyFocus(focus) {
+  const f = String(focus || '').trim();
+  if (!f || typeof $ !== 'function') return;
+  if (f === 'questions') {
+    const q = $('#ctQuestions');
+    q?.querySelector?.('textarea')?.focus?.();
+    q?.scrollIntoView?.();
+  } else if (f === 'result') {
+    const r = $('#ctResult');
+    r?.focus?.();
+    r?.scrollIntoView?.();
+  } else if (f === 'takeover') {
+    const el = $('#ctTakeoverCard') || $('#ctDevicePicker');
+    el?.scrollIntoView?.();
+  }
 }
 function collabURL(id = collabUI.detail?.topic.id) { return '/api/collab/topics/' + encodeURIComponent(id); }
 function collabAction(fn) { return async event => { try { await fn(event); } catch (e) { toast(e.message); } }; }
@@ -203,6 +297,10 @@ async function collabFetch(id, silent = false) {
     availableDevices: Array.isArray(detail.availableDevices) ? detail.availableDevices : [],
     executorDevice: detail.executorDevice || null,
     canHandoff: detail.canHandoff === true,
+    handoffStopState: detail.handoffStopState || '',
+    handoffStopReason: detail.handoffStopReason || '',
+    takeoverRequest: detail.takeoverRequest || null,
+    takeoverCandidates: Array.isArray(detail.takeoverCandidates) ? detail.takeoverCandidates : [],
     sheet,
     run,
     summaryUnavailable: !summary && !loop && !detail.latestRun,
@@ -226,7 +324,10 @@ function collabPoll(id) {
   const timer = setInterval(async () => {
     if (document.hidden || busy) return;
     busy = true;
-    try { await collabRefreshCards(id, true); }
+    try {
+      await collabRefreshCards(id, true);
+      await collabFetchInbox(collabUI.projectId, true);
+    }
     catch (_) { if (collabUI.stopPoll === stop) $('#ctSync').textContent = '刷新失败，稍后重试'; }
     finally { busy = false; }
   }, 6000);
@@ -241,28 +342,85 @@ function collabPoll(id) {
 }
 async function loadCollabView() {
   collabUI.stopPoll?.();
-  if (!collabUI.filterInitialized) {
-    collabUI.projectId = collabValidProject(collabUI.projectId) ? collabUI.projectId
-      : collabValidProject(state.projectFilter) ? state.projectFilter
-      : (collabProjects().length === 1 ? collabProjects()[0].id : '');
-    collabUI.filterInitialized = true;
-  }
+  collabUI.loadError = '';
+  const linkedId = collabLinkedTopic();
+  const linkedFocus = collabLinkedFocus();
+  const linkedPrompt = collabLinkedPrompt();
   const revision = ++collabUI.revision;
   try {
-    const topics = await api('/api/collab/topics?projectId=' + encodeURIComponent(collabUI.projectId));
-    const id = collabLinkedTopic() || topics[0]?.id;
+    if (linkedId) {
+      let detail;
+      try {
+        detail = await collabFetch(linkedId);
+      } catch (err) {
+        if (revision === collabUI.revision) {
+          collabUI.detail = null;
+          collabUI.topics = [];
+          collabUI.loadError = err?.message || '无权查看或议题不存在';
+          collabRender();
+        }
+        toast(err?.message || '无权查看或议题不存在');
+        return;
+      }
+      if (revision !== collabUI.revision) return;
+      if (detail?.topic?.projectId) collabSyncProjectScope(detail.topic.projectId);
+      if (linkedPrompt === 'takeover' && !detail.run && detail.takeoverRequest?.status !== 'open') {
+        const devs = Array.isArray(detail.availableDevices) ? detail.availableDevices : [];
+        detail.devicePrompt = devs.length > 0
+          ? {code: 'device_required', message: '检测到多台可用执行设备，请选择执行设备', devices: devs}
+          : {code: 'no_available_device', message: '当前没有可用的执行设备，请同事接手或连接本机 Companion', devices: []};
+      }
+      const [topics, inbox] = await Promise.all([
+        api('/api/collab/topics?projectId=' + encodeURIComponent(collabUI.projectId)),
+        api('/api/collab/inbox' + (collabUI.projectId ? '?projectId=' + encodeURIComponent(collabUI.projectId) : ''), {silent:true}).catch(() => null),
+      ]);
+      if (revision !== collabUI.revision) return;
+      collabUI.topics = Array.isArray(topics) ? topics : [];
+      if (inbox && Array.isArray(inbox.needsAction)) collabUI.inbox = inbox;
+      collabUI.detail = detail;
+      collabRender();
+      if (linkedFocus) collabApplyFocus(linkedFocus);
+      void refreshCollabInboxBadge();
+      return;
+    }
+    if (!collabUI.filterInitialized) {
+      collabUI.projectId = collabValidProject(collabUI.projectId) ? collabUI.projectId
+        : collabValidProject(state.projectFilter) ? state.projectFilter
+        : (collabProjects().length === 1 ? collabProjects()[0].id : '');
+      collabUI.filterInitialized = true;
+    }
+    const [topics, inbox] = await Promise.all([
+      api('/api/collab/topics?projectId=' + encodeURIComponent(collabUI.projectId)),
+      api('/api/collab/inbox' + (collabUI.projectId ? '?projectId=' + encodeURIComponent(collabUI.projectId) : ''), {silent:true}).catch(() => null),
+    ]);
+    if (revision !== collabUI.revision) return;
+    if (inbox && Array.isArray(inbox.needsAction)) collabUI.inbox = inbox;
+    const list = Array.isArray(topics) ? topics : [];
+    const id = list[0]?.id;
     const detail = id ? await collabFetch(id) : null;
     if (revision !== collabUI.revision) return;
-    collabUI.topics = topics; collabUI.detail = detail; collabRender();
+    collabUI.topics = list; collabUI.detail = detail; collabRender();
+    void refreshCollabInboxBadge();
   } catch (e) { if (revision === collabUI.revision) $('#collabRoot').textContent = e.message; toast(e.message); }
 }
-async function collabSelect(id) {
+async function collabSelect(id, focus = '') {
   const revision = ++collabUI.revision;
   const detail = await collabFetch(id);
   if (revision !== collabUI.revision) return;
+  const topicPid = detail?.topic?.projectId || '';
+  if (topicPid && collabUI.projectId && topicPid !== collabUI.projectId) {
+    collabSyncProjectScope(topicPid);
+    const topics = await api('/api/collab/topics?projectId=' + encodeURIComponent(topicPid)).catch(() => null);
+    if (revision !== collabUI.revision) return;
+    if (Array.isArray(topics)) collabUI.topics = topics;
+    void collabFetchInbox(topicPid, true);
+  }
+  collabUI.loadError = '';
   collabUI.detail = detail;
-  history.pushState(null, '', '#collab:' + encodeURIComponent(id));
+  const nextHash = '#collab:' + encodeURIComponent(id) + (focus ? '?focus=' + encodeURIComponent(focus) : '');
+  history.pushState(null, '', nextHash);
   collabRender();
+  if (focus) collabApplyFocus(focus);
 }
 function collabFormatDeviceLabel(name) {
   const n = String(name || '').trim();
@@ -339,15 +497,91 @@ function collabArtifactFormat(c) {
   }
   return '';
 }
+const collabInboxCatLabels = {
+  needs_reply: '待答复',
+  ready_for_acceptance: '待验收',
+  takeover_requested: '待接手',
+  stop_unconfirmed: '待确认停止',
+  failed: '处理失败',
+  needs_reverify: '待复验',
+};
+function collabRenderInbox() {
+  const host = typeof $ === 'function' ? $('#ctInbox') : null;
+  const inbox = collabUI.inbox;
+  const items = Array.isArray(inbox?.needsAction) ? inbox.needsAction : [];
+  const byTopic = new Map();
+  for (const it of items) {
+    if (it?.topicId && !byTopic.has(it.topicId)) byTopic.set(it.topicId, it);
+  }
+  const root = typeof $ === 'function' ? $('#collabRoot') : null;
+  root?.querySelectorAll?.('[data-topic-badge]')?.forEach?.(el => {
+    const it = byTopic.get(el.dataset.topicBadge);
+    if (it) {
+      el.textContent = collabInboxCatLabels[it.category] || '待处理';
+      el.dataset.cat = it.category || '';
+      el.hidden = false;
+    } else {
+      el.textContent = '';
+      el.hidden = true;
+    }
+  });
+  if (!host) return;
+  if (!items.length) {
+    host.hidden = true;
+    if (host.innerHTML) { host.innerHTML = ''; host.renderKey = ''; }
+    return;
+  }
+  const s = inbox?.summary || {};
+  const countOf = (k, cat) => Number(s[k] ?? items.filter(x => x.category === cat).length);
+  const pills = [
+    ['needs_reply', '待答复', countOf('needsReply', 'needs_reply')],
+    ['ready_for_acceptance', '待验收', countOf('readyForAcceptance', 'ready_for_acceptance')],
+    ['takeover_requested', '待接手', countOf('takeoverRequested', 'takeover_requested')],
+    ['stop_unconfirmed', '待确认停止', countOf('stopUnconfirmed', 'stop_unconfirmed')],
+    ['failed', '处理失败', countOf('failed', 'failed')],
+    ['needs_reverify', '待复验', countOf('needsReverify', 'needs_reverify')],
+  ].filter(([, , n]) => n > 0);
+  const mine = items.filter(x => x.forMe);
+  const team = items.filter(x => !x.forMe);
+  const key = JSON.stringify([pills, items.map(x => [x.topicId, x.category, x.headline, x.forMe, x.assigneeName, x.projectName, x.focus])]);
+  host.hidden = false;
+  if (host.renderKey === key) return;
+  host.renderKey = key;
+  const esc = escapeHTML;
+  const renderItem = it => {
+    const label = collabInboxCatLabels[it.category] || '待处理';
+    const meta = [it.projectName, it.versionLabel, it.assigneeName ? '责任人：' + it.assigneeName : ''].filter(Boolean).join(' · ');
+    return `<button type="button" class="ct-inbox-item" data-inbox-topic="${esc(it.topicId)}" data-inbox-focus="${esc(it.focus || '')}">
+      <strong>${esc(label)} · ${esc(it.title || it.topicId)}</strong>
+      <span class="ct-inbox-line">${esc(it.headline || '')}</span>
+      ${meta ? `<span class="ct-inbox-meta">${esc(meta)}</span>` : ''}
+    </button>`;
+  };
+  host.innerHTML = `<div class="ct-inbox-head"><span>协作待办</span><span class="ct-muted">${items.length}</span></div>
+    <div class="ct-inbox-pills">${pills.map(([cat, label, n]) => `<span class="ct-inbox-pill" data-cat="${esc(cat)}">${esc(label)} ${n}</span>`).join('')}</div>
+    ${mine.length ? `<div class="ct-inbox-group-title">等我处理（${mine.length}）</div>${mine.map(renderItem).join('')}` : ''}
+    ${team.length ? `<div class="ct-inbox-group-title">团队可见（${team.length}）</div>${team.map(renderItem).join('')}` : ''}`;
+  host.querySelectorAll?.('[data-inbox-topic]')?.forEach?.(btn => {
+    btn.onclick = collabAction(() => collabSelect(btn.dataset.inboxTopic, btn.dataset.inboxFocus || ''));
+  });
+}
 function collabRender() {
   const root = $('#collabRoot'), d = collabUI.detail, t = d?.topic;
+  const prevNewTitle = $('#ctNew')?.elements?.title?.value || '';
   collabPoll(t?.id);
   const esc = escapeHTML;
   const metrics = t ? collabParseMetrics(t.metricsJson) : [];
+  const projects = state.data?.projects || [];
+  const hasSelectedProjOpt = !collabUI.projectId || projects.some(p => p.id === collabUI.projectId);
+  if (!collabUI.topicsToggled && typeof window !== 'undefined' && window.innerWidth > 0 && window.innerWidth <= 700 && t) {
+    collabUI.topicsCollapsed = true;
+  }
   root.innerHTML = `<div class="ct-workspace">
-    <aside class="ct-topics"><label>项目<select id="ctProject"><option value="">全部项目</option>${(state.data?.projects || []).map(p => `<option value="${esc(p.id)}" ${collabUI.projectId === p.id ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select></label>
-    <nav aria-label="协作议题">${collabUI.topics.map(topic => `<button class="ct-topic ${topic.id === t?.id ? 'selected' : ''}" data-topic="${esc(topic.id)}"><strong>${esc(topic.title)}</strong><span>${esc(({draft:'草稿',active:'进行中',resolved:'已解决'})[topic.status] || topic.status)} · ${topic.sourceCount} 素材 · ${topic.auditCount} 评审</span></button>`).join('') || '<p>暂无协作议题</p>'}</nav>
-    <form id="ctNew"><label>议题标题<input name="title" required placeholder="新议题标题"></label>${!collabValidProject(collabUI.projectId) && collabProjects().length > 1 ? `<label>所属项目<select name="projectId" id="ctNewProject"><option value="">请选择项目（必选）</option>${collabProjects().map(p => `<option value="${esc(p.id)}" ${state.projectFilter === p.id ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select></label>` : ''}<button type="submit">+ 新建协作议题</button></form></aside>
+    <aside class="ct-topics"><label>项目<select id="ctProject"><option value="">全部项目</option>${projects.map(p => `<option value="${esc(p.id)}" ${collabUI.projectId === p.id ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}${!hasSelectedProjOpt ? `<option value="${esc(collabUI.projectId)}" selected>${esc(collabUI.projectId)}</option>` : ''}</select></label>
+    <div id="ctInbox" class="ct-inbox" hidden></div>
+    <button type="button" id="ctTopicsToggle" class="ct-topics-toggle" aria-expanded="${collabUI.topicsCollapsed ? 'false' : 'true'}"><span>议题列表（${collabUI.topics.length}）</span><span>${collabUI.topicsCollapsed ? '展开' : '收起'}</span></button>
+    <div class="ct-topics-nav-wrap ${collabUI.topicsCollapsed ? 'collapsed' : ''}" id="ctTopicsNavWrap"><nav aria-label="协作议题">${collabUI.topics.map(topic => `<button class="ct-topic ${topic.id === t?.id ? 'selected' : ''}" data-topic="${esc(topic.id)}"><strong>${esc(topic.title)}<span class="ct-topic-chip" data-topic-badge="${esc(topic.id)}" hidden></span></strong><span>${esc(({draft:'草稿',active:'进行中',resolved:'已解决'})[topic.status] || topic.status)} · ${topic.sourceCount} 素材 · ${topic.auditCount} 评审</span></button>`).join('') || '<p>暂无协作议题</p>'}</nav></div>
+    ${collabUI.loadError ? '' : `<form id="ctNew"><label>议题标题<input name="title" required placeholder="新议题标题"></label>${!collabUI.projectId && collabProjects().length > 1 ? `<label>所属项目<select name="projectId" id="ctNewProject"><option value="">请选择项目（必选）</option>${collabProjects().map(p => `<option value="${esc(p.id)}" ${state.projectFilter === p.id ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select></label>` : ''}<button type="submit">+ 新建协作议题</button></form>`}</aside>
     ${t ? `<main class="ct-document">
       <div class="ct-factbar" aria-label="实时事实状态条">
         <span class="ct-pill ct-pill-status">${esc(({draft:'草稿',active:'进行中',resolved:'已解决'})[t.status] || t.status)}</span>
@@ -389,23 +623,38 @@ function collabRender() {
       <div id="ctResult" tabindex="-1"></div>
       <form id="ctFollow" hidden><label>继续修改<textarea name="text" required rows="4"></textarea></label><button class="ct-btn-primary">提交修改要求</button></form>
       <form id="ctEntry"><span id="ctCommentState" class="ct-muted" role="status"></span>
-      <label>立场<select name="stance"><option value="">普通评论</option><option value="question">提问</option><option value="disagree">有异议</option><option value="agree">同意</option><option value="proposal">建议</option><option value="decision">决议</option></select></label><label>时间线<select name="kind"><option value="comment">评论</option><option value="ai_audit">发布 AI 评审卡（自动分级）</option><option value="ai_session">发布 AI 会话卡</option><option value="fix_receipt">修复回执</option></select></label><div class="ct-meta"><label>Agent 名称<input name="agentName" placeholder="如 Claude · 林伊默"></label><label>验收 Commit SHA<input name="commitSha" value="${esc(t.headCommitSha)}"></label></div><label>摘要<input name="summary" placeholder="一句话概括结论"></label><label>内容 Markdown（支持 [BUG]/[NIT]/[PRE-EXISTING] 前缀自动分级）<textarea name="bodyMarkdown" required rows="5"></textarea></label><details><summary>完整 AI 会话记录（可选）</summary><textarea name="sessionTranscript" aria-label="完整 AI 会话记录" rows="5"></textarea></details><button type="submit" class="ct-btn-primary">发布</button></form><div id="ctEntries"></div></aside>` : '<main class="ct-empty">创建议题，开始编写协作文档。</main>'}
+      <label>立场<select name="stance"><option value="">普通评论</option><option value="question">提问</option><option value="disagree">有异议</option><option value="agree">同意</option><option value="proposal">建议</option><option value="decision">决议</option></select></label><label>时间线<select name="kind"><option value="comment">评论</option><option value="ai_audit">发布 AI 评审卡（自动分级）</option><option value="ai_session">发布 AI 会话卡</option><option value="fix_receipt">修复回执</option></select></label><div class="ct-meta"><label>Agent 名称<input name="agentName" placeholder="如 Claude · 林伊默"></label><label>验收 Commit SHA<input name="commitSha" value="${esc(t.headCommitSha)}"></label></div><label>摘要<input name="summary" placeholder="一句话概括结论"></label><label>内容 Markdown（支持 [BUG]/[NIT]/[PRE-EXISTING] 前缀自动分级）<textarea name="bodyMarkdown" required rows="5"></textarea></label><details><summary>完整 AI 会话记录（可选）</summary><textarea name="sessionTranscript" aria-label="完整 AI 会话记录" rows="5"></textarea></details><button type="submit" class="ct-btn-primary">发布</button></form><div id="ctEntries"></div></aside>` : (collabUI.loadError ? `<main class="ct-error-box" role="alert"><h2>无法打开该协作议题</h2><p>${esc(collabUI.loadError)}</p></main>` : '<main class="ct-empty">创建议题，开始编写协作文档。</main>')}
     </div>`;
   $('#ctProject').onchange = collabAction(async e => {
-    collabUI.projectId = e.target.value; collabUI.detail = null;
-    const url = new URL(location.href); url.searchParams.delete('topicId'); url.hash = '/collab'; history.replaceState(null, '', url); await loadCollabView();
+    if (e.target.value === collabUI.projectId && !collabUI.loadError) return;
+    collabUI.projectId = e.target.value; collabUI.filterInitialized = true; collabUI.detail = null; collabUI.loadError = '';
+    if (collabUI.projectId) collabSyncProjectScope(collabUI.projectId);
+    const url = new URL(location.href); url.searchParams.delete('topicId'); url.searchParams.delete('projectId'); url.hash = '/collab'; history.replaceState(null, '', url); await loadCollabView();
   });
+  const toggleBtn = $('#ctTopicsToggle');
+  if (toggleBtn) toggleBtn.onclick = () => {
+    collabUI.topicsToggled = true;
+    collabUI.topicsCollapsed = !collabUI.topicsCollapsed;
+    $('#ctTopicsNavWrap')?.classList?.toggle?.('collapsed', collabUI.topicsCollapsed);
+    toggleBtn.setAttribute?.('aria-expanded', collabUI.topicsCollapsed ? 'false' : 'true');
+  };
   root.querySelectorAll('[data-topic]').forEach(button => button.onclick = collabAction(() => collabSelect(button.dataset.topic)));
-  $('#ctNew').onsubmit = collabAction(async e => {
-    e.preventDefault(); const form = e.currentTarget;
-    const projectId = collabResolveCreateProject(form.elements.projectId?.value);
-    if (!projectId && collabProjects().length > 1) throw new Error('请先选择该议题所属项目');
-    const proj = collabProjects().find(p => p.id === projectId);
-    const payload = {title: form.elements.title.value, projectId};
-    if (proj?.defaultRepositoryId) payload.repositoryId = proj.defaultRepositoryId;
-    const topic = await api('/api/collab/topics', {method:'POST', body:JSON.stringify(payload)});
-    collabUI.topics = await api('/api/collab/topics?projectId=' + encodeURIComponent(collabUI.projectId)); await collabSelect(topic.id);
-  });
+  const newForm = $('#ctNew');
+  if (newForm) {
+    if (prevNewTitle && newForm.elements?.title) newForm.elements.title.value = prevNewTitle;
+    newForm.onsubmit = collabAction(async e => {
+      e.preventDefault(); const form = e.currentTarget;
+      const projectId = collabResolveCreateProject(form.elements.projectId?.value);
+      if (!projectId && collabProjects().length > 1) throw new Error('请先选择该议题所属项目');
+      const proj = collabProjects().find(p => p.id === projectId);
+      const payload = {title: form.elements.title.value, projectId};
+      if (proj?.defaultRepositoryId) payload.repositoryId = proj.defaultRepositoryId;
+      const topic = await api('/api/collab/topics', {method:'POST', body:JSON.stringify(payload)});
+      if (form.elements?.title) form.elements.title.value = '';
+      collabUI.topics = await api('/api/collab/topics?projectId=' + encodeURIComponent(collabUI.projectId)); await collabSelect(topic.id);
+    });
+  }
+  collabRenderInbox();
   if (!t) return;
   const doc = $('#ctDoc'), entry = $('#ctEntry');
   // HTML strips a leading newline in textarea markup.
@@ -598,6 +847,10 @@ async function collabRefreshCards(topicId, background = false) {
   if (Array.isArray(fresh.availableDevices)) current.availableDevices = fresh.availableDevices;
   if (fresh.executorDevice !== undefined) current.executorDevice = fresh.executorDevice;
   if (fresh.canHandoff !== undefined) current.canHandoff = fresh.canHandoff === true;
+  current.handoffStopState = fresh.handoffStopState || '';
+  current.handoffStopReason = fresh.handoffStopReason || '';
+  current.takeoverRequest = fresh.takeoverRequest || null;
+  if (Array.isArray(fresh.takeoverCandidates)) current.takeoverCandidates = fresh.takeoverCandidates;
   if (fresh.rules) current.rules = fresh.rules;
   if (fresh.ruleConflicts) current.ruleConflicts = fresh.ruleConflicts;
   if (fresh.linkedIssue !== undefined) current.linkedIssue = fresh.linkedIssue;
@@ -614,6 +867,10 @@ async function collabRefreshCards(topicId, background = false) {
   }
   collabRenderProgress();
   collabUpdatePromoteHint();
+  if (!background) {
+    await collabFetchInbox(collabUI.projectId, true);
+    void refreshCollabInboxBadge();
+  }
 }
 function collabRenderSources() {
   const {sources, topic} = collabUI.detail;
@@ -876,7 +1133,9 @@ async function collabStart(t, overrideDeviceId = '') {
       if (off.executorOffline && detail.canHandoff === true && off.altDevices.length > 0) {
         detail.devicePrompt = {
           code: 'executor_offline',
-          message: `${collabFormatDeviceLabel(detail.run?.targetDeviceName || t.executorDeviceName)} 已离线，请选择其他在线设备继续`,
+          message: dispatchRes.pendingReply
+            ? '答复已保存，原电脑离线，可切换到其他在线设备继续'
+            : `${collabFormatDeviceLabel(detail.run?.targetDeviceName || t.executorDeviceName)} 已离线，请选择其他在线设备继续`,
           devices: off.altDevices,
           handoff: true,
         };
@@ -884,7 +1143,11 @@ async function collabStart(t, overrideDeviceId = '') {
         toast(detail.devicePrompt.message);
         return;
       }
-      toast(dispatchRes.pendingAdoption ? '当前已有进行中的执行轮次；新决议将在下一安全阶段采纳' : '当前已有进行中的执行轮次');
+      if (dispatchRes.pendingReply) {
+        toast(dispatchRes.deviceOnline ? '答复已保存，正在等待执行设备接收' : '答复已保存，原电脑离线，等待恢复或切换设备');
+      } else {
+        toast(dispatchRes.pendingAdoption ? '当前已有进行中的执行轮次；新决议将在下一安全阶段采纳' : '当前已有进行中的执行轮次');
+      }
       await collabRefreshCards(t.id);
       return;
     }
@@ -1029,7 +1292,11 @@ function collabProgress(d) {
     if (meta.runId && meta.runId === run.id) return true;
     return !!(receiptTime && runTime && receiptTime >= runTime);
   })();
-  const isNewerActiveRound = run && ['queued','queued_for_device','stopping_old_device','running','verifying'].includes(verdict) && Number(run.round || 0) > Number(candidate?.round || 0);
+  const isNewerActiveRound = run && ['queued','queued_for_device','stopping_old_device','stop_unconfirmed','running','verifying'].includes(verdict) && Number(run.round || 0) > Number(candidate?.round || 0);
+  const stopUnconfirmed = verdict === 'stop_unconfirmed' || (verdict === 'stopping_old_device' && d.handoffStopState === 'stop_unconfirmed');
+  const hasPendingReply = !!pendingReplyCmd || repliedBlocking.length > 0;
+  const takeoverRequest = d.takeoverRequest || null;
+  const hasOpenTakeover = takeoverRequest?.status === 'open';
   const latestRun = run && (!runTime || runTime >= resultTime || isNewerActiveRound) && !(receiptMatchesRun && ['pending','running','queued','verifying'].includes(verdict));
   const accepted = candidate?.latestStage === 'business_accepted' || sheet?.deliveryStage === 'business_accepted';
   const hasNextStage = sheet?.deliveryStage === 'awaiting_target_env' || (accepted && candidate?.requiredTargetEnv && candidate.requiredTargetEnv !== (candidate.receipts?.at(-1)?.env || candidate.targetEnv));
@@ -1050,22 +1317,38 @@ function collabProgress(d) {
     status = '等待执行设备';
     headline = d.devicePrompt.message || '还没开始，请选择执行设备';
     primaryAction = d.devicePrompt.handoff ? '切换设备' : '选择设备';
+  } else if (stopUnconfirmed) {
+    status = '需要你补充';
+    headline = d.handoffStopReason || '原设备未在超时内确认停止，旧进程可能仍在运行；请核对后再决定是否强制接管';
+    primaryAction = '确认接管';
   } else if (openBlocking.length > 0) {
     // Plain discussion decisions never override an open blocking question.
     status = '需要你补充';
     headline = openBlocking.at(-1)?.prompt || '需要业务确认后继续当前任务';
     primaryAction = '答复并继续';
-  } else if (pendingReplyCmd || repliedBlocking.length > 0) {
-    status = '已答复，等待执行端接收';
-    headline = `答复已保存，等待 ${devLabel} 接收后继续`;
-    primaryAction = '查看进展';
+  } else if (hasPendingReply) {
+    if (executorOffline) {
+      status = '等待执行设备';
+      if (d.canHandoff === true && altDevices.length > 0) {
+        headline = '答复已保存，原电脑离线，可切换到其他在线设备继续';
+        primaryAction = '切换设备';
+        offlineSwitch = true;
+      } else {
+        headline = `答复已保存，原电脑离线（${devLabel} 恢复后将继续）`;
+        primaryAction = '查看进展';
+      }
+    } else {
+      status = '已答复，等待执行端接收';
+      headline = `答复已保存，等待 ${devLabel} 接收后继续`;
+      primaryAction = '查看进展';
+    }
   } else if (latestRun && verdict === 'waiting_human') {
     status = '需要你补充';
     headline = run?.humanQuestion || '需要业务确认后继续当前任务';
     primaryAction = '答复并继续';
   } else if (verdict === 'stopping_old_device' || (awaitingStopCmd && activeCancelCmd)) {
     status = '等待执行设备';
-    headline = '正在停止原设备，尚未接手';
+    headline = '正在停止原设备，尚未接手（已请求停止，未确认前不会自动启动新设备）';
     primaryAction = '查看进展';
   } else if (pendingReverify) {
     const runningNow = verdict === 'running' || verdict === 'verifying';
@@ -1116,6 +1399,9 @@ function collabProgress(d) {
       } else {
         headline = collabWaitDeviceText('已保存，正在等', targetDeviceName, '接收');
         primaryAction = '查看进展';
+      }
+      if (targetDeviceId && takeoverRequest?.status === 'accepted' && takeoverRequest.acceptedBy) {
+        headline = `已由 ${takeoverRequest.acceptedBy} 接手，可关闭网页（${headline}）`;
       }
     } else {
       status = '正在处理';
@@ -1182,11 +1468,20 @@ function collabProgress(d) {
         : `${candidate?.versionLabel || 'AI 会话'} 可验收，请查看结果`;
     }
     primaryAction = '查看结果';
+  } else if (hasOpenTakeover) {
+    const myUID = Number(state.currentUser?.id || 0);
+    const isRequester = myUID > 0 && Number(takeoverRequest.requestedByUserId || 0) === myUID;
+    const assigneeLabel = takeoverRequest.assigneeName || '同事';
+    status = '等待接手';
+    headline = isRequester
+      ? `等 ${assigneeLabel} 接手，可关闭网页`
+      : `${takeoverRequest.requestedBy || '同事'} 请你接手处理${takeoverRequest.note ? '：' + takeoverRequest.note : ''}`;
+    primaryAction = isRequester ? '查看进展' : '去接手';
   } else {
     headline = '已整理需求，尚未交给 AI';
     primaryAction = '交给 AI 处理';
   }
-  return {status, headline, primaryAction, candidate, ai, receipt, questions, openBlocking, repliedBlocking, pendingCmds, accepted, hasNextStage, executorOffline, offlineSwitch, altDevices};
+  return {status, headline, primaryAction, candidate, ai, receipt, questions, openBlocking, repliedBlocking, pendingCmds, accepted, hasNextStage, executorOffline, offlineSwitch, altDevices, hasPendingReply, stopUnconfirmed, verdict, takeoverRequest};
 }
 
 function collabRenderQuestions(d, progress) {
@@ -1293,12 +1588,80 @@ function collabResultHTML(d, {candidate:c, ai, receipt, questions, accepted, has
       ${!(accepted && !hasNextStage && d.topic.status === 'resolved') ? '<button type="button" data-follow>继续修改</button>' : ''}
     </div></article>`;
 }
+function collabCanAcceptTakeover(d) {
+  const tr = d?.takeoverRequest;
+  if (!tr || tr.status !== 'open' || d.canHandoff !== true) return false;
+  const myUID = Number(state.currentUser?.id || 0);
+  if (myUID > 0 && Number(tr.requestedByUserId || 0) === myUID) return false;
+  const assigneeUID = Number(tr.assigneeUserId || 0);
+  if (assigneeUID === 0 || (myUID > 0 && assigneeUID === myUID)) return true;
+  if (state.currentUser?.isPlatformAdmin) return true;
+  const proj = collabProjects().find(p => p.id === d.topic?.projectId);
+  if (proj && myUID > 0 && Number(proj.ownerId || 0) === myUID) return true;
+  return false;
+}
 function collabRenderDevicePicker(d, progress) {
   const host = $('#ctDevicePicker');
   if (!host) return;
+  const esc = escapeHTML;
+  const targetDevId = d.run?.targetDevice || d.topic.executorDeviceId || '';
+  if (progress.stopUnconfirmed && d.canHandoff === true && targetDevId) {
+    const key = JSON.stringify(['stop_unconfirmed', progress.headline, targetDevId]);
+    host.hidden = false;
+    if (host.renderKey === key) return;
+    host.renderKey = key;
+    host.innerHTML = `<div class="ct-card ct-device-card" id="ctStopUnconfirmedCard">
+      <strong>原设备未确认停止</strong>
+      <p class="ct-muted">${esc(progress.headline)}</p>
+      <div class="ct-card-actions"><button type="button" class="ct-btn-primary" id="ctForceTakeover">核对后强制接管</button></div>
+    </div>`;
+    const forceBtn = host.querySelector('#ctForceTakeover');
+    if (forceBtn) forceBtn.onclick = collabAction(async () => {
+      if (typeof afConfirm === 'function' && !(await afConfirm('已确认核对原设备产物且可承担重复执行风险，仍要强制接管并启动新设备？'))) return;
+      const res = await collabPost(d.topic.id, '/handoff', {targetDeviceId: targetDevId, forceImmediate: true, reason: '负责人核对后确认强制接管'});
+      toast(`已强行接管至 ${res?.device?.name || targetDevId}`);
+      await collabRefreshCards(d.topic.id);
+    });
+    return;
+  }
+  if (collabCanAcceptTakeover(d) && !d.devicePrompt) {
+    const tr = d.takeoverRequest;
+    const key = JSON.stringify(['takeover_open', tr.id, tr.requestedBy, tr.note, d.topic.acceptanceCriteria]);
+    host.hidden = false;
+    if (host.renderKey === key) return;
+    host.renderKey = key;
+    host.innerHTML = `<div class="ct-card ct-device-card" id="ctTakeoverCard">
+      <strong>${esc(tr.requestedBy || '同事')} 请你接手此议题</strong>
+      ${tr.note ? `<p>${esc(tr.note)}</p>` : ''}
+      ${d.topic.acceptanceCriteria ? `<p class="ct-muted">验收条件：${esc(d.topic.acceptanceCriteria)}</p>` : ''}
+      <p class="ct-muted">点击接手前不会调起你的私人设备；接手后将使用你本人的已授权设备开始执行。</p>
+      <div class="ct-card-actions"><button type="button" class="ct-btn-primary" id="ctAcceptTakeover">接手并开始</button></div>
+    </div>`;
+    const accBtn = host.querySelector('#ctAcceptTakeover');
+    if (accBtn) accBtn.onclick = collabAction(async () => {
+      const tool = $('#ctTool')?.value || d.topic.executorTool || '';
+      try {
+        const res = await collabPost(d.topic.id, '/accept-takeover', {requestId: collabRequestId(), tool});
+        d.devicePrompt = null;
+        if (res?.takeoverRequest) d.takeoverRequest = res.takeoverRequest;
+        fetch('http://127.0.0.1:17390/api/collab/commands/poll', {method:'POST', credentials:'omit', redirect:'error', signal:AbortSignal.timeout(1500)}).catch(() => null);
+        toast(`已接手并交给 ${res?.targetDeviceName || '你的执行设备'}，可关闭网页`);
+        await collabRefreshCards(d.topic.id);
+      } catch (err) {
+        if (err?.code === 'device_required' || err?.code === 'no_available_device' || err?.code === 'tool_not_supported') {
+          d.devicePrompt = {code: err.code, message: err.message, devices: Array.isArray(err?.body?.devices) ? err.body.devices : [], takeover: true};
+          collabRenderProgress();
+          toast(err.message);
+          return;
+        }
+        throw err;
+      }
+    });
+    return;
+  }
   const unassigned = !d.topic.executorDeviceId && !(d.run?.targetDevice) && progress.primaryAction === '选择设备';
   const offlinePrompt = !unassigned && progress.offlineSwitch
-    ? {code: 'executor_offline', message: `${collabFormatDeviceLabel(d.run?.targetDeviceName || d.topic.executorDeviceName)} 已离线，可切换到其他在线设备继续`, devices: progress.altDevices || [], handoff: true}
+    ? {code: 'executor_offline', message: progress.hasPendingReply ? '答复已保存，原电脑离线，可切换到其他在线设备继续' : `${collabFormatDeviceLabel(d.run?.targetDeviceName || d.topic.executorDeviceName)} 已离线，可切换到其他在线设备继续`, devices: progress.altDevices || [], handoff: true}
     : null;
   const prompt = d.devicePrompt || (unassigned ? {code: 'no_available_device', message: '还没开始，请选择执行设备', devices: d.availableDevices || [], unassigned: true} : offlinePrompt);
   if (!prompt) {
@@ -1307,28 +1670,54 @@ function collabRenderDevicePicker(d, progress) {
     host.renderKey = '';
     return;
   }
-  const devices = (prompt.code === 'tool_not_supported' || prompt.code === 'executor_offline')
+  const devices = (prompt.code === 'tool_not_supported' || prompt.code === 'executor_offline' || prompt.takeover)
     ? (Array.isArray(prompt.devices) ? prompt.devices : [])
     : (prompt.devices?.length ? prompt.devices : (d.availableDevices || []));
-  const key = JSON.stringify([prompt.code, prompt.message, !!prompt.handoff, devices.map(x => [x.id, x.name, x.status, x.tools])]);
+  const candidates = Array.isArray(d.takeoverCandidates) ? d.takeoverCandidates : [];
+  const canRequestTakeover = prompt.code === 'no_available_device' && devices.length === 0 && d.canHandoff === true && !prompt.takeover;
+  const key = JSON.stringify([prompt.code, prompt.message, !!prompt.handoff, !!prompt.takeover, devices.map(x => [x.id, x.name, x.status, x.tools]), canRequestTakeover, candidates.map(x => [x.userId, x.name, x.isOwner, x.hasOnlineDevice])]);
   host.hidden = false;
   if (host.renderKey === key) return;
   host.renderKey = key;
-  const esc = escapeHTML;
-  const confirmLabel = prompt.handoff ? '转交并继续' : (prompt.unassigned ? '绑定并继续' : '确认并启动');
+  const confirmLabel = prompt.takeover ? '使用此设备接手' : (prompt.handoff ? '转交并继续' : (prompt.unassigned ? '绑定并继续' : '确认并启动'));
   const emptyDeviceHint = prompt.code === 'tool_not_supported'
     ? '当前没有在线的已授权设备支持所选执行工具。请在目标电脑安装并启用对应工具，或切换到其他工具后重试。'
-    : '当前没有检测到在线的已授权 Companion 执行设备。请先在目标电脑启动并登录 Companion，再点击刷新重试。';
+    : '当前没有检测到在线的已授权 Companion 执行设备。你可以直接请有权限的同事接手，或在本机启动并登录 Companion 后刷新重试。';
+  const takeoverHTML = canRequestTakeover ? `<div class="ct-card-actions">
+    <select id="ctTakeoverAssignee" aria-label="选择接手同事">${candidates.map(u => `<option value="${esc(String(u.userId))}">${esc(u.name)}${u.isOwner ? '（项目负责人）' : ''}${u.hasOnlineDevice ? ' · 在线可接单' : ''}</option>`).join('')}<option value="0">项目负责人 / 值班人（任意有权限同事）</option></select>
+    <input type="text" id="ctTakeoverNote" placeholder="补充说明（可选）">
+    <button type="button" class="ct-btn-primary" id="ctRequestTakeover">请同事接手</button>
+    <button type="button" id="ctDeviceRefresh">刷新设备并重试</button>
+  </div>` : `<div class="ct-card-actions"><button type="button" id="ctDeviceRefresh">刷新设备并重试</button></div>`;
   host.innerHTML = `<div class="ct-card ct-device-card">
     <strong>${esc(prompt.message || '还没开始，请选择执行设备')}</strong>
     ${devices.length
       ? `<div class="ct-card-actions"><select id="ctDeviceSelect" aria-label="选择执行设备">${devices.map(dev => `<option value="${esc(dev.id)}">${esc(dev.name || dev.id)}${dev.ownerName ? '（' + esc(dev.ownerName) + '）' : ''}${dev.tools?.length ? ' · ' + esc(dev.tools.join('/')) : ''}</option>`).join('')}</select><button type="button" class="ct-btn-primary" id="ctDeviceConfirm">${confirmLabel}</button><button type="button" id="ctDeviceRefresh">刷新设备</button></div>`
-      : `<p class="ct-muted">${emptyDeviceHint}</p><div class="ct-card-actions"><button type="button" id="ctDeviceRefresh">刷新设备并重试</button></div>`}
+      : `<p class="ct-muted">${emptyDeviceHint}</p>${takeoverHTML}`}
   </div>`;
+  const reqBtn = host.querySelector('#ctRequestTakeover');
+  if (reqBtn) reqBtn.onclick = collabAction(async () => {
+    const assigneeUserId = Number(host.querySelector('#ctTakeoverAssignee')?.value || 0);
+    const note = String(host.querySelector('#ctTakeoverNote')?.value || '').trim();
+    const res = await collabPost(d.topic.id, '/request-takeover', {requestId: collabRequestId(), assigneeUserId, note});
+    d.devicePrompt = null;
+    if (res?.takeoverRequest) d.takeoverRequest = res.takeoverRequest;
+    toast(`已请 ${res?.takeoverRequest?.assigneeName || '同事'} 接手，对方可在收件箱看到`);
+    await collabRefreshCards(d.topic.id);
+  });
   const confirmBtn = host.querySelector('#ctDeviceConfirm');
   if (confirmBtn) confirmBtn.onclick = collabAction(async () => {
     const devId = host.querySelector('#ctDeviceSelect')?.value || '';
     if (!devId) return;
+    if (prompt.takeover) {
+      const tool = $('#ctTool')?.value || d.topic.executorTool || '';
+      const res = await collabPost(d.topic.id, '/accept-takeover', {requestId: collabRequestId(), tool, deviceId: devId});
+      d.devicePrompt = null;
+      if (res?.takeoverRequest) d.takeoverRequest = res.takeoverRequest;
+      toast(`已接手并交给 ${res?.targetDeviceName || devId}`);
+      await collabRefreshCards(d.topic.id);
+      return;
+    }
     if (prompt.handoff) {
       const res = await collabPost(d.topic.id, '/handoff', {targetDeviceId: devId, reason: '原执行设备已离线，从网页切换至在线设备'});
       d.devicePrompt = null;
@@ -1354,7 +1743,7 @@ function collabRenderProgress() {
   const d = collabUI.detail, t = d.topic;
   const progress = collabProgress(d);
   const {status, headline, primaryAction, candidate, ai, receipt} = progress;
-  const tone = ({正在处理:'info',需要你补充:'warn',处理失败:'error',结果已到:'success',已验收完成:'success','已答复，等待执行端接收':'warn',等待执行设备:'warn'})[status] || 'neutral';
+  const tone = ({正在处理:'info',需要你补充:'warn',处理失败:'error',结果已到:'success',已验收完成:'success','已答复，等待执行端接收':'warn',等待执行设备:'warn',等待接手:'warn'})[status] || 'neutral';
   const bar = $('#ctProgress'), result = $('#ctResult');
   const metaParts = [];
   if (t.executorDeviceName) metaParts.push('执行端：' + t.executorDeviceName);
@@ -1362,7 +1751,7 @@ function collabRenderProgress() {
   if ((d.rules || []).length) metaParts.push(`已生效规则 ${d.rules.length} 条`);
   if (d.run?.pendingSyncCount > 0) metaParts.push(`待同步回执 ${d.run.pendingSyncCount} 条`);
   if (d.notificationConfigured === false) metaParts.push('未配置通知通道');
-  const barKey = JSON.stringify([status, headline, primaryAction, metaParts, t.contextVersion, d.pendingDecisionAdoption?.revisionNumber, d.executorDevice?.status, progress.offlineSwitch, progress.altDevices?.length, candidate?.contextVersion, candidate?.evidenceComplete, candidate?.reverifyReason]);
+  const barKey = JSON.stringify([status, headline, primaryAction, metaParts, t.contextVersion, d.pendingDecisionAdoption?.revisionNumber, d.executorDevice?.status, progress.offlineSwitch, progress.altDevices?.length, progress.stopUnconfirmed, progress.hasPendingReply, d.handoffStopState, d.takeoverRequest?.status, d.takeoverRequest?.assigneeName, candidate?.contextVersion, candidate?.evidenceComplete, candidate?.reverifyReason]);
   if (bar.dataset.status !== status || bar.renderKey !== barKey) {
     bar.dataset.status = status;
     bar.renderKey = barKey;
@@ -1376,7 +1765,9 @@ function collabRenderProgress() {
             ? '<button type="button" data-primary-action="switch-device">切换设备</button>'
             : primaryAction === '查看修改要求'
               ? '<a href="#ctEntries" data-primary-action="follow">查看修改要求</a>'
-              : '';
+              : (primaryAction === '确认接管' || primaryAction === '去接手')
+                ? `<button type="button" data-primary-action="switch-device">${escapeHTML(primaryAction)}</button>`
+                : '';
     bar.innerHTML = `${status ? `<span class="hui-badge" data-tone="${tone}">${escapeHTML(status)}</span>` : ''}
       <span class="ct-summary-line">${escapeHTML(headline)}</span>
       ${metaParts.length ? `<span class="ct-muted ct-summary-meta">${metaParts.join(' · ')}</span>` : ''}
@@ -1398,7 +1789,7 @@ function collabRenderProgress() {
     if (followLink) followLink.onclick = e => { e.preventDefault(); $('#ctEntries')?.scrollIntoView?.(); };
   }
   const startBtn = $('#ctStart');
-  if (startBtn) startBtn.hidden = status === '已验收完成';
+  if (startBtn) startBtn.hidden = status === '已验收完成' || !!progress.hasPendingReply || !!progress.stopUnconfirmed || progress.verdict === 'stopping_old_device';
   collabRenderDevicePicker(d, progress);
   collabRenderQuestions(d, progress);
   const html = collabResultHTML(d, progress);

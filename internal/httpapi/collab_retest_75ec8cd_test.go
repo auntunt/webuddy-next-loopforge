@@ -321,13 +321,20 @@ func TestCollabRetest75ec8cdRegressions(t *testing.T) {
 	call(ckAlice, http.MethodPost, "/api/collab/topics/"+idTo+"/handoff", map[string]any{
 		"targetDeviceId": "dev_c", "reason": "wait",
 	}, 200)
-	// Age cancel command past 20s and fetch topic -> releases awaiting_stop automatically.
+	// Age cancel command past 20s and fetch topic -> GET is strictly read-only (must NOT release awaiting_stop).
 	if err := store.DB.Exec("UPDATE collab_commands SET created_at = ? WHERE topic_id = ? AND kind = 'cancel'", time.Now().UTC().Add(-30*time.Second), idTo).Error; err != nil {
 		t.Fatalf("age cancel cmd: %v", err)
 	}
 	detTo := call(ckAlice, http.MethodGet, "/api/collab/topics/"+idTo, nil, 200)
-	if detTo["latestRun"].(map[string]any)["status"] != "queued" {
-		t.Fatalf("expected timeout release to queued, got %+v", detTo["latestRun"])
+	if detTo["latestRun"].(map[string]any)["status"] != "stopping_old_device" || detTo["handoffStopState"] != "stop_unconfirmed" {
+		t.Fatalf("expected GET to stay stopping_old_device with read-only stop_unconfirmed, got status=%v stopState=%v", detTo["latestRun"].(map[string]any)["status"], detTo["handoffStopState"])
+	}
+	if n := sweepHandoffStopTimeouts(store); n != 1 {
+		t.Fatalf("expected background sweeper to transition 1 topic to stop_unconfirmed, got %d", n)
+	}
+	detTo2 := call(ckAlice, http.MethodGet, "/api/collab/topics/"+idTo, nil, 200)
+	if detTo2["latestRun"].(map[string]any)["status"] != "stop_unconfirmed" {
+		t.Fatalf("expected stop_unconfirmed after sweep, got %+v", detTo2["latestRun"])
 	}
 
 	// forceImmediate: true on retry releases stopping_old_device immediately; late cancel ack leaves dev_c running.

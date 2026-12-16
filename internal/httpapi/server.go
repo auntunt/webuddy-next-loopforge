@@ -138,6 +138,7 @@ func NewWithNotificationsAndBackground(ctx context.Context, s *repo.Store, e *en
 	router := newWithNotifications(s, e, syncSvc, basicUser, basicPass, notifications, bg, func(h *assistantHandlers, runs *runsHandlers) {
 		h.startSessionJanitor(ctx)
 		h.startAttachmentSweeper(ctx)
+		startHandoffStopSweeper(ctx, s)
 	})
 	return router, bg
 }
@@ -462,6 +463,8 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 	g.POST("/api/collab/topics/:id/dispatch", api.collab.dispatchTopic)
 	g.POST("/api/collab/topics/:id/follow-up", api.collab.followUpTopic)
 	g.POST("/api/collab/topics/:id/handoff", api.collab.handoffTopic)
+	g.POST("/api/collab/topics/:id/request-takeover", api.collab.requestTakeover)
+	g.POST("/api/collab/topics/:id/accept-takeover", api.collab.acceptTakeover)
 	g.POST("/api/collab/topics/:id/loop-events", api.collab.ingestLoopEvent)
 	g.POST("/api/collab/topics/:id/questions/:questionId/reply", api.collab.replyQuestion)
 	g.GET("/api/collab/topics/:id/rules", api.collab.listTopicRules)

@@ -27,6 +27,7 @@ var (
 	// segment (e.g. "2026年新增客户.csv") are never stripped.
 	cjkAnchoredLeadVerbRe = regexp.MustCompile(`^(?:请先|请|需|需要|要求|务必|同时|并且|并|还|再|另|另外|先|后|只|仅|现|目前|原本|原计划|计划|最后|最终|应|应该|可以|直接|顺便|帮忙|帮我|把|将){0,4}` + cjkLeadVerbCore)
 	cjkLeadObjMarkerRe    = regexp.MustCompile(`^(?:请先|请|先|只|仅|同时|再|务必|并)*(?:把|将)`)
+	cjkLeadConjRe         = regexp.MustCompile(`^(?:以及|还有|并且|或者|和|与|及|并|或)`)
 	trailingVerbModRe     = regexp.MustCompile(`(?:的|一个|一份|新的|目标文件|输出文件|结果文件|文件|路径|报表|文档)+$`)
 	listBulletPrefixRe    = regexp.MustCompile(`^(?:[-*•]\s+|\d+[.)、]\s*)`)
 	bareBulletPrefixRe    = regexp.MustCompile(`^(?:[-*•]|\d+[.)、])(?:\s+|$)`)
@@ -342,12 +343,13 @@ var quotePairs = []quotePair{
 }
 
 type textSpan struct {
-	outerStart int
-	outerEnd   int
-	innerStart int
-	innerEnd   int
-	tok        string
-	quoted     bool
+	outerStart    int
+	outerEnd      int
+	innerStart    int
+	innerEnd      int
+	tok           string
+	quoted        bool
+	afterFilename bool
 }
 
 func findQuoteClose(s string, pos int) (quotePair, int, int, bool) {
@@ -464,6 +466,13 @@ func scanClauseTokens(clause string) ([]textSpan, []textSpan) {
 		if overlaps {
 			continue
 		}
+		touchesQuotedEnd := false
+		for _, qs := range quotedSpans {
+			if qs.outerEnd == start {
+				touchesQuotedEnd = true
+				break
+			}
+		}
 		// Split chained tokens glued without whitespace after an extension, e.g. "从月报2025.csv生成月报2026.csv".
 		curStart := start
 		raw := clause[start:end]
@@ -477,18 +486,20 @@ func scanClauseTokens(clause string) ([]textSpan, []textSpan) {
 					outerStart: curStart, outerEnd: segEnd,
 					innerStart: curStart, innerEnd: segEnd,
 					tok: clause[curStart:segEnd], quoted: false,
+					afterFilename: curStart > start || touchesQuotedEnd,
 				})
 				curStart = segEnd
 			}
 		}
 		if curStart < end {
 			tokens = append(tokens, textSpan{
-				outerStart: curStart,
-				outerEnd:   end,
-				innerStart: curStart,
-				innerEnd:   end,
-				tok:        clause[curStart:end],
-				quoted:     false,
+				outerStart:    curStart,
+				outerEnd:      end,
+				innerStart:    curStart,
+				innerEnd:      end,
+				tok:           clause[curStart:end],
+				quoted:        false,
+				afterFilename: curStart > start || touchesQuotedEnd,
 			})
 		}
 	}
@@ -665,6 +676,20 @@ func ParseDeliverableDirective(text string, excludeNames []string) DeliverableDi
 						if idx := strings.LastIndex(strings.ToLower(clause[:start]), "://"); idx >= 0 {
 							if !strings.ContainsAny(clause[idx:start], " \t\r\n`\"'") {
 								continue
+							}
+						}
+						// Strip a single leading CJK conjunction ONLY when immediately glued after a
+						// preceding filename (e.g. "销售报表.csv和汇总表.csv" -> "汇总表.csv"),
+						// preserving standalone filenames such as "和解记录.csv" or "a.csv和和解记录.csv".
+						if sp.afterFilename && hasNonASCII(tok) {
+							dot := strings.LastIndexByte(tok, '.')
+							if dot > 0 {
+								stem := tok[:dot]
+								if loc := cjkLeadConjRe.FindStringIndex(stem); loc != nil && loc[1] > 0 && loc[1] < len(stem) {
+									start += loc[1]
+									outerStart = start
+									tok = clause[start:end]
+								}
 							}
 						}
 						// Peel off an anchored leading CJK verb when prose touches the filename

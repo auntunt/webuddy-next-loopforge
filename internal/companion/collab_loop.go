@@ -133,11 +133,17 @@ func (l *CollabLoops) verifyExecutionAuthority(ctx context.Context, s CollabLoop
 		if detail.LatestRun.TargetDevice != "" && myDev != "" && detail.LatestRun.TargetDevice != myDev {
 			return authorityRevoked, "最新执行轮次已分配给其他设备，停止本机续跑"
 		}
+		if detail.LatestRun.Status == "stopping_old_device" || detail.LatestRun.Status == "stop_unconfirmed" {
+			return authorityRetryLater, "服务端正在等待原设备确认停止，暂不启动本机执行"
+		}
 		if s.Round > 0 && detail.LatestRun.Round == s.Round && (detail.LatestRun.Status == "done" || detail.LatestRun.Status == "cancelled" || detail.LatestRun.Status == "failed") {
 			return authorityRevoked, "当前轮次在服务端已结束，停止本机续跑"
 		}
 	}
 	for _, cm := range detail.Commands {
+		if cm.ID == s.CommandID && cm.Status == "awaiting_stop" {
+			return authorityRetryLater, "对应派发指令正在等待原设备停止确认，暂不启动"
+		}
 		if cm.ID == s.CommandID && (cm.Status == "superseded" || cm.Status == "cancelled") {
 			return authorityRevoked, "对应派发指令已被替代或取消，停止本机续跑"
 		}

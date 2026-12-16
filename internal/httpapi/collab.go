@@ -252,6 +252,7 @@ type collabTopicInput struct {
 	MaxDurationSec         *int    `json:"maxDurationSec"`
 	ExpectedUpdatedAt      *string `json:"expectedUpdatedAt"`
 	ExpectedContextVersion *int    `json:"expectedContextVersion"`
+	SourceRef              *string `json:"sourceRef"`
 }
 
 func friendlyCollabTopicDecodeError(err error) error {
@@ -330,6 +331,26 @@ func (h *collabHandlers) saveTopic(c *gin.Context) {
 		if err = apply(&t); err != nil {
 			writeDeliveryResult(c, nil, err)
 			return
+		}
+		if in.SourceRef != nil {
+			if ref := strings.TrimSpace(*in.SourceRef); ref != "" {
+				marker := "`" + ref + "`"
+				if existingList, lErr := h.repo.ListCollabTopics(t.ProjectID); lErr == nil {
+					for _, ex := range existingList {
+						if strings.Contains(ex.DocMarkdown, marker) {
+							c.JSON(200, ex)
+							return
+						}
+					}
+				}
+				if !strings.Contains(t.DocMarkdown, marker) {
+					if strings.TrimSpace(t.DocMarkdown) == "" {
+						t.DocMarkdown = "> 来源：" + marker
+					} else {
+						t.DocMarkdown = strings.TrimRight(t.DocMarkdown, "\n") + "\n\n> 来源：" + marker
+					}
+				}
+			}
 		}
 		t.ID = "ct_" + uuid.NewString()
 		t.Slug = t.ID

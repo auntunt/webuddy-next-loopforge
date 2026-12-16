@@ -89,7 +89,36 @@ const quickEntries = [
   },
 ];
 
-export default function HomeWelcome({ onOpenView, onStartTask, hasProjects = true, onCreateProject }) {
+const inboxCatLabels = {
+  needs_reply: "待答复",
+  ready_for_acceptance: "待验收",
+  takeover_requested: "待接手",
+  stop_unconfirmed: "待确认停止",
+  failed: "处理失败",
+  needs_reverify: "待复验",
+};
+
+export default function HomeWelcome({ onOpenView, onStartTask, hasProjects = true, onCreateProject, collabInbox }) {
+  const needs = Array.isArray(collabInbox?.needsAction) ? collabInbox.needsAction : [];
+  const summary = collabInbox?.summary || {};
+  const countOf = (k, cat) => Number(summary[k] ?? needs.filter((x) => x.category === cat).length);
+  const inboxPills = [
+    ["needs_reply", "待答复", countOf("needsReply", "needs_reply")],
+    ["ready_for_acceptance", "待验收", countOf("readyForAcceptance", "ready_for_acceptance")],
+    ["takeover_requested", "待接手", countOf("takeoverRequested", "takeover_requested")],
+    ["stop_unconfirmed", "待确认停止", countOf("stopUnconfirmed", "stop_unconfirmed")],
+    ["failed", "处理失败", countOf("failed", "failed")],
+  ].filter(([, , n]) => n > 0);
+  const mineNeeds = needs.filter((x) => x.forMe);
+  const teamNeeds = needs.filter((x) => !x.forMe);
+  const openInboxItem = (item) => {
+    if (typeof onOpenView !== "function") return;
+    onOpenView("collab", {
+      topicId: item.topicId,
+      projectId: item.projectId || "",
+      focus: item.focus || "",
+    });
+  };
   return (
     <div className="welcome home-welcome">
       <div className="home-welcome-lockup">
@@ -153,12 +182,126 @@ export default function HomeWelcome({ onOpenView, onStartTask, hasProjects = tru
           </button>
         </div>
       ) : null}
+      {needs.length > 0 && typeof onOpenView === "function" ? (
+        <section
+          className="home-collab-inbox"
+          aria-label="协作待办"
+          style={{
+            marginTop: 18,
+            padding: "12px 14px",
+            borderRadius: 12,
+            border: "1px solid var(--line, var(--hui-border, #e2e8f0))",
+            background: "var(--surface, var(--hui-surface, #fff))",
+            color: "var(--text, var(--hui-text, #191c1f))",
+            width: "100%",
+            maxWidth: 720,
+            boxSizing: "border-box",
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap", marginBottom: 8 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+              <strong style={{ fontSize: 13.5 }}>协作待办</strong>
+              {inboxPills.map(([cat, label, n]) => (
+                <span
+                  key={cat}
+                  data-inbox-pill={cat}
+                  style={{
+                    fontSize: 11.5,
+                    fontWeight: 600,
+                    padding: "2px 8px",
+                    borderRadius: 999,
+                    border: "1px solid var(--line, #cbd5e1)",
+                    background:
+                      cat === "ready_for_acceptance"
+                        ? "rgba(53, 156, 100, 0.12)"
+                        : cat === "needs_reply" || cat === "stop_unconfirmed"
+                          ? "rgba(217, 155, 38, 0.14)"
+                          : "color-mix(in srgb, var(--accent, #684ce9) 12%, transparent)",
+                    color: "var(--text, #191c1f)",
+                  }}
+                >
+                  {label} {n}
+                </span>
+              ))}
+            </div>
+            <button
+              type="button"
+              onClick={() => onOpenView("collab")}
+              style={{ border: "none", background: "transparent", color: "var(--accent, #684ce9)", fontSize: 12, fontWeight: 600, cursor: "pointer", padding: 0 }}
+            >
+              查看全部 →
+            </button>
+          </div>
+          {mineNeeds.length > 0 ? (
+            <div style={{ marginBottom: teamNeeds.length > 0 ? 8 : 0 }}>
+              <div style={{ fontSize: 11.5, fontWeight: 600, color: "var(--muted, #5f6368)", marginBottom: 4 }}>等我处理（{mineNeeds.length}）</div>
+              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                {mineNeeds.slice(0, 5).map((item) => (
+                  <button
+                    key={item.topicId}
+                    type="button"
+                    onClick={() => openInboxItem(item)}
+                    style={{
+                      textAlign: "left",
+                      padding: "8px 10px",
+                      borderRadius: 8,
+                      border: "1px solid var(--line, #e2e8f0)",
+                      background: "var(--bg-subtle, rgba(148,163,184,0.06))",
+                      color: "var(--text, #191c1f)",
+                      cursor: "pointer",
+                    }}
+                  >
+                    <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                      {inboxCatLabels[item.category] || "待处理"} · {item.title}
+                    </div>
+                    <div style={{ fontSize: 12, color: "var(--text, #191c1f)", opacity: 0.88, marginTop: 2 }}>{item.headline}</div>
+                    <div style={{ fontSize: 11, color: "var(--muted, #5f6368)", marginTop: 2 }}>
+                      {[item.projectName, item.versionLabel, item.assigneeName ? `责任人：${item.assigneeName}` : ""].filter(Boolean).join(" · ")}
+                    </div>
+                  </button>
+                ))}
+              </div>
+            </div>
+          ) : null}
+          {teamNeeds.length > 0 ? (
+            <div>
+              <div style={{ fontSize: 11.5, fontWeight: 600, color: "var(--muted, #5f6368)", marginBottom: 4 }}>团队可见（{teamNeeds.length}）</div>
+              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                {teamNeeds.slice(0, 5).map((item) => (
+                  <button
+                    key={item.topicId}
+                    type="button"
+                    onClick={() => openInboxItem(item)}
+                    style={{
+                      textAlign: "left",
+                      padding: "8px 10px",
+                      borderRadius: 8,
+                      border: "1px solid var(--line, #e2e8f0)",
+                      background: "transparent",
+                      color: "var(--text, #191c1f)",
+                      cursor: "pointer",
+                    }}
+                  >
+                    <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                      {inboxCatLabels[item.category] || "待处理"} · {item.title}
+                    </div>
+                    <div style={{ fontSize: 12, color: "var(--text, #191c1f)", opacity: 0.88, marginTop: 2 }}>{item.headline}</div>
+                    <div style={{ fontSize: 11, color: "var(--muted, #5f6368)", marginTop: 2 }}>
+                      {[item.projectName, item.versionLabel, item.assigneeName ? `责任人：${item.assigneeName}` : ""].filter(Boolean).join(" · ")}
+                    </div>
+                  </button>
+                ))}
+              </div>
+            </div>
+          ) : null}
+        </section>
+      ) : null}
       {typeof onOpenView === "function" ? (
         <div
           className="home-quick-grid"
           style={{
             display: "grid",
-            gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))",
+            gridTemplateColumns: "repeat(auto-fit, minmax(min(280px, 100%), 1fr))",
             gap: 12,
             width: "100%",
             maxWidth: 720,

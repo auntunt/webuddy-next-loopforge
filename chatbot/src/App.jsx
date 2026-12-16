@@ -324,7 +324,9 @@ export default function App() {
     chat.revealId,
   );
   const [sidebar, setSidebar] = useState(
-      () => sidebarViewport().matchMedia("(min-width:1001px)").matches,
+      () =>
+        sidebarViewport().matchMedia("(min-width:1001px)").matches &&
+        window.innerWidth >= 850,
     );
   const [panel, setPanel] = useState(false),
     [panelView, setPanelView] = useState("artifacts"),
@@ -384,6 +386,10 @@ export default function App() {
   const [createGroupOpen, setCreateGroupOpen] = useState(false);
   const [splitTarget, setSplitTarget] = useState(null);
   const [noteSending, setNoteSending] = useState(false);
+  const collabInbox = chat.local ? null : (chat.collabInbox || null);
+  const [handoffTarget, setHandoffTarget] = useState(null);
+  const [handoffSaving, setHandoffSaving] = useState(false);
+  const [handoffError, setHandoffError] = useState("");
   const input = useRef(),
     sessionPress = useRef(null),
     sessionClickSuppressed = useRef(null),
@@ -622,7 +628,10 @@ export default function App() {
   }
   useEffect(() => {
     const wide = sidebarViewport().matchMedia("(min-width:1001px)");
-    const apply = () => setSidebarWidth(readSidebarWidth());
+    const apply = () => {
+      setSidebarWidth(readSidebarWidth());
+      if (!wide.matches || window.innerWidth < 850) setSidebar(false);
+    };
     const onStorage = (event) => {
       if (
         !event.key ||
@@ -632,9 +641,11 @@ export default function App() {
     };
     apply();
     wide.addEventListener("change", apply);
+    window.addEventListener("resize", apply);
     window.addEventListener("storage", onStorage);
     return () => {
       wide.removeEventListener("change", apply);
+      window.removeEventListener("resize", apply);
       window.removeEventListener("storage", onStorage);
     };
   }, []);
@@ -921,7 +932,13 @@ export default function App() {
         { type: "agentflow-chat-open-view", view, ...options },
         location.origin,
       );
-    else location.href = `/${options.projectId ? "?projectId=" + encodeURIComponent(options.projectId) : ""}#/${view}${options.action === "create" ? "/__new__" : ""}`;
+    else if (view === "collab" && options.topicId) {
+      const hp = new URLSearchParams();
+      if (options.focus) hp.set("focus", options.focus);
+      if (options.prompt) hp.set("prompt", options.prompt);
+      const qs = hp.toString();
+      location.href = `/${options.projectId ? "?projectId=" + encodeURIComponent(options.projectId) : ""}#collab:${encodeURIComponent(options.topicId)}${qs ? "?" + qs : ""}`;
+    } else location.href = `/${options.projectId ? "?projectId=" + encodeURIComponent(options.projectId) : ""}#/${view}${options.action === "create" ? "/__new__" : ""}`;
     closeDialog();
     closeMenu();
   }
@@ -1741,6 +1758,44 @@ export default function App() {
           </div>
           <div className="session-list">
             {archived ? <div className="section-label">已归档</div> : null}
+            {!archived && (collabInbox?.needsAction?.length || 0) > 0 ? (() => {
+              const needs = collabInbox.needsAction;
+              const sum = collabInbox.summary || {};
+              const pills = [
+                ["待答复", Number(sum.needsReply ?? needs.filter((x) => x.category === "needs_reply").length)],
+                ["待验收", Number(sum.readyForAcceptance ?? needs.filter((x) => x.category === "ready_for_acceptance").length)],
+                ["待接手", Number(sum.takeoverRequested ?? needs.filter((x) => x.category === "takeover_requested").length)],
+                ["待确认停止", Number(sum.stopUnconfirmed ?? needs.filter((x) => x.category === "stop_unconfirmed").length)],
+              ].filter(([, n]) => n > 0);
+              return (
+                <button
+                  type="button"
+                  className="wb-sidebar-inbox"
+                  onClick={() => navigate("collab")}
+                  style={{
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 4,
+                    width: "calc(100% - 12px)",
+                    margin: "4px 6px 8px",
+                    padding: "8px 10px",
+                    borderRadius: 10,
+                    border: "1px solid var(--line, #cbd5e1)",
+                    background: "color-mix(in srgb, var(--accent, #684ce9) 7%, var(--surface, #fff))",
+                    color: "var(--text, #191c1f)",
+                    textAlign: "left",
+                    cursor: "pointer",
+                  }}
+                >
+                  <span style={{ fontSize: 12, fontWeight: 600 }}>协作待办（{needs.length}）</span>
+                  <span style={{ display: "flex", flexWrap: "wrap", gap: 4, fontSize: 11, color: "var(--muted, #475569)" }}>
+                    {pills.map(([label, n]) => (
+                      <span key={label}>{label} {n}</span>
+                    ))}
+                  </span>
+                </button>
+              );
+            })() : null}
             {!archived ? (() => {
               const groupRooms = (chat.sessions || []).filter((s) => !s.archived && s.groupMode);
               return (
@@ -2057,6 +2112,51 @@ export default function App() {
                                 让 AI 回复
                               </button>
                             ) : null}
+                            {chat.session?.id && chat.session?.groupMode && !chat.readOnly ? (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const raw = String(
+                                    message.role === "user" ? message.content : visibleText(message),
+                                  ).trim();
+                                  const firstLine =
+                                    raw
+                                      .split(/\r?\n/)
+                                      .map((l) => l.trim())
+                                      .find(Boolean) || chat.session.title || "协作任务";
+                                  const sourceRef = `chat:${chat.session.id}#${index}`;
+                                  const attLines = (message.attachments || []).map((a) => {
+                                    const name = a.name || a.fileName || a.id || "附件";
+                                    const url = attachmentURL(a, chat.session.id);
+                                    return url ? `- [${name}](${url})` : `- ${name}`;
+                                  });
+                                  const docParts = [raw];
+                                  if (attLines.length) docParts.push("### 附件\n" + attLines.join("\n"));
+                                  docParts.push(`> 来源：项目群「${chat.session.title || "协作群"}」 · \`${sourceRef}\``);
+                                  setHandoffError("");
+                                  setHandoffTarget({
+                                    title: firstLine.slice(0, 60),
+                                    projectId: chat.session.projectId || chat.projectId || chat.projects?.[0]?.id || "",
+                                    docMarkdown: docParts.filter(Boolean).join("\n\n"),
+                                    acceptanceCriteria: "",
+                                    sourceRef,
+                                  });
+                                }}
+                                title="转成协作议题并交给团队或执行端持续处理（复用原文与来源）"
+                                style={{
+                                  border: "1px solid var(--accent, #684ce9)",
+                                  background: "transparent",
+                                  color: "var(--accent, #4f46e5)",
+                                  borderRadius: 6,
+                                  padding: "2px 7px",
+                                  fontSize: 11.5,
+                                  fontWeight: 600,
+                                  cursor: "pointer",
+                                }}
+                              >
+                                交给团队处理
+                              </button>
+                            ) : null}
                             {chat.session?.id && !chat.readOnly ? (
                               <button
                                 type="button"
@@ -2198,6 +2298,7 @@ export default function App() {
         ) : (
           <HomeWelcome
             onOpenView={navigate}
+            collabInbox={collabInbox}
             onStartTask={() => {
               if (!text.trim()) {
                 setText("请帮我实现 / 修复以下需求，先确认改动范围后按 SOP 执行并交付 PR：\n");
@@ -3052,6 +3153,141 @@ export default function App() {
             chat.refreshSessions?.();
           }}
         />
+      ) : null}
+      {handoffTarget ? (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="交给团队处理"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !handoffSaving) setHandoffTarget(null);
+          }}
+          style={{
+            position: "fixed",
+            inset: 0,
+            zIndex: 60,
+            background: "rgba(15, 23, 42, 0.42)",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            padding: 16,
+          }}
+        >
+          <div
+            style={{
+              width: "100%",
+              maxWidth: 520,
+              borderRadius: 14,
+              border: "1px solid var(--line, #e2e8f0)",
+              background: "var(--surface, #fff)",
+              color: "var(--text, #191c1f)",
+              padding: 18,
+              display: "flex",
+              flexDirection: "column",
+              gap: 10,
+              boxSizing: "border-box",
+            }}
+          >
+            <strong style={{ fontSize: 15 }}>交给团队处理</strong>
+            <div style={{ fontSize: 12, color: "var(--muted, #5f6368)" }}>
+              将此群消息转为协作议题并保留原文与来源；若无可用设备，会直接引导你请同事接手。同一条消息重复提交会关联同一议题。
+            </div>
+            <label style={{ fontSize: 12, display: "flex", flexDirection: "column", gap: 4 }}>
+              议题标题
+              <input
+                type="text"
+                value={handoffTarget.title}
+                onChange={(e) => setHandoffTarget((prev) => prev ? { ...prev, title: e.target.value } : prev)}
+                style={{ padding: "7px 10px", borderRadius: 8, border: "1px solid var(--line, #cbd5e1)", background: "var(--surface, #fff)", color: "var(--text, #191c1f)", font: "inherit" }}
+              />
+            </label>
+            {(chat.projects || []).length > 0 ? (
+              <label style={{ fontSize: 12, display: "flex", flexDirection: "column", gap: 4 }}>
+                所属项目
+                <HarnessSelect
+                  ariaLabel="所属项目"
+                  value={handoffTarget.projectId}
+                  onChange={(e) => setHandoffTarget((prev) => prev ? { ...prev, projectId: e.target.value } : prev)}
+                  options={(chat.projects || []).map((p) => ({ value: p.id, label: p.name }))}
+                />
+              </label>
+            ) : null}
+            <label style={{ fontSize: 12, display: "flex", flexDirection: "column", gap: 4 }}>
+              需求正文（含原文与来源）
+              <textarea
+                rows={4}
+                value={handoffTarget.docMarkdown}
+                onChange={(e) => setHandoffTarget((prev) => prev ? { ...prev, docMarkdown: e.target.value } : prev)}
+                style={{ padding: "7px 10px", borderRadius: 8, border: "1px solid var(--line, #cbd5e1)", background: "var(--surface, #fff)", color: "var(--text, #191c1f)", font: "inherit", resize: "vertical" }}
+              />
+            </label>
+            <label style={{ fontSize: 12, display: "flex", flexDirection: "column", gap: 4 }}>
+              验收约定（可选）
+              <textarea
+                rows={2}
+                placeholder="如：含表头，仅导出已核验记录"
+                value={handoffTarget.acceptanceCriteria}
+                onChange={(e) => setHandoffTarget((prev) => prev ? { ...prev, acceptanceCriteria: e.target.value } : prev)}
+                style={{ padding: "7px 10px", borderRadius: 8, border: "1px solid var(--line, #cbd5e1)", background: "var(--surface, #fff)", color: "var(--text, #191c1f)", font: "inherit", resize: "vertical" }}
+              />
+            </label>
+            {handoffError ? <div role="alert" style={{ fontSize: 12, color: "#dc2626" }}>{handoffError}</div> : null}
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 4 }}>
+              <button
+                type="button"
+                disabled={handoffSaving}
+                onClick={() => setHandoffTarget(null)}
+                style={{ padding: "7px 12px", borderRadius: 8, border: "1px solid var(--line, #cbd5e1)", background: "transparent", color: "var(--text, #191c1f)", cursor: "pointer", fontSize: 12.5 }}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                disabled={handoffSaving || !handoffTarget.title.trim()}
+                onClick={async () => {
+                  if (!handoffTarget || handoffSaving) return;
+                  setHandoffSaving(true);
+                  setHandoffError("");
+                  try {
+                    const topic = await writeJSON("/api/collab/topics", {
+                      title: handoffTarget.title.trim(),
+                      projectId: handoffTarget.projectId,
+                      docMarkdown: handoffTarget.docMarkdown,
+                      acceptanceCriteria: handoffTarget.acceptanceCriteria,
+                      sourceRef: handoffTarget.sourceRef,
+                    });
+                    const targetPid = topic.projectId || handoffTarget.projectId || "";
+                    let prompt = "";
+                    try {
+                      const resp = await fetch(`/api/collab/topics/${encodeURIComponent(topic.id)}/dispatch`, {
+                        method: "POST",
+                        credentials: "same-origin",
+                        headers: { "content-type": "application/json", accept: "application/json" },
+                        body: JSON.stringify({
+                          requestId: `grp-${handoffTarget.sourceRef}-${Date.now()}`,
+                          tool: "codex",
+                        }),
+                      });
+                      const body = await resp.json().catch(() => null);
+                      if (resp.status === 409 && (body?.code === "no_available_device" || body?.code === "device_required" || body?.code === "tool_not_supported")) {
+                        prompt = "takeover";
+                      }
+                    } catch {}
+                    setHandoffTarget(null);
+                    navigate("collab", { topicId: topic.id, projectId: targetPid, prompt });
+                  } catch (err) {
+                    setHandoffError(err?.message || "创建协作议题失败");
+                  } finally {
+                    setHandoffSaving(false);
+                  }
+                }}
+                style={{ padding: "7px 14px", borderRadius: 8, border: "none", background: "var(--accent, #684ce9)", color: "var(--on-accent, #fff)", cursor: "pointer", fontSize: 12.5, fontWeight: 600 }}
+              >
+                {handoffSaving ? "提交中…" : "创建并交办"}
+              </button>
+            </div>
+          </div>
+        </div>
       ) : null}
       {splitTarget ? (
         <SplitTopicModal

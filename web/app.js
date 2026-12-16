@@ -946,6 +946,16 @@ async function boot(){
   state.workflowDirty = false;
   if(state.workflow?.id)localStorage.setItem('agentflow.activeWorkflow',state.workflow.id);
   renderProjectSwitcher(); updateApprovalBadge();
+  if(typeof refreshCollabInboxBadge==='function'){
+    refreshCollabInboxBadge();
+    if(!window._collabInboxBadgeTimer){
+      window._collabInboxBadgeTimer=setInterval(()=>{
+        if(!document.hidden&&state.currentUser&&!state.currentUser.isGuest&&typeof refreshCollabInboxBadge==='function'){
+          refreshCollabInboxBadge();
+        }
+      },15000);
+    }
+  }
   ensureMCPMarketCatalog().then(()=>{if(activeViewName()==='sops')renderSOPCatalog()});
   listenForGongfengOAuth();
   window.addEventListener('hashchange',async()=>{
@@ -1411,6 +1421,11 @@ function bind(){
     if($('#autotestView')?.classList.contains('active')&&typeof loadAutoTestView==='function')loadAutoTestView();
     if($('#knowledgebaseView')?.classList.contains('active')&&typeof loadKnowledgeBaseView==='function')loadKnowledgeBaseView();
     if($('#onboardingView')?.classList.contains('active')&&typeof loadOnboardingView==='function')loadOnboardingView();
+    if(opts.fromSwitcher&&$('#collabView')?.classList.contains('active')&&typeof loadCollabView==='function'){
+      collabUI.projectId=nextPid;collabUI.filterInitialized=true;collabUI.detail=null;collabUI.loadError='';
+      const cu=new URL(location.href);cu.searchParams.delete('topicId');cu.searchParams.delete('projectId');cu.hash='#/collab';history.replaceState(null,'',cu);
+      loadCollabView();
+    }
     if(typeof refreshWebuddyFloatingReview==='function')refreshWebuddyFloatingReview();
     if($('#sopsView').classList.contains('active'))refreshWorkflowMetrics();
     return true;
@@ -1634,12 +1649,30 @@ function mountNativeChat(){
           renderAll();
         }).catch(()=>{});
       }
-      if(message.type==='agentflow-chat-open-view'&&['settings','runners','sops','projects','runs','agents','environments','dockerfiles','sandboxes','flow','mcp','knowledgebase','codereview','autotest','guide'].includes(message.view)){
+      if(message.type==='agentflow-chat-open-view'&&['settings','runners','sops','projects','runs','agents','environments','dockerfiles','sandboxes','flow','mcp','knowledgebase','codereview','autotest','guide','collab'].includes(message.view)){
         if(message.view==='settings'&&message.credential){
           if(['executors','gitToken','gitSshKey','gitHttpCredentials'].includes(message.credential)&&message.returnToQuickAccess===true&&activeViewName()==='collaboration'&&location.hash!==QUICK_ACCESS_EXECUTOR_SETTINGS){
             history.pushState({quickAccessExecutorReturn:true},'',QUICK_ACCESS_EXECUTOR_SETTINGS);
           }
           gotoCredential(message.credential,message.sshRemote);
+        }
+        else if(message.view==='collab'){
+          const cu=new URL(location.href);
+          cu.searchParams.delete('topicId');
+          if(typeof message.projectId==='string'&&message.projectId)cu.searchParams.set('projectId',message.projectId);
+          else cu.searchParams.delete('projectId');
+          if(typeof message.topicId==='string'&&message.topicId){
+            const hp=new URLSearchParams();
+            if(typeof message.focus==='string'&&message.focus)hp.set('focus',message.focus);
+            if(typeof message.prompt==='string'&&message.prompt)hp.set('prompt',message.prompt);
+            const qs=hp.toString();
+            cu.hash='#collab:'+encodeURIComponent(message.topicId)+(qs?'?'+qs:'');
+          }else{
+            cu.hash='#/collab';
+          }
+          history.pushState(null,'',cu.pathname+cu.search+cu.hash);
+          if(activeViewName()==='collab'&&typeof loadCollabView==='function')loadCollabView();
+          else switchView('collab');
         }
         else if(message.view==='sandboxes'&&message.action==='create')createConversationSandbox(message.projectId).catch(error=>toast(error.message));
         else if(message.view==='runs'&&/^run-[\w-]+$/.test(message.runId||''))location.hash='#/runs/'+encodeURIComponent(message.runId);
@@ -1975,7 +2008,14 @@ function syncRunHash(id){
 function persistView(name,push=false){
   localStorage.setItem('agentflow.activeView',name);
   let next=`#/${name}`;
-  if(name==='collab'){const id=collabLinkedTopic();if(id)next='#collab:'+encodeURIComponent(id);}
+  if(name==='collab'){
+    const id=collabLinkedTopic();
+    if(id){
+      const qIdx=location.hash.indexOf('?');
+      const qTail=qIdx>=0?location.hash.slice(qIdx):'';
+      next='#collab:'+encodeURIComponent(id)+qTail;
+    }
+  }
   if(name==='issues'){const id=issueRouteId();if(id)next='#/issues?issueId='+encodeURIComponent(id);}
   if(name==='settings'&&location.hash===QUICK_ACCESS_EXECUTOR_SETTINGS)next=QUICK_ACCESS_EXECUTOR_SETTINGS;
   if(name==='runs'){
