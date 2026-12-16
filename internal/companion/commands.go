@@ -120,6 +120,9 @@ func (s *Service) PollCollabCommands(ctx context.Context) int {
 		}
 		return 0
 	}
+	if s.Loops != nil {
+		s.Loops.ResumePending(ctx)
+	}
 	applied := 0
 	for _, cmd := range cmds {
 		ackStatus := "applied"

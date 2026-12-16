@@ -200,7 +200,18 @@ func (h *collabHandlers) recordDispatchRun(c *gin.Context) {
 		CreatedBy: h.actor(c),
 	}
 	status := 201
-	err := withCollabWrite(h.repo, t, func(tx *repo.Store, _ domain.CollabTopic) error {
+	ignoredReason := ""
+	err := withCollabWrite(h.repo, t, func(tx *repo.Store, fresh domain.CollabTopic) error {
+		if fresh.ExecutorDeviceID != "" && strings.TrimSpace(run.TargetDevice) != "" && strings.TrimSpace(run.TargetDevice) != fresh.ExecutorDeviceID {
+			ignoredReason = "stale_device"
+			status = 200
+			return nil
+		}
+		if run.Round > 0 && fresh.ActiveRound > 0 && run.Round < fresh.ActiveRound {
+			ignoredReason = "stale_round"
+			status = 200
+			return nil
+		}
 		if run.RequestID != "" {
 			old, found, err := tx.CollabDispatchByRequest(t.ID, run.RequestID)
 			if err != nil {
@@ -243,6 +254,10 @@ func (h *collabHandlers) recordDispatchRun(c *gin.Context) {
 	})
 	if err != nil {
 		writeDeliveryResult(c, nil, err)
+		return
+	}
+	if ignoredReason != "" {
+		c.JSON(200, gin.H{"ok": true, "ignored": true, "reason": ignoredReason})
 		return
 	}
 	c.JSON(status, gin.H{"ok": true, "run": run})

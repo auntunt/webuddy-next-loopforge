@@ -1199,6 +1199,7 @@ function collabResultHTML(d, {candidate:c, ai, receipt, questions, accepted, has
   const notes = [d.sheet?.nextGap, c?.reverifyReason, ...questions.map(e => e.summary || e.bodyMarkdown)].filter(Boolean);
   const artifacts = [...(c?.artifacts || []), ...(ai?.artifacts || [])];
   const rulesUsed = c?.appliedRules || [];
+  const nextRules = c?.nextRoundRules || [];
   const acceptDisabled = !d.sheet || c?.verificationStatus === 'failed' || returned || notCurrent || stale || incomplete || (accepted && !hasNextStage && d.topic.status === 'resolved');
   let acceptLabel = '确认完成';
   if (returned) acceptLabel = '已退回，等待新版本';
@@ -1210,7 +1211,8 @@ function collabResultHTML(d, {candidate:c, ai, receipt, questions, accepted, has
   return `<article class="ct-card" style="overflow-wrap:anywhere">
     <h2>结果交付卡 · ${esc(c?.versionLabel || 'AI 会话')} · ${verified}</h2>
     <p>${esc(c?.evidenceSummary || ai?.summary || ai?.bodyMarkdown || '查看时间线中的完整记录')}</p>
-    ${rulesUsed.length ? `<details><summary>已应用 ${rulesUsed.length} 条已批准规则（点击展开来源）</summary><ul>${rulesUsed.map(r => `<li><code>${esc(r.id)}@v${r.version || 1}</code> ${esc(r.title)}${r.approvedBy ? ' · 审批人：' + esc(r.approvedBy) : ''}</li>`).join('')}</ul></details>` : ''}
+    ${rulesUsed.length ? `<details><summary>本轮已采用 ${rulesUsed.length} 条已批准规则（点击展开来源）</summary><ul>${rulesUsed.map(r => `<li><code>${esc(r.id)}@v${r.version || 1}</code> ${esc(r.title)}${r.approvedBy ? ' · 审批人：' + esc(r.approvedBy) : ''}</li>`).join('')}</ul></details>` : ''}
+    ${nextRules.length ? `<details><summary>另有 ${nextRules.length} 条新增普通规则（生效于下次）</summary><ul>${nextRules.map(r => `<li><code>${esc(r.id)}@v${r.version || 1}</code> ${esc(r.title)}${r.approvedBy ? ' · 审批人：' + esc(r.approvedBy) : ''}</li>`).join('')}</ul></details>` : ''}
     <details><summary>查看产物与技术细节</summary>
       ${ref ? `<p>版本 <code>${esc(ref)}</code></p>` : ''}
       ${d.topic.baseBranch ? `<p>基线分支 <code>${esc(d.topic.baseBranch)}</code></p>` : ''}

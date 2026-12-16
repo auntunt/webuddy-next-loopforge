@@ -600,6 +600,9 @@ func (h *collabHandlers) buildUnifiedDeliverySheet(t domain.CollabTopic, entries
 					v.ReverifyReason = reason
 				}
 			}
+			if v.SourceKind == "loop_verified" {
+				v.NextRoundRules = h.nextRoundOrdinaryRules(t, v.DeliveryCandidate)
+			}
 		}
 	}
 	s.DeliveryStage, s.NextGap = computeNextGap(s)
@@ -681,22 +684,32 @@ func (h *collabHandlers) ruleDriftReason(t domain.CollabTopic, v domain.Delivery
 				continue
 			}
 			// Mandatory rules must always have been applied regardless of when the candidate finished.
+			// Newly approved ordinary rules do not force team-wide reruns; they surface as nextRoundRules.
 			if cur.Mandatory {
 				return fmt.Sprintf("缺少当前生效的强制规则「%s」，请按最新团队规则复验", nonEmptyStr(cur.Title, cur.ID))
-			}
-			if v.CreatedAt.IsZero() {
-				continue
-			}
-			it, found := defaultSharedKBStore.get(tid, cur.ID)
-			if !found || strings.TrimSpace(it.ApprovedAt) == "" {
-				continue
-			}
-			if approvedAt, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(it.ApprovedAt)); err == nil && approvedAt.After(v.CreatedAt.Truncate(time.Second)) {
-				return fmt.Sprintf("新增已批准规则「%s」，请按最新团队规则复验", nonEmptyStr(cur.Title, cur.ID))
 			}
 		}
 	}
 	return ""
+}
+
+func (h *collabHandlers) nextRoundOrdinaryRules(t domain.CollabTopic, v domain.DeliveryCandidate) []domain.CollabRuleRef {
+	if strings.TrimSpace(t.ProjectID) == "" || v.SourceKind != "loop_verified" {
+		return nil
+	}
+	applied := make(map[string]bool, len(v.AppliedRules))
+	for _, ar := range v.AppliedRules {
+		applied[ar.ID] = true
+	}
+	current, _ := h.resolveEffectiveRules(t, "", 10)
+	var out []domain.CollabRuleRef
+	for _, cur := range current {
+		if cur.Mandatory || applied[cur.ID] {
+			continue
+		}
+		out = append(out, cur)
+	}
+	return out
 }
 
 func requiredDeliveryEnv(v *domain.DeliveryCandidateView) string {

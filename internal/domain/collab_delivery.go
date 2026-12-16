@@ -184,6 +184,7 @@ type DeliveryCandidateView struct {
 	NeedsReverify  bool                       `json:"needsReverify"`
 	ReverifyReason string                     `json:"reverifyReason,omitempty"`
 	ReverifyItems  []ReverifyItem             `json:"reverifyItems,omitempty"`
+	NextRoundRules []CollabRuleRef            `json:"nextRoundRules,omitempty"`
 	LatestStage    string                     `json:"latestStage,omitempty"` // "" | tech_ready | business_accepted | returned
 	Receipts       []AcceptanceReceipt        `json:"receipts"`
 	CodeReview     *DeliveryCodeReviewSummary `json:"codeReview,omitempty"`

@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -353,15 +354,29 @@ func (h *collabHandlers) saveTopic(c *gin.Context) {
 			if in.ExpectedContextVersion != nil && *in.ExpectedContextVersion > 0 && fresh.ContextVersion > 0 && fresh.ContextVersion != *in.ExpectedContextVersion {
 				return &deliveryError{status: 409, message: "文档版本已更新，请刷新后再保存", code: "topic_conflict", current: &fresh}
 			}
-			prevDoc, prevCriteria, prevVerify := fresh.DocMarkdown, fresh.AcceptanceCriteria, fresh.VerifyCmd
+			prevTitle, prevDoc, prevCriteria, prevVerify := fresh.Title, fresh.DocMarkdown, fresh.AcceptanceCriteria, fresh.VerifyCmd
+			prevTopic := domain.CollabTopic{Title: prevTitle, DocMarkdown: prevDoc, AcceptanceCriteria: prevCriteria, VerifyCmd: prevVerify}
 			if err := apply(&fresh); err != nil {
 				return err
 			}
 			if fresh.ContextVersion <= 0 {
 				fresh.ContextVersion = 1
 			}
-			// Only business-impacting requirement changes bump ContextVersion; title/metadata edits do not stale deliverables.
-			if fresh.DocMarkdown != prevDoc || fresh.AcceptanceCriteria != prevCriteria || fresh.VerifyCmd != prevVerify {
+			titleChangedTarget := false
+			if fresh.Title != prevTitle {
+				sources, _ := tx.ListCollabSources(fresh.ID)
+				prevExpected := topicExpectedFiles(prevTopic, sources)
+				nextExpected := topicExpectedFiles(fresh, sources)
+				if !domain.EqualDeliverableSets(prevExpected, nextExpected) {
+					titleChangedTarget = true
+				} else if strings.TrimSpace(fresh.DocMarkdown) == "" && strings.TrimSpace(fresh.AcceptanceCriteria) == "" {
+					if !slices.Equal(domain.ExtractExplicitFormatIntents(prevTitle), domain.ExtractExplicitFormatIntents(fresh.Title)) {
+						titleChangedTarget = true
+					}
+				}
+			}
+			// Only business-impacting requirement changes bump ContextVersion; pure title polish does not stale deliverables.
+			if fresh.DocMarkdown != prevDoc || fresh.AcceptanceCriteria != prevCriteria || fresh.VerifyCmd != prevVerify || titleChangedTarget {
 				fresh.ContextVersion++
 			}
 			var updateErr error

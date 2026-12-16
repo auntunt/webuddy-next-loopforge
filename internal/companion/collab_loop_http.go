@@ -202,7 +202,10 @@ func (l *CollabLoops) ApplyRemoteCommand(ctx context.Context, cmd domain.CollabC
 	current := l.find(cmd.TopicID, "")
 	l.mu.Unlock()
 	if current.Status == "cancelled" {
-		return current, errors.New("Loop 已取消，请重新开始处理")
+		if current.WaitReason != "superseded_handoff" {
+			return current, errors.New("Loop 已取消，请重新开始处理")
+		}
+		current = CollabLoopState{}
 	}
 	var seed CollabLoopState
 	if current.ID == "" {
@@ -254,7 +257,7 @@ func (l *CollabLoops) ApplyRemoteCommand(ctx context.Context, cmd domain.CollabC
 		return old, nil
 	}
 	s := l.find(cmd.TopicID, "")
-	if s.ID == "" {
+	if s.ID == "" || (s.Status == "cancelled" && s.WaitReason == "superseded_handoff" && seed.ID != "") {
 		s = seed
 	}
 	if meta.ContextVersion > s.ContextVersion {

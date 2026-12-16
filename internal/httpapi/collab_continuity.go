@@ -9,8 +9,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -203,6 +203,81 @@ func extractBlockingQuestions(entries []domain.CollabEntry) []domain.CollabBlock
 	return out
 }
 
+const collabHandoffCheckNotice = "【转交接力提示】原设备已接单执行，可能已产生部分本地改动或外部副作用。请先核对仓库现状、已有提交与外部状态，确认无需重复执行后再继续完成剩余目标。"
+
+func extractBlockingQuestionsForRound(entries []domain.CollabEntry, activeRound int) []domain.CollabBlockingQuestion {
+	out := extractBlockingQuestions(entries)
+	if activeRound <= 0 {
+		return out
+	}
+	for i := range out {
+		if out[i].Round > 0 && out[i].Round < activeRound && (out[i].Status == "" || out[i].Status == "open" || out[i].Status == "replied") {
+			out[i].Status = "superseded"
+		}
+	}
+	return out
+}
+
+func supersedeStaleBlockingQuestions(tx *repo.Store, entries []domain.CollabEntry, activeRound int) []string {
+	if activeRound <= 0 {
+		return nil
+	}
+	var archivedPrompts []string
+	for _, e := range entries {
+		if e.Stance != "question" || strings.TrimSpace(e.MetaJSON) == "" {
+			continue
+		}
+		var q domain.CollabBlockingQuestion
+		if json.Unmarshal([]byte(e.MetaJSON), &q) != nil || strings.TrimSpace(q.QuestionID) == "" {
+			continue
+		}
+		if q.Round <= 0 || q.Round >= activeRound {
+			continue
+		}
+		if q.Status != "" && q.Status != "open" && q.Status != "replied" {
+			continue
+		}
+		wasOpen := q.Status == "" || q.Status == "open"
+		q.Status = "superseded"
+		raw, err := json.Marshal(q)
+		if err != nil {
+			continue
+		}
+		e.MetaJSON = string(raw)
+		if _, err := tx.UpdateCollabEntry(e); err == nil && wasOpen {
+			p := strings.TrimSpace(nonEmptyStr(q.Prompt, e.Summary))
+			if p != "" {
+				archivedPrompts = append(archivedPrompts, truncateText(p, 80))
+			}
+		}
+	}
+	return archivedPrompts
+}
+
+func applyCommandHandoffNotice(metaJSON, text string) string {
+	if strings.TrimSpace(metaJSON) == "" || strings.Contains(text, "【转交接力提示】") {
+		return text
+	}
+	var m struct {
+		HandoffNotice           string `json:"handoffNotice"`
+		SideEffectCheckRequired bool   `json:"sideEffectCheckRequired"`
+	}
+	if json.Unmarshal([]byte(metaJSON), &m) != nil {
+		return text
+	}
+	notice := strings.TrimSpace(m.HandoffNotice)
+	if notice == "" && m.SideEffectCheckRequired {
+		notice = collabHandoffCheckNotice
+	}
+	if notice == "" {
+		return text
+	}
+	if strings.TrimSpace(text) == "" {
+		return notice
+	}
+	return notice + "\n\n" + text
+}
+
 func deviceSupportsTool(dev domain.CollabDevice, tool string) bool {
 	want := strings.ToLower(strings.TrimSpace(tool))
 	if want == "" || len(dev.Tools) == 0 {
@@ -265,7 +340,7 @@ func (h *collabHandlers) enrichTopicDetail(c *gin.Context, t domain.CollabTopic,
 		cmds = []domain.CollabCommand{}
 	}
 	resp["commands"] = cmds
-	resp["questions"] = extractBlockingQuestions(entries)
+	resp["questions"] = extractBlockingQuestionsForRound(entries, t.ActiveRound)
 	rules, conflicts := h.resolveEffectiveRules(t, "", 5)
 	resp["rules"] = rules
 	resp["ruleConflicts"] = conflicts
@@ -467,11 +542,14 @@ type frozenCollabContext struct {
 	BasePromptMarkdown string                      `json:"basePromptMarkdown"`
 	PromptMarkdown     string                      `json:"promptMarkdown"`
 	ExpectedFiles      []string                    `json:"expectedFiles,omitempty"`
+	VerifyCmd          string                      `json:"verifyCmd,omitempty"`
+	MaxAttempts        int                         `json:"maxAttempts,omitempty"`
+	MaxDurationSec     int                         `json:"maxDurationSec,omitempty"`
 	SnapshotHash       string                      `json:"snapshotHash"`
 }
 
-func topicExpectedFiles(t domain.CollabTopic, sources []domain.CollabSource) []string {
-	exclude := make([]string, 0, len(sources))
+func topicSourceExcludeNames(sources []domain.CollabSource) []string {
+	exclude := make([]string, 0, len(sources)*2)
 	for _, s := range sources {
 		if strings.HasPrefix(s.Caption, "artifact:") {
 			continue
@@ -483,8 +561,31 @@ func topicExpectedFiles(t domain.CollabTopic, sources []domain.CollabSource) []s
 			exclude = append(exclude, s.RepoRelativePath)
 		}
 	}
+	return exclude
+}
+
+func topicExpectedFiles(t domain.CollabTopic, sources []domain.CollabSource) []string {
 	goal := strings.TrimSpace(t.Title + "\n" + t.DocMarkdown + "\n" + t.AcceptanceCriteria)
-	return domain.ExtractExpectedOutputFiles(goal, exclude)
+	return domain.ExtractExpectedOutputFiles(goal, topicSourceExcludeNames(sources))
+}
+
+func effectiveTopicExpectedFiles(t domain.CollabTopic, entries []domain.CollabEntry, sources []domain.CollabSource) ([]string, bool) {
+	curCV := max(1, t.ContextVersion)
+	for i := len(entries) - 1; i >= 0; i-- {
+		raw := strings.TrimSpace(entries[i].MetaJSON)
+		if raw == "" || !strings.Contains(raw, "hasExpectedFiles") {
+			continue
+		}
+		var m struct {
+			HasExpectedFiles bool     `json:"hasExpectedFiles"`
+			ExpectedFiles    []string `json:"expectedFiles"`
+			ContextVersion   int      `json:"contextVersion"`
+		}
+		if json.Unmarshal([]byte(raw), &m) == nil && m.HasExpectedFiles && m.ContextVersion >= curCV {
+			return slices.Clone(m.ExpectedFiles), true
+		}
+	}
+	return topicExpectedFiles(t, sources), false
 }
 
 func (h *collabHandlers) buildFrozenContext(t domain.CollabTopic, entries []domain.CollabEntry, sources []domain.CollabSource, extraInstruction string) frozenCollabContext {
@@ -500,6 +601,17 @@ func (h *collabHandlers) buildFrozenContext(t domain.CollabTopic, entries []doma
 	}
 	if strings.TrimSpace(t.AcceptanceCriteria) != "" {
 		fmt.Fprintf(&head, "\n## 验收条件\n%s\n", strings.TrimSpace(t.AcceptanceCriteria))
+	}
+	expectedFiles, expectedOverridden := effectiveTopicExpectedFiles(t, entries, sources)
+	if expectedOverridden {
+		head.WriteString("\n## 本轮生效交付目标（已按最新修改要求更新，替代冲突旧目标）\n")
+		if len(expectedFiles) == 0 {
+			head.WriteString("- 原先指定的冲突旧文件已取消，请严格按最新修改要求交付。\n")
+		} else {
+			for _, ef := range expectedFiles {
+				fmt.Fprintf(&head, "- `%s`\n", ef)
+			}
+		}
 	}
 	var tail strings.Builder
 	fmt.Fprintf(&tail, "\n## 文档正文（已冻结 v%d）\n%s\n", max(1, t.ContextVersion), t.DocMarkdown)
@@ -549,7 +661,10 @@ func (h *collabHandlers) buildFrozenContext(t domain.CollabTopic, entries []doma
 		RulesMarkdown:      rulesSection,
 		BasePromptMarkdown: basePrompt,
 		PromptMarkdown:     prompt,
-		ExpectedFiles:      topicExpectedFiles(t, sources),
+		ExpectedFiles:      expectedFiles,
+		VerifyCmd:          t.VerifyCmd,
+		MaxAttempts:        t.MaxAttempts,
+		MaxDurationSec:     t.MaxDurationSec,
 		SnapshotHash:       hex.EncodeToString(sum[:8]),
 	}
 }
@@ -672,6 +787,9 @@ func (h *collabHandlers) claimCommands(c *gin.Context) {
 		if tErr != nil || !found || t.Status == "resolved" {
 			continue
 		}
+		if t.ExecutorDeviceID != "" && t.ExecutorDeviceID != dev.ID {
+			continue
+		}
 		entries, _ := h.repo.ListCollabEntries(t.ID)
 		sources, _ := h.repo.ListCollabSources(t.ID)
 		frozen := h.buildFrozenContext(t, entries, sources, "")
@@ -682,18 +800,20 @@ func (h *collabHandlers) claimCommands(c *gin.Context) {
 			frozen.RulesMarkdown = strings.TrimSpace(formatCollabRulesSection(extraRules, extraConflicts))
 		}
 		updatedMeta := mergeCommandRuleMeta(cmds[i].MetaJSON, frozen)
-		if updatedMeta == cmds[i].MetaJSON && (cmds[i].Kind != "start" || cmds[i].PayloadMarkdown == frozen.PromptMarkdown) {
+		startPayload := applyCommandHandoffNotice(updatedMeta, frozen.PromptMarkdown)
+		if updatedMeta == cmds[i].MetaJSON && (cmds[i].Kind != "start" || cmds[i].PayloadMarkdown == startPayload) {
 			continue
 		}
 		cmds[i].MetaJSON = updatedMeta
 		if cmds[i].Kind == "start" {
-			cmds[i].PayloadMarkdown = frozen.PromptMarkdown
+			cmds[i].PayloadMarkdown = startPayload
 		}
 		if saved, uErr := h.repo.UpdateCollabCommand(cmds[i]); uErr == nil {
 			cmds[i] = saved
 		}
 		if cmds[i].TargetRunID != "" {
 			if run, rOK, _ := h.repo.LatestCollabDispatchRun(t.ID); rOK && run.ID == cmds[i].TargetRunID {
+				run.ContextVersion = frozen.ContextVersion
 				run.RuleRefs = frozen.Rules
 				if raw, mErr := json.Marshal(frozen.Rules); mErr == nil {
 					run.RuleRefsJSON = string(raw)
@@ -1243,6 +1363,9 @@ func (h *collabHandlers) dispatchTopic(c *gin.Context) {
 		}
 		if !reuseRound || fresh.ActiveRound <= 0 {
 			fresh.ActiveRound++
+			if fresh.ActiveRound > 1 {
+				supersedeStaleBlockingQuestions(tx, entries, fresh.ActiveRound)
+			}
 		}
 		fresh.Status = "active"
 		fresh.ExecutorTool = tool
@@ -1480,14 +1603,33 @@ func (h *collabHandlers) followUpTopic(c *gin.Context) {
 		if fresh.Status != "active" {
 			fresh.Status = "active"
 		}
-		rules, conflicts := h.resolveEffectiveRules(fresh, feedback, 5)
-		rulesMarkdown := strings.TrimSpace(formatCollabRulesSection(rules, conflicts))
 		entries, _ := tx.ListCollabEntries(t.ID)
 		sources, _ := tx.ListCollabSources(t.ID)
-		frozenFollow := h.buildFrozenContext(fresh, entries, sources, "")
-		basePrompt := frozenFollow.BasePromptMarkdown
-		entryMeta, _ := json.Marshal(map[string]any{"loopFeedback": reqID, "queuedCommand": true})
-		if _, err := tx.CreateCollabEntry(domain.CollabEntry{
+		prevExpected, _ := effectiveTopicExpectedFiles(fresh, entries, sources)
+		directive := domain.ParseDeliverableDirective(feedback, topicSourceExcludeNames(sources))
+		if directive.Conflict != "" {
+			return &deliveryError{status: 409, code: "deliverable_conflict", message: directive.Conflict}
+		}
+		nextExpected := domain.ApplyDeliverableDirective(prevExpected, directive)
+		expectedChanged := !domain.EqualDeliverableSets(prevExpected, nextExpected)
+		if expectedChanged {
+			if fresh.ContextVersion <= 0 {
+				fresh.ContextVersion = 1
+			}
+			fresh.ContextVersion++
+			if domain.VerifyCmdReferencesObsoleteTarget(fresh.VerifyCmd, prevExpected, nextExpected, directive) {
+				fresh.VerifyCmd = ""
+			}
+		}
+		entryMetaMap := map[string]any{"loopFeedback": reqID, "queuedCommand": true}
+		if expectedChanged {
+			entryMetaMap["hasExpectedFiles"] = true
+			entryMetaMap["expectedFiles"] = nextExpected
+			entryMetaMap["contextVersion"] = fresh.ContextVersion
+			entryMetaMap["deliverableDirective"] = directive
+		}
+		entryMeta, _ := json.Marshal(entryMetaMap)
+		followEntry := domain.CollabEntry{
 			ID:            "ce_" + uuid.NewString(),
 			TopicID:       t.ID,
 			ParentEntryID: parentID,
@@ -1499,9 +1641,16 @@ func (h *collabHandlers) followUpTopic(c *gin.Context) {
 			BodyMarkdown:  feedback,
 			MetaJSON:      string(entryMeta),
 			Items:         []domain.CollabAuditItem{},
-		}); err != nil {
+		}
+		createdFollow, err := tx.CreateCollabEntry(followEntry)
+		if err != nil {
 			return err
 		}
+		entriesWithFollow := append(entries, createdFollow)
+		rules, conflicts := h.resolveEffectiveRules(fresh, feedback, 5)
+		rulesMarkdown := strings.TrimSpace(formatCollabRulesSection(rules, conflicts))
+		frozenFollow := h.buildFrozenContext(fresh, entriesWithFollow, sources, "")
+		basePrompt := frozenFollow.BasePromptMarkdown
 		cmdMeta, _ := json.Marshal(map[string]any{
 			"contextVersion":      max(1, fresh.ContextVersion),
 			"decisionRevision":    frozenFollow.DecisionRevision,
@@ -1534,7 +1683,6 @@ func (h *collabHandlers) followUpTopic(c *gin.Context) {
 			CreatedBy:       actor,
 			CreatedByUserID: actorUID,
 		}
-		var err error
 		cmd, err = tx.CreateCollabCommand(cmd)
 		if err != nil {
 			return err
@@ -1678,14 +1826,32 @@ func (h *collabHandlers) replyQuestion(c *gin.Context) {
 			return &deliveryError{status: 409, code: "question_stale", message: "该问题属于更早的执行轮次，已过期"}
 		}
 		now := time.Now().UTC()
-		replyMeta, _ := json.Marshal(map[string]any{
+		sources, _ := tx.ListCollabSources(t.ID)
+		prevReplyExpected, _ := effectiveTopicExpectedFiles(fresh, entries, sources)
+		replyDir := domain.ParseDeliverableDirective(reply, topicSourceExcludeNames(sources))
+		if replyDir.Conflict != "" {
+			return &deliveryError{status: 409, code: "deliverable_conflict", message: replyDir.Conflict}
+		}
+		nextReplyExpected := domain.ApplyDeliverableDirective(prevReplyExpected, replyDir)
+		replyExpectedChanged := !domain.EqualDeliverableSets(prevReplyExpected, nextReplyExpected)
+		if replyExpectedChanged && domain.VerifyCmdReferencesObsoleteTarget(fresh.VerifyCmd, prevReplyExpected, nextReplyExpected, replyDir) {
+			fresh.VerifyCmd = ""
+			_ = tx.SaveCollabTopicMetadata(fresh)
+		}
+		replyMetaMap := map[string]any{
 			"questionId":           q.QuestionID,
 			"replyRequestId":       reqID,
 			"round":                q.Round,
 			"isSingleTaskDecision": true,
 			"isProjectRule":        false,
-		})
-		if _, err := tx.CreateCollabEntry(domain.CollabEntry{
+		}
+		if replyExpectedChanged {
+			replyMetaMap["hasExpectedFiles"] = true
+			replyMetaMap["expectedFiles"] = nextReplyExpected
+			replyMetaMap["contextVersion"] = max(1, fresh.ContextVersion)
+		}
+		replyMeta, _ := json.Marshal(replyMetaMap)
+		createdReply, err := tx.CreateCollabEntry(domain.CollabEntry{
 			ID:            "ce_" + uuid.NewString(),
 			TopicID:       t.ID,
 			ParentEntryID: qEntry.ID,
@@ -1697,13 +1863,14 @@ func (h *collabHandlers) replyQuestion(c *gin.Context) {
 			BodyMarkdown:  reply,
 			MetaJSON:      string(replyMeta),
 			Items:         []domain.CollabAuditItem{},
-		}); err != nil {
+		})
+		if err != nil {
 			return err
 		}
+		entriesWithReply := append(entries, createdReply)
 		rules, conflicts := h.resolveEffectiveRules(fresh, reply, 5)
 		rulesMarkdown := strings.TrimSpace(formatCollabRulesSection(rules, conflicts))
-		sources, _ := tx.ListCollabSources(t.ID)
-		frozenReply := h.buildFrozenContext(fresh, entries, sources, "")
+		frozenReply := h.buildFrozenContext(fresh, entriesWithReply, sources, "")
 		cmdMeta, _ := json.Marshal(map[string]any{
 			"contextVersion":      max(1, fresh.ContextVersion),
 			"decisionRevision":    frozenReply.DecisionRevision,
@@ -1793,9 +1960,13 @@ func mergeCommandRuleMeta(raw string, frozen frozenCollabContext) string {
 	m["ruleRefs"] = frozen.Rules
 	m["rulesMarkdown"] = frozen.RulesMarkdown
 	m["hasRules"] = true
-	m["basePromptMarkdown"] = frozen.BasePromptMarkdown
+	m["basePromptMarkdown"] = applyCommandHandoffNotice(raw, frozen.BasePromptMarkdown)
+	m["verifyCmd"] = frozen.VerifyCmd
+	m["hasVerifyCmd"] = true
 	m["expectedFiles"] = frozen.ExpectedFiles
 	m["hasExpectedFiles"] = true
+	m["maxAttempts"] = frozen.MaxAttempts
+	m["maxDurationSec"] = frozen.MaxDurationSec
 	out, err := json.Marshal(m)
 	if err != nil {
 		return raw
@@ -1897,6 +2068,7 @@ func (h *collabHandlers) handoffTopic(c *gin.Context) {
 			}
 			prevRound := fresh.ActiveRound
 			fresh.ActiveRound++
+			archivedQs := supersedeStaleBlockingQuestions(tx, entries, fresh.ActiveRound)
 			for _, oldCmd := range pending {
 				if oldCmd.Kind == "cancel" {
 					continue
@@ -1914,7 +2086,7 @@ func (h *collabHandlers) handoffTopic(c *gin.Context) {
 				newCmd.RejectReason = ""
 				newCmd.MetaJSON = mergeCommandRuleMeta(oldCmd.MetaJSON, frozen)
 				if oldCmd.Kind == "start" {
-					newCmd.PayloadMarkdown = frozen.PromptMarkdown
+					newCmd.PayloadMarkdown = applyCommandHandoffNotice(newCmd.MetaJSON, frozen.PromptMarkdown)
 				}
 				created, cErr := tx.CreateCollabCommand(newCmd)
 				if cErr != nil {
@@ -1930,8 +2102,15 @@ func (h *collabHandlers) handoffTopic(c *gin.Context) {
 				mayHavePartialProgress = alreadyStarted
 				tool := nonEmptyStr(fresh.ExecutorTool, nonEmptyStr(latest.BuilderModel, "codex"))
 				payload := frozen.PromptMarkdown
+				basePrompt := frozen.BasePromptMarkdown
+				handoffNotice := ""
 				if alreadyStarted {
-					payload = "【转交接力提示】原设备已接单执行，可能已产生部分本地改动或外部副作用。请先核对仓库现状、已有提交与外部状态，确认无需重复执行后再继续完成剩余目标。\n\n" + payload
+					handoffNotice = collabHandoffCheckNotice
+					if len(archivedQs) > 0 {
+						handoffNotice += "\n（上一轮未决问题已归档：" + strings.Join(archivedQs, "；") + "；如本轮仍需确认请重新提出。）"
+					}
+					payload = handoffNotice + "\n\n" + payload
+					basePrompt = handoffNotice + "\n\n" + basePrompt
 				}
 				metaMap := map[string]any{
 					"contextVersion":          frozen.ContextVersion,
@@ -1941,7 +2120,7 @@ func (h *collabHandlers) handoffTopic(c *gin.Context) {
 					"ruleRefs":                frozen.Rules,
 					"rulesMarkdown":           frozen.RulesMarkdown,
 					"hasRules":                true,
-					"basePromptMarkdown":      frozen.BasePromptMarkdown,
+					"basePromptMarkdown":      basePrompt,
 					"verifyCmd":               fresh.VerifyCmd,
 					"hasVerifyCmd":            true,
 					"expectedFiles":           frozen.ExpectedFiles,
@@ -1953,6 +2132,9 @@ func (h *collabHandlers) handoffTopic(c *gin.Context) {
 					"linkedIssueId":           fresh.LinkedIssueID,
 					"handoffFromDevice":       oldDev,
 					"sideEffectCheckRequired": alreadyStarted,
+				}
+				if handoffNotice != "" {
+					metaMap["handoffNotice"] = handoffNotice
 				}
 				metaRaw, _ := json.Marshal(metaMap)
 				created, cErr := tx.CreateCollabCommand(domain.CollabCommand{
@@ -2351,15 +2533,13 @@ func (h *collabHandlers) ingestLoopEvent(c *gin.Context) {
 					refChanged = false
 				}
 				hasNonDeletedFile := false
-				filePaths := map[string]bool{}
-				fileBases := map[string]bool{}
+				actualPaths := make([]string, 0, len(in.Files))
 				for _, f := range in.Files {
 					if f.Change == "deleted" || strings.TrimSpace(f.Path) == "" {
 						continue
 					}
 					hasNonDeletedFile = true
-					filePaths[strings.ToLower(filepath.ToSlash(strings.TrimPrefix(f.Path, "./")))] = true
-					fileBases[strings.ToLower(filepath.Base(f.Path))] = true
+					actualPaths = append(actualPaths, f.Path)
 				}
 				missingFiles := append([]string{}, in.MissingFiles...)
 				missingSeen := map[string]bool{}
@@ -2368,12 +2548,12 @@ func (h *collabHandlers) ingestLoopEvent(c *gin.Context) {
 				}
 				deliveryKind := strings.TrimSpace(in.DeliveryKind)
 				sourcesForCheck, _ := tx.ListCollabSources(t.ID)
-				expectedFiles := topicExpectedFiles(fresh, sourcesForCheck)
-				if deliveryKind != "text_answer" && adoptedCV >= max(1, fresh.ContextVersion) && (in.CommitChanged != nil || baseRef != "" || hasNonDeletedFile) {
-					for _, ef := range expectedFiles {
-						key := strings.ToLower(filepath.ToSlash(strings.TrimPrefix(ef, "./")))
-						if !filePaths[key] && !fileBases[strings.ToLower(filepath.Base(key))] && !missingSeen[key] {
-							missingFiles = append(missingFiles, ef)
+				expectedFiles, _ := effectiveTopicExpectedFiles(fresh, entries, sourcesForCheck)
+				if deliveryKind != "text_answer" && adoptedCV >= max(1, fresh.ContextVersion) && (in.CommitChanged != nil || baseRef != "" || hasNonDeletedFile || len(expectedFiles) > 0) {
+					for _, mf := range domain.FindMissingDeliverableFiles(expectedFiles, actualPaths) {
+						key := strings.ToLower(strings.TrimSpace(mf))
+						if !missingSeen[key] {
+							missingFiles = append(missingFiles, mf)
 							missingSeen[key] = true
 						}
 					}
@@ -2878,7 +3058,7 @@ func (h *collabHandlers) inbox(c *gin.Context) {
 		sheet, _ := h.buildUnifiedDeliverySheet(t, entries)
 		latest, hasRun, _ := h.repo.LatestCollabDispatchRun(t.ID)
 		cmds, _ := h.repo.ListPendingCollabCommandsForTopics([]string{t.ID})
-		questions := extractBlockingQuestions(entries)
+		questions := extractBlockingQuestionsForRound(entries, t.ActiveRound)
 		var openQ *domain.CollabBlockingQuestion
 		for i := len(questions) - 1; i >= 0; i-- {
 			if questions[i].Status == "open" {

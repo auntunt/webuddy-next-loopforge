@@ -80,6 +80,97 @@ func (s CollabLoopState) active() bool {
 	return s.Status == "queued" || s.Status == "running" || s.Status == "verifying"
 }
 
+func (s CollabLoopState) isServerDispatched() bool {
+	return strings.TrimSpace(s.CommandID) != ""
+}
+
+type loopAuthority int
+
+const (
+	authorityAllow loopAuthority = iota
+	authorityRevoked
+	authorityRetryLater
+)
+
+var errWaitingAuthority = errors.New("waiting for server authority confirmation")
+
+// verifyExecutionAuthority confirms with the platform that a server-dispatched
+// loop still belongs to this device, round, and non-terminal state before it
+// is resumed or invokes an external CLI executor. Purely local loops bypass it.
+func (l *CollabLoops) verifyExecutionAuthority(ctx context.Context, s CollabLoopState) (loopAuthority, string) {
+	if !s.isServerDispatched() || l.svc == nil || !l.svc.canContactCollabServer() {
+		return authorityAllow, ""
+	}
+	myDev := strings.TrimSpace(s.DeviceID)
+	if myDev == "" {
+		myDev, _ = l.svc.DeviceIdentity()
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	detail, err := l.svc.API().GetCollabTopic(checkCtx, s.TopicID)
+	if err != nil {
+		var httpErr *HTTPStatusError
+		if errors.As(err, &httpErr) && (httpErr.StatusCode == 403 || httpErr.StatusCode == 404) {
+			return authorityRevoked, "议题不存在或当前设备已无执行权限，停止本机续跑"
+		}
+		return authorityRetryLater, err.Error()
+	}
+	if detail.Topic.Status == "resolved" {
+		return authorityRevoked, "议题已完成，停止本机续跑"
+	}
+	if detail.Topic.ExecutorDeviceID != "" && myDev != "" && detail.Topic.ExecutorDeviceID != myDev {
+		return authorityRevoked, "任务已转交给其他执行设备，停止本机续跑"
+	}
+	if s.Round > 0 && detail.Topic.ActiveRound > s.Round {
+		return authorityRevoked, "任务已进入更新轮次，停止本机续跑"
+	}
+	if detail.LatestRun != nil {
+		if detail.LatestRun.TargetDevice != "" && myDev != "" && detail.LatestRun.TargetDevice != myDev {
+			return authorityRevoked, "最新执行轮次已分配给其他设备，停止本机续跑"
+		}
+		if s.Round > 0 && detail.LatestRun.Round == s.Round && (detail.LatestRun.Status == "done" || detail.LatestRun.Status == "cancelled" || detail.LatestRun.Status == "failed") {
+			return authorityRevoked, "当前轮次在服务端已结束，停止本机续跑"
+		}
+	}
+	for _, cm := range detail.Commands {
+		if cm.ID == s.CommandID && (cm.Status == "superseded" || cm.Status == "cancelled") {
+			return authorityRevoked, "对应派发指令已被替代或取消，停止本机续跑"
+		}
+	}
+	return authorityAllow, ""
+}
+
+func (l *CollabLoops) retireStaleLoopLocked(s *CollabLoopState, reason string) error {
+	s.Status = "cancelled"
+	s.WaitReason = "superseded_handoff"
+	s.LastError = reason
+	s.HumanQuestion = ""
+	s.PendingFeedback = nil
+	return l.save(s)
+}
+
+// ResumePending re-schedules queued server-dispatched loops that paused while
+// waiting for server reachability to confirm execution authority.
+func (l *CollabLoops) ResumePending(ctx context.Context) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.ctx.Err() != nil || ctx.Err() != nil {
+		return
+	}
+	for _, s := range l.states {
+		if !s.isServerDispatched() || !s.active() || l.find(s.TopicID, "").ID != s.ID || l.workers[s.TopicID] != nil {
+			continue
+		}
+		if s.LeaseID == "" {
+			s.LeaseID = rand.Text()
+			if err := l.save(&s); err != nil {
+				continue
+			}
+		}
+		l.schedule(s)
+	}
+}
+
 func (s *CollabLoopState) ownsExit(session *PTYSession) bool {
 	if s == nil {
 		return false
@@ -255,18 +346,50 @@ func (l *CollabLoops) RecoverLoops(ctx context.Context) error {
 		states[i].baseline = rec.Baseline
 	}
 	l.states = states
+	var candidates []CollabLoopState
+	for _, s := range states {
+		if !s.active() || l.find(s.TopicID, "").ID != s.ID {
+			continue
+		}
+		candidates = append(candidates, s)
+	}
 	type pendingReport struct {
 		state CollabLoopState
 		lease string
 	}
 	var toReport []pendingReport
-	for _, s := range states {
-		if !s.active() || l.find(s.TopicID, "").ID != s.ID {
+	for _, cand := range candidates {
+		auth := authorityAllow
+		reason := ""
+		if cand.isServerDispatched() {
+			l.mu.Unlock()
+			auth, reason = l.verifyExecutionAuthority(ctx, cand)
+			l.mu.Lock()
+		}
+		s := l.find(cand.TopicID, "")
+		if s.ID != cand.ID || !s.active() {
+			continue
+		}
+		if auth == authorityRevoked {
+			log.Printf("collab loop %s retired on recovery: %s", s.ID, reason)
+			if err = l.retireStaleLoopLocked(&s, reason); err != nil {
+				return err
+			}
 			continue
 		}
 		s.defaults()
 		lease := rand.Text()
 		s.LeaseID = lease
+		if auth == authorityRetryLater {
+			if s.Status == "running" {
+				s.Status = "queued"
+			}
+			log.Printf("collab loop %s waiting for server reconnect to confirm authority: %s", s.ID, reason)
+			if err = l.save(&s); err != nil {
+				return err
+			}
+			continue
+		}
 		if s.Attempt >= s.MaxAttempts || !time.Now().Before(s.deadline()) {
 			s.LastError = "重启时已达到执行轮次或时间上限"
 			s.wait(s.LastError)
@@ -406,6 +529,9 @@ func (l *CollabLoops) schedule(s CollabLoopState) {
 		defer l.mu.Unlock()
 		delete(l.workers, s.TopicID)
 		next := l.find(s.TopicID, "")
+		if errors.Is(err, errWaitingAuthority) {
+			return
+		}
 		if err != nil && next.LeaseID == s.LeaseID {
 			// Stop in memory on disk failure. The last committed state remains
 			// recoverable after storage is repaired and Companion restarts.
@@ -598,6 +724,27 @@ func (l *CollabLoops) advance(parent context.Context, initial CollabLoopState) e
 	var output string
 	var err error
 	if s.Status != "verifying" {
+		if s.isServerDispatched() {
+			auth, reason := l.verifyExecutionAuthority(parent, s)
+			if parent.Err() != nil {
+				return nil
+			}
+			if auth == authorityRevoked {
+				log.Printf("collab loop %s retired before run: %s", s.ID, reason)
+				_, err = transition(func(st *CollabLoopState) {
+					st.Status = "cancelled"
+					st.WaitReason = "superseded_handoff"
+					st.LastError = reason
+					st.HumanQuestion = ""
+					st.PendingFeedback = nil
+				})
+				return err
+			}
+			if auth == authorityRetryLater {
+				log.Printf("collab loop %s paused waiting for server authority: %s", s.ID, reason)
+				return errWaitingAuthority
+			}
+		}
 		s, err = transition(func(s *CollabLoopState) {
 			s.Status = "running"
 			s.Attempt++
@@ -960,32 +1107,26 @@ func checkLoopDeliverables(s CollabLoopState, files []OutcomeFile, commitChanged
 	if !s.HasExpectedFiles && isRealRun {
 		expected = domain.ExtractExpectedOutputFiles(goalText, nil)
 	}
-	// Strip any pending feedback/history only for expected-file check? Keep explicit server list authoritative.
-	byPath := map[string]OutcomeFile{}
-	byBase := map[string]OutcomeFile{}
+	actualPaths := make([]string, 0, len(files))
 	hasRealFile := false
 	for _, f := range files {
-		if f.Change == "deleted" {
+		if f.Change == "deleted" || strings.TrimSpace(f.Path) == "" {
 			continue
 		}
 		hasRealFile = true
-		byPath[strings.ToLower(filepath.ToSlash(strings.TrimPrefix(f.Path, "./")))] = f
-		byBase[strings.ToLower(filepath.Base(f.Path))] = f
+		actualPaths = append(actualPaths, f.Path)
 	}
 	noChanges := domain.LooksLikeNoChangesOutput(s.ExecutionOutput)
 	var missing []string
 	for _, ef := range expected {
-		norm := strings.ToLower(filepath.ToSlash(strings.TrimPrefix(strings.TrimSpace(ef), "./")))
+		norm := domain.NormalizeDeliverablePath(ef)
 		if norm == "" {
 			continue
 		}
-		matched, ok := byPath[norm]
-		if !ok {
-			matched, ok = byBase[strings.ToLower(filepath.Base(norm))]
-		}
-		checkRel := ef
-		if ok && matched.Path != "" {
-			checkRel = matched.Path
+		matchedPath, ok := domain.FindMatchingDeliverablePath(norm, actualPaths)
+		checkRel := norm
+		if ok && matchedPath != "" {
+			checkRel = matchedPath
 		}
 		full := filepath.Join(s.WorkspacePath, filepath.FromSlash(checkRel))
 		info, statErr := os.Stat(full)
@@ -995,11 +1136,11 @@ func checkLoopDeliverables(s CollabLoopState, files []OutcomeFile, commitChanged
 		}
 		// Allow reusing an already-existing verified file only when the verify command ran or commit changed and agent didn't claim no-changes.
 		if !ok && existsNonEmpty && !noChanges && (strings.TrimSpace(s.VerifyCmd) != "" || commitChanged) {
-			files = append(files, OutcomeFile{Path: ef, Change: "reused", Evidence: "reused verified existing file"})
+			files = append(files, OutcomeFile{Path: norm, Change: "reused", Evidence: "reused verified existing file"})
 			hasRealFile = true
 			continue
 		}
-		missing = append(missing, ef)
+		missing = append(missing, norm)
 	}
 	if len(missing) > 0 {
 		if !hasRealFile && !commitChanged {
@@ -1185,10 +1326,17 @@ func (l *CollabLoops) buildUploadedArtifacts(ctx context.Context, s CollabLoopSt
 
 		// Best-effort upload snapshot so browser-only reviewers can open/download under project RBAC.
 		if canUpload && uploaded < maxUploadedFiles && info.Size() <= maxUploadBytes && len(data) == int(info.Size()) {
-			base := artifactSafeCharRe.ReplaceAllString(filepath.Base(f.Path), "_")
-			if base == "" || base == "." {
-				base = "artifact.bin"
+			rawBase := filepath.Base(f.Path)
+			ext := filepath.Ext(rawBase)
+			stem := strings.Trim(artifactSafeCharRe.ReplaceAllString(strings.TrimSuffix(rawBase, ext), "_"), "_.")
+			if stem == "" {
+				stem = "artifact"
 			}
+			safeExt := artifactSafeCharRe.ReplaceAllString(ext, "")
+			if safeExt == "" || safeExt == "." {
+				safeExt = ".bin"
+			}
+			base := stem + safeExt
 			attachName := fmt.Sprintf("r%d-%s-%s", max(1, s.Round), leaseTag, base)
 			upCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 			src, upErr := l.svc.API().UploadCollabSourceJSON(upCtx, s.TopicID, map[string]any{
