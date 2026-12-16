@@ -430,4 +430,15 @@ func (r *NotificationsRepo) NotificationDelivery(id string) (domain.Notification
 	return item, err
 }
 
+// CancelNotificationsByIDs marks pending or retryable deliveries cancelled so stale
+// notifications (for example reassigned or already-accepted takeovers) are never sent.
+func (r *NotificationsRepo) CancelNotificationsByIDs(ids []string, reason string) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	return r.DB.Model(&domain.NotificationDelivery{}).
+		Where("id IN ? AND status IN ?", ids, []string{"pending", "failed", "awaiting_authorization", "target_unavailable"}).
+		Updates(map[string]any{"status": "cancelled", "last_error": reason, "lease_token": "", "lease_until": nil}).Error
+}
+
 var ErrInteractiveBotAlreadyExists = fmt.Errorf("同一企业微信 Bot 只能有一个启用的对话配置")

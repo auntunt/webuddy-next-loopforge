@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"net/url"
 	"os"
@@ -171,6 +172,56 @@ func waitingNodeStale(run domain.Run, item domain.NotificationDelivery) bool {
 	return domain.TerminalRunStatus(run.Status) || node == nil || node.Status != "waiting_approval" || node.Attempt != item.Attempt || node.ReworkCount != item.ReworkCount
 }
 
+// collabTakeoverNotificationStale reports whether a queued collaboration waiting
+// notification corresponds to a takeover request that is no longer open, has been
+// superseded by a reassignment, or belongs to a resolved topic.
+func (s *Service) collabTakeoverNotificationStale(item domain.NotificationDelivery, topicResolved bool) (bool, string, error) {
+	if s.Store == nil || item.SourceType != "collab_topic" || item.SourceID == "" || item.ID == "" || item.BotID == "" {
+		return false, "", nil
+	}
+	entries, err := s.Store.ListCollabEntries(item.SourceID)
+	if err != nil {
+		return false, "", err
+	}
+	type takeoverMeta struct {
+		ID     string `json:"id"`
+		Status string `json:"status"`
+	}
+	latestID := ""
+	var matched *takeoverMeta
+	for i := range entries {
+		if entries[i].Kind != "takeover_request" || strings.TrimSpace(entries[i].MetaJSON) == "" {
+			continue
+		}
+		var m takeoverMeta
+		if json.Unmarshal([]byte(entries[i].MetaJSON), &m) != nil || strings.TrimSpace(m.ID) == "" {
+			continue
+		}
+		latestID = m.ID
+		if domain.CollabNotificationDeliveryID("takeover:"+m.ID, item.BotID) == item.ID {
+			cp := m
+			matched = &cp
+		}
+	}
+	if matched == nil {
+		return false, "", nil
+	}
+	if topicResolved {
+		return true, "协作议题已验收完成，取消待接手提醒", nil
+	}
+	st := strings.ToLower(strings.TrimSpace(matched.Status))
+	if st != "open" {
+		if st == "accepted" {
+			return true, "接手请求已认领，取消待接手提醒", nil
+		}
+		return true, "接手请求已关闭，取消待接手提醒", nil
+	}
+	if latestID != "" && matched.ID != latestID {
+		return true, "接手请求已改派，取消旧提醒", nil
+	}
+	return false, "", nil
+}
+
 func (s *Service) ProcessOne(ctx context.Context) (bool, error) {
 	token := make([]byte, 16)
 	if _, err := rand.Read(token); err != nil {
@@ -210,8 +261,19 @@ func (s *Service) ProcessOne(ctx context.Context) (bool, error) {
 		return finish("cancelled", "AI 助手任务已删除或项目已变更")
 	}
 	if item.SourceType == "collab_topic" && item.SourceID != "" {
-		if t, ok, err := s.Store.GetCollabTopic(item.SourceID); err == nil && (!ok || (t.ProjectID != "" && t.ProjectID != item.ProjectID)) {
+		t, ok, tErr := s.Store.GetCollabTopic(item.SourceID)
+		if tErr == nil && (!ok || (t.ProjectID != "" && t.ProjectID != item.ProjectID)) {
 			return finish("cancelled", "协作议题已删除或项目已变更")
+		}
+		if item.EventType == "waiting" {
+			topicResolved := tErr == nil && ok && strings.EqualFold(strings.TrimSpace(t.Status), "resolved")
+			stale, reason, staleErr := s.collabTakeoverNotificationStale(*item, topicResolved)
+			if staleErr != nil {
+				return true, staleErr
+			}
+			if stale {
+				return finish("cancelled", reason)
+			}
 		}
 	}
 	if item.RunID != "" {
@@ -256,6 +318,22 @@ func (s *Service) ProcessOne(ctx context.Context) (bool, error) {
 		content = strings.ReplaceAll(content, "{{url}}", link)
 	}
 	err = s.send(ctx, bot, item.TargetID, content, func() error {
+		if item.SourceType == "collab_topic" && item.SourceID != "" && item.EventType == "waiting" {
+			t, ok, tErr := s.Store.GetCollabTopic(item.SourceID)
+			if tErr != nil {
+				return tErr
+			}
+			if !ok || (t.ProjectID != "" && t.ProjectID != item.ProjectID) {
+				return errNotificationExpired
+			}
+			stale, _, staleErr := s.collabTakeoverNotificationStale(*item, strings.EqualFold(strings.TrimSpace(t.Status), "resolved"))
+			if staleErr != nil {
+				return staleErr
+			}
+			if stale {
+				return errNotificationExpired
+			}
+		}
 		if item.EventType != "waiting" || item.WaitingPolicy == "event" || item.RunID == "" {
 			return nil
 		}

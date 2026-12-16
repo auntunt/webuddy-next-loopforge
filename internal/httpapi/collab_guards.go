@@ -184,6 +184,62 @@ func openBlockingQuestionsForRound(entries []domain.CollabEntry, activeRound int
 	return out
 }
 
+func currentDeliveryCandidateState(entries []domain.CollabEntry) (domain.DeliveryCandidate, bool, string, string) {
+	var cur domain.DeliveryCandidate
+	found := false
+	for _, e := range entries {
+		if e.Kind != domain.CollabEntryKindDeliveryCandidate || strings.TrimSpace(e.MetaJSON) == "" {
+			continue
+		}
+		var cand domain.DeliveryCandidate
+		if json.Unmarshal([]byte(e.MetaJSON), &cand) == nil && cand.ID != "" && cand.InvalidatedByCandidateID == "" {
+			cur = cand
+			found = true
+		}
+	}
+	if !found {
+		return domain.DeliveryCandidate{}, false, "", ""
+	}
+	latestStage := ""
+	latestAcceptedEnv := ""
+	for _, e := range entries {
+		if e.Kind != domain.CollabEntryKindAcceptanceReceipt || strings.TrimSpace(e.MetaJSON) == "" {
+			continue
+		}
+		var rec domain.AcceptanceReceipt
+		if json.Unmarshal([]byte(e.MetaJSON), &rec) == nil && rec.CandidateID == cur.ID {
+			latestStage = rec.Stage
+			if rec.Stage == domain.AcceptanceStageBusinessAccepted {
+				latestAcceptedEnv = rec.Env
+			}
+		}
+	}
+	return cur, true, latestStage, latestAcceptedEnv
+}
+
+func isCandidateFullyAccepted(cand domain.DeliveryCandidate, latestStage, acceptedEnv string) bool {
+	if cand.ID == "" || latestStage != domain.AcceptanceStageBusinessAccepted {
+		return false
+	}
+	return cand.RequiredTargetEnv == "" || acceptedEnv == cand.RequiredTargetEnv
+}
+
+func isCandidatePendingAcceptance(cand domain.DeliveryCandidate, latestStage string) bool {
+	if cand.ID == "" {
+		return false
+	}
+	if latestStage == domain.AcceptanceStageReturned || latestStage == domain.AcceptanceStageBusinessAccepted {
+		return false
+	}
+	if cand.VerificationStatus == domain.VerificationFailed {
+		return false
+	}
+	if cand.SourceKind == "loop_verified" && !cand.EvidenceComplete {
+		return false
+	}
+	return true
+}
+
 func isTestAdditionRequested(instruction string) bool {
 	return collabTestRequestRe.MatchString(strings.TrimSpace(instruction))
 }

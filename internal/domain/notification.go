@@ -1,6 +1,10 @@
 package domain
 
-import "time"
+import (
+	"crypto/sha1"
+	"encoding/hex"
+	"time"
+)
 
 type BotChat struct {
 	ID              string `json:"id"`
@@ -76,3 +80,10 @@ type NotificationDelivery struct {
 }
 
 func (NotificationDelivery) TableName() string { return "notification_deliveries" }
+
+// CollabNotificationDeliveryID returns the deterministic deduplication ID for
+// a collaboration notification targeting a specific project bot.
+func CollabNotificationDeliveryID(eventKey, botID string) string {
+	sum := sha1.Sum([]byte(eventKey + ":" + botID))
+	return "cn_" + hex.EncodeToString(sum[:10])
+}

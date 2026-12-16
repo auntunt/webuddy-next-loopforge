@@ -4,7 +4,6 @@ import (
 	"agentflow/internal/domain"
 	"agentflow/internal/repo"
 	"context"
-	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -158,8 +157,7 @@ func (h *collabHandlers) enqueueCollabNotification(t domain.CollabTopic, eventKe
 			continue
 		}
 		configured = true
-		sum := sha1.Sum([]byte(eventKey + ":" + b.ID))
-		id := "cn_" + hex.EncodeToString(sum[:10])
+		id := domain.CollabNotificationDeliveryID(eventKey, b.ID)
 		if _, err := h.repo.NotificationDelivery(id); err == nil {
 			continue // deduplicated
 		}
@@ -1416,7 +1414,7 @@ func (h *collabHandlers) ackCommand(c *gin.Context) {
 		writeDeliveryResult(c, nil, err)
 		return
 	}
-	if nextIssueStatus != "" {
+	if nextIssueStatus != "" && updatedTopic.Status != "resolved" {
 		h.updateLinkedIssueStatus(updatedTopic, nextIssueStatus)
 	}
 	notified, notifConfigured := 0, h.hasNotificationChannel(updatedTopic.ProjectID)
@@ -1594,6 +1592,7 @@ func (h *collabHandlers) dispatchTopic(c *gin.Context) {
 	actor := h.actor(c)
 	actorUID := h.actorUserID(c)
 	isOwnerOrAdmin := h.isProjectOwnerOrAdmin(c, t.ProjectID)
+	closedTakeoverReqID := ""
 
 	err := withCollabWrite(h.repo, t, func(tx *repo.Store, fresh domain.CollabTopic) error {
 		if oldCmd, found, err := tx.FindCollabCommandByRequest(t.ID, reqID); err != nil {
@@ -1626,8 +1625,10 @@ func (h *collabHandlers) dispatchTopic(c *gin.Context) {
 		if latestTR != nil && latestTR.Status == "open" {
 			openTR = latestTR
 		}
+		curCand, hasCurCand, curCandStage, curCandAccEnv := currentDeliveryCandidateState(entries)
+		resolvedOrAccepted := fresh.Status == "resolved" || isCandidateFullyAccepted(curCand, curCandStage, curCandAccEnv)
 		reopenExtra := ""
-		if fresh.Status == "resolved" {
+		if resolvedOrAccepted {
 			if !explicitReopen || reopenReason == "" {
 				return &deliveryError{
 					status:  409,
@@ -1843,14 +1844,28 @@ func (h *collabHandlers) dispatchTopic(c *gin.Context) {
 				}
 			}
 		}
-		if sourceRef != "" && fresh.Status != "resolved" && latestErr == nil && hasLatest {
-			if latest.Status == "done" || latest.Status == "review" || latest.Status == "passed" {
+		if !resolvedOrAccepted && !in.ForceRestart {
+			runDone := latestErr == nil && hasLatest && (latest.Status == "done" || latest.Status == "review" || latest.Status == "passed")
+			candPending := hasCurCand && isCandidatePendingAcceptance(curCand, curCandStage)
+			candReturnedOrRetryable := hasCurCand && (curCandStage == domain.AcceptanceStageReturned ||
+				curCand.VerificationStatus == domain.VerificationFailed ||
+				(curCand.SourceKind == "loop_verified" && !curCand.EvidenceComplete) ||
+				requirementDriftReason(fresh, entries, curCand) != "" ||
+				h.ruleDriftReason(fresh, curCand) != "")
+			if (candPending || runDone) && !candReturnedOrRetryable {
+				extra := map[string]any{"topic": fresh}
+				if hasLatest {
+					extra["run"] = latest
+				}
+				if hasCurCand {
+					extra["candidate"] = curCand
+				}
 				return &deliveryError{
 					status:  409,
 					code:    "topic_pending_acceptance",
 					message: "该议题已有待验收结果，请打开查看结果后再决定签收或继续修改",
 					current: &fresh,
-					extra:   map[string]any{"topic": fresh, "run": latest},
+					extra:   extra,
 				}
 			}
 		}
@@ -1991,13 +2006,16 @@ func (h *collabHandlers) dispatchTopic(c *gin.Context) {
 		if err != nil {
 			return err
 		}
-		closeOpenTakeoverOnDispatchLocked(tx, entries, actor, actorUID, fresh.ExecutorDeviceID, run.ID, reqID)
+		closedTakeoverReqID = closeOpenTakeoverOnDispatchLocked(tx, entries, actor, actorUID, fresh.ExecutorDeviceID, run.ID, reqID)
 		updatedTopic = fresh
 		return nil
 	})
 	if err != nil {
 		writeDeliveryResult(c, nil, err)
 		return
+	}
+	if closedTakeoverReqID != "" {
+		h.cancelTakeoverNotifications(updatedTopic.ProjectID, closedTakeoverReqID, "接手请求已由派发接管，取消旧提醒")
 	}
 	if replay {
 		c.JSON(200, gin.H{"ok": true, "replay": true, "run": run, "command": cmd, "promptMarkdown": cmd.PayloadMarkdown, "targetDeviceId": updatedTopic.ExecutorDeviceID, "targetDeviceName": updatedTopic.ExecutorDeviceName, "deviceOnline": deviceOnline})
@@ -3581,6 +3599,12 @@ func (h *collabHandlers) ingestLoopEvent(c *gin.Context) {
 			ignoredReason = "stale_round"
 			return nil
 		}
+		// Reject late events after a topic has been business-accepted and resolved so
+		// linked issue status and candidates cannot drift back to in_review.
+		if strings.EqualFold(strings.TrimSpace(fresh.Status), "resolved") {
+			ignoredReason = "topic_resolved"
+			return nil
+		}
 		entries, err := tx.ListCollabEntries(t.ID)
 		if err != nil {
 			return err
@@ -4080,7 +4104,7 @@ func (h *collabHandlers) ingestLoopEvent(c *gin.Context) {
 		c.JSON(200, gin.H{"ok": true, "ignored": true, "reason": ignoredReason})
 		return
 	}
-	if nextIssueStatus != "" {
+	if nextIssueStatus != "" && updatedTopic.Status != "resolved" {
 		h.updateLinkedIssueStatus(updatedTopic, nextIssueStatus)
 	}
 	notified, notifConfigured := 0, h.hasNotificationChannel(updatedTopic.ProjectID)
@@ -4369,10 +4393,10 @@ func latestTakeoverRequest(entries []domain.CollabEntry) (*domain.CollabEntry, *
 	return nil, nil
 }
 
-func closeOpenTakeoverOnDispatchLocked(tx *repo.Store, entries []domain.CollabEntry, actor string, actorUID int64, deviceID, runID, acceptReqID string) {
+func closeOpenTakeoverOnDispatchLocked(tx *repo.Store, entries []domain.CollabEntry, actor string, actorUID int64, deviceID, runID, acceptReqID string) string {
 	entry, req := latestTakeoverRequest(entries)
 	if entry == nil || req == nil || req.Status != "open" {
-		return
+		return ""
 	}
 	if strings.TrimSpace(req.PrivateNote) != "" {
 		_, _ = tx.UpsertCollabPrivateNote(domain.CollabPrivateNote{
@@ -4409,6 +4433,7 @@ func closeOpenTakeoverOnDispatchLocked(tx *repo.Store, entries []domain.CollabEn
 		entry.MetaJSON = string(raw)
 		_, _ = tx.UpdateCollabEntry(*entry)
 	}
+	return req.ID
 }
 
 func (h *collabHandlers) projectTakeoverCandidates(c *gin.Context, t domain.CollabTopic, tool string) []collabTakeoverCandidate {
@@ -4592,6 +4617,7 @@ func (h *collabHandlers) requestTakeover(c *gin.Context) {
 	canHandoff := h.canHandoffTopic(c, t)
 	var savedReq collabTakeoverRequest
 	var savedPrivNote string
+	var cancelledReqID string
 	var updated domain.CollabTopic
 	replay := false
 	err := withCollabWrite(h.repo, t, func(tx *repo.Store, fresh domain.CollabTopic) error {
@@ -4734,6 +4760,7 @@ func (h *collabHandlers) requestTakeover(c *gin.Context) {
 				})
 				curReq.PrivateNote = ""
 			}
+			cancelledReqID = curReq.ID
 			curReq.Status = "cancelled"
 			if raw, mErr := json.Marshal(curReq); mErr == nil {
 				curEntry.MetaJSON = string(raw)
@@ -4804,6 +4831,9 @@ func (h *collabHandlers) requestTakeover(c *gin.Context) {
 		writeDeliveryResult(c, nil, err)
 		return
 	}
+	if cancelledReqID != "" {
+		h.cancelTakeoverNotifications(updated.ProjectID, cancelledReqID, "接手请求已改派，取消旧提醒")
+	}
 	if canViewTakeoverPrivateNote(actorUID, &savedReq, canHandoff) {
 		savedReq.PrivateNote = savedPrivNote
 	} else {
@@ -4843,6 +4873,25 @@ func (h *collabHandlers) requestTakeover(c *gin.Context) {
 	})
 }
 
+func (h *collabHandlers) cancelTakeoverNotifications(projectID, reqID, reason string) {
+	if h.repo == nil || strings.TrimSpace(projectID) == "" || strings.TrimSpace(reqID) == "" {
+		return
+	}
+	bots, err := h.repo.NotificationBots(projectID)
+	if err != nil || len(bots) == 0 {
+		return
+	}
+	eventKey := "takeover:" + strings.TrimSpace(reqID)
+	ids := make([]string, 0, len(bots))
+	for _, b := range bots {
+		if strings.TrimSpace(b.ID) == "" {
+			continue
+		}
+		ids = append(ids, domain.CollabNotificationDeliveryID(eventKey, b.ID))
+	}
+	_ = h.repo.CancelNotificationsByIDs(ids, reason)
+}
+
 func (h *collabHandlers) takeoverNotificationSummary(t domain.CollabTopic, req *collabTakeoverRequest) map[string]any {
 	if req == nil || strings.TrimSpace(req.ID) == "" || strings.TrimSpace(t.ProjectID) == "" || h.repo == nil {
 		return nil
@@ -4852,43 +4901,38 @@ func (h *collabHandlers) takeoverNotificationSummary(t domain.CollabTopic, req *
 		return nil
 	}
 	eventKey := "takeover:" + req.ID
-	expectedIDs := map[string]string{}
 	configured := false
-	for _, b := range bots {
-		if !b.Enabled || b.Target == nil || strings.TrimSpace(b.Target.ID) == "" {
-			continue
-		}
-		configured = true
-		sum := sha1.Sum([]byte(eventKey + ":" + b.ID))
-		did := "cn_" + hex.EncodeToString(sum[:10])
-		expectedIDs[did] = nonEmptyStr(strings.TrimSpace(b.Target.Name), nonEmptyStr(strings.TrimSpace(b.Name), "项目通知"))
-	}
 	sentCount, queuedCount, failedCount := 0, 0, 0
 	var channels []string
 	seenCh := map[string]bool{}
-	if len(expectedIDs) > 0 {
-		if deliveries, dErr := h.repo.NotificationDeliveries(t.ProjectID); dErr == nil {
-			for _, d := range deliveries {
-				if d.SourceID != t.ID {
-					continue
-				}
-				label, ok := expectedIDs[d.ID]
-				if !ok {
-					continue
-				}
-				switch d.Status {
-				case "sent":
-					sentCount++
-					if !seenCh[label] {
-						seenCh[label] = true
-						channels = append(channels, label)
-					}
-				case "pending", "sending":
-					queuedCount++
-				case "failed":
-					failedCount++
-				}
+	for _, b := range bots {
+		if b.Enabled && b.Target != nil && strings.TrimSpace(b.Target.ID) != "" {
+			configured = true
+		}
+		if strings.TrimSpace(b.ID) == "" {
+			continue
+		}
+		did := domain.CollabNotificationDeliveryID(eventKey, b.ID)
+		d, dErr := h.repo.NotificationDelivery(did)
+		if dErr != nil || d.SourceID != t.ID || d.ProjectID != t.ProjectID {
+			continue
+		}
+		targetName := strings.TrimSpace(d.TargetName)
+		if targetName == "" && b.Target != nil {
+			targetName = strings.TrimSpace(b.Target.Name)
+		}
+		label := nonEmptyStr(targetName, nonEmptyStr(strings.TrimSpace(b.Name), "项目通知"))
+		switch d.Status {
+		case "sent":
+			sentCount++
+			if !seenCh[label] {
+				seenCh[label] = true
+				channels = append(channels, label)
 			}
+		case "pending", "sending":
+			queuedCount++
+		case "failed", "awaiting_authorization", "target_unavailable":
+			failedCount++
 		}
 	}
 	mode := "inbox_only"
@@ -5257,6 +5301,9 @@ func (h *collabHandlers) acceptTakeover(c *gin.Context) {
 	if replay {
 		c.JSON(200, gin.H{"ok": true, "replay": true, "takeoverRequest": savedReq, "run": run, "command": cmd, "topic": updated})
 		return
+	}
+	if savedReq.ID != "" {
+		h.cancelTakeoverNotifications(updated.ProjectID, savedReq.ID, "接手请求已认领，取消待接手提醒")
 	}
 	linkedIssue := h.ensureLinkedIssue(updated)
 	h.updateLinkedIssueStatus(updated, "in_progress")

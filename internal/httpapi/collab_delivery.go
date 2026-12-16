@@ -41,6 +41,7 @@ type recordAcceptanceInput struct {
 	NextOwner                string `json:"nextOwner"`   // optional handoff owner
 	ExpectedContextVersion   int    `json:"expectedContextVersion,omitempty"`
 	ExpectedDecisionRevision int    `json:"expectedDecisionRevision,omitempty"`
+	ExpectedRound            int    `json:"expectedRound,omitempty"`
 }
 
 type deliveryError struct {
@@ -285,6 +286,7 @@ func (h *collabHandlers) recordAcceptance(c *gin.Context) {
 			}
 			currentID := ""
 			latestStage := ""
+			envAlreadyAccepted := false
 			for _, entry := range entries {
 				if entry.Kind == domain.CollabEntryKindDeliveryCandidate {
 					var cand domain.DeliveryCandidate
@@ -295,6 +297,9 @@ func (h *collabHandlers) recordAcceptance(c *gin.Context) {
 					var rec domain.AcceptanceReceipt
 					if json.Unmarshal([]byte(entry.MetaJSON), &rec) == nil && rec.CandidateID == v.ID {
 						latestStage = rec.Stage
+						if rec.Stage == domain.AcceptanceStageBusinessAccepted && rec.Env == r.Env {
+							envAlreadyAccepted = true
+						}
 					}
 				}
 			}
@@ -303,6 +308,45 @@ func (h *collabHandlers) recordAcceptance(c *gin.Context) {
 			}
 			if latestStage == domain.AcceptanceStageReturned {
 				return &deliveryError{status: 409, code: "candidate_returned", message: "该候选已被退回，请等待修复后的新候选再验收"}
+			}
+			if envAlreadyAccepted {
+				return &deliveryError{status: 409, code: "candidate_already_accepted", message: "该版本已在该环境完成业务验收，无需重复签收", current: &fresh}
+			}
+			if in.ExpectedRound > 0 && fresh.ActiveRound > 0 && in.ExpectedRound != fresh.ActiveRound {
+				return &deliveryError{status: 409, code: "round_conflict", message: fmt.Sprintf("当前执行轮次已更新至第 %d 轮（页面基于第 %d 轮），请刷新核对后再签收", fresh.ActiveRound, in.ExpectedRound), current: &fresh}
+			}
+			if v.Round > 0 && fresh.ActiveRound > 0 && v.Round < fresh.ActiveRound {
+				return &deliveryError{
+					status:  409,
+					code:    "candidate_round_superseded",
+					message: fmt.Sprintf("已开启第 %d 轮执行，不能签收旧轮次（第 %d 轮）的候选，请等待新结果", fresh.ActiveRound, v.Round),
+					current: &fresh,
+					extra:   map[string]any{"activeRound": fresh.ActiveRound, "candidateRound": v.Round},
+				}
+			}
+			if latestRun, hasLatest, rErr := tx.LatestCollabDispatchRun(t.ID); rErr == nil && hasLatest {
+				if v.Round > 0 && latestRun.Round > v.Round {
+					return &deliveryError{
+						status:  409,
+						code:    "candidate_round_superseded",
+						message: fmt.Sprintf("已开启第 %d 轮执行，不能签收旧轮次（第 %d 轮）的候选，请等待新结果", latestRun.Round, v.Round),
+						current: &fresh,
+						extra:   map[string]any{"activeRound": latestRun.Round, "candidateRound": v.Round, "run": latestRun},
+					}
+				}
+				if isActiveCollabRun(latestRun.Status) {
+					if v.Round > 0 && (latestRun.Round > v.Round || (latestRun.CandidateID != "" && latestRun.CandidateID != v.ID)) {
+						return &deliveryError{status: 409, code: "run_in_progress", message: "新一轮正在执行中，请等待新结果交付后再签收", current: &fresh, extra: map[string]any{"run": latestRun}}
+					}
+					if v.SourceKind == "loop_verified" {
+						activeCmds, _ := listActiveCollabCommands(tx, t.ID)
+						for _, cm := range activeCmds {
+							if (cm.Kind == "start" || cm.Kind == "continue" || cm.Kind == "reply") && (cm.Status == "queued" || cm.Status == "claimed") && !cm.CreatedAt.Before(e.CreatedAt) {
+								return &deliveryError{status: 409, code: "run_in_progress", message: "当前轮次仍有进行中的修改或复验指令，请等待新结果交付后再签收", current: &fresh, extra: map[string]any{"run": latestRun}}
+							}
+						}
+					}
+				}
 			}
 			if in.ExpectedContextVersion > 0 && fresh.ContextVersion > 0 && in.ExpectedContextVersion != fresh.ContextVersion {
 				return &deliveryError{status: 409, code: "candidate_stale", message: fmt.Sprintf("页面基于旧版本要求（v%d），议题已更新至 v%d，请刷新后按最新要求复验再验收", in.ExpectedContextVersion, fresh.ContextVersion)}
@@ -328,7 +372,7 @@ func (h *collabHandlers) recordAcceptance(c *gin.Context) {
 		}
 		r.CreatedAt = time.Now().UTC()
 		summary := fmt.Sprintf("%s · %s (%s)", r.Stage, v.VersionLabel, r.Env)
-		return appendDeliveryEntry(tx, domain.CollabEntry{
+		if err := appendDeliveryEntry(tx, domain.CollabEntry{
 
 			ID:            r.ID,
 			TopicID:       t.ID,
@@ -338,7 +382,17 @@ func (h *collabHandlers) recordAcceptance(c *gin.Context) {
 			CommitSHA:     v.CommitOrRef,
 			Summary:       summary,
 			BodyMarkdown:  fmt.Sprintf("### %s\n\n%s：%s", summary, r.ActorName, r.Note),
-		}, r)
+		}, r); err != nil {
+			return err
+		}
+		if r.Stage == domain.AcceptanceStageBusinessAccepted && (v.RequiredTargetEnv == "" || r.Env == v.RequiredTargetEnv) && fresh.Status != "resolved" {
+			// Atomically mark the topic resolved in the same transaction without bumping UpdatedAt.
+			fresh.Status = "resolved"
+			if err := tx.SaveCollabTopicMetadata(fresh); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 	if replay && err == nil {
 		c.JSON(200, r)
