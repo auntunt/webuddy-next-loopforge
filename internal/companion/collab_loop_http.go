@@ -26,6 +26,9 @@ type loopRequest struct {
 	HasRules               bool                   `json:"hasRules,omitempty"`
 	VerifyCmd              string                 `json:"verifyCmd"`
 	ExpectedFiles          []string               `json:"expectedFiles,omitempty"`
+	OnlyExts               []string               `json:"onlyExts,omitempty"`
+	ForbiddenFiles         []string               `json:"forbiddenFiles,omitempty"`
+	ForbiddenExts          []string               `json:"forbiddenExts,omitempty"`
 	HasExpectedFiles       bool                   `json:"hasExpectedFiles,omitempty"`
 	RequireHumanAcceptance bool                   `json:"requireHumanAcceptance"`
 	MaxAttempts            int                    `json:"maxAttempts"`
@@ -43,7 +46,7 @@ type loopRequest struct {
 
 func (svc *Service) resolveLoop(ctx context.Context, id string, r loopRequest) (CollabLoopState, error) {
 	devID, _ := svc.DeviceIdentity()
-	s := CollabLoopState{TopicID: id, RequestID: r.RequestID, DeviceID: devID, CommandID: r.CommandID, Round: r.Round, ContextVersion: r.ContextVersion, DecisionRevision: r.DecisionRevision, HasDecisionRevision: r.HasDecisionRevision, LinkedIssueID: r.LinkedIssueID, RuleRefs: r.RuleRefs, RulesMarkdown: r.RulesMarkdown, HasRules: r.HasRules, ExpectedFiles: slices.Clone(r.ExpectedFiles), HasExpectedFiles: r.HasExpectedFiles, WorkspacePath: strings.TrimSpace(r.WorkspacePath), WorktreeID: r.WorktreeID, Tool: r.Tool, ThreadID: r.ThreadID, GoalPrompt: r.GoalPrompt, BaseGoalPrompt: r.BasePromptMarkdown, VerifyCmd: r.VerifyCmd, RequireHumanAcceptance: r.RequireHumanAcceptance, MaxAttempts: r.MaxAttempts, MaxDurationSec: r.MaxDurationSec}
+	s := CollabLoopState{TopicID: id, RequestID: r.RequestID, DeviceID: devID, CommandID: r.CommandID, Round: r.Round, ContextVersion: r.ContextVersion, DecisionRevision: r.DecisionRevision, HasDecisionRevision: r.HasDecisionRevision, LinkedIssueID: r.LinkedIssueID, RuleRefs: r.RuleRefs, RulesMarkdown: r.RulesMarkdown, HasRules: r.HasRules, ExpectedFiles: slices.Clone(r.ExpectedFiles), OnlyExts: slices.Clone(r.OnlyExts), ForbiddenFiles: slices.Clone(r.ForbiddenFiles), ForbiddenExts: slices.Clone(r.ForbiddenExts), HasExpectedFiles: r.HasExpectedFiles, WorkspacePath: strings.TrimSpace(r.WorkspacePath), WorktreeID: r.WorktreeID, Tool: r.Tool, ThreadID: r.ThreadID, GoalPrompt: r.GoalPrompt, BaseGoalPrompt: r.BasePromptMarkdown, VerifyCmd: r.VerifyCmd, RequireHumanAcceptance: r.RequireHumanAcceptance, MaxAttempts: r.MaxAttempts, MaxDurationSec: r.MaxDurationSec}
 	if s.GoalPrompt == "" {
 		s.GoalPrompt = r.PromptMarkdown
 	}
@@ -226,6 +229,9 @@ func (l *CollabLoops) ApplyRemoteCommand(ctx context.Context, cmd domain.CollabC
 			HasRules:           meta.HasRules,
 			VerifyCmd:           meta.VerifyCmd,
 			ExpectedFiles:       meta.ExpectedFiles,
+			OnlyExts:            meta.OnlyExts,
+			ForbiddenFiles:      meta.ForbiddenFiles,
+			ForbiddenExts:       meta.ForbiddenExts,
 			HasExpectedFiles:    meta.HasExpectedFiles,
 			ContextVersion:      meta.ContextVersion,
 			DecisionRevision:    meta.DecisionRevision,
@@ -272,6 +278,9 @@ func (l *CollabLoops) ApplyRemoteCommand(ctx context.Context, cmd domain.CollabC
 	}
 	if meta.HasExpectedFiles {
 		s.ExpectedFiles = slices.Clone(meta.ExpectedFiles)
+		s.OnlyExts = slices.Clone(meta.OnlyExts)
+		s.ForbiddenFiles = slices.Clone(meta.ForbiddenFiles)
+		s.ForbiddenExts = slices.Clone(meta.ForbiddenExts)
 		s.HasExpectedFiles = true
 	}
 	if meta.HasRules {

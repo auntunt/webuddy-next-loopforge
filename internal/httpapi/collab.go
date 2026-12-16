@@ -365,9 +365,9 @@ func (h *collabHandlers) saveTopic(c *gin.Context) {
 			titleChangedTarget := false
 			if fresh.Title != prevTitle {
 				sources, _ := tx.ListCollabSources(fresh.ID)
-				prevExpected := topicExpectedFiles(prevTopic, sources)
-				nextExpected := topicExpectedFiles(fresh, sources)
-				if !domain.EqualDeliverableSets(prevExpected, nextExpected) {
+				prevContract := topicDeliverableContract(prevTopic, sources)
+				nextContract := topicDeliverableContract(fresh, sources)
+				if !domain.EqualDeliverableContracts(prevContract, nextContract) {
 					titleChangedTarget = true
 				} else if strings.TrimSpace(fresh.DocMarkdown) == "" && strings.TrimSpace(fresh.AcceptanceCriteria) == "" {
 					if !slices.Equal(domain.ExtractExplicitFormatIntents(prevTitle), domain.ExtractExplicitFormatIntents(fresh.Title)) {

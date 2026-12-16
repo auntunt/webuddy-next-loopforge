@@ -623,8 +623,12 @@ func verifiedDelivery(v *domain.DeliveryCandidateView, env string) bool {
 
 func missingLoopEvidence(v domain.DeliveryCandidate) []string {
 	var missing []string
-	if len(v.MissingFiles) > 0 {
+	if len(v.DeliverableIssues) > 0 {
+		missing = append(missing, v.DeliverableIssues...)
+	} else if len(v.MissingFiles) > 0 {
 		missing = append(missing, "要求的文件（"+strings.Join(v.MissingFiles, "、")+"）")
+	} else if len(v.ViolatingFiles) > 0 {
+		missing = append(missing, "违规交付文件（"+strings.Join(v.ViolatingFiles, "、")+"）")
 	} else if v.DeliveryKind != "text_answer" {
 		ref := strings.TrimSpace(v.CommitOrRef)
 		base := strings.TrimSpace(v.BaselineCommit)

@@ -157,15 +157,21 @@ func (s *Service) StartBackgroundSync(ctx context.Context) {
 			cancel()
 		}
 		ticker := time.NewTicker(30 * time.Second)
-		cmdTicker := time.NewTicker(5 * time.Second)
+		cmdTicker := time.NewTicker(2 * time.Second)
 		defer ticker.Stop()
 		defer cmdTicker.Stop()
+		lastCmdPoll := time.Now()
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-cmdTicker.C:
+				active := s.Loops != nil && s.Loops.ActiveCount() > 0
+				if !active && time.Since(lastCmdPoll) < 5*time.Second {
+					continue
+				}
 				if s.canContactCollabServer() || (s.Loops != nil && s.Loops.NeedsSyncPoll()) || (s.Outbox != nil && s.Outbox.PendingCount("") > 0) {
+					lastCmdPoll = time.Now()
 					cmdCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 					s.PollCollabCommands(cmdCtx)
 					cancel()

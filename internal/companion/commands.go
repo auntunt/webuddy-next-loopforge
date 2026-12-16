@@ -89,7 +89,11 @@ type commandMeta struct {
 	VerifyCmd           string                 `json:"verifyCmd"`
 	HasVerifyCmd        bool                   `json:"hasVerifyCmd"`
 	ExpectedFiles       []string               `json:"expectedFiles"`
+	OnlyExts            []string               `json:"onlyExts"`
+	ForbiddenFiles      []string               `json:"forbiddenFiles"`
+	ForbiddenExts       []string               `json:"forbiddenExts"`
 	HasExpectedFiles    bool                   `json:"hasExpectedFiles"`
+	HandoffCancel       bool                   `json:"handoffCancel"`
 	MaxAttempts         int                    `json:"maxAttempts"`
 	MaxDurationSec      int                    `json:"maxDurationSec"`
 	QuestionID          string                 `json:"questionId"`
@@ -145,6 +149,9 @@ func (s *Service) PollCollabCommands(ctx context.Context) int {
 				HasRules:            meta.HasRules,
 				VerifyCmd:           meta.VerifyCmd,
 				ExpectedFiles:       meta.ExpectedFiles,
+				OnlyExts:            meta.OnlyExts,
+				ForbiddenFiles:      meta.ForbiddenFiles,
+				ForbiddenExts:       meta.ForbiddenExts,
 				HasExpectedFiles:    meta.HasExpectedFiles,
 				MaxAttempts:         meta.MaxAttempts,
 				MaxDurationSec:      meta.MaxDurationSec,
@@ -164,7 +171,11 @@ func (s *Service) PollCollabCommands(ctx context.Context) int {
 		case "continue", "reply":
 			loopState, applyErr = s.Loops.ApplyRemoteCommand(ctx, cmd, meta)
 		case "cancel":
-			loopState, applyErr = s.Loops.CancelLoop(cmd.TopicID)
+			if meta.HandoffCancel {
+				loopState, applyErr = s.Loops.CancelLoopAndWait(ctx, cmd.TopicID, "任务已转交给其他执行设备，本机已停止", true)
+			} else {
+				loopState, applyErr = s.Loops.CancelLoop(cmd.TopicID)
+			}
 		default:
 			applyErr = fmt.Errorf("unsupported command kind: %s", cmd.Kind)
 		}

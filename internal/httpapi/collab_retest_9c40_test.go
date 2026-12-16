@@ -246,6 +246,10 @@ func TestCollabRetest9c40Regressions(t *testing.T) {
 			call(ckAlice, "POST", "/api/collab/commands/"+cm["id"].(string)+"/ack", map[string]any{"deviceId": "dev_a", "status": "applied", "runId": "l3h", "leaseId": "le3h", "contextVersion": 1}, 200)
 		}
 	}
+	// Mark dev_a offline before offline handoff (matches retest_9c40d50.py F3d; live online handoff is verified in TestCollabRetest75ec8cdRegressions).
+	if err := store.DB.Exec("UPDATE collab_devices SET last_seen_at = ?, status = 'offline' WHERE id = ?", time.Now().UTC().Add(-10*time.Minute), "dev_a").Error; err != nil {
+		t.Fatalf("mark dev_a offline: %v", err)
+	}
 	ho := call(ckAlice, "POST", b3h+"/handoff", map[string]any{"targetDeviceId": "dev_c", "reason": "离线"}, 200)
 	if ho["mayHavePartialProgress"] != true {
 		t.Fatalf("expected mayHavePartialProgress=true: %+v", ho)

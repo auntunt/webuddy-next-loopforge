@@ -201,6 +201,8 @@ async function collabFetch(id, silent = false) {
     ruleConflicts: detail.ruleConflicts || [],
     questions,
     availableDevices: Array.isArray(detail.availableDevices) ? detail.availableDevices : [],
+    executorDevice: detail.executorDevice || null,
+    canHandoff: detail.canHandoff === true,
     sheet,
     run,
     summaryUnavailable: !summary && !loop && !detail.latestRun,
@@ -594,6 +596,8 @@ async function collabRefreshCards(topicId, background = false) {
   if (fresh.commands) current.commands = fresh.commands;
   if (fresh.questions) current.questions = fresh.questions;
   if (Array.isArray(fresh.availableDevices)) current.availableDevices = fresh.availableDevices;
+  if (fresh.executorDevice !== undefined) current.executorDevice = fresh.executorDevice;
+  if (fresh.canHandoff !== undefined) current.canHandoff = fresh.canHandoff === true;
   if (fresh.rules) current.rules = fresh.rules;
   if (fresh.ruleConflicts) current.ruleConflicts = fresh.ruleConflicts;
   if (fresh.linkedIssue !== undefined) current.linkedIssue = fresh.linkedIssue;
@@ -868,6 +872,18 @@ async function collabStart(t, overrideDeviceId = '') {
     }
     detail.devicePrompt = null;
     if (dispatchRes?.alreadyActive) {
+      const off = collabOfflineSwitchState(detail, detail.run?.targetDevice || t.executorDeviceId);
+      if (off.executorOffline && detail.canHandoff === true && off.altDevices.length > 0) {
+        detail.devicePrompt = {
+          code: 'executor_offline',
+          message: `${collabFormatDeviceLabel(detail.run?.targetDeviceName || t.executorDeviceName)} 已离线，请选择其他在线设备继续`,
+          devices: off.altDevices,
+          handoff: true,
+        };
+        collabRenderProgress();
+        toast(detail.devicePrompt.message);
+        return;
+      }
       toast(dispatchRes.pendingAdoption ? '当前已有进行中的执行轮次；新决议将在下一安全阶段采纳' : '当前已有进行中的执行轮次');
       await collabRefreshCards(t.id);
       return;
@@ -962,6 +978,21 @@ function collabVerifiedReceipt(entries) {
   }
   return null;
 }
+function collabDeviceSupportsTool(dev, tool) {
+  const want = String(tool || '').trim().toLowerCase();
+  if (!want || !Array.isArray(dev?.tools) || !dev.tools.length) return true;
+  return dev.tools.some(x => String(x || '').trim().toLowerCase() === want);
+}
+function collabOfflineSwitchState(d, targetDeviceId) {
+  const id = String(targetDeviceId || '').trim();
+  const executorOffline = !!id && d.executorDevice?.id === id && d.executorDevice?.status === 'offline';
+  if (!executorOffline) return {executorOffline: false, altDevices: []};
+  const wantTool = d.topic?.executorTool || d.run?.builderModel || '';
+  const altDevices = (d.availableDevices || []).filter(dev =>
+    dev && dev.id && dev.id !== id && dev.status === 'online' && collabDeviceSupportsTool(dev, wantTool)
+  );
+  return {executorOffline: true, altDevices};
+}
 function collabProgress(d) {
   const {topic, entries, run, sheet} = d;
   const candidate = sheet?.currentCandidate;
@@ -970,9 +1001,12 @@ function collabProgress(d) {
   const allQuestions = Array.isArray(d.questions) ? d.questions : collabExtractQuestions(entries);
   const openBlocking = allQuestions.filter(q => !q.status || q.status === 'open');
   const repliedBlocking = allQuestions.filter(q => q.status === 'replied');
-  const pendingCmds = (d.commands || []).filter(c => c.status === 'queued' || c.status === 'claimed');
+  const allPendingCmds = (d.commands || []).filter(c => c.status === 'queued' || c.status === 'claimed');
+  const pendingCmds = allPendingCmds.filter(c => c.kind !== 'cancel');
   const pendingReplyCmd = pendingCmds.findLast(c => c.kind === 'reply');
   const pendingContinueCmd = pendingCmds.findLast(c => c.kind === 'continue' || c.kind === 'start');
+  const awaitingStopCmd = (d.commands || []).findLast(c => c.status === 'awaiting_stop');
+  const activeCancelCmd = allPendingCmds.findLast(c => c.kind === 'cancel');
   const questions = entries.slice(entries.findLastIndex(e => e.stance === 'decision') + 1)
     .filter(e => ['question','disagree'].includes(e.stance) && !e.resolved);
   const handoff = collabHandoffs.get(topic.id);
@@ -995,26 +1029,27 @@ function collabProgress(d) {
     if (meta.runId && meta.runId === run.id) return true;
     return !!(receiptTime && runTime && receiptTime >= runTime);
   })();
-  const isNewerActiveRound = run && ['queued','queued_for_device','running','verifying'].includes(verdict) && Number(run.round || 0) > Number(candidate?.round || 0);
+  const isNewerActiveRound = run && ['queued','queued_for_device','stopping_old_device','running','verifying'].includes(verdict) && Number(run.round || 0) > Number(candidate?.round || 0);
   const latestRun = run && (!runTime || runTime >= resultTime || isNewerActiveRound) && !(receiptMatchesRun && ['pending','running','queued','verifying'].includes(verdict));
   const accepted = candidate?.latestStage === 'business_accepted' || sheet?.deliveryStage === 'business_accepted';
   const hasNextStage = sheet?.deliveryStage === 'awaiting_target_env' || (accepted && candidate?.requiredTargetEnv && candidate.requiredTargetEnv !== (candidate.receipts?.at(-1)?.env || candidate.targetEnv));
   const targetDeviceId = run?.targetDevice || topic.executorDeviceId || '';
   const targetDeviceName = run?.targetDeviceName || topic.executorDeviceName || '';
   const devLabel = collabFormatDeviceLabel(targetDeviceName);
-  let status = '', headline = '', primaryAction = '';
+  const {executorOffline, altDevices} = collabOfflineSwitchState(d, targetDeviceId || pendingContinueCmd?.targetDeviceId || '');
+  let status = '', headline = '', primaryAction = '', offlineSwitch = false;
   const candStale = !!candidate && (candidate.stale || candidate.needsReverify);
   const candIncomplete = candidate?.sourceKind === 'loop_verified' && !candidate?.evidenceComplete;
   const pendingReverify = candStale && candidate.latestStage !== 'returned' && (pendingContinueCmd || (isNewerActiveRound && ['queued','queued_for_device','running','verifying'].includes(verdict)));
   const staleOldLabel = collabArtifactFormat(candidate) || candidate?.versionLabel || '旧版成果';
-  if (recent) {
+  if (recent && !executorOffline) {
     status = '正在处理';
     headline = `${targetDeviceName || run?.builderModel || topic.executorTool || 'AI'} 正在处理第 ${run?.round || 1} 轮，可以关闭页面`;
     primaryAction = '查看进展';
   } else if (d.devicePrompt) {
     status = '等待执行设备';
     headline = d.devicePrompt.message || '还没开始，请选择执行设备';
-    primaryAction = '选择设备';
+    primaryAction = d.devicePrompt.handoff ? '切换设备' : '选择设备';
   } else if (openBlocking.length > 0) {
     // Plain discussion decisions never override an open blocking question.
     status = '需要你补充';
@@ -1028,6 +1063,10 @@ function collabProgress(d) {
     status = '需要你补充';
     headline = run?.humanQuestion || '需要业务确认后继续当前任务';
     primaryAction = '答复并继续';
+  } else if (verdict === 'stopping_old_device' || (awaitingStopCmd && activeCancelCmd)) {
+    status = '等待执行设备';
+    headline = '正在停止原设备，尚未接手';
+    primaryAction = '查看进展';
   } else if (pendingReverify) {
     const runningNow = verdict === 'running' || verdict === 'verifying';
     status = runningNow ? '正在处理' : '等待执行设备';
@@ -1038,6 +1077,15 @@ function collabProgress(d) {
     if (!targetDeviceId && !pendingContinueCmd.targetDeviceId) {
       headline = '还没开始，请选择执行设备';
       primaryAction = '选择设备';
+    } else if (executorOffline) {
+      if (d.canHandoff === true && altDevices.length > 0) {
+        headline = `${devLabel} 已离线，可切换到其他在线设备继续`;
+        primaryAction = '切换设备';
+        offlineSwitch = true;
+      } else {
+        headline = collabWaitDeviceText('任务已保存，', targetDeviceName, '已离线，恢复后继续');
+        primaryAction = (pendingContinueCmd.kind === 'continue' || candidate?.latestStage === 'returned') ? '查看修改要求' : '查看进展';
+      }
     } else if (pendingContinueCmd.kind === 'continue' || candidate?.latestStage === 'returned') {
       headline = verdict === 'queued_for_device' ? collabWaitDeviceText('修改已保存，', targetDeviceName, '恢复后继续') : collabWaitDeviceText('修改已保存，正在等', targetDeviceName, '接收');
       primaryAction = '查看修改要求';
@@ -1047,7 +1095,17 @@ function collabProgress(d) {
     }
   } else if (latestRun && ['pending','running','queued','queued_for_device','verifying'].includes(verdict) &&
     !(questions.length && Date.parse(questions.at(-1).createdAt) > runTime)) {
-    if (verdict === 'queued' || verdict === 'queued_for_device') {
+    if (executorOffline && ['queued','queued_for_device','running','verifying'].includes(verdict)) {
+      status = '等待执行设备';
+      if (d.canHandoff === true && altDevices.length > 0) {
+        headline = `${devLabel} 已离线，可切换到其他在线设备继续`;
+        primaryAction = '切换设备';
+        offlineSwitch = true;
+      } else {
+        headline = collabWaitDeviceText('任务已保存，', targetDeviceName, '已离线，恢复后继续');
+        primaryAction = '查看进展';
+      }
+    } else if (verdict === 'queued' || verdict === 'queued_for_device') {
       status = '等待执行设备';
       if (!targetDeviceId) {
         headline = '还没开始，请选择执行设备';
@@ -1128,7 +1186,7 @@ function collabProgress(d) {
     headline = '已整理需求，尚未交给 AI';
     primaryAction = '交给 AI 处理';
   }
-  return {status, headline, primaryAction, candidate, ai, receipt, questions, openBlocking, repliedBlocking, pendingCmds, accepted, hasNextStage};
+  return {status, headline, primaryAction, candidate, ai, receipt, questions, openBlocking, repliedBlocking, pendingCmds, accepted, hasNextStage, executorOffline, offlineSwitch, altDevices};
 }
 
 function collabRenderQuestions(d, progress) {
@@ -1239,34 +1297,45 @@ function collabRenderDevicePicker(d, progress) {
   const host = $('#ctDevicePicker');
   if (!host) return;
   const unassigned = !d.topic.executorDeviceId && !(d.run?.targetDevice) && progress.primaryAction === '选择设备';
-  const prompt = d.devicePrompt || (unassigned ? {code: 'no_available_device', message: '还没开始，请选择执行设备', devices: d.availableDevices || [], unassigned: true} : null);
+  const offlinePrompt = !unassigned && progress.offlineSwitch
+    ? {code: 'executor_offline', message: `${collabFormatDeviceLabel(d.run?.targetDeviceName || d.topic.executorDeviceName)} 已离线，可切换到其他在线设备继续`, devices: progress.altDevices || [], handoff: true}
+    : null;
+  const prompt = d.devicePrompt || (unassigned ? {code: 'no_available_device', message: '还没开始，请选择执行设备', devices: d.availableDevices || [], unassigned: true} : offlinePrompt);
   if (!prompt) {
     host.hidden = true;
     host.innerHTML = '';
     host.renderKey = '';
     return;
   }
-  const devices = prompt.code === 'tool_not_supported'
+  const devices = (prompt.code === 'tool_not_supported' || prompt.code === 'executor_offline')
     ? (Array.isArray(prompt.devices) ? prompt.devices : [])
     : (prompt.devices?.length ? prompt.devices : (d.availableDevices || []));
-  const key = JSON.stringify([prompt.code, prompt.message, devices.map(x => [x.id, x.name, x.status, x.tools])]);
+  const key = JSON.stringify([prompt.code, prompt.message, !!prompt.handoff, devices.map(x => [x.id, x.name, x.status, x.tools])]);
   host.hidden = false;
   if (host.renderKey === key) return;
   host.renderKey = key;
   const esc = escapeHTML;
+  const confirmLabel = prompt.handoff ? '转交并继续' : (prompt.unassigned ? '绑定并继续' : '确认并启动');
   const emptyDeviceHint = prompt.code === 'tool_not_supported'
     ? '当前没有在线的已授权设备支持所选执行工具。请在目标电脑安装并启用对应工具，或切换到其他工具后重试。'
     : '当前没有检测到在线的已授权 Companion 执行设备。请先在目标电脑启动并登录 Companion，再点击刷新重试。';
   host.innerHTML = `<div class="ct-card ct-device-card">
     <strong>${esc(prompt.message || '还没开始，请选择执行设备')}</strong>
     ${devices.length
-      ? `<div class="ct-card-actions"><select id="ctDeviceSelect" aria-label="选择执行设备">${devices.map(dev => `<option value="${esc(dev.id)}">${esc(dev.name || dev.id)}${dev.ownerName ? '（' + esc(dev.ownerName) + '）' : ''}${dev.tools?.length ? ' · ' + esc(dev.tools.join('/')) : ''}</option>`).join('')}</select><button type="button" class="ct-btn-primary" id="ctDeviceConfirm">${prompt.unassigned ? '绑定并继续' : '确认并启动'}</button><button type="button" id="ctDeviceRefresh">刷新设备</button></div>`
+      ? `<div class="ct-card-actions"><select id="ctDeviceSelect" aria-label="选择执行设备">${devices.map(dev => `<option value="${esc(dev.id)}">${esc(dev.name || dev.id)}${dev.ownerName ? '（' + esc(dev.ownerName) + '）' : ''}${dev.tools?.length ? ' · ' + esc(dev.tools.join('/')) : ''}</option>`).join('')}</select><button type="button" class="ct-btn-primary" id="ctDeviceConfirm">${confirmLabel}</button><button type="button" id="ctDeviceRefresh">刷新设备</button></div>`
       : `<p class="ct-muted">${emptyDeviceHint}</p><div class="ct-card-actions"><button type="button" id="ctDeviceRefresh">刷新设备并重试</button></div>`}
   </div>`;
   const confirmBtn = host.querySelector('#ctDeviceConfirm');
   if (confirmBtn) confirmBtn.onclick = collabAction(async () => {
     const devId = host.querySelector('#ctDeviceSelect')?.value || '';
     if (!devId) return;
+    if (prompt.handoff) {
+      const res = await collabPost(d.topic.id, '/handoff', {targetDeviceId: devId, reason: '原执行设备已离线，从网页切换至在线设备'});
+      d.devicePrompt = null;
+      toast(res?.awaitingStop ? '正在停止原设备，待确认后由新设备接手' : `已转交至 ${res?.device?.name || devId}`);
+      await collabRefreshCards(d.topic.id);
+      return;
+    }
     await collabStart(d.topic, devId);
   });
   const refreshBtn = host.querySelector('#ctDeviceRefresh');
@@ -1293,7 +1362,7 @@ function collabRenderProgress() {
   if ((d.rules || []).length) metaParts.push(`已生效规则 ${d.rules.length} 条`);
   if (d.run?.pendingSyncCount > 0) metaParts.push(`待同步回执 ${d.run.pendingSyncCount} 条`);
   if (d.notificationConfigured === false) metaParts.push('未配置通知通道');
-  const barKey = JSON.stringify([status, headline, primaryAction, metaParts, t.contextVersion, d.pendingDecisionAdoption?.revisionNumber, candidate?.contextVersion, candidate?.evidenceComplete, candidate?.reverifyReason]);
+  const barKey = JSON.stringify([status, headline, primaryAction, metaParts, t.contextVersion, d.pendingDecisionAdoption?.revisionNumber, d.executorDevice?.status, progress.offlineSwitch, progress.altDevices?.length, candidate?.contextVersion, candidate?.evidenceComplete, candidate?.reverifyReason]);
   if (bar.dataset.status !== status || bar.renderKey !== barKey) {
     bar.dataset.status = status;
     bar.renderKey = barKey;
@@ -1303,9 +1372,11 @@ function collabRenderProgress() {
         ? `<a href="#ctResult" data-primary-action="result">${escapeHTML(primaryAction || '查看结果')}</a>`
         : primaryAction === '答复并继续'
           ? '<a href="#ctQuestions" data-primary-action="reply">答复并继续</a>'
-          : primaryAction === '查看修改要求'
-            ? '<a href="#ctEntries" data-primary-action="follow">查看修改要求</a>'
-            : '';
+          : primaryAction === '切换设备'
+            ? '<button type="button" data-primary-action="switch-device">切换设备</button>'
+            : primaryAction === '查看修改要求'
+              ? '<a href="#ctEntries" data-primary-action="follow">查看修改要求</a>'
+              : '';
     bar.innerHTML = `${status ? `<span class="hui-badge" data-tone="${tone}">${escapeHTML(status)}</span>` : ''}
       <span class="ct-summary-line">${escapeHTML(headline)}</span>
       ${metaParts.length ? `<span class="ct-muted ct-summary-meta">${metaParts.join(' · ')}</span>` : ''}
@@ -1313,6 +1384,12 @@ function collabRenderProgress() {
       ${actionEl}`;
     const btn = bar.querySelector('button[data-primary-action="retry"]');
     if (btn) btn.onclick = collabAction(() => collabStart(t));
+    const swBtn = bar.querySelector('button[data-primary-action="switch-device"]');
+    if (swBtn) swBtn.onclick = () => {
+      const picker = $('#ctDevicePicker');
+      (picker?.querySelector('#ctDeviceSelect') || picker)?.focus?.();
+      picker?.scrollIntoView?.();
+    };
     const link = bar.querySelector('a[href="#ctResult"]');
     if (link) link.onclick = e => { e.preventDefault(); result.focus(); result.scrollIntoView(); };
     const replyLink = bar.querySelector('a[data-primary-action="reply"]');

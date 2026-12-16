@@ -122,4 +122,133 @@ func TestDeliverableMatchingAndDirectives(t *testing.T) {
 	if !slices.Equal(ExtractExplicitFormatIntents("导出 CSV 与 Excel 报表"), []string{"csv", "xlsx"}) {
 		t.Fatalf("unexpected format intents: %v", ExtractExplicitFormatIntents("导出 CSV 与 Excel 报表"))
 	}
+
+	// E3b: Chinese comma, English comma, enumeration comma, "和", and newline bullet list.
+	if got := ExtractExpectedOutputFiles("请生成 销售报表.csv，汇总表.csv", nil); !slices.Equal(got, []string{"销售报表.csv", "汇总表.csv"}) {
+		t.Fatalf("E3b chinese comma got %v", got)
+	}
+	if got := ExtractExpectedOutputFiles("请生成 销售报表.csv，old.csv 仅供参考", nil); !slices.Equal(got, []string{"销售报表.csv"}) {
+		t.Fatalf("E3b trailing reference must be excluded, got %v", got)
+	}
+	if got := ExtractExpectedOutputFiles("请生成 a.csv、b.csv 和 c.csv", nil); !slices.Equal(got, []string{"a.csv", "b.csv", "c.csv"}) {
+		t.Fatalf("E3b multi sep got %v", got)
+	}
+	if got := ExtractExpectedOutputFiles("请生成：\n- a.csv\n- b.csv\n\n参考 note.csv", nil); !slices.Equal(got, []string{"a.csv", "b.csv"}) {
+		t.Fatalf("E3b bullet list got %v", got)
+	}
+
+	// E3c: Quoted/book-titled filenames with internal spaces and embedded verbs.
+	for _, txt := range []string{
+		"请生成「销售 报表.csv」",
+		"请生成《销售 报表.csv》",
+		"请生成 `销售 报表.csv`",
+		`请生成 "销售 报表.csv"`,
+	} {
+		if got := ExtractExpectedOutputFiles(txt, nil); !slices.Equal(got, []string{"销售 报表.csv"}) {
+			t.Fatalf("E3c %q got %v", txt, got)
+		}
+	}
+
+	// E3d: Filenames with year and embedded verb (spaced and adjacent).
+	if got := ExtractExpectedOutputFiles("请生成 2026年新增客户.csv", nil); !slices.Equal(got, []string{"2026年新增客户.csv"}) {
+		t.Fatalf("E3d spaced got %v", got)
+	}
+	if got := ExtractExpectedOutputFiles("请生成2026年新增客户.csv", nil); !slices.Equal(got, []string{"2026年新增客户.csv"}) {
+		t.Fatalf("E3d adjacent got %v", got)
+	}
+
+	// E3e: Rename single file (Chinese and English).
+	ren := ParseDeliverableDirective("只将 billing.csv 重命名为 income.csv", nil)
+	if ren.ReplaceAll || !slices.Equal(ren.ReplacedFiles, []string{"billing.csv"}) || !slices.Equal(ren.ExpectedFiles, []string{"income.csv"}) {
+		t.Fatalf("E3e directive unexpected: %+v", ren)
+	}
+	if got := ApplyDeliverableDirective([]string{"billing.csv"}, ren); !slices.Equal(got, []string{"income.csv"}) {
+		t.Fatalf("E3e apply got %v", got)
+	}
+	renEn := ParseDeliverableDirective("rename billing.csv to income.csv", nil)
+	if got := ApplyDeliverableDirective([]string{"billing.csv", "summary.csv"}, renEn); !slices.Equal(got, []string{"summary.csv", "income.csv"}) {
+		t.Fatalf("E3e en apply got %v", got)
+	}
+
+	// E3f: Replace 1 of 2 retaining summary.csv (and implicit retention on targeted replace).
+	part := ParseDeliverableDirective("把 billing.csv 替换为 income.json，明确保留 summary.csv", nil)
+	if part.ReplaceAll || !slices.Equal(part.RetainedFiles, []string{"summary.csv"}) {
+		t.Fatalf("E3f directive unexpected: %+v", part)
+	}
+	if got := ApplyDeliverableDirective([]string{"billing.csv", "summary.csv"}, part); !EqualDeliverableSets(got, []string{"income.json", "summary.csv"}) {
+		t.Fatalf("E3f apply got %v", got)
+	}
+	partImpl := ParseDeliverableDirective("把 billing.csv 替换为 income.json", nil)
+	if got := ApplyDeliverableDirective([]string{"billing.csv", "summary.csv"}, partImpl); !EqualDeliverableSets(got, []string{"income.json", "summary.csv"}) {
+		t.Fatalf("E3f implicit retain got %v", got)
+	}
+}
+
+func TestValidateDeliverables(t *testing.T) {
+	base := DeliverableContract{ExpectedFiles: []string{"plain1.csv"}}
+	pureDir := ParseDeliverableDirective("请改成 JSON，只接受 JSON，不再交付 CSV。", nil)
+	cPure := ApplyDeliverableContract(base, pureDir, "follow_up", 2)
+	if len(cPure.ExpectedFiles) != 0 || !slices.Equal(cPure.OnlyExts, []string{"json"}) || !slices.Equal(cPure.ForbiddenExts, []string{"csv"}) {
+		t.Fatalf("unexpected pure contract: %+v", cPure)
+	}
+	// Only CSV updated -> blocked (missing JSON + violating CSV).
+	_, viol, issues := ValidateDeliverables(cPure, []DeliverableFile{{Path: "plain1.csv", Change: "modified"}}, nil)
+	if !slices.Equal(viol, []string{"plain1.csv"}) || len(issues) < 2 {
+		t.Fatalf("expected csv violation + missing json, viol=%v issues=%v", viol, issues)
+	}
+	// Only source/test/config files -> no violation, still missing JSON deliverable.
+	_, viol, issues = ValidateDeliverables(cPure, []DeliverableFile{
+		{Path: "export.py", Change: "added"},
+		{Path: "test_export.py", Change: "added"},
+		{Path: "package.json", Change: "modified"},
+		{Path: "README.md", Change: "modified"},
+	}, nil)
+	if len(viol) != 0 || len(issues) != 1 {
+		t.Fatalf("expected only missing json issue, viol=%v issues=%v", viol, issues)
+	}
+	// JSON + source/test + deleted CSV + uploaded CSV input -> passes.
+	miss, viol, issues := ValidateDeliverables(cPure, []DeliverableFile{
+		{Path: "output.json", Change: "added"},
+		{Path: "export.py", Change: "added"},
+		{Path: "test_export.py", Change: "added"},
+		{Path: "plain1.csv", Change: "deleted"},
+		{Path: "raw.csv", Change: "added"},
+	}, []string{".webuddy/topics/t/sources/raw.csv"})
+	if len(miss) != 0 || len(viol) != 0 || len(issues) != 0 {
+		t.Fatalf("expected pass, miss=%v viol=%v issues=%v", miss, viol, issues)
+	}
+
+	// Named replacement + updated forbidden CSV -> blocked.
+	bothDir := ParseDeliverableDirective("交付物替换为 plainboth.json，只接受 JSON，不再交付 CSV。", nil)
+	cBoth := ApplyDeliverableContract(DeliverableContract{ExpectedFiles: []string{"plainboth.csv"}}, bothDir, "follow_up", 2)
+	miss, viol, issues = ValidateDeliverables(cBoth, []DeliverableFile{
+		{Path: "plainboth.json", Change: "added"},
+		{Path: "plainboth.csv", Change: "modified"},
+	}, nil)
+	if len(miss) != 0 || !slices.Equal(viol, []string{"plainboth.csv"}) || len(issues) == 0 {
+		t.Fatalf("expected plainboth.csv violation, miss=%v viol=%v issues=%v", miss, viol, issues)
+	}
+
+	// Rename contract: deleted old file allowed, modified old file flagged.
+	cRen := ApplyDeliverableContract(DeliverableContract{ExpectedFiles: []string{"billing.csv"}}, ParseDeliverableDirective("只将 billing.csv 重命名为 income.csv", nil), "follow_up", 2)
+	miss, viol, issues = ValidateDeliverables(cRen, []DeliverableFile{
+		{Path: "billing.csv", Change: "deleted"},
+		{Path: "income.csv", Change: "added"},
+	}, nil)
+	if len(miss) != 0 || len(viol) != 0 || len(issues) != 0 {
+		t.Fatalf("expected rename pass, miss=%v viol=%v issues=%v", miss, viol, issues)
+	}
+	miss, viol, _ = ValidateDeliverables(cRen, []DeliverableFile{{Path: "billing.csv", Change: "modified"}}, nil)
+	if !slices.Equal(miss, []string{"income.csv"}) || !slices.Equal(viol, []string{"billing.csv"}) {
+		t.Fatalf("expected rename violation, miss=%v viol=%v", miss, viol)
+	}
+
+	// Switching format back clears previous contradiction.
+	cBack := ApplyDeliverableContract(cPure, ParseDeliverableDirective("改回 billing.csv，不再交付 JSON", nil), "follow_up", 3)
+	if !slices.Equal(cBack.ExpectedFiles, []string{"billing.csv"}) || len(cBack.OnlyExts) != 0 || !slices.Equal(cBack.ForbiddenExts, []string{"json"}) {
+		t.Fatalf("unexpected switch-back contract: %+v", cBack)
+	}
+	if !EqualDeliverableContracts(DeliverableContract{ExpectedFiles: []string{"a.csv", "./b.json"}}, DeliverableContract{ExpectedFiles: []string{"B.json", "a.csv"}, Source: "doc", ContextVersion: 5}) {
+		t.Fatal("expected contracts with same rules to be equal")
+	}
 }

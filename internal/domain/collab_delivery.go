@@ -73,6 +73,8 @@ type DeliveryCandidate struct {
 	HasDecisionRevision      bool               `json:"hasDecisionRevision,omitempty"`
 	DeliveryKind             string             `json:"deliveryKind,omitempty"` // "" | artifact | text_answer
 	MissingFiles             []string           `json:"missingFiles,omitempty"`
+	ViolatingFiles           []string           `json:"violatingFiles,omitempty"`
+	DeliverableIssues        []string           `json:"deliverableIssues,omitempty"`
 	BaselineCommit           string             `json:"baselineCommit,omitempty"`
 	SourceKind               string             `json:"sourceKind,omitempty"` // loop_verified | pty | manual
 	EvidenceComplete         bool               `json:"evidenceComplete,omitempty"`

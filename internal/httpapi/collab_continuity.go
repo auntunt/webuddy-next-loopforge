@@ -331,7 +331,21 @@ func (h *collabHandlers) eligibleDispatchDevices(c *gin.Context, t domain.Collab
 	return ownedCapable, ownedOnline, otherOnline
 }
 
+func (h *collabHandlers) canHandoffTopic(c *gin.Context, t domain.CollabTopic) bool {
+	if c == nil || !authRequired() || strings.TrimSpace(t.ProjectID) == "" {
+		return true
+	}
+	u, ok := h.requestUser(c.Request, true)
+	if !ok || u == nil {
+		return false
+	}
+	return h.isPlatformAdmin(c.Request) || h.projectWriterAllowed(c, t.ProjectID, u.ID)
+}
+
 func (h *collabHandlers) enrichTopicDetail(c *gin.Context, t domain.CollabTopic, entries []domain.CollabEntry, resp gin.H) {
+	if h.repo != nil {
+		releaseTimedOutHandoff(h.repo, t)
+	}
 	if li := h.linkedIssueSummary(t); li != nil {
 		resp["linkedIssue"] = li
 	}
@@ -353,6 +367,7 @@ func (h *collabHandlers) enrichTopicDetail(c *gin.Context, t domain.CollabTopic,
 			avail = append(avail, otherOnline...)
 		}
 		resp["availableDevices"] = avail
+		resp["canHandoff"] = h.canHandoffTopic(c, t)
 	}
 	if t.ExecutorDeviceID != "" {
 		if dev, ok, err := h.repo.GetCollabDevice(t.ExecutorDeviceID); err == nil && ok {
@@ -375,7 +390,7 @@ func (h *collabHandlers) enrichTopicDetail(c *gin.Context, t domain.CollabTopic,
 
 func isActiveCollabRun(status string) bool {
 	switch strings.ToLower(strings.TrimSpace(status)) {
-	case "queued", "queued_for_device", "running", "verifying":
+	case "queued", "queued_for_device", "stopping_old_device", "running", "verifying":
 		return true
 	}
 	return false
@@ -540,9 +555,10 @@ type frozenCollabContext struct {
 	Conflicts          []domain.CollabRuleConflict `json:"conflicts"`
 	RulesMarkdown      string                      `json:"rulesMarkdown"`
 	BasePromptMarkdown string                      `json:"basePromptMarkdown"`
-	PromptMarkdown     string                      `json:"promptMarkdown"`
-	ExpectedFiles      []string                    `json:"expectedFiles,omitempty"`
-	VerifyCmd          string                      `json:"verifyCmd,omitempty"`
+	PromptMarkdown      string                      `json:"promptMarkdown"`
+	ExpectedFiles       []string                    `json:"expectedFiles,omitempty"`
+	DeliverableContract domain.DeliverableContract  `json:"deliverableContract"`
+	VerifyCmd           string                      `json:"verifyCmd,omitempty"`
 	MaxAttempts        int                         `json:"maxAttempts,omitempty"`
 	MaxDurationSec     int                         `json:"maxDurationSec,omitempty"`
 	SnapshotHash       string                      `json:"snapshotHash"`
@@ -564,28 +580,97 @@ func topicSourceExcludeNames(sources []domain.CollabSource) []string {
 	return exclude
 }
 
-func topicExpectedFiles(t domain.CollabTopic, sources []domain.CollabSource) []string {
-	goal := strings.TrimSpace(t.Title + "\n" + t.DocMarkdown + "\n" + t.AcceptanceCriteria)
-	return domain.ExtractExpectedOutputFiles(goal, topicSourceExcludeNames(sources))
+func nonNilStrings(in []string) []string {
+	if len(in) == 0 {
+		return []string{}
+	}
+	return slices.Clone(in)
 }
 
-func effectiveTopicExpectedFiles(t domain.CollabTopic, entries []domain.CollabEntry, sources []domain.CollabSource) ([]string, bool) {
+func applyContractMeta(m map[string]any, c domain.DeliverableContract) {
+	c = c.Normalize()
+	m["expectedFiles"] = nonNilStrings(c.ExpectedFiles)
+	m["hasExpectedFiles"] = true
+	m["onlyExts"] = nonNilStrings(c.OnlyExts)
+	m["forbiddenFiles"] = nonNilStrings(c.ForbiddenFiles)
+	m["forbiddenExts"] = nonNilStrings(c.ForbiddenExts)
+}
+
+func appendUniqueFold(dst []string, items ...string) []string {
+	for _, it := range items {
+		trimmed := strings.TrimSpace(it)
+		if trimmed == "" {
+			continue
+		}
+		dup := false
+		for _, cur := range dst {
+			if strings.EqualFold(strings.TrimSpace(cur), trimmed) {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			dst = append(dst, trimmed)
+		}
+	}
+	return dst
+}
+
+func formatUpperExts(exts []string) string {
+	out := make([]string, 0, len(exts))
+	for _, e := range exts {
+		if u := strings.ToUpper(strings.TrimSpace(e)); u != "" && !slices.Contains(out, u) {
+			out = append(out, u)
+		}
+	}
+	return strings.Join(out, " / ")
+}
+
+func topicDeliverableContract(t domain.CollabTopic, sources []domain.CollabSource) domain.DeliverableContract {
+	goal := strings.TrimSpace(t.Title + "\n" + t.DocMarkdown + "\n" + t.AcceptanceCriteria)
+	d := domain.ParseDeliverableDirective(goal, topicSourceExcludeNames(sources))
+	return domain.ApplyDeliverableContract(domain.DeliverableContract{}, d, "topic", max(1, t.ContextVersion))
+}
+
+func topicExpectedFiles(t domain.CollabTopic, sources []domain.CollabSource) []string {
+	return topicDeliverableContract(t, sources).ExpectedFiles
+}
+
+func effectiveTopicDeliverableContract(t domain.CollabTopic, entries []domain.CollabEntry, sources []domain.CollabSource) (domain.DeliverableContract, bool) {
+	base := topicDeliverableContract(t, sources)
+	baseKey := base.ContractKey()
 	curCV := max(1, t.ContextVersion)
 	for i := len(entries) - 1; i >= 0; i-- {
 		raw := strings.TrimSpace(entries[i].MetaJSON)
-		if raw == "" || !strings.Contains(raw, "hasExpectedFiles") {
+		if raw == "" || (!strings.Contains(raw, "hasDeliverableContract") && !strings.Contains(raw, "hasExpectedFiles")) {
 			continue
 		}
 		var m struct {
-			HasExpectedFiles bool     `json:"hasExpectedFiles"`
-			ExpectedFiles    []string `json:"expectedFiles"`
-			ContextVersion   int      `json:"contextVersion"`
+			HasDeliverableContract bool                       `json:"hasDeliverableContract"`
+			DeliverableContract    domain.DeliverableContract `json:"deliverableContract"`
+			BaseContractKey        string                     `json:"baseContractKey"`
+			HasExpectedFiles       bool                       `json:"hasExpectedFiles"`
+			ExpectedFiles          []string                   `json:"expectedFiles"`
+			ContextVersion         int                        `json:"contextVersion"`
 		}
-		if json.Unmarshal([]byte(raw), &m) == nil && m.HasExpectedFiles && m.ContextVersion >= curCV {
-			return slices.Clone(m.ExpectedFiles), true
+		if json.Unmarshal([]byte(raw), &m) != nil {
+			continue
+		}
+		if m.HasDeliverableContract {
+			if m.BaseContractKey == baseKey || (m.BaseContractKey == "" && m.ContextVersion >= curCV) {
+				return m.DeliverableContract.Normalize(), true
+			}
+			continue
+		}
+		if m.HasExpectedFiles && m.BaseContractKey == "" && m.ContextVersion >= curCV {
+			return domain.DeliverableContract{
+				ExpectedFiles:  slices.Clone(m.ExpectedFiles),
+				Source:         "legacy",
+				ContextVersion: m.ContextVersion,
+			}.Normalize(), true
 		}
 	}
-	return topicExpectedFiles(t, sources), false
+	return base, false
 }
 
 func (h *collabHandlers) buildFrozenContext(t domain.CollabTopic, entries []domain.CollabEntry, sources []domain.CollabSource, extraInstruction string) frozenCollabContext {
@@ -602,8 +687,9 @@ func (h *collabHandlers) buildFrozenContext(t domain.CollabTopic, entries []doma
 	if strings.TrimSpace(t.AcceptanceCriteria) != "" {
 		fmt.Fprintf(&head, "\n## 验收条件\n%s\n", strings.TrimSpace(t.AcceptanceCriteria))
 	}
-	expectedFiles, expectedOverridden := effectiveTopicExpectedFiles(t, entries, sources)
-	if expectedOverridden {
+	contract, contractOverridden := effectiveTopicDeliverableContract(t, entries, sources)
+	expectedFiles := contract.ExpectedFiles
+	if contractOverridden {
 		head.WriteString("\n## 本轮生效交付目标（已按最新修改要求更新，替代冲突旧目标）\n")
 		if len(expectedFiles) == 0 {
 			head.WriteString("- 原先指定的冲突旧文件已取消，请严格按最新修改要求交付。\n")
@@ -611,6 +697,15 @@ func (h *collabHandlers) buildFrozenContext(t domain.CollabTopic, entries []doma
 			for _, ef := range expectedFiles {
 				fmt.Fprintf(&head, "- `%s`\n", ef)
 			}
+		}
+		if len(contract.OnlyExts) > 0 {
+			fmt.Fprintf(&head, "- 仅允许交付格式：%s（请勿在本轮额外输出或修改其他格式的业务交付文件）\n", formatUpperExts(contract.OnlyExts))
+		}
+		if len(contract.ForbiddenExts) > 0 {
+			fmt.Fprintf(&head, "- 禁止交付格式：%s\n", formatUpperExts(contract.ForbiddenExts))
+		}
+		if len(contract.ForbiddenFiles) > 0 {
+			fmt.Fprintf(&head, "- 禁止交付文件：%s\n", strings.Join(contract.ForbiddenFiles, "、"))
 		}
 	}
 	var tail strings.Builder
@@ -660,9 +755,10 @@ func (h *collabHandlers) buildFrozenContext(t domain.CollabTopic, entries []doma
 		Conflicts:          conflicts,
 		RulesMarkdown:      rulesSection,
 		BasePromptMarkdown: basePrompt,
-		PromptMarkdown:     prompt,
-		ExpectedFiles:      expectedFiles,
-		VerifyCmd:          t.VerifyCmd,
+		PromptMarkdown:      prompt,
+		ExpectedFiles:       expectedFiles,
+		DeliverableContract: contract,
+		VerifyCmd:           t.VerifyCmd,
 		MaxAttempts:        t.MaxAttempts,
 		MaxDurationSec:     t.MaxDurationSec,
 		SnapshotHash:       hex.EncodeToString(sum[:8]),
@@ -950,7 +1046,28 @@ func (h *collabHandlers) ackCommand(c *gin.Context) {
 		if in.Status == "applied" {
 			if run, rOK, _ := tx.LatestCollabDispatchRun(t.ID); rOK {
 				if cur.Kind == "cancel" {
-					run.Status, run.Verdict = "cancelled", "cancelled"
+					var cm struct {
+						HandoffCancel     bool   `json:"handoffCancel"`
+						ActivateCommandID string `json:"activateCommandId"`
+						NewRound          int    `json:"newRound"`
+					}
+					_ = json.Unmarshal([]byte(cur.MetaJSON), &cm)
+					if cm.HandoffCancel || (fresh.ExecutorDeviceID != "" && cur.TargetDeviceID != fresh.ExecutorDeviceID) {
+						if cm.NewRound == 0 || fresh.ActiveRound == 0 || cm.NewRound == fresh.ActiveRound {
+							promoted, _ := promoteAwaitingHandoffCommands(tx, t.ID, fresh.ExecutorDeviceID, "")
+							if run.Status == "stopping_old_device" && (run.TargetDevice == "" || run.TargetDevice == fresh.ExecutorDeviceID) {
+								nextSt := nextQueuedRunStatus(tx, fresh.ExecutorDeviceID)
+								run.Status, run.Verdict = nextSt, nextSt
+								_, _ = tx.UpdateCollabDispatchRun(run)
+								if promoted > 0 {
+									appendHandoffReleasedNote(tx, t.ID, cur.ID, dev, fresh)
+								}
+							}
+						}
+						run = domain.CollabDispatchRun{}
+					} else {
+						run.Status, run.Verdict = "cancelled", "cancelled"
+					}
 				} else if cur.Kind == "continue" && !isActiveCollabRun(run.Status) {
 					nextRound := max(run.Round, cur.TargetRound) + 1
 					if nextRound > fresh.ActiveRound {
@@ -1411,7 +1528,7 @@ func (h *collabHandlers) dispatchTopic(c *gin.Context) {
 		if err := tx.SaveCollabTopicMetadata(fresh); err != nil {
 			return err
 		}
-		meta, _ := json.Marshal(map[string]any{
+		metaMap := map[string]any{
 			"contextVersion":      frozen.ContextVersion,
 			"decisionRevision":    frozen.DecisionRevision,
 			"hasDecisionRevision": true,
@@ -1422,14 +1539,14 @@ func (h *collabHandlers) dispatchTopic(c *gin.Context) {
 			"basePromptMarkdown":  frozen.BasePromptMarkdown,
 			"verifyCmd":           fresh.VerifyCmd,
 			"hasVerifyCmd":        true,
-			"expectedFiles":       frozen.ExpectedFiles,
-			"hasExpectedFiles":    true,
 			"maxAttempts":         fresh.MaxAttempts,
 			"maxDurationSec":      fresh.MaxDurationSec,
 			"round":               fresh.ActiveRound,
 			"runId":               run.ID,
 			"linkedIssueId":       fresh.LinkedIssueID,
-		})
+		}
+		applyContractMeta(metaMap, frozen.DeliverableContract)
+		meta, _ := json.Marshal(metaMap)
 		cmd = domain.CollabCommand{
 			ID:              "cmd_" + uuid.NewString(),
 			TopicID:         t.ID,
@@ -1605,26 +1722,31 @@ func (h *collabHandlers) followUpTopic(c *gin.Context) {
 		}
 		entries, _ := tx.ListCollabEntries(t.ID)
 		sources, _ := tx.ListCollabSources(t.ID)
-		prevExpected, _ := effectiveTopicExpectedFiles(fresh, entries, sources)
+		baseContract := topicDeliverableContract(fresh, sources)
+		prevContract, _ := effectiveTopicDeliverableContract(fresh, entries, sources)
 		directive := domain.ParseDeliverableDirective(feedback, topicSourceExcludeNames(sources))
 		if directive.Conflict != "" {
 			return &deliveryError{status: 409, code: "deliverable_conflict", message: directive.Conflict}
 		}
-		nextExpected := domain.ApplyDeliverableDirective(prevExpected, directive)
-		expectedChanged := !domain.EqualDeliverableSets(prevExpected, nextExpected)
-		if expectedChanged {
+		nextContract := domain.ApplyDeliverableContract(prevContract, directive, "follow_up", max(1, fresh.ContextVersion))
+		contractChanged := !domain.EqualDeliverableContracts(prevContract, nextContract)
+		if contractChanged {
 			if fresh.ContextVersion <= 0 {
 				fresh.ContextVersion = 1
 			}
 			fresh.ContextVersion++
-			if domain.VerifyCmdReferencesObsoleteTarget(fresh.VerifyCmd, prevExpected, nextExpected, directive) {
+			nextContract.ContextVersion = fresh.ContextVersion
+			if domain.VerifyCmdReferencesObsoleteTarget(fresh.VerifyCmd, prevContract.ExpectedFiles, nextContract.ExpectedFiles, directive) {
 				fresh.VerifyCmd = ""
 			}
 		}
 		entryMetaMap := map[string]any{"loopFeedback": reqID, "queuedCommand": true}
-		if expectedChanged {
+		if contractChanged {
+			entryMetaMap["hasDeliverableContract"] = true
+			entryMetaMap["deliverableContract"] = nextContract
+			entryMetaMap["baseContractKey"] = baseContract.ContractKey()
 			entryMetaMap["hasExpectedFiles"] = true
-			entryMetaMap["expectedFiles"] = nextExpected
+			entryMetaMap["expectedFiles"] = nonNilStrings(nextContract.ExpectedFiles)
 			entryMetaMap["contextVersion"] = fresh.ContextVersion
 			entryMetaMap["deliverableDirective"] = directive
 		}
@@ -1651,7 +1773,7 @@ func (h *collabHandlers) followUpTopic(c *gin.Context) {
 		rulesMarkdown := strings.TrimSpace(formatCollabRulesSection(rules, conflicts))
 		frozenFollow := h.buildFrozenContext(fresh, entriesWithFollow, sources, "")
 		basePrompt := frozenFollow.BasePromptMarkdown
-		cmdMeta, _ := json.Marshal(map[string]any{
+		cmdMetaMap := map[string]any{
 			"contextVersion":      max(1, fresh.ContextVersion),
 			"decisionRevision":    frozenFollow.DecisionRevision,
 			"hasDecisionRevision": true,
@@ -1661,11 +1783,11 @@ func (h *collabHandlers) followUpTopic(c *gin.Context) {
 			"basePromptMarkdown":  basePrompt,
 			"verifyCmd":           fresh.VerifyCmd,
 			"hasVerifyCmd":        true,
-			"expectedFiles":       frozenFollow.ExpectedFiles,
-			"hasExpectedFiles":    true,
 			"maxAttempts":         fresh.MaxAttempts,
 			"maxDurationSec":      fresh.MaxDurationSec,
-		})
+		}
+		applyContractMeta(cmdMetaMap, frozenFollow.DeliverableContract)
+		cmdMeta, _ := json.Marshal(cmdMetaMap)
 		cmd = domain.CollabCommand{
 			ID:              "cmd_" + uuid.NewString(),
 			TopicID:         t.ID,
@@ -1827,14 +1949,15 @@ func (h *collabHandlers) replyQuestion(c *gin.Context) {
 		}
 		now := time.Now().UTC()
 		sources, _ := tx.ListCollabSources(t.ID)
-		prevReplyExpected, _ := effectiveTopicExpectedFiles(fresh, entries, sources)
+		baseReplyContract := topicDeliverableContract(fresh, sources)
+		prevReplyContract, _ := effectiveTopicDeliverableContract(fresh, entries, sources)
 		replyDir := domain.ParseDeliverableDirective(reply, topicSourceExcludeNames(sources))
 		if replyDir.Conflict != "" {
 			return &deliveryError{status: 409, code: "deliverable_conflict", message: replyDir.Conflict}
 		}
-		nextReplyExpected := domain.ApplyDeliverableDirective(prevReplyExpected, replyDir)
-		replyExpectedChanged := !domain.EqualDeliverableSets(prevReplyExpected, nextReplyExpected)
-		if replyExpectedChanged && domain.VerifyCmdReferencesObsoleteTarget(fresh.VerifyCmd, prevReplyExpected, nextReplyExpected, replyDir) {
+		nextReplyContract := domain.ApplyDeliverableContract(prevReplyContract, replyDir, "reply", max(1, fresh.ContextVersion))
+		replyContractChanged := !domain.EqualDeliverableContracts(prevReplyContract, nextReplyContract)
+		if replyContractChanged && domain.VerifyCmdReferencesObsoleteTarget(fresh.VerifyCmd, prevReplyContract.ExpectedFiles, nextReplyContract.ExpectedFiles, replyDir) {
 			fresh.VerifyCmd = ""
 			_ = tx.SaveCollabTopicMetadata(fresh)
 		}
@@ -1845,9 +1968,12 @@ func (h *collabHandlers) replyQuestion(c *gin.Context) {
 			"isSingleTaskDecision": true,
 			"isProjectRule":        false,
 		}
-		if replyExpectedChanged {
+		if replyContractChanged {
+			replyMetaMap["hasDeliverableContract"] = true
+			replyMetaMap["deliverableContract"] = nextReplyContract
+			replyMetaMap["baseContractKey"] = baseReplyContract.ContractKey()
 			replyMetaMap["hasExpectedFiles"] = true
-			replyMetaMap["expectedFiles"] = nextReplyExpected
+			replyMetaMap["expectedFiles"] = nonNilStrings(nextReplyContract.ExpectedFiles)
 			replyMetaMap["contextVersion"] = max(1, fresh.ContextVersion)
 		}
 		replyMeta, _ := json.Marshal(replyMetaMap)
@@ -1871,7 +1997,7 @@ func (h *collabHandlers) replyQuestion(c *gin.Context) {
 		rules, conflicts := h.resolveEffectiveRules(fresh, reply, 5)
 		rulesMarkdown := strings.TrimSpace(formatCollabRulesSection(rules, conflicts))
 		frozenReply := h.buildFrozenContext(fresh, entriesWithReply, sources, "")
-		cmdMeta, _ := json.Marshal(map[string]any{
+		cmdMetaMap := map[string]any{
 			"contextVersion":      max(1, fresh.ContextVersion),
 			"decisionRevision":    frozenReply.DecisionRevision,
 			"hasDecisionRevision": true,
@@ -1883,9 +2009,9 @@ func (h *collabHandlers) replyQuestion(c *gin.Context) {
 			"prompt":              q.Prompt,
 			"verifyCmd":           fresh.VerifyCmd,
 			"hasVerifyCmd":        true,
-			"expectedFiles":       frozenReply.ExpectedFiles,
-			"hasExpectedFiles":    true,
-		})
+		}
+		applyContractMeta(cmdMetaMap, frozenReply.DeliverableContract)
+		cmdMeta, _ := json.Marshal(cmdMetaMap)
 		cmd = domain.CollabCommand{
 			ID:              "cmd_" + uuid.NewString(),
 			TopicID:         t.ID,
@@ -1963,8 +2089,7 @@ func mergeCommandRuleMeta(raw string, frozen frozenCollabContext) string {
 	m["basePromptMarkdown"] = applyCommandHandoffNotice(raw, frozen.BasePromptMarkdown)
 	m["verifyCmd"] = frozen.VerifyCmd
 	m["hasVerifyCmd"] = true
-	m["expectedFiles"] = frozen.ExpectedFiles
-	m["hasExpectedFiles"] = true
+	applyContractMeta(m, frozen.DeliverableContract)
 	m["maxAttempts"] = frozen.MaxAttempts
 	m["maxDurationSec"] = frozen.MaxDurationSec
 	out, err := json.Marshal(m)
@@ -2017,6 +2142,7 @@ func (h *collabHandlers) handoffTopic(c *gin.Context) {
 	var in struct {
 		TargetDeviceID string `json:"targetDeviceId"`
 		Reason         string `json:"reason"`
+		ForceImmediate bool   `json:"forceImmediate"`
 	}
 	if err := c.ShouldBindJSON(&in); err != nil {
 		collabError(c, 400, err)
@@ -2049,6 +2175,8 @@ func (h *collabHandlers) handoffTopic(c *gin.Context) {
 	var updated domain.CollabTopic
 	var reassigned []domain.CollabCommand
 	mayHavePartialProgress := false
+	awaitingStop := false
+	handoffState := "handed_off"
 	err = withCollabWrite(h.repo, t, func(tx *repo.Store, fresh domain.CollabTopic) error {
 		oldDev := fresh.ExecutorDeviceID
 		entries, _ := tx.ListCollabEntries(t.ID)
@@ -2056,13 +2184,54 @@ func (h *collabHandlers) handoffTopic(c *gin.Context) {
 		frozen := h.buildFrozenContext(fresh, entries, sources, "")
 		allCmds, _ := tx.ListCollabCommands(t.ID, 50)
 		var pending []domain.CollabCommand
+		hadClaimedCmd := false
 		for _, cm := range allCmds {
 			if (cm.Status == "queued" || cm.Status == "claimed") && cm.TargetDeviceID != dev.ID {
 				pending = append(pending, cm)
+				if cm.Status == "claimed" && cm.Kind != "cancel" && oldDev != "" && cm.TargetDeviceID == oldDev {
+					hadClaimedCmd = true
+				}
 			}
 		}
 		latest, hasLatest, _ := tx.LatestCollabDispatchRun(t.ID)
+		if oldDev == dev.ID && hasLatest && latest.Status == "stopping_old_device" {
+			if in.ForceImmediate || shouldReleaseHandoffWait(tx, allCmds) {
+				promoted, _ := promoteAwaitingHandoffCommands(tx, t.ID, dev.ID, "")
+				nextSt := nextQueuedRunStatus(tx, dev.ID)
+				latest.Status, latest.Verdict = nextSt, nextSt
+				_, _ = tx.UpdateCollabDispatchRun(latest)
+				if promoted > 0 {
+					for _, cm := range allCmds {
+						if cm.Status == "awaiting_stop" && cm.TargetDeviceID == dev.ID {
+							cm.Status = "queued"
+							reassigned = append(reassigned, cm)
+						}
+					}
+				}
+				handoffState = "handed_off"
+			} else {
+				awaitingStop = true
+				handoffState = "stopping_old_device"
+			}
+			updated = fresh
+			return nil
+		}
 		if oldDev != "" && oldDev != dev.ID {
+			oldOnline := false
+			if od, ok, _ := tx.GetCollabDevice(oldDev); ok && od.Status == "online" {
+				oldOnline = true
+			}
+			oldStatus := ""
+			if hasLatest {
+				oldStatus = strings.ToLower(strings.TrimSpace(latest.Status))
+			}
+			oldRunning := hasLatest && (oldStatus == "running" || oldStatus == "verifying")
+			needWaitStop := oldOnline && oldRunning && !in.ForceImmediate
+			needNonBlockingCancel := !needWaitStop && oldOnline && (oldStatus == "waiting_human" || hadClaimedCmd || oldRunning)
+			targetCmdStatus := "queued"
+			if needWaitStop {
+				targetCmdStatus = "awaiting_stop"
+			}
 			if err := tx.SupersedeOtherDeviceCollabCommands(t.ID, dev.ID); err != nil {
 				return err
 			}
@@ -2076,7 +2245,7 @@ func (h *collabHandlers) handoffTopic(c *gin.Context) {
 				newCmd := oldCmd
 				newCmd.ID = "cmd_" + uuid.NewString()
 				newCmd.RequestID = fmt.Sprintf("handoff:%s:%s:r%d", nonEmptyStr(oldCmd.RequestID, oldCmd.ID), dev.ID, fresh.ActiveRound)
-				newCmd.Status = "queued"
+				newCmd.Status = targetCmdStatus
 				newCmd.TargetDeviceID = dev.ID
 				newCmd.TargetRound = handoffTargetRound(oldCmd.Kind, fresh.ActiveRound)
 				newCmd.ClaimedByDeviceID = ""
@@ -2123,8 +2292,6 @@ func (h *collabHandlers) handoffTopic(c *gin.Context) {
 					"basePromptMarkdown":      basePrompt,
 					"verifyCmd":               fresh.VerifyCmd,
 					"hasVerifyCmd":            true,
-					"expectedFiles":           frozen.ExpectedFiles,
-					"hasExpectedFiles":        true,
 					"maxAttempts":             fresh.MaxAttempts,
 					"maxDurationSec":          fresh.MaxDurationSec,
 					"round":                   fresh.ActiveRound,
@@ -2133,6 +2300,7 @@ func (h *collabHandlers) handoffTopic(c *gin.Context) {
 					"handoffFromDevice":       oldDev,
 					"sideEffectCheckRequired": alreadyStarted,
 				}
+				applyContractMeta(metaMap, frozen.DeliverableContract)
 				if handoffNotice != "" {
 					metaMap["handoffNotice"] = handoffNotice
 				}
@@ -2142,7 +2310,7 @@ func (h *collabHandlers) handoffTopic(c *gin.Context) {
 					TopicID:         t.ID,
 					RequestID:       fmt.Sprintf("handoff:run:%s:%s:r%d", nonEmptyStr(latest.ID, t.ID), dev.ID, fresh.ActiveRound),
 					Kind:            "start",
-					Status:          "queued",
+					Status:          targetCmdStatus,
 					TargetDeviceID:  dev.ID,
 					TargetRunID:     latest.ID,
 					TargetRound:     fresh.ActiveRound,
@@ -2156,6 +2324,40 @@ func (h *collabHandlers) handoffTopic(c *gin.Context) {
 					return cErr
 				}
 				reassigned = append(reassigned, created)
+			}
+			// Enqueue cancel AFTER SupersedeOtherDeviceCollabCommands so it is never immediately superseded.
+			if needWaitStop || needNonBlockingCancel {
+				cancelMeta := map[string]any{
+					"handoffCancel":   true,
+					"supersededRound": prevRound,
+					"newDeviceId":     dev.ID,
+					"newRound":        fresh.ActiveRound,
+				}
+				if needWaitStop && len(reassigned) > 0 {
+					cancelMeta["activateCommandId"] = reassigned[0].ID
+				}
+				cancelMetaRaw, _ := json.Marshal(cancelMeta)
+				if _, cErr := tx.CreateCollabCommand(domain.CollabCommand{
+					ID:              "cmd_" + uuid.NewString(),
+					TopicID:         t.ID,
+					RequestID:       fmt.Sprintf("handoff-cancel:%s:%s:r%d:to%d", t.ID, oldDev, prevRound, fresh.ActiveRound),
+					Kind:            "cancel",
+					Status:          "queued",
+					TargetDeviceID:  oldDev,
+					TargetRunID:     latest.ID,
+					TargetRound:     prevRound,
+					Tool:            nonEmptyStr(fresh.ExecutorTool, latest.BuilderModel),
+					PayloadMarkdown: fmt.Sprintf("任务已转交至 %s（R%d），请立即停止本机旧轮次执行。", dev.Name, fresh.ActiveRound),
+					MetaJSON:        string(cancelMetaRaw),
+					CreatedBy:       actor,
+					CreatedByUserID: actorUID,
+				}); cErr != nil {
+					return cErr
+				}
+				if needWaitStop && len(reassigned) > 0 {
+					awaitingStop = true
+					handoffState = "stopping_old_device"
+				}
 			}
 		} else if oldDev == "" {
 			if fresh.ActiveRound <= 0 {
@@ -2191,7 +2393,9 @@ func (h *collabHandlers) handoffTopic(c *gin.Context) {
 			latest.LeaseID = ""
 			latest.InstanceID = ""
 			latest.LastError = ""
-			if dev.Status == "online" {
+			if awaitingStop {
+				latest.Status, latest.Verdict = "stopping_old_device", "stopping_old_device"
+			} else if dev.Status == "online" {
 				latest.Status, latest.Verdict = "queued", "queued"
 			} else {
 				latest.Status, latest.Verdict = "queued_for_device", "queued_for_device"
@@ -2201,7 +2405,12 @@ func (h *collabHandlers) handoffTopic(c *gin.Context) {
 		if err := tx.SaveCollabTopicMetadata(fresh); err != nil {
 			return err
 		}
+		noteSummary := fmt.Sprintf("已将执行权转交至 %s", dev.Name)
 		noteBody := fmt.Sprintf("原设备 `%s` 后续迟到的结果将被忽略（新轮次 R%d）。%s", nonEmptyStr(oldDev, "未绑定"), fresh.ActiveRound, strings.TrimSpace(in.Reason))
+		if awaitingStop {
+			noteSummary = fmt.Sprintf("正在停止原设备，待确认后由 %s 接手", dev.Name)
+			noteBody = fmt.Sprintf("已向原设备 `%s` 发送停止指令；确认停止后将自动放行至 %s（R%d）。%s", oldDev, dev.Name, fresh.ActiveRound, strings.TrimSpace(in.Reason))
+		}
 		if mayHavePartialProgress {
 			noteBody += "\n\n注意：原设备已接单执行，接手前请先核对仓库及外部状态，避免重复触发副作用。"
 		}
@@ -2211,7 +2420,7 @@ func (h *collabHandlers) handoffTopic(c *gin.Context) {
 			Kind:         "orchestrator_note",
 			AuthorKind:   "human",
 			AuthorName:   actor,
-			Summary:      fmt.Sprintf("已将执行权转交至 %s", dev.Name),
+			Summary:      noteSummary,
 			BodyMarkdown: noteBody,
 			Items:        []domain.CollabAuditItem{},
 		})
@@ -2225,7 +2434,113 @@ func (h *collabHandlers) handoffTopic(c *gin.Context) {
 	if reassigned == nil {
 		reassigned = []domain.CollabCommand{}
 	}
-	c.JSON(200, gin.H{"ok": true, "topic": updated, "device": dev, "commands": reassigned, "mayHavePartialProgress": mayHavePartialProgress})
+	c.JSON(200, gin.H{"ok": true, "topic": updated, "device": dev, "commands": reassigned, "mayHavePartialProgress": mayHavePartialProgress, "awaitingStop": awaitingStop, "handoffState": handoffState})
+}
+
+func nextQueuedRunStatus(store *repo.Store, deviceID string) string {
+	if strings.TrimSpace(deviceID) != "" {
+		if nd, ok, _ := store.GetCollabDevice(deviceID); ok && nd.Status == "online" {
+			return "queued"
+		}
+	}
+	return "queued_for_device"
+}
+
+func promoteAwaitingHandoffCommands(tx *repo.Store, topicID, targetDeviceID, activateCmdID string) (int, error) {
+	cmds, err := tx.ListCollabCommands(topicID, 50)
+	if err != nil {
+		return 0, err
+	}
+	promoted := 0
+	for _, cm := range cmds {
+		if cm.Status != "awaiting_stop" {
+			continue
+		}
+		if targetDeviceID != "" && cm.TargetDeviceID != targetDeviceID {
+			continue
+		}
+		if activateCmdID != "" && cm.ID != activateCmdID {
+			continue
+		}
+		cm.Status = "queued"
+		if _, uErr := tx.UpdateCollabCommand(cm); uErr == nil {
+			promoted++
+		}
+	}
+	return promoted, nil
+}
+
+func shouldReleaseHandoffWait(store *repo.Store, cmds []domain.CollabCommand) bool {
+	var latestCancel *domain.CollabCommand
+	for i := len(cmds) - 1; i >= 0; i-- {
+		if cmds[i].Kind != "cancel" {
+			continue
+		}
+		var cm struct {
+			HandoffCancel bool `json:"handoffCancel"`
+		}
+		if json.Unmarshal([]byte(cmds[i].MetaJSON), &cm) == nil && cm.HandoffCancel {
+			latestCancel = &cmds[i]
+			break
+		}
+	}
+	if latestCancel == nil || latestCancel.Status == "applied" || latestCancel.Status == "superseded" {
+		return true
+	}
+	if !latestCancel.CreatedAt.IsZero() && time.Since(latestCancel.CreatedAt) > 20*time.Second {
+		return true
+	}
+	if latestCancel.TargetDeviceID != "" {
+		if od, ok, _ := store.GetCollabDevice(latestCancel.TargetDeviceID); !ok || od.Status != "online" {
+			return true
+		}
+	}
+	return false
+}
+
+func releaseTimedOutHandoff(store *repo.Store, t domain.CollabTopic) {
+	latest, ok, err := store.LatestCollabDispatchRun(t.ID)
+	if err != nil || !ok || latest.Status != "stopping_old_device" {
+		return
+	}
+	_ = withCollabWrite(store, t, func(tx *repo.Store, fresh domain.CollabTopic) error {
+		cur, rOK, _ := tx.LatestCollabDispatchRun(t.ID)
+		if !rOK || cur.Status != "stopping_old_device" {
+			return nil
+		}
+		cmds, _ := tx.ListCollabCommands(t.ID, 50)
+		if !shouldReleaseHandoffWait(tx, cmds) {
+			return nil
+		}
+		_, _ = promoteAwaitingHandoffCommands(tx, t.ID, fresh.ExecutorDeviceID, "")
+		nextSt := nextQueuedRunStatus(tx, fresh.ExecutorDeviceID)
+		cur.Status, cur.Verdict = nextSt, nextSt
+		_, _ = tx.UpdateCollabDispatchRun(cur)
+		return nil
+	})
+}
+
+func appendHandoffReleasedNote(tx *repo.Store, topicID, cancelCmdID string, oldDev domain.CollabDevice, fresh domain.CollabTopic) {
+	marker := `"releasedByCancel":"` + cancelCmdID + `"`
+	if entries, err := tx.ListCollabEntries(topicID); err == nil {
+		for _, e := range entries {
+			if strings.Contains(e.MetaJSON, marker) {
+				return
+			}
+		}
+	}
+	noteMeta, _ := json.Marshal(map[string]any{"releasedByCancel": cancelCmdID, "targetDeviceId": fresh.ExecutorDeviceID})
+	_, _ = tx.CreateCollabEntry(domain.CollabEntry{
+		ID:           "ce_" + uuid.NewString(),
+		TopicID:      topicID,
+		Kind:         "orchestrator_note",
+		AuthorKind:   "ai",
+		AuthorName:   "system",
+		Summary:      fmt.Sprintf("%s 已确认停止，已放行至 %s", formatDeviceLabelCN(oldDev.Name), nonEmptyStr(fresh.ExecutorDeviceName, fresh.ExecutorDeviceID)),
+		BodyMarkdown: fmt.Sprintf("原设备 `%s` 已停止旧轮次执行，新执行指令已放行至 `%s`（R%d）。", oldDev.ID, fresh.ExecutorDeviceID, fresh.ActiveRound),
+		MetaJSON:     string(noteMeta),
+		Items:        []domain.CollabAuditItem{},
+	})
 }
 
 type loopEventInput struct {
@@ -2249,6 +2564,8 @@ type loopEventInput struct {
 	CommitOrRef            string                    `json:"commitOrRef"`
 	DeliveryKind           string                    `json:"deliveryKind"`
 	MissingFiles           []string                  `json:"missingFiles"`
+	ViolatingFiles         []string                  `json:"violatingFiles"`
+	DeliverableIssues      []string                  `json:"deliverableIssues"`
 	TargetEnv              string                    `json:"targetEnv"`
 	RequiredTargetEnv      string                    `json:"requiredTargetEnv"`
 	Summary                string                    `json:"summary"`
@@ -2533,39 +2850,34 @@ func (h *collabHandlers) ingestLoopEvent(c *gin.Context) {
 					refChanged = false
 				}
 				hasNonDeletedFile := false
-				actualPaths := make([]string, 0, len(in.Files))
+				dFiles := make([]domain.DeliverableFile, 0, len(in.Files))
 				for _, f := range in.Files {
+					dFiles = append(dFiles, domain.DeliverableFile{Path: f.Path, Change: f.Change})
 					if f.Change == "deleted" || strings.TrimSpace(f.Path) == "" {
 						continue
 					}
 					hasNonDeletedFile = true
-					actualPaths = append(actualPaths, f.Path)
 				}
-				missingFiles := append([]string{}, in.MissingFiles...)
-				missingSeen := map[string]bool{}
-				for _, mf := range missingFiles {
-					missingSeen[strings.ToLower(strings.TrimSpace(mf))] = true
-				}
+				missingFiles := appendUniqueFold(nil, in.MissingFiles...)
+				violatingFiles := appendUniqueFold(nil, in.ViolatingFiles...)
+				deliverableIssues := appendUniqueFold(nil, in.DeliverableIssues...)
 				deliveryKind := strings.TrimSpace(in.DeliveryKind)
 				sourcesForCheck, _ := tx.ListCollabSources(t.ID)
-				expectedFiles, _ := effectiveTopicExpectedFiles(fresh, entries, sourcesForCheck)
-				if deliveryKind != "text_answer" && adoptedCV >= max(1, fresh.ContextVersion) && (in.CommitChanged != nil || baseRef != "" || hasNonDeletedFile || len(expectedFiles) > 0) {
-					for _, mf := range domain.FindMissingDeliverableFiles(expectedFiles, actualPaths) {
-						key := strings.ToLower(strings.TrimSpace(mf))
-						if !missingSeen[key] {
-							missingFiles = append(missingFiles, mf)
-							missingSeen[key] = true
-						}
-					}
+				contract, _ := effectiveTopicDeliverableContract(fresh, entries, sourcesForCheck)
+				if deliveryKind != "text_answer" && adoptedCV >= max(1, fresh.ContextVersion) && (in.CommitChanged != nil || baseRef != "" || hasNonDeletedFile || contract.HasConstraints()) {
+					mf, vf, issues := domain.ValidateDeliverables(contract, dFiles, topicSourceExcludeNames(sourcesForCheck))
+					missingFiles = appendUniqueFold(missingFiles, mf...)
+					violatingFiles = appendUniqueFold(violatingFiles, vf...)
+					deliverableIssues = appendUniqueFold(deliverableIssues, issues...)
 				}
-				if deliveryKind == "text_answer" && (len(expectedFiles) > 0 || domain.LooksLikeNoChangesOutput(in.Summary+"\n"+in.Detail)) {
+				if deliveryKind == "text_answer" && (contract.HasConstraints() || domain.LooksLikeNoChangesOutput(in.Summary+"\n"+in.Detail)) {
 					deliveryKind = "artifact"
 				}
 				hasArtifact := false
 				if deliveryKind == "text_answer" {
 					hasArtifact = strings.TrimSpace(nonEmptyStr(in.Summary, in.Detail)) != ""
 				} else {
-					hasArtifact = (refChanged || hasNonDeletedFile) && len(missingFiles) == 0 && !(!hasNonDeletedFile && !refChanged && domain.LooksLikeNoChangesOutput(in.Summary))
+					hasArtifact = (refChanged || hasNonDeletedFile) && len(missingFiles) == 0 && len(violatingFiles) == 0 && len(deliverableIssues) == 0 && !(!hasNonDeletedFile && !refChanged && domain.LooksLikeNoChangesOutput(in.Summary))
 				}
 				commitRef := ""
 				if refChanged {
@@ -2616,6 +2928,8 @@ func (h *collabHandlers) ingestLoopEvent(c *gin.Context) {
 					HasDecisionRevision:   hasDecRev,
 					DeliveryKind:          deliveryKind,
 					MissingFiles:          missingFiles,
+					ViolatingFiles:        violatingFiles,
+					DeliverableIssues:     deliverableIssues,
 					BaselineCommit:        baseRef,
 					SourceKind:            "loop_verified",
 					EvidenceComplete:      evidenceComplete,
@@ -2664,7 +2978,7 @@ func (h *collabHandlers) ingestLoopEvent(c *gin.Context) {
 					if fresh.ExecutorDeviceID != "" {
 						if _, dup, _ := tx.FindCollabCommandByRequest(t.ID, reverifyReqID); !dup {
 							frozenNext := h.buildFrozenContext(fresh, entries, sourcesForCheck, "")
-							cmdMeta, _ := json.Marshal(map[string]any{
+							cmdMetaMap := map[string]any{
 								"contextVersion":      frozenNext.ContextVersion,
 								"decisionRevision":    frozenNext.DecisionRevision,
 								"hasDecisionRevision": true,
@@ -2674,12 +2988,12 @@ func (h *collabHandlers) ingestLoopEvent(c *gin.Context) {
 								"basePromptMarkdown":  frozenNext.BasePromptMarkdown,
 								"verifyCmd":           fresh.VerifyCmd,
 								"hasVerifyCmd":        true,
-								"expectedFiles":       frozenNext.ExpectedFiles,
-								"hasExpectedFiles":    true,
 								"maxAttempts":         fresh.MaxAttempts,
 								"maxDurationSec":      fresh.MaxDurationSec,
 								"reverifyFor":         cand.ID,
-							})
+							}
+							applyContractMeta(cmdMetaMap, frozenNext.DeliverableContract)
+							cmdMeta, _ := json.Marshal(cmdMetaMap)
 							reverifyPrompt := fmt.Sprintf("上一轮（%s）按旧要求生成，执行期间需求已更新（%s）。请先按最新要求与验证条件核对现有成果；若未满足请继续修改并重新验证。", cand.VersionLabel, reqDrift)
 							_, _ = tx.CreateCollabCommand(domain.CollabCommand{
 								ID:              "cmd_" + uuid.NewString(),
@@ -3051,13 +3365,26 @@ func (h *collabHandlers) inbox(c *gin.Context) {
 		if t.Status == "resolved" {
 			continue
 		}
+		releaseTimedOutHandoff(h.repo, t)
 		entries, err := h.repo.ListCollabEntries(t.ID)
 		if err != nil {
 			continue
 		}
 		sheet, _ := h.buildUnifiedDeliverySheet(t, entries)
 		latest, hasRun, _ := h.repo.LatestCollabDispatchRun(t.ID)
-		cmds, _ := h.repo.ListPendingCollabCommandsForTopics([]string{t.ID})
+		rawCmds, _ := h.repo.ListPendingCollabCommandsForTopics([]string{t.ID})
+		cmds := make([]domain.CollabCommand, 0, len(rawCmds))
+		for _, cm := range rawCmds {
+			if cm.Kind != "cancel" {
+				cmds = append(cmds, cm)
+			}
+		}
+		execOffline := false
+		if t.ExecutorDeviceID != "" {
+			if ed, ok, _ := h.repo.GetCollabDevice(t.ExecutorDeviceID); ok && ed.Status != "online" {
+				execOffline = true
+			}
+		}
 		questions := extractBlockingQuestionsForRound(entries, t.ActiveRound)
 		var openQ *domain.CollabBlockingQuestion
 		for i := len(questions) - 1; i >= 0; i-- {
@@ -3098,9 +3425,18 @@ func (h *collabHandlers) inbox(c *gin.Context) {
 			base.Headline = nonEmptyStr(latest.LastError, formatDeviceLabelCN(t.ExecutorDeviceName)+" 拒绝了任务，请检查并重试")
 			base.PrimaryAction = "查看详情"
 			needsAction = append(needsAction, base)
+		case hasRun && latest.Status == "stopping_old_device":
+			base.Category = "running"
+			base.Headline = "正在停止原设备，尚未接手"
+			base.PrimaryAction = "查看进展"
+			running = append(running, base)
 		case len(cmds) > 0:
 			base.Category = "queued_for_device"
-			base.Headline = fmt.Sprintf("等待执行设备（%s）接收指令", nonEmptyStr(t.ExecutorDeviceName, "未绑定"))
+			if execOffline {
+				base.Headline = fmt.Sprintf("%s 已离线，等待恢复或转交其他设备", formatDeviceLabelCN(t.ExecutorDeviceName))
+			} else {
+				base.Headline = fmt.Sprintf("等待执行设备（%s）接收指令", nonEmptyStr(t.ExecutorDeviceName, "未绑定"))
+			}
 			base.PrimaryAction = "查看修改要求"
 			running = append(running, base)
 		case hasRun && (latest.Status == "running" || latest.Status == "verifying"):
@@ -3110,7 +3446,11 @@ func (h *collabHandlers) inbox(c *gin.Context) {
 			running = append(running, base)
 		case hasRun && (latest.Status == "queued" || latest.Status == "queued_for_device"):
 			base.Category = "queued_for_device"
-			base.Headline = fmt.Sprintf("等待执行设备（%s）接收指令", nonEmptyStr(t.ExecutorDeviceName, "未绑定"))
+			if execOffline {
+				base.Headline = fmt.Sprintf("%s 已离线，等待恢复或转交其他设备", formatDeviceLabelCN(t.ExecutorDeviceName))
+			} else {
+				base.Headline = fmt.Sprintf("等待执行设备（%s）接收指令", nonEmptyStr(t.ExecutorDeviceName, "未绑定"))
+			}
 			base.PrimaryAction = "查看进展"
 			running = append(running, base)
 		case sheet.CurrentCandidate != nil && sheet.CurrentCandidate.SourceKind == "loop_verified" && !sheet.CurrentCandidate.EvidenceComplete:

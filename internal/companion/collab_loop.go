@@ -44,9 +44,14 @@ type CollabLoopState struct {
 	DecisionRevision       int                    `json:"decisionRevision,omitempty"`
 	HasDecisionRevision    bool                   `json:"hasDecisionRevision,omitempty"`
 	ExpectedFiles          []string               `json:"expectedFiles,omitempty"`
+	OnlyExts               []string               `json:"onlyExts,omitempty"`
+	ForbiddenFiles         []string               `json:"forbiddenFiles,omitempty"`
+	ForbiddenExts          []string               `json:"forbiddenExts,omitempty"`
 	HasExpectedFiles       bool                   `json:"hasExpectedFiles,omitempty"`
 	DeliveryKind           string                 `json:"deliveryKind,omitempty"`
 	MissingFiles           []string               `json:"missingFiles,omitempty"`
+	ViolatingFiles         []string               `json:"violatingFiles,omitempty"`
+	DeliverableIssues      []string               `json:"deliverableIssues,omitempty"`
 	RuleRefs               []domain.CollabRuleRef `json:"ruleRefs,omitempty"`
 	RulesMarkdown          string                 `json:"rulesMarkdown,omitempty"`
 	HasRules               bool                   `json:"hasRules,omitempty"`
@@ -213,12 +218,13 @@ type CollabLoops struct {
 	ctx         context.Context
 	states      []CollabLoopState
 	workers     map[string]context.CancelFunc
+	workerDone  map[string]chan struct{}
 	run, verify loopAction
 	skipPreflight bool
 }
 
 func newCollabLoops(s *Service) *CollabLoops {
-	return &CollabLoops{svc: s, path: filepath.Join(HomeDir(), "collab-loops.json"), ctx: context.Background(), workers: make(map[string]context.CancelFunc), run: runLoop, verify: verifyLoop}
+	return &CollabLoops{svc: s, path: filepath.Join(HomeDir(), "collab-loops.json"), ctx: context.Background(), workers: make(map[string]context.CancelFunc), workerDone: make(map[string]chan struct{}), run: runLoop, verify: verifyLoop}
 }
 
 // Published states are immutable. Only the scheduler may claim a lease.
@@ -230,7 +236,12 @@ func (l *CollabLoops) find(topic, request string) CollabLoopState {
 			s.HistoryFeedback = slices.Clone(s.HistoryFeedback)
 			s.RuleRefs = slices.Clone(s.RuleRefs)
 			s.ExpectedFiles = slices.Clone(s.ExpectedFiles)
+			s.OnlyExts = slices.Clone(s.OnlyExts)
+			s.ForbiddenFiles = slices.Clone(s.ForbiddenFiles)
+			s.ForbiddenExts = slices.Clone(s.ForbiddenExts)
 			s.MissingFiles = slices.Clone(s.MissingFiles)
+			s.ViolatingFiles = slices.Clone(s.ViolatingFiles)
+			s.DeliverableIssues = slices.Clone(s.DeliverableIssues)
 			s.Requests = slices.Clone(s.Requests)
 			return s
 		}
@@ -287,7 +298,12 @@ func (l *CollabLoops) save(s *CollabLoopState) error {
 	stored.HistoryFeedback = slices.Clone(s.HistoryFeedback)
 	stored.RuleRefs = slices.Clone(s.RuleRefs)
 	stored.ExpectedFiles = slices.Clone(s.ExpectedFiles)
+	stored.OnlyExts = slices.Clone(s.OnlyExts)
+	stored.ForbiddenFiles = slices.Clone(s.ForbiddenFiles)
+	stored.ForbiddenExts = slices.Clone(s.ForbiddenExts)
 	stored.MissingFiles = slices.Clone(s.MissingFiles)
+	stored.ViolatingFiles = slices.Clone(s.ViolatingFiles)
+	stored.DeliverableIssues = slices.Clone(s.DeliverableIssues)
 	next := slices.Clone(l.states)
 	i := slices.IndexFunc(next, func(old CollabLoopState) bool { return old.ID == s.ID })
 	if i < 0 {
@@ -470,7 +486,7 @@ func (l *CollabLoops) enqueue(s CollabLoopState) (CollabLoopState, error) {
 	s.Status, s.LeaseID, s.StartedAt = "queued", rand.Text(), time.Now().UTC()
 	s.Attempt, s.LastError, s.HumanQuestion, s.WaitReason, s.QuestionID = 0, "", "", "", ""
 	s.baseline, s.ExecutionOutput, s.LastEvidence = nil, "", ""
-	s.DeliveryKind, s.MissingFiles = "", nil
+	s.DeliveryKind, s.MissingFiles, s.ViolatingFiles, s.DeliverableIssues = "", nil, nil, nil
 	if err := l.save(&s); err != nil {
 		return s, err
 	}
@@ -478,25 +494,83 @@ func (l *CollabLoops) enqueue(s CollabLoopState) (CollabLoopState, error) {
 	return s, nil
 }
 
+func waitWorkerDone(ctx context.Context, done <-chan struct{}, limit time.Duration) {
+	if done == nil {
+		return
+	}
+	timer := time.NewTimer(limit)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+	case <-ctx.Done():
+	}
+}
+
 func (l *CollabLoops) CancelLoop(topic string) (CollabLoopState, error) {
+	return l.cancelLoop(context.Background(), topic, "", false, false)
+}
+
+// CancelLoopAndWait cancels any running loop worker for topic and waits (up to 3s)
+// for the worker goroutine to exit. When silent is true (used for handoff cancel),
+// the local loop is retired without emitting a stray server "cancelled" event and
+// missing loops return nil so the handoff can proceed.
+func (l *CollabLoops) CancelLoopAndWait(ctx context.Context, topic, reason string, silent bool) (CollabLoopState, error) {
+	return l.cancelLoop(ctx, topic, reason, silent, true)
+}
+
+func (l *CollabLoops) cancelLoop(ctx context.Context, topic, reason string, silent, wait bool) (CollabLoopState, error) {
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	s := l.find(topic, "")
 	if s.ID == "" {
+		cancel := l.workers[topic]
+		done := l.workerDone[topic]
+		l.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		if wait {
+			waitWorkerDone(ctx, done, 3*time.Second)
+		}
+		if silent {
+			return s, nil
+		}
 		return s, errors.New("议题没有 Loop")
 	}
 	if !s.active() && s.Status != "waiting_human" {
+		cancel := l.workers[topic]
+		done := l.workerDone[topic]
+		l.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		if wait {
+			waitWorkerDone(ctx, done, 3*time.Second)
+		}
 		return s, nil
 	}
-	s.Status = "cancelled"
-	s.HumanQuestion = ""
-	if err := l.save(&s); err != nil {
-		return s, err
+	var saveErr error
+	if silent {
+		saveErr = l.retireStaleLoopLocked(&s, reason)
+	} else {
+		s.Status = "cancelled"
+		s.HumanQuestion = ""
+		saveErr = l.save(&s)
 	}
-	if cancel := l.workers[topic]; cancel != nil {
+	if saveErr != nil {
+		l.mu.Unlock()
+		return s, saveErr
+	}
+	cancel := l.workers[topic]
+	done := l.workerDone[topic]
+	l.mu.Unlock()
+	if cancel != nil {
 		cancel()
 	}
-	if l.svc != nil && l.svc.Outbox != nil {
+	if wait {
+		waitWorkerDone(ctx, done, 3*time.Second)
+	}
+	if !silent && l.svc != nil && l.svc.Outbox != nil {
 		l.enqueueStatusEvent(context.Background(), s, "cancelled", "cancel:"+s.ID+":"+s.UpdatedAt.Format(time.RFC3339Nano))
 	}
 	return s, nil
@@ -521,13 +595,22 @@ func (l *CollabLoops) schedule(s CollabLoopState) {
 		return
 	}
 	ctx, cancel := context.WithCancel(l.ctx)
+	done := make(chan struct{})
 	l.workers[s.TopicID] = cancel
+	if l.workerDone == nil {
+		l.workerDone = make(map[string]chan struct{})
+	}
+	l.workerDone[s.TopicID] = done
 	go func() {
+		defer close(done)
 		defer cancel()
 		err := l.advance(ctx, s)
 		l.mu.Lock()
 		defer l.mu.Unlock()
 		delete(l.workers, s.TopicID)
+		if l.workerDone[s.TopicID] == done {
+			delete(l.workerDone, s.TopicID)
+		}
 		next := l.find(s.TopicID, "")
 		if errors.Is(err, errWaitingAuthority) {
 			return
@@ -835,18 +918,20 @@ func (l *CollabLoops) advance(parent context.Context, initial CollabLoopState) e
 		}
 	}
 	var files []OutcomeFile
-	var missingFiles []string
+	var missingFiles, violatingFiles, deliverableIssues []string
 	deliveryKind := "artifact"
 	isRealRun := reflect.ValueOf(l.run).Pointer() == reflect.ValueOf(runLoop).Pointer()
 	if failure == nil {
 		files = DiffWorkspaceSinceBaseline(s.WorkspacePath, s.baseline)
-		files, missingFiles, deliveryKind, failure = checkLoopDeliverables(s, files, commitChanged, isRealRun)
+		files, missingFiles, violatingFiles, deliverableIssues, deliveryKind, failure = checkLoopDeliverablesWithContract(s, files, commitChanged, isRealRun)
 	}
 	s, err = transition(func(s *CollabLoopState) {
 		previous := s.LastError
 		s.LastEvidence, s.LastError = output, ""
 		s.DeliveryKind = deliveryKind
 		s.MissingFiles = slices.Clone(missingFiles)
+		s.ViolatingFiles = slices.Clone(violatingFiles)
+		s.DeliverableIssues = slices.Clone(deliverableIssues)
 		if failure != nil {
 			s.LastError = strings.TrimSpace(failure.Error() + "\n" + output)
 		}
@@ -870,14 +955,18 @@ func (l *CollabLoops) advance(parent context.Context, initial CollabLoopState) e
 			}
 		case s.Attempt >= s.MaxAttempts:
 			s.WaitReason = "budget_exhausted"
-			if len(missingFiles) > 0 {
+			if len(deliverableIssues) > 0 {
+				s.wait(fmt.Sprintf("已用完 %d 轮执行预算，交付仍不满足要求：%s", s.MaxAttempts, strings.Join(deliverableIssues, "；")))
+			} else if len(missingFiles) > 0 {
 				s.wait(fmt.Sprintf("已用完 %d 轮执行预算，仍缺少要求的文件：%s", s.MaxAttempts, strings.Join(missingFiles, "、")))
 			} else {
 				s.wait(fmt.Sprintf("已用完 %d 轮执行预算", s.MaxAttempts))
 			}
 		case failure != nil && previous == s.LastError:
 			s.WaitReason = "repeated_error"
-			if len(missingFiles) > 0 {
+			if len(deliverableIssues) > 0 {
+				s.wait(fmt.Sprintf("连续两轮交付仍不满足要求：%s", strings.Join(deliverableIssues, "；")))
+			} else if len(missingFiles) > 0 {
 				s.wait(fmt.Sprintf("连续两轮未生成要求的文件：%s", strings.Join(missingFiles, "、")))
 			} else if strings.Contains(failure.Error(), "未产生任何文件改动") {
 				s.wait(failure.Error())
@@ -1099,14 +1188,27 @@ func (l *CollabLoops) report(ctx context.Context, s CollabLoopState, lease strin
 }
 
 func checkLoopDeliverables(s CollabLoopState, files []OutcomeFile, commitChanged, isRealRun bool) ([]OutcomeFile, []string, string, error) {
+	out, missing, _, _, kind, err := checkLoopDeliverablesWithContract(s, files, commitChanged, isRealRun)
+	return out, missing, kind, err
+}
+
+func checkLoopDeliverablesWithContract(s CollabLoopState, files []OutcomeFile, commitChanged, isRealRun bool) ([]OutcomeFile, []string, []string, []string, string, error) {
 	goalText := strings.TrimSpace(s.BaseGoalPrompt)
 	if goalText == "" {
 		goalText = stripBakedRulesSection(s.GoalPrompt)
 	}
-	expected := s.ExpectedFiles
-	if !s.HasExpectedFiles && isRealRun {
-		expected = domain.ExtractExpectedOutputFiles(goalText, nil)
+	contract := domain.DeliverableContract{
+		ExpectedFiles:  s.ExpectedFiles,
+		OnlyExts:       s.OnlyExts,
+		ForbiddenFiles: s.ForbiddenFiles,
+		ForbiddenExts:  s.ForbiddenExts,
 	}
+	if !s.HasExpectedFiles && isRealRun {
+		d := domain.ParseDeliverableDirective(goalText, nil)
+		contract = domain.ApplyDeliverableContract(domain.DeliverableContract{}, d, "goal", s.ContextVersion)
+	}
+	contract = contract.Normalize()
+	expected := contract.ExpectedFiles
 	actualPaths := make([]string, 0, len(files))
 	hasRealFile := false
 	for _, f := range files {
@@ -1142,28 +1244,49 @@ func checkLoopDeliverables(s CollabLoopState, files []OutcomeFile, commitChanged
 		}
 		missing = append(missing, norm)
 	}
-	if len(missing) > 0 {
-		if !hasRealFile && !commitChanged {
-			return files, missing, "artifact", fmt.Errorf("未生成要求的文件：%s", strings.Join(missing, "、"))
+	if contract.HasConstraints() {
+		dFiles := make([]domain.DeliverableFile, 0, len(files))
+		for _, f := range files {
+			dFiles = append(dFiles, domain.DeliverableFile{Path: f.Path, Change: f.Change})
 		}
-		return files, missing, "artifact", fmt.Errorf("未生成或文件为空：%s", strings.Join(missing, "、"))
+		cMissing, violating, issues := domain.ValidateDeliverables(contract, dFiles, nil)
+		for _, mf := range cMissing {
+			if !slices.Contains(missing, mf) {
+				missing = append(missing, mf)
+			}
+		}
+		if len(missing) > 0 || len(violating) > 0 || len(issues) > 0 {
+			allIssues := slices.Clone(issues)
+			if len(missing) > 0 && len(cMissing) == 0 {
+				allIssues = append([]string{"未生成或文件为空（" + strings.Join(missing, "、") + "）"}, allIssues...)
+			}
+			msg := strings.Join(allIssues, "；")
+			if len(missing) > 0 && len(violating) == 0 && len(allIssues) <= 1 {
+				if !hasRealFile && !commitChanged {
+					msg = fmt.Sprintf("未生成要求的文件：%s", strings.Join(missing, "、"))
+				} else {
+					msg = fmt.Sprintf("未生成或文件为空：%s", strings.Join(missing, "、"))
+				}
+			}
+			return files, missing, violating, allIssues, "artifact", errors.New(msg)
+		}
 	}
 	if !hasRealFile && !commitChanged {
 		if isRealRun {
 			if noChanges {
-				return files, nil, "artifact", errors.New("本轮执行未产生任何文件改动或新提交（工具返回无变更）")
+				return files, nil, nil, nil, "artifact", errors.New("本轮执行未产生任何文件改动或新提交（工具返回无变更）")
 			}
-			if domain.IsConsultationGoal(goalText, expected) && len([]rune(strings.TrimSpace(s.ExecutionOutput))) >= 12 {
-				return files, nil, "text_answer", nil
+			if !contract.HasConstraints() && domain.IsConsultationGoal(goalText, expected) && len([]rune(strings.TrimSpace(s.ExecutionOutput))) >= 12 {
+				return files, nil, nil, nil, "text_answer", nil
 			}
 			if strings.TrimSpace(s.VerifyCmd) == "" {
-				return files, nil, "artifact", errors.New("本轮执行未产生任何文件改动或新提交，无法作为有效交付")
+				return files, nil, nil, nil, "artifact", errors.New("本轮执行未产生任何文件改动或新提交，无法作为有效交付")
 			}
 		} else if noChanges {
-			return files, nil, "artifact", errors.New("本轮执行未产生任何文件改动或新提交（工具返回无变更）")
+			return files, nil, nil, nil, "artifact", errors.New("本轮执行未产生任何文件改动或新提交（工具返回无变更）")
 		}
 	}
-	return files, nil, "artifact", nil
+	return files, nil, nil, nil, "artifact", nil
 }
 
 func (l *CollabLoops) receipt(ctx context.Context, s CollabLoopState, files []OutcomeFile, lease, baseHead string, commitChanged bool) {
@@ -1231,6 +1354,8 @@ func (l *CollabLoops) receipt(ctx context.Context, s CollabLoopState, files []Ou
 			"commitOrRef":            commitRef,
 			"deliveryKind":           s.DeliveryKind,
 			"missingFiles":           s.MissingFiles,
+			"violatingFiles":         s.ViolatingFiles,
+			"deliverableIssues":      s.DeliverableIssues,
 			"targetEnv":              domain.DeliveryEnvLocalSample,
 			"summary":                summary,
 			"detail":                 strings.TrimSpace(detail),
