@@ -224,6 +224,32 @@ func isCandidateFullyAccepted(cand domain.DeliveryCandidate, latestStage, accept
 	return cand.RequiredTargetEnv == "" || acceptedEnv == cand.RequiredTargetEnv
 }
 
+func latestBusinessAcceptedActor(entries []domain.CollabEntry, candID string) string {
+	for i := len(entries) - 1; i >= 0; i-- {
+		e := entries[i]
+		if e.Kind != domain.CollabEntryKindAcceptanceReceipt || strings.TrimSpace(e.MetaJSON) == "" {
+			continue
+		}
+		var rec domain.AcceptanceReceipt
+		if json.Unmarshal([]byte(e.MetaJSON), &rec) != nil || rec.Stage != domain.AcceptanceStageBusinessAccepted {
+			continue
+		}
+		if candID != "" && rec.CandidateID != candID {
+			continue
+		}
+		if name := strings.TrimSpace(rec.ActorName); name != "" {
+			return name
+		}
+		if name := strings.TrimSpace(rec.RecordedBy); name != "" {
+			return name
+		}
+		if name := strings.TrimSpace(e.AuthorName); name != "" {
+			return name
+		}
+	}
+	return ""
+}
+
 func isCandidatePendingAcceptance(cand domain.DeliveryCandidate, latestStage string) bool {
 	if cand.ID == "" {
 		return false

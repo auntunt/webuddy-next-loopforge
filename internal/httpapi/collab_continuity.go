@@ -2109,10 +2109,13 @@ func (h *collabHandlers) followUpTopic(c *gin.Context) {
 		return
 	}
 	var in struct {
-		RequestID     string `json:"requestId"`
-		Feedback      string `json:"feedback"`
-		CandidateID   string `json:"candidateId"`
-		ParentEntryID string `json:"parentEntryId"`
+		RequestID              string `json:"requestId"`
+		Feedback               string `json:"feedback"`
+		CandidateID            string `json:"candidateId"`
+		ParentEntryID          string `json:"parentEntryId"`
+		ExpectedUpdatedAt      string `json:"expectedUpdatedAt"`
+		ExpectedContextVersion int    `json:"expectedContextVersion"`
+		ExpectedRound          int    `json:"expectedRound"`
 	}
 	if err := c.ShouldBindJSON(&in); err != nil {
 		collabError(c, 400, err)
@@ -2143,8 +2146,49 @@ func (h *collabHandlers) followUpTopic(c *gin.Context) {
 			updatedTopic = fresh
 			return nil
 		}
+		entries, err := tx.ListCollabEntries(t.ID)
+		if err != nil {
+			return err
+		}
+		curCand, hasCurCand, curCandStage, curCandAccEnv := currentDeliveryCandidateState(entries)
+		if fresh.Status == "resolved" || isCandidateFullyAccepted(curCand, curCandStage, curCandAccEnv) {
+			acceptedBy := latestBusinessAcceptedActor(entries, curCand.ID)
+			verLabel := nonEmptyStr(curCand.VersionLabel, "当前版本")
+			msg := fmt.Sprintf("%s 已验收完成，不能再提交旧返修；如需继续请明确选择「新开一轮」", verLabel)
+			if acceptedBy != "" {
+				msg = fmt.Sprintf("%s 已由 %s 签收完成，不能再提交旧返修；如需继续请明确选择「新开一轮」", verLabel, acceptedBy)
+			}
+			return &deliveryError{
+				status:  409,
+				code:    "topic_already_resolved",
+				message: msg,
+				current: &fresh,
+				extra: map[string]any{
+					"alreadyResolved": true,
+					"accepted":        true,
+					"acceptedBy":      acceptedBy,
+					"versionLabel":    verLabel,
+					"candidateId":     curCand.ID,
+					"topic":           fresh,
+				},
+			}
+		}
+		if err := checkExpectedTopicVersion(fresh, in.ExpectedUpdatedAt, in.ExpectedContextVersion); err != nil {
+			return err
+		}
 		parentID := strings.TrimSpace(in.ParentEntryID)
 		candID := strings.TrimSpace(in.CandidateID)
+		// Allow distinct follow-up comments from peers targeting the exact same already-returned
+		// current candidate before the next candidate lands, so neither reviewer's feedback is lost.
+		sameReturnedCandidate := candID != "" && hasCurCand && curCand.ID == candID && curCandStage == domain.AcceptanceStageReturned
+		if in.ExpectedRound > 0 && fresh.ActiveRound > 0 && in.ExpectedRound != fresh.ActiveRound && !sameReturnedCandidate {
+			return &deliveryError{
+				status:  409,
+				code:    "round_conflict",
+				message: fmt.Sprintf("当前执行轮次已更新至第 %d 轮（页面基于第 %d 轮），请刷新核对后再提交修改", fresh.ActiveRound, in.ExpectedRound),
+				current: &fresh,
+			}
+		}
 		if candID != "" {
 			ce, found, err := tx.GetCollabEntry(t.ID, candID)
 			if err != nil {
@@ -2157,8 +2201,16 @@ func (h *collabHandlers) followUpTopic(c *gin.Context) {
 			if err := json.Unmarshal([]byte(ce.MetaJSON), &v); err != nil {
 				return err
 			}
-			if v.InvalidatedByCandidateID != "" {
-				return &deliveryError{status: 409, code: "candidate_superseded", message: "不能退回已被替换的旧候选"}
+			if v.InvalidatedByCandidateID != "" || (hasCurCand && curCand.ID != v.ID) {
+				return &deliveryError{status: 409, code: "candidate_superseded", message: "不能退回已被替换的旧候选", current: &fresh}
+			}
+			if v.Round > 0 && fresh.ActiveRound > 0 && v.Round < fresh.ActiveRound && !sameReturnedCandidate {
+				return &deliveryError{
+					status:  409,
+					code:    "candidate_round_superseded",
+					message: fmt.Sprintf("已开启第 %d 轮执行，不能退回旧轮次（第 %d 轮）的候选", fresh.ActiveRound, v.Round),
+					current: &fresh,
+				}
 			}
 			rec := domain.AcceptanceReceipt{
 				ID:          "ar_" + uuid.NewString(),
@@ -2192,7 +2244,9 @@ func (h *collabHandlers) followUpTopic(c *gin.Context) {
 		if fresh.Status != "active" {
 			fresh.Status = "active"
 		}
-		entries, _ := tx.ListCollabEntries(t.ID)
+		if candID != "" {
+			entries, _ = tx.ListCollabEntries(t.ID)
+		}
 		sources, _ := tx.ListCollabSources(t.ID)
 		baseContract := topicDeliverableContract(fresh, sources)
 		prevContract, _ := effectiveTopicDeliverableContract(fresh, entries, sources)
@@ -2538,6 +2592,9 @@ func (h *collabHandlers) replyQuestion(c *gin.Context) {
 	if err != nil {
 		writeDeliveryResult(c, nil, err)
 		return
+	}
+	if strings.TrimSpace(question.QuestionID) != "" {
+		h.cancelQuestionNotifications(updatedTopic.ProjectID, question.QuestionID, "阻塞问题已答复，取消待确认提醒")
 	}
 	deviceOnline := false
 	if updatedTopic.ExecutorDeviceID != "" {
@@ -4873,15 +4930,14 @@ func (h *collabHandlers) requestTakeover(c *gin.Context) {
 	})
 }
 
-func (h *collabHandlers) cancelTakeoverNotifications(projectID, reqID, reason string) {
-	if h.repo == nil || strings.TrimSpace(projectID) == "" || strings.TrimSpace(reqID) == "" {
+func (h *collabHandlers) cancelCollabEventNotifications(projectID, eventKey, reason string) {
+	if h.repo == nil || strings.TrimSpace(projectID) == "" || strings.TrimSpace(eventKey) == "" {
 		return
 	}
 	bots, err := h.repo.NotificationBots(projectID)
 	if err != nil || len(bots) == 0 {
 		return
 	}
-	eventKey := "takeover:" + strings.TrimSpace(reqID)
 	ids := make([]string, 0, len(bots))
 	for _, b := range bots {
 		if strings.TrimSpace(b.ID) == "" {
@@ -4890,6 +4946,20 @@ func (h *collabHandlers) cancelTakeoverNotifications(projectID, reqID, reason st
 		ids = append(ids, domain.CollabNotificationDeliveryID(eventKey, b.ID))
 	}
 	_ = h.repo.CancelNotificationsByIDs(ids, reason)
+}
+
+func (h *collabHandlers) cancelTakeoverNotifications(projectID, reqID, reason string) {
+	if strings.TrimSpace(reqID) == "" {
+		return
+	}
+	h.cancelCollabEventNotifications(projectID, "takeover:"+strings.TrimSpace(reqID), reason)
+}
+
+func (h *collabHandlers) cancelQuestionNotifications(projectID, questionID, reason string) {
+	if strings.TrimSpace(questionID) == "" {
+		return
+	}
+	h.cancelCollabEventNotifications(projectID, "q:"+strings.TrimSpace(questionID), reason)
 }
 
 func (h *collabHandlers) takeoverNotificationSummary(t domain.CollabTopic, req *collabTakeoverRequest) map[string]any {

@@ -614,8 +614,13 @@ if __name__ == "__main__":
 		t.Fatalf("expected candidate_stale, got %v", staleAcc)
 	}
 
-	// Step 9: Authorized handoff from dev_a -> dev_c; late event from dev_a (even with forged round 99) is ignored.
-	call(ckBob, "POST", base+"/follow-up", map[string]any{"requestId": "req-pre-handoff", "feedback": "准备转交前排队"}, 201)
+	// Step 9: Resolved topic rejects stale /follow-up (even without candidateId); explicitly reopen before handoff.
+	// Authorized handoff from dev_a -> dev_c; late event from dev_a (even with forged round 99) is ignored.
+	call(ckBob, "POST", base+"/follow-up", map[string]any{"requestId": "req-pre-handoff-stale", "feedback": "准备转交前排队"}, 409)
+	call(ckAlice, "POST", base+"/dispatch", map[string]any{
+		"requestId": "req-reopen-handoff", "tool": "codex", "deviceId": "dev_a",
+		"intent": "new_round", "reopenReason": "准备转交前排队",
+	}, 201)
 	hoRes := callJSON(ckAlice, "POST", base+"/handoff", map[string]any{"targetDeviceId": "dev_c", "reason": "甲请假由丙接手"}, 200)
 	if hoRes["topic"].(map[string]any)["executorDeviceId"] != "dev_c" {
 		t.Fatalf("expected handoff to dev_c, got %v", hoRes)

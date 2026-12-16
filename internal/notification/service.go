@@ -172,13 +172,15 @@ func waitingNodeStale(run domain.Run, item domain.NotificationDelivery) bool {
 	return domain.TerminalRunStatus(run.Status) || node == nil || node.Status != "waiting_approval" || node.Attempt != item.Attempt || node.ReworkCount != item.ReworkCount
 }
 
-// collabTakeoverNotificationStale reports whether a queued collaboration waiting
-// notification corresponds to a takeover request that is no longer open, has been
-// superseded by a reassignment, or belongs to a resolved topic.
-func (s *Service) collabTakeoverNotificationStale(item domain.NotificationDelivery, topicResolved bool) (bool, string, error) {
+// collabWaitingNotificationStale reports whether a queued collaboration waiting
+// notification corresponds to a takeover request or blocking question that is no
+// longer open, belongs to an older round, has been superseded, or belongs to a
+// resolved topic.
+func (s *Service) collabWaitingNotificationStale(item domain.NotificationDelivery, topic domain.CollabTopic) (bool, string, error) {
 	if s.Store == nil || item.SourceType != "collab_topic" || item.SourceID == "" || item.ID == "" || item.BotID == "" {
 		return false, "", nil
 	}
+	topicResolved := strings.EqualFold(strings.TrimSpace(topic.Status), "resolved")
 	entries, err := s.Store.ListCollabEntries(item.SourceID)
 	if err != nil {
 		return false, "", err
@@ -189,35 +191,62 @@ func (s *Service) collabTakeoverNotificationStale(item domain.NotificationDelive
 	}
 	latestID := ""
 	var matched *takeoverMeta
+	var matchedQ *domain.CollabBlockingQuestion
 	for i := range entries {
-		if entries[i].Kind != "takeover_request" || strings.TrimSpace(entries[i].MetaJSON) == "" {
+		raw := strings.TrimSpace(entries[i].MetaJSON)
+		if raw == "" {
 			continue
 		}
-		var m takeoverMeta
-		if json.Unmarshal([]byte(entries[i].MetaJSON), &m) != nil || strings.TrimSpace(m.ID) == "" {
+		if entries[i].Kind == "takeover_request" {
+			var m takeoverMeta
+			if json.Unmarshal([]byte(raw), &m) != nil || strings.TrimSpace(m.ID) == "" {
+				continue
+			}
+			latestID = m.ID
+			if domain.CollabNotificationDeliveryID("takeover:"+m.ID, item.BotID) == item.ID {
+				cp := m
+				matched = &cp
+			}
 			continue
 		}
-		latestID = m.ID
-		if domain.CollabNotificationDeliveryID("takeover:"+m.ID, item.BotID) == item.ID {
-			cp := m
-			matched = &cp
+		if entries[i].Stance == "question" {
+			var q domain.CollabBlockingQuestion
+			if json.Unmarshal([]byte(raw), &q) != nil || strings.TrimSpace(q.QuestionID) == "" {
+				continue
+			}
+			if domain.CollabNotificationDeliveryID("q:"+strings.TrimSpace(q.QuestionID), item.BotID) == item.ID {
+				cp := q
+				matchedQ = &cp
+			}
 		}
 	}
-	if matched == nil {
+	if matched != nil {
+		if topicResolved {
+			return true, "协作议题已验收完成，取消待接手提醒", nil
+		}
+		st := strings.ToLower(strings.TrimSpace(matched.Status))
+		if st != "open" {
+			if st == "accepted" {
+				return true, "接手请求已认领，取消待接手提醒", nil
+			}
+			return true, "接手请求已关闭，取消待接手提醒", nil
+		}
+		if latestID != "" && matched.ID != latestID {
+			return true, "接手请求已改派，取消旧提醒", nil
+		}
 		return false, "", nil
 	}
-	if topicResolved {
-		return true, "协作议题已验收完成，取消待接手提醒", nil
-	}
-	st := strings.ToLower(strings.TrimSpace(matched.Status))
-	if st != "open" {
-		if st == "accepted" {
-			return true, "接手请求已认领，取消待接手提醒", nil
+	if matchedQ != nil {
+		if topicResolved {
+			return true, "协作议题已验收完成，取消待确认提醒", nil
 		}
-		return true, "接手请求已关闭，取消待接手提醒", nil
-	}
-	if latestID != "" && matched.ID != latestID {
-		return true, "接手请求已改派，取消旧提醒", nil
+		if matchedQ.Round > 0 && topic.ActiveRound > 0 && matchedQ.Round < topic.ActiveRound {
+			return true, "阻塞问题属于更早的执行轮次，取消旧提醒", nil
+		}
+		qst := strings.ToLower(strings.TrimSpace(matchedQ.Status))
+		if qst != "" && qst != "open" {
+			return true, "阻塞问题已答复或已关闭，取消待确认提醒", nil
+		}
 	}
 	return false, "", nil
 }
@@ -266,8 +295,10 @@ func (s *Service) ProcessOne(ctx context.Context) (bool, error) {
 			return finish("cancelled", "协作议题已删除或项目已变更")
 		}
 		if item.EventType == "waiting" {
-			topicResolved := tErr == nil && ok && strings.EqualFold(strings.TrimSpace(t.Status), "resolved")
-			stale, reason, staleErr := s.collabTakeoverNotificationStale(*item, topicResolved)
+			if tErr != nil {
+				return true, tErr
+			}
+			stale, reason, staleErr := s.collabWaitingNotificationStale(*item, t)
 			if staleErr != nil {
 				return true, staleErr
 			}
@@ -326,7 +357,7 @@ func (s *Service) ProcessOne(ctx context.Context) (bool, error) {
 			if !ok || (t.ProjectID != "" && t.ProjectID != item.ProjectID) {
 				return errNotificationExpired
 			}
-			stale, _, staleErr := s.collabTakeoverNotificationStale(*item, strings.EqualFold(strings.TrimSpace(t.Status), "resolved"))
+			stale, _, staleErr := s.collabWaitingNotificationStale(*item, t)
 			if staleErr != nil {
 				return staleErr
 			}
