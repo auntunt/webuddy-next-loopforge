@@ -423,6 +423,11 @@ func (h *collabHandlers) enrichTopicDetail(c *gin.Context, t domain.CollabTopic,
 			trView.PrivateNote = resolveTakeoverPrivateNote(h.repo, latestTR)
 		}
 		resp["takeoverRequest"] = trView
+		if latestTR.Status == "open" {
+			if tn := h.takeoverNotificationSummary(t, latestTR); tn != nil {
+				resp["takeoverNotification"] = tn
+			}
+		}
 	}
 	if t.ExecutorDeviceID != "" {
 		if dev, ok, err := h.repo.GetCollabDevice(t.ExecutorDeviceID); err == nil && ok {
@@ -820,15 +825,34 @@ func (h *collabHandlers) buildFrozenContext(t domain.CollabTopic, entries []doma
 			}
 		}
 	}
+	cycleBoundary := currentCycleBoundaryIndex(entries)
+	entryIdx := make(map[string]int, len(entries))
+	for i, e := range entries {
+		if e.ID != "" {
+			entryIdx[e.ID] = i
+		}
+	}
 	if _, open := collabConsensus(t, entries); len(open) > 0 {
-		tail.WriteString("\n## 未解决意见与修改要求\n")
+		var activeOpen []domain.CollabEntry
 		for _, e := range open {
-			fmt.Fprintf(&tail, "- [%s] %s：%s\n", e.AuthorName, e.Summary, e.BodyMarkdown)
+			if idx, ok := entryIdx[e.ID]; ok && idx <= cycleBoundary {
+				continue
+			}
+			activeOpen = append(activeOpen, e)
+		}
+		if len(activeOpen) > 0 {
+			tail.WriteString("\n## 未解决意见与修改要求\n")
+			for _, e := range activeOpen {
+				fmt.Fprintf(&tail, "- [%s] %s：%s\n", e.AuthorName, e.Summary, e.BodyMarkdown)
+			}
 		}
 	}
 	seenAnsweredQ := map[string]bool{}
 	var answeredQs []domain.CollabBlockingQuestion
-	for _, e := range entries {
+	for i, e := range entries {
+		if i <= cycleBoundary {
+			continue
+		}
 		if e.Stance != "question" || strings.TrimSpace(e.MetaJSON) == "" {
 			continue
 		}
@@ -1022,13 +1046,11 @@ func (h *collabHandlers) claimCommands(c *gin.Context) {
 		}
 		entries, _ := h.repo.ListCollabEntries(t.ID)
 		sources, _ := h.repo.ListCollabSources(t.ID)
-		extraForCmd := ""
-		if cmds[i].Kind == "start" {
-			extraForCmd = reopenInstructionForRound(entries, cmds[i].TargetRound, cmds[i].MetaJSON)
-		}
+		extraForCmd := activeCycleReopenInstruction(h.repo, t, entries, cmds[i].TargetRound, cmds[i].MetaJSON)
 		frozen := h.buildFrozenContext(t, entries, sources, extraForCmd)
 		if cmds[i].Kind != "start" && strings.TrimSpace(cmds[i].PayloadMarkdown) != "" {
-			extraRules, extraConflicts := h.resolveEffectiveRules(t, cmds[i].PayloadMarkdown, 5)
+			extraQuery := strings.TrimSpace(extraForCmd + "\n" + cmds[i].PayloadMarkdown)
+			extraRules, extraConflicts := h.resolveEffectiveRules(t, extraQuery, 5)
 			frozen.Rules = extraRules
 			frozen.Conflicts = extraConflicts
 			frozen.RulesMarkdown = strings.TrimSpace(formatCollabRulesSection(extraRules, extraConflicts))
@@ -1451,6 +1473,9 @@ func (h *collabHandlers) dispatchTopic(c *gin.Context) {
 		DeviceName             string `json:"deviceName"`
 		ExpectedUpdatedAt      string `json:"expectedUpdatedAt"`
 		ExpectedContextVersion int    `json:"expectedContextVersion"`
+		ExpectedRound          int    `json:"expectedRound"`
+		ConfirmToolSwitch      bool   `json:"confirmToolSwitch"`
+		ForceRestart           bool   `json:"forceRestart"`
 		VerifyCmd              string `json:"verifyCmd"`
 		AcceptanceCriteria     string `json:"acceptanceCriteria"`
 		MaxAttempts            int    `json:"maxAttempts"`
@@ -1475,7 +1500,14 @@ func (h *collabHandlers) dispatchTopic(c *gin.Context) {
 	if reqID == "" {
 		reqID = "disp_" + uuid.NewString()
 	}
-	tool := strings.TrimSpace(in.Tool)
+	tool := strings.ToLower(strings.TrimSpace(in.Tool))
+	if tool == "" {
+		if preEntries, pErr := h.repo.ListCollabEntries(t.ID); pErr == nil {
+			if _, preTR := latestTakeoverRequest(preEntries); preTR != nil && preTR.Status == "open" && preTR.ToolExplicit && strings.TrimSpace(preTR.RequestedTool) != "" {
+				tool = strings.ToLower(strings.TrimSpace(preTR.RequestedTool))
+			}
+		}
+	}
 	if tool == "" {
 		tool = strings.TrimSpace(t.ExecutorTool)
 	}
@@ -1578,6 +1610,9 @@ func (h *collabHandlers) dispatchTopic(c *gin.Context) {
 		if err := checkExpectedTopicVersion(fresh, in.ExpectedUpdatedAt, in.ExpectedContextVersion); err != nil {
 			return err
 		}
+		if in.ExpectedRound > 0 && fresh.ActiveRound > 0 && in.ExpectedRound != fresh.ActiveRound {
+			return &deliveryError{status: 409, code: "round_conflict", message: "当前执行轮次已更新，请刷新核对后再操作", current: &fresh}
+		}
 		entries, err := tx.ListCollabEntries(t.ID)
 		if err != nil {
 			return err
@@ -1608,6 +1643,17 @@ func (h *collabHandlers) dispatchTopic(c *gin.Context) {
 					code:    "takeover_assigned_to_other",
 					message: fmt.Sprintf("该议题已指定请 %s 接手，仅被指派人、项目负责人或管理员可启动或改派", nonEmptyStr(openTR.AssigneeName, "同事")),
 					extra:   map[string]any{"takeoverRequest": redactedTakeoverCopy(openTR)},
+				}
+			}
+			if openTR != nil && openTR.ToolExplicit && strings.TrimSpace(openTR.RequestedTool) != "" {
+				want := strings.ToLower(strings.TrimSpace(openTR.RequestedTool))
+				if strings.ToLower(strings.TrimSpace(tool)) != want && !in.ConfirmToolSwitch {
+					return &deliveryError{
+						status:  409,
+						code:    "tool_switch_confirmation_required",
+						message: fmt.Sprintf("发起人已明确指定使用 %s，当前选择为 %s；请切换回 %s，或确认更改工具后再接手", want, tool, want),
+						extra:   map[string]any{"requestedTool": want, "selectedTool": tool},
+					}
 				}
 			}
 			if toolMismatchErr != nil {
@@ -1670,6 +1716,17 @@ func (h *collabHandlers) dispatchTopic(c *gin.Context) {
 					code:    "takeover_assigned_to_other",
 					message: fmt.Sprintf("该议题已指定请 %s 接手，仅被指派人、项目负责人或管理员可启动或改派", nonEmptyStr(openTR.AssigneeName, "同事")),
 					extra:   map[string]any{"takeoverRequest": redactedTakeoverCopy(openTR)},
+				}
+			}
+			if openTR != nil && openTR.ToolExplicit && strings.TrimSpace(openTR.RequestedTool) != "" {
+				want := strings.ToLower(strings.TrimSpace(openTR.RequestedTool))
+				if strings.ToLower(strings.TrimSpace(tool)) != want && !in.ConfirmToolSwitch {
+					return &deliveryError{
+						status:  409,
+						code:    "tool_switch_confirmation_required",
+						message: fmt.Sprintf("发起人已明确指定使用 %s，当前选择为 %s；请切换回 %s，或确认更改工具后再接手", want, tool, want),
+						extra:   map[string]any{"requestedTool": want, "selectedTool": tool},
+					}
 				}
 			}
 			if sourceRef != "" && openTR != nil {
@@ -1768,21 +1825,30 @@ func (h *collabHandlers) dispatchTopic(c *gin.Context) {
 			updatedTopic = fresh
 			return nil
 		}
+		if fresh.Status != "resolved" && !in.ForceRestart {
+			openQs := openBlockingQuestionsForRound(entries, fresh.ActiveRound)
+			isWaiting := latestErr == nil && hasLatest && strings.EqualFold(strings.TrimSpace(latest.Status), "waiting_human")
+			hasOpenQ := len(openQs) > 0 && (!hasLatest || (!strings.EqualFold(latest.Status, "cancelled") && !strings.EqualFold(latest.Status, "failed")))
+			if isWaiting || hasOpenQ {
+				qids := make([]string, 0, len(openQs))
+				for _, oq := range openQs {
+					qids = append(qids, oq.QuestionID)
+				}
+				return &deliveryError{
+					status:  409,
+					code:    "topic_waiting_human",
+					message: "当前轮次正在等待人工答复阻塞问题，请先答复并继续，不能直接开启新一轮",
+					current: &fresh,
+					extra:   map[string]any{"topic": fresh, "run": latest, "round": fresh.ActiveRound, "openQuestionIds": qids},
+				}
+			}
+		}
 		if sourceRef != "" && fresh.Status != "resolved" && latestErr == nil && hasLatest {
 			if latest.Status == "done" || latest.Status == "review" || latest.Status == "passed" {
 				return &deliveryError{
 					status:  409,
 					code:    "topic_pending_acceptance",
 					message: "该议题已有待验收结果，请打开查看结果后再决定签收或继续修改",
-					current: &fresh,
-					extra:   map[string]any{"topic": fresh, "run": latest},
-				}
-			}
-			if latest.Status == "waiting_human" {
-				return &deliveryError{
-					status:  409,
-					code:    "topic_waiting_human",
-					message: "该议题正在等待业务答复，请打开已有进度答复后继续",
 					current: &fresh,
 					extra:   map[string]any{"topic": fresh, "run": latest},
 				}
@@ -1820,7 +1886,7 @@ func (h *collabHandlers) dispatchTopic(c *gin.Context) {
 				supersedeStaleBlockingQuestions(tx, entries, fresh.ActiveRound)
 			}
 		} else if reopenExtra == "" {
-			if recoveredReopen := reopenInstructionForRound(entries, fresh.ActiveRound, ""); recoveredReopen != "" {
+			if recoveredReopen := activeCycleReopenInstruction(tx, fresh, entries, fresh.ActiveRound, ""); recoveredReopen != "" {
 				reopenExtra = recoveredReopen
 				frozen = h.buildFrozenContext(fresh, entries, sources, reopenExtra)
 			}
@@ -2157,9 +2223,10 @@ func (h *collabHandlers) followUpTopic(c *gin.Context) {
 			return err
 		}
 		entriesWithFollow := append(entries, createdFollow)
-		rules, conflicts := h.resolveEffectiveRules(fresh, feedback, 5)
+		followReopenExtra := activeCycleReopenInstruction(tx, fresh, entriesWithFollow, fresh.ActiveRound, "")
+		rules, conflicts := h.resolveEffectiveRules(fresh, strings.TrimSpace(followReopenExtra+"\n"+feedback), 5)
 		rulesMarkdown := strings.TrimSpace(formatCollabRulesSection(rules, conflicts))
-		frozenFollow := h.buildFrozenContext(fresh, entriesWithFollow, sources, "")
+		frozenFollow := h.buildFrozenContext(fresh, entriesWithFollow, sources, followReopenExtra)
 		basePrompt := frozenFollow.BasePromptMarkdown
 		cmdMetaMap := map[string]any{
 			"contextVersion":      max(1, fresh.ContextVersion),
@@ -2173,6 +2240,10 @@ func (h *collabHandlers) followUpTopic(c *gin.Context) {
 			"hasVerifyCmd":        true,
 			"maxAttempts":         fresh.MaxAttempts,
 			"maxDurationSec":      fresh.MaxDurationSec,
+		}
+		if followReopenExtra != "" {
+			cmdMetaMap["reopenReason"] = followReopenExtra
+			cmdMetaMap["round"] = fresh.ActiveRound
 		}
 		applyContractMeta(cmdMetaMap, frozenFollow.DeliverableContract)
 		cmdMeta, _ := json.Marshal(cmdMetaMap)
@@ -2381,10 +2452,27 @@ func (h *collabHandlers) replyQuestion(c *gin.Context) {
 		if err != nil {
 			return err
 		}
+		cmdID := "cmd_" + uuid.NewString()
+		cmdRound := max(q.Round, fresh.ActiveRound)
+		q.Status = "replied"
+		q.Reply = reply
+		q.RepliedBy = actor
+		q.RepliedAt = now.Format(time.RFC3339)
+		q.ReplyRequestID = reqID
+		q.CommandID = cmdID
+		raw, err := json.Marshal(q)
+		if err != nil {
+			return err
+		}
+		qEntry.MetaJSON = string(raw)
+		if _, err := tx.UpdateCollabEntry(*qEntry); err != nil {
+			return err
+		}
 		entriesWithReply := append(entries, createdReply)
-		rules, conflicts := h.resolveEffectiveRules(fresh, reply, 5)
+		replyReopenExtra := activeCycleReopenInstruction(tx, fresh, entriesWithReply, cmdRound, "")
+		rules, conflicts := h.resolveEffectiveRules(fresh, strings.TrimSpace(replyReopenExtra+"\n"+reply), 5)
 		rulesMarkdown := strings.TrimSpace(formatCollabRulesSection(rules, conflicts))
-		frozenReply := h.buildFrozenContext(fresh, entriesWithReply, sources, "")
+		frozenReply := h.buildFrozenContext(fresh, entriesWithReply, sources, replyReopenExtra)
 		cmdMetaMap := map[string]any{
 			"contextVersion":      max(1, fresh.ContextVersion),
 			"decisionRevision":    frozenReply.DecisionRevision,
@@ -2398,17 +2486,21 @@ func (h *collabHandlers) replyQuestion(c *gin.Context) {
 			"verifyCmd":           fresh.VerifyCmd,
 			"hasVerifyCmd":        true,
 		}
+		if replyReopenExtra != "" {
+			cmdMetaMap["reopenReason"] = replyReopenExtra
+			cmdMetaMap["round"] = cmdRound
+		}
 		applyContractMeta(cmdMetaMap, frozenReply.DeliverableContract)
 		cmdMeta, _ := json.Marshal(cmdMetaMap)
 		cmd = domain.CollabCommand{
-			ID:              "cmd_" + uuid.NewString(),
+			ID:              cmdID,
 			TopicID:         t.ID,
 			RequestID:       reqID,
 			Kind:            "reply",
 			Status:          "queued",
 			TargetDeviceID:  fresh.ExecutorDeviceID,
 			TargetRunID:     nonEmptyStr(q.RunID, fresh.ActiveRunID),
-			TargetRound:     max(q.Round, fresh.ActiveRound),
+			TargetRound:     cmdRound,
 			QuestionID:      q.QuestionID,
 			ParentEntryID:   qEntry.ID,
 			Tool:            fresh.ExecutorTool,
@@ -2419,20 +2511,6 @@ func (h *collabHandlers) replyQuestion(c *gin.Context) {
 		}
 		cmd, err = tx.CreateCollabCommand(cmd)
 		if err != nil {
-			return err
-		}
-		q.Status = "replied"
-		q.Reply = reply
-		q.RepliedBy = actor
-		q.RepliedAt = now.Format(time.RFC3339)
-		q.ReplyRequestID = reqID
-		q.CommandID = cmd.ID
-		raw, err := json.Marshal(q)
-		if err != nil {
-			return err
-		}
-		qEntry.MetaJSON = string(raw)
-		if _, err := tx.UpdateCollabEntry(*qEntry); err != nil {
 			return err
 		}
 		question = q
@@ -2717,7 +2795,7 @@ func (h *collabHandlers) handoffTopic(c *gin.Context) {
 				pendingStartMeta = prevStarts[0].MetaJSON
 			}
 		}
-		handoffExtra := reopenInstructionForRound(entries, fresh.ActiveRound, pendingStartMeta)
+		handoffExtra := activeCycleReopenInstruction(tx, fresh, entries, fresh.ActiveRound, pendingStartMeta)
 		frozen := h.buildFrozenContext(fresh, entries, sources, handoffExtra)
 		if oldDev != "" && oldDev != dev.ID {
 			oldOnline := false
@@ -2764,13 +2842,13 @@ func (h *collabHandlers) handoffTopic(c *gin.Context) {
 				newCmd.AppliedLeaseID = ""
 				newCmd.RejectReason = ""
 				newCmd.MetaJSON = mergeCommandRuleMeta(oldCmd.MetaJSON, frozen)
-				if oldCmd.Kind == "start" && handoffExtra != "" {
+				if handoffExtra != "" {
 					mm := map[string]any{}
 					if strings.TrimSpace(newCmd.MetaJSON) != "" {
 						_ = json.Unmarshal([]byte(newCmd.MetaJSON), &mm)
 					}
 					mm["reopenReason"] = handoffExtra
-					mm["round"] = fresh.ActiveRound
+					mm["round"] = newCmd.TargetRound
 					if rawM, mErr := json.Marshal(mm); mErr == nil {
 						newCmd.MetaJSON = string(rawM)
 					}
@@ -3823,7 +3901,7 @@ func (h *collabHandlers) ingestLoopEvent(c *gin.Context) {
 						roundStartMeta = scs[0].MetaJSON
 					}
 				}
-				if roundInstr := reopenInstructionForRound(entries, round, roundStartMeta); isTestAdditionRequested(roundInstr) && !hasTestChangeOrCheck(in.Files, in.Checks) {
+				if roundInstr := activeCycleReopenInstruction(tx, fresh, entries, round, roundStartMeta); isTestAdditionRequested(roundInstr) && !hasTestChangeOrCheck(in.Files, in.Checks) {
 					cand.EvidenceSummary += "（待补项提示：本轮要求新增或补充测试，但回执未包含测试文件改动或通过的测试验证证据，请确认后再签收）"
 				}
 				summary := fmt.Sprintf("%s · %s · %s", cand.VersionLabel, cand.TargetEnv, cand.VerificationStatus)
@@ -3856,7 +3934,8 @@ func (h *collabHandlers) ingestLoopEvent(c *gin.Context) {
 					reverifyReqID := fmt.Sprintf("reverify:%s:cv%d:dr%d", cand.ID, max(1, fresh.ContextVersion), curFormalRev)
 					if fresh.ExecutorDeviceID != "" {
 						if _, dup, _ := tx.FindCollabCommandByRequest(t.ID, reverifyReqID); !dup {
-							frozenNext := h.buildFrozenContext(fresh, entries, sourcesForCheck, "")
+							reverifyExtra := activeCycleReopenInstruction(tx, fresh, entries, round, roundStartMeta)
+							frozenNext := h.buildFrozenContext(fresh, entries, sourcesForCheck, reverifyExtra)
 							cmdMetaMap := map[string]any{
 								"contextVersion":      frozenNext.ContextVersion,
 								"decisionRevision":    frozenNext.DecisionRevision,
@@ -3870,6 +3949,10 @@ func (h *collabHandlers) ingestLoopEvent(c *gin.Context) {
 								"maxAttempts":         fresh.MaxAttempts,
 								"maxDurationSec":      fresh.MaxDurationSec,
 								"reverifyFor":         cand.ID,
+							}
+							if reverifyExtra != "" {
+								cmdMetaMap["reopenReason"] = reverifyExtra
+								cmdMetaMap["round"] = round
 							}
 							applyContractMeta(cmdMetaMap, frozenNext.DeliverableContract)
 							cmdMeta, _ := json.Marshal(cmdMetaMap)
@@ -4302,6 +4385,18 @@ func closeOpenTakeoverOnDispatchLocked(tx *repo.Store, entries []domain.CollabEn
 		})
 		req.PrivateNote = ""
 	}
+	if req.AssigneeUserID == 0 && actorUID > 0 {
+		if existingNote := resolveTakeoverPrivateNote(tx, req); existingNote != "" {
+			_, _ = tx.UpsertCollabPrivateNote(domain.CollabPrivateNote{
+				ID:              "cpn_" + uuid.NewString(),
+				TopicID:         entry.TopicID,
+				RequestID:       req.ID,
+				SenderUserID:    req.RequestedByUserID,
+				RecipientUserID: actorUID,
+				Body:            existingNote,
+			})
+		}
+	}
 	entry.BodyMarkdown = stripLegacyPrivateNoteBody(entry.BodyMarkdown)
 	req.Status = "accepted"
 	req.AcceptedBy = actor
@@ -4714,11 +4809,104 @@ func (h *collabHandlers) requestTakeover(c *gin.Context) {
 	} else {
 		savedReq.PrivateNote = ""
 	}
+	notified, notifConfigured := 0, h.hasNotificationChannel(updated.ProjectID)
+	if !replay {
+		var notifyMsg string
+		if savedReq.AssigneeUserID > 0 {
+			notifyMsg = fmt.Sprintf("【待接手】%s — %s 请 %s 接手处理", updated.Title, savedReq.RequestedBy, savedReq.AssigneeName)
+		} else {
+			notifyMsg = fmt.Sprintf("【待接手】%s — %s 请求项目值班人接手处理", updated.Title, savedReq.RequestedBy)
+		}
+		if savedReq.ToolExplicit && savedReq.RequestedTool != "" {
+			toolLabel := "Codex"
+			if savedReq.RequestedTool == "claude" {
+				toolLabel = "Claude Code"
+			}
+			notifyMsg += fmt.Sprintf("（指定工具：%s）", toolLabel)
+		}
+		// Never include privateNote in project-channel notifications.
+		notified, notifConfigured = h.enqueueCollabNotification(updated, "takeover:"+savedReq.ID, "waiting", notifyMsg)
+	}
+	takeoverNotif := h.takeoverNotificationSummary(updated, &savedReq)
 	status := 201
 	if replay {
 		status = 200
 	}
-	c.JSON(status, gin.H{"ok": true, "replay": replay, "takeoverRequest": savedReq, "topic": updated})
+	c.JSON(status, gin.H{
+		"ok":                     true,
+		"replay":                 replay,
+		"takeoverRequest":        savedReq,
+		"topic":                  updated,
+		"notificationsQueued":    notified,
+		"notificationConfigured": notifConfigured,
+		"takeoverNotification":   takeoverNotif,
+	})
+}
+
+func (h *collabHandlers) takeoverNotificationSummary(t domain.CollabTopic, req *collabTakeoverRequest) map[string]any {
+	if req == nil || strings.TrimSpace(req.ID) == "" || strings.TrimSpace(t.ProjectID) == "" || h.repo == nil {
+		return nil
+	}
+	bots, err := h.repo.NotificationBots(t.ProjectID)
+	if err != nil {
+		return nil
+	}
+	eventKey := "takeover:" + req.ID
+	expectedIDs := map[string]string{}
+	configured := false
+	for _, b := range bots {
+		if !b.Enabled || b.Target == nil || strings.TrimSpace(b.Target.ID) == "" {
+			continue
+		}
+		configured = true
+		sum := sha1.Sum([]byte(eventKey + ":" + b.ID))
+		did := "cn_" + hex.EncodeToString(sum[:10])
+		expectedIDs[did] = nonEmptyStr(strings.TrimSpace(b.Target.Name), nonEmptyStr(strings.TrimSpace(b.Name), "项目通知"))
+	}
+	sentCount, queuedCount, failedCount := 0, 0, 0
+	var channels []string
+	seenCh := map[string]bool{}
+	if len(expectedIDs) > 0 {
+		if deliveries, dErr := h.repo.NotificationDeliveries(t.ProjectID); dErr == nil {
+			for _, d := range deliveries {
+				if d.SourceID != t.ID {
+					continue
+				}
+				label, ok := expectedIDs[d.ID]
+				if !ok {
+					continue
+				}
+				switch d.Status {
+				case "sent":
+					sentCount++
+					if !seenCh[label] {
+						seenCh[label] = true
+						channels = append(channels, label)
+					}
+				case "pending", "sending":
+					queuedCount++
+				case "failed":
+					failedCount++
+				}
+			}
+		}
+	}
+	mode := "inbox_only"
+	if sentCount > 0 {
+		mode = "sent"
+	} else if queuedCount > 0 {
+		mode = "queued"
+	} else if failedCount > 0 {
+		mode = "failed"
+	}
+	return map[string]any{
+		"configured":  configured,
+		"sentCount":   sentCount,
+		"queuedCount": queuedCount,
+		"failedCount": failedCount,
+		"channels":    nonNilStrings(channels),
+		"mode":        mode,
+	}
 }
 
 // POST /api/collab/topics/:id/accept-takeover
@@ -4730,14 +4918,24 @@ func (h *collabHandlers) acceptTakeover(c *gin.Context) {
 		return
 	}
 	var in struct {
-		RequestID         string `json:"requestId"`
-		Tool              string `json:"tool"`
-		DeviceID          string `json:"deviceId"`
-		ToolExplicit      bool   `json:"toolExplicit"`
-		ConfirmToolSwitch bool   `json:"confirmToolSwitch"`
+		RequestID              string  `json:"requestId"`
+		Tool                   string  `json:"tool"`
+		DeviceID               string  `json:"deviceId"`
+		ToolExplicit           bool    `json:"toolExplicit"`
+		ConfirmToolSwitch      bool    `json:"confirmToolSwitch"`
+		ExpectedUpdatedAt      string  `json:"expectedUpdatedAt"`
+		ExpectedContextVersion int     `json:"expectedContextVersion"`
+		Title                  *string `json:"title"`
+		DocMarkdown            *string `json:"docMarkdown"`
+		AcceptanceCriteria     *string `json:"acceptanceCriteria"`
 	}
 	if err := c.ShouldBindJSON(&in); err != nil && !errors.Is(err, io.EOF) {
 		collabError(c, 400, err)
+		return
+	}
+	if (in.Title != nil && !validCollabInput(c, *in.Title)) ||
+		(in.DocMarkdown != nil && !validCollabInput(c, *in.DocMarkdown)) ||
+		(in.AcceptanceCriteria != nil && !validCollabInput(c, *in.AcceptanceCriteria)) {
 		return
 	}
 	explicitReqID := strings.TrimSpace(in.RequestID)
@@ -4837,6 +5035,9 @@ func (h *collabHandlers) acceptTakeover(c *gin.Context) {
 				}
 			}
 		}
+		if err := checkExpectedTopicVersion(fresh, in.ExpectedUpdatedAt, in.ExpectedContextVersion); err != nil {
+			return err
+		}
 		// Resolve device strictly BEFORE flipping takeover status so a failed lookup never locks out another colleague.
 		reqDevID := strings.TrimSpace(in.DeviceID)
 		if reqDevID != "" {
@@ -4882,7 +5083,36 @@ func (h *collabHandlers) acceptTakeover(c *gin.Context) {
 		if err != nil {
 			return err
 		}
-		frozen := h.buildFrozenContext(fresh, entries, sources, "")
+		if in.Title != nil || in.DocMarkdown != nil || in.AcceptanceCriteria != nil {
+			prevTitle, prevDoc, prevCriteria := fresh.Title, fresh.DocMarkdown, fresh.AcceptanceCriteria
+			if in.Title != nil {
+				if trimmed := strings.TrimSpace(*in.Title); trimmed != "" {
+					fresh.Title = trimmed
+				}
+			}
+			if in.DocMarkdown != nil {
+				fresh.DocMarkdown = *in.DocMarkdown
+			}
+			if in.AcceptanceCriteria != nil {
+				fresh.AcceptanceCriteria = *in.AcceptanceCriteria
+			}
+			if fresh.ContextVersion <= 0 {
+				fresh.ContextVersion = 1
+			}
+			if fresh.DocMarkdown != prevDoc || fresh.AcceptanceCriteria != prevCriteria {
+				fresh.ContextVersion++
+			}
+			if fresh.Title != prevTitle || fresh.DocMarkdown != prevDoc || fresh.AcceptanceCriteria != prevCriteria {
+				fresh.UpdatedBy = nonEmptyStr(actor, fresh.UpdatedBy)
+				savedTopic, uErr := tx.UpdateCollabTopic(fresh)
+				if uErr != nil {
+					return uErr
+				}
+				fresh = savedTopic
+			}
+		}
+		acceptReopenExtra := activeCycleReopenInstruction(tx, fresh, entries, fresh.ActiveRound, "")
+		frozen := h.buildFrozenContext(fresh, entries, sources, acceptReopenExtra)
 		if fresh.LinkedIssueID == "" && fresh.ProjectID != "" {
 			fresh.LinkedIssueID = "iss_" + fresh.ID
 		}
@@ -4977,6 +5207,16 @@ func (h *collabHandlers) acceptTakeover(c *gin.Context) {
 				Body:            strings.TrimSpace(curReq.PrivateNote),
 			})
 			curReq.PrivateNote = ""
+		}
+		if curReq.AssigneeUserID == 0 && actorUID > 0 && savedPrivNote != "" {
+			_, _ = tx.UpsertCollabPrivateNote(domain.CollabPrivateNote{
+				ID:              "cpn_" + uuid.NewString(),
+				TopicID:         t.ID,
+				RequestID:       curReq.ID,
+				SenderUserID:    curReq.RequestedByUserID,
+				RecipientUserID: actorUID,
+				Body:            savedPrivNote,
+			})
 		}
 		curReq.Status = "accepted"
 		curReq.AcceptedBy = nonEmptyStr(actor, "同事")

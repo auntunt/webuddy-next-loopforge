@@ -225,8 +225,12 @@ func collabConsensus(t domain.CollabTopic, entries []domain.CollabEntry) (decisi
 	for i, e := range entries {
 		switch e.Stance {
 		case "decision":
-			decision = i
-			open = nil
+			// Single-task blocking-question replies only resolve that specific question and
+			// must not discard earlier unresolved follow-up modification feedback.
+			if !isSingleTaskDecisionEntry(e) {
+				decision = i
+				open = nil
+			}
 		case "disagree":
 			open = append(open, e)
 		}

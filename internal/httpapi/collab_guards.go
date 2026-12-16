@@ -57,6 +57,62 @@ func listHandoffStateCommands(store *repo.Store, topicID string) []domain.Collab
 	return mergeCollabCommands(active, cancels)
 }
 
+func parseReopenEntry(e domain.CollabEntry) (string, int, bool) {
+	raw := strings.TrimSpace(e.MetaJSON)
+	if raw == "" || !strings.Contains(raw, "reopenReason") {
+		return "", 0, false
+	}
+	var em struct {
+		ReopenReason     any    `json:"reopenReason"`
+		ReopenReasonText string `json:"reopenReasonText"`
+		Round            int    `json:"round"`
+	}
+	if json.Unmarshal([]byte(raw), &em) != nil {
+		return "", 0, false
+	}
+	if txt := strings.TrimSpace(em.ReopenReasonText); txt != "" {
+		return txt, em.Round, true
+	}
+	if s, ok := em.ReopenReason.(string); ok && strings.TrimSpace(s) != "" {
+		return strings.TrimSpace(s), em.Round, true
+	}
+	if b, ok := em.ReopenReason.(bool); ok && b {
+		if txt := strings.TrimSpace(e.BodyMarkdown); txt != "" {
+			return txt, em.Round, true
+		}
+	}
+	return "", 0, false
+}
+
+func isAcceptedReceiptEntry(e domain.CollabEntry) bool {
+	if e.Kind != domain.CollabEntryKindAcceptanceReceipt {
+		return false
+	}
+	raw := strings.TrimSpace(e.MetaJSON)
+	if raw == "" {
+		return false
+	}
+	var rc struct {
+		Stage string `json:"stage"`
+	}
+	if json.Unmarshal([]byte(raw), &rc) != nil {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(rc.Stage), string(domain.AcceptanceStageBusinessAccepted))
+}
+
+func currentCycleBoundaryIndex(entries []domain.CollabEntry) int {
+	for i := len(entries) - 1; i >= 0; i-- {
+		if isAcceptedReceiptEntry(entries[i]) {
+			return i
+		}
+		if _, _, ok := parseReopenEntry(entries[i]); ok {
+			return i
+		}
+	}
+	return -1
+}
+
 // reopenInstructionForRound extracts the reopen modification reason scoped strictly
 // to the given round so claim-time rule refreshes preserve it without leaking across rounds.
 func reopenInstructionForRound(entries []domain.CollabEntry, round int, cmdMetaJSON string) string {
@@ -77,31 +133,55 @@ func reopenInstructionForRound(entries []domain.CollabEntry, round int, cmdMetaJ
 		return ""
 	}
 	for i := len(entries) - 1; i >= 0; i-- {
-		raw := strings.TrimSpace(entries[i].MetaJSON)
-		if raw == "" || !strings.Contains(raw, "reopenReason") {
-			continue
-		}
-		var em struct {
-			ReopenReason     any    `json:"reopenReason"`
-			ReopenReasonText string `json:"reopenReasonText"`
-			Round            int    `json:"round"`
-		}
-		if json.Unmarshal([]byte(raw), &em) != nil || em.Round != round {
-			continue
-		}
-		if txt := strings.TrimSpace(em.ReopenReasonText); txt != "" {
+		if txt, r, ok := parseReopenEntry(entries[i]); ok && r == round {
 			return txt
-		}
-		if s, ok := em.ReopenReason.(string); ok && strings.TrimSpace(s) != "" {
-			return strings.TrimSpace(s)
-		}
-		if b, ok := em.ReopenReason.(bool); ok && b {
-			if txt := strings.TrimSpace(entries[i].BodyMarkdown); txt != "" {
-				return txt
-			}
 		}
 	}
 	return ""
+}
+
+// activeCycleReopenInstruction resolves the reopen modification requirement active for
+// the current unaccepted cycle (surviving reply, follow-up, reverify, retry, and handoff)
+// while stopping strictly at any business_accepted receipt or newer reopen entry.
+func activeCycleReopenInstruction(store *repo.Store, topic domain.CollabTopic, entries []domain.CollabEntry, round int, cmdMetaJSON string) string {
+	if strings.EqualFold(strings.TrimSpace(topic.Status), "resolved") {
+		return ""
+	}
+	if txt := reopenInstructionForRound(entries, round, cmdMetaJSON); txt != "" {
+		return txt
+	}
+	if store != nil && round > 0 && strings.TrimSpace(topic.ID) != "" {
+		if starts, err := store.ListCollabCommandsByFilter(topic.ID, nil, "start", round, 3); err == nil {
+			for i := len(starts) - 1; i >= 0; i-- {
+				if txt := reopenInstructionForRound(nil, round, starts[i].MetaJSON); txt != "" {
+					return txt
+				}
+			}
+		}
+	}
+	for i := len(entries) - 1; i >= 0; i-- {
+		if isAcceptedReceiptEntry(entries[i]) {
+			return ""
+		}
+		if txt, r, ok := parseReopenEntry(entries[i]); ok {
+			if round <= 0 || r <= 0 || round >= r {
+				return txt
+			}
+			return ""
+		}
+	}
+	return ""
+}
+
+func openBlockingQuestionsForRound(entries []domain.CollabEntry, activeRound int) []domain.CollabBlockingQuestion {
+	all := extractBlockingQuestionsForRound(entries, activeRound)
+	var out []domain.CollabBlockingQuestion
+	for _, q := range all {
+		if q.Status == "" || q.Status == "open" {
+			out = append(out, q)
+		}
+	}
+	return out
 }
 
 func isTestAdditionRequested(instruction string) bool {
@@ -127,7 +207,7 @@ func hasTestChangeOrCheck(files []domain.DeliveryArtifact, checks []domain.Deliv
 	return false
 }
 
-func canViewTakeoverPrivateNote(actorUID int64, req *collabTakeoverRequest, canWrite bool) bool {
+func canViewTakeoverPrivateNote(actorUID int64, req *collabTakeoverRequest, _ bool) bool {
 	if req == nil {
 		return false
 	}
@@ -140,7 +220,10 @@ func canViewTakeoverPrivateNote(actorUID int64, req *collabTakeoverRequest, canW
 	if req.AssigneeUserID > 0 {
 		return actorUID > 0 && req.AssigneeUserID == actorUID
 	}
-	return canWrite && req.Status != "cancelled"
+	if req.Status == "accepted" && req.AcceptedByUserID > 0 {
+		return actorUID > 0 && req.AcceptedByUserID == actorUID
+	}
+	return false
 }
 
 func redactedTakeoverCopy(req *collabTakeoverRequest) *collabTakeoverRequest {
