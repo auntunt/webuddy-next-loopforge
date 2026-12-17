@@ -154,7 +154,16 @@ export default function App() {
   kbScopeKeyRef.current = currentScopeKey;
   const currentKBScope = kbScopes[currentScopeKey] ?? emptyKBScope();
   const currentKBStale = kbStaleByScope[currentScopeKey] ?? null;
-  const currentStaleSig = (currentKBStale?.staleKeys || []).join('|');
+  const currentStaleSig = currentKBStale
+    ? [
+        currentKBStale.status || '',
+        ...(currentKBStale.staleKeys || []),
+        ...(currentKBStale.unreachableKeys || []),
+        currentKBStale.unverifiedLegacy ? 'legacy' : '',
+      ]
+        .filter(Boolean)
+        .join('|')
+    : '';
   const currentStaleDismissed = Boolean(currentStaleSig && kbStaleDismissed[currentScopeKey] === currentStaleSig);
   const kbSummary = summarizeKBSelection(currentKBScope, kbSnippets);
   const selectedKeySet = new Set(currentKBScope.selectedKeys);
@@ -352,6 +361,18 @@ export default function App() {
     try {
       const boundTopicId = currentWorktree.ticketId?.startsWith('ct_') ? currentWorktree.ticketId : undefined;
       const res = await companionApi.startPTY({ worktreeId: currentWorktree.id, tool, topicId: boundTopicId, cols: 110, rows: 32 });
+      if (res.contextStale) {
+        const launchScopeKey = kbScopeKey(currentWorktree.projectId, currentWorktree.id);
+        setKbStaleByScope(prev => ({ ...prev, [launchScopeKey]: res.contextStale ?? null }));
+        setKbStaleDismissed(prev => {
+          const next = { ...prev };
+          delete next[launchScopeKey];
+          return next;
+        });
+      }
+      if (res.contextWarning) {
+        notify(res.contextWarning, 'info');
+      }
       if (sessions.length >= layoutCount && layoutCount < 4) {
         setLayoutCount(layoutCount === 1 ? 2 : 4);
       }
@@ -871,6 +892,11 @@ export default function App() {
               if (!currentStaleSig) return;
               setKbStaleDismissed(prev => ({ ...prev, [currentScopeKey]: currentStaleSig }));
             }}
+            onSyncStale={() => {
+              void loadKB({ alsoRefreshCatalog: true });
+              notify('已核对最新目录；请确认勾选后点击「写入 .webuddy/context.md」同步。', 'info');
+            }}
+            onClearStale={() => setKbClearOpen(true)}
             lastWritten={currentKBScope.lastWritten}
             kbQuery={kbQuery}
             kbLoading={kbLoading}

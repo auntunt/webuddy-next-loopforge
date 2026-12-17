@@ -127,6 +127,16 @@ export interface ContextStaleStatus {
   hasStale: boolean;
   staleCount: number;
   staleKeys: string[];
+  status?: 'none' | 'manual_only' | 'empty' | 'fresh' | 'stale' | 'unreachable' | 'unverified' | string;
+  safeToAutoReference?: boolean;
+  missingKeys?: string[];
+  missingCount?: number;
+  revisedKeys?: string[];
+  revisedCount?: number;
+  unreachableKeys?: string[];
+  unreachableCount?: number;
+  unverifiedLegacy?: boolean;
+  activeWrittenCount?: number;
 }
 
 export interface MaterializeResult {

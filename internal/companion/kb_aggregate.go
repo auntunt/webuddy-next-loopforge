@@ -126,7 +126,7 @@ func knowledgeSnippets(items []SharedKBItem, source string) []ContextSnippet {
 		if source == "project_kb" {
 			category = firstNonEmptyStr(category, "project")
 		}
-		out = append(out, ContextSnippet{ID: it.ID, Source: source, Category: category, Title: it.Title, Summary: it.Summary, Content: firstNonEmptyStr(it.Content, it.Summary), Tags: it.Tags})
+		out = append(out, ContextSnippet{ID: it.ID, Source: source, Category: category, Title: it.Title, Summary: it.Summary, Content: firstNonEmptyStr(it.Content, it.Summary), Tags: it.Tags, Version: it.Version})
 	}
 	return out
 }

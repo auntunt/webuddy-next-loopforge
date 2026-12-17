@@ -381,6 +381,7 @@ type SharedKBItem struct {
 	Revoked           bool     `json:"revoked,omitempty"`
 	ExpiresAt         string   `json:"expiresAt,omitempty"`
 	UpdatedAt         string   `json:"updatedAt,omitempty"`
+	Version           int      `json:"version,omitempty"`
 }
 
 // PublishSharedKBRequest publishes a distilled taste or engineering lesson to Webuddy Shared KB.

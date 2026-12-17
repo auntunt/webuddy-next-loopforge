@@ -806,9 +806,11 @@ func NewServer(svc *Service) http.Handler {
 		}
 		body.TopicID = strings.TrimSpace(body.TopicID)
 		wtPath := strings.TrimSpace(body.Path)
-		if body.WorktreeID != "" {
+		wtProjectID := ""
+		if body.WorktreeID != "" && svc.Worktrees != nil {
 			if wt, ok := svc.Worktrees.Get(body.WorktreeID); ok {
 				wtPath = wt.Path
+				wtProjectID = strings.TrimSpace(wt.ProjectID)
 			}
 		}
 		if wtPath == "" && body.TopicID != "" {
@@ -823,6 +825,15 @@ func NewServer(svc *Service) http.Handler {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "worktreeId or path is required"})
 			return
 		}
+		if wtProjectID == "" && svc.Worktrees != nil {
+			cleanTarget := filepath.Clean(wtPath)
+			for _, wt := range svc.Worktrees.List(c.Request.Context(), nil) {
+				if filepath.Clean(wt.Path) == cleanTarget && strings.TrimSpace(wt.ProjectID) != "" {
+					wtProjectID = strings.TrimSpace(wt.ProjectID)
+					break
+				}
+			}
+		}
 		tool := firstNonEmptyStr(body.Tool, PreferredDefaultTUI(svc.Config(), svc.Tools()))
 		shouldDrop := body.TopicID != "" && (body.SyncDrop == nil || *body.SyncDrop)
 		if shouldDrop {
@@ -835,9 +846,21 @@ func NewServer(svc *Service) http.Handler {
 				body.Prompt = dropOut.PromptText
 			}
 		}
+		var contextStale *ContextStaleStatus
+		var contextWarning string
+		contextSkipped := false
 		if strings.TrimSpace(body.Prompt) == "" && tool != "shell" {
 			for _, name := range []string{".webuddy/collab-drop.md", ".webuddy/task.md", ".webuddy/context.md", ".webuddy-handoff.md"} {
 				if info, err := os.Lstat(filepath.Join(wtPath, name)); err == nil && info.Mode().IsRegular() {
+					if name == ".webuddy/context.md" {
+						st, warn := EvaluateWorktreeContextForLaunch(c.Request.Context(), svc, wtPath, wtProjectID)
+						if st != nil && !st.SafeToAutoReference {
+							contextStale = st
+							contextWarning = warn
+							contextSkipped = true
+							continue
+						}
+					}
 					body.Prompt = "请先阅读工作区 " + name + "，按交接内容继续执行当前任务并验证结果。"
 					break
 				}
@@ -852,7 +875,13 @@ func NewServer(svc *Service) http.Handler {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
-		c.JSON(http.StatusOK, gin.H{"ok": true, "session": sess})
+		resp := gin.H{"ok": true, "session": sess}
+		if contextSkipped {
+			resp["contextSkipped"] = true
+			resp["contextStale"] = contextStale
+			resp["contextWarning"] = contextWarning
+		}
+		c.JSON(http.StatusOK, resp)
 	}
 	r.GET("/api/pty/sessions", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"ok": true, "sessions": svc.PTYs.ListByTopic(c.Query("topicId"))})
@@ -963,7 +992,7 @@ func NewServer(svc *Service) http.Handler {
 		resp := gin.H{"ok": true, "snippets": snippets, "warnings": warnings}
 		if q == "" && wtID != "" && svc.Worktrees != nil {
 			if wt, ok := svc.Worktrees.Get(wtID); ok {
-				resp["contextStale"] = CheckWorktreeContextStale(wt.Path, snippets, warnings)
+				resp["contextStale"] = checkWorktreeContextStale(wt.Path, pid != "", snippets, warnings)
 			}
 		}
 		c.JSON(http.StatusOK, resp)

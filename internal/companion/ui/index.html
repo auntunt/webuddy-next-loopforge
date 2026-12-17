@@ -267,9 +267,11 @@
           </div>
           <div id="kbStaleFileBanner" style="display:none;background:rgba(251,191,36,.12);border:1px solid rgba(251,191,36,.45);border-radius:6px;padding:6px 8px;font-size:11px;line-height:1.4;color:var(--text)">
             <div id="kbStaleFileText"></div>
-            <div style="display:flex;gap:8px;margin-top:5px">
-              <button class="btn sm" id="btnDismissStaleKB" type="button">忽略提示</button>
+            <div style="display:flex;gap:8px;margin-top:5px;flex-wrap:wrap">
+              <button class="btn primary sm" id="btnSyncStaleKB" type="button" style="display:none">核对并更新</button>
+              <button class="btn sm" id="btnClearStaleKB" type="button" style="display:none">仅清空生成区</button>
               <button class="btn sm" id="btnRefreshStaleKB" type="button">刷新检查</button>
+              <button class="btn sm" id="btnDismissStaleKB" type="button">忽略提示</button>
             </div>
           </div>
           <div id="kbMissingBanner" style="display:none;background:rgba(248,113,113,.1);border:1px solid rgba(248,113,113,.4);border-radius:6px;padding:6px 8px;font-size:11px;line-height:1.4;color:var(--text)">
@@ -992,7 +994,16 @@ async function startPTY(worktreeId, tool) {
     method: 'POST',
     body: JSON.stringify({ worktreeId, tool, cols: 110, rows: 32 })
   });
+  if (res.contextStale) {
+    const wt = (state.data?.worktrees || []).find(w => w.id === worktreeId) || currentWorktree();
+    const sc = getKbScope(getKbScopeKey(wt));
+    sc.contextStale = res.contextStale;
+    sc.staleDismissedKey = '';
+  }
   await loadState();
+  if (res.contextStale) {
+    renderKBList();
+  }
   if (state.paneSessionIds.length >= state.layoutCount && state.layoutCount < 4) {
     state.layoutCount = Math.min(4, state.paneSessionIds.length + 1 === 2 ? 2 : 4);
     document.querySelectorAll('.layout-btn').forEach(b => b.classList.toggle('active', Number(b.dataset.layout) === state.layoutCount));
@@ -1045,11 +1056,18 @@ function renderKBList() {
   document.getElementById('btnInjectActive').disabled = blocked;
 
   const staleBanner = document.getElementById('kbStaleFileBanner');
-  const staleKeys = Array.isArray(sc.contextStale?.staleKeys) ? sc.contextStale.staleKeys : [];
-  const staleSig = staleKeys.join('|');
-  if (sc.contextStale?.hasStale && staleSig && sc.staleDismissedKey !== staleSig) {
-    document.getElementById('kbStaleFileText').textContent =
-      `当前工作区 .webuddy/context.md 包含 ${sc.contextStale.staleCount || staleKeys.length} 条已撤销或失效的旧规则。为保护手写备注，不会自动改写文件；请核对勾选后手动重新写入以同步。`;
+  const st = sc.contextStale;
+  const staleSig = kbStaleSignature(st);
+  const showStale = !!(st && (st.hasStale || st.status === 'unreachable' || st.status === 'unverified') && staleSig && sc.staleDismissedKey !== staleSig);
+  if (showStale) {
+    document.getElementById('kbStaleFileText').textContent = kbStaleMessage(st);
+    const activeWritten = st.activeWrittenCount || 0;
+    const missingN = st.missingCount || 0;
+    const revisedN = st.revisedCount || 0;
+    const canSync = activeWritten > 0 || (revisedN > 0 && missingN === 0);
+    const canClearOnly = activeWritten === 0 && (missingN > 0 || !!st.unverifiedLegacy);
+    document.getElementById('btnSyncStaleKB').style.display = canSync ? 'inline-block' : 'none';
+    document.getElementById('btnClearStaleKB').style.display = canClearOnly ? 'inline-block' : 'none';
     staleBanner.style.display = 'block';
   } else {
     staleBanner.style.display = 'none';
@@ -1304,12 +1322,50 @@ document.getElementById('btnClearContext').onclick = () => {
     materializeKB('', 'safe', true);
   }
 };
+function kbStaleSignature(st) {
+  if (!st) return '';
+  const parts = [
+    st.status || '',
+    ...(Array.isArray(st.staleKeys) ? st.staleKeys : []),
+    ...(Array.isArray(st.unreachableKeys) ? st.unreachableKeys : []),
+    st.unverifiedLegacy ? 'legacy' : '',
+  ].filter(Boolean);
+  return parts.join('|');
+}
+
+function kbStaleMessage(st) {
+  if (!st) return '';
+  const missingN = st.missingCount || 0;
+  const revisedN = st.revisedCount || 0;
+  const unreachN = st.unreachableCount || 0;
+  if (st.status === 'unreachable' || (unreachN > 0 && missingN === 0 && revisedN === 0)) {
+    return `暂时无法核验当前工作区 .webuddy/context.md 中的 ${unreachN || 1} 条规则（来源不可达），启动助手时将跳过自动引用；请恢复连接后点击「刷新检查」。`;
+  }
+  if (st.status === 'unverified' || (st.unverifiedLegacy && missingN === 0 && revisedN === 0)) {
+    return '当前工作区 .webuddy/context.md 尚未核验（旧格式元数据或生成区存在外部改动），启动助手时将跳过自动引用；为保护手写备注，不会自动改写文件。';
+  }
+  if (missingN > 0 && revisedN > 0) {
+    return `当前工作区 .webuddy/context.md 包含 ${missingN} 条已撤销或失效规则、${revisedN} 条已在团队侧更新的规则。为保护手写备注，不会自动改写文件，启动助手时也将跳过旧文件。`;
+  }
+  if (revisedN > 0) {
+    return `当前工作区 .webuddy/context.md 包含 ${revisedN} 条已在团队侧更新的旧版本规则。为保护手写备注，不会自动改写文件，请「核对并更新」以同步最新版本。`;
+  }
+  const n = st.staleCount || missingN || (Array.isArray(st.staleKeys) ? st.staleKeys.length : 0);
+  return `当前工作区 .webuddy/context.md 包含 ${n} 条已撤销或失效的旧规则。为保护手写备注，不会自动改写文件；请核对后清空生成区或重新写入。`;
+}
+
 document.getElementById('btnReloadKB').onclick = () => loadKB({ alsoRefreshCatalog: true });
 document.getElementById('btnRefreshStaleKB').onclick = () => loadKB({ alsoRefreshCatalog: true });
+document.getElementById('btnSyncStaleKB').onclick = async () => {
+  await loadKB({ alsoRefreshCatalog: true });
+  document.getElementById('btnWriteContext')?.focus();
+};
+document.getElementById('btnClearStaleKB').onclick = () => {
+  document.getElementById('btnClearContext')?.click();
+};
 document.getElementById('btnDismissStaleKB').onclick = () => {
   const sc = getKbScope(getKbScopeKey(currentWorktree()));
-  const keys = Array.isArray(sc.contextStale?.staleKeys) ? sc.contextStale.staleKeys : [];
-  sc.staleDismissedKey = keys.join('|');
+  sc.staleDismissedKey = kbStaleSignature(sc.contextStale);
   renderKBList();
 };
 document.getElementById('btnRetryMissingKB').onclick = () => loadKB({ alsoRefreshCatalog: true });

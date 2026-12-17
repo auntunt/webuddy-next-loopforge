@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 )
@@ -38,6 +39,7 @@ type ContextSnippet struct {
 	Summary  string   `json:"summary,omitempty"`
 	Content  string   `json:"content"`
 	Tags     []string `json:"tags,omitempty"`
+	Version  int      `json:"version,omitempty"`
 }
 
 // KBSnippetKey builds a collision-free identity key across knowledge sources.
@@ -192,33 +194,96 @@ func fullContextSHA256(s string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+type contextWrittenItem struct {
+	Key           string `json:"key"`
+	Source        string `json:"source"`
+	ID            string `json:"id"`
+	ContentSHA256 string `json:"contentSha256"`
+	Version       int    `json:"version,omitempty"`
+}
+
 type contextFileMeta struct {
-	WrittenKeys   []string `json:"writtenKeys"`
-	UpdatedAt     string   `json:"updatedAt,omitempty"`
-	ContextSHA256 string   `json:"contextSha256,omitempty"`
-	InnerSHA256   string   `json:"innerSha256,omitempty"`
-	LastInner     string   `json:"lastInner,omitempty"`
+	MetaVersion   int                  `json:"metaVersion,omitempty"`
+	ProjectID     string               `json:"projectId,omitempty"`
+	WrittenKeys   []string             `json:"writtenKeys"`
+	WrittenItems  []contextWrittenItem `json:"writtenItems,omitempty"`
+	UpdatedAt     string               `json:"updatedAt,omitempty"`
+	ContextSHA256 string               `json:"contextSha256,omitempty"`
+	InnerSHA256   string               `json:"innerSha256,omitempty"`
+	LastInner     string               `json:"lastInner,omitempty"`
 }
 
 // ContextStaleStatus reports whether an existing .webuddy/context.md contains
-// generated keys that are no longer active in the current effective catalog.
-// Only opaque keys and counts are returned so revoked titles/bodies never leak.
+// generated rules/knowledge that were revoked, expired, revised in place,
+// unreachable to verify, or unverified by legacy metadata.
+// Only opaque keys, counts, and status flags are returned so rule titles/bodies never leak.
 type ContextStaleStatus struct {
-	HasStale   bool     `json:"hasStale"`
-	StaleCount int      `json:"staleCount"`
-	StaleKeys  []string `json:"staleKeys"`
+	HasStale            bool     `json:"hasStale"`
+	StaleCount          int      `json:"staleCount"`
+	StaleKeys           []string `json:"staleKeys"`
+	Status              string   `json:"status,omitempty"`
+	SafeToAutoReference bool     `json:"safeToAutoReference"`
+	MissingKeys         []string `json:"missingKeys,omitempty"`
+	MissingCount        int      `json:"missingCount,omitempty"`
+	RevisedKeys         []string `json:"revisedKeys,omitempty"`
+	RevisedCount        int      `json:"revisedCount,omitempty"`
+	UnreachableKeys     []string `json:"unreachableKeys,omitempty"`
+	UnreachableCount    int      `json:"unreachableCount,omitempty"`
+	UnverifiedLegacy    bool     `json:"unverifiedLegacy,omitempty"`
+	ActiveWrittenCount  int      `json:"activeWrittenCount,omitempty"`
+}
+
+func snippetContentDigest(sn ContextSnippet) string {
+	var cleanTags []string
+	for _, t := range sn.Tags {
+		t = strings.TrimSpace(t)
+		if t != "" {
+			cleanTags = append(cleanTags, t)
+		}
+	}
+	sort.Strings(cleanTags)
+	// Canonical content digest excludes updatedAt, hitCount, timestamps, and outside manual notes.
+	content := strings.TrimSpace(sn.Content)
+	if content == "" {
+		content = strings.TrimSpace(sn.Summary)
+	}
+	payload := struct {
+		Source   string   `json:"source"`
+		ID       string   `json:"id"`
+		Title    string   `json:"title"`
+		Summary  string   `json:"summary,omitempty"`
+		Content  string   `json:"content"`
+		Category string   `json:"category,omitempty"`
+		Tags     []string `json:"tags,omitempty"`
+	}{
+		Source:   strings.TrimSpace(sn.Source),
+		ID:       strings.TrimSpace(sn.ID),
+		Title:    strings.TrimSpace(sn.Title),
+		Summary:  strings.TrimSpace(sn.Summary),
+		Content:  content,
+		Category: strings.TrimSpace(sn.Category),
+		Tags:     cleanTags,
+	}
+	raw, _ := json.Marshal(payload)
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
 }
 
 func readContextMeta(ctxDir string) contextFileMeta {
+	m, _ := readContextMetaWithFound(ctxDir)
+	return m
+}
+
+func readContextMetaWithFound(ctxDir string) (contextFileMeta, bool) {
 	raw, err := os.ReadFile(filepath.Join(ctxDir, contextMetaFileName))
 	if err != nil {
-		return contextFileMeta{}
+		return contextFileMeta{}, false
 	}
 	var m contextFileMeta
 	if json.Unmarshal(raw, &m) != nil {
-		return contextFileMeta{}
+		return contextFileMeta{}, false
 	}
-	return m
+	return m, true
 }
 
 func writeContextMeta(ctxDir string, keys []string, finalContent, inner, updatedAt string) {
@@ -233,6 +298,40 @@ func writeContextMeta(ctxDir string, keys []string, finalContent, inner, updated
 	}
 	m := contextFileMeta{
 		WrittenKeys:   cleanKeys,
+		UpdatedAt:     updatedAt,
+		ContextSHA256: fullContextSHA256(finalContent),
+		InnerSHA256:   fullContextSHA256(inner),
+		LastInner:     inner,
+	}
+	if raw, err := json.Marshal(m); err == nil {
+		_ = writeFileAtomic(filepath.Join(ctxDir, contextMetaFileName), raw, 0o600)
+	}
+}
+
+func writeContextMetaWithItems(ctxDir, projectID string, snippets []ContextSnippet, finalContent, inner, updatedAt string) {
+	seen := make(map[string]bool, len(snippets))
+	cleanKeys := make([]string, 0, len(snippets))
+	items := make([]contextWrittenItem, 0, len(snippets))
+	for _, sn := range snippets {
+		k := KBSnippetKey(sn.Source, sn.ID)
+		if k == "" || seen[k] {
+			continue
+		}
+		seen[k] = true
+		cleanKeys = append(cleanKeys, k)
+		items = append(items, contextWrittenItem{
+			Key:           k,
+			Source:        strings.TrimSpace(sn.Source),
+			ID:            strings.TrimSpace(sn.ID),
+			ContentSHA256: snippetContentDigest(sn),
+			Version:       sn.Version,
+		})
+	}
+	m := contextFileMeta{
+		MetaVersion:   2,
+		ProjectID:     strings.TrimSpace(projectID),
+		WrittenKeys:   cleanKeys,
+		WrittenItems:  items,
 		UpdatedAt:     updatedAt,
 		ContextSHA256: fullContextSHA256(finalContent),
 		InnerSHA256:   fullContextSHA256(inner),
@@ -261,40 +360,213 @@ func failedSourcesFromWarnings(warnings []string) map[string]bool {
 }
 
 // CheckWorktreeContextStale checks whether wtPath/.webuddy/context.md still holds
-// previously materialized keys absent from the current active catalog.
+// previously materialized items that are revoked, expired, revised in place,
+// unreachable to verify, or lack digest proof in legacy metadata.
 func CheckWorktreeContextStale(wtPath string, catalog []ContextSnippet, warnings []string) *ContextStaleStatus {
-	out := &ContextStaleStatus{StaleKeys: make([]string, 0)}
+	return checkWorktreeContextStale(wtPath, true, catalog, warnings)
+}
+
+func checkWorktreeContextStale(wtPath string, projectIDQueried bool, catalog []ContextSnippet, warnings []string) *ContextStaleStatus {
+	out := &ContextStaleStatus{StaleKeys: make([]string, 0), Status: "none"}
 	if strings.TrimSpace(wtPath) == "" {
 		return out
 	}
 	ctxDir := filepath.Join(wtPath, contextDirName)
 	raw, err := os.ReadFile(filepath.Join(ctxDir, contextFileName))
-	if err != nil || !strings.Contains(string(raw), contextStartMarker) {
+	if err != nil {
 		return out
 	}
-	meta := readContextMeta(ctxDir)
-	if len(meta.WrittenKeys) == 0 {
+	rawStr := string(raw)
+	if !strings.Contains(rawStr, contextStartMarker) && !strings.Contains(rawStr, contextEndPrefix) {
+		out.Status = "manual_only"
+		out.SafeToAutoReference = true
 		return out
 	}
-	active := make(map[string]bool, len(catalog))
+
+	prefix, oldInner, suffix, expectedHash, state := parseManagedContextBlock(rawStr)
+	hashOK := state == "ok" && shortContextSHA256(oldInner) == expectedHash
+	hasManual := strings.TrimSpace(prefix) != "" || strings.TrimSpace(suffix) != ""
+	if hashOK && strings.TrimSpace(oldInner) == "" {
+		out.Status = "empty"
+		out.SafeToAutoReference = hasManual
+		return out
+	}
+
+	meta, metaFound := readContextMetaWithFound(ctxDir)
+	if !hashOK {
+		out.UnverifiedLegacy = true
+	}
+	if !metaFound {
+		out.UnverifiedLegacy = true
+		out.Status = "unverified"
+		return out
+	}
+	if meta.MetaVersion >= 2 && meta.InnerSHA256 != "" && state == "ok" && fullContextSHA256(oldInner) != meta.InnerSHA256 {
+		out.UnverifiedLegacy = true
+	}
+
+	active := make(map[string]ContextSnippet, len(catalog))
 	for _, sn := range catalog {
 		if k := KBSnippetKey(sn.Source, sn.ID); k != "" {
-			active[k] = true
+			active[k] = sn
 		}
 	}
 	failed := failedSourcesFromWarnings(warnings)
-	for _, k := range meta.WrittenKeys {
-		if active[k] {
-			continue
+	isSourceUnreachable := func(src string) bool {
+		if failed[src] {
+			return true
 		}
-		if src, _, has := strings.Cut(k, ":"); has && failed[src] {
-			continue
+		if src == "project_kb" && !projectIDQueried {
+			return true
 		}
-		out.StaleKeys = append(out.StaleKeys, k)
+		return false
 	}
+
+	entries := make([]contextWrittenItem, 0, max(len(meta.WrittenItems), len(meta.WrittenKeys)))
+	if meta.MetaVersion >= 2 && len(meta.WrittenItems) > 0 {
+		entries = append(entries, meta.WrittenItems...)
+	} else {
+		for _, k := range meta.WrittenKeys {
+			src, id, _ := strings.Cut(k, ":")
+			entries = append(entries, contextWrittenItem{Key: k, Source: src, ID: id})
+		}
+		if len(entries) == 0 && meta.MetaVersion < 2 {
+			out.UnverifiedLegacy = true
+		}
+	}
+
+	seenStale := make(map[string]bool)
+	for _, ent := range entries {
+		k := strings.TrimSpace(ent.Key)
+		if k == "" {
+			continue
+		}
+		src := strings.TrimSpace(ent.Source)
+		if src == "" {
+			src, _, _ = strings.Cut(k, ":")
+		}
+		cur, ok := active[k]
+		if !ok {
+			if isSourceUnreachable(src) {
+				out.UnreachableKeys = append(out.UnreachableKeys, k)
+				continue
+			}
+			out.MissingKeys = append(out.MissingKeys, k)
+			if !seenStale[k] {
+				seenStale[k] = true
+				out.StaleKeys = append(out.StaleKeys, k)
+			}
+			continue
+		}
+		out.ActiveWrittenCount++
+		if strings.TrimSpace(ent.ContentSHA256) == "" {
+			out.UnverifiedLegacy = true
+			continue
+		}
+		if snippetContentDigest(cur) != ent.ContentSHA256 {
+			out.RevisedKeys = append(out.RevisedKeys, k)
+			if !seenStale[k] {
+				seenStale[k] = true
+				out.StaleKeys = append(out.StaleKeys, k)
+			}
+		}
+	}
+
+	out.MissingCount = len(out.MissingKeys)
+	out.RevisedCount = len(out.RevisedKeys)
+	out.UnreachableCount = len(out.UnreachableKeys)
 	out.StaleCount = len(out.StaleKeys)
 	out.HasStale = out.StaleCount > 0
+
+	switch {
+	case out.HasStale:
+		out.Status = "stale"
+	case out.UnreachableCount > 0:
+		out.Status = "unreachable"
+	case out.UnverifiedLegacy:
+		out.Status = "unverified"
+	default:
+		out.Status = "fresh"
+		out.SafeToAutoReference = true
+	}
 	return out
+}
+
+// EvaluateWorktreeContextForLaunch re-verifies an existing .webuddy/context.md
+// independently of whether the UI reloaded the KB catalog. Pure handwritten files
+// and untouched fresh managed blocks are safe to auto-reference.
+func EvaluateWorktreeContextForLaunch(ctx context.Context, svc *Service, wtPath, projectID string) (*ContextStaleStatus, string) {
+	if strings.TrimSpace(wtPath) == "" {
+		return &ContextStaleStatus{Status: "none"}, ""
+	}
+	ctxDir := filepath.Join(wtPath, contextDirName)
+	raw, err := os.ReadFile(filepath.Join(ctxDir, contextFileName))
+	if err != nil {
+		return &ContextStaleStatus{Status: "none"}, ""
+	}
+	rawStr := string(raw)
+	if !strings.Contains(rawStr, contextStartMarker) && !strings.Contains(rawStr, contextEndPrefix) {
+		return &ContextStaleStatus{Status: "manual_only", SafeToAutoReference: true}, ""
+	}
+
+	prefix, oldInner, suffix, expectedHash, state := parseManagedContextBlock(rawStr)
+	hashOK := state == "ok" && shortContextSHA256(oldInner) == expectedHash
+	hasManual := strings.TrimSpace(prefix) != "" || strings.TrimSpace(suffix) != ""
+	if hashOK && strings.TrimSpace(oldInner) == "" {
+		return &ContextStaleStatus{Status: "empty", SafeToAutoReference: hasManual}, ""
+	}
+
+	meta, metaFound := readContextMetaWithFound(ctxDir)
+	if !metaFound {
+		st := &ContextStaleStatus{
+			StaleKeys:        make([]string, 0),
+			Status:           "unverified",
+			UnverifiedLegacy: true,
+		}
+		return st, "当前工作区 .webuddy/context.md 尚未核验（缺少元数据），已跳过自动引用并直接启动助手。"
+	}
+
+	pid := firstNonEmptyStr(strings.TrimSpace(projectID), strings.TrimSpace(meta.ProjectID))
+	needsRemote := false
+	checkKeys := meta.WrittenKeys
+	if meta.MetaVersion >= 2 && len(meta.WrittenItems) > 0 {
+		checkKeys = checkKeys[:0]
+		for _, it := range meta.WrittenItems {
+			checkKeys = append(checkKeys, it.Key)
+		}
+	}
+	for _, k := range checkKeys {
+		src, _, _ := strings.Cut(strings.TrimSpace(k), ":")
+		if src != "git_kb" && src != "taste" {
+			needsRemote = true
+			break
+		}
+	}
+
+	var catalog []ContextSnippet
+	var warnings []string
+	if svc != nil {
+		if needsRemote {
+			catalog, warnings = svc.aggregateKB(ctx, pid, "")
+		} else {
+			catalog, warnings = svc.localKBSnippets("")
+		}
+	} else if needsRemote {
+		warnings = []string{"shared_kb: unavailable", "project_kb: unavailable", "rules: unavailable"}
+	}
+
+	st := checkWorktreeContextStale(wtPath, pid != "", catalog, warnings)
+	if st.SafeToAutoReference {
+		return st, ""
+	}
+	switch st.Status {
+	case "stale":
+		return st, "当前工作区 .webuddy/context.md 包含已撤销或已更新的旧规则，已跳过自动引用并直接启动助手。"
+	case "unreachable":
+		return st, "暂时无法核验 .webuddy/context.md 中的规则（来源不可达），已跳过自动引用并直接启动助手。"
+	default:
+		return st, "当前工作区 .webuddy/context.md 尚未核验（旧格式元数据或生成区已改动），已跳过自动引用并直接启动助手。"
+	}
 }
 
 func isLowerHex16(s string) bool {
@@ -653,8 +925,10 @@ func MaterializeContext(ctx context.Context, wtMgr *WorktreeManager, ptyMgr *PTY
 	inner := ""
 	requested := 0
 	mounted := 0
+	var mountedSnippets []ContextSnippet
 	if !req.Clear {
-		inner, requested, mounted = renderContextPackMarkdown(req, nowStr)
+		inner, requested, mountedSnippets = renderContextPackMarkdownMounted(req, nowStr)
+		mounted = len(mountedSnippets)
 	}
 
 	var finalContent string
@@ -881,15 +1155,10 @@ func MaterializeContext(ctx context.Context, wtMgr *WorktreeManager, ptyMgr *PTY
 	if err := writeFileAtomic(ctxFile, []byte(finalContent), 0o600); err != nil {
 		return nil, err
 	}
-	var writtenKeys []string
-	if !req.Clear {
-		for _, sn := range req.Snippets {
-			if k := KBSnippetKey(sn.Source, sn.ID); k != "" {
-				writtenKeys = append(writtenKeys, k)
-			}
-		}
+	if req.Clear {
+		mountedSnippets = nil
 	}
-	writeContextMeta(ctxDir, writtenKeys, finalContent, inner, nowStr)
+	writeContextMetaWithItems(ctxDir, firstNonEmptyStr(strings.TrimSpace(req.ProjectID), wtProjectID), mountedSnippets, finalContent, inner, nowStr)
 
 	estTok := EstimateTokens(inner)
 	if estTok == 0 && finalContent != "" {
@@ -927,6 +1196,11 @@ func MaterializeContext(ctx context.Context, wtMgr *WorktreeManager, ptyMgr *PTY
 }
 
 func renderContextPackMarkdown(req MaterializeContextRequest, nowStr string) (string, int, int) {
+	inner, total, mounted := renderContextPackMarkdownMounted(req, nowStr)
+	return inner, total, len(mounted)
+}
+
+func renderContextPackMarkdownMounted(req MaterializeContextRequest, nowStr string) (string, int, []ContextSnippet) {
 	var b strings.Builder
 	b.WriteString("# Webuddy Embedded Knowledge Context\n\n")
 	b.WriteString(fmt.Sprintf("> Generated locally by Webuddy Companion at %s (Zero-MCP direct mount)\n\n", nowStr))
@@ -936,7 +1210,7 @@ func renderContextPackMarkdown(req MaterializeContextRequest, nowStr string) (st
 	}
 
 	if len(req.Snippets) == 0 {
-		return b.String(), 0, 0
+		return b.String(), 0, nil
 	}
 
 	seen := make(map[[2]string]bool)
@@ -979,11 +1253,11 @@ func renderContextPackMarkdown(req MaterializeContextRequest, nowStr string) (st
 		}
 		if EstimateTokens(b.String()+section.String()) > 12000 {
 			fmt.Fprintf(&b, "> 另有 %d 条因 token 预算未挂载\n", len(unique)-i)
-			return b.String(), len(unique), i
+			return b.String(), len(unique), unique[:i]
 		}
 		b.WriteString(section.String())
 	}
-	return b.String(), len(unique), len(unique)
+	return b.String(), len(unique), unique
 }
 
 func truncateRunes(s string, max int) string {

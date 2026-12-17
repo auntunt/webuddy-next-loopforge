@@ -131,7 +131,13 @@ export const companionApi = {
   wakeDesktop: (body: { worktreeId: string; tool?: string; inTerminal?: boolean }) =>
     req<{ ok: boolean }>('/api/wake', { method: 'POST', body: JSON.stringify(body) }),
   startPTY: (body: { worktreeId: string; tool: string; prompt?: string; topicId?: string; cols: number; rows: number }) =>
-    req<{ ok: boolean; session: PTYSessionSummary }>('/api/pty/sessions', { method: 'POST', body: JSON.stringify(body) }),
+    req<{
+      ok: boolean;
+      session: PTYSessionSummary;
+      contextSkipped?: boolean;
+      contextStale?: ContextStaleStatus;
+      contextWarning?: string;
+    }>('/api/pty/sessions', { method: 'POST', body: JSON.stringify(body) }),
   killPTY: (id: string) => req<{ ok: boolean }>(`/api/pty/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   fetchDistillReport: () => req<{ ok: boolean; report: DistillationReport }>('/api/distill/report?refresh=1'),
   saveTasteAtom: (atom: Partial<TasteAtom>) =>

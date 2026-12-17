@@ -12,6 +12,8 @@ interface RightDrawerProps {
   contextStale?: ContextStaleStatus | null;
   staleDismissed?: boolean;
   onDismissStale?: () => void;
+  onSyncStale?: () => void;
+  onClearStale?: () => void;
   lastWritten: KBWriteRecord | null;
   kbQuery: string;
   kbLoading: boolean;
@@ -40,6 +42,24 @@ const sourceBadgeClass = (s: ContextSnippet['source']) => {
   return 'bg-[var(--warning-soft)] text-[var(--warning)]';
 };
 
+function staleBannerMessage(st: ContextStaleStatus): string {
+  const missingN = st.missingCount || 0;
+  const revisedN = st.revisedCount || 0;
+  const unreachN = st.unreachableCount || 0;
+  if (st.status === 'unreachable' || (unreachN > 0 && missingN === 0 && revisedN === 0)) {
+    return `暂时无法核验 .webuddy/context.md 中的 ${unreachN || 1} 条规则（来源不可达），启动助手时将跳过自动引用；请恢复连接后点击「刷新检查」。`;
+  }
+  if (st.status === 'unverified' || (st.unverifiedLegacy && missingN === 0 && revisedN === 0)) {
+    return '当前工作区 .webuddy/context.md 尚未核验（旧格式元数据或生成区存在外部改动），启动助手时将跳过自动引用；为保护手写备注，不会自动改写文件。';
+  }
+  if (missingN > 0 && revisedN > 0) {
+    return `当前工作区 .webuddy/context.md 包含 ${missingN} 条已撤销或失效规则、${revisedN} 条已在团队侧更新的规则。为保护手写备注，不会自动改写文件。`;
+  }
+  if (revisedN > 0) {
+    return `当前工作区 .webuddy/context.md 包含 ${revisedN} 条已在团队侧更新的旧版本规则。为保护手写备注，不会自动改写文件；请「核对并更新」以同步最新版本。`;
+  }
+  return `当前工作区 .webuddy/context.md 包含 ${st.staleCount || missingN} 条已撤销或失效的旧规则。为保护手写备注，不会自动改写文件；请核对后清空生成区或重新写入。`;
+}
 export function RightDrawer(props: RightDrawerProps) {
   const {
     open,
@@ -60,6 +80,13 @@ export function RightDrawer(props: RightDrawerProps) {
   } = props;
 
   const trimmedQuery = kbQuery.trim();
+  const stale = props.contextStale;
+  const showStale = Boolean(stale && (stale.hasStale || stale.status === 'unreachable' || stale.status === 'unverified') && !props.staleDismissed);
+  const staleActive = stale?.activeWrittenCount || 0;
+  const staleMissing = stale?.missingCount || 0;
+  const staleRevised = stale?.revisedCount || 0;
+  const showStaleSync = staleActive > 0 || (staleRevised > 0 && staleMissing === 0);
+  const showStaleClearOnly = staleActive === 0 && (staleMissing > 0 || Boolean(stale?.unverifiedLegacy));
   const writeBlocked = kbLoading || kbWriting || !hasWorktree || summary.total === 0 || summary.missing > 0 || summary.unavailable > 0;
   const writeBlockedTitle = !hasWorktree
     ? '请先在左侧选择或创建工作区'
@@ -182,20 +209,28 @@ export function RightDrawer(props: RightDrawerProps) {
           </div>
 
           <div className="flex flex-col gap-2 border-t border-[var(--border)] bg-[var(--card)] p-2.5">
-            {props.contextStale?.hasStale && !props.staleDismissed && (
+            {showStale && stale && (
               <div className="rounded border border-[var(--warning)]/50 bg-[var(--warning-soft)] px-2 py-1.5 text-[11px] text-[var(--foreground)]">
-                <div>
-                  当前工作区 .webuddy/context.md 包含 {props.contextStale.staleCount} 条已撤销或失效的旧规则。为保护手写备注，不会自动改写文件；请核对勾选后手动重新写入以同步。
-                </div>
-                <div className="mt-1 flex gap-2">
-                  {props.onDismissStale && (
-                    <button onClick={props.onDismissStale} className="font-medium underline hover:opacity-80">
-                      忽略提示
+                <div>{staleBannerMessage(stale)}</div>
+                <div className="mt-1 flex flex-wrap gap-2">
+                  {showStaleSync && props.onSyncStale && (
+                    <button onClick={props.onSyncStale} className="font-semibold text-[var(--primary)] underline hover:opacity-80">
+                      核对并更新
+                    </button>
+                  )}
+                  {showStaleClearOnly && props.onClearStale && (
+                    <button onClick={props.onClearStale} className="font-semibold text-[var(--danger)] underline hover:opacity-80">
+                      仅清空生成区
                     </button>
                   )}
                   <button onClick={props.onReloadKB} className="font-medium underline hover:opacity-80">
                     刷新检查
                   </button>
+                  {props.onDismissStale && (
+                    <button onClick={props.onDismissStale} className="font-medium underline hover:opacity-80">
+                      忽略提示
+                    </button>
+                  )}
                 </div>
               </div>
             )}
