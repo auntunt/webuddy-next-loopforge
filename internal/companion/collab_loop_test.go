@@ -257,7 +257,14 @@ func TestCollabLoopIdempotenceAndCancel(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	loopPost(t, h, "loop/cancel", "{}")
+	cur := l.Get("t")
+	cancelBody, _ := json.Marshal(CancelLoopGuard{
+		ExpectedGuard:        cur.GuardToken,
+		ExpectedStateVersion: cur.StateVersion,
+		ExpectedLoopID:       cur.ID,
+		ExpectedRound:        cur.Round,
+	})
+	loopPost(t, h, "loop/cancel", string(cancelBody))
 	end := loopIdle(t, l, "cancelled")
 	if end.LeaseID != "" || calls.Load() != 1 {
 		t.Fatal(end, calls.Load())

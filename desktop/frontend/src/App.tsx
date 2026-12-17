@@ -91,6 +91,8 @@ export default function App() {
   const [manualTasteOpen, setManualTasteOpen] = useState(false);
   const [bridgeStatus, setBridgeStatus] = useState<BridgeStatus | null>(null);
   const [reusedQuitOpen, setReusedQuitOpen] = useState(false);
+  const [reusedQuitMode, setReusedQuitMode] = useState<'quit' | 'manage'>('quit');
+  const [reusedQuitRefreshing, setReusedQuitRefreshing] = useState(false);
   const [pendingLoops, setPendingLoops] = useState<PendingCollabLoop[]>([]);
   const [cancelingTopicId, setCancelingTopicId] = useState('');
   const [quitBusy, setQuitBusy] = useState(false);
@@ -236,6 +238,24 @@ export default function App() {
       void refreshBridgeStatus();
     }
   }, [paletteOpen, refreshBridgeStatus]);
+
+  useEffect(() => {
+    if (!reusedQuitOpen) return;
+    let cancelled = false;
+    const tick = async () => {
+      try {
+        const [res] = await Promise.all([companionApi.fetchPendingLoops(), refreshBridgeStatus()]);
+        if (!cancelled) setPendingLoops(res.loops || []);
+      } catch {
+        // ignore transient poll errors while modal is open
+      }
+    };
+    const timer = window.setInterval(() => void tick(), 3000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [reusedQuitOpen, refreshBridgeStatus]);
 
   useEffect(() => {
     const timer = window.setInterval(() => {
@@ -599,7 +619,7 @@ export default function App() {
           const canStop = bridgeStatus?.canStopDaemon === true;
           const pendingTotal = (bridgeStatus?.activeLoops || 0) + (bridgeStatus?.waitingLoops || 0);
           const hasPending = pendingTotal > 0 || Boolean(bridgeStatus?.needsSyncPoll) || (bridgeStatus?.pendingSyncCount || 0) > 0;
-          const openReusedModal = async (st: BridgeStatus | null) => {
+          const openReusedModal = async (st: BridgeStatus | null, modalMode: 'quit' | 'manage') => {
             try {
               const res = await companionApi.fetchPendingLoops();
               setPendingLoops(res.loops || []);
@@ -607,6 +627,7 @@ export default function App() {
               setPendingLoops([]);
             }
             if (st) setBridgeStatus(st);
+            setReusedQuitMode(modalMode);
             setReusedQuitOpen(true);
           };
           if (canStop) {
@@ -641,7 +662,7 @@ export default function App() {
                 Boolean(fresh?.needsSyncPoll) ||
                 (fresh?.pendingSyncCount || 0) > 0;
               if (freshHasPending) {
-                await openReusedModal(fresh);
+                await openReusedModal(fresh, 'quit');
                 return;
               }
               const res = await window.go?.main?.App?.RequestQuit?.(false);
@@ -656,7 +677,7 @@ export default function App() {
               icon: <Terminal className="h-3.5 w-3.5" />,
               run: async () => {
                 const fresh = (await refreshBridgeStatus()) ?? bridgeStatus;
-                await openReusedModal(fresh);
+                await openReusedModal(fresh, 'manage');
               },
             });
           }
@@ -916,22 +937,70 @@ export default function App() {
 
       <ReusedDaemonQuitModal
         open={reusedQuitOpen}
+        mode={reusedQuitMode}
         status={bridgeStatus}
         loops={pendingLoops}
         serverUrl={stateData?.config?.serverUrl}
         cancelingTopicId={cancelingTopicId}
+        refreshing={reusedQuitRefreshing}
         busy={quitBusy}
-        onClose={() => setReusedQuitOpen(false)}
-        onCancelLoop={async topicId => {
-          setCancelingTopicId(topicId);
+        onChangeMode={setReusedQuitMode}
+        onRefresh={async () => {
+          setReusedQuitRefreshing(true);
           try {
-            await companionApi.cancelCollabLoop(topicId);
-            notify(`已取消本机任务 ${topicId}`, 'ok');
             const [res] = await Promise.all([companionApi.fetchPendingLoops(), refreshBridgeStatus()]);
             setPendingLoops(res.loops || []);
-          } catch (e) {
-            notify((e as Error).message, 'err');
           } finally {
+            setReusedQuitRefreshing(false);
+          }
+        }}
+        onClose={() => setReusedQuitOpen(false)}
+        onCancelLoop={async lp => {
+          setCancelingTopicId(lp.topicId);
+          try {
+            const res = await companionApi.cancelCollabLoop(lp.topicId, {
+              expectedGuard: lp.guardToken,
+              expectedStateVersion: lp.stateVersion,
+              expectedLoopId: lp.id,
+              expectedRound: lp.round,
+              expectedStatus: lp.status,
+              expectedQuestionId: lp.questionId ?? '',
+            });
+            const label = lp.topicTitle || lp.topicId;
+            if (res.outcome === 'cancelled' || (res.ok && res.loop?.status === 'cancelled')) {
+              notify(`已取消本机任务：${label}`, 'ok');
+            } else if (res.outcome === 'already_done') {
+              notify(`该任务已完成交付，未执行取消：${label}`, 'err');
+            } else if (res.outcome === 'already_cancelled') {
+              notify(`该任务此前已取消，无需重复操作：${label}`, 'err');
+            } else if (res.outcome === 'stale_state') {
+              notify('任务进度已变化（已进入新问题或新轮次），未执行取消，已刷新最新状态', 'err');
+            } else {
+              notify(res.error || '未能取消该任务', 'err');
+            }
+          } catch (e) {
+            if (e instanceof ApiError) {
+              const outcome = typeof e.data?.outcome === 'string' ? e.data.outcome : '';
+              const label = lp.topicTitle || lp.topicId;
+              if (outcome === 'already_done' || e.code === 'loop_already_done') {
+                notify(`该任务已完成交付，未执行取消：${label}`, 'err');
+              } else if (outcome === 'already_cancelled' || e.code === 'loop_already_cancelled') {
+                notify(`该任务此前已取消，无需重复操作：${label}`, 'err');
+              } else if (outcome === 'stale_state' || e.code === 'loop_state_changed') {
+                notify('任务进度已变化（已进入新问题或新轮次），未执行取消，已刷新最新状态', 'err');
+              } else {
+                notify(e.message || '取消任务失败', 'err');
+              }
+            } else {
+              notify((e as Error).message, 'err');
+            }
+          } finally {
+            try {
+              const [res] = await Promise.all([companionApi.fetchPendingLoops(), refreshBridgeStatus()]);
+              setPendingLoops(res.loops || []);
+            } catch {
+              // ignore refresh error
+            }
             setCancelingTopicId('');
           }
         }}

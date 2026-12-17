@@ -6,6 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -42,14 +45,32 @@ type loopRequest struct {
 	ExpectedUpdatedAt      string                 `json:"expectedUpdatedAt,omitempty"`
 	ExpectedContextVersion int                    `json:"expectedContextVersion,omitempty"`
 	LinkedIssueID          string                 `json:"linkedIssueId,omitempty"`
+	TopicTitle             string                 `json:"topicTitle,omitempty"`
+	ProjectID              string                 `json:"projectId,omitempty"`
+	ProjectName            string                 `json:"projectName,omitempty"`
 	RuleRefs               []domain.CollabRuleRef `json:"ruleRefs,omitempty"`
+}
+
+func extractTopicTitleFromPrompt(prompt string) string {
+	for _, line := range strings.Split(prompt, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if title, ok := strings.CutPrefix(trimmed, "# 协作议题："); ok {
+			if t := strings.TrimSpace(title); t != "" {
+				return t
+			}
+		}
+	}
+	return ""
 }
 
 func (svc *Service) resolveLoop(ctx context.Context, id string, r loopRequest) (CollabLoopState, error) {
 	devID, _ := svc.DeviceIdentity()
-	s := CollabLoopState{TopicID: id, RequestID: r.RequestID, DeviceID: devID, CommandID: r.CommandID, Round: r.Round, ContextVersion: r.ContextVersion, DecisionRevision: r.DecisionRevision, HasDecisionRevision: r.HasDecisionRevision, LinkedIssueID: r.LinkedIssueID, RuleRefs: r.RuleRefs, RulesMarkdown: r.RulesMarkdown, HasRules: r.HasRules, ExpectedFiles: slices.Clone(r.ExpectedFiles), OnlyExts: slices.Clone(r.OnlyExts), ForbiddenFiles: slices.Clone(r.ForbiddenFiles), ForbiddenExts: slices.Clone(r.ForbiddenExts), HasExpectedFiles: r.HasExpectedFiles, WorkspacePath: strings.TrimSpace(r.WorkspacePath), WorktreeID: r.WorktreeID, Tool: r.Tool, ThreadID: r.ThreadID, GoalPrompt: r.GoalPrompt, BaseGoalPrompt: r.BasePromptMarkdown, VerifyCmd: r.VerifyCmd, RequireHumanAcceptance: r.RequireHumanAcceptance, MaxAttempts: r.MaxAttempts, MaxDurationSec: r.MaxDurationSec}
+	s := CollabLoopState{TopicID: id, RequestID: r.RequestID, DeviceID: devID, CommandID: r.CommandID, Round: r.Round, ContextVersion: r.ContextVersion, DecisionRevision: r.DecisionRevision, HasDecisionRevision: r.HasDecisionRevision, LinkedIssueID: r.LinkedIssueID, TopicTitle: strings.TrimSpace(r.TopicTitle), ProjectID: strings.TrimSpace(r.ProjectID), ProjectName: strings.TrimSpace(r.ProjectName), RuleRefs: r.RuleRefs, RulesMarkdown: r.RulesMarkdown, HasRules: r.HasRules, ExpectedFiles: slices.Clone(r.ExpectedFiles), OnlyExts: slices.Clone(r.OnlyExts), ForbiddenFiles: slices.Clone(r.ForbiddenFiles), ForbiddenExts: slices.Clone(r.ForbiddenExts), HasExpectedFiles: r.HasExpectedFiles, WorkspacePath: strings.TrimSpace(r.WorkspacePath), WorktreeID: r.WorktreeID, Tool: r.Tool, ThreadID: r.ThreadID, GoalPrompt: r.GoalPrompt, BaseGoalPrompt: r.BasePromptMarkdown, VerifyCmd: r.VerifyCmd, RequireHumanAcceptance: r.RequireHumanAcceptance, MaxAttempts: r.MaxAttempts, MaxDurationSec: r.MaxDurationSec}
 	if s.GoalPrompt == "" {
 		s.GoalPrompt = r.PromptMarkdown
+	}
+	if s.TopicTitle == "" {
+		s.TopicTitle = extractTopicTitleFromPrompt(firstNonEmptyStr(s.BaseGoalPrompt, s.GoalPrompt))
 	}
 	if s.BaseGoalPrompt == "" && s.HasRules {
 		s.BaseGoalPrompt = stripBakedRulesSection(s.GoalPrompt)
@@ -59,6 +80,12 @@ func (svc *Service) resolveLoop(ctx context.Context, id string, r loopRequest) (
 			if _, err := collabWorkspace(wt.Path); err == nil {
 				s.WorkspacePath = wt.Path
 				s.WorktreeID = wt.ID
+				if s.ProjectID == "" {
+					s.ProjectID = wt.ProjectID
+				}
+				if s.ProjectName == "" && strings.TrimSpace(wt.RepoPath) != "" {
+					s.ProjectName = filepath.Base(wt.RepoPath)
+				}
 			}
 		}
 	}
@@ -66,6 +93,12 @@ func (svc *Service) resolveLoop(ctx context.Context, id string, r loopRequest) (
 		d, err := svc.API().GetCollabTopic(ctx, id)
 		if err != nil {
 			return s, err
+		}
+		if s.TopicTitle == "" {
+			s.TopicTitle = strings.TrimSpace(d.Topic.Title)
+		}
+		if s.ProjectID == "" {
+			s.ProjectID = strings.TrimSpace(d.Topic.ProjectID)
 		}
 		s.WorktreeID = ""
 		if d.Topic.ProjectID != "" {
@@ -96,6 +129,9 @@ func (svc *Service) resolveLoop(ctx context.Context, id string, r loopRequest) (
 	}
 	dir, err := collabWorkspace(s.WorkspacePath)
 	s.WorkspacePath = dir
+	if s.ProjectName == "" && dir != "" {
+		s.ProjectName = filepath.Base(dir)
+	}
 	return s, err
 }
 
@@ -332,27 +368,69 @@ func (svc *Service) registerLoopRoutes(r *gin.Engine) {
 		}
 		c.JSON(200, gin.H{"ok": true, "loop": s})
 	}
-	r.GET(path, func(c *gin.Context) { c.JSON(200, gin.H{"ok": true, "loop": svc.Loops.Get(c.Param("id"))}) })
-	r.GET("/api/collab/loops", func(c *gin.Context) {
-		type pendingSummary struct {
-			ID            string `json:"id"`
-			TopicID       string `json:"topicId"`
-			Status        string `json:"status"`
-			Round         int    `json:"round"`
-			HumanQuestion string `json:"humanQuestion,omitempty"`
-			UpdatedAt     string `json:"updatedAt"`
+	type pendingSummary struct {
+		ID            string `json:"id"`
+		TopicID       string `json:"topicId"`
+		TopicTitle    string `json:"topicTitle,omitempty"`
+		ProjectID     string `json:"projectId,omitempty"`
+		ProjectName   string `json:"projectName,omitempty"`
+		Status        string `json:"status"`
+		Round         int    `json:"round"`
+		QuestionID    string `json:"questionId,omitempty"`
+		HumanQuestion string `json:"humanQuestion,omitempty"`
+		StateVersion  int64  `json:"stateVersion,omitempty"`
+		GuardToken    string `json:"guardToken,omitempty"`
+		UpdatedAt     string `json:"updatedAt"`
+	}
+	toSummary := func(lp CollabLoopState) pendingSummary {
+		sv := lp.StateVersion
+		if sv <= 0 {
+			sv = 1
 		}
+		gt := lp.GuardToken
+		if gt == "" {
+			gt = lp.computeGuardToken()
+		}
+		projName := strings.TrimSpace(lp.ProjectName)
+		if projName == "" && svc.Worktrees != nil && lp.WorktreeID != "" {
+			if wt, ok := svc.Worktrees.Get(lp.WorktreeID); ok && strings.TrimSpace(wt.RepoPath) != "" {
+				projName = filepath.Base(wt.RepoPath)
+			}
+		}
+		if projName == "" && strings.TrimSpace(lp.WorkspacePath) != "" {
+			projName = filepath.Base(lp.WorkspacePath)
+		}
+		topicTitle := strings.TrimSpace(lp.TopicTitle)
+		if topicTitle == "" {
+			topicTitle = extractTopicTitleFromPrompt(firstNonEmptyStr(lp.BaseGoalPrompt, lp.GoalPrompt))
+		}
+		return pendingSummary{
+			ID:            lp.ID,
+			TopicID:       lp.TopicID,
+			TopicTitle:    topicTitle,
+			ProjectID:     lp.ProjectID,
+			ProjectName:   projName,
+			Status:        lp.Status,
+			Round:         lp.Round,
+			QuestionID:    lp.QuestionID,
+			HumanQuestion: lp.HumanQuestion,
+			StateVersion:  sv,
+			GuardToken:    gt,
+			UpdatedAt:     lp.UpdatedAt.UTC().Format(time.RFC3339Nano),
+		}
+	}
+	r.GET(path, func(c *gin.Context) {
+		lp := svc.Loops.Get(c.Param("id"))
+		if lp != nil && lp.ID != "" && lp.GuardToken == "" {
+			lp.GuardToken = lp.computeGuardToken()
+		}
+		c.JSON(200, gin.H{"ok": true, "loop": lp})
+	})
+	r.GET("/api/collab/loops", func(c *gin.Context) {
 		loops := svc.Loops.ListPending()
 		items := make([]pendingSummary, 0, len(loops))
 		for _, lp := range loops {
-			items = append(items, pendingSummary{
-				ID:            lp.ID,
-				TopicID:       lp.TopicID,
-				Status:        lp.Status,
-				Round:         lp.Round,
-				HumanQuestion: lp.HumanQuestion,
-				UpdatedAt:     lp.UpdatedAt.UTC().Format(time.RFC3339),
-			})
+			items = append(items, toSummary(lp))
 		}
 		c.JSON(200, gin.H{"ok": true, "loops": items})
 	})
@@ -386,8 +464,39 @@ func (svc *Service) registerLoopRoutes(r *gin.Engine) {
 		reply(c, s, err)
 	})
 	r.POST(path+"/cancel", func(c *gin.Context) {
-		s, err := svc.Loops.CancelLoop(c.Param("id"))
-		reply(c, s, err)
+		var guard CancelLoopGuard
+		if err := c.ShouldBindJSON(&guard); err != nil && !errors.Is(err, io.EOF) {
+			c.JSON(http.StatusBadRequest, gin.H{"ok": false, "outcome": "failed", "code": "invalid_cancel_guard", "error": err.Error()})
+			return
+		}
+		s, outcome, err := svc.Loops.CancelLoopGuarded(c.Request.Context(), c.Param("id"), guard)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"ok": false, "outcome": "failed", "code": "cancel_failed", "error": err.Error()})
+			return
+		}
+		var loopPtr *pendingSummary
+		if s.ID != "" {
+			sm := toSummary(s)
+			loopPtr = &sm
+		}
+		switch outcome {
+		case CancelOutcomeCancelled:
+			c.JSON(http.StatusOK, gin.H{"ok": true, "outcome": string(outcome), "loop": loopPtr})
+		case CancelOutcomeGuardRequired:
+			c.JSON(http.StatusConflict, gin.H{"ok": false, "outcome": string(outcome), "code": "cancel_guard_required", "error": "取消请求缺少当前任务状态版本，请刷新后确认最新状态再试", "loop": loopPtr})
+		case CancelOutcomeNotFound:
+			c.JSON(http.StatusNotFound, gin.H{"ok": false, "outcome": string(outcome), "code": "loop_not_found", "error": "未找到对应的本机任务"})
+		case CancelOutcomeAlreadyDone:
+			c.JSON(http.StatusConflict, gin.H{"ok": false, "outcome": string(outcome), "code": "loop_already_done", "error": "该任务已完成交付，未执行取消", "loop": loopPtr})
+		case CancelOutcomeAlreadyCancelled:
+			c.JSON(http.StatusConflict, gin.H{"ok": false, "outcome": string(outcome), "code": "loop_already_cancelled", "error": "该任务此前已取消，无需重复操作", "loop": loopPtr})
+		case CancelOutcomeAlreadyTerminal:
+			c.JSON(http.StatusConflict, gin.H{"ok": false, "outcome": string(outcome), "code": "loop_already_terminal", "error": "该任务已结束，未执行取消", "loop": loopPtr})
+		case CancelOutcomeStaleState:
+			c.JSON(http.StatusConflict, gin.H{"ok": false, "outcome": string(outcome), "code": "loop_state_changed", "error": "任务进度已更新（已进入新问题或新轮次），未执行取消，请核对最新状态", "loop": loopPtr})
+		default:
+			c.JSON(http.StatusInternalServerError, gin.H{"ok": false, "outcome": "failed", "code": "cancel_failed", "error": "未知取消结果"})
+		}
 	})
 	r.POST(path+"/preflight", func(c *gin.Context) {
 		var req loopRequest

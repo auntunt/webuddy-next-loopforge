@@ -398,10 +398,14 @@ interface ContextClearModalProps {
 
 export function ContextClearModal({ open, busy, onClose, onConfirm }: ContextClearModalProps) {
   const dialog = useRef<HTMLDialogElement>(null);
+  const cancelBtnRef = useRef<HTMLButtonElement>(null);
   useEffect(() => {
     const el = dialog.current;
     if (!el) return;
-    if (open && !el.open) el.showModal();
+    if (open && !el.open) {
+      el.showModal();
+      requestAnimationFrame(() => cancelBtnRef.current?.focus());
+    }
     if (!open && el.open) el.close();
   }, [open]);
 
@@ -424,7 +428,7 @@ export function ContextClearModal({ open, busy, onClose, onConfirm }: ContextCle
         将移除 Webuddy 自动生成的知识区块；区块之外手写的本地备注会原样保留。若无任何手写内容，则会移除该文件。
       </p>
       <div className="mt-4 flex justify-end gap-2">
-        <button disabled={busy} className="rounded-md px-3 py-1.5 hover:bg-[var(--accent)]" onClick={onClose}>
+        <button ref={cancelBtnRef} disabled={busy} className="rounded-md px-3 py-1.5 hover:bg-[var(--accent)]" onClick={onClose}>
           取消
         </button>
         <button
@@ -441,42 +445,80 @@ export function ContextClearModal({ open, busy, onClose, onConfirm }: ContextCle
 
 interface ReusedDaemonQuitModalProps {
   open: boolean;
+  mode: 'quit' | 'manage';
   status: BridgeStatus | null;
   loops: PendingCollabLoop[];
   serverUrl?: string;
   cancelingTopicId: string;
+  refreshing?: boolean;
   busy: boolean;
+  onChangeMode: (mode: 'quit' | 'manage') => void;
+  onRefresh: () => void;
   onClose: () => void;
-  onCancelLoop: (topicId: string) => void;
+  onCancelLoop: (loop: PendingCollabLoop) => Promise<void> | void;
   onOpenCollabWeb: () => void;
   onConfirmQuitWindow: () => void;
 }
 
 export function ReusedDaemonQuitModal({
   open,
+  mode,
   status,
   loops,
   serverUrl,
   cancelingTopicId,
+  refreshing,
   busy,
+  onChangeMode,
+  onRefresh,
   onClose,
   onCancelLoop,
   onOpenCollabWeb,
   onConfirmQuitWindow,
 }: ReusedDaemonQuitModalProps) {
   const dialog = useRef<HTMLDialogElement>(null);
+  const confirmQuitBtnRef = useRef<HTMLButtonElement>(null);
+  const manageBackBtnRef = useRef<HTMLButtonElement>(null);
+  const cancelConfirmBackRef = useRef<HTMLButtonElement>(null);
+  const [confirmTarget, setConfirmTarget] = useState<PendingCollabLoop | null>(null);
+
   useEffect(() => {
     const el = dialog.current;
+    if (!open) {
+      setConfirmTarget(null);
+      if (el?.open) el.close();
+      return;
+    }
     if (!el) return;
-    if (open && !el.open) el.showModal();
-    if (!open && el.open) el.close();
-  }, [open]);
+    if (!el.open) {
+      el.showModal();
+      requestAnimationFrame(() => {
+        if (mode === 'quit') confirmQuitBtnRef.current?.focus();
+        else manageBackBtnRef.current?.focus();
+      });
+    }
+  }, [open, mode]);
+
+  useEffect(() => {
+    if (!open) return;
+    if (confirmTarget) {
+      requestAnimationFrame(() => cancelConfirmBackRef.current?.focus());
+    } else if (mode === 'quit') {
+      requestAnimationFrame(() => confirmQuitBtnRef.current?.focus());
+    } else {
+      requestAnimationFrame(() => manageBackBtnRef.current?.focus());
+    }
+  }, [confirmTarget, mode, open]);
 
   if (!open) return null;
 
   const activeCount = status?.activeLoops || 0;
   const waitingCount = status?.waitingLoops || 0;
   const hasServerUrl = Boolean(serverUrl && /^https?:\/\//i.test(serverUrl));
+  const liveTarget = confirmTarget ? loops.find(lp => lp.topicId === confirmTarget.topicId) : undefined;
+  const targetStale = Boolean(
+    confirmTarget && (!liveTarget || (confirmTarget.guardToken && liveTarget.guardToken !== confirmTarget.guardToken)),
+  );
 
   return (
     <dialog
@@ -484,65 +526,176 @@ export function ReusedDaemonQuitModal({
       aria-labelledby="reused-quit-title"
       onCancel={e => {
         e.preventDefault();
-        if (!busy) onClose();
+        if (busy || cancelingTopicId !== '') return;
+        if (confirmTarget) setConfirmTarget(null);
+        else onClose();
       }}
-      className="m-auto w-[520px] max-w-[94vw] rounded-xl bg-[var(--popover)] p-5 text-[13px] text-[var(--foreground)] shadow-[var(--shadow-popover)] backdrop:bg-black/50"
+      className="m-auto w-[540px] max-w-[94vw] rounded-xl bg-[var(--popover)] p-5 text-[13px] text-[var(--foreground)] shadow-[var(--shadow-popover)] backdrop:bg-black/50"
     >
-      <h3 id="reused-quit-title" className="text-[15px] font-semibold">
-        仅退出窗口，后台继续运行
-      </h3>
-      <p className="mt-2 text-[12px] leading-relaxed text-[var(--muted-foreground)]">
-        当前窗口复用已有本地后台进程，无法在此直接停止该共享进程。当前共有 {activeCount} 项运行中、{waitingCount} 项等待答复；仅关闭窗口后后台会继续运行。
-      </p>
-
-      {loops.length > 0 && (
-        <div className="my-3 max-h-[32vh] space-y-2 overflow-y-auto rounded border border-[var(--border)] bg-[var(--background)] p-2.5">
-          {loops.map(lp => (
-            <div key={lp.id} className="flex items-start justify-between gap-2 rounded border border-[var(--border)] bg-[var(--card)] p-2">
-              <div className="min-w-0 flex-1">
-                <div className="flex items-center gap-1.5 text-[11.5px] font-medium">
-                  <span className="rounded bg-[var(--muted)] px-1.5 py-0.5 text-[10px]">
-                    {lp.status === 'waiting_human' ? '等待答复' : '运行中'}
-                  </span>
-                  <span className="truncate font-mono">{lp.topicId}</span>
-                </div>
-                {lp.humanQuestion && (
-                  <div className="mt-1 line-clamp-2 text-[11px] text-[var(--muted-foreground)]">{lp.humanQuestion}</div>
-                )}
-              </div>
-              <button
-                disabled={busy || cancelingTopicId === lp.topicId}
-                onClick={() => onCancelLoop(lp.topicId)}
-                className="shrink-0 rounded border border-[var(--destructive)] px-2 py-1 text-[11px] font-medium text-[var(--destructive)] hover:bg-[var(--accent)] disabled:opacity-50"
-              >
-                {cancelingTopicId === lp.topicId ? '取消中…' : '取消此任务'}
-              </button>
+      {confirmTarget ? (
+        <>
+          <h3 id="reused-quit-title" className="text-[15px] font-semibold text-[var(--destructive)]">
+            确认取消此本机任务？
+          </h3>
+          <div className="mt-2.5 space-y-2 rounded-lg border border-[var(--border)] bg-[var(--card)] p-3 text-[12px]">
+            <div className="flex flex-wrap items-center gap-1.5 font-medium">
+              {confirmTarget.projectName && (
+                <span className="rounded bg-[var(--muted)] px-1.5 py-0.5 text-[10.5px]">
+                  {confirmTarget.projectName}
+                </span>
+              )}
+              <span>{confirmTarget.topicTitle || confirmTarget.topicId}</span>
             </div>
-          ))}
-        </div>
-      )}
+            <div className="text-[11px] text-[var(--muted-foreground)]">
+              第 {Math.max(1, confirmTarget.round || 1)} 轮 ·{' '}
+              {confirmTarget.status === 'waiting_human' ? '等待答复' : '运行中'} ·{' '}
+              <span className="font-mono">{confirmTarget.topicId}</span>
+            </div>
+            {confirmTarget.humanQuestion && (
+              <div className="rounded border border-[var(--border)] bg-[var(--background)] p-2 text-[11.5px]">
+                当前问题：{confirmTarget.humanQuestion}
+              </div>
+            )}
+            <p className="text-[11.5px] leading-relaxed text-[var(--muted-foreground)]">
+              影响范围：将立即停止本机当前执行并同步关闭当前待答问题，同事将无法继续答复此问题；如需继续需在协作页重新开始。共享后台进程将继续运行，不会影响其他任务。
+            </p>
+            {targetStale && (
+              <div className="rounded border border-[var(--warning)]/50 bg-[var(--warning-soft)] px-2.5 py-1.5 text-[11.5px]">
+                该任务进度刚刚已变化（{liveTarget ? `已更新为第 ${liveTarget.round} 轮 · ${liveTarget.humanQuestion || liveTarget.status}` : '已不在待处理列表'}），为防误取消，已锁定当前旧弹窗，请返回核对最新进度。
+              </div>
+            )}
+          </div>
+          <div className="mt-4 flex justify-end gap-2">
+            <button
+              ref={cancelConfirmBackRef}
+              disabled={busy || cancelingTopicId !== ''}
+              className="rounded-md border border-[var(--border)] px-3 py-1.5 font-medium hover:bg-[var(--accent)]"
+              onClick={() => setConfirmTarget(null)}
+            >
+              返回
+            </button>
+            <button
+              disabled={busy || cancelingTopicId !== '' || targetStale}
+              onClick={async () => {
+                const snap = confirmTarget;
+                await onCancelLoop(snap);
+                setConfirmTarget(null);
+              }}
+              className="rounded-md border border-[var(--destructive)] bg-[var(--destructive)] px-3 py-1.5 font-medium text-white hover:brightness-110 disabled:opacity-50"
+            >
+              {cancelingTopicId === confirmTarget.topicId ? '取消中…' : '确认取消此任务'}
+            </button>
+          </div>
+        </>
+      ) : (
+        <>
+          <div className="flex items-start justify-between gap-2">
+            <h3 id="reused-quit-title" className="text-[15px] font-semibold">
+              {mode === 'quit' ? '仅退出窗口，后台继续运行' : '管理或取消进行中的后台任务'}
+            </h3>
+            {mode === 'manage' && (
+              <button
+                type="button"
+                disabled={refreshing || busy}
+                onClick={onRefresh}
+                className="rounded border border-[var(--border)] px-2 py-0.5 text-[11px] hover:bg-[var(--accent)] disabled:opacity-50"
+              >
+                {refreshing ? '刷新中…' : '刷新状态'}
+              </button>
+            )}
+          </div>
+          <p className="mt-2 text-[12px] leading-relaxed text-[var(--muted-foreground)]">
+            {mode === 'quit'
+              ? `当前窗口复用已有本地后台进程，无法在此直接停止该共享进程。当前共有 ${activeCount} 项运行中、${waitingCount} 项等待答复；仅关闭窗口后后台会继续运行。`
+              : `当前共检测到 ${loops.length} 项进行中或等待答复的协作任务。取消前会显示任务详情与影响范围，并核对最新状态版本，避免误伤新进度。`}
+          </p>
 
-      <div className="mt-4 flex flex-wrap justify-end gap-2">
-        <button disabled={busy} className="rounded-md px-3 py-1.5 hover:bg-[var(--accent)]" onClick={onClose}>
-          返回
-        </button>
-        {hasServerUrl && (
-          <button
-            disabled={busy}
-            className="rounded-md border border-[var(--border)] px-3 py-1.5 hover:bg-[var(--accent)]"
-            onClick={onOpenCollabWeb}
-          >
-            打开协作网页
-          </button>
-        )}
-        <button
-          disabled={busy}
-          className="rounded-md border border-[var(--primary)] bg-[var(--primary)] px-3 py-1.5 font-medium text-[var(--primary-foreground)] hover:brightness-110"
-          onClick={onConfirmQuitWindow}
-        >
-          确认仅退出窗口
-        </button>
-      </div>
+          {loops.length > 0 && (
+            <div className="my-3 max-h-[32vh] space-y-2 overflow-y-auto rounded border border-[var(--border)] bg-[var(--background)] p-2.5">
+              {loops.map(lp => (
+                <div key={lp.id} className="flex items-start justify-between gap-2 rounded border border-[var(--border)] bg-[var(--card)] p-2">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-1.5 text-[11.5px] font-medium">
+                      <span className="rounded bg-[var(--muted)] px-1.5 py-0.5 text-[10px]">
+                        {lp.status === 'waiting_human' ? '等待答复' : '运行中'}
+                      </span>
+                      <span className="rounded bg-[var(--muted)] px-1.5 py-0.5 text-[10px]">
+                        第 {Math.max(1, lp.round || 1)} 轮
+                      </span>
+                      {lp.projectName && (
+                        <span className="rounded border border-[var(--border)] px-1.5 py-0.5 text-[10px] text-[var(--muted-foreground)]">
+                          {lp.projectName}
+                        </span>
+                      )}
+                      <span className="truncate font-semibold">{lp.topicTitle || lp.topicId}</span>
+                    </div>
+                    {lp.topicTitle && lp.topicTitle !== lp.topicId && (
+                      <div className="mt-0.5 truncate font-mono text-[10px] text-[var(--muted-foreground)]">{lp.topicId}</div>
+                    )}
+                    {lp.humanQuestion && (
+                      <div className="mt-1 line-clamp-2 text-[11px] text-[var(--muted-foreground)]">{lp.humanQuestion}</div>
+                    )}
+                  </div>
+                  {mode === 'manage' && (
+                    <button
+                      type="button"
+                      disabled={busy || cancelingTopicId === lp.topicId}
+                      onClick={() => setConfirmTarget({ ...lp })}
+                      className="shrink-0 rounded border border-[var(--destructive)] px-2 py-1 text-[11px] font-medium text-[var(--destructive)] hover:bg-[var(--accent)] disabled:opacity-50"
+                    >
+                      {cancelingTopicId === lp.topicId ? '取消中…' : '取消此任务'}
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+
+          {mode === 'manage' && loops.length === 0 && (
+            <div className="my-3 rounded border border-[var(--border)] bg-[var(--background)] px-3 py-4 text-center text-[12px] text-[var(--muted-foreground)]">
+              当前没有正在运行或等待答复的协作任务。
+            </div>
+          )}
+
+          <div className="mt-4 flex flex-wrap justify-end gap-2">
+            <button
+              ref={manageBackBtnRef}
+              disabled={busy}
+              className="rounded-md px-3 py-1.5 hover:bg-[var(--accent)]"
+              onClick={mode === 'manage' ? () => onChangeMode('quit') : onClose}
+            >
+              {mode === 'manage' ? '返回退出选项' : '返回'}
+            </button>
+            {mode === 'quit' && loops.length > 0 && (
+              <button
+                type="button"
+                disabled={busy}
+                className="rounded-md border border-[var(--border)] px-3 py-1.5 hover:bg-[var(--accent)]"
+                onClick={() => onChangeMode('manage')}
+              >
+                管理/取消任务…
+              </button>
+            )}
+            {hasServerUrl && (
+              <button
+                disabled={busy}
+                className="rounded-md border border-[var(--border)] px-3 py-1.5 hover:bg-[var(--accent)]"
+                onClick={onOpenCollabWeb}
+              >
+                打开协作网页
+              </button>
+            )}
+            <button
+              ref={confirmQuitBtnRef}
+              disabled={busy}
+              className="rounded-md border border-[var(--primary)] bg-[var(--primary)] px-3 py-1.5 font-medium text-[var(--primary-foreground)] hover:brightness-110"
+              onClick={onConfirmQuitWindow}
+            >
+              确认仅退出窗口
+            </button>
+          </div>
+        </>
+      )}
     </dialog>
   );
 }

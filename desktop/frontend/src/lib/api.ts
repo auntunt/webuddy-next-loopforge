@@ -1,5 +1,7 @@
 import type {
   BridgeStatus,
+  CancelLoopGuard,
+  CancelLoopResult,
   ContextSnippet,
   DistillationReport,
   MaterializeResult,
@@ -140,6 +142,9 @@ export const companionApi = {
     req<{ ok: boolean }>(running ? '/api/runner/stop' : '/api/runner/start', { method: 'POST' }),
   installProtocol: () => req<{ ok: boolean; path: string }>('/api/install-protocol', { method: 'POST', body: '{}' }),
   fetchPendingLoops: () => req<{ ok: boolean; loops: PendingCollabLoop[] }>('/api/collab/loops'),
-  cancelCollabLoop: (topicId: string) =>
-    req<{ ok: boolean }>(`/api/collab/topics/${encodeURIComponent(topicId)}/loop/cancel`, { method: 'POST', body: '{}' }),
+  cancelCollabLoop: (topicId: string, guard: CancelLoopGuard) =>
+    req<CancelLoopResult>(`/api/collab/topics/${encodeURIComponent(topicId)}/loop/cancel`, {
+      method: 'POST',
+      body: JSON.stringify(guard),
+    }),
 };

@@ -38,6 +38,11 @@ type CollabLoopState struct {
 	LeaseID                string                 `json:"leaseId"`
 	DeviceID               string                 `json:"deviceId,omitempty"`
 	CommandID              string                 `json:"commandId,omitempty"`
+	TopicTitle             string                 `json:"topicTitle,omitempty"`
+	ProjectID              string                 `json:"projectId,omitempty"`
+	ProjectName            string                 `json:"projectName,omitempty"`
+	StateVersion           int64                  `json:"stateVersion,omitempty"`
+	GuardToken             string                 `json:"guardToken,omitempty"`
 	LinkedIssueID          string                 `json:"linkedIssueId,omitempty"`
 	Round                  int                    `json:"round,omitempty"`
 	ContextVersion         int                    `json:"contextVersion,omitempty"`
@@ -326,11 +331,13 @@ func (l *CollabLoops) ListPending() []CollabLoopState {
 }
 
 func (l *CollabLoops) save(s *CollabLoopState) error {
+	s.StateVersion++
 	s.UpdatedAt = time.Now().UTC()
 	if !s.active() {
 		s.LeaseID = ""
 		s.baseline = nil
 	}
+	s.GuardToken = s.computeGuardToken()
 	// Do not share writable slices with API callers or injected executors.
 	stored := *s
 	stored.Requests = slices.Clone(s.Requests)
@@ -400,6 +407,10 @@ func (l *CollabLoops) RecoverLoops(ctx context.Context) error {
 	for i, rec := range records {
 		states[i] = rec.CollabLoopState
 		states[i].baseline = rec.Baseline
+		if states[i].StateVersion <= 0 {
+			states[i].StateVersion = 1
+		}
+		states[i].GuardToken = states[i].computeGuardToken()
 	}
 	l.states = states
 	var candidates []CollabLoopState
@@ -567,8 +578,104 @@ func waitWorkerDone(ctx context.Context, done <-chan struct{}, limit time.Durati
 	}
 }
 
+// computeGuardToken builds a deterministic token bound to the exact state
+// version, loop ID, round, status, question ID, and question text so callers
+// cannot cancel across same-round question changes or round advances.
+func (s CollabLoopState) computeGuardToken() string {
+	v := s.StateVersion
+	if v <= 0 {
+		v = 1
+	}
+	return fmt.Sprintf("v%d:%s:r%d:%s:%s:%s", v, s.ID, s.Round, s.Status, s.QuestionID, shortContextSHA256(s.HumanQuestion))
+}
+
+type CancelLoopGuard struct {
+	ExpectedGuard        string  `json:"expectedGuard,omitempty"`
+	ExpectedStateVersion int64   `json:"expectedStateVersion,omitempty"`
+	ExpectedLoopID       string  `json:"expectedLoopId,omitempty"`
+	ExpectedRound        int     `json:"expectedRound,omitempty"`
+	ExpectedStatus       string  `json:"expectedStatus,omitempty"`
+	ExpectedQuestionID   *string `json:"expectedQuestionId,omitempty"`
+}
+
+func (g CancelLoopGuard) hasStrongGuard() bool {
+	if strings.TrimSpace(g.ExpectedGuard) != "" {
+		return true
+	}
+	return g.ExpectedStateVersion > 0 && strings.TrimSpace(g.ExpectedLoopID) != ""
+}
+
+type CancelLoopOutcome string
+
+const (
+	CancelOutcomeCancelled        CancelLoopOutcome = "cancelled"
+	CancelOutcomeGuardRequired    CancelLoopOutcome = "guard_required"
+	CancelOutcomeNotFound         CancelLoopOutcome = "not_found"
+	CancelOutcomeAlreadyDone      CancelLoopOutcome = "already_done"
+	CancelOutcomeAlreadyCancelled CancelLoopOutcome = "already_cancelled"
+	CancelOutcomeAlreadyTerminal  CancelLoopOutcome = "already_terminal"
+	CancelOutcomeStaleState       CancelLoopOutcome = "stale_state"
+)
+
 func (l *CollabLoops) CancelLoop(topic string) (CollabLoopState, error) {
 	return l.cancelLoop(context.Background(), topic, "", false, false)
+}
+
+// CancelLoopGuarded verifies the caller's expected execution state version and
+// question identity atomically inside l.mu before cancelling the local loop.
+func (l *CollabLoops) CancelLoopGuarded(ctx context.Context, topic string, guard CancelLoopGuard) (CollabLoopState, CancelLoopOutcome, error) {
+	l.mu.Lock()
+	s := l.find(topic, "")
+	if !guard.hasStrongGuard() {
+		l.mu.Unlock()
+		return s, CancelOutcomeGuardRequired, nil
+	}
+	if s.ID == "" {
+		l.mu.Unlock()
+		return s, CancelOutcomeNotFound, nil
+	}
+	if s.Status == "done" {
+		l.mu.Unlock()
+		return s, CancelOutcomeAlreadyDone, nil
+	}
+	if s.Status == "cancelled" {
+		l.mu.Unlock()
+		return s, CancelOutcomeAlreadyCancelled, nil
+	}
+	if !s.active() && s.Status != "waiting_human" {
+		l.mu.Unlock()
+		return s, CancelOutcomeAlreadyTerminal, nil
+	}
+	curGuard := s.GuardToken
+	if curGuard == "" {
+		curGuard = s.computeGuardToken()
+	}
+	if (strings.TrimSpace(guard.ExpectedGuard) != "" && strings.TrimSpace(guard.ExpectedGuard) != curGuard) ||
+		(guard.ExpectedStateVersion > 0 && guard.ExpectedStateVersion != s.StateVersion) ||
+		(strings.TrimSpace(guard.ExpectedLoopID) != "" && strings.TrimSpace(guard.ExpectedLoopID) != s.ID) ||
+		(guard.ExpectedRound > 0 && guard.ExpectedRound != s.Round) ||
+		(strings.TrimSpace(guard.ExpectedStatus) != "" && strings.TrimSpace(guard.ExpectedStatus) != s.Status) ||
+		(guard.ExpectedQuestionID != nil && *guard.ExpectedQuestionID != s.QuestionID) {
+		l.mu.Unlock()
+		return s, CancelOutcomeStaleState, nil
+	}
+	s.Status = "cancelled"
+	s.WaitReason = "user_cancelled"
+	s.HumanQuestion = ""
+	s.QuestionID = ""
+	if err := l.save(&s); err != nil {
+		l.mu.Unlock()
+		return s, "", err
+	}
+	cancel := l.workers[topic]
+	l.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if l.svc != nil && l.svc.Outbox != nil {
+		l.enqueueStatusEvent(context.Background(), s, "cancelled", fmt.Sprintf("cancel:%s:v%d", s.ID, s.StateVersion))
+	}
+	return s, CancelOutcomeCancelled, nil
 }
 
 // CancelLoopAndWait cancels any running loop worker for topic and waits (up to 3s)
@@ -614,7 +721,9 @@ func (l *CollabLoops) cancelLoop(ctx context.Context, topic, reason string, sile
 		saveErr = l.retireStaleLoopLocked(&s, reason)
 	} else {
 		s.Status = "cancelled"
+		s.WaitReason = "user_cancelled"
 		s.HumanQuestion = ""
+		s.QuestionID = ""
 		saveErr = l.save(&s)
 	}
 	if saveErr != nil {
@@ -1144,6 +1253,10 @@ func (l *CollabLoops) enqueueStatusEvent(ctx context.Context, s CollabLoopState,
 	if s.DeviceID != "" {
 		devID = s.DeviceID
 	}
+	summary := ""
+	if status == "cancelled" {
+		summary = fmt.Sprintf("已在设备 %s 取消第 %d 轮任务；如需继续请重新开始。", firstNonEmptyStr(devName, devID, "本机"), max(s.Round, 1))
+	}
 	payload, _ := json.Marshal(map[string]any{
 		"eventId":        eventID,
 		"kind":           "status",
@@ -1156,6 +1269,8 @@ func (l *CollabLoops) enqueueStatusEvent(ctx context.Context, s CollabLoopState,
 		"tool":           s.Tool,
 		"source":         "loop",
 		"status":         status,
+		"reason":         s.WaitReason,
+		"summary":        summary,
 		"contextVersion": s.ContextVersion,
 		"error":          s.LastError,
 	})

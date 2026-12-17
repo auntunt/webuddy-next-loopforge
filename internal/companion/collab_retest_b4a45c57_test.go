@@ -48,7 +48,10 @@ func TestRetestB4a45c57ListPendingLoopsAndCancelWaiting(t *testing.T) {
 			TopicID       string `json:"topicId"`
 			Status        string `json:"status"`
 			Round         int    `json:"round"`
+			QuestionID    string `json:"questionId"`
 			HumanQuestion string `json:"humanQuestion"`
+			StateVersion  int64  `json:"stateVersion"`
+			GuardToken    string `json:"guardToken"`
 		} `json:"loops"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&listed); err != nil {
@@ -70,8 +73,16 @@ func TestRetestB4a45c57ListPendingLoopsAndCancelWaiting(t *testing.T) {
 		t.Fatalf("expected goalPrompt/leaseId omitted from /api/collab/loops: %s", string(rawBytes))
 	}
 
-	// Cancel waiting_human loop via HTTP -> removes it from pending list & WaitingHumanCount drops to 0.
-	cResp, err := http.Post(ts.URL+"/api/collab/topics/"+s.TopicID+"/loop/cancel", "application/json", strings.NewReader("{}"))
+	// Cancel waiting_human loop via HTTP using its live guardToken/stateVersion -> removes it from pending list & WaitingHumanCount drops to 0.
+	guardBody, _ := json.Marshal(map[string]any{
+		"expectedGuard":        listed.Loops[0].GuardToken,
+		"expectedStateVersion": listed.Loops[0].StateVersion,
+		"expectedLoopId":       listed.Loops[0].ID,
+		"expectedRound":        listed.Loops[0].Round,
+		"expectedStatus":       listed.Loops[0].Status,
+		"expectedQuestionId":   listed.Loops[0].QuestionID,
+	})
+	cResp, err := http.Post(ts.URL+"/api/collab/topics/"+s.TopicID+"/loop/cancel", "application/json", bytes.NewReader(guardBody))
 	if err != nil {
 		t.Fatal(err)
 	}

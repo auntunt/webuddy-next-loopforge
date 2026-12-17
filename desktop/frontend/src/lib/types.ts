@@ -208,8 +208,31 @@ export interface QuitResult {
 export interface PendingCollabLoop {
   id: string;
   topicId: string;
+  topicTitle?: string;
+  projectId?: string;
+  projectName?: string;
   status: string;
   round: number;
+  questionId?: string;
   humanQuestion?: string;
+  stateVersion?: number;
+  guardToken?: string;
   updatedAt: string;
+}
+
+export interface CancelLoopGuard {
+  expectedGuard?: string;
+  expectedStateVersion?: number;
+  expectedLoopId?: string;
+  expectedRound?: number;
+  expectedStatus?: string;
+  expectedQuestionId?: string;
+}
+
+export interface CancelLoopResult {
+  ok: boolean;
+  outcome: 'cancelled' | 'guard_required' | 'not_found' | 'already_done' | 'already_cancelled' | 'already_terminal' | 'stale_state' | 'failed';
+  code?: string;
+  error?: string;
+  loop?: PendingCollabLoop;
 }
