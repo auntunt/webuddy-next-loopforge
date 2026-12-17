@@ -21,6 +21,7 @@ const (
 	contextStartMarker   = "<!-- webuddy:context:start"
 	contextStartPrefix   = "<!-- webuddy:context:start sha256="
 	contextStartSuffix   = " -->"
+	contextEndPrefix     = "<!-- webuddy:context:end"
 	contextEndMarker     = "<!-- webuddy:context:end -->"
 	maxSnippetBodyRunes  = 1200
 	mcpSchemaOverheadTok = 4500
@@ -50,16 +51,17 @@ func KBSnippetKey(source, id string) string {
 
 // MaterializeContextRequest configures writing .webuddy/context.md and optional TUI prompt injection.
 type MaterializeContextRequest struct {
-	WorktreeID      string           `json:"worktreeId,omitempty"`
-	WorktreePath    string           `json:"worktreePath,omitempty"`
-	ProjectID       string           `json:"projectId,omitempty"`
-	Snippets        []ContextSnippet `json:"snippets"`
-	SelectedKeys    []string         `json:"selectedKeys,omitempty"`
-	VerifyCatalog   bool             `json:"verifyCatalog,omitempty"`
-	Mode            string           `json:"mode,omitempty"` // ""|"safe"|"append"|"preserve_and_replace"|"backup_and_replace"|"replace"
-	Clear           bool             `json:"clear,omitempty"`
-	InjectSessionID string           `json:"injectSessionId,omitempty"`
-	ExtraNote       string           `json:"extraNote,omitempty"`
+	WorktreeID             string           `json:"worktreeId,omitempty"`
+	WorktreePath           string           `json:"worktreePath,omitempty"`
+	ProjectID              string           `json:"projectId,omitempty"`
+	Snippets               []ContextSnippet `json:"snippets"`
+	SelectedKeys           []string         `json:"selectedKeys,omitempty"`
+	VerifyCatalog          bool             `json:"verifyCatalog,omitempty"`
+	Mode                   string           `json:"mode,omitempty"` // ""|"safe"|"append"|"preserve_and_replace"|"backup_and_replace"|"clear_managed_only"|"replace"
+	Clear                  bool             `json:"clear,omitempty"`
+	ExpectedExistingSHA256 string           `json:"expectedExistingSha256,omitempty"`
+	InjectSessionID        string           `json:"injectSessionId,omitempty"`
+	ExtraNote              string           `json:"extraNote,omitempty"`
 }
 
 // MaterializeContextResult reports where context was mounted and token savings vs MCP.
@@ -74,6 +76,8 @@ type MaterializeContextResult struct {
 	PreservedManual   bool   `json:"preservedManual"`
 	BackupPath        string `json:"backupPath,omitempty"`
 	Cleared           bool   `json:"cleared,omitempty"`
+	NoManagedBlock    bool   `json:"noManagedBlock,omitempty"`
+	FileModified      bool   `json:"fileModified"`
 	UpdatedAt         string `json:"updatedAt,omitempty"`
 	InjectedSessionID string `json:"injectedSessionId,omitempty"`
 	InjectPrompt      string `json:"injectPrompt,omitempty"`
@@ -117,6 +121,7 @@ type ContextConflictError struct {
 	Message         string
 	ExistingPreview string
 	ResolvedPreview string
+	ExistingSHA256  string
 	AllowedModes    []string
 	MarkerCount     int
 }
@@ -341,6 +346,80 @@ func parseManagedContextBlock(raw string) (prefix, inner, suffix, expectedHash, 
 	return raw[:startIdx], raw[startIdx+nlRel+1 : endIdx], raw[endIdx+len(contextEndMarker):], hash, "ok"
 }
 
+// extractWellBoundedManagedClear verifies that every managed start/end marker in existing
+// is balanced, non-nested, properly terminated on its header line, and non-overlapping.
+// When bounded, it strips all managed block contents and returns either an empty managed
+// placeholder flanked by the untouched outside manual notes, or removeFile=true when no
+// non-whitespace outside text exists.
+func extractWellBoundedManagedClear(existing string) (cleaned string, preservedManual bool, removeFile bool, ok bool) {
+	var prefix string
+	var between []string
+	var suffix string
+	pos := 0
+	count := 0
+	for pos < len(existing) {
+		relSi := strings.Index(existing[pos:], contextStartMarker)
+		relEi := strings.Index(existing[pos:], contextEndPrefix)
+		if relSi < 0 {
+			if relEi >= 0 {
+				return "", false, false, false
+			}
+			suffix = existing[pos:]
+			break
+		}
+		if relEi >= 0 && relEi < relSi {
+			return "", false, false, false
+		}
+		si := pos + relSi
+		if count == 0 {
+			prefix = existing[:si]
+		} else {
+			between = append(between, existing[pos:si])
+		}
+		afterStart := si + len(contextStartMarker)
+		nlRel := strings.IndexByte(existing[afterStart:], '\n')
+		if nlRel < 0 {
+			return "", false, false, false
+		}
+		startRest := existing[afterStart : afterStart+nlRel]
+		if strings.Contains(startRest, contextStartMarker) || strings.Contains(startRest, contextEndPrefix) {
+			return "", false, false, false
+		}
+		if !strings.HasSuffix(strings.TrimRight(startRest, "\r"), "-->") {
+			return "", false, false, false
+		}
+		bodyStart := afterStart + nlRel + 1
+		nextSi := strings.Index(existing[bodyStart:], contextStartMarker)
+		nextEndPrefix := strings.Index(existing[bodyStart:], contextEndPrefix)
+		if nextEndPrefix < 0 {
+			return "", false, false, false
+		}
+		if nextSi >= 0 && nextSi < nextEndPrefix {
+			return "", false, false, false
+		}
+		ei := bodyStart + nextEndPrefix
+		if !strings.HasPrefix(existing[ei:], contextEndMarker) {
+			return "", false, false, false
+		}
+		count++
+		pos = ei + len(contextEndMarker)
+	}
+	if count == 0 {
+		return "", false, false, false
+	}
+	hasOut := strings.TrimSpace(prefix) != "" || strings.TrimSpace(suffix) != ""
+	for _, b := range between {
+		if strings.TrimSpace(b) != "" {
+			hasOut = true
+			break
+		}
+	}
+	if !hasOut {
+		return "", false, true, true
+	}
+	return prefix + wrapManagedContextBlock("") + strings.Join(between, "") + suffix, true, false, true
+}
+
 func writeContextBackup(ctxDir, existing string) (string, error) {
 	if err := os.MkdirAll(ctxDir, 0o755); err != nil {
 		return "", err
@@ -385,7 +464,7 @@ func isContextBoilerplateLine(trimmed string) bool {
 	return false
 }
 
-func reconcileContextForPreserveAndReplace(existing, newInner string) string {
+func reconcileContextForPreserveAndReplace(existing, newInner, prevInner string) string {
 	var prefix string
 	var innerBodies []string
 	var between []string
@@ -443,6 +522,9 @@ func reconcileContextForPreserveAndReplace(existing, newInner string) string {
 		}
 	}
 	addKnown(newInner)
+	if prevInner != "" {
+		addKnown(prevInner)
+	}
 	addKnown(prefixOut)
 	addKnown(suffixOut)
 	for _, bp := range betweenOut {
@@ -472,7 +554,7 @@ func reconcileContextForPreserveAndReplace(existing, newInner string) string {
 	}
 	out.WriteString(wrapManagedContextBlock(newInner))
 	if len(archivedLines) > 0 {
-		out.WriteString("\n\n## 历史人工修改内容（已归档，不再作为自动更新区）\n\n> 以下为恢复前位于自动生成区内、与当前生效规则不同的历史内容；原文件已完整备份。\n\n")
+		out.WriteString("\n\n## 历史人工修改内容（已归档，不再作为自动更新区）\n\n> 以下为恢复前位于自动生成区的历史归档内容，仅供人工核对，不再作为当前生效规则；原文件已完整备份。\n\n")
 		out.WriteString(strings.Join(archivedLines, "\n"))
 		out.WriteString("\n")
 	}
@@ -517,7 +599,7 @@ func MaterializeContext(ctx context.Context, wtMgr *WorktreeManager, ptyMgr *PTY
 		mode = "safe"
 	}
 	switch mode {
-	case "safe", "append", "preserve_and_replace", "backup_and_replace", "replace":
+	case "safe", "append", "preserve_and_replace", "backup_and_replace", "clear_managed_only", "replace":
 	default:
 		return nil, fmt.Errorf("unsupported materialize mode: %s", mode)
 	}
@@ -582,7 +664,16 @@ func MaterializeContext(ctx context.Context, wtMgr *WorktreeManager, ptyMgr *PTY
 
 	if !exists || strings.TrimSpace(existing) == "" {
 		if req.Clear {
-			removeFile = exists
+			if !exists {
+				return &MaterializeContextResult{
+					ContextFilePath: ctxFile,
+					Cleared:         false,
+					NoManagedBlock:  true,
+					FileModified:    false,
+					UpdatedAt:       nowStr,
+				}, nil
+			}
+			removeFile = true
 		} else {
 			finalContent = wrapManagedContextBlock(inner) + "\n"
 		}
@@ -590,19 +681,36 @@ func MaterializeContext(ctx context.Context, wtMgr *WorktreeManager, ptyMgr *PTY
 		prefix, oldInner, suffix, expectedHash, state := parseManagedContextBlock(existing)
 		safeManaged := state == "ok" && shortContextSHA256(oldInner) == expectedHash
 		hasManual := strings.TrimSpace(prefix) != "" || strings.TrimSpace(suffix) != ""
-		markerCount := max(strings.Count(existing, contextStartMarker), strings.Count(existing, contextEndMarker))
+		hasEndPrefix := strings.Contains(existing, contextEndPrefix)
+		markerCount := max(strings.Count(existing, contextStartMarker), strings.Count(existing, contextEndPrefix))
+		currentSHA := fullContextSHA256(existing)
+		prevInner := readContextMeta(ctxDir).LastInner
+		var cleanedClear string
+		var clearHasOut, clearRemoveFile, bounded bool
+		if req.Clear {
+			cleanedClear, clearHasOut, clearRemoveFile, bounded = extractWellBoundedManagedClear(existing)
+		}
 
 		buildConflictError := func(code, reason, msg string) *ContextConflictError {
 			var allowed []string
 			resolved := ""
 			if req.Clear {
-				allowed = []string{"backup_and_replace"}
+				if bounded {
+					allowed = []string{"clear_managed_only", "backup_and_replace"}
+					if clearRemoveFile {
+						resolved = "（清空生成区后文件无外部手写内容，将备份原文件并移除 .webuddy/context.md）"
+					} else {
+						resolved = truncateRunes(cleanedClear, 2400)
+					}
+				} else {
+					allowed = []string{"backup_and_replace"}
+				}
 			} else if state == "none" {
 				allowed = []string{"append", "backup_and_replace"}
 				resolved = truncateRunes(buildAppendContext(existing, inner), 2400)
 			} else {
 				allowed = []string{"preserve_and_replace", "backup_and_replace"}
-				resolved = truncateRunes(reconcileContextForPreserveAndReplace(existing, inner), 2400)
+				resolved = truncateRunes(reconcileContextForPreserveAndReplace(existing, inner, prevInner), 2400)
 			}
 			return &ContextConflictError{
 				Code:            code,
@@ -610,14 +718,56 @@ func MaterializeContext(ctx context.Context, wtMgr *WorktreeManager, ptyMgr *PTY
 				Message:         msg,
 				ExistingPreview: truncateRunes(existing, 1200),
 				ResolvedPreview: resolved,
+				ExistingSHA256:  currentSHA,
 				AllowedModes:    allowed,
 				MarkerCount:     markerCount,
 			}
 		}
 
+		if exp := strings.TrimSpace(req.ExpectedExistingSHA256); exp != "" && exp != currentSHA {
+			return nil, buildConflictError(
+				"context_file_changed_since_preview",
+				"context_file_changed_since_preview",
+				"检测到 .webuddy/context.md 在预览后已被外部修改，已取消本次写入，请重新核对最新预览后再确认。",
+			)
+		}
+
+		unmarkedClearNoop := func() *MaterializeContextResult {
+			return &MaterializeContextResult{
+				ContextFilePath: ctxFile,
+				PreservedManual: true,
+				Cleared:         false,
+				NoManagedBlock:  true,
+				FileModified:    false,
+				CharCount:       len([]rune(existing)),
+				UpdatedAt:       nowStr,
+			}
+		}
+
 		switch mode {
 		case "safe":
+			if req.Clear && state == "none" && !hasEndPrefix {
+				return unmarkedClearNoop(), nil
+			}
 			if !safeManaged {
+				if req.Clear {
+					if !bounded {
+						return nil, buildConflictError(
+							"",
+							"unbounded_markers_for_clear",
+							"检测到 .webuddy/context.md 的标记区块未成对闭合或存在嵌套/异常，无法安全识别并仅清空生成区。默认已保留原文件；若需继续，仅支持「备份并移走整份文件」。",
+						)
+					}
+					reason := "managed_block_modified"
+					if state == "malformed" {
+						reason = "malformed_markers"
+					}
+					return nil, buildConflictError(
+						"",
+						reason,
+						"检测到 .webuddy/context.md 的自动生成区存在手动修改或重复区块。默认已保留原文件；可选择「备份并仅清空生成区」（保留区外手写备注），或「备份并移走整份文件」。",
+					)
+				}
 				reason := "managed_block_modified"
 				msg := "检测到 .webuddy/context.md 的生成区内容被手动修改，默认已取消覆盖，请选择保留人工改动并重建或备份覆盖。"
 				if state == "none" {
@@ -642,9 +792,9 @@ func MaterializeContext(ctx context.Context, wtMgr *WorktreeManager, ptyMgr *PTY
 			}
 		case "append":
 			if req.Clear {
-				return nil, buildConflictError("", "clear_requires_replace_or_backup", "安全清空无法使用追加模式，请选择备份并清空。")
+				return nil, buildConflictError("", "clear_requires_replace_or_backup", "安全清空无法使用追加模式，请选择「备份并仅清空生成区」或「备份并移走整份文件」。")
 			}
-			if state != "none" {
+			if state != "none" || hasEndPrefix {
 				return nil, buildConflictError(
 					"append_would_duplicate_markers",
 					"append_would_duplicate_markers",
@@ -655,14 +805,38 @@ func MaterializeContext(ctx context.Context, wtMgr *WorktreeManager, ptyMgr *PTY
 			preservedManual = true
 		case "preserve_and_replace":
 			if req.Clear {
-				return nil, buildConflictError("", "clear_requires_replace_or_backup", "安全清空无法使用保留重建模式，请选择备份并清空。")
+				return nil, buildConflictError("", "clear_requires_replace_or_backup", "安全清空无法使用保留重建模式，请选择「备份并仅清空生成区」或「备份并移走整份文件」。")
 			}
 			backupPath, err = writeContextBackup(ctxDir, existing)
 			if err != nil {
 				return nil, err
 			}
-			finalContent = reconcileContextForPreserveAndReplace(existing, inner)
+			finalContent = reconcileContextForPreserveAndReplace(existing, inner, prevInner)
 			preservedManual = true
+		case "clear_managed_only":
+			if !req.Clear {
+				return nil, fmt.Errorf("mode clear_managed_only requires clear=true")
+			}
+			if state == "none" && !hasEndPrefix {
+				return unmarkedClearNoop(), nil
+			}
+			if !bounded {
+				return nil, buildConflictError(
+					"",
+					"unbounded_markers_for_clear",
+					"当前 .webuddy/context.md 的标记未成对闭合或存在嵌套，无法仅清空生成区。默认已保留原文件；仅支持「备份并移走整份文件」。",
+				)
+			}
+			backupPath, err = writeContextBackup(ctxDir, existing)
+			if err != nil {
+				return nil, err
+			}
+			if clearRemoveFile {
+				removeFile = true
+			} else {
+				finalContent = cleanedClear
+				preservedManual = clearHasOut
+			}
 		case "backup_and_replace":
 			backupPath, err = writeContextBackup(ctxDir, existing)
 			if err != nil {
@@ -696,6 +870,7 @@ func MaterializeContext(ctx context.Context, wtMgr *WorktreeManager, ptyMgr *PTY
 			PreservedManual: preservedManual,
 			BackupPath:      backupPath,
 			Cleared:         true,
+			FileModified:    true,
 			UpdatedAt:       nowStr,
 		}, nil
 	}
@@ -736,6 +911,7 @@ func MaterializeContext(ctx context.Context, wtMgr *WorktreeManager, ptyMgr *PTY
 		PreservedManual:   preservedManual,
 		BackupPath:        backupPath,
 		Cleared:           req.Clear,
+		FileModified:      true,
 		UpdatedAt:         nowStr,
 	}
 

@@ -65,6 +65,7 @@ export default function App() {
     message: string;
     existingPreview?: string;
     resolvedPreview?: string;
+    existingSha256?: string;
     allowedModes?: string[];
     markerCount?: number;
   } | null>(null);
@@ -391,8 +392,9 @@ export default function App() {
 
   const materializeKB = async (
     injectSessionId = '',
-    mode: 'safe' | 'append' | 'preserve_and_replace' | 'backup_and_replace' | 'replace' = 'safe',
+    mode: 'safe' | 'append' | 'preserve_and_replace' | 'backup_and_replace' | 'clear_managed_only' | 'replace' = 'safe',
     clear = false,
+    expectedExistingSha256 = '',
   ) => {
     if (!currentWorktree) {
       notify('请先选择一个 Worktree', 'err');
@@ -430,39 +432,48 @@ export default function App() {
         verifyCatalog: !clear,
         mode,
         clear,
+        expectedExistingSha256: expectedExistingSha256 || undefined,
         injectSessionId: clear ? '' : injectSessionId,
       });
       const r = res.result;
       setKbConflict(null);
       setKbClearOpen(false);
-      setKbStaleByScope(prev => ({ ...prev, [scopeKey]: null }));
-      setKbScopes(prev => {
-        const cur = prev[scopeKey] ?? emptyKBScope();
-        return {
-          ...prev,
-          [scopeKey]: recordKBWritten(cur, {
-            snippetCount: r.snippetCount,
-            requestedCount: r.requestedCount ?? selectedKeys.length,
-            omittedCount: r.omittedCount ?? 0,
-            writtenKeys: clear ? [] : selectedKeys,
-            at: r.updatedAt || new Date().toISOString(),
-            cleared: clear,
-          }),
-        };
-      });
+      if (r.fileModified !== false) {
+        setKbStaleByScope(prev => ({ ...prev, [scopeKey]: null }));
+        setKbScopes(prev => {
+          const cur = prev[scopeKey] ?? emptyKBScope();
+          return {
+            ...prev,
+            [scopeKey]: recordKBWritten(cur, {
+              snippetCount: r.snippetCount,
+              requestedCount: r.requestedCount ?? selectedKeys.length,
+              omittedCount: r.omittedCount ?? 0,
+              writtenKeys: clear ? [] : selectedKeys,
+              at: r.updatedAt || new Date().toISOString(),
+              cleared: clear,
+            }),
+          };
+        });
+      }
       if (clear) {
-        notify(
-          r.preservedManual
-            ? '已清空生成区，区块外手写备注已保留'
-            : r.backupPath
-              ? '已备份原文件并清空生成区'
-              : '已清空 .webuddy/context.md 生成区',
-          'ok',
-        );
+        let msg: string;
+        if (r.noManagedBlock) {
+          msg = '当前 .webuddy/context.md 不含 Webuddy 自动生成区，未作任何修改';
+        } else if (mode === 'backup_and_replace') {
+          msg = '已备份并移走整份 .webuddy/context.md';
+        } else if (r.preservedManual) {
+          msg = '已清空生成区，区外手写备注已保留';
+        } else {
+          msg = '已清空 .webuddy/context.md 中的自动生成区';
+        }
+        if (r.backupPath) {
+          msg += `（备份：${r.backupPath}；可复制回 .webuddy/context.md 恢复）`;
+        }
+        notify(msg, 'ok');
       } else {
         const extras: string[] = [];
         if (r.preservedManual) extras.push('已保留人工备注');
-        if (r.backupPath) extras.push('已备份原文件');
+        if (r.backupPath) extras.push(`已备份至 ${r.backupPath}`);
         if ((r.omittedCount ?? 0) > 0) extras.push(`另有 ${r.omittedCount} 条超预算未挂载`);
         if (r.injectedSessionId) extras.push('并注入会话');
         notify(
@@ -475,7 +486,9 @@ export default function App() {
       if (
         e instanceof ApiError &&
         e.status === 409 &&
-        (e.code === 'context_manual_edit_conflict' || e.code === 'append_would_duplicate_markers')
+        (e.code === 'context_manual_edit_conflict' ||
+          e.code === 'append_would_duplicate_markers' ||
+          e.code === 'context_file_changed_since_preview')
       ) {
         const data = e.data || {};
         setKbClearOpen(false);
@@ -486,9 +499,13 @@ export default function App() {
           message: e.message,
           existingPreview: typeof data.existingPreview === 'string' ? data.existingPreview : undefined,
           resolvedPreview: typeof data.resolvedPreview === 'string' ? data.resolvedPreview : undefined,
+          existingSha256: typeof data.existingSha256 === 'string' ? data.existingSha256 : undefined,
           allowedModes: Array.isArray(data.allowedModes) ? (data.allowedModes as string[]) : undefined,
           markerCount: typeof data.markerCount === 'number' ? data.markerCount : undefined,
         });
+        if (e.code === 'context_file_changed_since_preview') {
+          notify(e.message || '预览期间文件已被外部修改，已刷新最新内容', 'err');
+        }
       } else if (
         e instanceof ApiError &&
         e.status === 409 &&
@@ -942,7 +959,10 @@ export default function App() {
           markerCount={kbConflict.markerCount}
           busy={kbWriting}
           onClose={() => setKbConflict(null)}
-          onResolve={resMode => void materializeKB(kbConflict.injectSessionId, resMode, kbConflict.clearMode)}
+          onResolve={resMode => {
+            const sha = !kbConflict.clearMode && resMode === 'preserve_and_replace' ? '' : kbConflict.existingSha256 || '';
+            void materializeKB(kbConflict.injectSessionId, resMode, kbConflict.clearMode, sha);
+          }}
         />
       )}
 

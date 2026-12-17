@@ -268,7 +268,7 @@ interface ContextConflictModalProps {
   markerCount?: number;
   busy: boolean;
   onClose: () => void;
-  onResolve: (mode: 'backup_and_replace' | 'append' | 'preserve_and_replace') => void;
+  onResolve: (mode: 'backup_and_replace' | 'append' | 'preserve_and_replace' | 'clear_managed_only') => void;
 }
 
 export function ContextConflictModal({
@@ -284,25 +284,40 @@ export function ContextConflictModal({
   onResolve,
 }: ContextConflictModalProps) {
   const dialog = useRef<HTMLDialogElement>(null);
+  const cancelBtnRef = useRef<HTMLButtonElement>(null);
   const [previewTab, setPreviewTab] = useState<'existing' | 'resolved'>('existing');
 
   useEffect(() => {
     const el = dialog.current!;
     el.showModal();
+    if (clearMode || reason === 'context_file_changed_since_preview') {
+      requestAnimationFrame(() => cancelBtnRef.current?.focus());
+    }
     return () => el.close();
   }, []);
+
+  useEffect(() => {
+    if (reason === 'context_file_changed_since_preview') {
+      requestAnimationFrame(() => cancelBtnRef.current?.focus());
+    }
+  }, [reason, existingPreview]);
 
   useEffect(() => {
     setPreviewTab('existing');
   }, [existingPreview, resolvedPreview]);
 
   const reasonHint =
-    reason === 'managed_block_modified'
-      ? '生成区块内存在人工改写，自动覆盖会丢失这些修改。'
-      : reason === 'malformed_markers' || reason === 'append_would_duplicate_markers'
-        ? `文件中的 Webuddy 区块标记${markerCount && markerCount > 1 ? `有 ${markerCount} 组重复或` : ''}不完整，已自动保护原文件。`
-        : '现有文件包含未标记的本地内容，已自动保护原文件。';
+    reason === 'context_file_changed_since_preview'
+      ? '预览期间 .webuddy/context.md 已被外部修改，已自动刷新最新内容，请核对后再操作。'
+      : reason === 'unbounded_markers_for_clear'
+        ? '文件中的区块标记未成对闭合或存在嵌套，无法安全识别并仅清空生成区；仅支持备份并移走整份文件。'
+        : reason === 'managed_block_modified'
+          ? '生成区块内存在人工改写，自动覆盖会丢失这些修改。'
+          : reason === 'malformed_markers' || reason === 'append_would_duplicate_markers'
+            ? `文件中的 Webuddy 区块标记${markerCount && markerCount > 1 ? `有 ${markerCount} 组重复或` : ''}不完整，已自动保护原文件。`
+            : '现有文件包含未标记的本地内容，已自动保护原文件。';
 
+  const canClearOnly = clearMode && (allowedModes ? allowedModes.includes('clear_managed_only') : false);
   const canAppend = !clearMode && (allowedModes ? allowedModes.includes('append') : reason === 'unmarked_existing_file');
   const canPreserve = !clearMode && (allowedModes ? allowedModes.includes('preserve_and_replace') : reason !== 'unmarked_existing_file');
   const shownPreview = previewTab === 'resolved' && resolvedPreview ? resolvedPreview : existingPreview;
@@ -318,7 +333,7 @@ export function ContextConflictModal({
       className="m-auto w-[500px] max-w-[94vw] rounded-xl bg-[var(--popover)] p-5 text-[13px] text-[var(--foreground)] shadow-[var(--shadow-popover)] backdrop:bg-black/50"
     >
       <h3 id="ctx-conflict-title" className="text-[15px] font-semibold">
-        无法安全合并现有 .webuddy/context.md
+        {clearMode ? '清空 .webuddy/context.md 前需要确认' : '无法安全合并现有 .webuddy/context.md'}
       </h3>
       <p className="mt-2 text-[12px] text-[var(--muted-foreground)]">{message || reasonHint}</p>
       {resolvedPreview && (
@@ -345,7 +360,7 @@ export function ContextConflictModal({
                 : 'border-[var(--border)] text-[var(--muted-foreground)] hover:bg-[var(--accent)]'
             }`}
           >
-            重建后预览
+            {clearMode ? '清空后预览' : '重建后预览'}
           </button>
         </div>
       )}
@@ -357,9 +372,18 @@ export function ContextConflictModal({
         </pre>
       )}
       <div className="mt-3 flex flex-wrap justify-end gap-2">
-        <button disabled={busy} className="rounded-md px-3 py-1.5 hover:bg-[var(--accent)]" onClick={onClose}>
+        <button ref={cancelBtnRef} disabled={busy} className="rounded-md px-3 py-1.5 hover:bg-[var(--accent)]" onClick={onClose}>
           取消（保留原文件）
         </button>
+        {canClearOnly && (
+          <button
+            disabled={busy}
+            className="rounded-md border border-[var(--primary)] bg-[var(--primary)] px-3 py-1.5 font-medium text-[var(--primary-foreground)] hover:brightness-110"
+            onClick={() => onResolve('clear_managed_only')}
+          >
+            备份并仅清空生成区
+          </button>
+        )}
         {canAppend ? (
           <button
             disabled={busy}
@@ -379,10 +403,14 @@ export function ContextConflictModal({
         ) : null}
         <button
           disabled={busy}
-          className="rounded-md border border-[var(--primary)] bg-[var(--primary)] px-3 py-1.5 font-medium text-[var(--primary-foreground)] hover:brightness-110"
+          className={
+            clearMode
+              ? 'rounded-md border border-[var(--destructive)] px-3 py-1.5 font-medium text-[var(--destructive)] hover:bg-[var(--accent)]'
+              : 'rounded-md border border-[var(--primary)] bg-[var(--primary)] px-3 py-1.5 font-medium text-[var(--primary-foreground)] hover:brightness-110'
+          }
           onClick={() => onResolve('backup_and_replace')}
         >
-          {clearMode ? '备份并清空' : '备份并覆盖'}
+          {clearMode ? '备份并移走整份文件' : '备份并覆盖'}
         </button>
       </div>
     </dialog>

@@ -294,6 +294,7 @@
             <div style="display:flex;gap:6px;margin-top:6px;flex-wrap:wrap">
               <button class="btn primary sm" id="btnConflictPreserve" type="button" style="display:none">保留人工改动并重建</button>
               <button class="btn sm" id="btnConflictAppend" type="button" style="display:none">追加到文件末尾</button>
+              <button class="btn primary sm" id="btnConflictClearOnly" type="button" style="display:none">备份并仅清空生成区</button>
               <button class="btn sm" id="btnConflictBackup" type="button">备份并覆盖</button>
               <button class="btn sm" id="btnConflictCancel" type="button">取消</button>
             </div>
@@ -1076,6 +1077,7 @@ function renderKBList() {
     const allowed = Array.isArray(cf.allowedModes) ? cf.allowedModes : [];
     const canPreserve = !cf.clearMode && allowed.includes('preserve_and_replace');
     const canAppend = !cf.clearMode && allowed.includes('append');
+    const canClearOnly = !!cf.clearMode && allowed.includes('clear_managed_only');
     document.getElementById('kbConflictText').textContent = cf.message || '检测到 .webuddy/context.md 存在冲突。';
     const previewEl = document.getElementById('kbConflictPreview');
     const toggleBtn = document.getElementById('btnConflictTogglePreview');
@@ -1088,17 +1090,19 @@ function renderKBList() {
     }
     if (cf.resolvedPreview && cf.existingPreview) {
       toggleBtn.style.display = 'inline-block';
-      toggleBtn.textContent = cf.previewTab === 'resolved' ? '查看当前文件' : '查看重建预览';
+      toggleBtn.textContent = cf.previewTab === 'resolved' ? '查看当前原文' : (cf.clearMode ? '查看清空后预览' : '查看重建预览');
     } else {
       toggleBtn.style.display = 'none';
     }
     document.getElementById('btnConflictPreserve').style.display = canPreserve ? 'inline-block' : 'none';
     document.getElementById('btnConflictAppend').style.display = canAppend ? 'inline-block' : 'none';
+    document.getElementById('btnConflictClearOnly').style.display = canClearOnly ? 'inline-block' : 'none';
     const backupBtn = document.getElementById('btnConflictBackup');
-    backupBtn.textContent = cf.clearMode ? '备份并清空' : '备份并覆盖';
+    backupBtn.textContent = cf.clearMode ? '备份并移走整份文件' : '备份并覆盖';
     backupBtn.disabled = !!state.kbWriting;
     document.getElementById('btnConflictPreserve').disabled = !!state.kbWriting;
     document.getElementById('btnConflictAppend').disabled = !!state.kbWriting;
+    document.getElementById('btnConflictClearOnly').disabled = !!state.kbWriting;
     conflictBanner.style.display = 'block';
   } else {
     conflictBanner.style.display = 'none';
@@ -1148,7 +1152,7 @@ function renderKBList() {
   });
 }
 
-async function materializeKB(injectSessionId, mode = 'safe', clear = false) {
+async function materializeKB(injectSessionId, mode = 'safe', clear = false, expectedExistingSha256 = '') {
   const wt = currentWorktree();
   if (!wt) { alert('请先选择一个 Worktree'); return; }
   if (state.kbLoading || state.kbWriting) { alert('知识列表正在刷新或写入中，请稍候'); return; }
@@ -1177,6 +1181,7 @@ async function materializeKB(injectSessionId, mode = 'safe', clear = false) {
         verifyCatalog: !clear,
         mode,
         clear,
+        expectedExistingSha256: expectedExistingSha256 || undefined,
         injectSessionId: clear ? '' : (injectSessionId || '')
       })
     });
@@ -1188,7 +1193,20 @@ async function materializeKB(injectSessionId, mode = 'safe', clear = false) {
       sc.staleDismissedKey = '';
     }
     if (clear) {
-      alert(r.preservedManual ? '已清空生成区，区块外手写备注已保留。' : '已清空 .webuddy/context.md 生成区。');
+      let msg;
+      if (r.noManagedBlock) {
+        msg = '当前 .webuddy/context.md 不含 Webuddy 自动生成区，未作任何修改。';
+      } else if (mode === 'backup_and_replace') {
+        msg = '已备份并移走整份 .webuddy/context.md。';
+      } else if (r.preservedManual) {
+        msg = '已清空生成区，区外手写备注已保留。';
+      } else {
+        msg = '已清空 .webuddy/context.md 中的自动生成区。';
+      }
+      if (r.backupPath) {
+        msg += '\n备份：' + r.backupPath + '\n恢复：将备份复制回 .webuddy/context.md。';
+      }
+      alert(msg);
     } else {
       alert(`已写入 ${r.contextFilePath}\n共 ${r.snippetCount} 条（约 ${r.estimatedTokens} tokens；传统 MCP 同等调用约需 ${r.mcpBaselineTokens} tokens）` +
         (r.preservedManual ? '\n已保留区块外手写备注。' : '') +
@@ -1196,8 +1214,9 @@ async function materializeKB(injectSessionId, mode = 'safe', clear = false) {
         (r.injectedSessionId ? '\n已向当前 TUI 注入阅读指令。' : ''));
     }
   } catch (e) {
-    if (e.status === 409 && (e.code === 'context_manual_edit_conflict' || e.code === 'append_would_duplicate_markers')) {
+    if (e.status === 409 && (e.code === 'context_manual_edit_conflict' || e.code === 'append_would_duplicate_markers' || e.code === 'context_file_changed_since_preview')) {
       const data = e.data || {};
+      const nextSha = data.existingSha256 || '';
       sc.conflict = {
         injectSessionId,
         clearMode: clear,
@@ -1205,15 +1224,30 @@ async function materializeKB(injectSessionId, mode = 'safe', clear = false) {
         message: e.message || '检测到 .webuddy/context.md 存在人工修改',
         existingPreview: data.existingPreview || '',
         resolvedPreview: data.resolvedPreview || '',
+        existingSha256: nextSha,
         allowedModes: Array.isArray(data.allowedModes) ? data.allowedModes : [],
         markerCount: data.markerCount || 0,
         previewTab: data.resolvedPreview ? 'resolved' : 'existing'
       };
       renderKBList();
-      if (confirm((e.message || '检测到 .webuddy/context.md 存在人工修改') + '\n\n是否先备份原文件再写入？点“取消”将原样保留文件。')) {
+      if (e.code === 'context_file_changed_since_preview') {
+        alert(e.message || '检测到 .webuddy/context.md 在预览后已被外部修改，已刷新最新预览，请重新核对后再确认。');
+      } else if (clear) {
+        const allowed = sc.conflict.allowedModes;
+        const canClearOnly = allowed.includes('clear_managed_only');
+        const nextMode = canClearOnly ? 'clear_managed_only' : 'backup_and_replace';
+        const promptMsg = (e.message || '检测到 .webuddy/context.md 存在冲突') + (canClearOnly
+          ? '\n\n是否先完整备份原文件，再仅清空自动生成区（区外手写备注将保留）？点“取消”可查看或核对预览。'
+          : '\n\n当前标记未成对闭合或存在嵌套，无法仅清空生成区。若继续，将先备份再移走整份 .webuddy/context.md。点“取消”将原样保留原文件。');
+        if (confirm(promptMsg)) {
+          sc.conflict = null;
+          state.kbWriting = false;
+          return await materializeKB(injectSessionId, nextMode, true, nextSha);
+        }
+      } else if (confirm((e.message || '检测到 .webuddy/context.md 存在人工修改') + '\n\n是否先备份原文件再写入？点“取消”将原样保留文件。')) {
         sc.conflict = null;
         state.kbWriting = false;
-        return await materializeKB(injectSessionId, 'backup_and_replace', clear);
+        return await materializeKB(injectSessionId, 'backup_and_replace', false, nextSha);
       }
     } else if (e.status === 409 && (e.code === 'context_selection_unavailable' || e.code === 'incomplete_context_selection')) {
       const data = e.data || {};
@@ -1289,17 +1323,22 @@ document.getElementById('btnConflictTogglePreview').onclick = () => {
 document.getElementById('btnConflictPreserve').onclick = () => {
   const sc = getKbScope(getKbScopeKey(currentWorktree()));
   if (!sc.conflict) return;
-  materializeKB(sc.conflict.injectSessionId, 'preserve_and_replace', sc.conflict.clearMode);
+  materializeKB(sc.conflict.injectSessionId, 'preserve_and_replace', false, '');
 };
 document.getElementById('btnConflictAppend').onclick = () => {
   const sc = getKbScope(getKbScopeKey(currentWorktree()));
   if (!sc.conflict) return;
-  materializeKB(sc.conflict.injectSessionId, 'append', sc.conflict.clearMode);
+  materializeKB(sc.conflict.injectSessionId, 'append', false, sc.conflict.existingSha256 || '');
+};
+document.getElementById('btnConflictClearOnly').onclick = () => {
+  const sc = getKbScope(getKbScopeKey(currentWorktree()));
+  if (!sc.conflict) return;
+  materializeKB(sc.conflict.injectSessionId, 'clear_managed_only', true, sc.conflict.existingSha256 || '');
 };
 document.getElementById('btnConflictBackup').onclick = () => {
   const sc = getKbScope(getKbScopeKey(currentWorktree()));
   if (!sc.conflict) return;
-  materializeKB(sc.conflict.injectSessionId, 'backup_and_replace', sc.conflict.clearMode);
+  materializeKB(sc.conflict.injectSessionId, 'backup_and_replace', !!sc.conflict.clearMode, sc.conflict.existingSha256 || '');
 };
 document.getElementById('btnConflictCancel').onclick = () => {
   const sc = getKbScope(getKbScopeKey(currentWorktree()));

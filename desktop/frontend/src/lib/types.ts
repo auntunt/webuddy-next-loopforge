@@ -140,6 +140,8 @@ export interface MaterializeResult {
   preservedManual?: boolean;
   backupPath?: string;
   cleared?: boolean;
+  noManagedBlock?: boolean;
+  fileModified?: boolean;
   updatedAt?: string;
   injectedSessionId?: string;
   injectPrompt?: string;

@@ -110,8 +110,9 @@ export const companionApi = {
     snippets: ContextSnippet[];
     selectedKeys?: string[];
     verifyCatalog?: boolean;
-    mode?: 'safe' | 'append' | 'preserve_and_replace' | 'backup_and_replace' | 'replace';
+    mode?: 'safe' | 'append' | 'preserve_and_replace' | 'backup_and_replace' | 'clear_managed_only' | 'replace';
     clear?: boolean;
+    expectedExistingSha256?: string;
     injectSessionId?: string;
     extraNote?: string;
   }) => req<{ ok: boolean; result: MaterializeResult }>('/api/context/materialize', { method: 'POST', body: JSON.stringify(body) }),
