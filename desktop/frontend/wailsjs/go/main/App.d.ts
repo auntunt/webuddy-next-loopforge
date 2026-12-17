@@ -8,3 +8,5 @@ export function HandleDeepLink(arg1:string):Promise<void>;
 export function OpenExternalURL(arg1:string):Promise<void>;
 
 export function PickRepoFolder():Promise<string>;
+
+export function QuitAndStopDaemon():Promise<void>;

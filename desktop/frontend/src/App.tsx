@@ -358,6 +358,17 @@ export default function App() {
       icon: <Settings className="h-3.5 w-3.5" />,
       run: () => setSettingsOpen(true),
     },
+    ...(window.go?.main?.App?.QuitAndStopDaemon
+      ? [{
+          id: 'act:quit-stop',
+          label: '退出并停止本地后台',
+          hint: 'Quit',
+          icon: <Terminal className="h-3.5 w-3.5" />,
+          run: () => {
+            void window.go?.main?.App?.QuitAndStopDaemon?.();
+          },
+        }]
+      : []),
   ];
 
   return (

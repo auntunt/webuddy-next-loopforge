@@ -17,3 +17,7 @@ export function OpenExternalURL(arg1) {
 export function PickRepoFolder() {
   return window['go']['main']['App']['PickRepoFolder']();
 }
+
+export function QuitAndStopDaemon() {
+  return window['go']['main']['App']['QuitAndStopDaemon']();
+}

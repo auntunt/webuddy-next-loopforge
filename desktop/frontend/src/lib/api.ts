@@ -18,6 +18,7 @@ declare global {
           PickRepoFolder: () => Promise<string>;
           OpenExternalURL: (url: string) => Promise<void>;
           HandleDeepLink: (url: string) => Promise<void>;
+          QuitAndStopDaemon?: () => Promise<void>;
         };
       };
     };

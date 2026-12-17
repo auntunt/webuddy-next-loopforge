@@ -463,6 +463,12 @@ func NewServer(svc *Service) http.Handler {
 		if svc.Outbox != nil {
 			pending = svc.Outbox.PendingCount("")
 		}
+		activeLoops, waitingLoops, needsPoll := 0, 0, false
+		if svc.Loops != nil {
+			activeLoops = svc.Loops.ActiveCount()
+			waitingLoops = svc.Loops.WaitingHumanCount()
+			needsPoll = svc.Loops.NeedsSyncPoll()
+		}
 		resp := gin.H{
 			"ok":               true,
 			"service":          "webuddy-companion",
@@ -470,7 +476,9 @@ func NewServer(svc *Service) http.Handler {
 			"commit":           BuildCommit,
 			"deviceId":         devID,
 			"deviceName":       devName,
-			"activeLoops":      svc.Loops.ActiveCount(),
+			"activeLoops":      activeLoops,
+			"waitingLoops":     waitingLoops,
+			"needsSyncPoll":    needsPoll,
 			"pendingSyncCount": pending,
 		}
 		if svc.Updater != nil {

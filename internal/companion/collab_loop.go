@@ -280,6 +280,19 @@ func (l *CollabLoops) ActiveCount() int {
 	return n
 }
 
+// WaitingHumanCount returns the number of latest-per-topic loops currently waiting on a human reply.
+func (l *CollabLoops) WaitingHumanCount() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	n := 0
+	for _, s := range l.states {
+		if s.Status == "waiting_human" && l.find(s.TopicID, "").ID == s.ID {
+			n++
+		}
+	}
+	return n
+}
+
 func (l *CollabLoops) NeedsSyncPoll() bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -369,11 +382,16 @@ func (l *CollabLoops) RecoverLoops(ctx context.Context) error {
 	}
 	l.states = states
 	var candidates []CollabLoopState
+	var waitingCandidates []CollabLoopState
 	for _, s := range states {
-		if !s.active() || l.find(s.TopicID, "").ID != s.ID {
+		if l.find(s.TopicID, "").ID != s.ID {
 			continue
 		}
-		candidates = append(candidates, s)
+		if s.active() {
+			candidates = append(candidates, s)
+		} else if s.Status == "waiting_human" && s.isServerDispatched() {
+			waitingCandidates = append(waitingCandidates, s)
+		}
 	}
 	type pendingReport struct {
 		state CollabLoopState
@@ -425,6 +443,21 @@ func (l *CollabLoops) RecoverLoops(ctx context.Context) error {
 			l.schedule(s)
 		} else {
 			toReport = append(toReport, pendingReport{state: s, lease: lease})
+		}
+	}
+	for _, cand := range waitingCandidates {
+		l.mu.Unlock()
+		auth, reason := l.verifyExecutionAuthority(ctx, cand)
+		l.mu.Lock()
+		s := l.find(cand.TopicID, "")
+		if s.ID != cand.ID || s.Status != "waiting_human" {
+			continue
+		}
+		if auth == authorityRevoked {
+			log.Printf("collab loop %s retired waiting_human on recovery: %s", s.ID, reason)
+			if err = l.retireStaleLoopLocked(&s, reason); err != nil {
+				return err
+			}
 		}
 	}
 	l.mu.Unlock()

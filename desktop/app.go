@@ -20,16 +20,29 @@ import (
 
 // App bridges the native Wails desktop window with the supervised webuddy-companion daemon.
 type App struct {
-	mu         sync.Mutex
-	ctx        context.Context
-	bridgeURL  string
-	daemonCmd  *exec.Cmd
-	ownsDaemon bool
+	mu              sync.Mutex
+	ctx             context.Context
+	bridgeURL       string
+	daemonCmd       *exec.Cmd
+	ownsDaemon      bool
+	forceStopOnQuit bool
 }
 
 // NewApp creates an unstarted Desktop App bridge.
 func NewApp() *App {
 	return &App{}
+}
+
+func safeLogInfof(ctx context.Context, format string, args ...any) {
+	if ctx != nil && ctx.Value("logger") != nil {
+		wailsruntime.LogInfof(ctx, format, args...)
+	}
+}
+
+func safeLogErrorf(ctx context.Context, format string, args ...any) {
+	if ctx != nil && ctx.Value("logger") != nil {
+		wailsruntime.LogErrorf(ctx, format, args...)
+	}
 }
 
 func (a *App) startup(ctx context.Context) {
@@ -38,7 +51,19 @@ func (a *App) startup(ctx context.Context) {
 	a.mu.Unlock()
 
 	if err := a.ensureBridge(); err != nil {
-		wailsruntime.LogErrorf(ctx, "companion bridge init error: %v", err)
+		safeLogErrorf(ctx, "companion bridge init error: %v", err)
+	}
+}
+
+// QuitAndStopDaemon explicitly quits the desktop app and stops an owned companion daemon.
+// A window attached to a pre-existing independent daemon will still never stop it.
+func (a *App) QuitAndStopDaemon() {
+	a.mu.Lock()
+	a.forceStopOnQuit = true
+	ctx := a.ctx
+	a.mu.Unlock()
+	if ctx != nil && ctx.Value("frontend") != nil {
+		wailsruntime.Quit(ctx)
 	}
 }
 
@@ -47,16 +72,22 @@ func (a *App) shutdown(ctx context.Context) {
 	cmd := a.daemonCmd
 	owns := a.ownsDaemon
 	bridge := a.bridgeURL
+	forceStop := a.forceStopOnQuit
 	a.daemonCmd = nil
 	a.ownsDaemon = false
+	a.forceStopOnQuit = false
 	a.mu.Unlock()
 
 	if owns && cmd != nil && cmd.Process != nil {
-		// Do not silently kill an active background loop or pending outbox sync
-		// when the user merely closes the desktop window.
-		if bridge != "" && (hasActiveBackgroundWork(bridge) || os.Getenv("WEBUDDY_KEEP_DAEMON_ON_QUIT") == "1") {
-			wailsruntime.LogInfof(ctx, "keeping webuddy-companion running for active background loop/sync")
-			return
+		explicitStop := forceStop || strings.TrimSpace(os.Getenv("WEBUDDY_STOP_DAEMON_ON_QUIT")) == "1"
+		if !explicitStop {
+			// Do not kill an owned companion while any task is running, waiting for
+			// human reply, needs server command polling, has pending outbox sync,
+			// or when the health endpoint cannot confirm an idle state.
+			if keep, reason := shouldKeepDaemonOnQuit(bridge); keep {
+				safeLogInfof(ctx, "keeping webuddy-companion running on quit: %s", reason)
+				return
+			}
 		}
 		_ = cmd.Process.Signal(os.Interrupt)
 		done := make(chan error, 1)
@@ -264,19 +295,49 @@ func probeHealth(baseURL string) bool {
 	return resp.StatusCode == http.StatusOK
 }
 
-func hasActiveBackgroundWork(baseURL string) bool {
-	c := &http.Client{Timeout: 600 * time.Millisecond}
-	resp, err := c.Get(strings.TrimRight(baseURL, "/") + "/api/health")
+func shouldKeepDaemonOnQuit(baseURL string) (bool, string) {
+	if strings.TrimSpace(os.Getenv("WEBUDDY_KEEP_DAEMON_ON_QUIT")) == "1" {
+		return true, "WEBUDDY_KEEP_DAEMON_ON_QUIT=1"
+	}
+	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if base == "" {
+		return true, "missing bridge URL; preserving owned companion"
+	}
+	c := &http.Client{Timeout: 1500 * time.Millisecond}
+	resp, err := c.Get(base + "/api/health")
 	if err != nil {
-		return false
+		return true, fmt.Sprintf("health probe failed (%v); preserving owned companion", err)
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return true, fmt.Sprintf("health probe returned HTTP %d; preserving owned companion", resp.StatusCode)
+	}
 	var body struct {
-		ActiveLoops      int `json:"activeLoops"`
-		PendingSyncCount int `json:"pendingSyncCount"`
+		Service          string `json:"service"`
+		ActiveLoops      int    `json:"activeLoops"`
+		WaitingLoops     int    `json:"waitingLoops"`
+		NeedsSyncPoll    bool   `json:"needsSyncPoll"`
+		PendingSyncCount int    `json:"pendingSyncCount"`
 	}
-	if json.NewDecoder(resp.Body).Decode(&body) != nil {
-		return false
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		return true, "health probe returned invalid JSON; preserving owned companion"
 	}
-	return body.ActiveLoops > 0 || body.PendingSyncCount > 0
+	if body.Service != "" && body.Service != "webuddy-companion" {
+		return true, fmt.Sprintf("unexpected service %q on bridge port", body.Service)
+	}
+	if body.ActiveLoops > 0 {
+		return true, fmt.Sprintf("activeLoops=%d", body.ActiveLoops)
+	}
+	if body.WaitingLoops > 0 || body.NeedsSyncPoll {
+		return true, fmt.Sprintf("waitingLoops=%d needsSyncPoll=%v", body.WaitingLoops, body.NeedsSyncPoll)
+	}
+	if body.PendingSyncCount > 0 {
+		return true, fmt.Sprintf("pendingSyncCount=%d", body.PendingSyncCount)
+	}
+	return false, "idle"
+}
+
+func hasActiveBackgroundWork(baseURL string) bool {
+	keep, _ := shouldKeepDaemonOnQuit(baseURL)
+	return keep
 }
