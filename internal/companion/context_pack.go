@@ -124,6 +124,7 @@ type ContextConflictError struct {
 	ExistingPreview string
 	ResolvedPreview string
 	ExistingSHA256  string
+	ExistingExists  bool
 	AllowedModes    []string
 	MarkerCount     int
 }
@@ -921,6 +922,34 @@ func MaterializeContext(ctx context.Context, wtMgr *WorktreeManager, ptyMgr *PTY
 		return nil, readErr
 	}
 
+	currentSHA := ""
+	if exists {
+		currentSHA = fullContextSHA256(existing)
+	}
+	if exp := strings.TrimSpace(req.ExpectedExistingSHA256); exp != "" && (!exists || exp != currentSHA) {
+		if !exists {
+			return nil, &ContextConflictError{
+				Code:           "context_file_changed_since_preview",
+				Reason:         "context_file_deleted_since_preview",
+				Message:        "文件已在别处变化（.webuddy/context.md 已被删除），本次未修改；请重新发起操作。",
+				ExistingExists: false,
+				ExistingSHA256: "",
+				AllowedModes:   []string{},
+			}
+		}
+		if strings.TrimSpace(existing) == "" {
+			return nil, &ContextConflictError{
+				Code:            "context_file_changed_since_preview",
+				Reason:          "context_file_emptied_since_preview",
+				Message:         "文件已在别处变化（.webuddy/context.md 已被清空为空白），本次未修改；请重新发起操作。",
+				ExistingExists:  true,
+				ExistingPreview: existing,
+				ExistingSHA256:  currentSHA,
+				AllowedModes:    []string{},
+			}
+		}
+	}
+
 	nowStr := time.Now().UTC().Format(time.RFC3339)
 	inner := ""
 	requested := 0
@@ -957,7 +986,6 @@ func MaterializeContext(ctx context.Context, wtMgr *WorktreeManager, ptyMgr *PTY
 		hasManual := strings.TrimSpace(prefix) != "" || strings.TrimSpace(suffix) != ""
 		hasEndPrefix := strings.Contains(existing, contextEndPrefix)
 		markerCount := max(strings.Count(existing, contextStartMarker), strings.Count(existing, contextEndPrefix))
-		currentSHA := fullContextSHA256(existing)
 		prevInner := readContextMeta(ctxDir).LastInner
 		var cleanedClear string
 		var clearHasOut, clearRemoveFile, bounded bool
@@ -993,6 +1021,7 @@ func MaterializeContext(ctx context.Context, wtMgr *WorktreeManager, ptyMgr *PTY
 				ExistingPreview: truncateRunes(existing, 1200),
 				ResolvedPreview: resolved,
 				ExistingSHA256:  currentSHA,
+				ExistingExists:  true,
 				AllowedModes:    allowed,
 				MarkerCount:     markerCount,
 			}

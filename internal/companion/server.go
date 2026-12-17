@@ -1190,6 +1190,7 @@ func NewServer(svc *Service) http.Handler {
 				"existingPreview": confErr.ExistingPreview,
 				"resolvedPreview": confErr.ResolvedPreview,
 				"existingSha256":  confErr.ExistingSHA256,
+				"existingExists":  confErr.ExistingExists,
 				"allowedModes":    allowed,
 				"markerCount":     confErr.MarkerCount,
 				"fileModified":    false,

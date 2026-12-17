@@ -1235,6 +1235,19 @@ async function materializeKB(injectSessionId, mode = 'safe', clear = false, expe
     if (e.status === 409 && (e.code === 'context_manual_edit_conflict' || e.code === 'append_would_duplicate_markers' || e.code === 'context_file_changed_since_preview')) {
       const data = e.data || {};
       const nextSha = data.existingSha256 || '';
+      const allowedModes = Array.isArray(data.allowedModes) ? data.allowedModes : [];
+      const goneOrEmpty = e.code === 'context_file_changed_since_preview' && (
+        data.existingExists === false ||
+        data.reason === 'context_file_deleted_since_preview' ||
+        data.reason === 'context_file_emptied_since_preview' ||
+        allowedModes.length === 0
+      );
+      if (goneOrEmpty) {
+        sc.conflict = null;
+        renderKBList();
+        alert(e.message || '文件已在别处变化，本次未修改；请重新发起操作。');
+        return;
+      }
       sc.conflict = {
         injectSessionId,
         clearMode: clear,
@@ -1243,7 +1256,7 @@ async function materializeKB(injectSessionId, mode = 'safe', clear = false, expe
         existingPreview: data.existingPreview || '',
         resolvedPreview: data.resolvedPreview || '',
         existingSha256: nextSha,
-        allowedModes: Array.isArray(data.allowedModes) ? data.allowedModes : [],
+        allowedModes,
         markerCount: data.markerCount || 0,
         previewTab: data.resolvedPreview ? 'resolved' : 'existing'
       };

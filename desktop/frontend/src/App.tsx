@@ -513,6 +513,18 @@ export default function App() {
       ) {
         const data = e.data || {};
         setKbClearOpen(false);
+        const allowedModes = Array.isArray(data.allowedModes) ? (data.allowedModes as string[]) : [];
+        const goneOrEmpty = e.code === 'context_file_changed_since_preview' && (
+          data.existingExists === false ||
+          data.reason === 'context_file_deleted_since_preview' ||
+          data.reason === 'context_file_emptied_since_preview' ||
+          allowedModes.length === 0
+        );
+        if (goneOrEmpty) {
+          setKbConflict(null);
+          notify(e.message || '文件已在别处变化，本次未修改；请重新发起操作。', 'err');
+          return;
+        }
         setKbConflict({
           injectSessionId,
           clearMode: clear,
@@ -521,7 +533,7 @@ export default function App() {
           existingPreview: typeof data.existingPreview === 'string' ? data.existingPreview : undefined,
           resolvedPreview: typeof data.resolvedPreview === 'string' ? data.resolvedPreview : undefined,
           existingSha256: typeof data.existingSha256 === 'string' ? data.existingSha256 : undefined,
-          allowedModes: Array.isArray(data.allowedModes) ? (data.allowedModes as string[]) : undefined,
+          allowedModes,
           markerCount: typeof data.markerCount === 'number' ? data.markerCount : undefined,
         });
         if (e.code === 'context_file_changed_since_preview') {
