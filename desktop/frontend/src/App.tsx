@@ -10,11 +10,13 @@ import { ContextClearModal, ContextConflictModal, ManualTasteModal, NewWorktreeM
 import { ApiError, companionApi } from './lib/api';
 import {
   applyFilteredKBLoad,
+  applyMaterializeMissingError,
   applyUnfilteredKBLoad,
   buildMaterializePayload,
   emptyKBScope,
   kbScopeKey,
-  markKBMissingKeys,
+  kbSnippetKey,
+  parseWarnedKBSources,
   recordKBWritten,
   removeKBKeys,
   summarizeKBSelection,
@@ -451,11 +453,32 @@ export default function App() {
         (e.code === 'context_selection_unavailable' || e.code === 'incomplete_context_selection')
       ) {
         const data = e.data || {};
+        const confirmed = Array.isArray(data.confirmedMissingKeys) ? (data.confirmedMissingKeys as string[]) : undefined;
+        const transient = Array.isArray(data.transientUnavailableKeys) ? (data.transientUnavailableKeys as string[]) : undefined;
         const missingKeys = Array.isArray(data.missingKeys) ? (data.missingKeys as string[]) : [];
-        if (missingKeys.length > 0) {
+        const warnings = Array.isArray(data.warnings) ? (data.warnings as string[]) : undefined;
+        if (missingKeys.length > 0 || (confirmed && confirmed.length > 0) || (transient && transient.length > 0)) {
+          const warned = parseWarnedKBSources(warnings);
+          const confirmedList =
+            confirmed ??
+            (transient
+              ? missingKeys.filter(k => !transient.includes(k))
+              : missingKeys.filter(k => !warned.has(k.split(':')[0] || '')));
+          const dropSet = new Set(confirmedList);
+          if (dropSet.size > 0) {
+            setKbSnippets(prev => prev.filter(s => !dropSet.has(kbSnippetKey(s))));
+          }
           setKbScopes(prev => {
             const cur = prev[scopeKey] ?? emptyKBScope();
-            return { ...prev, [scopeKey]: markKBMissingKeys(cur, missingKeys) };
+            return {
+              ...prev,
+              [scopeKey]: applyMaterializeMissingError(cur, {
+                confirmedMissingKeys: confirmed,
+                transientUnavailableKeys: transient,
+                missingKeys,
+                warnings,
+              }),
+            };
           });
         }
         notify(e.message, 'err');
@@ -766,7 +789,7 @@ export default function App() {
                       notify('已同步至 Webuddy 团队共享知识库', 'ok');
                     }
                     await loadDistill();
-                    loadKB();
+                    void loadKB({ alsoRefreshCatalog: true });
                   } catch (e) {
                     notify((e as Error).message, 'err');
                   }

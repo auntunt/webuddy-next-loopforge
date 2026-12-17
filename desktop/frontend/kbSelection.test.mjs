@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   applyFilteredKBLoad,
+  applyMaterializeMissingError,
   applyUnfilteredKBLoad,
   buildMaterializePayload,
   emptyKBScope,
@@ -152,4 +153,49 @@ test('scopes isolate projects/worktrees and track lastWritten vs current selecti
 
   sc = toggleKBKey(sc, ruleBoundary);
   assert.equal(summarizeKBSelection(sc, [ruleBoundary]).dirtySinceWrite, true);
+});
+
+test('strips revoked remote content/title and separates transient unavailability', () => {
+  const secretRemote = {
+    id: 'secret-1',
+    source: 'shared_kb',
+    title: 'SECRET-TITLE-888',
+    content: 'SECRET-BODY-999',
+  };
+  let sc = emptyKBScope();
+  sc = applyUnfilteredKBLoad(sc, [ruleBoundary, secretRemote], []);
+
+  // Transient outage keeps selection out of missingKeys and marks unavailableKeys.
+  sc = applyUnfilteredKBLoad(sc, [ruleBoundary], ['shared_kb: 503 service unavailable']);
+  assert.deepEqual(sc.missingKeys, []);
+  assert.deepEqual(sc.unavailableKeys, ['shared_kb:secret-1']);
+  const transientBlocked = buildMaterializePayload(sc, { loading: false, writing: false, worktreeId: 'wt-1' });
+  assert.equal(transientBlocked.ok, false);
+  assert.equal(transientBlocked.reason, 'unavailable');
+
+  // Once shared_kb recovers without secretRemote, it becomes confirmed missing and its sensitive text is purged.
+  sc = applyUnfilteredKBLoad(sc, [ruleBoundary], []);
+  assert.deepEqual(sc.unavailableKeys, []);
+  assert.deepEqual(sc.missingKeys, ['shared_kb:secret-1']);
+  assert.equal(sc.selectedByKey['shared_kb:secret-1'], undefined);
+  const summary = summarizeKBSelection(sc, [ruleBoundary]);
+  assert.equal(summary.valid, 1);
+  assert.equal(summary.missing, 1);
+  assert.equal(summary.missingItems[0].title, 'shared_kb:secret-1');
+  assert.equal(JSON.stringify(sc).includes('SECRET-BODY-999'), false);
+  assert.equal(JSON.stringify(sc).includes('SECRET-TITLE-888'), false);
+
+  // Materialize 409 confirmedMissingKeys also scrubs cached remote snippets immediately.
+  let sc2 = emptyKBScope();
+  sc2 = applyUnfilteredKBLoad(sc2, [ruleBoundary, secretRemote], []);
+  sc2 = applyMaterializeMissingError(sc2, {
+    confirmedMissingKeys: ['shared_kb:secret-1'],
+    transientUnavailableKeys: [],
+    warnings: [],
+  });
+  assert.deepEqual(sc2.missingKeys, ['shared_kb:secret-1']);
+  assert.equal(sc2.selectedByKey['shared_kb:secret-1'], undefined);
+  assert.equal(sc2.catalogByKey['shared_kb:secret-1'], undefined);
+  assert.equal(JSON.stringify(sc2).includes('SECRET-BODY-999'), false);
+  assert.equal(JSON.stringify(sc2).includes('SECRET-TITLE-888'), false);
 });

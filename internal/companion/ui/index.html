@@ -265,6 +265,19 @@
             <button class="btn sm" id="btnWriteContext" style="flex:1">📦 写入 .webuddy/context.md</button>
             <button class="btn primary sm" id="btnInjectActive" style="flex:1">⚡ 写入并注入活跃 TUI</button>
           </div>
+          <div id="kbMissingBanner" style="display:none;background:rgba(248,113,113,.1);border:1px solid rgba(248,113,113,.4);border-radius:6px;padding:6px 8px;font-size:11px;line-height:1.4;color:var(--text)">
+            <div id="kbMissingText"></div>
+            <div style="display:flex;gap:8px;margin-top:5px">
+              <button class="btn sm" id="btnRemoveMissingKB" type="button" style="border-color:rgba(248,113,113,.5);color:var(--red)">移除失效项</button>
+              <button class="btn sm" id="btnRetryMissingKB" type="button">重试刷新</button>
+            </div>
+          </div>
+          <div id="kbRetryBanner" style="display:none;background:rgba(251,191,36,.1);border:1px solid rgba(251,191,36,.4);border-radius:6px;padding:6px 8px;font-size:11px;line-height:1.4;color:var(--text)">
+            <div id="kbRetryText"></div>
+            <div style="display:flex;gap:8px;margin-top:5px">
+              <button class="btn sm" id="btnRetryUnavailableKB" type="button">重试刷新</button>
+            </div>
+          </div>
         </div>
         <div id="kbList" class="scroll"></div>
       </div>
@@ -421,10 +434,71 @@ function getKbScope(scopeKey) {
       catalogByKey: {},
       selectedByKey: {},
       missingKeys: [],
+      missingLabels: {},
+      unavailableKeys: [],
       lastWritten: null,
     };
   }
   return state.kbScopes[scopeKey];
+}
+
+function kbKeySource(k) {
+  const idx = String(k || '').indexOf(':');
+  return idx >= 0 ? k.slice(0, idx) : '';
+}
+
+function safeMissingLabel(sc, k) {
+  if (sc && sc.missingLabels && sc.missingLabels[k]) return sc.missingLabels[k];
+  if (kbKeySource(k) === 'taste') {
+    const sn = sc && ((sc.selectedByKey && sc.selectedByKey[k]) || (sc.catalogByKey && sc.catalogByKey[k]));
+    return (sn && sn.title) || k;
+  }
+  return k;
+}
+
+function parseWarnedSources(warnings) {
+  const warned = new Set();
+  (warnings || []).forEach(w => {
+    if (w.startsWith('shared_kb:')) warned.add('shared_kb');
+    else if (w.startsWith('project_kb:')) warned.add('project_kb');
+    else if (w.startsWith('rules:')) warned.add('rule');
+    else if (w.startsWith('git_kb:')) warned.add('git_kb');
+  });
+  return warned;
+}
+
+function applyUnfilteredCatalogToScope(sc, snippets, warnings) {
+  const warnedSources = parseWarnedSources(warnings);
+  sc.catalogByKey = {};
+  snippets.forEach(s => { sc.catalogByKey[kbKey(s)] = s; });
+  if (!sc.initialized) {
+    const init = snippets.slice(0, 6);
+    sc.selectedKeys = init.map(kbKey);
+    sc.selectedByKey = {};
+    init.forEach(s => { sc.selectedByKey[kbKey(s)] = s; });
+    sc.missingKeys = [];
+    sc.missingLabels = {};
+    sc.unavailableKeys = [];
+    sc.initialized = snippets.length > 0 || warnings.length === 0;
+    return;
+  }
+  const nextMissing = [];
+  const nextUnavailable = [];
+  const nextLabels = {};
+  sc.selectedKeys.forEach(k => {
+    if (sc.catalogByKey[k]) {
+      sc.selectedByKey[k] = sc.catalogByKey[k];
+    } else if (warnedSources.has(kbKeySource(k))) {
+      nextUnavailable.push(k);
+    } else {
+      nextMissing.push(k);
+      nextLabels[k] = safeMissingLabel(sc, k);
+      delete sc.selectedByKey[k];
+    }
+  });
+  sc.missingKeys = nextMissing;
+  sc.unavailableKeys = nextUnavailable;
+  sc.missingLabels = nextLabels;
 }
 
 function esc(s) {
@@ -498,7 +572,7 @@ async function loadRemote() {
   renderRemote();
 }
 
-async function loadKB() {
+async function loadKB(opts = {}) {
   const wt = currentWorktree();
   const scopeKey = getKbScopeKey(wt);
   const input = document.getElementById('kbSearchInput');
@@ -520,42 +594,30 @@ async function loadKB() {
     if (seq !== state.kbReqSeq || scopeKey !== getKbScopeKey(currentWorktree())) return;
     const snippets = res.snippets || [];
     const warnings = res.warnings || [];
-    const warnedSources = new Set();
-    warnings.forEach(w => {
-      if (w.startsWith('shared_kb:')) warnedSources.add('shared_kb');
-      else if (w.startsWith('project_kb:')) warnedSources.add('project_kb');
-      else if (w.startsWith('rules:')) warnedSources.add('rule');
-      else if (w.startsWith('git_kb:')) warnedSources.add('git_kb');
-    });
     const sc = getKbScope(scopeKey);
     if (qRaw === '') {
-      sc.catalogByKey = {};
-      snippets.forEach(s => { sc.catalogByKey[kbKey(s)] = s; });
-      if (!sc.initialized) {
-        const init = snippets.slice(0, 6);
-        sc.selectedKeys = init.map(kbKey);
-        sc.selectedByKey = {};
-        init.forEach(s => { sc.selectedByKey[kbKey(s)] = s; });
-        sc.missingKeys = [];
-        sc.initialized = snippets.length > 0 || warnings.length === 0;
-      } else {
-        const nextMissing = [];
-        sc.selectedKeys.forEach(k => {
-          if (sc.catalogByKey[k]) {
-            sc.selectedByKey[k] = sc.catalogByKey[k];
-          } else if (!warnedSources.has(k.split(':')[0] || '')) {
-            nextMissing.push(k);
-          }
-        });
-        sc.missingKeys = nextMissing;
-      }
+      applyUnfilteredCatalogToScope(sc, snippets, warnings);
     } else {
       const matched = {};
       snippets.forEach(s => { matched[kbKey(s)] = s; });
       sc.missingKeys = sc.missingKeys.filter(k => !matched[k]);
+      sc.unavailableKeys = sc.unavailableKeys.filter(k => !matched[k]);
       sc.selectedKeys.forEach(k => {
-        if (matched[k]) sc.selectedByKey[k] = matched[k];
+        if (matched[k]) {
+          sc.selectedByKey[k] = matched[k];
+          delete sc.missingLabels[k];
+        }
       });
+      if (opts.alsoRefreshCatalog) {
+        try {
+          const fullRes = await api(`/api/kb?projectId=${pid}&q=`, { signal: state.kbAbort.signal });
+          if (seq === state.kbReqSeq && scopeKey === getKbScopeKey(currentWorktree())) {
+            applyUnfilteredCatalogToScope(sc, fullRes.snippets || [], fullRes.warnings || []);
+          }
+        } catch (err) {
+          if (err && err.name === 'AbortError') return;
+        }
+      }
     }
     state.kbSnippets = snippets;
   } catch (e) {
@@ -935,20 +997,43 @@ function renderKBList() {
   const selectedSet = new Set(sc.selectedKeys);
   const visibleSelected = state.kbSnippets.filter(s => selectedSet.has(kbKey(s)));
   const totalCount = sc.selectedKeys.length;
+  const missingCount = sc.missingKeys.length;
+  const unavailableCount = sc.unavailableKeys.length;
+  const validCount = sc.selectedKeys.filter(k => !sc.missingKeys.includes(k)).length;
   const hiddenCount = Math.max(0, totalCount - visibleSelected.length);
   const charCount = sc.selectedKeys.reduce((acc, k) => {
     const s = sc.selectedByKey[k] || sc.catalogByKey[k];
     return s ? acc + (s.title || '').length + (s.content || s.summary || '').length + 40 : acc;
   }, 0);
   const estTok = Math.max(totalCount ? 30 : 0, Math.round(charCount * 0.55));
-  const summaryText = hiddenCount > 0
-    ? `已选 ${totalCount} 条（当前显示 ${visibleSelected.length} 条）· 约 ${estTok} tokens`
-    : `已选 ${totalCount} 条 · 约 ${estTok} tokens · 省 ~${totalCount * 900 + 4500}`;
+  const summaryText = missingCount > 0
+    ? `已选 ${validCount} 条有效（${missingCount} 条已失效，当前显示 ${visibleSelected.length} 条）· 约 ${estTok} tokens`
+    : hiddenCount > 0
+      ? `已选 ${totalCount} 条（当前显示 ${visibleSelected.length} 条）· 约 ${estTok} tokens`
+      : `已选 ${totalCount} 条 · 约 ${estTok} tokens · 省 ~${totalCount * 900 + 4500}`;
   document.getElementById('tokenBudgetText').textContent = summaryText;
 
-  const blocked = state.kbLoading || state.kbWriting || !wt || totalCount === 0 || sc.missingKeys.length > 0;
+  const blocked = state.kbLoading || state.kbWriting || !wt || totalCount === 0 || missingCount > 0 || unavailableCount > 0;
   document.getElementById('btnWriteContext').disabled = blocked;
   document.getElementById('btnInjectActive').disabled = blocked;
+
+  const missingBanner = document.getElementById('kbMissingBanner');
+  if (missingCount > 0) {
+    const labels = sc.missingKeys.map(k => safeMissingLabel(sc, k)).join('、');
+    document.getElementById('kbMissingText').textContent =
+      `有 ${missingCount} 条已选知识已失效或无权限（${labels}），已阻止写入。`;
+    missingBanner.style.display = 'block';
+  } else {
+    missingBanner.style.display = 'none';
+  }
+  const retryBanner = document.getElementById('kbRetryBanner');
+  if (unavailableCount > 0) {
+    document.getElementById('kbRetryText').textContent =
+      `有 ${unavailableCount} 条已选知识来源暂时不可达，已暂停写入以保留勾选。`;
+    retryBanner.style.display = 'block';
+  } else {
+    retryBanner.style.display = 'none';
+  }
 
   const qRaw = document.getElementById('kbSearchInput').value.trim();
   if (!state.kbSnippets.length) {
@@ -986,6 +1071,8 @@ function renderKBList() {
         delete sc.selectedByKey[k];
       }
       sc.missingKeys = sc.missingKeys.filter(x => x !== k);
+      sc.unavailableKeys = sc.unavailableKeys.filter(x => x !== k);
+      delete sc.missingLabels[k];
       renderKBList();
     };
   });
@@ -1001,8 +1088,8 @@ async function materializeKB(injectSessionId, mode = 'safe', clear = false) {
       alert('当前未勾选任何知识或规则，未修改 .webuddy/context.md；如需清空请点击「清空生成区」。');
       return;
     }
-    if (sc.missingKeys.length > 0) {
-      alert('部分已选知识已失效或无访问权限，已阻止写入，请先刷新。');
+    if (sc.missingKeys.length > 0 || sc.unavailableKeys.length > 0) {
+      alert('部分已选知识已失效、跨项目隔离或来源暂时不可达，已阻止写入，请先刷新或移除失效项。');
       return;
     }
   }
@@ -1039,6 +1126,42 @@ async function materializeKB(injectSessionId, mode = 'safe', clear = false) {
         state.kbWriting = false;
         return await materializeKB(injectSessionId, 'backup_and_replace', clear);
       }
+    } else if (e.status === 409 && (e.code === 'context_selection_unavailable' || e.code === 'incomplete_context_selection')) {
+      const data = e.data || {};
+      const selectedSet = new Set(sc.selectedKeys);
+      const warnedSources = parseWarnedSources(data.warnings || []);
+      let confirmed = Array.isArray(data.confirmedMissingKeys) ? data.confirmedMissingKeys : null;
+      let transient = Array.isArray(data.transientUnavailableKeys) ? data.transientUnavailableKeys : null;
+      if (!confirmed && !transient) {
+        confirmed = [];
+        transient = [];
+        (Array.isArray(data.missingKeys) ? data.missingKeys : []).forEach(k => {
+          if (warnedSources.has(kbKeySource(k))) transient.push(k);
+          else confirmed.push(k);
+        });
+      }
+      const nextMissing = new Set(sc.missingKeys.filter(k => selectedSet.has(k)));
+      const nextUnavailable = new Set(sc.unavailableKeys.filter(k => selectedSet.has(k)));
+      const dropSet = new Set();
+      (confirmed || []).forEach(k => {
+        if (!selectedSet.has(k)) return;
+        nextMissing.add(k);
+        nextUnavailable.delete(k);
+        sc.missingLabels[k] = safeMissingLabel(sc, k);
+        delete sc.selectedByKey[k];
+        delete sc.catalogByKey[k];
+        dropSet.add(k);
+      });
+      (transient || []).forEach(k => {
+        if (!selectedSet.has(k) || nextMissing.has(k)) return;
+        nextUnavailable.add(k);
+      });
+      sc.missingKeys = [...nextMissing];
+      sc.unavailableKeys = [...nextUnavailable];
+      if (dropSet.size > 0) {
+        state.kbSnippets = state.kbSnippets.filter(s => !dropSet.has(kbKey(s)));
+      }
+      alert('嵌入上下文失败：' + e.message);
     } else {
       alert('嵌入上下文失败：' + e.message);
     }
@@ -1058,7 +1181,22 @@ document.getElementById('btnClearContext').onclick = () => {
     materializeKB('', 'safe', true);
   }
 };
-document.getElementById('btnReloadKB').onclick = () => loadKB();
+document.getElementById('btnReloadKB').onclick = () => loadKB({ alsoRefreshCatalog: true });
+document.getElementById('btnRetryMissingKB').onclick = () => loadKB({ alsoRefreshCatalog: true });
+document.getElementById('btnRetryUnavailableKB').onclick = () => loadKB({ alsoRefreshCatalog: true });
+document.getElementById('btnRemoveMissingKB').onclick = () => {
+  const sc = getKbScope(getKbScopeKey(currentWorktree()));
+  if (!sc.missingKeys.length) return;
+  const drop = new Set(sc.missingKeys);
+  sc.missingKeys.forEach(k => {
+    delete sc.selectedByKey[k];
+    delete sc.missingLabels[k];
+  });
+  sc.selectedKeys = sc.selectedKeys.filter(k => !drop.has(k));
+  sc.missingKeys = [];
+  sc.initialized = true;
+  renderKBList();
+};
 document.getElementById('kbSearchInput').addEventListener('input', () => loadKB());
 document.getElementById('kbSearchInput').addEventListener('keydown', e => { if (e.key === 'Enter') loadKB(); });
 
@@ -1241,7 +1379,7 @@ function renderAtomList(rep) {
     if (!a) return;
     await api('/api/distill/atoms', { method: 'POST', body: JSON.stringify({ ...a, status: 'approved' }) });
     await loadDistillReport();
-    loadKB();
+    await loadKB({ alsoRefreshCatalog: true });
   });
   el.querySelectorAll('[data-act-publish]').forEach(b => b.onclick = async () => {
     const a = byId(b.dataset.actPublish);
@@ -1250,7 +1388,7 @@ function renderAtomList(rep) {
     try {
       await api('/api/distill/publish', { method: 'POST', body: JSON.stringify({ atom: a, projectId: (wt && wt.projectId) || '' }) });
       await loadDistillReport();
-      loadKB();
+      await loadKB({ alsoRefreshCatalog: true });
     } catch (e) {
       alert(e.message);
     }
@@ -1260,6 +1398,7 @@ function renderAtomList(rep) {
     if (!a) return;
     await api('/api/distill/atoms', { method: 'POST', body: JSON.stringify({ ...a, status: 'dismissed' }) });
     await loadDistillReport();
+    await loadKB({ alsoRefreshCatalog: true });
   });
 }
 
@@ -1289,7 +1428,7 @@ document.getElementById('btnSaveManualAtom').onclick = async () => {
 };
 
 // Settings / New Worktree / Topbar
-document.getElementById('btnRefresh').onclick = () => { loadState(); loadRemote(); loadKB(); };
+document.getElementById('btnRefresh').onclick = () => { loadState(); loadRemote(); loadKB({ alsoRefreshCatalog: true }); };
 document.getElementById('btnInstallProto').onclick = async () => {
   try {
     const res = await api('/api/install-protocol', { method: 'POST', body: '{}' });

@@ -1059,9 +1059,11 @@ func NewServer(svc *Service) http.Handler {
 				}
 
 				resolvedSnippets := make([]ContextSnippet, 0, len(desiredKeys))
-				var missingKeys []string
-				var missingTitles []string
-				var relevantWarnings []string
+				missingKeys := make([]string, 0)
+				confirmedMissingKeys := make([]string, 0)
+				transientUnavailableKeys := make([]string, 0)
+				missingTitles := make([]string, 0)
+				relevantWarnings := make([]string, 0)
 				seenWarn := make(map[string]bool)
 				for _, k := range desiredKeys {
 					if sn, ok := catalogByKey[k]; ok {
@@ -1069,27 +1071,41 @@ func NewServer(svc *Service) http.Handler {
 						continue
 					}
 					missingKeys = append(missingKeys, k)
-					missingTitles = append(missingTitles, firstNonEmptyStr(titleByKey[k], k))
-					if src, _, has := strings.Cut(k, ":"); has {
-						if w, failed := failedSources[src]; failed && !seenWarn[w] {
-							seenWarn[w] = true
-							relevantWarnings = append(relevantWarnings, w)
+					if strings.HasPrefix(k, "taste:") {
+						missingTitles = append(missingTitles, firstNonEmptyStr(titleByKey[k], k))
+					} else {
+						missingTitles = append(missingTitles, k)
+					}
+					src, _, has := strings.Cut(k, ":")
+					if has {
+						if w, failed := failedSources[src]; failed {
+							transientUnavailableKeys = append(transientUnavailableKeys, k)
+							if !seenWarn[w] {
+								seenWarn[w] = true
+								relevantWarnings = append(relevantWarnings, w)
+							}
+							continue
 						}
 					}
+					confirmedMissingKeys = append(confirmedMissingKeys, k)
 				}
 				if len(missingKeys) > 0 {
 					errMsg := fmt.Sprintf("有 %d 条已选知识已删除、跨项目隔离或无访问权限，未修改 .webuddy/context.md，请刷新或移除失效项。", len(missingKeys))
-					if len(relevantWarnings) > 0 {
+					if len(relevantWarnings) > 0 && len(confirmedMissingKeys) == 0 {
 						errMsg = fmt.Sprintf("部分已选知识来源暂时不可达（%d 项未核验），未修改 .webuddy/context.md，请重试刷新。", len(missingKeys))
+					} else if len(relevantWarnings) > 0 {
+						errMsg = fmt.Sprintf("有 %d 条已选知识已失效且 %d 条来源暂时不可达，未修改 .webuddy/context.md，请重试刷新或移除失效项。", len(confirmedMissingKeys), len(transientUnavailableKeys))
 					}
 					c.JSON(http.StatusConflict, gin.H{
-						"ok":            false,
-						"code":          "context_selection_unavailable",
-						"error":         errMsg,
-						"missingKeys":   missingKeys,
-						"missingTitles": missingTitles,
-						"warnings":      relevantWarnings,
-						"fileModified":  false,
+						"ok":                       false,
+						"code":                     "context_selection_unavailable",
+						"error":                    errMsg,
+						"missingKeys":              missingKeys,
+						"confirmedMissingKeys":     confirmedMissingKeys,
+						"transientUnavailableKeys": transientUnavailableKeys,
+						"missingTitles":            missingTitles,
+						"warnings":                 relevantWarnings,
+						"fileModified":             false,
 					})
 					return
 				}

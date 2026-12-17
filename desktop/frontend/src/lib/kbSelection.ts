@@ -15,15 +15,19 @@ export interface KBScopeState {
   catalogByKey: Record<string, ContextSnippet>;
   selectedByKey: Record<string, ContextSnippet>;
   missingKeys: string[];
+  missingLabels: Record<string, string>;
+  unavailableKeys: string[];
   warnings: string[];
   lastWritten: KBWriteRecord | null;
 }
 
 export interface KBSelectionSummary {
   total: number;
+  valid: number;
   visible: number;
   hidden: number;
   missing: number;
+  unavailable: number;
   estTok: number;
   savedTok: number;
   dirtySinceWrite: boolean;
@@ -45,6 +49,8 @@ export function emptyKBScope(): KBScopeState {
     catalogByKey: {},
     selectedByKey: {},
     missingKeys: [],
+    missingLabels: {},
+    unavailableKeys: [],
     warnings: [],
     lastWritten: null,
   };
@@ -65,6 +71,10 @@ export function parseWarnedKBSources(warnings?: string[]): Set<string> {
 function keySource(key: string): string {
   const idx = key.indexOf(':');
   return idx >= 0 ? key.slice(0, idx) : '';
+}
+
+function safeMissingLabel(key: string, prev?: ContextSnippet): string {
+  return keySource(key) === 'taste' ? (prev?.title || key) : key;
 }
 
 export function applyUnfilteredKBLoad(
@@ -92,22 +102,29 @@ export function applyUnfilteredKBLoad(
       catalogByKey,
       selectedByKey,
       missingKeys: [],
+      missingLabels: {},
+      unavailableKeys: [],
       warnings: [...warnings],
     };
   }
 
   const nextSelectedByKey: Record<string, ContextSnippet> = {};
   const nextMissing: string[] = [];
+  const nextMissingLabels: Record<string, string> = {};
+  const nextUnavailable: string[] = [];
   for (const k of prev.selectedKeys) {
     if (catalogByKey[k]) {
       nextSelectedByKey[k] = catalogByKey[k];
     } else {
-      if (prev.selectedByKey[k]) {
-        nextSelectedByKey[k] = prev.selectedByKey[k];
-      }
       const src = keySource(k);
-      if (!warnedSources.has(src)) {
+      if (warnedSources.has(src)) {
+        if (prev.selectedByKey[k]) {
+          nextSelectedByKey[k] = prev.selectedByKey[k];
+        }
+        nextUnavailable.push(k);
+      } else {
         nextMissing.push(k);
+        nextMissingLabels[k] = prev.missingLabels[k] || safeMissingLabel(k, prev.selectedByKey[k]);
       }
     }
   }
@@ -117,6 +134,8 @@ export function applyUnfilteredKBLoad(
     catalogByKey,
     selectedByKey: nextSelectedByKey,
     missingKeys: nextMissing,
+    missingLabels: nextMissingLabels,
+    unavailableKeys: nextUnavailable,
     warnings: [...warnings],
   };
 }
@@ -132,15 +151,20 @@ export function applyFilteredKBLoad(
   }
   const nextSelectedByKey = { ...prev.selectedByKey };
   const nextMissing = prev.missingKeys.filter(k => !matchedByKey[k]);
+  const nextUnavailable = prev.unavailableKeys.filter(k => !matchedByKey[k]);
+  const nextMissingLabels = { ...prev.missingLabels };
   for (const k of prev.selectedKeys) {
     if (matchedByKey[k]) {
       nextSelectedByKey[k] = matchedByKey[k];
+      delete nextMissingLabels[k];
     }
   }
   return {
     ...prev,
     selectedByKey: nextSelectedByKey,
     missingKeys: nextMissing,
+    missingLabels: nextMissingLabels,
+    unavailableKeys: nextUnavailable,
     warnings: [...warnings],
   };
 }
@@ -152,6 +176,8 @@ export function toggleKBKey(prev: KBScopeState, snippet: ContextSnippet): KBScop
     ? prev.selectedKeys.filter(k => k !== key)
     : [...prev.selectedKeys, key];
   const nextSelectedByKey = { ...prev.selectedByKey };
+  const nextMissingLabels = { ...prev.missingLabels };
+  delete nextMissingLabels[key];
   if (exists) {
     delete nextSelectedByKey[key];
   } else {
@@ -163,6 +189,8 @@ export function toggleKBKey(prev: KBScopeState, snippet: ContextSnippet): KBScop
     selectedKeys: nextSelectedKeys,
     selectedByKey: nextSelectedByKey,
     missingKeys: prev.missingKeys.filter(k => k !== key),
+    missingLabels: nextMissingLabels,
+    unavailableKeys: prev.unavailableKeys.filter(k => k !== key),
   };
 }
 
@@ -170,26 +198,74 @@ export function removeKBKeys(prev: KBScopeState, keys: string[]): KBScopeState {
   if (keys.length === 0) return prev;
   const drop = new Set(keys);
   const nextSelectedByKey = { ...prev.selectedByKey };
+  const nextMissingLabels = { ...prev.missingLabels };
   for (const k of keys) {
     delete nextSelectedByKey[k];
+    delete nextMissingLabels[k];
   }
   return {
     ...prev,
     selectedKeys: prev.selectedKeys.filter(k => !drop.has(k)),
     selectedByKey: nextSelectedByKey,
     missingKeys: prev.missingKeys.filter(k => !drop.has(k)),
+    missingLabels: nextMissingLabels,
+    unavailableKeys: prev.unavailableKeys.filter(k => !drop.has(k)),
   };
 }
 
 export function markKBMissingKeys(prev: KBScopeState, keys: string[]): KBScopeState {
+  return applyMaterializeMissingError(prev, { confirmedMissingKeys: keys });
+}
+
+export function applyMaterializeMissingError(
+  prev: KBScopeState,
+  err: {
+    confirmedMissingKeys?: string[];
+    transientUnavailableKeys?: string[];
+    missingKeys?: string[];
+    warnings?: string[];
+  },
+): KBScopeState {
   const selectedSet = new Set(prev.selectedKeys);
-  const next = new Set(prev.missingKeys.filter(k => selectedSet.has(k)));
-  for (const k of keys) {
-    if (selectedSet.has(k)) next.add(k);
+  const warnedSources = parseWarnedKBSources(err.warnings);
+  let confirmed = Array.isArray(err.confirmedMissingKeys) ? err.confirmedMissingKeys : null;
+  let transient = Array.isArray(err.transientUnavailableKeys) ? err.transientUnavailableKeys : null;
+  if (!confirmed && !transient) {
+    confirmed = [];
+    transient = [];
+    for (const k of err.missingKeys || []) {
+      if (warnedSources.has(keySource(k))) transient.push(k);
+      else confirmed.push(k);
+    }
+  }
+  const confirmedList = confirmed ?? [];
+  const transientList = transient ?? [];
+  const nextMissing = new Set(prev.missingKeys.filter(k => selectedSet.has(k)));
+  const nextUnavailable = new Set(prev.unavailableKeys.filter(k => selectedSet.has(k)));
+  const nextSelectedByKey = { ...prev.selectedByKey };
+  const nextCatalogByKey = { ...prev.catalogByKey };
+  const nextMissingLabels = { ...prev.missingLabels };
+
+  for (const k of confirmedList) {
+    if (!selectedSet.has(k)) continue;
+    nextMissing.add(k);
+    nextUnavailable.delete(k);
+    nextMissingLabels[k] = nextMissingLabels[k] || safeMissingLabel(k, nextSelectedByKey[k] || nextCatalogByKey[k]);
+    delete nextSelectedByKey[k];
+    delete nextCatalogByKey[k];
+  }
+  for (const k of transientList) {
+    if (!selectedSet.has(k) || nextMissing.has(k)) continue;
+    nextUnavailable.add(k);
   }
   return {
     ...prev,
-    missingKeys: [...next],
+    catalogByKey: nextCatalogByKey,
+    selectedByKey: nextSelectedByKey,
+    missingKeys: [...nextMissing],
+    missingLabels: nextMissingLabels,
+    unavailableKeys: [...nextUnavailable],
+    warnings: err.warnings ? [...err.warnings] : prev.warnings,
   };
 }
 
@@ -236,16 +312,22 @@ export function summarizeKBSelection(scope: KBScopeState, visibleSnippets: Conte
     }
   }
 
+  const missingSet = new Set(scope.missingKeys);
   const missingItems = scope.missingKeys.map(key => ({
     key,
-    title: scope.selectedByKey[key]?.title || scope.catalogByKey[key]?.title || key,
+    title:
+      scope.missingLabels[key] ||
+      (keySource(key) === 'taste' ? scope.selectedByKey[key]?.title || scope.catalogByKey[key]?.title || key : key),
   }));
+  const valid = scope.selectedKeys.filter(k => !missingSet.has(k)).length;
 
   return {
     total,
+    valid,
     visible,
     hidden,
     missing: scope.missingKeys.length,
+    unavailable: scope.unavailableKeys.length,
     estTok,
     savedTok,
     dirtySinceWrite,
@@ -257,7 +339,7 @@ export type MaterializeValidation =
   | { ok: true; selectedKeys: string[]; snippets: ContextSnippet[] }
   | {
       ok: false;
-      reason: 'no_worktree' | 'loading' | 'writing' | 'empty' | 'missing' | 'unresolved';
+      reason: 'no_worktree' | 'loading' | 'writing' | 'empty' | 'missing' | 'unavailable' | 'unresolved';
       message: string;
       missingKeys?: string[];
     };
@@ -288,6 +370,14 @@ export function buildMaterializePayload(
       reason: 'missing',
       message: `有 ${scope.missingKeys.length} 条已选知识已失效或无访问权限，已阻止写入以防漏写`,
       missingKeys: [...scope.missingKeys],
+    };
+  }
+  if (scope.unavailableKeys.length > 0) {
+    return {
+      ok: false,
+      reason: 'unavailable',
+      message: `有 ${scope.unavailableKeys.length} 条已选知识来源暂时不可达，请重试刷新后再写入`,
+      missingKeys: [...scope.unavailableKeys],
     };
   }
   const snippets: ContextSnippet[] = [];

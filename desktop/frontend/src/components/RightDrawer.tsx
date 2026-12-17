@@ -57,7 +57,7 @@ export function RightDrawer(props: RightDrawerProps) {
   } = props;
 
   const trimmedQuery = kbQuery.trim();
-  const writeBlocked = kbLoading || kbWriting || !hasWorktree || summary.total === 0 || summary.missing > 0;
+  const writeBlocked = kbLoading || kbWriting || !hasWorktree || summary.total === 0 || summary.missing > 0 || summary.unavailable > 0;
   const writeBlockedTitle = !hasWorktree
     ? '请先在左侧选择或创建工作区'
     : kbLoading
@@ -66,9 +66,11 @@ export function RightDrawer(props: RightDrawerProps) {
         ? '正在写入中…'
         : summary.missing > 0
           ? '存在已失效或无权限的已选知识，请先移除或重试刷新'
-          : summary.total === 0
-            ? '未勾选任何知识或规则；如需清空请点击「清空生成区」'
-            : '';
+          : summary.unavailable > 0
+            ? '部分已选知识来源暂时不可达，请先重试刷新'
+            : summary.total === 0
+              ? '未勾选任何知识或规则；如需清空请点击「清空生成区」'
+              : '';
 
   return (
     <aside
@@ -199,6 +201,22 @@ export function RightDrawer(props: RightDrawerProps) {
               </div>
             )}
 
+            {summary.unavailable > 0 && (
+              <div className="rounded border border-[var(--border)] bg-[var(--muted)] px-2 py-1.5 text-[11px] text-[var(--foreground)]">
+                <div>
+                  有 {summary.unavailable} 条已选知识来源暂时不可达，已暂停写入以保留勾选。
+                </div>
+                <div className="mt-1 flex gap-2">
+                  <button
+                    onClick={props.onReloadKB}
+                    className="font-medium underline hover:opacity-80"
+                  >
+                    重试刷新
+                  </button>
+                </div>
+              </div>
+            )}
+
             {kbError && (
               <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--destructive)]">
                 <span className="min-w-0 truncate">{kbError}</span>
@@ -210,9 +228,11 @@ export function RightDrawer(props: RightDrawerProps) {
 
             <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--muted-foreground)]">
               <span className="min-w-0 truncate">
-                {summary.hidden > 0
-                  ? `已选 ${summary.total} 条（当前显示 ${summary.visible} 条）· ~${summary.estTok} tokens`
-                  : `已选 ${summary.total} 条 · ~${summary.estTok} tokens（省 ~${summary.savedTok}）`}
+                {summary.missing > 0
+                  ? `已选 ${summary.valid} 条有效（${summary.missing} 条已失效，当前显示 ${summary.visible} 条）· ~${summary.estTok} tokens`
+                  : summary.hidden > 0
+                    ? `已选 ${summary.total} 条（当前显示 ${summary.visible} 条）· ~${summary.estTok} tokens`
+                    : `已选 ${summary.total} 条 · ~${summary.estTok} tokens（省 ~${summary.savedTok}）`}
               </span>
               {hasWorktree && (
                 <button

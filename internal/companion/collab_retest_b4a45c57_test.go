@@ -1,6 +1,7 @@
 package companion
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -80,5 +81,138 @@ func TestRetestB4a45c57ListPendingLoopsAndCancelWaiting(t *testing.T) {
 	}
 	if l.WaitingHumanCount() != 0 || l.NeedsSyncPoll() || len(l.ListPending()) != 0 {
 		t.Fatalf("expected waiting_human loop cleared after cancel, waiting=%d poll=%v pending=%d", l.WaitingHumanCount(), l.NeedsSyncPoll(), len(l.ListPending()))
+	}
+}
+
+func TestRetestB4a45c57ContextSelectionUnavailableRedactionAndSplit(t *testing.T) {
+	t.Setenv("WEBUDDY_COMPANION_HOME", t.TempDir())
+	t.Setenv("WEBUDDY_COMPANION_DISABLE_KEYRING", "1")
+
+	repoDir := initTempGitRepo(t)
+	cfg := DefaultConfig()
+	cfg.ServerURL = "http://127.0.0.1:9999"
+	cfg.APIToken = "test-tok"
+	svc, err := NewService(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.PTYs.CloseAll()
+
+	rulesStatus := 200
+	svc.API().http.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/api/rules" {
+			if rulesStatus != 200 {
+				return jsonResp(rulesStatus, `{"error":"upstream 500"}`), nil
+			}
+			return jsonResp(200, `{"ok":true,"rules":[]}`), nil
+		}
+		return jsonResp(200, `{"ok":true,"items":[]}`), nil
+	})
+
+	wt, err := svc.Worktrees.EnsureWorktree(t.Context(), EnsureWorktreeRequest{
+		RepoPath:  repoDir,
+		Branch:    "wt-redact",
+		ProjectID: "proj_redact",
+		Title:     "Redact",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := UpsertTasteAtom(TasteAtom{
+		ID:         "t_local",
+		Dimension:  "coding_taste",
+		SourceTool: "manual",
+		Status:     "dismissed",
+		Title:      "本地已忽略条目",
+		Rule:       "LOCAL-DISMISSED-RULE",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	ts := httptest.NewServer(NewServer(svc))
+	defer ts.Close()
+
+	postRaw := func(req MaterializeContextRequest) (int, []byte) {
+		raw, _ := json.Marshal(req)
+		resp, err := http.Post(ts.URL+"/api/context/materialize", "application/json", bytes.NewReader(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var buf bytes.Buffer
+		_, _ = buf.ReadFrom(resp.Body)
+		return resp.StatusCode, buf.Bytes()
+	}
+
+	// 1. Revoked remote rule must NOT leak SECRET-TITLE-888 / SECRET-BODY-999 and must serialize empty slice as [].
+	code, body := postRaw(MaterializeContextRequest{
+		WorktreeID:    wt.ID,
+		ProjectID:     "proj_redact",
+		SelectedKeys:  []string{"rule:r_secret"},
+		VerifyCatalog: true,
+		Snippets: []ContextSnippet{
+			{ID: "r_secret", Source: "rule", Title: "SECRET-TITLE-888", Content: "SECRET-BODY-999"},
+		},
+	})
+	bodyStr := string(body)
+	if code != http.StatusConflict {
+		t.Fatalf("expected 409 for revoked remote rule, got %d body=%s", code, bodyStr)
+	}
+	if strings.Contains(bodyStr, "SECRET-TITLE-888") || strings.Contains(bodyStr, "SECRET-BODY-999") {
+		t.Fatalf("revoked remote title/body leaked in 409 response: %s", bodyStr)
+	}
+	if !strings.Contains(bodyStr, `"confirmedMissingKeys":["rule:r_secret"]`) || !strings.Contains(bodyStr, `"transientUnavailableKeys":[]`) {
+		t.Fatalf("expected split keys with non-null JSON arrays, got: %s", bodyStr)
+	}
+	var revokedOut struct {
+		Code         string   `json:"code"`
+		MissingTitle []string `json:"missingTitles"`
+		FileModified bool     `json:"fileModified"`
+	}
+	if err := json.Unmarshal(body, &revokedOut); err != nil {
+		t.Fatal(err)
+	}
+	if revokedOut.Code != "context_selection_unavailable" || revokedOut.FileModified || len(revokedOut.MissingTitle) != 1 || revokedOut.MissingTitle[0] != "rule:r_secret" {
+		t.Fatalf("unexpected revoked response payload: %+v", revokedOut)
+	}
+
+	// 2. Upstream 500 -> transientUnavailableKeys contains rule:r_temp, confirmedMissingKeys is empty [].
+	rulesStatus = 500
+	code, body = postRaw(MaterializeContextRequest{
+		WorktreeID:    wt.ID,
+		ProjectID:     "proj_redact",
+		SelectedKeys:  []string{"rule:r_temp"},
+		VerifyCatalog: true,
+		Snippets:      []ContextSnippet{{ID: "r_temp", Source: "rule", Title: "Temp", Content: "Temp"}},
+	})
+	bodyStr = string(body)
+	if code != http.StatusConflict {
+		t.Fatalf("expected 409 for transient outage, got %d body=%s", code, bodyStr)
+	}
+	if !strings.Contains(bodyStr, `"confirmedMissingKeys":[]`) || !strings.Contains(bodyStr, `"transientUnavailableKeys":["rule:r_temp"]`) {
+		t.Fatalf("expected transientUnavailableKeys split, got: %s", bodyStr)
+	}
+
+	// 3. Dismissed local taste keeps its safe local title in missingTitles.
+	rulesStatus = 200
+	code, body = postRaw(MaterializeContextRequest{
+		WorktreeID:    wt.ID,
+		ProjectID:     "proj_redact",
+		SelectedKeys:  []string{"taste:t_local"},
+		VerifyCatalog: true,
+		Snippets:      []ContextSnippet{{ID: "t_local", Source: "taste", Title: "本地已忽略条目", Content: "LOCAL-DISMISSED-RULE"}},
+	})
+	if code != http.StatusConflict {
+		t.Fatalf("expected 409 for dismissed taste, got %d body=%s", code, string(body))
+	}
+	var tasteOut struct {
+		ConfirmedMissingKeys []string `json:"confirmedMissingKeys"`
+		MissingTitles        []string `json:"missingTitles"`
+	}
+	if err := json.Unmarshal(body, &tasteOut); err != nil {
+		t.Fatal(err)
+	}
+	if len(tasteOut.ConfirmedMissingKeys) != 1 || tasteOut.ConfirmedMissingKeys[0] != "taste:t_local" || len(tasteOut.MissingTitles) != 1 || tasteOut.MissingTitles[0] != "本地已忽略条目" {
+		t.Fatalf("expected local taste title preserved, got %+v", tasteOut)
 	}
 }
