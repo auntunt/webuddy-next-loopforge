@@ -1628,6 +1628,7 @@ func (h *collabHandlers) dispatchTopic(c *gin.Context) {
 		curCand, hasCurCand, curCandStage, curCandAccEnv := currentDeliveryCandidateState(entries)
 		resolvedOrAccepted := fresh.Status == "resolved" || isCandidateFullyAccepted(curCand, curCandStage, curCandAccEnv)
 		reopenExtra := ""
+		var applyPendingReopen func() error
 		if resolvedOrAccepted {
 			if !explicitReopen || reopenReason == "" {
 				return &deliveryError{
@@ -1666,50 +1667,56 @@ func (h *collabHandlers) dispatchTopic(c *gin.Context) {
 			if directive.Conflict != "" {
 				return &deliveryError{status: 409, code: "deliverable_conflict", message: directive.Conflict}
 			}
-			if fresh.ContextVersion <= 0 {
-				fresh.ContextVersion = 1
+			// Defer mutating ContextVersion/VerifyCmd and persisting the reopen entry until
+			// after active-run, waiting-human, and pending-acceptance guards pass so a rejected
+			// or superseded reopen never commits an orphan entry or stray version bump.
+			applyPendingReopen = func() error {
+				if fresh.ContextVersion <= 0 {
+					fresh.ContextVersion = 1
+				}
+				fresh.ContextVersion++
+				nextContract := domain.ApplyDeliverableContract(prevContract, directive, "reopen", fresh.ContextVersion)
+				contractChanged := !domain.EqualDeliverableContracts(prevContract, nextContract)
+				if contractChanged && domain.VerifyCmdReferencesObsoleteTarget(fresh.VerifyCmd, prevContract.ExpectedFiles, nextContract.ExpectedFiles, directive) {
+					fresh.VerifyCmd = ""
+				}
+				plannedReopenRound := max(1, fresh.ActiveRound+1)
+				entryMetaMap := map[string]any{
+					"isSingleTaskDecision": true,
+					"reopenReason":         true,
+					"reopenReasonText":     reopenReason,
+					"round":                plannedReopenRound,
+					"requestId":            reqID,
+					"queuedCommand":        true,
+				}
+				if contractChanged {
+					entryMetaMap["hasDeliverableContract"] = true
+					entryMetaMap["deliverableContract"] = nextContract
+					entryMetaMap["baseContractKey"] = baseContract.ContractKey()
+					entryMetaMap["hasExpectedFiles"] = true
+					entryMetaMap["expectedFiles"] = nonNilStrings(nextContract.ExpectedFiles)
+					entryMetaMap["contextVersion"] = fresh.ContextVersion
+				}
+				entryMeta, _ := json.Marshal(entryMetaMap)
+				reopenEntry, rErr := tx.CreateCollabEntry(domain.CollabEntry{
+					ID:           "ce_" + uuid.NewString(),
+					TopicID:      t.ID,
+					Kind:         "comment",
+					Stance:       "note",
+					AuthorKind:   "human",
+					AuthorName:   actor,
+					Summary:      "新开一轮修改要求",
+					BodyMarkdown: reopenReason,
+					MetaJSON:     string(entryMeta),
+					Items:        []domain.CollabAuditItem{},
+				})
+				if rErr != nil {
+					return rErr
+				}
+				entries = append(entries, reopenEntry)
+				reopenExtra = reopenReason
+				return nil
 			}
-			fresh.ContextVersion++
-			nextContract := domain.ApplyDeliverableContract(prevContract, directive, "reopen", fresh.ContextVersion)
-			contractChanged := !domain.EqualDeliverableContracts(prevContract, nextContract)
-			if contractChanged && domain.VerifyCmdReferencesObsoleteTarget(fresh.VerifyCmd, prevContract.ExpectedFiles, nextContract.ExpectedFiles, directive) {
-				fresh.VerifyCmd = ""
-			}
-			plannedReopenRound := max(1, fresh.ActiveRound+1)
-			entryMetaMap := map[string]any{
-				"isSingleTaskDecision": true,
-				"reopenReason":         true,
-				"reopenReasonText":     reopenReason,
-				"round":                plannedReopenRound,
-				"requestId":            reqID,
-				"queuedCommand":        true,
-			}
-			if contractChanged {
-				entryMetaMap["hasDeliverableContract"] = true
-				entryMetaMap["deliverableContract"] = nextContract
-				entryMetaMap["baseContractKey"] = baseContract.ContractKey()
-				entryMetaMap["hasExpectedFiles"] = true
-				entryMetaMap["expectedFiles"] = nonNilStrings(nextContract.ExpectedFiles)
-				entryMetaMap["contextVersion"] = fresh.ContextVersion
-			}
-			entryMeta, _ := json.Marshal(entryMetaMap)
-			reopenEntry, rErr := tx.CreateCollabEntry(domain.CollabEntry{
-				ID:           "ce_" + uuid.NewString(),
-				TopicID:      t.ID,
-				Kind:         "comment",
-				Stance:       "note",
-				AuthorKind:   "human",
-				AuthorName:   actor,
-				Summary:      "新开一轮修改要求",
-				BodyMarkdown: reopenReason,
-				MetaJSON:     string(entryMeta),
-				Items:        []domain.CollabAuditItem{},
-			})
-			if rErr != nil {
-				return rErr
-			}
-			entries = append(entries, reopenEntry)
-			reopenExtra = reopenReason
 		} else {
 			if openTR != nil && !canActOnTakeover(actorUID, isOwnerOrAdmin, openTR) {
 				return &deliveryError{
@@ -1747,6 +1754,19 @@ func (h *collabHandlers) dispatchTopic(c *gin.Context) {
 		allCmds, _ := listActiveCollabCommands(tx, t.ID)
 		if pendingRC := findPendingReplyOrContinue(allCmds, fresh.ActiveRound); pendingRC != nil {
 			if !hasLatest || latest.Status == "waiting_human" || isActiveCollabRun(latest.Status) || latest.Status == "done" || latest.Status == "review" || latest.Status == "passed" {
+				if explicitReopen {
+					activeRound := fresh.ActiveRound
+					if latest.Round > activeRound {
+						activeRound = latest.Round
+					}
+					return &deliveryError{
+						status:  409,
+						code:    "run_already_active",
+						message: fmt.Sprintf("当前已有第 %d 轮待执行或进行中，未重复开启新一轮", max(1, activeRound)),
+						current: &fresh,
+						extra:   map[string]any{"alreadyActive": true, "pendingReply": pendingRC.Kind == "reply", "run": latest, "command": *pendingRC, "topic": fresh},
+					}
+				}
 				run = latest
 				cmd = *pendingRC
 				alreadyActive = true
@@ -1763,7 +1783,7 @@ func (h *collabHandlers) dispatchTopic(c *gin.Context) {
 					latest.LastError = "上一轮指令已被执行设备拒绝，已允许重新派发"
 				}
 				_, _ = tx.UpdateCollabDispatchRun(latest)
-			} else if latest.TargetDevice == "" && fresh.ExecutorDeviceID == "" {
+			} else if !explicitReopen && latest.TargetDevice == "" && fresh.ExecutorDeviceID == "" {
 				// Recover an existing legacy unassigned queued task while preserving original requestId/dedup.
 				if targetDev.ID == "" && reqDevID == "" {
 					return deviceMissingErr(true)
@@ -1817,6 +1837,15 @@ func (h *collabHandlers) dispatchTopic(c *gin.Context) {
 				updatedTopic = fresh
 				return nil
 			}
+			if explicitReopen {
+				return &deliveryError{
+					status:  409,
+					code:    "run_already_active",
+					message: fmt.Sprintf("当前已有第 %d 轮正在执行，未重复开启新一轮", max(1, latest.Round)),
+					current: &fresh,
+					extra:   map[string]any{"alreadyActive": true, "run": latest, "topic": fresh},
+				}
+			}
 			run = latest
 			alreadyActive = true
 			dec := deliveryDecision(fresh, entries)
@@ -1867,6 +1896,11 @@ func (h *collabHandlers) dispatchTopic(c *gin.Context) {
 					current: &fresh,
 					extra:   extra,
 				}
+			}
+		}
+		if applyPendingReopen != nil {
+			if err := applyPendingReopen(); err != nil {
+				return err
 			}
 		}
 		if strings.TrimSpace(in.VerifyCmd) != "" {
