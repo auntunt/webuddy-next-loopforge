@@ -1,4 +1,5 @@
 import { ShieldCheck } from 'lucide-react';
+import { kbSnippetKey, type KBSelectionSummary, type KBWriteRecord } from '../lib/kbSelection';
 import type { ContextSnippet, RiskCheckResult } from '../lib/types';
 
 interface RightDrawerProps {
@@ -6,11 +7,20 @@ interface RightDrawerProps {
   tab: 'kb' | 'inspect';
   onChangeTab: (t: 'kb' | 'inspect') => void;
   snippets: ContextSnippet[];
-  selectedKbIds: Set<string>;
+  selectedKeySet: Set<string>;
+  summary: KBSelectionSummary;
+  lastWritten: KBWriteRecord | null;
   kbQuery: string;
+  kbLoading: boolean;
+  kbWriting: boolean;
+  kbError: string;
+  hasWorktree: boolean;
   onChangeKbQuery: (q: string) => void;
+  onClearQuery: () => void;
   onReloadKB: () => void;
-  onToggleKbId: (id: string) => void;
+  onToggleKbSnippet: (s: ContextSnippet) => void;
+  onRemoveMissing: () => void;
+  onRequestClear: () => void;
   onWriteContext: () => void;
   onInjectActive: () => void;
   riskResult: RiskCheckResult | null;
@@ -28,12 +38,37 @@ const sourceBadgeClass = (s: ContextSnippet['source']) => {
 };
 
 export function RightDrawer(props: RightDrawerProps) {
-  const { open, tab, snippets, selectedKbIds, kbQuery, riskResult, riskLoading, diffText, handoffText } = props;
+  const {
+    open,
+    tab,
+    snippets,
+    selectedKeySet,
+    summary,
+    lastWritten,
+    kbQuery,
+    kbLoading,
+    kbWriting,
+    kbError,
+    hasWorktree,
+    riskResult,
+    riskLoading,
+    diffText,
+    handoffText,
+  } = props;
 
-  const selected = snippets.filter(s => selectedKbIds.has(s.id));
-  const charSum = selected.reduce((acc, s) => acc + s.title.length + s.content.length + 40, 0);
-  const estTok = selected.length ? Math.max(30, Math.round(charSum * 0.55)) : 0;
-  const savedTok = selected.length * 900 + 4500;
+  const trimmedQuery = kbQuery.trim();
+  const writeBlocked = kbLoading || kbWriting || !hasWorktree || summary.total === 0 || summary.missing > 0;
+  const writeBlockedTitle = !hasWorktree
+    ? '请先在左侧选择或创建工作区'
+    : kbLoading
+      ? '知识列表正在刷新，请稍候'
+      : kbWriting
+        ? '正在写入中…'
+        : summary.missing > 0
+          ? '存在已失效或无权限的已选知识，请先移除或重试刷新'
+          : summary.total === 0
+            ? '未勾选任何知识或规则；如需清空请点击「清空生成区」'
+            : '';
 
   return (
     <aside
@@ -85,52 +120,137 @@ export function RightDrawer(props: RightDrawerProps) {
           </div>
 
           <div className="flex-1 overflow-y-auto p-2.5">
-            {snippets.length === 0 ? (
+            {kbLoading && snippets.length === 0 ? (
               <div className="px-1 py-4 text-[12px] leading-relaxed text-[var(--muted-foreground)]">
-                暂无已确认知识或规则。可前往左侧「自我蒸馏图谱」确认几条个人品味，或在设置中绑定 Webuddy API Token。
+                正在加载知识列表…
               </div>
-            ) : (
-              snippets.map(s => (
-                <label
-                  key={s.id}
-                  className="mb-1.5 flex cursor-pointer items-start gap-2 rounded-md border border-[var(--border)] bg-[var(--card)] p-2 hover:border-[var(--input)]"
-                >
-                  <input
-                    type="checkbox"
-                    checked={selectedKbIds.has(s.id)}
-                    onChange={() => props.onToggleKbId(s.id)}
-                    className="mt-0.5"
-                  />
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${sourceBadgeClass(s.source)}`}>
-                        {s.source}
-                      </span>
-                      <span className="text-[12px] font-semibold text-[var(--foreground)]">{s.title}</span>
-                    </div>
-                    <div className="mt-1 line-clamp-2 text-[11px] leading-relaxed text-[var(--muted-foreground)]">
-                      {s.content || s.summary}
-                    </div>
+            ) : snippets.length === 0 ? (
+              trimmedQuery ? (
+                <div className="px-1 py-4 text-[12px] leading-relaxed text-[var(--muted-foreground)]">
+                  <div>
+                    没有匹配「{trimmedQuery}」的知识。
+                    {summary.total > 0
+                      ? `仍有 ${summary.total} 条已勾选（已隐藏），写入时会一并包含。`
+                      : '当前未勾选任何知识。'}
                   </div>
-                </label>
-              ))
+                  <button
+                    onClick={props.onClearQuery}
+                    className="mt-2 rounded border border-[var(--border)] bg-[var(--card)] px-2 py-1 text-[11px] font-medium text-[var(--foreground)] hover:bg-[var(--accent)]"
+                  >
+                    清空搜索
+                  </button>
+                </div>
+              ) : (
+                <div className="px-1 py-4 text-[12px] leading-relaxed text-[var(--muted-foreground)]">
+                  暂无已确认知识或规则。可前往左侧「自我蒸馏图谱」确认几条个人品味，或在设置中绑定 Webuddy API Token。
+                </div>
+              )
+            ) : (
+              snippets.map(s => {
+                const key = kbSnippetKey(s);
+                return (
+                  <label
+                    key={key}
+                    className="mb-1.5 flex cursor-pointer items-start gap-2 rounded-md border border-[var(--border)] bg-[var(--card)] p-2 hover:border-[var(--input)]"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={selectedKeySet.has(key)}
+                      onChange={() => props.onToggleKbSnippet(s)}
+                      className="mt-0.5"
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${sourceBadgeClass(s.source)}`}>
+                          {s.source}
+                        </span>
+                        <span className="text-[12px] font-semibold text-[var(--foreground)]">{s.title}</span>
+                      </div>
+                      <div className="mt-1 line-clamp-2 text-[11px] leading-relaxed text-[var(--muted-foreground)]">
+                        {s.content || s.summary}
+                      </div>
+                    </div>
+                  </label>
+                );
+              })
             )}
           </div>
 
           <div className="flex flex-col gap-2 border-t border-[var(--border)] bg-[var(--card)] p-2.5">
-            <div className="text-[11px] text-[var(--muted-foreground)]">
-              已选 {selected.length} 条 · ~{estTok} tokens（省去 MCP ~{savedTok} tokens）
+            {summary.missing > 0 && (
+              <div className="rounded border border-[var(--warning)]/40 bg-[var(--warning-soft)] px-2 py-1.5 text-[11px] text-[var(--foreground)]">
+                <div>
+                  有 {summary.missing} 条已选知识已失效或无权限（{summary.missingItems.map(i => i.title).join('、')}），已阻止写入。
+                </div>
+                <div className="mt-1 flex gap-2">
+                  <button
+                    onClick={props.onRemoveMissing}
+                    className="font-medium underline hover:opacity-80"
+                  >
+                    移除失效项
+                  </button>
+                  <button
+                    onClick={props.onReloadKB}
+                    className="font-medium underline hover:opacity-80"
+                  >
+                    重试刷新
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {kbError && (
+              <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--destructive)]">
+                <span className="min-w-0 truncate">{kbError}</span>
+                <button onClick={props.onReloadKB} className="shrink-0 underline">
+                  重试
+                </button>
+              </div>
+            )}
+
+            <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--muted-foreground)]">
+              <span className="min-w-0 truncate">
+                {summary.hidden > 0
+                  ? `已选 ${summary.total} 条（当前显示 ${summary.visible} 条）· ~${summary.estTok} tokens`
+                  : `已选 ${summary.total} 条 · ~${summary.estTok} tokens（省 ~${summary.savedTok}）`}
+              </span>
+              {hasWorktree && (
+                <button
+                  onClick={props.onRequestClear}
+                  disabled={kbLoading || kbWriting}
+                  className="shrink-0 text-[10.5px] text-[var(--muted-foreground)] underline hover:text-[var(--foreground)] disabled:opacity-50"
+                >
+                  清空生成区
+                </button>
+              )}
             </div>
+
+            {(lastWritten || kbLoading) && (
+              <div className="text-[10.5px] leading-tight text-[var(--muted-foreground)]">
+                {lastWritten
+                  ? lastWritten.cleared
+                    ? '上次操作：已清空生成区'
+                    : `上次已写入 ${lastWritten.snippetCount} 条${lastWritten.omittedCount > 0 ? `（另有 ${lastWritten.omittedCount} 条超预算）` : ''}`
+                  : ''}
+                {lastWritten && summary.dirtySinceWrite ? ' · 与当前勾选有差异' : ''}
+                {kbLoading ? `${lastWritten ? ' · ' : ''}筛选刷新中…` : ''}
+              </div>
+            )}
+
             <div className="flex gap-1.5">
               <button
                 onClick={props.onWriteContext}
-                className="h-7 flex-1 rounded-md border border-[var(--border)] bg-[var(--card)] text-[11.5px] font-medium hover:bg-[var(--accent)]"
+                disabled={writeBlocked}
+                title={writeBlockedTitle}
+                className="h-7 flex-1 rounded-md border border-[var(--border)] bg-[var(--card)] text-[11.5px] font-medium hover:bg-[var(--accent)] disabled:cursor-not-allowed disabled:opacity-50"
               >
                 写入 context.md
               </button>
               <button
                 onClick={props.onInjectActive}
-                className="h-7 flex-1 rounded-md border border-[var(--primary)] bg-[var(--primary)] text-[11.5px] font-medium text-[var(--primary-foreground)] hover:brightness-110"
+                disabled={writeBlocked}
+                title={writeBlockedTitle}
+                className="h-7 flex-1 rounded-md border border-[var(--primary)] bg-[var(--primary)] text-[11.5px] font-medium text-[var(--primary-foreground)] hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 写入并注入 TUI
               </button>

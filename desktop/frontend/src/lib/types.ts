@@ -115,7 +115,7 @@ export interface RemoteSnapshot {
 
 export interface ContextSnippet {
   id: string;
-  source: 'taste' | 'shared_kb' | 'project_kb' | 'rule';
+  source: 'taste' | 'shared_kb' | 'project_kb' | 'rule' | 'git_kb';
   category?: string;
   title: string;
   summary?: string;
@@ -126,10 +126,17 @@ export interface ContextSnippet {
 export interface MaterializeResult {
   contextFilePath: string;
   snippetCount: number;
+  requestedCount?: number;
+  omittedCount?: number;
   charCount: number;
   estimatedTokens: number;
   mcpBaselineTokens: number;
+  preservedManual?: boolean;
+  backupPath?: string;
+  cleared?: boolean;
+  updatedAt?: string;
   injectedSessionId?: string;
+  injectPrompt?: string;
 }
 
 export interface RiskCheckResult {

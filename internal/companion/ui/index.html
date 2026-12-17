@@ -257,9 +257,9 @@
             <input id="kbSearchInput" placeholder="筛选团队知识 / 项目规范 / 个人品味…" style="flex:1;background:var(--bg);border:1px solid var(--border);border-radius:6px;color:var(--text);padding:5px 8px;font-size:12px" />
             <button class="btn sm" id="btnReloadKB">刷新</button>
           </div>
-          <div id="tokenBudgetBar" style="font-size:11px;color:var(--muted);display:flex;justify-content:space-between">
-            <span>已选 0 条 · 约 0 tokens</span>
-            <span style="color:var(--green)">免 MCP 推拉</span>
+          <div id="tokenBudgetBar" style="font-size:11px;color:var(--muted);display:flex;justify-content:space-between;align-items:center;gap:6px">
+            <span id="tokenBudgetText">已选 0 条 · 约 0 tokens</span>
+            <button class="btn sm" id="btnClearContext" type="button" style="padding:2px 6px;font-size:10px">清空生成区</button>
           </div>
           <div style="display:flex;gap:6px">
             <button class="btn sm" id="btnWriteContext" style="flex:1">📦 写入 .webuddy/context.md</button>
@@ -394,11 +394,38 @@ const state = {
   activeSessionId: '',
   terms: {}, // sessionId -> { term, ws, ro, el }
   kbSnippets: [],
-  selectedKbIds: new Set(),
+  kbScopes: {},
+  kbLoading: false,
+  kbWriting: false,
+  kbReqSeq: 0,
+  kbAbort: null,
+  lastKbScopeKey: '',
   distillReport: null,
   selectedDim: 'all',
   highlightAtomId: ''
 };
+
+function kbKey(s) {
+  return `${s.source}:${s.id}`;
+}
+
+function getKbScopeKey(wt) {
+  return `${(wt && wt.projectId) || ''}\x00${(wt && wt.id) || ''}`;
+}
+
+function getKbScope(scopeKey) {
+  if (!state.kbScopes[scopeKey]) {
+    state.kbScopes[scopeKey] = {
+      initialized: false,
+      selectedKeys: [],
+      catalogByKey: {},
+      selectedByKey: {},
+      missingKeys: [],
+      lastWritten: null,
+    };
+  }
+  return state.kbScopes[scopeKey];
+}
 
 function esc(s) {
   return String(s || '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
@@ -410,7 +437,13 @@ async function api(url, opts = {}) {
     ...opts
   });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+  if (!res.ok) {
+    const err = new Error(data.error || ('HTTP ' + res.status));
+    err.status = res.status;
+    err.code = data.code;
+    err.data = data;
+    throw err;
+  }
   return data;
 }
 
@@ -467,15 +500,72 @@ async function loadRemote() {
 
 async function loadKB() {
   const wt = currentWorktree();
-  const q = encodeURIComponent(document.getElementById('kbSearchInput').value.trim());
-  const pid = encodeURIComponent((wt && wt.projectId) || '');
-  const res = await api(`/api/kb?projectId=${pid}&q=${q}`);
-  state.kbSnippets = res.snippets || [];
-  // Auto-select approved taste & rules on initial load if nothing selected yet.
-  if (state.selectedKbIds.size === 0 && state.kbSnippets.length > 0) {
-    state.kbSnippets.slice(0, 6).forEach(s => state.selectedKbIds.add(s.id));
+  const scopeKey = getKbScopeKey(wt);
+  const input = document.getElementById('kbSearchInput');
+  if (state.lastKbScopeKey !== scopeKey) {
+    state.lastKbScopeKey = scopeKey;
+    input.value = '';
+    state.kbSnippets = [];
   }
+  const qRaw = input.value.trim();
+  const q = encodeURIComponent(qRaw);
+  const pid = encodeURIComponent((wt && wt.projectId) || '');
+  if (state.kbAbort) state.kbAbort.abort();
+  state.kbAbort = new AbortController();
+  const seq = ++state.kbReqSeq;
+  state.kbLoading = true;
   renderKBList();
+  try {
+    const res = await api(`/api/kb?projectId=${pid}&q=${q}`, { signal: state.kbAbort.signal });
+    if (seq !== state.kbReqSeq || scopeKey !== getKbScopeKey(currentWorktree())) return;
+    const snippets = res.snippets || [];
+    const warnings = res.warnings || [];
+    const warnedSources = new Set();
+    warnings.forEach(w => {
+      if (w.startsWith('shared_kb:')) warnedSources.add('shared_kb');
+      else if (w.startsWith('project_kb:')) warnedSources.add('project_kb');
+      else if (w.startsWith('rules:')) warnedSources.add('rule');
+      else if (w.startsWith('git_kb:')) warnedSources.add('git_kb');
+    });
+    const sc = getKbScope(scopeKey);
+    if (qRaw === '') {
+      sc.catalogByKey = {};
+      snippets.forEach(s => { sc.catalogByKey[kbKey(s)] = s; });
+      if (!sc.initialized) {
+        const init = snippets.slice(0, 6);
+        sc.selectedKeys = init.map(kbKey);
+        sc.selectedByKey = {};
+        init.forEach(s => { sc.selectedByKey[kbKey(s)] = s; });
+        sc.missingKeys = [];
+        sc.initialized = snippets.length > 0 || warnings.length === 0;
+      } else {
+        const nextMissing = [];
+        sc.selectedKeys.forEach(k => {
+          if (sc.catalogByKey[k]) {
+            sc.selectedByKey[k] = sc.catalogByKey[k];
+          } else if (!warnedSources.has(k.split(':')[0] || '')) {
+            nextMissing.push(k);
+          }
+        });
+        sc.missingKeys = nextMissing;
+      }
+    } else {
+      const matched = {};
+      snippets.forEach(s => { matched[kbKey(s)] = s; });
+      sc.missingKeys = sc.missingKeys.filter(k => !matched[k]);
+      sc.selectedKeys.forEach(k => {
+        if (matched[k]) sc.selectedByKey[k] = matched[k];
+      });
+    }
+    state.kbSnippets = snippets;
+  } catch (e) {
+    if (e.name !== 'AbortError') console.warn('loadKB failed:', e);
+  } finally {
+    if (seq === state.kbReqSeq) {
+      state.kbLoading = false;
+      renderKBList();
+    }
+  }
 }
 
 function currentWorktree() {
@@ -840,19 +930,38 @@ async function loadDiff(id) {
 
 function renderKBList() {
   const el = document.getElementById('kbList');
-  const selected = state.kbSnippets.filter(s => state.selectedKbIds.has(s.id));
-  const charCount = selected.reduce((acc, s) => acc + (s.title || '').length + (s.content || '').length + 40, 0);
-  const estTok = Math.max(selected.length ? 30 : 0, Math.round(charCount * 0.55));
-  document.getElementById('tokenBudgetBar').innerHTML =
-    `<span>已选 ${selected.length} 条 · 约 ${estTok} tokens</span><span style="color:var(--green)">相比 MCP 省 ~${selected.length * 900 + 4500} tokens</span>`;
+  const wt = currentWorktree();
+  const sc = getKbScope(getKbScopeKey(wt));
+  const selectedSet = new Set(sc.selectedKeys);
+  const visibleSelected = state.kbSnippets.filter(s => selectedSet.has(kbKey(s)));
+  const totalCount = sc.selectedKeys.length;
+  const hiddenCount = Math.max(0, totalCount - visibleSelected.length);
+  const charCount = sc.selectedKeys.reduce((acc, k) => {
+    const s = sc.selectedByKey[k] || sc.catalogByKey[k];
+    return s ? acc + (s.title || '').length + (s.content || s.summary || '').length + 40 : acc;
+  }, 0);
+  const estTok = Math.max(totalCount ? 30 : 0, Math.round(charCount * 0.55));
+  const summaryText = hiddenCount > 0
+    ? `已选 ${totalCount} 条（当前显示 ${visibleSelected.length} 条）· 约 ${estTok} tokens`
+    : `已选 ${totalCount} 条 · 约 ${estTok} tokens · 省 ~${totalCount * 900 + 4500}`;
+  document.getElementById('tokenBudgetText').textContent = summaryText;
 
+  const blocked = state.kbLoading || state.kbWriting || !wt || totalCount === 0 || sc.missingKeys.length > 0;
+  document.getElementById('btnWriteContext').disabled = blocked;
+  document.getElementById('btnInjectActive').disabled = blocked;
+
+  const qRaw = document.getElementById('kbSearchInput').value.trim();
   if (!state.kbSnippets.length) {
-    el.innerHTML = '<div class="empty-hint">暂无可用知识卡片。可先切换到「🧠 自我蒸馏图谱」扫描本机历史会话并确认几条个人品味，或配置 Webuddy Token 同步云端知识库。</div>';
+    el.innerHTML = qRaw
+      ? `<div class="empty-hint">没有匹配「${esc(qRaw)}」的知识。${totalCount > 0 ? `仍有 ${totalCount} 条已勾选（已隐藏），写入时会一并包含。` : ''}</div>`
+      : '<div class="empty-hint">暂无可用知识卡片。可先切换到「🧠 自我蒸馏图谱」扫描本机历史会话并确认几条个人品味，或配置 Webuddy Token 同步云端知识库。</div>';
     return;
   }
-  el.innerHTML = state.kbSnippets.map(s => `
+  el.innerHTML = state.kbSnippets.map(s => {
+    const key = kbKey(s);
+    return `
     <label class="kb-item">
-      <input type="checkbox" data-kb-id="${esc(s.id)}" ${state.selectedKbIds.has(s.id) ? 'checked' : ''} style="margin-top:2px" />
+      <input type="checkbox" data-kb-key="${esc(key)}" ${selectedSet.has(key) ? 'checked' : ''} style="margin-top:2px" />
       <div style="min-width:0;flex:1">
         <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
           <span class="badge ${esc(s.source)}">${esc(s.source)}</span>
@@ -861,34 +970,81 @@ function renderKBList() {
         <div style="font-size:11px;color:var(--muted);margin-top:3px;line-height:1.4">${esc((s.content || s.summary || '').slice(0, 110))}</div>
       </div>
     </label>
-  `).join('');
-  el.querySelectorAll('[data-kb-id]').forEach(cb => {
+  `;
+  }).join('');
+  const snippetByKey = {};
+  state.kbSnippets.forEach(s => { snippetByKey[kbKey(s)] = s; });
+  el.querySelectorAll('[data-kb-key]').forEach(cb => {
     cb.onchange = () => {
-      if (cb.checked) state.selectedKbIds.add(cb.dataset.kbId);
-      else state.selectedKbIds.delete(cb.dataset.kbId);
+      const k = cb.dataset.kbKey;
+      sc.initialized = true;
+      if (cb.checked) {
+        if (!sc.selectedKeys.includes(k)) sc.selectedKeys.push(k);
+        if (snippetByKey[k]) sc.selectedByKey[k] = snippetByKey[k];
+      } else {
+        sc.selectedKeys = sc.selectedKeys.filter(x => x !== k);
+        delete sc.selectedByKey[k];
+      }
+      sc.missingKeys = sc.missingKeys.filter(x => x !== k);
       renderKBList();
     };
   });
 }
 
-async function materializeKB(injectSessionId) {
+async function materializeKB(injectSessionId, mode = 'safe', clear = false) {
   const wt = currentWorktree();
   if (!wt) { alert('请先选择一个 Worktree'); return; }
-  const chosen = state.kbSnippets.filter(s => state.selectedKbIds.has(s.id));
+  if (state.kbLoading || state.kbWriting) { alert('知识列表正在刷新或写入中，请稍候'); return; }
+  const sc = getKbScope(getKbScopeKey(wt));
+  if (!clear) {
+    if (sc.selectedKeys.length === 0) {
+      alert('当前未勾选任何知识或规则，未修改 .webuddy/context.md；如需清空请点击「清空生成区」。');
+      return;
+    }
+    if (sc.missingKeys.length > 0) {
+      alert('部分已选知识已失效或无访问权限，已阻止写入，请先刷新。');
+      return;
+    }
+  }
+  const chosen = clear ? [] : sc.selectedKeys.map(k => sc.selectedByKey[k] || sc.catalogByKey[k]).filter(Boolean);
+  state.kbWriting = true;
+  renderKBList();
   try {
     const res = await api('/api/context/materialize', {
       method: 'POST',
       body: JSON.stringify({
         worktreeId: wt.id,
+        projectId: wt.projectId || '',
         snippets: chosen,
-        injectSessionId: injectSessionId || ''
+        selectedKeys: clear ? undefined : sc.selectedKeys,
+        verifyCatalog: !clear,
+        mode,
+        clear,
+        injectSessionId: clear ? '' : (injectSessionId || '')
       })
     });
     const r = res.result;
-    alert(`已写入 ${r.contextFilePath}\n共 ${r.snippetCount} 条（约 ${r.estimatedTokens} tokens；传统 MCP 同等调用约需 ${r.mcpBaselineTokens} tokens）` +
-      (r.injectedSessionId ? '\n已向当前 TUI 注入阅读指令。' : ''));
+    sc.lastWritten = r;
+    if (clear) {
+      alert(r.preservedManual ? '已清空生成区，区块外手写备注已保留。' : '已清空 .webuddy/context.md 生成区。');
+    } else {
+      alert(`已写入 ${r.contextFilePath}\n共 ${r.snippetCount} 条（约 ${r.estimatedTokens} tokens；传统 MCP 同等调用约需 ${r.mcpBaselineTokens} tokens）` +
+        (r.preservedManual ? '\n已保留区块外手写备注。' : '') +
+        (r.backupPath ? `\n已备份原文件至 ${r.backupPath}` : '') +
+        (r.injectedSessionId ? '\n已向当前 TUI 注入阅读指令。' : ''));
+    }
   } catch (e) {
-    alert('嵌入上下文失败：' + e.message);
+    if (e.status === 409 && e.code === 'context_manual_edit_conflict') {
+      if (confirm((e.message || '检测到 .webuddy/context.md 存在人工修改') + '\n\n是否先备份原文件再写入？点“取消”将原样保留文件。')) {
+        state.kbWriting = false;
+        return await materializeKB(injectSessionId, 'backup_and_replace', clear);
+      }
+    } else {
+      alert('嵌入上下文失败：' + e.message);
+    }
+  } finally {
+    state.kbWriting = false;
+    renderKBList();
   }
 }
 
@@ -897,7 +1053,13 @@ document.getElementById('btnInjectActive').onclick = () => {
   if (!state.activeSessionId) { alert('请先启动至少一个 TUI 会话'); return; }
   materializeKB(state.activeSessionId);
 };
+document.getElementById('btnClearContext').onclick = () => {
+  if (confirm('确定清空 .webuddy/context.md 中的自动生成区吗？区块外手写的本地备注将原样保留。')) {
+    materializeKB('', 'safe', true);
+  }
+};
 document.getElementById('btnReloadKB').onclick = () => loadKB();
+document.getElementById('kbSearchInput').addEventListener('input', () => loadKB());
 document.getElementById('kbSearchInput').addEventListener('keydown', e => { if (e.key === 'Enter') loadKB(); });
 
 async function wakeDesktop(worktreeId, tool, inTerminal) {

@@ -968,23 +968,175 @@ func NewServer(svc *Service) http.Handler {
 			SessionID string `json:"sessionId"`
 		}
 		if err := c.ShouldBindJSON(&req); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error(), "fileModified": false})
 			return
 		}
 		if req.SessionID != "" {
 			if req.InjectSessionID != "" && req.InjectSessionID != req.SessionID {
-				c.JSON(http.StatusBadRequest, gin.H{"error": "conflicting session IDs"})
+				c.JSON(http.StatusBadRequest, gin.H{"error": "conflicting session IDs", "fileModified": false})
 				return
 			}
 			req.InjectSessionID = req.SessionID
 		}
+
+		if req.VerifyCatalog && !req.Clear {
+			_, wtProjectID, _, err := resolveContextTarget(svc.Worktrees, svc.PTYs, req.MaterializeContextRequest)
+			if errors.Is(err, ErrSessionWorktreeMismatch) {
+				c.JSON(http.StatusConflict, gin.H{"ok": false, "error": err.Error(), "code": "session_worktree_mismatch", "fileModified": false})
+				return
+			}
+			if err != nil {
+				c.JSON(http.StatusBadRequest, gin.H{"ok": false, "error": err.Error(), "fileModified": false})
+				return
+			}
+			reqPID := strings.TrimSpace(req.ProjectID)
+			if reqPID != "" && wtProjectID != "" && reqPID != wtProjectID {
+				c.JSON(http.StatusConflict, gin.H{"ok": false, "error": ErrWorktreeProjectMismatch.Error(), "code": "worktree_project_mismatch", "fileModified": false})
+				return
+			}
+
+			desiredKeys := make([]string, 0, max(len(req.SelectedKeys), len(req.Snippets)))
+			titleByKey := make(map[string]string, len(req.Snippets))
+			seen := make(map[string]bool)
+			for _, sn := range req.Snippets {
+				if k := KBSnippetKey(sn.Source, sn.ID); k != "" && sn.Title != "" {
+					titleByKey[k] = sn.Title
+				}
+			}
+			if len(req.SelectedKeys) > 0 {
+				for _, raw := range req.SelectedKeys {
+					k := strings.TrimSpace(raw)
+					if k == "" || seen[k] {
+						continue
+					}
+					seen[k] = true
+					desiredKeys = append(desiredKeys, k)
+				}
+			} else {
+				for _, sn := range req.Snippets {
+					if k := KBSnippetKey(sn.Source, sn.ID); k != "" && !seen[k] {
+						seen[k] = true
+						desiredKeys = append(desiredKeys, k)
+					}
+				}
+			}
+
+			if len(desiredKeys) > 0 {
+				pid := firstNonEmptyStr(reqPID, wtProjectID)
+				needsRemote := false
+				for _, k := range desiredKeys {
+					src, _, ok := strings.Cut(k, ":")
+					if !ok || (src != "taste" && src != "git_kb") {
+						needsRemote = true
+						break
+					}
+				}
+				var catalog []ContextSnippet
+				var warnings []string
+				if needsRemote {
+					catalog, warnings = svc.aggregateKB(c.Request.Context(), pid, "")
+				} else {
+					catalog, warnings = svc.localKBSnippets("")
+				}
+				catalogByKey := make(map[string]ContextSnippet, len(catalog))
+				for _, sn := range catalog {
+					if k := KBSnippetKey(sn.Source, sn.ID); k != "" {
+						catalogByKey[k] = sn
+					}
+				}
+				failedSources := make(map[string]string)
+				for _, w := range warnings {
+					switch {
+					case strings.HasPrefix(w, "shared_kb:"):
+						failedSources["shared_kb"] = w
+					case strings.HasPrefix(w, "project_kb:"):
+						failedSources["project_kb"] = w
+					case strings.HasPrefix(w, "rules:"):
+						failedSources["rule"] = w
+					case strings.HasPrefix(w, "git_kb:"):
+						failedSources["git_kb"] = w
+					}
+				}
+
+				resolvedSnippets := make([]ContextSnippet, 0, len(desiredKeys))
+				var missingKeys []string
+				var missingTitles []string
+				var relevantWarnings []string
+				seenWarn := make(map[string]bool)
+				for _, k := range desiredKeys {
+					if sn, ok := catalogByKey[k]; ok {
+						resolvedSnippets = append(resolvedSnippets, sn)
+						continue
+					}
+					missingKeys = append(missingKeys, k)
+					missingTitles = append(missingTitles, firstNonEmptyStr(titleByKey[k], k))
+					if src, _, has := strings.Cut(k, ":"); has {
+						if w, failed := failedSources[src]; failed && !seenWarn[w] {
+							seenWarn[w] = true
+							relevantWarnings = append(relevantWarnings, w)
+						}
+					}
+				}
+				if len(missingKeys) > 0 {
+					errMsg := fmt.Sprintf("有 %d 条已选知识已删除、跨项目隔离或无访问权限，未修改 .webuddy/context.md，请刷新或移除失效项。", len(missingKeys))
+					if len(relevantWarnings) > 0 {
+						errMsg = fmt.Sprintf("部分已选知识来源暂时不可达（%d 项未核验），未修改 .webuddy/context.md，请重试刷新。", len(missingKeys))
+					}
+					c.JSON(http.StatusConflict, gin.H{
+						"ok":            false,
+						"code":          "context_selection_unavailable",
+						"error":         errMsg,
+						"missingKeys":   missingKeys,
+						"missingTitles": missingTitles,
+						"warnings":      relevantWarnings,
+						"fileModified":  false,
+					})
+					return
+				}
+				req.Snippets = resolvedSnippets
+			}
+		}
+
 		res, err := MaterializeContext(c.Request.Context(), svc.Worktrees, svc.PTYs, req.MaterializeContextRequest)
 		if errors.Is(err, ErrSessionWorktreeMismatch) {
-			c.JSON(http.StatusConflict, gin.H{"ok": false, "error": err.Error(), "code": "session_worktree_mismatch"})
+			c.JSON(http.StatusConflict, gin.H{"ok": false, "error": err.Error(), "code": "session_worktree_mismatch", "fileModified": false})
+			return
+		}
+		if errors.Is(err, ErrWorktreeProjectMismatch) {
+			c.JSON(http.StatusConflict, gin.H{"ok": false, "error": err.Error(), "code": "worktree_project_mismatch", "fileModified": false})
+			return
+		}
+		if errors.Is(err, ErrEmptyContextSelection) {
+			c.JSON(http.StatusConflict, gin.H{"ok": false, "error": err.Error(), "code": "empty_context_selection", "fileModified": false})
+			return
+		}
+		var selErr *ContextSelectionError
+		if errors.As(err, &selErr) {
+			c.JSON(http.StatusConflict, gin.H{
+				"ok":            false,
+				"code":          selErr.Code,
+				"error":         selErr.Message,
+				"missingKeys":   selErr.MissingKeys,
+				"missingTitles": selErr.MissingTitles,
+				"warnings":      selErr.Warnings,
+				"fileModified":  false,
+			})
+			return
+		}
+		var confErr *ContextConflictError
+		if errors.As(err, &confErr) {
+			c.JSON(http.StatusConflict, gin.H{
+				"ok":              false,
+				"code":            "context_manual_edit_conflict",
+				"reason":          confErr.Reason,
+				"error":           confErr.Message,
+				"existingPreview": confErr.ExistingPreview,
+				"fileModified":    false,
+			})
 			return
 		}
 		if err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			c.JSON(http.StatusBadRequest, gin.H{"ok": false, "error": err.Error(), "fileModified": false})
 			return
 		}
 		c.JSON(http.StatusOK, gin.H{"ok": true, "result": res})

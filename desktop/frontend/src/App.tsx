@@ -6,8 +6,21 @@ import { TerminalGrid } from './components/TerminalGrid';
 import { RightDrawer } from './components/RightDrawer';
 import { TasteGraphView } from './components/TasteGraphView';
 import { CommandPalette, type PaletteCommand } from './components/CommandPalette';
-import { ManualTasteModal, NewWorktreeModal, RemoveWorktreeModal, SettingsModal } from './components/Modals';
+import { ContextClearModal, ContextConflictModal, ManualTasteModal, NewWorktreeModal, RemoveWorktreeModal, SettingsModal } from './components/Modals';
 import { ApiError, companionApi } from './lib/api';
+import {
+  applyFilteredKBLoad,
+  applyUnfilteredKBLoad,
+  buildMaterializePayload,
+  emptyKBScope,
+  kbScopeKey,
+  markKBMissingKeys,
+  recordKBWritten,
+  removeKBKeys,
+  summarizeKBSelection,
+  toggleKBKey,
+  type KBScopeState,
+} from './lib/kbSelection';
 import type { ContextSnippet, DistillationReport, PTYSessionSummary, RemoteSnapshot, RiskCheckResult, StateResponse } from './lib/types';
 
 const THEME_KEY = 'wb-companion:theme';
@@ -38,8 +51,26 @@ export default function App() {
   const continuing = useRef(false);
 
   const [kbSnippets, setKbSnippets] = useState<ContextSnippet[]>([]);
-  const [selectedKbIds, setSelectedKbIds] = useState<Set<string>>(new Set());
+  const [kbScopes, setKbScopes] = useState<Record<string, KBScopeState>>({});
   const [kbQuery, setKbQuery] = useState('');
+  const [kbLoading, setKbLoading] = useState(false);
+  const [kbWriting, setKbWriting] = useState(false);
+  const [kbError, setKbError] = useState('');
+  const [kbConflict, setKbConflict] = useState<{
+    injectSessionId: string;
+    clearMode: boolean;
+    reason?: string;
+    message: string;
+    existingPreview?: string;
+  } | null>(null);
+  const [kbClearOpen, setKbClearOpen] = useState(false);
+  const kbRequestSeq = useRef(0);
+  const kbAbortRef = useRef<AbortController | null>(null);
+  const kbScopeKeyRef = useRef('');
+  const kbQueryRef = useRef('');
+  const kbScopesRef = useRef(kbScopes);
+  kbScopesRef.current = kbScopes;
+  kbQueryRef.current = kbQuery;
 
   const [diffText, setDiffText] = useState('');
   const [handoffText, setHandoffText] = useState('');
@@ -89,23 +120,62 @@ export default function App() {
   }, []);
 
   const currentWorktree = (stateData?.worktrees || []).find(w => w.id === selectedWtId) || null;
+  const currentScopeKey = kbScopeKey(currentWorktree?.projectId, currentWorktree?.id);
+  const currentScopePid = currentWorktree?.projectId || '';
+  kbScopeKeyRef.current = currentScopeKey;
+  const currentKBScope = kbScopes[currentScopeKey] ?? emptyKBScope();
+  const kbSummary = summarizeKBSelection(currentKBScope, kbSnippets);
+  const selectedKeySet = new Set(currentKBScope.selectedKeys);
 
   const sessions = runningSessions(stateData?.sessions || [], currentWorktree);
   const activeSessionId = sessions.find(s => s.id === preferredSessionId)?.id ?? sessions[0]?.id ?? null;
 
-  const loadKB = useCallback(async () => {
+  const loadKB = useCallback(async (opts?: { query?: string; scopeKey?: string; projectId?: string; alsoRefreshCatalog?: boolean }) => {
+    const scopeKey = opts?.scopeKey ?? kbScopeKeyRef.current;
+    const pid = opts?.projectId ?? currentScopePid;
+    const q = opts?.query ?? kbQueryRef.current;
+    kbAbortRef.current?.abort();
+    const controller = new AbortController();
+    kbAbortRef.current = controller;
+    const reqId = ++kbRequestSeq.current;
+    setKbLoading(true);
+    setKbError('');
+
     try {
-      const pid = currentWorktree?.projectId || '';
-      const res = await companionApi.fetchKB(pid, kbQuery);
-      setKbSnippets(res.snippets || []);
-      setSelectedKbIds(prev => {
-        if (prev.size > 0 || !res.snippets?.length) return prev;
-        return new Set(res.snippets.slice(0, 6).map(x => x.id));
+      const res = await companionApi.fetchKB(pid, q, controller.signal);
+      if (reqId !== kbRequestSeq.current || scopeKey !== kbScopeKeyRef.current || controller.signal.aborted) {
+        return;
+      }
+      const nextSnippets = res.snippets || [];
+      const warnings = res.warnings || [];
+      setKbSnippets(nextSnippets);
+      setKbScopes(prev => {
+        const base = prev[scopeKey] ?? emptyKBScope();
+        const updated = q.trim() === ''
+          ? applyUnfilteredKBLoad(base, nextSnippets, warnings)
+          : applyFilteredKBLoad(base, nextSnippets, warnings);
+        return { ...prev, [scopeKey]: updated };
       });
-    } catch {
-      // ignore
+      if (opts?.alsoRefreshCatalog && q.trim() !== '') {
+        void companionApi.fetchKB(pid, '').then(full => {
+          if (scopeKey !== kbScopeKeyRef.current) return;
+          setKbScopes(prev => {
+            const base = prev[scopeKey] ?? emptyKBScope();
+            return { ...prev, [scopeKey]: applyUnfilteredKBLoad(base, full.snippets || [], full.warnings || []) };
+          });
+        }).catch(() => {});
+      }
+    } catch (e) {
+      if ((e as Error).name === 'AbortError' || controller.signal.aborted) return;
+      if (reqId === kbRequestSeq.current && scopeKey === kbScopeKeyRef.current) {
+        setKbError('知识列表加载失败，已保留当前勾选');
+      }
+    } finally {
+      if (reqId === kbRequestSeq.current) {
+        setKbLoading(false);
+      }
     }
-  }, [currentWorktree?.projectId, kbQuery]);
+  }, [currentScopePid]);
 
   const loadDiff = useCallback(async (wtId: string) => {
     const request = ++diffRequest.current;
@@ -146,8 +216,16 @@ export default function App() {
   }, [loadState, loadDiff, selectedWtId]);
 
   useEffect(() => {
-    loadKB();
-  }, [loadKB]);
+    kbAbortRef.current?.abort();
+    kbRequestSeq.current++;
+    setKbQuery('');
+    kbQueryRef.current = '';
+    setKbSnippets([]);
+    setKbError('');
+    setKbConflict(null);
+    setKbClearOpen(false);
+    void loadKB({ query: '', scopeKey: currentScopeKey, projectId: currentScopePid });
+  }, [currentScopeKey, currentScopePid, loadKB]);
 
   useEffect(() => {
     setRiskResult(null);
@@ -226,8 +304,16 @@ export default function App() {
     if (!removal || removing || (mode === 'force' && !removal.dirtyFiles)) return;
     setRemoving(true);
     try {
-      await companionApi.removeWorktree(removal.id, { keepFiles: mode === 'keep', force: mode === 'force' });
+      const removedId = removal.id;
+      await companionApi.removeWorktree(removedId, { keepFiles: mode === 'keep', force: mode === 'force' });
       setRemoval(null);
+      setKbScopes(prev => {
+        const next: Record<string, KBScopeState> = {};
+        for (const [k, v] of Object.entries(prev)) {
+          if (!k.endsWith(`\x00${removedId}`)) next[k] = v;
+        }
+        return next;
+      });
       notify(mode === 'keep' ? '已移出列表，本地文件已保留' : '已删除本地工作区', 'ok');
       await loadState();
     } catch (e) {
@@ -242,25 +328,117 @@ export default function App() {
     }
   };
 
-  const materializeKB = async (injectSessionId = '') => {
+  const materializeKB = async (
+    injectSessionId = '',
+    mode: 'safe' | 'append' | 'backup_and_replace' | 'replace' = 'safe',
+    clear = false,
+  ) => {
     if (!currentWorktree) {
       notify('请先选择一个 Worktree', 'err');
       return;
     }
-    const chosen = kbSnippets.filter(s => selectedKbIds.has(s.id));
+    const scopeKey = currentScopeKey;
+    const scope = kbScopesRef.current[scopeKey] ?? emptyKBScope();
+    let payloadSnippets: ContextSnippet[] = [];
+    let selectedKeys: string[] = [];
+
+    if (!clear) {
+      const check = buildMaterializePayload(scope, {
+        loading: kbLoading,
+        writing: kbWriting,
+        worktreeId: currentWorktree.id,
+      });
+      if (!check.ok) {
+        notify(check.message, 'err');
+        return;
+      }
+      payloadSnippets = check.snippets;
+      selectedKeys = check.selectedKeys;
+    } else if (kbWriting) {
+      notify('正在写入 .webuddy/context.md，请稍候', 'err');
+      return;
+    }
+
+    setKbWriting(true);
     try {
       const res = await companionApi.materializeContext({
         worktreeId: currentWorktree.id,
-        snippets: chosen,
-        injectSessionId,
+        projectId: currentWorktree.projectId || '',
+        snippets: payloadSnippets,
+        selectedKeys: clear ? undefined : selectedKeys,
+        verifyCatalog: !clear,
+        mode,
+        clear,
+        injectSessionId: clear ? '' : injectSessionId,
       });
-      notify(
-        `已写入 .webuddy/context.md（约 ${res.result.estimatedTokens} tokens）` +
-          (res.result.injectedSessionId ? ' 并注入会话' : ''),
-        'ok',
-      );
+      const r = res.result;
+      setKbConflict(null);
+      setKbClearOpen(false);
+      setKbScopes(prev => {
+        const cur = prev[scopeKey] ?? emptyKBScope();
+        return {
+          ...prev,
+          [scopeKey]: recordKBWritten(cur, {
+            snippetCount: r.snippetCount,
+            requestedCount: r.requestedCount ?? selectedKeys.length,
+            omittedCount: r.omittedCount ?? 0,
+            writtenKeys: clear ? [] : selectedKeys,
+            at: r.updatedAt || new Date().toISOString(),
+            cleared: clear,
+          }),
+        };
+      });
+      if (clear) {
+        notify(
+          r.preservedManual
+            ? '已清空生成区，区块外手写备注已保留'
+            : r.backupPath
+              ? '已备份原文件并清空生成区'
+              : '已清空 .webuddy/context.md 生成区',
+          'ok',
+        );
+      } else {
+        const extras: string[] = [];
+        if (r.preservedManual) extras.push('已保留人工备注');
+        if (r.backupPath) extras.push('已备份原文件');
+        if ((r.omittedCount ?? 0) > 0) extras.push(`另有 ${r.omittedCount} 条超预算未挂载`);
+        if (r.injectedSessionId) extras.push('并注入会话');
+        notify(
+          `已写入 ${r.snippetCount} 条到 .webuddy/context.md（约 ${r.estimatedTokens} tokens）` +
+            (extras.length ? ` · ${extras.join('，')}` : ''),
+          'ok',
+        );
+      }
     } catch (e) {
-      notify((e as Error).message, 'err');
+      if (e instanceof ApiError && e.status === 409 && e.code === 'context_manual_edit_conflict') {
+        const data = e.data || {};
+        setKbClearOpen(false);
+        setKbConflict({
+          injectSessionId,
+          clearMode: clear,
+          reason: typeof data.reason === 'string' ? data.reason : undefined,
+          message: e.message,
+          existingPreview: typeof data.existingPreview === 'string' ? data.existingPreview : undefined,
+        });
+      } else if (
+        e instanceof ApiError &&
+        e.status === 409 &&
+        (e.code === 'context_selection_unavailable' || e.code === 'incomplete_context_selection')
+      ) {
+        const data = e.data || {};
+        const missingKeys = Array.isArray(data.missingKeys) ? (data.missingKeys as string[]) : [];
+        if (missingKeys.length > 0) {
+          setKbScopes(prev => {
+            const cur = prev[scopeKey] ?? emptyKBScope();
+            return { ...prev, [scopeKey]: markKBMissingKeys(cur, missingKeys) };
+          });
+        }
+        notify(e.message, 'err');
+      } else {
+        notify((e as Error).message, 'err');
+      }
+    } finally {
+      setKbWriting(false);
     }
   };
 
@@ -519,25 +697,43 @@ export default function App() {
             tab={drawerTab}
             onChangeTab={setDrawerTab}
             snippets={kbSnippets}
-            selectedKbIds={selectedKbIds}
+            selectedKeySet={selectedKeySet}
+            summary={kbSummary}
+            lastWritten={currentKBScope.lastWritten}
             kbQuery={kbQuery}
-            onChangeKbQuery={setKbQuery}
-            onReloadKB={loadKB}
-            onToggleKbId={id =>
-              setSelectedKbIds(prev => {
-                const next = new Set(prev);
-                if (next.has(id)) next.delete(id);
-                else next.add(id);
-                return next;
+            kbLoading={kbLoading}
+            kbWriting={kbWriting}
+            kbError={kbError}
+            hasWorktree={Boolean(currentWorktree)}
+            onChangeKbQuery={q => {
+              setKbQuery(q);
+              void loadKB({ query: q });
+            }}
+            onClearQuery={() => {
+              setKbQuery('');
+              void loadKB({ query: '' });
+            }}
+            onReloadKB={() => void loadKB({ alsoRefreshCatalog: true })}
+            onToggleKbSnippet={s =>
+              setKbScopes(prev => {
+                const cur = prev[currentScopeKey] ?? emptyKBScope();
+                return { ...prev, [currentScopeKey]: toggleKBKey(cur, s) };
               })
             }
-            onWriteContext={() => materializeKB('')}
+            onRemoveMissing={() =>
+              setKbScopes(prev => {
+                const cur = prev[currentScopeKey] ?? emptyKBScope();
+                return { ...prev, [currentScopeKey]: removeKBKeys(cur, cur.missingKeys) };
+              })
+            }
+            onRequestClear={() => setKbClearOpen(true)}
+            onWriteContext={() => void materializeKB('')}
             onInjectActive={() => {
               if (!activeSessionId) {
                 notify('请先启动至少一个 TUI 会话', 'err');
                 return;
               }
-              materializeKB(activeSessionId);
+              void materializeKB(activeSessionId);
             }}
             riskResult={riskResult}
             riskLoading={riskLoading}
@@ -579,6 +775,25 @@ export default function App() {
       {removal && (
         <RemoveWorktreeModal {...removal} busy={removing} onClose={() => setRemoval(null)} onRemove={removeWorktree} />
       )}
+
+      {kbConflict && (
+        <ContextConflictModal
+          clearMode={kbConflict.clearMode}
+          reason={kbConflict.reason}
+          message={kbConflict.message}
+          existingPreview={kbConflict.existingPreview}
+          busy={kbWriting}
+          onClose={() => setKbConflict(null)}
+          onResolve={resMode => void materializeKB(kbConflict.injectSessionId, resMode, kbConflict.clearMode)}
+        />
+      )}
+
+      <ContextClearModal
+        open={kbClearOpen}
+        busy={kbWriting}
+        onClose={() => setKbClearOpen(false)}
+        onConfirm={() => void materializeKB('', 'safe', true)}
+      />
 
       <SettingsModal
         open={settingsOpen}

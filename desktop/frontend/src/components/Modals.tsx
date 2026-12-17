@@ -257,3 +257,130 @@ export function RemoveWorktreeModal({ path, dirtyFiles, busy, onClose, onRemove 
     </dialog>
   );
 }
+
+interface ContextConflictModalProps {
+  clearMode: boolean;
+  reason?: string;
+  message: string;
+  existingPreview?: string;
+  busy: boolean;
+  onClose: () => void;
+  onResolve: (mode: 'backup_and_replace' | 'append') => void;
+}
+
+export function ContextConflictModal({
+  clearMode,
+  reason,
+  message,
+  existingPreview,
+  busy,
+  onClose,
+  onResolve,
+}: ContextConflictModalProps) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    const el = dialog.current!;
+    el.showModal();
+    return () => el.close();
+  }, []);
+
+  const reasonHint =
+    reason === 'managed_block_modified'
+      ? '生成区块内存在人工改写，自动覆盖会丢失这些修改。'
+      : reason === 'malformed_markers'
+        ? '文件中的 Webuddy 区块标记不完整或重复，已自动保护原文件。'
+        : '现有文件包含未标记的本地内容，已自动保护原文件。';
+
+  return (
+    <dialog
+      ref={dialog}
+      aria-labelledby="ctx-conflict-title"
+      onCancel={e => {
+        e.preventDefault();
+        if (!busy) onClose();
+      }}
+      className="m-auto w-[500px] max-w-[94vw] rounded-xl bg-[var(--popover)] p-5 text-[13px] text-[var(--foreground)] shadow-[var(--shadow-popover)] backdrop:bg-black/50"
+    >
+      <h3 id="ctx-conflict-title" className="text-[15px] font-semibold">
+        无法安全合并现有 .webuddy/context.md
+      </h3>
+      <p className="mt-2 text-[12px] text-[var(--muted-foreground)]">{message || reasonHint}</p>
+      {existingPreview && (
+        <pre className="my-3 max-h-[34vh] overflow-auto rounded border border-[var(--border)] bg-[var(--background)] p-2.5 font-mono text-[11px] leading-relaxed">
+          {existingPreview}
+        </pre>
+      )}
+      <div className="mt-3 flex flex-wrap justify-end gap-2">
+        <button disabled={busy} className="rounded-md px-3 py-1.5 hover:bg-[var(--accent)]" onClick={onClose}>
+          取消（保留原文件）
+        </button>
+        {!clearMode && (
+          <button
+            disabled={busy}
+            className="rounded-md border border-[var(--border)] px-3 py-1.5 hover:bg-[var(--accent)]"
+            onClick={() => onResolve('append')}
+          >
+            追加到文件末尾
+          </button>
+        )}
+        <button
+          disabled={busy}
+          className="rounded-md border border-[var(--primary)] bg-[var(--primary)] px-3 py-1.5 font-medium text-[var(--primary-foreground)] hover:brightness-110"
+          onClick={() => onResolve('backup_and_replace')}
+        >
+          {clearMode ? '备份并清空' : '备份并覆盖'}
+        </button>
+      </div>
+    </dialog>
+  );
+}
+
+interface ContextClearModalProps {
+  open: boolean;
+  busy: boolean;
+  onClose: () => void;
+  onConfirm: () => void;
+}
+
+export function ContextClearModal({ open, busy, onClose, onConfirm }: ContextClearModalProps) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    const el = dialog.current;
+    if (!el) return;
+    if (open && !el.open) el.showModal();
+    if (!open && el.open) el.close();
+  }, [open]);
+
+  if (!open) return null;
+
+  return (
+    <dialog
+      ref={dialog}
+      aria-labelledby="ctx-clear-title"
+      onCancel={e => {
+        e.preventDefault();
+        if (!busy) onClose();
+      }}
+      className="m-auto w-[440px] max-w-[94vw] rounded-xl bg-[var(--popover)] p-5 text-[13px] text-[var(--foreground)] shadow-[var(--shadow-popover)] backdrop:bg-black/50"
+    >
+      <h3 id="ctx-clear-title" className="text-[15px] font-semibold">
+        清空 .webuddy/context.md 的生成区
+      </h3>
+      <p className="mt-2 text-[12px] leading-relaxed text-[var(--muted-foreground)]">
+        将移除 Webuddy 自动生成的知识区块；区块之外手写的本地备注会原样保留。若无任何手写内容，则会移除该文件。
+      </p>
+      <div className="mt-4 flex justify-end gap-2">
+        <button disabled={busy} className="rounded-md px-3 py-1.5 hover:bg-[var(--accent)]" onClick={onClose}>
+          取消
+        </button>
+        <button
+          disabled={busy}
+          className="rounded-md border border-[var(--destructive)] px-3 py-1.5 font-medium text-[var(--destructive)] hover:bg-[var(--accent)]"
+          onClick={onConfirm}
+        >
+          确认清空
+        </button>
+      </div>
+    </dialog>
+  );
+}

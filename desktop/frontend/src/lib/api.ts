@@ -58,8 +58,16 @@ export async function pickRepoFolder(): Promise<string> {
 }
 
 export class ApiError extends Error {
-  constructor(message: string, readonly status: number, readonly code?: string, readonly dirtyFiles?: string[]) {
+  readonly data?: Record<string, unknown>;
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly code?: string,
+    readonly dirtyFiles?: string[],
+    data?: Record<string, unknown>,
+  ) {
     super(message);
+    this.data = data;
   }
 }
 
@@ -69,9 +77,12 @@ async function req<T>(path: string, opts: RequestInit = {}): Promise<T> {
     headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
     ...opts,
   });
-  const data = await res.json().catch(() => ({}));
+  const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
   if (!res.ok) {
-    throw new ApiError(data.error || `HTTP ${res.status}`, res.status, data.code, data.dirtyFiles);
+    const errMsg = typeof data.error === 'string' && data.error ? data.error : `HTTP ${res.status}`;
+    const code = typeof data.code === 'string' ? data.code : undefined;
+    const dirtyFiles = Array.isArray(data.dirtyFiles) ? (data.dirtyFiles as string[]) : undefined;
+    throw new ApiError(errMsg, res.status, code, dirtyFiles, data);
   }
   return data as T;
 }
@@ -80,14 +91,21 @@ export const companionApi = {
   fetchState: () => req<StateResponse>('/api/state'),
   fetchRemote: (projectId = '') =>
     req<RemoteSnapshot>('/api/remote' + (projectId ? `?projectId=${encodeURIComponent(projectId)}` : '')),
-  fetchKB: (projectId = '', q = '') =>
-    req<{ ok: boolean; snippets: ContextSnippet[] }>(
+  fetchKB: (projectId = '', q = '', signal?: AbortSignal) =>
+    req<{ ok: boolean; snippets: ContextSnippet[]; warnings?: string[] }>(
       `/api/kb?projectId=${encodeURIComponent(projectId)}&q=${encodeURIComponent(q)}`,
+      { signal },
     ),
   materializeContext: (body: {
     worktreeId: string;
+    projectId?: string;
     snippets: ContextSnippet[];
+    selectedKeys?: string[];
+    verifyCatalog?: boolean;
+    mode?: 'safe' | 'append' | 'backup_and_replace' | 'replace';
+    clear?: boolean;
     injectSessionId?: string;
+    extraNote?: string;
   }) => req<{ ok: boolean; result: MaterializeResult }>('/api/context/materialize', { method: 'POST', body: JSON.stringify(body) }),
   createWorktree: (body: { repoPath: string; branch: string; baseBranch?: string }) =>
     req<{ ok: boolean; worktree: { id: string } }>('/api/worktrees', { method: 'POST', body: JSON.stringify(body) }),

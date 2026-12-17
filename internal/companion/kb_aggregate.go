@@ -10,6 +10,46 @@ import (
 	"agentflow/internal/textmatch"
 )
 
+func (s *Service) localKBParts(q string) (gitItems, taste []ContextSnippet, localWarnings []string) {
+	gitItems, localWarnings, err := (GitKBStore{cfg: s.Config()}).list(q)
+	if err != nil {
+		localWarnings = append(localWarnings, "git_kb: "+redactSecrets(err.Error()))
+	}
+	saved, _ := LoadTasteStore()
+	for _, a := range saved {
+		if (a.Status == "approved" || a.Status == "published") && textmatch.Score(q, a.Title, a.Dimension, a.SourceTool, a.Rule) > 0 {
+			taste = append(taste, ContextSnippet{ID: a.ID, Source: "taste", Category: a.Dimension, Title: a.Title, Summary: a.SourceTool, Content: a.Rule, Tags: []string{a.Dimension, a.SourceTool}})
+		}
+	}
+	return gitItems, taste, localWarnings
+}
+
+func mergeKBGroups(groups ...[]ContextSnippet) []ContextSnippet {
+	seen := make(map[[sha1.Size]byte]bool)
+	snippets := []ContextSnippet{}
+	for _, group := range groups {
+		for _, sn := range group {
+			content := sn.Content
+			if sn.Source == "git_kb" {
+				// Publish includes the title as a Markdown heading.
+				content = strings.TrimSpace(strings.TrimPrefix(content, "# "+sn.Title+"\n"))
+			}
+			key := sha1.Sum([]byte(textmatch.Normalize(sn.Title) + "\x00" + textmatch.Normalize(content)))
+			if !seen[key] {
+				seen[key] = true
+				snippets = append(snippets, sn)
+			}
+		}
+	}
+	return snippets
+}
+
+// localKBSnippets loads only local git_kb and approved taste snippets without network roundtrips.
+func (s *Service) localKBSnippets(q string) ([]ContextSnippet, []string) {
+	gitItems, taste, localWarnings := s.localKBParts(q)
+	return mergeKBGroups(gitItems, taste), localWarnings
+}
+
 func (s *Service) aggregateKB(ctx context.Context, pid, q string) ([]ContextSnippet, []string) {
 	client := s.API()
 	var wg sync.WaitGroup
@@ -50,35 +90,10 @@ func (s *Service) aggregateKB(ctx context.Context, pid, q string) ([]ContextSnip
 		}
 		return items, err
 	})
-	gitItems, localWarnings, err := (GitKBStore{cfg: s.Config()}).list(q)
-	if err != nil {
-		localWarnings = append(localWarnings, "git_kb: "+redactSecrets(err.Error()))
-	}
-	var taste []ContextSnippet
-	saved, _ := LoadTasteStore()
-	for _, a := range saved {
-		if (a.Status == "approved" || a.Status == "published") && textmatch.Score(q, a.Title, a.Dimension, a.SourceTool, a.Rule) > 0 {
-			taste = append(taste, ContextSnippet{ID: a.ID, Source: "taste", Category: a.Dimension, Title: a.Title, Summary: a.SourceTool, Content: a.Rule, Tags: []string{a.Dimension, a.SourceTool}})
-		}
-	}
+	gitItems, taste, localWarnings := s.localKBParts(q)
 	wg.Wait()
-	seen := make(map[[sha1.Size]byte]bool)
-	snippets := []ContextSnippet{}
 	// Merge in priority order regardless of network completion order.
-	for _, group := range [][]ContextSnippet{gitItems, groups["rules"], groups["project_kb"], groups["shared_kb"], taste} {
-		for _, sn := range group {
-			content := sn.Content
-			if sn.Source == "git_kb" {
-				// Publish includes the title as a Markdown heading.
-				content = strings.TrimSpace(strings.TrimPrefix(content, "# "+sn.Title+"\n"))
-			}
-			key := sha1.Sum([]byte(textmatch.Normalize(sn.Title) + "\x00" + textmatch.Normalize(content)))
-			if !seen[key] {
-				seen[key] = true
-				snippets = append(snippets, sn)
-			}
-		}
-	}
+	snippets := mergeKBGroups(gitItems, groups["rules"], groups["project_kb"], groups["shared_kb"], taste)
 	return snippets, append(localWarnings, warnings...)
 }
 
