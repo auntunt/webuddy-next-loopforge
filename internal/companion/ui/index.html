@@ -278,6 +278,19 @@
               <button class="btn sm" id="btnRetryUnavailableKB" type="button">重试刷新</button>
             </div>
           </div>
+          <div id="kbConflictBanner" style="display:none;background:rgba(251,191,36,.08);border:1px solid rgba(251,191,36,.4);border-radius:6px;padding:6px 8px;font-size:11px;line-height:1.4;color:var(--text)">
+            <div id="kbConflictText"></div>
+            <div style="display:flex;gap:6px;margin-top:5px;flex-wrap:wrap">
+              <button class="btn sm" id="btnConflictTogglePreview" type="button">查看当前文件</button>
+            </div>
+            <pre id="kbConflictPreview" style="display:none;margin:5px 0 0;padding:5px;max-height:120px;overflow:auto;background:var(--bg);border:1px solid var(--border);border-radius:4px;font-size:10px;white-space:pre-wrap;word-break:break-word"></pre>
+            <div style="display:flex;gap:6px;margin-top:6px;flex-wrap:wrap">
+              <button class="btn primary sm" id="btnConflictPreserve" type="button" style="display:none">保留人工改动并重建</button>
+              <button class="btn sm" id="btnConflictAppend" type="button" style="display:none">追加到文件末尾</button>
+              <button class="btn sm" id="btnConflictBackup" type="button">备份并覆盖</button>
+              <button class="btn sm" id="btnConflictCancel" type="button">取消</button>
+            </div>
+          </div>
         </div>
         <div id="kbList" class="scroll"></div>
       </div>
@@ -436,6 +449,7 @@ function getKbScope(scopeKey) {
       missingKeys: [],
       missingLabels: {},
       unavailableKeys: [],
+      conflict: null,
       lastWritten: null,
     };
   }
@@ -1034,6 +1048,39 @@ function renderKBList() {
   } else {
     retryBanner.style.display = 'none';
   }
+  const conflictBanner = document.getElementById('kbConflictBanner');
+  if (sc.conflict) {
+    const cf = sc.conflict;
+    const allowed = Array.isArray(cf.allowedModes) ? cf.allowedModes : [];
+    const canPreserve = !cf.clearMode && allowed.includes('preserve_and_replace');
+    const canAppend = !cf.clearMode && allowed.includes('append');
+    document.getElementById('kbConflictText').textContent = cf.message || '检测到 .webuddy/context.md 存在冲突。';
+    const previewEl = document.getElementById('kbConflictPreview');
+    const toggleBtn = document.getElementById('btnConflictTogglePreview');
+    const previewText = cf.previewTab === 'existing' ? (cf.existingPreview || '') : (cf.resolvedPreview || cf.existingPreview || '');
+    if (previewText) {
+      previewEl.textContent = previewText;
+      previewEl.style.display = 'block';
+    } else {
+      previewEl.style.display = 'none';
+    }
+    if (cf.resolvedPreview && cf.existingPreview) {
+      toggleBtn.style.display = 'inline-block';
+      toggleBtn.textContent = cf.previewTab === 'resolved' ? '查看当前文件' : '查看重建预览';
+    } else {
+      toggleBtn.style.display = 'none';
+    }
+    document.getElementById('btnConflictPreserve').style.display = canPreserve ? 'inline-block' : 'none';
+    document.getElementById('btnConflictAppend').style.display = canAppend ? 'inline-block' : 'none';
+    const backupBtn = document.getElementById('btnConflictBackup');
+    backupBtn.textContent = cf.clearMode ? '备份并清空' : '备份并覆盖';
+    backupBtn.disabled = !!state.kbWriting;
+    document.getElementById('btnConflictPreserve').disabled = !!state.kbWriting;
+    document.getElementById('btnConflictAppend').disabled = !!state.kbWriting;
+    conflictBanner.style.display = 'block';
+  } else {
+    conflictBanner.style.display = 'none';
+  }
 
   const qRaw = document.getElementById('kbSearchInput').value.trim();
   if (!state.kbSnippets.length) {
@@ -1073,6 +1120,7 @@ function renderKBList() {
       sc.missingKeys = sc.missingKeys.filter(x => x !== k);
       sc.unavailableKeys = sc.unavailableKeys.filter(x => x !== k);
       delete sc.missingLabels[k];
+      sc.conflict = null;
       renderKBList();
     };
   });
@@ -1112,6 +1160,7 @@ async function materializeKB(injectSessionId, mode = 'safe', clear = false) {
     });
     const r = res.result;
     sc.lastWritten = r;
+    sc.conflict = null;
     if (clear) {
       alert(r.preservedManual ? '已清空生成区，区块外手写备注已保留。' : '已清空 .webuddy/context.md 生成区。');
     } else {
@@ -1121,8 +1170,22 @@ async function materializeKB(injectSessionId, mode = 'safe', clear = false) {
         (r.injectedSessionId ? '\n已向当前 TUI 注入阅读指令。' : ''));
     }
   } catch (e) {
-    if (e.status === 409 && e.code === 'context_manual_edit_conflict') {
+    if (e.status === 409 && (e.code === 'context_manual_edit_conflict' || e.code === 'append_would_duplicate_markers')) {
+      const data = e.data || {};
+      sc.conflict = {
+        injectSessionId,
+        clearMode: clear,
+        reason: data.reason,
+        message: e.message || '检测到 .webuddy/context.md 存在人工修改',
+        existingPreview: data.existingPreview || '',
+        resolvedPreview: data.resolvedPreview || '',
+        allowedModes: Array.isArray(data.allowedModes) ? data.allowedModes : [],
+        markerCount: data.markerCount || 0,
+        previewTab: data.resolvedPreview ? 'resolved' : 'existing'
+      };
+      renderKBList();
       if (confirm((e.message || '检测到 .webuddy/context.md 存在人工修改') + '\n\n是否先备份原文件再写入？点“取消”将原样保留文件。')) {
+        sc.conflict = null;
         state.kbWriting = false;
         return await materializeKB(injectSessionId, 'backup_and_replace', clear);
       }
@@ -1184,6 +1247,32 @@ document.getElementById('btnClearContext').onclick = () => {
 document.getElementById('btnReloadKB').onclick = () => loadKB({ alsoRefreshCatalog: true });
 document.getElementById('btnRetryMissingKB').onclick = () => loadKB({ alsoRefreshCatalog: true });
 document.getElementById('btnRetryUnavailableKB').onclick = () => loadKB({ alsoRefreshCatalog: true });
+document.getElementById('btnConflictTogglePreview').onclick = () => {
+  const sc = getKbScope(getKbScopeKey(currentWorktree()));
+  if (!sc.conflict) return;
+  sc.conflict.previewTab = sc.conflict.previewTab === 'resolved' ? 'existing' : 'resolved';
+  renderKBList();
+};
+document.getElementById('btnConflictPreserve').onclick = () => {
+  const sc = getKbScope(getKbScopeKey(currentWorktree()));
+  if (!sc.conflict) return;
+  materializeKB(sc.conflict.injectSessionId, 'preserve_and_replace', sc.conflict.clearMode);
+};
+document.getElementById('btnConflictAppend').onclick = () => {
+  const sc = getKbScope(getKbScopeKey(currentWorktree()));
+  if (!sc.conflict) return;
+  materializeKB(sc.conflict.injectSessionId, 'append', sc.conflict.clearMode);
+};
+document.getElementById('btnConflictBackup').onclick = () => {
+  const sc = getKbScope(getKbScopeKey(currentWorktree()));
+  if (!sc.conflict) return;
+  materializeKB(sc.conflict.injectSessionId, 'backup_and_replace', sc.conflict.clearMode);
+};
+document.getElementById('btnConflictCancel').onclick = () => {
+  const sc = getKbScope(getKbScopeKey(currentWorktree()));
+  sc.conflict = null;
+  renderKBList();
+};
 document.getElementById('btnRemoveMissingKB').onclick = () => {
   const sc = getKbScope(getKbScopeKey(currentWorktree()));
   if (!sc.missingKeys.length) return;
@@ -1194,6 +1283,7 @@ document.getElementById('btnRemoveMissingKB').onclick = () => {
   });
   sc.selectedKeys = sc.selectedKeys.filter(k => !drop.has(k));
   sc.missingKeys = [];
+  sc.conflict = null;
   sc.initialized = true;
   renderKBList();
 };

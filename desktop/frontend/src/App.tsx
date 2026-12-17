@@ -64,6 +64,9 @@ export default function App() {
     reason?: string;
     message: string;
     existingPreview?: string;
+    resolvedPreview?: string;
+    allowedModes?: string[];
+    markerCount?: number;
   } | null>(null);
   const [kbClearOpen, setKbClearOpen] = useState(false);
   const kbRequestSeq = useRef(0);
@@ -357,7 +360,7 @@ export default function App() {
 
   const materializeKB = async (
     injectSessionId = '',
-    mode: 'safe' | 'append' | 'backup_and_replace' | 'replace' = 'safe',
+    mode: 'safe' | 'append' | 'preserve_and_replace' | 'backup_and_replace' | 'replace' = 'safe',
     clear = false,
   ) => {
     if (!currentWorktree) {
@@ -437,7 +440,11 @@ export default function App() {
         );
       }
     } catch (e) {
-      if (e instanceof ApiError && e.status === 409 && e.code === 'context_manual_edit_conflict') {
+      if (
+        e instanceof ApiError &&
+        e.status === 409 &&
+        (e.code === 'context_manual_edit_conflict' || e.code === 'append_would_duplicate_markers')
+      ) {
         const data = e.data || {};
         setKbClearOpen(false);
         setKbConflict({
@@ -446,6 +453,9 @@ export default function App() {
           reason: typeof data.reason === 'string' ? data.reason : undefined,
           message: e.message,
           existingPreview: typeof data.existingPreview === 'string' ? data.existingPreview : undefined,
+          resolvedPreview: typeof data.resolvedPreview === 'string' ? data.resolvedPreview : undefined,
+          allowedModes: Array.isArray(data.allowedModes) ? (data.allowedModes as string[]) : undefined,
+          markerCount: typeof data.markerCount === 'number' ? data.markerCount : undefined,
         });
       } else if (
         e instanceof ApiError &&
@@ -888,6 +898,9 @@ export default function App() {
           reason={kbConflict.reason}
           message={kbConflict.message}
           existingPreview={kbConflict.existingPreview}
+          resolvedPreview={kbConflict.resolvedPreview}
+          allowedModes={kbConflict.allowedModes}
+          markerCount={kbConflict.markerCount}
           busy={kbWriting}
           onClose={() => setKbConflict(null)}
           onResolve={resMode => void materializeKB(kbConflict.injectSessionId, resMode, kbConflict.clearMode)}

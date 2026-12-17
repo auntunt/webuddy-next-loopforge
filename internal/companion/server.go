@@ -1141,12 +1141,20 @@ func NewServer(svc *Service) http.Handler {
 		}
 		var confErr *ContextConflictError
 		if errors.As(err, &confErr) {
+			code := firstNonEmptyStr(confErr.Code, "context_manual_edit_conflict")
+			allowed := confErr.AllowedModes
+			if allowed == nil {
+				allowed = []string{}
+			}
 			c.JSON(http.StatusConflict, gin.H{
 				"ok":              false,
-				"code":            "context_manual_edit_conflict",
+				"code":            code,
 				"reason":          confErr.Reason,
 				"error":           confErr.Message,
 				"existingPreview": confErr.ExistingPreview,
+				"resolvedPreview": confErr.ResolvedPreview,
+				"allowedModes":    allowed,
+				"markerCount":     confErr.MarkerCount,
 				"fileModified":    false,
 			})
 			return

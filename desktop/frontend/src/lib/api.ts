@@ -107,7 +107,7 @@ export const companionApi = {
     snippets: ContextSnippet[];
     selectedKeys?: string[];
     verifyCatalog?: boolean;
-    mode?: 'safe' | 'append' | 'backup_and_replace' | 'replace';
+    mode?: 'safe' | 'append' | 'preserve_and_replace' | 'backup_and_replace' | 'replace';
     clear?: boolean;
     injectSessionId?: string;
     extraNote?: string;

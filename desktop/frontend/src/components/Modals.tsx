@@ -263,9 +263,12 @@ interface ContextConflictModalProps {
   reason?: string;
   message: string;
   existingPreview?: string;
+  resolvedPreview?: string;
+  allowedModes?: string[];
+  markerCount?: number;
   busy: boolean;
   onClose: () => void;
-  onResolve: (mode: 'backup_and_replace' | 'append') => void;
+  onResolve: (mode: 'backup_and_replace' | 'append' | 'preserve_and_replace') => void;
 }
 
 export function ContextConflictModal({
@@ -273,23 +276,36 @@ export function ContextConflictModal({
   reason,
   message,
   existingPreview,
+  resolvedPreview,
+  allowedModes,
+  markerCount,
   busy,
   onClose,
   onResolve,
 }: ContextConflictModalProps) {
   const dialog = useRef<HTMLDialogElement>(null);
+  const [previewTab, setPreviewTab] = useState<'existing' | 'resolved'>('existing');
+
   useEffect(() => {
     const el = dialog.current!;
     el.showModal();
     return () => el.close();
   }, []);
 
+  useEffect(() => {
+    setPreviewTab('existing');
+  }, [existingPreview, resolvedPreview]);
+
   const reasonHint =
     reason === 'managed_block_modified'
       ? '生成区块内存在人工改写，自动覆盖会丢失这些修改。'
-      : reason === 'malformed_markers'
-        ? '文件中的 Webuddy 区块标记不完整或重复，已自动保护原文件。'
+      : reason === 'malformed_markers' || reason === 'append_would_duplicate_markers'
+        ? `文件中的 Webuddy 区块标记${markerCount && markerCount > 1 ? `有 ${markerCount} 组重复或` : ''}不完整，已自动保护原文件。`
         : '现有文件包含未标记的本地内容，已自动保护原文件。';
+
+  const canAppend = !clearMode && (allowedModes ? allowedModes.includes('append') : reason === 'unmarked_existing_file');
+  const canPreserve = !clearMode && (allowedModes ? allowedModes.includes('preserve_and_replace') : reason !== 'unmarked_existing_file');
+  const shownPreview = previewTab === 'resolved' && resolvedPreview ? resolvedPreview : existingPreview;
 
   return (
     <dialog
@@ -305,16 +321,46 @@ export function ContextConflictModal({
         无法安全合并现有 .webuddy/context.md
       </h3>
       <p className="mt-2 text-[12px] text-[var(--muted-foreground)]">{message || reasonHint}</p>
-      {existingPreview && (
-        <pre className="my-3 max-h-[34vh] overflow-auto rounded border border-[var(--border)] bg-[var(--background)] p-2.5 font-mono text-[11px] leading-relaxed">
-          {existingPreview}
+      {resolvedPreview && (
+        <div className="mt-2 flex gap-1.5 text-[11px]">
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => setPreviewTab('existing')}
+            className={`rounded border px-2 py-0.5 ${
+              previewTab === 'existing'
+                ? 'border-[var(--primary)] bg-[var(--primary-soft)] font-medium text-[var(--foreground)]'
+                : 'border-[var(--border)] text-[var(--muted-foreground)] hover:bg-[var(--accent)]'
+            }`}
+          >
+            当前文件
+          </button>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => setPreviewTab('resolved')}
+            className={`rounded border px-2 py-0.5 ${
+              previewTab === 'resolved'
+                ? 'border-[var(--primary)] bg-[var(--primary-soft)] font-medium text-[var(--foreground)]'
+                : 'border-[var(--border)] text-[var(--muted-foreground)] hover:bg-[var(--accent)]'
+            }`}
+          >
+            重建后预览
+          </button>
+        </div>
+      )}
+      {shownPreview && (
+        <pre
+          className={`${resolvedPreview ? 'my-2 max-h-[30vh]' : 'my-3 max-h-[34vh]'} overflow-auto rounded border border-[var(--border)] bg-[var(--background)] p-2.5 font-mono text-[11px] leading-relaxed`}
+        >
+          {shownPreview}
         </pre>
       )}
       <div className="mt-3 flex flex-wrap justify-end gap-2">
         <button disabled={busy} className="rounded-md px-3 py-1.5 hover:bg-[var(--accent)]" onClick={onClose}>
           取消（保留原文件）
         </button>
-        {!clearMode && (
+        {canAppend ? (
           <button
             disabled={busy}
             className="rounded-md border border-[var(--border)] px-3 py-1.5 hover:bg-[var(--accent)]"
@@ -322,7 +368,15 @@ export function ContextConflictModal({
           >
             追加到文件末尾
           </button>
-        )}
+        ) : canPreserve ? (
+          <button
+            disabled={busy}
+            className="rounded-md border border-[var(--border)] px-3 py-1.5 hover:bg-[var(--accent)]"
+            onClick={() => onResolve('preserve_and_replace')}
+          >
+            保留人工改动并重建
+          </button>
+        ) : null}
         <button
           disabled={busy}
           className="rounded-md border border-[var(--primary)] bg-[var(--primary)] px-3 py-1.5 font-medium text-[var(--primary-foreground)] hover:brightness-110"
