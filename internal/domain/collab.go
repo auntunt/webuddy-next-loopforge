@@ -20,8 +20,8 @@ type CollabTopic struct {
 	ActiveRunID        string    `json:"activeRunId,omitempty"`
 	ActiveRound        int       `json:"activeRound,omitempty"`
 	ContextVersion     int       `json:"contextVersion,omitempty"`
-	AcceptanceCriteria string    `json:"acceptanceCriteria,omitempty"`
-	VerifyCmd          string    `json:"verifyCmd,omitempty"`
+	AcceptanceCriteria string    `json:"acceptanceCriteria"`
+	VerifyCmd          string    `json:"verifyCmd"`
 	MaxAttempts        int       `json:"maxAttempts,omitempty"`
 	MaxDurationSec     int       `json:"maxDurationSec,omitempty"`
 	Slug               string    `json:"slug"`
@@ -31,7 +31,7 @@ type CollabTopic struct {
 	BaseBranch     string    `json:"baseBranch"`
 	HeadCommitSHA  string    `json:"headCommitSha"`
 	DocRepoPath    string    `json:"docRepoPath"`
-	MetricsJSON    string    `json:"metricsJson,omitempty"`
+	MetricsJSON    string    `json:"metricsJson"`
 	CreatedBy      string    `json:"createdBy"`
 	UpdatedBy      string    `json:"updatedBy"`
 	CreatedAt      time.Time `json:"createdAt"`

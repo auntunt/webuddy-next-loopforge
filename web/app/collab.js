@@ -19,11 +19,35 @@ function collabSafeJSON(raw) {
 const collabIntDefaults = {maxAttempts: 3, maxDurationSec: 1800};
 const collabIntBounds = {maxAttempts: [1, 10], maxDurationSec: [60, 14400]};
 const collabDocFields = ['title', 'status', 'docMarkdown', 'baseBranch', 'headCommitSha', 'repositoryId', 'metricsJson', 'acceptanceCriteria', 'verifyCmd', 'maxAttempts', 'maxDurationSec'];
+const collabClearableSnapshotFields = ['title', 'docMarkdown', 'baseBranch', 'headCommitSha', 'repositoryId', 'acceptanceCriteria', 'verifyCmd', 'metricsJson'];
 const collabFieldLabels = {
   title: '议题标题', status: '议题状态', docMarkdown: '文档正文', baseBranch: '基线分支',
   headCommitSha: '验收 Commit SHA', repositoryId: '仓库 ID', metricsJson: '产物指标 JSON',
   acceptanceCriteria: '验收条件', verifyCmd: '自动验证命令', maxAttempts: '最大轮次', maxDurationSec: '超时（秒）',
 };
+function collabIsFullTopicSnapshot(raw) {
+  return !!raw && typeof raw === 'object' &&
+    Object.prototype.hasOwnProperty.call(raw, 'title') &&
+    Object.prototype.hasOwnProperty.call(raw, 'docMarkdown') &&
+    Object.prototype.hasOwnProperty.call(raw, 'status');
+}
+function collabNormalizeTopicSnapshot(raw) {
+  if (!raw || typeof raw !== 'object') return raw;
+  const out = {...raw};
+  if (!collabIsFullTopicSnapshot(out)) return out;
+  for (const field of collabClearableSnapshotFields) {
+    if (out[field] === undefined || out[field] === null) out[field] = '';
+  }
+  for (const field of Object.keys(collabIntBounds)) {
+    if (out[field] === undefined || out[field] === null) out[field] = 0;
+  }
+  return out;
+}
+function collabApplyTopicSnapshot(target, snapshot) {
+  if (!target || !snapshot || typeof snapshot !== 'object') return target;
+  Object.assign(target, collabNormalizeTopicSnapshot(snapshot));
+  return target;
+}
 function collabNormalizeInt(value, minVal, maxVal) {
   if (value === '' || value === null || value === undefined) return 0;
   const num = typeof value === 'number' ? value : Number(String(value).trim());
@@ -175,11 +199,17 @@ function collabBindDrafts(t, doc, entry) {
       collabPersist();
       if (collabUI.detail?.topic?.id === id) collabUI.detail.remoteConflict = null;
     } else if (collabDraftIsStale(docDrafts[id], t)) {
-      if (collabUI.detail?.topic?.id === id) collabUI.detail.remoteConflict = {...t};
-      docDrafts[id].conflictSeenVersion = Number(t.contextVersion || 0);
-      collabPersist();
-      const syncEl = typeof $ === 'function' ? $('#ctSync') : null;
-      if (syncEl) syncEl.textContent = `文档已被 ${t.updatedBy || '其他协作者'} 更新，请先核对后再保存或启动`;
+      if (!collabHasSubstantiveRemoteChange(docDrafts[id], t)) {
+        collabRebaseStatusOnlyDraft(docDrafts[id], t, doc);
+        collabPersist();
+        if (collabUI.detail?.topic?.id === id) collabUI.detail.remoteConflict = null;
+      } else {
+        if (collabUI.detail?.topic?.id === id) collabUI.detail.remoteConflict = collabNormalizeTopicSnapshot(t);
+        docDrafts[id].conflictSeenVersion = Number(t.contextVersion || 0);
+        collabPersist();
+        const syncEl = typeof $ === 'function' ? $('#ctSync') : null;
+        if (syncEl) syncEl.textContent = `文档已被 ${t.updatedBy || '其他协作者'} 更新，请先核对后再保存或启动`;
+      }
     }
   }
   collabIndicators(t);
@@ -209,13 +239,48 @@ function collabDraftIsStale(draft, serverTopic) {
   }
   return false;
 }
+function collabHasSubstantiveRemoteChange(draft, remote) {
+  if (!draft || !remote) return false;
+  const norm = collabNormalizeTopicSnapshot(remote);
+  const dcv = Number(draft.expectedContextVersion || 0);
+  const rcv = Number(norm.contextVersion || 0);
+  if (dcv > 0 && rcv > 0 && dcv !== rcv) return true;
+  if (!draft.baseFields || typeof draft.baseFields !== 'object') return true;
+  for (const field of collabDocFields) {
+    if (field === 'status') continue;
+    if (!collabIsFullTopicSnapshot(remote) && !Object.prototype.hasOwnProperty.call(remote, field)) continue;
+    const b = collabDraftBaseField(draft, field);
+    if (b === null) return true;
+    const r = collabFormatFieldValue(field, norm[field]);
+    if (b !== r) return true;
+  }
+  return false;
+}
+function collabRebaseStatusOnlyDraft(draft, remote, docForm) {
+  if (!draft || !remote) return;
+  const norm = collabNormalizeTopicSnapshot(remote);
+  const prevBaseStatus = collabDraftBaseField(draft, 'status');
+  if (norm.updatedAt) draft.expectedUpdatedAt = norm.updatedAt;
+  if (Number(norm.contextVersion || 0) > 0) draft.expectedContextVersion = Number(norm.contextVersion);
+  if (norm.status && Object.prototype.hasOwnProperty.call(draft, 'status') && prevBaseStatus !== null && String(draft.status) === prevBaseStatus) {
+    draft.status = norm.status;
+    if (docForm?.elements?.status) docForm.elements.status.value = norm.status;
+  }
+  if (collabIsFullTopicSnapshot(remote)) {
+    draft.baseFields = collabSnapshotBaseFields(norm);
+    draft.baseDocMarkdown = String(norm.docMarkdown ?? '');
+  } else if (draft.baseFields && norm.status) {
+    draft.baseFields = {...draft.baseFields, status: collabFormatFieldValue('status', norm.status)};
+  }
+}
 function collabComputeFieldMerge(draft, remote) {
   const resolved = {};
   const conflicts = [];
   if (!draft || !remote) return {resolved, conflicts};
+  const normRemote = collabNormalizeTopicSnapshot(remote);
   for (const field of collabDocFields) {
     if (!Object.prototype.hasOwnProperty.call(draft, field)) continue;
-    const r = collabFormatFieldValue(field, remote[field]);
+    const r = collabFormatFieldValue(field, normRemote[field]);
     const l = collabFormatFieldValue(field, draft[field]);
     const b = collabDraftBaseField(draft, field);
     if (r === l) { resolved[field] = l; continue; }
@@ -233,35 +298,106 @@ function collabComputeFieldMerge(draft, remote) {
   }
   return {resolved, conflicts};
 }
+function collabDocIncludesRemote(draft, remote) {
+  if (!draft || !remote) return false;
+  if (!Object.prototype.hasOwnProperty.call(draft, 'docMarkdown')) return true;
+  if (!collabFieldDiffers('docMarkdown', draft.docMarkdown, remote)) return true;
+  const norm = s => String(s ?? '').trim().replace(/\s+/g, ' ');
+  const b = collabDraftBaseField(draft, 'docMarkdown');
+  const r = collabFormatFieldValue('docMarkdown', remote.docMarkdown);
+  const l = collabFormatFieldValue('docMarkdown', draft.docMarkdown);
+  if (b !== null && b === r) return true;
+  const dNorm = norm(l);
+  const rNorm = norm(r);
+  if (!rNorm) {
+    return !(b !== null && b !== '' && l === b);
+  }
+  if (dNorm.includes(rNorm)) return true;
+  if (b !== null && b && r.startsWith(b)) {
+    const added = norm(r.slice(b.length));
+    if (added && dNorm.includes(added)) return true;
+  }
+  return false;
+}
 function collabMergedIncludesRemote(draft, remote) {
   if (!draft || !remote) return false;
-  const norm = s => String(s ?? '').trim().replace(/\s+/g, ' ');
+  const normRemote = collabNormalizeTopicSnapshot(remote);
   for (const field of collabDocFields) {
     if (!Object.prototype.hasOwnProperty.call(draft, field)) continue;
-    if (!collabFieldDiffers(field, draft[field], remote)) continue;
-    const b = collabDraftBaseField(draft, field);
-    const r = collabFormatFieldValue(field, remote[field]);
-    const l = collabFormatFieldValue(field, draft[field]);
+    if (!collabFieldDiffers(field, draft[field], normRemote)) continue;
     if (field !== 'docMarkdown') {
+      const b = collabDraftBaseField(draft, field);
+      const r = collabFormatFieldValue(field, normRemote[field]);
       if (b !== null && b === r) continue;
       if (draft.fieldChoices?.[field]) continue;
       return false;
     }
-    if (b !== null && b === r) continue;
-    const dNorm = norm(l);
-    const rNorm = norm(r);
-    if (!rNorm) {
-      if (b !== null && b !== '' && l === b) return false;
-      continue;
-    }
-    if (dNorm.includes(rNorm)) continue;
-    if (b !== null && b && r.startsWith(b)) {
-      const added = norm(r.slice(b.length));
-      if (added && dNorm.includes(added)) continue;
-    }
-    return false;
+    if (!collabDocIncludesRemote(draft, normRemote)) return false;
   }
   return true;
+}
+function collabResolveConflictForSave(id, curTopic, curRemote, {autoMergeDoc = false, requireDocEditedAfterConflict = false, dryRun = false} = {}) {
+  if (!dryRun && curTopic) collabFlushDocMarkdown(curTopic);
+  const draft = id ? docDrafts[id] : null;
+  if (!draft || !curRemote) return {ok: true, changed: false, clean: true, missing: []};
+  const normRemote = collabNormalizeTopicSnapshot(curRemote);
+  if (!collabDirty(draft, normRemote)) {
+    if (!dryRun) {
+      collabRebaseDraftToRemote(id, normRemote, curTopic);
+      delete docDrafts[id];
+      collabPersist();
+    }
+    return {ok: true, changed: false, clean: true, missing: []};
+  }
+  const liveMerge = collabComputeFieldMerge(draft, normRemote);
+  const panel = typeof $ === 'function' ? $('#ctConflictPanel') : null;
+  const chosenValues = {};
+  const missing = [];
+  for (const c of liveMerge.conflicts) {
+    let pick = draft.fieldChoices?.[c.field] || '';
+    if (!pick && typeof panel?.querySelector === 'function') {
+      pick = panel.querySelector(`input[name="ctConflictField_${c.field}"]:checked`)?.value || '';
+    }
+    if (pick === 'local') chosenValues[c.field] = c.local;
+    else if (pick === 'remote') chosenValues[c.field] = c.remote;
+    else if (pick === 'both') chosenValues[c.field] = collabMergeTexts(c.base, c.remote, c.local).text;
+    else missing.push(c);
+  }
+  let keepManualDoc = false;
+  if (!autoMergeDoc && Object.prototype.hasOwnProperty.call(draft, 'docMarkdown')) {
+    const bDoc = collabDraftBaseField(draft, 'docMarkdown');
+    const rDoc = collabFormatFieldValue('docMarkdown', normRemote.docMarkdown);
+    const lDoc = collabFormatFieldValue('docMarkdown', draft.docMarkdown);
+    const docDiverged = rDoc !== lDoc && !(bDoc !== null && (bDoc === rDoc || bDoc === lDoc));
+    if (docDiverged) {
+      if ((requireDocEditedAfterConflict && !draft.editedAfterConflict) || !collabDocIncludesRemote(draft, normRemote)) {
+        return {ok: false, reason: 'doc_unmerged', missing};
+      }
+      keepManualDoc = true;
+    }
+  }
+  if (missing.length > 0) {
+    return {ok: false, reason: 'missing_field_choice', missing};
+  }
+  const clean = liveMerge.resolved._docMarkdownClean !== false;
+  if (dryRun) return {ok: true, changed: true, clean, missing: []};
+  const docForm = typeof $ === 'function' ? $('#ctDoc') : null;
+  const finalValues = {...liveMerge.resolved, ...chosenValues};
+  if (keepManualDoc) finalValues.docMarkdown = collabFormatFieldValue('docMarkdown', draft.docMarkdown);
+  for (const [field, val] of Object.entries(finalValues)) {
+    if (field === '_docMarkdownClean') continue;
+    draft[field] = val;
+    if (field === 'docMarkdown' && typeof $ === 'function' && $('#ctMarkdown')) $('#ctMarkdown').value = val;
+    if (docForm?.elements?.[field]) docForm.elements[field].value = collabFormatFieldValue(field, val);
+  }
+  collabRebaseDraftToRemote(id, normRemote, curTopic);
+  return {ok: true, changed: true, clean, missing: []};
+}
+function collabConflictBlockMessage(res, actionLabel) {
+  if (res?.reason === 'missing_field_choice' && res.missing?.length) {
+    return `请先为「${res.missing.map(c => c.label).join('、')}」选择保留方案后再${actionLabel}`;
+  }
+  return `文档已被其他协作者更新，已保留你的本地草稿且未${actionLabel}，请先在上方冲突面板核对并合并后再重试`;
 }
 function collabMergeTexts(baseText, remoteText, localText) {
   const hasBase = baseText !== null && baseText !== undefined;
@@ -285,20 +421,21 @@ function collabMergeTexts(baseText, remoteText, localText) {
 }
 function collabRebaseDraftToRemote(id, remote, t) {
   if (!id || !remote) return;
+  const normRemote = collabNormalizeTopicSnapshot(remote);
   const draft = docDrafts[id];
   if (draft) {
-    draft.expectedUpdatedAt = remote.updatedAt;
-    if (Number(remote.contextVersion || 0) > 0) draft.expectedContextVersion = Number(remote.contextVersion);
-    draft.baseDocMarkdown = String(remote.docMarkdown ?? '');
-    draft.baseFields = collabSnapshotBaseFields(remote);
+    draft.expectedUpdatedAt = normRemote.updatedAt;
+    if (Number(normRemote.contextVersion || 0) > 0) draft.expectedContextVersion = Number(normRemote.contextVersion);
+    draft.baseDocMarkdown = String(normRemote.docMarkdown ?? '');
+    draft.baseFields = collabSnapshotBaseFields(normRemote);
     delete draft.fieldChoices;
     delete draft.editedAfterConflict;
     delete draft.conflictSeenVersion;
     docDrafts[id] = collabNormalizeDocDraft(draft);
   }
-  if (t && t.id === id) Object.assign(t, remote);
+  if (t && t.id === id) collabApplyTopicSnapshot(t, normRemote);
   if (collabUI.detail?.topic?.id === id) {
-    Object.assign(collabUI.detail.topic, remote);
+    collabApplyTopicSnapshot(collabUI.detail.topic, normRemote);
     collabUI.detail.remoteConflict = null;
   }
   collabPersist();
@@ -401,35 +538,13 @@ function collabRenderConflictPanel(t) {
     const curTopic = collabUI.detail?.topic?.id === id ? collabUI.detail.topic : t;
     const curRemote = collabUI.detail?.topic?.id === id ? collabUI.detail.remoteConflict : null;
     if (!curRemote) return;
-    collabFlushDocMarkdown(curTopic);
-    const curDraft = docDrafts[id];
-    if (!curDraft) return;
-    const liveMerge = collabComputeFieldMerge(curDraft, curRemote);
-    const chosenValues = {};
-    for (const c of liveMerge.conflicts) {
-      let pick = curDraft.fieldChoices?.[c.field] || '';
-      if (!pick && typeof panel.querySelector === 'function') {
-        pick = panel.querySelector(`input[name="ctConflictField_${c.field}"]:checked`)?.value || '';
-      }
-      if (!pick) {
-        toast(`请先为「${c.label}」选择保留我的还是采用远端后再合并保存`);
-        return;
-      }
-      if (pick === 'local') chosenValues[c.field] = c.local;
-      else if (pick === 'remote') chosenValues[c.field] = c.remote;
-      else if (pick === 'both') chosenValues[c.field] = collabMergeTexts(c.base, c.remote, c.local).text;
-    }
     mergeBtn.disabled = true;
     try {
-      const clean = liveMerge.resolved._docMarkdownClean !== false;
-      const docForm = typeof $ === 'function' ? $('#ctDoc') : null;
-      for (const [field, val] of Object.entries({...liveMerge.resolved, ...chosenValues})) {
-        if (field === '_docMarkdownClean') continue;
-        curDraft[field] = val;
-        if (field === 'docMarkdown' && typeof $ === 'function' && $('#ctMarkdown')) $('#ctMarkdown').value = val;
-        if (docForm?.elements?.[field]) docForm.elements[field].value = collabFormatFieldValue(field, val);
+      const res = collabResolveConflictForSave(id, curTopic, curRemote, {autoMergeDoc: true});
+      if (!res.ok) {
+        toast(collabConflictBlockMessage(res, '合并保存'));
+        return;
       }
-      collabRebaseDraftToRemote(id, curRemote, curTopic);
       await collabSave(curTopic);
       if (docDrafts[id] && !collabDirty(docDrafts[id], curTopic)) {
         delete docDrafts[id];
@@ -439,10 +554,10 @@ function collabRenderConflictPanel(t) {
         collabRender();
         if (!docDrafts[id]) $('#ctSaveState').textContent = '已保存';
       }
-      toast(clean ? '已合并双方修改并保存' : '已将双方内容合并并保存，请确认顺序与细节');
+      toast(res.clean ? '已合并双方修改并保存' : '已将双方内容合并并保存，请确认顺序与细节');
     } catch (err) {
       if (err?.code === 'topic_conflict' || err?.status === 409) {
-        if (err?.body?.current && collabUI.detail?.topic?.id === id) collabUI.detail.remoteConflict = err.body.current;
+        if (err?.body?.current && collabUI.detail?.topic?.id === id) collabUI.detail.remoteConflict = collabNormalizeTopicSnapshot(err.body.current);
         await collabRefreshCards(id);
         collabRenderConflictPanel(curTopic);
       }
@@ -468,11 +583,12 @@ function collabRenderConflictPanel(t) {
     const curRemote = collabUI.detail?.topic?.id === id ? collabUI.detail.remoteConflict : null;
     if (!curRemote) return;
     const ver = Number(curRemote.contextVersion || remVer);
+    const normRemote = collabNormalizeTopicSnapshot(curRemote);
     delete docDrafts[id];
     collabPersist();
-    Object.assign(curTopic, curRemote);
+    collabApplyTopicSnapshot(curTopic, normRemote);
     if (collabUI.detail?.topic?.id === id) {
-      Object.assign(collabUI.detail.topic, curRemote);
+      collabApplyTopicSnapshot(collabUI.detail.topic, normRemote);
       collabUI.detail.remoteConflict = null;
     }
     panel._conflictStructKey = '';
@@ -524,12 +640,10 @@ async function collabSaveBeforeAccept(d, {actionLabel = '启动执行', retryLab
   collabFlushDocMarkdown(t);
   if (collabUI.detail?.remoteConflict) {
     const rc = collabUI.detail.remoteConflict;
-    const draft = docDrafts[t.id];
-    if (draft?.editedAfterConflict && collabMergedIncludesRemote(draft, rc)) {
-      collabRebaseDraftToRemote(t.id, rc, t);
-    } else {
+    const res = collabResolveConflictForSave(t.id, t, rc, {autoMergeDoc: false, requireDocEditedAfterConflict: true});
+    if (!res.ok) {
       collabRenderConflictPanel(t);
-      toast(`文档已被其他协作者更新，已保留你的本地草稿且未${actionLabel}，请核对后重试`);
+      toast(collabConflictBlockMessage(res, actionLabel));
       return false;
     }
   }
@@ -537,7 +651,7 @@ async function collabSaveBeforeAccept(d, {actionLabel = '启动执行', retryLab
     await collabSave(t);
   } catch (err) {
     if (err?.code === 'topic_conflict' || err?.status === 409) {
-      if (err?.body?.current && collabUI.detail?.topic?.id === t.id) collabUI.detail.remoteConflict = err.body.current;
+      if (err?.body?.current && collabUI.detail?.topic?.id === t.id) collabUI.detail.remoteConflict = collabNormalizeTopicSnapshot(err.body.current);
       await collabRefreshCards(t.id);
       collabRenderConflictPanel(t);
       toast(`文档已被其他协作者更新，已保留你的本地草稿且未${actionLabel}，请核对后重试`);
@@ -571,23 +685,24 @@ async function collabSave(t) {
     friendly.body = err?.body;
     throw friendly;
   }
+  const normSaved = collabNormalizeTopicSnapshot(saved);
   // A later keystroke belongs to the next save, even if this topic is no longer visible.
   if (docDrafts[t.id] === draft) delete docDrafts[t.id];
   else if (docDrafts[t.id]) {
-    docDrafts[t.id].expectedUpdatedAt = saved.updatedAt;
-    if (saved.contextVersion > 0) docDrafts[t.id].expectedContextVersion = saved.contextVersion;
-    docDrafts[t.id].baseDocMarkdown = String(saved.docMarkdown ?? '');
-    docDrafts[t.id].baseFields = collabSnapshotBaseFields(saved);
+    docDrafts[t.id].expectedUpdatedAt = normSaved.updatedAt;
+    if (normSaved.contextVersion > 0) docDrafts[t.id].expectedContextVersion = normSaved.contextVersion;
+    docDrafts[t.id].baseDocMarkdown = String(normSaved.docMarkdown ?? '');
+    docDrafts[t.id].baseFields = collabSnapshotBaseFields(normSaved);
     delete docDrafts[t.id].fieldChoices;
     delete docDrafts[t.id].editedAfterConflict;
     delete docDrafts[t.id].conflictSeenVersion;
   }
   collabPersist();
-  Object.assign(t, saved);
+  collabApplyTopicSnapshot(t, normSaved);
   const row = collabUI.topics.find(x => x.id === t.id);
-  if (row) Object.assign(row, saved);
+  if (row) collabApplyTopicSnapshot(row, normSaved);
   if (collabUI.detail?.topic.id === t.id) {
-    Object.assign(collabUI.detail.topic, saved);
+    collabApplyTopicSnapshot(collabUI.detail.topic, normSaved);
     collabUI.detail.remoteConflict = null;
   }
 }
@@ -1212,12 +1327,10 @@ function collabRender() {
       collabFlushDocMarkdown(t);
       const rc = collabUI.detail?.topic === t ? collabUI.detail?.remoteConflict : null;
       if (rc) {
-        const draft = docDrafts[t.id];
-        if (draft && collabMergedIncludesRemote(draft, rc)) {
-          collabRebaseDraftToRemote(t.id, rc, t);
-        } else {
+        const res = collabResolveConflictForSave(t.id, t, rc, {autoMergeDoc: false, requireDocEditedAfterConflict: false});
+        if (!res.ok) {
           collabRenderConflictPanel(t);
-          throw new Error('文档已被其他协作者更新，请先在上方冲突面板核对并合并后再保存');
+          throw new Error(collabConflictBlockMessage(res, '保存'));
         }
       }
       await collabSave(t);
@@ -1226,7 +1339,7 @@ function collabRender() {
       if (!docDrafts[t.id]) $('#ctSaveState').textContent = '已保存';
     } catch (err) {
       if (err?.code === 'topic_conflict' || err?.status === 409) {
-        if (err?.body?.current && collabUI.detail?.topic?.id === t.id) collabUI.detail.remoteConflict = err.body.current;
+        if (err?.body?.current && collabUI.detail?.topic?.id === t.id) collabUI.detail.remoteConflict = collabNormalizeTopicSnapshot(err.body.current);
         await collabRefreshCards(t.id);
         collabRenderConflictPanel(t);
       }
@@ -1339,10 +1452,13 @@ async function collabRefreshCards(topicId, background = false) {
       (background && (document.hidden || !collabUI.stopPoll))) return;
   // Sync newer server topic when there is no unsaved local doc draft; preserve
   // dirty drafts and surface real conflicts instead of silently mixing versions.
-  const remoteChanged = fresh.topic && (
-    fresh.topic.updatedAt !== current.topic.updatedAt ||
-    (fresh.topic.contextVersion || 0) !== (current.topic.contextVersion || 0) ||
-    fresh.topic.docMarkdown !== current.topic.docMarkdown
+  const isFullFresh = collabIsFullTopicSnapshot(fresh.topic);
+  const freshTopic = fresh.topic ? collabNormalizeTopicSnapshot(fresh.topic) : null;
+  const remoteChanged = freshTopic && (
+    freshTopic.updatedAt !== current.topic.updatedAt ||
+    (freshTopic.contextVersion || 0) !== (current.topic.contextVersion || 0) ||
+    freshTopic.docMarkdown !== current.topic.docMarkdown ||
+    (isFullFresh && collabDocFields.some(f => f !== 'status' && collabFieldDiffers(f, freshTopic[f], current.topic)))
   );
   if (remoteChanged) {
     const hasDirtyDoc = collabDirty(docDrafts[topicId], current.topic);
@@ -1357,13 +1473,13 @@ async function collabRefreshCards(topicId, background = false) {
       // Atomically update memory version and visible DOM values together so expectedUpdatedAt
       // can never diverge from the visible text; preserve cursor/selection when focused.
       delete docDrafts[topicId];
-      Object.assign(current.topic, fresh.topic);
+      collabApplyTopicSnapshot(current.topic, freshTopic);
       current.remoteConflict = null;
       if (docForm?.elements) {
         for (const field of collabDocFields) {
           const el = docForm.elements[field];
-          if (!el || fresh.topic[field] === undefined) continue;
-          const nextVal = collabFormatFieldValue(field, fresh.topic[field]);
+          if (!el || (!isFullFresh && freshTopic[field] === undefined)) continue;
+          const nextVal = collabFormatFieldValue(field, current.topic[field]);
           if (String(el.value ?? '') === nextVal) continue;
           const isFocusedEl = focusedInDoc && active === el && typeof el.selectionStart === 'number';
           const selStart = isFocusedEl ? el.selectionStart : null;
@@ -1378,17 +1494,24 @@ async function collabRefreshCards(topicId, background = false) {
       }
       const statusPill = $('.ct-pill-status');
       if (statusPill) statusPill.textContent = ({draft:'草稿',active:'进行中',resolved:'已解决'})[current.topic.status] || current.topic.status;
+    } else if (hasDirtyDoc && !collabHasSubstantiveRemoteChange(docDrafts[topicId], freshTopic)) {
+      collabRebaseStatusOnlyDraft(docDrafts[topicId], freshTopic, docForm);
+      collabApplyTopicSnapshot(current.topic, freshTopic);
+      current.remoteConflict = null;
+      collabPersist();
+      const statusPill = typeof $ === 'function' ? $('.ct-pill-status') : null;
+      if (statusPill) statusPill.textContent = ({draft:'草稿',active:'进行中',resolved:'已解决'})[current.topic.status] || current.topic.status;
     } else {
-      current.remoteConflict = fresh.topic;
+      current.remoteConflict = freshTopic;
       if (docDrafts[topicId]) {
-        docDrafts[topicId].conflictSeenVersion = Number(fresh.topic.contextVersion || 0);
+        docDrafts[topicId].conflictSeenVersion = Number(freshTopic.contextVersion || 0);
         collabPersist();
       }
     }
-  } else if (fresh.topic) {
+  } else if (freshTopic) {
     // Keep server continuity metadata (status, linkedIssueId, executorDevice, activeRound) fresh.
     for (const k of ['status','linkedIssueId','executorDeviceId','executorDeviceName','executorTool','activeRunId','activeRound','contextVersion']) {
-      if (fresh.topic[k] !== undefined) current.topic[k] = fresh.topic[k];
+      if (freshTopic[k] !== undefined) current.topic[k] = freshTopic[k];
     }
     const statusPill = typeof $ === 'function' ? $('.ct-pill-status') : null;
     if (statusPill) statusPill.textContent = ({draft:'草稿',active:'进行中',resolved:'已解决'})[current.topic.status] || current.topic.status;
@@ -1658,7 +1781,12 @@ async function collabStart(t, overrideDeviceId = '') {
   start.dataset.busy = '1';
   start.disabled = save.disabled = true;
   try {
-    await collabSave(t);
+    if (collabUI.detail?.remoteConflict) {
+      const savedOk = await collabSaveBeforeAccept(collabUI.detail, {actionLabel: '开始处理', retryLabel: '开始处理'});
+      if (!savedOk) return;
+    } else {
+      await collabSave(t);
+    }
     if (collabUI.detail?.topic !== t) return;
     collabIndicators(t);
     if (collabDirty(docDrafts[t.id], t)) throw new Error('保存期间文档有新修改，请再次开始处理');
@@ -2213,23 +2341,38 @@ function collabResultHTML(d, {candidate:c, ai, receipt, questions, accepted, has
   else if (incomplete) acceptLabel = '证据待补齐';
   else if (accepted && hasNextStage) acceptLabel = '记录下一环境验收';
   else if (accepted) acceptLabel = d.topic.status === 'resolved' ? '已确认完成' : '标记已解决';
+  const expectedRaw = d.sheet?.deliverableContract?.expectedFiles || c?.expectedFiles || d.run?.expectedFiles || [];
+  const expectedSet = new Set((Array.isArray(expectedRaw) ? expectedRaw : []).map(x => String(x || '').trim().toLowerCase().split('/').pop()).filter(Boolean));
+  const renderArtifact = a => {
+    if (typeof a === 'string') return `<p>产物 <code>${esc(a)}</code></p>`;
+    const label = a.path || a.name || a.url || '产物';
+    const rawUrl = typeof a.url === 'string' && a.url.startsWith('/') && !a.url.startsWith('//') ? a.url : '';
+    const viewUrl = rawUrl ? rawUrl + (rawUrl.includes('?') ? '&' : '?') + 'inline=1' : '';
+    const metaTxt = [a.change, a.evidence].filter(Boolean).join(' · ');
+    const preview = a.preview ? `<details class="ct-artifact-preview-box"><summary>预览内容 / 差异</summary><pre class="ct-artifact-preview">${esc(a.preview)}</pre></details>` : '';
+    return `<div class="ct-artifact-row"><p>产物 ${viewUrl ? `<a href="${esc(viewUrl)}" target="_blank" rel="noopener"><code>${esc(label)}</code></a> <a href="${esc(rawUrl)}" download>下载</a>` : `<code>${esc(label)}</code>`}${metaTxt ? ` <span class="ct-muted">（${esc(metaTxt)}）</span>` : ''}</p>${preview}</div>`;
+  };
+  const rankedObjects = artifacts
+    .map((a, idx) => ({a, idx}))
+    .filter(x => typeof x.a === 'object' && x.a !== null)
+    .sort((x, y) => {
+      const nameOf = it => String(it.path || it.name || '').trim().toLowerCase().split('/').pop();
+      const rank = it => (expectedSet.has(nameOf(it)) ? 0 : 1) * 2 + (typeof it.url === 'string' && it.url.startsWith('/') && !it.url.startsWith('//') ? 0 : 1);
+      return rank(x.a) - rank(y.a) || x.idx - y.idx;
+    });
+  const primaryIdx = new Set(rankedObjects.slice(0, 3).map(x => x.idx));
+  const primaryArtifacts = rankedObjects.slice(0, 3).map(x => x.a);
+  const extraArtifacts = artifacts.filter((_, idx) => !primaryIdx.has(idx));
   return `<article class="ct-card" style="overflow-wrap:anywhere">
     <h2>结果交付卡 · ${esc(c?.versionLabel || 'AI 会话')} · ${verified}</h2>
     <p>${esc(c?.evidenceSummary || ai?.summary || ai?.bodyMarkdown || '查看时间线中的完整记录')}</p>
+    ${primaryArtifacts.length ? `<div class="ct-primary-artifacts">${primaryArtifacts.map(renderArtifact).join('')}</div>` : ''}
     ${rulesUsed.length ? `<details><summary>本轮已采用 ${rulesUsed.length} 条已批准规则（点击展开来源）</summary><ul>${rulesUsed.map(r => `<li><code>${esc(r.id)}@v${r.version || 1}</code> ${esc(r.title)}${r.approvedBy ? ' · 审批人：' + esc(r.approvedBy) : ''}</li>`).join('')}</ul></details>` : ''}
     ${nextRules.length ? `<details><summary>另有 ${nextRules.length} 条新增普通规则（生效于下次）</summary><ul>${nextRules.map(r => `<li><code>${esc(r.id)}@v${r.version || 1}</code> ${esc(r.title)}${r.approvedBy ? ' · 审批人：' + esc(r.approvedBy) : ''}</li>`).join('')}</ul></details>` : ''}
     <details><summary>查看产物与技术细节</summary>
       ${ref ? `<p>版本 <code>${esc(ref)}</code></p>` : ''}
       ${d.topic.baseBranch ? `<p>基线分支 <code>${esc(d.topic.baseBranch)}</code></p>` : ''}
-      ${artifacts.map(a => {
-        if (typeof a === 'string') return `<p>产物 <code>${esc(a)}</code></p>`;
-        const label = a.path || a.name || a.url || '产物';
-        const rawUrl = typeof a.url === 'string' && a.url.startsWith('/') && !a.url.startsWith('//') ? a.url : '';
-        const viewUrl = rawUrl ? rawUrl + (rawUrl.includes('?') ? '&' : '?') + 'inline=1' : '';
-        const metaTxt = [a.change, a.evidence].filter(Boolean).join(' · ');
-        const preview = a.preview ? `<details class="ct-artifact-preview-box"><summary>预览内容 / 差异</summary><pre class="ct-artifact-preview">${esc(a.preview)}</pre></details>` : '';
-        return `<div class="ct-artifact-row"><p>产物 ${viewUrl ? `<a href="${esc(viewUrl)}" target="_blank" rel="noopener"><code>${esc(label)}</code></a> <a href="${esc(rawUrl)}" download>下载</a>` : `<code>${esc(label)}</code>`}${metaTxt ? ` <span class="ct-muted">（${esc(metaTxt)}）</span>` : ''}</p>${preview}</div>`;
-      }).join('')}
+      ${extraArtifacts.map(renderArtifact).join('')}
       ${(c?.checks || []).map(ck => `<p>验证：${esc(ck.name)} · ${esc(ck.status)}</p>`).join('')}
     </details>
     ${ai ? '<button type="button" data-session>查看 AI 会话</button>' : ''}
@@ -2382,7 +2525,7 @@ function collabRenderDevicePicker(d, progress) {
         }
         d.devicePrompt = null;
         if (res?.takeoverRequest) d.takeoverRequest = res.takeoverRequest;
-        if (res?.topic) Object.assign(d.topic, res.topic);
+        if (res?.topic) collabApplyTopicSnapshot(d.topic, res.topic);
         fetch('http://127.0.0.1:17390/api/collab/commands/poll', {method:'POST', credentials:'omit', redirect:'error', signal:AbortSignal.timeout(1500)}).catch(() => null);
         toast(`已接手并交给 ${res?.targetDeviceName || '你的执行设备'}，可关闭网页`);
         await collabRefreshCards(d.topic.id);
@@ -2704,18 +2847,20 @@ function collabRenderProgress() {
     }
     const form = $('#ctFollow');
     if (!followUps[t.id]) {
-      followUps[t.id] = {
-        candidateId: candidate?.id,
-        parentEntryId: candidate?.id || ai?.id || receipt?.id || '',
-        expectedRound: Number(candidate?.round || curDetail.topic?.activeRound || 0),
-        text: '',
-        requestId: collabRequestId(),
-      };
+      followUps[t.id] = collabNewFollowDraft(curDetail, curProgress, '');
+      collabPersist();
+    } else if (collabIsFollowDraftStale(followUps[t.id], curProgress?.candidate)) {
+      const prev = followUps[t.id];
+      const oldLbl = collabFollowDraftVersionLabel(prev, curDetail);
+      followUps[t.id] = collabNewFollowDraft(curDetail, curProgress, '', {text: prev.text, label: oldLbl});
+      if (form?.elements?.text) form.elements.text.value = '';
       collabPersist();
     }
-    collabUpdateFollowButton(curDetail.topic);
-    form.hidden = false;
-    form.elements.text.focus();
+    collabSyncFollowUpForm(curDetail.topic, curProgress);
+    if (form) {
+      form.hidden = false;
+      form.elements?.text?.focus?.();
+    }
   };
 }
 async function collabSetStatus(t, status) {
@@ -2732,7 +2877,7 @@ function collabApplyStatus(t, saved, status) {
     draft.expectedUpdatedAt = saved.updatedAt;
     collabPersist();
   }
-  Object.assign(t, saved);
+  collabApplyTopicSnapshot(t, saved);
   const row = collabUI.topics.find(x => x.id === t.id);
   if (row) row.status = status;
   if (collabUI.detail?.topic === t) {
@@ -2811,6 +2956,42 @@ function collabAcceptedActor(d, progress) {
   }
   return String(d?.lastFollowResolved?.acceptedBy || '').trim();
 }
+function collabIsFollowDraftStale(draft, candidate) {
+  if (!draft || !candidate?.id) return false;
+  if (draft.candidateId && draft.candidateId !== candidate.id) return true;
+  const dr = Number(draft.expectedRound || 0);
+  const cr = Number(candidate.round || 0);
+  return dr > 0 && cr > 0 && dr < cr;
+}
+function collabFollowDraftVersionLabel(draft, detail) {
+  if (draft?.candidateLabel) return draft.candidateLabel;
+  if (draft?.candidateId && Array.isArray(detail?.sheet?.candidates)) {
+    const hit = detail.sheet.candidates.find(x => x.id === draft.candidateId);
+    if (hit?.versionLabel) return hit.versionLabel;
+  }
+  return '旧版本';
+}
+function collabNewFollowDraft(detail, progress, text = '', previousDraft = null) {
+  const cand = progress?.candidate || null;
+  const ai = progress?.ai || null;
+  const receipt = progress?.receipt || null;
+  const out = {
+    candidateId: cand?.id,
+    candidateLabel: cand?.versionLabel || '',
+    parentEntryId: cand?.id || ai?.id || receipt?.id || '',
+    expectedRound: Number(cand?.round || detail?.topic?.activeRound || 0),
+    text,
+    requestId: collabRequestId(),
+  };
+  if (previousDraft && String(previousDraft.text || '').trim()) {
+    out.previousDraft = {text: String(previousDraft.text), label: String(previousDraft.label || '旧版本')};
+  }
+  return out;
+}
+function collabNextVersionLabel(verLabel) {
+  const m = String(verLabel || '').match(/^V(\d+)$/i);
+  return m ? `V${Number(m[1]) + 1}` : '下一版';
+}
 function collabSyncFollowUpForm(t, progress) {
   const id = t?.id;
   if (!id) return;
@@ -2820,6 +3001,7 @@ function collabSyncFollowUpForm(t, progress) {
   const prog = progress || (detail ? collabProgress(detail) : null);
   const resolved = collabIsFinallyResolved(t, prog);
   const draft = followUps[id];
+  const esc = escapeHTML;
   if (resolved) {
     if (form) form.hidden = true;
     const text = String(draft?.text || '');
@@ -2831,11 +3013,10 @@ function collabSyncFollowUpForm(t, progress) {
     const verLabel = prog?.candidate?.versionLabel || detail?.lastFollowResolved?.versionLabel || '当前版本';
     const actor = collabAcceptedActor(detail, prog);
     const title = actor ? `${verLabel} 已由 ${actor} 签收完成` : `${verLabel} 已验收完成`;
-    const key = JSON.stringify([id, title, text]);
+    const key = JSON.stringify(['resolved', id, title, text]);
     notice.hidden = false;
     if (notice.renderKey === key) return;
     notice.renderKey = key;
-    const esc = escapeHTML;
     notice.innerHTML = `<div class="ct-card ct-device-card" role="status">
       <strong>${esc(title)}</strong>
       <p class="ct-muted">原返修草稿已保留，不会自动重开或覆盖已签收结果；如需继续修改，请明确选择「新开一轮」。</p>
@@ -2851,10 +3032,35 @@ function collabSyncFollowUpForm(t, progress) {
       const curDraft = followUps[id];
       const reason = String(curDraft?.text || '').trim();
       if (!reason) return;
-      if (typeof afConfirm === 'function' && !(await afConfirm(`确认基于已保留的返修草稿，为「${t.title || '当前议题'}」新开一轮执行？`))) return;
+      let curTopic = collabUI.detail?.topic?.id === id ? collabUI.detail.topic : t;
+      collabFlushDocMarkdown(curTopic);
+      const curRemote = collabUI.detail?.topic?.id === id ? collabUI.detail.remoteConflict : null;
+      if (curRemote && docDrafts[id] && collabDirty(docDrafts[id], curRemote)) {
+        if (!collabHasSubstantiveRemoteChange(docDrafts[id], curRemote)) {
+          collabRebaseStatusOnlyDraft(docDrafts[id], curRemote, typeof $ === 'function' ? $('#ctDoc') : null);
+          collabApplyTopicSnapshot(curTopic, curRemote);
+          if (collabUI.detail?.topic?.id === id) collabUI.detail.remoteConflict = null;
+          collabPersist();
+        } else {
+          const check = collabResolveConflictForSave(id, curTopic, curRemote, {autoMergeDoc: false, requireDocEditedAfterConflict: true, dryRun: true});
+          if (!check.ok) {
+            collabRenderConflictPanel(curTopic);
+            const panel = typeof $ === 'function' ? $('#ctConflictPanel') : null;
+            panel?.scrollIntoView?.();
+            toast(collabConflictBlockMessage(check, '新开一轮'));
+            return;
+          }
+        }
+      }
+      const hasDocEdits = collabDirty(docDrafts[id], curTopic) || !!(collabUI.detail?.topic?.id === id && collabUI.detail.remoteConflict);
+      const nextVer = collabNextVersionLabel(verLabel);
+      const confirmMsg = hasDocEdits
+        ? `将保留已签收的 ${verLabel}，带上你的本地文档修改与返修草稿开启 ${nextVer}，确认继续？`
+        : `将保留已签收的 ${verLabel}，基于已保留的返修草稿为「${curTopic.title || '当前议题'}」新开一轮（${nextVer}），确认继续？`;
+      if (typeof afConfirm === 'function' && !(await afConfirm(confirmMsg))) return;
       reopenBtn.disabled = true;
       try {
-        let curTopic = collabUI.detail?.topic?.id === id ? collabUI.detail.topic : t;
+        curTopic = collabUI.detail?.topic?.id === id ? collabUI.detail.topic : t;
         collabFlushDocMarkdown(curTopic);
         if (collabDirty(docDrafts[id], curTopic) || (collabUI.detail?.topic?.id === id && collabUI.detail?.remoteConflict)) {
           const ok = await collabSaveBeforeAccept(collabUI.detail?.topic?.id === id ? collabUI.detail : {topic: curTopic}, {actionLabel: '新开一轮', retryLabel: '带上草稿新开一轮'});
@@ -2897,7 +3103,96 @@ function collabSyncFollowUpForm(t, progress) {
     return;
   }
   if (detail) detail.lastFollowResolved = null;
-  if (notice && (!notice.hidden || notice.innerHTML)) {
+  const curCand = prog?.candidate || null;
+  const curVerLabel = curCand?.versionLabel || '当前版本';
+  if (collabIsFollowDraftStale(draft, curCand)) {
+    const oldText = String(draft.text || '');
+    if (!oldText.trim()) {
+      delete followUps[id];
+      collabPersist();
+      if (form) form.hidden = true;
+      if (notice && (!notice.hidden || notice.innerHTML)) { notice.hidden = true; notice.innerHTML = ''; notice.renderKey = ''; }
+      return;
+    }
+    if (form) {
+      form.hidden = true;
+      if (form.elements?.text && form.elements.text.value !== oldText) form.elements.text.value = oldText;
+    }
+    if (!notice) return;
+    const oldVerLabel = collabFollowDraftVersionLabel(draft, detail);
+    const key = JSON.stringify(['stale', id, oldVerLabel, curVerLabel, oldText]);
+    notice.hidden = false;
+    if (notice.renderKey === key) return;
+    notice.renderKey = key;
+    notice.innerHTML = `<div class="ct-card ct-device-card" role="status">
+      <strong>你有一份针对 ${esc(oldVerLabel)} 的未发送意见</strong>
+      <p class="ct-muted">当前最新交付已更新为 ${esc(curVerLabel)}，原草稿已保留且不会自动发送。请选择将其带到 ${esc(curVerLabel)} 修改，或针对 ${esc(curVerLabel)} 重新编写。</p>
+      <pre style="white-space:pre-wrap;margin:6px 0;padding:8px;border:1px solid var(--border,rgba(128,128,128,.25));border-radius:6px;max-height:140px;overflow:auto">${esc(oldText)}</pre>
+      <div class="ct-card-actions">
+        <button type="button" class="ct-btn-primary" id="ctFollowCarryOver">带到 ${esc(curVerLabel)} 修改</button>
+        <button type="button" id="ctFollowRewrite">重新写</button>
+      </div>
+    </div>`;
+    const carryBtn = notice.querySelector?.('#ctFollowCarryOver');
+    if (carryBtn) carryBtn.onclick = () => {
+      const curD = collabUI.detail?.topic?.id === id ? collabUI.detail : detail;
+      const curP = curD ? collabProgress(curD) : prog;
+      const txt = String(followUps[id]?.text ?? oldText);
+      followUps[id] = collabNewFollowDraft(curD, curP, txt);
+      collabPersist();
+      if (form?.elements?.text) form.elements.text.value = txt;
+      collabSyncFollowUpForm(curD?.topic || t, curP);
+      collabIndicators(curD?.topic || t);
+      form?.elements?.text?.focus?.();
+    };
+    const rewriteBtn = notice.querySelector?.('#ctFollowRewrite');
+    if (rewriteBtn) rewriteBtn.onclick = () => {
+      const curD = collabUI.detail?.topic?.id === id ? collabUI.detail : detail;
+      const curP = curD ? collabProgress(curD) : prog;
+      followUps[id] = collabNewFollowDraft(curD, curP, '');
+      collabPersist();
+      if (form?.elements?.text) form.elements.text.value = '';
+      collabSyncFollowUpForm(curD?.topic || t, curP);
+      collabIndicators(curD?.topic || t);
+      form?.elements?.text?.focus?.();
+    };
+    return;
+  }
+  if (draft?.previousDraft?.text && String(draft.previousDraft.text).trim() && notice) {
+    const prevLbl = draft.previousDraft.label || '旧版本';
+    const prevTxt = String(draft.previousDraft.text);
+    const key = JSON.stringify(['prev', id, curVerLabel, prevLbl, prevTxt]);
+    notice.hidden = false;
+    if (notice.renderKey !== key) {
+      notice.renderKey = key;
+      notice.innerHTML = `<div class="ct-card ct-device-card" role="status">
+        <strong>已针对 ${esc(curVerLabel)} 新建返修（保留 ${esc(prevLbl)} 未发送草稿）</strong>
+        <pre style="white-space:pre-wrap;margin:6px 0;padding:8px;border:1px solid var(--border,rgba(128,128,128,.25));border-radius:6px;max-height:100px;overflow:auto">${esc(prevTxt)}</pre>
+        <div class="ct-card-actions">
+          <button type="button" id="ctFollowCarryOver">带入 ${esc(prevLbl)} 草稿</button>
+          <button type="button" id="ctFollowDiscardPrev">丢弃旧草稿</button>
+        </div>
+      </div>`;
+      const carryBtn = notice.querySelector?.('#ctFollowCarryOver');
+      if (carryBtn) carryBtn.onclick = () => {
+        if (!followUps[id]) return;
+        followUps[id].text = prevTxt;
+        delete followUps[id].previousDraft;
+        collabPersist();
+        if (form?.elements?.text) form.elements.text.value = prevTxt;
+        collabSyncFollowUpForm(collabUI.detail?.topic?.id === id ? collabUI.detail.topic : t);
+        collabIndicators(collabUI.detail?.topic?.id === id ? collabUI.detail.topic : t);
+        form?.elements?.text?.focus?.();
+      };
+      const discBtn = notice.querySelector?.('#ctFollowDiscardPrev');
+      if (discBtn) discBtn.onclick = () => {
+        if (!followUps[id]) return;
+        delete followUps[id].previousDraft;
+        collabPersist();
+        collabSyncFollowUpForm(collabUI.detail?.topic?.id === id ? collabUI.detail.topic : t);
+      };
+    }
+  } else if (notice && (!notice.hidden || notice.innerHTML)) {
     notice.hidden = true; notice.innerHTML = ''; notice.renderKey = '';
   }
   if (form) form.hidden = !draft;
@@ -2921,6 +3216,12 @@ function collabBindFollowUp(t) {
     form.elements.text.readOnly = true;
     try {
       let curTopic = collabUI.detail?.topic?.id === id ? collabUI.detail.topic : t;
+      const curProg = collabUI.detail?.topic?.id === id ? collabProgress(collabUI.detail) : null;
+      if (collabIsFollowDraftStale(follow, curProg?.candidate)) {
+        collabSyncFollowUpForm(curTopic, curProg);
+        toast('当前已更新为新版本交付，请先选择将旧草稿带到新版修改或重新编写');
+        return;
+      }
       collabFlushDocMarkdown(curTopic);
       if (collabDirty(docDrafts[id], curTopic) || (collabUI.detail?.topic?.id === id && collabUI.detail?.remoteConflict)) {
         const savedOk = await collabSaveBeforeAccept(
@@ -2964,7 +3265,7 @@ function collabBindFollowUp(t) {
     } catch (err) {
       if (err?.status === 409 && collabUI.detail?.topic?.id === id) {
         if (err?.code === 'topic_conflict' && err?.body?.current) {
-          collabUI.detail.remoteConflict = err.body.current;
+          collabUI.detail.remoteConflict = collabNormalizeTopicSnapshot(err.body.current);
         }
         if (err?.code === 'topic_already_resolved') {
           collabUI.detail.topic.status = err?.body?.current?.status || 'resolved';
