@@ -55,6 +55,37 @@ func (a *App) startup(ctx context.Context) {
 	}
 }
 
+// BridgeStatus describes the local Companion connection, daemon ownership, and task counts.
+type BridgeStatus struct {
+	BridgeURL        string `json:"bridgeUrl"`
+	OwnsDaemon       bool   `json:"ownsDaemon"`
+	CanStopDaemon    bool   `json:"canStopDaemon"`
+	DaemonMode       string `json:"daemonMode"` // "owned" | "reused" | "disconnected"
+	ActiveLoops      int    `json:"activeLoops"`
+	WaitingLoops     int    `json:"waitingLoops"`
+	NeedsSyncPoll    bool   `json:"needsSyncPoll"`
+	PendingSyncCount int    `json:"pendingSyncCount"`
+	HealthReachable  bool   `json:"healthReachable"`
+	Reason           string `json:"reason,omitempty"`
+}
+
+// QuitResult reports whether the requested exit could stop the backend daemon and whether the window will quit.
+type QuitResult struct {
+	WillQuit      bool   `json:"willQuit"`
+	CanStopDaemon bool   `json:"canStopDaemon"`
+	DaemonStopped bool   `json:"daemonStopped"`
+	Status        string `json:"status"` // "stopped_daemon" | "window_only_reused" | "cannot_stop_reused" | "window_only" | "stop_failed"
+	Message       string `json:"message"`
+}
+
+type healthSnapshot struct {
+	Service          string `json:"service"`
+	ActiveLoops      int    `json:"activeLoops"`
+	WaitingLoops     int    `json:"waitingLoops"`
+	NeedsSyncPoll    bool   `json:"needsSyncPoll"`
+	PendingSyncCount int    `json:"pendingSyncCount"`
+}
+
 // QuitAndStopDaemon explicitly quits the desktop app and stops an owned companion daemon.
 // A window attached to a pre-existing independent daemon will still never stop it.
 func (a *App) QuitAndStopDaemon() {
@@ -65,6 +96,169 @@ func (a *App) QuitAndStopDaemon() {
 	if ctx != nil && ctx.Value("frontend") != nil {
 		wailsruntime.Quit(ctx)
 	}
+}
+
+// GetBridgeStatus returns authoritative daemon ownership and health state for the UI.
+func (a *App) GetBridgeStatus() BridgeStatus {
+	a.mu.Lock()
+	bridge := a.bridgeURL
+	a.mu.Unlock()
+	if bridge == "" {
+		_ = a.ensureBridge()
+	}
+
+	a.mu.Lock()
+	bridge = a.bridgeURL
+	owns := a.ownsDaemon
+	cmd := a.daemonCmd
+	a.mu.Unlock()
+
+	canStop := owns && cmd != nil && cmd.Process != nil && cmd.ProcessState == nil
+	mode := "disconnected"
+	if canStop {
+		mode = "owned"
+	} else if bridge != "" {
+		mode = "reused"
+	}
+
+	st := BridgeStatus{
+		BridgeURL:     bridge,
+		OwnsDaemon:    owns,
+		CanStopDaemon: canStop,
+		DaemonMode:    mode,
+	}
+	if !canStop && bridge != "" {
+		st.Reason = "当前窗口复用已有本地后台，无法直接停止该进程"
+	}
+	if bridge != "" {
+		snap, err := fetchHealthSnapshot(bridge, 800*time.Millisecond)
+		if err != nil {
+			if st.Reason == "" {
+				st.Reason = err.Error()
+			}
+		} else {
+			st.HealthReachable = true
+			st.ActiveLoops = snap.ActiveLoops
+			st.WaitingLoops = snap.WaitingLoops
+			st.NeedsSyncPoll = snap.NeedsSyncPoll
+			st.PendingSyncCount = snap.PendingSyncCount
+		}
+	}
+	return st
+}
+
+// RequestQuit performs a verified desktop quit, optionally stopping only a daemon owned by this window.
+func (a *App) RequestQuit(stopDaemon bool) QuitResult {
+	a.mu.Lock()
+	cmd := a.daemonCmd
+	owns := a.ownsDaemon
+	bridge := a.bridgeURL
+	ctx := a.ctx
+	canStop := owns && cmd != nil && cmd.Process != nil && cmd.ProcessState == nil
+	if stopDaemon && !canStop {
+		a.mu.Unlock()
+		return QuitResult{
+			WillQuit:      false,
+			CanStopDaemon: false,
+			DaemonStopped: false,
+			Status:        "cannot_stop_reused",
+			Message:       "当前窗口复用已有本地后台，无法直接停止该进程；若只想关闭窗口，请使用「仅退出窗口，后台继续运行」。",
+		}
+	}
+	if stopDaemon && canStop {
+		a.daemonCmd = nil
+		a.ownsDaemon = false
+		a.forceStopOnQuit = false
+		a.mu.Unlock()
+
+		if err := stopOwnedProcess(cmd, bridge); err != nil {
+			a.mu.Lock()
+			if cmd.ProcessState == nil {
+				a.daemonCmd = cmd
+				a.ownsDaemon = true
+			}
+			a.mu.Unlock()
+			return QuitResult{
+				WillQuit:      false,
+				CanStopDaemon: canStop && cmd.ProcessState == nil,
+				DaemonStopped: false,
+				Status:        "stop_failed",
+				Message:       fmt.Sprintf("停止本地后台失败（%v），窗口未退出", err),
+			}
+		}
+		if ctx != nil && ctx.Value("frontend") != nil {
+			go func() {
+				time.Sleep(40 * time.Millisecond)
+				wailsruntime.Quit(ctx)
+			}()
+		}
+		return QuitResult{
+			WillQuit:      true,
+			CanStopDaemon: true,
+			DaemonStopped: true,
+			Status:        "stopped_daemon",
+			Message:       "已停止本地后台，正在退出窗口",
+		}
+	}
+	a.forceStopOnQuit = false
+	a.mu.Unlock()
+
+	if ctx != nil && ctx.Value("frontend") != nil {
+		go func() {
+			time.Sleep(40 * time.Millisecond)
+			wailsruntime.Quit(ctx)
+		}()
+	}
+	if !canStop {
+		return QuitResult{
+			WillQuit:      true,
+			CanStopDaemon: false,
+			DaemonStopped: false,
+			Status:        "window_only_reused",
+			Message:       "仅退出窗口，后台继续运行",
+		}
+	}
+	return QuitResult{
+		WillQuit:      true,
+		CanStopDaemon: true,
+		DaemonStopped: false,
+		Status:        "window_only",
+		Message:       "正在关闭窗口",
+	}
+}
+
+func stopOwnedProcess(cmd *exec.Cmd, bridge string) error {
+	if cmd == nil || cmd.Process == nil {
+		return errors.New("daemon process handle missing")
+	}
+	if cmd.ProcessState == nil {
+		_ = cmd.Process.Signal(os.Interrupt)
+		done := make(chan error, 1)
+		go func() { done <- cmd.Wait() }()
+		select {
+		case <-done:
+		case <-time.After(600 * time.Millisecond):
+			_ = cmd.Process.Kill()
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				return errors.New("daemon process did not exit after SIGKILL")
+			}
+		}
+	}
+	if strings.TrimSpace(bridge) != "" {
+		deadline := time.Now().Add(350 * time.Millisecond)
+		for time.Now().Before(deadline) {
+			if !probeHealth(bridge) {
+				return nil
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		if probeHealth(bridge) {
+			return fmt.Errorf("bridge %s still responds after process exit", bridge)
+		}
+	}
+	return nil
 }
 
 func (a *App) shutdown(ctx context.Context) {
@@ -78,7 +272,7 @@ func (a *App) shutdown(ctx context.Context) {
 	a.forceStopOnQuit = false
 	a.mu.Unlock()
 
-	if owns && cmd != nil && cmd.Process != nil {
+	if owns && cmd != nil && cmd.Process != nil && cmd.ProcessState == nil {
 		explicitStop := forceStop || strings.TrimSpace(os.Getenv("WEBUDDY_STOP_DAEMON_ON_QUIT")) == "1"
 		if !explicitStop {
 			// Do not kill an owned companion while any task is running, waiting for
@@ -89,15 +283,7 @@ func (a *App) shutdown(ctx context.Context) {
 				return
 			}
 		}
-		_ = cmd.Process.Signal(os.Interrupt)
-		done := make(chan error, 1)
-		go func() { done <- cmd.Wait() }()
-		select {
-		case <-done:
-		case <-time.After(600 * time.Millisecond):
-			_ = cmd.Process.Kill()
-			<-done
-		}
+		_ = stopOwnedProcess(cmd, "")
 	}
 }
 
@@ -295,35 +481,40 @@ func probeHealth(baseURL string) bool {
 	return resp.StatusCode == http.StatusOK
 }
 
+func fetchHealthSnapshot(baseURL string, timeout time.Duration) (healthSnapshot, error) {
+	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if base == "" {
+		return healthSnapshot{}, errors.New("missing bridge URL")
+	}
+	c := &http.Client{Timeout: timeout}
+	resp, err := c.Get(base + "/api/health")
+	if err != nil {
+		return healthSnapshot{}, fmt.Errorf("health probe failed (%w)", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return healthSnapshot{}, fmt.Errorf("health probe returned HTTP %d", resp.StatusCode)
+	}
+	var body healthSnapshot
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		return healthSnapshot{}, errors.New("health probe returned invalid JSON")
+	}
+	if body.Service != "" && body.Service != "webuddy-companion" {
+		return healthSnapshot{}, fmt.Errorf("unexpected service %q on bridge port", body.Service)
+	}
+	return body, nil
+}
+
 func shouldKeepDaemonOnQuit(baseURL string) (bool, string) {
 	if strings.TrimSpace(os.Getenv("WEBUDDY_KEEP_DAEMON_ON_QUIT")) == "1" {
 		return true, "WEBUDDY_KEEP_DAEMON_ON_QUIT=1"
 	}
-	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
-	if base == "" {
+	if strings.TrimSpace(baseURL) == "" {
 		return true, "missing bridge URL; preserving owned companion"
 	}
-	c := &http.Client{Timeout: 1500 * time.Millisecond}
-	resp, err := c.Get(base + "/api/health")
+	body, err := fetchHealthSnapshot(baseURL, 1500*time.Millisecond)
 	if err != nil {
-		return true, fmt.Sprintf("health probe failed (%v); preserving owned companion", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return true, fmt.Sprintf("health probe returned HTTP %d; preserving owned companion", resp.StatusCode)
-	}
-	var body struct {
-		Service          string `json:"service"`
-		ActiveLoops      int    `json:"activeLoops"`
-		WaitingLoops     int    `json:"waitingLoops"`
-		NeedsSyncPoll    bool   `json:"needsSyncPoll"`
-		PendingSyncCount int    `json:"pendingSyncCount"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
-		return true, "health probe returned invalid JSON; preserving owned companion"
-	}
-	if body.Service != "" && body.Service != "webuddy-companion" {
-		return true, fmt.Sprintf("unexpected service %q on bridge port", body.Service)
+		return true, fmt.Sprintf("%v; preserving owned companion", err)
 	}
 	if body.ActiveLoops > 0 {
 		return true, fmt.Sprintf("activeLoops=%d", body.ActiveLoops)

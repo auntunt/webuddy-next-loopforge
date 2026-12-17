@@ -409,3 +409,220 @@ fi
 	}
 	_ = callsOnServer.Load()
 }
+
+func TestBridgeStatusAndRequestQuitSemantics(t *testing.T) {
+	t.Setenv("WEBUDDY_KEEP_DAEMON_ON_QUIT", "")
+	t.Setenv("WEBUDDY_STOP_DAEMON_ON_QUIT", "")
+
+	// 1. Owned waiting_human daemon -> CanStopDaemon=true; RequestQuit(true) stops it.
+	srvOwned := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"ok":true,"service":"webuddy-companion","activeLoops":0,"waitingLoops":1,"needsSyncPoll":true,"pendingSyncCount":0}`)
+	}))
+	child1 := startSleepChild(t)
+	app1 := NewApp()
+	app1.bridgeURL = srvOwned.URL
+	app1.daemonCmd = child1
+	app1.ownsDaemon = true
+
+	st1 := app1.GetBridgeStatus()
+	if !st1.CanStopDaemon || st1.DaemonMode != "owned" || !st1.OwnsDaemon || st1.WaitingLoops != 1 || !st1.NeedsSyncPoll {
+		t.Fatalf("unexpected owned status: %+v", st1)
+	}
+	// Close the mock health server so !probeHealth succeeds after stopping child1.
+	srvOwned.Close()
+	res1 := app1.RequestQuit(true)
+	if !res1.WillQuit || !res1.DaemonStopped || res1.Status != "stopped_daemon" || childAlive(child1) {
+		t.Fatalf("expected owned RequestQuit(true) to stop child: %+v alive=%v", res1, childAlive(child1))
+	}
+	// Subsequent shutdown is a safe no-op.
+	app1.shutdown(context.Background())
+
+	// 2. If bridge port still responds after child exit (e.g. lingering listener), RequestQuit(true) reports stop_failed and does not quit.
+	srvLingering := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"ok":true,"service":"webuddy-companion","activeLoops":0,"waitingLoops":0,"needsSyncPoll":false,"pendingSyncCount":0}`)
+	}))
+	defer srvLingering.Close()
+	childFail := startSleepChild(t)
+	appFail := NewApp()
+	appFail.bridgeURL = srvLingering.URL
+	appFail.daemonCmd = childFail
+	appFail.ownsDaemon = true
+	resFail := appFail.RequestQuit(true)
+	if resFail.WillQuit || resFail.DaemonStopped || resFail.Status != "stop_failed" {
+		t.Fatalf("expected stop_failed when bridge still responds: %+v", resFail)
+	}
+
+	// 3. Reused daemon -> CanStopDaemon=false; RequestQuit(true) refuses cleanly, RequestQuit(false) keeps daemon alive.
+	srvReused := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"ok":true,"service":"webuddy-companion","activeLoops":0,"waitingLoops":1,"needsSyncPoll":true,"pendingSyncCount":0}`)
+	}))
+	defer srvReused.Close()
+	childShared := startSleepChild(t)
+	appReused := NewApp()
+	appReused.bridgeURL = srvReused.URL
+	appReused.daemonCmd = childShared
+	appReused.ownsDaemon = false
+
+	st2 := appReused.GetBridgeStatus()
+	if st2.CanStopDaemon || st2.OwnsDaemon || st2.DaemonMode != "reused" || st2.WaitingLoops != 1 {
+		t.Fatalf("unexpected reused status: %+v", st2)
+	}
+	resRefuse := appReused.RequestQuit(true)
+	if resRefuse.WillQuit || resRefuse.DaemonStopped || resRefuse.CanStopDaemon || resRefuse.Status != "cannot_stop_reused" || !childAlive(childShared) {
+		t.Fatalf("expected RequestQuit(true) refused on reused daemon: %+v alive=%v", resRefuse, childAlive(childShared))
+	}
+	resWinOnly := appReused.RequestQuit(false)
+	if !resWinOnly.WillQuit || resWinOnly.DaemonStopped || resWinOnly.CanStopDaemon || resWinOnly.Status != "window_only_reused" || !childAlive(childShared) {
+		t.Fatalf("expected window_only_reused leaving shared alive: %+v alive=%v", resWinOnly, childAlive(childShared))
+	}
+}
+
+func TestReopenStopFullFlow(t *testing.T) {
+	sidecar := buildTestCompanionBinary(t)
+	h := t.TempDir()
+	work := filepath.Join(h, "workspace")
+	stateDir := filepath.Join(h, "state")
+	binDir := filepath.Join(h, "bin")
+	for _, d := range []string{work, stateDir, binDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"ok":true,"topic":{"id":"reopen-stop","slug":"reopen-stop","projectId":"demo","title":"导出订单","docMarkdown":"请生成 result.csv","status":"active"},"commands":[],"items":[],"entries":[],"projects":[]}`)
+	}))
+	defer server.Close()
+
+	t.Setenv("HOME", h)
+	t.Setenv("WEBUDDY_COMPANION_HOME", stateDir)
+	t.Setenv("WEBUDDY_COMPANION_BIN", sidecar)
+	t.Setenv("WEBUDDY_COMPANION_DISABLE_KEYRING", "1")
+	t.Setenv("WEBUDDY_LISTEN_ADDR", "127.0.0.1:0")
+	t.Setenv("WEBUDDY_SERVER_URL", server.URL)
+	t.Setenv("WEBUDDY_API_TOKEN", "isolated-local-test")
+	t.Setenv("WEBUDDY_COMPANION_AUTO_UPDATE", "0")
+	t.Setenv("WEBUDDY_KEEP_DAEMON_ON_QUIT", "")
+	t.Setenv("WEBUDDY_STOP_DAEMON_ON_QUIT", "")
+	t.Setenv("NO_PROXY", "127.0.0.1,localhost")
+	t.Setenv("PATH", binDir+":/usr/bin:/bin")
+	t.Setenv("TEST_PATH", h)
+
+	if out, err := exec.Command("git", "init", "-q", work).CombinedOutput(); err != nil {
+		t.Fatalf("git init: %s %v", string(out), err)
+	}
+	cli := `#!/bin/sh
+if [ "$#" -lt 2 ]; then echo "isolated-cli 1"; exit 0; fi
+if [ "$1" = "review" ]; then echo passed; exit 0; fi
+echo run >> "$TEST_PATH/calls"
+if [ ! -f "$TEST_PATH/answer" ]; then
+  echo "waiting_human: 空表时需要保留表头吗？"
+else
+  printf 'id\nA\nC\n' > result.csv
+  echo 'done'
+fi
+`
+	if err := os.WriteFile(filepath.Join(binDir, "codex"), []byte(cli), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	reqJSON := func(method, u string, payload any) {
+		var body []byte
+		if payload != nil {
+			body, _ = json.Marshal(payload)
+		}
+		req, _ := http.NewRequest(method, u, bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != 200 {
+			t.Fatalf("%s %s -> %d", method, u, resp.StatusCode)
+		}
+	}
+
+	// 1. Owned launch + start waiting_human -> explicit RequestQuit(true) stops daemon.
+	app1 := NewApp()
+	app1.startup(context.Background())
+	if !app1.ownsDaemon {
+		t.Fatal("app1 should own daemon")
+	}
+	url := app1.GetBridgeURL()
+	reqJSON("POST", url+"/api/collab/topics/reopen-stop/loop/start", map[string]any{
+		"workspacePath": work, "requestId": "go-1", "tool": "codex", "goalPrompt": "请生成 result.csv", "verifyCmd": "test -s result.csv", "maxAttempts": 1,
+	})
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		if st := app1.GetBridgeStatus(); st.WaitingLoops == 1 && st.PendingSyncCount == 0 {
+			break
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+	q1 := app1.RequestQuit(true)
+	if !q1.DaemonStopped || q1.Status != "stopped_daemon" || probeHealth(url) {
+		t.Fatalf("expected owned daemon stopped: %+v", q1)
+	}
+
+	// 2. Restart -> recovers waiting_human without extra CLI call -> normal close preserves it.
+	app2 := NewApp()
+	app2.startup(context.Background())
+	t.Cleanup(func() { stopCmd(app2.daemonCmd) })
+	url2 := app2.GetBridgeURL()
+	if st := app2.GetBridgeStatus(); !st.CanStopDaemon || st.WaitingLoops != 1 {
+		t.Fatalf("expected restarted window to own & recover waiting_human: %+v", st)
+	}
+	app2.shutdown(context.Background())
+	time.Sleep(700 * time.Millisecond)
+	if !probeHealth(url2) {
+		t.Fatal("normal quit killed waiting_human daemon")
+	}
+
+	// 3. Reopen window attaching to preserved daemon -> CanStopDaemon=false, RequestQuit(true) refused, RequestQuit(false) keeps daemon.
+	t.Setenv("WEBUDDY_LISTEN_ADDR", strings.TrimPrefix(url2, "http://"))
+	app3 := NewApp()
+	app3.startup(context.Background())
+	st3 := app3.GetBridgeStatus()
+	if st3.CanStopDaemon || st3.DaemonMode != "reused" || st3.WaitingLoops != 1 {
+		t.Fatalf("reopened window must show reused & cannot stop: %+v", st3)
+	}
+	if r3 := app3.RequestQuit(true); r3.WillQuit || r3.DaemonStopped || r3.Status != "cannot_stop_reused" {
+		t.Fatalf("expected refused stop on reused daemon: %+v", r3)
+	}
+	if r3w := app3.RequestQuit(false); !r3w.WillQuit || r3w.DaemonStopped || r3w.Status != "window_only_reused" {
+		t.Fatalf("expected window_only_reused: %+v", r3w)
+	}
+	app3.shutdown(context.Background())
+	if !probeHealth(url2) {
+		t.Fatal("reused window stop left companion unreachable")
+	}
+
+	// 4. Reply runs once more (total calls=2) and idle reopen still refuses force-stop.
+	if err := os.WriteFile(filepath.Join(h, "answer"), []byte("yes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reqJSON("POST", url2+"/api/collab/topics/reopen-stop/loop/continue", map[string]any{"requestId": "ans-1", "feedback": "保留表头"})
+	deadline = time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		st := app3.GetBridgeStatus()
+		if !st.NeedsSyncPoll && st.WaitingLoops == 0 && st.ActiveLoops == 0 {
+			break
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+	csvRaw, _ := os.ReadFile(filepath.Join(work, "result.csv"))
+	callsRaw, _ := os.ReadFile(filepath.Join(h, "calls"))
+	if string(csvRaw) != "id\nA\nC\n" || string(callsRaw) != "run\nrun\n" {
+		t.Fatalf("unexpected outputs csv=%q calls=%q", string(csvRaw), string(callsRaw))
+	}
+	app4 := NewApp()
+	app4.startup(context.Background())
+	if st4 := app4.GetBridgeStatus(); st4.CanStopDaemon || st4.DaemonMode != "reused" {
+		t.Fatalf("idle reused window status mismatch: %+v", st4)
+	}
+	if r4 := app4.RequestQuit(false); !r4.WillQuit || r4.DaemonStopped || !probeHealth(url2) {
+		t.Fatalf("idle reused window quit unexpectedly stopped external companion: %+v", r4)
+	}
+}
+

@@ -183,3 +183,33 @@ export interface DistillationReport {
   atoms: TasteAtom[];
   blindSpotAdvice: string[];
 }
+
+export interface BridgeStatus {
+  bridgeUrl: string;
+  ownsDaemon: boolean;
+  canStopDaemon: boolean;
+  daemonMode: 'owned' | 'reused' | 'disconnected';
+  activeLoops: number;
+  waitingLoops: number;
+  needsSyncPoll: boolean;
+  pendingSyncCount: number;
+  healthReachable: boolean;
+  reason?: string;
+}
+
+export interface QuitResult {
+  willQuit: boolean;
+  canStopDaemon: boolean;
+  daemonStopped: boolean;
+  status: 'stopped_daemon' | 'window_only_reused' | 'cannot_stop_reused' | 'window_only' | 'stop_failed';
+  message: string;
+}
+
+export interface PendingCollabLoop {
+  id: string;
+  topicId: string;
+  status: string;
+  round: number;
+  humanQuestion?: string;
+  updatedAt: string;
+}

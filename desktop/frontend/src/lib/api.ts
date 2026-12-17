@@ -1,8 +1,11 @@
 import type {
+  BridgeStatus,
   ContextSnippet,
   DistillationReport,
   MaterializeResult,
   PTYSessionSummary,
+  PendingCollabLoop,
+  QuitResult,
   RemoteSnapshot,
   RiskCheckResult,
   StateResponse,
@@ -19,6 +22,8 @@ declare global {
           OpenExternalURL: (url: string) => Promise<void>;
           HandleDeepLink: (url: string) => Promise<void>;
           QuitAndStopDaemon?: () => Promise<void>;
+          GetBridgeStatus?: () => Promise<BridgeStatus>;
+          RequestQuit?: (stopDaemon: boolean) => Promise<QuitResult>;
         };
       };
     };
@@ -134,4 +139,7 @@ export const companionApi = {
   toggleRunner: (running: boolean) =>
     req<{ ok: boolean }>(running ? '/api/runner/stop' : '/api/runner/start', { method: 'POST' }),
   installProtocol: () => req<{ ok: boolean; path: string }>('/api/install-protocol', { method: 'POST', body: '{}' }),
+  fetchPendingLoops: () => req<{ ok: boolean; loops: PendingCollabLoop[] }>('/api/collab/loops'),
+  cancelCollabLoop: (topicId: string) =>
+    req<{ ok: boolean }>(`/api/collab/topics/${encodeURIComponent(topicId)}/loop/cancel`, { method: 'POST', body: '{}' }),
 };

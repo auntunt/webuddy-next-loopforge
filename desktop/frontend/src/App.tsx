@@ -6,7 +6,7 @@ import { TerminalGrid } from './components/TerminalGrid';
 import { RightDrawer } from './components/RightDrawer';
 import { TasteGraphView } from './components/TasteGraphView';
 import { CommandPalette, type PaletteCommand } from './components/CommandPalette';
-import { ContextClearModal, ContextConflictModal, ManualTasteModal, NewWorktreeModal, RemoveWorktreeModal, SettingsModal } from './components/Modals';
+import { ContextClearModal, ContextConflictModal, ManualTasteModal, NewWorktreeModal, RemoveWorktreeModal, ReusedDaemonQuitModal, SettingsModal } from './components/Modals';
 import { ApiError, companionApi } from './lib/api';
 import {
   applyFilteredKBLoad,
@@ -21,7 +21,7 @@ import {
   toggleKBKey,
   type KBScopeState,
 } from './lib/kbSelection';
-import type { ContextSnippet, DistillationReport, PTYSessionSummary, RemoteSnapshot, RiskCheckResult, StateResponse } from './lib/types';
+import type { BridgeStatus, ContextSnippet, DistillationReport, PTYSessionSummary, PendingCollabLoop, RemoteSnapshot, RiskCheckResult, StateResponse } from './lib/types';
 
 const THEME_KEY = 'wb-companion:theme';
 
@@ -84,6 +84,11 @@ export default function App() {
   const [newWtOpen, setNewWtOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [manualTasteOpen, setManualTasteOpen] = useState(false);
+  const [bridgeStatus, setBridgeStatus] = useState<BridgeStatus | null>(null);
+  const [reusedQuitOpen, setReusedQuitOpen] = useState(false);
+  const [pendingLoops, setPendingLoops] = useState<PendingCollabLoop[]>([]);
+  const [cancelingTopicId, setCancelingTopicId] = useState('');
+  const [quitBusy, setQuitBusy] = useState(false);
   const [toasts, setToasts] = useState<Array<{ id: number; kind: 'info' | 'ok' | 'err'; msg: string }>>([]);
 
   const notify = useCallback((msg: string, kind: 'info' | 'ok' | 'err' = 'info') => {
@@ -97,6 +102,18 @@ export default function App() {
     localStorage.setItem(THEME_KEY, dark ? 'dark' : 'light');
   }, [dark]);
 
+  const refreshBridgeStatus = useCallback(async (): Promise<BridgeStatus | null> => {
+    const fn = window.go?.main?.App?.GetBridgeStatus;
+    if (!fn) return null;
+    try {
+      const st = await fn();
+      setBridgeStatus(st);
+      return st;
+    } catch {
+      return null;
+    }
+  }, []);
+
   const loadState = useCallback(async () => {
     const request = ++stateRequest.current;
     try {
@@ -105,11 +122,12 @@ export default function App() {
         setStateData(s);
         setSelectedWtId(cur => s.worktrees.some(w => w.id === cur) ? cur : s.worktrees[0]?.id || '');
       }
+      void refreshBridgeStatus();
       return s;
     } catch {
       // bridge starting up
     }
-  }, []);
+  }, [refreshBridgeStatus]);
 
   const loadRemote = useCallback(async () => {
     try {
@@ -205,7 +223,14 @@ export default function App() {
   useEffect(() => {
     loadState();
     loadRemote();
-  }, [loadState, loadRemote]);
+    void refreshBridgeStatus();
+  }, [loadState, loadRemote, refreshBridgeStatus]);
+
+  useEffect(() => {
+    if (paletteOpen) {
+      void refreshBridgeStatus();
+    }
+  }, [paletteOpen, refreshBridgeStatus]);
 
   useEffect(() => {
     const timer = window.setInterval(() => {
@@ -536,16 +561,74 @@ export default function App() {
       icon: <Settings className="h-3.5 w-3.5" />,
       run: () => setSettingsOpen(true),
     },
-    ...(window.go?.main?.App?.QuitAndStopDaemon
-      ? [{
-          id: 'act:quit-stop',
-          label: '退出并停止本地后台',
-          hint: 'Quit',
-          icon: <Terminal className="h-3.5 w-3.5" />,
-          run: () => {
-            void window.go?.main?.App?.QuitAndStopDaemon?.();
-          },
-        }]
+    ...(window.go?.main?.App?.RequestQuit || window.go?.main?.App?.GetBridgeStatus
+      ? (() => {
+          const canStop = bridgeStatus?.canStopDaemon === true;
+          const pendingTotal = (bridgeStatus?.activeLoops || 0) + (bridgeStatus?.waitingLoops || 0);
+          const hasPending = pendingTotal > 0 || Boolean(bridgeStatus?.needsSyncPoll) || (bridgeStatus?.pendingSyncCount || 0) > 0;
+          const openReusedModal = async (st: BridgeStatus | null) => {
+            try {
+              const res = await companionApi.fetchPendingLoops();
+              setPendingLoops(res.loops || []);
+            } catch {
+              setPendingLoops([]);
+            }
+            if (st) setBridgeStatus(st);
+            setReusedQuitOpen(true);
+          };
+          if (canStop) {
+            return [{
+              id: 'act:quit-stop',
+              label: '退出并停止本地后台',
+              hint: 'Quit',
+              icon: <Terminal className="h-3.5 w-3.5" />,
+              run: async () => {
+                const res = await window.go?.main?.App?.RequestQuit?.(true);
+                if (res) {
+                  notify(res.message, res.willQuit ? 'ok' : 'err');
+                }
+                void refreshBridgeStatus();
+              },
+            }];
+          }
+          const items: PaletteCommand[] = [{
+            id: 'act:quit-window',
+            label: pendingTotal > 0 ? `仅退出窗口，后台继续运行（${pendingTotal} 项任务）` : '仅退出窗口，后台继续运行',
+            hint: 'Quit',
+            icon: <Terminal className="h-3.5 w-3.5" />,
+            run: async () => {
+              const fresh = (await refreshBridgeStatus()) ?? bridgeStatus;
+              if (fresh?.canStopDaemon) {
+                const res = await window.go?.main?.App?.RequestQuit?.(true);
+                if (res) notify(res.message, res.willQuit ? 'ok' : 'err');
+                return;
+              }
+              const freshHasPending =
+                (fresh?.activeLoops || 0) + (fresh?.waitingLoops || 0) > 0 ||
+                Boolean(fresh?.needsSyncPoll) ||
+                (fresh?.pendingSyncCount || 0) > 0;
+              if (freshHasPending) {
+                await openReusedModal(fresh);
+                return;
+              }
+              const res = await window.go?.main?.App?.RequestQuit?.(false);
+              if (res) notify(res.message, res.willQuit ? 'ok' : 'err');
+            },
+          }];
+          if (hasPending) {
+            items.push({
+              id: 'act:manage-tasks',
+              label: '管理或取消进行中的后台任务',
+              hint: 'Tasks / Quit',
+              icon: <Terminal className="h-3.5 w-3.5" />,
+              run: async () => {
+                const fresh = (await refreshBridgeStatus()) ?? bridgeStatus;
+                await openReusedModal(fresh);
+              },
+            });
+          }
+          return items;
+        })()
       : []),
   ];
 
@@ -793,6 +876,43 @@ export default function App() {
         busy={kbWriting}
         onClose={() => setKbClearOpen(false)}
         onConfirm={() => void materializeKB('', 'safe', true)}
+      />
+
+      <ReusedDaemonQuitModal
+        open={reusedQuitOpen}
+        status={bridgeStatus}
+        loops={pendingLoops}
+        serverUrl={stateData?.config?.serverUrl}
+        cancelingTopicId={cancelingTopicId}
+        busy={quitBusy}
+        onClose={() => setReusedQuitOpen(false)}
+        onCancelLoop={async topicId => {
+          setCancelingTopicId(topicId);
+          try {
+            await companionApi.cancelCollabLoop(topicId);
+            notify(`已取消本机任务 ${topicId}`, 'ok');
+            const [res] = await Promise.all([companionApi.fetchPendingLoops(), refreshBridgeStatus()]);
+            setPendingLoops(res.loops || []);
+          } catch (e) {
+            notify((e as Error).message, 'err');
+          } finally {
+            setCancelingTopicId('');
+          }
+        }}
+        onOpenCollabWeb={() => {
+          const url = stateData?.config?.serverUrl;
+          if (url) void window.go?.main?.App?.OpenExternalURL?.(url);
+        }}
+        onConfirmQuitWindow={async () => {
+          setQuitBusy(true);
+          try {
+            const res = await window.go?.main?.App?.RequestQuit?.(false);
+            setReusedQuitOpen(false);
+            if (res) notify(res.message, res.willQuit ? 'ok' : 'err');
+          } finally {
+            setQuitBusy(false);
+          }
+        }}
       />
 
       <SettingsModal

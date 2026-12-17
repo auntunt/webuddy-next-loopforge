@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"agentflow/internal/domain"
 	"github.com/gin-gonic/gin"
@@ -332,6 +333,29 @@ func (svc *Service) registerLoopRoutes(r *gin.Engine) {
 		c.JSON(200, gin.H{"ok": true, "loop": s})
 	}
 	r.GET(path, func(c *gin.Context) { c.JSON(200, gin.H{"ok": true, "loop": svc.Loops.Get(c.Param("id"))}) })
+	r.GET("/api/collab/loops", func(c *gin.Context) {
+		type pendingSummary struct {
+			ID            string `json:"id"`
+			TopicID       string `json:"topicId"`
+			Status        string `json:"status"`
+			Round         int    `json:"round"`
+			HumanQuestion string `json:"humanQuestion,omitempty"`
+			UpdatedAt     string `json:"updatedAt"`
+		}
+		loops := svc.Loops.ListPending()
+		items := make([]pendingSummary, 0, len(loops))
+		for _, lp := range loops {
+			items = append(items, pendingSummary{
+				ID:            lp.ID,
+				TopicID:       lp.TopicID,
+				Status:        lp.Status,
+				Round:         lp.Round,
+				HumanQuestion: lp.HumanQuestion,
+				UpdatedAt:     lp.UpdatedAt.UTC().Format(time.RFC3339),
+			})
+		}
+		c.JSON(200, gin.H{"ok": true, "loops": items})
+	})
 	r.POST(path+"/start", func(c *gin.Context) {
 		var req loopRequest
 		if err := c.ShouldBindJSON(&req); err != nil {

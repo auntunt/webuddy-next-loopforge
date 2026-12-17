@@ -304,6 +304,27 @@ func (l *CollabLoops) NeedsSyncPoll() bool {
 	return false
 }
 
+// ListPending returns copies of the latest-per-topic loops currently active or waiting on human input.
+func (l *CollabLoops) ListPending() []CollabLoopState {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var out []CollabLoopState
+	for _, s := range l.states {
+		if l.find(s.TopicID, "").ID == s.ID && (s.active() || s.Status == "waiting_human") {
+			cp := s
+			cp.Requests = nil
+			cp.PendingFeedback = nil
+			cp.HistoryFeedback = nil
+			cp.RuleRefs = nil
+			out = append(out, cp)
+		}
+	}
+	slices.SortFunc(out, func(a, b CollabLoopState) int {
+		return b.UpdatedAt.Compare(a.UpdatedAt)
+	})
+	return out
+}
+
 func (l *CollabLoops) save(s *CollabLoopState) error {
 	s.UpdatedAt = time.Now().UTC()
 	if !s.active() {

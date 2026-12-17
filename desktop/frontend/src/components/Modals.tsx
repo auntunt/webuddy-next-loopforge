@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { FolderOpen, Link2 } from 'lucide-react';
 import { pickRepoFolder } from '../lib/api';
-import type { ConfigView } from '../lib/types';
+import type { BridgeStatus, ConfigView, PendingCollabLoop } from '../lib/types';
 
 interface NewWorktreeModalProps {
   open: boolean;
@@ -379,6 +379,114 @@ export function ContextClearModal({ open, busy, onClose, onConfirm }: ContextCle
           onClick={onConfirm}
         >
           确认清空
+        </button>
+      </div>
+    </dialog>
+  );
+}
+
+interface ReusedDaemonQuitModalProps {
+  open: boolean;
+  status: BridgeStatus | null;
+  loops: PendingCollabLoop[];
+  serverUrl?: string;
+  cancelingTopicId: string;
+  busy: boolean;
+  onClose: () => void;
+  onCancelLoop: (topicId: string) => void;
+  onOpenCollabWeb: () => void;
+  onConfirmQuitWindow: () => void;
+}
+
+export function ReusedDaemonQuitModal({
+  open,
+  status,
+  loops,
+  serverUrl,
+  cancelingTopicId,
+  busy,
+  onClose,
+  onCancelLoop,
+  onOpenCollabWeb,
+  onConfirmQuitWindow,
+}: ReusedDaemonQuitModalProps) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    const el = dialog.current;
+    if (!el) return;
+    if (open && !el.open) el.showModal();
+    if (!open && el.open) el.close();
+  }, [open]);
+
+  if (!open) return null;
+
+  const activeCount = status?.activeLoops || 0;
+  const waitingCount = status?.waitingLoops || 0;
+  const hasServerUrl = Boolean(serverUrl && /^https?:\/\//i.test(serverUrl));
+
+  return (
+    <dialog
+      ref={dialog}
+      aria-labelledby="reused-quit-title"
+      onCancel={e => {
+        e.preventDefault();
+        if (!busy) onClose();
+      }}
+      className="m-auto w-[520px] max-w-[94vw] rounded-xl bg-[var(--popover)] p-5 text-[13px] text-[var(--foreground)] shadow-[var(--shadow-popover)] backdrop:bg-black/50"
+    >
+      <h3 id="reused-quit-title" className="text-[15px] font-semibold">
+        仅退出窗口，后台继续运行
+      </h3>
+      <p className="mt-2 text-[12px] leading-relaxed text-[var(--muted-foreground)]">
+        当前窗口复用已有本地后台进程，无法在此直接停止该共享进程。当前共有 {activeCount} 项运行中、{waitingCount} 项等待答复；仅关闭窗口后后台会继续运行。
+      </p>
+
+      {loops.length > 0 && (
+        <div className="my-3 max-h-[32vh] space-y-2 overflow-y-auto rounded border border-[var(--border)] bg-[var(--background)] p-2.5">
+          {loops.map(lp => (
+            <div key={lp.id} className="flex items-start justify-between gap-2 rounded border border-[var(--border)] bg-[var(--card)] p-2">
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-1.5 text-[11.5px] font-medium">
+                  <span className="rounded bg-[var(--muted)] px-1.5 py-0.5 text-[10px]">
+                    {lp.status === 'waiting_human' ? '等待答复' : '运行中'}
+                  </span>
+                  <span className="truncate font-mono">{lp.topicId}</span>
+                </div>
+                {lp.humanQuestion && (
+                  <div className="mt-1 line-clamp-2 text-[11px] text-[var(--muted-foreground)]">{lp.humanQuestion}</div>
+                )}
+              </div>
+              <button
+                disabled={busy || cancelingTopicId === lp.topicId}
+                onClick={() => onCancelLoop(lp.topicId)}
+                className="shrink-0 rounded border border-[var(--destructive)] px-2 py-1 text-[11px] font-medium text-[var(--destructive)] hover:bg-[var(--accent)] disabled:opacity-50"
+              >
+                {cancelingTopicId === lp.topicId ? '取消中…' : '取消此任务'}
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+
+      <div className="mt-4 flex flex-wrap justify-end gap-2">
+        <button disabled={busy} className="rounded-md px-3 py-1.5 hover:bg-[var(--accent)]" onClick={onClose}>
+          返回
+        </button>
+        {hasServerUrl && (
+          <button
+            disabled={busy}
+            className="rounded-md border border-[var(--border)] px-3 py-1.5 hover:bg-[var(--accent)]"
+            onClick={onOpenCollabWeb}
+          >
+            打开协作网页
+          </button>
+        )}
+        <button
+          disabled={busy}
+          className="rounded-md border border-[var(--primary)] bg-[var(--primary)] px-3 py-1.5 font-medium text-[var(--primary-foreground)] hover:brightness-110"
+          onClick={onConfirmQuitWindow}
+        >
+          确认仅退出窗口
         </button>
       </div>
     </dialog>
