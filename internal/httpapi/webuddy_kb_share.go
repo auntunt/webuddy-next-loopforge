@@ -598,6 +598,7 @@ func (s *sharedKBStore) requirementDocPrompt(tenantID, projectID string) string 
 
 func (s *sharedKBStore) confirmByHuman(tenantID, id, actor string) (SharedKnowledgeItem, bool) {
 	s.ensureLoaded()
+	now := time.Now().UTC().Format(time.RFC3339)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for i := range s.items {
@@ -606,11 +607,12 @@ func (s *sharedKBStore) confirmByHuman(tenantID, id, actor string) (SharedKnowle
 			s.items[i].VerifiedBy = strings.TrimSpace(actor)
 			s.items[i].ApprovalStatus = "approved"
 			s.items[i].ApprovedBy = strings.TrimSpace(actor)
-			s.items[i].ApprovedAt = time.Now().UTC().Format(time.RFC3339)
+			s.items[i].ApprovedAt = now
 			s.items[i].Revoked = false
 			s.items[i].RevokeReason = ""
 			s.items[i].Conflict = false
 			s.items[i].ConflictNote = ""
+			s.items[i].UpdatedAt = now
 			_ = s.saveLocked()
 			return s.items[i], true
 		}
@@ -1421,6 +1423,20 @@ func (h *webuddyEnvHandlers) projectKnowledge(c *gin.Context) {
 		}
 	}
 	q := c.Query("q")
+	wantInactive := c.Query("includeInactive") == "1" || c.Query("includeRevoked") == "1"
+	includeInactive := false
+	if wantInactive {
+		if !authRequired() || h.isPlatformAdmin(c.Request) {
+			includeInactive = true
+		} else if u, uOK := h.requestUser(c.Request, true); uOK && u != nil {
+			if h.projectWriterAllowed(c, pid, u.ID) {
+				includeInactive = true
+			} else if role, in := defaultTenantStore.userTenantRole(tid, u.ID); in && (role == "owner" || role == "admin") {
+				includeInactive = true
+			}
+		}
+	}
+	now := time.Now().UTC()
 	allItems := defaultSharedKBStore.list(tid, q, "")
 	experiences := make([]SharedKnowledgeItem, 0)
 	kbPages := make([]SharedKnowledgeItem, 0)
@@ -1431,6 +1447,9 @@ func (h *webuddyEnvHandlers) projectKnowledge(c *gin.Context) {
 
 	for _, it := range allItems {
 		if it.SourceProjectID != pid {
+			continue
+		}
+		if !includeInactive && isSharedKBInactive(it, now) {
 			continue
 		}
 		scopedItems = append(scopedItems, it)

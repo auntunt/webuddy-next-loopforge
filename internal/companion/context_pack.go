@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -16,6 +17,7 @@ import (
 const (
 	contextDirName       = ".webuddy"
 	contextFileName      = "context.md"
+	contextMetaFileName  = "context.meta.json"
 	contextStartMarker   = "<!-- webuddy:context:start"
 	contextStartPrefix   = "<!-- webuddy:context:start sha256="
 	contextStartSuffix   = " -->"
@@ -178,6 +180,116 @@ func resolveContextTarget(wtMgr *WorktreeManager, ptyMgr *PTYManager, req Materi
 func shortContextSHA256(s string) string {
 	sum := sha256.Sum256([]byte(s))
 	return hex.EncodeToString(sum[:8])
+}
+
+func fullContextSHA256(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+type contextFileMeta struct {
+	WrittenKeys   []string `json:"writtenKeys"`
+	UpdatedAt     string   `json:"updatedAt,omitempty"`
+	ContextSHA256 string   `json:"contextSha256,omitempty"`
+	InnerSHA256   string   `json:"innerSha256,omitempty"`
+	LastInner     string   `json:"lastInner,omitempty"`
+}
+
+// ContextStaleStatus reports whether an existing .webuddy/context.md contains
+// generated keys that are no longer active in the current effective catalog.
+// Only opaque keys and counts are returned so revoked titles/bodies never leak.
+type ContextStaleStatus struct {
+	HasStale   bool     `json:"hasStale"`
+	StaleCount int      `json:"staleCount"`
+	StaleKeys  []string `json:"staleKeys"`
+}
+
+func readContextMeta(ctxDir string) contextFileMeta {
+	raw, err := os.ReadFile(filepath.Join(ctxDir, contextMetaFileName))
+	if err != nil {
+		return contextFileMeta{}
+	}
+	var m contextFileMeta
+	if json.Unmarshal(raw, &m) != nil {
+		return contextFileMeta{}
+	}
+	return m
+}
+
+func writeContextMeta(ctxDir string, keys []string, finalContent, inner, updatedAt string) {
+	seen := make(map[string]bool, len(keys))
+	cleanKeys := make([]string, 0, len(keys))
+	for _, k := range keys {
+		k = strings.TrimSpace(k)
+		if k != "" && !seen[k] {
+			seen[k] = true
+			cleanKeys = append(cleanKeys, k)
+		}
+	}
+	m := contextFileMeta{
+		WrittenKeys:   cleanKeys,
+		UpdatedAt:     updatedAt,
+		ContextSHA256: fullContextSHA256(finalContent),
+		InnerSHA256:   fullContextSHA256(inner),
+		LastInner:     inner,
+	}
+	if raw, err := json.Marshal(m); err == nil {
+		_ = writeFileAtomic(filepath.Join(ctxDir, contextMetaFileName), raw, 0o600)
+	}
+}
+
+func failedSourcesFromWarnings(warnings []string) map[string]bool {
+	failed := make(map[string]bool)
+	for _, w := range warnings {
+		switch {
+		case strings.HasPrefix(w, "shared_kb:"):
+			failed["shared_kb"] = true
+		case strings.HasPrefix(w, "project_kb:"):
+			failed["project_kb"] = true
+		case strings.HasPrefix(w, "rules:"):
+			failed["rule"] = true
+		case strings.HasPrefix(w, "git_kb:"):
+			failed["git_kb"] = true
+		}
+	}
+	return failed
+}
+
+// CheckWorktreeContextStale checks whether wtPath/.webuddy/context.md still holds
+// previously materialized keys absent from the current active catalog.
+func CheckWorktreeContextStale(wtPath string, catalog []ContextSnippet, warnings []string) *ContextStaleStatus {
+	out := &ContextStaleStatus{StaleKeys: make([]string, 0)}
+	if strings.TrimSpace(wtPath) == "" {
+		return out
+	}
+	ctxDir := filepath.Join(wtPath, contextDirName)
+	raw, err := os.ReadFile(filepath.Join(ctxDir, contextFileName))
+	if err != nil || !strings.Contains(string(raw), contextStartMarker) {
+		return out
+	}
+	meta := readContextMeta(ctxDir)
+	if len(meta.WrittenKeys) == 0 {
+		return out
+	}
+	active := make(map[string]bool, len(catalog))
+	for _, sn := range catalog {
+		if k := KBSnippetKey(sn.Source, sn.ID); k != "" {
+			active[k] = true
+		}
+	}
+	failed := failedSourcesFromWarnings(warnings)
+	for _, k := range meta.WrittenKeys {
+		if active[k] {
+			continue
+		}
+		if src, _, has := strings.Cut(k, ":"); has && failed[src] {
+			continue
+		}
+		out.StaleKeys = append(out.StaleKeys, k)
+	}
+	out.StaleCount = len(out.StaleKeys)
+	out.HasStale = out.StaleCount > 0
+	return out
 }
 
 func isLowerHex16(s string) bool {
@@ -578,6 +690,7 @@ func MaterializeContext(ctx context.Context, wtMgr *WorktreeManager, ptyMgr *PTY
 		if rmErr := os.Remove(ctxFile); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
 			return nil, rmErr
 		}
+		_ = os.Remove(filepath.Join(ctxDir, contextMetaFileName))
 		return &MaterializeContextResult{
 			ContextFilePath: ctxFile,
 			PreservedManual: preservedManual,
@@ -593,6 +706,15 @@ func MaterializeContext(ctx context.Context, wtMgr *WorktreeManager, ptyMgr *PTY
 	if err := writeFileAtomic(ctxFile, []byte(finalContent), 0o600); err != nil {
 		return nil, err
 	}
+	var writtenKeys []string
+	if !req.Clear {
+		for _, sn := range req.Snippets {
+			if k := KBSnippetKey(sn.Source, sn.ID); k != "" {
+				writtenKeys = append(writtenKeys, k)
+			}
+		}
+	}
+	writeContextMeta(ctxDir, writtenKeys, finalContent, inner, nowStr)
 
 	estTok := EstimateTokens(inner)
 	if estTok == 0 && finalContent != "" {

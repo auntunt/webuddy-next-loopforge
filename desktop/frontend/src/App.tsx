@@ -23,7 +23,7 @@ import {
   toggleKBKey,
   type KBScopeState,
 } from './lib/kbSelection';
-import type { BridgeStatus, ContextSnippet, DistillationReport, PTYSessionSummary, PendingCollabLoop, RemoteSnapshot, RiskCheckResult, StateResponse } from './lib/types';
+import type { BridgeStatus, ContextSnippet, ContextStaleStatus, DistillationReport, PTYSessionSummary, PendingCollabLoop, RemoteSnapshot, RiskCheckResult, StateResponse } from './lib/types';
 
 const THEME_KEY = 'wb-companion:theme';
 
@@ -69,6 +69,8 @@ export default function App() {
     markerCount?: number;
   } | null>(null);
   const [kbClearOpen, setKbClearOpen] = useState(false);
+  const [kbStaleByScope, setKbStaleByScope] = useState<Record<string, ContextStaleStatus | null>>({});
+  const [kbStaleDismissed, setKbStaleDismissed] = useState<Record<string, string>>({});
   const kbRequestSeq = useRef(0);
   const kbAbortRef = useRef<AbortController | null>(null);
   const kbScopeKeyRef = useRef('');
@@ -147,17 +149,22 @@ export default function App() {
   const currentWorktree = (stateData?.worktrees || []).find(w => w.id === selectedWtId) || null;
   const currentScopeKey = kbScopeKey(currentWorktree?.projectId, currentWorktree?.id);
   const currentScopePid = currentWorktree?.projectId || '';
+  const currentScopeWtId = currentWorktree?.id || '';
   kbScopeKeyRef.current = currentScopeKey;
   const currentKBScope = kbScopes[currentScopeKey] ?? emptyKBScope();
+  const currentKBStale = kbStaleByScope[currentScopeKey] ?? null;
+  const currentStaleSig = (currentKBStale?.staleKeys || []).join('|');
+  const currentStaleDismissed = Boolean(currentStaleSig && kbStaleDismissed[currentScopeKey] === currentStaleSig);
   const kbSummary = summarizeKBSelection(currentKBScope, kbSnippets);
   const selectedKeySet = new Set(currentKBScope.selectedKeys);
 
   const sessions = runningSessions(stateData?.sessions || [], currentWorktree);
   const activeSessionId = sessions.find(s => s.id === preferredSessionId)?.id ?? sessions[0]?.id ?? null;
 
-  const loadKB = useCallback(async (opts?: { query?: string; scopeKey?: string; projectId?: string; alsoRefreshCatalog?: boolean }) => {
+  const loadKB = useCallback(async (opts?: { query?: string; scopeKey?: string; projectId?: string; worktreeId?: string; alsoRefreshCatalog?: boolean }) => {
     const scopeKey = opts?.scopeKey ?? kbScopeKeyRef.current;
     const pid = opts?.projectId ?? currentScopePid;
+    const wtId = opts?.worktreeId ?? currentScopeWtId;
     const q = opts?.query ?? kbQueryRef.current;
     kbAbortRef.current?.abort();
     const controller = new AbortController();
@@ -167,13 +174,16 @@ export default function App() {
     setKbError('');
 
     try {
-      const res = await companionApi.fetchKB(pid, q, controller.signal);
+      const res = await companionApi.fetchKB(pid, q, controller.signal, wtId);
       if (reqId !== kbRequestSeq.current || scopeKey !== kbScopeKeyRef.current || controller.signal.aborted) {
         return;
       }
       const nextSnippets = res.snippets || [];
       const warnings = res.warnings || [];
       setKbSnippets(nextSnippets);
+      if (q.trim() === '') {
+        setKbStaleByScope(prev => ({ ...prev, [scopeKey]: res.contextStale ?? null }));
+      }
       setKbScopes(prev => {
         const base = prev[scopeKey] ?? emptyKBScope();
         const updated = q.trim() === ''
@@ -182,8 +192,9 @@ export default function App() {
         return { ...prev, [scopeKey]: updated };
       });
       if (opts?.alsoRefreshCatalog && q.trim() !== '') {
-        void companionApi.fetchKB(pid, '').then(full => {
+        void companionApi.fetchKB(pid, '', undefined, wtId).then(full => {
           if (scopeKey !== kbScopeKeyRef.current) return;
+          setKbStaleByScope(prev => ({ ...prev, [scopeKey]: full.contextStale ?? null }));
           setKbScopes(prev => {
             const base = prev[scopeKey] ?? emptyKBScope();
             return { ...prev, [scopeKey]: applyUnfilteredKBLoad(base, full.snippets || [], full.warnings || []) };
@@ -200,7 +211,7 @@ export default function App() {
         setKbLoading(false);
       }
     }
-  }, [currentScopePid]);
+  }, [currentScopePid, currentScopeWtId]);
 
   const loadDiff = useCallback(async (wtId: string) => {
     const request = ++diffRequest.current;
@@ -424,6 +435,7 @@ export default function App() {
       const r = res.result;
       setKbConflict(null);
       setKbClearOpen(false);
+      setKbStaleByScope(prev => ({ ...prev, [scopeKey]: null }));
       setKbScopes(prev => {
         const cur = prev[scopeKey] ?? emptyKBScope();
         return {
@@ -836,6 +848,12 @@ export default function App() {
             snippets={kbSnippets}
             selectedKeySet={selectedKeySet}
             summary={kbSummary}
+            contextStale={currentKBStale}
+            staleDismissed={currentStaleDismissed}
+            onDismissStale={() => {
+              if (!currentStaleSig) return;
+              setKbStaleDismissed(prev => ({ ...prev, [currentScopeKey]: currentStaleSig }));
+            }}
             lastWritten={currentKBScope.lastWritten}
             kbQuery={kbQuery}
             kbLoading={kbLoading}

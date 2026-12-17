@@ -3,6 +3,7 @@ import type {
   CancelLoopGuard,
   CancelLoopResult,
   ContextSnippet,
+  ContextStaleStatus,
   DistillationReport,
   MaterializeResult,
   PTYSessionSummary,
@@ -98,9 +99,9 @@ export const companionApi = {
   fetchState: () => req<StateResponse>('/api/state'),
   fetchRemote: (projectId = '') =>
     req<RemoteSnapshot>('/api/remote' + (projectId ? `?projectId=${encodeURIComponent(projectId)}` : '')),
-  fetchKB: (projectId = '', q = '', signal?: AbortSignal) =>
-    req<{ ok: boolean; snippets: ContextSnippet[]; warnings?: string[] }>(
-      `/api/kb?projectId=${encodeURIComponent(projectId)}&q=${encodeURIComponent(q)}`,
+  fetchKB: (projectId = '', q = '', signal?: AbortSignal, worktreeId = '') =>
+    req<{ ok: boolean; snippets: ContextSnippet[]; warnings?: string[]; contextStale?: ContextStaleStatus }>(
+      `/api/kb?projectId=${encodeURIComponent(projectId)}&worktreeId=${encodeURIComponent(worktreeId)}&q=${encodeURIComponent(q)}`,
       { signal },
     ),
   materializeContext: (body: {

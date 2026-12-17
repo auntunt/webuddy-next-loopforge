@@ -265,6 +265,13 @@
             <button class="btn sm" id="btnWriteContext" style="flex:1">📦 写入 .webuddy/context.md</button>
             <button class="btn primary sm" id="btnInjectActive" style="flex:1">⚡ 写入并注入活跃 TUI</button>
           </div>
+          <div id="kbStaleFileBanner" style="display:none;background:rgba(251,191,36,.12);border:1px solid rgba(251,191,36,.45);border-radius:6px;padding:6px 8px;font-size:11px;line-height:1.4;color:var(--text)">
+            <div id="kbStaleFileText"></div>
+            <div style="display:flex;gap:8px;margin-top:5px">
+              <button class="btn sm" id="btnDismissStaleKB" type="button">忽略提示</button>
+              <button class="btn sm" id="btnRefreshStaleKB" type="button">刷新检查</button>
+            </div>
+          </div>
           <div id="kbMissingBanner" style="display:none;background:rgba(248,113,113,.1);border:1px solid rgba(248,113,113,.4);border-radius:6px;padding:6px 8px;font-size:11px;line-height:1.4;color:var(--text)">
             <div id="kbMissingText"></div>
             <div style="display:flex;gap:8px;margin-top:5px">
@@ -451,6 +458,8 @@ function getKbScope(scopeKey) {
       unavailableKeys: [],
       conflict: null,
       lastWritten: null,
+      contextStale: null,
+      staleDismissedKey: '',
     };
   }
   return state.kbScopes[scopeKey];
@@ -598,19 +607,21 @@ async function loadKB(opts = {}) {
   const qRaw = input.value.trim();
   const q = encodeURIComponent(qRaw);
   const pid = encodeURIComponent((wt && wt.projectId) || '');
+  const wtId = encodeURIComponent((wt && wt.id) || '');
   if (state.kbAbort) state.kbAbort.abort();
   state.kbAbort = new AbortController();
   const seq = ++state.kbReqSeq;
   state.kbLoading = true;
   renderKBList();
   try {
-    const res = await api(`/api/kb?projectId=${pid}&q=${q}`, { signal: state.kbAbort.signal });
+    const res = await api(`/api/kb?projectId=${pid}&worktreeId=${wtId}&q=${q}`, { signal: state.kbAbort.signal });
     if (seq !== state.kbReqSeq || scopeKey !== getKbScopeKey(currentWorktree())) return;
     const snippets = res.snippets || [];
     const warnings = res.warnings || [];
     const sc = getKbScope(scopeKey);
     if (qRaw === '') {
       applyUnfilteredCatalogToScope(sc, snippets, warnings);
+      sc.contextStale = res.contextStale || null;
     } else {
       const matched = {};
       snippets.forEach(s => { matched[kbKey(s)] = s; });
@@ -624,9 +635,10 @@ async function loadKB(opts = {}) {
       });
       if (opts.alsoRefreshCatalog) {
         try {
-          const fullRes = await api(`/api/kb?projectId=${pid}&q=`, { signal: state.kbAbort.signal });
+          const fullRes = await api(`/api/kb?projectId=${pid}&worktreeId=${wtId}&q=`, { signal: state.kbAbort.signal });
           if (seq === state.kbReqSeq && scopeKey === getKbScopeKey(currentWorktree())) {
             applyUnfilteredCatalogToScope(sc, fullRes.snippets || [], fullRes.warnings || []);
+            sc.contextStale = fullRes.contextStale || null;
           }
         } catch (err) {
           if (err && err.name === 'AbortError') return;
@@ -1031,6 +1043,16 @@ function renderKBList() {
   document.getElementById('btnWriteContext').disabled = blocked;
   document.getElementById('btnInjectActive').disabled = blocked;
 
+  const staleBanner = document.getElementById('kbStaleFileBanner');
+  const staleKeys = Array.isArray(sc.contextStale?.staleKeys) ? sc.contextStale.staleKeys : [];
+  const staleSig = staleKeys.join('|');
+  if (sc.contextStale?.hasStale && staleSig && sc.staleDismissedKey !== staleSig) {
+    document.getElementById('kbStaleFileText').textContent =
+      `当前工作区 .webuddy/context.md 包含 ${sc.contextStale.staleCount || staleKeys.length} 条已撤销或失效的旧规则。为保护手写备注，不会自动改写文件；请核对勾选后手动重新写入以同步。`;
+    staleBanner.style.display = 'block';
+  } else {
+    staleBanner.style.display = 'none';
+  }
   const missingBanner = document.getElementById('kbMissingBanner');
   if (missingCount > 0) {
     const labels = sc.missingKeys.map(k => safeMissingLabel(sc, k)).join('、');
@@ -1161,6 +1183,10 @@ async function materializeKB(injectSessionId, mode = 'safe', clear = false) {
     const r = res.result;
     sc.lastWritten = r;
     sc.conflict = null;
+    if (r.fileModified !== false) {
+      sc.contextStale = null;
+      sc.staleDismissedKey = '';
+    }
     if (clear) {
       alert(r.preservedManual ? '已清空生成区，区块外手写备注已保留。' : '已清空 .webuddy/context.md 生成区。');
     } else {
@@ -1245,6 +1271,13 @@ document.getElementById('btnClearContext').onclick = () => {
   }
 };
 document.getElementById('btnReloadKB').onclick = () => loadKB({ alsoRefreshCatalog: true });
+document.getElementById('btnRefreshStaleKB').onclick = () => loadKB({ alsoRefreshCatalog: true });
+document.getElementById('btnDismissStaleKB').onclick = () => {
+  const sc = getKbScope(getKbScopeKey(currentWorktree()));
+  const keys = Array.isArray(sc.contextStale?.staleKeys) ? sc.contextStale.staleKeys : [];
+  sc.staleDismissedKey = keys.join('|');
+  renderKBList();
+};
 document.getElementById('btnRetryMissingKB').onclick = () => loadKB({ alsoRefreshCatalog: true });
 document.getElementById('btnRetryUnavailableKB').onclick = () => loadKB({ alsoRefreshCatalog: true });
 document.getElementById('btnConflictTogglePreview').onclick = () => {

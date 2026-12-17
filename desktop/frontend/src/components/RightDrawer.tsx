@@ -1,6 +1,6 @@
 import { ShieldCheck } from 'lucide-react';
 import { kbSnippetKey, type KBSelectionSummary, type KBWriteRecord } from '../lib/kbSelection';
-import type { ContextSnippet, RiskCheckResult } from '../lib/types';
+import type { ContextSnippet, ContextStaleStatus, RiskCheckResult } from '../lib/types';
 
 interface RightDrawerProps {
   open: boolean;
@@ -9,6 +9,9 @@ interface RightDrawerProps {
   snippets: ContextSnippet[];
   selectedKeySet: Set<string>;
   summary: KBSelectionSummary;
+  contextStale?: ContextStaleStatus | null;
+  staleDismissed?: boolean;
+  onDismissStale?: () => void;
   lastWritten: KBWriteRecord | null;
   kbQuery: string;
   kbLoading: boolean;
@@ -179,6 +182,24 @@ export function RightDrawer(props: RightDrawerProps) {
           </div>
 
           <div className="flex flex-col gap-2 border-t border-[var(--border)] bg-[var(--card)] p-2.5">
+            {props.contextStale?.hasStale && !props.staleDismissed && (
+              <div className="rounded border border-[var(--warning)]/50 bg-[var(--warning-soft)] px-2 py-1.5 text-[11px] text-[var(--foreground)]">
+                <div>
+                  当前工作区 .webuddy/context.md 包含 {props.contextStale.staleCount} 条已撤销或失效的旧规则。为保护手写备注，不会自动改写文件；请核对勾选后手动重新写入以同步。
+                </div>
+                <div className="mt-1 flex gap-2">
+                  {props.onDismissStale && (
+                    <button onClick={props.onDismissStale} className="font-medium underline hover:opacity-80">
+                      忽略提示
+                    </button>
+                  )}
+                  <button onClick={props.onReloadKB} className="font-medium underline hover:opacity-80">
+                    刷新检查
+                  </button>
+                </div>
+              </div>
+            )}
+
             {summary.missing > 0 && (
               <div className="rounded border border-[var(--warning)]/40 bg-[var(--warning-soft)] px-2 py-1.5 text-[11px] text-[var(--foreground)]">
                 <div>

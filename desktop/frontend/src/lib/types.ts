@@ -123,6 +123,12 @@ export interface ContextSnippet {
   tags?: string[];
 }
 
+export interface ContextStaleStatus {
+  hasStale: boolean;
+  staleCount: number;
+  staleKeys: string[];
+}
+
 export interface MaterializeResult {
   contextFilePath: string;
   snippetCount: number;

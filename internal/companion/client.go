@@ -376,6 +376,10 @@ type SharedKBItem struct {
 	Tags              []string `json:"tags,omitempty"`
 	Confirmed         bool     `json:"confirmed,omitempty"`
 	Conflict          bool     `json:"conflict,omitempty"`
+	Scope             string   `json:"scope,omitempty"`
+	ApprovalStatus    string   `json:"approvalStatus,omitempty"`
+	Revoked           bool     `json:"revoked,omitempty"`
+	ExpiresAt         string   `json:"expiresAt,omitempty"`
 	UpdatedAt         string   `json:"updatedAt,omitempty"`
 }
 

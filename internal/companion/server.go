@@ -956,10 +956,17 @@ func NewServer(svc *Service) http.Handler {
 	r.GET("/api/kb", func(c *gin.Context) {
 		pid := strings.TrimSpace(c.Query("projectId"))
 		q := strings.TrimSpace(c.Query("q"))
+		wtID := strings.TrimSpace(c.Query("worktreeId"))
 		ctx := c.Request.Context()
 
 		snippets, warnings := svc.aggregateKB(ctx, pid, q)
-		c.JSON(http.StatusOK, gin.H{"ok": true, "snippets": snippets, "warnings": warnings})
+		resp := gin.H{"ok": true, "snippets": snippets, "warnings": warnings}
+		if q == "" && wtID != "" && svc.Worktrees != nil {
+			if wt, ok := svc.Worktrees.Get(wtID); ok {
+				resp["contextStale"] = CheckWorktreeContextStale(wt.Path, snippets, warnings)
+			}
+		}
+		c.JSON(http.StatusOK, resp)
 	})
 
 	r.POST("/api/context/materialize", func(c *gin.Context) {

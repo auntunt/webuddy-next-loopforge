@@ -97,9 +97,31 @@ func (s *Service) aggregateKB(ctx context.Context, pid, q string) ([]ContextSnip
 	return snippets, append(localWarnings, warnings...)
 }
 
+func isSharedKBItemInactive(it SharedKBItem, now time.Time) bool {
+	if it.Revoked || strings.EqualFold(strings.TrimSpace(it.ApprovalStatus), "revoked") {
+		return true
+	}
+	rawExp := strings.TrimSpace(it.ExpiresAt)
+	if rawExp == "" {
+		return false
+	}
+	ts, err := time.Parse(time.RFC3339Nano, rawExp)
+	if err != nil {
+		ts, err = time.Parse(time.RFC3339, rawExp)
+	}
+	if err != nil {
+		return false
+	}
+	return now.After(ts)
+}
+
 func knowledgeSnippets(items []SharedKBItem, source string) []ContextSnippet {
+	now := time.Now().UTC()
 	out := make([]ContextSnippet, 0, len(items))
 	for _, it := range items {
+		if isSharedKBItemInactive(it, now) {
+			continue
+		}
 		category := it.SourceType
 		if source == "project_kb" {
 			category = firstNonEmptyStr(category, "project")

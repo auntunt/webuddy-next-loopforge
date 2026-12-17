@@ -6,10 +6,13 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"agentflow/internal/domain"
 )
@@ -311,5 +314,121 @@ func TestRetest5e39b888ApplyRemoteCommandRejectsCancelledWithSentinel(t *testing
 		PayloadMarkdown: "保留表头",
 	}, commandMeta{}); err == nil || !strings.Contains(err.Error(), "loop_cancelled") {
 		t.Fatalf("expected loop_cancelled error, got %v", err)
+	}
+}
+
+func TestRetest5e39b888CompanionSkipsRevokedKBAndSurfacesNonDestructiveStaleHint(t *testing.T) {
+	t.Setenv("WEBUDDY_COMPANION_HOME", t.TempDir())
+	t.Setenv("WEBUDDY_COMPANION_DISABLE_KEYRING", "1")
+
+	repoDir := initTempGitRepo(t)
+	cfg := DefaultConfig()
+	cfg.ServerURL = "http://127.0.0.1:9999"
+	cfg.APIToken = "test-tok"
+	svc, err := NewService(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.PTYs.CloseAll()
+
+	revokedSecretTitle := "REVOKED-SECRET-TITLE-99"
+	revokedSecretBody := "仅已核验的记录可以导出 SECRET-BODY-88"
+	ruleRevoked := false
+	projStatus := 200
+	svc.API().http.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/api/rules":
+			return jsonResp(200, `{"ok":true,"rules":[{"id":"r_tz","projectId":"proj_p","name":"TZ-Time-48","content":"UTC timestamps","enabled":true,"updatedAt":"2026-12-17T10:00:00Z"}]}`), nil
+		case "/api/webuddy/kb/shared":
+			return jsonResp(200, `{"ok":true,"items":[{"id":"kb_exp","title":"EXPIRED-SHOULD-DROP","content":"expired body","expiresAt":"`+time.Now().UTC().Add(-time.Hour).Format(time.RFC3339)+`"}]}`), nil
+		case "/api/webuddy/kb/project-knowledge":
+			if projStatus != 200 {
+				return jsonResp(projStatus, `{"error":"temporary 503"}`), nil
+			}
+			if ruleRevoked {
+				return jsonResp(200, `{"ok":true,"items":[{"id":"kb_old","title":"`+revokedSecretTitle+`","content":"`+revokedSecretBody+`","sourceType":"experience","revoked":true,"approvalStatus":"revoked"}]}`), nil
+			}
+			return jsonResp(200, `{"ok":true,"items":[{"id":"kb_old","title":"`+revokedSecretTitle+`","content":"`+revokedSecretBody+`","sourceType":"experience","approvalStatus":"approved"}]}`), nil
+		default:
+			return jsonResp(200, `{"ok":true,"items":[]}`), nil
+		}
+	})
+
+	wt, err := svc.Worktrees.EnsureWorktree(t.Context(), EnsureWorktreeRequest{
+		RepoPath:  repoDir,
+		Branch:    "wt-stale-hint",
+		ProjectID: "proj_p",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ts := httptest.NewServer(NewServer(svc))
+	defer ts.Close()
+
+	// Write kb_old + r_tz initially while kb_old is active.
+	matBody, _ := json.Marshal(map[string]any{
+		"worktreeId":    wt.ID,
+		"projectId":     "proj_p",
+		"selectedKeys":  []string{"project_kb:kb_old", "rule:r_tz"},
+		"verifyCatalog": true,
+	})
+	mResp, err := http.Post(ts.URL+"/api/context/materialize", "application/json", bytes.NewReader(matBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mResp.StatusCode != http.StatusOK {
+		var raw map[string]any
+		_ = json.NewDecoder(mResp.Body).Decode(&raw)
+		mResp.Body.Close()
+		t.Fatalf("initial materialize failed: %d %+v", mResp.StatusCode, raw)
+	}
+	mResp.Body.Close()
+	ctxPath := filepath.Join(wt.Path, ".webuddy", "context.md")
+	beforeBytes, err := os.ReadFile(ctxPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Revoke kb_old upstream; even if project-knowledge still serialized a revoked item,
+	// Companion knowledgeSnippets must filter it out, context.md stays untouched,
+	// and GET /api/kb?worktreeId=... returns non-destructive stale hint without leaking title/body.
+	ruleRevoked = true
+	kbResp, err := http.Get(ts.URL + "/api/kb?projectId=proj_p&worktreeId=" + wt.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var kbBody struct {
+		OK           bool                `json:"ok"`
+		Snippets     []ContextSnippet    `json:"snippets"`
+		ContextStale *ContextStaleStatus `json:"contextStale"`
+	}
+	_ = json.NewDecoder(kbResp.Body).Decode(&kbBody)
+	rawKB, _ := json.Marshal(kbBody)
+	kbResp.Body.Close()
+	if strings.Contains(string(rawKB), revokedSecretTitle) || strings.Contains(string(rawKB), revokedSecretBody) || strings.Contains(string(rawKB), "EXPIRED-SHOULD-DROP") {
+		t.Fatalf("revoked or expired text leaked in /api/kb response: %s", string(rawKB))
+	}
+	if kbBody.ContextStale == nil || !kbBody.ContextStale.HasStale || kbBody.ContextStale.StaleCount != 1 {
+		t.Fatalf("expected non-destructive contextStale count=1, got %+v", kbBody.ContextStale)
+	}
+	afterBytes, _ := os.ReadFile(ctxPath)
+	if !bytes.Equal(beforeBytes, afterBytes) {
+		t.Fatalf(".webuddy/context.md must not be auto-rewritten when upstream rule is revoked")
+	}
+
+	// Transient 503 on project_kb must NOT mark kb_old as stale.
+	projStatus = 503
+	kbTransient, err := http.Get(ts.URL + "/api/kb?projectId=proj_p&worktreeId=" + wt.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var kbTransBody struct {
+		ContextStale *ContextStaleStatus `json:"contextStale"`
+	}
+	_ = json.NewDecoder(kbTransient.Body).Decode(&kbTransBody)
+	kbTransient.Body.Close()
+	if kbTransBody.ContextStale != nil && kbTransBody.ContextStale.HasStale {
+		t.Fatalf("transient 503 must not flag stale context file: %+v", kbTransBody.ContextStale)
 	}
 }
