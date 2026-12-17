@@ -163,9 +163,8 @@ test('P0-2 cancelled run renders terminal state, suppresses old questions, and u
   assert.ok(bar.innerHTML.includes('data-primary-action="retry"'));
   assert.equal(h.nodes.get('#ctQuestions').innerHTML, '');
   const start = h.nodes.get('#ctStart');
-  assert.equal(start.disabled, false);
-  assert.equal(start.hidden, false);
-  assert.equal(start.textContent, '重新开始处理');
+  assert.equal(start.hidden, true);
+  assert.ok(bar.innerHTML.includes('class="ct-btn-primary" data-primary-action="retry">重新开始</button>'));
 
   // Member without handoff permission sees owner guidance instead of broken reply/restart buttons.
   const noPerm = harness({canHandoff:false});

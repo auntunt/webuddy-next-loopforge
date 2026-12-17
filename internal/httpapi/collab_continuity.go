@@ -2238,6 +2238,9 @@ func (h *collabHandlers) dispatchTopic(c *gin.Context) {
 	}
 	linkedIssue := h.ensureLinkedIssue(updatedTopic)
 	h.updateLinkedIssueStatus(updatedTopic, "in_progress")
+	if linkedIssue != nil {
+		linkedIssue.Status = "in_progress"
+	}
 	c.JSON(201, gin.H{
 		"ok":                     true,
 		"run":                    run,
