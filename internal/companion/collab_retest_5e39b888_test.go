@@ -272,3 +272,44 @@ func TestRetest5e39b888ConcurrentDoubleCancelEmitsSingleCancel(t *testing.T) {
 		t.Fatalf("expected 1 cancelled outbox event, got %d", cancelEvents.Load())
 	}
 }
+
+func TestRetest5e39b888ApplyRemoteCommandRejectsCancelledWithSentinel(t *testing.T) {
+	t.Setenv("WEBUDDY_COMPANION_HOME", t.TempDir())
+	t.Setenv("WEBUDDY_COMPANION_DISABLE_KEYRING", "1")
+
+	l, s, _ := loopFixture(t)
+	defer l.svc.PTYs.CloseAll()
+
+	l.run = func(_ context.Context, _ CollabLoopState) (string, error) {
+		return "waiting_human: 需要确认吗？", nil
+	}
+	l.svc.API().http.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/api/collab/topics/") {
+			return jsonResp(200, `{"topic":{"id":"`+s.TopicID+`","slug":"demo","projectId":"project","title":"导出任务","status":"active"}}`), nil
+		}
+		return jsonResp(200, `{"ok":true}`), nil
+	})
+
+	if _, err := l.StartLoop(s); err != nil {
+		t.Fatal(err)
+	}
+	st := loopIdle(t, l, "waiting_human")
+	if _, outcome, err := l.CancelLoopGuarded(t.Context(), s.TopicID, CancelLoopGuard{
+		ExpectedGuard:        st.GuardToken,
+		ExpectedStateVersion: st.StateVersion,
+		ExpectedLoopID:       st.ID,
+	}); err != nil || outcome != CancelOutcomeCancelled {
+		t.Fatalf("CancelLoopGuarded: outcome=%s err=%v", outcome, err)
+	}
+	if _, err := l.ApplyRemoteCommand(t.Context(), domain.CollabCommand{
+		ID:              "cmd_late_reply",
+		RequestID:       "req_late_reply",
+		TopicID:         s.TopicID,
+		Kind:            "reply",
+		QuestionID:      st.QuestionID,
+		TargetRound:     st.Round,
+		PayloadMarkdown: "保留表头",
+	}, commandMeta{}); err == nil || !strings.Contains(err.Error(), "loop_cancelled") {
+		t.Fatalf("expected loop_cancelled error, got %v", err)
+	}
+}

@@ -261,6 +261,70 @@ func supersedeStaleBlockingQuestions(tx *repo.Store, entries []domain.CollabEntr
 	return archivedPrompts
 }
 
+func closeBlockingQuestionsForCancel(tx *repo.Store, entries []domain.CollabEntry, round int) int {
+	closed := 0
+	for _, e := range entries {
+		if e.Stance != "question" || strings.TrimSpace(e.MetaJSON) == "" {
+			continue
+		}
+		var q domain.CollabBlockingQuestion
+		if json.Unmarshal([]byte(e.MetaJSON), &q) != nil || strings.TrimSpace(q.QuestionID) == "" {
+			continue
+		}
+		if round > 0 && q.Round > 0 && q.Round > round {
+			continue
+		}
+		if q.Status != "" && q.Status != "open" && q.Status != "replied" {
+			continue
+		}
+		q.Status = "closed"
+		if raw, err := json.Marshal(q); err == nil {
+			e.MetaJSON = string(raw)
+			if _, err := tx.UpdateCollabEntry(e); err == nil {
+				closed++
+			}
+		}
+	}
+	return closed
+}
+
+func cancelPendingReplyCommands(tx *repo.Store, topicID string, round int) {
+	cmds, err := tx.ListCollabCommandsByFilter(topicID, []string{"queued", "claimed"}, "reply", 0, 100)
+	if err != nil {
+		return
+	}
+	for _, cm := range cmds {
+		if round > 0 && cm.TargetRound > 0 && cm.TargetRound > round {
+			continue
+		}
+		cm.Status = "cancelled"
+		cm.RejectReason = "loop_cancelled: 任务已取消"
+		_, _ = tx.UpdateCollabCommand(cm)
+	}
+}
+
+func isTerminalCancelReject(reason string, run domain.CollabDispatchRun, hasRun bool) bool {
+	if strings.Contains(reason, "loop_cancelled") || strings.Contains(reason, "Loop 已取消") {
+		return true
+	}
+	return hasRun && strings.EqualFold(strings.TrimSpace(run.Status), "cancelled")
+}
+
+func formatCancellerLabel(actor, deviceName string) string {
+	a := strings.TrimSpace(actor)
+	d := strings.TrimSpace(deviceName)
+	switch {
+	case a != "" && d != "" && a != d:
+		return fmt.Sprintf("%s（%s）", a, d)
+	case a != "":
+		return a
+	case d != "":
+		return d
+	default:
+		return "执行端"
+	}
+}
+
 func applyCommandHandoffNotice(metaJSON, text string) string {
 	if strings.TrimSpace(metaJSON) == "" || strings.Contains(text, "【转交接力提示】") || strings.Contains(text, "【未确认停止强行接管提示】") {
 		return text
@@ -360,12 +424,21 @@ func (h *collabHandlers) enrichTopicDetail(c *gin.Context, t domain.CollabTopic,
 		cmds = []domain.CollabCommand{}
 	}
 	resp["commands"] = cmds
-	resp["questions"] = extractBlockingQuestionsForRound(entries, t.ActiveRound)
+	latest, hasLatest, _ := h.repo.LatestCollabDispatchRun(t.ID)
+	qs := extractBlockingQuestionsForRound(entries, t.ActiveRound)
+	if hasLatest && strings.EqualFold(strings.TrimSpace(latest.Status), "cancelled") {
+		for i := range qs {
+			if (qs[i].Round <= 0 || latest.Round <= 0 || qs[i].Round <= latest.Round) &&
+				(qs[i].Status == "" || qs[i].Status == "open" || qs[i].Status == "replied") {
+				qs[i].Status = "closed"
+			}
+		}
+	}
+	resp["questions"] = qs
 	rules, conflicts := h.resolveEffectiveRules(t, "", 5)
 	resp["rules"] = rules
 	resp["ruleConflicts"] = conflicts
 	resp["notificationConfigured"] = h.hasNotificationChannel(t.ProjectID)
-	latest, hasLatest, _ := h.repo.LatestCollabDispatchRun(t.ID)
 	_, latestTR := latestTakeoverRequest(entries)
 	canHandoff := false
 	actorUID := int64(0)
@@ -1273,7 +1346,30 @@ func (h *collabHandlers) ackCommand(c *gin.Context) {
 						}
 						run = domain.CollabDispatchRun{}
 					} else {
-						run.Status, run.Verdict = "cancelled", "cancelled"
+						matchesRun := cur.TargetRunID != "" && (run.ID == cur.TargetRunID || run.InstanceID == cur.TargetRunID)
+						sameRunOrOlder := matchesRun || (cur.TargetRunID == "" && (cur.TargetRound <= 0 || run.Round <= cur.TargetRound))
+						if cur.TargetRound > 0 && run.Round > cur.TargetRound {
+							sameRunOrOlder = false
+						}
+						closeRound := cur.TargetRound
+						if closeRound <= 0 && sameRunOrOlder {
+							closeRound = run.Round
+						}
+						if entries, eErr := tx.ListCollabEntries(t.ID); eErr == nil && (closeRound > 0 || sameRunOrOlder) {
+							closeBlockingQuestionsForCancel(tx, entries, closeRound)
+						}
+						if closeRound > 0 || sameRunOrOlder {
+							cancelPendingReplyCommands(tx, t.ID, closeRound)
+						}
+						if sameRunOrOlder {
+							run.Status, run.Verdict = "cancelled", "cancelled"
+							if strings.TrimSpace(run.Summary) == "" {
+								run.Summary = fmt.Sprintf("已由 %s 取消第 %d 轮任务；如需继续请重新开始。", formatCancellerLabel(cur.CreatedBy, dev.Name), max(1, run.Round))
+							}
+							nextIssueStatus = "cancelled"
+						} else {
+							run = domain.CollabDispatchRun{}
+						}
 					}
 				} else if cur.Kind == "continue" && !isActiveCollabRun(run.Status) {
 					nextRound := max(run.Round, cur.TargetRound) + 1
@@ -1350,8 +1446,37 @@ func (h *collabHandlers) ackCommand(c *gin.Context) {
 				nextIssueStatus = "in_progress"
 			}
 		} else if in.Status == "rejected" && cur.Kind != "cancel" {
+			run, rOK, _ := tx.LatestCollabDispatchRun(t.ID)
+			if isTerminalCancelReject(cur.RejectReason, run, rOK) {
+				matchesRun := rOK && cur.TargetRunID != "" && (run.ID == cur.TargetRunID || run.InstanceID == cur.TargetRunID)
+				sameRunOrOlder := rOK && (matchesRun || (cur.TargetRunID == "" && (cur.TargetRound <= 0 || run.Round <= cur.TargetRound)))
+				if rOK && cur.TargetRound > 0 && run.Round > cur.TargetRound {
+					sameRunOrOlder = false
+				}
+				closeRound := cur.TargetRound
+				if closeRound <= 0 && sameRunOrOlder {
+					closeRound = run.Round
+				}
+				if entries, eErr := tx.ListCollabEntries(t.ID); eErr == nil && (closeRound > 0 || sameRunOrOlder) {
+					closeBlockingQuestionsForCancel(tx, entries, closeRound)
+				}
+				if closeRound > 0 || sameRunOrOlder {
+					cancelPendingReplyCommands(tx, t.ID, closeRound)
+				}
+				if sameRunOrOlder {
+					run.Status = "cancelled"
+					run.Verdict = "cancelled"
+					if strings.TrimSpace(run.Summary) == "" {
+						run.Summary = fmt.Sprintf("已由 %s 取消第 %d 轮任务；如需继续请重新开始。", formatCancellerLabel("", dev.Name), max(1, run.Round))
+					}
+					_, _ = tx.UpdateCollabDispatchRun(run)
+					nextIssueStatus = "cancelled"
+				}
+				updatedTopic = fresh
+				return nil
+			}
 			friendlyReason = friendlyRejectReason(dev.Name, cur.RejectReason)
-			if run, rOK, _ := tx.LatestCollabDispatchRun(t.ID); rOK && (cur.TargetRunID == "" || run.ID == cur.TargetRunID || isActiveCollabRun(run.Status)) {
+			if rOK && (cur.TargetRunID == "" || run.ID == cur.TargetRunID || isActiveCollabRun(run.Status)) {
 				run.Status = "failed"
 				run.Verdict = "failed"
 				run.LastError = friendlyReason
@@ -2505,6 +2630,16 @@ func (h *collabHandlers) replyQuestion(c *gin.Context) {
 			}
 			updatedTopic = fresh
 			return nil
+		}
+		latestRun, hasLatestRun, _ := tx.LatestCollabDispatchRun(t.ID)
+		if hasLatestRun && strings.EqualFold(strings.TrimSpace(latestRun.Status), "cancelled") && (q.Round <= 0 || latestRun.Round >= q.Round) {
+			return &deliveryError{status: 409, code: "run_cancelled", message: "当前任务已取消，无法继续答复；已保留你输入的内容，如需继续请点击「重新开始」。"}
+		}
+		if hasLatestRun && q.Round > 0 && latestRun.Round == q.Round && (strings.EqualFold(latestRun.Status, "done") || strings.EqualFold(latestRun.Status, "passed")) {
+			return &deliveryError{status: 409, code: "question_stale", message: "当前轮次已完成，无需继续答复。"}
+		}
+		if q.Status == "closed" {
+			return &deliveryError{status: 409, code: "question_closed", message: "该问题已关闭，无需重复提交"}
 		}
 		if q.Status != "" && q.Status != "open" {
 			return &deliveryError{status: 409, code: "question_already_replied", message: "该问题已答复或已关闭，无需重复提交"}
@@ -3750,6 +3885,11 @@ func (h *collabHandlers) ingestLoopEvent(c *gin.Context) {
 		if normStatus == "done" {
 			verdict = "passed"
 		}
+		if foundRun && strings.EqualFold(strings.TrimSpace(run.Status), "cancelled") && normStatus != "cancelled" &&
+			(round <= run.Round || (in.RunID != "" && in.RunID == run.InstanceID)) {
+			ignoredReason = "run_cancelled"
+			return nil
+		}
 		adoptedCV := in.ContextVersion
 		if adoptedCV <= 0 {
 			if foundRun && run.AdoptedContextVersion > 0 {
@@ -4109,7 +4249,7 @@ func (h *collabHandlers) ingestLoopEvent(c *gin.Context) {
 		}
 
 		// Blocking question -> structured CollabBlockingQuestion entry.
-		if in.Question != "" && (in.Kind == "question" || normStatus == "waiting_human") {
+		if in.Question != "" && (in.Kind == "question" || normStatus == "waiting_human") && normStatus != "cancelled" {
 			qid := nonEmptyStr(strings.TrimSpace(in.QuestionID), "q_"+in.EventID)
 			promptText := strings.TrimSpace(in.Question)
 			qExists := false
@@ -4166,6 +4306,37 @@ func (h *collabHandlers) ingestLoopEvent(c *gin.Context) {
 			}
 		}
 
+		if normStatus == "cancelled" {
+			closeBlockingQuestionsForCancel(tx, entries, round)
+			cancelPendingReplyCommands(tx, t.ID, round)
+			canceller := formatCancellerLabel(actor, in.DeviceName)
+			cancelSummary := fmt.Sprintf("已由 %s 取消第 %d 轮任务；如需继续请重新开始。", canceller, round)
+			run.Summary = cancelSummary
+			if !entryExists {
+				metaRaw, _ := json.Marshal(map[string]any{
+					"eventId":     in.EventID,
+					"cancelledBy": actor,
+					"deviceName":  in.DeviceName,
+					"round":       round,
+					"reason":      nonEmptyStr(in.Reason, "cancelled"),
+				})
+				_, _ = tx.CreateCollabEntry(domain.CollabEntry{
+					ID:           "ce_" + uuid.NewString(),
+					TopicID:      t.ID,
+					Kind:         "orchestrator_note",
+					AuthorKind:   "ai",
+					AuthorName:   nonEmptyStr(canceller, "system"),
+					Summary:      cancelSummary,
+					BodyMarkdown: nonEmptyStr(strings.TrimSpace(in.Summary), cancelSummary),
+					MetaJSON:     string(metaRaw),
+					Items:        []domain.CollabAuditItem{},
+				})
+			}
+			notifyKey = "cancel:" + in.EventID
+			notifyType = "cancelled"
+			notifyMsg = fmt.Sprintf("【任务已取消】%s — %s", fresh.Title, cancelSummary)
+			nextIssueStatus = "cancelled"
+		}
 		if normStatus == "failed" {
 			notifyKey = "fail:" + in.EventID
 			notifyType = "failed"
@@ -5614,10 +5785,12 @@ func (h *collabHandlers) inbox(c *gin.Context) {
 		}
 		questions := extractBlockingQuestionsForRound(entries, t.ActiveRound)
 		var openQ *domain.CollabBlockingQuestion
-		for i := len(questions) - 1; i >= 0; i-- {
-			if questions[i].Status == "open" {
-				openQ = &questions[i]
-				break
+		if !(hasRun && strings.EqualFold(strings.TrimSpace(latest.Status), "cancelled")) {
+			for i := len(questions) - 1; i >= 0; i-- {
+				if questions[i].Status == "open" {
+					openQ = &questions[i]
+					break
+				}
 			}
 		}
 		_, latestTR := latestTakeoverRequest(entries)

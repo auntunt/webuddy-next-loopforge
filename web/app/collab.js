@@ -128,6 +128,7 @@ try {
 } catch (_) { /* Storage may be blocked. Keep the in-memory drafts. */ }
 const {docDrafts, commentDrafts, commentStance, followUps} = collabDrafts;
 const collabHandoffs = new Map();
+const collabPreservedReplyDrafts = new Map();
 function collabPersist() {
   try { sessionStorage.setItem(collabDraftKey, JSON.stringify(collabDrafts)); }
   catch (_) {
@@ -2131,7 +2132,8 @@ function collabOfflineSwitchState(d, targetDeviceId) {
   return {executorOffline: true, altDevices};
 }
 function collabProgress(d) {
-  const {topic, entries, run, sheet} = d;
+  const {topic, entries, sheet} = d;
+  const run = d.run || d.latestRun || null;
   const candidate = sheet?.currentCandidate;
   const ai = entries.findLast(e => e.kind === 'ai_session' && (e.summary || e.bodyMarkdown || e.sessionTranscript));
   const receipt = collabVerifiedReceipt(entries);
@@ -2183,12 +2185,19 @@ function collabProgress(d) {
   const targetDeviceName = run?.targetDeviceName || topic.executorDeviceName || '';
   const devLabel = collabFormatDeviceLabel(targetDeviceName);
   const {executorOffline, altDevices} = collabOfflineSwitchState(d, targetDeviceId || pendingContinueCmd?.targetDeviceId || '');
+  const isNewerCancelledRound = !!run && verdict === 'cancelled' && Number(run.round || 0) > Number(candidate?.round || 0);
+  const runCancelled = verdict === 'cancelled' && (!!latestRun || isNewerCancelledRound) && !(accepted && topic.status === 'resolved') && !pendingContinueCmd && !hasOpenTakeover && !stopUnconfirmed && !(awaitingStopCmd && activeCancelCmd);
+  const effOpenBlocking = runCancelled ? [] : openBlocking;
+  const effRepliedBlocking = runCancelled ? [] : repliedBlocking;
+  const effQuestions = runCancelled ? [] : questions;
+  const effHasPendingReply = runCancelled ? false : hasPendingReply;
+  const canRestart = d.canHandoff === true;
   let status = '', headline = '', primaryAction = '', offlineSwitch = false;
   const candStale = !!candidate && (candidate.stale || candidate.needsReverify);
   const candIncomplete = candidate?.sourceKind === 'loop_verified' && !candidate?.evidenceComplete;
   const pendingReverify = candStale && candidate.latestStage !== 'returned' && (pendingContinueCmd || (isNewerActiveRound && ['queued','queued_for_device','running','verifying'].includes(verdict)));
   const staleOldLabel = collabArtifactFormat(candidate) || candidate?.versionLabel || '旧版成果';
-  if (recent && !executorOffline) {
+  if (recent && !executorOffline && !runCancelled) {
     status = '正在处理';
     headline = `${targetDeviceName || run?.builderModel || topic.executorTool || 'AI'} 正在处理第 ${run?.round || 1} 轮，可以关闭页面`;
     primaryAction = '查看进展';
@@ -2202,12 +2211,24 @@ function collabProgress(d) {
       ? `${peerHandoffMsg}（${d.handoffStopReason || '暂时无法确认原电脑已停止'}）`
       : (d.handoffStopReason || '暂时无法确认原电脑已停止，旧进程可能仍在运行；请核对后再决定是否强制接管');
     primaryAction = '确认接管';
-  } else if (openBlocking.length > 0) {
+  } else if (verdict === 'stopping_old_device' || (awaitingStopCmd && activeCancelCmd)) {
+    status = '等待执行设备';
+    headline = peerHandoffMsg || '正在停止原设备，尚未接手（已请求停止，未确认前不会自动启动新设备）';
+    primaryAction = '查看进展';
+  } else if (runCancelled) {
+    status = '已取消';
+    const owner = topic.createdBy || topic.updatedBy || '项目负责人';
+    const baseMsg = String(run?.summary || '').trim() || `第 ${run?.round || 1} 轮任务已取消`;
+    headline = canRestart
+      ? (baseMsg.includes('重新开始') ? baseMsg : `${baseMsg}；如需继续请点击「重新开始」`)
+      : `${baseMsg}；你暂无权重启，请联系 ${owner} 重新开始`;
+    primaryAction = canRestart ? '重新开始' : '';
+  } else if (effOpenBlocking.length > 0) {
     // Plain discussion decisions never override an open blocking question.
     status = '需要你补充';
-    headline = openBlocking.at(-1)?.prompt || '需要业务确认后继续当前任务';
+    headline = effOpenBlocking.at(-1)?.prompt || '需要业务确认后继续当前任务';
     primaryAction = '答复并继续';
-  } else if (hasPendingReply) {
+  } else if (effHasPendingReply) {
     if (executorOffline) {
       status = '等待执行设备';
       if (d.canHandoff === true && altDevices.length > 0) {
@@ -2227,10 +2248,6 @@ function collabProgress(d) {
     status = '需要你补充';
     headline = run?.humanQuestion || '需要业务确认后继续当前任务';
     primaryAction = '答复并继续';
-  } else if (verdict === 'stopping_old_device' || (awaitingStopCmd && activeCancelCmd)) {
-    status = '等待执行设备';
-    headline = peerHandoffMsg || '正在停止原设备，尚未接手（已请求停止，未确认前不会自动启动新设备）';
-    primaryAction = '查看进展';
   } else if (pendingReverify) {
     const runningNow = verdict === 'running' || verdict === 'verifying';
     status = runningNow ? '正在处理' : '等待执行设备';
@@ -2323,9 +2340,9 @@ function collabProgress(d) {
     status = '结果已到';
     headline = `${receipt.summary || '修复回执已到达'}（等待生成待验收候选）`;
     primaryAction = '查看结果';
-  } else if (questions.some(e => e.summary !== '继续修改' || !(Date.parse(e.createdAt) < resultTime)) && topic.status !== 'resolved') {
+  } else if (effQuestions.some(e => e.summary !== '继续修改' || !(Date.parse(e.createdAt) < resultTime)) && topic.status !== 'resolved') {
     status = '需要你补充';
-    headline = questions.at(-1)?.summary || questions.at(-1)?.bodyMarkdown || '存在待确认问题';
+    headline = effQuestions.at(-1)?.summary || effQuestions.at(-1)?.bodyMarkdown || '存在待确认问题';
     primaryAction = '查看问题';
   } else if (accepted && hasNextStage) {
     status = '结果已到';
@@ -2381,21 +2398,39 @@ function collabProgress(d) {
     headline = '已整理需求，尚未交给 AI';
     primaryAction = '交给 AI 处理';
   }
-  const waitingForReply = openBlocking.length > 0 || (!!latestRun && verdict === 'waiting_human') || (status === '需要你补充' && primaryAction === '答复并继续');
-  const pendingAcceptance = status === '结果已到' && candidate?.latestStage !== 'returned' && candidate?.verificationStatus !== 'failed' && !candIncomplete && !candStale;
-  return {status, headline, primaryAction, candidate, ai, receipt, questions, openBlocking, repliedBlocking, pendingCmds, accepted, hasNextStage, executorOffline, offlineSwitch, altDevices, hasPendingReply, stopUnconfirmed, verdict, takeoverRequest, isPeerHandoff, peerHandoffMsg, waitingForReply, pendingAcceptance, isNewerActiveRound};
+  const waitingForReply = !runCancelled && (effOpenBlocking.length > 0 || (!!latestRun && verdict === 'waiting_human') || (status === '需要你补充' && primaryAction === '答复并继续'));
+  const pendingAcceptance = !runCancelled && status === '结果已到' && candidate?.latestStage !== 'returned' && candidate?.verificationStatus !== 'failed' && !candIncomplete && !candStale;
+  return {status, headline, primaryAction, candidate, ai, receipt, questions: effQuestions, openBlocking: effOpenBlocking, repliedBlocking: effRepliedBlocking, pendingCmds, accepted, hasNextStage, executorOffline, offlineSwitch, altDevices, hasPendingReply: effHasPendingReply, stopUnconfirmed, verdict, takeoverRequest, isPeerHandoff, peerHandoffMsg, waitingForReply, pendingAcceptance, isNewerActiveRound, runCancelled, canRestart};
 }
 
 function collabRenderQuestions(d, progress) {
   const host = $('#ctQuestions');
   if (!host) return;
   const items = [...(progress.openBlocking || []), ...(progress.repliedBlocking || [])];
-  if (!items.length) {
-    if (host.innerHTML) host.innerHTML = '';
+  if (!items.length && progress.runCancelled) {
+    const typing = Array.from(host.querySelectorAll?.('[data-reply-form] textarea') || [])
+      .map(el => String(el.value || '').trim())
+      .find(Boolean);
+    if (typing) {
+      collabPreservedReplyDrafts.set(d.topic.id, {
+        text: typing,
+        reason: '任务在输入期间已被取消，已为你保留刚才输入的内容。',
+      });
+    }
+  }
+  const preserved = collabPreservedReplyDrafts.get(d.topic.id) || null;
+  if (!items.length && !preserved) {
+    if (host.innerHTML) { host.innerHTML = ''; host.renderKey = ''; }
     return;
   }
   const esc = escapeHTML;
-  const html = items.map(q => {
+  const draftHtml = preserved ? `<article class="ct-card ct-preserved-draft" data-preserved-reply-draft>
+      <header><div class="ct-card-top"><strong>已保留刚才输入的答复</strong></div><span>任务状态已变化，未提交到已取消的执行</span></header>
+      <p class="ct-muted">${esc(preserved.reason)}</p>
+      <textarea readonly rows="2" aria-label="已保留的答复内容">${esc(preserved.text)}</textarea>
+      <div class="ct-card-actions"><button type="button" data-copy-preserved>复制内容</button><button type="button" data-clear-preserved>清除暂存</button></div>
+    </article>` : '';
+  const html = draftHtml + items.map(q => {
     const replied = q.status === 'replied';
     const opts = (q.options || []).map(o => `<button type="button" class="ct-q-opt" data-q-opt="${esc(o)}" data-q-id="${esc(q.questionId)}">${esc(o)}</button>`).join('');
     return `<article class="ct-card ct-question-card" data-question="${esc(q.questionId)}">
@@ -2408,6 +2443,15 @@ function collabRenderQuestions(d, progress) {
   if (host.renderKey === html) return;
   host.renderKey = html;
   host.innerHTML = html;
+  const copyBtn = host.querySelector('[data-copy-preserved]');
+  if (copyBtn && preserved) copyBtn.onclick = async () => {
+    try { await navigator?.clipboard?.writeText?.(preserved.text); toast('已复制保留内容'); } catch (_) { toast('请从文本框手动复制'); }
+  };
+  const clearBtn = host.querySelector('[data-clear-preserved]');
+  if (clearBtn) clearBtn.onclick = () => {
+    collabPreservedReplyDrafts.delete(d.topic.id);
+    collabRenderQuestions(d, progress);
+  };
   host.querySelectorAll('[data-q-opt]').forEach(btn => btn.onclick = () => {
     const form = host.querySelector(`[data-reply-form="${CSS.escape(btn.dataset.qId)}"]`);
     if (form?.elements?.reply) { form.elements.reply.value = btn.dataset.qOpt; form.elements.reply.focus(); }
@@ -2421,9 +2465,21 @@ function collabRenderQuestions(d, progress) {
     if (btn) btn.disabled = true;
     try {
       const res = await collabPost(d.topic.id, '/questions/' + encodeURIComponent(qid) + '/reply', {reply, requestId: collabRequestId()});
+      collabPreservedReplyDrafts.delete(d.topic.id);
       fetch('http://127.0.0.1:17390/api/collab/commands/poll', {method:'POST', credentials:'omit', redirect:'error', signal:AbortSignal.timeout(1500)}).catch(() => null);
       toast(res?.deviceOnline ? '已答复，等待执行端接收' : '已答复。执行设备恢复后将继续，无需重复提交');
       await collabRefreshCards(d.topic.id);
+    } catch (err) {
+      if (err?.status === 409 && ['run_cancelled', 'question_already_replied', 'question_closed', 'question_stale'].includes(err?.code)) {
+        collabPreservedReplyDrafts.set(d.topic.id, {
+          text: reply,
+          reason: err.message || '当前任务已取消或问题已关闭，已为你保留输入内容。',
+        });
+        toast(err.message || '当前任务已取消，已保留你输入的内容');
+        await collabRefreshCards(d.topic.id);
+        return;
+      }
+      throw err;
     } finally { if (btn) btn.disabled = false; }
   }));
 }
@@ -2876,7 +2932,7 @@ function collabRenderProgress() {
   const d = collabUI.detail, t = d.topic;
   const progress = collabProgress(d);
   const {status, headline, primaryAction, candidate, ai, receipt} = progress;
-  const tone = ({正在处理:'info',需要你补充:'warn',处理失败:'error',结果已到:'success',已验收完成:'success','已答复，等待执行端接收':'warn',等待执行设备:'warn',等待接手:'warn'})[status] || 'neutral';
+  const tone = ({正在处理:'info',需要你补充:'warn',处理失败:'error',结果已到:'success',已验收完成:'success',已取消:'neutral','已答复，等待执行端接收':'warn',等待执行设备:'warn',等待接手:'warn'})[status] || 'neutral';
   const bar = $('#ctProgress'), result = $('#ctResult');
   const metaParts = [];
   if (t.executorDeviceName) metaParts.push('执行端：' + t.executorDeviceName);
@@ -2884,30 +2940,37 @@ function collabRenderProgress() {
   if ((d.rules || []).length) metaParts.push(`已生效规则 ${d.rules.length} 条`);
   if (d.run?.pendingSyncCount > 0) metaParts.push(`待同步回执 ${d.run.pendingSyncCount} 条`);
   if (d.notificationConfigured === false) metaParts.push('未配置通知通道');
-  const barKey = JSON.stringify([status, headline, primaryAction, metaParts, t.contextVersion, d.pendingDecisionAdoption?.revisionNumber, d.executorDevice?.status, progress.offlineSwitch, progress.altDevices?.length, progress.stopUnconfirmed, progress.hasPendingReply, progress.waitingForReply, progress.pendingAcceptance, progress.isNewerActiveRound, d.handoffStopState, d.handoffId, d.handoffInitiatedBy, d.takeoverRequest?.status, d.takeoverRequest?.assigneeName, d.takeoverRequest?.requestedTool, d.takeoverRequest?.toolExplicit, d.takeoverNotification?.mode, d.takeoverNotification?.sentCount, d.takeoverNotification?.queuedCount, candidate?.contextVersion, candidate?.evidenceComplete, candidate?.reverifyReason]);
+  const barKey = JSON.stringify([status, headline, primaryAction, metaParts, t.contextVersion, d.pendingDecisionAdoption?.revisionNumber, d.executorDevice?.status, progress.offlineSwitch, progress.altDevices?.length, progress.stopUnconfirmed, progress.hasPendingReply, progress.waitingForReply, progress.pendingAcceptance, progress.isNewerActiveRound, progress.runCancelled, progress.canRestart, d.handoffStopState, d.handoffId, d.handoffInitiatedBy, d.takeoverRequest?.status, d.takeoverRequest?.assigneeName, d.takeoverRequest?.requestedTool, d.takeoverRequest?.toolExplicit, d.takeoverNotification?.mode, d.takeoverNotification?.sentCount, d.takeoverNotification?.queuedCount, candidate?.contextVersion, candidate?.evidenceComplete, candidate?.reverifyReason]);
   if (bar.dataset.status !== status || bar.renderKey !== barKey) {
     bar.dataset.status = status;
     bar.renderKey = barKey;
     const actionEl = status === '处理失败'
       ? '<button type="button" data-primary-action="retry">重试</button>'
-      : (status === '结果已到' || status === '已验收完成')
-        ? `<a href="#ctResult" data-primary-action="result">${escapeHTML(primaryAction || '查看结果')}</a>`
-        : primaryAction === '答复并继续'
-          ? '<a href="#ctQuestions" data-primary-action="reply">答复并继续</a>'
-          : primaryAction === '切换设备'
-            ? '<button type="button" data-primary-action="switch-device">切换设备</button>'
-            : primaryAction === '查看修改要求'
-              ? '<a href="#ctEntries" data-primary-action="follow">查看修改要求</a>'
-              : (primaryAction === '确认接管' || primaryAction === '去接手')
-                ? `<button type="button" data-primary-action="switch-device">${escapeHTML(primaryAction)}</button>`
-                : '';
+      : (status === '已取消' && primaryAction === '重新开始')
+        ? '<button type="button" data-primary-action="retry">重新开始</button>'
+        : (status === '结果已到' || status === '已验收完成')
+          ? `<a href="#ctResult" data-primary-action="result">${escapeHTML(primaryAction || '查看结果')}</a>`
+          : primaryAction === '答复并继续'
+            ? '<a href="#ctQuestions" data-primary-action="reply">答复并继续</a>'
+            : primaryAction === '切换设备'
+              ? '<button type="button" data-primary-action="switch-device">切换设备</button>'
+              : primaryAction === '查看修改要求'
+                ? '<a href="#ctEntries" data-primary-action="follow">查看修改要求</a>'
+                : (primaryAction === '确认接管' || primaryAction === '去接手')
+                  ? `<button type="button" data-primary-action="switch-device">${escapeHTML(primaryAction)}</button>`
+                  : '';
     bar.innerHTML = `${status ? `<span class="hui-badge" data-tone="${tone}">${escapeHTML(status)}</span>` : ''}
       <span class="ct-summary-line">${escapeHTML(headline)}</span>
       ${metaParts.length ? `<span class="ct-muted ct-summary-meta">${metaParts.join(' · ')}</span>` : ''}
       ${d.pendingDecisionAdoption ? `<span class="ct-pill">运行中有新决议（R${d.pendingDecisionAdoption.revisionNumber}），将在下一安全阶段采纳</span>` : ''}
       ${actionEl}`;
     const btn = bar.querySelector('button[data-primary-action="retry"]');
-    if (btn) btn.onclick = collabAction(() => collabStart(t));
+    if (btn) btn.onclick = collabAction(async () => {
+      if (btn.disabled) return;
+      btn.disabled = true;
+      try { await collabStart(t); }
+      finally { if (btn.isConnected) btn.disabled = false; }
+    });
     const swBtn = bar.querySelector('button[data-primary-action="switch-device"]');
     if (swBtn) swBtn.onclick = () => {
       const picker = $('#ctDevicePicker');
@@ -2926,7 +2989,7 @@ function collabRenderProgress() {
   const waitBlocked = !!progress.waitingForReply;
   if (startBtn) {
     if (!startBtn.dataset) startBtn.dataset = {};
-    startBtn.hidden = status === '已验收完成' || !!progress.pendingAcceptance || !!progress.hasPendingReply || !!progress.stopUnconfirmed || progress.verdict === 'stopping_old_device' || hasOpenTakeover;
+    startBtn.hidden = status === '已验收完成' || (progress.runCancelled && !progress.canRestart) || !!progress.pendingAcceptance || !!progress.hasPendingReply || !!progress.stopUnconfirmed || progress.verdict === 'stopping_old_device' || hasOpenTakeover;
     startBtn.dataset.waitBlocked = waitBlocked ? '1' : '';
     if (waitBlocked) {
       startBtn.disabled = true;
@@ -2936,7 +2999,7 @@ function collabRenderProgress() {
       startBtn.classList?.remove?.('ct-btn-primary');
     } else {
       if (startBtn.dataset.busy !== '1') startBtn.disabled = false;
-      startBtn.textContent = '开始处理';
+      startBtn.textContent = progress.runCancelled ? '重新开始处理' : '开始处理';
       startBtn.title = '';
       startBtn.setAttribute?.('aria-disabled', 'false');
       startBtn.classList?.add?.('ct-btn-primary');

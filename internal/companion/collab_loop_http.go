@@ -17,6 +17,8 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+var errLoopCancelled = errors.New("loop_cancelled: Loop 已取消，请重新开始处理")
+
 type loopRequest struct {
 	RequestID              string                 `json:"requestId"`
 	WorkspacePath          string                 `json:"workspacePath"`
@@ -161,7 +163,7 @@ func (l *CollabLoops) ContinueLoop(ctx context.Context, id string, f loopFeedbac
 		return current, errors.New("请填写修改意见")
 	}
 	if current.Status == "cancelled" {
-		return current, errors.New("Loop 已取消，请重新开始处理")
+		return current, errLoopCancelled
 	}
 	api := l.svc.API()
 	d, err := api.GetCollabTopic(ctx, id)
@@ -209,6 +211,9 @@ func (l *CollabLoops) ContinueLoop(ctx context.Context, id string, f loopFeedbac
 	defer l.mu.Unlock()
 	s := l.find(id, "")
 	if s.Status == "cancelled" || s.ID != current.ID {
+		if s.Status == "cancelled" {
+			return s, errLoopCancelled
+		}
 		return s, errors.New("Loop 已变更，请重新确认修改意见")
 	}
 	if s.ID == "" {
@@ -243,7 +248,7 @@ func (l *CollabLoops) ApplyRemoteCommand(ctx context.Context, cmd domain.CollabC
 	l.mu.Unlock()
 	if current.Status == "cancelled" {
 		if current.WaitReason != "superseded_handoff" {
-			return current, errors.New("Loop 已取消，请重新开始处理")
+			return current, errLoopCancelled
 		}
 		current = CollabLoopState{}
 	}
@@ -300,6 +305,9 @@ func (l *CollabLoops) ApplyRemoteCommand(ctx context.Context, cmd domain.CollabC
 		return old, nil
 	}
 	s := l.find(cmd.TopicID, "")
+	if s.Status == "cancelled" && s.WaitReason != "superseded_handoff" {
+		return s, errLoopCancelled
+	}
 	if s.ID == "" || (s.Status == "cancelled" && s.WaitReason == "superseded_handoff" && seed.ID != "") {
 		s = seed
 	}
