@@ -15,11 +15,11 @@ test('detectDesktopOS respects bridge platform and userAgent', () => {
   assert.equal(detectDesktopOS(null, { platform: 'Win32', userAgent: 'Mozilla/5.0 Windows NT 10.0' }), 'windows');
 });
 
-test('deriveBackgroundSummary revokes safe-leave claims when backend unreachable while keeping tasks & timestamp', () => {
+test('deriveBackgroundSummary revokes safe-leave claims when backend unreachable while reporting truthful last-known states', () => {
   const s = deriveBackgroundSummary({
     pendingLoops: [
       { id: 'lp-run', topicId: 'tp-run', status: 'running', round: 1, updatedAt: '2026-12-18T10:00:00Z' },
-      { id: 'lp-wait', topicId: 'tp-wait', status: 'waiting_human', round: 2, updatedAt: '2026-12-18T09:59:00Z' },
+      { id: 'lp-wait', topicId: 'tp-wait', status: 'waiting_human', round: 2, questionId: 'q-2', updatedAt: '2026-12-18T09:59:00Z' },
     ],
     bridgeStatus: {
       bridgeUrl: 'http://127.0.0.1:17390',
@@ -40,10 +40,52 @@ test('deriveBackgroundSummary revokes safe-leave claims when backend unreachable
   });
   assert.equal(s.reachable, false);
   assert.equal(s.canSafeLeave, false);
-  assert.match(s.headline, /答复已保存，暂时联系不上执行设备，恢复后继续/);
-  assert.doesNotMatch(s.topbarLabel + s.leaveDescription + s.badgeText + s.quitShortHint, /可放心关窗离开|可关窗离开|后台继续运行|关窗\/⌘Q/);
+  assert.match(s.headline, /^上次同步时有 1 个问题待确认。去网页查看最新进度。$/);
+  assert.doesNotMatch(
+    s.headline + s.topbarLabel + s.topbarTitle + s.leaveDescription + s.badgeText + s.quitShortHint + s.paletteTitle,
+    /答复已保存|可放心关窗离开|可关窗离开|后台继续运行|关窗\/⌘Q/,
+  );
   assert.equal(s.sortedLoops[0].id, 'lp-wait');
   assert.ok(s.lastReachableLabel.length > 0);
+});
+
+test('deriveBackgroundSummary reports running status (never 答复已保存) when running task disconnects with zero questions', () => {
+  const s = deriveBackgroundSummary({
+    pendingLoops: [
+      { id: 'lp-run', topicId: 'tp-run', status: 'running', round: 1, updatedAt: '2026-12-18T10:00:00Z' },
+    ],
+    backendHealth: { reachable: false, lastReachableAt: '2026-12-18T10:00:05Z' },
+    replyReceipts: [{ topicId: 'tp-other', round: 1, questionId: 'q-other' }],
+  });
+  assert.equal(s.canSafeLeave, false);
+  assert.equal(s.headline, '暂时联系不上执行电脑。上次同步时仍在运行。');
+  assert.doesNotMatch(s.headline + s.topbarLabel + s.leaveDescription + s.paletteTitle, /答复已保存/);
+});
+
+test('deriveBackgroundSummary shows 答复已保存 only when exact topic/round/questionId receipt matches', () => {
+  const mismatch = deriveBackgroundSummary({
+    pendingLoops: [
+      { id: 'lp-wait', topicId: 'tp-wait', status: 'waiting_human', round: 2, questionId: 'q-2', updatedAt: '2026-12-18T10:00:00Z' },
+    ],
+    backendHealth: { reachable: false },
+    replyReceipts: [
+      { topicId: 'tp-wait', round: 1, questionId: 'q-2' },
+      { topicId: 'tp-wait', round: 2, questionId: 'q-other' },
+      { topicId: 'tp-other', round: 2, questionId: 'q-2' },
+    ],
+  });
+  assert.equal(mismatch.headline, '上次同步时有 1 个问题待确认。去网页查看最新进度。');
+  assert.doesNotMatch(mismatch.headline + mismatch.leaveDescription, /答复已保存/);
+
+  const matched = deriveBackgroundSummary({
+    pendingLoops: [
+      { id: 'lp-wait', topicId: 'tp-wait', status: 'waiting_human', round: 2, questionId: 'q-2', updatedAt: '2026-12-18T10:00:00Z' },
+    ],
+    backendHealth: { reachable: false },
+    replyReceipts: [{ topicId: 'tp-wait', round: 2, questionId: 'q-2' }],
+  });
+  assert.equal(matched.headline, '答复已保存，等执行电脑恢复后继续。');
+  assert.equal(matched.canSafeLeave, false);
 });
 
 test('deriveBackgroundSummary separates mixed waiting and active counts cleanly', () => {

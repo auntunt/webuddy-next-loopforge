@@ -9,11 +9,20 @@ export interface KBWriteRecord {
   cleared?: boolean;
 }
 
+export interface KBPendingChange {
+  key: string;
+  previous: ContextSnippet;
+  latest: ContextSnippet;
+  removedExcerpt: string;
+  addedExcerpt: string;
+}
+
 export interface KBScopeState {
   initialized: boolean;
   selectedKeys: string[];
   catalogByKey: Record<string, ContextSnippet>;
   selectedByKey: Record<string, ContextSnippet>;
+  pendingChangedByKey: Record<string, KBPendingChange>;
   missingKeys: string[];
   missingLabels: Record<string, string>;
   unavailableKeys: string[];
@@ -28,10 +37,12 @@ export interface KBSelectionSummary {
   hidden: number;
   missing: number;
   unavailable: number;
+  pendingChanged: number;
   estTok: number;
   savedTok: number;
   dirtySinceWrite: boolean;
   missingItems: Array<{ key: string; title: string }>;
+  pendingChangedItems: KBPendingChange[];
 }
 
 export function kbScopeKey(projectId: string | undefined, worktreeId: string | undefined): string {
@@ -48,6 +59,7 @@ export function emptyKBScope(): KBScopeState {
     selectedKeys: [],
     catalogByKey: {},
     selectedByKey: {},
+    pendingChangedByKey: {},
     missingKeys: [],
     missingLabels: {},
     unavailableKeys: [],
@@ -81,6 +93,59 @@ export interface ExpectedSnippetRef {
   key: string;
   version?: number;
   contentSha256?: string;
+}
+
+export function hasSnippetChanged(prev: ContextSnippet, next: ContextSnippet): boolean {
+  if (prev.contentSha256 && next.contentSha256 && prev.contentSha256 !== next.contentSha256) return true;
+  if ((prev.version ?? 0) > 0 && (next.version ?? 0) > 0 && prev.version !== next.version) return true;
+  const prevText = (prev.content || prev.summary || '').trim();
+  const nextText = (next.content || next.summary || '').trim();
+  return prev.title !== next.title || prevText !== nextText;
+}
+
+export function computeSnippetChangeDiff(
+  prev: ContextSnippet,
+  next: ContextSnippet,
+): { removedExcerpt: string; addedExcerpt: string } {
+  const titleChanged = prev.title !== next.title;
+  const a = (prev.content || prev.summary || '').trim();
+  const b = (next.content || next.summary || '').trim();
+  if (a === b) {
+    return titleChanged
+      ? { removedExcerpt: `标题：${prev.title}`, addedExcerpt: `标题：${next.title}` }
+      : { removedExcerpt: '', addedExcerpt: '' };
+  }
+  let p = 0;
+  const minLen = Math.min(a.length, b.length);
+  while (p < minLen && a[p] === b[p]) p++;
+  let s = 0;
+  while (s < minLen - p && a[a.length - 1 - s] === b[b.length - 1 - s]) s++;
+
+  const expandSentence = (str: string, start: number, end: number) => {
+    const boundaries = new Set(['\n', '。', '；', ';', '！', '!', '？', '?']);
+    let lo = start;
+    while (lo > 0 && !boundaries.has(str[lo - 1]) && start - lo < 48) {
+      lo--;
+    }
+    let hi = end;
+    while (hi < str.length && !boundaries.has(str[hi])) {
+      hi++;
+    }
+    if (hi < str.length && boundaries.has(str[hi])) hi++;
+    let out = str.slice(lo, hi).trim();
+    if (!out) out = str.slice(Math.max(0, start - 20), Math.min(str.length, end + 20)).trim();
+    if (lo > 0) out = '…' + out;
+    if (hi < str.length) out = out + '…';
+    return out;
+  };
+
+  let removedExcerpt = a ? expandSentence(a, p, Math.max(p, a.length - s)) : '(空)';
+  let addedExcerpt = b ? expandSentence(b, p, Math.max(p, b.length - s)) : '(空)';
+  if (titleChanged) {
+    removedExcerpt = `[${prev.title}] ${removedExcerpt}`;
+    addedExcerpt = `[${next.title}] ${addedExcerpt}`;
+  }
+  return { removedExcerpt, addedExcerpt };
 }
 
 export function buildExpectedSnippets(snippets: ContextSnippet[]): ExpectedSnippetRef[] {
@@ -138,21 +203,41 @@ function applyKeysFromCatalog(
   const nextMissingLabels: Record<string, string> = {};
   const nextUnavailable: string[] = [];
 
+  const nextPendingChanged: Record<string, KBPendingChange> = { ...(prev.pendingChangedByKey || {}) };
+
   for (const raw of keys) {
     const k = raw.trim();
     if (!k || seen.has(k)) continue;
     seen.add(k);
     nextSelectedKeys.push(k);
     if (catalogByKey[k]) {
-      nextSelectedByKey[k] = catalogByKey[k];
+      const latest = catalogByKey[k];
+      const baseline = nextPendingChanged[k]?.previous ?? prev.selectedByKey[k];
+      if (baseline && hasSnippetChanged(baseline, latest)) {
+        nextSelectedByKey[k] = baseline;
+        const { removedExcerpt, addedExcerpt } = computeSnippetChangeDiff(baseline, latest);
+        nextPendingChanged[k] = {
+          key: k,
+          previous: baseline,
+          latest,
+          removedExcerpt,
+          addedExcerpt,
+        };
+      } else {
+        nextSelectedByKey[k] = latest;
+        delete nextPendingChanged[k];
+      }
     } else {
       const src = keySource(k);
       if (warnedSources.has(src)) {
-        if (prev.selectedByKey[k]) nextSelectedByKey[k] = prev.selectedByKey[k];
+        if (prev.selectedByKey[k]) {
+          nextSelectedByKey[k] = prev.selectedByKey[k];
+        }
         nextUnavailable.push(k);
       } else {
         nextMissing.push(k);
         nextMissingLabels[k] = prev.missingLabels[k] || safeMissingLabel(k, prev.selectedByKey[k]);
+        delete nextPendingChanged[k];
       }
     }
   }
@@ -162,6 +247,7 @@ function applyKeysFromCatalog(
     selectedKeys: nextSelectedKeys,
     catalogByKey,
     selectedByKey: nextSelectedByKey,
+    pendingChangedByKey: nextPendingChanged,
     missingKeys: nextMissing,
     missingLabels: nextMissingLabels,
     unavailableKeys: nextUnavailable,
@@ -227,12 +313,28 @@ export function applyUnfilteredKBLoad(
   }
 
   const nextSelectedByKey: Record<string, ContextSnippet> = {};
+  const nextPendingChanged: Record<string, KBPendingChange> = { ...(prev.pendingChangedByKey || {}) };
   const nextMissing: string[] = [];
   const nextMissingLabels: Record<string, string> = {};
   const nextUnavailable: string[] = [];
   for (const k of prev.selectedKeys) {
     if (catalogByKey[k]) {
-      nextSelectedByKey[k] = catalogByKey[k];
+      const latest = catalogByKey[k];
+      const baseline = nextPendingChanged[k]?.previous ?? prev.selectedByKey[k];
+      if (baseline && hasSnippetChanged(baseline, latest)) {
+        nextSelectedByKey[k] = baseline;
+        const { removedExcerpt, addedExcerpt } = computeSnippetChangeDiff(baseline, latest);
+        nextPendingChanged[k] = {
+          key: k,
+          previous: baseline,
+          latest,
+          removedExcerpt,
+          addedExcerpt,
+        };
+      } else {
+        nextSelectedByKey[k] = latest;
+        delete nextPendingChanged[k];
+      }
     } else {
       const src = keySource(k);
       if (warnedSources.has(src)) {
@@ -243,6 +345,7 @@ export function applyUnfilteredKBLoad(
       } else {
         nextMissing.push(k);
         nextMissingLabels[k] = prev.missingLabels[k] || safeMissingLabel(k, prev.selectedByKey[k]);
+        delete nextPendingChanged[k];
       }
     }
   }
@@ -251,6 +354,7 @@ export function applyUnfilteredKBLoad(
     ...prev,
     catalogByKey,
     selectedByKey: nextSelectedByKey,
+    pendingChangedByKey: nextPendingChanged,
     missingKeys: nextMissing,
     missingLabels: nextMissingLabels,
     unavailableKeys: nextUnavailable,
@@ -268,22 +372,53 @@ export function applyFilteredKBLoad(
     matchedByKey[kbSnippetKey(sn)] = sn;
   }
   const nextSelectedByKey = { ...prev.selectedByKey };
+  const nextPendingChanged: Record<string, KBPendingChange> = { ...(prev.pendingChangedByKey || {}) };
   const nextMissing = prev.missingKeys.filter(k => !matchedByKey[k]);
   const nextUnavailable = prev.unavailableKeys.filter(k => !matchedByKey[k]);
   const nextMissingLabels = { ...prev.missingLabels };
   for (const k of prev.selectedKeys) {
     if (matchedByKey[k]) {
-      nextSelectedByKey[k] = matchedByKey[k];
+      const latest = matchedByKey[k];
+      const baseline = nextPendingChanged[k]?.previous ?? prev.selectedByKey[k];
+      if (baseline && hasSnippetChanged(baseline, latest)) {
+        nextSelectedByKey[k] = baseline;
+        const { removedExcerpt, addedExcerpt } = computeSnippetChangeDiff(baseline, latest);
+        nextPendingChanged[k] = {
+          key: k,
+          previous: baseline,
+          latest,
+          removedExcerpt,
+          addedExcerpt,
+        };
+      } else {
+        nextSelectedByKey[k] = latest;
+        delete nextPendingChanged[k];
+      }
       delete nextMissingLabels[k];
     }
   }
   return {
     ...prev,
+    catalogByKey: { ...prev.catalogByKey, ...matchedByKey },
     selectedByKey: nextSelectedByKey,
+    pendingChangedByKey: nextPendingChanged,
     missingKeys: nextMissing,
     missingLabels: nextMissingLabels,
     unavailableKeys: nextUnavailable,
     warnings: [...warnings],
+  };
+}
+
+export function adoptKBKeyUpdate(prev: KBScopeState, key: string): KBScopeState {
+  const pending = prev.pendingChangedByKey?.[key];
+  if (!pending) return prev;
+  const nextPendingChanged = { ...prev.pendingChangedByKey };
+  delete nextPendingChanged[key];
+  return {
+    ...prev,
+    catalogByKey: { ...prev.catalogByKey, [key]: pending.latest },
+    selectedByKey: { ...prev.selectedByKey, [key]: pending.latest },
+    pendingChangedByKey: nextPendingChanged,
   };
 }
 
@@ -294,8 +429,10 @@ export function toggleKBKey(prev: KBScopeState, snippet: ContextSnippet): KBScop
     ? prev.selectedKeys.filter(k => k !== key)
     : [...prev.selectedKeys, key];
   const nextSelectedByKey = { ...prev.selectedByKey };
+  const nextPendingChanged = { ...(prev.pendingChangedByKey || {}) };
   const nextMissingLabels = { ...prev.missingLabels };
   delete nextMissingLabels[key];
+  delete nextPendingChanged[key];
   if (exists) {
     delete nextSelectedByKey[key];
   } else {
@@ -306,6 +443,7 @@ export function toggleKBKey(prev: KBScopeState, snippet: ContextSnippet): KBScop
     initialized: true,
     selectedKeys: nextSelectedKeys,
     selectedByKey: nextSelectedByKey,
+    pendingChangedByKey: nextPendingChanged,
     missingKeys: prev.missingKeys.filter(k => k !== key),
     missingLabels: nextMissingLabels,
     unavailableKeys: prev.unavailableKeys.filter(k => k !== key),
@@ -316,15 +454,18 @@ export function removeKBKeys(prev: KBScopeState, keys: string[]): KBScopeState {
   if (keys.length === 0) return prev;
   const drop = new Set(keys);
   const nextSelectedByKey = { ...prev.selectedByKey };
+  const nextPendingChanged = { ...(prev.pendingChangedByKey || {}) };
   const nextMissingLabels = { ...prev.missingLabels };
   for (const k of keys) {
     delete nextSelectedByKey[k];
+    delete nextPendingChanged[k];
     delete nextMissingLabels[k];
   }
   return {
     ...prev,
     selectedKeys: prev.selectedKeys.filter(k => !drop.has(k)),
     selectedByKey: nextSelectedByKey,
+    pendingChangedByKey: nextPendingChanged,
     missingKeys: prev.missingKeys.filter(k => !drop.has(k)),
     missingLabels: nextMissingLabels,
     unavailableKeys: prev.unavailableKeys.filter(k => !drop.has(k)),
@@ -438,6 +579,9 @@ export function summarizeKBSelection(scope: KBScopeState, visibleSnippets: Conte
       (keySource(key) === 'taste' ? scope.selectedByKey[key]?.title || scope.catalogByKey[key]?.title || key : key),
   }));
   const valid = scope.selectedKeys.filter(k => !missingSet.has(k)).length;
+  const pendingChangedItems = scope.selectedKeys
+    .map(k => scope.pendingChangedByKey?.[k])
+    .filter((v): v is KBPendingChange => Boolean(v));
 
   return {
     total,
@@ -446,10 +590,12 @@ export function summarizeKBSelection(scope: KBScopeState, visibleSnippets: Conte
     hidden,
     missing: scope.missingKeys.length,
     unavailable: scope.unavailableKeys.length,
+    pendingChanged: pendingChangedItems.length,
     estTok,
     savedTok,
     dirtySinceWrite,
     missingItems,
+    pendingChangedItems,
   };
 }
 
@@ -457,7 +603,7 @@ export type MaterializeValidation =
   | { ok: true; selectedKeys: string[]; snippets: ContextSnippet[] }
   | {
       ok: false;
-      reason: 'no_worktree' | 'loading' | 'writing' | 'empty' | 'missing' | 'unavailable' | 'unresolved';
+      reason: 'no_worktree' | 'loading' | 'writing' | 'empty' | 'missing' | 'unavailable' | 'pending_changes' | 'unresolved';
       message: string;
       missingKeys?: string[];
     };
@@ -496,6 +642,15 @@ export function buildMaterializePayload(
       reason: 'unavailable',
       message: `有 ${scope.unavailableKeys.length} 条已选知识来源暂时不可达，请重试刷新后再写入`,
       missingKeys: [...scope.unavailableKeys],
+    };
+  }
+  const pendingChangedKeys = scope.selectedKeys.filter(k => Boolean(scope.pendingChangedByKey?.[k]));
+  if (pendingChangedKeys.length > 0) {
+    return {
+      ok: false,
+      reason: 'pending_changes',
+      message: `有 ${pendingChangedKeys.length} 条已选知识在团队侧已更新，请先核对变化内容并点击「采用新版」确认后再写入`,
+      missingKeys: pendingChangedKeys,
     };
   }
   const snippets: ContextSnippet[] = [];

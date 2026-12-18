@@ -151,7 +151,7 @@ export function Sidebar(props: SidebarProps) {
             <span>搜索工作区或命令…</span>
           </span>
           <kbd className="rounded border border-[var(--border)] bg-[var(--card)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--muted-foreground)]">
-            ⌘K
+            {bgSummary.os === 'darwin' ? '⌘K' : 'Ctrl+K'}
           </kbd>
         </button>
       </div>

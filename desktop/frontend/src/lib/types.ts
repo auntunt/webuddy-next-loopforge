@@ -237,6 +237,13 @@ export interface QuitResult {
   message: string;
 }
 
+export interface LoopReplyReceipt {
+  topicId: string;
+  round: number;
+  questionId: string;
+  savedAt?: string;
+}
+
 export interface PendingCollabLoop {
   id: string;
   topicId: string;
@@ -252,6 +259,7 @@ export interface PendingCollabLoop {
   forMe?: boolean;
   stateVersion?: number;
   guardToken?: string;
+  replyReceipt?: LoopReplyReceipt | null;
   updatedAt: string;
 }
 

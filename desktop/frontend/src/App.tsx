@@ -8,8 +8,9 @@ import { TasteGraphView } from './components/TasteGraphView';
 import { CommandPalette, type PaletteCommand } from './components/CommandPalette';
 import { ContextClearModal, ContextConflictModal, ManualTasteModal, NewWorktreeModal, RemoveWorktreeModal, ReusedDaemonQuitModal, SettingsModal } from './components/Modals';
 import { ApiError, companionApi } from './lib/api';
-import { buildDeliveryURL, buildLoopQuestionURL, deriveBackgroundSummary } from './lib/backgroundState';
+import { buildDeliveryURL, buildLoopQuestionURL, deriveBackgroundSummary, hasConfirmedReplyReceipt } from './lib/backgroundState';
 import {
+  adoptKBKeyUpdate,
   applyFilteredKBLoad,
   applyMaterializeMissingError,
   applyUnfilteredKBLoad,
@@ -64,6 +65,10 @@ export default function App() {
   const [kbWriting, setKbWriting] = useState(false);
   const [kbError, setKbError] = useState('');
   const [kbConflict, setKbConflict] = useState<{
+    worktreeId: string;
+    projectId: string;
+    selectedKeys: string[];
+    chosenSnippets: ContextSnippet[];
     injectSessionId: string;
     clearMode: boolean;
     reason?: string;
@@ -267,6 +272,20 @@ export default function App() {
         setKbConflict(cur => {
           if (!cur || !cur.expectedSnippets?.length) return cur;
           const drift = hasKBSelectionDrifted(cur.expectedSnippets, cur.snapshotByKey || {}, nextSnippets);
+          if (drift.drifted) {
+            notify('知识库内容已更新，旧预览已失效，请重新检查并写入。', 'err');
+            return null;
+          }
+          return cur;
+        });
+      } else {
+        setKbConflict(cur => {
+          if (!cur || !cur.expectedSnippets?.length) return cur;
+          const matchedRefs = cur.expectedSnippets.filter(ref =>
+            nextSnippets.some(sn => kbSnippetKey(sn) === ref.key),
+          );
+          if (!matchedRefs.length) return cur;
+          const drift = hasKBSelectionDrifted(matchedRefs, cur.snapshotByKey || {}, nextSnippets);
           if (drift.drifted) {
             notify('知识库内容已更新，旧预览已失效，请重新检查并写入。', 'err');
             return null;
@@ -486,7 +505,7 @@ export default function App() {
     try {
       const boundTopicId = currentWorktree.ticketId?.startsWith('ct_') ? currentWorktree.ticketId : undefined;
       const res = await companionApi.startPTY({ worktreeId: currentWorktree.id, tool, topicId: boundTopicId, cols: 110, rows: 32 });
-      if (res.contextStale) {
+      if (res.contextStale && typeof res.contextStale.status === 'string' && res.contextStale.status.trim() !== '') {
         const launchScopeKey = kbScopeKey(currentWorktree.projectId, currentWorktree.id);
         setKbStaleByScope(prev => ({ ...prev, [launchScopeKey]: res.contextStale ?? null }));
         setKbStaleDismissed(prev => {
@@ -542,50 +561,83 @@ export default function App() {
     clear = false,
     expectedExistingSha256 = '',
     expectedExistingExists?: boolean,
+    frozenConflict?: NonNullable<typeof kbConflict> | null,
   ) => {
     if (!currentWorktree) {
       notify('请先选择一个 Worktree', 'err');
       return;
     }
+    if (frozenConflict && frozenConflict.worktreeId !== currentWorktree.id) {
+      setKbConflict(null);
+      notify('当前工作区已切换，旧预览已失效，请重新检查并写入。', 'err');
+      return;
+    }
+    const useFrozen = Boolean(frozenConflict);
     const scopeKey = currentScopeKey;
     const scope = kbScopesRef.current[scopeKey] ?? emptyKBScope();
     let payloadSnippets: ContextSnippet[] = [];
     let selectedKeys: string[] = [];
 
     if (!clear) {
-      const check = buildMaterializePayload(scope, {
-        loading: kbLoading,
-        writing: kbWriting,
-        worktreeId: currentWorktree.id,
-      });
-      if (!check.ok) {
-        notify(check.message, 'err');
-        return;
+      if (useFrozen && frozenConflict) {
+        if (kbWriting) {
+          notify('正在写入 .webuddy/context.md，请稍候', 'err');
+          return;
+        }
+        payloadSnippets = frozenConflict.chosenSnippets.map(s => ({ ...s }));
+        selectedKeys = [...frozenConflict.selectedKeys];
+      } else {
+        const check = buildMaterializePayload(scope, {
+          loading: kbLoading,
+          writing: kbWriting,
+          worktreeId: currentWorktree.id,
+        });
+        if (!check.ok) {
+          notify(check.message, 'err');
+          return;
+        }
+        payloadSnippets = check.snippets;
+        selectedKeys = check.selectedKeys;
       }
-      payloadSnippets = check.snippets;
-      selectedKeys = check.selectedKeys;
     } else if (kbWriting) {
       notify('正在写入 .webuddy/context.md，请稍候', 'err');
       return;
     }
 
-    const expectedSnippets = clear ? undefined : buildExpectedSnippets(payloadSnippets);
+    const targetWorktreeId = useFrozen && frozenConflict ? frozenConflict.worktreeId : currentWorktree.id;
+    const targetProjectId = useFrozen && frozenConflict ? frozenConflict.projectId : (currentWorktree.projectId || '');
+    const expectedSnippets = clear
+      ? undefined
+      : (useFrozen && frozenConflict?.expectedSnippets
+        ? frozenConflict.expectedSnippets.map(r => ({ ...r }))
+        : buildExpectedSnippets(payloadSnippets));
     const snapshotByKey: Record<string, ContextSnippet> = {};
-    for (const sn of payloadSnippets) snapshotByKey[kbSnippetKey(sn)] = sn;
+    if (useFrozen && frozenConflict?.snapshotByKey) {
+      for (const [k, v] of Object.entries(frozenConflict.snapshotByKey)) {
+        snapshotByKey[k] = { ...v };
+      }
+    } else {
+      for (const sn of payloadSnippets) snapshotByKey[kbSnippetKey(sn)] = { ...sn };
+    }
+    const sendExistingSha = (useFrozen && frozenConflict?.existingSha256) || expectedExistingSha256;
+    const sendExistingExists =
+      useFrozen && typeof frozenConflict?.existingExists === 'boolean'
+        ? frozenConflict.existingExists
+        : expectedExistingExists;
 
     setKbWriting(true);
     try {
       const res = await companionApi.materializeContext({
-        worktreeId: currentWorktree.id,
-        projectId: currentWorktree.projectId || '',
+        worktreeId: targetWorktreeId,
+        projectId: targetProjectId,
         snippets: payloadSnippets,
         selectedKeys: clear ? undefined : selectedKeys,
         expectedSnippets,
         verifyCatalog: !clear,
         mode,
         clear,
-        expectedExistingSha256: expectedExistingSha256 || undefined,
-        expectedExistingExists,
+        expectedExistingSha256: sendExistingSha || undefined,
+        expectedExistingExists: sendExistingExists,
         injectSessionId: clear ? '' : injectSessionId,
       });
       const r = res.result;
@@ -658,6 +710,10 @@ export default function App() {
           return;
         }
         setKbConflict({
+          worktreeId: targetWorktreeId,
+          projectId: targetProjectId,
+          selectedKeys,
+          chosenSnippets: payloadSnippets.map(s => ({ ...s })),
           injectSessionId,
           clearMode: clear,
           reason: typeof data.reason === 'string' ? data.reason : undefined,
@@ -772,7 +828,13 @@ export default function App() {
     ...bgSummary.sortedLoops.map(lp => ({
       id: 'loop:' + lp.id,
       label: `${lp.status === 'waiting_human' ? '等待网页答复' : '后台执行中'}：${lp.topicTitle || lp.topicId}（第 ${Math.max(1, lp.round || 1)} 轮）`,
-      hint: bgSummary.reachable ? `${bgSummary.quitShortHint} · 管理` : '设备离线 · 恢复后继续',
+      hint: bgSummary.reachable
+        ? `${bgSummary.quitShortHint} · 管理`
+        : hasConfirmedReplyReceipt(lp)
+          ? '答复已保存 · 待恢复'
+          : lp.status === 'waiting_human'
+            ? '上次有待确认 · 设备离线'
+            : '上次仍在运行 · 设备离线',
       icon: <Zap className={`h-3.5 w-3.5 ${!bgSummary.reachable ? 'text-[var(--destructive)]' : 'text-[var(--success)]'}`} />,
       run: () => void openTaskModal('manage'),
     })),
@@ -1148,6 +1210,13 @@ export default function App() {
               void loadKB({ query: '' });
             }}
             onReloadKB={() => void loadKB({ alsoRefreshCatalog: true })}
+            pendingChangedByKey={currentKBScope.pendingChangedByKey}
+            onAdoptKbUpdate={key =>
+              setKbScopes(prev => {
+                const cur = prev[currentScopeKey] ?? emptyKBScope();
+                return { ...prev, [currentScopeKey]: adoptKBKeyUpdate(cur, key) };
+              })
+            }
             onToggleKbSnippet={s =>
               setKbScopes(prev => {
                 const cur = prev[currentScopeKey] ?? emptyKBScope();
@@ -1233,6 +1302,7 @@ export default function App() {
               kbConflict.clearMode,
               kbConflict.existingSha256 || '',
               kbConflict.existingExists,
+              kbConflict,
             );
           }}
         />

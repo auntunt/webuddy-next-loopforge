@@ -47,7 +47,7 @@ export function Topbar(props: TopbarProps) {
       <div className="wails-no-drag flex min-w-0 items-center gap-2">
         <button
           onClick={props.onToggleSidebar}
-          title="切换侧栏 (⌘B)"
+          title={bgSummary.os === 'darwin' ? '切换侧栏 (⌘B)' : '切换侧栏 (Ctrl+B)'}
           className="flex h-7 w-7 items-center justify-center rounded-md text-[var(--muted-foreground)] hover:bg-[var(--accent)] hover:text-[var(--foreground)]"
         >
           <PanelLeft className="h-4 w-4" />

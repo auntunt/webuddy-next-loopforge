@@ -1,4 +1,27 @@
-import type { BackendHealth, BridgeStatus, PendingCollabLoop } from './types';
+import type { BackendHealth, BridgeStatus, LoopReplyReceipt, PendingCollabLoop } from './types';
+
+export function hasConfirmedReplyReceipt(
+  loop: Pick<PendingCollabLoop, 'topicId' | 'status' | 'round' | 'questionId' | 'replyReceipt'>,
+  receipts?: LoopReplyReceipt[] | null,
+): boolean {
+  if (loop.status !== 'waiting_human') return false;
+  const qid = (loop.questionId || '').trim();
+  const tid = (loop.topicId || '').trim();
+  if (!qid || !tid) return false;
+  const round = Math.max(1, loop.round || 1);
+  const matches = (r?: LoopReplyReceipt | null) =>
+    Boolean(
+      r &&
+        (r.topicId || '').trim() === tid &&
+        (r.questionId || '').trim() === qid &&
+        Math.max(1, r.round || 1) === round,
+    );
+  if (matches(loop.replyReceipt)) return true;
+  if (Array.isArray(receipts)) {
+    return receipts.some(r => matches(r));
+  }
+  return false;
+}
 
 export type DesktopOS = 'darwin' | 'linux' | 'windows';
 
@@ -79,6 +102,7 @@ export function deriveBackgroundSummary(opts: {
   pendingLoops: PendingCollabLoop[];
   bridgeStatus?: BridgeStatus | null;
   backendHealth: BackendHealth;
+  replyReceipts?: LoopReplyReceipt[];
   healthSnapshot?: {
     activeLoops?: number;
     waitingLoops?: number;
@@ -116,9 +140,25 @@ export function deriveBackgroundSummary(opts: {
   const quitShortHint = backgroundQuitShortHint(os);
 
   if (!reachable) {
-    const headline = hasTasks
-      ? '答复已保存，暂时联系不上执行设备，恢复后继续'
-      : '暂时联系不上本地执行设备，恢复后将自动重连';
+    const waitingLoopsList = sortedLoops.filter(lp => lp.status === 'waiting_human');
+    const answeredWaitingCount = waitingLoopsList.filter(lp => hasConfirmedReplyReceipt(lp, opts.replyReceipts)).length;
+    const unansweredWaitingCount = waitingLoopsList.length - answeredWaitingCount;
+
+    let headline = '暂时联系不上本地执行设备，恢复后将自动重连';
+    let topbarLabel = '执行设备离线';
+    let badgeText = '执行电脑离线';
+    if (unansweredWaitingCount > 0) {
+      headline = `上次同步时有 ${unansweredWaitingCount} 个问题待确认。去网页查看最新进度。`;
+      topbarLabel = '执行设备离线 · 上次有待确认问题';
+    } else if (answeredWaitingCount > 0 && activeCount === 0) {
+      headline = '答复已保存，等执行电脑恢复后继续。';
+      topbarLabel = '执行设备离线 · 答复已保存';
+      badgeText = '等待电脑恢复';
+    } else if (activeCount > 0) {
+      headline = '暂时联系不上执行电脑。上次同步时仍在运行。';
+      topbarLabel = '执行设备离线 · 上次仍在运行';
+    }
+
     return {
       os,
       reachable: false,
@@ -131,10 +171,10 @@ export function deriveBackgroundSummary(opts: {
       sortedLoops,
       lastReachableLabel,
       headline,
-      topbarLabel: hasTasks ? '执行设备离线 · 恢复后继续' : '执行设备离线',
+      topbarLabel,
       topbarTitle: `${headline}${lastReachableLabel ? `（上次同步 ${lastReachableLabel}）` : ''}`,
-      badgeText: '等待设备恢复',
-      leaveDescription: `${headline}。当前展示的是上次同步的进度${lastReachableLabel ? `（${lastReachableLabel}）` : ''}，请先启动或恢复 Companion 后台后再关闭窗口。`,
+      badgeText,
+      leaveDescription: `${headline}当前展示的是上次同步的进度${lastReachableLabel ? `（${lastReachableLabel}）` : ''}，请先启动或恢复 Companion 后台后再关闭窗口。`,
       quitShortHint: '暂时无法确认后台状态',
       paletteTitle: `${headline}${lastReachableLabel ? ` · 上次同步 ${lastReachableLabel}` : ''}`,
     };

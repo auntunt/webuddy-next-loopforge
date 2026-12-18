@@ -1,5 +1,5 @@
 import { ShieldCheck } from 'lucide-react';
-import { kbSnippetKey, type KBSelectionSummary, type KBWriteRecord } from '../lib/kbSelection';
+import { kbSnippetKey, type KBPendingChange, type KBSelectionSummary, type KBWriteRecord } from '../lib/kbSelection';
 import type { ContextSnippet, ContextStaleStatus, RiskCheckResult } from '../lib/types';
 
 interface RightDrawerProps {
@@ -8,6 +8,7 @@ interface RightDrawerProps {
   onChangeTab: (t: 'kb' | 'inspect') => void;
   snippets: ContextSnippet[];
   selectedKeySet: Set<string>;
+  pendingChangedByKey?: Record<string, KBPendingChange>;
   summary: KBSelectionSummary;
   contextStale?: ContextStaleStatus | null;
   staleDismissed?: boolean;
@@ -24,6 +25,7 @@ interface RightDrawerProps {
   onClearQuery: () => void;
   onReloadKB: () => void;
   onToggleKbSnippet: (s: ContextSnippet) => void;
+  onAdoptKbUpdate?: (key: string) => void;
   onRemoveMissing: () => void;
   onRequestClear: () => void;
   onWriteContext: () => void;
@@ -87,7 +89,8 @@ export function RightDrawer(props: RightDrawerProps) {
   const staleRevised = stale?.revisedCount || 0;
   const showStaleSync = staleActive > 0 || (staleRevised > 0 && staleMissing === 0);
   const showStaleClearOnly = staleActive === 0 && (staleMissing > 0 || Boolean(stale?.unverifiedLegacy));
-  const writeBlocked = kbLoading || kbWriting || !hasWorktree || summary.total === 0 || summary.missing > 0 || summary.unavailable > 0;
+  const pendingChangedCount = summary.pendingChanged ?? 0;
+  const writeBlocked = kbLoading || kbWriting || !hasWorktree || summary.total === 0 || summary.missing > 0 || summary.unavailable > 0 || pendingChangedCount > 0;
   const writeBlockedTitle = !hasWorktree
     ? '请先在左侧选择或创建工作区'
     : kbLoading
@@ -98,9 +101,11 @@ export function RightDrawer(props: RightDrawerProps) {
           ? '存在已失效或无权限的已选知识，请先移除或重试刷新'
           : summary.unavailable > 0
             ? '部分已选知识来源暂时不可达，请先重试刷新'
-            : summary.total === 0
-              ? '未勾选任何知识或规则；如需清空请点击「清空生成区」'
-              : '';
+            : pendingChangedCount > 0
+              ? '部分已选知识已有更新，请先核对变化内容并点击「采用新版」确认'
+              : summary.total === 0
+                ? '未勾选任何知识或规则；如需清空请点击「清空生成区」'
+                : '';
 
   return (
     <aside
@@ -180,10 +185,15 @@ export function RightDrawer(props: RightDrawerProps) {
             ) : (
               snippets.map(s => {
                 const key = kbSnippetKey(s);
+                const pendingChange = props.pendingChangedByKey?.[key];
+                const bodyText = pendingChange ? (pendingChange.previous.content || pendingChange.previous.summary) : (s.content || s.summary);
                 return (
                   <label
                     key={key}
-                    className="mb-1.5 flex cursor-pointer items-start gap-2 rounded-md border border-[var(--border)] bg-[var(--card)] p-2 hover:border-[var(--input)]"
+                    data-kb-card={key}
+                    className={`mb-1.5 flex cursor-pointer items-start gap-2 rounded-md border bg-[var(--card)] p-2 hover:border-[var(--input)] ${
+                      pendingChange ? 'border-[var(--warning)]/60' : 'border-[var(--border)]'
+                    }`}
                   >
                     <input
                       type="checkbox"
@@ -197,10 +207,44 @@ export function RightDrawer(props: RightDrawerProps) {
                           {s.source}
                         </span>
                         <span className="text-[12px] font-semibold text-[var(--foreground)]">{s.title}</span>
+                        {pendingChange && (
+                          <span className="rounded bg-[var(--warning-soft)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--warning)]">
+                            规则已更新 · 待确认
+                          </span>
+                        )}
                       </div>
-                      <div className="mt-1 line-clamp-2 text-[11px] leading-relaxed text-[var(--muted-foreground)]">
-                        {s.content || s.summary}
-                      </div>
+                      {pendingChange ? (
+                        <div className="mt-1.5 space-y-1 rounded border border-[var(--warning)]/40 bg-[var(--warning-soft)] p-1.5 text-[11px] leading-relaxed text-[var(--foreground)]">
+                          <div className="whitespace-pre-wrap break-words text-[var(--muted-foreground)]">
+                            <span className="font-semibold">原：</span>
+                            {pendingChange.removedExcerpt}
+                          </div>
+                          <div className="whitespace-pre-wrap break-words font-medium text-[var(--foreground)]">
+                            <span className="font-semibold text-[var(--warning)]">新：</span>
+                            {pendingChange.addedExcerpt}
+                          </div>
+                          {props.onAdoptKbUpdate && (
+                            <div className="pt-0.5">
+                              <button
+                                type="button"
+                                data-adopt-kb-key={key}
+                                onClick={e => {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  props.onAdoptKbUpdate?.(key);
+                                }}
+                                className="rounded border border-[var(--primary)] bg-[var(--primary)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--primary-foreground)] hover:brightness-110"
+                              >
+                                采用新版
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      ) : (
+                        <div className="mt-1 line-clamp-2 text-[11px] leading-relaxed text-[var(--muted-foreground)]">
+                          {bodyText}
+                        </div>
+                      )}
                     </div>
                   </label>
                 );
@@ -236,6 +280,39 @@ export function RightDrawer(props: RightDrawerProps) {
                       忽略提示
                     </button>
                   )}
+                </div>
+              </div>
+            )}
+
+            {pendingChangedCount > 0 && (
+              <div
+                data-kb-pending-changes="1"
+                className="rounded border border-[var(--warning)]/55 bg-[var(--warning-soft)] px-2 py-1.5 text-[11px] text-[var(--foreground)]"
+              >
+                <div className="font-semibold">
+                  有 {pendingChangedCount} 条已选知识在团队侧已更新，未确认前已阻止盲写：
+                </div>
+                <div className="mt-1 space-y-1">
+                  {summary.pendingChangedItems.map(item => (
+                    <div key={item.key} className="rounded border border-[var(--border)] bg-[var(--card)] p-1.5">
+                      <div className="font-medium">{item.latest.title || item.key}</div>
+                      <div className="whitespace-pre-wrap break-words text-[10.5px] text-[var(--muted-foreground)]">
+                        原：{item.removedExcerpt}
+                      </div>
+                      <div className="whitespace-pre-wrap break-words text-[10.5px] font-medium text-[var(--foreground)]">
+                        新：{item.addedExcerpt}
+                      </div>
+                      {props.onAdoptKbUpdate && (
+                        <button
+                          type="button"
+                          onClick={() => props.onAdoptKbUpdate?.(item.key)}
+                          className="mt-1 rounded border border-[var(--primary)] bg-[var(--primary)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--primary-foreground)] hover:brightness-110"
+                        >
+                          采用新版
+                        </button>
+                      )}
+                    </div>
+                  ))}
                 </div>
               </div>
             )}
