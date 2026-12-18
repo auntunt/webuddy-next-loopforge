@@ -299,20 +299,91 @@ func (r *CollabRepo) ListCollabCommandsByFilter(topicID string, statuses []strin
 
 func (r *CollabRepo) SupersedeQueuedCollabCommands(topicID, oldDeviceID string) error {
 	now := time.Now().UTC()
-	q := r.DB.Model(&collabCommandRow{}).Where("topic_id = ? AND status IN ?", topicID, []string{"queued", "claimed"})
+	q := r.DB.Model(&collabCommandRow{}).Where("topic_id = ? AND status IN ?", topicID, []string{"queued", "claimed", "waiting_rule_fix"})
 	if oldDeviceID != "" {
 		q = q.Where("target_device_id = ?", oldDeviceID)
 	}
 	return q.Updates(map[string]any{"status": "superseded", "updated_at": now}).Error
 }
 
-// SupersedeOtherDeviceCollabCommands supersedes any queued/claimed commands for
+// SupersedeOtherDeviceCollabCommands supersedes any queued/claimed/waiting_rule_fix commands for
 // topicID that are not targeted at keepDeviceID (including unassigned ones).
 func (r *CollabRepo) SupersedeOtherDeviceCollabCommands(topicID, keepDeviceID string) error {
 	now := time.Now().UTC()
 	return r.DB.Model(&collabCommandRow{}).
-		Where("topic_id = ? AND status IN ? AND target_device_id <> ?", topicID, []string{"queued", "claimed"}, keepDeviceID).
+		Where("topic_id = ? AND status IN ? AND target_device_id <> ?", topicID, []string{"queued", "claimed", "waiting_rule_fix"}, keepDeviceID).
 		Updates(map[string]any{"status": "superseded", "updated_at": now}).Error
+}
+
+// ListWaitingRuleFixCollabCommandsForDevice lists commands paused due to mandatory rule
+// budget overflow so claimCommands can re-check them after rules are shortened or revoked.
+func (r *CollabRepo) ListWaitingRuleFixCollabCommandsForDevice(deviceID string, limit int) ([]domain.CollabCommand, error) {
+	if strings.TrimSpace(deviceID) == "" {
+		return nil, nil
+	}
+	if limit <= 0 || limit > 20 {
+		limit = 10
+	}
+	var rows []collabCommandRow
+	err := r.DB.Where("target_device_id = ? AND status = ?", deviceID, "waiting_rule_fix").
+		Order("created_at ASC, id ASC").
+		Limit(limit).
+		Find(&rows).Error
+	if err != nil {
+		return nil, err
+	}
+	out := make([]domain.CollabCommand, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, collabCommandFromRow(row))
+	}
+	return out, nil
+}
+
+// PromoteWaitingRuleFixCommandToClaimed atomically transitions a single waiting_rule_fix command
+// into claimed state exactly once when rules fit the complete delivery budget again.
+func (r *CollabRepo) PromoteWaitingRuleFixCommandToClaimed(cmdID, deviceID string) (domain.CollabCommand, bool, error) {
+	if strings.TrimSpace(cmdID) == "" || strings.TrimSpace(deviceID) == "" {
+		return domain.CollabCommand{}, false, nil
+	}
+	var promoted domain.CollabCommand
+	var ok bool
+	err := r.DB.Transaction(func(tx *gorm.DB) error {
+		now := time.Now().UTC()
+		var row collabCommandRow
+		qErr := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("id = ? AND target_device_id = ? AND status = ?", cmdID, deviceID, "waiting_rule_fix").
+			Take(&row).Error
+		if errors.Is(qErr, gorm.ErrRecordNotFound) {
+			return nil
+		}
+		if qErr != nil {
+			return qErr
+		}
+		row.Status = "claimed"
+		row.ClaimedByDeviceID = deviceID
+		row.ClaimedAt = &now
+		row.RejectReason = ""
+		row.UpdatedAt = now
+		res := tx.Model(&collabCommandRow{}).
+			Where("id = ? AND target_device_id = ? AND status = ?", cmdID, deviceID, "waiting_rule_fix").
+			Updates(map[string]any{
+				"status":               "claimed",
+				"claimed_by_device_id": deviceID,
+				"claimed_at":           &now,
+				"reject_reason":        "",
+				"updated_at":           now,
+			})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return nil
+		}
+		promoted = collabCommandFromRow(row)
+		ok = true
+		return nil
+	})
+	return promoted, ok, err
 }
 
 // ClaimCollabCommands atomically transitions up to limit queued commands

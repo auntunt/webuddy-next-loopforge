@@ -311,7 +311,7 @@ func closeBlockingQuestionsForCancel(tx *repo.Store, entries []domain.CollabEntr
 }
 
 func cancelPendingReplyCommands(tx *repo.Store, topicID string, round int) {
-	cmds, err := tx.ListCollabCommandsByFilter(topicID, []string{"queued", "claimed"}, "reply", 0, 100)
+	cmds, err := tx.ListCollabCommandsByFilter(topicID, []string{"queued", "claimed", "waiting_rule_fix"}, "reply", 0, 100)
 	if err != nil {
 		return
 	}
@@ -635,6 +635,91 @@ func formatMandatoryBudgetError(omitted, truncated []domain.CollabRuleRef) strin
 		parts = append(parts, fmt.Sprintf("有 %d 条强制规则超过单条长度上限会被截断（%s）", len(truncated), strings.Join(names, "、")))
 	}
 	return strings.Join(parts, "；") + "。为避免遗漏强制业务条件，已阻止本次派发；请精简或合并规则后再试。"
+}
+
+func mandatoryRulesBudgetDeliveryError(omitted, truncated []domain.CollabRuleRef) *deliveryError {
+	if len(omitted) == 0 && len(truncated) == 0 {
+		return nil
+	}
+	return &deliveryError{
+		status:  409,
+		code:    "mandatory_rules_budget_exceeded",
+		message: formatMandatoryBudgetError(omitted, truncated),
+		extra: map[string]any{
+			"omittedMandatoryRules":   omitted,
+			"truncatedMandatoryRules": truncated,
+		},
+	}
+}
+
+func mergeUniqueRuleRefs(a, b []domain.CollabRuleRef) []domain.CollabRuleRef {
+	if len(b) == 0 {
+		return a
+	}
+	seen := make(map[string]bool, len(a)+len(b))
+	out := make([]domain.CollabRuleRef, 0, len(a)+len(b))
+	for _, r := range a {
+		if r.ID != "" && seen[r.ID] {
+			continue
+		}
+		if r.ID != "" {
+			seen[r.ID] = true
+		}
+		out = append(out, r)
+	}
+	for _, r := range b {
+		if r.ID != "" && seen[r.ID] {
+			continue
+		}
+		if r.ID != "" {
+			seen[r.ID] = true
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
+// validateMandatoryRulesForCommand is the single shared completeness check used by
+// dispatch, follow-up, human-question reply, handoff, takeover, auto-reverify, and
+// device claim so truncated or omitted mandatory rules are never silently executed.
+func (h *collabHandlers) validateMandatoryRulesForCommand(
+	t domain.CollabTopic,
+	entries []domain.CollabEntry,
+	sources []domain.CollabSource,
+	extraInstruction string,
+	extraRuleQuery string,
+) (frozenCollabContext, *deliveryError) {
+	frozen := h.buildFrozenContext(t, entries, sources, extraInstruction)
+	if strings.TrimSpace(extraRuleQuery) != "" {
+		extraRules, extraConflicts, extraOmitted, extraTruncated := h.resolveEffectiveRulesDetailed(t, extraRuleQuery, 5)
+		frozen.Rules = extraRules
+		frozen.Conflicts = extraConflicts
+		frozen.RulesMarkdown = strings.TrimSpace(formatCollabRulesSection(extraRules, extraConflicts))
+		frozen.OmittedMandatoryRules = mergeUniqueRuleRefs(frozen.OmittedMandatoryRules, extraOmitted)
+		frozen.TruncatedMandatoryRules = mergeUniqueRuleRefs(frozen.TruncatedMandatoryRules, extraTruncated)
+	}
+	return frozen, mandatoryRulesBudgetDeliveryError(frozen.OmittedMandatoryRules, frozen.TruncatedMandatoryRules)
+}
+
+func waitingRuleFixReason(kind, detail string) string {
+	detail = strings.TrimSpace(detail)
+	switch kind {
+	case "reply":
+		if detail == "" {
+			return "答复已保存，等待规则精简"
+		}
+		return "答复已保存，等待规则精简：" + detail
+	case "continue":
+		if detail == "" {
+			return "修改要求已保存，等待规则精简"
+		}
+		return "修改要求已保存，等待规则精简：" + detail
+	default:
+		if detail == "" {
+			return "任务已保存，等待规则精简"
+		}
+		return "任务已保存，等待规则精简：" + detail
+	}
 }
 
 func (h *collabHandlers) resolveEffectiveRulesDetailed(t domain.CollabTopic, extraQuery string, maxRules int) ([]domain.CollabRuleRef, []domain.CollabRuleConflict, []domain.CollabRuleRef, []domain.CollabRuleRef) {
@@ -1198,61 +1283,132 @@ func (h *collabHandlers) claimCommands(c *gin.Context) {
 	dev.Status = "online"
 	_, _ = h.repo.UpsertCollabDevice(dev)
 
-	cmds, err := h.repo.ClaimCollabCommands(dev.ID, 10)
-	if err != nil {
-		collabError(c, 500, err)
-		return
-	}
-	if cmds == nil {
-		cmds = []domain.CollabCommand{}
-	}
-	// Refresh effective rules on claim so mandatory rules approved after queueing are never missed.
-	for i := range cmds {
-		if cmds[i].Kind != "start" && cmds[i].Kind != "continue" && cmds[i].Kind != "reply" {
-			continue
-		}
-		t, found, tErr := h.repo.GetCollabTopic(cmds[i].TopicID)
-		if tErr != nil || !found || t.Status == "resolved" {
-			continue
-		}
-		if t.ExecutorDeviceID != "" && t.ExecutorDeviceID != dev.ID {
-			continue
-		}
-		entries, _ := h.repo.ListCollabEntries(t.ID)
-		sources, _ := h.repo.ListCollabSources(t.ID)
-		extraForCmd := activeCycleReopenInstruction(h.repo, t, entries, cmds[i].TargetRound, cmds[i].MetaJSON)
-		frozen := h.buildFrozenContext(t, entries, sources, extraForCmd)
-		if cmds[i].Kind != "start" && strings.TrimSpace(cmds[i].PayloadMarkdown) != "" {
-			extraQuery := strings.TrimSpace(extraForCmd + "\n" + cmds[i].PayloadMarkdown)
-			extraRules, extraConflicts := h.resolveEffectiveRules(t, extraQuery, 5)
-			frozen.Rules = extraRules
-			frozen.Conflicts = extraConflicts
-			frozen.RulesMarkdown = strings.TrimSpace(formatCollabRulesSection(extraRules, extraConflicts))
-		}
-		updatedMeta := mergeCommandRuleMeta(cmds[i].MetaJSON, frozen)
-		startPayload := applyCommandHandoffNotice(updatedMeta, frozen.PromptMarkdown)
-		if updatedMeta == cmds[i].MetaJSON && (cmds[i].Kind != "start" || cmds[i].PayloadMarkdown == startPayload) {
-			continue
-		}
-		cmds[i].MetaJSON = updatedMeta
-		if cmds[i].Kind == "start" {
-			cmds[i].PayloadMarkdown = startPayload
-		}
-		if saved, uErr := h.repo.UpdateCollabCommand(cmds[i]); uErr == nil {
-			cmds[i] = saved
-		}
-		if cmds[i].TargetRunID != "" {
-			if run, rOK, _ := h.repo.LatestCollabDispatchRun(t.ID); rOK && run.ID == cmds[i].TargetRunID {
+	// First re-check any commands paused for waiting_rule_fix; if mandatory rules now
+	// fit completely, atomically promote each command once so saved replies/revisions resume cleanly.
+	var deliverable []domain.CollabCommand
+	if pausedCmds, pErr := h.repo.ListWaitingRuleFixCollabCommandsForDevice(dev.ID, 10); pErr == nil && len(pausedCmds) > 0 {
+		for _, pcmd := range pausedCmds {
+			if pcmd.Kind != "start" && pcmd.Kind != "continue" && pcmd.Kind != "reply" {
+				continue
+			}
+			t, found, tErr := h.repo.GetCollabTopic(pcmd.TopicID)
+			if tErr != nil || !found || t.Status == "resolved" {
+				continue
+			}
+			if t.ExecutorDeviceID != "" && t.ExecutorDeviceID != dev.ID {
+				continue
+			}
+			entries, _ := h.repo.ListCollabEntries(t.ID)
+			sources, _ := h.repo.ListCollabSources(t.ID)
+			extraForCmd := activeCycleReopenInstruction(h.repo, t, entries, pcmd.TargetRound, pcmd.MetaJSON)
+			extraQuery := ""
+			if pcmd.Kind != "start" && strings.TrimSpace(pcmd.PayloadMarkdown) != "" {
+				extraQuery = strings.TrimSpace(extraForCmd + "\n" + pcmd.PayloadMarkdown)
+			}
+			frozen, budgetErr := h.validateMandatoryRulesForCommand(t, entries, sources, extraForCmd, extraQuery)
+			if budgetErr != nil {
+				continue
+			}
+			promoted, okPromoted, prErr := h.repo.PromoteWaitingRuleFixCommandToClaimed(pcmd.ID, dev.ID)
+			if prErr != nil || !okPromoted {
+				continue
+			}
+			updatedMeta := mergeCommandRuleMeta(promoted.MetaJSON, frozen)
+			promoted.MetaJSON = updatedMeta
+			if promoted.Kind == "start" {
+				promoted.PayloadMarkdown = applyCommandHandoffNotice(updatedMeta, frozen.PromptMarkdown)
+			}
+			if saved, uErr := h.repo.UpdateCollabCommand(promoted); uErr == nil {
+				promoted = saved
+			}
+			if run, rOK, _ := h.repo.LatestCollabDispatchRun(t.ID); rOK && (promoted.TargetRunID == "" || run.ID == promoted.TargetRunID || run.Status == "waiting_rule_fix") {
 				run.ContextVersion = frozen.ContextVersion
 				run.RuleRefs = frozen.Rules
 				if raw, mErr := json.Marshal(frozen.Rules); mErr == nil {
 					run.RuleRefsJSON = string(raw)
 				}
+				if run.Status == "waiting_rule_fix" {
+					run.Status = "queued"
+					run.Verdict = "queued"
+					run.LastError = ""
+				}
 				_, _ = h.repo.UpdateCollabDispatchRun(run)
 			}
+			deliverable = append(deliverable, promoted)
 		}
 	}
-	c.JSON(200, gin.H{"ok": true, "commands": cmds})
+
+	cmds, err := h.repo.ClaimCollabCommands(dev.ID, 10)
+	if err != nil {
+		collabError(c, 500, err)
+		return
+	}
+	// Refresh effective rules on claim and enforce the same mandatory-rule completeness
+	// gate as initial dispatch so truncated/omitted mandatory rules never launch execution.
+	for i := range cmds {
+		if cmds[i].Kind != "start" && cmds[i].Kind != "continue" && cmds[i].Kind != "reply" {
+			deliverable = append(deliverable, cmds[i])
+			continue
+		}
+		t, found, tErr := h.repo.GetCollabTopic(cmds[i].TopicID)
+		if tErr != nil || !found || t.Status == "resolved" {
+			deliverable = append(deliverable, cmds[i])
+			continue
+		}
+		if t.ExecutorDeviceID != "" && t.ExecutorDeviceID != dev.ID {
+			deliverable = append(deliverable, cmds[i])
+			continue
+		}
+		entries, _ := h.repo.ListCollabEntries(t.ID)
+		sources, _ := h.repo.ListCollabSources(t.ID)
+		extraForCmd := activeCycleReopenInstruction(h.repo, t, entries, cmds[i].TargetRound, cmds[i].MetaJSON)
+		extraQuery := ""
+		if cmds[i].Kind != "start" && strings.TrimSpace(cmds[i].PayloadMarkdown) != "" {
+			extraQuery = strings.TrimSpace(extraForCmd + "\n" + cmds[i].PayloadMarkdown)
+		}
+		frozen, budgetErr := h.validateMandatoryRulesForCommand(t, entries, sources, extraForCmd, extraQuery)
+		if budgetErr != nil {
+			reason := waitingRuleFixReason(cmds[i].Kind, budgetErr.message)
+			cmds[i].Status = "waiting_rule_fix"
+			cmds[i].ClaimedByDeviceID = ""
+			cmds[i].ClaimedAt = nil
+			cmds[i].RejectReason = reason
+			_, _ = h.repo.UpdateCollabCommand(cmds[i])
+			if run, rOK, _ := h.repo.LatestCollabDispatchRun(t.ID); rOK && (cmds[i].TargetRunID == "" || run.ID == cmds[i].TargetRunID) {
+				run.Status = "waiting_rule_fix"
+				run.Verdict = "waiting_rule_fix"
+				run.LastError = reason
+				_, _ = h.repo.UpdateCollabDispatchRun(run)
+			}
+			continue
+		}
+		updatedMeta := mergeCommandRuleMeta(cmds[i].MetaJSON, frozen)
+		startPayload := applyCommandHandoffNotice(updatedMeta, frozen.PromptMarkdown)
+		if updatedMeta != cmds[i].MetaJSON || (cmds[i].Kind == "start" && cmds[i].PayloadMarkdown != startPayload) {
+			cmds[i].MetaJSON = updatedMeta
+			if cmds[i].Kind == "start" {
+				cmds[i].PayloadMarkdown = startPayload
+			}
+			if saved, uErr := h.repo.UpdateCollabCommand(cmds[i]); uErr == nil {
+				cmds[i] = saved
+			}
+			if cmds[i].TargetRunID != "" {
+				if run, rOK, _ := h.repo.LatestCollabDispatchRun(t.ID); rOK && run.ID == cmds[i].TargetRunID {
+					run.ContextVersion = frozen.ContextVersion
+					run.RuleRefs = frozen.Rules
+					if raw, mErr := json.Marshal(frozen.Rules); mErr == nil {
+						run.RuleRefsJSON = string(raw)
+					}
+					_, _ = h.repo.UpdateCollabDispatchRun(run)
+				}
+			}
+		}
+		deliverable = append(deliverable, cmds[i])
+	}
+	if deliverable == nil {
+		deliverable = []domain.CollabCommand{}
+	}
+	c.JSON(200, gin.H{"ok": true, "commands": deliverable})
 }
 
 func formatDeviceLabelCN(name string) string {
@@ -2143,17 +2299,10 @@ func (h *collabHandlers) dispatchTopic(c *gin.Context) {
 		if in.MaxDurationSec > 0 {
 			fresh.MaxDurationSec = min(in.MaxDurationSec, 14400)
 		}
-		frozen = h.buildFrozenContext(fresh, entries, sources, reopenExtra)
-		if len(frozen.OmittedMandatoryRules) > 0 || len(frozen.TruncatedMandatoryRules) > 0 {
-			return &deliveryError{
-				status:  409,
-				code:    "mandatory_rules_budget_exceeded",
-				message: formatMandatoryBudgetError(frozen.OmittedMandatoryRules, frozen.TruncatedMandatoryRules),
-				extra: map[string]any{
-					"omittedMandatoryRules":   frozen.OmittedMandatoryRules,
-					"truncatedMandatoryRules": frozen.TruncatedMandatoryRules,
-				},
-			}
+		var budgetErr *deliveryError
+		frozen, budgetErr = h.validateMandatoryRulesForCommand(fresh, entries, sources, reopenExtra, "")
+		if budgetErr != nil {
+			return budgetErr
 		}
 		if in.BlockOnRuleConflict && len(frozen.Conflicts) > 0 {
 			return &deliveryError{status: 409, code: "rule_conflict", message: frozen.Conflicts[0].Reason}
@@ -2176,7 +2325,11 @@ func (h *collabHandlers) dispatchTopic(c *gin.Context) {
 		} else if reopenExtra == "" {
 			if recoveredReopen := activeCycleReopenInstruction(tx, fresh, entries, fresh.ActiveRound, ""); recoveredReopen != "" {
 				reopenExtra = recoveredReopen
-				frozen = h.buildFrozenContext(fresh, entries, sources, reopenExtra)
+				var budgetErr2 *deliveryError
+				frozen, budgetErr2 = h.validateMandatoryRulesForCommand(fresh, entries, sources, reopenExtra, "")
+				if budgetErr2 != nil {
+					return budgetErr2
+				}
 			}
 		}
 		if reopenExtra != "" && len(entries) > 0 {
@@ -2572,9 +2725,9 @@ func (h *collabHandlers) followUpTopic(c *gin.Context) {
 		}
 		entriesWithFollow := append(entries, createdFollow)
 		followReopenExtra := activeCycleReopenInstruction(tx, fresh, entriesWithFollow, fresh.ActiveRound, "")
-		rules, conflicts := h.resolveEffectiveRules(fresh, strings.TrimSpace(followReopenExtra+"\n"+feedback), 5)
-		rulesMarkdown := strings.TrimSpace(formatCollabRulesSection(rules, conflicts))
-		frozenFollow := h.buildFrozenContext(fresh, entriesWithFollow, sources, followReopenExtra)
+		frozenFollow, budgetErr := h.validateMandatoryRulesForCommand(fresh, entriesWithFollow, sources, followReopenExtra, strings.TrimSpace(followReopenExtra+"\n"+feedback))
+		rules := frozenFollow.Rules
+		rulesMarkdown := frozenFollow.RulesMarkdown
 		basePrompt := frozenFollow.BasePromptMarkdown
 		cmdMetaMap := map[string]any{
 			"contextVersion":      max(1, fresh.ContextVersion),
@@ -2595,12 +2748,19 @@ func (h *collabHandlers) followUpTopic(c *gin.Context) {
 		}
 		applyContractMeta(cmdMetaMap, frozenFollow.DeliverableContract)
 		cmdMeta, _ := json.Marshal(cmdMetaMap)
+		cmdStatus := "queued"
+		cmdRejectReason := ""
+		if budgetErr != nil {
+			cmdStatus = "waiting_rule_fix"
+			cmdRejectReason = waitingRuleFixReason("continue", budgetErr.message)
+		}
 		cmd = domain.CollabCommand{
 			ID:              "cmd_" + uuid.NewString(),
 			TopicID:         t.ID,
 			RequestID:       reqID,
 			Kind:            "continue",
-			Status:          "queued",
+			Status:          cmdStatus,
+			RejectReason:    cmdRejectReason,
 			TargetDeviceID:  fresh.ExecutorDeviceID,
 			TargetRunID:     fresh.ActiveRunID,
 			TargetRound:     fresh.ActiveRound,
@@ -2615,6 +2775,14 @@ func (h *collabHandlers) followUpTopic(c *gin.Context) {
 		cmd, err = tx.CreateCollabCommand(cmd)
 		if err != nil {
 			return err
+		}
+		if budgetErr != nil {
+			if latestRun, rOK, _ := tx.LatestCollabDispatchRun(t.ID); rOK {
+				latestRun.Status = "waiting_rule_fix"
+				latestRun.Verdict = "waiting_rule_fix"
+				latestRun.LastError = cmdRejectReason
+				_, _ = tx.UpdateCollabDispatchRun(latestRun)
+			}
 		}
 		if err := tx.SaveCollabTopicMetadata(fresh); err != nil {
 			return err
@@ -2633,19 +2801,21 @@ func (h *collabHandlers) followUpTopic(c *gin.Context) {
 		}
 	}
 	deliveryState := "waiting_device_ack"
-	if updatedTopic.ExecutorDeviceID == "" {
+	if cmd.Status == "waiting_rule_fix" {
+		deliveryState = "waiting_rule_fix"
+	} else if updatedTopic.ExecutorDeviceID == "" {
 		deliveryState = "unassigned"
 	} else if !deviceOnline {
 		deliveryState = "queued_for_offline_device"
 	}
-	if !replay {
+	if !replay && cmd.Status != "waiting_rule_fix" {
 		h.updateLinkedIssueStatus(updatedTopic, "in_progress")
 	}
 	code := 201
 	if replay {
 		code = 200
 	}
-	c.JSON(code, gin.H{
+	resp := gin.H{
 		"ok":               true,
 		"replay":           replay,
 		"command":          cmd,
@@ -2654,7 +2824,14 @@ func (h *collabHandlers) followUpTopic(c *gin.Context) {
 		"targetDeviceName": updatedTopic.ExecutorDeviceName,
 		"deviceOnline":     deviceOnline,
 		"deliveryState":    deliveryState,
-	})
+	}
+	if cmd.Status == "waiting_rule_fix" {
+		resp["feedbackSaved"] = true
+		resp["dispatchBlocked"] = true
+		resp["code"] = "mandatory_rules_budget_exceeded"
+		resp["message"] = cmd.RejectReason
+	}
+	c.JSON(code, resp)
 }
 
 // POST /api/collab/topics/:id/questions/:questionId/reply
@@ -2829,9 +3006,9 @@ func (h *collabHandlers) replyQuestion(c *gin.Context) {
 		}
 		entriesWithReply := append(entries, createdReply)
 		replyReopenExtra := activeCycleReopenInstruction(tx, fresh, entriesWithReply, cmdRound, "")
-		rules, conflicts := h.resolveEffectiveRules(fresh, strings.TrimSpace(replyReopenExtra+"\n"+reply), 5)
-		rulesMarkdown := strings.TrimSpace(formatCollabRulesSection(rules, conflicts))
-		frozenReply := h.buildFrozenContext(fresh, entriesWithReply, sources, replyReopenExtra)
+		frozenReply, budgetErr := h.validateMandatoryRulesForCommand(fresh, entriesWithReply, sources, replyReopenExtra, strings.TrimSpace(replyReopenExtra+"\n"+reply))
+		rules := frozenReply.Rules
+		rulesMarkdown := frozenReply.RulesMarkdown
 		cmdMetaMap := map[string]any{
 			"contextVersion":      max(1, fresh.ContextVersion),
 			"decisionRevision":    frozenReply.DecisionRevision,
@@ -2851,12 +3028,19 @@ func (h *collabHandlers) replyQuestion(c *gin.Context) {
 		}
 		applyContractMeta(cmdMetaMap, frozenReply.DeliverableContract)
 		cmdMeta, _ := json.Marshal(cmdMetaMap)
+		cmdStatus := "queued"
+		cmdRejectReason := ""
+		if budgetErr != nil {
+			cmdStatus = "waiting_rule_fix"
+			cmdRejectReason = waitingRuleFixReason("reply", budgetErr.message)
+		}
 		cmd = domain.CollabCommand{
 			ID:              cmdID,
 			TopicID:         t.ID,
 			RequestID:       reqID,
 			Kind:            "reply",
-			Status:          "queued",
+			Status:          cmdStatus,
+			RejectReason:    cmdRejectReason,
 			TargetDeviceID:  fresh.ExecutorDeviceID,
 			TargetRunID:     nonEmptyStr(q.RunID, fresh.ActiveRunID),
 			TargetRound:     cmdRound,
@@ -2871,6 +3055,12 @@ func (h *collabHandlers) replyQuestion(c *gin.Context) {
 		cmd, err = tx.CreateCollabCommand(cmd)
 		if err != nil {
 			return err
+		}
+		if budgetErr != nil && hasLatestRun {
+			latestRun.Status = "waiting_rule_fix"
+			latestRun.Verdict = "waiting_rule_fix"
+			latestRun.LastError = cmdRejectReason
+			_, _ = tx.UpdateCollabDispatchRun(latestRun)
 		}
 		question = q
 		updatedTopic = fresh
@@ -2893,14 +3083,25 @@ func (h *collabHandlers) replyQuestion(c *gin.Context) {
 	if replay {
 		code = 200
 	}
-	c.JSON(code, gin.H{
+	deliveryState := "waiting_device_ack"
+	if cmd.Status == "waiting_rule_fix" {
+		deliveryState = "waiting_rule_fix"
+	}
+	resp := gin.H{
 		"ok":            true,
 		"replay":        replay,
 		"question":      question,
 		"command":       cmd,
 		"deviceOnline":  deviceOnline,
-		"deliveryState": "waiting_device_ack",
-	})
+		"deliveryState": deliveryState,
+	}
+	if cmd.Status == "waiting_rule_fix" {
+		resp["answerSaved"] = true
+		resp["dispatchBlocked"] = true
+		resp["code"] = "mandatory_rules_budget_exceeded"
+		resp["message"] = cmd.RejectReason
+	}
+	c.JSON(code, resp)
 }
 
 func mergeCommandRuleMeta(raw string, frozen frozenCollabContext) string {
@@ -3158,7 +3359,10 @@ func (h *collabHandlers) handoffTopic(c *gin.Context) {
 			}
 		}
 		handoffExtra := activeCycleReopenInstruction(tx, fresh, entries, fresh.ActiveRound, pendingStartMeta)
-		frozen := h.buildFrozenContext(fresh, entries, sources, handoffExtra)
+		frozen, budgetErr := h.validateMandatoryRulesForCommand(fresh, entries, sources, handoffExtra, "")
+		if budgetErr != nil {
+			return budgetErr
+		}
 		if oldDev != "" && oldDev != dev.ID {
 			oldOnline := false
 			oldDevName := fresh.ExecutorDeviceName
@@ -4308,7 +4512,7 @@ func (h *collabHandlers) ingestLoopEvent(c *gin.Context) {
 					if fresh.ExecutorDeviceID != "" {
 						if _, dup, _ := tx.FindCollabCommandByRequest(t.ID, reverifyReqID); !dup {
 							reverifyExtra := activeCycleReopenInstruction(tx, fresh, entries, round, roundStartMeta)
-							frozenNext := h.buildFrozenContext(fresh, entries, sourcesForCheck, reverifyExtra)
+							frozenNext, budgetErr := h.validateMandatoryRulesForCommand(fresh, entries, sourcesForCheck, reverifyExtra, "")
 							cmdMetaMap := map[string]any{
 								"contextVersion":      frozenNext.ContextVersion,
 								"decisionRevision":    frozenNext.DecisionRevision,
@@ -4330,12 +4534,23 @@ func (h *collabHandlers) ingestLoopEvent(c *gin.Context) {
 							applyContractMeta(cmdMetaMap, frozenNext.DeliverableContract)
 							cmdMeta, _ := json.Marshal(cmdMetaMap)
 							reverifyPrompt := fmt.Sprintf("上一轮（%s）按旧要求生成，执行期间需求已更新（%s）。请先按最新要求与验证条件核对现有成果；若未满足请继续修改并重新验证。", cand.VersionLabel, reqDrift)
+							reverifyStatus := "queued"
+							reverifyReject := ""
+							if budgetErr != nil {
+								reverifyStatus = "waiting_rule_fix"
+								reverifyReject = waitingRuleFixReason("continue", budgetErr.message)
+								run.Status = "waiting_rule_fix"
+								run.Verdict = "waiting_rule_fix"
+								run.LastError = reverifyReject
+								_, _ = tx.UpdateCollabDispatchRun(run)
+							}
 							_, _ = tx.CreateCollabCommand(domain.CollabCommand{
 								ID:              "cmd_" + uuid.NewString(),
 								TopicID:         t.ID,
 								RequestID:       reverifyReqID,
 								Kind:            "continue",
-								Status:          "queued",
+								Status:          reverifyStatus,
+								RejectReason:    reverifyReject,
 								TargetDeviceID:  fresh.ExecutorDeviceID,
 								TargetRunID:     run.ID,
 								TargetRound:     round,
@@ -4740,7 +4955,7 @@ func findPendingReplyOrContinue(cmds []domain.CollabCommand, activeRound int) *d
 		if cm.Kind != "reply" && cm.Kind != "continue" {
 			continue
 		}
-		if cm.Status != "queued" && cm.Status != "claimed" && cm.Status != "awaiting_stop" {
+		if cm.Status != "queued" && cm.Status != "claimed" && cm.Status != "awaiting_stop" && cm.Status != "waiting_rule_fix" {
 			continue
 		}
 		if cm.Kind == "reply" && cm.TargetRound > 0 && activeRound > 0 && cm.TargetRound != activeRound {
@@ -5578,7 +5793,10 @@ func (h *collabHandlers) acceptTakeover(c *gin.Context) {
 			}
 		}
 		acceptReopenExtra := activeCycleReopenInstruction(tx, fresh, entries, fresh.ActiveRound, "")
-		frozen := h.buildFrozenContext(fresh, entries, sources, acceptReopenExtra)
+		frozen, budgetErr := h.validateMandatoryRulesForCommand(fresh, entries, sources, acceptReopenExtra, "")
+		if budgetErr != nil {
+			return budgetErr
+		}
 		if fresh.LinkedIssueID == "" && fresh.ProjectID != "" {
 			fresh.LinkedIssueID = "iss_" + fresh.ID
 		}

@@ -1,7 +1,10 @@
 package companion
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -9,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func initMarkedGitRepo(t *testing.T, dir, marker string) string {
@@ -353,5 +357,158 @@ func TestRetest47c3b4c6ManualWorktreeAuthorizedProjectInference(t *testing.T) {
 	}, http.StatusOK, &resAmbig)
 	if resAmbig.Worktree.ProjectID != "" {
 		t.Fatalf("ambiguous repo mapping must stay unbound, got %q", resAmbig.Worktree.ProjectID)
+	}
+}
+
+func TestRetest47c3b4c6OversizedMultibytePromptUsesStdinAndVerifiesDigest(t *testing.T) {
+	root := t.TempDir()
+	ws := initMarkedGitRepo(t, filepath.Join(root, "orders-p"), "P")
+	binDir := filepath.Join(root, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	logFile := filepath.Join(root, "invocations.jsonl")
+	stubScript := `#!/usr/bin/env python3
+import hashlib, json, os, sys
+args = sys.argv[1:]
+stdin_text = sys.stdin.read() if not sys.stdin.isatty() else ""
+rec = {
+    "bin": os.path.basename(sys.argv[0]),
+    "args": args,
+    "max_arg_bytes": max((len(a.encode("utf-8")) for a in args), default=0),
+    "stdin_len": len(stdin_text.encode("utf-8")),
+    "stdin_sha256": hashlib.sha256(stdin_text.encode("utf-8")).hexdigest() if stdin_text else "",
+    "stdin_tail": stdin_text[-64:] if stdin_text else "",
+    "stdin_end_count": stdin_text.count("END-CHECK-54 仅已核验"),
+    "arg_end_count": args[-1].count("END-CHECK-54 仅已核验") if args else 0,
+}
+with open(os.environ["WB_STUB_LOG"], "a", encoding="utf-8") as f:
+    f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+print("交付已生成。")
+`
+	for _, name := range []string{"codex", "claude"} {
+		p := filepath.Join(binDir, name)
+		if err := os.WriteFile(p, []byte(stubScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	origCodex := astraCodexBin
+	astraCodexBin = filepath.Join(binDir, "codex")
+	t.Cleanup(func() { astraCodexBin = origCodex })
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("WB_STUB_LOG", logFile)
+
+	makeRule := func(i int) string {
+		head := "LONG-START 发票字段。"
+		tail := "END-CHECK-54 仅已核验"
+		return head + strings.Repeat("参", 16000-len([]rune(head))-len([]rune(tail))) + tail
+	}
+	// 3 x 16,000 CJK chars ≈ 144 KB UTF-8 (> Linux 128 KiB MAX_ARG_STRLEN).
+	bigPrompt := "# 协作议题：本周订单导出规范\n\n" + makeRule(0) + "\n\n" + makeRule(1) + "\n\n" + makeRule(2)
+	if len(bigPrompt) <= 131072 {
+		t.Fatalf("expected multibyte prompt > 128 KiB UTF-8, got %d bytes", len(bigPrompt))
+	}
+	wantSum := sha256.Sum256([]byte(bigPrompt))
+	wantHex := hex.EncodeToString(wantSum[:])
+
+	base := CaptureWorkspaceBaseline(ws)
+
+	// 1. codex exec uses stdin + managed prompt file, never puts 144 KB in argv!
+	out, err := runLoop(t.Context(), CollabLoopState{
+		Tool:           "codex",
+		WorkspacePath:  ws,
+		GoalPrompt:     bigPrompt,
+		MaxDurationSec: 30,
+		StartedAt:      time.Now().UTC(),
+	})
+	if err != nil {
+		t.Fatalf("codex exec oversized prompt failed: %v (out=%q)", err, out)
+	}
+	// 2. claude -p also uses stdin + managed prompt file cleanly!
+	out2, err := runLoop(t.Context(), CollabLoopState{
+		Tool:           "claude",
+		WorkspacePath:  ws,
+		GoalPrompt:     bigPrompt,
+		MaxDurationSec: 30,
+		StartedAt:      time.Now().UTC(),
+	})
+	if err != nil {
+		t.Fatalf("claude -p oversized prompt failed: %v (out=%q)", err, out2)
+	}
+
+	// Verify managed prompt file matches SHA-256 and is ignored by deliverable diff!
+	managedRaw, err := os.ReadFile(filepath.Join(ws, ".webuddy", "loop-prompt.md"))
+	if err != nil {
+		t.Fatalf("read managed prompt file: %v", err)
+	}
+	managedSum := sha256.Sum256(managedRaw)
+	if hex.EncodeToString(managedSum[:]) != wantHex {
+		t.Fatalf("managed prompt sha256 mismatch")
+	}
+	if diffFiles := DiffWorkspaceSinceBaseline(ws, base); len(diffFiles) != 0 {
+		t.Fatalf("managed prompt file leaked into deliverable diff: %+v", diffFiles)
+	}
+
+	// 3. codex queue (argv-only --message) fails pre-flight BEFORE spawning, with 0 spawns!
+	_, errQueue := runLoop(t.Context(), CollabLoopState{
+		Tool:           "codex",
+		ThreadID:       "thread_abc",
+		WorkspacePath:  ws,
+		GoalPrompt:     bigPrompt,
+		MaxDurationSec: 30,
+		StartedAt:      time.Now().UTC(),
+	})
+	if !errors.Is(errQueue, errPromptTooLargeForArgv) {
+		t.Fatalf("expected errPromptTooLargeForArgv for oversized codex queue, got %v", errQueue)
+	}
+
+	// 4. Control (cjkcontrol: 2 x 16,000 CJK chars ≈ 96 KB UTF-8): fits under 104 KiB and passes via argv.
+	ctrlPrompt := "# 对照\n\n" + makeRule(0) + "\n\n" + makeRule(1)
+	if _, err := runLoop(t.Context(), CollabLoopState{
+		Tool:           "codex",
+		WorkspacePath:  ws,
+		GoalPrompt:     ctrlPrompt,
+		MaxDurationSec: 30,
+		StartedAt:      time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("cjkcontrol prompt failed: %v", err)
+	}
+
+	rawLines, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatalf("read stub log: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(rawLines)), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("expected exactly 3 spawns (codex exec stdin, claude stdin, codex argv control; 0 for codex queue), got %d", len(lines))
+	}
+	type stubRec struct {
+		Bin           string   `json:"bin"`
+		Args          []string `json:"args"`
+		MaxArgBytes   int      `json:"max_arg_bytes"`
+		StdinLen      int      `json:"stdin_len"`
+		StdinSHA256   string   `json:"stdin_sha256"`
+		StdinTail     string   `json:"stdin_tail"`
+		StdinEndCount int      `json:"stdin_end_count"`
+		ArgEndCount   int      `json:"arg_end_count"`
+	}
+	var recs [3]stubRec
+	for i, ln := range lines {
+		if err := json.Unmarshal([]byte(ln), &recs[i]); err != nil {
+			t.Fatalf("parse log line %d: %v", i, err)
+		}
+	}
+	// Check codex exec stdin record
+	if recs[0].Bin != "codex" || recs[0].MaxArgBytes > 1024 || recs[0].StdinSHA256 != wantHex || recs[0].StdinEndCount != 3 || !strings.HasSuffix(recs[0].StdinTail, "END-CHECK-54 仅已核验") {
+		t.Fatalf("codex exec stdin verification failed: %+v", recs[0])
+	}
+	// Check claude -p stdin record
+	if recs[1].Bin != "claude" || recs[1].MaxArgBytes > 1024 || recs[1].StdinSHA256 != wantHex || recs[1].StdinEndCount != 3 || !strings.HasSuffix(recs[1].StdinTail, "END-CHECK-54 仅已核验") {
+		t.Fatalf("claude -p stdin verification failed: %+v", recs[1])
+	}
+	// Check cjkcontrol argv record
+	if recs[2].Bin != "codex" || recs[2].ArgEndCount != 2 || recs[2].StdinLen != 0 {
+		t.Fatalf("cjkcontrol argv verification failed: %+v", recs[2])
 	}
 }

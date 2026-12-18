@@ -272,3 +272,25 @@ test('P1-B: in-flight create preserves newer edits across delayed 201 and lost-a
   assert.ok(seenReqIds[0] && seenReqIds[0].startsWith('creq_'));
   assert.equal(seenReqIds[0], seenReqIds[1], 'retry after reload must send identical clientRequestId');
 });
+
+test('P1-C: waiting_rule_fix renders 等待规则精简 with saved reply message and blocks duplicate start', () => {
+  const env = makeEnv({});
+  const detail = {
+    topic: {id: 'ct_cap', projectId: 'proj-p', title: '每日订单导出', status: 'active', activeRound: 1, executorDeviceId: 'dev_c', executorDeviceName: '设备 C'},
+    entries: [],
+    sheet: {},
+    questions: [{questionId: 'q_1', status: 'replied', prompt: '空表要保留表头吗？', reply: '需要保留表头。AFTER-REPLY'}],
+    commands: [{id: 'cmd_1', kind: 'reply', status: 'waiting_rule_fix', rejectReason: '答复已保存，等待规则精简：有 1 条强制规则超过单条长度上限会被截断'}],
+    latestRun: {id: 'cdr_1', round: 1, status: 'waiting_rule_fix', verdict: 'waiting_rule_fix', lastError: '答复已保存，等待规则精简：有 1 条强制规则超过单条长度上限会被截断'},
+  };
+  const progress = env.ctx.collabProgress(detail);
+  assert.equal(progress.status, '等待规则精简');
+  assert.ok(progress.headline.includes('答复已保存，等待规则精简'));
+  assert.equal(progress.waitingRuleFix, true);
+  assert.equal(env.ctx.collabStartBlocked(progress), true);
+  const qHost = {innerHTML: '', renderKey: '', querySelector: () => null, querySelectorAll: () => []};
+  env.nodes.set('#ctQuestions', qHost);
+  env.ctx.collabRenderQuestions(detail, progress);
+  assert.ok(qHost.innerHTML.includes('答复已保存 · 等待规则精简'));
+  assert.ok(!qHost.innerHTML.includes('可以关页'));
+});

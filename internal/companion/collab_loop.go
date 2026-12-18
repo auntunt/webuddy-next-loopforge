@@ -1130,6 +1130,9 @@ func (l *CollabLoops) advance(parent context.Context, initial CollabLoopState) e
 		case errors.Is(failure, exec.ErrNotFound) || strings.Contains(s.LastError, "CLI not found on PATH"):
 			s.WaitReason = "missing_tool"
 			s.wait("本机缺少所需命令，请确认执行工具和 PATH")
+		case errors.Is(failure, errPromptTooLargeForArgv):
+			s.WaitReason = "prompt_too_large"
+			s.wait(failure.Error())
 		case failure == nil && len(s.PendingFeedback) == 0:
 			verified = true
 			s.Status = "done"
@@ -1177,20 +1180,46 @@ var requiresDecision = regexp.MustCompile(`(?im)^(waiting_human|approval require
 
 func runLoop(ctx context.Context, s CollabLoopState) (string, error) {
 	timeout := time.Until(s.deadline())
+	promptBytes := len(s.GoalPrompt)
 	if s.Tool == "claude" {
+		if promptBytes > maxArgvPromptBytes {
+			if _, _, err := writeManagedPromptFile(s.WorkspacePath, s.GoalPrompt); err != nil {
+				return "", err
+			}
+			return loopCommandWithStdin(ctx, s.WorkspacePath, s.GoalPrompt, "claude", "-p")
+		}
 		return loopCommand(ctx, s.WorkspacePath, "claude", "-p", "--", s.GoalPrompt)
 	}
 	if s.ThreadID != "" {
+		if promptBytes > maxArgvPromptBytes {
+			return "", fmt.Errorf("%w（codex queue 仅支持 --message 命令行参数，当前提示词 %d UTF-8 字节超出安全上限 %d 字节，请精简规则或开启新会话执行）", errPromptTooLargeForArgv, promptBytes, maxArgvPromptBytes)
+		}
 		return runAstra(ctx, timeout, s.WorkspacePath, "queue", "--thread", s.ThreadID, "--message", s.GoalPrompt, "--resume", "-C", s.WorkspacePath)
+	}
+	if promptBytes > maxArgvPromptBytes {
+		if _, _, err := writeManagedPromptFile(s.WorkspacePath, s.GoalPrompt); err != nil {
+			return "", err
+		}
+		return runAstraWithStdin(ctx, timeout, s.WorkspacePath, s.GoalPrompt, "exec", "-C", s.WorkspacePath, "-")
 	}
 	return runAstra(ctx, timeout, s.WorkspacePath, "exec", "-C", s.WorkspacePath, "--", s.GoalPrompt)
 }
 
 func loopCommand(ctx context.Context, dir, bin string, args ...string) (string, error) {
+	return loopCommandWithStdin(ctx, dir, "", bin, args...)
+}
+
+func loopCommandWithStdin(ctx context.Context, dir, stdinText, bin string, args ...string) (string, error) {
+	if err := validateArgvByteBudget(args); err != nil {
+		return "", err
+	}
 	cmd := exec.CommandContext(ctx, bin, args...)
 	cancelCommandGroup(cmd)
 	cmd.Dir = dir
 	cmd.Env = astraCommandEnv(bin)
+	if stdinText != "" {
+		cmd.Stdin = strings.NewReader(stdinText)
+	}
 	cmd.WaitDelay = 3 * time.Second
 	out, err := cmd.CombinedOutput()
 	if ctx.Err() != nil {

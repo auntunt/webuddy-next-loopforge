@@ -2841,6 +2841,7 @@ function collabProgress(d) {
   const pendingReplyCmd = pendingCmds.findLast(c => c.kind === 'reply');
   const pendingContinueCmd = pendingCmds.findLast(c => c.kind === 'continue' || c.kind === 'start');
   const awaitingStopCmd = (d.commands || []).findLast(c => c.status === 'awaiting_stop');
+  const waitingRuleFixCmd = (d.commands || []).findLast(c => c.status === 'waiting_rule_fix');
   const activeCancelCmd = allPendingCmds.findLast(c => c.kind === 'cancel');
   const questions = entries.slice(entries.findLastIndex(e => e.stance === 'decision') + 1)
     .filter(e => ['question','disagree'].includes(e.stance) && !e.resolved);
@@ -2883,6 +2884,7 @@ function collabProgress(d) {
   const {executorOffline, altDevices} = collabOfflineSwitchState(d, targetDeviceId || pendingContinueCmd?.targetDeviceId || '');
   const isNewerCancelledRound = !!run && verdict === 'cancelled' && Number(run.round || 0) > Number(candidate?.round || 0);
   const runCancelled = verdict === 'cancelled' && (!!latestRun || isNewerCancelledRound) && !(accepted && topic.status === 'resolved') && !pendingContinueCmd && !hasOpenTakeover && !stopUnconfirmed && !(awaitingStopCmd && activeCancelCmd);
+  const waitingRuleFix = !runCancelled && (verdict === 'waiting_rule_fix' || !!waitingRuleFixCmd);
   const effOpenBlocking = runCancelled ? [] : openBlocking;
   const effRepliedBlocking = runCancelled ? [] : repliedBlocking;
   const effQuestions = runCancelled ? [] : questions;
@@ -2937,6 +2939,19 @@ function collabProgress(d) {
     status = qForMe ? '等你确认' : `等 ${qAssignee} 确认`;
     headline = activeQ?.prompt || '需要业务确认后继续当前任务';
     primaryAction = qForMe ? '答复并继续' : '代答并继续';
+  } else if (waitingRuleFix) {
+    status = '等待规则精简';
+    const rawRuleMsg = String(waitingRuleFixCmd?.rejectReason || run?.lastError || '').trim();
+    if (rawRuleMsg) {
+      headline = rawRuleMsg;
+    } else if (waitingRuleFixCmd?.kind === 'reply' || repliedBlocking.length > 0) {
+      headline = '答复已保存，等待规则精简';
+    } else if (waitingRuleFixCmd?.kind === 'continue') {
+      headline = '修改要求已保存，等待规则精简';
+    } else {
+      headline = '任务已保存，等待规则精简';
+    }
+    primaryAction = '';
   } else if (effHasPendingReply) {
     isQueued = true;
     if (executorOffline) {
@@ -3131,12 +3146,12 @@ function collabProgress(d) {
   const waitingForReply = !runCancelled && (effOpenBlocking.length > 0 || (!!latestRun && verdict === 'waiting_human') || ((status === '需要你补充' || status === '等你确认' || /^等 .+ 确认$/.test(status)) && (primaryAction === '答复并继续' || primaryAction === '代答并继续')));
   const pendingAcceptance = !runCancelled && status === '结果已到' && candidate?.latestStage !== 'returned' && candidate?.verificationStatus !== 'failed' && !candIncomplete && !candStale;
   const isQueuedOrActive = isQueued || status === '正在处理';
-  return {status, headline, primaryAction, candidate, ai, receipt, questions: effQuestions, openBlocking: effOpenBlocking, repliedBlocking: effRepliedBlocking, pendingCmds, accepted, hasNextStage, executorOffline, offlineSwitch, altDevices, hasPendingReply: effHasPendingReply, stopUnconfirmed, verdict, takeoverRequest, isPeerHandoff, peerHandoffMsg, waitingForReply, pendingAcceptance, isNewerActiveRound, runCancelled, canRestart, roundNo, isQueued, isQueuedOrActive};
+  return {status, headline, primaryAction, candidate, ai, receipt, questions: effQuestions, openBlocking: effOpenBlocking, repliedBlocking: effRepliedBlocking, pendingCmds, accepted, hasNextStage, executorOffline, offlineSwitch, altDevices, hasPendingReply: effHasPendingReply, stopUnconfirmed, verdict, takeoverRequest, isPeerHandoff, peerHandoffMsg, waitingForReply, waitingRuleFix, pendingAcceptance, isNewerActiveRound, runCancelled, canRestart, roundNo, isQueued, isQueuedOrActive};
 }
 
 function collabStartBlocked(progress) {
   if (!progress) return false;
-  if (progress.runCancelled) return true;
+  if (progress.runCancelled || progress.waitingRuleFix) return true;
   if (progress.isQueued || progress.status === '正在处理') return true;
   const hasOpenTakeover = progress.takeoverRequest?.status === 'open';
   return progress.status === '已验收完成'
@@ -3196,16 +3211,23 @@ function collabRenderQuestions(d, progress) {
     const replied = q.status === 'replied';
     const assigneeName = String(q.assignee || d.topic.updatedBy || '议题负责人');
     const isAssignee = collabQuestionForMe(q, d.topic);
-    const cardTitle = replied ? '已答复 · 可以关页' : (isAssignee ? '需要你决定' : `等 ${assigneeName} 确认（你可代答）`);
+    const cardTitle = replied
+      ? (progress.waitingRuleFix ? '答复已保存 · 等待规则精简' : '已答复 · 可以关页')
+      : (isAssignee ? '需要你决定' : `等 ${assigneeName} 确认（你可代答）`);
     const roleLabel = replied
-      ? `已由 ${q.repliedBy || assigneeName} 回答 · 等待执行设备接收`
+      ? (progress.waitingRuleFix
+        ? `已由 ${q.repliedBy || assigneeName} 回答 · 等待规则精简后继续`
+        : `已由 ${q.repliedBy || assigneeName} 回答 · 等待执行设备接收`)
       : (isAssignee ? `等你确认（${assigneeName}），其他成员也可协助` : `主责人：${assigneeName}（同项目成员可代答）`);
     const opts = (q.options || []).map(o => `<button type="button" class="ct-q-opt" data-q-opt="${esc(o)}" data-q-id="${esc(q.questionId)}">${esc(o)}</button>`).join('');
+    const repliedNotice = progress.waitingRuleFix
+      ? `已提交答复：${esc(q.reply || '')} · 强制规则超出单次完整传达上限，待精简规则后将自动继续，无需重复提交。`
+      : `已提交答复：${esc(q.reply || '')} · 现在可以关页，无需停留等待（执行设备确认接收后将自动恢复为「正在处理」）。`;
     return `<article class="ct-card ct-question-card" data-question="${esc(q.questionId)}">
       <header><div class="ct-card-top"><strong>${cardTitle}</strong>${q.round ? `<span class="ct-pill">第 ${q.round} 轮</span>` : ''}</div><span>${esc(roleLabel)}</span></header>
       <p>${esc(q.prompt)}</p>
       ${q.impact ? `<p class="ct-muted">影响：${esc(q.impact)}</p>` : ''}
-      ${replied ? `<p class="ct-muted">已提交答复：${esc(q.reply || '')} · 现在可以关页，无需停留等待（执行设备确认接收后将自动恢复为「正在处理」）。</p>` : `${opts ? `<div class="ct-card-actions">${opts}</div>` : ''}<form data-reply-form="${esc(q.questionId)}"><label>答复（仅用于本次任务，不会自动升级为全员规则）<textarea name="reply" required rows="2" placeholder="输入决定后点击答复并继续"></textarea></label><button type="submit" class="ct-btn-primary">答复并继续</button></form>`}
+      ${replied ? `<p class="ct-muted">${repliedNotice}</p>` : `${opts ? `<div class="ct-card-actions">${opts}</div>` : ''}<form data-reply-form="${esc(q.questionId)}"><label>答复（仅用于本次任务，不会自动升级为全员规则）<textarea name="reply" required rows="2" placeholder="输入决定后点击答复并继续"></textarea></label><button type="submit" class="ct-btn-primary">答复并继续</button></form>`}
     </article>`;
   }).join('');
   if (host.renderKey === html) return;
@@ -3234,8 +3256,12 @@ function collabRenderQuestions(d, progress) {
     try {
       const res = await collabPost(d.topic.id, '/questions/' + encodeURIComponent(qid) + '/reply', {reply, requestId: collabRequestId()});
       collabPreservedReplyDrafts.delete(d.topic.id);
-      fetch('http://127.0.0.1:17390/api/collab/commands/poll', {method:'POST', credentials:'omit', redirect:'error', signal:AbortSignal.timeout(1500)}).catch(() => null);
-      toast(res?.deviceOnline ? '答复已保存，可以关页（等待执行端接收）' : '答复已保存，可以关页（执行设备恢复后将继续，无需重复提交）');
+      if (res?.deliveryState === 'waiting_rule_fix') {
+        toast(res.message || '答复已保存，等待规则精简');
+      } else {
+        fetch('http://127.0.0.1:17390/api/collab/commands/poll', {method:'POST', credentials:'omit', redirect:'error', signal:AbortSignal.timeout(1500)}).catch(() => null);
+        toast(res?.deviceOnline ? '答复已保存，可以关页（等待执行端接收）' : '答复已保存，可以关页（执行设备恢复后将继续，无需重复提交）');
+      }
       await collabRefreshCards(d.topic.id);
     } catch (err) {
       if (err?.status === 409 && ['run_cancelled', 'question_already_replied', 'question_closed', 'question_stale'].includes(err?.code)) {
@@ -3713,7 +3739,7 @@ function collabRenderProgress() {
   const d = collabUI.detail, t = d.topic;
   const progress = collabProgress(d);
   const {status, headline, primaryAction, candidate, ai, receipt} = progress;
-  const tone = ({正在处理:'info',需要你补充:'warn',等你确认:'warn',处理失败:'error',结果已到:'success',已验收完成:'success',已取消:'neutral','已答复，等待执行端接收':'warn',等待执行设备:'warn',等待接手:'warn'})[status] || ((/^等 .+ 确认$/.test(status)) ? 'warn' : 'neutral');
+  const tone = ({正在处理:'info',需要你补充:'warn',等你确认:'warn',处理失败:'error',结果已到:'success',已验收完成:'success',已取消:'neutral','已答复，等待执行端接收':'warn',等待执行设备:'warn',等待接手:'warn',等待规则精简:'warn'})[status] || ((/^等 .+ 确认$/.test(status)) ? 'warn' : 'neutral');
   const bar = $('#ctProgress'), result = $('#ctResult');
   const metaParts = [];
   if (t.executorDeviceName) metaParts.push('执行端：' + t.executorDeviceName);
@@ -4622,7 +4648,9 @@ function collabBindFollowUp(t) {
         collabRender();
       }
       const targetName = res?.targetDeviceName || curTopic.executorDeviceName || '执行设备';
-      if (res?.deliveryState === 'unassigned') {
+      if (res?.deliveryState === 'waiting_rule_fix') {
+        toast(res.message || '修改要求已保存，等待规则精简');
+      } else if (res?.deliveryState === 'unassigned') {
         toast('修改已保存，可以关页（已加入待处理队列，待任意执行设备领取或手动启动）');
       } else if (res?.deviceOnline) {
         toast(`修改已保存，可以关页（正在送达 ${targetName}，等待接收）`);
