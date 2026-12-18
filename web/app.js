@@ -1423,7 +1423,7 @@ function bind(){
     if($('#onboardingView')?.classList.contains('active')&&typeof loadOnboardingView==='function')loadOnboardingView();
     if(opts.fromSwitcher&&$('#collabView')?.classList.contains('active')&&typeof loadCollabView==='function'){
       if(typeof window.collabClearPendingHomeHandoff==='function')window.collabClearPendingHomeHandoff();
-      collabUI.projectId=nextPid;collabUI.filterInitialized=true;collabUI.projectSwitching=true;collabUI.detail=null;collabUI.loadError='';
+      collabUI.projectId=nextPid;collabUI.filterInitialized=true;collabUI.projectSwitching=true;collabUI.topics=[];collabUI.detail=null;collabUI.loadError='';
       const cu=new URL(location.href);cu.searchParams.delete('topicId');cu.searchParams.delete('projectId');cu.hash='#/collab';history.replaceState(null,'',cu);
       if(typeof collabRender==='function')collabRender();
       loadCollabView();
