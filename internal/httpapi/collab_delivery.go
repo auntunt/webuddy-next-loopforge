@@ -745,6 +745,9 @@ func (h *collabHandlers) ruleDriftReasonDetailed(t domain.CollabTopic, v domain.
 		if !found || isSharedKBInactive(it, now) || !isSharedKBApproved(it) {
 			return fmt.Sprintf("已应用规则「%s」已撤销或失效，请按最新团队规则复验", nonEmptyStr(ar.Title, ar.ID)), false
 		}
+		if effectiveSharedKBScope(it) == "project" && strings.TrimSpace(it.SourceProjectID) != strings.TrimSpace(t.ProjectID) {
+			return fmt.Sprintf("已应用规则「%s」不再适用于当前项目，请按最新团队规则复验", nonEmptyStr(it.Title, ar.ID)), false
+		}
 		if max(1, it.Version) > max(1, ar.Version) {
 			return fmt.Sprintf("已应用规则「%s」已更新至 v%d，请按最新团队规则复验", nonEmptyStr(it.Title, ar.ID), it.Version), false
 		}
