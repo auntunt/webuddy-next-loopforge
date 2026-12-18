@@ -3,6 +3,8 @@ package companion
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,20 +20,21 @@ import (
 
 // WorktreeEntry is the persisted record of a managed isolated worktree.
 type WorktreeEntry struct {
-	ID          string `json:"id"`
-	ProjectID   string `json:"projectId,omitempty"`
-	TicketID    string `json:"ticketId,omitempty"`
-	ReviewID    string `json:"reviewId,omitempty"`
-	SpaceID     string `json:"spaceId,omitempty"`
-	Title       string `json:"title,omitempty"`
-	RepoPath    string `json:"repoPath"`
-	CloneURL    string `json:"cloneUrl,omitempty"`
-	Path        string `json:"path"`
-	Branch      string `json:"branch"`
-	BaseBranch  string `json:"baseBranch,omitempty"`
-	HandoffPath string `json:"handoffPath,omitempty"`
-	CreatedAt   string `json:"createdAt"`
-	LastUsedAt  string `json:"lastUsedAt"`
+	ID           string `json:"id"`
+	ProjectID    string `json:"projectId,omitempty"`
+	TicketID     string `json:"ticketId,omitempty"`
+	ReviewID     string `json:"reviewId,omitempty"`
+	SpaceID      string `json:"spaceId,omitempty"`
+	Title        string `json:"title,omitempty"`
+	RepoPath     string `json:"repoPath"`
+	GitCommonDir string `json:"gitCommonDir,omitempty"`
+	CloneURL     string `json:"cloneUrl,omitempty"`
+	Path         string `json:"path"`
+	Branch       string `json:"branch"`
+	BaseBranch   string `json:"baseBranch,omitempty"`
+	HandoffPath  string `json:"handoffPath,omitempty"`
+	CreatedAt    string `json:"createdAt"`
+	LastUsedAt   string `json:"lastUsedAt"`
 }
 
 // WorktreeStatus enriches a WorktreeEntry with live git & session state.
@@ -127,8 +130,14 @@ func (m *WorktreeManager) EnsureWorktree(ctx context.Context, req EnsureWorktree
 	if err != nil {
 		return nil, err
 	}
+	repoRoot = canonicalPath(repoRoot)
+	repoCommonDir, commonErr := canonicalGitCommonDir(ctx, repoRoot)
+	if commonErr != nil || repoCommonDir == "" {
+		return nil, fmt.Errorf("target repository %s is not a valid git repository: %w", repoRoot, commonErr)
+	}
+	repoHash := repoIdentityHash(repoCommonDir)
 
-	defer lockRepo(repoRoot)()
+	defer lockRepo(repoCommonDir)()
 	branch := strings.TrimSpace(req.Branch)
 	if branch == "" {
 		slug := sanitizeSlug(firstNonEmptyStr(req.TicketID, req.Title, req.ReviewID, "task"))
@@ -137,12 +146,16 @@ func (m *WorktreeManager) EnsureWorktree(ctx context.Context, req EnsureWorktree
 	baseBranch := strings.TrimSpace(req.BaseBranch)
 
 	var wtPath string
-	// Reuse existing worktree if branch is already checked out anywhere in this repo.
+	// Reuse existing worktree if branch is already checked out anywhere in THIS repo.
 	if existingWT, err := findWorktreeForBranch(ctx, repoRoot, branch); err == nil && existingWT != "" {
+		existingCommon, exErr := canonicalGitCommonDir(ctx, existingWT)
+		if exErr != nil || existingCommon != repoCommonDir {
+			return nil, fmt.Errorf("worktree %s git identity mismatch (%s != %s)", existingWT, existingCommon, repoCommonDir)
+		}
 		wtPath = existingWT
 	} else {
 		_ = runGit(ctx, repoRoot, "fetch", "origin")
-		repoSlug := sanitizeSlug(filepath.Base(repoRoot))
+		repoSlug := sanitizeSlug(filepath.Base(repoRoot)) + "-" + repoHash
 		taskSlug := sanitizeSlug(firstNonEmptyStr(req.TicketID, branch))
 		wtPath = filepath.Join(cfg.WorktreeRoot, repoSlug, taskSlug)
 		if err := os.MkdirAll(filepath.Dir(wtPath), 0o755); err != nil {
@@ -150,9 +163,31 @@ func (m *WorktreeManager) EnsureWorktree(ctx context.Context, req EnsureWorktree
 		}
 
 		if st, statErr := os.Stat(wtPath); statErr == nil && st.IsDir() {
-			// Directory exists; verify it is already a git worktree.
-			if _, topErr := gitOutput(ctx, wtPath, "rev-parse", "--show-toplevel"); topErr != nil {
+			// Directory exists; verify it belongs to THIS git repo AND branch before reusing.
+			wtCommon, wtCommonErr := canonicalGitCommonDir(ctx, wtPath)
+			if wtCommonErr != nil || wtCommon == "" {
 				return nil, fmt.Errorf("target worktree directory exists and is not a git worktree: %s", wtPath)
+			}
+			if wtCommon != repoCommonDir {
+				return nil, fmt.Errorf("target worktree directory %s belongs to a different git repository (%s != %s)", wtPath, wtCommon, repoCommonDir)
+			}
+			if curBr, brErr := gitOutput(ctx, wtPath, "rev-parse", "--abbrev-ref", "HEAD"); brErr == nil {
+				curBr = strings.TrimSpace(curBr)
+				if curBr != "" && curBr != "HEAD" && curBr != branch {
+					// Disambiguate when sanitized slugs collide across distinct branches in the same repo.
+					branchHash := repoIdentityHash(branch)
+					wtPath = filepath.Join(cfg.WorktreeRoot, repoSlug, taskSlug+"-"+branchHash)
+					if st2, err2 := os.Stat(wtPath); err2 == nil && st2.IsDir() {
+						wtCommon2, errC2 := canonicalGitCommonDir(ctx, wtPath)
+						if errC2 != nil || wtCommon2 != repoCommonDir {
+							return nil, fmt.Errorf("target worktree directory %s belongs to a different git repository", wtPath)
+						}
+					} else {
+						if err := addGitWorktree(ctx, repoRoot, wtPath, branch, baseBranch); err != nil {
+							return nil, err
+						}
+					}
+				}
 			}
 		} else {
 			if err := addGitWorktree(ctx, repoRoot, wtPath, branch, baseBranch); err != nil {
@@ -162,13 +197,28 @@ func (m *WorktreeManager) EnsureWorktree(ctx context.Context, req EnsureWorktree
 	}
 
 	// Match Git's physical path on reuse (e.g. /var -> /private/var on macOS).
-	if physical, err := filepath.EvalSymlinks(wtPath); err == nil {
-		wtPath = physical
+	wtPath = canonicalPath(wtPath)
+	commonGitDir, err := canonicalGitCommonDir(ctx, wtPath)
+	if err != nil || commonGitDir != repoCommonDir {
+		return nil, fmt.Errorf("verified worktree %s belongs to %s, expected %s", wtPath, commonGitDir, repoCommonDir)
 	}
-	commonGitDir, err := gitCommonDir(ctx, wtPath)
-	if err == nil && commonGitDir != "" {
-		_ = ensureGitExclude(commonGitDir, []string{".webuddy-handoff.md", ".webuddy-tmh-mcp.json"})
+	_ = ensureGitExclude(commonGitDir, []string{".webuddy-handoff.md", ".webuddy-tmh-mcp.json"})
+
+	// Check existing entry project binding before modifying handoff file.
+	entryID := makeEntryID(repoCommonDir, repoRoot, branch, wtPath)
+	m.mu.Lock()
+	prev, exists := m.entries[entryID]
+	sameRepoPrev := exists && (prev.GitCommonDir == repoCommonDir || (prev.GitCommonDir == "" && canonicalPath(prev.RepoPath) == repoRoot))
+	if exists && !sameRepoPrev {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("worktree entry id %s already bound to a different repository", entryID)
 	}
+	reqPID := strings.TrimSpace(req.ProjectID)
+	if sameRepoPrev && reqPID != "" && strings.TrimSpace(prev.ProjectID) != "" && strings.TrimSpace(prev.ProjectID) != reqPID {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("worktree %s is already bound to project %s, cannot rebind to %s", wtPath, prev.ProjectID, reqPID)
+	}
+	m.mu.Unlock()
 
 	handoffPath := filepath.Join(wtPath, ".webuddy-handoff.md")
 	if req.TicketID != "" || req.Diagnosis != "" || len(req.BlockingFindings) > 0 || len(req.BlindSpots) > 0 || req.Prompt != "" {
@@ -182,30 +232,41 @@ func (m *WorktreeManager) EnsureWorktree(ctx context.Context, req EnsureWorktree
 	}
 
 	now := time.Now().UTC().Format(time.RFC3339)
-	entryID := makeEntryID(repoRoot, branch, wtPath)
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	prev, exists := m.entries[entryID]
+	prev, exists = m.entries[entryID]
+	sameRepoPrev = exists && (prev.GitCommonDir == repoCommonDir || (prev.GitCommonDir == "" && canonicalPath(prev.RepoPath) == repoRoot))
 	createdAt := now
-	if exists && prev.CreatedAt != "" {
-		createdAt = prev.CreatedAt
+	var prevPID, prevTicket, prevReview, prevSpace, prevTitle, prevClone, prevBase string
+	if sameRepoPrev {
+		if prev.CreatedAt != "" {
+			createdAt = prev.CreatedAt
+		}
+		prevPID = prev.ProjectID
+		prevTicket = prev.TicketID
+		prevReview = prev.ReviewID
+		prevSpace = prev.SpaceID
+		prevTitle = prev.Title
+		prevClone = prev.CloneURL
+		prevBase = prev.BaseBranch
 	}
 	entry := WorktreeEntry{
-		ID:          entryID,
-		ProjectID:   firstNonEmptyStr(req.ProjectID, prev.ProjectID),
-		TicketID:    firstNonEmptyStr(req.TicketID, prev.TicketID),
-		ReviewID:    firstNonEmptyStr(req.ReviewID, prev.ReviewID),
-		SpaceID:     firstNonEmptyStr(req.SpaceID, prev.SpaceID),
-		Title:       firstNonEmptyStr(req.Title, req.TicketID, branch, prev.Title),
-		RepoPath:    repoRoot,
-		CloneURL:    firstNonEmptyStr(req.CloneURL, prev.CloneURL),
-		Path:        wtPath,
-		Branch:      branch,
-		BaseBranch:  firstNonEmptyStr(baseBranch, prev.BaseBranch),
-		HandoffPath: handoffPath,
-		CreatedAt:   createdAt,
-		LastUsedAt:  now,
+		ID:           entryID,
+		ProjectID:    firstNonEmptyStr(req.ProjectID, prevPID),
+		TicketID:     firstNonEmptyStr(req.TicketID, prevTicket),
+		ReviewID:     firstNonEmptyStr(req.ReviewID, prevReview),
+		SpaceID:      firstNonEmptyStr(req.SpaceID, prevSpace),
+		Title:        firstNonEmptyStr(req.Title, req.TicketID, branch, prevTitle),
+		RepoPath:     repoRoot,
+		GitCommonDir: repoCommonDir,
+		CloneURL:     firstNonEmptyStr(req.CloneURL, prevClone),
+		Path:         wtPath,
+		Branch:       branch,
+		BaseBranch:   firstNonEmptyStr(baseBranch, prevBase),
+		HandoffPath:  handoffPath,
+		CreatedAt:    createdAt,
+		LastUsedAt:   now,
 	}
 	m.entries[entryID] = entry
 	if err := m.saveLocked(); err != nil {
@@ -214,22 +275,75 @@ func (m *WorktreeManager) EnsureWorktree(ctx context.Context, req EnsureWorktree
 	return &entry, nil
 }
 
-// Get returns a worktree entry by ID or path.
+// Get returns a worktree entry by ID or unambiguous path/ticket/branch.
 func (m *WorktreeManager) Get(idOrPath string) (*WorktreeEntry, bool) {
 	q := strings.TrimSpace(idOrPath)
+	if q == "" {
+		return nil, false
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if e, ok := m.entries[q]; ok {
 		cp := e
 		return &cp, true
 	}
+	qCanon := canonicalPath(q)
 	for _, e := range m.entries {
-		if e.Path == q || e.TicketID == q || e.Branch == q {
+		if e.Path == q || (qCanon != "" && canonicalPath(e.Path) == qCanon) {
 			cp := e
 			return &cp, true
 		}
 	}
+	var ticketMatch *WorktreeEntry
+	ticketCount := 0
+	var branchMatch *WorktreeEntry
+	branchCount := 0
+	for _, e := range m.entries {
+		if e.TicketID != "" && e.TicketID == q {
+			cp := e
+			ticketMatch = &cp
+			ticketCount++
+		}
+		if e.Branch != "" && e.Branch == q {
+			cp := e
+			branchMatch = &cp
+			branchCount++
+		}
+	}
+	if ticketCount == 1 {
+		return ticketMatch, true
+	}
+	if branchCount == 1 {
+		return branchMatch, true
+	}
 	return nil, false
+}
+
+// VerifyWorktreeIdentity checks that a registered worktree's on-disk git common-dir
+// and branch still match its recorded repository identity before writing context or launching tools.
+func VerifyWorktreeIdentity(ctx context.Context, wt *WorktreeEntry) error {
+	if wt == nil || strings.TrimSpace(wt.Path) == "" {
+		return fmt.Errorf("worktree is required")
+	}
+	wtPath := canonicalPath(wt.Path)
+	st, err := os.Stat(wtPath)
+	if err != nil || !st.IsDir() {
+		return fmt.Errorf("worktree directory missing: %s", wtPath)
+	}
+	actualCommon, err := canonicalGitCommonDir(ctx, wtPath)
+	if err != nil || actualCommon == "" {
+		return fmt.Errorf("worktree %s is not a valid git worktree: %w", wtPath, err)
+	}
+	expectedCommon := strings.TrimSpace(wt.GitCommonDir)
+	if expectedCommon == "" && strings.TrimSpace(wt.RepoPath) != "" {
+		if c, cErr := canonicalGitCommonDir(ctx, wt.RepoPath); cErr == nil {
+			expectedCommon = c
+		}
+	}
+	if expectedCommon != "" && canonicalPath(expectedCommon) != actualCommon {
+		return fmt.Errorf("工作区 Git 来源不匹配（当前目录属于 %s，登记仓库为 %s），已中止操作以防跨仓库错写", actualCommon, expectedCommon)
+	}
+	return nil
 }
 
 // List returns live status for every tracked worktree.
@@ -678,8 +792,46 @@ func sanitizeSlug(s string) string {
 	return s
 }
 
-func makeEntryID(repoRoot, branch, wtPath string) string {
-	return sanitizeSlug(filepath.Base(repoRoot) + "--" + branch + "--" + filepath.Base(wtPath))
+func canonicalPath(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	if abs, err := filepath.Abs(p); err == nil {
+		p = abs
+	}
+	if physical, err := filepath.EvalSymlinks(p); err == nil {
+		p = physical
+	}
+	return filepath.Clean(p)
+}
+
+func canonicalGitCommonDir(ctx context.Context, dir string) (string, error) {
+	d, err := gitCommonDir(ctx, dir)
+	if err != nil {
+		return "", err
+	}
+	return canonicalPath(d), nil
+}
+
+func repoIdentityHash(canonical string) string {
+	sum := sha256.Sum256([]byte(strings.TrimSpace(canonical)))
+	return hex.EncodeToString(sum[:4])
+}
+
+func makeEntryID(repoCommonDir, repoRoot, branch, wtPath string) string {
+	repoKey := canonicalPath(firstNonEmptyStr(repoCommonDir, repoRoot))
+	wtKey := canonicalPath(wtPath)
+	sum := sha256.Sum256([]byte(repoKey + "\x00" + strings.TrimSpace(branch) + "\x00" + wtKey))
+	suffix := hex.EncodeToString(sum[:4])
+	prefix := sanitizeSlug(filepath.Base(repoRoot) + "--" + branch)
+	if len(prefix) > 55 {
+		prefix = strings.Trim(prefix[:55], "-.")
+	}
+	if prefix == "" {
+		prefix = "wt"
+	}
+	return prefix + "-" + suffix
 }
 
 func splitNonEmptyLines(raw string) []string {

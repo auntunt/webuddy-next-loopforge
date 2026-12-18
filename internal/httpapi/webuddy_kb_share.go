@@ -754,10 +754,23 @@ func (h *webuddyEnvHandlers) listSharedKB(c *gin.Context) {
 			}
 		}
 	}
+	if c.Query("executableOnly") == "1" {
+		filtered := make([]SharedKnowledgeItem, 0, len(items))
+		for _, it := range items {
+			if isSharedKBApproved(it) {
+				filtered = append(filtered, it)
+			}
+		}
+		items = filtered
+	}
 	inbound := defaultGovernanceStore.inboundSharedKBItems(tid, q, st)
 	if len(inbound) > 0 {
+		execOnly := c.Query("executableOnly") == "1"
 		for _, it := range inbound {
 			if !includeInactive && isSharedKBInactive(it, now) {
+				continue
+			}
+			if execOnly && !isSharedKBApproved(it) {
 				continue
 			}
 			items = append(items, it)
@@ -1445,11 +1458,15 @@ func (h *webuddyEnvHandlers) projectKnowledge(c *gin.Context) {
 	conflictsCount := 0
 	revisionCount := 0
 
+	execOnly := c.Query("executableOnly") == "1"
 	for _, it := range allItems {
 		if it.SourceProjectID != pid {
 			continue
 		}
 		if !includeInactive && isSharedKBInactive(it, now) {
+			continue
+		}
+		if execOnly && !isSharedKBApproved(it) {
 			continue
 		}
 		scopedItems = append(scopedItems, it)

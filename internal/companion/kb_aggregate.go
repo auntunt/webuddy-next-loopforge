@@ -71,21 +71,36 @@ func (s *Service) aggregateKB(ctx context.Context, pid, q string) ([]ContextSnip
 		})
 	}
 	fetch("shared_kb", func(ctx context.Context) ([]ContextSnippet, error) {
-		items, err := client.ListSharedKB(ctx, q, "")
-		return knowledgeSnippets(items, "shared_kb"), err
+		items, err := client.ListSharedKBForProject(ctx, q, "", pid)
+		return knowledgeSnippetsForProject(items, "shared_kb", pid), err
 	})
 	if pid != "" {
 		fetch("project_kb", func(ctx context.Context) ([]ContextSnippet, error) {
 			items, err := client.GetProjectKnowledge(ctx, pid, q)
-			return knowledgeSnippets(items, "project_kb"), err
+			return knowledgeSnippetsForProject(items, "project_kb", pid), err
 		})
 	}
 	fetch("rules", func(ctx context.Context) ([]ContextSnippet, error) {
 		rules, err := client.ListRules(ctx)
 		var items []ContextSnippet
 		for _, r := range rules {
+			rPID := strings.TrimSpace(r.ProjectID)
+			if rPID != "" && rPID != strings.TrimSpace(pid) {
+				continue
+			}
 			if r.Enabled && textmatch.Score(q, r.Name, r.Description, r.Scope, r.Content) > 0 {
-				items = append(items, ContextSnippet{ID: r.ID, Source: "rule", Category: firstNonEmptyStr(r.Scope, "rule"), Title: r.Name, Summary: r.Description, Content: firstNonEmptyStr(r.Content, r.Description)})
+				execFlag := true
+				items = append(items, ContextSnippet{
+					ID:              r.ID,
+					Source:          "rule",
+					Category:        firstNonEmptyStr(r.Scope, "rule"),
+					Title:           r.Name,
+					Summary:         r.Description,
+					Content:         firstNonEmptyStr(r.Content, r.Description),
+					Scope:           firstNonEmptyStr(r.Scope, "project"),
+					SourceProjectID: rPID,
+					Executable:      &execFlag,
+				})
 			}
 		}
 		return items, err
@@ -115,18 +130,64 @@ func isSharedKBItemInactive(it SharedKBItem, now time.Time) bool {
 	return now.After(ts)
 }
 
+func isSharedKBItemInProjectScope(it SharedKBItem, pid string) bool {
+	scope := strings.ToLower(strings.TrimSpace(it.Scope))
+	srcPID := strings.TrimSpace(it.SourceProjectID)
+	pid = strings.TrimSpace(pid)
+	if scope == "org" {
+		return true
+	}
+	if scope == "project" || srcPID != "" {
+		return pid != "" && srcPID == pid
+	}
+	// Legacy unscoped items (no scope and no sourceProjectId) remain visible.
+	return true
+}
+
+func isSharedKBItemExecutable(it SharedKBItem) bool {
+	st := strings.ToLower(strings.TrimSpace(it.ApprovalStatus))
+	if st == "draft" || st == "pending" || st == "rejected" || st == "revoked" {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(it.SourceType), "collab_rule") {
+		return st == "approved" || it.VerifiedByHuman
+	}
+	return true
+}
+
 func knowledgeSnippets(items []SharedKBItem, source string) []ContextSnippet {
+	return knowledgeSnippetsForProject(items, source, "")
+}
+
+func knowledgeSnippetsForProject(items []SharedKBItem, source, pid string) []ContextSnippet {
 	now := time.Now().UTC()
 	out := make([]ContextSnippet, 0, len(items))
 	for _, it := range items {
 		if isSharedKBItemInactive(it, now) {
 			continue
 		}
+		if !isSharedKBItemInProjectScope(it, pid) {
+			continue
+		}
 		category := it.SourceType
 		if source == "project_kb" {
 			category = firstNonEmptyStr(category, "project")
 		}
-		out = append(out, ContextSnippet{ID: it.ID, Source: source, Category: category, Title: it.Title, Summary: it.Summary, Content: firstNonEmptyStr(it.Content, it.Summary), Tags: it.Tags, Version: it.Version})
+		execFlag := isSharedKBItemExecutable(it)
+		out = append(out, ContextSnippet{
+			ID:              it.ID,
+			Source:          source,
+			Category:        category,
+			Title:           it.Title,
+			Summary:         it.Summary,
+			Content:         firstNonEmptyStr(it.Content, it.Summary),
+			Tags:            it.Tags,
+			Version:         it.Version,
+			Scope:           strings.TrimSpace(it.Scope),
+			SourceProjectID: strings.TrimSpace(it.SourceProjectID),
+			ApprovalStatus:  strings.TrimSpace(it.ApprovalStatus),
+			Executable:      &execFlag,
+		})
 	}
 	return out
 }

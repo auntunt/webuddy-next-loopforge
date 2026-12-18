@@ -809,6 +809,10 @@ func NewServer(svc *Service) http.Handler {
 		wtProjectID := ""
 		if body.WorktreeID != "" && svc.Worktrees != nil {
 			if wt, ok := svc.Worktrees.Get(body.WorktreeID); ok {
+				if err := VerifyWorktreeIdentity(c.Request.Context(), wt); err != nil {
+					c.JSON(http.StatusConflict, gin.H{"ok": false, "code": "worktree_identity_mismatch", "error": err.Error()})
+					return
+				}
 				wtPath = wt.Path
 				wtProjectID = strings.TrimSpace(wt.ProjectID)
 			}
@@ -1022,6 +1026,28 @@ func NewServer(svc *Service) http.Handler {
 			req.InjectSessionID = req.SessionID
 		}
 
+		if req.WorktreeID != "" && svc.Worktrees != nil {
+			if wt, ok := svc.Worktrees.Get(req.WorktreeID); ok {
+				if err := VerifyWorktreeIdentity(c.Request.Context(), wt); err != nil {
+					c.JSON(http.StatusConflict, gin.H{"ok": false, "code": "worktree_identity_mismatch", "error": err.Error(), "fileModified": false})
+					return
+				}
+			}
+		}
+		if !req.Clear {
+			for _, sn := range req.Snippets {
+				if !sn.IsExecutable() {
+					c.JSON(http.StatusConflict, gin.H{
+						"ok":           false,
+						"code":         "context_selection_not_executable",
+						"error":        "所选规则尚未批准或不在当前项目可执行范围，已阻止写入 .webuddy/context.md。",
+						"fileModified": false,
+					})
+					return
+				}
+			}
+		}
+
 		if req.VerifyCatalog && !req.Clear {
 			_, wtProjectID, _, err := resolveContextTarget(svc.Worktrees, svc.PTYs, req.MaterializeContextRequest)
 			if errors.Is(err, ErrSessionWorktreeMismatch) {
@@ -1082,8 +1108,13 @@ func NewServer(svc *Service) http.Handler {
 					catalog, warnings = svc.localKBSnippets("")
 				}
 				catalogByKey := make(map[string]ContextSnippet, len(catalog))
+				nonExecutableByKey := make(map[string]ContextSnippet)
 				for _, sn := range catalog {
 					if k := KBSnippetKey(sn.Source, sn.ID); k != "" {
+						if !sn.IsExecutable() {
+							nonExecutableByKey[k] = sn
+							continue
+						}
 						catalogByKey[k] = sn
 					}
 				}
@@ -1181,6 +1212,12 @@ func NewServer(svc *Service) http.Handler {
 							})
 						}
 						resolvedSnippets = append(resolvedSnippets, sn)
+						continue
+					}
+					if _, isDraft := nonExecutableByKey[k]; isDraft {
+						missingKeys = append(missingKeys, k)
+						missingTitles = append(missingTitles, k)
+						confirmedMissingKeys = append(confirmedMissingKeys, k)
 						continue
 					}
 					missingKeys = append(missingKeys, k)

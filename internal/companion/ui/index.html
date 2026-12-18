@@ -274,6 +274,10 @@
               <button class="btn sm" id="btnDismissStaleKB" type="button">忽略提示</button>
             </div>
           </div>
+          <div id="kbPendingBanner" style="display:none;background:rgba(251,191,36,.12);border:1px solid rgba(251,191,36,.5);border-radius:6px;padding:6px 8px;font-size:11px;line-height:1.45;color:var(--text)">
+            <div id="kbPendingText" style="font-weight:600"></div>
+            <div id="kbPendingList" style="margin-top:4px;display:flex;flex-direction:column;gap:4px"></div>
+          </div>
           <div id="kbMissingBanner" style="display:none;background:rgba(248,113,113,.1);border:1px solid rgba(248,113,113,.4);border-radius:6px;padding:6px 8px;font-size:11px;line-height:1.4;color:var(--text)">
             <div id="kbMissingText"></div>
             <div style="display:flex;gap:8px;margin-top:5px">
@@ -441,6 +445,8 @@ const state = {
   kbWriting: false,
   kbReqSeq: 0,
   kbAbort: null,
+  diffReqSeq: 0,
+  diffAbort: null,
   lastKbScopeKey: '',
   distillReport: null,
   selectedDim: 'all',
@@ -462,6 +468,8 @@ function getKbScope(scopeKey) {
       selectedKeys: [],
       catalogByKey: {},
       selectedByKey: {},
+      pendingChangedByKey: {},
+      adoptedDigestByKey: {},
       missingKeys: [],
       missingLabels: {},
       unavailableKeys: [],
@@ -500,67 +508,207 @@ function parseWarnedSources(warnings) {
   return warned;
 }
 
-function applyKeysToScope(sc, keys, catalogByKey, warnings) {
+function isSnippetExecutable(s) {
+  if (!s) return false;
+  if (s.executable === false) return false;
+  const st = String(s.approvalStatus || '').trim().toLowerCase();
+  return st !== 'draft' && st !== 'pending' && st !== 'rejected' && st !== 'revoked';
+}
+
+function hasSnippetChanged(prev, next) {
+  if (!prev || !next) return false;
+  if (prev.contentSha256 && next.contentSha256 && prev.contentSha256 !== next.contentSha256) return true;
+  if ((prev.version || 0) > 0 && (next.version || 0) > 0 && prev.version !== next.version) return true;
+  const a = String(prev.content || prev.summary || '').trim();
+  const b = String(next.content || next.summary || '').trim();
+  return String(prev.title || '') !== String(next.title || '') || a !== b;
+}
+
+function computeSnippetChangeDiff(prev, next) {
+  const prevTitle = String((prev && prev.title) || '');
+  const nextTitle = String((next && next.title) || '');
+  const titleChanged = prevTitle !== nextTitle;
+  const a = String((prev && (prev.content || prev.summary)) || '').trim();
+  const b = String((next && (next.content || next.summary)) || '').trim();
+  if (a === b) {
+    return titleChanged
+      ? { removedExcerpt: `标题：${prevTitle}`, addedExcerpt: `标题：${nextTitle}` }
+      : { removedExcerpt: '', addedExcerpt: '' };
+  }
+  if (!a) {
+    return { removedExcerpt: '(上次写入版本)', addedExcerpt: b };
+  }
+  let p = 0;
+  const minLen = Math.min(a.length, b.length);
+  while (p < minLen && a[p] === b[p]) p++;
+  let s = 0;
+  while (s < minLen - p && a[a.length - 1 - s] === b[b.length - 1 - s]) s++;
+  const boundaries = new Set(['\n', '。', '；', ';', '！', '!', '？', '?']);
+  const expandSentence = (str, start, end) => {
+    let lo = start;
+    while (lo > 0 && !boundaries.has(str[lo - 1]) && start - lo < 48) lo--;
+    let hi = end;
+    while (hi < str.length && !boundaries.has(str[hi])) hi++;
+    if (hi < str.length && boundaries.has(str[hi])) hi++;
+    let out = str.slice(lo, hi).trim();
+    if (!out) out = str.slice(Math.max(0, start - 20), Math.min(str.length, end + 20)).trim();
+    if (lo > 0) out = '…' + out;
+    if (hi < str.length) out = out + '…';
+    return out;
+  };
+  let removedExcerpt = expandSentence(a, p, Math.max(p, a.length - s));
+  let addedExcerpt = b ? expandSentence(b, p, Math.max(p, b.length - s)) : '(空)';
+  if (titleChanged) {
+    removedExcerpt = `[${prevTitle}] ${removedExcerpt}`;
+    addedExcerpt = `[${nextTitle}] ${addedExcerpt}`;
+  }
+  return { removedExcerpt, addedExcerpt };
+}
+
+function buildWrittenBaselineFromRevised(rev, latest) {
+  return {
+    id: rev.id || (latest && latest.id) || '',
+    source: rev.source || (latest && latest.source) || '',
+    category: (latest && latest.category) || '',
+    title: rev.previousTitle || rev.title || (latest && latest.title) || rev.key,
+    summary: rev.previousSummary || '',
+    content: rev.previousContent || rev.previousSummary || '',
+    tags: (latest && latest.tags) || [],
+    version: rev.previousVersion || 0,
+    contentSha256: rev.previousSha256 || '',
+    executable: true,
+  };
+}
+
+function hydratePendingFromStale(sc, catalogByKey, contextStale, adoptUpdates) {
+  const revisedItems = (contextStale && Array.isArray(contextStale.revisedItems)) ? contextStale.revisedItems : [];
+  if (!revisedItems.length) return;
+  if (!sc.pendingChangedByKey) sc.pendingChangedByKey = {};
+  if (!sc.adoptedDigestByKey) sc.adoptedDigestByKey = {};
+  revisedItems.forEach(rev => {
+    const k = String(rev && rev.key || '').trim();
+    if (!k || !sc.selectedKeys.includes(k)) return;
+    const latest = catalogByKey[k];
+    if (!latest || !isSnippetExecutable(latest)) return;
+    const curDigest = latest.contentSha256 || '';
+    if (adoptUpdates) {
+      sc.selectedByKey[k] = latest;
+      if (curDigest) sc.adoptedDigestByKey[k] = curDigest;
+      delete sc.pendingChangedByKey[k];
+      return;
+    }
+    if (curDigest && sc.adoptedDigestByKey[k] === curDigest) {
+      sc.selectedByKey[k] = latest;
+      delete sc.pendingChangedByKey[k];
+      return;
+    }
+    const baseline = (sc.pendingChangedByKey[k] && sc.pendingChangedByKey[k].previous) || buildWrittenBaselineFromRevised(rev, latest);
+    if (hasSnippetChanged(baseline, latest)) {
+      sc.selectedByKey[k] = baseline;
+      const diff = computeSnippetChangeDiff(baseline, latest);
+      sc.pendingChangedByKey[k] = {
+        key: k,
+        previous: baseline,
+        latest,
+        removedExcerpt: diff.removedExcerpt,
+        addedExcerpt: diff.addedExcerpt,
+        fromSearch: false,
+      };
+    }
+  });
+}
+
+function applyKeysToScope(sc, keys, catalogByKey, warnings, contextStale, adoptUpdates) {
   const warnedSources = parseWarnedSources(warnings);
   const nextSelectedKeys = [];
   const seen = new Set();
   const nextSelectedByKey = {};
+  const nextPendingChanged = adoptUpdates ? {} : { ...(sc.pendingChangedByKey || {}) };
   const nextMissing = [];
   const nextUnavailable = [];
   const nextLabels = {};
+  if (!sc.adoptedDigestByKey) sc.adoptedDigestByKey = {};
   (keys || []).forEach(raw => {
     const k = String(raw || '').trim();
     if (!k || seen.has(k)) return;
     seen.add(k);
     nextSelectedKeys.push(k);
-    if (catalogByKey[k]) {
-      nextSelectedByKey[k] = catalogByKey[k];
-    } else if (warnedSources.has(kbKeySource(k))) {
+    const latest = catalogByKey[k];
+    if (latest && isSnippetExecutable(latest)) {
+      if (adoptUpdates) {
+        nextSelectedByKey[k] = latest;
+        if (latest.contentSha256) sc.adoptedDigestByKey[k] = latest.contentSha256;
+        delete nextPendingChanged[k];
+      } else {
+        const baseline = (nextPendingChanged[k] && nextPendingChanged[k].previous) || sc.selectedByKey[k];
+        if (baseline && hasSnippetChanged(baseline, latest)) {
+          nextSelectedByKey[k] = baseline;
+          const diff = computeSnippetChangeDiff(baseline, latest);
+          nextPendingChanged[k] = {
+            key: k,
+            previous: baseline,
+            latest,
+            removedExcerpt: diff.removedExcerpt,
+            addedExcerpt: diff.addedExcerpt,
+            fromSearch: Boolean(nextPendingChanged[k] && nextPendingChanged[k].fromSearch),
+          };
+        } else {
+          nextSelectedByKey[k] = latest;
+          delete nextPendingChanged[k];
+        }
+      }
+    } else if (!latest && warnedSources.has(kbKeySource(k))) {
       if (sc.selectedByKey[k]) nextSelectedByKey[k] = sc.selectedByKey[k];
       nextUnavailable.push(k);
     } else {
       nextMissing.push(k);
       nextLabels[k] = safeMissingLabel(sc, k);
+      delete nextPendingChanged[k];
     }
   });
   sc.selectedKeys = nextSelectedKeys;
   sc.selectedByKey = nextSelectedByKey;
+  sc.pendingChangedByKey = nextPendingChanged;
   sc.missingKeys = nextMissing;
   sc.unavailableKeys = nextUnavailable;
   sc.missingLabels = nextLabels;
   sc.initialized = true;
+  hydratePendingFromStale(sc, catalogByKey, contextStale, adoptUpdates);
 }
 
-function restoreScopeFromWritten(sc, snippets, warnings, contextStale) {
+function restoreScopeFromWritten(sc, snippets, warnings, contextStale, adoptUpdates) {
   sc.catalogByKey = {};
   snippets.forEach(s => { sc.catalogByKey[kbKey(s)] = s; });
   if (contextStale && contextStale.hasWrittenHistory) {
-    applyKeysToScope(sc, contextStale.writtenKeys || [], sc.catalogByKey, warnings);
+    applyKeysToScope(sc, contextStale.writtenKeys || [], sc.catalogByKey, warnings, contextStale, adoptUpdates);
     return;
   }
   if (contextStale && contextStale.hasManagedFile) {
-    applyKeysToScope(sc, [], sc.catalogByKey, warnings);
+    applyKeysToScope(sc, [], sc.catalogByKey, warnings, contextStale, adoptUpdates);
     return;
   }
-  applyUnfilteredCatalogToScope(sc, snippets, warnings, contextStale);
+  applyUnfilteredCatalogToScope(sc, snippets, warnings, contextStale, adoptUpdates);
 }
 
-function applyUnfilteredCatalogToScope(sc, snippets, warnings, contextStale) {
+function applyUnfilteredCatalogToScope(sc, snippets, warnings, contextStale, adoptUpdates) {
   const warnedSources = parseWarnedSources(warnings);
   sc.catalogByKey = {};
   snippets.forEach(s => { sc.catalogByKey[kbKey(s)] = s; });
+  if (!sc.pendingChangedByKey) sc.pendingChangedByKey = {};
+  if (!sc.adoptedDigestByKey) sc.adoptedDigestByKey = {};
   if (!sc.initialized) {
     if (contextStale && contextStale.hasWrittenHistory) {
-      applyKeysToScope(sc, contextStale.writtenKeys || [], sc.catalogByKey, warnings);
+      applyKeysToScope(sc, contextStale.writtenKeys || [], sc.catalogByKey, warnings, contextStale, adoptUpdates);
       return;
     }
     if (contextStale && contextStale.hasManagedFile) {
-      applyKeysToScope(sc, [], sc.catalogByKey, warnings);
+      applyKeysToScope(sc, [], sc.catalogByKey, warnings, contextStale, adoptUpdates);
       return;
     }
-    const init = snippets.slice(0, 6);
+    const init = snippets.filter(isSnippetExecutable).slice(0, 6);
     sc.selectedKeys = init.map(kbKey);
     sc.selectedByKey = {};
+    sc.pendingChangedByKey = {};
     init.forEach(s => { sc.selectedByKey[kbKey(s)] = s; });
     sc.missingKeys = [];
     sc.missingLabels = {};
@@ -572,19 +720,43 @@ function applyUnfilteredCatalogToScope(sc, snippets, warnings, contextStale) {
   const nextUnavailable = [];
   const nextLabels = {};
   sc.selectedKeys.forEach(k => {
-    if (sc.catalogByKey[k]) {
-      sc.selectedByKey[k] = sc.catalogByKey[k];
-    } else if (warnedSources.has(kbKeySource(k))) {
+    const latest = sc.catalogByKey[k];
+    if (latest && isSnippetExecutable(latest)) {
+      if (adoptUpdates) {
+        sc.selectedByKey[k] = latest;
+        if (latest.contentSha256) sc.adoptedDigestByKey[k] = latest.contentSha256;
+        delete sc.pendingChangedByKey[k];
+      } else {
+        const baseline = (sc.pendingChangedByKey[k] && sc.pendingChangedByKey[k].previous) || sc.selectedByKey[k];
+        if (baseline && hasSnippetChanged(baseline, latest)) {
+          sc.selectedByKey[k] = baseline;
+          const diff = computeSnippetChangeDiff(baseline, latest);
+          sc.pendingChangedByKey[k] = {
+            key: k,
+            previous: baseline,
+            latest,
+            removedExcerpt: diff.removedExcerpt,
+            addedExcerpt: diff.addedExcerpt,
+            fromSearch: Boolean(sc.pendingChangedByKey[k] && sc.pendingChangedByKey[k].fromSearch),
+          };
+        } else {
+          sc.selectedByKey[k] = latest;
+          delete sc.pendingChangedByKey[k];
+        }
+      }
+    } else if (!latest && warnedSources.has(kbKeySource(k))) {
       nextUnavailable.push(k);
     } else {
       nextMissing.push(k);
       nextLabels[k] = safeMissingLabel(sc, k);
       delete sc.selectedByKey[k];
+      delete sc.pendingChangedByKey[k];
     }
   });
   sc.missingKeys = nextMissing;
   sc.unavailableKeys = nextUnavailable;
   sc.missingLabels = nextLabels;
+  hydratePendingFromStale(sc, sc.catalogByKey, contextStale, adoptUpdates);
 }
 
 function esc(s) {
@@ -770,9 +942,9 @@ async function loadKB(opts = {}) {
         sc.conflict = null;
       }
       if (opts.restoreFromWritten) {
-        restoreScopeFromWritten(sc, snippets, warnings, sc.contextStale);
+        restoreScopeFromWritten(sc, snippets, warnings, sc.contextStale, Boolean(opts.adoptUpdates));
       } else {
-        applyUnfilteredCatalogToScope(sc, snippets, warnings, sc.contextStale);
+        applyUnfilteredCatalogToScope(sc, snippets, warnings, sc.contextStale, Boolean(opts.adoptUpdates));
       }
     } else {
       const partialDrifted = findConflictDriftDetails(sc, snippets, true);
@@ -782,11 +954,35 @@ async function loadKB(opts = {}) {
       }
       const matched = {};
       snippets.forEach(s => { matched[kbKey(s)] = s; });
-      sc.missingKeys = sc.missingKeys.filter(k => !matched[k]);
-      sc.unavailableKeys = sc.unavailableKeys.filter(k => !matched[k]);
+      if (!sc.pendingChangedByKey) sc.pendingChangedByKey = {};
+      if (!sc.adoptedDigestByKey) sc.adoptedDigestByKey = {};
+      sc.missingKeys = sc.missingKeys.filter(k => !(matched[k] && isSnippetExecutable(matched[k])));
+      sc.unavailableKeys = sc.unavailableKeys.filter(k => !(matched[k] && isSnippetExecutable(matched[k])));
       sc.selectedKeys.forEach(k => {
-        if (matched[k]) {
-          sc.selectedByKey[k] = matched[k];
+        const latest = matched[k];
+        if (latest && isSnippetExecutable(latest)) {
+          if (opts.adoptUpdates) {
+            sc.selectedByKey[k] = latest;
+            if (latest.contentSha256) sc.adoptedDigestByKey[k] = latest.contentSha256;
+            delete sc.pendingChangedByKey[k];
+          } else {
+            const baseline = (sc.pendingChangedByKey[k] && sc.pendingChangedByKey[k].previous) || sc.selectedByKey[k];
+            if (baseline && hasSnippetChanged(baseline, latest)) {
+              sc.selectedByKey[k] = baseline;
+              const diff = computeSnippetChangeDiff(baseline, latest);
+              sc.pendingChangedByKey[k] = {
+                key: k,
+                previous: baseline,
+                latest,
+                removedExcerpt: diff.removedExcerpt,
+                addedExcerpt: diff.addedExcerpt,
+                fromSearch: true,
+              };
+            } else {
+              sc.selectedByKey[k] = latest;
+              delete sc.pendingChangedByKey[k];
+            }
+          }
           delete sc.missingLabels[k];
         }
       });
@@ -802,9 +998,9 @@ async function loadKB(opts = {}) {
               sc.conflict = null;
             }
             if (opts.restoreFromWritten) {
-              restoreScopeFromWritten(sc, fullSnippets, fullRes.warnings || [], sc.contextStale);
+              restoreScopeFromWritten(sc, fullSnippets, fullRes.warnings || [], sc.contextStale, Boolean(opts.adoptUpdates));
             } else {
-              applyUnfilteredCatalogToScope(sc, fullSnippets, fullRes.warnings || [], sc.contextStale);
+              applyUnfilteredCatalogToScope(sc, fullSnippets, fullRes.warnings || [], sc.contextStale, Boolean(opts.adoptUpdates));
             }
           }
         } catch (err) {
@@ -1177,17 +1373,28 @@ async function startPTY(worktreeId, tool) {
 
 async function selectWorktree(id) {
   state.selectedWtId = id;
+  if (state.diffAbort) state.diffAbort.abort();
+  state.diffReqSeq++;
+  document.getElementById('diffBox').textContent = '正在加载工作区改动…';
+  document.getElementById('handoffBox').textContent = '正在加载交接文档…';
   renderState();
   loadDiff(id);
   loadKB();
 }
 
 async function loadDiff(id) {
+  if (!id || id !== state.selectedWtId) return;
+  if (state.diffAbort) state.diffAbort.abort();
+  state.diffAbort = new AbortController();
+  const seq = ++state.diffReqSeq;
   try {
-    const res = await api('/api/worktrees/' + encodeURIComponent(id) + '/diff');
+    const res = await api('/api/worktrees/' + encodeURIComponent(id) + '/diff', { signal: state.diffAbort.signal });
+    if (seq !== state.diffReqSeq || id !== state.selectedWtId) return;
     document.getElementById('diffBox').textContent = res.diff.diffStat || res.diff.statusShort || '工作区干净';
     document.getElementById('handoffBox').textContent = res.handoff || '该 Worktree 无交接文档';
   } catch (e) {
+    if (e && e.name === 'AbortError') return;
+    if (seq !== state.diffReqSeq || id !== state.selectedWtId) return;
     document.getElementById('diffBox').textContent = e.message;
   }
 }
@@ -1215,9 +1422,36 @@ function renderKBList() {
       : `已选 ${totalCount} 条 · 约 ${estTok} tokens · 省 ~${totalCount * 900 + 4500}`;
   document.getElementById('tokenBudgetText').textContent = summaryText;
 
-  const blocked = state.kbLoading || state.kbWriting || !wt || totalCount === 0 || missingCount > 0 || unavailableCount > 0;
+  const pendingItems = sc.selectedKeys
+    .map(k => sc.pendingChangedByKey && sc.pendingChangedByKey[k])
+    .filter(Boolean);
+  const searchBlocked = pendingItems.some(pc => pc.fromSearch);
+  const blocked = state.kbLoading || state.kbWriting || !wt || totalCount === 0 || missingCount > 0 || unavailableCount > 0 || searchBlocked;
   document.getElementById('btnWriteContext').disabled = blocked;
   document.getElementById('btnInjectActive').disabled = blocked;
+
+  const pendingBanner = document.getElementById('kbPendingBanner');
+  if (pendingBanner) {
+    if (pendingItems.length > 0) {
+      document.getElementById('kbPendingText').textContent =
+        `有 ${pendingItems.length} 条已选规则已在团队侧更新，请核对变化句子并点击「采用新版」确认后再写入：`;
+      const listEl = document.getElementById('kbPendingList');
+      listEl.innerHTML = pendingItems.map(pc => `
+        <div style="background:var(--bg);border:1px solid var(--border);border-radius:4px;padding:5px 6px">
+          <div style="font-weight:600">${esc((pc.latest && pc.latest.title) || pc.key)}</div>
+          <div style="color:var(--muted);white-space:pre-wrap;word-break:break-word">原：${esc(pc.removedExcerpt)}</div>
+          <div style="color:var(--text);font-weight:600;white-space:pre-wrap;word-break:break-word">新：${esc(pc.addedExcerpt)}</div>
+          <div style="margin-top:4px"><button type="button" class="btn primary sm" data-adopt-kb-key="${esc(pc.key)}">采用新版</button></div>
+        </div>
+      `).join('');
+      listEl.querySelectorAll('[data-adopt-kb-key]').forEach(btn => {
+        btn.onclick = () => adoptPendingKBKey(sc, btn.dataset.adoptKbKey);
+      });
+      pendingBanner.style.display = 'block';
+    } else {
+      pendingBanner.style.display = 'none';
+    }
+  }
 
   const staleBanner = document.getElementById('kbStaleFileBanner');
   const st = sc.contextStale;
@@ -1308,32 +1542,58 @@ function renderKBList() {
   }
   el.innerHTML = state.kbSnippets.map(s => {
     const key = kbKey(s);
+    const execOk = isSnippetExecutable(s);
+    const pc = execOk && sc.pendingChangedByKey ? sc.pendingChangedByKey[key] : null;
     return `
-    <label class="kb-item">
-      <input type="checkbox" data-kb-key="${esc(key)}" ${selectedSet.has(key) ? 'checked' : ''} style="margin-top:2px" />
+    <label class="kb-item" style="${pc ? 'border-color:rgba(251,191,36,.6)' : (!execOk ? 'opacity:.78' : '')}">
+      <input type="checkbox" data-kb-key="${esc(key)}" ${execOk && selectedSet.has(key) ? 'checked' : ''} ${execOk ? '' : 'disabled'} style="margin-top:2px" />
       <div style="min-width:0;flex:1">
         <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
           <span class="badge ${esc(s.source)}">${esc(s.source)}</span>
           <strong style="font-size:12px">${esc(s.title)}</strong>
+          ${!execOk ? '<span class="badge" style="background:rgba(210,153,34,.18);color:var(--yellow)">待审批 · 仅可读</span>' : ''}
+          ${pc ? '<span class="badge" style="background:rgba(210,153,34,.2);color:var(--yellow)">规则已更新 · 待确认</span>' : ''}
         </div>
-        <div style="font-size:11px;color:var(--muted);margin-top:3px;line-height:1.4">${esc((s.content || s.summary || '').slice(0, 110))}</div>
+        ${pc ? `
+          <div style="margin-top:4px;padding:4px 6px;border-radius:4px;background:rgba(251,191,36,.1);border:1px solid rgba(251,191,36,.35);font-size:11px;line-height:1.45">
+            <div style="color:var(--muted);white-space:pre-wrap;word-break:break-word"><strong>原：</strong>${esc(pc.removedExcerpt)}</div>
+            <div style="color:var(--text);font-weight:600;white-space:pre-wrap;word-break:break-word"><strong>新：</strong>${esc(pc.addedExcerpt)}</div>
+            <div style="margin-top:4px"><button type="button" class="btn primary sm" data-adopt-kb-key="${esc(key)}">采用新版</button></div>
+          </div>
+        ` : `<div style="font-size:11px;color:var(--muted);margin-top:3px;line-height:1.4">${esc((s.content || s.summary || '').slice(0, 110))}</div>`}
       </div>
     </label>
   `;
   }).join('');
   const snippetByKey = {};
   state.kbSnippets.forEach(s => { snippetByKey[kbKey(s)] = s; });
+  el.querySelectorAll('[data-adopt-kb-key]').forEach(btn => {
+    btn.onclick = e => {
+      e.preventDefault();
+      e.stopPropagation();
+      adoptPendingKBKey(sc, btn.dataset.adoptKbKey);
+    };
+  });
   el.querySelectorAll('[data-kb-key]').forEach(cb => {
     cb.onchange = () => {
       const k = cb.dataset.kbKey;
+      const sn = snippetByKey[k];
+      if (cb.checked && sn && !isSnippetExecutable(sn)) {
+        cb.checked = false;
+        return;
+      }
       sc.initialized = true;
       if (cb.checked) {
         if (!sc.selectedKeys.includes(k)) sc.selectedKeys.push(k);
-        if (snippetByKey[k]) sc.selectedByKey[k] = snippetByKey[k];
+        if (sn) {
+          sc.selectedByKey[k] = sn;
+          if (sn.contentSha256 && sc.adoptedDigestByKey) sc.adoptedDigestByKey[k] = sn.contentSha256;
+        }
       } else {
         sc.selectedKeys = sc.selectedKeys.filter(x => x !== k);
         delete sc.selectedByKey[k];
       }
+      if (sc.pendingChangedByKey) delete sc.pendingChangedByKey[k];
       sc.missingKeys = sc.missingKeys.filter(x => x !== k);
       sc.unavailableKeys = sc.unavailableKeys.filter(x => x !== k);
       delete sc.missingLabels[k];
@@ -1342,6 +1602,18 @@ function renderKBList() {
       renderKBList();
     };
   });
+}
+
+function adoptPendingKBKey(sc, key) {
+  if (!sc || !sc.pendingChangedByKey || !sc.pendingChangedByKey[key]) return;
+  const pc = sc.pendingChangedByKey[key];
+  sc.selectedByKey[key] = pc.latest;
+  if (!sc.adoptedDigestByKey) sc.adoptedDigestByKey = {};
+  if (pc.latest && pc.latest.contentSha256) sc.adoptedDigestByKey[key] = pc.latest.contentSha256;
+  delete sc.pendingChangedByKey[key];
+  sc.conflict = null;
+  sc.conflictNotice = '';
+  renderKBList();
 }
 
 async function materializeKB(injectSessionId, mode = 'safe', clear = false, expectedExistingSha256 = '', expectedExistingExists = undefined, frozenConflict = null) {
@@ -1420,6 +1692,7 @@ async function materializeKB(injectSessionId, mode = 'safe', clear = false, expe
     sc.lastWritten = r;
     sc.conflict = null;
     sc.conflictNotice = '';
+    sc.pendingChangedByKey = {};
     if (r.fileModified !== false) {
       sc.contextStale = null;
       sc.staleDismissedKey = '';
@@ -1596,12 +1869,12 @@ function kbStaleMessage(st) {
   return `当前工作区 .webuddy/context.md 包含 ${n} 条已撤销或失效的旧规则。为保护手写备注，不会自动改写文件；请核对后清空生成区或重新写入。`;
 }
 
-document.getElementById('btnReloadKB').onclick = () => loadKB({ alsoRefreshCatalog: true });
+document.getElementById('btnReloadKB').onclick = () => loadKB({ alsoRefreshCatalog: true, adoptUpdates: true });
 document.getElementById('btnRefreshStaleKB').onclick = () => loadKB({ alsoRefreshCatalog: true });
 document.getElementById('btnSyncStaleKB').onclick = async () => {
   const sc = getKbScope(getKbScopeKey(currentWorktree()));
   sc.conflict = null;
-  await loadKB({ alsoRefreshCatalog: true, restoreFromWritten: true });
+  await loadKB({ alsoRefreshCatalog: true, restoreFromWritten: true, adoptUpdates: true });
   document.getElementById('btnWriteContext')?.focus();
 };
 document.getElementById('btnClearStaleKB').onclick = () => {

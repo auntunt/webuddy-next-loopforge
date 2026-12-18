@@ -379,6 +379,7 @@ type SharedKBItem struct {
 	Conflict          bool     `json:"conflict,omitempty"`
 	Scope             string   `json:"scope,omitempty"`
 	ApprovalStatus    string   `json:"approvalStatus,omitempty"`
+	VerifiedByHuman   bool     `json:"verifiedByHuman,omitempty"`
 	Revoked           bool     `json:"revoked,omitempty"`
 	ExpiresAt         string   `json:"expiresAt,omitempty"`
 	UpdatedAt         string   `json:"updatedAt,omitempty"`
@@ -410,12 +411,20 @@ type RuleItem struct {
 
 // ListSharedKB fetches GET /api/webuddy/kb/shared.
 func (c *Client) ListSharedKB(ctx context.Context, query, sourceType string) ([]SharedKBItem, error) {
+	return c.ListSharedKBForProject(ctx, query, sourceType, "")
+}
+
+// ListSharedKBForProject fetches GET /api/webuddy/kb/shared scoped to projectID when provided.
+func (c *Client) ListSharedKBForProject(ctx context.Context, query, sourceType, projectID string) ([]SharedKBItem, error) {
 	q := url.Values{}
 	if strings.TrimSpace(query) != "" {
 		q.Set("q", strings.TrimSpace(query))
 	}
 	if strings.TrimSpace(sourceType) != "" {
 		q.Set("sourceType", strings.TrimSpace(sourceType))
+	}
+	if strings.TrimSpace(projectID) != "" {
+		q.Set("projectId", strings.TrimSpace(projectID))
 	}
 	path := "/api/webuddy/kb/shared"
 	if encoded := q.Encode(); encoded != "" {

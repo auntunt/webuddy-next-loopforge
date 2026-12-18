@@ -32,15 +32,31 @@ const (
 // ContextSnippet is a selectable unit of team knowledge, rules, or personal taste
 // ready to be embedded directly into a local worktree without MCP roundtrips.
 type ContextSnippet struct {
-	ID            string   `json:"id"`
-	Source        string   `json:"source"` // shared_kb | project_kb | rule | taste | git_kb
-	Category      string   `json:"category,omitempty"`
-	Title         string   `json:"title"`
-	Summary       string   `json:"summary,omitempty"`
-	Content       string   `json:"content"`
-	Tags          []string `json:"tags,omitempty"`
-	Version       int      `json:"version,omitempty"`
-	ContentSHA256 string   `json:"contentSha256,omitempty"`
+	ID              string   `json:"id"`
+	Source          string   `json:"source"` // shared_kb | project_kb | rule | taste | git_kb
+	Category        string   `json:"category,omitempty"`
+	Title           string   `json:"title"`
+	Summary         string   `json:"summary,omitempty"`
+	Content         string   `json:"content"`
+	Tags            []string `json:"tags,omitempty"`
+	Version         int      `json:"version,omitempty"`
+	ContentSHA256   string   `json:"contentSha256,omitempty"`
+	Scope           string   `json:"scope,omitempty"`
+	SourceProjectID string   `json:"sourceProjectId,omitempty"`
+	ApprovalStatus  string   `json:"approvalStatus,omitempty"`
+	Executable      *bool    `json:"executable,omitempty"`
+}
+
+// IsExecutable reports whether a snippet is approved and eligible to enter execution context.
+func (sn ContextSnippet) IsExecutable() bool {
+	if sn.Executable != nil && !*sn.Executable {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(sn.ApprovalStatus)) {
+	case "draft", "pending", "rejected", "revoked":
+		return false
+	}
+	return true
 }
 
 // ExpectedSnippetRef binds a previewed/selected snippet's identity, version, and digest.
@@ -209,8 +225,28 @@ type contextWrittenItem struct {
 	Key           string `json:"key"`
 	Source        string `json:"source"`
 	ID            string `json:"id"`
+	Title         string `json:"title,omitempty"`
+	Summary       string `json:"summary,omitempty"`
+	Content       string `json:"content,omitempty"`
 	ContentSHA256 string `json:"contentSha256"`
 	Version       int    `json:"version,omitempty"`
+}
+
+// ContextRevisedItem captures the previously materialized version and content of a
+// still-authorized snippet whose catalog version/digest has changed, so reopening
+// the desktop window or reloading the browser can show the exact diff and require adoption.
+type ContextRevisedItem struct {
+	Key             string `json:"key"`
+	Source          string `json:"source,omitempty"`
+	ID              string `json:"id,omitempty"`
+	Title           string `json:"title,omitempty"`
+	PreviousTitle   string `json:"previousTitle,omitempty"`
+	PreviousSummary string `json:"previousSummary,omitempty"`
+	PreviousContent string `json:"previousContent,omitempty"`
+	PreviousVersion int    `json:"previousVersion,omitempty"`
+	PreviousSHA256  string `json:"previousSha256,omitempty"`
+	CurrentVersion  int    `json:"currentVersion,omitempty"`
+	CurrentSHA256   string `json:"currentSha256,omitempty"`
 }
 
 type contextFileMeta struct {
@@ -227,24 +263,26 @@ type contextFileMeta struct {
 // ContextStaleStatus reports whether an existing .webuddy/context.md contains
 // generated rules/knowledge that were revoked, expired, revised in place,
 // unreachable to verify, or unverified by legacy metadata.
-// Only opaque keys, counts, and status flags are returned so rule titles/bodies never leak.
+// Missing/revoked items only return opaque keys so revoked titles/bodies never leak;
+// RevisedItems is only populated for items currently active and authorized in the catalog.
 type ContextStaleStatus struct {
-	HasStale            bool     `json:"hasStale"`
-	StaleCount          int      `json:"staleCount"`
-	StaleKeys           []string `json:"staleKeys"`
-	Status              string   `json:"status,omitempty"`
-	SafeToAutoReference bool     `json:"safeToAutoReference"`
-	HasManagedFile      bool     `json:"hasManagedFile,omitempty"`
-	HasWrittenHistory   bool     `json:"hasWrittenHistory,omitempty"`
-	WrittenKeys         []string `json:"writtenKeys,omitempty"`
-	MissingKeys         []string `json:"missingKeys,omitempty"`
-	MissingCount        int      `json:"missingCount,omitempty"`
-	RevisedKeys         []string `json:"revisedKeys,omitempty"`
-	RevisedCount        int      `json:"revisedCount,omitempty"`
-	UnreachableKeys     []string `json:"unreachableKeys,omitempty"`
-	UnreachableCount    int      `json:"unreachableCount,omitempty"`
-	UnverifiedLegacy    bool     `json:"unverifiedLegacy,omitempty"`
-	ActiveWrittenCount  int      `json:"activeWrittenCount,omitempty"`
+	HasStale            bool                 `json:"hasStale"`
+	StaleCount          int                  `json:"staleCount"`
+	StaleKeys           []string             `json:"staleKeys"`
+	Status              string               `json:"status,omitempty"`
+	SafeToAutoReference bool                 `json:"safeToAutoReference"`
+	HasManagedFile      bool                 `json:"hasManagedFile,omitempty"`
+	HasWrittenHistory   bool                 `json:"hasWrittenHistory,omitempty"`
+	WrittenKeys         []string             `json:"writtenKeys,omitempty"`
+	MissingKeys         []string             `json:"missingKeys,omitempty"`
+	MissingCount        int                  `json:"missingCount,omitempty"`
+	RevisedKeys         []string             `json:"revisedKeys,omitempty"`
+	RevisedCount        int                  `json:"revisedCount,omitempty"`
+	RevisedItems        []ContextRevisedItem `json:"revisedItems,omitempty"`
+	UnreachableKeys     []string             `json:"unreachableKeys,omitempty"`
+	UnreachableCount    int                  `json:"unreachableCount,omitempty"`
+	UnverifiedLegacy    bool                 `json:"unverifiedLegacy,omitempty"`
+	ActiveWrittenCount  int                  `json:"activeWrittenCount,omitempty"`
 }
 
 func snippetContentDigest(sn ContextSnippet) string {
@@ -337,6 +375,9 @@ func writeContextMetaWithItems(ctxDir, projectID string, snippets []ContextSnipp
 			Key:           k,
 			Source:        strings.TrimSpace(sn.Source),
 			ID:            strings.TrimSpace(sn.ID),
+			Title:         strings.TrimSpace(sn.Title),
+			Summary:       strings.TrimSpace(sn.Summary),
+			Content:       strings.TrimSpace(sn.Content),
 			ContentSHA256: snippetContentDigest(sn),
 			Version:       sn.Version,
 		})
@@ -371,6 +412,35 @@ func failedSourcesFromWarnings(warnings []string) map[string]bool {
 		}
 	}
 	return failed
+}
+
+func extractWrittenBodyFromInner(lastInner, title string) string {
+	lastInner = strings.TrimSpace(lastInner)
+	title = strings.TrimSpace(title)
+	if lastInner == "" || title == "" {
+		return ""
+	}
+	lines := strings.Split(strings.ReplaceAll(lastInner, "\r\n", "\n"), "\n")
+	collecting := false
+	var body []string
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "### ") {
+			if collecting {
+				break
+			}
+			if strings.Contains(trimmed, title) {
+				collecting = true
+				continue
+			}
+		} else if collecting {
+			if strings.HasPrefix(trimmed, "## ") {
+				break
+			}
+			body = append(body, line)
+		}
+	}
+	return strings.TrimSpace(strings.Join(body, "\n"))
 }
 
 // CheckWorktreeContextStale checks whether wtPath/.webuddy/context.md still holds
@@ -422,6 +492,9 @@ func checkWorktreeContextStale(wtPath string, projectIDQueried bool, catalog []C
 
 	active := make(map[string]ContextSnippet, len(catalog))
 	for _, sn := range catalog {
+		if !sn.IsExecutable() {
+			continue
+		}
 		if k := KBSnippetKey(sn.Source, sn.ID); k != "" {
 			active[k] = sn
 		}
@@ -483,8 +556,29 @@ func checkWorktreeContextStale(wtPath string, projectIDQueried bool, catalog []C
 			out.UnverifiedLegacy = true
 			continue
 		}
-		if snippetContentDigest(cur) != ent.ContentSHA256 {
+		if curDigest := snippetContentDigest(cur); curDigest != ent.ContentSHA256 {
 			out.RevisedKeys = append(out.RevisedKeys, k)
+			prevTitle := strings.TrimSpace(ent.Title)
+			if prevTitle == "" {
+				prevTitle = strings.TrimSpace(cur.Title)
+			}
+			prevContent := strings.TrimSpace(ent.Content)
+			if prevContent == "" {
+				prevContent = extractWrittenBodyFromInner(meta.LastInner, prevTitle)
+			}
+			out.RevisedItems = append(out.RevisedItems, ContextRevisedItem{
+				Key:             k,
+				Source:          src,
+				ID:              strings.TrimSpace(ent.ID),
+				Title:           strings.TrimSpace(cur.Title),
+				PreviousTitle:   prevTitle,
+				PreviousSummary: strings.TrimSpace(ent.Summary),
+				PreviousContent: prevContent,
+				PreviousVersion: ent.Version,
+				PreviousSHA256:  strings.TrimSpace(ent.ContentSHA256),
+				CurrentVersion:  cur.Version,
+				CurrentSHA256:   curDigest,
+			})
 			if !seenStale[k] {
 				seenStale[k] = true
 				out.StaleKeys = append(out.StaleKeys, k)
