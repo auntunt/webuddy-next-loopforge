@@ -287,6 +287,12 @@
               <button class="btn sm" id="btnRetryUnavailableKB" type="button">重试刷新</button>
             </div>
           </div>
+          <div id="kbConflictInvalidatedBanner" style="display:none;background:rgba(248,113,113,.1);border:1px solid rgba(248,113,113,.45);border-radius:6px;padding:6px 8px;font-size:11px;line-height:1.4;color:var(--text)">
+            <div id="kbConflictInvalidatedText" style="white-space:pre-wrap;word-break:break-word"></div>
+            <div style="display:flex;gap:8px;margin-top:5px">
+              <button class="btn sm" id="btnDismissConflictInvalidated" type="button">知道了</button>
+            </div>
+          </div>
           <div id="kbConflictBanner" style="display:none;background:rgba(251,191,36,.08);border:1px solid rgba(251,191,36,.4);border-radius:6px;padding:6px 8px;font-size:11px;line-height:1.4;color:var(--text)">
             <div id="kbConflictText"></div>
             <div style="display:flex;gap:6px;margin-top:5px;flex-wrap:wrap">
@@ -460,6 +466,7 @@ function getKbScope(scopeKey) {
       missingLabels: {},
       unavailableKeys: [],
       conflict: null,
+      conflictNotice: '',
       lastWritten: null,
       contextStale: null,
       staleDismissedKey: '',
@@ -651,20 +658,84 @@ async function loadRemote() {
   renderRemote();
 }
 
-function invalidateConflictIfCatalogDrifted(sc, snippets) {
-  if (!sc.conflict || !Array.isArray(sc.conflict.expectedSnippets) || !sc.conflict.expectedSnippets.length) return false;
+function excerptAroundDiff(oldStr, newStr, maxLen = 110) {
+  const a = String(oldStr || '').trim();
+  const b = String(newStr || '').trim();
+  if (a === b) return { oldExcerpt: '', newExcerpt: '' };
+  let p = 0;
+  const minLen = Math.min(a.length, b.length);
+  while (p < minLen && a[p] === b[p]) p++;
+  let s = 0;
+  while (s < minLen - p && a[a.length - 1 - s] === b[b.length - 1 - s]) s++;
+  const sliceSpan = (str, start, end) => {
+    const pad = 24;
+    const from = Math.max(0, start - pad);
+    const to = Math.min(str.length, end + pad);
+    let out = str.slice(from, to).trim();
+    if (out.length > maxLen) out = out.slice(0, maxLen).trim() + '…';
+    if (from > 0) out = '…' + out;
+    if (to < str.length) out = out + '…';
+    return out;
+  };
+  return {
+    oldExcerpt: a ? sliceSpan(a, p, Math.max(p, a.length - s)) : '(空)',
+    newExcerpt: b ? sliceSpan(b, p, Math.max(p, b.length - s)) : '(空)',
+  };
+}
+
+function findConflictDriftDetails(sc, snippets, partialOnly) {
+  if (!sc.conflict || !Array.isArray(sc.conflict.expectedSnippets) || !sc.conflict.expectedSnippets.length) return [];
   const byKey = {};
   (snippets || []).forEach(s => { byKey[kbKey(s)] = s; });
   const prevByKey = sc.conflict.snapshotByKey || {};
+  const drifted = [];
   for (const ref of sc.conflict.expectedSnippets) {
     const cur = byKey[ref.key];
     const prev = prevByKey[ref.key];
-    if (!cur) return true;
-    if (ref.contentSha256 && cur.contentSha256 && ref.contentSha256 !== cur.contentSha256) return true;
-    if ((ref.version || 0) > 0 && (cur.version || 0) > 0 && ref.version !== cur.version) return true;
-    if (prev && (prev.title !== cur.title || prev.content !== cur.content)) return true;
+    if (!cur) {
+      if (!partialOnly) {
+        drifted.push({ key: ref.key, title: (prev && prev.title) || ref.key, missing: true });
+      }
+      continue;
+    }
+    const shaChanged = !!(ref.contentSha256 && cur.contentSha256 && ref.contentSha256 !== cur.contentSha256);
+    const verChanged = (ref.version || 0) > 0 && (cur.version || 0) > 0 && ref.version !== cur.version;
+    const prevText = prev ? (prev.content || prev.summary || '') : '';
+    const curText = cur.content || cur.summary || '';
+    const textChanged = !!(prev && (prev.title !== cur.title || prevText !== curText));
+    if (shaChanged || verChanged || textChanged) {
+      const { oldExcerpt, newExcerpt } = excerptAroundDiff(prevText, curText);
+      drifted.push({
+        key: ref.key,
+        title: cur.title || (prev && prev.title) || ref.key,
+        oldVersion: ref.version || (prev && prev.version) || 0,
+        newVersion: cur.version || 0,
+        oldExcerpt,
+        newExcerpt,
+      });
+    }
   }
-  return false;
+  return drifted;
+}
+
+function formatConflictDriftNotice(drifted) {
+  if (!drifted || !drifted.length) return '';
+  if (drifted.length === 1) {
+    const d = drifted[0];
+    if (d.missing) {
+      return `所选规则「${d.title}」已失效或被移除，旧预览已失效，请重新查看；原有手写备注已保留。`;
+    }
+    if (d.oldExcerpt || d.newExcerpt) {
+      return `所选规则「${d.title}」已更新（范围已从「${d.oldExcerpt}」改为「${d.newExcerpt}」），旧预览已失效，请重新查看后再确认；原有手写备注已保留。`;
+    }
+    return `所选规则「${d.title}」版本已更新（v${d.oldVersion || '?'} → v${d.newVersion || '?'}），旧预览已失效，请重新查看后再确认；原有手写备注已保留。`;
+  }
+  const names = drifted.map(d => d.title).slice(0, 3).join('、');
+  return `所选知识（${names} 等 ${drifted.length} 条）已更新，旧预览已失效，请重新查看后再确认；原有手写备注已保留。`;
+}
+
+function invalidateConflictIfCatalogDrifted(sc, snippets) {
+  return findConflictDriftDetails(sc, snippets, false).length > 0;
 }
 
 async function loadKB(opts = {}) {
@@ -693,15 +764,22 @@ async function loadKB(opts = {}) {
     const sc = getKbScope(scopeKey);
     if (qRaw === '') {
       sc.contextStale = res.contextStale || null;
+      const drifted = findConflictDriftDetails(sc, snippets, false);
+      if (drifted.length) {
+        sc.conflictNotice = formatConflictDriftNotice(drifted);
+        sc.conflict = null;
+      }
       if (opts.restoreFromWritten) {
         restoreScopeFromWritten(sc, snippets, warnings, sc.contextStale);
       } else {
         applyUnfilteredCatalogToScope(sc, snippets, warnings, sc.contextStale);
       }
-      if (invalidateConflictIfCatalogDrifted(sc, snippets)) {
+    } else {
+      const partialDrifted = findConflictDriftDetails(sc, snippets, true);
+      if (partialDrifted.length) {
+        sc.conflictNotice = formatConflictDriftNotice(partialDrifted);
         sc.conflict = null;
       }
-    } else {
       const matched = {};
       snippets.forEach(s => { matched[kbKey(s)] = s; });
       sc.missingKeys = sc.missingKeys.filter(k => !matched[k]);
@@ -718,13 +796,15 @@ async function loadKB(opts = {}) {
           if (seq === state.kbReqSeq && scopeKey === getKbScopeKey(currentWorktree())) {
             sc.contextStale = fullRes.contextStale || null;
             const fullSnippets = fullRes.snippets || [];
+            const fullDrifted = findConflictDriftDetails(sc, fullSnippets, false);
+            if (fullDrifted.length) {
+              sc.conflictNotice = formatConflictDriftNotice(fullDrifted);
+              sc.conflict = null;
+            }
             if (opts.restoreFromWritten) {
               restoreScopeFromWritten(sc, fullSnippets, fullRes.warnings || [], sc.contextStale);
             } else {
               applyUnfilteredCatalogToScope(sc, fullSnippets, fullRes.warnings || [], sc.contextStale);
-            }
-            if (invalidateConflictIfCatalogDrifted(sc, fullSnippets)) {
-              sc.conflict = null;
             }
           }
         } catch (err) {
@@ -1078,15 +1158,15 @@ async function startPTY(worktreeId, tool) {
     method: 'POST',
     body: JSON.stringify({ worktreeId, tool, cols: 110, rows: 32 })
   });
-  if (res.contextStale) {
-    const wt = (state.data?.worktrees || []).find(w => w.id === worktreeId) || currentWorktree();
+  await loadState();
+  const wt = (state.data?.worktrees || []).find(w => w.id === worktreeId);
+  if (wt && res.contextStale && typeof res.contextStale.status === 'string' && res.contextStale.status.trim() !== '') {
     const sc = getKbScope(getKbScopeKey(wt));
     sc.contextStale = res.contextStale;
     sc.staleDismissedKey = '';
-  }
-  await loadState();
-  if (res.contextStale) {
-    renderKBList();
+    if (wt.id === state.selectedWtId) {
+      renderKBList();
+    }
   }
   if (state.paneSessionIds.length >= state.layoutCount && state.layoutCount < 4) {
     state.layoutCount = Math.min(4, state.paneSessionIds.length + 1 === 2 ? 2 : 4);
@@ -1173,6 +1253,15 @@ function renderKBList() {
   } else {
     retryBanner.style.display = 'none';
   }
+  const conflictInvBanner = document.getElementById('kbConflictInvalidatedBanner');
+  if (conflictInvBanner) {
+    if (sc.conflictNotice) {
+      document.getElementById('kbConflictInvalidatedText').textContent = sc.conflictNotice;
+      conflictInvBanner.style.display = 'block';
+    } else {
+      conflictInvBanner.style.display = 'none';
+    }
+  }
   const conflictBanner = document.getElementById('kbConflictBanner');
   if (sc.conflict) {
     const cf = sc.conflict;
@@ -1249,54 +1338,88 @@ function renderKBList() {
       sc.unavailableKeys = sc.unavailableKeys.filter(x => x !== k);
       delete sc.missingLabels[k];
       sc.conflict = null;
+      sc.conflictNotice = '';
       renderKBList();
     };
   });
 }
 
-async function materializeKB(injectSessionId, mode = 'safe', clear = false, expectedExistingSha256 = '', expectedExistingExists = undefined) {
+async function materializeKB(injectSessionId, mode = 'safe', clear = false, expectedExistingSha256 = '', expectedExistingExists = undefined, frozenConflict = null) {
   const wt = currentWorktree();
   if (!wt) { alert('请先选择一个 Worktree'); return; }
   if (state.kbLoading || state.kbWriting) { alert('知识列表正在刷新或写入中，请稍候'); return; }
   const sc = getKbScope(getKbScopeKey(wt));
+  const useFrozen = Boolean(frozenConflict);
+  if (useFrozen && frozenConflict.worktreeId && frozenConflict.worktreeId !== wt.id) {
+    sc.conflict = null;
+    sc.conflictNotice = '当前工作区已切换，旧预览已失效，请重新核对后再确认。';
+    renderKBList();
+    alert(sc.conflictNotice);
+    return;
+  }
+  if (!useFrozen) {
+    sc.conflictNotice = '';
+  }
+  const activeSelectedKeys = clear
+    ? []
+    : (useFrozen && Array.isArray(frozenConflict.selectedKeys) ? [...frozenConflict.selectedKeys] : [...sc.selectedKeys]);
+  const chosen = clear
+    ? []
+    : (useFrozen && Array.isArray(frozenConflict.chosenSnippets)
+      ? frozenConflict.chosenSnippets.map(s => ({ ...s }))
+      : activeSelectedKeys.map(k => sc.selectedByKey[k] || sc.catalogByKey[k]).filter(Boolean));
   if (!clear) {
-    if (sc.selectedKeys.length === 0) {
+    if (activeSelectedKeys.length === 0) {
       alert('当前未勾选任何知识或规则，未修改 .webuddy/context.md；如需清空请点击「清空生成区」。');
       return;
     }
-    if (sc.missingKeys.length > 0 || sc.unavailableKeys.length > 0) {
+    if ((!useFrozen && (sc.missingKeys.length > 0 || sc.unavailableKeys.length > 0)) || chosen.length !== activeSelectedKeys.length) {
       alert('部分已选知识已失效、跨项目隔离或来源暂时不可达，已阻止写入，请先刷新或移除失效项。');
       return;
     }
   }
-  const chosen = clear ? [] : sc.selectedKeys.map(k => sc.selectedByKey[k] || sc.catalogByKey[k]).filter(Boolean);
+  const targetWorktreeId = useFrozen && frozenConflict.worktreeId ? frozenConflict.worktreeId : wt.id;
+  const targetProjectId = useFrozen ? (frozenConflict.projectId || '') : (wt.projectId || '');
   const expectedSnippets = clear
     ? undefined
-    : chosen.map(s => ({ key: kbKey(s), version: s.version || 0, contentSha256: s.contentSha256 || '' }));
+    : (useFrozen && Array.isArray(frozenConflict.expectedSnippets)
+      ? frozenConflict.expectedSnippets.map(r => ({ ...r }))
+      : chosen.map(s => ({ key: kbKey(s), version: s.version || 0, contentSha256: s.contentSha256 || '' })));
   const snapshotByKey = {};
-  chosen.forEach(s => { snapshotByKey[kbKey(s)] = s; });
+  if (useFrozen && frozenConflict.snapshotByKey) {
+    Object.keys(frozenConflict.snapshotByKey).forEach(k => {
+      snapshotByKey[k] = { ...frozenConflict.snapshotByKey[k] };
+    });
+  } else {
+    chosen.forEach(s => { snapshotByKey[kbKey(s)] = { ...s }; });
+  }
+  const sendExistingSha = (useFrozen ? frozenConflict.existingSha256 : expectedExistingSha256) || '';
+  const sendExistingExists = useFrozen && typeof frozenConflict.existingExists === 'boolean'
+    ? frozenConflict.existingExists
+    : expectedExistingExists;
   state.kbWriting = true;
   renderKBList();
   try {
     const res = await api('/api/context/materialize', {
       method: 'POST',
       body: JSON.stringify({
-        worktreeId: wt.id,
-        projectId: wt.projectId || '',
+        worktreeId: targetWorktreeId,
+        projectId: targetProjectId,
         snippets: chosen,
-        selectedKeys: clear ? undefined : sc.selectedKeys,
+        selectedKeys: clear ? undefined : activeSelectedKeys,
         expectedSnippets,
         verifyCatalog: !clear,
         mode,
         clear,
-        expectedExistingSha256: expectedExistingSha256 || undefined,
-        expectedExistingExists: typeof expectedExistingExists === 'boolean' ? expectedExistingExists : undefined,
+        expectedExistingSha256: sendExistingSha || undefined,
+        expectedExistingExists: typeof sendExistingExists === 'boolean' ? sendExistingExists : undefined,
         injectSessionId: clear ? '' : (injectSessionId || '')
       })
     });
     const r = res.result;
     sc.lastWritten = r;
     sc.conflict = null;
+    sc.conflictNotice = '';
     if (r.fileModified !== false) {
       sc.contextStale = null;
       sc.staleDismissedKey = '';
@@ -1340,6 +1463,10 @@ async function materializeKB(injectSessionId, mode = 'safe', clear = false, expe
         return;
       }
       sc.conflict = {
+        worktreeId: targetWorktreeId,
+        projectId: targetProjectId,
+        selectedKeys: activeSelectedKeys,
+        chosenSnippets: chosen.map(s => ({ ...s })),
         injectSessionId,
         clearMode: clear,
         reason: data.reason,
@@ -1365,17 +1492,20 @@ async function materializeKB(injectSessionId, mode = 'safe', clear = false, expe
           ? '\n\n是否先完整备份原文件，再仅清空自动生成区（区外手写备注将保留）？点“取消”可查看或核对预览。'
           : '\n\n当前标记未成对闭合或存在嵌套，无法仅清空生成区。若继续，将先备份再移走整份 .webuddy/context.md。点“取消”将原样保留原文件。');
         if (confirm(promptMsg)) {
+          const frozen = sc.conflict;
           sc.conflict = null;
           state.kbWriting = false;
-          return await materializeKB(injectSessionId, nextMode, true, nextSha);
+          return await materializeKB(injectSessionId, nextMode, true, nextSha, frozen.existingExists, frozen);
         }
       } else if (confirm((e.message || '检测到 .webuddy/context.md 存在人工修改') + '\n\n是否先备份原文件再写入？点“取消”将原样保留文件。')) {
+        const frozen = sc.conflict;
         sc.conflict = null;
         state.kbWriting = false;
-        return await materializeKB(injectSessionId, 'backup_and_replace', false, nextSha);
+        return await materializeKB(injectSessionId, 'backup_and_replace', false, nextSha, frozen.existingExists, frozen);
       }
     } else if (e.status === 409 && e.code === 'context_selection_changed_since_preview') {
       sc.conflict = null;
+      sc.conflictNotice = e.message || '所选知识内容或版本在预览/勾选后已变化，旧预览已失效，请重新查看后再确认；原有手写备注已保留。';
       renderKBList();
       await loadKB({ alsoRefreshCatalog: true });
       alert(e.message || '所选知识内容或版本在预览/勾选后已变化，已取消本次写入与注入并刷新最新列表。');
@@ -1490,25 +1620,30 @@ document.getElementById('btnConflictTogglePreview').onclick = () => {
   sc.conflict.previewTab = sc.conflict.previewTab === 'resolved' ? 'existing' : 'resolved';
   renderKBList();
 };
+document.getElementById('btnDismissConflictInvalidated').onclick = () => {
+  const sc = getKbScope(getKbScopeKey(currentWorktree()));
+  sc.conflictNotice = '';
+  renderKBList();
+};
 document.getElementById('btnConflictPreserve').onclick = () => {
   const sc = getKbScope(getKbScopeKey(currentWorktree()));
   if (!sc.conflict) return;
-  materializeKB(sc.conflict.injectSessionId, 'preserve_and_replace', false, sc.conflict.existingSha256 || '', sc.conflict.existingExists);
+  materializeKB(sc.conflict.injectSessionId, 'preserve_and_replace', false, sc.conflict.existingSha256 || '', sc.conflict.existingExists, sc.conflict);
 };
 document.getElementById('btnConflictAppend').onclick = () => {
   const sc = getKbScope(getKbScopeKey(currentWorktree()));
   if (!sc.conflict) return;
-  materializeKB(sc.conflict.injectSessionId, 'append', false, sc.conflict.existingSha256 || '', sc.conflict.existingExists);
+  materializeKB(sc.conflict.injectSessionId, 'append', false, sc.conflict.existingSha256 || '', sc.conflict.existingExists, sc.conflict);
 };
 document.getElementById('btnConflictClearOnly').onclick = () => {
   const sc = getKbScope(getKbScopeKey(currentWorktree()));
   if (!sc.conflict) return;
-  materializeKB(sc.conflict.injectSessionId, 'clear_managed_only', true, sc.conflict.existingSha256 || '', sc.conflict.existingExists);
+  materializeKB(sc.conflict.injectSessionId, 'clear_managed_only', true, sc.conflict.existingSha256 || '', sc.conflict.existingExists, sc.conflict);
 };
 document.getElementById('btnConflictBackup').onclick = () => {
   const sc = getKbScope(getKbScopeKey(currentWorktree()));
   if (!sc.conflict) return;
-  materializeKB(sc.conflict.injectSessionId, 'backup_and_replace', !!sc.conflict.clearMode, sc.conflict.existingSha256 || '', sc.conflict.existingExists);
+  materializeKB(sc.conflict.injectSessionId, 'backup_and_replace', !!sc.conflict.clearMode, sc.conflict.existingSha256 || '', sc.conflict.existingExists, sc.conflict);
 };
 document.getElementById('btnConflictCancel').onclick = () => {
   const sc = getKbScope(getKbScopeKey(currentWorktree()));

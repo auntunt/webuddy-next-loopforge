@@ -854,11 +854,13 @@ func NewServer(svc *Service) http.Handler {
 				if info, err := os.Lstat(filepath.Join(wtPath, name)); err == nil && info.Mode().IsRegular() {
 					if name == ".webuddy/context.md" {
 						st, warn := EvaluateWorktreeContextForLaunch(c.Request.Context(), svc, wtPath, wtProjectID)
-						if st != nil && !st.SafeToAutoReference {
+						if st != nil {
 							contextStale = st
-							contextWarning = warn
-							contextSkipped = true
-							continue
+							if !st.SafeToAutoReference {
+								contextWarning = warn
+								contextSkipped = true
+								continue
+							}
 						}
 					}
 					body.Prompt = "请先阅读工作区 " + name + "，按交接内容继续执行当前任务并验证结果。"
@@ -876,9 +878,11 @@ func NewServer(svc *Service) http.Handler {
 			return
 		}
 		resp := gin.H{"ok": true, "session": sess}
+		if contextStale != nil {
+			resp["contextStale"] = contextStale
+		}
 		if contextSkipped {
 			resp["contextSkipped"] = true
-			resp["contextStale"] = contextStale
 			resp["contextWarning"] = contextWarning
 		}
 		c.JSON(http.StatusOK, resp)
