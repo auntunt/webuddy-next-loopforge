@@ -330,15 +330,21 @@ func VerifyWorktreeIdentity(ctx context.Context, wt *WorktreeEntry) error {
 	if err != nil || !st.IsDir() {
 		return fmt.Errorf("worktree directory missing: %s", wtPath)
 	}
+	hasExpectedRepo := strings.TrimSpace(wt.GitCommonDir) != "" || strings.TrimSpace(wt.RepoPath) != ""
+	if !hasExpectedRepo {
+		return nil
+	}
 	actualCommon, err := canonicalGitCommonDir(ctx, wtPath)
 	if err != nil || actualCommon == "" {
 		return fmt.Errorf("worktree %s is not a valid git worktree: %w", wtPath, err)
 	}
 	expectedCommon := strings.TrimSpace(wt.GitCommonDir)
 	if expectedCommon == "" && strings.TrimSpace(wt.RepoPath) != "" {
-		if c, cErr := canonicalGitCommonDir(ctx, wt.RepoPath); cErr == nil {
-			expectedCommon = c
+		c, cErr := canonicalGitCommonDir(ctx, wt.RepoPath)
+		if cErr != nil || c == "" {
+			return fmt.Errorf("worktree repo %s is not a valid git repository: %w", wt.RepoPath, cErr)
 		}
+		expectedCommon = c
 	}
 	if expectedCommon != "" && canonicalPath(expectedCommon) != actualCommon {
 		return fmt.Errorf("工作区 Git 来源不匹配（当前目录属于 %s，登记仓库为 %s），已中止操作以防跨仓库错写", actualCommon, expectedCommon)

@@ -1026,6 +1026,10 @@ func NewServer(svc *Service) http.Handler {
 			req.InjectSessionID = req.SessionID
 		}
 
+		if _, _, _, err := resolveContextTarget(svc.Worktrees, svc.PTYs, req.MaterializeContextRequest); errors.Is(err, ErrSessionWorktreeMismatch) {
+			c.JSON(http.StatusConflict, gin.H{"ok": false, "error": err.Error(), "code": "session_worktree_mismatch", "fileModified": false})
+			return
+		}
 		if req.WorktreeID != "" && svc.Worktrees != nil {
 			if wt, ok := svc.Worktrees.Get(req.WorktreeID); ok {
 				if err := VerifyWorktreeIdentity(c.Request.Context(), wt); err != nil {
