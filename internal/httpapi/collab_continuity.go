@@ -32,6 +32,23 @@ func (h *collabHandlers) actorUserID(c *gin.Context) int64 {
 	return 0
 }
 
+func lookupUserIDByNameIn(store *repo.Store, name string) int64 {
+	want := strings.TrimSpace(name)
+	if want == "" || store == nil {
+		return 0
+	}
+	if u, ok := store.UserByLoginName(want); ok {
+		return u.ID
+	}
+	for _, u := range store.Users() {
+		if strings.EqualFold(strings.TrimSpace(u.LoginName), want) ||
+			(strings.TrimSpace(u.ChineseName) != "" && strings.EqualFold(strings.TrimSpace(u.ChineseName), want)) {
+			return u.ID
+		}
+	}
+	return 0
+}
+
 func (h *collabHandlers) isProjectOwnerOrAdmin(c *gin.Context, projectID string) bool {
 	if !authRequired() || h.isPlatformAdmin(c.Request) {
 		return true
@@ -438,6 +455,37 @@ func (h *collabHandlers) enrichTopicDetail(c *gin.Context, t domain.CollabTopic,
 				qs[i].Status = "closed"
 			}
 		}
+	}
+	var viewerUser domain.User
+	var hasViewerUser bool
+	viewerUID := int64(0)
+	if c != nil {
+		if u, ok := h.requestUser(c.Request, true); ok && u != nil {
+			viewerUser = u.ToDomain()
+			viewerUID = u.ID
+			hasViewerUser = true
+		}
+	}
+	for i := range qs {
+		if qs[i].AssigneeUserID == 0 && strings.TrimSpace(qs[i].Assignee) != "" {
+			qs[i].AssigneeUserID = lookupUserIDByNameIn(h.repo, qs[i].Assignee)
+		}
+		forMe := false
+		if !authRequired() || !hasViewerUser || viewerUID == 0 {
+			forMe = true
+		} else if qs[i].AssigneeUserID > 0 {
+			forMe = qs[i].AssigneeUserID == viewerUID
+		} else if strings.TrimSpace(qs[i].Assignee) != "" {
+			want := strings.TrimSpace(qs[i].Assignee)
+			forMe = strings.EqualFold(want, strings.TrimSpace(viewerUser.LoginName)) ||
+				(strings.TrimSpace(viewerUser.ChineseName) != "" && strings.EqualFold(want, strings.TrimSpace(viewerUser.ChineseName)))
+		} else if len(qs[i].AllowedUserIDs) > 0 {
+			forMe = slices.Contains(qs[i].AllowedUserIDs, viewerUID)
+		} else {
+			forMe = true
+		}
+		val := forMe
+		qs[i].ForMe = &val
 	}
 	resp["questions"] = qs
 	rules, conflicts := h.resolveEffectiveRules(t, "", 5)
@@ -2706,6 +2754,7 @@ func (h *collabHandlers) replyQuestion(c *gin.Context) {
 		q.Status = "replied"
 		q.Reply = reply
 		q.RepliedBy = actor
+		q.RepliedByUserID = actorUID
 		q.RepliedAt = now.Format(time.RFC3339)
 		q.ReplyRequestID = reqID
 		q.CommandID = cmdID
@@ -4278,18 +4327,20 @@ func (h *collabHandlers) ingestLoopEvent(c *gin.Context) {
 				break
 			}
 			if !qExists {
+				qAssignee := nonEmptyStr(strings.TrimSpace(in.Assignee), nonEmptyStr(fresh.UpdatedBy, fresh.CreatedBy))
 				q := domain.CollabBlockingQuestion{
-					EventID:    in.EventID,
-					QuestionID: qid,
-					RunID:      in.RunID,
-					LeaseID:    in.LeaseID,
-					Round:      round,
-					Reason:     nonEmptyStr(in.Reason, "decision_required"),
-					Prompt:     strings.TrimSpace(in.Question),
-					Options:    in.Options,
-					Impact:     strings.TrimSpace(in.Impact),
-					Assignee:   nonEmptyStr(strings.TrimSpace(in.Assignee), nonEmptyStr(fresh.UpdatedBy, fresh.CreatedBy)),
-					Status:     "open",
+					EventID:        in.EventID,
+					QuestionID:     qid,
+					RunID:          in.RunID,
+					LeaseID:        in.LeaseID,
+					Round:          round,
+					Reason:         nonEmptyStr(in.Reason, "decision_required"),
+					Prompt:         strings.TrimSpace(in.Question),
+					Options:        in.Options,
+					Impact:         strings.TrimSpace(in.Impact),
+					Assignee:       qAssignee,
+					AssigneeUserID: lookupUserIDByNameIn(tx, qAssignee),
+					Status:         "open",
 				}
 				raw, _ := json.Marshal(q)
 				if _, err := tx.CreateCollabEntry(domain.CollabEntry{

@@ -11,8 +11,8 @@ import {
   Play,
   Square,
 } from 'lucide-react';
-import type { BackgroundSummary } from '../lib/backgroundState';
-import type { RemoteSnapshot, RunnerStatus, WorktreeStatus } from '../lib/types';
+import { waitingLoopOwnerHint, type BackgroundSummary } from '../lib/backgroundState';
+import type { PendingCollabLoop, RemoteSnapshot, RunnerStatus, WorktreeStatus } from '../lib/types';
 
 interface SidebarProps {
   collapsed: boolean;
@@ -30,6 +30,7 @@ interface SidebarProps {
   onRefresh: () => void;
   onOpenPalette: () => void;
   onManageLoops: () => void;
+  onOpenLoopLink?: (loop: PendingCollabLoop) => void;
   onOpenDelivery: (item: { title: string; ticketId?: string; projectId?: string; status?: string; collabTopicId?: string }) => void;
   onEjectItem: (item: { title: string; reviewId?: string; ticketId?: string; projectId?: string; repoPath?: string }) => void;
   onSwitchView: (v: 'tui' | 'distill') => void;
@@ -210,7 +211,8 @@ export function Sidebar(props: SidebarProps) {
                   <button
                     key={lp.id}
                     type="button"
-                    onClick={props.onManageLoops}
+                    onClick={() => (lp.status === 'waiting_human' && props.onOpenLoopLink ? props.onOpenLoopLink(lp) : props.onManageLoops())}
+                    title={lp.status === 'waiting_human' ? '在网页端直达此确认问题' : '管理后台任务'}
                     className="flex w-full flex-col rounded-md border border-[var(--border)] bg-[var(--background)] px-2 py-1.5 text-left transition hover:bg-[var(--sidebar-row-hover)]"
                   >
                     <div className="flex items-center justify-between gap-1">
@@ -218,12 +220,13 @@ export function Sidebar(props: SidebarProps) {
                         {lp.topicTitle || lp.topicId}
                       </span>
                       <span className="shrink-0 rounded bg-[var(--muted)] px-1 py-0.5 text-[9.5px] text-[var(--foreground)]">
-                        {lp.status === 'waiting_human' ? '待答复' : '执行中'}
+                        {lp.status === 'waiting_human' ? (lp.forMe === false ? '等同事确认' : '等你确认') : '执行中'}
                       </span>
                     </div>
                     <div className="mt-0.5 truncate text-[10px] text-[var(--sidebar-muted)]">
-                      第 {Math.max(1, lp.round || 1)} 轮
-                      {lp.projectName ? ` · ${lp.projectName}` : ''}
+                      {lp.status === 'waiting_human'
+                        ? waitingLoopOwnerHint(lp)
+                        : `第 ${Math.max(1, lp.round || 1)} 轮${lp.projectName ? ` · ${lp.projectName}` : ''}`}
                     </div>
                   </button>
                 ))}

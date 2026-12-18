@@ -8,7 +8,7 @@ import { TasteGraphView } from './components/TasteGraphView';
 import { CommandPalette, type PaletteCommand } from './components/CommandPalette';
 import { ContextClearModal, ContextConflictModal, ManualTasteModal, NewWorktreeModal, RemoveWorktreeModal, ReusedDaemonQuitModal, SettingsModal } from './components/Modals';
 import { ApiError, companionApi } from './lib/api';
-import { buildDeliveryURL, deriveBackgroundSummary } from './lib/backgroundState';
+import { buildDeliveryURL, buildLoopQuestionURL, deriveBackgroundSummary } from './lib/backgroundState';
 import {
   applyFilteredKBLoad,
   applyMaterializeMissingError,
@@ -184,9 +184,15 @@ export default function App() {
     setReusedQuitOpen(true);
   }, [refreshBridgeStatus, refreshPendingLoops]);
 
-  const openCollabWeb = useCallback(() => {
-    const url = stateData?.config?.serverUrl;
-    if (url) void window.go?.main?.App?.OpenExternalURL?.(url);
+  const openCollabWeb = useCallback((loop?: PendingCollabLoop) => {
+    const base = stateData?.config?.serverUrl;
+    if (!base) return;
+    const url = loop ? buildLoopQuestionURL(base, loop) : base;
+    if (window.go?.main?.App?.OpenExternalURL) {
+      void window.go.main.App.OpenExternalURL(url);
+    } else {
+      window.open(url, '_blank', 'noopener,noreferrer');
+    }
   }, [stateData?.config?.serverUrl]);
 
   const loadState = useCallback(async () => {
@@ -973,6 +979,7 @@ export default function App() {
         }}
         onOpenPalette={() => setPaletteOpen(true)}
         onManageLoops={() => void openTaskModal('manage')}
+        onOpenLoopLink={openCollabWeb}
         onOpenDelivery={item => {
           const url = buildDeliveryURL(stateData?.config?.serverUrl, item);
           if (!url) {
@@ -1309,10 +1316,7 @@ export default function App() {
             setCancelingTopicId('');
           }
         }}
-        onOpenCollabWeb={() => {
-          const url = stateData?.config?.serverUrl;
-          if (url) void window.go?.main?.App?.OpenExternalURL?.(url);
-        }}
+        onOpenCollabWeb={openCollabWeb}
         onConfirmQuitWindow={async () => {
           setQuitBusy(true);
           try {

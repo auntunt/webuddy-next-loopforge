@@ -3,6 +3,7 @@ package httpapi
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -166,5 +167,179 @@ func TestCollabRetestCbd65fefP1ADeviceOwnershipAndDraftTopic(t *testing.T) {
 	}
 	if created.DocMarkdown != "请按团队规则导出本周订单，保留表头。" {
 		t.Fatalf("expected initial docMarkdown preserved, got %q", created.DocMarkdown)
+	}
+}
+
+
+func TestCollabRetestCbd65fefP2AQuestionOwnership(t *testing.T) {
+	t.Setenv("AGENTFLOW_AUTH_REQUIRED", "1")
+	t.Setenv("AGENTFLOW_SESSION_SECRET", "retest-cbd65fef-p2a-secret")
+	t.Setenv("WEBUDDY_SIGNUP_ENABLED", "1")
+	t.Setenv("WEBUDDY_DATA_DIR", t.TempDir())
+	t.Setenv("WEBUDDY_TEAM_KB_DIR", t.TempDir())
+	t.Setenv("AGENTFLOW_MCP_V2_STORE", filepath.Join(t.TempDir(), "mcp_v2.json"))
+	t.Setenv("WEBUDDY_COMPANION_HOME", t.TempDir())
+
+	origTenant := defaultTenantStore
+	defaultTenantStore = &tenantStore{path: filepath.Join(t.TempDir(), "tenants.json")}
+	t.Cleanup(func() { defaultTenantStore = origTenant })
+	origKB := defaultSharedKBStore
+	defaultSharedKBStore = &sharedKBStore{path: filepath.Join(t.TempDir(), "shared_kb.json")}
+	t.Cleanup(func() { defaultSharedKBStore = origKB })
+	origMCP := defaultMCPv2Store
+	defaultMCPv2Store = &sharedContextStore{entries: map[string]sharedContextEntry{}}
+	t.Cleanup(func() { defaultMCPv2Store = origMCP })
+
+	store, err := repo.OpenTest()
+	if err != nil {
+		t.Fatalf("OpenTest: %v", err)
+	}
+	t.Cleanup(func() { store.Close() })
+
+	srv := NewWithNotifications(store, engine.New(store, runtime.NewManager(filepath.Join(t.TempDir(), "ws"))), tracker.NewService(), "", "", notification.New(store))
+
+	regIdx := 0
+	reg := func(login, name string) (domain.User, *http.Cookie) {
+		regIdx++
+		b, _ := json.Marshal(map[string]any{"login": login, "password": "test-password-12345", "name": name})
+		req := httptest.NewRequest(http.MethodPost, "http://example.com/api/auth/register", bytes.NewReader(b))
+		req.RemoteAddr = fmt.Sprintf("10.99.0.%d:12345", regIdx)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", "http://example.com")
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, req)
+		if w.Code != 200 {
+			t.Fatalf("register %s: %d %s", login, w.Code, w.Body.String())
+		}
+		var out struct {
+			User domain.User `json:"user"`
+		}
+		_ = json.Unmarshal(w.Body.Bytes(), &out)
+		for _, ck := range w.Result().Cookies() {
+			if ck.Name == authCookieName {
+				return out.User, ck
+			}
+		}
+		t.Fatalf("missing cookie for %s", login)
+		return domain.User{}, nil
+	}
+
+	uAlice, ckAlice := reg("alice", "甲")
+	uBob, ckBob := reg("bob", "乙")
+	_ = store.PutProject(domain.Project{
+		ID: "proj-p", Name: "P", OwnerID: uAlice.ID, Members: []domain.ProjectMember{{UserID: uBob.ID, Role: "writer"}},
+		CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
+	})
+	_, _ = store.CreateCollabTopic(domain.CollabTopic{
+		ID: "ct-p2a", ProjectID: "proj-p", Title: "确认归属", Status: "active",
+		ActiveRound: 1, CreatedBy: uAlice.LoginName, UpdatedBy: uAlice.LoginName,
+	})
+	qMeta, _ := json.Marshal(domain.CollabBlockingQuestion{
+		QuestionID: "q-p2a-1", Round: 1, Prompt: "导出包含周末吗？", Assignee: uAlice.LoginName, Status: "open",
+	})
+	_, _ = store.CreateCollabEntry(domain.CollabEntry{
+		ID: "ce-q-1", TopicID: "ct-p2a", Kind: "comment", Stance: "question", AuthorKind: "ai", MetaJSON: string(qMeta),
+	})
+
+	getDetail := func(ck *http.Cookie) map[string]any {
+		req := httptest.NewRequest(http.MethodGet, "http://example.com/api/collab/topics/ct-p2a", nil)
+		req.AddCookie(ck)
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, req)
+		if w.Code != 200 {
+			t.Fatalf("GET detail: %d %s", w.Code, w.Body.String())
+		}
+		var out map[string]any
+		_ = json.Unmarshal(w.Body.Bytes(), &out)
+		return out
+	}
+
+	dAlice := getDetail(ckAlice)
+	qAlice := dAlice["questions"].([]any)[0].(map[string]any)
+	if qAlice["forMe"] != true || int64(qAlice["assigneeUserId"].(float64)) != uAlice.ID {
+		t.Fatalf("expected Alice forMe=true & assigneeUserId=%d, got %+v", uAlice.ID, qAlice)
+	}
+
+	dBob := getDetail(ckBob)
+	qBob := dBob["questions"].([]any)[0].(map[string]any)
+	if qBob["forMe"] != false || int64(qBob["assigneeUserId"].(float64)) != uAlice.ID {
+		t.Fatalf("expected Bob forMe=false & assigneeUserId=%d, got %+v", uAlice.ID, qBob)
+	}
+
+	// Bob proxy-replies -> RepliedByUserID must record uBob.ID
+	repBody, _ := json.Marshal(map[string]any{"reply": "包含周末", "requestId": "rep-bob-1"})
+	reqRep := httptest.NewRequest(http.MethodPost, "http://example.com/api/collab/topics/ct-p2a/questions/q-p2a-1/reply", bytes.NewReader(repBody))
+	reqRep.AddCookie(ckBob)
+	reqRep.Header.Set("Content-Type", "application/json")
+	reqRep.Header.Set("Origin", "http://example.com")
+	wRep := httptest.NewRecorder()
+	srv.ServeHTTP(wRep, reqRep)
+	if wRep.Code != http.StatusOK && wRep.Code != http.StatusCreated {
+		t.Fatalf("POST reply: %d %s", wRep.Code, wRep.Body.String())
+	}
+	dAfter := getDetail(ckBob)
+	qAfter := dAfter["questions"].([]any)[0].(map[string]any)
+	if int64(qAfter["repliedByUserId"].(float64)) != uBob.ID {
+		t.Fatalf("expected repliedByUserId=%d, got %+v", uBob.ID, qAfter)
+	}
+
+	// Verify loop-events ingestion on SQLite with lookupUserIDByNameIn(tx, ...) does NOT deadlock tx pool.
+	runEv, _ := store.CreateCollabDispatchRun(domain.CollabDispatchRun{
+		ID: "run-p2a-ingest", TopicID: "ct-p2a", RequestID: "req-p2a-ingest", Round: 1,
+		TargetDevice: "dev-alice", TargetDeviceName: "Alice Mac", Status: "running",
+		CreatedBy: uAlice.LoginName, CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
+	})
+	tokReqBody, _ := json.Marshal(map[string]any{"name": "p2a-ingest-dev", "expiresInDays": 1})
+	tokReq := httptest.NewRequest(http.MethodPost, "http://example.com/api/auth/tokens", bytes.NewReader(tokReqBody))
+	tokReq.AddCookie(ckAlice)
+	tokReq.Header.Set("Content-Type", "application/json")
+	tokReq.Header.Set("Origin", "http://example.com")
+	tokW := httptest.NewRecorder()
+	srv.ServeHTTP(tokW, tokReq)
+	var tokOut struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(tokW.Body.Bytes(), &tokOut)
+	if tokOut.Token == "" {
+		t.Fatalf("failed to create PAT token: %d %s", tokW.Code, tokW.Body.String())
+	}
+
+	evBody, _ := json.Marshal(map[string]any{
+		"eventId":    "ev-p2a-q2",
+		"runId":      runEv.ID,
+		"round":      1,
+		"kind":       "question",
+		"status":     "waiting_human",
+		"questionId": "q-p2a-2",
+		"question":   "是否同时导出明细表？",
+		"assignee":   uAlice.LoginName,
+		"tool":       "claude",
+	})
+	evCh := make(chan int, 1)
+	go func() {
+		reqEv := httptest.NewRequest(http.MethodPost, "http://example.com/api/collab/topics/ct-p2a/loop-events", bytes.NewReader(evBody))
+		reqEv.Header.Set("Authorization", "Bearer "+tokOut.Token)
+		reqEv.Header.Set("Content-Type", "application/json")
+		wEv := httptest.NewRecorder()
+		srv.ServeHTTP(wEv, reqEv)
+		evCh <- wEv.Code
+	}()
+	select {
+	case code := <-evCh:
+		if code != 200 {
+			t.Fatalf("POST loop-events expected 200, got %d", code)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("POST loop-events timed out (SQLite transaction deadlock)")
+	}
+	dIngestedA := getDetail(ckAlice)
+	q2Alice := dIngestedA["questions"].([]any)[1].(map[string]any)
+	if q2Alice["questionId"] != "q-p2a-2" || q2Alice["forMe"] != true || int64(q2Alice["assigneeUserId"].(float64)) != uAlice.ID {
+		t.Fatalf("expected Alice q-p2a-2 forMe=true & assigneeUserId=%d, got %+v", uAlice.ID, q2Alice)
+	}
+	dIngestedB := getDetail(ckBob)
+	q2Bob := dIngestedB["questions"].([]any)[1].(map[string]any)
+	if q2Bob["forMe"] != false || int64(q2Bob["assigneeUserId"].(float64)) != uAlice.ID {
+		t.Fatalf("expected Bob q-p2a-2 forMe=false & assigneeUserId=%d, got %+v", uAlice.ID, q2Bob)
 	}
 }

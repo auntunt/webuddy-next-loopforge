@@ -117,7 +117,7 @@ function makeEnv({
     navigator: {clipboard: {writeText: async () => {}}},
   });
   vm.runInContext(source, ctx);
-  const exports = vm.runInContext('({collabUI, collabStageHomeDraft, collabReadHomeDraft, collabDeriveDraftTitle, collabRender, collabProgress, collabRenderProgress})', ctx);
+  const exports = vm.runInContext('({collabUI, collabStageHomeDraft, collabReadHomeDraft, collabDeriveDraftTitle, collabRender, collabProgress, collabRenderProgress, collabRefreshCards, collabSyncServerTopic})', ctx);
   if (detail) {
     exports.collabUI.detail = detail;
     exports.collabRender();
@@ -180,4 +180,135 @@ test('P1-A: peer-only online device renders #ctStart as 请同事接手 without 
   await btn.onclick();
   assert.equal(apiCalls.some(c => c.path.endsWith('/dispatch')), false, 'must NOT fire failing /dispatch when only peer has device');
   assert.equal(nodes.get('#ctDevicePicker').hidden, false);
+});
+
+
+test('P2-A: collaborator sees 等 甲 确认 and hides proxy prompt after reply; accepted V2 renders 验收记录', () => {
+  const {exports, nodes} = makeEnv({
+    user: {id: 2, loginName: 'bob', chineseName: '乙'},
+    detail: {
+      topic: {id: 'ct_p2a', title: '订单导出', projectId: 'proj-p', status: 'active', activeRound: 1, updatedBy: 'alice', createdBy: 'alice', updatedAt: '2026-12-18T00:00:00Z', contextVersion: 1},
+      entries: [],
+      sources: [],
+      commands: [],
+      questions: [{questionId: 'q1', round: 1, prompt: '是否保留表头？', assignee: 'alice', assigneeUserId: 1, forMe: false, status: 'open'}],
+      availableDevices: [],
+    },
+  });
+  const p = exports.collabProgress({
+    topic: {id: 'ct_p2a', status: 'active', activeRound: 1, updatedBy: 'alice', createdBy: 'alice'},
+    entries: [],
+    questions: [{questionId: 'q1', round: 1, prompt: '是否保留表头？', assignee: 'alice', assigneeUserId: 1, forMe: false, status: 'open'}],
+    commands: [],
+  });
+  assert.equal(p.status, '等 alice 确认');
+  assert.equal(p.primaryAction, '代答并继续');
+  assert.doesNotMatch(nodes.get('#ctQuestions')._html, /需要你决定|需要你补充/);
+  assert.match(nodes.get('#ctQuestions')._html, /等 alice 确认（你可代答）/);
+
+  // Once replied: NEVER render "你也可直接代答并继续"
+  const envReplied = makeEnv({
+    user: {id: 3, loginName: 'carol', chineseName: '丙'},
+    detail: {
+      topic: {id: 'ct_p2a2', title: '订单导出', projectId: 'proj-p', status: 'active', activeRound: 1, updatedBy: 'alice', createdBy: 'alice', updatedAt: '2026-12-18T00:00:00Z', contextVersion: 1},
+      entries: [],
+      sources: [],
+      commands: [],
+      questions: [{questionId: 'q1', round: 1, prompt: '是否保留表头？', assignee: 'alice', assigneeUserId: 1, forMe: false, status: 'replied', reply: '保留', repliedBy: 'bob'}],
+      availableDevices: [],
+    },
+  });
+  assert.doesNotMatch(envReplied.nodes.get('#ctQuestions')._html, /你也可直接代答并继续/);
+  assert.match(envReplied.nodes.get('#ctQuestions')._html, /已由 bob 回答 · 等待执行设备接收/);
+
+  // Accepted V2 receipt (topic resolved, no next stage) uses <h3>验收记录</h3>, NOT <h3>需要你看</h3>
+  const envAccepted = makeEnv({
+    user: {id: 1, loginName: 'alice', chineseName: '甲'},
+    detail: {
+      topic: {id: 'ct_p2a3', title: '订单导出', projectId: 'proj-p', status: 'resolved', activeRound: 2, updatedBy: 'alice', createdBy: 'alice', updatedAt: '2026-12-18T00:00:00Z', contextVersion: 2},
+      entries: [],
+      sources: [],
+      commands: [],
+      questions: [],
+      sheet: {
+        deliveryStage: 'business_accepted',
+        nextGap: 'V2 已完成业务验收并结束交付',
+        currentCandidate: {id: 'dc2', versionLabel: 'V2', latestStage: 'business_accepted', verificationStatus: 'passed', evidenceSummary: '全部通过'},
+      },
+      availableDevices: [],
+    },
+  });
+  assert.match(envAccepted.nodes.get('#ctResult')._html, /<h3>验收记录<\/h3>/);
+  assert.doesNotMatch(envAccepted.nodes.get('#ctResult')._html, /<h3>需要你看<\/h3>/);
+});
+
+test('P2-B: offline queued task blocks #ctStart and suppresses duplicate #ctProgress button when switchable', async () => {
+  // 1. Offline without backup device -> #ctStart blocked, 等原电脑恢复，已保存
+  const envNoAlt = makeEnv({
+    detail: {
+      topic: {id: 'ct_off1', title: '离线排队', projectId: 'proj-p', status: 'active', activeRound: 1, executorDeviceId: 'dev_a', executorDeviceName: '甲的 Mac', updatedAt: '2026-12-18T00:00:00Z', contextVersion: 1},
+      entries: [],
+      sources: [],
+      commands: [{id: 'cmd1', kind: 'start', status: 'queued', targetDeviceId: 'dev_a', targetRound: 1}],
+      questions: [],
+      run: {id: 'run1', round: 1, status: 'queued_for_device', targetDevice: 'dev_a', targetDeviceName: '甲的 Mac'},
+      executorDevice: {id: 'dev_a', name: '甲的 Mac', status: 'offline'},
+      availableDevices: [],
+      canHandoff: true,
+    },
+  });
+  assert.equal(envNoAlt.nodes.get('#ctStart').hidden, true);
+  assert.equal(envNoAlt.nodes.get('#ctStart').dataset.queuedBlocked, '1');
+  assert.match(envNoAlt.nodes.get('#ctProgress')._html, /等原电脑恢复，已保存/);
+  await envNoAlt.nodes.get('#ctStart').onclick();
+  assert.equal(envNoAlt.apiCalls.length, 0, 'offline queued task must block duplicate /dispatch');
+
+  // 2. Offline WITH switchable backup device -> single 转交并继续 button (NO duplicate 切换设备 button in #ctProgress)
+  const envWithAlt = makeEnv({
+    detail: {
+      topic: {id: 'ct_off2', title: '离线转交', projectId: 'proj-p', status: 'active', activeRound: 1, executorDeviceId: 'dev_a', executorDeviceName: '甲的 Mac', updatedAt: '2026-12-18T00:00:00Z', contextVersion: 1},
+      entries: [],
+      sources: [],
+      commands: [{id: 'cmd1', kind: 'start', status: 'queued', targetDeviceId: 'dev_a', targetRound: 1}],
+      questions: [],
+      run: {id: 'run1', round: 1, status: 'queued', targetDevice: 'dev_a', targetDeviceName: '甲的 Mac'},
+      executorDevice: {id: 'dev_a', name: '甲的 Mac', status: 'offline'},
+      availableDevices: [{id: 'dev_b', name: '备用 Mac', status: 'online', tools: ['codex']}],
+      canHandoff: true,
+    },
+  });
+  assert.doesNotMatch(envWithAlt.nodes.get('#ctProgress')._html, /data-primary-action="switch-device"/);
+  assert.match(envWithAlt.nodes.get('#ctDevicePicker')._html, /转交并继续/);
+});
+
+test('P2-C: delayed round-1 cancelled poll does not revert round-2 queued state', async () => {
+  const {exports, nodes} = makeEnv({
+    detail: {
+      topic: {id: 'ct_lag', title: '防回退', projectId: 'proj-p', status: 'active', activeRound: 2, executorDeviceId: 'dev_a', executorDeviceName: '甲的 Mac', updatedAt: '2026-12-18T00:05:00Z', contextVersion: 2},
+      entries: [],
+      sources: [],
+      commands: [{id: 'cmd2', kind: 'start', status: 'queued', targetDeviceId: 'dev_a', targetRound: 2}],
+      questions: [],
+      run: {id: 'run2', round: 2, status: 'queued', targetDevice: 'dev_a', targetDeviceName: '甲的 Mac'},
+      availableDevices: [{id: 'dev_a', name: '甲的 Mac', status: 'online'}],
+    },
+    apiOverride: async (m, p) => {
+      if (m === 'GET' && String(p).startsWith('/api/collab/topics/ct_lag')) {
+        return {
+          topic: {id: 'ct_lag', title: '防回退', projectId: 'proj-p', status: 'active', activeRound: 1, executorDeviceId: 'dev_a', executorDeviceName: '甲的 Mac', updatedAt: '2026-12-18T00:01:00Z', contextVersion: 1},
+          entries: [],
+          sources: [],
+          commands: [],
+          questions: [],
+          run: {id: 'run1', round: 1, status: 'cancelled', summary: '第 1 轮已取消'},
+        };
+      }
+      return {};
+    },
+  });
+  exports.collabUI.stopPoll = () => {};
+  const outcome = await exports.collabRefreshCards('ct_lag', true);
+  assert.equal(outcome, 'stale');
+  assert.equal(nodes.get('#ctStart').hidden, true);
+  assert.match(nodes.get('#ctProgress')._html, /第 2 轮已排队/);
 });

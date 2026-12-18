@@ -826,6 +826,7 @@ async function collabSave(t) {
   if (!draft || !collabDirty(draft, t)) return;
   const payload = collabDraftPayload(draft);
   let saved;
+  collabBumpRefresh();
   try {
     saved = await api(collabURL(t.id), {method:'PUT', body:JSON.stringify(payload)});
   } catch (err) {
@@ -878,7 +879,20 @@ function collabLinkedTopic() {
 function collabLinkedFocus() {
   const fromHash = collabHashQuery().get('focus');
   if (fromHash) return fromHash;
-  try { return new URL(location.href).searchParams.get('focus') || ''; } catch (_) { return ''; }
+  try {
+    const f = new URL(location.href).searchParams.get('focus');
+    if (f) return f;
+  } catch (_) {}
+  return collabLinkedQuestion() ? 'questions' : '';
+}
+function collabLinkedQuestion() {
+  const fromHash = collabHashQuery().get('question');
+  if (fromHash) return fromHash;
+  try { return new URL(location.href).searchParams.get('question') || ''; } catch (_) { return ''; }
+}
+function collabBumpRefresh() {
+  collabUI.refresh = null;
+  collabUI.refreshSeq = (collabUI.refreshSeq || 0) + 1;
 }
 function collabLinkedPrompt() {
   const fromHash = collabHashQuery().get('prompt');
@@ -956,8 +970,12 @@ function collabApplyFocus(focus) {
   if (!f || typeof $ !== 'function') return;
   if (f === 'questions') {
     const q = $('#ctQuestions');
-    q?.querySelector?.('textarea')?.focus?.();
-    q?.scrollIntoView?.({ block: 'nearest' });
+    const qid = collabLinkedQuestion();
+    const target = qid && typeof CSS !== 'undefined' && CSS.escape
+      ? q?.querySelector?.(`[data-question="${CSS.escape(qid)}"]`)
+      : null;
+    (target?.querySelector?.('textarea') || q?.querySelector?.('textarea'))?.focus?.();
+    (target || q)?.scrollIntoView?.({ block: 'nearest' });
   } else if (f === 'result') {
     const r = $('#ctResult');
     r?.focus?.();
@@ -1637,9 +1655,12 @@ function collabSyncServerTopic(current, rawFresh) {
   if (!topicId) return 'none';
   const isFullFresh = collabIsFullTopicSnapshot(rawFresh);
   const freshTopic = collabNormalizeTopicSnapshot(rawFresh);
+  const curRound = Number(current.topic.activeRound || 0);
+  const freshRound = Number(freshTopic.activeRound || 0);
+  if (curRound > 0 && freshRound > 0 && freshRound < curRound) return 'stale';
   const curCV = Number(current.topic.contextVersion || 0);
   const freshCV = Number(freshTopic.contextVersion || 0);
-  if (curCV > 0 && freshCV > 0 && freshCV < curCV) return 'stale';
+  if (curCV > 0 && freshCV > 0 && freshCV < curCV && freshRound <= curRound) return 'stale';
   if (current.topic.updatedAt && freshTopic.updatedAt) {
     const curTS = Date.parse(current.topic.updatedAt);
     const freshTS = Date.parse(freshTopic.updatedAt);
@@ -1746,15 +1767,23 @@ function collabSyncTopicNavMeta(topic) {
 async function collabRefreshCards(topicId, background = false) {
   const current = collabUI.detail;
   if (current?.topic.id !== topicId) return false;
+  const refreshSeq = collabUI.refreshSeq || 0;
   const request = collabUI.refresh = {};
   const fresh = await collabFetch(topicId, true);
-  if (current !== collabUI.detail || request !== collabUI.refresh ||
+  if (current !== collabUI.detail || request !== collabUI.refresh || refreshSeq !== (collabUI.refreshSeq || 0) ||
       (background && (document.hidden || !collabUI.stopPoll))) return 'superseded';
+  const curMaxRound = Math.max(Number(current.topic?.activeRound || 0), Number(current.run?.round || 0));
+  const freshMaxRound = Math.max(Number(fresh.topic?.activeRound || 0), Number(fresh.run?.round || 0));
+  if (curMaxRound > 0 && freshMaxRound > 0 && freshMaxRound < curMaxRound) return 'stale';
+  const curRunRound = Number(current.run?.round || 0);
+  const freshRunRound = Number(fresh.run?.round || 0);
+  if (curRunRound > 0 && freshRunRound > 0 && freshRunRound < curRunRound) return 'stale';
   // Sync newer server topic when there is no unsaved local doc draft; preserve
   // dirty drafts and surface real conflicts instead of silently mixing versions.
   const topicSync = fresh.topic ? collabSyncServerTopic(current, fresh.topic) : 'none';
+  if (topicSync === 'stale') return 'stale';
   const wasSyncPending = !!current.reopenSyncPending;
-  if (fresh.topic && topicSync !== 'stale') current.reopenSyncPending = false;
+  if (fresh.topic) current.reopenSyncPending = false;
   if (fresh.sheet) current.sheet = fresh.sheet;
   if (!fresh.summaryUnavailable) current.run = fresh.run;
   if (fresh.commands) current.commands = fresh.commands;
@@ -1943,6 +1972,7 @@ function collabRequestId() {
   return crypto.randomUUID?.() || Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-');
 }
 function collabPost(id, path, payload) {
+  collabBumpRefresh();
   return api(collabURL(id) + path, {method:'POST', body:JSON.stringify(payload)});
 }
 function collabPrompt({topic:t, entries, sources, rules}) {
@@ -2005,6 +2035,7 @@ function collabLoopActive(loop) {
   return ['queued','running','verifying'].includes(loop?.status);
 }
 async function collabStart(t, overrideDeviceId = '') {
+  collabBumpRefresh();
   const start = $('#ctStart'), save = $('#ctSave'), tool = $('#ctTool').value;
   if (start.dataset?.busy === '1') return;
   const curDetail = collabUI.detail?.topic === t ? collabUI.detail : null;
@@ -2045,7 +2076,7 @@ async function collabStart(t, overrideDeviceId = '') {
     const detail = collabUI.detail;
     const availList = Array.isArray(detail.availableDevices) ? detail.availableDevices : [];
     const peerCands = (detail.takeoverCandidates || []).filter(u => u && u.hasOnlineDevice);
-    if (!overrideDeviceId && detail.canHandoff === true && availList.length === 0 && (peerCands.length > 0 || start.dataset?.peerTakeover === '1' || start.dataset?.noDevice === '1')) {
+    if (!overrideDeviceId && !t.executorDeviceId && detail.canHandoff === true && availList.length === 0 && (peerCands.length > 0 || start.dataset?.peerTakeover === '1' || start.dataset?.noDevice === '1')) {
       detail.devicePrompt = {
         code: 'no_available_device',
         message: peerCands.length > 0
@@ -2295,6 +2326,17 @@ function collabOfflineSwitchState(d, targetDeviceId) {
   );
   return {executorOffline: true, altDevices};
 }
+function collabQuestionForMe(q, topic) {
+  if (typeof q?.forMe === 'boolean') return q.forMe;
+  const myUID = Number(state.currentUser?.id || 0);
+  const assigneeUID = Number(q?.assigneeUserId || 0);
+  if (myUID > 0 && assigneeUID > 0) return myUID === assigneeUID;
+  const assigneeName = String(q?.assignee || topic?.updatedBy || topic?.createdBy || '').trim();
+  const meLogin = String(state.currentUser?.loginName || '').trim();
+  const meName = String(state.currentUser?.name || state.currentUser?.chineseName || '').trim();
+  if (!(meLogin || meName)) return true;
+  return assigneeName === meLogin || assigneeName === meName;
+}
 function collabProgress(d) {
   const {topic, entries, sheet} = d;
   const run = d.run || d.latestRun || null;
@@ -2399,18 +2441,22 @@ function collabProgress(d) {
     primaryAction = canRestart ? '重新开始' : '';
   } else if (effOpenBlocking.length > 0) {
     // Plain discussion decisions never override an open blocking question.
-    status = '需要你补充';
-    headline = effOpenBlocking.at(-1)?.prompt || '需要业务确认后继续当前任务';
-    primaryAction = '答复并继续';
+    const activeQ = effOpenBlocking.at(-1);
+    const qAssignee = String(activeQ?.assignee || topic.updatedBy || topic.createdBy || '负责人').trim();
+    const qForMe = collabQuestionForMe(activeQ, topic);
+    status = qForMe ? '等你确认' : `等 ${qAssignee} 确认`;
+    headline = activeQ?.prompt || '需要业务确认后继续当前任务';
+    primaryAction = qForMe ? '答复并继续' : '代答并继续';
   } else if (effHasPendingReply) {
+    isQueued = true;
     if (executorOffline) {
       status = '等待执行设备';
       if (d.canHandoff === true && altDevices.length > 0) {
-        headline = '答复已保存，原电脑离线，可切换到其他在线设备继续';
-        primaryAction = '切换设备';
+        headline = '答复已保存，原电脑离线，可转交其他在线设备继续';
+        primaryAction = '';
         offlineSwitch = true;
       } else {
-        headline = `答复已保存，原电脑离线，可以关页（${devLabel} 恢复后将继续）`;
+        headline = `答复已保存，原电脑离线，可以关页（等原电脑恢复，已保存：${devLabel}）`;
         primaryAction = '查看进展';
       }
     } else {
@@ -2419,9 +2465,11 @@ function collabProgress(d) {
       primaryAction = '查看进展';
     }
   } else if (latestRun && verdict === 'waiting_human') {
-    status = '需要你补充';
+    const wAssignee = String(run?.assignee || topic.updatedBy || topic.createdBy || '负责人').trim();
+    const wForMe = collabQuestionForMe({ assignee: wAssignee, assigneeUserId: run?.assigneeUserId, forMe: run?.forMe }, topic);
+    status = wForMe ? '等你确认' : `等 ${wAssignee} 确认`;
     headline = run?.humanQuestion || '需要业务确认后继续当前任务';
-    primaryAction = '答复并继续';
+    primaryAction = wForMe ? '答复并继续' : '代答并继续';
   } else if (pendingReverify) {
     const runningNow = verdict === 'running' || verdict === 'verifying';
     status = runningNow ? '正在处理' : '等待执行设备';
@@ -2433,12 +2481,13 @@ function collabProgress(d) {
       headline = '还没开始，请选择执行设备';
       primaryAction = '选择设备';
     } else if (executorOffline) {
+      isQueued = true;
       if (d.canHandoff === true && altDevices.length > 0) {
         headline = `${devLabel} 已离线，可切换到其他在线设备继续`;
-        primaryAction = '切换设备';
+        primaryAction = '';
         offlineSwitch = true;
       } else {
-        headline = collabWaitDeviceText('任务已保存，', targetDeviceName, '已离线，恢复后继续');
+        headline = `等原电脑恢复，已保存（${collabWaitDeviceText('', targetDeviceName, '已离线，恢复后继续')}）`;
         primaryAction = (pendingContinueCmd.kind === 'continue' || candidate?.latestStage === 'returned') ? '查看修改要求' : '查看进展';
       }
     } else if (pendingContinueCmd.kind === 'continue' || candidate?.latestStage === 'returned') {
@@ -2456,13 +2505,14 @@ function collabProgress(d) {
   } else if (latestRun && ['pending','running','queued','queued_for_device','verifying'].includes(verdict) &&
     !(questions.length && Date.parse(questions.at(-1).createdAt) > runTime)) {
     if (executorOffline && ['queued','queued_for_device','running','verifying'].includes(verdict)) {
+      isQueued = true;
       status = '等待执行设备';
       if (d.canHandoff === true && altDevices.length > 0) {
         headline = `${devLabel} 已离线，可切换到其他在线设备继续`;
-        primaryAction = '切换设备';
+        primaryAction = '';
         offlineSwitch = true;
       } else {
-        headline = collabWaitDeviceText('任务已保存，', targetDeviceName, '已离线，恢复后继续');
+        headline = `等原电脑恢复，已保存（${collabWaitDeviceText('', targetDeviceName, '已离线，恢复后继续')}）`;
         primaryAction = '查看进展';
       }
     } else if (verdict === 'queued' || verdict === 'queued_for_device') {
@@ -2588,7 +2638,7 @@ function collabProgress(d) {
       primaryAction = '交给 AI 处理';
     }
   }
-  const waitingForReply = !runCancelled && (effOpenBlocking.length > 0 || (!!latestRun && verdict === 'waiting_human') || (status === '需要你补充' && primaryAction === '答复并继续'));
+  const waitingForReply = !runCancelled && (effOpenBlocking.length > 0 || (!!latestRun && verdict === 'waiting_human') || ((status === '需要你补充' || status === '等你确认' || /^等 .+ 确认$/.test(status)) && (primaryAction === '答复并继续' || primaryAction === '代答并继续')));
   const pendingAcceptance = !runCancelled && status === '结果已到' && candidate?.latestStage !== 'returned' && candidate?.verificationStatus !== 'failed' && !candIncomplete && !candStale;
   const isQueuedOrActive = isQueued || status === '正在处理';
   return {status, headline, primaryAction, candidate, ai, receipt, questions: effQuestions, openBlocking: effOpenBlocking, repliedBlocking: effRepliedBlocking, pendingCmds, accepted, hasNextStage, executorOffline, offlineSwitch, altDevices, hasPendingReply: effHasPendingReply, stopUnconfirmed, verdict, takeoverRequest, isPeerHandoff, peerHandoffMsg, waitingForReply, pendingAcceptance, isNewerActiveRound, runCancelled, canRestart, roundNo, isQueued, isQueuedOrActive};
@@ -2655,12 +2705,11 @@ function collabRenderQuestions(d, progress) {
   const html = draftHtml + items.map(q => {
     const replied = q.status === 'replied';
     const assigneeName = String(q.assignee || d.topic.updatedBy || '议题负责人');
-    const meLogin = String(state.currentUser?.loginName || '').trim();
-    const meName = String(state.currentUser?.name || state.currentUser?.chineseName || '').trim();
-    const hasMe = !!(meLogin || meName);
-    const isAssignee = !hasMe || assigneeName === meLogin || assigneeName === meName;
-    const cardTitle = replied ? '已答复 · 可以关页' : (isAssignee ? '需要你决定' : '需要确认（同项目成员可代答）');
-    const roleLabel = isAssignee ? `负责确认：${assigneeName}` : `主责人：${assigneeName} · 你也可直接代答并继续`;
+    const isAssignee = collabQuestionForMe(q, d.topic);
+    const cardTitle = replied ? '已答复 · 可以关页' : (isAssignee ? '需要你决定' : `等 ${assigneeName} 确认（你可代答）`);
+    const roleLabel = replied
+      ? `已由 ${q.repliedBy || assigneeName} 回答 · 等待执行设备接收`
+      : (isAssignee ? `等你确认（${assigneeName}），其他成员也可协助` : `主责人：${assigneeName}（同项目成员可代答）`);
     const opts = (q.options || []).map(o => `<button type="button" class="ct-q-opt" data-q-opt="${esc(o)}" data-q-id="${esc(q.questionId)}">${esc(o)}</button>`).join('');
     return `<article class="ct-card ct-question-card" data-question="${esc(q.questionId)}">
       <header><div class="ct-card-top"><strong>${cardTitle}</strong>${q.round ? `<span class="ct-pill">第 ${q.round} 轮</span>` : ''}</div><span>${esc(roleLabel)}</span></header>
@@ -2796,7 +2845,7 @@ function collabResultHTML(d, {candidate:c, ai, receipt, questions, accepted, has
       ${(c?.checks || []).map(ck => `<p>验证：${esc(ck.name)} · ${esc(ck.status)}</p>`).join('')}
     </details>
     ${ai ? '<button type="button" data-session>查看 AI 会话</button>' : ''}
-    ${notes.length ? `<h3>需要你看</h3><ul>${notes.map(note => `<li>${esc(note)}</li>`).join('')}</ul>` : ''}
+    ${notes.length ? `<h3>${(accepted && !hasNextStage && d.topic.status === 'resolved') ? '验收记录' : '需要你看'}</h3><ul>${notes.map(note => `<li>${esc(note)}</li>`).join('')}</ul>` : ''}
     ${showTeamCollabHint ? `<p class="ct-muted">主责人：${esc(topicOwner)} · 同项目成员均可核对后退回修改或确认完成</p>` : ''}
     ${!d.sheet ? '<p>交付单暂不可用，请等待刷新后验收</p>' : !c ? '<p>确认时将此会话登记为未验证的本地样例</p>' : ''}
     <div class="ct-card-actions">
@@ -3174,7 +3223,7 @@ function collabRenderProgress() {
   const d = collabUI.detail, t = d.topic;
   const progress = collabProgress(d);
   const {status, headline, primaryAction, candidate, ai, receipt} = progress;
-  const tone = ({正在处理:'info',需要你补充:'warn',处理失败:'error',结果已到:'success',已验收完成:'success',已取消:'neutral','已答复，等待执行端接收':'warn',等待执行设备:'warn',等待接手:'warn'})[status] || 'neutral';
+  const tone = ({正在处理:'info',需要你补充:'warn',等你确认:'warn',处理失败:'error',结果已到:'success',已验收完成:'success',已取消:'neutral','已答复，等待执行端接收':'warn',等待执行设备:'warn',等待接手:'warn'})[status] || ((/^等 .+ 确认$/.test(status)) ? 'warn' : 'neutral');
   const bar = $('#ctProgress'), result = $('#ctResult');
   const metaParts = [];
   if (t.executorDeviceName) metaParts.push('执行端：' + t.executorDeviceName);
@@ -3193,8 +3242,8 @@ function collabRenderProgress() {
         ? '<button type="button" class="ct-btn-primary" data-primary-action="retry">重新开始</button>'
         : (status === '结果已到' || status === '已验收完成')
           ? `<a href="#ctResult" data-primary-action="result">${escapeHTML(primaryAction || '查看结果')}</a>`
-          : primaryAction === '答复并继续'
-            ? '<a href="#ctQuestions" data-primary-action="reply">答复并继续</a>'
+          : (primaryAction === '答复并继续' || primaryAction === '代答并继续')
+            ? `<a href="#ctQuestions" data-primary-action="reply">${escapeHTML(primaryAction)}</a>`
             : primaryAction === '切换设备'
               ? '<button type="button" data-primary-action="switch-device">切换设备</button>'
               : primaryAction === '查看修改要求'
@@ -3239,8 +3288,9 @@ function collabRenderProgress() {
     startBtn.dataset.queuedBlocked = queuedBlocked ? '1' : '';
     const hasOwnAvail = (d.availableDevices || []).length > 0;
     const peerOnlineList = (d.takeoverCandidates || []).filter(u => u && u.hasOnlineDevice);
-    const peerOnlyMode = !hasOwnAvail && d.canHandoff === true && peerOnlineList.length > 0;
-    const noDeviceMode = !hasOwnAvail && d.canHandoff === true && Array.isArray(d.availableDevices) && Array.isArray(d.takeoverCandidates) && peerOnlineList.length === 0;
+    const hasBoundDev = !!String(t.executorDeviceId || '').trim();
+    const peerOnlyMode = !hasOwnAvail && !hasBoundDev && d.canHandoff === true && peerOnlineList.length > 0;
+    const noDeviceMode = !hasOwnAvail && !hasBoundDev && d.canHandoff === true && Array.isArray(d.availableDevices) && Array.isArray(d.takeoverCandidates) && peerOnlineList.length === 0;
     if (waitBlocked) {
       startBtn.disabled = true;
       startBtn.textContent = '等待答复后继续';

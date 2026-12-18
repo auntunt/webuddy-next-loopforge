@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { FolderOpen, Link2 } from 'lucide-react';
 import { pickRepoFolder } from '../lib/api';
-import type { BackgroundSummary } from '../lib/backgroundState';
+import { waitingLoopOwnerHint, type BackgroundSummary } from '../lib/backgroundState';
 import type { BridgeStatus, ConfigView, PendingCollabLoop } from '../lib/types';
 
 interface NewWorktreeModalProps {
@@ -486,7 +486,7 @@ interface ReusedDaemonQuitModalProps {
   onRefresh: () => void;
   onClose: () => void;
   onCancelLoop: (loop: PendingCollabLoop) => Promise<void> | void;
-  onOpenCollabWeb: () => void;
+  onOpenCollabWeb: (loop?: PendingCollabLoop) => void;
   onConfirmQuitWindow: () => void;
 }
 
@@ -663,7 +663,7 @@ export function ReusedDaemonQuitModal({
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-1.5 text-[11.5px] font-medium">
                       <span className="rounded bg-[var(--muted)] px-1.5 py-0.5 text-[10px]">
-                        {lp.status === 'waiting_human' ? '等待答复' : '运行中'}
+                        {lp.status === 'waiting_human' ? (lp.forMe === false ? '等同事确认' : '等你确认') : '运行中'}
                       </span>
                       <span className="rounded bg-[var(--muted)] px-1.5 py-0.5 text-[10px]">
                         第 {Math.max(1, lp.round || 1)} 轮
@@ -678,8 +678,22 @@ export function ReusedDaemonQuitModal({
                     {lp.topicTitle && lp.topicTitle !== lp.topicId && (
                       <div className="mt-0.5 truncate font-mono text-[10px] text-[var(--muted-foreground)]">{lp.topicId}</div>
                     )}
+                    {lp.status === 'waiting_human' && (
+                      <div className="mt-0.5 text-[10.5px] font-medium text-[var(--foreground)]">
+                        {waitingLoopOwnerHint(lp)}
+                      </div>
+                    )}
                     {lp.humanQuestion && (
                       <div className="mt-1 line-clamp-2 text-[11px] text-[var(--muted-foreground)]">{lp.humanQuestion}</div>
+                    )}
+                    {hasServerUrl && lp.topicId && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenCollabWeb(lp)}
+                        className="mt-1 text-[10.5px] font-medium text-[var(--primary)] underline hover:opacity-80"
+                      >
+                        {lp.status === 'waiting_human' ? '直达此确认项' : '打开该议题'}
+                      </button>
                     )}
                   </div>
                   {mode === 'manage' && (
@@ -726,7 +740,7 @@ export function ReusedDaemonQuitModal({
               <button
                 disabled={busy}
                 className="rounded-md border border-[var(--border)] px-3 py-1.5 hover:bg-[var(--accent)]"
-                onClick={onOpenCollabWeb}
+                onClick={() => onOpenCollabWeb()}
               >
                 打开协作网页
               </button>

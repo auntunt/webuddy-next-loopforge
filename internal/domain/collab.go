@@ -256,10 +256,13 @@ type CollabBlockingQuestion struct {
 	Options           []string `json:"options,omitempty"`
 	Impact            string   `json:"impact,omitempty"`
 	Assignee          string   `json:"assignee,omitempty"`
+	AssigneeUserID    int64    `json:"assigneeUserId,omitempty"`
+	ForMe             *bool    `json:"forMe,omitempty"`
 	AllowedUserIDs    []int64  `json:"allowedUserIds,omitempty"`
 	Status            string   `json:"status"` // open | replied | resolved | closed
 	Reply             string   `json:"reply,omitempty"`
 	RepliedBy         string   `json:"repliedBy,omitempty"`
+	RepliedByUserID   int64    `json:"repliedByUserId,omitempty"`
 	RepliedAt         string   `json:"repliedAt,omitempty"`
 	ReplyRequestID    string   `json:"replyRequestId,omitempty"`
 	CommandID         string   `json:"commandId,omitempty"`

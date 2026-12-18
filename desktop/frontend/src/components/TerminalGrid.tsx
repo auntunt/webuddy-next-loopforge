@@ -3,8 +3,8 @@ import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { BookOpen, ExternalLink, Play, Plus, Terminal as TerminalIcon, X, Zap } from 'lucide-react';
 import { getWSBase } from '../lib/api';
-import type { BackgroundSummary } from '../lib/backgroundState';
-import type { PTYSessionSummary, ToolInfo, WorktreeStatus } from '../lib/types';
+import { waitingLoopOwnerHint, type BackgroundSummary } from '../lib/backgroundState';
+import type { PTYSessionSummary, PendingCollabLoop, ToolInfo, WorktreeStatus } from '../lib/types';
 
 interface TerminalPaneProps {
   session: PTYSessionSummary;
@@ -190,7 +190,7 @@ interface TerminalGridProps {
   onOpenNewWorktree: () => void;
   onOpenKBDrawer: () => void;
   onManageLoops: () => void;
-  onOpenCollabWeb: () => void;
+  onOpenCollabWeb: (loop?: PendingCollabLoop) => void;
   onExitSession: () => void;
 }
 
@@ -324,13 +324,30 @@ export function TerminalGrid(props: TerminalGridProps) {
                                   : 'bg-[var(--success)]/20 text-[var(--foreground)]'
                               }`}
                             >
-                              {lp.status === 'waiting_human' ? '等待网页答复' : '后台执行中'}
+                              {lp.status === 'waiting_human' ? (lp.forMe === false ? '等同事确认' : '等你确认') : '后台执行中'}
                             </span>
                           </div>
                         </div>
+                        {lp.status === 'waiting_human' && (
+                          <div className="mt-1 text-[11px] font-medium text-[var(--foreground)]">
+                            {waitingLoopOwnerHint(lp)}
+                          </div>
+                        )}
                         {lp.humanQuestion && (
-                          <div className="mt-1.5 text-[12px] text-[var(--muted-foreground)]">
+                          <div className="mt-1 text-[12px] text-[var(--muted-foreground)]">
                             待确认问题：{lp.humanQuestion}
+                          </div>
+                        )}
+                        {hasServerUrl && (lp.topicId || lp.questionId) && (
+                          <div className="mt-2 flex justify-end">
+                            <button
+                              type="button"
+                              onClick={() => props.onOpenCollabWeb(lp)}
+                              className="inline-flex items-center gap-1 rounded border border-[var(--border)] bg-[var(--card)] px-2 py-0.5 text-[11px] font-medium text-[var(--primary)] hover:bg-[var(--accent)]"
+                            >
+                              <ExternalLink className="h-3 w-3" />
+                              <span>{lp.status === 'waiting_human' ? '直达此确认项' : '查看该议题'}</span>
+                            </button>
                           </div>
                         )}
                       </div>
@@ -343,7 +360,7 @@ export function TerminalGrid(props: TerminalGridProps) {
                     {hasServerUrl && (
                       <button
                         type="button"
-                        onClick={props.onOpenCollabWeb}
+                        onClick={() => props.onOpenCollabWeb()}
                         className="flex h-8 items-center gap-1.5 rounded-md border border-[var(--primary)] bg-[var(--primary)] px-3 text-[12px] font-medium text-[var(--primary-foreground)] hover:brightness-110"
                       >
                         <ExternalLink className="h-3.5 w-3.5" />

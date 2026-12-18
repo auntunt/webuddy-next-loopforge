@@ -92,3 +92,13 @@ test('sortPendingLoops puts waiting_human first', () => {
   ]);
   assert.deepEqual(sorted.map(x => x.id), ['2', '1']);
 });
+
+test('buildLoopQuestionURL targets question anchor when waiting_human or questionId present', async () => {
+  const { buildLoopQuestionURL, waitingLoopOwnerHint } = await import('./backgroundState.ts');
+  assert.equal(
+    buildLoopQuestionURL('https://hub.example.com/', { topicId: 'tp-9', questionId: 'q-3', status: 'waiting_human' }),
+    'https://hub.example.com/#collab:tp-9?focus=questions&question=q-3',
+  );
+  assert.equal(waitingLoopOwnerHint({ forMe: true, assignee: '甲' }), '等你确认，其他成员也可协助');
+  assert.equal(waitingLoopOwnerHint({ forMe: false, assignee: '甲' }), '等 甲 确认，你也可协助');
+});

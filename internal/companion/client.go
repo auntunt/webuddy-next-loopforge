@@ -789,11 +789,12 @@ func strField(m map[string]any, keys ...string) string {
 
 // CollabTopicDetail is the platform's topic detail response.
 type CollabTopicDetail struct {
-	Topic     domain.CollabTopic        `json:"topic"`
-	Sources   []domain.CollabSource     `json:"sources"`
-	Entries   []domain.CollabEntry      `json:"entries"`
-	LatestRun *domain.CollabDispatchRun `json:"latestRun,omitempty"`
-	Commands  []domain.CollabCommand    `json:"commands,omitempty"`
+	Topic     domain.CollabTopic             `json:"topic"`
+	Sources   []domain.CollabSource          `json:"sources"`
+	Entries   []domain.CollabEntry           `json:"entries"`
+	Questions []domain.CollabBlockingQuestion `json:"questions,omitempty"`
+	LatestRun *domain.CollabDispatchRun      `json:"latestRun,omitempty"`
+	Commands  []domain.CollabCommand         `json:"commands,omitempty"`
 }
 
 func collabAPIPath(topicID string) string { return "/api/collab/topics/" + url.PathEscape(topicID) }

@@ -79,6 +79,9 @@ type CollabLoopState struct {
 	WaitReason             string                 `json:"waitReason,omitempty"`
 	QuestionID             string                 `json:"questionId,omitempty"`
 	HumanQuestion          string                 `json:"humanQuestion"`
+	Assignee               string                 `json:"assignee,omitempty"`
+	AssigneeUserID         int64                  `json:"assigneeUserId,omitempty"`
+	ForMe                  *bool                  `json:"forMe,omitempty"`
 	PendingFeedback        []string               `json:"pendingFeedback"`
 	PendingSyncCount       int                    `json:"pendingSyncCount,omitempty"`
 	StartedAt              time.Time              `json:"startedAt"`
@@ -161,6 +164,9 @@ func (l *CollabLoops) retireStaleLoopLocked(s *CollabLoopState, reason string) e
 	s.WaitReason = "superseded_handoff"
 	s.LastError = reason
 	s.HumanQuestion = ""
+	s.Assignee = ""
+	s.AssigneeUserID = 0
+	s.ForMe = nil
 	s.PendingFeedback = nil
 	return l.save(s)
 }
@@ -556,6 +562,7 @@ func (l *CollabLoops) enqueue(s CollabLoopState) (CollabLoopState, error) {
 	}
 	s.Status, s.LeaseID, s.StartedAt = "queued", rand.Text(), time.Now().UTC()
 	s.Attempt, s.LastError, s.HumanQuestion, s.WaitReason, s.QuestionID = 0, "", "", "", ""
+	s.Assignee, s.AssigneeUserID, s.ForMe = "", 0, nil
 	s.baseline, s.ExecutionOutput, s.LastEvidence = nil, "", ""
 	s.DeliveryKind, s.MissingFiles, s.ViolatingFiles, s.DeliverableIssues = "", nil, nil, nil
 	if err := l.save(&s); err != nil {
@@ -663,6 +670,9 @@ func (l *CollabLoops) CancelLoopGuarded(ctx context.Context, topic string, guard
 	s.WaitReason = "user_cancelled"
 	s.HumanQuestion = ""
 	s.QuestionID = ""
+	s.Assignee = ""
+	s.AssigneeUserID = 0
+	s.ForMe = nil
 	if err := l.save(&s); err != nil {
 		l.mu.Unlock()
 		return s, "", err
@@ -724,6 +734,9 @@ func (l *CollabLoops) cancelLoop(ctx context.Context, topic, reason string, sile
 		s.WaitReason = "user_cancelled"
 		s.HumanQuestion = ""
 		s.QuestionID = ""
+		s.Assignee = ""
+		s.AssigneeUserID = 0
+		s.ForMe = nil
 		saveErr = l.save(&s)
 	}
 	if saveErr != nil {
@@ -988,6 +1001,9 @@ func (l *CollabLoops) advance(parent context.Context, initial CollabLoopState) e
 					st.WaitReason = "superseded_handoff"
 					st.LastError = reason
 					st.HumanQuestion = ""
+					st.Assignee = ""
+					st.AssigneeUserID = 0
+					st.ForMe = nil
 					st.PendingFeedback = nil
 				})
 				return err

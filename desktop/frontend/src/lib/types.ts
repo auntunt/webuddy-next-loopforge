@@ -247,6 +247,9 @@ export interface PendingCollabLoop {
   round: number;
   questionId?: string;
   humanQuestion?: string;
+  assignee?: string;
+  assigneeUserId?: number;
+  forMe?: boolean;
   stateVersion?: number;
   guardToken?: string;
   updatedAt: string;

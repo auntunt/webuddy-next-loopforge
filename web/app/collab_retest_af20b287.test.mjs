@@ -203,8 +203,8 @@ test('P2 queued preserves offline switch entry and unassigned device picker', as
   h.context.collabUI.detail = h.stateRef.detail;
   const pOffline = h.context.collabProgress(h.stateRef.detail);
   assert.equal(pOffline.offlineSwitch, true);
-  assert.equal(pOffline.primaryAction, '切换设备');
-  assert.equal(pOffline.isQueued, false);
+  assert.equal(pOffline.primaryAction, '');
+  assert.equal(pOffline.isQueued, true);
 
   // Unassigned queued run (no targetDeviceId yet) allows starting with device selection.
   h.stateRef.detail.topic.executorDeviceId = '';

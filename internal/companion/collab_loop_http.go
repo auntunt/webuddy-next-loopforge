@@ -362,6 +362,91 @@ func (l *CollabLoops) ApplyRemoteCommand(ctx context.Context, cmd domain.CollabC
 	return s, err
 }
 
+func (svc *Service) enrichWaitingLoopAssignee(ctx context.Context, lp *CollabLoopState) {
+	if svc == nil || svc.Loops == nil || lp == nil || strings.TrimSpace(lp.TopicID) == "" {
+		return
+	}
+	api := svc.API()
+	if api == nil || strings.TrimSpace(api.baseURL) == "" {
+		return
+	}
+	qCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer cancel()
+	detail, err := api.GetCollabTopic(qCtx, lp.TopicID)
+	if err != nil || len(detail.Questions) == 0 {
+		return
+	}
+	var matched *domain.CollabBlockingQuestion
+	if strings.TrimSpace(lp.QuestionID) != "" {
+		for i := len(detail.Questions) - 1; i >= 0; i-- {
+			if detail.Questions[i].QuestionID == lp.QuestionID {
+				q := detail.Questions[i]
+				matched = &q
+				break
+			}
+		}
+	}
+	if matched == nil && lp.Round > 0 {
+		for i := len(detail.Questions) - 1; i >= 0; i-- {
+			if detail.Questions[i].Status == "open" && detail.Questions[i].Round == lp.Round {
+				q := detail.Questions[i]
+				matched = &q
+				break
+			}
+		}
+	}
+	if matched == nil {
+		for i := len(detail.Questions) - 1; i >= 0; i-- {
+			if detail.Questions[i].Status == "open" {
+				q := detail.Questions[i]
+				matched = &q
+				break
+			}
+		}
+	}
+	if matched == nil {
+		return
+	}
+	var forMePtr *bool
+	if matched.ForMe != nil {
+		v := *matched.ForMe
+		forMePtr = &v
+	}
+	if strings.TrimSpace(lp.QuestionID) == "" && strings.TrimSpace(matched.QuestionID) != "" {
+		lp.QuestionID = strings.TrimSpace(matched.QuestionID)
+	}
+	if strings.TrimSpace(matched.Assignee) != "" {
+		lp.Assignee = strings.TrimSpace(matched.Assignee)
+	}
+	if matched.AssigneeUserID > 0 {
+		lp.AssigneeUserID = matched.AssigneeUserID
+	}
+	if forMePtr != nil {
+		lp.ForMe = forMePtr
+	}
+	svc.Loops.mu.Lock()
+	for i := range svc.Loops.states {
+		st := &svc.Loops.states[i]
+		if st.ID == lp.ID && st.Round == lp.Round && st.Status == "waiting_human" {
+			if strings.TrimSpace(st.QuestionID) == "" && lp.QuestionID != "" {
+				st.QuestionID = lp.QuestionID
+			}
+			if lp.Assignee != "" {
+				st.Assignee = lp.Assignee
+			}
+			if lp.AssigneeUserID > 0 {
+				st.AssigneeUserID = lp.AssigneeUserID
+			}
+			if forMePtr != nil {
+				v := *forMePtr
+				st.ForMe = &v
+			}
+			break
+		}
+	}
+	svc.Loops.mu.Unlock()
+}
+
 func (svc *Service) registerLoopRoutes(r *gin.Engine) {
 	const path = "/api/collab/topics/:id/loop"
 	reply := func(c *gin.Context, s CollabLoopState, err error) {
@@ -377,18 +462,21 @@ func (svc *Service) registerLoopRoutes(r *gin.Engine) {
 		c.JSON(200, gin.H{"ok": true, "loop": s})
 	}
 	type pendingSummary struct {
-		ID            string `json:"id"`
-		TopicID       string `json:"topicId"`
-		TopicTitle    string `json:"topicTitle,omitempty"`
-		ProjectID     string `json:"projectId,omitempty"`
-		ProjectName   string `json:"projectName,omitempty"`
-		Status        string `json:"status"`
-		Round         int    `json:"round"`
-		QuestionID    string `json:"questionId,omitempty"`
-		HumanQuestion string `json:"humanQuestion,omitempty"`
-		StateVersion  int64  `json:"stateVersion,omitempty"`
-		GuardToken    string `json:"guardToken,omitempty"`
-		UpdatedAt     string `json:"updatedAt"`
+		ID             string `json:"id"`
+		TopicID        string `json:"topicId"`
+		TopicTitle     string `json:"topicTitle,omitempty"`
+		ProjectID      string `json:"projectId,omitempty"`
+		ProjectName    string `json:"projectName,omitempty"`
+		Status         string `json:"status"`
+		Round          int    `json:"round"`
+		QuestionID     string `json:"questionId,omitempty"`
+		HumanQuestion  string `json:"humanQuestion,omitempty"`
+		Assignee       string `json:"assignee,omitempty"`
+		AssigneeUserID int64  `json:"assigneeUserId,omitempty"`
+		ForMe          *bool  `json:"forMe,omitempty"`
+		StateVersion   int64  `json:"stateVersion,omitempty"`
+		GuardToken     string `json:"guardToken,omitempty"`
+		UpdatedAt      string `json:"updatedAt"`
 	}
 	toSummary := func(lp CollabLoopState) pendingSummary {
 		sv := lp.StateVersion
@@ -413,18 +501,21 @@ func (svc *Service) registerLoopRoutes(r *gin.Engine) {
 			topicTitle = extractTopicTitleFromPrompt(firstNonEmptyStr(lp.BaseGoalPrompt, lp.GoalPrompt))
 		}
 		return pendingSummary{
-			ID:            lp.ID,
-			TopicID:       lp.TopicID,
-			TopicTitle:    topicTitle,
-			ProjectID:     lp.ProjectID,
-			ProjectName:   projName,
-			Status:        lp.Status,
-			Round:         lp.Round,
-			QuestionID:    lp.QuestionID,
-			HumanQuestion: lp.HumanQuestion,
-			StateVersion:  sv,
-			GuardToken:    gt,
-			UpdatedAt:     lp.UpdatedAt.UTC().Format(time.RFC3339Nano),
+			ID:             lp.ID,
+			TopicID:        lp.TopicID,
+			TopicTitle:     topicTitle,
+			ProjectID:      lp.ProjectID,
+			ProjectName:    projName,
+			Status:         lp.Status,
+			Round:          lp.Round,
+			QuestionID:     lp.QuestionID,
+			HumanQuestion:  lp.HumanQuestion,
+			Assignee:       lp.Assignee,
+			AssigneeUserID: lp.AssigneeUserID,
+			ForMe:          lp.ForMe,
+			StateVersion:   sv,
+			GuardToken:     gt,
+			UpdatedAt:      lp.UpdatedAt.UTC().Format(time.RFC3339Nano),
 		}
 	}
 	r.GET(path, func(c *gin.Context) {
@@ -436,6 +527,11 @@ func (svc *Service) registerLoopRoutes(r *gin.Engine) {
 	})
 	r.GET("/api/collab/loops", func(c *gin.Context) {
 		loops := svc.Loops.ListPending()
+		for i := range loops {
+			if loops[i].Status == "waiting_human" && (loops[i].ForMe == nil || strings.TrimSpace(loops[i].Assignee) == "") {
+				svc.enrichWaitingLoopAssignee(c.Request.Context(), &loops[i])
+			}
+		}
 		items := make([]pendingSummary, 0, len(loops))
 		for _, lp := range loops {
 			items = append(items, toSummary(lp))

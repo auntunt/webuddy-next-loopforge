@@ -194,3 +194,20 @@ export function buildDeliveryURL(serverUrl: string | undefined, item: { collabTo
   }
   return `${base}/#/issues`;
 }
+
+export function buildLoopQuestionURL(serverUrl: string | undefined, loop: { topicId?: string; questionId?: string; status?: string }): string {
+  const base = (serverUrl || '').trim().replace(/\/+$/, '');
+  if (!base || !loop.topicId) return base || '';
+  if (loop.status === 'waiting_human' || loop.questionId) {
+    const q = loop.questionId ? `&question=${encodeURIComponent(loop.questionId)}` : '';
+    return `${base}/#collab:${encodeURIComponent(loop.topicId)}?focus=questions${q}`;
+  }
+  return `${base}/#collab:${encodeURIComponent(loop.topicId)}`;
+}
+
+export function waitingLoopOwnerHint(loop: { assignee?: string; forMe?: boolean }): string {
+  if (loop.forMe === false && loop.assignee) {
+    return `等 ${loop.assignee} 确认，你也可协助`;
+  }
+  return '等你确认，其他成员也可协助';
+}
