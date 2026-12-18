@@ -1,0 +1,630 @@
+import { useState, type ReactNode } from 'react';
+import {
+  ArrowUpRight,
+  ArrowRight,
+  BookOpen,
+  CheckCheck,
+  ChevronRight,
+  ChevronDown,
+  CircleHelp,
+  CircleDashed,
+  CircleAlert,
+  FileCheck2,
+  Folder,
+  FolderPlus,
+  Home,
+  MessageCircleMore,
+  Monitor,
+  Moon,
+  PanelLeft,
+  Plus,
+  RefreshCw,
+  Search,
+  Settings2,
+  SquareTerminal,
+  Sun,
+  UsersRound,
+  UserRound,
+  WifiOff,
+  X,
+} from 'lucide-react';
+import type { BackgroundSummary } from '../lib/backgroundState';
+import { hasConfirmedReplyReceipt } from '../lib/backgroundState';
+import type { StateResponse, RemoteSnapshot, PendingCollabLoop } from '../lib/types';
+
+import './deskHome.css';
+
+export type DeskIssue = RemoteSnapshot['issues'][number];
+type Topic = PendingCollabLoop;
+interface HomeProps {
+  state: StateResponse | null;
+  remote: RemoteSnapshot | null;
+  summary: BackgroundSummary;
+  checked: boolean;
+  stale: boolean;
+  refreshing: boolean;
+  dark: boolean;
+  compact: boolean;
+  collapse: () => void;
+  toggleDark: () => void;
+  refresh: () => void;
+  search: () => void;
+  settings: () => void;
+  create: () => void;
+  local: (id?: string) => void;
+  manage: () => void;
+  openWeb: (page: 'collab' | 'knowledgebase' | 'collaboration') => void;
+  viewResult: (issue: DeskIssue) => void;
+  viewQuestion: (topic: Topic) => void;
+  now?: Date;
+}
+function Wordmark() {
+  return (
+    <span className="wb-wordmark">
+      <svg width="34" height="30" viewBox="0 0 38 30" fill="none" aria-hidden="true">
+        <path
+          d="M4 6.5 10.3 22c.7 1.7 3.1 1.7 3.8 0L21 6"
+          stroke="currentColor"
+          strokeWidth="6.7"
+          strokeLinecap="round"
+        />
+        <path
+          d="M18.1 13.3 22 22c.8 1.8 3.3 1.8 4.1 0L34 4.5"
+          stroke="currentColor"
+          strokeWidth="6.7"
+          strokeLinecap="round"
+        />
+        <path
+          d="M20.1 17.3 22 22c.8 1.8 3.3 1.8 4.1 0L34 4.5"
+          stroke="var(--wb-mark)"
+          strokeWidth="6.7"
+          strokeLinecap="round"
+        />
+      </svg>
+      Webuddy
+    </span>
+  );
+}
+function Section({
+  title,
+  count,
+  more,
+  children,
+}: {
+  title: string;
+  count?: number;
+  more?: ReactNode;
+  children: ReactNode;
+}) {
+  return (
+    <section className="wb-block">
+      <div className="wb-section-title">
+        <h2>{title}</h2>
+        {count !== undefined && <span className="wb-total">{count}</span>}
+        {more}
+      </div>
+      {children}
+    </section>
+  );
+}
+function ShowRows({ children, limit = 3 }: { children: ReactNode[]; limit?: number }) {
+  const [expanded, setExpanded] = useState(false);
+  return (
+    <>
+      {expanded ? children : children.slice(0, limit)}
+      {children.length > limit && (
+        <button className="wb-expand" onClick={() => setExpanded(!expanded)} aria-expanded={expanded}>
+          {expanded ? '收起' : '再看 ' + (children.length - limit) + ' 项'} <ChevronDown size={14} />
+        </button>
+      )}
+    </>
+  );
+}
+export function DeskHome(p: HomeProps) {
+  const { remote: r, summary: b, state: s, compact } = p;
+  const [panel, setPanel] = useState<'main' | 'work'>('main');
+  const date = p.now || new Date();
+  const greeting =
+    date.getHours() < 5
+      ? '夜深了'
+      : date.getHours() < 12
+        ? '上午好'
+        : date.getHours() < 18
+          ? '下午好'
+          : '晚上好';
+  const localReady = p.checked && b.reachable;
+  const team = !!(s && r?.authOk && r.reachable && !p.stale && !r.user?.isGuest);
+  const name = (team && (r?.user?.chineseName || r?.user?.loginName)) || '';
+  const unbound = !!s && !s.tokenConfigured && !team;
+  const offline = p.checked && !b.reachable;
+  const checking = !p.checked || (!s && !offline);
+  const teamMissing = !checking && !team && !unbound && (!!r || p.stale);
+  const teamUnavailable = teamMissing && (p.stale || r?.reachable === false);
+  const workspaces = s?.worktrees || [];
+  const tools = s?.tools.filter((t) => t.available && t.kind === 'tui' && t.id !== 'shell') || [];
+  const projects = new Map(((team && r?.projects) || []).map((x) => [x.id, x.name || x.key]));
+  const project = (id?: string, fallback?: string) => (id && projects.get(id)) || fallback || id || '团队协作';
+  const simple = (xs: Array<string | undefined>) => xs.filter(Boolean).join('  ·  ');
+  const linked = new Set(b.sortedLoops.map((l) => l.topicId));
+  const isQuestion = (l: Topic) => l.status === 'waiting_human' && !hasConfirmedReplyReceipt(l);
+  const questions = b.sortedLoops.filter((l) => isQuestion(l) && l.forMe !== false);
+  const background = b.sortedLoops.filter((l) => !questions.includes(l));
+  const reviews =
+    team && !offline
+      ? (r?.issues || []).filter(
+          (i) => i.status === 'in_review' && !(i.collabTopicId && linked.has(i.collabTopicId)),
+        )
+      : [];
+  const pending = questions.length + reviews.length;
+  const working = b.activeCount;
+  const unlisted = Math.max(0, b.totalCount - b.sortedLoops.length);
+  const first = unbound && !b.hasTasks && !offline && !workspaces.length;
+  const status = checking ? '连接本机中' : offline ? '本机离线' : '本机在线';
+  const action = (page: 'collab' | 'knowledgebase' | 'collaboration') => {
+    if (unbound || !s?.config.serverUrl) p.settings();
+    else p.openWeb(page);
+  };
+  const messages = [
+    questions.length ? `有 ${questions.length} 个问题待确认` : '',
+    reviews.length ? `${reviews.length} 份交付待验收` : '',
+    working ? `${working} 项任务在后台执行` : '',
+  ].filter(Boolean);
+  const title = checking
+    ? '正在连接本机'
+    : offline
+      ? '本机暂时离线'
+      : first
+        ? '欢迎使用 Webuddy'
+        : name
+          ? greeting + '，' + name
+          : '我的工作台';
+  const line = checking
+    ? '正在同步本机的任务进度。'
+    : offline
+      ? b.headline
+      : first
+        ? '连接团队接收协作任务，或直接在本机开始工作。'
+        : messages.length
+          ? messages.join('，') + '。'
+          : b.isSyncOnly
+            ? '正在同步任务进度。'
+            : b.hasTasks
+              ? '可以在这里跟进团队任务。'
+              : team
+                ? r?.warnings?.length
+                  ? '部分团队信息暂时无法更新。'
+                  : '暂时没有待处理的任务。'
+                : unbound
+                  ? '本地工作区可用。连接团队后可以同步任务。'
+                  : '本地工作区可用，团队信息暂未同步。';
+  const list = workspaces.map((w) => (
+    <button key={w.id} title={w.path} onClick={() => p.local(w.id)} className="wb-row wb-work">
+      <span className="wb-tile">
+        <Folder />
+      </span>
+      <span className="wb-text">
+        <strong>{w.title || w.branch}</strong>
+        <small>
+          {simple([
+            w.projectId && project(w.projectId),
+            w.branch,
+            w.dirtyCount ? w.dirtyCount + ' 处改动' : '',
+          ])}
+        </small>
+      </span>
+      <ChevronRight size={16} />
+    </button>
+  ));
+  const actionRows = [
+    ...questions.map((l) => {
+      const text = l.humanQuestion || l.topicTitle || '查看待确认的问题';
+      const detail = simple([
+        project(l.projectId, l.projectName),
+        l.humanQuestion ? l.topicTitle : '',
+        l.forMe == null ? '待确认' : undefined,
+      ]);
+      return (
+        <button
+          key={'q' + l.id}
+          className="wb-row"
+          onClick={() => p.viewQuestion(l)}
+          title={text + ' · ' + detail}
+        >
+          <span className="wb-tile question">
+            <MessageCircleMore />
+          </span>
+          <span className="wb-text">
+            <strong>{text}</strong>
+            <small>{detail}</small>
+          </span>
+          <span className={'wb-cta' + (l === questions[0] && !offline ? ' primary' : '')}>
+            {offline ? '看进度' : '去答复'} <ArrowUpRight />
+          </span>
+        </button>
+      );
+    }),
+    ...reviews.map((i) => (
+      <button
+        key={'r' + i.id}
+        className="wb-row"
+        onClick={() => p.viewResult(i)}
+        title={'网页查看交付 · ' + i.title}
+        data-delivery-only="1"
+      >
+        <span className="wb-tile done">
+          <FileCheck2 />
+        </span>
+        <span className="wb-text">
+          <strong>{i.title || '查看交付'}</strong>
+          <small>{simple([project(i.projectId), '待验收', i.number ? '#' + i.number : ''])}</small>
+        </span>
+        <span className={'wb-cta' + (!questions.length && reviews[0] === i ? ' primary' : '')}>
+          查看交付 <ArrowUpRight />
+        </span>
+      </button>
+    )),
+  ];
+  const jobs = background.map((l) => {
+    const wait = l.status === 'waiting_human';
+    const confirmed = hasConfirmedReplyReceipt(l);
+    const label =
+      (offline ? '上次' : '') +
+      (confirmed ? '已答复' : wait ? (l.assignee ? '等 ' + l.assignee + ' 确认' : '等同事确认') : '执行中');
+    const desc = simple([
+      project(l.projectId, l.projectName),
+      '第 ' + Math.max(l.round || 1, 1) + ' 轮',
+      wait ? l.humanQuestion : '',
+    ]);
+    return (
+      <button
+        key={l.id}
+        className="wb-row wb-job"
+        onClick={() => (wait ? p.viewQuestion(l) : p.manage())}
+        title={simple([l.topicTitle, desc, label])}
+      >
+        <span className={'wb-micro' + (wait ? ' pause' : '')}>
+          {confirmed ? <CheckCheck /> : wait ? <CircleHelp /> : <CircleDashed />}
+        </span>
+        <span className="wb-text">
+          <strong>{l.topicTitle || '协作任务'}</strong>
+          <small>{desc}</small>
+        </span>
+        <span className={'wb-phase' + (wait ? ' pause' : '')}>{label}</span>
+        {wait ? <ArrowUpRight size={15} /> : <ChevronRight size={16} />}
+      </button>
+    );
+  });
+  const normalTools = (
+    <Section title="本机助手" count={tools.length}>
+      <div className="wb-tools">
+        {tools.length ? (
+          tools.map((t) => (
+            <span key={t.id} title={t.path}>
+              <i />
+              {t.name}
+            </span>
+          ))
+        ) : (
+          <small>尚未检测到 AI 助手，仍可使用本机终端。</small>
+        )}
+      </div>
+    </Section>
+  );
+  const quickStart = (
+    <Section title={first ? '从这里开始' : '开始工作'}>
+      <div className="wb-sheet">
+        <button className="wb-row" onClick={() => action('collaboration')}>
+          <span className="wb-tile">
+            <UsersRound />
+          </span>
+          <span className="wb-text">
+            <strong>{unbound ? '连接团队' : '发起团队协作'}</strong>
+            <small>
+              {unbound
+                ? '填写团队地址和个人访问令牌，同步团队任务。'
+                : '在网页工作台提出需求，和同事一起跟进交付。'}
+            </small>
+          </span>
+          <span className="wb-cta primary">
+            {unbound ? '去连接' : '去协作'}
+            {unbound ? <ArrowRight /> : <ArrowUpRight />}
+          </span>
+        </button>
+        <button className="wb-row" onClick={p.create}>
+          <span className="wb-tile done">
+            <FolderPlus />
+          </span>
+          <span className="wb-text">
+            <strong>新建本地工作区</strong>
+            <small>选择 Git 仓库，为任务准备独立分支。</small>
+          </span>
+          <span className="wb-cta">
+            新建 <Plus />
+          </span>
+        </button>
+      </div>
+    </Section>
+  );
+  return (
+    <div
+      className={'wb-desk' + (compact ? ' compact' : '') + (offline ? ' offline' : '')}
+      data-testid="desk-home"
+    >
+      {!compact && (
+        <aside className="wb-rail">
+          <div className={'wb-brand wails-drag' + (b.os === 'darwin' ? ' mac' : '')}>
+            <Wordmark />
+          </div>
+          <div className="wb-overview">
+            <button className="wb-search" onClick={p.search}>
+              <Search size={16} />
+              搜索或输入命令<kbd>{b.os === 'darwin' ? '⌘ K' : 'Ctrl K'}</kbd>
+            </button>
+            <nav aria-label="常用功能">
+              <button
+                className={'wb-link' + (panel === 'main' ? ' selected' : '')}
+                aria-current={panel === 'main' ? 'page' : undefined}
+                onClick={() => setPanel('main')}
+              >
+                <Home />
+                工作台{!!pending && <em>{pending}</em>}
+              </button>
+              <button className="wb-link" onClick={() => action('collab')}>
+                <UsersRound />
+                团队协作{!unbound && <ArrowUpRight className="wb-out" />}
+              </button>
+              <button className="wb-link" onClick={() => action('knowledgebase')}>
+                <BookOpen />
+                团队知识库{!unbound && <ArrowUpRight className="wb-out" />}
+              </button>
+              <button className="wb-link" onClick={() => p.local()}>
+                <SquareTerminal />
+                本地终端
+              </button>
+            </nav>
+          </div>
+          <div className="wb-scope">
+            <div className="wb-scopehead">
+              <button className={panel === 'work' ? 'active' : ''} onClick={() => setPanel('work')}>
+                本地工作区
+              </button>
+              <button className="wb-icon" title="新建本地工作区" aria-label="新建本地工作区" onClick={p.create}>
+                <Plus size={16} />
+              </button>
+            </div>
+            <div className="wb-folders">
+              {workspaces.map((w) => (
+                <button
+                  className="wb-link"
+                  key={w.id}
+                  onClick={() => p.local(w.id)}
+                  title={simple([w.title, w.branch, w.path])}
+                >
+                  <Folder size={16} />
+                  <span>{w.title || w.branch}</span>
+                  {w.activeSessions > 0 && <i className="wb-live" aria-label="有活动会话" />}
+                </button>
+              ))}
+              {!workspaces.length && (
+                <button className="wb-link wb-invite" onClick={p.create}>
+                  <FolderPlus />
+                  添加工作区
+                </button>
+              )}
+            </div>
+          </div>
+          <div className="wb-identity">
+            <button onClick={p.settings} className="wb-user" title="团队连接与设置">
+              <span className="wb-initial">
+                {name ? Array.from(name)[0].toUpperCase() : <UserRound size={18} />}
+              </span>
+              <span className="wb-text">
+                <strong>{name || (unbound ? '本地用户' : 'Webuddy')}</strong>
+                <small>
+                  {checking
+                    ? '正在连接'
+                    : team
+                      ? '已连接团队'
+                      : unbound
+                        ? '尚未连接团队'
+                        : teamUnavailable
+                          ? '团队离线'
+                          : '检查团队连接'}
+                </small>
+              </span>
+              <Settings2 size={17} />
+            </button>
+          </div>
+        </aside>
+      )}
+      <main className="wb-canvas">
+        <header className={'wb-toolsbar wails-drag' + (compact && b.os === 'darwin' ? ' mac' : '')}>
+          <button
+            onClick={p.collapse}
+            className="wb-icon wails-no-drag"
+            title={compact ? '展开侧栏' : '收起侧栏'}
+            aria-label="切换侧栏"
+          >
+            <PanelLeft size={17} />
+          </button>
+          <span className="wb-bar-title">{panel === 'work' ? '本地工作区' : '工作台'}</span>
+          <div className="wb-access wails-no-drag">
+            <button
+              className={checking ? 'wb-health checking' : 'wb-health'}
+              onClick={checking ? p.refresh : offline || b.hasTasks ? p.manage : p.settings}
+              title={b.topbarTitle || '连接与设置'}
+            >
+              <i />
+              {status}
+            </button>
+            <button
+              onClick={p.refresh}
+              aria-label="刷新"
+              title="刷新"
+              className={'wb-icon' + (p.refreshing ? ' wb-sync' : '')}
+            >
+              <RefreshCw size={16} />
+            </button>
+            <button
+              className="wb-icon"
+              onClick={p.toggleDark}
+              aria-label={p.dark ? '浅色模式' : '深色模式'}
+              title={p.dark ? '浅色模式' : '深色模式'}
+            >
+              {p.dark ? <Sun size={17} /> : <Moon size={16} />}
+            </button>
+          </div>
+        </header>
+        <div className="wb-scroll" key={panel}>
+          <div className="wb-content">
+            {panel === 'work' ? (
+              <>
+                <div className="wb-worktitle">
+                  <h1>本地工作区</h1>
+                  <button className="wb-cta" onClick={() => setPanel('main')}>
+                    <X />
+                    返回工作台
+                  </button>
+                </div>
+                {list.length ? (
+                  <Section
+                    title="全部工作区"
+                    count={list.length}
+                    more={
+                      <button className="wb-more" onClick={p.create}>
+                        <Plus />
+                        新建
+                      </button>
+                    }
+                  >
+                    <div className="wb-sheet">{list}</div>
+                  </Section>
+                ) : (
+                  quickStart
+                )}
+                {normalTools}
+              </>
+            ) : (
+              <>
+                <div className="wb-welcome">
+                  <div className="wb-coast" aria-hidden="true" />
+                  <div className="wb-hello">
+                    <div className="wb-date">
+                      {date.getMonth() + 1} 月 {date.getDate()} 日<span />
+                      星期{'日一二三四五六'[date.getDay()]}
+                    </div>
+                    <h1 title={title}>{title}</h1>
+                    <p>{line}</p>
+                  </div>
+                </div>
+                {offline && (
+                  <button className="wb-alert" onClick={p.refresh}>
+                    <WifiOff />
+                    <span>
+                      当前为上次同步记录{b.lastReachableLabel ? ' · ' + b.lastReachableLabel : ''}
+                      ，暂时无法确认后台状态。
+                    </span>
+                    重试 <RefreshCw />
+                  </button>
+                )}
+                {!offline && (teamMissing || (team && !!r?.warnings?.length)) && (
+                  <button className="wb-alert" onClick={teamUnavailable || team ? p.refresh : p.settings}>
+                    <CircleAlert />
+                    <span>
+                      {team
+                        ? '部分团队数据未能同步。'
+                        : teamUnavailable
+                          ? '团队连接暂不可用。'
+                          : !r
+                            ? '正在同步团队信息…'
+                            : '团队授权需要更新。'}
+                    </span>
+                    {teamUnavailable || team ? '重试' : '设置'}
+                    <ChevronRight />
+                  </button>
+                )}
+                {pending > 0 && (
+                  <Section title={offline ? '上次待确认' : '待处理'} count={pending}>
+                    <div className="wb-sheet">
+                      <ShowRows>{actionRows}</ShowRows>
+                    </div>
+                  </Section>
+                )}
+                {(jobs.length > 0 || unlisted > 0 || b.isSyncOnly) && (
+                  <Section
+                    title={offline ? '上次的后台任务' : '后台任务'}
+                    count={jobs.length + unlisted || undefined}
+                    more={
+                      <button className="wb-more" onClick={p.manage}>
+                        管理任务 <ChevronRight />
+                      </button>
+                    }
+                  >
+                    <div className="wb-joblist">
+                      <ShowRows limit={4}>{jobs}</ShowRows>
+                      {unlisted > 0 && (
+                        <button className="wb-row" onClick={p.manage}>
+                          <CircleDashed /> 还有 {unlisted} 项任务正在同步 <ChevronRight />
+                        </button>
+                      )}
+                      {b.isSyncOnly && (
+                        <button className="wb-row" onClick={p.manage}>
+                          <RefreshCw /> 正在同步任务进度 <ChevronRight />
+                        </button>
+                      )}
+                    </div>
+                  </Section>
+                )}
+                {localReady && b.canSafeLeave && (
+                  <button className="wb-note" title={b.leaveDescription} onClick={p.manage}>
+                    <Monitor />
+                    {!working && questions.length
+                      ? '可以关闭窗口。保持电脑唤醒，收到答复后会自动继续。'
+                      : '保持电脑唤醒，关闭窗口后后台仍会继续。'}
+                    <ChevronRight />
+                  </button>
+                )}
+                {!checking && !offline && !b.hasTasks && !pending && (
+                  <>
+                    {quickStart}
+                    {list.length ? (
+                      <Section
+                        title="本地工作区"
+                        count={list.length}
+                        more={
+                          <button className="wb-more" onClick={() => setPanel('work')}>
+                            查看全部 <ChevronRight />
+                          </button>
+                        }
+                      >
+                        <div className="wb-joblist">{list.slice(0, 3)}</div>
+                      </Section>
+                    ) : (
+                      normalTools
+                    )}
+                  </>
+                )}
+                {offline && !pending && !b.hasTasks && (
+                  <Section title="继续协作">
+                    <div className="wb-sheet">
+                      <button className="wb-row" onClick={() => action('collaboration')}>
+                        <span className="wb-tile">
+                          <UsersRound />
+                        </span>
+                        <span className="wb-text">
+                          <strong>在网页查看最新进度</strong>
+                          <small>本机恢复连接后会自动同步。</small>
+                        </span>
+                        <ArrowUpRight />
+                      </button>
+                    </div>
+                  </Section>
+                )}
+              </>
+            )}
+          </div>
+        </div>
+      </main>
+    </div>
+  );
+}

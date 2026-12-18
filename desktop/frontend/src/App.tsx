@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { BookOpen, BrainCircuit, ExternalLink, GitBranch, Plus, ShieldCheck, Sun, Settings, Terminal, Zap } from 'lucide-react';
+import { DeskHome } from './components/DeskHome';
 import { Sidebar } from './components/Sidebar';
 import { Topbar } from './components/Topbar';
 import { TerminalGrid } from './components/TerminalGrid';
@@ -40,11 +41,28 @@ function runningSessions(sessions: PTYSessionSummary[], wt: { id: string; path: 
 }
 
 export default function App() {
-  const [dark, setDark] = useState<boolean>(() => localStorage.getItem(THEME_KEY) !== 'light');
+  const [dark, setDark] = useState(() => {
+    const mode = localStorage.getItem(THEME_KEY);
+    return mode ? mode === 'dark' : !!window.matchMedia?.('(prefers-color-scheme: dark)').matches;
+  });
+  // Keep the terminal subtree alive when returning to the desk.
+  const [surface, setSurface] = useState<'start' | 'desk' | 'local'>('start');
+  const home = surface !== 'local';
+  const [remoteStale, setRemoteStale] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const remoteRequest = useRef(0);
+  const toggleTheme = () => {
+    localStorage.setItem(THEME_KEY, dark ? 'light' : 'dark');
+    setDark(!dark);
+  };
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [drawerTab, setDrawerTab] = useState<'kb' | 'inspect'>('kb');
-  const [activeView, setActiveView] = useState<'tui' | 'distill'>('tui');
+  const [activeView, setLocalView] = useState<'tui' | 'distill'>('tui');
+  const setActiveView = useCallback((view: 'tui' | 'distill') => {
+    setSurface('local');
+    setLocalView(view);
+  }, []);
 
   const [stateData, setStateData] = useState<StateResponse | null>(null);
   const [remoteData, setRemoteData] = useState<RemoteSnapshot | null>(null);
@@ -131,7 +149,6 @@ export default function App() {
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', dark);
-    localStorage.setItem(THEME_KEY, dark ? 'dark' : 'light');
   }, [dark]);
 
   const refreshBridgeStatus = useCallback(async (): Promise<BridgeStatus | null> => {
@@ -218,12 +235,35 @@ export default function App() {
   }, [refreshBridgeStatus]);
 
   const loadRemote = useCallback(async () => {
+    const request = ++remoteRequest.current;
+    setRefreshing(true);
     try {
-      setRemoteData(await companionApi.fetchRemote());
+      const remote = await companionApi.fetchRemote();
+      if (request === remoteRequest.current) {
+        setRemoteData(remote);
+        setRemoteStale(false);
+      }
     } catch {
-      // offline mode
+      if (request === remoteRequest.current) {
+        setRemoteData(null);
+        setRemoteStale(true);
+      }
+    } finally {
+      if (request === remoteRequest.current) setRefreshing(false);
     }
   }, []);
+
+  useEffect(() => {
+    const wake = () => { if (home && !document.hidden) void loadRemote(); };
+    window.addEventListener('focus', wake);
+    const interval = home ? window.setInterval(wake, 60000) : undefined;
+    return () => {
+      window.removeEventListener('focus', wake);
+      window.clearInterval(interval);
+    };
+  }, [home, loadRemote]);
+
+  const backHome = () => { setSurface('desk'); void loadRemote(); void refreshPendingLoops(); };
 
   const currentWorktree = (stateData?.worktrees || []).find(w => w.id === selectedWtId) || null;
   const currentScopeKey = kbScopeKey(currentWorktree?.projectId, currentWorktree?.id);
@@ -479,7 +519,11 @@ export default function App() {
         setSidebarCollapsed(c => !c);
       } else if (k === '.') {
         ev.preventDefault();
-        setDrawerOpen(d => !d);
+        if (home) {
+          setActiveView('tui');
+          setDrawerTab('kb');
+          setDrawerOpen(true);
+        } else setDrawerOpen(d => !d);
       }
     };
     window.addEventListener('keydown', onKey);
@@ -488,7 +532,7 @@ export default function App() {
       offToast?.();
       window.removeEventListener('keydown', onKey);
     };
-  }, [loadState, notify]);
+  }, [loadState, notify, home, setActiveView]);
 
   const selectSession = (sid: string) => {
     setPreferredSessionId(sid);
@@ -885,6 +929,7 @@ export default function App() {
 
   const paletteItems: PaletteCommand[] = [
     ...liveTaskPaletteItems,
+    ...(home ? [] : [{id: 'act:desk', label: '返回工作台', hint: 'Home', icon: <Sun className="h-4 w-4"/>, run: backHome}]),
     ...(stateData?.worktrees || []).map(wt => ({
       id: 'wt:' + wt.id,
       label: `切换工作区：${wt.title}`,
@@ -956,7 +1001,7 @@ export default function App() {
       label: '切换深色 / 浅色外观',
       hint: 'Theme',
       icon: <Sun className="h-3.5 w-3.5" />,
-      run: () => setDark(d => !d),
+      run: toggleTheme,
     },
     {
       id: 'act:settings',
@@ -1013,9 +1058,39 @@ export default function App() {
       : []),
   ];
 
+  function openInBrowser(url: string) {
+    if (!/^https?:\/\//i.test(url)) {
+      notify('请先检查团队地址', 'err');
+      setSettingsOpen(true);
+      return;
+    }
+    if (window.go?.main?.App?.OpenExternalURL) void window.go.main.App.OpenExternalURL(url);
+    else window.open(url, '_blank', 'noopener,noreferrer');
+  }
+
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-[var(--background)] text-[var(--foreground)]">
+      {home && <DeskHome
+        state={stateData} remote={remoteData} summary={bgSummary}
+        checked={!!backendHealth.lastCheckedAt} stale={remoteStale} refreshing={refreshing}
+        dark={dark} compact={sidebarCollapsed}
+        collapse={() => setSidebarCollapsed(c => !c)}
+        toggleDark={toggleTheme}
+        refresh={() => {void loadState(); void loadRemote(); void refreshPendingLoops();}}
+        search={() => setPaletteOpen(true)} settings={() => setSettingsOpen(true)}
+        create={() => setNewWtOpen(true)}
+        local={id => { if (id) setSelectedWtId(id); setActiveView('tui'); }}
+        manage={() => void openTaskModal('manage')}
+        openWeb={page => {
+          const base = (stateData?.config.serverUrl || '').trim().replace(/\/+$/, '');
+          openInBrowser(base + '/#/' + page);
+        }}
+        viewQuestion={loop => openInBrowser(buildLoopQuestionURL(stateData?.config.serverUrl, loop))}
+        viewResult={i => openInBrowser(buildDeliveryURL(stateData?.config.serverUrl,{...i, ticketId:i.id}))}
+      />}
+      {surface !== 'start' && <div className={home ? 'hidden' : 'flex min-w-0 flex-1'}>
       <Sidebar
+        onHome={backHome}
         collapsed={sidebarCollapsed}
         worktrees={stateData?.worktrees || []}
         selectedWtId={selectedWtId}
@@ -1093,7 +1168,7 @@ export default function App() {
           }
         }}
         onSwitchView={setActiveView}
-        onToggleTheme={() => setDark(d => !d)}
+        onToggleTheme={toggleTheme}
         onOpenSettings={() => setSettingsOpen(true)}
         onToggleRunner={async () => {
           try {
@@ -1107,6 +1182,7 @@ export default function App() {
 
       <div className="flex min-w-0 flex-1 flex-col">
         <Topbar
+          onHome={backHome}
           sidebarCollapsed={sidebarCollapsed}
           drawerOpen={drawerOpen}
           worktree={currentWorktree}
@@ -1259,9 +1335,12 @@ export default function App() {
         </div>
       </div>
 
+      </div>}
+
       <CommandPalette
         open={paletteOpen}
-        items={paletteItems}
+        items={home ? paletteItems.filter(item => !['act:inject','act:drawer','act:risk'].includes(item.id)
+          && !item.id.startsWith('tui:') && !item.id.startsWith('desk:')) : paletteItems}
         headerBanner={paletteHeaderBanner}
         onClose={() => setPaletteOpen(false)}
       />
@@ -1277,7 +1356,10 @@ export default function App() {
             setNewWtOpen(false);
             notify('Worktree 已就绪', 'ok');
             await loadState();
-            if (res.worktree?.id) setSelectedWtId(res.worktree.id);
+            if (res.worktree?.id) {
+              setSelectedWtId(res.worktree.id);
+              setActiveView('tui');
+            }
           } catch (e) {
             notify((e as Error).message, 'err');
           }
@@ -1410,6 +1492,7 @@ export default function App() {
         onSave={async body => {
           try {
             await companionApi.updateConfig(body);
+            setRemoteData(null);
             setSettingsOpen(false);
             notify('配置已保存', 'ok');
             loadState();

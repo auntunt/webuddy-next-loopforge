@@ -22,7 +22,7 @@ func main() {
 		Height:           860,
 		MinWidth:         960,
 		MinHeight:        620,
-		BackgroundColour: &options.RGBA{R: 0, G: 0, B: 0, A: 255},
+		BackgroundColour: &options.RGBA{R: 246, G: 247, B: 249, A: 255},
 		AssetServer: &assetserver.Options{
 			Assets: assets,
 		},
@@ -33,11 +33,10 @@ func main() {
 		},
 		Mac: &mac.Options{
 			TitleBar:                     mac.TitleBarHiddenInset(),
-			Appearance:                   mac.NSAppearanceNameDarkAqua,
 			DisableEscapeExitsFullscreen: true,
 			About: &mac.AboutInfo{
 				Title:   "Webuddy Companion",
-				Message: "轻量级桌面 TUI 指挥台 · 零 MCP 知识嵌入 · 自我蒸馏图谱",
+				Message: "团队协作、后台任务与本地开发工作区",
 			},
 			OnUrlOpen: func(rawURL string) {
 				_ = app.HandleDeepLink(rawURL)

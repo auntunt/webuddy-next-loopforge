@@ -27,12 +27,23 @@ export function CommandPalette({ open, items, headerBanner, onClose }: CommandPa
     : items;
 
   useEffect(() => {
-    if (open) {
-      setQuery('');
-      setCursor(0);
-      setTimeout(() => inputRef.current?.focus(), 15);
-    }
-  }, [open]);
+    if (!open) return;
+    setQuery('');
+    setCursor(0);
+    inputRef.current?.focus();
+    const timer = setTimeout(() => inputRef.current?.focus(), 15);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      clearTimeout(timer);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [open, onClose]);
 
   if (!open) return null;
 

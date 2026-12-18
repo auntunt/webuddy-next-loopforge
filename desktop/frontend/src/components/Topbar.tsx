@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
-import { ChevronDown, ExternalLink, GitBranch, PanelLeft, PanelRight, Terminal } from 'lucide-react';
+import { Home, ChevronDown, ExternalLink, GitBranch, PanelLeft, PanelRight, Terminal } from 'lucide-react';
 import type { BackgroundSummary } from '../lib/backgroundState';
 import type { ToolInfo, WorktreeStatus } from '../lib/types';
 
 interface TopbarProps {
+  onHome: () => void;
   sidebarCollapsed: boolean;
   drawerOpen: boolean;
   worktree: WorktreeStatus | null;
@@ -53,6 +54,7 @@ export function Topbar(props: TopbarProps) {
           <PanelLeft className="h-4 w-4" />
         </button>
 
+        {sidebarCollapsed && <button type="button" onClick={props.onHome} aria-label="返回工作台" title="返回工作台" className="rounded-md p-1 hover:bg-[var(--accent)]"><Home size={15}/></button>}
         <div className="flex min-w-0 items-center gap-2">
           <span className="max-w-[180px] truncate text-[13px] font-semibold tracking-tight text-[var(--foreground)]">
             {worktree ? worktree.title || 'Workspace' : 'Webuddy Companion'}

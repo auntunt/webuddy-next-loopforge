@@ -22,6 +22,8 @@ export interface KBPendingChange {
   latest: ContextSnippet;
   removedExcerpt: string;
   addedExcerpt: string;
+  /** Version currently written in the workspace file on disk when it differs from `previous` (e.g. disk v1, adopted v2 unwritten, remote v3). */
+  diskVersion?: number;
 }
 
 export interface KBScopeState {
@@ -267,12 +269,23 @@ function hydratePendingFromStale(
     if (hasSnippetChanged(baseline, latest) || !baseline.contentSha256) {
       selectedByKey[k] = baseline;
       const { removedExcerpt, addedExcerpt } = computeSnippetChangeDiff(baseline, latest);
+      const rev = revByKey[k];
+      let diskVersion: number | undefined;
+      if (rev && (rev.previousVersion || 0) > 0) {
+        const prevDiffersFromDisk =
+          ((baseline.version || 0) > 0 && baseline.version !== rev.previousVersion) ||
+          (!!rev.previousSha256 && !!baseline.contentSha256 && rev.previousSha256 !== baseline.contentSha256);
+        if (prevDiffersFromDisk) {
+          diskVersion = rev.previousVersion;
+        }
+      }
       pendingChangedByKey[k] = {
         key: k,
         previous: baseline,
         latest,
         removedExcerpt,
         addedExcerpt,
+        ...(diskVersion ? { diskVersion } : {}),
       };
     }
   }

@@ -1,5 +1,6 @@
 import {
   BrainCircuit,
+  Home,
   Moon,
   Plus,
   RefreshCw,
@@ -15,6 +16,7 @@ import { waitingLoopOwnerHint, type BackgroundSummary } from '../lib/backgroundS
 import type { PendingCollabLoop, RemoteSnapshot, RunnerStatus, WorktreeStatus } from '../lib/types';
 
 interface SidebarProps {
+  onHome: () => void;
   collapsed: boolean;
   worktrees: WorktreeStatus[];
   selectedWtId: string;
@@ -142,6 +144,9 @@ export function Sidebar(props: SidebarProps) {
 
       {/* Cmd+K Search Trigger */}
       <div className="px-2 pt-2 pb-1">
+        <button onClick={props.onHome} className="mb-2 flex h-9 w-full items-center gap-2 rounded-md px-2 text-[13px] font-medium text-[var(--foreground)] hover:bg-[var(--accent)]">
+          <Home size={15}/> 返回工作台
+        </button>
         <button
           onClick={props.onOpenPalette}
           className="flex w-full items-center justify-between rounded-md border border-[var(--border)] bg-[var(--muted)] px-2.5 py-1.5 text-[12px] text-[var(--sidebar-muted)] transition hover:border-[var(--input)] hover:bg-[var(--accent)] hover:text-[var(--foreground)]"

@@ -38,8 +38,8 @@ export function NewWorktreeModal({ open, repoPaths, remote, onClose, onCreate }:
 
   return (
     <div onClick={onClose} className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm">
-      <div onClick={e => e.stopPropagation()} className="w-[460px] max-w-[94vw] rounded-xl bg-[var(--popover)] p-4.5 shadow-[var(--shadow-popover)]">
-        <h3 className="mb-3.5 text-[14.5px] font-semibold">新建 / 绑定隔离 Git Worktree</h3>
+      <div onClick={e => e.stopPropagation()} className="w-[460px] max-w-[94vw] rounded-xl bg-[var(--popover)] p-6 shadow-[var(--shadow-popover)]">
+        <h3 className="mb-3.5 text-[17px] font-semibold">新建本地工作区</h3>
         <div className="mb-3">
           <label className="mb-1 block text-[11.5px] font-medium text-[var(--muted-foreground)]">本地仓库目录</label>
           <div className="flex gap-1.5">
@@ -154,18 +154,20 @@ export function SettingsModal({ open, config, onClose, onSave, onInstallProtocol
 
   return (
     <div onClick={onClose} className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm">
-      <div onClick={e => e.stopPropagation()} className="w-[480px] max-w-[94vw] rounded-xl bg-[var(--popover)] p-4.5 shadow-[var(--shadow-popover)]">
-        <h3 className="mb-3.5 text-[14.5px] font-semibold">Companion 连接与本地映射</h3>
+      <div onClick={e => e.stopPropagation()} className="max-h-[92vh] w-[480px] max-w-[94vw] overflow-y-auto rounded-xl bg-[var(--popover)] p-6 shadow-[var(--shadow-popover)]">
+        <h3 className="mb-3.5 text-[17px] font-semibold">连接团队</h3>
         <div className="mb-2.5">
-          <label className="mb-1 block text-[11.5px] text-[var(--muted-foreground)]">Webuddy 控制面 URL</label>
+          <label className="mb-1 block text-[11.5px] text-[var(--muted-foreground)]">团队服务器地址</label>
           <input value={serverUrl} onChange={e => setServerUrl(e.target.value)} className="h-8 w-full rounded-md border border-[var(--border)] bg-[var(--background)] px-2.5 text-[12.5px] outline-none focus:border-[var(--primary)]" />
         </div>
         <div className="mb-2.5">
-          <label className="mb-1 block text-[11.5px] text-[var(--muted-foreground)]">API Bearer Token（留空保持不变）</label>
-          <input type="password" value={apiToken} onChange={e => setApiToken(e.target.value)} placeholder="个人设置 -> API Tokens" className="h-8 w-full rounded-md border border-[var(--border)] bg-[var(--background)] px-2.5 text-[12.5px] outline-none focus:border-[var(--primary)]" />
+          <label className="mb-1 block text-[11.5px] text-[var(--muted-foreground)]">个人访问令牌（已连接时可留空）</label>
+          <input type="password" value={apiToken} onChange={e => setApiToken(e.target.value)} placeholder="在网页版的个人设置中获取 API Token" className="h-8 w-full rounded-md border border-[var(--border)] bg-[var(--background)] px-2.5 text-[12.5px] outline-none focus:border-[var(--primary)]" />
         </div>
+        <details className="mb-4">
+          <summary className="mb-3 cursor-pointer text-[12px] text-[var(--muted-foreground)]">高级设置 · 工作区、仓库映射和执行器</summary>
         <div className="mb-2.5">
-          <label className="mb-1 block text-[11.5px] text-[var(--muted-foreground)]">Worktree 根目录</label>
+          <label className="mb-1 block text-[11.5px] text-[var(--muted-foreground)]">本地工作区根目录</label>
           <input value={wtRoot} onChange={e => setWtRoot(e.target.value)} className="h-8 w-full rounded-md border border-[var(--border)] bg-[var(--background)] px-2.5 text-[12.5px] outline-none focus:border-[var(--primary)]" />
         </div>
         <div className="mb-2.5">
@@ -177,6 +179,7 @@ export function SettingsModal({ open, config, onClose, onSave, onInstallProtocol
           <input type="password" value={runnerToken} onChange={e => setRunnerToken(e.target.value)} className="h-8 w-full rounded-md border border-[var(--border)] bg-[var(--background)] px-2.5 text-[12.5px] outline-none focus:border-[var(--primary)]" />
         </div>
 
+        </details>
         <div className="flex items-center justify-between">
           <button onClick={onInstallProtocol} className="flex h-7 items-center gap-1.5 rounded-md border border-[var(--border)] bg-[var(--card)] px-2.5 text-[11.5px] hover:bg-[var(--accent)]">
             <Link2 className="h-3.5 w-3.5" />

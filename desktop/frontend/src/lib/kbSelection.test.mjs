@@ -252,3 +252,68 @@ test('P1-D desktop: inferUniqueAuthorizedProject only binds unique exact authori
   const offline = inferUniqueAuthorizedProject('/tmp/Q/orders', repoPaths, { ...remote, authOk: false });
   assert.equal(offline.projectId, '');
 });
+
+test('UI rollover: disk v1 with adopted unwritten v2 followed by remote v3 records diskVersion=1 alongside previous v2', () => {
+  const v1 = {
+    id: 'r-roll',
+    source: 'shared_kb',
+    title: '导出约定',
+    content: '版本一口径 V1-OLD',
+    version: 1,
+    contentSha256: 'sha-v1',
+  };
+  const v2 = {
+    id: 'r-roll',
+    source: 'shared_kb',
+    title: '导出约定',
+    content: '版本二口径 V2-ADOPTED',
+    version: 2,
+    contentSha256: 'sha-v2',
+  };
+  const v3 = {
+    id: 'r-roll',
+    source: 'shared_kb',
+    title: '导出约定',
+    content: '版本三口径 V3-LATEST',
+    version: 3,
+    contentSha256: 'sha-v3',
+  };
+  const staleV1vsV2 = {
+    hasManagedFile: true,
+    hasWrittenHistory: true,
+    writtenKeys: ['shared_kb:r-roll'],
+    revisedKeys: ['shared_kb:r-roll'],
+    revisedItems: [
+      {
+        key: 'shared_kb:r-roll',
+        id: 'r-roll',
+        source: 'shared_kb',
+        title: '导出约定',
+        previousVersion: 1,
+        previousSha256: 'sha-v1',
+        previousContent: v1.content,
+        currentVersion: 2,
+      },
+    ],
+  };
+  let scope = restoreKBScopeFromWritten(emptyKBScope(), [v2], [], staleV1vsV2);
+  assert.equal(scope.pendingChangedByKey['shared_kb:r-roll']?.diskVersion, undefined);
+  // Adopt v2 in UI without writing to disk yet.
+  scope = adoptKBKeyUpdate(scope, 'shared_kb:r-roll');
+  assert.equal(scope.pendingChangedByKey['shared_kb:r-roll'], undefined);
+  assert.equal(scope.selectedByKey['shared_kb:r-roll']?.version, 2);
+
+  // Remote advances to v3 while disk still holds v1!
+  const staleV1vsV3 = {
+    ...staleV1vsV2,
+    revisedItems: [{ ...staleV1vsV2.revisedItems[0], currentVersion: 3 }],
+  };
+  scope = applyUnfilteredKBLoad(scope, [v3], [], staleV1vsV3);
+  const change = scope.pendingChangedByKey['shared_kb:r-roll'];
+  assert.ok(change, 'expected pending change when remote advances to v3');
+  assert.equal(change.previous.version, 2);
+  assert.equal(change.latest.version, 3);
+  assert.equal(change.diskVersion, 1);
+  assert.ok(change.removedExcerpt.includes('V2-ADOPTED'));
+  assert.ok(change.addedExcerpt.includes('V3-LATEST'));
+});

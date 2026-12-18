@@ -224,8 +224,17 @@ export function RightDrawer(props: RightDrawerProps) {
                       </div>
                       {pendingChange ? (
                         <div className="mt-1.5 space-y-1 rounded border border-[var(--warning)]/40 bg-[var(--warning-soft)] p-1.5 text-[11px] leading-relaxed text-[var(--foreground)]">
+                          {pendingChange.diskVersion ? (
+                            <div className="text-[10px] font-medium text-[var(--muted-foreground)]">
+                              当前文件 v{pendingChange.diskVersion}
+                            </div>
+                          ) : null}
                           <div className="whitespace-pre-wrap break-words text-[var(--muted-foreground)]">
-                            <span className="font-semibold">原：</span>
+                            <span className="font-semibold">
+                              {pendingChange.diskVersion && pendingChange.previous.version
+                                ? `上次选择 v${pendingChange.previous.version}，尚未写入：`
+                                : '原：'}
+                            </span>
                             {pendingChange.removedExcerpt}
                           </div>
                           <div className="whitespace-pre-wrap break-words font-medium text-[var(--foreground)]">
@@ -304,9 +313,19 @@ export function RightDrawer(props: RightDrawerProps) {
                 <div className="mt-1 space-y-1">
                   {summary.pendingChangedItems.map(item => (
                     <div key={item.key} className="rounded border border-[var(--border)] bg-[var(--card)] p-1.5">
-                      <div className="font-medium">{item.latest.title || item.key}</div>
+                      <div className="flex items-center gap-1.5 font-medium">
+                        <span>{item.latest.title || item.key}</span>
+                        {item.diskVersion ? (
+                          <span className="rounded bg-[var(--muted)] px-1 py-0.5 text-[9.5px] font-normal text-[var(--muted-foreground)]">
+                            当前文件 v{item.diskVersion}
+                          </span>
+                        ) : null}
+                      </div>
                       <div className="whitespace-pre-wrap break-words text-[10.5px] text-[var(--muted-foreground)]">
-                        原：{item.removedExcerpt}
+                        {item.diskVersion && item.previous.version
+                          ? `上次选择 v${item.previous.version}，尚未写入：`
+                          : '原：'}
+                        {item.removedExcerpt}
                       </div>
                       <div className="whitespace-pre-wrap break-words text-[10.5px] font-medium text-[var(--foreground)]">
                         新：{item.addedExcerpt}

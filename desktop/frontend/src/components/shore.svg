@@ -1,0 +1,119 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 530 200" color="#395cca" fill="none" stroke="currentColor" stroke-linejoin="round" stroke-linecap="round">
+  <defs>
+    <linearGradient id="wbcoast-fade">
+      <stop stop-color="white" stop-opacity="0"/>
+      <stop offset=".16" stop-color="white" stop-opacity=".8"/>
+      <stop offset=".28" stop-color="white"/>
+      <stop offset=".77" stop-color="white"/>
+      <stop offset="1" stop-color="white" stop-opacity="0"/>
+    </linearGradient>
+    <mask id="wbcoast-frame"><path fill="url(#wbcoast-fade)" stroke="none" d="M0 0h530v200H0z"/></mask>
+    <pattern id="wbcoast-rock" width="3.1" height="3.1" patternUnits="userSpaceOnUse" patternTransform="rotate(32)"><path stroke-width=".8" d="M.5 0v3.1"/></pattern>
+    <pattern id="wbcoast-arc" width="1.8" height="3.1" patternUnits="userSpaceOnUse" patternTransform="rotate(-8)"><path stroke-width=".7" d="M.4 0v3.1"/></pattern>
+    <pattern id="wbcoast-grass" width="4" height="3" patternUnits="userSpaceOnUse" patternTransform="rotate(71)"><path stroke-width=".62" d="M1 0v3M3 0v3"/></pattern>
+    <g id="wbcoast-fir" fill="currentColor" stroke="none">
+      <path d="M.1-49l1.1 6 2 2.5-1.7-.4 3 4.1-3.1-1.3 1 3.2 3.4 2.4-2.5.1 2.2 2-4.8-1.4.7 1.8 4.9 3.8-2.3-.3 4.6 3-4.5-.4 1.6 1.5-4.3-1.5 1.2 2 3.8 2 3.1 3.2-5.3-1.5 2.6 2.5-5.9-2.4.4 1.4 4.2 3 3.1.3-1 1.1 3.7 2.1-4.4-.6 1.5 1.5-3.2-1.2-3.6-2.4.5 2.5 3.2 2.1 2.5.6-1.1 1.1 5.3 1.9-2.5.4 1.5 1-6.1-1.3.6 1.4L1-8.3V0h-2v-8.8l-6.6 4.4 1.9-2.2-4.3 1.3-3.3-.7 5.5-2.6-2.6.3 4.8-2.3 4.7-3.6-.1-1.1-5.1 2.9.7-1.8-5.5 1 4.2-2.3-1.4-.2 6.8-5.9-5.8 2.2 1.6-1.8-3.9.3 4.2-2.2-1-.6 5-2.9-.2-2-2.8 1.5 1-1.8-4.6 1.4 4-3.4-1.4-.4 4.2-2.7.4-1.9-5.3 1.2 2.8-2.4-1.8.2 3.6-3.4-3.3 1.1 2.9-3.3-1.1.1z"/>
+    </g>
+    <g id="wbcoast-pine">
+      <path stroke-width="1.8" d="M0 0q1-17-5-25t-2-26m-1 30q-6-13-17-14m20 9q2-14 10-14m-13 4q-5-8-14-8"/>
+      <path d="M-2-9q-6-12-16-13m14-6q-3-10-13-12m6 13q-3-8-9-11M-2-17q3-11 11-11m-17-14q2-8 5-10"/>
+      <g fill="currentColor" stroke="none">
+        <path d="M-32-46l6-1-2-1 4-1-1-1 8-1-3-2 5-.5-1-.8 5-.5-2.5-1.1 7-2 4 1 1 1 5 1-2 .9 5 2-3.5.3 2.3 1-10 .8-6.5-.3 4.1 2.1-4 1.8-5.9-.7 1.6 1.4-8 1.7-10 .4 4-1z"/>
+        <path d="M-3-42l4-2-1-1 5-.2-1.2-1.5 6 .5-2 1 5 1-1 .8 4.5 1.7-5.5.8 2.2 1.4-9.4-.4-5.5 2 1.5-2-4 .5zM-28-40l6-1 2-2 5 1-2 1 5 1-2 .5 4 1-1.3 2-6-.8 2.2 2.4-5.2 1.1-6.5-.7-.4-1.3-7.6.8-3.9-1.9 6-1.4-1.7-1.6zM2-28l6-3-.5-1 4 .3 1.7-1.4 4.5 1.3-1 1 5.2 1.8-7.1 1 1.5 1-7.4-.5-7.2 2.3zM-8-21l-7 1.1-4-1.2-1.5-1.3-8 .3-4-1.9 5-1.9-1.8-1.3 7.8-1 3 1.2 4.6.7-2 1.3 6 1-1.8 1z"/>
+      </g>
+    </g>
+    <path id="wbcoast-wave" d="M0 2h5l4-.6h10l2 .3h3m5-.3h4m5-1.1 9 .3L54 0h8m9 1h5m4-1h13m4 .2h3M12 4h5m6-.8h6l2 .3h10m11-1h8l6-.4h3m11 1.5h14m13-2h5"/>
+    <path id="wbcoast-chop" d="M0 1h4l2-1 3 1h7m6 1h10l4-.3h7m7 0h3m3-.2 7 .2 2-.5h6m-56 3h10m8 0h5m23-1.2h4l6 .5h3m3-.5 2-1 4 1h6"/>
+  </defs>
+  <g mask="url(#wbcoast-frame)">
+    <g opacity=".62" stroke-width=".85">
+      <path d="M22 88h68c2-4 9-7 14-5 6-10 13-8 18-8 6-12 17-13 24-10 4 2 7 6 7 10 4-2 8 1 10 4 7-3 14 2 15 5l23 2h-46m-82 7h37m6 0h8m12-1h42m5-.7h8m-78-6h14m6.5-2h26m-47-3h6m-23 6h9m-39 5h23"/>
+      <path opacity=".6" d="M102 87h46m-35-2h50m-46-2h7m35 2h19m-39 3h49m-70-8h7m-11-2h19m-7-6q8-10 17-5"/>
+      <path d="M40 62h47q3-6 10-5 6-5 12-2 5-5 10-3 4 2 4 5 5-2 9 1l21 1m-75 6h29m-14-4h25m-5 2h12m-16-5h7m-2-3h5m-60-8h39m9 0h8m31 11h13M166 45h22q4-7 9-5 9-13 22-5 3 2 3 4 5-2 9 2h15m-54 7h13m-27-5h32m-8-2h21m-28 9h6m16-6h16m-38-4h6m36-3h16m-50-8h12"/>
+      <path opacity=".9" d="M364 62h36c2-5 8-6 10-5 2-8 10-13 19-9 6-11 21-14 29 0 8-3 15 2 17 7h28m-117 11h28m-5-5h50m-55-2h29m-11-2h19m-23-2h7m16 2h12m-4 7h42m-36-7h18m-17 2h6m-31-5h5m-23-3h6m14 0h11m-24-13h18m17-5h20M361 48h35m-24-5h15m-8 39h26m22-4h39m12-2h11"/>
+    </g>
+    <g opacity=".68" stroke-width=".95">
+      <path d="M182 116a32 32 0 1 1 61-11"/>
+      <path opacity=".5" d="M200 74h26m-29 2h32m-34 2h36m-39 2h42m-44 2h46m-48 2h49m-55 12h66m-68 3h66m-66 3h50m-49 3h42m-41 3h38m-38 3h24"/>
+      <path d="M226 91h34m5 0h9m-38-2h10m-23 5h20m-30 0h6"/>
+    </g>
+    <g fill="currentColor" stroke="none">
+      <path d="M252 62q7-1 11 3 4-7 13-7-8 2-12.8 10Q259 63 252 62m30-12q5-2 9 1 2-5 9-6-5 2-8 8.5zM236 54q4-.4 7 2 3-3.5 8-3-5 1-8 5.5zM274 74q6-.4 9 2 1-4 8-4-5 1-8 6zM385 28q5 0 7 2 2-4 8-5-5 3-7.5 7z"/>
+    </g>
+    <g opacity=".38">
+      <path d="M-5 127l29-4 16-4 8 .5 10-4 9 1 16-8 10-1 10-5 11 2 16-6 8-3 16 5 3 3 20 7 8-2 15 6 10-2 21-9 8-4 6-1 7-4 9 3 4 3 11-3 6-4 5 1 11-4 10 2 8 5 11 4m28-2 34-6 9-4 14 1 14 9 22-5 17 1 19-7 4 2 14-5 8 .2 13-6 20 8"/>
+      <path fill="url(#wbcoast-grass)" stroke="none" d="M42 121l41-13 19-4 36-9 19 8 20 7 8-2 15 6 31-11 21-9 13 6 34-11 23 12v35H50zm332-24 14-7 14 1 14 9 22-5 17 1 19-7 4 2 14-5 8 .2 13-6 20 8v44H374z"/>
+      <path stroke-width=".8" d="M106 109l13-4 15-7m-13 9 11-6m-1 4 8-7m1 2 7 5m-4-7 14 9m-5-4 12 6m56 3 19-8 9-7m-13 11 11-6m-1 3 7-7m2 1 6 3m12-2 8-4m-2 6 7-5 11-5m-3 5 6-4 8 6m81-6 9 2m89 2 17-7"/>
+    </g>
+    <g opacity=".52">
+      <path d="M0 105l37 1 10-2 18 5 9-1 9 4 7-2 6 2 17 2 16 7 16 1 19 7 14 1 11-3 19-3 8-4 13 1 14-5 8 2 14-8 14 1 23-9 18 2m125 16 41-14 13 2 20-7 16 3"/>
+      <path fill="currentColor" stroke="none" opacity=".17" d="M0 105l37 1 10-2 18 5 9-1 9 4 7-2 6 2 17 2 16 7 16 1 19 7 14 1 11-3 19-3 8-4 13 1 14-5 8 2 14-8 14 1 23-9 18 2v37H0z"/>
+      <path stroke-width=".9" d="M10 110h22m8-3 19 3 3 2 5 1m-11-6 16 7m3-4 12 6m-3-3 10 6m-4-7 11 6m1-3 12 6m2-2 14 6m55 6 17-3 13-5m1 4 16-3m9-5-12 9m7 0 8-7m4 0-7 8m13-9-6 10m13-15-9 15m3-1 10-16m3 0-10 16m18-15-15 16m19-16-11 15m13-12-6 8M5 128h117m-98 3h42m23 0h25m-59 2h67m5-3h17m-16 3h15m30 1h34m7-1h48m-74 3h56m-66 2h15m7 0h25"/>
+      <path d="M0 141h260m-110-2h39m20 0h52M0 143h44m6 0h59m10 0h21m44 1h11m3-1h24"/>
+    </g>
+    <g stroke-width=".85" opacity=".75">
+      <use href="#wbcoast-wave" x="17" y="145"/><use href="#wbcoast-wave" x="137" y="145"/>
+      <use href="#wbcoast-chop" x="44" y="150"/><use href="#wbcoast-chop" x="180" y="150"/>
+      <use href="#wbcoast-wave" x="1" y="156"/><use href="#wbcoast-wave" x="181" y="157"/>
+      <use href="#wbcoast-chop" x="70" y="162"/><use href="#wbcoast-wave" x="170" y="163"/>
+      <use href="#wbcoast-wave" x="23" y="169"/><use href="#wbcoast-chop" x="141" y="169"/>
+      <use href="#wbcoast-wave" x="222" y="170"/><use href="#wbcoast-chop" x="114" y="177"/>
+      <use href="#wbcoast-wave" x="186" y="178"/><use href="#wbcoast-wave" x="279" y="179"/>
+      <use href="#wbcoast-chop" x="215" y="185"/><use href="#wbcoast-wave" x="304" y="188"/>
+      <path d="M68 175h30m6-1h6m6 0h12m8 6h8m19 4h23m-7-3h9m5 0h5m8 4h6m17 8h17m11-1h34m14 2h9m44-9h54m12-2h46m16 1h20M5 153h37m-20 10h9m5-1h31m48-4h12m5 0h6m-15-7h14m12 12h20m71-2h14m-22 6h38m9 7h57m-92 2h17"/>
+    </g>
+    <g fill="currentColor" stroke="none">
+      <path d="M133 155q22 3 45 0l-8 6h-30z"/><path stroke="currentColor" fill="url(#wbcoast-grass)" d="M156 113l1 41h-20q15-19 19-41m4 9 15 31h-14z"/>
+
+      <path d="M213 148h15l-3 2h-9zm8-15v14h-7zm1 3v11h5z"/>
+    </g>
+    <path d="M158 154v-46l-9 2 7 2m-4 50h12m5-2h8m-42 0h7m0 4h21m-15 2h20m-16 2h7"/>
+    <g opacity=".54">
+      <use href="#wbcoast-fir" transform="translate(277 121)scale(.33)"/>
+      <use href="#wbcoast-fir" transform="translate(287 122)scale(.55)"/>
+      <use href="#wbcoast-fir" transform="translate(296 116)scale(.41)"/>
+      <use href="#wbcoast-fir" transform="translate(303 116)scale(.56)"/>
+      <use href="#wbcoast-fir" transform="translate(319 113)scale(.52)"/>
+      <use href="#wbcoast-fir" transform="translate(387 112)scale(.54)"/>
+      <use href="#wbcoast-fir" transform="translate(396 113)scale(.72)"/>
+      <use href="#wbcoast-fir" transform="translate(406 115)scale(.58)"/>
+      <use href="#wbcoast-fir" transform="translate(416 116)scale(.67)"/>
+      <use href="#wbcoast-fir" transform="translate(446 134)scale(.88)"/>
+      <use href="#wbcoast-fir" transform="translate(459 136)scale(.79)"/>
+      <use href="#wbcoast-fir" transform="translate(477 135)scale(.61)"/>
+      <use href="#wbcoast-fir" transform="translate(496 140)scale(.72)"/>
+    </g>
+    <use href="#wbcoast-pine" transform="translate(312 112) scale(.54)"/>
+    <use href="#wbcoast-pine" transform="translate(423 116) scale(1.05)"/>
+    <use href="#wbcoast-pine" transform="translate(445 125)scale(.83)"/>
+    <use href="#wbcoast-fir" transform="translate(396 115)scale(.44)"/>
+    <use href="#wbcoast-fir" transform="translate(407 118)scale(.59)"/>
+    <use href="#wbcoast-fir" transform="translate(434 124)scale(.75)"/>
+    <use href="#wbcoast-fir" transform="translate(470 128)scale(.92)"/>
+    <use href="#wbcoast-fir" transform="translate(487 134)scale(.72)"/>
+    <g stroke-width="1.35">
+      <path d="M324 111l8-64h18l8 64M329 46h24l-4 5h-16zM332 45V29l9-7 9 7v16M341 22V12"/>
+      <path d="M337 19h8l-4-4zm-8 11 12-10 12 10-2 1h-20zm-4 14h32v2h-32zm7 3h18l-2 3h-14zm-4 27 2-13h22l2 13zm-2 24 1-10h28l1 10z" fill="currentColor"/>
+      <path d="M326 44v-7h30v7m-21-13v6m12-6v6m-15 3h18"/>
+      <path stroke-width=".85" d="M329 37v7m3-6v6m3-6v6m3-6v6m3-6v6m3-6v6m3-6v6m3-6v6m3-6v6M336 54h10m-14-2h17m-21 27h12m-4 2h8m4 3h4m-11 1h5m-13 18h9m-16 2h7m-4-4h2"/>
+      <path fill="url(#wbcoast-arc)" stroke="none" d="M341 51h9l8 60h-13z"/>
+      <path d="M336 54h2v4h-2zm-2 24h2v5h-2zm-1 33v-7a2.5 2.5 0 0 1 5 0v7z" fill="currentColor"/>
+      <circle cx="341" cy="34" r="1.7" fill="currentColor"/>
+      <path d="M357 111V95l8-9 9 9v16m0-16h20v17M382 86v-6h4v6"/>
+      <path d="M365 86h21l10 10h-22zM357 96l8-10-1-1-9 9zm15 1h23m-34 4h2v4h-2zm7-1h2v4h-2zm10 1h2v5h-2zm7 0h3v5h-3z" fill="currentColor"/>
+      <path d="M376 97h17v13h-17z" fill="url(#wbcoast-rock)" stroke="none"/>
+    </g>
+    <g stroke-width=".8">
+      <path d="M281 126l17-11 18-4 12-3m-24 5v-8m8 7v-9m8 7v-7m-21 4 25-5m-24 8 24-5m73 9 14-2 11 2 6 4 12 2 3 3 28 4 23 7"/>
+      <path d="M278 124l13-7 16-1 12-4 14-2 28 1 17-2 33 7 17 9 23-1 27 6 14 3 41 15-1 16-227-16z" fill="url(#wbcoast-grass)" stroke="none"/>
+    </g>
+    <path d="M216 158l14-7 5-10 6-2 2-3 10-1 6-5 8-1 4-6 9-1 6-5h11l5 2 15-4 10 2 8-2 7 3 7-2 13 4 10-1 19 6 8-1 10 2 14 7 21-1 18 6 11-1 18 5 15 4 26-1" stroke-width="1.6"/>
+    <path fill="currentColor" stroke="none" opacity=".14" d="M223 156l13-11 9-9 9-1 7-4 6-1 9-7 24-4 29 1 14-1 30 2 24 5 27 8 19-2 20 7 22 1 45 8v17l-102 3-60-2-26-4-16-9-13-2-30 4z"/>
+    <path stroke-width=".9" d="M224 157l9-5 6-10 9-3 11-1 11 3 2 5 3 1-4 4-6-1-4 4h-18m-9-4 7-3 4-6m-8 11 6-3 5-8 6 3 4 5 4-4 3 2m-7-11 8-4 4 1 5-8 13-3 4-4 8 1 3 8 4 2 2 6 8 4-8 3-2 5-12 3-7-1-8 4-10-1m3-13 9-4 7-11 4-2-1 4-5 8 3 4 7 1 3 5 6-3m-29 6 6-3 4-5 7 5-4 3m9-24 3 5-1 5 4 2m-31-2-4 2-2 3m30-16 14-2 5 5-7 3 8 2 7-3 6 6 4 7 9 3 1 5 6 2-2 4-15-2-5 3-19 1m4-6 10-10 3-6m6 12-5-4-2 2m-4 6 7-4 9 4m-12-21 10-1 10-5 11-1 5 6 16 4 8 7 18-4 9 3 18-3 20 6 9 7 17-2 28 8 15-1m-180-24 8 5 5 5-1 7 11 6 9-6 5 4 9 1m-37-27 12 2 3 7 4 6 8-2 6 10m-22-10-3-5-8-2m41-1 11 6 9 2m-114 24h17m18 1h14m-58 1h23m-14-2h10m-18 0h8"/>
+    <path fill="url(#wbcoast-rock)" stroke="none" d="M222 157l11-6 7-9 7-2-4 9-8 7zm29-16 10 2 3 4 6-4-2 6-6 5h-13zm20-7 10-7 7-3-6 11-8 3zm18 4 8-11 2-8 5 9 6 6-6 6-5 5-2-5zm18 1 7-7 12-4-6 12-13 10-13 1 4-5zm19-14 15-6 17 1-6 9-14-3-7 1zm14 7 6 1 7 11 12-10 4 13-12 2-7 4-9-3zm26-6 13 4 28 2 21 5 6 13-49 4-9-18z"/>
+    <path fill="url(#wbcoast-grass)" stroke="none" d="M206 156l8-3 4 1 8-2-1 3 7 1zm45-4 3-5 4 4 6 2zm25-8 8-5-4 6-3 3zm5 8 9-8-1 3 5 1-1 2zm47 0 5-5 7 6zM304 125l8-2-5 4zm43-7 8-2 18 2 8 3-5 2-13-3-7 3zm33 20 7 6-3 2 2 4-9-2zm-75 20 19-5 7 3 12-1 6-6 11 1 6-7 7 5 15-2 16-6 10 1 19-5 15 5 20-2 8 4 14 2 40 3v19l-115 3-49-4-31-7z"/>
+    <path d="M258 180l9-4h10l6-3 5 1 10-3 3-5 11-2 8 1 8-6 12 1 10-5 23 1 12-5 5 1 17-4 13-5 28 6 24 1 57 2m-249 30h19l3-2 9-1 4-3 12-2 12 3h15l12 3 26-1 10 2h36m-133-7 3-3 6 1 6-5 4 2 7-2 7 2 8-5 18 2m-37 11 10-4 12 2 12-9 12 1 8-5 4-4 7 1 8-4 10 6 18-4"/>
+    <path fill="url(#wbcoast-rock)" stroke="none" d="M263 179l11-3 5 2 11-6 8-1-4 5 12-4 8-7 3 3 11-5 13-2 14 2-5 9 14-4 11-7 14-7 55-4 89 3v21l-55 2-75 2-20 1-44-4-24-1-15 6z"/>
+    <path fill="currentColor" opacity=".8" stroke="none" d="M274 181l7-4 5 2 12-2-4 4zm19-3 7-5 7 1 5-5 7 2-10 3-6 4zm28-6 7-4 6-3 8 4 8-1-8 6-7-2zm30 3 10-6 6 1 5-7 6-1 3 5-12 9zm24 0 13-13 13 2 6-5 31-4 15 5 21-1 44 5 10 9-30 3-80-2-14 5-15-3zm-63 9 12-3 9 3zm48 0 7-2 14 1-4 2z"/>
+  </g>
+</svg>

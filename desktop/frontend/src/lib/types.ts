@@ -77,20 +77,17 @@ export interface StateResponse {
 }
 
 export interface RemoteSnapshot {
+  projects?: Array<{ id: string; key: string; name: string }>;
+  warnings?: string[];
   serverUrl: string;
   reachable: boolean;
   authOk: boolean;
   user?: {
     id: number;
     loginName: string;
-    chineseName?: string;
     isGuest?: boolean;
+    chineseName?: string;
   };
-  projects?: Array<{
-    id: string;
-    key: string;
-    name: string;
-  }>;
   issues: Array<{
     id: string;
     projectId: string;
