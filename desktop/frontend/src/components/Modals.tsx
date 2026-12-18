@@ -634,7 +634,9 @@ export function ReusedDaemonQuitModal({
           </div>
           <p className="mt-2 text-[12px] leading-relaxed text-[var(--muted-foreground)]">
             {mode === 'quit'
-              ? `当前窗口复用已有本地后台进程，无法在此直接停止该共享进程。当前共有 ${activeCount} 项运行中、${waitingCount} 项等待答复；仅关闭窗口后后台会继续运行。`
+              ? status?.ownsDaemon
+                ? `当前共有 ${activeCount} 项运行中、${waitingCount} 项等待答复；仅关闭窗口后 Companion 后台会继续运行并回传结果，你可以放心离开。`
+                : `当前窗口复用已有本地后台进程，无法在此直接停止该共享进程。当前共有 ${activeCount} 项运行中、${waitingCount} 项等待答复；仅关闭窗口后后台会继续运行。`
               : `当前共检测到 ${loops.length} 项进行中或等待答复的协作任务。取消前会显示任务详情与影响范围，并核对最新状态版本，避免误伤新进度。`}
           </p>
 

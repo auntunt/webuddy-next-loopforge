@@ -124,6 +124,33 @@ export default function App() {
     }
   }, []);
 
+  const refreshPendingLoops = useCallback(async (): Promise<PendingCollabLoop[]> => {
+    try {
+      const res = await companionApi.fetchPendingLoops();
+      const list = Array.isArray(res.loops) ? res.loops : [];
+      setPendingLoops(list);
+      return list;
+    } catch {
+      return [];
+    }
+  }, []);
+
+  const openTaskModal = useCallback(async (modalMode: 'quit' | 'manage', preloadedStatus?: BridgeStatus | null) => {
+    const [loops, st] = await Promise.all([
+      refreshPendingLoops(),
+      preloadedStatus ? Promise.resolve(preloadedStatus) : refreshBridgeStatus(),
+    ]);
+    setPendingLoops(loops);
+    if (st) setBridgeStatus(st);
+    setReusedQuitMode(modalMode);
+    setReusedQuitOpen(true);
+  }, [refreshBridgeStatus, refreshPendingLoops]);
+
+  const openCollabWeb = useCallback(() => {
+    const url = stateData?.config?.serverUrl;
+    if (url) void window.go?.main?.App?.OpenExternalURL?.(url);
+  }, [stateData?.config?.serverUrl]);
+
   const loadState = useCallback(async () => {
     const request = ++stateRequest.current;
     try {
@@ -252,31 +279,45 @@ export default function App() {
     loadState();
     loadRemote();
     void refreshBridgeStatus();
-  }, [loadState, loadRemote, refreshBridgeStatus]);
+    void refreshPendingLoops();
+  }, [loadState, loadRemote, refreshBridgeStatus, refreshPendingLoops]);
 
   useEffect(() => {
     if (paletteOpen) {
       void refreshBridgeStatus();
+      void refreshPendingLoops();
     }
-  }, [paletteOpen, refreshBridgeStatus]);
+  }, [paletteOpen, refreshBridgeStatus, refreshPendingLoops]);
 
+  // Continuously poll background collab loops & bridge status every 600ms and
+  // immediately on window focus so the Mac desktop window always shows accepted
+  // tasks and safe-to-close cues without lag when switching back from the browser.
   useEffect(() => {
-    if (!reusedQuitOpen) return;
     let cancelled = false;
     const tick = async () => {
       try {
-        const [res] = await Promise.all([companionApi.fetchPendingLoops(), refreshBridgeStatus()]);
-        if (!cancelled) setPendingLoops(res.loops || []);
+        const [res, st] = await Promise.all([companionApi.fetchPendingLoops(), refreshBridgeStatus()]);
+        if (!cancelled) {
+          setPendingLoops(Array.isArray(res.loops) ? res.loops : []);
+          if (st) setBridgeStatus(st);
+        }
       } catch {
-        // ignore transient poll errors while modal is open
+        // ignore transient poll errors while bridge starts up
       }
     };
-    const timer = window.setInterval(() => void tick(), 3000);
+    const onWake = () => {
+      if (!document.hidden) void tick();
+    };
+    const timer = window.setInterval(() => void tick(), 600);
+    window.addEventListener('focus', onWake);
+    document.addEventListener('visibilitychange', onWake);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
+      window.removeEventListener('focus', onWake);
+      document.removeEventListener('visibilitychange', onWake);
     };
-  }, [reusedQuitOpen, refreshBridgeStatus]);
+  }, [refreshBridgeStatus]);
 
   useEffect(() => {
     const timer = window.setInterval(() => {
@@ -595,7 +636,80 @@ export default function App() {
     }
   };
 
+  const activeLoopCount = bridgeStatus?.activeLoops || 0;
+  const waitingLoopCount = bridgeStatus?.waitingLoops || 0;
+  const pendingTotal = Math.max(pendingLoops.length, activeLoopCount + waitingLoopCount);
+  const hasPendingLoops =
+    pendingTotal > 0 || Boolean(bridgeStatus?.needsSyncPoll) || (bridgeStatus?.pendingSyncCount || 0) > 0;
+  const canStopDaemon = bridgeStatus?.canStopDaemon === true;
+
+  const paletteHeaderBanner = hasPendingLoops ? (
+    <div className="flex items-center justify-between gap-2">
+      <span className="flex min-w-0 items-center gap-1.5">
+        <span
+          className={`h-2 w-2 shrink-0 rounded-full ${
+            activeLoopCount > 0 ? 'bg-[var(--success)] shadow-[0_0_6px_var(--success)]' : 'bg-[var(--warning)]'
+          }`}
+        />
+        <span className="truncate font-medium">
+          {activeLoopCount > 0
+            ? `后台执行中 · ${pendingTotal || activeLoopCount} 项任务`
+            : waitingLoopCount > 0
+              ? `等待网页答复 · ${waitingLoopCount} 项任务`
+              : '后台同步中'}
+          {pendingLoops[0] ? `（${pendingLoops[0].topicTitle || pendingLoops[0].topicId} · 第 ${Math.max(1, pendingLoops[0].round || 1)} 轮）` : ''}
+        </span>
+      </span>
+      <span className="shrink-0 text-[10.5px] text-[var(--muted-foreground)]">关窗/⌘Q 后台继续</span>
+    </div>
+  ) : null;
+
+  const liveTaskPaletteItems: PaletteCommand[] = [
+    ...pendingLoops.map(lp => ({
+      id: 'loop:' + lp.id,
+      label: `${lp.status === 'waiting_human' ? '等待网页答复' : '后台执行中'}：${lp.topicTitle || lp.topicId}（第 ${Math.max(1, lp.round || 1)} 轮）`,
+      hint: '可关窗离开 · 管理',
+      icon: <Zap className="h-3.5 w-3.5 text-[var(--success)]" />,
+      run: () => void openTaskModal('manage'),
+    })),
+    ...(hasPendingLoops
+      ? [
+          {
+            id: 'act:manage-tasks',
+            label: `管理或取消进行中的后台任务（共 ${pendingTotal || 1} 项）`,
+            hint: 'Tasks',
+            icon: <Terminal className="h-3.5 w-3.5" />,
+            run: () => void openTaskModal('manage'),
+          },
+          ...(window.go?.main?.App?.RequestQuit || window.go?.main?.App?.GetBridgeStatus
+            ? [
+                {
+                  id: 'act:quit-window',
+                  label: `仅退出窗口，后台继续运行（${pendingTotal || 1} 项任务）`,
+                  hint: '安全离开',
+                  icon: <Terminal className="h-3.5 w-3.5" />,
+                  run: async () => {
+                    const fresh = (await refreshBridgeStatus()) ?? bridgeStatus;
+                    const freshHasPending =
+                      (fresh?.activeLoops || 0) + (fresh?.waitingLoops || 0) > 0 ||
+                      Boolean(fresh?.needsSyncPoll) ||
+                      (fresh?.pendingSyncCount || 0) > 0;
+                    if (freshHasPending) {
+                      await openTaskModal('quit', fresh);
+                      return;
+                    }
+                    const res = await window.go?.main?.App?.RequestQuit?.(false);
+                    if (res) notify(res.message, res.willQuit ? 'ok' : 'err');
+                  },
+                },
+              ]
+            : []),
+        ]
+      : []),
+  ];
+
   const paletteItems: PaletteCommand[] = [
+    ...liveTaskPaletteItems,
     ...(stateData?.worktrees || []).map(wt => ({
       id: 'wt:' + wt.id,
       label: `切换工作区：${wt.title}`,
@@ -678,21 +792,7 @@ export default function App() {
     },
     ...(window.go?.main?.App?.RequestQuit || window.go?.main?.App?.GetBridgeStatus
       ? (() => {
-          const canStop = bridgeStatus?.canStopDaemon === true;
-          const pendingTotal = (bridgeStatus?.activeLoops || 0) + (bridgeStatus?.waitingLoops || 0);
-          const hasPending = pendingTotal > 0 || Boolean(bridgeStatus?.needsSyncPoll) || (bridgeStatus?.pendingSyncCount || 0) > 0;
-          const openReusedModal = async (st: BridgeStatus | null, modalMode: 'quit' | 'manage') => {
-            try {
-              const res = await companionApi.fetchPendingLoops();
-              setPendingLoops(res.loops || []);
-            } catch {
-              setPendingLoops([]);
-            }
-            if (st) setBridgeStatus(st);
-            setReusedQuitMode(modalMode);
-            setReusedQuitOpen(true);
-          };
-          if (canStop) {
+          if (canStopDaemon) {
             return [{
               id: 'act:quit-stop',
               label: '退出并停止本地后台',
@@ -707,9 +807,10 @@ export default function App() {
               },
             }];
           }
-          const items: PaletteCommand[] = [{
+          if (hasPendingLoops) return [];
+          return [{
             id: 'act:quit-window',
-            label: pendingTotal > 0 ? `仅退出窗口，后台继续运行（${pendingTotal} 项任务）` : '仅退出窗口，后台继续运行',
+            label: '仅退出窗口，后台继续运行',
             hint: 'Quit',
             icon: <Terminal className="h-3.5 w-3.5" />,
             run: async () => {
@@ -724,26 +825,13 @@ export default function App() {
                 Boolean(fresh?.needsSyncPoll) ||
                 (fresh?.pendingSyncCount || 0) > 0;
               if (freshHasPending) {
-                await openReusedModal(fresh, 'quit');
+                await openTaskModal('quit', fresh);
                 return;
               }
               const res = await window.go?.main?.App?.RequestQuit?.(false);
               if (res) notify(res.message, res.willQuit ? 'ok' : 'err');
             },
           }];
-          if (hasPending) {
-            items.push({
-              id: 'act:manage-tasks',
-              label: '管理或取消进行中的后台任务',
-              hint: 'Tasks / Quit',
-              icon: <Terminal className="h-3.5 w-3.5" />,
-              run: async () => {
-                const fresh = (await refreshBridgeStatus()) ?? bridgeStatus;
-                await openReusedModal(fresh, 'manage');
-              },
-            });
-          }
-          return items;
         })()
       : []),
   ];
@@ -755,6 +843,8 @@ export default function App() {
         worktrees={stateData?.worktrees || []}
         selectedWtId={selectedWtId}
         remote={remoteData}
+        pendingLoops={pendingLoops}
+        bridgeStatus={bridgeStatus}
         activeView={activeView}
         distillScore={distillReport ? distillReport.overallScore : null}
         dark={dark}
@@ -773,8 +863,10 @@ export default function App() {
           loadState();
           loadRemote();
           loadKB();
+          void refreshPendingLoops();
         }}
         onOpenPalette={() => setPaletteOpen(true)}
+        onManageLoops={() => void openTaskModal('manage')}
         onEjectItem={async ({ title, ...item }) => {
           if (continuing.current) return;
           continuing.current = true;
@@ -831,8 +923,11 @@ export default function App() {
           worktree={currentWorktree}
           tools={stateData?.tools || []}
           layoutCount={layoutCount}
+          pendingLoops={pendingLoops}
+          bridgeStatus={bridgeStatus}
           onToggleSidebar={() => setSidebarCollapsed(c => !c)}
           onToggleDrawer={() => setDrawerOpen(o => !o)}
+          onManageLoops={() => void openTaskModal('manage')}
           onLaunchTUI={launchTUI}
           onWakeDesktop={wakeDesktop}
           onChangeLayout={setLayoutCount}
@@ -849,6 +944,9 @@ export default function App() {
                 dark={dark}
                 worktree={currentWorktree}
                 tools={stateData?.tools || []}
+                pendingLoops={pendingLoops}
+                bridgeStatus={bridgeStatus}
+                serverUrl={stateData?.config?.serverUrl}
                 onSelectSession={selectSession}
                 onInjectSession={sid => materializeKB(sid)}
                 onKillSession={async sid => {
@@ -861,6 +959,8 @@ export default function App() {
                   setDrawerTab('kb');
                   setDrawerOpen(true);
                 }}
+                onManageLoops={() => void openTaskModal('manage')}
+                onOpenCollabWeb={openCollabWeb}
                 onExitSession={() => loadState()}
               />
             ) : (
@@ -964,7 +1064,12 @@ export default function App() {
         </div>
       </div>
 
-      <CommandPalette open={paletteOpen} items={paletteItems} onClose={() => setPaletteOpen(false)} />
+      <CommandPalette
+        open={paletteOpen}
+        items={paletteItems}
+        headerBanner={paletteHeaderBanner}
+        onClose={() => setPaletteOpen(false)}
+      />
 
       <NewWorktreeModal
         open={newWtOpen}

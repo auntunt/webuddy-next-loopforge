@@ -2451,8 +2451,29 @@ export default function App() {
                     ["codex", "claude-code", "agy"].includes(rt.provider) && rt.authMode !== "personal",
                   ),
               );
+              const onlineCompanions = chat.onlineCollabDevices || [];
+              const companionNames = onlineCompanions
+                .slice(0, 2)
+                .map((d) => d.name || d.id)
+                .filter(Boolean)
+                .join("、");
+              const companionInfoOnly = selectableMachines.length === 0 && onlineCompanions.length > 0;
               return (
-                <div className="credential-notice" role="status" style={{ flexWrap: "wrap", gap: 8 }}>
+                <div
+                  className="credential-notice"
+                  role="status"
+                  style={
+                    companionInfoOnly
+                      ? {
+                          flexWrap: "wrap",
+                          gap: 8,
+                          background: "var(--surface, #f8fafc)",
+                          borderColor: "var(--line, #cbd5e1)",
+                          color: "var(--text, #191c1f)",
+                        }
+                      : { flexWrap: "wrap", gap: 8 }
+                  }
+                >
                   <HarnessIcon name="terminal" size={16} aria-hidden="true" />
                   {selectableMachines.length > 0 ? (
                     <>
@@ -2488,6 +2509,26 @@ export default function App() {
                             )),
                         )}
                       </select>
+                    </>
+                  ) : companionInfoOnly ? (
+                    <>
+                      <span>
+                        本地设备 {companionNames || `${onlineCompanions.length} 台`} 已在线，可直接前往「协作文档」派发与交接任务；下方自由对话需管理员配置云端执行器。
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => navigate("collab")}
+                      >
+                        前往协作文档
+                      </button>
+                      {isPlatformAdmin ? (
+                        <button
+                          type="button"
+                          onClick={() => openCredentialSettings("executors")}
+                        >
+                          配置执行器
+                        </button>
+                      ) : null}
                     </>
                   ) : isPlatformAdmin ? (
                     <>

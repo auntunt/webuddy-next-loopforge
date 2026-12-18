@@ -1594,12 +1594,18 @@ function mountNativeChat(){
   if(!frame)return;
   if(!frame.dataset.nativeBridge){
     frame.dataset.nativeBridge='1';
-    frame.addEventListener('load',()=>postNativeChatProject(frame));
+    frame.addEventListener('load',()=>{
+      postNativeChatProject(frame);
+      if(frame.src&&!frame.src.startsWith('about:')){
+        setTimeout(()=>$('#chatNextHost')?.classList?.add('is-ready'),2500);
+      }
+    });
     window.addEventListener('message',event=>{
       if(event.origin!==location.origin||event.source!==frame.contentWindow)return;
       const message=event.data||{};
       if(message.type==='agentflow-chat-ready'){
         nativeChatReady=true;
+        $('#chatNextHost')?.classList?.add('is-ready');
         postPendingChatIssueMention(frame);
         postNativeChatProject(frame);
         postQuickAccessReturn(frame);

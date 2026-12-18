@@ -12,10 +12,11 @@ export interface PaletteCommand {
 interface CommandPaletteProps {
   open: boolean;
   items: PaletteCommand[];
+  headerBanner?: ReactNode;
   onClose: () => void;
 }
 
-export function CommandPalette({ open, items, onClose }: CommandPaletteProps) {
+export function CommandPalette({ open, items, headerBanner, onClose }: CommandPaletteProps) {
   const [query, setQuery] = useState('');
   const [cursor, setCursor] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -79,6 +80,12 @@ export function CommandPalette({ open, items, onClose }: CommandPaletteProps) {
             ESC
           </kbd>
         </div>
+
+        {headerBanner && (
+          <div className="border-b border-[var(--border)] bg-[var(--muted)]/60 px-3.5 py-2 text-[11.5px] leading-snug text-[var(--foreground)]">
+            {headerBanner}
+          </div>
+        )}
 
         <div className="max-h-[340px] overflow-y-auto p-1.5">
           {filtered.length === 0 ? (

@@ -11,13 +11,15 @@ import {
   Play,
   Square,
 } from 'lucide-react';
-import type { RemoteSnapshot, RunnerStatus, WorktreeStatus } from '../lib/types';
+import type { BridgeStatus, PendingCollabLoop, RemoteSnapshot, RunnerStatus, WorktreeStatus } from '../lib/types';
 
 interface SidebarProps {
   collapsed: boolean;
   worktrees: WorktreeStatus[];
   selectedWtId: string;
   remote: RemoteSnapshot | null;
+  pendingLoops: PendingCollabLoop[];
+  bridgeStatus: BridgeStatus | null;
   activeView: 'tui' | 'distill';
   distillScore: number | null;
   dark: boolean;
@@ -27,6 +29,7 @@ interface SidebarProps {
   onOpenNewWorktree: () => void;
   onRefresh: () => void;
   onOpenPalette: () => void;
+  onManageLoops: () => void;
   onEjectItem: (item: { title: string; reviewId?: string; ticketId?: string; projectId?: string; repoPath?: string }) => void;
   onSwitchView: (v: 'tui' | 'distill') => void;
   onToggleTheme: () => void;
@@ -47,11 +50,19 @@ export function Sidebar(props: SidebarProps) {
     worktrees,
     selectedWtId,
     remote,
+    pendingLoops,
+    bridgeStatus,
     activeView,
     distillScore,
     dark,
     runner,
   } = props;
+
+  const activeLoopCount = bridgeStatus?.activeLoops || 0;
+  const waitingLoopCount = bridgeStatus?.waitingLoops || 0;
+  const pendingCount = Math.max(pendingLoops.length, activeLoopCount + waitingLoopCount);
+  const hasBackgroundWork =
+    pendingCount > 0 || Boolean(bridgeStatus?.needsSyncPoll) || (bridgeStatus?.pendingSyncCount || 0) > 0;
 
   const remoteItems: Array<{
     key: string;
@@ -102,8 +113,8 @@ export function Sidebar(props: SidebarProps) {
         pointerEvents: collapsed ? 'none' : 'auto',
       }}
     >
-      {/* Top macOS traffic-light clearance bar (78px left padding) */}
-      <div className="wails-drag flex h-[46px] shrink-0 items-center justify-between border-b border-[var(--border)] pl-[78px] pr-2.5">
+      {/* Top macOS traffic-light clearance bar (88px left padding for Sequoia/Tahoe clearance) */}
+      <div className="wails-drag flex h-[46px] shrink-0 items-center justify-between border-b border-[var(--border)] pl-[88px] pr-2.5">
         <div className="flex items-center gap-1.5 text-[12.5px] font-semibold tracking-tight text-[var(--foreground)]">
           <span className="h-1.5 w-1.5 rounded-full bg-[var(--primary)]" />
           <span>Webuddy</span>
@@ -144,6 +155,58 @@ export function Sidebar(props: SidebarProps) {
 
       {/* Worktree + Remote Tree */}
       <div className="flex-1 overflow-y-auto px-2 py-1">
+        {hasBackgroundWork && (
+          <div className="mb-2 mt-1 rounded-lg border border-[var(--success)]/35 bg-[var(--card)] p-2">
+            <div className="flex items-center justify-between gap-1 text-[11px] font-semibold text-[var(--foreground)]">
+              <span className="flex items-center gap-1.5">
+                <span
+                  className={`h-2 w-2 shrink-0 rounded-full ${
+                    activeLoopCount > 0
+                      ? 'bg-[var(--success)] shadow-[0_0_6px_var(--success)]'
+                      : 'bg-[var(--warning)]'
+                  }`}
+                />
+                <span>本机协作任务 ({pendingCount || 1})</span>
+              </span>
+              <button
+                type="button"
+                onClick={props.onManageLoops}
+                className="rounded px-1.5 py-0.5 text-[10.5px] font-normal text-[var(--primary)] hover:bg-[var(--accent)]"
+              >
+                管理
+              </button>
+            </div>
+            <div className="mt-1 text-[10.5px] leading-snug text-[var(--sidebar-muted)]">
+              后台独立执行，关窗或 ⌘Q 后继续运行，可放心离开
+            </div>
+            {pendingLoops.length > 0 && (
+              <div className="mt-1.5 space-y-1">
+                {pendingLoops.slice(0, 4).map(lp => (
+                  <button
+                    key={lp.id}
+                    type="button"
+                    onClick={props.onManageLoops}
+                    className="flex w-full flex-col rounded-md border border-[var(--border)] bg-[var(--background)] px-2 py-1.5 text-left transition hover:bg-[var(--sidebar-row-hover)]"
+                  >
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="truncate text-[11.5px] font-medium text-[var(--foreground)]">
+                        {lp.topicTitle || lp.topicId}
+                      </span>
+                      <span className="shrink-0 rounded bg-[var(--muted)] px-1 py-0.5 text-[9.5px] text-[var(--foreground)]">
+                        {lp.status === 'waiting_human' ? '待答复' : '执行中'}
+                      </span>
+                    </div>
+                    <div className="mt-0.5 truncate text-[10px] text-[var(--sidebar-muted)]">
+                      第 {Math.max(1, lp.round || 1)} 轮
+                      {lp.projectName ? ` · ${lp.projectName}` : ''}
+                    </div>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
         <div className="px-1.5 pt-2 pb-1 text-[11px] font-medium text-[var(--sidebar-muted)]">
           工作区 ({worktrees.length})
         </div>

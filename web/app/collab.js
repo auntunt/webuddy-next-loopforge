@@ -898,17 +898,17 @@ function collabApplyFocus(focus) {
   if (f === 'questions') {
     const q = $('#ctQuestions');
     q?.querySelector?.('textarea')?.focus?.();
-    q?.scrollIntoView?.();
+    q?.scrollIntoView?.({ block: 'nearest' });
   } else if (f === 'result') {
     const r = $('#ctResult');
     r?.focus?.();
-    r?.scrollIntoView?.();
+    r?.scrollIntoView?.({ block: 'nearest' });
   } else if (f === 'takeover') {
     const el = $('#ctTakeoverCard') || $('#ctDevicePicker');
-    el?.scrollIntoView?.();
+    el?.scrollIntoView?.({ block: 'nearest' });
   } else if (f === 'device') {
     const el = $('#ctDevicePicker');
-    el?.scrollIntoView?.();
+    el?.scrollIntoView?.({ block: 'nearest' });
   }
 }
 function collabURL(id = collabUI.detail?.topic.id) { return '/api/collab/topics/' + encodeURIComponent(id); }
@@ -1280,7 +1280,7 @@ function collabRenderInbox() {
   host.innerHTML = `<div class="ct-inbox-head"><span>协作待办</span><span class="ct-muted">${items.length}</span></div>
     <div class="ct-inbox-pills">${pills.map(([cat, label, n]) => `<span class="ct-inbox-pill" data-cat="${esc(cat)}">${esc(label)} ${n}</span>`).join('')}</div>
     ${mine.length ? `<div class="ct-inbox-group-title">等我处理（${mine.length}）</div>${mine.map(renderItem).join('')}` : ''}
-    ${team.length ? `<div class="ct-inbox-group-title">团队可见（${team.length}）</div>${team.map(renderItem).join('')}` : ''}`;
+    ${team.length ? `<div class="ct-inbox-group-title">团队可见（${team.length}）· 同项目成员可协助</div>${team.map(renderItem).join('')}` : ''}`;
   host.querySelectorAll?.('[data-inbox-topic]')?.forEach?.(btn => {
     btn.onclick = collabAction(() => collabSelect(btn.dataset.inboxTopic, btn.dataset.inboxFocus || ''));
   });
@@ -1300,14 +1300,14 @@ function collabRender() {
     <aside class="ct-topics"><label>项目<select id="ctProject"><option value="">全部项目</option>${projects.map(p => `<option value="${esc(p.id)}" ${collabUI.projectId === p.id ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}${!hasSelectedProjOpt ? `<option value="${esc(collabUI.projectId)}" selected>${esc(collabUI.projectId)}</option>` : ''}</select></label>
     <div id="ctInbox" class="ct-inbox" hidden></div>
     <button type="button" id="ctTopicsToggle" class="ct-topics-toggle" aria-expanded="${collabUI.topicsCollapsed ? 'false' : 'true'}"><span>议题列表（${collabUI.topics.length}）</span><span>${collabUI.topicsCollapsed ? '展开' : '收起'}</span></button>
-    <div class="ct-topics-nav-wrap ${collabUI.topicsCollapsed ? 'collapsed' : ''}" id="ctTopicsNavWrap"><nav aria-label="协作议题">${collabUI.topics.map(topic => `<button class="ct-topic ${topic.id === t?.id ? 'selected' : ''}" data-topic="${esc(topic.id)}"><strong>${esc(topic.title)}<span class="ct-topic-chip" data-topic-badge="${esc(topic.id)}" hidden></span></strong><span>${esc(({draft:'草稿',active:'进行中',resolved:'已解决'})[topic.status] || topic.status)} · ${topic.sourceCount} 素材 · ${topic.auditCount} 评审</span></button>`).join('') || '<p>暂无协作议题</p>'}</nav></div>
+    <div class="ct-topics-nav-wrap ${collabUI.topicsCollapsed ? 'collapsed' : ''}" id="ctTopicsNavWrap"><nav aria-label="协作议题">${collabUI.topics.map(topic => `<button class="ct-topic ${topic.id === t?.id ? 'selected' : ''}" data-topic="${esc(topic.id)}"><strong>${esc(topic.title)}<span class="ct-topic-chip" data-topic-badge="${esc(topic.id)}" hidden></span></strong><span data-topic-meta>${esc(({draft:'草稿',active:'进行中',resolved:'已解决'})[topic.status] || topic.status)} · ${topic.sourceCount} 素材 · ${topic.auditCount} 评审</span></button>`).join('') || '<p>暂无协作议题</p>'}</nav></div>
     ${collabUI.loadError ? '' : `<form id="ctNew"><label>议题标题<input name="title" required placeholder="新议题标题"></label>${!collabUI.projectId && collabProjects().length > 1 ? `<label>所属项目<select name="projectId" id="ctNewProject"><option value="">请选择项目（必选）</option>${collabProjects().map(p => `<option value="${esc(p.id)}" ${state.projectFilter === p.id ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select></label>` : ''}<button type="submit">+ 新建协作议题</button></form>`}</aside>
     ${t ? `<main class="ct-document">
       <div class="ct-factbar" aria-label="实时事实状态条">
         <span class="ct-pill ct-pill-status">${esc(({draft:'草稿',active:'进行中',resolved:'已解决'})[t.status] || t.status)}</span>
         ${t.baseBranch ? `<span class="ct-pill ct-pill-mono">分支 ${esc(t.baseBranch)}</span>` : ''}
         ${t.headCommitSha ? `<span class="ct-pill ct-pill-mono">HEAD ${esc(t.headCommitSha)}</span>` : ''}
-        <span class="ct-pill">${(d.sources || []).length} 素材</span>
+        <span class="ct-pill" id="ctSourceCount">${(d.sources || []).filter(s => !String(s.caption || '').startsWith('artifact:')).length} 素材</span>
         <span class="ct-pill" id="ctReviewCount"></span>
         ${metrics.map(([k, v]) => `<span class="ct-pill ct-pill-metric"><strong>${esc(k)}</strong> ${esc(String(v))}</span>`).join('')}
       </div>
@@ -1626,7 +1626,28 @@ function collabSyncServerTopic(current, rawFresh) {
   }
   const statusPill = typeof $ === 'function' ? $('.ct-pill-status') : null;
   if (statusPill) statusPill.textContent = collabStatusPillText(current.topic, collabProgress(current), statusLabels);
+  collabSyncTopicNavMeta(current.topic);
   return 'unchanged';
+}
+function collabSyncTopicNavMeta(topic) {
+  if (!topic?.id) return;
+  const sl = ({draft:'草稿',active:'进行中',resolved:'已解决'})[topic.status] || topic.status || '';
+  const listed = (collabUI.topics || []).find(item => item.id === topic.id);
+  if (listed) {
+    if (topic.status) listed.status = topic.status;
+    if (typeof topic.sourceCount === 'number') listed.sourceCount = topic.sourceCount;
+  }
+  if (typeof document !== 'undefined' && typeof document.querySelectorAll === 'function') {
+    document.querySelectorAll('.ct-topic').forEach(btn => {
+      if (btn?.dataset?.topic !== topic.id) return;
+      const meta = btn.querySelector?.('[data-topic-meta]');
+      if (!meta || typeof meta.textContent !== 'string') return;
+      let next = meta.textContent;
+      if (sl) next = next.replace(/^(草稿|进行中|已解决)/, sl);
+      if (typeof topic.sourceCount === 'number') next = next.replace(/\d+\s*素材/, `${topic.sourceCount} 素材`);
+      meta.textContent = next;
+    });
+  }
 }
 async function collabRefreshCards(topicId, background = false) {
   const current = collabUI.detail;
@@ -1683,6 +1704,12 @@ async function collabRefreshCards(topicId, background = false) {
 function collabRenderSources() {
   const {sources, topic} = collabUI.detail;
   const visible = (sources || []).filter(s => !String(s.caption || '').startsWith('artifact:'));
+  const countPill = typeof $ === 'function' ? $('#ctSourceCount') : null;
+  if (countPill) countPill.textContent = `${visible.length} 素材`;
+  if (topic) {
+    topic.sourceCount = visible.length;
+    collabSyncTopicNavMeta(topic);
+  }
   $('#ctSourceList').innerHTML = visible.map(s => `<article class="ct-source">${s.mimeType.startsWith('image/') ? `<a href="${escapeHTML(s.downloadUrl)}" target="_blank" rel="noopener"><img src="${escapeHTML(s.downloadUrl)}" alt="${escapeHTML(s.fileName)}" loading="lazy"></a>` : ''}<a href="${escapeHTML(s.downloadUrl)}" download>${escapeHTML(s.fileName)}</a><code>${escapeHTML(s.repoRelativePath)}</code><button data-delete-source="${escapeHTML(s.id)}">删除</button></article>`).join('');
   $('#ctSourceList').querySelectorAll('[data-delete-source]').forEach(button => button.onclick = collabAction(async () => {
     if (!(await afConfirm('删除此附件？'))) return; await api(collabURL(topic.id) + '/sources/' + encodeURIComponent(button.dataset.deleteSource), {method:'DELETE'}); await collabRefreshCards(topic.id);
@@ -1988,7 +2015,7 @@ async function collabStart(t, overrideDeviceId = '') {
           await collabRefreshCards(t.id);
           const resEl = typeof $ === 'function' ? $('#ctResult') : null;
           resEl?.focus?.();
-          resEl?.scrollIntoView?.();
+          resEl?.scrollIntoView?.({ block: 'nearest' });
           toast(err.message || '该议题已有待验收结果，请先查看结果');
           return;
         }
@@ -2043,6 +2070,16 @@ async function collabStart(t, overrideDeviceId = '') {
       detail.run = dispatchRes.run;
       detail.latestRun = dispatchRes.run;
       if (dispatchRes.run.round) t.activeRound = dispatchRes.run.round;
+      if (dispatchRes?.topic?.status) {
+        t.status = dispatchRes.topic.status;
+      } else if (t.status === 'draft') {
+        t.status = 'active';
+      }
+      const statusSel = typeof $ === 'function' ? $('#ctDoc')?.elements?.status : null;
+      if (statusSel && !collabDirty(docDrafts[t.id], t)) {
+        statusSel.value = t.status;
+      }
+      collabSyncTopicNavMeta(t);
       if (detail.linkedIssue?.status === 'cancelled') {
         detail.linkedIssue = { ...detail.linkedIssue, status: 'in_progress' };
       }
@@ -2207,7 +2244,13 @@ function collabProgress(d) {
   const effQuestions = runCancelled ? [] : questions;
   const effHasPendingReply = runCancelled ? false : hasPendingReply;
   const canRestart = d.canHandoff === true;
-  const roundNo = Math.max(1, Number(run?.round || topic?.activeRound || 1));
+  const baseRound = Math.max(1, Number(run?.round || topic?.activeRound || 1), Number(pendingContinueCmd?.round || 0));
+  const candRound = Number(candidate?.round || 0) || (parseInt(String(candidate?.versionLabel || '').replace(/^V/i, ''), 10) || 0);
+  const cmdTargetRound = Number(pendingContinueCmd?.targetRound || 0);
+  const queuedContinueNextRound = (pendingContinueCmd?.kind === 'continue' && (candidate?.latestStage === 'returned' || cmdTargetRound > 0))
+    ? Math.max(candRound, cmdTargetRound, 1) + 1
+    : 0;
+  const roundNo = Math.max(baseRound, queuedContinueNextRound);
   let status = '', headline = '', primaryAction = '', offlineSwitch = false, isQueued = false;
   const candStale = !!candidate && (candidate.stale || candidate.needsReverify);
   const candIncomplete = candidate?.sourceKind === 'loop_verified' && !candidate?.evidenceComplete;
@@ -2255,12 +2298,12 @@ function collabProgress(d) {
         primaryAction = '切换设备';
         offlineSwitch = true;
       } else {
-        headline = `答复已保存，原电脑离线（${devLabel} 恢复后将继续）`;
+        headline = `答复已保存，原电脑离线，可以关页（${devLabel} 恢复后将继续）`;
         primaryAction = '查看进展';
       }
     } else {
       status = '已答复，等待执行端接收';
-      headline = `答复已保存，等待 ${devLabel} 接收后继续`;
+      headline = `答复已保存，可以关页（等待 ${devLabel} 接收后继续）`;
       primaryAction = '查看进展';
     }
   } else if (latestRun && verdict === 'waiting_human') {
@@ -2288,7 +2331,9 @@ function collabProgress(d) {
       }
     } else if (pendingContinueCmd.kind === 'continue' || candidate?.latestStage === 'returned') {
       isQueued = true;
-      headline = verdict === 'queued_for_device' ? collabWaitDeviceText('修改已保存，', targetDeviceName, '恢复后继续') : collabWaitDeviceText('修改已保存，正在等', targetDeviceName, '接收');
+      headline = verdict === 'queued_for_device'
+        ? collabWaitDeviceText('修改已保存，可以关页（', targetDeviceName, '恢复后继续）')
+        : collabWaitDeviceText('修改已保存，可以关页（正在等', targetDeviceName, '接收）');
       primaryAction = '查看修改要求';
     } else {
       isQueued = true;
@@ -2487,12 +2532,19 @@ function collabRenderQuestions(d, progress) {
     </article>` : '';
   const html = draftHtml + items.map(q => {
     const replied = q.status === 'replied';
+    const assigneeName = String(q.assignee || d.topic.updatedBy || '议题负责人');
+    const meLogin = String(state.currentUser?.loginName || '').trim();
+    const meName = String(state.currentUser?.name || state.currentUser?.chineseName || '').trim();
+    const hasMe = !!(meLogin || meName);
+    const isAssignee = !hasMe || assigneeName === meLogin || assigneeName === meName;
+    const cardTitle = replied ? '已答复 · 可以关页' : (isAssignee ? '需要你决定' : '需要确认（同项目成员可代答）');
+    const roleLabel = isAssignee ? `负责确认：${assigneeName}` : `主责人：${assigneeName} · 你也可直接代答并继续`;
     const opts = (q.options || []).map(o => `<button type="button" class="ct-q-opt" data-q-opt="${esc(o)}" data-q-id="${esc(q.questionId)}">${esc(o)}</button>`).join('');
     return `<article class="ct-card ct-question-card" data-question="${esc(q.questionId)}">
-      <header><div class="ct-card-top"><strong>${replied ? '已答复 · 等待执行端接收' : '需要你决定'}</strong>${q.round ? `<span class="ct-pill">第 ${q.round} 轮</span>` : ''}</div><span>负责确认：${esc(q.assignee || d.topic.updatedBy || '议题负责人')}</span></header>
+      <header><div class="ct-card-top"><strong>${cardTitle}</strong>${q.round ? `<span class="ct-pill">第 ${q.round} 轮</span>` : ''}</div><span>${esc(roleLabel)}</span></header>
       <p>${esc(q.prompt)}</p>
       ${q.impact ? `<p class="ct-muted">影响：${esc(q.impact)}</p>` : ''}
-      ${replied ? `<p class="ct-muted">已提交答复：${esc(q.reply || '')}（执行设备确认接收后才会恢复为「正在处理」）</p>` : `${opts ? `<div class="ct-card-actions">${opts}</div>` : ''}<form data-reply-form="${esc(q.questionId)}"><label>答复（仅用于本次任务，不会自动升级为全员规则）<textarea name="reply" required rows="2" placeholder="输入决定后点击答复并继续"></textarea></label><button type="submit" class="ct-btn-primary">答复并继续</button></form>`}
+      ${replied ? `<p class="ct-muted">已提交答复：${esc(q.reply || '')} · 现在可以关页，无需停留等待（执行设备确认接收后将自动恢复为「正在处理」）。</p>` : `${opts ? `<div class="ct-card-actions">${opts}</div>` : ''}<form data-reply-form="${esc(q.questionId)}"><label>答复（仅用于本次任务，不会自动升级为全员规则）<textarea name="reply" required rows="2" placeholder="输入决定后点击答复并继续"></textarea></label><button type="submit" class="ct-btn-primary">答复并继续</button></form>`}
     </article>`;
   }).join('');
   if (host.renderKey === html) return;
@@ -2522,7 +2574,7 @@ function collabRenderQuestions(d, progress) {
       const res = await collabPost(d.topic.id, '/questions/' + encodeURIComponent(qid) + '/reply', {reply, requestId: collabRequestId()});
       collabPreservedReplyDrafts.delete(d.topic.id);
       fetch('http://127.0.0.1:17390/api/collab/commands/poll', {method:'POST', credentials:'omit', redirect:'error', signal:AbortSignal.timeout(1500)}).catch(() => null);
-      toast(res?.deviceOnline ? '已答复，等待执行端接收' : '已答复。执行设备恢复后将继续，无需重复提交');
+      toast(res?.deviceOnline ? '答复已保存，可以关页（等待执行端接收）' : '答复已保存，可以关页（执行设备恢复后将继续，无需重复提交）');
       await collabRefreshCards(d.topic.id);
     } catch (err) {
       if (err?.status === 409 && ['run_cancelled', 'question_already_replied', 'question_closed', 'question_stale'].includes(err?.code)) {
@@ -2567,7 +2619,14 @@ function collabResultHTML(d, {candidate:c, ai, receipt, questions, accepted, has
       && c?.sourceKind === 'loop_verified'
       && (pendingCmds || []).some(cm => cm.kind === 'start' || cm.kind === 'continue'));
   const ref = c?.commitOrRef || ai?.commitSha || d.topic.headCommitSha;
-  const notes = [d.sheet?.nextGap, c?.reverifyReason, ...questions.map(e => e.summary || e.bodyMarkdown)].filter(Boolean);
+  const meaningfulQuestions = (accepted && !hasNextStage && d.topic.status === 'resolved')
+    ? []
+    : (questions || []).filter(e => String(e.summary || '').trim() !== '继续修改');
+  const notes = [d.sheet?.nextGap, c?.reverifyReason, ...meaningfulQuestions.map(e => e.summary || e.bodyMarkdown)].filter(Boolean);
+  const topicOwner = String(d.topic?.createdBy || d.topic?.updatedBy || '').trim();
+  const meLogin = String(state.currentUser?.loginName || '').trim();
+  const meName = String(state.currentUser?.name || state.currentUser?.chineseName || '').trim();
+  const showTeamCollabHint = !!(topicOwner && (meLogin || meName) && topicOwner !== meLogin && topicOwner !== meName && !returned && !notCurrent && !runActiveNewRound && !(accepted && !hasNextStage && d.topic.status === 'resolved'));
   const artifacts = [...(c?.artifacts || []), ...(ai?.artifacts || [])];
   const rulesUsed = c?.appliedRules || [];
   const nextRules = c?.nextRoundRules || [];
@@ -2616,10 +2675,11 @@ function collabResultHTML(d, {candidate:c, ai, receipt, questions, accepted, has
     </details>
     ${ai ? '<button type="button" data-session>查看 AI 会话</button>' : ''}
     ${notes.length ? `<h3>需要你看</h3><ul>${notes.map(note => `<li>${esc(note)}</li>`).join('')}</ul>` : ''}
+    ${showTeamCollabHint ? `<p class="ct-muted">主责人：${esc(topicOwner)} · 同项目成员均可核对后退回修改或确认完成</p>` : ''}
     ${!d.sheet ? '<p>交付单暂不可用，请等待刷新后验收</p>' : !c ? '<p>确认时将此会话登记为未验证的本地样例</p>' : ''}
     <div class="ct-card-actions">
       <button type="button" class="ct-btn-primary" data-accept ${acceptDisabled ? 'disabled' : ''}>${acceptLabel}</button>
-      ${!(accepted && !hasNextStage && d.topic.status === 'resolved') ? '<button type="button" data-follow>继续修改</button>' : ''}
+      ${!(returned || runActiveNewRound || (accepted && !hasNextStage && d.topic.status === 'resolved')) ? '<button type="button" data-follow>继续修改</button>' : ''}
     </div></article>`;
 }
 function collabCanAcceptTakeover(d) {
@@ -3867,11 +3927,11 @@ function collabBindFollowUp(t) {
       }
       const targetName = res?.targetDeviceName || curTopic.executorDeviceName || '执行设备';
       if (res?.deliveryState === 'unassigned') {
-        toast('修改已保存并加入待处理队列，待任意执行设备领取或手动启动');
+        toast('修改已保存，可以关页（已加入待处理队列，待任意执行设备领取或手动启动）');
       } else if (res?.deviceOnline) {
-        toast(`修改已保存，正在送达 ${targetName}（等待接收）`);
+        toast(`修改已保存，可以关页（正在送达 ${targetName}，等待接收）`);
       } else {
-        toast(`修改已保存。${targetName}恢复后继续，无需再次提交`);
+        toast(`修改已保存，可以关页（${targetName}恢复后继续，无需再次提交）`);
       }
     } catch (err) {
       if (err?.status === 409 && collabUI.detail?.topic?.id === id) {

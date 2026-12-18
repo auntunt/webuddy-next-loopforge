@@ -81,8 +81,12 @@
         <span class="rail-label">工作台</span>
       </button>
 
-      <!-- 2. 需求（工单） -->
-      <button class="rail-btn nav" data-view="collab" data-tooltip="协作文档" aria-label="协作文档"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M14 3H6v18h12V7zM14 3v5h4M9 12h6M9 16h6"/></svg><span id="collabNavBadge" class="nav-badge" hidden></span></button>
+      <!-- 2. 协作文档 / 需求（工单） -->
+      <button class="rail-btn nav" data-view="collab" data-tooltip="协作文档" aria-label="协作文档">
+        <svg class="agent-icon harness-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M14 3H6v18h12V7zM14 3v5h4M9 12h6M9 16h6"/></svg>
+        <span class="rail-label">协作</span>
+        <span id="collabNavBadge" class="nav-badge" hidden></span>
+      </button>
       <button class="rail-btn nav" data-view="issues" data-tooltip="需求与任务" aria-label="需求">
         <svg class="agent-icon harness-icon" data-icon="form" data-icon-motion="idle" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><rect x="4" y="3.5" width="16" height="17" rx="2"/><path d="M8 8h8"/><path class="form-fields" d="M8 12h8M8 16h5"/></svg>
         <span class="rail-label">需求</span>
@@ -227,6 +231,10 @@
   <main>
     <section id="collaborationView" class="view page-view">
       <div class="chat-next-host" id="chatNextHost">
+        <div class="chat-next-loader" id="chatNextLoader" role="status" aria-live="polite">
+          <div class="boot-loader-spin" aria-hidden="true"></div>
+          <span>正在加载工作台…</span>
+        </div>
         <iframe id="chatNextFrame" class="chat-next-frame" aria-label="Webuddy 工作台" src="about:blank"></iframe>
       </div>
     </section>

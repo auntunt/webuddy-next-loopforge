@@ -267,7 +267,7 @@ export default function HomeWelcome({ onOpenView, onStartTask, hasProjects = tru
           ) : null}
           {teamNeeds.length > 0 ? (
             <div>
-              <div style={{ fontSize: 11.5, fontWeight: 600, color: "var(--muted, #5f6368)", marginBottom: 4 }}>团队可见（{teamNeeds.length}）</div>
+              <div style={{ fontSize: 11.5, fontWeight: 600, color: "var(--muted, #5f6368)", marginBottom: 4 }}>团队可见（{teamNeeds.length}）· 同项目成员可协助</div>
               <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                 {teamNeeds.slice(0, 5).map((item) => (
                   <button

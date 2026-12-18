@@ -104,7 +104,7 @@ func (r *CollabRepo) collabTopics(projectID string, digest bool) ([]domain.Colla
 			LastAt  activityTime `gorm:"type:datetime"`
 		}
 		var sources, entries []counts
-		if err := r.DB.Model(&collabSourceRow{}).Select("topic_id, COUNT(*) AS total, MAX(created_at) AS last_at").Where("topic_id IN ?", ids).Group("topic_id").Scan(&sources).Error; err != nil {
+		if err := r.DB.Model(&collabSourceRow{}).Select("topic_id, SUM(CASE WHEN caption LIKE 'artifact:%' THEN 0 ELSE 1 END) AS total, MAX(created_at) AS last_at").Where("topic_id IN ?", ids).Group("topic_id").Scan(&sources).Error; err != nil {
 			return nil, err
 		}
 		if err := r.DB.Model(&collabEntryRow{}).Select("topic_id, COUNT(*) AS total, SUM(CASE WHEN kind IN ('ai_audit','ai_review') THEN 1 ELSE 0 END) AS audits, MAX(updated_at) AS last_at").Where("topic_id IN ?", ids).Group("topic_id").Scan(&entries).Error; err != nil {

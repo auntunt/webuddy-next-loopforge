@@ -1,9 +1,9 @@
 import { useEffect, useRef } from 'react';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
-import { BookOpen, Play, Plus, Terminal as TerminalIcon, X, Zap } from 'lucide-react';
+import { BookOpen, ExternalLink, Play, Plus, Terminal as TerminalIcon, X, Zap } from 'lucide-react';
 import { getWSBase } from '../lib/api';
-import type { PTYSessionSummary, ToolInfo, WorktreeStatus } from '../lib/types';
+import type { BridgeStatus, PTYSessionSummary, PendingCollabLoop, ToolInfo, WorktreeStatus } from '../lib/types';
 
 interface TerminalPaneProps {
   session: PTYSessionSummary;
@@ -180,17 +180,42 @@ interface TerminalGridProps {
   dark: boolean;
   worktree: WorktreeStatus | null;
   tools: ToolInfo[];
+  pendingLoops: PendingCollabLoop[];
+  bridgeStatus: BridgeStatus | null;
+  serverUrl?: string;
   onSelectSession: (id: string) => void;
   onInjectSession: (id: string) => void;
   onKillSession: (id: string) => void;
   onLaunchTUI: (toolId: string) => void;
   onOpenNewWorktree: () => void;
   onOpenKBDrawer: () => void;
+  onManageLoops: () => void;
+  onOpenCollabWeb: () => void;
   onExitSession: () => void;
 }
 
 export function TerminalGrid(props: TerminalGridProps) {
-  const { sessions, paneSessionIds, activeSessionId, layoutCount, dark, worktree, tools } = props;
+  const {
+    sessions,
+    paneSessionIds,
+    activeSessionId,
+    layoutCount,
+    dark,
+    worktree,
+    tools,
+    pendingLoops,
+    bridgeStatus,
+    serverUrl,
+  } = props;
+  const activeLoopCount = bridgeStatus?.activeLoops || 0;
+  const waitingLoopCount = bridgeStatus?.waitingLoops || 0;
+  const hasBgWork =
+    pendingLoops.length > 0 ||
+    activeLoopCount > 0 ||
+    waitingLoopCount > 0 ||
+    Boolean(bridgeStatus?.needsSyncPoll) ||
+    (bridgeStatus?.pendingSyncCount || 0) > 0;
+  const hasServerUrl = Boolean(serverUrl && /^https?:\/\//i.test(serverUrl));
   // Only the selected worktree's running sessions can occupy panes.
   const orderedIds = new Set([...paneSessionIds, ...sessions.map(s => s.id)]);
   const visible = Array.from(orderedIds)
@@ -245,50 +270,165 @@ export function TerminalGrid(props: TerminalGridProps) {
         }`}
       >
         {visible.length === 0 ? (
-          <div className="col-span-full row-span-full flex flex-col items-center justify-center gap-3.5 p-8 text-center">
-            <div className="flex h-11 w-11 items-center justify-center rounded-xl border border-[var(--border)] bg-[var(--muted)] text-[var(--foreground)]">
-              <TerminalIcon className="h-5 w-5" />
+          hasBgWork && !worktree ? (
+            <div className="col-span-full row-span-full flex flex-col items-center justify-center p-8">
+              <div className="w-full max-w-[560px] rounded-xl border border-[var(--border)] bg-[var(--card)] p-5 shadow-sm">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <span
+                      className={`h-2.5 w-2.5 shrink-0 rounded-full ${
+                        activeLoopCount > 0
+                          ? 'bg-[var(--success)] shadow-[0_0_8px_var(--success)]'
+                          : 'bg-[var(--warning)]'
+                      }`}
+                    />
+                    <h2 className="text-[15px] font-semibold tracking-tight text-[var(--foreground)]">
+                      {activeLoopCount > 0
+                        ? '本机后台正在执行协作任务'
+                        : waitingLoopCount > 0
+                          ? '任务已暂停，等待网页端同事答复'
+                          : '本机后台正在同步协作进度'}
+                    </h2>
+                  </div>
+                  <span className="rounded-full border border-[var(--success)]/40 bg-[var(--muted)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--foreground)]">
+                    可放心关窗离开
+                  </span>
+                </div>
+
+                <p className="mt-2.5 rounded-lg border border-[var(--border)] bg-[var(--background)] px-3 py-2 text-[12px] leading-relaxed text-[var(--muted-foreground)]">
+                  现在可以直接点击红色按钮关闭窗口或按 <kbd className="rounded border border-[var(--border)] bg-[var(--card)] px-1 py-0.5 font-mono text-[10.5px] text-[var(--foreground)]">⌘Q</kbd> 退出桌面界面——Webuddy Companion 后台会保持独立运行，继续处理网页端派发与同事答复，无需停留在此窗口。
+                </p>
+
+                {pendingLoops.length > 0 && (
+                  <div className="mt-3 space-y-2">
+                    {pendingLoops.map(lp => (
+                      <div
+                        key={lp.id}
+                        className="rounded-lg border border-[var(--border)] bg-[var(--background)] px-3 py-2.5"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex min-w-0 items-center gap-1.5">
+                            {lp.projectName && (
+                              <span className="shrink-0 rounded bg-[var(--muted)] px-1.5 py-0.5 text-[10.5px] text-[var(--muted-foreground)]">
+                                {lp.projectName}
+                              </span>
+                            )}
+                            <span className="truncate text-[13px] font-semibold text-[var(--foreground)]">
+                              {lp.topicTitle || lp.topicId}
+                            </span>
+                          </div>
+                          <div className="flex shrink-0 items-center gap-1.5 text-[11px]">
+                            <span className="rounded bg-[var(--muted)] px-1.5 py-0.5 text-[var(--muted-foreground)]">
+                              第 {Math.max(1, lp.round || 1)} 轮
+                            </span>
+                            <span
+                              className={`rounded px-1.5 py-0.5 font-medium ${
+                                lp.status === 'waiting_human'
+                                  ? 'bg-[var(--warning)]/20 text-[var(--foreground)]'
+                                  : 'bg-[var(--success)]/20 text-[var(--foreground)]'
+                              }`}
+                            >
+                              {lp.status === 'waiting_human' ? '等待网页答复' : '后台执行中'}
+                            </span>
+                          </div>
+                        </div>
+                        {lp.humanQuestion && (
+                          <div className="mt-1.5 text-[12px] text-[var(--muted-foreground)]">
+                            待确认问题：{lp.humanQuestion}
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border)] pt-3.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    {hasServerUrl && (
+                      <button
+                        type="button"
+                        onClick={props.onOpenCollabWeb}
+                        className="flex h-8 items-center gap-1.5 rounded-md border border-[var(--primary)] bg-[var(--primary)] px-3 text-[12px] font-medium text-[var(--primary-foreground)] hover:brightness-110"
+                      >
+                        <ExternalLink className="h-3.5 w-3.5" />
+                        <span>在网页查看协作进度</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={props.onManageLoops}
+                      className="flex h-8 items-center gap-1.5 rounded-md border border-[var(--border)] bg-[var(--background)] px-3 text-[12px] font-medium text-[var(--foreground)] hover:bg-[var(--accent)]"
+                    >
+                      <span>管理 / 取消后台任务</span>
+                    </button>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={props.onOpenNewWorktree}
+                      className="flex h-7 items-center gap-1 rounded-md px-2 text-[11.5px] text-[var(--muted-foreground)] hover:bg-[var(--accent)] hover:text-[var(--foreground)]"
+                    >
+                      <Plus className="h-3 w-3" />
+                      <span>新建 Worktree</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={props.onOpenKBDrawer}
+                      className="flex h-7 items-center gap-1 rounded-md px-2 text-[11.5px] text-[var(--muted-foreground)] hover:bg-[var(--accent)] hover:text-[var(--foreground)]"
+                    >
+                      <BookOpen className="h-3 w-3" />
+                      <span>知识嵌入</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
             </div>
-            <div className="text-[15px] font-semibold tracking-tight text-[var(--foreground)]">
-              {worktree ? `${worktree.title} · ${worktree.branch}` : '选择或新建一个 Worktree，直接唤醒本机 TUI'}
-            </div>
-            <div className="max-w-[430px] text-[12.5px] leading-relaxed text-[var(--muted-foreground)]">
-              原生多窗格 @xterm/xterm 终端直连本机 CLI；通过右侧「知识嵌入」免 MCP 挂载 .webuddy/context.md，告别重复推拉消耗。
-            </div>
-            <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
-              {worktree ? (
-                availTUIs.map(t => (
+          ) : (
+            <div className="col-span-full row-span-full flex flex-col items-center justify-center gap-3.5 p-8 text-center">
+              <div className="flex h-11 w-11 items-center justify-center rounded-xl border border-[var(--border)] bg-[var(--muted)] text-[var(--foreground)]">
+                <TerminalIcon className="h-5 w-5" />
+              </div>
+              <div className="text-[15px] font-semibold tracking-tight text-[var(--foreground)]">
+                {worktree ? `${worktree.title} · ${worktree.branch}` : '选择或新建一个 Worktree，直接唤醒本机 TUI'}
+              </div>
+              <div className="max-w-[430px] text-[12.5px] leading-relaxed text-[var(--muted-foreground)]">
+                原生多窗格 @xterm/xterm 终端直连本机 CLI；通过右侧「知识嵌入」免 MCP 挂载 .webuddy/context.md，告别重复推拉消耗。
+              </div>
+              <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                {worktree ? (
+                  availTUIs.map(t => (
+                    <button
+                      key={t.id}
+                      onClick={() => props.onLaunchTUI(t.id)}
+                      className={`flex h-8 items-center gap-1.5 rounded-md border px-3 text-[12px] font-medium transition ${
+                        t.id === 'claude'
+                          ? 'border-[var(--primary)] bg-[var(--primary)] text-[var(--primary-foreground)] hover:brightness-110'
+                          : 'border-[var(--border)] bg-[var(--card)] text-[var(--foreground)] hover:bg-[var(--accent)]'
+                      }`}
+                    >
+                      <Play className="h-3 w-3" />
+                      <span>启动 {t.name}</span>
+                    </button>
+                  ))
+                ) : (
                   <button
-                    key={t.id}
-                    onClick={() => props.onLaunchTUI(t.id)}
-                    className={`flex h-8 items-center gap-1.5 rounded-md border px-3 text-[12px] font-medium transition ${
-                      t.id === 'claude'
-                        ? 'border-[var(--primary)] bg-[var(--primary)] text-[var(--primary-foreground)] hover:brightness-110'
-                        : 'border-[var(--border)] bg-[var(--card)] text-[var(--foreground)] hover:bg-[var(--accent)]'
-                    }`}
+                    onClick={props.onOpenNewWorktree}
+                    className="flex h-8 items-center gap-1.5 rounded-md border border-[var(--primary)] bg-[var(--primary)] px-3 text-[12px] font-medium text-[var(--primary-foreground)] hover:brightness-110"
                   >
-                    <Play className="h-3 w-3" />
-                    <span>启动 {t.name}</span>
+                    <Plus className="h-3.5 w-3.5" />
+                    <span>新建 / 绑定本地 Worktree</span>
                   </button>
-                ))
-              ) : (
+                )}
                 <button
-                  onClick={props.onOpenNewWorktree}
-                  className="flex h-8 items-center gap-1.5 rounded-md border border-[var(--primary)] bg-[var(--primary)] px-3 text-[12px] font-medium text-[var(--primary-foreground)] hover:brightness-110"
+                  onClick={props.onOpenKBDrawer}
+                  className="flex h-8 items-center gap-1.5 rounded-md border border-[var(--border)] bg-[var(--card)] px-3 text-[12px] font-medium text-[var(--foreground)] hover:bg-[var(--accent)]"
                 >
-                  <Plus className="h-3.5 w-3.5" />
-                  <span>新建 / 绑定本地 Worktree</span>
+                  <BookOpen className="h-3.5 w-3.5 text-[var(--muted-foreground)]" />
+                  <span>打开知识嵌入抽屉</span>
                 </button>
-              )}
-              <button
-                onClick={props.onOpenKBDrawer}
-                className="flex h-8 items-center gap-1.5 rounded-md border border-[var(--border)] bg-[var(--card)] px-3 text-[12px] font-medium text-[var(--foreground)] hover:bg-[var(--accent)]"
-              >
-                <BookOpen className="h-3.5 w-3.5 text-[var(--muted-foreground)]" />
-                <span>打开知识嵌入抽屉</span>
-              </button>
+              </div>
             </div>
-          </div>
+          )
         ) : (
           visible.map(sess => (
             <TerminalPane

@@ -90,6 +90,7 @@ class ComposerModelError extends Error {}
 
 export function useChat() {
   const [collabInbox, setCollabInbox] = useState(null);
+  const [onlineCollabDevices, setOnlineCollabDevices] = useState([]);
   const stopRequestRef = useRef(null);
   const accountDefaultsRef = useRef(null);
   const draftExecutorPicked = useRef(false);
@@ -412,6 +413,7 @@ export function useChat() {
   useEffect(() => {
     if (!ready || !user || user.isGuest) {
       setCollabInbox(null);
+      setOnlineCollabDevices([]);
       return;
     }
     let cancelled = false;
@@ -421,6 +423,15 @@ export function useChat() {
         .then((res) => {
           if (!cancelled && res && Array.isArray(res.needsAction)) {
             setCollabInbox(res);
+          }
+        })
+        .catch(() => {});
+      void api("/api/collab/devices")
+        .then((res) => {
+          if (!cancelled && res && Array.isArray(res.devices)) {
+            setOnlineCollabDevices(
+              res.devices.filter((d) => d && d.role === "companion" && d.status === "online"),
+            );
           }
         })
         .catch(() => {});
@@ -1818,5 +1829,6 @@ export function useChat() {
     refresh,
     refreshSessions,
     collabInbox,
+    onlineCollabDevices,
   };
 }
