@@ -1422,8 +1422,10 @@ function bind(){
     if($('#knowledgebaseView')?.classList.contains('active')&&typeof loadKnowledgeBaseView==='function')loadKnowledgeBaseView();
     if($('#onboardingView')?.classList.contains('active')&&typeof loadOnboardingView==='function')loadOnboardingView();
     if(opts.fromSwitcher&&$('#collabView')?.classList.contains('active')&&typeof loadCollabView==='function'){
-      collabUI.projectId=nextPid;collabUI.filterInitialized=true;collabUI.detail=null;collabUI.loadError='';
+      if(typeof window.collabClearPendingHomeHandoff==='function')window.collabClearPendingHomeHandoff();
+      collabUI.projectId=nextPid;collabUI.filterInitialized=true;collabUI.projectSwitching=true;collabUI.detail=null;collabUI.loadError='';
       const cu=new URL(location.href);cu.searchParams.delete('topicId');cu.searchParams.delete('projectId');cu.hash='#/collab';history.replaceState(null,'',cu);
+      if(typeof collabRender==='function')collabRender();
       loadCollabView();
     }
     if(typeof refreshWebuddyFloatingReview==='function')refreshWebuddyFloatingReview();
@@ -1673,12 +1675,15 @@ function mountNativeChat(){
             }else{
               try{
                 const uid=state.currentUser?.id||0;
-                sessionStorage.setItem('webuddy:collab:home_draft:v1:'+uid, JSON.stringify({
-                  text: message.draftText.trim(),
-                  projectId: typeof message.projectId==='string'?message.projectId:'',
-                  hasSkippedAttachments: !!message.hasSkippedAttachments,
-                  createdAt: new Date().toISOString(),
-                }));
+                const pid=typeof message.projectId==='string'?message.projectId.trim():'';
+                const pk=pid||'__unassigned__';
+                const key='webuddy:collab:home_drafts:v2:'+uid;
+                let store={pendingHandoff:null,byProject:{}};
+                try{const cur=JSON.parse(sessionStorage.getItem(key)||'null');if(cur&&typeof cur==='object'&&cur.byProject)store=cur;}catch(_){}
+                const draftId='hd_'+Date.now()+'_'+Math.random().toString(36).slice(2,8);
+                store.byProject[pk]={draftId,text:message.draftText.trim(),projectId:pid,hasSkippedAttachments:!!message.hasSkippedAttachments,createdAt:new Date().toISOString()};
+                store.pendingHandoff={draftId,projectKey:pk,projectId:pid};
+                sessionStorage.setItem(key, JSON.stringify(store));
               }catch(_){}
             }
           }
