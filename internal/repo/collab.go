@@ -286,6 +286,9 @@ func (r *CollabRepo) DeleteCollabTopic(id string) error {
 		if err := tx.Where("topic_id = ?", id).Delete(&collabSourceBindingRow{}).Error; err != nil {
 			return err
 		}
+		if err := tx.Where("topic_id = ?", id).Delete(&collabCreateRequestRow{}).Error; err != nil {
+			return err
+		}
 		if err := tx.Where("topic_id = ?", id).Delete(&collabPrivateNoteRow{}).Error; err != nil {
 			return err
 		}

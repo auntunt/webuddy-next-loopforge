@@ -167,3 +167,77 @@ func TestCollabRetest47c3b4c6ScopeShrinkBlocksQAllowsPAndReverifyV2(t *testing.T
 		t.Fatalf("expected Q reverified V2 to be fresh and acceptable, got %+v", sheetQV2.CurrentCandidate)
 	}
 }
+
+func TestCollabRetest47c3b4c6CreateRequestIdempotencyAndArchivedProjectGuard(t *testing.T) {
+	st, err := repo.OpenTest()
+	if err != nil {
+		t.Fatalf("OpenTest: %v", err)
+	}
+	t.Cleanup(func() { st.Close() })
+
+	pidP, pidQ := "proj-p-idem", "proj-q-idem"
+	_ = st.PutProject(domain.Project{ID: pidP, Key: "P", Name: "P"})
+	archivedAt := time.Now().UTC()
+	_ = st.PutProject(domain.Project{ID: pidQ, Key: "Q", Name: "Q", ArchivedAt: &archivedAt})
+
+	// 1. Atomic CreateOrGetCollabTopicByRequestID deduplicates same request + same content.
+	t1 := domain.CollabTopic{
+		ID:          "ct_idem_1",
+		Slug:        "ct_idem_1",
+		ProjectID:   pidP,
+		Title:       "本周订单核对",
+		DocMarkdown: "P 项目周报，仅包含已确认订单。",
+		Status:      "draft",
+		CreatedBy:   "alice",
+		UpdatedBy:   "alice",
+	}
+	got1, created1, conflict1, err := st.CreateOrGetCollabTopicByRequestID("tenant-1", "creq_retry_01", t1)
+	if err != nil || !created1 || conflict1 || got1.ID != "ct_idem_1" {
+		t.Fatalf("first create failed: got=%+v created=%v conflict=%v err=%v", got1, created1, conflict1, err)
+	}
+
+	// Retry with same clientRequestId & identical content -> returns existing topic (no duplicate).
+	t1Retry := t1
+	t1Retry.ID = "ct_idem_2"
+	t1Retry.Slug = "ct_idem_2"
+	got2, created2, conflict2, err := st.CreateOrGetCollabTopicByRequestID("tenant-1", "creq_retry_01", t1Retry)
+	if err != nil || created2 || conflict2 || got2.ID != got1.ID {
+		t.Fatalf("idempotent retry should return original topic: got=%+v created=%v conflict=%v err=%v", got2, created2, conflict2, err)
+	}
+
+	// Same clientRequestId with DIFFERENT content -> returns contentConflict=true.
+	t1Changed := t1
+	t1Changed.ID = "ct_idem_3"
+	t1Changed.Slug = "ct_idem_3"
+	t1Changed.DocMarkdown = "完全不同的修订正文"
+	got3, created3, conflict3, err := st.CreateOrGetCollabTopicByRequestID("tenant-1", "creq_retry_01", t1Changed)
+	if err != nil || created3 || !conflict3 || got3.ID != got1.ID {
+		t.Fatalf("same requestId with different content must flag conflict: got=%+v created=%v conflict=%v err=%v", got3, created3, conflict3, err)
+	}
+
+	// Control 1: intentional new topic with same title & new clientRequestId creates a distinct topic.
+	tNew := t1
+	tNew.ID = "ct_idem_4"
+	tNew.Slug = "ct_idem_4"
+	got4, created4, conflict4, err := st.CreateOrGetCollabTopicByRequestID("tenant-1", "creq_retry_02", tNew)
+	if err != nil || !created4 || conflict4 || got4.ID != "ct_idem_4" {
+		t.Fatalf("distinct requestId with same title should create a new topic: got=%+v created=%v conflict=%v err=%v", got4, created4, conflict4, err)
+	}
+
+	// Control 2: different creator with same clientRequestId does not collide.
+	tBob := t1
+	tBob.ID = "ct_idem_5"
+	tBob.Slug = "ct_idem_5"
+	tBob.CreatedBy = "bob"
+	tBob.UpdatedBy = "bob"
+	got5, created5, conflict5, err := st.CreateOrGetCollabTopicByRequestID("tenant-1", "creq_retry_01", tBob)
+	if err != nil || !created5 || conflict5 || got5.ID != "ct_idem_5" {
+		t.Fatalf("different creator must not collide: got=%+v created=%v conflict=%v err=%v", got5, created5, conflict5, err)
+	}
+
+	// Control 3: archived project lookup confirms ArchivedAt is set for server guard.
+	projQ, ok := st.Project(pidQ)
+	if !ok || projQ.ArchivedAt == nil {
+		t.Fatalf("expected archived project Q to have ArchivedAt set")
+	}
+}

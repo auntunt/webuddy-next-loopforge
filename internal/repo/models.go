@@ -760,7 +760,7 @@ func (knowledgeSubmissionRow) TableName() string { return "knowledge_submissions
 
 // allModels lists every table for the sqlite test schema (AutoMigrate).
 func allModels() []any {
-	return []any{collabTopicRow{}, collabSourceRow{}, collabSourceBindingRow{}, collabPrivateNoteRow{}, collabEntryRow{}, collabDispatchRunRow{}, collabInterventionRow{}, collabDeviceRow{}, collabCommandRow{}, domain.BotUserBinding{}, domain.BotBindingChallenge{}, domain.BotConnection{}, domain.BotConversation{}, domain.BotInteraction{}, notificationBotRow{}, botCredentialRow{}, domain.NotificationDelivery{},
+	return []any{collabTopicRow{}, collabSourceRow{}, collabSourceBindingRow{}, collabCreateRequestRow{}, collabPrivateNoteRow{}, collabEntryRow{}, collabDispatchRunRow{}, collabInterventionRow{}, collabDeviceRow{}, collabCommandRow{}, domain.BotUserBinding{}, domain.BotBindingChallenge{}, domain.BotConnection{}, domain.BotConversation{}, domain.BotInteraction{}, notificationBotRow{}, botCredentialRow{}, domain.NotificationDelivery{},
 		userRow{}, localAccountRow{}, userConfigRow{}, gitSSHKeyRow{}, gitHTTPCredentialRow{}, authIntegrationRow{}, platformCodeBuddyKeyRow{}, apiTokenRow{}, genericTemplateRow{},
 		insightSourceRow{}, insightExecutionRow{},
 		projectRow{}, projectMemberRow{}, repositoryRow{}, businessDomainRow{}, businessDomainAssignmentRow{},
@@ -823,6 +823,18 @@ type collabSourceBindingRow struct {
 }
 
 func (collabSourceBindingRow) TableName() string { return "collab_source_bindings" }
+
+type collabCreateRequestRow struct {
+	TenantID      string `gorm:"primaryKey;size:96"`
+	CreatedBy     string `gorm:"primaryKey;size:128"`
+	ProjectID     string `gorm:"primaryKey;size:96"`
+	RequestID     string `gorm:"primaryKey;size:128"`
+	TopicID       string `gorm:"index;size:96"`
+	ContentSHA256 string `gorm:"size:64"`
+	CreatedAt     time.Time
+}
+
+func (collabCreateRequestRow) TableName() string { return "collab_create_requests" }
 
 type collabPrivateNoteRow struct {
 	ID              string `gorm:"primaryKey;size:96"`

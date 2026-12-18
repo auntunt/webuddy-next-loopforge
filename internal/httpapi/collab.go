@@ -257,6 +257,7 @@ type collabTopicInput struct {
 	ExpectedUpdatedAt      *string `json:"expectedUpdatedAt"`
 	ExpectedContextVersion *int    `json:"expectedContextVersion"`
 	SourceRef              *string `json:"sourceRef"`
+	ClientRequestID        *string `json:"clientRequestId"`
 }
 
 func friendlyCollabTopicDecodeError(err error) error {
@@ -297,8 +298,17 @@ func (h *collabHandlers) saveTopic(c *gin.Context) {
 		collabErrorCode(c, 400, "invalid_input", friendlyCollabTopicDecodeError(err))
 		return
 	}
-	if in.ProjectID != nil && strings.TrimSpace(*in.ProjectID) != "" && !h.requireProjectWriter(c, strings.TrimSpace(*in.ProjectID)) {
-		return
+	if in.ProjectID != nil && strings.TrimSpace(*in.ProjectID) != "" {
+		pid := strings.TrimSpace(*in.ProjectID)
+		if !h.requireProjectWriter(c, pid) {
+			return
+		}
+		if create {
+			if proj, ok := h.repo.Project(pid); ok && proj.ArchivedAt != nil {
+				collabErrorCode(c, 409, "project_unavailable", errors.New("目标项目已归档或不可用，草稿未发布，请重新选择可用项目"))
+				return
+			}
+		}
 	}
 	actor := h.actor(c)
 	apply := func(t *domain.CollabTopic) error {
@@ -365,6 +375,14 @@ func (h *collabHandlers) saveTopic(c *gin.Context) {
 		}
 		t.DocRepoPath = ".webuddy/topics/" + t.Slug + "/doc.md"
 		t.CreatedBy = t.UpdatedBy
+		clientReqID := ""
+		if in.ClientRequestID != nil {
+			clientReqID = strings.TrimSpace(*in.ClientRequestID)
+			if len(clientReqID) > 128 {
+				writeDeliveryResult(c, nil, &deliveryError{status: 400, code: "invalid_input", message: "clientRequestId 过长"})
+				return
+			}
+		}
 		if sourceRef != "" {
 			var wasCreated bool
 			var conflictCount int
@@ -374,6 +392,24 @@ func (h *collabHandlers) saveTopic(c *gin.Context) {
 				if conflictCount > 1 {
 					c.Header("X-Webuddy-Topic-Conflict-Count", fmt.Sprintf("%d", conflictCount))
 				}
+				c.JSON(200, t)
+				return
+			}
+		} else if clientReqID != "" {
+			tid := defaultTenantStore.projectTenant(t.ProjectID)
+			var wasCreated bool
+			var contentConflict bool
+			t, wasCreated, contentConflict, err = h.repo.CreateOrGetCollabTopicByRequestID(tid, clientReqID, t)
+			if err == nil && !wasCreated {
+				if contentConflict {
+					c.JSON(409, gin.H{
+						"error":         fmt.Sprintf("该创建请求已生成议题「%s」，但当前内容与已创建版本不一致，请先核对已有议题后再决定是否新建。", t.Title),
+						"code":          "create_request_conflict",
+						"existingTopic": t,
+					})
+					return
+				}
+				c.Header("X-Webuddy-Topic-Reused", "1")
 				c.JSON(200, t)
 				return
 			}

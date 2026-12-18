@@ -2,6 +2,8 @@ package repo
 
 import (
 	"agentflow/internal/domain"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"slices"
@@ -464,6 +466,91 @@ func (r *CollabRepo) CreateOrGetCollabTopicBySourceRef(v domain.CollabTopic) (do
 		return domain.CollabTopic{}, false, 0, txErr
 	}
 	return result, created, conflictCount, nil
+}
+
+func collabCreateContentSHA256(v domain.CollabTopic) string {
+	payload := strings.Join([]string{
+		strings.TrimSpace(v.Title),
+		strings.TrimSpace(v.DocMarkdown),
+		strings.TrimSpace(v.RepositoryID),
+		strings.TrimSpace(v.AcceptanceCriteria),
+		strings.TrimSpace(v.VerifyCmd),
+	}, "\x00")
+	sum := sha256.Sum256([]byte(payload))
+	return hex.EncodeToString(sum[:])
+}
+
+// CreateOrGetCollabTopicByRequestID atomically deduplicates topic creation per
+// (tenant_id, created_by, project_id, request_id). Same content returns the existing
+// topic (created=false, contentConflict=false); mismatched content returns the existing
+// topic with contentConflict=true so the caller can prompt the user before proceeding.
+func (r *CollabRepo) CreateOrGetCollabTopicByRequestID(tenantID, requestID string, v domain.CollabTopic) (domain.CollabTopic, bool, bool, error) {
+	reqID := strings.TrimSpace(requestID)
+	if reqID == "" {
+		created, err := r.CreateCollabTopic(v)
+		return created, err == nil, false, err
+	}
+	tid := strings.TrimSpace(tenantID)
+	actor := strings.TrimSpace(v.CreatedBy)
+	pid := strings.TrimSpace(v.ProjectID)
+	contentHash := collabCreateContentSHA256(v)
+
+	var result domain.CollabTopic
+	created := false
+	contentConflict := false
+	txErr := r.DB.Transaction(func(tx *gorm.DB) error {
+		var existingReq collabCreateRequestRow
+		err := tx.Where("tenant_id = ? AND created_by = ? AND project_id = ? AND request_id = ?", tid, actor, pid, reqID).Take(&existingReq).Error
+		if err == nil {
+			var existingTopic collabTopicRow
+			tErr := tx.Where("id = ?", existingReq.TopicID).Take(&existingTopic).Error
+			if tErr == nil {
+				result = collabTopicFromRow(existingTopic)
+				contentConflict = existingReq.ContentSHA256 != "" && existingReq.ContentSHA256 != contentHash
+				return nil
+			}
+			if !errors.Is(tErr, gorm.ErrRecordNotFound) {
+				return tErr
+			}
+			_ = tx.Where("tenant_id = ? AND created_by = ? AND project_id = ? AND request_id = ?", tid, actor, pid, reqID).Delete(&collabCreateRequestRow{}).Error
+		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
+		}
+
+		now := time.Now().UTC()
+		v.CreatedAt = now
+		v.UpdatedAt = now.Truncate(time.Millisecond)
+		v.LastActivityAt = v.UpdatedAt
+		row := collabTopicToRow(v)
+		if err := tx.Create(&row).Error; err != nil {
+			return err
+		}
+		if err := tx.Create(&collabCreateRequestRow{
+			TenantID:      tid,
+			CreatedBy:     actor,
+			ProjectID:     pid,
+			RequestID:     reqID,
+			TopicID:       v.ID,
+			ContentSHA256: contentHash,
+			CreatedAt:     now,
+		}).Error; err != nil {
+			return err
+		}
+		result = v
+		created = true
+		return nil
+	})
+	if txErr != nil {
+		var existingReq collabCreateRequestRow
+		if err := r.DB.Where("tenant_id = ? AND created_by = ? AND project_id = ? AND request_id = ?", tid, actor, pid, reqID).Take(&existingReq).Error; err == nil {
+			var existingTopic collabTopicRow
+			if err2 := r.DB.Where("id = ?", existingReq.TopicID).Take(&existingTopic).Error; err2 == nil {
+				return collabTopicFromRow(existingTopic), false, existingReq.ContentSHA256 != "" && existingReq.ContentSHA256 != contentHash, nil
+			}
+		}
+		return domain.CollabTopic{}, false, false, txErr
+	}
+	return result, created, contentConflict, nil
 }
 
 func (r *CollabRepo) ListCollabSourceBindings(projectID, exactRef, prefix string) ([]domain.CollabSourceBinding, error) {
