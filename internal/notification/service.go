@@ -93,6 +93,12 @@ func (s *Service) sendSessions(ctx context.Context, bot domain.NotificationBot, 
 
 var errNotificationExpired = errors.New("节点已无需人工处理")
 
+type collabStaleError struct {
+	reason string
+}
+
+func (e *collabStaleError) Error() string { return e.reason }
+
 func (s *Service) Send(ctx context.Context, bot domain.NotificationBot, targetID, content string) error {
 	return s.send(ctx, bot, targetID, content, nil)
 }
@@ -251,6 +257,155 @@ func (s *Service) collabWaitingNotificationStale(item domain.NotificationDeliver
 	return false, "", nil
 }
 
+// collabAcceptanceNotificationStale checks whether a ready_for_acceptance
+// collaboration notification is still actionable against structured candidate/
+// receipt/run/issue records (never parsing body text).
+func (s *Service) collabAcceptanceNotificationStale(item domain.NotificationDelivery, topic domain.CollabTopic) (bool, string, error) {
+	if s.Store == nil || item.SourceType != "collab_topic" || item.SourceID == "" || item.ID == "" || item.BotID == "" {
+		return false, "", nil
+	}
+	if strings.EqualFold(strings.TrimSpace(topic.Status), "resolved") {
+		return true, "协作议题已验收完成，取消待验收提醒", nil
+	}
+	if issID := strings.TrimSpace(topic.LinkedIssueID); issID != "" {
+		if iss, ok := s.Store.Issue(issID); ok {
+			st := strings.ToLower(strings.TrimSpace(iss.Status))
+			if st == "done" || st == "closed" || st == "cancelled" {
+				return true, "关联需求已关闭或已完成，取消待验收提醒", nil
+			}
+		}
+	}
+
+	var noticeMeta struct {
+		CandidateID       string `json:"candidateId"`
+		EventID           string `json:"eventId"`
+		Round             int    `json:"round"`
+		Stage             string `json:"stage"`
+		TargetEnv         string `json:"targetEnv"`
+		RequiredTargetEnv string `json:"requiredTargetEnv"`
+	}
+	if raw := strings.TrimSpace(item.MetaJSON); raw != "" {
+		_ = json.Unmarshal([]byte(raw), &noticeMeta)
+	}
+
+	entries, err := s.Store.ListCollabEntries(item.SourceID)
+	if err != nil {
+		return false, "", err
+	}
+
+	var targetCand *domain.DeliveryCandidate
+	var latestCand *domain.DeliveryCandidate
+	receiptsByCand := make(map[string][]domain.AcceptanceReceipt)
+	for i := range entries {
+		e := entries[i]
+		raw := strings.TrimSpace(e.MetaJSON)
+		if raw == "" {
+			continue
+		}
+		switch e.Kind {
+		case domain.CollabEntryKindDeliveryCandidate:
+			var cand domain.DeliveryCandidate
+			if json.Unmarshal([]byte(raw), &cand) != nil || strings.TrimSpace(cand.ID) == "" {
+				continue
+			}
+			cp := cand
+			latestCand = &cp
+			if (noticeMeta.CandidateID != "" && cand.ID == noticeMeta.CandidateID) ||
+				(cand.EventID != "" && domain.CollabNotificationDeliveryID("cand:"+cand.EventID, item.BotID) == item.ID) ||
+				(noticeMeta.EventID != "" && cand.EventID == noticeMeta.EventID) {
+				targetCand = &cp
+			}
+		case domain.CollabEntryKindAcceptanceReceipt:
+			var rec domain.AcceptanceReceipt
+			if json.Unmarshal([]byte(raw), &rec) != nil || strings.TrimSpace(rec.CandidateID) == "" {
+				continue
+			}
+			receiptsByCand[rec.CandidateID] = append(receiptsByCand[rec.CandidateID], rec)
+		}
+	}
+
+	if targetCand != nil {
+		if strings.TrimSpace(targetCand.InvalidatedByCandidateID) != "" || (latestCand != nil && latestCand.ID != targetCand.ID) {
+			return true, "交付已被更新候选版本替代，取消旧待验收提醒", nil
+		}
+		if targetCand.Round > 0 && topic.ActiveRound > 0 && targetCand.Round < topic.ActiveRound {
+			return true, "交付候选属于更早的执行轮次，取消旧待验收提醒", nil
+		}
+		recs := receiptsByCand[targetCand.ID]
+		if len(recs) > 0 {
+			last := recs[len(recs)-1]
+			switch strings.ToLower(strings.TrimSpace(last.Stage)) {
+			case "returned":
+				return true, "交付候选已退回返修，取消旧待验收提醒", nil
+			case "business_accepted":
+				reqEnv := strings.TrimSpace(noticeMeta.RequiredTargetEnv)
+				if reqEnv == "" {
+					reqEnv = strings.TrimSpace(targetCand.RequiredTargetEnv)
+				}
+				if reqEnv != "" {
+					matchedReqEnv := false
+					for _, r := range recs {
+						if strings.EqualFold(strings.TrimSpace(r.Stage), "business_accepted") &&
+							strings.EqualFold(strings.TrimSpace(r.Env), reqEnv) {
+							matchedReqEnv = true
+							break
+						}
+					}
+					if !matchedReqEnv {
+						return false, "", nil
+					}
+				}
+				return true, "交付候选已完成验收签收，取消旧待验收提醒", nil
+			}
+		}
+	} else if noticeMeta.CandidateID != "" && latestCand != nil && latestCand.ID != noticeMeta.CandidateID {
+		return true, "交付已被更新候选版本替代，取消旧待验收提醒", nil
+	} else if noticeMeta.Round > 0 && topic.ActiveRound > 0 && noticeMeta.Round < topic.ActiveRound {
+		return true, "交付候选属于更早的执行轮次，取消旧待验收提醒", nil
+	}
+
+	run, hasRun, rErr := s.Store.LatestCollabDispatchRun(item.SourceID)
+	if rErr != nil {
+		return false, "", rErr
+	}
+	if hasRun {
+		if strings.EqualFold(strings.TrimSpace(run.Status), "cancelled") {
+			return true, "执行任务已取消，取消待验收提醒", nil
+		}
+		candRound := noticeMeta.Round
+		if targetCand != nil && targetCand.Round > 0 {
+			candRound = targetCand.Round
+		}
+		if candRound > 0 && run.Round > candRound {
+			return true, "已进入新一轮执行，取消旧待验收提醒", nil
+		}
+	}
+	return false, "", nil
+}
+
+func (s *Service) checkCollabDeliveryFreshness(item domain.NotificationDelivery) (stale bool, reason string, err error) {
+	if item.SourceType != "collab_topic" || item.SourceID == "" {
+		return false, "", nil
+	}
+	t, ok, tErr := s.Store.GetCollabTopic(item.SourceID)
+	if tErr != nil {
+		if item.EventType != "waiting" && item.EventType != "ready_for_acceptance" {
+			return false, "", nil
+		}
+		return false, "", tErr
+	}
+	if !ok || (t.ProjectID != "" && t.ProjectID != item.ProjectID) {
+		return true, "协作议题已删除或项目已变更", nil
+	}
+	if item.EventType == "waiting" {
+		return s.collabWaitingNotificationStale(item, t)
+	}
+	if item.EventType == "ready_for_acceptance" {
+		return s.collabAcceptanceNotificationStale(item, t)
+	}
+	return false, "", nil
+}
+
 func (s *Service) ProcessOne(ctx context.Context) (bool, error) {
 	token := make([]byte, 16)
 	if _, err := rand.Read(token); err != nil {
@@ -290,21 +445,12 @@ func (s *Service) ProcessOne(ctx context.Context) (bool, error) {
 		return finish("cancelled", "AI 助手任务已删除或项目已变更")
 	}
 	if item.SourceType == "collab_topic" && item.SourceID != "" {
-		t, ok, tErr := s.Store.GetCollabTopic(item.SourceID)
-		if tErr == nil && (!ok || (t.ProjectID != "" && t.ProjectID != item.ProjectID)) {
-			return finish("cancelled", "协作议题已删除或项目已变更")
+		stale, reason, staleErr := s.checkCollabDeliveryFreshness(*item)
+		if staleErr != nil {
+			return true, staleErr
 		}
-		if item.EventType == "waiting" {
-			if tErr != nil {
-				return true, tErr
-			}
-			stale, reason, staleErr := s.collabWaitingNotificationStale(*item, t)
-			if staleErr != nil {
-				return true, staleErr
-			}
-			if stale {
-				return finish("cancelled", reason)
-			}
+		if stale {
+			return finish("cancelled", reason)
 		}
 	}
 	if item.RunID != "" {
@@ -349,20 +495,13 @@ func (s *Service) ProcessOne(ctx context.Context) (bool, error) {
 		content = strings.ReplaceAll(content, "{{url}}", link)
 	}
 	err = s.send(ctx, bot, item.TargetID, content, func() error {
-		if item.SourceType == "collab_topic" && item.SourceID != "" && item.EventType == "waiting" {
-			t, ok, tErr := s.Store.GetCollabTopic(item.SourceID)
-			if tErr != nil {
-				return tErr
-			}
-			if !ok || (t.ProjectID != "" && t.ProjectID != item.ProjectID) {
-				return errNotificationExpired
-			}
-			stale, _, staleErr := s.collabWaitingNotificationStale(*item, t)
+		if item.SourceType == "collab_topic" && item.SourceID != "" && (item.EventType == "waiting" || item.EventType == "ready_for_acceptance") {
+			stale, reason, staleErr := s.checkCollabDeliveryFreshness(*item)
 			if staleErr != nil {
 				return staleErr
 			}
 			if stale {
-				return errNotificationExpired
+				return &collabStaleError{reason: reason}
 			}
 		}
 		if item.EventType != "waiting" || item.WaitingPolicy == "event" || item.RunID == "" {
@@ -377,6 +516,10 @@ func (s *Service) ProcessOne(ctx context.Context) (bool, error) {
 		}
 		return nil
 	}, *item)
+	var csErr *collabStaleError
+	if errors.As(err, &csErr) {
+		return finish("cancelled", csErr.reason)
+	}
 	if errors.Is(err, errNotificationExpired) || errors.Is(err, botinteraction.ErrCardExpired) {
 		return finish("expired", err.Error())
 	}

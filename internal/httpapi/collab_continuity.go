@@ -144,6 +144,10 @@ func (h *collabHandlers) hasNotificationChannel(projectID string) bool {
 }
 
 func (h *collabHandlers) enqueueCollabNotification(t domain.CollabTopic, eventKey, eventType, message string) (queued int, configured bool) {
+	return h.enqueueCollabNotificationWithMeta(t, eventKey, eventType, message, "")
+}
+
+func (h *collabHandlers) enqueueCollabNotificationWithMeta(t domain.CollabTopic, eventKey, eventType, message, metaJSON string) (queued int, configured bool) {
 	if strings.TrimSpace(t.ProjectID) == "" || h.repo == nil {
 		return 0, false
 	}
@@ -175,6 +179,7 @@ func (h *collabHandlers) enqueueCollabNotification(t domain.CollabTopic, eventKe
 			TargetType:    b.Target.Type,
 			TargetName:    b.Target.Name,
 			Content:       content,
+			MetaJSON:      metaJSON,
 			Status:        "pending",
 			NextAttemptAt: now,
 			CreatedAt:     now,
@@ -4374,7 +4379,27 @@ func (h *collabHandlers) ingestLoopEvent(c *gin.Context) {
 	}
 	notified, notifConfigured := 0, h.hasNotificationChannel(updatedTopic.ProjectID)
 	if notifyKey != "" {
-		notified, notifConfigured = h.enqueueCollabNotification(updatedTopic, notifyKey, notifyType, notifyMsg)
+		notifyMetaJSON := ""
+		if notifyType == "ready_for_acceptance" && createdCandidate != nil {
+			if rawMeta, mErr := json.Marshal(struct {
+				CandidateID       string `json:"candidateId,omitempty"`
+				EventID           string `json:"eventId,omitempty"`
+				Round             int    `json:"round,omitempty"`
+				Stage             string `json:"stage,omitempty"`
+				TargetEnv         string `json:"targetEnv,omitempty"`
+				RequiredTargetEnv string `json:"requiredTargetEnv,omitempty"`
+			}{
+				CandidateID:       createdCandidate.ID,
+				EventID:           in.EventID,
+				Round:             createdCandidate.Round,
+				Stage:             createdCandidate.VersionLabel,
+				TargetEnv:         createdCandidate.TargetEnv,
+				RequiredTargetEnv: createdCandidate.RequiredTargetEnv,
+			}); mErr == nil {
+				notifyMetaJSON = string(rawMeta)
+			}
+		}
+		notified, notifConfigured = h.enqueueCollabNotificationWithMeta(updatedTopic, notifyKey, notifyType, notifyMsg, notifyMetaJSON)
 	}
 	c.JSON(200, gin.H{
 		"ok":                     true,

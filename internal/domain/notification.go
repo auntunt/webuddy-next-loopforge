@@ -67,6 +67,7 @@ type NotificationDelivery struct {
 	TargetType    string     `json:"targetType,omitempty" gorm:"size:16"`
 	TargetName    string     `json:"targetName" gorm:"size:255"`
 	Content       string     `json:"-" gorm:"type:longtext"`
+	MetaJSON      string     `json:"-" gorm:"type:text"`
 	Status        string     `json:"status" gorm:"size:40;index:idx_notification_due,priority:1"`
 	Attempts      int        `json:"attempts"`
 	Attempt       int        `json:"-"`
