@@ -125,10 +125,12 @@ export const companionApi = {
     projectId?: string;
     snippets: ContextSnippet[];
     selectedKeys?: string[];
+    expectedSnippets?: Array<{ key: string; version?: number; contentSha256?: string }>;
     verifyCatalog?: boolean;
     mode?: 'safe' | 'append' | 'preserve_and_replace' | 'backup_and_replace' | 'clear_managed_only' | 'replace';
     clear?: boolean;
     expectedExistingSha256?: string;
+    expectedExistingExists?: boolean;
     injectSessionId?: string;
     extraNote?: string;
   }) => req<{ ok: boolean; result: MaterializeResult }>('/api/context/materialize', { method: 'POST', body: JSON.stringify(body) }),

@@ -122,6 +122,8 @@ export interface ContextSnippet {
   summary?: string;
   content: string;
   tags?: string[];
+  version?: number;
+  contentSha256?: string;
 }
 
 export interface ContextStaleStatus {
@@ -130,6 +132,9 @@ export interface ContextStaleStatus {
   staleKeys: string[];
   status?: 'none' | 'manual_only' | 'empty' | 'fresh' | 'stale' | 'unreachable' | 'unverified' | string;
   safeToAutoReference?: boolean;
+  hasManagedFile?: boolean;
+  hasWrittenHistory?: boolean;
+  writtenKeys?: string[];
   missingKeys?: string[];
   missingCount?: number;
   revisedKeys?: string[];

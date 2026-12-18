@@ -1,4 +1,4 @@
-import type { ContextSnippet } from './types.ts';
+import type { ContextSnippet, ContextStaleStatus } from './types.ts';
 
 export interface KBWriteRecord {
   snippetCount: number;
@@ -77,10 +77,122 @@ function safeMissingLabel(key: string, prev?: ContextSnippet): string {
   return keySource(key) === 'taste' ? (prev?.title || key) : key;
 }
 
+export interface ExpectedSnippetRef {
+  key: string;
+  version?: number;
+  contentSha256?: string;
+}
+
+export function buildExpectedSnippets(snippets: ContextSnippet[]): ExpectedSnippetRef[] {
+  return snippets.map(sn => ({
+    key: kbSnippetKey(sn),
+    version: sn.version,
+    contentSha256: sn.contentSha256,
+  }));
+}
+
+export function hasKBSelectionDrifted(
+  expected: ExpectedSnippetRef[] | undefined,
+  prevByKey: Record<string, ContextSnippet>,
+  nextSnippets: ContextSnippet[],
+): { drifted: boolean; changedKeys: string[] } {
+  if (!expected || expected.length === 0) return { drifted: false, changedKeys: [] };
+  const nextByKey: Record<string, ContextSnippet> = {};
+  for (const sn of nextSnippets) {
+    nextByKey[kbSnippetKey(sn)] = sn;
+  }
+  const changedKeys: string[] = [];
+  for (const ref of expected) {
+    const cur = nextByKey[ref.key];
+    const prev = prevByKey[ref.key];
+    if (!cur) {
+      changedKeys.push(ref.key);
+      continue;
+    }
+    if (ref.contentSha256 && cur.contentSha256 && ref.contentSha256 !== cur.contentSha256) {
+      changedKeys.push(ref.key);
+      continue;
+    }
+    if ((ref.version ?? 0) > 0 && (cur.version ?? 0) > 0 && ref.version !== cur.version) {
+      changedKeys.push(ref.key);
+      continue;
+    }
+    if (prev && (prev.title !== cur.title || prev.content !== cur.content)) {
+      changedKeys.push(ref.key);
+    }
+  }
+  return { drifted: changedKeys.length > 0, changedKeys };
+}
+
+function applyKeysFromCatalog(
+  prev: KBScopeState,
+  keys: string[],
+  catalogByKey: Record<string, ContextSnippet>,
+  warnings: string[],
+): KBScopeState {
+  const warnedSources = parseWarnedKBSources(warnings);
+  const nextSelectedKeys: string[] = [];
+  const seen = new Set<string>();
+  const nextSelectedByKey: Record<string, ContextSnippet> = {};
+  const nextMissing: string[] = [];
+  const nextMissingLabels: Record<string, string> = {};
+  const nextUnavailable: string[] = [];
+
+  for (const raw of keys) {
+    const k = raw.trim();
+    if (!k || seen.has(k)) continue;
+    seen.add(k);
+    nextSelectedKeys.push(k);
+    if (catalogByKey[k]) {
+      nextSelectedByKey[k] = catalogByKey[k];
+    } else {
+      const src = keySource(k);
+      if (warnedSources.has(src)) {
+        if (prev.selectedByKey[k]) nextSelectedByKey[k] = prev.selectedByKey[k];
+        nextUnavailable.push(k);
+      } else {
+        nextMissing.push(k);
+        nextMissingLabels[k] = prev.missingLabels[k] || safeMissingLabel(k, prev.selectedByKey[k]);
+      }
+    }
+  }
+  return {
+    ...prev,
+    initialized: true,
+    selectedKeys: nextSelectedKeys,
+    catalogByKey,
+    selectedByKey: nextSelectedByKey,
+    missingKeys: nextMissing,
+    missingLabels: nextMissingLabels,
+    unavailableKeys: nextUnavailable,
+    warnings: [...warnings],
+  };
+}
+
+export function restoreKBScopeFromWritten(
+  prev: KBScopeState,
+  snippets: ContextSnippet[],
+  warnings: string[] = [],
+  contextStale?: ContextStaleStatus | null,
+): KBScopeState {
+  const catalogByKey: Record<string, ContextSnippet> = {};
+  for (const sn of snippets) {
+    catalogByKey[kbSnippetKey(sn)] = sn;
+  }
+  if (contextStale?.hasWrittenHistory) {
+    return applyKeysFromCatalog(prev, contextStale.writtenKeys || [], catalogByKey, warnings);
+  }
+  if (contextStale?.hasManagedFile) {
+    return applyKeysFromCatalog(prev, [], catalogByKey, warnings);
+  }
+  return applyUnfilteredKBLoad(prev, snippets, warnings, contextStale);
+}
+
 export function applyUnfilteredKBLoad(
   prev: KBScopeState,
   snippets: ContextSnippet[],
   warnings: string[] = [],
+  contextStale?: ContextStaleStatus | null,
 ): KBScopeState {
   const catalogByKey: Record<string, ContextSnippet> = {};
   for (const sn of snippets) {
@@ -89,6 +201,12 @@ export function applyUnfilteredKBLoad(
   const warnedSources = parseWarnedKBSources(warnings);
 
   if (!prev.initialized) {
+    if (contextStale?.hasWrittenHistory) {
+      return applyKeysFromCatalog(prev, contextStale.writtenKeys || [], catalogByKey, warnings);
+    }
+    if (contextStale?.hasManagedFile) {
+      return applyKeysFromCatalog(prev, [], catalogByKey, warnings);
+    }
     const initial = snippets.slice(0, 6);
     const selectedKeys = initial.map(kbSnippetKey);
     const selectedByKey: Record<string, ContextSnippet> = {};

@@ -989,6 +989,9 @@ func NewServer(svc *Service) http.Handler {
 		ctx := c.Request.Context()
 
 		snippets, warnings := svc.aggregateKB(ctx, pid, q)
+		for i := range snippets {
+			snippets[i].ContentSHA256 = snippetContentDigest(snippets[i])
+		}
 		resp := gin.H{"ok": true, "snippets": snippets, "warnings": warnings}
 		if q == "" && wtID != "" && svc.Worktrees != nil {
 			if wt, ok := svc.Worktrees.Get(wtID); ok {
@@ -1095,6 +1098,28 @@ func NewServer(svc *Service) http.Handler {
 				}
 
 				resolvedSnippets := make([]ContextSnippet, 0, len(desiredKeys))
+				submittedByKey := make(map[string]ContextSnippet, len(req.Snippets))
+				for _, sn := range req.Snippets {
+					if k := KBSnippetKey(sn.Source, sn.ID); k != "" {
+						submittedByKey[k] = sn
+					}
+				}
+				expectedByKey := make(map[string]ExpectedSnippetRef, len(req.ExpectedSnippets))
+				for _, ref := range req.ExpectedSnippets {
+					if k := strings.TrimSpace(ref.Key); k != "" {
+						expectedByKey[k] = ref
+					}
+				}
+				type changedKBItem struct {
+					Key             string `json:"key"`
+					Title           string `json:"title"`
+					PreviousVersion int    `json:"previousVersion,omitempty"`
+					CurrentVersion  int    `json:"currentVersion,omitempty"`
+					PreviousSHA256  string `json:"previousSha256,omitempty"`
+					CurrentSHA256   string `json:"currentSha256,omitempty"`
+				}
+				changedKeys := make([]string, 0)
+				changedItems := make([]changedKBItem, 0)
 				missingKeys := make([]string, 0)
 				confirmedMissingKeys := make([]string, 0)
 				transientUnavailableKeys := make([]string, 0)
@@ -1103,6 +1128,54 @@ func NewServer(svc *Service) http.Handler {
 				seenWarn := make(map[string]bool)
 				for _, k := range desiredKeys {
 					if sn, ok := catalogByKey[k]; ok {
+						curDigest := snippetContentDigest(sn)
+						sn.ContentSHA256 = curDigest
+						var prevVer int
+						var prevDigest string
+						drifted := false
+						expRef, hasExp := expectedByKey[k]
+						if hasExp {
+							prevVer = expRef.Version
+							prevDigest = strings.TrimSpace(expRef.ContentSHA256)
+							if prevDigest != "" && prevDigest != curDigest {
+								drifted = true
+							}
+							if expRef.Version > 0 && sn.Version > 0 && expRef.Version != sn.Version {
+								drifted = true
+							}
+						}
+						if sub, hasSub := submittedByKey[k]; hasSub && (hasExp || strings.TrimSpace(sub.ContentSHA256) != "" || sub.Version > 0) {
+							subDigest := snippetContentDigest(sub)
+							if prevVer == 0 {
+								prevVer = sub.Version
+							}
+							if prevDigest == "" {
+								prevDigest = firstNonEmptyStr(strings.TrimSpace(sub.ContentSHA256), subDigest)
+							}
+							if sub.ContentSHA256 != "" && sub.ContentSHA256 != curDigest {
+								drifted = true
+							}
+							if sub.Version > 0 && sn.Version > 0 && sub.Version != sn.Version {
+								drifted = true
+							}
+							if sub.Title != "" && sub.Title != sn.Title {
+								drifted = true
+							}
+							if strings.TrimSpace(sub.Content) != "" && strings.TrimSpace(sub.Content) != strings.TrimSpace(sn.Content) {
+								drifted = true
+							}
+						}
+						if drifted {
+							changedKeys = append(changedKeys, k)
+							changedItems = append(changedItems, changedKBItem{
+								Key:             k,
+								Title:           sn.Title,
+								PreviousVersion: prevVer,
+								CurrentVersion:  sn.Version,
+								PreviousSHA256:  prevDigest,
+								CurrentSHA256:   curDigest,
+							})
+						}
 						resolvedSnippets = append(resolvedSnippets, sn)
 						continue
 					}
@@ -1142,6 +1215,17 @@ func NewServer(svc *Service) http.Handler {
 						"missingTitles":            missingTitles,
 						"warnings":                 relevantWarnings,
 						"fileModified":             false,
+					})
+					return
+				}
+				if len(changedKeys) > 0 {
+					c.JSON(http.StatusConflict, gin.H{
+						"ok":           false,
+						"code":         "context_selection_changed_since_preview",
+						"error":        fmt.Sprintf("有 %d 条已选知识或规则在预览或加载后内容/版本已变化，已取消本次写入与注入；请刷新确认最新内容。", len(changedKeys)),
+						"changedKeys":  changedKeys,
+						"changedItems": changedItems,
+						"fileModified": false,
 					})
 					return
 				}

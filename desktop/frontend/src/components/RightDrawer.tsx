@@ -209,6 +209,11 @@ export function RightDrawer(props: RightDrawerProps) {
           </div>
 
           <div className="flex flex-col gap-2 border-t border-[var(--border)] bg-[var(--card)] p-2.5">
+            {stale?.hasManagedFile && !stale?.hasWrittenHistory && summary.total === 0 && (
+              <div className="rounded border border-[var(--border)] bg-[var(--muted)] px-2 py-1.5 text-[11px] text-[var(--foreground)]">
+                当前工作区已有知识文件但缺少历史勾选记录，已清空默认预选；请手动勾选需要嵌入的知识条目。
+              </div>
+            )}
             {showStale && stale && (
               <div className="rounded border border-[var(--warning)]/50 bg-[var(--warning-soft)] px-2 py-1.5 text-[11px] text-[var(--foreground)]">
                 <div>{staleBannerMessage(stale)}</div>

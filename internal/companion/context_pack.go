@@ -32,14 +32,22 @@ const (
 // ContextSnippet is a selectable unit of team knowledge, rules, or personal taste
 // ready to be embedded directly into a local worktree without MCP roundtrips.
 type ContextSnippet struct {
-	ID       string   `json:"id"`
-	Source   string   `json:"source"` // shared_kb | project_kb | rule | taste | git_kb
-	Category string   `json:"category,omitempty"`
-	Title    string   `json:"title"`
-	Summary  string   `json:"summary,omitempty"`
-	Content  string   `json:"content"`
-	Tags     []string `json:"tags,omitempty"`
-	Version  int      `json:"version,omitempty"`
+	ID            string   `json:"id"`
+	Source        string   `json:"source"` // shared_kb | project_kb | rule | taste | git_kb
+	Category      string   `json:"category,omitempty"`
+	Title         string   `json:"title"`
+	Summary       string   `json:"summary,omitempty"`
+	Content       string   `json:"content"`
+	Tags          []string `json:"tags,omitempty"`
+	Version       int      `json:"version,omitempty"`
+	ContentSHA256 string   `json:"contentSha256,omitempty"`
+}
+
+// ExpectedSnippetRef binds a previewed/selected snippet's identity, version, and digest.
+type ExpectedSnippetRef struct {
+	Key           string `json:"key"`
+	Version       int    `json:"version,omitempty"`
+	ContentSHA256 string `json:"contentSha256,omitempty"`
 }
 
 // KBSnippetKey builds a collision-free identity key across knowledge sources.
@@ -53,17 +61,19 @@ func KBSnippetKey(source, id string) string {
 
 // MaterializeContextRequest configures writing .webuddy/context.md and optional TUI prompt injection.
 type MaterializeContextRequest struct {
-	WorktreeID             string           `json:"worktreeId,omitempty"`
-	WorktreePath           string           `json:"worktreePath,omitempty"`
-	ProjectID              string           `json:"projectId,omitempty"`
-	Snippets               []ContextSnippet `json:"snippets"`
-	SelectedKeys           []string         `json:"selectedKeys,omitempty"`
-	VerifyCatalog          bool             `json:"verifyCatalog,omitempty"`
-	Mode                   string           `json:"mode,omitempty"` // ""|"safe"|"append"|"preserve_and_replace"|"backup_and_replace"|"clear_managed_only"|"replace"
-	Clear                  bool             `json:"clear,omitempty"`
-	ExpectedExistingSHA256 string           `json:"expectedExistingSha256,omitempty"`
-	InjectSessionID        string           `json:"injectSessionId,omitempty"`
-	ExtraNote              string           `json:"extraNote,omitempty"`
+	WorktreeID             string               `json:"worktreeId,omitempty"`
+	WorktreePath           string               `json:"worktreePath,omitempty"`
+	ProjectID              string               `json:"projectId,omitempty"`
+	Snippets               []ContextSnippet     `json:"snippets"`
+	SelectedKeys           []string             `json:"selectedKeys,omitempty"`
+	ExpectedSnippets       []ExpectedSnippetRef `json:"expectedSnippets,omitempty"`
+	VerifyCatalog          bool                 `json:"verifyCatalog,omitempty"`
+	Mode                   string               `json:"mode,omitempty"` // ""|"safe"|"append"|"preserve_and_replace"|"backup_and_replace"|"clear_managed_only"|"replace"
+	Clear                  bool                 `json:"clear,omitempty"`
+	ExpectedExistingSHA256 string               `json:"expectedExistingSha256,omitempty"`
+	ExpectedExistingExists *bool                `json:"expectedExistingExists,omitempty"`
+	InjectSessionID        string               `json:"injectSessionId,omitempty"`
+	ExtraNote              string               `json:"extraNote,omitempty"`
 }
 
 // MaterializeContextResult reports where context was mounted and token savings vs MCP.
@@ -224,6 +234,9 @@ type ContextStaleStatus struct {
 	StaleKeys           []string `json:"staleKeys"`
 	Status              string   `json:"status,omitempty"`
 	SafeToAutoReference bool     `json:"safeToAutoReference"`
+	HasManagedFile      bool     `json:"hasManagedFile,omitempty"`
+	HasWrittenHistory   bool     `json:"hasWrittenHistory,omitempty"`
+	WrittenKeys         []string `json:"writtenKeys,omitempty"`
 	MissingKeys         []string `json:"missingKeys,omitempty"`
 	MissingCount        int      `json:"missingCount,omitempty"`
 	RevisedKeys         []string `json:"revisedKeys,omitempty"`
@@ -383,6 +396,7 @@ func checkWorktreeContextStale(wtPath string, projectIDQueried bool, catalog []C
 		out.SafeToAutoReference = true
 		return out
 	}
+	out.HasManagedFile = true
 
 	prefix, oldInner, suffix, expectedHash, state := parseManagedContextBlock(rawStr)
 	hashOK := state == "ok" && shortContextSHA256(oldInner) == expectedHash
@@ -437,10 +451,15 @@ func checkWorktreeContextStale(wtPath string, projectIDQueried bool, catalog []C
 	}
 
 	seenStale := make(map[string]bool)
+	seenWritten := make(map[string]bool)
 	for _, ent := range entries {
 		k := strings.TrimSpace(ent.Key)
 		if k == "" {
 			continue
+		}
+		if !seenWritten[k] {
+			seenWritten[k] = true
+			out.WrittenKeys = append(out.WrittenKeys, k)
 		}
 		src := strings.TrimSpace(ent.Source)
 		if src == "" {
@@ -473,6 +492,7 @@ func checkWorktreeContextStale(wtPath string, projectIDQueried bool, catalog []C
 		}
 	}
 
+	out.HasWrittenHistory = len(out.WrittenKeys) > 0
 	out.MissingCount = len(out.MissingKeys)
 	out.RevisedCount = len(out.RevisedKeys)
 	out.UnreachableCount = len(out.UnreachableKeys)
@@ -925,6 +945,29 @@ func MaterializeContext(ctx context.Context, wtMgr *WorktreeManager, ptyMgr *PTY
 	currentSHA := ""
 	if exists {
 		currentSHA = fullContextSHA256(existing)
+	}
+	if req.ExpectedExistingExists != nil && *req.ExpectedExistingExists != exists {
+		if *req.ExpectedExistingExists && !exists {
+			return nil, &ContextConflictError{
+				Code:           "context_file_changed_since_preview",
+				Reason:         "context_file_deleted_since_preview",
+				Message:        "文件已在别处变化（.webuddy/context.md 已被删除），本次未修改；请重新发起操作。",
+				ExistingExists: false,
+				ExistingSHA256: "",
+				AllowedModes:   []string{},
+			}
+		}
+		if !*req.ExpectedExistingExists && exists {
+			return nil, &ContextConflictError{
+				Code:            "context_file_changed_since_preview",
+				Reason:          "context_file_created_since_preview",
+				Message:         "检测到 .webuddy/context.md 已在别处新建，本次未修改；请重新发起操作。",
+				ExistingExists:  true,
+				ExistingPreview: truncateRunes(existing, 1200),
+				ExistingSHA256:  currentSHA,
+				AllowedModes:    []string{},
+			}
+		}
 	}
 	if exp := strings.TrimSpace(req.ExpectedExistingSHA256); exp != "" && (!exists || exp != currentSHA) {
 		if !exists {

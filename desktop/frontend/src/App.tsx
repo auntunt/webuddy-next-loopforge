@@ -13,15 +13,19 @@ import {
   applyFilteredKBLoad,
   applyMaterializeMissingError,
   applyUnfilteredKBLoad,
+  buildExpectedSnippets,
   buildMaterializePayload,
   emptyKBScope,
+  hasKBSelectionDrifted,
   kbScopeKey,
   kbSnippetKey,
   parseWarnedKBSources,
   recordKBWritten,
   removeKBKeys,
+  restoreKBScopeFromWritten,
   summarizeKBSelection,
   toggleKBKey,
+  type ExpectedSnippetRef,
   type KBScopeState,
 } from './lib/kbSelection';
 import type { BackendHealth, BridgeStatus, ContextSnippet, ContextStaleStatus, DistillationReport, PTYSessionSummary, PendingCollabLoop, RemoteSnapshot, RiskCheckResult, StateResponse } from './lib/types';
@@ -67,8 +71,11 @@ export default function App() {
     existingPreview?: string;
     resolvedPreview?: string;
     existingSha256?: string;
+    existingExists?: boolean;
     allowedModes?: string[];
     markerCount?: number;
+    expectedSnippets?: ExpectedSnippetRef[];
+    snapshotByKey?: Record<string, ContextSnippet>;
   } | null>(null);
   const [kbClearOpen, setKbClearOpen] = useState(false);
   const [kbStaleByScope, setKbStaleByScope] = useState<Record<string, ContextStaleStatus | null>>({});
@@ -229,7 +236,7 @@ export default function App() {
   const sessions = runningSessions(stateData?.sessions || [], currentWorktree);
   const activeSessionId = sessions.find(s => s.id === preferredSessionId)?.id ?? sessions[0]?.id ?? null;
 
-  const loadKB = useCallback(async (opts?: { query?: string; scopeKey?: string; projectId?: string; worktreeId?: string; alsoRefreshCatalog?: boolean }) => {
+  const loadKB = useCallback(async (opts?: { query?: string; scopeKey?: string; projectId?: string; worktreeId?: string; alsoRefreshCatalog?: boolean; restoreFromWritten?: boolean }) => {
     const scopeKey = opts?.scopeKey ?? kbScopeKeyRef.current;
     const pid = opts?.projectId ?? currentScopePid;
     const wtId = opts?.worktreeId ?? currentScopeWtId;
@@ -251,21 +258,45 @@ export default function App() {
       setKbSnippets(nextSnippets);
       if (q.trim() === '') {
         setKbStaleByScope(prev => ({ ...prev, [scopeKey]: res.contextStale ?? null }));
+        setKbConflict(cur => {
+          if (!cur || !cur.expectedSnippets?.length) return cur;
+          const drift = hasKBSelectionDrifted(cur.expectedSnippets, cur.snapshotByKey || {}, nextSnippets);
+          if (drift.drifted) {
+            notify('知识库内容已更新，旧预览已失效，请重新检查并写入。', 'err');
+            return null;
+          }
+          return cur;
+        });
       }
       setKbScopes(prev => {
         const base = prev[scopeKey] ?? emptyKBScope();
         const updated = q.trim() === ''
-          ? applyUnfilteredKBLoad(base, nextSnippets, warnings)
+          ? (opts?.restoreFromWritten
+            ? restoreKBScopeFromWritten(base, nextSnippets, warnings, res.contextStale ?? null)
+            : applyUnfilteredKBLoad(base, nextSnippets, warnings, res.contextStale ?? null))
           : applyFilteredKBLoad(base, nextSnippets, warnings);
         return { ...prev, [scopeKey]: updated };
       });
       if (opts?.alsoRefreshCatalog && q.trim() !== '') {
         void companionApi.fetchKB(pid, '', undefined, wtId).then(full => {
           if (scopeKey !== kbScopeKeyRef.current) return;
+          const fullSnippets = full.snippets || [];
           setKbStaleByScope(prev => ({ ...prev, [scopeKey]: full.contextStale ?? null }));
+          setKbConflict(cur => {
+            if (!cur || !cur.expectedSnippets?.length) return cur;
+            const drift = hasKBSelectionDrifted(cur.expectedSnippets, cur.snapshotByKey || {}, fullSnippets);
+            if (drift.drifted) {
+              notify('知识库内容已更新，旧预览已失效，请重新检查并写入。', 'err');
+              return null;
+            }
+            return cur;
+          });
           setKbScopes(prev => {
             const base = prev[scopeKey] ?? emptyKBScope();
-            return { ...prev, [scopeKey]: applyUnfilteredKBLoad(base, full.snippets || [], full.warnings || []) };
+            const updated = opts?.restoreFromWritten
+              ? restoreKBScopeFromWritten(base, fullSnippets, full.warnings || [], full.contextStale ?? null)
+              : applyUnfilteredKBLoad(base, fullSnippets, full.warnings || [], full.contextStale ?? null);
+            return { ...prev, [scopeKey]: updated };
           });
         }).catch(() => {});
       }
@@ -279,7 +310,7 @@ export default function App() {
         setKbLoading(false);
       }
     }
-  }, [currentScopePid, currentScopeWtId]);
+  }, [currentScopePid, currentScopeWtId, notify]);
 
   const loadDiff = useCallback(async (wtId: string) => {
     const request = ++diffRequest.current;
@@ -504,6 +535,7 @@ export default function App() {
     mode: 'safe' | 'append' | 'preserve_and_replace' | 'backup_and_replace' | 'clear_managed_only' | 'replace' = 'safe',
     clear = false,
     expectedExistingSha256 = '',
+    expectedExistingExists?: boolean,
   ) => {
     if (!currentWorktree) {
       notify('请先选择一个 Worktree', 'err');
@@ -531,6 +563,10 @@ export default function App() {
       return;
     }
 
+    const expectedSnippets = clear ? undefined : buildExpectedSnippets(payloadSnippets);
+    const snapshotByKey: Record<string, ContextSnippet> = {};
+    for (const sn of payloadSnippets) snapshotByKey[kbSnippetKey(sn)] = sn;
+
     setKbWriting(true);
     try {
       const res = await companionApi.materializeContext({
@@ -538,10 +574,12 @@ export default function App() {
         projectId: currentWorktree.projectId || '',
         snippets: payloadSnippets,
         selectedKeys: clear ? undefined : selectedKeys,
+        expectedSnippets,
         verifyCatalog: !clear,
         mode,
         clear,
         expectedExistingSha256: expectedExistingSha256 || undefined,
+        expectedExistingExists,
         injectSessionId: clear ? '' : injectSessionId,
       });
       const r = res.result;
@@ -621,12 +659,24 @@ export default function App() {
           existingPreview: typeof data.existingPreview === 'string' ? data.existingPreview : undefined,
           resolvedPreview: typeof data.resolvedPreview === 'string' ? data.resolvedPreview : undefined,
           existingSha256: typeof data.existingSha256 === 'string' ? data.existingSha256 : undefined,
+          existingExists: typeof data.existingExists === 'boolean' ? data.existingExists : true,
           allowedModes,
           markerCount: typeof data.markerCount === 'number' ? data.markerCount : undefined,
+          expectedSnippets,
+          snapshotByKey,
         });
         if (e.code === 'context_file_changed_since_preview') {
           notify(e.message || '预览期间文件已被外部修改，已刷新最新内容', 'err');
         }
+      } else if (
+        e instanceof ApiError &&
+        e.status === 409 &&
+        e.code === 'context_selection_changed_since_preview'
+      ) {
+        setKbConflict(null);
+        setKbClearOpen(false);
+        void loadKB({ alsoRefreshCatalog: true });
+        notify(e.message || '所选知识内容或版本在确认前已更新，已取消本次写入并刷新最新列表。', 'err');
       } else if (
         e instanceof ApiError &&
         e.status === 409 &&
@@ -1071,8 +1121,9 @@ export default function App() {
               setKbStaleDismissed(prev => ({ ...prev, [currentScopeKey]: currentStaleSig }));
             }}
             onSyncStale={() => {
-              void loadKB({ alsoRefreshCatalog: true });
-              notify('已核对最新目录；请确认勾选后点击「写入 .webuddy/context.md」同步。', 'info');
+              setKbConflict(null);
+              void loadKB({ alsoRefreshCatalog: true, restoreFromWritten: true });
+              notify('已按工作区原记录核对并更新最新目录；请确认勾选后点击「写入 .webuddy/context.md」同步。', 'info');
             }}
             onClearStale={() => setKbClearOpen(true)}
             lastWritten={currentKBScope.lastWritten}
@@ -1169,8 +1220,13 @@ export default function App() {
           busy={kbWriting}
           onClose={() => setKbConflict(null)}
           onResolve={resMode => {
-            const sha = !kbConflict.clearMode && resMode === 'preserve_and_replace' ? '' : kbConflict.existingSha256 || '';
-            void materializeKB(kbConflict.injectSessionId, resMode, kbConflict.clearMode, sha);
+            void materializeKB(
+              kbConflict.injectSessionId,
+              resMode,
+              kbConflict.clearMode,
+              kbConflict.existingSha256 || '',
+              kbConflict.existingExists,
+            );
           }}
         />
       )}
