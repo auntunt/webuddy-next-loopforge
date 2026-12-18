@@ -124,6 +124,24 @@ export interface ContextSnippet {
   tags?: string[];
   version?: number;
   contentSha256?: string;
+  scope?: string;
+  sourceProjectId?: string;
+  approvalStatus?: string;
+  executable?: boolean;
+}
+
+export interface ContextRevisedItem {
+  key: string;
+  source?: string;
+  id?: string;
+  title?: string;
+  previousTitle?: string;
+  previousSummary?: string;
+  previousContent?: string;
+  previousVersion?: number;
+  previousSha256?: string;
+  currentVersion?: number;
+  currentSha256?: string;
 }
 
 export interface ContextStaleStatus {
@@ -139,6 +157,7 @@ export interface ContextStaleStatus {
   missingCount?: number;
   revisedKeys?: string[];
   revisedCount?: number;
+  revisedItems?: ContextRevisedItem[];
   unreachableKeys?: string[];
   unreachableCount?: number;
   unverifiedLegacy?: boolean;

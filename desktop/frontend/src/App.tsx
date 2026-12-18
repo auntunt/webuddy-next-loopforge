@@ -49,6 +49,8 @@ export default function App() {
   const [stateData, setStateData] = useState<StateResponse | null>(null);
   const [remoteData, setRemoteData] = useState<RemoteSnapshot | null>(null);
   const [selectedWtId, setSelectedWtId] = useState('');
+  const selectedWtIdRef = useRef('');
+  selectedWtIdRef.current = selectedWtId;
   const [layoutCount, setLayoutCount] = useState<1 | 2 | 4>(1);
   const [paneSessionIds, setPaneSessionIds] = useState<string[]>([]);
   const [preferredSessionId, setPreferredSessionId] = useState('');
@@ -339,10 +341,10 @@ export default function App() {
 
   const loadDiff = useCallback(async (wtId: string) => {
     const request = ++diffRequest.current;
-    if (!wtId) return;
+    if (!wtId || wtId !== selectedWtIdRef.current) return;
     try {
       const res = await companionApi.fetchDiff(wtId);
-      if (request !== diffRequest.current) return;
+      if (request !== diffRequest.current || wtId !== selectedWtIdRef.current) return;
       setDiffText([res.diff.statusShort, res.diff.diffStat].filter(Boolean).join('\n') || '工作区干净');
       setHandoffText(res.handoff || '');
     } catch {

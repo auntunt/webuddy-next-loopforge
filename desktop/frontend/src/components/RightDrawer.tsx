@@ -1,5 +1,5 @@
 import { ShieldCheck } from 'lucide-react';
-import { kbSnippetKey, type KBPendingChange, type KBSelectionSummary, type KBWriteRecord } from '../lib/kbSelection';
+import { isKBSnippetExecutable, kbSnippetKey, type KBPendingChange, type KBSelectionSummary, type KBWriteRecord } from '../lib/kbSelection';
 import type { ContextSnippet, ContextStaleStatus, RiskCheckResult } from '../lib/types';
 
 interface RightDrawerProps {
@@ -185,20 +185,24 @@ export function RightDrawer(props: RightDrawerProps) {
             ) : (
               snippets.map(s => {
                 const key = kbSnippetKey(s);
-                const pendingChange = props.pendingChangedByKey?.[key];
+                const executable = isKBSnippetExecutable(s);
+                const pendingChange = executable ? props.pendingChangedByKey?.[key] : undefined;
                 const bodyText = pendingChange ? (pendingChange.previous.content || pendingChange.previous.summary) : (s.content || s.summary);
                 return (
                   <label
                     key={key}
                     data-kb-card={key}
-                    className={`mb-1.5 flex cursor-pointer items-start gap-2 rounded-md border bg-[var(--card)] p-2 hover:border-[var(--input)] ${
+                    className={`mb-1.5 flex items-start gap-2 rounded-md border bg-[var(--card)] p-2 ${
+                      executable ? 'cursor-pointer hover:border-[var(--input)]' : 'cursor-not-allowed opacity-75'
+                    } ${
                       pendingChange ? 'border-[var(--warning)]/60' : 'border-[var(--border)]'
                     }`}
                   >
                     <input
                       type="checkbox"
-                      checked={selectedKeySet.has(key)}
-                      onChange={() => props.onToggleKbSnippet(s)}
+                      checked={executable && selectedKeySet.has(key)}
+                      disabled={!executable}
+                      onChange={() => executable && props.onToggleKbSnippet(s)}
                       className="mt-0.5"
                     />
                     <div className="min-w-0 flex-1">
@@ -207,6 +211,11 @@ export function RightDrawer(props: RightDrawerProps) {
                           {s.source}
                         </span>
                         <span className="text-[12px] font-semibold text-[var(--foreground)]">{s.title}</span>
+                        {!executable && (
+                          <span className="rounded bg-[var(--warning-soft)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--warning)]">
+                            待审批 · 仅可读
+                          </span>
+                        )}
                         {pendingChange && (
                           <span className="rounded bg-[var(--warning-soft)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--warning)]">
                             规则已更新 · 待确认

@@ -1,4 +1,11 @@
-import type { ContextSnippet, ContextStaleStatus } from './types.ts';
+import type { ContextRevisedItem, ContextSnippet, ContextStaleStatus } from './types.ts';
+
+export function isKBSnippetExecutable(sn?: ContextSnippet | null): boolean {
+  if (!sn) return false;
+  if (sn.executable === false) return false;
+  const st = (sn.approvalStatus || '').trim().toLowerCase();
+  return st !== 'draft' && st !== 'pending' && st !== 'rejected' && st !== 'revoked';
+}
 
 export interface KBWriteRecord {
   snippetCount: number;
@@ -23,6 +30,7 @@ export interface KBScopeState {
   catalogByKey: Record<string, ContextSnippet>;
   selectedByKey: Record<string, ContextSnippet>;
   pendingChangedByKey: Record<string, KBPendingChange>;
+  adoptedDigestByKey?: Record<string, string>;
   missingKeys: string[];
   missingLabels: Record<string, string>;
   unavailableKeys: string[];
@@ -60,6 +68,7 @@ export function emptyKBScope(): KBScopeState {
     catalogByKey: {},
     selectedByKey: {},
     pendingChangedByKey: {},
+    adoptedDigestByKey: {},
     missingKeys: [],
     missingLabels: {},
     unavailableKeys: [],
@@ -114,6 +123,12 @@ export function computeSnippetChangeDiff(
     return titleChanged
       ? { removedExcerpt: `标题：${prev.title}`, addedExcerpt: `标题：${next.title}` }
       : { removedExcerpt: '', addedExcerpt: '' };
+  }
+  if (!a) {
+    return {
+      removedExcerpt: '(上次写入版本)',
+      addedExcerpt: b || '(空)',
+    };
   }
   let p = 0;
   const minLen = Math.min(a.length, b.length);
@@ -189,11 +204,86 @@ export function hasKBSelectionDrifted(
   return { drifted: changedKeys.length > 0, changedKeys };
 }
 
+function buildWrittenBaselineFromRevised(
+  rev: ContextRevisedItem | undefined,
+  latest: ContextSnippet,
+): ContextSnippet {
+  if (!rev) {
+    return {
+      ...latest,
+      version: 0,
+      content: '',
+      summary: '',
+      contentSha256: '',
+    };
+  }
+  return {
+    id: rev.id || latest.id,
+    source: (rev.source as ContextSnippet['source']) || latest.source,
+    category: latest.category,
+    title: rev.previousTitle || rev.title || latest.title,
+    summary: rev.previousSummary || '',
+    content: rev.previousContent || rev.previousSummary || '',
+    tags: latest.tags,
+    version: rev.previousVersion || 0,
+    contentSha256: rev.previousSha256 || '',
+    executable: true,
+  };
+}
+
+function hydratePendingFromStale(
+  selectedKeys: string[],
+  selectedByKey: Record<string, ContextSnippet>,
+  pendingChangedByKey: Record<string, KBPendingChange>,
+  adoptedDigestByKey: Record<string, string>,
+  catalogByKey: Record<string, ContextSnippet>,
+  contextStale?: ContextStaleStatus | null,
+): void {
+  if (!contextStale) return;
+  const revByKey: Record<string, ContextRevisedItem> = {};
+  for (const rev of contextStale.revisedItems || []) {
+    const k = (rev.key || '').trim();
+    if (k) revByKey[k] = rev;
+  }
+  const revKeys = new Set<string>([
+    ...(contextStale.revisedKeys || []).map(k => k.trim()).filter(Boolean),
+    ...Object.keys(revByKey),
+  ]);
+  if (revKeys.size === 0) return;
+
+  for (const k of selectedKeys) {
+    if (!revKeys.has(k)) continue;
+    const latest = catalogByKey[k];
+    if (!latest || !isKBSnippetExecutable(latest)) continue;
+    const latestDigest = latest.contentSha256 || '';
+    if (latestDigest && adoptedDigestByKey[k] === latestDigest) {
+      selectedByKey[k] = latest;
+      delete pendingChangedByKey[k];
+      continue;
+    }
+    const baseline =
+      pendingChangedByKey[k]?.previous ??
+      buildWrittenBaselineFromRevised(revByKey[k], latest);
+    if (hasSnippetChanged(baseline, latest) || !baseline.contentSha256) {
+      selectedByKey[k] = baseline;
+      const { removedExcerpt, addedExcerpt } = computeSnippetChangeDiff(baseline, latest);
+      pendingChangedByKey[k] = {
+        key: k,
+        previous: baseline,
+        latest,
+        removedExcerpt,
+        addedExcerpt,
+      };
+    }
+  }
+}
+
 function applyKeysFromCatalog(
   prev: KBScopeState,
   keys: string[],
   catalogByKey: Record<string, ContextSnippet>,
   warnings: string[],
+  contextStale?: ContextStaleStatus | null,
 ): KBScopeState {
   const warnedSources = parseWarnedKBSources(warnings);
   const nextSelectedKeys: string[] = [];
@@ -204,32 +294,39 @@ function applyKeysFromCatalog(
   const nextUnavailable: string[] = [];
 
   const nextPendingChanged: Record<string, KBPendingChange> = { ...(prev.pendingChangedByKey || {}) };
+  const adoptedDigestByKey: Record<string, string> = { ...(prev.adoptedDigestByKey || {}) };
 
   for (const raw of keys) {
     const k = raw.trim();
     if (!k || seen.has(k)) continue;
     seen.add(k);
     nextSelectedKeys.push(k);
-    if (catalogByKey[k]) {
-      const latest = catalogByKey[k];
-      const baseline = nextPendingChanged[k]?.previous ?? prev.selectedByKey[k];
-      if (baseline && hasSnippetChanged(baseline, latest)) {
-        nextSelectedByKey[k] = baseline;
-        const { removedExcerpt, addedExcerpt } = computeSnippetChangeDiff(baseline, latest);
-        nextPendingChanged[k] = {
-          key: k,
-          previous: baseline,
-          latest,
-          removedExcerpt,
-          addedExcerpt,
-        };
-      } else {
+    const latest = catalogByKey[k];
+    if (latest && isKBSnippetExecutable(latest)) {
+      const latestDigest = latest.contentSha256 || '';
+      if (latestDigest && adoptedDigestByKey[k] === latestDigest) {
         nextSelectedByKey[k] = latest;
         delete nextPendingChanged[k];
+      } else {
+        const baseline = nextPendingChanged[k]?.previous ?? prev.selectedByKey[k];
+        if (baseline && hasSnippetChanged(baseline, latest)) {
+          nextSelectedByKey[k] = baseline;
+          const { removedExcerpt, addedExcerpt } = computeSnippetChangeDiff(baseline, latest);
+          nextPendingChanged[k] = {
+            key: k,
+            previous: baseline,
+            latest,
+            removedExcerpt,
+            addedExcerpt,
+          };
+        } else {
+          nextSelectedByKey[k] = latest;
+          delete nextPendingChanged[k];
+        }
       }
     } else {
       const src = keySource(k);
-      if (warnedSources.has(src)) {
+      if (!latest && warnedSources.has(src)) {
         if (prev.selectedByKey[k]) {
           nextSelectedByKey[k] = prev.selectedByKey[k];
         }
@@ -241,6 +338,7 @@ function applyKeysFromCatalog(
       }
     }
   }
+  hydratePendingFromStale(nextSelectedKeys, nextSelectedByKey, nextPendingChanged, adoptedDigestByKey, catalogByKey, contextStale);
   return {
     ...prev,
     initialized: true,
@@ -248,6 +346,7 @@ function applyKeysFromCatalog(
     catalogByKey,
     selectedByKey: nextSelectedByKey,
     pendingChangedByKey: nextPendingChanged,
+    adoptedDigestByKey,
     missingKeys: nextMissing,
     missingLabels: nextMissingLabels,
     unavailableKeys: nextUnavailable,
@@ -266,10 +365,10 @@ export function restoreKBScopeFromWritten(
     catalogByKey[kbSnippetKey(sn)] = sn;
   }
   if (contextStale?.hasWrittenHistory) {
-    return applyKeysFromCatalog(prev, contextStale.writtenKeys || [], catalogByKey, warnings);
+    return applyKeysFromCatalog(prev, contextStale.writtenKeys || [], catalogByKey, warnings, contextStale);
   }
   if (contextStale?.hasManagedFile) {
-    return applyKeysFromCatalog(prev, [], catalogByKey, warnings);
+    return applyKeysFromCatalog(prev, [], catalogByKey, warnings, contextStale);
   }
   return applyUnfilteredKBLoad(prev, snippets, warnings, contextStale);
 }
@@ -288,12 +387,12 @@ export function applyUnfilteredKBLoad(
 
   if (!prev.initialized) {
     if (contextStale?.hasWrittenHistory) {
-      return applyKeysFromCatalog(prev, contextStale.writtenKeys || [], catalogByKey, warnings);
+      return applyKeysFromCatalog(prev, contextStale.writtenKeys || [], catalogByKey, warnings, contextStale);
     }
     if (contextStale?.hasManagedFile) {
-      return applyKeysFromCatalog(prev, [], catalogByKey, warnings);
+      return applyKeysFromCatalog(prev, [], catalogByKey, warnings, contextStale);
     }
-    const initial = snippets.slice(0, 6);
+    const initial = snippets.filter(isKBSnippetExecutable).slice(0, 6);
     const selectedKeys = initial.map(kbSnippetKey);
     const selectedByKey: Record<string, ContextSnippet> = {};
     for (const sn of initial) {
@@ -305,6 +404,8 @@ export function applyUnfilteredKBLoad(
       selectedKeys,
       catalogByKey,
       selectedByKey,
+      pendingChangedByKey: {},
+      adoptedDigestByKey: {},
       missingKeys: [],
       missingLabels: {},
       unavailableKeys: [],
@@ -314,30 +415,37 @@ export function applyUnfilteredKBLoad(
 
   const nextSelectedByKey: Record<string, ContextSnippet> = {};
   const nextPendingChanged: Record<string, KBPendingChange> = { ...(prev.pendingChangedByKey || {}) };
+  const adoptedDigestByKey: Record<string, string> = { ...(prev.adoptedDigestByKey || {}) };
   const nextMissing: string[] = [];
   const nextMissingLabels: Record<string, string> = {};
   const nextUnavailable: string[] = [];
   for (const k of prev.selectedKeys) {
-    if (catalogByKey[k]) {
-      const latest = catalogByKey[k];
-      const baseline = nextPendingChanged[k]?.previous ?? prev.selectedByKey[k];
-      if (baseline && hasSnippetChanged(baseline, latest)) {
-        nextSelectedByKey[k] = baseline;
-        const { removedExcerpt, addedExcerpt } = computeSnippetChangeDiff(baseline, latest);
-        nextPendingChanged[k] = {
-          key: k,
-          previous: baseline,
-          latest,
-          removedExcerpt,
-          addedExcerpt,
-        };
-      } else {
+    const latest = catalogByKey[k];
+    if (latest && isKBSnippetExecutable(latest)) {
+      const latestDigest = latest.contentSha256 || '';
+      if (latestDigest && adoptedDigestByKey[k] === latestDigest) {
         nextSelectedByKey[k] = latest;
         delete nextPendingChanged[k];
+      } else {
+        const baseline = nextPendingChanged[k]?.previous ?? prev.selectedByKey[k];
+        if (baseline && hasSnippetChanged(baseline, latest)) {
+          nextSelectedByKey[k] = baseline;
+          const { removedExcerpt, addedExcerpt } = computeSnippetChangeDiff(baseline, latest);
+          nextPendingChanged[k] = {
+            key: k,
+            previous: baseline,
+            latest,
+            removedExcerpt,
+            addedExcerpt,
+          };
+        } else {
+          nextSelectedByKey[k] = latest;
+          delete nextPendingChanged[k];
+        }
       }
     } else {
       const src = keySource(k);
-      if (warnedSources.has(src)) {
+      if (!latest && warnedSources.has(src)) {
         if (prev.selectedByKey[k]) {
           nextSelectedByKey[k] = prev.selectedByKey[k];
         }
@@ -349,12 +457,14 @@ export function applyUnfilteredKBLoad(
       }
     }
   }
+  hydratePendingFromStale(prev.selectedKeys, nextSelectedByKey, nextPendingChanged, adoptedDigestByKey, catalogByKey, contextStale);
 
   return {
     ...prev,
     catalogByKey,
     selectedByKey: nextSelectedByKey,
     pendingChangedByKey: nextPendingChanged,
+    adoptedDigestByKey,
     missingKeys: nextMissing,
     missingLabels: nextMissingLabels,
     unavailableKeys: nextUnavailable,
@@ -373,26 +483,33 @@ export function applyFilteredKBLoad(
   }
   const nextSelectedByKey = { ...prev.selectedByKey };
   const nextPendingChanged: Record<string, KBPendingChange> = { ...(prev.pendingChangedByKey || {}) };
-  const nextMissing = prev.missingKeys.filter(k => !matchedByKey[k]);
-  const nextUnavailable = prev.unavailableKeys.filter(k => !matchedByKey[k]);
+  const adoptedDigestByKey: Record<string, string> = { ...(prev.adoptedDigestByKey || {}) };
+  const nextMissing = prev.missingKeys.filter(k => !(matchedByKey[k] && isKBSnippetExecutable(matchedByKey[k])));
+  const nextUnavailable = prev.unavailableKeys.filter(k => !(matchedByKey[k] && isKBSnippetExecutable(matchedByKey[k])));
   const nextMissingLabels = { ...prev.missingLabels };
   for (const k of prev.selectedKeys) {
-    if (matchedByKey[k]) {
-      const latest = matchedByKey[k];
-      const baseline = nextPendingChanged[k]?.previous ?? prev.selectedByKey[k];
-      if (baseline && hasSnippetChanged(baseline, latest)) {
-        nextSelectedByKey[k] = baseline;
-        const { removedExcerpt, addedExcerpt } = computeSnippetChangeDiff(baseline, latest);
-        nextPendingChanged[k] = {
-          key: k,
-          previous: baseline,
-          latest,
-          removedExcerpt,
-          addedExcerpt,
-        };
-      } else {
+    const latest = matchedByKey[k];
+    if (latest && isKBSnippetExecutable(latest)) {
+      const latestDigest = latest.contentSha256 || '';
+      if (latestDigest && adoptedDigestByKey[k] === latestDigest) {
         nextSelectedByKey[k] = latest;
         delete nextPendingChanged[k];
+      } else {
+        const baseline = nextPendingChanged[k]?.previous ?? prev.selectedByKey[k];
+        if (baseline && hasSnippetChanged(baseline, latest)) {
+          nextSelectedByKey[k] = baseline;
+          const { removedExcerpt, addedExcerpt } = computeSnippetChangeDiff(baseline, latest);
+          nextPendingChanged[k] = {
+            key: k,
+            previous: baseline,
+            latest,
+            removedExcerpt,
+            addedExcerpt,
+          };
+        } else {
+          nextSelectedByKey[k] = latest;
+          delete nextPendingChanged[k];
+        }
       }
       delete nextMissingLabels[k];
     }
@@ -402,6 +519,7 @@ export function applyFilteredKBLoad(
     catalogByKey: { ...prev.catalogByKey, ...matchedByKey },
     selectedByKey: nextSelectedByKey,
     pendingChangedByKey: nextPendingChanged,
+    adoptedDigestByKey,
     missingKeys: nextMissing,
     missingLabels: nextMissingLabels,
     unavailableKeys: nextUnavailable,
@@ -414,29 +532,40 @@ export function adoptKBKeyUpdate(prev: KBScopeState, key: string): KBScopeState 
   if (!pending) return prev;
   const nextPendingChanged = { ...prev.pendingChangedByKey };
   delete nextPendingChanged[key];
+  const nextAdopted = { ...(prev.adoptedDigestByKey || {}) };
+  if (pending.latest.contentSha256) {
+    nextAdopted[key] = pending.latest.contentSha256;
+  }
   return {
     ...prev,
     catalogByKey: { ...prev.catalogByKey, [key]: pending.latest },
     selectedByKey: { ...prev.selectedByKey, [key]: pending.latest },
     pendingChangedByKey: nextPendingChanged,
+    adoptedDigestByKey: nextAdopted,
   };
 }
 
 export function toggleKBKey(prev: KBScopeState, snippet: ContextSnippet): KBScopeState {
   const key = kbSnippetKey(snippet);
   const exists = prev.selectedKeys.includes(key);
+  if (!exists && !isKBSnippetExecutable(snippet)) {
+    return prev;
+  }
   const nextSelectedKeys = exists
     ? prev.selectedKeys.filter(k => k !== key)
     : [...prev.selectedKeys, key];
   const nextSelectedByKey = { ...prev.selectedByKey };
   const nextPendingChanged = { ...(prev.pendingChangedByKey || {}) };
+  const nextAdopted = { ...(prev.adoptedDigestByKey || {}) };
   const nextMissingLabels = { ...prev.missingLabels };
   delete nextMissingLabels[key];
   delete nextPendingChanged[key];
   if (exists) {
     delete nextSelectedByKey[key];
+    delete nextAdopted[key];
   } else {
     nextSelectedByKey[key] = snippet;
+    if (snippet.contentSha256) nextAdopted[key] = snippet.contentSha256;
   }
   return {
     ...prev,
@@ -444,6 +573,7 @@ export function toggleKBKey(prev: KBScopeState, snippet: ContextSnippet): KBScop
     selectedKeys: nextSelectedKeys,
     selectedByKey: nextSelectedByKey,
     pendingChangedByKey: nextPendingChanged,
+    adoptedDigestByKey: nextAdopted,
     missingKeys: prev.missingKeys.filter(k => k !== key),
     missingLabels: nextMissingLabels,
     unavailableKeys: prev.unavailableKeys.filter(k => k !== key),
@@ -531,6 +661,8 @@ export function applyMaterializeMissingError(
 export function recordKBWritten(prev: KBScopeState, info: KBWriteRecord): KBScopeState {
   return {
     ...prev,
+    pendingChangedByKey: {},
+    adoptedDigestByKey: {},
     lastWritten: {
       ...info,
       writtenKeys: [...info.writtenKeys],

@@ -7,8 +7,11 @@ import {
   buildMaterializePayload,
   emptyKBScope,
   hasKBSelectionDrifted,
+  isKBSnippetExecutable,
+  recordKBWritten,
   restoreKBScopeFromWritten,
   summarizeKBSelection,
+  toggleKBKey,
 } from './kbSelection.ts';
 
 const s1 = { id: 'r1', source: 'rule', title: 'R1', content: 'old content', version: 1, contentSha256: 'sha1' };
@@ -109,4 +112,103 @@ test('applyUnfilteredKBLoad holds long-rule tail-sentence updates in pendingChan
   if (allowed.ok) {
     assert.equal(allowed.snippets.find(s => s.id === 'long-1')?.version, 2);
   }
+});
+
+test('P1-B reopen: reopening desktop hydrates pendingChangedByKey from contextStale.revisedItems, blocks blind write, allows adopt, and catches v3 rollover', () => {
+  const prefix =
+    '针对所有计划任务，请检查日期是否按上海时区处理，导出文件第一列必须保留唯一标识，所有记录先按工单编号去重。缺少必填值时写入缺陷清单，保持界面展示的记录顺序。保存成功后需在交接文档中附测试结果、文件路径、生成时间、执行环境和验收责任人信息。有效记录范围如下。';
+  const v1Text = `${prefix}只导出 A、C 两条已核验记录。`;
+  const v2Text = `${prefix}改为导出 A、B、C 全部记录。`;
+  const v3Text = `${prefix}仅导出 B、C 且附带复核签名。`;
+
+  const v2CatalogItem = {
+    id: 'skb-long',
+    source: 'project_kb',
+    title: '导出范围',
+    content: v2Text,
+    version: 2,
+    contentSha256: 'sha-v2',
+    executable: true,
+  };
+  const staleFromServer = {
+    hasStale: true,
+    staleCount: 1,
+    staleKeys: ['project_kb:skb-long'],
+    status: 'stale',
+    hasManagedFile: true,
+    hasWrittenHistory: true,
+    writtenKeys: ['project_kb:skb-long'],
+    revisedKeys: ['project_kb:skb-long'],
+    revisedCount: 1,
+    revisedItems: [
+      {
+        key: 'project_kb:skb-long',
+        source: 'project_kb',
+        id: 'skb-long',
+        title: '导出范围',
+        previousTitle: '导出范围',
+        previousContent: v1Text,
+        previousVersion: 1,
+        previousSha256: 'sha-v1',
+        currentVersion: 2,
+        currentSha256: 'sha-v2',
+      },
+    ],
+  };
+
+  // Fresh window after close & reopen starts from emptyKBScope().
+  const reopened = applyUnfilteredKBLoad(emptyKBScope(), [v2CatalogItem], [], staleFromServer);
+  assert.deepEqual(reopened.selectedKeys, ['project_kb:skb-long']);
+  assert.equal(reopened.selectedByKey['project_kb:skb-long'].version, 1, 'must NOT silently advance baseline to v2 on reopen');
+  const pc = reopened.pendingChangedByKey['project_kb:skb-long'];
+  assert.ok(pc, 'pendingChangedByKey must be hydrated from revisedItems on reopen');
+  assert.match(pc.removedExcerpt, /只导出 A、C 两条已核验记录/);
+  assert.match(pc.addedExcerpt, /改为导出 A、B、C 全部记录/);
+
+  // Blind write is blocked both right after reopen AND after clicking "核对并更新" (guard).
+  const blocked1 = buildMaterializePayload(reopened, { loading: false, writing: false, worktreeId: 'wt-1' });
+  assert.equal(blocked1.ok, false);
+  const afterSync = restoreKBScopeFromWritten(reopened, [v2CatalogItem], [], staleFromServer);
+  const blocked2 = buildMaterializePayload(afterSync, { loading: false, writing: false, worktreeId: 'wt-1' });
+  assert.equal(blocked2.ok, false, '核对并更新 must NOT bypass pending adoption');
+
+  // Explicit adopt clears pending for v2 digest and allows writing v2.
+  const adopted = adoptKBKeyUpdate(afterSync, 'project_kb:skb-long');
+  const allowedV2 = buildMaterializePayload(adopted, { loading: false, writing: false, worktreeId: 'wt-1' });
+  assert.equal(allowedV2.ok, true);
+  if (allowedV2.ok) assert.equal(allowedV2.snippets[0].version, 2);
+
+  // Rollover: v3 arrives before writing v2 -> adoption of v2 digest MUST NOT carry over to v3!
+  const v3CatalogItem = { ...v2CatalogItem, content: v3Text, version: 3, contentSha256: 'sha-v3' };
+  const rollover = applyUnfilteredKBLoad(adopted, [v3CatalogItem], [], {
+    ...staleFromServer,
+    revisedItems: [{ ...staleFromServer.revisedItems[0], currentVersion: 3, currentSha256: 'sha-v3' }],
+  });
+  const pc3 = rollover.pendingChangedByKey['project_kb:skb-long'];
+  assert.ok(pc3, 'v3 arrival after adopting v2 must re-trigger pending confirmation');
+  assert.match(pc3.addedExcerpt, /仅导出 B、C 且附带复核签名/);
+  assert.equal(buildMaterializePayload(rollover, { loading: false, writing: false, worktreeId: 'wt-1' }).ok, false);
+
+  // After successful write, adopted/pending caches clear cleanly.
+  const adoptedV3 = adoptKBKeyUpdate(rollover, 'project_kb:skb-long');
+  const afterWrite = recordKBWritten(adoptedV3, {
+    snippetCount: 1,
+    requestedCount: 1,
+    omittedCount: 0,
+    writtenKeys: ['project_kb:skb-long'],
+    at: '2026-12-18T14:00:00Z',
+  });
+  assert.equal(Object.keys(afterWrite.pendingChangedByKey).length, 0);
+});
+
+test('P0-C desktop: non-executable draft snippets are excluded from default top-6 and toggle selection', () => {
+  const approved = { id: 'p-1', source: 'project_kb', title: '已批准', content: 'P-ONLY', version: 1, approvalStatus: 'approved', executable: true };
+  const draft = { id: 'p-draft', source: 'project_kb', title: '待审批', content: 'P-PENDING', version: 1, approvalStatus: 'draft', executable: false };
+  assert.equal(isKBSnippetExecutable(approved), true);
+  assert.equal(isKBSnippetExecutable(draft), false);
+
+  const initial = applyUnfilteredKBLoad(emptyKBScope(), [approved, draft], []);
+  assert.deepEqual(initial.selectedKeys, ['project_kb:p-1']);
+  const afterToggle = toggleKBKey(initial, draft);
+  assert.deepEqual(afterToggle.selectedKeys, ['project_kb:p-1'], 'draft snippet must not be selectable');
 });
