@@ -2,6 +2,7 @@ export namespace main {
 	
 	export class BridgeStatus {
 	    bridgeUrl: string;
+	    platform?: string;
 	    ownsDaemon: boolean;
 	    canStopDaemon: boolean;
 	    daemonMode: string;
@@ -19,6 +20,7 @@ export namespace main {
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.bridgeUrl = source["bridgeUrl"];
+	        this.platform = source["platform"];
 	        this.ownsDaemon = source["ownsDaemon"];
 	        this.canStopDaemon = source["canStopDaemon"];
 	        this.daemonMode = source["daemonMode"];
