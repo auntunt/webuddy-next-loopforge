@@ -1268,10 +1268,12 @@ export default function App() {
 
       <NewWorktreeModal
         open={newWtOpen}
+        repoPaths={stateData?.config.repoPaths}
+        remote={remoteData}
         onClose={() => setNewWtOpen(false)}
-        onCreate={async (repoPath, branch, baseBranch) => {
+        onCreate={async (repoPath, branch, baseBranch, projectId, localOnly) => {
           try {
-            const res = await companionApi.createWorktree({ repoPath, branch, baseBranch });
+            const res = await companionApi.createWorktree({ repoPath, branch, baseBranch, projectId, localOnly });
             setNewWtOpen(false);
             notify('Worktree 已就绪', 'ok');
             await loadState();

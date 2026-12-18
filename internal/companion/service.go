@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 )
 
 // EjectWakeRequest requests pulling an eject payload (if online) -> creating/reusing
@@ -136,6 +137,87 @@ func (s *Service) UpdateConfig(next Config) error {
 // Tools returns discovered local tools.
 func (s *Service) Tools() []ToolInfo {
 	return DiscoverTools()
+}
+
+// InferAuthorizedProjectForRepoPath returns a project ID ONLY when the logged-in user
+// is authenticated, the canonical repository path uniquely matches an explicit cfg.RepoPaths
+// mapping (or remote repository localPath), and that mapping corresponds to exactly ONE
+// project the user is authorized to access. It never guesses by directory basename.
+func (s *Service) InferAuthorizedProjectForRepoPath(ctx context.Context, repoPath string) string {
+	if s == nil {
+		return ""
+	}
+	cfg := s.Config()
+	if strings.TrimSpace(cfg.APIToken) == "" || strings.TrimSpace(repoPath) == "" {
+		return ""
+	}
+	abs := expandHome(strings.TrimSpace(repoPath))
+	target := canonicalPath(abs)
+	if top, err := gitOutput(ctx, abs, "rev-parse", "--show-toplevel"); err == nil && strings.TrimSpace(top) != "" {
+		target = canonicalPath(top)
+	}
+	if target == "" {
+		return ""
+	}
+
+	probeCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	api := s.API()
+	user, uErr := api.CurrentUser(probeCtx)
+	if uErr != nil || user == nil || user.IsGuest {
+		return ""
+	}
+	projects, pErr := api.ListProjects(probeCtx)
+	if pErr != nil || len(projects) == 0 {
+		return ""
+	}
+	authorizedProjects := make(map[string]bool, len(projects))
+	for _, p := range projects {
+		if id := strings.TrimSpace(p.ID); id != "" {
+			authorizedProjects[id] = true
+		}
+	}
+	repoIDToProject := map[string]string{}
+	if repos, err := api.ListRepositories(probeCtx); err == nil {
+		for _, rp := range repos {
+			pid := strings.TrimSpace(rp.ProjectID)
+			if pid == "" || !authorizedProjects[pid] {
+				continue
+			}
+			if rid := strings.TrimSpace(rp.ID); rid != "" {
+				repoIDToProject[rid] = pid
+			}
+		}
+	}
+
+	matchedProjects := make(map[string]bool)
+	for k, mapped := range cfg.RepoPaths {
+		mappedAbs := expandHome(strings.TrimSpace(mapped))
+		if mappedAbs == "" {
+			continue
+		}
+		mappedCanon := canonicalPath(mappedAbs)
+		if mappedCanon != target {
+			if top, err := gitOutput(probeCtx, mappedAbs, "rev-parse", "--show-toplevel"); err == nil && strings.TrimSpace(top) != "" {
+				mappedCanon = canonicalPath(top)
+			}
+		}
+		if mappedCanon != target {
+			continue
+		}
+		key := strings.TrimSpace(k)
+		if authorizedProjects[key] {
+			matchedProjects[key] = true
+		} else if pid := repoIDToProject[key]; pid != "" && authorizedProjects[pid] {
+			matchedProjects[pid] = true
+		}
+	}
+	if len(matchedProjects) == 1 {
+		for pid := range matchedProjects {
+			return pid
+		}
+	}
+	return ""
 }
 
 // EjectAndWake orchestrates Eject -> Worktree -> Wake tool.

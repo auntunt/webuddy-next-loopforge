@@ -398,6 +398,13 @@
     <div class="field"><label>本地仓库目录</label><input id="newWtRepo" placeholder="/Users/.../my-repo" /></div>
     <div class="field"><label>工作分支名</label><input id="newWtBranch" placeholder="feat/fix-something" /></div>
     <div class="field"><label>基线分支（可选，默认 HEAD）</label><input id="newWtBase" placeholder="main" /></div>
+    <div class="field">
+      <label>关联团队项目（可选）</label>
+      <select id="newWtProject">
+        <option value="">纯本地（不关联团队项目）</option>
+      </select>
+      <div id="newWtProjectHint" style="font-size:11px;color:var(--muted);margin-top:4px"></div>
+    </div>
     <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:12px">
       <button class="btn" id="btnCloseNewWt">取消</button>
       <button class="btn primary" id="btnCreateNewWt">创建 Worktree</button>
@@ -1047,15 +1054,17 @@ function renderState() {
   if (!d.worktrees.length) {
     wtEl.innerHTML = '<div class="empty-hint">暂无受管 Worktree。<br>点右上角「+ 新建」，或从下方远端任务点「Eject」。</div>';
   } else {
-    wtEl.innerHTML = d.worktrees.map(wt => `
+    wtEl.innerHTML = d.worktrees.map(wt => {
+      const drifted = wt.currentBranch && wt.branch && wt.currentBranch !== wt.branch;
+      return `
       <div class="card ${wt.id === state.selectedWtId ? 'active' : ''}" data-wt-id="${esc(wt.id)}">
         <div class="card-title">
           <span><span class="dot ${esc(wt.sessionState)}"></span> ${esc(wt.title || wt.branch)}</span>
           <span style="font-size:11px;color:var(--muted)">${wt.dirtyCount > 0 ? wt.dirtyCount + ' 改动' : 'clean'}</span>
         </div>
-        <div class="card-sub">${esc(wt.branch)} · ${esc(wt.path)}</div>
-      </div>
-    `).join('');
+        <div class="card-sub">${esc(wt.branch)}${drifted ? ` <span class="badge" style="background:rgba(210,153,34,.2);color:var(--yellow)">分支漂移: ${esc(wt.currentBranch)}</span>` : ''} · ${esc(wt.path)}</div>
+      </div>`;
+    }).join('');
     wtEl.querySelectorAll('[data-wt-id]').forEach(el => {
       el.onclick = () => selectWorktree(el.dataset.wtId);
     });
@@ -1535,9 +1544,12 @@ function renderKBList() {
 
   const qRaw = document.getElementById('kbSearchInput').value.trim();
   if (!state.kbSnippets.length) {
+    const authedPureLocal = wt && !wt.projectId && state.data && state.data.tokenConfigured && state.remote && state.remote.authOk;
     el.innerHTML = qRaw
       ? `<div class="empty-hint">没有匹配「${esc(qRaw)}」的知识。${totalCount > 0 ? `仍有 ${totalCount} 条已勾选（已隐藏），写入时会一并包含。` : ''}</div>`
-      : '<div class="empty-hint">暂无可用知识卡片。可先切换到「🧠 自我蒸馏图谱」扫描本机历史会话并确认几条个人品味，或配置 Webuddy Token 同步云端知识库。</div>';
+      : authedPureLocal
+        ? '<div class="empty-hint">当前工作区为纯本地模式（未关联团队项目），仅显示本地知识；如需加载团队项目规则，请新建或重新关联对应项目。</div>'
+        : '<div class="empty-hint">暂无可用知识卡片。可先切换到「🧠 自我蒸馏图谱」扫描本机历史会话并确认几条个人品味，或配置 Webuddy Token 同步云端知识库。</div>';
     return;
   }
   el.innerHTML = state.kbSnippets.map(s => {
@@ -2207,16 +2219,87 @@ document.getElementById('btnSaveSettings').onclick = async () => {
     loadState(); loadRemote(); loadKB();
   } catch (e) { alert('保存失败: ' + e.message); }
 };
-document.getElementById('btnNewWT').onclick = () => document.getElementById('newWtModal').classList.add('open');
+let newWtProjectManual = false;
+function normalizeLocalPathForMatch(p) {
+  return String(p || '').trim().replace(/\/+$/, '');
+}
+function authorizedRemoteProjects() {
+  const rm = state.remote;
+  if (!rm || !rm.reachable || !rm.authOk || (rm.user && rm.user.isGuest)) return [];
+  return Array.isArray(rm.projects) ? rm.projects : [];
+}
+function inferUniqueProjectForManualRepo(repoPath) {
+  const norm = normalizeLocalPathForMatch(repoPath);
+  if (!norm) return { projectId: '', reason: '' };
+  const projects = authorizedRemoteProjects();
+  if (!projects.length) return { projectId: '', reason: '' };
+  const authIds = new Set(projects.map(p => String(p.id || '').trim()).filter(Boolean));
+  const repoPaths = (state.data && state.data.config && state.data.config.repoPaths) || {};
+  const matched = new Set();
+  for (const [k, mapped] of Object.entries(repoPaths)) {
+    if (normalizeLocalPathForMatch(mapped) !== norm) continue;
+    const key = String(k || '').trim();
+    if (authIds.has(key)) matched.add(key);
+  }
+  if (matched.size === 1) {
+    const pid = Array.from(matched)[0];
+    const proj = projects.find(p => p.id === pid);
+    return { projectId: pid, reason: `已按唯一本地路径映射自动关联项目「${(proj && (proj.name || proj.key)) || pid}」` };
+  }
+  if (matched.size > 1) {
+    return { projectId: '', reason: '该路径命中多个项目映射，请手动选择目标项目或保留纯本地' };
+  }
+  return { projectId: '', reason: '未匹配到唯一项目映射，请手动选择团队项目或保留纯本地（不按目录短名猜测）' };
+}
+function populateNewWtProjectOptions(preserveSelection) {
+  const sel = document.getElementById('newWtProject');
+  const hint = document.getElementById('newWtProjectHint');
+  if (!sel) return;
+  const prev = preserveSelection ? sel.value : '';
+  const projects = authorizedRemoteProjects();
+  sel.innerHTML = '<option value="">纯本地（不关联团队项目）</option>' + projects.map(p =>
+    `<option value="${esc(p.id)}">${esc((p.name || p.key || p.id) + ' (' + p.id + ')')}</option>`
+  ).join('');
+  if (prev && projects.some(p => p.id === prev)) {
+    sel.value = prev;
+  }
+  if (!newWtProjectManual) {
+    const inferred = inferUniqueProjectForManualRepo(document.getElementById('newWtRepo').value);
+    if (inferred.projectId && projects.some(p => p.id === inferred.projectId)) {
+      sel.value = inferred.projectId;
+    } else if (!preserveSelection) {
+      sel.value = '';
+    }
+    if (hint) hint.textContent = projects.length ? inferred.reason : '当前未连接团队或无可用项目，将创建纯本地工作区';
+  }
+}
+document.getElementById('newWtRepo').addEventListener('input', () => {
+  if (!newWtProjectManual) populateNewWtProjectOptions(false);
+});
+document.getElementById('newWtProject').addEventListener('change', () => {
+  newWtProjectManual = true;
+  const hint = document.getElementById('newWtProjectHint');
+  const sel = document.getElementById('newWtProject');
+  if (hint) hint.textContent = sel.value ? '已手动指定关联项目' : '已选择纯本地模式（不加载团队项目规则）';
+});
+document.getElementById('btnNewWT').onclick = () => {
+  newWtProjectManual = false;
+  populateNewWtProjectOptions(false);
+  document.getElementById('newWtModal').classList.add('open');
+};
 document.getElementById('btnCloseNewWt').onclick = () => document.getElementById('newWtModal').classList.remove('open');
 document.getElementById('btnCreateNewWt').onclick = async () => {
   try {
+    const sel = document.getElementById('newWtProject');
+    const selectedPid = sel ? sel.value.trim() : '';
     const res = await api('/api/worktrees', {
       method: 'POST',
       body: JSON.stringify({
         repoPath: document.getElementById('newWtRepo').value.trim(),
         branch: document.getElementById('newWtBranch').value.trim(),
-        baseBranch: document.getElementById('newWtBase').value.trim()
+        baseBranch: document.getElementById('newWtBase').value.trim(),
+        projectId: selectedPid,
+        localOnly: newWtProjectManual && !selectedPid
       })
     });
     document.getElementById('newWtModal').classList.remove('open');

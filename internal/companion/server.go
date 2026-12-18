@@ -609,6 +609,7 @@ func NewServer(svc *Service) http.Handler {
 	r.POST("/api/worktrees", func(c *gin.Context) {
 		var body struct {
 			ProjectID  string `json:"projectId"`
+			LocalOnly  bool   `json:"localOnly"`
 			TicketID   string `json:"ticketId"`
 			Title      string `json:"title"`
 			RepoPath   string `json:"repoPath"`
@@ -621,8 +622,12 @@ func NewServer(svc *Service) http.Handler {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
+		projectID := strings.TrimSpace(body.ProjectID)
+		if projectID == "" && !body.LocalOnly && strings.TrimSpace(body.RepoPath) != "" {
+			projectID = svc.InferAuthorizedProjectForRepoPath(c.Request.Context(), body.RepoPath)
+		}
 		entry, err := svc.Worktrees.EnsureWorktree(c.Request.Context(), EnsureWorktreeRequest{
-			ProjectID:  body.ProjectID,
+			ProjectID:  projectID,
 			TicketID:   body.TicketID,
 			Title:      body.Title,
 			RepoPath:   body.RepoPath,
@@ -666,7 +671,9 @@ func NewServer(svc *Service) http.Handler {
 		}
 		handoff := ""
 		if wt.HandoffPath != "" {
-			if raw, rErr := os.ReadFile(wt.HandoffPath); rErr == nil {
+			if err := VerifyHandoffFile(wt.HandoffPath, wt, wt.ProjectID, ""); err != nil {
+				handoff = "[已拦截不匹配的交接文件] " + err.Error()
+			} else if raw, rErr := os.ReadFile(wt.HandoffPath); rErr == nil {
 				handoff = string(raw)
 			}
 		}
@@ -807,12 +814,19 @@ func NewServer(svc *Service) http.Handler {
 		body.TopicID = strings.TrimSpace(body.TopicID)
 		wtPath := strings.TrimSpace(body.Path)
 		wtProjectID := ""
+		var activeWT *WorktreeEntry
 		if body.WorktreeID != "" && svc.Worktrees != nil {
 			if wt, ok := svc.Worktrees.Get(body.WorktreeID); ok {
-				if err := VerifyWorktreeIdentity(c.Request.Context(), wt); err != nil {
-					c.JSON(http.StatusConflict, gin.H{"ok": false, "code": "worktree_identity_mismatch", "error": err.Error()})
+				if err := svc.Worktrees.VerifyIdentity(c.Request.Context(), wt); err != nil {
+					code := "worktree_identity_mismatch"
+					var idErr *ErrWorktreeIdentity
+					if errors.As(err, &idErr) && idErr.Code != "" {
+						code = idErr.Code
+					}
+					c.JSON(http.StatusConflict, gin.H{"ok": false, "code": code, "error": err.Error()})
 					return
 				}
+				activeWT = wt
 				wtPath = wt.Path
 				wtProjectID = strings.TrimSpace(wt.ProjectID)
 			}
@@ -855,7 +869,8 @@ func NewServer(svc *Service) http.Handler {
 		contextSkipped := false
 		if strings.TrimSpace(body.Prompt) == "" && tool != "shell" {
 			for _, name := range []string{".webuddy/collab-drop.md", ".webuddy/task.md", ".webuddy/context.md", ".webuddy-handoff.md"} {
-				if info, err := os.Lstat(filepath.Join(wtPath, name)); err == nil && info.Mode().IsRegular() {
+				full := filepath.Join(wtPath, name)
+				if info, err := os.Lstat(full); err == nil && info.Mode().IsRegular() {
 					if name == ".webuddy/context.md" {
 						st, warn := EvaluateWorktreeContextForLaunch(c.Request.Context(), svc, wtPath, wtProjectID)
 						if st != nil {
@@ -865,6 +880,18 @@ func NewServer(svc *Service) http.Handler {
 								contextSkipped = true
 								continue
 							}
+						}
+					} else {
+						if hErr := VerifyHandoffFile(full, activeWT, wtProjectID, body.TopicID); hErr != nil {
+							c.JSON(http.StatusConflict, gin.H{
+								"ok":             false,
+								"code":           "handoff_identity_mismatch",
+								"error":          hErr.Error(),
+								"contextStale":   contextStale,
+								"contextSkipped": contextSkipped,
+								"contextWarning": contextWarning,
+							})
+							return
 						}
 					}
 					body.Prompt = "请先阅读工作区 " + name + "，按交接内容继续执行当前任务并验证结果。"
@@ -1032,8 +1059,13 @@ func NewServer(svc *Service) http.Handler {
 		}
 		if req.WorktreeID != "" && svc.Worktrees != nil {
 			if wt, ok := svc.Worktrees.Get(req.WorktreeID); ok {
-				if err := VerifyWorktreeIdentity(c.Request.Context(), wt); err != nil {
-					c.JSON(http.StatusConflict, gin.H{"ok": false, "code": "worktree_identity_mismatch", "error": err.Error(), "fileModified": false})
+				if err := svc.Worktrees.VerifyIdentity(c.Request.Context(), wt); err != nil {
+					code := "worktree_identity_mismatch"
+					var idErr *ErrWorktreeIdentity
+					if errors.As(err, &idErr) && idErr.Code != "" {
+						code = idErr.Code
+					}
+					c.JSON(http.StatusConflict, gin.H{"ok": false, "code": code, "error": err.Error(), "fileModified": false})
 					return
 				}
 			}

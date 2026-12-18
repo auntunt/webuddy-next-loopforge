@@ -134,7 +134,7 @@ export const companionApi = {
     injectSessionId?: string;
     extraNote?: string;
   }) => req<{ ok: boolean; result: MaterializeResult }>('/api/context/materialize', { method: 'POST', body: JSON.stringify(body) }),
-  createWorktree: (body: { repoPath: string; branch: string; baseBranch?: string }) =>
+  createWorktree: (body: { repoPath: string; branch: string; baseBranch?: string; projectId?: string; localOnly?: boolean }) =>
     req<{ ok: boolean; worktree: { id: string } }>('/api/worktrees', { method: 'POST', body: JSON.stringify(body) }),
   removeWorktree: (id: string, opts?: { force?: boolean; keepFiles?: boolean }) => {
     const query = opts?.keepFiles ? '?keepFiles=1' : opts?.force ? '?force=1' : '';

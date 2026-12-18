@@ -84,7 +84,13 @@ export interface RemoteSnapshot {
     id: number;
     loginName: string;
     chineseName?: string;
+    isGuest?: boolean;
   };
+  projects?: Array<{
+    id: string;
+    key: string;
+    name: string;
+  }>;
   issues: Array<{
     id: string;
     projectId: string;

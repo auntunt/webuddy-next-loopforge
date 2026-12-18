@@ -7,6 +7,7 @@ import {
   buildMaterializePayload,
   emptyKBScope,
   hasKBSelectionDrifted,
+  inferUniqueAuthorizedProject,
   isKBSnippetExecutable,
   recordKBWritten,
   restoreKBScopeFromWritten,
@@ -211,4 +212,43 @@ test('P0-C desktop: non-executable draft snippets are excluded from default top-
   assert.deepEqual(initial.selectedKeys, ['project_kb:p-1']);
   const afterToggle = toggleKBKey(initial, draft);
   assert.deepEqual(afterToggle.selectedKeys, ['project_kb:p-1'], 'draft snippet must not be selectable');
+});
+
+test('P1-D desktop: inferUniqueAuthorizedProject only binds unique exact authorized mapping, never basename or ambiguous', () => {
+  const remote = {
+    reachable: true,
+    authOk: true,
+    user: { isGuest: false },
+    projects: [
+      { id: 'proj-p', key: 'P', name: 'P' },
+      { id: 'proj-q', key: 'Q', name: 'Q' },
+    ],
+  };
+  const repoPaths = {
+    'proj-p': '/tmp/P/orders',
+    'proj-q': '/tmp/Q/orders',
+    'proj-secret': '/tmp/R/orders',
+  };
+
+  // Unique exact match for Q binds proj-q (not proj-p).
+  const qRes = inferUniqueAuthorizedProject('/tmp/Q/orders/', repoPaths, remote);
+  assert.equal(qRes.projectId, 'proj-q');
+  assert.equal(qRes.ambiguous, false);
+
+  // Unmapped or unauthorized repo with same basename "orders" never guesses by short name.
+  const rRes = inferUniqueAuthorizedProject('/tmp/R/orders', repoPaths, remote);
+  assert.equal(rRes.projectId, '');
+
+  // Ambiguous mapping (two authorized projects pointing to same dir) stays empty.
+  const ambig = inferUniqueAuthorizedProject(
+    '/tmp/shared',
+    { 'proj-p': '/tmp/shared', 'proj-q': '/tmp/shared' },
+    remote,
+  );
+  assert.equal(ambig.projectId, '');
+  assert.equal(ambig.ambiguous, true);
+
+  // Offline / unauthenticated never guesses.
+  const offline = inferUniqueAuthorizedProject('/tmp/Q/orders', repoPaths, { ...remote, authOk: false });
+  assert.equal(offline.projectId, '');
 });

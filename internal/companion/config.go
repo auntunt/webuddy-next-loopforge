@@ -251,7 +251,8 @@ func (c Config) HasAPIToken() bool {
 func (c Config) ResolveRepoPath(explicitPath, repoID, repoName, cloneURL string) string {
 	candidates := []string{explicitPath}
 	if c.RepoPaths != nil {
-		for _, k := range []string{repoID, repoName, cloneURL, strings.TrimSuffix(cloneURL, ".git")} {
+		// Prioritize unambiguous identifiers (repoID, exact cloneURL) ahead of short repoName.
+		for _, k := range []string{repoID, cloneURL, strings.TrimSuffix(cloneURL, ".git"), repoName} {
 			if k == "" {
 				continue
 			}

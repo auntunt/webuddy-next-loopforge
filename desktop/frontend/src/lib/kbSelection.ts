@@ -806,3 +806,58 @@ export function buildMaterializePayload(
     snippets,
   };
 }
+
+export interface InferredProjectResult {
+  projectId: string;
+  ambiguous: boolean;
+  reason: string;
+}
+
+/**
+ * Safely infers a team project for manual worktree creation ONLY when the user is
+ * authenticated, the exact normalized repo path matches cfg.repoPaths, and that path
+ * maps uniquely to one authorized project. Never guesses from directory basename.
+ */
+export function inferUniqueAuthorizedProject(
+  repoPath: string,
+  repoPaths: Record<string, string> | undefined,
+  remote: { authOk?: boolean; reachable?: boolean; user?: { isGuest?: boolean }; projects?: Array<{ id: string; key?: string; name?: string }> } | null | undefined,
+): InferredProjectResult {
+  const norm = (p: string) => p.trim().replace(/\/+$/, '');
+  const target = norm(repoPath || '');
+  if (!target || !repoPaths || !remote || !remote.reachable || !remote.authOk || remote.user?.isGuest) {
+    return { projectId: '', ambiguous: false, reason: '' };
+  }
+  const projects = remote.projects || [];
+  if (projects.length === 0) {
+    return { projectId: '', ambiguous: false, reason: '' };
+  }
+  const authIds = new Set(projects.map(p => (p.id || '').trim()).filter(Boolean));
+  const matched = new Set<string>();
+  for (const [k, mapped] of Object.entries(repoPaths)) {
+    if (norm(mapped || '') !== target) continue;
+    const key = k.trim();
+    if (authIds.has(key)) matched.add(key);
+  }
+  if (matched.size === 1) {
+    const pid = Array.from(matched)[0];
+    const proj = projects.find(p => p.id === pid);
+    return {
+      projectId: pid,
+      ambiguous: false,
+      reason: `已按唯一本地映射自动关联项目「${proj?.name || proj?.key || pid}」`,
+    };
+  }
+  if (matched.size > 1) {
+    return {
+      projectId: '',
+      ambiguous: true,
+      reason: '该路径命中多个项目映射，请手动选择目标项目或保留纯本地',
+    };
+  }
+  return {
+    projectId: '',
+    ambiguous: false,
+    reason: '未匹配到唯一项目映射，请手动选择团队项目或保留纯本地',
+  };
+}

@@ -2,18 +2,37 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { FolderOpen, Link2 } from 'lucide-react';
 import { pickRepoFolder } from '../lib/api';
 import { waitingLoopOwnerHint, type BackgroundSummary } from '../lib/backgroundState';
-import type { BridgeStatus, ConfigView, PendingCollabLoop } from '../lib/types';
+import { inferUniqueAuthorizedProject } from '../lib/kbSelection';
+import type { BridgeStatus, ConfigView, PendingCollabLoop, RemoteSnapshot } from '../lib/types';
 
 interface NewWorktreeModalProps {
   open: boolean;
+  repoPaths?: Record<string, string>;
+  remote?: RemoteSnapshot | null;
   onClose: () => void;
-  onCreate: (repoPath: string, branch: string, baseBranch: string) => void;
+  onCreate: (repoPath: string, branch: string, baseBranch: string, projectId?: string, localOnly?: boolean) => void;
 }
 
-export function NewWorktreeModal({ open, onClose, onCreate }: NewWorktreeModalProps) {
+export function NewWorktreeModal({ open, repoPaths, remote, onClose, onCreate }: NewWorktreeModalProps) {
   const [repoPath, setRepoPath] = useState('');
   const [branch, setBranch] = useState('');
   const [baseBranch, setBaseBranch] = useState('');
+  const [projectId, setProjectId] = useState('');
+  const [manualProject, setManualProject] = useState(false);
+
+  const authorizedProjects =
+    remote && remote.reachable && remote.authOk && !remote.user?.isGuest ? remote.projects || [] : [];
+  const inferred = inferUniqueAuthorizedProject(repoPath, repoPaths, remote);
+
+  useEffect(() => {
+    if (!open) {
+      setManualProject(false);
+      return;
+    }
+    if (!manualProject) {
+      setProjectId(inferred.projectId);
+    }
+  }, [open, repoPath, inferred.projectId, manualProject]);
 
   if (!open) return null;
 
@@ -53,7 +72,7 @@ export function NewWorktreeModal({ open, onClose, onCreate }: NewWorktreeModalPr
           />
         </div>
 
-        <div className="mb-4">
+        <div className="mb-3">
           <label className="mb-1 block text-[11.5px] font-medium text-[var(--muted-foreground)]">基线分支（可选）</label>
           <input
             value={baseBranch}
@@ -63,12 +82,36 @@ export function NewWorktreeModal({ open, onClose, onCreate }: NewWorktreeModalPr
           />
         </div>
 
+        <div className="mb-4">
+          <label className="mb-1 block text-[11.5px] font-medium text-[var(--muted-foreground)]">关联团队项目（可选）</label>
+          <select
+            value={projectId}
+            onChange={e => {
+              setManualProject(true);
+              setProjectId(e.target.value);
+            }}
+            className="h-8 w-full rounded-md border border-[var(--border)] bg-[var(--background)] px-2 text-[12.5px] outline-none focus:border-[var(--primary)]"
+          >
+            <option value="">纯本地（不关联团队项目）</option>
+            {authorizedProjects.map(p => (
+              <option key={p.id} value={p.id}>
+                {(p.name || p.key || p.id) + ' (' + p.id + ')'}
+              </option>
+            ))}
+          </select>
+          {(manualProject || inferred.reason) && (
+            <p className="mt-1 text-[11px] text-[var(--muted-foreground)]">
+              {manualProject ? (projectId ? '已手动指定关联项目' : '已选择纯本地模式（不加载团队项目规则）') : inferred.reason}
+            </p>
+          )}
+        </div>
+
         <div className="flex justify-end gap-2">
           <button onClick={onClose} className="h-8 rounded-md border border-[var(--border)] bg-[var(--card)] px-3 text-[12px] hover:bg-[var(--accent)]">
             取消
           </button>
           <button
-            onClick={() => onCreate(repoPath.trim(), branch.trim(), baseBranch.trim())}
+            onClick={() => onCreate(repoPath.trim(), branch.trim(), baseBranch.trim(), projectId.trim(), manualProject && !projectId.trim())}
             className="h-8 rounded-md border border-[var(--primary)] bg-[var(--primary)] px-3 text-[12px] font-medium text-[var(--primary-foreground)] hover:brightness-110"
           >
             创建

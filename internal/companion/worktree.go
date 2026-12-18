@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -202,23 +203,43 @@ func (m *WorktreeManager) EnsureWorktree(ctx context.Context, req EnsureWorktree
 	if err != nil || commonGitDir != repoCommonDir {
 		return nil, fmt.Errorf("verified worktree %s belongs to %s, expected %s", wtPath, commonGitDir, repoCommonDir)
 	}
+	if strings.TrimSpace(req.CloneURL) != "" {
+		if err := verifyRepoOriginIfConfigured(ctx, wtPath, req.CloneURL, isUnderDir(repoRoot, cfg.RepoCacheRoot)); err != nil {
+			return nil, err
+		}
+	}
 	_ = ensureGitExclude(commonGitDir, []string{".webuddy-handoff.md", ".webuddy-tmh-mcp.json"})
 
-	// Check existing entry project binding before modifying handoff file.
+	// Check physical worktree exclusivity across ALL registered entries (including legacy IDs
+	// from pre-hash versions and entries whose branch was switched externally in an IDE)
+	// BEFORE writing .webuddy-handoff.md or mutating state.
 	entryID := makeEntryID(repoCommonDir, repoRoot, branch, wtPath)
-	m.mu.Lock()
-	prev, exists := m.entries[entryID]
-	sameRepoPrev := exists && (prev.GitCommonDir == repoCommonDir || (prev.GitCommonDir == "" && canonicalPath(prev.RepoPath) == repoRoot))
-	if exists && !sameRepoPrev {
-		m.mu.Unlock()
-		return nil, fmt.Errorf("worktree entry id %s already bound to a different repository", entryID)
-	}
 	reqPID := strings.TrimSpace(req.ProjectID)
-	if sameRepoPrev && reqPID != "" && strings.TrimSpace(prev.ProjectID) != "" && strings.TrimSpace(prev.ProjectID) != reqPID {
-		m.mu.Unlock()
-		return nil, fmt.Errorf("worktree %s is already bound to project %s, cannot rebind to %s", wtPath, prev.ProjectID, reqPID)
+	m.mu.Lock()
+	var pathMatches []WorktreeEntry
+	for _, e := range m.entries {
+		if e.ID == entryID || canonicalPath(e.Path) == wtPath {
+			pathMatches = append(pathMatches, e)
+		}
 	}
 	m.mu.Unlock()
+
+	for _, other := range pathMatches {
+		otherCommon := strings.TrimSpace(other.GitCommonDir)
+		if otherCommon == "" && strings.TrimSpace(other.RepoPath) != "" {
+			if c, cErr := canonicalGitCommonDir(ctx, other.RepoPath); cErr == nil {
+				otherCommon = c
+			}
+		}
+		sameRepoOther := otherCommon == repoCommonDir || (otherCommon == "" && canonicalPath(other.RepoPath) == repoRoot)
+		if !sameRepoOther {
+			return nil, fmt.Errorf("工作区目录 %s 已登记到不同 Git 仓库，已保留原现场并中止操作", wtPath)
+		}
+		otherPID := strings.TrimSpace(other.ProjectID)
+		if reqPID != "" && otherPID != "" && otherPID != reqPID {
+			return nil, fmt.Errorf("工作区目录 %s 已绑定项目 %s（分支 %s），不能重新关联到项目 %s；已保留原现场，请另建独立工作区", wtPath, otherPID, other.Branch, reqPID)
+		}
+	}
 
 	handoffPath := filepath.Join(wtPath, ".webuddy-handoff.md")
 	if req.TicketID != "" || req.Diagnosis != "" || len(req.BlockingFindings) > 0 || len(req.BlindSpots) > 0 || req.Prompt != "" {
@@ -235,21 +256,38 @@ func (m *WorktreeManager) EnsureWorktree(ctx context.Context, req EnsureWorktree
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	prev, exists = m.entries[entryID]
-	sameRepoPrev = exists && (prev.GitCommonDir == repoCommonDir || (prev.GitCommonDir == "" && canonicalPath(prev.RepoPath) == repoRoot))
+	// Re-check physical exclusivity under lock before mutating m.entries.
+	var prevMatch *WorktreeEntry
+	var staleIDs []string
+	for id, e := range m.entries {
+		if id != entryID && canonicalPath(e.Path) != wtPath {
+			continue
+		}
+		ePID := strings.TrimSpace(e.ProjectID)
+		if reqPID != "" && ePID != "" && ePID != reqPID {
+			return nil, fmt.Errorf("工作区目录 %s 已绑定项目 %s（分支 %s），不能重新关联到项目 %s；已保留原现场，请另建独立工作区", wtPath, ePID, e.Branch, reqPID)
+		}
+		cp := e
+		if prevMatch == nil || id == entryID {
+			prevMatch = &cp
+		}
+		if id != entryID {
+			staleIDs = append(staleIDs, id)
+		}
+	}
 	createdAt := now
 	var prevPID, prevTicket, prevReview, prevSpace, prevTitle, prevClone, prevBase string
-	if sameRepoPrev {
-		if prev.CreatedAt != "" {
-			createdAt = prev.CreatedAt
+	if prevMatch != nil {
+		if prevMatch.CreatedAt != "" {
+			createdAt = prevMatch.CreatedAt
 		}
-		prevPID = prev.ProjectID
-		prevTicket = prev.TicketID
-		prevReview = prev.ReviewID
-		prevSpace = prev.SpaceID
-		prevTitle = prev.Title
-		prevClone = prev.CloneURL
-		prevBase = prev.BaseBranch
+		prevPID = prevMatch.ProjectID
+		prevTicket = prevMatch.TicketID
+		prevReview = prevMatch.ReviewID
+		prevSpace = prevMatch.SpaceID
+		prevTitle = prevMatch.Title
+		prevClone = prevMatch.CloneURL
+		prevBase = prevMatch.BaseBranch
 	}
 	entry := WorktreeEntry{
 		ID:           entryID,
@@ -267,6 +305,9 @@ func (m *WorktreeManager) EnsureWorktree(ctx context.Context, req EnsureWorktree
 		HandoffPath:  handoffPath,
 		CreatedAt:    createdAt,
 		LastUsedAt:   now,
+	}
+	for _, oldID := range staleIDs {
+		delete(m.entries, oldID)
 	}
 	m.entries[entryID] = entry
 	if err := m.saveLocked(); err != nil {
@@ -319,16 +360,24 @@ func (m *WorktreeManager) Get(idOrPath string) (*WorktreeEntry, bool) {
 	return nil, false
 }
 
-// VerifyWorktreeIdentity checks that a registered worktree's on-disk git common-dir
-// and branch still match its recorded repository identity before writing context or launching tools.
+// ErrWorktreeIdentity signals a worktree git-origin, branch-drift, or cross-project conflict.
+type ErrWorktreeIdentity struct {
+	Code    string
+	Message string
+}
+
+func (e *ErrWorktreeIdentity) Error() string { return e.Message }
+
+// VerifyWorktreeIdentity checks that a registered worktree's on-disk git common-dir,
+// origin remote (when CloneURL is recorded), and current branch still match its recorded identity.
 func VerifyWorktreeIdentity(ctx context.Context, wt *WorktreeEntry) error {
 	if wt == nil || strings.TrimSpace(wt.Path) == "" {
-		return fmt.Errorf("worktree is required")
+		return &ErrWorktreeIdentity{Code: "worktree_identity_mismatch", Message: "worktree is required"}
 	}
 	wtPath := canonicalPath(wt.Path)
 	st, err := os.Stat(wtPath)
 	if err != nil || !st.IsDir() {
-		return fmt.Errorf("worktree directory missing: %s", wtPath)
+		return &ErrWorktreeIdentity{Code: "worktree_identity_mismatch", Message: fmt.Sprintf("worktree directory missing: %s", wtPath)}
 	}
 	hasExpectedRepo := strings.TrimSpace(wt.GitCommonDir) != "" || strings.TrimSpace(wt.RepoPath) != ""
 	if !hasExpectedRepo {
@@ -336,18 +385,66 @@ func VerifyWorktreeIdentity(ctx context.Context, wt *WorktreeEntry) error {
 	}
 	actualCommon, err := canonicalGitCommonDir(ctx, wtPath)
 	if err != nil || actualCommon == "" {
-		return fmt.Errorf("worktree %s is not a valid git worktree: %w", wtPath, err)
+		return &ErrWorktreeIdentity{Code: "worktree_identity_mismatch", Message: fmt.Sprintf("worktree %s is not a valid git worktree: %v", wtPath, err)}
 	}
 	expectedCommon := strings.TrimSpace(wt.GitCommonDir)
 	if expectedCommon == "" && strings.TrimSpace(wt.RepoPath) != "" {
 		c, cErr := canonicalGitCommonDir(ctx, wt.RepoPath)
 		if cErr != nil || c == "" {
-			return fmt.Errorf("worktree repo %s is not a valid git repository: %w", wt.RepoPath, cErr)
+			return &ErrWorktreeIdentity{Code: "worktree_identity_mismatch", Message: fmt.Sprintf("worktree repo %s is not a valid git repository: %v", wt.RepoPath, cErr)}
 		}
 		expectedCommon = c
 	}
 	if expectedCommon != "" && canonicalPath(expectedCommon) != actualCommon {
-		return fmt.Errorf("工作区 Git 来源不匹配（当前目录属于 %s，登记仓库为 %s），已中止操作以防跨仓库错写", actualCommon, expectedCommon)
+		return &ErrWorktreeIdentity{Code: "worktree_identity_mismatch", Message: fmt.Sprintf("工作区 Git 来源不匹配（当前目录属于 %s，登记仓库为 %s），已中止操作以防跨仓库错写", actualCommon, expectedCommon)}
+	}
+	if strings.TrimSpace(wt.CloneURL) != "" {
+		if err := verifyRepoOriginIfConfigured(ctx, wtPath, wt.CloneURL, false); err != nil {
+			return &ErrWorktreeIdentity{Code: "worktree_origin_mismatch", Message: err.Error()}
+		}
+	}
+	if wantBranch := strings.TrimSpace(wt.Branch); wantBranch != "" {
+		if curBr, brErr := gitOutput(ctx, wtPath, "rev-parse", "--abbrev-ref", "HEAD"); brErr == nil {
+			curBr = strings.TrimSpace(curBr)
+			if curBr != "" && curBr != wantBranch {
+				return &ErrWorktreeIdentity{
+					Code:    "worktree_branch_mismatch",
+					Message: fmt.Sprintf("工作区当前分支已切换为 %s，与登记分支 %s 不一致；已保留现场并中止操作，请切回原分支或另建工作区", curBr, wantBranch),
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// VerifyIdentity performs VerifyWorktreeIdentity plus physical-path cross-project exclusivity check.
+func (m *WorktreeManager) VerifyIdentity(ctx context.Context, wt *WorktreeEntry) error {
+	if err := VerifyWorktreeIdentity(ctx, wt); err != nil {
+		return err
+	}
+	if m == nil || wt == nil || strings.TrimSpace(wt.Path) == "" {
+		return nil
+	}
+	wtPath := canonicalPath(wt.Path)
+	wantPID := strings.TrimSpace(wt.ProjectID)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if wt.CloneURL != "" && m.cfg != nil && isUnderDir(wt.RepoPath, m.cfg.RepoCacheRoot) {
+		if err := verifyRepoOriginIfConfigured(ctx, wtPath, wt.CloneURL, true); err != nil {
+			return &ErrWorktreeIdentity{Code: "worktree_origin_mismatch", Message: err.Error()}
+		}
+	}
+	for _, other := range m.entries {
+		if other.ID == wt.ID || canonicalPath(other.Path) != wtPath {
+			continue
+		}
+		otherPID := strings.TrimSpace(other.ProjectID)
+		if wantPID != "" && otherPID != "" && otherPID != wantPID {
+			return &ErrWorktreeIdentity{
+				Code:    "worktree_project_conflict",
+				Message: fmt.Sprintf("物理工作区 %s 存在跨项目登记冲突（%s 与 %s），已保留现场并中止操作", wtPath, wantPID, otherPID),
+			}
+		}
 	}
 	return nil
 }
@@ -492,36 +589,85 @@ func removeGitWorktree(ctx context.Context, entry *WorktreeEntry, force bool) er
 }
 
 func (m *WorktreeManager) resolveOrCloneRepo(ctx context.Context, cfg Config, req EnsureWorktreeRequest) (string, error) {
-	if resolved := cfg.ResolveRepoPath(req.RepoPath, req.RepoID, req.RepoName, req.CloneURL); resolved != "" {
+	cloneURL := strings.TrimSpace(req.CloneURL)
+	// First check explicit local repo path or unambiguous repoID / cloneURL mapping.
+	if resolved := cfg.ResolveRepoPath(req.RepoPath, req.RepoID, "", cloneURL); resolved != "" {
 		top, err := gitOutput(ctx, resolved, "rev-parse", "--show-toplevel")
 		if err != nil {
 			return "", fmt.Errorf("path %s is not a git repository: %w", resolved, err)
 		}
-		return strings.TrimSpace(top), nil
+		top = strings.TrimSpace(top)
+		if cloneURL != "" {
+			if err := verifyRepoOriginIfConfigured(ctx, top, cloneURL, false); err != nil {
+				return "", err
+			}
+		}
+		return top, nil
 	}
-	cloneURL := strings.TrimSpace(req.CloneURL)
+	// Short repoName mapping is only trusted when there is no cloneURL or its origin matches cloneURL.
+	if req.RepoPath == "" && strings.TrimSpace(req.RepoName) != "" {
+		if resolved := cfg.ResolveRepoPath("", "", req.RepoName, ""); resolved != "" {
+			if top, err := gitOutput(ctx, resolved, "rev-parse", "--show-toplevel"); err == nil {
+				top = strings.TrimSpace(top)
+				if cloneURL == "" || verifyRepoOriginIfConfigured(ctx, top, cloneURL, true) == nil {
+					return top, nil
+				}
+			}
+		}
+	}
 	if cloneURL == "" {
 		return "", errors.New("no local repoPath matched and no cloneUrl provided (configure mapping via `webuddy-companion config map-repo`)")
 	}
 	if !supportedCloneURL(cloneURL) {
-		return "", fmt.Errorf("unsupported clone URL scheme: %s", cloneURL)
+		return "", fmt.Errorf("unsupported clone URL scheme: %s", redactCloneURL(cloneURL))
 	}
 	repoName := req.RepoName
 	if repoName == "" {
-		repoName = strings.TrimSuffix(filepath.Base(strings.TrimRight(cloneURL, "/")), ".git")
+		repoName = strings.TrimSuffix(filepath.Base(strings.TrimRight(redactCloneURL(cloneURL), "/")), ".git")
 	}
-	target := filepath.Join(cfg.RepoCacheRoot, sanitizeSlug(repoName))
-	defer lockRepo(target)()
-	if st, err := os.Stat(filepath.Join(target, ".git")); err == nil && st.IsDir() {
-		return target, nil
+	urlHash := cloneURLIdentityHash(cloneURL)
+	isolatedTarget := filepath.Join(cfg.RepoCacheRoot, sanitizeSlug(repoName)+"-"+urlHash)
+	legacyTarget := filepath.Join(cfg.RepoCacheRoot, sanitizeSlug(repoName))
+
+	// 1. Reuse existing isolated cache dir only after verifying its origin matches cloneURL.
+	if st, err := os.Stat(filepath.Join(isolatedTarget, ".git")); err == nil && st.IsDir() {
+		unlock := lockRepo(isolatedTarget)
+		defer unlock()
+		if err := verifyRepoOriginIfConfigured(ctx, isolatedTarget, cloneURL, true); err != nil {
+			return "", err
+		}
+		return isolatedTarget, nil
 	}
-	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+	// 2. Compatible reuse of a pre-existing short-name legacy cache dir ONLY when its origin matches cloneURL.
+	//    If it belongs to another repository (same short name, different namespace/URL), leave it untouched and clone into isolatedTarget.
+	if legacyTarget != isolatedTarget {
+		if st, err := os.Stat(filepath.Join(legacyTarget, ".git")); err == nil && st.IsDir() {
+			unlockLegacy := lockRepo(legacyTarget)
+			originErr := verifyRepoOriginIfConfigured(ctx, legacyTarget, cloneURL, true)
+			unlockLegacy()
+			if originErr == nil {
+				return legacyTarget, nil
+			}
+		}
+	}
+	// 3. Clone into the URL-isolated cache directory and verify origin after clone.
+	defer lockRepo(isolatedTarget)()
+	if st, err := os.Stat(filepath.Join(isolatedTarget, ".git")); err == nil && st.IsDir() {
+		if err := verifyRepoOriginIfConfigured(ctx, isolatedTarget, cloneURL, true); err != nil {
+			return "", err
+		}
+		return isolatedTarget, nil
+	}
+	if err := os.MkdirAll(filepath.Dir(isolatedTarget), 0o755); err != nil {
 		return "", err
 	}
-	if err := runGit(ctx, "", "clone", "--", cloneURL, target); err != nil {
+	if err := runGit(ctx, "", "clone", "--", cloneURL, isolatedTarget); err != nil {
 		return "", err
 	}
-	return target, nil
+	if err := verifyRepoOriginIfConfigured(ctx, isolatedTarget, cloneURL, true); err != nil {
+		return "", err
+	}
+	return isolatedTarget, nil
 }
 
 func addGitWorktree(ctx context.Context, repoRoot, wtPath, branch, baseBranch string) error {
@@ -823,6 +969,172 @@ func canonicalGitCommonDir(ctx context.Context, dir string) (string, error) {
 func repoIdentityHash(canonical string) string {
 	sum := sha256.Sum256([]byte(strings.TrimSpace(canonical)))
 	return hex.EncodeToString(sum[:4])
+}
+
+var scpGitURLRe = regexp.MustCompile(`^(?:([^@/\s]+)@)?([^:/\s]+):(.+)$`)
+
+// normalizeCloneURLForIdentity canonicalizes a Git clone URL for cache isolation and
+// origin verification while stripping credentials (userinfo) so secrets never enter paths or logs.
+func normalizeCloneURLForIdentity(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if !strings.Contains(s, "://") {
+		if m := scpGitURLRe.FindStringSubmatch(s); len(m) == 4 {
+			host := strings.ToLower(strings.TrimSpace(m[2]))
+			p := "/" + strings.TrimLeft(strings.TrimSpace(m[3]), "/")
+			p = strings.TrimSuffix(strings.TrimRight(p, "/"), ".git")
+			return "ssh://" + host + p
+		}
+		return strings.TrimSuffix(canonicalPath(s), ".git")
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return strings.TrimSuffix(strings.TrimRight(s, "/"), ".git")
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	if scheme == "file" {
+		p := u.Path
+		if u.Host != "" && u.Host != "localhost" {
+			p = "/" + u.Host + p
+		}
+		p = strings.TrimRight(p, "/")
+		if p != "" {
+			p = canonicalPath(p)
+		}
+		return "file://" + strings.TrimSuffix(p, ".git")
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Host))
+	p := strings.TrimRight(u.Path, "/")
+	p = strings.TrimSuffix(p, ".git")
+	return scheme + "://" + host + p
+}
+
+// redactCloneURL strips userinfo credentials from a clone URL before displaying or logging.
+func redactCloneURL(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if !strings.Contains(s, "://") {
+		if m := scpGitURLRe.FindStringSubmatch(s); len(m) == 4 && m[1] != "" {
+			return m[2] + ":" + m[3]
+		}
+		return s
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return s
+	}
+	if u.User != nil {
+		u.User = nil
+		return u.String()
+	}
+	return s
+}
+
+func cloneURLIdentityHash(raw string) string {
+	norm := normalizeCloneURLForIdentity(raw)
+	sum := sha256.Sum256([]byte(norm))
+	return hex.EncodeToString(sum[:6])
+}
+
+func isUnderDir(child, parent string) bool {
+	c := canonicalPath(child)
+	p := canonicalPath(parent)
+	if c == "" || p == "" {
+		return false
+	}
+	rel, err := filepath.Rel(p, c)
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+func verifyRepoOriginIfConfigured(ctx context.Context, repoDir, expectedCloneURL string, requireOrigin bool) error {
+	wantNorm := normalizeCloneURLForIdentity(expectedCloneURL)
+	if wantNorm == "" {
+		return nil
+	}
+	actualOrigin, err := gitOutput(ctx, repoDir, "config", "--get", "remote.origin.url")
+	actualOrigin = strings.TrimSpace(actualOrigin)
+	if err != nil || actualOrigin == "" {
+		if !requireOrigin {
+			return nil
+		}
+		return fmt.Errorf("本地缓存仓库 %s 缺少 origin 来源配置，无法核对任务要求 %s，已中止操作", repoDir, redactCloneURL(expectedCloneURL))
+	}
+	gotNorm := normalizeCloneURLForIdentity(actualOrigin)
+	if gotNorm != wantNorm {
+		return fmt.Errorf("本地仓库来源不匹配（实际 origin 为 %s，任务要求 %s），已保留原目录并中止操作", redactCloneURL(actualOrigin), redactCloneURL(expectedCloneURL))
+	}
+	return nil
+}
+
+var handoffMetaLineRe = regexp.MustCompile(`(?i)^\s*-\s*\*\*(Project|Worktree|Branch|Ticket|Topic|Review)\*\*:\s*` + "`" + `([^` + "`" + `]+)` + "`")
+
+// VerifyHandoffFile checks declared identity headers inside a handoff/drop/task markdown file
+// against the active worktree, project, and topic so stale or cross-project handoffs are never auto-read.
+func VerifyHandoffFile(filePath string, wt *WorktreeEntry, expectedProjectID, expectedTopicID string) error {
+	raw, err := os.ReadFile(filePath)
+	if err != nil {
+		return nil
+	}
+	if len(raw) > 64*1024 {
+		raw = raw[:64*1024]
+	}
+	var declaredProject, declaredWorktree, declaredBranch, declaredTicket, declaredTopic string
+	for _, line := range strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n") {
+		m := handoffMetaLineRe.FindStringSubmatch(line)
+		if len(m) != 3 {
+			continue
+		}
+		val := strings.TrimSpace(m[2])
+		switch strings.ToLower(m[1]) {
+		case "project":
+			if declaredProject == "" {
+				declaredProject = val
+			}
+		case "worktree":
+			if declaredWorktree == "" {
+				declaredWorktree = val
+			}
+		case "branch":
+			if declaredBranch == "" {
+				declaredBranch = val
+			}
+		case "ticket":
+			if declaredTicket == "" {
+				declaredTicket = val
+			}
+		case "topic":
+			if declaredTopic == "" {
+				declaredTopic = val
+			}
+		}
+	}
+	wantPID := strings.TrimSpace(expectedProjectID)
+	if wantPID == "" && wt != nil {
+		wantPID = strings.TrimSpace(wt.ProjectID)
+	}
+	if declaredProject != "" && wantPID != "" && declaredProject != wantPID {
+		return fmt.Errorf("交接文件 %s 属于项目 %s，与当前工作区项目 %s 不一致，已拦截自动读取", filepath.Base(filePath), declaredProject, wantPID)
+	}
+	if declaredWorktree != "" && wt != nil && strings.TrimSpace(wt.Path) != "" && canonicalPath(declaredWorktree) != canonicalPath(wt.Path) {
+		return fmt.Errorf("交接文件 %s 记录的工作区路径与当前目录不一致，已拦截自动读取", filepath.Base(filePath))
+	}
+	if declaredBranch != "" && wt != nil && strings.TrimSpace(wt.Branch) != "" && declaredBranch != strings.TrimSpace(wt.Branch) {
+		return fmt.Errorf("交接文件 %s 记录的分支 %s 与当前工作区分支 %s 不一致，已拦截自动读取", filepath.Base(filePath), declaredBranch, wt.Branch)
+	}
+	if declaredTicket != "" && wt != nil && strings.TrimSpace(wt.TicketID) != "" && declaredTicket != strings.TrimSpace(wt.TicketID) {
+		return fmt.Errorf("交接文件 %s 记录的任务 %s 与当前工作区任务 %s 不一致，已拦截自动读取", filepath.Base(filePath), declaredTicket, wt.TicketID)
+	}
+	if declaredTopic != "" && strings.TrimSpace(expectedTopicID) != "" && declaredTopic != strings.TrimSpace(expectedTopicID) {
+		return fmt.Errorf("交接文件 %s 记录的议题 %s 与当前议题 %s 不一致，已拦截自动读取", filepath.Base(filePath), declaredTopic, expectedTopicID)
+	}
+	return nil
 }
 
 func makeEntryID(repoCommonDir, repoRoot, branch, wtPath string) string {
