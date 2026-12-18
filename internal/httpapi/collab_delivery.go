@@ -647,9 +647,12 @@ func (h *collabHandlers) buildUnifiedDeliverySheet(t domain.CollabTopic, entries
 				v.NeedsReverify = true
 				v.ReverifyReason = reason
 			}
-			if reason := h.ruleDriftReason(t, v.DeliveryCandidate); reason != "" {
+			if reason, incompleteMandatory := h.ruleDriftReasonDetailed(t, v.DeliveryCandidate); reason != "" {
 				v.Stale = true
 				v.NeedsReverify = true
+				if incompleteMandatory {
+					v.EvidenceComplete = false
+				}
 				if v.ReverifyReason == "" {
 					v.ReverifyReason = reason
 				}
@@ -716,27 +719,38 @@ func missingLoopEvidence(v domain.DeliveryCandidate) []string {
 }
 
 func (h *collabHandlers) ruleDriftReason(t domain.CollabTopic, v domain.DeliveryCandidate) string {
+	reason, _ := h.ruleDriftReasonDetailed(t, v)
+	return reason
+}
+
+func (h *collabHandlers) ruleDriftReasonDetailed(t domain.CollabTopic, v domain.DeliveryCandidate) (string, bool) {
 	if strings.TrimSpace(t.ProjectID) == "" {
-		return ""
+		return "", false
 	}
 	if len(v.AppliedRules) == 0 && v.SourceKind != "loop_verified" {
-		return ""
+		return "", false
 	}
 	tid := defaultTenantStore.projectTenant(t.ProjectID)
 	now := time.Now().UTC()
 	appliedByID := make(map[string]domain.CollabRuleRef, len(v.AppliedRules))
 	for _, ar := range v.AppliedRules {
 		appliedByID[ar.ID] = ar
+		if ar.Mandatory && ar.Truncated {
+			return fmt.Sprintf("强制规则「%s」在派发时发生截断，未完整送达执行器，请复验", nonEmptyStr(ar.Title, ar.ID)), true
+		}
+		if ar.Mandatory && strings.TrimSpace(ar.DeliveredContentHash) != "" && strings.TrimSpace(ar.ContentHash) != "" && ar.DeliveredContentHash != ar.ContentHash {
+			return fmt.Sprintf("强制规则「%s」实际送达内容与已批准原文摘要不一致，请复验", nonEmptyStr(ar.Title, ar.ID)), true
+		}
 		it, found := defaultSharedKBStore.get(tid, ar.ID)
 		if !found || isSharedKBInactive(it, now) || !isSharedKBApproved(it) {
-			return fmt.Sprintf("已应用规则「%s」已撤销或失效，请按最新团队规则复验", nonEmptyStr(ar.Title, ar.ID))
+			return fmt.Sprintf("已应用规则「%s」已撤销或失效，请按最新团队规则复验", nonEmptyStr(ar.Title, ar.ID)), false
 		}
 		if max(1, it.Version) > max(1, ar.Version) {
-			return fmt.Sprintf("已应用规则「%s」已更新至 v%d，请按最新团队规则复验", nonEmptyStr(it.Title, ar.ID), it.Version)
+			return fmt.Sprintf("已应用规则「%s」已更新至 v%d，请按最新团队规则复验", nonEmptyStr(it.Title, ar.ID), it.Version), false
 		}
 	}
 	if v.SourceKind == "loop_verified" {
-		current, _ := h.resolveEffectiveRules(t, "", 10)
+		current, _, omittedMandatory, _ := h.resolveEffectiveRulesDetailed(t, "", 10)
 		for _, cur := range current {
 			if _, ok := appliedByID[cur.ID]; ok {
 				continue
@@ -744,11 +758,17 @@ func (h *collabHandlers) ruleDriftReason(t domain.CollabTopic, v domain.Delivery
 			// Mandatory rules must always have been applied regardless of when the candidate finished.
 			// Newly approved ordinary rules do not force team-wide reruns; they surface as nextRoundRules.
 			if cur.Mandatory {
-				return fmt.Sprintf("缺少当前生效的强制规则「%s」，请按最新团队规则复验", nonEmptyStr(cur.Title, cur.ID))
+				return fmt.Sprintf("缺少当前生效的强制规则「%s」，请按最新团队规则复验", nonEmptyStr(cur.Title, cur.ID)), true
 			}
 		}
+		for _, om := range omittedMandatory {
+			if _, ok := appliedByID[om.ID]; ok {
+				continue
+			}
+			return fmt.Sprintf("强制规则「%s」因超出预算未送达执行器，请精简规则后复验", nonEmptyStr(om.Title, om.ID)), true
+		}
 	}
-	return ""
+	return "", false
 }
 
 func (h *collabHandlers) nextRoundOrdinaryRules(t domain.CollabTopic, v domain.DeliveryCandidate) []domain.CollabRuleRef {

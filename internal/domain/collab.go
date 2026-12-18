@@ -169,17 +169,19 @@ type CollabDropBundle struct {
 
 // CollabRuleRef identifies a specific approved rule version frozen into an execution round.
 type CollabRuleRef struct {
-	ID              string `json:"id"`
-	Version         int    `json:"version"`
-	Scope           string `json:"scope"` // project | org
-	Title           string `json:"title"`
-	Content         string `json:"content,omitempty"`
-	AcceptanceCheck string `json:"acceptanceCheck,omitempty"`
-	SourceTopicID   string `json:"sourceTopicId,omitempty"`
-	SourceEntryID   string `json:"sourceEntryId,omitempty"`
-	ApprovedBy      string `json:"approvedBy,omitempty"`
-	ContentHash     string `json:"contentHash,omitempty"`
-	Mandatory       bool   `json:"mandatory,omitempty"`
+	ID                   string `json:"id"`
+	Version              int    `json:"version"`
+	Scope                string `json:"scope"` // project | org
+	Title                string `json:"title"`
+	Content              string `json:"content,omitempty"`
+	AcceptanceCheck      string `json:"acceptanceCheck,omitempty"`
+	SourceTopicID        string `json:"sourceTopicId,omitempty"`
+	SourceEntryID        string `json:"sourceEntryId,omitempty"`
+	ApprovedBy           string `json:"approvedBy,omitempty"`
+	ContentHash          string `json:"contentHash,omitempty"`
+	DeliveredContentHash string `json:"deliveredContentHash,omitempty"`
+	Truncated            bool   `json:"truncated,omitempty"`
+	Mandatory            bool   `json:"mandatory,omitempty"`
 }
 
 // CollabRuleConflict records two matched approved rules that appear to contradict each other.

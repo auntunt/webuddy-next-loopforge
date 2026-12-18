@@ -614,13 +614,39 @@ func isActiveCollabRun(status string) bool {
 // resolveEffectiveRules selects bounded, approved, non-revoked, non-expired rules
 // visible to t.ProjectID inside the project's tenant, plus any detected conflicts.
 func (h *collabHandlers) resolveEffectiveRules(t domain.CollabTopic, extraQuery string, maxRules int) ([]domain.CollabRuleRef, []domain.CollabRuleConflict) {
+	rules, conflicts, _, _ := h.resolveEffectiveRulesDetailed(t, extraQuery, maxRules)
+	return rules, conflicts
+}
+
+func formatMandatoryBudgetError(omitted, truncated []domain.CollabRuleRef) string {
+	var parts []string
+	if len(omitted) > 0 {
+		names := make([]string, 0, min(len(omitted), 5))
+		for i := 0; i < len(omitted) && i < 5; i++ {
+			names = append(names, nonEmptyStr(omitted[i].Title, omitted[i].ID))
+		}
+		parts = append(parts, fmt.Sprintf("有 %d 条强制规则超出单轮预算未能纳入（%s）", len(omitted), strings.Join(names, "、")))
+	}
+	if len(truncated) > 0 {
+		names := make([]string, 0, min(len(truncated), 5))
+		for i := 0; i < len(truncated) && i < 5; i++ {
+			names = append(names, nonEmptyStr(truncated[i].Title, truncated[i].ID))
+		}
+		parts = append(parts, fmt.Sprintf("有 %d 条强制规则超过单条长度上限会被截断（%s）", len(truncated), strings.Join(names, "、")))
+	}
+	return strings.Join(parts, "；") + "。为避免遗漏强制业务条件，已阻止本次派发；请精简或合并规则后再试。"
+}
+
+func (h *collabHandlers) resolveEffectiveRulesDetailed(t domain.CollabTopic, extraQuery string, maxRules int) ([]domain.CollabRuleRef, []domain.CollabRuleConflict, []domain.CollabRuleRef, []domain.CollabRuleRef) {
 	if maxRules <= 0 {
 		maxRules = 5
 	}
 	rules := []domain.CollabRuleRef{}
 	conflicts := []domain.CollabRuleConflict{}
+	omittedMandatory := []domain.CollabRuleRef{}
+	truncatedMandatory := []domain.CollabRuleRef{}
 	if strings.TrimSpace(t.ProjectID) == "" {
-		return rules, conflicts
+		return rules, conflicts, omittedMandatory, truncatedMandatory
 	}
 	tid := defaultTenantStore.projectTenant(t.ProjectID)
 	query := strings.TrimSpace(t.Title + " " + extraQuery + " " + truncateText(t.DocMarkdown, 300))
@@ -655,62 +681,82 @@ func (h *collabHandlers) resolveEffectiveRules(t domain.CollabTopic, extraQuery 
 	}
 	seen := map[string]bool{}
 	var pickedItems []SharedKnowledgeItem
-	appendRule := func(it SharedKnowledgeItem, maxItemRunes int) int {
+	buildRef := func(it SharedKnowledgeItem, maxItemRunes int) (domain.CollabRuleRef, int) {
 		scope := effectiveSharedKBScope(it)
-		content := strings.TrimSpace(it.Content)
-		contentRunes := []rune(content)
-		if len(contentRunes) > maxItemRunes {
-			content = string(contentRunes[:maxItemRunes]) + "…"
-			contentRunes = []rune(content)
+		fullContent := strings.TrimSpace(it.Content)
+		delivered := fullContent
+		truncated := false
+		contentRunes := []rune(fullContent)
+		if maxItemRunes > 0 && len(contentRunes) > maxItemRunes {
+			delivered = string(contentRunes[:maxItemRunes]) + "…"
+			contentRunes = []rune(delivered)
+			truncated = true
 		}
-		sum := sha256.Sum256([]byte(fmt.Sprintf("%s@%d:%s", it.ID, max(1, it.Version), it.Content)))
-		rules = append(rules, domain.CollabRuleRef{
-			ID:              it.ID,
-			Version:         max(1, it.Version),
-			Scope:           scope,
-			Title:           strings.TrimSpace(it.Title),
-			Content:         content,
-			AcceptanceCheck: strings.TrimSpace(it.AcceptanceCheck),
-			SourceTopicID:   it.SourceTopicID,
-			SourceEntryID:   it.SourceEntryID,
-			ApprovedBy:      nonEmptyStr(it.ApprovedBy, it.VerifiedBy),
-			ContentHash:     hex.EncodeToString(sum[:8]),
-			Mandatory:       it.Mandatory,
-		})
+		fullSum := sha256.Sum256([]byte(fmt.Sprintf("%s@%d:%s", it.ID, max(1, it.Version), fullContent)))
+		deliveredSum := sha256.Sum256([]byte(fmt.Sprintf("%s@%d:%s", it.ID, max(1, it.Version), delivered)))
+		ref := domain.CollabRuleRef{
+			ID:                   it.ID,
+			Version:              max(1, it.Version),
+			Scope:                scope,
+			Title:                strings.TrimSpace(it.Title),
+			Content:              delivered,
+			AcceptanceCheck:      strings.TrimSpace(it.AcceptanceCheck),
+			SourceTopicID:        it.SourceTopicID,
+			SourceEntryID:        it.SourceEntryID,
+			ApprovedBy:           nonEmptyStr(it.ApprovedBy, it.VerifiedBy),
+			ContentHash:          hex.EncodeToString(fullSum[:8]),
+			DeliveredContentHash: hex.EncodeToString(deliveredSum[:8]),
+			Truncated:            truncated,
+			Mandatory:            it.Mandatory,
+		}
+		return ref, len(contentRunes)
+	}
+	appendRule := func(it SharedKnowledgeItem, maxItemRunes int) (int, domain.CollabRuleRef) {
+		ref, rLen := buildRef(it, maxItemRunes)
+		rules = append(rules, ref)
 		pickedItems = append(pickedItems, it)
 		seen[it.ID] = true
-		return len(contentRunes)
+		return rLen, ref
 	}
 	const (
-		maxMandatoryRules = 20
-		maxMandatoryRunes = 6000
-		maxOrdinaryRunes  = 2000
+		maxMandatoryRules       = 100
+		maxMandatoryRunes       = 64000
+		maxSingleMandatoryRunes = 16000
+		maxSingleOrdinaryRunes  = 4000
+		maxOrdinaryRunes        = 16000
 	)
 	mandatoryCount := 0
 	mandatoryRunes := 0
 	for _, it := range mandatoryItems {
-		if seen[it.ID] || mandatoryCount >= maxMandatoryRules {
+		if seen[it.ID] {
 			continue
 		}
 		rLen := len([]rune(strings.TrimSpace(it.Content)))
-		if mandatoryCount > 0 && mandatoryRunes+min(rLen, 800) > maxMandatoryRunes {
-			break
+		if mandatoryCount >= maxMandatoryRules || (mandatoryCount > 0 && mandatoryRunes+min(rLen, maxSingleMandatoryRunes) > maxMandatoryRunes) {
+			omittedRef, _ := buildRef(it, 200)
+			omittedMandatory = append(omittedMandatory, omittedRef)
+			seen[it.ID] = true
+			continue
 		}
-		mandatoryRunes += appendRule(it, 800)
+		usedRunes, ref := appendRule(it, maxSingleMandatoryRunes)
+		mandatoryRunes += usedRunes
 		mandatoryCount++
+		if ref.Truncated {
+			truncatedMandatory = append(truncatedMandatory, ref)
+		}
 	}
 	ordinaryCount := 0
 	ordinaryRunes := 0
-	remainingSlots := max(0, maxRules-mandatoryCount)
 	for _, it := range ordinaryItems {
-		if seen[it.ID] || ordinaryCount >= remainingSlots {
+		if seen[it.ID] || ordinaryCount >= maxRules {
 			break
 		}
 		rLen := len([]rune(strings.TrimSpace(it.Content)))
-		if ordinaryCount > 0 && ordinaryRunes+min(rLen, 450) > maxOrdinaryRunes {
+		if ordinaryCount > 0 && ordinaryRunes+min(rLen, maxSingleOrdinaryRunes) > maxOrdinaryRunes {
 			break
 		}
-		ordinaryRunes += appendRule(it, 450)
+		usedRunes, _ := appendRule(it, maxSingleOrdinaryRunes)
+		ordinaryRunes += usedRunes
 		ordinaryCount++
 	}
 	// Detect direct contradictions across matched approved rules without silently picking one.
@@ -731,7 +777,7 @@ func (h *collabHandlers) resolveEffectiveRules(t domain.CollabTopic, extraQuery 
 			}
 		}
 	}
-	return rules, conflicts
+	return rules, conflicts, omittedMandatory, truncatedMandatory
 }
 
 func formatCollabRulesSection(rules []domain.CollabRuleRef, conflicts []domain.CollabRuleConflict) string {
@@ -766,8 +812,10 @@ type frozenCollabContext struct {
 	TopicUpdatedAt     time.Time                   `json:"topicUpdatedAt"`
 	DecisionRevision   int                         `json:"decisionRevision"`
 	DecisionEntryID    string                      `json:"decisionEntryId,omitempty"`
-	Rules              []domain.CollabRuleRef      `json:"rules"`
-	Conflicts          []domain.CollabRuleConflict `json:"conflicts"`
+	Rules                   []domain.CollabRuleRef      `json:"rules"`
+	OmittedMandatoryRules   []domain.CollabRuleRef      `json:"omittedMandatoryRules,omitempty"`
+	TruncatedMandatoryRules []domain.CollabRuleRef      `json:"truncatedMandatoryRules,omitempty"`
+	Conflicts               []domain.CollabRuleConflict `json:"conflicts"`
 	RulesMarkdown      string                      `json:"rulesMarkdown"`
 	BasePromptMarkdown string                      `json:"basePromptMarkdown"`
 	PromptMarkdown      string                      `json:"promptMarkdown"`
@@ -894,7 +942,7 @@ func effectiveTopicDeliverableContract(t domain.CollabTopic, entries []domain.Co
 
 func (h *collabHandlers) buildFrozenContext(t domain.CollabTopic, entries []domain.CollabEntry, sources []domain.CollabSource, extraInstruction string) frozenCollabContext {
 	dec := deliveryDecision(t, entries)
-	rules, conflicts := h.resolveEffectiveRules(t, extraInstruction, 5)
+	rules, conflicts, omittedMandatory, truncatedMandatory := h.resolveEffectiveRulesDetailed(t, extraInstruction, 5)
 	rulesSection := strings.TrimSpace(formatCollabRulesSection(rules, conflicts))
 	var head strings.Builder
 	fmt.Fprintf(&head, "# 协作议题：%s\n\n", t.Title)
@@ -1033,8 +1081,10 @@ func (h *collabHandlers) buildFrozenContext(t domain.CollabTopic, entries []doma
 		TopicUpdatedAt:     t.UpdatedAt,
 		DecisionRevision:   dec.RevisionNumber,
 		DecisionEntryID:    dec.DecisionEntryID,
-		Rules:              rules,
-		Conflicts:          conflicts,
+		Rules:                   rules,
+		OmittedMandatoryRules:   omittedMandatory,
+		TruncatedMandatoryRules: truncatedMandatory,
+		Conflicts:               conflicts,
 		RulesMarkdown:      rulesSection,
 		BasePromptMarkdown: basePrompt,
 		PromptMarkdown:      prompt,
@@ -2094,6 +2144,17 @@ func (h *collabHandlers) dispatchTopic(c *gin.Context) {
 			fresh.MaxDurationSec = min(in.MaxDurationSec, 14400)
 		}
 		frozen = h.buildFrozenContext(fresh, entries, sources, reopenExtra)
+		if len(frozen.OmittedMandatoryRules) > 0 || len(frozen.TruncatedMandatoryRules) > 0 {
+			return &deliveryError{
+				status:  409,
+				code:    "mandatory_rules_budget_exceeded",
+				message: formatMandatoryBudgetError(frozen.OmittedMandatoryRules, frozen.TruncatedMandatoryRules),
+				extra: map[string]any{
+					"omittedMandatoryRules":   frozen.OmittedMandatoryRules,
+					"truncatedMandatoryRules": frozen.TruncatedMandatoryRules,
+				},
+			}
+		}
 		if in.BlockOnRuleConflict && len(frozen.Conflicts) > 0 {
 			return &deliveryError{status: 409, code: "rule_conflict", message: frozen.Conflicts[0].Reason}
 		}
@@ -4467,8 +4528,15 @@ func (h *collabHandlers) listTopicRules(c *gin.Context) {
 	if !ok {
 		return
 	}
-	rules, conflicts := h.resolveEffectiveRules(t, c.Query("q"), 10)
-	c.JSON(200, gin.H{"ok": true, "rules": rules, "conflicts": conflicts})
+	rules, conflicts, omittedMandatory, truncatedMandatory := h.resolveEffectiveRulesDetailed(t, c.Query("q"), 10)
+	resp := gin.H{"ok": true, "rules": rules, "conflicts": conflicts}
+	if len(omittedMandatory) > 0 {
+		resp["omittedMandatoryRules"] = omittedMandatory
+	}
+	if len(truncatedMandatory) > 0 {
+		resp["truncatedMandatoryRules"] = truncatedMandatory
+	}
+	c.JSON(200, resp)
 }
 
 // POST /api/collab/topics/:id/rules/promote
