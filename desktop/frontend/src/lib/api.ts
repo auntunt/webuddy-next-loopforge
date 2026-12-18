@@ -79,24 +79,40 @@ export class ApiError extends Error {
   }
 }
 
-async function req<T>(path: string, opts: RequestInit = {}): Promise<T> {
+async function req<T>(path: string, opts: RequestInit & { timeoutMs?: number } = {}): Promise<T> {
+  const { timeoutMs, ...fetchOpts } = opts;
   const base = await getBridgeURL();
-  const res = await fetch(base + path, {
-    headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
-    ...opts,
-  });
-  const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
-  if (!res.ok) {
-    const errMsg = typeof data.error === 'string' && data.error ? data.error : `HTTP ${res.status}`;
-    const code = typeof data.code === 'string' ? data.code : undefined;
-    const dirtyFiles = Array.isArray(data.dirtyFiles) ? (data.dirtyFiles as string[]) : undefined;
-    throw new ApiError(errMsg, res.status, code, dirtyFiles, data);
+  const ac = !fetchOpts.signal && timeoutMs && timeoutMs > 0 ? new AbortController() : null;
+  const timer = ac ? window.setTimeout(() => ac.abort(new Error('Companion 请求超时')), timeoutMs) : 0;
+  try {
+    const res = await fetch(base + path, {
+      headers: { 'Content-Type': 'application/json', ...(fetchOpts.headers || {}) },
+      ...fetchOpts,
+      signal: fetchOpts.signal ?? ac?.signal,
+    });
+    const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    if (!res.ok) {
+      const errMsg = typeof data.error === 'string' && data.error ? data.error : `HTTP ${res.status}`;
+      const code = typeof data.code === 'string' ? data.code : undefined;
+      const dirtyFiles = Array.isArray(data.dirtyFiles) ? (data.dirtyFiles as string[]) : undefined;
+      throw new ApiError(errMsg, res.status, code, dirtyFiles, data);
+    }
+    return data as T;
+  } finally {
+    if (timer) window.clearTimeout(timer);
   }
-  return data as T;
 }
 
 export const companionApi = {
-  fetchState: () => req<StateResponse>('/api/state'),
+  fetchHealth: (timeoutMs = 1200) =>
+    req<{
+      ok: boolean;
+      activeLoops?: number;
+      waitingLoops?: number;
+      needsSyncPoll?: boolean;
+      pendingSyncCount?: number;
+    }>('/api/health', { timeoutMs }),
+  fetchState: () => req<StateResponse>('/api/state', { timeoutMs: 3000 }),
   fetchRemote: (projectId = '') =>
     req<RemoteSnapshot>('/api/remote' + (projectId ? `?projectId=${encodeURIComponent(projectId)}` : '')),
   fetchKB: (projectId = '', q = '', signal?: AbortSignal, worktreeId = '') =>
@@ -149,7 +165,7 @@ export const companionApi = {
   toggleRunner: (running: boolean) =>
     req<{ ok: boolean }>(running ? '/api/runner/stop' : '/api/runner/start', { method: 'POST' }),
   installProtocol: () => req<{ ok: boolean; path: string }>('/api/install-protocol', { method: 'POST', body: '{}' }),
-  fetchPendingLoops: () => req<{ ok: boolean; loops: PendingCollabLoop[] }>('/api/collab/loops'),
+  fetchPendingLoops: () => req<{ ok: boolean; loops: PendingCollabLoop[] }>('/api/collab/loops', { timeoutMs: 1500 }),
   cancelCollabLoop: (topicId: string, guard: CancelLoopGuard) =>
     req<CancelLoopResult>(`/api/collab/topics/${encodeURIComponent(topicId)}/loop/cancel`, {
       method: 'POST',

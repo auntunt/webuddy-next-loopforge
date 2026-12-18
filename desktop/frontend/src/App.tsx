@@ -8,6 +8,7 @@ import { TasteGraphView } from './components/TasteGraphView';
 import { CommandPalette, type PaletteCommand } from './components/CommandPalette';
 import { ContextClearModal, ContextConflictModal, ManualTasteModal, NewWorktreeModal, RemoveWorktreeModal, ReusedDaemonQuitModal, SettingsModal } from './components/Modals';
 import { ApiError, companionApi } from './lib/api';
+import { buildDeliveryURL, deriveBackgroundSummary } from './lib/backgroundState';
 import {
   applyFilteredKBLoad,
   applyMaterializeMissingError,
@@ -23,7 +24,7 @@ import {
   toggleKBKey,
   type KBScopeState,
 } from './lib/kbSelection';
-import type { BridgeStatus, ContextSnippet, ContextStaleStatus, DistillationReport, PTYSessionSummary, PendingCollabLoop, RemoteSnapshot, RiskCheckResult, StateResponse } from './lib/types';
+import type { BackendHealth, BridgeStatus, ContextSnippet, ContextStaleStatus, DistillationReport, PTYSessionSummary, PendingCollabLoop, RemoteSnapshot, RiskCheckResult, StateResponse } from './lib/types';
 
 const THEME_KEY = 'wb-companion:theme';
 
@@ -93,6 +94,13 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [manualTasteOpen, setManualTasteOpen] = useState(false);
   const [bridgeStatus, setBridgeStatus] = useState<BridgeStatus | null>(null);
+  const [backendHealth, setBackendHealth] = useState<BackendHealth>({ reachable: true });
+  const [healthSnap, setHealthSnap] = useState<{
+    activeLoops?: number;
+    waitingLoops?: number;
+    needsSyncPoll?: boolean;
+    pendingSyncCount?: number;
+  } | null>(null);
   const [reusedQuitOpen, setReusedQuitOpen] = useState(false);
   const [reusedQuitMode, setReusedQuitMode] = useState<'quit' | 'manage'>('quit');
   const [reusedQuitRefreshing, setReusedQuitRefreshing] = useState(false);
@@ -124,15 +132,38 @@ export default function App() {
     }
   }, []);
 
-  const refreshPendingLoops = useCallback(async (): Promise<PendingCollabLoop[]> => {
-    try {
-      const res = await companionApi.fetchPendingLoops();
-      const list = Array.isArray(res.loops) ? res.loops : [];
+  const refreshPendingLoops = useCallback(async (): Promise<PendingCollabLoop[] | null> => {
+    const now = new Date().toISOString();
+    const [hRes, lRes] = await Promise.allSettled([
+      companionApi.fetchHealth(1200),
+      companionApi.fetchPendingLoops(),
+    ]);
+    const healthOk = hRes.status === 'fulfilled' && Boolean(hRes.value?.ok);
+    if (healthOk) {
+      setHealthSnap(hRes.value);
+      setBackendHealth({
+        reachable: true,
+        lastCheckedAt: now,
+        lastReachableAt: now,
+      });
+    } else {
+      const reason =
+        hRes.status === 'rejected'
+          ? (hRes.reason as Error)?.message || 'unreachable'
+          : 'health check returned ok=false';
+      setBackendHealth(prev => ({
+        reachable: false,
+        lastCheckedAt: now,
+        lastReachableAt: prev.lastReachableAt,
+        reason,
+      }));
+    }
+    if (lRes.status === 'fulfilled') {
+      const list = Array.isArray(lRes.value.loops) ? lRes.value.loops : [];
       setPendingLoops(list);
       return list;
-    } catch {
-      return [];
     }
+    return null;
   }, []);
 
   const openTaskModal = useCallback(async (modalMode: 'quit' | 'manage', preloadedStatus?: BridgeStatus | null) => {
@@ -140,7 +171,7 @@ export default function App() {
       refreshPendingLoops(),
       preloadedStatus ? Promise.resolve(preloadedStatus) : refreshBridgeStatus(),
     ]);
-    setPendingLoops(loops);
+    if (loops !== null) setPendingLoops(loops);
     if (st) setBridgeStatus(st);
     setReusedQuitMode(modalMode);
     setReusedQuitOpen(true);
@@ -294,15 +325,31 @@ export default function App() {
   // tasks and safe-to-close cues without lag when switching back from the browser.
   useEffect(() => {
     let cancelled = false;
+    let pollInFlight = false;
     const tick = async () => {
+      if (pollInFlight) return;
+      pollInFlight = true;
       try {
-        const [res, st] = await Promise.all([companionApi.fetchPendingLoops(), refreshBridgeStatus()]);
+        const [loops, st] = await Promise.all([refreshPendingLoops(), refreshBridgeStatus()]);
         if (!cancelled) {
-          setPendingLoops(Array.isArray(res.loops) ? res.loops : []);
-          if (st) setBridgeStatus(st);
+          if (st) {
+            setBridgeStatus(st);
+            if (st.healthReachable === false) {
+              const now = new Date().toISOString();
+              setBackendHealth(prev => ({
+                reachable: false,
+                lastCheckedAt: now,
+                lastReachableAt: prev.lastReachableAt,
+                reason: st.reason || 'bridge unreachable',
+              }));
+            }
+          }
+          void loops;
         }
       } catch {
         // ignore transient poll errors while bridge starts up
+      } finally {
+        pollInFlight = false;
       }
     };
     const onWake = () => {
@@ -317,7 +364,7 @@ export default function App() {
       window.removeEventListener('focus', onWake);
       document.removeEventListener('visibilitychange', onWake);
     };
-  }, [refreshBridgeStatus]);
+  }, [refreshBridgeStatus, refreshPendingLoops]);
 
   useEffect(() => {
     const timer = window.setInterval(() => {
@@ -636,47 +683,48 @@ export default function App() {
     }
   };
 
-  const activeLoopCount = bridgeStatus?.activeLoops || 0;
-  const waitingLoopCount = bridgeStatus?.waitingLoops || 0;
-  const pendingTotal = Math.max(pendingLoops.length, activeLoopCount + waitingLoopCount);
-  const hasPendingLoops =
-    pendingTotal > 0 || Boolean(bridgeStatus?.needsSyncPoll) || (bridgeStatus?.pendingSyncCount || 0) > 0;
+  const bgSummary = deriveBackgroundSummary({
+    pendingLoops,
+    bridgeStatus,
+    backendHealth,
+    healthSnapshot: healthSnap,
+  });
   const canStopDaemon = bridgeStatus?.canStopDaemon === true;
 
-  const paletteHeaderBanner = hasPendingLoops ? (
-    <div className="flex items-center justify-between gap-2">
+  const paletteHeaderBanner = bgSummary.hasTasks || !bgSummary.reachable ? (
+    <div className="flex items-center justify-between gap-2" data-bg-reachable={bgSummary.reachable ? '1' : '0'}>
       <span className="flex min-w-0 items-center gap-1.5">
         <span
           className={`h-2 w-2 shrink-0 rounded-full ${
-            activeLoopCount > 0 ? 'bg-[var(--success)] shadow-[0_0_6px_var(--success)]' : 'bg-[var(--warning)]'
+            !bgSummary.reachable
+              ? 'bg-[var(--destructive)]'
+              : bgSummary.activeCount > 0
+                ? 'bg-[var(--success)] shadow-[0_0_6px_var(--success)]'
+                : 'bg-[var(--warning)]'
           }`}
         />
         <span className="truncate font-medium">
-          {activeLoopCount > 0
-            ? `后台执行中 · ${pendingTotal || activeLoopCount} 项任务`
-            : waitingLoopCount > 0
-              ? `等待网页答复 · ${waitingLoopCount} 项任务`
-              : '后台同步中'}
-          {pendingLoops[0] ? `（${pendingLoops[0].topicTitle || pendingLoops[0].topicId} · 第 ${Math.max(1, pendingLoops[0].round || 1)} 轮）` : ''}
+          {bgSummary.paletteTitle}
+          {bgSummary.sortedLoops[0] ? `（${bgSummary.sortedLoops[0].topicTitle || bgSummary.sortedLoops[0].topicId} · 第 ${Math.max(1, bgSummary.sortedLoops[0].round || 1)} 轮）` : ''}
         </span>
       </span>
-      <span className="shrink-0 text-[10.5px] text-[var(--muted-foreground)]">关窗/⌘Q 后台继续</span>
+      <span className="shrink-0 text-[10.5px] text-[var(--muted-foreground)]">{bgSummary.quitShortHint}</span>
     </div>
   ) : null;
 
   const liveTaskPaletteItems: PaletteCommand[] = [
-    ...pendingLoops.map(lp => ({
+    ...bgSummary.sortedLoops.map(lp => ({
       id: 'loop:' + lp.id,
       label: `${lp.status === 'waiting_human' ? '等待网页答复' : '后台执行中'}：${lp.topicTitle || lp.topicId}（第 ${Math.max(1, lp.round || 1)} 轮）`,
-      hint: '可关窗离开 · 管理',
-      icon: <Zap className="h-3.5 w-3.5 text-[var(--success)]" />,
+      hint: bgSummary.reachable ? `${bgSummary.quitShortHint} · 管理` : '设备离线 · 恢复后继续',
+      icon: <Zap className={`h-3.5 w-3.5 ${!bgSummary.reachable ? 'text-[var(--destructive)]' : 'text-[var(--success)]'}`} />,
       run: () => void openTaskModal('manage'),
     })),
-    ...(hasPendingLoops
+    ...(bgSummary.hasTasks || !bgSummary.reachable
       ? [
           {
             id: 'act:manage-tasks',
-            label: `管理或取消进行中的后台任务（共 ${pendingTotal || 1} 项）`,
+            label: `管理或取消进行中的后台任务（共 ${bgSummary.totalCount || 1} 项）`,
             hint: 'Tasks',
             icon: <Terminal className="h-3.5 w-3.5" />,
             run: () => void openTaskModal('manage'),
@@ -685,16 +733,23 @@ export default function App() {
             ? [
                 {
                   id: 'act:quit-window',
-                  label: `仅退出窗口，后台继续运行（${pendingTotal || 1} 项任务）`,
-                  hint: '安全离开',
+                  label: !bgSummary.reachable
+                    ? '暂时联系不上后台 · 检查后离开'
+                    : bgSummary.isSyncOnly
+                      ? '仅退出窗口，后台保持同步'
+                      : `仅退出窗口，后台继续运行（${bgSummary.totalCount || 1} 项任务）`,
+                  hint: bgSummary.reachable ? '安全离开' : '设备离线',
                   icon: <Terminal className="h-3.5 w-3.5" />,
                   run: async () => {
                     const fresh = (await refreshBridgeStatus()) ?? bridgeStatus;
-                    const freshHasPending =
-                      (fresh?.activeLoops || 0) + (fresh?.waitingLoops || 0) > 0 ||
-                      Boolean(fresh?.needsSyncPoll) ||
-                      (fresh?.pendingSyncCount || 0) > 0;
-                    if (freshHasPending) {
+                    const loops = await refreshPendingLoops();
+                    const freshSummary = deriveBackgroundSummary({
+                      pendingLoops: loops !== null ? loops : pendingLoops,
+                      bridgeStatus: fresh,
+                      backendHealth,
+                      healthSnapshot: healthSnap,
+                    });
+                    if (!freshSummary.reachable || freshSummary.hasTasks) {
                       await openTaskModal('quit', fresh);
                       return;
                     }
@@ -807,7 +862,7 @@ export default function App() {
               },
             }];
           }
-          if (hasPendingLoops) return [];
+          if (bgSummary.hasTasks || !bgSummary.reachable) return [];
           return [{
             id: 'act:quit-window',
             label: '仅退出窗口，后台继续运行',
@@ -823,7 +878,9 @@ export default function App() {
               const freshHasPending =
                 (fresh?.activeLoops || 0) + (fresh?.waitingLoops || 0) > 0 ||
                 Boolean(fresh?.needsSyncPoll) ||
-                (fresh?.pendingSyncCount || 0) > 0;
+                (fresh?.pendingSyncCount || 0) > 0 ||
+                fresh?.healthReachable === false ||
+                !backendHealth.reachable;
               if (freshHasPending) {
                 await openTaskModal('quit', fresh);
                 return;
@@ -843,8 +900,7 @@ export default function App() {
         worktrees={stateData?.worktrees || []}
         selectedWtId={selectedWtId}
         remote={remoteData}
-        pendingLoops={pendingLoops}
-        bridgeStatus={bridgeStatus}
+        bgSummary={bgSummary}
         activeView={activeView}
         distillScore={distillReport ? distillReport.overallScore : null}
         dark={dark}
@@ -867,6 +923,18 @@ export default function App() {
         }}
         onOpenPalette={() => setPaletteOpen(true)}
         onManageLoops={() => void openTaskModal('manage')}
+        onOpenDelivery={item => {
+          const url = buildDeliveryURL(stateData?.config?.serverUrl, item);
+          if (!url) {
+            notify('尚未配置 Webuddy 服务器地址', 'err');
+            return;
+          }
+          if (window.go?.main?.App?.OpenExternalURL) {
+            void window.go.main.App.OpenExternalURL(url);
+          } else {
+            window.open(url, '_blank', 'noopener,noreferrer');
+          }
+        }}
         onEjectItem={async ({ title, ...item }) => {
           if (continuing.current) return;
           continuing.current = true;
@@ -923,8 +991,7 @@ export default function App() {
           worktree={currentWorktree}
           tools={stateData?.tools || []}
           layoutCount={layoutCount}
-          pendingLoops={pendingLoops}
-          bridgeStatus={bridgeStatus}
+          bgSummary={bgSummary}
           onToggleSidebar={() => setSidebarCollapsed(c => !c)}
           onToggleDrawer={() => setDrawerOpen(o => !o)}
           onManageLoops={() => void openTaskModal('manage')}
@@ -944,8 +1011,7 @@ export default function App() {
                 dark={dark}
                 worktree={currentWorktree}
                 tools={stateData?.tools || []}
-                pendingLoops={pendingLoops}
-                bridgeStatus={bridgeStatus}
+                bgSummary={bgSummary}
                 serverUrl={stateData?.config?.serverUrl}
                 onSelectSession={selectSession}
                 onInjectSession={sid => materializeKB(sid)}
@@ -1121,6 +1187,7 @@ export default function App() {
         mode={reusedQuitMode}
         status={bridgeStatus}
         loops={pendingLoops}
+        bgSummary={bgSummary}
         serverUrl={stateData?.config?.serverUrl}
         cancelingTopicId={cancelingTopicId}
         refreshing={reusedQuitRefreshing}
@@ -1129,8 +1196,9 @@ export default function App() {
         onRefresh={async () => {
           setReusedQuitRefreshing(true);
           try {
-            const [res] = await Promise.all([companionApi.fetchPendingLoops(), refreshBridgeStatus()]);
-            setPendingLoops(res.loops || []);
+            const [loops, st] = await Promise.all([refreshPendingLoops(), refreshBridgeStatus()]);
+            if (loops !== null) setPendingLoops(loops);
+            if (st) setBridgeStatus(st);
           } finally {
             setReusedQuitRefreshing(false);
           }

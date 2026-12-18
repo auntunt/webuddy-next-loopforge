@@ -3,7 +3,8 @@ import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { BookOpen, ExternalLink, Play, Plus, Terminal as TerminalIcon, X, Zap } from 'lucide-react';
 import { getWSBase } from '../lib/api';
-import type { BridgeStatus, PTYSessionSummary, PendingCollabLoop, ToolInfo, WorktreeStatus } from '../lib/types';
+import type { BackgroundSummary } from '../lib/backgroundState';
+import type { PTYSessionSummary, ToolInfo, WorktreeStatus } from '../lib/types';
 
 interface TerminalPaneProps {
   session: PTYSessionSummary;
@@ -180,8 +181,7 @@ interface TerminalGridProps {
   dark: boolean;
   worktree: WorktreeStatus | null;
   tools: ToolInfo[];
-  pendingLoops: PendingCollabLoop[];
-  bridgeStatus: BridgeStatus | null;
+  bgSummary: BackgroundSummary;
   serverUrl?: string;
   onSelectSession: (id: string) => void;
   onInjectSession: (id: string) => void;
@@ -203,18 +203,10 @@ export function TerminalGrid(props: TerminalGridProps) {
     dark,
     worktree,
     tools,
-    pendingLoops,
-    bridgeStatus,
+    bgSummary,
     serverUrl,
   } = props;
-  const activeLoopCount = bridgeStatus?.activeLoops || 0;
-  const waitingLoopCount = bridgeStatus?.waitingLoops || 0;
-  const hasBgWork =
-    pendingLoops.length > 0 ||
-    activeLoopCount > 0 ||
-    waitingLoopCount > 0 ||
-    Boolean(bridgeStatus?.needsSyncPoll) ||
-    (bridgeStatus?.pendingSyncCount || 0) > 0;
+  const hasBgWork = bgSummary.hasTasks || !bgSummary.reachable;
   const hasServerUrl = Boolean(serverUrl && /^https?:\/\//i.test(serverUrl));
   // Only the selected worktree's running sessions can occupy panes.
   const orderedIds = new Set([...paneSessionIds, ...sessions.map(s => s.id)]);
@@ -277,31 +269,35 @@ export function TerminalGrid(props: TerminalGridProps) {
                   <div className="flex items-center gap-2">
                     <span
                       className={`h-2.5 w-2.5 shrink-0 rounded-full ${
-                        activeLoopCount > 0
-                          ? 'bg-[var(--success)] shadow-[0_0_8px_var(--success)]'
-                          : 'bg-[var(--warning)]'
+                        !bgSummary.reachable
+                          ? 'bg-[var(--destructive)]'
+                          : bgSummary.activeCount > 0
+                            ? 'bg-[var(--success)] shadow-[0_0_8px_var(--success)]'
+                            : 'bg-[var(--warning)]'
                       }`}
                     />
                     <h2 className="text-[15px] font-semibold tracking-tight text-[var(--foreground)]">
-                      {activeLoopCount > 0
-                        ? '本机后台正在执行协作任务'
-                        : waitingLoopCount > 0
-                          ? '任务已暂停，等待网页端同事答复'
-                          : '本机后台正在同步协作进度'}
+                      {bgSummary.headline}
                     </h2>
                   </div>
-                  <span className="rounded-full border border-[var(--success)]/40 bg-[var(--muted)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--foreground)]">
-                    可放心关窗离开
+                  <span
+                    className={`rounded-full border bg-[var(--muted)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--foreground)] ${
+                      !bgSummary.reachable
+                        ? 'border-[var(--destructive)]/50'
+                        : 'border-[var(--success)]/40'
+                    }`}
+                  >
+                    {bgSummary.badgeText}
                   </span>
                 </div>
 
                 <p className="mt-2.5 rounded-lg border border-[var(--border)] bg-[var(--background)] px-3 py-2 text-[12px] leading-relaxed text-[var(--muted-foreground)]">
-                  现在可以直接点击红色按钮关闭窗口或按 <kbd className="rounded border border-[var(--border)] bg-[var(--card)] px-1 py-0.5 font-mono text-[10.5px] text-[var(--foreground)]">⌘Q</kbd> 退出桌面界面——Webuddy Companion 后台会保持独立运行，继续处理网页端派发与同事答复，无需停留在此窗口。
+                  {bgSummary.leaveDescription}
                 </p>
 
-                {pendingLoops.length > 0 && (
+                {bgSummary.sortedLoops.length > 0 && (
                   <div className="mt-3 space-y-2">
-                    {pendingLoops.map(lp => (
+                    {bgSummary.sortedLoops.map(lp => (
                       <div
                         key={lp.id}
                         className="rounded-lg border border-[var(--border)] bg-[var(--background)] px-3 py-2.5"

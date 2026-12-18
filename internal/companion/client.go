@@ -86,15 +86,16 @@ type RepoItem struct {
 }
 
 type IssueItem struct {
-	ID           string `json:"id"`
-	ProjectID    string `json:"projectId"`
-	Number       int    `json:"number"`
-	Title        string `json:"title"`
-	Description  string `json:"description"`
-	Status       string `json:"status"`
-	Priority     string `json:"priority"`
-	RepositoryID string `json:"repositoryId,omitempty"`
-	UpdatedAt    string `json:"updatedAt,omitempty"`
+	ID            string `json:"id"`
+	ProjectID     string `json:"projectId"`
+	Number        int    `json:"number"`
+	Title         string `json:"title"`
+	Description   string `json:"description"`
+	Status        string `json:"status"`
+	Priority      string `json:"priority"`
+	RepositoryID  string `json:"repositoryId,omitempty"`
+	CollabTopicID string `json:"collabTopicId,omitempty"`
+	UpdatedAt     string `json:"updatedAt,omitempty"`
 }
 
 type RunItem struct {
@@ -535,7 +536,8 @@ func (c *Client) SyncSnapshot(ctx context.Context, projectID string) RemoteSnaps
 	snap.Health = health
 
 	var wg sync.WaitGroup
-	wg.Add(6)
+	var issueTopics []domain.CollabTopic
+	wg.Add(7)
 
 	go func() {
 		defer wg.Done()
@@ -604,7 +606,30 @@ func (c *Client) SyncSnapshot(ctx context.Context, projectID string) RemoteSnaps
 		snap.Reviews = items
 		mu.Unlock()
 	}()
+	go func() {
+		defer wg.Done()
+		items, err := c.ListCollabTopics(ctx, projectID)
+		if err != nil {
+			return
+		}
+		mu.Lock()
+		issueTopics = items
+		mu.Unlock()
+	}()
 	wg.Wait()
+	if len(issueTopics) > 0 && len(snap.Issues) > 0 {
+		byIssue := make(map[string]string, len(issueTopics))
+		for _, t := range issueTopics {
+			if t.LinkedIssueID != "" && t.ID != "" {
+				byIssue[t.LinkedIssueID] = t.ID
+			}
+		}
+		for i := range snap.Issues {
+			if tid, ok := byIssue[snap.Issues[i].ID]; ok {
+				snap.Issues[i].CollabTopicID = tid
+			}
+		}
+	}
 	return snap
 }
 

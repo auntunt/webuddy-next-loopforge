@@ -92,6 +92,7 @@ export interface RemoteSnapshot {
     title: string;
     status: string;
     priority: string;
+    collabTopicId?: string;
   }>;
   reviews: Array<{
     id: string;
@@ -204,6 +205,7 @@ export interface DistillationReport {
 
 export interface BridgeStatus {
   bridgeUrl: string;
+  platform?: string;
   ownsDaemon: boolean;
   canStopDaemon: boolean;
   daemonMode: 'owned' | 'reused' | 'disconnected';
@@ -212,6 +214,13 @@ export interface BridgeStatus {
   needsSyncPoll: boolean;
   pendingSyncCount: number;
   healthReachable: boolean;
+  reason?: string;
+}
+
+export interface BackendHealth {
+  reachable: boolean;
+  lastCheckedAt?: string;
+  lastReachableAt?: string;
   reason?: string;
 }
 

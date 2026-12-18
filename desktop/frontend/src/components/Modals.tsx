@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { FolderOpen, Link2 } from 'lucide-react';
 import { pickRepoFolder } from '../lib/api';
+import type { BackgroundSummary } from '../lib/backgroundState';
 import type { BridgeStatus, ConfigView, PendingCollabLoop } from '../lib/types';
 
 interface NewWorktreeModalProps {
@@ -476,6 +477,7 @@ interface ReusedDaemonQuitModalProps {
   mode: 'quit' | 'manage';
   status: BridgeStatus | null;
   loops: PendingCollabLoop[];
+  bgSummary: BackgroundSummary;
   serverUrl?: string;
   cancelingTopicId: string;
   refreshing?: boolean;
@@ -492,7 +494,8 @@ export function ReusedDaemonQuitModal({
   open,
   mode,
   status,
-  loops,
+  loops: _loops,
+  bgSummary,
   serverUrl,
   cancelingTopicId,
   refreshing,
@@ -540,10 +543,11 @@ export function ReusedDaemonQuitModal({
 
   if (!open) return null;
 
-  const activeCount = status?.activeLoops || 0;
-  const waitingCount = status?.waitingLoops || 0;
+  const activeCount = bgSummary.activeCount;
+  const waitingCount = bgSummary.waitingCount;
+  const displayLoops = bgSummary.sortedLoops;
   const hasServerUrl = Boolean(serverUrl && /^https?:\/\//i.test(serverUrl));
-  const liveTarget = confirmTarget ? loops.find(lp => lp.topicId === confirmTarget.topicId) : undefined;
+  const liveTarget = confirmTarget ? displayLoops.find(lp => lp.topicId === confirmTarget.topicId) : undefined;
   const targetStale = Boolean(
     confirmTarget && (!liveTarget || (confirmTarget.guardToken && liveTarget.guardToken !== confirmTarget.guardToken)),
   );
@@ -619,7 +623,13 @@ export function ReusedDaemonQuitModal({
         <>
           <div className="flex items-start justify-between gap-2">
             <h3 id="reused-quit-title" className="text-[15px] font-semibold">
-              {mode === 'quit' ? '仅退出窗口，后台继续运行' : '管理或取消进行中的后台任务'}
+              {mode === 'quit'
+                ? !bgSummary.reachable
+                  ? '暂时联系不上本地执行设备'
+                  : bgSummary.isSyncOnly
+                    ? '仅退出窗口，后台保持同步'
+                    : '仅退出窗口，后台继续运行'
+                : '管理或取消进行中的后台任务'}
             </h3>
             {mode === 'manage' && (
               <button
@@ -634,15 +644,21 @@ export function ReusedDaemonQuitModal({
           </div>
           <p className="mt-2 text-[12px] leading-relaxed text-[var(--muted-foreground)]">
             {mode === 'quit'
-              ? status?.ownsDaemon
-                ? `当前共有 ${activeCount} 项运行中、${waitingCount} 项等待答复；仅关闭窗口后 Companion 后台会继续运行并回传结果，你可以放心离开。`
-                : `当前窗口复用已有本地后台进程，无法在此直接停止该共享进程。当前共有 ${activeCount} 项运行中、${waitingCount} 项等待答复；仅关闭窗口后后台会继续运行。`
-              : `当前共检测到 ${loops.length} 项进行中或等待答复的协作任务。取消前会显示任务详情与影响范围，并核对最新状态版本，避免误伤新进度。`}
+              ? !bgSummary.reachable
+                ? bgSummary.leaveDescription
+                : bgSummary.isSyncOnly
+                  ? '当前暂无执行中任务，Companion 后台正在同步协作进度；仅关闭窗口后仍会保持同步。'
+                  : status?.ownsDaemon
+                    ? `当前共有 ${waitingCount} 项等待答复、${activeCount} 项执行中；${bgSummary.leaveDescription}`
+                    : `当前窗口复用已有本地后台进程，无法在此直接停止该共享进程。当前共有 ${waitingCount} 项等待答复、${activeCount} 项执行中；${bgSummary.leaveDescription}`
+              : !bgSummary.reachable
+                ? `${bgSummary.headline}${bgSummary.lastReachableLabel ? `（上次同步 ${bgSummary.lastReachableLabel}）` : ''}。恢复连接前暂无法确认或取消远端/后台最新状态。`
+                : `当前共检测到 ${displayLoops.length} 项进行中或等待答复的协作任务。取消前会显示任务详情与影响范围，并核对最新状态版本，避免误伤新进度。`}
           </p>
 
-          {loops.length > 0 && (
+          {displayLoops.length > 0 && (
             <div className="my-3 max-h-[32vh] space-y-2 overflow-y-auto rounded border border-[var(--border)] bg-[var(--background)] p-2.5">
-              {loops.map(lp => (
+              {displayLoops.map(lp => (
                 <div key={lp.id} className="flex items-start justify-between gap-2 rounded border border-[var(--border)] bg-[var(--card)] p-2">
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-1.5 text-[11.5px] font-medium">
@@ -669,7 +685,7 @@ export function ReusedDaemonQuitModal({
                   {mode === 'manage' && (
                     <button
                       type="button"
-                      disabled={busy || cancelingTopicId === lp.topicId}
+                      disabled={busy || cancelingTopicId === lp.topicId || !bgSummary.reachable}
                       onClick={() => setConfirmTarget({ ...lp })}
                       className="shrink-0 rounded border border-[var(--destructive)] px-2 py-1 text-[11px] font-medium text-[var(--destructive)] hover:bg-[var(--accent)] disabled:opacity-50"
                     >
@@ -681,7 +697,7 @@ export function ReusedDaemonQuitModal({
             </div>
           )}
 
-          {mode === 'manage' && loops.length === 0 && (
+          {mode === 'manage' && displayLoops.length === 0 && (
             <div className="my-3 rounded border border-[var(--border)] bg-[var(--background)] px-3 py-4 text-center text-[12px] text-[var(--muted-foreground)]">
               当前没有正在运行或等待答复的协作任务。
             </div>
@@ -696,7 +712,7 @@ export function ReusedDaemonQuitModal({
             >
               {mode === 'manage' ? '返回退出选项' : '返回'}
             </button>
-            {mode === 'quit' && loops.length > 0 && (
+            {mode === 'quit' && displayLoops.length > 0 && (
               <button
                 type="button"
                 disabled={busy}
@@ -718,10 +734,14 @@ export function ReusedDaemonQuitModal({
             <button
               ref={confirmQuitBtnRef}
               disabled={busy}
-              className="rounded-md border border-[var(--primary)] bg-[var(--primary)] px-3 py-1.5 font-medium text-[var(--primary-foreground)] hover:brightness-110"
+              className={
+                !bgSummary.reachable
+                  ? 'rounded-md border border-[var(--border)] px-3 py-1.5 hover:bg-[var(--accent)]'
+                  : 'rounded-md border border-[var(--primary)] bg-[var(--primary)] px-3 py-1.5 font-medium text-[var(--primary-foreground)] hover:brightness-110'
+              }
               onClick={onConfirmQuitWindow}
             >
-              确认仅退出窗口
+              {!bgSummary.reachable ? '仍要仅关闭窗口' : '确认仅退出窗口'}
             </button>
           </div>
         </>

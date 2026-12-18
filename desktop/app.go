@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -58,6 +59,7 @@ func (a *App) startup(ctx context.Context) {
 // BridgeStatus describes the local Companion connection, daemon ownership, and task counts.
 type BridgeStatus struct {
 	BridgeURL        string `json:"bridgeUrl"`
+	Platform         string `json:"platform,omitempty"`
 	OwnsDaemon       bool   `json:"ownsDaemon"`
 	CanStopDaemon    bool   `json:"canStopDaemon"`
 	DaemonMode       string `json:"daemonMode"` // "owned" | "reused" | "disconnected"
@@ -123,6 +125,7 @@ func (a *App) GetBridgeStatus() BridgeStatus {
 
 	st := BridgeStatus{
 		BridgeURL:     bridge,
+		Platform:      runtime.GOOS,
 		OwnsDaemon:    owns,
 		CanStopDaemon: canStop,
 		DaemonMode:    mode,
@@ -133,6 +136,11 @@ func (a *App) GetBridgeStatus() BridgeStatus {
 	if bridge != "" {
 		snap, err := fetchHealthSnapshot(bridge, 800*time.Millisecond)
 		if err != nil {
+			st.HealthReachable = false
+			st.ActiveLoops = 0
+			st.WaitingLoops = 0
+			st.NeedsSyncPoll = false
+			st.PendingSyncCount = 0
 			if st.Reason == "" {
 				st.Reason = err.Error()
 			}
@@ -210,12 +218,16 @@ func (a *App) RequestQuit(stopDaemon bool) QuitResult {
 		}()
 	}
 	if !canStop {
+		msg := "正在关闭窗口（本地后台未连接）"
+		if strings.TrimSpace(bridge) != "" && probeHealth(bridge) {
+			msg = "仅退出窗口，后台继续运行"
+		}
 		return QuitResult{
 			WillQuit:      true,
 			CanStopDaemon: false,
 			DaemonStopped: false,
 			Status:        "window_only_reused",
-			Message:       "仅退出窗口，后台继续运行",
+			Message:       msg,
 		}
 	}
 	return QuitResult{

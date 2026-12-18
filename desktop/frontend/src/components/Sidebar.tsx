@@ -11,15 +11,15 @@ import {
   Play,
   Square,
 } from 'lucide-react';
-import type { BridgeStatus, PendingCollabLoop, RemoteSnapshot, RunnerStatus, WorktreeStatus } from '../lib/types';
+import type { BackgroundSummary } from '../lib/backgroundState';
+import type { RemoteSnapshot, RunnerStatus, WorktreeStatus } from '../lib/types';
 
 interface SidebarProps {
   collapsed: boolean;
   worktrees: WorktreeStatus[];
   selectedWtId: string;
   remote: RemoteSnapshot | null;
-  pendingLoops: PendingCollabLoop[];
-  bridgeStatus: BridgeStatus | null;
+  bgSummary: BackgroundSummary;
   activeView: 'tui' | 'distill';
   distillScore: number | null;
   dark: boolean;
@@ -30,6 +30,7 @@ interface SidebarProps {
   onRefresh: () => void;
   onOpenPalette: () => void;
   onManageLoops: () => void;
+  onOpenDelivery: (item: { title: string; ticketId?: string; projectId?: string; status?: string; collabTopicId?: string }) => void;
   onEjectItem: (item: { title: string; reviewId?: string; ticketId?: string; projectId?: string; repoPath?: string }) => void;
   onSwitchView: (v: 'tui' | 'distill') => void;
   onToggleTheme: () => void;
@@ -50,25 +51,23 @@ export function Sidebar(props: SidebarProps) {
     worktrees,
     selectedWtId,
     remote,
-    pendingLoops,
-    bridgeStatus,
+    bgSummary,
     activeView,
     distillScore,
     dark,
     runner,
   } = props;
 
-  const activeLoopCount = bridgeStatus?.activeLoops || 0;
-  const waitingLoopCount = bridgeStatus?.waitingLoops || 0;
-  const pendingCount = Math.max(pendingLoops.length, activeLoopCount + waitingLoopCount);
-  const hasBackgroundWork =
-    pendingCount > 0 || Boolean(bridgeStatus?.needsSyncPoll) || (bridgeStatus?.pendingSyncCount || 0) > 0;
+  const hasBackgroundWork = bgSummary.hasTasks || !bgSummary.reachable;
 
   const remoteItems: Array<{
     key: string;
     badge: string;
     title: string;
     sub: string;
+    status?: string;
+    collabTopicId?: string;
+    isDeliveryOnly?: boolean;
     reviewId?: string;
     ticketId?: string;
     projectId?: string;
@@ -96,7 +95,10 @@ export function Sidebar(props: SidebarProps) {
           key: 'iss:' + i.id,
           badge: '#' + i.number,
           title: i.title,
-          sub: i.status,
+          sub: i.status === 'in_review' ? '待验收 · 点击查看交付' : i.status,
+          status: i.status,
+          collabTopicId: i.collabTopicId,
+          isDeliveryOnly: i.status === 'in_review',
           ticketId: i.id,
           projectId: i.projectId,
         }),
@@ -156,32 +158,55 @@ export function Sidebar(props: SidebarProps) {
       {/* Worktree + Remote Tree */}
       <div className="flex-1 overflow-y-auto px-2 py-1">
         {hasBackgroundWork && (
-          <div className="mb-2 mt-1 rounded-lg border border-[var(--success)]/35 bg-[var(--card)] p-2">
+          <div
+            data-bg-card="sidebar"
+            data-bg-reachable={bgSummary.reachable ? '1' : '0'}
+            className={`mb-2 mt-1 rounded-lg border bg-[var(--card)] p-2 ${
+              !bgSummary.reachable ? 'border-[var(--destructive)]/45' : 'border-[var(--success)]/35'
+            }`}
+          >
             <div className="flex items-center justify-between gap-1 text-[11px] font-semibold text-[var(--foreground)]">
-              <span className="flex items-center gap-1.5">
+              <span className="flex min-w-0 items-center gap-1.5">
                 <span
                   className={`h-2 w-2 shrink-0 rounded-full ${
-                    activeLoopCount > 0
-                      ? 'bg-[var(--success)] shadow-[0_0_6px_var(--success)]'
-                      : 'bg-[var(--warning)]'
+                    !bgSummary.reachable
+                      ? 'bg-[var(--destructive)]'
+                      : bgSummary.activeCount > 0
+                        ? 'bg-[var(--success)] shadow-[0_0_6px_var(--success)]'
+                        : 'bg-[var(--warning)]'
                   }`}
                 />
-                <span>本机协作任务 ({pendingCount || 1})</span>
+                <span className="truncate">
+                  {bgSummary.totalCount > 0
+                    ? `本机协作任务 (${bgSummary.totalCount})`
+                    : bgSummary.isSyncOnly
+                      ? '本机后台同步'
+                      : '本地执行设备状态'}
+                </span>
               </span>
               <button
                 type="button"
                 onClick={props.onManageLoops}
-                className="rounded px-1.5 py-0.5 text-[10.5px] font-normal text-[var(--primary)] hover:bg-[var(--accent)]"
+                className="shrink-0 rounded px-1.5 py-0.5 text-[10.5px] font-normal text-[var(--primary)] hover:bg-[var(--accent)]"
               >
                 管理
               </button>
             </div>
             <div className="mt-1 text-[10.5px] leading-snug text-[var(--sidebar-muted)]">
-              后台独立执行，关窗或 ⌘Q 后继续运行，可放心离开
+              {bgSummary.reachable ? (
+                <span>
+                  {bgSummary.headline} · {bgSummary.quitShortHint}
+                </span>
+              ) : (
+                <span>
+                  {bgSummary.headline}
+                  {bgSummary.lastReachableLabel ? `（上次同步 ${bgSummary.lastReachableLabel}）` : ''}
+                </span>
+              )}
             </div>
-            {pendingLoops.length > 0 && (
+            {bgSummary.sortedLoops.length > 0 && (
               <div className="mt-1.5 space-y-1">
-                {pendingLoops.slice(0, 4).map(lp => (
+                {bgSummary.sortedLoops.slice(0, 4).map(lp => (
                   <button
                     key={lp.id}
                     type="button"
@@ -259,30 +284,80 @@ export function Sidebar(props: SidebarProps) {
             暂无待接管事项
           </div>
         ) : (
-          remoteItems.map(it => (
-            <div
-              key={it.key}
-              onClick={() =>
-                props.onEjectItem({
-                  title: it.title,
-                  reviewId: it.reviewId,
-                  ticketId: it.ticketId,
-                  projectId: it.projectId,
-                  repoPath: it.repoPath,
-                })
-              }
-              title="在本机继续此任务"
-              className="mb-0.5 flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 hover:bg-[var(--sidebar-row-hover)]"
-            >
-              <span className="shrink-0 rounded border border-[var(--border)] bg-[var(--muted)] px-1 py-0.5 font-mono text-[10px] text-[var(--sidebar-muted)]">
-                {it.badge}
-              </span>
-              <div className="min-w-0 flex-1">
-                <div className="truncate text-[12px] text-[var(--foreground)]">{it.title}</div>
-                <div className="truncate text-[10.5px] text-[var(--sidebar-muted)]">{it.sub}</div>
+          remoteItems.map(it =>
+            it.isDeliveryOnly ? (
+              <div
+                key={it.key}
+                data-remote-item={it.key}
+                data-delivery-only="1"
+                className="mb-0.5 flex items-center gap-1.5 rounded-md px-2 py-1.5 hover:bg-[var(--sidebar-row-hover)]"
+              >
+                <button
+                  type="button"
+                  onClick={() =>
+                    props.onOpenDelivery({
+                      title: it.title,
+                      ticketId: it.ticketId,
+                      projectId: it.projectId,
+                      status: it.status,
+                      collabTopicId: it.collabTopicId,
+                    })
+                  }
+                  title="查看网页交付与验收结果（不创建工作区或启动助手）"
+                  className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                >
+                  <span className="shrink-0 rounded border border-[var(--border)] bg-[var(--muted)] px-1 py-0.5 font-mono text-[10px] text-[var(--sidebar-muted)]">
+                    {it.badge}
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate text-[12px] text-[var(--foreground)]">{it.title}</div>
+                    <div className="truncate text-[10.5px] text-[var(--sidebar-muted)]">{it.sub}</div>
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  onClick={e => {
+                    e.stopPropagation();
+                    props.onEjectItem({
+                      title: it.title,
+                      reviewId: it.reviewId,
+                      ticketId: it.ticketId,
+                      projectId: it.projectId,
+                      repoPath: it.repoPath,
+                    });
+                  }}
+                  title="点击后会在本机准备隔离工作区并启动本地助手继续处理该事项"
+                  className="shrink-0 rounded border border-[var(--border)] bg-[var(--background)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--foreground)] hover:bg-[var(--accent)]"
+                >
+                  在本机继续
+                </button>
               </div>
-            </div>
-          ))
+            ) : (
+              <div
+                key={it.key}
+                data-remote-item={it.key}
+                onClick={() =>
+                  props.onEjectItem({
+                    title: it.title,
+                    reviewId: it.reviewId,
+                    ticketId: it.ticketId,
+                    projectId: it.projectId,
+                    repoPath: it.repoPath,
+                  })
+                }
+                title="点击后会在本机准备隔离工作区并启动助手继续处理"
+                className="mb-0.5 flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 hover:bg-[var(--sidebar-row-hover)]"
+              >
+                <span className="shrink-0 rounded border border-[var(--border)] bg-[var(--muted)] px-1 py-0.5 font-mono text-[10px] text-[var(--sidebar-muted)]">
+                  {it.badge}
+                </span>
+                <div className="min-w-0 flex-1">
+                  <div className="truncate text-[12px] text-[var(--foreground)]">{it.title}</div>
+                  <div className="truncate text-[10.5px] text-[var(--sidebar-muted)]">{it.sub}</div>
+                </div>
+              </div>
+            ),
+          )
         )}
       </div>
 
