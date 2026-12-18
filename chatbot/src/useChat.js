@@ -91,6 +91,11 @@ class ComposerModelError extends Error {}
 export function useChat() {
   const [collabInbox, setCollabInbox] = useState(null);
   const [onlineCollabDevices, setOnlineCollabDevices] = useState([]);
+  const [collabDeviceSummary, setCollabDeviceSummary] = useState({
+    ownOnlineCount: 0,
+    peerOnlineCount: 0,
+    dispatchableCount: 0,
+  });
   const stopRequestRef = useRef(null);
   const accountDefaultsRef = useRef(null);
   const draftExecutorPicked = useRef(false);
@@ -414,6 +419,7 @@ export function useChat() {
     if (!ready || !user || user.isGuest) {
       setCollabInbox(null);
       setOnlineCollabDevices([]);
+      setCollabDeviceSummary({ ownOnlineCount: 0, peerOnlineCount: 0, dispatchableCount: 0 });
       return;
     }
     let cancelled = false;
@@ -429,9 +435,13 @@ export function useChat() {
       void api("/api/collab/devices")
         .then((res) => {
           if (!cancelled && res && Array.isArray(res.devices)) {
-            setOnlineCollabDevices(
-              res.devices.filter((d) => d && d.role === "companion" && d.status === "online"),
-            );
+            const online = res.devices.filter((d) => d && d.role === "companion" && d.status === "online");
+            setOnlineCollabDevices(online);
+            setCollabDeviceSummary({
+              ownOnlineCount: Number(res.ownOnlineCount ?? online.filter((d) => d.ownedByMe === true).length),
+              peerOnlineCount: Number(res.peerOnlineCount ?? online.filter((d) => d.ownedByMe !== true).length),
+              dispatchableCount: Number(res.dispatchableCount ?? online.filter((d) => d.canDispatch === true).length),
+            });
           }
         })
         .catch(() => {});
@@ -1830,5 +1840,6 @@ export function useChat() {
     refreshSessions,
     collabInbox,
     onlineCollabDevices,
+    collabDeviceSummary,
   };
 }

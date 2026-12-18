@@ -1663,6 +1663,25 @@ function mountNativeChat(){
           gotoCredential(message.credential,message.sshRemote);
         }
         else if(message.view==='collab'){
+          if(typeof message.draftText==='string'&&message.draftText.trim()){
+            if(typeof window.collabStageHomeDraft==='function'){
+              window.collabStageHomeDraft({
+                text: message.draftText.trim(),
+                projectId: typeof message.projectId==='string'?message.projectId:'',
+                hasSkippedAttachments: !!message.hasSkippedAttachments,
+              });
+            }else{
+              try{
+                const uid=state.currentUser?.id||0;
+                sessionStorage.setItem('webuddy:collab:home_draft:v1:'+uid, JSON.stringify({
+                  text: message.draftText.trim(),
+                  projectId: typeof message.projectId==='string'?message.projectId:'',
+                  hasSkippedAttachments: !!message.hasSkippedAttachments,
+                  createdAt: new Date().toISOString(),
+                }));
+              }catch(_){}
+            }
+          }
           const cu=new URL(location.href);
           cu.searchParams.delete('topicId');
           if(typeof message.projectId==='string'&&message.projectId)cu.searchParams.set('projectId',message.projectId);

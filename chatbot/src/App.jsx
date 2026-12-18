@@ -595,6 +595,15 @@ export default function App() {
   const hasComposerExecutor = !!chat.executor || chat.local;
   const needsExecutor = chat.ready && chat.user && !chat.user.isGuest && !chat.readOnly &&
     !hasComposerExecutor && !composerLoading && (chat.machinesReady || chat.machineError);
+  const canHandoffHomeToCollab =
+    !hasComposerExecutor &&
+    !chat.activeId &&
+    !chat.session?.id &&
+    !composerLoading &&
+    !!chat.ready &&
+    !!chat.user &&
+    !chat.user.isGuest &&
+    !chat.readOnly;
   const selectedModel = chat.models.find((m) => m.id === chat.model) || (!chat.local ? chat.modelDetails : null);
   const modelLabel =
     (hasComposerExecutor && (selectedModel?.name || chat.model)?.replace(/^Claude-/, "").replace(/^GPT-/, "")) || "模型";
@@ -970,16 +979,44 @@ export default function App() {
         { type: "agentflow-chat-open-view", view, ...options },
         location.origin,
       );
-    else if (view === "collab" && options.topicId) {
-      const hp = new URLSearchParams();
-      if (options.focus) hp.set("focus", options.focus);
-      if (options.prompt) hp.set("prompt", options.prompt);
-      if (options.tool) hp.set("tool", options.tool);
-      const qs = hp.toString();
-      location.href = `/${options.projectId ? "?projectId=" + encodeURIComponent(options.projectId) : ""}#collab:${encodeURIComponent(options.topicId)}${qs ? "?" + qs : ""}`;
+    else if (view === "collab") {
+      if (typeof options.draftText === "string" && options.draftText.trim()) {
+        try {
+          sessionStorage.setItem(
+            `webuddy:collab:home_draft:v1:${chat.user?.id || 0}`,
+            JSON.stringify({
+              text: options.draftText.trim(),
+              projectId: options.projectId || "",
+              hasSkippedAttachments: !!options.hasSkippedAttachments,
+              createdAt: new Date().toISOString(),
+            }),
+          );
+        } catch {}
+      }
+      if (options.topicId) {
+        const hp = new URLSearchParams();
+        if (options.focus) hp.set("focus", options.focus);
+        if (options.prompt) hp.set("prompt", options.prompt);
+        if (options.tool) hp.set("tool", options.tool);
+        const qs = hp.toString();
+        location.href = `/${options.projectId ? "?projectId=" + encodeURIComponent(options.projectId) : ""}#collab:${encodeURIComponent(options.topicId)}${qs ? "?" + qs : ""}`;
+      } else {
+        location.href = `/${options.projectId ? "?projectId=" + encodeURIComponent(options.projectId) : ""}#/collab`;
+      }
     } else location.href = `/${options.projectId ? "?projectId=" + encodeURIComponent(options.projectId) : ""}#/${view}${options.action === "create" ? "/__new__" : ""}`;
     closeDialog();
     closeMenu();
+  }
+  function openCollabWithHomeDraft() {
+    if (!canHandoffHomeToCollab) {
+      navigate("collab", { projectId: chat.projectId || "" });
+      return;
+    }
+    navigate("collab", {
+      projectId: chat.projectId || "",
+      draftText: text.trim(),
+      hasSkippedAttachments: attachments.length > 0,
+    });
   }
   async function sendGroupNote() {
     if (!chat.session?.id || (!text.trim() && !attachments.length) || noteSending) return;
@@ -1012,6 +1049,10 @@ export default function App() {
       (text.trim() || attachments.length > 0)
     ) {
       return sendGroupNote();
+    }
+    if (canHandoffHomeToCollab && forceAI !== true && text.trim()) {
+      openCollabWithHomeDraft();
+      return;
     }
     if (!hasComposerExecutor || uploading || composerLoading || draftReady.current !== draftKey ||
         (!chat.activeId && savingDraftApproval.current)) return;
@@ -2452,12 +2493,31 @@ export default function App() {
                   ),
               );
               const onlineCompanions = chat.onlineCollabDevices || [];
-              const companionNames = onlineCompanions
-                .slice(0, 2)
-                .map((d) => d.name || d.id)
-                .filter(Boolean)
-                .join("、");
-              const companionInfoOnly = selectableMachines.length === 0 && onlineCompanions.length > 0;
+              const ownOnlineCompanions = onlineCompanions.filter((d) => d && d.ownedByMe === true);
+              const knownPeerOnlineCompanions = onlineCompanions.filter(
+                (d) => d && d.ownedByMe !== true && Number(d.ownerUserId || 0) > 0,
+              );
+              const unknownOwnerCompanions = onlineCompanions.filter(
+                (d) => d && d.ownedByMe !== true && !(Number(d.ownerUserId || 0) > 0),
+              );
+              const formatDevNames = (list) =>
+                list
+                  .slice(0, 2)
+                  .map((d) => d.name || d.id)
+                  .filter(Boolean)
+                  .join("、");
+              const ownCompanionNames = formatDevNames(ownOnlineCompanions);
+              const peerCompanionNames = formatDevNames(knownPeerOnlineCompanions);
+              const unknownOwnerNames = formatDevNames(unknownOwnerCompanions);
+              const hasOwnCompanions = selectableMachines.length === 0 && ownOnlineCompanions.length > 0;
+              const hasPeerCompanionsOnly =
+                selectableMachines.length === 0 && !hasOwnCompanions && knownPeerOnlineCompanions.length > 0;
+              const hasUnknownOwnerCompanionsOnly =
+                selectableMachines.length === 0 &&
+                !hasOwnCompanions &&
+                !hasPeerCompanionsOnly &&
+                unknownOwnerCompanions.length > 0;
+              const companionInfoOnly = selectableMachines.length === 0;
               return (
                 <div
                   className="credential-notice"
@@ -2510,14 +2570,14 @@ export default function App() {
                         )}
                       </select>
                     </>
-                  ) : companionInfoOnly ? (
+                  ) : hasOwnCompanions ? (
                     <>
                       <span>
-                        本地设备 {companionNames || `${onlineCompanions.length} 台`} 已在线，可直接前往「协作文档」派发与交接任务；下方自由对话需管理员配置云端执行器。
+                        你的执行设备 {ownCompanionNames || `${ownOnlineCompanions.length} 台`} 已在线，可直接发起需求并追踪执行（输入内容将带入协作私有草稿）；自由对话需管理员配置云端执行器。
                       </span>
                       <button
                         type="button"
-                        onClick={() => navigate("collab")}
+                        onClick={openCollabWithHomeDraft}
                       >
                         前往协作文档
                       </button>
@@ -2530,18 +2590,66 @@ export default function App() {
                         </button>
                       ) : null}
                     </>
-                  ) : isPlatformAdmin ? (
+                  ) : hasPeerCompanionsOnly ? (
                     <>
-                      <span>平台尚未配置可用执行器，请管理员先完成配置</span>
+                      <span>
+                        已有同事的执行电脑在线（{peerCompanionNames || `${knownPeerOnlineCompanions.length} 台`}），你当前无本机设备，可直接发起需求并请同事接手；自由对话需管理员配置云端执行器。
+                      </span>
                       <button
                         type="button"
-                        onClick={() => openCredentialSettings("executors")}
+                        onClick={openCollabWithHomeDraft}
                       >
-                        配置执行器
+                        前往协作文档
                       </button>
+                      {isPlatformAdmin ? (
+                        <button
+                          type="button"
+                          onClick={() => openCredentialSettings("executors")}
+                        >
+                          配置执行器
+                        </button>
+                      ) : null}
+                    </>
+                  ) : hasUnknownOwnerCompanionsOnly ? (
+                    <>
+                      <span>
+                        已有在线执行设备（{unknownOwnerNames || `${unknownOwnerCompanions.length} 台`}，归属待确认，暂不视为你的本机），可在「协作文档」查看可用设备或请同事接手；自由对话需管理员配置云端执行器。
+                      </span>
+                      <button
+                        type="button"
+                        onClick={openCollabWithHomeDraft}
+                      >
+                        前往协作文档
+                      </button>
+                      {isPlatformAdmin ? (
+                        <button
+                          type="button"
+                          onClick={() => openCredentialSettings("executors")}
+                        >
+                          配置执行器
+                        </button>
+                      ) : null}
                     </>
                   ) : (
-                    <span>执行器由平台管理员统一配置，当前暂无可用执行器，请联系管理员开启。</span>
+                    <>
+                      <span>
+                        当前暂无在线执行设备，可先前往「协作文档」起草需求，或在本机启动并登录 Companion 后开始处理；自由对话需管理员配置云端执行器。
+                      </span>
+                      <button
+                        type="button"
+                        onClick={openCollabWithHomeDraft}
+                      >
+                        前往协作文档
+                      </button>
+                      {isPlatformAdmin ? (
+                        <button
+                          type="button"
+                          onClick={() => openCredentialSettings("executors")}
+                        >
+                          配置执行器
+                        </button>
+                      ) : null}
+                    </>
                   )}
                 </div>
               );
@@ -2960,15 +3068,22 @@ export default function App() {
                       <button
                         className="send-button"
                         aria-label={chat.busy ? "排队发送" : "发送消息"}
-                        title={chat.busy ? "当前回复结束后自动发送" : undefined}
+                        title={
+                          chat.busy
+                            ? "当前回复结束后自动发送"
+                            : canHandoffHomeToCollab
+                              ? "带入协作文档私有草稿（提交前仅本人可见）"
+                              : undefined
+                        }
                         disabled={
                           noteSending ||
                           !chat.ready ||
-                          (!chat.session?.mentionOnly && !hasComposerExecutor) ||
+                          (!chat.session?.mentionOnly && !hasComposerExecutor && !canHandoffHomeToCollab) ||
                           chat.submitting ||
                           chat.machineSaving ||
                           composerLoading ||
                           (!text.trim() && !attachments.length) ||
+                          (canHandoffHomeToCollab && !text.trim()) ||
                           uploading
                         }
                         onClick={() => submit(false)}

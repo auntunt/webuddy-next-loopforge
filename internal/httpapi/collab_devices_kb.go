@@ -25,15 +25,19 @@ type collabBoundaryCell struct {
 }
 
 type collabDeviceRow struct {
-	ID         string                        `json:"id"`
-	Name       string                        `json:"name"`
-	OS         string                        `json:"os"`
-	Arch       string                        `json:"arch"`
-	Status     string                        `json:"status"` // "online" | "offline" | "busy"
-	Role       string                        `json:"role"`   // "hub" | "runner"
-	Runtimes   []string                      `json:"runtimes,omitempty"`
-	LastSeenAt *time.Time                    `json:"lastSeenAt,omitempty"`
-	Cells      map[string]collabBoundaryCell `json:"cells"`
+	ID          string                        `json:"id"`
+	Name        string                        `json:"name"`
+	OS          string                        `json:"os"`
+	Arch        string                        `json:"arch"`
+	Status      string                        `json:"status"` // "online" | "offline" | "busy"
+	Role        string                        `json:"role"`   // "hub" | "runner" | "companion"
+	OwnerUserID int64                         `json:"ownerUserId,omitempty"`
+	OwnerName   string                        `json:"ownerName,omitempty"`
+	OwnedByMe   bool                          `json:"ownedByMe,omitempty"`
+	CanDispatch bool                          `json:"canDispatch,omitempty"`
+	Runtimes    []string                      `json:"runtimes,omitempty"`
+	LastSeenAt  *time.Time                    `json:"lastSeenAt,omitempty"`
+	Cells       map[string]collabBoundaryCell `json:"cells"`
 }
 
 type collabBoundaryColumn struct {
@@ -132,6 +136,16 @@ func (h *collabHandlers) devices(c *gin.Context) {
 				Cells:      cells,
 			})
 		}
+		ownOnlineCount := 0
+		peerOnlineCount := 0
+		dispatchableCount := 0
+		actorUID := int64(0)
+		isAdmin := false
+		authReq := authRequired()
+		if authReq {
+			actorUID = h.actorUserID(c)
+			isAdmin = h.isPlatformAdmin(c.Request)
+		}
 		if compDevices, err := h.repo.ListCollabDevices(); err == nil {
 			for _, d := range compDevices {
 				seen := d.LastSeenAt
@@ -145,19 +159,53 @@ func (h *collabHandlers) devices(c *gin.Context) {
 					cells["repo"] = collabBoundaryCell{State: "allowed", Explanation: "本机已绑定工作区可执行与验证"}
 					cells["local_files"] = collabBoundaryCell{State: "conditional", Explanation: "仅限本机授权项目目录"}
 				}
+				// Unknown owner (OwnerUserID == 0) must never be claimed as "mine".
+				ownedByMe := false
+				canDispatch := false
+				if !authReq {
+					ownedByMe = true
+					canDispatch = d.Status == "online"
+				} else {
+					ownedByMe = d.OwnerUserID > 0 && d.OwnerUserID == actorUID
+					canDispatch = d.Status == "online" && (d.OwnerUserID == actorUID || d.OwnerUserID == 0 || isAdmin)
+				}
+				if d.Status == "online" {
+					if ownedByMe {
+						ownOnlineCount++
+					} else {
+						peerOnlineCount++
+					}
+					if canDispatch {
+						dispatchableCount++
+					}
+				}
 				rows = append(rows, collabDeviceRow{
-					ID:         d.ID,
-					Name:       nonEmptyStr(d.Name, d.ID),
-					OS:         d.OS,
-					Arch:       d.Arch,
-					Status:     d.Status,
-					Role:       "companion",
-					Runtimes:   d.Tools,
-					LastSeenAt: &seen,
-					Cells:      cells,
+					ID:          d.ID,
+					Name:        nonEmptyStr(d.Name, d.ID),
+					OS:          d.OS,
+					Arch:        d.Arch,
+					Status:      d.Status,
+					Role:        "companion",
+					OwnerUserID: d.OwnerUserID,
+					OwnerName:   d.OwnerName,
+					OwnedByMe:   ownedByMe,
+					CanDispatch: canDispatch,
+					Runtimes:    d.Tools,
+					LastSeenAt:  &seen,
+					Cells:       cells,
 				})
 			}
 		}
+		c.JSON(200, gin.H{
+			"ok":                true,
+			"columns":           defaultBoundaryColumns,
+			"devices":           rows,
+			"ownOnlineCount":    ownOnlineCount,
+			"peerOnlineCount":   peerOnlineCount,
+			"dispatchableCount": dispatchableCount,
+			"updatedAt":         now.Format(time.RFC3339),
+		})
+		return
 	}
 
 	c.JSON(200, gin.H{
