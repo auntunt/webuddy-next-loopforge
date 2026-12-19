@@ -3747,12 +3747,19 @@ function collabResultHTML(d, {candidate:c, ai, receipt, questions, accepted, has
   const returned = c?.latestStage === 'returned' || d.sheet?.deliveryStage === 'returned';
   const notCurrent = !!c && c.isCurrent === false;
   const stale = !!c && (c.stale || c.needsReverify);
+  const staleByRule = stale && /规则/.test(String(c?.reverifyReason || ''));
+  const verifiedLabel = stale
+    ? (c?.verificationStatus === 'passed'
+      ? (staleByRule ? '旧版本曾通过 · 团队规则已变更' : '旧版本曾通过 · 要求已变更')
+      : (staleByRule ? `${verified} · 团队规则已变更` : `${verified} · 要求已变更`))
+    : verified;
   const incomplete = c?.sourceKind === 'loop_verified' && !c?.evidenceComplete;
   const runActiveNewRound = !!isNewerActiveRound
     || (!!c && Number(c.round || 0) > 0 && Number(d.topic?.activeRound || 0) > Number(c.round))
     || (['queued','queued_for_device','stopping_old_device','stop_unconfirmed','running','verifying'].includes(verdict)
       && c?.sourceKind === 'loop_verified'
       && (pendingCmds || []).some(cm => cm.kind === 'start' || cm.kind === 'continue'));
+  const reverifyInFlight = stale && (pendingCmds || []).some(cm => cm.kind === 'start' || cm.kind === 'continue');
   const ref = c?.commitOrRef || ai?.commitSha || d.topic.headCommitSha;
   const meaningfulQuestions = (accepted && !hasNextStage && d.topic.status === 'resolved')
     ? []
@@ -3770,7 +3777,7 @@ function collabResultHTML(d, {candidate:c, ai, receipt, questions, accepted, has
   if (returned) acceptLabel = '已退回，等待新版本';
   else if (notCurrent) acceptLabel = '旧版本不可验收';
   else if (runActiveNewRound) acceptLabel = '新一轮执行中，请等待新版本';
-  else if (stale) acceptLabel = String(c?.reverifyReason || '').includes('规则') ? '需按最新规则复验' : '需按新要求复验';
+  else if (stale) acceptLabel = staleByRule ? '按新规则复验' : '按新要求复验';
   else if (incomplete) acceptLabel = '证据待补齐';
   else if (accepted && hasNextStage) acceptLabel = '记录下一环境验收';
   else if (accepted) acceptLabel = d.topic.status === 'resolved' ? '已确认完成' : '标记已解决';
@@ -3796,8 +3803,12 @@ function collabResultHTML(d, {candidate:c, ai, receipt, questions, accepted, has
   const primaryIdx = new Set(rankedObjects.slice(0, 3).map(x => x.idx));
   const primaryArtifacts = rankedObjects.slice(0, 3).map(x => x.a);
   const extraArtifacts = artifacts.filter((_, idx) => !primaryIdx.has(idx));
+  const showStaleReverifyPrimary = stale && !returned && !notCurrent && !runActiveNewRound && !(accepted && !hasNextStage && d.topic.status === 'resolved');
+  const reverifyLabel = reverifyInFlight
+    ? (staleByRule ? '正在按新规则复验' : '正在按新要求复验')
+    : (staleByRule ? '按新规则复验' : '按新要求复验');
   return `<article class="ct-card" style="overflow-wrap:anywhere">
-    <h2>结果交付卡 · ${esc(c?.versionLabel || 'AI 会话')} · ${verified}</h2>
+    <h2>结果交付卡 · ${esc(c?.versionLabel || 'AI 会话')} · ${verifiedLabel}</h2>
     <p>${esc(c?.evidenceSummary || ai?.summary || ai?.bodyMarkdown || '查看时间线中的完整记录')}</p>
     ${primaryArtifacts.length ? `<div class="ct-primary-artifacts">${primaryArtifacts.map(renderArtifact).join('')}</div>` : ''}
     ${rulesUsed.length ? `<details><summary>本轮已采用 ${rulesUsed.length} 条已批准规则（点击展开来源）</summary><ul>${rulesUsed.map(r => `<li><code>${esc(r.id)}@v${r.version || 1}</code> ${esc(r.title)}${r.approvedBy ? ' · 审批人：' + esc(r.approvedBy) : ''}</li>`).join('')}</ul></details>` : ''}
@@ -3813,7 +3824,9 @@ function collabResultHTML(d, {candidate:c, ai, receipt, questions, accepted, has
     ${showTeamCollabHint ? `<p class="ct-muted">主责人：${esc(topicOwner)} · 同项目成员均可核对后退回修改或确认完成</p>` : ''}
     ${!d.sheet ? '<p>交付单暂不可用，请等待刷新后验收</p>' : !c ? '<p>确认时将此会话登记为未验证的本地样例</p>' : ''}
     <div class="ct-card-actions">
-      <button type="button" class="ct-btn-primary" data-accept ${acceptDisabled ? 'disabled' : ''}>${acceptLabel}</button>
+      ${showStaleReverifyPrimary
+        ? `<button type="button" class="ct-btn-primary" data-reverify ${reverifyInFlight ? 'disabled' : ''}>${reverifyLabel}</button>`
+        : `<button type="button" class="ct-btn-primary" data-accept ${acceptDisabled ? 'disabled' : ''}>${acceptLabel}</button>`}
       ${!(returned || runActiveNewRound || (accepted && !hasNextStage && d.topic.status === 'resolved')) ? '<button type="button" data-follow>继续修改</button>' : ''}
     </div></article>`;
 }
@@ -4315,6 +4328,42 @@ function collabRenderProgress() {
       $('#ctEntries').querySelector(`[data-entry="${CSS.escape(ai.id)}"]`)?.scrollIntoView();
     };
   }
+  const reverifyBtn = result.querySelector('[data-reverify]');
+  if (reverifyBtn) reverifyBtn.onclick = collabAction(async e => {
+    const button = e.currentTarget;
+    if (button.disabled) return;
+    button.disabled = true;
+    const curTopic = collabUI.detail?.topic?.id === t.id ? collabUI.detail.topic : t;
+    const byRule = /规则/.test(String(candidate?.reverifyReason || ''));
+    const feedback = byRule
+      ? '请按最新团队规则重新验证并更新交付。'
+      : '请按最新要求重新验证并更新交付。';
+    const payload = {
+      feedback,
+      candidateId: candidate?.id || '',
+      requestId: collabRequestId(),
+      parentEntryId: candidate?.id || '',
+    };
+    if (curTopic?.updatedAt) payload.expectedUpdatedAt = curTopic.updatedAt;
+    if (Number(curTopic?.contextVersion || 0) > 0) payload.expectedContextVersion = Number(curTopic.contextVersion);
+    const expRound = Number(candidate?.round || curTopic?.activeRound || 0);
+    if (expRound > 0) payload.expectedRound = expRound;
+    try {
+      const res = await collabPost(t.id, '/follow-up', payload);
+      fetch('http://127.0.0.1:17390/api/collab/commands/poll', {
+        method:'POST', credentials:'omit', redirect:'error', signal:AbortSignal.timeout(1500),
+      }).catch(() => null);
+      if (res?.deliveryState === 'waiting_rule_fix' && res?.message) {
+        toast(res.message, 'warn');
+      } else {
+        toast(byRule ? '已提交按新规则复验' : '已提交按新要求复验');
+      }
+      await collabRefreshCards(t.id);
+      if (collabUI.detail?.topic?.id === t.id) collabRender();
+    } finally {
+      if (button.isConnected) button.disabled = false;
+    }
+  });
   const acceptBtn = result.querySelector('[data-accept]');
   if (acceptBtn) acceptBtn.onclick = collabAction(async e => {
     const button = e.currentTarget;

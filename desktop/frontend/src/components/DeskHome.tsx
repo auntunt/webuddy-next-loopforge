@@ -30,6 +30,7 @@ import {
 } from 'lucide-react';
 import type { BackgroundSummary } from '../lib/backgroundState';
 import { hasConfirmedReplyReceipt } from '../lib/backgroundState';
+import { deriveDeskHomeSyncView } from '../lib/deskSync';
 import type { StateResponse, RemoteSnapshot, PendingCollabLoop } from '../lib/types';
 
 import './deskHome.css';
@@ -43,6 +44,7 @@ interface HomeProps {
   checked: boolean;
   stale: boolean;
   refreshing: boolean;
+  syncingDelivery?: boolean;
   dark: boolean;
   compact: boolean;
   collapse: () => void;
@@ -133,16 +135,17 @@ export function DeskHome(p: HomeProps) {
           ? '下午好'
           : '晚上好';
   const localReady = p.checked && b.reachable;
-  const team = !!(s && r?.authOk && r.reachable && !p.stale && !r.user?.isGuest);
-  const name = (team && (r?.user?.chineseName || r?.user?.loginName)) || '';
-  const unbound = !!s && !s.tokenConfigured && !team;
+  const hasTeamData = !!(s && r?.authOk && !r.user?.isGuest && (r.reachable || p.stale));
+  const team = !!(hasTeamData && r?.reachable && !p.stale);
+  const name = (hasTeamData && (r?.user?.chineseName || r?.user?.loginName)) || '';
+  const unbound = !!s && !s.tokenConfigured && !hasTeamData;
   const offline = p.checked && !b.reachable;
   const checking = !p.checked || (!s && !offline);
   const teamMissing = !checking && !team && !unbound && (!!r || p.stale);
   const teamUnavailable = teamMissing && (p.stale || r?.reachable === false);
   const workspaces = s?.worktrees || [];
   const tools = s?.tools.filter((t) => t.available && t.kind === 'tui' && t.id !== 'shell') || [];
-  const projects = new Map(((team && r?.projects) || []).map((x) => [x.id, x.name || x.key]));
+  const projects = new Map(((hasTeamData && r?.projects) || []).map((x) => [x.id, x.name || x.key]));
   const project = (id?: string, fallback?: string) => (id && projects.get(id)) || fallback || id || '团队协作';
   const simple = (xs: Array<string | undefined>) => xs.filter(Boolean).join('  ·  ');
   const linked = new Set(b.sortedLoops.map((l) => l.topicId));
@@ -150,7 +153,7 @@ export function DeskHome(p: HomeProps) {
   const questions = b.sortedLoops.filter((l) => isQuestion(l) && l.forMe !== false);
   const background = b.sortedLoops.filter((l) => !questions.includes(l));
   const reviews =
-    team && !offline
+    hasTeamData && !offline
       ? (r?.issues || []).filter(
           (i) => i.status === 'in_review' && !(i.collabTopicId && linked.has(i.collabTopicId)),
         )
@@ -158,7 +161,14 @@ export function DeskHome(p: HomeProps) {
   const pending = questions.length + reviews.length;
   const working = b.activeCount;
   const unlisted = Math.max(0, b.totalCount - b.sortedLoops.length);
-  const first = unbound && !b.hasTasks && !offline && !workspaces.length;
+  const syncView = deriveDeskHomeSyncView({
+    syncingDelivery: Boolean(p.syncingDelivery),
+    pendingCount: pending,
+    hasLocalTasks: b.hasTasks,
+    offline,
+    remoteStale: p.stale,
+  });
+  const first = unbound && !b.hasTasks && !offline && !workspaces.length && !syncView.showDeliverySyncing;
   const status = checking ? '连接本机中' : offline ? '本机离线' : '本机在线';
   const action = (page: 'collab' | 'knowledgebase' | 'collaboration') => {
     if (unbound || !s?.config.serverUrl) p.settings();
@@ -186,17 +196,21 @@ export function DeskHome(p: HomeProps) {
         ? '连接团队接收协作任务，或直接在本机开始工作。'
         : messages.length
           ? messages.join('，') + '。'
-          : b.isSyncOnly
-            ? '正在同步任务进度。'
-            : b.hasTasks
-              ? '可以在这里跟进团队任务。'
-              : team
-                ? r?.warnings?.length
-                  ? '部分团队信息暂时无法更新。'
-                  : '暂时没有待处理的任务。'
-                : unbound
-                  ? '本地工作区可用。连接团队后可以同步任务。'
-                  : '本地工作区可用，团队信息暂未同步。';
+          : syncView.showDeliverySyncing
+            ? syncView.subtitle
+            : b.isSyncOnly
+              ? '正在同步任务进度。'
+              : b.hasTasks
+                ? '可以在这里跟进团队任务。'
+                : team
+                  ? r?.warnings?.length
+                    ? '部分团队信息暂时无法更新。'
+                    : '暂时没有待处理的任务。'
+                  : hasTeamData && p.stale
+                    ? '团队连接暂不可用，当前显示上次同步记录。'
+                    : unbound
+                      ? '本地工作区可用。连接团队后可以同步任务。'
+                      : '本地工作区可用，团队信息暂未同步。';
   const list = workspaces.map((w) => (
     <button key={w.id} title={w.path} onClick={() => p.local(w.id)} className="wb-row wb-work">
       <span className="wb-tile">
@@ -534,7 +548,7 @@ export function DeskHome(p: HomeProps) {
                       {team
                         ? '部分团队数据未能同步。'
                         : teamUnavailable
-                          ? '团队连接暂不可用。'
+                          ? (hasTeamData ? '团队连接暂不可用，当前显示上次同步记录。' : '团队连接暂不可用。')
                           : !r
                             ? '正在同步团队信息…'
                             : '团队授权需要更新。'}
@@ -584,7 +598,21 @@ export function DeskHome(p: HomeProps) {
                     <ChevronRight />
                   </button>
                 )}
-                {!checking && !offline && !b.hasTasks && !pending && (
+                {syncView.showDeliverySyncing && (
+                  <Section title="交付同步中">
+                    <div className="wb-joblist">
+                      <button className="wb-row" onClick={p.refresh} data-testid="delivery-syncing-cue">
+                        <RefreshCw className="wb-sync" />
+                        <span className="wb-text">
+                          <strong>任务已结束，正在同步交付</strong>
+                          <small>正在获取最新验收状态，确认后会自动显示查看入口。</small>
+                        </span>
+                        <ChevronRight size={16} />
+                      </button>
+                    </div>
+                  </Section>
+                )}
+                {!checking && syncView.showIdleQuickStart && (
                   <>
                     {quickStart}
                     {list.length ? (

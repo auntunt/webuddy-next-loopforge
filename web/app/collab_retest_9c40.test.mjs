@@ -214,19 +214,22 @@ test('F2: stale CSV with pending reverify banner, requirement vs rule labels, an
     },
   });
   assert.match(env.$('#ctProgress').innerHTML, /已按旧要求生成 CSV，正在按新要求验证/);
-  const acceptBtn = env.$('#ctResult').querySelector('[data-accept]');
-  assert.equal(acceptBtn.disabled, true);
-  assert.equal(acceptBtn.textContent, '需按新要求复验');
+  assert.equal(env.$('#ctResult').querySelector('[data-accept]'), null);
+  const reverifyBtn = env.$('#ctResult').querySelector('[data-reverify]');
+  assert.equal(reverifyBtn.disabled, true);
+  assert.equal(reverifyBtn.textContent, '正在按新要求复验');
 
   const envRule = makeEnv({
     sheet: {
       currentCandidate: {
         id: 'dc_r', versionLabel: 'V1', sourceKind: 'loop_verified', evidenceComplete: true,
-        stale: true, reverifyReason: 'V1 缺少已生效的强制规则',
+        verificationStatus: 'passed', stale: true, reverifyReason: 'V1 缺少已生效的强制规则',
       },
     },
   });
-  assert.equal(envRule.$('#ctResult').querySelector('[data-accept]').textContent, '需按最新规则复验');
+  assert.equal(envRule.$('#ctResult').querySelector('[data-accept]'), null);
+  assert.match(envRule.$('#ctResult').innerHTML, /旧版本曾通过 · 团队规则已变更/);
+  assert.equal(envRule.$('#ctResult').querySelector('[data-reverify]').textContent, '按新规则复验');
 
   const envAcc = makeEnv({
     topic: {id: 'ct_1', slug: 'ct_1', projectId: 'proj-p', title: '导出', status: 'active', docMarkdown: 'ok', updatedAt: '2026-12-15T01:00:00Z', contextVersion: 3},

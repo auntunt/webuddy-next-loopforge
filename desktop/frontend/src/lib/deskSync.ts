@@ -1,0 +1,279 @@
+import type { PendingCollabLoop, RemoteSnapshot } from './types';
+
+export interface LocalSyncHealth {
+  activeLoops?: number;
+  waitingLoops?: number;
+  needsSyncPoll?: boolean;
+  pendingSyncCount?: number;
+}
+
+export interface LocalSyncSnapshot {
+  reachable: boolean;
+  activeCount: number;
+  waitingCount: number;
+  pendingSyncCount: number;
+  topicIds: string[];
+  loopStates: Record<string, string>;
+}
+
+export interface LocalSyncTransition {
+  shouldRefreshRemote: boolean;
+  deliveryFinished: boolean;
+  finishedTopicIds: string[];
+  reason: 'idle' | 'delivery_finished' | 'sync_drained' | 'loop_changed' | 'reconnected';
+}
+
+export function snapshotLocalSyncState(
+  loops: PendingCollabLoop[],
+  healthSnap: LocalSyncHealth | null | undefined,
+  reachable: boolean,
+): LocalSyncSnapshot {
+  const loopStates: Record<string, string> = {};
+  const topicIds: string[] = [];
+  let loopActive = 0;
+  let loopWaiting = 0;
+
+  for (const lp of loops || []) {
+    const tid = String(lp.topicId || lp.id || '').trim();
+    if (!tid) continue;
+    if (!(tid in loopStates)) {
+      topicIds.push(tid);
+    }
+    if (lp.status === 'waiting_human') loopWaiting++;
+    else loopActive++;
+    const receiptSig = lp.replyReceipt
+      ? `${lp.replyReceipt.questionId || ''}:${lp.replyReceipt.round || 0}`
+      : '';
+    loopStates[tid] = `${lp.status || ''}|${lp.round || 0}|${lp.questionId || ''}|${lp.forMe === false ? 'other' : 'me'}|${receiptSig}`;
+  }
+  topicIds.sort();
+
+  const activeCount = reachable
+    ? Math.max(loopActive, healthSnap?.activeLoops ?? 0)
+    : loopActive;
+  const waitingCount = reachable
+    ? Math.max(loopWaiting, healthSnap?.waitingLoops ?? 0)
+    : loopWaiting;
+  const pendingSyncCount = reachable ? Math.max(0, healthSnap?.pendingSyncCount ?? 0) : 0;
+
+  return {
+    reachable,
+    activeCount,
+    waitingCount,
+    pendingSyncCount,
+    topicIds,
+    loopStates,
+  };
+}
+
+export function detectLocalSyncTransition(
+  prev: LocalSyncSnapshot | null,
+  next: LocalSyncSnapshot,
+): LocalSyncTransition {
+  if (!prev) {
+    return {
+      shouldRefreshRemote: false,
+      deliveryFinished: false,
+      finishedTopicIds: [],
+      reason: 'idle',
+    };
+  }
+  if (!next.reachable) {
+    return {
+      shouldRefreshRemote: false,
+      deliveryFinished: false,
+      finishedTopicIds: [],
+      reason: 'idle',
+    };
+  }
+  if (!prev.reachable && next.reachable) {
+    return {
+      shouldRefreshRemote: true,
+      deliveryFinished: false,
+      finishedTopicIds: [],
+      reason: 'reconnected',
+    };
+  }
+
+  const nextSet = new Set(next.topicIds);
+  const finishedTopicIds = prev.topicIds.filter(tid => !nextSet.has(tid));
+  const prevTotal = prev.activeCount + prev.waitingCount;
+  const nextTotal = next.activeCount + next.waitingCount;
+  const activeDropped = next.activeCount < prev.activeCount && nextTotal < prevTotal;
+  const syncDrained = prev.pendingSyncCount > 0 && next.pendingSyncCount < prev.pendingSyncCount;
+
+  if (finishedTopicIds.length > 0 || activeDropped) {
+    return {
+      shouldRefreshRemote: true,
+      deliveryFinished: true,
+      finishedTopicIds,
+      reason: 'delivery_finished',
+    };
+  }
+
+  if (syncDrained) {
+    const allClear = next.activeCount === 0 && next.waitingCount === 0 && next.pendingSyncCount === 0;
+    return {
+      shouldRefreshRemote: true,
+      deliveryFinished: allClear,
+      finishedTopicIds: [],
+      reason: 'sync_drained',
+    };
+  }
+
+  let loopChanged = prev.topicIds.length !== next.topicIds.length
+    || prev.waitingCount !== next.waitingCount
+    || prev.activeCount !== next.activeCount;
+  if (!loopChanged) {
+    for (const tid of next.topicIds) {
+      if (prev.loopStates[tid] !== next.loopStates[tid]) {
+        loopChanged = true;
+        break;
+      }
+    }
+  }
+  if (loopChanged) {
+    return {
+      shouldRefreshRemote: true,
+      deliveryFinished: false,
+      finishedTopicIds: [],
+      reason: 'loop_changed',
+    };
+  }
+
+  return {
+    shouldRefreshRemote: false,
+    deliveryFinished: false,
+    finishedTopicIds: [],
+    reason: 'idle',
+  };
+}
+
+export function createRemoteRefreshCoalescer(run: () => Promise<void>) {
+  let inFlight: Promise<void> | null = null;
+  let queued = false;
+  let followUpWaiters: Array<() => void> = [];
+
+  const pump = async (): Promise<void> => {
+    try {
+      await run();
+    } finally {
+      if (queued) {
+        queued = false;
+        const waiters = followUpWaiters;
+        followUpWaiters = [];
+        const nextRun = pump();
+        inFlight = nextRun;
+        nextRun.finally(() => {
+          for (const resolve of waiters) resolve();
+        });
+      } else {
+        inFlight = null;
+      }
+    }
+  };
+
+  return {
+    trigger(): Promise<void> {
+      if (!inFlight) {
+        const p = pump();
+        inFlight = p;
+        return p;
+      }
+      queued = true;
+      return new Promise<void>(resolve => {
+        followUpWaiters.push(resolve);
+      });
+    },
+    isRunning(): boolean {
+      return inFlight !== null;
+    },
+  };
+}
+
+export function mergeRemoteSnapshotResult(
+  prev: RemoteSnapshot | null,
+  outcome: { ok: true; remote: RemoteSnapshot } | { ok: false },
+): { remote: RemoteSnapshot | null; stale: boolean } {
+  const prevValid = Boolean(prev && prev.reachable && prev.authOk && !prev.user?.isGuest);
+  if (!outcome.ok) {
+    return { remote: prev, stale: true };
+  }
+  const next = outcome.remote;
+  if (next.reachable === false) {
+    return {
+      remote: prevValid ? prev : next,
+      stale: true,
+    };
+  }
+  return {
+    remote: next,
+    stale: false,
+  };
+}
+
+export function remoteShowsFinishedTopics(
+  remote: RemoteSnapshot | null,
+  topicIds: string[],
+): boolean {
+  if (!remote || !Array.isArray(remote.issues) || topicIds.length === 0) return false;
+  const want = new Set(topicIds);
+  return remote.issues.some(
+    iss => Boolean(iss.collabTopicId && want.has(iss.collabTopicId))
+      && (iss.status === 'in_review' || iss.status === 'done'),
+  );
+}
+
+export function deriveDeskHomeSyncView(opts: {
+  syncingDelivery: boolean;
+  pendingCount: number;
+  hasLocalTasks: boolean;
+  offline: boolean;
+  remoteStale: boolean;
+}): {
+  showDeliverySyncing: boolean;
+  showIdleQuickStart: boolean;
+  subtitle: string;
+} {
+  const showDeliverySyncing = Boolean(
+    opts.syncingDelivery && !opts.offline && opts.pendingCount === 0 && !opts.hasLocalTasks,
+  );
+  const showIdleQuickStart = !opts.offline
+    && !opts.hasLocalTasks
+    && opts.pendingCount === 0
+    && !showDeliverySyncing;
+  return {
+    showDeliverySyncing,
+    showIdleQuickStart,
+    subtitle: showDeliverySyncing ? '任务已结束，正在同步交付。' : '',
+  };
+}
+
+export function resolveTaskModalPresentation(opts: {
+  entry: 'manage' | 'quit';
+  view: 'manage' | 'quit';
+  hasServerUrl: boolean;
+  reachable: boolean;
+  hasLoops: boolean;
+}): {
+  title: string;
+  showBackToQuit: boolean;
+  showQuitWindowButton: boolean;
+  showSwitchToManageButton: boolean;
+  showOpenWebButton: boolean;
+  closeButtonLabel: string;
+  showInternalTopicId: boolean;
+} {
+  const isQuitFlow = opts.entry === 'quit';
+  return {
+    title: opts.view === 'quit'
+      ? (!opts.reachable ? '暂时联系不上本地执行设备' : '仅退出窗口，后台继续运行')
+      : '管理后台任务',
+    showBackToQuit: isQuitFlow && opts.view === 'manage',
+    showQuitWindowButton: isQuitFlow,
+    showSwitchToManageButton: isQuitFlow && opts.view === 'quit' && opts.hasLoops,
+    showOpenWebButton: opts.hasServerUrl,
+    closeButtonLabel: isQuitFlow ? '返回' : '关闭',
+    showInternalTopicId: false,
+  };
+}

@@ -11,6 +11,14 @@ import { ContextClearModal, ContextConflictModal, ManualTasteModal, NewWorktreeM
 import { ApiError, companionApi } from './lib/api';
 import { buildDeliveryURL, buildLoopQuestionURL, deriveBackgroundSummary, hasConfirmedReplyReceipt } from './lib/backgroundState';
 import {
+  createRemoteRefreshCoalescer,
+  detectLocalSyncTransition,
+  mergeRemoteSnapshotResult,
+  remoteShowsFinishedTopics,
+  snapshotLocalSyncState,
+  type LocalSyncSnapshot,
+} from './lib/deskSync';
+import {
   adoptKBKeyUpdate,
   applyFilteredKBLoad,
   applyMaterializeMissingError,
@@ -50,7 +58,14 @@ export default function App() {
   const home = surface !== 'local';
   const [remoteStale, setRemoteStale] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [syncingDelivery, setSyncingDelivery] = useState(false);
   const remoteRequest = useRef(0);
+  const remoteDataRef = useRef<RemoteSnapshot | null>(null);
+  const localSyncSnapRef = useRef<LocalSyncSnapshot | null>(null);
+  const pendingFinishedTopicsRef = useRef<string[]>([]);
+  const deliveryConfirmAttemptsRef = useRef(0);
+  const deliveryConfirmTimerRef = useRef<number | null>(null);
+  const pendingLoopsRef = useRef<PendingCollabLoop[]>([]);
   const toggleTheme = () => {
     localStorage.setItem(THEME_KEY, dark ? 'light' : 'dark');
     setDark(!dark);
@@ -66,6 +81,7 @@ export default function App() {
 
   const [stateData, setStateData] = useState<StateResponse | null>(null);
   const [remoteData, setRemoteData] = useState<RemoteSnapshot | null>(null);
+  remoteDataRef.current = remoteData;
   const [selectedWtId, setSelectedWtId] = useState('');
   const selectedWtIdRef = useRef('');
   selectedWtIdRef.current = selectedWtId;
@@ -135,8 +151,10 @@ export default function App() {
   } | null>(null);
   const [reusedQuitOpen, setReusedQuitOpen] = useState(false);
   const [reusedQuitMode, setReusedQuitMode] = useState<'quit' | 'manage'>('quit');
+  const [reusedQuitEntry, setReusedQuitEntry] = useState<'quit' | 'manage'>('quit');
   const [reusedQuitRefreshing, setReusedQuitRefreshing] = useState(false);
   const [pendingLoops, setPendingLoops] = useState<PendingCollabLoop[]>([]);
+  pendingLoopsRef.current = pendingLoops;
   const [cancelingTopicId, setCancelingTopicId] = useState('');
   const [quitBusy, setQuitBusy] = useState(false);
   const [toasts, setToasts] = useState<Array<{ id: number; kind: 'info' | 'ok' | 'err'; msg: string }>>([]);
@@ -163,6 +181,74 @@ export default function App() {
     }
   }, []);
 
+  const clearDeliveryConfirmTimer = useCallback(() => {
+    if (deliveryConfirmTimerRef.current !== null) {
+      window.clearTimeout(deliveryConfirmTimerRef.current);
+      deliveryConfirmTimerRef.current = null;
+    }
+  }, []);
+
+  const fetchRemoteOnce = useCallback(async () => {
+    const request = ++remoteRequest.current;
+    setRefreshing(true);
+    try {
+      const remote = await companionApi.fetchRemote();
+      if (request === remoteRequest.current) {
+        const merged = mergeRemoteSnapshotResult(remoteDataRef.current, { ok: true, remote });
+        remoteDataRef.current = merged.remote;
+        setRemoteData(merged.remote);
+        setRemoteStale(merged.stale);
+        const pendingTopics = pendingFinishedTopicsRef.current;
+        if (pendingTopics.length > 0) {
+          const confirmed = !merged.stale && remoteShowsFinishedTopics(merged.remote, pendingTopics);
+          if (confirmed || merged.stale || deliveryConfirmAttemptsRef.current >= 2) {
+            pendingFinishedTopicsRef.current = [];
+            deliveryConfirmAttemptsRef.current = 0;
+            clearDeliveryConfirmTimer();
+            setSyncingDelivery(false);
+          } else {
+            deliveryConfirmAttemptsRef.current += 1;
+            const delayMs = deliveryConfirmAttemptsRef.current === 1 ? 450 : 900;
+            clearDeliveryConfirmTimer();
+            deliveryConfirmTimerRef.current = window.setTimeout(() => {
+              deliveryConfirmTimerRef.current = null;
+              void remoteCoalescerRef.current?.trigger();
+            }, delayMs);
+          }
+        } else {
+          setSyncingDelivery(false);
+        }
+      }
+    } catch {
+      if (request === remoteRequest.current) {
+        const merged = mergeRemoteSnapshotResult(remoteDataRef.current, { ok: false });
+        remoteDataRef.current = merged.remote;
+        setRemoteData(merged.remote);
+        setRemoteStale(merged.stale);
+        pendingFinishedTopicsRef.current = [];
+        deliveryConfirmAttemptsRef.current = 0;
+        clearDeliveryConfirmTimer();
+        setSyncingDelivery(false);
+      }
+    } finally {
+      if (request === remoteRequest.current) setRefreshing(false);
+    }
+  }, [clearDeliveryConfirmTimer]);
+
+  const remoteCoalescerRef = useRef<ReturnType<typeof createRemoteRefreshCoalescer> | null>(null);
+  if (!remoteCoalescerRef.current) {
+    remoteCoalescerRef.current = createRemoteRefreshCoalescer(() => fetchRemoteOnce());
+  }
+
+  const loadRemote = useCallback(async () => {
+    if (!remoteCoalescerRef.current) {
+      remoteCoalescerRef.current = createRemoteRefreshCoalescer(() => fetchRemoteOnce());
+    }
+    return remoteCoalescerRef.current.trigger();
+  }, [fetchRemoteOnce]);
+
+  useEffect(() => () => clearDeliveryConfirmTimer(), [clearDeliveryConfirmTimer]);
+
   const refreshPendingLoops = useCallback(async (): Promise<PendingCollabLoop[] | null> => {
     const now = new Date().toISOString();
     const [hRes, lRes] = await Promise.allSettled([
@@ -170,6 +256,7 @@ export default function App() {
       companionApi.fetchPendingLoops(),
     ]);
     const healthOk = hRes.status === 'fulfilled' && Boolean(hRes.value?.ok);
+    const nextHealthSnap = healthOk ? hRes.value : null;
     if (healthOk) {
       setHealthSnap(hRes.value);
       setBackendHealth({
@@ -189,13 +276,30 @@ export default function App() {
         reason,
       }));
     }
+    const nextList = lRes.status === 'fulfilled'
+      ? (Array.isArray(lRes.value.loops) ? lRes.value.loops : [])
+      : pendingLoopsRef.current;
     if (lRes.status === 'fulfilled') {
-      const list = Array.isArray(lRes.value.loops) ? lRes.value.loops : [];
-      setPendingLoops(list);
-      return list;
+      pendingLoopsRef.current = nextList;
+      setPendingLoops(nextList);
     }
-    return null;
-  }, []);
+    const nextSnap = snapshotLocalSyncState(nextList, nextHealthSnap, healthOk);
+    const transition = detectLocalSyncTransition(localSyncSnapRef.current, nextSnap);
+    localSyncSnapRef.current = nextSnap;
+    if (transition.deliveryFinished) {
+      if (transition.finishedTopicIds.length > 0) {
+        const mergedTopics = new Set([...pendingFinishedTopicsRef.current, ...transition.finishedTopicIds]);
+        pendingFinishedTopicsRef.current = Array.from(mergedTopics);
+      }
+      deliveryConfirmAttemptsRef.current = 0;
+      clearDeliveryConfirmTimer();
+      setSyncingDelivery(true);
+    }
+    if (transition.shouldRefreshRemote) {
+      void loadRemote();
+    }
+    return lRes.status === 'fulfilled' ? nextList : null;
+  }, [clearDeliveryConfirmTimer, loadRemote]);
 
   const openTaskModal = useCallback(async (modalMode: 'quit' | 'manage', preloadedStatus?: BridgeStatus | null) => {
     const [loops, st] = await Promise.all([
@@ -204,6 +308,7 @@ export default function App() {
     ]);
     if (loops !== null) setPendingLoops(loops);
     if (st) setBridgeStatus(st);
+    setReusedQuitEntry(modalMode);
     setReusedQuitMode(modalMode);
     setReusedQuitOpen(true);
   }, [refreshBridgeStatus, refreshPendingLoops]);
@@ -233,25 +338,6 @@ export default function App() {
       // bridge starting up
     }
   }, [refreshBridgeStatus]);
-
-  const loadRemote = useCallback(async () => {
-    const request = ++remoteRequest.current;
-    setRefreshing(true);
-    try {
-      const remote = await companionApi.fetchRemote();
-      if (request === remoteRequest.current) {
-        setRemoteData(remote);
-        setRemoteStale(false);
-      }
-    } catch {
-      if (request === remoteRequest.current) {
-        setRemoteData(null);
-        setRemoteStale(true);
-      }
-    } finally {
-      if (request === remoteRequest.current) setRefreshing(false);
-    }
-  }, []);
 
   useEffect(() => {
     const wake = () => { if (home && !document.hidden) void loadRemote(); };
@@ -1073,6 +1159,7 @@ export default function App() {
       {home && <DeskHome
         state={stateData} remote={remoteData} summary={bgSummary}
         checked={!!backendHealth.lastCheckedAt} stale={remoteStale} refreshing={refreshing}
+        syncingDelivery={syncingDelivery}
         dark={dark} compact={sidebarCollapsed}
         collapse={() => setSidebarCollapsed(c => !c)}
         toggleDark={toggleTheme}
@@ -1404,6 +1491,7 @@ export default function App() {
       <ReusedDaemonQuitModal
         open={reusedQuitOpen}
         mode={reusedQuitMode}
+        entry={reusedQuitEntry}
         status={bridgeStatus}
         loops={pendingLoops}
         bgSummary={bgSummary}
@@ -1436,6 +1524,8 @@ export default function App() {
             });
             const label = lp.topicTitle || lp.topicId;
             if (res.outcome === 'cancelled' || (res.ok && res.loop?.status === 'cancelled')) {
+              pendingFinishedTopicsRef.current = pendingFinishedTopicsRef.current.filter(id => id !== lp.topicId);
+              if (pendingFinishedTopicsRef.current.length === 0) setSyncingDelivery(false);
               notify(`已取消本机任务：${label}`, 'ok');
             } else if (res.outcome === 'already_done') {
               notify(`该任务已完成交付，未执行取消：${label}`, 'err');

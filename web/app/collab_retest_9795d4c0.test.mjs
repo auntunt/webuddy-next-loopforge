@@ -363,3 +363,85 @@ test('P1-B: POST 201 followed by list GET failure reports created success and is
   const noticeQ = env.nodes.get('[data-create-error-notice]')?.textContent || '';
   assert.equal(noticeQ, '', 'project Q must NOT inherit project P create notice');
 });
+
+test('P1-E: stale rule-changed result card shows 旧版本曾通过 · 团队规则已变更 and primary 按新规则复验 action while blocking accept', async () => {
+  const followCalls = [];
+  const detail = {
+    topic: {id: 'ct_scope', slug: 'ct_scope', projectId: 'proj-q', title: '月度订单导出', status: 'active', activeRound: 1, contextVersion: 1, updatedAt: '2026-12-19T00:00:00Z'},
+    entries: [],
+    commands: [],
+    questions: [],
+    sheet: {
+      deliveryStage: 'needs_reverify',
+      currentCandidate: {
+        id: 'dc_v1',
+        versionLabel: 'V1',
+        round: 1,
+        sourceKind: 'loop_verified',
+        evidenceComplete: true,
+        verificationStatus: 'passed',
+        stale: true,
+        needsReverify: true,
+        reverifyReason: '已应用规则「合规筛选」不再适用于当前项目，请按最新团队规则复验',
+        evidenceSummary: '已导出数据。',
+        artifacts: [{path: 'result.csv', change: 'added'}],
+      },
+    },
+  };
+  const env = makeEnv({
+    apiOverride: async (method, path, body) => {
+      if (method === 'POST' && path.endsWith('/follow-up')) {
+        followCalls.push(body);
+        return {ok: true, deliveryState: 'waiting_device_ack'};
+      }
+      return detail;
+    },
+  });
+  const progress = env.ctx.collabProgress(detail);
+  const html = env.ctx.collabResultHTML(detail, progress);
+  assert.match(html, /旧版本曾通过 · 团队规则已变更/, 'stale passed result card must clearly indicate old pass + team rule change');
+  assert.doesNotMatch(html, /· V1 · 验证通过<\/h2>/, 'stale card must NOT display bare 验证通过 heading');
+  assert.match(html, /data-reverify[^>]*>按新规则复验<\/button>/, 'primary action must be enabled 按新规则复验');
+  assert.doesNotMatch(html, /data-accept(?![^>]*disabled)/, 'accept button must NOT be enabled on stale candidate');
+
+  // Verify clicking 按新规则复验 submits valid {feedback, candidateId, requestId} payload to /follow-up!
+  env.collabUI.detail = detail;
+  const fakeReverifyBtn = {disabled: false, isConnected: true};
+  const ctProgressNode = {innerHTML: '', renderKey: '', dataset: {}, querySelector: () => null, querySelectorAll: () => []};
+  const ctResultNode = {
+    innerHTML: '',
+    renderKey: '',
+    querySelector: sel => (sel === '[data-reverify]' ? fakeReverifyBtn : null),
+  };
+  env.nodes.set('#ctProgress', ctProgressNode);
+  env.nodes.set('#ctResult', ctResultNode);
+  env.ctx.collabRenderProgress();
+  assert.equal(typeof fakeReverifyBtn.onclick, 'function', '[data-reverify] must wire click handler');
+  await fakeReverifyBtn.onclick({currentTarget: fakeReverifyBtn});
+  assert.equal(followCalls.length, 1);
+  assert.match(followCalls[0].feedback, /按最新团队规则重新验证/);
+  assert.equal(followCalls[0].candidateId, 'dc_v1');
+
+  // Control: fresh verified candidate still renders V2 · 验证通过 + enabled 确认完成.
+  const freshDetail = {
+    ...detail,
+    sheet: {
+      deliveryStage: 'tech_ready',
+      currentCandidate: {
+        id: 'dc_v2',
+        versionLabel: 'V2',
+        round: 2,
+        sourceKind: 'loop_verified',
+        evidenceComplete: true,
+        verificationStatus: 'passed',
+        stale: false,
+        needsReverify: false,
+        evidenceSummary: '按新规则导出完成。',
+        artifacts: [{path: 'result.csv', change: 'modified'}],
+      },
+    },
+  };
+  const freshHtml = env.ctx.collabResultHTML(freshDetail, env.ctx.collabProgress(freshDetail));
+  assert.match(freshHtml, /V2 · 验证通过<\/h2>/);
+  assert.match(freshHtml, /data-accept[^>]*>确认完成<\/button>/);
+});

@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { FolderOpen, Link2 } from 'lucide-react';
 import { pickRepoFolder } from '../lib/api';
 import { waitingLoopOwnerHint, type BackgroundSummary } from '../lib/backgroundState';
+import { resolveTaskModalPresentation } from '../lib/deskSync';
 import { inferUniqueAuthorizedProject } from '../lib/kbSelection';
 import type { BridgeStatus, ConfigView, PendingCollabLoop, RemoteSnapshot } from '../lib/types';
 
@@ -521,6 +522,7 @@ export function ContextClearModal({ open, busy, onClose, onConfirm }: ContextCle
 interface ReusedDaemonQuitModalProps {
   open: boolean;
   mode: 'quit' | 'manage';
+  entry?: 'quit' | 'manage';
   status: BridgeStatus | null;
   loops: PendingCollabLoop[];
   bgSummary: BackgroundSummary;
@@ -539,6 +541,7 @@ interface ReusedDaemonQuitModalProps {
 export function ReusedDaemonQuitModal({
   open,
   mode,
+  entry,
   status,
   loops: _loops,
   bgSummary,
@@ -593,6 +596,14 @@ export function ReusedDaemonQuitModal({
   const waitingCount = bgSummary.waitingCount;
   const displayLoops = bgSummary.sortedLoops;
   const hasServerUrl = Boolean(serverUrl && /^https?:\/\//i.test(serverUrl));
+  const effectiveEntry = entry ?? mode;
+  const modalUI = resolveTaskModalPresentation({
+    entry: effectiveEntry,
+    view: mode,
+    hasServerUrl,
+    reachable: bgSummary.reachable,
+    hasLoops: displayLoops.length > 0,
+  });
   const liveTarget = confirmTarget ? displayLoops.find(lp => lp.topicId === confirmTarget.topicId) : undefined;
   const targetStale = Boolean(
     confirmTarget && (!liveTarget || (confirmTarget.guardToken && liveTarget.guardToken !== confirmTarget.guardToken)),
@@ -626,8 +637,7 @@ export function ReusedDaemonQuitModal({
             </div>
             <div className="text-[11px] text-[var(--muted-foreground)]">
               第 {Math.max(1, confirmTarget.round || 1)} 轮 ·{' '}
-              {confirmTarget.status === 'waiting_human' ? '等待答复' : '运行中'} ·{' '}
-              <span className="font-mono">{confirmTarget.topicId}</span>
+              {confirmTarget.status === 'waiting_human' ? '等待答复' : '运行中'}
             </div>
             {confirmTarget.humanQuestion && (
               <div className="rounded border border-[var(--border)] bg-[var(--background)] p-2 text-[11.5px]">
@@ -675,7 +685,7 @@ export function ReusedDaemonQuitModal({
                   : bgSummary.isSyncOnly
                     ? '仅退出窗口，后台保持同步'
                     : '仅退出窗口，后台继续运行'
-                : '管理或取消进行中的后台任务'}
+                : modalUI.title}
             </h3>
             {mode === 'manage' && (
               <button
@@ -719,11 +729,8 @@ export function ReusedDaemonQuitModal({
                           {lp.projectName}
                         </span>
                       )}
-                      <span className="truncate font-semibold">{lp.topicTitle || lp.topicId}</span>
+                      <span className="truncate font-semibold">{lp.topicTitle || '协作任务'}</span>
                     </div>
-                    {lp.topicTitle && lp.topicTitle !== lp.topicId && (
-                      <div className="mt-0.5 truncate font-mono text-[10px] text-[var(--muted-foreground)]">{lp.topicId}</div>
-                    )}
                     {lp.status === 'waiting_human' && (
                       <div className="mt-0.5 text-[10.5px] font-medium text-[var(--foreground)]">
                         {waitingLoopOwnerHint(lp)}
@@ -764,15 +771,30 @@ export function ReusedDaemonQuitModal({
           )}
 
           <div className="mt-4 flex flex-wrap justify-end gap-2">
-            <button
-              ref={manageBackBtnRef}
-              disabled={busy}
-              className="rounded-md px-3 py-1.5 hover:bg-[var(--accent)]"
-              onClick={mode === 'manage' ? () => onChangeMode('quit') : onClose}
-            >
-              {mode === 'manage' ? '返回退出选项' : '返回'}
-            </button>
-            {mode === 'quit' && displayLoops.length > 0 && (
+            {modalUI.showBackToQuit ? (
+              <button
+                ref={manageBackBtnRef}
+                disabled={busy}
+                className="rounded-md px-3 py-1.5 hover:bg-[var(--accent)]"
+                onClick={() => onChangeMode('quit')}
+              >
+                返回退出选项
+              </button>
+            ) : (
+              <button
+                ref={manageBackBtnRef}
+                disabled={busy}
+                className={
+                  modalUI.showQuitWindowButton
+                    ? 'rounded-md px-3 py-1.5 hover:bg-[var(--accent)]'
+                    : 'rounded-md border border-[var(--border)] px-3 py-1.5 font-medium hover:bg-[var(--accent)]'
+                }
+                onClick={onClose}
+              >
+                {modalUI.closeButtonLabel}
+              </button>
+            )}
+            {modalUI.showSwitchToManageButton && (
               <button
                 type="button"
                 disabled={busy}
@@ -782,7 +804,7 @@ export function ReusedDaemonQuitModal({
                 管理/取消任务…
               </button>
             )}
-            {hasServerUrl && (
+            {modalUI.showOpenWebButton && (
               <button
                 disabled={busy}
                 className="rounded-md border border-[var(--border)] px-3 py-1.5 hover:bg-[var(--accent)]"
@@ -791,18 +813,20 @@ export function ReusedDaemonQuitModal({
                 打开协作网页
               </button>
             )}
-            <button
-              ref={confirmQuitBtnRef}
-              disabled={busy}
-              className={
-                !bgSummary.reachable
-                  ? 'rounded-md border border-[var(--border)] px-3 py-1.5 hover:bg-[var(--accent)]'
-                  : 'rounded-md border border-[var(--primary)] bg-[var(--primary)] px-3 py-1.5 font-medium text-[var(--primary-foreground)] hover:brightness-110'
-              }
-              onClick={onConfirmQuitWindow}
-            >
-              {!bgSummary.reachable ? '仍要仅关闭窗口' : '确认仅退出窗口'}
-            </button>
+            {modalUI.showQuitWindowButton && (
+              <button
+                ref={confirmQuitBtnRef}
+                disabled={busy}
+                className={
+                  !bgSummary.reachable
+                    ? 'rounded-md border border-[var(--border)] px-3 py-1.5 hover:bg-[var(--accent)]'
+                    : 'rounded-md border border-[var(--primary)] bg-[var(--primary)] px-3 py-1.5 font-medium text-[var(--primary-foreground)] hover:brightness-110'
+                }
+                onClick={onConfirmQuitWindow}
+              >
+                {!bgSummary.reachable ? '仍要仅关闭窗口' : '确认仅退出窗口'}
+              </button>
+            )}
           </div>
         </>
       )}
