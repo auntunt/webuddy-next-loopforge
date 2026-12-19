@@ -12,8 +12,10 @@ import { ApiError, companionApi } from './lib/api';
 import { buildDeliveryURL, buildLoopQuestionURL, deriveBackgroundSummary, hasConfirmedReplyReceipt } from './lib/backgroundState';
 import {
   createRemoteRefreshCoalescer,
+  deriveRemoteRefreshIntervalMs,
   detectLocalSyncTransition,
   mergeRemoteSnapshotResult,
+  nextDeliveryConfirmDelayMs,
   remoteShowsFinishedTopics,
   snapshotLocalSyncState,
   type LocalSyncSnapshot,
@@ -201,19 +203,19 @@ export default function App() {
         const pendingTopics = pendingFinishedTopicsRef.current;
         if (pendingTopics.length > 0) {
           const confirmed = !merged.stale && remoteShowsFinishedTopics(merged.remote, pendingTopics);
-          if (confirmed || merged.stale || deliveryConfirmAttemptsRef.current >= 2) {
+          const nextDelay = nextDeliveryConfirmDelayMs(deliveryConfirmAttemptsRef.current);
+          if (confirmed || nextDelay === null) {
             pendingFinishedTopicsRef.current = [];
             deliveryConfirmAttemptsRef.current = 0;
             clearDeliveryConfirmTimer();
             setSyncingDelivery(false);
           } else {
             deliveryConfirmAttemptsRef.current += 1;
-            const delayMs = deliveryConfirmAttemptsRef.current === 1 ? 450 : 900;
             clearDeliveryConfirmTimer();
             deliveryConfirmTimerRef.current = window.setTimeout(() => {
               deliveryConfirmTimerRef.current = null;
               void remoteCoalescerRef.current?.trigger();
-            }, delayMs);
+            }, nextDelay);
           }
         } else {
           setSyncingDelivery(false);
@@ -339,15 +341,29 @@ export default function App() {
     }
   }, [refreshBridgeStatus]);
 
+  const pendingReviewCount =
+    remoteData && remoteData.authOk && !remoteData.user?.isGuest && (remoteData.reachable || remoteStale)
+      ? (remoteData.issues || []).filter(i => i.status === 'in_review').length
+      : 0;
+
   useEffect(() => {
     const wake = () => { if (home && !document.hidden) void loadRemote(); };
+    const onVisibility = () => { if (!document.hidden) wake(); };
     window.addEventListener('focus', wake);
-    const interval = home ? window.setInterval(wake, 60000) : undefined;
+    document.addEventListener('visibilitychange', onVisibility);
+    const intervalMs = deriveRemoteRefreshIntervalMs({
+      home,
+      hidden: false,
+      pendingReviewCount,
+      remoteStale,
+    });
+    const interval = intervalMs !== null ? window.setInterval(wake, intervalMs) : undefined;
     return () => {
       window.removeEventListener('focus', wake);
-      window.clearInterval(interval);
+      document.removeEventListener('visibilitychange', onVisibility);
+      if (interval !== undefined) window.clearInterval(interval);
     };
-  }, [home, loadRemote]);
+  }, [home, pendingReviewCount, remoteStale, loadRemote]);
 
   const backHome = () => { setSurface('desk'); void loadRemote(); void refreshPendingLoops(); };
 

@@ -834,7 +834,13 @@ export interface InferredProjectResult {
 export function inferUniqueAuthorizedProject(
   repoPath: string,
   repoPaths: Record<string, string> | undefined,
-  remote: { authOk?: boolean; reachable?: boolean; user?: { isGuest?: boolean }; projects?: Array<{ id: string; key?: string; name?: string }> } | null | undefined,
+  remote: {
+    authOk?: boolean;
+    reachable?: boolean;
+    user?: { isGuest?: boolean };
+    projects?: Array<{ id: string; key?: string; name?: string }>;
+    repositories?: Array<{ id: string; projectId?: string }>;
+  } | null | undefined,
 ): InferredProjectResult {
   const norm = (p: string) => p.trim().replace(/\/+$/, '');
   const target = norm(repoPath || '');
@@ -846,11 +852,20 @@ export function inferUniqueAuthorizedProject(
     return { projectId: '', ambiguous: false, reason: '' };
   }
   const authIds = new Set(projects.map(p => (p.id || '').trim()).filter(Boolean));
+  const repoToProject = new Map<string, string>();
+  for (const rp of remote.repositories || []) {
+    const rid = (rp.id || '').trim();
+    const pid = (rp.projectId || '').trim();
+    if (rid && pid && authIds.has(pid)) {
+      repoToProject.set(rid, pid);
+    }
+  }
   const matched = new Set<string>();
   for (const [k, mapped] of Object.entries(repoPaths)) {
     if (norm(mapped || '') !== target) continue;
     const key = k.trim();
     if (authIds.has(key)) matched.add(key);
+    else if (repoToProject.has(key)) matched.add(repoToProject.get(key)!);
   }
   if (matched.size === 1) {
     const pid = Array.from(matched)[0];

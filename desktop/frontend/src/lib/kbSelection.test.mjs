@@ -317,3 +317,24 @@ test('UI rollover: disk v1 with adopted unwritten v2 followed by remote v3 recor
   assert.ok(change.removedExcerpt.includes('V2-ADOPTED'));
   assert.ok(change.addedExcerpt.includes('V3-LATEST'));
 });
+
+test('R23 crossbindrepo: inferUniqueAuthorizedProject resolves repoId-keyed repoPaths via remote.repositories before submit', () => {
+  const remote = {
+    reachable: true,
+    authOk: true,
+    user: { id: 1, loginName: 'alice' },
+    projects: [
+      { id: 'proj-p', key: 'P', name: 'P' },
+      { id: 'proj-q', key: 'Q', name: 'Q' },
+    ],
+    repositories: [
+      { id: 'repo-p', projectId: 'proj-p', name: 'orders' },
+      { id: 'repo-q', projectId: 'proj-q', name: 'orders' },
+    ],
+  };
+  const repoPaths = { 'repo-p': '/tmp/P/orders' };
+  const inferred = inferUniqueAuthorizedProject('/tmp/P/orders', repoPaths, remote);
+  assert.equal(inferred.projectId, 'proj-p', 'repoId-only mapping must resolve to proj-p before submit');
+  assert.equal(inferred.ambiguous, false);
+  assert.match(inferred.reason, /P/);
+});

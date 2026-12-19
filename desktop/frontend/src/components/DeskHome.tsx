@@ -30,7 +30,7 @@ import {
 } from 'lucide-react';
 import type { BackgroundSummary } from '../lib/backgroundState';
 import { hasConfirmedReplyReceipt } from '../lib/backgroundState';
-import { deriveDeskHomeSyncView } from '../lib/deskSync';
+import { deriveDeskHomeSyncView, hasPartialSectionFailure } from '../lib/deskSync';
 import type { StateResponse, RemoteSnapshot, PendingCollabLoop } from '../lib/types';
 
 import './deskHome.css';
@@ -142,6 +142,9 @@ export function DeskHome(p: HomeProps) {
   const offline = p.checked && !b.reachable;
   const checking = !p.checked || (!s && !offline);
   const teamMissing = !checking && !team && !unbound && (!!r || p.stale);
+  const partialDegraded = Boolean(
+    hasTeamData && p.stale && r?.reachable && (hasPartialSectionFailure(r, 'issues') || !!r?.warnings?.length),
+  );
   const teamUnavailable = teamMissing && (p.stale || r?.reachable === false);
   const workspaces = s?.worktrees || [];
   const tools = s?.tools.filter((t) => t.available && t.kind === 'tui' && t.id !== 'shell') || [];
@@ -441,9 +444,11 @@ export function DeskHome(p: HomeProps) {
                       ? '已连接团队'
                       : unbound
                         ? '尚未连接团队'
-                        : teamUnavailable
-                          ? '团队离线'
-                          : '检查团队连接'}
+                        : partialDegraded
+                          ? '部分同步受限'
+                          : teamUnavailable
+                            ? '团队离线'
+                            : '检查团队连接'}
                 </small>
               </span>
               <Settings2 size={17} />
@@ -547,11 +552,13 @@ export function DeskHome(p: HomeProps) {
                     <span>
                       {team
                         ? '部分团队数据未能同步。'
-                        : teamUnavailable
-                          ? (hasTeamData ? '团队连接暂不可用，当前显示上次同步记录。' : '团队连接暂不可用。')
-                          : !r
-                            ? '正在同步团队信息…'
-                            : '团队授权需要更新。'}
+                        : partialDegraded
+                          ? '部分团队任务暂时无法更新，当前保留上次同步记录。'
+                          : teamUnavailable
+                            ? (hasTeamData ? '团队连接暂不可用，当前显示上次同步记录。' : '团队连接暂不可用。')
+                            : !r
+                              ? '正在同步团队信息…'
+                              : '团队授权需要更新。'}
                     </span>
                     {teamUnavailable || team ? '重试' : '设置'}
                     <ChevronRight />

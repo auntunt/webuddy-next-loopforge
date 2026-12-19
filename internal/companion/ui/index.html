@@ -2235,12 +2235,20 @@ function inferUniqueProjectForManualRepo(repoPath) {
   const projects = authorizedRemoteProjects();
   if (!projects.length) return { projectId: '', reason: '' };
   const authIds = new Set(projects.map(p => String(p.id || '').trim()).filter(Boolean));
+  const repoToProject = new Map();
+  const repos = (state.remote && Array.isArray(state.remote.repositories)) ? state.remote.repositories : [];
+  for (const rp of repos) {
+    const rid = String((rp && rp.id) || '').trim();
+    const pid = String((rp && rp.projectId) || '').trim();
+    if (rid && pid && authIds.has(pid)) repoToProject.set(rid, pid);
+  }
   const repoPaths = (state.data && state.data.config && state.data.config.repoPaths) || {};
   const matched = new Set();
   for (const [k, mapped] of Object.entries(repoPaths)) {
     if (normalizeLocalPathForMatch(mapped) !== norm) continue;
     const key = String(k || '').trim();
     if (authIds.has(key)) matched.add(key);
+    else if (repoToProject.has(key)) matched.add(repoToProject.get(key));
   }
   if (matched.size === 1) {
     const pid = Array.from(matched)[0];

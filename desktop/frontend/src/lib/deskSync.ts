@@ -191,6 +191,45 @@ export function createRemoteRefreshCoalescer(run: () => Promise<void>) {
   };
 }
 
+const DELIVERY_CONFIRM_DELAYS_MS = [600, 1200, 1800, 2400, 3000];
+
+export function nextDeliveryConfirmDelayMs(attempt: number): number | null {
+  if (!Number.isInteger(attempt) || attempt < 0 || attempt >= DELIVERY_CONFIRM_DELAYS_MS.length) {
+    return null;
+  }
+  return DELIVERY_CONFIRM_DELAYS_MS[attempt];
+}
+
+export function deriveRemoteRefreshIntervalMs(opts: {
+  home: boolean;
+  hidden: boolean;
+  pendingReviewCount: number;
+  remoteStale: boolean;
+}): number | null {
+  if (!opts.home || opts.hidden) return null;
+  if (opts.pendingReviewCount > 0 || opts.remoteStale) {
+    return 4500;
+  }
+  return 60000;
+}
+
+export function hasPartialSectionFailure(
+  remote: RemoteSnapshot | null | undefined,
+  section: string,
+): boolean {
+  if (!remote) return false;
+  const target = section.trim().toLowerCase();
+  if (!target) return false;
+  if (Array.isArray(remote.failedSections) && remote.failedSections.some(s => String(s).trim().toLowerCase() === target)) {
+    return true;
+  }
+  if (Array.isArray(remote.warnings)) {
+    const prefix = target + ':';
+    return remote.warnings.some(w => String(w || '').trim().toLowerCase().startsWith(prefix));
+  }
+  return false;
+}
+
 export function mergeRemoteSnapshotResult(
   prev: RemoteSnapshot | null,
   outcome: { ok: true; remote: RemoteSnapshot } | { ok: false },
@@ -203,6 +242,30 @@ export function mergeRemoteSnapshotResult(
   if (next.reachable === false) {
     return {
       remote: prevValid ? prev : next,
+      stale: true,
+    };
+  }
+  const authFailed = hasPartialSectionFailure(next, 'auth');
+  const issuesFailed = hasPartialSectionFailure(next, 'issues');
+  const projectsFailed = hasPartialSectionFailure(next, 'projects');
+  const reposFailed = hasPartialSectionFailure(next, 'repositories');
+  const reviewsFailed = hasPartialSectionFailure(next, 'reviews');
+  const runsFailed = hasPartialSectionFailure(next, 'runs');
+  const anyPartialFailure = authFailed || issuesFailed || projectsFailed || reposFailed || reviewsFailed || runsFailed;
+
+  if (anyPartialFailure) {
+    const merged: RemoteSnapshot = {
+      ...next,
+      authOk: authFailed && prevValid ? Boolean(prev?.authOk) : next.authOk,
+      user: authFailed && prevValid ? prev?.user : next.user,
+      projects: projectsFailed && prevValid ? (prev?.projects || next.projects) : next.projects,
+      repositories: reposFailed && prevValid ? (prev?.repositories || next.repositories) : next.repositories,
+      issues: issuesFailed && prevValid ? (prev?.issues || next.issues) : next.issues,
+      reviews: reviewsFailed && prevValid ? (prev?.reviews || next.reviews) : next.reviews,
+      runs: runsFailed && prevValid ? (prev?.runs || next.runs) : next.runs,
+    };
+    return {
+      remote: merged,
       stale: true,
     };
   }

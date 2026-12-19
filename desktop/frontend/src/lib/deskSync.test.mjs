@@ -3,8 +3,10 @@ import assert from 'node:assert/strict';
 import {
   createRemoteRefreshCoalescer,
   deriveDeskHomeSyncView,
+  deriveRemoteRefreshIntervalMs,
   detectLocalSyncTransition,
   mergeRemoteSnapshotResult,
+  nextDeliveryConfirmDelayMs,
   resolveTaskModalPresentation,
   snapshotLocalSyncState,
 } from './deskSync.ts';
@@ -124,4 +126,97 @@ test('P1-E: separates normal DeskHome task management modal from quit decision m
   assert.equal(quitManage.showBackToQuit, true);
   assert.equal(quitManage.showQuitWindowButton, true);
   assert.equal(quitManage.showInternalTopicId, false);
+});
+
+test('R23 Desktop P1 (partial 503): partial /api/issues 503 preserves existing pending tasks and marks stale', () => {
+  const validPrev = {
+    serverUrl: 'http://127.0.0.1:8080',
+    reachable: true,
+    authOk: true,
+    user: { id: 1, loginName: 'alice', chineseName: 'Alice' },
+    projects: [{ id: 'proj-p', key: 'P', name: 'P' }],
+    issues: [{ id: 'iss-1', projectId: 'proj-p', number: 1, title: '桌面与网页协作', status: 'in_review', priority: 'medium', collabTopicId: 'ct_1' }],
+    reviews: [],
+    runs: [],
+  };
+  // Case A: structured failedSections includes 'issues'
+  const partialStructured = mergeRemoteSnapshotResult(validPrev, {
+    ok: true,
+    remote: {
+      serverUrl: 'http://127.0.0.1:8080',
+      reachable: true,
+      authOk: true,
+      user: { id: 1, loginName: 'alice', chineseName: 'Alice' },
+      projects: [{ id: 'proj-p', key: 'P', name: 'P' }],
+      issues: [],
+      reviews: [],
+      runs: [],
+      failedSections: ['issues'],
+      warnings: ['issues: GET /api/issues returned HTTP 503: synthetic outage'],
+    },
+  });
+  assert.equal(partialStructured.stale, true, 'partial issues failure must mark stale');
+  assert.equal(partialStructured.remote?.issues.length, 1, 'partial issues 503 must preserve prior pending issues');
+  assert.equal(partialStructured.remote?.issues[0].title, '桌面与网页协作');
+
+  // Case B: backward-compatible warnings-only ('issues: ...') without failedSections
+  const partialWarnings = mergeRemoteSnapshotResult(validPrev, {
+    ok: true,
+    remote: {
+      serverUrl: 'http://127.0.0.1:8080',
+      reachable: true,
+      authOk: true,
+      user: { id: 1, loginName: 'alice', chineseName: 'Alice' },
+      projects: [{ id: 'proj-p', key: 'P', name: 'P' }],
+      issues: [],
+      reviews: [],
+      runs: [],
+      warnings: ['issues: GET /api/issues returned HTTP 503: temporary'],
+    },
+  });
+  assert.equal(partialWarnings.stale, true);
+  assert.equal(partialWarnings.remote?.issues.length, 1);
+
+  // Case C: healthy empty issues (0 warnings, 0 failedSections) clears accepted tasks normally!
+  const recoveredEmpty = mergeRemoteSnapshotResult(validPrev, {
+    ok: true,
+    remote: {
+      serverUrl: 'http://127.0.0.1:8080',
+      reachable: true,
+      authOk: true,
+      user: { id: 1, loginName: 'alice', chineseName: 'Alice' },
+      projects: [{ id: 'proj-p', key: 'P', name: 'P' }],
+      issues: [],
+      reviews: [],
+      runs: [],
+      warnings: [],
+    },
+  });
+  assert.equal(recoveredEmpty.stale, false);
+  assert.equal(recoveredEmpty.remote?.issues.length, 0);
+});
+
+test('R23 Desktop P1 (cache & peer): progressive delivery confirm covers >6s stale read and active review refreshes quickly without polling idle clients', () => {
+  // Progressive delivery confirmation schedule must span >= 7.5s total to cover synthetic 6s stale reads.
+  let totalMs = 0;
+  let steps = 0;
+  for (let i = 0; i < 10; i++) {
+    const d = nextDeliveryConfirmDelayMs(i);
+    if (d === null) break;
+    assert.ok(d >= 400 && d <= 4000, 'each step must be bounded');
+    totalMs += d;
+    steps++;
+  }
+  assert.ok(steps >= 4 && steps <= 6, `expected 4-6 bounded confirmation retries, got ${steps}`);
+  assert.ok(totalMs >= 7500, `expected confirmation window >= 7500ms to cover 6s cache lag, got ${totalMs}ms`);
+
+  // Peer acceptance / degraded recovery refresh cadence: fast (<=5s) only while home visible & pending reviews or stale; 60s when idle.
+  const activeReviewMs = deriveRemoteRefreshIntervalMs({ home: true, hidden: false, pendingReviewCount: 1, remoteStale: false });
+  assert.ok(activeReviewMs !== null && activeReviewMs >= 3000 && activeReviewMs <= 5000);
+  const degradedMs = deriveRemoteRefreshIntervalMs({ home: true, hidden: false, pendingReviewCount: 0, remoteStale: true });
+  assert.ok(degradedMs !== null && degradedMs >= 3000 && degradedMs <= 5000);
+  const idleMs = deriveRemoteRefreshIntervalMs({ home: true, hidden: false, pendingReviewCount: 0, remoteStale: false });
+  assert.equal(idleMs, 60000);
+  assert.equal(deriveRemoteRefreshIntervalMs({ home: false, hidden: false, pendingReviewCount: 2, remoteStale: true }), null);
+  assert.equal(deriveRemoteRefreshIntervalMs({ home: true, hidden: true, pendingReviewCount: 2, remoteStale: true }), null);
 });

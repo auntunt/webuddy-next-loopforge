@@ -32,6 +32,11 @@ export function CommandPalette({ open, items, headerBanner, onClose }: CommandPa
     setCursor(0);
     inputRef.current?.focus();
     const timer = setTimeout(() => inputRef.current?.focus(), 15);
+    return () => clearTimeout(timer);
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
@@ -40,7 +45,6 @@ export function CommandPalette({ open, items, headerBanner, onClose }: CommandPa
     };
     window.addEventListener('keydown', onKeyDown);
     return () => {
-      clearTimeout(timer);
       window.removeEventListener('keydown', onKeyDown);
     };
   }, [open, onClose]);

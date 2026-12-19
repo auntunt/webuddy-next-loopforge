@@ -27,6 +27,7 @@ export interface ToolInfo {
 
 export interface WorktreeStatus {
   id: string;
+  localOnly?: boolean;
   projectId?: string;
   ticketId?: string;
   reviewId?: string;
@@ -78,7 +79,9 @@ export interface StateResponse {
 
 export interface RemoteSnapshot {
   projects?: Array<{ id: string; key: string; name: string }>;
+  repositories?: Array<{ id: string; projectId?: string; name?: string; cloneUrl?: string }>;
   warnings?: string[];
+  failedSections?: string[];
   serverUrl: string;
   reachable: boolean;
   authOk: boolean;
