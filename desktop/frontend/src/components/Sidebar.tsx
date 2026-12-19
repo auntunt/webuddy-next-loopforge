@@ -34,7 +34,7 @@ interface SidebarProps {
   onManageLoops: () => void;
   onOpenLoopLink?: (loop: PendingCollabLoop) => void;
   onOpenDelivery: (item: { title: string; ticketId?: string; projectId?: string; status?: string; collabTopicId?: string }) => void;
-  onEjectItem: (item: { title: string; reviewId?: string; ticketId?: string; projectId?: string; repoPath?: string }) => void;
+  onEjectItem: (item: { title: string; reviewId?: string; ticketId?: string; projectId?: string; repositoryId?: string; repoPath?: string }) => void;
   onSwitchView: (v: 'tui' | 'distill') => void;
   onToggleTheme: () => void;
   onOpenSettings: () => void;
@@ -74,6 +74,7 @@ export function Sidebar(props: SidebarProps) {
     reviewId?: string;
     ticketId?: string;
     projectId?: string;
+    repositoryId?: string;
     repoPath?: string;
   }> = [];
 
@@ -104,6 +105,7 @@ export function Sidebar(props: SidebarProps) {
           isDeliveryOnly: i.status === 'in_review',
           ticketId: i.id,
           projectId: i.projectId,
+          repositoryId: i.repositoryId || i.repositoryIds?.[0] || '',
         }),
       );
   }
@@ -331,6 +333,7 @@ export function Sidebar(props: SidebarProps) {
                       reviewId: it.reviewId,
                       ticketId: it.ticketId,
                       projectId: it.projectId,
+                      repositoryId: it.repositoryId,
                       repoPath: it.repoPath,
                     });
                   }}
@@ -350,6 +353,7 @@ export function Sidebar(props: SidebarProps) {
                     reviewId: it.reviewId,
                     ticketId: it.ticketId,
                     projectId: it.projectId,
+                    repositoryId: it.repositoryId,
                     repoPath: it.repoPath,
                   })
                 }

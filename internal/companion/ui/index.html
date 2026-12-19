@@ -1091,7 +1091,7 @@ function renderRemote() {
 
   const items = [];
   (rm.reviews || []).forEach(r => items.push({ kind: 'REVIEW', id: r.id, projectId: r.projectId, title: r.title || r.id, sub: (r.verdict || r.status) + ' · ' + (r.riskTier || ''), reviewId: r.id, ticketId: r.issueId || r.id, repoPath: r.repoPath || '' }));
-  (rm.issues || []).filter(i => !['done','closed','cancelled'].includes(i.status)).forEach(i => items.push({ kind: 'ISSUE', id: i.id, projectId: i.projectId, title: '#' + i.number + ' ' + i.title, sub: i.status + ' · ' + i.priority, ticketId: i.id }));
+  (rm.issues || []).filter(i => !['done','closed','cancelled'].includes(i.status)).forEach(i => items.push({ kind: 'ISSUE', id: i.id, projectId: i.projectId, repositoryId: i.repositoryId || (Array.isArray(i.repositoryIds) && i.repositoryIds[0]) || '', title: '#' + i.number + ' ' + i.title, sub: i.status + ' · ' + i.priority, ticketId: i.id }));
   (rm.runs || []).slice(0, 12).forEach(r => items.push({ kind: 'RUN', id: r.id, projectId: r.projectId, title: r.title || r.id, sub: r.status + (r.branch ? ' · ' + r.branch : ''), ticketId: r.issueId || r.id, branch: r.branch || '' }));
 
   document.getElementById('remoteCount').textContent = String(items.length);
@@ -1119,6 +1119,7 @@ function renderRemote() {
             reviewId: it.reviewId || '',
             ticketId: it.ticketId || '',
             projectId: it.projectId || '',
+            repositoryId: it.repositoryId || '',
             branch: it.branch || '',
             repoPath: it.repoPath || '',
             noWake: true

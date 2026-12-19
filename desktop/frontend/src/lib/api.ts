@@ -144,7 +144,7 @@ export const companionApi = {
     req<{ diff: { diffStat: string; statusShort: string }; handoff: string }>(`/api/worktrees/${encodeURIComponent(id)}/diff`),
   runRiskCheck: (id: string) =>
     req<RiskCheckResult>(`/api/worktrees/${encodeURIComponent(id)}/risk-check`, { method: 'POST' }),
-  ejectRemote: (body: { reviewId?: string; ticketId?: string; projectId?: string; repoPath?: string; prompt?: string; noWake?: boolean }) =>
+  ejectRemote: (body: { reviewId?: string; ticketId?: string; projectId?: string; repositoryId?: string; repoPath?: string; prompt?: string; noWake?: boolean }) =>
     req<{ worktree?: { id: string; path: string } }>('/api/eject', { method: 'POST', body: JSON.stringify(body) }),
   wakeDesktop: (body: { worktreeId: string; tool?: string; inTerminal?: boolean }) =>
     req<{ ok: boolean }>('/api/wake', { method: 'POST', body: JSON.stringify(body) }),

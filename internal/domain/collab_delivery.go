@@ -68,6 +68,10 @@ type DeliveryCandidate struct {
 	LeaseID                  string             `json:"leaseId,omitempty"`
 	Round                    int                `json:"round,omitempty"`
 	EventID                  string             `json:"eventId,omitempty"`
+	RepositoryID             string             `json:"repositoryId,omitempty"`
+	RepoOrigin               string             `json:"repoOrigin,omitempty"`
+	Branch                   string             `json:"branch,omitempty"`
+	ExpectedBranch           string             `json:"expectedBranch,omitempty"`
 	ContextVersion           int                `json:"contextVersion,omitempty"`
 	DecisionRevision         int                `json:"decisionRevision,omitempty"`
 	HasDecisionRevision      bool               `json:"hasDecisionRevision,omitempty"`

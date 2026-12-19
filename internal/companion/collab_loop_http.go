@@ -50,6 +50,7 @@ type loopRequest struct {
 	TopicTitle             string                 `json:"topicTitle,omitempty"`
 	ProjectID              string                 `json:"projectId,omitempty"`
 	ProjectName            string                 `json:"projectName,omitempty"`
+	RepositoryID           string                 `json:"repositoryId,omitempty"`
 	RuleRefs               []domain.CollabRuleRef `json:"ruleRefs,omitempty"`
 }
 
@@ -65,9 +66,50 @@ func extractTopicTitleFromPrompt(prompt string) string {
 	return ""
 }
 
+func worktreeMatchesTargetRepo(ctx context.Context, wt WorktreeStatus, targetRepoID string, targetRepo *RepoItem, expectedCommonDir string) bool {
+	if !wt.Exists || strings.TrimSpace(wt.Path) == "" {
+		return false
+	}
+	wantRepoID := strings.TrimSpace(targetRepoID)
+	wtRepoID := strings.TrimSpace(wt.RepoID)
+	if wantRepoID != "" && wtRepoID != "" && wtRepoID != wantRepoID {
+		return false
+	}
+	// Priority 1: explicit local RepoPaths mapping (authoritative on this machine even when
+	// local clone origin is a local mirror/bare path differing from server metadata cloneUrl).
+	if expectedCommonDir != "" {
+		wtCommon := canonicalPath(wt.GitCommonDir)
+		if wtCommon == "" {
+			if c, err := canonicalGitCommonDir(ctx, wt.Path); err == nil {
+				wtCommon = c
+			}
+		}
+		if wtCommon != "" && wtCommon == expectedCommonDir {
+			return true
+		}
+	}
+	// Priority 2: explicit repository ID persisted on the worktree entry.
+	if wantRepoID != "" && wtRepoID == wantRepoID {
+		return true
+	}
+	// Priority 3: normalized remote clone URL identity (e.g. worktrees cloned from remote cloneUrl).
+	wantOrigin := ""
+	if targetRepo != nil {
+		wantOrigin = normalizeCloneURLForIdentity(targetRepo.CloneURL)
+	}
+	wtOrigin := normalizeCloneURLForIdentity(wt.CloneURL)
+	if wtOrigin == "" {
+		wtOrigin = normalizeCloneURLForIdentity(actualRepoOrigin(ctx, wt.Path))
+	}
+	if wantOrigin != "" && wtOrigin != "" {
+		return wtOrigin == wantOrigin
+	}
+	return false
+}
+
 func (svc *Service) resolveLoop(ctx context.Context, id string, r loopRequest) (CollabLoopState, error) {
 	devID, _ := svc.DeviceIdentity()
-	s := CollabLoopState{TopicID: id, RequestID: r.RequestID, DeviceID: devID, CommandID: r.CommandID, Round: r.Round, ContextVersion: r.ContextVersion, DecisionRevision: r.DecisionRevision, HasDecisionRevision: r.HasDecisionRevision, LinkedIssueID: r.LinkedIssueID, TopicTitle: strings.TrimSpace(r.TopicTitle), ProjectID: strings.TrimSpace(r.ProjectID), ProjectName: strings.TrimSpace(r.ProjectName), RuleRefs: r.RuleRefs, RulesMarkdown: r.RulesMarkdown, HasRules: r.HasRules, ExpectedFiles: slices.Clone(r.ExpectedFiles), OnlyExts: slices.Clone(r.OnlyExts), ForbiddenFiles: slices.Clone(r.ForbiddenFiles), ForbiddenExts: slices.Clone(r.ForbiddenExts), HasExpectedFiles: r.HasExpectedFiles, WorkspacePath: strings.TrimSpace(r.WorkspacePath), WorktreeID: r.WorktreeID, Tool: r.Tool, ThreadID: r.ThreadID, GoalPrompt: r.GoalPrompt, BaseGoalPrompt: r.BasePromptMarkdown, VerifyCmd: r.VerifyCmd, RequireHumanAcceptance: r.RequireHumanAcceptance, MaxAttempts: r.MaxAttempts, MaxDurationSec: r.MaxDurationSec}
+	s := CollabLoopState{TopicID: id, RequestID: r.RequestID, DeviceID: devID, CommandID: r.CommandID, Round: r.Round, ContextVersion: r.ContextVersion, DecisionRevision: r.DecisionRevision, HasDecisionRevision: r.HasDecisionRevision, LinkedIssueID: r.LinkedIssueID, TopicTitle: strings.TrimSpace(r.TopicTitle), ProjectID: strings.TrimSpace(r.ProjectID), ProjectName: strings.TrimSpace(r.ProjectName), RepositoryID: strings.TrimSpace(r.RepositoryID), RuleRefs: r.RuleRefs, RulesMarkdown: r.RulesMarkdown, HasRules: r.HasRules, ExpectedFiles: slices.Clone(r.ExpectedFiles), OnlyExts: slices.Clone(r.OnlyExts), ForbiddenFiles: slices.Clone(r.ForbiddenFiles), ForbiddenExts: slices.Clone(r.ForbiddenExts), HasExpectedFiles: r.HasExpectedFiles, WorkspacePath: strings.TrimSpace(r.WorkspacePath), WorktreeID: r.WorktreeID, Tool: r.Tool, ThreadID: r.ThreadID, GoalPrompt: r.GoalPrompt, BaseGoalPrompt: r.BasePromptMarkdown, VerifyCmd: r.VerifyCmd, RequireHumanAcceptance: r.RequireHumanAcceptance, MaxAttempts: r.MaxAttempts, MaxDurationSec: r.MaxDurationSec}
 	if s.GoalPrompt == "" {
 		s.GoalPrompt = r.PromptMarkdown
 	}
@@ -77,6 +119,7 @@ func (svc *Service) resolveLoop(ctx context.Context, id string, r loopRequest) (
 	if s.BaseGoalPrompt == "" && s.HasRules {
 		s.BaseGoalPrompt = stripBakedRulesSection(s.GoalPrompt)
 	}
+	var targetRepo *RepoItem
 	if s.WorkspacePath == "" && r.WorktreeID != "" {
 		if wt, ok := svc.Worktrees.Get(r.WorktreeID); ok {
 			if _, err := collabWorkspace(wt.Path); err == nil {
@@ -84,6 +127,9 @@ func (svc *Service) resolveLoop(ctx context.Context, id string, r loopRequest) (
 				s.WorktreeID = wt.ID
 				if s.ProjectID == "" {
 					s.ProjectID = wt.ProjectID
+				}
+				if s.RepositoryID == "" {
+					s.RepositoryID = wt.RepoID
 				}
 				if s.ProjectName == "" && strings.TrimSpace(wt.RepoPath) != "" {
 					s.ProjectName = filepath.Base(wt.RepoPath)
@@ -102,39 +148,183 @@ func (svc *Service) resolveLoop(ctx context.Context, id string, r loopRequest) (
 		if s.ProjectID == "" {
 			s.ProjectID = strings.TrimSpace(d.Topic.ProjectID)
 		}
+		targetRepoID := firstNonEmptyStr(s.RepositoryID, d.Topic.RepositoryID)
+		s.RepositoryID = targetRepoID
 		s.WorktreeID = ""
-		if d.Topic.ProjectID != "" {
+
+		cfg := svc.Config()
+		var repos []RepoItem
+		var projRepos []RepoItem
+		reposKnown := false
+		if list, rErr := svc.API().ListRepositories(ctx); rErr == nil {
+			repos = list
+			reposKnown = true
+			for _, rp := range repos {
+				if d.Topic.ProjectID == "" || rp.ProjectID == d.Topic.ProjectID {
+					projRepos = append(projRepos, rp)
+				}
+			}
+		}
+		// If topic omitted repositoryId on a multi-repo project, check the project's explicit defaultRepositoryId.
+		if targetRepoID == "" && d.Topic.ProjectID != "" && len(projRepos) > 1 {
+			if projs, pErr := svc.API().ListProjects(ctx); pErr == nil {
+				for _, p := range projs {
+					if p.ID == d.Topic.ProjectID && strings.TrimSpace(p.DefaultRepositoryID) != "" {
+						targetRepoID = strings.TrimSpace(p.DefaultRepositoryID)
+						s.RepositoryID = targetRepoID
+						break
+					}
+				}
+			}
+			if targetRepoID == "" {
+				return s, fmt.Errorf("项目 %s 包含多个仓库，当前议题未指定目标仓库，请明确选择 repositoryId 后再执行", d.Topic.ProjectID)
+			}
+		}
+		if targetRepoID == "" && len(projRepos) == 1 {
+			targetRepo = &projRepos[0]
+			targetRepoID = targetRepo.ID
+			s.RepositoryID = targetRepoID
+		} else if targetRepoID != "" && reposKnown {
+			for i := range repos {
+				rp := &repos[i]
+				if rp.ID == targetRepoID && (d.Topic.ProjectID == "" || rp.ProjectID == "" || rp.ProjectID == d.Topic.ProjectID) {
+					targetRepo = rp
+					break
+				}
+			}
+		}
+
+		strictRepoTarget := targetRepoID != "" && (len(projRepos) > 1 || targetRepo != nil || (reposKnown && len(repos) > 0))
+		if strictRepoTarget {
+			targetCloneURL := ""
+			if targetRepo != nil {
+				targetCloneURL = targetRepo.CloneURL
+			}
+			// Never accept remote server targetRepo.LocalPath ahead of this device's local RepoPaths config.
+			expectedLocal := cfg.ResolveRepoPath("", targetRepoID, "", targetCloneURL)
+			expectedCommon := ""
+			if expectedLocal != "" {
+				if c, cErr := canonicalGitCommonDir(ctx, expectedLocal); cErr == nil {
+					expectedCommon = c
+				}
+			}
+			// 1. Match ONLY a managed worktree that belongs to the exact target repository.
 			for _, wt := range svc.Worktrees.List(ctx, nil) {
-				if wt.Exists && wt.ProjectID == d.Topic.ProjectID {
+				if d.Topic.ProjectID != "" && wt.ProjectID != "" && wt.ProjectID != d.Topic.ProjectID {
+					continue
+				}
+				if worktreeMatchesTargetRepo(ctx, wt, targetRepoID, targetRepo, expectedCommon) {
 					s.WorkspacePath = wt.Path
 					s.WorktreeID = wt.ID
 					break
 				}
 			}
-		}
-		if s.WorkspacePath == "" {
-			s.WorkspacePath = svc.Config().ResolveRepoPath("", d.Topic.RepositoryID, d.Topic.ProjectID, "")
-		}
-		if s.WorkspacePath == "" && strings.TrimSpace(d.Topic.ProjectID) != "" {
-			full, cloneURL := extractRepoHintFromTopic(d.Topic)
-			probe := CollabAssignedProject{
-				ID:           d.Topic.ProjectID,
-				Name:         d.Topic.ProjectID,
-				RepoFullName: full,
-				CloneURL:     cloneURL,
+			// 2. Fallback to exact repository local path mapping (never projectID mapping on multi-repo projects).
+			if s.WorkspacePath == "" && expectedLocal != "" {
+				s.WorkspacePath = expectedLocal
 			}
-			s.WorkspacePath = matchLocalGitRepo(probe, discoverLocalGitRepos(defaultWorkspaceScanRoots()))
-		}
-		if s.WorkspacePath == "" {
-			return s, errors.New("缺少本机工作区路径，请指定 workspacePath、有效 worktreeId 或配置项目仓库路径")
+			// 3. Fallback to local git repo matching exact normalized clone URL (never short basename on multi-repo).
+			if s.WorkspacePath == "" && targetCloneURL != "" {
+				wantNorm := normalizeCloneURLForIdentity(targetCloneURL)
+				for _, local := range discoverLocalGitRepos(defaultWorkspaceScanRoots()) {
+					if wantNorm != "" && normalizeCloneURLForIdentity(local.OriginURL) == wantNorm {
+						s.WorkspacePath = local.Path
+						break
+					}
+				}
+			}
+			// 4. Single-repo legacy fallback ONLY when project has <=1 repo AND targetRepo exists (never when unknown repo or multi-repo).
+			if s.WorkspacePath == "" && len(projRepos) <= 1 && targetRepo != nil && d.Topic.ProjectID != "" {
+				for _, wt := range svc.Worktrees.List(ctx, nil) {
+					if !wt.Exists || wt.ProjectID != d.Topic.ProjectID {
+						continue
+					}
+					if wt.RepoID != "" && wt.RepoID != targetRepoID {
+						continue
+					}
+					s.WorkspacePath = wt.Path
+					s.WorktreeID = wt.ID
+					break
+				}
+				if s.WorkspacePath == "" {
+					if cand := cfg.ResolveRepoPath("", "", d.Topic.ProjectID, ""); cand != "" {
+						s.WorkspacePath = cand
+					}
+				}
+			}
+			if s.WorkspacePath == "" {
+				return s, fmt.Errorf("未找到目标仓库 %s 对应的本机工作区或仓库路径，已中止以避免误入同项目其他仓库", targetRepoID)
+			}
+		} else {
+			if d.Topic.ProjectID != "" {
+				for _, wt := range svc.Worktrees.List(ctx, nil) {
+					if wt.Exists && wt.ProjectID == d.Topic.ProjectID {
+						s.WorkspacePath = wt.Path
+						s.WorktreeID = wt.ID
+						break
+					}
+				}
+			}
+			if s.WorkspacePath == "" {
+				s.WorkspacePath = cfg.ResolveRepoPath("", targetRepoID, d.Topic.ProjectID, "")
+			}
+			if s.WorkspacePath == "" && strings.TrimSpace(d.Topic.ProjectID) != "" {
+				full, cloneURL := extractRepoHintFromTopic(d.Topic)
+				probe := CollabAssignedProject{
+					ID:           d.Topic.ProjectID,
+					Name:         d.Topic.ProjectID,
+					RepoFullName: full,
+					CloneURL:     cloneURL,
+				}
+				s.WorkspacePath = matchLocalGitRepo(probe, discoverLocalGitRepos(defaultWorkspaceScanRoots()))
+			}
+			if s.WorkspacePath == "" {
+				return s, errors.New("缺少本机工作区路径，请指定 workspacePath、有效 worktreeId 或配置项目仓库路径")
+			}
 		}
 	}
 	dir, err := collabWorkspace(s.WorkspacePath)
 	s.WorkspacePath = dir
+	if err != nil {
+		return s, err
+	}
+	if s.WorktreeID == "" && svc.Worktrees != nil {
+		if wt, ok := svc.Worktrees.Get(dir); ok && canonicalPath(wt.Path) == canonicalPath(dir) {
+			s.WorktreeID = wt.ID
+		}
+	}
+	if s.WorktreeID != "" && svc.Worktrees != nil {
+		if wt, ok := svc.Worktrees.Get(s.WorktreeID); ok {
+			s.ExpectedBranch = firstNonEmptyStr(s.ExpectedBranch, wt.Branch)
+			s.ExpectedGitCommonDir = firstNonEmptyStr(s.ExpectedGitCommonDir, wt.GitCommonDir)
+			if s.ExpectedGitCommonDir == "" && strings.TrimSpace(wt.RepoPath) != "" {
+				if c, cErr := canonicalGitCommonDir(ctx, wt.RepoPath); cErr == nil {
+					s.ExpectedGitCommonDir = c
+				}
+			}
+			s.ExpectedRepoOrigin = firstNonEmptyStr(s.ExpectedRepoOrigin, wt.CloneURL)
+			s.RepositoryID = firstNonEmptyStr(s.RepositoryID, wt.RepoID)
+		}
+	} else {
+		if c, cErr := canonicalGitCommonDir(ctx, dir); cErr == nil {
+			s.ExpectedGitCommonDir = firstNonEmptyStr(s.ExpectedGitCommonDir, c)
+		}
+		if br, brErr := gitOutput(ctx, dir, "rev-parse", "--abbrev-ref", "HEAD"); brErr == nil {
+			if trimmed := strings.TrimSpace(br); trimmed != "" && trimmed != "HEAD" {
+				s.ExpectedBranch = firstNonEmptyStr(s.ExpectedBranch, trimmed)
+			}
+		}
+	}
+	if s.ExpectedRepoOrigin == "" {
+		s.ExpectedRepoOrigin = redactCloneURL(actualRepoOrigin(ctx, dir))
+	}
+	if s.ExpectedRepoOrigin == "" && targetRepo != nil && strings.TrimSpace(targetRepo.CloneURL) != "" {
+		s.ExpectedRepoOrigin = targetRepo.CloneURL
+	}
 	if s.ProjectName == "" && dir != "" {
 		s.ProjectName = filepath.Base(dir)
 	}
-	return s, err
+	return s, nil
 }
 
 type loopFeedback struct {
@@ -263,8 +453,9 @@ func (l *CollabLoops) ApplyRemoteCommand(ctx context.Context, cmd domain.CollabC
 			basePrompt = domain.BuildCollabDropBundle(d.Topic, nil, d.Sources).PromptMarkdown
 		}
 		seed, err = l.svc.resolveLoop(ctx, cmd.TopicID, loopRequest{
-			RequestID:          reqID,
-			Tool:               cmd.Tool,
+			RequestID:           reqID,
+			RepositoryID:        meta.RepositoryID,
+			Tool:                cmd.Tool,
 			GoalPrompt:         basePrompt,
 			BasePromptMarkdown: basePrompt,
 			RulesMarkdown:      meta.RulesMarkdown,

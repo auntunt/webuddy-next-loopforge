@@ -86,16 +86,30 @@ type RepoItem struct {
 }
 
 type IssueItem struct {
-	ID            string `json:"id"`
-	ProjectID     string `json:"projectId"`
-	Number        int    `json:"number"`
-	Title         string `json:"title"`
-	Description   string `json:"description"`
-	Status        string `json:"status"`
-	Priority      string `json:"priority"`
-	RepositoryID  string `json:"repositoryId,omitempty"`
-	CollabTopicID string `json:"collabTopicId,omitempty"`
-	UpdatedAt     string `json:"updatedAt,omitempty"`
+	ID            string   `json:"id"`
+	ProjectID     string   `json:"projectId"`
+	Number        int      `json:"number"`
+	Title         string   `json:"title"`
+	Description   string   `json:"description"`
+	Status        string   `json:"status"`
+	Priority      string   `json:"priority"`
+	RepositoryID  string   `json:"repositoryId,omitempty"`
+	RepositoryIDs []string `json:"repositoryIds,omitempty"`
+	CollabTopicID string   `json:"collabTopicId,omitempty"`
+	UpdatedAt     string   `json:"updatedAt,omitempty"`
+}
+
+// EffectiveRepositoryID returns the explicit primary repository ID bound to the issue.
+func (i IssueItem) EffectiveRepositoryID() string {
+	if id := strings.TrimSpace(i.RepositoryID); id != "" {
+		return id
+	}
+	for _, id := range i.RepositoryIDs {
+		if t := strings.TrimSpace(id); t != "" {
+			return t
+		}
+	}
+	return ""
 }
 
 type RunItem struct {
@@ -141,6 +155,7 @@ type EjectPayload struct {
 	TicketID           string          `json:"ticketId"`
 	SpaceID            string          `json:"spaceId,omitempty"`
 	ProjectID          string          `json:"projectId"`
+	RepositoryID       string          `json:"repositoryId,omitempty"`
 	RunID              string          `json:"runId,omitempty"`
 	RunPaused          bool            `json:"runPaused"`
 	Branch             string          `json:"branch"`

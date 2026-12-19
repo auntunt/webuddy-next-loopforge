@@ -41,6 +41,10 @@ type CollabLoopState struct {
 	TopicTitle             string                 `json:"topicTitle,omitempty"`
 	ProjectID              string                 `json:"projectId,omitempty"`
 	ProjectName            string                 `json:"projectName,omitempty"`
+	RepositoryID           string                 `json:"repositoryId,omitempty"`
+	ExpectedRepoOrigin     string                 `json:"expectedRepoOrigin,omitempty"`
+	ExpectedGitCommonDir   string                 `json:"expectedGitCommonDir,omitempty"`
+	ExpectedBranch         string                 `json:"expectedBranch,omitempty"`
 	StateVersion           int64                  `json:"stateVersion,omitempty"`
 	GuardToken             string                 `json:"guardToken,omitempty"`
 	LinkedIssueID          string                 `json:"linkedIssueId,omitempty"`
@@ -549,6 +553,40 @@ func (l *CollabLoops) StartLoop(s CollabLoopState) (CollabLoopState, error) {
 		return s, err
 	}
 	s.WorkspacePath = dir
+	if s.WorktreeID == "" && l.svc != nil && l.svc.Worktrees != nil {
+		if wt, ok := l.svc.Worktrees.Get(dir); ok && canonicalPath(wt.Path) == canonicalPath(dir) {
+			s.WorktreeID = wt.ID
+		}
+	}
+	if s.WorktreeID != "" && l.svc != nil && l.svc.Worktrees != nil {
+		if wt, ok := l.svc.Worktrees.Get(s.WorktreeID); ok {
+			s.ExpectedBranch = firstNonEmptyStr(s.ExpectedBranch, wt.Branch)
+			s.ExpectedGitCommonDir = firstNonEmptyStr(s.ExpectedGitCommonDir, wt.GitCommonDir)
+			if s.ExpectedGitCommonDir == "" && strings.TrimSpace(wt.RepoPath) != "" {
+				if c, cErr := canonicalGitCommonDir(context.Background(), wt.RepoPath); cErr == nil {
+					s.ExpectedGitCommonDir = c
+				}
+			}
+			s.ExpectedRepoOrigin = firstNonEmptyStr(s.ExpectedRepoOrigin, wt.CloneURL)
+			s.RepositoryID = firstNonEmptyStr(s.RepositoryID, wt.RepoID)
+		}
+	} else {
+		if s.ExpectedGitCommonDir == "" {
+			if c, cErr := canonicalGitCommonDir(context.Background(), dir); cErr == nil {
+				s.ExpectedGitCommonDir = c
+			}
+		}
+		if s.ExpectedBranch == "" {
+			if br, brErr := gitOutput(context.Background(), dir, "rev-parse", "--abbrev-ref", "HEAD"); brErr == nil {
+				if trimmed := strings.TrimSpace(br); trimmed != "" && trimmed != "HEAD" {
+					s.ExpectedBranch = trimmed
+				}
+			}
+		}
+		if s.ExpectedRepoOrigin == "" {
+			s.ExpectedRepoOrigin = redactCloneURL(actualRepoOrigin(context.Background(), dir))
+		}
+	}
 	s.ID = "loop_" + rand.Text()
 	return l.enqueue(s)
 }
@@ -969,6 +1007,78 @@ func (s CollabLoopState) effectivePrompt() string {
 	return strings.Join(parts, "\n\n")
 }
 
+// verifyLoopWorkspaceIdentity enforces git repository, origin, branch, and handoff identity
+// for both registered managed worktrees and unregistered local repository directories.
+func verifyLoopWorkspaceIdentity(ctx context.Context, svc *Service, s CollabLoopState) *ErrWorktreeIdentity {
+	dir := strings.TrimSpace(s.WorkspacePath)
+	if dir == "" {
+		return &ErrWorktreeIdentity{Code: "worktree_identity_mismatch", Message: "已暂停。缺少本机工作区目录，请检查工作区配置后继续"}
+	}
+	if _, err := collabWorkspace(dir); err != nil {
+		return &ErrWorktreeIdentity{Code: "worktree_identity_mismatch", Message: fmt.Sprintf("已暂停。工作区目录不可用（%v），请恢复目录后继续", err)}
+	}
+	var wt *WorktreeEntry
+	if s.WorktreeID != "" && svc != nil && svc.Worktrees != nil {
+		if found, ok := svc.Worktrees.Get(s.WorktreeID); ok {
+			wt = found
+			if canonicalPath(wt.Path) != canonicalPath(dir) {
+				return &ErrWorktreeIdentity{
+					Code:    "worktree_identity_mismatch",
+					Message: fmt.Sprintf("已暂停。工作区路径与登记目录不一致（当前 %s，预期 %s），请核对后继续", dir, wt.Path),
+				}
+			}
+			if idErr := svc.Worktrees.VerifyIdentity(ctx, wt); idErr != nil {
+				var typed *ErrWorktreeIdentity
+				if errors.As(idErr, &typed) && typed.Code == "worktree_branch_mismatch" {
+					actualBr, _ := gitOutput(ctx, dir, "rev-parse", "--abbrev-ref", "HEAD")
+					actualBr = strings.TrimSpace(actualBr)
+					return &ErrWorktreeIdentity{
+						Code:    "worktree_branch_mismatch",
+						Message: fmt.Sprintf("已暂停。工作区切到了 %s，切回 %s 后继续（已保留未提交修改与先前答复）", firstNonEmptyStr(actualBr, "未知分支"), wt.Branch),
+					}
+				}
+				if errors.As(idErr, &typed) {
+					return &ErrWorktreeIdentity{Code: typed.Code, Message: "已暂停。" + typed.Message}
+				}
+				return &ErrWorktreeIdentity{Code: "worktree_identity_mismatch", Message: "已暂停。" + idErr.Error()}
+			}
+		}
+	}
+	if expCommon := strings.TrimSpace(s.ExpectedGitCommonDir); expCommon != "" {
+		actualCommon, err := canonicalGitCommonDir(ctx, dir)
+		if err != nil || actualCommon == "" {
+			return &ErrWorktreeIdentity{Code: "worktree_identity_mismatch", Message: fmt.Sprintf("已暂停。工作区 %s 已不再是有效的 Git 仓库，请恢复后继续", dir)}
+		}
+		if canonicalPath(expCommon) != actualCommon {
+			return &ErrWorktreeIdentity{Code: "worktree_identity_mismatch", Message: fmt.Sprintf("已暂停。工作区 Git 来源已变更（当前 %s，预期 %s），请切回原仓库后继续", actualCommon, expCommon)}
+		}
+	}
+	if expOrigin := strings.TrimSpace(s.ExpectedRepoOrigin); expOrigin != "" {
+		requireOrigin := svc != nil && isUnderDir(dir, svc.Config().RepoCacheRoot)
+		if err := verifyRepoOriginIfConfigured(ctx, dir, expOrigin, requireOrigin); err != nil {
+			return &ErrWorktreeIdentity{Code: "worktree_origin_mismatch", Message: "已暂停。" + err.Error()}
+		}
+	}
+	if wantBranch := strings.TrimSpace(s.ExpectedBranch); wantBranch != "" {
+		if curBr, brErr := gitOutput(ctx, dir, "rev-parse", "--abbrev-ref", "HEAD"); brErr == nil {
+			curBr = strings.TrimSpace(curBr)
+			if curBr != "" && curBr != wantBranch {
+				return &ErrWorktreeIdentity{
+					Code:    "worktree_branch_mismatch",
+					Message: fmt.Sprintf("已暂停。工作区切到了 %s，切回 %s 后继续（已保留未提交修改与先前答复）", curBr, wantBranch),
+				}
+			}
+		}
+	}
+	handoffPath := filepath.Join(dir, ".webuddy-handoff.md")
+	if _, statErr := os.Stat(handoffPath); statErr == nil {
+		if hErr := VerifyHandoffFile(handoffPath, wt, s.ProjectID, ""); hErr != nil {
+			return &ErrWorktreeIdentity{Code: "worktree_handoff_mismatch", Message: "已暂停。" + hErr.Error()}
+		}
+	}
+	return nil
+}
+
 // Re-read pending feedback under the lock at each boundary. Stale completions
 // cannot commit over a cancellation or a newer lease.
 func (l *CollabLoops) advance(parent context.Context, initial CollabLoopState) error {
@@ -1013,9 +1123,9 @@ func (l *CollabLoops) advance(parent context.Context, initial CollabLoopState) e
 				return errWaitingAuthority
 			}
 		}
+		// Fold pending human feedback into HistoryFeedback first so pausing on workspace drift
+		// never loses earlier replies or follow-up instructions, without consuming an attempt.
 		s, err = transition(func(s *CollabLoopState) {
-			s.Status = "running"
-			s.Attempt++
 			if strings.TrimSpace(s.BaseGoalPrompt) == "" {
 				s.BaseGoalPrompt = s.GoalPrompt
 			}
@@ -1033,6 +1143,24 @@ func (l *CollabLoops) advance(parent context.Context, initial CollabLoopState) e
 			if err == nil && s.ID != "" {
 				l.report(parent, s, initial.LeaseID)
 			}
+			return err
+		}
+		if idErr := verifyLoopWorkspaceIdentity(ctx, l.svc, s); idErr != nil {
+			s, err = transition(func(s *CollabLoopState) {
+				s.LastError = idErr.Error()
+				s.WaitReason = idErr.Code
+				s.waitQuestion(idErr.Error())
+			})
+			if err == nil && s.ID != "" {
+				l.report(parent, s, initial.LeaseID)
+			}
+			return err
+		}
+		s, err = transition(func(s *CollabLoopState) {
+			s.Status = "running"
+			s.Attempt++
+		})
+		if err != nil || s.ID == "" {
 			return err
 		}
 		if s.Attempt == 1 && !l.skipPreflight && reflect.ValueOf(l.run).Pointer() == reflect.ValueOf(runLoop).Pointer() {
@@ -1083,10 +1211,36 @@ func (l *CollabLoops) advance(parent context.Context, initial CollabLoopState) e
 		}
 	}
 	if err == nil && ctx.Err() == nil {
+		if idErr := verifyLoopWorkspaceIdentity(ctx, l.svc, s); idErr != nil {
+			s, err = transition(func(s *CollabLoopState) {
+				s.LastError = idErr.Error()
+				s.WaitReason = idErr.Code
+				s.waitQuestion(idErr.Error())
+			})
+			if err == nil && s.ID != "" {
+				l.report(parent, s, initial.LeaseID)
+			}
+			return err
+		}
 		output, err = l.verify(ctx, s)
 	}
 	if ctx.Err() != nil {
 		err = ctx.Err()
+	}
+	if err == nil {
+		// Re-verify workspace identity right before emitting a delivery receipt so mid-run
+		// branch switches or repository drift can never produce a verified candidate.
+		if idErr := verifyLoopWorkspaceIdentity(ctx, l.svc, s); idErr != nil {
+			s, err = transition(func(s *CollabLoopState) {
+				s.LastError = idErr.Error()
+				s.WaitReason = idErr.Code
+				s.waitQuestion(idErr.Error())
+			})
+			if err == nil && s.ID != "" {
+				l.report(parent, s, initial.LeaseID)
+			}
+			return err
+		}
 	}
 	failure := err
 	verified := false
@@ -1553,6 +1707,20 @@ func (l *CollabLoops) receipt(ctx context.Context, s CollabLoopState, files []Ou
 		if appliedRules == nil && s.HasRules {
 			appliedRules = []domain.CollabRuleRef{}
 		}
+		liveBranch := ""
+		liveOrigin := ""
+		hasGitMeta := s.ExpectedGitCommonDir != "" || s.WorktreeID != "" || s.ExpectedBranch != "" || s.ExpectedRepoOrigin != "" || s.RepositoryID != ""
+		if !hasGitMeta && s.WorkspacePath != "" {
+			if _, statErr := os.Stat(filepath.Join(s.WorkspacePath, ".git")); statErr == nil {
+				hasGitMeta = true
+			}
+		}
+		if hasGitMeta {
+			if out, bErr := gitOutput(ctx, s.WorkspacePath, "rev-parse", "--abbrev-ref", "HEAD"); bErr == nil {
+				liveBranch = strings.TrimSpace(out)
+			}
+			liveOrigin = redactCloneURL(actualRepoOrigin(ctx, s.WorkspacePath))
+		}
 		evBody := map[string]any{
 			"eventId":                eventID,
 			"kind":                   "outcome",
@@ -1566,6 +1734,10 @@ func (l *CollabLoops) receipt(ctx context.Context, s CollabLoopState, files []Ou
 			"threadId":               s.ThreadID,
 			"source":                 "loop",
 			"status":                 "review",
+			"repositoryId":           s.RepositoryID,
+			"repoOrigin":             liveOrigin,
+			"branch":                 liveBranch,
+			"expectedBranch":         s.ExpectedBranch,
 			"contextVersion":         s.ContextVersion,
 			"decisionRevision":       s.DecisionRevision,
 			"hasDecisionRevision":    s.HasDecisionRevision,

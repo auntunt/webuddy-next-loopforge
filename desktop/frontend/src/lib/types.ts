@@ -95,6 +95,8 @@ export interface RemoteSnapshot {
     title: string;
     status: string;
     priority: string;
+    repositoryId?: string;
+    repositoryIds?: string[];
     collabTopicId?: string;
   }>;
   reviews: Array<{

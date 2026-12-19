@@ -15,21 +15,23 @@ import (
 // EjectWakeRequest requests pulling an eject payload (if online) -> creating/reusing
 // a local worktree -> waking a Desktop IDE or TUI CLI.
 type EjectWakeRequest struct {
-	ReviewID   string `json:"reviewId,omitempty"`
-	SpaceID    string `json:"spaceId,omitempty"`
-	TicketID   string `json:"ticketId,omitempty"`
-	ProjectID  string `json:"projectId,omitempty"`
-	Branch     string `json:"branch,omitempty"`
-	BaseBranch string `json:"baseBranch,omitempty"`
-	CloneURL   string `json:"cloneUrl,omitempty"`
-	RepoPath   string `json:"repoPath,omitempty"`
-	Tool       string `json:"tool,omitempty"`
-	File       string `json:"file,omitempty"`
-	Line       int    `json:"line,omitempty"`
-	Prompt     string `json:"prompt,omitempty"`
-	ServerURL  string `json:"serverUrl,omitempty"`
-	InTerminal bool   `json:"inTerminal,omitempty"`
-	NoWake     bool   `json:"noWake,omitempty"`
+	ReviewID     string `json:"reviewId,omitempty"`
+	SpaceID      string `json:"spaceId,omitempty"`
+	TicketID     string `json:"ticketId,omitempty"`
+	ProjectID    string `json:"projectId,omitempty"`
+	RepositoryID string `json:"repositoryId,omitempty"`
+	RepoID       string `json:"repoId,omitempty"`
+	Branch       string `json:"branch,omitempty"`
+	BaseBranch   string `json:"baseBranch,omitempty"`
+	CloneURL     string `json:"cloneUrl,omitempty"`
+	RepoPath     string `json:"repoPath,omitempty"`
+	Tool         string `json:"tool,omitempty"`
+	File         string `json:"file,omitempty"`
+	Line         int    `json:"line,omitempty"`
+	Prompt       string `json:"prompt,omitempty"`
+	ServerURL    string `json:"serverUrl,omitempty"`
+	InTerminal   bool   `json:"inTerminal,omitempty"`
+	NoWake       bool   `json:"noWake,omitempty"`
 }
 
 // DoctorReport describes the local companion readiness and discovered tools.
@@ -242,8 +244,10 @@ func (s *Service) EjectAndWake(ctx context.Context, req EjectWakeRequest) (*Deep
 		}
 	}
 
+	targetRepoID := firstNonEmptyStr(req.RepositoryID, req.RepoID)
 	wtReq := EnsureWorktreeRequest{
 		ProjectID:  req.ProjectID,
+		RepoID:     targetRepoID,
 		TicketID:   req.TicketID,
 		ReviewID:   req.ReviewID,
 		SpaceID:    req.SpaceID,
@@ -256,6 +260,7 @@ func (s *Service) EjectAndWake(ctx context.Context, req EjectWakeRequest) (*Deep
 	if payload != nil {
 		wtReq.TicketID = firstNonEmptyStr(payload.TicketID, wtReq.TicketID)
 		wtReq.ProjectID = firstNonEmptyStr(payload.ProjectID, wtReq.ProjectID)
+		wtReq.RepoID = firstNonEmptyStr(payload.RepositoryID, wtReq.RepoID)
 		wtReq.ReviewID = firstNonEmptyStr(payload.LatestReviewID, wtReq.ReviewID)
 		wtReq.SpaceID = firstNonEmptyStr(payload.SpaceID, wtReq.SpaceID)
 		wtReq.Branch = firstNonEmptyStr(payload.Branch, wtReq.Branch)
@@ -269,24 +274,70 @@ func (s *Service) EjectAndWake(ctx context.Context, req EjectWakeRequest) (*Deep
 		wtReq.DiffPreview = payload.DiffPreview
 	}
 
-	// Best-effort match local repo from remote repository list when repoPath is not set locally.
-	if wtReq.RepoPath == "" && wtReq.ProjectID != "" && wtReq.CloneURL == "" {
-		if repos, err := client.ListRepositories(ctx); err == nil {
-			for _, rp := range repos {
-				if rp.ProjectID == wtReq.ProjectID {
-					wtReq.CloneURL = rp.CloneURL
-					wtReq.RepoName = rp.Name
-					wtReq.RepoID = rp.ID
-					if wtReq.RepoPath == "" {
-						wtReq.RepoPath = rp.LocalPath
+	// If caller ejected a remote issue without passing repositoryId directly, resolve it from the issue record.
+	if wtReq.RepoID == "" && wtReq.TicketID != "" && wtReq.RepoPath == "" && wtReq.CloneURL == "" {
+		if issues, err := client.ListIssues(ctx, wtReq.ProjectID); err == nil {
+			for _, iss := range issues {
+				if iss.ID == wtReq.TicketID {
+					if wtReq.ProjectID == "" {
+						wtReq.ProjectID = strings.TrimSpace(iss.ProjectID)
+					}
+					if rid := iss.EffectiveRepositoryID(); rid != "" {
+						wtReq.RepoID = rid
 					}
 					break
 				}
 			}
 		}
 	}
-	// Fallback to current working directory if it is a git repo and no repo mapping exists.
-	if wtReq.RepoPath == "" && wtReq.CloneURL == "" {
+
+	// Resolve exact target repository from remote repository list. Never silently grab repos[0]
+	// when a project has multiple repositories or an explicit repositoryId was requested.
+	allowCWDFallback := true
+	if wtReq.RepoPath == "" && wtReq.CloneURL == "" && (wtReq.RepoID != "" || wtReq.ProjectID != "") {
+		if repos, err := client.ListRepositories(ctx); err == nil {
+			if wtReq.RepoID != "" {
+				var matched *RepoItem
+				for i := range repos {
+					rp := &repos[i]
+					if rp.ID == wtReq.RepoID && (wtReq.ProjectID == "" || rp.ProjectID == "" || rp.ProjectID == wtReq.ProjectID) {
+						matched = rp
+						break
+					}
+				}
+				if matched != nil {
+					wtReq.CloneURL = matched.CloneURL
+					wtReq.RepoName = matched.Name
+					wtReq.RepoID = matched.ID
+					wtReq.RepoPath = matched.LocalPath
+				} else if cfg.ResolveRepoPath("", wtReq.RepoID, "", "") == "" {
+					return nil, fmt.Errorf("未找到任务指定的仓库 %s，已中止以避免检出同项目其他仓库", wtReq.RepoID)
+				}
+				allowCWDFallback = false
+			} else if wtReq.ProjectID != "" {
+				var projRepos []RepoItem
+				for _, rp := range repos {
+					if rp.ProjectID == wtReq.ProjectID {
+						projRepos = append(projRepos, rp)
+					}
+				}
+				if len(projRepos) == 1 {
+					rp := projRepos[0]
+					wtReq.CloneURL = rp.CloneURL
+					wtReq.RepoName = rp.Name
+					wtReq.RepoID = rp.ID
+					wtReq.RepoPath = rp.LocalPath
+				} else if len(projRepos) > 1 {
+					return nil, fmt.Errorf("项目 %s 关联了 %d 个仓库，当前任务未明确指定目标仓库，请先指定仓库后再检出", wtReq.ProjectID, len(projRepos))
+				}
+			}
+		} else if wtReq.RepoID != "" {
+			allowCWDFallback = false
+		}
+	}
+	// Fallback to current working directory only when no explicit repository target was set
+	// and no remote repository mapping exists.
+	if allowCWDFallback && wtReq.RepoPath == "" && wtReq.CloneURL == "" {
 		if cwd, err := os.Getwd(); err == nil {
 			if _, statErr := os.Stat(filepath.Join(cwd, ".git")); statErr == nil {
 				wtReq.RepoPath = cwd

@@ -23,6 +23,7 @@ import (
 type WorktreeEntry struct {
 	ID           string `json:"id"`
 	ProjectID    string `json:"projectId,omitempty"`
+	RepoID       string `json:"repoId,omitempty"`
 	TicketID     string `json:"ticketId,omitempty"`
 	ReviewID     string `json:"reviewId,omitempty"`
 	SpaceID      string `json:"spaceId,omitempty"`
@@ -276,12 +277,13 @@ func (m *WorktreeManager) EnsureWorktree(ctx context.Context, req EnsureWorktree
 		}
 	}
 	createdAt := now
-	var prevPID, prevTicket, prevReview, prevSpace, prevTitle, prevClone, prevBase string
+	var prevPID, prevRepoID, prevTicket, prevReview, prevSpace, prevTitle, prevClone, prevBase string
 	if prevMatch != nil {
 		if prevMatch.CreatedAt != "" {
 			createdAt = prevMatch.CreatedAt
 		}
 		prevPID = prevMatch.ProjectID
+		prevRepoID = prevMatch.RepoID
 		prevTicket = prevMatch.TicketID
 		prevReview = prevMatch.ReviewID
 		prevSpace = prevMatch.SpaceID
@@ -292,6 +294,7 @@ func (m *WorktreeManager) EnsureWorktree(ctx context.Context, req EnsureWorktree
 	entry := WorktreeEntry{
 		ID:           entryID,
 		ProjectID:    firstNonEmptyStr(req.ProjectID, prevPID),
+		RepoID:       firstNonEmptyStr(req.RepoID, prevRepoID),
 		TicketID:     firstNonEmptyStr(req.TicketID, prevTicket),
 		ReviewID:     firstNonEmptyStr(req.ReviewID, prevReview),
 		SpaceID:      firstNonEmptyStr(req.SpaceID, prevSpace),
@@ -1051,6 +1054,17 @@ func isUnderDir(child, parent string) bool {
 		return false
 	}
 	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+func actualRepoOrigin(ctx context.Context, repoDir string) string {
+	if strings.TrimSpace(repoDir) == "" {
+		return ""
+	}
+	out, err := gitOutput(ctx, repoDir, "config", "--get", "remote.origin.url")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(out)
 }
 
 func verifyRepoOriginIfConfigured(ctx context.Context, repoDir, expectedCloneURL string, requireOrigin bool) error {

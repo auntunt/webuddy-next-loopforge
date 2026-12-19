@@ -2407,6 +2407,7 @@ func (h *collabHandlers) dispatchTopic(c *gin.Context) {
 			"round":               fresh.ActiveRound,
 			"runId":               run.ID,
 			"linkedIssueId":       fresh.LinkedIssueID,
+			"repositoryId":        fresh.RepositoryID,
 		}
 		if reopenExtra != "" {
 			metaMap["reopenReason"] = reopenExtra
@@ -2741,6 +2742,7 @@ func (h *collabHandlers) followUpTopic(c *gin.Context) {
 			"hasVerifyCmd":        true,
 			"maxAttempts":         fresh.MaxAttempts,
 			"maxDurationSec":      fresh.MaxDurationSec,
+			"repositoryId":        fresh.RepositoryID,
 		}
 		if followReopenExtra != "" {
 			cmdMetaMap["reopenReason"] = followReopenExtra
@@ -3021,6 +3023,7 @@ func (h *collabHandlers) replyQuestion(c *gin.Context) {
 			"prompt":              q.Prompt,
 			"verifyCmd":           fresh.VerifyCmd,
 			"hasVerifyCmd":        true,
+			"repositoryId":        fresh.RepositoryID,
 		}
 		if replyReopenExtra != "" {
 			cmdMetaMap["reopenReason"] = replyReopenExtra
@@ -3056,11 +3059,19 @@ func (h *collabHandlers) replyQuestion(c *gin.Context) {
 		if err != nil {
 			return err
 		}
-		if budgetErr != nil && hasLatestRun {
-			latestRun.Status = "waiting_rule_fix"
-			latestRun.Verdict = "waiting_rule_fix"
-			latestRun.LastError = cmdRejectReason
-			_, _ = tx.UpdateCollabDispatchRun(latestRun)
+		if hasLatestRun {
+			if budgetErr != nil {
+				latestRun.Status = "waiting_rule_fix"
+				latestRun.Verdict = "waiting_rule_fix"
+				latestRun.LastError = cmdRejectReason
+				_, _ = tx.UpdateCollabDispatchRun(latestRun)
+			} else if latestRun.Status == "waiting_human" {
+				nextSt := nextQueuedRunStatus(tx, fresh.ExecutorDeviceID)
+				latestRun.Status = nextSt
+				latestRun.Verdict = nextSt
+				latestRun.LastError = ""
+				_, _ = tx.UpdateCollabDispatchRun(latestRun)
+			}
 		}
 		question = q
 		updatedTopic = fresh
@@ -4082,6 +4093,10 @@ type loopEventInput struct {
 	DeliverableIssues      []string                  `json:"deliverableIssues"`
 	TargetEnv              string                    `json:"targetEnv"`
 	RequiredTargetEnv      string                    `json:"requiredTargetEnv"`
+	RepositoryID           string                    `json:"repositoryId"`
+	RepoOrigin             string                    `json:"repoOrigin"`
+	Branch                 string                    `json:"branch"`
+	ExpectedBranch         string                    `json:"expectedBranch"`
 	Summary                string                    `json:"summary"`
 	Detail                 string                    `json:"detail"`
 	Error                  string                    `json:"error"`
@@ -4448,6 +4463,10 @@ func (h *collabHandlers) ingestLoopEvent(c *gin.Context) {
 					LeaseID:               in.LeaseID,
 					Round:                 round,
 					EventID:               in.EventID,
+					RepositoryID:          strings.TrimSpace(in.RepositoryID),
+					RepoOrigin:            strings.TrimSpace(in.RepoOrigin),
+					Branch:                strings.TrimSpace(in.Branch),
+					ExpectedBranch:        strings.TrimSpace(in.ExpectedBranch),
 					ContextVersion:        adoptedCV,
 					DecisionRevision:      adoptedDecRev,
 					HasDecisionRevision:   hasDecRev,
@@ -4471,6 +4490,12 @@ func (h *collabHandlers) ingestLoopEvent(c *gin.Context) {
 					SupersedesCandidateID: prevActiveCand.ID,
 					CreatedBy:             nonEmptyStr(in.Tool, actor),
 					CreatedAt:             time.Now().UTC(),
+				}
+				if provErr := h.deliveryProvenanceMismatchReason(tx, fresh, cand); provErr != "" {
+					cand.DeliverableIssues = appendUniqueFold(cand.DeliverableIssues, provErr)
+					cand.EvidenceComplete = false
+					cand.VerificationStatus = domain.VerificationFailed
+					evidenceComplete = false
 				}
 				roundStartMeta := ""
 				if round > 0 {
@@ -4525,6 +4550,7 @@ func (h *collabHandlers) ingestLoopEvent(c *gin.Context) {
 								"hasVerifyCmd":        true,
 								"maxAttempts":         fresh.MaxAttempts,
 								"maxDurationSec":      fresh.MaxDurationSec,
+								"repositoryId":        fresh.RepositoryID,
 								"reverifyFor":         cand.ID,
 							}
 							if reverifyExtra != "" {

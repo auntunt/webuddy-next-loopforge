@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
+	"regexp"
 	"strings"
 	"time"
 
@@ -363,6 +365,9 @@ func (h *collabHandlers) recordAcceptance(c *gin.Context) {
 				missing := missingLoopEvidence(v)
 				return &deliveryError{status: 422, code: "evidence_incomplete", message: "本轮交付证据尚未齐全，缺少：" + strings.Join(missing, "、") + "，请补齐后再验收", extra: map[string]any{"missing": missing}}
 			}
+			if reason := h.deliveryProvenanceMismatchReason(tx, fresh, v); reason != "" {
+				return &deliveryError{status: 409, code: "candidate_stale", message: reason}
+			}
 			if reason := h.ruleDriftReason(fresh, v); reason != "" {
 				return &deliveryError{status: 409, code: "candidate_stale", message: reason}
 			}
@@ -647,6 +652,14 @@ func (h *collabHandlers) buildUnifiedDeliverySheet(t domain.CollabTopic, entries
 				v.NeedsReverify = true
 				v.ReverifyReason = reason
 			}
+			if reason := h.deliveryProvenanceMismatchReason(h.repo, t, v.DeliveryCandidate); reason != "" {
+				v.Stale = true
+				v.NeedsReverify = true
+				v.EvidenceComplete = false
+				if v.ReverifyReason == "" {
+					v.ReverifyReason = reason
+				}
+			}
 			if reason, incompleteMandatory := h.ruleDriftReasonDetailed(t, v.DeliveryCandidate); reason != "" {
 				v.Stale = true
 				v.NeedsReverify = true
@@ -716,6 +729,75 @@ func missingLoopEvidence(v domain.DeliveryCandidate) []string {
 		missing = append(missing, "完整验证证据")
 	}
 	return missing
+}
+
+var provenanceSCPGitURLRe = regexp.MustCompile(`^(?:([^@/\s]+)@)?([^:/\s]+):(.+)$`)
+
+func normalizeRepoOriginForProvenance(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if !strings.Contains(s, "://") {
+		if m := provenanceSCPGitURLRe.FindStringSubmatch(s); len(m) == 4 {
+			host := strings.ToLower(strings.TrimSpace(m[2]))
+			p := "/" + strings.TrimLeft(strings.TrimSpace(m[3]), "/")
+			p = strings.TrimSuffix(strings.TrimRight(p, "/"), ".git")
+			return "ssh://" + host + p
+		}
+		return strings.TrimSuffix(strings.TrimRight(s, "/"), ".git")
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return strings.TrimSuffix(strings.TrimRight(s, "/"), ".git")
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	host := strings.ToLower(strings.TrimSpace(u.Host))
+	p := strings.TrimSuffix(strings.TrimRight(u.Path, "/"), ".git")
+	if scheme == "file" {
+		if host != "" && host != "localhost" {
+			p = "/" + host + p
+		}
+		return "file://" + p
+	}
+	return scheme + "://" + host + p
+}
+
+func isNetworkRepoOrigin(norm string) bool {
+	return strings.HasPrefix(norm, "http://") || strings.HasPrefix(norm, "https://") || strings.HasPrefix(norm, "ssh://")
+}
+
+func (h *collabHandlers) deliveryProvenanceMismatchReason(store *repo.Store, t domain.CollabTopic, v domain.DeliveryCandidate) string {
+	wantRepoID := strings.TrimSpace(t.RepositoryID)
+	gotRepoID := strings.TrimSpace(v.RepositoryID)
+	if wantRepoID != "" && gotRepoID != "" && gotRepoID != wantRepoID {
+		return fmt.Sprintf("本轮交付来自仓库 %s，与议题指定仓库 %s 不一致，不能验收，请切回正确仓库重新执行", gotRepoID, wantRepoID)
+	}
+	if wantRepoID != "" && store != nil && strings.TrimSpace(v.RepoOrigin) != "" {
+		gotOrigin := normalizeRepoOriginForProvenance(v.RepoOrigin)
+		if expRepo, ok := store.Repository(wantRepoID); ok && strings.TrimSpace(expRepo.CloneURL) != "" {
+			wantOrigin := normalizeRepoOriginForProvenance(expRepo.CloneURL)
+			if wantOrigin != "" && gotOrigin != "" && wantOrigin != gotOrigin && isNetworkRepoOrigin(gotOrigin) && isNetworkRepoOrigin(wantOrigin) {
+				return fmt.Sprintf("本轮交付仓库来源（%s）与议题指定仓库 %s（%s）不一致，不能验收，请切回正确仓库重新执行", gotOrigin, wantRepoID, wantOrigin)
+			}
+		}
+		if gotOrigin != "" && strings.TrimSpace(t.ProjectID) != "" {
+			for _, other := range store.Repositories() {
+				if other.ProjectID != t.ProjectID || other.ID == wantRepoID || strings.TrimSpace(other.CloneURL) == "" {
+					continue
+				}
+				if normalizeRepoOriginForProvenance(other.CloneURL) == gotOrigin {
+					return fmt.Sprintf("本轮交付来自同项目其他仓库 %s（%s），与议题指定仓库 %s 不一致，不能验收", other.ID, gotOrigin, wantRepoID)
+				}
+			}
+		}
+	}
+	wantBranch := strings.TrimSpace(v.ExpectedBranch)
+	gotBranch := strings.TrimSpace(v.Branch)
+	if wantBranch != "" && gotBranch != "" && gotBranch != wantBranch {
+		return fmt.Sprintf("本轮交付来自工作分支 %s，与要求分支 %s 不一致，不能验收，请切回正确分支重新执行", gotBranch, wantBranch)
+	}
+	return ""
 }
 
 func (h *collabHandlers) ruleDriftReason(t domain.CollabTopic, v domain.DeliveryCandidate) string {
