@@ -117,13 +117,21 @@ test('P0-01: peer sees initiator wait copy; force takeover sends handoffId/expec
   ui.detail = {
     topic: {id: 'ct_1', projectId: 'proj-p', title: '双人换机', status: 'active', activeRound: 2, docMarkdown: '', executorDeviceId: 'dev_bak'},
     entries: [], sources: [], rules: [], availableDevices: [], canHandoff: true, canUndoHandoff: true,
-    handoffStopState: 'stop_unconfirmed', handoffId: 'cmd_cancel_1', handoffInitiatedBy: '甲',
-    run: {id: 'r1', status: 'stop_unconfirmed', targetDevice: 'dev_bak', round: 2},
+    handoffStopState: 'stopping', handoffId: 'cmd_cancel_1', handoffInitiatedBy: '甲',
+    run: {id: 'r1', status: 'stopping_old_device', targetDevice: 'dev_bak', round: 2},
   };
   ctx.collabRender();
-  const picker = nodes.get('#ctDevicePicker');
-  assert.match(picker.innerHTML, /甲 已发起转交，正在等原电脑停止，无需操作/);
   assert.match(nodes.get('#ctProgress').innerHTML, /甲 已发起转交，正在等原电脑停止，无需操作/);
+
+  ui.detail.handoffStopState = 'stop_unconfirmed';
+  ui.detail.run.status = 'stop_unconfirmed';
+  ctx.collabRender();
+  const picker = nodes.get('#ctDevicePicker');
+  assert.match(picker.innerHTML, /甲 已发起转交，暂未确认原电脑停止/);
+  assert.match(nodes.get('#ctProgress').innerHTML, /甲 已发起转交，暂未确认原电脑停止/);
+  assert.doesNotMatch(nodes.get('#ctProgress').innerHTML, /需要你补充/);
+  assert.doesNotMatch(nodes.get('#ctProgress').innerHTML, /无需操作/);
+  assert.doesNotMatch(nodes.get('#ctProgress').innerHTML, /确认接管/);
   await picker.querySelector('#ctForceTakeover').onclick();
   const forceCall = calls.find(c => c.method === 'POST' && c.url.endsWith('/handoff'));
   assert.equal(forceCall.body.handoffId, 'cmd_cancel_1');

@@ -344,6 +344,24 @@ function collabDraftHasUnavailableTarget(d) {
   const tp = collabDraftExplicitTarget(d);
   return !!tp && !collabValidProject(tp);
 }
+function collabDraftNeedsExplicitRetargetMode(d) {
+  if (!d) return false;
+  if (collabDraftHasUnavailableTarget(d)) return true;
+  if (d.retargetActive === true) return true;
+  const pending = String(d.pendingRetargetProjectId || '').trim();
+  const orig = collabDraftExplicitTarget(d);
+  return !!pending && pending !== orig;
+}
+function collabRetargetNoticeText(origLabel, origUnavailable, selectedProj) {
+  if (selectedProj?.name) {
+    return origUnavailable
+      ? `原项目（${origLabel}）已不可用，草稿已保留；已选定目标项目「${selectedProj.name}」，提交后将共享给 ${selectedProj.name} 的成员。`
+      : `原项目（${origLabel}）曾发生状态变更，草稿已保留；当前已选定目标项目「${selectedProj.name}」，提交后将共享给 ${selectedProj.name} 的成员。`;
+  }
+  return origUnavailable
+    ? `原项目（${origLabel}）已不可用，草稿已保留（不会自动改投到其他项目）。重新明确选择目标项目前不可发布。`
+    : `你已撤回或更改原项目（${origLabel}）的发布目标，草稿已保留（不会自动发回原项目）。重新明确选择目标项目前不可发布。`;
+}
 function collabNormalizeHomeDraftEntry(raw, fallbackKey = '') {
   if (!raw || typeof raw !== 'object') return null;
   const isBackup = raw.isBackup === true || collabIsBackupDraftKey(fallbackKey);
@@ -372,6 +390,7 @@ function collabNormalizeHomeDraftEntry(raw, fallbackKey = '') {
     projectId,
     targetProjectId,
     pendingRetargetProjectId: String(raw.pendingRetargetProjectId || '').trim(),
+    retargetActive: raw.retargetActive === true,
     targetProjectName: String(raw.targetProjectName || '').trim(),
     hasSkippedAttachments: !!raw.hasSkippedAttachments,
     workbenchTransferId: String(raw.workbenchTransferId || '').trim(),
@@ -561,7 +580,7 @@ function collabReadHomeDraftEntry(projectId) {
 function collabReadHomeDraft(projectId) {
   return collabReadHomeDraftEntry(projectId)?.draft || null;
 }
-function collabOtherHomeDraftProjects(currentProjectId, activeStorageKey = '') {
+function collabOtherHomeDraftEntries(currentProjectId, activeStorageKey = '') {
   const store = collabReadHomeDraftStore();
   const curKey = activeStorageKey || collabHomeDraftProjectKey(currentProjectId);
   const projs = collabProjects();
@@ -569,9 +588,12 @@ function collabOtherHomeDraftProjects(currentProjectId, activeStorageKey = '') {
   for (const [k, d] of Object.entries(store.byProject)) {
     if (collabIsBackupDraftKey(k) || d?.isBackup) continue;
     if (k === '__unassigned__' && projs.length === 1 && curKey === collabHomeDraftProjectKey(projs[0].id) && (!d?.targetProjectId || d.targetProjectId === projs[0].id)) continue;
-    if (k !== curKey && d) out.push(d);
+    if (k !== curKey && d) out.push({storageKey: k, draft: d});
   }
   return out;
+}
+function collabOtherHomeDraftProjects(currentProjectId, activeStorageKey = '') {
+  return collabOtherHomeDraftEntries(currentProjectId, activeStorageKey).map(x => x.draft);
 }
 function collabRestoreBackupDraft(primaryKey, backupKey) {
   const store = collabReadHomeDraftStore();
@@ -673,6 +695,7 @@ function collabStageHomeDraft(draft) {
     projectId: storedPid,
     targetProjectId: targetPid,
     pendingRetargetProjectId: String(draft?.pendingRetargetProjectId || '').trim(),
+    retargetActive: draft?.retargetActive !== undefined ? !!draft.retargetActive : !!(preserveId && prev?.retargetActive),
     targetProjectName,
     hasSkippedAttachments: !!draft?.hasSkippedAttachments,
     workbenchTransferId: wbTransferId || (preserveId ? String(prev?.workbenchTransferId || '') : ''),
@@ -1409,6 +1432,15 @@ async function collabSave(t) {
     delete docDrafts[t.id].editedAfterConflict;
     delete docDrafts[t.id].conflictSeenVersion;
   }
+  const prevTopicSnap = {
+    repositoryId: String(t.repositoryId || ''),
+    baseBranch: String(t.baseBranch || ''),
+    headCommitSha: String(t.headCommitSha || ''),
+    docMarkdown: String(t.docMarkdown || ''),
+    acceptanceCriteria: String(t.acceptanceCriteria || ''),
+    verifyCmd: String(t.verifyCmd || ''),
+    contextVersion: Number(t.contextVersion || 0),
+  };
   collabPersist();
   collabApplyTopicSnapshot(t, normSaved);
   const row = collabUI.topics.find(x => x.id === t.id);
@@ -1417,6 +1449,22 @@ async function collabSave(t) {
     collabApplyTopicSnapshot(collabUI.detail.topic, normSaved);
     collabUI.detail.remoteConflict = null;
     collabUI.detail._lastSavedTopic = normSaved;
+    const execTargetChanged =
+      String(normSaved.repositoryId || '') !== prevTopicSnap.repositoryId ||
+      String(normSaved.baseBranch || '') !== prevTopicSnap.baseBranch ||
+      String(normSaved.headCommitSha || '') !== prevTopicSnap.headCommitSha ||
+      String(normSaved.docMarkdown || '') !== prevTopicSnap.docMarkdown ||
+      String(normSaved.acceptanceCriteria || '') !== prevTopicSnap.acceptanceCriteria ||
+      String(normSaved.verifyCmd || '') !== prevTopicSnap.verifyCmd ||
+      (normSaved.contextVersion > 0 && normSaved.contextVersion !== prevTopicSnap.contextVersion);
+    const curCand = collabUI.detail.sheet?.currentCandidate;
+    if (execTargetChanged && curCand && curCand.latestStage !== 'business_accepted') {
+      curCand.stale = true;
+      curCand.needsReverify = true;
+      if (!curCand.reverifyReason) {
+        curCand.reverifyReason = '议题要求或执行目标已更新，旧候选暂不可验收，正在刷新交付状态';
+      }
+    }
   }
   return normSaved;
 }
@@ -1639,7 +1687,7 @@ async function collabRefreshTopicList(silent = true) {
       const prevScroll = Number(nav.scrollTop || 0);
       const selectedId = collabUI.detail?.topic?.id;
       const esc = escapeHTML;
-      nav.innerHTML = list.map(topic => `<button class="ct-topic ${topic.id === selectedId ? 'selected' : ''}" data-topic="${esc(topic.id)}"><strong>${esc(topic.title)}<span class="ct-topic-chip" data-topic-badge="${esc(topic.id)}" hidden></span></strong><span>${esc(({draft:'待开始',active:'进行中',resolved:'已解决'})[topic.status] || topic.status)} · ${topic.sourceCount} 素材 · ${topic.auditCount} 评审</span></button>`).join('') || '<p>暂无协作议题</p>';
+      nav.innerHTML = list.map(topic => `<button class="ct-topic ${topic.id === selectedId ? 'selected' : ''}" data-topic="${esc(topic.id)}"><strong>${esc(topic.title)}<span class="ct-topic-chip" data-topic-badge="${esc(topic.id)}" hidden></span></strong><span data-topic-meta>${esc(({draft:'待开始',active:'进行中',resolved:'已解决'})[topic.status] || topic.status)} · ${topic.sourceCount} 素材 · ${topic.auditCount} 评审</span></button>`).join('') || '<p>暂无协作议题</p>';
       nav.querySelectorAll?.('[data-topic]')?.forEach?.(button => {
         button.onclick = collabAction(() => collabSelect(button.dataset.topic));
       });
@@ -1954,10 +2002,17 @@ function collabRenderInbox() {
   const esc = escapeHTML;
   const renderItem = it => {
     const label = collabInboxCatLabels[it.category] || '待处理';
-    const meta = [it.projectName, it.versionLabel, it.assigneeName ? '责任人：' + it.assigneeName : ''].filter(Boolean).join(' · ');
+    const rawHeadline = String(it.headline || '');
+    const cleanHeadline = it.assigneeName
+      ? rawHeadline.replace(/\s*·\s*责任人：[^·\n]+$/, '').trim()
+      : rawHeadline;
+    const personPart = it.acceptedBy
+      ? `签收人：${it.acceptedBy}`
+      : (it.assigneeName ? `责任人：${it.assigneeName}` : '');
+    const meta = [it.projectName, it.versionLabel, personPart].filter(Boolean).join(' · ');
     return `<button type="button" class="ct-inbox-item" data-inbox-topic="${esc(it.topicId)}" data-inbox-focus="${esc(it.focus || '')}">
       <strong>${esc(label)} · ${esc(it.title || it.topicId)}</strong>
-      <span class="ct-inbox-line">${esc(it.headline || '')}</span>
+      <span class="ct-inbox-line">${esc(cleanHeadline)}</span>
       ${meta ? `<span class="ct-inbox-meta">${esc(meta)}</span>` : ''}
     </button>`;
   };
@@ -1983,11 +2038,22 @@ function collabCreateNoticeHTML(notice) {
 function collabRender() {
   const root = $('#collabRoot'), d = collabUI.detail, t = d?.topic;
   const curPid = collabUI.projectId || '';
-  const directEntry = collabReadHomeDraftEntry(curPid);
-  const orphanedEntry = !directEntry ? collabReadUnavailableTargetDraft() : null;
-  const activeEntry = directEntry || orphanedEntry;
+  const draftStore = collabReadHomeDraftStore();
+  let focusedEntry = null;
+  if (collabUI.focusedDraftKey) {
+    const fd = draftStore.byProject[collabUI.focusedDraftKey];
+    if (fd && !fd.isBackup) {
+      focusedEntry = {storageKey: collabUI.focusedDraftKey, draft: fd};
+    } else {
+      collabUI.focusedDraftKey = '';
+    }
+  }
+  const directEntry = focusedEntry ? null : collabReadHomeDraftEntry(curPid);
+  const orphanedEntry = (!focusedEntry && !directEntry) ? collabReadUnavailableTargetDraft() : null;
+  const activeEntry = focusedEntry || directEntry || orphanedEntry;
   const homeDraft = activeEntry ? activeEntry.draft : null;
-  const isOrphanedDraft = !!homeDraft && collabDraftHasUnavailableTarget(homeDraft);
+  const isUnavailableTargetDraft = !!homeDraft && collabDraftHasUnavailableTarget(homeDraft);
+  const isOrphanedDraft = !!homeDraft && collabDraftNeedsExplicitRetargetMode(homeDraft);
   const curDraftId = homeDraft?.draftId || '';
   const curDraftProjKey = activeEntry ? activeEntry.storageKey : collabHomeDraftProjectKey(curPid);
   const prevForm = $('#ctNew');
@@ -2005,30 +2071,39 @@ function collabRender() {
   const metrics = t ? collabParseMetrics(t.metricsJson) : [];
   const projects = state.data?.projects || [];
   const hasSelectedProjOpt = !collabUI.projectId || projects.some(p => p.id === collabUI.projectId);
-  const showExplicitProjPicker = (!collabUI.projectId && projects.length > 1) || isOrphanedDraft;
+  const focusedDifferentProject = !!focusedEntry && activeEntry.storageKey !== '__unassigned__' && activeEntry.storageKey !== curPid && collabValidProject(activeEntry.storageKey);
+  const showExplicitProjPicker = (!collabUI.projectId && projects.length > 1) || isOrphanedDraft || focusedDifferentProject;
   const selectedNewProj = isOrphanedDraft
     ? (collabValidProject(homeDraft?.pendingRetargetProjectId) ? homeDraft.pendingRetargetProjectId : '')
-    : (!collabUI.projectId && projects.length > 1
-      ? (collabValidProject(prevNewProj) ? prevNewProj : (collabValidProject(homeDraft?.pendingRetargetProjectId) ? homeDraft.pendingRetargetProjectId : (collabValidProject(homeDraft?.targetProjectId) ? homeDraft.targetProjectId : (collabValidProject(homeDraft?.projectId) ? homeDraft.projectId : ''))))
-      : '');
+    : (focusedDifferentProject
+      ? (collabValidProject(prevNewProj) ? prevNewProj : activeEntry.storageKey)
+      : (!collabUI.projectId && projects.length > 1
+        ? (collabValidProject(prevNewProj) ? prevNewProj : (collabValidProject(homeDraft?.pendingRetargetProjectId) ? homeDraft.pendingRetargetProjectId : (collabValidProject(homeDraft?.targetProjectId) ? homeDraft.targetProjectId : (collabValidProject(homeDraft?.projectId) ? homeDraft.projectId : ''))))
+        : ''));
   const needsExplicitRetarget = isOrphanedDraft && !selectedNewProj;
   const origUnavailableLabel = isOrphanedDraft
-    ? (homeDraft?.targetProjectName || homeDraft?.targetProjectId || homeDraft?.projectId || '原项目')
+    ? (projects.find(p => p.id === collabDraftExplicitTarget(homeDraft))?.name || homeDraft?.targetProjectName || homeDraft?.targetProjectId || homeDraft?.projectId || '原项目')
     : '';
   const targetCreatePid = showExplicitProjPicker
     ? (collabValidProject(selectedNewProj) ? selectedNewProj : '')
     : (collabUI.projectId || (projects.length === 1 ? projects[0].id : ''));
   const targetCreateProj = projects.find(p => p.id === targetCreatePid);
   const topicProjName = t?.projectId ? (projects.find(p => p.id === t.projectId)?.name || t.projectId) : '';
-  const otherDrafts = collabOtherHomeDraftProjects(curPid, curDraftProjKey);
-  const otherDraftNames = otherDrafts.map(od => projects.find(p => p.id === od.projectId)?.name || od.targetProjectName || od.projectId || '未分配项目').join('、');
-  const backupDrafts = collabFindBackupDraftEntries(collabReadHomeDraftStore(), curDraftProjKey);
+  const otherDraftEntries = collabOtherHomeDraftEntries(curPid, curDraftProjKey);
+  const otherDraftNames = otherDraftEntries.map(({draft: od}) => projects.find(p => p.id === od.projectId)?.name || od.targetProjectName || od.projectId || '未分配项目').join('、');
+  const backupDrafts = collabFindBackupDraftEntries(draftStore, curDraftProjKey);
+  const isCreateSubmitting = !!collabUI.createSubmitting;
   const createBtnLabel = collabUI.projectSwitching
     ? '正在切换项目...'
-    : needsExplicitRetarget
-      ? '请重新选择目标项目'
-      : (targetCreateProj?.name ? `在 ${targetCreateProj.name} 创建并共享` : '+ 新建协作议题');
+    : isCreateSubmitting
+      ? '正在创建，请稍候...'
+      : needsExplicitRetarget
+        ? '请重新选择目标项目'
+        : (targetCreateProj?.name ? `在 ${targetCreateProj.name} 创建并共享` : '+ 新建协作议题');
   const createNotice = collabGetCreateNotice(curDraftProjKey);
+  const retargetNoticeText = isOrphanedDraft
+    ? collabRetargetNoticeText(origUnavailableLabel, isUnavailableTargetDraft, targetCreateProj)
+    : '';
   if (!collabUI.topicsToggled && typeof window !== 'undefined' && window.innerWidth > 0 && window.innerWidth <= 700 && t) {
     collabUI.topicsCollapsed = true;
   }
@@ -2037,7 +2112,7 @@ function collabRender() {
     <div id="ctInbox" class="ct-inbox" hidden></div>
     <button type="button" id="ctTopicsToggle" class="ct-topics-toggle" aria-expanded="${collabUI.topicsCollapsed ? 'false' : 'true'}"><span>议题列表（${collabUI.topics.length}）</span><span>${collabUI.topicsCollapsed ? '展开' : '收起'}</span></button>
     <div class="ct-topics-nav-wrap ${collabUI.topicsCollapsed ? 'collapsed' : ''}" id="ctTopicsNavWrap"><nav aria-label="协作议题">${collabUI.projectSwitching ? '<p class="ct-muted">正在加载项目议题...</p>' : (collabUI.topics.map(topic => `<button class="ct-topic ${topic.id === t?.id ? 'selected' : ''}" data-topic="${esc(topic.id)}"><strong>${esc(topic.title)}<span class="ct-topic-chip" data-topic-badge="${esc(topic.id)}" hidden></span></strong><span data-topic-meta>${esc(({draft:'待开始',active:'进行中',resolved:'已解决'})[topic.status] || topic.status)} · ${topic.sourceCount} 素材 · ${topic.auditCount} 评审</span></button>`).join('') || '<p>暂无协作议题</p>')}</nav></div>
-    ${collabUI.loadError ? '' : `<form id="ctNew"><label>议题标题<input name="title" required placeholder="新议题标题"></label>${isOrphanedDraft ? `<div class="ct-muted" data-unavailable-target-notice style="font-size:12px;color:#b45309">原项目（${esc(origUnavailableLabel)}）已不可用，草稿已保留（不会自动改投到其他项目）。重新明确选择目标项目前不可发布。</div>` : ''}${homeDraft ? `<div class="ct-muted" data-home-draft-notice style="font-size:12px">私有草稿（提交前仅本人可见，不会自动发布给团队）</div><label>需求正文草稿<textarea id="ctNewBody" name="docMarkdown" rows="3" placeholder="输入需求说明（提交创建后写入 doc.md）">${esc(prevNewBody !== undefined ? prevNewBody : (homeDraft.text || ''))}</textarea></label>${homeDraft.hasSkippedAttachments ? '<div class="ct-muted" style="font-size:12px">工作台未发送的附件未自动共享；创建后可在右侧「源头素材箱」手动上传。</div>' : ''}` : ''}${showExplicitProjPicker ? `<label>所属项目<select name="projectId" id="ctNewProject"><option value="">${isOrphanedDraft ? '请选择新目标项目（必选）' : '请选择项目（必选）'}</option>${collabProjects().map(p => `<option value="${esc(p.id)}" ${selectedNewProj === p.id ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select></label>` : ''}<div class="ct-muted" data-create-error-notice style="font-size:12px;color:${createNotice?.kind === 'created_list_stale' ? '#15803d' : '#b45309'};margin-top:4px" ${createNotice ? '' : 'hidden'}>${collabCreateNoticeHTML(createNotice)}</div><div class="ct-card-actions" style="margin-top:6px"><button type="submit" ${(collabUI.projectSwitching || needsExplicitRetarget) ? 'disabled' : ''}>${esc(createBtnLabel)}</button>${homeDraft ? '<button type="button" id="ctClearHomeDraft">清除草稿</button>' : ''}${backupDrafts.length ? `<button type="button" id="ctRestoreBackupDraft" data-backup-key="${esc(backupDrafts[0].storageKey)}">恢复上次草稿</button>` : ''}</div><div class="ct-muted" style="font-size:12px;margin-top:4px">项目成员可见，创建后可再安排处理</div>${otherDrafts.length ? `<div class="ct-muted" data-other-drafts-hint style="font-size:11px;margin-top:4px">已保留其他项目的私有草稿（${esc(otherDraftNames)}），切回对应项目可继续编辑</div>` : ''}</form>`}</aside>
+    ${collabUI.loadError ? '' : `<form id="ctNew"><label>议题标题<input name="title" required placeholder="新议题标题"></label>${isOrphanedDraft ? `<div class="ct-muted" data-unavailable-target-notice style="font-size:12px;color:${targetCreateProj ? '#1d4ed8' : '#b45309'}">${esc(retargetNoticeText)}</div>` : ''}${homeDraft ? `<div class="ct-muted" data-home-draft-notice style="font-size:12px">私有草稿（提交前仅本人可见，不会自动发布给团队）</div><label>需求正文草稿<textarea id="ctNewBody" name="docMarkdown" rows="3" placeholder="输入需求说明（提交创建后写入 doc.md）">${esc(prevNewBody !== undefined ? prevNewBody : (homeDraft.text || ''))}</textarea></label>${homeDraft.hasSkippedAttachments ? '<div class="ct-muted" style="font-size:12px">工作台未发送的附件未自动共享；创建后可在右侧「源头素材箱」手动上传。</div>' : ''}` : ''}${showExplicitProjPicker ? `<label>所属项目<select name="projectId" id="ctNewProject"><option value="">${isOrphanedDraft ? '请选择新目标项目（必选）' : '请选择项目（必选）'}</option>${collabProjects().map(p => `<option value="${esc(p.id)}" ${selectedNewProj === p.id ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select></label>` : ''}<div class="ct-muted" data-create-error-notice style="font-size:12px;color:${createNotice?.kind === 'created_list_stale' ? '#15803d' : '#b45309'};margin-top:4px" ${createNotice ? '' : 'hidden'}>${collabCreateNoticeHTML(createNotice)}</div><div class="ct-card-actions" style="margin-top:6px"><button type="submit" ${(collabUI.projectSwitching || isCreateSubmitting || needsExplicitRetarget) ? 'disabled' : ''}>${esc(createBtnLabel)}</button>${homeDraft ? '<button type="button" id="ctClearHomeDraft">清除草稿</button>' : ''}${backupDrafts.length ? `<button type="button" id="ctRestoreBackupDraft" data-backup-key="${esc(backupDrafts[0].storageKey)}">恢复上次草稿</button>` : ''}</div><div class="ct-muted" style="font-size:12px;margin-top:4px">项目成员可见，创建后可再安排处理</div>${otherDraftEntries.length ? `<div class="ct-muted" data-other-drafts-hint style="font-size:11px;margin-top:4px">已保留其他项目的私有草稿（${esc(otherDraftNames)}），切回对应项目或点击下方入口可继续编辑</div><div class="ct-card-actions" data-other-drafts-switch style="margin-top:4px;flex-wrap:wrap">${otherDraftEntries.map(({storageKey: odKey, draft: od}) => { const odUnavail = collabDraftHasUnavailableTarget(od); const odName = projects.find(p => p.id === od.projectId)?.name || od.targetProjectName || od.projectId || '未分配项目'; return `<button type="button" data-open-other-draft="${esc(odKey)}">打开 ${esc(odName)} 草稿${odUnavail ? '（原项目已不可用）' : ''}</button>`; }).join('')}</div>` : ''}</form>`}</aside>
     ${t ? `<main class="ct-document">
       <div class="ct-factbar" aria-label="实时事实状态条">
         ${topicProjName ? `<span class="ct-pill ct-pill-project" data-topic-project="${esc(t.projectId)}">项目 ${esc(topicProjName)}</span>` : ''}
@@ -2088,6 +2163,7 @@ function collabRender() {
     const nextPid = e.target.value;
     if (nextPid === collabUI.projectId && !collabUI.loadError) return;
     collabClearPendingHomeHandoff();
+    collabUI.focusedDraftKey = '';
     collabUI.projectId = nextPid; collabUI.filterInitialized = true; collabUI.projectSwitching = true; collabUI.topics = []; collabUI.detail = null; collabUI.loadError = '';
     if (collabUI.projectId) collabSyncProjectScope(collabUI.projectId);
     const url = new URL(location.href); url.searchParams.delete('topicId'); url.searchParams.delete('projectId'); url.hash = '/collab'; history.replaceState(null, '', url);
@@ -2111,9 +2187,19 @@ function collabRender() {
     let liveDraft = homeDraft;
     let liveStorageKey = curDraftProjKey;
     let liveOrphaned = isOrphanedDraft;
+    let liveUnavailableOrig = isUnavailableTargetDraft;
     newForm.dataset.draftId = curDraftId;
     newForm.dataset.draftProject = liveStorageKey;
     newForm.dataset.orphanedDraft = liveOrphaned ? '1' : '';
+    newForm.dataset.focusedDraft = focusedDifferentProject ? '1' : '';
+    newForm.querySelectorAll?.('[data-open-other-draft]')?.forEach?.(btn => {
+      btn.onclick = () => {
+        const nextKey = String(btn.dataset?.openOtherDraft || '').trim();
+        if (!nextKey) return;
+        collabUI.focusedDraftKey = nextKey;
+        collabRender();
+      };
+    });
     const initialTitle = prevNewTitle || homeDraft?.title || '';
     if (initialTitle && newForm.elements?.title) newForm.elements.title.value = initialTitle;
     const bindCreateNoticeActions = () => {
@@ -2195,7 +2281,8 @@ function collabRender() {
         ? (liveDraft.targetProjectId || '')
         : String(explicitPickerVal || (liveStorageKey !== '__unassigned__' ? liveStorageKey : '')).trim();
       const targetProjObj = projects.find(p => p.id === selectedTargetPid);
-      const editedWhileSubmitting = !!newForm._submitting;
+      const editedWhileSubmitting = !!newForm._submitting || !!collabUI.createSubmitting;
+      const keepRetargetActive = liveOrphaned || liveDraft.retargetActive === true;
       const staged = collabStageHomeDraft({
         ...liveDraft,
         storageKey: liveStorageKey,
@@ -2209,6 +2296,7 @@ function collabRender() {
         projectId: liveStorageKey === '__unassigned__' ? '' : liveStorageKey,
         targetProjectId: selectedTargetPid,
         pendingRetargetProjectId: collabValidProject(explicitPickerVal) ? explicitPickerVal : '',
+        retargetActive: keepRetargetActive,
         targetProjectName: targetProjObj?.name || liveDraft.targetProjectName || '',
       });
       if (staged) {
@@ -2222,6 +2310,7 @@ function collabRender() {
       const clearBtn = newForm.querySelector('#ctClearHomeDraft');
       if (clearBtn) clearBtn.onclick = () => {
         collabClearHomeDraft(liveStorageKey, liveDraft?.draftId || curDraftId);
+        if (collabUI.focusedDraftKey === liveStorageKey) collabUI.focusedDraftKey = '';
         collabSetCreateNotice(liveStorageKey, null);
         collabSetUnsavedTitle(liveStorageKey, null);
         if (newForm.elements?.title) newForm.elements.title.value = '';
@@ -2243,11 +2332,26 @@ function collabRender() {
     if (newProjSel) newProjSel.onchange = () => {
       const btn = newForm.querySelector('button[type="submit"]');
       const picked = String(newProjSel.value || '').trim();
+      const pickedProj = projects.find(p => p.id === picked) || null;
       // Keep the draft in its source slot until formally published so reversible target
       // switches (e.g. P -> R or P -> "") never overwrite other project drafts or desync submit.
       if (liveDraft) syncHomeDraftFromForm(false);
+      const noticeBanner = newForm.querySelector?.('[data-unavailable-target-notice]');
+      if (noticeBanner && liveOrphaned) {
+        noticeBanner.textContent = collabRetargetNoticeText(origUnavailableLabel, liveUnavailableOrig, pickedProj);
+        if (noticeBanner.style) noticeBanner.style.color = pickedProj ? '#1d4ed8' : '#b45309';
+      }
       if (btn && !collabUI.projectSwitching) {
-        const pName = projects.find(p => p.id === picked)?.name || '';
+        if (newForm._submitting || collabUI.createSubmitting) {
+          btn.disabled = true;
+          btn.textContent = '正在创建，请稍候...';
+          renderLiveCreateNotice({
+            kind: 'submitting',
+            text: '正在创建上一条议题，请稍候完成；当前草稿修改已保留。',
+          });
+          return;
+        }
+        const pName = pickedProj?.name || '';
         if (liveOrphaned && !collabValidProject(picked)) {
           btn.disabled = true;
           btn.textContent = '请重新选择目标项目';
@@ -2262,25 +2366,26 @@ function collabRender() {
       if (collabUI.projectSwitching) throw new Error('正在切换项目，请稍候');
       const activePid = String(collabUI.projectId || '').trim();
       const orphanedMode = form?.dataset?.orphanedDraft === '1';
-      const hasProjPicker = (orphanedMode || (!activePid && collabProjects().length > 1)) && !!form.elements?.projectId;
+      const focusedDiffMode = form?.dataset?.focusedDraft === '1';
+      const hasProjPicker = (orphanedMode || focusedDiffMode || (!activePid && collabProjects().length > 1)) && !!form.elements?.projectId;
       const explicitProj = hasProjPicker ? String(form.elements.projectId.value || '').trim() : '';
       if ((orphanedMode && !collabValidProject(explicitProj)) || (hasProjPicker && !explicitProj)) {
         form.elements.projectId?.focus?.();
-        throw new Error(orphanedMode ? '原项目已不可用，请重新选择目标项目后再创建' : '请先选择该议题所属项目');
+        throw new Error(orphanedMode ? '原项目已不可用或已撤回目标，请重新选择目标项目后再创建' : '请先选择该议题所属项目');
       }
       const projectId = hasProjPicker
         ? collabResolveCreateProject(explicitProj)
         : collabResolveCreateProject(activePid);
       if (!projectId && (orphanedMode || hasProjPicker || collabProjects().length > 1)) {
-        throw new Error(orphanedMode ? '原项目已不可用，请重新选择目标项目后再创建' : '请先选择该议题所属项目');
+        throw new Error(orphanedMode ? '原项目已不可用或已撤回目标，请重新选择目标项目后再创建' : '请先选择该议题所属项目');
       }
       if (hasProjPicker && !collabValidProject(projectId)) {
         form.elements.projectId?.focus?.();
-        throw new Error(orphanedMode ? '原项目已不可用，请重新选择目标项目后再创建' : '请先选择该议题所属项目');
+        throw new Error(orphanedMode ? '原项目已不可用或已撤回目标，请重新选择目标项目后再创建' : '请先选择该议题所属项目');
       }
       const dsProj = String(form?.dataset?.draftProject || '').trim();
       const dsDraftId = String(form?.dataset?.draftId || '').trim();
-      if (!orphanedMode && dsProj && dsProj !== '__unassigned__' && projectId && dsProj !== projectId) {
+      if (!orphanedMode && !focusedDiffMode && dsProj && dsProj !== '__unassigned__' && projectId && dsProj !== projectId) {
         collabRender();
         throw new Error('项目已切换，请核对当前项目和草稿内容后再创建');
       }
@@ -2305,15 +2410,28 @@ function collabRender() {
       }
       const intentKey = [projectId, dsProj, dsDraftId, submittedTitle, submittedBody].join('\x00');
       if (!collabUI.inFlightCreateKeys) collabUI.inFlightCreateKeys = new Set();
-      if (form._submitting || collabUI.inFlightCreateKeys.has(intentKey)) {
+      if (form._submitting || collabUI.createSubmitting || collabUI.inFlightCreateKeys.has(intentKey)) {
+        renderLiveCreateNotice({
+          kind: 'submitting',
+          text: '上一条议题仍在提交中，请稍候完成；当前草稿内容已保留。',
+        });
+        toast('上一条议题仍在提交中，请稍候完成');
         return;
       }
       const submitRevision = collabUI.revision;
       const submitScopePid = collabUI.projectId;
       const submitBtn = form.querySelector?.('button[type="submit"]');
       form._submitting = true;
+      collabUI.createSubmitting = true;
       collabUI.inFlightCreateKeys.add(intentKey);
-      if (submitBtn) submitBtn.disabled = true;
+      if (submitBtn) {
+        submitBtn.disabled = true;
+        submitBtn.textContent = '正在创建，请稍候...';
+      }
+      renderLiveCreateNotice({
+        kind: 'submitting',
+        text: '正在创建议题，请稍候...',
+      });
       let createdTopic = null;
       try {
         const proj = collabProjects().find(p => p.id === projectId);
@@ -2342,14 +2460,35 @@ function collabRender() {
         throw err;
       } finally {
         form._submitting = false;
+        collabUI.createSubmitting = false;
         collabUI.inFlightCreateKeys.delete(intentKey);
-        if (submitBtn && !collabUI.projectSwitching) {
-          const pickedNow = String(form.elements?.projectId?.value || '').trim();
-          submitBtn.disabled = form?.dataset?.orphanedDraft === '1' && !pickedNow;
+        const liveForm = (typeof $ === 'function' ? $('#ctNew') : null) || form;
+        const liveBtn = liveForm?.querySelector?.('button[type="submit"]') || submitBtn;
+        const liveNoticeEl = liveForm?.querySelector?.('[data-create-error-notice]');
+        const liveBucketKey = String(liveForm?.dataset?.draftProject || draftBucketKey);
+        if (!collabGetCreateNotice(liveBucketKey)) {
+          if (liveForm === form) {
+            renderLiveCreateNotice(null);
+          } else if (liveNoticeEl) {
+            liveNoticeEl.hidden = true;
+            liveNoticeEl.innerHTML = '';
+            liveNoticeEl.textContent = '';
+          }
+        }
+        if (liveBtn && !collabUI.projectSwitching) {
+          const pickedNow = String(liveForm?.elements?.projectId?.value || '').trim();
+          const needPickNow = liveForm?.dataset?.orphanedDraft === '1' && !collabValidProject(pickedNow);
+          liveBtn.disabled = needPickNow;
+          const nowPid = pickedNow || (liveForm?.dataset?.orphanedDraft === '1' ? '' : (collabUI.projectId || (collabProjects().length === 1 ? collabProjects()[0].id : '')));
+          const nowProj = collabProjects().find(p => p.id === nowPid);
+          liveBtn.textContent = needPickNow
+            ? '请重新选择目标项目'
+            : (nowProj?.name ? `在 ${nowProj.name} 创建并共享` : '+ 新建协作议题');
         }
       }
       // POST /api/collab/topics succeeded! Decouple creation success from list refresh failure.
       collabSetCreateNotice(draftBucketKey, null);
+      if (collabUI.focusedDraftKey === draftBucketKey) collabUI.focusedDraftKey = '';
       collabMarkWorkbenchTransferPublished({
         transferId: submittedDraft?.workbenchTransferId || '',
         projectKey: draftBucketKey,
@@ -2475,6 +2614,13 @@ function collabRender() {
       if (collabUI.detail?.topic !== t) return;
       collabRender();
       if (!docDrafts[t.id]) $('#ctSaveState').textContent = '已保存';
+      if (collabUI.detail?.sheet?.currentCandidate) {
+        const freshSheet = await api(collabURL(t.id) + '/delivery-sheet', {silent: true}).catch(() => null);
+        if (freshSheet && collabUI.detail?.topic?.id === t.id) {
+          collabUI.detail.sheet = freshSheet;
+          collabRenderProgress();
+        }
+      }
     } catch (err) {
       if (err?.code === 'topic_conflict' || err?.status === 409) {
         if (err?.body?.current && collabUI.detail?.topic?.id === t.id) collabSyncServerTopic(collabUI.detail, err.body.current);
@@ -2644,6 +2790,7 @@ function collabSyncServerTopic(current, rawFresh) {
       }
       const statusPill = typeof $ === 'function' ? $('.ct-pill-status') : null;
       if (statusPill) statusPill.textContent = collabStatusPillText(current.topic, collabProgress(current), statusLabels);
+      collabSyncTopicNavMeta(current.topic);
       return 'synced';
     }
     if (hasDirtyDoc && !collabHasSubstantiveRemoteChange(docDrafts[topicId], freshTopic)) {
@@ -2653,6 +2800,7 @@ function collabSyncServerTopic(current, rawFresh) {
       collabPersist();
       const statusPill = typeof $ === 'function' ? $('.ct-pill-status') : null;
       if (statusPill) statusPill.textContent = collabStatusPillText(current.topic, collabProgress(current), statusLabels);
+      collabSyncTopicNavMeta(current.topic);
       return 'synced';
     }
     current.remoteConflict = freshTopic;
@@ -2690,7 +2838,7 @@ function collabSyncTopicNavMeta(topic) {
       const meta = btn.querySelector?.('[data-topic-meta]');
       if (!meta || typeof meta.textContent !== 'string') return;
       let next = meta.textContent;
-      if (sl) next = next.replace(/^(草稿|进行中|已解决)/, sl);
+      if (sl) next = next.replace(/^(待开始|草稿|进行中|已解决)/, sl);
       if (typeof topic.sourceCount === 'number') next = next.replace(/\d+\s*素材/, `${topic.sourceCount} 素材`);
       meta.textContent = next;
     });
@@ -3284,6 +3432,8 @@ function collabProgress(d) {
   const pendingContinueCmd = pendingCmds.findLast(c => c.kind === 'continue' || c.kind === 'start');
   const awaitingStopCmd = (d.commands || []).findLast(c => c.status === 'awaiting_stop');
   const waitingRuleFixCmd = (d.commands || []).findLast(c => c.status === 'waiting_rule_fix');
+  const waitingCatalogCmd = (d.commands || []).findLast(c => c.status === 'waiting_catalog');
+  const latestRejectedCmd = (d.commands || []).findLast(c => c.status === 'rejected' && c.kind !== 'cancel');
   const activeCancelCmd = allPendingCmds.findLast(c => c.kind === 'cancel');
   const questions = entries.slice(entries.findLastIndex(e => e.stance === 'decision') + 1)
     .filter(e => ['question','disagree'].includes(e.stance) && !e.resolved);
@@ -3307,7 +3457,7 @@ function collabProgress(d) {
     if (meta.runId && meta.runId === run.id) return true;
     return !!(receiptTime && runTime && receiptTime >= runTime);
   })();
-  const isNewerActiveRound = run && ['queued','queued_for_device','stopping_old_device','stop_unconfirmed','running','verifying'].includes(verdict) && Number(run.round || 0) > Number(candidate?.round || 0);
+  const isNewerActiveRound = run && ['queued','queued_for_device','waiting_catalog','stopping_old_device','stop_unconfirmed','running','verifying'].includes(verdict) && Number(run.round || 0) > Number(candidate?.round || 0);
   const stopUnconfirmed = verdict === 'stop_unconfirmed' || (verdict === 'stopping_old_device' && d.handoffStopState === 'stop_unconfirmed');
   const handoffInitiator = String(d.handoffInitiatedBy || '').trim();
   const meLogin = String(state.currentUser?.loginName || '').trim();
@@ -3327,6 +3477,7 @@ function collabProgress(d) {
   const isNewerCancelledRound = !!run && verdict === 'cancelled' && Number(run.round || 0) > Number(candidate?.round || 0);
   const runCancelled = verdict === 'cancelled' && (!!latestRun || isNewerCancelledRound) && !(accepted && topic.status === 'resolved') && !pendingContinueCmd && !hasOpenTakeover && !stopUnconfirmed && !(awaitingStopCmd && activeCancelCmd);
   const waitingRuleFix = !runCancelled && (verdict === 'waiting_rule_fix' || !!waitingRuleFixCmd);
+  const waitingCatalog = !runCancelled && !waitingRuleFix && (verdict === 'waiting_catalog' || !!waitingCatalogCmd);
   const effOpenBlocking = runCancelled ? [] : openBlocking;
   const effRepliedBlocking = runCancelled ? [] : repliedBlocking;
   const effQuestions = runCancelled ? [] : questions;
@@ -3353,11 +3504,18 @@ function collabProgress(d) {
     headline = d.devicePrompt.message || '还没开始，请选择执行设备';
     primaryAction = d.devicePrompt.handoff ? '切换设备' : '选择设备';
   } else if (stopUnconfirmed) {
-    status = '需要你补充';
-    headline = peerHandoffMsg
-      ? `${peerHandoffMsg}（${d.handoffStopReason || '暂时无法确认原电脑已停止'}）`
-      : (d.handoffStopReason || '暂时无法确认原电脑已停止，旧进程可能仍在运行；请核对后再决定是否强制接管');
-    primaryAction = '确认接管';
+    if (isPeerHandoff) {
+      status = '等待确认停止';
+      const reasonDetail = d.handoffStopReason || '原设备超时未确认停止';
+      headline = d.canHandoff === true
+        ? `${handoffInitiator} 已发起转交，暂未确认原电脑停止（${reasonDetail}）；通常由发起人核对处理，你也可核对原设备产物后协助决定`
+        : `${handoffInitiator} 已发起转交，暂未确认原电脑停止（${reasonDetail}）；请等待发起人或负责人确认`;
+      primaryAction = '';
+    } else {
+      status = '需要你补充';
+      headline = d.handoffStopReason || '暂时无法确认原电脑已停止，旧进程可能仍在运行；请核对后再决定是否强制接管';
+      primaryAction = '确认接管';
+    }
   } else if (verdict === 'stopping_old_device' || (awaitingStopCmd && activeCancelCmd)) {
     status = '等待执行设备';
     headline = peerHandoffMsg || '正在停止原设备，尚未接手（已请求停止，未确认前不会自动启动新设备）';
@@ -3394,6 +3552,14 @@ function collabProgress(d) {
       headline = '任务已保存，等待规则精简';
     }
     primaryAction = '';
+  } else if (waitingCatalog) {
+    isQueued = true;
+    status = '等待仓库目录恢复';
+    const rawCatMsg = String(run?.lastError || waitingCatalogCmd?.rejectReason || '').trim();
+    headline = rawCatMsg
+      ? `${rawCatMsg}（任务已保存，目录恢复后将自动继续，无需重复点击开始）`
+      : `第 ${roundNo} 轮已排队，正在等待仓库目录恢复后自动继续（无需重复点击开始）`;
+    primaryAction = '查看进展';
   } else if (effHasPendingReply) {
     isQueued = true;
     if (executorOffline) {
@@ -3483,9 +3649,9 @@ function collabProgress(d) {
       headline = `${targetDeviceName || run?.builderModel || topic.executorTool || 'AI'} 正在处理第 ${run?.round || 1} 轮，可以关闭页面`;
       primaryAction = '查看进展';
     }
-  } else if (latestRun && ['failed','error','rework'].includes(verdict)) {
+  } else if (latestRun && ['failed','error','rework','rejected'].includes(verdict)) {
     status = '处理失败';
-    headline = run?.lastError || '执行未通过，请查看原因后重试';
+    headline = run?.lastError || run?.summary || latestRejectedCmd?.rejectReason || (verdict === 'rejected' ? '执行端已拒绝本次派发，请升级执行端或转交其他设备' : '执行未通过，请查看原因后重试');
     primaryAction = '重试';
   } else if (accepted && !hasNextStage && topic.status === 'resolved') {
     status = '已验收完成';
@@ -3588,12 +3754,12 @@ function collabProgress(d) {
   const waitingForReply = !runCancelled && (effOpenBlocking.length > 0 || (!!latestRun && verdict === 'waiting_human') || ((status === '需要你补充' || status === '等你确认' || /^等 .+ 确认$/.test(status)) && (primaryAction === '答复并继续' || primaryAction === '代答并继续')));
   const pendingAcceptance = !runCancelled && status === '结果已到' && candidate?.latestStage !== 'returned' && candidate?.verificationStatus !== 'failed' && !candIncomplete && !candStale;
   const isQueuedOrActive = isQueued || status === '正在处理';
-  return {status, headline, primaryAction, candidate, ai, receipt, questions: effQuestions, openBlocking: effOpenBlocking, repliedBlocking: effRepliedBlocking, pendingCmds, accepted, hasNextStage, executorOffline, offlineSwitch, altDevices, hasPendingReply: effHasPendingReply, stopUnconfirmed, verdict, takeoverRequest, isPeerHandoff, peerHandoffMsg, waitingForReply, waitingRuleFix, pendingAcceptance, isNewerActiveRound, runCancelled, canRestart, roundNo, isQueued, isQueuedOrActive};
+  return {status, headline, primaryAction, candidate, ai, receipt, questions: effQuestions, openBlocking: effOpenBlocking, repliedBlocking: effRepliedBlocking, pendingCmds, accepted, hasNextStage, executorOffline, offlineSwitch, altDevices, hasPendingReply: effHasPendingReply, stopUnconfirmed, verdict, takeoverRequest, isPeerHandoff, peerHandoffMsg, waitingForReply, waitingRuleFix, waitingCatalog, pendingAcceptance, isNewerActiveRound, runCancelled, canRestart, roundNo, isQueued, isQueuedOrActive};
 }
 
 function collabStartBlocked(progress) {
   if (!progress) return false;
-  if (progress.runCancelled || progress.waitingRuleFix) return true;
+  if (progress.runCancelled || progress.waitingRuleFix || progress.waitingCatalog) return true;
   if (progress.isQueued || progress.status === '正在处理') return true;
   const hasOpenTakeover = progress.takeoverRequest?.status === 'open';
   return progress.status === '已验收完成'
@@ -3607,6 +3773,7 @@ function collabStartBlocked(progress) {
 function collabStartForbidden(progress) {
   if (!progress) return false;
   if (progress.runCancelled) return !progress.canRestart;
+  if (progress.waitingCatalog) return true;
   if (progress.isQueued || progress.status === '正在处理') return true;
   return progress.status === '已验收完成'
     || !!progress.waitingForReply
@@ -3849,9 +4016,8 @@ function collabRenderDevicePicker(d, progress) {
     host.renderKey = key;
     host.innerHTML = `<div class="ct-card ct-device-card" id="ctStopUnconfirmedCard">
       <strong>暂时无法确认原电脑已停止</strong>
-      ${progress.peerHandoffMsg ? `<p><strong>${esc(progress.peerHandoffMsg)}</strong></p>` : ''}
       <p class="ct-muted">${esc(progress.headline)}</p>
-      <p class="ct-muted">系统正在等待原电脑恢复并确认停止；你也可以先核对原设备产物后强制接管，或撤销本次转交。</p>
+      <p class="ct-muted">系统正在等待原电脑恢复并确认停止；${progress.isPeerHandoff ? '如需协助推进，也可先核对原设备产物后再强制接管，或撤销本次转交。' : '你也可以先核对原设备产物后强制接管，或撤销本次转交。'}</p>
       <div class="ct-card-actions"><button type="button" class="ct-btn-primary" id="ctForceTakeover">核对后强制接管</button>${canUndo ? '<button type="button" id="ctUndoHandoff">撤销转交</button>' : ''}</div>
     </div>`;
     const forceBtn = host.querySelector('#ctForceTakeover');
@@ -4194,7 +4360,7 @@ function collabRenderProgress() {
   const d = collabUI.detail, t = d.topic;
   const progress = collabProgress(d);
   const {status, headline, primaryAction, candidate, ai, receipt} = progress;
-  const tone = ({正在处理:'info',需要你补充:'warn',等你确认:'warn',处理失败:'error',结果已到:'success',已验收完成:'success',已取消:'neutral','已答复，等待执行端接收':'warn',等待执行设备:'warn',等待接手:'warn',等待规则精简:'warn'})[status] || ((/^等 .+ 确认$/.test(status)) ? 'warn' : 'neutral');
+  const tone = ({正在处理:'info',需要你补充:'warn',等你确认:'warn',等待确认停止:'warn',等待仓库目录恢复:'warn',处理失败:'error',结果已到:'success',已验收完成:'success',已取消:'neutral','已答复，等待执行端接收':'warn',等待执行设备:'warn',等待接手:'warn',等待规则精简:'warn'})[status] || ((/^等 .+ 确认$/.test(status)) ? 'warn' : 'neutral');
   const bar = $('#ctProgress'), result = $('#ctResult');
   const metaParts = [];
   if (t.executorDeviceName) metaParts.push('执行端：' + t.executorDeviceName);
@@ -4249,6 +4415,7 @@ function collabRenderProgress() {
   }
   const statusPill = $('.ct-pill-status');
   if (statusPill) statusPill.textContent = collabStatusPillText(t, progress);
+  collabSyncTopicNavMeta(t);
   const startBtn = $('#ctStart');
   const waitBlocked = !!progress.waitingForReply;
   const queuedBlocked = !!progress.isQueued || status === '正在处理';
