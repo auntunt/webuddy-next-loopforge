@@ -793,6 +793,27 @@ export default function App() {
     return () => window.removeEventListener("message", listener);
   }, [chat.startProjectDraft]);
   useEffect(() => {
+    const onPublished = (event) => {
+      if (event.origin !== location.origin || event.source !== window.parent) return;
+      if (event.data?.type !== "webuddy-collab-draft-published") return;
+      const pubText = String(event.data.text || "").trim();
+      const pubPid = String(event.data.projectId || "").trim();
+      const curPid = String(chat.projectId || "").trim();
+      if (pubText && (!pubPid || curPid === pubPid)) {
+        setText((prev) => (String(prev || "").trim() === pubText ? "" : prev));
+      }
+      try {
+        const hk = `webuddy:chat:last_handoff:v1:${chat.user?.id || 0}`;
+        const prev = JSON.parse(sessionStorage.getItem(hk) || "null");
+        if (prev && prev.text === pubText && (!pubPid || prev.projectId === pubPid)) {
+          sessionStorage.removeItem(hk);
+        }
+      } catch {}
+    };
+    window.addEventListener("message", onPublished);
+    return () => window.removeEventListener("message", onPublished);
+  }, [chat.projectId, chat.user?.id]);
+  useEffect(() => {
     if (!chat.user || !chat.ready) return;
     try {
       const sid = sessionStorage.getItem("webuddy.pendingOpenSessionId") || "";
@@ -1012,10 +1033,27 @@ export default function App() {
       navigate("collab", { projectId: chat.projectId || "" });
       return;
     }
+    const trimmed = text.trim();
+    const pid = String(chat.projectId || "").trim();
+    const hk = `webuddy:chat:last_handoff:v1:${chat.user?.id || 0}`;
+    let transferId = "";
+    try {
+      const prev = JSON.parse(sessionStorage.getItem(hk) || "null");
+      if (prev && prev.projectId === pid && prev.text === trimmed && prev.transferId) {
+        transferId = String(prev.transferId);
+      }
+    } catch {}
+    if (!transferId) {
+      transferId = "wbt_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 8);
+      try {
+        sessionStorage.setItem(hk, JSON.stringify({ projectId: pid, text: trimmed, transferId }));
+      } catch {}
+    }
     navigate("collab", {
-      projectId: chat.projectId || "",
-      draftText: text.trim(),
+      projectId: pid,
+      draftText: trimmed,
       hasSkippedAttachments: attachments.length > 0,
+      workbenchTransferId: transferId,
     });
   }
   async function sendGroupNote() {

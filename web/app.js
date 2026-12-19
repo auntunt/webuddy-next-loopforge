@@ -1665,13 +1665,19 @@ function mountNativeChat(){
           gotoCredential(message.credential,message.sshRemote);
         }
         else if(message.view==='collab'){
+          let resolvedTopicId=typeof message.topicId==='string'?message.topicId:'';
           if(typeof message.draftText==='string'&&message.draftText.trim()){
             if(typeof window.collabStageHomeDraft==='function'){
-              window.collabStageHomeDraft({
+              const staged=window.collabStageHomeDraft({
                 text: message.draftText.trim(),
                 projectId: typeof message.projectId==='string'?message.projectId:'',
                 hasSkippedAttachments: !!message.hasSkippedAttachments,
+                fromWorkbench: true,
+                workbenchTransferId: typeof message.workbenchTransferId==='string'?message.workbenchTransferId:'',
               });
+              if(staged?.alreadyPublished&&staged.topicId&&!resolvedTopicId){
+                resolvedTopicId=staged.topicId;
+              }
             }else{
               try{
                 const uid=state.currentUser?.id||0;
@@ -1681,7 +1687,7 @@ function mountNativeChat(){
                 let store={pendingHandoff:null,byProject:{}};
                 try{const cur=JSON.parse(sessionStorage.getItem(key)||'null');if(cur&&typeof cur==='object'&&cur.byProject)store=cur;}catch(_){}
                 const draftId='hd_'+Date.now()+'_'+Math.random().toString(36).slice(2,8);
-                store.byProject[pk]={draftId,text:message.draftText.trim(),projectId:pid,hasSkippedAttachments:!!message.hasSkippedAttachments,createdAt:new Date().toISOString()};
+                store.byProject[pk]={draftId,text:message.draftText.trim(),projectId:pid,hasSkippedAttachments:!!message.hasSkippedAttachments,workbenchTransferId:typeof message.workbenchTransferId==='string'?message.workbenchTransferId:'',workbenchOriginalText:message.draftText.trim(),createdAt:new Date().toISOString()};
                 store.pendingHandoff={draftId,projectKey:pk,projectId:pid};
                 sessionStorage.setItem(key, JSON.stringify(store));
               }catch(_){}
@@ -1691,13 +1697,13 @@ function mountNativeChat(){
           cu.searchParams.delete('topicId');
           if(typeof message.projectId==='string'&&message.projectId)cu.searchParams.set('projectId',message.projectId);
           else cu.searchParams.delete('projectId');
-          if(typeof message.topicId==='string'&&message.topicId){
+          if(resolvedTopicId){
             const hp=new URLSearchParams();
             if(typeof message.focus==='string'&&message.focus)hp.set('focus',message.focus);
             if(typeof message.prompt==='string'&&message.prompt)hp.set('prompt',message.prompt);
             if(typeof message.tool==='string'&&message.tool)hp.set('tool',message.tool);
             const qs=hp.toString();
-            cu.hash='#collab:'+encodeURIComponent(message.topicId)+(qs?'?'+qs:'');
+            cu.hash='#collab:'+encodeURIComponent(resolvedTopicId)+(qs?'?'+qs:'');
           }else{
             cu.hash='#/collab';
           }
