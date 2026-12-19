@@ -88,6 +88,9 @@ type commandMeta struct {
 	RunID               string                 `json:"runId"`
 	LinkedIssueID       string                 `json:"linkedIssueId"`
 	RepositoryID        string                 `json:"repositoryId"`
+	BaseBranch          string                 `json:"baseBranch"`
+	HeadCommitSHA       string                 `json:"headCommitSha"`
+	BoundWorkspaceID    string                 `json:"boundWorkspaceId"`
 	VerifyCmd           string                 `json:"verifyCmd"`
 	HasVerifyCmd        bool                   `json:"hasVerifyCmd"`
 	ExpectedFiles       []string               `json:"expectedFiles"`
@@ -165,6 +168,9 @@ func (s *Service) PollCollabCommands(ctx context.Context) int {
 				HasDecisionRevision: meta.HasDecisionRevision,
 				LinkedIssueID:       meta.LinkedIssueID,
 				RepositoryID:        meta.RepositoryID,
+				BaseBranch:          meta.BaseBranch,
+				HeadCommitSHA:       meta.HeadCommitSHA,
+				WorktreeID:          meta.BoundWorkspaceID,
 				RuleRefs:            meta.RuleRefs,
 			})
 			if rErr != nil {

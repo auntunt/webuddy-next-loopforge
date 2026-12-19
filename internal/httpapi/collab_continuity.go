@@ -634,7 +634,7 @@ func (h *collabHandlers) enrichTopicDetail(c *gin.Context, t domain.CollabTopic,
 
 func isActiveCollabRun(status string) bool {
 	switch strings.ToLower(strings.TrimSpace(status)) {
-	case "queued", "queued_for_device", "stopping_old_device", "stop_unconfirmed", "running", "verifying":
+	case "queued", "queued_for_device", "waiting_catalog", "stopping_old_device", "stop_unconfirmed", "running", "verifying":
 		return true
 	}
 	return false
@@ -936,7 +936,11 @@ type frozenCollabContext struct {
 	ExpectedFiles       []string                    `json:"expectedFiles,omitempty"`
 	DeliverableContract domain.DeliverableContract  `json:"deliverableContract"`
 	VerifyCmd           string                      `json:"verifyCmd,omitempty"`
-	MaxAttempts        int                         `json:"maxAttempts,omitempty"`
+	RepositoryID        string                      `json:"repositoryId,omitempty"`
+	BaseBranch          string                      `json:"baseBranch,omitempty"`
+	HeadCommitSHA       string                      `json:"headCommitSha,omitempty"`
+	BoundWorkspaceID    string                      `json:"boundWorkspaceId,omitempty"`
+	MaxAttempts         int                         `json:"maxAttempts,omitempty"`
 	MaxDurationSec     int                         `json:"maxDurationSec,omitempty"`
 	SnapshotHash       string                      `json:"snapshotHash"`
 }
@@ -1205,7 +1209,11 @@ func (h *collabHandlers) buildFrozenContext(t domain.CollabTopic, entries []doma
 		ExpectedFiles:       expectedFiles,
 		DeliverableContract: contract,
 		VerifyCmd:           t.VerifyCmd,
-		MaxAttempts:        t.MaxAttempts,
+		RepositoryID:        t.RepositoryID,
+		BaseBranch:          t.BaseBranch,
+		HeadCommitSHA:       t.HeadCommitSHA,
+		BoundWorkspaceID:    t.BoundWorkspaceID,
+		MaxAttempts:         t.MaxAttempts,
 		MaxDurationSec:     t.MaxDurationSec,
 		SnapshotHash:       hex.EncodeToString(sum[:8]),
 	}
@@ -1334,6 +1342,9 @@ func (h *collabHandlers) claimCommands(c *gin.Context) {
 			run.LastError = reason
 			run.Summary = reason
 			_, _ = h.repo.UpdateCollabDispatchRun(run)
+		}
+		if t.Status != "resolved" {
+			h.updateLinkedIssueStatus(t, "blocked")
 		}
 		return true
 	}
@@ -2601,6 +2612,9 @@ func (h *collabHandlers) dispatchTopic(c *gin.Context) {
 			"runId":               run.ID,
 			"linkedIssueId":       fresh.LinkedIssueID,
 			"repositoryId":        fresh.RepositoryID,
+			"baseBranch":          fresh.BaseBranch,
+			"headCommitSha":       fresh.HeadCommitSHA,
+			"boundWorkspaceId":    fresh.BoundWorkspaceID,
 		}
 		if reopenExtra != "" {
 			metaMap["reopenReason"] = reopenExtra
@@ -2936,6 +2950,9 @@ func (h *collabHandlers) followUpTopic(c *gin.Context) {
 			"maxAttempts":         fresh.MaxAttempts,
 			"maxDurationSec":      fresh.MaxDurationSec,
 			"repositoryId":        fresh.RepositoryID,
+			"baseBranch":          fresh.BaseBranch,
+			"headCommitSha":       fresh.HeadCommitSHA,
+			"boundWorkspaceId":    fresh.BoundWorkspaceID,
 		}
 		if followReopenExtra != "" {
 			cmdMetaMap["reopenReason"] = followReopenExtra
@@ -3217,6 +3234,9 @@ func (h *collabHandlers) replyQuestion(c *gin.Context) {
 			"verifyCmd":           fresh.VerifyCmd,
 			"hasVerifyCmd":        true,
 			"repositoryId":        fresh.RepositoryID,
+			"baseBranch":          fresh.BaseBranch,
+			"headCommitSha":       fresh.HeadCommitSHA,
+			"boundWorkspaceId":    fresh.BoundWorkspaceID,
 		}
 		if replyReopenExtra != "" {
 			cmdMetaMap["reopenReason"] = replyReopenExtra
@@ -3325,6 +3345,10 @@ func mergeCommandRuleMeta(raw string, frozen frozenCollabContext) string {
 	applyContractMeta(m, frozen.DeliverableContract)
 	m["maxAttempts"] = frozen.MaxAttempts
 	m["maxDurationSec"] = frozen.MaxDurationSec
+	m["repositoryId"] = frozen.RepositoryID
+	m["baseBranch"] = frozen.BaseBranch
+	m["headCommitSha"] = frozen.HeadCommitSHA
+	m["boundWorkspaceId"] = frozen.BoundWorkspaceID
 	out, err := json.Marshal(m)
 	if err != nil {
 		return raw
@@ -3333,7 +3357,7 @@ func mergeCommandRuleMeta(raw string, frozen frozenCollabContext) string {
 }
 
 func isRunOrphanedByRejection(tx *repo.Store, topicID, runID string) bool {
-	if active, err := tx.ListCollabCommandsByFilter(topicID, []string{"queued", "claimed", "awaiting_stop"}, "", 0, 1); err == nil && len(active) > 0 {
+	if active, err := tx.ListCollabCommandsByFilter(topicID, []string{"queued", "claimed", "awaiting_stop", "waiting_catalog", "waiting_rule_fix"}, "", 0, 1); err == nil && len(active) > 0 {
 		return false
 	}
 	rejected, err := tx.ListCollabCommandsByFilter(topicID, []string{"rejected"}, "", 0, 30)
@@ -4744,6 +4768,9 @@ func (h *collabHandlers) ingestLoopEvent(c *gin.Context) {
 								"maxAttempts":         fresh.MaxAttempts,
 								"maxDurationSec":      fresh.MaxDurationSec,
 								"repositoryId":        fresh.RepositoryID,
+								"baseBranch":          fresh.BaseBranch,
+								"headCommitSha":       fresh.HeadCommitSHA,
+								"boundWorkspaceId":    fresh.BoundWorkspaceID,
 								"reverifyFor":         cand.ID,
 							}
 							if reverifyExtra != "" {
@@ -6420,7 +6447,11 @@ func (h *collabHandlers) inbox(c *gin.Context) {
 			!sheet.CurrentCandidate.Stale && !sheet.CurrentCandidate.NeedsReverify:
 			base.Category = "ready_for_acceptance"
 			base.VersionLabel = sheet.CurrentCandidate.VersionLabel
-			base.Headline = fmt.Sprintf("%s 可验收 · %s", sheet.CurrentCandidate.VersionLabel, sheet.NextGap)
+			gapText := sheet.NextGap
+			if idx := strings.LastIndex(gapText, " · 责任人："); idx >= 0 {
+				gapText = strings.TrimSpace(gapText[:idx])
+			}
+			base.Headline = fmt.Sprintf("%s 可验收 · %s", sheet.CurrentCandidate.VersionLabel, gapText)
 			base.PrimaryAction = "查看结果"
 			base.Focus = "result"
 			base.AssigneeName = nonEmptyStr(t.CreatedBy, nonEmptyStr(t.UpdatedBy, ownerName))

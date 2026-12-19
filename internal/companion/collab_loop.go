@@ -139,6 +139,9 @@ func (l *CollabLoops) verifyExecutionAuthority(ctx context.Context, s CollabLoop
 	if wantRepo := strings.TrimSpace(detail.Topic.RepositoryID); wantRepo != "" && strings.TrimSpace(s.RepositoryID) != "" && wantRepo != strings.TrimSpace(s.RepositoryID) {
 		return authorityRevoked, fmt.Sprintf("议题目标仓库已变更为 %s（当前本机工作区属于 %s），停止在旧仓库续跑", wantRepo, s.RepositoryID)
 	}
+	if wantBranch := strings.TrimSpace(detail.Topic.BaseBranch); wantBranch != "" && strings.TrimSpace(s.ExpectedBranch) != "" && !strings.EqualFold(wantBranch, strings.TrimSpace(s.ExpectedBranch)) {
+		return authorityRevoked, fmt.Sprintf("议题目标分支已变更为 %s（当前本机工作区属于 %s），停止在旧分支续跑", wantBranch, s.ExpectedBranch)
+	}
 	if detail.Topic.ExecutorDeviceID != "" && myDev != "" && detail.Topic.ExecutorDeviceID != myDev {
 		return authorityRevoked, "任务已转交给其他执行设备，停止本机续跑"
 	}
@@ -1097,6 +1100,7 @@ type workspaceHeadMonitor struct {
 	reflogPath string
 	reflogInfo os.FileInfo
 	headPath   string
+	wantBranch string
 	wantRef    string
 	drifted    atomic.Bool
 	stopCh     chan struct{}
@@ -1107,9 +1111,11 @@ func startWorkspaceHeadMonitor(ctx context.Context, s CollabLoopState) *workspac
 	if strings.TrimSpace(s.WorkspacePath) == "" || strings.TrimSpace(s.ExpectedBranch) == "" || strings.TrimSpace(s.ExpectedGitCommonDir) == "" {
 		return nil
 	}
+	branch := strings.TrimSpace(s.ExpectedBranch)
 	m := &workspaceHeadMonitor{
-		wantRef: "ref: refs/heads/" + strings.TrimSpace(s.ExpectedBranch),
-		stopCh:  make(chan struct{}),
+		wantBranch: branch,
+		wantRef:    "ref: refs/heads/" + branch,
+		stopCh:     make(chan struct{}),
 	}
 	if name, err := gitOutput(ctx, s.WorkspacePath, "rev-parse", "--git-path", "logs/HEAD"); err == nil {
 		name = strings.TrimSpace(name)
@@ -1185,8 +1191,16 @@ func (m *workspaceHeadMonitor) switchedOrLost() bool {
 		return true
 	}
 	for _, line := range strings.Split(string(newBytes), "\n") {
-		_, message, ok := strings.Cut(line, "\t")
-		if ok && strings.HasPrefix(message, "checkout: moving from ") {
+		meta, message, ok := strings.Cut(line, "\t")
+		if !ok {
+			continue
+		}
+		if rest, ok2 := strings.CutPrefix(message, "checkout: moving from "); ok2 {
+			from, to, ok3 := strings.Cut(rest, " to ")
+			fields := strings.Fields(meta)
+			if ok3 && m.wantBranch != "" && from == m.wantBranch && to == m.wantBranch && len(fields) >= 2 && fields[0] == fields[1] {
+				continue
+			}
 			return true
 		}
 	}

@@ -1175,14 +1175,18 @@ func isASCIIWordByte(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
 }
 
+func isASCIIIdentOrRefByte(b byte) bool {
+	return isASCIIWordByte(b) || b == '-' || b == '/'
+}
+
 func lastVerbEnd(re *regexp.Regexp, s string) int {
 	locs := re.FindAllStringIndex(s, -1)
 	for i := len(locs) - 1; i >= 0; i-- {
 		a, b := locs[i][0], locs[i][1]
-		if a < b && isASCIIWordByte(s[a]) && a > 0 && isASCIIWordByte(s[a-1]) {
+		if a < b && isASCIIWordByte(s[a]) && a > 0 && isASCIIIdentOrRefByte(s[a-1]) {
 			continue
 		}
-		if a < b && isASCIIWordByte(s[b-1]) && b < len(s) && isASCIIWordByte(s[b]) {
+		if a < b && isASCIIWordByte(s[b-1]) && b < len(s) && isASCIIIdentOrRefByte(s[b]) {
 			continue
 		}
 		return b

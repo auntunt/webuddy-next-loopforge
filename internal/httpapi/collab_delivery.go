@@ -796,8 +796,9 @@ func parseNetworkRepoOriginForProvenance(norm string) (scheme, host, port, path 
 	return scheme, host, port, path, true
 }
 
-// sameGitOriginForProvenance treats identical normalized origins as matching, and allows
-// ssh:// and https:// aliases only when lowercased host, non-default port, and repo path match identically.
+// sameGitOriginForProvenance treats identical normalized origins as matching, strips default
+// ports (:443 for https, :80 for http, :22 for ssh), and allows ssh:// and https:// aliases
+// only when lowercased host, non-default port, and repo path match identically.
 func sameGitOriginForProvenance(wantNorm, gotNorm string) bool {
 	want := strings.TrimSpace(wantNorm)
 	got := strings.TrimSpace(gotNorm)
@@ -812,7 +813,7 @@ func sameGitOriginForProvenance(wantNorm, gotNorm string) bool {
 	if !wok || !gok {
 		return false
 	}
-	if !((ws == "ssh" && gs == "https") || (ws == "https" && gs == "ssh")) {
+	if ws != gs && !((ws == "ssh" && gs == "https") || (ws == "https" && gs == "ssh")) {
 		return false
 	}
 	return wh == gh && wp == gp && wpath == gpath
@@ -848,9 +849,12 @@ func (h *collabHandlers) deliveryProvenanceMismatchReason(store *repo.Store, t d
 			}
 		}
 	}
-	wantBranch := strings.TrimSpace(v.ExpectedBranch)
 	gotBranch := strings.TrimSpace(v.Branch)
-	if wantBranch != "" && gotBranch != "" && gotBranch != wantBranch {
+	if topicBranch := strings.TrimSpace(t.BaseBranch); topicBranch != "" && gotBranch != "" && !strings.EqualFold(gotBranch, topicBranch) {
+		return fmt.Sprintf("本轮交付来自工作分支 %s，与议题指定分支 %s 不一致，不能验收，请切回正确分支重新执行", gotBranch, topicBranch)
+	}
+	wantBranch := strings.TrimSpace(v.ExpectedBranch)
+	if wantBranch != "" && gotBranch != "" && !strings.EqualFold(gotBranch, wantBranch) {
 		return fmt.Sprintf("本轮交付来自工作分支 %s，与要求分支 %s 不一致，不能验收，请切回正确分支重新执行", gotBranch, wantBranch)
 	}
 	return ""
@@ -1035,13 +1039,17 @@ func computeNextGap(s domain.UnifiedDeliverySheet) (string, string) {
 	case v.VerificationStatus == domain.VerificationUnverified && v.LatestStage == "":
 		return "in_verification", label + " 待" + deliveryEnvLabel(v.TargetEnv) + "验证" + suffix
 	case v.LatestStage == domain.AcceptanceStageBusinessAccepted:
+		acceptedSuffix := suffix
+		if actor := strings.TrimSpace(last.ActorName); actor != "" {
+			acceptedSuffix = " · 签收人：" + actor
+		}
 		if v.RequiredTargetEnv != "" && last.Env != v.RequiredTargetEnv {
-			return "awaiting_target_env", fmt.Sprintf("%s 已在%s完成业务验收 · 待%s验证", label, deliveryEnvLabel(last.Env), deliveryEnvLabel(v.RequiredTargetEnv)) + suffix
+			return "awaiting_target_env", fmt.Sprintf("%s 已在%s完成业务验收 · 待%s验证", label, deliveryEnvLabel(last.Env), deliveryEnvLabel(v.RequiredTargetEnv)) + acceptedSuffix
 		}
 		if v.VerificationStatus == domain.VerificationAcceptedWithException {
-			return "business_accepted", fmt.Sprintf("%s 已带例外业务接受（%s）", label, last.Note) + suffix
+			return "business_accepted", fmt.Sprintf("%s 已带例外业务接受（%s）", label, last.Note) + acceptedSuffix
 		}
-		return "business_accepted", fmt.Sprintf("%s 已在%s完成业务验收", label, deliveryEnvLabel(last.Env)) + suffix
+		return "business_accepted", fmt.Sprintf("%s 已在%s完成业务验收", label, deliveryEnvLabel(last.Env)) + acceptedSuffix
 	case v.CodeReview != nil && v.CodeReview.SpotCheckOnly:
 		return "tech_ready", fmt.Sprintf("%s 技术就绪（含 %d 处抽查）· 待业务方独立确认", label, v.CodeReview.BlindSpotSpotChecked) + suffix
 	default:

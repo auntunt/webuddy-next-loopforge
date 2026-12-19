@@ -54,6 +54,8 @@ type loopRequest struct {
 	ProjectID              string                 `json:"projectId,omitempty"`
 	ProjectName            string                 `json:"projectName,omitempty"`
 	RepositoryID           string                 `json:"repositoryId,omitempty"`
+	BaseBranch             string                 `json:"baseBranch,omitempty"`
+	HeadCommitSHA          string                 `json:"headCommitSha,omitempty"`
 	RuleRefs               []domain.CollabRuleRef `json:"ruleRefs,omitempty"`
 }
 
@@ -77,6 +79,13 @@ func worktreeMatchesTargetRepo(ctx context.Context, wt WorktreeStatus, targetRep
 	wtRepoID := strings.TrimSpace(wt.RepoID)
 	if wantRepoID != "" && wtRepoID != "" && wtRepoID != wantRepoID {
 		return false
+	}
+	if targetRepo != nil && strings.TrimSpace(targetRepo.CloneURL) != "" {
+		wantOrigin := normalizeCloneURLForIdentity(targetRepo.CloneURL)
+		gotOrigin := normalizeCloneURLForIdentity(firstNonEmptyStr(actualRepoOrigin(ctx, wt.Path), wt.CloneURL))
+		if isNetworkGitOrigin(wantOrigin) && isNetworkGitOrigin(gotOrigin) && !sameGitOriginIdentity(wantOrigin, gotOrigin) {
+			return false
+		}
 	}
 	// Priority 1: explicit local RepoPaths mapping (authoritative on this machine even when
 	// local clone origin is a local mirror/bare path differing from server metadata cloneUrl).
@@ -128,76 +137,97 @@ func headCommitMatchesPin(head, pin string) bool {
 	return false
 }
 
-// selectManagedWorktreeCandidate chooses a unique team worktree without falling back to LastUsedAt.
+func worktreeMatchesExplicitBranch(wt WorktreeStatus, wantBranch string) bool {
+	want := strings.TrimSpace(wantBranch)
+	if want == "" {
+		return true
+	}
+	cur := firstNonEmptyStr(wt.CurrentBranch, wt.Branch)
+	return strings.EqualFold(strings.TrimSpace(wt.Branch), want) || strings.EqualFold(strings.TrimSpace(cur), want)
+}
+
+func worktreeMatchesExplicitSHA(ctx context.Context, wt WorktreeStatus, wantSHA string) (exact bool, ancestor bool) {
+	want := strings.TrimSpace(wantSHA)
+	if want == "" {
+		return true, true
+	}
+	if head, err := gitOutput(ctx, wt.Path, "rev-parse", "HEAD"); err == nil && headCommitMatchesPin(head, want) {
+		return true, true
+	}
+	if err := runGit(ctx, wt.Path, "merge-base", "--is-ancestor", want, "HEAD"); err == nil {
+		return false, true
+	}
+	return false, false
+}
+
+// selectManagedWorktreeCandidate chooses a unique team worktree without falling back to LastUsedAt,
+// and validates explicit BoundWorkspaceID, HeadCommitSHA, and BaseBranch even when only 1 worktree exists.
 func selectManagedWorktreeCandidate(ctx context.Context, topic domain.CollabTopic, targetRepoID, explicitWorktreeID string, candidates []WorktreeStatus) (WorktreeStatus, error) {
 	if len(candidates) == 0 {
 		return WorktreeStatus{}, nil
 	}
+	repoLabel := firstNonEmptyStr(targetRepoID, topic.ProjectID, "目标仓库")
 	wantWTID := firstNonEmptyStr(explicitWorktreeID, topic.BoundWorkspaceID)
+	wantSHA := strings.TrimSpace(topic.HeadCommitSHA)
+	wantBranch := strings.TrimSpace(topic.BaseBranch)
+
 	if wantWTID != "" {
 		for _, wt := range candidates {
 			if wt.ID == wantWTID {
+				if wantBranch != "" && !worktreeMatchesExplicitBranch(wt, wantBranch) {
+					return WorktreeStatus{}, fmt.Errorf("指定工作区 %s 当前分支为 %s，与任务要求分支 %s 不一致，请核对后重试", wantWTID, firstNonEmptyStr(wt.CurrentBranch, wt.Branch), wantBranch)
+				}
+				if wantSHA != "" {
+					if exact, anc := worktreeMatchesExplicitSHA(ctx, wt, wantSHA); !exact && !anc {
+						return WorktreeStatus{}, fmt.Errorf("指定工作区 %s 未包含任务要求的提交 %s，请核对后重试", wantWTID, wantSHA)
+					}
+				}
 				return wt, nil
 			}
 		}
+		return WorktreeStatus{}, fmt.Errorf("仓库 %s 未找到任务指定的工作区 %s，已暂停以避免误入其他工作区", repoLabel, wantWTID)
 	}
-	if len(candidates) == 1 {
-		return candidates[0], nil
-	}
-	repoLabel := firstNonEmptyStr(targetRepoID, topic.ProjectID, "目标仓库")
-	wantSHA := strings.TrimSpace(topic.HeadCommitSHA)
+
 	if wantSHA != "" {
 		var exact []WorktreeStatus
 		for _, wt := range candidates {
-			if head, err := gitOutput(ctx, wt.Path, "rev-parse", "HEAD"); err == nil && headCommitMatchesPin(head, wantSHA) {
+			if ex, _ := worktreeMatchesExplicitSHA(ctx, wt, wantSHA); ex {
 				exact = append(exact, wt)
 			}
 		}
-		if len(exact) == 1 {
-			return exact[0], nil
-		}
-		if len(exact) == 0 {
+		if len(exact) > 0 {
+			candidates = exact
+		} else {
 			var derived []WorktreeStatus
 			for _, wt := range candidates {
-				if err := runGit(ctx, wt.Path, "merge-base", "--is-ancestor", wantSHA, "HEAD"); err == nil {
+				if _, anc := worktreeMatchesExplicitSHA(ctx, wt, wantSHA); anc {
 					derived = append(derived, wt)
 				}
 			}
-			if len(derived) == 1 {
-				return derived[0], nil
-			}
-			if len(derived) > 1 {
+			if len(derived) > 0 {
 				candidates = derived
 			} else {
-				return WorktreeStatus{}, fmt.Errorf("仓库 %s 有多个工作区，且未找到匹配基线提交 %s 的团队工作区，请明确指定工作区后重试", repoLabel, wantSHA)
+				return WorktreeStatus{}, fmt.Errorf("仓库 %s 未找到匹配指定提交 %s 的团队工作区，请切到对应分支或提交后重试", repoLabel, wantSHA)
 			}
-		} else {
-			candidates = exact
 		}
 	}
-	wantBranch := strings.TrimSpace(topic.BaseBranch)
+
 	if wantBranch != "" {
 		var exactBr []WorktreeStatus
 		for _, wt := range candidates {
-			cur := firstNonEmptyStr(wt.CurrentBranch, wt.Branch)
-			if strings.EqualFold(strings.TrimSpace(wt.Branch), wantBranch) || strings.EqualFold(strings.TrimSpace(cur), wantBranch) {
+			if worktreeMatchesExplicitBranch(wt, wantBranch) {
 				exactBr = append(exactBr, wt)
 			}
 		}
-		if len(exactBr) == 1 {
-			return exactBr[0], nil
+		if len(exactBr) > 0 {
+			candidates = exactBr
+		} else {
+			return WorktreeStatus{}, fmt.Errorf("仓库 %s 未找到匹配指定分支 %s 的团队工作区，已暂停以避免误入其他分支", repoLabel, wantBranch)
 		}
-		if len(exactBr) == 0 {
-			var baseBr []WorktreeStatus
-			for _, wt := range candidates {
-				if strings.EqualFold(strings.TrimSpace(wt.BaseBranch), wantBranch) {
-					baseBr = append(baseBr, wt)
-				}
-			}
-			if len(baseBr) == 1 {
-				return baseBr[0], nil
-			}
-		}
+	}
+
+	if len(candidates) == 1 {
+		return candidates[0], nil
 	}
 	return WorktreeStatus{}, fmt.Errorf("仓库 %s 存在 %d 个候选团队工作区，无法自动判断本次执行位置，请明确指定工作区、基线分支或提交后重试", repoLabel, len(candidates))
 }
@@ -215,7 +245,9 @@ func (svc *Service) resolveLoop(ctx context.Context, id string, r loopRequest) (
 		s.BaseGoalPrompt = stripBakedRulesSection(s.GoalPrompt)
 	}
 	var targetRepo *RepoItem
-	if s.WorkspacePath == "" && r.WorktreeID != "" {
+	wantBranch := strings.TrimSpace(r.BaseBranch)
+	wantSHA := strings.TrimSpace(r.HeadCommitSHA)
+	if s.WorkspacePath == "" && r.WorktreeID != "" && !svc.canContactCollabServer() {
 		if wt, ok := svc.Worktrees.Get(r.WorktreeID); ok {
 			if wt.LocalOnly && (s.ProjectID != "" || r.RepositoryID != "") {
 				return s, errors.New("纯本地工作区不接收团队派发，请选择已绑定项目的团队工作区")
@@ -248,6 +280,12 @@ func (svc *Service) resolveLoop(ctx context.Context, id string, r loopRequest) (
 		}
 		targetRepoID := firstNonEmptyStr(s.RepositoryID, d.Topic.RepositoryID)
 		s.RepositoryID = targetRepoID
+		wantBranch = firstNonEmptyStr(wantBranch, d.Topic.BaseBranch)
+		wantSHA = firstNonEmptyStr(wantSHA, d.Topic.HeadCommitSHA)
+		effectiveTopic := d.Topic
+		effectiveTopic.BaseBranch = wantBranch
+		effectiveTopic.HeadCommitSHA = wantSHA
+		effectiveTopic.BoundWorkspaceID = firstNonEmptyStr(r.WorktreeID, d.Topic.BoundWorkspaceID)
 		s.WorktreeID = ""
 
 		cfg := svc.Config()
@@ -324,7 +362,7 @@ func (svc *Service) resolveLoop(ctx context.Context, id string, r loopRequest) (
 				}
 			}
 			if len(candidates) > 0 {
-				chosen, pickErr := selectManagedWorktreeCandidate(ctx, d.Topic, targetRepoID, r.WorktreeID, candidates)
+				chosen, pickErr := selectManagedWorktreeCandidate(ctx, effectiveTopic, targetRepoID, r.WorktreeID, candidates)
 				if pickErr != nil {
 					return s, pickErr
 				}
@@ -358,7 +396,7 @@ func (svc *Service) resolveLoop(ctx context.Context, id string, r loopRequest) (
 					singleCandidates = append(singleCandidates, wt)
 				}
 				if len(singleCandidates) > 0 {
-					chosen, pickErr := selectManagedWorktreeCandidate(ctx, d.Topic, targetRepoID, r.WorktreeID, singleCandidates)
+					chosen, pickErr := selectManagedWorktreeCandidate(ctx, effectiveTopic, targetRepoID, r.WorktreeID, singleCandidates)
 					if pickErr != nil {
 						return s, pickErr
 					}
@@ -383,7 +421,7 @@ func (svc *Service) resolveLoop(ctx context.Context, id string, r loopRequest) (
 					}
 				}
 				if len(projCandidates) > 0 {
-					chosen, pickErr := selectManagedWorktreeCandidate(ctx, d.Topic, targetRepoID, r.WorktreeID, projCandidates)
+					chosen, pickErr := selectManagedWorktreeCandidate(ctx, effectiveTopic, targetRepoID, r.WorktreeID, projCandidates)
 					if pickErr != nil {
 						return s, pickErr
 					}
@@ -444,8 +482,34 @@ func (svc *Service) resolveLoop(ctx context.Context, id string, r loopRequest) (
 			}
 		}
 	}
+	if wantBranch != "" {
+		if curBr, brErr := gitOutput(ctx, dir, "rev-parse", "--abbrev-ref", "HEAD"); brErr == nil {
+			curBr = strings.TrimSpace(curBr)
+			if curBr != "" && !strings.EqualFold(curBr, wantBranch) {
+				return s, fmt.Errorf("本机工作区当前分支为 %s，与任务指定分支 %s 不一致，已暂停以避免误入其他分支", curBr, wantBranch)
+			}
+		}
+		s.ExpectedBranch = wantBranch
+	}
+	if wantSHA != "" {
+		head, hErr := gitOutput(ctx, dir, "rev-parse", "HEAD")
+		if hErr != nil || (!headCommitMatchesPin(head, wantSHA) && runGit(ctx, dir, "merge-base", "--is-ancestor", wantSHA, "HEAD") != nil) {
+			return s, fmt.Errorf("本机工作区当前提交与任务指定提交 %s 不匹配，已暂停以避免误用旧基线", wantSHA)
+		}
+	}
+	actualOriginRaw := actualRepoOrigin(ctx, dir)
+	if targetRepo != nil && strings.TrimSpace(targetRepo.CloneURL) != "" {
+		wantOriginNorm := normalizeCloneURLForIdentity(targetRepo.CloneURL)
+		gotOriginNorm := normalizeCloneURLForIdentity(actualOriginRaw)
+		if isNetworkGitOrigin(wantOriginNorm) && isNetworkGitOrigin(gotOriginNorm) && !sameGitOriginIdentity(wantOriginNorm, gotOriginNorm) {
+			return s, fmt.Errorf("本机工作区仓库来源（%s）与目标仓库 %s（%s）不一致，已暂停以保留原文件并避免跨仓库写入", redactCloneURL(actualOriginRaw), firstNonEmptyStr(s.RepositoryID, targetRepo.ID), redactCloneURL(targetRepo.CloneURL))
+		}
+		if isNetworkGitOrigin(wantOriginNorm) && isNetworkGitOrigin(gotOriginNorm) {
+			s.ExpectedRepoOrigin = redactCloneURL(targetRepo.CloneURL)
+		}
+	}
 	if s.ExpectedRepoOrigin == "" {
-		s.ExpectedRepoOrigin = redactCloneURL(actualRepoOrigin(ctx, dir))
+		s.ExpectedRepoOrigin = redactCloneURL(actualOriginRaw)
 	}
 	if s.ExpectedRepoOrigin == "" && targetRepo != nil && strings.TrimSpace(targetRepo.CloneURL) != "" {
 		s.ExpectedRepoOrigin = targetRepo.CloneURL
@@ -584,6 +648,9 @@ func (l *CollabLoops) ApplyRemoteCommand(ctx context.Context, cmd domain.CollabC
 		seed, err = l.svc.resolveLoop(ctx, cmd.TopicID, loopRequest{
 			RequestID:           reqID,
 			RepositoryID:        meta.RepositoryID,
+			BaseBranch:          meta.BaseBranch,
+			HeadCommitSHA:       meta.HeadCommitSHA,
+			WorktreeID:          meta.BoundWorkspaceID,
 			Tool:                cmd.Tool,
 			GoalPrompt:         basePrompt,
 			BasePromptMarkdown: basePrompt,
@@ -607,25 +674,54 @@ func (l *CollabLoops) ApplyRemoteCommand(ctx context.Context, cmd domain.CollabC
 		seed.ID = "loop_" + rand.Text()
 		seed.Round = max(cmd.TargetRound, 0)
 	}
-	// If the topic's target repository changed while the loop was paused or completed,
-	// re-resolve cleanly into the new repository, drop any prior CLI thread/baseline bound
-	// to the old directory, and preserve all prior feedback and answers.
+	// If the topic's target repository, branch, commit pin, or bound workspace changed while
+	// the loop was paused or completed, re-resolve cleanly into the new workspace, drop any
+	// prior CLI thread/baseline bound to the old directory, and preserve all prior feedback and answers.
 	var redirect *CollabLoopState
-	if nextRepo := strings.TrimSpace(meta.RepositoryID); nextRepo != "" && current.ID != "" && nextRepo != strings.TrimSpace(current.RepositoryID) {
-		if current.active() {
-			return current, errors.New("目标仓库已变更，请先结束原仓库执行后再在新仓库继续")
+	nextRepo := strings.TrimSpace(meta.RepositoryID)
+	nextBranch := strings.TrimSpace(meta.BaseBranch)
+	nextSHA := strings.TrimSpace(meta.HeadCommitSHA)
+	nextBoundWT := strings.TrimSpace(meta.BoundWorkspaceID)
+	repoChanged := nextRepo != "" && current.ID != "" && nextRepo != strings.TrimSpace(current.RepositoryID)
+	branchChanged := nextBranch != "" && current.ID != "" && !strings.EqualFold(nextBranch, strings.TrimSpace(current.ExpectedBranch))
+	boundChanged := nextBoundWT != "" && current.ID != "" && nextBoundWT != strings.TrimSpace(current.WorktreeID)
+	shaChanged := false
+	if nextSHA != "" && current.ID != "" && strings.TrimSpace(current.WorkspacePath) != "" {
+		curHead, hErr := gitOutput(ctx, current.WorkspacePath, "rev-parse", "HEAD")
+		if hErr != nil || (!headCommitMatchesPin(curHead, nextSHA) && runGit(ctx, current.WorkspacePath, "merge-base", "--is-ancestor", nextSHA, "HEAD") != nil) {
+			shaChanged = true
 		}
-		if strings.TrimSpace(current.ProjectID) == "" {
+	}
+	if current.ID != "" && (repoChanged || branchChanged || boundChanged || shaChanged) {
+		if current.active() {
+			return current, errors.New("目标仓库或分支已变更，请先结束当前执行后再在新工作区继续")
+		}
+		if repoChanged && strings.TrimSpace(current.ProjectID) == "" {
 			return current, errors.New("目标仓库已变更，缺少项目归属，已阻止在旧仓库继续执行")
 		}
-		target, resolveErr := l.svc.resolveLoop(ctx, cmd.TopicID, loopRequest{RepositoryID: nextRepo, ProjectID: current.ProjectID})
+		target, resolveErr := l.svc.resolveLoop(ctx, cmd.TopicID, loopRequest{
+			RepositoryID:  firstNonEmptyStr(nextRepo, current.RepositoryID),
+			ProjectID:     current.ProjectID,
+			BaseBranch:    nextBranch,
+			HeadCommitSHA: nextSHA,
+			WorktreeID:    nextBoundWT,
+		})
 		if resolveErr != nil {
 			return current, resolveErr
 		}
-		if target.RepositoryID != nextRepo || target.ProjectID != current.ProjectID ||
-			target.ExpectedGitCommonDir == "" || target.ExpectedGitCommonDir == current.ExpectedGitCommonDir ||
-			canonicalPath(target.WorkspacePath) == canonicalPath(current.WorkspacePath) {
-			return current, errors.New("目标仓库已变更，但无法唯一确认新仓库工作区，已阻止在旧仓库继续执行")
+		if repoChanged {
+			if target.RepositoryID != nextRepo || target.ProjectID != current.ProjectID ||
+				target.ExpectedGitCommonDir == "" || target.ExpectedGitCommonDir == current.ExpectedGitCommonDir ||
+				canonicalPath(target.WorkspacePath) == canonicalPath(current.WorkspacePath) {
+				return current, errors.New("目标仓库已变更，但无法唯一确认新仓库工作区，已阻止在旧仓库继续执行")
+			}
+		} else {
+			if branchChanged && !strings.EqualFold(strings.TrimSpace(target.ExpectedBranch), nextBranch) {
+				return current, fmt.Errorf("目标分支已变更为 %s，但解析结果分支为 %s，已阻止在旧目录继续执行", nextBranch, target.ExpectedBranch)
+			}
+			if boundChanged && target.WorktreeID != nextBoundWT {
+				return current, fmt.Errorf("目标工作区已变更为 %s，但未能匹配对应工作区，已阻止在旧目录继续执行", nextBoundWT)
+			}
 		}
 		redirect = &target
 	}

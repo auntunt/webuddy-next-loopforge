@@ -257,6 +257,7 @@ type collabTopicInput struct {
 	DocMarkdown            *string `json:"docMarkdown"`
 	BaseBranch             *string `json:"baseBranch"`
 	HeadCommitSHA          *string `json:"headCommitSha"`
+	BoundWorkspaceID       *string `json:"boundWorkspaceId"`
 	ProjectID              *string `json:"projectId"`
 	RepositoryID           *string `json:"repositoryId"`
 	MetricsJSON            *string `json:"metricsJson"`
@@ -325,7 +326,7 @@ func (h *collabHandlers) saveTopic(c *gin.Context) {
 		for _, p := range []struct {
 			dst *string
 			src *string
-		}{{&t.Title, in.Title}, {&t.Status, in.Status}, {&t.DocMarkdown, in.DocMarkdown}, {&t.BaseBranch, in.BaseBranch}, {&t.HeadCommitSHA, in.HeadCommitSHA}, {&t.ProjectID, in.ProjectID}, {&t.RepositoryID, in.RepositoryID}, {&t.MetricsJSON, in.MetricsJSON}, {&t.AcceptanceCriteria, in.AcceptanceCriteria}, {&t.VerifyCmd, in.VerifyCmd}} {
+		}{{&t.Title, in.Title}, {&t.Status, in.Status}, {&t.DocMarkdown, in.DocMarkdown}, {&t.BaseBranch, in.BaseBranch}, {&t.HeadCommitSHA, in.HeadCommitSHA}, {&t.BoundWorkspaceID, in.BoundWorkspaceID}, {&t.ProjectID, in.ProjectID}, {&t.RepositoryID, in.RepositoryID}, {&t.MetricsJSON, in.MetricsJSON}, {&t.AcceptanceCriteria, in.AcceptanceCriteria}, {&t.VerifyCmd, in.VerifyCmd}} {
 			if p.src != nil {
 				*p.dst = *p.src
 			}

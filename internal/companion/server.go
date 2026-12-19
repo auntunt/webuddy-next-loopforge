@@ -626,9 +626,10 @@ func NewServer(svc *Service) http.Handler {
 		if projectID == "" && !body.LocalOnly && strings.TrimSpace(body.RepoPath) != "" {
 			projectID = svc.InferAuthorizedProjectForRepoPath(c.Request.Context(), body.RepoPath)
 		}
+		effectiveLocalOnly := body.LocalOnly || (projectID == "" && strings.TrimSpace(body.TicketID) == "")
 		entry, err := svc.Worktrees.EnsureWorktree(c.Request.Context(), EnsureWorktreeRequest{
 			ProjectID:  projectID,
-			LocalOnly:  body.LocalOnly,
+			LocalOnly:  effectiveLocalOnly,
 			TicketID:   body.TicketID,
 			Title:      body.Title,
 			RepoPath:   body.RepoPath,

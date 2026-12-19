@@ -1128,8 +1128,9 @@ func parseNetworkGitOrigin(norm string) (scheme, host, port, path string, ok boo
 	return scheme, host, port, path, true
 }
 
-// sameGitOriginIdentity treats identical normalized origins as equal, and also matches
-// ssh:// and https:// URLs that share the exact same host, non-default port, and repository path.
+// sameGitOriginIdentity treats identical normalized origins as equal, strips default ports
+// (:443 for https, :80 for http, :22 for ssh), and also matches ssh:// and https:// URLs
+// that share the exact same host, non-default port, and repository path.
 func sameGitOriginIdentity(wantNorm, gotNorm string) bool {
 	want := strings.TrimSpace(wantNorm)
 	got := strings.TrimSpace(gotNorm)
@@ -1144,10 +1145,15 @@ func sameGitOriginIdentity(wantNorm, gotNorm string) bool {
 	if !wok || !gok {
 		return false
 	}
-	if !((ws == "ssh" && gs == "https") || (ws == "https" && gs == "ssh")) {
+	if ws != gs && !((ws == "ssh" && gs == "https") || (ws == "https" && gs == "ssh")) {
 		return false
 	}
 	return wh == gh && wp == gp && wpath == gpath
+}
+
+func isNetworkGitOrigin(raw string) bool {
+	_, _, _, _, ok := parseNetworkGitOrigin(normalizeCloneURLForIdentity(raw))
+	return ok
 }
 
 func verifyRepoOriginIfConfigured(ctx context.Context, repoDir, expectedCloneURL string, requireOrigin bool) error {
