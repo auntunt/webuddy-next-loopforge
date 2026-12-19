@@ -371,6 +371,7 @@ function collabNormalizeHomeDraftEntry(raw, fallbackKey = '') {
     bodyCleared: bodyCleared && !trimmed,
     projectId,
     targetProjectId,
+    pendingRetargetProjectId: String(raw.pendingRetargetProjectId || '').trim(),
     targetProjectName: String(raw.targetProjectName || '').trim(),
     hasSkippedAttachments: !!raw.hasSkippedAttachments,
     workbenchTransferId: String(raw.workbenchTransferId || '').trim(),
@@ -671,6 +672,7 @@ function collabStageHomeDraft(draft) {
     bodyCleared: bodyCleared && !trimmedText,
     projectId: storedPid,
     targetProjectId: targetPid,
+    pendingRetargetProjectId: String(draft?.pendingRetargetProjectId || '').trim(),
     targetProjectName,
     hasSkippedAttachments: !!draft?.hasSkippedAttachments,
     workbenchTransferId: wbTransferId || (preserveId ? String(prev?.workbenchTransferId || '') : ''),
@@ -2005,17 +2007,17 @@ function collabRender() {
   const hasSelectedProjOpt = !collabUI.projectId || projects.some(p => p.id === collabUI.projectId);
   const showExplicitProjPicker = (!collabUI.projectId && projects.length > 1) || isOrphanedDraft;
   const selectedNewProj = isOrphanedDraft
-    ? (collabValidProject(prevNewProj) ? prevNewProj : '')
+    ? (collabValidProject(homeDraft?.pendingRetargetProjectId) ? homeDraft.pendingRetargetProjectId : '')
     : (!collabUI.projectId && projects.length > 1
-      ? (collabValidProject(prevNewProj) ? prevNewProj : (collabValidProject(homeDraft?.targetProjectId) ? homeDraft.targetProjectId : (collabValidProject(homeDraft?.projectId) ? homeDraft.projectId : '')))
+      ? (collabValidProject(prevNewProj) ? prevNewProj : (collabValidProject(homeDraft?.pendingRetargetProjectId) ? homeDraft.pendingRetargetProjectId : (collabValidProject(homeDraft?.targetProjectId) ? homeDraft.targetProjectId : (collabValidProject(homeDraft?.projectId) ? homeDraft.projectId : ''))))
       : '');
   const needsExplicitRetarget = isOrphanedDraft && !selectedNewProj;
   const origUnavailableLabel = isOrphanedDraft
     ? (homeDraft?.targetProjectName || homeDraft?.targetProjectId || homeDraft?.projectId || '原项目')
     : '';
-  const targetCreatePid = needsExplicitRetarget
-    ? ''
-    : (isOrphanedDraft ? selectedNewProj : (collabUI.projectId || selectedNewProj || (projects.length === 1 ? projects[0].id : '')));
+  const targetCreatePid = showExplicitProjPicker
+    ? (collabValidProject(selectedNewProj) ? selectedNewProj : '')
+    : (collabUI.projectId || (projects.length === 1 ? projects[0].id : ''));
   const targetCreateProj = projects.find(p => p.id === targetCreatePid);
   const topicProjName = t?.projectId ? (projects.find(p => p.id === t.projectId)?.name || t.projectId) : '';
   const otherDrafts = collabOtherHomeDraftProjects(curPid, curDraftProjKey);
@@ -2190,7 +2192,7 @@ function collabRender() {
       const resolvedTitle = nextTitleCustomized ? formTitle : (formTitle || (trimmedBody ? collabDeriveDraftTitle(trimmedBody) : liveDraft.title || ''));
       const explicitPickerVal = String(newForm.elements.projectId?.value || '').trim();
       const selectedTargetPid = liveOrphaned
-        ? (explicitPickerVal || liveDraft.targetProjectId || '')
+        ? (liveDraft.targetProjectId || '')
         : String(explicitPickerVal || (liveStorageKey !== '__unassigned__' ? liveStorageKey : '')).trim();
       const targetProjObj = projects.find(p => p.id === selectedTargetPid);
       const editedWhileSubmitting = !!newForm._submitting;
@@ -2206,6 +2208,7 @@ function collabRender() {
         text: trimmedBody,
         projectId: liveStorageKey === '__unassigned__' ? '' : liveStorageKey,
         targetProjectId: selectedTargetPid,
+        pendingRetargetProjectId: collabValidProject(explicitPickerVal) ? explicitPickerVal : '',
         targetProjectName: targetProjObj?.name || liveDraft.targetProjectName || '',
       });
       if (staged) {
@@ -2240,25 +2243,12 @@ function collabRender() {
     if (newProjSel) newProjSel.onchange = () => {
       const btn = newForm.querySelector('button[type="submit"]');
       const picked = String(newProjSel.value || '').trim();
-      if (liveDraft && liveOrphaned && picked && collabValidProject(picked)) {
-        const rawBody = newForm.elements?.docMarkdown ? String(newForm.elements.docMarkdown.value || '').trim() : (liveDraft.text || '');
-        const formTitle = String(newForm.elements?.title?.value || '').trim() || liveDraft.title || '';
-        const moved = collabRetargetHomeDraft(liveStorageKey, picked, {title: formTitle, text: rawBody});
-        if (moved) {
-          collabSetCreateNotice(liveStorageKey, null);
-          liveStorageKey = moved.storageKey;
-          liveDraft = moved.draft;
-          liveOrphaned = false;
-          newForm.dataset.draftProject = liveStorageKey;
-          newForm.dataset.draftId = moved.draft.draftId;
-          newForm.dataset.orphanedDraft = '';
-        }
-      } else if (liveDraft) {
-        syncHomeDraftFromForm(false);
-      }
+      // Keep the draft in its source slot until formally published so reversible target
+      // switches (e.g. P -> R or P -> "") never overwrite other project drafts or desync submit.
+      if (liveDraft) syncHomeDraftFromForm(false);
       if (btn && !collabUI.projectSwitching) {
         const pName = projects.find(p => p.id === picked)?.name || '';
-        if (liveOrphaned && !picked) {
+        if (liveOrphaned && !collabValidProject(picked)) {
           btn.disabled = true;
           btn.textContent = '请重新选择目标项目';
         } else {
@@ -2274,14 +2264,18 @@ function collabRender() {
       const orphanedMode = form?.dataset?.orphanedDraft === '1';
       const hasProjPicker = (orphanedMode || (!activePid && collabProjects().length > 1)) && !!form.elements?.projectId;
       const explicitProj = hasProjPicker ? String(form.elements.projectId.value || '').trim() : '';
-      if (hasProjPicker && !explicitProj) {
+      if ((orphanedMode && !collabValidProject(explicitProj)) || (hasProjPicker && !explicitProj)) {
         form.elements.projectId?.focus?.();
         throw new Error(orphanedMode ? '原项目已不可用，请重新选择目标项目后再创建' : '请先选择该议题所属项目');
       }
-      const projectId = orphanedMode
+      const projectId = hasProjPicker
         ? collabResolveCreateProject(explicitProj)
-        : collabResolveCreateProject(activePid || explicitProj);
-      if (!projectId && (orphanedMode || collabProjects().length > 1)) {
+        : collabResolveCreateProject(activePid);
+      if (!projectId && (orphanedMode || hasProjPicker || collabProjects().length > 1)) {
+        throw new Error(orphanedMode ? '原项目已不可用，请重新选择目标项目后再创建' : '请先选择该议题所属项目');
+      }
+      if (hasProjPicker && !collabValidProject(projectId)) {
+        form.elements.projectId?.focus?.();
         throw new Error(orphanedMode ? '原项目已不可用，请重新选择目标项目后再创建' : '请先选择该议题所属项目');
       }
       const dsProj = String(form?.dataset?.draftProject || '').trim();
