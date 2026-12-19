@@ -324,7 +324,7 @@ func TestRetest3548ec2dP04MidRunBranchRoundTripAndMidTaskRetarget(t *testing.T) 
 	resolved.Status = "queued"
 	svc.Loops.skipPreflight = true
 	svc.Loops.run = func(c context.Context, st CollabLoopState) (string, error) {
-		// Simulate developer switching to release, reading poisoned data, then switching back before tool exits!
+		// Simulate switching to the release branch, reading data from the other branch, then switching back before the tool exits.
 		runGitFor3548(t, st.WorkspacePath, "switch", "-q", "-c", "release")
 		runGitFor3548(t, st.WorkspacePath, "switch", "-q", "monthly-export")
 		_ = os.WriteFile(filepath.Join(st.WorkspacePath, "result.csv"), []byte("id\nR11\n"), 0o644)
