@@ -767,17 +767,73 @@ func isNetworkRepoOrigin(norm string) bool {
 	return strings.HasPrefix(norm, "http://") || strings.HasPrefix(norm, "https://") || strings.HasPrefix(norm, "ssh://")
 }
 
+func parseNetworkRepoOriginForProvenance(norm string) (scheme, host, port, path string, ok bool) {
+	u, err := url.Parse(strings.TrimSpace(norm))
+	if err != nil {
+		return "", "", "", "", false
+	}
+	scheme = strings.ToLower(strings.TrimSpace(u.Scheme))
+	if scheme != "ssh" && scheme != "https" && scheme != "http" {
+		return "", "", "", "", false
+	}
+	host = strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "" {
+		return "", "", "", "", false
+	}
+	port = strings.TrimSpace(u.Port())
+	switch {
+	case scheme == "ssh" && port == "22":
+		port = ""
+	case scheme == "https" && port == "443":
+		port = ""
+	case scheme == "http" && port == "80":
+		port = ""
+	}
+	path = strings.TrimSuffix(strings.TrimRight(strings.TrimSpace(u.Path), "/"), ".git")
+	if path == "" || path == "/" {
+		return "", "", "", "", false
+	}
+	return scheme, host, port, path, true
+}
+
+// sameGitOriginForProvenance treats identical normalized origins as matching, and allows
+// ssh:// and https:// aliases only when lowercased host, non-default port, and repo path match identically.
+func sameGitOriginForProvenance(wantNorm, gotNorm string) bool {
+	want := strings.TrimSpace(wantNorm)
+	got := strings.TrimSpace(gotNorm)
+	if want == "" || got == "" {
+		return false
+	}
+	if want == got {
+		return true
+	}
+	ws, wh, wp, wpath, wok := parseNetworkRepoOriginForProvenance(want)
+	gs, gh, gp, gpath, gok := parseNetworkRepoOriginForProvenance(got)
+	if !wok || !gok {
+		return false
+	}
+	if !((ws == "ssh" && gs == "https") || (ws == "https" && gs == "ssh")) {
+		return false
+	}
+	return wh == gh && wp == gp && wpath == gpath
+}
+
 func (h *collabHandlers) deliveryProvenanceMismatchReason(store *repo.Store, t domain.CollabTopic, v domain.DeliveryCandidate) string {
 	wantRepoID := strings.TrimSpace(t.RepositoryID)
 	gotRepoID := strings.TrimSpace(v.RepositoryID)
 	if wantRepoID != "" && gotRepoID != "" && gotRepoID != wantRepoID {
 		return fmt.Sprintf("本轮交付来自仓库 %s，与议题指定仓库 %s 不一致，不能验收，请切回正确仓库重新执行", gotRepoID, wantRepoID)
 	}
+	// Defense-in-depth for mixed old/new deployments: on multi-repo projects, never accept a
+	// loop_verified candidate that omitted both repositoryId and repoOrigin provenance.
+	if v.SourceKind == "loop_verified" && wantRepoID != "" && store != nil && projectRepoCount(store, t.ProjectID) > 1 && gotRepoID == "" && strings.TrimSpace(v.RepoOrigin) == "" {
+		return fmt.Sprintf("本轮交付缺少仓库来源证明（执行端版本过旧或未上报 repositoryId/repoOrigin），多仓库项目 %s 禁止放行来源不明的交付，请升级执行端并重新验证", t.ProjectID)
+	}
 	if wantRepoID != "" && store != nil && strings.TrimSpace(v.RepoOrigin) != "" {
 		gotOrigin := normalizeRepoOriginForProvenance(v.RepoOrigin)
 		if expRepo, ok := store.Repository(wantRepoID); ok && strings.TrimSpace(expRepo.CloneURL) != "" {
 			wantOrigin := normalizeRepoOriginForProvenance(expRepo.CloneURL)
-			if wantOrigin != "" && gotOrigin != "" && wantOrigin != gotOrigin && isNetworkRepoOrigin(gotOrigin) && isNetworkRepoOrigin(wantOrigin) {
+			if wantOrigin != "" && gotOrigin != "" && !sameGitOriginForProvenance(wantOrigin, gotOrigin) && isNetworkRepoOrigin(gotOrigin) && isNetworkRepoOrigin(wantOrigin) {
 				return fmt.Sprintf("本轮交付仓库来源（%s）与议题指定仓库 %s（%s）不一致，不能验收，请切回正确仓库重新执行", gotOrigin, wantRepoID, wantOrigin)
 			}
 		}
@@ -786,7 +842,7 @@ func (h *collabHandlers) deliveryProvenanceMismatchReason(store *repo.Store, t d
 				if other.ProjectID != t.ProjectID || other.ID == wantRepoID || strings.TrimSpace(other.CloneURL) == "" {
 					continue
 				}
-				if normalizeRepoOriginForProvenance(other.CloneURL) == gotOrigin {
+				if sameGitOriginForProvenance(normalizeRepoOriginForProvenance(other.CloneURL), gotOrigin) {
 					return fmt.Sprintf("本轮交付来自同项目其他仓库 %s（%s），与议题指定仓库 %s 不一致，不能验收", other.ID, gotOrigin, wantRepoID)
 				}
 			}

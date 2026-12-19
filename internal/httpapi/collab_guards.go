@@ -10,7 +10,7 @@ import (
 )
 
 var (
-	collabActiveCmdStatuses  = []string{"queued", "claimed", "awaiting_stop", "waiting_rule_fix"}
+	collabActiveCmdStatuses  = []string{"queued", "claimed", "awaiting_stop", "waiting_rule_fix", "waiting_catalog"}
 	collabLegacyPrivNoteRe   = regexp.MustCompile(`(?m)\n{0,2}仅给接手人的留言(?:（[^）]*）)?：[^\n]*`)
 	collabTestRequestRe      = regexp.MustCompile(`(?i)(新增|增加|补充|补写|加上|添加|编写)[^\n，。；]{0,16}(测试|单测|用例)|空表测试|(add|write|include)\s+(a\s+)?(unit\s+)?tests?`)
 	collabTestFilePathRe     = regexp.MustCompile(`(?i)(^|/)(test_[^/]+|[^/]+_test\.[^/]+|[^/]+\.(test|spec)\.[^/]+|tests?/)`)

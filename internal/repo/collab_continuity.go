@@ -105,10 +105,14 @@ func collabDeviceFromRow(row collabDeviceRow) domain.CollabDevice {
 	d := domain.CollabDevice{
 		ID: row.ID, OwnerUserID: row.OwnerUserID, OwnerName: row.OwnerName,
 		Name: row.Name, OS: row.OS, Arch: row.Arch, ToolsJSON: row.ToolsJSON,
-		Status: row.Status, LastSeenAt: row.LastSeenAt, CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt,
+		CapabilitiesJSON: row.CapabilitiesJSON,
+		Status:           row.Status, LastSeenAt: row.LastSeenAt, CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt,
 	}
 	if strings.TrimSpace(d.ToolsJSON) != "" {
 		_ = json.Unmarshal([]byte(d.ToolsJSON), &d.Tools)
+	}
+	if strings.TrimSpace(d.CapabilitiesJSON) != "" {
+		_ = json.Unmarshal([]byte(d.CapabilitiesJSON), &d.Capabilities)
 	}
 	if time.Since(d.LastSeenAt) > 90*time.Second {
 		d.Status = "offline"
@@ -131,13 +135,19 @@ func (r *CollabRepo) UpsertCollabDevice(d domain.CollabDevice) (domain.CollabDev
 			d.ToolsJSON = string(raw)
 		}
 	}
+	if d.CapabilitiesJSON == "" && len(d.Capabilities) > 0 {
+		if raw, err := json.Marshal(d.Capabilities); err == nil {
+			d.CapabilitiesJSON = string(raw)
+		}
+	}
 	var existing collabDeviceRow
 	err := r.DB.Where("id = ?", d.ID).Take(&existing).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		row := collabDeviceRow{
 			ID: d.ID, OwnerUserID: d.OwnerUserID, OwnerName: d.OwnerName,
 			Name: d.Name, OS: d.OS, Arch: d.Arch, ToolsJSON: d.ToolsJSON,
-			Status: d.Status, LastSeenAt: d.LastSeenAt, CreatedAt: now, UpdatedAt: now,
+			CapabilitiesJSON: d.CapabilitiesJSON,
+			Status:           d.Status, LastSeenAt: d.LastSeenAt, CreatedAt: now, UpdatedAt: now,
 		}
 		return collabDeviceFromRow(row), r.DB.Create(&row).Error
 	}
@@ -154,6 +164,7 @@ func (r *CollabRepo) UpsertCollabDevice(d domain.CollabDevice) (domain.CollabDev
 	existing.OS = d.OS
 	existing.Arch = d.Arch
 	existing.ToolsJSON = d.ToolsJSON
+	existing.CapabilitiesJSON = d.CapabilitiesJSON
 	existing.Status = d.Status
 	existing.LastSeenAt = d.LastSeenAt
 	existing.UpdatedAt = now
@@ -301,20 +312,61 @@ func (r *CollabRepo) ListCollabCommandsByFilter(topicID string, statuses []strin
 
 func (r *CollabRepo) SupersedeQueuedCollabCommands(topicID, oldDeviceID string) error {
 	now := time.Now().UTC()
-	q := r.DB.Model(&collabCommandRow{}).Where("topic_id = ? AND status IN ?", topicID, []string{"queued", "claimed", "waiting_rule_fix"})
+	q := r.DB.Model(&collabCommandRow{}).Where("topic_id = ? AND status IN ?", topicID, []string{"queued", "claimed", "waiting_rule_fix", "waiting_catalog"})
 	if oldDeviceID != "" {
 		q = q.Where("target_device_id = ?", oldDeviceID)
 	}
 	return q.Updates(map[string]any{"status": "superseded", "updated_at": now}).Error
 }
 
-// SupersedeOtherDeviceCollabCommands supersedes any queued/claimed/waiting_rule_fix commands for
-// topicID that are not targeted at keepDeviceID (including unassigned ones).
+// SupersedeOtherDeviceCollabCommands supersedes any queued/claimed/waiting_rule_fix/waiting_catalog
+// commands for topicID that are not targeted at keepDeviceID (including unassigned ones).
 func (r *CollabRepo) SupersedeOtherDeviceCollabCommands(topicID, keepDeviceID string) error {
 	now := time.Now().UTC()
 	return r.DB.Model(&collabCommandRow{}).
-		Where("topic_id = ? AND status IN ? AND target_device_id <> ?", topicID, []string{"queued", "claimed", "waiting_rule_fix"}, keepDeviceID).
+		Where("topic_id = ? AND status IN ? AND target_device_id <> ?", topicID, []string{"queued", "claimed", "waiting_rule_fix", "waiting_catalog"}, keepDeviceID).
 		Updates(map[string]any{"status": "superseded", "updated_at": now}).Error
+}
+
+// ClaimDueWaitingCatalogCommands atomically transitions waiting_catalog commands whose backoff
+// elapsed back into claimed state so transient /api/repositories outages auto-recover cleanly.
+func (r *CollabRepo) ClaimDueWaitingCatalogCommands(deviceID string, dueBefore time.Time, limit int) ([]domain.CollabCommand, error) {
+	if strings.TrimSpace(deviceID) == "" {
+		return nil, nil
+	}
+	if limit <= 0 || limit > 20 {
+		limit = 10
+	}
+	var claimed []domain.CollabCommand
+	err := r.DB.Transaction(func(tx *gorm.DB) error {
+		now := time.Now().UTC()
+		var rows []collabCommandRow
+		err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("target_device_id = ? AND status = ? AND updated_at <= ?", deviceID, "waiting_catalog", dueBefore).
+			Order("updated_at ASC, id ASC").
+			Limit(limit).
+			Find(&rows).Error
+		if err != nil {
+			return err
+		}
+		for _, row := range rows {
+			row.Status = "claimed"
+			row.ClaimedByDeviceID = deviceID
+			row.ClaimedAt = &now
+			row.UpdatedAt = now
+			if err := tx.Model(&row).Updates(map[string]any{
+				"status":               "claimed",
+				"claimed_by_device_id": deviceID,
+				"claimed_at":           &now,
+				"updated_at":           now,
+			}).Error; err != nil {
+				return err
+			}
+			claimed = append(claimed, collabCommandFromRow(row))
+		}
+		return nil
+	})
+	return claimed, err
 }
 
 // ListWaitingRuleFixCollabCommandsForDevice lists commands paused due to mandatory rule

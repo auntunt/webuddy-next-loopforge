@@ -311,7 +311,7 @@ func closeBlockingQuestionsForCancel(tx *repo.Store, entries []domain.CollabEntr
 }
 
 func cancelPendingReplyCommands(tx *repo.Store, topicID string, round int) {
-	cmds, err := tx.ListCollabCommandsByFilter(topicID, []string{"queued", "claimed", "waiting_rule_fix"}, "reply", 0, 100)
+	cmds, err := tx.ListCollabCommandsByFilter(topicID, []string{"queued", "claimed", "waiting_rule_fix", "waiting_catalog"}, "reply", 0, 100)
 	if err != nil {
 		return
 	}
@@ -383,6 +383,35 @@ func deviceSupportsTool(dev domain.CollabDevice, tool string) bool {
 	}
 	return false
 }
+
+func deviceHasCapability(dev domain.CollabDevice, want string) bool {
+	target := strings.ToLower(strings.TrimSpace(want))
+	if target == "" {
+		return true
+	}
+	for _, capName := range dev.Capabilities {
+		if strings.EqualFold(strings.TrimSpace(capName), target) {
+			return true
+		}
+	}
+	return false
+}
+
+func projectRepoCount(store *repo.Store, projectID string) int {
+	pid := strings.TrimSpace(projectID)
+	if store == nil || pid == "" {
+		return 0
+	}
+	n := 0
+	for _, rp := range store.Repositories() {
+		if strings.TrimSpace(rp.ProjectID) == pid {
+			n++
+		}
+	}
+	return n
+}
+
+var collabCatalogRetryBackoff = 2 * time.Second
 
 func (h *collabHandlers) eligibleDispatchDevices(c *gin.Context, t domain.CollabTopic, tool string) (ownedCapable, ownedOnline, otherOnline []domain.CollabDevice) {
 	if h.repo == nil {
@@ -1208,11 +1237,12 @@ func (h *collabHandlers) deviceHeartbeat(c *gin.Context) {
 		uid = u.ID
 	}
 	var in struct {
-		DeviceID string   `json:"deviceId"`
-		Name     string   `json:"name"`
-		OS       string   `json:"os"`
-		Arch     string   `json:"arch"`
-		Tools    []string `json:"tools"`
+		DeviceID     string   `json:"deviceId"`
+		Name         string   `json:"name"`
+		OS           string   `json:"os"`
+		Arch         string   `json:"arch"`
+		Tools        []string `json:"tools"`
+		Capabilities []string `json:"capabilities"`
 	}
 	if err := c.ShouldBindJSON(&in); err != nil {
 		collabError(c, 400, err)
@@ -1230,15 +1260,16 @@ func (h *collabHandlers) deviceHeartbeat(c *gin.Context) {
 		}
 	}
 	dev, err := h.repo.UpsertCollabDevice(domain.CollabDevice{
-		ID:          id,
-		OwnerUserID: uid,
-		OwnerName:   h.actor(c),
-		Name:        nonEmptyStr(strings.TrimSpace(in.Name), id),
-		OS:          strings.TrimSpace(in.OS),
-		Arch:        strings.TrimSpace(in.Arch),
-		Tools:       in.Tools,
-		Status:      "online",
-		LastSeenAt:  time.Now().UTC(),
+		ID:           id,
+		OwnerUserID:  uid,
+		OwnerName:    h.actor(c),
+		Name:         nonEmptyStr(strings.TrimSpace(in.Name), id),
+		OS:           strings.TrimSpace(in.OS),
+		Arch:         strings.TrimSpace(in.Arch),
+		Tools:        in.Tools,
+		Capabilities: in.Capabilities,
+		Status:       "online",
+		LastSeenAt:   time.Now().UTC(),
 	})
 	if err != nil {
 		collabError(c, 500, err)
@@ -1283,6 +1314,30 @@ func (h *collabHandlers) claimCommands(c *gin.Context) {
 	dev.Status = "online"
 	_, _ = h.repo.UpsertCollabDevice(dev)
 
+	rejectUnsupportedOldClient := func(cmd domain.CollabCommand, t domain.CollabTopic) bool {
+		if cmd.Kind != "start" && cmd.Kind != "continue" && cmd.Kind != "reply" {
+			return false
+		}
+		if strings.TrimSpace(t.ProjectID) == "" || projectRepoCount(h.repo, t.ProjectID) <= 1 {
+			return false
+		}
+		if deviceHasCapability(dev, "repo_provenance_v1") {
+			return false
+		}
+		reason := fmt.Sprintf("设备 %s 运行的旧版执行端不支持多仓库来源校验（缺少 repo_provenance_v1），已阻止自动执行以防跨仓库错写；请升级该设备上的 Webuddy Companion 或转交至已升级的执行设备", nonEmptyStr(dev.Name, dev.ID))
+		cmd.Status = "rejected"
+		cmd.RejectReason = reason
+		_, _ = h.repo.UpdateCollabCommand(cmd)
+		if run, rOK, _ := h.repo.LatestCollabDispatchRun(t.ID); rOK && (cmd.TargetRunID == "" || run.ID == cmd.TargetRunID) {
+			run.Status = "rejected"
+			run.Verdict = "rejected"
+			run.LastError = reason
+			run.Summary = reason
+			_, _ = h.repo.UpdateCollabDispatchRun(run)
+		}
+		return true
+	}
+
 	// First re-check waiting_rule_fix commands using (1) event-driven priority wakeups for
 	// projects whose rules just changed, plus (2) a bounded advancing keyset cursor across
 	// all waiting_rule_fix commands so O(1) work per heartbeat stays fair even behind 10+
@@ -1303,6 +1358,9 @@ func (h *collabHandlers) claimCommands(c *gin.Context) {
 			return false
 		}
 		if t.ExecutorDeviceID != "" && t.ExecutorDeviceID != dev.ID {
+			return false
+		}
+		if rejectUnsupportedOldClient(pcmd, t) {
 			return false
 		}
 		entries, _ := h.repo.ListCollabEntries(t.ID)
@@ -1433,10 +1491,23 @@ func (h *collabHandlers) claimCommands(c *gin.Context) {
 		}
 	}
 
+	dueCatalogCmds, _ := h.repo.ClaimDueWaitingCatalogCommands(dev.ID, time.Now().UTC().Add(-collabCatalogRetryBackoff), 10)
+	for _, ccmd := range dueCatalogCmds {
+		if run, rOK, _ := h.repo.LatestCollabDispatchRun(ccmd.TopicID); rOK && run.Status == "waiting_catalog" && (ccmd.TargetRunID == "" || run.ID == ccmd.TargetRunID) {
+			run.Status = "queued"
+			run.Verdict = "queued"
+			run.LastError = ""
+			_, _ = h.repo.UpdateCollabDispatchRun(run)
+		}
+	}
+
 	cmds, err := h.repo.ClaimCollabCommands(dev.ID, 10)
 	if err != nil {
 		collabError(c, 500, err)
 		return
+	}
+	if len(dueCatalogCmds) > 0 {
+		cmds = append(dueCatalogCmds, cmds...)
 	}
 	// Refresh effective rules on claim and enforce the same mandatory-rule completeness
 	// gate as initial dispatch so truncated/omitted mandatory rules never launch execution.
@@ -1452,6 +1523,9 @@ func (h *collabHandlers) claimCommands(c *gin.Context) {
 		}
 		if t.ExecutorDeviceID != "" && t.ExecutorDeviceID != dev.ID {
 			deliverable = append(deliverable, cmds[i])
+			continue
+		}
+		if rejectUnsupportedOldClient(cmds[i], t) {
 			continue
 		}
 		entries, _ := h.repo.ListCollabEntries(t.ID)
@@ -1519,14 +1593,17 @@ func formatDeviceLabelCN(name string) string {
 
 func friendlyRejectReason(devName, raw string) string {
 	label := formatDeviceLabelCN(devName)
-	lower := strings.ToLower(strings.TrimSpace(raw))
+	trimmed := strings.TrimSpace(raw)
+	lower := strings.ToLower(trimmed)
 	switch {
+	case strings.Contains(trimmed, "候选团队工作区") || strings.Contains(trimmed, "多个工作区") || strings.Contains(trimmed, "纯本地工作区") || strings.Contains(trimmed, "目标仓库已变更") || strings.Contains(trimmed, "旧版执行端"):
+		return fmt.Sprintf("%s：%s", label, truncateText(trimmed, 160))
 	case strings.Contains(lower, "工作区") || strings.Contains(lower, "no such file") || strings.Contains(lower, "not exist") || strings.Contains(lower, "not found") || strings.Contains(lower, "不存在") || strings.Contains(lower, "目录"):
 		return label + " 找不到项目目录，已等待负责人处理"
 	case strings.Contains(lower, "tool") || strings.Contains(lower, "cli") || strings.Contains(lower, "不支持") || strings.Contains(lower, "path"):
 		return label + " 缺少所需执行工具，已等待负责人处理"
-	case strings.TrimSpace(raw) != "":
-		return fmt.Sprintf("%s 无法接收任务（%s），已等待负责人处理", label, truncateText(strings.TrimSpace(raw), 100))
+	case trimmed != "":
+		return fmt.Sprintf("%s 无法接收任务（%s），已等待负责人处理", label, truncateText(trimmed, 100))
 	default:
 		return label + " 拒绝了该任务，已等待负责人处理"
 	}
@@ -1536,7 +1613,8 @@ func friendlyRejectReason(devName, raw string) string {
 func (h *collabHandlers) ackCommand(c *gin.Context) {
 	var in struct {
 		DeviceID       string `json:"deviceId"`
-		Status         string `json:"status"` // applied | rejected
+		Status         string `json:"status"` // applied | rejected | deferred
+		ReasonCode     string `json:"reasonCode"`
 		LeaseID        string `json:"leaseId"`
 		RunID          string `json:"runId"`
 		ContextVersion int    `json:"contextVersion"`
@@ -1550,8 +1628,8 @@ func (h *collabHandlers) ackCommand(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if in.Status != "applied" && in.Status != "rejected" {
-		collabError(c, 400, errors.New("status must be applied or rejected"))
+	if in.Status != "applied" && in.Status != "rejected" && in.Status != "deferred" {
+		collabError(c, 400, errors.New("status must be applied, rejected, or deferred"))
 		return
 	}
 	cmd, found, err := h.repo.GetCollabCommand(c.Param("cmdId"))
@@ -1593,9 +1671,29 @@ func (h *collabHandlers) ackCommand(c *gin.Context) {
 			updatedTopic = fresh
 			return nil
 		}
-		if cur.Status == "superseded" {
+		if cur.Status == "superseded" || cur.Status == "cancelled" {
 			cmd = cur
-			return &deliveryError{status: 409, code: "command_superseded", message: "指令已被新交接替代"}
+			return &deliveryError{status: 409, code: "command_superseded", message: "指令已被新交接替代或取消"}
+		}
+		if in.Status == "deferred" {
+			deferReason := nonEmptyStr(strings.TrimSpace(in.Reason), "仓库列表暂不可用，等待恢复后自动重试")
+			cur.Status = "waiting_catalog"
+			cur.ClaimedByDeviceID = ""
+			cur.ClaimedAt = nil
+			cur.RejectReason = deferReason
+			cmd, err = tx.UpdateCollabCommand(cur)
+			if err != nil {
+				return err
+			}
+			if run, rOK, _ := tx.LatestCollabDispatchRun(t.ID); rOK && (cur.TargetRunID == "" || run.ID == cur.TargetRunID || isActiveCollabRun(run.Status) || run.Status == "waiting_catalog") {
+				run.Status = "waiting_catalog"
+				run.Verdict = "waiting_catalog"
+				run.LastError = deferReason
+				run.Summary = deferReason
+				_, _ = tx.UpdateCollabDispatchRun(run)
+			}
+			updatedTopic = fresh
+			return nil
 		}
 		now := time.Now().UTC()
 		cur.Status = in.Status
@@ -5076,7 +5174,7 @@ func findPendingReplyOrContinue(cmds []domain.CollabCommand, activeRound int) *d
 		if cm.Kind != "reply" && cm.Kind != "continue" {
 			continue
 		}
-		if cm.Status != "queued" && cm.Status != "claimed" && cm.Status != "awaiting_stop" && cm.Status != "waiting_rule_fix" {
+		if cm.Status != "queued" && cm.Status != "claimed" && cm.Status != "awaiting_stop" && cm.Status != "waiting_rule_fix" && cm.Status != "waiting_catalog" {
 			continue
 		}
 		if cm.Kind == "reply" && cm.TargetRound > 0 && activeRound > 0 && cm.TargetRound != activeRound {

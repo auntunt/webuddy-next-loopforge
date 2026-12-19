@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -134,6 +135,9 @@ func (l *CollabLoops) verifyExecutionAuthority(ctx context.Context, s CollabLoop
 	}
 	if detail.Topic.Status == "resolved" {
 		return authorityRevoked, "议题已完成，停止本机续跑"
+	}
+	if wantRepo := strings.TrimSpace(detail.Topic.RepositoryID); wantRepo != "" && strings.TrimSpace(s.RepositoryID) != "" && wantRepo != strings.TrimSpace(s.RepositoryID) {
+		return authorityRevoked, fmt.Sprintf("议题目标仓库已变更为 %s（当前本机工作区属于 %s），停止在旧仓库续跑", wantRepo, s.RepositoryID)
 	}
 	if detail.Topic.ExecutorDeviceID != "" && myDev != "" && detail.Topic.ExecutorDeviceID != myDev {
 		return authorityRevoked, "任务已转交给其他执行设备，停止本机续跑"
@@ -1021,6 +1025,9 @@ func verifyLoopWorkspaceIdentity(ctx context.Context, svc *Service, s CollabLoop
 	if s.WorktreeID != "" && svc != nil && svc.Worktrees != nil {
 		if found, ok := svc.Worktrees.Get(s.WorktreeID); ok {
 			wt = found
+			if wt.LocalOnly && s.ProjectID != "" {
+				return &ErrWorktreeIdentity{Code: "worktree_local_only", Message: "已暂停。此工作区为纯本地工作区，不接收团队派发，请选择团队工作区后继续"}
+			}
 			if canonicalPath(wt.Path) != canonicalPath(dir) {
 				return &ErrWorktreeIdentity{
 					Code:    "worktree_identity_mismatch",
@@ -1042,6 +1049,10 @@ func verifyLoopWorkspaceIdentity(ctx context.Context, svc *Service, s CollabLoop
 				}
 				return &ErrWorktreeIdentity{Code: "worktree_identity_mismatch", Message: "已暂停。" + idErr.Error()}
 			}
+		}
+	} else if svc != nil && svc.Worktrees != nil && s.ProjectID != "" {
+		if found, ok := svc.Worktrees.Get(dir); ok && canonicalPath(found.Path) == canonicalPath(dir) && found.LocalOnly {
+			return &ErrWorktreeIdentity{Code: "worktree_local_only", Message: "已暂停。此工作区为纯本地工作区，不接收团队派发，请选择团队工作区后继续"}
 		}
 	}
 	if expCommon := strings.TrimSpace(s.ExpectedGitCommonDir); expCommon != "" {
@@ -1079,6 +1090,122 @@ func verifyLoopWorkspaceIdentity(ctx context.Context, svc *Service, s CollabLoop
 	return nil
 }
 
+// workspaceHeadMonitor tracks both Git's HEAD reflog (logs/HEAD) and polls the worktree's
+// HEAD pointer file so a mid-run branch switch followed by switching back before verification
+// is still detected even if reflogs are disabled, while legitimate commits on the same branch pass.
+type workspaceHeadMonitor struct {
+	reflogPath string
+	reflogInfo os.FileInfo
+	headPath   string
+	wantRef    string
+	drifted    atomic.Bool
+	stopCh     chan struct{}
+	stopOnce   sync.Once
+}
+
+func startWorkspaceHeadMonitor(ctx context.Context, s CollabLoopState) *workspaceHeadMonitor {
+	if strings.TrimSpace(s.WorkspacePath) == "" || strings.TrimSpace(s.ExpectedBranch) == "" || strings.TrimSpace(s.ExpectedGitCommonDir) == "" {
+		return nil
+	}
+	m := &workspaceHeadMonitor{
+		wantRef: "ref: refs/heads/" + strings.TrimSpace(s.ExpectedBranch),
+		stopCh:  make(chan struct{}),
+	}
+	if name, err := gitOutput(ctx, s.WorkspacePath, "rev-parse", "--git-path", "logs/HEAD"); err == nil {
+		name = strings.TrimSpace(name)
+		if name != "" {
+			if !filepath.IsAbs(name) {
+				name = filepath.Join(s.WorkspacePath, name)
+			}
+			if info, statErr := os.Stat(name); statErr == nil && info.Mode().IsRegular() {
+				m.reflogPath = name
+				m.reflogInfo = info
+			}
+		}
+	}
+	if headName, err := gitOutput(ctx, s.WorkspacePath, "rev-parse", "--git-path", "HEAD"); err == nil {
+		headName = strings.TrimSpace(headName)
+		if headName != "" {
+			if !filepath.IsAbs(headName) {
+				headName = filepath.Join(s.WorkspacePath, headName)
+			}
+			if raw, rErr := os.ReadFile(headName); rErr == nil && strings.TrimSpace(string(raw)) == m.wantRef {
+				m.headPath = headName
+				go func() {
+					ticker := time.NewTicker(80 * time.Millisecond)
+					defer ticker.Stop()
+					for {
+						select {
+						case <-m.stopCh:
+							return
+						case <-ctx.Done():
+							return
+						case <-ticker.C:
+							if cur, cErr := os.ReadFile(m.headPath); cErr != nil || strings.TrimSpace(string(cur)) != m.wantRef {
+								m.drifted.Store(true)
+								return
+							}
+						}
+					}
+				}()
+			}
+		}
+	}
+	return m
+}
+
+func (m *workspaceHeadMonitor) Stop() {
+	if m == nil {
+		return
+	}
+	m.stopOnce.Do(func() { close(m.stopCh) })
+}
+
+func (m *workspaceHeadMonitor) switchedOrLost() bool {
+	if m == nil {
+		return false
+	}
+	if m.drifted.Load() {
+		return true
+	}
+	if m.reflogInfo == nil {
+		return false
+	}
+	f, err := os.Open(m.reflogPath)
+	if err != nil {
+		return true
+	}
+	defer f.Close()
+	now, err := f.Stat()
+	if err != nil || !os.SameFile(m.reflogInfo, now) || now.Size() < m.reflogInfo.Size() || now.Size()-m.reflogInfo.Size() > 1<<20 {
+		return true
+	}
+	newBytes, err := io.ReadAll(io.NewSectionReader(f, m.reflogInfo.Size(), now.Size()-m.reflogInfo.Size()))
+	if err != nil {
+		return true
+	}
+	for _, line := range strings.Split(string(newBytes), "\n") {
+		_, message, ok := strings.Cut(line, "\t")
+		if ok && strings.HasPrefix(message, "checkout: moving from ") {
+			return true
+		}
+	}
+	return false
+}
+
+func verifyLoopExecutionWindow(ctx context.Context, svc *Service, s CollabLoopState, m *workspaceHeadMonitor) *ErrWorktreeIdentity {
+	if err := verifyLoopWorkspaceIdentity(ctx, svc, s); err != nil {
+		return err
+	}
+	if m != nil && m.switchedOrLost() {
+		return &ErrWorktreeIdentity{
+			Code:    "worktree_history_changed",
+			Message: "已暂停。检测到本轮执行期间工作区曾发生分支切换或 HEAD 记录异常，可能已读入其他分支数据。为防错误交付已拦截本次产出，请核对分支与现场后重新执行。",
+		}
+	}
+	return nil
+}
+
 // Re-read pending feedback under the lock at each boundary. Stale completions
 // cannot commit over a cancellation or a newer lease.
 func (l *CollabLoops) advance(parent context.Context, initial CollabLoopState) error {
@@ -1096,6 +1223,8 @@ func (l *CollabLoops) advance(parent context.Context, initial CollabLoopState) e
 		return s, err
 	}
 	s := initial
+	var headMonitor *workspaceHeadMonitor
+	defer func() { headMonitor.Stop() }()
 	var output string
 	var err error
 	if s.Status != "verifying" {
@@ -1156,6 +1285,7 @@ func (l *CollabLoops) advance(parent context.Context, initial CollabLoopState) e
 			}
 			return err
 		}
+		headMonitor = startWorkspaceHeadMonitor(ctx, s)
 		s, err = transition(func(s *CollabLoopState) {
 			s.Status = "running"
 			s.Attempt++
@@ -1211,7 +1341,7 @@ func (l *CollabLoops) advance(parent context.Context, initial CollabLoopState) e
 		}
 	}
 	if err == nil && ctx.Err() == nil {
-		if idErr := verifyLoopWorkspaceIdentity(ctx, l.svc, s); idErr != nil {
+		if idErr := verifyLoopExecutionWindow(ctx, l.svc, s, headMonitor); idErr != nil {
 			s, err = transition(func(s *CollabLoopState) {
 				s.LastError = idErr.Error()
 				s.WaitReason = idErr.Code
@@ -1228,9 +1358,9 @@ func (l *CollabLoops) advance(parent context.Context, initial CollabLoopState) e
 		err = ctx.Err()
 	}
 	if err == nil {
-		// Re-verify workspace identity right before emitting a delivery receipt so mid-run
-		// branch switches or repository drift can never produce a verified candidate.
-		if idErr := verifyLoopWorkspaceIdentity(ctx, l.svc, s); idErr != nil {
+		// Re-verify workspace identity and execution HEAD window right before emitting a delivery
+		// receipt so mid-run branch switches or repository drift can never produce a verified candidate.
+		if idErr := verifyLoopExecutionWindow(ctx, l.svc, s, headMonitor); idErr != nil {
 			s, err = transition(func(s *CollabLoopState) {
 				s.LastError = idErr.Error()
 				s.WaitReason = idErr.Code

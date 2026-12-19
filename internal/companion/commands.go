@@ -71,11 +71,12 @@ func (s *Service) SendDeviceHeartbeat(ctx context.Context) error {
 	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	return s.API().CollabDeviceHeartbeat(reqCtx, map[string]any{
-		"deviceId": id,
-		"name":     name,
-		"os":       runtime.GOOS,
-		"arch":     runtime.GOARCH,
-		"tools":    tools,
+		"deviceId":     id,
+		"name":         name,
+		"os":           runtime.GOOS,
+		"arch":         runtime.GOARCH,
+		"tools":        tools,
+		"capabilities": []string{"repo_provenance_v1", "workspace_guard_v1"},
 	})
 }
 
@@ -131,6 +132,7 @@ func (s *Service) PollCollabCommands(ctx context.Context) int {
 	applied := 0
 	for _, cmd := range cmds {
 		ackStatus := "applied"
+		ackReasonCode := ""
 		ackReason := ""
 		var loopState CollabLoopState
 		var applyErr error
@@ -182,31 +184,46 @@ func (s *Service) PollCollabCommands(ctx context.Context) int {
 			applyErr = fmt.Errorf("unsupported command kind: %s", cmd.Kind)
 		}
 		if applyErr != nil {
-			ackStatus = "rejected"
-			ackReason = applyErr.Error()
-			log.Printf("collab command %s (%s) rejected: %v", cmd.ID, cmd.Kind, applyErr)
+			if errors.Is(applyErr, errCatalogUnavailable) {
+				ackStatus = "deferred"
+				ackReasonCode = "repo_catalog_unavailable"
+				ackReason = applyErr.Error()
+				log.Printf("collab command %s (%s) deferred until repository catalog recovers: %v", cmd.ID, cmd.Kind, applyErr)
+			} else {
+				ackStatus = "rejected"
+				ackReason = applyErr.Error()
+				log.Printf("collab command %s (%s) rejected: %v", cmd.ID, cmd.Kind, applyErr)
+			}
 		} else {
 			applied++
 		}
-		s.enqueueCommandAck(ctx, cmd, deviceID, ackStatus, ackReason, loopState)
+		s.enqueueCommandAck(ctx, cmd, deviceID, ackStatus, ackReasonCode, ackReason, loopState)
 	}
 	return applied
 }
 
-func (s *Service) enqueueCommandAck(ctx context.Context, cmd domain.CollabCommand, deviceID, status, reason string, loopState CollabLoopState) {
+func (s *Service) enqueueCommandAck(ctx context.Context, cmd domain.CollabCommand, deviceID, status, reasonCode, reason string, loopState CollabLoopState) {
 	if s.Outbox == nil {
 		return
 	}
-	payload, _ := json.Marshal(map[string]any{
+	payloadMap := map[string]any{
 		"deviceId":       deviceID,
 		"status":         status,
 		"leaseId":        loopState.LeaseID,
 		"runId":          loopState.ID,
 		"contextVersion": loopState.ContextVersion,
 		"reason":         reason,
-	})
+	}
+	if strings.TrimSpace(reasonCode) != "" {
+		payloadMap["reasonCode"] = strings.TrimSpace(reasonCode)
+	}
+	payload, _ := json.Marshal(payloadMap)
+	eventID := "ack:" + cmd.ID + ":" + status
+	if status == "deferred" {
+		eventID = "ack:" + cmd.ID + ":deferred:" + rand.Text()[:8]
+	}
 	_ = s.Outbox.Enqueue(OutboxEvent{
-		ID:       "ack:" + cmd.ID + ":" + status,
+		ID:       eventID,
 		TopicID:  cmd.TopicID,
 		Endpoint: "/api/collab/commands/" + cmd.ID + "/ack",
 		Payload:  payload,

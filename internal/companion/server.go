@@ -413,7 +413,7 @@ func NewServer(svc *Service) http.Handler {
 			}
 			if body.CommandID != "" && loop.active() {
 				devID, _ := svc.DeviceIdentity()
-				go svc.enqueueCommandAck(context.Background(), domain.CollabCommand{ID: body.CommandID, TopicID: c.Param("id"), Kind: "start"}, devID, "applied", "", loop)
+				go svc.enqueueCommandAck(context.Background(), domain.CollabCommand{ID: body.CommandID, TopicID: c.Param("id"), Kind: "start"}, devID, "applied", "", "", loop)
 			}
 			c.JSON(200, gin.H{"ok": true, "result": out, "woke": loop.active(), "loop": loop})
 			return

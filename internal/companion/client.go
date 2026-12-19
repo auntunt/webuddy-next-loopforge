@@ -187,8 +187,9 @@ type RemoteSnapshot struct {
 	Repositories []RepoItem    `json:"repositories"`
 	Issues       []IssueItem   `json:"issues"`
 	Runs         []RunItem     `json:"runs"`
-	Reviews      []ReviewItem  `json:"reviews"`
-	Warnings     []string      `json:"warnings,omitempty"`
+	Reviews        []ReviewItem  `json:"reviews"`
+	Warnings       []string      `json:"warnings,omitempty"`
+	FailedSections []string      `json:"failedSections,omitempty"`
 }
 
 // Health checks GET /api/health.
@@ -548,6 +549,18 @@ func (c *Client) SyncSnapshot(ctx context.Context, projectID string) RemoteSnaps
 		}
 		mu.Lock()
 		snap.Warnings = append(snap.Warnings, fmt.Sprintf("%s: %v", label, err))
+		if label != "" {
+			seen := false
+			for _, existing := range snap.FailedSections {
+				if existing == label {
+					seen = true
+					break
+				}
+			}
+			if !seen {
+				snap.FailedSections = append(snap.FailedSections, label)
+			}
+		}
 		mu.Unlock()
 	}
 

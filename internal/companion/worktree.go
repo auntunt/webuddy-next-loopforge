@@ -21,6 +21,7 @@ import (
 
 // WorktreeEntry is the persisted record of a managed isolated worktree.
 type WorktreeEntry struct {
+	LocalOnly    bool   `json:"localOnly,omitempty"`
 	ID           string `json:"id"`
 	ProjectID    string `json:"projectId,omitempty"`
 	RepoID       string `json:"repoId,omitempty"`
@@ -244,6 +245,12 @@ func (m *WorktreeManager) EnsureWorktree(ctx context.Context, req EnsureWorktree
 				Message: fmt.Sprintf("此目录已绑定项目 %s（分支 %s），不能直接作为纯本地工作区复用；已保留原目录与手写资料，请另建独立分支或目录用于纯本地工作", otherPID, other.Branch),
 			}
 		}
+		if reqPID != "" && other.LocalOnly {
+			return nil, &ErrWorktreeIdentity{
+				Code:    "worktree_project_conflict",
+				Message: fmt.Sprintf("工作区目录 %s 为纯本地工作区（分支 %s），不能直接绑定到团队项目 %s；已保留原现场，请另建独立团队工作区", wtPath, other.Branch, reqPID),
+			}
+		}
 		if reqPID != "" && otherPID != "" && otherPID != reqPID {
 			return nil, fmt.Errorf("工作区目录 %s 已绑定项目 %s（分支 %s），不能重新关联到项目 %s；已保留原现场，请另建独立工作区", wtPath, otherPID, other.Branch, reqPID)
 		}
@@ -278,6 +285,12 @@ func (m *WorktreeManager) EnsureWorktree(ctx context.Context, req EnsureWorktree
 				Message: fmt.Sprintf("此目录已绑定项目 %s（分支 %s），不能直接作为纯本地工作区复用；已保留原目录与手写资料，请另建独立分支或目录用于纯本地工作", ePID, e.Branch),
 			}
 		}
+		if reqPID != "" && e.LocalOnly {
+			return nil, &ErrWorktreeIdentity{
+				Code:    "worktree_project_conflict",
+				Message: fmt.Sprintf("工作区目录 %s 为纯本地工作区（分支 %s），不能直接绑定到团队项目 %s；已保留原现场，请另建独立团队工作区", wtPath, e.Branch, reqPID),
+			}
+		}
 		if reqPID != "" && ePID != "" && ePID != reqPID {
 			return nil, fmt.Errorf("工作区目录 %s 已绑定项目 %s（分支 %s），不能重新关联到项目 %s；已保留原现场，请另建独立工作区", wtPath, ePID, e.Branch, reqPID)
 		}
@@ -304,9 +317,15 @@ func (m *WorktreeManager) EnsureWorktree(ctx context.Context, req EnsureWorktree
 		prevClone = prevMatch.CloneURL
 		prevBase = prevMatch.BaseBranch
 	}
+	isLocalOnly := req.LocalOnly || (prevMatch != nil && prevMatch.LocalOnly && reqPID == "")
+	resolvedPID := firstNonEmptyStr(req.ProjectID, prevPID)
+	if isLocalOnly {
+		resolvedPID = ""
+	}
 	entry := WorktreeEntry{
+		LocalOnly:    isLocalOnly,
 		ID:           entryID,
-		ProjectID:    firstNonEmptyStr(req.ProjectID, prevPID),
+		ProjectID:    resolvedPID,
 		RepoID:       firstNonEmptyStr(req.RepoID, prevRepoID),
 		TicketID:     firstNonEmptyStr(req.TicketID, prevTicket),
 		ReviewID:     firstNonEmptyStr(req.ReviewID, prevReview),
@@ -1080,6 +1099,57 @@ func actualRepoOrigin(ctx context.Context, repoDir string) string {
 	return strings.TrimSpace(out)
 }
 
+func parseNetworkGitOrigin(norm string) (scheme, host, port, path string, ok bool) {
+	u, err := url.Parse(strings.TrimSpace(norm))
+	if err != nil {
+		return "", "", "", "", false
+	}
+	scheme = strings.ToLower(strings.TrimSpace(u.Scheme))
+	if scheme != "ssh" && scheme != "https" && scheme != "http" {
+		return "", "", "", "", false
+	}
+	host = strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "" {
+		return "", "", "", "", false
+	}
+	port = strings.TrimSpace(u.Port())
+	switch {
+	case scheme == "ssh" && port == "22":
+		port = ""
+	case scheme == "https" && port == "443":
+		port = ""
+	case scheme == "http" && port == "80":
+		port = ""
+	}
+	path = strings.TrimSuffix(strings.TrimRight(strings.TrimSpace(u.Path), "/"), ".git")
+	if path == "" || path == "/" {
+		return "", "", "", "", false
+	}
+	return scheme, host, port, path, true
+}
+
+// sameGitOriginIdentity treats identical normalized origins as equal, and also matches
+// ssh:// and https:// URLs that share the exact same host, non-default port, and repository path.
+func sameGitOriginIdentity(wantNorm, gotNorm string) bool {
+	want := strings.TrimSpace(wantNorm)
+	got := strings.TrimSpace(gotNorm)
+	if want == "" || got == "" {
+		return false
+	}
+	if want == got {
+		return true
+	}
+	ws, wh, wp, wpath, wok := parseNetworkGitOrigin(want)
+	gs, gh, gp, gpath, gok := parseNetworkGitOrigin(got)
+	if !wok || !gok {
+		return false
+	}
+	if !((ws == "ssh" && gs == "https") || (ws == "https" && gs == "ssh")) {
+		return false
+	}
+	return wh == gh && wp == gp && wpath == gpath
+}
+
 func verifyRepoOriginIfConfigured(ctx context.Context, repoDir, expectedCloneURL string, requireOrigin bool) error {
 	wantNorm := normalizeCloneURLForIdentity(expectedCloneURL)
 	if wantNorm == "" {
@@ -1094,7 +1164,7 @@ func verifyRepoOriginIfConfigured(ctx context.Context, repoDir, expectedCloneURL
 		return fmt.Errorf("本地缓存仓库 %s 缺少 origin 来源配置，无法核对任务要求 %s，已中止操作", repoDir, redactCloneURL(expectedCloneURL))
 	}
 	gotNorm := normalizeCloneURLForIdentity(actualOrigin)
-	if gotNorm != wantNorm {
+	if !sameGitOriginIdentity(wantNorm, gotNorm) {
 		return fmt.Errorf("本地仓库来源不匹配（实际 origin 为 %s，任务要求 %s），已保留原目录并中止操作", redactCloneURL(actualOrigin), redactCloneURL(expectedCloneURL))
 	}
 	return nil

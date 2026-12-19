@@ -909,8 +909,9 @@ type collabDeviceRow struct {
 	Name        string `gorm:"type:text"`
 	OS          string `gorm:"size:32"`
 	Arch        string `gorm:"size:32"`
-	ToolsJSON   string `gorm:"type:text"`
-	Status      string `gorm:"size:32"`
+	ToolsJSON        string `gorm:"type:text"`
+	CapabilitiesJSON string `gorm:"type:text"`
+	Status           string `gorm:"size:32"`
 	LastSeenAt  time.Time
 	CreatedAt   time.Time
 	UpdatedAt   time.Time

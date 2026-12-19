@@ -34,7 +34,11 @@ func (u *loopUpstream) RoundTrip(r *http.Request) (*http.Response, error) {
 	u.mu.Unlock()
 	w := httptest.NewRecorder()
 	if r.Method == "GET" {
-		w.WriteString(`{"topic":{"id":"t","slug":"demo","projectId":"project","status":"resolved","docMarkdown":"goal"}}`)
+		if r.URL.Path == "/api/repositories" {
+			w.WriteString(`[]`)
+		} else {
+			w.WriteString(`{"topic":{"id":"t","slug":"demo","projectId":"project","status":"resolved","docMarkdown":"goal"}}`)
+		}
 	} else {
 		w.WriteString("{}")
 	}

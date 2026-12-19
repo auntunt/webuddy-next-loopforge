@@ -210,9 +210,11 @@ type CollabDevice struct {
 	Name        string    `json:"name"`
 	OS          string    `json:"os"`
 	Arch        string    `json:"arch"`
-	ToolsJSON   string    `json:"toolsJson,omitempty"`
-	Tools       []string  `json:"tools,omitempty"`
-	Status      string    `json:"status"` // online | offline
+	ToolsJSON        string    `json:"toolsJson,omitempty"`
+	Tools            []string  `json:"tools,omitempty"`
+	CapabilitiesJSON string    `json:"capabilitiesJson,omitempty"`
+	Capabilities     []string  `json:"capabilities,omitempty"`
+	Status           string    `json:"status"` // online | offline
 	LastSeenAt  time.Time `json:"lastSeenAt"`
 	CreatedAt   time.Time `json:"createdAt"`
 	UpdatedAt   time.Time `json:"updatedAt"`
