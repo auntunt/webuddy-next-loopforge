@@ -196,19 +196,19 @@ test('R23 Desktop P1 (partial 503): partial /api/issues 503 preserves existing p
   assert.equal(recoveredEmpty.remote?.issues.length, 0);
 });
 
-test('R23 Desktop P1 (cache & peer): progressive delivery confirm covers >6s stale read and active review refreshes quickly without polling idle clients', () => {
-  // Progressive delivery confirmation schedule must span >= 7.5s total to cover synthetic 6s stale reads.
+test('R23/R24 Desktop P1 (cache & peer): progressive delivery confirm covers >15s stale read and active review refreshes quickly without polling idle clients', () => {
+  // Progressive delivery confirmation schedule must span >= 16s total to cover 6s and 15s stale reads.
   let totalMs = 0;
   let steps = 0;
-  for (let i = 0; i < 10; i++) {
+  for (let i = 0; i < 12; i++) {
     const d = nextDeliveryConfirmDelayMs(i);
     if (d === null) break;
     assert.ok(d >= 400 && d <= 4000, 'each step must be bounded');
     totalMs += d;
     steps++;
   }
-  assert.ok(steps >= 4 && steps <= 6, `expected 4-6 bounded confirmation retries, got ${steps}`);
-  assert.ok(totalMs >= 7500, `expected confirmation window >= 7500ms to cover 6s cache lag, got ${totalMs}ms`);
+  assert.ok(steps >= 6 && steps <= 10, `expected 6-10 bounded confirmation retries, got ${steps}`);
+  assert.ok(totalMs >= 16000, `expected confirmation window >= 16000ms to cover 15s cache lag, got ${totalMs}ms`);
 
   // Peer acceptance / degraded recovery refresh cadence: fast (<=5s) only while home visible & pending reviews or stale; 60s when idle.
   const activeReviewMs = deriveRemoteRefreshIntervalMs({ home: true, hidden: false, pendingReviewCount: 1, remoteStale: false });

@@ -191,7 +191,7 @@ export function createRemoteRefreshCoalescer(run: () => Promise<void>) {
   };
 }
 
-const DELIVERY_CONFIRM_DELAYS_MS = [600, 1200, 1800, 2400, 3000];
+const DELIVERY_CONFIRM_DELAYS_MS = [600, 1200, 1800, 2400, 3000, 3600, 4000, 4000];
 
 export function nextDeliveryConfirmDelayMs(attempt: number): number | null {
   if (!Number.isInteger(attempt) || attempt < 0 || attempt >= DELIVERY_CONFIRM_DELAYS_MS.length) {

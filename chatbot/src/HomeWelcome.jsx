@@ -256,9 +256,17 @@ export default function HomeWelcome({ onOpenView, onStartTask, hasProjects = tru
                     <div style={{ fontSize: 12.5, fontWeight: 600 }}>
                       {inboxCatLabels[item.category] || "待处理"} · {item.title}
                     </div>
-                    <div style={{ fontSize: 12, color: "var(--text, #191c1f)", opacity: 0.88, marginTop: 2 }}>{item.headline}</div>
+                    <div style={{ fontSize: 12, color: "var(--text, #191c1f)", opacity: 0.88, marginTop: 2 }}>
+                      {item.assigneeName
+                        ? String(item.headline || "").replace(/\s*·\s*责任人：[^·\n]+$/, "").trim()
+                        : item.headline}
+                    </div>
                     <div style={{ fontSize: 11, color: "var(--muted, #5f6368)", marginTop: 2 }}>
-                      {[item.projectName, item.versionLabel, item.assigneeName ? `责任人：${item.assigneeName}` : ""].filter(Boolean).join(" · ")}
+                      {[
+                        item.projectName,
+                        item.versionLabel,
+                        item.acceptedBy ? `签收人：${item.acceptedBy}` : item.assigneeName ? `责任人：${item.assigneeName}` : "",
+                      ].filter(Boolean).join(" · ")}
                     </div>
                   </button>
                 ))}
@@ -287,9 +295,17 @@ export default function HomeWelcome({ onOpenView, onStartTask, hasProjects = tru
                     <div style={{ fontSize: 12.5, fontWeight: 600 }}>
                       {inboxCatLabels[item.category] || "待处理"} · {item.title}
                     </div>
-                    <div style={{ fontSize: 12, color: "var(--text, #191c1f)", opacity: 0.88, marginTop: 2 }}>{item.headline}</div>
+                    <div style={{ fontSize: 12, color: "var(--text, #191c1f)", opacity: 0.88, marginTop: 2 }}>
+                      {item.assigneeName
+                        ? String(item.headline || "").replace(/\s*·\s*责任人：[^·\n]+$/, "").trim()
+                        : item.headline}
+                    </div>
                     <div style={{ fontSize: 11, color: "var(--muted, #5f6368)", marginTop: 2 }}>
-                      {[item.projectName, item.versionLabel, item.assigneeName ? `责任人：${item.assigneeName}` : ""].filter(Boolean).join(" · ")}
+                      {[
+                        item.projectName,
+                        item.versionLabel,
+                        item.acceptedBy ? `签收人：${item.acceptedBy}` : item.assigneeName ? `责任人：${item.assigneeName}` : "",
+                      ].filter(Boolean).join(" · ")}
                     </div>
                   </button>
                 ))}

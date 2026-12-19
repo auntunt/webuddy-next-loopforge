@@ -2308,7 +2308,7 @@ document.getElementById('btnCreateNewWt').onclick = async () => {
         branch: document.getElementById('newWtBranch').value.trim(),
         baseBranch: document.getElementById('newWtBase').value.trim(),
         projectId: selectedPid,
-        localOnly: newWtProjectManual && !selectedPid
+        localOnly: !selectedPid
       })
     });
     document.getElementById('newWtModal').classList.remove('open');

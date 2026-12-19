@@ -144,3 +144,9 @@ test('buildLoopQuestionURL targets question anchor when waiting_human or questio
   assert.equal(waitingLoopOwnerHint({ forMe: true, assignee: '甲' }), '等你确认，其他成员也可协助');
   assert.equal(waitingLoopOwnerHint({ forMe: false, assignee: '甲' }), '等 甲 确认，你也可协助');
 });
+
+test('P2-03: macOS quitShortHint clarifies wake requirement without Linux/Windows mismatch', async () => {
+  const { backgroundQuitShortHint } = await import('./backgroundState.ts');
+  assert.equal(backgroundQuitShortHint('darwin'), '保持电脑唤醒，关窗或按 ⌘Q 后任务继续');
+  assert.doesNotMatch(backgroundQuitShortHint('linux'), /⌘Q/);
+});

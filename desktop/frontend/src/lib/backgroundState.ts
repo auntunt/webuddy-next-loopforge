@@ -64,9 +64,9 @@ export function detectDesktopOS(
 }
 
 export function backgroundQuitShortHint(os: DesktopOS): string {
-  if (os === 'darwin') return '关窗/⌘Q 后台继续';
-  if (os === 'windows') return '关闭窗口或退出后继续';
-  return '关闭窗口后后台继续';
+  if (os === 'darwin') return '保持电脑唤醒，关窗或按 ⌘Q 后任务继续';
+  if (os === 'windows') return '保持电脑唤醒，关闭窗口或退出后任务继续';
+  return '保持电脑唤醒，关闭窗口后任务继续';
 }
 
 export function backgroundQuitDescription(os: DesktopOS): string {

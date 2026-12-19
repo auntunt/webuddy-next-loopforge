@@ -112,7 +112,7 @@ export function NewWorktreeModal({ open, repoPaths, remote, onClose, onCreate }:
             取消
           </button>
           <button
-            onClick={() => onCreate(repoPath.trim(), branch.trim(), baseBranch.trim(), projectId.trim(), manualProject && !projectId.trim())}
+            onClick={() => onCreate(repoPath.trim(), branch.trim(), baseBranch.trim(), projectId.trim(), !projectId.trim())}
             className="h-8 rounded-md border border-[var(--primary)] bg-[var(--primary)] px-3 text-[12px] font-medium text-[var(--primary-foreground)] hover:brightness-110"
           >
             创建

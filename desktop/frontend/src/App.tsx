@@ -977,7 +977,7 @@ export default function App() {
       id: 'loop:' + lp.id,
       label: `${lp.status === 'waiting_human' ? '等待网页答复' : '后台执行中'}：${lp.topicTitle || lp.topicId}（第 ${Math.max(1, lp.round || 1)} 轮）`,
       hint: bgSummary.reachable
-        ? `${bgSummary.quitShortHint} · 管理`
+        ? '管理'
         : hasConfirmedReplyReceipt(lp)
           ? '答复已保存 · 待恢复'
           : lp.status === 'waiting_human'
@@ -1002,8 +1002,8 @@ export default function App() {
                   label: !bgSummary.reachable
                     ? '暂时联系不上后台 · 检查后离开'
                     : bgSummary.isSyncOnly
-                      ? '仅退出窗口，后台保持同步'
-                      : `仅退出窗口，后台继续运行（${bgSummary.totalCount || 1} 项任务）`,
+                      ? '关闭窗口，保持同步'
+                      : `关闭窗口，继续任务（${bgSummary.totalCount || 1} 项）`,
                   hint: bgSummary.reachable ? '安全离开' : '设备离线',
                   icon: <Terminal className="h-3.5 w-3.5" />,
                   run: async () => {
@@ -1117,8 +1117,7 @@ export default function App() {
           if (canStopDaemon) {
             return [{
               id: 'act:quit-stop',
-              label: '退出并停止本地后台',
-              hint: 'Quit',
+              label: '停止后台并退出',
               icon: <Terminal className="h-3.5 w-3.5" />,
               run: async () => {
                 const res = await window.go?.main?.App?.RequestQuit?.(true);
@@ -1132,8 +1131,7 @@ export default function App() {
           if (bgSummary.hasTasks || !bgSummary.reachable) return [];
           return [{
             id: 'act:quit-window',
-            label: '仅退出窗口，后台继续运行',
-            hint: 'Quit',
+            label: '关闭窗口，继续任务',
             icon: <Terminal className="h-3.5 w-3.5" />,
             run: async () => {
               const fresh = (await refreshBridgeStatus()) ?? bridgeStatus;
