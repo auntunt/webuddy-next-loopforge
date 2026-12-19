@@ -70,6 +70,61 @@ type SharedKnowledgeItem struct {
 	UpdatedAt         string                    `json:"updatedAt"`
 }
 
+type ruleFixWakeHub struct {
+	mu          sync.Mutex
+	seq         uint64
+	projectSeq  map[string]uint64
+	wildcardSeq uint64
+}
+
+var defaultRuleFixWakeHub = &ruleFixWakeHub{
+	projectSeq: map[string]uint64{},
+}
+
+func (w *ruleFixWakeHub) notify(scope, projectID string) {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.seq++
+	pid := strings.TrimSpace(projectID)
+	if strings.TrimSpace(scope) == "project" && pid != "" {
+		w.projectSeq[pid] = w.seq
+	} else {
+		w.wildcardSeq = w.seq
+	}
+}
+
+type projectWakeEntry struct {
+	projectID string
+	seq       uint64
+}
+
+func (w *ruleFixWakeHub) pendingProjects(ackedProjectSeq map[string]uint64, ackedWildcard uint64) (projects []projectWakeEntry, wildcard bool, curWildcard uint64) {
+	if w == nil {
+		return nil, false, ackedWildcard
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	curWildcard = w.wildcardSeq
+	if w.wildcardSeq > ackedWildcard {
+		wildcard = true
+	}
+	for pid, seq := range w.projectSeq {
+		if ackedProjectSeq == nil || seq > ackedProjectSeq[pid] {
+			projects = append(projects, projectWakeEntry{projectID: pid, seq: seq})
+		}
+	}
+	sort.Slice(projects, func(i, j int) bool {
+		if projects[i].seq != projects[j].seq {
+			return projects[i].seq > projects[j].seq
+		}
+		return projects[i].projectID < projects[j].projectID
+	})
+	return projects, wildcard, curWildcard
+}
+
 type sharedKBStore struct {
 	mu     sync.RWMutex
 	loaded bool
@@ -319,6 +374,7 @@ func (s *sharedKBStore) revokeByHuman(tenantID, id, actor, reason string) (Share
 			s.items[i].RevokeReason = strings.TrimSpace(reason)
 			s.items[i].UpdatedAt = now
 			_ = s.saveLocked()
+			defaultRuleFixWakeHub.notify(effectiveSharedKBScope(s.items[i]), s.items[i].SourceProjectID)
 			return s.items[i], true
 		}
 	}
@@ -457,7 +513,14 @@ func (s *sharedKBStore) upsert(item SharedKnowledgeItem) (SharedKnowledgeItem, e
 			item.ConflictNote = old.ConflictNote
 			item.HitCount = max(1, old.HitCount) + 1
 			s.items[matchIdx] = item
-			return item, s.saveLocked()
+			err := s.saveLocked()
+			if err == nil && (effectiveSharedKBScope(old) != effectiveSharedKBScope(item) || old.Mandatory != item.Mandatory || old.ApprovalStatus != item.ApprovalStatus || old.Revoked != item.Revoked || old.ExpiresAt != item.ExpiresAt || old.SourceProjectID != item.SourceProjectID) {
+				defaultRuleFixWakeHub.notify(effectiveSharedKBScope(item), item.SourceProjectID)
+				if old.SourceProjectID != "" && old.SourceProjectID != item.SourceProjectID {
+					defaultRuleFixWakeHub.notify(effectiveSharedKBScope(old), old.SourceProjectID)
+				}
+			}
+			return item, err
 		}
 
 		// Content changed: archive old revision into History (preserve old & new values!) and detect conflicts
@@ -483,7 +546,14 @@ func (s *sharedKBStore) upsert(item SharedKnowledgeItem) (SharedKnowledgeItem, e
 			item.ConflictNote = old.ConflictNote
 		}
 		s.items[matchIdx] = item
-		return item, s.saveLocked()
+		err := s.saveLocked()
+		if err == nil {
+			defaultRuleFixWakeHub.notify(effectiveSharedKBScope(item), item.SourceProjectID)
+			if old.SourceProjectID != "" && old.SourceProjectID != item.SourceProjectID {
+				defaultRuleFixWakeHub.notify(effectiveSharedKBScope(old), old.SourceProjectID)
+			}
+		}
+		return item, err
 	}
 
 	if item.ID == "" {
@@ -500,7 +570,11 @@ func (s *sharedKBStore) upsert(item SharedKnowledgeItem) (SharedKnowledgeItem, e
 	item.HitCount = 1
 	item.UpdatedAt = now
 	s.items = append(s.items, item)
-	return item, s.saveLocked()
+	err := s.saveLocked()
+	if err == nil {
+		defaultRuleFixWakeHub.notify(effectiveSharedKBScope(item), item.SourceProjectID)
+	}
+	return item, err
 }
 
 func (s *sharedKBStore) resolveConflict(tenantID, id string) (SharedKnowledgeItem, bool) {
@@ -614,6 +688,7 @@ func (s *sharedKBStore) confirmByHuman(tenantID, id, actor string) (SharedKnowle
 			s.items[i].ConflictNote = ""
 			s.items[i].UpdatedAt = now
 			_ = s.saveLocked()
+			defaultRuleFixWakeHub.notify(effectiveSharedKBScope(s.items[i]), s.items[i].SourceProjectID)
 			return s.items[i], true
 		}
 	}
@@ -628,6 +703,7 @@ func (s *sharedKBStore) remove(tenantID, id string) bool {
 		if it.TenantID == tenantID && it.ID == id {
 			s.items = append(s.items[:i], s.items[i+1:]...)
 			_ = s.saveLocked()
+			defaultRuleFixWakeHub.notify(effectiveSharedKBScope(it), it.SourceProjectID)
 			return true
 		}
 	}

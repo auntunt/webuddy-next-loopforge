@@ -19,6 +19,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -28,11 +29,20 @@ import (
 	"gorm.io/gorm"
 )
 
+type deviceRuleFixScanState struct {
+	ackedProjectSeq  map[string]uint64
+	ackedWildcardSeq uint64
+	cursorCreatedAt  *time.Time
+	cursorID         string
+}
+
 type collabHandlers struct {
 	*deps
 	knowSvc       *knowledge.Service
 	codeKB        *webuddykb.Service
 	notifications *notificationHandlers
+	ruleFixMu     sync.Mutex
+	ruleFixStates map[string]*deviceRuleFixScanState
 }
 
 const collabMaxSource = 15 << 20

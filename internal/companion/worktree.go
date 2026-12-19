@@ -54,6 +54,7 @@ type WorktreeStatus struct {
 // EnsureWorktreeRequest describes inputs to create or reuse an isolated worktree.
 type EnsureWorktreeRequest struct {
 	ProjectID        string
+	LocalOnly        bool
 	TicketID         string
 	ReviewID         string
 	SpaceID          string
@@ -237,6 +238,12 @@ func (m *WorktreeManager) EnsureWorktree(ctx context.Context, req EnsureWorktree
 			return nil, fmt.Errorf("工作区目录 %s 已登记到不同 Git 仓库，已保留原现场并中止操作", wtPath)
 		}
 		otherPID := strings.TrimSpace(other.ProjectID)
+		if req.LocalOnly && otherPID != "" {
+			return nil, &ErrWorktreeIdentity{
+				Code:    "worktree_project_conflict",
+				Message: fmt.Sprintf("此目录已绑定项目 %s（分支 %s），不能直接作为纯本地工作区复用；已保留原目录与手写资料，请另建独立分支或目录用于纯本地工作", otherPID, other.Branch),
+			}
+		}
 		if reqPID != "" && otherPID != "" && otherPID != reqPID {
 			return nil, fmt.Errorf("工作区目录 %s 已绑定项目 %s（分支 %s），不能重新关联到项目 %s；已保留原现场，请另建独立工作区", wtPath, otherPID, other.Branch, reqPID)
 		}
@@ -265,6 +272,12 @@ func (m *WorktreeManager) EnsureWorktree(ctx context.Context, req EnsureWorktree
 			continue
 		}
 		ePID := strings.TrimSpace(e.ProjectID)
+		if req.LocalOnly && ePID != "" {
+			return nil, &ErrWorktreeIdentity{
+				Code:    "worktree_project_conflict",
+				Message: fmt.Sprintf("此目录已绑定项目 %s（分支 %s），不能直接作为纯本地工作区复用；已保留原目录与手写资料，请另建独立分支或目录用于纯本地工作", ePID, e.Branch),
+			}
+		}
 		if reqPID != "" && ePID != "" && ePID != reqPID {
 			return nil, fmt.Errorf("工作区目录 %s 已绑定项目 %s（分支 %s），不能重新关联到项目 %s；已保留原现场，请另建独立工作区", wtPath, ePID, e.Branch, reqPID)
 		}

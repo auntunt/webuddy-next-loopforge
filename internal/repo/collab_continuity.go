@@ -244,7 +244,9 @@ func (r *CollabRepo) FindCollabCommandByRequest(topicID, requestID string) (doma
 
 func (r *CollabRepo) CreateCollabCommand(c domain.CollabCommand) (domain.CollabCommand, error) {
 	now := time.Now().UTC()
-	c.CreatedAt = now
+	if c.CreatedAt.IsZero() {
+		c.CreatedAt = now
+	}
 	c.UpdatedAt = now
 	if c.Status == "" {
 		c.Status = "queued"
@@ -318,15 +320,49 @@ func (r *CollabRepo) SupersedeOtherDeviceCollabCommands(topicID, keepDeviceID st
 // ListWaitingRuleFixCollabCommandsForDevice lists commands paused due to mandatory rule
 // budget overflow so claimCommands can re-check them after rules are shortened or revoked.
 func (r *CollabRepo) ListWaitingRuleFixCollabCommandsForDevice(deviceID string, limit int) ([]domain.CollabCommand, error) {
+	return r.ListWaitingRuleFixCollabCommandsAfter(deviceID, nil, "", limit)
+}
+
+// ListWaitingRuleFixCollabCommandsAfter returns up to limit waiting_rule_fix commands
+// strictly after the (afterCreatedAt, afterID) keyset cursor in (created_at ASC, id ASC) order.
+func (r *CollabRepo) ListWaitingRuleFixCollabCommandsAfter(deviceID string, afterCreatedAt *time.Time, afterID string, limit int) ([]domain.CollabCommand, error) {
 	if strings.TrimSpace(deviceID) == "" {
 		return nil, nil
 	}
 	if limit <= 0 || limit > 20 {
 		limit = 10
 	}
+	q := r.DB.Where("target_device_id = ? AND status = ?", deviceID, "waiting_rule_fix")
+	if afterCreatedAt != nil && !afterCreatedAt.IsZero() {
+		q = q.Where("(created_at > ? OR (created_at = ? AND id > ?))", *afterCreatedAt, *afterCreatedAt, afterID)
+	}
 	var rows []collabCommandRow
-	err := r.DB.Where("target_device_id = ? AND status = ?", deviceID, "waiting_rule_fix").
-		Order("created_at ASC, id ASC").
+	err := q.Order("created_at ASC, id ASC").Limit(limit).Find(&rows).Error
+	if err != nil {
+		return nil, err
+	}
+	out := make([]domain.CollabCommand, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, collabCommandFromRow(row))
+	}
+	return out, nil
+}
+
+// ListWaitingRuleFixCollabCommandsForProjects returns up to limit waiting_rule_fix commands
+// targeted at deviceID whose topics belong to one of projectIDs, enabling instant event-driven wakeup.
+func (r *CollabRepo) ListWaitingRuleFixCollabCommandsForProjects(deviceID string, projectIDs []string, limit int) ([]domain.CollabCommand, error) {
+	if strings.TrimSpace(deviceID) == "" || len(projectIDs) == 0 {
+		return nil, nil
+	}
+	if limit <= 0 || limit > 20 {
+		limit = 10
+	}
+	var rows []collabCommandRow
+	err := r.DB.Table("collab_commands").
+		Select("collab_commands.*").
+		Joins("JOIN collab_topics ON collab_topics.id = collab_commands.topic_id").
+		Where("collab_commands.target_device_id = ? AND collab_commands.status = ? AND collab_topics.project_id IN ?", deviceID, "waiting_rule_fix", projectIDs).
+		Order("collab_commands.created_at ASC, collab_commands.id ASC").
 		Limit(limit).
 		Find(&rows).Error
 	if err != nil {

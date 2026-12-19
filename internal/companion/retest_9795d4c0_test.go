@@ -436,3 +436,79 @@ func TestRetest9795d4c0P0BUnregisteredDirMidRunDriftAndRestartRecovery(t *testin
 	// Wait for workers to drain cleanly before TempDir removal.
 	time.Sleep(80 * time.Millisecond)
 }
+
+func TestRetest9795d4c0P1CLocalOnlyNeverInheritsTeamBindingAndPreservesExistingDir(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("WEBUDDY_COMPANION_HOME", filepath.Join(root, "home"))
+	t.Setenv("WEBUDDY_COMPANION_DISABLE_KEYRING", "1")
+
+	repoQ := initMarkedGitRepo(t, filepath.Join(root, "Q", "orders"), "Q")
+	cfg := DefaultConfig()
+	cfg.WorktreeRoot = filepath.Join(root, "worktrees")
+	cfg.RepoCacheRoot = filepath.Join(root, "cache")
+	cfg.RepoPaths = map[string]string{"proj-q": repoQ}
+	svc, err := NewService(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := NewServer(svc)
+
+	// 1. Create team worktree bound to proj-q and write Q rules context.
+	wtQ, err := svc.Worktrees.EnsureWorktree(t.Context(), EnsureWorktreeRequest{
+		ProjectID:  "proj-q",
+		RepoPath:   repoQ,
+		Branch:     "monthly-export",
+		BaseBranch: "main",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctxPath := filepath.Join(wtQ.Path, ".webuddy", "context.md")
+	if err := os.MkdirAll(filepath.Dir(ctxPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	priorContent := "# Q Team Rules\nQ-ONLY-733\n"
+	if err := os.WriteFile(ctxPath, []byte(priorContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Request pure-local creation on the SAME repo+branch -> MUST reject (409), NOT inherit proj-q, and preserve context.md!
+	body := `{"repoPath":` + jsonQuote(repoQ) + `,"branch":"monthly-export","baseBranch":"main","projectId":"","localOnly":true}`
+	req := httptest.NewRequest(http.MethodPost, "/api/worktrees", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("P1-C regression: pure-local on existing proj-q worktree must return 409, got %d body=%s", w.Code, w.Body.String())
+	}
+	afterBytes, _ := os.ReadFile(ctxPath)
+	if string(afterBytes) != priorContent {
+		t.Fatalf("P1-C regression: original context.md was modified: got %q", string(afterBytes))
+	}
+	stillQ, ok := svc.Worktrees.Get(wtQ.ID)
+	if !ok || stillQ.ProjectID != "proj-q" {
+		t.Fatalf("expected original worktree to remain bound to proj-q, got %+v", stillQ)
+	}
+
+	// 3. Control: pure-local on a DIFFERENT branch MUST succeed with empty projectId (no team binding)!
+	body2 := `{"repoPath":` + jsonQuote(repoQ) + `,"branch":"local-scratch","baseBranch":"main","projectId":"","localOnly":true}`
+	req2 := httptest.NewRequest(http.MethodPost, "/api/worktrees", strings.NewReader(body2))
+	req2.Header.Set("Content-Type", "application/json")
+	w2 := httptest.NewRecorder()
+	r.ServeHTTP(w2, req2)
+	if w2.Code != http.StatusOK {
+		t.Fatalf("control failed: pure-local on new branch should succeed, got %d body=%s", w2.Code, w2.Body.String())
+	}
+	var out2 struct {
+		Worktree WorktreeEntry `json:"worktree"`
+	}
+	_ = json.Unmarshal(w2.Body.Bytes(), &out2)
+	if out2.Worktree.ProjectID != "" {
+		t.Fatalf("control failed: pure-local worktree must have empty projectId, got %q", out2.Worktree.ProjectID)
+	}
+}
+
+func jsonQuote(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
+}

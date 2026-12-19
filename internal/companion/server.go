@@ -628,6 +628,7 @@ func NewServer(svc *Service) http.Handler {
 		}
 		entry, err := svc.Worktrees.EnsureWorktree(c.Request.Context(), EnsureWorktreeRequest{
 			ProjectID:  projectID,
+			LocalOnly:  body.LocalOnly,
 			TicketID:   body.TicketID,
 			Title:      body.Title,
 			RepoPath:   body.RepoPath,
@@ -637,6 +638,11 @@ func NewServer(svc *Service) http.Handler {
 			Prompt:     body.Prompt,
 		})
 		if err != nil {
+			var idErr *ErrWorktreeIdentity
+			if errors.As(err, &idErr) {
+				c.JSON(http.StatusConflict, gin.H{"ok": false, "code": idErr.Code, "error": idErr.Message})
+				return
+			}
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}

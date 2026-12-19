@@ -1283,58 +1283,153 @@ func (h *collabHandlers) claimCommands(c *gin.Context) {
 	dev.Status = "online"
 	_, _ = h.repo.UpsertCollabDevice(dev)
 
-	// First re-check any commands paused for waiting_rule_fix; if mandatory rules now
-	// fit completely, atomically promote each command once so saved replies/revisions resume cleanly.
+	// First re-check waiting_rule_fix commands using (1) event-driven priority wakeups for
+	// projects whose rules just changed, plus (2) a bounded advancing keyset cursor across
+	// all waiting_rule_fix commands so O(1) work per heartbeat stays fair even behind 10+
+	// unrelated blocked tasks in another project.
+	const waitingRuleFixPageSize = 10
 	var deliverable []domain.CollabCommand
-	if pausedCmds, pErr := h.repo.ListWaitingRuleFixCollabCommandsForDevice(dev.ID, 10); pErr == nil && len(pausedCmds) > 0 {
+	seenWaitingIDs := map[string]bool{}
+	tryPromoteWaitingRuleFix := func(pcmd domain.CollabCommand) bool {
+		if seenWaitingIDs[pcmd.ID] {
+			return false
+		}
+		seenWaitingIDs[pcmd.ID] = true
+		if pcmd.Kind != "start" && pcmd.Kind != "continue" && pcmd.Kind != "reply" {
+			return false
+		}
+		t, found, tErr := h.repo.GetCollabTopic(pcmd.TopicID)
+		if tErr != nil || !found || t.Status == "resolved" {
+			return false
+		}
+		if t.ExecutorDeviceID != "" && t.ExecutorDeviceID != dev.ID {
+			return false
+		}
+		entries, _ := h.repo.ListCollabEntries(t.ID)
+		sources, _ := h.repo.ListCollabSources(t.ID)
+		extraForCmd := activeCycleReopenInstruction(h.repo, t, entries, pcmd.TargetRound, pcmd.MetaJSON)
+		extraQuery := ""
+		if pcmd.Kind != "start" && strings.TrimSpace(pcmd.PayloadMarkdown) != "" {
+			extraQuery = strings.TrimSpace(extraForCmd + "\n" + pcmd.PayloadMarkdown)
+		}
+		frozen, budgetErr := h.validateMandatoryRulesForCommand(t, entries, sources, extraForCmd, extraQuery)
+		if budgetErr != nil {
+			return false
+		}
+		promoted, okPromoted, prErr := h.repo.PromoteWaitingRuleFixCommandToClaimed(pcmd.ID, dev.ID)
+		if prErr != nil || !okPromoted {
+			return false
+		}
+		updatedMeta := mergeCommandRuleMeta(promoted.MetaJSON, frozen)
+		promoted.MetaJSON = updatedMeta
+		if promoted.Kind == "start" {
+			promoted.PayloadMarkdown = applyCommandHandoffNotice(updatedMeta, frozen.PromptMarkdown)
+		}
+		if saved, uErr := h.repo.UpdateCollabCommand(promoted); uErr == nil {
+			promoted = saved
+		}
+		if run, rOK, _ := h.repo.LatestCollabDispatchRun(t.ID); rOK && (promoted.TargetRunID == "" || run.ID == promoted.TargetRunID || run.Status == "waiting_rule_fix") {
+			run.ContextVersion = frozen.ContextVersion
+			run.RuleRefs = frozen.Rules
+			if raw, mErr := json.Marshal(frozen.Rules); mErr == nil {
+				run.RuleRefsJSON = string(raw)
+			}
+			if run.Status == "waiting_rule_fix" {
+				run.Status = "queued"
+				run.Verdict = "queued"
+				run.LastError = ""
+			}
+			_, _ = h.repo.UpdateCollabDispatchRun(run)
+		}
+		deliverable = append(deliverable, promoted)
+		return true
+	}
+
+	h.ruleFixMu.Lock()
+	if h.ruleFixStates == nil {
+		h.ruleFixStates = map[string]*deviceRuleFixScanState{}
+	}
+	scanState := h.ruleFixStates[dev.ID]
+	if scanState == nil {
+		scanState = &deviceRuleFixScanState{ackedProjectSeq: map[string]uint64{}}
+		h.ruleFixStates[dev.ID] = scanState
+	}
+	if scanState.ackedProjectSeq == nil {
+		scanState.ackedProjectSeq = map[string]uint64{}
+	}
+	wokenEntries, wokenWildcard, curWildcardSeq := defaultRuleFixWakeHub.pendingProjects(scanState.ackedProjectSeq, scanState.ackedWildcardSeq)
+	if wokenWildcard && curWildcardSeq > scanState.ackedWildcardSeq {
+		scanState.ackedWildcardSeq = curWildcardSeq
+	}
+	curAfterTime := scanState.cursorCreatedAt
+	curAfterID := scanState.cursorID
+	h.ruleFixMu.Unlock()
+
+	// Pass 1 (event-driven per-project wakeup): inspect at most 5 most-recently-updated
+	// projects, dividing the 10-row budget across them so one project with many stuck rows
+	// can never starve another woken project.
+	if len(wokenEntries) > 0 {
+		const maxWokenProjects = 5
+		batch := wokenEntries
+		if len(batch) > maxWokenProjects {
+			batch = batch[:maxWokenProjects]
+		}
+		perProj := waitingRuleFixPageSize / len(batch)
+		if perProj < 2 {
+			perProj = 2
+		}
+		for _, we := range batch {
+			wokenCmds, wErr := h.repo.ListWaitingRuleFixCollabCommandsForProjects(dev.ID, []string{we.projectID}, perProj)
+			if wErr != nil {
+				continue
+			}
+			promotedForProject := 0
+			for _, pcmd := range wokenCmds {
+				if tryPromoteWaitingRuleFix(pcmd) {
+					promotedForProject++
+				}
+			}
+			// Mark this wake sequence acked unless we filled the slice AND actually unblocked
+			// commands (meaning more ready commands for this project may still be waiting).
+			if promotedForProject == 0 || len(wokenCmds) < perProj {
+				h.ruleFixMu.Lock()
+				if st := h.ruleFixStates[dev.ID]; st != nil {
+					if st.ackedProjectSeq == nil {
+						st.ackedProjectSeq = map[string]uint64{}
+					}
+					if we.seq > st.ackedProjectSeq[we.projectID] {
+						st.ackedProjectSeq[we.projectID] = we.seq
+					}
+				}
+				h.ruleFixMu.Unlock()
+			}
+		}
+	}
+
+	pausedCmds, pErr := h.repo.ListWaitingRuleFixCollabCommandsAfter(dev.ID, curAfterTime, curAfterID, waitingRuleFixPageSize)
+	if pErr == nil && len(pausedCmds) == 0 && curAfterTime != nil {
+		// Reached end of queue; wrap once to the start of the queue on this poll.
+		curAfterTime = nil
+		curAfterID = ""
+		pausedCmds, pErr = h.repo.ListWaitingRuleFixCollabCommandsAfter(dev.ID, nil, "", waitingRuleFixPageSize)
+	}
+	if pErr == nil {
+		var nextCreatedAt *time.Time
+		nextID := ""
+		if len(pausedCmds) == waitingRuleFixPageSize {
+			last := pausedCmds[len(pausedCmds)-1]
+			ts := last.CreatedAt
+			nextCreatedAt = &ts
+			nextID = last.ID
+		}
+		h.ruleFixMu.Lock()
+		if st := h.ruleFixStates[dev.ID]; st != nil {
+			st.cursorCreatedAt = nextCreatedAt
+			st.cursorID = nextID
+		}
+		h.ruleFixMu.Unlock()
 		for _, pcmd := range pausedCmds {
-			if pcmd.Kind != "start" && pcmd.Kind != "continue" && pcmd.Kind != "reply" {
-				continue
-			}
-			t, found, tErr := h.repo.GetCollabTopic(pcmd.TopicID)
-			if tErr != nil || !found || t.Status == "resolved" {
-				continue
-			}
-			if t.ExecutorDeviceID != "" && t.ExecutorDeviceID != dev.ID {
-				continue
-			}
-			entries, _ := h.repo.ListCollabEntries(t.ID)
-			sources, _ := h.repo.ListCollabSources(t.ID)
-			extraForCmd := activeCycleReopenInstruction(h.repo, t, entries, pcmd.TargetRound, pcmd.MetaJSON)
-			extraQuery := ""
-			if pcmd.Kind != "start" && strings.TrimSpace(pcmd.PayloadMarkdown) != "" {
-				extraQuery = strings.TrimSpace(extraForCmd + "\n" + pcmd.PayloadMarkdown)
-			}
-			frozen, budgetErr := h.validateMandatoryRulesForCommand(t, entries, sources, extraForCmd, extraQuery)
-			if budgetErr != nil {
-				continue
-			}
-			promoted, okPromoted, prErr := h.repo.PromoteWaitingRuleFixCommandToClaimed(pcmd.ID, dev.ID)
-			if prErr != nil || !okPromoted {
-				continue
-			}
-			updatedMeta := mergeCommandRuleMeta(promoted.MetaJSON, frozen)
-			promoted.MetaJSON = updatedMeta
-			if promoted.Kind == "start" {
-				promoted.PayloadMarkdown = applyCommandHandoffNotice(updatedMeta, frozen.PromptMarkdown)
-			}
-			if saved, uErr := h.repo.UpdateCollabCommand(promoted); uErr == nil {
-				promoted = saved
-			}
-			if run, rOK, _ := h.repo.LatestCollabDispatchRun(t.ID); rOK && (promoted.TargetRunID == "" || run.ID == promoted.TargetRunID || run.Status == "waiting_rule_fix") {
-				run.ContextVersion = frozen.ContextVersion
-				run.RuleRefs = frozen.Rules
-				if raw, mErr := json.Marshal(frozen.Rules); mErr == nil {
-					run.RuleRefsJSON = string(raw)
-				}
-				if run.Status == "waiting_rule_fix" {
-					run.Status = "queued"
-					run.Verdict = "queued"
-					run.LastError = ""
-				}
-				_, _ = h.repo.UpdateCollabDispatchRun(run)
-			}
-			deliverable = append(deliverable, promoted)
+			tryPromoteWaitingRuleFix(pcmd)
 		}
 	}
 
