@@ -347,10 +347,15 @@ function collabDraftHasUnavailableTarget(d) {
 function collabDraftNeedsExplicitRetargetMode(d) {
   if (!d) return false;
   if (collabDraftHasUnavailableTarget(d)) return true;
-  if (d.retargetActive === true) return true;
-  const pending = String(d.pendingRetargetProjectId || '').trim();
-  const orig = collabDraftExplicitTarget(d);
-  return !!pending && pending !== orig;
+  return d.retargetActive === true;
+}
+function collabDraftSavedExplicitTarget(d, storageKey = '') {
+  if (!d) return '';
+  if (d.explicitTargetCleared === true) return '';
+  if (collabValidProject(d.pendingRetargetProjectId)) return d.pendingRetargetProjectId;
+  if (collabValidProject(d.targetProjectId)) return d.targetProjectId;
+  if (storageKey && storageKey !== '__unassigned__' && collabValidProject(storageKey)) return storageKey;
+  return '';
 }
 function collabRetargetNoticeText(origLabel, origUnavailable, selectedProj) {
   if (selectedProj?.name) {
@@ -391,6 +396,7 @@ function collabNormalizeHomeDraftEntry(raw, fallbackKey = '') {
     targetProjectId,
     pendingRetargetProjectId: String(raw.pendingRetargetProjectId || '').trim(),
     retargetActive: raw.retargetActive === true,
+    explicitTargetCleared: raw.explicitTargetCleared === true,
     targetProjectName: String(raw.targetProjectName || '').trim(),
     hasSkippedAttachments: !!raw.hasSkippedAttachments,
     workbenchTransferId: String(raw.workbenchTransferId || '').trim(),
@@ -682,7 +688,9 @@ function collabStageHomeDraft(draft) {
     ? Number(draft.contentRev)
     : (preserveId ? Number(prev?.contentRev || 0) + 1 : 1);
   const targetProjObj = projs.find(p => p.id === targetPid);
-  const targetProjectName = String(draft?.targetProjectName || targetProjObj?.name || (preserveId && prev?.targetProjectId === targetPid ? prev?.targetProjectName : '') || '').trim();
+  const targetProjectName = draft?.targetProjectName !== undefined
+    ? String(draft.targetProjectName).trim()
+    : String(targetProjObj?.name || (preserveId && prev?.targetProjectId === targetPid ? prev?.targetProjectName : '') || '').trim();
   const now = new Date().toISOString();
   const entry = {
     draftId,
@@ -696,6 +704,7 @@ function collabStageHomeDraft(draft) {
     targetProjectId: targetPid,
     pendingRetargetProjectId: String(draft?.pendingRetargetProjectId || '').trim(),
     retargetActive: draft?.retargetActive !== undefined ? !!draft.retargetActive : !!(preserveId && prev?.retargetActive),
+    explicitTargetCleared: draft?.explicitTargetCleared !== undefined ? !!draft.explicitTargetCleared : !!(preserveId && prev?.explicitTargetCleared),
     targetProjectName,
     hasSkippedAttachments: !!draft?.hasSkippedAttachments,
     workbenchTransferId: wbTransferId || (preserveId ? String(prev?.workbenchTransferId || '') : ''),
@@ -1436,6 +1445,7 @@ async function collabSave(t) {
     repositoryId: String(t.repositoryId || ''),
     baseBranch: String(t.baseBranch || ''),
     headCommitSha: String(t.headCommitSha || ''),
+    boundWorkspaceId: String(t.boundWorkspaceId || ''),
     docMarkdown: String(t.docMarkdown || ''),
     acceptanceCriteria: String(t.acceptanceCriteria || ''),
     verifyCmd: String(t.verifyCmd || ''),
@@ -1453,6 +1463,7 @@ async function collabSave(t) {
       String(normSaved.repositoryId || '') !== prevTopicSnap.repositoryId ||
       String(normSaved.baseBranch || '') !== prevTopicSnap.baseBranch ||
       String(normSaved.headCommitSha || '') !== prevTopicSnap.headCommitSha ||
+      String(normSaved.boundWorkspaceId || '') !== prevTopicSnap.boundWorkspaceId ||
       String(normSaved.docMarkdown || '') !== prevTopicSnap.docMarkdown ||
       String(normSaved.acceptanceCriteria || '') !== prevTopicSnap.acceptanceCriteria ||
       String(normSaved.verifyCmd || '') !== prevTopicSnap.verifyCmd ||
@@ -1788,6 +1799,7 @@ async function loadCollabView() {
     const pendingHandoff = collabConsumePendingHomeHandoff();
     const urlPid = (() => { try { return new URL(location.href).searchParams.get('projectId') || ''; } catch (_) { return ''; } })();
     if (pendingHandoff) {
+      collabUI.focusedDraftKey = '';
       if (collabValidProject(pendingHandoff.projectId)) {
         collabUI.projectId = pendingHandoff.projectId;
       } else if (collabProjects().length === 1 && !collabDraftHasUnavailableTarget(pendingHandoff)) {
@@ -2071,15 +2083,21 @@ function collabRender() {
   const metrics = t ? collabParseMetrics(t.metricsJson) : [];
   const projects = state.data?.projects || [];
   const hasSelectedProjOpt = !collabUI.projectId || projects.some(p => p.id === collabUI.projectId);
-  const focusedDifferentProject = !!focusedEntry && activeEntry.storageKey !== '__unassigned__' && activeEntry.storageKey !== curPid && collabValidProject(activeEntry.storageKey);
-  const showExplicitProjPicker = (!collabUI.projectId && projects.length > 1) || isOrphanedDraft || focusedDifferentProject;
+  const focusedDifferentProject = !!focusedEntry && activeEntry.storageKey !== curPid;
+  const hasExplicitRetargetChoice = !!homeDraft && (
+    homeDraft.explicitTargetCleared === true ||
+    (collabValidProject(homeDraft.pendingRetargetProjectId) && homeDraft.pendingRetargetProjectId !== curPid) ||
+    (activeEntry?.storageKey === '__unassigned__' && (projects.length > 1 || collabValidProject(homeDraft.targetProjectId)))
+  );
+  const showExplicitProjPicker = (!collabUI.projectId && projects.length > 1) || isOrphanedDraft || focusedDifferentProject || hasExplicitRetargetChoice;
+  const prevHasProjPicker = prevSameContext && !!prevForm?.elements?.projectId;
   const selectedNewProj = isOrphanedDraft
     ? (collabValidProject(homeDraft?.pendingRetargetProjectId) ? homeDraft.pendingRetargetProjectId : '')
-    : (focusedDifferentProject
-      ? (collabValidProject(prevNewProj) ? prevNewProj : activeEntry.storageKey)
-      : (!collabUI.projectId && projects.length > 1
-        ? (collabValidProject(prevNewProj) ? prevNewProj : (collabValidProject(homeDraft?.pendingRetargetProjectId) ? homeDraft.pendingRetargetProjectId : (collabValidProject(homeDraft?.targetProjectId) ? homeDraft.targetProjectId : (collabValidProject(homeDraft?.projectId) ? homeDraft.projectId : ''))))
-        : ''));
+    : (showExplicitProjPicker
+      ? (prevHasProjPicker
+        ? (collabValidProject(prevNewProj) ? prevNewProj : '')
+        : collabDraftSavedExplicitTarget(homeDraft, activeEntry?.storageKey))
+      : '');
   const needsExplicitRetarget = isOrphanedDraft && !selectedNewProj;
   const origUnavailableLabel = isOrphanedDraft
     ? (projects.find(p => p.id === collabDraftExplicitTarget(homeDraft))?.name || homeDraft?.targetProjectName || homeDraft?.targetProjectId || homeDraft?.projectId || '原项目')
@@ -2192,6 +2210,7 @@ function collabRender() {
     newForm.dataset.draftProject = liveStorageKey;
     newForm.dataset.orphanedDraft = liveOrphaned ? '1' : '';
     newForm.dataset.focusedDraft = focusedDifferentProject ? '1' : '';
+    newForm.dataset.explicitPicker = showExplicitProjPicker ? '1' : '';
     newForm.querySelectorAll?.('[data-open-other-draft]')?.forEach?.(btn => {
       btn.onclick = () => {
         const nextKey = String(btn.dataset?.openOtherDraft || '').trim();
@@ -2276,11 +2295,24 @@ function collabRender() {
       const formTitle = String(newForm.elements.title?.value || '').trim();
       const nextTitleCustomized = fromTitle ? true : !!liveDraft.titleCustomized;
       const resolvedTitle = nextTitleCustomized ? formTitle : (formTitle || (trimmedBody ? collabDeriveDraftTitle(trimmedBody) : liveDraft.title || ''));
-      const explicitPickerVal = String(newForm.elements.projectId?.value || '').trim();
+      const hasPickerEl = !!newForm.elements?.projectId;
+      const explicitPickerVal = hasPickerEl ? String(newForm.elements.projectId.value || '').trim() : '';
+      const validExplicitPid = collabValidProject(explicitPickerVal) ? explicitPickerVal : '';
+      const explicitTargetCleared = hasPickerEl
+        ? !validExplicitPid
+        : (liveDraft.explicitTargetCleared === true);
+      const pendingRetargetPid = hasPickerEl
+        ? validExplicitPid
+        : String(liveDraft.pendingRetargetProjectId || '').trim();
       const selectedTargetPid = liveOrphaned
         ? (liveDraft.targetProjectId || '')
-        : String(explicitPickerVal || (liveStorageKey !== '__unassigned__' ? liveStorageKey : '')).trim();
-      const targetProjObj = projects.find(p => p.id === selectedTargetPid);
+        : (hasPickerEl
+          ? (liveStorageKey === '__unassigned__' ? validExplicitPid : (liveDraft.projectId || liveStorageKey))
+          : String(liveDraft.targetProjectId || (liveStorageKey !== '__unassigned__' ? liveStorageKey : '')).trim());
+      const targetProjObj = projects.find(p => p.id === (pendingRetargetPid || selectedTargetPid));
+      const nextTargetProjName = (liveStorageKey === '__unassigned__' && explicitTargetCleared)
+        ? ''
+        : (targetProjObj?.name || (liveOrphaned ? liveDraft.targetProjectName : '') || '');
       const editedWhileSubmitting = !!newForm._submitting || !!collabUI.createSubmitting;
       const keepRetargetActive = liveOrphaned || liveDraft.retargetActive === true;
       const staged = collabStageHomeDraft({
@@ -2295,9 +2327,10 @@ function collabRender() {
         text: trimmedBody,
         projectId: liveStorageKey === '__unassigned__' ? '' : liveStorageKey,
         targetProjectId: selectedTargetPid,
-        pendingRetargetProjectId: collabValidProject(explicitPickerVal) ? explicitPickerVal : '',
+        pendingRetargetProjectId: pendingRetargetPid,
         retargetActive: keepRetargetActive,
-        targetProjectName: targetProjObj?.name || liveDraft.targetProjectName || '',
+        explicitTargetCleared,
+        targetProjectName: nextTargetProjName,
       });
       if (staged) {
         liveDraft = staged;
@@ -2367,7 +2400,8 @@ function collabRender() {
       const activePid = String(collabUI.projectId || '').trim();
       const orphanedMode = form?.dataset?.orphanedDraft === '1';
       const focusedDiffMode = form?.dataset?.focusedDraft === '1';
-      const hasProjPicker = (orphanedMode || focusedDiffMode || (!activePid && collabProjects().length > 1)) && !!form.elements?.projectId;
+      const explicitPickerMode = form?.dataset?.explicitPicker === '1';
+      const hasProjPicker = (explicitPickerMode || orphanedMode || focusedDiffMode || (!activePid && collabProjects().length > 1)) && !!form.elements?.projectId;
       const explicitProj = hasProjPicker ? String(form.elements.projectId.value || '').trim() : '';
       if ((orphanedMode && !collabValidProject(explicitProj)) || (hasProjPicker && !explicitProj)) {
         form.elements.projectId?.focus?.();
@@ -2385,7 +2419,11 @@ function collabRender() {
       }
       const dsProj = String(form?.dataset?.draftProject || '').trim();
       const dsDraftId = String(form?.dataset?.draftId || '').trim();
-      if (!orphanedMode && !focusedDiffMode && dsProj && dsProj !== '__unassigned__' && projectId && dsProj !== projectId) {
+      if (!hasProjPicker && dsProj === '__unassigned__' && collabProjects().length > 1) {
+        collabRender();
+        throw new Error('请先为未分配草稿明确选择目标项目后再创建');
+      }
+      if (!orphanedMode && !focusedDiffMode && !hasProjPicker && dsProj && dsProj !== '__unassigned__' && projectId && dsProj !== projectId) {
         collabRender();
         throw new Error('项目已切换，请核对当前项目和草稿内容后再创建');
       }
@@ -3506,10 +3544,14 @@ function collabProgress(d) {
   } else if (stopUnconfirmed) {
     if (isPeerHandoff) {
       status = '等待确认停止';
-      const reasonDetail = d.handoffStopReason || '原设备超时未确认停止';
+      const rawStopReason = String(d.handoffStopReason || '').trim();
+      const parenMatch = rawStopReason.match(/[（(]([^）)]+)[）)]/);
+      const briefStopCause = parenMatch
+        ? parenMatch[1].trim()
+        : (rawStopReason.replace(/^暂时无法确认原电脑已停止[（(]?/, '').replace(/[）)]?[；;].*$/, '').trim() || '原设备超时未确认停止');
       headline = d.canHandoff === true
-        ? `${handoffInitiator} 已发起转交，暂未确认原电脑停止（${reasonDetail}）；通常由发起人核对处理，你也可核对原设备产物后协助决定`
-        : `${handoffInitiator} 已发起转交，暂未确认原电脑停止（${reasonDetail}）；请等待发起人或负责人确认`;
+        ? `${handoffInitiator} 已发起转交，暂未确认原电脑停止（${briefStopCause}）；通常由发起人处理，你也可核对原设备产物后协助决定`
+        : `${handoffInitiator} 已发起转交，暂未确认原电脑停止（${briefStopCause}）；请等待发起人或负责人确认`;
       primaryAction = '';
     } else {
       status = '需要你补充';
@@ -3662,7 +3704,11 @@ function collabProgress(d) {
     headline = `${candidate?.versionLabel || '当前版本'} 已通过当前环境验收，下一步由指定负责人处理目标环境验证`;
     primaryAction = '查看下一步';
   } else if (latestRun && (verdict === 'done' || verdict === 'passed')) {
-    if (candIncomplete) {
+    if (candStale && candidate?.verificationStatus === 'passed') {
+      status = '需要你补充';
+      headline = candidate.reverifyReason || `${candidate.versionLabel} 基于旧要求，需按新要求复验`;
+      primaryAction = '查看结果';
+    } else if (candIncomplete) {
       status = '处理失败';
       headline = `${candidate.versionLabel} 证据待补齐，暂不能验收`;
       primaryAction = '查看结果';
@@ -3696,7 +3742,10 @@ function collabProgress(d) {
     headline = `${candidate?.versionLabel || '当前版本'} 已验收完成，无需再操作`;
     primaryAction = '查看交付记录';
   } else if (candidate || ai) {
-    if (candIncomplete) {
+    if (candStale && candidate?.verificationStatus === 'passed') {
+      status = '需要你补充';
+      headline = candidate.reverifyReason || `${candidate.versionLabel} 基于旧要求，需按新要求复验`;
+    } else if (candIncomplete) {
       status = '处理失败';
       headline = `${candidate.versionLabel} 证据待补齐，暂不能验收`;
     } else if (candStale) {
@@ -3925,11 +3974,15 @@ function collabResultHTML(d, {candidate:c, ai, receipt, questions, accepted, has
   const meaningfulQuestions = (accepted && !hasNextStage && d.topic.status === 'resolved')
     ? []
     : (questions || []).filter(e => String(e.summary || '').trim() !== '继续修改');
-  const notes = [d.sheet?.nextGap, c?.reverifyReason, ...meaningfulQuestions.map(e => e.summary || e.bodyMarkdown)].filter(Boolean);
+  const rawNextGap = String(d.sheet?.nextGap || '').trim();
   const topicOwner = String(d.topic?.createdBy || d.topic?.updatedBy || '').trim();
   const meLogin = String(state.currentUser?.loginName || '').trim();
   const meName = String(state.currentUser?.name || state.currentUser?.chineseName || '').trim();
   const showTeamCollabHint = !!(topicOwner && (meLogin || meName) && topicOwner !== meLogin && topicOwner !== meName && !returned && !notCurrent && !runActiveNewRound && !(accepted && !hasNextStage && d.topic.status === 'resolved'));
+  const displayNextGap = showTeamCollabHint
+    ? rawNextGap.replace(/\s*·\s*责任人：[^·\n]+$/, '').trim()
+    : rawNextGap;
+  const notes = [displayNextGap, c?.reverifyReason, ...meaningfulQuestions.map(e => e.summary || e.bodyMarkdown)].filter(Boolean);
   const artifacts = [...(c?.artifacts || []), ...(ai?.artifacts || [])];
   const rulesUsed = c?.appliedRules || [];
   const nextRules = c?.nextRoundRules || [];
