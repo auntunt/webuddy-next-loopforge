@@ -635,6 +635,11 @@ func (h *collabHandlers) enrichTopicDetail(c *gin.Context, t domain.CollabTopic,
 			}
 		}
 	}
+	if allSources, sErr := h.repo.ListCollabSources(t.ID); sErr == nil {
+		if sheet, shErr := h.buildUnifiedDeliverySheet(t, entries); shErr == nil {
+			resp["workSummary"] = h.buildCollabWorkSummary(c, t, entries, allSources, sheet)
+		}
+	}
 }
 
 func isActiveCollabRun(status string) bool {
@@ -2010,6 +2015,7 @@ func (h *collabHandlers) ackCommand(c *gin.Context) {
 	if nextIssueStatus != "" && updatedTopic.Status != "resolved" {
 		h.updateLinkedIssueStatus(updatedTopic, nextIssueStatus)
 	}
+	defaultEventHub.publish("collab_changed", updatedTopic.ProjectID, updatedTopic.ID)
 	notified, notifConfigured := 0, h.hasNotificationChannel(updatedTopic.ProjectID)
 	if notifyKey != "" {
 		notified, notifConfigured = h.enqueueCollabNotification(updatedTopic, notifyKey, notifyType, notifyMsg)
@@ -2217,6 +2223,14 @@ func (h *collabHandlers) dispatchTopic(c *gin.Context) {
 		var openTR *collabTakeoverRequest
 		if latestTR != nil && latestTR.Status == "open" {
 			openTR = latestTR
+			if authRequired() && targetDev.OwnerUserID > 0 && actorUID > 0 && targetDev.OwnerUserID != actorUID {
+				return &deliveryError{
+					status:  403,
+					code:    "takeover_required",
+					message: "对方尚未接手，不能直接调用其个人执行设备，请等待同事点击「接手并开始」",
+					current: &fresh,
+				}
+			}
 		}
 		curCand, hasCurCand, curCandStage, curCandAccEnv := currentDeliveryCandidateState(entries)
 		resolvedOrAccepted := fresh.Status == "resolved" || isCandidateFullyAccepted(curCand, curCandStage, curCandAccEnv)
@@ -2718,6 +2732,7 @@ func (h *collabHandlers) dispatchTopic(c *gin.Context) {
 	}
 	linkedIssue := h.ensureLinkedIssue(updatedTopic)
 	h.updateLinkedIssueStatus(updatedTopic, "in_progress")
+	defaultEventHub.publish("collab_changed", updatedTopic.ProjectID, updatedTopic.ID)
 	if linkedIssue != nil {
 		linkedIssue.Status = "in_progress"
 	}
@@ -3027,6 +3042,9 @@ func (h *collabHandlers) followUpTopic(c *gin.Context) {
 	}
 	if !replay && cmd.Status != "waiting_rule_fix" {
 		h.updateLinkedIssueStatus(updatedTopic, "in_progress")
+	}
+	if !replay {
+		defaultEventHub.publish("collab_changed", updatedTopic.ProjectID, updatedTopic.ID)
 	}
 	code := 201
 	if replay {
@@ -4961,6 +4979,7 @@ func (h *collabHandlers) ingestLoopEvent(c *gin.Context) {
 	if nextIssueStatus != "" && updatedTopic.Status != "resolved" {
 		h.updateLinkedIssueStatus(updatedTopic, nextIssueStatus)
 	}
+	defaultEventHub.publish("collab_changed", updatedTopic.ProjectID, updatedTopic.ID)
 	notified, notifConfigured := 0, h.hasNotificationChannel(updatedTopic.ProjectID)
 	if notifyKey != "" {
 		notifyMetaJSON := ""
@@ -5395,6 +5414,20 @@ func (h *collabHandlers) projectTakeoverCandidates(c *gin.Context, t domain.Coll
 	return out
 }
 
+type requestTakeoverInput struct {
+	RequestID       string `json:"requestId"`
+	AssigneeUserID  int64  `json:"assigneeUserId"`
+	OpenToTeam      bool   `json:"openToTeam"`
+	Note            string `json:"note"`
+	TaskRequirement string `json:"taskRequirement"`
+	PrivateNote     string `json:"privateNote"`
+	HandoffMessage  string `json:"handoffMessage"`
+	NoteIsPrivate   bool   `json:"noteIsPrivate"`
+	RequestedTool   string `json:"requestedTool"`
+	Tool            string `json:"tool"`
+	ToolExplicit    bool   `json:"toolExplicit"`
+}
+
 // POST /api/collab/topics/:id/request-takeover
 // Allows a browser-only project writer without an authorized device to request
 // a colleague or the project owner/duty writer to take over, without exposing
@@ -5404,23 +5437,15 @@ func (h *collabHandlers) requestTakeover(c *gin.Context) {
 	if !ok {
 		return
 	}
-	var in struct {
-		RequestID       string `json:"requestId"`
-		AssigneeUserID  int64  `json:"assigneeUserId"`
-		OpenToTeam      bool   `json:"openToTeam"`
-		Note            string `json:"note"`
-		TaskRequirement string `json:"taskRequirement"`
-		PrivateNote     string `json:"privateNote"`
-		HandoffMessage  string `json:"handoffMessage"`
-		NoteIsPrivate   bool   `json:"noteIsPrivate"`
-		RequestedTool   string `json:"requestedTool"`
-		Tool            string `json:"tool"`
-		ToolExplicit    bool   `json:"toolExplicit"`
-	}
+	var in requestTakeoverInput
 	if err := c.ShouldBindJSON(&in); err != nil {
 		collabError(c, 400, err)
 		return
 	}
+	h.requestTakeoverTopic(c, t, in)
+}
+
+func (h *collabHandlers) requestTakeoverTopic(c *gin.Context, t domain.CollabTopic, in requestTakeoverInput) {
 	if !validCollabInput(c, in.Note) || !validCollabInput(c, in.TaskRequirement) || !validCollabInput(c, in.PrivateNote) || !validCollabInput(c, in.HandoffMessage) {
 		return
 	}
@@ -5737,6 +5762,7 @@ func (h *collabHandlers) requestTakeover(c *gin.Context) {
 		}
 		// Never include privateNote in project-channel notifications.
 		notified, notifConfigured = h.enqueueCollabNotification(updated, "takeover:"+savedReq.ID, "waiting", notifyMsg)
+		defaultEventHub.publish("collab_changed", updated.ProjectID, updated.ID)
 	}
 	takeoverNotif := h.takeoverNotificationSummary(updated, &savedReq)
 	status := 201
@@ -5847,6 +5873,19 @@ func (h *collabHandlers) takeoverNotificationSummary(t domain.CollabTopic, req *
 	}
 }
 
+type acceptTakeoverInput struct {
+	RequestID              string  `json:"requestId"`
+	Tool                   string  `json:"tool"`
+	DeviceID               string  `json:"deviceId"`
+	ToolExplicit           bool    `json:"toolExplicit"`
+	ConfirmToolSwitch      bool    `json:"confirmToolSwitch"`
+	ExpectedUpdatedAt      string  `json:"expectedUpdatedAt"`
+	ExpectedContextVersion int     `json:"expectedContextVersion"`
+	Title                  *string `json:"title"`
+	DocMarkdown            *string `json:"docMarkdown"`
+	AcceptanceCriteria     *string `json:"acceptanceCriteria"`
+}
+
 // POST /api/collab/topics/:id/accept-takeover
 // Atomically accepts an open takeover request using the accepting colleague's
 // own authorized device (never auto-triggering another user's device).
@@ -5855,22 +5894,15 @@ func (h *collabHandlers) acceptTakeover(c *gin.Context) {
 	if !ok {
 		return
 	}
-	var in struct {
-		RequestID              string  `json:"requestId"`
-		Tool                   string  `json:"tool"`
-		DeviceID               string  `json:"deviceId"`
-		ToolExplicit           bool    `json:"toolExplicit"`
-		ConfirmToolSwitch      bool    `json:"confirmToolSwitch"`
-		ExpectedUpdatedAt      string  `json:"expectedUpdatedAt"`
-		ExpectedContextVersion int     `json:"expectedContextVersion"`
-		Title                  *string `json:"title"`
-		DocMarkdown            *string `json:"docMarkdown"`
-		AcceptanceCriteria     *string `json:"acceptanceCriteria"`
-	}
+	var in acceptTakeoverInput
 	if err := c.ShouldBindJSON(&in); err != nil && !errors.Is(err, io.EOF) {
 		collabError(c, 400, err)
 		return
 	}
+	h.acceptTakeoverTopic(c, t, in)
+}
+
+func (h *collabHandlers) acceptTakeoverTopic(c *gin.Context, t domain.CollabTopic, in acceptTakeoverInput) {
 	if (in.Title != nil && !validCollabInput(c, *in.Title)) ||
 		(in.DocMarkdown != nil && !validCollabInput(c, *in.DocMarkdown)) ||
 		(in.AcceptanceCriteria != nil && !validCollabInput(c, *in.AcceptanceCriteria)) {
@@ -6204,6 +6236,7 @@ func (h *collabHandlers) acceptTakeover(c *gin.Context) {
 	}
 	linkedIssue := h.ensureLinkedIssue(updated)
 	h.updateLinkedIssueStatus(updated, "in_progress")
+	defaultEventHub.publish("collab_changed", updated.ProjectID, updated.ID)
 	c.JSON(201, gin.H{
 		"ok":               true,
 		"takeoverRequest":  savedReq,
@@ -6260,27 +6293,56 @@ func (h *collabHandlers) inbox(c *gin.Context) {
 		return v
 	}
 	type inboxItem struct {
-		TopicID                string `json:"topicId"`
-		ProjectID              string `json:"projectId"`
-		ProjectName            string `json:"projectName,omitempty"`
-		Title                  string `json:"title"`
-		LinkedIssueID          string `json:"linkedIssueId,omitempty"`
-		Category               string `json:"category"` // stop_unconfirmed | needs_reply | ready_for_acceptance | takeover_requested | failed | needs_reverify | waiting_takeover | queued_for_device | running
-		Headline               string `json:"headline"`
-		PrimaryAction          string `json:"primaryAction"`
-		URL                    string `json:"url"`
-		Focus                  string `json:"focus,omitempty"`
-		AssigneeName           string `json:"assigneeName,omitempty"`
-		AssigneeUserID         int64  `json:"assigneeUserId,omitempty"`
-		OwnerName              string `json:"ownerName,omitempty"`
-		VersionLabel           string `json:"versionLabel,omitempty"`
-		RequestedBy            string `json:"requestedBy,omitempty"`
-		ForMe                  bool   `json:"forMe"`
-		Scope                  string `json:"scope,omitempty"` // mine | team
-		NotificationConfigured bool   `json:"notificationConfigured"`
+		TopicID                string                       `json:"topicId"`
+		ProjectID              string                       `json:"projectId"`
+		ProjectName            string                       `json:"projectName,omitempty"`
+		Title                  string                       `json:"title"`
+		Description            string                       `json:"description,omitempty"`
+		LinkedIssueID          string                       `json:"linkedIssueId,omitempty"`
+		IssueKey               string                       `json:"issueKey,omitempty"`
+		Category               string                       `json:"category"` // stop_unconfirmed | needs_reply | waiting_review | ready_for_acceptance | takeover_requested | failed | needs_reverify | waiting_takeover | queued_for_device | running | returned | completed
+		State                  string                       `json:"state,omitempty"`
+		StateLabel             string                       `json:"stateLabel,omitempty"`
+		Headline               string                       `json:"headline"`
+		PrimaryAction          string                       `json:"primaryAction"`
+		URL                    string                       `json:"url"`
+		Focus                  string                       `json:"focus,omitempty"`
+		Round                  int                          `json:"round,omitempty"`
+		CandidateID            string                       `json:"candidateId,omitempty"`
+		ContextVersion         int                          `json:"contextVersion,omitempty"`
+		DecisionRevision       int                          `json:"decisionRevision,omitempty"`
+		TopicUpdatedAt         time.Time                    `json:"topicUpdatedAt,omitempty"`
+		AssigneeName           string                       `json:"assigneeName,omitempty"`
+		AssigneeUserID         int64                        `json:"assigneeUserId,omitempty"`
+		ReviewerUserID         int64                        `json:"reviewerUserId,omitempty"`
+		ReviewerName           string                       `json:"reviewerName,omitempty"`
+		SignerUserID           int64                        `json:"signerUserId,omitempty"`
+		SignerName             string                       `json:"signerName,omitempty"`
+		NextActor              string                       `json:"nextActor,omitempty"`
+		NextActorUserID        int64                        `json:"nextActorUserId,omitempty"`
+		OwnerName              string                       `json:"ownerName,omitempty"`
+		VersionLabel           string                       `json:"versionLabel,omitempty"`
+		RequestedBy            string                       `json:"requestedBy,omitempty"`
+		AcceptedBy             string                       `json:"acceptedBy,omitempty"`
+		ForMe                  bool                         `json:"forMe"`
+		Scope                  string                       `json:"scope,omitempty"` // mine | team
+		AllowedActions         []string                     `json:"allowedActions,omitempty"`
+		ExecutionTarget        *CollabExecutionTargetView   `json:"executionTarget,omitempty"`
+		Artifact               *CollabArtifactView          `json:"artifact,omitempty"`
+		Artifacts              []CollabArtifactView         `json:"artifacts,omitempty"`
+		Versions               []CollabCandidateVersionView `json:"versions,omitempty"`
+		Review                 *CollabFormalReviewSummary   `json:"review,omitempty"`
+		Receipt                *CollabReceiptSummary        `json:"receipt,omitempty"`
+		OpenQuestion           *domain.CollabBlockingQuestion `json:"openQuestion,omitempty"`
+		LatestReturnNote       string                       `json:"latestReturnNote,omitempty"`
+		LatestReturnBy         string                       `json:"latestReturnBy,omitempty"`
+		LateFeedbackCount      int                          `json:"lateFeedbackCount,omitempty"`
+		ProgressPct            int                          `json:"progressPct,omitempty"`
+		NotificationConfigured bool                         `json:"notificationConfigured"`
 	}
 	summary := map[string]int{
 		"needsReply":         0,
+		"waitingReview":      0,
 		"readyForAcceptance": 0,
 		"takeoverRequested":  0,
 		"stopUnconfirmed":    0,
@@ -6293,6 +6355,7 @@ func (h *collabHandlers) inbox(c *gin.Context) {
 	}
 	needsAction := []inboxItem{}
 	running := []inboxItem{}
+	completed := []inboxItem{}
 	addNeeds := func(item inboxItem) {
 		if item.ForMe {
 			item.Scope = "mine"
@@ -6305,6 +6368,8 @@ func (h *collabHandlers) inbox(c *gin.Context) {
 		switch item.Category {
 		case "needs_reply":
 			summary["needsReply"]++
+		case "waiting_review":
+			summary["waitingReview"]++
 		case "ready_for_acceptance":
 			summary["readyForAcceptance"]++
 		case "takeover_requested":
@@ -6321,13 +6386,11 @@ func (h *collabHandlers) inbox(c *gin.Context) {
 		needsAction = append(needsAction, item)
 	}
 	for _, t := range topics {
-		if t.Status == "resolved" {
-			continue
-		}
 		entries, err := h.repo.ListCollabEntries(t.ID)
 		if err != nil {
 			continue
 		}
+		allSources, _ := h.repo.ListCollabSources(t.ID)
 		proj, hasProj := projCache[t.ProjectID]
 		if !hasProj && t.ProjectID != "" {
 			if p, ok := h.repo.Project(t.ProjectID); ok {
@@ -6345,6 +6408,58 @@ func (h *collabHandlers) inbox(c *gin.Context) {
 		ownerName = nonEmptyStr(ownerName, nonEmptyStr(t.UpdatedBy, t.CreatedBy))
 
 		sheet, _ := h.buildUnifiedDeliverySheet(t, entries)
+		ws := h.buildCollabWorkSummary(c, t, entries, allSources, sheet)
+		attachSummary := func(item *inboxItem) {
+			item.IssueKey = ws.IssueKey
+			item.Description = ws.Description
+			item.State = ws.State
+			item.StateLabel = ws.StateLabel
+			item.Round = ws.Round
+			item.CandidateID = ws.CandidateID
+			item.ContextVersion = ws.ContextVersion
+			item.DecisionRevision = ws.DecisionRevision
+			item.TopicUpdatedAt = ws.TopicUpdatedAt
+			item.ReviewerUserID = ws.ReviewerUserID
+			item.ReviewerName = ws.ReviewerName
+			item.SignerUserID = ws.SignerUserID
+			item.SignerName = ws.SignerName
+			item.NextActor = ws.NextActor
+			item.NextActorUserID = ws.NextActorUserID
+			item.AllowedActions = ws.AllowedActions
+			item.ExecutionTarget = ws.ExecutionTarget
+			item.Artifact = ws.Artifact
+			item.Artifacts = ws.Artifacts
+			item.Versions = ws.Versions
+			item.Review = ws.Review
+			item.Receipt = ws.Receipt
+			item.OpenQuestion = ws.OpenQuestion
+			item.LatestReturnNote = ws.LatestReturnNote
+			item.LatestReturnBy = ws.LatestReturnBy
+			item.LateFeedbackCount = ws.LateFeedbackCount
+			item.ProgressPct = ws.ProgressPct
+			if ws.Receipt != nil && ws.Receipt.AcceptedBy != "" {
+				item.AcceptedBy = ws.Receipt.AcceptedBy
+			}
+			if item.VersionLabel == "" {
+				item.VersionLabel = ws.VersionLabel
+			}
+			if item.RequestedBy == "" {
+				item.RequestedBy = ws.RequestedBy
+			}
+		}
+
+		if t.Status == "resolved" || ws.State == "completed" {
+			item := inboxItem{
+				TopicID: t.ID, ProjectID: t.ProjectID, ProjectName: nonEmptyStr(proj.Name, t.ProjectID),
+				Title: t.Title, LinkedIssueID: t.LinkedIssueID, OwnerName: ownerName,
+				Category: "completed", Headline: ws.Headline, PrimaryAction: nonEmptyStr(ws.PrimaryAction, "下载结果"),
+				URL: "/#collab:" + t.ID, Focus: "result", NotificationConfigured: h.hasNotificationChannel(t.ProjectID),
+			}
+			attachSummary(&item)
+			completed = append(completed, item)
+			continue
+		}
+
 		latest, hasRun, _ := h.repo.LatestCollabDispatchRun(t.ID)
 		stopState, stopReason := "", ""
 		if hasRun && (latest.Status == "stopping_old_device" || latest.Status == "stop_unconfirmed") {
@@ -6425,6 +6540,7 @@ func (h *collabHandlers) inbox(c *gin.Context) {
 			Title: t.Title, LinkedIssueID: t.LinkedIssueID, OwnerName: ownerName,
 			URL: "/#collab:" + t.ID, NotificationConfigured: h.hasNotificationChannel(t.ProjectID),
 		}
+		attachSummary(&base)
 		switch {
 		case hasRun && (latest.Status == "stop_unconfirmed" || (latest.Status == "stopping_old_device" && stopState == "stop_unconfirmed")):
 			base.Category = "stop_unconfirmed"
@@ -6451,33 +6567,24 @@ func (h *collabHandlers) inbox(c *gin.Context) {
 			}
 			base.ForMe = canWrite && forMe
 			addNeeds(base)
-		case sheet.CurrentCandidate != nil && sheet.CurrentCandidate.LatestStage != domain.AcceptanceStageReturned &&
-			(sheet.CurrentCandidate.LatestStage != domain.AcceptanceStageBusinessAccepted || sheet.DeliveryStage == "awaiting_target_env") &&
-			sheet.CurrentCandidate.VerificationStatus != domain.VerificationFailed &&
-			!(sheet.CurrentCandidate.SourceKind == "loop_verified" && !sheet.CurrentCandidate.EvidenceComplete) &&
-			!sheet.CurrentCandidate.Stale && !sheet.CurrentCandidate.NeedsReverify:
-			base.Category = "ready_for_acceptance"
-			base.VersionLabel = sheet.CurrentCandidate.VersionLabel
-			gapText := sheet.NextGap
-			if idx := strings.LastIndex(gapText, " · 责任人："); idx >= 0 {
-				gapText = strings.TrimSpace(gapText[:idx])
-			}
-			gapText = strings.TrimSpace(strings.TrimSuffix(strings.TrimSuffix(gapText, "，可验收"), "可验收"))
-			if gapText == "样例通过" {
-				gapText = "样例验证通过"
-			}
-			if gapText != "" {
-				base.Headline = fmt.Sprintf("%s 可验收 · %s", sheet.CurrentCandidate.VersionLabel, gapText)
-			} else {
-				base.Headline = fmt.Sprintf("%s 可验收", sheet.CurrentCandidate.VersionLabel)
-			}
-			base.PrimaryAction = "查看结果"
+		case ws.State == "waiting_review":
+			base.Category = "waiting_review"
+			base.VersionLabel = ws.VersionLabel
+			base.Headline = ws.Headline
+			base.PrimaryAction = ws.PrimaryAction
 			base.Focus = "result"
-			base.AssigneeName = nonEmptyStr(t.CreatedBy, nonEmptyStr(t.UpdatedBy, ownerName))
-			if sheet.DeliveryStage == "awaiting_target_env" && sheet.CurrentCandidate.LatestStage == domain.AcceptanceStageBusinessAccepted {
-				base.PrimaryAction = "查看下一步"
-			}
-			base.ForMe = canWrite && (!authRequired() || matchesActor(0, t.CreatedBy) || (hasRun && matchesActor(0, latest.CreatedBy)) || isOwnerOrAdmin)
+			base.AssigneeName = ws.ReviewerName
+			base.AssigneeUserID = ws.ReviewerUserID
+			base.ForMe = ws.ForMe
+			addNeeds(base)
+		case ws.State == "waiting_signoff":
+			base.Category = "ready_for_acceptance"
+			base.VersionLabel = ws.VersionLabel
+			base.Headline = ws.Headline
+			base.PrimaryAction = ws.PrimaryAction
+			base.Focus = "result"
+			base.AssigneeName = nonEmptyStr(ws.SignerName, nonEmptyStr(t.CreatedBy, nonEmptyStr(t.UpdatedBy, ownerName)))
+			base.ForMe = ws.ForMe
 			addNeeds(base)
 		case openTR != nil:
 			base.AssigneeName = openTR.AssigneeName
@@ -6494,14 +6601,14 @@ func (h *collabHandlers) inbox(c *gin.Context) {
 				forMe := canWrite && (openTR.AssigneeUserID == 0 || openTR.AssigneeUserID == actorUID || isOwnerOrAdmin)
 				detailHint := nonEmptyStr(truncateText(openTR.Note, 60), truncateText(t.AcceptanceCriteria, 60))
 				if forMe {
-					base.Headline = fmt.Sprintf("%s 请你接手", nonEmptyStr(openTR.RequestedBy, "同事"))
+					base.Headline = fmt.Sprintf("%s请你%s", nonEmptyStr(openTR.RequestedBy, "同事"), t.Title)
 				} else {
 					base.Headline = fmt.Sprintf("%s 请求 %s 接手", nonEmptyStr(openTR.RequestedBy, "同事"), nonEmptyStr(openTR.AssigneeName, "同事"))
 				}
 				if detailHint != "" {
 					base.Headline += " · " + detailHint
 				}
-				base.PrimaryAction = "去接手"
+				base.PrimaryAction = "接手并开始"
 				base.ForMe = forMe
 				addNeeds(base)
 			}
@@ -6539,6 +6646,11 @@ func (h *collabHandlers) inbox(c *gin.Context) {
 			base.AssigneeName = nonEmptyStr(actorName, ownerName)
 			base.ForMe = true
 			addNeeds(base)
+		case ws.State == "returned":
+			base.Category = "returned"
+			base.Headline = ws.Headline
+			base.PrimaryAction = "查看进展"
+			running = append(running, base)
 		case len(cmds) > 0:
 			base.Category = "queued_for_device"
 			if execOffline && hasPendingReply {
@@ -6592,7 +6704,19 @@ func (h *collabHandlers) inbox(c *gin.Context) {
 			addNeeds(base)
 		}
 	}
-	c.JSON(200, gin.H{"ok": true, "needsAction": needsAction, "running": running, "summary": summary})
+	slices.SortFunc(completed, func(a, b inboxItem) int {
+		if b.TopicUpdatedAt.After(a.TopicUpdatedAt) {
+			return 1
+		}
+		if a.TopicUpdatedAt.After(b.TopicUpdatedAt) {
+			return -1
+		}
+		return strings.Compare(b.TopicID, a.TopicID)
+	})
+	if len(completed) > 10 {
+		completed = completed[:10]
+	}
+	c.JSON(200, gin.H{"ok": true, "needsAction": needsAction, "running": running, "completed": completed, "summary": summary})
 }
 
 // GET /api/collab/topics/by-source

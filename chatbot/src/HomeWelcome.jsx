@@ -1,4 +1,4 @@
-import React, { useId } from "react";
+import React, { useId, useState } from "react";
 import HomeLogo from "./HomeLogo";
 import "./home-welcome.css";
 
@@ -91,12 +91,18 @@ const quickEntries = [
 
 const inboxCatLabels = {
   needs_reply: "待答复",
-  ready_for_acceptance: "待验收",
+  waiting_review: "待复核",
+  ready_for_acceptance: "待签收",
   takeover_requested: "待接手",
   stop_unconfirmed: "待确认停止",
   executor_offline: "可换机",
   failed: "处理失败",
   needs_reverify: "待复验",
+  waiting_takeover: "等接手",
+  queued_for_device: "执行中",
+  running: "执行中",
+  returned: "正在重做",
+  completed: "已完成",
 };
 
 function formatInboxHeadline(item) {
@@ -110,22 +116,127 @@ function formatInboxHeadline(item) {
   return text;
 }
 
-export default function HomeWelcome({ onOpenView, onStartTask, hasProjects = true, onCreateProject, collabInbox }) {
-  const needs = Array.isArray(collabInbox?.needsAction) ? collabInbox.needsAction : [];
-  const summary = collabInbox?.summary || {};
-  const countOf = (k, cat) => Number(summary[k] ?? needs.filter((x) => x.category === cat).length);
-  const inboxPills = [
-    ["needs_reply", "待答复", countOf("needsReply", "needs_reply")],
-    ["ready_for_acceptance", "待验收", countOf("readyForAcceptance", "ready_for_acceptance")],
-    ["takeover_requested", "待接手", countOf("takeoverRequested", "takeover_requested")],
-    ["stop_unconfirmed", "待确认停止", countOf("stopUnconfirmed", "stop_unconfirmed")],
-    ["executor_offline", "可换机", countOf("executorOffline", "executor_offline")],
-    ["needs_reverify", "待复验", countOf("needsReverify", "needs_reverify")],
-    ["failed", "处理失败", countOf("failed", "failed")],
-  ].filter(([, , n]) => n > 0);
-  const mineNeeds = needs.filter((x) => x.forMe);
-  const teamNeeds = needs.filter((x) => !x.forMe);
-  const openInboxItem = (item) => {
+function formatExecutionTargetLine(item) {
+  const et = item?.executionTarget;
+  if (!et) return "";
+  return [et.deviceName, et.repoName, et.branch].filter(Boolean).join(" · ");
+}
+
+function ArtifactPreviewBlock({ item }) {
+  const art = item?.artifact;
+  const versions = Array.isArray(item?.versions) ? item.versions : [];
+  const downloadableVersions = versions.filter((v) =>
+    Array.isArray(v.artifacts) && v.artifacts.some((a) => a && a.downloadUrl),
+  );
+  if (!art && downloadableVersions.length === 0) return null;
+
+  return (
+    <div className="home-work-artifact" data-artifact-version={item.versionLabel || ""}>
+      {art?.diff?.summary ? (
+        <div className="home-work-diff" data-artifact-diff="true">
+          <strong>变化：</strong>
+          <span>{art.diff.summary}</span>
+        </div>
+      ) : null}
+      {art?.isTable && art.table ? (
+        <div className="home-work-table-wrap">
+          <div className="home-work-table-head">
+            <span>{art.fileName || art.path}</span>
+            <span>
+              {item.versionLabel ? `${item.versionLabel} · ` : ""}
+              共 {art.table.totalRows} 笔
+              {art.table.truncated ? "（仅展示前部分，请下载原件核对全部）" : ""}
+            </span>
+          </div>
+          <table className="home-work-table" aria-label={`${art.fileName || "结果"}预览`}>
+            <thead>
+              <tr>
+                {(art.table.headers || []).map((h, idx) => (
+                  <th key={idx}>{h}</th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {(art.table.rows || []).map((row, rIdx) => (
+                <tr key={rIdx}>
+                  {row.map((cell, cIdx) => (
+                    <td key={cIdx}>{cell}</td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ) : art?.previewText ? (
+        <pre className="home-work-preview-text">{art.previewText}</pre>
+      ) : null}
+      {downloadableVersions.length > 0 ? (
+        <div className="home-work-downloads" aria-label="下载版本原件">
+          {downloadableVersions.map((ver) =>
+            (ver.artifacts || [])
+              .filter((a) => a && a.downloadUrl)
+              .map((a, idx) => (
+                <a
+                  key={`${ver.candidateId}-${idx}`}
+                  href={a.downloadUrl}
+                  download={a.fileName || `${ver.versionLabel}-${idx}`}
+                  className={`home-work-download-link${ver.returned ? " is-returned" : ""}${ver.isCurrent ? " is-current" : ""}`}
+                  data-download-version={ver.versionLabel}
+                  data-download-file={a.fileName || a.path}
+                >
+                  下载 {ver.versionLabel} {a.fileName ? `(${a.fileName})` : ""}
+                  {ver.returned ? " · 已退回" : ver.accepted ? " · 已签收" : ""}
+                </a>
+              )),
+          )}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function HomeWorkCard({
+  item,
+  expanded,
+  busyKey,
+  errorMsg,
+  noteValue,
+  onNoteChange,
+  deviceChoice,
+  onDeviceChoiceChange,
+  onOpenView,
+  onAcceptTakeover,
+  onApproveReview,
+  onReturnRework,
+  onAcceptDelivery,
+}) {
+  const actions = Array.isArray(item.allowedActions) ? item.allowedActions : [];
+  const canTakeover = item.forMe && actions.includes("accept_takeover");
+  const canReview = item.forMe && actions.includes("approve_review");
+  const canReturn = item.forMe && actions.includes("return_rework");
+  const canAccept = item.forMe && actions.includes("accept_delivery");
+  const trimmedNote = String(noteValue || "").trim();
+  const isBusy = busyKey === item.topicId;
+
+  const execLine = formatExecutionTargetLine(item);
+  const metaParts = [
+    item.projectName,
+    item.issueKey,
+    execLine,
+    item.versionLabel,
+  ].filter(Boolean);
+  const eligibleDevices = Array.isArray(item.executionTarget?.eligibleDevices)
+    ? item.executionTarget.eligibleDevices
+    : [];
+  const showDevicePicker = canTakeover && eligibleDevices.length > 1;
+  const selectedDeviceId = deviceChoice || (eligibleDevices.length === 1 ? eligibleDevices[0].id : "");
+
+  // Line 1: who asks me to do what.
+  const line1 = formatInboxHeadline(item) || `${inboxCatLabels[item.category] || "协作"} · ${item.title}`;
+  // Line 2: project, issueKey, device/repo/branch or version/change.
+  const line2 = metaParts.join(" · ");
+
+  const openDetail = () => {
     if (typeof onOpenView !== "function") return;
     onOpenView("collab", {
       topicId: item.topicId,
@@ -133,9 +244,248 @@ export default function HomeWelcome({ onOpenView, onStartTask, hasProjects = tru
       focus: item.focus || "",
     });
   };
+
+  return (
+    <article
+      className={`home-work-card${item.forMe ? " is-for-me" : ""}${item.state === "completed" ? " is-completed" : ""}`}
+      data-topic-id={item.topicId}
+      data-issue-key={item.issueKey || ""}
+      data-work-state={item.state || item.category || ""}
+      data-for-me={item.forMe ? "true" : "false"}
+    >
+      <div className="home-work-card-head">
+        <div className="home-work-card-lines">
+          <div className="home-work-line1">
+            <span className={`home-work-badge state-${item.state || item.category || "default"}`}>
+              {item.stateLabel || inboxCatLabels[item.category] || "协作"}
+            </span>
+            <strong className="home-work-title">{line1}</strong>
+          </div>
+          {line2 ? <div className="home-work-line2">{line2}</div> : null}
+        </div>
+        {typeof onOpenView === "function" ? (
+          <button
+            type="button"
+            className="home-work-link-btn"
+            onClick={openDetail}
+          >
+            详情
+          </button>
+        ) : null}
+      </div>
+
+      {canTakeover && item.description ? (
+        <div className="home-work-desc">{item.description}</div>
+      ) : null}
+
+      {canTakeover && item.executionTarget?.authBoundaryNote ? (
+        <div className="home-work-boundary">{item.executionTarget.authBoundaryNote}</div>
+      ) : null}
+
+      {expanded || canReview || canAccept || item.state === "completed" || item.versions?.length > 0 ? (
+        <ArtifactPreviewBlock item={item} />
+      ) : null}
+
+      {showDevicePicker ? (
+        <div className="home-work-device-row">
+          <label htmlFor={`home-dev-${item.topicId}`}>执行电脑</label>
+          <select
+            id={`home-dev-${item.topicId}`}
+            value={selectedDeviceId}
+            onChange={(e) => onDeviceChoiceChange(item.topicId, e.target.value)}
+            disabled={isBusy}
+          >
+            <option value="">请选择执行电脑…</option>
+            {eligibleDevices.map((d) => (
+              <option key={d.id} value={d.id}>
+                {d.name || d.id}
+                {d.tools?.length ? ` · ${d.tools.join("/")}` : ""}
+              </option>
+            ))}
+          </select>
+        </div>
+      ) : null}
+
+      {(canReview || canReturn) ? (
+        <div className="home-work-comment-box">
+          <input
+            type="text"
+            className="home-work-comment-input"
+            aria-label={`修改或复核意见 · ${item.title}`}
+            placeholder={
+              canReview
+                ? "如有修改要求请直接写在这里（留空可直接点「复核通过」）"
+                : "如需继续修改请直接写在这里"
+            }
+            value={noteValue || ""}
+            disabled={isBusy}
+            onChange={(e) => onNoteChange(item.topicId, e.target.value)}
+          />
+        </div>
+      ) : null}
+
+      {errorMsg ? (
+        <div className="home-work-error" role="alert">
+          {errorMsg}
+        </div>
+      ) : null}
+
+      <div className="home-work-actions">
+        {canTakeover && typeof onAcceptTakeover === "function" ? (
+          <button
+            type="button"
+            className="home-work-btn-primary"
+            data-home-action="accept_takeover"
+            disabled={isBusy || (showDevicePicker && !selectedDeviceId)}
+            onClick={() => onAcceptTakeover(item, selectedDeviceId)}
+          >
+            {isBusy ? "正在接手…" : "接手并开始"}
+          </button>
+        ) : null}
+
+        {canReview && typeof onApproveReview === "function" && typeof onReturnRework === "function" ? (
+          trimmedNote ? (
+            <>
+              <button
+                type="button"
+                className="home-work-btn-primary"
+                data-home-action="return_rework"
+                disabled={isBusy}
+                onClick={() => onReturnRework(item, trimmedNote)}
+              >
+                {isBusy ? "正在退回…" : "退回重做"}
+              </button>
+              <button
+                type="button"
+                className="home-work-btn-secondary"
+                data-home-action="approve_review"
+                disabled={isBusy}
+                onClick={() => onApproveReview(item, trimmedNote)}
+              >
+                复核通过
+              </button>
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                className="home-work-btn-primary"
+                data-home-action="approve_review"
+                disabled={isBusy}
+                onClick={() => onApproveReview(item, "")}
+              >
+                {isBusy ? "正在提交…" : "复核通过"}
+              </button>
+              <button
+                type="button"
+                className="home-work-btn-secondary"
+                data-home-action="return_rework"
+                disabled={isBusy || !trimmedNote}
+                onClick={() => onReturnRework(item, trimmedNote)}
+              >
+                退回重做
+              </button>
+            </>
+          )
+        ) : null}
+
+        {canAccept && typeof onAcceptDelivery === "function" ? (
+          <>
+            <button
+              type="button"
+              className="home-work-btn-primary"
+              data-home-action="accept_delivery"
+              disabled={isBusy}
+              onClick={() => onAcceptDelivery(item)}
+            >
+              {isBusy ? "正在签收…" : (item.primaryAction || `签收 ${item.versionLabel || ""}`.trim())}
+            </button>
+            {canReturn && typeof onReturnRework === "function" ? (
+              <button
+                type="button"
+                className="home-work-btn-secondary"
+                data-home-action="return_rework"
+                disabled={isBusy || !trimmedNote}
+                onClick={() => onReturnRework(item, trimmedNote)}
+              >
+                退回重做
+              </button>
+            ) : null}
+          </>
+        ) : null}
+
+        {!canTakeover && !canReview && !canAccept && item.forMe && typeof onOpenView === "function" ? (
+          <button
+            type="button"
+            className="home-work-btn-primary"
+            onClick={openDetail}
+          >
+            {item.primaryAction || "去处理"}
+          </button>
+        ) : null}
+      </div>
+    </article>
+  );
+}
+
+export default function HomeWelcome({
+  onOpenView,
+  onStartTask,
+  hasProjects = true,
+  onCreateProject,
+  collabInbox,
+  collabActionBusy = "",
+  collabActionErrors = {},
+  onAcceptTakeover,
+  onApproveReview,
+  onReturnRework,
+  onAcceptDelivery,
+}) {
+  const [notesByTopic, setNotesByTopic] = useState({});
+  const [deviceByTopic, setDeviceByTopic] = useState({});
+
+  const needs = Array.isArray(collabInbox?.needsAction) ? collabInbox.needsAction : [];
+  const running = Array.isArray(collabInbox?.running) ? collabInbox.running : [];
+  const completed = Array.isArray(collabInbox?.completed) ? collabInbox.completed : [];
+  const summary = collabInbox?.summary || {};
+  const countOf = (k, cat) => Number(summary[k] ?? needs.filter((x) => x.category === cat).length);
+  const inboxPills = [
+    ["takeover_requested", "待接手", countOf("takeoverRequested", "takeover_requested")],
+    ["waiting_review", "待复核", countOf("waitingReview", "waiting_review")],
+    ["ready_for_acceptance", "待签收", countOf("readyForAcceptance", "ready_for_acceptance")],
+    ["needs_reply", "待答复", countOf("needsReply", "needs_reply")],
+    ["stop_unconfirmed", "待确认停止", countOf("stopUnconfirmed", "stop_unconfirmed")],
+    ["executor_offline", "可换机", countOf("executorOffline", "executor_offline")],
+    ["needs_reverify", "待复验", countOf("needsReverify", "needs_reverify")],
+    ["failed", "处理失败", countOf("failed", "failed")],
+  ].filter(([, , n]) => n > 0);
+  const mineNeeds = needs.filter((x) => x.forMe);
+  const teamNeeds = needs.filter((x) => !x.forMe);
+  const hasAnyWork = needs.length > 0 || running.length > 0 || completed.length > 0;
+
+  const setNote = (topicId, val) =>
+    setNotesByTopic((prev) => ({ ...prev, [topicId]: val }));
+  const setDevice = (topicId, val) =>
+    setDeviceByTopic((prev) => ({ ...prev, [topicId]: val }));
+
+  const handleReturn = async (item, note) => {
+    if (typeof onReturnRework !== "function") return;
+    const ok = await onReturnRework(item, note);
+    if (ok !== false) {
+      setNotesByTopic((prev) => ({ ...prev, [item.topicId]: "" }));
+    }
+  };
+  const handleApprove = async (item, note) => {
+    if (typeof onApproveReview !== "function") return;
+    const ok = await onApproveReview(item, note);
+    if (ok !== false) {
+      setNotesByTopic((prev) => ({ ...prev, [item.topicId]: "" }));
+    }
+  };
+
   return (
     <div className="welcome home-welcome">
-      <div className="home-welcome-lockup">
+      <div className={`home-welcome-lockup${hasAnyWork ? " is-compact" : ""}`}>
         <HomeLogo />
         <div className="home-welcome-copy">
           <h1 className="home-welcome-title">
@@ -143,15 +493,18 @@ export default function HomeWelcome({ onOpenView, onStartTask, hasProjects = tru
             <span className="home-welcome-title-light" aria-hidden="true">Webuddy</span>
             <TitleSweep />
           </h1>
-          <p className="home-welcome-subtitle">
-            <span className="sr-only">{subtitle}</span>
-            <span className="home-welcome-typewriter" aria-hidden="true">
-              <span className="home-welcome-subtitle-text">{subtitle}</span>
-              <span className="home-welcome-caret" />
-            </span>
-          </p>
+          {!hasAnyWork ? (
+            <p className="home-welcome-subtitle">
+              <span className="sr-only">{subtitle}</span>
+              <span className="home-welcome-typewriter" aria-hidden="true">
+                <span className="home-welcome-subtitle-text">{subtitle}</span>
+                <span className="home-welcome-caret" />
+              </span>
+            </p>
+          ) : null}
         </div>
       </div>
+
       {!hasProjects && typeof onCreateProject === "function" ? (
         <div
           className="home-zero-project-banner"
@@ -196,190 +549,169 @@ export default function HomeWelcome({ onOpenView, onStartTask, hasProjects = tru
           </button>
         </div>
       ) : null}
-      {needs.length > 0 && typeof onOpenView === "function" ? (
-        <section
-          className="home-collab-inbox"
-          aria-label="协作待办"
-          style={{
-            marginTop: 18,
-            padding: "12px 14px",
-            borderRadius: 12,
-            border: "1px solid var(--line, var(--hui-border, #e2e8f0))",
-            background: "var(--surface, var(--hui-surface, #fff))",
-            color: "var(--text, var(--hui-text, #191c1f))",
-            width: "100%",
-            maxWidth: 720,
-            boxSizing: "border-box",
-          }}
-        >
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap", marginBottom: 8 }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-              <strong style={{ fontSize: 13.5 }}>协作待办</strong>
+
+      {hasAnyWork ? (
+        <section className="home-collab-inbox" aria-label="需要我处理">
+          <div className="home-collab-inbox-header">
+            <div className="home-collab-inbox-title-row">
+              <strong>{mineNeeds.length > 0 ? "需要我处理" : "团队协作进展"}</strong>
               {inboxPills.map(([cat, label, n]) => (
-                <span
-                  key={cat}
-                  data-inbox-pill={cat}
-                  style={{
-                    fontSize: 11.5,
-                    fontWeight: 600,
-                    padding: "2px 8px",
-                    borderRadius: 999,
-                    border: "1px solid var(--line, #cbd5e1)",
-                    background:
-                      cat === "ready_for_acceptance"
-                        ? "rgba(53, 156, 100, 0.12)"
-                        : cat === "needs_reply" || cat === "stop_unconfirmed" || cat === "executor_offline"
-                          ? "rgba(217, 155, 38, 0.14)"
-                          : "color-mix(in srgb, var(--accent, #684ce9) 12%, transparent)",
-                    color: "var(--text, #191c1f)",
-                  }}
-                >
+                <span key={cat} data-inbox-pill={cat} className={`home-inbox-pill cat-${cat}`}>
                   {label} {n}
                 </span>
               ))}
             </div>
-            <button
-              type="button"
-              onClick={() => onOpenView("collab")}
-              style={{ border: "none", background: "transparent", color: "var(--accent, #684ce9)", fontSize: 12, fontWeight: 600, cursor: "pointer", padding: 0 }}
-            >
-              查看全部 →
-            </button>
+            {typeof onOpenView === "function" ? (
+              <button
+                type="button"
+                className="home-collab-view-all"
+                onClick={() => onOpenView("collab")}
+              >
+                查看全部 →
+              </button>
+            ) : null}
           </div>
+
           {mineNeeds.length > 0 ? (
-            <div style={{ marginBottom: teamNeeds.length > 0 ? 8 : 0 }}>
-              <div style={{ fontSize: 11.5, fontWeight: 600, color: "var(--muted, #5f6368)", marginBottom: 4 }}>等我处理（{mineNeeds.length}）</div>
-              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                {mineNeeds.slice(0, 5).map((item) => (
-                  <button
+            <div className="home-collab-group" data-inbox-group="mine">
+              {mineNeeds.length > 1 ? (
+                <div className="home-collab-group-label">等我处理（{mineNeeds.length}）</div>
+              ) : null}
+              <div className="home-collab-card-list">
+                {mineNeeds.slice(0, 6).map((item) => (
+                  <HomeWorkCard
                     key={item.topicId}
-                    type="button"
-                    onClick={() => openInboxItem(item)}
-                    style={{
-                      textAlign: "left",
-                      padding: "8px 10px",
-                      borderRadius: 8,
-                      border: "1px solid var(--line, #e2e8f0)",
-                      background: "var(--bg-subtle, rgba(148,163,184,0.06))",
-                      color: "var(--text, #191c1f)",
-                      cursor: "pointer",
-                    }}
-                  >
-                    <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                      {inboxCatLabels[item.category] || "待处理"} · {item.title}
-                    </div>
-                    <div style={{ fontSize: 12, color: "var(--text, #191c1f)", opacity: 0.88, marginTop: 2 }}>
-                      {formatInboxHeadline(item)}
-                    </div>
-                    <div style={{ fontSize: 11, color: "var(--muted, #5f6368)", marginTop: 2 }}>
-                      {[
-                        item.projectName,
-                        item.versionLabel,
-                        item.acceptedBy ? `签收人：${item.acceptedBy}` : item.assigneeName ? `责任人：${item.assigneeName}` : "",
-                      ].filter(Boolean).join(" · ")}
-                    </div>
-                  </button>
+                    item={item}
+                    expanded={mineNeeds.length === 1 || item.state === "waiting_review" || item.state === "waiting_signoff"}
+                    busyKey={collabActionBusy}
+                    errorMsg={collabActionErrors[item.topicId] || ""}
+                    noteValue={notesByTopic[item.topicId] || ""}
+                    onNoteChange={setNote}
+                    deviceChoice={deviceByTopic[item.topicId] || ""}
+                    onDeviceChoiceChange={setDevice}
+                    onOpenView={onOpenView}
+                    onAcceptTakeover={onAcceptTakeover}
+                    onApproveReview={handleApprove}
+                    onReturnRework={handleReturn}
+                    onAcceptDelivery={onAcceptDelivery}
+                  />
                 ))}
               </div>
             </div>
           ) : null}
-          {teamNeeds.length > 0 ? (
-            <div>
-              <div style={{ fontSize: 11.5, fontWeight: 600, color: "var(--muted, #5f6368)", marginBottom: 4 }}>团队可见（{teamNeeds.length}）· 同项目成员可协助</div>
-              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                {teamNeeds.slice(0, 5).map((item) => (
-                  <button
+
+          {running.length > 0 ? (
+            <div className="home-collab-group" data-inbox-group="running">
+              <div className="home-collab-group-label">进行中（{running.length}）</div>
+              <div className="home-collab-card-list">
+                {running.slice(0, 5).map((item) => (
+                  <HomeWorkCard
                     key={item.topicId}
-                    type="button"
-                    onClick={() => openInboxItem(item)}
-                    style={{
-                      textAlign: "left",
-                      padding: "8px 10px",
-                      borderRadius: 8,
-                      border: "1px solid var(--line, #e2e8f0)",
-                      background: "transparent",
-                      color: "var(--text, #191c1f)",
-                      cursor: "pointer",
-                    }}
-                  >
-                    <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                      {inboxCatLabels[item.category] || "待处理"} · {item.title}
-                    </div>
-                    <div style={{ fontSize: 12, color: "var(--text, #191c1f)", opacity: 0.88, marginTop: 2 }}>
-                      {formatInboxHeadline(item)}
-                    </div>
-                    <div style={{ fontSize: 11, color: "var(--muted, #5f6368)", marginTop: 2 }}>
-                      {[
-                        item.projectName,
-                        item.versionLabel,
-                        item.acceptedBy ? `签收人：${item.acceptedBy}` : item.assigneeName ? `责任人：${item.assigneeName}` : "",
-                      ].filter(Boolean).join(" · ")}
-                    </div>
-                  </button>
+                    item={item}
+                    expanded={false}
+                    busyKey={collabActionBusy}
+                    errorMsg={collabActionErrors[item.topicId] || ""}
+                    noteValue={notesByTopic[item.topicId] || ""}
+                    onNoteChange={setNote}
+                    deviceChoice={deviceByTopic[item.topicId] || ""}
+                    onDeviceChoiceChange={setDevice}
+                    onOpenView={onOpenView}
+                    onAcceptTakeover={onAcceptTakeover}
+                    onApproveReview={handleApprove}
+                    onReturnRework={handleReturn}
+                    onAcceptDelivery={onAcceptDelivery}
+                  />
+                ))}
+              </div>
+            </div>
+          ) : null}
+
+          {teamNeeds.length > 0 ? (
+            <div className="home-collab-group" data-inbox-group="team">
+              <div className="home-collab-group-label">等待同事处理（{teamNeeds.length}）</div>
+              <div className="home-collab-card-list">
+                {teamNeeds.slice(0, 5).map((item) => (
+                  <HomeWorkCard
+                    key={item.topicId}
+                    item={item}
+                    expanded={false}
+                    busyKey={collabActionBusy}
+                    errorMsg={collabActionErrors[item.topicId] || ""}
+                    noteValue={notesByTopic[item.topicId] || ""}
+                    onNoteChange={setNote}
+                    deviceChoice={deviceByTopic[item.topicId] || ""}
+                    onDeviceChoiceChange={setDevice}
+                    onOpenView={onOpenView}
+                    onAcceptTakeover={onAcceptTakeover}
+                    onApproveReview={handleApprove}
+                    onReturnRework={handleReturn}
+                    onAcceptDelivery={onAcceptDelivery}
+                  />
+                ))}
+              </div>
+            </div>
+          ) : null}
+
+          {completed.length > 0 ? (
+            <div className="home-collab-group" data-inbox-group="completed">
+              <div className="home-collab-group-label">近期已完成（{completed.length}）</div>
+              <div className="home-collab-card-list">
+                {completed.slice(0, 5).map((item) => (
+                  <HomeWorkCard
+                    key={item.topicId}
+                    item={item}
+                    expanded={completed.length === 1 && mineNeeds.length === 0}
+                    busyKey={collabActionBusy}
+                    errorMsg={collabActionErrors[item.topicId] || ""}
+                    noteValue={notesByTopic[item.topicId] || ""}
+                    onNoteChange={setNote}
+                    deviceChoice={deviceByTopic[item.topicId] || ""}
+                    onDeviceChoiceChange={setDevice}
+                    onOpenView={onOpenView}
+                    onAcceptTakeover={onAcceptTakeover}
+                    onApproveReview={handleApprove}
+                    onReturnRework={handleReturn}
+                    onAcceptDelivery={onAcceptDelivery}
+                  />
                 ))}
               </div>
             </div>
           ) : null}
         </section>
       ) : null}
+
       {typeof onOpenView === "function" ? (
         <div
-          className="home-quick-grid"
-          style={{
-            display: "grid",
-            gridTemplateColumns: "repeat(auto-fit, minmax(min(280px, 100%), 1fr))",
-            gap: 12,
-            width: "100%",
-            maxWidth: 720,
-            marginTop: 18,
-          }}
+          className={`home-quick-entries${hasAnyWork ? " is-secondary" : ""}`}
+          role="region"
+          aria-label="核心工作入口"
         >
-          {quickEntries.map((item) => (
-            <button
-              key={item.view}
-              type="button"
-              data-home-entry={item.view}
-              onClick={() => {
-                if (!hasProjects && typeof onCreateProject === "function") {
-                  onCreateProject(item.view);
-                  return;
-                }
-                if (item.view === "start-task" && typeof onStartTask === "function") {
-                  onStartTask();
-                  return;
-                }
-                onOpenView(item.view);
-              }}
-              style={{
-                textAlign: "left",
-                padding: "14px 16px",
-                borderRadius: 12,
-                border: item.primary
-                  ? "1.5px solid var(--accent, #684ce9)"
-                  : "1px solid var(--line, var(--hui-border, #e2e8f0))",
-                background: item.primary
-                  ? "color-mix(in srgb, var(--accent, #684ce9) 6%, var(--surface, #fff))"
-                  : "var(--surface, var(--hui-surface, #fff))",
-                color: "var(--text, var(--hui-text, #191c1f))",
-                cursor: "pointer",
-                display: "flex",
-                flexDirection: "column",
-                gap: 6,
-                transition: "border-color .15s ease, transform .15s ease",
-              }}
-            >
-              <div style={{ fontSize: 15, fontWeight: 600, display: "flex", alignItems: "center", gap: 8 }}>
-                <EntryIcon name={item.icon} />
-                <span>{item.title}</span>
-              </div>
-              <div style={{ fontSize: 12.5, color: "var(--muted, #5f6368)", lineHeight: 1.5 }}>
-                {item.desc}
-              </div>
-              <div style={{ fontSize: 12, fontWeight: 600, color: "var(--accent, #684ce9)", marginTop: "auto", paddingTop: 4 }}>
-                {!hasProjects ? "先导入项目 →" : item.cta}
-              </div>
-            </button>
-          ))}
+          {quickEntries.map((item) => {
+            const handleClick = () => {
+              if (item.view === "start-task") {
+                if (typeof onStartTask === "function") onStartTask();
+                return;
+              }
+              onOpenView(item.view);
+            };
+            return (
+              <button
+                key={item.view}
+                type="button"
+                className={`home-quick-card${item.primary ? " is-primary" : ""}`}
+                onClick={handleClick}
+              >
+                <div className="home-quick-card-head">
+                  <span className="home-quick-card-icon">
+                    <EntryIcon name={item.icon} />
+                  </span>
+                  <span className="home-quick-card-title">{item.title}</span>
+                </div>
+                {!hasAnyWork ? <p className="home-quick-card-desc">{item.desc}</p> : null}
+                <span className="home-quick-card-cta">{item.cta}</span>
+              </button>
+            );
+          })}
         </div>
       ) : null}
     </div>

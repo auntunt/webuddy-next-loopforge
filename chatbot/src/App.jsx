@@ -79,6 +79,7 @@ import { useLocalConversations } from "./useLocalConversations.js";
 import SessionContextMenu from "./SessionContextMenu";
 import { usePanelPresence } from "./usePanelPresence";
 import HomeWelcome from "./HomeWelcome";
+import HomeHandoffBar from "./HomeHandoffBar";
 import ModelPicker from "./ModelPicker";
 import ModelProviderIcon, { hasProviderLogo } from "./ModelProviderIcon";
 import PermissionPicker, { normalizeApprovalMode } from "./PermissionPicker";
@@ -387,6 +388,147 @@ export default function App() {
   const [splitTarget, setSplitTarget] = useState(null);
   const [noteSending, setNoteSending] = useState(false);
   const collabInbox = chat.local ? null : (chat.collabInbox || null);
+  const [collabActionBusy, setCollabActionBusy] = useState("");
+  const [collabActionErrors, setCollabActionErrors] = useState({});
+  const [handoffForceOpen, setHandoffForceOpen] = useState(false);
+  const [handoffDismissedText, setHandoffDismissedText] = useState("");
+  const homeActionReqIds = useRef(new Map());
+  const nextHomeReqId = (key) => {
+    const existing = homeActionReqIds.current.get(key);
+    if (existing) return existing;
+    const id = `hm_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+    homeActionReqIds.current.set(key, id);
+    return id;
+  };
+  const clearHomeReqId = (key) => {
+    homeActionReqIds.current.delete(key);
+  };
+  const clearCollabCardError = (topicId) => {
+    setCollabActionErrors((prev) => {
+      if (!prev[topicId]) return prev;
+      const next = { ...prev };
+      delete next[topicId];
+      return next;
+    });
+  };
+  const setCollabCardError = (topicId, msg) => {
+    setCollabActionErrors((prev) => ({ ...prev, [topicId]: msg }));
+  };
+  const handleHomeAcceptTakeover = async (item, deviceId = "") => {
+    if (!item?.topicId || collabActionBusy) return;
+    const reqKey = `takeover:${item.topicId}:${deviceId || ""}`;
+    setCollabActionBusy(item.topicId);
+    clearCollabCardError(item.topicId);
+    try {
+      const payload = {
+        requestId: nextHomeReqId(reqKey),
+      };
+      if (deviceId) payload.deviceId = deviceId;
+      if (item.topicUpdatedAt) payload.expectedUpdatedAt = item.topicUpdatedAt;
+      if (Number(item.contextVersion || 0) > 0) payload.expectedContextVersion = Number(item.contextVersion);
+      await writeJSON(`/api/collab/topics/${encodeURIComponent(item.topicId)}/accept-takeover`, payload);
+      clearHomeReqId(reqKey);
+      try {
+        fetch("http://127.0.0.1:17390/api/collab/commands/poll", {
+          method: "POST",
+          credentials: "omit",
+          redirect: "error",
+          signal: typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(1500) : undefined,
+        }).catch(() => null);
+      } catch {}
+      await chat.refreshCollabInbox?.();
+    } catch (err) {
+      setCollabCardError(item.topicId, err?.message || "接手失败，请重试");
+      await chat.refreshCollabInbox?.();
+    } finally {
+      setCollabActionBusy("");
+    }
+  };
+  const handleHomeApproveReview = async (item, note = "") => {
+    if (!item?.topicId || !item?.candidateId || collabActionBusy) return false;
+    const reqKey = `review:${item.topicId}:${item.candidateId}:approved`;
+    setCollabActionBusy(item.topicId);
+    clearCollabCardError(item.topicId);
+    try {
+      await writeJSON(`/api/collab/topics/${encodeURIComponent(item.topicId)}/reviews`, {
+        requestId: nextHomeReqId(reqKey),
+        candidateId: item.candidateId,
+        decision: "approved",
+        note: String(note || "").trim(),
+        expectedContextVersion: Number(item.contextVersion || 0),
+        expectedDecisionRevision: Number(item.decisionRevision || 0),
+        expectedRound: Number(item.round || 0),
+      });
+      clearHomeReqId(reqKey);
+      await chat.refreshCollabInbox?.();
+      return true;
+    } catch (err) {
+      setCollabCardError(item.topicId, err?.message || "提交复核结论失败，请重试");
+      await chat.refreshCollabInbox?.();
+      return false;
+    } finally {
+      setCollabActionBusy("");
+    }
+  };
+  const handleHomeReturnRework = async (item, feedback = "") => {
+    const trimmed = String(feedback || "").trim();
+    if (!item?.topicId || !trimmed || collabActionBusy) return false;
+    const reqKey = `rework:${item.topicId}:${item.candidateId || ""}:${trimmed}`;
+    setCollabActionBusy(item.topicId);
+    clearCollabCardError(item.topicId);
+    try {
+      const payload = {
+        requestId: nextHomeReqId(reqKey),
+        feedback: trimmed,
+        candidateId: item.candidateId || "",
+        parentEntryId: item.candidateId || "",
+      };
+      if (item.topicUpdatedAt) payload.expectedUpdatedAt = item.topicUpdatedAt;
+      if (Number(item.contextVersion || 0) > 0) payload.expectedContextVersion = Number(item.contextVersion);
+      if (Number(item.round || 0) > 0) payload.expectedRound = Number(item.round);
+      await writeJSON(`/api/collab/topics/${encodeURIComponent(item.topicId)}/follow-up`, payload);
+      clearHomeReqId(reqKey);
+      try {
+        fetch("http://127.0.0.1:17390/api/collab/commands/poll", {
+          method: "POST",
+          credentials: "omit",
+          redirect: "error",
+          signal: typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(1500) : undefined,
+        }).catch(() => null);
+      } catch {}
+      await chat.refreshCollabInbox?.();
+      return true;
+    } catch (err) {
+      setCollabCardError(item.topicId, err?.message || "退回重做失败，请重试");
+      await chat.refreshCollabInbox?.();
+      return false;
+    } finally {
+      setCollabActionBusy("");
+    }
+  };
+  const handleHomeAcceptDelivery = async (item) => {
+    if (!item?.topicId || !item?.candidateId || collabActionBusy) return;
+    const reqKey = `accept:${item.topicId}:${item.candidateId}`;
+    setCollabActionBusy(item.topicId);
+    clearCollabCardError(item.topicId);
+    try {
+      await writeJSON(`/api/collab/topics/${encodeURIComponent(item.topicId)}/accept`, {
+        requestId: nextHomeReqId(reqKey),
+        candidateId: item.candidateId,
+        stage: "business_accepted",
+        expectedContextVersion: Number(item.contextVersion || 0),
+        expectedDecisionRevision: Number(item.decisionRevision || 0),
+        expectedRound: Number(item.round || 0),
+      });
+      clearHomeReqId(reqKey);
+      await chat.refreshCollabInbox?.();
+    } catch (err) {
+      setCollabCardError(item.topicId, err?.message || "签收失败，请刷新核对后重试");
+      await chat.refreshCollabInbox?.();
+    } finally {
+      setCollabActionBusy("");
+    }
+  };
   const [handoffTarget, setHandoffTarget] = useState(null);
   const [handoffSaving, setHandoffSaving] = useState(false);
   const [handoffError, setHandoffError] = useState("");
@@ -429,6 +571,7 @@ export default function App() {
     };
   }, [chat.session?.id, chat.session?.groupMode, chat.session?.projectId, chat.local, groupSourceRev]);
   const input = useRef(),
+    issueSourceMetaRef = useRef({}),
     sessionPress = useRef(null),
     sessionPointerDownId = useRef(""),
     sessionClickSuppressed = useRef(null),
@@ -849,14 +992,19 @@ export default function App() {
         if (!current) return;
         const issue = data.issue || data;
         if ((readJSON(draftKey, {}).references || []).some((r) => r.type === "issue" && r.id === issue.id)) return;
-        const ref = {
-          type: "issue",
+        issueSourceMetaRef.current[issue.id] = {
           id: issue.id,
           name: issue.title || issue.id,
           projectId: issue.projectId,
           version: issue.updatedAt || "",
           repositoryId: issue.repositoryId || "",
           assigneeUserId: Number(issue.assigneeUserId || 0) || 0,
+        };
+        const ref = {
+          type: "issue",
+          id: issue.id,
+          name: issue.title || issue.id,
+          projectId: issue.projectId,
         };
         const value = insertMention("", { start: 0, end: 0 }, ref);
         setText(value.text);
@@ -1058,13 +1206,14 @@ export default function App() {
       } catch {}
     }
     const issueRef = (references || []).find((r) => r && r.type === "issue" && r.id);
+    const issueMeta = issueRef?.id ? issueSourceMetaRef.current[issueRef.id] : (issueDraft?.issueId ? issueSourceMetaRef.current[issueDraft.issueId] : null);
     navigate("collab", {
       projectId: pid,
       draftText: trimmed,
-      draftTitle: issueRef?.name || "",
+      draftTitle: issueRef?.name || issueMeta?.name || "",
       sourceIssueId: issueRef?.id || issueDraft?.issueId || "",
-      sourceIssueVersion: issueRef?.version || "",
-      assigneeUserId: Number(issueRef?.assigneeUserId || 0) || 0,
+      sourceIssueVersion: issueMeta?.version || "",
+      assigneeUserId: Number(issueMeta?.assigneeUserId || 0) || 0,
       hasSkippedAttachments: attachments.length > 0,
       workbenchTransferId: transferId,
     });
@@ -2510,10 +2659,14 @@ export default function App() {
           <HomeWelcome
             onOpenView={navigate}
             collabInbox={collabInbox}
+            collabActionBusy={collabActionBusy}
+            collabActionErrors={collabActionErrors}
+            onAcceptTakeover={handleHomeAcceptTakeover}
+            onApproveReview={handleHomeApproveReview}
+            onReturnRework={handleHomeReturnRework}
+            onAcceptDelivery={handleHomeAcceptDelivery}
             onStartTask={() => {
-              if (!text.trim()) {
-                setText("请帮我实现 / 修复以下需求，先确认改动范围后按 SOP 执行并交付 PR：\n");
-              }
+              setHandoffForceOpen(true);
               setTimeout(() => {
                 const el = input.current;
                 if (el) {
@@ -2543,7 +2696,7 @@ export default function App() {
                 </IconButton>
               </div>
             ) : null}
-            {needsExecutor ? (() => {
+            {needsExecutor && (conversationStarted || (chat.machines || []).some((m) => (!m.ownerUserId || m.ownerUserId === chat.user?.id) && (m.runtimes || []).some((rt) => ["codex", "claude-code", "agy"].includes(rt.provider) && rt.authMode !== "personal"))) ? (() => {
               const isPlatformAdmin =
                 chat.user?.role === "admin" ||
                 !!chat.user?.isPlatformAdmin ||
@@ -2736,8 +2889,12 @@ export default function App() {
               >
                 {!conversationStarted ? (
                 <div className="composer-context">
-                  <ExecutionMachinePicker chat={chat} onManage={() => navigate("runners")} />
-                  <ChevronRightSmall />
+                  {hasComposerExecutor || (chat.machines || []).length > 0 ? (
+                    <>
+                      <ExecutionMachinePicker chat={chat} onManage={() => navigate("runners")} />
+                      <ChevronRightSmall />
+                    </>
+                  ) : null}
                   <div className="menu-anchor">
                     <button
                       ref={projectPicker}
@@ -2790,6 +2947,35 @@ export default function App() {
                   onResume={chat.resumeQueue}
                   onSendNow={chat.sendNow}
                 />
+                {!conversationStarted && !chat.local && (handoffForceOpen || (text.trim() && text.trim() !== handoffDismissedText)) ? (
+                  <HomeHandoffBar
+                    text={text}
+                    projects={chat.projects}
+                    users={chat.users}
+                    currentUser={chat.user}
+                    activeProjectId={chat.projectId}
+                    sourceIssue={(() => {
+                      const ref = (references || []).find((r) => r && r.type === "issue" && r.id);
+                      const id = ref?.id || issueDraft?.issueId || "";
+                      return id ? (issueSourceMetaRef.current[id] || { id }) : null;
+                    })()}
+                    forceOpen={handoffForceOpen}
+                    onDismiss={() => {
+                      setHandoffForceOpen(false);
+                      setHandoffDismissedText(text.trim());
+                    }}
+                    onSubmitted={() => {
+                      setHandoffForceOpen(false);
+                      setHandoffDismissedText("");
+                      setText("");
+                      setAttachments([]);
+                      setReferences([]);
+                      clearDraftIfUnchanged(draftKey, draftSnapshot({ text, attachments, references }));
+                      if (input.current) input.current.style.height = "";
+                      void chat.refreshCollabInbox?.();
+                    }}
+                  />
+                ) : null}
                 <div className="composer">
                   <MentionPicker
                     ref={mentionPicker}
@@ -2907,12 +3093,15 @@ export default function App() {
                     placeholder={
                       chat.activeId
                         ? "告诉我接下来想做点什么"
-                        : "聊聊你的想法，或交给我一件事"
+                        : "聊聊你的想法，或直接写交给同事的任务（说明项目、执行人和复核人）"
                     }
                     value={text}
                     aria-expanded={!!mention}
                     onChange={(e) => {
                       setText(e.target.value);
+                      if (handoffDismissedText && e.target.value.trim() !== handoffDismissedText) {
+                        setHandoffDismissedText("");
+                      }
                       setReferences((old) =>
                         old.filter(
                           (ref) =>

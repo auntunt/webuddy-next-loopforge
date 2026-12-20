@@ -418,6 +418,9 @@ func (h *collabHandlers) recordAcceptance(c *gin.Context) {
 			h.updateLinkedIssueStatus(t, "in_progress")
 		}
 	}
+	if err == nil && !replay {
+		defaultEventHub.publish("collab_changed", t.ProjectID, t.ID)
+	}
 	writeDeliveryResult(c, r, err)
 }
 

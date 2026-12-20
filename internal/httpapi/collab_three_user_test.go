@@ -85,7 +85,8 @@ func newThreeUserHarness(t *testing.T, names [3]string, projName, altProjName st
 		notifProvider: notifProvider,
 	}
 
-	// Register admin/initiator B, tech A, finance C, and outsider D.
+	// Register platform admin first so B/A/C/outsider are realistic non-admin members.
+	h.register("platform_admin", "管理员")
 	h.userB, h.cookieB = h.register("ops_b", names[0])
 	h.userA, h.cookieA = h.register("tech_a", names[1])
 	h.userC, h.cookieC = h.register("fin_c", names[2])
@@ -177,6 +178,12 @@ func (h *threeUserHarness) register(login, name string) (domain.User, *http.Cook
 		User domain.User `json:"user"`
 	}
 	_ = json.Unmarshal(w.Body.Bytes(), &out)
+	if name != "" && out.User.ID > 0 {
+		out.User.ChineseName = name
+		if err := h.store.PutUser(out.User); err != nil {
+			h.t.Fatalf("PutUser(%s): %v", login, err)
+		}
+	}
 	for _, ck := range w.Result().Cookies() {
 		if ck.Name == authCookieName {
 			return out.User, ck
@@ -492,5 +499,96 @@ func TestThreeUserPR1IssueGroupSessionDeduplicationAndPrivacy(t *testing.T) {
 	_ = json.Unmarshal(gRaw, &normalGroup)
 	if normalGroup.ID == "" || normalGroup.ID == sess.ID {
 		t.Fatalf("normal project group must remain separate from issue group: normal=%s issue=%s", normalGroup.ID, sess.ID)
+	}
+}
+
+func TestThreeUserPR2InboxAndOneClickTakeover(t *testing.T) {
+	h := newThreeUserHarness(t, [3]string{"周悦", "林溪", "苏宁"}, "零售运营", "渠道分析")
+
+	// B creates work-request for A (executor) and C (reviewer).
+	_, raw := h.call(h.cookieB, http.MethodPost, "/api/collab/work-requests", map[string]any{
+		"requestId":      "wr-pr2-001",
+		"projectId":      h.proj.ID,
+		"repositoryId":   h.repoObj.ID,
+		"title":          "导出对账表",
+		"description":    "零售运营的对账表请林溪处理，只要已核验订单，按原顺序导出 result.csv，单列 id，苏宁复核，我签收。",
+		"assigneeUserId": h.userA.ID,
+		"reviewerUserId": h.userC.ID,
+	}, http.StatusCreated)
+	var wr struct {
+		IssueID  string `json:"issueId"`
+		IssueKey string `json:"issueKey"`
+		TopicID  string `json:"topicId"`
+	}
+	_ = json.Unmarshal(raw, &wr)
+
+	// B cannot invoke A's device before takeover (403/409).
+	h.call(h.cookieB, http.MethodPost, "/api/collab/topics/"+wr.TopicID+"/dispatch", map[string]any{
+		"requestId": "dp-unauthorized-b",
+		"deviceId":  "dev-tech-a",
+		"tool":      "codex",
+	}, http.StatusForbidden)
+
+	// A queries cross-project inbox (without projectId filter) -> sees 零售运营 EXP-1 item with executionTarget!
+	_, inboxRaw := h.call(h.cookieA, http.MethodGet, "/api/collab/inbox", nil, http.StatusOK)
+	var inbox struct {
+		NeedsAction []struct {
+			TopicID         string                     `json:"topicId"`
+			ProjectName     string                     `json:"projectName"`
+			IssueKey        string                     `json:"issueKey"`
+			State           string                     `json:"state"`
+			ForMe           bool                       `json:"forMe"`
+			PrimaryAction   string                     `json:"primaryAction"`
+			AllowedActions  []string                   `json:"allowedActions"`
+			ExecutionTarget *CollabExecutionTargetView `json:"executionTarget"`
+		} `json:"needsAction"`
+	}
+	if err := json.Unmarshal(inboxRaw, &inbox); err != nil {
+		t.Fatalf("decode inbox: %v", err)
+	}
+	if len(inbox.NeedsAction) != 1 {
+		t.Fatalf("expected 1 inbox item for tech A, got %d", len(inbox.NeedsAction))
+	}
+	it := inbox.NeedsAction[0]
+	if it.TopicID != wr.TopicID || it.ProjectName != "零售运营" || it.IssueKey != "EXP-1" || !it.ForMe || it.PrimaryAction != "接手并开始" {
+		t.Fatalf("unexpected inbox item for A: %+v", it)
+	}
+	if it.ExecutionTarget == nil || it.ExecutionTarget.DeviceName != "林溪的电脑" || it.ExecutionTarget.RepoName != "export-sample" || it.ExecutionTarget.Branch != "main" {
+		t.Fatalf("unexpected executionTarget for A: %+v", it.ExecutionTarget)
+	}
+	if it.ExecutionTarget.AuthBoundaryNote == "" {
+		t.Fatalf("expected non-empty authBoundaryNote")
+	}
+
+	// Outsider D sees 0 items.
+	_, outRaw := h.call(h.cookieOut, http.MethodGet, "/api/collab/inbox", nil, http.StatusOK)
+	var outInbox struct {
+		NeedsAction []any `json:"needsAction"`
+	}
+	_ = json.Unmarshal(outRaw, &outInbox)
+	if len(outInbox.NeedsAction) != 0 {
+		t.Fatalf("outsider must not see project inbox items, got %d", len(outInbox.NeedsAction))
+	}
+
+	// A clicks one-click accept-takeover (replay-safe, 1 command queued, no second /dispatch).
+	_, accRaw1 := h.call(h.cookieA, http.MethodPost, "/api/collab/topics/"+wr.TopicID+"/accept-takeover", map[string]any{
+		"requestId": "at-pr2-001",
+	}, http.StatusCreated)
+	var acc1 struct {
+		OK               bool   `json:"ok"`
+		TargetDeviceID   string `json:"targetDeviceId"`
+		TargetDeviceName string `json:"targetDeviceName"`
+	}
+	_ = json.Unmarshal(accRaw1, &acc1)
+	if !acc1.OK || acc1.TargetDeviceID != "dev-tech-a" {
+		t.Fatalf("unexpected accept-takeover response: %+v", acc1)
+	}
+	// Replay same requestId -> 200 replay, still only 1 queued start command.
+	h.call(h.cookieA, http.MethodPost, "/api/collab/topics/"+wr.TopicID+"/accept-takeover", map[string]any{
+		"requestId": "at-pr2-001",
+	}, http.StatusOK)
+	cmds, _ := h.store.ListCollabCommands(wr.TopicID, 20)
+	if len(cmds) != 1 || cmds[0].Kind != "start" || cmds[0].TargetDeviceID != "dev-tech-a" {
+		t.Fatalf("expected exactly 1 start command for dev-tech-a, got %+v", cmds)
 	}
 }

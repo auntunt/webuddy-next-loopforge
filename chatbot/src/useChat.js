@@ -90,6 +90,9 @@ class ComposerModelError extends Error {}
 
 export function useChat() {
   const [collabInbox, setCollabInbox] = useState(null);
+  const [collabInboxSyncing, setCollabInboxSyncing] = useState(false);
+  const collabInboxLoaderRef = useRef(null);
+  const collabInboxActiveRef = useRef(false);
   const [onlineCollabDevices, setOnlineCollabDevices] = useState([]);
   const [collabDeviceSummary, setCollabDeviceSummary] = useState({
     ownOnlineCount: 0,
@@ -415,23 +418,55 @@ export function useChat() {
       if (typeof window !== "undefined") window.removeEventListener("message", onHostSSE);
     };
   }, [ready, refreshSessions]);
+  const refreshCollabInbox = useCallback(() => {
+    if (typeof collabInboxLoaderRef.current === "function") {
+      return collabInboxLoaderRef.current();
+    }
+    return Promise.resolve();
+  }, []);
   useEffect(() => {
     if (!ready || !user || user.isGuest) {
+      collabInboxLoaderRef.current = null;
+      collabInboxActiveRef.current = false;
       setCollabInbox(null);
+      setCollabInboxSyncing(false);
       setOnlineCollabDevices([]);
       setCollabDeviceSummary({ ownOnlineCount: 0, peerOnlineCount: 0, dispatchableCount: 0 });
       return;
     }
     let cancelled = false;
-    const loadInbox = () => {
-      if (typeof document !== "undefined" && document.hidden) return;
-      void api("/api/collab/inbox")
-        .then((res) => {
-          if (!cancelled && res && Array.isArray(res.needsAction)) {
-            setCollabInbox(res);
-          }
-        })
-        .catch(() => {});
+    let pollTimer = null;
+    let standaloneES = null;
+    let fetchSeq = 0;
+    const scheduleNext = () => {
+      if (cancelled) return;
+      clearTimeout(pollTimer);
+      const delay = collabInboxActiveRef.current ? 2500 : 12000;
+      pollTimer = setTimeout(() => {
+        if (!cancelled) void loadInbox();
+      }, delay);
+    };
+    const loadInbox = async () => {
+      if (typeof document !== "undefined" && document.hidden) {
+        scheduleNext();
+        return;
+      }
+      const seq = ++fetchSeq;
+      setCollabInboxSyncing(true);
+      try {
+        const res = await api("/api/collab/inbox");
+        if (!cancelled && seq === fetchSeq && res && Array.isArray(res.needsAction)) {
+          setCollabInbox(res);
+          const hasActive =
+            res.needsAction.length > 0 ||
+            (Array.isArray(res.running) && res.running.length > 0);
+          collabInboxActiveRef.current = hasActive;
+        }
+      } catch {
+        // Keep last verified inbox snapshot on transient 503/network failures.
+      } finally {
+        if (!cancelled && seq === fetchSeq) setCollabInboxSyncing(false);
+      }
       void api("/api/collab/devices")
         .then((res) => {
           if (!cancelled && res && Array.isArray(res.devices)) {
@@ -445,17 +480,40 @@ export function useChat() {
           }
         })
         .catch(() => {});
+      scheduleNext();
     };
-    loadInbox();
-    const timer = setInterval(loadInbox, 15000);
+    collabInboxLoaderRef.current = loadInbox;
+    void loadInbox();
     const onVis = () => {
-      if (typeof document !== "undefined" && !document.hidden) loadInbox();
+      if (typeof document !== "undefined" && !document.hidden) void loadInbox();
+    };
+    const onHostEvent = (ev) => {
+      if (ev.origin !== window.location.origin) return;
+      const t = ev.data?.event?.type;
+      if (ev.data?.type === "webuddy-sse-event" && (t === "collab_changed" || t === "issue_changed")) {
+        void loadInbox();
+      }
     };
     if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVis);
+    if (typeof window !== "undefined") window.addEventListener("message", onHostEvent);
+    // When /chatbot/ is opened directly (not inside workbench iframe), subscribe to SSE directly.
+    if (typeof window !== "undefined" && window.parent === window && typeof EventSource === "function") {
+      try {
+        standaloneES = new EventSource("/api/webuddy/events");
+        const onPush = () => { void loadInbox(); };
+        standaloneES.addEventListener("collab_changed", onPush);
+        standaloneES.addEventListener("issue_changed", onPush);
+      } catch {}
+    }
     return () => {
       cancelled = true;
-      clearInterval(timer);
+      collabInboxLoaderRef.current = null;
+      clearTimeout(pollTimer);
+      if (standaloneES) {
+        try { standaloneES.close(); } catch {}
+      }
       if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVis);
+      if (typeof window !== "undefined") window.removeEventListener("message", onHostEvent);
     };
   }, [ready, user]);
   const titlePrompt = (session?.messages || []).find((message) => message.role === "user")?.content || "";
@@ -1839,6 +1897,8 @@ export function useChat() {
     refresh,
     refreshSessions,
     collabInbox,
+    collabInboxSyncing,
+    refreshCollabInbox,
     onlineCollabDevices,
     collabDeviceSummary,
   };
