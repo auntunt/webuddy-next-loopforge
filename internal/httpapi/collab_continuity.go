@@ -4312,8 +4312,11 @@ type loopEventInput struct {
 	RequiredTargetEnv      string                    `json:"requiredTargetEnv"`
 	RepositoryID           string                    `json:"repositoryId"`
 	RepoOrigin             string                    `json:"repoOrigin"`
+	WorktreeID             string                    `json:"worktreeId"`
 	Branch                 string                    `json:"branch"`
 	ExpectedBranch         string                    `json:"expectedBranch"`
+	HeadCommit             string                    `json:"headCommit"`
+	AncestorCommits        []string                  `json:"ancestorCommits"`
 	Summary                string                    `json:"summary"`
 	Detail                 string                    `json:"detail"`
 	Error                  string                    `json:"error"`
@@ -4682,8 +4685,11 @@ func (h *collabHandlers) ingestLoopEvent(c *gin.Context) {
 					EventID:               in.EventID,
 					RepositoryID:          strings.TrimSpace(in.RepositoryID),
 					RepoOrigin:            strings.TrimSpace(in.RepoOrigin),
+					WorktreeID:            strings.TrimSpace(in.WorktreeID),
 					Branch:                strings.TrimSpace(in.Branch),
 					ExpectedBranch:        strings.TrimSpace(in.ExpectedBranch),
+					HeadCommit:            strings.TrimSpace(in.HeadCommit),
+					AncestorCommits:       in.AncestorCommits,
 					ContextVersion:        adoptedCV,
 					DecisionRevision:      adoptedDecRev,
 					HasDecisionRevision:   hasDecRev,
@@ -6451,7 +6457,15 @@ func (h *collabHandlers) inbox(c *gin.Context) {
 			if idx := strings.LastIndex(gapText, " · 责任人："); idx >= 0 {
 				gapText = strings.TrimSpace(gapText[:idx])
 			}
-			base.Headline = fmt.Sprintf("%s 可验收 · %s", sheet.CurrentCandidate.VersionLabel, gapText)
+			gapText = strings.TrimSpace(strings.TrimSuffix(strings.TrimSuffix(gapText, "，可验收"), "可验收"))
+			if gapText == "样例通过" {
+				gapText = "样例验证通过"
+			}
+			if gapText != "" {
+				base.Headline = fmt.Sprintf("%s 可验收 · %s", sheet.CurrentCandidate.VersionLabel, gapText)
+			} else {
+				base.Headline = fmt.Sprintf("%s 可验收", sheet.CurrentCandidate.VersionLabel)
+			}
 			base.PrimaryAction = "查看结果"
 			base.Focus = "result"
 			base.AssigneeName = nonEmptyStr(t.CreatedBy, nonEmptyStr(t.UpdatedBy, ownerName))
@@ -6547,6 +6561,14 @@ func (h *collabHandlers) inbox(c *gin.Context) {
 			}
 			base.PrimaryAction = "查看进展"
 			running = append(running, base)
+		case sheet.CurrentCandidate != nil && (sheet.CurrentCandidate.Stale || sheet.CurrentCandidate.NeedsReverify) && sheet.CurrentCandidate.VerificationStatus == domain.VerificationPassed && len(sheet.CurrentCandidate.DeliverableIssues) == 0:
+			base.Category = "needs_reverify"
+			base.VersionLabel = sheet.CurrentCandidate.VersionLabel
+			base.Headline = nonEmptyStr(sheet.CurrentCandidate.ReverifyReason, "需求或执行目标已更新，需按新要求复验")
+			base.PrimaryAction = "查看结果"
+			base.Focus = "result"
+			base.ForMe = canWrite && (!authRequired() || matchesActor(0, t.CreatedBy) || isOwnerOrAdmin)
+			addNeeds(base)
 		case sheet.CurrentCandidate != nil && sheet.CurrentCandidate.SourceKind == "loop_verified" && !sheet.CurrentCandidate.EvidenceComplete:
 			base.Category = "failed"
 			base.VersionLabel = sheet.CurrentCandidate.VersionLabel

@@ -46,6 +46,7 @@ type CollabLoopState struct {
 	ExpectedRepoOrigin     string                 `json:"expectedRepoOrigin,omitempty"`
 	ExpectedGitCommonDir   string                 `json:"expectedGitCommonDir,omitempty"`
 	ExpectedBranch         string                 `json:"expectedBranch,omitempty"`
+	TargetHeadCommitSHA    string                 `json:"targetHeadCommitSha,omitempty"`
 	StateVersion           int64                  `json:"stateVersion,omitempty"`
 	GuardToken             string                 `json:"guardToken,omitempty"`
 	LinkedIssueID          string                 `json:"linkedIssueId,omitempty"`
@@ -139,7 +140,7 @@ func (l *CollabLoops) verifyExecutionAuthority(ctx context.Context, s CollabLoop
 	if wantRepo := strings.TrimSpace(detail.Topic.RepositoryID); wantRepo != "" && strings.TrimSpace(s.RepositoryID) != "" && wantRepo != strings.TrimSpace(s.RepositoryID) {
 		return authorityRevoked, fmt.Sprintf("议题目标仓库已变更为 %s（当前本机工作区属于 %s），停止在旧仓库续跑", wantRepo, s.RepositoryID)
 	}
-	if wantBranch := strings.TrimSpace(detail.Topic.BaseBranch); wantBranch != "" && strings.TrimSpace(s.ExpectedBranch) != "" && !strings.EqualFold(wantBranch, strings.TrimSpace(s.ExpectedBranch)) {
+	if wantBranch := normalizeGitBranchName(detail.Topic.BaseBranch); wantBranch != "" && normalizeGitBranchName(s.ExpectedBranch) != "" && wantBranch != normalizeGitBranchName(s.ExpectedBranch) {
 		return authorityRevoked, fmt.Sprintf("议题目标分支已变更为 %s（当前本机工作区属于 %s），停止在旧分支续跑", wantBranch, s.ExpectedBranch)
 	}
 	if detail.Topic.ExecutorDeviceID != "" && myDev != "" && detail.Topic.ExecutorDeviceID != myDev {
@@ -1853,6 +1854,8 @@ func (l *CollabLoops) receipt(ctx context.Context, s CollabLoopState, files []Ou
 		}
 		liveBranch := ""
 		liveOrigin := ""
+		liveHead := ""
+		var liveAncestors []string
 		hasGitMeta := s.ExpectedGitCommonDir != "" || s.WorktreeID != "" || s.ExpectedBranch != "" || s.ExpectedRepoOrigin != "" || s.RepositoryID != ""
 		if !hasGitMeta && s.WorkspacePath != "" {
 			if _, statErr := os.Stat(filepath.Join(s.WorkspacePath, ".git")); statErr == nil {
@@ -1862,6 +1865,16 @@ func (l *CollabLoops) receipt(ctx context.Context, s CollabLoopState, files []Ou
 		if hasGitMeta {
 			if out, bErr := gitOutput(ctx, s.WorkspacePath, "rev-parse", "--abbrev-ref", "HEAD"); bErr == nil {
 				liveBranch = strings.TrimSpace(out)
+			}
+			if out, hErr := gitOutput(ctx, s.WorkspacePath, "rev-parse", "HEAD"); hErr == nil {
+				liveHead = strings.TrimSpace(out)
+			}
+			if out, aErr := gitOutput(ctx, s.WorkspacePath, "rev-list", "--max-count=128", "HEAD"); aErr == nil {
+				for _, ln := range strings.Split(out, "\n") {
+					if sha := strings.TrimSpace(ln); sha != "" {
+						liveAncestors = append(liveAncestors, sha)
+					}
+				}
 			}
 			liveOrigin = redactCloneURL(actualRepoOrigin(ctx, s.WorkspacePath))
 		}
@@ -1880,8 +1893,11 @@ func (l *CollabLoops) receipt(ctx context.Context, s CollabLoopState, files []Ou
 			"status":                 "review",
 			"repositoryId":           s.RepositoryID,
 			"repoOrigin":             liveOrigin,
+			"worktreeId":             s.WorktreeID,
 			"branch":                 liveBranch,
 			"expectedBranch":         s.ExpectedBranch,
+			"headCommit":             liveHead,
+			"ancestorCommits":        liveAncestors,
 			"contextVersion":         s.ContextVersion,
 			"decisionRevision":       s.DecisionRevision,
 			"hasDecisionRevision":    s.HasDecisionRevision,

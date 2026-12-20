@@ -1,10 +1,13 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
+	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -764,7 +767,7 @@ func normalizeRepoOriginForProvenance(raw string) string {
 }
 
 func isNetworkRepoOrigin(norm string) bool {
-	return strings.HasPrefix(norm, "http://") || strings.HasPrefix(norm, "https://") || strings.HasPrefix(norm, "ssh://")
+	return strings.HasPrefix(norm, "http://") || strings.HasPrefix(norm, "https://") || strings.HasPrefix(norm, "ssh://") || strings.HasPrefix(norm, "git://")
 }
 
 func parseNetworkRepoOriginForProvenance(norm string) (scheme, host, port, path string, ok bool) {
@@ -773,7 +776,7 @@ func parseNetworkRepoOriginForProvenance(norm string) (scheme, host, port, path 
 		return "", "", "", "", false
 	}
 	scheme = strings.ToLower(strings.TrimSpace(u.Scheme))
-	if scheme != "ssh" && scheme != "https" && scheme != "http" {
+	if scheme != "ssh" && scheme != "https" && scheme != "http" && scheme != "git" {
 		return "", "", "", "", false
 	}
 	host = strings.ToLower(strings.TrimSpace(u.Hostname()))
@@ -788,6 +791,8 @@ func parseNetworkRepoOriginForProvenance(norm string) (scheme, host, port, path 
 		port = ""
 	case scheme == "http" && port == "80":
 		port = ""
+	case scheme == "git" && port == "9418":
+		port = ""
 	}
 	path = strings.TrimSuffix(strings.TrimRight(strings.TrimSpace(u.Path), "/"), ".git")
 	if path == "" || path == "/" {
@@ -796,9 +801,17 @@ func parseNetworkRepoOriginForProvenance(norm string) (scheme, host, port, path 
 	return scheme, host, port, path, true
 }
 
+func isProvenanceProtocolAlias(a, b string) bool {
+	if a == b {
+		return true
+	}
+	isAlias := func(s string) bool { return s == "ssh" || s == "https" || s == "git" }
+	return isAlias(a) && isAlias(b)
+}
+
 // sameGitOriginForProvenance treats identical normalized origins as matching, strips default
-// ports (:443 for https, :80 for http, :22 for ssh), and allows ssh:// and https:// aliases
-// only when lowercased host, non-default port, and repo path match identically.
+// ports (:443 for https, :80 for http, :22 for ssh, :9418 for git), and allows ssh://, https://,
+// and git:// aliases only when lowercased host, non-default port, and case-sensitive repo path match.
 func sameGitOriginForProvenance(wantNorm, gotNorm string) bool {
 	want := strings.TrimSpace(wantNorm)
 	got := strings.TrimSpace(gotNorm)
@@ -813,10 +826,112 @@ func sameGitOriginForProvenance(wantNorm, gotNorm string) bool {
 	if !wok || !gok {
 		return false
 	}
-	if ws != gs && !((ws == "ssh" && gs == "https") || (ws == "https" && gs == "ssh")) {
+	if !isProvenanceProtocolAlias(ws, gs) {
 		return false
 	}
 	return wh == gh && wp == gp && wpath == gpath
+}
+
+func normalizeProvenanceBranch(raw string) string {
+	b := strings.TrimSpace(raw)
+	return strings.TrimPrefix(b, "refs/heads/")
+}
+
+func canonicalLocalOriginPath(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || isNetworkRepoOrigin(normalizeRepoOriginForProvenance(s)) {
+		return ""
+	}
+	if strings.HasPrefix(strings.ToLower(s), "file://") {
+		u, err := url.Parse(s)
+		if err != nil {
+			return ""
+		}
+		p := u.Path
+		if u.Host != "" && !strings.EqualFold(u.Host, "localhost") {
+			p = "/" + u.Host + p
+		}
+		s = p
+	} else if strings.Contains(s, "://") || provenanceSCPGitURLRe.MatchString(s) {
+		return ""
+	}
+	abs, err := filepath.Abs(s)
+	if err != nil {
+		return filepath.Clean(s)
+	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		return filepath.Clean(resolved)
+	}
+	return filepath.Clean(abs)
+}
+
+func isHexCommitPrefix(s string) bool {
+	s = strings.TrimSpace(s)
+	if len(s) < 7 || len(s) > 40 {
+		return false
+	}
+	for _, r := range s {
+		if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+func commitSHAMatchesPrefix(commit, want string) bool {
+	c := strings.ToLower(strings.TrimSpace(commit))
+	w := strings.ToLower(strings.TrimSpace(want))
+	if c == "" || w == "" {
+		return false
+	}
+	if c == w {
+		return true
+	}
+	if len(w) >= 7 && strings.HasPrefix(c, w) {
+		return true
+	}
+	if len(c) >= 7 && strings.HasPrefix(w, c) {
+		return true
+	}
+	return false
+}
+
+func shortSHADisplay(sha string) string {
+	s := strings.TrimSpace(sha)
+	if len(s) > 8 {
+		return s[:8]
+	}
+	return s
+}
+
+func candidateContainsCommit(store *repo.Store, t domain.CollabTopic, v domain.DeliveryCandidate, wantSHA string) bool {
+	want := strings.TrimSpace(wantSHA)
+	if want == "" {
+		return true
+	}
+	delivered := nonEmptyStr(strings.TrimSpace(v.HeadCommit), strings.TrimSpace(v.BaselineCommit))
+	if commitSHAMatchesPrefix(delivered, want) {
+		return true
+	}
+	if isHexCommitPrefix(v.CommitOrRef) && commitSHAMatchesPrefix(v.CommitOrRef, want) {
+		return true
+	}
+	for _, anc := range v.AncestorCommits {
+		if commitSHAMatchesPrefix(anc, want) {
+			return true
+		}
+	}
+	if store != nil && delivered != "" && isHexCommitPrefix(delivered) {
+		if expRepo, ok := store.Repository(strings.TrimSpace(t.RepositoryID)); ok && strings.TrimSpace(expRepo.LocalPath) != "" {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, "git", "-C", expRepo.LocalPath, "merge-base", "--is-ancestor", want, delivered)
+			if cmd.Run() == nil {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (h *collabHandlers) deliveryProvenanceMismatchReason(store *repo.Store, t domain.CollabTopic, v domain.DeliveryCandidate) string {
@@ -832,30 +947,64 @@ func (h *collabHandlers) deliveryProvenanceMismatchReason(store *repo.Store, t d
 	}
 	if wantRepoID != "" && store != nil && strings.TrimSpace(v.RepoOrigin) != "" {
 		gotOrigin := normalizeRepoOriginForProvenance(v.RepoOrigin)
-		if expRepo, ok := store.Repository(wantRepoID); ok && strings.TrimSpace(expRepo.CloneURL) != "" {
-			wantOrigin := normalizeRepoOriginForProvenance(expRepo.CloneURL)
-			if wantOrigin != "" && gotOrigin != "" && !sameGitOriginForProvenance(wantOrigin, gotOrigin) && isNetworkRepoOrigin(gotOrigin) && isNetworkRepoOrigin(wantOrigin) {
-				return fmt.Sprintf("本轮交付仓库来源（%s）与议题指定仓库 %s（%s）不一致，不能验收，请切回正确仓库重新执行", gotOrigin, wantRepoID, wantOrigin)
+		gotLocalPath := canonicalLocalOriginPath(v.RepoOrigin)
+		var expRepo domain.Repository
+		hasExpRepo := false
+		expOrigin := ""
+		expLocalPath := ""
+		if er, ok := store.Repository(wantRepoID); ok {
+			expRepo = er
+			hasExpRepo = true
+			if strings.TrimSpace(expRepo.CloneURL) != "" {
+				expOrigin = normalizeRepoOriginForProvenance(expRepo.CloneURL)
+				if expOrigin != "" && gotOrigin != "" && !sameGitOriginForProvenance(expOrigin, gotOrigin) && isNetworkRepoOrigin(gotOrigin) && isNetworkRepoOrigin(expOrigin) {
+					return fmt.Sprintf("本轮交付仓库来源（%s）与议题指定仓库 %s（%s）不一致，不能验收，请切回正确仓库重新执行", gotOrigin, wantRepoID, expOrigin)
+				}
+			}
+			if strings.TrimSpace(expRepo.LocalPath) != "" {
+				expLocalPath = canonicalLocalOriginPath(expRepo.LocalPath)
 			}
 		}
-		if gotOrigin != "" && strings.TrimSpace(t.ProjectID) != "" {
-			for _, other := range store.Repositories() {
-				if other.ProjectID != t.ProjectID || other.ID == wantRepoID || strings.TrimSpace(other.CloneURL) == "" {
-					continue
+		for _, other := range store.Repositories() {
+			if other.ID == wantRepoID {
+				continue
+			}
+			if gotOrigin != "" && strings.TrimSpace(other.CloneURL) != "" {
+				otherOrigin := normalizeRepoOriginForProvenance(other.CloneURL)
+				if !(hasExpRepo && expOrigin != "" && sameGitOriginForProvenance(expOrigin, otherOrigin)) && sameGitOriginForProvenance(otherOrigin, gotOrigin) {
+					return fmt.Sprintf("本轮交付来自其他已登记仓库 %s（%s），与议题指定仓库 %s 不一致，不能验收", other.ID, gotOrigin, wantRepoID)
 				}
-				if sameGitOriginForProvenance(normalizeRepoOriginForProvenance(other.CloneURL), gotOrigin) {
-					return fmt.Sprintf("本轮交付来自同项目其他仓库 %s（%s），与议题指定仓库 %s 不一致，不能验收", other.ID, gotOrigin, wantRepoID)
+			}
+			if gotLocalPath != "" && strings.TrimSpace(other.LocalPath) != "" {
+				otherLocal := canonicalLocalOriginPath(other.LocalPath)
+				if otherLocal != "" && otherLocal != expLocalPath && gotLocalPath == otherLocal {
+					return fmt.Sprintf("本轮交付来自其他已登记本地仓库 %s（%s），与议题指定仓库 %s 不一致，不能验收", other.ID, otherLocal, wantRepoID)
 				}
 			}
 		}
 	}
-	gotBranch := strings.TrimSpace(v.Branch)
-	if topicBranch := strings.TrimSpace(t.BaseBranch); topicBranch != "" && gotBranch != "" && !strings.EqualFold(gotBranch, topicBranch) {
+	if wantWT := strings.TrimSpace(t.BoundWorkspaceID); wantWT != "" && v.SourceKind == "loop_verified" {
+		gotWT := strings.TrimSpace(v.WorktreeID)
+		if gotWT == "" {
+			return fmt.Sprintf("本轮交付未记录所属团队工作区，无法确认是否来自指定工作区 %s，不能验收，请在指定工作区重新执行", wantWT)
+		}
+		if gotWT != wantWT {
+			return fmt.Sprintf("本轮交付来自工作区 %s，与议题指定工作区 %s 不一致，不能验收，请切回指定工作区重新执行", gotWT, wantWT)
+		}
+	}
+	gotBranch := normalizeProvenanceBranch(v.Branch)
+	if topicBranch := normalizeProvenanceBranch(t.BaseBranch); topicBranch != "" && gotBranch != "" && gotBranch != topicBranch {
 		return fmt.Sprintf("本轮交付来自工作分支 %s，与议题指定分支 %s 不一致，不能验收，请切回正确分支重新执行", gotBranch, topicBranch)
 	}
-	wantBranch := strings.TrimSpace(v.ExpectedBranch)
-	if wantBranch != "" && gotBranch != "" && !strings.EqualFold(gotBranch, wantBranch) {
+	wantBranch := normalizeProvenanceBranch(v.ExpectedBranch)
+	if wantBranch != "" && gotBranch != "" && gotBranch != wantBranch {
 		return fmt.Sprintf("本轮交付来自工作分支 %s，与要求分支 %s 不一致，不能验收，请切回正确分支重新执行", gotBranch, wantBranch)
+	}
+	if wantSHA := strings.TrimSpace(t.HeadCommitSHA); wantSHA != "" && v.SourceKind == "loop_verified" {
+		if !candidateContainsCommit(store, t, v, wantSHA) {
+			delivered := nonEmptyStr(strings.TrimSpace(v.HeadCommit), strings.TrimSpace(v.BaselineCommit))
+			return fmt.Sprintf("本轮交付基于提交 %s，与议题指定提交 %s 不兼容（未包含该提交），不能验收，请切回目标提交重新执行", nonEmptyStr(shortSHADisplay(delivered), "未知"), shortSHADisplay(wantSHA))
+		}
 	}
 	return ""
 }
@@ -1018,6 +1167,11 @@ func computeNextGap(s domain.UnifiedDeliverySheet) (string, string) {
 		return "returned", fmt.Sprintf("%s 已退回（%s）· 待修复并登记新候选", label, strings.Join(strings.Fields(last.Note), " ")) + suffix
 	case v.VerificationStatus == domain.VerificationFailed:
 		return "returned", fmt.Sprintf("%s %s 验证失败 · 待修复并重验", label, deliveryEnvLabel(v.TargetEnv)) + suffix
+	case v.Stale && v.NeedsReverify && v.VerificationStatus == domain.VerificationPassed && len(v.DeliverableIssues) == 0:
+		if v.ReverifyReason != "" {
+			return "needs_reverify", label + " 须复验：" + v.ReverifyReason + suffix
+		}
+		return "needs_reverify", label + " 须按最新要求重验" + suffix
 	case v.SourceKind == "loop_verified" && !v.EvidenceComplete:
 		return "in_verification", fmt.Sprintf("%s 证据待补齐 · 缺少%s", label, strings.Join(missingLoopEvidence(v.DeliveryCandidate), "、")) + suffix
 	case v.CodeReview != nil && v.CodeReview.BlindSpotUnacknowledged > 0:

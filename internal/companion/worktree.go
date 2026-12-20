@@ -1105,7 +1105,7 @@ func parseNetworkGitOrigin(norm string) (scheme, host, port, path string, ok boo
 		return "", "", "", "", false
 	}
 	scheme = strings.ToLower(strings.TrimSpace(u.Scheme))
-	if scheme != "ssh" && scheme != "https" && scheme != "http" {
+	if scheme != "ssh" && scheme != "https" && scheme != "http" && scheme != "git" {
 		return "", "", "", "", false
 	}
 	host = strings.ToLower(strings.TrimSpace(u.Hostname()))
@@ -1120,6 +1120,8 @@ func parseNetworkGitOrigin(norm string) (scheme, host, port, path string, ok boo
 		port = ""
 	case scheme == "http" && port == "80":
 		port = ""
+	case scheme == "git" && port == "9418":
+		port = ""
 	}
 	path = strings.TrimSuffix(strings.TrimRight(strings.TrimSpace(u.Path), "/"), ".git")
 	if path == "" || path == "/" {
@@ -1128,9 +1130,17 @@ func parseNetworkGitOrigin(norm string) (scheme, host, port, path string, ok boo
 	return scheme, host, port, path, true
 }
 
+func isGitProtocolAlias(a, b string) bool {
+	if a == b {
+		return true
+	}
+	isAlias := func(s string) bool { return s == "ssh" || s == "https" || s == "git" }
+	return isAlias(a) && isAlias(b)
+}
+
 // sameGitOriginIdentity treats identical normalized origins as equal, strips default ports
-// (:443 for https, :80 for http, :22 for ssh), and also matches ssh:// and https:// URLs
-// that share the exact same host, non-default port, and repository path.
+// (:443 for https, :80 for http, :22 for ssh, :9418 for git), and allows ssh://, https://,
+// and git:// aliases only when lowercased host, non-default port, and case-sensitive repo path match.
 func sameGitOriginIdentity(wantNorm, gotNorm string) bool {
 	want := strings.TrimSpace(wantNorm)
 	got := strings.TrimSpace(gotNorm)
@@ -1145,7 +1155,7 @@ func sameGitOriginIdentity(wantNorm, gotNorm string) bool {
 	if !wok || !gok {
 		return false
 	}
-	if ws != gs && !((ws == "ssh" && gs == "https") || (ws == "https" && gs == "ssh")) {
+	if !isGitProtocolAlias(ws, gs) {
 		return false
 	}
 	return wh == gh && wp == gp && wpath == gpath
@@ -1154,6 +1164,28 @@ func sameGitOriginIdentity(wantNorm, gotNorm string) bool {
 func isNetworkGitOrigin(raw string) bool {
 	_, _, _, _, ok := parseNetworkGitOrigin(normalizeCloneURLForIdentity(raw))
 	return ok
+}
+
+func localGitOriginPath(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || isNetworkGitOrigin(s) {
+		return ""
+	}
+	if strings.HasPrefix(strings.ToLower(s), "file://") {
+		u, err := url.Parse(s)
+		if err != nil {
+			return ""
+		}
+		p := u.Path
+		if u.Host != "" && !strings.EqualFold(u.Host, "localhost") {
+			p = "/" + u.Host + p
+		}
+		return canonicalPath(p)
+	}
+	if strings.Contains(s, "://") || scpGitURLRe.MatchString(s) {
+		return ""
+	}
+	return canonicalPath(s)
 }
 
 func verifyRepoOriginIfConfigured(ctx context.Context, repoDir, expectedCloneURL string, requireOrigin bool) error {

@@ -70,8 +70,11 @@ type DeliveryCandidate struct {
 	EventID                  string             `json:"eventId,omitempty"`
 	RepositoryID             string             `json:"repositoryId,omitempty"`
 	RepoOrigin               string             `json:"repoOrigin,omitempty"`
+	WorktreeID               string             `json:"worktreeId,omitempty"`
 	Branch                   string             `json:"branch,omitempty"`
 	ExpectedBranch           string             `json:"expectedBranch,omitempty"`
+	HeadCommit               string             `json:"headCommit,omitempty"`
+	AncestorCommits          []string           `json:"ancestorCommits,omitempty"`
 	ContextVersion           int                `json:"contextVersion,omitempty"`
 	DecisionRevision         int                `json:"decisionRevision,omitempty"`
 	HasDecisionRevision      bool               `json:"hasDecisionRevision,omitempty"`
