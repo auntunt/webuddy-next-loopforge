@@ -366,3 +366,60 @@ test('P2-3: delivery card deduplicates 责任人 when 主责人 hint is shown fo
   assert.match(html, /主责人：alice-e2e/);
   assert.doesNotMatch(html, /责任人：alice-e2e/, 'must not duplicate 责任人 when 主责人 is already shown');
 });
+
+test('P2-2 & P2-3 polish: delivery card deduplicates reverifyReason and inbox deduplicates 可换机', () => {
+  const {ctx, ui, nodes} = makeEnv({user: {id: 2, loginName: 'bob-e2e', name: 'bob-e2e'}});
+  const reason = '本轮交付来自仓库 repo-p，与议题指定仓库 repo-backend 不一致，不能验收';
+  const candidate = {
+    id: 'dc_2',
+    versionLabel: 'V1',
+    sourceKind: 'loop_verified',
+    verificationStatus: 'passed',
+    evidenceComplete: false,
+    stale: true,
+    needsReverify: true,
+    reverifyReason: reason,
+    targetEnv: 'local_sample',
+  };
+  const html = ctx.collabResultHTML({
+    topic: {id: 'ct_2', status: 'active', title: '月度订单处理', createdBy: 'carol-e2e'},
+    entries: [],
+    runs: [],
+    commands: [],
+    questions: [],
+    sheet: {
+      nextGap: `V1 须复验：${reason} · 责任人：carol-e2e`,
+      currentCandidate: candidate,
+    },
+  }, {
+    candidate,
+    ai: null,
+    receipt: null,
+    questions: [],
+    accepted: false,
+    hasNextStage: false,
+    isNewerActiveRound: false,
+    verdict: 'passed',
+    pendingCmds: [],
+  });
+  assert.equal(html.split(reason).length - 1, 1, 'reverifyReason must appear only once in 需要你看');
+
+  ui.inbox = {
+    needsAction: [{
+      topicId: 'ct_off',
+      category: 'executor_offline',
+      title: '离线交接',
+      headline: '答复已保存，原电脑离线 · 可换机',
+      projectName: 'P',
+      assigneeName: 'alice-e2e',
+      forMe: true,
+    }],
+    summary: {executorOffline: 1, totalNeedsAction: 1},
+  };
+  ctx.collabRenderInbox();
+  const inboxHTML = nodes.get('#ctInbox').innerHTML;
+  assert.match(inboxHTML, /<strong>可换机 · 离线交接<\/strong>/);
+  assert.match(inboxHTML, /<span class="ct-inbox-line">答复已保存，原电脑离线<\/span>/);
+  assert.doesNotMatch(inboxHTML, /原电脑离线 · 可换机/);
+});
+

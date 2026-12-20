@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  advanceHealthReachability,
   createRemoteRefreshCoalescer,
   deriveDeskHomeSyncView,
   deriveRemoteRefreshIntervalMs,
@@ -210,13 +211,23 @@ test('R23/R24 Desktop P1 (cache & peer): progressive delivery confirm covers >15
   assert.ok(steps >= 6 && steps <= 10, `expected 6-10 bounded confirmation retries, got ${steps}`);
   assert.ok(totalMs >= 16000, `expected confirmation window >= 16000ms to cover 15s cache lag, got ${totalMs}ms`);
 
-  // Peer acceptance / degraded recovery refresh cadence: fast (<=5s) only while home visible & pending reviews or stale; 60s when idle.
+  // Peer acceptance / degraded recovery refresh cadence: brisk (<=2.5s) while home visible & pending reviews or stale so peer acceptance clears well inside 5s; 60s when idle.
   const activeReviewMs = deriveRemoteRefreshIntervalMs({ home: true, hidden: false, pendingReviewCount: 1, remoteStale: false });
-  assert.ok(activeReviewMs !== null && activeReviewMs >= 3000 && activeReviewMs <= 5000);
+  assert.ok(activeReviewMs !== null && activeReviewMs >= 1500 && activeReviewMs <= 2500);
   const degradedMs = deriveRemoteRefreshIntervalMs({ home: true, hidden: false, pendingReviewCount: 0, remoteStale: true });
-  assert.ok(degradedMs !== null && degradedMs >= 3000 && degradedMs <= 5000);
+  assert.ok(degradedMs !== null && degradedMs >= 1500 && degradedMs <= 2500);
   const idleMs = deriveRemoteRefreshIntervalMs({ home: true, hidden: false, pendingReviewCount: 0, remoteStale: false });
   assert.equal(idleMs, 60000);
   assert.equal(deriveRemoteRefreshIntervalMs({ home: false, hidden: false, pendingReviewCount: 2, remoteStale: true }), null);
   assert.equal(deriveRemoteRefreshIntervalMs({ home: true, hidden: true, pendingReviewCount: 2, remoteStale: true }), null);
+
+  // Transient single/double health check timeout under high load must NOT flip offline or trigger idle reconnect bursts.
+  const m1 = advanceHealthReachability(true, 0, false, 3);
+  assert.deepEqual(m1, { reachable: true, missStreak: 1 });
+  const m2 = advanceHealthReachability(m1.reachable, m1.missStreak, false, 3);
+  assert.deepEqual(m2, { reachable: true, missStreak: 2 });
+  const recovered = advanceHealthReachability(m2.reachable, m2.missStreak, true, 3);
+  assert.deepEqual(recovered, { reachable: true, missStreak: 0 });
+  const m3 = advanceHealthReachability(m2.reachable, m2.missStreak, false, 3);
+  assert.deepEqual(m3, { reachable: false, missStreak: 3 });
 });

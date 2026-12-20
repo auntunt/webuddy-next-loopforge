@@ -200,6 +200,23 @@ export function nextDeliveryConfirmDelayMs(attempt: number): number | null {
   return DELIVERY_CONFIRM_DELAYS_MS[attempt];
 }
 
+export function advanceHealthReachability(
+  prevReachable: boolean,
+  prevMissStreak: number,
+  healthOk: boolean,
+  offlineThreshold = 3,
+): { reachable: boolean; missStreak: number } {
+  if (healthOk) {
+    return { reachable: true, missStreak: 0 };
+  }
+  const missStreak = Math.max(0, prevMissStreak) + 1;
+  const threshold = Math.max(1, offlineThreshold);
+  if (prevReachable && missStreak < threshold) {
+    return { reachable: true, missStreak };
+  }
+  return { reachable: false, missStreak };
+}
+
 export function deriveRemoteRefreshIntervalMs(opts: {
   home: boolean;
   hidden: boolean;
@@ -208,7 +225,7 @@ export function deriveRemoteRefreshIntervalMs(opts: {
 }): number | null {
   if (!opts.home || opts.hidden) return null;
   if (opts.pendingReviewCount > 0 || opts.remoteStale) {
-    return 4500;
+    return 1800;
   }
   return 60000;
 }

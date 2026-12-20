@@ -1964,7 +1964,7 @@ const collabInboxCatLabels = {
   ready_for_acceptance: '待验收',
   takeover_requested: '待接手',
   stop_unconfirmed: '待确认停止',
-  executor_offline: '原电脑离线 · 可换机',
+  executor_offline: '可换机',
   failed: '处理失败',
   needs_reverify: '待复验',
 };
@@ -2015,9 +2015,12 @@ function collabRenderInbox() {
   const renderItem = it => {
     const label = collabInboxCatLabels[it.category] || '待处理';
     const rawHeadline = String(it.headline || '');
-    const cleanHeadline = it.assigneeName
+    let cleanHeadline = it.assigneeName
       ? rawHeadline.replace(/\s*·\s*责任人：[^·\n]+$/, '').trim()
       : rawHeadline;
+    if (it.category === 'executor_offline') {
+      cleanHeadline = cleanHeadline.replace(/\s*·\s*可换机(?=（|$)/, '').trim();
+    }
     const personPart = it.acceptedBy
       ? `签收人：${it.acceptedBy}`
       : (it.assigneeName ? `责任人：${it.assigneeName}` : '');
@@ -3982,7 +3985,10 @@ function collabResultHTML(d, {candidate:c, ai, receipt, questions, accepted, has
   const displayNextGap = showTeamCollabHint
     ? rawNextGap.replace(/\s*·\s*责任人：[^·\n]+$/, '').trim()
     : rawNextGap;
-  const notes = [displayNextGap, c?.reverifyReason, ...meaningfulQuestions.map(e => e.summary || e.bodyMarkdown)].filter(Boolean);
+  const reverifyNote = (c?.reverifyReason && (!displayNextGap || !displayNextGap.includes(c.reverifyReason)))
+    ? c.reverifyReason
+    : '';
+  const notes = [displayNextGap, reverifyNote, ...meaningfulQuestions.map(e => e.summary || e.bodyMarkdown)].filter(Boolean);
   const artifacts = [...(c?.artifacts || []), ...(ai?.artifacts || [])];
   const rulesUsed = c?.appliedRules || [];
   const nextRules = c?.nextRoundRules || [];

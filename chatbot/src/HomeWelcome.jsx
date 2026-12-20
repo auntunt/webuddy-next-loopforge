@@ -94,10 +94,21 @@ const inboxCatLabels = {
   ready_for_acceptance: "待验收",
   takeover_requested: "待接手",
   stop_unconfirmed: "待确认停止",
-  executor_offline: "原电脑离线 · 可换机",
+  executor_offline: "可换机",
   failed: "处理失败",
   needs_reverify: "待复验",
 };
+
+function formatInboxHeadline(item) {
+  let text = String(item?.headline || "");
+  if (item?.assigneeName) {
+    text = text.replace(/\s*·\s*责任人：[^·\n]+$/, "").trim();
+  }
+  if (item?.category === "executor_offline") {
+    text = text.replace(/\s*·\s*可换机(?=（|$)/, "").trim();
+  }
+  return text;
+}
 
 export default function HomeWelcome({ onOpenView, onStartTask, hasProjects = true, onCreateProject, collabInbox }) {
   const needs = Array.isArray(collabInbox?.needsAction) ? collabInbox.needsAction : [];
@@ -109,6 +120,7 @@ export default function HomeWelcome({ onOpenView, onStartTask, hasProjects = tru
     ["takeover_requested", "待接手", countOf("takeoverRequested", "takeover_requested")],
     ["stop_unconfirmed", "待确认停止", countOf("stopUnconfirmed", "stop_unconfirmed")],
     ["executor_offline", "可换机", countOf("executorOffline", "executor_offline")],
+    ["needs_reverify", "待复验", countOf("needsReverify", "needs_reverify")],
     ["failed", "处理失败", countOf("failed", "failed")],
   ].filter(([, , n]) => n > 0);
   const mineNeeds = needs.filter((x) => x.forMe);
@@ -257,9 +269,7 @@ export default function HomeWelcome({ onOpenView, onStartTask, hasProjects = tru
                       {inboxCatLabels[item.category] || "待处理"} · {item.title}
                     </div>
                     <div style={{ fontSize: 12, color: "var(--text, #191c1f)", opacity: 0.88, marginTop: 2 }}>
-                      {item.assigneeName
-                        ? String(item.headline || "").replace(/\s*·\s*责任人：[^·\n]+$/, "").trim()
-                        : item.headline}
+                      {formatInboxHeadline(item)}
                     </div>
                     <div style={{ fontSize: 11, color: "var(--muted, #5f6368)", marginTop: 2 }}>
                       {[
@@ -296,9 +306,7 @@ export default function HomeWelcome({ onOpenView, onStartTask, hasProjects = tru
                       {inboxCatLabels[item.category] || "待处理"} · {item.title}
                     </div>
                     <div style={{ fontSize: 12, color: "var(--text, #191c1f)", opacity: 0.88, marginTop: 2 }}>
-                      {item.assigneeName
-                        ? String(item.headline || "").replace(/\s*·\s*责任人：[^·\n]+$/, "").trim()
-                        : item.headline}
+                      {formatInboxHeadline(item)}
                     </div>
                     <div style={{ fontSize: 11, color: "var(--muted, #5f6368)", marginTop: 2 }}>
                       {[

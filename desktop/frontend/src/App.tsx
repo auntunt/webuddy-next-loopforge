@@ -11,6 +11,7 @@ import { ContextClearModal, ContextConflictModal, ManualTasteModal, NewWorktreeM
 import { ApiError, companionApi } from './lib/api';
 import { buildDeliveryURL, buildLoopQuestionURL, deriveBackgroundSummary, hasConfirmedReplyReceipt } from './lib/backgroundState';
 import {
+  advanceHealthReachability,
   createRemoteRefreshCoalescer,
   deriveRemoteRefreshIntervalMs,
   detectLocalSyncTransition,
@@ -145,6 +146,8 @@ export default function App() {
   const [manualTasteOpen, setManualTasteOpen] = useState(false);
   const [bridgeStatus, setBridgeStatus] = useState<BridgeStatus | null>(null);
   const [backendHealth, setBackendHealth] = useState<BackendHealth>({ reachable: true });
+  const backendReachableRef = useRef(true);
+  const healthMissStreakRef = useRef(0);
   const [healthSnap, setHealthSnap] = useState<{
     activeLoops?: number;
     waitingLoops?: number;
@@ -254,10 +257,18 @@ export default function App() {
   const refreshPendingLoops = useCallback(async (): Promise<PendingCollabLoop[] | null> => {
     const now = new Date().toISOString();
     const [hRes, lRes] = await Promise.allSettled([
-      companionApi.fetchHealth(1200),
+      companionApi.fetchHealth(2500),
       companionApi.fetchPendingLoops(),
     ]);
     const healthOk = hRes.status === 'fulfilled' && Boolean(hRes.value?.ok);
+    const nextReach = advanceHealthReachability(
+      backendReachableRef.current,
+      healthMissStreakRef.current,
+      healthOk,
+      3,
+    );
+    backendReachableRef.current = nextReach.reachable;
+    healthMissStreakRef.current = nextReach.missStreak;
     const nextHealthSnap = healthOk ? hRes.value : null;
     if (healthOk) {
       setHealthSnap(hRes.value);
@@ -266,7 +277,7 @@ export default function App() {
         lastCheckedAt: now,
         lastReachableAt: now,
       });
-    } else {
+    } else if (!nextReach.reachable) {
       const reason =
         hRes.status === 'rejected'
           ? (hRes.reason as Error)?.message || 'unreachable'
@@ -285,7 +296,7 @@ export default function App() {
       pendingLoopsRef.current = nextList;
       setPendingLoops(nextList);
     }
-    const nextSnap = snapshotLocalSyncState(nextList, nextHealthSnap, healthOk);
+    const nextSnap = snapshotLocalSyncState(nextList, nextHealthSnap, nextReach.reachable);
     const transition = detectLocalSyncTransition(localSyncSnapRef.current, nextSnap);
     localSyncSnapRef.current = nextSnap;
     if (transition.deliveryFinished) {
@@ -534,7 +545,7 @@ export default function App() {
         if (!cancelled) {
           if (st) {
             setBridgeStatus(st);
-            if (st.healthReachable === false) {
+            if (st.healthReachable === false && !backendReachableRef.current) {
               const now = new Date().toISOString();
               setBackendHealth(prev => ({
                 reachable: false,
