@@ -399,6 +399,9 @@ function collabNormalizeHomeDraftEntry(raw, fallbackKey = '') {
     explicitTargetCleared: raw.explicitTargetCleared === true,
     targetProjectName: String(raw.targetProjectName || '').trim(),
     hasSkippedAttachments: !!raw.hasSkippedAttachments,
+    sourceIssueId: String(raw.sourceIssueId || '').trim(),
+    sourceIssueVersion: String(raw.sourceIssueVersion || '').trim(),
+    assigneeUserId: Number(raw.assigneeUserId || 0) || 0,
     workbenchTransferId: String(raw.workbenchTransferId || '').trim(),
     workbenchOriginalText: String(raw.workbenchOriginalText || '').trim(),
     isBackup,
@@ -707,6 +710,9 @@ function collabStageHomeDraft(draft) {
     explicitTargetCleared: draft?.explicitTargetCleared !== undefined ? !!draft.explicitTargetCleared : !!(preserveId && prev?.explicitTargetCleared),
     targetProjectName,
     hasSkippedAttachments: !!draft?.hasSkippedAttachments,
+    sourceIssueId: String(draft?.sourceIssueId !== undefined ? draft.sourceIssueId : (preserveId ? (prev?.sourceIssueId || '') : '')).trim(),
+    sourceIssueVersion: String(draft?.sourceIssueVersion !== undefined ? draft.sourceIssueVersion : (preserveId ? (prev?.sourceIssueVersion || '') : '')).trim(),
+    assigneeUserId: Number(draft?.assigneeUserId !== undefined ? draft.assigneeUserId : (preserveId ? (prev?.assigneeUserId || 0) : 0)) || 0,
     workbenchTransferId: wbTransferId || (preserveId ? String(prev?.workbenchTransferId || '') : ''),
     workbenchOriginalText: draft?.fromWorkbench ? trimmedText : (preserveId ? String(prev?.workbenchOriginalText || '') : String(draft?.workbenchOriginalText || '')),
     isBackup: false,
@@ -2479,10 +2485,24 @@ function collabRender() {
         const payload = {title: titleVal, projectId, clientRequestId};
         if (submittedBody) payload.docMarkdown = docMarkdown;
         if (proj?.defaultRepositoryId) payload.repositoryId = proj.defaultRepositoryId;
+        if (submittedDraft?.sourceIssueId) {
+          payload.sourceIssueId = submittedDraft.sourceIssueId;
+          if (submittedDraft.sourceIssueVersion) payload.sourceIssueVersion = submittedDraft.sourceIssueVersion;
+        }
+        if (Number(submittedDraft?.assigneeUserId || 0) > 0) {
+          payload.assigneeUserId = Number(submittedDraft.assigneeUserId);
+        }
         createdTopic = await api('/api/collab/topics', {method:'POST', body:JSON.stringify(payload)});
       } catch (err) {
         const msg = String(err?.message || err || '');
-        if (err?.status === 409 && (err?.code === 'client_request_id_conflict' || err?.body?.existingTopic)) {
+        if (err?.status === 409 && err?.code === 'source_issue_changed') {
+          const curIss = err?.body?.currentIssue || {};
+          const notice = collabSetCreateNotice(draftBucketKey, {
+            kind: 'source_issue_changed',
+            text: `原需求${curIss.title ? '「' + curIss.title + '」' : ''}已有新改动，已保留你当前的未提交内容且未覆盖；请核对差异后再提交。`,
+          });
+          renderLiveCreateNotice(notice);
+        } else if (err?.status === 409 && (err?.code === 'client_request_id_conflict' || err?.body?.existingTopic)) {
           const ex = err?.body?.existingTopic || {};
           const notice = collabSetCreateNotice(draftBucketKey, {
             kind: 'conflict_409',

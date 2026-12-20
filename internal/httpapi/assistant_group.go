@@ -412,57 +412,95 @@ func (h *assistantHandlers) ensureIssueGroupSession(c *gin.Context) {
 		c.JSON(http.StatusForbidden, gin.H{"error": "无权访问该项目的需求协作群"})
 		return
 	}
-	if existing, found := h.repo.FindIssueGroupSession(issue.ProjectID, issue.ID); found {
-		if existing.Participants == nil {
-			existing.Participants = []domain.AssistantParticipant{}
+	// Collect known project participants from the issue and its primary linked topic
+	// (strictly within the same project; NEVER expand project visibility or copy private notes).
+	extraParticipantIDs := []int64{current.ID}
+	if issue.AssigneeUserID > 0 {
+		extraParticipantIDs = append(extraParticipantIDs, issue.AssigneeUserID)
+	}
+	if issue.ProjectID != "" {
+		tid := defaultTenantStore.projectTenant(issue.ProjectID)
+		if top, ok, err := h.repo.GetCollabTopicByIssueBinding(tid, issue.ProjectID, issue.ID); err == nil && ok {
+			if top.AssigneeUserID > 0 {
+				extraParticipantIDs = append(extraParticipantIDs, top.AssigneeUserID)
+			}
+			if top.ReviewerUserID > 0 {
+				extraParticipantIDs = append(extraParticipantIDs, top.ReviewerUserID)
+			}
+			if top.SignerUserID > 0 {
+				extraParticipantIDs = append(extraParticipantIDs, top.SignerUserID)
+			}
 		}
-		nextParts := appendUniqueParticipant(existing.Participants, current.ID, current.LoginName)
-		if len(nextParts) != len(existing.Participants) {
-			existing.Participants = nextParts
-			_ = saveAssistantConversation(h.repo, existing.UserID, existing)
-		}
-		c.JSON(http.StatusOK, gin.H{
-			"created": false,
-			"session": decorateRunSessionView(h.repo, existing),
-		})
-		return
 	}
 	now := time.Now().UTC()
+	// Precompute candidate session payload outside the DB transaction so SQLite's
+	// single-connection pool cannot deadlock on nested repo reads inside tx.
 	title := "需求群 · " + truncateRunes(strings.TrimSpace(issue.Title), 28)
 	intro := "已为需求「" + strings.TrimSpace(issue.Title) + "」创建项目协作群组。"
 	if desc := strings.TrimSpace(issue.Description); desc != "" {
 		intro += "\n\n需求说明：" + truncateRunes(desc, 360)
 	}
 	intro += "\n\n协作提示：团队成员可直接在群内讨论；需要 AI 查代码、改代码或跑验证时，在消息中写 `@Webuddy` 或点击「@AI 执行」。"
-	sess := domain.AssistantSession{
-		ID:              newAssistantSessionID(),
-		UserID:          current.ID,
-		ProjectID:       issue.ProjectID,
-		IssueID:         issue.ID,
-		Title:           title,
-		TitleEdited:     true,
-		GroupMode:       true,
-		MentionOnly:     true,
-		ExecutionTarget: h.defaultGroupExecutionTarget(current.ID),
-		Participants: []domain.AssistantParticipant{
-			{ID: current.ID, Name: current.LoginName},
-		},
-		Messages: []domain.AssistantMessage{
-			{
-				Role:        "assistant",
-				Content:     intro,
-				SpeakerName: "Webuddy 协作群",
-				CreatedAt:   now,
-			},
-		},
-		CreatedAt: now,
-		UpdatedAt: now,
+	parts := []domain.AssistantParticipant{{ID: current.ID, Name: current.LoginName}}
+	for _, uid := range extraParticipantIDs {
+		if uid <= 0 || uid == current.ID {
+			continue
+		}
+		if issue.ProjectID != "" && authRequired() && !h.projectMemberReads(issue.ProjectID, uid) {
+			continue
+		}
+		if u, uOK := h.repo.User(uid); uOK {
+			parts = appendUniqueParticipant(parts, u.ID, u.LoginName)
+		}
 	}
-	if err := saveAssistantConversation(h.repo, current.ID, sess); err != nil {
+	execTarget := h.defaultGroupExecutionTarget(current.ID)
+	sess, created, err := h.repo.EnsureIssueGroupSession(issue.ProjectID, issue.ID, func() domain.AssistantSession {
+		return domain.AssistantSession{
+			ID:              newAssistantSessionID(),
+			UserID:          current.ID,
+			ProjectID:       issue.ProjectID,
+			IssueID:         issue.ID,
+			Title:           title,
+			TitleEdited:     true,
+			GroupMode:       true,
+			MentionOnly:     true,
+			ExecutionTarget: execTarget,
+			Participants:    parts,
+			Messages: []domain.AssistantMessage{
+				{
+					Role:        "assistant",
+					Content:     intro,
+					SpeakerName: "Webuddy 协作群",
+					CreatedAt:   now,
+				},
+			},
+			CreatedAt: now,
+			UpdatedAt: now,
+		}
+	})
+	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "创建需求协作群失败"})
 		return
 	}
-	saved, _ := loadAssistantConversation(h.repo, current.ID, sess.ID)
+	if !created {
+		if sess.Participants == nil {
+			sess.Participants = []domain.AssistantParticipant{}
+		}
+		nextParts := appendUniqueParticipant(sess.Participants, current.ID, current.LoginName)
+		if len(nextParts) != len(sess.Participants) {
+			sess.Participants = nextParts
+			_ = saveAssistantConversation(h.repo, sess.UserID, sess)
+		}
+		c.JSON(http.StatusOK, gin.H{
+			"created": false,
+			"session": decorateRunSessionView(h.repo, sess),
+		})
+		return
+	}
+	saved, _ := loadAssistantConversation(h.repo, sess.UserID, sess.ID)
+	if saved.ID == "" {
+		saved = sess
+	}
 	c.JSON(http.StatusCreated, gin.H{
 		"created": true,
 		"session": decorateRunSessionView(h.repo, saved),

@@ -112,6 +112,9 @@ func (h *collabHandlers) ensureLinkedIssue(t domain.CollabTopic) *domain.CollabL
 		return nil
 	}
 	if _, ok := h.repo.Issue(t.LinkedIssueID); !ok {
+		if t.SourceIssueExplicit {
+			return nil
+		}
 		iss := domain.Issue{
 			ID:           t.LinkedIssueID,
 			ProjectID:    t.ProjectID,
@@ -124,6 +127,8 @@ func (h *collabHandlers) ensureLinkedIssue(t domain.CollabTopic) *domain.CollabL
 			RepositoryID: t.RepositoryID,
 		}
 		if err := h.repo.PutIssue(iss); err == nil {
+			tid := defaultTenantStore.projectTenant(t.ProjectID)
+			_, _, _ = h.repo.BindCollabIssueTopic(tid, t.ProjectID, iss.ID, t.ID)
 			defaultEventHub.publish("issue_changed", t.ProjectID, iss.ID)
 		}
 	}
@@ -2514,8 +2519,8 @@ func (h *collabHandlers) dispatchTopic(c *gin.Context) {
 		if targetDev.ID == "" && reqDevID == "" {
 			return deviceMissingErr(false)
 		}
-		if fresh.LinkedIssueID == "" && fresh.ProjectID != "" {
-			fresh.LinkedIssueID = "iss_" + fresh.ID
+		if bindErr := validateBoundIssueBeforeRunLocked(tx, &fresh); bindErr != nil {
+			return bindErr
 		}
 		reuseRound := false
 		if prevRun, pOK, _ := tx.LatestCollabDispatchRun(t.ID); pOK && prevRun.Status == "failed" && fresh.ActiveRound > 0 && prevRun.Round == fresh.ActiveRound && prevRun.LeaseID == "" && prevRun.InstanceID == "" {
@@ -6044,13 +6049,13 @@ func (h *collabHandlers) acceptTakeover(c *gin.Context) {
 				fresh = savedTopic
 			}
 		}
+		if bindErr := validateBoundIssueBeforeRunLocked(tx, &fresh); bindErr != nil {
+			return bindErr
+		}
 		acceptReopenExtra := activeCycleReopenInstruction(tx, fresh, entries, fresh.ActiveRound, "")
 		frozen, budgetErr := h.validateMandatoryRulesForCommand(fresh, entries, sources, acceptReopenExtra, "")
 		if budgetErr != nil {
 			return budgetErr
-		}
-		if fresh.LinkedIssueID == "" && fresh.ProjectID != "" {
-			fresh.LinkedIssueID = "iss_" + fresh.ID
 		}
 		fresh.ActiveRound++
 		if fresh.ActiveRound > 1 {

@@ -268,6 +268,12 @@ type collabTopicInput struct {
 	ExpectedUpdatedAt      *string `json:"expectedUpdatedAt"`
 	ExpectedContextVersion *int    `json:"expectedContextVersion"`
 	SourceRef              *string `json:"sourceRef"`
+	SourceIssueID          *string `json:"sourceIssueId"`
+	SourceIssueVersion     *string `json:"sourceIssueVersion"`
+	SourceVersion          *string `json:"sourceVersion"`
+	AssigneeUserID         *int64  `json:"assigneeUserId"`
+	ReviewerUserID         *int64  `json:"reviewerUserId"`
+	SignerUserID           *int64  `json:"signerUserId"`
 	ClientRequestID        *string `json:"clientRequestId"`
 }
 
@@ -357,11 +363,85 @@ func (h *collabHandlers) saveTopic(c *gin.Context) {
 			writeDeliveryResult(c, nil, err)
 			return
 		}
+		if in.AssigneeUserID != nil && *in.AssigneeUserID > 0 {
+			if !h.userCanAccessProjectMember(t.ProjectID, *in.AssigneeUserID, true) {
+				writeDeliveryResult(c, nil, &deliveryError{status: 403, code: "forbidden", message: "指定的执行人不是该项目有写权限的成员"})
+				return
+			}
+			t.AssigneeUserID = *in.AssigneeUserID
+			t.AssigneeName = h.lookupUserDisplayName(t.AssigneeUserID)
+		}
+		if in.ReviewerUserID != nil && *in.ReviewerUserID > 0 {
+			if !h.userCanAccessProjectMember(t.ProjectID, *in.ReviewerUserID, false) {
+				writeDeliveryResult(c, nil, &deliveryError{status: 403, code: "forbidden", message: "指定的复核人不是该项目成员"})
+				return
+			}
+			t.ReviewerUserID = *in.ReviewerUserID
+			t.ReviewerName = h.lookupUserDisplayName(t.ReviewerUserID)
+		}
+		if in.SignerUserID != nil && *in.SignerUserID > 0 {
+			if !h.userCanAccessProjectMember(t.ProjectID, *in.SignerUserID, true) {
+				writeDeliveryResult(c, nil, &deliveryError{status: 403, code: "forbidden", message: "指定的签收人不是该项目有写权限的成员"})
+				return
+			}
+			t.SignerUserID = *in.SignerUserID
+			t.SignerName = h.lookupUserDisplayName(t.SignerUserID)
+		}
+		explicitSourceIssueID := ""
+		if in.SourceIssueID != nil {
+			explicitSourceIssueID = strings.TrimSpace(*in.SourceIssueID)
+		}
+		explicitSourceVersion := ""
+		if in.SourceIssueVersion != nil {
+			explicitSourceVersion = strings.TrimSpace(*in.SourceIssueVersion)
+		} else if in.SourceVersion != nil {
+			explicitSourceVersion = strings.TrimSpace(*in.SourceVersion)
+		}
+		if explicitSourceIssueID != "" {
+			srcIss, sErr := h.validateExplicitSourceIssue(t.ProjectID, strings.TrimSpace(t.RepositoryID), explicitSourceIssueID, explicitSourceVersion)
+			if sErr != nil {
+				writeDeliveryResult(c, nil, sErr)
+				return
+			}
+			if t.ProjectID == "" {
+				t.ProjectID = srcIss.ProjectID
+				if !h.requireProjectWriter(c, t.ProjectID) {
+					return
+				}
+			}
+			if strings.TrimSpace(t.RepositoryID) == "" {
+				if eff := srcIss.EffectiveRepositoryIDs(); len(eff) > 0 {
+					t.RepositoryID = eff[0]
+				}
+			}
+			if strings.TrimSpace(t.BaseBranch) == "" {
+				t.BaseBranch = strings.TrimSpace(srcIss.BaseBranch)
+			}
+			if strings.TrimSpace(t.DocMarkdown) == "" {
+				t.DocMarkdown = srcIss.Description
+			}
+			if t.AssigneeUserID == 0 && srcIss.AssigneeUserID > 0 {
+				t.AssigneeUserID = srcIss.AssigneeUserID
+				t.AssigneeName = h.lookupUserDisplayName(t.AssigneeUserID)
+			}
+			t.LinkedIssueID = srcIss.ID
+			t.SourceIssueExplicit = true
+			t.SourceIssueVersion = issueVersionToken(srcIss)
+		}
 		sourceRef := ""
 		if in.SourceRef != nil {
 			sourceRef = strings.TrimSpace(*in.SourceRef)
 		}
-		if sourceRef != "" {
+		if explicitSourceIssueID != "" {
+			tid := defaultTenantStore.projectTenant(t.ProjectID)
+			var wasCreated bool
+			t, wasCreated, err = h.repo.CreateOrGetCollabTopicByLinkedIssue(tid, t)
+			if err == nil && !wasCreated {
+				c.Header("X-Webuddy-Topic-Reused", "1")
+				c.JSON(200, t)
+				return
+			}
+		} else if sourceRef != "" {
 			if len(sourceRef) > 191 {
 				writeDeliveryResult(c, nil, &deliveryError{status: 400, code: "invalid_input", message: "sourceRef 过长"})
 				return
@@ -394,7 +474,16 @@ func (h *collabHandlers) saveTopic(c *gin.Context) {
 				return
 			}
 		}
-		if sourceRef != "" {
+		if explicitSourceIssueID != "" {
+			tid := defaultTenantStore.projectTenant(t.ProjectID)
+			var wasCreated bool
+			t, wasCreated, err = h.repo.CreateOrGetCollabTopicByLinkedIssue(tid, t)
+			if err == nil && !wasCreated {
+				c.Header("X-Webuddy-Topic-Reused", "1")
+				c.JSON(200, t)
+				return
+			}
+		} else if sourceRef != "" {
 			var wasCreated bool
 			var conflictCount int
 			t, wasCreated, conflictCount, err = h.repo.CreateOrGetCollabTopicBySourceRef(t)

@@ -1670,7 +1670,11 @@ function mountNativeChat(){
             if(typeof window.collabStageHomeDraft==='function'){
               const staged=window.collabStageHomeDraft({
                 text: message.draftText.trim(),
+                title: typeof message.draftTitle==='string'?message.draftTitle:'',
                 projectId: typeof message.projectId==='string'?message.projectId:'',
+                sourceIssueId: typeof message.sourceIssueId==='string'?message.sourceIssueId:'',
+                sourceIssueVersion: typeof message.sourceIssueVersion==='string'?message.sourceIssueVersion:'',
+                assigneeUserId: Number(message.assigneeUserId||0)||0,
                 hasSkippedAttachments: !!message.hasSkippedAttachments,
                 fromWorkbench: true,
                 workbenchTransferId: typeof message.workbenchTransferId==='string'?message.workbenchTransferId:'',

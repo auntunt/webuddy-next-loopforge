@@ -430,6 +430,7 @@ export default function App() {
   }, [chat.session?.id, chat.session?.groupMode, chat.session?.projectId, chat.local, groupSourceRev]);
   const input = useRef(),
     sessionPress = useRef(null),
+    sessionPointerDownId = useRef(""),
     sessionClickSuppressed = useRef(null),
     mentionPicker = useRef(),
     projectPicker = useRef(null),
@@ -853,6 +854,9 @@ export default function App() {
           id: issue.id,
           name: issue.title || issue.id,
           projectId: issue.projectId,
+          version: issue.updatedAt || "",
+          repositoryId: issue.repositoryId || "",
+          assigneeUserId: Number(issue.assigneeUserId || 0) || 0,
         };
         const value = insertMention("", { start: 0, end: 0 }, ref);
         setText(value.text);
@@ -1007,7 +1011,11 @@ export default function App() {
             `webuddy:collab:home_draft:v1:${chat.user?.id || 0}`,
             JSON.stringify({
               text: options.draftText.trim(),
+              title: options.draftTitle || "",
               projectId: options.projectId || "",
+              sourceIssueId: options.sourceIssueId || "",
+              sourceIssueVersion: options.sourceIssueVersion || "",
+              assigneeUserId: Number(options.assigneeUserId || 0) || 0,
               hasSkippedAttachments: !!options.hasSkippedAttachments,
               createdAt: new Date().toISOString(),
             }),
@@ -1049,9 +1057,14 @@ export default function App() {
         sessionStorage.setItem(hk, JSON.stringify({ projectId: pid, text: trimmed, transferId }));
       } catch {}
     }
+    const issueRef = (references || []).find((r) => r && r.type === "issue" && r.id);
     navigate("collab", {
       projectId: pid,
       draftText: trimmed,
+      draftTitle: issueRef?.name || "",
+      sourceIssueId: issueRef?.id || issueDraft?.issueId || "",
+      sourceIssueVersion: issueRef?.version || "",
+      assigneeUserId: Number(issueRef?.assigneeUserId || 0) || 0,
       hasSkippedAttachments: attachments.length > 0,
       workbenchTransferId: transferId,
     });
@@ -1414,12 +1427,14 @@ export default function App() {
     return (
     <div
       key={s.id}
+      data-session-id={s.id}
       className={`session-row ${s.id === chat.activeId ? "active" : ""}`}
       onContextMenu={(event) => openSessionContext(event, s)}
     >
       <button
         type="button"
         className="session-link"
+        data-session-id={s.id}
         title={sessionTooltip(s, { projectName: options.projectName, replyLabel: status.label })}
         aria-haspopup="menu"
         aria-expanded={sessionContext?.id === s.id}
@@ -1428,23 +1443,33 @@ export default function App() {
           if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10"))
             openSessionContext(event, s, true);
         }}
-        onPointerDown={(event) => startSessionPress(event, s)}
+        onPointerDown={(event) => {
+          if (event.button === 0) sessionPointerDownId.current = s.id;
+          startSessionPress(event, s);
+        }}
         onPointerMove={(event) => {
           const press = sessionPress.current;
-          if (press && Math.hypot(event.clientX - press.x, event.clientY - press.y) > 10)
+          if (press && Math.hypot(event.clientX - press.x, event.clientY - press.y) > 10) {
+            sessionPointerDownId.current = "";
             cancelSessionPress();
+          }
         }}
         onPointerUp={cancelSessionPress}
-        onPointerCancel={cancelSessionPress}
+        onPointerCancel={() => {
+          sessionPointerDownId.current = "";
+          cancelSessionPress();
+        }}
         onPointerLeave={cancelSessionPress}
         onClick={(event) => {
+          const targetId = (event.detail > 0 && sessionPointerDownId.current) ? sessionPointerDownId.current : s.id;
+          sessionPointerDownId.current = "";
           const suppressed = sessionClickSuppressed.current;
-          if (suppressed?.id === s.id && Date.now() < suppressed.until) {
+          if (suppressed?.id === targetId && Date.now() < suppressed.until) {
             event.preventDefault();
             return;
           }
           setSessionContext(null);
-          chat.open(s.id);
+          chat.open(targetId);
           setQuery("");
           if (innerWidth < 850) setSidebar(false);
         }}

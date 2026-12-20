@@ -452,8 +452,14 @@ function clarifyToolLabel(tool){
 }
 function collectRequirementDraft(){
   const description=reqDescription();
-  const first=(description.split('\n').map(l=>l.trim()).find(Boolean)||'');
-  return {title:first.slice(0,80),description};
+  const lines=description.split('\n').map(l=>l.trim()).filter(Boolean);
+  const first=lines[0]||'';
+  let title=first;
+  if(title.length>80){
+    const clause=title.split(/[。；;]/).map(s=>s.trim()).find(s=>s.length>=4);
+    title=clause&&clause.length<=80?clause:`${title.slice(0,78).trim()}…`;
+  }
+  return {title,description};
 }
 function rememberIssue(saved, prevId){
   if(!saved||!saved.id)return saved;

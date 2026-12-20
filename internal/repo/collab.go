@@ -43,7 +43,11 @@ func collabTopicFromRow(r collabTopicRow) domain.CollabTopic {
 	}
 	v := domain.CollabTopic{
 		LastActivityAt: r.UpdatedAt, ID: r.ID, ProjectID: r.ProjectID, RepositoryID: r.RepositoryID,
-		LinkedIssueID: r.LinkedIssueID, SourceRef: r.SourceRef, ExecutorDeviceID: r.ExecutorDeviceID, ExecutorDeviceName: r.ExecutorDeviceName,
+		LinkedIssueID: r.LinkedIssueID, SourceIssueExplicit: r.SourceIssueExplicit, SourceIssueVersion: r.SourceIssueVersion,
+		AssigneeUserID: r.AssigneeUserID, AssigneeName: r.AssigneeName,
+		ReviewerUserID: r.ReviewerUserID, ReviewerName: r.ReviewerName,
+		SignerUserID: r.SignerUserID, SignerName: r.SignerName,
+		SourceRef: r.SourceRef, ExecutorDeviceID: r.ExecutorDeviceID, ExecutorDeviceName: r.ExecutorDeviceName,
 		ExecutorTool: r.ExecutorTool, BoundWorkspaceID: r.BoundWorkspaceID, ActiveRunID: r.ActiveRunID,
 		ActiveRound: r.ActiveRound, ContextVersion: ctxVer, AcceptanceCriteria: r.AcceptanceCriteria,
 		VerifyCmd: r.VerifyCmd, MaxAttempts: r.MaxAttempts, MaxDurationSec: r.MaxDurationSec,
@@ -59,7 +63,11 @@ func collabTopicToRow(v domain.CollabTopic) collabTopicRow {
 	}
 	r := collabTopicRow{
 		ID: v.ID, ProjectID: v.ProjectID, RepositoryID: v.RepositoryID,
-		LinkedIssueID: v.LinkedIssueID, SourceRef: v.SourceRef, ExecutorDeviceID: v.ExecutorDeviceID, ExecutorDeviceName: v.ExecutorDeviceName,
+		LinkedIssueID: v.LinkedIssueID, SourceIssueExplicit: v.SourceIssueExplicit, SourceIssueVersion: v.SourceIssueVersion,
+		AssigneeUserID: v.AssigneeUserID, AssigneeName: v.AssigneeName,
+		ReviewerUserID: v.ReviewerUserID, ReviewerName: v.ReviewerName,
+		SignerUserID: v.SignerUserID, SignerName: v.SignerName,
+		SourceRef: v.SourceRef, ExecutorDeviceID: v.ExecutorDeviceID, ExecutorDeviceName: v.ExecutorDeviceName,
 		ExecutorTool: v.ExecutorTool, BoundWorkspaceID: v.BoundWorkspaceID, ActiveRunID: v.ActiveRunID,
 		ActiveRound: v.ActiveRound, ContextVersion: v.ContextVersion, AcceptanceCriteria: v.AcceptanceCriteria,
 		VerifyCmd: v.VerifyCmd, MaxAttempts: v.MaxAttempts, MaxDurationSec: v.MaxDurationSec,

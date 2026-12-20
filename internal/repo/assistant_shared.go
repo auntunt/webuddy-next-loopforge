@@ -51,8 +51,18 @@ func (r *AssistantRepo) FindIssueGroupSession(projectID, issueID string) (domain
 	if projectID == "" || issueID == "" {
 		return domain.AssistantSession{}, false
 	}
+	var binding issueGroupBindingRow
+	if err := r.DB.Where("project_id = ? AND issue_id = ?", projectID, issueID).Take(&binding).Error; err == nil && strings.TrimSpace(binding.SessionID) != "" {
+		var row assistantSessionRow
+		if r.DB.Where("id = ?", binding.SessionID).Take(&row).Error == nil {
+			item := decodeAssistantSession(row)
+			if item.IssueID == issueID && item.GroupMode {
+				return item, true
+			}
+		}
+	}
 	var rows []assistantSessionRow
-	if err := r.DB.Where("project_id = ?", projectID).Order("updated_at DESC").Find(&rows).Error; err != nil {
+	if err := r.DB.Where("project_id = ?", projectID).Order("created_at ASC, id ASC").Find(&rows).Error; err != nil {
 		return domain.AssistantSession{}, false
 	}
 	for _, row := range rows {
@@ -62,6 +72,90 @@ func (r *AssistantRepo) FindIssueGroupSession(projectID, issueID string) (domain
 		}
 	}
 	return domain.AssistantSession{}, false
+}
+
+// EnsureIssueGroupSession atomically finds or creates a single group conversation
+// bound to (projectID, issueID) using issue_group_bindings so concurrent callers
+// always converge to the exact same group session without creating duplicates.
+func (r *AssistantRepo) EnsureIssueGroupSession(projectID, issueID string, build func() domain.AssistantSession) (domain.AssistantSession, bool, error) {
+	projectID = strings.TrimSpace(projectID)
+	issueID = strings.TrimSpace(issueID)
+	if projectID == "" || issueID == "" {
+		return domain.AssistantSession{}, false, fmt.Errorf("projectId and issueId are required")
+	}
+	var result domain.AssistantSession
+	created := false
+	txErr := r.DB.Transaction(func(tx *gorm.DB) error {
+		var binding issueGroupBindingRow
+		if err := tx.Where("project_id = ? AND issue_id = ?", projectID, issueID).Take(&binding).Error; err == nil && strings.TrimSpace(binding.SessionID) != "" {
+			var row assistantSessionRow
+			if err2 := tx.Where("id = ?", binding.SessionID).Take(&row).Error; err2 == nil {
+				item := decodeAssistantSession(row)
+				if item.IssueID == issueID && item.GroupMode {
+					result = item
+					return nil
+				}
+			}
+			_ = tx.Where("project_id = ? AND issue_id = ?", projectID, issueID).Delete(&issueGroupBindingRow{}).Error
+		}
+		var rows []assistantSessionRow
+		if err := tx.Where("project_id = ?", projectID).Order("created_at ASC, id ASC").Find(&rows).Error; err != nil {
+			return err
+		}
+		for _, row := range rows {
+			item := decodeAssistantSession(row)
+			if item.IssueID == issueID && item.GroupMode {
+				_ = tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&issueGroupBindingRow{
+					ProjectID: projectID, IssueID: issueID, SessionID: item.ID, CreatedAt: time.Now().UTC(),
+				}).Error
+				result = item
+				return nil
+			}
+		}
+		sess := build()
+		sess.ProjectID = projectID
+		sess.IssueID = issueID
+		sess.GroupMode = true
+		now := time.Now().UTC()
+		if sess.CreatedAt.IsZero() {
+			sess.CreatedAt = now
+		}
+		if sess.UpdatedAt.IsZero() {
+			sess.UpdatedAt = now
+		}
+		sRow := assistantSessionRow{
+			ID:        sess.ID,
+			UserID:    sess.UserID,
+			ProjectID: sess.ProjectID,
+			Title:     sess.Title,
+			Source:    sess.Source,
+			TaskID:    sess.TaskID,
+			Payload:   mustJSON(sess),
+			Created:   &sess.CreatedAt,
+			Updated:   &sess.UpdatedAt,
+		}
+		if err := tx.Create(&sRow).Error; err != nil {
+			return err
+		}
+		if err := tx.Create(&issueGroupBindingRow{
+			ProjectID: projectID,
+			IssueID:   issueID,
+			SessionID: sess.ID,
+			CreatedAt: now,
+		}).Error; err != nil {
+			return err
+		}
+		result = sess
+		created = true
+		return nil
+	})
+	if txErr != nil {
+		if existing, ok := r.FindIssueGroupSession(projectID, issueID); ok {
+			return existing, false, nil
+		}
+		return domain.AssistantSession{}, false, txErr
+	}
+	return result, created, nil
 }
 func (r *AssistantRepo) EnsureRunAssistantSession(runID, projectID, title string, userID int64, execution ...domain.AssistantExecutionTarget) (domain.AssistantSession, error) {
 	id := RunAssistantSessionID(runID)

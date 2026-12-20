@@ -760,7 +760,7 @@ func (knowledgeSubmissionRow) TableName() string { return "knowledge_submissions
 
 // allModels lists every table for the sqlite test schema (AutoMigrate).
 func allModels() []any {
-	return []any{collabTopicRow{}, collabSourceRow{}, collabSourceBindingRow{}, collabCreateRequestRow{}, collabPrivateNoteRow{}, collabEntryRow{}, collabDispatchRunRow{}, collabInterventionRow{}, collabDeviceRow{}, collabCommandRow{}, domain.BotUserBinding{}, domain.BotBindingChallenge{}, domain.BotConnection{}, domain.BotConversation{}, domain.BotInteraction{}, notificationBotRow{}, botCredentialRow{}, domain.NotificationDelivery{},
+	return []any{collabTopicRow{}, collabSourceRow{}, collabSourceBindingRow{}, collabIssueBindingRow{}, collabWorkRequestRow{}, issueGroupBindingRow{}, collabCreateRequestRow{}, collabPrivateNoteRow{}, collabEntryRow{}, collabDispatchRunRow{}, collabInterventionRow{}, collabDeviceRow{}, collabCommandRow{}, domain.BotUserBinding{}, domain.BotBindingChallenge{}, domain.BotConnection{}, domain.BotConversation{}, domain.BotInteraction{}, notificationBotRow{}, botCredentialRow{}, domain.NotificationDelivery{},
 		userRow{}, localAccountRow{}, userConfigRow{}, gitSSHKeyRow{}, gitHTTPCredentialRow{}, authIntegrationRow{}, platformCodeBuddyKeyRow{}, apiTokenRow{}, genericTemplateRow{},
 		insightSourceRow{}, insightExecutionRow{},
 		projectRow{}, projectMemberRow{}, repositoryRow{}, businessDomainRow{}, businessDomainAssignmentRow{},
@@ -786,8 +786,16 @@ type collabTopicRow struct {
 	ID                 string `gorm:"primaryKey;size:96"`
 	ProjectID          string `gorm:"index;size:96"`
 	RepositoryID       string `gorm:"type:text"`
-	LinkedIssueID      string `gorm:"index;size:96"`
-	SourceRef          string `gorm:"index;size:191"`
+	LinkedIssueID       string `gorm:"index;size:96"`
+	SourceIssueExplicit bool
+	SourceIssueVersion  string `gorm:"size:64"`
+	AssigneeUserID      int64
+	AssigneeName        string `gorm:"type:text"`
+	ReviewerUserID      int64
+	ReviewerName        string `gorm:"type:text"`
+	SignerUserID        int64
+	SignerName          string `gorm:"type:text"`
+	SourceRef           string `gorm:"index;size:191"`
 	ExecutorDeviceID   string `gorm:"index;size:128"`
 	ExecutorDeviceName string `gorm:"type:text"`
 	ExecutorTool       string `gorm:"size:32"`
@@ -823,6 +831,39 @@ type collabSourceBindingRow struct {
 }
 
 func (collabSourceBindingRow) TableName() string { return "collab_source_bindings" }
+
+type collabIssueBindingRow struct {
+	TenantID  string `gorm:"primaryKey;size:96"`
+	ProjectID string `gorm:"primaryKey;size:96"`
+	IssueID   string `gorm:"primaryKey;size:96"`
+	TopicID   string `gorm:"index;size:96"`
+	CreatedAt time.Time
+}
+
+func (collabIssueBindingRow) TableName() string { return "collab_issue_bindings" }
+
+type collabWorkRequestRow struct {
+	TenantID          string `gorm:"primaryKey;size:96"`
+	CreatedByUserID   int64  `gorm:"primaryKey"`
+	ProjectID         string `gorm:"primaryKey;size:96"`
+	RequestID         string `gorm:"primaryKey;size:128"`
+	IssueID           string `gorm:"index;size:96"`
+	TopicID           string `gorm:"index;size:96"`
+	TakeoverRequestID string `gorm:"size:96"`
+	ContentSHA256     string `gorm:"size:64"`
+	CreatedAt         time.Time
+}
+
+func (collabWorkRequestRow) TableName() string { return "collab_work_requests" }
+
+type issueGroupBindingRow struct {
+	ProjectID string `gorm:"primaryKey;size:96"`
+	IssueID   string `gorm:"primaryKey;size:96"`
+	SessionID string `gorm:"index;size:96"`
+	CreatedAt time.Time
+}
+
+func (issueGroupBindingRow) TableName() string { return "issue_group_bindings" }
 
 type collabCreateRequestRow struct {
 	TenantID      string `gorm:"primaryKey;size:96"`

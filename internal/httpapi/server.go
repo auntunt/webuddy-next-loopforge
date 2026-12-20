@@ -435,6 +435,7 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 	g.GET("/api/collab/devices", api.collab.devices)
 	g.POST("/api/collab/devices/heartbeat", api.collab.deviceHeartbeat)
 	g.GET("/api/collab/inbox", api.collab.inbox)
+	g.POST("/api/collab/work-requests", api.collab.createWorkRequest)
 	g.GET("/api/collab/commands/claim", api.collab.claimCommands)
 	g.POST("/api/collab/commands/:cmdId/ack", api.collab.ackCommand)
 	g.GET("/api/collab/companion/binary", serveCompanionBinary)

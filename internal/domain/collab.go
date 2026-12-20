@@ -11,8 +11,16 @@ type CollabTopic struct {
 	ID                 string    `json:"id"`
 	ProjectID          string    `json:"projectId"`
 	RepositoryID       string    `json:"repositoryId"`
-	LinkedIssueID      string    `json:"linkedIssueId,omitempty"`
-	SourceRef          string    `json:"sourceRef,omitempty"`
+	LinkedIssueID       string    `json:"linkedIssueId,omitempty"`
+	SourceIssueExplicit bool      `json:"sourceIssueExplicit,omitempty"`
+	SourceIssueVersion  string    `json:"sourceIssueVersion,omitempty"`
+	AssigneeUserID      int64     `json:"assigneeUserId,omitempty"`
+	AssigneeName        string    `json:"assigneeName,omitempty"`
+	ReviewerUserID      int64     `json:"reviewerUserId,omitempty"`
+	ReviewerName        string    `json:"reviewerName,omitempty"`
+	SignerUserID        int64     `json:"signerUserId,omitempty"`
+	SignerName          string    `json:"signerName,omitempty"`
+	SourceRef           string    `json:"sourceRef,omitempty"`
 	ExecutorDeviceID   string    `json:"executorDeviceId,omitempty"`
 	ExecutorDeviceName string    `json:"executorDeviceName,omitempty"`
 	ExecutorTool       string    `json:"executorTool,omitempty"`
