@@ -760,7 +760,7 @@ func (knowledgeSubmissionRow) TableName() string { return "knowledge_submissions
 
 // allModels lists every table for the sqlite test schema (AutoMigrate).
 func allModels() []any {
-	return []any{collabTopicRow{}, collabSourceRow{}, collabSourceBindingRow{}, collabIssueBindingRow{}, collabWorkRequestRow{}, issueGroupBindingRow{}, collabCreateRequestRow{}, collabPrivateNoteRow{}, collabEntryRow{}, collabDispatchRunRow{}, collabInterventionRow{}, collabDeviceRow{}, collabCommandRow{}, domain.BotUserBinding{}, domain.BotBindingChallenge{}, domain.BotConnection{}, domain.BotConversation{}, domain.BotInteraction{}, notificationBotRow{}, botCredentialRow{}, domain.NotificationDelivery{},
+	return []any{collabTopicRow{}, collabSourceRow{}, collabSourceBindingRow{}, collabIssueBindingRow{}, collabWorkRequestRow{}, collabTopicReviewRow{}, issueGroupBindingRow{}, collabCreateRequestRow{}, collabPrivateNoteRow{}, collabEntryRow{}, collabDispatchRunRow{}, collabInterventionRow{}, collabDeviceRow{}, collabCommandRow{}, domain.BotUserBinding{}, domain.BotBindingChallenge{}, domain.BotConnection{}, domain.BotConversation{}, domain.BotInteraction{}, notificationBotRow{}, botCredentialRow{}, domain.NotificationDelivery{},
 		userRow{}, localAccountRow{}, userConfigRow{}, gitSSHKeyRow{}, gitHTTPCredentialRow{}, authIntegrationRow{}, platformCodeBuddyKeyRow{}, apiTokenRow{}, genericTemplateRow{},
 		insightSourceRow{}, insightExecutionRow{},
 		projectRow{}, projectMemberRow{}, repositoryRow{}, businessDomainRow{}, businessDomainAssignmentRow{},
@@ -855,6 +855,28 @@ type collabWorkRequestRow struct {
 }
 
 func (collabWorkRequestRow) TableName() string { return "collab_work_requests" }
+
+type collabTopicReviewRow struct {
+	ID               string `gorm:"primaryKey;size:96"`
+	TopicID          string `gorm:"index:idx_collab_topic_reviews_cand;uniqueIndex:idx_collab_topic_reviews_req;size:96"`
+	CandidateID      string `gorm:"index:idx_collab_topic_reviews_cand;size:96"`
+	RequestID        string `gorm:"uniqueIndex:idx_collab_topic_reviews_req;size:128"`
+	Round            int
+	Decision         string `gorm:"size:32"`
+	ReviewerUserID   int64
+	ReviewerName     string `gorm:"type:text"`
+	ContextVersion   int
+	DecisionRevision int
+	FileDigest       string `gorm:"size:64"`
+	RepositoryID     string `gorm:"size:128"`
+	BaseBranch       string `gorm:"size:191"`
+	HeadCommitSHA    string `gorm:"size:128"`
+	BoundWorkspaceID string `gorm:"size:128"`
+	Note             string `gorm:"type:text"`
+	CreatedAt        time.Time
+}
+
+func (collabTopicReviewRow) TableName() string { return "collab_topic_reviews" }
 
 type issueGroupBindingRow struct {
 	ProjectID string `gorm:"primaryKey;size:96"`

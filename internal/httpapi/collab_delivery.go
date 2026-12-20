@@ -241,7 +241,9 @@ func (h *collabHandlers) recordAcceptance(c *gin.Context) {
 		return
 	}
 	replay := false
+	actorUID := h.actorUserID(c)
 	var acceptedCandidate domain.DeliveryCandidate
+	var updatedLinkedStatus string
 	err := withCollabWrite(h.repo, t, func(tx *repo.Store, fresh domain.CollabTopic) error {
 		entries, err := tx.ListCollabEntries(t.ID)
 		if err != nil {
@@ -374,6 +376,44 @@ func (h *collabHandlers) recordAcceptance(c *gin.Context) {
 			if reason := h.ruleDriftReason(fresh, v); reason != "" {
 				return &deliveryError{status: 409, code: "candidate_stale", message: reason}
 			}
+			// Formal signer & reviewer gates for designated three-user workflows (legacy topics without signer/reviewer unchanged).
+			if fresh.SignerUserID > 0 && authRequired() && actorUID != fresh.SignerUserID {
+				return &deliveryError{
+					status:  403,
+					code:    "forbidden",
+					message: fmt.Sprintf("只有指定签收人（%s）可以完成业务签收，其他人不能代签", nonEmptyStr(fresh.SignerName, "指定签收人")),
+					current: &fresh,
+				}
+			}
+			if fresh.ReviewerUserID > 0 {
+				allSources, _ := tx.ListCollabSources(t.ID)
+				sourceByID := make(map[string]domain.CollabSource, len(allSources))
+				for _, src := range allSources {
+					sourceByID[src.ID] = src
+				}
+				arts := h.buildCandidateArtifacts(t.ID, v, sourceByID)
+				candView := &domain.DeliveryCandidateView{
+					DeliveryCandidate: v,
+					IsCurrent:         true,
+					LatestStage:       latestStage,
+				}
+				revSummary := h.evaluateFormalReviewInStore(tx, fresh, entries, candView, arts)
+				if revSummary == nil || !revSummary.Valid {
+					msg := fmt.Sprintf("需先由复核人（%s）对 %s 完成复核通过后才能签收", nonEmptyStr(fresh.ReviewerName, "指定复核人"), nonEmptyStr(v.VersionLabel, "当前版本"))
+					code := "review_required"
+					if revSummary != nil && revSummary.InvalidReason != "" {
+						msg = revSummary.InvalidReason
+						code = "review_invalidated"
+					}
+					return &deliveryError{
+						status:  409,
+						code:    code,
+						message: msg,
+						current: &fresh,
+						extra:   map[string]any{"review": revSummary},
+					}
+				}
+			}
 			if review := deliveryReview(tx, t.ProjectID, v.ReviewID); review != nil && review.BlindSpotUnacknowledged > 0 {
 				return &deliveryError{status: 422, message: "存在未认领的技术盲区，请先完成研发人工核查后再记录业务验收", unacked: review.BlindSpotUnacknowledged}
 			}
@@ -400,6 +440,32 @@ func (h *collabHandlers) recordAcceptance(c *gin.Context) {
 				return err
 			}
 		}
+		// Atomically update linked issue status inside the exact same acceptance transaction
+		// so issue list, issue drawer, and collab view never diverge.
+		if strings.TrimSpace(fresh.LinkedIssueID) != "" {
+			nextIssStatus := ""
+			switch r.Stage {
+			case domain.AcceptanceStageBusinessAccepted:
+				if v.RequiredTargetEnv == "" || r.Env == v.RequiredTargetEnv {
+					nextIssStatus = "done"
+				} else {
+					nextIssStatus = "in_review"
+				}
+			case domain.AcceptanceStageReturned:
+				nextIssStatus = "in_progress"
+			}
+			if nextIssStatus != "" {
+				if _, ok := tx.Issue(fresh.LinkedIssueID); ok {
+					if _, pErr := tx.PatchIssue(fresh.LinkedIssueID, func(iss *domain.Issue) error {
+						iss.Status = nextIssStatus
+						return nil
+					}); pErr != nil {
+						return pErr
+					}
+					updatedLinkedStatus = nextIssStatus
+				}
+			}
+		}
 		return nil
 	})
 	if replay && err == nil {
@@ -407,15 +473,19 @@ func (h *collabHandlers) recordAcceptance(c *gin.Context) {
 		return
 	}
 	if err == nil && t.LinkedIssueID != "" {
-		switch r.Stage {
-		case domain.AcceptanceStageBusinessAccepted:
-			if acceptedCandidate.RequiredTargetEnv == "" || r.Env == acceptedCandidate.RequiredTargetEnv {
-				h.updateLinkedIssueStatus(t, "done")
-			} else {
-				h.updateLinkedIssueStatus(t, "in_review")
+		if updatedLinkedStatus != "" {
+			defaultEventHub.publish("issue_changed", t.ProjectID, t.LinkedIssueID)
+		} else {
+			switch r.Stage {
+			case domain.AcceptanceStageBusinessAccepted:
+				if acceptedCandidate.RequiredTargetEnv == "" || r.Env == acceptedCandidate.RequiredTargetEnv {
+					h.updateLinkedIssueStatus(t, "done")
+				} else {
+					h.updateLinkedIssueStatus(t, "in_review")
+				}
+			case domain.AcceptanceStageReturned:
+				h.updateLinkedIssueStatus(t, "in_progress")
 			}
-		case domain.AcceptanceStageReturned:
-			h.updateLinkedIssueStatus(t, "in_progress")
 		}
 	}
 	if err == nil && !replay {

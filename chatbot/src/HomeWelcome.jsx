@@ -282,6 +282,12 @@ function HomeWorkCard({
         <div className="home-work-boundary">{item.executionTarget.authBoundaryNote}</div>
       ) : null}
 
+      {item.lateFeedbackCount > 0 ? (
+        <div className="home-work-boundary" data-late-feedback-notice="true">
+          收到 {item.lateFeedbackCount} 条新一轮开始后的补充意见（待处理，未被正在执行的轮次自动采纳），请在新版本核对时一并确认。
+        </div>
+      ) : null}
+
       {expanded || canReview || canAccept || item.state === "completed" || item.versions?.length > 0 ? (
         <ArtifactPreviewBlock item={item} />
       ) : null}

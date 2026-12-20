@@ -460,6 +460,7 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 	g.POST("/api/collab/topics/:id/entries/:entryId/build-drop", api.collab.editEntry)
 	g.GET("/api/collab/topics/:id/delivery-sheet", api.collab.deliverySheet)
 	g.POST("/api/collab/topics/:id/candidates", api.collab.createCandidate)
+	g.POST("/api/collab/topics/:id/reviews", api.collab.recordReview)
 	g.POST("/api/collab/topics/:id/accept", api.collab.recordAcceptance)
 	g.POST("/api/collab/topics/:id/freeze-context", api.collab.freezeContext)
 	g.POST("/api/collab/topics/:id/dispatch", api.collab.dispatchTopic)

@@ -97,29 +97,41 @@ func workRequestContentSHA256(in createWorkRequestInput, projectID, repoID, titl
 }
 
 func (h *collabHandlers) lookupUserDisplayName(uid int64) string {
-	if uid <= 0 || h.repo == nil {
+	return lookupUserDisplayNameInStore(h.repo, uid)
+}
+
+func lookupUserDisplayNameInStore(store *repo.Store, uid int64) string {
+	if uid <= 0 || store == nil {
 		return ""
 	}
-	if u, ok := h.repo.User(uid); ok {
+	if u, ok := store.User(uid); ok {
 		return nonEmptyStr(strings.TrimSpace(u.ChineseName), strings.TrimSpace(u.LoginName))
 	}
 	return ""
 }
 
 func (h *collabHandlers) userCanAccessProjectMember(projectID string, uid int64, write bool) bool {
+	return userCanAccessProjectMemberInStore(h.repo, projectID, uid, write)
+}
+
+func userCanAccessProjectMemberInStore(store *repo.Store, projectID string, uid int64, write bool) bool {
 	if uid <= 0 || projectID == "" || !authRequired() {
 		return true
 	}
+	if store == nil {
+		return false
+	}
+	d := deps{repo: store}
 	if write {
-		if h.projectMemberWrites(projectID, uid) {
+		if d.projectMemberWrites(projectID, uid) {
 			return true
 		}
 	} else {
-		if h.projectMemberReads(projectID, uid) {
+		if d.projectMemberReads(projectID, uid) {
 			return true
 		}
 	}
-	if u, ok := h.repo.User(uid); ok && strings.TrimSpace(u.LoginName) != "" && h.repo.IsPlatformAdmin(u.LoginName) {
+	if u, ok := store.User(uid); ok && strings.TrimSpace(u.LoginName) != "" && store.IsPlatformAdmin(u.LoginName) {
 		return true
 	}
 	return false
@@ -389,9 +401,15 @@ func (h *collabHandlers) createWorkRequest(c *gin.Context) {
 	assigneeName := h.lookupUserDisplayName(assigneeUID)
 
 	reviewerUID := in.ReviewerUserID
-	if reviewerUID > 0 && !h.userCanAccessProjectMember(projectID, reviewerUID, false) {
-		collabErrorCode(c, 403, "forbidden", errors.New("指定的复核人不是该项目成员"))
-		return
+	if reviewerUID > 0 {
+		if !formalReviewCreationEnabled() {
+			collabErrorCode(c, 403, "formal_review_disabled", errors.New("当前环境暂未开启新建正式复核入口（进行中的复核任务不受影响）"))
+			return
+		}
+		if !h.userCanAccessProjectMember(projectID, reviewerUID, false) {
+			collabErrorCode(c, 403, "forbidden", errors.New("指定的复核人不是该项目成员"))
+			return
+		}
 	}
 	reviewerName := h.lookupUserDisplayName(reviewerUID)
 

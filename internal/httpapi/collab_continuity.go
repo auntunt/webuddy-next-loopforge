@@ -2760,10 +2760,27 @@ func (h *collabHandlers) dispatchTopic(c *gin.Context) {
 // POST /api/collab/topics/:id/follow-up
 // Atomically records candidate return (if candidateId set), feedback entry, and
 // queues a durable claim-once command targeted at the original bound device.
+// Concurrent valid peer feedback on the same candidate coalesces into a single
+// unclaimed queued command; late feedback after the next round has started is
+// preserved and explicitly marked as pending for the next check.
 func (h *collabHandlers) followUpTopic(c *gin.Context) {
-	t, ok := h.topic(c)
-	if !ok {
+	id := strings.TrimSpace(c.Param("id"))
+	t, found, err := h.repo.GetCollabTopic(id)
+	if err != nil {
+		collabError(c, 500, err)
 		return
+	}
+	if !found {
+		collabError(c, 404, errors.New("topic not found"))
+		return
+	}
+	actor := h.actor(c)
+	actorUID := h.actorUserID(c)
+	if t.ProjectID != "" && authRequired() {
+		isDesignatedReviewer := t.ReviewerUserID > 0 && actorUID > 0 && actorUID == t.ReviewerUserID && h.userCanAccessProjectMember(t.ProjectID, actorUID, false)
+		if !isDesignatedReviewer && !h.requireProjectWriter(c, t.ProjectID) {
+			return
+		}
 	}
 	var in struct {
 		RequestID              string `json:"requestId"`
@@ -2787,14 +2804,23 @@ func (h *collabHandlers) followUpTopic(c *gin.Context) {
 	if reqID == "" {
 		reqID = "fu_" + uuid.NewString()
 	}
-	actor := h.actor(c)
-	actorUID := h.actorUserID(c)
 	var cmd domain.CollabCommand
 	var receipt *domain.AcceptanceReceipt
+	var createdEntry *domain.CollabEntry
 	var updatedTopic domain.CollabTopic
 	replay := false
+	coalesced := false
+	lateFeedback := false
+	resultMessage := ""
 
-	err := withCollabWrite(h.repo, t, func(tx *repo.Store, fresh domain.CollabTopic) error {
+	err = withCollabWrite(h.repo, t, func(tx *repo.Store, fresh domain.CollabTopic) error {
+		if fresh.ProjectID != "" && authRequired() {
+			canWrite := userCanAccessProjectMemberInStore(tx, fresh.ProjectID, actorUID, true)
+			isRev := fresh.ReviewerUserID > 0 && actorUID > 0 && actorUID == fresh.ReviewerUserID && userCanAccessProjectMemberInStore(tx, fresh.ProjectID, actorUID, false)
+			if !canWrite && !isRev {
+				return &deliveryError{status: 403, code: "forbidden", message: "你当前无权提交该议题的修改意见"}
+			}
+		}
 		if old, found, err := tx.FindCollabCommandByRequest(t.ID, reqID); err != nil {
 			return err
 		} else if found {
@@ -2806,6 +2832,32 @@ func (h *collabHandlers) followUpTopic(c *gin.Context) {
 		entries, err := tx.ListCollabEntries(t.ID)
 		if err != nil {
 			return err
+		}
+		// Idempotent replay check for coalesced or late-feedback entries keyed by loopFeedback=reqID.
+		for i := len(entries) - 1; i >= 0; i-- {
+			if strings.Contains(entries[i].MetaJSON, `"loopFeedback":"`+reqID+`"`) {
+				var em map[string]any
+				_ = json.Unmarshal([]byte(entries[i].MetaJSON), &em)
+				cp := entries[i]
+				createdEntry = &cp
+				replay = true
+				updatedTopic = fresh
+				if v, _ := em["lateFeedback"].(bool); v {
+					lateFeedback = true
+				}
+				if cid, _ := em["coalescedIntoCommandId"].(string); cid != "" {
+					coalesced = true
+					if allCmds, lErr := tx.ListCollabCommandsByFilter(t.ID, nil, "continue", 0, 50); lErr == nil {
+						for _, cm := range allCmds {
+							if cm.ID == cid {
+								cmd = cm
+								break
+							}
+						}
+					}
+				}
+				return nil
+			}
 		}
 		curCand, hasCurCand, curCandStage, curCandAccEnv := currentDeliveryCandidateState(entries)
 		if fresh.Status == "resolved" || isCandidateFullyAccepted(curCand, curCandStage, curCandAccEnv) {
@@ -2846,6 +2898,8 @@ func (h *collabHandlers) followUpTopic(c *gin.Context) {
 				current: &fresh,
 			}
 		}
+		var targetCand domain.DeliveryCandidate
+		hasTargetCand := false
 		if candID != "" {
 			ce, found, err := tx.GetCollabEntry(t.ID, candID)
 			if err != nil {
@@ -2869,39 +2923,108 @@ func (h *collabHandlers) followUpTopic(c *gin.Context) {
 					current: &fresh,
 				}
 			}
+			targetCand = v
+			hasTargetCand = true
+			if parentID == "" {
+				parentID = v.ID
+			}
+		}
+
+		// Inspect existing continue commands on this candidate to coalesce concurrent peer feedback
+		// or mark late feedback if the next round has already been claimed/started.
+		var coalesceTarget *domain.CollabCommand
+		nextRoundAlreadyStarted := false
+		if candID != "" {
+			existingContinues, _ := tx.ListCollabCommandsByFilter(t.ID, nil, "continue", 0, 50)
+			for i := len(existingContinues) - 1; i >= 0; i-- {
+				ec := existingContinues[i]
+				if ec.CandidateID != candID {
+					continue
+				}
+				if ec.Status == "queued" || ec.Status == "waiting_rule_fix" {
+					cp := ec
+					coalesceTarget = &cp
+					break
+				}
+				if ec.Status == "claimed" || ec.Status == "applied" {
+					nextRoundAlreadyStarted = true
+					break
+				}
+			}
+			if coalesceTarget == nil && !nextRoundAlreadyStarted {
+				if latestRun, hasRun, rErr := tx.LatestCollabDispatchRun(t.ID); rErr == nil && hasRun && isActiveCollabRun(latestRun.Status) {
+					if hasTargetCand && targetCand.Round > 0 && (latestRun.Round > targetCand.Round || (latestRun.CandidateID != "" && latestRun.CandidateID != candID)) {
+						nextRoundAlreadyStarted = true
+					}
+				}
+			}
+		}
+
+		// Case A: Next round has already been claimed/started — preserve the late opinion explicitly
+		// as pending next round without creating a duplicate rework command or falsely claiming adoption.
+		if nextRoundAlreadyStarted {
+			lateMeta, _ := json.Marshal(map[string]any{
+				"loopFeedback":     reqID,
+				"candidateId":      candID,
+				"lateFeedback":     true,
+				"pendingNextRound": true,
+				"queuedCommand":    false,
+			})
+			createdLate, err := tx.CreateCollabEntry(domain.CollabEntry{
+				ID:            "ce_" + uuid.NewString(),
+				TopicID:       t.ID,
+				ParentEntryID: parentID,
+				Kind:          "comment",
+				Stance:        "disagree",
+				AuthorKind:    "human",
+				AuthorName:    actor,
+				Summary:       "待处理补充意见（新一轮已开始）",
+				BodyMarkdown:  feedback,
+				MetaJSON:      string(lateMeta),
+				Items:         []domain.CollabAuditItem{},
+			})
+			if err != nil {
+				return err
+			}
+			createdEntry = &createdLate
+			lateFeedback = true
+			resultMessage = "新一轮修改已开始，该意见已记录为待处理，不会触发重复返修，也不会伪称已被正在执行的轮次采纳"
+			updatedTopic = fresh
+			return nil
+		}
+
+		// Record returned receipt on first return of this candidate (skip duplicate return receipt when coalescing).
+		if hasTargetCand && coalesceTarget == nil {
 			rec := domain.AcceptanceReceipt{
 				ID:          "ar_" + uuid.NewString(),
 				RequestID:   reqID,
 				RecordedBy:  actor,
-				CandidateID: v.ID,
+				CandidateID: targetCand.ID,
 				Stage:       domain.AcceptanceStageReturned,
 				ActorName:   actor,
-				Env:         v.TargetEnv,
+				Env:         targetCand.TargetEnv,
 				Note:        feedback,
 				CreatedAt:   time.Now().UTC(),
 			}
-			summary := fmt.Sprintf("%s · %s (%s)", rec.Stage, v.VersionLabel, rec.Env)
+			summary := fmt.Sprintf("%s · %s (%s)", rec.Stage, targetCand.VersionLabel, rec.Env)
 			if err := appendDeliveryEntry(tx, domain.CollabEntry{
 				ID:            rec.ID,
 				TopicID:       t.ID,
-				ParentEntryID: v.ID,
+				ParentEntryID: targetCand.ID,
 				Kind:          domain.CollabEntryKindAcceptanceReceipt,
 				AuthorName:    actor,
-				CommitSHA:     v.CommitOrRef,
+				CommitSHA:     targetCand.CommitOrRef,
 				Summary:       summary,
 				BodyMarkdown:  fmt.Sprintf("### %s\n\n%s：%s", summary, actor, feedback),
 			}, rec); err != nil {
 				return err
 			}
 			receipt = &rec
-			if parentID == "" {
-				parentID = v.ID
-			}
 		}
 		if fresh.Status != "active" {
 			fresh.Status = "active"
 		}
-		if candID != "" {
+		if hasTargetCand && coalesceTarget == nil {
 			entries, _ = tx.ListCollabEntries(t.ID)
 		}
 		sources, _ := tx.ListCollabSources(t.ID)
@@ -2924,6 +3047,11 @@ func (h *collabHandlers) followUpTopic(c *gin.Context) {
 			}
 		}
 		entryMetaMap := map[string]any{"loopFeedback": reqID, "queuedCommand": true}
+		entrySummary := "继续修改"
+		if coalesceTarget != nil {
+			entryMetaMap["coalescedIntoCommandId"] = coalesceTarget.ID
+			entrySummary = "补充修改意见（已并入待执行返修）"
+		}
 		if contractChanged {
 			entryMetaMap["hasDeliverableContract"] = true
 			entryMetaMap["deliverableContract"] = nextContract
@@ -2942,7 +3070,7 @@ func (h *collabHandlers) followUpTopic(c *gin.Context) {
 			Stance:        "disagree",
 			AuthorKind:    "human",
 			AuthorName:    actor,
-			Summary:       "继续修改",
+			Summary:       entrySummary,
 			BodyMarkdown:  feedback,
 			MetaJSON:      string(entryMeta),
 			Items:         []domain.CollabAuditItem{},
@@ -2951,9 +3079,14 @@ func (h *collabHandlers) followUpTopic(c *gin.Context) {
 		if err != nil {
 			return err
 		}
+		createdEntry = &createdFollow
 		entriesWithFollow := append(entries, createdFollow)
 		followReopenExtra := activeCycleReopenInstruction(tx, fresh, entriesWithFollow, fresh.ActiveRound, "")
-		frozenFollow, budgetErr := h.validateMandatoryRulesForCommand(fresh, entriesWithFollow, sources, followReopenExtra, strings.TrimSpace(followReopenExtra+"\n"+feedback))
+		combinedPayload := feedback
+		if coalesceTarget != nil {
+			combinedPayload = strings.TrimSpace(coalesceTarget.PayloadMarkdown) + fmt.Sprintf("\n\n---\n补充修改意见（%s）：\n%s", nonEmptyStr(actor, "同事"), feedback)
+		}
+		frozenFollow, budgetErr := h.validateMandatoryRulesForCommand(fresh, entriesWithFollow, sources, followReopenExtra, strings.TrimSpace(followReopenExtra+"\n"+combinedPayload))
 		rules := frozenFollow.Rules
 		rulesMarkdown := frozenFollow.RulesMarkdown
 		basePrompt := frozenFollow.BasePromptMarkdown
@@ -2986,27 +3119,42 @@ func (h *collabHandlers) followUpTopic(c *gin.Context) {
 			cmdStatus = "waiting_rule_fix"
 			cmdRejectReason = waitingRuleFixReason("continue", budgetErr.message)
 		}
-		cmd = domain.CollabCommand{
-			ID:              "cmd_" + uuid.NewString(),
-			TopicID:         t.ID,
-			RequestID:       reqID,
-			Kind:            "continue",
-			Status:          cmdStatus,
-			RejectReason:    cmdRejectReason,
-			TargetDeviceID:  fresh.ExecutorDeviceID,
-			TargetRunID:     fresh.ActiveRunID,
-			TargetRound:     fresh.ActiveRound,
-			CandidateID:     candID,
-			ParentEntryID:   parentID,
-			Tool:            fresh.ExecutorTool,
-			PayloadMarkdown: feedback,
-			MetaJSON:        string(cmdMeta),
-			CreatedBy:       actor,
-			CreatedByUserID: actorUID,
-		}
-		cmd, err = tx.CreateCollabCommand(cmd)
-		if err != nil {
-			return err
+
+		// Case B: Coalesce into existing unclaimed queued continue command — zero duplicate rework runs.
+		if coalesceTarget != nil {
+			coalesceTarget.PayloadMarkdown = combinedPayload
+			coalesceTarget.MetaJSON = string(cmdMeta)
+			coalesceTarget.Status = cmdStatus
+			coalesceTarget.RejectReason = cmdRejectReason
+			cmd, err = tx.UpdateCollabCommand(*coalesceTarget)
+			if err != nil {
+				return err
+			}
+			coalesced = true
+			resultMessage = "修改意见已并入当前待执行的返修单，不会触发重复返修"
+		} else {
+			cmd = domain.CollabCommand{
+				ID:              "cmd_" + uuid.NewString(),
+				TopicID:         t.ID,
+				RequestID:       reqID,
+				Kind:            "continue",
+				Status:          cmdStatus,
+				RejectReason:    cmdRejectReason,
+				TargetDeviceID:  fresh.ExecutorDeviceID,
+				TargetRunID:     fresh.ActiveRunID,
+				TargetRound:     fresh.ActiveRound,
+				CandidateID:     candID,
+				ParentEntryID:   parentID,
+				Tool:            fresh.ExecutorTool,
+				PayloadMarkdown: combinedPayload,
+				MetaJSON:        string(cmdMeta),
+				CreatedBy:       actor,
+				CreatedByUserID: actorUID,
+			}
+			cmd, err = tx.CreateCollabCommand(cmd)
+			if err != nil {
+				return err
+			}
 		}
 		if budgetErr != nil {
 			if latestRun, rOK, _ := tx.LatestCollabDispatchRun(t.ID); rOK {
@@ -3033,14 +3181,16 @@ func (h *collabHandlers) followUpTopic(c *gin.Context) {
 		}
 	}
 	deliveryState := "waiting_device_ack"
-	if cmd.Status == "waiting_rule_fix" {
+	if lateFeedback {
+		deliveryState = "pending_next_round"
+	} else if cmd.Status == "waiting_rule_fix" {
 		deliveryState = "waiting_rule_fix"
 	} else if updatedTopic.ExecutorDeviceID == "" {
 		deliveryState = "unassigned"
 	} else if !deviceOnline {
 		deliveryState = "queued_for_offline_device"
 	}
-	if !replay && cmd.Status != "waiting_rule_fix" {
+	if !replay && !lateFeedback && cmd.Status != "waiting_rule_fix" {
 		h.updateLinkedIssueStatus(updatedTopic, "in_progress")
 	}
 	if !replay {
@@ -3053,7 +3203,12 @@ func (h *collabHandlers) followUpTopic(c *gin.Context) {
 	resp := gin.H{
 		"ok":               true,
 		"replay":           replay,
+		"coalesced":        coalesced,
+		"lateFeedback":     lateFeedback,
+		"pendingNextRound": lateFeedback,
+		"message":          resultMessage,
 		"command":          cmd,
+		"entry":            createdEntry,
 		"receipt":          receipt,
 		"targetDeviceId":   updatedTopic.ExecutorDeviceID,
 		"targetDeviceName": updatedTopic.ExecutorDeviceName,

@@ -4690,9 +4690,14 @@ async function collabAccept(t, candidate, ai) {
   const hasRemainingEnv = !!c.requiredTargetEnv && c.requiredTargetEnv !== acceptedEnv;
   try {
     if (!hasRemainingEnv) {
-      try { await collabSetStatus(t, 'resolved'); }
-      catch (statusErr) {
-        if (statusErr?.status !== 409) throw statusErr;
+      // Backend /accept atomically resolves the topic & linked issue; read back
+      // authoritative server state instead of calling a separate PUT resolved bypass.
+      await collabRefreshCards(t.id);
+      if (collabUI.detail?.topic?.id === t.id && collabUI.detail?.topic?.status !== 'resolved') {
+        try { await collabSetStatus(t, 'resolved'); }
+        catch (statusErr) {
+          if (statusErr?.status !== 409) throw statusErr;
+        }
       }
       if (collabUI.detail?.topic === t) collabRender();
     } else {

@@ -5,6 +5,7 @@ import "time"
 const (
 	CollabEntryKindDeliveryCandidate = "delivery_candidate"
 	CollabEntryKindAcceptanceReceipt = "acceptance_receipt"
+	CollabEntryKindFormalReview      = "formal_review"
 
 	DeliveryEnvLocalSample      = "local_sample"
 	DeliveryEnvStaging          = "staging"
@@ -119,6 +120,28 @@ type AcceptanceReceipt struct {
 	NextOwner               string    `json:"nextOwner,omitempty"` // optional handoff owner for nextGap
 	CreatedAt               time.Time `json:"createdAt"`
 	PreservedFromSuperseded bool      `json:"preservedFromSuperseded,omitempty"` // computed read-side: true if candidate was superseded
+}
+
+// CollabTopicReview is an append-only formal review conclusion recorded by the
+// designated reviewer for a specific delivery candidate and frozen target provenance.
+type CollabTopicReview struct {
+	ID               string    `json:"id"`
+	TopicID          string    `json:"topicId"`
+	CandidateID      string    `json:"candidateId"`
+	RequestID        string    `json:"requestId"`
+	Round            int       `json:"round,omitempty"`
+	Decision         string    `json:"decision"` // approved | returned
+	ReviewerUserID   int64     `json:"reviewerUserId"`
+	ReviewerName     string    `json:"reviewerName"`
+	ContextVersion   int       `json:"contextVersion"`
+	DecisionRevision int       `json:"decisionRevision"`
+	FileDigest       string    `json:"fileDigest,omitempty"`
+	RepositoryID     string    `json:"repositoryId,omitempty"`
+	BaseBranch       string    `json:"baseBranch,omitempty"`
+	HeadCommitSHA    string    `json:"headCommitSha,omitempty"`
+	BoundWorkspaceID string    `json:"boundWorkspaceId,omitempty"`
+	Note             string    `json:"note,omitempty"`
+	CreatedAt        time.Time `json:"createdAt"`
 }
 
 type DeliveryTopicSummary struct {

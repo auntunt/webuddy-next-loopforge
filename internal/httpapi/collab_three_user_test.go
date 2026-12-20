@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -590,5 +592,510 @@ func TestThreeUserPR2InboxAndOneClickTakeover(t *testing.T) {
 	cmds, _ := h.store.ListCollabCommands(wr.TopicID, 20)
 	if len(cmds) != 1 || cmds[0].Kind != "start" || cmds[0].TargetDeviceID != "dev-tech-a" {
 		t.Fatalf("expected exactly 1 start command for dev-tech-a, got %+v", cmds)
+	}
+}
+
+func (h *threeUserHarness) uploadCSVArtifact(topicID string, ck *http.Cookie, fileName, content, leaseTag string, round int) (string, string) {
+	h.t.Helper()
+	attachName := fmt.Sprintf("r%d-%s-%s", max(1, round), leaseTag, fileName)
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	_ = mw.WriteField("caption", "artifact:"+fileName+":"+leaseTag)
+	fw, err := mw.CreateFormFile("file", attachName)
+	if err != nil {
+		h.t.Fatalf("CreateFormFile: %v", err)
+	}
+	_, _ = fw.Write([]byte(content))
+	_ = mw.Close()
+
+	req := httptest.NewRequest(http.MethodPost, "/api/collab/topics/"+topicID+"/sources", &body)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	if ck != nil {
+		req.AddCookie(ck)
+	}
+	w := httptest.NewRecorder()
+	h.srv.ServeHTTP(w, req)
+	if w.Code != http.StatusCreated {
+		h.t.Fatalf("upload artifact status=%d body=%s", w.Code, w.Body.String())
+	}
+	var out struct {
+		ID          string `json:"id"`
+		DownloadURL string `json:"downloadUrl"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &out)
+	if out.ID == "" {
+		h.t.Fatalf("empty source id: %s", w.Body.String())
+	}
+	return out.ID, out.DownloadURL
+}
+
+func (h *threeUserHarness) postVerifiedCandidate(topicID string, ck *http.Cookie, reqID, fileName, csvContent, commitSHA string, round int) string {
+	h.t.Helper()
+	_, dlURL := h.uploadCSVArtifact(topicID, ck, fileName, csvContent, reqID, round)
+	_, raw := h.call(ck, http.MethodPost, "/api/collab/topics/"+topicID+"/loop-events", map[string]any{
+		"eventId":      "ev-" + reqID,
+		"kind":         "outcome",
+		"deviceId":     "dev-tech-a",
+		"deviceName":   "林溪的电脑",
+		"runId":        "run-" + reqID,
+		"leaseId":      "lease-" + reqID,
+		"round":        round,
+		"attempt":      1,
+		"tool":         "codex",
+		"source":       "loop",
+		"status":       "review",
+		"commitOrRef":  commitSHA,
+		"repositoryId": h.repoObj.ID,
+		"branch":       "main",
+		"targetEnv":    "local_sample",
+		"summary":      "导出与核验通过",
+		"checks": []map[string]any{
+			{"name": "csv_verify", "status": "passed", "summary": "row check ok"},
+		},
+		"files": []map[string]any{
+			{
+				"path":    fileName,
+				"change":  "added",
+				"preview": csvContent,
+				"url":     dlURL,
+			},
+		},
+	}, http.StatusOK)
+	var out struct {
+		Candidate *domain.DeliveryCandidate `json:"candidate"`
+	}
+	_ = json.Unmarshal(raw, &out)
+	if out.Candidate == nil || out.Candidate.ID == "" {
+		h.t.Fatalf("empty candidate from loop-events: %s", string(raw))
+	}
+	return out.Candidate.ID
+}
+
+func TestThreeUserPR3FormalReviewSignoffAndInvalidation(t *testing.T) {
+	h := newThreeUserHarness(t, [3]string{"周悦", "林溪", "苏宁"}, "零售运营", "渠道分析")
+
+	// B creates work-request with A executor, C reviewer, B signer.
+	_, raw := h.call(h.cookieB, http.MethodPost, "/api/collab/work-requests", map[string]any{
+		"requestId":      "wr-pr3-main",
+		"projectId":      h.proj.ID,
+		"repositoryId":   h.repoObj.ID,
+		"title":          "导出已核验对账表",
+		"description":    "零售运营的对账表请林溪处理，只要已核验订单，按原顺序导出 result.csv，单列 id，苏宁复核，我签收。",
+		"assigneeUserId": h.userA.ID,
+		"reviewerUserId": h.userC.ID,
+		"signerUserId":   h.userB.ID,
+	}, http.StatusCreated)
+	var wr struct {
+		IssueID string `json:"issueId"`
+		TopicID string `json:"topicId"`
+	}
+	_ = json.Unmarshal(raw, &wr)
+
+	// A accepts takeover.
+	h.call(h.cookieA, http.MethodPost, "/api/collab/topics/"+wr.TopicID+"/accept-takeover", map[string]any{
+		"requestId": "at-pr3-main",
+	}, http.StatusCreated)
+	// Mark queued start command applied so V1 delivery isn't masked by an active queued command.
+	if cmds, err := h.store.ListCollabCommands(wr.TopicID, 20); err == nil {
+		for _, cm := range cmds {
+			cm.Status = "applied"
+			_, _ = h.store.UpdateCollabCommand(cm)
+		}
+	}
+
+	v1CSV := "id\nDD2019\nDD2008\nDD2031\nDD2042\nDD2026\nDD2067\n"
+	v1ID := h.postVerifiedCandidate(wr.TopicID, h.cookieA, "cand-v1", "result.csv", v1CSV, "aaa1111", 1)
+
+	// Inbox visibility check: C has waiting_review forMe=true; B & A do NOT have it in needsAction.
+	checkInbox := func(ck *http.Cookie) (needs, running, completed []CollabWorkSummary) {
+		_, r := h.call(ck, http.MethodGet, "/api/collab/inbox", nil, http.StatusOK)
+		var out struct {
+			NeedsAction []CollabWorkSummary `json:"needsAction"`
+			Running     []CollabWorkSummary `json:"running"`
+			Completed   []CollabWorkSummary `json:"completed"`
+		}
+		if err := json.Unmarshal(r, &out); err != nil {
+			t.Fatalf("decode inbox: %v", err)
+		}
+		return out.NeedsAction, out.Running, out.Completed
+	}
+	cNeeds, _, _ := checkInbox(h.cookieC)
+	if len(cNeeds) != 1 || cNeeds[0].State != "waiting_review" || !cNeeds[0].ForMe || cNeeds[0].PrimaryAction != "复核通过" {
+		t.Fatalf("expected C inbox waiting_review forMe=true, got %+v", cNeeds)
+	}
+	if cNeeds[0].Artifact == nil || !cNeeds[0].Artifact.IsTable || cNeeds[0].Artifact.Table.TotalRows != 6 {
+		t.Fatalf("expected inline 6-row CSV table on C inbox, got %+v", cNeeds[0].Artifact)
+	}
+	bNeeds, _, _ := checkInbox(h.cookieB)
+	if len(bNeeds) != 1 || bNeeds[0].State != "waiting_review" || bNeeds[0].ForMe {
+		t.Fatalf("expected B to see waiting_review with forMe=false (team scope, not mine), got needs=%+v", bNeeds)
+	}
+
+	// Gate 1: B cannot sign V1 before C's formal review -> 409 review_required.
+	_, bSignEarly := h.call(h.cookieB, http.MethodPost, "/api/collab/topics/"+wr.TopicID+"/accept", map[string]any{
+		"requestId": "acc-early-v1", "candidateId": v1ID, "stage": "business_accepted",
+	}, http.StatusConflict)
+	if !bytes.Contains(bSignEarly, []byte("review_required")) {
+		t.Fatalf("expected review_required on early signoff, got %s", string(bSignEarly))
+	}
+
+	// Gate 2: A and B cannot submit formal review on behalf of C -> 403.
+	h.call(h.cookieA, http.MethodPost, "/api/collab/topics/"+wr.TopicID+"/reviews", map[string]any{
+		"requestId": "rev-a-forbid", "candidateId": v1ID, "decision": "approved",
+	}, http.StatusForbidden)
+	h.call(h.cookieB, http.MethodPost, "/api/collab/topics/"+wr.TopicID+"/reviews", map[string]any{
+		"requestId": "rev-b-forbid", "candidateId": v1ID, "decision": "approved",
+	}, http.StatusForbidden)
+
+	// Gate 3: PUT status=resolved bypass blocked -> 409 acceptance_required.
+	_, bypassRaw := h.call(h.cookieB, http.MethodPut, "/api/collab/topics/"+wr.TopicID, map[string]any{
+		"status": "resolved",
+	}, http.StatusConflict)
+	if !bytes.Contains(bypassRaw, []byte("acceptance_required")) {
+		t.Fatalf("expected acceptance_required on PUT resolved bypass, got %s", string(bypassRaw))
+	}
+
+	// C returns V1 for rework via /follow-up.
+	h.call(h.cookieC, http.MethodPost, "/api/collab/topics/"+wr.TopicID+"/follow-up", map[string]any{
+		"requestId": "fu-c-v1", "candidateId": v1ID, "feedback": "剔除 DD2031，其余不变",
+	}, http.StatusCreated)
+	// Simulate Companion claiming and finishing round 2 -> V2 candidate with 5 rows.
+	if cmds, err := h.store.ListCollabCommands(wr.TopicID, 20); err == nil {
+		for _, cm := range cmds {
+			if cm.Kind == "continue" {
+				cm.Status = "applied"
+				_, _ = h.store.UpdateCollabCommand(cm)
+			}
+		}
+	}
+	if top, ok, _ := h.store.GetCollabTopic(wr.TopicID); ok {
+		top.ActiveRound = 2
+		_ = h.store.SaveCollabTopicMetadata(top)
+	}
+	v2CSV := "id\nDD2019\nDD2008\nDD2042\nDD2026\nDD2067\n"
+	v2ID := h.postVerifiedCandidate(wr.TopicID, h.cookieA, "cand-v2", "result.csv", v2CSV, "bbb2222", 2)
+
+	// C inbox now shows V2 with dynamic tabular diff (6 -> 5, DD2031 removed, order preserved).
+	cNeedsV2, _, _ := checkInbox(h.cookieC)
+	if len(cNeedsV2) != 1 || cNeedsV2[0].CandidateID != v2ID || cNeedsV2[0].Artifact == nil || cNeedsV2[0].Artifact.Diff == nil {
+		t.Fatalf("expected C inbox V2 with diff, got %+v", cNeedsV2)
+	}
+	diff := cNeedsV2[0].Artifact.Diff
+	if diff.PrevRowCount != 6 || diff.CurRowCount != 5 || !diff.OrderPreserved || !strings.Contains(diff.Summary, "DD2031") {
+		t.Fatalf("unexpected V1->V2 diff: %+v", diff)
+	}
+	if len(cNeedsV2[0].Versions) != 2 || !cNeedsV2[0].Versions[0].Returned || !cNeedsV2[0].Versions[1].IsCurrent {
+		t.Fatalf("expected 2 version records (V1 returned, V2 current), got %+v", cNeedsV2[0].Versions)
+	}
+
+	// C formally approves V2 -> 201; replay -> 200; topic stays active (NOT auto-signed).
+	_, revRaw := h.call(h.cookieC, http.MethodPost, "/api/collab/topics/"+wr.TopicID+"/reviews", map[string]any{
+		"requestId": "rev-c-v2", "candidateId": v2ID, "decision": "approved", "note": "5 笔核对无误，可签收",
+	}, http.StatusCreated)
+	var revResp struct {
+		OK     bool                     `json:"ok"`
+		Review domain.CollabTopicReview `json:"review"`
+	}
+	_ = json.Unmarshal(revRaw, &revResp)
+	if !revResp.OK || revResp.Review.ReviewerUserID != h.userC.ID || revResp.Review.CandidateID != v2ID {
+		t.Fatalf("unexpected review response: %s", string(revRaw))
+	}
+	h.call(h.cookieC, http.MethodPost, "/api/collab/topics/"+wr.TopicID+"/reviews", map[string]any{
+		"requestId": "rev-c-v2", "candidateId": v2ID, "decision": "approved",
+	}, http.StatusOK)
+
+	topAfterRev, _, _ := h.store.GetCollabTopic(wr.TopicID)
+	if topAfterRev.Status == "resolved" {
+		t.Fatalf("formal review approval must NEVER auto-resolve/auto-signoff topic")
+	}
+	issAfterRev, _ := h.store.Issue(wr.IssueID)
+	if issAfterRev.Status == "done" {
+		t.Fatalf("formal review approval must NOT mark linked issue done before B signs")
+	}
+
+	// C cannot sign V2 -> 403 forbidden.
+	h.call(h.cookieC, http.MethodPost, "/api/collab/topics/"+wr.TopicID+"/accept", map[string]any{
+		"requestId": "acc-c-forbid", "candidateId": v2ID, "stage": "business_accepted",
+	}, http.StatusForbidden)
+
+	// B inbox shows waiting_signoff forMe=true with C's valid review summary.
+	bNeedsV2, _, _ := checkInbox(h.cookieB)
+	if len(bNeedsV2) != 1 || bNeedsV2[0].State != "waiting_signoff" || !bNeedsV2[0].ForMe || bNeedsV2[0].PrimaryAction != "签收 V2" {
+		t.Fatalf("expected B waiting_signoff forMe=true, got %+v", bNeedsV2)
+	}
+	if bNeedsV2[0].Review == nil || !bNeedsV2[0].Review.Valid || bNeedsV2[0].Review.ReviewerName != "苏宁" {
+		t.Fatalf("expected valid review by 苏宁 on B inbox, got %+v", bNeedsV2[0].Review)
+	}
+
+	// B signs V2 -> 201, topic resolved & linked issue atomically done, timestamp strictly after C review.
+	time.Sleep(5 * time.Millisecond)
+	_, accRaw := h.call(h.cookieB, http.MethodPost, "/api/collab/topics/"+wr.TopicID+"/accept", map[string]any{
+		"requestId": "acc-b-v2", "candidateId": v2ID, "stage": "business_accepted",
+	}, http.StatusCreated)
+	var accReceipt domain.AcceptanceReceipt
+	_ = json.Unmarshal(accRaw, &accReceipt)
+	if !accReceipt.CreatedAt.After(revResp.Review.CreatedAt) {
+		t.Fatalf("expected B signoff (%v) strictly after C review (%v)", accReceipt.CreatedAt, revResp.Review.CreatedAt)
+	}
+	topDone, _, _ := h.store.GetCollabTopic(wr.TopicID)
+	issDone, _ := h.store.Issue(wr.IssueID)
+	if topDone.Status != "resolved" || issDone.Status != "done" {
+		t.Fatalf("expected atomic resolved+done, got topic=%s issue=%s", topDone.Status, issDone.Status)
+	}
+	// Replay B signoff -> 200.
+	h.call(h.cookieB, http.MethodPost, "/api/collab/topics/"+wr.TopicID+"/accept", map[string]any{
+		"requestId": "acc-b-v2", "candidateId": v2ID, "stage": "business_accepted",
+	}, http.StatusOK)
+
+	// --- Invalidation & Feature Flag checks ---
+	makeReviewedTopic := func(tag string) (string, string) {
+		_, r := h.call(h.cookieB, http.MethodPost, "/api/collab/work-requests", map[string]any{
+			"requestId":      "wr-inv-" + tag,
+			"projectId":      h.proj.ID,
+			"repositoryId":   h.repoObj.ID,
+			"title":          "失效测试-" + tag,
+			"description":    "导出文件测试 " + tag,
+			"assigneeUserId": h.userA.ID,
+			"reviewerUserId": h.userC.ID,
+			"signerUserId":   h.userB.ID,
+		}, http.StatusCreated)
+		var out struct {
+			TopicID string `json:"topicId"`
+		}
+		_ = json.Unmarshal(r, &out)
+		cid := h.postVerifiedCandidate(out.TopicID, h.cookieA, "cand-"+tag, "result.csv", v2CSV, "ccc3333", 1)
+		h.call(h.cookieC, http.MethodPost, "/api/collab/topics/"+out.TopicID+"/reviews", map[string]any{
+			"requestId": "rev-" + tag, "candidateId": cid, "decision": "approved",
+		}, http.StatusCreated)
+		return out.TopicID, cid
+	}
+
+	// 1. Doc/ContextVersion change invalidates review while preserving history.
+	tDoc, cDoc := makeReviewedTopic("doc")
+	h.call(h.cookieB, http.MethodPut, "/api/collab/topics/"+tDoc, map[string]any{
+		"docMarkdown": "新增一条新口径要求",
+	}, http.StatusOK)
+	_, errDoc := h.call(h.cookieB, http.MethodPost, "/api/collab/topics/"+tDoc+"/accept", map[string]any{
+		"requestId": "acc-inv-doc", "candidateId": cDoc, "stage": "business_accepted",
+	}, http.StatusConflict)
+	if !bytes.Contains(errDoc, []byte("candidate_stale")) && !bytes.Contains(errDoc, []byte("review_invalidated")) {
+		t.Fatalf("expected stale/invalidated conflict after doc change, got %s", string(errDoc))
+	}
+	revsDoc, _ := h.store.ListCollabTopicReviews(tDoc)
+	if len(revsDoc) != 1 {
+		t.Fatalf("expected historical review row preserved after invalidation, got %d", len(revsDoc))
+	}
+
+	// 2. Reviewer change invalidates previous review.
+	tRev, cRev := makeReviewedTopic("revchg")
+	h.call(h.cookieB, http.MethodPut, "/api/collab/topics/"+tRev, map[string]any{
+		"reviewerUserId": h.userA.ID,
+	}, http.StatusOK)
+	_, errRev := h.call(h.cookieB, http.MethodPost, "/api/collab/topics/"+tRev+"/accept", map[string]any{
+		"requestId": "acc-inv-rev", "candidateId": cRev, "stage": "business_accepted",
+	}, http.StatusConflict)
+	if !bytes.Contains(errRev, []byte("review_invalidated")) {
+		t.Fatalf("expected review_invalidated after reviewer change, got %s", string(errRev))
+	}
+
+	// 3. Staged rollout flag WEBUDDY_FORMAL_REVIEW_CREATE=0 blocks NEW reviewer-gated creation
+	//    while existing in-progress reviewer-gated topics still strictly enforce review before signoff.
+	_, rInProg := h.call(h.cookieB, http.MethodPost, "/api/collab/work-requests", map[string]any{
+		"requestId":      "wr-flag-inprog",
+		"projectId":      h.proj.ID,
+		"repositoryId":   h.repoObj.ID,
+		"title":          "灰度前已发起任务",
+		"description":    "灰度开关关闭后，在途任务仍需复核门禁",
+		"assigneeUserId": h.userA.ID,
+		"reviewerUserId": h.userC.ID,
+		"signerUserId":   h.userB.ID,
+	}, http.StatusCreated)
+	var inProg struct {
+		TopicID string `json:"topicId"`
+	}
+	_ = json.Unmarshal(rInProg, &inProg)
+	cInProg := h.postVerifiedCandidate(inProg.TopicID, h.cookieA, "cand-flag-1", "result.csv", v2CSV, "ddd4444", 1)
+
+	t.Setenv("WEBUDDY_FORMAL_REVIEW_CREATE", "0")
+	_, blockedNew := h.call(h.cookieB, http.MethodPost, "/api/collab/work-requests", map[string]any{
+		"requestId":      "wr-flag-new",
+		"projectId":      h.proj.ID,
+		"title":          "灰度关闭时新建复核任务",
+		"description":    "应被新发起灰度门控拦住",
+		"assigneeUserId": h.userA.ID,
+		"reviewerUserId": h.userC.ID,
+	}, http.StatusForbidden)
+	if !bytes.Contains(blockedNew, []byte("formal_review_disabled")) {
+		t.Fatalf("expected formal_review_disabled, got %s", string(blockedNew))
+	}
+	// Existing in-progress topic STILL requires C's review before B can sign!
+	_, blockedSign := h.call(h.cookieB, http.MethodPost, "/api/collab/topics/"+inProg.TopicID+"/accept", map[string]any{
+		"requestId": "acc-flag-inprog", "candidateId": cInProg, "stage": "business_accepted",
+	}, http.StatusConflict)
+	if !bytes.Contains(blockedSign, []byte("review_required")) {
+		t.Fatalf("in-progress topic must still require review when create flag is off, got %s", string(blockedSign))
+	}
+	t.Setenv("WEBUDDY_FORMAL_REVIEW_CREATE", "1")
+
+	// 4. Legacy topic without reviewer/signer still accepts directly (including multi-env target).
+	_, legRaw := h.call(h.cookieB, http.MethodPost, "/api/collab/topics", map[string]any{
+		"projectId":    h.proj.ID,
+		"repositoryId": h.repoObj.ID,
+		"title":        "历史两步兼容议题",
+		"docMarkdown":  "未指定复核人时直接可验收",
+	}, http.StatusCreated)
+	var leg domain.CollabTopic
+	_ = json.Unmarshal(legRaw, &leg)
+	_, legCandRaw := h.call(h.cookieA, http.MethodPost, "/api/collab/topics/"+leg.ID+"/candidates", map[string]any{
+		"requestId":          "leg-cand-1",
+		"commitOrRef":        "eee5555",
+		"targetEnv":          "local_sample",
+		"requiredTargetEnv":  "production",
+		"verificationStatus": "passed",
+		"evidenceSummary":    "legacy ok",
+	}, http.StatusCreated)
+	var legCand struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(legCandRaw, &legCand)
+	h.call(h.cookieB, http.MethodPost, "/api/collab/topics/"+leg.ID+"/accept", map[string]any{
+		"requestId": "leg-acc-local", "candidateId": legCand.ID, "stage": "business_accepted", "env": "local_sample",
+	}, http.StatusCreated)
+	topMid, _, _ := h.store.GetCollabTopic(leg.ID)
+	if topMid.Status == "resolved" {
+		t.Fatalf("multi-env legacy topic should stay active until requiredTargetEnv accepted")
+	}
+	h.call(h.cookieB, http.MethodPost, "/api/collab/topics/"+leg.ID+"/accept", map[string]any{
+		"requestId": "leg-acc-prod", "candidateId": legCand.ID, "stage": "business_accepted", "env": "production",
+	}, http.StatusCreated)
+	topLegDone, _, _ := h.store.GetCollabTopic(leg.ID)
+	if topLegDone.Status != "resolved" {
+		t.Fatalf("expected legacy topic resolved after production env accept, got %s", topLegDone.Status)
+	}
+}
+
+func TestThreeUserPR3ConcurrentAndLateFollowUp(t *testing.T) {
+	h := newThreeUserHarness(t, [3]string{"周悦", "林溪", "苏宁"}, "零售运营", "渠道分析")
+
+	_, raw := h.call(h.cookieB, http.MethodPost, "/api/collab/work-requests", map[string]any{
+		"requestId":      "wr-pr3-coal",
+		"projectId":      h.proj.ID,
+		"repositoryId":   h.repoObj.ID,
+		"title":          "并发修改意见合并测试",
+		"description":    "测试两位同事并发提交修改意见与晚到意见",
+		"assigneeUserId": h.userA.ID,
+		"reviewerUserId": h.userC.ID,
+		"signerUserId":   h.userB.ID,
+	}, http.StatusCreated)
+	var wr struct {
+		TopicID string `json:"topicId"`
+	}
+	_ = json.Unmarshal(raw, &wr)
+
+	v1CSV := "id\nDD2019\nDD2008\nDD2031\n"
+	v1ID := h.postVerifiedCandidate(wr.TopicID, h.cookieA, "coal-v1", "result.csv", v1CSV, "aaa1111", 1)
+
+	// 1. Peer C returns V1 first -> creates 1 queued continue command.
+	_, r1 := h.call(h.cookieC, http.MethodPost, "/api/collab/topics/"+wr.TopicID+"/follow-up", map[string]any{
+		"requestId": "fu-coal-1", "candidateId": v1ID, "feedback": "剔除 DD2031",
+	}, http.StatusCreated)
+	if bytes.Contains(r1, []byte(`"coalesced":true`)) {
+		t.Fatalf("first follow-up should not be coalesced: %s", string(r1))
+	}
+
+	// 2. Peer B submits distinct valid feedback BEFORE command is claimed -> coalesced into SAME queued command!
+	_, r2 := h.call(h.cookieB, http.MethodPost, "/api/collab/topics/"+wr.TopicID+"/follow-up", map[string]any{
+		"requestId": "fu-coal-2", "candidateId": v1ID, "feedback": "同时确认文件头保持小写 id",
+	}, http.StatusCreated)
+	var resp2 struct {
+		Coalesced    bool                 `json:"coalesced"`
+		LateFeedback bool                 `json:"lateFeedback"`
+		Command      domain.CollabCommand `json:"command"`
+	}
+	_ = json.Unmarshal(r2, &resp2)
+	if !resp2.Coalesced || resp2.LateFeedback {
+		t.Fatalf("expected coalesced=true lateFeedback=false, got %s", string(r2))
+	}
+	if !strings.Contains(resp2.Command.PayloadMarkdown, "剔除 DD2031") || !strings.Contains(resp2.Command.PayloadMarkdown, "文件头保持小写 id") {
+		t.Fatalf("coalesced command missing combined feedbacks: %s", resp2.Command.PayloadMarkdown)
+	}
+	cmds, _ := h.store.ListCollabCommandsByFilter(wr.TopicID, nil, "continue", 0, 20)
+	if len(cmds) != 1 {
+		t.Fatalf("expected strictly 1 continue command after coalescing 2 peer feedbacks, got %d", len(cmds))
+	}
+	// Idempotent replay of coalesced request -> 200 replay=true.
+	_, r2Rep := h.call(h.cookieB, http.MethodPost, "/api/collab/topics/"+wr.TopicID+"/follow-up", map[string]any{
+		"requestId": "fu-coal-2", "candidateId": v1ID, "feedback": "同时确认文件头保持小写 id",
+	}, http.StatusOK)
+	if !bytes.Contains(r2Rep, []byte(`"replay":true`)) {
+		t.Fatalf("expected replay=true on duplicate coalesced request, got %s", string(r2Rep))
+	}
+
+	// 3. Simulate Companion claiming the continue command (round 2 started).
+	cmds[0].Status = "claimed"
+	_, _ = h.store.UpdateCollabCommand(cmds[0])
+
+	// Late peer feedback arrives after round 2 already started -> preserved as pendingNextRound, NO second command!
+	_, r3 := h.call(h.cookieB, http.MethodPost, "/api/collab/topics/"+wr.TopicID+"/follow-up", map[string]any{
+		"requestId": "fu-late-3", "candidateId": v1ID, "feedback": "顺便补一行汇总备注",
+	}, http.StatusCreated)
+	var resp3 struct {
+		LateFeedback     bool `json:"lateFeedback"`
+		PendingNextRound bool `json:"pendingNextRound"`
+	}
+	_ = json.Unmarshal(r3, &resp3)
+	if !resp3.LateFeedback || !resp3.PendingNextRound {
+		t.Fatalf("expected lateFeedback=true & pendingNextRound=true, got %s", string(r3))
+	}
+	cmdsAfterLate, _ := h.store.ListCollabCommandsByFilter(wr.TopicID, nil, "continue", 0, 20)
+	if len(cmdsAfterLate) != 1 {
+		t.Fatalf("late feedback must NOT create a duplicate rework command, got %d", len(cmdsAfterLate))
+	}
+	// Detail workSummary reports lateFeedbackCount >= 1.
+	_, detRaw := h.call(h.cookieB, http.MethodGet, "/api/collab/topics/"+wr.TopicID, nil, http.StatusOK)
+	var det struct {
+		WorkSummary *CollabWorkSummary `json:"workSummary"`
+	}
+	_ = json.Unmarshal(detRaw, &det)
+	if det.WorkSummary == nil || det.WorkSummary.LateFeedbackCount != 1 {
+		t.Fatalf("expected lateFeedbackCount=1 on workSummary, got %+v", det.WorkSummary)
+	}
+
+	// 4. Concurrent POST /accept (B) vs POST /follow-up (C) on reviewed V2 -> strictly 1 succeeds (201) and 1 conflicts (409).
+	cmdsAfterLate[0].Status = "applied"
+	_, _ = h.store.UpdateCollabCommand(cmdsAfterLate[0])
+	if top, ok, _ := h.store.GetCollabTopic(wr.TopicID); ok {
+		top.ActiveRound = 2
+		_ = h.store.SaveCollabTopicMetadata(top)
+	}
+	v2ID := h.postVerifiedCandidate(wr.TopicID, h.cookieA, "coal-v2", "result.csv", "id\nDD2019\nDD2008\n", "bbb2222", 2)
+	h.call(h.cookieC, http.MethodPost, "/api/collab/topics/"+wr.TopicID+"/reviews", map[string]any{
+		"requestId": "rev-race-v2", "candidateId": v2ID, "decision": "approved",
+	}, http.StatusCreated)
+
+	var accCode, fuCode int
+	var wg sync.WaitGroup
+	ready := make(chan struct{})
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		<-ready
+		w, _ := h.call(h.cookieB, http.MethodPost, "/api/collab/topics/"+wr.TopicID+"/accept", map[string]any{
+			"requestId": "race-acc-v2", "candidateId": v2ID, "stage": "business_accepted",
+		}, 0)
+		accCode = w.Code
+	}()
+	go func() {
+		defer wg.Done()
+		<-ready
+		w, _ := h.call(h.cookieC, http.MethodPost, "/api/collab/topics/"+wr.TopicID+"/follow-up", map[string]any{
+			"requestId": "race-fu-v2", "candidateId": v2ID, "feedback": "并发退回",
+		}, 0)
+		fuCode = w.Code
+	}()
+	close(ready)
+	wg.Wait()
+	if !((accCode == http.StatusCreated && fuCode == http.StatusConflict) || (accCode == http.StatusConflict && fuCode == http.StatusCreated)) {
+		t.Fatalf("expected strictly one 201 and one 409 under concurrent accept vs follow-up, got accept=%d followUp=%d", accCode, fuCode)
 	}
 }

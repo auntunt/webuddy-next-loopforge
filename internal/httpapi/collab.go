@@ -529,9 +529,38 @@ func (h *collabHandlers) saveTopic(c *gin.Context) {
 				return &deliveryError{status: 409, message: "文档版本已更新，请刷新后再保存", code: "topic_conflict", current: &fresh}
 			}
 			prevTitle, prevDoc, prevCriteria, prevVerify := fresh.Title, fresh.DocMarkdown, fresh.AcceptanceCriteria, fresh.VerifyCmd
+			prevStatus := fresh.Status
 			prevTopic := domain.CollabTopic{Title: prevTitle, DocMarkdown: prevDoc, AcceptanceCriteria: prevCriteria, VerifyCmd: prevVerify}
 			if err := apply(&fresh); err != nil {
 				return err
+			}
+			if in.ReviewerUserID != nil && *in.ReviewerUserID != fresh.ReviewerUserID {
+				if *in.ReviewerUserID > 0 && !userCanAccessProjectMemberInStore(tx, fresh.ProjectID, *in.ReviewerUserID, false) {
+					return &deliveryError{status: 403, code: "forbidden", message: "指定的复核人不是该项目成员"}
+				}
+				fresh.ReviewerUserID = *in.ReviewerUserID
+				fresh.ReviewerName = lookupUserDisplayNameInStore(tx, fresh.ReviewerUserID)
+			}
+			if in.SignerUserID != nil && *in.SignerUserID != fresh.SignerUserID {
+				if *in.SignerUserID > 0 && !userCanAccessProjectMemberInStore(tx, fresh.ProjectID, *in.SignerUserID, true) {
+					return &deliveryError{status: 403, code: "forbidden", message: "指定的签收人不是该项目有写权限的成员"}
+				}
+				fresh.SignerUserID = *in.SignerUserID
+				fresh.SignerName = lookupUserDisplayNameInStore(tx, fresh.SignerUserID)
+			}
+			// Guard: cannot bypass formal review/signoff by directly PUTting status="resolved".
+			if fresh.Status == "resolved" && prevStatus != "resolved" {
+				entries, _ := tx.ListCollabEntries(fresh.ID)
+				curCand, hasCur, curStage, curAccEnv := currentDeliveryCandidateState(entries)
+				requiresFormalAccept := fresh.ReviewerUserID > 0 || fresh.SignerUserID > 0
+				if requiresFormalAccept && (!hasCur || !isCandidateFullyAccepted(curCand, curStage, curAccEnv)) {
+					return &deliveryError{
+						status:  409,
+						code:    "acceptance_required",
+						message: "请通过正式复核与签收完成本议题，不能直接将状态改为已解决",
+						current: &fresh,
+					}
+				}
 			}
 			if fresh.ContextVersion <= 0 {
 				fresh.ContextVersion = 1
