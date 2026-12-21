@@ -51,9 +51,17 @@ async function openIssueDetail(id,tab){
     if(reqSeq!==issueDetailReqSeq||!state.drawerOpen||state.selectedIssue!==issueId)return;
     const issue=detail.issue;const comments=detail.comments||[];
     const localIssue=(state.data.issues||[]).find(i=>i.id===issueId);
-    // Keep local view state, but deletion feedback must come from this fresh detail response.
-    const permissions={deletionAllowed:issue.deletionAllowed,deletionRequiresForce:issue.deletionRequiresForce,deletionBlock:issue.deletionBlock,closureAllowed:issue.closureAllowed};
-    if(localIssue){Object.assign(issue,localIssue,permissions);Object.assign(localIssue,permissions)}
+    // Keep local view state, while preserving fresh permissions, status, updatedAt, and collabSummary from detail response.
+    const freshFields={
+      deletionAllowed:issue.deletionAllowed,
+      deletionRequiresForce:issue.deletionRequiresForce,
+      deletionBlock:issue.deletionBlock,
+      closureAllowed:issue.closureAllowed,
+      status:issue.status,
+      updatedAt:issue.updatedAt,
+      collabSummary:issue.collabSummary,
+    };
+    if(localIssue){Object.assign(issue,localIssue,freshFields);Object.assign(localIssue,freshFields)}
     const task=latestIssueTask(issue);
     const runId=task?.runId||latestIssueRun(issue, task)?.id;
     const [run,deletionTaskRaw]=await Promise.all([
@@ -71,7 +79,8 @@ async function openIssueDetail(id,tab){
     const deletionTask=(deletionTaskRaw&&deletionTaskRaw.issueId===issueId)?deletionTaskRaw:null;
     state.issueDetailData={issue,comments,run,task,requirement,deletionTask};
     const health=issueRunHealth(issue),stage=issueCurrentStage(issue),needsConfirm=clarificationNeedsConfirm(issue);
-    state.issueDetailTab=tab||(issueClarifying(issueId)||needsConfirm?'clarify':((health==='attention'||health==='active'||stage.key==='waiting')?'sop':'overview'));
+    const hasCollabOnly=Boolean(typeof collabWorkSummary==='function'&&collabWorkSummary(issue)&&!run&&!task);
+    state.issueDetailTab=tab||(issueClarifying(issueId)||needsConfirm?'clarify':(hasCollabOnly?'overview':((health==='attention'||health==='active'||stage.key==='waiting')?'sop':'overview')));
     $$('#issueDetailTabs .drawer-tab').forEach(b=>b.classList.toggle('active',b.dataset.dtab===state.issueDetailTab));
     renderIssueDetailTab();
     if(issueClarifying(issueId)){
@@ -216,10 +225,12 @@ function renderIssueDetailTab(){
   const statusList=(typeof issueStatuses!=='undefined'&&Array.isArray(issueStatuses)&&issueStatuses.length)?issueStatuses:[['backlog','待规划'],['todo','待开始'],['in_progress','进行中'],['in_review','待验收'],['done','已完成'],['blocked','已阻塞'],['cancelled','已取消'],['closed','已关闭']];
   const curStatus=issue.status||'backlog';
   const stOpts=statusList.map(([v,l])=>`<option value="${escapeHTML(v)}"${curStatus===v?' selected':''}>${escapeHTML(typeof issueStatusLabel==='function'?issueStatusLabel(v):l)}</option>`).join('');
+  const cs=typeof collabWorkSummary==='function'?collabWorkSummary(issue):null;
   const linkedTopicMatch=String(issue.description||'').match(/关联协作议题：#collab:([A-Za-z0-9_-]+)/);
-  const linkedTopicID=linkedTopicMatch?linkedTopicMatch[1]:(String(issue.id||'').startsWith('iss_ct_')?String(issue.id).slice(4):'');
+  const linkedTopicID=(cs&&cs.topicId)||(linkedTopicMatch?linkedTopicMatch[1]:(String(issue.id||'').startsWith('iss_ct_')?String(issue.id).slice(4):''));
   const linkedTopicLink=linkedTopicID?` <a class="button ghost small" href="/#collab:${escapeHTML(encodeURIComponent(linkedTopicID))}" style="margin-left:6px;padding:2px 9px;font-size:11.5px;text-decoration:none">协作议题</a>`:'';
-  $('#issueDetailSubtitle').innerHTML=`<span>${escapeHTML(project?.name||'—')}</span> · <select id="issueInlinePriority" class="select" aria-label="快捷修改优先级" style="height:24px;padding:0 6px;font-size:12px;width:auto;display:inline-block">${priOpts}</select> · <select id="issueInlineStatus" class="select" aria-label="快捷修改状态" style="height:24px;padding:0 6px;font-size:12px;width:auto;display:inline-block">${stOpts}</select> · <span>更新于 ${escapeHTML(new Date(issue.updatedAt).toLocaleString())}</span> <button type="button" class="button ghost small" data-open-issue-group="${escapeHTML(issue.id)}" style="margin-left:8px;padding:2px 9px;font-size:11.5px">需求协作群</button>${linkedTopicLink}`;
+  const groupBtnLabel=cs?.groupSessionId?'进入讨论':'需求协作群';
+  $('#issueDetailSubtitle').innerHTML=`<span>${escapeHTML(project?.name||'—')}</span> · <select id="issueInlinePriority" class="select" aria-label="快捷修改优先级" style="height:24px;padding:0 6px;font-size:12px;width:auto;display:inline-block">${priOpts}</select> · <select id="issueInlineStatus" class="select" aria-label="快捷修改状态" style="height:24px;padding:0 6px;font-size:12px;width:auto;display:inline-block">${stOpts}</select> · <span>更新于 ${escapeHTML(new Date(issue.updatedAt).toLocaleString())}</span> <button type="button" class="button ghost small" data-open-issue-group="${escapeHTML(issue.id)}" style="margin-left:8px;padding:2px 9px;font-size:11.5px">${groupBtnLabel}</button>${linkedTopicLink}`;
   $('#issueDetailSubtitle').querySelector('[data-open-issue-group]')?.addEventListener('click',()=>openIssueGroupRoom(issue.id));
   const inlineSave=async(field,val)=>{
     const prev=issue[field];
@@ -658,11 +669,47 @@ function issueProgressActionsHTML(issue,run,{includeIssueActions=false}={}){
   const groups=[group('流程处理',workflowActions),group('排查记录',logActions),group('需求管理',issueActions)].filter(Boolean);
   return groups.length?`<div class="issue-action-groups">${groups.join('')}</div>`:'';
 }
+function collabArtifactDownloadsHTML(cs){
+  const versions=Array.isArray(cs?.versions)?cs.versions:[];
+  const links=[];
+  for(const ver of versions){
+    for(const a of (ver.artifacts||[])){
+      if(!a||!a.downloadUrl)continue;
+      const suffix=ver.returned?' · 已退回':(ver.accepted?' · 已签收':'');
+      links.push(`<a class="button ghost small" href="${escapeHTML(safeURL(a.downloadUrl))}" download="${escapeHTML(a.fileName||a.path||ver.versionLabel)}" data-download-version="${escapeHTML(ver.versionLabel||'')}" data-download-file="${escapeHTML(a.fileName||a.path||'')}">下载 ${escapeHTML(ver.versionLabel||'')} (${escapeHTML(a.fileName||a.path||'产物')})${suffix}</a>`);
+    }
+  }
+  return links.length?`<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">${links.join('')}</div>`:'';
+}
+function collabTablePreviewHTML(cs){
+  const art=cs?.artifact;
+  if(!art)return '';
+  const diffHtml=art.diff?.summary?`<div class="detail-desc" style="margin-bottom:8px"><b>版本变化：</b>${escapeHTML(art.diff.summary)}</div>`:'';
+  if(art.isTable&&art.table){
+    const headers=(art.table.headers||[]).map(h=>`<th style="text-align:left;padding:6px 8px;border-bottom:1px solid var(--border,#e5e7eb)">${escapeHTML(h)}</th>`).join('');
+    const rows=(art.table.rows||[]).map(r=>`<tr>${r.map(c=>`<td style="padding:5px 8px;border-bottom:1px solid var(--border,#f1f5f9)">${escapeHTML(c)}</td>`).join('')}</tr>`).join('');
+    return `${diffHtml}<div style="margin:8px 0"><div class="muted" style="font-size:12px;margin-bottom:4px">${escapeHTML(art.fileName||art.path)} · ${escapeHTML(cs.versionLabel||'')} · 共 ${art.table.totalRows} 笔${art.table.truncated?'（仅展示前部分，请下载原件查看全部）':''}</div><div style="overflow:auto;border:1px solid var(--border,#e5e7eb);border-radius:8px"><table style="width:100%;border-collapse:collapse;font-size:12.5px"><thead><tr>${headers}</tr></thead><tbody>${rows}</tbody></table></div></div>`;
+  }
+  if(art.previewText){
+    return `${diffHtml}<pre class="detail-desc" style="white-space:pre-wrap;overflow:auto;max-height:240px">${escapeHTML(art.previewText)}</pre>`;
+  }
+  return diffHtml;
+}
 function overviewPane(issue,data){
   const project=(state.data.projects||[]).find(p=>p.id===issue.projectId),workflow=(state.data.workflows||[]).find(w=>w.id===(issue.workflowId||project?.workflowId)),repo=(state.data.repositories||[]).find(r=>r.id===(issue.repositoryId||project?.defaultRepositoryId));
   // 对话工作区不是 SOP 运行：不提供运行、日志和 SOP 操作入口。
   const convo=conversationWorkspaceIssue(issue,data.run);
   const run=convo?null:data.run,out=issueOutcome(issue),stage=issueCurrentStage(issue),task=data.task;
+  const cs=typeof collabWorkSummary==='function'?collabWorkSummary(issue):null;
+  if(cs&&!run&&!task&&!convo){
+    const collabLink=`<a class="button primary small" href="/#collab:${escapeHTML(encodeURIComponent(cs.topicId))}" style="text-decoration:none">查看协作详情</a>`;
+    const dlLinks=collabArtifactDownloadsHTML(cs);
+    const toneClass=cs.state==='completed'?'closed':(['waiting_review','waiting_signoff','waiting_takeover','needs_reply'].includes(cs.state)?'waiting':(['failed','stop_unconfirmed','needs_reverify'].includes(cs.state)?'attention':'active'));
+    const banner=`<div class="issue-outcome ${toneClass}" data-collab-overview="true" data-collab-state="${escapeHTML(cs.state)}"><b>${escapeHTML(cs.stateLabel||out.title)}</b><p>${escapeHTML(collabSummaryOutcomeBody(cs))}</p><div class="issue-outcome-actions">${collabLink}</div>${dlLinks}</div>`;
+    const execTarget=cs.executionTarget?[cs.executionTarget.deviceName,cs.executionTarget.repoName,cs.executionTarget.branch].filter(Boolean).join(' · '):'—';
+    const facts=`<div class="detail-grid">${drawerFact('当前阶段',escapeHTML(cs.stateLabel||'—'))}${drawerFact('下一步负责人',escapeHTML(cs.nextActor||(cs.state==='completed'?'已完成':'—')))}${drawerFact('执行人',escapeHTML(cs.assigneeName||issueAssigneeName(issue)||'未指定'))}${drawerFact('复核人',escapeHTML(cs.reviewerName||'未指定'))}${drawerFact('签收人',escapeHTML(cs.signerName||'未指定'))}${drawerFact('执行目标',escapeHTML(execTarget))}${drawerFact('代码仓库',escapeHTML(repo?.name||cs.executionTarget?.repoName||'未绑定'))}${drawerFact('版本进度',`${cs.versionLabel?escapeHTML(cs.versionLabel)+' · ':''}${cs.state==='completed'?100:(cs.progressPct||0)}%`)}</div>`;
+    return `<div class="detail-section">${banner}${facts}${collabTablePreviewHTML(cs)}${issue.description?`<div class="detail-desc" style="margin-top:12px">${escapeHTML(issue.description)}</div>`:''}</div>`;
+  }
   const waitingId=run&&waitingNodeId(run);
   const isRunning=(run&&['queued','running','waiting'].includes(run.status))||(task&&['queued','dispatched','running'].includes(task.status));
   let actions='';
@@ -992,6 +1039,17 @@ function sopPane(issue,data){
 }
 function artifactsPane(data){
   const run=data.run;
+  const cs=data.issue&&typeof collabWorkSummary==='function'?collabWorkSummary(data.issue):null;
+  if((!run||!run.artifacts?.length)&&cs&&(cs.artifact||(Array.isArray(cs.versions)&&cs.versions.length))){
+    const preview=collabTablePreviewHTML(cs);
+    const downloads=collabArtifactDownloadsHTML(cs);
+    const verRows=(cs.versions||[]).map(v=>{
+      const statusText=v.accepted?'已签收':(v.returned?'已退回':(v.isCurrent?'当前版本':'历史版本'));
+      const arts=(v.artifacts||[]).map(a=>`${a.fileName||a.path}${a.sha256?` (${a.sha256.slice(0,10)}…)`:''}`).join('、')||'—';
+      return `<div class="node-progress-row"><span class="node-name">${escapeHTML(v.versionLabel||'版本')}</span><span class="pill">${escapeHTML(statusText)}</span><div style="flex:1"></div><span class="muted" style="font-size:12px">${escapeHTML(arts)}</span></div>`;
+    }).join('');
+    return `<div class="detail-section" data-collab-artifacts="true"><h3>协作交付产物<span class="sub">${escapeHTML(cs.versionLabel||'最新版本')} · ${escapeHTML(cs.stateLabel||'')}</span></h3>${preview}${downloads}${verRows?`<div style="margin-top:12px">${verRows}</div>`:''}</div>`;
+  }
   if((!run||!run.artifacts?.length)&&data.issue&&conversationWorkspaceIssue(data.issue,run))return '<div class="detail-empty">对话需求在会话里直接改代码，不产出 SOP 节点产物。<br>改动见「代码交付」，过程见会话记录。</div>';
   if(!run||!run.artifacts?.length)return '<div class="detail-empty">该需求尚未产生交付物。执行 SOP 后，节点按产物契约冻结不可变快照。</div>';
   const grouped={};run.artifacts.forEach(a=>{(grouped[a.nodeId]=grouped[a.nodeId]||[]).push(a)});
@@ -1053,6 +1111,20 @@ function nodesInExecutionOrder(wf){
 }
 function acceptancePane(issue,data){
   const run=data.run;
+  const cs=typeof collabWorkSummary==='function'?collabWorkSummary(issue):null;
+  if(!run&&cs){
+    const rev=cs.review;
+    const rcpt=cs.receipt;
+    const revStatus=rev?(rev.valid?'复核通过':(rev.status==='invalidated'?'复核已失效':(rev.status==='returned'?'已退回重做':'待复核'))):(cs.reviewerName?'待复核':'未配置独立复核');
+    const revDetail=rev
+      ? `${rev.reviewerName||cs.reviewerName||'复核人'} · ${revStatus}${rev.versionLabel?` · ${rev.versionLabel}`:''}${rev.reviewedAt?` · ${new Date(rev.reviewedAt).toLocaleString()}`:''}${rev.invalidReason?` · ${rev.invalidReason}`:''}${rev.note?` · ${rev.note}`:''}`
+      : (cs.reviewerName?`待 ${cs.reviewerName} 复核`:'当前事项未配置独立复核人');
+    const signStatus=rcpt?'已签收':(cs.state==='completed'?'已完成':'待签收');
+    const signDetail=rcpt
+      ? `${rcpt.acceptedBy||cs.signerName||'签收人'} · 已签收 ${rcpt.versionLabel||cs.versionLabel||''}${rcpt.env?` (${rcpt.env})`:''}${rcpt.acceptedAt?` · ${new Date(rcpt.acceptedAt).toLocaleString()}`:''}${rcpt.note?` · ${rcpt.note}`:''}`
+      : (cs.signerName?`待 ${cs.signerName} 签收`:'等待业务签收');
+    return `<div class="detail-section" data-collab-acceptance="true"><h3>协作复核与业务签收<span class="sub">${escapeHTML(cs.stateLabel||'')}</span></h3><div class="node-progress-row"><span class="node-name">正式复核</span><span class="pill">${escapeHTML(revStatus)}</span><div style="flex:1"></div><span class="muted" style="font-size:12px">${escapeHTML(revDetail)}</span></div><div class="node-progress-row"><span class="node-name">业务签收</span><span class="pill">${escapeHTML(signStatus)}</span><div style="flex:1"></div><span class="muted" style="font-size:12px">${escapeHTML(signDetail)}</span></div><div style="margin-top:10px"><a class="button ghost small" href="/#collab:${escapeHTML(encodeURIComponent(cs.topicId))}" style="text-decoration:none">打开协作详情 →</a></div></div>`;
+  }
   if(conversationWorkspaceIssue(issue,run)){
     const mrs=deliveryMRButtons(issue);
     return `<div class="detail-section"><h3>验收方式<span class="sub">对话需求没有 SOP 验收门禁</span></h3><div class="detail-desc">${mrs?'在 MR 里评审，合入默认分支后需求自动完成。':String(issue.status||'').toLowerCase()==='in_review'?'改动已直推到共享分支，确认没问题后关闭需求即完成验收。':'在对话里提交 MR 后，评审合入即完成验收。'}</div>${mrs?`<div class="issue-outcome-actions">${mrs}</div>`:''}</div>`;

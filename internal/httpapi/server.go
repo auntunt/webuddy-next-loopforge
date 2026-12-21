@@ -331,6 +331,7 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 	kbSvc := webuddykb.NewService()
 	crSvc.SetGraphProvider(kbSvc)
 	knowSvc := knowledge.NewService(d.repo, randomID)
+	collabH := &collabHandlers{deps: d, knowSvc: knowSvc, codeKB: kbSvc}
 	api := &Server{
 		deps:            d,
 		notifications:   &notificationHandlers{deps: d, service: notifications},
@@ -345,9 +346,9 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 		mcp:             &mcpHandlers{deps: d},
 		market:          &marketHandlers{deps: d},
 		skillhub:        &skillhubHandlers{deps: d, client: newSkillhubClientFromEnv()},
-		issues:          &issuesHandlers{deps: d, tasks: tasks, stream: stream},
+		issues:          &issuesHandlers{deps: d, tasks: tasks, stream: stream, collab: collabH},
 		tasks:           tasks,
-		collab:          &collabHandlers{deps: d, knowSvc: knowSvc, codeKB: kbSvc},
+		collab:          collabH,
 		runs:            &runsHandlers{deps: d, runnerControls: runnerControls, evalJobs: newRunEvalHub()},
 		previews:        &previewsHandlers{deps: d},
 		browser:         &browserHandlers{deps: d, runnerControls: runnerControls},

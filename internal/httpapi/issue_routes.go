@@ -14,7 +14,7 @@ import (
 )
 
 func (h issuesHandlers) issueDetail(c *gin.Context, issue domain.Issue) {
-	views, err := h.issueDeletionViews([]domain.Issue{issue})
+	views, err := h.issueDeletionViewsForContext(c, []domain.Issue{issue})
 	if err != nil {
 		respond(c, err)
 		return

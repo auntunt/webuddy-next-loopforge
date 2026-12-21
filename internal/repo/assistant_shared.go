@@ -44,6 +44,34 @@ func (r *AssistantRepo) AssistantSessionByShareToken(token string) (domain.Assis
 	return item, true
 }
 
+// ListIssueGroupSessionIDsByIssues batch-loads bound issue discussion group IDs
+// from issue_group_bindings keyed by issueID.
+func (r *AssistantRepo) ListIssueGroupSessionIDsByIssues(issueIDs []string) map[string]string {
+	out := make(map[string]string)
+	clean := make([]string, 0, len(issueIDs))
+	seen := make(map[string]bool, len(issueIDs))
+	for _, id := range issueIDs {
+		id = strings.TrimSpace(id)
+		if id != "" && !seen[id] {
+			seen[id] = true
+			clean = append(clean, id)
+		}
+	}
+	if len(clean) == 0 {
+		return out
+	}
+	var bindings []issueGroupBindingRow
+	if err := r.DB.Where("issue_id IN ?", clean).Order("created_at ASC").Find(&bindings).Error; err != nil {
+		return out
+	}
+	for _, b := range bindings {
+		if _, exists := out[b.IssueID]; !exists && strings.TrimSpace(b.SessionID) != "" {
+			out[b.IssueID] = b.SessionID
+		}
+	}
+	return out
+}
+
 // FindIssueGroupSession looks up an existing group conversation bound to issueID.
 func (r *AssistantRepo) FindIssueGroupSession(projectID, issueID string) (domain.AssistantSession, bool) {
 	projectID = strings.TrimSpace(projectID)

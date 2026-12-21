@@ -114,6 +114,7 @@ type CollabWorkSummary struct {
 	IssueID          string                       `json:"issueId,omitempty"`
 	IssueKey         string                       `json:"issueKey,omitempty"`
 	TopicID          string                       `json:"topicId"`
+	GroupSessionID   string                       `json:"groupSessionId,omitempty"`
 	ProjectID        string                       `json:"projectId"`
 	ProjectName      string                       `json:"projectName,omitempty"`
 	Title            string                       `json:"title"`
@@ -1049,4 +1050,57 @@ func (h *collabHandlers) evaluateCurrentFormalReview(
 	artifacts []CollabArtifactView,
 ) *CollabFormalReviewSummary {
 	return h.evaluateFormalReviewForCandidate(t, entries, curCand, artifacts)
+}
+
+// buildCollabSummariesForIssues batch-projects authoritative CollabWorkSummary
+// records onto issues using collab_issue_bindings (and unambiguous exact
+// linked_issue_id in the same project). Never guesses by title or merges legacy
+// duplicate issues.
+func (h *collabHandlers) buildCollabSummariesForIssues(c *gin.Context, issues []domain.Issue) map[string]*CollabWorkSummary {
+	out := make(map[string]*CollabWorkSummary)
+	if h == nil || h.repo == nil || len(issues) == 0 {
+		return out
+	}
+	ids := make([]string, 0, len(issues))
+	byIssue := make(map[string]domain.Issue, len(issues))
+	for _, iss := range issues {
+		if strings.TrimSpace(iss.ID) == "" {
+			continue
+		}
+		ids = append(ids, iss.ID)
+		byIssue[iss.ID] = iss
+	}
+	if len(ids) == 0 {
+		return out
+	}
+	topicsByIssue, err := h.repo.ListCollabTopicsByLinkedIssues(ids)
+	if err != nil || len(topicsByIssue) == 0 {
+		return out
+	}
+	groupIDs := h.repo.ListIssueGroupSessionIDsByIssues(ids)
+	for iid, topic := range topicsByIssue {
+		iss, ok := byIssue[iid]
+		if !ok {
+			continue
+		}
+		if iss.ProjectID != "" && topic.ProjectID != "" && iss.ProjectID != topic.ProjectID {
+			continue
+		}
+		entries, err := h.repo.ListCollabEntries(topic.ID)
+		if err != nil {
+			continue
+		}
+		sources, _ := h.repo.ListCollabSources(topic.ID)
+		sheet, _ := h.buildUnifiedDeliverySheet(topic, entries)
+		ws := h.buildCollabWorkSummary(c, topic, entries, sources, sheet)
+		if ws.IssueID == "" {
+			ws.IssueID = iss.ID
+		}
+		if gid := groupIDs[iid]; gid != "" {
+			ws.GroupSessionID = gid
+		}
+		cp := ws
+		out[iid] = &cp
+	}
+	return out
 }

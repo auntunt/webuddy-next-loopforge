@@ -224,9 +224,31 @@ function collapseSingleSOPLane(bindings, by, runs, out){
   if(run)latest.latestRunId=run.id;
   return [latest];
 }
+function collabWorkSummary(issue){
+  const cs=issue?.collabSummary;
+  return cs&&cs.topicId?cs:null;
+}
+function collabSummaryOutcomeBody(cs){
+  if(!cs)return '';
+  const parts=[];
+  if(cs.headline)parts.push(cs.headline);
+  if(cs.review?.valid&&cs.review.reviewerName){
+    parts.push(`复核通过：${cs.review.reviewerName}${cs.review.versionLabel?`（${cs.review.versionLabel}）`:''}`);
+  }else if(cs.review?.status==='invalidated'&&cs.review.invalidReason){
+    parts.push(`复核待重做：${cs.review.invalidReason}`);
+  }
+  if(cs.receipt?.acceptedBy){
+    parts.push(`已签收：${cs.receipt.acceptedBy}${cs.receipt.versionLabel?`（${cs.receipt.versionLabel}）`:''}`);
+  }
+  if(cs.latestReturnNote&&cs.state!=='completed'){
+    parts.push(`最新退回意见：${cs.latestReturnNote}`);
+  }
+  return parts.join(' · ')||'团队协作处理中';
+}
 function issueSOPLabel(issue){
   // 对话需求没有 SOP；工作区记录清理后也不回落到建单时记下的默认 SOP。
   if(conversationWorkspaceIssue(issue))return '对话工作区';
+  if(collabWorkSummary(issue)&&!latestIssueTask(issue)&&!latestIssueRun(issue))return '团队协作';
   if(issueWithoutSOP(issue))return '不使用 SOP';
   const lanes=clientIssueLanes(issue).filter(l=>!l.orphan);
   if(lanes.length===1){
@@ -273,6 +295,13 @@ function issueRunHealth(i){
   const {task,run}=issueExecution(i);
   if(issueExecutionBlocked(i))return'closed';
   if(issueTrackerClosed(i))return'closed';
+  const cs=collabWorkSummary(i);
+  if(cs&&!run&&!task){
+    if(cs.state==='completed')return'closed';
+    if(['failed','stop_unconfirmed','needs_reverify','executor_offline'].includes(cs.state))return'attention';
+    if(cs.state==='draft')return'not_started';
+    return'active';
+  }
   if(conversationWorkspaceIssue(i,run))return deliveryLocked(i)||conversationIssueStage(i).key==='closed'?'closed':'active';
   if(run&&['queued','running','waiting'].includes(run.status))return'active';
   if(isGhostRun(run))return'active';
@@ -296,6 +325,13 @@ function currentRunNode(i){
   return {id:hit[0], nodeRun:hit[1], def:node, agent};
 }
 function issueActor(i){
+  const cs=collabWorkSummary(i);
+  if(cs&&!issueExecution(i).run&&!latestIssueTask(i)){
+    if(cs.state==='completed')return{kind:'closed',title:cs.receipt?.acceptedBy?`${cs.receipt.acceptedBy} 已签收`:'已完成',sub:cs.headline||'已完成'};
+    if(['waiting_review','waiting_signoff','waiting_takeover','needs_reply'].includes(cs.state))return{kind:'waiting',title:cs.stateLabel||'待处理',sub:cs.nextActor?`下一步：${cs.nextActor}`:(cs.headline||'')};
+    if(['failed','stop_unconfirmed','needs_reverify'].includes(cs.state))return{kind:'attention',title:cs.stateLabel||'需介入',sub:cs.headline||''};
+    return{kind:'active',title:cs.stateLabel||'执行中',sub:cs.headline||cs.nextActor||'团队协作处理中'};
+  }
   if(issueExecution(i).run?.status==='queued')return{kind:'active',title:'排队中',sub:'获得项目名额后自动启动'};
   const live=currentRunNode(i);
   const bound=(state.data.agents||[]).find(x=>x.id===i.assigneeId);
@@ -313,6 +349,14 @@ function issueOutcome(i){
   const health=issueRunHealth(i),stage=issueCurrentStage(i);
   if(issueManuallyClosed(i))return{key:'closed',short:'已关闭',title:'需求已关闭',body:'该需求已在 Webuddy 中手动关闭。如需继续修改或执行，请先重新打开。'};
   if(issueTrackerClosed(i)&&!issueMergedDelivery(i))return{key:'closed',short:'已关闭',title:gongfengIssueClosed(i)?'工蜂已关闭':'外部工作项已关闭',body:'请先在外部系统重新打开工作项，等待状态同步后再执行。'};
+  const cs=collabWorkSummary(i);
+  if(cs&&!latestIssueRun(i)&&!latestIssueTask(i)){
+    if(cs.state==='completed')return{key:'closed',short:'已完成',title:cs.headline||'已完成',body:collabSummaryOutcomeBody(cs)};
+    if(['waiting_review','waiting_signoff','waiting_takeover','needs_reply'].includes(cs.state))return{key:'waiting',short:cs.stateLabel||'待处理',title:cs.stateLabel||'待处理',body:collabSummaryOutcomeBody(cs)};
+    if(['failed','stop_unconfirmed','needs_reverify','executor_offline'].includes(cs.state))return{key:'attention',short:cs.stateLabel||'需处理',title:cs.stateLabel||'需处理',body:collabSummaryOutcomeBody(cs)};
+    if(cs.state==='draft')return{key:'idle',short:'待开始',title:cs.stateLabel||'待开始',body:cs.headline||'协作事项已创建，等待开始处理。'};
+    return{key:'active',short:cs.stateLabel||'执行中',title:cs.stateLabel||'执行中',body:collabSummaryOutcomeBody(cs)};
+  }
   if(deliveryLocked(i)){const label=deliveryLockedLabel(i);const short=label==='MR 已合入'?'已合入':label==='已合入基线'?'已合入基线':label==='关闭'?'关闭':'已交付';return{key:'closed',short,title:label,body:label==='MR 已合入'?'关联 MR 已合入默认分支。如需继续修改，请用重新触发再开一条 SOP。':label==='已合入基线'?'关联 MR 已合入集成分支，尚未进默认分支。如需继续修改，请用重新触发再开一条 SOP。':label==='关闭'?'需求已关闭。如需继续修改或执行，请用重新触发再开一条 SOP。':'SOP 已全部通过。如需继续修改，请用重新触发再开一条 SOP。'};}
   if(String(i?.deliveryState||'').toLowerCase()==='patch_ready')return{key:'active',short:'补丁待交付',title:'补丁待交付',body:'本地/压缩包 SOP 已生成可审查改动，请在代码审查人工签收后导出 Patch 完成交付。'};
   if((i.status||'')==='done')return{key:'closed',short:stage.label==='交付闭环'?'已交付':'已完成',title:stage.label==='交付闭环'?'交付闭环':'需求已完成',body:stage.label==='交付闭环'?'SOP 已全部通过。如需继续修改，请先重新打开后再触发新的 SOP。':'需求已完成。'};
@@ -465,6 +509,12 @@ function triggerSOPButton(issue,{ghost=false,cls='button primary small',text='�
 function issueActionButtons(i){
   const {task,run}=issueExecution(i),stage=issueCurrentStage(i),health=issueRunHealth(i);
   const more=`<button type="button" class="issue-act-more" data-issue-menu="${escapeHTML(i.id)}" title="更多操作" aria-label="更多操作"><svg class="agent-icon harness-icon" data-icon="more-horizontal" width="16" height="16" aria-hidden="true" focusable="false"></svg></button>`;
+  const cs=collabWorkSummary(i);
+  if(cs&&!run&&!task){
+    const label=cs.state==='completed'?'查看结果':(cs.forMe?(cs.primaryAction||'去处理'):'查看');
+    const cls=cs.forMe&&cs.state!=='completed'?'issue-act primary':'issue-act';
+    return `<button type="button" class="${cls}" data-open-issue="${escapeHTML(i.id)}" data-dtab="overview">${escapeHTML(label)}</button>${more}`;
+  }
   // 对话工作区没有节点，查看打开需求详情里的对话交付，而不是空的运行页。
   if(conversationWorkspaceIssue(i,run))return `<button type="button" class="issue-act" data-open-issue="${escapeHTML(i.id)}" data-dtab="sop">查看</button>${more}`;
   if(issueManuallyClosed(i)||deliveryLocked(i)||issueTrackerClosed(i))return `${run?`<button type="button" class="issue-act" data-view-run="${escapeHTML(run.id)}">查看</button>`:''}${more}`;
@@ -645,6 +695,14 @@ function issueCurrentStage(i){
   if(issueManuallyClosed(i))return{key:'closed',label:'已关闭',hint:'需求已手动关闭，重新打开后才可再次触发 SOP'};
   if(issueTrackerClosed(i)&&!issueMergedDelivery(i))return{key:'closed',label:gongfengIssueClosed(i)?'工蜂已关闭':'已关闭',hint:'外部工作项已关闭'};
   if(deliveryLocked(i))return{key:'closed',label:deliveryLockedLabel(i),hint:'重新打开后才可再次触发 SOP'};
+  const cs=collabWorkSummary(i);
+  if(cs&&!run&&!task){
+    if(cs.state==='completed')return{key:'closed',label:'已完成',hint:cs.headline||'已完成'};
+    if(['waiting_review','waiting_signoff','waiting_takeover','needs_reply'].includes(cs.state))return{key:'waiting',label:cs.stateLabel||'待处理',hint:cs.headline||''};
+    if(['failed','stop_unconfirmed','needs_reverify','executor_offline'].includes(cs.state))return{key:'attention',label:cs.stateLabel||'需处理',hint:cs.headline||''};
+    if(cs.state==='draft')return{key:'not_started',label:cs.stateLabel||'待开始',hint:cs.headline||'尚未开始'};
+    return{key:'active',label:cs.stateLabel||'执行中',hint:cs.headline||'团队协作处理中'};
+  }
   if(conversationWorkspaceIssue(i,run))return conversationIssueStage(i);
   if(!run){
     if(issueClarifying(i.id))return{key:'active',label:'澄清分析中',hint:'关闭网页也不会中断，完成后可回来查看'};

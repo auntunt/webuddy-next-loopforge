@@ -197,10 +197,40 @@ function renderIssues(){
 }
 
 let clarifyPoll=null;
+let collabIssuesPoll=null;
+let collabIssuesSSEBound=false;
+let collabIssuesSSEDebounce=null;
+function bindCollabIssuesLiveSync(){
+  if(collabIssuesSSEBound||typeof window==='undefined')return;
+  collabIssuesSSEBound=true;
+  window.addEventListener('webuddy:sse-event',ev=>{
+    const type=ev?.detail?.type||'';
+    if(type!=='collab_changed'&&type!=='issue_changed')return;
+    const issuesActive=$('#issuesView')?.classList.contains('active');
+    if(!issuesActive&&!state.drawerOpen)return;
+    if(collabIssuesSSEDebounce)clearTimeout(collabIssuesSSEDebounce);
+    collabIssuesSSEDebounce=setTimeout(()=>{
+      collabIssuesSSEDebounce=null;
+      refreshIssues();
+    },220);
+  });
+}
 function watchClarifyingIssues(){
+  bindCollabIssuesLiveSync();
   const busy=(state.data.issues||[]).some(i=>i.clarification?.status==='analyzing')||issueClarifyJobs.size>0;
   if(busy&&!clarifyPoll)clarifyPoll=setInterval(()=>{if(!document.hidden)refreshIssues()},4000);
   if(!busy&&clarifyPoll){clearInterval(clarifyPoll);clarifyPoll=null}
+  const hasActiveCollab=(state.data.issues||[]).some(i=>i?.collabSummary&&i.collabSummary.state!=='completed');
+  const shouldPollCollab=hasActiveCollab&&(Boolean($('#issuesView')?.classList.contains('active'))||Boolean(state.drawerOpen));
+  if(shouldPollCollab&&!collabIssuesPoll){
+    collabIssuesPoll=setInterval(()=>{
+      if(document.hidden)return;
+      const activeNow=Boolean($('#issuesView')?.classList.contains('active'))||Boolean(state.drawerOpen);
+      if(!activeNow){clearInterval(collabIssuesPoll);collabIssuesPoll=null;return}
+      refreshIssues();
+    },2500);
+  }
+  if(!shouldPollCollab&&collabIssuesPoll){clearInterval(collabIssuesPoll);collabIssuesPoll=null}
 }
 
 function issueKanbanCard(i){
@@ -336,6 +366,9 @@ function issueWaitingToExecute(i){
 }
 function issueFinished(i){
   if(!i)return false;
+  if(typeof collabWorkSummary==='function'&&collabWorkSummary(i)&&!latestIssueRun(i)&&!latestIssueTask(i)){
+    return collabWorkSummary(i).state==='completed';
+  }
   if(issueMergedDelivery(i))return true;
   if(issueManuallyClosed(i)||issueTrackerClosed(i))return false;
   if(deliveryLocked(i))return deliveryLockedLabel(i)!=='关闭';
@@ -401,10 +434,15 @@ function issueTitleMarkup(title){
   return `${pills}<b title="${escapeHTML(title||'')}">${escapeHTML(rest)}</b>`;
 }
 function issueListProgress(i,run,w){
+  const cs=typeof collabWorkSummary==='function'?collabWorkSummary(i):null;
+  if(cs&&!run){
+    const pct=cs.state==='completed'?100:Math.max(0,Math.min(100,Number(cs.progressPct)||0));
+    return {done:cs.state==='completed'?1:0,total:1,pct,collab:true,label:cs.stateLabel||(cs.state==='completed'?'已完成':'进行中'),headline:cs.headline||''};
+  }
   const raw=run?runProgress(run):{done:0,total:w?.nodes?.length||0,pct:0};
   const forgedClose=deliveryLocked(i)&&String(i?.deliveryMrState||'').toLowerCase()==='closed'&&!deliveryMRLinked(i);
-  if((deliveryLocked(i)&&!forgedClose)||gongfengIssueClosed(i)||run?.status==='succeeded'){
-    const total=raw.total||w?.nodes?.length||Object.keys(run?.nodes||{}).length||raw.done||0;
+  if((deliveryLocked(i)&&!forgedClose)||gongfengIssueClosed(i)||run?.status==='succeeded'||(!run&&(i?.status||'')==='done')){
+    const total=raw.total||w?.nodes?.length||Object.keys(run?.nodes||{}).length||raw.done||1;
     return {done:total||raw.done,total:total||raw.done,pct:100};
   }
   return raw;
@@ -418,9 +456,13 @@ function issueRow(i){
   const needsConfirm=clarificationNeedsConfirm(i);
   let progressText=`${progress.pct}%`;
   let progressCls='';
-  let progressTitle=`${progress.done}/${progress.total||0} 节点`;
+  let progressTitle=progress.collab?(progress.headline||progress.label):`${progress.done}/${progress.total||0} 节点`;
   let trackWidth=progress.pct;
-  if(convo){
+  if(progress.collab){
+    progressText=progress.pct>=100?'100%':`${progress.pct}%`;
+    progressCls=progress.pct>=100?' done':'';
+    trackWidth=progress.pct;
+  }else if(convo){
     progressText=convo.text;
     progressCls=convo.done?' done':convo.ended?' ended':'';
     trackWidth=convo.width;
@@ -444,8 +486,75 @@ function issueRow(i){
   return `<div class="issue-table-row${rowTone}" role="row" data-id="${escapeHTML(i.id)}">${state.issueSelectionMode?`<div class="issue-select-cell">${issueSelectionCheckbox(i)}</div>`:''}<div class="issue-key-cell" title="${escapeHTML(String(issueKeyLabel(i)||''))}">${issueKeyMarkup(i)}</div><div class="issue-title-cell">${issueTitleMarkup(i.title)}</div><div class="issue-source-cell">${issueSourceMarkup(i)}</div><div class="issue-assignee-cell" title="${escapeHTML(owner)}">${issueOwnerAvatar(i)}<span class="issue-assignee-name">${escapeHTML(owner)}</span></div><div class="issue-repository-cell" title="${escapeHTML(issueRepos.map(r=>r.name).join('、')||'未绑定')} · ${escapeHTML(i.baseBranch||repo?.defaultBranch||'')}">${escapeHTML(repoLabel)}</div><div class="issue-priority-cell">${issuePriorityMarkup(pri)}</div><div class="issue-workflow-cell" title="${escapeHTML(sop)}">${escapeHTML(sop)}${laneDots}</div><div class="issue-stage-cell ${stage.key}" title="${escapeHTML(stage.hint)}">${issueStageBadge(stage)}</div><div class="issue-progress-cell${progressCls}" title="${escapeHTML(progressTitle)}"><b>${escapeHTML(progressText)}</b><span class="issue-progress-track"><i style="width:${trackWidth}%"></i></span></div><div class="issue-actions-cell">${issueActionButtons(i)}</div></div>`;
 }
 
+function mergeIssuesMonotonic(prevIssues, nextIssues){
+  if(!Array.isArray(nextIssues))return Array.isArray(prevIssues)?prevIssues:[];
+  const prevById=new Map((prevIssues||[]).map(x=>[x.id,x]));
+  return nextIssues.map(next=>{
+    const prev=prevById.get(next.id);
+    const pcs=prev?.collabSummary,ncs=next?.collabSummary;
+    if(pcs&&ncs&&pcs.topicId===ncs.topicId){
+      const pTs=Date.parse(pcs.topicUpdatedAt||'')||0;
+      const nTs=Date.parse(ncs.topicUpdatedAt||'')||0;
+      const staleCompleted=pcs.state==='completed'&&ncs.state!=='completed'&&(Number(ncs.round||0)<=Number(pcs.round||0))&&(nTs<=pTs);
+      const staleTimestamp=pTs>0&&nTs>0&&nTs<pTs;
+      if(staleCompleted||staleTimestamp){
+        return {...next,status:pcs.state==='completed'?'done':next.status,collabSummary:pcs};
+      }
+    }
+    return next;
+  });
+}
 let refreshIssuesPending=null;
-async function refreshIssues(options){const syncMr=Boolean(options&&typeof options==='object'&&options.syncMr===true);if(refreshIssuesPending&&!syncMr)return refreshIssuesPending;const run=(async()=>{try{const opt={silent:true};const issuesPath=syncMr?'/api/issues?syncMr=1':'/api/issues';const [issues,tasks,runs]=await Promise.all([api(issuesPath,opt),api('/api/tasks',opt),api('/api/runs',opt)]);state.data.issues=issues;state.data.tasks=tasks;state.data.runs=runs;updateApprovalBadge();renderIssues();if(state.drawerOpen&&state.issueDetailData?.issue?.id){const curId=state.issueDetailData.issue.id,updatedIssue=issues.find(i=>i.id===curId);if(updatedIssue){const curTask=latestIssueTask(updatedIssue),curRunId=curTask?.runId||latestIssueRun(updatedIssue,curTask)?.id,curRun=curRunId?(runs||[]).find(r=>r.id===curRunId):null;const keepClarifyStream=state.issueDetailTab==='clarify'&&(state.issueDetailData.issue.clarification?.status||'')==='analyzing'&&(updatedIssue.clarification?.status||'')==='analyzing';state.issueDetailData.issue=updatedIssue;state.issueDetailData.task=curTask;if(curRun){const previous=state.issueDetailData.run;state.issueDetailData.run=previous?.id===curRun.id&&previous.workflowSnapshot?.nodes?.length?{...previous,...curRun,workflowSnapshot:previous.workflowSnapshot}:curRun;}try{const snap=await api(`/api/issues/${encodeURIComponent(curId)}/requirement`,opt);if(snap)state.issueDetailData.requirement=snap}catch(e){}if(!keepClarifyStream)renderIssueDetailTab()}}}catch(e){toast(e.message)}finally{if(refreshIssuesPending===run)refreshIssuesPending=null}})();refreshIssuesPending=run;return run}
+async function refreshIssues(options){
+  const syncMr=Boolean(options&&typeof options==='object'&&options.syncMr===true);
+  if(refreshIssuesPending&&!syncMr)return refreshIssuesPending;
+  const run=(async()=>{
+    try{
+      const opt={silent:true};
+      const issuesPath=syncMr?'/api/issues?syncMr=1':'/api/issues';
+      const [issuesRes,tasksRes,runsRes]=await Promise.allSettled([api(issuesPath,opt),api('/api/tasks',opt),api('/api/runs',opt)]);
+      if(issuesRes.status==='fulfilled'&&Array.isArray(issuesRes.value)){
+        state.data.issues=mergeIssuesMonotonic(state.data.issues,issuesRes.value);
+      }
+      if(tasksRes.status==='fulfilled'&&Array.isArray(tasksRes.value)){
+        state.data.tasks=tasksRes.value;
+      }
+      if(runsRes.status==='fulfilled'&&Array.isArray(runsRes.value)){
+        state.data.runs=runsRes.value;
+      }
+      if(issuesRes.status==='rejected'&&!(state.data.issues||[]).length){
+        toast(issuesRes.reason?.message||'同步需求状态失败');
+        return;
+      }
+      const issues=state.data.issues||[];
+      const runs=state.data.runs||[];
+      updateApprovalBadge();
+      renderIssues();
+      if(state.drawerOpen&&state.issueDetailData?.issue?.id){
+        const curId=state.issueDetailData.issue.id;
+        const updatedIssue=issues.find(i=>i.id===curId);
+        if(updatedIssue){
+          const curTask=latestIssueTask(updatedIssue),curRunId=curTask?.runId||latestIssueRun(updatedIssue,curTask)?.id,curRun=curRunId?(runs||[]).find(r=>r.id===curRunId):null;
+          const keepClarifyStream=state.issueDetailTab==='clarify'&&(state.issueDetailData.issue.clarification?.status||'')==='analyzing'&&(updatedIssue.clarification?.status||'')==='analyzing';
+          state.issueDetailData.issue=updatedIssue;
+          state.issueDetailData.task=curTask;
+          if(curRun){
+            const previous=state.issueDetailData.run;
+            state.issueDetailData.run=previous?.id===curRun.id&&previous.workflowSnapshot?.nodes?.length?{...previous,...curRun,workflowSnapshot:previous.workflowSnapshot}:curRun;
+          }
+          try{const snap=await api(`/api/issues/${encodeURIComponent(curId)}/requirement`,opt);if(snap)state.issueDetailData.requirement=snap}catch(e){}
+          if(!keepClarifyStream)renderIssueDetailTab();
+        }
+      }
+    }catch(e){
+      toast(e.message);
+    }finally{
+      if(refreshIssuesPending===run)refreshIssuesPending=null;
+    }
+  })();
+  refreshIssuesPending=run;
+  return run;
+}
 function fillIssueRepositories(projectId,selected){
   const f=$('#issueForm'),project=(state.data.projects||[]).find(p=>p.id===projectId),repos=(state.data.repositories||[]).filter(r=>r.projectId===projectId),box=$('#issueRepoChecks');
   if(!box)return;

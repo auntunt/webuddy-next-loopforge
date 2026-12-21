@@ -94,6 +94,32 @@ func newThreeUserHarness(t *testing.T, names [3]string, projName, altProjName st
 	h.userC, h.cookieC = h.register("fin_c", names[2])
 	h.outsider, h.cookieOut = h.register("outsider_d", "外人丁")
 
+	// Place B, A, C in one shared team tenant (leaving outsider D completely isolated).
+	teamTenantID := "tenant-three-user-team"
+	defaultTenantStore.ensureLoaded()
+	defaultTenantStore.mu.Lock()
+	nowRFC := time.Now().UTC().Format(time.RFC3339)
+	defaultTenantStore.state.Tenants[teamTenantID] = Tenant{
+		ID:      teamTenantID,
+		Name:    "协作测试团队",
+		Slug:    "three-user-team",
+		OwnerID: h.userA.ID,
+		Members: []TenantMember{
+			{UserID: h.userA.ID, Role: "owner", JoinedAt: nowRFC},
+			{UserID: h.userB.ID, Role: "member", JoinedAt: nowRFC},
+			{UserID: h.userC.ID, Role: "member", JoinedAt: nowRFC},
+		},
+		CreatedAt: nowRFC,
+		UpdatedAt: nowRFC,
+	}
+	defaultTenantStore.state.UserActiveTenant[h.userA.ID] = teamTenantID
+	defaultTenantStore.state.UserActiveTenant[h.userB.ID] = teamTenantID
+	defaultTenantStore.state.UserActiveTenant[h.userC.ID] = teamTenantID
+	defaultTenantStore.state.ProjectTenants["proj-retail"] = teamTenantID
+	defaultTenantStore.state.ProjectTenants["proj-channel"] = teamTenantID
+	_ = defaultTenantStore.saveLocked()
+	defaultTenantStore.mu.Unlock()
+
 	// Create primary project & secondary project.
 	h.proj = domain.Project{
 		ID:                  "proj-retail",
@@ -1097,5 +1123,175 @@ func TestThreeUserPR3ConcurrentAndLateFollowUp(t *testing.T) {
 	wg.Wait()
 	if !((accCode == http.StatusCreated && fuCode == http.StatusConflict) || (accCode == http.StatusConflict && fuCode == http.StatusCreated)) {
 		t.Fatalf("expected strictly one 201 and one 409 under concurrent accept vs follow-up, got accept=%d followUp=%d", accCode, fuCode)
+	}
+}
+
+func TestThreeUserPR4UnifiedIssueSummaryAndLegacyCompat(t *testing.T) {
+	h := newThreeUserHarness(t, [3]string{"周悦", "林溪", "苏宁"}, "零售运营", "渠道分析")
+
+	// 1. Create a standard work-request (1 primary issue + 1 topic).
+	_, raw := h.call(h.cookieB, http.MethodPost, "/api/collab/work-requests", map[string]any{
+		"requestId":      "wr-pr4-001",
+		"projectId":      h.proj.ID,
+		"repositoryId":   h.repoObj.ID,
+		"title":          "月度核验导出",
+		"description":    "导出已核验对账结果，苏宁复核，我签收。",
+		"assigneeUserId": h.userA.ID,
+		"reviewerUserId": h.userC.ID,
+		"signerUserId":   h.userB.ID,
+	}, http.StatusCreated)
+	var wr struct {
+		IssueID string `json:"issueId"`
+		TopicID string `json:"topicId"`
+	}
+	_ = json.Unmarshal(raw, &wr)
+
+	// Also create 1 non-collab SOP issue and 2 legacy duplicate issues to verify zero interference.
+	sopIss := domain.Issue{
+		ID:        "iss-sop-only",
+		ProjectID: h.proj.ID,
+		Number:    99,
+		Title:     "普通研发 SOP 需求",
+		Status:    "todo",
+		CreatedAt: time.Now().UTC(),
+		UpdatedAt: time.Now().UTC(),
+	}
+	leg1 := domain.Issue{
+		ID:        "iss-legacy-dup-1",
+		ProjectID: h.proj.ID,
+		Number:    100,
+		Title:     "历史重复单",
+		Status:    "todo",
+		CreatedAt: time.Now().UTC(),
+		UpdatedAt: time.Now().UTC(),
+	}
+	leg2 := domain.Issue{
+		ID:        "iss-legacy-dup-2",
+		ProjectID: h.proj.ID,
+		Number:    101,
+		Title:     "历史重复单",
+		Status:    "todo",
+		CreatedAt: time.Now().UTC(),
+		UpdatedAt: time.Now().UTC(),
+	}
+	for _, it := range []domain.Issue{sopIss, leg1, leg2} {
+		if err := h.store.PutIssue(it); err != nil {
+			t.Fatalf("PutIssue %s: %v", it.ID, err)
+		}
+	}
+
+	fetchIssueFromList := func(ck *http.Cookie, issueID string) issueDeletionView {
+		_, body := h.call(ck, http.MethodGet, "/api/issues?projectId="+h.proj.ID, nil, http.StatusOK)
+		var list []issueDeletionView
+		if err := json.Unmarshal(body, &list); err != nil {
+			t.Fatalf("decode issues list: %v", err)
+		}
+		for _, v := range list {
+			if v.ID == issueID {
+				return v
+			}
+		}
+		t.Fatalf("issue %s not found in list", issueID)
+		return issueDeletionView{}
+	}
+	fetchIssueDetail := func(ck *http.Cookie, issueID string) issueDeletionView {
+		_, body := h.call(ck, http.MethodGet, "/api/issues/"+issueID, nil, http.StatusOK)
+		var det struct {
+			Issue issueDeletionView `json:"issue"`
+		}
+		if err := json.Unmarshal(body, &det); err != nil {
+			t.Fatalf("decode issue detail: %v", err)
+		}
+		return det.Issue
+	}
+
+	// Stage 1: waiting_takeover — visible on both list and detail with exact collabSummary.
+	vList1 := fetchIssueFromList(h.cookieA, wr.IssueID)
+	vDet1 := fetchIssueDetail(h.cookieA, wr.IssueID)
+	if vList1.CollabSummary == nil || vList1.CollabSummary.State != "waiting_takeover" || !vList1.CollabSummary.ForMe || vList1.CollabSummary.TopicID != wr.TopicID {
+		t.Fatalf("unexpected list collabSummary at waiting_takeover: %+v", vList1.CollabSummary)
+	}
+	if vDet1.CollabSummary == nil || vDet1.CollabSummary.State != "waiting_takeover" || vDet1.CollabSummary.TopicID != wr.TopicID {
+		t.Fatalf("unexpected detail collabSummary at waiting_takeover: %+v", vDet1.CollabSummary)
+	}
+
+	// Non-collab SOP issue has nil CollabSummary; both legacy duplicate issues remain untouched.
+	vSop := fetchIssueFromList(h.cookieB, sopIss.ID)
+	if vSop.CollabSummary != nil {
+		t.Fatalf("non-collab SOP issue must not get collabSummary, got %+v", vSop.CollabSummary)
+	}
+	_ = fetchIssueFromList(h.cookieB, leg1.ID)
+	_ = fetchIssueFromList(h.cookieB, leg2.ID)
+
+	// Stage 2: A takes over -> V1 delivered -> C sees waiting_review (70%, 6 rows inline).
+	h.call(h.cookieA, http.MethodPost, "/api/collab/topics/"+wr.TopicID+"/accept-takeover", map[string]any{"requestId": "at-pr4"}, http.StatusCreated)
+	if cmds, err := h.store.ListCollabCommands(wr.TopicID, 20); err == nil {
+		for _, cm := range cmds {
+			cm.Status = "applied"
+			_, _ = h.store.UpdateCollabCommand(cm)
+		}
+	}
+	v1CSV := "id\nDD2019\nDD2008\nDD2031\nDD2042\nDD2026\nDD2067\n"
+	v1ID := h.postVerifiedCandidate(wr.TopicID, h.cookieA, "pr4-v1", "result.csv", v1CSV, "aaa1111", 1)
+
+	vListC := fetchIssueFromList(h.cookieC, wr.IssueID)
+	if vListC.CollabSummary == nil || vListC.CollabSummary.State != "waiting_review" || !vListC.CollabSummary.ForMe || vListC.CollabSummary.ProgressPct != 70 {
+		t.Fatalf("expected C waiting_review 70%% on /api/issues, got %+v", vListC.CollabSummary)
+	}
+	if vListC.CollabSummary.Artifact == nil || vListC.CollabSummary.Artifact.Table == nil || vListC.CollabSummary.Artifact.Table.TotalRows != 6 {
+		t.Fatalf("expected 6-row inline CSV on issue summary, got %+v", vListC.CollabSummary.Artifact)
+	}
+
+	// Stage 3: C returns V1 -> V2 delivered -> C approves V2 -> B sees waiting_signoff (85%, valid review).
+	h.call(h.cookieC, http.MethodPost, "/api/collab/topics/"+wr.TopicID+"/follow-up", map[string]any{
+		"requestId": "fu-pr4-v1", "candidateId": v1ID, "feedback": "剔除 DD2031",
+	}, http.StatusCreated)
+	if cmds, err := h.store.ListCollabCommands(wr.TopicID, 20); err == nil {
+		for _, cm := range cmds {
+			if cm.Kind == "continue" {
+				cm.Status = "applied"
+				_, _ = h.store.UpdateCollabCommand(cm)
+			}
+		}
+	}
+	if top, ok, _ := h.store.GetCollabTopic(wr.TopicID); ok {
+		top.ActiveRound = 2
+		_ = h.store.SaveCollabTopicMetadata(top)
+	}
+	v2CSV := "id\nDD2019\nDD2008\nDD2042\nDD2026\nDD2067\n"
+	v2ID := h.postVerifiedCandidate(wr.TopicID, h.cookieA, "pr4-v2", "result.csv", v2CSV, "bbb2222", 2)
+	h.call(h.cookieC, http.MethodPost, "/api/collab/topics/"+wr.TopicID+"/reviews", map[string]any{
+		"requestId": "rev-pr4-v2", "candidateId": v2ID, "decision": "approved", "note": "已核对 5 笔",
+	}, http.StatusCreated)
+
+	vDetB := fetchIssueDetail(h.cookieB, wr.IssueID)
+	if vDetB.CollabSummary == nil || vDetB.CollabSummary.State != "waiting_signoff" || !vDetB.CollabSummary.ForMe || vDetB.CollabSummary.ProgressPct != 85 {
+		t.Fatalf("expected B waiting_signoff 85%% on /api/issues/:id, got %+v", vDetB.CollabSummary)
+	}
+	if vDetB.CollabSummary.Review == nil || !vDetB.CollabSummary.Review.Valid || vDetB.CollabSummary.Review.ReviewerName != "苏宁" {
+		t.Fatalf("expected valid review by 苏宁 in issue detail, got %+v", vDetB.CollabSummary.Review)
+	}
+
+	// Stage 4: Create issue group + B signs V2 -> list & detail both show completed (100%, status=done, receipt + groupSessionId).
+	h.call(h.cookieB, http.MethodPost, "/api/issues/"+wr.IssueID+"/group-session", nil, http.StatusCreated)
+	h.call(h.cookieB, http.MethodPost, "/api/collab/topics/"+wr.TopicID+"/accept", map[string]any{
+		"requestId": "acc-pr4-v2", "candidateId": v2ID, "stage": "business_accepted",
+	}, http.StatusCreated)
+
+	vListDone := fetchIssueFromList(h.cookieB, wr.IssueID)
+	vDetDone := fetchIssueDetail(h.cookieB, wr.IssueID)
+	for name, v := range map[string]issueDeletionView{"list": vListDone, "detail": vDetDone} {
+		if v.Status != "done" {
+			t.Fatalf("%s: expected issue status=done, got %s", name, v.Status)
+		}
+		if v.CollabSummary == nil || v.CollabSummary.State != "completed" || v.CollabSummary.ProgressPct != 100 {
+			t.Fatalf("%s: expected completed 100%% collabSummary, got %+v", name, v.CollabSummary)
+		}
+		if v.CollabSummary.Receipt == nil || v.CollabSummary.Receipt.AcceptedBy != "周悦" || v.CollabSummary.Receipt.VersionLabel != "V2" {
+			t.Fatalf("%s: expected signoff receipt by 周悦 V2, got %+v", name, v.CollabSummary.Receipt)
+		}
+		if v.CollabSummary.GroupSessionID == "" {
+			t.Fatalf("%s: expected groupSessionId on collabSummary", name)
+		}
 	}
 }

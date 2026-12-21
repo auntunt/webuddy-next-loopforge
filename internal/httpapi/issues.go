@@ -32,11 +32,12 @@ type issueListPage struct {
 	HasMore bool                `json:"hasMore"`
 }
 
-// issuesHandlers 依赖 tasks（列表/详情触发任务状态同步）与 stream（发起 clarify）。
+// issuesHandlers 依赖 tasks（列表/详情触发任务状态同步）、stream（发起 clarify）与 collab（统一协作状态摘要）。
 type issuesHandlers struct {
 	*deps
 	tasks  *tasksHandlers
 	stream *streamHandlers
+	collab *collabHandlers
 }
 
 func (h issuesHandlers) importTAPD(c *gin.Context) {
@@ -173,7 +174,7 @@ func (h issuesHandlers) issues(c *gin.Context) {
 			items = scoped
 		}
 		if _, ok := c.GetQuery("limit"); !ok {
-			views, err := h.issueDeletionViews(items)
+			views, err := h.issueDeletionViewsForContext(c, items)
 			if err != nil {
 				respond(c, err)
 				return
@@ -212,7 +213,7 @@ func (h issuesHandlers) issues(c *gin.Context) {
 		if page == nil {
 			page = []domain.Issue{}
 		}
-		views, err := h.issueDeletionViews(page)
+		views, err := h.issueDeletionViewsForContext(c, page)
 		if err != nil {
 			respond(c, err)
 			return
@@ -425,7 +426,7 @@ func (h issuesHandlers) finishIssueSaveResponse(c *gin.Context, stored domain.Is
 		}
 	}
 
-	views, err := h.issueDeletionViews([]domain.Issue{stored})
+	views, err := h.issueDeletionViewsForContext(c, []domain.Issue{stored})
 	if err != nil {
 		respond(c, err)
 		return
