@@ -41,6 +41,7 @@ type collabHandlers struct {
 	knowSvc       *knowledge.Service
 	codeKB        *webuddykb.Service
 	notifications *notificationHandlers
+	router        http.Handler
 	ruleFixMu     sync.Mutex
 	ruleFixStates map[string]*deviceRuleFixScanState
 }

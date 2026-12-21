@@ -374,6 +374,9 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 	api.catalog.notifications = api.notifications
 	api.schedule.notifications = api.notifications
 	api.collab.notifications = api.notifications
+	if api.notifications != nil && api.notifications.service != nil {
+		api.notifications.service.OnFeishuEvent = api.collab.handleFeishuWSEvent
+	}
 	if syncSvc != nil {
 		e.MergeIntoBranch = syncSvc.EnsureAndMergeBranchMR
 		e.FindBranchMR = syncSvc.FindBranchMR
@@ -420,6 +423,7 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 		g.Use(basicAuth(basicUser, basicPass))
 	}
 	g.Use(d.runWriteGuard(), d.assetWriteGuard())
+	api.collab.router = g
 
 	g.GET("/api/notification-bots", api.notifications.bots)
 	g.POST("/api/notification-bots", api.notifications.bots)
@@ -432,6 +436,7 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 	g.POST("/api/notification-deliveries/:deliveryId/retry", api.notifications.retry)
 	g.POST("/api/integrations/feishu/events", api.collab.feishuEvents)
 	g.POST("/api/integrations/feishu/events/:botId", api.collab.feishuEvents)
+	g.GET("/api/integrations/feishu/status", api.notifications.feishuWSStatus)
 
 	// --- auth & users ---
 	g.GET("/api/collab/sync-state", api.collab.syncState)

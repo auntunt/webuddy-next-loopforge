@@ -107,7 +107,11 @@ func (h *notificationHandlers) bot(c *gin.Context) {
 		if !ok {
 			return
 		}
-		respond(c, h.repo.DeleteNotificationBot(bot.ID))
+		err := h.repo.DeleteNotificationBot(bot.ID)
+		if err == nil && h.service != nil {
+			h.service.SyncFeishuWS()
+		}
+		respond(c, err)
 	default:
 		c.JSON(405, gin.H{"error": "method not allowed"})
 	}
@@ -246,15 +250,17 @@ func (h *notificationHandlers) save(c *gin.Context, old *domain.NotificationBot)
 			c.JSON(400, gin.H{"error": "请登录后创建支持对话的 Bot，平台需要记录创建者的执行身份"})
 			return
 		}
-		bots, err := h.repo.InteractiveNotificationBots()
-		if err != nil {
-			respond(c, err)
-			return
-		}
-		for _, existing := range bots {
-			if existing.BotID == bot.BotID && existing.ID != bot.ID && bot.Enabled {
-				c.JSON(409, gin.H{"error": "这只企业微信 Bot 已在另一个配置中启用对话，请复用原配置"})
+		if normProvider != domain.BotProviderFeishuApp {
+			bots, err := h.repo.InteractiveNotificationBots()
+			if err != nil {
+				respond(c, err)
 				return
+			}
+			for _, existing := range bots {
+				if existing.BotID == bot.BotID && existing.ID != bot.ID && bot.Enabled {
+					c.JSON(409, gin.H{"error": "该机器人已在另一个配置中启用对话，请复用原配置"})
+					return
+				}
 			}
 		}
 	}
@@ -315,7 +321,18 @@ func (h *notificationHandlers) save(c *gin.Context, old *domain.NotificationBot)
 		respond(c, err)
 		return
 	}
+	if h.service != nil {
+		h.service.SyncFeishuWS()
+	}
 	c.JSON(200, stored)
+}
+
+func (h *notificationHandlers) feishuWSStatus(c *gin.Context) {
+	if h.service == nil {
+		c.JSON(200, gin.H{"ok": true, "connections": []any{}})
+		return
+	}
+	c.JSON(200, gin.H{"ok": true, "connections": h.service.FeishuWSStatus()})
 }
 func (h *notificationHandlers) sessions(c *gin.Context) {
 	bot, ok := h.find(c, true)

@@ -33,21 +33,41 @@ type Service struct {
 	Provider       Provider
 	FeishuWebhook  *FeishuWebhookProvider
 	FeishuApp      *FeishuAppProvider
+	FeishuWS       *FeishuWSManager
+	OnFeishuEvent  FeishuEventHandler
 	GenerateReport ReportGenerator
 	Interactions   *botinteraction.Service
 	PublicURL      string
 }
 
 func New(s *repo.Store) *Service {
-	base := strings.TrimRight(os.Getenv("AGENTFLOW_PUBLIC_URL"), "/")
+	base := strings.TrimRight(strings.TrimSpace(os.Getenv("AGENTFLOW_PUBLIC_URL")), "/")
+	if base == "" {
+		base = strings.TrimRight(strings.TrimSpace(os.Getenv("WEBUDDY_PUBLIC_URL")), "/")
+	}
+	feishuApp := NewFeishuAppProvider()
 	return &Service{
 		Store:         s,
 		Provider:      NewCLIProvider(),
 		FeishuWebhook: NewFeishuWebhookProvider(),
-		FeishuApp:     NewFeishuAppProvider(),
+		FeishuApp:     feishuApp,
+		FeishuWS:      NewFeishuWSManager(s, feishuApp),
 		PublicURL:     base,
 		Interactions:  botinteraction.New(s),
 	}
+}
+
+func (s *Service) SyncFeishuWS() {
+	if s != nil && s.FeishuWS != nil {
+		s.FeishuWS.Sync()
+	}
+}
+
+func (s *Service) FeishuWSStatus() []FeishuWSBotStatus {
+	if s == nil || s.FeishuWS == nil {
+		return nil
+	}
+	return s.FeishuWS.Status()
 }
 func (s *Service) secret(bot domain.NotificationBot) (string, error) {
 	secret, err := s.Store.BotCredential(bot.ID)
@@ -212,6 +232,10 @@ func (s *Service) send(ctx context.Context, bot domain.NotificationBot, targetID
 func (s *Service) Start(ctx context.Context) {
 	if s.Interactions != nil {
 		s.Interactions.Start(ctx)
+	}
+	if s.FeishuWS != nil && s.OnFeishuEvent != nil {
+		s.FeishuWS.OnEvent = s.OnFeishuEvent
+		s.FeishuWS.Start(ctx)
 	}
 	go func() {
 		ticker := time.NewTicker(2 * time.Second)
