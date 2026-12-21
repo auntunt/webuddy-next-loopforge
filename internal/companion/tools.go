@@ -377,15 +377,49 @@ func BuildTUICommandWithOptions(toolID, worktreePath, prompt string, opts TUICom
 			return bin, []string{prompt}, nil
 		}
 		return bin, nil, nil
-	case "shell", "zsh", "bash":
-		sh := strings.TrimSpace(os.Getenv("SHELL"))
-		if sh == "" {
-			sh = "/bin/zsh"
-		}
-		return sh, []string{"-l"}, nil
+	case "shell", "zsh", "bash", "powershell", "pwsh", "cmd":
+		bin, args := resolveShellCommand(runtime.GOOS, id)
+		return bin, args, nil
 	default:
 		return "", nil, fmt.Errorf("unknown TUI tool %q", toolID)
 	}
+}
+
+func resolveShellCommand(goos, toolID string) (string, []string) {
+	id := strings.ToLower(strings.TrimSpace(toolID))
+	if goos == "windows" {
+		comspec := strings.TrimSpace(os.Getenv("COMSPEC"))
+		if comspec == "" {
+			comspec = `C:\Windows\System32\cmd.exe`
+		}
+		switch id {
+		case "cmd":
+			return comspec, nil
+		case "bash":
+			if b := findBinary("bash"); b != "" {
+				return b, []string{"-l"}
+			}
+		case "pwsh":
+			if b := findBinary("pwsh"); b != "" {
+				return b, []string{"-NoLogo"}
+			}
+		}
+		if b := findBinary("pwsh"); b != "" {
+			return b, []string{"-NoLogo"}
+		}
+		if b := findBinary("powershell"); b != "" {
+			return b, []string{"-NoLogo"}
+		}
+		if p, err := exec.LookPath("powershell.exe"); err == nil && p != "" {
+			return p, []string{"-NoLogo"}
+		}
+		return comspec, nil
+	}
+	sh := strings.TrimSpace(os.Getenv("SHELL"))
+	if sh == "" {
+		sh = "/bin/zsh"
+	}
+	return sh, []string{"-l"}
 }
 
 // WakeDesktop opens a local Desktop IDE or Terminal directly onto worktreePath (and optional file:line).

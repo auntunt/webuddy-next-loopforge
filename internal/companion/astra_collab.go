@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -117,20 +118,35 @@ func astraCommandEnv(binPath string) []string {
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
 		extras = append(extras, filepath.Join(home, ".local", "bin"))
 	}
-	extras = append(extras, "/opt/homebrew/bin", "/usr/local/bin")
-	prefix := strings.Join(extras, string(os.PathListSeparator))
-	env := os.Environ()
+	if runtime.GOOS != "windows" {
+		extras = append(extras, "/opt/homebrew/bin", "/usr/local/bin")
+	}
+	return mergePathIntoEnv(os.Environ(), extras, string(os.PathListSeparator))
+}
+
+func mergePathIntoEnv(env []string, extras []string, sep string) []string {
+	prefix := strings.Join(extras, sep)
 	out := make([]string, 0, len(env)+1)
 	replaced := false
 	for _, kv := range env {
-		if strings.HasPrefix(kv, "PATH=") {
-			out = append(out, "PATH="+prefix+string(os.PathListSeparator)+strings.TrimPrefix(kv, "PATH="))
-			replaced = true
+		if len(kv) >= 5 && strings.EqualFold(kv[:5], "PATH=") {
+			if !replaced {
+				key := kv[:4]
+				val := kv[5:]
+				if prefix != "" && val != "" {
+					out = append(out, key+"="+prefix+sep+val)
+				} else if prefix != "" {
+					out = append(out, key+"="+prefix)
+				} else {
+					out = append(out, kv)
+				}
+				replaced = true
+			}
 		} else {
 			out = append(out, kv)
 		}
 	}
-	if !replaced {
+	if !replaced && prefix != "" {
 		out = append(out, "PATH="+prefix)
 	}
 	return out

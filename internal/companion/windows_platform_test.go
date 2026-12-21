@@ -56,3 +56,35 @@ func TestWindowsBinaryCandidates(t *testing.T) {
 		}
 	}
 }
+
+func TestResolveShellCommandWindowsAndUnix(t *testing.T) {
+	bin, args := resolveShellCommand("windows", "cmd")
+	if !strings.HasSuffix(strings.ToLower(bin), "cmd.exe") || len(args) != 0 {
+		t.Fatalf("expected cmd.exe with no args, got bin=%q args=%v", bin, args)
+	}
+	bin2, _ := resolveShellCommand("windows", "shell")
+	if strings.Contains(bin2, "/bin/zsh") || bin2 == "" {
+		t.Fatalf("windows shell must never fall back to /bin/zsh, got %q", bin2)
+	}
+	bin3, args3 := resolveShellCommand("darwin", "shell")
+	if bin3 == "" || len(args3) != 1 || args3[0] != "-l" {
+		t.Fatalf("unexpected darwin shell: bin=%q args=%v", bin3, args3)
+	}
+}
+
+func TestMergePathIntoEnvCaseInsensitive(t *testing.T) {
+	env := []string{`SystemRoot=C:\Windows`, `Path=C:\Windows\System32`}
+	got := mergePathIntoEnv(env, []string{`C:\Users\dev\tools`}, ";")
+	pathCount := 0
+	for _, kv := range got {
+		if len(kv) >= 5 && strings.EqualFold(kv[:5], "PATH=") {
+			pathCount++
+			if kv != `Path=C:\Users\dev\tools;C:\Windows\System32` {
+				t.Fatalf("unexpected merged Windows Path: %q", kv)
+			}
+		}
+	}
+	if pathCount != 1 {
+		t.Fatalf("expected exactly 1 Path entry, got %d (%v)", pathCount, got)
+	}
+}
