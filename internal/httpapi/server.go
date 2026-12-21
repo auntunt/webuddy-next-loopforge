@@ -430,6 +430,8 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 	g.POST("/api/notification-preview", api.notifications.preview)
 	g.GET("/api/notification-deliveries", api.notifications.deliveries)
 	g.POST("/api/notification-deliveries/:deliveryId/retry", api.notifications.retry)
+	g.POST("/api/integrations/feishu/events", api.collab.feishuEvents)
+	g.POST("/api/integrations/feishu/events/:botId", api.collab.feishuEvents)
 
 	// --- auth & users ---
 	g.GET("/api/collab/sync-state", api.collab.syncState)
@@ -437,6 +439,11 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 	g.POST("/api/collab/devices/heartbeat", api.collab.deviceHeartbeat)
 	g.GET("/api/collab/inbox", api.collab.inbox)
 	g.POST("/api/collab/work-requests", api.collab.createWorkRequest)
+	g.POST("/api/collab/workspace-sessions/sync", api.collab.syncWorkspaceSessions)
+	g.GET("/api/collab/workspace-sessions", api.collab.listWorkspaceSessions)
+	g.GET("/api/collab/workspace-sessions/:id", api.collab.getWorkspaceSession)
+	g.POST("/api/collab/workspace-sessions/:id/notify", api.collab.notifyWorkspaceSession)
+	g.DELETE("/api/collab/workspace-sessions/:id", api.collab.deleteWorkspaceSession)
 	g.GET("/api/collab/commands/claim", api.collab.claimCommands)
 	g.POST("/api/collab/commands/:cmdId/ack", api.collab.ackCommand)
 	g.GET("/api/collab/companion/binary", serveCompanionBinary)

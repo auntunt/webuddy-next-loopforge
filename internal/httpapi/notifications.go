@@ -115,6 +115,9 @@ func (h *notificationHandlers) bot(c *gin.Context) {
 func (h *notificationHandlers) save(c *gin.Context, old *domain.NotificationBot) {
 	var req struct {
 		ProjectID          string  `json:"projectId"`
+		Provider           string  `json:"provider"`
+		WebhookURL         string  `json:"webhookUrl"`
+		VerificationToken  string  `json:"verificationToken"`
 		Name               string  `json:"name"`
 		BotID              string  `json:"botId"`
 		Secret             string  `json:"secret"`
@@ -122,6 +125,7 @@ func (h *notificationHandlers) save(c *gin.Context, old *domain.NotificationBot)
 		Model              *string `json:"model"`
 		InteractionEnabled *bool   `json:"interactionEnabled"`
 		TargetID           *string `json:"targetId"`
+		TargetName         *string `json:"targetName"`
 	}
 	if !decode(c, &req) {
 		return
@@ -129,16 +133,57 @@ func (h *notificationHandlers) save(c *gin.Context, old *domain.NotificationBot)
 	req.Name = strings.TrimSpace(req.Name)
 	req.BotID = strings.TrimSpace(req.BotID)
 	req.Secret = strings.TrimSpace(req.Secret)
-	if req.Name == "" || len([]rune(req.Name)) > 80 || req.BotID == "" || len(req.BotID) > 191 || len(req.Secret) > 512 {
-		c.JSON(400, gin.H{"error": "请填写有效的名称、Bot ID 和 Secret"})
-		return
+	req.WebhookURL = strings.TrimSpace(req.WebhookURL)
+	req.VerificationToken = strings.TrimSpace(req.VerificationToken)
+	provider := strings.TrimSpace(req.Provider)
+	if provider == "" && old != nil {
+		provider = old.Provider
 	}
-	bot := domain.NotificationBot{ID: "bot-" + randomID(), ProjectID: strings.TrimSpace(req.ProjectID), Name: req.Name, BotID: req.BotID, Enabled: req.Enabled, Health: "unchecked"}
+	probe := domain.NotificationBot{Provider: provider}
+	normProvider := probe.NormalizedProvider()
+
+	if normProvider == domain.BotProviderFeishuWebhook {
+		if req.Name == "" || len([]rune(req.Name)) > 80 {
+			c.JSON(400, gin.H{"error": "请填写有效的机器人名称"})
+			return
+		}
+		allowCustom := h.service != nil && h.service.FeishuWebhook != nil && h.service.FeishuWebhook.AllowCustomHost
+		if err := notification.ValidateFeishuWebhookURL(req.WebhookURL, allowCustom); err != nil {
+			c.JSON(400, gin.H{"error": err.Error()})
+			return
+		}
+		if req.BotID == "" {
+			req.BotID = "feishu-webhook-" + randomID()
+		}
+	} else {
+		if req.Name == "" || len([]rune(req.Name)) > 80 || req.BotID == "" || len(req.BotID) > 191 || len(req.Secret) > 512 {
+			c.JSON(400, gin.H{"error": "请填写有效的名称、Bot ID 和 Secret"})
+			return
+		}
+	}
+	bot := domain.NotificationBot{
+		ID:                "bot-" + randomID(),
+		ProjectID:         strings.TrimSpace(req.ProjectID),
+		Provider:          normProvider,
+		WebhookURL:        req.WebhookURL,
+		VerificationToken: req.VerificationToken,
+		Name:              req.Name,
+		BotID:             req.BotID,
+		Enabled:           req.Enabled,
+		Health:            "unchecked",
+	}
 	if old != nil {
 		bot = *old
+		bot.Provider = normProvider
 		bot.Name = req.Name
 		bot.Enabled = req.Enabled
-		if old.BotID != req.BotID {
+		if req.WebhookURL != "" {
+			bot.WebhookURL = req.WebhookURL
+		}
+		if req.VerificationToken != "" {
+			bot.VerificationToken = req.VerificationToken
+		}
+		if normProvider != domain.BotProviderFeishuWebhook && old.BotID != req.BotID {
 			if req.Secret == "" {
 				c.JSON(400, gin.H{"error": "修改 Bot ID 时必须同时填写新 Secret"})
 				return
@@ -148,6 +193,12 @@ func (h *notificationHandlers) save(c *gin.Context, old *domain.NotificationBot)
 			bot.Health = "unchecked"
 			bot.LastCheckedAt = nil
 		}
+	}
+	if normProvider == domain.BotProviderFeishuWebhook {
+		bot.Target = &domain.BotChat{ID: "webhook", Name: bot.Name, Type: "group"}
+		bot.Health = "ready"
+		now := time.Now().UTC()
+		bot.LastCheckedAt = &now
 	}
 	if req.InteractionEnabled != nil {
 		bot.InteractionEnabled = *req.InteractionEnabled
@@ -177,15 +228,17 @@ func (h *notificationHandlers) save(c *gin.Context, old *domain.NotificationBot)
 		if user, ok := h.requestUser(c.Request, true); ok && user != nil {
 			bot.OwnerID = user.ID
 		}
-		if req.Secret == "" {
+		if req.Secret == "" && normProvider != domain.BotProviderFeishuWebhook {
 			c.JSON(400, gin.H{"error": "新建机器人需要 Secret"})
 			return
 		}
 	}
 	if req.Secret != "" {
 		bot.SecretConfigured = true
-		bot.Health = "unchecked"
-		bot.LastCheckedAt = nil
+		if normProvider != domain.BotProviderFeishuWebhook {
+			bot.Health = "unchecked"
+			bot.LastCheckedAt = nil
+		}
 	}
 	// A target is accepted only after refreshing the real provider list. Never trust a posted name/type.
 	if bot.InteractionEnabled {
@@ -205,7 +258,7 @@ func (h *notificationHandlers) save(c *gin.Context, old *domain.NotificationBot)
 			}
 		}
 	}
-	if req.TargetID != nil {
+	if req.TargetID != nil && normProvider != domain.BotProviderFeishuWebhook {
 		if *req.TargetID == "" {
 			bot.Target = nil
 		} else {
@@ -213,27 +266,40 @@ func (h *notificationHandlers) save(c *gin.Context, old *domain.NotificationBot)
 				c.JSON(400, gin.H{"error": "请先保存凭据，再刷新并选择接收会话"})
 				return
 			}
-			chats, err := h.service.Sessions(c.Request.Context(), bot)
-			if err != nil {
-				h.providerError(c, err)
-				return
-			}
-			found := false
-			for _, chat := range chats {
-				if chat.ID == *req.TargetID {
-					target := chat
-					bot.Target = &target
-					found = true
-					break
+			targetID := strings.TrimSpace(*req.TargetID)
+			// Feishu App bots also support direct open_id (ou_...) or email binding without prior chat list lookup.
+			if normProvider == domain.BotProviderFeishuApp && (strings.HasPrefix(targetID, "ou_") || strings.Contains(targetID, "@")) {
+				name := targetID
+				if req.TargetName != nil && strings.TrimSpace(*req.TargetName) != "" {
+					name = strings.TrimSpace(*req.TargetName)
 				}
+				bot.Target = &domain.BotChat{ID: targetID, Name: name, Type: "single"}
+				bot.Health = "ready"
+				now := time.Now().UTC()
+				bot.LastCheckedAt = &now
+			} else {
+				chats, err := h.service.Sessions(c.Request.Context(), bot)
+				if err != nil {
+					h.providerError(c, err)
+					return
+				}
+				found := false
+				for _, chat := range chats {
+					if chat.ID == targetID {
+						target := chat
+						bot.Target = &target
+						found = true
+						break
+					}
+				}
+				if !found {
+					c.JSON(409, gin.H{"error": "目标会话已不可用，请刷新列表"})
+					return
+				}
+				bot.Health = "ready"
+				now := time.Now().UTC()
+				bot.LastCheckedAt = &now
 			}
-			if !found {
-				c.JSON(409, gin.H{"error": "目标会话已不可用，请刷新列表"})
-				return
-			}
-			bot.Health = "ready"
-			now := time.Now().UTC()
-			bot.LastCheckedAt = &now
 		}
 	}
 	if err := h.repo.SaveNotificationBot(bot, req.Secret); err != nil {

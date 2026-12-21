@@ -83,6 +83,10 @@ func protectedAccessPath(path string) bool {
 	if path == insightIngestPath {
 		return false
 	}
+	// Feishu Open Platform event callbacks authenticate via Feishu Verification Token.
+	if path == "/api/integrations/feishu/events" || strings.HasPrefix(path, "/api/integrations/feishu/events/") {
+		return false
+	}
 	if path == "/mcp" || path == "/mcp/v2" {
 		return true
 	}

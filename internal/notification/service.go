@@ -31,6 +31,8 @@ type Service struct {
 	sessions       map[string]sessionEntry
 	Store          *repo.Store
 	Provider       Provider
+	FeishuWebhook  *FeishuWebhookProvider
+	FeishuApp      *FeishuAppProvider
 	GenerateReport ReportGenerator
 	Interactions   *botinteraction.Service
 	PublicURL      string
@@ -38,7 +40,14 @@ type Service struct {
 
 func New(s *repo.Store) *Service {
 	base := strings.TrimRight(os.Getenv("AGENTFLOW_PUBLIC_URL"), "/")
-	return &Service{Store: s, Provider: NewCLIProvider(), PublicURL: base, Interactions: botinteraction.New(s)}
+	return &Service{
+		Store:         s,
+		Provider:      NewCLIProvider(),
+		FeishuWebhook: NewFeishuWebhookProvider(),
+		FeishuApp:     NewFeishuAppProvider(),
+		PublicURL:     base,
+		Interactions:  botinteraction.New(s),
+	}
 }
 func (s *Service) secret(bot domain.NotificationBot) (string, error) {
 	secret, err := s.Store.BotCredential(bot.ID)
@@ -48,6 +57,16 @@ func (s *Service) secret(bot domain.NotificationBot) (string, error) {
 	return secret, nil
 }
 func (s *Service) Sessions(ctx context.Context, bot domain.NotificationBot) ([]domain.BotChat, error) {
+	if bot.NormalizedProvider() == domain.BotProviderFeishuWebhook {
+		name := strings.TrimSpace(bot.Name)
+		if name == "" {
+			name = "飞书群 Webhook"
+		}
+		if s.Store != nil {
+			_ = s.Store.SetNotificationBotHealth(bot.ID, "ready")
+		}
+		return []domain.BotChat{{ID: "webhook", Name: name, Type: "group"}}, nil
+	}
 	secret, err := s.secret(bot)
 	if err != nil {
 		return nil, err
@@ -56,7 +75,18 @@ func (s *Service) Sessions(ctx context.Context, bot domain.NotificationBot) ([]d
 }
 
 func (s *Service) refreshSessions(ctx context.Context, bot domain.NotificationBot, secret string) ([]domain.BotChat, error) {
-	chats, err := s.Provider.Sessions(ctx, bot.BotID, secret)
+	var (
+		chats []domain.BotChat
+		err   error
+	)
+	if bot.NormalizedProvider() == domain.BotProviderFeishuApp {
+		if s.FeishuApp == nil {
+			s.FeishuApp = NewFeishuAppProvider()
+		}
+		chats, err = s.FeishuApp.Sessions(ctx, bot.BotID, secret)
+	} else {
+		chats, err = s.Provider.Sessions(ctx, bot.BotID, secret)
+	}
 	health := "ready"
 	if err != nil {
 		health = "error"
@@ -107,6 +137,38 @@ func (s *Service) send(ctx context.Context, bot domain.NotificationBot, targetID
 	defer cancel()
 	if !bot.Enabled {
 		return errors.New("机器人已停用")
+	}
+	switch bot.NormalizedProvider() {
+	case domain.BotProviderFeishuWebhook:
+		if beforeSend != nil {
+			if err := beforeSend(); err != nil {
+				return err
+			}
+		}
+		secret := ""
+		if bot.SecretConfigured && s.Store != nil {
+			if sec, sErr := s.Store.BotCredential(bot.ID); sErr == nil {
+				secret = sec
+			}
+		}
+		if s.FeishuWebhook == nil {
+			s.FeishuWebhook = NewFeishuWebhookProvider()
+		}
+		return s.FeishuWebhook.SendWebhook(ctx, bot.WebhookURL, secret, content)
+	case domain.BotProviderFeishuApp:
+		secret, err := s.secret(bot)
+		if err != nil {
+			return err
+		}
+		if beforeSend != nil {
+			if err := beforeSend(); err != nil {
+				return err
+			}
+		}
+		if s.FeishuApp == nil {
+			s.FeishuApp = NewFeishuAppProvider()
+		}
+		return s.FeishuApp.Send(ctx, bot.BotID, secret, targetID, content)
 	}
 	secret, err := s.secret(bot)
 	if err != nil {
@@ -486,6 +548,8 @@ func (s *Service) ProcessOne(ctx context.Context) (bool, error) {
 			link = s.PublicURL + "/#/dashboard"
 		} else if item.SourceType == "collab_topic" && item.SourceID != "" {
 			link = s.PublicURL + "/#collab:" + url.PathEscape(item.SourceID)
+		} else if item.SourceType == "workspace_sync" {
+			link = s.PublicURL + "/#/collaboration"
 		} else {
 			link = s.PublicURL + "/#/runs/" + url.PathEscape(item.RunID)
 		}

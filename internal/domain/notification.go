@@ -3,7 +3,14 @@ package domain
 import (
 	"crypto/sha1"
 	"encoding/hex"
+	"strings"
 	"time"
+)
+
+const (
+	BotProviderWeCom         = "wecom"
+	BotProviderFeishuWebhook = "feishu_webhook"
+	BotProviderFeishuApp     = "feishu_app"
 )
 
 type BotChat struct {
@@ -16,6 +23,9 @@ type NotificationBot struct {
 	ID                 string     `json:"id"`
 	ProjectID          string     `json:"projectId"`
 	OwnerID            int64      `json:"ownerId"`
+	Provider           string     `json:"provider,omitempty"` // ""|"wecom" | "feishu_webhook" | "feishu_app"
+	WebhookURL         string     `json:"webhookUrl,omitempty"`
+	VerificationToken  string     `json:"verificationToken,omitempty"`
 	Model              string     `json:"model,omitempty"`
 	Name               string     `json:"name"`
 	BotID              string     `json:"botId"`
@@ -27,6 +37,24 @@ type NotificationBot struct {
 	LastCheckedAt      *time.Time `json:"lastCheckedAt,omitempty"`
 	CreatedAt          time.Time  `json:"createdAt"`
 	UpdatedAt          time.Time  `json:"updatedAt"`
+}
+
+// NormalizedProvider returns the canonical bot channel provider identifier.
+func (b NotificationBot) NormalizedProvider() string {
+	switch strings.ToLower(strings.TrimSpace(b.Provider)) {
+	case BotProviderFeishuWebhook, "feishu-webhook", "lark_webhook":
+		return BotProviderFeishuWebhook
+	case BotProviderFeishuApp, "feishu-app", "feishu", "lark", "lark_app":
+		return BotProviderFeishuApp
+	default:
+		return BotProviderWeCom
+	}
+}
+
+// IsFeishu reports whether this notification bot targets Feishu / Lark.
+func (b NotificationBot) IsFeishu() bool {
+	p := b.NormalizedProvider()
+	return p == BotProviderFeishuWebhook || p == BotProviderFeishuApp
 }
 type NotificationBinding struct {
 	BotID         string   `json:"botId"`

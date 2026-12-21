@@ -20,11 +20,12 @@ function canManageBot(bot){
 function botStepAllowed(bot,step){return step===1||(step===2&&!!bot?.id)||(step===3&&!!bot?.id&&!!bot?.target&&!bot._targetChanged)}
 function botStepDone(bot,step){return step===1?!!bot?.id:step===2?botStepAllowed(bot,3):false}
 function botStoredBot(bot){return bot?.id?botUI.items.find(b=>b.id===bot.id):null}
+function botProviderLabel(provider){return ({feishu_webhook:'飞书群 Webhook',feishu_app:'飞书自建应用',wecom:'企业微信'})[provider||'wecom']||'企业微信'}
 function botCredentialsDirty(bot){
  const stored=botStoredBot(bot);
  if(!stored)return !!bot;
  const modelID=value=>(value||'').replace(/^codebuddy:/,'');
- return !!bot._secret||(bot.name||'')!==(stored.name||'')||(bot.botId||'')!==(stored.botId||'')||modelID(bot.model)!==modelID(stored.model)||!!bot.enabled!==!!stored.enabled||!!bot.interactionEnabled!==!!stored.interactionEnabled;
+ return !!bot._secret||(bot.provider||'wecom')!==(stored.provider||'wecom')||(bot.webhookUrl||'')!==(stored.webhookUrl||'')||(bot.verificationToken||'')!==(stored.verificationToken||'')||(bot.name||'')!==(stored.name||'')||(bot.botId||'')!==(stored.botId||'')||modelID(bot.model)!==modelID(stored.model)||!!bot.enabled!==!!stored.enabled||!!bot.interactionEnabled!==!!stored.interactionEnabled;
 }
 
 function botIcon(name){return `<span class="bot-icon" data-bot-icon="${name}" aria-hidden="true"></span>`}
@@ -62,7 +63,7 @@ function botTargetHTML(target){return target?`<span class="bot-target"><span cla
 function botRowHTML(bot){
  const id=escapeHTML(bot.id),name=escapeHTML(bot.name),manage=canManageBot(bot),target=botTargetHTML(bot.target);
  const model=globalThis.AgentFlowAssistantModels?.concreteModelId(bot.model)??bot.model;
- const sub=[escapeHTML(model||''),bot.interactionEnabled?'已启用对话':''].filter(Boolean).join(' · ');
+ const sub=[botProviderLabel(bot.provider),escapeHTML(model||''),bot.interactionEnabled?'已启用对话':''].filter(Boolean).join(' · ');
  return `<tr data-bot-row="${id}"><td><div class="bot-row-main"><span class="bot-glyph">${botIcon('robot')}</span><span class="bot-row-text"><b class="bot-row-name">${name}</b><small class="bot-row-sub">${sub}</small><small class="bot-row-target">${target}</small></span></div></td><td class="bot-col-target">${target}</td><td>${botEnabledBadge(bot.enabled)}</td><td class="bot-col-sub">${botHealthBadge(bot.health)}</td><td class="bot-col-actions"><div class="bot-row-actions"><button type="button" class="hui-icon-btn" data-bot-edit="${id}" aria-label="编辑 ${name}" title="编辑">${botIcon('edit')}</button>${manage?`<button type="button" class="hui-icon-btn is-danger" data-bot-delete="${id}" aria-label="删除 ${name}" title="删除">${botIcon('trash')}</button>`:''}</div></td></tr>`;
 }
 function botListHTML(items){
@@ -71,8 +72,8 @@ function botListHTML(items){
 }
 function botGuideHTML(){
  const project=typeof currentProject==='function'?currentProject():null;
- const steps=[['① 填写凭据','名称、Bot ID 与 Secret'],['② 选择接收会话','绑定单聊或群聊'],['③ 发送测试','确认消息能送达']];
- return `<div class="bot-guide"><div class="bot-guide-icon">${botIcon('robot')}</div><h2>让任务进展抵达企业微信</h2><p class="muted">还没有机器人。三步完成配置，随后在 SOP 设置或 AI 定时任务中选择这个 Bot。</p><ol>${steps.map(([title,text],i)=>`<li style="--i:${i}"><b>${title}</b><span>${text}</span></li>`).join('')}</ol>${project?.name?`<p class="muted">当前项目：${escapeHTML(project.name)}</p>`:''}<button type="button" class="button primary" data-bot-new ${canCreateBot()?'':'disabled'}>${botIcon('plus')}开始添加</button></div>`;
+ const steps=[['① 选择通道并填凭据','支持飞书群 Webhook、飞书自建应用与企业微信'],['② 绑定接收会话','Webhook 保存即就绪，应用 Bot 拉取群列表'],['③ 发送测试卡片','确认协作与工作区同步通知可达']];
+ return `<div class="bot-guide"><div class="bot-guide-icon">${botIcon('robot')}</div><h2>让协作与工作区进展直达飞书 / 企业微信</h2><p class="muted">还没有机器人。支持 30 秒接入飞书群机器人 Webhook，或配置飞书自建应用实现群聊卡片与双向建单。</p><ol>${steps.map(([title,text],i)=>`<li style="--i:${i}"><b>${title}</b><span>${text}</span></li>`).join('')}</ol>${project?.name?`<p class="muted">当前项目：${escapeHTML(project.name)}</p>`:''}<button type="button" class="button primary" data-bot-new ${canCreateBot()?'':'disabled'}>${botIcon('plus')}开始添加</button></div>`;
 }
 function botStepsHTML(bot,step){
  return `<div class="bot-steps" style="--bot-progress:${(step-1)/2}"><div class="bot-step-track" aria-hidden="true"><i></i></div>${BOT_STEPS.map(([n,label])=>{const done=n!==step&&botStepDone(bot,n);return `<button type="button" class="bot-step${n===step?' active':''}${done?' done':''}" data-bot-step="${n}" ${botStepAllowed(bot,n)&&!botUI.busy?'':'disabled'} ${n===step?'aria-current="step"':''}><span class="bot-step-n">${done?botIcon('check-draw'):n}</span><span class="bot-step-label">${label}</span></button>`}).join('')}</div>`;
@@ -84,7 +85,10 @@ function botEditTabHTML(bot){
  return `<div class="bot-editor">${botStepsHTML(bot,step)}<div class="bot-step-fold"><div class="bot-step-pane" data-bot-pane="${step}">${pane}</div></div>${!manage?'<p class="muted bot-hint">仅创建者或项目管理员可修改凭据和接收目标。</p>':''}</div>`;
 }
 function botCredentialPaneHTML(bot,manage){
- return `<form id="botForm" novalidate><fieldset ${!manage||botUI.busy?'disabled':''}><div class="bot-fields"><label>名称<input class="input" name="name" required maxlength="80" value="${escapeHTML(bot.name)}" placeholder="例如：研发进展通知"></label><label>Bot ID<input class="input" name="botId" required maxlength="191" value="${escapeHTML(bot.botId)}" autocomplete="off" placeholder="企业微信智能机器人 Bot ID"></label><label>Secret<input class="input" name="secret" type="password" value="${escapeHTML(bot._secret||'')}" maxlength="512" ${bot.id?'':'required'} autocomplete="new-password" placeholder="${bot.secretConfigured?'已配置 · 留空保留，填写则替换':'填写机器人 Secret'}"></label><div class="bot-model-field"><span>执行器与模型</span>${botModelPickerHTML()}</div><label class="bot-check"><input name="enabled" type="checkbox" role="switch" ${bot.enabled?'checked':''}>启用此 Bot</label><label class="bot-check"><input name="interactionEnabled" type="checkbox" role="switch" ${bot.interactionEnabled?'checked':''}>启用对话（自动执行）</label></div><p class="muted bot-hint">首次对话请按 Bot 提示关联平台账号；新单聊和群聊会自动建立上下文。发送 /new 或“开启新会话”开始新的对话。</p><div class="bot-save-row"><button type="submit" class="button primary">${botBusyLabel('save','','保存并下一步','保存中…')}</button></div></fieldset></form>`;
+ const prov=bot.provider||'feishu_webhook';
+ const isFeishuWebhook=prov==='feishu_webhook',isFeishuApp=prov==='feishu_app';
+ const callbackURL=`${location.origin}/api/integrations/feishu/events${bot.id?'/'+encodeURIComponent(bot.id):''}`;
+ return `<form id="botForm" novalidate><fieldset ${!manage||botUI.busy?'disabled':''}><div class="bot-fields"><label>通知通道<select class="select" name="provider"><option value="feishu_webhook" ${isFeishuWebhook?'selected':''}>飞书群机器人（Webhook，推荐最快）</option><option value="feishu_app" ${isFeishuApp?'selected':''}>飞书自建应用机器人（群聊卡片 + 双向建单）</option><option value="wecom" ${!isFeishuWebhook&&!isFeishuApp?'selected':''}>企业微信智能机器人</option></select></label><label>名称<input class="input" name="name" required maxlength="80" value="${escapeHTML(bot.name)}" placeholder="例如：团队研发飞书群"></label>${isFeishuWebhook?`<label>飞书 Webhook URL<input class="input" name="webhookUrl" required maxlength="512" value="${escapeHTML(bot.webhookUrl||'')}" autocomplete="off" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..."></label><label>加签密钥（可选）<input class="input" name="secret" type="password" value="${escapeHTML(bot._secret||'')}" maxlength="512" autocomplete="new-password" placeholder="${bot.secretConfigured?'已配置加签密钥 · 留空保留':'若飞书机器人启用了签名校验，填此处'}"></label>`:`<label>${isFeishuApp?'飞书 App ID':'Bot ID'}<input class="input" name="botId" required maxlength="191" value="${escapeHTML(bot.botId)}" autocomplete="off" placeholder="${isFeishuApp?'例如：cli_a1b2c3d4e5f6':'企业微信智能机器人 Bot ID'}"></label><label>${isFeishuApp?'飞书 App Secret':'Secret'}<input class="input" name="secret" type="password" value="${escapeHTML(bot._secret||'')}" maxlength="512" ${bot.id?'':'required'} autocomplete="new-password" placeholder="${bot.secretConfigured?'已配置 · 留空保留，填写则替换':(isFeishuApp?'填写飞书应用 App Secret':'填写机器人 Secret')}"></label>`}${isFeishuApp?`<label>事件回调 Verification Token（可选，用于 @机器人 建单）<input class="input" name="verificationToken" maxlength="191" value="${escapeHTML(bot.verificationToken||'')}" autocomplete="off" placeholder="飞书开发者后台「事件与回调」里的 Verification Token"></label>`:''}<div class="bot-model-field" ${isFeishuWebhook?'hidden':''}><span>执行器与模型</span>${botModelPickerHTML()}</div><label class="bot-check"><input name="enabled" type="checkbox" role="switch" ${bot.enabled?'checked':''}>启用此 Bot</label><label class="bot-check" ${isFeishuWebhook?'hidden':''}><input name="interactionEnabled" type="checkbox" role="switch" ${bot.interactionEnabled?'checked':''}>启用对话（自动执行）</label></div><p class="muted bot-hint">${isFeishuWebhook?'在飞书群「设置 → 群机器人 → 添加自定义机器人」复制 Webhook 地址即可；保存后可直接发送测试卡片。':isFeishuApp?`在飞书开放平台开启机器人能力并授予 im:chat:readonly、im:message 权限；事件订阅请求地址填：<code>${escapeHTML(callbackURL)}</code>`:'首次对话请按 Bot 提示关联平台账号；新单聊和群聊会自动建立上下文。发送 /new 或“开启新会话”开始新的对话。'}</p><div class="bot-save-row"><button type="submit" class="button primary">${botBusyLabel('save','',isFeishuWebhook?'保存并去测试':'保存并下一步','保存中…')}</button></div></fieldset></form>`;
 }
 function botTargetPaneHTML(bot,manage){
  const changed=!!bot._targetChanged;
@@ -270,7 +274,7 @@ function botSwitchTab(tab){
 }
 function botOpenEditor(bot){
  if(botUI.busy||(!bot&&!canCreateBot()))return;
- botUI.selected=bot?structuredClone(bot):{name:'',botId:'',enabled:true,projectId:state.projectFilter};
+ botUI.selected=bot?structuredClone(bot):{provider:'feishu_webhook',webhookUrl:'',verificationToken:'',name:'',botId:'',enabled:true,projectId:state.projectFilter};
  Object.assign(botUI,{step:1,sessions:[],query:'',testResult:'',error:''});
  if(botUI.tab==='edit'){botMotion('tab',0);renderBots()}else botSwitchTab('edit');
 }
@@ -302,7 +306,7 @@ function bindBots(host){
  host.querySelector('#botInteractionBot')?.addEventListener('change',event=>{botUI.interactionBotId=event.target.value;botUI.interaction=null;botMotion('entries');loadBotInteractions();renderBots()});
  host.querySelector('#botRefreshInteractions')?.addEventListener('click',()=>{loadBotInteractions();renderBots()});
 }
-function captureBotDraft(host){const form=host.querySelector('#botForm');if(!form||!botUI.selected)return;botUI.selected.name=form.elements.name.value;botUI.selected.botId=form.elements.botId.value;botUI.selected.enabled=form.elements.enabled.checked;botUI.selected.model=form.elements.model?.value||botUI.selected.model||'';botUI.selected.interactionEnabled=form.elements.interactionEnabled.checked;botUI.selected._secret=form.elements.secret.value}
+function captureBotDraft(host){const form=host.querySelector('#botForm');if(!form||!botUI.selected)return;botUI.selected.provider=form.elements.provider?.value||botUI.selected.provider||'wecom';botUI.selected.name=form.elements.name?.value||'';botUI.selected.botId=form.elements.botId?.value||botUI.selected.botId||'';botUI.selected.webhookUrl=form.elements.webhookUrl?.value||'';botUI.selected.verificationToken=form.elements.verificationToken?.value||'';botUI.selected.enabled=!!form.elements.enabled?.checked;botUI.selected.model=form.elements.model?.value||botUI.selected.model||'';botUI.selected.interactionEnabled=!!form.elements.interactionEnabled?.checked;botUI.selected._secret=form.elements.secret?.value||''}
 function botSaveSelected(saved){const index=botUI.items.findIndex(b=>b.id===saved.id);if(index<0)botUI.items.push(saved);else botUI.items[index]=saved;botUI.selected=structuredClone(saved);botUI.error='';nodeBotCache.delete(botUI.projectId)}
 function bindBotEditor(host){
  host.querySelector('#botDelete')?.addEventListener('click',()=>botDelete(botStoredBot(botUI.selected)||botUI.selected,null));
@@ -311,22 +315,24 @@ function bindBotEditor(host){
   const ready=window.AgentFlowAssistantModels?.bindFeaturePicker(form.querySelector('#botModelPicker'),{
     model:botUI.selected?.model,keepSaved:true,readOnly:form.querySelector('fieldset').disabled
   });
-  form.oninput=event=>{event.target.removeAttribute?.('aria-invalid');captureBotDraft(host)};form.onchange=()=>captureBotDraft(host);
+  form.oninput=event=>{event.target.removeAttribute?.('aria-invalid');captureBotDraft(host)};
+  form.onchange=event=>{captureBotDraft(host);if(event.target?.name==='provider'){renderBots()}};
   form.onsubmit=async event=>{
    event.preventDefault();
    await ready;
    if(!form.isConnected||botUI.busy)return;
    captureBotDraft(host);
-   const bot=botUI.selected,projectId=botUI.projectId,revision=botUI.revision,creating=!bot.id;
-   const missing=['name','botId',...(creating?['secret']:[])].map(name=>form.elements[name]).filter(input=>!input.value.trim());
-   if(missing.length){botShake(missing);toast(creating?'请填写名称、Bot ID 和 Secret':'请填写名称和 Bot ID','warn');return}
-   if(bot.interactionEnabled&&!botStoredBot(bot)?.interactionEnabled&&!window.AgentFlowAssistantModels?.concreteModelId(bot.model)){
+   const bot=botUI.selected,projectId=botUI.projectId,revision=botUI.revision,creating=!bot.id,prov=bot.provider||'wecom',isFeishuWebhook=prov==='feishu_webhook';
+   const reqFields=isFeishuWebhook?['name','webhookUrl']:['name','botId',...(creating?['secret']:[])];
+   const missing=reqFields.map(name=>form.elements[name]).filter(input=>input&&!input.value.trim());
+   if(missing.length){botShake(missing);toast(isFeishuWebhook?'请填写名称和飞书 Webhook URL':(creating?'请填写名称、Bot ID/App ID 和 Secret':'请填写名称和 Bot ID/App ID'),'warn');return}
+   if(!isFeishuWebhook&&bot.interactionEnabled&&!botStoredBot(bot)?.interactionEnabled&&!window.AgentFlowAssistantModels?.concreteModelId(bot.model)){
     form.querySelector('#botModelPicker [data-feature-model]')?.focus();
     toast('请先选择模型','warn');return;
    }
-   const payload={projectId,name:bot.name,botId:bot.botId,enabled:bot.enabled,model:bot.model,interactionEnabled:bot.interactionEnabled,secret:form.elements.secret.value};
-   if(bot.id&&!payload.secret&&bot.botId===botStoredBot(bot)?.botId&&bot._targetChanged)payload.targetId=bot.target?.id||'';
-   if(bot._targetChanged&&(payload.secret||!bot.id)){toast('请先保存凭据，再刷新并选择目标','warn');return}
+   const payload={projectId,provider:prov,webhookUrl:bot.webhookUrl||'',verificationToken:bot.verificationToken||'',name:bot.name,botId:bot.botId||'',enabled:bot.enabled,model:bot.model,interactionEnabled:!isFeishuWebhook&&bot.interactionEnabled,secret:form.elements.secret?.value||''};
+   if(!isFeishuWebhook&&bot.id&&!payload.secret&&bot.botId===botStoredBot(bot)?.botId&&bot._targetChanged)payload.targetId=bot.target?.id||'';
+   if(!isFeishuWebhook&&bot._targetChanged&&(payload.secret||!bot.id)){toast('请先保存凭据，再刷新并选择目标','warn');return}
    botUI.busy=true;botUI.busyAction='save';renderBots();
    let saved=null;
    try{
@@ -334,7 +340,7 @@ function bindBotEditor(host){
     if(revision!==botUI.revision||projectId!==state.projectFilter){saved=null;return}
     botSaveSelected(saved);if(creating)botUI.flashId=saved.id;toast('机器人设置已保存','ok');
    }catch(e){if(revision===botUI.revision)botUI.error=e.message}
-   finally{botUI.busy=false;botUI.busyAction='';if(saved&&botUI.tab==='edit'&&botUI.selected?.id===saved.id&&botGoStep(2,{render:false}))botMotion('check',1);renderBots()}
+   finally{botUI.busy=false;botUI.busyAction='';const nextStep=(saved?.provider==='feishu_webhook'&&saved?.target)?3:2;if(saved&&botUI.tab==='edit'&&botUI.selected?.id===saved.id&&botGoStep(nextStep,{render:false}))botMotion('check',1);renderBots()}
   };
  }
  const onBotSessionSearch=event=>{botUI.query=event.target.value;host.querySelector('#botSessionList').innerHTML=botSessionHTML();bindBotSessionSelection(host);botPlaceSessionHighlight(host)};
@@ -357,7 +363,7 @@ function bindBotEditor(host){
   botUI.busy=true;botUI.busyAction='target';renderBots();
   let saved=null;
   try{
-   saved=await api(`/api/notification-bots/${encodeURIComponent(bot.id)}`,{method:'PUT',body:JSON.stringify({projectId,name:stored.name,botId:stored.botId,enabled:stored.enabled,model:stored.model,interactionEnabled:stored.interactionEnabled,secret:'',targetId:bot.target?.id||''})});
+   saved=await api(`/api/notification-bots/${encodeURIComponent(bot.id)}`,{method:'PUT',body:JSON.stringify({projectId,provider:stored.provider||'wecom',webhookUrl:stored.webhookUrl||'',verificationToken:stored.verificationToken||'',name:stored.name,botId:stored.botId,enabled:stored.enabled,model:stored.model,interactionEnabled:stored.interactionEnabled,secret:'',targetId:bot.target?.id||''})});
    if(revision!==botUI.revision||projectId!==state.projectFilter){saved=null;return}
    botSaveSelected(saved);toast(saved.target?'接收会话已保存':'已清除接收会话','ok');
   }catch(e){if(revision===botUI.revision)botUI.error=e.message}
