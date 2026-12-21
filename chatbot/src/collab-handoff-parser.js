@@ -121,18 +121,23 @@ const ROLE_PREFIX_OPT = "(?:(?:技术|开发|研发|工程|运营|业务|财务|
 const ASSIGNEE_BEFORE_RE = new RegExp(`(?:请|让|交给|交由|派给|指派给|由|找|麻烦|安排|叫)\\s*${ROLE_PREFIX_OPT}\\s*$`);
 const ASSIGNEE_AFTER_RE = /^\s*(?:来|去|帮我|帮忙|协助|先|负责|这边){0,2}\s*(?:处理|做|导出|输出|生成|整理|负责|接手|完成|执行|开发|实现|汇总|拉取|准备|修复|排查|出|跟进|跑|写|筛选|过滤|提取)/;
 const ASSIGNEE_ACTION_VERB_RE = /(?:做|导出|输出|生成|处理|整理|负责|接手|完成|执行|汇总|拉取|准备|修复|开发|实现|排查|筛选|过滤|提取|出)/;
+const REVIEW_VERB_RE = /(?:复核|审核|核对|把关|审阅|查验|过目|评审)/;
 const REVIEWER_BEFORE_RE = new RegExp(`(?:请|让|由|给|交给|交由|找|需要|发给)?\\s*${ROLE_PREFIX_OPT}\\s*$`);
-const REVIEWER_AFTER_RE = /^\s*(?:来|去|先|再|帮我|帮忙|负责|进行|做|这边){0,3}\s*(?:复核|审核|核对|把关|审阅|检查|看完|查验|过目|评审)/;
-const SIGNER_AFTER_RE = /^\s*(?:来|去|最终|最后|负责|这边){0,2}\s*(?:签收|验收|确认完成|最终确认|拍板|确认)/;
-const SELF_SIGNER_RE = /(?:我|本人|我自己)(?:这边|来|去|最终|最后|负责|进行){0,2}(?:签收|验收|确认完成|最终确认|确认)/;
+const REVIEWER_AFTER_RE = /^\s*(?:来|去|先|再|帮我|帮忙|负责|进行|做|这边|一下|一次|一遍|一个|个){0,5}\s*(?:复核|审核|核对|把关|审阅|检查|看完|查验|过目|评审)/;
+const SIGNER_AFTER_RE = /^\s*(?:来|去|最终|最后|负责|这边|确认){0,2}\s*(?:签收|验收|确认完成|最终确认|拍板|确认)/;
+const SELF_SIGNER_RE = /(?:我|本人|我自己)(?:这边|来|去|最终|最后|负责|进行|确认|（[^）]{1,8}）|\([^)]{1,8}\)){0,3}(?:签收|验收|确认完成|最终确认|确认)/;
 const QUESTION_OR_CHAT_RE = /(?:在吗|什么意思|怎么看|上次发|聊一下|问一下|帮我查|帮我看|代码怎么|是谁|为什么|能不能解释)/;
 
 function classifyMentionRole(text, mention, nextMentionStart = text.length) {
   const before = text.slice(Math.max(0, mention.start - 16), mention.start);
   const clauseEnd = Math.min(text.length, nextMentionStart);
-  const after = text.slice(mention.end, Math.min(clauseEnd, mention.end + 22));
+  const after = text.slice(mention.end, Math.min(clauseEnd, mention.end + 24));
+  const immediateClause = after.split(/[，,。！？；;\n]/)[0] || "";
 
-  if (REVIEWER_AFTER_RE.test(after) && REVIEWER_BEFORE_RE.test(before)) {
+  if (
+    (REVIEWER_AFTER_RE.test(after) || (immediateClause.length <= 16 && REVIEW_VERB_RE.test(immediateClause))) &&
+    REVIEWER_BEFORE_RE.test(before)
+  ) {
     return { role: "reviewer", strong: true };
   }
   if (SIGNER_AFTER_RE.test(after)) {
@@ -148,7 +153,7 @@ function classifyMentionRole(text, mention, nextMentionStart = text.length) {
   // Check clause-scoped wider window for adverbials like "林溪按最新数据导出..." / "请林溪把...导出来"
   const rawWider = text.slice(mention.end, Math.min(clauseEnd, mention.end + 36));
   const widerAfter = rawWider.split(/[。！？\n]/)[0] || "";
-  if (REVIEWER_BEFORE_RE.test(before) && /(?:复核|审核|核对|把关|审阅|查验|过目)/.test(widerAfter) && !ASSIGNEE_ACTION_VERB_RE.test(widerAfter.split(/(?:复核|审核|核对|把关|审阅|查验|过目)/)[0] || "")) {
+  if (REVIEWER_BEFORE_RE.test(before) && REVIEW_VERB_RE.test(widerAfter) && !/(?:导出|输出|生成|开发|实现|修复|排查)/.test(widerAfter.split(REVIEW_VERB_RE)[0] || "")) {
     return { role: "reviewer", strong: true };
   }
   if (ASSIGNEE_BEFORE_RE.test(before)) {
@@ -173,25 +178,36 @@ export function deriveHandoffTitle(text, matchedProjectName = "", mentions = [])
   if (lines.length > 1 && lines[0].length <= 42) {
     return lines[0];
   }
-  // Prefer extracting concise core object/action from first clause.
-  const firstSentence = raw.split(/[。！？\n]/)[0]?.trim() || raw;
-  const firstClause = firstSentence.split(/[，,；;]/)[0]?.trim() || firstSentence;
-  let core = firstClause;
+  // Strip leading locative project intro (e.g. "请在「零售运营」项目里，") before splitting clauses.
+  let body = raw.split(/[。！？\n]/)[0]?.trim() || raw;
   if (matchedProjectName) {
-    core = core.replace(new RegExp(`^${escapeRegExp(matchedProjectName)}[的\\s]*`, "i"), "").trim();
+    const pEsc = escapeRegExp(matchedProjectName);
+    body = body
+      .replace(new RegExp(`^(?:请|麻烦|帮忙)?(?:在|于|给|为|针对|关于)?[「《"'\\s]*${pEsc}[」》"'\\s]*(?:项目)?(?:里|中|内|下|的)?[，,、：:\\s]*`, "i"), "")
+      .trim();
   }
-  // Strip delegation phrases like "请<Name>处理" / "交给<Name>" while preserving task noun.
-  for (const m of mentions || []) {
-    if (!m?.matched) continue;
-    core = core.replace(
-      new RegExp(`(?:请|让|交给|交由|派给|由)?\\s*${escapeRegExp(m.matched)}(?:来|去|给|帮我|帮忙)?(?:处理|负责|接手|复核|审核|核对|签收|验收|做)?`, "gi"),
-      " ",
-    );
+  const clauses = body.split(/[，,；;]/).map((c) => c.trim()).filter(Boolean);
+  const stripMentions = (s) => {
+    let out = s;
+    for (const m of mentions || []) {
+      if (!m?.matched) continue;
+      out = out.replace(
+        new RegExp(`(?:请|让|交给|交由|派给|指派给|麻烦|安排|由)?\\s*${ROLE_PREFIX_OPT}\\s*${escapeRegExp(m.matched)}(?:来|去|给|帮我|帮忙|把)?(?:处理|负责|接手|复核|审核|核对|签收|验收|做)?`, "gi"),
+        " ",
+      );
+    }
+    return out.replace(/^(?:给|为|把|将|请|麻烦|帮忙|需要|要)\s*/, "").replace(/\s+/g, " ").trim();
+  };
+  let core = "";
+  for (const cl of clauses) {
+    const cleaned = stripMentions(cl);
+    if (cleaned.length >= 2) {
+      core = cleaned;
+      break;
+    }
   }
-  core = core.replace(/^(?:给|为|把|请|麻烦|帮忙|需要|要)\s*/, "").replace(/\s+/g, " ").trim();
-  // If core is a noun phrase like "对账表" and text mentions an action like "导出", combine naturally.
   if (core && core.length >= 2 && core.length <= 28) {
-    if (!/^(?:导出|生成|整理|修复|制作|准备|汇总|核对|更新|开发|实现|排查)/.test(core)) {
+    if (!/^(?:导出|输出|生成|整理|修复|制作|准备|汇总|核对|更新|开发|实现|排查)/.test(core)) {
       const verbMatch = raw.match(/(导出|生成|整理|修复|制作|准备|汇总|更新|开发|实现|排查)/);
       if (verbMatch && !core.includes(verbMatch[1])) {
         const combined = `${verbMatch[1]}${core}`;
@@ -200,7 +216,10 @@ export function deriveHandoffTitle(text, matchedProjectName = "", mentions = [])
     }
     return core;
   }
-  const clean = firstClause.replace(/\s+/g, " ").trim();
+  if (core.length > 28) {
+    return `${core.slice(0, 26).trim()}…`;
+  }
+  const clean = (clauses[0] || body || raw).replace(/\s+/g, " ").trim();
   return clean.length > 40 ? `${clean.slice(0, 38).trim()}…` : clean;
 }
 

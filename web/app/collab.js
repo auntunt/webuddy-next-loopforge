@@ -4012,13 +4012,17 @@ function collabResultHTML(d, {candidate:c, ai, receipt, questions, accepted, has
   const artifacts = [...(c?.artifacts || []), ...(ai?.artifacts || [])];
   const rulesUsed = c?.appliedRules || [];
   const nextRules = c?.nextRoundRules || [];
-  const acceptDisabled = !d.sheet || c?.verificationStatus === 'failed' || returned || notCurrent || stale || incomplete || runActiveNewRound || (accepted && !hasNextStage && d.topic.status === 'resolved');
+  const explicitSignerId = Number(d.topic?.signerUserId || 0);
+  const currentUid = Number(state.currentUser?.id || 0);
+  const notDesignatedSigner = explicitSignerId > 0 && currentUid > 0 && currentUid !== explicitSignerId;
+  const acceptDisabled = !d.sheet || c?.verificationStatus === 'failed' || returned || notCurrent || stale || incomplete || runActiveNewRound || notDesignatedSigner || (accepted && !hasNextStage && d.topic.status === 'resolved');
   let acceptLabel = '确认完成';
   if (returned) acceptLabel = '已退回，等待新版本';
   else if (notCurrent) acceptLabel = '旧版本不可验收';
   else if (runActiveNewRound) acceptLabel = '新一轮执行中，请等待新版本';
   else if (stale) acceptLabel = staleByRule ? '按新规则复验' : '按新要求复验';
   else if (incomplete) acceptLabel = '证据待补齐';
+  else if (notDesignatedSigner) acceptLabel = `待指定签收人（${d.topic?.signerName || topicOwner || '发起人'}）签收`;
   else if (accepted && hasNextStage) acceptLabel = '记录下一环境验收';
   else if (accepted) acceptLabel = d.topic.status === 'resolved' ? '已确认完成' : '标记已解决';
   const expectedRaw = d.sheet?.deliverableContract?.expectedFiles || c?.expectedFiles || d.run?.expectedFiles || [];
@@ -4061,7 +4065,7 @@ function collabResultHTML(d, {candidate:c, ai, receipt, questions, accepted, has
     </details>
     ${ai ? '<button type="button" data-session>查看 AI 会话</button>' : ''}
     ${notes.length ? `<h3>${(accepted && !hasNextStage && d.topic.status === 'resolved') ? '验收记录' : '需要你看'}</h3><ul>${notes.map(note => `<li>${esc(note)}</li>`).join('')}</ul>` : ''}
-    ${showTeamCollabHint ? `<p class="ct-muted">主责人：${esc(topicOwner)} · 同项目成员均可核对后退回修改或确认完成</p>` : ''}
+    ${showTeamCollabHint ? `<p class="ct-muted">${notDesignatedSigner ? `主责人：${esc(topicOwner)} · 业务签收由指定签收人（${esc(d.topic?.signerName || topicOwner)}）完成，同项目成员可核对后退回修改` : `主责人：${esc(topicOwner)} · 同项目成员均可核对后退回修改或确认完成`}</p>` : ''}
     ${!d.sheet ? '<p>交付单暂不可用，请等待刷新后验收</p>' : !c ? '<p>确认时将此会话登记为未验证的本地样例</p>' : ''}
     <div class="ct-card-actions">
       ${showStaleReverifyPrimary

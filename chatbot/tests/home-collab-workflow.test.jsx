@@ -180,6 +180,22 @@ describe("collab handoff parser (zero hardcoding)", () => {
     expect(r2.assigneeUserId).toBe(12);
     expect(r2.reviewerUserId).toBe(13);
     expect(r2.signerUserId).toBe(11);
+
+    // Exact natural phrasing from Blind Group 1 ("交给苏宁做一次复核", "最后由我来确认签收", locative intro)
+    const text3 =
+      "在零售运营项目里，麻烦林溪把已经核验过的订单按照原本的顺序导出到 result.csv，文件里只要保留 id 这一列就行；导完之后交给苏宁做一次复核，最后由我来确认签收。";
+    const r3 = parseCollabHandoff({
+      text: text3,
+      projects: sampleProjects,
+      users: sampleUsers,
+      currentUser: sampleUsers[0],
+    });
+    expect(r3.isHandoff).toBe(true);
+    expect(r3.projectId).toBe("proj-a");
+    expect(r3.assigneeUserId).toBe(2);
+    expect(r3.reviewerUserId).toBe(3);
+    expect(r3.signerUserId).toBe(1);
+    expect(r3.title).not.toContain("在零售运营项目里");
   });
 });
 
@@ -384,9 +400,22 @@ describe("HomeWelcome inline cards", () => {
     expect(dlLink).toHaveAttribute("download", "result.csv");
     expect(dlLink).not.toHaveAttribute("target", "_blank");
 
-    // Type comment and simulate a polling re-render -> typed comment MUST survive!
+    // Verify button order stays stable when typing a note (prevents accidental click-swap into 复核通过!)
+    const buttonsBefore = screen
+      .getAllByRole("button")
+      .filter((b) => /复核通过|退回重做/.test(b.textContent || ""))
+      .map((b) => b.dataset.homeAction);
+    expect(buttonsBefore).toEqual(["approve_review", "return_rework"]);
+
+    // Type comment and simulate a polling re-render -> typed comment MUST survive AND buttons MUST NOT swap!
     const input = screen.getByLabelText(/修改或复核意见/);
     fireEvent.change(input, { target: { value: "剔除 DD2031，其余不变" } });
+    const buttonsAfter = screen
+      .getAllByRole("button")
+      .filter((b) => /复核通过|退回重做/.test(b.textContent || ""))
+      .map((b) => b.dataset.homeAction);
+    expect(buttonsAfter).toEqual(["approve_review", "return_rework"]);
+
     rerender(
       <HomeWelcome
         onOpenView={vi.fn()}
@@ -402,8 +431,9 @@ describe("HomeWelcome inline cards", () => {
     );
     expect(screen.getByLabelText(/修改或复核意见/)).toHaveValue("剔除 DD2031，其余不变");
 
-    // Click primary 退回重做 button.
+    // Click 退回重做 button -> must invoke onReturnRework, NEVER onApproveReview.
     await userEvent.click(screen.getByRole("button", { name: "退回重做" }));
+    expect(onApproveReview).not.toHaveBeenCalled();
     expect(onReturnRework).toHaveBeenCalledWith(expect.objectContaining({ topicId: "ct_1" }), "剔除 DD2031，其余不变");
   });
 });

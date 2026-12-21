@@ -350,49 +350,28 @@ function HomeWorkCard({
         ) : null}
 
         {canReview && typeof onApproveReview === "function" && typeof onReturnRework === "function" ? (
-          trimmedNote ? (
-            <>
-              <button
-                type="button"
-                className="home-work-btn-primary"
-                data-home-action="return_rework"
-                disabled={isBusy}
-                onClick={() => onReturnRework(item, trimmedNote)}
-              >
-                {isBusy ? "正在退回…" : "退回重做"}
-              </button>
-              <button
-                type="button"
-                className="home-work-btn-secondary"
-                data-home-action="approve_review"
-                disabled={isBusy}
-                onClick={() => onApproveReview(item, trimmedNote)}
-              >
-                复核通过
-              </button>
-            </>
-          ) : (
-            <>
-              <button
-                type="button"
-                className="home-work-btn-primary"
-                data-home-action="approve_review"
-                disabled={isBusy}
-                onClick={() => onApproveReview(item, "")}
-              >
-                {isBusy ? "正在提交…" : "复核通过"}
-              </button>
-              <button
-                type="button"
-                className="home-work-btn-secondary"
-                data-home-action="return_rework"
-                disabled={isBusy || !trimmedNote}
-                onClick={() => onReturnRework(item, trimmedNote)}
-              >
-                退回重做
-              </button>
-            </>
-          )
+          <>
+            <button
+              key="approve_review"
+              type="button"
+              className={trimmedNote ? "home-work-btn-secondary" : "home-work-btn-primary"}
+              data-home-action="approve_review"
+              disabled={isBusy}
+              onClick={() => onApproveReview(item, trimmedNote)}
+            >
+              {isBusy && !trimmedNote ? "正在提交…" : "复核通过"}
+            </button>
+            <button
+              key="return_rework"
+              type="button"
+              className={trimmedNote ? "home-work-btn-primary" : "home-work-btn-secondary"}
+              data-home-action="return_rework"
+              disabled={isBusy || !trimmedNote}
+              onClick={() => onReturnRework(item, trimmedNote)}
+            >
+              {isBusy && trimmedNote ? "正在退回…" : "退回重做"}
+            </button>
+          </>
         ) : null}
 
         {canAccept && typeof onAcceptDelivery === "function" ? (

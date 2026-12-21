@@ -2913,8 +2913,8 @@ export default function App() {
                   <div className="menu-anchor">
                     <button
                       ref={projectPicker}
-                      className={`context-pill project-picker${chat.projectId ? "" : " is-unset"}`}
-                      title="对话所属的项目：需求、仓库、角色和 SOP 都按项目区分"
+                      className={`context-pill project-picker${chat.projectId || !chat.activeId ? "" : " is-unset"}`}
+                      title="在首页直接说出项目名即可自动匹配；也可手动指定项目"
                       aria-label="选择项目"
                       aria-haspopup="listbox"
                       aria-expanded={menu?.type === "project"}
@@ -2930,7 +2930,7 @@ export default function App() {
                           ? projectName
                           : chat.activeId
                             ? "绑定项目"
-                            : "选择项目"}
+                            : "自动匹配项目"}
                       </span>
                       <HarnessIcon name="chevron-down" size={12} />
                     </button>
@@ -3108,7 +3108,7 @@ export default function App() {
                     placeholder={
                       chat.activeId
                         ? "告诉我接下来想做点什么"
-                        : "聊聊你的想法，或直接写交给同事的任务（说明项目、执行人和复核人）"
+                        : "直接输入要交给同事的事（说出项目、执行人和复核人即可自动识别，无需先选项目）"
                     }
                     value={text}
                     aria-expanded={!!mention}
@@ -3339,7 +3339,7 @@ export default function App() {
                           chat.busy
                             ? "当前回复结束后自动发送"
                             : canHandoffHomeToCollab
-                              ? "带入协作文档私有草稿（提交前仅本人可见）"
+                              ? "发送（已识别同事与项目时直接发起协作）"
                               : undefined
                         }
                         disabled={
