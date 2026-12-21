@@ -8,5 +8,12 @@
   "frontend:dev:serverUrl": "auto",
   "author": {
     "name": "Webuddy"
+  },
+  "info": {
+    "companyName": "Webuddy",
+    "productName": "Webuddy Companion",
+    "productVersion": "1.0.0",
+    "copyright": "Copyright © Webuddy",
+    "comments": "团队协作、跨设备工作区同步与本地 AI 执行端"
   }
 }

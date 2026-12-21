@@ -6,7 +6,7 @@
 # GET /runners/webuddy-companion.
 set -euo pipefail
 
-export PATH="/Users/cloudwaveai/.orbstack/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:${PATH:-}"
+export PATH="/Users/cloudwaveai/.orbstack/bin:/opt/homebrew/bin:/usr/local/bin:${HOME}/go/bin:/usr/bin:/bin:/usr/sbin:/sbin:${PATH:-}"
 
 BASE_DIR="${WEBUDDY_SERVER_DIR:-$HOME/webuddy-server}"
 REPO_DIR="${WEBUDDY_REPO_DIR:-$BASE_DIR/repo}"
@@ -18,14 +18,22 @@ VERSION="${WEBUDDY_VERSION:-v0.1.0-collab}"
 HEALTH_URL="${WEBUDDY_HEALTH_URL:-http://127.0.0.1:8095/api/health}"
 LAUNCHD_LABEL="${WEBUDDY_LAUNCHD_LABEL:-com.cloudwave.webuddy}"
 COMPANION_TARGETS="${WEBUDDY_COMPANION_TARGETS:-darwin/arm64 darwin/amd64 linux/amd64 windows/amd64}"
+BUILD_DESKTOP="${WEBUDDY_BUILD_DESKTOP:-auto}"
+DESKTOP_DIR="${WEBUDDY_DESKTOP_DIR:-$BIN_DIR/desktop-releases}"
+DESKTOP_TARGETS="${WEBUDDY_DESKTOP_TARGETS:-darwin/arm64 windows/amd64}"
+DESKTOP_PUBLISH_TAG="${WEBUDDY_DESKTOP_PUBLISH_TAG:-}"
+GITHUB_REPO="${WEBUDDY_GITHUB_REPO:-auntunt/webuddy-next-loopforge}"
 
 FORCE=0
 SYNC_LOCAL_COMPANION=0
-for arg in "$@"; do
-  case "$arg" in
-    --force) FORCE=1 ;;
-    --sync-local-companion) SYNC_LOCAL_COMPANION=1 ;;
-    *) echo "unknown flag: $arg" >&2; exit 2 ;;
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --force) FORCE=1; shift ;;
+    --sync-local-companion) SYNC_LOCAL_COMPANION=1; shift ;;
+    --build-desktop) BUILD_DESKTOP=1; shift ;;
+    --no-desktop) BUILD_DESKTOP=0; shift ;;
+    --publish-github) DESKTOP_PUBLISH_TAG="$2"; BUILD_DESKTOP=1; shift 2 ;;
+    *) echo "unknown flag: $1" >&2; exit 2 ;;
   esac
 done
 
@@ -91,7 +99,52 @@ deployed_sha="$(cat "$STATE_DIR/deployed-commit" 2>/dev/null || true)"
 failed_sha="$(cat "$STATE_DIR/failed-commit" 2>/dev/null || true)"
 short_remote="${remote_sha:0:8}"
 
+run_desktop_build() {
+  [[ "$BUILD_DESKTOP" != "0" && -f "$REPO_DIR/desktop/scripts/build-all-on-mac.sh" ]] || return 0
+  local need_desktop=0
+  local desktop_deployed_sha
+  desktop_deployed_sha="$(cat "$STATE_DIR/desktop-deployed-commit" 2>/dev/null || true)"
+  if [[ "$FORCE" == "1" || "$BUILD_DESKTOP" == "1" || ! -f "$DESKTOP_DIR/manifest.json" || -z "$desktop_deployed_sha" ]]; then
+    need_desktop=1
+  elif git -C "$REPO_DIR" cat-file -e "$desktop_deployed_sha^{commit}" 2>/dev/null; then
+    if [[ -n "$(git -C "$REPO_DIR" diff --name-only "$desktop_deployed_sha..$remote_sha" -- desktop/ cmd/webuddy-companion/ internal/companion/)" ]]; then
+      need_desktop=1
+    fi
+  else
+    need_desktop=1
+  fi
+  [[ "$need_desktop" == "1" ]] || return 0
+
+  log "building desktop packages (${DESKTOP_TARGETS}) into ${DESKTOP_DIR}"
+  local desktop_cmd=(
+    bash "$REPO_DIR/desktop/scripts/build-all-on-mac.sh"
+    --out "$DESKTOP_DIR"
+    --version "$VERSION"
+    --commit "$remote_sha"
+    --targets "$DESKTOP_TARGETS"
+    --companion-dir "$BIN_DIR"
+    --github-repo "$GITHUB_REPO"
+  )
+  if [[ -n "$DESKTOP_PUBLISH_TAG" ]]; then
+    desktop_cmd+=(--publish-github "$DESKTOP_PUBLISH_TAG" --prerelease)
+  fi
+  if GO_BIN="$GO_BIN" "${desktop_cmd[@]}"; then
+    echo "$remote_sha" > "$STATE_DIR/desktop-deployed-commit"
+    log "published desktop packages to ${DESKTOP_DIR} (GET /deploy/desktop)"
+  else
+    if [[ "$BUILD_DESKTOP" == "1" ]]; then
+      log "ERROR: desktop package build failed for $short_remote"
+      exit 1
+    fi
+    log "WARN: optional desktop package build skipped/failed for $short_remote (server deploy unaffected)"
+  fi
+}
+
 if [[ "$FORCE" != "1" && "$remote_sha" == "$deployed_sha" && "$local_sha" == "$remote_sha" && -x "$BIN_DIR/agentflow" && -x "$BIN_DIR/webuddy-companion-darwin-arm64" ]]; then
+  if [[ "$BUILD_DESKTOP" == "1" ]]; then
+    GO_BIN="$(find_go || true)"
+    run_desktop_build
+  fi
   exit 0
 fi
 
@@ -246,6 +299,11 @@ if [[ "$SYNC_LOCAL_COMPANION" == "1" && -f "$BIN_DIR/webuddy-companion-darwin-ar
   launchctl kickstart -k "gui/${uid}/com.cloudwave.webuddy-companion" || true
   log "synced local Mac mini companion binary"
 fi
+
+# Optionally build & publish macOS + Windows desktop zips into $DESKTOP_DIR
+# (automatically served by /deploy/desktop) and optionally to GitHub Releases
+# (0 GitHub Actions cost).
+run_desktop_build
 
 # Keep installed wrapper script in sync with repository copy.
 if [[ -f "$REPO_DIR/scripts/webuddy-macmini-autodeploy.sh" && "$BASE_DIR/auto-deploy.sh" != "$REPO_DIR/scripts/webuddy-macmini-autodeploy.sh" ]]; then
