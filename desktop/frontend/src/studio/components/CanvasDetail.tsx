@@ -1,0 +1,977 @@
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type MouseEvent,
+  type ReactNode,
+} from 'react';
+import { SquareTerminalIcon, XIcon } from 'lucide-react';
+import { randomUUID } from '../adapters/utils';
+import {
+  buildCancelLoopGuardFromState,
+  webuddyCompanionApi as api,
+  type CollabBlockingQuestion,
+  type CollabLoopState,
+  type CollabTopic,
+} from '../client';
+import { displayName, metadata } from '../state/canvas';
+import { deliverySheet } from '../state/deliverySheet';
+import { taskPresentation } from '../state/taskPresentation';
+import { taskRun } from '../state/taskRun';
+import type { Studio } from '../state/useStudioCanvas';
+import { AgentPill } from './AgentSwitch';
+import { fileSize } from './CommandComposer';
+import { DeliverySheetPanel } from './DeliverySheetPanel';
+import { Stance } from './EvidenceTrail';
+import { TaskOutcomeCard } from './TaskOutcomeCard';
+
+function toolDisplayName(toolId: string): string {
+  const k = (toolId || '').toLowerCase();
+  if (k === 'claude') return 'Claude Code';
+  if (k === 'codex') return 'Codex';
+  if (k === 'gemini') return 'Gemini CLI';
+  if (k === 'kimi') return 'Kimi CLI';
+  if (k === 'cursor-agent') return 'Cursor CLI';
+  if (k === 'opencode') return 'OpenCode';
+  return toolId || 'AI CLI';
+}
+
+function Preview({
+  name,
+  type,
+  url,
+  file,
+}: {
+  name: string;
+  type: string;
+  url?: string;
+  file?: File;
+}) {
+  const bind = (
+    node: HTMLImageElement | HTMLMediaElement | HTMLIFrameElement | HTMLAnchorElement | null,
+  ) => {
+    if (!file || !node) return;
+    const src = URL.createObjectURL(file);
+    if (node instanceof HTMLAnchorElement) node.href = src;
+    else node.src = src;
+    return () => URL.revokeObjectURL(src);
+  };
+  return (
+    <div data-wb="preview">
+      {type.startsWith('image') ? (
+        <img ref={bind} src={url} alt={name} />
+      ) : type.startsWith('video') ? (
+        <video controls preload="metadata" ref={bind} src={url} />
+      ) : type.startsWith('audio') ? (
+        <audio controls ref={bind} src={url} />
+      ) : type.includes('pdf') || /\.pdf$/i.test(name) ? (
+        <iframe aria-label={name} ref={bind} sandbox="allow-same-origin" src={url} />
+      ) : null}
+      <a ref={bind} href={url} download={name}>
+        {name}
+        {file && ' · ' + fileSize(file.size)} ↗
+      </a>
+    </div>
+  );
+}
+
+export function menuPoint(event: MouseEvent) {
+  event.preventDefault();
+  const rect = event.currentTarget.getBoundingClientRect();
+  return event.type === 'contextmenu'
+    ? { x: event.clientX, y: event.clientY }
+    : { x: rect.left, y: rect.bottom + 4 };
+}
+
+export function CanvasMenu({
+  point,
+  close,
+  children,
+}: {
+  point: { x: number; y: number };
+  close: () => void;
+  children: ReactNode;
+}) {
+  const ref = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const menu = ref.current;
+    if (!menu) return;
+    try {
+      menu.showPopover();
+    } catch {
+      // fallback if popover unsupported
+    }
+    menu.style.left =
+      Math.max(4, Math.min(point.x, window.innerWidth - menu.offsetWidth - 6)) + 'px';
+    menu.style.top =
+      Math.max(4, Math.min(point.y, window.innerHeight - menu.offsetHeight - 6)) + 'px';
+    const hide = () => {
+      try {
+        menu.hidePopover();
+      } catch {
+        close();
+      }
+    };
+    window.addEventListener('wheel', hide, true);
+    return () => window.removeEventListener('wheel', hide, true);
+  }, [point, close]);
+
+  return (
+    <div
+      data-wb="context-menu"
+      ref={ref}
+      popover="auto"
+      onToggle={(e) => {
+        if ((e as unknown as { newState?: string }).newState === 'closed') close();
+      }}
+      onClick={close}
+    >
+      {children}
+    </div>
+  );
+}
+
+export function DeleteTopic({
+  s,
+  topic,
+  board = false,
+}: {
+  s: Studio;
+  topic: CollabTopic;
+  board?: boolean;
+}) {
+  const label = board ? '删除画板' : '删除任务';
+  return (
+    <button
+      type="button"
+      data-wb="delete-topic"
+      disabled={s.busy}
+      onClick={() => {
+        const scope = s.local[topic.id] ? '本地' : '团队共享';
+        const warning = taskRun(topic)
+          ? '不会停止独立线程，也不会删除本地 Git 目录。'
+          : '不会删除本地 Git 目录。';
+        if (
+          window.confirm(
+            `确认删除${scope}${board ? '画板及对应事项' : '事项'}「${topic.title}」？\n${warning}`,
+          )
+        ) {
+          void s.perform(() => s.remove(topic));
+        }
+      }}
+    >
+      {label}
+    </button>
+  );
+}
+
+function TeamChat({
+  s,
+  topic,
+  onStarted,
+}: {
+  s: Studio;
+  topic: CollabTopic;
+  onStarted: () => void;
+}) {
+  const [text, setText] = useState('');
+  const [target, setTarget] = useState('');
+  const messages = useRef<HTMLDivElement>(null);
+  const [error, setError] = useState('');
+  const detail = s.details[topic.id];
+  const entries = [...(detail?.entries ?? [])].sort(
+    (a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt),
+  );
+
+  const send = () => {
+    const message = text.trim();
+    if (!message || s.busy) return;
+    if (target) {
+      const dest = s.devices.find((d) => d.id === target);
+      if (!dest || dest.status === 'offline') {
+        setError('所选 AI 当前离线或不可用，请重新选择。');
+        return;
+      }
+    }
+    setError('');
+    void s.perform(async () => {
+      try {
+        if (target) {
+          if ((await s.dispatch(topic, target, false, message)) === 'started') onStarted();
+        } else await s.entry(topic, message);
+        setText('');
+        requestAnimationFrame(() => {
+          if (messages.current) messages.current.scrollTop = messages.current.scrollHeight;
+        });
+      } catch (e) {
+        setError(e instanceof Error ? e.message : String(e));
+      }
+    });
+  };
+
+  return (
+    <div data-wb="team-chat">
+      <div ref={messages} data-wb="messages">
+        <article data-wb="bubble" data-original="">
+          <small>{displayName(topic.createdBy || '')}</small>
+          <p>{metadata(topic).rawSpoken || topic.docMarkdown}</p>
+          {detail?.sources.map((src) => (
+            <Preview
+              key={src.id}
+              name={src.fileName}
+              type={src.mediaKind === 'file' ? src.mimeType : src.mediaKind || src.mimeType}
+              url={
+                s.base.replace(/\/$/, '') +
+                '/api/collab/topics/' +
+                encodeURIComponent(topic.id) +
+                '/sources/' +
+                encodeURIComponent(src.id) +
+                '/raw'
+              }
+            />
+          ))}
+          {s.files[topic.id]?.map((file) => (
+            <Preview
+              key={file.name + file.size + file.lastModified}
+              file={file}
+              name={file.name}
+              type={file.type}
+            />
+          ))}
+        </article>
+        {entries.map((e) => (
+          <article key={e.id} data-wb="bubble" id={`entry-${e.id}`} tabIndex={-1}>
+            <small>
+              {displayName(e.authorName || e.agentName || '')}{' '}
+              {e.stance && <Stance stance={e.stance} />}
+            </small>
+            <p>{e.bodyMarkdown}</p>
+            {(e.stance === 'decision' || e.kind === 'acceptance_receipt') &&
+              !s.offline &&
+              !s.local[topic.id] &&
+              topic.projectId && (
+                <button
+                  type="button"
+                  data-wb="promote-entry-btn"
+                  disabled={s.busy}
+                  onClick={() =>
+                    void s.perform(async () => {
+                      const res = await api.promoteCollabTopicRule(s.base, topic.id, {
+                        sourceEntryId: e.id,
+                        scope: 'project',
+                        approve: true,
+                      });
+                      await s.refresh(topic.id);
+                      s.notify(`已沉淀并批准项目规则（v${res.item.version || 1}）`);
+                    })
+                  }
+                >
+                  沉淀为规则
+                </button>
+              )}
+          </article>
+        ))}
+      </div>
+      {error && (
+        <p role="alert" data-wb="handoff-error">
+          {error}
+        </p>
+      )}
+      <div data-wb="session-input">
+        <select
+          aria-label="发送给"
+          value={target}
+          disabled={s.busy}
+          onChange={(e) => {
+            const next = e.target.value;
+            setTarget(next);
+            if (next) s.setDeviceId(next);
+            setError('');
+          }}
+        >
+          <option value="">团队留言</option>
+          <optgroup label="本机 Agent">
+            {s.localAgents.map((d) => (
+              <option key={d.id} value={d.id} disabled={d.status === 'offline'}>
+                交给 {d.label}
+                {d.model ? ` · ${d.model}` : d.status === 'offline' ? ' · 未就绪' : ''}
+              </option>
+            ))}
+          </optgroup>
+          {s.remoteDevices.length > 0 && (
+            <optgroup label="远程设备">
+              {s.remoteDevices.map((d) => (
+                <option key={d.id} value={d.id} disabled={d.status === 'offline'}>
+                  交给 {d.label}
+                  {d.status === 'offline' ? ' · 离线' : d.status === 'busy' ? ' · 忙碌' : ''}
+                </option>
+              ))}
+            </optgroup>
+          )}
+        </select>
+        <textarea
+          aria-label="消息"
+          placeholder="说点什么…"
+          rows={1}
+          value={text}
+          readOnly={s.busy}
+          onChange={(e) => setText(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+              e.preventDefault();
+              send();
+            }
+          }}
+        />
+        <button type="button" disabled={s.busy || !text.trim()} onClick={send}>
+          发送
+        </button>
+      </div>
+    </div>
+  );
+}
+
+export function CanvasDetail({
+  s,
+  topic,
+  onOpen,
+}: {
+  s: Studio;
+  topic: CollabTopic;
+  onOpen: (id: string) => void;
+}) {
+  const [menu, setMenu] = useState<ReturnType<typeof menuPoint> | null>(null);
+  const [section, setSection] = useState('');
+  const [activeView, setActiveView] = useState<'auto' | 'pty' | 'team'>('auto');
+  const [loop, setLoop] = useState<CollabLoopState | null>(s.details[topic.id]?.loop ?? null);
+  const [editing, setEditing] = useState(false);
+  const [loopFeedback, setLoopFeedback] = useState('');
+  const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
+
+  const toggle = (key: string) => setSection(section === key ? '' : key);
+  const close = () => s.setDetailId('');
+  const detail = s.details[topic.id];
+  const meta = metadata(topic);
+  const ptySession = s.topicPtySession?.(topic.id);
+  const ptyRunning = Boolean(ptySession && ptySession.state !== 'exited');
+  const loopActive = Boolean(loop && ['queued', 'running', 'verifying'].includes(loop.status));
+  const resolvedView: 'pty' | 'team' =
+    activeView === 'pty' && ptySession
+      ? 'pty'
+      : activeView === 'team'
+        ? 'team'
+        : ptyRunning
+          ? 'pty'
+          : 'team';
+
+  useEffect(() => {
+    if (s.offline || s.local[topic.id]) return;
+    let stopped = false;
+    const poll = () => {
+      void api
+        .getCollabLoop(s.base, topic.id)
+        .then((res) => {
+          if (!stopped) setLoop(res.loop ?? null);
+        })
+        .catch(() => {});
+    };
+    poll();
+    const id = setInterval(poll, 4000);
+    return () => {
+      stopped = true;
+      clearInterval(id);
+    };
+  }, [s.base, s.offline, s.local, topic.id]);
+
+  const {
+    label: status,
+    tone,
+    outcome,
+    openQuestions,
+    repliedQuestions,
+    pendingReply,
+    pendingContinue,
+  } = taskPresentation(topic, detail, null, ptySession, loop);
+  const sheet = deliverySheet(detail);
+  const candidate = sheet.current;
+  const count = detail?.entries.length ?? 0;
+  const showProgress = () => setActiveView('auto');
+  const teamChatView = <TeamChat s={s} topic={topic} onStarted={showProgress} />;
+
+  const submitQuestionReply = async (q: CollabBlockingQuestion) => {
+    const reply = (replyDrafts[q.questionId] ?? '').trim();
+    if (!reply) return;
+    const res = await api.replyCollabQuestion(s.base, topic.id, q.questionId, {
+      reply,
+      requestId: randomUUID(),
+    });
+    setReplyDrafts((old) => {
+      const next = { ...old };
+      delete next[q.questionId];
+      return next;
+    });
+    void api.pollCollabCommands(s.base).catch(() => {});
+    await s.refresh(topic.id);
+    s.notify(
+      res.deviceOnline ? '已答复，等待执行端接收' : '已答复。执行设备恢复后将继续，无需重复提交',
+    );
+  };
+
+  const start = async (text = '') => {
+    const trimmed = text.trim();
+    const shouldQueueFollowUp = Boolean(
+      trimmed &&
+        !s.local[topic.id] &&
+        (candidate || topic.executorDeviceId || detail?.latestRun || loop),
+    );
+    if (shouldQueueFollowUp) {
+      try {
+        const res = await api.followUpCollabTopic(s.base, topic.id, {
+          feedback: trimmed,
+          ...(candidate ? { candidateId: candidate.id, parentEntryId: candidate.id } : {}),
+          requestId: randomUUID(),
+        });
+        void api.pollCollabCommands(s.base).catch(() => {});
+        await s.refresh(topic.id);
+        const targetName =
+          res.targetDeviceName || displayName(topic.executorDeviceName || '') || '执行设备';
+        s.notify(
+          res.deliveryState === 'unassigned'
+            ? '修改已保存并加入待处理队列，待执行设备领取或手动启动'
+            : res.deviceOnline
+              ? `修改已保存，正在送达 ${targetName}（等待接收）`
+              : `修改已保存。${targetName}恢复后继续，无需再次提交`,
+        );
+        setEditing(false);
+        setLoopFeedback('');
+        showProgress();
+        return;
+      } catch (err) {
+        const httpErr = err as { routeMissing?: boolean };
+        if (!httpErr?.routeMissing) throw err;
+      }
+    }
+    if (
+      loop &&
+      loop.status !== 'cancelled' &&
+      (loopActive || loop.status === 'waiting_human' || outcome?.source === 'loop')
+    ) {
+      const res = await api.continueCollabLoop(s.base, topic.id, {
+        feedback: trimmed || meta.rawSpoken || topic.docMarkdown || topic.title,
+      });
+      setLoop(res.loop);
+    } else if ((await s.dispatch(topic, s.device.id, false, trimmed)) !== 'started') {
+      return;
+    }
+    setEditing(false);
+    setLoopFeedback('');
+    showProgress();
+  };
+
+  const confirm = () => {
+    if (candidate && !sheet.signed) {
+      setSection('sign');
+      return;
+    }
+    void s.perform(() => s.act(topic.id, 'deliver', ''));
+  };
+
+  const unavailable = s.busy || s.offline || !!s.local[topic.id];
+  const initial = status === '未开始' || status === '讨论中';
+
+  const review = async () => {
+    const project = s.resolveTopicProject(topic);
+    if (!project?.workspaceRoot) throw new Error('请先在本地工作区关联对应仓库，再检查代码。');
+    const res = await api.astraReview(s.base, topic.id, {
+      workspacePath: project.workspaceRoot,
+      uncommitted: true,
+    });
+    await s.refresh(topic.id);
+    s.notify(`检查代码已回写（${res.mode || 'uncommitted'}）`);
+  };
+
+  return (
+    <>
+      <button type="button" aria-label="关闭浮层" data-wb="session-veil" onClick={close} />
+      <section
+        data-wb="canvas-detail"
+        data-dock="true"
+        role="dialog"
+        aria-label={topic.title}
+        onDragOver={(e) => {
+          e.stopPropagation();
+          e.preventDefault();
+        }}
+        onDrop={(e) => {
+          e.stopPropagation();
+          e.preventDefault();
+        }}
+      >
+        <header data-wb="session-head">
+          <div>
+            <h2>{topic.title}</h2>
+            <span data-wb="work-badge" data-work={tone}>
+              <i />
+              {status}
+            </span>
+          </div>
+          <button
+            type="button"
+            aria-label="更多操作"
+            aria-expanded={!!menu}
+            onClick={(e) => setMenu(menu ? null : menuPoint(e))}
+          >
+            ···
+          </button>
+          <button type="button" aria-label="关闭详情" onClick={close}>
+            <XIcon size={17} />
+          </button>
+        </header>
+        {menu && (
+          <CanvasMenu point={menu} close={() => setMenu(null)}>
+            <button
+              type="button"
+              disabled={s.busy || s.offline || !!s.local[topic.id]}
+              onClick={() => void s.perform(() => s.wakeTopicTerminal(topic))}
+            >
+              在系统终端打开
+            </button>
+            <button
+              type="button"
+              disabled={s.busy || s.offline || !!s.local[topic.id]}
+              onClick={() =>
+                void s.perform(async () => {
+                  const next = await s.startTopicLoop(topic);
+                  setLoop(next);
+                })
+              }
+            >
+              后台持续执行
+            </button>
+            <button type="button" disabled={!detail} onClick={() => toggle('delivery')}>
+              版本与验收
+            </button>
+            <button
+              type="button"
+              disabled={s.busy || s.offline || !!s.local[topic.id]}
+              onClick={() => void s.perform(review)}
+            >
+              检查代码
+            </button>
+            <button type="button" onClick={() => toggle('prompt')}>
+              查看发送给 AI 的内容
+            </button>
+            <button
+              type="button"
+              disabled={!!s.local[topic.id]}
+              onClick={() => {
+                close();
+                onOpen(topic.id);
+              }}
+            >
+              打开完整任务视图
+            </button>
+            <DeleteTopic s={s} topic={topic} />
+          </CanvasMenu>
+        )}
+        <div data-wb="task-top">
+          {(topic.assigneeName || topic.reviewerName || topic.signerName) && (
+            <div data-wb="role-chips">
+              {topic.assigneeName && (
+                <span>
+                  执行 <strong>{topic.assigneeName}</strong>
+                </span>
+              )}
+              {topic.reviewerName && (
+                <span>
+                  复核 <strong>{topic.reviewerName}</strong>
+                </span>
+              )}
+              {topic.signerName && (
+                <span>
+                  签收 <strong>{topic.signerName}</strong>
+                </span>
+              )}
+            </div>
+          )}
+          {detail && (
+            <div data-wb="continuity-meta">
+              {topic.executorDeviceName && (
+                <span>执行端：{displayName(topic.executorDeviceName)}</span>
+              )}
+              {detail.linkedIssue?.key && (
+                <span>
+                  需求 {detail.linkedIssue.key}（{detail.linkedIssue.status}）
+                </span>
+              )}
+              {(detail.rules?.length ?? 0) > 0 && <span>已生效规则 {detail.rules!.length} 条</span>}
+              {detail.notificationConfigured === false && <span>未配置通知通道</span>}
+            </div>
+          )}
+          {detail?.pendingDecisionAdoption && (
+            <p data-wb="handoff-receipt">
+              运行中有新决议（R{detail.pendingDecisionAdoption.revisionNumber}
+              ），将在下一安全阶段采纳
+            </p>
+          )}
+          {[...openQuestions, ...repliedQuestions].map((q) => {
+            const replied = q.status === 'replied';
+            const draft = replyDrafts[q.questionId] ?? '';
+            return (
+              <div key={q.questionId} data-wb="blocking-question">
+                <strong>
+                  {replied ? '已答复 · 等待执行端接收' : '需要你决定'}
+                  {q.round ? ` · 第 ${q.round} 轮` : ''}
+                  {q.assignee ? ` · 负责确认：${displayName(q.assignee)}` : ''}
+                </strong>
+                <p>{q.prompt}</p>
+                {q.impact && <small>影响：{q.impact}</small>}
+                {replied ? (
+                  <small>
+                    已提交答复：{q.reply || ''}（执行设备确认接收后才会恢复为「正在做」）
+                  </small>
+                ) : (
+                  <>
+                    {(q.options?.length ?? 0) > 0 && (
+                      <div data-wb="question-options">
+                        {q.options!.map((opt) => (
+                          <button
+                            key={opt}
+                            type="button"
+                            onClick={() =>
+                              setReplyDrafts((old) => ({ ...old, [q.questionId]: opt }))
+                            }
+                          >
+                            {opt}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                    <form
+                      data-wb="session-input"
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        if (draft.trim()) void s.perform(() => submitQuestionReply(q));
+                      }}
+                    >
+                      <textarea
+                        aria-label={`答复 ${q.prompt}`}
+                        placeholder="输入决定（仅用于本次任务，不会自动升级为全员规则）"
+                        rows={2}
+                        value={draft}
+                        onChange={(e) =>
+                          setReplyDrafts((old) => ({ ...old, [q.questionId]: e.target.value }))
+                        }
+                      />
+                      <button type="submit" disabled={unavailable || !draft.trim()}>
+                        答复并继续
+                      </button>
+                    </form>
+                  </>
+                )}
+              </div>
+            );
+          })}
+          {status === '等待执行端' && openQuestions.length === 0 && (
+            <p>
+              {pendingReply
+                ? `答复已保存，等待 ${displayName(topic.executorDeviceName || '') || '执行设备'} 接收后继续。`
+                : pendingContinue
+                  ? `修改已保存。${displayName(topic.executorDeviceName || '') || '执行设备'}恢复后继续，无需再次提交。`
+                  : `任务已排队，等待 ${displayName(topic.executorDeviceName || '') || '执行设备'} 接收。`}
+            </p>
+          )}
+          {outcome ? (
+            <TaskOutcomeCard key={outcome.eventId} outcome={outcome} base={s.base} variant="detail" />
+          ) : initial ? (
+            <p>AI 还没开始。可以直接使用这条任务的要求。</p>
+          ) : null}
+          {((candidate?.appliedRules?.length ?? 0) > 0 || (detail?.rules?.length ?? 0) > 0) && (
+            <details data-wb="rules-details">
+              <summary>
+                已应用{' '}
+                {(candidate?.appliedRules?.length ? candidate.appliedRules : detail!.rules!).length}{' '}
+                条已批准规则（点击展开来源）
+              </summary>
+              <ul>
+                {(candidate?.appliedRules?.length ? candidate.appliedRules : detail!.rules!).map(
+                  (r) => (
+                    <li key={`${r.id}@${r.version}`}>
+                      <code>
+                        {r.id}@v{r.version || 1}
+                      </code>{' '}
+                      {r.title}
+                      {r.approvedBy ? ` · 审批人：${displayName(r.approvedBy)}` : ''}
+                    </li>
+                  ),
+                )}
+              </ul>
+            </details>
+          )}
+          <div data-wb="task-actions">
+            {initial ? (
+              <>
+                <button
+                  type="button"
+                  disabled={unavailable}
+                  onClick={() => void s.perform(() => start())}
+                >
+                  ▶ 让 {s.device.label} 开始做
+                </button>
+                <AgentPill s={s} />
+              </>
+            ) : status === '待复核' ? (
+              <>
+                <button type="button" onClick={() => setSection('delivery')}>
+                  打开交付单并复核
+                </button>
+                <button type="button" aria-expanded={editing} onClick={() => setEditing(!editing)}>
+                  退回/接着改
+                </button>
+              </>
+            ) : status === '等你确认' ? (
+              <>
+                <button
+                  type="button"
+                  disabled={
+                    unavailable || !!detail?.deliveryError || (!!candidate && !sheet.canSign)
+                  }
+                  onClick={confirm}
+                >
+                  {sheet.returned
+                    ? '已退回，等待新版本'
+                    : candidate?.stale || candidate?.needsReverify
+                      ? '需按新决议复验'
+                      : sheet.incomplete
+                        ? '证据待补齐'
+                        : sheet.awaitingNextEnv
+                          ? '记录下一环境验收'
+                          : '✓ 确认通过'}
+                </button>
+                <button type="button" aria-expanded={editing} onClick={() => setEditing(!editing)}>
+                  接着改
+                </button>
+              </>
+            ) : status === '需要你回答' ? (
+              openQuestions.length === 0 ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (ptyRunning) setActiveView('pty');
+                    else setEditing(true);
+                  }}
+                >
+                  去回答
+                </button>
+              ) : null
+            ) : status === '等待执行端' ? (
+              <button type="button" onClick={() => setActiveView('team')}>
+                查看修改要求
+              </button>
+            ) : status === '已完成' ? (
+              <button
+                type="button"
+                disabled={unavailable}
+                onClick={() =>
+                  void s.perform(async () => {
+                    await s.act(topic.id, 'reopen', '');
+                    setEditing(true);
+                  })
+                }
+              >
+                重新打开并继续改
+              </button>
+            ) : (
+              status !== '正在做' && (
+                <button
+                  type="button"
+                  disabled={unavailable}
+                  onClick={() => void s.perform(() => start())}
+                >
+                  重新开始
+                </button>
+              )
+            )}
+          </div>
+          {editing && (
+            <form
+              data-wb="session-input"
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (loopFeedback.trim()) void s.perform(() => start(loopFeedback.trim()));
+              }}
+            >
+              <textarea
+                aria-label="补充要求"
+                placeholder="想让 AI 继续做什么？"
+                value={loopFeedback}
+                onChange={(e) => setLoopFeedback(e.target.value)}
+              />
+              <button type="submit" disabled={unavailable || !loopFeedback.trim()}>
+                发送给 AI
+              </button>
+            </form>
+          )}
+        </div>
+        <div data-wb="session-tabs">
+          {ptySession && (
+            <button
+              type="button"
+              aria-pressed={resolvedView === 'pty'}
+              onClick={() => setActiveView('pty')}
+            >
+              终端过程
+            </button>
+          )}
+          <button
+            type="button"
+            data-wb="team-tab"
+            aria-pressed={resolvedView === 'team'}
+            onClick={() => setActiveView('team')}
+          >
+            团队讨论 ({count})
+          </button>
+          {candidate && (
+            <button
+              type="button"
+              aria-expanded={section === 'delivery'}
+              onClick={() => toggle('delivery')}
+            >
+              交付单 · {candidate.versionLabel}
+            </button>
+          )}
+          {section === 'prompt' && (
+            <button type="button" onClick={() => setSection('')}>
+              收起上下文 ×
+            </button>
+          )}
+        </div>
+        {loop && (
+          <div data-wb="loop-strip" data-status={loop.status}>
+            <div data-wb="loop-head">
+              <strong>
+                后台持续推进 · {toolDisplayName(loop.tool)} · 第 {loop.attempt}/{loop.maxAttempts}{' '}
+                轮 · {status}
+              </strong>
+              {loopActive && (
+                <button
+                  type="button"
+                  disabled={s.busy}
+                  onClick={() =>
+                    void s.perform(async () => {
+                      const res = await api.cancelCollabLoop(
+                        s.base,
+                        topic.id,
+                        buildCancelLoopGuardFromState(loop),
+                      );
+                      setLoop(res.loop);
+                      s.notify('已取消后台持续推进');
+                    })
+                  }
+                >
+                  取消
+                </button>
+              )}
+            </div>
+            {loop.humanQuestion && <p>{loop.humanQuestion}</p>}
+            {!loop.humanQuestion && loop.lastEvidence && <p>{loop.lastEvidence}</p>}
+            {!loop.humanQuestion && loop.lastError && <p>{loop.lastError}</p>}
+            {loop.status !== 'cancelled' && !editing && (
+              <button type="button" onClick={() => setEditing(true)}>
+                补充修改意见
+              </button>
+            )}
+          </div>
+        )}
+        {(section === 'delivery' || section === 'sign') && detail && (
+          <div data-wb="session-extra">
+            <DeliverySheetPanel
+              key={section}
+              signOnOpen={section === 'sign'}
+              defaultOpen
+              base={s.base}
+              detail={detail}
+              offline={s.offline || !!s.local[topic.id]}
+              onChanged={async () => {
+                await s.refresh(topic.id);
+                setSection('delivery');
+              }}
+            />
+          </div>
+        )}
+        {section === 'prompt' && (
+          <pre data-wb="session-extra">
+            {meta.polishedPrompt ||
+              detail?.entries.findLast(
+                (e) => e.kind === 'ai_session' && e.bodyMarkdown.startsWith('执行项目：'),
+              )?.bodyMarkdown ||
+              meta.rawSpoken ||
+              topic.docMarkdown}
+          </pre>
+        )}
+        {resolvedView === 'pty' && ptySession ? (
+          <div data-wb="pty-bridge-card">
+            <div className="flex items-center justify-between gap-2">
+              <strong className="inline-flex items-center gap-1.5 text-[13.5px]">
+                <SquareTerminalIcon size={16} />
+                {toolDisplayName(ptySession.toolId)} ·{' '}
+                {ptySession.state === 'exited'
+                  ? `已退出 (${ptySession.exitCode ?? 0})`
+                  : ptySession.state === 'needs_input'
+                    ? '等待确认'
+                    : '运行中'}
+              </strong>
+              <small>{ptySession.worktreePath}</small>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              {s.openLocalTerminal && (
+                <button
+                  type="button"
+                  data-wb="ink"
+                  onClick={() => {
+                    close();
+                    s.openLocalTerminal?.(ptySession.worktreeId, ptySession.id);
+                  }}
+                >
+                  切到本地终端交互 →
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={s.busy}
+                onClick={() =>
+                  void s.perform(async () => {
+                    const next = await s.startTopicLoop(topic);
+                    setLoop(next);
+                  })
+                }
+              >
+                转为后台持续推进
+              </button>
+              {ptySession.state !== 'exited' ? (
+                <button
+                  type="button"
+                  disabled={s.busy}
+                  onClick={() => void s.perform(() => s.stopTopicPty(ptySession.id))}
+                >
+                  停止会话
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={s.busy}
+                  onClick={() => void s.perform(async () => { await s.dispatch(topic, s.device.id, false); })}
+                >
+                  重新启动
+                </button>
+              )}
+            </div>
+          </div>
+        ) : (
+          teamChatView
+        )}
+      </section>
+    </>
+  );
+}

@@ -5197,6 +5197,7 @@ func (h *collabHandlers) promoteTopicRule(c *gin.Context) {
 		SourceEntryID   string `json:"sourceEntryId"`
 		Scope           string `json:"scope"` // project | org
 		Title           string `json:"title"`
+		Content         string `json:"content"`
 		AcceptanceCheck string `json:"acceptanceCheck"`
 		Mandatory       bool   `json:"mandatory"`
 		ExpiresAt       string `json:"expiresAt"`
@@ -5261,6 +5262,14 @@ func (h *collabHandlers) promoteTopicRule(c *gin.Context) {
 		}
 		return note
 	}
+	customContent := strings.TrimSpace(in.Content)
+	isValidAcceptedReceipt := func(e domain.CollabEntry) bool {
+		if e.Kind != domain.CollabEntryKindAcceptanceReceipt || strings.TrimSpace(e.MetaJSON) == "" {
+			return false
+		}
+		var rec domain.AcceptanceReceipt
+		return json.Unmarshal([]byte(e.MetaJSON), &rec) == nil && rec.Stage != domain.AcceptanceStageReturned
+	}
 	var src *domain.CollabEntry
 	if id := strings.TrimSpace(in.SourceEntryID); id != "" {
 		for i := range entries {
@@ -5281,7 +5290,7 @@ func (h *collabHandlers) promoteTopicRule(c *gin.Context) {
 			collabError(c, 400, errors.New("已退回的交付记录不能当成已验收结论固化为团队规则"))
 			return
 		}
-		if src.Kind == domain.CollabEntryKindAcceptanceReceipt && acceptanceBusinessNote(*src) == "" {
+		if src.Kind == domain.CollabEntryKindAcceptanceReceipt && acceptanceBusinessNote(*src) == "" && customContent == "" {
 			collabError(c, 400, errors.New("普通签收凭条仅记录版本与签收人，不包含可复用的业务规则；请选择具体的正式决议"))
 			return
 		}
@@ -5302,14 +5311,28 @@ func (h *collabHandlers) promoteTopicRule(c *gin.Context) {
 				}
 			}
 		}
+		// Priority 3: when caller supplies explicit curated rule content, allow any non-returned acceptance receipt
+		// (e.g., signed-off delivery whose receipt note was brief like "同意上线") without requiring a post-signoff
+		// decision entry that would invalidate completed formal reviews.
+		if src == nil && customContent != "" {
+			for i := len(entries) - 1; i >= 0; i-- {
+				if isValidAcceptedReceipt(entries[i]) {
+					src = &entries[i]
+					break
+				}
+			}
+		}
 		if src == nil {
 			collabError(c, 400, errors.New("当前议题尚无包含业务规则的正式决议，普通签收凭条与草稿不能直接固化"))
 			return
 		}
 	}
-	content := strings.TrimSpace(nonEmptyStr(src.BodyMarkdown, src.Summary))
-	if src.Kind == domain.CollabEntryKindAcceptanceReceipt {
-		content = acceptanceBusinessNote(*src)
+	content := customContent
+	if content == "" {
+		content = strings.TrimSpace(nonEmptyStr(src.BodyMarkdown, src.Summary))
+		if src.Kind == domain.CollabEntryKindAcceptanceReceipt {
+			content = acceptanceBusinessNote(*src)
+		}
 	}
 	if content == "" {
 		collabError(c, 400, errors.New("来源决议内容为空"))

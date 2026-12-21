@@ -10,12 +10,14 @@ import {
   CircleDashed,
   CircleAlert,
   FileCheck2,
+  Focus,
   Folder,
   FolderPlus,
   Home,
   MessageCircleMore,
   Monitor,
   Moon,
+  Orbit,
   PanelLeft,
   Plus,
   RefreshCw,
@@ -31,15 +33,19 @@ import {
 import type { BackgroundSummary } from '../lib/backgroundState';
 import { hasConfirmedReplyReceipt } from '../lib/backgroundState';
 import { deriveDeskHomeSyncView, hasPartialSectionFailure } from '../lib/deskSync';
+import { aggregateDeskCollabTopics } from '../lib/deskTopics';
 import type { StateResponse, RemoteSnapshot, PendingCollabLoop, WorkspaceSessionSync } from '../lib/types';
+import type { CollabTopic } from '../studio/client';
 
 import './deskHome.css';
 
 export type DeskIssue = RemoteSnapshot['issues'][number];
+export type UnifiedNavSection = 'desk' | 'canvas' | 'flow' | 'collab' | 'kb';
 type Topic = PendingCollabLoop;
 interface HomeProps {
   state: StateResponse | null;
   remote: RemoteSnapshot | null;
+  collabTopics?: CollabTopic[];
   summary: BackgroundSummary;
   checked: boolean;
   stale: boolean;
@@ -47,6 +53,10 @@ interface HomeProps {
   syncingDelivery?: boolean;
   dark: boolean;
   compact: boolean;
+  activeSection?: UnifiedNavSection;
+  onSelectSection?: (section: UnifiedNavSection) => void;
+  onOpenTopic?: (topicId: string) => void;
+  studioSlot?: ReactNode;
   collapse: () => void;
   toggleDark: () => void;
   refresh: () => void;
@@ -129,7 +139,13 @@ function ShowRows({ children, limit = 3 }: { children: ReactNode[]; limit?: numb
 }
 export function DeskHome(p: HomeProps) {
   const { remote: r, summary: b, state: s, compact } = p;
+  const activeSection: UnifiedNavSection = p.activeSection ?? 'desk';
   const [panel, setPanel] = useState<'main' | 'work'>('main');
+  const inStudioSection = activeSection !== 'desk';
+  const selectNav = (sec: UnifiedNavSection) => {
+    setPanel('main');
+    if (p.onSelectSection) p.onSelectSection(sec);
+  };
   const date = p.now || new Date();
   const greeting =
     date.getHours() < 5
@@ -166,6 +182,14 @@ export function DeskHome(p: HomeProps) {
           (i) => i.status === 'in_review' && !(i.collabTopicId && linked.has(i.collabTopicId)),
         )
       : [];
+  const activeCollabTopics =
+    hasTeamData && !offline
+      ? aggregateDeskCollabTopics({
+          topics: p.collabTopics || [],
+          issues: r?.issues || [],
+          loops: b.sortedLoops,
+        })
+      : [];
   const pending = questions.length + reviews.length;
   const working = b.activeCount;
   const unlisted = Math.max(0, b.totalCount - b.sortedLoops.length);
@@ -176,16 +200,27 @@ export function DeskHome(p: HomeProps) {
     offline,
     remoteStale: p.stale,
   });
-  const first = unbound && !b.hasTasks && !offline && !workspaces.length && !syncView.showDeliverySyncing;
+  const first =
+    unbound &&
+    !b.hasTasks &&
+    !offline &&
+    !workspaces.length &&
+    !activeCollabTopics.length &&
+    !syncView.showDeliverySyncing;
   const status = checking ? '连接本机中' : offline ? '本机离线' : '本机在线';
   const action = (page: 'collab' | 'knowledgebase' | 'collaboration') => {
     if (unbound || !s?.config.serverUrl) p.settings();
-    else p.openWeb(page);
+    else if (p.onSelectSection) {
+      selectNav(page === 'knowledgebase' ? 'kb' : page === 'collaboration' ? 'canvas' : 'collab');
+    } else p.openWeb(page);
   };
   const messages = [
     questions.length ? `有 ${questions.length} 个问题待确认` : '',
     reviews.length ? `${reviews.length} 份交付待验收` : '',
     working ? `${working} 项任务在后台执行` : '',
+    !questions.length && !reviews.length && !working && activeCollabTopics.length
+      ? `${activeCollabTopics.length} 项团队协作进行中`
+      : '',
   ].filter(Boolean);
   const title = checking
     ? '正在连接本机'
@@ -344,12 +379,12 @@ export function DeskHome(p: HomeProps) {
             <small>
               {unbound
                 ? '填写团队地址和个人访问令牌，同步团队任务。'
-                : '在网页工作台提出需求，和同事一起跟进交付。'}
+                : '在无限画布或协作清单提出需求，和同事一起跟进交付。'}
             </small>
           </span>
           <span className="wb-cta primary">
-            {unbound ? '去连接' : '去协作'}
-            {unbound ? <ArrowRight /> : <ArrowUpRight />}
+            {unbound ? '去连接' : '进入协作'}
+            <ArrowRight />
           </span>
         </button>
         <button className="wb-row" onClick={p.create}>
@@ -384,20 +419,44 @@ export function DeskHome(p: HomeProps) {
             </button>
             <nav aria-label="常用功能">
               <button
-                className={'wb-link' + (panel === 'main' ? ' selected' : '')}
-                aria-current={panel === 'main' ? 'page' : undefined}
-                onClick={() => setPanel('main')}
+                className={'wb-link' + (activeSection === 'desk' && panel === 'main' ? ' selected' : '')}
+                aria-current={activeSection === 'desk' && panel === 'main' ? 'page' : undefined}
+                onClick={() => selectNav('desk')}
               >
                 <Home />
                 工作台{!!pending && <em>{pending}</em>}
               </button>
-              <button className="wb-link" onClick={() => action('collab')}>
-                <UsersRound />
-                团队协作{!unbound && <ArrowUpRight className="wb-out" />}
+              <button
+                className={'wb-link' + (activeSection === 'canvas' ? ' selected' : '')}
+                aria-current={activeSection === 'canvas' ? 'page' : undefined}
+                onClick={() => selectNav('canvas')}
+              >
+                <Orbit />
+                无限画布
               </button>
-              <button className="wb-link" onClick={() => action('knowledgebase')}>
+              <button
+                className={'wb-link' + (activeSection === 'flow' ? ' selected' : '')}
+                aria-current={activeSection === 'flow' ? 'page' : undefined}
+                onClick={() => selectNav('flow')}
+              >
+                <Focus />
+                专注心流舱
+              </button>
+              <button
+                className={'wb-link' + (activeSection === 'collab' ? ' selected' : '')}
+                aria-current={activeSection === 'collab' ? 'page' : undefined}
+                onClick={() => (unbound ? p.settings() : selectNav('collab'))}
+              >
+                <UsersRound />
+                团队协作{!!activeCollabTopics.length && <em>{activeCollabTopics.length}</em>}
+              </button>
+              <button
+                className={'wb-link' + (activeSection === 'kb' ? ' selected' : '')}
+                aria-current={activeSection === 'kb' ? 'page' : undefined}
+                onClick={() => (unbound ? p.settings() : selectNav('kb'))}
+              >
                 <BookOpen />
-                团队知识库{!unbound && <ArrowUpRight className="wb-out" />}
+                团队知识库
               </button>
               <button className="wb-link" onClick={() => p.local()}>
                 <SquareTerminal />
@@ -407,7 +466,13 @@ export function DeskHome(p: HomeProps) {
           </div>
           <div className="wb-scope">
             <div className="wb-scopehead">
-              <button className={panel === 'work' ? 'active' : ''} onClick={() => setPanel('work')}>
+              <button
+                className={activeSection === 'desk' && panel === 'work' ? 'active' : ''}
+                onClick={() => {
+                  selectNav('desk');
+                  setPanel('work');
+                }}
+              >
                 本地工作区
               </button>
               <button className="wb-icon" title="新建本地工作区" aria-label="新建本地工作区" onClick={p.create}>
@@ -471,7 +536,18 @@ export function DeskHome(p: HomeProps) {
           >
             <PanelLeft size={17} />
           </button>
-          <span className="wb-bar-title">{panel === 'work' ? '本地工作区' : '工作台'}</span>
+          <span className="wb-bar-title">
+            {inStudioSection
+              ? {
+                  canvas: '无限画布',
+                  flow: '专注心流舱',
+                  collab: '团队协作',
+                  kb: '团队知识库',
+                }[activeSection]
+              : panel === 'work'
+                ? '本地工作区'
+                : '工作台'}
+          </span>
           <div className="wb-access wails-no-drag">
             <button
               className={checking ? 'wb-health checking' : 'wb-health'}
@@ -499,7 +575,12 @@ export function DeskHome(p: HomeProps) {
             </button>
           </div>
         </header>
-        <div className="wb-scroll" key={panel}>
+        {p.studioSlot && (
+          <div className={inStudioSection ? 'flex min-h-0 flex-1 flex-col overflow-hidden' : 'hidden'}>
+            {p.studioSlot}
+          </div>
+        )}
+        <div className={inStudioSection ? 'hidden' : 'wb-scroll'} key={panel}>
           <div className="wb-content">
             {panel === 'work' ? (
               <>
@@ -573,6 +654,46 @@ export function DeskHome(p: HomeProps) {
                   <Section title={offline ? '上次待确认' : '待处理'} count={pending}>
                     <div className="wb-sheet">
                       <ShowRows>{actionRows}</ShowRows>
+                    </div>
+                  </Section>
+                )}
+                {activeCollabTopics.length > 0 && (
+                  <Section
+                    title="团队协作事项"
+                    count={activeCollabTopics.length}
+                    more={
+                      <button className="wb-more" onClick={() => selectNav('canvas')}>
+                        在无限画布查看 <ChevronRight />
+                      </button>
+                    }
+                  >
+                    <div className="wb-joblist">
+                      <ShowRows limit={4}>
+                        {activeCollabTopics.map((t) => (
+                          <button
+                            key={'ct:' + t.id}
+                            className="wb-row wb-job"
+                            onClick={() => (p.onOpenTopic ? p.onOpenTopic(t.id) : selectNav('collab'))}
+                            title={simple([t.title, project(t.projectId), t.badge])}
+                          >
+                            <span className="wb-micro">
+                              <UsersRound />
+                            </span>
+                            <span className="wb-text">
+                              <strong>{t.title}</strong>
+                              <small>
+                                {simple([
+                                  project(t.projectId),
+                                  t.entryCount ? `${t.entryCount} 条讨论` : undefined,
+                                  t.signerName ? `签收 ${t.signerName}` : undefined,
+                                ])}
+                              </small>
+                            </span>
+                            <span className="wb-phase">{t.badge}</span>
+                            <ChevronRight size={16} />
+                          </button>
+                        ))}
+                      </ShowRows>
                     </div>
                   </Section>
                 )}

@@ -1,0 +1,146 @@
+import type {
+  CollabLoopState,
+  CollabTopic,
+  CollabTopicDetail,
+  CompanionPtySession,
+} from '../client';
+import { latestOutcome } from './taskOutcome';
+import { taskState, taskTimeline } from './taskState';
+import type { StudioThreadShell } from './taskRun';
+
+export function runLabel(thread?: StudioThreadShell | null) {
+  if (thread?.hasPendingApprovals || thread?.hasPendingUserInput) return '需要你回答';
+  const status = thread?.latestRun?.status;
+  if (status === 'failed') return '没有完成';
+  if (status && ['cancelled', 'interrupted', 'rolled_back'].includes(status)) return '已停止';
+  if (status && ['preparing', 'starting', 'running', 'queued', 'waiting'].includes(status)) {
+    return '执行中';
+  }
+  return undefined;
+}
+
+const priority = {
+  需要你回答: 0,
+  等你确认: 1,
+  待复核: 1,
+  没有完成: 2,
+  已停止: 2,
+  等待执行端: 2,
+  正在做: 3,
+  未开始: 4,
+  讨论中: 4,
+  已完成: 5,
+};
+
+const labels = {
+  running: '正在做',
+  waiting_input: '需要你回答',
+  review: '等你确认',
+  failed: '没有完成',
+  stopped: '已停止',
+} as const;
+
+export function taskPresentation(
+  topic: CollabTopic,
+  detail?: CollabTopicDetail,
+  thread?: StudioThreadShell | null,
+  pty?: CompanionPtySession,
+  loop?: CollabLoopState | null,
+) {
+  const live = runLabel(thread);
+  const state = taskState(topic, detail, live);
+  const outcome = latestOutcome(detail);
+  const time = outcome ? Date.parse(outcome.createdAt) : -Infinity;
+  const { dispatch, decision } = taskTimeline(topic, detail?.entries ?? []);
+  const allQuestions = detail?.questions ?? [];
+  const openQuestions = allQuestions.filter((q) => !q.status || q.status === 'open');
+  const repliedQuestions = allQuestions.filter((q) => q.status === 'replied');
+  const pendingCmds = (detail?.commands ?? []).filter(
+    (c) => c.status === 'queued' || c.status === 'claimed',
+  );
+  const pendingReply = repliedQuestions.length > 0 || pendingCmds.some((c) => c.kind === 'reply');
+  const pendingContinue = pendingCmds.some((c) => c.kind === 'continue' || c.kind === 'start');
+  const latestRunStatus = detail?.latestRun?.status || detail?.latestRun?.verdict || '';
+  const formalReview =
+    detail?.deliverySheet?.formalReview ??
+    detail?.formalReview ??
+    detail?.workSummary?.review ??
+    detail?.workSummary?.formalReview ??
+    null;
+
+  function derive(): keyof typeof priority {
+    if (pty?.state === 'needs_input' || live === '需要你回答' || openQuestions.length > 0) {
+      return '需要你回答';
+    }
+    if (pendingReply) return '等待执行端';
+    if (
+      pty?.state === 'working' ||
+      live === '执行中' ||
+      (loop && ['queued', 'running', 'verifying'].includes(loop.status))
+    ) {
+      return '正在做';
+    }
+    if (pendingContinue) return '等待执行端';
+    if (latestRunStatus === 'queued_for_device') return '等待执行端';
+    if (state === '已交付' || state === '已结项') return '已完成';
+    if (
+      (loop?.status === 'waiting_human' || latestRunStatus === 'waiting_human') &&
+      !(
+        outcome?.source === 'loop' &&
+        (!loop || outcome.runId === loop.id) &&
+        outcome.status === 'review' &&
+        !loop?.lastError
+      )
+    ) {
+      return '需要你回答';
+    }
+    if (['queued', 'running', 'verifying'].includes(latestRunStatus)) return '正在做';
+    if (live === '没有完成' || live === '已停止') return live;
+    if (state === '待修改' && outcome?.status !== 'waiting_input') return '没有完成';
+    if (loop && Date.parse(loop.updatedAt ?? '') > time) {
+      if (loop.status === 'failed') return '没有完成';
+      if (loop.status === 'cancelled') return '已停止';
+    }
+    if (pty && Date.parse(pty.startedAt) > time) return pty.exitCode ? '没有完成' : '已停止';
+    if (
+      detail?.deliverySheet?.currentCandidate &&
+      detail.deliverySheet.deliveryStage !== 'returned' &&
+      detail.deliverySheet.deliveryStage !== 'business_accepted' &&
+      formalReview?.required &&
+      !formalReview.valid
+    ) {
+      return '待复核';
+    }
+    if (outcome && time > Math.max(dispatch, decision) && state !== '有分歧') {
+      return labels[outcome.status];
+    }
+    if (state === '待验收' || detail?.deliverySheet?.deliveryStage === 'tech_ready') {
+      return '等你确认';
+    }
+    if (state === '有分歧' || detail?.entries.length) return '讨论中';
+    return '未开始';
+  }
+
+  const label = derive();
+  const tone =
+    label === '正在做'
+      ? 'running'
+      : label === '已完成'
+        ? 'done'
+        : label === '没有完成'
+          ? 'blocked'
+          : priority[label] < 2 || label === '等待执行端'
+            ? 'review'
+            : 'idle';
+  return {
+    label,
+    priority: priority[label],
+    tone,
+    outcome,
+    openQuestions,
+    repliedQuestions,
+    pendingCmds,
+    pendingReply,
+    pendingContinue,
+  };
+}

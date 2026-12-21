@@ -1,0 +1,955 @@
+import { useCallback, useEffect, useState } from 'react';
+import { pickRepoFolder } from '../../lib/api';
+import { randomUUID } from '../adapters/utils';
+import {
+  webuddyCompanionApi as api,
+  type CollabAssignedProject,
+  type CollabDevices,
+  type CollabStance,
+  type CollabTopic,
+  type CollabTopicDetail,
+  type CompanionPtySession,
+  type CompanionToolInfo,
+  type ProjectMember,
+  type RemoteSnapshot,
+  type RstackSummary,
+} from '../client';
+import type { CommandDraft } from '../components/CommandComposer';
+import { ALL_SPACES_SENTINEL, loadSavedCanvasSpace, saveCanvasSpace } from './autoSync';
+import {
+  INBOX_LABEL,
+  INBOX_SPACE,
+  LOCAL_AGENT_ID,
+  LOCAL_AGENT_LABEL,
+  PANEL,
+  WIDGET,
+  deviceLabel,
+  groupByName,
+  isRawUuid,
+  matchLocalProject,
+  metadata,
+  metrics,
+  uniqueLabels,
+} from './canvas';
+import { isExecutableCliAgent } from './localAgents';
+import { quickTitle, sendCommandDraft } from './sendCommandDraft';
+import {
+  ModelUnavailable,
+  StartedWithWarning,
+  type LocalWorkspaceProject,
+  type useWorkspaceCommands,
+} from './useWorkspaceCommands';
+import type { useWorkspaceData } from './useWorkspaceData';
+
+export type StudioDevice = {
+  id: string;
+  name: string;
+  label: string;
+  os: string;
+  status: 'online' | 'offline' | 'busy';
+  role: 'local' | 'hub' | 'runner' | 'companion';
+  model?: string;
+  cliToolId?: string;
+};
+
+const LOCAL_AGENT: StudioDevice = {
+  id: LOCAL_AGENT_ID,
+  name: LOCAL_AGENT_LABEL,
+  label: LOCAL_AGENT_LABEL,
+  os: '本机直连',
+  status: 'offline',
+  role: 'local',
+};
+
+const RANK = { hub: 0, runner: 1, companion: 2 } as const;
+
+function resolveLocalCliTool(chosen: StudioDevice): string {
+  if (chosen.cliToolId) return chosen.cliToolId;
+  const hint = `${chosen.id} ${chosen.name} ${chosen.label}`.toLowerCase();
+  if (hint.includes('claude')) return 'claude';
+  if (hint.includes('kimi')) return 'kimi';
+  if (hint.includes('gemini')) return 'gemini';
+  if (hint.includes('opencode')) return 'opencode';
+  if (hint.includes('cursor')) return 'cursor-agent';
+  return 'codex';
+}
+
+export type DispatchResult = 'started' | 'handoff-recorded' | 'local-only';
+export type Studio = ReturnType<typeof useStudioCanvas>;
+export type Mode = 'canvas' | 'flow' | 'board' | 'kb';
+
+export function useStudioCanvas(
+  base: string,
+  data: ReturnType<typeof useWorkspaceData>,
+  commands: ReturnType<typeof useWorkspaceCommands>,
+  opts?: {
+    initialMode?: Mode;
+    initialSpace?: string;
+    onOpenLocalTerminal?: (worktreeId?: string, sessionId?: string) => void;
+    onOpenSettings?: () => void;
+    onCompanionRefresh?: () => void;
+  },
+) {
+  const initialSpace = opts?.initialSpace;
+  const [mode, setMode] = useState<Mode>(opts?.initialMode ?? 'canvas');
+  const [dimension, setDimension] = useState<'项目' | '部门'>('项目');
+  const [pending, setPending] = useState('');
+  const [fresh, setFresh] = useState('');
+  const [spaceChoice, setSpaceChoice] = useState<string | null>(() =>
+    initialSpace ? initialSpace : loadSavedCanvasSpace(),
+  );
+  const [appliedLinkSpace, setAppliedLinkSpace] = useState(initialSpace ?? '');
+  if ((initialSpace ?? '') !== appliedLinkSpace) {
+    setAppliedLinkSpace(initialSpace ?? '');
+    if (initialSpace) {
+      setSpaceChoice(initialSpace);
+      saveCanvasSpace(initialSpace);
+    }
+  }
+  const [deviceId, setDeviceId] = useState('');
+  const [fleet, setFleet] = useState<CollabDevices | null>(null);
+  const [localTools, setLocalTools] = useState<CompanionToolInfo[]>([]);
+  const [ptySessions, setPtySessions] = useState<CompanionPtySession[]>([]);
+  const [remoteHub, setRemoteHub] = useState<RemoteSnapshot | null>(null);
+  const [assignedProjects, setAssignedProjects] = useState<CollabAssignedProject[]>([]);
+  const [membersByProject, setMembersByProject] = useState<Record<string, ProjectMember[]>>({});
+  const [rstack, setRstack] = useState<RstackSummary | null>(null);
+  const [polish, setPolish] = useState(true);
+  const [local, setLocal] = useState<Record<string, CollabTopicDetail>>({});
+  const [files, setFiles] = useState<Record<string, File[]>>({});
+  const [panel, setPanel] = useState('');
+  const [detailId, setDetailId] = useState('');
+  const [bindings, setBindings] = useState<Record<string, string>>({});
+  const [busy, setBusy] = useState(false);
+  const [toast, setToast] = useState<{
+    id: string;
+    text: string;
+    undo?: () => void;
+    commit?: () => void;
+  } | null>(null);
+  const [inbox, setInbox] = useState<CollabTopic[]>([]);
+  const [previous, setPrevious] = useState(data.topics);
+
+  if (previous !== data.topics) {
+    setPrevious(data.topics);
+    if (mode === 'flow' && !data.loading) {
+      const old = new Map(previous.map((t) => [t.id, t]));
+      const incoming = data.topics.filter((t) => {
+        const p = old.get(t.id);
+        return (
+          !p ||
+          p.updatedAt !== t.updatedAt ||
+          p.entryCount !== t.entryCount ||
+          p.sourceCount !== t.sourceCount
+        );
+      });
+      if (incoming.length) {
+        setInbox([...incoming, ...inbox.filter((t) => !incoming.some((i) => i.id === t.id))]);
+      }
+    }
+  }
+
+  const refreshPtySessions = useCallback(async () => {
+    if (!base) return;
+    await api
+      .listPtySessions(base)
+      .then((v) => {
+        if (Array.isArray(v?.sessions)) setPtySessions(v.sessions);
+      })
+      .catch(() => {});
+  }, [base]);
+
+  const loadProjectMembers = useCallback(
+    async (pid: string) => {
+      if (!base || !pid || pid === INBOX_SPACE) return;
+      try {
+        const res = await api.fetchProjectMembers(base, pid);
+        const list = Array.isArray(res.members)
+          ? res.members
+          : Array.isArray(res.items)
+            ? res.items
+            : [];
+        setMembersByProject((old) => ({ ...old, [pid]: list }));
+      } catch {
+        // non-blocking
+      }
+    },
+    [base],
+  );
+
+  useEffect(() => {
+    if (!base) return;
+    let stopped = false;
+    const load = () => {
+      void api
+        .fetchLocalTools(base)
+        .then((v) => {
+          if (!stopped && Array.isArray(v?.tools)) setLocalTools(v.tools);
+        })
+        .catch(() => {
+          if (!stopped) setLocalTools([]);
+        });
+      void api
+        .listPtySessions(base)
+        .then((v) => {
+          if (!stopped && Array.isArray(v?.sessions)) setPtySessions(v.sessions);
+        })
+        .catch(() => {});
+      void api
+        .fetchRemote(base)
+        .then((v) => {
+          if (!stopped) setRemoteHub(v);
+        })
+        .catch(() => {
+          if (!stopped) setRemoteHub(null);
+        });
+      void api
+        .fetchAssignedProjects(base)
+        .then((v) => {
+          if (!stopped && Array.isArray(v?.projects)) setAssignedProjects(v.projects);
+        })
+        .catch(() => {
+          if (!stopped) setAssignedProjects([]);
+        });
+      void api
+        .fetchCollabDevices(base)
+        .then((v) => {
+          if (!stopped) setFleet(v);
+        })
+        .catch(() => {
+          if (!stopped) setFleet(null);
+        });
+      void api
+        .fetchRstackSummary(base)
+        .then((v) => {
+          if (!stopped) setRstack(v);
+        })
+        .catch(() => {
+          if (!stopped) setRstack(null);
+        });
+    };
+    load();
+    const timer = setInterval(load, 25000);
+    return () => {
+      stopped = true;
+      clearInterval(timer);
+    };
+  }, [base]);
+
+  const remote = uniqueLabels(
+    (fleet?.devices ?? [])
+      .map((d) => ({
+        id: d.id,
+        name: d.name,
+        label: deviceLabel(d.name, d.role),
+        os: d.os,
+        status: d.status,
+        role: d.role,
+      }))
+      .sort(
+        (a, b) =>
+          Number(a.status === 'offline') - Number(b.status === 'offline') ||
+          RANK[a.role] - RANK[b.role],
+      ),
+  );
+
+  const discoveredLocals: StudioDevice[] = uniqueLabels(
+    localTools
+      .filter((t) => isExecutableCliAgent(t))
+      .map((t): StudioDevice => {
+        const liveModel = t.activeModel?.trim();
+        const proxyTag = t.proxied ? ' (代理)' : '';
+        return {
+          id: `${LOCAL_AGENT_ID}:cli:${t.id}`,
+          name: t.name,
+          label: t.name,
+          os: liveModel ? `本机 CLI · ${liveModel}${proxyTag}` : '本机标准 CLI',
+          status: 'online',
+          role: 'local',
+          cliToolId: t.id,
+          ...(liveModel ? { model: liveModel } : {}),
+        };
+      }),
+  );
+
+  const localAgents = discoveredLocals.length > 0 ? discoveredLocals : [LOCAL_AGENT];
+  const defaultLocal = localAgents.find((d) => d.status !== 'offline') ?? localAgents[0]!;
+  const devices: StudioDevice[] = [...localAgents, ...remote];
+  const device =
+    devices.find((d) => d.id === deviceId && d.status !== 'offline') ??
+    (deviceId === LOCAL_AGENT_ID ? defaultLocal : undefined) ??
+    devices.find((d) => d.status !== 'offline') ??
+    defaultLocal;
+  const hub = remote.find((d) => d.role === 'hub');
+  const agents = devices.filter((d) => d.status !== 'offline').length;
+
+  const offline = !!data.error;
+  const all = [...Object.values(local).map((d) => d.topic), ...data.topics].sort((a, b) =>
+    b.createdAt.localeCompare(a.createdAt),
+  );
+  const details = { ...data.details, ...local };
+  const hubProjects = remoteHub?.projects ?? [];
+
+  const assignedFor = (id: string) => {
+    const exact = assignedProjects.find((p) => p.id === id);
+    if (exact) return exact;
+    const matches = assignedProjects.filter((p) => p.name === id || p.repoFullName === id);
+    return matches.length === 1 ? matches[0] : undefined;
+  };
+
+  const hubHintFor = (id: string) => {
+    const ap = assignedFor(id);
+    const hp = hubProjects.find((p) => p.id === id || p.name === id);
+    const repo = remoteHub?.repositories?.find(
+      (r) => r.projectId === id || r.id === id || r.name === id,
+    );
+    const name = ap?.name || hp?.name || repo?.name;
+    const repoUrl = ap?.cloneUrl || ap?.repoFullName || hp?.repoUrl || repo?.cloneUrl;
+    return name || repoUrl
+      ? { ...(name ? { name } : {}), ...(repoUrl ? { repoUrl } : {}) }
+      : undefined;
+  };
+
+  const isMappedProject = (id: string) => {
+    if (!isRawUuid(id)) return true;
+    return Boolean(
+      assignedFor(id) ||
+        hubProjects.some((p) => p.id === id) ||
+        remoteHub?.repositories?.some((r) => r.projectId === id || r.id === id) ||
+        matchLocalProject(commands.projects, id),
+    );
+  };
+
+  const projectName = (id: string) => {
+    if (!id || id === INBOX_SPACE) return INBOX_LABEL;
+    const ap = assignedFor(id);
+    if (ap?.name) return ap.name;
+    const hp = hubProjects.find((p) => p.id === id);
+    if (hp?.name) return hp.name;
+    return matchLocalProject(commands.projects, id, hubHintFor(id))?.title ?? id;
+  };
+
+  const keyOf = (t: CollabTopic) => {
+    if (dimension === '部门') return metadata(t).department;
+    const pid = (t.projectId ?? '').trim();
+    if (!pid || pid === INBOX_SPACE) return INBOX_SPACE;
+    return isMappedProject(pid) ? pid : INBOX_SPACE;
+  };
+
+  const groups = groupByName(all, keyOf);
+  if (dimension === '项目') {
+    for (const hp of hubProjects) if (!groups.has(hp.id)) groups.set(hp.id, []);
+    for (const p of commands.projects) {
+      const alreadyCovered = Array.from(groups.keys()).some(
+        (k) => k !== INBOX_SPACE && matchLocalProject(commands.projects, k, hubHintFor(k)) === p,
+      );
+      if (!alreadyCovered && !groups.has(p.id)) groups.set(p.id, []);
+    }
+  }
+
+  const spaces = Array.from(groups, ([id, topics]) => ({
+    id,
+    name: dimension === '部门' ? (id === '未分配部门' ? '未归部门' : id) : projectName(id),
+    topics,
+  })).sort(
+    (a, b) =>
+      Number(a.id === INBOX_SPACE || a.id === '未分配部门') -
+      Number(b.id === INBOX_SPACE || b.id === '未分配部门'),
+  );
+
+  const findSpace = (key: string) => {
+    const clean = key.trim().toLowerCase();
+    if (!clean) return undefined;
+    return spaces.find(
+      (s) =>
+        s.id.toLowerCase() === clean ||
+        s.name.toLowerCase() === clean ||
+        (dimension === '项目' &&
+          matchLocalProject(commands.projects, s.id, hubHintFor(s.id))?.title.toLowerCase() ===
+            clean),
+    );
+  };
+
+  const autoFocusSpace =
+    dimension === '项目'
+      ? (spaces.find(
+          (s) =>
+            s.id !== INBOX_SPACE &&
+            s.topics.length > 0 &&
+            Boolean(matchLocalProject(commands.projects, s.id, hubHintFor(s.id))),
+        )?.id ??
+        spaces.find(
+          (s) => s.id !== INBOX_SPACE && s.topics.length > 0 && Boolean(assignedFor(s.id)),
+        )?.id ??
+        '')
+      : '';
+
+  const space =
+    spaceChoice === ALL_SPACES_SENTINEL
+      ? ''
+      : spaceChoice
+        ? (findSpace(spaceChoice)?.id ?? '')
+        : autoFocusSpace;
+  const current = spaces.find((s) => s.id === space);
+  const topics = current?.topics ?? all;
+  const projectId = dimension === '项目' && space !== INBOX_SPACE ? space : '';
+  const department = dimension === '部门' ? space : '';
+
+  useEffect(() => {
+    if (projectId && !membersByProject[projectId]) {
+      void loadProjectMembers(projectId);
+    }
+  }, [projectId, membersByProject, loadProjectMembers]);
+
+  const select = (id: string) => {
+    setSpaceChoice(id ? id : ALL_SPACES_SENTINEL);
+    if (dimension === '项目') saveCanvasSpace(id);
+    setDetailId('');
+    setPanel('');
+  };
+
+  const switchMode = (next: Mode) => {
+    setPanel('');
+    setMode(next);
+    setDetailId('');
+  };
+
+  function notify(text: string, undo?: () => void) {
+    const id = randomUUID();
+    setToast((old) =>
+      old?.commit
+        ? old
+        : {
+            id,
+            text,
+            ...(undo
+              ? {
+                  undo: () => {
+                    undo();
+                    setToast(null);
+                  },
+                }
+              : {}),
+          },
+    );
+    setTimeout(() => setToast((old) => (old?.id === id ? null : old)), 5000);
+  }
+
+  async function perform(fn: () => Promise<void>) {
+    if (busy) return;
+    setBusy(true);
+    await fn().catch((e) => notify(e instanceof Error ? e.message : String(e)));
+    setBusy(false);
+  }
+
+  async function patch(topic: CollabTopic, values: Record<string, unknown>) {
+    const metricsJson = JSON.stringify({ ...metrics(topic), ...values });
+    if (local[topic.id]) {
+      setLocal((old) => ({
+        ...old,
+        [topic.id]: { ...old[topic.id]!, topic: { ...topic, metricsJson } },
+      }));
+      return;
+    }
+    await api.updateCollabTopic(base, topic.id, {
+      metricsJson,
+      expectedUpdatedAt: topic.updatedAt,
+    });
+    await data.refresh(topic.id);
+  }
+
+  async function entry(topic: CollabTopic, text: string, stance?: CollabStance, summary = '') {
+    if (local[topic.id]) {
+      const now = new Date().toISOString();
+      const item = {
+        id: randomUUID(),
+        createdAt: now,
+        updatedAt: now,
+        topicId: topic.id,
+        authorName: device.name,
+        authorKind: 'human' as const,
+        kind: 'comment' as const,
+        summary,
+        bodyMarkdown: text,
+        ...(stance ? { stance } : {}),
+      };
+      setLocal((old) => {
+        const d = old[topic.id]!;
+        return { ...old, [topic.id]: { ...d, entries: [...d.entries, item] } };
+      });
+      return;
+    }
+    await api.createCollabEntry(base, topic.id, {
+      kind: stance ? 'debate_reply' : 'comment',
+      stance,
+      bodyMarkdown: text,
+      summary,
+    });
+    await data.refresh(topic.id);
+  }
+
+  function discardLocal(id: string) {
+    setLocal(({ [id]: _removed, ...rest }) => rest);
+    setFiles(({ [id]: _removed, ...rest }) => rest);
+    setDetailId((cur) => (cur === id ? '' : cur));
+  }
+
+  async function remove(topic: CollabTopic) {
+    if (local[topic.id]) discardLocal(topic.id);
+    else {
+      await api.deleteCollabTopic(base, topic.id);
+      data.forget(topic.id);
+      setInbox((old) => old.filter((t) => t.id !== topic.id));
+      setDetailId((cur) => (cur === topic.id ? '' : cur));
+    }
+    notify('已删除事项');
+  }
+
+  async function create(draft: CommandDraft, progress: (draft: CommandDraft) => void, kind = '') {
+    const widget = kind;
+    if (!Object.hasOwn(WIDGET, widget)) {
+      await createTopic(draft, progress, kind);
+      return;
+    }
+    setFresh('');
+    setPending(widget);
+    await createTopic(draft, progress, kind).finally(() => setPending(''));
+  }
+
+  async function createTopic(
+    draft: CommandDraft,
+    progress: (draft: CommandDraft) => void,
+    kind = '',
+  ) {
+    if (draft.files.some((f) => f.size > 200 * 1024 * 1024)) {
+      throw new Error('每个附件最大 200 MB，原文件未作处理。');
+    }
+    const rawSpoken = draft.text.trim();
+    const widget = kind === 'thought' ? '' : kind;
+    let created: CollabTopic;
+    const title = draft.title?.trim() || quickTitle(rawSpoken) || draft.files[0]?.name || '新事项';
+    const docMarkdown = rawSpoken;
+    const metricsJson = JSON.stringify({
+      rawSpoken,
+      device: device.name,
+      department,
+      widget,
+    });
+    const targetSpace =
+      dimension === '部门' ? department || '未分配部门' : draft.projectId || INBOX_SPACE;
+
+    if (offline && !draft.target) {
+      const id = randomUUID();
+      const now = new Date().toISOString();
+      const topic: CollabTopic = {
+        id,
+        slug: id,
+        title,
+        projectId: draft.projectId,
+        status: 'draft',
+        createdAt: now,
+        updatedAt: now,
+        createdBy: device.name,
+        docMarkdown,
+        metricsJson,
+      };
+      created = topic;
+      if (Object.hasOwn(WIDGET, widget)) setFresh(id);
+      setLocal((old) => ({ [id]: { topic, sources: [], entries: [] }, ...old }));
+      if (draft.files.length) setFiles((old) => ({ ...old, [id]: draft.files }));
+      notify('已加入本次离线画布', () => discardLocal(id));
+    } else {
+      let id = draft.target;
+      const hasRoles = Boolean(
+        !id &&
+          !widget &&
+          draft.projectId &&
+          (draft.assigneeUserId || draft.reviewerUserId || draft.signerUserId),
+      );
+      if (!id) {
+        if (hasRoles) {
+          const wr = await api.createWorkRequest(base, {
+            requestId: randomUUID(),
+            projectId: draft.projectId,
+            ...(draft.repositoryId ? { repositoryId: draft.repositoryId } : {}),
+            ...(draft.baseBranch ? { baseBranch: draft.baseBranch } : {}),
+            title,
+            description: docMarkdown,
+            ...(draft.acceptanceCriteria ? { acceptanceCriteria: draft.acceptanceCriteria } : {}),
+            ...(draft.assigneeUserId ? { assigneeUserId: draft.assigneeUserId } : {}),
+            ...(draft.reviewerUserId ? { reviewerUserId: draft.reviewerUserId } : {}),
+            ...(draft.signerUserId ? { signerUserId: draft.signerUserId } : {}),
+            openToTeam: true,
+          });
+          const tid = wr.topic?.id || wr.workSummary?.topicId;
+          if (!tid) throw new Error('未能创建协作任务');
+          id = tid;
+        } else {
+          const { topic } = await api.createCollabTopic(base, {
+            title,
+            docMarkdown,
+            metricsJson,
+            ...(draft.projectId ? { projectId: draft.projectId } : {}),
+          });
+          id = topic.id;
+        }
+        progress({ ...draft, target: id, sentText: draft.text });
+      }
+      await sendCommandDraft(
+        base,
+        { ...draft, target: id, sentText: draft.sentText ?? draft.text },
+        progress,
+      );
+      created = (await data.refresh(id)).topic;
+      if (Object.hasOwn(WIDGET, widget)) {
+        setFresh(id);
+        await api
+          .orchestrateCollab(base, { topicId: id, command: rawSpoken, mode: 'synthesize' })
+          .then(() => data.refresh(id))
+          .catch(() => notify('已放上画板，AI 整理未完成'));
+      }
+    }
+    if (!widget) select(targetSpace);
+    return created;
+  }
+
+  function resolveProject(tid: string): LocalWorkspaceProject | undefined {
+    if (tid && tid !== INBOX_SPACE) {
+      const boundProject = bindings[`project:${tid}`];
+      if (boundProject) {
+        const found = commands.projects.find((p) => `${p.environmentId}:${p.id}` === boundProject);
+        if (found) return found;
+      }
+      return matchLocalProject(commands.projects, tid, hubHintFor(tid));
+    }
+    const bound = bindings[device.id] || bindings[LOCAL_AGENT_ID];
+    if (bound) {
+      const found = commands.projects.find((p) => `${p.environmentId}:${p.id}` === bound);
+      if (found) return found;
+    }
+    return matchLocalProject(commands.projects, undefined);
+  }
+
+  function resolveTopicProject(topic: CollabTopic): LocalWorkspaceProject | undefined {
+    if (topic.boundWorkspaceId) {
+      const byWt = commands.projects.find((p) => p.worktreeId === topic.boundWorkspaceId);
+      if (byWt) return byWt;
+    }
+    return resolveProject((topic.projectId ?? '').trim());
+  }
+
+  function projectKey(id: string) {
+    const p = resolveProject(id);
+    return p && p.environmentId + ':' + p.id;
+  }
+
+  const topicPtySession = (tid: string): CompanionPtySession | undefined => {
+    const matches = ptySessions.filter((s) => s.topicId === tid);
+    return matches.find((s) => s.state !== 'exited') ?? matches[0];
+  };
+
+  const stopTopicPty = async (sessionId: string) => {
+    await api.killPtySession(base, sessionId);
+    await refreshPtySessions();
+    opts?.onCompanionRefresh?.();
+    notify('已停止本机 Agent 会话');
+  };
+
+  async function resolveTopicWorkspacePath(topic: CollabTopic, chosen: StudioDevice) {
+    const existing = resolveTopicProject(topic);
+    if (existing?.workspaceRoot) return { workspacePath: existing.workspaceRoot, project: existing };
+    const tid = (topic.projectId ?? '').trim();
+    const matched = tid && tid !== INBOX_SPACE ? assignedFor(tid) : undefined;
+    if (matched?.localPath) return { workspacePath: matched.localPath, project: undefined };
+    if (tid && tid !== INBOX_SPACE) return { workspacePath: '', project: undefined };
+    const bound = bindings[chosen.id] || bindings[LOCAL_AGENT_ID];
+    if (bound) {
+      const found = commands.projects.find((p) => `${p.environmentId}:${p.id}` === bound);
+      if (found?.workspaceRoot) return { workspacePath: found.workspaceRoot, project: found };
+    }
+    return { workspacePath: '', project: undefined };
+  }
+
+  async function pickLocalFolderForProject(pid: string) {
+    const chosen = await pickRepoFolder();
+    if (!chosen) return '';
+    const state = await api.fetchState(base).catch(() => null);
+    const repoPaths = { ...(state?.config?.repoPaths ?? {}), [pid]: chosen };
+    await fetch(base.replace(/\/$/, '') + '/api/config', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ repoPaths }),
+    });
+    opts?.onCompanionRefresh?.();
+    notify(`已关联本机目录：${chosen}`);
+    return chosen;
+  }
+
+  async function wakeTopicTerminal(topic: CollabTopic, prompt = '') {
+    const chosen = device.role === 'local' ? device : defaultLocal;
+    const { workspacePath } = await resolveTopicWorkspacePath(topic, chosen);
+    if (!workspacePath) {
+      throw new Error('尚未关联该项目的本地目录，请先在设置或本地工作区绑定 Git 仓库。');
+    }
+    const tool = resolveLocalCliTool(chosen);
+    await api
+      .dropCollabTopic(base, topic.id, { workspacePath, syncDoc: true, syncSources: true })
+      .catch(() => {});
+    await api.wakeLocalTerminal(base, {
+      path: workspacePath,
+      tool,
+      prompt: prompt || metadata(topic).rawSpoken || topic.docMarkdown || topic.title,
+      inTerminal: true,
+    });
+    notify(`已在系统终端打开本机 ${chosen.label}`);
+  }
+
+  async function startTopicLoop(topic: CollabTopic, goalPrompt = '') {
+    const chosen = device.role === 'local' ? device : defaultLocal;
+    const { workspacePath, project } = await resolveTopicWorkspacePath(topic, chosen);
+    if (!workspacePath) {
+      throw new Error('尚未关联该项目的本地目录，请先绑定工作区后再启动后台持续推进。');
+    }
+    const tool = resolveLocalCliTool(chosen) === 'claude' ? 'claude' : 'codex';
+    const requestId = randomUUID();
+    let frozen: Awaited<ReturnType<typeof api.dispatchCollabTopic>> | null = null;
+    try {
+      frozen = await api.dispatchCollabTopic(base, topic.id, {
+        requestId,
+        tool,
+        ...(topic.repositoryId ? { repositoryId: topic.repositoryId } : {}),
+        ...(topic.boundWorkspaceId || project?.worktreeId
+          ? { boundWorkspaceId: topic.boundWorkspaceId || project?.worktreeId }
+          : {}),
+        ...(topic.baseBranch ? { baseBranch: topic.baseBranch } : {}),
+        ...(topic.headCommitSha ? { headCommitSha: topic.headCommitSha } : {}),
+        expectedUpdatedAt: topic.updatedAt,
+        ...(topic.contextVersion ? { expectedContextVersion: topic.contextVersion } : {}),
+      });
+    } catch (err) {
+      const httpErr = err as { routeMissing?: boolean; status?: number; code?: string };
+      if (!httpErr?.routeMissing) {
+        if (httpErr?.status === 409 || httpErr?.code === 'topic_conflict') {
+          await data.refresh(topic.id).catch(() => {});
+        }
+        throw err;
+      }
+    }
+    if (frozen?.alreadyActive) {
+      await data.refresh(topic.id).catch(() => {});
+      notify(
+        frozen.pendingAdoption
+          ? '当前已有进行中的执行轮次；新决议将在下一安全阶段采纳'
+          : '当前已有进行中的执行轮次',
+      );
+      const existing = await api.getCollabLoop(base, topic.id).catch(() => ({ loop: null }));
+      if (existing.loop) return existing.loop;
+      throw new Error('当前已有进行中的执行轮次');
+    }
+    const res = await api.startCollabLoop(base, topic.id, {
+      workspacePath,
+      ...(project?.worktreeId ? { worktreeId: project.worktreeId } : {}),
+      ...(topic.repositoryId ? { repositoryId: topic.repositoryId } : {}),
+      ...(topic.baseBranch ? { baseBranch: topic.baseBranch } : {}),
+      ...(topic.headCommitSha ? { headCommitSha: topic.headCommitSha } : {}),
+      tool,
+      requestId,
+      goalPrompt:
+        frozen?.promptMarkdown ||
+        goalPrompt ||
+        metadata(topic).rawSpoken ||
+        topic.docMarkdown ||
+        topic.title,
+      ...(frozen?.command?.id ? { commandId: frozen.command.id } : {}),
+      ...(frozen?.run?.round ? { round: frozen.run.round } : {}),
+      ...(frozen?.contextVersion ? { contextVersion: frozen.contextVersion } : {}),
+      ...(frozen?.linkedIssue?.id ? { linkedIssueId: frozen.linkedIssue.id } : {}),
+      ...(frozen?.ruleRefs?.length ? { ruleRefs: frozen.ruleRefs } : {}),
+      ...(topic.verifyCmd ? { verifyCmd: topic.verifyCmd } : {}),
+      ...(topic.maxAttempts ? { maxAttempts: topic.maxAttempts } : {}),
+    });
+    void data.refresh(topic.id).catch(() => {});
+    opts?.onCompanionRefresh?.();
+    notify(`已启动后台持续推进（${res.loop.tool} · 最多 ${res.loop.maxAttempts} 轮）`);
+    return res.loop;
+  }
+
+  async function handToLocal(
+    topic: CollabTopic,
+    chosen: StudioDevice,
+    outline: string,
+    accept: boolean,
+  ) {
+    const { workspacePath, project } = await resolveTopicWorkspacePath(topic, chosen);
+    if (!workspacePath) {
+      setDeviceId(chosen.id);
+      if (!detailId) setPanel(PANEL.agent);
+      throw new Error(`先在「AI 与设备」或「本地工作区」为 ${chosen.label} 关联目标目录`);
+    }
+    const tool = resolveLocalCliTool(chosen);
+    if (accept) {
+      await entry(topic, `接手任务 · 本机 ${chosen.label} · ${workspacePath}`, undefined, '接手任务');
+    }
+    const prompt = outline.trim() || metadata(topic).rawSpoken || topic.docMarkdown || topic.title;
+    const { session } = await api.startPtySession(base, {
+      topicId: topic.id,
+      ...(project?.worktreeId ? { worktreeId: project.worktreeId } : {}),
+      path: workspacePath,
+      tool,
+      prompt,
+      syncDrop: true,
+    });
+    setPtySessions((old) => [session, ...old.filter((item) => item.id !== session.id)]);
+    opts?.onCompanionRefresh?.();
+    setDetailId(topic.id);
+    notify(`已启动本机 ${chosen.label}`);
+  }
+
+  async function dispatch(
+    topic: CollabTopic,
+    target: string,
+    accept = false,
+    outline = '',
+  ): Promise<DispatchResult> {
+    const existing = topicPtySession(topic.id);
+    if (existing && existing.state !== 'exited') {
+      throw new Error('已有终端正在执行，请在原终端继续');
+    }
+    const dest =
+      devices.find((d) => d.id === target) ??
+      (target === LOCAL_AGENT_ID ? defaultLocal : undefined);
+    if (!dest || dest.status === 'offline') throw new Error('所选 AI 已离线或未就绪');
+    if (dest.role === 'local' && !local[topic.id]) {
+      await handToLocal(topic, dest, outline, accept);
+      return 'started';
+    }
+    const command = outline || metadata(topic).rawSpoken || topic.docMarkdown || topic.title;
+    const summary = accept ? '接手任务' : '跨设备派发';
+    if (local[topic.id]) {
+      await entry(topic, `${summary} · ${dest.label}（仅本地记录）\n${command}`, undefined, summary);
+      notify('仅在本地记录，未启动 Agent');
+      return 'local-only';
+    }
+    const queued = await api.dispatchCollabTopic(base, topic.id, {
+      requestId: randomUUID(),
+      tool: resolveLocalCliTool(dest) === 'claude' ? 'claude' : 'codex',
+      deviceId: dest.id,
+      ...(topic.repositoryId ? { repositoryId: topic.repositoryId } : {}),
+      ...(topic.boundWorkspaceId ? { boundWorkspaceId: topic.boundWorkspaceId } : {}),
+      ...(topic.baseBranch ? { baseBranch: topic.baseBranch } : {}),
+      ...(topic.headCommitSha ? { headCommitSha: topic.headCommitSha } : {}),
+      expectedUpdatedAt: topic.updatedAt,
+      ...(topic.contextVersion ? { expectedContextVersion: topic.contextVersion } : {}),
+    });
+    await data.refresh(topic.id).catch(() => {});
+    setDetailId(topic.id);
+    notify(
+      queued.alreadyActive
+        ? '当前已有进行中的执行轮次；新决议将在下一安全阶段采纳'
+        : queued.deviceOnline
+          ? `任务已派发至 ${dest.label}（等待接收）`
+          : `任务已保存。${dest.label}恢复后继续，无需再次提交`,
+    );
+    return 'handoff-recorded';
+  }
+
+  async function send(draft: CommandDraft, progress: (next: CommandDraft) => void) {
+    if (draft.intent === 'team') {
+      await createTopic(draft, progress);
+      return;
+    }
+    if (offline || device.status === 'offline') throw new Error('请先连接可用的 AI');
+    const tid = draft.projectId;
+    if (device.role === 'local') {
+      if (!resolveProject(tid)?.workspaceRoot && !(tid && assignedFor(tid)?.localPath)) {
+        throw new Error('请先选择已关联本机目录的项目');
+      }
+    }
+    const topic = await createTopic(draft, progress);
+    try {
+      if ((await dispatch(topic, device.id, false, draft.text)) !== 'started') {
+        throw new Error('设备未启动');
+      }
+      setDetailId(topic.id);
+    } catch (error) {
+      if (error instanceof StartedWithWarning || error instanceof ModelUnavailable) {
+        notify(error.message);
+        return;
+      }
+      throw new Error(
+        '任务已保存，AI 启动失败：' +
+          (error instanceof Error ? error.message : String(error)) +
+          '。点击开始做重试',
+      );
+    }
+  }
+
+  return {
+    base,
+    mode,
+    switchMode,
+    dimension,
+    setDimension,
+    pending,
+    fresh,
+    space,
+    select,
+    spaces,
+    current,
+    topics,
+    all,
+    details,
+    local,
+    files,
+    projectId,
+    offline,
+    devices,
+    localAgents,
+    remoteDevices: remote,
+    hub,
+    agents,
+    remove,
+    device,
+    setDeviceId,
+    fleet,
+    rstack,
+    polish,
+    setPolish,
+    panel,
+    setPanel,
+    detailId,
+    setDetailId,
+    inbox,
+    setInbox,
+    toast,
+    notify,
+    busy,
+    perform,
+    act: commands.act,
+    continueThread: commands.continueThread,
+    refresh: data.refresh,
+    patch,
+    entry,
+    create,
+    send,
+    dispatch,
+    bindings,
+    setBindings,
+    resolveTopicProject,
+    projectKey,
+    ptySessions,
+    topicPtySession,
+    stopTopicPty,
+    refreshPtySessions,
+    wakeTopicTerminal,
+    startTopicLoop,
+    projects: commands.projects,
+    membersByProject,
+    loadProjectMembers,
+    pickLocalFolderForProject,
+    openLocalTerminal: opts?.onOpenLocalTerminal,
+    openSettings: opts?.onOpenSettings,
+    currentUser: remoteHub?.user ?? null,
+    remoteHub,
+  };
+}

@@ -1,7 +1,9 @@
 import {
+  BookOpen,
   BrainCircuit,
   Home,
   Moon,
+  Orbit,
   Plus,
   RefreshCw,
   Search,
@@ -9,6 +11,7 @@ import {
   Sun,
   Terminal,
   Trash2,
+  UsersRound,
   Play,
   Square,
 } from 'lucide-react';
@@ -17,6 +20,7 @@ import type { PendingCollabLoop, RemoteSnapshot, RunnerStatus, WorktreeStatus } 
 
 interface SidebarProps {
   onHome: () => void;
+  onOpenSection?: (section: 'canvas' | 'flow' | 'collab' | 'kb') => void;
   collapsed: boolean;
   worktrees: WorktreeStatus[];
   selectedWtId: string;
@@ -146,9 +150,31 @@ export function Sidebar(props: SidebarProps) {
 
       {/* Cmd+K Search Trigger */}
       <div className="px-2 pt-2 pb-1">
-        <button onClick={props.onHome} className="mb-2 flex h-9 w-full items-center gap-2 rounded-md px-2 text-[13px] font-medium text-[var(--foreground)] hover:bg-[var(--accent)]">
+        <button onClick={props.onHome} className="mb-1.5 flex h-8 w-full items-center gap-2 rounded-md px-2 text-[13px] font-medium text-[var(--foreground)] hover:bg-[var(--accent)]">
           <Home size={15}/> 返回工作台
         </button>
+        {props.onOpenSection && (
+          <div className="mb-2 grid grid-cols-3 gap-1">
+            <button
+              onClick={() => props.onOpenSection?.('canvas')}
+              className="flex items-center justify-center gap-1 rounded-md border border-[var(--border)] bg-[var(--card)] py-1 text-[11px] text-[var(--sidebar-muted)] hover:border-[var(--primary)] hover:text-[var(--foreground)]"
+            >
+              <Orbit size={12} /> 画布
+            </button>
+            <button
+              onClick={() => props.onOpenSection?.('collab')}
+              className="flex items-center justify-center gap-1 rounded-md border border-[var(--border)] bg-[var(--card)] py-1 text-[11px] text-[var(--sidebar-muted)] hover:border-[var(--primary)] hover:text-[var(--foreground)]"
+            >
+              <UsersRound size={12} /> 协作
+            </button>
+            <button
+              onClick={() => props.onOpenSection?.('kb')}
+              className="flex items-center justify-center gap-1 rounded-md border border-[var(--border)] bg-[var(--card)] py-1 text-[11px] text-[var(--sidebar-muted)] hover:border-[var(--primary)] hover:text-[var(--foreground)]"
+            >
+              <BookOpen size={12} /> 知识
+            </button>
+          </div>
+        )}
         <button
           onClick={props.onOpenPalette}
           className="flex w-full items-center justify-between rounded-md border border-[var(--border)] bg-[var(--muted)] px-2.5 py-1.5 text-[12px] text-[var(--sidebar-muted)] transition hover:border-[var(--input)] hover:bg-[var(--accent)] hover:text-[var(--foreground)]"

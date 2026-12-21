@@ -109,6 +109,27 @@ func NewServer(svc *Service) http.Handler {
 		c.JSON(http.StatusOK, gin.H{"ok": true, "queued": queued})
 	})
 	r.GET("/api/collab/projects", svc.listAssignedProjects)
+	r.GET("/api/collab/projects/:id/members", func(c *gin.Context) {
+		out, err := svc.API().ListProjectMembers(c.Request.Context(), c.Param("id"))
+		if err != nil {
+			writeProxyError(c, err)
+			return
+		}
+		c.JSON(http.StatusOK, out)
+	})
+	r.POST("/api/collab/work-requests", func(c *gin.Context) {
+		var body map[string]any
+		if err := c.ShouldBindJSON(&body); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		out, err := svc.API().CreateCollabWorkRequest(c.Request.Context(), body)
+		if err != nil {
+			writeProxyError(c, err)
+			return
+		}
+		c.JSON(http.StatusCreated, out)
+	})
 	r.GET("/api/collab/topics", func(c *gin.Context) {
 		out, err := svc.API().ListCollabTopics(c.Request.Context(), c.Query("projectId"))
 		if err != nil {
@@ -225,6 +246,45 @@ func NewServer(svc *Service) http.Handler {
 			return
 		}
 		c.JSON(http.StatusCreated, out)
+	})
+	r.POST("/api/collab/topics/:id/reviews", func(c *gin.Context) {
+		var body map[string]any
+		if err := c.ShouldBindJSON(&body); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		out, err := svc.API().RecordCollabReview(c.Request.Context(), c.Param("id"), body)
+		if err != nil {
+			writeProxyError(c, err)
+			return
+		}
+		c.JSON(http.StatusCreated, out)
+	})
+	r.POST("/api/collab/topics/:id/request-takeover", func(c *gin.Context) {
+		var body map[string]any
+		if err := c.ShouldBindJSON(&body); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		out, err := svc.API().RequestCollabTakeover(c.Request.Context(), c.Param("id"), body)
+		if err != nil {
+			writeProxyError(c, err)
+			return
+		}
+		c.JSON(http.StatusOK, out)
+	})
+	r.POST("/api/collab/topics/:id/accept-takeover", func(c *gin.Context) {
+		var body map[string]any
+		if err := c.ShouldBindJSON(&body); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		out, err := svc.API().AcceptCollabTakeover(c.Request.Context(), c.Param("id"), body)
+		if err != nil {
+			writeProxyError(c, err)
+			return
+		}
+		c.JSON(http.StatusOK, out)
 	})
 	r.POST("/api/collab/topics/:id/entries", func(c *gin.Context) {
 		var req domain.CollabEntry

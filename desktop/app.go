@@ -22,6 +22,7 @@ import (
 // App bridges the native Wails desktop window with the supervised webuddy-companion daemon.
 type App struct {
 	mu              sync.Mutex
+	bridgeInitMu    sync.Mutex
 	ctx             context.Context
 	bridgeURL       string
 	daemonCmd       *exec.Cmd
@@ -317,6 +318,9 @@ func (a *App) shutdown(ctx context.Context) {
 }
 
 func (a *App) ensureBridge() error {
+	a.bridgeInitMu.Lock()
+	defer a.bridgeInitMu.Unlock()
+
 	a.mu.Lock()
 	if a.bridgeURL != "" && probeHealth(a.bridgeURL) {
 		a.mu.Unlock()

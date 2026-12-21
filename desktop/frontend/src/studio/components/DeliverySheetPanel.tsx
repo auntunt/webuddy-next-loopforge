@@ -1,0 +1,696 @@
+import { useImperativeHandle, useRef, useState, type Ref } from 'react';
+import { BookMarkedIcon, CheckCircle2Icon, ChevronRightIcon, ShieldCheckIcon, TriangleAlertIcon } from 'lucide-react';
+import {
+  Button,
+  Input,
+  Select,
+  SelectItem,
+  SelectPopup,
+  SelectTrigger,
+  SelectValue,
+  Textarea,
+} from '../adapters/ui';
+import { randomUUID } from '../adapters/utils';
+import { webuddyCompanionApi as api, type CollabTopicDetail, type DeliveryEnv } from '../client';
+import {
+  candidateChip,
+  deliverySheet,
+  environments,
+  legacyAcceptance,
+  registerCandidate,
+  stagesOf,
+  type Candidate,
+} from '../state/deliverySheet';
+
+export function CandidateChip({ detail }: { detail: CollabTopicDetail | undefined }) {
+  const view = deliverySheet(detail);
+  const text = candidateChip(view);
+  return text ? (
+    <span
+      data-wb="candidate-chip"
+      data-tone={view.returned || view.formalReviewBlocked ? 'warn' : view.signed ? 'done' : 'pending'}
+    >
+      {text}
+    </span>
+  ) : null;
+}
+
+const receiptLabel = {
+  tech_ready: '技术就绪',
+  returned: '退回返工',
+  business_accepted: '确认通过',
+};
+
+const verificationLabel = {
+  passed: '通过',
+  failed: '未通过',
+  unverified: '未验证',
+  accepted_with_exception: '带例外',
+};
+
+function Evidence({
+  candidate: c,
+  history = false,
+  entryIds,
+}: {
+  candidate: Candidate;
+  history?: boolean;
+  entryIds: ReadonlySet<string>;
+}) {
+  return (
+    <div data-wb="candidate-evidence">
+      <div data-wb="candidate-badge">
+        <strong>{c.versionLabel}</strong>
+        <code>{c.commitOrRef}</code>
+        <span>{c.legacyEnv ?? environments[c.targetEnv]}</span>
+        {history && !c.legacyEnv && <span>{verificationLabel[c.verificationStatus]}</span>}
+        {(c.needsReverify || c.stale) && <b>需复验</b>}
+      </div>
+      {c.evidenceSummary && <p>{c.evidenceSummary}</p>}
+      {(c.appliedRules?.length ?? 0) > 0 && (
+        <details>
+          <summary>已应用 {c.appliedRules!.length} 条已批准规则（点击展开来源）</summary>
+          {c.appliedRules!.map((r) => (
+            <span key={`${r.id}@${r.version}`}>
+              <code>
+                {r.id}@v{r.version || 1}
+              </code>{' '}
+              {r.title}
+              {r.approvedBy ? ` · 审批人：${r.approvedBy}` : ''}
+            </span>
+          ))}
+        </details>
+      )}
+      {entryIds.has(c.id) && (
+        <a
+          href={`#entry-${c.id}`}
+          onClick={(event) => {
+            event.preventDefault();
+            const target = event.currentTarget.ownerDocument.getElementById(`entry-${c.id}`);
+            const discussion = target?.closest('details');
+            if (discussion) discussion.open = true;
+            target?.focus();
+          }}
+        >
+          {c.legacyEnv ? '查看回执' : '查看登记记录'}
+        </a>
+      )}
+      {(c.reverifyReason || c.invalidationReason) && (
+        <span>{c.reverifyReason || c.invalidationReason}</span>
+      )}
+      {c.reverifyItems?.map((item) => (
+        <span key={item.previousCandidateId + ':' + item.item}>
+          {item.resolved ? '已复验' : '待复验'} · {item.item} · {item.reason}
+        </span>
+      ))}
+      {c.autoTestRuns?.map((run) => (
+        <span key={run.id}>
+          {run.caseTitle || run.caseId} · {run.status}
+        </span>
+      ))}
+      {c.receipts?.map((r) => (
+        <span key={r.id}>
+          {receiptLabel[r.stage]} · {r.actorName}
+          {!c.legacyEnv && ' · ' + environments[r.env]}
+          {r.note && ' · ' + r.note}
+        </span>
+      ))}
+      {history && c.codeReview?.warning && <span>{c.codeReview.warning}</span>}
+    </div>
+  );
+}
+
+function focusDrawer(node: HTMLFormElement | null) {
+  node?.querySelector<HTMLElement>('input:not([type=hidden]),textarea,button')?.focus();
+}
+
+const envOptions = Object.entries(environments).map(([value, label]) => ({ value, label }));
+type Drawer = 'register' | 'return' | 'signoff' | 'sample' | 'target' | 'formal_review' | 'promote_rule';
+export type SheetHandle = { openSignoff: () => void };
+
+export function DeliverySheetPanel({
+  base,
+  detail,
+  offline,
+  defaultOpen = false,
+  signOnOpen = false,
+  onChanged,
+  ref,
+}: {
+  base: string;
+  detail: CollabTopicDetail;
+  offline: boolean;
+  defaultOpen?: boolean;
+  signOnOpen?: boolean;
+  onChanged: () => Promise<unknown>;
+  ref?: Ref<SheetHandle>;
+}) {
+  const view = deliverySheet(detail);
+  const {
+    current,
+    history,
+    active,
+    returned,
+    legacy,
+    review,
+    formalReview,
+    formalReviewRequired,
+    formalReviewApproved,
+    formalReviewBlocked,
+    canSign,
+  } = view;
+  const entryIds = new Set(detail.entries.map((entry) => entry.id));
+  const stages = current && stagesOf(current);
+  const [open, setOpen] = useState(defaultOpen);
+  const panel = useRef<HTMLDetailsElement>(null);
+  const [drawer, setDrawer] = useState<{ kind: Drawer; id: string | undefined } | null>(
+    signOnOpen && canSign ? { kind: 'signoff', id: current?.id } : null,
+  );
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const [env, setEnv] = useState<DeliveryEnv>(signOnOpen && stages ? stages.env : 'local_sample');
+  const [ruleScope, setRuleScope] = useState<'project' | 'org'>('project');
+
+  const kind = drawer?.kind;
+  const verifying = kind === 'sample' || kind === 'target';
+  const register = kind === 'register';
+  const blocked = offline || !!detail.deliveryError;
+
+  const start = (action: Drawer) => {
+    setOpen(true);
+    setError('');
+    setNotice('');
+    setDrawer({ kind: action, id: current?.id });
+    setEnv(
+      action === 'sample'
+        ? 'local_sample'
+        : action === 'register' || action === 'return'
+          ? (current?.targetEnv ?? 'local_sample')
+          : (stages?.env ?? 'local_sample'),
+    );
+  };
+
+  useImperativeHandle(ref, () => ({
+    openSignoff() {
+      if (!busy && !blocked && canSign && !drawer) start('signoff');
+      else setOpen(true);
+      panel.current?.scrollIntoView({ block: 'nearest' });
+    },
+  }));
+
+  const submit = async (form: HTMLFormElement, failed: boolean) => {
+    if (busy || blocked || !drawer) return;
+    if (
+      kind !== 'promote_rule' &&
+      (drawer.id !== current?.id || (!register && !active) || (kind === 'signoff' && !canSign))
+    ) {
+      setError('当前候选已更新，请取消后重新核对。');
+      return;
+    }
+    const data = new FormData(form);
+    const field = (key: string) => String(data.get(key) ?? '').trim();
+    const note = field('note');
+    const returning = kind === 'return' || failed;
+
+    if (kind === 'promote_rule') {
+      const ruleTitle = field('ruleTitle') || detail.topic.title;
+      const ruleContent = field('ruleContent') || current?.evidenceSummary || detail.topic.docMarkdown;
+      if (!ruleTitle || !ruleContent) {
+        setError('请填写规则标题与规则正文');
+        return;
+      }
+      setBusy(true);
+      setError('');
+      try {
+        const res = await api.promoteCollabTopicRule(base, detail.topic.id, {
+          scope: ruleScope,
+          title: ruleTitle,
+          content: ruleContent,
+          acceptanceCheck: field('acceptanceCheck') || undefined,
+          approve: true,
+        });
+        setDrawer(null);
+        setNotice(`已沉淀并批准团队规则「${res.item?.title || ruleTitle}」(v${res.item?.version || 1})`);
+        await onChanged().catch(() => {});
+      } catch (e) {
+        setError(e instanceof Error ? e.message : String(e));
+      }
+      setBusy(false);
+      return;
+    }
+
+    if ((returning || register) && !note) {
+      setError(register ? '请填写变更摘要' : '请填写退回原因');
+      return;
+    }
+    if (register && !field('ref')) {
+      setError('请填写 Commit 或版本引用');
+      return;
+    }
+
+    setBusy(true);
+    setError('');
+    setNotice('');
+    try {
+      if (register) {
+        await registerCandidate(base, detail.topic.id, {
+          commitOrRef: field('ref'),
+          versionLabel: field('version') || undefined,
+          targetEnv: env,
+          evidenceSummary: note,
+          reviewId: field('review') || undefined,
+        });
+      } else if (kind === 'formal_review' && current) {
+        await api.recordFormalReview(base, detail.topic.id, {
+          requestId: randomUUID(),
+          candidateId: current.id,
+          decision: 'approved',
+          note: note || '复核通过',
+          ...(detail.topic.contextVersion ? { expectedContextVersion: detail.topic.contextVersion } : {}),
+          ...(detail.deliverySheet?.decisionRevision?.revisionNumber
+            ? { expectedDecisionRevision: detail.deliverySheet.decisionRevision.revisionNumber }
+            : {}),
+          ...(current.round ? { expectedRound: current.round } : {}),
+        });
+        setNotice(`已完成 ${current.versionLabel} 正式复核通过`);
+      } else if (current) {
+        if (legacy) await legacyAcceptance(base, detail.topic.id, current.id, returning, note);
+        else if (returning) {
+          try {
+            await api.followUpCollabTopic(base, detail.topic.id, {
+              feedback: note,
+              candidateId: current.id,
+              parentEntryId: current.id,
+              requestId: randomUUID(),
+            });
+            void api.pollCollabCommands(base).catch(() => {});
+          } catch (err) {
+            const httpErr = err as { routeMissing?: boolean };
+            if (!httpErr?.routeMissing) throw err;
+            await api.submitDeliveryAcceptance(base, detail.topic.id, {
+              candidateId: current.id,
+              stage: 'returned',
+              env,
+              note,
+            });
+          }
+        } else {
+          await api.submitDeliveryAcceptance(base, detail.topic.id, {
+            candidateId: current.id,
+            stage: verifying ? 'tech_ready' : 'business_accepted',
+            env,
+            note,
+          });
+        }
+      }
+      setDrawer(null);
+      await onChanged().catch(() => setError('已保存，刷新失败，请重新读取交付单。'));
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+    setBusy(false);
+  };
+
+  const sampled = review?.spotCheckOnly || !!review?.blindSpotSpotChecked;
+  const warning = review?.blindSpotUnacknowledged
+    ? review.warning || '存在还没有人检查的风险，暂不能确认通过'
+    : formalReviewBlocked
+      ? formalReview?.invalidReason ||
+        `当前任务已指定正式复核人（${formalReview?.reviewerName || detail.topic.reviewerName || '复核人'}），需先复核通过后再签收`
+      : sampled
+        ? ['关联评审为抽查', review?.warning, review?.endorsement].filter(Boolean).join(' · ')
+        : review?.warning ||
+          (!legacy &&
+          kind === 'signoff' &&
+          (!stages?.sample.startsWith('通过') || !stages.target.startsWith('通过'))
+            ? '样例或目标环境尚未标记通过，确认通过即认可当前版本'
+            : '');
+
+  const ready = stages?.sample.startsWith('通过') && stages.target.startsWith('通过');
+  const canVerify = active && !legacy && !blocked && !drawer && !busy;
+
+  return (
+    <details
+      data-wb="delivery-sheet"
+      ref={panel}
+      open={open}
+      onToggle={(e) => setOpen(e.currentTarget.open)}
+      onKeyDown={(e) => {
+        if (e.key === 'Escape' && drawer && !e.nativeEvent.isComposing) {
+          e.preventDefault();
+          if (!busy) {
+            setDrawer(null);
+            setError('');
+          }
+        }
+      }}
+    >
+      <summary>
+        <ChevronRightIcon size={15} />
+        交付单
+        {current ? (
+          <CandidateChip detail={detail} />
+        ) : (
+          <small>{offline ? '离线画布' : detail.deliveryError ? '暂不可用' : '纯讨论议题'}</small>
+        )}
+      </summary>
+      <div data-wb="sheet-body">
+        {offline ? (
+          <span>离线画布 · 联网后可登记候选版本</span>
+        ) : detail.deliveryError ? (
+          <span role="alert">{detail.deliveryError}</span>
+        ) : (
+          !current && <span>{view.gap || '纯讨论议题 · 如需交付可登记首个候选版本'}</span>
+        )}
+        {current && stages && (
+          <>
+            <Evidence candidate={current} entryIds={entryIds} />
+            {(formalReviewRequired || formalReview) && (
+              <div
+                data-wb="formal-review"
+                data-status={
+                  formalReviewApproved
+                    ? 'approved'
+                    : formalReview?.status === 'invalidated'
+                      ? 'invalidated'
+                      : formalReview?.status || 'pending'
+                }
+              >
+                <div data-wb="formal-review-head">
+                  <span className="inline-flex items-center gap-1.5 font-medium">
+                    {formalReviewApproved ? (
+                      <CheckCircle2Icon size={15} />
+                    ) : (
+                      <ShieldCheckIcon size={15} />
+                    )}
+                    正式复核 · {formalReview?.reviewerName || detail.topic.reviewerName || '复核人'}
+                  </span>
+                  <small>
+                    {formalReviewApproved
+                      ? `已复核通过${formalReview?.versionLabel ? ` (${formalReview.versionLabel})` : ''}`
+                      : formalReview?.status === 'invalidated'
+                        ? '已失效 · 需重审'
+                        : '待复核'}
+                  </small>
+                </div>
+                {formalReview?.note && <p className="text-[12.5px] m-0">{formalReview.note}</p>}
+                {formalReview?.invalidReason && (
+                  <small className="text-[var(--wb-warning)]">{formalReview.invalidReason}</small>
+                )}
+              </div>
+            )}
+            <div data-wb="verification-strip">
+              {(['sample', 'target', 'signoff'] as const).map((step) => {
+                const value =
+                  step === 'signoff'
+                    ? view.signed
+                      ? '已确认通过'
+                      : returned
+                        ? '已退回'
+                        : formalReviewBlocked
+                          ? '等待复核通过'
+                          : '待确认通过'
+                    : stages[step];
+                const enabled =
+                  canVerify &&
+                  step !== 'signoff' &&
+                  (!value.startsWith('通过') || current.needsReverify) &&
+                  (step === 'sample' ||
+                    current.targetEnv !== 'local_sample' ||
+                    stages.sample.startsWith('通过'));
+                return (
+                  <button
+                    key={step}
+                    type="button"
+                    disabled={!enabled}
+                    data-state={
+                      value.startsWith('通过') || value === '已确认通过'
+                        ? 'pass'
+                        : value === '未通过' || value === '已退回'
+                          ? 'fail'
+                          : 'pending'
+                    }
+                    onClick={() => start(step)}
+                  >
+                    {step === 'sample' ? '样例' : step === 'target' ? '目标环境' : '确认通过'}
+                    <span>{value}</span>
+                  </button>
+                );
+              })}
+            </div>
+            {view.gap && <span data-wb="delivery-gap">{view.gap}</span>}
+            {warning && (
+              <div data-wb="sheet-warning">
+                <TriangleAlertIcon size={14} />
+                {warning}
+              </div>
+            )}
+          </>
+        )}
+        {!offline && (
+          <div data-wb="sheet-actions">
+            {detail.deliveryError || (error && !drawer) ? (
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() =>
+                  void onChanged()
+                    .then(() => setError(''))
+                    .catch((e) => setError(String(e)))
+                }
+              >
+                重新读取
+              </Button>
+            ) : (
+              !drawer && (
+                <>
+                  <Button
+                    size="sm"
+                    variant={returned ? 'default' : 'ghost'}
+                    disabled={busy}
+                    onClick={() => start('register')}
+                  >
+                    {current ? '登记新候选' : '登记首个候选'}
+                  </Button>
+                  {active && formalReviewRequired && !formalReviewApproved && (
+                    <Button
+                      size="sm"
+                      variant="default"
+                      disabled={busy}
+                      onClick={() => start('formal_review')}
+                    >
+                      <ShieldCheckIcon size={14} />
+                      复核通过
+                    </Button>
+                  )}
+                  {active && (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      disabled={busy}
+                      onClick={() => start('return')}
+                    >
+                      退回返工
+                    </Button>
+                  )}
+                  {!!review?.blindSpotUnacknowledged && (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      disabled={busy}
+                      onClick={() => void onChanged().catch((e) => setError(String(e)))}
+                    >
+                      刷新评审
+                    </Button>
+                  )}
+                  {active && !review?.blindSpotUnacknowledged && (
+                    <Button
+                      size="sm"
+                      variant={ready && canSign ? 'default' : 'ghost'}
+                      disabled={busy || !canSign}
+                      onClick={() => start('signoff')}
+                    >
+                      {view.awaitingNextEnv ? '记录下一环境验收' : '确认通过'}
+                    </Button>
+                  )}
+                  {(view.signed || current) && (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      disabled={busy}
+                      onClick={() => start('promote_rule')}
+                    >
+                      <BookMarkedIcon size={14} />
+                      沉淀为团队规则
+                    </Button>
+                  )}
+                </>
+              )
+            )}
+          </div>
+        )}
+        {drawer && !blocked && (
+          <form
+            data-wb="sheet-form"
+            key={kind}
+            ref={focusDrawer}
+            onSubmit={(e) => {
+              e.preventDefault();
+              void submit(
+                e.currentTarget,
+                e.nativeEvent.submitter?.getAttribute('value') === 'fail',
+              );
+            }}
+          >
+            {kind === 'promote_rule' ? (
+              <>
+                <label>
+                  规则标题
+                  <Input name="ruleTitle" defaultValue={`${detail.topic.title} · 团队规范`} required disabled={busy} />
+                </label>
+                <label>
+                  规则作用范围
+                  <select
+                    aria-label="规则范围"
+                    value={ruleScope}
+                    onChange={(e) => setRuleScope(e.target.value === 'org' ? 'org' : 'project')}
+                    className="h-8 rounded-md border border-[var(--wb-line)] bg-[var(--wb-card)] px-2 text-[13px]"
+                  >
+                    <option value="project">本项目生效（立即批准）</option>
+                    <option value="org">组织级通用规则（立即批准）</option>
+                  </select>
+                </label>
+                <label>
+                  规则正文（将自动注入后续同项目任务）
+                  <Textarea
+                    rows={3}
+                    name="ruleContent"
+                    defaultValue={current?.evidenceSummary || detail.topic.docMarkdown}
+                    required
+                    disabled={busy}
+                  />
+                </label>
+                <label>
+                  验收检查项（可选）
+                  <Input name="acceptanceCheck" placeholder="例：发布前必须附带单测结果与回滚说明" disabled={busy} />
+                </label>
+              </>
+            ) : (
+              <>
+                {register && (
+                  <>
+                    <label>
+                      Commit 或版本引用
+                      <Input name="ref" required disabled={busy} />
+                    </label>
+                    <label>
+                      版本号
+                      <Input name="version" placeholder="自动编号" disabled={busy} />
+                    </label>
+                    {!legacy && (
+                      <label>
+                        关联评审 ID（可选）
+                        <Input name="review" disabled={busy} />
+                      </label>
+                    )}
+                  </>
+                )}
+                {register ? (
+                  <Select
+                    items={envOptions}
+                    value={env}
+                    disabled={busy}
+                    onValueChange={(v) => {
+                      if (v) setEnv(v as DeliveryEnv);
+                    }}
+                  >
+                    <SelectTrigger aria-label="环境">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectPopup>
+                      {envOptions.map((o) => (
+                        <SelectItem key={o.value} value={o.value}>
+                          {o.label}
+                        </SelectItem>
+                      ))}
+                    </SelectPopup>
+                  </Select>
+                ) : (
+                  !legacy && (
+                    <span>
+                      {current?.versionLabel} · {environments[env]}
+                    </span>
+                  )
+                )}
+                {!(legacy && kind === 'signoff') && (
+                  <label>
+                    {register
+                      ? '变更摘要'
+                      : kind === 'return'
+                        ? '退回原因'
+                        : kind === 'formal_review'
+                          ? '正式复核意见'
+                          : verifying
+                            ? '验证备注（未通过时必填）'
+                            : '确认通过说明（可选）'}
+                    <Textarea rows={2} name="note" disabled={busy} />
+                  </label>
+                )}
+              </>
+            )}
+            <div data-wb="sheet-actions">
+              <Button
+                size="sm"
+                type="submit"
+                variant={kind === 'return' ? 'destructive-outline' : 'default'}
+                disabled={busy}
+              >
+                {busy
+                  ? '提交中…'
+                  : kind === 'promote_rule'
+                    ? '保存并立即生效'
+                    : kind === 'formal_review'
+                      ? `复核通过 ${current?.versionLabel ?? ''}`
+                      : register
+                        ? '确认登记'
+                        : kind === 'return'
+                          ? '退回 ' + current?.versionLabel
+                          : verifying
+                            ? '通过'
+                            : '确认通过'}
+              </Button>
+              {verifying && (
+                <Button size="sm" type="submit" value="fail" variant="outline" disabled={busy}>
+                  未通过并退回
+                </Button>
+              )}
+              <Button
+                size="sm"
+                type="button"
+                variant="ghost"
+                disabled={busy}
+                onClick={() => {
+                  setDrawer(null);
+                  setError('');
+                }}
+              >
+                取消
+              </Button>
+            </div>
+          </form>
+        )}
+        {notice && <span className="text-[12.5px] text-[var(--wb-st-run)]">{notice}</span>}
+        {error && <span role="alert">{error}</span>}
+        {history.length > 0 && (
+          <details data-wb="sheet-history">
+            <summary>历史候选与退回记录 · {history.length}</summary>
+            {history.map((c) => (
+              <Evidence key={c.id} candidate={c} history entryIds={entryIds} />
+            ))}
+          </details>
+        )}
+      </div>
+    </details>
+  );
+}

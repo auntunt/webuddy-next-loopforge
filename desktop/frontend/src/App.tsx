@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { BookOpen, BrainCircuit, ExternalLink, GitBranch, Plus, ShieldCheck, Sun, Settings, Terminal, Zap } from 'lucide-react';
-import { DeskHome } from './components/DeskHome';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { BookOpen, BrainCircuit, ExternalLink, Focus, GitBranch, Orbit, Plus, ShieldCheck, Sun, Settings, Terminal, UsersRound, Zap } from 'lucide-react';
+import { DeskHome, type UnifiedNavSection } from './components/DeskHome';
 import { Sidebar } from './components/Sidebar';
 import { Topbar } from './components/Topbar';
 import { TerminalGrid } from './components/TerminalGrid';
@@ -8,7 +8,9 @@ import { RightDrawer } from './components/RightDrawer';
 import { TasteGraphView } from './components/TasteGraphView';
 import { CommandPalette, type PaletteCommand } from './components/CommandPalette';
 import { ContextClearModal, ContextConflictModal, ManualTasteModal, NewWorktreeModal, RemoveWorktreeModal, ReusedDaemonQuitModal, SettingsModal } from './components/Modals';
-import { ApiError, companionApi } from './lib/api';
+import { ApiError, companionApi, getBridgeURL } from './lib/api';
+import { StudioWorkspace, type UnifiedStudioSection } from './studio/StudioWorkspace';
+import { webuddyCompanionApi, type CollabTopic } from './studio/client';
 import { buildDeliveryURL, buildLoopQuestionURL, deriveBackgroundSummary, hasConfirmedReplyReceipt } from './lib/backgroundState';
 import {
   advanceHealthReachability,
@@ -56,9 +58,26 @@ export default function App() {
     const mode = localStorage.getItem(THEME_KEY);
     return mode ? mode === 'dark' : !!window.matchMedia?.('(prefers-color-scheme: dark)').matches;
   });
-  // Keep the terminal subtree alive when returning to the desk.
-  const [surface, setSurface] = useState<'start' | 'desk' | 'local'>('start');
+  // Keep the terminal subtree alive when returning to the desk or switching unified studio views.
+  const [surface, setSurface] = useState<'start' | 'desk' | 'canvas' | 'flow' | 'collab' | 'kb' | 'local'>('start');
+  const [bridgeBase, setBridgeBase] = useState('http://127.0.0.1:17390');
+  const [studioMounted, setStudioMounted] = useState(false);
+  const [studioTopicId, setStudioTopicId] = useState('');
+  const [collabTopics, setCollabTopics] = useState<CollabTopic[]>([]);
   const home = surface !== 'local';
+  const deskSection: UnifiedNavSection =
+    surface === 'canvas' || surface === 'flow' || surface === 'collab' || surface === 'kb'
+      ? surface
+      : 'desk';
+  const openSection = useCallback((sec: UnifiedNavSection) => {
+    if (sec !== 'desk') setStudioMounted(true);
+    setSurface(sec);
+  }, []);
+  const openInAppTopic = useCallback((topicId: string) => {
+    setStudioTopicId(topicId);
+    setStudioMounted(true);
+    setSurface('collab');
+  }, []);
   const [remoteStale, setRemoteStale] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [syncingDelivery, setSyncingDelivery] = useState(false);
@@ -176,6 +195,20 @@ export default function App() {
   useEffect(() => {
     document.documentElement.classList.toggle('dark', dark);
   }, [dark]);
+
+  useEffect(() => {
+    void getBridgeURL().then(setBridgeBase);
+  }, []);
+
+  const loadCollabTopics = useCallback(async () => {
+    try {
+      const base = await getBridgeURL();
+      const res = await webuddyCompanionApi.fetchCollabTopics(base);
+      if (Array.isArray(res.topics)) setCollabTopics(res.topics);
+    } catch {
+      // non-blocking when offline or not signed in
+    }
+  }, []);
 
   const refreshBridgeStatus = useCallback(async (): Promise<BridgeStatus | null> => {
     const fn = window.go?.main?.App?.GetBridgeStatus;
@@ -543,9 +576,10 @@ export default function App() {
   useEffect(() => {
     loadState();
     loadRemote();
+    void loadCollabTopics();
     void refreshBridgeStatus();
     void refreshPendingLoops();
-  }, [loadState, loadRemote, refreshBridgeStatus, refreshPendingLoops]);
+  }, [loadState, loadRemote, loadCollabTopics, refreshBridgeStatus, refreshPendingLoops]);
 
   useEffect(() => {
     if (paletteOpen) {
@@ -1066,6 +1100,11 @@ export default function App() {
   const paletteItems: PaletteCommand[] = [
     ...liveTaskPaletteItems,
     ...(home ? [] : [{id: 'act:desk', label: '返回工作台', hint: 'Home', icon: <Sun className="h-4 w-4"/>, run: backHome}]),
+    { id: 'act:canvas', label: '打开无限画布（星图 · Bento）', hint: 'Canvas', icon: <Orbit className="h-3.5 w-3.5" />, run: () => openSection('canvas') },
+    { id: 'act:flow', label: '进入专注心流舱', hint: 'Flow', icon: <Focus className="h-3.5 w-3.5" />, run: () => openSection('flow') },
+    { id: 'act:collab', label: '打开团队协作清单', hint: 'Collab', icon: <UsersRound className="h-3.5 w-3.5" />, run: () => openSection('collab') },
+    { id: 'act:kb', label: '打开团队知识库', hint: 'KB', icon: <BookOpen className="h-3.5 w-3.5" />, run: () => openSection('kb') },
+    { id: 'act:local', label: '切换到本地终端工作区', hint: 'PTY', icon: <Terminal className="h-3.5 w-3.5" />, run: () => setActiveView('tui') },
     ...(stateData?.worktrees || []).map(wt => ({
       id: 'wt:' + wt.id,
       label: `切换工作区：${wt.title}`,
@@ -1202,16 +1241,86 @@ export default function App() {
     else window.open(url, '_blank', 'noopener,noreferrer');
   }
 
+  const kbBridge = useMemo(
+    () => ({
+      worktrees: stateData?.worktrees || [],
+      selectedWtId,
+      onSelectWorktree: (id: string) => setSelectedWtId(id),
+      snippets: kbSnippets,
+      selectedKeySet,
+      kbLoading,
+      kbWriting,
+      kbError,
+      contextStale: currentKBStale,
+      pendingChangedByKey: currentKBScope.pendingChangedByKey,
+      onToggleSnippet: (s: ContextSnippet) =>
+        setKbScopes(prev => {
+          const cur = prev[currentScopeKey] ?? emptyKBScope();
+          return { ...prev, [currentScopeKey]: toggleKBKey(cur, s) };
+        }),
+      onAdoptKbUpdate: (key: string) =>
+        setKbScopes(prev => {
+          const cur = prev[currentScopeKey] ?? emptyKBScope();
+          return { ...prev, [currentScopeKey]: adoptKBKeyUpdate(cur, key) };
+        }),
+      onReloadKB: () => void loadKB({ alsoRefreshCatalog: true }),
+      onWriteContext: () => void materializeKB(''),
+      onInjectActive: () => {
+        if (!activeSessionId) {
+          notify('请先启动至少一个 TUI 会话', 'err');
+          return;
+        }
+        void materializeKB(activeSessionId);
+      },
+      hasActiveSession: Boolean(activeSessionId),
+    }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [stateData?.worktrees, selectedWtId, kbSnippets, currentKBScope, kbLoading, kbWriting, kbError, currentKBStale, currentScopeKey, activeSessionId],
+  );
+
+  const studioSection: UnifiedStudioSection =
+    deskSection === 'desk' ? 'canvas' : deskSection;
+
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-[var(--background)] text-[var(--foreground)]">
       {home && <DeskHome
-        state={stateData} remote={remoteData} summary={bgSummary}
+        state={stateData} remote={remoteData} collabTopics={collabTopics} summary={bgSummary}
         checked={!!backendHealth.lastCheckedAt} stale={remoteStale} refreshing={refreshing}
         syncingDelivery={syncingDelivery}
         dark={dark} compact={sidebarCollapsed}
+        activeSection={deskSection}
+        onSelectSection={openSection}
+        onOpenTopic={openInAppTopic}
+        studioSlot={
+          studioMounted ? (
+            <StudioWorkspace
+              base={bridgeBase}
+              section={studioSection}
+              initialTopicId={studioTopicId}
+              stateData={stateData}
+              kbBridge={kbBridge}
+              onSelectSection={sec => openSection(sec)}
+              onOpenLocalTerminal={(wtId, sid) => {
+                if (wtId) setSelectedWtId(wtId);
+                if (sid) selectSession(sid);
+                else setActiveView('tui');
+              }}
+              onOpenSettings={() => setSettingsOpen(true)}
+              onOpenExternalWeb={page => {
+                const base = (stateData?.config.serverUrl || '').trim().replace(/\/+$/, '');
+                openInBrowser(base + '/#/' + page);
+              }}
+              onCompanionRefresh={() => {
+                void loadState();
+                void refreshPendingLoops();
+              }}
+              onTopicsSnapshot={setCollabTopics}
+            />
+          ) : null
+        }
         collapse={() => setSidebarCollapsed(c => !c)}
         toggleDark={toggleTheme}
-        refresh={() => {void loadState(); void loadRemote(); void refreshPendingLoops(); void loadWorkspaceSessions();}}
+        refresh={() => {void loadState(); void loadRemote(); void loadCollabTopics(); void refreshPendingLoops(); void loadWorkspaceSessions();}}
         search={() => setPaletteOpen(true)} settings={() => setSettingsOpen(true)}
         create={() => setNewWtOpen(true)}
         local={id => { if (id) setSelectedWtId(id); setActiveView('tui'); }}
@@ -1220,8 +1329,14 @@ export default function App() {
           const base = (stateData?.config.serverUrl || '').trim().replace(/\/+$/, '');
           openInBrowser(base + '/#/' + page);
         }}
-        viewQuestion={loop => openInBrowser(buildLoopQuestionURL(stateData?.config.serverUrl, loop))}
-        viewResult={i => openInBrowser(buildDeliveryURL(stateData?.config.serverUrl,{...i, ticketId:i.id}))}
+        viewQuestion={loop => {
+          if (loop.topicId) openInAppTopic(loop.topicId);
+          else openInBrowser(buildLoopQuestionURL(stateData?.config.serverUrl, loop));
+        }}
+        viewResult={i => {
+          if (i.collabTopicId) openInAppTopic(i.collabTopicId);
+          else openInBrowser(buildDeliveryURL(stateData?.config.serverUrl,{...i, ticketId:i.id}));
+        }}
         syncedSessions={syncedSessions}
         currentDeviceId={syncCurrentDeviceId}
         syncingWorkspaces={syncingWorkspaces}
@@ -1258,6 +1373,7 @@ export default function App() {
       {surface !== 'start' && <div className={home ? 'hidden' : 'flex min-w-0 flex-1'}>
       <Sidebar
         onHome={backHome}
+        onOpenSection={openSection}
         collapsed={sidebarCollapsed}
         worktrees={stateData?.worktrees || []}
         selectedWtId={selectedWtId}

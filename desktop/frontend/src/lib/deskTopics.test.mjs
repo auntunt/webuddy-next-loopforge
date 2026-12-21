@@ -1,0 +1,223 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { aggregateDeskCollabTopics } from './deskTopics.ts';
+import { buildCancelLoopGuardFromState } from '../studio/client.ts';
+import { deliverySheet, candidateChip } from '../studio/state/deliverySheet.ts';
+
+test('aggregateDeskCollabTopics includes standalone active topics and deduplicates issues/loops/widgets', () => {
+  const topics = [
+    {
+      id: 'ct_standalone',
+      projectId: 'proj-intel',
+      slug: 'intel',
+      title: 'intel-system 情报抽取优化',
+      status: 'active',
+      docMarkdown: '优化检索',
+      assigneeName: '林溪',
+      reviewerName: '苏宁',
+      entryCount: 3,
+      createdAt: '2026-12-21T08:00:00Z',
+      updatedAt: '2026-12-21T09:00:00Z',
+    },
+    {
+      id: 'ct_linked_review',
+      projectId: 'proj-intel',
+      slug: 'linked',
+      title: '已在待验收列表展示',
+      status: 'active',
+      docMarkdown: '',
+      linkedIssueId: 'iss-1',
+      createdAt: '2026-12-21T08:00:00Z',
+      updatedAt: '2026-12-21T09:30:00Z',
+    },
+    {
+      id: 'ct_in_loop',
+      projectId: 'proj-intel',
+      slug: 'loop',
+      title: '正在本机后台运行',
+      status: 'active',
+      docMarkdown: '',
+      createdAt: '2026-12-21T08:00:00Z',
+      updatedAt: '2026-12-21T09:20:00Z',
+    },
+    {
+      id: 'ct_widget',
+      projectId: 'proj-intel',
+      slug: 'widget',
+      title: '方案对比',
+      status: 'active',
+      docMarkdown: '',
+      metricsJson: JSON.stringify({ widget: 'slider' }),
+      createdAt: '2026-12-21T08:00:00Z',
+      updatedAt: '2026-12-21T09:10:00Z',
+    },
+    {
+      id: 'ct_done',
+      projectId: 'proj-intel',
+      slug: 'done',
+      title: '已结项任务',
+      status: 'resolved',
+      docMarkdown: '',
+      createdAt: '2026-12-21T07:00:00Z',
+      updatedAt: '2026-12-21T07:30:00Z',
+    },
+  ];
+  const issues = [
+    {
+      id: 'iss-1',
+      projectId: 'proj-intel',
+      number: 1,
+      title: '已在待验收列表展示',
+      status: 'in_review',
+      priority: 'high',
+      collabTopicId: 'ct_linked_review',
+    },
+  ];
+  const loops = [
+    {
+      id: 'lp-1',
+      topicId: 'ct_in_loop',
+      status: 'running',
+      round: 1,
+      updatedAt: '2026-12-21T09:20:00Z',
+    },
+  ];
+
+  const rows = aggregateDeskCollabTopics({ topics, issues, loops });
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].id, 'ct_standalone');
+  assert.equal(rows[0].badge, '复核 · 苏宁');
+});
+
+test('buildCancelLoopGuardFromState extracts required guard fields for CancelLoopGuarded', () => {
+  const guard = buildCancelLoopGuardFromState({
+    id: 'lp_42',
+    topicId: 'ct_42',
+    workspacePath: '/tmp/wt',
+    tool: 'codex',
+    status: 'running',
+    round: 2,
+    attempt: 2,
+    maxAttempts: 5,
+    stateVersion: 7,
+    guardToken: 'tok_xyz',
+  });
+  assert.deepEqual(guard, {
+    expectedGuard: 'tok_xyz',
+    expectedStateVersion: 7,
+    expectedLoopId: 'lp_42',
+    expectedRound: 2,
+    expectedStatus: 'running',
+  });
+});
+
+test('deliverySheet blocks signoff until PR3 formalReview is approved and unlocks once approved', () => {
+  const baseDetail = {
+    topic: {
+      id: 'ct_3u',
+      projectId: 'proj-1',
+      slug: 'order',
+      title: '订单功能开发',
+      status: 'active',
+      docMarkdown: '完成订单导出',
+      assigneeUserId: 2,
+      assigneeName: '林溪',
+      reviewerUserId: 3,
+      reviewerName: '苏宁',
+      signerUserId: 1,
+      signerName: '周悦',
+      createdAt: '2026-12-21T08:00:00Z',
+      updatedAt: '2026-12-21T08:05:00Z',
+    },
+    sources: [],
+    entries: [],
+    deliverySheet: {
+      topic: {
+        id: 'ct_3u',
+        projectId: 'proj-1',
+        title: '订单功能开发',
+        status: 'active',
+        updatedAt: '2026-12-21T08:05:00Z',
+      },
+      decisionRevision: { revisionNumber: 1, openDisagreements: 0, consensusState: 'decided' },
+      deliveryStage: 'in_verification',
+      currentCandidateId: 'cand_v2',
+      currentCandidate: {
+        id: 'cand_v2',
+        versionLabel: 'V2',
+        commitOrRef: 'abc1234',
+        targetEnv: 'local_sample',
+        verificationStatus: 'passed',
+        evidenceSummary: '修复字段并补单测',
+        createdBy: '林溪',
+        createdAt: '2026-12-21T08:04:00Z',
+        isCurrent: true,
+        stale: false,
+        needsReverify: false,
+        receipts: [],
+        autoTestRuns: [],
+      },
+      candidates: [],
+      acceptanceReceipts: [],
+      linkedAutoTestRuns: [],
+      formalReview: {
+        status: 'pending',
+        reviewerUserId: 3,
+        reviewerName: '苏宁',
+        valid: false,
+        required: true,
+      },
+      nextGap: '',
+      generatedAt: '2026-12-21T08:05:00Z',
+    },
+  };
+
+  const pendingView = deliverySheet(baseDetail);
+  assert.equal(pendingView.formalReviewRequired, true);
+  assert.equal(pendingView.formalReviewApproved, false);
+  assert.equal(pendingView.formalReviewBlocked, true);
+  assert.equal(pendingView.canSign, false, 'signoff MUST be blocked before formal review approval');
+  assert.match(candidateChip(pendingView), /待 苏宁 复核/);
+
+  const approvedDetail = {
+    ...baseDetail,
+    deliverySheet: {
+      ...baseDetail.deliverySheet,
+      formalReview: {
+        id: 'rev_1',
+        candidateId: 'cand_v2',
+        versionLabel: 'V2',
+        status: 'approved',
+        reviewerUserId: 3,
+        reviewerName: '苏宁',
+        note: '预览核对无误，同意放行',
+        valid: true,
+        required: true,
+      },
+    },
+  };
+  const approvedView = deliverySheet(approvedDetail);
+  assert.equal(approvedView.formalReviewApproved, true);
+  assert.equal(approvedView.formalReviewBlocked, false);
+  assert.equal(approvedView.canSign, true, 'signoff MUST unlock after formal review approval');
+
+  // Also verify server's actual workSummary.review shape works when deliverySheet omits formalReview
+  const viaWorkSummary = deliverySheet({
+    ...baseDetail,
+    deliverySheet: { ...baseDetail.deliverySheet, formalReview: null },
+    workSummary: {
+      review: {
+        id: 'rev_ws',
+        candidateId: 'cand_v2',
+        versionLabel: 'V2',
+        status: 'approved',
+        reviewerUserId: 3,
+        reviewerName: '苏宁',
+        valid: true,
+        required: true,
+      },
+    },
+  });
+  assert.equal(viaWorkSummary.formalReviewApproved, true);
+  assert.equal(viaWorkSummary.canSign, true);
+});

@@ -913,6 +913,87 @@ func (c *Client) RecordCollabAcceptance(ctx context.Context, topicID string, req
 	err := c.postJSON(ctx, collabAPIPath(topicID)+"/accept", req, &out)
 	return out, err
 }
+func (c *Client) CreateCollabWorkRequest(ctx context.Context, req map[string]any) (map[string]any, error) {
+	var out map[string]any
+	err := c.postJSON(ctx, "/api/collab/work-requests", req, &out)
+	return out, err
+}
+func (c *Client) RecordCollabReview(ctx context.Context, topicID string, req map[string]any) (map[string]any, error) {
+	var out map[string]any
+	err := c.postJSON(ctx, collabAPIPath(topicID)+"/reviews", req, &out)
+	return out, err
+}
+func (c *Client) RequestCollabTakeover(ctx context.Context, topicID string, req map[string]any) (map[string]any, error) {
+	var out map[string]any
+	err := c.postJSON(ctx, collabAPIPath(topicID)+"/request-takeover", req, &out)
+	return out, err
+}
+func (c *Client) AcceptCollabTakeover(ctx context.Context, topicID string, req map[string]any) (map[string]any, error) {
+	var out map[string]any
+	err := c.postJSON(ctx, collabAPIPath(topicID)+"/accept-takeover", req, &out)
+	return out, err
+}
+func (c *Client) ListProjectMembers(ctx context.Context, projectID string) (map[string]any, error) {
+	pid := strings.TrimSpace(projectID)
+	var proj struct {
+		ID      string `json:"id"`
+		Name    string `json:"name"`
+		OwnerID int64  `json:"ownerId"`
+		Members []struct {
+			UserID int64  `json:"userId"`
+			Role   string `json:"role"`
+		} `json:"members"`
+	}
+	if err := c.getJSON(ctx, "/api/projects/"+url.PathEscape(pid), &proj); err != nil {
+		return nil, err
+	}
+	type userRow struct {
+		ID          int64  `json:"id"`
+		LoginName   string `json:"loginName"`
+		ChineseName string `json:"chineseName"`
+	}
+	var users []userRow
+	_ = c.getJSON(ctx, "/api/users", &users)
+	userByID := make(map[int64]userRow, len(users))
+	for _, u := range users {
+		userByID[u.ID] = u
+	}
+	seen := map[int64]bool{}
+	members := make([]map[string]any, 0, len(proj.Members)+1)
+	addMember := func(uid int64, role string) {
+		if uid <= 0 || seen[uid] {
+			return
+		}
+		seen[uid] = true
+		u := userByID[uid]
+		display := strings.TrimSpace(u.ChineseName)
+		if display == "" {
+			display = strings.TrimSpace(u.LoginName)
+		}
+		if display == "" {
+			display = fmt.Sprintf("user-%d", uid)
+		}
+		members = append(members, map[string]any{
+			"userId":      uid,
+			"loginName":   u.LoginName,
+			"chineseName": u.ChineseName,
+			"displayName": display,
+			"role":        role,
+			"canWrite":    !strings.EqualFold(strings.TrimSpace(role), "viewer"),
+		})
+	}
+	if proj.OwnerID > 0 {
+		addMember(proj.OwnerID, "owner")
+	}
+	for _, m := range proj.Members {
+		addMember(m.UserID, m.Role)
+	}
+	return map[string]any{
+		"ok":        true,
+		"projectId": proj.ID,
+		"members":   members,
+	}, nil
+}
 
 func (c *Client) PatchCollabEntry(ctx context.Context, topicID, entryID string, req map[string]any) (domain.CollabEntry, error) {
 	var out domain.CollabEntry
