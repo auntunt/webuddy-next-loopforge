@@ -18,7 +18,7 @@
 #   --prerelease             Mark GitHub release as prerelease
 set -euo pipefail
 
-export PATH="/opt/homebrew/bin:/usr/local/bin:${HOME}/go/bin:${HOME}/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin:${PATH:-}"
+export PATH="/Users/cloudwaveai/.orbstack/bin:/opt/homebrew/bin:/usr/local/bin:${HOME}/go/bin:${HOME}/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin:${PATH:-}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DESKTOP_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -131,8 +131,14 @@ if [[ "$SKIP_FRONTEND" != "1" || ! -f "$DESKTOP_DIR/frontend/dist/index.html" ]]
       npm --prefix "$DESKTOP_DIR/frontend" ci --no-audit --no-fund
     fi
     npm --prefix "$DESKTOP_DIR/frontend" run build
+  elif command -v docker >/dev/null 2>&1; then
+    log "Building desktop/frontend inside node:20-bookworm Docker container..."
+    docker run --rm \
+      -e "NPM_CONFIG_REGISTRY=${NPM_CONFIG_REGISTRY:-https://registry.npmmirror.com}" \
+      -v "$ROOT_DIR:/src" -w /src/desktop/frontend node:20-bookworm \
+      sh -lc '(test -d node_modules || npm install --no-package-lock --no-audit --no-fund) && npm run build'
   else
-    echo "ERROR: neither pnpm nor npm is available to build desktop/frontend" >&2
+    echo "ERROR: neither pnpm, npm, nor docker is available to build desktop/frontend" >&2
     exit 1
   fi
 else
