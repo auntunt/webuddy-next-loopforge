@@ -9,6 +9,18 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 export const identityFile = path.join(here, '..', '.auth', 'identity.json');
 
 export default async function globalSetup() {
+  const selfContainedOnly =
+    !process.env.AGENTFLOW_E2E_TOKEN &&
+    process.argv.some((arg) => String(arg).includes('collab-three-users'));
+  if (selfContainedOnly) {
+    const authDir = path.join(here, '..', '.auth');
+    fs.mkdirSync(authDir, { recursive: true });
+    const browserAuth = path.join(authDir, 'browser.json');
+    if (!fs.existsSync(browserAuth)) {
+      fs.writeFileSync(browserAuth, JSON.stringify({ cookies: [], origins: [] }), { mode: 0o600 });
+    }
+    return;
+  }
   await ensureProject();
   const user = await tokenOwner();
   fs.mkdirSync(path.dirname(identityFile), { recursive: true });
