@@ -1250,6 +1250,21 @@ export default function App() {
     ) {
       return sendGroupNote();
     }
+    if (!conversationStarted && !chat.local && forceAI !== true && text.trim()) {
+      const handoffBar = document.querySelector('[data-handoff-bar="true"]');
+      const handoffBtn = handoffBar?.querySelector('[data-handoff-submit="true"]');
+      if (handoffBtn) {
+        if (!handoffBtn.disabled) {
+          handoffBtn.click();
+        } else {
+          const nextControl =
+            handoffBar.querySelector(".home-handoff-choice-btn") ||
+            handoffBar.querySelector("select");
+          nextControl?.focus?.();
+        }
+        return;
+      }
+    }
     if (canHandoffHomeToCollab && forceAI !== true && text.trim()) {
       openCollabWithHomeDraft();
       return;

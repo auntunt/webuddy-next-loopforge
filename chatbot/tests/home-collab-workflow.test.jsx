@@ -132,6 +132,55 @@ describe("collab handoff parser (zero hardcoding)", () => {
     expect(res.ambiguities.assignee?.prompt).toContain("林溪");
     expect(res.description).toBe(text);
   });
+
+  test("parses natural phrasing with role titles and adverbial clauses without hardcoding", () => {
+    const text1 =
+      "在「零售运营」项目里让技术同事林溪按最新数据导出已核验订单，按原顺序输出 result.csv（单列 id），完成后由财务同事苏宁复核，最后由我签收。";
+    const r1 = parseCollabHandoff({
+      text: text1,
+      projects: sampleProjects,
+      users: sampleUsers,
+      currentUser: sampleUsers[0],
+    });
+    expect(r1.isHandoff).toBe(true);
+    expect(r1.projectId).toBe("proj-a");
+    expect(r1.assigneeUserId).toBe(2);
+    expect(r1.reviewerUserId).toBe(3);
+    expect(r1.signerUserId).toBe(1);
+
+    const altProjects = [
+      {
+        id: "p-pay",
+        key: "PAY",
+        name: "财务结算",
+        defaultRepositoryId: "r-pay",
+        ownerId: 12,
+        members: [
+          { userId: 11, role: "member" },
+          { userId: 12, role: "owner" },
+          { userId: 13, role: "member" },
+        ],
+      },
+    ];
+    const altUsers = [
+      { id: 11, loginName: "zm", chineseName: "赵明" },
+      { id: 12, loginName: "xy", chineseName: "许洋" },
+      { id: 13, loginName: "gq", chineseName: "顾晴" },
+    ];
+    const text2 =
+      "麻烦开发同学许洋把财务结算的 payout.csv 整理一下，只保留已核验订单，顾晴先帮我核对，最后我来签收";
+    const r2 = parseCollabHandoff({
+      text: text2,
+      projects: altProjects,
+      users: altUsers,
+      currentUser: altUsers[0],
+    });
+    expect(r2.isHandoff).toBe(true);
+    expect(r2.projectId).toBe("p-pay");
+    expect(r2.assigneeUserId).toBe(12);
+    expect(r2.reviewerUserId).toBe(13);
+    expect(r2.signerUserId).toBe(11);
+  });
 });
 
 describe("HomeHandoffBar inline submission", () => {

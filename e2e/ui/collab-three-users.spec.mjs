@@ -104,9 +104,11 @@ with open(rows_path, "r", encoding="utf-8") as f:
 m_file = re.search(r'([A-Za-z0-9_.-]+\\.csv)\\b', prompt)
 out_name = m_file.group(1) if m_file else "export.csv"
 
-# Extract any excluded IDs dynamically from prompt/rework instructions.
+# Extract any excluded IDs dynamically from prompt/rework instructions (supports both verb-before-ID and ID-before-verb Chinese phrasing).
 excluded = set()
-for m in re.finditer(r'(?:剔除|排除|去掉|移除|删除|不要)\\s*([A-Za-z0-9_-]+)', prompt):
+for m in re.finditer(r'(?:剔除|排除|去掉|移除|删除|不要|不含)\\s*(?:订单|单号|记录)?\\s*([A-Za-z][A-Za-z0-9_-]*\\d[A-Za-z0-9_-]*)', prompt):
+    excluded.add(m.group(1).strip())
+for m in re.finditer(r'\\b([A-Za-z][A-Za-z0-9_-]*\\d[A-Za-z0-9_-]*)\\b[^。！？\\n]{0,14}(?:需要|要|请|务必|应)?(?:被)?(?:剔除|排除|去掉|移除|删除|不要)', prompt):
     excluded.add(m.group(1).strip())
 
 selected = []
@@ -280,19 +282,22 @@ async function startThreeUserEnv(config) {
   serverProc.stderr.on('data', (d) => serverLogs.push(d.toString()));
 
   const readyInfo = await new Promise((resolve, reject) => {
+    let settled = false;
     const rl = readline.createInterface({ input: serverProc.stdout });
     const timer = setTimeout(() => reject(new Error(`Server start timeout:\n${serverLogs.join('')}`)), 25_000);
     rl.on('line', (line) => {
-      serverLogs.push(line + '\n');
-      if (line.startsWith('READY ')) {
+      if (serverLogs.length < 400) serverLogs.push(line + '\n');
+      if (!settled && line.startsWith('READY ')) {
+        settled = true;
         clearTimeout(timer);
-        rl.close();
         resolve(JSON.parse(line.slice(6)));
       }
     });
     serverProc.on('exit', (code) => {
-      clearTimeout(timer);
-      reject(new Error(`Server exited early (${code}):\n${serverLogs.join('')}`));
+      if (!settled) {
+        clearTimeout(timer);
+        reject(new Error(`Server exited early (${code}):\n${serverLogs.join('')}`));
+      }
     });
   });
 
