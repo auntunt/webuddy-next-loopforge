@@ -73,6 +73,8 @@ func InstallProtocolHandler(binaryPath, targetAppDir string) (string, error) {
 		return installMacOSProtocol(absBin, targetAppDir)
 	case "linux":
 		return installLinuxProtocol(absBin)
+	case "windows":
+		return installWindowsProtocol(absBin)
 	default:
 		return "", fmt.Errorf("protocol installer not supported on %s", runtime.GOOS)
 	}
@@ -95,6 +97,9 @@ func IsProtocolInstalled() (bool, string) {
 		if _, err := os.Stat(desktop); err == nil {
 			return true, desktop
 		}
+	}
+	if runtime.GOOS == "windows" {
+		return isWindowsProtocolInstalled()
 	}
 	return false, ""
 }
@@ -171,6 +176,52 @@ NoDisplay=true
 		_ = exec.Command(xdg, "default", "webuddy-companion.desktop", "x-scheme-handler/webuddy").Run()
 	}
 	return desktopPath, nil
+}
+
+const windowsProtocolRegKey = `HKCU\Software\Classes\webuddy`
+
+// buildWindowsProtocolRegArgs returns the reg.exe argument lists required to
+// register webuddy:// under HKCU without requiring UAC admin privileges.
+func buildWindowsProtocolRegArgs(absBin string) [][]string {
+	quoted := fmt.Sprintf(`"%s" open-url "%%1"`, strings.ReplaceAll(strings.TrimSpace(absBin), `"`, `\"`))
+	return [][]string{
+		{"add", windowsProtocolRegKey, "/ve", "/t", "REG_SZ", "/d", "URL:Webuddy Companion Protocol", "/f"},
+		{"add", windowsProtocolRegKey, "/v", "URL Protocol", "/t", "REG_SZ", "/d", "", "/f"},
+		{"add", windowsProtocolRegKey + `\DefaultIcon`, "/ve", "/t", "REG_SZ", "/d", fmt.Sprintf(`"%s",0`, absBin), "/f"},
+		{"add", windowsProtocolRegKey + `\shell\open\command`, "/ve", "/t", "REG_SZ", "/d", quoted, "/f"},
+	}
+}
+
+func installWindowsProtocol(absBin string) (string, error) {
+	regExe := findBinary("reg")
+	if regExe == "" {
+		regExe = "reg.exe"
+	}
+	for _, args := range buildWindowsProtocolRegArgs(absBin) {
+		cmd := exec.Command(regExe, args...)
+		detachProcess(cmd)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return "", fmt.Errorf("register webuddy:// protocol failed (%v): %s", err, strings.TrimSpace(string(out)))
+		}
+	}
+	return windowsProtocolRegKey, nil
+}
+
+func isWindowsProtocolInstalled() (bool, string) {
+	regExe := findBinary("reg")
+	if regExe == "" {
+		regExe = "reg.exe"
+	}
+	cmd := exec.Command(regExe, "query", windowsProtocolRegKey+`\shell\open\command`, "/ve")
+	detachProcess(cmd)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return false, ""
+	}
+	if strings.Contains(strings.ToLower(string(out)), "open-url") {
+		return true, windowsProtocolRegKey
+	}
+	return false, ""
 }
 
 func xmlEscape(s string) string {

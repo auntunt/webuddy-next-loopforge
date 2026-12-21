@@ -198,7 +198,7 @@ func DiscoverTools() []ToolInfo {
 		probeAppOrCLI("iterm", "iTerm2", ToolKindTerminal, "", []string{"/Applications/iTerm.app", "~/Applications/iTerm.app"}),
 		probeAppOrCLI("ghostty", "Ghostty", ToolKindTerminal, "ghostty", []string{"/Applications/Ghostty.app", "~/Applications/Ghostty.app"}),
 		probeAppOrCLI("warp", "Warp", ToolKindTerminal, "", []string{"/Applications/Warp.app", "~/Applications/Warp.app"}),
-		probeAppOrCLI("terminal", "macOS Terminal", ToolKindTerminal, "", []string{"/System/Applications/Utilities/Terminal.app", "/Applications/Utilities/Terminal.app"}),
+		probeDefaultTerminal(),
 	}
 	for i := range tools {
 		if m, proxied := detectActiveModel(tools[i].ID); m != "" || proxied {
@@ -451,11 +451,14 @@ func WakeDesktop(ctx context.Context, appID, worktreePath, filePath string, line
 		if runtime.GOOS == "darwin" {
 			return exec.CommandContext(ctx, "open", worktreePath).Run()
 		}
+		if runtime.GOOS == "windows" {
+			return startDetached("explorer.exe", filepath.FromSlash(worktreePath))
+		}
 		if runtime.GOOS == "linux" {
 			return exec.CommandContext(ctx, "xdg-open", worktreePath).Run()
 		}
-		return errors.New("finder is only supported on macOS/Linux")
-	case "terminal", "iterm", "ghostty", "warp":
+		return errors.New("file manager is only supported on macOS/Windows/Linux")
+	case "terminal", "iterm", "ghostty", "warp", "wt", "powershell":
 		return WakeTUIInNativeTerminal(ctx, "shell", id, worktreePath, "")
 	default:
 		return fmt.Errorf("unsupported desktop app %q", appID)
@@ -468,8 +471,11 @@ func WakeTUIInNativeTerminal(ctx context.Context, toolID, terminalApp, worktreeP
 	if err != nil {
 		return err
 	}
+	if runtime.GOOS == "windows" {
+		return wakeTUIInWindowsTerminal(toolID, terminalApp, worktreePath, bin, args, prompt)
+	}
 	if runtime.GOOS != "darwin" {
-		return fmt.Errorf("native terminal pop-out is currently implemented for macOS (CLI ready: %s %v)", bin, args)
+		return fmt.Errorf("native terminal pop-out is currently implemented for macOS and Windows (CLI ready: %s %v)", bin, args)
 	}
 
 	term := strings.ToLower(strings.TrimSpace(terminalApp))
@@ -589,17 +595,138 @@ func probeAppOrCLI(id, name string, kind ToolKind, binName string, appPaths []st
 	return ToolInfo{ID: id, Name: name, Kind: kind, Available: false}
 }
 
+func probeDefaultTerminal() ToolInfo {
+	if runtime.GOOS == "windows" {
+		if wt := findBinary("wt"); wt != "" {
+			return ToolInfo{ID: "terminal", Name: "Windows Terminal", Kind: ToolKindTerminal, Available: true, Path: wt}
+		}
+		if pwsh := findBinary("pwsh"); pwsh != "" {
+			return ToolInfo{ID: "terminal", Name: "PowerShell 7", Kind: ToolKindTerminal, Available: true, Path: pwsh}
+		}
+		ps := findBinary("powershell")
+		return ToolInfo{ID: "terminal", Name: "Windows PowerShell", Kind: ToolKindTerminal, Available: ps != "", Path: ps}
+	}
+	return probeAppOrCLI("terminal", "macOS Terminal", ToolKindTerminal, "", []string{"/System/Applications/Utilities/Terminal.app", "/Applications/Utilities/Terminal.app"})
+}
+
 func probeFinder() ToolInfo {
 	if runtime.GOOS == "darwin" {
 		return ToolInfo{ID: "finder", Name: "Finder", Kind: ToolKindDesktop, Available: true, Path: "/usr/bin/open"}
+	}
+	if runtime.GOOS == "windows" {
+		p := findBinary("explorer")
+		if p == "" {
+			p = `C:\Windows\explorer.exe`
+		}
+		return ToolInfo{ID: "finder", Name: "File Explorer", Kind: ToolKindDesktop, Available: true, Path: p}
 	}
 	p := findBinary("xdg-open")
 	return ToolInfo{ID: "finder", Name: "File Manager", Kind: ToolKindDesktop, Available: p != "", Path: p}
 }
 
+func psQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
+}
+
+// buildWindowsTerminalLaunch builds the executable + argument vector to open
+// a native Windows Terminal (wt.exe) or PowerShell window inside worktreePath.
+func buildWindowsTerminalLaunch(wtBin, shellBin, toolID, worktreePath, bin string, args []string, prompt string) (string, []string) {
+	if shellBin == "" {
+		shellBin = "powershell.exe"
+	}
+	psParts := []string{"Set-Location -LiteralPath " + psQuote(worktreePath)}
+	if strings.TrimSpace(toolID) != "shell" || strings.TrimSpace(prompt) != "" {
+		inv := "& " + psQuote(bin)
+		for _, a := range args {
+			inv += " " + psQuote(a)
+		}
+		psParts = append(psParts, inv)
+	}
+	psCmd := strings.Join(psParts, "; ")
+	if strings.TrimSpace(wtBin) != "" {
+		return wtBin, []string{"-d", worktreePath, shellBin, "-NoExit", "-Command", psCmd}
+	}
+	return shellBin, []string{"-NoExit", "-Command", psCmd}
+}
+
+func wakeTUIInWindowsTerminal(toolID, terminalApp, worktreePath, bin string, args []string, prompt string) error {
+	term := strings.ToLower(strings.TrimSpace(terminalApp))
+	wtBin := ""
+	if term == "" || term == "terminal" || term == "wt" {
+		wtBin = findBinary("wt")
+	}
+	shellBin := findBinary("pwsh")
+	if shellBin == "" {
+		shellBin = findBinary("powershell")
+	}
+	exe, launchArgs := buildWindowsTerminalLaunch(wtBin, shellBin, toolID, worktreePath, bin, args, prompt)
+	cmd := exec.Command(exe, launchArgs...)
+	cmd.Dir = worktreePath
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("launch Windows terminal (%s): %w", exe, err)
+	}
+	go cmd.Wait()
+	return nil
+}
+
+func windowsBinaryCandidates(name, appData, localAppData, userProfile, programFiles string) []string {
+	exts := []string{""}
+	lower := strings.ToLower(name)
+	if !strings.HasSuffix(lower, ".exe") && !strings.HasSuffix(lower, ".cmd") && !strings.HasSuffix(lower, ".bat") {
+		exts = []string{".exe", ".cmd", ".bat", ""}
+	}
+	var dirs []string
+	addDir := func(parts ...string) {
+		if len(parts) == 0 || strings.TrimSpace(parts[0]) == "" {
+			return
+		}
+		dirs = append(dirs, filepath.Join(parts...))
+	}
+	addDir(appData, "npm")
+	addDir(localAppData, "Programs", "cursor", "resources", "app", "bin")
+	addDir(localAppData, "Programs", "Microsoft VS Code", "bin")
+	addDir(localAppData, "Microsoft", "WindowsApps")
+	addDir(userProfile, ".local", "bin")
+	addDir(userProfile, ".bun", "bin")
+	addDir(userProfile, ".cargo", "bin")
+	addDir(userProfile, ".kimi-code", "bin")
+	addDir(userProfile, "scoop", "shims")
+	addDir(programFiles, "nodejs")
+	addDir(programFiles, "Git", "cmd")
+	out := make([]string, 0, len(dirs)*len(exts))
+	for _, d := range dirs {
+		for _, ext := range exts {
+			out = append(out, filepath.Join(d, name+ext))
+		}
+	}
+	return out
+}
+
 func findBinary(name string) string {
 	if p, err := exec.LookPath(name); err == nil {
 		return p
+	}
+	if runtime.GOOS == "windows" {
+		for _, ext := range []string{".exe", ".cmd", ".bat"} {
+			if !strings.HasSuffix(strings.ToLower(name), ext) {
+				if p, err := exec.LookPath(name + ext); err == nil {
+					return p
+				}
+			}
+		}
+		candidates := windowsBinaryCandidates(
+			name,
+			os.Getenv("APPDATA"),
+			os.Getenv("LOCALAPPDATA"),
+			os.Getenv("USERPROFILE"),
+			os.Getenv("ProgramFiles"),
+		)
+		for _, c := range candidates {
+			if info, err := os.Stat(c); err == nil && !info.IsDir() {
+				return c
+			}
+		}
+		return ""
 	}
 	candidates := []string{
 		filepath.Join("/opt/homebrew/bin", name),

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -75,10 +76,21 @@ func redactSecrets(text string) string {
 
 func defaultHarvestOptions() HarvestOptions {
 	home, _ := os.UserHomeDir()
+	cursorDir := filepath.Join(home, "Library", "Application Support", "Cursor")
+	switch runtime.GOOS {
+	case "windows":
+		if appData := strings.TrimSpace(os.Getenv("APPDATA")); appData != "" {
+			cursorDir = filepath.Join(appData, "Cursor")
+		} else {
+			cursorDir = filepath.Join(home, "AppData", "Roaming", "Cursor")
+		}
+	case "linux":
+		cursorDir = filepath.Join(home, ".config", "Cursor")
+	}
 	return HarvestOptions{
 		ClaudeDir:      filepath.Join(home, ".claude"),
 		CodexDir:       filepath.Join(home, ".codex"),
-		CursorDir:      filepath.Join(home, "Library", "Application Support", "Cursor"),
+		CursorDir:      cursorDir,
 		WorkBuddyDir:   filepath.Join(home, ".workbuddy"),
 		CompanionDir:   HomeDir(),
 		LimitPerSource: 25,

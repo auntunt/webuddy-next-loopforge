@@ -1,0 +1,15 @@
+{
+  "fixed": {
+    "file_version": "1.0.0.0"
+  },
+  "info": {
+    "0000": {
+      "ProductVersion": "1.0.0",
+      "CompanyName": "Webuddy",
+      "FileDescription": "Webuddy Companion — 团队协作、跨设备工作区同步与本地 AI 执行端",
+      "LegalCopyright": "Copyright © Webuddy",
+      "ProductName": "Webuddy Companion",
+      "Comments": "Webuddy Desktop Client for Windows"
+    }
+  }
+}

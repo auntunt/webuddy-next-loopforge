@@ -1,0 +1,89 @@
+name: desktop-release
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch or tag to build desktop clients from"
+        required: false
+        default: ""
+        type: string
+  push:
+    tags:
+      - "desktop-v*.*.*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows Desktop (amd64)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Enable pnpm
+        run: corepack enable && corepack prepare pnpm@latest --activate
+
+      - name: Install Wails v2 CLI
+        run: go install github.com/wailsapp/wails/v2/cmd/wails@latest
+
+      - name: Run Windows companion unit tests
+        run: go test -count=1 -run "TestBuildWindows|TestWindowsBinary|TestPTY" ./internal/companion
+
+      - name: Build Windows Desktop & sidecar bundle
+        shell: pwsh
+        run: .\desktop\scripts\build-windows.ps1 -Arch amd64
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Webuddy-Companion-Windows-amd64
+          path: |
+            desktop/build/bin/Webuddy-Companion-Windows-amd64.zip
+            bin/webuddy-companion.exe
+
+  build-macos:
+    name: Build macOS Desktop (arm64)
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Enable pnpm
+        run: corepack enable && corepack prepare pnpm@latest --activate
+
+      - name: Install Wails v2 CLI
+        run: go install github.com/wailsapp/wails/v2/cmd/wails@latest
+
+      - name: Build macOS Desktop & sidecar bundle
+        run: |
+          bash desktop/scripts/build.sh
+          (cd desktop/build/bin && ditto -c -k --sequesterRsrc --keepParent "Webuddy Companion.app" "Webuddy-Companion-macOS-arm64.zip")
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Webuddy-Companion-macOS-arm64
+          path: |
+            desktop/build/bin/Webuddy-Companion-macOS-arm64.zip
+            bin/webuddy-companion

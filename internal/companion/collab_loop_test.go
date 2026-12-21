@@ -381,14 +381,37 @@ func TestCollabLoopPTYExit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := &PTYSession{id: "session", worktreeID: "wt", cmd: exec.Command("sh", "-c", "exit 7"), ptmx: f, done: make(chan struct{})}
-	if err := s.cmd.Start(); err != nil {
+	cmd := exec.Command("sh", "-c", "exit 7")
+	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	m.pump(s, f)
+	handle := &testPipePTYHandle{cmd: cmd, f: f}
+	s := &PTYSession{id: "session", worktreeID: "wt", pty: handle, done: make(chan struct{})}
+	m.pump(s, handle)
 	if !called || !s.exited || s.exitCode == nil || *s.exitCode != 7 {
 		t.Fatal("missing exit state")
 	}
+}
+
+type testPipePTYHandle struct {
+	cmd *exec.Cmd
+	f   *os.File
+}
+
+func (h *testPipePTYHandle) Read(p []byte) (int, error)  { return h.f.Read(p) }
+func (h *testPipePTYHandle) Write(p []byte) (int, error) { return h.f.Write(p) }
+func (h *testPipePTYHandle) Resize(uint16, uint16) error { return nil }
+func (h *testPipePTYHandle) Kill() error                 { return h.cmd.Process.Kill() }
+func (h *testPipePTYHandle) Close() error                { return h.f.Close() }
+func (h *testPipePTYHandle) Wait() (int, error) {
+	err := h.cmd.Wait()
+	if err == nil {
+		return 0, nil
+	}
+	if ee, ok := err.(*exec.ExitError); ok {
+		return ee.ExitCode(), nil
+	}
+	return 1, err
 }
 
 func TestCollabLoopGetAndMissingWorkspace(t *testing.T) {

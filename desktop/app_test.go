@@ -38,3 +38,14 @@ func TestBridgeStartupAndHealth(t *testing.T) {
 		t.Fatalf("expected 200 OK from bridge health, got %d", resp.StatusCode)
 	}
 }
+
+func TestCompanionBinaryNamesWindows(t *testing.T) {
+	win := companionBinaryNames("windows")
+	if len(win) < 1 || win[0] != "webuddy-companion.exe" {
+		t.Fatalf("expected webuddy-companion.exe first on windows, got %v", win)
+	}
+	mac := companionBinaryNames("darwin")
+	if len(mac) != 1 || mac[0] != "webuddy-companion" {
+		t.Fatalf("unexpected darwin binary names: %v", mac)
+	}
+}

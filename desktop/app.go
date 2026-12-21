@@ -27,6 +27,14 @@ type App struct {
 	daemonCmd       *exec.Cmd
 	ownsDaemon      bool
 	forceStopOnQuit bool
+	pendingDeepLink string
+}
+
+// SetPendingDeepLink records a webuddy:// URL supplied on process launch (e.g. Windows protocol open).
+func (a *App) SetPendingDeepLink(rawURL string) {
+	a.mu.Lock()
+	a.pendingDeepLink = strings.TrimSpace(rawURL)
+	a.mu.Unlock()
 }
 
 // NewApp creates an unstarted Desktop App bridge.
@@ -49,10 +57,19 @@ func safeLogErrorf(ctx context.Context, format string, args ...any) {
 func (a *App) startup(ctx context.Context) {
 	a.mu.Lock()
 	a.ctx = ctx
+	pending := a.pendingDeepLink
+	a.pendingDeepLink = ""
 	a.mu.Unlock()
 
 	if err := a.ensureBridge(); err != nil {
 		safeLogErrorf(ctx, "companion bridge init error: %v", err)
+		return
+	}
+	if pending != "" {
+		go func() {
+			time.Sleep(250 * time.Millisecond)
+			_ = a.HandleDeepLink(pending)
+		}()
 	}
 }
 
@@ -250,11 +267,11 @@ func stopOwnedProcess(cmd *exec.Cmd, bridge string) error {
 		select {
 		case <-done:
 		case <-time.After(600 * time.Millisecond):
-			_ = cmd.Process.Kill()
+			killSidecarTree(cmd)
 			select {
 			case <-done:
 			case <-time.After(2 * time.Second):
-				return errors.New("daemon process did not exit after SIGKILL")
+				return errors.New("daemon process did not exit after kill")
 			}
 		}
 	}
@@ -331,6 +348,7 @@ func (a *App) ensureBridge() error {
 	}
 
 	cmd := exec.Command(binPath, "serve", "--addr", chosenAddr)
+	prepareSidecarCmd(cmd)
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("start webuddy-companion sidecar (%s): %w", binPath, err)
 	}
@@ -435,27 +453,41 @@ func (a *App) HandleDeepLink(rawURL string) error {
 	return nil
 }
 
+func companionBinaryNames(goos string) []string {
+	if goos == "windows" {
+		return []string{"webuddy-companion.exe", "webuddy-companion"}
+	}
+	return []string{"webuddy-companion"}
+}
+
 func findCompanionBinary() (string, error) {
+	names := companionBinaryNames(runtime.GOOS)
 	var candidates []string
 	if env := strings.TrimSpace(os.Getenv("WEBUDDY_COMPANION_BIN")); env != "" {
 		candidates = append(candidates, env)
 	}
 	if exe, err := os.Executable(); err == nil {
 		dir := filepath.Dir(exe)
-		candidates = append(candidates,
-			filepath.Join(dir, "webuddy-companion"),
-			filepath.Join(dir, "..", "Resources", "webuddy-companion"),
-		)
+		for _, name := range names {
+			candidates = append(candidates,
+				filepath.Join(dir, name),
+				filepath.Join(dir, "..", "Resources", name),
+			)
+		}
 	}
 	if cwd, err := os.Getwd(); err == nil {
-		candidates = append(candidates,
-			filepath.Join(cwd, "bin", "webuddy-companion"),
-			filepath.Join(cwd, "..", "bin", "webuddy-companion"),
-			filepath.Join(cwd, "..", "..", "bin", "webuddy-companion"),
-		)
+		for _, name := range names {
+			candidates = append(candidates,
+				filepath.Join(cwd, "bin", name),
+				filepath.Join(cwd, "..", "bin", name),
+				filepath.Join(cwd, "..", "..", "bin", name),
+			)
+		}
 	}
-	if pathBin, err := exec.LookPath("webuddy-companion"); err == nil {
-		candidates = append(candidates, pathBin)
+	for _, name := range names {
+		if pathBin, err := exec.LookPath(name); err == nil {
+			candidates = append(candidates, pathBin)
+		}
 	}
 
 	for _, c := range candidates {

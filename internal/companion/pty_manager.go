@@ -6,15 +6,12 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"github.com/creack/pty"
 )
 
 const ptyRingCap = 256 * 1024
@@ -42,8 +39,7 @@ type PTYSession struct {
 	worktreePath   string
 	toolID         string
 	commandStr     string
-	cmd            *exec.Cmd
-	ptmx           *os.File
+	pty            ptyHandle
 	done           chan struct{}
 	startedAt      time.Time
 	lastOutputAt   time.Time
@@ -94,16 +90,14 @@ func (m *PTYManager) StartForTopic(topicID, worktreeID, worktreePath, toolID, pr
 		rows = 32
 	}
 
-	cmd := exec.Command(bin, args...)
-	cmd.Dir = worktreePath
 	// Preserve standard local CLI environment (never inject third-party originator overrides)
 	// while ensuring launchd minimal PATH includes the resolved binary's directory (e.g. nvm node).
-	cmd.Env = append(astraCommandEnv(bin), "TERM=xterm-256color", "COLORTERM=truecolor")
+	env := append(astraCommandEnv(bin), "TERM=xterm-256color", "COLORTERM=truecolor")
 
 	baseline := CaptureWorkspaceBaseline(worktreePath)
-	ptmx, err := pty.StartWithSize(cmd, &pty.Winsize{Cols: cols, Rows: rows})
+	handle, err := startPTYCommand(bin, args, worktreePath, env, cols, rows)
 	if err != nil {
-		return PTYSessionSummary{}, fmt.Errorf("start pty: %w", err)
+		return PTYSessionSummary{}, err
 	}
 
 	id := fmt.Sprintf("pty-%d-%d", time.Now().Unix(), m.seq.Add(1))
@@ -117,8 +111,7 @@ func (m *PTYManager) StartForTopic(topicID, worktreeID, worktreePath, toolID, pr
 		worktreePath:   worktreePath,
 		toolID:         toolID,
 		commandStr:     strings.TrimSpace(bin + " " + strings.Join(args, " ")),
-		cmd:            cmd,
-		ptmx:           ptmx,
+		pty:            handle,
 		done:           make(chan struct{}),
 		startedAt:      now,
 		lastOutputAt:   now,
@@ -145,7 +138,7 @@ func (m *PTYManager) StartForTopic(topicID, worktreeID, worktreePath, toolID, pr
 	m.sessions[id] = sess
 	m.mu.Unlock()
 
-	go m.pump(sess, ptmx)
+	go m.pump(sess, handle)
 	return sess.Summary(), nil
 }
 
@@ -212,11 +205,11 @@ func (m *PTYManager) CloseAll() {
 	}
 }
 
-func (m *PTYManager) pump(s *PTYSession, ptmx *os.File) {
+func (m *PTYManager) pump(s *PTYSession, handle ptyHandle) {
 	defer close(s.done)
 	buf := make([]byte, 8192)
 	for {
-		n, err := ptmx.Read(buf)
+		n, err := handle.Read(buf)
 		if n > 0 {
 			chunk := make([]byte, n)
 			copy(chunk, buf[:n])
@@ -224,20 +217,14 @@ func (m *PTYManager) pump(s *PTYSession, ptmx *os.File) {
 		}
 		if err != nil {
 			if !errors.Is(err, io.EOF) {
-				// Ignore normal pty close errors on macOS/Linux.
+				// Ignore normal pty close errors on macOS/Linux/Windows.
 			}
 			break
 		}
 	}
-	waitErr := s.cmd.Wait()
-	code := 0
-	if waitErr != nil {
-		var exitErr *exec.ExitError
-		if errors.As(waitErr, &exitErr) {
-			code = exitErr.ExitCode()
-		} else {
-			code = 1
-		}
+	code, waitErr := handle.Wait()
+	if waitErr != nil && code == 0 {
+		code = 1
 	}
 	s.markExited(code)
 	if m.OnSessionExit != nil {
@@ -272,29 +259,29 @@ func (s *PTYSession) Summary() PTYSessionSummary {
 // Write forwards user input bytes to the PTY and logs line-buffered prompts cleanly.
 func (s *PTYSession) Write(data []byte) error {
 	s.mu.Lock()
-	ptmx := s.ptmx
+	handle := s.pty
 	exited := s.exited
-	if !exited && ptmx != nil {
+	if !exited && handle != nil {
 		s.captureUserInputLocked(data)
 	}
 	s.mu.Unlock()
-	if exited || ptmx == nil {
+	if exited || handle == nil {
 		return errors.New("session exited")
 	}
-	_, err := ptmx.Write(data)
+	_, err := handle.Write(data)
 	return err
 }
 
 // Resize updates the PTY terminal dimensions.
 func (s *PTYSession) Resize(cols, rows uint16) error {
 	s.mu.Lock()
-	ptmx := s.ptmx
+	handle := s.pty
 	exited := s.exited
 	s.mu.Unlock()
-	if exited || ptmx == nil || cols == 0 || rows == 0 {
+	if exited || handle == nil || cols == 0 || rows == 0 {
 		return nil
 	}
-	return pty.Setsize(ptmx, &pty.Winsize{Cols: cols, Rows: rows})
+	return handle.Resize(cols, rows)
 }
 
 // Subscribe returns the buffered backlog and a live channel plus an unsubscribe func.
@@ -328,18 +315,19 @@ func (s *PTYSession) SnapshotOutput() []byte {
 	return append([]byte(nil), s.ring...)
 }
 
-// Close kills the child process and closes the PTY master fd.
+// Close kills the child process and closes the PTY handle.
 func (s *PTYSession) Close() {
 	s.mu.Lock()
 	if !s.exited {
 		s.stoppedByUser = true
 	}
-	if s.cmd != nil && s.cmd.Process != nil && !s.exited {
-		_ = s.cmd.Process.Kill()
+	handle := s.pty
+	if handle != nil && !s.exited {
+		_ = handle.Kill()
 	}
-	if s.ptmx != nil {
-		_ = s.ptmx.Close()
-		s.ptmx = nil
+	if handle != nil {
+		_ = handle.Close()
+		s.pty = nil
 	}
 	s.mu.Unlock()
 }
@@ -371,9 +359,9 @@ func (s *PTYSession) markExited(code int) {
 		close(ch)
 		delete(s.subs, ch)
 	}
-	if s.ptmx != nil {
-		_ = s.ptmx.Close()
-		s.ptmx = nil
+	if s.pty != nil {
+		_ = s.pty.Close()
+		s.pty = nil
 	}
 	s.mu.Unlock()
 

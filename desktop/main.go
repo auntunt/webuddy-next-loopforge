@@ -3,11 +3,14 @@ package main
 import (
 	"embed"
 	"log"
+	"os"
+	"strings"
 
 	"github.com/wailsapp/wails/v2"
 	"github.com/wailsapp/wails/v2/pkg/options"
 	"github.com/wailsapp/wails/v2/pkg/options/assetserver"
 	"github.com/wailsapp/wails/v2/pkg/options/mac"
+	"github.com/wailsapp/wails/v2/pkg/options/windows"
 )
 
 //go:embed all:frontend/dist
@@ -15,6 +18,12 @@ var assets embed.FS
 
 func main() {
 	app := NewApp()
+	for _, arg := range os.Args[1:] {
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(arg)), "webuddy://") {
+			app.SetPendingDeepLink(arg)
+			break
+		}
+	}
 
 	err := wails.Run(&options.App{
 		Title:            "Webuddy Companion",
@@ -28,6 +37,17 @@ func main() {
 		},
 		OnStartup:  app.startup,
 		OnShutdown: app.shutdown,
+		SingleInstanceLock: &options.SingleInstanceLock{
+			UniqueId: "ai.webuddy.companion.desktop",
+			OnSecondInstanceLaunch: func(data options.SecondInstanceData) {
+				for _, arg := range data.Args {
+					if strings.HasPrefix(strings.ToLower(strings.TrimSpace(arg)), "webuddy://") {
+						_ = app.HandleDeepLink(arg)
+						break
+					}
+				}
+			},
+		},
 		Bind: []interface{}{
 			app,
 		},
@@ -41,6 +61,11 @@ func main() {
 			OnUrlOpen: func(rawURL string) {
 				_ = app.HandleDeepLink(rawURL)
 			},
+		},
+		Windows: &windows.Options{
+			WebviewIsTransparent: false,
+			WindowIsTranslucent:  false,
+			DisableWindowIcon:    false,
 		},
 	})
 	if err != nil {
