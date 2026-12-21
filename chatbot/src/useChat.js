@@ -91,6 +91,7 @@ class ComposerModelError extends Error {}
 export function useChat() {
   const [collabInbox, setCollabInbox] = useState(null);
   const [collabInboxSyncing, setCollabInboxSyncing] = useState(false);
+  const [workspaceSessions, setWorkspaceSessions] = useState([]);
   const collabInboxLoaderRef = useRef(null);
   const collabInboxActiveRef = useRef(false);
   const [onlineCollabDevices, setOnlineCollabDevices] = useState([]);
@@ -430,6 +431,7 @@ export function useChat() {
       collabInboxActiveRef.current = false;
       setCollabInbox(null);
       setCollabInboxSyncing(false);
+      setWorkspaceSessions([]);
       setOnlineCollabDevices([]);
       setCollabDeviceSummary({ ownOnlineCount: 0, peerOnlineCount: 0, dispatchableCount: 0 });
       return;
@@ -467,6 +469,13 @@ export function useChat() {
       } finally {
         if (!cancelled && seq === fetchSeq) setCollabInboxSyncing(false);
       }
+      void api("/api/collab/workspace-sessions?scope=mine")
+        .then((res) => {
+          if (!cancelled && res && Array.isArray(res.items)) {
+            setWorkspaceSessions(res.items);
+          }
+        })
+        .catch(() => {});
       void api("/api/collab/devices")
         .then((res) => {
           if (!cancelled && res && Array.isArray(res.devices)) {
@@ -1898,6 +1907,7 @@ export function useChat() {
     refreshSessions,
     collabInbox,
     collabInboxSyncing,
+    workspaceSessions,
     refreshCollabInbox,
     onlineCollabDevices,
     collabDeviceSummary,

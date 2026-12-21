@@ -31,7 +31,7 @@ import {
 import type { BackgroundSummary } from '../lib/backgroundState';
 import { hasConfirmedReplyReceipt } from '../lib/backgroundState';
 import { deriveDeskHomeSyncView, hasPartialSectionFailure } from '../lib/deskSync';
-import type { StateResponse, RemoteSnapshot, PendingCollabLoop } from '../lib/types';
+import type { StateResponse, RemoteSnapshot, PendingCollabLoop, WorkspaceSessionSync } from '../lib/types';
 
 import './deskHome.css';
 
@@ -58,6 +58,11 @@ interface HomeProps {
   openWeb: (page: 'collab' | 'knowledgebase' | 'collaboration') => void;
   viewResult: (issue: DeskIssue) => void;
   viewQuestion: (topic: Topic) => void;
+  syncedSessions?: WorkspaceSessionSync[];
+  currentDeviceId?: string;
+  syncingWorkspaces?: boolean;
+  onSyncWorkspaces?: () => void;
+  onResumeWorkspace?: (item: WorkspaceSessionSync) => void;
   now?: Date;
 }
 function Wordmark() {
@@ -638,6 +643,70 @@ export function DeskHome(p: HomeProps) {
                       normalTools
                     )}
                   </>
+                )}
+                {!offline && team && (Boolean(p.syncedSessions?.length) || Boolean(p.onSyncWorkspaces)) && (
+                  <Section
+                    title="跨设备会话与工作区"
+                    count={p.syncedSessions?.length || undefined}
+                    more={
+                      p.onSyncWorkspaces ? (
+                        <button
+                          className="wb-more"
+                          onClick={p.onSyncWorkspaces}
+                          disabled={p.syncingWorkspaces}
+                        >
+                          <RefreshCw className={p.syncingWorkspaces ? 'wb-sync' : ''} />
+                          {p.syncingWorkspaces ? '同步中…' : '同步本机'}
+                        </button>
+                      ) : undefined
+                    }
+                  >
+                    {p.syncedSessions?.length ? (
+                      <div className="wb-joblist">
+                        <ShowRows limit={3}>
+                          {p.syncedSessions.map((ws) => {
+                            const isSelf = !!p.currentDeviceId && ws.deviceId === p.currentDeviceId;
+                            const osLabel =
+                              ws.deviceOs === 'darwin'
+                                ? 'macOS'
+                                : ws.deviceOs === 'windows'
+                                  ? 'Windows'
+                                  : ws.deviceOs || '';
+                            const desc = simple([
+                              ws.deviceName ? `${ws.deviceName}${osLabel ? ` (${osLabel})` : ''}` : osLabel,
+                              ws.repoName,
+                              ws.branch,
+                              ws.dirtySummary,
+                            ]);
+                            return (
+                              <button
+                                key={ws.id}
+                                className="wb-row wb-job"
+                                onClick={() => p.onResumeWorkspace?.(ws)}
+                                title={simple([ws.title, desc, ws.summary])}
+                              >
+                                <span className="wb-micro">
+                                  <Monitor />
+                                </span>
+                                <span className="wb-text">
+                                  <strong>{ws.title || ws.repoName || '工作区会话'}</strong>
+                                  <small>{desc || ws.summary || '已同步跨设备上下文'}</small>
+                                </span>
+                                <span className="wb-phase">
+                                  {isSelf ? '本机已同步' : '拉取继续'}
+                                </span>
+                                <ChevronRight size={16} />
+                              </button>
+                            );
+                          })}
+                        </ShowRows>
+                      </div>
+                    ) : (
+                      <div className="wb-tools">
+                        <small>点击「同步本机」可将当前 Git 分支与最近会话摘要同步到云端，在 Mac / Windows / 网页端无缝续接。</small>
+                      </div>
+                    )}
+                  </Section>
                 )}
                 {offline && !pending && !b.hasTasks && (
                   <Section title="继续协作">

@@ -2674,6 +2674,26 @@ export default function App() {
           <HomeWelcome
             onOpenView={navigate}
             collabInbox={collabInbox}
+            workspaceSessions={chat.workspaceSessions || []}
+            onNotifyWorkspaceSession={async (ws) => {
+              if (!ws?.id) return;
+              const key = `ws:${ws.id}`;
+              setCollabActionBusy(key);
+              setCollabActionErrors((prev) => ({ ...prev, [key]: "" }));
+              try {
+                await write(`/api/collab/workspace-sessions/${encodeURIComponent(ws.id)}/notify`, {
+                  projectId: ws.projectId || "",
+                });
+                toast("已推送关键工作进展到项目飞书/通知机器人");
+              } catch (err) {
+                setCollabActionErrors((prev) => ({
+                  ...prev,
+                  [key]: err?.message || "推送到飞书失败，请检查项目机器人配置",
+                }));
+              } finally {
+                setCollabActionBusy("");
+              }
+            }}
             collabActionBusy={collabActionBusy}
             collabActionErrors={collabActionErrors}
             onAcceptTakeover={handleHomeAcceptTakeover}

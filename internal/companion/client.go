@@ -1057,3 +1057,71 @@ func (c *Client) StreamCollabSourceRaw(ctx context.Context, topicID, sourceID, r
 	}
 	return resp, nil
 }
+
+// SyncWorkspaceSessions pushes one or more cross-device workspace/session checkpoints to the server.
+func (c *Client) SyncWorkspaceSessions(ctx context.Context, payload map[string]any) ([]domain.WorkspaceSessionSync, int, error) {
+	var out struct {
+		OK       bool                          `json:"ok"`
+		Items    []domain.WorkspaceSessionSync `json:"items"`
+		Notified int                           `json:"notified"`
+	}
+	if err := c.doJSON(ctx, http.MethodPost, "/api/collab/workspace-sessions/sync", payload, &out); err != nil {
+		return nil, 0, err
+	}
+	return out.Items, out.Notified, nil
+}
+
+// ListWorkspaceSessions fetches synced workspace/session checkpoints from the server.
+func (c *Client) ListWorkspaceSessions(ctx context.Context, scope, projectID string) ([]domain.WorkspaceSessionSync, error) {
+	q := url.Values{}
+	if strings.TrimSpace(scope) != "" {
+		q.Set("scope", strings.TrimSpace(scope))
+	}
+	if strings.TrimSpace(projectID) != "" {
+		q.Set("projectId", strings.TrimSpace(projectID))
+	}
+	ep := "/api/collab/workspace-sessions"
+	if enc := q.Encode(); enc != "" {
+		ep += "?" + enc
+	}
+	var out struct {
+		Items []domain.WorkspaceSessionSync `json:"items"`
+	}
+	if err := c.doJSON(ctx, http.MethodGet, ep, nil, &out); err != nil {
+		return nil, err
+	}
+	if out.Items == nil {
+		return []domain.WorkspaceSessionSync{}, nil
+	}
+	return out.Items, nil
+}
+
+// GetWorkspaceSession fetches a single synced workspace/session checkpoint including full handoff notes.
+func (c *Client) GetWorkspaceSession(ctx context.Context, id string) (domain.WorkspaceSessionSync, error) {
+	var out struct {
+		Item domain.WorkspaceSessionSync `json:"item"`
+	}
+	if err := c.doJSON(ctx, http.MethodGet, "/api/collab/workspace-sessions/"+url.PathEscape(strings.TrimSpace(id)), nil, &out); err != nil {
+		return domain.WorkspaceSessionSync{}, err
+	}
+	return out.Item, nil
+}
+
+// NotifyWorkspaceSession asks the server to send a synced key-work summary to the project's Feishu/Bot channel.
+func (c *Client) NotifyWorkspaceSession(ctx context.Context, id, projectID, note string) (int, error) {
+	var out struct {
+		OK     bool `json:"ok"`
+		Queued int  `json:"queued"`
+	}
+	body := map[string]any{}
+	if strings.TrimSpace(projectID) != "" {
+		body["projectId"] = strings.TrimSpace(projectID)
+	}
+	if strings.TrimSpace(note) != "" {
+		body["note"] = strings.TrimSpace(note)
+	}
+	if err := c.doJSON(ctx, http.MethodPost, "/api/collab/workspace-sessions/"+url.PathEscape(strings.TrimSpace(id))+"/notify", body, &out); err != nil {
+		return 0, err
+	}
+	return out.Queued, nil
+}

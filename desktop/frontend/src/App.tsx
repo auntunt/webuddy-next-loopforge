@@ -41,7 +41,7 @@ import {
   type ExpectedSnippetRef,
   type KBScopeState,
 } from './lib/kbSelection';
-import type { BackendHealth, BridgeStatus, ContextSnippet, ContextStaleStatus, DistillationReport, PTYSessionSummary, PendingCollabLoop, RemoteSnapshot, RiskCheckResult, StateResponse } from './lib/types';
+import type { BackendHealth, BridgeStatus, ContextSnippet, ContextStaleStatus, DistillationReport, PTYSessionSummary, PendingCollabLoop, RemoteSnapshot, RiskCheckResult, StateResponse, WorkspaceSessionSync } from './lib/types';
 
 const THEME_KEY = 'wb-companion:theme';
 
@@ -158,6 +158,9 @@ export default function App() {
   const [reusedQuitMode, setReusedQuitMode] = useState<'quit' | 'manage'>('quit');
   const [reusedQuitEntry, setReusedQuitEntry] = useState<'quit' | 'manage'>('quit');
   const [reusedQuitRefreshing, setReusedQuitRefreshing] = useState(false);
+  const [syncedSessions, setSyncedSessions] = useState<WorkspaceSessionSync[]>([]);
+  const [syncCurrentDeviceId, setSyncCurrentDeviceId] = useState('');
+  const [syncingWorkspaces, setSyncingWorkspaces] = useState(false);
   const [pendingLoops, setPendingLoops] = useState<PendingCollabLoop[]>([]);
   pendingLoopsRef.current = pendingLoops;
   const [cancelingTopicId, setCancelingTopicId] = useState('');
@@ -351,6 +354,26 @@ export default function App() {
       // bridge starting up
     }
   }, [refreshBridgeStatus]);
+
+  const loadWorkspaceSessions = useCallback(async () => {
+    try {
+      const res = await companionApi.fetchWorkspaceSessions('mine');
+      if (Array.isArray(res.items)) {
+        setSyncedSessions(res.items);
+      }
+      if (res.currentDeviceId) {
+        setSyncCurrentDeviceId(res.currentDeviceId);
+      }
+    } catch {
+      // non-blocking when offline or server not yet configured
+    }
+  }, []);
+
+  useEffect(() => {
+    if (remoteData?.authOk && remoteData?.reachable && !remoteData?.user?.isGuest) {
+      void loadWorkspaceSessions();
+    }
+  }, [remoteData?.authOk, remoteData?.reachable, remoteData?.user?.isGuest, loadWorkspaceSessions]);
 
   const pendingReviewCount =
     remoteData && remoteData.authOk && !remoteData.user?.isGuest && (remoteData.reachable || remoteStale)
@@ -1188,7 +1211,7 @@ export default function App() {
         dark={dark} compact={sidebarCollapsed}
         collapse={() => setSidebarCollapsed(c => !c)}
         toggleDark={toggleTheme}
-        refresh={() => {void loadState(); void loadRemote(); void refreshPendingLoops();}}
+        refresh={() => {void loadState(); void loadRemote(); void refreshPendingLoops(); void loadWorkspaceSessions();}}
         search={() => setPaletteOpen(true)} settings={() => setSettingsOpen(true)}
         create={() => setNewWtOpen(true)}
         local={id => { if (id) setSelectedWtId(id); setActiveView('tui'); }}
@@ -1199,6 +1222,38 @@ export default function App() {
         }}
         viewQuestion={loop => openInBrowser(buildLoopQuestionURL(stateData?.config.serverUrl, loop))}
         viewResult={i => openInBrowser(buildDeliveryURL(stateData?.config.serverUrl,{...i, ticketId:i.id}))}
+        syncedSessions={syncedSessions}
+        currentDeviceId={syncCurrentDeviceId}
+        syncingWorkspaces={syncingWorkspaces}
+        onSyncWorkspaces={async () => {
+          setSyncingWorkspaces(true);
+          try {
+            const res = await companionApi.pushWorkspaceSessions({ keyWork: true });
+            notify(`已同步 ${res.items?.length || 0} 个本机工作区到云端`, 'ok');
+            await loadWorkspaceSessions();
+          } catch (err) {
+            notify(err instanceof Error ? err.message : '同步本机工作区失败', 'err');
+          } finally {
+            setSyncingWorkspaces(false);
+          }
+        }}
+        onResumeWorkspace={async (item) => {
+          setSyncingWorkspaces(true);
+          try {
+            const res = await companionApi.resumeWorkspaceSession({ syncId: item.id, wake: false });
+            await loadState();
+            const wtId = res.result?.worktree?.id;
+            if (wtId) {
+              setSelectedWtId(wtId);
+              setActiveView('tui');
+            }
+            notify(`已拉取「${item.title || item.repoName}」到本机并生成会话交接文件`, 'ok');
+          } catch (err) {
+            notify(err instanceof Error ? err.message : '拉取跨设备工作区失败', 'err');
+          } finally {
+            setSyncingWorkspaces(false);
+          }
+        }}
       />}
       {surface !== 'start' && <div className={home ? 'hidden' : 'flex min-w-0 flex-1'}>
       <Sidebar

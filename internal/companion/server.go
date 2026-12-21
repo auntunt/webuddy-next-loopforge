@@ -58,6 +58,56 @@ func NewServer(svc *Service) http.Handler {
 		force := c.Query("force") == "1" || c.Query("force") == "true"
 		c.JSON(http.StatusOK, gin.H{"ok": true, "sync": svc.SyncStatus(c.Request.Context(), force)})
 	})
+	r.GET("/api/workspace-sessions", func(c *gin.Context) {
+		scope := c.DefaultQuery("scope", "mine")
+		projectID := c.Query("projectId")
+		items, err := svc.API().ListWorkspaceSessions(c.Request.Context(), scope, projectID)
+		if err != nil {
+			writeProxyError(c, err)
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{
+			"ok":              true,
+			"items":           items,
+			"currentDeviceId": svc.Config().DeviceID,
+		})
+	})
+	r.POST("/api/workspace-sessions/push", func(c *gin.Context) {
+		var req PushWorkspaceSessionsRequest
+		_ = c.ShouldBindJSON(&req)
+		items, notified, err := svc.PushWorkspaceSessions(c.Request.Context(), req)
+		if err != nil {
+			writeProxyError(c, err)
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"ok": true, "items": items, "notified": notified})
+	})
+	r.POST("/api/workspace-sessions/resume", func(c *gin.Context) {
+		var req ResumeWorkspaceSessionRequest
+		if err := c.ShouldBindJSON(&req); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		res, err := svc.ResumeWorkspaceSession(c.Request.Context(), req)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"ok": true, "result": res})
+	})
+	r.POST("/api/workspace-sessions/:id/notify", func(c *gin.Context) {
+		var body struct {
+			ProjectID string `json:"projectId"`
+			Note      string `json:"note"`
+		}
+		_ = c.ShouldBindJSON(&body)
+		queued, err := svc.API().NotifyWorkspaceSession(c.Request.Context(), c.Param("id"), body.ProjectID, body.Note)
+		if err != nil {
+			writeProxyError(c, err)
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"ok": true, "queued": queued})
+	})
 	r.GET("/api/collab/projects", svc.listAssignedProjects)
 	r.GET("/api/collab/topics", func(c *gin.Context) {
 		out, err := svc.API().ListCollabTopics(c.Request.Context(), c.Query("projectId"))

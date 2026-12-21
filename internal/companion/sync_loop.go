@@ -181,6 +181,7 @@ func (s *Service) StartBackgroundSync(ctx context.Context) {
 				_ = s.SendDeviceHeartbeat(probeCtx)
 				s.pollSyncOnce(probeCtx)
 				s.PollCollabCommands(probeCtx)
+				s.PushWorkspaceSessionsIfChanged(probeCtx)
 				cancel()
 			}
 		}

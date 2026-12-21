@@ -760,7 +760,7 @@ func (knowledgeSubmissionRow) TableName() string { return "knowledge_submissions
 
 // allModels lists every table for the sqlite test schema (AutoMigrate).
 func allModels() []any {
-	return []any{collabTopicRow{}, collabSourceRow{}, collabSourceBindingRow{}, collabIssueBindingRow{}, collabWorkRequestRow{}, collabTopicReviewRow{}, issueGroupBindingRow{}, collabCreateRequestRow{}, collabPrivateNoteRow{}, collabEntryRow{}, collabDispatchRunRow{}, collabInterventionRow{}, collabDeviceRow{}, collabCommandRow{}, domain.BotUserBinding{}, domain.BotBindingChallenge{}, domain.BotConnection{}, domain.BotConversation{}, domain.BotInteraction{}, notificationBotRow{}, botCredentialRow{}, domain.NotificationDelivery{},
+	return []any{collabTopicRow{}, collabSourceRow{}, collabSourceBindingRow{}, collabIssueBindingRow{}, collabWorkRequestRow{}, collabTopicReviewRow{}, issueGroupBindingRow{}, workspaceSessionSyncRow{}, collabCreateRequestRow{}, collabPrivateNoteRow{}, collabEntryRow{}, collabDispatchRunRow{}, collabInterventionRow{}, collabDeviceRow{}, collabCommandRow{}, domain.BotUserBinding{}, domain.BotBindingChallenge{}, domain.BotConnection{}, domain.BotConversation{}, domain.BotInteraction{}, notificationBotRow{}, botCredentialRow{}, domain.NotificationDelivery{},
 		userRow{}, localAccountRow{}, userConfigRow{}, gitSSHKeyRow{}, gitHTTPCredentialRow{}, authIntegrationRow{}, platformCodeBuddyKeyRow{}, apiTokenRow{}, genericTemplateRow{},
 		insightSourceRow{}, insightExecutionRow{},
 		projectRow{}, projectMemberRow{}, repositoryRow{}, businessDomainRow{}, businessDomainAssignmentRow{},
@@ -841,6 +841,44 @@ type collabIssueBindingRow struct {
 }
 
 func (collabIssueBindingRow) TableName() string { return "collab_issue_bindings" }
+
+type workspaceSessionSyncRow struct {
+	ID                string    `gorm:"primaryKey;size:128"`
+	TenantID          string    `gorm:"size:96"`
+	OwnerUserID       int64     `gorm:"index:idx_ws_sync_owner_updated,priority:1"`
+	OwnerName         string    `gorm:"size:191"`
+	ProjectID         string    `gorm:"index:idx_ws_sync_project_updated,priority:1;size:96"`
+	ProjectName       string    `gorm:"size:191"`
+	RepositoryID      string    `gorm:"size:128"`
+	RepoName          string    `gorm:"size:191"`
+	RepoURL           string    `gorm:"type:text"`
+	TopicID           string    `gorm:"size:96"`
+	IssueID           string    `gorm:"size:96"`
+	IssueKey          string    `gorm:"size:64"`
+	DeviceID          string    `gorm:"index:idx_ws_sync_device;size:128"`
+	DeviceName        string    `gorm:"size:191"`
+	DeviceOS          string    `gorm:"size:32"`
+	WorktreeID        string    `gorm:"size:128"`
+	WorktreePath      string    `gorm:"type:text"`
+	Branch            string    `gorm:"size:191"`
+	HeadSHA           string    `gorm:"size:64"`
+	Dirty             bool
+	DirtySummary      string    `gorm:"size:255"`
+	ModifiedFilesJSON string    `gorm:"type:text"`
+	ToolID            string    `gorm:"size:64"`
+	ExternalSessionID string    `gorm:"size:191"`
+	Title             string    `gorm:"size:255"`
+	Summary           string    `gorm:"type:text"`
+	RecentTurnsJSON   string    `gorm:"type:longtext"`
+	HandoffMarkdown   string    `gorm:"type:longtext"`
+	KeyWork           bool
+	Status            string    `gorm:"size:32"`
+	SyncedAt          time.Time
+	CreatedAt         time.Time
+	UpdatedAt         time.Time `gorm:"index:idx_ws_sync_owner_updated,priority:2;index:idx_ws_sync_project_updated,priority:2"`
+}
+
+func (workspaceSessionSyncRow) TableName() string { return "workspace_session_syncs" }
 
 type collabWorkRequestRow struct {
 	TenantID          string `gorm:"primaryKey;size:96"`

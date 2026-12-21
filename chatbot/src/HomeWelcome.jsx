@@ -419,6 +419,8 @@ export default function HomeWelcome({
   hasProjects = true,
   onCreateProject,
   collabInbox,
+  workspaceSessions = [],
+  onNotifyWorkspaceSession,
   collabActionBusy = "",
   collabActionErrors = {},
   onAcceptTakeover,
@@ -662,6 +664,67 @@ export default function HomeWelcome({
               </div>
             </div>
           ) : null}
+        </section>
+      ) : null}
+
+      {Array.isArray(workspaceSessions) && workspaceSessions.length > 0 ? (
+        <section className="home-collab-inbox" aria-label="跨设备会话与工作区" data-workspace-sync-section="true">
+          <div className="home-collab-inbox-header">
+            <div className="home-collab-inbox-title-row">
+              <strong>跨设备会话与工作区</strong>
+              <span className="home-inbox-pill">{workspaceSessions.length}</span>
+            </div>
+          </div>
+          <div className="home-collab-card-list">
+            {workspaceSessions.slice(0, 4).map((ws) => {
+              const osLabel =
+                ws.deviceOs === "darwin" ? "macOS" : ws.deviceOs === "windows" ? "Windows" : ws.deviceOs || "";
+              const shaShort = ws.headSha ? String(ws.headSha).slice(0, 8) : "";
+              const meta = [
+                ws.deviceName ? `${ws.deviceName}${osLabel ? ` (${osLabel})` : ""}` : osLabel,
+                ws.projectName,
+                ws.repoName,
+                ws.branch,
+                shaShort,
+                ws.dirtySummary,
+              ]
+                .filter(Boolean)
+                .join(" · ");
+              const notifyBusy = collabActionBusy === `ws:${ws.id}`;
+              const notifyErr = collabActionErrors[`ws:${ws.id}`] || "";
+              return (
+                <article key={ws.id} className="home-work-card" data-workspace-sync-id={ws.id}>
+                  <div className="home-work-card-head">
+                    <div className="home-work-card-lines">
+                      <div className="home-work-line1">
+                        <span className="home-work-badge state-running">
+                          {ws.keyWork ? "关键工作" : "已同步"}
+                        </span>
+                        <strong className="home-work-title">{ws.title || ws.repoName || "工作区会话"}</strong>
+                      </div>
+                      {meta ? <div className="home-work-line2">{meta}</div> : null}
+                    </div>
+                    {ws.projectId && typeof onNotifyWorkspaceSession === "function" ? (
+                      <button
+                        type="button"
+                        className="home-work-link-btn"
+                        disabled={notifyBusy}
+                        onClick={() => onNotifyWorkspaceSession(ws)}
+                      >
+                        {notifyBusy ? "发送中…" : "同步到飞书"}
+                      </button>
+                    ) : null}
+                  </div>
+                  {ws.summary ? <div className="home-work-desc">{ws.summary}</div> : null}
+                  {notifyErr ? (
+                    <div className="home-work-error" role="alert">
+                      {notifyErr}
+                    </div>
+                  ) : null}
+                </article>
+              );
+            })}
+          </div>
         </section>
       ) : null}
 

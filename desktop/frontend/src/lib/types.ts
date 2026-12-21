@@ -264,6 +264,46 @@ export interface QuitResult {
   message: string;
 }
 
+export interface WorkspaceSessionTurn {
+  role: 'user' | 'assistant' | 'system';
+  text: string;
+  timestamp?: string;
+}
+
+export interface WorkspaceSessionSync {
+  id: string;
+  ownerUserId?: number;
+  ownerName?: string;
+  projectId?: string;
+  projectName?: string;
+  repositoryId?: string;
+  repoName?: string;
+  repoUrl?: string;
+  topicId?: string;
+  issueId?: string;
+  issueKey?: string;
+  deviceId: string;
+  deviceName?: string;
+  deviceOs?: string;
+  worktreeId?: string;
+  worktreePath?: string;
+  branch?: string;
+  headSha?: string;
+  dirty?: boolean;
+  dirtySummary?: string;
+  modifiedFiles?: string[];
+  toolId?: string;
+  externalSessionId?: string;
+  title?: string;
+  summary?: string;
+  recentTurns?: WorkspaceSessionTurn[];
+  handoffMarkdown?: string;
+  keyWork?: boolean;
+  status?: string;
+  syncedAt?: string;
+  updatedAt?: string;
+}
+
 export interface LoopReplyReceipt {
   topicId: string;
   round: number;

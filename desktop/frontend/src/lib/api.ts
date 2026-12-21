@@ -13,6 +13,7 @@ import type {
   RiskCheckResult,
   StateResponse,
   TasteAtom,
+  WorkspaceSessionSync,
 } from './types';
 
 declare global {
@@ -158,6 +159,28 @@ export const companionApi = {
     }>('/api/pty/sessions', { method: 'POST', body: JSON.stringify(body) }),
   killPTY: (id: string) => req<{ ok: boolean }>(`/api/pty/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   fetchDistillReport: () => req<{ ok: boolean; report: DistillationReport }>('/api/distill/report?refresh=1'),
+  fetchWorkspaceSessions: (scope: 'mine' | 'team' = 'mine', projectId = '') =>
+    req<{ ok: boolean; items: WorkspaceSessionSync[]; currentDeviceId?: string }>(
+      `/api/workspace-sessions?scope=${encodeURIComponent(scope)}${projectId ? `&projectId=${encodeURIComponent(projectId)}` : ''}`,
+      { timeoutMs: 4000 },
+    ),
+  pushWorkspaceSessions: (body: { worktreeId?: string; projectId?: string; summary?: string; keyWork?: boolean; notifyTeam?: boolean } = {}) =>
+    req<{ ok: boolean; items: WorkspaceSessionSync[]; notified?: number }>('/api/workspace-sessions/push', {
+      method: 'POST',
+      body: JSON.stringify(body),
+      timeoutMs: 12000,
+    }),
+  resumeWorkspaceSession: (body: { syncId: string; toolId?: string; wake?: boolean }) =>
+    req<{ ok: boolean; result: { worktree?: { id: string; path: string }; handoffPath?: string; session?: PTYSessionSummary } }>(
+      '/api/workspace-sessions/resume',
+      { method: 'POST', body: JSON.stringify(body), timeoutMs: 30000 },
+    ),
+  notifyWorkspaceSession: (id: string, body: { projectId?: string; note?: string } = {}) =>
+    req<{ ok: boolean; queued: number }>(`/api/workspace-sessions/${encodeURIComponent(id)}/notify`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+      timeoutMs: 8000,
+    }),
   saveTasteAtom: (atom: Partial<TasteAtom>) =>
     req<{ ok: boolean; atom: TasteAtom }>('/api/distill/atoms', { method: 'POST', body: JSON.stringify(atom) }),
   publishTasteAtom: (atom: TasteAtom, projectId = '') =>
