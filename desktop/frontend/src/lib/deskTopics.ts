@@ -134,3 +134,97 @@ export function aggregateDeskCollabTopics(input: {
     return b.updatedAt.localeCompare(a.updatedAt);
   });
 }
+
+export interface DeskReviewItem {
+  issue: RemoteSnapshot['issues'][number];
+  forMe: boolean;
+  waitLabel: string;
+}
+
+/**
+ * Splits in_review issues not already represented by an active local loop into:
+ * - `myReviews`: reviews/signoffs waiting directly on the current user (counts in personal pending badge)
+ * - `peerReviews`: reviews/signoffs waiting on a colleague (e.g. "等周悦签收"), shown in team follow-up
+ *   so personal pending count stays accurate while retaining fast visibility & auto-clear on signoff.
+ */
+export function partitionDeskReviews(input: {
+  issues: RemoteSnapshot['issues'];
+  topics?: CollabTopic[];
+  linkedTopicIds: Set<string>;
+  currentUserId?: number;
+  currentUserName?: string;
+  currentUserLogin?: string;
+}): { myReviews: DeskReviewItem[]; peerReviews: DeskReviewItem[] } {
+  const topicById = new Map<string, CollabTopic>();
+  for (const t of input.topics || []) {
+    if (t?.id) topicById.set(t.id, t);
+  }
+  const hasViewer = Boolean(
+    input.currentUserId || input.currentUserName?.trim() || input.currentUserLogin?.trim(),
+  );
+  const myReviews: DeskReviewItem[] = [];
+  const peerReviews: DeskReviewItem[] = [];
+  for (const issue of input.issues || []) {
+    if (issue.status !== 'in_review') continue;
+    if (issue.collabTopicId && input.linkedTopicIds.has(issue.collabTopicId)) continue;
+    const cs = issue.collabSummary;
+    const topic = issue.collabTopicId ? topicById.get(issue.collabTopicId) : undefined;
+    let forMe = true;
+    let waitLabel = '待验收';
+    if (cs && typeof cs.forMe === 'boolean') {
+      forMe = cs.forMe;
+      if (!forMe) {
+        const actor = (cs.nextActor || cs.signerName || cs.reviewerName || '').trim();
+        if (cs.state === 'waiting_review') {
+          waitLabel = actor ? `等${actor}复核` : (cs.stateLabel || '等同事复核');
+        } else if (cs.state === 'waiting_signoff') {
+          waitLabel = actor ? `等${actor}签收` : (cs.stateLabel || '等同事签收');
+        } else {
+          waitLabel = cs.stateLabel || (actor ? `等${actor}确认` : '等同事确认');
+        }
+      } else if (cs.state === 'waiting_review') {
+        waitLabel = '待你复核';
+      } else if (cs.state === 'waiting_signoff') {
+        waitLabel = '待你签收';
+      }
+    } else if (hasViewer && topic) {
+      const signerSet = Boolean(topic.signerUserId || topic.signerName?.trim());
+      const reviewerSet = Boolean(topic.reviewerUserId || topic.reviewerName?.trim());
+      if (signerSet || reviewerSet) {
+        const isSigner =
+          signerSet &&
+          matchesViewer(
+            topic.signerUserId,
+            topic.signerName,
+            input.currentUserId,
+            input.currentUserName,
+            input.currentUserLogin,
+          );
+        const isReviewer =
+          reviewerSet &&
+          matchesViewer(
+            topic.reviewerUserId,
+            topic.reviewerName,
+            input.currentUserId,
+            input.currentUserName,
+            input.currentUserLogin,
+          );
+        if (!isSigner && !isReviewer) {
+          forMe = false;
+          const actor = (topic.signerName || topic.reviewerName || '').trim();
+          waitLabel = topic.signerName
+            ? `等${topic.signerName}签收`
+            : actor
+              ? `等${actor}复核`
+              : '等同事确认';
+        }
+      }
+    }
+    if (forMe) {
+      myReviews.push({ issue, forMe: true, waitLabel });
+    } else {
+      peerReviews.push({ issue, forMe: false, waitLabel });
+    }
+  }
+  return { myReviews, peerReviews };
+}

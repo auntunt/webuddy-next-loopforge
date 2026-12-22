@@ -101,6 +101,17 @@ export interface RemoteSnapshot {
     repositoryId?: string;
     repositoryIds?: string[];
     collabTopicId?: string;
+    collabSummary?: {
+      state?: string;
+      stateLabel?: string;
+      headline?: string;
+      primaryAction?: string;
+      nextActor?: string;
+      nextActorUserId?: number;
+      forMe?: boolean;
+      signerName?: string;
+      reviewerName?: string;
+    };
   }>;
   reviews: Array<{
     id: string;

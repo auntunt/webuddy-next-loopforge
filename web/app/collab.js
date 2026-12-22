@@ -2182,7 +2182,7 @@ function collabRender() {
       <div id="ctQuestions"></div>
       <div id="ctResult" tabindex="-1"></div>
       <div id="ctFollowNotice" class="ct-device-picker" hidden></div>
-      <form id="ctFollow" hidden><label>继续修改<textarea name="text" required rows="4"></textarea></label><button class="ct-btn-primary">提交修改要求</button></form>
+      <form id="ctFollow" hidden><label>继续修改<textarea name="text" ${Number(collabUI.detail?.workSummary?.lateFeedbackCount || 0) > 0 ? '' : 'required'} rows="4"></textarea></label><button class="ct-btn-primary">提交修改要求</button></form>
       <form id="ctEntry"><span id="ctCommentState" class="ct-muted" role="status"></span>
       <label>立场<select name="stance"><option value="">普通评论</option><option value="question">提问</option><option value="disagree">有异议</option><option value="agree">同意</option><option value="proposal">建议</option><option value="decision">决议</option></select></label><label>时间线<select name="kind"><option value="comment">评论</option><option value="ai_audit">发布 AI 评审卡（自动分级）</option><option value="ai_session">发布 AI 会话卡</option><option value="fix_receipt">修复回执</option></select></label><div class="ct-meta"><label>Agent 名称<input name="agentName" placeholder="如 Claude · 林伊默"></label><label>验收 Commit SHA<input name="commitSha" value="${esc(t.headCommitSha)}"></label></div><label>摘要<input name="summary" placeholder="一句话概括结论"></label><label>内容 Markdown（支持 [BUG]/[NIT]/[PRE-EXISTING] 前缀自动分级）<textarea name="bodyMarkdown" required rows="5"></textarea></label><details><summary>完整 AI 会话记录（可选）</summary><textarea name="sessionTranscript" aria-label="完整 AI 会话记录" rows="5"></textarea></details><button type="submit" class="ct-btn-primary">发布</button></form><div id="ctEntries"></div></aside>` : (collabUI.loadError ? `<main class="ct-error-box" role="alert"><h2>无法打开该协作议题</h2><p>${esc(collabUI.loadError)}</p></main>` : '<main class="ct-empty">创建议题，开始编写协作文档。</main>')}
     </div>`;
@@ -3670,9 +3670,16 @@ function collabProgress(d) {
       }
     } else if (pendingContinueCmd.kind === 'continue' || candidate?.latestStage === 'returned') {
       isQueued = true;
-      headline = verdict === 'queued_for_device'
-        ? collabWaitDeviceText('修改已保存，可以关页（', targetDeviceName, '恢复后继续）')
-        : collabWaitDeviceText('修改已保存，可以关页（正在等', targetDeviceName, '接收）');
+      const hasDirtyDoc = collabDirty(docDrafts[d.topic?.id], d.topic);
+      if (hasDirtyDoc) {
+        headline = verdict === 'queued_for_device'
+          ? collabWaitDeviceText('返修要求已提交（正文有未保存草稿，离开前请先保存；', targetDeviceName, '恢复后继续）')
+          : collabWaitDeviceText('返修要求已提交（正文有未保存草稿，离开前请先保存；正在等', targetDeviceName, '接收）');
+      } else {
+        headline = verdict === 'queued_for_device'
+          ? collabWaitDeviceText('修改已保存，可以关页（', targetDeviceName, '恢复后继续）')
+          : collabWaitDeviceText('修改已保存，可以关页（正在等', targetDeviceName, '接收）');
+      }
       primaryAction = '查看修改要求';
     } else {
       isQueued = true;
@@ -4651,26 +4658,41 @@ function collabRenderProgress() {
     const button = e.currentTarget;
     if (button.disabled) return;
     button.disabled = true;
-    const curDetail = collabUI.detail?.topic?.id === t.id ? collabUI.detail : d;
-    const curTopic = curDetail.topic || t;
-    const extraText = String($('#ctFollow')?.elements?.text?.value || followUps[t.id]?.text || '').trim();
-    const feedback = extraText || '请将待处理补充意见一并纳入下一轮修改';
-    const payload = {
-      feedback,
-      candidateId: candidate?.id || '',
-      requestId: collabRequestId(),
-      parentEntryId: candidate?.id || '',
-    };
-    if (curTopic?.updatedAt) payload.expectedUpdatedAt = curTopic.updatedAt;
-    if (Number(curTopic?.contextVersion || 0) > 0) payload.expectedContextVersion = Number(curTopic.contextVersion);
-    const expRound = Number(candidate?.round || curTopic?.activeRound || 0);
-    if (expRound > 0) payload.expectedRound = expRound;
     try {
+      let curDetail = collabUI.detail?.topic?.id === t.id ? collabUI.detail : d;
+      let curTopic = curDetail.topic || t;
+      // P1-3 (late78 doc / doc-note): Reuse the exact same dirty-doc flush, save, and conflict
+      // handling as #ctFollow submit so unsaved doc edits are persisted into V3 and "有未保存草稿"
+      // never conflicts with "修改已保存，可以关页". Abort if save fails or hits conflict!
+      collabFlushDocMarkdown(curTopic);
+      if (collabDirty(docDrafts[t.id], curTopic) || (collabUI.detail?.topic?.id === t.id && collabUI.detail?.remoteConflict)) {
+        const savedOk = await collabSaveBeforeAccept(
+          collabUI.detail?.topic?.id === t.id ? collabUI.detail : {topic: curTopic},
+          {actionLabel: '纳入下一轮修改', retryLabel: '纳入下一轮修改'},
+        );
+        if (!savedOk) return;
+        curDetail = collabUI.detail?.topic?.id === t.id ? collabUI.detail : curDetail;
+        curTopic = curDetail.topic || curTopic;
+      }
+      const extraText = String($('#ctFollow')?.elements?.text?.value || followUps[t.id]?.text || '').trim();
+      const feedback = extraText || '请将待处理补充意见一并纳入下一轮修改';
+      const payload = {
+        feedback,
+        candidateId: candidate?.id || '',
+        requestId: collabRequestId(),
+        parentEntryId: candidate?.id || '',
+      };
+      if (curTopic?.updatedAt) payload.expectedUpdatedAt = curTopic.updatedAt;
+      if (Number(curTopic?.contextVersion || 0) > 0) payload.expectedContextVersion = Number(curTopic.contextVersion);
+      const expRound = Number(candidate?.round || curTopic?.activeRound || 0);
+      if (expRound > 0) payload.expectedRound = expRound;
       const res = await collabPost(t.id, '/follow-up', payload);
       if (followUps[t.id]) {
         delete followUps[t.id];
         collabPersist();
       }
+      if ($('#ctFollow')?.elements?.text) $('#ctFollow').elements.text.value = '';
+      collabIndicators(curTopic);
       fetch('http://127.0.0.1:17390/api/collab/commands/poll', {
         method:'POST', credentials:'omit', redirect:'error', signal:AbortSignal.timeout(1500),
       }).catch(() => null);
@@ -4684,6 +4706,16 @@ function collabRenderProgress() {
       }
       await collabRefreshCards(t.id);
       if (collabUI.detail?.topic?.id === t.id) collabRender();
+    } catch (err) {
+      if (err?.status === 409 && collabUI.detail?.topic?.id === t.id) {
+        if (err?.body?.current) {
+          collabSyncServerTopic(collabUI.detail, err.body.current);
+          collabRenderConflictPanel(collabUI.detail.topic);
+        }
+        toast(err.message || '协作议题已被更新，请核对最新内容后再纳入下一轮修改', 'warn');
+        return;
+      }
+      throw err;
     } finally {
       if (button.isConnected) button.disabled = false;
     }
@@ -5406,7 +5438,17 @@ function collabSyncFollowUpForm(t, progress) {
   } else if (notice && (!notice.hidden || notice.innerHTML)) {
     notice.hidden = true; notice.innerHTML = ''; notice.renderKey = '';
   }
-  if (form) form.hidden = !draft;
+  if (form) {
+    form.hidden = !draft;
+    const curDetailForReq = collabUI.detail?.topic?.id === id ? collabUI.detail : null;
+    const hasPendingLate = Number(curDetailForReq?.workSummary?.lateFeedbackCount || 0) > 0;
+    if (form.elements?.text) {
+      form.elements.text.required = !hasPendingLate;
+      form.elements.text.placeholder = hasPendingLate
+        ? '选填补充说明（留空直接提交将一并纳入待处理补充意见）'
+        : '';
+    }
+  }
   collabUpdateFollowButton(t);
 }
 function collabBindFollowUp(t) {

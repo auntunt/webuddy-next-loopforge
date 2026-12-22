@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { aggregateDeskCollabTopics } from './deskTopics.ts';
+import { aggregateDeskCollabTopics, partitionDeskReviews } from './deskTopics.ts';
 import { buildCancelLoopGuardFromState } from '../studio/client.ts';
 import { deliverySheet, candidateChip } from '../studio/state/deliverySheet.ts';
 import { taskPresentation } from '../studio/state/taskPresentation.ts';
@@ -653,4 +653,110 @@ test('WExam P2-2 & P2-3 (9360d8bf): taskPresentation sets forMe=false for collea
   const pres = taskPresentation(topic, detailV1, null, undefined, staleLoop);
   assert.equal(pres.displayLabel, '等周悦确认', 'P2-3: stale round-1 running loop must not override delivered V1');
   assert.equal(pres.forMe, false, 'P2-2: presentation must expose forMe=false so InfiniteCanvas core excludes colleague waiting_signoff');
+});
+
+test('WExam P2 (f71eff00 slowreply): waiting_human loop before server needs_reply detail shows 正在确认答复人 instead of stale executor name', () => {
+  const topic = {
+    id: 'ct_slow_reply',
+    projectId: 'proj-wexam',
+    slug: 'slow-reply',
+    title: '断点续学',
+    status: 'active',
+    activeRound: 1,
+    docMarkdown: '实现断点续学',
+    assigneeName: '林溪',
+    signerName: '周悦',
+    createdAt: '2026-12-22T01:00:00Z',
+    updatedAt: '2026-12-22T01:05:00Z',
+  };
+  // Stale detail still reflects previous "running" snapshot with nextActor = "林溪" and NO openQuestions yet!
+  const staleRunningDetail = {
+    topic,
+    sources: [],
+    entries: [],
+    latestRun: {
+      id: 'run_sr',
+      round: 1,
+      status: 'running',
+      verdict: 'running',
+      createdAt: '2026-12-22T01:00:10Z',
+      updatedAt: '2026-12-22T01:00:12Z',
+    },
+    workSummary: {
+      state: 'running',
+      stateLabel: '处理中',
+      nextActor: '林溪',
+      forMe: false,
+      allowedActions: [],
+    },
+  };
+  const waitingLoop = {
+    id: 'loop_sr',
+    topicId: topic.id,
+    round: 1,
+    attempt: 2,
+    maxAttempts: 2,
+    tool: 'claude',
+    status: 'waiting_human',
+    humanQuestion: '自动修复失败，请确认方案',
+    updatedAt: '2026-12-22T01:00:20Z',
+  };
+  const pres = taskPresentation(topic, staleRunningDetail, null, undefined, waitingLoop);
+  assert.equal(pres.displayLabel, '正在确认答复人', 'P2 REPRODUCED [slowreply]: must not pair stale running nextActor with 等林溪回答');
+  assert.equal(pres.replyAssigneePending, true);
+  assert.equal(pres.forMe, false);
+
+  // Positive control: local interactive PTY needs_input MUST still show 需要你回答 + forMe=true!
+  const presPty = taskPresentation(
+    topic,
+    staleRunningDetail,
+    null,
+    { id: 'pty_1', worktreePath: '/tmp/w', toolId: 'claude', command: 'claude', state: 'needs_input', startedAt: '2026-12-22T01:00:20Z' },
+    undefined,
+  );
+  assert.equal(presPty.displayLabel, '需要你回答');
+  assert.equal(presPty.forMe, true);
+  assert.equal(presPty.replyAssigneePending, false);
+});
+
+test('WExam P2 (f71eff00 deskok): partitionDeskReviews excludes colleague waiting_signoff from personal pending count and labels wait actor', () => {
+  const issue = {
+    id: 'iss_1',
+    projectId: 'proj-wexam',
+    number: 1,
+    title: 'AI自习室断点续学',
+    status: 'in_review',
+    priority: 'medium',
+    collabTopicId: 'ct_1',
+    collabSummary: {
+      state: 'waiting_signoff',
+      stateLabel: '待周悦签收',
+      nextActor: '周悦',
+      signerName: '周悦',
+      forMe: false,
+    },
+  };
+  // For executor Linxi (forMe=false): personal myReviews=0, peerReviews=1 with "等周悦签收"!
+  const forLinxi = partitionDeskReviews({
+    issues: [issue],
+    linkedTopicIds: new Set(),
+    currentUserId: 4,
+    currentUserName: '林溪',
+    currentUserLogin: 'linxi',
+  });
+  assert.equal(forLinxi.myReviews.length, 0);
+  assert.equal(forLinxi.peerReviews.length, 1);
+  assert.equal(forLinxi.peerReviews[0].waitLabel, '等周悦签收');
+
+  // For signer Zhouyue (forMe=true): personal myReviews=1, peerReviews=0!
+  const forZhouyue = partitionDeskReviews({
+    issues: [{ ...issue, collabSummary: { ...issue.collabSummary, forMe: true } }],
+    linkedTopicIds: new Set(),
+    currentUserId: 3,
+    currentUserName: '周悦',
+    currentUserLogin: 'zhouyue',
+  });
+  assert.equal(forZhouyue.myReviews.length, 1);
+  assert.equal(forZhouyue.peerReviews.length, 0);
+  assert.equal(forZhouyue.myReviews[0].waitLabel, '待你签收');
 });

@@ -492,15 +492,205 @@ func TestWExam9360d8bfOversized45LargeVsPublished(t *testing.T) {
 				WorkspacePath: repoDir,
 				baseline:      &RunBaseline{Head: baseHead},
 			}
-			arts, committedInHead, unret := svc.Loops.buildUploadedArtifactsReport(context.Background(), st, files, st.LeaseID, baseHead, liveHead)
-			if len(arts) != 45 {
-				t.Fatalf("[%s] expected 45 artifacts (no >4MiB patch), got %d", tc.name, len(arts))
+			rep := svc.Loops.buildUploadedArtifactsReport(context.Background(), st, files, st.LeaseID, baseHead, liveHead, "main")
+			if len(rep.Artifacts) != 45 {
+				t.Fatalf("[%s] expected 45 artifacts (no >4MiB patch), got %d", tc.name, len(rep.Artifacts))
 			}
-			if committedInHead != tc.wantCommitted {
-				t.Fatalf("[%s] expected omittedFilesCommittedInHead=%v, got %v (unret=%v)", tc.name, tc.wantCommitted, committedInHead, unret)
+			if rep.OmittedCommittedInHead != tc.wantCommitted {
+				t.Fatalf("[%s] expected omittedFilesCommittedInHead=%v, got %v (unret=%v)", tc.name, tc.wantCommitted, rep.OmittedCommittedInHead, rep.Unretrievable)
 			}
-			if len(unret) != tc.wantUnretCount {
-				t.Fatalf("[%s] expected %d unretrievable artifacts, got %d: %v", tc.name, tc.wantUnretCount, len(unret), unret)
+			// Without a shared remote, published45 in this local-only test is committed locally but unpushed on remote.
+			if tc.name == "large45" && len(rep.Unretrievable) != tc.wantUnretCount {
+				t.Fatalf("[%s] expected %d unretrievable artifacts, got %d: %v", tc.name, tc.wantUnretCount, len(rep.Unretrievable), rep.Unretrievable)
+			}
+		})
+	}
+}
+
+func TestWExamF71eff00OversizedRemotePublishCheck(t *testing.T) {
+	t.Setenv("WEBUDDY_COMPANION_HOME", t.TempDir())
+	t.Setenv("WEBUDDY_COMPANION_DISABLE_KEYRING", "1")
+
+	makeBigBuf := func() []byte {
+		bigBuf := make([]byte, 4*1024*1024+256*1024)
+		var x uint32 = 0x87654321
+		for i := range bigBuf {
+			x ^= x << 13
+			x ^= x >> 17
+			x ^= x << 5
+			bigBuf[i] = byte(x)
+		}
+		return bigBuf
+	}
+	bigBytes := makeBigBuf()
+
+	cases := []struct {
+		name              string
+		singleOnly        bool
+		pushBranch        bool
+		pushFinalCommit   bool
+		peerAdvanceBranch bool
+		amendAfterCommit  bool
+		wantCommitted     bool
+		wantPublished     bool
+		wantReason        string
+		wantUnretCount    int
+	}{
+		{name: "private45", pushBranch: false, pushFinalCommit: false, wantCommitted: true, wantPublished: false, wantReason: "unpushed_commit", wantUnretCount: 5},
+		{name: "stale45", pushBranch: true, pushFinalCommit: false, wantCommitted: true, wantPublished: false, wantReason: "unpushed_commit", wantUnretCount: 5},
+		{name: "published45", pushBranch: true, pushFinalCommit: true, wantCommitted: true, wantPublished: true, wantReason: "", wantUnretCount: 0},
+		{name: "advanced45", pushBranch: true, pushFinalCommit: true, peerAdvanceBranch: true, wantCommitted: true, wantPublished: true, wantReason: "", wantUnretCount: 0},
+		{name: "amended45", pushBranch: true, pushFinalCommit: true, amendAfterCommit: true, wantCommitted: false, wantPublished: false, wantReason: "uncommitted_files", wantUnretCount: 1},
+		{name: "single_unpushed", singleOnly: true, pushBranch: true, pushFinalCommit: false, wantCommitted: true, wantPublished: false, wantReason: "unpushed_commit", wantUnretCount: 1},
+		{name: "single_pushed", singleOnly: true, pushBranch: true, pushFinalCommit: true, wantCommitted: true, wantPublished: true, wantReason: "", wantUnretCount: 0},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			bareDir := filepath.Join(root, "origin.git")
+			repoDir := filepath.Join(root, "work")
+			runGitIn := func(dir string, args ...string) string {
+				t.Helper()
+				cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+				cmd.Env = append(os.Environ(),
+					"GIT_AUTHOR_NAME=Tester", "GIT_AUTHOR_EMAIL=test@example.com",
+					"GIT_COMMITTER_NAME=Tester", "GIT_COMMITTER_EMAIL=test@example.com",
+				)
+				out, err := cmd.CombinedOutput()
+				if err != nil {
+					t.Fatalf("git %v in %s failed: %v\n%s", args, dir, err, string(out))
+				}
+				return strings.TrimSpace(string(out))
+			}
+			if err := os.MkdirAll(bareDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			runGitIn(bareDir, "init", "--bare", "-q", "-b", "main")
+			if err := os.MkdirAll(repoDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			runGitIn(repoDir, "init", "-q", "-b", "main")
+			runGitIn(repoDir, "remote", "add", "origin", bareDir)
+			if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("init\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			runGitIn(repoDir, "add", ".")
+			runGitIn(repoDir, "commit", "-q", "-m", "base")
+			runGitIn(repoDir, "push", "-q", "-u", "origin", "main")
+			baseHead := runGitIn(repoDir, "rev-parse", "HEAD")
+
+			branch := "feat/retest-" + tc.name
+			runGitIn(repoDir, "checkout", "-q", "-b", branch)
+
+			zdir := filepath.Join(repoDir, "zextra")
+			if err := os.MkdirAll(zdir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			var files []OutcomeFile
+			if tc.singleOnly {
+				if tc.pushBranch {
+					runGitIn(repoDir, "push", "-q", "-u", "origin", branch)
+				}
+				if err := os.WriteFile(filepath.Join(repoDir, "zextra/z-large.dat"), bigBytes, 0o644); err != nil {
+					t.Fatal(err)
+				}
+				files = append(files, OutcomeFile{Path: "zextra/z-large.dat", Change: "added"})
+				runGitIn(repoDir, "add", ".")
+				runGitIn(repoDir, "commit", "-q", "-m", "add single large")
+			} else {
+				for i := 1; i <= 12; i++ {
+					rel := fmt.Sprintf("zextra/base-%02d.txt", i)
+					if err := os.WriteFile(filepath.Join(repoDir, rel), []byte(fmt.Sprintf("committed-%02d\n", i)), 0o644); err != nil {
+						t.Fatal(err)
+					}
+					files = append(files, OutcomeFile{Path: rel, Change: "added"})
+				}
+				runGitIn(repoDir, "add", ".")
+				runGitIn(repoDir, "commit", "-q", "-m", "commit first 12")
+				if tc.pushBranch {
+					runGitIn(repoDir, "push", "-q", "-u", "origin", branch)
+				}
+				for i := 1; i <= 32; i++ {
+					rel := fmt.Sprintf("zextra/sample-%02d.txt", i)
+					if err := os.WriteFile(filepath.Join(repoDir, rel), []byte(fmt.Sprintf("sample-%02d\n", i)), 0o644); err != nil {
+						t.Fatal(err)
+					}
+					files = append(files, OutcomeFile{Path: rel, Change: "added"})
+				}
+				if err := os.WriteFile(filepath.Join(repoDir, "zextra/z-large.dat"), bigBytes, 0o644); err != nil {
+					t.Fatal(err)
+				}
+				files = append(files, OutcomeFile{Path: "zextra/z-large.dat", Change: "added"})
+				runGitIn(repoDir, "add", ".")
+				runGitIn(repoDir, "commit", "-q", "-m", "commit all 45")
+			}
+
+			if tc.pushFinalCommit {
+				runGitIn(repoDir, "push", "-q", "-u", "origin", branch)
+			}
+			liveHead := runGitIn(repoDir, "rev-parse", "HEAD")
+
+			if tc.peerAdvanceBranch {
+				peerDir := filepath.Join(root, "peer")
+				runGitIn(root, "clone", "-q", "-b", branch, bareDir, peerDir)
+				if err := os.WriteFile(filepath.Join(peerDir, "zextra/sample-31.txt"), []byte("peer-updated-v2\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				runGitIn(peerDir, "add", ".")
+				runGitIn(peerDir, "commit", "-q", "-m", "peer advance branch")
+				runGitIn(peerDir, "push", "-q", "origin", branch)
+			}
+			if tc.amendAfterCommit {
+				if err := os.WriteFile(filepath.Join(repoDir, "zextra/sample-31.txt"), []byte("edited-after-commit\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			var mu sync.Mutex
+			uploadedCount := 0
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var body map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				mu.Lock()
+				uploadedCount++
+				n := uploadedCount
+				mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"id":          fmt.Sprintf("src_%d", n),
+					"downloadUrl": fmt.Sprintf("/api/collab/topics/ct_1/sources/src_%d/raw", n),
+				})
+			}))
+			defer srv.Close()
+
+			svc, err := NewService(Config{ServerURL: srv.URL, APIToken: "tok-remote"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer svc.PTYs.CloseAll()
+			st := CollabLoopState{
+				ID:                 "loop_remote_" + tc.name,
+				TopicID:            "ct_1",
+				Round:              1,
+				LeaseID:            "leaseR1",
+				Tool:               "codex",
+				WorkspacePath:      repoDir,
+				ExpectedRepoOrigin: bareDir,
+				baseline:           &RunBaseline{Head: baseHead},
+			}
+			rep := svc.Loops.buildUploadedArtifactsReport(context.Background(), st, files, st.LeaseID, baseHead, liveHead, branch)
+			if rep.OmittedCommittedInHead != tc.wantCommitted {
+				t.Fatalf("[%s] committedInHead=%v want=%v (unret=%v)", tc.name, rep.OmittedCommittedInHead, tc.wantCommitted, rep.Unretrievable)
+			}
+			if rep.OmittedPublishedOnRemote != tc.wantPublished {
+				t.Fatalf("[%s] publishedOnRemote=%v want=%v (reason=%q unret=%v)", tc.name, rep.OmittedPublishedOnRemote, tc.wantPublished, rep.IncompleteReason, rep.Unretrievable)
+			}
+			if rep.IncompleteReason != tc.wantReason {
+				t.Fatalf("[%s] reason=%q want=%q", tc.name, rep.IncompleteReason, tc.wantReason)
+			}
+			if len(rep.Unretrievable) != tc.wantUnretCount {
+				t.Fatalf("[%s] unretrievable count=%d want=%d (%v)", tc.name, len(rep.Unretrievable), tc.wantUnretCount, rep.Unretrievable)
 			}
 		})
 	}

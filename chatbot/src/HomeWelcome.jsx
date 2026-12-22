@@ -184,6 +184,33 @@ function compactSummaryText(raw, maxLen = 140) {
   return `${cleaned.slice(0, maxLen).trim()}…`;
 }
 
+function splitTakeoverDescription(rawDescription, rawTitle) {
+  const titleNorm = String(rawTitle || "").trim().replace(/[。！!？?]+$/, "");
+  const sourceLines = [];
+  const bodyLines = [];
+  for (const rawLine of String(rawDescription || "").split(/\r?\n/)) {
+    const ln = rawLine.trim();
+    if (!ln) continue;
+    if (/^>\s*来自飞书会话/.test(ln)) {
+      sourceLines.push(ln.replace(/^>\s*/, "").trim());
+      continue;
+    }
+    const stripped = ln.replace(/^#+\s*/, "").trim();
+    const lnNorm = stripped.replace(/[。！!？?]+$/, "");
+    if (titleNorm && lnNorm === titleNorm) continue;
+    bodyLines.push(stripped);
+  }
+  let body = bodyLines.join("\n").trim();
+  if (titleNorm && body.startsWith(titleNorm)) {
+    const rest = body.slice(titleNorm.length).replace(/^[。，,：:；;\s]+/, "").trim();
+    if (rest) body = rest;
+  }
+  return {
+    body,
+    sourceNote: sourceLines.join(" · "),
+  };
+}
+
 function extractCleanVerifyHint(rawDescription, rawTitle) {
   const titleNorm = String(rawTitle || "").trim().replace(/[。！!？?]+$/, "");
   const lines = String(rawDescription || "")
@@ -191,7 +218,7 @@ function extractCleanVerifyHint(rawDescription, rawTitle) {
     .map((ln) => ln.trim())
     .filter(Boolean)
     .filter((ln) => !/^>\s*来自飞书会话/.test(ln))
-    .filter((ln) => !/^(?:执行人?|负责人|开发人?|指派给?|复核人?|评审人?|签收人?|验收人?)\s*[:：]/.test(ln))
+    .filter((ln) => !/^(?:执行人?|负责人|开发人?|指派给?|复核人?|审核人?|审查人?|评审人?|签收人?|验收人?)\s*[:：]/.test(ln))
     .filter((ln) => !/^(?:请|由|让|交给|麻烦).*(?:执行|开发|处理).*(?:复核|评审|审核|签收)/.test(ln))
     .map((ln) => ln.replace(/^#+\s*/, "").trim())
     .filter((ln) => {
@@ -206,15 +233,18 @@ function extractCleanVerifyHint(rawDescription, rawTitle) {
     if (rest) joined = rest;
   }
   if (!joined) return "";
-  // Prefer concrete verification/behavior clauses when present.
+  // Prefer concrete actionable verification steps over generic feature summary sentences.
   const sentences = joined
     .split(/(?<=[。！？!?；;])\s*/)
     .map((s) => s.trim())
     .filter(Boolean);
-  const verifyMatch = sentences.find((s) =>
-    /(?:答完|退出|再进|保留|不重复|验收|验证|预期|应.*继续|支持.*续|检查|确认)/.test(s),
+  const actionableMatch = sentences.find((s) =>
+    /(?:答完|退出|再进|重新进入|再次进入|点击|输入|提交|刷新|重启|步骤|预期|应.*(?:继续|保留|返回|显示|解锁|拦截)|不重复|保留.*(?:进度|错题|状态|数据)|验收标准|验收条件|验收要求)/.test(s),
   );
-  return compactSummaryText(verifyMatch || joined, 140);
+  const generalVerifyMatch = sentences.find((s) =>
+    /(?:验收|验证|校验|检查|确认)/.test(s),
+  );
+  return compactSummaryText(actionableMatch || generalVerifyMatch || joined, 140);
 }
 
 function buildBusinessDigest(item) {
@@ -364,8 +394,10 @@ function HomeWorkCard({
 
   // Line 2: concise action/status headline + project, issueKey, device/repo/branch or version.
   const line2 = metaParts.join(" · ");
-  const isDeliveryCard = canReview || canAccept || item.state === "completed";
+  const isArtifactsIncomplete = Boolean(item.artifactsIncomplete);
+  const isDeliveryCard = canReview || canAccept || isArtifactsIncomplete || item.state === "completed";
   const digest = isDeliveryCard ? buildBusinessDigest(item) : { whatDone: "", howToVerify: "" };
+  const takeoverDesc = canTakeover && item.description ? splitTakeoverDescription(item.description, item.title) : null;
   const pendingLate = Array.isArray(item.pendingLateFeedback) ? item.pendingLateFeedback : [];
   const hasPendingLate = Number(item.lateFeedbackCount || 0) > 0 && item.state !== "completed";
 
@@ -407,8 +439,16 @@ function HomeWorkCard({
         ) : null}
       </div>
 
-      {canTakeover && item.description ? (
-        <div className="home-work-desc">{item.description}</div>
+      {canTakeover && takeoverDesc && (takeoverDesc.body || takeoverDesc.sourceNote) ? (
+        <>
+          {takeoverDesc.body ? <div className="home-work-desc">{takeoverDesc.body}</div> : null}
+          {takeoverDesc.sourceNote ? (
+            <details className="home-work-source-details">
+              <summary>查看消息来源</summary>
+              <div className="home-work-source-note">{takeoverDesc.sourceNote}</div>
+            </details>
+          ) : null}
+        </>
       ) : null}
 
       {canTakeover && item.executionTarget?.authBoundaryNote ? (
@@ -506,6 +546,23 @@ function HomeWorkCard({
             onClick={() => onAcceptTakeover(item, selectedDeviceId)}
           >
             {isBusy ? "正在接手…" : "接手并开始"}
+          </button>
+        ) : null}
+
+        {isArtifactsIncomplete && canReturn && !canReview && !canAccept && typeof onReturnRework === "function" ? (
+          <button
+            type="button"
+            className="home-work-btn-primary"
+            data-home-action="return_rework"
+            disabled={isBusy}
+            onClick={() =>
+              onReturnRework(
+                item,
+                trimmedNote || "交付文件不完整，请先推送完整提交或补齐缺失文件后重新交付",
+              )
+            }
+          >
+            {isBusy ? "正在退回…" : "退回补齐"}
           </button>
         ) : null}
 

@@ -33,7 +33,7 @@ import {
 import type { BackgroundSummary } from '../lib/backgroundState';
 import { hasConfirmedReplyReceipt } from '../lib/backgroundState';
 import { deriveDeskHomeSyncView, hasPartialSectionFailure } from '../lib/deskSync';
-import { aggregateDeskCollabTopics } from '../lib/deskTopics';
+import { aggregateDeskCollabTopics, partitionDeskReviews } from '../lib/deskTopics';
 import type { StateResponse, RemoteSnapshot, PendingCollabLoop, WorkspaceSessionSync } from '../lib/types';
 import type { CollabTopic } from '../studio/client';
 
@@ -176,12 +176,17 @@ export function DeskHome(p: HomeProps) {
   const isQuestion = (l: Topic) => l.status === 'waiting_human' && !hasConfirmedReplyReceipt(l);
   const questions = b.sortedLoops.filter((l) => isQuestion(l) && l.forMe !== false);
   const background = b.sortedLoops.filter((l) => !questions.includes(l));
-  const reviews =
+  const { myReviews, peerReviews } =
     hasTeamData && !offline
-      ? (r?.issues || []).filter(
-          (i) => i.status === 'in_review' && !(i.collabTopicId && linked.has(i.collabTopicId)),
-        )
-      : [];
+      ? partitionDeskReviews({
+          issues: r?.issues || [],
+          topics: p.collabTopics || [],
+          linkedTopicIds: linked,
+          currentUserId: r?.user?.id,
+          currentUserName: r?.user?.chineseName,
+          currentUserLogin: r?.user?.loginName,
+        })
+      : { myReviews: [], peerReviews: [] };
   const activeCollabTopics =
     hasTeamData && !offline
       ? aggregateDeskCollabTopics({
@@ -194,7 +199,7 @@ export function DeskHome(p: HomeProps) {
         })
       : [];
   const takeoverCount = activeCollabTopics.filter((t) => t.needsMyTakeover).length;
-  const pending = questions.length + reviews.length;
+  const pending = questions.length + myReviews.length;
   const working = b.activeCount;
   const unlisted = Math.max(0, b.totalCount - b.sortedLoops.length);
   const syncView = deriveDeskHomeSyncView({
@@ -220,10 +225,13 @@ export function DeskHome(p: HomeProps) {
   };
   const messages = [
     questions.length ? `有 ${questions.length} 个问题待确认` : '',
-    reviews.length ? `${reviews.length} 份交付待验收` : '',
+    myReviews.length ? `${myReviews.length} 份交付待验收` : '',
     takeoverCount ? `${takeoverCount} 项任务等你接手` : '',
     working ? `${working} 项任务在后台执行` : '',
-    !questions.length && !reviews.length && !takeoverCount && !working && activeCollabTopics.length
+    !questions.length && !myReviews.length && !takeoverCount && !working && peerReviews.length
+      ? `${peerReviews.length} 份交付${peerReviews[0].waitLabel}`
+      : '',
+    !questions.length && !myReviews.length && !takeoverCount && !working && !peerReviews.length && activeCollabTopics.length
       ? `${activeCollabTopics.length} 项团队协作进行中`
       : '',
   ].filter(Boolean);
@@ -305,7 +313,7 @@ export function DeskHome(p: HomeProps) {
         </button>
       );
     }),
-    ...reviews.map((i) => (
+    ...myReviews.map(({ issue: i, waitLabel }) => (
       <button
         key={'r' + i.id}
         className="wb-row"
@@ -318,14 +326,33 @@ export function DeskHome(p: HomeProps) {
         </span>
         <span className="wb-text">
           <strong>{i.title || '查看交付'}</strong>
-          <small>{simple([project(i.projectId), '待验收', i.number ? '#' + i.number : ''])}</small>
+          <small>{simple([project(i.projectId), waitLabel, i.number ? '#' + i.number : ''])}</small>
         </span>
-        <span className={'wb-cta' + (!questions.length && reviews[0] === i ? ' primary' : '')}>
+        <span className={'wb-cta' + (!questions.length && myReviews[0]?.issue === i ? ' primary' : '')}>
           查看交付 <ArrowUpRight />
         </span>
       </button>
     )),
   ];
+  const peerReviewRows = peerReviews.map(({ issue: i, waitLabel }) => (
+    <button
+      key={'pr' + i.id}
+      className="wb-row wb-job"
+      onClick={() => p.viewResult(i)}
+      title={simple([i.title, project(i.projectId), waitLabel])}
+      data-delivery-only="1"
+    >
+      <span className="wb-micro">
+        <FileCheck2 />
+      </span>
+      <span className="wb-text">
+        <strong>{i.title || '查看交付'}</strong>
+        <small>{simple([project(i.projectId), waitLabel, i.number ? '#' + i.number : ''])}</small>
+      </span>
+      <span className="wb-phase">{waitLabel}</span>
+      <ArrowUpRight size={15} />
+    </button>
+  ));
   const jobs = background.map((l) => {
     const wait = l.status === 'waiting_human';
     const confirmed = hasConfirmedReplyReceipt(l);
@@ -659,6 +686,13 @@ export function DeskHome(p: HomeProps) {
                   <Section title={offline ? '上次待确认' : '待处理'} count={pending}>
                     <div className="wb-sheet">
                       <ShowRows>{actionRows}</ShowRows>
+                    </div>
+                  </Section>
+                )}
+                {peerReviewRows.length > 0 && (
+                  <Section title="团队跟进" count={peerReviewRows.length}>
+                    <div className="wb-joblist">
+                      <ShowRows>{peerReviewRows}</ShowRows>
                     </div>
                   </Section>
                 )}

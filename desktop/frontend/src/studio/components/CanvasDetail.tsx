@@ -422,6 +422,8 @@ export function CanvasDetail({
   const {
     label: status,
     displayLabel: statusDisplay,
+    forMe: statusForMe,
+    replyAssigneePending,
     tone,
     outcome,
     openQuestions,
@@ -429,6 +431,15 @@ export function CanvasDetail({
     pendingReply,
     pendingContinue,
   } = taskPresentation(topic, detail, null, ptySession, loop);
+
+  useEffect(() => {
+    if (!replyAssigneePending) return;
+    void s.refresh(topic.id).catch(() => {});
+    const id = window.setInterval(() => {
+      void s.refresh(topic.id).catch(() => {});
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [replyAssigneePending, s, topic.id]);
   const sheet = deliverySheet(detail);
   const candidate = sheet.current;
   const count = detail?.entries.length ?? 0;
@@ -828,15 +839,19 @@ export function CanvasDetail({
               </>
             ) : status === '需要你回答' ? (
               openQuestions.length === 0 ? (
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (ptyRunning) setActiveView('pty');
-                    else setEditing(true);
-                  }}
-                >
-                  去回答
-                </button>
+                ptyRunning ? (
+                  <button type="button" onClick={() => setActiveView('pty')}>
+                    去回答
+                  </button>
+                ) : replyAssigneePending ? (
+                  <button type="button" disabled>
+                    正在确认答复人…
+                  </button>
+                ) : statusForMe ? (
+                  <button type="button" onClick={() => setEditing(true)}>
+                    去回答
+                  </button>
+                ) : null
               ) : null
             ) : status === '等待执行端' ? (
               <button type="button" onClick={() => setActiveView('team')}>

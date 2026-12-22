@@ -301,3 +301,148 @@ test('P1-2 & P2-1 (9360d8bf): detail "纳入下一轮修改" triggers 1-click fo
   });
   assert.doesNotMatch(htmlV3, /待处理补充意见/, 'V3 result card must NOT display already-adopted late feedback under 需要你看');
 });
+
+test('P1-3 & P2 (f71eff00 late78 doc/doc-note/blank): adopt-late saves dirty doc draft before /follow-up, aborts on save error, and clears textarea required when late feedback exists', async () => {
+  let putCount = 0;
+  let followUpCalls = [];
+  const env = makeEnv({
+    apiHandler: async (url, opts, body) => {
+      if (opts.method === 'PUT' && url.includes('/api/collab/topics/ct_doc_late')) {
+        putCount++;
+        return {
+          id: 'ct_doc_late',
+          projectId: 'proj-wexam',
+          title: '订单导出',
+          status: 'active',
+          docMarkdown: body.docMarkdown,
+          activeRound: 2,
+          contextVersion: 2,
+          updatedAt: '2026-12-22T02:00:00Z',
+        };
+      }
+      if (url.endsWith('/follow-up')) {
+        followUpCalls.push(body);
+        return {ok: true, deliveryState: 'waiting_device_ack', deviceOnline: true, targetDeviceName: '设备 A'};
+      }
+      return {};
+    },
+  });
+  const topic = {
+    id: 'ct_doc_late',
+    projectId: 'proj-wexam',
+    title: '订单导出',
+    status: 'active',
+    docMarkdown: '原始正文。',
+    activeRound: 2,
+    signerUserId: 1,
+    signerName: '周悦',
+    contextVersion: 1,
+    updatedAt: '2026-12-22T01:00:00Z',
+  };
+  const candV2 = {
+    id: 'dc_v2_doc',
+    versionLabel: 'V2',
+    round: 2,
+    isCurrent: true,
+    verificationStatus: 'passed',
+    evidenceSummary: 'V2 完成',
+    evidenceComplete: true,
+    sourceKind: 'loop_verified',
+    targetEnv: 'local_sample',
+  };
+  env.hooks.collabUI.detail = {
+    topic,
+    entries: [],
+    sources: [],
+    commands: [],
+    sheet: {currentCandidate: candV2, deliveryStage: 'tech_ready', decisionRevision: {revisionNumber: 1}},
+    workSummary: {
+      lateFeedbackCount: 1,
+      pendingLateFeedback: [{entryId: 'ce_l1', authorName: '甲', body: '需要增加空表测试。'}],
+    },
+  };
+  // P2 blank: syncing follow-up form with lateFeedbackCount > 0 MUST clear textarea.required!
+  env.followText.required = true;
+  env.ctx.collabSyncFollowUpForm(topic);
+  assert.equal(env.followText.required, false, 'P2 REPRODUCED [blank]: textarea.required must be false when lateFeedbackCount > 0');
+
+  // P1-3 doc-note: user edits docMarkdown without manual save, types follow-up note, clicks [data-adopt-late-feedback]
+  const docForm = env.getNode('#ctDoc');
+  const mdInput = env.getNode('#ctMarkdown');
+  mdInput.value = '原始正文。\n另请更新标题。';
+  docForm.elements = {
+    title: {value: topic.title},
+    status: {value: topic.status},
+    docMarkdown: mdInput,
+    baseBranch: {value: ''},
+    headCommitSha: {value: ''},
+    repositoryId: {value: ''},
+    acceptanceCriteria: {value: ''},
+    verifyCmd: {value: ''},
+    maxAttempts: {value: '3'},
+    maxDurationSec: {value: '1800'},
+    metricsJson: {value: ''},
+  };
+  env.ctx.collabFlushDocMarkdown(topic);
+  env.followText.value = '调整进度显示。';
+  const resultNode = env.getNode('#ctResult');
+  const adoptBtn = {disabled: false, isConnected: true};
+  resultNode.childrenMap.set('[data-adopt-late-feedback]', adoptBtn);
+  env.ctx.collabRefreshCards = async () => {};
+  env.ctx.collabRender = () => {};
+  env.ctx.collabRenderProgress();
+  await adoptBtn.onclick({currentTarget: adoptBtn});
+
+  assert.equal(putCount, 1, 'P1-3 REPRODUCED [doc-note]: adopt-late MUST PUT dirty docMarkdown before /follow-up');
+  assert.equal(followUpCalls.length, 1, 'expected 1 /follow-up call after saving doc');
+  assert.equal(followUpCalls[0].expectedContextVersion, 2, 'follow-up must use updated contextVersion after doc save');
+  assert.equal(followUpCalls[0].feedback, '调整进度显示。');
+
+  // Negative control: when saving dirty doc fails, adopt-late MUST abort without posting /follow-up!
+  let abortedFollowCalls = 0;
+  const envFail = makeEnv({
+    apiHandler: async (url, opts) => {
+      if (opts.method === 'PUT' && url.includes('/api/collab/topics/ct_doc_fail')) {
+        const err = new Error('保存冲突');
+        err.status = 409;
+        throw err;
+      }
+      if (url.endsWith('/follow-up')) {
+        abortedFollowCalls++;
+      }
+      return {};
+    },
+  });
+  const topicFail = {...topic, id: 'ct_doc_fail'};
+  envFail.hooks.collabUI.detail = {
+    topic: topicFail,
+    entries: [],
+    sources: [],
+    commands: [],
+    sheet: {currentCandidate: candV2, deliveryStage: 'tech_ready', decisionRevision: {revisionNumber: 1}},
+    workSummary: {lateFeedbackCount: 1, pendingLateFeedback: [{entryId: 'ce_l2', authorName: '甲', body: '空表'}]},
+  };
+  const failDoc = envFail.getNode('#ctDoc');
+  const failMd = envFail.getNode('#ctMarkdown');
+  failMd.value = '原始正文。\n未保存冲突改动。';
+  failDoc.elements = {
+    title: {value: topicFail.title},
+    status: {value: topicFail.status},
+    docMarkdown: failMd,
+    baseBranch: {value: ''},
+    headCommitSha: {value: ''},
+    repositoryId: {value: ''},
+    acceptanceCriteria: {value: ''},
+    verifyCmd: {value: ''},
+    maxAttempts: {value: '3'},
+    maxDurationSec: {value: '1800'},
+    metricsJson: {value: ''},
+  };
+  envFail.ctx.collabFlushDocMarkdown(topicFail);
+  const resFail = envFail.getNode('#ctResult');
+  const adoptFailBtn = {disabled: false, isConnected: true};
+  resFail.childrenMap.set('[data-adopt-late-feedback]', adoptFailBtn);
+  envFail.ctx.collabRenderProgress();
+  await adoptFailBtn.onclick({currentTarget: adoptFailBtn});
+  assert.equal(abortedFollowCalls, 0, 'adopt-late must NEVER call /follow-up when saving dirty doc fails');
+});

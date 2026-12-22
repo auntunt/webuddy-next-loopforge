@@ -22,17 +22,22 @@ import (
 )
 
 var (
-	feishuMentionRe        = regexp.MustCompile(`@_user_\d+\s*`)
-	feishuLeadingMentionRe = regexp.MustCompile(`^(?:@_user_\d+\s*)+`)
-	feishuExplicitRefRe    = regexp.MustCompile(`^(?:ct_[0-9a-fA-F-]{4,}|[0-9a-fA-F]{6,12}|[0-9a-fA-F]{8}-[0-9a-fA-F-]{4,}|[A-Za-z][A-Za-z0-9_-]{1,15}-\d+)$`)
-	feishuDigitsOnlyRe     = regexp.MustCompile(`^\d+$`)
-	feishuRoleAssigneeRe   = regexp.MustCompile(`(?:^|[\s，,；;。\.！？!?、/\|）\)】\]])(执行人|负责人|开发人|开发人员|指派人|指派给|执行|负责|开发|指派)[ \t\x{3000}]*[:：][ \t\x{3000}]*([^\s，,；;。\.！？!?、/\|（\(）\)【\[】\]]*)`)
-	feishuRoleReviewerRe   = regexp.MustCompile(`(?:^|[\s，,；;。\.！？!?、/\|）\)】\]])(复核人|评审人|测试人|测试人员|复核|测试|评审)[ \t\x{3000}]*[:：][ \t\x{3000}]*([^\s，,；;。\.！？!?、/\|（\(）\)【\[】\]]*)`)
-	feishuRoleSignerRe     = regexp.MustCompile(`(?:^|[\s，,；;。\.！？!?、/\|）\)】\]])(签收人|验收人|签收|验收)[ \t\x{3000}]*[:：][ \t\x{3000}]*([^\s，,；;。\.！？!?、/\|（\(）\)【\[】\]]*)`)
-	feishuCriteriaLineRe   = regexp.MustCompile(`(?m)(?:^|[\s，,；;。\.！？!?])(?:验收标准|验收条件|验收要求|验收)[ \t\x{3000}]*[:：][ \t\x{3000}]*([^\r\n]+)`)
-	feishuClauseSplitRe    = regexp.MustCompile(`[，,；;。\.！？!?\r\n]+`)
-	feishuAfterSplitRe     = regexp.MustCompile(`(复核|评审|审查|审核|把关)后`)
-	feishuASCIILoginRe     = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9._-]{1,23}$`)
+	feishuMentionRe              = regexp.MustCompile(`@_user_\d+\s*`)
+	feishuLeadingMentionRe       = regexp.MustCompile(`^(?:@_user_\d+\s*)+`)
+	feishuStructuredRefRe        = regexp.MustCompile(`^(?:ct_[0-9a-fA-F-]{4,}|[0-9a-fA-F]{8}-[0-9a-fA-F-]{4,}|[A-Za-z][A-Za-z0-9_-]{1,15}-\d+)$`)
+	feishuHexShortRe             = regexp.MustCompile(`^[0-9a-fA-F]{6,12}$`)
+	feishuHexLetterRe            = regexp.MustCompile(`[a-fA-F]`)
+	feishuDigitsOnlyRe           = regexp.MustCompile(`^\d+$`)
+	feishuRoleAssigneeRe         = regexp.MustCompile(`(?:^|[\s，,；;。\.！？!?、/\|）\)】\]])(执行人|负责人|开发人|开发人员|指派人|指派给|执行|负责|开发|指派)[ \t\x{3000}]*[:：][ \t\x{3000}]*([^\s，,；;。\.！？!?、/\|（\(）\)【\[】\]]*)`)
+	feishuRoleReviewerRe         = regexp.MustCompile(`(?:^|[\s，,；;。\.！？!?、/\|）\)】\]])(复核人|审核人|审查人|评审人|把关人|复审人|测试人|测试人员|复核|审核|审查|评审|把关|复审|测试)[ \t\x{3000}]*[:：][ \t\x{3000}]*([^\s，,；;。\.！？!?、/\|（\(）\)【\[】\]]*)`)
+	feishuRoleSignerRe           = regexp.MustCompile(`(?:^|[\s，,；;。\.！？!?、/\|）\)】\]])(签收人|验收人|签收|验收)[ \t\x{3000}]*[:：][ \t\x{3000}]*([^\s，,；;。\.！？!?、/\|（\(）\)【\[】\]]*)`)
+	feishuCriteriaLineRe         = regexp.MustCompile(`(?m)(?:^|[\s，,；;。\.！？!?])(?:验收标准|验收条件|验收要求|验收)[ \t\x{3000}]*[:：][ \t\x{3000}]*([^\r\n]+)`)
+	feishuClauseSplitRe          = regexp.MustCompile(`[，,；;。\.！？!?\r\n]+`)
+	feishuAfterActionRe          = regexp.MustCompile(`(执行|开发|处理|实现|完成|复核|评审|审查|审核|把关)后`)
+	feishuConjRoleSplitRe        = regexp.MustCompile(`(执行|开发|处理|实现|复核|评审|审查|审核|把关)[ \t\x{3000}]*(?:并|再|然后|接着|最后)[ \t\x{3000}]*(请|由|让|交给|交由|找|安排)`)
+	feishuSpaceActionSplitRe     = regexp.MustCompile(`(执行|开发|复核|评审|审查|审核|把关)[ \t\x{3000}]+(@_user_\d+|我|本人|请|由|让|交给|交由)`)
+	feishuRoleFirstDirectiveRe   = regexp.MustCompile(`^(?:再|并|然后|接着|最后|另外)?(执行人|负责人|开发人|执行|开发|负责|复核人|审核人|审查人|评审人|把关人|复审人|复核|审核|审查|评审|把关|复审|签收人|验收人|签收|验收)(?:工作|环节|人)?[ \t\x{3000}]*(?:请|交给|交由|由|让|找|给|指派给|指派|安排给|安排)[ \t\x{3000}]*(.+)$`)
+	feishuASCIILoginRe           = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9._-]{1,23}$`)
 )
 
 type feishuEventState struct {
@@ -561,17 +566,15 @@ func (h *collabHandlers) executeFeishuEvent(ctx context.Context, bot domain.Noti
 	// 5. /reply <id> <answer>  (or /reply <answer> when only 1 open question exists)
 	if cmd == "/reply" || cmd == "回复" || cmd == "答复" {
 		rest := strings.TrimSpace(strings.TrimPrefix(effectiveText, fields[0]))
-		rawFirst := ""
-		if len(fields) >= 2 {
-			rawFirst = fields[1]
-		}
+		rawLeading, trailing := splitFeishuLeadingToken(rest)
 		var topic domain.CollabTopic
 		var errMsg, answer string
-		if h.isExplicitFeishuTopicRef(rawFirst) {
-			// Caller supplied an explicit task reference (short ID, #shortID, ct_*, or issue key).
+		if h.isExplicitFeishuTopicRef(rawLeading) {
+			// Caller supplied an explicit task reference (short ID, #shortID, ct_*, or issue key),
+			// separated by space OR Chinese/ASCII punctuation (e.g. "9d5e173f：答案", "9d5e173f，答案").
 			// NEVER fall back to a different task when the referenced task does not belong to this project!
-			var topicRef string
-			topicRef, answer = parseFeishuTopicAndRest(rest)
+			topicRef := strings.TrimPrefix(strings.TrimSpace(rawLeading), "#")
+			answer = trailing
 			topic, errMsg = h.resolveFeishuTopic(projectID, topicRef, true, explicitProject)
 		} else {
 			// Caller omitted the topic ID and wrote "/reply <answer>" directly.
@@ -728,7 +731,7 @@ func (h *collabHandlers) executeFeishuEvent(ctx context.Context, bot domain.Noti
 	if actor != nil {
 		actorUID = actor.ID
 	}
-	assigneeUID, reviewerUID, signerUID, acceptanceCriteria, roleErr := h.parseFeishuInlineRoles(projectID, effectiveText, actorUID, mentionBindings)
+	assigneeUID, reviewerUID, signerUID, acceptanceCriteria, roleErr := h.parseFeishuInlineRoles(bot.BotID, projectID, effectiveText, actorUID, mentionBindings)
 	if roleErr != "" {
 		return "invalid_role", "", roleErr, nil
 	}
@@ -1017,6 +1020,43 @@ func renderFeishuMentionsForDisplay(text string, bindings map[string]feishuMenti
 	return out
 }
 
+func splitFeishuLeadingToken(rest string) (rawToken string, tail string) {
+	rest = strings.TrimSpace(rest)
+	if rest == "" {
+		return "", ""
+	}
+	cut := len(rest)
+	for i, r := range rest {
+		if unicode.IsSpace(r) || r == ':' || r == '：' || r == ',' || r == '，' || r == ';' || r == '；' || r == '、' || r == '。' {
+			cut = i
+			break
+		}
+	}
+	rawToken = strings.TrimSpace(rest[:cut])
+	if cut >= len(rest) {
+		return rawToken, ""
+	}
+	tail = strings.TrimLeftFunc(rest[cut:], func(r rune) bool {
+		return unicode.IsSpace(r) || r == ':' || r == '：' || r == ',' || r == '，' || r == ';' || r == '；' || r == '、'
+	})
+	return rawToken, strings.TrimSpace(tail)
+}
+
+func (h *collabHandlers) topicIssueKey(t domain.CollabTopic) string {
+	if h.repo == nil || strings.TrimSpace(t.LinkedIssueID) == "" || strings.TrimSpace(t.ProjectID) == "" {
+		return ""
+	}
+	iss, ok := h.repo.Issue(t.LinkedIssueID)
+	if !ok || iss.Number <= 0 {
+		return ""
+	}
+	proj, ok := h.repo.Project(t.ProjectID)
+	if !ok || strings.TrimSpace(proj.Key) == "" {
+		return ""
+	}
+	return fmt.Sprintf("%s-%d", strings.TrimSpace(proj.Key), iss.Number)
+}
+
 func (h *collabHandlers) isExplicitFeishuTopicRef(rawToken string) bool {
 	tok := strings.TrimSpace(rawToken)
 	if tok == "" {
@@ -1025,13 +1065,19 @@ func (h *collabHandlers) isExplicitFeishuTopicRef(rawToken string) bool {
 	if strings.HasPrefix(tok, "#") {
 		return true
 	}
-	clean := strings.Trim(tok, ".,，；;。！？!?()（）[]【】")
+	clean := strings.Trim(tok, ".,，；;。！？!?()（）[]【】:：")
 	if clean == "" {
 		return false
 	}
-	if feishuExplicitRefRe.MatchString(clean) {
+	if feishuStructuredRefRe.MatchString(clean) {
 		return true
 	}
+	if feishuHexShortRe.MatchString(clean) && feishuHexLetterRe.MatchString(clean) {
+		return true
+	}
+	// Pure digits (e.g. "100000" in "#OTHER 回复 100000 元") are ONLY treated as explicit
+	// task IDs when they actually match an existing topic's ID / shortID across any project
+	// (e.g. UUID short IDs like "14766872" or "97170844").
 	if h.repo != nil && len(clean) >= 4 {
 		lower := strings.ToLower(clean)
 		if all, err := h.repo.ListCollabTopics(""); err == nil {
@@ -1039,6 +1085,9 @@ func (h *collabHandlers) isExplicitFeishuTopicRef(rawToken string) bool {
 				idLower := strings.ToLower(t.ID)
 				shortLower := strings.ToLower(feishuShortID(t.ID))
 				if idLower == lower || shortLower == lower || strings.HasPrefix(strings.TrimPrefix(idLower, "ct_"), lower) {
+					return true
+				}
+				if ik := h.topicIssueKey(t); ik != "" && strings.EqualFold(ik, clean) {
 					return true
 				}
 			}
@@ -1049,7 +1098,7 @@ func (h *collabHandlers) isExplicitFeishuTopicRef(rawToken string) bool {
 
 func isFeishuRoleKeywordSlashNext(afterSlash string) bool {
 	s := strings.TrimSpace(afterSlash)
-	for _, kw := range []string{"执行人", "负责人", "开发人", "开发人员", "指派人", "指派给", "执行", "负责", "开发", "指派", "复核人", "评审人", "测试人", "测试人员", "复核", "测试", "评审", "签收人", "验收人", "签收", "验收"} {
+	for _, kw := range []string{"执行人", "负责人", "开发人", "开发人员", "指派人", "指派给", "执行", "负责", "开发", "指派", "复核人", "审核人", "审查人", "评审人", "把关人", "复审人", "测试人", "测试人员", "复核", "审核", "审查", "评审", "把关", "复审", "测试", "签收人", "验收人", "签收", "验收"} {
 		if strings.HasPrefix(s, kw) {
 			rest := strings.TrimLeft(strings.TrimPrefix(s, kw), " \t\u3000")
 			if strings.HasPrefix(rest, ":") || strings.HasPrefix(rest, "：") {
@@ -1076,10 +1125,11 @@ func isNonPersonFeishuClausePrefix(prefix string) bool {
 		return true
 	}
 	for _, nonPerson := range []string{
-		"需要", "无需", "不用", "不必", "等待", "自动", "统一", "重新", "再次", "一起", "共同",
-		"跳过", "取消", "完成", "任务", "功能", "需求", "项目", "代码", "接口", "页面", "系统",
-		"模块", "数据", "问题", "补丁", "断点", "续学", "自习室", "奖励", "报表", "结果", "版本",
-		"交付", "修改", "方案", "文档", "说明", "支持", "实现", "修复", "优化", "调整", "检查",
+		"需要", "无需", "不用", "不必", "等待", "自动", "手动", "自行", "统一", "重新", "再次", "一起", "共同",
+		"跳过", "取消", "完成", "任务", "功能", "需求", "项目", "代码", "接口", "页面", "系统", "后台", "前端", "后端",
+		"模块", "数据", "问题", "补丁", "断点", "续学", "自习室", "奖励", "报表", "结果", "版本", "状态", "答案", "题目",
+		"交付", "修改", "方案", "文档", "说明", "支持", "实现", "修复", "优化", "调整", "检查", "添加", "新增", "增加",
+		"删除", "移除", "展示", "显示", "查看", "查询", "用户", "学生", "学员", "老师", "教师", "家长", "管理员", "客户",
 		"必须", "应该", "不能", "可以", "暂不", "先不", "全部", "所有", "每次", "每轮", "上线",
 		"发布", "提交", "合并", "分支", "测试", "校验", "通过", "开始", "结束",
 	} {
@@ -1090,7 +1140,88 @@ func isNonPersonFeishuClausePrefix(prefix string) bool {
 	return false
 }
 
-func (h *collabHandlers) parseFeishuInlineRoles(projectID, text string, senderUID int64, mentionBindings map[string]feishuMentionBinding) (assigneeUID, reviewerUID, signerUID int64, acceptanceCriteria string, roleErr string) {
+func isFeishuRoleClauseTail(afterVerb string) bool {
+	s := strings.Trim(strings.TrimSpace(afterVerb), " \t\r\n\u3000。.,，；;！!？?、)）]】\"'“”‘’")
+	if s == "" {
+		return true
+	}
+	switch s {
+	case "一下", "一次", "一遍", "吧", "即可", "就行", "通过", "确认", "完", "完毕", "把关", "一下吧":
+		return true
+	}
+	return false
+}
+
+func looksLikeFeishuPersonTarget(cleanPrefix string) bool {
+	s := strings.TrimSpace(cleanPrefix)
+	if s == "" {
+		return false
+	}
+	if feishuASCIILoginRe.MatchString(s) {
+		return true
+	}
+	if strings.ContainsAny(s, "/、和与及跟") {
+		return true
+	}
+	runes := []rune(s)
+	if len(runes) < 2 || len(runes) > 4 {
+		return false
+	}
+	for _, r := range runes {
+		if !unicode.Is(unicode.Han, r) {
+			return false
+		}
+	}
+	return true
+}
+
+func expandFeishuRoleClauses(text string) string {
+	// Split "(执行|...|审核)后" into "$1，" ONLY when NOT followed by "的" (so "老师审核后的答案" stays prose!).
+	var b strings.Builder
+	last := 0
+	for _, loc := range feishuAfterActionRe.FindAllStringSubmatchIndex(text, -1) {
+		b.WriteString(text[last:loc[0]])
+		afterRest := text[loc[1]:]
+		if strings.HasPrefix(afterRest, "的") || strings.HasPrefix(afterRest, "果") || strings.HasPrefix(afterRest, "续") {
+			b.WriteString(text[loc[0]:loc[1]])
+		} else {
+			b.WriteString(text[loc[2]:loc[3]])
+			b.WriteString("，")
+		}
+		last = loc[1]
+	}
+	b.WriteString(text[last:])
+	out := b.String()
+	// Split conjunction-joined actor clauses such as "请@_user_2 执行并请@_user_3 复核"
+	out = feishuConjRoleSplitRe.ReplaceAllString(out, "$1，$2")
+	// Split space-separated actor clauses such as "请@_user_2 执行 @_user_3 复核 我签收"
+	for i := 0; i < 3; i++ {
+		next := feishuSpaceActionSplitRe.ReplaceAllString(out, "$1，$2")
+		if next == out {
+			break
+		}
+		out = next
+	}
+	return out
+}
+
+func (h *collabHandlers) userHasOtherFeishuBinding(botID string, userID int64, mentionOpenID string) bool {
+	if h.repo == nil || userID <= 0 || strings.TrimSpace(mentionOpenID) == "" {
+		return false
+	}
+	bindings, err := h.repo.BotUserBindings(userID)
+	if err != nil {
+		return false
+	}
+	for _, b := range bindings {
+		if b.UserID == userID && (botID == "" || b.BotID == botID) && strings.TrimSpace(b.SenderID) != "" && b.SenderID != mentionOpenID {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *collabHandlers) parseFeishuInlineRoles(botID, projectID, text string, senderUID int64, mentionBindings map[string]feishuMentionBinding) (assigneeUID, reviewerUID, signerUID int64, acceptanceCriteria string, roleErr string) {
 	if h.repo == nil || strings.TrimSpace(projectID) == "" {
 		return 0, 0, 0, "", ""
 	}
@@ -1154,6 +1285,12 @@ func (h *collabHandlers) parseFeishuInlineRoles(projectID, text string, senderUI
 			if mb.Name != "" {
 				ms := matchMembersByName(mb.Name)
 				if len(ms) == 1 {
+					// P1-5 guard: if this unbound Feishu open_id has the same display name as an
+					// existing member who is ALREADY bound to a DIFFERENT Feishu open_id on this bot,
+					// NEVER assign that existing member — stop and ask for explicit confirmation/binding!
+					if mb.OpenID != "" && h.userHasOtherFeishuBinding(botID, ms[0].ID, mb.OpenID) {
+						return 0, true, fmt.Sprintf("被提及的飞书账号（%s）尚未绑定，且与已绑定其他飞书账号的成员「%s」同名；为避免同名误派，请先完成飞书绑定或改用登录名明确指定%s人", mb.Name, nonEmptyStr(ms[0].ChineseName, ms[0].LoginName), roleLabel)
+					}
 					if !h.userCanAccessProjectMember(projectID, ms[0].ID, requireWrite) {
 						return 0, true, fmt.Sprintf("成员「%s」没有当前项目的%s权限", mb.Name, roleLabel)
 					}
@@ -1273,7 +1410,9 @@ func (h *collabHandlers) parseFeishuInlineRoles(projectID, text string, senderUI
 		errs = append(errs, errMsg)
 	}
 	reviewerUID, errMsg = resolveRole(feishuRoleReviewerRe, "复核", false, map[string]bool{
-		"复核": true, "复核人": true, "评审": true, "评审人": true, "测试人": true, "测试人员": true,
+		"复核": true, "复核人": true, "审核": true, "审核人": true, "审查": true, "审查人": true,
+		"评审": true, "评审人": true, "把关": true, "把关人": true, "复审": true, "复审人": true,
+		"测试人": true, "测试人员": true,
 	})
 	if errMsg != "" {
 		errs = append(errs, errMsg)
@@ -1295,10 +1434,91 @@ func (h *collabHandlers) parseFeishuInlineRoles(projectID, text string, senderUI
 	}
 
 	// Natural-language fallback for everyday team phrasing such as:
-	// "请林溪执行，@_user_3 复核，我签收。", "请林溪执行，苏宁审核，我签收。", "请林溪执行，苏宁复核后我签收。"
+	// "请林溪执行，@_user_3 复核，我签收。", "请林溪执行，苏宁审核，我签收。",
+	// "请林溪执行，复核请@_user_3 ，我签收。", "交给林溪开发，复核交给苏宁，我签收。"
 	if len(errs) == 0 && (assigneeUID == 0 || reviewerUID == 0 || signerUID == 0) {
-		expanded := feishuAfterSplitRe.ReplaceAllString(text, "$1，")
+		expanded := expandFeishuRoleClauses(text)
 		clauses := feishuClauseSplitRe.Split(expanded, -1)
+
+		isMultiPersonActorExpr := func(expr string) bool {
+			for _, sep := range []string{"以及", "和", "与", "及", "跟", "/", "、"} {
+				if idx := strings.Index(expr, sep); idx > 0 && idx+len(sep) < len(expr) {
+					left := strings.TrimSpace(expr[:idx])
+					right := strings.TrimSpace(expr[idx+len(sep):])
+					if left != "" && right != "" {
+						leftHas := strings.HasPrefix(left, "@_user_") || left == "我" || left == "本人" || len(matchMembersByName(trimFeishuRoleToken(left))) > 0
+						rightHas := strings.HasPrefix(right, "@_user_") || right == "我" || right == "本人" || len(matchMembersByName(trimFeishuRoleToken(right))) > 0
+						if leftHas && (rightHas || looksLikeFeishuPersonTarget(trimFeishuRoleToken(right))) {
+							return true
+						}
+					}
+				}
+			}
+			return false
+		}
+
+		resolveRoleFirstInClause := func(clause string) (roleKind string, uid int64, matched bool, errMsg string) {
+			c := strings.TrimSpace(clause)
+			m := feishuRoleFirstDirectiveRe.FindStringSubmatch(c)
+			if len(m) != 3 {
+				return "", 0, false, ""
+			}
+			roleKw := strings.TrimSpace(m[1])
+			rawTarget := strings.TrimSpace(m[2])
+			roleLabel := ""
+			requireWrite := false
+			switch roleKw {
+			case "执行", "执行人", "负责", "负责人", "开发", "开发人":
+				roleKind = "assignee"
+				roleLabel = "执行"
+				requireWrite = true
+			case "复核", "复核人", "审核", "审核人", "审查", "审查人", "评审", "评审人", "把关", "把关人", "复审", "复审人":
+				roleKind = "reviewer"
+				roleLabel = "复核"
+				requireWrite = false
+			case "签收", "签收人", "验收", "验收人":
+				roleKind = "signer"
+				roleLabel = "签收"
+				requireWrite = true
+			default:
+				return "", 0, false, ""
+			}
+			for _, suf := range []string{"来负责", "负责", "来复核", "复核", "来审核", "审核", "来执行", "执行", "来开发", "开发", "来签收", "签收", "来做", "处理", "一下", "吧", "来", "去"} {
+				trimmed := strings.TrimSpace(strings.TrimSuffix(strings.TrimRight(rawTarget, "。.,，；;！!？?"), suf))
+				if trimmed != "" && trimmed != rawTarget {
+					rawTarget = trimmed
+				}
+			}
+			if rawTarget == "" {
+				return roleKind, 0, true, fmt.Sprintf("显式指定的%s人为空", roleLabel)
+			}
+			if isMultiPersonActorExpr(rawTarget) {
+				return roleKind, 0, true, fmt.Sprintf("消息中同时指定了多位不同的%s人（%s），请确认唯一%s人", roleLabel, rawTarget, roleLabel)
+			}
+			if uid, handled, mErr := resolveMentionKey(roleLabel, rawTarget, requireWrite); handled {
+				return roleKind, uid, true, mErr
+			}
+			cleanTarget := trimFeishuRoleToken(rawTarget)
+			if (cleanTarget == "我" || cleanTarget == "本人") && senderUID > 0 {
+				if !h.userCanAccessProjectMember(projectID, senderUID, requireWrite) {
+					return roleKind, 0, true, fmt.Sprintf("发起人没有当前项目的%s权限", roleLabel)
+				}
+				return roleKind, senderUID, true, ""
+			}
+			if ms := matchMembersByName(cleanTarget); len(ms) == 1 {
+				if !h.userCanAccessProjectMember(projectID, ms[0].ID, requireWrite) {
+					return roleKind, 0, true, fmt.Sprintf("成员「%s」没有当前项目的%s权限", cleanTarget, roleLabel)
+				}
+				return roleKind, ms[0].ID, true, ""
+			} else if len(ms) > 1 {
+				return roleKind, 0, true, fmt.Sprintf("项目内存在多位重名成员匹配%s人「%s」，请改用登录名明确指定", roleLabel, cleanTarget)
+			}
+			if !isNonPersonFeishuClausePrefix(cleanTarget) {
+				return roleKind, 0, true, fmt.Sprintf("未在当前项目成员中找到%s人「%s」", roleLabel, cleanTarget)
+			}
+			return "", 0, false, ""
+		}
+
 		matchActorInClause := func(clause, roleLabel string, verbs []string, requireWrite, strictUnknown bool) (int64, bool, string) {
 			c := strings.TrimSpace(clause)
 			if c == "" {
@@ -1310,6 +1530,7 @@ func (h *collabHandlers) parseFeishuInlineRoles(projectID, text string, senderUI
 					continue
 				}
 				rawPrefix := strings.TrimSpace(c[:idx])
+				afterVerb := strings.TrimSpace(c[idx+len(verb):])
 				hasExplicitLead := false
 				prefix := rawPrefix
 				for _, lead := range []string{"请", "由", "让", "交给", "交由", "指派给", "指派", "找", "并请", "再请", "再由", "然后由", "然后请", "最后由", "最后请", "安排", "麻烦"} {
@@ -1323,6 +1544,9 @@ func (h *collabHandlers) parseFeishuInlineRoles(projectID, text string, senderUI
 				}
 				if prefix == "" {
 					continue
+				}
+				if isMultiPersonActorExpr(prefix) {
+					return 0, false, fmt.Sprintf("消息中同时指定了多位不同的%s人（%s），请确认唯一%s人", roleLabel, prefix, roleLabel)
 				}
 				// 1. Exact Feishu @mention placeholder (resolved via open_id binding).
 				if uid, handled, mErr := resolveMentionKey(roleLabel, prefix, requireWrite); handled {
@@ -1345,40 +1569,65 @@ func (h *collabHandlers) parseFeishuInlineRoles(projectID, text string, senderUI
 				if cleanPrefix == "" {
 					continue
 				}
-				if (cleanPrefix == "我" || cleanPrefix == "本人") && senderUID > 0 {
+				if (cleanPrefix == "我" || cleanPrefix == "本人") && senderUID > 0 && (isFeishuRoleClauseTail(afterVerb) || hasExplicitLead) {
 					if !h.userCanAccessProjectMember(projectID, senderUID, requireWrite) {
 						return 0, false, fmt.Sprintf("发起人没有当前项目的%s权限", roleLabel)
 					}
 					return senderUID, true, ""
 				}
-				if ms := matchMembersByName(cleanPrefix); len(ms) == 1 {
+				if ms := matchMembersByName(cleanPrefix); len(ms) == 1 && (isFeishuRoleClauseTail(afterVerb) || hasExplicitLead) {
 					if !h.userCanAccessProjectMember(projectID, ms[0].ID, requireWrite) {
 						return 0, false, fmt.Sprintf("成员「%s」没有当前项目的%s权限", cleanPrefix, roleLabel)
 					}
 					return ms[0].ID, true, ""
-				} else if len(ms) > 1 {
+				} else if len(ms) > 1 && (isFeishuRoleClauseTail(afterVerb) || hasExplicitLead) {
 					return 0, false, fmt.Sprintf("项目内存在多位重名成员匹配%s人「%s」，请改用登录名明确指定", roleLabel, cleanPrefix)
 				}
 				// Also check if a known project member name immediately precedes the verb (e.g., "请林溪处理断点续学").
-				for _, u := range members {
-					for _, cand := range []string{strings.TrimSpace(u.ChineseName), strings.TrimSpace(u.LoginName)} {
-						if cand != "" && strings.HasSuffix(cleanPrefix, cand) && len(matchMembersByName(cand)) == 1 {
-							if !h.userCanAccessProjectMember(projectID, u.ID, requireWrite) {
-								return 0, false, fmt.Sprintf("成员「%s」没有当前项目的%s权限", cand, roleLabel)
+				if hasExplicitLead || isFeishuRoleClauseTail(afterVerb) {
+					for _, u := range members {
+						for _, cand := range []string{strings.TrimSpace(u.ChineseName), strings.TrimSpace(u.LoginName)} {
+							if cand != "" && strings.HasSuffix(cleanPrefix, cand) && len(matchMembersByName(cand)) == 1 {
+								if !h.userCanAccessProjectMember(projectID, u.ID, requireWrite) {
+									return 0, false, fmt.Sprintf("成员「%s」没有当前项目的%s权限", cand, roleLabel)
+								}
+								return u.ID, true, ""
 							}
-							return u.ID, true, ""
 						}
 					}
 				}
-				// P0-1 guard: when user explicitly named a person to review (e.g. "王小明复核") or explicitly
-				// led with "请/由/让 <name> 执行|签收", NEVER silently drop the role and create a topic without it!
-				if (strictUnknown || hasExplicitLead || strings.HasPrefix(prefix, "@")) && !isNonPersonFeishuClausePrefix(cleanPrefix) {
+				// P0-1 & P1-4 balance: reject explicit unknown person targets (e.g. "交由王小明复核", "王小明复核"),
+				// while NEVER misclassifying ordinary feature prose ("添加答案审核状态", "用户可自行复核答案",
+				// "学生查看老师审核后的答案") where substantive domain nouns follow the verb or prefix is non-person!
+				if isFeishuRoleClauseTail(afterVerb) && !isNonPersonFeishuClausePrefix(cleanPrefix) &&
+					(hasExplicitLead || strings.HasPrefix(prefix, "@") || (strictUnknown && looksLikeFeishuPersonTarget(cleanPrefix))) {
 					return 0, false, fmt.Sprintf("未在当前项目成员中找到%s人「%s」", roleLabel, cleanPrefix)
 				}
 			}
 			return 0, false, ""
 		}
 		for _, cl := range clauses {
+			if roleKind, uid, matched, rfErr := resolveRoleFirstInClause(cl); matched {
+				if rfErr != "" {
+					errs = append(errs, rfErr)
+				} else {
+					switch roleKind {
+					case "assignee":
+						if assigneeUID == 0 {
+							assigneeUID = uid
+						}
+					case "reviewer":
+						if reviewerUID == 0 {
+							reviewerUID = uid
+						}
+					case "signer":
+						if signerUID == 0 {
+							signerUID = uid
+						}
+					}
+				}
+				continue
+			}
 			if assigneeUID == 0 {
 				if uid, ok, cErr := matchActorInClause(cl, "执行", []string{"执行", "开发", "处理", "实现", "负责"}, true, false); cErr != "" {
 					errs = append(errs, cErr)
@@ -1446,15 +1695,8 @@ func feishuTopicLinkLine(publicBase, topicID string) string {
 }
 
 func parseFeishuTopicAndRest(rest string) (string, string) {
-	rest = strings.TrimSpace(rest)
-	if rest == "" {
-		return "", ""
-	}
-	idx := strings.IndexAny(rest, " \t\n")
-	if idx < 0 {
-		return strings.TrimPrefix(rest, "#"), ""
-	}
-	return strings.TrimPrefix(strings.TrimSpace(rest[:idx]), "#"), strings.TrimSpace(rest[idx+1:])
+	rawTok, tail := splitFeishuLeadingToken(rest)
+	return strings.TrimPrefix(rawTok, "#"), tail
 }
 
 func extractFeishuAPIError(body []byte) string {
@@ -1579,11 +1821,21 @@ func (h *collabHandlers) resolveFeishuTopic(projectID, ref string, requireOpenQu
 	}
 
 	lower := strings.ToLower(ref)
+	structuredRef := h.isExplicitFeishuTopicRef(ref)
 	var matches []domain.CollabTopic
 	for _, t := range topics {
 		idLower := strings.ToLower(t.ID)
 		shortLower := strings.ToLower(feishuShortID(t.ID))
-		if idLower == lower || shortLower == lower || strings.HasPrefix(strings.TrimPrefix(idLower, "ct_"), lower) || strings.HasSuffix(idLower, lower) || strings.Contains(strings.ToLower(t.Title), lower) {
+		issueKey := h.topicIssueKey(t)
+		if idLower == lower || shortLower == lower || strings.HasPrefix(strings.TrimPrefix(idLower, "ct_"), lower) ||
+			(len(lower) >= 6 && strings.HasSuffix(idLower, lower)) ||
+			(issueKey != "" && strings.EqualFold(issueKey, ref)) {
+			matches = append(matches, t)
+			continue
+		}
+		// Never match an explicit structured ref (e.g. WExam's short ID "14766872") against
+		// another task's title text (e.g. "参考任务 14766872"), and never use title search for /reply!
+		if !structuredRef && !requireOpenQuestion && strings.Contains(strings.ToLower(t.Title), lower) {
 			matches = append(matches, t)
 		}
 	}
@@ -1594,7 +1846,9 @@ func (h *collabHandlers) resolveFeishuTopic(projectID, ref string, requireOpenQu
 			for _, t := range all {
 				idLower := strings.ToLower(t.ID)
 				shortLower := strings.ToLower(feishuShortID(t.ID))
-				if idLower == lower || shortLower == lower || strings.HasPrefix(strings.TrimPrefix(idLower, "ct_"), lower) {
+				issueKey := h.topicIssueKey(t)
+				if idLower == lower || shortLower == lower || strings.HasPrefix(strings.TrimPrefix(idLower, "ct_"), lower) ||
+					(issueKey != "" && strings.EqualFold(issueKey, ref)) {
 					return domain.CollabTopic{}, fmt.Sprintf(
 						"未在指定项目「%s」中找到任务 `%s`（该任务实际属于项目「%s」），已停止操作以防跨项目误操作；请改用 `#%s` 后重试",
 						h.projectDisplayName(projectID), ref, h.projectDisplayName(t.ProjectID), h.projectDisplayName(t.ProjectID),
@@ -1607,7 +1861,9 @@ func (h *collabHandlers) resolveFeishuTopic(projectID, ref string, requireOpenQu
 		for _, t := range all {
 			idLower := strings.ToLower(t.ID)
 			shortLower := strings.ToLower(feishuShortID(t.ID))
-			if idLower == lower || shortLower == lower || strings.HasPrefix(strings.TrimPrefix(idLower, "ct_"), lower) {
+			issueKey := h.topicIssueKey(t)
+			if idLower == lower || shortLower == lower || strings.HasPrefix(strings.TrimPrefix(idLower, "ct_"), lower) ||
+				(issueKey != "" && strings.EqualFold(issueKey, ref)) {
 				matches = append(matches, t)
 			}
 		}

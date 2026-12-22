@@ -85,18 +85,31 @@ type RepoItem struct {
 	LocalPath     string `json:"localPath,omitempty"`
 }
 
+type IssueCollabSummary struct {
+	State           string `json:"state,omitempty"`
+	StateLabel      string `json:"stateLabel,omitempty"`
+	Headline        string `json:"headline,omitempty"`
+	PrimaryAction   string `json:"primaryAction,omitempty"`
+	NextActor       string `json:"nextActor,omitempty"`
+	NextActorUserID int64  `json:"nextActorUserId,omitempty"`
+	ForMe           *bool  `json:"forMe,omitempty"`
+	SignerName      string `json:"signerName,omitempty"`
+	ReviewerName    string `json:"reviewerName,omitempty"`
+}
+
 type IssueItem struct {
-	ID            string   `json:"id"`
-	ProjectID     string   `json:"projectId"`
-	Number        int      `json:"number"`
-	Title         string   `json:"title"`
-	Description   string   `json:"description"`
-	Status        string   `json:"status"`
-	Priority      string   `json:"priority"`
-	RepositoryID  string   `json:"repositoryId,omitempty"`
-	RepositoryIDs []string `json:"repositoryIds,omitempty"`
-	CollabTopicID string   `json:"collabTopicId,omitempty"`
-	UpdatedAt     string   `json:"updatedAt,omitempty"`
+	ID            string              `json:"id"`
+	ProjectID     string              `json:"projectId"`
+	Number        int                 `json:"number"`
+	Title         string              `json:"title"`
+	Description   string              `json:"description"`
+	Status        string              `json:"status"`
+	Priority      string              `json:"priority"`
+	RepositoryID  string              `json:"repositoryId,omitempty"`
+	RepositoryIDs []string            `json:"repositoryIds,omitempty"`
+	CollabTopicID string              `json:"collabTopicId,omitempty"`
+	CollabSummary *IssueCollabSummary `json:"collabSummary,omitempty"`
+	UpdatedAt     string              `json:"updatedAt,omitempty"`
 }
 
 // EffectiveRepositoryID returns the explicit primary repository ID bound to the issue.

@@ -197,18 +197,33 @@ export function taskPresentation(
   }
 
   const label = derive();
+  const ptyNeedsInput = pty?.state === 'needs_input';
+  const serverConfirmedNeedsReply =
+    openQuestions.length > 0 || detail?.workSummary?.state === 'needs_reply';
+  // P2 (slowreply): When a local loop enters waiting_human before the server's needs_reply detail
+  // arrives, NEVER combine the stale "running" workSummary.nextActor (executor) with "等...回答"
+  // or render "去回答". Show "正在确认答复人" until openQuestions / needs_reply detail loads.
+  const replyAssigneePending = Boolean(
+    label === '需要你回答' && !ptyNeedsInput && !serverConfirmedNeedsReply,
+  );
   const nextActor = (detail?.workSummary?.nextActor || '').trim();
-  const forMe = detail?.workSummary?.forMe !== false;
+  const forMe = replyAssigneePending
+    ? false
+    : ptyNeedsInput
+      ? true
+      : detail?.workSummary?.forMe !== false;
   const forOther = !forMe && Boolean(nextActor);
-  const displayLabel = forOther
-    ? label === '等你确认'
-      ? `等${nextActor}确认`
-      : label === '需要你回答'
-        ? `等${nextActor}回答`
-        : label === '待复核'
-          ? `等${nextActor}复核`
-          : label
-    : label;
+  const displayLabel = replyAssigneePending
+    ? '正在确认答复人'
+    : forOther
+      ? label === '等你确认'
+        ? `等${nextActor}确认`
+        : label === '需要你回答'
+          ? `等${nextActor}回答`
+          : label === '待复核'
+            ? `等${nextActor}复核`
+            : label
+      : label;
   const tone =
     label === '正在做'
       ? 'running'
@@ -223,6 +238,7 @@ export function taskPresentation(
     label,
     displayLabel,
     forMe,
+    replyAssigneePending,
     priority: priority[label],
     tone,
     outcome,

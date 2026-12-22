@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
@@ -371,24 +372,34 @@ func (h *collabHandlers) recordAcceptance(c *gin.Context) {
 				missing := missingLoopEvidence(v)
 				return &deliveryError{status: 422, code: "evidence_incomplete", message: "本轮交付证据尚未齐全，缺少：" + strings.Join(missing, "、") + "，请补齐后再验收", extra: map[string]any{"missing": missing}}
 			}
-			if v.SourceKind == "loop_verified" && v.ArtifactsOmittedCount > 0 && !v.ArtifactsComplete {
-				missingFiles := v.UnretrievableArtifacts
-				msg := fmt.Sprintf("本轮交付文件不完整：有 %d 个超限文件未单独上传且尚未提交到 Git，无法通过附件或 Git 取全，请先在执行端提交并重新交付后再签收", v.ArtifactsOmittedCount)
-				if len(missingFiles) > 0 {
-					preview := missingFiles
-					if len(preview) > 6 {
-						preview = append(append([]string(nil), preview[:6]...), fmt.Sprintf("等 %d 项", len(missingFiles)))
+			if v.SourceKind == "loop_verified" && v.ArtifactsOmittedCount > 0 {
+				if !v.ArtifactsComplete {
+					return &deliveryError{
+						status:  422,
+						code:    "artifacts_incomplete",
+						message: formatIncompleteArtifactsMessage(v, "签收"),
+						extra: map[string]any{
+							"missingArtifacts":           v.UnretrievableArtifacts,
+							"artifactsOmittedCount":      v.ArtifactsOmittedCount,
+							"artifactCompletenessReason": v.ArtifactCompletenessReason,
+						},
 					}
-					msg = fmt.Sprintf("本轮交付文件不完整，缺失文件：%s（超限未上传且未提交到 Git），请先在执行端提交并重新交付后再签收", strings.Join(preview, "、"))
 				}
-				return &deliveryError{
-					status:  422,
-					code:    "artifacts_incomplete",
-					message: msg,
-					extra: map[string]any{
-						"missingArtifacts":      missingFiles,
-						"artifactsOmittedCount": v.ArtifactsOmittedCount,
-					},
+				if v.PatchDownloadURL == "" && v.OmittedFilesCommittedInHead && strings.TrimSpace(v.HeadCommit) != "" {
+					if checked, present := verifyCommitExistsInBoundLocalRepo(tx, fresh, nonEmptyStr(strings.TrimSpace(v.RepositoryID), strings.TrimSpace(fresh.RepositoryID)), strings.TrimSpace(v.RepoOrigin), strings.TrimSpace(v.HeadCommit)); checked && !present {
+						vCopy := v
+						vCopy.ArtifactCompletenessReason = "unpushed_commit"
+						return &deliveryError{
+							status:  422,
+							code:    "artifacts_incomplete",
+							message: formatIncompleteArtifactsMessage(vCopy, "签收"),
+							extra: map[string]any{
+								"missingArtifacts":           v.UnretrievableArtifacts,
+								"artifactsOmittedCount":      v.ArtifactsOmittedCount,
+								"artifactCompletenessReason": "unpushed_commit",
+							},
+						}
+					}
 				}
 			}
 			if reason := h.deliveryProvenanceMismatchReason(tx, fresh, v); reason != "" {
@@ -1346,4 +1357,119 @@ func computeNextGap(s domain.UnifiedDeliverySheet) (string, string) {
 	default:
 		return "tech_ready", label + " 技术可交 · 待业务方验收确认" + suffix
 	}
+}
+
+func formatIncompleteArtifactsMessage(c domain.DeliveryCandidate, actionLabel string) string {
+	missing := c.UnretrievableArtifacts
+	preview := missing
+	if len(preview) > 6 {
+		preview = append(append([]string(nil), preview[:6]...), fmt.Sprintf("等 %d 项", len(missing)))
+	}
+	missingText := strings.Join(preview, "、")
+	if missingText == "" {
+		missingText = fmt.Sprintf("%d 个超限文件", max(1, c.ArtifactsOmittedCount))
+	}
+	shortHead := strings.TrimSpace(c.HeadCommit)
+	if len(shortHead) > 8 {
+		shortHead = shortHead[:8]
+	}
+	switch strings.TrimSpace(c.ArtifactCompletenessReason) {
+	case "legacy_companion_unverified":
+		return fmt.Sprintf(
+			"当前执行端版本较旧，未提供超限文件的共享仓库核对证明（仅直链上传 %d/%d，未核对 %d 项：%s），暂不能%s；请升级执行端后重新交付",
+			c.ArtifactsDownloadable, c.ArtifactsTotal, c.ArtifactsOmittedCount, missingText, actionLabel,
+		)
+	case "unpushed_commit":
+		commitHint := ""
+		if shortHead != "" {
+			commitHint = "（" + shortHead + "）"
+		}
+		return fmt.Sprintf(
+			"交付文件尚未同步到共享仓库：仅直链上传 %d/%d 个改动文件，其余 %d 个虽已本地提交%s但未推送到共享仓库，同事无法通过 Git 取全（%s），暂不能%s；请先推送提交或补传文件后重新交付",
+			c.ArtifactsDownloadable, c.ArtifactsTotal, c.ArtifactsOmittedCount, commitHint, missingText, actionLabel,
+		)
+	default:
+		unretCount := len(missing)
+		if unretCount > 0 && unretCount != c.ArtifactsOmittedCount {
+			return fmt.Sprintf(
+				"交付文件不完整：仅单独上传 %d/%d 个改动文件（其余 %d 个超限文件中有 %d 项未提交或提交后已被修改，无法通过附件或 Git 取全：%s），暂不能%s；请先在执行端提交并推送后重新交付",
+				c.ArtifactsDownloadable, c.ArtifactsTotal, c.ArtifactsOmittedCount, unretCount, missingText, actionLabel,
+			)
+		}
+		return fmt.Sprintf(
+			"交付文件不完整：仅单独上传 %d/%d 个改动文件，其余 %d 个超限且未提交到共享仓库，无法通过附件或 Git 取全（%s），暂不能%s；请先在执行端提交并推送后重新交付",
+			c.ArtifactsDownloadable, c.ArtifactsTotal, c.ArtifactsOmittedCount, missingText, actionLabel,
+		)
+	}
+}
+
+func resolveLocalGitRepoPathForCheck(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if strings.HasPrefix(strings.ToLower(s), "file://") {
+		if u, err := url.Parse(s); err == nil && strings.TrimSpace(u.Path) != "" {
+			s = u.Path
+		}
+	}
+	if strings.Contains(s, "://") {
+		return ""
+	}
+	// Reject SCP-style git@host:path
+	if !filepath.IsAbs(s) && strings.Contains(s, ":") && strings.Contains(s, "@") {
+		return ""
+	}
+	if !filepath.IsAbs(s) {
+		return ""
+	}
+	if info, err := os.Stat(s); err == nil && info.IsDir() {
+		return s
+	}
+	return ""
+}
+
+// verifyCommitExistsInBoundLocalRepo performs a read-only check against a locally reachable
+// shared Git repository configured on the project (e.g. local bare repo or mirror). Returns
+// checked=false when the repository is a remote network URL unreachable from the server directly.
+func verifyCommitExistsInBoundLocalRepo(store *repo.Store, t domain.CollabTopic, repoID, repoOrigin, headCommit string) (checked bool, present bool) {
+	headCommit = strings.TrimSpace(headCommit)
+	if headCommit == "" {
+		return false, false
+	}
+	var candidates []string
+	if store != nil {
+		id := nonEmptyStr(strings.TrimSpace(repoID), strings.TrimSpace(t.RepositoryID))
+		if id != "" {
+			if r, ok := store.Repository(id); ok {
+				if p := resolveLocalGitRepoPathForCheck(r.CloneURL); p != "" {
+					candidates = append(candidates, p)
+				}
+				if p := resolveLocalGitRepoPathForCheck(r.LocalPath); p != "" {
+					candidates = append(candidates, p)
+				}
+			}
+		}
+	}
+	if p := resolveLocalGitRepoPathForCheck(repoOrigin); p != "" {
+		candidates = append(candidates, p)
+	}
+	for _, repoDir := range candidates {
+		// Ensure repoDir is actually a git repository (bare or worktree) before checking.
+		isGit := false
+		if _, err := os.Stat(filepath.Join(repoDir, "HEAD")); err == nil {
+			isGit = true
+		} else if _, err := os.Stat(filepath.Join(repoDir, ".git")); err == nil {
+			isGit = true
+		}
+		if !isGit {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		cmd := exec.CommandContext(ctx, "git", "-C", repoDir, "cat-file", "-e", headCommit+"^{commit}")
+		err := cmd.Run()
+		cancel()
+		return true, err == nil
+	}
+	return false, false
 }

@@ -4577,11 +4577,14 @@ type loopEventInput struct {
 	Impact                 string                    `json:"impact"`
 	Assignee               string                    `json:"assignee"`
 	RequireHumanAcceptance      bool                      `json:"requireHumanAcceptance"`
-	Files                       []domain.DeliveryArtifact `json:"files"`
-	OmittedFilesCommittedInHead bool                      `json:"omittedFilesCommittedInHead"`
-	UnretrievableArtifacts      []string                  `json:"unretrievableArtifacts"`
-	Checks                      []domain.DeliveryCheck    `json:"checks"`
-	AppliedRules                []domain.CollabRuleRef    `json:"appliedRules"`
+	Files                         []domain.DeliveryArtifact `json:"files"`
+	ArtifactProofChecked          bool                      `json:"artifactProofChecked"`
+	OmittedFilesCommittedInHead   bool                      `json:"omittedFilesCommittedInHead"`
+	OmittedFilesPublishedOnRemote bool                      `json:"omittedFilesPublishedOnRemote"`
+	ArtifactCompletenessReason    string                    `json:"artifactCompletenessReason"`
+	UnretrievableArtifacts        []string                  `json:"unretrievableArtifacts"`
+	Checks                        []domain.DeliveryCheck    `json:"checks"`
+	AppliedRules                  []domain.CollabRuleRef    `json:"appliedRules"`
 }
 
 // POST /api/collab/topics/:id/loop-events
@@ -4929,6 +4932,7 @@ func (h *collabHandlers) ingestLoopEvent(c *gin.Context) {
 				}
 				artifactsTotal := 0
 				artifactsDownloadable := 0
+				anyFileHasRealMeta := false
 				patchDownloadURL := ""
 				omittedFilePaths := make([]string, 0)
 				for _, af := range in.Files {
@@ -4942,6 +4946,9 @@ func (h *collabHandlers) ingestLoopEvent(c *gin.Context) {
 						continue
 					}
 					artifactsTotal++
+					if af.SizeBytes > 0 {
+						anyFileHasRealMeta = true
+					}
 					if strings.TrimSpace(af.URL) != "" {
 						artifactsDownloadable++
 					} else if p := strings.TrimSpace(af.Path); p != "" {
@@ -4949,83 +4956,127 @@ func (h *collabHandlers) ingestLoopEvent(c *gin.Context) {
 					}
 				}
 				artifactsOmitted := max(0, artifactsTotal-artifactsDownloadable)
-				omittedCommittedInHead := artifactsOmitted > 0 && patchDownloadURL == "" && in.OmittedFilesCommittedInHead && len(in.UnretrievableArtifacts) == 0 && strings.TrimSpace(in.HeadCommit) != ""
-				hasUnretrievable := len(in.UnretrievableArtifacts) > 0 || (artifactsDownloadable > 0 && artifactsOmitted > 0 && patchDownloadURL == "" && !omittedCommittedInHead)
-				artifactsComplete := !hasUnretrievable
+				isSyntheticMetaOnly := !in.ArtifactProofChecked && artifactsDownloadable == 0 && len(in.UnretrievableArtifacts) == 0 && !anyFileHasRealMeta && strings.TrimSpace(in.HeadCommit) == ""
+				omittedCommittedInHead := false
+				omittedPublishedOnRemote := false
+				completenessReason := ""
+				artifactsComplete := true
 				var unretrievableArtifacts []string
-				if !artifactsComplete {
-					if len(in.UnretrievableArtifacts) > 0 {
-						unretrievableArtifacts = append([]string(nil), in.UnretrievableArtifacts...)
-					} else {
+				if artifactsOmitted > 0 && patchDownloadURL == "" && !isSyntheticMetaOnly {
+					if !in.ArtifactProofChecked {
+						// Legacy Companion (pre-f71eff00 / 9360d8bf): never infer completeness from missing proof fields
+						// (covers old-single 0/1 oversized files, old-large45, and old-published45).
+						artifactsComplete = false
+						completenessReason = "legacy_companion_unverified"
 						unretrievableArtifacts = omittedFilePaths
+					} else {
+						omittedCommittedInHead = in.OmittedFilesCommittedInHead && len(in.UnretrievableArtifacts) == 0 && strings.TrimSpace(in.HeadCommit) != ""
+						omittedPublishedOnRemote = omittedCommittedInHead && in.OmittedFilesPublishedOnRemote
+						// Server-side defense-in-depth: if the project's bound repo is locally accessible on disk,
+						// independently verify that the delivered full commit object exists in that shared repo.
+						if omittedPublishedOnRemote {
+							if checked, present := verifyCommitExistsInBoundLocalRepo(tx, fresh, nonEmptyStr(strings.TrimSpace(in.RepositoryID), strings.TrimSpace(fresh.RepositoryID)), strings.TrimSpace(in.RepoOrigin), strings.TrimSpace(in.HeadCommit)); checked && !present {
+								omittedPublishedOnRemote = false
+							}
+						}
+						if omittedPublishedOnRemote {
+							artifactsComplete = true
+						} else {
+							artifactsComplete = false
+							if !omittedCommittedInHead {
+								completenessReason = "uncommitted_files"
+								if len(in.UnretrievableArtifacts) > 0 {
+									unretrievableArtifacts = append([]string(nil), in.UnretrievableArtifacts...)
+								} else {
+									unretrievableArtifacts = omittedFilePaths
+								}
+							} else {
+								completenessReason = "unpushed_commit"
+								if len(in.UnretrievableArtifacts) > 0 {
+									unretrievableArtifacts = append([]string(nil), in.UnretrievableArtifacts...)
+								} else {
+									unretrievableArtifacts = omittedFilePaths
+								}
+							}
+						}
 					}
+				} else if len(in.UnretrievableArtifacts) > 0 {
+					artifactsComplete = false
+					completenessReason = nonEmptyStr(strings.TrimSpace(in.ArtifactCompletenessReason), "uncommitted_files")
+					unretrievableArtifacts = append([]string(nil), in.UnretrievableArtifacts...)
 				}
 				gitFetchHint := ""
-				if b := strings.TrimSpace(in.Branch); b != "" && artifactsComplete {
-					shortHead := strings.TrimSpace(in.HeadCommit)
-					if len(shortHead) > 8 {
-						shortHead = shortHead[:8]
-					}
-					if shortHead != "" {
-						gitFetchHint = fmt.Sprintf("git fetch && git checkout %s # %s", b, shortHead)
-					} else {
+				if artifactsComplete {
+					fullHead := strings.TrimSpace(in.HeadCommit)
+					b := strings.TrimSpace(in.Branch)
+					if fullHead != "" && b != "" {
+						gitFetchHint = fmt.Sprintf("git fetch origin %s && git checkout %s", b, fullHead)
+					} else if fullHead != "" {
+						gitFetchHint = fmt.Sprintf("git fetch && git checkout %s", fullHead)
+					} else if b != "" {
 						gitFetchHint = fmt.Sprintf("git fetch && git checkout %s", b)
 					}
 				}
 				evSummary := nonEmptyStr(in.Summary, "已由后台 Loop 验证完成")
-				if artifactsOmitted > 0 && (artifactsDownloadable > 0 || len(in.UnretrievableArtifacts) > 0 || patchDownloadURL != "") {
+				if artifactsOmitted > 0 && !isSyntheticMetaOnly {
 					if patchDownloadURL != "" {
 						evSummary += fmt.Sprintf("（验证证据齐全；单独上传 %d/%d 个改动文件，其余 %d 个已随完整变更补丁附带下载）", artifactsDownloadable, artifactsTotal, artifactsOmitted)
-					} else if omittedCommittedInHead {
+					} else if artifactsComplete && omittedPublishedOnRemote {
 						shortHead := strings.TrimSpace(in.HeadCommit)
 						if len(shortHead) > 8 {
 							shortHead = shortHead[:8]
 						}
-						evSummary += fmt.Sprintf("（验证证据齐全；单独上传 %d/%d 个改动文件，其余 %d 个已核对提交至 %s，请通过 Git 获取）", artifactsDownloadable, artifactsTotal, artifactsOmitted, shortHead)
+						evSummary += fmt.Sprintf("（验证证据齐全；单独上传 %d/%d 个改动文件，其余 %d 个已核对推送至共享仓库提交 %s，可按精确提交通过 Git 获取）", artifactsDownloadable, artifactsTotal, artifactsOmitted, shortHead)
 					} else if !artifactsComplete {
-						previewMissing := unretrievableArtifacts
-						if len(previewMissing) > 6 {
-							previewMissing = append(append([]string(nil), previewMissing[:6]...), fmt.Sprintf("等 %d 项", len(unretrievableArtifacts)))
-						}
-						evSummary += fmt.Sprintf("（交付文件不完整：仅上传 %d/%d 个改动文件，其余 %d 个超限且未提交到 Git，无法通过附件或 Git 取全：%s；请先在执行端提交并重新交付后再复核或签收）", artifactsDownloadable, artifactsTotal, artifactsOmitted, strings.Join(previewMissing, "、"))
+						evSummary += "（" + formatIncompleteArtifactsMessage(domain.DeliveryCandidate{
+							ArtifactsDownloadable:       artifactsDownloadable,
+							ArtifactsTotal:              artifactsTotal,
+							ArtifactsOmittedCount:       artifactsOmitted,
+							OmittedFilesCommittedInHead: omittedCommittedInHead,
+							ArtifactCompletenessReason:  completenessReason,
+							UnretrievableArtifacts:      unretrievableArtifacts,
+							HeadCommit:                  strings.TrimSpace(in.HeadCommit),
+						}, "复核或签收") + "）"
 					}
 				}
 				cand := domain.DeliveryCandidate{
-					ID:                          "dc_" + uuid.NewString(),
-					RequestID:                   candReqID,
-					RecordedBy:                  actor,
-					RunID:                       in.RunID,
-					LeaseID:                     in.LeaseID,
-					Round:                       round,
-					EventID:                     in.EventID,
-					RepositoryID:                strings.TrimSpace(in.RepositoryID),
-					RepoOrigin:                  strings.TrimSpace(in.RepoOrigin),
-					WorktreeID:                  strings.TrimSpace(in.WorktreeID),
-					Branch:                      strings.TrimSpace(in.Branch),
-					ExpectedBranch:              strings.TrimSpace(in.ExpectedBranch),
-					HeadCommit:                  strings.TrimSpace(in.HeadCommit),
-					AncestorCommits:             in.AncestorCommits,
-					ContextVersion:              adoptedCV,
-					DecisionRevision:            adoptedDecRev,
-					HasDecisionRevision:         hasDecRev,
-					DeliveryKind:                deliveryKind,
-					MissingFiles:                missingFiles,
-					ViolatingFiles:              violatingFiles,
-					DeliverableIssues:           deliverableIssues,
-					BaselineCommit:              baseRef,
-					SourceKind:                  "loop_verified",
-					EvidenceComplete:            evidenceComplete,
-					ArtifactsComplete:           artifactsComplete,
-					ArtifactsDownloadable:       artifactsDownloadable,
-					ArtifactsTotal:              artifactsTotal,
-					ArtifactsOmittedCount:       artifactsOmitted,
-					OmittedFilesCommittedInHead: omittedCommittedInHead,
-					UnretrievableArtifacts:      unretrievableArtifacts,
-					PatchDownloadURL:            patchDownloadURL,
-					GitFetchHint:                gitFetchHint,
-					Artifacts:                   in.Files,
-					Checks:                      in.Checks,
-					AppliedRules:                rulesUsed,
+					ID:                            "dc_" + uuid.NewString(),
+					RequestID:                     candReqID,
+					RecordedBy:                    actor,
+					RunID:                         in.RunID,
+					LeaseID:                       in.LeaseID,
+					Round:                         round,
+					EventID:                       in.EventID,
+					RepositoryID:                  strings.TrimSpace(in.RepositoryID),
+					RepoOrigin:                    strings.TrimSpace(in.RepoOrigin),
+					WorktreeID:                    strings.TrimSpace(in.WorktreeID),
+					Branch:                        strings.TrimSpace(in.Branch),
+					ExpectedBranch:                strings.TrimSpace(in.ExpectedBranch),
+					HeadCommit:                    strings.TrimSpace(in.HeadCommit),
+					AncestorCommits:               in.AncestorCommits,
+					ContextVersion:                adoptedCV,
+					DecisionRevision:              adoptedDecRev,
+					HasDecisionRevision:           hasDecRev,
+					DeliveryKind:                  deliveryKind,
+					MissingFiles:                  missingFiles,
+					ViolatingFiles:                violatingFiles,
+					DeliverableIssues:             deliverableIssues,
+					BaselineCommit:                baseRef,
+					SourceKind:                    "loop_verified",
+					EvidenceComplete:              evidenceComplete,
+					ArtifactsComplete:             artifactsComplete,
+					ArtifactsDownloadable:         artifactsDownloadable,
+					ArtifactsTotal:                artifactsTotal,
+					ArtifactsOmittedCount:         artifactsOmitted,
+					OmittedFilesCommittedInHead:   omittedCommittedInHead,
+					OmittedFilesPublishedOnRemote: omittedPublishedOnRemote,
+					ArtifactCompletenessReason:    completenessReason,
+					UnretrievableArtifacts:        unretrievableArtifacts,
+					PatchDownloadURL:              patchDownloadURL,
+					GitFetchHint:                  gitFetchHint,
+					Artifacts:                     in.Files,
+					Checks:                        in.Checks,
+					AppliedRules:                  rulesUsed,
 					VersionLabel:          fmt.Sprintf("V%d", existingCount+1),
 					CommitOrRef:           commitRef,
 					TargetEnv:             targetEnv,

@@ -236,24 +236,34 @@ func (h *collabHandlers) recordReview(c *gin.Context) {
 		if cand.SourceKind == "loop_verified" && !cand.EvidenceComplete {
 			return &deliveryError{status: 422, code: "evidence_incomplete", message: "本轮交付证据尚未齐全，暂不能复核通过"}
 		}
-		if cand.SourceKind == "loop_verified" && cand.ArtifactsOmittedCount > 0 && !cand.ArtifactsComplete {
-			missingFiles := cand.UnretrievableArtifacts
-			msg := fmt.Sprintf("本轮交付文件不完整：有 %d 个超限文件未上传且未提交到 Git，暂不能复核通过，请退回执行端提交补齐后再复核", cand.ArtifactsOmittedCount)
-			if len(missingFiles) > 0 {
-				preview := missingFiles
-				if len(preview) > 6 {
-					preview = append(append([]string(nil), preview[:6]...), fmt.Sprintf("等 %d 项", len(missingFiles)))
+		if cand.SourceKind == "loop_verified" && cand.ArtifactsOmittedCount > 0 {
+			if !cand.ArtifactsComplete {
+				return &deliveryError{
+					status:  422,
+					code:    "artifacts_incomplete",
+					message: formatIncompleteArtifactsMessage(cand, "复核通过"),
+					extra: map[string]any{
+						"missingArtifacts":           cand.UnretrievableArtifacts,
+						"artifactsOmittedCount":      cand.ArtifactsOmittedCount,
+						"artifactCompletenessReason": cand.ArtifactCompletenessReason,
+					},
 				}
-				msg = fmt.Sprintf("本轮交付文件不完整，缺失文件：%s（超限未上传且未提交到 Git），暂不能复核通过，请退回执行端提交补齐", strings.Join(preview, "、"))
 			}
-			return &deliveryError{
-				status:  422,
-				code:    "artifacts_incomplete",
-				message: msg,
-				extra: map[string]any{
-					"missingArtifacts":      missingFiles,
-					"artifactsOmittedCount": cand.ArtifactsOmittedCount,
-				},
+			if cand.PatchDownloadURL == "" && cand.OmittedFilesCommittedInHead && strings.TrimSpace(cand.HeadCommit) != "" {
+				if checked, present := verifyCommitExistsInBoundLocalRepo(tx, fresh, nonEmptyStr(strings.TrimSpace(cand.RepositoryID), strings.TrimSpace(fresh.RepositoryID)), strings.TrimSpace(cand.RepoOrigin), strings.TrimSpace(cand.HeadCommit)); checked && !present {
+					candCopy := cand
+					candCopy.ArtifactCompletenessReason = "unpushed_commit"
+					return &deliveryError{
+						status:  422,
+						code:    "artifacts_incomplete",
+						message: formatIncompleteArtifactsMessage(candCopy, "复核通过"),
+						extra: map[string]any{
+							"missingArtifacts":           cand.UnretrievableArtifacts,
+							"artifactsOmittedCount":      cand.ArtifactsOmittedCount,
+							"artifactCompletenessReason": "unpushed_commit",
+						},
+					}
+				}
 			}
 		}
 		if in.ExpectedRound > 0 && fresh.ActiveRound > 0 && in.ExpectedRound != fresh.ActiveRound {

@@ -647,4 +647,94 @@ describe("HomeWelcome inline cards", () => {
     expect(digest).not.toContain("ou_zhouyue");
     expect(digest).not.toContain("请林溪执行");
   });
+
+  test("P2 (f71eff00): takeover hides Feishu provenance behind collapsed details, verify hint picks actionable step over '支持断点续学', and incomplete artifacts shows '退回补齐'", async () => {
+    const onReturnRework = vi.fn(async () => true);
+    render(
+      <HomeWelcome
+        onOpenView={vi.fn()}
+        onAcceptTakeover={vi.fn()}
+        onApproveReview={vi.fn()}
+        onReturnRework={onReturnRework}
+        collabInbox={{
+          needsAction: [
+            {
+              topicId: "ct_takeover_clean",
+              projectId: "proj-wexam",
+              projectName: "WExam",
+              issueKey: "WEXAM-10",
+              title: "AI自习室第一关支持断点续学",
+              description:
+                "# AI自习室第一关支持断点续学\n\n> 来自飞书会话 `oc_fake`（发送者 `ou_zhouyue`）\n\nAI自习室第一关支持断点续学。答完第2题退出，再进从第3题继续，保留错题和进度，不重复发星。",
+              category: "waiting_takeover",
+              state: "waiting_takeover",
+              stateLabel: "等接手",
+              primaryAction: "接手并开始",
+              forMe: true,
+              allowedActions: ["accept_takeover"],
+            },
+            {
+              topicId: "ct_verify_step",
+              projectId: "proj-wexam",
+              projectName: "WExam",
+              issueKey: "WEXAM-11",
+              title: "断点续学",
+              description:
+                "AI自习室第一关支持断点续学。答完第2题退出，再进从第3题继续，保留错题和进度，不重复发星。",
+              evidenceSummary: "已完成断点续学",
+              category: "ready_for_acceptance",
+              state: "waiting_signoff",
+              stateLabel: "待周悦签收",
+              versionLabel: "V1",
+              candidateId: "dc_vs1",
+              primaryAction: "签收 V1",
+              forMe: true,
+              allowedActions: ["accept_delivery", "return_rework"],
+            },
+            {
+              topicId: "ct_incomplete_rev",
+              projectId: "proj-intel",
+              projectName: "INTEL",
+              issueKey: "INTEL-9",
+              title: "45 文件超限交付",
+              evidenceSummary: "交付文件不完整：仅上传 40/45 个改动文件",
+              category: "waiting_review",
+              state: "waiting_review",
+              stateLabel: "待苏宁复核",
+              versionLabel: "V1",
+              candidateId: "dc_inc1",
+              primaryAction: "退回补齐",
+              artifactsIncomplete: true,
+              forMe: true,
+              allowedActions: ["return_rework"],
+            },
+          ],
+          running: [],
+          completed: [],
+          summary: { totalNeedsAction: 3, mineCount: 3 },
+        }}
+      />,
+    );
+
+    // 1. Takeover card .home-work-desc must NOT show raw Feishu provenance!
+    const takeoverCard = document.querySelector('[data-topic-id="ct_takeover_clean"]');
+    const descText = takeoverCard?.querySelector(".home-work-desc")?.textContent || "";
+    expect(descText).not.toContain("来自飞书会话");
+    expect(descText).not.toContain("ou_zhouyue");
+    expect(descText).toContain("答完第2题退出");
+
+    // 2. Verify hint must select actionable verification step ("答完第2题退出...") instead of summary ("AI自习室第一关支持断点续学。")!
+    const verifyCard = document.querySelector('[data-topic-id="ct_verify_step"]');
+    const verifyDigest = verifyCard?.querySelector('[data-business-digest="true"]')?.textContent || "";
+    expect(verifyDigest).toContain("答完第2题退出");
+    expect(verifyDigest).not.toContain("如何验证AI自习室第一关支持断点续学");
+
+    // 3. Incomplete artifacts card must render 1-click "退回补齐" primary button and NO "复核通过"!
+    const incCard = document.querySelector('[data-topic-id="ct_incomplete_rev"]');
+    expect(incCard?.textContent || "").not.toContain("复核通过");
+    const returnBtn = incCard?.querySelector('button[data-home-action="return_rework"]');
+    expect(returnBtn).toBeTruthy();
+    expect(returnBtn?.textContent).toContain("退回补齐");
+    expect(returnBtn).not.toBeDisabled();
+  });
 });

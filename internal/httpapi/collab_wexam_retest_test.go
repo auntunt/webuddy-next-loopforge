@@ -1496,7 +1496,7 @@ func TestWExam9360d8bfRetestGaps(t *testing.T) {
 		uid int64
 	}{{"ou_zhouyue", zhouyue.ID}, {"ou_linxi", linxi.ID}, {"ou_suning", suning.ID}} {
 		if err := store.DB.Create(&domain.BotUserBinding{
-			ID: "bind-9360-" + b.id, BotID: bot.BotID, SenderID: b.id, UserID: b.uid,
+			ID: repo.BotMessageID(bot.BotID, b.id), BotID: bot.BotID, SenderID: b.id, UserID: b.uid,
 		}).Error; err != nil {
 			t.Fatal(err)
 		}
@@ -1695,8 +1695,10 @@ func TestWExam9360d8bfRetestGaps(t *testing.T) {
 				"eventId": "ev-big-" + tag, "kind": "outcome", "source": "loop", "status": "review",
 				"round": 1, "tool": "codex", "branch": "main", "headCommit": "a84666c512345678",
 				"summary": "45 文件交付", "files": files, "checks": []map[string]any{{"name": "verify", "status": "passed"}},
-				"omittedFilesCommittedInHead": committedInHead,
-				"unretrievableArtifacts":      unretrievable,
+				"artifactProofChecked":          true,
+				"omittedFilesCommittedInHead":   committedInHead,
+				"omittedFilesPublishedOnRemote": committedInHead,
+				"unretrievableArtifacts":        unretrievable,
 			})
 			var evOut map[string]any
 			_ = json.Unmarshal(wEv.Body.Bytes(), &evOut)
@@ -1742,6 +1744,479 @@ func TestWExam9360d8bfRetestGaps(t *testing.T) {
 		})
 		if wAccGood.Code != http.StatusCreated {
 			t.Fatalf("published45 expected accept 201, got %d: %s", wAccGood.Code, wAccGood.Body.String())
+		}
+	})
+}
+
+func TestWExamF71eff00RetestGaps(t *testing.T) {
+	t.Setenv("AGENTFLOW_AUTH_REQUIRED", "true")
+	t.Setenv("AGENTFLOW_SECRET", "test-secret-f71eff00-gaps")
+	fakeFeishu := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(r.URL.Path, "tenant_access_token") {
+			_, _ = w.Write([]byte(`{"code":0,"tenant_access_token":"t-f71","expire":7200}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"code":0,"data":{"message_id":"om_reply_f71"}}`))
+	}))
+	defer fakeFeishu.Close()
+
+	store, err := repo.OpenTest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	notifSvc := notification.New(store)
+	notifSvc.PublicURL = "https://buddy.example.com"
+	notifSvc.FeishuApp.APIBase = fakeFeishu.URL
+	srv := NewWithNotifications(store, engine.New(store, runtime.NewManager(filepath.Join(t.TempDir(), "ws"))), tracker.NewService(), "", "", notifSvc)
+
+	regIdx := 0
+	register := func(loginName, cn string) (domain.User, *http.Cookie) {
+		t.Helper()
+		regIdx++
+		body, _ := json.Marshal(map[string]any{"login": loginName, "password": "Password123!", "name": cn})
+		req := httptest.NewRequest(http.MethodPost, "http://example.com/api/auth/register", bytes.NewReader(body))
+		req.RemoteAddr = fmt.Sprintf("10.34.0.%d:12345", regIdx)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", "http://example.com")
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, req)
+		if w.Code != http.StatusOK && w.Code != http.StatusCreated {
+			t.Fatalf("register %s failed: %d %s", loginName, w.Code, w.Body.String())
+		}
+		var out struct {
+			User domain.User `json:"user"`
+		}
+		_ = json.Unmarshal(w.Body.Bytes(), &out)
+		if cn != "" && out.User.ID > 0 {
+			out.User.ChineseName = cn
+			_ = store.PutUser(out.User)
+		}
+		for _, ck := range w.Result().Cookies() {
+			if ck.Value != "" {
+				return out.User, ck
+			}
+		}
+		t.Fatalf("no cookie for %s", loginName)
+		return domain.User{}, nil
+	}
+	_, _ = register("adminf71", "管理员")
+	zhouyue, ckZhou := register("zhouyue_f71", "周悦")
+	linxi, ckLin := register("linxi_f71", "林溪")
+	suning, ckSu := register("suning_f71", "苏宁")
+
+	members := []domain.ProjectMember{
+		{UserID: zhouyue.ID, Role: "owner"},
+		{UserID: linxi.ID, Role: "member"},
+		{UserID: suning.ID, Role: "member"},
+	}
+	wexamProj := domain.Project{ID: "proj-wexam-f71", Name: "WExam", Key: "WEXAM", OwnerID: zhouyue.ID, Members: members}
+	otherProj := domain.Project{ID: "proj-other-f71", Name: "其他业务", Key: "OTHER", OwnerID: zhouyue.ID, Members: members}
+	for _, p := range []domain.Project{otherProj, wexamProj} {
+		if err := store.PutProject(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	bot := domain.NotificationBot{
+		ID: "bot-f71", ProjectID: otherProj.ID, OwnerID: zhouyue.ID,
+		Provider: domain.BotProviderFeishuApp, Name: "Webuddy",
+		BotID: "cli_wexam_f71", VerificationToken: "tok-f71",
+		Enabled: true, InteractionEnabled: true, SecretConfigured: true,
+	}
+	if err := store.SaveNotificationBot(bot, "sec-f71"); err != nil {
+		t.Fatal(err)
+	}
+	for _, b := range []struct {
+		id  string
+		uid int64
+	}{{"ou_zhouyue", zhouyue.ID}, {"ou_linxi", linxi.ID}, {"ou_suning", suning.ID}} {
+		if err := store.DB.Create(&domain.BotUserBinding{
+			ID: repo.BotMessageID(bot.BotID, b.id), BotID: bot.BotID, SenderID: b.id, UserID: b.uid,
+		}).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	callAs := func(ck *http.Cookie, method, path string, payload any) *httptest.ResponseRecorder {
+		var body []byte
+		if payload != nil {
+			body, _ = json.Marshal(payload)
+		}
+		req := httptest.NewRequest(method, "http://example.com"+path, bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", "http://example.com")
+		if ck != nil {
+			req.AddCookie(ck)
+		}
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, req)
+		return w
+	}
+
+	type mentionSpec struct {
+		Key    string `json:"key"`
+		Name   string `json:"name"`
+		OpenID string `json:"open_id"`
+	}
+	postFeishu := func(senderOpenID, eventID, text string, mentions []mentionSpec) *httptest.ResponseRecorder {
+		contentBytes, _ := json.Marshal(map[string]string{"text": text})
+		mArr := make([]map[string]any, 0, len(mentions))
+		for _, m := range mentions {
+			mArr = append(mArr, map[string]any{
+				"key":  m.Key,
+				"name": m.Name,
+				"id":   map[string]string{"open_id": m.OpenID},
+			})
+		}
+		env := map[string]any{
+			"schema": "2.0",
+			"header": map[string]any{"event_id": eventID, "event_type": "im.message.receive_v1", "token": "tok-f71", "app_id": "cli_wexam_f71"},
+			"event": map[string]any{
+				"sender": map[string]any{"sender_type": "user", "sender_id": map[string]any{"open_id": senderOpenID}},
+				"message": map[string]any{
+					"message_id": "om_" + eventID, "chat_id": "oc_f71", "chat_type": "group", "message_type": "text",
+					"mentions": mArr,
+					"content":  string(contentBytes),
+				},
+			},
+		}
+		return callAs(nil, http.MethodPost, "/api/integrations/feishu/events", env)
+	}
+	totalTopics := func() int {
+		all, _ := store.ListCollabTopics("")
+		return len(all)
+	}
+	stdMentions := []mentionSpec{
+		{Key: "@_user_1", Name: "Webuddy", OpenID: "ou_webuddy"},
+		{Key: "@_user_2", Name: "林溪", OpenID: "ou_linxi"},
+		{Key: "@_user_3", Name: "苏宁", OpenID: "ou_suning"},
+	}
+	mentionsFor := func(text string) []mentionSpec {
+		var out []mentionSpec
+		for _, m := range stdMentions {
+			if strings.Contains(text, m.Key) {
+				out = append(out, m)
+			}
+		}
+		return out
+	}
+
+	// ---- P0-1: 审核/审核人/复核请/复核交给/多动作连写均必须保留复核人；普通需求短语不误判；未绑定同名账号必须拦截 ----
+	t.Run("P0_1_AuditLabelRoleFirstProseAndUnboundSameName", func(t *testing.T) {
+		positiveCases := []struct {
+			id   string
+			text string
+		}{
+			{"audit_at", "@_user_1 #WEXAM 断点续学。\n执行：林溪，审核：@_user_3 ，签收：周悦。"},
+			{"audit_name", "@_user_1 #WEXAM 断点续学。\n执行：林溪，审核：苏宁，我签收。"},
+			{"audit_label", "@_user_1 #WEXAM 断点续学。\n执行：林溪，审核人：苏宁，签收：周悦。"},
+			{"audit_multiline", "@_user_1 #WEXAM 断点续学。\n执行：林溪\n审核：苏宁\n验收标准：不重复发星。"},
+			{"role_first_hand", "@_user_1 #WEXAM 断点续学。\n交给林溪开发，复核交给苏宁，我签收。"},
+			{"role_first_please", "@_user_1 #WEXAM 断点续学。\n请林溪执行，复核请@_user_3 ，我签收。"},
+			{"space_clauses", "@_user_1 #WEXAM 断点续学。\n请@_user_2 执行 @_user_3 复核 我签收。"},
+			{"conj_please", "@_user_1 #WEXAM 断点续学。\n请@_user_2 执行并请@_user_3 复核，我签收。"},
+			{"after_hand", "@_user_1 #WEXAM 断点续学。\n请@_user_2 执行后交给@_user_3 复核，我签收。"},
+		}
+		for _, tc := range positiveCases {
+			w := postFeishu("ou_zhouyue", "ev_f71_pos_"+tc.id, tc.text, mentionsFor(tc.text))
+			var out map[string]any
+			_ = json.Unmarshal(w.Body.Bytes(), &out)
+			if out["action"] != "created_topic" {
+				t.Fatalf("[%s] expected created_topic, got %s", tc.id, w.Body.String())
+			}
+			tid := fmt.Sprint(out["topicId"])
+			tp, ok, _ := store.GetCollabTopic(tid)
+			if !ok {
+				t.Fatalf("[%s] topic missing: %s", tc.id, tid)
+			}
+			if tp.AssigneeUserID != linxi.ID || tp.ReviewerUserID != suning.ID || tp.SignerUserID != zhouyue.ID {
+				t.Fatalf("P0-1 REPRODUCED [%s]: expected assignee=%d reviewer=%d signer=%d, got assignee=%d(%s) reviewer=%d(%s) signer=%d(%s)",
+					tc.id, linxi.ID, suning.ID, zhouyue.ID,
+					tp.AssigneeUserID, tp.AssigneeName, tp.ReviewerUserID, tp.ReviewerName, tp.SignerUserID, tp.SignerName)
+			}
+		}
+
+		// P1-4: Ordinary feature sentences mentioning 审核/复核 MUST NOT be rejected as unknown person!
+		proseCases := []struct {
+			id   string
+			text string
+		}{
+			{"prose_audit_status", "@_user_1 #WEXAM 添加答案审核状态。"},
+			{"prose_self_review", "@_user_1 #WEXAM 答题结束后，用户可自行复核答案。"},
+			{"prose_teacher_audit", "@_user_1 #WEXAM 学生查看老师审核后的答案。"},
+		}
+		for _, tc := range proseCases {
+			before := totalTopics()
+			w := postFeishu("ou_zhouyue", "ev_f71_prose_"+tc.id, tc.text, mentionsFor(tc.text))
+			var out map[string]any
+			_ = json.Unmarshal(w.Body.Bytes(), &out)
+			if out["action"] != "created_topic" || totalTopics() != before+1 {
+				t.Fatalf("P1-4 REPRODUCED [%s]: ordinary requirement falsely rejected: %s", tc.id, w.Body.String())
+			}
+			tp, _, _ := store.GetCollabTopic(fmt.Sprint(out["topicId"]))
+			if tp.ReviewerUserID != 0 {
+				t.Fatalf("P1-4 [%s]: ordinary requirement must not assign reviewer, got %d", tc.id, tp.ReviewerUserID)
+			}
+		}
+
+		// Negative controls: explicit unknown reviewer / multi-person MUST STILL be rejected (invalid_role).
+		rejectCases := []struct {
+			id   string
+			text string
+		}{
+			{"unknown_lead", "@_user_1 #WEXAM 断点续学。\n请林溪执行，交由王小明复核。"},
+			{"unknown_bare", "@_user_1 #WEXAM 断点续学。\n请林溪执行，王小明复核，我签收。"},
+			{"unknown_role_first", "@_user_1 #WEXAM 断点续学。\n请林溪执行，审核：王小明，我签收。"},
+			{"multi_and_mention", "@_user_1 #WEXAM 断点续学。\n请林溪执行，@_user_3 和周悦复核。"},
+		}
+		for _, tc := range rejectCases {
+			before := totalTopics()
+			w := postFeishu("ou_zhouyue", "ev_f71_rej_"+tc.id, tc.text, mentionsFor(tc.text))
+			var out map[string]any
+			_ = json.Unmarshal(w.Body.Bytes(), &out)
+			if out["action"] != "invalid_role" || totalTopics() != before {
+				t.Fatalf("negative control [%s] must reject with invalid_role (countDelta=0), got %s", tc.id, w.Body.String())
+			}
+		}
+
+		// P1-5: Unbound Feishu open_id whose display name matches an ALREADY-BOUND member ("苏宁") MUST NOT bind to existing suning!
+		beforeUnbound := totalTopics()
+		wUnboundSame := postFeishu("ou_zhouyue", "ev_f71_unbound_same", "@_user_1 #WEXAM 断点续学。\n执行：林溪，复核：@_user_3 ，签收：周悦。", []mentionSpec{
+			{Key: "@_user_1", Name: "Webuddy", OpenID: "ou_webuddy"},
+			{Key: "@_user_3", Name: "苏宁", OpenID: "ou_other_staff"},
+		})
+		var outUnbound map[string]any
+		_ = json.Unmarshal(wUnboundSame.Body.Bytes(), &outUnbound)
+		if outUnbound["action"] != "invalid_role" || totalTopics() != beforeUnbound {
+			t.Fatalf("P1-5 REPRODUCED: unbound open_id with same display name as bound member was assigned instead of rejected: %s", wUnboundSame.Body.String())
+		}
+		// Control: bound ou_suning with mismatched display name "林溪" STILL resolves to suning!
+		wBoundAlias := postFeishu("ou_zhouyue", "ev_f71_bound_alias", "@_user_1 #WEXAM 断点续学。\n执行：林溪，复核：@_user_3 ，签收：周悦。", []mentionSpec{
+			{Key: "@_user_1", Name: "Webuddy", OpenID: "ou_webuddy"},
+			{Key: "@_user_3", Name: "林溪", OpenID: "ou_suning"},
+		})
+		var outAlias map[string]any
+		_ = json.Unmarshal(wBoundAlias.Body.Bytes(), &outAlias)
+		if outAlias["action"] != "created_topic" {
+			t.Fatalf("bound open_id alias control expected created_topic, got %s", wBoundAlias.Body.String())
+		}
+		tpAlias, _, _ := store.GetCollabTopic(fmt.Sprint(outAlias["topicId"]))
+		if tpAlias.ReviewerUserID != suning.ID {
+			t.Fatalf("bound open_id alias control expected reviewer=%d, got %d", suning.ID, tpAlias.ReviewerUserID)
+		}
+	})
+
+	// ---- P0-2 & reply P2s: Punctuation-attached short ID, title-contains-shortID, own issue key, pure number ----
+	t.Run("P0_2_ReplyPunctuationTitleOwnIssueAndRealNumber", func(t *testing.T) {
+		createWithQuestion := func(projID, title, question, reqID string) (string, string) {
+			wWR := callAs(ckZhou, http.MethodPost, "/api/collab/work-requests", map[string]any{
+				"requestId": reqID, "projectId": projID, "title": title, "description": title,
+				"assigneeUserId": linxi.ID, "signerUserId": zhouyue.ID,
+			})
+			var wr struct {
+				TopicID  string `json:"topicId"`
+				IssueKey string `json:"issueKey"`
+			}
+			_ = json.Unmarshal(wWR.Body.Bytes(), &wr)
+			_ = callAs(ckLin, http.MethodPost, "/api/collab/topics/"+wr.TopicID+"/loop-events", map[string]any{
+				"eventId": "ev-q-" + reqID, "kind": "question", "source": "loop", "status": "waiting_human",
+				"round": 1, "tool": "codex", "questionId": "q-" + reqID, "question": question, "assignee": zhouyue.ChineseName,
+			})
+			return wr.TopicID, wr.IssueKey
+		}
+
+		wexamTID, _ := createWithQuestion(wexamProj.ID, "学生错题重新练习，答对奖励多少星？", "每道题奖励多少颗星？", "wr-f71-wexam")
+		wexamShort := feishuShortID(wexamTID)
+		otherTID, otherIssueKey := createWithQuestion(otherProj.ID, "年度经营报表参考任务 "+wexamShort, "年度经营报表采用什么金额单位？", "wr-f71-other")
+		otherShort := feishuShortID(otherTID)
+		botMent := []mentionSpec{{Key: "@_user_1", Name: "Webuddy", OpenID: "ou_webuddy"}}
+
+		// All 4 cross-project variants MUST return reply_error and leave OTHER untouched!
+		crossCases := []struct {
+			id   string
+			text string
+		}{
+			{"q_colon", fmt.Sprintf("@_user_1 #OTHER 回复 %s：每题奖励两颗星", wexamShort)},
+			{"q_colon_space", fmt.Sprintf("@_user_1 #OTHER 回复 %s： 每题奖励两颗星", wexamShort)},
+			{"q_comma", fmt.Sprintf("@_user_1 #OTHER 回复 %s，每题奖励两颗星", wexamShort)},
+			{"q_title_collision", fmt.Sprintf("@_user_1 #OTHER 回复 %s 每题奖励两颗星", wexamShort)},
+		}
+		for _, tc := range crossCases {
+			w := postFeishu("ou_zhouyue", "ev_f71_"+tc.id, tc.text, botMent)
+			if !strings.Contains(w.Body.String(), "reply_error") {
+				t.Fatalf("P0-2 REPRODUCED [%s]: cross-project reply was NOT blocked: %s", tc.id, w.Body.String())
+			}
+			if cmds, _ := store.ListCollabCommandsByFilter(otherTID, nil, "reply", 0, 10); len(cmds) != 0 {
+				t.Fatalf("P0-2 REPRODUCED [%s]: OTHER received unexpected pending commands: %+v", tc.id, cmds)
+			}
+		}
+
+		// P2: Own short ID with Chinese colon MUST strip the ID+colon from the recorded answer!
+		wLocalColon := postFeishu("ou_zhouyue", "ev_f71_localcolon", fmt.Sprintf("@_user_1 #OTHER 回复 %s：统一使用万元", otherShort), botMent)
+		if !strings.Contains(wLocalColon.Body.String(), "replied_question") {
+			t.Fatalf("q-localcolon expected replied_question, got %s", wLocalColon.Body.String())
+		}
+		otherEntries, _ := store.ListCollabEntries(otherTID)
+		foundCleanAnswer := false
+		for _, e := range otherEntries {
+			if strings.Contains(e.BodyMarkdown, "统一使用万元") {
+				if strings.Contains(e.BodyMarkdown, otherShort) {
+					t.Fatalf("P2 REPRODUCED [q-localcolon]: answer retained short ID prefix: %q", e.BodyMarkdown)
+				}
+				foundCleanAnswer = true
+			}
+		}
+		if !foundCleanAnswer {
+			t.Fatalf("q-localcolon expected clean answer '统一使用万元' in entries")
+		}
+
+		// Create fresh OTHER open question to test own IssueKey ("OTHER-1") and pure number ("100000 元").
+		// First resolve previous OTHER topic so only 1 open question exists in OTHER.
+		if tp, ok, _ := store.GetCollabTopic(otherTID); ok {
+			tp.Status = "resolved"
+			_, _ = store.UpdateCollabTopic(tp)
+		}
+		otherTID2, otherIssueKey2 := createWithQuestion(otherProj.ID, "第二份年度报表", "报表金额单位？", "wr-f71-other2")
+		if otherIssueKey2 == "" {
+			otherIssueKey2 = otherIssueKey
+		}
+		wOwnIssue := postFeishu("ou_zhouyue", "ev_f71_ownissue", fmt.Sprintf("@_user_1 #OTHER 回复 %s 统一使用万元", otherIssueKey2), botMent)
+		if !strings.Contains(wOwnIssue.Body.String(), "replied_question") {
+			t.Fatalf("P2 REPRODUCED [q-ownissue]: replying with own issue key %s failed: %s", otherIssueKey2, wOwnIssue.Body.String())
+		}
+		if tp, ok, _ := store.GetCollabTopic(otherTID2); ok {
+			tp.Status = "resolved"
+			_, _ = store.UpdateCollabTopic(tp)
+		}
+		_, _ = createWithQuestion(otherProj.ID, "预算上限确认", "预算上限是多少？", "wr-f71-other3")
+		wRealNum := postFeishu("ou_zhouyue", "ev_f71_realnum", "@_user_1 #OTHER 回复 100000 元", botMent)
+		if !strings.Contains(wRealNum.Body.String(), "replied_question") {
+			t.Fatalf("P2 REPRODUCED [q-realnum]: numeric answer '100000 元' was falsely rejected as task ID: %s", wRealNum.Body.String())
+		}
+	})
+
+	// ---- P1-1 / P1-2 / P2: Unpushed local commit, legacy zero-direct-link single file, exact checkout hint, incomplete WorkSummary ----
+	t.Run("P1_1_P1_2_UnpushedAndLegacyZeroDirectBlockSignoff", func(t *testing.T) {
+		// Case A: stale45 / private45 — Companion committed locally (omittedFilesCommittedInHead=true)
+		// but omittedFilesPublishedOnRemote=false -> MUST be artifactsComplete=false, 422 on review & signoff,
+		// and WorkSummary must switch reviewer primaryAction to "退回补齐" without "approve_review"!
+		wWRStale := callAs(ckZhou, http.MethodPost, "/api/collab/work-requests", map[string]any{
+			"requestId": "wr-f71-stale45", "projectId": wexamProj.ID, "title": "本地提交未推送",
+			"description": "验证未推送提交不能签收", "assigneeUserId": linxi.ID, "reviewerUserId": suning.ID, "signerUserId": zhouyue.ID,
+		})
+		var wrStale struct {
+			TopicID string `json:"topicId"`
+		}
+		_ = json.Unmarshal(wWRStale.Body.Bytes(), &wrStale)
+		files45 := make([]map[string]any, 0, 45)
+		for i := 1; i <= 45; i++ {
+			item := map[string]any{"path": fmt.Sprintf("zextra/sample-%02d.txt", i), "change": "added", "sizeBytes": 128}
+			if i <= 40 {
+				item["url"] = fmt.Sprintf("/api/collab/topics/%s/sources/s_%02d/raw", wrStale.TopicID, i)
+			}
+			files45 = append(files45, item)
+		}
+		wEvStale := callAs(ckLin, http.MethodPost, "/api/collab/topics/"+wrStale.TopicID+"/loop-events", map[string]any{
+			"eventId": "ev-f71-stale45", "kind": "outcome", "source": "loop", "status": "review",
+			"round": 1, "tool": "codex", "branch": "feat/wexam", "headCommit": "c1158c3c762c9db0ae0bf09f4011257d718b79c9",
+			"summary": "45 文件本地提交", "files": files45, "checks": []map[string]any{{"name": "verify", "status": "passed"}},
+			"artifactProofChecked":          true,
+			"omittedFilesCommittedInHead":   true,
+			"omittedFilesPublishedOnRemote": false,
+			"artifactCompletenessReason":    "unpushed_commit",
+			"unretrievableArtifacts":        []string{"zextra/sample-41.txt", "zextra/sample-45.txt"},
+		})
+		var evStaleOut map[string]any
+		_ = json.Unmarshal(wEvStale.Body.Bytes(), &evStaleOut)
+		candStale, _ := evStaleOut["candidate"].(map[string]any)
+		if candStale["artifactsComplete"] != false {
+			t.Fatalf("P1-1 REPRODUCED [stale45]: expected artifactsComplete=false, got %v", candStale)
+		}
+		wRevStale := callAs(ckSu, http.MethodPost, "/api/collab/topics/"+wrStale.TopicID+"/reviews", map[string]any{
+			"requestId": "rev-f71-stale45", "candidateId": fmt.Sprint(candStale["id"]), "decision": "approved",
+		})
+		if wRevStale.Code != http.StatusUnprocessableEntity {
+			t.Fatalf("P1-1 REPRODUCED [stale45]: review expected 422, got %d %s", wRevStale.Code, wRevStale.Body.String())
+		}
+		// Check WorkSummary for reviewer SuNing: primaryAction should be "退回补齐" and NOT include "approve_review"
+		wDetSu := callAs(ckSu, http.MethodGet, "/api/collab/topics/"+wrStale.TopicID, nil)
+		var detSu struct {
+			WorkSummary struct {
+				PrimaryAction       string   `json:"primaryAction"`
+				AllowedActions      []string `json:"allowedActions"`
+				ArtifactsIncomplete bool     `json:"artifactsIncomplete"`
+			} `json:"workSummary"`
+		}
+		_ = json.Unmarshal(wDetSu.Body.Bytes(), &detSu)
+		hasApprove := false
+		for _, a := range detSu.WorkSummary.AllowedActions {
+			if a == "approve_review" {
+				hasApprove = true
+			}
+		}
+		if !detSu.WorkSummary.ArtifactsIncomplete || detSu.WorkSummary.PrimaryAction != "退回补齐" || hasApprove {
+			t.Fatalf("P2 REPRODUCED [incomplete UI action]: expected primaryAction=退回补齐 without approve_review, got %+v", detSu.WorkSummary)
+		}
+
+		// Case B: old-single — Legacy 9360d8bf Companion delivers 1 oversized (4.25 MiB) untracked file with 0 direct URLs,
+		// NO artifactProofChecked / omittedFilesCommittedInHead fields -> MUST be artifactsComplete=false and 422!
+		wWROld := callAs(ckZhou, http.MethodPost, "/api/collab/work-requests", map[string]any{
+			"requestId": "wr-f71-oldsingle", "projectId": wexamProj.ID, "title": "旧端单大文件",
+			"description": "旧端单文件零直链", "assigneeUserId": linxi.ID, "reviewerUserId": suning.ID, "signerUserId": zhouyue.ID,
+		})
+		var wrOld struct {
+			TopicID string `json:"topicId"`
+		}
+		_ = json.Unmarshal(wWROld.Body.Bytes(), &wrOld)
+		wEvOld := callAs(ckLin, http.MethodPost, "/api/collab/topics/"+wrOld.TopicID+"/loop-events", map[string]any{
+			"eventId": "ev-f71-oldsingle", "kind": "outcome", "source": "loop", "status": "review",
+			"round": 1, "tool": "codex", "branch": "feat/wexam", "headCommit": "8c1c83e9b04ef7a4fd9336f806f7f55c41c28f91",
+			"summary": "单大文件交付", "files": []map[string]any{{"path": "zextra/z-large.dat", "change": "added", "sizeBytes": 4456448}},
+			"checks": []map[string]any{{"name": "verify", "status": "passed"}},
+		})
+		var evOldOut map[string]any
+		_ = json.Unmarshal(wEvOld.Body.Bytes(), &evOldOut)
+		candOld, _ := evOldOut["candidate"].(map[string]any)
+		if candOld["artifactsComplete"] != false {
+			t.Fatalf("P1-2 REPRODUCED [old-single]: legacy 0/1 oversized file was marked artifactsComplete=%v", candOld["artifactsComplete"])
+		}
+		wRevOld := callAs(ckSu, http.MethodPost, "/api/collab/topics/"+wrOld.TopicID+"/reviews", map[string]any{
+			"requestId": "rev-f71-oldsingle", "candidateId": fmt.Sprint(candOld["id"]), "decision": "approved",
+		})
+		if wRevOld.Code != http.StatusUnprocessableEntity {
+			t.Fatalf("P1-2 REPRODUCED [old-single]: review expected 422, got %d %s", wRevOld.Code, wRevOld.Body.String())
+		}
+		if strings.Contains(wRevOld.Body.String(), "未提交到 Git") {
+			t.Fatalf("P2 [old-single/old-published]: legacy companion error should ask to upgrade Companion, not claim uncommitted: %s", wRevOld.Body.String())
+		}
+
+		// Case C: advanced45 / published45 — exact commit checkout in gitFetchHint (NOT `# short` comment!)
+		wWRPub := callAs(ckZhou, http.MethodPost, "/api/collab/work-requests", map[string]any{
+			"requestId": "wr-f71-pub45", "projectId": wexamProj.ID, "title": "已推送完整交付",
+			"description": "验证精确提交检出提示", "assigneeUserId": linxi.ID, "reviewerUserId": suning.ID, "signerUserId": zhouyue.ID,
+		})
+		var wrPub struct {
+			TopicID string `json:"topicId"`
+		}
+		_ = json.Unmarshal(wWRPub.Body.Bytes(), &wrPub)
+		fullSHA := "e306e1005139b68dc8b353eb77f31e1f9851ce70"
+		wEvPub := callAs(ckLin, http.MethodPost, "/api/collab/topics/"+wrPub.TopicID+"/loop-events", map[string]any{
+			"eventId": "ev-f71-pub45", "kind": "outcome", "source": "loop", "status": "review",
+			"round": 1, "tool": "codex", "branch": "feat/browser-guard", "headCommit": fullSHA,
+			"summary": "45 文件已推送", "files": files45, "checks": []map[string]any{{"name": "verify", "status": "passed"}},
+			"artifactProofChecked":          true,
+			"omittedFilesCommittedInHead":   true,
+			"omittedFilesPublishedOnRemote": true,
+		})
+		var evPubOut map[string]any
+		_ = json.Unmarshal(wEvPub.Body.Bytes(), &evPubOut)
+		candPub, _ := evPubOut["candidate"].(map[string]any)
+		hint := fmt.Sprint(candPub["gitFetchHint"])
+		if !strings.Contains(hint, "git checkout "+fullSHA) || strings.Contains(hint, "# ") {
+			t.Fatalf("P2 REPRODUCED [advanced45]: gitFetchHint must checkout exact commit SHA instead of branch # comment, got %q", hint)
 		}
 	})
 }

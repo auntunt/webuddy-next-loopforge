@@ -162,9 +162,11 @@ type CollabWorkSummary struct {
 	OpenQuestion     *domain.CollabBlockingQuestion `json:"openQuestion,omitempty"`
 	LatestReturnNote    string                   `json:"latestReturnNote,omitempty"`
 	LatestReturnBy      string                   `json:"latestReturnBy,omitempty"`
-	LateFeedbackCount   int                      `json:"lateFeedbackCount,omitempty"`
-	PendingLateFeedback []CollabLateFeedbackItem `json:"pendingLateFeedback,omitempty"`
-	ProgressPct         int                      `json:"progressPct"`
+	LateFeedbackCount      int                      `json:"lateFeedbackCount,omitempty"`
+	PendingLateFeedback    []CollabLateFeedbackItem `json:"pendingLateFeedback,omitempty"`
+	ArtifactsIncomplete    bool                     `json:"artifactsIncomplete,omitempty"`
+	UnretrievableArtifacts []string                 `json:"unretrievableArtifacts,omitempty"`
+	ProgressPct            int                      `json:"progressPct"`
 }
 
 func pendingLateFeedbackEntries(
@@ -799,6 +801,26 @@ func (h *collabHandlers) buildCollabWorkSummary(
 	pendingLate := pendingLateFeedbackEntries(entries, allTopicCmds, topicResolved)
 	s.PendingLateFeedback = pendingLate
 	s.LateFeedbackCount = len(pendingLate)
+	artifactsIncomplete := sheet.CurrentCandidate != nil &&
+		sheet.CurrentCandidate.SourceKind == "loop_verified" &&
+		sheet.CurrentCandidate.ArtifactsOmittedCount > 0 &&
+		!sheet.CurrentCandidate.ArtifactsComplete
+	if !artifactsIncomplete && sheet.CurrentCandidate != nil &&
+		sheet.CurrentCandidate.SourceKind == "loop_verified" &&
+		sheet.CurrentCandidate.ArtifactsOmittedCount > 0 &&
+		sheet.CurrentCandidate.PatchDownloadURL == "" &&
+		sheet.CurrentCandidate.OmittedFilesCommittedInHead &&
+		strings.TrimSpace(sheet.CurrentCandidate.HeadCommit) != "" {
+		if checked, present := verifyCommitExistsInBoundLocalRepo(h.repo, t, nonEmptyStr(strings.TrimSpace(sheet.CurrentCandidate.RepositoryID), strings.TrimSpace(t.RepositoryID)), strings.TrimSpace(sheet.CurrentCandidate.RepoOrigin), strings.TrimSpace(sheet.CurrentCandidate.HeadCommit)); checked && !present {
+			artifactsIncomplete = true
+		}
+	}
+	if artifactsIncomplete {
+		s.ArtifactsIncomplete = true
+		if len(sheet.CurrentCandidate.UnretrievableArtifacts) > 0 {
+			s.UnretrievableArtifacts = append([]string(nil), sheet.CurrentCandidate.UnretrievableArtifacts...)
+		}
+	}
 
 	// Canonical state machine — produces ONE unambiguous state for the current round.
 	candReady := sheet.CurrentCandidate != nil &&
@@ -896,9 +918,15 @@ func (h *collabHandlers) buildCollabWorkSummary(
 			}
 		}
 		if s.ForMe {
-			s.Headline = fmt.Sprintf("%s 待你复核%s", verLbl, rowHint)
-			s.PrimaryAction = "复核通过"
-			s.AllowedActions = append(s.AllowedActions, "approve_review", "return_rework")
+			if artifactsIncomplete {
+				s.Headline = fmt.Sprintf("%s 交付文件不完整，需退回补齐", verLbl)
+				s.PrimaryAction = "退回补齐"
+				s.AllowedActions = append(s.AllowedActions, "return_rework")
+			} else {
+				s.Headline = fmt.Sprintf("%s 待你复核%s", verLbl, rowHint)
+				s.PrimaryAction = "复核通过"
+				s.AllowedActions = append(s.AllowedActions, "approve_review", "return_rework")
+			}
 		} else {
 			s.Headline = fmt.Sprintf("等 %s 复核 %s%s", s.NextActor, verLbl, rowHint)
 			s.PrimaryAction = "查看结果"
@@ -945,14 +973,20 @@ func (h *collabHandlers) buildCollabWorkSummary(
 		}
 		s.ForMe = isSigner
 		if s.ForMe {
-			if sheet.DeliveryStage == "awaiting_target_env" && sheet.CurrentCandidate.LatestStage == domain.AcceptanceStageBusinessAccepted {
-				s.PrimaryAction = "确认目标环境"
-			} else if s.LateFeedbackCount > 0 {
-				s.PrimaryAction = "处理补充意见并签收"
+			if artifactsIncomplete {
+				s.Headline = fmt.Sprintf("%s 交付文件不完整，需退回补齐", verLbl)
+				s.PrimaryAction = "退回补齐"
+				s.AllowedActions = append(s.AllowedActions, "return_rework")
 			} else {
-				s.PrimaryAction = "签收 " + verLbl
+				if sheet.DeliveryStage == "awaiting_target_env" && sheet.CurrentCandidate.LatestStage == domain.AcceptanceStageBusinessAccepted {
+					s.PrimaryAction = "确认目标环境"
+				} else if s.LateFeedbackCount > 0 {
+					s.PrimaryAction = "处理补充意见并签收"
+				} else {
+					s.PrimaryAction = "签收 " + verLbl
+				}
+				s.AllowedActions = append(s.AllowedActions, "accept_delivery", "return_rework")
 			}
-			s.AllowedActions = append(s.AllowedActions, "accept_delivery", "return_rework")
 		} else {
 			s.PrimaryAction = "查看结果"
 		}
