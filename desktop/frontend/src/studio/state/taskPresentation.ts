@@ -208,7 +208,22 @@ export function taskPresentation(
     if (ptyExitedAndLatest && pty) {
       return pty.exitCode ? '没有完成' : '已停止';
     }
-    if (['queued', 'running', 'verifying'].includes(latestRunStatus)) return '正在做';
+    const candForRun = detail?.deliverySheet?.currentCandidate;
+    const latestRunSupersededByDelivery = Boolean(
+      candForRun &&
+        detail?.deliverySheet?.deliveryStage !== 'returned' &&
+        candForRun.verificationStatus !== 'failed' &&
+        (candForRun.round ?? 0) >= latestRunRound &&
+        !pendingContinue &&
+        !pendingReply &&
+        (detail?.deliverySheet?.deliveryStage === 'tech_ready' ||
+          detail?.deliverySheet?.deliveryStage === 'business_accepted' ||
+          candForRun.verificationStatus === 'passed' ||
+          ['waiting_review', 'waiting_signoff', 'completed'].includes(detail?.workSummary?.state || '')),
+    );
+    if (['queued', 'running', 'verifying'].includes(latestRunStatus) && !latestRunSupersededByDelivery) {
+      return '正在做';
+    }
     if (live === '没有完成' || live === '已停止') return live;
     if (state === '待修改' && outcome?.status !== 'waiting_input') return '没有完成';
     if (loop && Date.parse(loop.updatedAt ?? '') > time) {

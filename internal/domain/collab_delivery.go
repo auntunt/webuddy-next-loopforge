@@ -94,6 +94,7 @@ type DeliveryCandidate struct {
 	OmittedFilesPublishedOnRemote bool               `json:"omittedFilesPublishedOnRemote,omitempty"`
 	PublishedRef                  string             `json:"publishedRef,omitempty"`
 	ArtifactCompletenessReason    string             `json:"artifactCompletenessReason,omitempty"`
+	RemoteArtifactPaths           []string           `json:"remoteArtifactPaths,omitempty"`
 	UnretrievableArtifacts        []string           `json:"unretrievableArtifacts,omitempty"`
 	PatchDownloadURL            string             `json:"patchDownloadUrl,omitempty"`
 	GitFetchHint             string             `json:"gitFetchHint,omitempty"`

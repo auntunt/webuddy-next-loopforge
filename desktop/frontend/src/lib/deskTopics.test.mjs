@@ -834,3 +834,95 @@ test('WExam P2 (964fdf09 ownok): stale same-round claimed command must not keep 
   const pres = taskPresentation(topic, detailV1, null, undefined, staleLoop);
   assert.equal(pres.displayLabel, '等你确认', 'P2 REPRODUCED [ownok]: stale round-1 claimed command must not keep 正在做 alongside V1');
 });
+
+test('WExam P2 (7edc7241 ownok5 mixed-direct): torn snapshot with stale running latestRun + delivered round-1 V1 must show 等你确认, while genuine round-2 running still shows 正在做', () => {
+  const topic = {
+    id: 'ct_ownok5_7edc',
+    projectId: 'proj-wexam',
+    slug: 'ownok5',
+    title: '断点续学',
+    status: 'active',
+    activeRound: 1,
+    docMarkdown: '实现断点续学',
+    signerName: '林溪',
+    createdAt: '2026-12-22T01:00:00Z',
+    updatedAt: '2026-12-22T01:05:00Z',
+  };
+  const v1Candidate = {
+    id: 'dc_ownok5_v1',
+    round: 1,
+    versionLabel: 'V1',
+    commitOrRef: 'abc123',
+    targetEnv: 'local_sample',
+    verificationStatus: 'passed',
+    evidenceComplete: true,
+    createdAt: '2026-12-22T01:00:05Z',
+    isCurrent: true,
+    receipts: [],
+    autoTestRuns: [],
+  };
+  // Torn snapshot (native/mixed.json Group E): fetchCollabTopic returned running latestRun (round 1),
+  // then fetchDeliverySheet returned V1 passed (round 1).
+  const tornDetail = {
+    topic,
+    sources: [],
+    entries: [],
+    commands: [{ id: 'cmd_r1', kind: 'start', status: 'applied', round: 1 }],
+    latestRun: {
+      id: 'run_r1',
+      round: 1,
+      status: 'running',
+      verdict: 'running',
+      createdAt: '2026-12-22T01:00:01Z',
+      updatedAt: '2026-12-22T01:00:02Z',
+    },
+    deliverySheet: {
+      topic: { id: topic.id, projectId: topic.projectId, title: topic.title, status: 'active', updatedAt: topic.updatedAt },
+      deliveryStage: 'tech_ready',
+      currentCandidateId: v1Candidate.id,
+      currentCandidate: v1Candidate,
+      candidates: [v1Candidate],
+      acceptanceReceipts: [],
+      linkedAutoTestRuns: [],
+      nextGap: '样例通过，可验收',
+      generatedAt: '2026-12-22T01:00:05Z',
+    },
+    workSummary: {
+      state: 'waiting_signoff',
+      stateLabel: '待林溪签收',
+      nextActor: '林溪',
+      signerName: '林溪',
+      round: 1,
+      forMe: true,
+      allowedActions: ['accept_delivery', 'return_rework'],
+    },
+  };
+  const doneLoop = {
+    id: 'loop_r1',
+    topicId: topic.id,
+    round: 1,
+    attempt: 1,
+    maxAttempts: 3,
+    tool: 'claude',
+    status: 'done',
+    updatedAt: '2026-12-22T01:00:05Z',
+  };
+  const presTorn = taskPresentation(topic, tornDetail, null, undefined, doneLoop);
+  assert.equal(presTorn.displayLabel, '等你确认', 'P2 REPRODUCED [ownok5 mixed-direct]: stale round-1 running latestRun must not override delivered V1');
+
+  // Positive control: genuine round-2 rework running over round-1 V1 MUST still report 正在做!
+  const v2RunningDetail = {
+    ...tornDetail,
+    topic: { ...topic, activeRound: 2 },
+    latestRun: {
+      id: 'run_r2',
+      round: 2,
+      status: 'running',
+      verdict: 'running',
+      createdAt: '2026-12-22T01:02:00Z',
+      updatedAt: '2026-12-22T01:02:05Z',
+    },
+  };
+  const presV2Run = taskPresentation(v2RunningDetail.topic, v2RunningDetail, null, undefined, doneLoop);
+  assert.equal(presV2Run.displayLabel, '正在做', 'control: genuine round-2 running over V1 must remain 正在做');
+});

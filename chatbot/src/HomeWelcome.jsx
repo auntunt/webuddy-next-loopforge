@@ -251,6 +251,22 @@ function buildBusinessDigest(item) {
   const currentArts = Array.isArray(item?.artifacts) ? item.artifacts : [];
   const labels = disambiguateArtifactLabels(currentArts).map((x) => x.displayLabel).filter(Boolean);
   let whatDone = compactSummaryText(item?.evidenceSummary || item?.artifact?.diff?.summary || "", 150);
+  if (item?.artifactsIncomplete) {
+    const missingPaths = Array.isArray(item?.unretrievableArtifacts)
+      ? item.unretrievableArtifacts.filter(Boolean)
+      : [];
+    if (
+      !whatDone ||
+      /可按精确提交通过 Git 获取|验证证据齐全/.test(whatDone)
+    ) {
+      if (missingPaths.length > 0) {
+        const preview = missingPaths.slice(0, 4).join("、");
+        whatDone = `共享分支或文件不可用，缺少 ${missingPaths.length} 份文件（${preview}${missingPaths.length > 4 ? " 等" : ""}），请重新上传或推送后交付`;
+      } else {
+        whatDone = "交付文件不完整或共享分支已不可用，暂不能复核或签收，请先补齐文件后重新交付";
+      }
+    }
+  }
   if (!whatDone && labels.length > 0) {
     const previewNames = labels.slice(0, 3).join("、");
     whatDone = `已生成 ${labels.length} 份交付文件（${previewNames}${labels.length > 3 ? " 等" : ""}）`;
@@ -374,8 +390,11 @@ function HomeWorkCard({
   const isBusy = busyKey === item.topicId;
 
   const execLine = formatExecutionTargetLine(item);
-  const formattedHeadline = formatInboxHeadline(item);
+  let formattedHeadline = formatInboxHeadline(item);
   const rawTitle = String(item.title || "").trim();
+  if (canTakeover && rawTitle && formattedHeadline && formattedHeadline.includes(rawTitle)) {
+    formattedHeadline = `${item.requestedBy || "同事"}请你接手`;
+  }
   // Line 1 always anchors the concrete task title so signoff/review/bystander cards never blur together.
   const line1 = rawTitle || formattedHeadline || `${inboxCatLabels[item.category] || "协作"}`;
   const showHeadlineInLine2 = Boolean(formattedHeadline && rawTitle && formattedHeadline !== rawTitle);

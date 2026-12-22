@@ -4636,7 +4636,7 @@ function collabRenderProgress() {
         curDetail = collabUI.detail?.topic?.id === t.id ? collabUI.detail : curDetail;
         curTopic = curDetail.topic || curTopic;
       }
-      const extraText = String($('#ctFollow')?.elements?.text?.value || followUps[t.id]?.text || '').trim();
+      const extraText = collabCurrentFollowDraftText(t.id, candidate);
       const baseFeedback = byRule
         ? '请按最新团队规则重新验证并更新交付。'
         : '请按最新要求重新验证并更新交付。';
@@ -4652,11 +4652,7 @@ function collabRenderProgress() {
       const expRound = Number(candidate?.round || curTopic?.activeRound || 0);
       if (expRound > 0) payload.expectedRound = expRound;
       const res = await collabPost(t.id, '/follow-up', payload);
-      if (followUps[t.id]) {
-        delete followUps[t.id];
-        collabPersist();
-      }
-      if ($('#ctFollow')?.elements?.text) $('#ctFollow').elements.text.value = '';
+      collabClearCurrentFollowDraft(t.id, candidate);
       collabIndicators(curTopic);
       fetch('http://127.0.0.1:17390/api/collab/commands/poll', {
         method:'POST', credentials:'omit', redirect:'error', signal:AbortSignal.timeout(1500),
@@ -4719,7 +4715,7 @@ function collabRenderProgress() {
         curDetail = collabUI.detail?.topic?.id === t.id ? collabUI.detail : curDetail;
         curTopic = curDetail.topic || curTopic;
       }
-      const extraText = String($('#ctFollow')?.elements?.text?.value || followUps[t.id]?.text || '').trim();
+      const extraText = collabCurrentFollowDraftText(t.id, candidate);
       const feedback = extraText || '请将待处理补充意见一并纳入下一轮修改';
       const payload = {
         feedback,
@@ -4732,11 +4728,7 @@ function collabRenderProgress() {
       const expRound = Number(candidate?.round || curTopic?.activeRound || 0);
       if (expRound > 0) payload.expectedRound = expRound;
       const res = await collabPost(t.id, '/follow-up', payload);
-      if (followUps[t.id]) {
-        delete followUps[t.id];
-        collabPersist();
-      }
-      if ($('#ctFollow')?.elements?.text) $('#ctFollow').elements.text.value = '';
+      collabClearCurrentFollowDraft(t.id, candidate);
       collabIndicators(curTopic);
       fetch('http://127.0.0.1:17390/api/collab/commands/poll', {
         method:'POST', credentials:'omit', redirect:'error', signal:AbortSignal.timeout(1500),
@@ -4900,6 +4892,24 @@ function collabIsFollowDraftStale(draft, candidate) {
   const dr = Number(draft.expectedRound || 0);
   const cr = Number(candidate.round || 0);
   return dr > 0 && cr > 0 && dr < cr;
+}
+function collabCurrentFollowDraftText(topicId, candidate) {
+  const draft = followUps[topicId];
+  if (collabIsFollowDraftStale(draft, candidate)) return '';
+  const form = $('#ctFollow');
+  if (form?.dataset?.staleDraft === '1') return '';
+  return String(form?.elements?.text?.value || draft?.text || '').trim();
+}
+function collabClearCurrentFollowDraft(topicId, candidate) {
+  const draft = followUps[topicId];
+  if (collabIsFollowDraftStale(draft, candidate)) return;
+  const form = $('#ctFollow');
+  if (form?.dataset?.staleDraft === '1') return;
+  if (followUps[topicId]) {
+    delete followUps[topicId];
+    collabPersist();
+  }
+  if (form?.elements?.text) form.elements.text.value = '';
 }
 function collabFollowDraftVersionLabel(draft, detail) {
   if (draft?.candidateLabel) return draft.candidateLabel;
@@ -5273,6 +5283,7 @@ function collabSyncFollowUpForm(t, progress) {
     const oldText = String(draft.text);
     if (form) {
       form.hidden = true;
+      if (form.dataset) form.dataset.staleDraft = '1';
       if (form.elements?.text && form.elements.text.value !== oldText) form.elements.text.value = oldText;
     }
     if (!notice) return;
@@ -5315,6 +5326,7 @@ function collabSyncFollowUpForm(t, progress) {
     }
     if (form) {
       form.hidden = true;
+      if (form.dataset) form.dataset.staleDraft = '1';
       if (form.elements?.text && form.elements.text.value !== oldText) form.elements.text.value = oldText;
     }
     if (!notice) return;
@@ -5357,6 +5369,7 @@ function collabSyncFollowUpForm(t, progress) {
     };
     return;
   }
+  if (form?.dataset) delete form.dataset.staleDraft;
   const curText = String(draft?.text ?? form?.elements?.text?.value ?? '');
   const hasCurText = curText.trim() !== '';
   if (draft?.previousDraft?.text && String(draft.previousDraft.text).trim() && notice) {

@@ -743,4 +743,65 @@ describe("HomeWelcome inline cards", () => {
     await userEvent.click(returnBtn);
     expect(onReturnRework).toHaveBeenCalledTimes(1);
   });
+
+  test("P2 (7edc7241 home-phone & drop-stale45): takeover card never repeats title 3 times and withdrawn card never claims Git fetchable", () => {
+    render(
+      <HomeWelcome
+        onOpenView={vi.fn()}
+        onAcceptTakeover={vi.fn()}
+        onReturnRework={vi.fn()}
+        collabInbox={{
+          needsAction: [
+            {
+              topicId: "ct_phone_takeover",
+              projectId: "proj-wexam",
+              projectName: "WExam",
+              issueKey: "WEXAM-1",
+              title: "AI自习室第一关支持断点续学",
+              headline: "周悦请你AI自习室第一关支持断点续学",
+              description: "AI自习室第一关支持断点续学。答完第2题退出，再进从第3题继续。",
+              requestedBy: "周悦",
+              category: "takeover_requested",
+              state: "waiting_takeover",
+              stateLabel: "等接手",
+              primaryAction: "接手并开始",
+              forMe: true,
+              allowedActions: ["accept_takeover"],
+            },
+            {
+              topicId: "ct_withdrawn_card",
+              projectId: "proj-intel",
+              projectName: "INTEL",
+              issueKey: "INTEL-10",
+              title: "共享分支撤回交付",
+              evidenceSummary: "V2 补推并附说明（验证证据齐全；先前未同步的 1 个文件已随提交 c6b966a3 推送至共享仓库，可按精确提交通过 Git 获取）",
+              category: "waiting_review",
+              state: "waiting_review",
+              stateLabel: "待苏宁复核",
+              versionLabel: "V2",
+              candidateId: "dc_w2",
+              primaryAction: "退回补齐",
+              artifactsIncomplete: true,
+              unretrievableArtifacts: ["zextra/z-large.dat"],
+              forMe: true,
+              allowedActions: ["return_rework"],
+            },
+          ],
+          running: [],
+          completed: [],
+          summary: { totalNeedsAction: 2, mineCount: 2 },
+        }}
+      />,
+    );
+
+    const tkCard = document.querySelector('[data-topic-id="ct_phone_takeover"]');
+    const titleCount = (tkCard?.textContent || "").split("AI自习室第一关支持断点续学").length - 1;
+    expect(titleCount).toBe(1);
+    expect(tkCard?.querySelector(".home-work-line2")?.textContent || "").toContain("周悦请你接手");
+
+    const wdCard = document.querySelector('[data-topic-id="ct_withdrawn_card"]');
+    const wdDigest = wdCard?.querySelector('[data-business-digest="true"]')?.textContent || "";
+    expect(wdDigest).not.toContain("可按精确提交通过 Git 获取");
+    expect(wdDigest).toContain("zextra/z-large.dat");
+  });
 });

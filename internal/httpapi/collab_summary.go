@@ -817,8 +817,12 @@ func (h *collabHandlers) buildCollabWorkSummary(
 	}
 	if artifactsIncomplete {
 		s.ArtifactsIncomplete = true
-		if len(sheet.CurrentCandidate.UnretrievableArtifacts) > 0 {
-			s.UnretrievableArtifacts = append([]string(nil), sheet.CurrentCandidate.UnretrievableArtifacts...)
+		missingPaths := candidateRemoteDependentPaths(sheet.CurrentCandidate.DeliveryCandidate)
+		if len(missingPaths) > 0 {
+			s.UnretrievableArtifacts = append([]string(nil), missingPaths...)
+		}
+		if strings.Contains(s.EvidenceSummary, "可按精确提交通过 Git 获取") || strings.Contains(s.EvidenceSummary, "验证证据齐全") {
+			s.EvidenceSummary = refreshWithdrawnEvidenceSummary(sheet.CurrentCandidate.DeliveryCandidate)
 		}
 	}
 
@@ -1010,7 +1014,7 @@ func (h *collabHandlers) buildCollabWorkSummary(
 		} else {
 			s.ForMe = canWrite && (openTR.AssigneeUserID == 0 || openTR.AssigneeUserID == actorUID || isOwnerOrAdmin)
 			if s.ForMe {
-				s.Headline = fmt.Sprintf("%s请你%s", nonEmptyStr(openTR.RequestedBy, "同事"), s.Title)
+				s.Headline = fmt.Sprintf("%s请你接手", nonEmptyStr(openTR.RequestedBy, "同事"))
 				s.PrimaryAction = "接手并开始"
 				s.AllowedActions = append(s.AllowedActions, "accept_takeover")
 			} else {

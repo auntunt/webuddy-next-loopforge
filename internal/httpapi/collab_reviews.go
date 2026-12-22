@@ -254,7 +254,7 @@ func (h *collabHandlers) recordReview(c *gin.Context) {
 					candCopy := cand
 					candCopy.ArtifactCompletenessReason = "unpushed_commit"
 					if len(candCopy.UnretrievableArtifacts) == 0 {
-						candCopy.UnretrievableArtifacts = omittedArtifactPaths(cand.Artifacts)
+						candCopy.UnretrievableArtifacts = candidateRemoteDependentPaths(cand)
 					}
 					return &deliveryError{
 						status:  422,

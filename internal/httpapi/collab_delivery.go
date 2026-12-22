@@ -390,7 +390,7 @@ func (h *collabHandlers) recordAcceptance(c *gin.Context) {
 						vCopy := v
 						vCopy.ArtifactCompletenessReason = "unpushed_commit"
 						if len(vCopy.UnretrievableArtifacts) == 0 {
-							vCopy.UnretrievableArtifacts = omittedArtifactPaths(v.Artifacts)
+							vCopy.UnretrievableArtifacts = candidateRemoteDependentPaths(v)
 						}
 						return &deliveryError{
 							status:  422,
@@ -832,8 +832,9 @@ func (h *collabHandlers) buildUnifiedDeliverySheet(t domain.CollabTopic, entries
 						v.ArtifactCompletenessReason = "unpushed_commit"
 						v.GitFetchHint = ""
 						if len(v.UnretrievableArtifacts) == 0 {
-							v.UnretrievableArtifacts = omittedArtifactPaths(v.Artifacts)
+							v.UnretrievableArtifacts = candidateRemoteDependentPaths(v.DeliveryCandidate)
 						}
+						v.EvidenceSummary = refreshWithdrawnEvidenceSummary(v.DeliveryCandidate)
 					}
 				}
 				v.NextRoundRules = h.nextRoundOrdinaryRules(t, v.DeliveryCandidate)
@@ -1456,6 +1457,46 @@ func omittedArtifactPaths(artifacts []domain.DeliveryArtifact) []string {
 		}
 	}
 	return out
+}
+
+func candidateRemoteDependentPaths(c domain.DeliveryCandidate) []string {
+	var out []string
+	out = appendUniqueFold(out, c.RemoteArtifactPaths...)
+	out = appendUniqueFold(out, c.UnretrievableArtifacts...)
+	out = appendUniqueFold(out, omittedArtifactPaths(c.Artifacts)...)
+	return out
+}
+
+func refreshWithdrawnEvidenceSummary(c domain.DeliveryCandidate) string {
+	base := strings.TrimSpace(c.EvidenceSummary)
+	for _, marker := range []string{
+		"（验证证据齐全；",
+		"（已补推先前提交",
+		"（交付文件尚未同步到共享仓库",
+		"（交付文件不完整",
+	} {
+		if idx := strings.Index(base, marker); idx >= 0 {
+			base = strings.TrimSpace(base[:idx])
+		}
+	}
+	missing := candidateRemoteDependentPaths(c)
+	count := len(missing)
+	if count == 0 {
+		count = max(1, c.ArtifactsOmittedCount)
+	}
+	warn := fmt.Sprintf("共享仓库分支或提交已不可用，无法通过 Git 取回这 %d 份文件", count)
+	if len(missing) > 0 {
+		preview := missing
+		if len(preview) > 6 {
+			preview = append(append([]string(nil), preview[:6]...), fmt.Sprintf("等 %d 项", len(missing)))
+		}
+		warn += "（" + strings.Join(preview, "、") + "）"
+	}
+	warn += "；请重新推送提交或补传文件后重新交付"
+	if base == "" {
+		return warn
+	}
+	return base + "（" + warn + "）"
 }
 
 // verifyCommitExistsInBoundLocalRepo performs a read-only check against a locally reachable

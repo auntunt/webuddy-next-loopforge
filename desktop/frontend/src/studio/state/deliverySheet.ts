@@ -20,10 +20,33 @@ export const environments: Record<DeliveryEnv, string> = {
 const legacyBases = new Set<string>();
 
 export async function loadTaskDetail(base: string, id: string): Promise<CollabTopicDetail> {
-  const detail = await api.fetchCollabTopic(base, id);
+  let detail = await api.fetchCollabTopic(base, id);
   if (!legacyBases.has(base)) {
     try {
-      return { ...detail, deliverySheet: await api.fetchDeliverySheet(base, id) };
+      const sheet = await api.fetchDeliverySheet(base, id);
+      // Guard against torn snapshots when delivery lands between fetchCollabTopic and fetchDeliverySheet:
+      // if deliverySheet already has a delivered current-round candidate while detail.latestRun or
+      // workSummary still reports running/queued for that same round, immediately re-fetch detail once.
+      const cand = sheet?.currentCandidate;
+      const latestRunStatus = detail.latestRun?.status || detail.latestRun?.verdict || '';
+      const latestRunRound = detail.latestRun?.round ?? 0;
+      const wsState = detail.workSummary?.state || '';
+      const candRound = cand?.round ?? 0;
+      const tornRunningVsDelivered = Boolean(
+        cand &&
+          sheet.deliveryStage !== 'returned' &&
+          candRound >= latestRunRound &&
+          (['queued', 'queued_for_device', 'running', 'verifying'].includes(latestRunStatus) ||
+            ['running', 'queued', 'queued_for_device'].includes(wsState)),
+      );
+      if (tornRunningVsDelivered) {
+        try {
+          detail = await api.fetchCollabTopic(base, id);
+        } catch {
+          // Keep original detail if refresh fails; taskPresentation still reconciles safely.
+        }
+      }
+      return { ...detail, deliverySheet: sheet };
     } catch (error) {
       if (!(isCompanionHttpError(error) && error.routeMissing)) {
         return { ...detail, deliveryError: error instanceof Error ? error.message : String(error) };

@@ -84,10 +84,12 @@ export function CommandPalette({
   const cards = useTaskCards(topics, details ?? {});
   const states = new Map(cards.map((card) => [card.topic.id, card.stateLabel]));
   function topicBadge(t: CollabTopic, result?: CollabKBSearchItem) {
-    if (t.status === "resolved") return states.get(t.id);
-    if (result?.kind === "topic_draft") return "草稿";
+    const liveState = states.get(t.id);
+    if (t.status === "resolved") return liveState;
+    if (liveState && liveState !== "草稿" && liveState !== "讨论中") return liveState;
+    if (result?.kind === "topic_draft") return "文档草稿";
     const decided = details?.[t.id]?.entries.some((entry) => entry.stance === "decision");
-    if (t.status === "draft" && !decided) return "草稿";
+    if (t.status === "draft" && !decided) return "文档草稿";
     return result?.kind === "topic_doc" ? "共识" : "事项";
   }
   const rows = matching.map((t) => {

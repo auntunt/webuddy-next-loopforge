@@ -537,3 +537,95 @@ test('P1-3 & P2 (964fdf09 late78/reverify & conflict & incomplete): [data-reveri
   });
   assert.doesNotMatch(progInc.headline, /可验收/, 'P1-2 REPRODUCED [detail]: incomplete artifacts must never display 可验收');
 });
+
+test('P0-3 (7edc7241 stale-auto & stale-carry): [data-reverify] MUST NOT send or clear unconfirmed V1 follow-up draft, but DOES send it after explicit carry-over', async () => {
+  let followCalls = [];
+  const env = makeEnv({
+    apiHandler: async (url, opts, body) => {
+      if (url.endsWith('/follow-up')) {
+        followCalls.push(body);
+        return {ok: true, deliveryState: 'waiting_device_ack', deviceOnline: true, targetDeviceName: '设备 A'};
+      }
+      return {};
+    },
+  });
+  const topic = {
+    id: 'ct_stale_auto_7edc',
+    projectId: 'proj-wexam',
+    title: '订单导出',
+    status: 'active',
+    docMarkdown: '原始需求。\n同时记录导出时间。',
+    activeRound: 2,
+    signerUserId: 1,
+    signerName: '乙',
+    contextVersion: 2,
+    updatedAt: '2026-12-23T01:00:00Z',
+  };
+  const candV2 = {
+    id: 'dc_v2_cur',
+    versionLabel: 'V2',
+    round: 2,
+    isCurrent: true,
+    stale: true,
+    reverifyReason: '需求正文已更新至 v2',
+    verificationStatus: 'passed',
+    evidenceSummary: 'V2 完成',
+    evidenceComplete: true,
+    artifactsComplete: true,
+    sourceKind: 'loop_verified',
+    targetEnv: 'local_sample',
+  };
+  env.hooks.collabUI.detail = {
+    topic,
+    entries: [],
+    sources: [],
+    commands: [],
+    sheet: {
+      currentCandidate: candV2,
+      candidates: [{id: 'dc_v1_old', versionLabel: 'V1', round: 1}, candV2],
+      deliveryStage: 'needs_reverify',
+      decisionRevision: {revisionNumber: 1},
+    },
+    workSummary: {lateFeedbackCount: 0, pendingLateFeedback: []},
+  };
+  // Unconfirmed stale V1 draft: hidden form still holds old text, notice explicitly promises NOT to auto-send!
+  const staleText = '给历史订单增加空表测试。';
+  env.hooks.followUps[topic.id] = {
+    text: staleText,
+    candidateId: 'dc_v1_old',
+    candidateLabel: 'V1',
+    expectedRound: 1,
+    requestId: 'req-v1-stale',
+  };
+  env.followText.value = staleText;
+  const followForm = env.getNode('#ctFollow');
+  followForm.hidden = true;
+
+  const resNode = env.getNode('#ctResult');
+  const reverifyBtn = {disabled: false, isConnected: true};
+  resNode.childrenMap.set('[data-reverify]', reverifyBtn);
+  env.ctx.collabRefreshCards = async () => {};
+  env.ctx.collabRender = () => {};
+  env.ctx.collabRenderProgress();
+
+  // Case 1 (stale-auto): User did NOT choose carry-over; clicks [data-reverify]
+  await reverifyBtn.onclick({currentTarget: reverifyBtn});
+  assert.equal(followCalls.length, 1, 'expected 1 /follow-up call');
+  assert.doesNotMatch(followCalls[0].feedback, /给历史订单增加空表测试/, 'P0-3 REPRODUCED [stale-auto]: unconfirmed V1 draft leaked into [data-reverify] POST!');
+  assert.equal(env.hooks.followUps[topic.id]?.text, staleText, 'P0-3 REPRODUCED [stale-auto]: unconfirmed V1 draft must remain preserved locally!');
+
+  // Case 2 (stale-carry): User explicitly carries draft over to V2, then clicks [data-reverify]
+  env.hooks.followUps[topic.id] = {
+    text: staleText,
+    candidateId: candV2.id,
+    candidateLabel: 'V2',
+    expectedRound: 2,
+    requestId: 'req-v2-carried',
+  };
+  env.ctx.collabSyncFollowUpForm(topic);
+  env.followText.value = staleText;
+  await reverifyBtn.onclick({currentTarget: reverifyBtn});
+  assert.equal(followCalls.length, 2, 'expected 2nd /follow-up call');
+  assert.match(followCalls[1].feedback, /给历史订单增加空表测试/, 'stale-carry must send explicitly carried V2 draft');
+  assert.equal(env.hooks.followUps[topic.id], undefined, 'stale-carry must clear submitted V2 draft');
+});

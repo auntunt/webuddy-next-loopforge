@@ -1,7 +1,7 @@
 import { Activity, useEffect, useMemo, useRef, useState } from 'react';
 import { ExternalLinkIcon, SearchIcon } from 'lucide-react';
 import type { StateResponse } from '../lib/types';
-import { Button, Kbd } from './adapters/ui';
+import { Button } from './adapters/ui';
 import { isMacPlatform, useStableCallback } from './adapters/utils';
 import type { CollabKBSearchItem, CollabTopic } from './client';
 import {
@@ -242,7 +242,7 @@ export function StudioWorkspace({
           </div>
           <Button variant="ghost" aria-label="搜索事与知识" onClick={() => openSearch()}>
             <SearchIcon size={15} />
-            <Kbd>⌘K</Kbd>
+            <span>搜索事与知识</span>
           </Button>
           {onOpenExternalWeb && (
             <Button
