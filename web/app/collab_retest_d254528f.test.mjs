@@ -226,3 +226,78 @@ test('P1-3 (#78): collabResultHTML surfaces pending late feedback disposition an
   assert.ok(acceptCall, 'expected POST /accept call');
   assert.equal(acceptCall.body.ignorePendingLateFeedback, true);
 });
+
+test('P1-2 & P2-1 (9360d8bf): detail "纳入下一轮修改" triggers 1-click follow-up and V3 hides adopted late feedback from "需要你看"', async () => {
+  const env = makeEnv({
+    apiHandler: async (url, opts, body) => {
+      if (url.endsWith('/follow-up')) return {ok: true, deliveryState: 'waiting_device_ack', deviceOnline: true, body};
+      return {};
+    },
+  });
+  const topic = {
+    id: 'ct_78_v2_detail',
+    projectId: 'proj-wexam',
+    title: '双人并发返修',
+    status: 'active',
+    activeRound: 2,
+    signerUserId: 1,
+    signerName: '周悦',
+    contextVersion: 1,
+    updatedAt: '2026-12-22T01:00:00Z',
+  };
+  const candV2 = {
+    id: 'dc_v2',
+    versionLabel: 'V2',
+    round: 2,
+    isCurrent: true,
+    verificationStatus: 'passed',
+    evidenceSummary: 'V2 完成边界校验',
+    evidenceComplete: true,
+    sourceKind: 'loop_verified',
+    targetEnv: 'local_sample',
+  };
+  const detailV2 = {
+    topic,
+    entries: [],
+    sources: [],
+    commands: [],
+    sheet: {currentCandidate: candV2, deliveryStage: 'tech_ready', decisionRevision: {revisionNumber: 1}},
+    workSummary: {
+      lateFeedbackCount: 1,
+      pendingLateFeedback: [{entryId: 'ce_late_1', authorName: '林溪', body: '需要增加空表测试'}],
+    },
+  };
+  const htmlV2 = env.ctx.collabResultHTML(detailV2, {
+    candidate: candV2, ai: null, receipt: null, questions: [], accepted: false,
+    hasNextStage: false, isNewerActiveRound: false, verdict: 'review', pendingCmds: [],
+  });
+  // P1-2: Detail card exposes a dedicated 1-click adopt button (data-adopt-late-feedback) matching HomeWelcome!
+  assert.match(htmlV2, /data-adopt-late-feedback/, 'expected dedicated 1-click data-adopt-late-feedback button');
+
+  // P2-1: Once V3 adopts the late feedback entry, collabResultHTML MUST NOT show "待处理补充意见" under "需要你看"!
+  const candV3 = {...candV2, id: 'dc_v3', versionLabel: 'V3', round: 3};
+  const adoptedEntry = {
+    id: 'ce_late_1',
+    kind: 'comment',
+    stance: 'disagree',
+    resolved: false,
+    authorName: '林溪',
+    summary: '待处理补充意见（新一轮已开始）',
+    bodyMarkdown: '需要增加空表测试',
+    metaJson: JSON.stringify({lateFeedback: true, pendingNextRound: false, lateFeedbackDisposition: 'adopted'}),
+    _meta: {lateFeedback: true, pendingNextRound: false, lateFeedbackDisposition: 'adopted'},
+  };
+  const detailV3 = {
+    topic: {...topic, activeRound: 3},
+    entries: [adoptedEntry],
+    sources: [],
+    commands: [],
+    sheet: {currentCandidate: candV3, deliveryStage: 'tech_ready', decisionRevision: {revisionNumber: 1}},
+    workSummary: {lateFeedbackCount: 0, pendingLateFeedback: []},
+  };
+  const htmlV3 = env.ctx.collabResultHTML(detailV3, {
+    candidate: candV3, ai: null, receipt: null, questions: [adoptedEntry], accepted: false,
+    hasNextStage: false, isNewerActiveRound: false, verdict: 'review', pendingCmds: [],
+  });
+  assert.doesNotMatch(htmlV3, /待处理补充意见/, 'V3 result card must NOT display already-adopted late feedback under 需要你看');
+});

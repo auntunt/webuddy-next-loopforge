@@ -40,6 +40,45 @@ const labels = {
   stopped: '已停止',
 } as const;
 
+export function isLoopSupersededByDelivery(
+  detail?: CollabTopicDetail,
+  loop?: CollabLoopState | null,
+): boolean {
+  if (!loop || !['queued', 'running', 'verifying'].includes(loop.status)) return false;
+  const loopRound = loop.round ?? 0;
+  const pendingCmds = (detail?.commands ?? []).filter(
+    (c) => (c.status === 'queued' || c.status === 'claimed') && (c.kind === 'continue' || c.kind === 'start' || c.kind === 'reply'),
+  );
+  if (pendingCmds.length > 0) return false;
+  const latestRun = detail?.latestRun;
+  const latestRunRound = latestRun?.round ?? 0;
+  const latestRunStatus = latestRun?.status || latestRun?.verdict || '';
+  if (
+    latestRun &&
+    latestRunRound >= loopRound &&
+    ['review', 'done', 'waiting_human', 'failed', 'cancelled'].includes(latestRunStatus)
+  ) {
+    return true;
+  }
+  const cand = detail?.deliverySheet?.currentCandidate;
+  if (
+    cand &&
+    detail?.deliverySheet?.deliveryStage !== 'returned' &&
+    (cand.round ?? 0) >= loopRound &&
+    !(latestRun && latestRunRound > (cand.round ?? 0) && ['queued', 'queued_for_device', 'running', 'verifying'].includes(latestRunStatus))
+  ) {
+    return true;
+  }
+  const wsState = detail?.workSummary?.state || '';
+  if (
+    ['waiting_review', 'waiting_signoff', 'completed', 'needs_reply', 'failed'].includes(wsState) &&
+    (detail?.workSummary?.round ?? 0) >= loopRound
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export function taskPresentation(
   topic: CollabTopic,
   detail?: CollabTopicDetail,
@@ -104,7 +143,9 @@ export function taskPresentation(
     if (
       pty?.state === 'working' ||
       live === '执行中' ||
-      (loop && ['queued', 'running', 'verifying'].includes(loop.status))
+      (loop &&
+        ['queued', 'running', 'verifying'].includes(loop.status) &&
+        !isLoopSupersededByDelivery(detail, loop))
     ) {
       return '正在做';
     }
@@ -157,7 +198,8 @@ export function taskPresentation(
 
   const label = derive();
   const nextActor = (detail?.workSummary?.nextActor || '').trim();
-  const forOther = detail?.workSummary?.forMe === false && Boolean(nextActor);
+  const forMe = detail?.workSummary?.forMe !== false;
+  const forOther = !forMe && Boolean(nextActor);
   const displayLabel = forOther
     ? label === '等你确认'
       ? `等${nextActor}确认`
@@ -180,6 +222,7 @@ export function taskPresentation(
   return {
     label,
     displayLabel,
+    forMe,
     priority: priority[label],
     tone,
     outcome,

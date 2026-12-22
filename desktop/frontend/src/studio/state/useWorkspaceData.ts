@@ -48,15 +48,22 @@ export function useWorkspaceData(base: string) {
     let timer: ReturnType<typeof setTimeout>;
     const versions = new Map<string, string>();
     let syncing = false;
+    let resyncQueued = false;
 
     const wake = () => {
       if (!document.hidden) void sync();
     };
 
     const sync = async () => {
-      if (syncing || stopped) return;
+      if (stopped) return;
+      if (syncing) {
+        resyncQueued = true;
+        return;
+      }
       clearTimeout(timer);
       syncing = true;
+      resyncQueued = false;
+      let anyActive = false;
       try {
         const result = await api.fetchCollabTopics(base);
         if (stopped) return;
@@ -76,12 +83,17 @@ export function useWorkspaceData(base: string) {
             ['queued', 'queued_for_device', 'running', 'verifying'].includes(
               detail.latestRun.status ?? '',
             );
+          const hasActiveLoop =
+            detail.loop && ['queued', 'running', 'verifying'].includes(detail.loop.status);
           const hasOpenQuestion = detail.questions?.some(
             (q) => q.status === 'open' || q.status === 'replied',
           );
+          if (hasPendingCmd || hasActiveRun || hasActiveLoop) {
+            anyActive = true;
+          }
           if (
             !detail.deliveryError &&
-            !(detail.loop && ['queued', 'running', 'verifying'].includes(detail.loop.status)) &&
+            !hasActiveLoop &&
             !hasPendingCmd &&
             !hasActiveRun &&
             !hasOpenQuestion
@@ -96,7 +108,12 @@ export function useWorkspaceData(base: string) {
       if (!stopped) {
         syncing = false;
         setLoading(false);
-        timer = setTimeout(() => void sync(), 8000);
+        if (resyncQueued) {
+          resyncQueued = false;
+          void sync();
+          return;
+        }
+        timer = setTimeout(() => void sync(), anyActive ? 2500 : 8000);
       }
     };
 

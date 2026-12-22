@@ -581,3 +581,76 @@ test('WExam P2: taskPresentation displayLabel avoids addressing non-actor as 你
   assert.equal(pres.displayLabel, '等周悦确认');
   assert.notEqual(pres.displayLabel, '等你确认');
 });
+
+test('WExam P2-2 & P2-3 (9360d8bf): taskPresentation sets forMe=false for colleague waiting_signoff and clears stale running loop once V1 candidate arrives', () => {
+  const topic = {
+    id: 'ct_canvas_race',
+    projectId: 'proj-wexam',
+    slug: 'resume',
+    title: '断点续学',
+    status: 'active',
+    activeRound: 1,
+    docMarkdown: '实现断点续学',
+    signerName: '周悦',
+    createdAt: '2026-12-22T01:00:00Z',
+    updatedAt: '2026-12-22T01:05:00Z',
+  };
+  const detailV1 = {
+    topic,
+    sources: [],
+    entries: [],
+    latestRun: {
+      id: 'run_1',
+      round: 1,
+      status: 'review',
+      verdict: 'review',
+      createdAt: '2026-12-22T01:00:10Z',
+      updatedAt: '2026-12-22T01:00:12Z',
+    },
+    deliverySheet: {
+      topic: { id: topic.id, projectId: topic.projectId, title: topic.title, status: 'active', updatedAt: topic.updatedAt },
+      deliveryStage: 'tech_ready',
+      currentCandidateId: 'cand_v1',
+      currentCandidate: {
+        id: 'cand_v1',
+        round: 1,
+        versionLabel: 'V1',
+        commitOrRef: 'abc123',
+        targetEnv: 'local_sample',
+        verificationStatus: 'passed',
+        evidenceComplete: true,
+        createdAt: '2026-12-22T01:00:12Z',
+        isCurrent: true,
+        receipts: [],
+        autoTestRuns: [],
+      },
+      candidates: [],
+      acceptanceReceipts: [],
+      linkedAutoTestRuns: [],
+      nextGap: '',
+      generatedAt: '2026-12-22T01:00:12Z',
+    },
+    workSummary: {
+      state: 'waiting_signoff',
+      stateLabel: '待周悦签收',
+      nextActor: '周悦',
+      signerName: '周悦',
+      forMe: false,
+      allowedActions: ['download'],
+    },
+  };
+  // Stale local loop from 2s earlier still says running at round 1, even though V1 is already delivered!
+  const staleLoop = {
+    id: 'loop_1',
+    topicId: topic.id,
+    round: 1,
+    attempt: 1,
+    maxAttempts: 3,
+    tool: 'claude',
+    status: 'running',
+    updatedAt: '2026-12-22T01:00:10Z',
+  };
+  const pres = taskPresentation(topic, detailV1, null, undefined, staleLoop);
+  assert.equal(pres.displayLabel, '等周悦确认', 'P2-3: stale round-1 running loop must not override delivered V1');
+  assert.equal(pres.forMe, false, 'P2-2: presentation must expose forMe=false so InfiniteCanvas core excludes colleague waiting_signoff');
+});

@@ -386,3 +386,122 @@ func TestWExamD254528fLargePatchAllThreeGitStates(t *testing.T) {
 		})
 	}
 }
+
+func TestWExam9360d8bfOversized45LargeVsPublished(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		commitAll      bool
+		wantCommitted  bool
+		wantUnretCount int
+	}{
+		{"large45", false, false, 5},
+		{"published45", true, true, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repoDir := t.TempDir()
+			runGit := func(args ...string) string {
+				t.Helper()
+				cmd := exec.Command("git", append([]string{"-C", repoDir}, args...)...)
+				out, err := cmd.CombinedOutput()
+				if err != nil {
+					t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+				}
+				return strings.TrimSpace(string(out))
+			}
+			runGit("init", "-q")
+			runGit("config", "user.email", "test@example.com")
+			runGit("config", "user.name", "Test")
+			if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("base\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			runGit("add", "README.md")
+			runGit("commit", "-q", "-m", "base")
+			baseHead := runGit("rev-parse", "HEAD")
+
+			// Create 12 committed files + 32 small files + 1x 4.25 MiB random binary (>4 MiB patch cap).
+			zdir := filepath.Join(repoDir, "zextra")
+			if err := os.MkdirAll(zdir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			files := make([]OutcomeFile, 0, 45)
+			for i := 1; i <= 12; i++ {
+				rel := fmt.Sprintf("zextra/base-%02d.txt", i)
+				if err := os.WriteFile(filepath.Join(repoDir, rel), []byte(fmt.Sprintf("committed-%02d\n", i)), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				files = append(files, OutcomeFile{Path: rel, Change: "added"})
+			}
+			runGit("add", ".")
+			runGit("commit", "-q", "-m", "initial 12")
+
+			for i := 1; i <= 32; i++ {
+				rel := fmt.Sprintf("zextra/sample-%02d.txt", i)
+				if err := os.WriteFile(filepath.Join(repoDir, rel), []byte(fmt.Sprintf("sample-%02d\n", i)), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				files = append(files, OutcomeFile{Path: rel, Change: "added"})
+			}
+			// Deterministic incompressible 4.25 MiB binary so git diff --binary exceeds 4 MiB patch cap.
+			bigBuf := make([]byte, 4*1024*1024+256*1024)
+			var x uint32 = 0x12345678
+			for i := range bigBuf {
+				x ^= x << 13
+				x ^= x >> 17
+				x ^= x << 5
+				bigBuf[i] = byte(x)
+			}
+			if err := os.WriteFile(filepath.Join(repoDir, "zextra/z-large.dat"), bigBuf, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			files = append(files, OutcomeFile{Path: "zextra/z-large.dat", Change: "added"})
+
+			if tc.commitAll {
+				runGit("add", ".")
+				runGit("commit", "-q", "-m", "commit all 45")
+			}
+			liveHead := runGit("rev-parse", "HEAD")
+
+			var mu sync.Mutex
+			uploadedCount := 0
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var body map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				mu.Lock()
+				uploadedCount++
+				n := uploadedCount
+				mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"id":          fmt.Sprintf("src_%d", n),
+					"downloadUrl": fmt.Sprintf("/api/collab/topics/ct_1/sources/src_%d/raw", n),
+				})
+			}))
+			defer srv.Close()
+
+			svc, err := NewService(Config{ServerURL: srv.URL, APIToken: "tok-oversized"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer svc.PTYs.CloseAll()
+			st := CollabLoopState{
+				ID:            "loop_45_" + tc.name,
+				TopicID:       "ct_1",
+				Round:         1,
+				LeaseID:       "lease45",
+				Tool:          "codex",
+				WorkspacePath: repoDir,
+				baseline:      &RunBaseline{Head: baseHead},
+			}
+			arts, committedInHead, unret := svc.Loops.buildUploadedArtifactsReport(context.Background(), st, files, st.LeaseID, baseHead, liveHead)
+			if len(arts) != 45 {
+				t.Fatalf("[%s] expected 45 artifacts (no >4MiB patch), got %d", tc.name, len(arts))
+			}
+			if committedInHead != tc.wantCommitted {
+				t.Fatalf("[%s] expected omittedFilesCommittedInHead=%v, got %v (unret=%v)", tc.name, tc.wantCommitted, committedInHead, unret)
+			}
+			if len(unret) != tc.wantUnretCount {
+				t.Fatalf("[%s] expected %d unretrievable artifacts, got %d: %v", tc.name, tc.wantUnretCount, len(unret), unret)
+			}
+		})
+	}
+}

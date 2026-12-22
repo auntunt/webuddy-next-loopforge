@@ -85,12 +85,14 @@ type DeliveryCandidate struct {
 	DeliverableIssues        []string           `json:"deliverableIssues,omitempty"`
 	BaselineCommit           string             `json:"baselineCommit,omitempty"`
 	SourceKind               string             `json:"sourceKind,omitempty"` // loop_verified | pty | manual
-	EvidenceComplete         bool               `json:"evidenceComplete,omitempty"`
-	ArtifactsComplete        bool               `json:"artifactsComplete,omitempty"`
-	ArtifactsDownloadable    int                `json:"artifactsDownloadable,omitempty"`
-	ArtifactsTotal           int                `json:"artifactsTotal,omitempty"`
-	ArtifactsOmittedCount    int                `json:"artifactsOmittedCount,omitempty"`
-	PatchDownloadURL         string             `json:"patchDownloadUrl,omitempty"`
+	EvidenceComplete            bool               `json:"evidenceComplete,omitempty"`
+	ArtifactsComplete           bool               `json:"artifactsComplete"`
+	ArtifactsDownloadable       int                `json:"artifactsDownloadable,omitempty"`
+	ArtifactsTotal              int                `json:"artifactsTotal,omitempty"`
+	ArtifactsOmittedCount       int                `json:"artifactsOmittedCount,omitempty"`
+	OmittedFilesCommittedInHead bool               `json:"omittedFilesCommittedInHead,omitempty"`
+	UnretrievableArtifacts      []string           `json:"unretrievableArtifacts,omitempty"`
+	PatchDownloadURL            string             `json:"patchDownloadUrl,omitempty"`
 	GitFetchHint             string             `json:"gitFetchHint,omitempty"`
 	Artifacts                []DeliveryArtifact `json:"artifacts,omitempty"`
 	Checks                   []DeliveryCheck    `json:"checks,omitempty"`

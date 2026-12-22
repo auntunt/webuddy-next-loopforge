@@ -3995,9 +3995,13 @@ function collabResultHTML(d, {candidate:c, ai, receipt, questions, accepted, has
       && (pendingCmds || []).some(cm => cm.kind === 'start' || cm.kind === 'continue'));
   const reverifyInFlight = stale && (pendingCmds || []).some(cm => cm.kind === 'start' || cm.kind === 'continue');
   const ref = c?.commitOrRef || ai?.commitSha || d.topic.headCommitSha;
+  const isLateFeedbackEntry = e => {
+    const meta = e?._meta || collabSafeJSON(e?.metaJson);
+    return meta?.lateFeedback === true;
+  };
   const meaningfulQuestions = (accepted && !hasNextStage && d.topic.status === 'resolved')
     ? []
-    : (questions || []).filter(e => String(e.summary || '').trim() !== '继续修改');
+    : (questions || []).filter(e => String(e.summary || '').trim() !== '继续修改' && !isLateFeedbackEntry(e));
   const rawNextGap = String(d.sheet?.nextGap || '').trim();
   const topicOwner = String(d.topic?.createdBy || d.topic?.updatedBy || '').trim();
   const meLogin = String(state.currentUser?.loginName || '').trim();
@@ -4083,7 +4087,7 @@ function collabResultHTML(d, {candidate:c, ai, receipt, questions, accepted, has
       ${showStaleReverifyPrimary
         ? `<button type="button" class="ct-btn-primary" data-reverify ${reverifyInFlight ? 'disabled' : ''}>${reverifyLabel}</button>`
         : hasPendingLate && !acceptDisabled
-          ? `<button type="button" class="ct-btn-primary" data-follow>纳入下一轮修改</button><button type="button" data-accept-ignore-late>忽略补充意见并签收</button>`
+          ? `<button type="button" class="ct-btn-primary" data-adopt-late-feedback>纳入下一轮修改</button><button type="button" data-accept-ignore-late>忽略补充意见并签收</button><button type="button" data-follow>补充说明后修改</button>`
           : `<button type="button" class="ct-btn-primary" data-accept ${acceptDisabled ? 'disabled' : ''}>${acceptLabel}</button>`}
       ${!(returned || runActiveNewRound || (accepted && !hasNextStage && d.topic.status === 'resolved') || (hasPendingLate && !acceptDisabled && !showStaleReverifyPrimary)) ? '<button type="button" data-follow>继续修改</button>' : ''}
     </div></article>`;
@@ -4641,6 +4645,48 @@ function collabRenderProgress() {
     button.disabled = true;
     try { await collabAccept(t, candidate, ai, {ignorePendingLateFeedback: true}); }
     finally { if (button.isConnected) button.disabled = false; }
+  });
+  const adoptLateBtn = result.querySelector('[data-adopt-late-feedback]');
+  if (adoptLateBtn) adoptLateBtn.onclick = collabAction(async e => {
+    const button = e.currentTarget;
+    if (button.disabled) return;
+    button.disabled = true;
+    const curDetail = collabUI.detail?.topic?.id === t.id ? collabUI.detail : d;
+    const curTopic = curDetail.topic || t;
+    const extraText = String($('#ctFollow')?.elements?.text?.value || followUps[t.id]?.text || '').trim();
+    const feedback = extraText || '请将待处理补充意见一并纳入下一轮修改';
+    const payload = {
+      feedback,
+      candidateId: candidate?.id || '',
+      requestId: collabRequestId(),
+      parentEntryId: candidate?.id || '',
+    };
+    if (curTopic?.updatedAt) payload.expectedUpdatedAt = curTopic.updatedAt;
+    if (Number(curTopic?.contextVersion || 0) > 0) payload.expectedContextVersion = Number(curTopic.contextVersion);
+    const expRound = Number(candidate?.round || curTopic?.activeRound || 0);
+    if (expRound > 0) payload.expectedRound = expRound;
+    try {
+      const res = await collabPost(t.id, '/follow-up', payload);
+      if (followUps[t.id]) {
+        delete followUps[t.id];
+        collabPersist();
+      }
+      fetch('http://127.0.0.1:17390/api/collab/commands/poll', {
+        method:'POST', credentials:'omit', redirect:'error', signal:AbortSignal.timeout(1500),
+      }).catch(() => null);
+      const targetName = res?.targetDeviceName || curTopic.executorDeviceName || '执行设备';
+      if (res?.deliveryState === 'waiting_rule_fix' && res?.message) {
+        toast(res.message, 'warn');
+      } else if (res?.deviceOnline) {
+        toast(`已将待处理补充意见纳入下一轮修改（正在送达 ${targetName}）`);
+      } else {
+        toast(`已将待处理补充意见纳入下一轮修改（${targetName}恢复后继续）`);
+      }
+      await collabRefreshCards(t.id);
+      if (collabUI.detail?.topic?.id === t.id) collabRender();
+    } finally {
+      if (button.isConnected) button.disabled = false;
+    }
   });
   const followBtn = result.querySelector('[data-follow]');
   if (followBtn) followBtn.onclick = () => {
@@ -5381,7 +5427,12 @@ function collabBindFollowUp(t) {
   form.onsubmit = collabAction(async e => {
     e.preventDefault();
     const follow = followUps[id], button = form.querySelector?.('button');
-    if (button?.disabled || !follow?.text?.trim()) return;
+    const curDetail = collabUI.detail?.topic?.id === id ? collabUI.detail : null;
+    const hasPendingLate = Number(curDetail?.workSummary?.lateFeedbackCount || 0) > 0;
+    const resolvedText = String(follow?.text || form.elements.text?.value || '').trim()
+      || (hasPendingLate ? '请将待处理补充意见一并纳入下一轮修改' : '');
+    if (button?.disabled || !resolvedText) return;
+    if (follow && !follow.text?.trim()) follow.text = resolvedText;
     if (button) button.disabled = true;
     form.elements.text.readOnly = true;
     try {
@@ -5426,7 +5477,7 @@ function collabBindFollowUp(t) {
       }
       const targetName = res?.targetDeviceName || curTopic.executorDeviceName || '执行设备';
       if (res?.deliveryState === 'pending_next_round' || res?.pendingNextRound) {
-        toast(res.message || '新一轮修改已开始，该意见已记录为待处理，尚未送达正在执行的轮次（将在下一轮自动纳入，或由签收人确认处置）');
+        toast(res.message || '这条意见已保存。当前一轮已开始，签收人可将它加入下一轮或选择忽略。');
       } else if (res?.deliveryState === 'waiting_rule_fix') {
         toast(res.message || '修改要求已保存，等待规则精简');
       } else if (res?.deliveryState === 'unassigned') {

@@ -11,7 +11,7 @@ import {
 } from 'lucide-react';
 import { Button } from '../adapters/ui';
 import type { CollabTopic, CollabTopicDetail, CompanionPtySession } from '../client';
-import { taskPresentation } from '../state/taskPresentation';
+import { isLoopSupersededByDelivery, taskPresentation } from '../state/taskPresentation';
 import { plainSummary, taskState } from '../state/taskState';
 import { RunProgress } from './RunProgress';
 
@@ -190,7 +190,9 @@ export function useTaskCards(
       ptySess?.state === 'needs_input'
         ? '需要你回答'
         : ptySess?.state === 'working' ||
-            (loop && ['queued', 'running', 'verifying'].includes(loop.status))
+            (loop &&
+              ['queued', 'running', 'verifying'].includes(loop.status) &&
+              !isLoopSupersededByDelivery(detail, loop))
           ? '执行中'
           : undefined;
     return {
@@ -277,7 +279,7 @@ export function TaskCard({
     >
       <span data-wb="card-head">
         <span data-wb="task-state" data-state={stateLabel}>
-          {presentation.label}
+          {presentation.displayLabel}
           {stateLabel === '执行中' && <RunProgress phase={phase} />}
         </span>
         {presentation.label === '待复核' ? (

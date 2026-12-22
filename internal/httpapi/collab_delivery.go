@@ -371,6 +371,26 @@ func (h *collabHandlers) recordAcceptance(c *gin.Context) {
 				missing := missingLoopEvidence(v)
 				return &deliveryError{status: 422, code: "evidence_incomplete", message: "本轮交付证据尚未齐全，缺少：" + strings.Join(missing, "、") + "，请补齐后再验收", extra: map[string]any{"missing": missing}}
 			}
+			if v.SourceKind == "loop_verified" && v.ArtifactsOmittedCount > 0 && !v.ArtifactsComplete {
+				missingFiles := v.UnretrievableArtifacts
+				msg := fmt.Sprintf("本轮交付文件不完整：有 %d 个超限文件未单独上传且尚未提交到 Git，无法通过附件或 Git 取全，请先在执行端提交并重新交付后再签收", v.ArtifactsOmittedCount)
+				if len(missingFiles) > 0 {
+					preview := missingFiles
+					if len(preview) > 6 {
+						preview = append(append([]string(nil), preview[:6]...), fmt.Sprintf("等 %d 项", len(missingFiles)))
+					}
+					msg = fmt.Sprintf("本轮交付文件不完整，缺失文件：%s（超限未上传且未提交到 Git），请先在执行端提交并重新交付后再签收", strings.Join(preview, "、"))
+				}
+				return &deliveryError{
+					status:  422,
+					code:    "artifacts_incomplete",
+					message: msg,
+					extra: map[string]any{
+						"missingArtifacts":      missingFiles,
+						"artifactsOmittedCount": v.ArtifactsOmittedCount,
+					},
+				}
+			}
 			if reason := h.deliveryProvenanceMismatchReason(tx, fresh, v); reason != "" {
 				return &deliveryError{status: 409, code: "candidate_stale", message: reason}
 			}
@@ -446,6 +466,7 @@ func (h *collabHandlers) recordAcceptance(c *gin.Context) {
 					if json.Unmarshal([]byte(entry.MetaJSON), &meta) != nil {
 						meta = map[string]any{}
 					}
+					meta["pendingNextRound"] = false
 					meta["lateFeedbackDisposition"] = "ignored"
 					meta["ignoredBy"] = r.ActorName
 					meta["ignoredAt"] = ignoredAt

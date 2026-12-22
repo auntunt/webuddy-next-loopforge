@@ -605,4 +605,46 @@ describe("HomeWelcome inline cards", () => {
       { ignorePendingLateFeedback: true },
     );
   });
+
+  test("P2-4 (9360d8bf): mobile signoff '如何验证' strips Feishu provenance blockquote and duplicate title", () => {
+    render(
+      <HomeWelcome
+        onOpenView={vi.fn()}
+        onAcceptDelivery={vi.fn()}
+        onReturnRework={vi.fn()}
+        collabInbox={{
+          needsAction: [
+            {
+              topicId: "ct_feishu_desc",
+              projectId: "proj-wexam",
+              projectName: "WExam",
+              issueKey: "WEXAM-9",
+              title: "AI自习室第一关支持断点续学",
+              description:
+                "# AI自习室第一关支持断点续学\n\n> 来自飞书会话 `oc_fake`（发送者 `ou_zhouyue`）\n\nAI自习室第一关支持断点续学。答完第2题退出，再进从第3题继续，保留错题和进度，不重复发星。\n请林溪执行，苏宁复核，我签收。",
+              evidenceSummary: "已完成断点续学与防重复发星校验",
+              category: "ready_for_acceptance",
+              state: "waiting_signoff",
+              stateLabel: "待周悦签收",
+              versionLabel: "V1",
+              candidateId: "dc_fs1",
+              headline: "苏宁已复核 V1",
+              primaryAction: "签收 V1",
+              forMe: true,
+              allowedActions: ["accept_delivery", "return_rework"],
+            },
+          ],
+          running: [],
+          completed: [],
+          summary: { readyForAcceptance: 1, totalNeedsAction: 1, mineCount: 1 },
+        }}
+      />,
+    );
+
+    const digest = document.querySelector('[data-business-digest="true"]')?.textContent || "";
+    expect(digest).toContain("答完第2题退出，再进从第3题继续");
+    expect(digest).not.toContain("来自飞书会话");
+    expect(digest).not.toContain("ou_zhouyue");
+    expect(digest).not.toContain("请林溪执行");
+  });
 });

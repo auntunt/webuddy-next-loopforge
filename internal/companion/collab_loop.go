@@ -1849,7 +1849,6 @@ func (l *CollabLoops) receipt(ctx context.Context, s CollabLoopState, files []Ou
 				commitRef = strings.TrimSpace(out)
 			}
 		}
-		artifacts := l.buildUploadedArtifactsWithBase(ctx, s, files, lease, baseHead)
 		appliedRules := s.RuleRefs
 		if appliedRules == nil && s.HasRules {
 			appliedRules = []domain.CollabRuleRef{}
@@ -1880,47 +1879,50 @@ func (l *CollabLoops) receipt(ctx context.Context, s CollabLoopState, files []Ou
 			}
 			liveOrigin = redactCloneURL(actualRepoOrigin(ctx, s.WorkspacePath))
 		}
+		artifacts, omittedInHead, unretrievableArtifacts := l.buildUploadedArtifactsReport(ctx, s, files, lease, baseHead, liveHead)
 		evBody := map[string]any{
-			"eventId":                eventID,
-			"kind":                   "outcome",
-			"deviceId":               devID,
-			"deviceName":             devName,
-			"runId":                  s.ID,
-			"leaseId":                lease,
-			"round":                  s.Round,
-			"attempt":                s.Attempt,
-			"tool":                   s.Tool,
-			"threadId":               s.ThreadID,
-			"source":                 "loop",
-			"status":                 "review",
-			"repositoryId":           s.RepositoryID,
-			"repoOrigin":             liveOrigin,
-			"worktreeId":             s.WorktreeID,
-			"branch":                 liveBranch,
-			"expectedBranch":         s.ExpectedBranch,
-			"headCommit":             liveHead,
-			"ancestorCommits":        liveAncestors,
-			"contextVersion":         s.ContextVersion,
-			"decisionRevision":       s.DecisionRevision,
-			"hasDecisionRevision":    s.HasDecisionRevision,
-			"baselineCommit":         baseShort,
-			"commitChanged":          commitChanged,
-			"commitOrRef":            commitRef,
-			"deliveryKind":           s.DeliveryKind,
-			"missingFiles":           s.MissingFiles,
-			"violatingFiles":         s.ViolatingFiles,
-			"deliverableIssues":      s.DeliverableIssues,
-			"targetEnv":              domain.DeliveryEnvLocalSample,
-			"summary":                summary,
-			"detail":                 strings.TrimSpace(detail),
-			"requireHumanAcceptance": s.RequireHumanAcceptance,
-			"question":               s.HumanQuestion,
-			"questionId":             func() string { if s.HumanQuestion != "" { return fmt.Sprintf("q_%s_accept", lease) }; return "" }(),
-			"reason":                 s.WaitReason,
-			"stance":                 func() string { if s.HumanQuestion != "" { return "question" }; return "" }(),
-			"files":                  artifacts,
-			"checks":                 []domain.DeliveryCheck{{Name: check, Status: "passed"}},
-			"appliedRules":           appliedRules,
+			"eventId":                     eventID,
+			"kind":                        "outcome",
+			"deviceId":                    devID,
+			"deviceName":                  devName,
+			"runId":                       s.ID,
+			"leaseId":                     lease,
+			"round":                       s.Round,
+			"attempt":                     s.Attempt,
+			"tool":                        s.Tool,
+			"threadId":                    s.ThreadID,
+			"source":                      "loop",
+			"status":                      "review",
+			"repositoryId":                s.RepositoryID,
+			"repoOrigin":                  liveOrigin,
+			"worktreeId":                  s.WorktreeID,
+			"branch":                      liveBranch,
+			"expectedBranch":              s.ExpectedBranch,
+			"headCommit":                  liveHead,
+			"ancestorCommits":             liveAncestors,
+			"contextVersion":              s.ContextVersion,
+			"decisionRevision":            s.DecisionRevision,
+			"hasDecisionRevision":         s.HasDecisionRevision,
+			"baselineCommit":              baseShort,
+			"commitChanged":               commitChanged,
+			"commitOrRef":                 commitRef,
+			"deliveryKind":                s.DeliveryKind,
+			"missingFiles":                s.MissingFiles,
+			"violatingFiles":              s.ViolatingFiles,
+			"deliverableIssues":           s.DeliverableIssues,
+			"targetEnv":                   domain.DeliveryEnvLocalSample,
+			"summary":                     summary,
+			"detail":                      strings.TrimSpace(detail),
+			"requireHumanAcceptance":      s.RequireHumanAcceptance,
+			"question":                    s.HumanQuestion,
+			"questionId":                  func() string { if s.HumanQuestion != "" { return fmt.Sprintf("q_%s_accept", lease) }; return "" }(),
+			"reason":                      s.WaitReason,
+			"stance":                      func() string { if s.HumanQuestion != "" { return "question" }; return "" }(),
+			"files":                       artifacts,
+			"omittedFilesCommittedInHead": omittedInHead,
+			"unretrievableArtifacts":      unretrievableArtifacts,
+			"checks":                      []domain.DeliveryCheck{{Name: check, Status: "passed"}},
+			"appliedRules":                appliedRules,
 		}
 		raw, _ := json.Marshal(evBody)
 		o := TaskOutcome{TopicID: s.TopicID, RunID: s.ID, EventID: eventID, Source: "loop", Status: "review", Summary: summary, Files: files, Checks: []OutcomeCheck{{Name: check, Status: "passed"}}, Question: s.HumanQuestion}
@@ -1951,10 +1953,16 @@ func (l *CollabLoops) buildUploadedArtifacts(ctx context.Context, s CollabLoopSt
 	if s.baseline != nil {
 		baseHead = strings.TrimSpace(s.baseline.Head)
 	}
-	return l.buildUploadedArtifactsWithBase(ctx, s, files, lease, baseHead)
+	arts, _, _ := l.buildUploadedArtifactsReport(ctx, s, files, lease, baseHead, "")
+	return arts
 }
 
 func (l *CollabLoops) buildUploadedArtifactsWithBase(ctx context.Context, s CollabLoopState, files []OutcomeFile, lease, baseHead string) []domain.DeliveryArtifact {
+	arts, _, _ := l.buildUploadedArtifactsReport(ctx, s, files, lease, baseHead, "")
+	return arts
+}
+
+func (l *CollabLoops) buildUploadedArtifactsReport(ctx context.Context, s CollabLoopState, files []OutcomeFile, lease, baseHead, liveHead string) ([]domain.DeliveryArtifact, bool, []string) {
 	const (
 		maxUploadedFiles    = 40
 		maxUploadBytes      = 2 << 20
@@ -1963,6 +1971,9 @@ func (l *CollabLoops) buildUploadedArtifactsWithBase(ctx context.Context, s Coll
 		maxPreviewBytes     = 8192
 		maxPreviewLines     = 40
 	)
+	if baseHead == "" && s.baseline != nil {
+		baseHead = strings.TrimSpace(s.baseline.Head)
+	}
 	artifacts := make([]domain.DeliveryArtifact, 0, len(files)+1)
 	leaseTag := lease
 	if len(leaseTag) > 6 {
@@ -1974,7 +1985,7 @@ func (l *CollabLoops) buildUploadedArtifactsWithBase(ctx context.Context, s Coll
 	canUpload := l.svc != nil && l.svc.canContactCollabServer()
 	uploaded := 0
 	var totalUploadedBytes int64
-	omittedUploadCount := 0
+	omittedPaths := make([]string, 0)
 	usedAttachNames := make(map[string]bool, len(files))
 	for _, f := range files {
 		art := domain.DeliveryArtifact{Path: f.Path, Change: f.Change, Evidence: f.Evidence}
@@ -1984,14 +1995,14 @@ func (l *CollabLoops) buildUploadedArtifactsWithBase(ctx context.Context, s Coll
 		}
 		file, err := os.OpenInRoot(s.WorkspacePath, filepath.FromSlash(f.Path))
 		if err != nil {
-			omittedUploadCount++
+			omittedPaths = append(omittedPaths, filepath.ToSlash(filepath.Clean(strings.TrimSpace(f.Path))))
 			artifacts = append(artifacts, art)
 			continue
 		}
 		info, statErr := file.Stat()
 		if statErr != nil || !info.Mode().IsRegular() {
 			_ = file.Close()
-			omittedUploadCount++
+			omittedPaths = append(omittedPaths, filepath.ToSlash(filepath.Clean(strings.TrimSpace(f.Path))))
 			artifacts = append(artifacts, art)
 			continue
 		}
@@ -2078,22 +2089,21 @@ func (l *CollabLoops) buildUploadedArtifactsWithBase(ctx context.Context, s Coll
 				uploaded++
 				totalUploadedBytes += info.Size()
 			} else {
-				omittedUploadCount++
+				omittedPaths = append(omittedPaths, normRel)
 			}
 		} else if canUpload {
-			omittedUploadCount++
+			omittedPaths = append(omittedPaths, filepath.ToSlash(filepath.Clean(strings.TrimSpace(f.Path))))
 		}
 		artifacts = append(artifacts, art)
 	}
 
+	omittedUploadCount := len(omittedPaths)
+	patchUploaded := false
 	// When any changed file exceeded individual upload limits (count or size budget), generate
 	// a complete unified git diff from the round's baseline commit covering committed, staged,
 	// unstaged, untracked, and deleted files, then verify git apply + per-file SHA-256 on a clean
 	// checkout before labeling it as a complete recovery patch.
 	if canUpload && omittedUploadCount > 0 && s.WorkspacePath != "" {
-		if baseHead == "" && s.baseline != nil {
-			baseHead = strings.TrimSpace(s.baseline.Head)
-		}
 		if patchBytes, verified := buildVerifiedUnifiedDeliveryPatch(ctx, s.WorkspacePath, baseHead, files, maxPatchBytes); len(patchBytes) > 0 && verified {
 			patchName := fmt.Sprintf("r%d-%s-changes.patch", max(1, s.Round), leaseTag)
 			upCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -2105,6 +2115,7 @@ func (l *CollabLoops) buildUploadedArtifactsWithBase(ctx context.Context, s Coll
 			})
 			cancel()
 			if upErr == nil && strings.TrimSpace(src.DownloadURL) != "" {
+				patchUploaded = true
 				artifacts = append(artifacts, domain.DeliveryArtifact{
 					Path:      "changes.patch",
 					Change:    "patch",
@@ -2115,7 +2126,53 @@ func (l *CollabLoops) buildUploadedArtifactsWithBase(ctx context.Context, s Coll
 			}
 		}
 	}
-	return artifacts
+
+	// P1-1: When omitted files exist AND no complete patch could be uploaded (e.g. >4 MiB patch cap),
+	// verify path-by-path whether each omitted file is byte-for-byte identical in HEAD so the server
+	// never falsely tells recipients to fetch uncommitted files from Git.
+	omittedCommittedInHead := false
+	var unretrievable []string
+	if canUpload && omittedUploadCount > 0 && !patchUploaded {
+		if strings.TrimSpace(liveHead) == "" && s.WorkspacePath != "" {
+			if out, err := gitOutput(ctx, s.WorkspacePath, "rev-parse", "HEAD"); err == nil {
+				liveHead = strings.TrimSpace(out)
+			}
+		}
+		omittedCommittedInHead, unretrievable = verifyOmittedFilesInHead(ctx, s.WorkspacePath, liveHead, omittedPaths)
+	}
+	return artifacts, omittedCommittedInHead, unretrievable
+}
+
+// verifyOmittedFilesInHead checks byte-for-byte whether every omitted working-tree path is already
+// committed with identical blob content in headCommit.
+func verifyOmittedFilesInHead(ctx context.Context, workspacePath, headCommit string, omittedPaths []string) (bool, []string) {
+	if len(omittedPaths) == 0 {
+		return true, nil
+	}
+	headCommit = strings.TrimSpace(headCommit)
+	if workspacePath == "" || headCommit == "" {
+		out := make([]string, len(omittedPaths))
+		copy(out, omittedPaths)
+		return false, out
+	}
+	var unretrievable []string
+	for _, rel := range omittedPaths {
+		rel = filepath.ToSlash(filepath.Clean(strings.TrimSpace(rel)))
+		if rel == "" || rel == "." {
+			continue
+		}
+		commitBlob, err1 := gitOutput(ctx, workspacePath, "rev-parse", "--verify", headCommit+":"+rel)
+		if err1 != nil || strings.TrimSpace(commitBlob) == "" {
+			unretrievable = append(unretrievable, rel)
+			continue
+		}
+		wtBlob, err2 := gitOutput(ctx, workspacePath, "hash-object", "--", filepath.Join(workspacePath, filepath.FromSlash(rel)))
+		if err2 != nil || strings.TrimSpace(wtBlob) != strings.TrimSpace(commitBlob) {
+			unretrievable = append(unretrievable, rel)
+			continue
+		}
+	}
+	return len(unretrievable) == 0, unretrievable
 }
 
 // buildVerifiedUnifiedDeliveryPatch constructs a single unified git diff from baseRef to the

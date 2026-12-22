@@ -386,6 +386,31 @@ export function CanvasDetail({
     };
   }, [s.base, s.offline, s.local, topic.id, ptyRunning, loopActive, s.refreshPtySessions]);
 
+  useEffect(() => {
+    const incoming = detail?.loop;
+    if (!incoming) return;
+    setLoop((cur) => {
+      if (!cur) return incoming;
+      const curActive = ['queued', 'running', 'verifying'].includes(cur.status);
+      const incActive = ['queued', 'running', 'verifying'].includes(incoming.status);
+      if ((incoming.round ?? 0) >= (cur.round ?? 0) && curActive && !incActive) return incoming;
+      if (Date.parse(incoming.updatedAt ?? '') > Date.parse(cur.updatedAt ?? '')) return incoming;
+      return cur;
+    });
+  }, [detail?.loop]);
+
+  const prevLoopStatus = useRef(loop?.status);
+  useEffect(() => {
+    const wasActive = Boolean(
+      prevLoopStatus.current && ['queued', 'running', 'verifying'].includes(prevLoopStatus.current),
+    );
+    const nowActive = Boolean(loop?.status && ['queued', 'running', 'verifying'].includes(loop.status));
+    if (wasActive && !nowActive) {
+      void s.refresh(topic.id).catch(() => {});
+    }
+    prevLoopStatus.current = loop?.status;
+  }, [loop?.status, s, topic.id]);
+
   const prevPtyState = useRef(ptySession?.state);
   useEffect(() => {
     if (prevPtyState.current && prevPtyState.current !== 'exited' && ptySession?.state === 'exited') {
@@ -449,8 +474,7 @@ export function CanvasDetail({
           res.targetDeviceName || displayName(topic.executorDeviceName || '') || '执行设备';
         s.notify(
           res.deliveryState === 'pending_next_round' || res.pendingNextRound
-            ? res.message ||
-                '新一轮修改已开始，该意见已记录为待处理，尚未送达正在执行的轮次（将在下一轮自动纳入，或由签收人确认处置）'
+            ? res.message || '这条意见已保存。当前一轮已开始，签收人可将它加入下一轮或选择忽略。'
             : res.deliveryState === 'waiting_rule_fix'
               ? res.message || '修改要求已保存，等待规则精简'
               : res.deliveryState === 'unassigned'

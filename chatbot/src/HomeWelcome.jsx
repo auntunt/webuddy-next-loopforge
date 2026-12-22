@@ -184,6 +184,39 @@ function compactSummaryText(raw, maxLen = 140) {
   return `${cleaned.slice(0, maxLen).trim()}…`;
 }
 
+function extractCleanVerifyHint(rawDescription, rawTitle) {
+  const titleNorm = String(rawTitle || "").trim().replace(/[。！!？?]+$/, "");
+  const lines = String(rawDescription || "")
+    .split(/\r?\n/)
+    .map((ln) => ln.trim())
+    .filter(Boolean)
+    .filter((ln) => !/^>\s*来自飞书会话/.test(ln))
+    .filter((ln) => !/^(?:执行人?|负责人|开发人?|指派给?|复核人?|评审人?|签收人?|验收人?)\s*[:：]/.test(ln))
+    .filter((ln) => !/^(?:请|由|让|交给|麻烦).*(?:执行|开发|处理).*(?:复核|评审|审核|签收)/.test(ln))
+    .map((ln) => ln.replace(/^#+\s*/, "").trim())
+    .filter((ln) => {
+      if (!ln) return false;
+      const lnNorm = ln.replace(/[。！!？?]+$/, "");
+      return !titleNorm || lnNorm !== titleNorm;
+    });
+
+  let joined = lines.join(" ").replace(/\s+/g, " ").trim();
+  if (titleNorm && joined.startsWith(titleNorm)) {
+    const rest = joined.slice(titleNorm.length).replace(/^[。，,：:；;\s]+/, "").trim();
+    if (rest) joined = rest;
+  }
+  if (!joined) return "";
+  // Prefer concrete verification/behavior clauses when present.
+  const sentences = joined
+    .split(/(?<=[。！？!?；;])\s*/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const verifyMatch = sentences.find((s) =>
+    /(?:答完|退出|再进|保留|不重复|验收|验证|预期|应.*继续|支持.*续|检查|确认)/.test(s),
+  );
+  return compactSummaryText(verifyMatch || joined, 140);
+}
+
 function buildBusinessDigest(item) {
   const currentArts = Array.isArray(item?.artifacts) ? item.artifacts : [];
   const labels = disambiguateArtifactLabels(currentArts).map((x) => x.displayLabel).filter(Boolean);
@@ -194,10 +227,7 @@ function buildBusinessDigest(item) {
   }
   let howToVerify = compactSummaryText(item?.acceptanceCriteria || "", 150);
   if (!howToVerify && item?.description) {
-    const desc = compactSummaryText(item.description, 140);
-    if (desc && desc !== String(item?.title || "").trim()) {
-      howToVerify = desc;
-    }
+    howToVerify = extractCleanVerifyHint(item.description, item.title);
   }
   return { whatDone, howToVerify };
 }

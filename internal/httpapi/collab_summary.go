@@ -947,6 +947,8 @@ func (h *collabHandlers) buildCollabWorkSummary(
 		if s.ForMe {
 			if sheet.DeliveryStage == "awaiting_target_env" && sheet.CurrentCandidate.LatestStage == domain.AcceptanceStageBusinessAccepted {
 				s.PrimaryAction = "确认目标环境"
+			} else if s.LateFeedbackCount > 0 {
+				s.PrimaryAction = "处理补充意见并签收"
 			} else {
 				s.PrimaryAction = "签收 " + verLbl
 			}

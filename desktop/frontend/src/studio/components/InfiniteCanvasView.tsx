@@ -534,7 +534,7 @@ function Viewport({
 }
 
 function waiting(cards: Cards) {
-  return cards.some((c) => c.stateLabel === "有分歧" || c.presentation.priority < 3);
+  return cards.some((c) => c.presentation.forMe && (c.stateLabel === "有分歧" || c.presentation.priority < 3));
 }
 function toneOf(items: Cards): Tone {
   if (!items.length || items.every((c) => c.stateLabel === "草稿")) return "draft";
@@ -602,7 +602,7 @@ function Deck({
           </button>
         )}
         {(open ? cards : cards.slice(0, 1)).map(({ topic, presentation }) => {
-          const { label, tone, outcome } = presentation;
+          const { label, displayLabel, tone, outcome } = presentation;
           return (
             <div key={topic.id} data-wb="deck-item" onContextMenu={(e) => memberMenu(e, topic.id)}>
               <button
@@ -620,7 +620,7 @@ function Deck({
                 <span data-wb="deck-status-row">
                   <span data-wb="work-badge" data-work={tone}>
                     <i />
-                    {label}
+                    {displayLabel}
                   </span>
                 </span>
                 <strong>{topic.title}</strong>
@@ -689,7 +689,7 @@ function Stage({
     (a, b) => a.presentation.priority - b.presentation.priority,
   );
   const tasks = cards.filter((c) => !metadata(c.topic).widget);
-  const first = tasks.find((c) => c.presentation.priority < 3);
+  const first = tasks.find((c) => c.presentation.priority < 3 && c.presentation.forMe);
   const latest = tasks
     .filter((c) => c.presentation.outcome?.status === "review")
     .sort(
@@ -807,7 +807,15 @@ function Stage({
             {(["等你确认", "需要你回答", "正在做"] as const).map((label) => (
               <div key={label}>
                 <dt>{label}</dt>
-                <dd>{tasks.filter((c) => c.presentation.label === label).length}</dd>
+                <dd>
+                  {
+                    tasks.filter(
+                      (c) =>
+                        c.presentation.label === label &&
+                        (label === "正在做" || c.presentation.forMe),
+                    ).length
+                  }
+                </dd>
               </div>
             ))}
           </dl>

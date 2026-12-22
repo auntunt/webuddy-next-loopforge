@@ -3025,7 +3025,7 @@ func (h *collabHandlers) followUpTopic(c *gin.Context) {
 			}
 			createdEntry = &createdLate
 			lateFeedback = true
-			resultMessage = "新一轮修改已开始，该意见已记录为待处理，不会触发重复返修，也不会伪称已被正在执行的轮次采纳"
+			resultMessage = "这条意见已保存。当前一轮已开始，签收人可将它加入下一轮或选择忽略。"
 			updatedTopic = fresh
 			return nil
 		}
@@ -3217,6 +3217,7 @@ func (h *collabHandlers) followUpTopic(c *gin.Context) {
 					if json.Unmarshal([]byte(e.MetaJSON), &meta) != nil {
 						meta = map[string]any{}
 					}
+					meta["pendingNextRound"] = false
 					meta["lateFeedbackDisposition"] = "adopted"
 					meta["adoptedByCommandId"] = cmd.ID
 					meta["adoptedAt"] = adoptedAt
@@ -4575,10 +4576,12 @@ type loopEventInput struct {
 	Options                []string                  `json:"options"`
 	Impact                 string                    `json:"impact"`
 	Assignee               string                    `json:"assignee"`
-	RequireHumanAcceptance bool                      `json:"requireHumanAcceptance"`
-	Files                  []domain.DeliveryArtifact `json:"files"`
-	Checks                 []domain.DeliveryCheck    `json:"checks"`
-	AppliedRules           []domain.CollabRuleRef    `json:"appliedRules"`
+	RequireHumanAcceptance      bool                      `json:"requireHumanAcceptance"`
+	Files                       []domain.DeliveryArtifact `json:"files"`
+	OmittedFilesCommittedInHead bool                      `json:"omittedFilesCommittedInHead"`
+	UnretrievableArtifacts      []string                  `json:"unretrievableArtifacts"`
+	Checks                      []domain.DeliveryCheck    `json:"checks"`
+	AppliedRules                []domain.CollabRuleRef    `json:"appliedRules"`
 }
 
 // POST /api/collab/topics/:id/loop-events
@@ -4927,6 +4930,7 @@ func (h *collabHandlers) ingestLoopEvent(c *gin.Context) {
 				artifactsTotal := 0
 				artifactsDownloadable := 0
 				patchDownloadURL := ""
+				omittedFilePaths := make([]string, 0)
 				for _, af := range in.Files {
 					if af.Change == "patch" {
 						if patchDownloadURL == "" && strings.TrimSpace(af.URL) != "" {
@@ -4940,12 +4944,24 @@ func (h *collabHandlers) ingestLoopEvent(c *gin.Context) {
 					artifactsTotal++
 					if strings.TrimSpace(af.URL) != "" {
 						artifactsDownloadable++
+					} else if p := strings.TrimSpace(af.Path); p != "" {
+						omittedFilePaths = append(omittedFilePaths, p)
 					}
 				}
 				artifactsOmitted := max(0, artifactsTotal-artifactsDownloadable)
-				artifactsComplete := artifactsTotal == 0 || artifactsOmitted == 0 || patchDownloadURL != ""
+				omittedCommittedInHead := artifactsOmitted > 0 && patchDownloadURL == "" && in.OmittedFilesCommittedInHead && len(in.UnretrievableArtifacts) == 0 && strings.TrimSpace(in.HeadCommit) != ""
+				hasUnretrievable := len(in.UnretrievableArtifacts) > 0 || (artifactsDownloadable > 0 && artifactsOmitted > 0 && patchDownloadURL == "" && !omittedCommittedInHead)
+				artifactsComplete := !hasUnretrievable
+				var unretrievableArtifacts []string
+				if !artifactsComplete {
+					if len(in.UnretrievableArtifacts) > 0 {
+						unretrievableArtifacts = append([]string(nil), in.UnretrievableArtifacts...)
+					} else {
+						unretrievableArtifacts = omittedFilePaths
+					}
+				}
 				gitFetchHint := ""
-				if b := strings.TrimSpace(in.Branch); b != "" {
+				if b := strings.TrimSpace(in.Branch); b != "" && artifactsComplete {
 					shortHead := strings.TrimSpace(in.HeadCommit)
 					if len(shortHead) > 8 {
 						shortHead = shortHead[:8]
@@ -4957,47 +4973,59 @@ func (h *collabHandlers) ingestLoopEvent(c *gin.Context) {
 					}
 				}
 				evSummary := nonEmptyStr(in.Summary, "已由后台 Loop 验证完成")
-				if artifactsOmitted > 0 {
+				if artifactsOmitted > 0 && (artifactsDownloadable > 0 || len(in.UnretrievableArtifacts) > 0 || patchDownloadURL != "") {
 					if patchDownloadURL != "" {
 						evSummary += fmt.Sprintf("（验证证据齐全；单独上传 %d/%d 个改动文件，其余 %d 个已随完整变更补丁附带下载）", artifactsDownloadable, artifactsTotal, artifactsOmitted)
-					} else {
-						evSummary += fmt.Sprintf("（验证证据齐全；单独上传 %d/%d 个改动文件，其余 %d 个超限未单独上传，请通过 Git 获取）", artifactsDownloadable, artifactsTotal, artifactsOmitted)
+					} else if omittedCommittedInHead {
+						shortHead := strings.TrimSpace(in.HeadCommit)
+						if len(shortHead) > 8 {
+							shortHead = shortHead[:8]
+						}
+						evSummary += fmt.Sprintf("（验证证据齐全；单独上传 %d/%d 个改动文件，其余 %d 个已核对提交至 %s，请通过 Git 获取）", artifactsDownloadable, artifactsTotal, artifactsOmitted, shortHead)
+					} else if !artifactsComplete {
+						previewMissing := unretrievableArtifacts
+						if len(previewMissing) > 6 {
+							previewMissing = append(append([]string(nil), previewMissing[:6]...), fmt.Sprintf("等 %d 项", len(unretrievableArtifacts)))
+						}
+						evSummary += fmt.Sprintf("（交付文件不完整：仅上传 %d/%d 个改动文件，其余 %d 个超限且未提交到 Git，无法通过附件或 Git 取全：%s；请先在执行端提交并重新交付后再复核或签收）", artifactsDownloadable, artifactsTotal, artifactsOmitted, strings.Join(previewMissing, "、"))
 					}
 				}
 				cand := domain.DeliveryCandidate{
-					ID:                    "dc_" + uuid.NewString(),
-					RequestID:             candReqID,
-					RecordedBy:            actor,
-					RunID:                 in.RunID,
-					LeaseID:               in.LeaseID,
-					Round:                 round,
-					EventID:               in.EventID,
-					RepositoryID:          strings.TrimSpace(in.RepositoryID),
-					RepoOrigin:            strings.TrimSpace(in.RepoOrigin),
-					WorktreeID:            strings.TrimSpace(in.WorktreeID),
-					Branch:                strings.TrimSpace(in.Branch),
-					ExpectedBranch:        strings.TrimSpace(in.ExpectedBranch),
-					HeadCommit:            strings.TrimSpace(in.HeadCommit),
-					AncestorCommits:       in.AncestorCommits,
-					ContextVersion:        adoptedCV,
-					DecisionRevision:      adoptedDecRev,
-					HasDecisionRevision:   hasDecRev,
-					DeliveryKind:          deliveryKind,
-					MissingFiles:          missingFiles,
-					ViolatingFiles:        violatingFiles,
-					DeliverableIssues:     deliverableIssues,
-					BaselineCommit:        baseRef,
-					SourceKind:            "loop_verified",
-					EvidenceComplete:      evidenceComplete,
-					ArtifactsComplete:     artifactsComplete,
-					ArtifactsDownloadable: artifactsDownloadable,
-					ArtifactsTotal:        artifactsTotal,
-					ArtifactsOmittedCount: artifactsOmitted,
-					PatchDownloadURL:      patchDownloadURL,
-					GitFetchHint:          gitFetchHint,
-					Artifacts:             in.Files,
-					Checks:                in.Checks,
-					AppliedRules:          rulesUsed,
+					ID:                          "dc_" + uuid.NewString(),
+					RequestID:                   candReqID,
+					RecordedBy:                  actor,
+					RunID:                       in.RunID,
+					LeaseID:                     in.LeaseID,
+					Round:                       round,
+					EventID:                     in.EventID,
+					RepositoryID:                strings.TrimSpace(in.RepositoryID),
+					RepoOrigin:                  strings.TrimSpace(in.RepoOrigin),
+					WorktreeID:                  strings.TrimSpace(in.WorktreeID),
+					Branch:                      strings.TrimSpace(in.Branch),
+					ExpectedBranch:              strings.TrimSpace(in.ExpectedBranch),
+					HeadCommit:                  strings.TrimSpace(in.HeadCommit),
+					AncestorCommits:             in.AncestorCommits,
+					ContextVersion:              adoptedCV,
+					DecisionRevision:            adoptedDecRev,
+					HasDecisionRevision:         hasDecRev,
+					DeliveryKind:                deliveryKind,
+					MissingFiles:                missingFiles,
+					ViolatingFiles:              violatingFiles,
+					DeliverableIssues:           deliverableIssues,
+					BaselineCommit:              baseRef,
+					SourceKind:                  "loop_verified",
+					EvidenceComplete:            evidenceComplete,
+					ArtifactsComplete:           artifactsComplete,
+					ArtifactsDownloadable:       artifactsDownloadable,
+					ArtifactsTotal:              artifactsTotal,
+					ArtifactsOmittedCount:       artifactsOmitted,
+					OmittedFilesCommittedInHead: omittedCommittedInHead,
+					UnretrievableArtifacts:      unretrievableArtifacts,
+					PatchDownloadURL:            patchDownloadURL,
+					GitFetchHint:                gitFetchHint,
+					Artifacts:                   in.Files,
+					Checks:                      in.Checks,
+					AppliedRules:                rulesUsed,
 					VersionLabel:          fmt.Sprintf("V%d", existingCount+1),
 					CommitOrRef:           commitRef,
 					TargetEnv:             targetEnv,
