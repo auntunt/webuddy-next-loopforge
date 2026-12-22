@@ -22,6 +22,7 @@ import {
   openObjections,
 } from "../state/canvas";
 import { deliverySheet } from "../state/deliverySheet";
+import { isTopicClaimedOnServer } from "../state/unifiedTakeover";
 import type { Studio } from "../state/useStudioCanvas";
 import type { Item } from "../state/canvasLayout";
 import { type useTaskCards, latestDecision } from "./TaskBoard";
@@ -205,7 +206,20 @@ function Widget({
   const sheet = deliverySheet(detail);
   const acceptEntry = entries.findLast((e) => e.summary === "接手任务" || e.summary === "签收接单");
   const businessAccepted = topic.status === "resolved";
-  const accepted = Boolean(acceptEntry) || businessAccepted || Boolean(localSigned);
+  const serverClaimed = isTopicClaimedOnServer(topic, detail);
+  const runActive = Boolean(
+    detail?.latestRun &&
+      ["queued", "queued_for_device", "running", "verifying"].includes(
+        detail.latestRun.status ?? "",
+      ),
+  );
+  const accepted =
+    Boolean(acceptEntry) || serverClaimed || businessAccepted || Boolean(localSigned);
+  const claimedLabel =
+    detail?.takeoverRequest?.acceptedBy ||
+    topic.assigneeName ||
+    topic.executorDeviceName ||
+    "";
   const votes = entries.filter((e) => e.summary === "画布投票");
   const decision = latestDecision(detail);
   const isHandoffKind = kind === "handoff" || kind === "delivery";
@@ -248,12 +262,19 @@ function Widget({
   const runSignOnly = () => {
     setHandoffError("");
     setSigning(true);
-    void s
-      .entry(topic, "接手任务 · 人工接手", undefined, "接手任务")
-      .then(() => {
-        setLocalSigned("接手任务 · 人工接手");
-        s.notify("已接手");
-      })
+    const op = s.local[topic.id]
+      ? s.entry(topic, "接手任务 · 人工接手", undefined, "接手任务").then(() => {
+          setLocalSigned("接手任务 · 人工接手");
+          s.notify("已接手");
+        })
+      : s.dispatch(topic, s.device.id, true).then((result) => {
+          setLocalSigned(
+            result === "started"
+              ? `已认领并交给 ${s.device.label}`
+              : "已认领，交接待执行",
+          );
+        });
+    void op
       .catch((e) => {
         const msg = e instanceof Error ? e.message : String(e);
         setHandoffError(msg);
@@ -360,14 +381,18 @@ function Widget({
               <span>
                 {businessAccepted
                   ? `已完成业务验收${sheet.current?.versionLabel ? ` · ${sheet.current.versionLabel}` : ""}`
-                  : acceptEntry?.bodyMarkdown.split("\n")[0] || localSigned}
+                  : runActive
+                    ? `执行中${claimedLabel ? ` · ${claimedLabel}` : ""}`
+                    : claimedLabel
+                      ? `已由 ${claimedLabel} 接手`
+                      : acceptEntry?.bodyMarkdown.split("\n")[0] || localSigned}
               </span>
             </p>
             <div data-wb="handoff-after">
               <button type="button" onClick={() => s.setDetailId(topic.id)}>
                 查看详情 ↗
               </button>
-              {!(businessAccepted && !sheet.awaitingNextEnv) && (
+              {!(businessAccepted && !sheet.awaitingNextEnv) && !runActive && !serverClaimed && (
                 <button
                   type="button"
                   disabled={s.busy || signing || s.device.status === "offline"}
@@ -462,6 +487,7 @@ export function useArtifactNodes(
     const urgent = kind === "poll" && openObjections(detail).length > 0;
     const accepted =
       detail?.entries.some((e) => e.summary === "接手任务" || e.summary === "签收接单") ||
+      isTopicClaimedOnServer(topic, detail) ||
       topic.status === "resolved";
     const fresh = manual && topic.id === s.fresh;
     const collective = ["checklist", "timeline", "metric_matrix"].includes(kind);

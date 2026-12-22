@@ -188,8 +188,12 @@ export function DeskHome(p: HomeProps) {
           topics: p.collabTopics || [],
           issues: r?.issues || [],
           loops: b.sortedLoops,
+          currentUserId: r?.user?.id,
+          currentUserName: r?.user?.chineseName,
+          currentUserLogin: r?.user?.loginName,
         })
       : [];
+  const takeoverCount = activeCollabTopics.filter((t) => t.needsMyTakeover).length;
   const pending = questions.length + reviews.length;
   const working = b.activeCount;
   const unlisted = Math.max(0, b.totalCount - b.sortedLoops.length);
@@ -217,8 +221,9 @@ export function DeskHome(p: HomeProps) {
   const messages = [
     questions.length ? `有 ${questions.length} 个问题待确认` : '',
     reviews.length ? `${reviews.length} 份交付待验收` : '',
+    takeoverCount ? `${takeoverCount} 项任务等你接手` : '',
     working ? `${working} 项任务在后台执行` : '',
-    !questions.length && !reviews.length && !working && activeCollabTopics.length
+    !questions.length && !reviews.length && !takeoverCount && !working && activeCollabTopics.length
       ? `${activeCollabTopics.length} 项团队协作进行中`
       : '',
   ].filter(Boolean);
@@ -684,12 +689,16 @@ export function DeskHome(p: HomeProps) {
                               <small>
                                 {simple([
                                   project(t.projectId),
-                                  t.entryCount ? `${t.entryCount} 条讨论` : undefined,
+                                  t.assigneeName ? `执行 ${t.assigneeName}` : undefined,
+                                  t.reviewerName ? `复核 ${t.reviewerName}` : undefined,
                                   t.signerName ? `签收 ${t.signerName}` : undefined,
+                                  t.entryCount ? `${t.entryCount} 条讨论` : undefined,
                                 ])}
                               </small>
                             </span>
-                            <span className="wb-phase">{t.badge}</span>
+                            <span className={'wb-phase' + (t.needsMyTakeover ? ' takeover' : '')}>
+                              {t.badge}
+                            </span>
                             <ChevronRight size={16} />
                           </button>
                         ))}

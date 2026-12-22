@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { randomUUID } from '../adapters/utils';
+import { claimAndDispatchTeamTopic } from './unifiedTakeover';
 import {
   webuddyCompanionApi as api,
   type CollabKBSearchItem,
@@ -233,47 +234,26 @@ export function useWorkspaceCommands(
         opts?.resolvedProject ??
         projects.find((p) => `${p.environmentId}:${p.id}` === projectId || p.id === projectId);
       if (!project?.workspaceRoot) throw new Error('请选择这件事的本机执行项目目录。');
-      const { result } = await api.dropCollabTopic(base, id, {
-        workspacePath: project.workspaceRoot,
-        syncDoc: true,
-        syncSources: true,
-        expectedUpdatedAt: topic.updatedAt,
-        ...(topic.contextVersion ? { expectedContextVersion: topic.contextVersion } : {}),
-      });
-      const rawText = opts?.outline ? `${opts.outline}\n\n${result.promptText}` : result.promptText;
-      const polishRes =
-        opts?.polish === false
-          ? null
-          : await api
-              .polishCollabPrompt(base, {
-                topicId: id,
-                rawText,
-                targetDevice: opts?.device,
-              })
-              .catch(() => null);
-      const polished = polishRes?.polishedPrompt?.trim() ? polishRes : null;
-      const prompt = polished?.polishedPrompt ?? rawText;
-      const tool = opts?.toolId || 'codex';
-      const { session } = await api.startPtySession(base, {
-        topicId: id,
-        ...(project.worktreeId ? { worktreeId: project.worktreeId } : {}),
-        path: project.workspaceRoot,
+      const health = await api.fetchHealth(base).catch(() => null);
+      const tool: 'codex' | 'claude' = opts?.toolId === 'claude' ? 'claude' : 'codex';
+      const result = await claimAndDispatchTeamTopic({
+        base,
+        topic,
+        detail: topicDetail,
+        ...(health?.deviceId ? { targetDeviceId: health.deviceId } : {}),
         tool,
-        prompt,
-        syncDrop: true,
+        accept: true,
+        requestId: randomUUID(),
+        api,
       });
       options?.onCompanionRefresh?.();
-      if (!opts?.background && session?.id) {
-        options?.onOpenLocalTerminal?.(session.worktreeId || project.worktreeId, session.id);
-      }
       setReceipt({
-        text: polished
-          ? `已整理指令 · 引用 ${polished.matchedSources?.length ?? polished.kbHits?.length ?? 0} 条知识 · 启动 ${opts?.agentLabel || tool}`
-          : `已启动 ${opts?.agentLabel || tool} 执行`,
+        text: result.alreadyActive
+          ? '当前已有进行中的执行轮次'
+          : `已认领并启动 ${opts?.agentLabel || tool} 执行`,
         topicId: id,
-        sources: polished?.matchedSources ?? [],
-        original: result.promptText,
-        ...(polished ? { polished: prompt } : {}),
+        sources: [],
+        original: topic.docMarkdown || topic.title,
       });
       await refresh(id);
       return;

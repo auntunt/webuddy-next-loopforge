@@ -4,6 +4,7 @@ import { aggregateDeskCollabTopics } from './deskTopics.ts';
 import { buildCancelLoopGuardFromState } from '../studio/client.ts';
 import { deliverySheet, candidateChip } from '../studio/state/deliverySheet.ts';
 import { taskPresentation } from '../studio/state/taskPresentation.ts';
+import { claimAndDispatchTeamTopic, isTopicClaimedOnServer } from '../studio/state/unifiedTakeover.ts';
 
 test('aggregateDeskCollabTopics includes standalone active topics and deduplicates issues/loops/widgets', () => {
   const topics = [
@@ -324,4 +325,207 @@ test('WExam P2: taskPresentation must not show 正在做 when authoritative late
   };
   const pres = taskPresentation(topic, detail, null, undefined, staleRunningLoop);
   assert.equal(pres.label, '没有完成', 'failed latestRun at same round must beat stale running loop');
+});
+
+test('WExam P2: exited PTY with non-zero exitCode immediately reports 没有完成 over stale running server run', () => {
+  const topic = {
+    id: 'ct_pty_exit_1',
+    projectId: 'proj-wexam',
+    slug: 'resume',
+    title: '断点续学',
+    status: 'active',
+    docMarkdown: '实现断点续学',
+    createdAt: '2026-12-22T01:00:00Z',
+    updatedAt: '2026-12-22T01:00:10Z',
+  };
+  const detail = {
+    topic,
+    sources: [],
+    entries: [],
+    latestRun: {
+      id: 'run_stale',
+      topicId: topic.id,
+      status: 'running',
+      round: 1,
+      createdAt: '2026-12-22T01:00:05Z',
+      updatedAt: '2026-12-22T01:00:06Z',
+    },
+  };
+  const exitedPty = {
+    id: 'pty_1',
+    topicId: topic.id,
+    worktreePath: '/tmp/wexam',
+    toolId: 'claude',
+    command: 'claude',
+    state: 'exited',
+    startedAt: '2026-12-22T01:00:05Z',
+    lastOutputAt: '2026-12-22T01:00:08Z',
+    exitCode: 1,
+  };
+  const pres = taskPresentation(topic, detail, null, exitedPty, null);
+  assert.equal(pres.label, '没有完成', 'exited PTY (exitCode=1) must override stale running status');
+});
+
+test('WExam P2: aggregateDeskCollabTopics highlights 你来接手 for assigned-to-me or open unassigned topics', () => {
+  const topics = [
+    {
+      id: 'ct_assigned_me',
+      projectId: 'proj-wexam',
+      slug: 'w1',
+      title: '指派给林溪的任务',
+      status: 'active',
+      docMarkdown: '断点续学',
+      assigneeUserId: 4,
+      assigneeName: '林溪',
+      reviewerUserId: 5,
+      reviewerName: '苏宁',
+      signerUserId: 3,
+      signerName: '周悦',
+      createdBy: '周悦',
+      entryCount: 1,
+      createdAt: '2026-12-22T08:00:00Z',
+      updatedAt: '2026-12-22T08:01:00Z',
+    },
+    {
+      id: 'ct_open_team',
+      projectId: 'proj-wexam',
+      slug: 'w2',
+      title: '未指派团队需求',
+      status: 'active',
+      docMarkdown: '断点续学',
+      signerUserId: 3,
+      signerName: '周悦',
+      createdBy: '周悦',
+      entryCount: 1,
+      createdAt: '2026-12-22T08:02:00Z',
+      updatedAt: '2026-12-22T08:03:00Z',
+    },
+  ];
+  const rows = aggregateDeskCollabTopics({
+    topics,
+    issues: [],
+    loops: [],
+    currentUserId: 4,
+    currentUserName: '林溪',
+    currentUserLogin: 'linxi',
+  });
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].badge, '你来接手');
+  assert.equal(rows[0].needsMyTakeover, true);
+  assert.equal(rows[1].badge, '你来接手');
+  assert.equal(rows[1].needsMyTakeover, true);
+});
+
+test('WExam P0-1: claimAndDispatchTeamTopic atomically calls acceptTakeover and NEVER falls back on 409 takeover_already_accepted', async () => {
+  const topic = {
+    id: 'ct_unassigned_1',
+    projectId: 'proj-wexam',
+    slug: 'resume',
+    title: '断点续学',
+    status: 'active',
+    docMarkdown: '实现断点续学',
+    updatedAt: '2026-12-22T01:00:00Z',
+    contextVersion: 1,
+    createdAt: '2026-12-22T01:00:00Z',
+  };
+  const calls = [];
+  const res1 = await claimAndDispatchTeamTopic({
+    base: 'http://127.0.0.1:4190',
+    topic,
+    detail: { topic, sources: [], entries: [], workSummary: { state: 'waiting_takeover' } },
+    targetDeviceId: 'dev-linxi',
+    tool: 'claude',
+    accept: true,
+    requestId: 'req-1',
+    api: {
+      acceptTakeover: async (_b, tid, body) => {
+        calls.push({ fn: 'acceptTakeover', tid, body });
+        return { ok: true, deviceOnline: true, topic: { ...topic, executorDeviceId: 'dev-linxi' } };
+      },
+      dispatchCollabTopic: async (_b, tid, body) => {
+        calls.push({ fn: 'dispatchCollabTopic', tid, body });
+        return { ok: true, deviceOnline: true };
+      },
+      pollCollabCommands: async () => {
+        calls.push({ fn: 'pollCollabCommands' });
+        return { ok: true, applied: 1 };
+      },
+    },
+  });
+  assert.equal(res1.mode, 'accepted_takeover');
+  assert.equal(calls.filter((c) => c.fn === 'acceptTakeover').length, 1);
+  assert.equal(calls.filter((c) => c.fn === 'dispatchCollabTopic').length, 0);
+  assert.equal(calls.filter((c) => c.fn === 'pollCollabCommands').length, 1);
+
+  // Second colleague receiving 409 takeover_already_accepted MUST propagate error and NEVER dispatch!
+  let secondDispatched = false;
+  await assert.rejects(
+    () =>
+      claimAndDispatchTeamTopic({
+        base: 'http://127.0.0.1:4190',
+        topic,
+        detail: { topic, sources: [], entries: [], workSummary: { state: 'waiting_takeover' } },
+        targetDeviceId: 'dev-suning',
+        tool: 'codex',
+        accept: true,
+        requestId: 'req-2',
+        api: {
+          acceptTakeover: async () => {
+            const err = new Error('该请求已由 林溪 接手');
+            err.status = 409;
+            err.code = 'takeover_already_accepted';
+            throw err;
+          },
+          dispatchCollabTopic: async () => {
+            secondDispatched = true;
+            return { ok: true };
+          },
+          pollCollabCommands: async () => ({ ok: true, applied: 0 }),
+        },
+      }),
+    /已由 林溪 接手/,
+  );
+  assert.equal(secondDispatched, false, '409 takeover_already_accepted must NEVER fall back to dispatch');
+
+  // Topic without takeover_request (404 takeover_not_found) falls back cleanly to /dispatch
+  const fallbackCalls = [];
+  const res3 = await claimAndDispatchTeamTopic({
+    base: 'http://127.0.0.1:4190',
+    topic,
+    detail: { topic, sources: [], entries: [] },
+    targetDeviceId: 'dev-linxi',
+    tool: 'codex',
+    accept: true,
+    requestId: 'req-3',
+    api: {
+      acceptTakeover: async () => {
+        const err = new Error('当前没有待接手的请求');
+        err.status = 404;
+        err.code = 'takeover_not_found';
+        throw err;
+      },
+      dispatchCollabTopic: async (_b, tid, body) => {
+        fallbackCalls.push({ tid, body });
+        return { ok: true, deviceOnline: true, alreadyActive: false };
+      },
+      pollCollabCommands: async () => ({ ok: true, applied: 1 }),
+    },
+  });
+  assert.equal(res3.mode, 'dispatched');
+  assert.equal(fallbackCalls.length, 1);
+
+  assert.equal(
+    isTopicClaimedOnServer(topic, { topic, sources: [], entries: [], workSummary: { state: 'waiting_takeover' } }),
+    false,
+  );
+  assert.equal(
+    isTopicClaimedOnServer(topic, {
+      topic,
+      sources: [],
+      entries: [],
+      takeoverRequest: { status: 'accepted', acceptedBy: '林溪' },
+      workSummary: { state: 'running' },
+    }),
+    true,
+  );
 });

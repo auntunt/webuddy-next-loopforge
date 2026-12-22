@@ -316,6 +316,9 @@ export interface DeliveryArtifact {
   path: string;
   change?: string;
   evidence?: string;
+  url?: string;
+  preview?: string;
+  sizeBytes?: number;
 }
 
 export interface DeliveryCheck {
@@ -435,6 +438,12 @@ export interface DeliveryCandidate {
   round?: number;
   sourceKind?: string;
   evidenceComplete?: boolean;
+  artifactsComplete?: boolean;
+  artifactsDownloadable?: number;
+  artifactsTotal?: number;
+  artifactsOmittedCount?: number;
+  patchDownloadUrl?: string;
+  gitFetchHint?: string;
   artifacts?: DeliveryArtifact[];
   checks?: DeliveryCheck[];
   appliedRules?: CollabRuleRef[];
@@ -628,6 +637,17 @@ export interface CollabTopicDetail {
   ruleConflicts?: CollabRuleConflict[];
   latestRun?: CollabDispatchRunSummary | null;
   formalReview?: CollabFormalReviewSummary | null;
+  takeoverRequest?: {
+    id?: string;
+    status?: 'open' | 'accepted' | 'cancelled' | string;
+    assigneeUserId?: number;
+    assigneeName?: string;
+    acceptedBy?: string;
+    acceptedByUserId?: number;
+    acceptedDeviceId?: string;
+    requestedTool?: string;
+    toolExplicit?: boolean;
+  } | null;
   workSummary?: {
     review?: CollabFormalReviewSummary | null;
     formalReview?: CollabFormalReviewSummary | null;
@@ -771,6 +791,8 @@ export function buildCancelLoopGuardFromState(loop: CollabLoopState | null | und
 }
 
 export const webuddyCompanionApi = {
+  fetchHealth: (base: string) =>
+    req<{ ok?: boolean; deviceId?: string; deviceName?: string }>(base, '/api/health'),
   fetchLocalTools: (base: string) =>
     req<{ ok: boolean; tools: CompanionToolInfo[] }>(base, '/api/tools'),
   astraReview: (
@@ -821,8 +843,29 @@ export const webuddyCompanionApi = {
       method: 'POST',
       body: JSON.stringify(body),
     }),
-  acceptTakeover: (base: string, topicId: string, body: { requestId?: string; note?: string }) =>
-    req<{ ok?: boolean }>(base, `/api/collab/topics/${encodeURIComponent(topicId)}/accept-takeover`, {
+  acceptTakeover: (
+    base: string,
+    topicId: string,
+    body: {
+      requestId?: string;
+      deviceId?: string;
+      tool?: 'codex' | 'claude';
+      note?: string;
+      expectedUpdatedAt?: string;
+      expectedContextVersion?: number;
+      confirmToolSwitch?: boolean;
+    },
+  ) =>
+    req<{
+      ok?: boolean;
+      replay?: boolean;
+      topic?: CollabTopic;
+      run?: CollabDispatchRunSummary;
+      command?: CollabCommand;
+      deviceOnline?: boolean;
+      targetDeviceId?: string;
+      targetDeviceName?: string;
+    }>(base, `/api/collab/topics/${encodeURIComponent(topicId)}/accept-takeover`, {
       method: 'POST',
       body: JSON.stringify(body),
     }),

@@ -33,6 +33,7 @@ import {
 } from './canvas';
 import { isExecutableCliAgent } from './localAgents';
 import { quickTitle, sendCommandDraft } from './sendCommandDraft';
+import { claimAndDispatchTeamTopic } from './unifiedTakeover';
 import {
   ModelUnavailable,
   StartedWithWarning,
@@ -107,6 +108,7 @@ export function useStudioCanvas(
     }
   }
   const [deviceId, setDeviceId] = useState('');
+  const [localDeviceId, setLocalDeviceId] = useState('');
   const [fleet, setFleet] = useState<CollabDevices | null>(null);
   const [localTools, setLocalTools] = useState<CompanionToolInfo[]>([]);
   const [ptySessions, setPtySessions] = useState<CompanionPtySession[]>([]);
@@ -182,6 +184,12 @@ export function useStudioCanvas(
     let stopped = false;
     const load = () => {
       void api
+        .fetchHealth(base)
+        .then((v) => {
+          if (!stopped && v?.deviceId) setLocalDeviceId(v.deviceId);
+        })
+        .catch(() => {});
+      void api
         .fetchLocalTools(base)
         .then((v) => {
           if (!stopped && Array.isArray(v?.tools)) setLocalTools(v.tools);
@@ -235,6 +243,51 @@ export function useStudioCanvas(
       clearInterval(timer);
     };
   }, [base]);
+
+  const hasLivePty = ptySessions.some((s) => s.state !== 'exited');
+  useEffect(() => {
+    if (!base || (!hasLivePty && !detailId)) return;
+    let stopped = false;
+    const poll = () => {
+      if (stopped) return;
+      void api
+        .listPtySessions(base)
+        .then((v) => {
+          if (!stopped && Array.isArray(v?.sessions)) setPtySessions(v.sessions);
+        })
+        .catch(() => {});
+    };
+    const timer = setInterval(poll, 1500);
+    return () => {
+      stopped = true;
+      clearInterval(timer);
+    };
+  }, [base, hasLivePty, detailId]);
+
+  useEffect(() => {
+    if (!base || typeof EventSource === 'undefined') return;
+    let stopped = false;
+    let es: EventSource | null = null;
+    try {
+      es = new EventSource(`${base.replace(/\/$/, '')}/api/webuddy/events`);
+      const onChanged = () => {
+        if (stopped) return;
+        void refreshPtySessions();
+        if (detailId && !local[detailId]) {
+          void data.refresh(detailId).catch(() => {});
+        }
+      };
+      es.addEventListener('collab_changed', onChanged);
+      es.addEventListener('run_changed', onChanged);
+      es.addEventListener('issue_changed', onChanged);
+    } catch {
+      es = null;
+    }
+    return () => {
+      stopped = true;
+      if (es) es.close();
+    };
+  }, [base, detailId, local, refreshPtySessions, data.refresh]);
 
   const remote = uniqueLabels(
     (fleet?.devices ?? [])
@@ -774,35 +827,12 @@ export function useStudioCanvas(
     return res.loop;
   }
 
-  async function handToLocal(
-    topic: CollabTopic,
-    chosen: StudioDevice,
-    outline: string,
-    accept: boolean,
-  ) {
-    const { workspacePath, project } = await resolveTopicWorkspacePath(topic, chosen);
-    if (!workspacePath) {
-      setDeviceId(chosen.id);
-      if (!detailId) setPanel(PANEL.agent);
-      throw new Error(`先在「AI 与设备」或「本地工作区」为 ${chosen.label} 关联目标目录`);
-    }
-    const tool = resolveLocalCliTool(chosen);
-    if (accept) {
-      await entry(topic, `接手任务 · 本机 ${chosen.label} · ${workspacePath}`, undefined, '接手任务');
-    }
-    const prompt = outline.trim() || metadata(topic).rawSpoken || topic.docMarkdown || topic.title;
-    const { session } = await api.startPtySession(base, {
-      topicId: topic.id,
-      ...(project?.worktreeId ? { worktreeId: project.worktreeId } : {}),
-      path: workspacePath,
-      tool,
-      prompt,
-      syncDrop: true,
-    });
-    setPtySessions((old) => [session, ...old.filter((item) => item.id !== session.id)]);
-    opts?.onCompanionRefresh?.();
-    setDetailId(topic.id);
-    notify(`已启动本机 ${chosen.label}`);
+  async function resolveLocalDeviceId(): Promise<string> {
+    if (localDeviceId) return localDeviceId;
+    const health = await api.fetchHealth(base).catch(() => null);
+    const id = health?.deviceId?.trim() ?? '';
+    if (id) setLocalDeviceId(id);
+    return id;
   }
 
   async function dispatch(
@@ -819,10 +849,6 @@ export function useStudioCanvas(
       devices.find((d) => d.id === target) ??
       (target === LOCAL_AGENT_ID ? defaultLocal : undefined);
     if (!dest || dest.status === 'offline') throw new Error('所选 AI 已离线或未就绪');
-    if (dest.role === 'local' && !local[topic.id]) {
-      await handToLocal(topic, dest, outline, accept);
-      return 'started';
-    }
     const command = outline || metadata(topic).rawSpoken || topic.docMarkdown || topic.title;
     const summary = accept ? '接手任务' : '跨设备派发';
     if (local[topic.id]) {
@@ -830,27 +856,64 @@ export function useStudioCanvas(
       notify('仅在本地记录，未启动 Agent');
       return 'local-only';
     }
-    const queued = await api.dispatchCollabTopic(base, topic.id, {
-      requestId: randomUUID(),
-      tool: resolveLocalCliTool(dest) === 'claude' ? 'claude' : 'codex',
-      deviceId: dest.id,
-      ...(topic.repositoryId ? { repositoryId: topic.repositoryId } : {}),
-      ...(topic.boundWorkspaceId ? { boundWorkspaceId: topic.boundWorkspaceId } : {}),
-      ...(topic.baseBranch ? { baseBranch: topic.baseBranch } : {}),
-      ...(topic.headCommitSha ? { headCommitSha: topic.headCommitSha } : {}),
-      expectedUpdatedAt: topic.updatedAt,
-      ...(topic.contextVersion ? { expectedContextVersion: topic.contextVersion } : {}),
-    });
+    const isLocalTarget = dest.role === 'local';
+    if (isLocalTarget) {
+      const { workspacePath } = await resolveTopicWorkspacePath(topic, dest);
+      if (!workspacePath) {
+        setDeviceId(dest.id);
+        if (!detailId) setPanel(PANEL.agent);
+        throw new Error(`先在「AI 与设备」或「本地工作区」为 ${dest.label} 关联目标目录`);
+      }
+    }
+    const targetDeviceId = isLocalTarget ? await resolveLocalDeviceId() : dest.id;
+    const serverTool: 'codex' | 'claude' =
+      resolveLocalCliTool(dest) === 'claude' ? 'claude' : 'codex';
+    const trimmedOutline = outline.trim();
+    const baseText = (metadata(topic).rawSpoken || topic.docMarkdown || topic.title || '').trim();
+    if (trimmedOutline && trimmedOutline !== baseText) {
+      await entry(topic, trimmedOutline, undefined, '补充执行指示').catch(() => {});
+    }
+    let result;
+    try {
+      result = await claimAndDispatchTeamTopic({
+        base,
+        topic,
+        detail: details[topic.id],
+        ...(targetDeviceId ? { targetDeviceId } : {}),
+        tool: serverTool,
+        accept,
+        requestId: randomUUID(),
+        api,
+      });
+    } catch (err) {
+      await data.refresh(topic.id).catch(() => {});
+      opts?.onCompanionRefresh?.();
+      throw err;
+    }
     await data.refresh(topic.id).catch(() => {});
+    void refreshPtySessions();
+    opts?.onCompanionRefresh?.();
     setDetailId(topic.id);
+    if (result.alreadyActive) {
+      notify('当前已有进行中的执行轮次；新决议将在下一安全阶段采纳');
+      return 'handoff-recorded';
+    }
+    if (result.mode === 'accepted_takeover') {
+      notify(
+        result.deviceOnline
+          ? `已认领并交给 ${dest.label} 开始执行`
+          : `已认领任务。${dest.label}恢复后自动继续`,
+      );
+      return isLocalTarget ? 'started' : 'handoff-recorded';
+    }
     notify(
-      queued.alreadyActive
-        ? '当前已有进行中的执行轮次；新决议将在下一安全阶段采纳'
-        : queued.deviceOnline
-          ? `任务已派发至 ${dest.label}（等待接收）`
-          : `任务已保存。${dest.label}恢复后继续，无需再次提交`,
+      result.deviceOnline
+        ? isLocalTarget
+          ? `已通过统一任务流启动本机 ${dest.label}`
+          : `任务已派发至 ${dest.label}（等待接收）`
+        : `任务已保存。${dest.label}恢复后继续，无需再次提交`,
     );
-    return 'handoff-recorded';
+    return isLocalTarget ? 'started' : 'handoff-recorded';
   }
 
   async function send(draft: CommandDraft, progress: (next: CommandDraft) => void) {

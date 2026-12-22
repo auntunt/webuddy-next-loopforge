@@ -102,12 +102,35 @@ export function useWorkspaceData(base: string) {
 
     document.addEventListener('visibilitychange', wake);
     window.addEventListener('focus', wake);
+    let es: EventSource | null = null;
+    let sseTimer: ReturnType<typeof setTimeout> | null = null;
+    const onServerEvent = () => {
+      if (stopped) return;
+      if (sseTimer) clearTimeout(sseTimer);
+      sseTimer = setTimeout(() => {
+        if (stopped) return;
+        versions.clear();
+        void sync();
+      }, 150);
+    };
+    if (typeof EventSource !== 'undefined') {
+      try {
+        es = new EventSource(`${base.replace(/\/$/, '')}/api/webuddy/events`);
+        es.addEventListener('collab_changed', onServerEvent);
+        es.addEventListener('issue_changed', onServerEvent);
+        es.addEventListener('run_changed', onServerEvent);
+      } catch {
+        es = null;
+      }
+    }
     void sync();
     return () => {
       stopped = true;
       document.removeEventListener('visibilitychange', wake);
       window.removeEventListener('focus', wake);
       clearTimeout(timer);
+      if (sseTimer) clearTimeout(sseTimer);
+      if (es) es.close();
     };
   }, [base, removedId]);
 

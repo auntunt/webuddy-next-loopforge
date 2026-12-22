@@ -5,6 +5,7 @@ import (
 	"agentflow/internal/repo"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -190,5 +191,103 @@ func TestFeishuWSManagerLongConnectionReceivesEventAndAcks(t *testing.T) {
 	statuses := mgr.Status()
 	if len(statuses) != 1 || !statuses[0].Connected || statuses[0].EventsHandled != 1 {
 		t.Fatalf("unexpected WS status: %+v", statuses)
+	}
+}
+
+func TestFeishuWSEventHandlerErrorReturnsCode500AndProviderErrorLabel(t *testing.T) {
+	store, err := repo.OpenTest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	proj := domain.Project{ID: "proj-ws-err", Key: "WSE", Name: "WS 错误测试"}
+	if err := store.PutProject(proj); err != nil {
+		t.Fatal(err)
+	}
+	bot := domain.NotificationBot{
+		ID:                 "bot-feishu-ws-err",
+		ProjectID:          proj.ID,
+		Provider:           domain.BotProviderFeishuApp,
+		Name:               "Webuddy WS 错误测试",
+		BotID:              "cli_ws_err_001",
+		Enabled:            true,
+		InteractionEnabled: true,
+		SecretConfigured:   true,
+	}
+	if err := store.SaveNotificationBot(bot, "secret-ws-err"); err != nil {
+		t.Fatal(err)
+	}
+
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	ackCh := make(chan FeishuWSFrame, 1)
+	var srvURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/callback/ws/endpoint":
+			wsURL := "ws" + strings.TrimPrefix(srvURL, "http") + "/ws?service_id=43"
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{
+					"URL":          wsURL,
+					"ClientConfig": map[string]int{"ReconnectCount": -1, "ReconnectInterval": 5, "PingInterval": 60},
+				},
+			})
+		case "/ws":
+			conn, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			push := FeishuWSFrame{
+				SeqID:   201,
+				LogID:   202,
+				Service: 43,
+				Method:  feishuWSFrameData,
+				Headers: []FeishuWSHeader{
+					{Key: feishuWSHeaderType, Value: feishuWSMessageEvent},
+					{Key: feishuWSHeaderMessageID, Value: "msg-ws-err-1"},
+					{Key: feishuWSHeaderSum, Value: "1"},
+					{Key: feishuWSHeaderSeq, Value: "0"},
+				},
+				Payload: []byte(`{"schema":"2.0","header":{"event_id":"ev_err_1","event_type":"im.message.receive_v1"}}`),
+			}
+			_ = conn.WriteMessage(websocket.BinaryMessage, MarshalFeishuWSFrame(push))
+			_, rawAck, err := conn.ReadMessage()
+			if err == nil {
+				if ack, uErr := UnmarshalFeishuWSFrame(rawAck); uErr == nil {
+					ackCh <- ack
+				}
+			}
+			time.Sleep(150 * time.Millisecond)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	mgr := NewFeishuWSManager(store, NewFeishuAppProvider())
+	mgr.EndpointURL = srv.URL + "/callback/ws/endpoint"
+	mgr.OnEvent = func(_ context.Context, _ domain.NotificationBot, _ string, _ []byte) error {
+		return errors.New("simulated reply delivery failure")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	mgr.Start(ctx)
+
+	select {
+	case ack := <-ackCh:
+		if !strings.Contains(string(ack.Payload), `"code":500`) {
+			t.Fatalf("P1-4 REPRODUCED: expected {\"code\":500} on WS OnEvent error, got %s", string(ack.Payload))
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for Feishu WS error ACK frame")
+	}
+
+	feishuErr := &ProviderError{Code: 888, Message: "飞书回复失败：simulated interruption"}
+	if strings.Contains(feishuErr.Error(), "企业微信") {
+		t.Fatalf("Feishu ProviderError mislabeled as WeCom: %s", feishuErr.Error())
 	}
 }

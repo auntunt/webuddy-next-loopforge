@@ -9,53 +9,72 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"regexp"
 	"strings"
-	"sync"
 	"time"
+	"unicode"
 
 	"github.com/gin-gonic/gin"
 )
 
 var (
-	feishuEventDedupMu   sync.Mutex
-	feishuEventDedup     = map[string]*feishuEventState{}
 	feishuMentionRe      = regexp.MustCompile(`@_user_\d+\s*`)
-	feishuProjectTagRe   = regexp.MustCompile(`(?s)^(?:#([^\s#]+)|\[([^\]]+)\])\s+(.+)$`)
 	feishuDigitsOnlyRe   = regexp.MustCompile(`^\d+$`)
-	feishuRoleAssigneeRe = regexp.MustCompile(`(?:^|[\s，,；;])(?:执行|负责|开发|指派)[:：]\s*([^\s，,；;]+)`)
-	feishuRoleReviewerRe = regexp.MustCompile(`(?:^|[\s，,；;])(?:复核|测试|评审)[:：]\s*([^\s，,；;]+)`)
-	feishuRoleSignerRe   = regexp.MustCompile(`(?:^|[\s，,；;])(?:签收|验收)[:：]\s*([^\s，,；;]+)`)
+	feishuRoleAssigneeRe = regexp.MustCompile(`(?:^|[\s，,；;。\.！？!?、/\|）\)】\]])(执行|负责|开发|指派)[:：][ \t]*([^\s，,；;。\.！？!?、/\|）\)】\]]*)`)
+	feishuRoleReviewerRe = regexp.MustCompile(`(?:^|[\s，,；;。\.！？!?、/\|）\)】\]])(复核|测试|评审)[:：][ \t]*([^\s，,；;。\.！？!?、/\|）\)】\]]*)`)
+	feishuRoleSignerRe   = regexp.MustCompile(`(?:^|[\s，,；;。\.！？!?、/\|）\)】\]])(签收|验收)[:：][ \t]*([^\s，,；;。\.！？!?、/\|）\)】\]]*)`)
+	feishuASCIILoginRe   = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9._-]{1,23}$`)
 )
 
 type feishuEventState struct {
 	inFlight  bool
+	retrying  bool
 	action    string
 	topicID   string
 	replyMD   string
 	replySent bool
+	attempts  int
 	updatedAt time.Time
 }
 
-func beginFeishuEvent(eventID string) (existing *feishuEventState, retryReply bool, skip bool) {
+func (h *collabHandlers) beginFeishuEvent(eventID string) (existing *feishuEventState, retryReply bool, skip bool) {
 	eventID = strings.TrimSpace(eventID)
 	if eventID == "" {
 		return nil, false, false
 	}
-	feishuEventDedupMu.Lock()
-	defer feishuEventDedupMu.Unlock()
+	h.feishuDedupMu.Lock()
+	defer h.feishuDedupMu.Unlock()
+	if h.feishuDedup == nil {
+		h.feishuDedup = map[string]*feishuEventState{}
+	}
 	now := time.Now()
-	if len(feishuEventDedup) > 512 {
-		for k, st := range feishuEventDedup {
-			if !st.inFlight && now.Sub(st.updatedAt) > 15*time.Minute {
-				delete(feishuEventDedup, k)
+	if len(h.feishuDedup) > 512 {
+		for k, st := range h.feishuDedup {
+			if !st.inFlight && !st.retrying && now.Sub(st.updatedAt) > 15*time.Minute {
+				delete(h.feishuDedup, k)
 			}
 		}
 	}
-	if st, exists := feishuEventDedup[eventID]; exists {
+	st, exists := h.feishuDedup[eventID]
+	if !exists && h.repo != nil {
+		if rec, found, err := h.repo.GetFeishuEventReceipt(eventID); err == nil && found {
+			st = &feishuEventState{
+				action:    rec.Action,
+				topicID:   rec.TopicID,
+				replyMD:   rec.ReplyMD,
+				replySent: rec.ReplySent,
+				attempts:  rec.Attempts,
+				updatedAt: rec.UpdatedAt,
+			}
+			h.feishuDedup[eventID] = st
+			exists = true
+		}
+	}
+	if exists && st != nil {
 		if st.inFlight || st.replySent {
 			cp := *st
 			return &cp, false, true
@@ -67,33 +86,147 @@ func beginFeishuEvent(eventID string) (existing *feishuEventState, retryReply bo
 			return &cp, true, false
 		}
 	}
-	st := &feishuEventState{inFlight: true, updatedAt: now}
-	feishuEventDedup[eventID] = st
+	st = &feishuEventState{inFlight: true, updatedAt: now}
+	h.feishuDedup[eventID] = st
 	return nil, false, false
 }
 
-func finishFeishuEvent(eventID, action, topicID, replyMD string, replySent bool, drop bool) {
+func (h *collabHandlers) finishFeishuEvent(eventID string, bot domain.NotificationBot, messageID, chatID, action, topicID, replyMD string, replySent bool, lastErr string, drop bool) {
 	eventID = strings.TrimSpace(eventID)
 	if eventID == "" {
 		return
 	}
-	feishuEventDedupMu.Lock()
-	defer feishuEventDedupMu.Unlock()
+	h.feishuDedupMu.Lock()
+	if h.feishuDedup == nil {
+		h.feishuDedup = map[string]*feishuEventState{}
+	}
 	if drop {
-		delete(feishuEventDedup, eventID)
+		delete(h.feishuDedup, eventID)
+		h.feishuDedupMu.Unlock()
 		return
 	}
-	st, ok := feishuEventDedup[eventID]
+	st, ok := h.feishuDedup[eventID]
 	if !ok {
 		st = &feishuEventState{}
-		feishuEventDedup[eventID] = st
+		h.feishuDedup[eventID] = st
 	}
 	st.inFlight = false
 	st.action = action
 	st.topicID = topicID
 	st.replyMD = replyMD
 	st.replySent = replySent
+	st.attempts++
 	st.updatedAt = time.Now()
+	attempts := st.attempts
+	h.feishuDedupMu.Unlock()
+
+	if h.repo != nil {
+		_ = h.repo.SaveFeishuEventReceipt(domain.FeishuEventReceipt{
+			EventID:   eventID,
+			BotID:     bot.ID,
+			MessageID: strings.TrimSpace(messageID),
+			ChatID:    strings.TrimSpace(chatID),
+			Action:    action,
+			TopicID:   topicID,
+			ReplyMD:   replyMD,
+			ReplySent: replySent,
+			Attempts:  attempts,
+			LastError: strings.TrimSpace(lastErr),
+		})
+	}
+}
+
+func (h *collabHandlers) scheduleFeishuReplyRetry(eventID string, bot domain.NotificationBot, messageID, chatID, action, topicID, replyMD string) {
+	eventID = strings.TrimSpace(eventID)
+	if eventID == "" || strings.TrimSpace(replyMD) == "" {
+		return
+	}
+	h.feishuDedupMu.Lock()
+	if h.feishuDedup == nil {
+		h.feishuDedup = map[string]*feishuEventState{}
+	}
+	st, ok := h.feishuDedup[eventID]
+	if !ok {
+		st = &feishuEventState{
+			action:    action,
+			topicID:   topicID,
+			replyMD:   replyMD,
+			updatedAt: time.Now(),
+		}
+		h.feishuDedup[eventID] = st
+	}
+	if st.replySent || st.retrying {
+		h.feishuDedupMu.Unlock()
+		return
+	}
+	st.retrying = true
+	h.feishuDedupMu.Unlock()
+
+	go func() {
+		backoffs := []time.Duration{
+			750 * time.Millisecond,
+			1500 * time.Millisecond,
+			3 * time.Second,
+			6 * time.Second,
+			12 * time.Second,
+			25 * time.Second,
+		}
+		defer func() {
+			h.feishuDedupMu.Lock()
+			if cur, exists := h.feishuDedup[eventID]; exists {
+				cur.retrying = false
+			}
+			h.feishuDedupMu.Unlock()
+		}()
+		for _, wait := range backoffs {
+			time.Sleep(wait)
+			h.feishuDedupMu.Lock()
+			cur, exists := h.feishuDedup[eventID]
+			if !exists || cur.replySent {
+				h.feishuDedupMu.Unlock()
+				return
+			}
+			if cur.inFlight {
+				h.feishuDedupMu.Unlock()
+				continue
+			}
+			cur.inFlight = true
+			cur.updatedAt = time.Now()
+			h.feishuDedupMu.Unlock()
+
+			retryCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			err := h.replyFeishuEvent(retryCtx, bot, messageID, chatID, replyMD)
+			cancel()
+			if err == nil {
+				h.finishFeishuEvent(eventID, bot, messageID, chatID, action, topicID, replyMD, true, "", false)
+				return
+			}
+			log.Printf("[feishu-reply-retry] event=%s bot=%s failed: %v", eventID, bot.ID, err)
+			h.finishFeishuEvent(eventID, bot, messageID, chatID, action, topicID, replyMD, false, err.Error(), false)
+		}
+	}()
+}
+
+// recoverPendingFeishuReceipts resumes automatic redelivery for recent unsent Feishu
+// receipt cards persisted before a server restart.
+func (h *collabHandlers) recoverPendingFeishuReceipts() {
+	if h == nil || h.repo == nil || h.notifications == nil || h.notifications.service == nil {
+		return
+	}
+	pending, err := h.repo.ListPendingFeishuEventReceipts(time.Now().UTC().Add(-30*time.Minute), 50)
+	if err != nil || len(pending) == 0 {
+		return
+	}
+	for _, rec := range pending {
+		if rec.ReplySent || strings.TrimSpace(rec.ReplyMD) == "" {
+			continue
+		}
+		bot, bErr := h.repo.NotificationBot(rec.BotID)
+		if bErr != nil || !bot.Enabled || bot.NormalizedProvider() != domain.BotProviderFeishuApp {
+			continue
+		}
+		h.scheduleFeishuReplyRetry(rec.EventID, bot, rec.MessageID, rec.ChatID, rec.Action, rec.TopicID, rec.ReplyMD)
+	}
 }
 
 type feishuEventEnvelope struct {
@@ -233,7 +366,9 @@ func (h *collabHandlers) feishuEvents(c *gin.Context) {
 
 func (h *collabHandlers) processFeishuEvent(ctx context.Context, bot domain.NotificationBot, env feishuEventEnvelope) (string, string, error) {
 	eventID := strings.TrimSpace(env.Header.EventID)
-	prev, retryReply, skip := beginFeishuEvent(eventID)
+	msgID := env.Event.Message.MessageID
+	chatID := env.Event.Message.ChatID
+	prev, retryReply, skip := h.beginFeishuEvent(eventID)
 	if skip {
 		tid := ""
 		if prev != nil {
@@ -242,30 +377,32 @@ func (h *collabHandlers) processFeishuEvent(ctx context.Context, bot domain.Noti
 		return "deduplicated", tid, nil
 	}
 	if retryReply && prev != nil {
-		if err := h.replyFeishuEvent(ctx, bot, env.Event.Message.MessageID, env.Event.Message.ChatID, prev.replyMD); err != nil {
-			finishFeishuEvent(eventID, prev.action, prev.topicID, prev.replyMD, false, false)
+		if err := h.replyFeishuEvent(ctx, bot, msgID, chatID, prev.replyMD); err != nil {
+			h.finishFeishuEvent(eventID, bot, msgID, chatID, prev.action, prev.topicID, prev.replyMD, false, err.Error(), false)
+			h.scheduleFeishuReplyRetry(eventID, bot, msgID, chatID, prev.action, prev.topicID, prev.replyMD)
 			return "reply_failed", prev.topicID, err
 		}
-		finishFeishuEvent(eventID, prev.action, prev.topicID, prev.replyMD, true, false)
+		h.finishFeishuEvent(eventID, bot, msgID, chatID, prev.action, prev.topicID, prev.replyMD, true, "", false)
 		return "reply_retried", prev.topicID, nil
 	}
 
 	action, topicID, replyMD, err := h.executeFeishuEvent(ctx, bot, env)
 	if err != nil {
-		finishFeishuEvent(eventID, "", "", "", false, true)
+		h.finishFeishuEvent(eventID, bot, msgID, chatID, "", "", "", false, err.Error(), true)
 		return action, topicID, err
 	}
 	if strings.TrimSpace(replyMD) == "" {
-		finishFeishuEvent(eventID, action, topicID, "", true, false)
+		h.finishFeishuEvent(eventID, bot, msgID, chatID, action, topicID, "", true, "", false)
 		return action, topicID, nil
 	}
-	if repErr := h.replyFeishuEvent(ctx, bot, env.Event.Message.MessageID, env.Event.Message.ChatID, replyMD); repErr != nil {
-		// Preserve committed action/topicID & replyMD with replySent=false so Feishu redelivery
-		// resends the exact receipt card without duplicating the topic or command.
-		finishFeishuEvent(eventID, action, topicID, replyMD, false, false)
+	if repErr := h.replyFeishuEvent(ctx, bot, msgID, chatID, replyMD); repErr != nil {
+		// Durably preserve committed action/topicID & replyMD with replySent=false and
+		// schedule bounded automatic background redelivery (deduplicated against manual/Feishu replays).
+		h.finishFeishuEvent(eventID, bot, msgID, chatID, action, topicID, replyMD, false, repErr.Error(), false)
+		h.scheduleFeishuReplyRetry(eventID, bot, msgID, chatID, action, topicID, replyMD)
 		return "reply_failed", topicID, repErr
 	}
-	finishFeishuEvent(eventID, action, topicID, replyMD, true, false)
+	h.finishFeishuEvent(eventID, bot, msgID, chatID, action, topicID, replyMD, true, "", false)
 	return action, topicID, nil
 }
 
@@ -308,24 +445,30 @@ func (h *collabHandlers) executeFeishuEvent(ctx context.Context, bot domain.Noti
 		publicBase = strings.TrimRight(strings.TrimSpace(h.notifications.service.PublicURL), "/")
 	}
 
-	// Allow optional "#projectName ..." or "[projectName] ..." routing override (supports multiline bodies).
+	// Allow optional "#projectName ..." or "[projectName] ..." routing override.
+	// Parse explicit project tags independently first (supporting space, newline, ASCII/Chinese colon,
+	// or bare tag). Empty body, unknown tag, or ambiguous multi-match MUST stop creation rather than
+	// silently routing into the bot's default project.
 	projectID := bot.ProjectID
 	effectiveText := cleanText
-	if m := feishuProjectTagRe.FindStringSubmatch(cleanText); len(m) == 4 {
-		tag := strings.TrimSpace(nonEmptyStr(m[1], m[2]))
-		if tag != "" && !feishuDigitsOnlyRe.MatchString(tag) {
-			if resolvedProj := h.resolveFeishuProjectID(tag); resolvedProj != "" {
-				projectID = resolvedProj
-				effectiveText = strings.TrimSpace(m[3])
-			} else {
-				available := h.listFeishuAvailableProjectNames()
-				hint := ""
-				if len(available) > 0 {
-					hint = "\n可选项目：" + strings.Join(available, "、")
-				}
-				return "unknown_project", "", fmt.Sprintf("### 未找到指定项目\n未匹配到项目 `%s`，已停止建单以避免发错项目。%s\n请修改 `#项目名` 后重新发送。", tag, hint), nil
-			}
+	if hasTag, tag, rest := parseFeishuProjectTag(cleanText); hasTag {
+		resolvedProj, ambiguous := h.resolveFeishuProject(tag)
+		if len(ambiguous) > 1 {
+			return "ambiguous_project", "", fmt.Sprintf("### 项目名称存在歧义，已停止建单\n标签 `#%s` 同时匹配到多个项目：%s。\n请使用更精确的项目名或项目 Key 重新发送。", tag, strings.Join(ambiguous, "、")), nil
 		}
+		if resolvedProj == "" {
+			available := h.listFeishuAvailableProjectNames()
+			hint := ""
+			if len(available) > 0 {
+				hint = "\n可选项目：" + strings.Join(available, "、")
+			}
+			return "unknown_project", "", fmt.Sprintf("### 未找到指定项目\n未匹配到项目 `%s`，已停止建单以避免发错项目。%s\n请修改 `#项目名` 后重新发送。", tag, hint), nil
+		}
+		if strings.TrimSpace(rest) == "" {
+			return "empty_project_body", "", fmt.Sprintf("### 请补充具体需求内容\n已识别目标项目 **%s**（`#%s`），但需求正文为空，已停止建单。\n示例：`#%s 需求描述`", h.projectDisplayName(resolvedProj), tag, tag), nil
+		}
+		projectID = resolvedProj
+		effectiveText = strings.TrimSpace(rest)
 	}
 
 	lower := strings.ToLower(effectiveText)
@@ -520,7 +663,10 @@ func (h *collabHandlers) executeFeishuEvent(ctx context.Context, bot domain.Noti
 	// so every Feishu demand binds the real signer and immediately enters teammates' personal inbox.
 	title := feishuFirstLineTitle(effectiveText)
 	docMarkdown := fmt.Sprintf("# %s\n\n> 来自飞书会话 `%s`（发送者 `%s`）\n\n%s\n", title, env.Event.Message.ChatID, senderLabel, effectiveText)
-	assigneeUID, reviewerUID, signerUID := h.parseFeishuInlineRoles(projectID, effectiveText)
+	assigneeUID, reviewerUID, signerUID, roleErr := h.parseFeishuInlineRoles(projectID, effectiveText)
+	if roleErr != "" {
+		return "invalid_role", "", roleErr, nil
+	}
 	var createdTopic domain.CollabTopic
 	if h.router != nil {
 		wrPayload := map[string]any{
@@ -641,51 +787,179 @@ func feishuFirstLineTitle(text string) string {
 	return first
 }
 
-func (h *collabHandlers) parseFeishuInlineRoles(projectID, text string) (assigneeUID, reviewerUID, signerUID int64) {
+func parseFeishuProjectTag(cleanText string) (hasTag bool, tag string, rest string) {
+	s := strings.TrimSpace(cleanText)
+	if s == "" {
+		return false, "", s
+	}
+	if strings.HasPrefix(s, "[") {
+		end := strings.IndexByte(s, ']')
+		if end <= 1 {
+			return false, "", s
+		}
+		candidate := strings.TrimSpace(s[1:end])
+		if candidate == "" || strings.ContainsAny(candidate, "\r\n") || feishuDigitsOnlyRe.MatchString(candidate) {
+			return false, "", s
+		}
+		tail := strings.TrimSpace(s[end+1:])
+		if strings.HasPrefix(tail, ":") {
+			tail = strings.TrimSpace(tail[1:])
+		} else if strings.HasPrefix(tail, "：") {
+			tail = strings.TrimSpace(strings.TrimPrefix(tail, "："))
+		}
+		return true, candidate, tail
+	}
+	if strings.HasPrefix(s, "#") {
+		after := s[1:]
+		if after == "" {
+			return false, "", s
+		}
+		// Markdown heading like "# 标题" or "## 标题" is NOT a project tag.
+		firstRune := []rune(after)[0]
+		if unicode.IsSpace(firstRune) || firstRune == '#' {
+			return false, "", s
+		}
+		cut := len(after)
+		sepLen := 0
+		for idx, r := range after {
+			if unicode.IsSpace(r) || r == ':' || r == '：' || r == '#' {
+				cut = idx
+				if r == ':' {
+					sepLen = 1
+				} else if r == '：' {
+					sepLen = len("：")
+				}
+				break
+			}
+		}
+		candidate := strings.TrimSpace(after[:cut])
+		if candidate == "" || feishuDigitsOnlyRe.MatchString(candidate) {
+			return false, "", s
+		}
+		tail := ""
+		if cut+sepLen <= len(after) {
+			tail = strings.TrimSpace(after[cut+sepLen:])
+		}
+		return true, candidate, tail
+	}
+	return false, "", s
+}
+
+func trimFeishuRoleToken(raw string) string {
+	s := strings.TrimSpace(raw)
+	s = strings.TrimPrefix(s, "@")
+	s = strings.Trim(s, " \t\r\n。.,，；;！!？?、/|()（）[]【】\"'“”‘’`")
+	return strings.TrimSpace(s)
+}
+
+func looksLikePersonCandidateToken(token string) bool {
+	if token == "" {
+		return true
+	}
+	if feishuASCIILoginRe.MatchString(token) {
+		return true
+	}
+	runes := []rune(token)
+	return len(runes) <= 4
+}
+
+func (h *collabHandlers) parseFeishuInlineRoles(projectID, text string) (assigneeUID, reviewerUID, signerUID int64, roleErr string) {
 	if h.repo == nil || strings.TrimSpace(projectID) == "" {
-		return 0, 0, 0
+		return 0, 0, 0, ""
 	}
 	proj, ok := h.repo.Project(projectID)
 	if !ok {
-		return 0, 0, 0
+		return 0, 0, 0, ""
 	}
+	seenUID := map[int64]bool{}
 	memberIDs := make([]int64, 0, len(proj.Members)+1)
-	if proj.OwnerID > 0 {
-		memberIDs = append(memberIDs, proj.OwnerID)
+	addUID := func(uid int64) {
+		if uid > 0 && !seenUID[uid] {
+			seenUID[uid] = true
+			memberIDs = append(memberIDs, uid)
+		}
 	}
+	addUID(proj.OwnerID)
 	for _, m := range proj.Members {
-		if m.UserID > 0 {
-			memberIDs = append(memberIDs, m.UserID)
+		addUID(m.UserID)
+	}
+	members := make([]domain.User, 0, len(memberIDs))
+	memberLabels := make([]string, 0, len(memberIDs))
+	for _, uid := range memberIDs {
+		if u, found := h.repo.User(uid); found {
+			members = append(members, u)
+			if cn := strings.TrimSpace(u.ChineseName); cn != "" && !strings.EqualFold(cn, strings.TrimSpace(u.LoginName)) {
+				memberLabels = append(memberLabels, fmt.Sprintf("%s(%s)", cn, u.LoginName))
+			} else {
+				memberLabels = append(memberLabels, nonEmptyStr(u.LoginName, fmt.Sprintf("user-%d", u.ID)))
+			}
 		}
 	}
-	findMember := func(name string, requireWrite bool) int64 {
-		name = strings.TrimSpace(strings.TrimPrefix(name, "@"))
+
+	resolveRole := func(re *regexp.Regexp, roleLabel string, requireWrite bool, strictKeywords map[string]bool) (int64, string) {
+		m := re.FindStringSubmatch(text)
+		if len(m) != 3 {
+			return 0, ""
+		}
+		kw := strings.TrimSpace(m[1])
+		strict := strictKeywords[kw]
+		name := trimFeishuRoleToken(m[2])
 		if name == "" {
-			return 0
-		}
-		for _, uid := range memberIDs {
-			u, found := h.repo.User(uid)
-			if !found {
-				continue
+			if strict {
+				return 0, fmt.Sprintf("显式指定的%s人为空", roleLabel)
 			}
+			return 0, ""
+		}
+		var matches []domain.User
+		for _, u := range members {
 			if strings.EqualFold(strings.TrimSpace(u.ChineseName), name) || strings.EqualFold(strings.TrimSpace(u.LoginName), name) {
-				if h.userCanAccessProjectMember(projectID, uid, requireWrite) {
-					return uid
-				}
+				matches = append(matches, u)
 			}
 		}
-		return 0
+		if len(matches) == 1 {
+			if !h.userCanAccessProjectMember(projectID, matches[0].ID, requireWrite) {
+				return 0, fmt.Sprintf("成员「%s」没有当前项目的%s权限", name, roleLabel)
+			}
+			return matches[0].ID, ""
+		}
+		if len(matches) > 1 {
+			cands := make([]string, 0, len(matches))
+			for _, u := range matches {
+				cands = append(cands, fmt.Sprintf("%s(%s)", nonEmptyStr(u.ChineseName, u.LoginName), u.LoginName))
+			}
+			return 0, fmt.Sprintf("项目内存在多位重名成员匹配%s人「%s」（%s），请改用登录名明确指定", roleLabel, name, strings.Join(cands, "、"))
+		}
+		// 0 matches: strict role keywords (执行/指派/复核/评审/签收) ALWAYS fail; prose-capable
+		// keywords (验收/测试/负责/开发) only fail when the token looks like a person/login name
+		// so acceptance-criteria lines like "验收：连线题和错题队列保留" are never misclassified.
+		if strict || looksLikePersonCandidateToken(name) {
+			return 0, fmt.Sprintf("未在当前项目成员中找到%s人「%s」", roleLabel, name)
+		}
+		return 0, ""
 	}
-	if m := feishuRoleAssigneeRe.FindStringSubmatch(text); len(m) == 2 {
-		assigneeUID = findMember(m[1], true)
+
+	var errs []string
+	var errMsg string
+	assigneeUID, errMsg = resolveRole(feishuRoleAssigneeRe, "执行", true, map[string]bool{"执行": true, "指派": true})
+	if errMsg != "" {
+		errs = append(errs, errMsg)
 	}
-	if m := feishuRoleReviewerRe.FindStringSubmatch(text); len(m) == 2 {
-		reviewerUID = findMember(m[1], false)
+	reviewerUID, errMsg = resolveRole(feishuRoleReviewerRe, "复核", false, map[string]bool{"复核": true, "评审": true})
+	if errMsg != "" {
+		errs = append(errs, errMsg)
 	}
-	if m := feishuRoleSignerRe.FindStringSubmatch(text); len(m) == 2 {
-		signerUID = findMember(m[1], true)
+	signerUID, errMsg = resolveRole(feishuRoleSignerRe, "签收", true, map[string]bool{"签收": true})
+	if errMsg != "" {
+		errs = append(errs, errMsg)
 	}
-	return assigneeUID, reviewerUID, signerUID
+	if len(errs) > 0 {
+		hint := ""
+		if len(memberLabels) > 0 {
+			hint = "\n可选项目成员：" + strings.Join(memberLabels, "、")
+		}
+		return 0, 0, 0, fmt.Sprintf("### 角色分工识别失败，已停止建单\n%s。%s\n请确认成员姓名或登录名后重新发送（系统不会自动取消复核或降级分工）。", strings.Join(errs, "；"), hint)
+	}
+	return assigneeUID, reviewerUID, signerUID, ""
 }
 
 func (h *collabHandlers) listFeishuAvailableProjectNames() []string {
@@ -761,32 +1035,60 @@ func (h *collabHandlers) projectDisplayName(projectID string) string {
 	return projectID
 }
 
-func (h *collabHandlers) resolveFeishuProjectID(tag string) string {
+func (h *collabHandlers) resolveFeishuProject(tag string) (string, []string) {
 	tag = strings.TrimSpace(tag)
 	if tag == "" || h.repo == nil {
-		return ""
+		return "", nil
 	}
 	projects := h.repo.Projects()
 	// Pass 1: exact match on ID, Key, or Name (case-insensitive), excluding archived projects.
+	var exact []domain.Project
 	for _, p := range projects {
 		if p.ArchivedAt != nil {
 			continue
 		}
 		if strings.EqualFold(p.ID, tag) || strings.EqualFold(p.Key, tag) || strings.EqualFold(p.Name, tag) {
-			return p.ID
+			exact = append(exact, p)
 		}
 	}
-	// Pass 2: substring fallback on Name or ID, excluding archived projects.
+	if len(exact) == 1 {
+		return exact[0].ID, nil
+	}
+	if len(exact) > 1 {
+		names := make([]string, 0, len(exact))
+		for _, p := range exact {
+			names = append(names, nonEmptyStr(strings.TrimSpace(p.Name), p.ID))
+		}
+		return "", names
+	}
+	// Pass 2: substring fallback on Name, Key, or ID, excluding archived projects.
+	// If multiple active projects match, report ambiguity instead of silently picking the first one.
 	lower := strings.ToLower(tag)
+	var partial []domain.Project
 	for _, p := range projects {
 		if p.ArchivedAt != nil {
 			continue
 		}
-		if strings.Contains(strings.ToLower(p.Name), lower) || strings.Contains(strings.ToLower(p.ID), lower) {
-			return p.ID
+		if strings.Contains(strings.ToLower(p.Name), lower) || strings.Contains(strings.ToLower(p.Key), lower) || strings.Contains(strings.ToLower(p.ID), lower) {
+			partial = append(partial, p)
 		}
 	}
-	return ""
+	if len(partial) == 1 {
+		return partial[0].ID, nil
+	}
+	if len(partial) > 1 {
+		names := make([]string, 0, len(partial))
+		for _, p := range partial {
+			names = append(names, nonEmptyStr(strings.TrimSpace(p.Name), p.ID))
+		}
+		return "", names
+	}
+	return "", nil
+}
+
+func (h *collabHandlers) resolveFeishuProjectID(tag string) string {
+	id, _ := h.resolveFeishuProject(tag)
+	return id
 }
 
 func (h *collabHandlers) resolveFeishuTopic(projectID, ref string, requireOpenQuestion bool) (domain.CollabTopic, string) {

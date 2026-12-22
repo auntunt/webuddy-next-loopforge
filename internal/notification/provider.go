@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -24,12 +25,21 @@ type Provider interface {
 	Send(context.Context, string, string, string, string) error
 }
 type ProviderError struct {
-	Code    int
-	Message string
+	Provider string
+	Code     int
+	Message  string
 }
 
 func (e *ProviderError) Error() string {
-	return fmt.Sprintf("企业微信错误 %d：%s", e.Code, e.Message)
+	prov := strings.TrimSpace(e.Provider)
+	if prov == "" {
+		if strings.HasPrefix(strings.TrimSpace(e.Message), "飞书") {
+			prov = "飞书"
+		} else {
+			prov = "企业微信"
+		}
+	}
+	return fmt.Sprintf("%s错误 %d：%s", prov, e.Code, e.Message)
 }
 func failure(code int) *ProviderError {
 	message := "请求失败，请检查机器人授权或稍后重试"

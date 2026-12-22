@@ -46,6 +46,8 @@ type collabHandlers struct {
 	router        http.Handler
 	ruleFixMu     sync.Mutex
 	ruleFixStates map[string]*deviceRuleFixScanState
+	feishuDedupMu sync.Mutex
+	feishuDedup   map[string]*feishuEventState
 }
 
 const collabMaxSource = 15 << 20

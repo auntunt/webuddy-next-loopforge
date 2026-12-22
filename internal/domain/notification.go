@@ -116,3 +116,21 @@ func CollabNotificationDeliveryID(eventKey, botID string) string {
 	sum := sha1.Sum([]byte(eventKey + ":" + botID))
 	return "cn_" + hex.EncodeToString(sum[:10])
 }
+
+// FeishuEventReceipt durably persists inbound Feishu event execution outcomes and
+// pending receipt cards so failed outbound replies can be automatically redelivered
+// with strict deduplication across WebSocket, HTTP replays, and restarts.
+type FeishuEventReceipt struct {
+	EventID   string    `json:"eventId"`
+	BotID     string    `json:"botId"`
+	MessageID string    `json:"messageId"`
+	ChatID    string    `json:"chatId"`
+	Action    string    `json:"action"`
+	TopicID   string    `json:"topicId"`
+	ReplyMD   string    `json:"replyMd"`
+	ReplySent bool      `json:"replySent"`
+	Attempts  int       `json:"attempts"`
+	LastError string    `json:"lastError"`
+	CreatedAt time.Time `json:"createdAt"`
+	UpdatedAt time.Time `json:"updatedAt"`
+}

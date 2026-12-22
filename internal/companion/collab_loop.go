@@ -1948,12 +1948,14 @@ var artifactSafeCharRe = regexp.MustCompile(`[^A-Za-z0-9._-]+`)
 
 func (l *CollabLoops) buildUploadedArtifacts(ctx context.Context, s CollabLoopState, files []OutcomeFile, lease string) []domain.DeliveryArtifact {
 	const (
-		maxUploadedFiles = 10
-		maxUploadBytes   = 2 << 20
-		maxPreviewBytes  = 8192
-		maxPreviewLines  = 40
+		maxUploadedFiles    = 40
+		maxUploadBytes      = 2 << 20
+		maxTotalUploadBytes = 24 << 20
+		maxPatchBytes       = 4 << 20
+		maxPreviewBytes     = 8192
+		maxPreviewLines     = 40
 	)
-	artifacts := make([]domain.DeliveryArtifact, 0, len(files))
+	artifacts := make([]domain.DeliveryArtifact, 0, len(files)+1)
 	leaseTag := lease
 	if len(leaseTag) > 6 {
 		leaseTag = leaseTag[:6]
@@ -1963,6 +1965,8 @@ func (l *CollabLoops) buildUploadedArtifacts(ctx context.Context, s CollabLoopSt
 	}
 	canUpload := l.svc != nil && l.svc.canContactCollabServer()
 	uploaded := 0
+	var totalUploadedBytes int64
+	omittedUploadCount := 0
 	usedAttachNames := make(map[string]bool, len(files))
 	for _, f := range files {
 		art := domain.DeliveryArtifact{Path: f.Path, Change: f.Change, Evidence: f.Evidence}
@@ -1972,12 +1976,14 @@ func (l *CollabLoops) buildUploadedArtifacts(ctx context.Context, s CollabLoopSt
 		}
 		file, err := os.OpenInRoot(s.WorkspacePath, filepath.FromSlash(f.Path))
 		if err != nil {
+			omittedUploadCount++
 			artifacts = append(artifacts, art)
 			continue
 		}
 		info, statErr := file.Stat()
 		if statErr != nil || !info.Mode().IsRegular() {
 			_ = file.Close()
+			omittedUploadCount++
 			artifacts = append(artifacts, art)
 			continue
 		}
@@ -2005,7 +2011,7 @@ func (l *CollabLoops) buildUploadedArtifacts(ctx context.Context, s CollabLoopSt
 		}
 
 		// Best-effort upload snapshot so browser-only reviewers can open/download under project RBAC.
-		if canUpload && uploaded < maxUploadedFiles && info.Size() <= maxUploadBytes && len(data) == int(info.Size()) {
+		if canUpload && uploaded < maxUploadedFiles && info.Size() <= maxUploadBytes && totalUploadedBytes+info.Size() <= maxTotalUploadBytes && len(data) == int(info.Size()) {
 			normRel := filepath.ToSlash(filepath.Clean(strings.TrimSpace(f.Path)))
 			rawBase := filepath.Base(normRel)
 			ext := filepath.Ext(rawBase)
@@ -2062,11 +2068,87 @@ func (l *CollabLoops) buildUploadedArtifacts(ctx context.Context, s CollabLoopSt
 			if upErr == nil && strings.TrimSpace(src.DownloadURL) != "" {
 				art.URL = strings.TrimSpace(src.DownloadURL)
 				uploaded++
+				totalUploadedBytes += info.Size()
+			} else {
+				omittedUploadCount++
 			}
+		} else if canUpload {
+			omittedUploadCount++
 		}
 		artifacts = append(artifacts, art)
 	}
+
+	// When any changed file exceeded individual upload limits (count or size budget), generate
+	// and upload a complete unified git diff patch so reviewers can retrieve 100% of changes.
+	if canUpload && omittedUploadCount > 0 && s.WorkspacePath != "" {
+		if patchBytes := buildUnifiedDeliveryPatch(ctx, s.WorkspacePath, files, maxPatchBytes); len(patchBytes) > 0 {
+			patchName := fmt.Sprintf("r%d-%s-changes.patch", max(1, s.Round), leaseTag)
+			upCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			src, upErr := l.svc.API().UploadCollabSourceJSON(upCtx, s.TopicID, map[string]any{
+				"fileName":      patchName,
+				"contentBase64": base64.StdEncoding.EncodeToString(patchBytes),
+				"caption":       "artifact-bundle:changes.patch:" + leaseTag,
+				"uploadedBy":    s.Tool,
+			})
+			cancel()
+			if upErr == nil && strings.TrimSpace(src.DownloadURL) != "" {
+				artifacts = append(artifacts, domain.DeliveryArtifact{
+					Path:      "changes.patch",
+					Change:    "patch",
+					Evidence:  fmt.Sprintf("完整变更补丁（涵盖超限未单独上传的 %d 个文件）", omittedUploadCount),
+					URL:       strings.TrimSpace(src.DownloadURL),
+					SizeBytes: int64(len(patchBytes)),
+				})
+			}
+		}
+	}
 	return artifacts
+}
+
+func buildUnifiedDeliveryPatch(ctx context.Context, workspacePath string, files []OutcomeFile, maxBytes int) []byte {
+	var parts []string
+	if diffHead, err := gitOutput(ctx, workspacePath, "diff", "--no-color", "HEAD"); err == nil && strings.TrimSpace(diffHead) != "" {
+		parts = append(parts, diffHead)
+	} else {
+		if staged, sErr := gitOutput(ctx, workspacePath, "diff", "--cached", "--no-color"); sErr == nil && strings.TrimSpace(staged) != "" {
+			parts = append(parts, staged)
+		}
+		if unstaged, uErr := gitOutput(ctx, workspacePath, "diff", "--no-color"); uErr == nil && strings.TrimSpace(unstaged) != "" {
+			parts = append(parts, unstaged)
+		}
+	}
+	if len(parts) == 0 && len(files) > 0 {
+		// Fall back to synthesizing unified file headers for untracked added files.
+		var sb strings.Builder
+		for _, f := range files {
+			if f.Change == "deleted" || !filepath.IsLocal(filepath.FromSlash(f.Path)) {
+				continue
+			}
+			full := filepath.Join(workspacePath, filepath.FromSlash(f.Path))
+			raw, err := os.ReadFile(full)
+			if err != nil || !utf8.Valid(raw) {
+				continue
+			}
+			fmt.Fprintf(&sb, "diff --git a/%s b/%s\nnew file mode 100644\n--- /dev/null\n+++ b/%s\n", f.Path, f.Path, f.Path)
+			for _, ln := range strings.Split(strings.TrimRight(string(raw), "\n"), "\n") {
+				sb.WriteString("+" + ln + "\n")
+			}
+			if sb.Len() >= maxBytes {
+				break
+			}
+		}
+		if sb.Len() > 0 {
+			parts = append(parts, sb.String())
+		}
+	}
+	if len(parts) == 0 {
+		return nil
+	}
+	combined := []byte(strings.Join(parts, "\n"))
+	if len(combined) > maxBytes {
+		return nil
+	}
+	return combined
 }
 
 func clipArtifactPreview(text string, maxLines, maxRunes int) string {

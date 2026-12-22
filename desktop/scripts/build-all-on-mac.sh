@@ -312,7 +312,7 @@ if [[ -n "$PUBLISH_TAG" ]]; then
   fi
   log "Publishing desktop release ${PUBLISH_TAG} to GitHub (${GITHUB_REPO}, 0 Actions cost)..."
   UPLOAD_ARGS=()
-  for f in "${BUILT_FILES[@]}" SHA256SUMS.txt; do
+  for f in "${BUILT_FILES[@]}" SHA256SUMS.txt manifest.json; do
     UPLOAD_ARGS+=("$OUT_DIR/$f")
   done
   if gh release view "$PUBLISH_TAG" --repo "$GITHUB_REPO" >/dev/null 2>&1; then

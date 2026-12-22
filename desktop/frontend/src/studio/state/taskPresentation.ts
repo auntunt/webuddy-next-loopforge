@@ -75,6 +75,23 @@ export function taskPresentation(
       latestRunRound >= loopRound &&
       ['failed', 'cancelled'].includes(latestRunStatus),
   );
+  const ptyTimestamp = pty
+    ? Math.max(Date.parse(pty.lastOutputAt ?? '') || 0, Date.parse(pty.startedAt) || 0)
+    : 0;
+  const latestRunTimestamp = detail?.latestRun
+    ? Math.max(
+        Date.parse(detail.latestRun.updatedAt ?? '') || 0,
+        Date.parse(detail.latestRun.createdAt ?? '') || 0,
+      )
+    : 0;
+  const loopTimestamp = loop ? Date.parse(loop.updatedAt ?? '') || 0 : 0;
+  const ptyExitedAndLatest = Boolean(
+    pty &&
+      pty.state === 'exited' &&
+      !(loop && ['queued', 'running', 'verifying'].includes(loop.status) && loopTimestamp > ptyTimestamp) &&
+      !(['queued', 'running', 'verifying'].includes(latestRunStatus) && latestRunTimestamp > ptyTimestamp) &&
+      (ptyTimestamp >= time || time === -Infinity),
+  );
 
   function derive(): keyof typeof priority {
     if (pty?.state === 'needs_input' || live === '需要你回答' || openQuestions.length > 0) {
@@ -94,6 +111,9 @@ export function taskPresentation(
     if (pendingContinue) return '等待执行端';
     if (latestRunStatus === 'queued_for_device') return '等待执行端';
     if (state === '已交付' || state === '已结项') return '已完成';
+    if (ptyExitedAndLatest && pty?.exitCode) {
+      return '没有完成';
+    }
     if (
       (loop?.status === 'waiting_human' || latestRunStatus === 'waiting_human') &&
       !(
@@ -104,6 +124,9 @@ export function taskPresentation(
       )
     ) {
       return '需要你回答';
+    }
+    if (ptyExitedAndLatest && pty) {
+      return pty.exitCode ? '没有完成' : '已停止';
     }
     if (['queued', 'running', 'verifying'].includes(latestRunStatus)) return '正在做';
     if (live === '没有完成' || live === '已停止') return live;

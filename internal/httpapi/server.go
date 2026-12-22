@@ -399,6 +399,7 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 	}
 	api.runners.startRunnerSweeper()
 	runAfterGate(bg.gate(), stream.recoverClarifyJobs)
+	runAfterGate(bg.gate(), api.collab.recoverPendingFeishuReceipts)
 	g := gin.New()
 	g.HandleMethodNotAllowed = true
 	// master(net/http) 对带尾斜杠的 /api 子树路径按各自 handler 语义返回

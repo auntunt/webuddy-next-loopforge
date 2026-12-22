@@ -375,14 +375,24 @@ export function CanvasDetail({
           if (!stopped) setLoop(res.loop ?? null);
         })
         .catch(() => {});
+      void s.refreshPtySessions?.();
     };
     poll();
-    const id = setInterval(poll, 4000);
+    const intervalMs = ptyRunning || loopActive ? 1500 : 4000;
+    const id = setInterval(poll, intervalMs);
     return () => {
       stopped = true;
       clearInterval(id);
     };
-  }, [s.base, s.offline, s.local, topic.id]);
+  }, [s.base, s.offline, s.local, topic.id, ptyRunning, loopActive, s.refreshPtySessions]);
+
+  const prevPtyState = useRef(ptySession?.state);
+  useEffect(() => {
+    if (prevPtyState.current && prevPtyState.current !== 'exited' && ptySession?.state === 'exited') {
+      void s.refresh(topic.id).catch(() => {});
+    }
+    prevPtyState.current = ptySession?.state;
+  }, [ptySession?.state, s, topic.id]);
 
   const {
     label: status,
@@ -946,12 +956,18 @@ export function CanvasDetail({
                 <SquareTerminalIcon size={16} />
                 {toolDisplayName(ptySession.toolId)} ·{' '}
                 {ptySession.state === 'exited'
-                  ? `已退出 (${ptySession.exitCode ?? 0})`
+                  ? ptySession.exitCode
+                    ? `执行失败 (退出码 ${ptySession.exitCode})`
+                    : '已退出 (0)'
                   : status === '没有完成'
                     ? '执行失败'
-                    : ptySession.state === 'needs_input'
-                      ? '等待确认'
-                      : '运行中'}
+                    : status === '已停止'
+                      ? '已停止'
+                      : status === '已完成'
+                        ? '已完成'
+                        : ptySession.state === 'needs_input'
+                          ? '等待确认'
+                          : '运行中'}
               </strong>
               <small>{ptySession.worktreePath}</small>
             </div>
@@ -980,7 +996,10 @@ export function CanvasDetail({
               >
                 转为后台持续推进
               </button>
-              {ptySession.state !== 'exited' ? (
+              {ptySession.state !== 'exited' &&
+              status !== '没有完成' &&
+              status !== '已停止' &&
+              status !== '已完成' ? (
                 <button
                   type="button"
                   disabled={s.busy}

@@ -67,6 +67,23 @@ function Evidence({
         {(c.needsReverify || c.stale) && <b>需复验</b>}
       </div>
       {c.evidenceSummary && <p>{c.evidenceSummary}</p>}
+      {(c.artifactsTotal ?? 0) > 0 && (
+        <span data-wb="artifact-completeness">
+          {c.artifactsComplete
+            ? c.artifactsOmittedCount && c.patchDownloadUrl
+              ? `文件取回：已单独上传 ${c.artifactsDownloadable ?? 0}/${c.artifactsTotal} 个，另附完整变更补丁`
+              : `文件取回：全部 ${c.artifactsDownloadable ?? c.artifactsTotal}/${c.artifactsTotal} 个改动文件可下载`
+            : `文件取回：已单独上传 ${c.artifactsDownloadable ?? 0}/${c.artifactsTotal} 个（其余 ${c.artifactsOmittedCount ?? 0} 个超限未单独上传${c.gitFetchHint ? ` · ${c.gitFetchHint}` : ''}）`}
+          {c.patchDownloadUrl && (
+            <>
+              {' · '}
+              <a href={c.patchDownloadUrl} download="changes.patch">
+                下载完整补丁 ↗
+              </a>
+            </>
+          )}
+        </span>
+      )}
       {(c.appliedRules?.length ?? 0) > 0 && (
         <details>
           <summary>已应用 {c.appliedRules!.length} 条已批准规则（点击展开来源）</summary>

@@ -316,6 +316,7 @@ func NewServer(svc *Service) http.Handler {
 			writeProxyError(c, err)
 			return
 		}
+		go svc.PollCollabCommands(context.Background())
 		c.JSON(http.StatusOK, out)
 	})
 	r.POST("/api/collab/topics/:id/entries", func(c *gin.Context) {
@@ -454,6 +455,10 @@ func NewServer(svc *Service) http.Handler {
 			if err != nil {
 				writeProxyError(c, err)
 				return
+			}
+			targetPath := pathFn(c)
+			if strings.HasSuffix(targetPath, "/dispatch") || strings.HasSuffix(targetPath, "/follow-up") || strings.HasSuffix(targetPath, "/reply") {
+				go svc.PollCollabCommands(context.Background())
 			}
 			c.JSON(http.StatusOK, out)
 		}

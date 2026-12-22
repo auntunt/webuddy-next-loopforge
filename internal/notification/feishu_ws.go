@@ -704,6 +704,7 @@ func (m *FeishuWSManager) runSession(ctx context.Context, w *feishuWSWorker) err
 				respCode := 200
 				if m.OnEvent != nil && (et == feishuWSMessageEvent || et == feishuWSMessageCard || et == "") {
 					if err := m.OnEvent(sessionCtx, w.bot, et, body); err != nil {
+						respCode = 500
 						log.Printf("[feishu-ws] bot=%s handle %s error: %v", w.bot.ID, et, err)
 					} else {
 						evNow := time.Now().UTC()

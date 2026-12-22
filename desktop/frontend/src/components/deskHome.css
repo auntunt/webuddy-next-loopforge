@@ -652,6 +652,13 @@
 .wb-phase.pause {
   color: var(--ochre);
 }
+.wb-phase.takeover {
+  color: #fff;
+  background: var(--accent);
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-weight: 600;
+}
 .offline .wb-phase,
 .offline .wb-micro {
   color: var(--soft);

@@ -1956,6 +1956,42 @@ func (h *collabHandlers) ackCommand(c *gin.Context) {
 				run.Summary = friendlyReason
 				_, _ = tx.UpdateCollabDispatchRun(run)
 			}
+			// If a start command from an accepted takeover failed to launch before execution began,
+			// explicitly release the takeover claim so another colleague or fixed device can take over.
+			if cur.Kind == "start" {
+				if entries, eErr := tx.ListCollabEntries(t.ID); eErr == nil {
+					if trEntry, curTR := latestTakeoverRequest(entries); trEntry != nil && curTR != nil &&
+						curTR.Status == "accepted" &&
+						(cur.TargetRunID == "" || curTR.RunID == cur.TargetRunID) &&
+						(curTR.AcceptedDeviceID == "" || curTR.AcceptedDeviceID == dev.ID) {
+						curTR.Status = "open"
+						curTR.AcceptedBy = ""
+						curTR.AcceptedByUserID = 0
+						curTR.AcceptedDeviceID = ""
+						curTR.AcceptedAt = ""
+						curTR.AcceptRequestID = ""
+						curTR.RunID = ""
+						if rawTR, mErr := json.Marshal(curTR); mErr == nil {
+							trEntry.MetaJSON = string(rawTR)
+							_, _ = tx.UpdateCollabEntry(*trEntry)
+						}
+						changedMeta := false
+						if fresh.ExecutorDeviceID == dev.ID && (cur.TargetRunID == "" || fresh.ActiveRunID == cur.TargetRunID) {
+							fresh.ExecutorDeviceID = ""
+							fresh.ExecutorDeviceName = ""
+							changedMeta = true
+						}
+						if curTR.AssigneeUserID == 0 && fresh.AssigneeUserID > 0 {
+							fresh.AssigneeUserID = 0
+							fresh.AssigneeName = ""
+							changedMeta = true
+						}
+						if changedMeta {
+							_ = tx.SaveCollabTopicMetadata(fresh)
+						}
+					}
+				}
+			}
 			// Reopen blocking question if the reply command itself was rejected so the user is not stranded.
 			if cur.Kind == "reply" && cur.QuestionID != "" {
 				if entries, eErr := tx.ListCollabEntries(t.ID); eErr == nil {
@@ -4853,6 +4889,46 @@ func (h *collabHandlers) ingestLoopEvent(c *gin.Context) {
 					adoptedDecRev = formalDecisionRevisionAt(entries, run.CreatedAt)
 					hasDecRev = true
 				}
+				artifactsTotal := 0
+				artifactsDownloadable := 0
+				patchDownloadURL := ""
+				for _, af := range in.Files {
+					if af.Change == "patch" {
+						if patchDownloadURL == "" && strings.TrimSpace(af.URL) != "" {
+							patchDownloadURL = strings.TrimSpace(af.URL)
+						}
+						continue
+					}
+					if af.Change == "deleted" {
+						continue
+					}
+					artifactsTotal++
+					if strings.TrimSpace(af.URL) != "" {
+						artifactsDownloadable++
+					}
+				}
+				artifactsOmitted := max(0, artifactsTotal-artifactsDownloadable)
+				artifactsComplete := artifactsTotal == 0 || artifactsOmitted == 0 || patchDownloadURL != ""
+				gitFetchHint := ""
+				if b := strings.TrimSpace(in.Branch); b != "" {
+					shortHead := strings.TrimSpace(in.HeadCommit)
+					if len(shortHead) > 8 {
+						shortHead = shortHead[:8]
+					}
+					if shortHead != "" {
+						gitFetchHint = fmt.Sprintf("git fetch && git checkout %s # %s", b, shortHead)
+					} else {
+						gitFetchHint = fmt.Sprintf("git fetch && git checkout %s", b)
+					}
+				}
+				evSummary := nonEmptyStr(in.Summary, "已由后台 Loop 验证完成")
+				if artifactsOmitted > 0 {
+					if patchDownloadURL != "" {
+						evSummary += fmt.Sprintf("（验证证据齐全；单独上传 %d/%d 个改动文件，其余 %d 个已随完整变更补丁附带下载）", artifactsDownloadable, artifactsTotal, artifactsOmitted)
+					} else {
+						evSummary += fmt.Sprintf("（验证证据齐全；单独上传 %d/%d 个改动文件，其余 %d 个超限未单独上传，请通过 Git 获取）", artifactsDownloadable, artifactsTotal, artifactsOmitted)
+					}
+				}
 				cand := domain.DeliveryCandidate{
 					ID:                    "dc_" + uuid.NewString(),
 					RequestID:             candReqID,
@@ -4878,6 +4954,12 @@ func (h *collabHandlers) ingestLoopEvent(c *gin.Context) {
 					BaselineCommit:        baseRef,
 					SourceKind:            "loop_verified",
 					EvidenceComplete:      evidenceComplete,
+					ArtifactsComplete:     artifactsComplete,
+					ArtifactsDownloadable: artifactsDownloadable,
+					ArtifactsTotal:        artifactsTotal,
+					ArtifactsOmittedCount: artifactsOmitted,
+					PatchDownloadURL:      patchDownloadURL,
+					GitFetchHint:          gitFetchHint,
 					Artifacts:             in.Files,
 					Checks:                in.Checks,
 					AppliedRules:          rulesUsed,
@@ -4886,7 +4968,7 @@ func (h *collabHandlers) ingestLoopEvent(c *gin.Context) {
 					TargetEnv:             targetEnv,
 					RequiredTargetEnv:     reqEnv,
 					VerificationStatus:    verStatus,
-					EvidenceSummary:       nonEmptyStr(in.Summary, "已由后台 Loop 验证完成"),
+					EvidenceSummary:       evSummary,
 					OwnerName:             nonEmptyStr(fresh.UpdatedBy, fresh.CreatedBy),
 					SupersedesCandidateID: prevActiveCand.ID,
 					CreatedBy:             nonEmptyStr(in.Tool, actor),
@@ -6282,6 +6364,10 @@ func (h *collabHandlers) acceptTakeoverTopic(c *gin.Context, t domain.CollabTopi
 			supersedeStaleBlockingQuestions(tx, entries, fresh.ActiveRound)
 		}
 		fresh.Status = "active"
+		if fresh.AssigneeUserID == 0 && actorUID > 0 {
+			fresh.AssigneeUserID = actorUID
+			fresh.AssigneeName = nonEmptyStr(actor, fresh.AssigneeName)
+		}
 		fresh.ExecutorTool = tool
 		fresh.ExecutorDeviceID = targetDev.ID
 		fresh.ExecutorDeviceName = targetDev.Name
