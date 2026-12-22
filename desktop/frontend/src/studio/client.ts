@@ -654,9 +654,11 @@ export interface CollabTopicDetail {
     state?: string;
     stateLabel?: string;
     headline?: string;
+    nextActor?: string;
     signerName?: string;
     forMe?: boolean;
     allowedActions?: string[];
+    lateFeedbackCount?: number;
     round?: number;
     contextVersion?: number;
     decisionRevision?: number;
@@ -1210,7 +1212,15 @@ export const webuddyCompanionApi = {
       targetDeviceId?: string;
       targetDeviceName?: string;
       deviceOnline?: boolean;
-      deliveryState: 'waiting_device_ack' | 'queued_for_offline_device' | 'unassigned';
+      lateFeedback?: boolean;
+      pendingNextRound?: boolean;
+      message?: string;
+      deliveryState:
+        | 'waiting_device_ack'
+        | 'queued_for_offline_device'
+        | 'unassigned'
+        | 'pending_next_round'
+        | 'waiting_rule_fix';
     }>(base, `/api/collab/topics/${encodeURIComponent(topicId)}/follow-up`, {
       method: 'POST',
       body: JSON.stringify(body),

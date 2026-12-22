@@ -479,6 +479,117 @@
   color: var(--muted, #5f6368);
 }
 
+.home-work-digest {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--line, #e2e8f0);
+  background: var(--surface, #fff);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.home-work-digest-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+.home-work-digest-label {
+  flex: 0 0 auto;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--accent, #684ce9) 10%, transparent);
+  color: var(--accent, #4f46e5);
+  white-space: nowrap;
+}
+
+.home-work-digest-text {
+  min-width: 0;
+  color: var(--text, #191c1f);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.home-work-late-notice {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid rgba(217, 155, 38, 0.42);
+  background: rgba(217, 155, 38, 0.1);
+  color: var(--text, #191c1f);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.home-work-late-list {
+  margin: 0;
+  padding-left: 16px;
+}
+
+.home-work-code-details {
+  border: 1px solid var(--line, #e2e8f0);
+  border-radius: 8px;
+  background: var(--surface, #fff);
+}
+
+.home-work-code-details > summary {
+  padding: 6px 10px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted, #5f6368);
+  cursor: pointer;
+  user-select: none;
+}
+
+.home-work-code-details[open] > summary {
+  border-bottom: 1px solid var(--line, #e2e8f0);
+}
+
+.home-work-code-details .home-work-preview-text {
+  border: 0;
+  border-radius: 0 0 8px 8px;
+  max-height: 260px;
+  overflow: auto;
+}
+
+@media (max-width: 560px) {
+  .chat-shell.home-shell .empty-conversation {
+    justify-content: flex-start;
+    padding-top: 12px;
+    padding-bottom: 24px;
+  }
+
+  .chat-shell.home-shell .welcome.home-welcome {
+    min-height: 0;
+    margin-bottom: 14px;
+  }
+
+  .chat-shell.home-shell .home-welcome-lockup.is-compact .home-welcome-title {
+    font-size: 20px;
+  }
+
+  .home-collab-inbox {
+    margin-top: 8px;
+    padding: 10px 12px;
+    gap: 8px;
+  }
+
+  .home-work-card {
+    padding: 10px 11px;
+    gap: 7px;
+  }
+}
+
 .home-work-artifact {
   display: flex;
   flex-direction: column;

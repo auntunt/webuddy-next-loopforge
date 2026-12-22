@@ -24,9 +24,11 @@ import (
 var (
 	feishuMentionRe      = regexp.MustCompile(`@_user_\d+\s*`)
 	feishuDigitsOnlyRe   = regexp.MustCompile(`^\d+$`)
-	feishuRoleAssigneeRe = regexp.MustCompile(`(?:^|[\s，,；;。\.！？!?、/\|）\)】\]])(执行|负责|开发|指派)[:：][ \t]*([^\s，,；;。\.！？!?、/\|）\)】\]]*)`)
-	feishuRoleReviewerRe = regexp.MustCompile(`(?:^|[\s，,；;。\.！？!?、/\|）\)】\]])(复核|测试|评审)[:：][ \t]*([^\s，,；;。\.！？!?、/\|）\)】\]]*)`)
-	feishuRoleSignerRe   = regexp.MustCompile(`(?:^|[\s，,；;。\.！？!?、/\|）\)】\]])(签收|验收)[:：][ \t]*([^\s，,；;。\.！？!?、/\|）\)】\]]*)`)
+	feishuRoleAssigneeRe = regexp.MustCompile(`(?:^|[\s，,；;。\.！？!?、/\|）\)】\]])(执行人|负责人|开发人|开发人员|指派人|指派给|执行|负责|开发|指派)[ \t\x{3000}]*[:：][ \t\x{3000}]*([^\s，,；;。\.！？!?、/\|（\(）\)【\[】\]]*)`)
+	feishuRoleReviewerRe = regexp.MustCompile(`(?:^|[\s，,；;。\.！？!?、/\|）\)】\]])(复核人|评审人|测试人|测试人员|复核|测试|评审)[ \t\x{3000}]*[:：][ \t\x{3000}]*([^\s，,；;。\.！？!?、/\|（\(）\)【\[】\]]*)`)
+	feishuRoleSignerRe   = regexp.MustCompile(`(?:^|[\s，,；;。\.！？!?、/\|）\)】\]])(签收人|验收人|签收|验收)[ \t\x{3000}]*[:：][ \t\x{3000}]*([^\s，,；;。\.！？!?、/\|（\(）\)【\[】\]]*)`)
+	feishuCriteriaLineRe = regexp.MustCompile(`(?m)(?:^|[\s，,；;。\.！？!?])验收[ \t\x{3000}]*[:：][ \t\x{3000}]*([^\r\n]+)`)
+	feishuClauseSplitRe  = regexp.MustCompile(`[，,；;。\.！？!?\r\n]+`)
 	feishuASCIILoginRe   = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9._-]{1,23}$`)
 )
 
@@ -147,10 +149,29 @@ func (h *collabHandlers) scheduleFeishuReplyRetry(eventID string, bot domain.Not
 	}
 	st, ok := h.feishuDedup[eventID]
 	if !ok {
+		initialAttempts := 0
+		if h.repo != nil {
+			if rec, found, err := h.repo.GetFeishuEventReceipt(eventID); err == nil && found {
+				initialAttempts = rec.Attempts
+				if rec.ReplySent {
+					h.feishuDedup[eventID] = &feishuEventState{
+						action:    rec.Action,
+						topicID:   rec.TopicID,
+						replyMD:   rec.ReplyMD,
+						replySent: true,
+						attempts:  rec.Attempts,
+						updatedAt: rec.UpdatedAt,
+					}
+					h.feishuDedupMu.Unlock()
+					return
+				}
+			}
+		}
 		st = &feishuEventState{
 			action:    action,
 			topicID:   topicID,
 			replyMD:   replyMD,
+			attempts:  initialAttempts,
 			updatedAt: time.Now(),
 		}
 		h.feishuDedup[eventID] = st
@@ -207,25 +228,36 @@ func (h *collabHandlers) scheduleFeishuReplyRetry(eventID string, bot domain.Not
 	}()
 }
 
-// recoverPendingFeishuReceipts resumes automatic redelivery for recent unsent Feishu
-// receipt cards persisted before a server restart.
+// recoverPendingFeishuReceipts resumes automatic redelivery for ALL recent unsent Feishu
+// receipt cards persisted before a server restart using cursor-based pagination.
 func (h *collabHandlers) recoverPendingFeishuReceipts() {
 	if h == nil || h.repo == nil || h.notifications == nil || h.notifications.service == nil {
 		return
 	}
-	pending, err := h.repo.ListPendingFeishuEventReceipts(time.Now().UTC().Add(-30*time.Minute), 50)
-	if err != nil || len(pending) == 0 {
-		return
-	}
-	for _, rec := range pending {
-		if rec.ReplySent || strings.TrimSpace(rec.ReplyMD) == "" {
-			continue
+	since := time.Now().UTC().Add(-30 * time.Minute)
+	var afterCreated time.Time
+	var afterID string
+	const pageSize = 100
+	for {
+		pending, err := h.repo.ListPendingFeishuEventReceiptsPage(since, afterCreated, afterID, pageSize)
+		if err != nil || len(pending) == 0 {
+			return
 		}
-		bot, bErr := h.repo.NotificationBot(rec.BotID)
-		if bErr != nil || !bot.Enabled || bot.NormalizedProvider() != domain.BotProviderFeishuApp {
-			continue
+		for _, rec := range pending {
+			afterCreated = rec.CreatedAt
+			afterID = rec.EventID
+			if rec.ReplySent || strings.TrimSpace(rec.ReplyMD) == "" {
+				continue
+			}
+			bot, bErr := h.repo.NotificationBot(rec.BotID)
+			if bErr != nil || !bot.Enabled || bot.NormalizedProvider() != domain.BotProviderFeishuApp {
+				continue
+			}
+			h.scheduleFeishuReplyRetry(rec.EventID, bot, rec.MessageID, rec.ChatID, rec.Action, rec.TopicID, rec.ReplyMD)
 		}
-		h.scheduleFeishuReplyRetry(rec.EventID, bot, rec.MessageID, rec.ChatID, rec.Action, rec.TopicID, rec.ReplyMD)
+		if len(pending) < pageSize {
+			return
+		}
 	}
 }
 
@@ -445,16 +477,16 @@ func (h *collabHandlers) executeFeishuEvent(ctx context.Context, bot domain.Noti
 		publicBase = strings.TrimRight(strings.TrimSpace(h.notifications.service.PublicURL), "/")
 	}
 
-	// Allow optional "#projectName ..." or "[projectName] ..." routing override.
-	// Parse explicit project tags independently first (supporting space, newline, ASCII/Chinese colon,
-	// or bare tag). Empty body, unknown tag, or ambiguous multi-match MUST stop creation rather than
-	// silently routing into the bot's default project.
+	// Allow optional "#projectName ...", "[projectName] ...", "【projectName】...", or "＃projectName..."
+	// routing override. When the user specifies an explicit project tag, it becomes a HARD scope constraint
+	// for both creation AND all subsequent commands (show/reply/dispatch/approve/return/accept).
 	projectID := bot.ProjectID
+	explicitProject := false
 	effectiveText := cleanText
 	if hasTag, tag, rest := parseFeishuProjectTag(cleanText); hasTag {
 		resolvedProj, ambiguous := h.resolveFeishuProject(tag)
 		if len(ambiguous) > 1 {
-			return "ambiguous_project", "", fmt.Sprintf("### 项目名称存在歧义，已停止建单\n标签 `#%s` 同时匹配到多个项目：%s。\n请使用更精确的项目名或项目 Key 重新发送。", tag, strings.Join(ambiguous, "、")), nil
+			return "ambiguous_project", "", fmt.Sprintf("### 项目名称存在歧义，已停止操作\n标签 `#%s` 同时匹配到多个项目：%s。\n请使用更精确的项目名或项目 Key 重新发送。", tag, strings.Join(ambiguous, "、")), nil
 		}
 		if resolvedProj == "" {
 			available := h.listFeishuAvailableProjectNames()
@@ -462,12 +494,13 @@ func (h *collabHandlers) executeFeishuEvent(ctx context.Context, bot domain.Noti
 			if len(available) > 0 {
 				hint = "\n可选项目：" + strings.Join(available, "、")
 			}
-			return "unknown_project", "", fmt.Sprintf("### 未找到指定项目\n未匹配到项目 `%s`，已停止建单以避免发错项目。%s\n请修改 `#项目名` 后重新发送。", tag, hint), nil
+			return "unknown_project", "", fmt.Sprintf("### 未找到指定项目\n未匹配到项目 `%s`，已停止操作以避免影响其他项目。%s\n请修改 `#项目名` 后重新发送。", tag, hint), nil
 		}
 		if strings.TrimSpace(rest) == "" {
 			return "empty_project_body", "", fmt.Sprintf("### 请补充具体需求内容\n已识别目标项目 **%s**（`#%s`），但需求正文为空，已停止建单。\n示例：`#%s 需求描述`", h.projectDisplayName(resolvedProj), tag, tag), nil
 		}
 		projectID = resolvedProj
+		explicitProject = true
 		effectiveText = strings.TrimSpace(rest)
 	}
 
@@ -499,7 +532,7 @@ func (h *collabHandlers) executeFeishuEvent(ctx context.Context, bot domain.Noti
 		if len(fields) >= 2 {
 			ref = fields[1]
 		}
-		topic, errMsg := h.resolveFeishuTopic(projectID, ref, false)
+		topic, errMsg := h.resolveFeishuTopic(projectID, ref, false, explicitProject)
 		if errMsg != "" {
 			return "show_error", "", "### 无法定位任务\n" + errMsg, nil
 		}
@@ -510,10 +543,10 @@ func (h *collabHandlers) executeFeishuEvent(ctx context.Context, bot domain.Noti
 	if cmd == "/reply" || cmd == "回复" || cmd == "答复" {
 		rest := strings.TrimSpace(strings.TrimPrefix(effectiveText, fields[0]))
 		topicRef, answer := parseFeishuTopicAndRest(rest)
-		topic, errMsg := h.resolveFeishuTopic(projectID, topicRef, true)
+		topic, errMsg := h.resolveFeishuTopic(projectID, topicRef, true, explicitProject)
 		if errMsg != "" && topicRef != "" {
 			// Caller may have omitted the topic ID and written "/reply <answer>" directly.
-			if single, singleErr := h.resolveFeishuTopic(projectID, "", true); singleErr == "" {
+			if single, singleErr := h.resolveFeishuTopic(projectID, "", true, explicitProject); singleErr == "" {
 				topic = single
 				answer = rest
 				errMsg = ""
@@ -549,7 +582,7 @@ func (h *collabHandlers) executeFeishuEvent(ctx context.Context, bot domain.Noti
 		if devErr != "" {
 			return "dispatch_error", "", "### 无法匹配目标设备\n" + devErr + "\n发送 `设备` 查看在线列表。", nil
 		}
-		topic, topicErr := h.resolveFeishuTopic(projectID, topicRef, false)
+		topic, topicErr := h.resolveFeishuTopic(projectID, topicRef, false, explicitProject)
 		if topicErr != "" {
 			return "dispatch_error", "", "### 无法定位任务\n" + topicErr, nil
 		}
@@ -572,7 +605,7 @@ func (h *collabHandlers) executeFeishuEvent(ctx context.Context, bot domain.Noti
 	if cmd == "/approve" || cmd == "复核通过" || cmd == "通过复核" {
 		rest := strings.TrimSpace(strings.TrimPrefix(effectiveText, fields[0]))
 		topicRef, note := parseFeishuTopicAndRest(rest)
-		topic, errMsg := h.resolveFeishuTopic(projectID, topicRef, false)
+		topic, errMsg := h.resolveFeishuTopic(projectID, topicRef, false, explicitProject)
 		if errMsg != "" {
 			return "approve_error", "", "### 正式复核失败\n" + errMsg + "\n用法：`复核通过 <任务短ID> [复核意见]`", nil
 		}
@@ -603,7 +636,7 @@ func (h *collabHandlers) executeFeishuEvent(ctx context.Context, bot domain.Noti
 	if cmd == "/return" || cmd == "退回" || cmd == "返修" {
 		rest := strings.TrimSpace(strings.TrimPrefix(effectiveText, fields[0]))
 		topicRef, feedback := parseFeishuTopicAndRest(rest)
-		topic, errMsg := h.resolveFeishuTopic(projectID, topicRef, false)
+		topic, errMsg := h.resolveFeishuTopic(projectID, topicRef, false, explicitProject)
 		if errMsg != "" {
 			return "return_error", "", "### 退回返修失败\n" + errMsg + "\n用法：`退回 <任务短ID> <退回原因与修改要求>`", nil
 		}
@@ -633,7 +666,7 @@ func (h *collabHandlers) executeFeishuEvent(ctx context.Context, bot domain.Noti
 	if cmd == "/accept" || cmd == "签收" || cmd == "验收通过" {
 		rest := strings.TrimSpace(strings.TrimPrefix(effectiveText, fields[0]))
 		topicRef, note := parseFeishuTopicAndRest(rest)
-		topic, errMsg := h.resolveFeishuTopic(projectID, topicRef, false)
+		topic, errMsg := h.resolveFeishuTopic(projectID, topicRef, false, explicitProject)
 		if errMsg != "" {
 			return "accept_error", "", "### 业务签收失败\n" + errMsg + "\n用法：`签收 <任务短ID> [验收备注]`", nil
 		}
@@ -663,7 +696,12 @@ func (h *collabHandlers) executeFeishuEvent(ctx context.Context, bot domain.Noti
 	// so every Feishu demand binds the real signer and immediately enters teammates' personal inbox.
 	title := feishuFirstLineTitle(effectiveText)
 	docMarkdown := fmt.Sprintf("# %s\n\n> 来自飞书会话 `%s`（发送者 `%s`）\n\n%s\n", title, env.Event.Message.ChatID, senderLabel, effectiveText)
-	assigneeUID, reviewerUID, signerUID, roleErr := h.parseFeishuInlineRoles(projectID, effectiveText)
+	actor := h.resolveFeishuActorUser(bot, senderOpenID)
+	actorUID := int64(0)
+	if actor != nil {
+		actorUID = actor.ID
+	}
+	assigneeUID, reviewerUID, signerUID, acceptanceCriteria, roleErr := h.parseFeishuInlineRoles(projectID, effectiveText, actorUID)
 	if roleErr != "" {
 		return "invalid_role", "", roleErr, nil
 	}
@@ -675,6 +713,9 @@ func (h *collabHandlers) executeFeishuEvent(ctx context.Context, bot domain.Noti
 			"description": docMarkdown,
 			"requestId":   "feishu-wr-" + nonEmptyStr(env.Header.EventID, randomID()),
 			"openToTeam":  assigneeUID == 0,
+		}
+		if strings.TrimSpace(acceptanceCriteria) != "" {
+			wrPayload["acceptanceCriteria"] = strings.TrimSpace(acceptanceCriteria)
 		}
 		if assigneeUID > 0 {
 			wrPayload["assigneeUserId"] = assigneeUID
@@ -761,7 +802,7 @@ func (h *collabHandlers) executeFeishuEvent(ctx context.Context, bot domain.Noti
 		fmt.Sprintf("任务：**%s**（短号 `%s`）", title, feishuShortID(topicID)),
 		fmt.Sprintf("分工：%s", strings.Join(roleParts, " · ")),
 		"状态：已建单并推送至项目成员待办、工作台与无限画布",
-		fmt.Sprintf("快捷协同：回复 `派发 laptop claude %s` 可直接交由 Windows 执行，或回复 `进度` 查看全局进展", feishuShortID(topicID)),
+		h.buildFeishuQuickDispatchHint(feishuShortID(topicID)),
 	}
 	if link := feishuTopicLinkLine(publicBase, topicID); link != "" {
 		replyLines = append(replyLines, link)
@@ -787,21 +828,55 @@ func feishuFirstLineTitle(text string) string {
 	return first
 }
 
+func (h *collabHandlers) buildFeishuQuickDispatchHint(shortID string) string {
+	if h.repo != nil {
+		if devs, err := h.repo.ListCollabDevices(); err == nil {
+			for _, d := range devs {
+				if !isFeishuDeviceOnline(d) {
+					continue
+				}
+				tools := d.Tools
+				if len(tools) == 0 && strings.TrimSpace(d.ToolsJSON) != "" {
+					_ = json.Unmarshal([]byte(d.ToolsJSON), &tools)
+				}
+				tool := "codex"
+				for _, t := range tools {
+					tl := strings.ToLower(strings.TrimSpace(t))
+					if tl == "codex" || tl == "claude" {
+						tool = tl
+						break
+					}
+				}
+				devRef := nonEmptyStr(strings.TrimSpace(d.Name), d.ID)
+				return fmt.Sprintf("快捷协同：回复 `派发 %s %s %s` 可直接交由当前在线设备执行，或回复 `进度` 查看全局进展", devRef, tool, shortID)
+			}
+		}
+	}
+	return fmt.Sprintf("快捷协同：发送 `设备` 查看在线执行设备后回复 `派发 <设备名> <工具> %s`，或回复 `进度` 查看全局进展", shortID)
+}
+
 func parseFeishuProjectTag(cleanText string) (hasTag bool, tag string, rest string) {
 	s := strings.TrimSpace(cleanText)
 	if s == "" {
 		return false, "", s
 	}
-	if strings.HasPrefix(s, "[") {
-		end := strings.IndexByte(s, ']')
-		if end <= 1 {
+	// Normalize fullwidth Chinese brackets 【...】 and fullwidth hash ＃ at the leading tag position.
+	if strings.HasPrefix(s, "[") || strings.HasPrefix(s, "【") {
+		openLen := 1
+		closeMark := "]"
+		if strings.HasPrefix(s, "【") {
+			openLen = len("【")
+			closeMark = "】"
+		}
+		end := strings.Index(s[openLen:], closeMark)
+		if end <= 0 {
 			return false, "", s
 		}
-		candidate := strings.TrimSpace(s[1:end])
+		candidate := strings.TrimSpace(s[openLen : openLen+end])
 		if candidate == "" || strings.ContainsAny(candidate, "\r\n") || feishuDigitsOnlyRe.MatchString(candidate) {
 			return false, "", s
 		}
-		tail := strings.TrimSpace(s[end+1:])
+		tail := strings.TrimSpace(s[openLen+end+len(closeMark):])
 		if strings.HasPrefix(tail, ":") {
 			tail = strings.TrimSpace(tail[1:])
 		} else if strings.HasPrefix(tail, "：") {
@@ -809,20 +884,23 @@ func parseFeishuProjectTag(cleanText string) (hasTag bool, tag string, rest stri
 		}
 		return true, candidate, tail
 	}
-	if strings.HasPrefix(s, "#") {
-		after := s[1:]
+	if strings.HasPrefix(s, "#") || strings.HasPrefix(s, "＃") {
+		after := strings.TrimPrefix(s, "#")
+		if strings.HasPrefix(s, "＃") {
+			after = strings.TrimPrefix(s, "＃")
+		}
 		if after == "" {
 			return false, "", s
 		}
 		// Markdown heading like "# 标题" or "## 标题" is NOT a project tag.
 		firstRune := []rune(after)[0]
-		if unicode.IsSpace(firstRune) || firstRune == '#' {
+		if unicode.IsSpace(firstRune) || firstRune == '#' || firstRune == '＃' {
 			return false, "", s
 		}
 		cut := len(after)
 		sepLen := 0
 		for idx, r := range after {
-			if unicode.IsSpace(r) || r == ':' || r == '：' || r == '#' {
+			if unicode.IsSpace(r) || r == ':' || r == '：' || r == '#' || r == '＃' {
 				cut = idx
 				if r == ':' {
 					sepLen = 1
@@ -848,28 +926,17 @@ func parseFeishuProjectTag(cleanText string) (hasTag bool, tag string, rest stri
 func trimFeishuRoleToken(raw string) string {
 	s := strings.TrimSpace(raw)
 	s = strings.TrimPrefix(s, "@")
-	s = strings.Trim(s, " \t\r\n。.,，；;！!？?、/|()（）[]【】\"'“”‘’`")
+	s = strings.Trim(s, " \t\r\n\u3000。.,，；;！!？?、/|()（）[]【】\"'“”‘’`")
 	return strings.TrimSpace(s)
 }
 
-func looksLikePersonCandidateToken(token string) bool {
-	if token == "" {
-		return true
-	}
-	if feishuASCIILoginRe.MatchString(token) {
-		return true
-	}
-	runes := []rune(token)
-	return len(runes) <= 4
-}
-
-func (h *collabHandlers) parseFeishuInlineRoles(projectID, text string) (assigneeUID, reviewerUID, signerUID int64, roleErr string) {
+func (h *collabHandlers) parseFeishuInlineRoles(projectID, text string, senderUID int64) (assigneeUID, reviewerUID, signerUID int64, acceptanceCriteria string, roleErr string) {
 	if h.repo == nil || strings.TrimSpace(projectID) == "" {
-		return 0, 0, 0, ""
+		return 0, 0, 0, "", ""
 	}
 	proj, ok := h.repo.Project(projectID)
 	if !ok {
-		return 0, 0, 0, ""
+		return 0, 0, 0, "", ""
 	}
 	seenUID := map[int64]bool{}
 	memberIDs := make([]int64, 0, len(proj.Members)+1)
@@ -896,26 +963,31 @@ func (h *collabHandlers) parseFeishuInlineRoles(projectID, text string) (assigne
 		}
 	}
 
-	resolveRole := func(re *regexp.Regexp, roleLabel string, requireWrite bool, strictKeywords map[string]bool) (int64, string) {
-		m := re.FindStringSubmatch(text)
-		if len(m) != 3 {
-			return 0, ""
-		}
-		kw := strings.TrimSpace(m[1])
-		strict := strictKeywords[kw]
-		name := trimFeishuRoleToken(m[2])
-		if name == "" {
-			if strict {
-				return 0, fmt.Sprintf("显式指定的%s人为空", roleLabel)
-			}
-			return 0, ""
-		}
+	matchMembersByName := func(name string) []domain.User {
 		var matches []domain.User
 		for _, u := range members {
 			if strings.EqualFold(strings.TrimSpace(u.ChineseName), name) || strings.EqualFold(strings.TrimSpace(u.LoginName), name) {
 				matches = append(matches, u)
 			}
 		}
+		return matches
+	}
+
+	resolveSingleName := func(roleLabel, rawName string, requireWrite, strict bool) (int64, string) {
+		name := trimFeishuRoleToken(rawName)
+		if name == "" {
+			if strict {
+				return 0, fmt.Sprintf("显式指定的%s人为空", roleLabel)
+			}
+			return 0, ""
+		}
+		if (name == "我" || name == "本人") && senderUID > 0 {
+			if !h.userCanAccessProjectMember(projectID, senderUID, requireWrite) {
+				return 0, fmt.Sprintf("发起人没有当前项目的%s权限", roleLabel)
+			}
+			return senderUID, ""
+		}
+		matches := matchMembersByName(name)
 		if len(matches) == 1 {
 			if !h.userCanAccessProjectMember(projectID, matches[0].ID, requireWrite) {
 				return 0, fmt.Sprintf("成员「%s」没有当前项目的%s权限", name, roleLabel)
@@ -929,37 +1001,140 @@ func (h *collabHandlers) parseFeishuInlineRoles(projectID, text string) (assigne
 			}
 			return 0, fmt.Sprintf("项目内存在多位重名成员匹配%s人「%s」（%s），请改用登录名明确指定", roleLabel, name, strings.Join(cands, "、"))
 		}
-		// 0 matches: strict role keywords (执行/指派/复核/评审/签收) ALWAYS fail; prose-capable
-		// keywords (验收/测试/负责/开发) only fail when the token looks like a person/login name
-		// so acceptance-criteria lines like "验收：连线题和错题队列保留" are never misclassified.
-		if strict || looksLikePersonCandidateToken(name) {
+		if strict {
 			return 0, fmt.Sprintf("未在当前项目成员中找到%s人「%s」", roleLabel, name)
 		}
 		return 0, ""
 	}
 
+	resolveRole := func(re *regexp.Regexp, roleLabel string, requireWrite bool, strictKeywords map[string]bool) (int64, string) {
+		all := re.FindAllStringSubmatch(text, -1)
+		if len(all) == 0 {
+			return 0, ""
+		}
+		var chosenUID int64
+		var chosenName string
+		for _, m := range all {
+			if len(m) != 3 {
+				continue
+			}
+			kw := strings.TrimSpace(m[1])
+			strict := strictKeywords[kw]
+			uid, errMsg := resolveSingleName(roleLabel, m[2], requireWrite, strict)
+			if errMsg != "" {
+				return 0, errMsg
+			}
+			if uid > 0 {
+				if chosenUID > 0 && chosenUID != uid {
+					return 0, fmt.Sprintf("消息中同时指定了多位不同的%s人（%s、%s），请确认唯一%s人", roleLabel, chosenName, trimFeishuRoleToken(m[2]), roleLabel)
+				}
+				chosenUID = uid
+				chosenName = trimFeishuRoleToken(m[2])
+			}
+		}
+		return chosenUID, ""
+	}
+
 	var errs []string
 	var errMsg string
-	assigneeUID, errMsg = resolveRole(feishuRoleAssigneeRe, "执行", true, map[string]bool{"执行": true, "指派": true})
+	assigneeUID, errMsg = resolveRole(feishuRoleAssigneeRe, "执行", true, map[string]bool{
+		"执行": true, "执行人": true, "负责人": true, "开发人": true, "开发人员": true, "指派": true, "指派人": true, "指派给": true,
+	})
 	if errMsg != "" {
 		errs = append(errs, errMsg)
 	}
-	reviewerUID, errMsg = resolveRole(feishuRoleReviewerRe, "复核", false, map[string]bool{"复核": true, "评审": true})
+	reviewerUID, errMsg = resolveRole(feishuRoleReviewerRe, "复核", false, map[string]bool{
+		"复核": true, "复核人": true, "评审": true, "评审人": true, "测试人": true, "测试人员": true,
+	})
 	if errMsg != "" {
 		errs = append(errs, errMsg)
 	}
-	signerUID, errMsg = resolveRole(feishuRoleSignerRe, "签收", true, map[string]bool{"签收": true})
+	signerUID, errMsg = resolveRole(feishuRoleSignerRe, "签收", true, map[string]bool{
+		"签收": true, "签收人": true, "验收人": true,
+	})
 	if errMsg != "" {
 		errs = append(errs, errMsg)
 	}
+
+	// Capture non-person "验收：<criteria>" clauses into structured acceptanceCriteria so
+	// acceptance requirements like "验收：不发重奖" are preserved rather than misread as a person.
+	if m := feishuCriteriaLineRe.FindStringSubmatch(text); len(m) == 2 {
+		val := strings.TrimSpace(m[1])
+		tok := trimFeishuRoleToken(val)
+		if val != "" && len(matchMembersByName(tok)) == 0 && tok != "我" && tok != "本人" {
+			acceptanceCriteria = val
+		}
+	}
+
+	// Natural-language fallback for everyday team phrasing such as:
+	// "请林溪执行，苏宁复核，我签收。" or "请林溪处理断点续学，苏宁复核，我签收。"
+	if len(errs) == 0 && (assigneeUID == 0 || reviewerUID == 0 || signerUID == 0) {
+		clauses := feishuClauseSplitRe.Split(text, -1)
+		matchActorInClause := func(clause string, verbs []string) (int64, bool) {
+			c := strings.TrimSpace(clause)
+			if c == "" {
+				return 0, false
+			}
+			for _, verb := range verbs {
+				idx := strings.Index(c, verb)
+				if idx <= 0 {
+					continue
+				}
+				prefix := strings.TrimSpace(c[:idx])
+				for _, lead := range []string{"请", "由", "让", "交给", "交由", "指派给", "指派", "找", "并请", "再请", "再由", "然后由", "然后请", "最后由", "最后请"} {
+					prefix = strings.TrimPrefix(prefix, lead)
+				}
+				prefix = strings.TrimSuffix(prefix, "来")
+				prefix = strings.TrimSuffix(prefix, "去")
+				prefix = strings.TrimSuffix(prefix, "负责")
+				prefix = trimFeishuRoleToken(prefix)
+				if prefix == "" {
+					continue
+				}
+				if (prefix == "我" || prefix == "本人") && senderUID > 0 {
+					return senderUID, true
+				}
+				if ms := matchMembersByName(prefix); len(ms) == 1 {
+					return ms[0].ID, true
+				}
+				// Also check if a known project member name immediately precedes the verb (e.g., "请林溪处理断点续学").
+				for _, u := range members {
+					for _, cand := range []string{strings.TrimSpace(u.ChineseName), strings.TrimSpace(u.LoginName)} {
+						if cand != "" && strings.HasSuffix(prefix, cand) && len(matchMembersByName(cand)) == 1 {
+							return u.ID, true
+						}
+					}
+				}
+			}
+			return 0, false
+		}
+		for _, cl := range clauses {
+			if assigneeUID == 0 {
+				if uid, ok := matchActorInClause(cl, []string{"执行", "开发", "处理", "实现", "负责"}); ok && h.userCanAccessProjectMember(projectID, uid, true) {
+					assigneeUID = uid
+				}
+			}
+			if reviewerUID == 0 {
+				if uid, ok := matchActorInClause(cl, []string{"复核", "评审", "审查", "把关"}); ok && h.userCanAccessProjectMember(projectID, uid, false) {
+					reviewerUID = uid
+				}
+			}
+			if signerUID == 0 {
+				if uid, ok := matchActorInClause(cl, []string{"签收", "验收"}); ok && h.userCanAccessProjectMember(projectID, uid, true) {
+					signerUID = uid
+				}
+			}
+		}
+	}
+
 	if len(errs) > 0 {
 		hint := ""
 		if len(memberLabels) > 0 {
 			hint = "\n可选项目成员：" + strings.Join(memberLabels, "、")
 		}
-		return 0, 0, 0, fmt.Sprintf("### 角色分工识别失败，已停止建单\n%s。%s\n请确认成员姓名或登录名后重新发送（系统不会自动取消复核或降级分工）。", strings.Join(errs, "；"), hint)
+		return 0, 0, 0, "", fmt.Sprintf("### 角色分工识别失败，已停止建单\n%s。%s\n请确认成员姓名或登录名后重新发送（系统不会自动取消复核或降级分工）。", strings.Join(errs, "；"), hint)
 	}
-	return assigneeUID, reviewerUID, signerUID, ""
+	return assigneeUID, reviewerUID, signerUID, acceptanceCriteria, ""
 }
 
 func (h *collabHandlers) listFeishuAvailableProjectNames() []string {
@@ -1091,12 +1266,12 @@ func (h *collabHandlers) resolveFeishuProjectID(tag string) string {
 	return id
 }
 
-func (h *collabHandlers) resolveFeishuTopic(projectID, ref string, requireOpenQuestion bool) (domain.CollabTopic, string) {
+func (h *collabHandlers) resolveFeishuTopic(projectID, ref string, requireOpenQuestion, explicitProject bool) (domain.CollabTopic, string) {
 	if h.repo == nil {
 		return domain.CollabTopic{}, "服务端存储未就绪"
 	}
 	topics, _ := h.repo.ListCollabTopics(projectID)
-	if len(topics) == 0 && projectID != "" {
+	if len(topics) == 0 && projectID != "" && !explicitProject {
 		topics, _ = h.repo.ListCollabTopics("")
 	}
 	ref = strings.TrimSpace(strings.TrimPrefix(ref, "#"))
@@ -1115,10 +1290,14 @@ func (h *collabHandlers) resolveFeishuTopic(projectID, ref string, requireOpenQu
 			return cands[0], ""
 		}
 		if len(cands) == 0 {
-			if requireOpenQuestion {
-				return domain.CollabTopic{}, "当前项目没有待答复的阻塞问题"
+			scopeLabel := "当前项目"
+			if explicitProject && projectID != "" {
+				scopeLabel = fmt.Sprintf("指定项目「%s」", h.projectDisplayName(projectID))
 			}
-			return domain.CollabTopic{}, "当前项目没有进行中的协作任务"
+			if requireOpenQuestion {
+				return domain.CollabTopic{}, scopeLabel + "没有待答复的阻塞问题，已停止操作以避免影响其他项目"
+			}
+			return domain.CollabTopic{}, scopeLabel + "没有进行中的协作任务，已停止操作以避免影响其他项目"
 		}
 		return domain.CollabTopic{}, fmt.Sprintf("存在 %d 项进行中任务，请指定任务短号（发送 `进度` 可查看短号）", len(cands))
 	}
@@ -1133,6 +1312,21 @@ func (h *collabHandlers) resolveFeishuTopic(projectID, ref string, requireOpenQu
 		}
 	}
 	if len(matches) == 0 && projectID != "" {
+		if explicitProject {
+			// Hard scope constraint: NEVER widen to another project when user explicitly specified #project.
+			all, _ := h.repo.ListCollabTopics("")
+			for _, t := range all {
+				idLower := strings.ToLower(t.ID)
+				shortLower := strings.ToLower(feishuShortID(t.ID))
+				if idLower == lower || shortLower == lower || strings.HasPrefix(strings.TrimPrefix(idLower, "ct_"), lower) {
+					return domain.CollabTopic{}, fmt.Sprintf(
+						"未在指定项目「%s」中找到任务 `%s`（该任务实际属于项目「%s」），已停止操作以防跨项目误操作；请改用 `#%s` 后重试",
+						h.projectDisplayName(projectID), ref, h.projectDisplayName(t.ProjectID), h.projectDisplayName(t.ProjectID),
+					)
+				}
+			}
+			return domain.CollabTopic{}, fmt.Sprintf("未在指定项目「%s」中找到匹配 `%s` 的协作任务（发送 `#%s 进度` 查看列表）", h.projectDisplayName(projectID), ref, h.projectDisplayName(projectID))
+		}
 		all, _ := h.repo.ListCollabTopics("")
 		for _, t := range all {
 			idLower := strings.ToLower(t.ID)

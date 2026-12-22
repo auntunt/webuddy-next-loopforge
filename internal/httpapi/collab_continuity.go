@@ -3005,6 +3005,7 @@ func (h *collabHandlers) followUpTopic(c *gin.Context) {
 				"lateFeedback":     true,
 				"pendingNextRound": true,
 				"queuedCommand":    false,
+				"afterRound":       fresh.ActiveRound,
 			})
 			createdLate, err := tx.CreateCollabEntry(domain.CollabEntry{
 				ID:            "ce_" + uuid.NewString(),
@@ -3119,8 +3120,19 @@ func (h *collabHandlers) followUpTopic(c *gin.Context) {
 		entriesWithFollow := append(entries, createdFollow)
 		followReopenExtra := activeCycleReopenInstruction(tx, fresh, entriesWithFollow, fresh.ActiveRound, "")
 		combinedPayload := feedback
+		var adoptableLateIDs []string
 		if coalesceTarget != nil {
 			combinedPayload = strings.TrimSpace(coalesceTarget.PayloadMarkdown) + fmt.Sprintf("\n\n---\n补充修改意见（%s）：\n%s", nonEmptyStr(actor, "同事"), feedback)
+		} else {
+			// Automatically fold any unadopted late feedback from the prior round into this new rework round.
+			allPriorCmds, _ := tx.ListCollabCommands(t.ID, 50)
+			pendingLate := pendingLateFeedbackEntries(entries, allPriorCmds, false)
+			for _, lf := range pendingLate {
+				adoptableLateIDs = append(adoptableLateIDs, lf.EntryID)
+				if lf.Body != "" {
+					combinedPayload = strings.TrimSpace(combinedPayload) + fmt.Sprintf("\n\n---\n已自动纳入待处理补充意见（%s）：\n%s", nonEmptyStr(lf.AuthorName, "同事"), lf.Body)
+				}
+			}
 		}
 		frozenFollow, budgetErr := h.validateMandatoryRulesForCommand(fresh, entriesWithFollow, sources, followReopenExtra, strings.TrimSpace(followReopenExtra+"\n"+combinedPayload))
 		rules := frozenFollow.Rules
@@ -3190,6 +3202,29 @@ func (h *collabHandlers) followUpTopic(c *gin.Context) {
 			cmd, err = tx.CreateCollabCommand(cmd)
 			if err != nil {
 				return err
+			}
+			if len(adoptableLateIDs) > 0 {
+				adoptSet := make(map[string]bool, len(adoptableLateIDs))
+				for _, eid := range adoptableLateIDs {
+					adoptSet[eid] = true
+				}
+				adoptedAt := time.Now().UTC().Format(time.RFC3339)
+				for _, e := range entries {
+					if !adoptSet[e.ID] {
+						continue
+					}
+					var meta map[string]any
+					if json.Unmarshal([]byte(e.MetaJSON), &meta) != nil {
+						meta = map[string]any{}
+					}
+					meta["lateFeedbackDisposition"] = "adopted"
+					meta["adoptedByCommandId"] = cmd.ID
+					meta["adoptedAt"] = adoptedAt
+					if raw, mErr := json.Marshal(meta); mErr == nil {
+						e.MetaJSON = string(raw)
+						_, _ = tx.UpdateCollabEntry(e)
+					}
+				}
 			}
 		}
 		if budgetErr != nil {
@@ -6610,7 +6645,10 @@ func (h *collabHandlers) inbox(c *gin.Context) {
 		OpenQuestion           *domain.CollabBlockingQuestion `json:"openQuestion,omitempty"`
 		LatestReturnNote       string                       `json:"latestReturnNote,omitempty"`
 		LatestReturnBy         string                       `json:"latestReturnBy,omitempty"`
+		AcceptanceCriteria     string                       `json:"acceptanceCriteria,omitempty"`
+		EvidenceSummary        string                       `json:"evidenceSummary,omitempty"`
 		LateFeedbackCount      int                          `json:"lateFeedbackCount,omitempty"`
+		PendingLateFeedback    []CollabLateFeedbackItem     `json:"pendingLateFeedback,omitempty"`
 		ProgressPct            int                          `json:"progressPct,omitempty"`
 		NotificationConfigured bool                         `json:"notificationConfigured"`
 	}
@@ -6709,7 +6747,10 @@ func (h *collabHandlers) inbox(c *gin.Context) {
 			item.OpenQuestion = ws.OpenQuestion
 			item.LatestReturnNote = ws.LatestReturnNote
 			item.LatestReturnBy = ws.LatestReturnBy
+			item.AcceptanceCriteria = ws.AcceptanceCriteria
+			item.EvidenceSummary = ws.EvidenceSummary
 			item.LateFeedbackCount = ws.LateFeedbackCount
+			item.PendingLateFeedback = ws.PendingLateFeedback
 			item.ProgressPct = ws.ProgressPct
 			if ws.Receipt != nil && ws.Receipt.AcceptedBy != "" {
 				item.AcceptedBy = ws.Receipt.AcceptedBy

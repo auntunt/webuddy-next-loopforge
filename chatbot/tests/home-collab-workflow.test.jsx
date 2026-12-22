@@ -436,4 +436,173 @@ describe("HomeWelcome inline cards", () => {
     expect(onApproveReview).not.toHaveBeenCalled();
     expect(onReturnRework).toHaveBeenCalledWith(expect.objectContaining({ topicId: "ct_1" }), "剔除 DD2031，其余不变");
   });
+
+  test("business signoff card prioritizes title, digest, and primary actions above collapsed code preview with disambiguated learn.js paths", async () => {
+    const onAcceptDelivery = vi.fn();
+    const { container } = render(
+      <HomeWelcome
+        onOpenView={vi.fn()}
+        onAcceptDelivery={onAcceptDelivery}
+        onReturnRework={vi.fn()}
+        collabInbox={{
+          needsAction: [
+            {
+              topicId: "ct_wexam",
+              projectId: "proj-wexam",
+              projectName: "WExam",
+              issueKey: "WEXAM-1",
+              title: "AI 自习室第一关支持断点续学",
+              description: "答完第 2 题退出，再进入时从第 3 题继续，保留错题和进度，不重复发放星星。",
+              acceptanceCriteria: "答完第 2 题退出重进从第 3 题继续，不重复发星星",
+              evidenceSummary: "已实现学习会话断点恢复与防重复发星校验，18/18 项检查通过",
+              category: "ready_for_acceptance",
+              state: "waiting_signoff",
+              stateLabel: "待你签收",
+              versionLabel: "V1",
+              candidateId: "dc_w1",
+              headline: "V1 待你签收 · 请在首页直接预览、下载或签收",
+              primaryAction: "签收 V1",
+              forMe: true,
+              allowedActions: ["accept_delivery", "return_rework", "download"],
+              artifact: {
+                path: "public/js/learn.js",
+                fileName: "learn.js",
+                downloadUrl: "/api/collab/topics/ct_wexam/sources/src_1/raw",
+                isTable: false,
+                previewText: "export function resumeSession() {\n  return fetch('/api/resume');\n}\n".repeat(40),
+              },
+              artifacts: [
+                {
+                  path: "public/js/learn.js",
+                  fileName: "learn.js",
+                  downloadUrl: "/api/collab/topics/ct_wexam/sources/src_1/raw",
+                },
+                {
+                  path: "server/routes/learn.js",
+                  fileName: "learn.js",
+                  downloadUrl: "/api/collab/topics/ct_wexam/sources/src_2/raw",
+                },
+              ],
+              versions: [
+                {
+                  candidateId: "dc_w1",
+                  versionLabel: "V1",
+                  isCurrent: true,
+                  artifacts: [
+                    {
+                      path: "public/js/learn.js",
+                      fileName: "learn.js",
+                      downloadUrl: "/api/collab/topics/ct_wexam/sources/src_1/raw",
+                    },
+                    {
+                      path: "server/routes/learn.js",
+                      fileName: "learn.js",
+                      downloadUrl: "/api/collab/topics/ct_wexam/sources/src_2/raw",
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+          running: [],
+          completed: [],
+          summary: { readyForAcceptance: 1, totalNeedsAction: 1, mineCount: 1 },
+        }}
+      />,
+    );
+
+    // 1. Concrete task title is prominently shown in the card header (never replaced by generic headline).
+    expect(container.querySelector(".home-work-title")?.textContent).toBe("AI 自习室第一关支持断点续学");
+    // 2. Business-friendly "做了什么" & "如何验证" digest is visible.
+    expect(screen.getByText("做了什么")).toBeInTheDocument();
+    expect(screen.getByText(/已实现学习会话断点恢复/)).toBeInTheDocument();
+    expect(screen.getByText("如何验证")).toBeInTheDocument();
+    expect(screen.getByText(/答完第 2 题退出重进从第 3 题继续/)).toBeInTheDocument();
+    // 3. Raw JS source code is collapsed by default inside <details> AND placed AFTER the signoff button.
+    const acceptBtn = screen.getByRole("button", { name: "签收 V1" });
+    const codeDetails = container.querySelector('details[data-code-preview="collapsed"]');
+    expect(codeDetails).toBeTruthy();
+    expect(codeDetails.hasAttribute("open")).toBe(false);
+    expect(acceptBtn.compareDocumentPosition(codeDetails) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    // 4. Duplicate basename learn.js download links show shortest unique paths (js/learn.js vs routes/learn.js).
+    const links = screen.getAllByRole("link", { name: /learn\.js/ });
+    expect(links.map((a) => a.textContent.trim())).toEqual([
+      "下载 V1 (js/learn.js)",
+      "下载 V1 (routes/learn.js)",
+    ]);
+    expect(links.map((a) => a.getAttribute("download"))).toEqual(["js-learn.js", "routes-learn.js"]);
+  });
+
+  test("bystander cards distinguish two different tasks by title and late feedback exposes explicit disposition buttons", async () => {
+    const onAcceptDelivery = vi.fn();
+    const onReturnRework = vi.fn(async () => true);
+    const { container } = render(
+      <HomeWelcome
+        onOpenView={vi.fn()}
+        onAcceptDelivery={onAcceptDelivery}
+        onReturnRework={onReturnRework}
+        collabInbox={{
+          needsAction: [
+            {
+              topicId: "ct_late",
+              projectId: "proj-wexam",
+              projectName: "WExam",
+              title: "双人并发返修任务",
+              category: "ready_for_acceptance",
+              state: "waiting_signoff",
+              stateLabel: "待你签收",
+              versionLabel: "V2",
+              candidateId: "dc_v2",
+              headline: "V2 待你签收",
+              forMe: true,
+              allowedActions: ["accept_delivery", "return_rework"],
+              lateFeedbackCount: 1,
+              pendingLateFeedback: [
+                { entryId: "ce_l1", authorName: "林溪", body: "需要增加空表测试" },
+              ],
+            },
+            {
+              topicId: "ct_b1",
+              projectId: "proj-wexam",
+              projectName: "WExam",
+              title: "任务甲：导出月度统计",
+              category: "takeover_requested",
+              state: "waiting_takeover",
+              stateLabel: "等林溪接手",
+              headline: "等待 林溪 接手",
+              forMe: false,
+            },
+            {
+              topicId: "ct_b2",
+              projectId: "proj-wexam",
+              projectName: "WExam",
+              title: "任务乙：修复首页缓存",
+              category: "takeover_requested",
+              state: "waiting_takeover",
+              stateLabel: "等林溪接手",
+              headline: "等待 林溪 接手",
+              forMe: false,
+            },
+          ],
+          running: [],
+          completed: [],
+          summary: { totalNeedsAction: 3, mineCount: 1, teamCount: 2 },
+        }}
+      />,
+    );
+
+    // Bystander cards render distinct task titles instead of identical "等待 林溪 接手".
+    const titles = Array.from(container.querySelectorAll(".home-work-title")).map((el) => el.textContent);
+    expect(titles).toContain("任务甲：导出月度统计");
+    expect(titles).toContain("任务乙：修复首页缓存");
+
+    // Late feedback card shows exact pending item + explicit ignore button.
+    expect(screen.getByText(/需要增加空表测试/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "纳入下一轮修改" })).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "忽略补充意见并签收" }));
+    expect(onAcceptDelivery).toHaveBeenCalledWith(
+      expect.objectContaining({ topicId: "ct_late" }),
+      { ignorePendingLateFeedback: true },
+    );
+  });
 });

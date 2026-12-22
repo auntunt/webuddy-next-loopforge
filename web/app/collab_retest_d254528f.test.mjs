@@ -1,0 +1,228 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
+import {fileURLToPath} from 'node:url';
+
+const dir = path.dirname(fileURLToPath(import.meta.url));
+const source = fs.readFileSync(path.join(dir, 'collab.js'), 'utf8');
+
+function makeNode(id = '') {
+  return {
+    id,
+    _html: '',
+    value: '',
+    textContent: '',
+    hidden: false,
+    disabled: false,
+    readOnly: false,
+    isConnected: true,
+    dataset: {},
+    style: {},
+    elements: {},
+    childrenMap: new Map(),
+    listeners: new Map(),
+    classList: {
+      set: new Set(['active']),
+      contains(c) { return this.set.has(c); },
+      toggle(c, f) { if (f === undefined ? !this.set.has(c) : f) this.set.add(c); else this.set.delete(c); },
+      add(c) { this.set.add(c); },
+      remove(c) { this.set.delete(c); },
+    },
+    get innerHTML() { return this._html; },
+    set innerHTML(v) { this._html = String(v); },
+    addEventListener(ev, fn) { this.listeners.set(ev, fn); },
+    setAttribute() {},
+    focus() {},
+    scrollIntoView() {},
+    querySelector(sel) { return this.childrenMap.get(sel) || null; },
+    querySelectorAll() { return []; },
+  };
+}
+
+function makeEnv({apiHandler} = {}) {
+  const nodes = new Map();
+  const getNode = sel => {
+    if (!nodes.has(sel)) nodes.set(sel, makeNode(sel));
+    return nodes.get(sel);
+  };
+  const ctFollow = getNode('#ctFollow');
+  const followText = makeNode('text');
+  const followSubmit = makeNode('submit');
+  ctFollow.elements = {text: followText};
+  ctFollow.childrenMap.set('button[type="submit"]', followSubmit);
+  const ctDoc = getNode('#ctDoc');
+  ctDoc.elements = {status: makeNode('status')};
+
+  const calls = [];
+  const toasts = [];
+  const store = new Map();
+  const localMap = new Map();
+  const state = {
+    currentUser: {id: 1, loginName: 'zhouyue', name: '周悦'},
+    projectFilter: '',
+    data: {projects: [{id: 'proj-wexam', name: 'WExam'}]},
+  };
+  const ctx = vm.createContext({
+    console, Date, Math, JSON, URL, Set, Map, Array, Object, String, Number, Boolean, RegExp, Error, Promise,
+    setTimeout, clearTimeout,
+    crypto: {randomUUID: () => 'uuid-test-1'},
+    AbortSignal: {timeout: () => ({})},
+    fetch: async () => ({ok: false, json: async () => null}),
+    CSS: {escape: s => String(s)},
+    sessionStorage: {
+      getItem: k => (store.has(k) ? store.get(k) : null),
+      setItem: (k, v) => store.set(k, String(v)),
+      removeItem: k => store.delete(k),
+    },
+    localStorage: {
+      getItem: k => (localMap.has(k) ? localMap.get(k) : null),
+      setItem: (k, v) => localMap.set(k, String(v)),
+      removeItem: k => localMap.delete(k),
+    },
+    location: {hash: '', search: ''},
+    history: {replaceState() {}},
+    window: {addEventListener() {}, removeEventListener() {}, location: {hash: '', search: ''}},
+    document: {
+      getElementById: id => getNode('#' + id),
+      querySelector: sel => getNode(sel),
+      querySelectorAll: () => [],
+      addEventListener() {},
+      hidden: false,
+      visibilityState: 'visible',
+    },
+    $: sel => getNode(sel),
+    $$: () => [],
+    state,
+    toast: (msg, level) => toasts.push({msg: String(msg), level: level || 'info'}),
+    escapeHTML: s => String(s ?? '').replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m])),
+    api: async (url, opts = {}) => {
+      const body = opts.body ? JSON.parse(opts.body) : null;
+      calls.push({url, method: opts.method || 'GET', body});
+      if (apiHandler) return apiHandler(url, opts, body);
+      return {};
+    },
+  });
+  vm.runInContext(source + '\n;globalThis.__test = {collabUI, followUps};', ctx, {filename: 'collab.js'});
+  return {ctx, nodes, getNode, ctFollow, followText, followSubmit, calls, toasts, hooks: ctx.__test};
+}
+
+test('P1-3 (#78): pending_next_round follow-up toast never claims "正在送达" even when deviceOnline is true', async () => {
+  const env = makeEnv({
+    apiHandler: async (url) => {
+      if (url.endsWith('/follow-up')) {
+        return {
+          ok: true,
+          lateFeedback: true,
+          pendingNextRound: true,
+          deliveryState: 'pending_next_round',
+          deviceOnline: true,
+          targetDeviceName: '设备 A',
+          message: '新一轮修改已开始，该意见已记录为待处理，不会触发重复返修，也不会伪称已被正在执行的轮次采纳',
+        };
+      }
+      return {};
+    },
+  });
+  const topic = {
+    id: 'ct_78',
+    projectId: 'proj-wexam',
+    title: '双人并发返修',
+    status: 'active',
+    activeRound: 2,
+    executorDeviceName: '设备 A',
+    updatedAt: '2026-12-22T00:00:00Z',
+    contextVersion: 1,
+  };
+  env.hooks.collabUI.detail = {
+    topic,
+    entries: [],
+    sources: [],
+    commands: [],
+    sheet: {currentCandidate: {id: 'dc_v1', round: 1, versionLabel: 'V1'}},
+  };
+  env.ctx.collabRefreshCards = async () => {};
+  env.ctx.collabRender = () => {};
+  env.followText.value = '还需要增加空表边界测试';
+  env.hooks.followUps['ct_78'] = {
+    text: '还需要增加空表边界测试',
+    candidateId: 'dc_v1',
+    parentEntryId: 'dc_v1',
+    requestId: 'req-late-78',
+    expectedRound: 2,
+  };
+  env.ctx.collabBindFollowUp(topic);
+
+  await env.ctFollow.onsubmit({preventDefault() {}});
+
+  assert.equal(env.toasts.length, 1);
+  assert.doesNotMatch(env.toasts[0].msg, /正在送达/, 'must NEVER claim late feedback is being delivered to running round');
+  assert.match(env.toasts[0].msg, /新一轮修改已开始|待处理/);
+});
+
+test('P1-3 (#78): collabResultHTML surfaces pending late feedback disposition and collabAccept sends ignorePendingLateFeedback', async () => {
+  const env = makeEnv({
+    apiHandler: async (url, opts, body) => {
+      if (url.endsWith('/accept')) {
+        return {id: 'ar_1', stage: 'business_accepted', env: 'local_sample', body};
+      }
+      return {};
+    },
+  });
+  const topic = {
+    id: 'ct_78_disp',
+    projectId: 'proj-wexam',
+    title: '双人并发返修',
+    status: 'active',
+    activeRound: 2,
+    signerUserId: 1,
+    signerName: '周悦',
+    contextVersion: 1,
+  };
+  const candidate = {
+    id: 'dc_v2',
+    versionLabel: 'V2',
+    round: 2,
+    isCurrent: true,
+    verificationStatus: 'passed',
+    evidenceSummary: 'V2 完成边界校验',
+    evidenceComplete: true,
+    sourceKind: 'loop_verified',
+    targetEnv: 'local_sample',
+  };
+  const detail = {
+    topic,
+    sheet: {currentCandidate: candidate, deliveryStage: 'tech_ready', decisionRevision: {revisionNumber: 1}},
+    workSummary: {
+      lateFeedbackCount: 1,
+      pendingLateFeedback: [
+        {entryId: 'ce_late_1', authorName: '林溪', body: '需要增加空表测试'},
+      ],
+    },
+  };
+  const html = env.ctx.collabResultHTML(detail, {
+    candidate,
+    ai: null,
+    receipt: null,
+    questions: [],
+    accepted: false,
+    hasNextStage: false,
+    isNewerActiveRound: false,
+    verdict: 'review',
+    pendingCmds: [],
+  });
+  assert.match(html, /data-late-feedback-notice="true"/);
+  assert.match(html, /需要增加空表测试/);
+  assert.match(html, /纳入下一轮修改/);
+  assert.match(html, /data-accept-ignore-late/);
+  assert.match(html, /忽略补充意见并签收/);
+
+  env.hooks.collabUI.detail = detail;
+  env.ctx.collabRefreshCards = async () => {};
+  env.ctx.collabRender = () => {};
+  await env.ctx.collabAccept(topic, candidate, null, {ignorePendingLateFeedback: true});
+  const acceptCall = env.calls.find(c => c.url.endsWith('/accept'));
+  assert.ok(acceptCall, 'expected POST /accept call');
+  assert.equal(acceptCall.body.ignorePendingLateFeedback, true);
+});

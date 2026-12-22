@@ -506,20 +506,23 @@ export default function App() {
       setCollabActionBusy("");
     }
   };
-  const handleHomeAcceptDelivery = async (item) => {
+  const handleHomeAcceptDelivery = async (item, opts = {}) => {
     if (!item?.topicId || !item?.candidateId || collabActionBusy) return;
-    const reqKey = `accept:${item.topicId}:${item.candidateId}`;
+    const ignoreLate = opts?.ignorePendingLateFeedback === true;
+    const reqKey = `accept:${item.topicId}:${item.candidateId}${ignoreLate ? ":ignore_late" : ""}`;
     setCollabActionBusy(item.topicId);
     clearCollabCardError(item.topicId);
     try {
-      await writeJSON(`/api/collab/topics/${encodeURIComponent(item.topicId)}/accept`, {
+      const payload = {
         requestId: nextHomeReqId(reqKey),
         candidateId: item.candidateId,
         stage: "business_accepted",
         expectedContextVersion: Number(item.contextVersion || 0),
         expectedDecisionRevision: Number(item.decisionRevision || 0),
         expectedRound: Number(item.round || 0),
-      });
+      };
+      if (ignoreLate) payload.ignorePendingLateFeedback = true;
+      await writeJSON(`/api/collab/topics/${encodeURIComponent(item.topicId)}/accept`, payload);
       clearHomeReqId(reqKey);
       await chat.refreshCollabInbox?.();
     } catch (err) {

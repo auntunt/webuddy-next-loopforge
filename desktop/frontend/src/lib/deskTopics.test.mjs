@@ -529,3 +529,55 @@ test('WExam P0-1: claimAndDispatchTeamTopic atomically calls acceptTakeover and 
     true,
   );
 });
+
+test('WExam P2: taskPresentation displayLabel avoids addressing non-actor as 你 when workSummary.forMe is false', () => {
+  const topic = {
+    id: 'ct_pronoun',
+    projectId: 'proj-wexam',
+    slug: 'resume',
+    title: '断点续学',
+    status: 'active',
+    docMarkdown: '实现断点续学',
+    signerName: '周悦',
+    createdAt: '2026-12-22T01:00:00Z',
+    updatedAt: '2026-12-22T01:05:00Z',
+  };
+  const detailSignoff = {
+    topic,
+    sources: [],
+    entries: [],
+    deliverySheet: {
+      topic: { id: topic.id, projectId: topic.projectId, title: topic.title, status: 'active', updatedAt: topic.updatedAt },
+      deliveryStage: 'tech_ready',
+      currentCandidateId: 'cand_1',
+      currentCandidate: {
+        id: 'cand_1',
+        versionLabel: 'V1',
+        commitOrRef: 'abc',
+        targetEnv: 'local_sample',
+        verificationStatus: 'passed',
+        evidenceComplete: true,
+        createdAt: topic.updatedAt,
+        isCurrent: true,
+        receipts: [],
+        autoTestRuns: [],
+      },
+      candidates: [],
+      acceptanceReceipts: [],
+      linkedAutoTestRuns: [],
+      nextGap: '',
+      generatedAt: topic.updatedAt,
+    },
+    workSummary: {
+      state: 'waiting_signoff',
+      stateLabel: '待周悦签收',
+      nextActor: '周悦',
+      signerName: '周悦',
+      forMe: false,
+      allowedActions: ['download'],
+    },
+  };
+  const pres = taskPresentation(topic, detailSignoff, null, undefined, null);
+  assert.equal(pres.displayLabel, '等周悦确认');
+  assert.notEqual(pres.displayLabel, '等你确认');
+});

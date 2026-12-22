@@ -156,6 +156,17 @@ export function taskPresentation(
   }
 
   const label = derive();
+  const nextActor = (detail?.workSummary?.nextActor || '').trim();
+  const forOther = detail?.workSummary?.forMe === false && Boolean(nextActor);
+  const displayLabel = forOther
+    ? label === '等你确认'
+      ? `等${nextActor}确认`
+      : label === '需要你回答'
+        ? `等${nextActor}回答`
+        : label === '待复核'
+          ? `等${nextActor}复核`
+          : label
+    : label;
   const tone =
     label === '正在做'
       ? 'running'
@@ -168,6 +179,7 @@ export function taskPresentation(
             : 'idle';
   return {
     label,
+    displayLabel,
     priority: priority[label],
     tone,
     outcome,

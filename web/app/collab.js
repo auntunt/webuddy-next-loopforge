@@ -4052,9 +4052,20 @@ function collabResultHTML(d, {candidate:c, ai, receipt, questions, accepted, has
   const reverifyLabel = reverifyInFlight
     ? (staleByRule ? '正在按新规则复验' : '正在按新要求复验')
     : (staleByRule ? '按新规则复验' : '按新要求复验');
+  const lateCount = Number(d.workSummary?.lateFeedbackCount || 0);
+  const lateItems = Array.isArray(d.workSummary?.pendingLateFeedback) ? d.workSummary.pendingLateFeedback : [];
+  const hasPendingLate = lateCount > 0 && !(accepted && !hasNextStage && d.topic.status === 'resolved') && !returned && !runActiveNewRound;
+  const lateNoticeHTML = hasPendingLate
+    ? `<div class="ct-late-feedback-notice" data-late-feedback-notice="true">
+        <strong>有 ${lateCount} 条补充意见尚未纳入本轮交付</strong>
+        <p class="ct-muted">这些意见在上一轮修改已开始后提交，未被当前版本自动执行。你可以将它们纳入下一轮修改，或明确选择忽略后再签收。</p>
+        ${lateItems.length ? `<ul>${lateItems.map(lf => `<li>${lf.authorName ? `<strong>${esc(lf.authorName)}</strong>：` : ''}${esc(lf.body || lf.summary || '')}</li>`).join('')}</ul>` : ''}
+      </div>`
+    : '';
   return `<article class="ct-card" style="overflow-wrap:anywhere">
     <h2>结果交付卡 · ${esc(c?.versionLabel || 'AI 会话')} · ${verifiedLabel}</h2>
     <p>${esc(c?.evidenceSummary || ai?.summary || ai?.bodyMarkdown || '查看时间线中的完整记录')}</p>
+    ${lateNoticeHTML}
     ${primaryArtifacts.length ? `<div class="ct-primary-artifacts">${primaryArtifacts.map(renderArtifact).join('')}</div>` : ''}
     ${rulesUsed.length ? `<details><summary>本轮已采用 ${rulesUsed.length} 条已批准规则（点击展开来源）</summary><ul>${rulesUsed.map(r => `<li><code>${esc(r.id)}@v${r.version || 1}</code> ${esc(r.title)}${r.approvedBy ? ' · 审批人：' + esc(r.approvedBy) : ''}</li>`).join('')}</ul></details>` : ''}
     ${nextRules.length ? `<details><summary>另有 ${nextRules.length} 条新增普通规则（生效于下次）</summary><ul>${nextRules.map(r => `<li><code>${esc(r.id)}@v${r.version || 1}</code> ${esc(r.title)}${r.approvedBy ? ' · 审批人：' + esc(r.approvedBy) : ''}</li>`).join('')}</ul></details>` : ''}
@@ -4071,8 +4082,10 @@ function collabResultHTML(d, {candidate:c, ai, receipt, questions, accepted, has
     <div class="ct-card-actions">
       ${showStaleReverifyPrimary
         ? `<button type="button" class="ct-btn-primary" data-reverify ${reverifyInFlight ? 'disabled' : ''}>${reverifyLabel}</button>`
-        : `<button type="button" class="ct-btn-primary" data-accept ${acceptDisabled ? 'disabled' : ''}>${acceptLabel}</button>`}
-      ${!(returned || runActiveNewRound || (accepted && !hasNextStage && d.topic.status === 'resolved')) ? '<button type="button" data-follow>继续修改</button>' : ''}
+        : hasPendingLate && !acceptDisabled
+          ? `<button type="button" class="ct-btn-primary" data-follow>纳入下一轮修改</button><button type="button" data-accept-ignore-late>忽略补充意见并签收</button>`
+          : `<button type="button" class="ct-btn-primary" data-accept ${acceptDisabled ? 'disabled' : ''}>${acceptLabel}</button>`}
+      ${!(returned || runActiveNewRound || (accepted && !hasNextStage && d.topic.status === 'resolved') || (hasPendingLate && !acceptDisabled && !showStaleReverifyPrimary)) ? '<button type="button" data-follow>继续修改</button>' : ''}
     </div></article>`;
 }
 function collabCanAcceptTakeover(d) {
@@ -4621,6 +4634,14 @@ function collabRenderProgress() {
     try { await collabAccept(t, candidate, ai); }
     finally { if (button.isConnected) button.disabled = false; }
   });
+  const acceptIgnoreLateBtn = result.querySelector('[data-accept-ignore-late]');
+  if (acceptIgnoreLateBtn) acceptIgnoreLateBtn.onclick = collabAction(async e => {
+    const button = e.currentTarget;
+    if (button.disabled) return;
+    button.disabled = true;
+    try { await collabAccept(t, candidate, ai, {ignorePendingLateFeedback: true}); }
+    finally { if (button.isConnected) button.disabled = false; }
+  });
   const followBtn = result.querySelector('[data-follow]');
   if (followBtn) followBtn.onclick = () => {
     const curDetail = collabUI.detail?.topic?.id === t.id ? collabUI.detail : d;
@@ -4670,7 +4691,7 @@ function collabApplyStatus(t, saved, status) {
     $('.ct-pill-status').textContent = status === 'resolved' ? '已解决' : '进行中';
   }
 }
-async function collabAccept(t, candidate, ai) {
+async function collabAccept(t, candidate, ai, opts = {}) {
   // The receipt API requires an actual candidate, even for a session-only delivery.
   const c = candidate || await collabPost(t.id, '/candidates', {
     requestId:'session-' + ai.id, commitOrRef:ai.commitSha || 'ai_session:' + ai.id,
@@ -4683,13 +4704,18 @@ async function collabAccept(t, candidate, ai) {
   const expectedCtxVer = t.contextVersion || 0;
   const expectedDecRev = collabUI.detail?.sheet?.decisionRevision?.revisionNumber || 0;
   const expectedRound = Number(c.round || t.activeRound || collabUI.detail?.run?.round || 0);
+  const ignoreLate = opts?.ignorePendingLateFeedback === true;
   try {
     if (c.latestStage !== 'business_accepted') {
-      const receipt = await collabPost(t.id, '/accept', {candidateId:c.id, stage:'business_accepted', requestId:collabRequestId(), expectedContextVersion:expectedCtxVer, expectedDecisionRevision:expectedDecRev, expectedRound});
+      const payload = {candidateId:c.id, stage:'business_accepted', requestId:collabRequestId(), expectedContextVersion:expectedCtxVer, expectedDecisionRevision:expectedDecRev, expectedRound};
+      if (ignoreLate) payload.ignorePendingLateFeedback = true;
+      const receipt = await collabPost(t.id, '/accept', payload);
       c.latestStage = 'business_accepted';
       acceptedEnv = receipt?.env || c.targetEnv || '';
     } else if (needsNextEnv) {
-      const receipt = await collabPost(t.id, '/accept', {candidateId:c.id, stage:'business_accepted', env:c.requiredTargetEnv, requestId:collabRequestId(), expectedContextVersion:expectedCtxVer, expectedDecisionRevision:expectedDecRev, expectedRound});
+      const payload = {candidateId:c.id, stage:'business_accepted', env:c.requiredTargetEnv, requestId:collabRequestId(), expectedContextVersion:expectedCtxVer, expectedDecisionRevision:expectedDecRev, expectedRound};
+      if (ignoreLate) payload.ignorePendingLateFeedback = true;
+      const receipt = await collabPost(t.id, '/accept', payload);
       acceptedEnv = receipt?.env || c.requiredTargetEnv;
     }
   } catch (err) {
@@ -5399,7 +5425,9 @@ function collabBindFollowUp(t) {
         collabRender();
       }
       const targetName = res?.targetDeviceName || curTopic.executorDeviceName || '执行设备';
-      if (res?.deliveryState === 'waiting_rule_fix') {
+      if (res?.deliveryState === 'pending_next_round' || res?.pendingNextRound) {
+        toast(res.message || '新一轮修改已开始，该意见已记录为待处理，尚未送达正在执行的轮次（将在下一轮自动纳入，或由签收人确认处置）');
+      } else if (res?.deliveryState === 'waiting_rule_fix') {
         toast(res.message || '修改要求已保存，等待规则精简');
       } else if (res?.deliveryState === 'unassigned') {
         toast('修改已保存，可以关页（已加入待处理队列，待任意执行设备领取或手动启动）');

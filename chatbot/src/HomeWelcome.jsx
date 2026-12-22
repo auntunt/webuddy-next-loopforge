@@ -122,6 +122,86 @@ function formatExecutionTargetLine(item) {
   return [et.deviceName, et.repoName, et.branch].filter(Boolean).join(" · ");
 }
 
+function artifactBaseName(a) {
+  const name = String(a?.fileName || "").trim();
+  if (name) return name;
+  const raw = String(a?.path || "").replace(/\\/g, "/").trim();
+  if (!raw) return "";
+  const parts = raw.split("/").filter(Boolean);
+  return parts[parts.length - 1] || raw;
+}
+
+export function disambiguateArtifactLabels(artifacts) {
+  const list = Array.isArray(artifacts) ? artifacts : [];
+  const counts = new Map();
+  for (const a of list) {
+    const base = artifactBaseName(a).toLowerCase();
+    if (!base) continue;
+    counts.set(base, (counts.get(base) || 0) + 1);
+  }
+  const splitParts = list.map((a) =>
+    String(a?.path || a?.fileName || "")
+      .replace(/\\/g, "/")
+      .split("/")
+      .filter(Boolean),
+  );
+  return list.map((a, idx) => {
+    const base = artifactBaseName(a);
+    const key = base.toLowerCase();
+    if (!base || (counts.get(key) || 0) <= 1) {
+      return {
+        displayLabel: base || String(a?.path || "").trim(),
+        downloadName: base || "",
+      };
+    }
+    const parts = splitParts[idx];
+    let suffix = base;
+    for (let depth = 2; depth <= parts.length; depth++) {
+      const candidate = parts.slice(-depth).join("/");
+      const clashes = splitParts.some(
+        (other, j) =>
+          j !== idx &&
+          other.length >= depth &&
+          other.slice(-depth).join("/").toLowerCase() === candidate.toLowerCase(),
+      );
+      suffix = candidate;
+      if (!clashes) break;
+    }
+    return {
+      displayLabel: suffix,
+      downloadName: suffix.replace(/\//g, "-"),
+    };
+  });
+}
+
+function compactSummaryText(raw, maxLen = 140) {
+  const cleaned = String(raw || "")
+    .replace(/^#+\s*/gm, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return "";
+  if (cleaned.length <= maxLen) return cleaned;
+  return `${cleaned.slice(0, maxLen).trim()}…`;
+}
+
+function buildBusinessDigest(item) {
+  const currentArts = Array.isArray(item?.artifacts) ? item.artifacts : [];
+  const labels = disambiguateArtifactLabels(currentArts).map((x) => x.displayLabel).filter(Boolean);
+  let whatDone = compactSummaryText(item?.evidenceSummary || item?.artifact?.diff?.summary || "", 150);
+  if (!whatDone && labels.length > 0) {
+    const previewNames = labels.slice(0, 3).join("、");
+    whatDone = `已生成 ${labels.length} 份交付文件（${previewNames}${labels.length > 3 ? " 等" : ""}）`;
+  }
+  let howToVerify = compactSummaryText(item?.acceptanceCriteria || "", 150);
+  if (!howToVerify && item?.description) {
+    const desc = compactSummaryText(item.description, 140);
+    if (desc && desc !== String(item?.title || "").trim()) {
+      howToVerify = desc;
+    }
+  }
+  return { whatDone, howToVerify };
+}
+
 function ArtifactPreviewBlock({ item }) {
   const art = item?.artifact;
   const versions = Array.isArray(item?.versions) ? item.versions : [];
@@ -129,6 +209,14 @@ function ArtifactPreviewBlock({ item }) {
     Array.isArray(v.artifacts) && v.artifacts.some((a) => a && a.downloadUrl),
   );
   if (!art && downloadableVersions.length === 0) return null;
+
+  const currentArts = Array.isArray(item?.artifacts) ? item.artifacts : [];
+  const currentLabels = disambiguateArtifactLabels(currentArts);
+  const primaryLabel =
+    (currentLabels[0]?.displayLabel && currentArts[0]?.path === art?.path ? currentLabels[0].displayLabel : "") ||
+    art?.fileName ||
+    art?.path ||
+    "技术预览";
 
   return (
     <div className="home-work-artifact" data-artifact-version={item.versionLabel || ""}>
@@ -168,27 +256,34 @@ function ArtifactPreviewBlock({ item }) {
           </table>
         </div>
       ) : art?.previewText ? (
-        <pre className="home-work-preview-text">{art.previewText}</pre>
+        <details className="home-work-code-details" data-code-preview="collapsed">
+          <summary>查看代码与技术预览（{primaryLabel}）</summary>
+          <pre className="home-work-preview-text">{art.previewText}</pre>
+        </details>
       ) : null}
       {downloadableVersions.length > 0 ? (
         <div className="home-work-downloads" aria-label="下载版本原件">
-          {downloadableVersions.map((ver) =>
-            (ver.artifacts || [])
-              .filter((a) => a && a.downloadUrl)
-              .map((a, idx) => (
+          {downloadableVersions.map((ver) => {
+            const dlArts = (ver.artifacts || []).filter((a) => a && a.downloadUrl);
+            const resolved = disambiguateArtifactLabels(dlArts);
+            return dlArts.map((a, idx) => {
+              const label = resolved[idx]?.displayLabel || a.fileName || a.path || "";
+              const dlName = resolved[idx]?.downloadName || a.fileName || `${ver.versionLabel}-${idx}`;
+              return (
                 <a
                   key={`${ver.candidateId}-${idx}`}
                   href={a.downloadUrl}
-                  download={a.fileName || `${ver.versionLabel}-${idx}`}
+                  download={dlName}
                   className={`home-work-download-link${ver.returned ? " is-returned" : ""}${ver.isCurrent ? " is-current" : ""}`}
                   data-download-version={ver.versionLabel}
-                  data-download-file={a.fileName || a.path}
+                  data-download-file={label}
                 >
-                  下载 {ver.versionLabel} {a.fileName ? `(${a.fileName})` : ""}
+                  下载 {ver.versionLabel} {label ? `(${label})` : ""}
                   {ver.returned ? " · 已退回" : ver.accepted ? " · 已签收" : ""}
                 </a>
-              )),
-          )}
+              );
+            });
+          })}
         </div>
       ) : null}
     </div>
@@ -219,7 +314,13 @@ function HomeWorkCard({
   const isBusy = busyKey === item.topicId;
 
   const execLine = formatExecutionTargetLine(item);
+  const formattedHeadline = formatInboxHeadline(item);
+  const rawTitle = String(item.title || "").trim();
+  // Line 1 always anchors the concrete task title so signoff/review/bystander cards never blur together.
+  const line1 = rawTitle || formattedHeadline || `${inboxCatLabels[item.category] || "协作"}`;
+  const showHeadlineInLine2 = Boolean(formattedHeadline && rawTitle && formattedHeadline !== rawTitle);
   const metaParts = [
+    showHeadlineInLine2 ? formattedHeadline : "",
     item.projectName,
     item.issueKey,
     execLine,
@@ -231,10 +332,12 @@ function HomeWorkCard({
   const showDevicePicker = canTakeover && eligibleDevices.length > 1;
   const selectedDeviceId = deviceChoice || (eligibleDevices.length === 1 ? eligibleDevices[0].id : "");
 
-  // Line 1: who asks me to do what.
-  const line1 = formatInboxHeadline(item) || `${inboxCatLabels[item.category] || "协作"} · ${item.title}`;
-  // Line 2: project, issueKey, device/repo/branch or version/change.
+  // Line 2: concise action/status headline + project, issueKey, device/repo/branch or version.
   const line2 = metaParts.join(" · ");
+  const isDeliveryCard = canReview || canAccept || item.state === "completed";
+  const digest = isDeliveryCard ? buildBusinessDigest(item) : { whatDone: "", howToVerify: "" };
+  const pendingLate = Array.isArray(item.pendingLateFeedback) ? item.pendingLateFeedback : [];
+  const hasPendingLate = Number(item.lateFeedbackCount || 0) > 0 && item.state !== "completed";
 
   const openDetail = () => {
     if (typeof onOpenView !== "function") return;
@@ -282,14 +385,41 @@ function HomeWorkCard({
         <div className="home-work-boundary">{item.executionTarget.authBoundaryNote}</div>
       ) : null}
 
-      {item.lateFeedbackCount > 0 ? (
-        <div className="home-work-boundary" data-late-feedback-notice="true">
-          收到 {item.lateFeedbackCount} 条新一轮开始后的补充意见（待处理，未被正在执行的轮次自动采纳），请在新版本核对时一并确认。
+      {isDeliveryCard && (digest.whatDone || digest.howToVerify) ? (
+        <div className="home-work-digest" data-business-digest="true">
+          {digest.whatDone ? (
+            <div className="home-work-digest-row">
+              <span className="home-work-digest-label">做了什么</span>
+              <span className="home-work-digest-text">{digest.whatDone}</span>
+            </div>
+          ) : null}
+          {digest.howToVerify ? (
+            <div className="home-work-digest-row">
+              <span className="home-work-digest-label">如何验证</span>
+              <span className="home-work-digest-text">{digest.howToVerify}</span>
+            </div>
+          ) : null}
         </div>
       ) : null}
 
-      {expanded || canReview || canAccept || item.state === "completed" || item.versions?.length > 0 ? (
-        <ArtifactPreviewBlock item={item} />
+      {hasPendingLate ? (
+        <div className="home-work-late-notice" data-late-feedback-notice="true">
+          <strong>
+            有 {item.lateFeedbackCount} 条新一轮开始后的补充意见尚未纳入本轮交付
+          </strong>
+          {pendingLate.length > 0 ? (
+            <ul className="home-work-late-list">
+              {pendingLate.map((lf, idx) => (
+                <li key={lf.entryId || idx}>
+                  {lf.authorName ? <strong>{lf.authorName}：</strong> : null}
+                  {lf.body || lf.summary}
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <div>请确认是否纳入下一轮修改，或明确选择忽略后再签收。</div>
+          )}
+        </div>
       ) : null}
 
       {showDevicePicker ? (
@@ -375,28 +505,56 @@ function HomeWorkCard({
         ) : null}
 
         {canAccept && typeof onAcceptDelivery === "function" ? (
-          <>
-            <button
-              type="button"
-              className="home-work-btn-primary"
-              data-home-action="accept_delivery"
-              disabled={isBusy}
-              onClick={() => onAcceptDelivery(item)}
-            >
-              {isBusy ? "正在签收…" : (item.primaryAction || `签收 ${item.versionLabel || ""}`.trim())}
-            </button>
-            {canReturn && typeof onReturnRework === "function" ? (
+          hasPendingLate ? (
+            <>
+              {canReturn && typeof onReturnRework === "function" ? (
+                <button
+                  type="button"
+                  className="home-work-btn-primary"
+                  data-home-action="return_rework"
+                  disabled={isBusy}
+                  onClick={() =>
+                    onReturnRework(item, trimmedNote || "请将待处理补充意见一并纳入下一轮修改")
+                  }
+                >
+                  {isBusy ? "正在提交…" : "纳入下一轮修改"}
+                </button>
+              ) : null}
               <button
                 type="button"
                 className="home-work-btn-secondary"
-                data-home-action="return_rework"
-                disabled={isBusy || !trimmedNote}
-                onClick={() => onReturnRework(item, trimmedNote)}
+                data-home-action="accept_delivery"
+                data-ignore-late="true"
+                disabled={isBusy}
+                onClick={() => onAcceptDelivery(item, { ignorePendingLateFeedback: true })}
               >
-                退回重做
+                {isBusy ? "正在签收…" : "忽略补充意见并签收"}
               </button>
-            ) : null}
-          </>
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                className="home-work-btn-primary"
+                data-home-action="accept_delivery"
+                disabled={isBusy}
+                onClick={() => onAcceptDelivery(item)}
+              >
+                {isBusy ? "正在签收…" : (item.primaryAction || `签收 ${item.versionLabel || ""}`.trim())}
+              </button>
+              {canReturn && typeof onReturnRework === "function" ? (
+                <button
+                  type="button"
+                  className="home-work-btn-secondary"
+                  data-home-action="return_rework"
+                  disabled={isBusy || !trimmedNote}
+                  onClick={() => onReturnRework(item, trimmedNote)}
+                >
+                  退回重做
+                </button>
+              ) : null}
+            </>
+          )
         ) : null}
 
         {!canTakeover && !canReview && !canAccept && item.forMe && typeof onOpenView === "function" ? (
@@ -409,6 +567,10 @@ function HomeWorkCard({
           </button>
         ) : null}
       </div>
+
+      {expanded || canReview || canAccept || item.state === "completed" || item.versions?.length > 0 ? (
+        <ArtifactPreviewBlock item={item} />
+      ) : null}
     </article>
   );
 }

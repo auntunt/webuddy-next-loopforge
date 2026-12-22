@@ -1849,7 +1849,7 @@ func (l *CollabLoops) receipt(ctx context.Context, s CollabLoopState, files []Ou
 				commitRef = strings.TrimSpace(out)
 			}
 		}
-		artifacts := l.buildUploadedArtifacts(ctx, s, files, lease)
+		artifacts := l.buildUploadedArtifactsWithBase(ctx, s, files, lease, baseHead)
 		appliedRules := s.RuleRefs
 		if appliedRules == nil && s.HasRules {
 			appliedRules = []domain.CollabRuleRef{}
@@ -1947,6 +1947,14 @@ func (l *CollabLoops) receipt(ctx context.Context, s CollabLoopState, files []Ou
 var artifactSafeCharRe = regexp.MustCompile(`[^A-Za-z0-9._-]+`)
 
 func (l *CollabLoops) buildUploadedArtifacts(ctx context.Context, s CollabLoopState, files []OutcomeFile, lease string) []domain.DeliveryArtifact {
+	baseHead := ""
+	if s.baseline != nil {
+		baseHead = strings.TrimSpace(s.baseline.Head)
+	}
+	return l.buildUploadedArtifactsWithBase(ctx, s, files, lease, baseHead)
+}
+
+func (l *CollabLoops) buildUploadedArtifactsWithBase(ctx context.Context, s CollabLoopState, files []OutcomeFile, lease, baseHead string) []domain.DeliveryArtifact {
 	const (
 		maxUploadedFiles    = 40
 		maxUploadBytes      = 2 << 20
@@ -2079,9 +2087,14 @@ func (l *CollabLoops) buildUploadedArtifacts(ctx context.Context, s CollabLoopSt
 	}
 
 	// When any changed file exceeded individual upload limits (count or size budget), generate
-	// and upload a complete unified git diff patch so reviewers can retrieve 100% of changes.
+	// a complete unified git diff from the round's baseline commit covering committed, staged,
+	// unstaged, untracked, and deleted files, then verify git apply + per-file SHA-256 on a clean
+	// checkout before labeling it as a complete recovery patch.
 	if canUpload && omittedUploadCount > 0 && s.WorkspacePath != "" {
-		if patchBytes := buildUnifiedDeliveryPatch(ctx, s.WorkspacePath, files, maxPatchBytes); len(patchBytes) > 0 {
+		if baseHead == "" && s.baseline != nil {
+			baseHead = strings.TrimSpace(s.baseline.Head)
+		}
+		if patchBytes, verified := buildVerifiedUnifiedDeliveryPatch(ctx, s.WorkspacePath, baseHead, files, maxPatchBytes); len(patchBytes) > 0 && verified {
 			patchName := fmt.Sprintf("r%d-%s-changes.patch", max(1, s.Round), leaseTag)
 			upCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 			src, upErr := l.svc.API().UploadCollabSourceJSON(upCtx, s.TopicID, map[string]any{
@@ -2095,7 +2108,7 @@ func (l *CollabLoops) buildUploadedArtifacts(ctx context.Context, s CollabLoopSt
 				artifacts = append(artifacts, domain.DeliveryArtifact{
 					Path:      "changes.patch",
 					Change:    "patch",
-					Evidence:  fmt.Sprintf("完整变更补丁（涵盖超限未单独上传的 %d 个文件）", omittedUploadCount),
+					Evidence:  fmt.Sprintf("完整变更补丁（已通过干净基线校验，涵盖全部 %d 项改动，含超限未单独上传的 %d 个文件）", len(files), omittedUploadCount),
 					URL:       strings.TrimSpace(src.DownloadURL),
 					SizeBytes: int64(len(patchBytes)),
 				})
@@ -2105,50 +2118,129 @@ func (l *CollabLoops) buildUploadedArtifacts(ctx context.Context, s CollabLoopSt
 	return artifacts
 }
 
-func buildUnifiedDeliveryPatch(ctx context.Context, workspacePath string, files []OutcomeFile, maxBytes int) []byte {
-	var parts []string
-	if diffHead, err := gitOutput(ctx, workspacePath, "diff", "--no-color", "HEAD"); err == nil && strings.TrimSpace(diffHead) != "" {
-		parts = append(parts, diffHead)
-	} else {
-		if staged, sErr := gitOutput(ctx, workspacePath, "diff", "--cached", "--no-color"); sErr == nil && strings.TrimSpace(staged) != "" {
-			parts = append(parts, staged)
-		}
-		if unstaged, uErr := gitOutput(ctx, workspacePath, "diff", "--no-color"); uErr == nil && strings.TrimSpace(unstaged) != "" {
-			parts = append(parts, unstaged)
-		}
+// buildVerifiedUnifiedDeliveryPatch constructs a single unified git diff from baseRef to the
+// current working tree strictly scoped to files (covering committed, staged, unstaged, untracked,
+// and deleted files) using an isolated temporary GIT_INDEX_FILE, and verifies it applies cleanly
+// and restores every file byte-for-byte on a fresh copy of baseRef.
+func buildVerifiedUnifiedDeliveryPatch(ctx context.Context, workspacePath, baseHead string, files []OutcomeFile, maxBytes int) ([]byte, bool) {
+	if workspacePath == "" || len(files) == 0 {
+		return nil, false
 	}
-	if len(parts) == 0 && len(files) > 0 {
-		// Fall back to synthesizing unified file headers for untracked added files.
-		var sb strings.Builder
-		for _, f := range files {
-			if f.Change == "deleted" || !filepath.IsLocal(filepath.FromSlash(f.Path)) {
-				continue
-			}
-			full := filepath.Join(workspacePath, filepath.FromSlash(f.Path))
-			raw, err := os.ReadFile(full)
-			if err != nil || !utf8.Valid(raw) {
-				continue
-			}
-			fmt.Fprintf(&sb, "diff --git a/%s b/%s\nnew file mode 100644\n--- /dev/null\n+++ b/%s\n", f.Path, f.Path, f.Path)
-			for _, ln := range strings.Split(strings.TrimRight(string(raw), "\n"), "\n") {
-				sb.WriteString("+" + ln + "\n")
-			}
-			if sb.Len() >= maxBytes {
-				break
-			}
-		}
-		if sb.Len() > 0 {
-			parts = append(parts, sb.String())
+	baseRef := strings.TrimSpace(baseHead)
+	if baseRef == "" {
+		if head, err := gitOutput(ctx, workspacePath, "rev-parse", "HEAD"); err == nil {
+			baseRef = strings.TrimSpace(head)
 		}
 	}
-	if len(parts) == 0 {
-		return nil
+	if baseRef == "" {
+		return nil, false
 	}
-	combined := []byte(strings.Join(parts, "\n"))
-	if len(combined) > maxBytes {
-		return nil
+
+	tmpDir, err := os.MkdirTemp("", "webuddy-patch-*")
+	if err != nil {
+		return nil, false
 	}
-	return combined
+	defer os.RemoveAll(tmpDir)
+	tmpIndex := filepath.Join(tmpDir, "index")
+
+	runGitWithIndex := func(args ...string) ([]byte, error) {
+		cmd := exec.CommandContext(ctx, "git", append([]string{"-C", workspacePath}, args...)...)
+		cmd.Env = append(os.Environ(), "GIT_INDEX_FILE="+tmpIndex)
+		return cmd.CombinedOutput()
+	}
+
+	if _, err := runGitWithIndex("read-tree", baseRef); err != nil {
+		return nil, false
+	}
+
+	presentPaths := make([]string, 0, len(files))
+	deletedPaths := make([]string, 0)
+	allPaths := make([]string, 0, len(files))
+	seen := make(map[string]bool, len(files))
+	for _, f := range files {
+		rel := filepath.ToSlash(filepath.Clean(strings.TrimSpace(f.Path)))
+		if rel == "" || rel == "." || !filepath.IsLocal(filepath.FromSlash(rel)) || seen[rel] {
+			continue
+		}
+		seen[rel] = true
+		allPaths = append(allPaths, rel)
+		full := filepath.Join(workspacePath, filepath.FromSlash(rel))
+		if f.Change == "deleted" {
+			deletedPaths = append(deletedPaths, rel)
+		} else if info, statErr := os.Stat(full); statErr == nil && info.Mode().IsRegular() {
+			presentPaths = append(presentPaths, rel)
+		} else {
+			deletedPaths = append(deletedPaths, rel)
+		}
+	}
+	if len(allPaths) == 0 {
+		return nil, false
+	}
+
+	const batchSize = 100
+	for i := 0; i < len(presentPaths); i += batchSize {
+		end := min(i+batchSize, len(presentPaths))
+		args := append([]string{"add", "-f", "--"}, presentPaths[i:end]...)
+		if _, err := runGitWithIndex(args...); err != nil {
+			return nil, false
+		}
+	}
+	for i := 0; i < len(deletedPaths); i += batchSize {
+		end := min(i+batchSize, len(deletedPaths))
+		args := append([]string{"rm", "--cached", "-f", "--ignore-unmatch", "--"}, deletedPaths[i:end]...)
+		if _, err := runGitWithIndex(args...); err != nil {
+			return nil, false
+		}
+	}
+
+	diffArgs := append([]string{"diff", "--cached", "--no-color", "--binary", baseRef, "--"}, allPaths...)
+	diffCmd := exec.CommandContext(ctx, "git", append([]string{"-C", workspacePath}, diffArgs...)...)
+	diffCmd.Env = append(os.Environ(), "GIT_INDEX_FILE="+tmpIndex)
+	patchBytes, err := diffCmd.Output()
+	if err != nil || len(patchBytes) == 0 || len(patchBytes) > maxBytes {
+		return nil, false
+	}
+
+	// Self-verify on an isolated clean tree exported from baseRef (zero mutation to workspace).
+	verifyDir := filepath.Join(tmpDir, "verify")
+	if err := os.MkdirAll(verifyDir, 0o755); err != nil {
+		return nil, false
+	}
+	patchFile := filepath.Join(tmpDir, "changes.patch")
+	if err := os.WriteFile(patchFile, patchBytes, 0o600); err != nil {
+		return nil, false
+	}
+	// Populate verifyDir with baseRef files via `git --work-tree=<verifyDir> checkout <baseRef> -- .`
+	// using a clean temporary index so real repo index & working tree are never touched.
+	verifyIndex := filepath.Join(tmpDir, "verify-index")
+	initCmd := exec.CommandContext(ctx, "git", "-C", workspacePath, "--work-tree="+verifyDir, "checkout", baseRef, "--", ".")
+	initCmd.Env = append(os.Environ(), "GIT_INDEX_FILE="+verifyIndex)
+	if _, err := initCmd.CombinedOutput(); err != nil {
+		return nil, false
+	}
+	if out, err := exec.CommandContext(ctx, "git", "-C", verifyDir, "init", "-q").CombinedOutput(); err != nil {
+		_ = out
+		return nil, false
+	}
+	if _, err := exec.CommandContext(ctx, "git", "-C", verifyDir, "apply", "--check", patchFile).CombinedOutput(); err != nil {
+		return nil, false
+	}
+	if _, err := exec.CommandContext(ctx, "git", "-C", verifyDir, "apply", patchFile).CombinedOutput(); err != nil {
+		return nil, false
+	}
+	for _, rel := range presentPaths {
+		origRaw, err1 := os.ReadFile(filepath.Join(workspacePath, filepath.FromSlash(rel)))
+		restoredRaw, err2 := os.ReadFile(filepath.Join(verifyDir, filepath.FromSlash(rel)))
+		if err1 != nil || err2 != nil || sha256.Sum256(origRaw) != sha256.Sum256(restoredRaw) {
+			return nil, false
+		}
+	}
+	for _, rel := range deletedPaths {
+		if _, err := os.Stat(filepath.Join(verifyDir, filepath.FromSlash(rel))); err == nil {
+			return nil, false
+		}
+	}
+	return patchBytes, true
 }
 
 func clipArtifactPreview(text string, maxLines, maxRunes int) string {

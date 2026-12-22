@@ -44,9 +44,10 @@ type recordAcceptanceInput struct {
 	Env         string `json:"env"`         // optional; defaults to candidate.TargetEnv
 	Note                     string `json:"note"`        // required when stage=="returned"
 	NextOwner                string `json:"nextOwner"`   // optional handoff owner
-	ExpectedContextVersion   int    `json:"expectedContextVersion,omitempty"`
-	ExpectedDecisionRevision int    `json:"expectedDecisionRevision,omitempty"`
-	ExpectedRound            int    `json:"expectedRound,omitempty"`
+	ExpectedContextVersion    int    `json:"expectedContextVersion,omitempty"`
+	ExpectedDecisionRevision  int    `json:"expectedDecisionRevision,omitempty"`
+	ExpectedRound             int    `json:"expectedRound,omitempty"`
+	IgnorePendingLateFeedback bool   `json:"ignorePendingLateFeedback,omitempty"`
 }
 
 type deliveryError struct {
@@ -411,6 +412,48 @@ func (h *collabHandlers) recordAcceptance(c *gin.Context) {
 						message: msg,
 						current: &fresh,
 						extra:   map[string]any{"review": revSummary},
+					}
+				}
+			}
+			// P1-3 (#78): Unadopted late feedback from a prior concurrent return must be
+			// explicitly addressed (adopted into a new round OR explicitly ignored by signer)
+			// rather than silently discarded during signoff.
+			allCmdsForLate, _ := tx.ListCollabCommands(t.ID, 50)
+			pendingLate := pendingLateFeedbackEntries(entries, allCmdsForLate, false)
+			if len(pendingLate) > 0 {
+				if !in.IgnorePendingLateFeedback {
+					return &deliveryError{
+						status:  409,
+						code:    "pending_late_feedback",
+						message: fmt.Sprintf("还有 %d 条新一轮开始后的补充意见尚未纳入本轮交付，请先确认纳入下一轮修改，或明确选择忽略后再签收", len(pendingLate)),
+						current: &fresh,
+						extra: map[string]any{
+							"pendingLateFeedback": pendingLate,
+							"lateFeedbackCount":   len(pendingLate),
+						},
+					}
+				}
+				ignoreSet := make(map[string]bool, len(pendingLate))
+				for _, lf := range pendingLate {
+					ignoreSet[lf.EntryID] = true
+				}
+				ignoredAt := time.Now().UTC().Format(time.RFC3339)
+				for _, entry := range entries {
+					if !ignoreSet[entry.ID] {
+						continue
+					}
+					var meta map[string]any
+					if json.Unmarshal([]byte(entry.MetaJSON), &meta) != nil {
+						meta = map[string]any{}
+					}
+					meta["lateFeedbackDisposition"] = "ignored"
+					meta["ignoredBy"] = r.ActorName
+					meta["ignoredAt"] = ignoredAt
+					if raw, mErr := json.Marshal(meta); mErr == nil {
+						entry.MetaJSON = string(raw)
+						if _, uErr := tx.UpdateCollabEntry(entry); uErr != nil {
+							return uErr
+						}
 					}
 				}
 			}

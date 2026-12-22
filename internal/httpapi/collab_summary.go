@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/csv"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -108,6 +109,16 @@ type CollabReceiptSummary struct {
 	AcceptedAt   time.Time `json:"acceptedAt,omitempty"`
 }
 
+// CollabLateFeedbackItem represents an unadopted follow-up opinion that arrived
+// after the next rework round had already started.
+type CollabLateFeedbackItem struct {
+	EntryID    string    `json:"entryId"`
+	AuthorName string    `json:"authorName,omitempty"`
+	Summary    string    `json:"summary,omitempty"`
+	Body       string    `json:"body"`
+	CreatedAt  time.Time `json:"createdAt,omitempty"`
+}
+
 // CollabWorkSummary is the single authoritative server-computed state shared
 // across Homepage inbox, Issues list, Issue drawer, and Collab detail.
 type CollabWorkSummary struct {
@@ -119,6 +130,8 @@ type CollabWorkSummary struct {
 	ProjectName      string                       `json:"projectName,omitempty"`
 	Title            string                       `json:"title"`
 	Description      string                       `json:"description,omitempty"`
+	AcceptanceCriteria string                     `json:"acceptanceCriteria,omitempty"`
+	EvidenceSummary  string                       `json:"evidenceSummary,omitempty"`
 	Round            int                          `json:"round"`
 	CandidateID      string                       `json:"candidateId,omitempty"`
 	VersionLabel     string                       `json:"versionLabel,omitempty"`
@@ -147,10 +160,57 @@ type CollabWorkSummary struct {
 	Review           *CollabFormalReviewSummary   `json:"review,omitempty"`
 	Receipt          *CollabReceiptSummary        `json:"receipt,omitempty"`
 	OpenQuestion     *domain.CollabBlockingQuestion `json:"openQuestion,omitempty"`
-	LatestReturnNote string                       `json:"latestReturnNote,omitempty"`
-	LatestReturnBy   string                       `json:"latestReturnBy,omitempty"`
-	LateFeedbackCount int                         `json:"lateFeedbackCount,omitempty"`
-	ProgressPct      int                          `json:"progressPct"`
+	LatestReturnNote    string                   `json:"latestReturnNote,omitempty"`
+	LatestReturnBy      string                   `json:"latestReturnBy,omitempty"`
+	LateFeedbackCount   int                      `json:"lateFeedbackCount,omitempty"`
+	PendingLateFeedback []CollabLateFeedbackItem `json:"pendingLateFeedback,omitempty"`
+	ProgressPct         int                      `json:"progressPct"`
+}
+
+func pendingLateFeedbackEntries(
+	entries []domain.CollabEntry,
+	allCmds []domain.CollabCommand,
+	resolved bool,
+) []CollabLateFeedbackItem {
+	if resolved {
+		return nil
+	}
+	var out []CollabLateFeedbackItem
+	for _, e := range entries {
+		if !strings.Contains(e.MetaJSON, `"lateFeedback":true`) {
+			continue
+		}
+		var meta map[string]any
+		if json.Unmarshal([]byte(e.MetaJSON), &meta) != nil {
+			continue
+		}
+		isLate, _ := meta["lateFeedback"].(bool)
+		if !isLate {
+			continue
+		}
+		disp, _ := meta["lateFeedbackDisposition"].(string)
+		if disp == "adopted" || disp == "ignored" {
+			continue
+		}
+		adopted := false
+		for _, cm := range allCmds {
+			if (cm.Kind == "continue" || cm.Kind == "start") && cm.Status != "cancelled" && cm.CreatedAt.After(e.CreatedAt) {
+				adopted = true
+				break
+			}
+		}
+		if adopted {
+			continue
+		}
+		out = append(out, CollabLateFeedbackItem{
+			EntryID:    e.ID,
+			AuthorName: strings.TrimSpace(e.AuthorName),
+			Summary:    strings.TrimSpace(e.Summary),
+			Body:       strings.TrimSpace(e.BodyMarkdown),
+			CreatedAt:  e.CreatedAt,
+		})
+	}
+	return out
 }
 
 func parseSourceIDFromDownloadURL(rawURL string) string {
@@ -691,9 +751,10 @@ func (h *collabHandlers) buildCollabWorkSummary(
 		TopicID:          t.ID,
 		ProjectID:        t.ProjectID,
 		ProjectName:      nonEmptyStr(proj.Name, t.ProjectID),
-		Title:            t.Title,
-		Description:      t.DocMarkdown,
-		Round:            max(t.ActiveRound, latestRun.Round),
+		Title:              t.Title,
+		Description:        t.DocMarkdown,
+		AcceptanceCriteria: strings.TrimSpace(t.AcceptanceCriteria),
+		Round:              max(t.ActiveRound, latestRun.Round),
 		ContextVersion:   max(1, t.ContextVersion),
 		DecisionRevision: sheet.DecisionRevision.RevisionNumber,
 		TopicUpdatedAt:   t.UpdatedAt,
@@ -721,6 +782,7 @@ func (h *collabHandlers) buildCollabWorkSummary(
 	if sheet.CurrentCandidate != nil {
 		s.CandidateID = sheet.CurrentCandidate.ID
 		s.VersionLabel = sheet.CurrentCandidate.VersionLabel
+		s.EvidenceSummary = strings.TrimSpace(sheet.CurrentCandidate.EvidenceSummary)
 	}
 	hasDownloadable := false
 	for _, v := range versions {
@@ -732,12 +794,11 @@ func (h *collabHandlers) buildCollabWorkSummary(
 		}
 	}
 
-	// Count late follow-up feedback received after a newer round had already started.
-	for _, e := range entries {
-		if strings.Contains(e.MetaJSON, `"lateFeedback":true`) {
-			s.LateFeedbackCount++
-		}
-	}
+	topicResolved := t.Status == "resolved" || (sheet.CurrentCandidate != nil && sheet.CurrentCandidate.LatestStage == domain.AcceptanceStageBusinessAccepted && sheet.DeliveryStage != "awaiting_target_env")
+	allTopicCmds, _ := h.repo.ListCollabCommands(t.ID, 50)
+	pendingLate := pendingLateFeedbackEntries(entries, allTopicCmds, topicResolved)
+	s.PendingLateFeedback = pendingLate
+	s.LateFeedbackCount = len(pendingLate)
 
 	// Canonical state machine — produces ONE unambiguous state for the current round.
 	candReady := sheet.CurrentCandidate != nil &&

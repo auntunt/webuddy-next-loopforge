@@ -214,7 +214,7 @@ export function TaskFocusView({
         </div>
         <div data-wb="focus-title">
           <span data-wb="task-state" data-state={state}>
-            {taskPresentation(topic, detail, null, undefined, detail?.loop).label}
+            {taskPresentation(topic, detail, null, undefined, detail?.loop).displayLabel}
           </span>
           {past && <strong>{topic.title}</strong>}
         </div>

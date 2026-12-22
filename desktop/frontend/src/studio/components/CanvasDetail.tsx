@@ -396,6 +396,7 @@ export function CanvasDetail({
 
   const {
     label: status,
+    displayLabel: statusDisplay,
     tone,
     outcome,
     openQuestions,
@@ -447,11 +448,16 @@ export function CanvasDetail({
         const targetName =
           res.targetDeviceName || displayName(topic.executorDeviceName || '') || '执行设备';
         s.notify(
-          res.deliveryState === 'unassigned'
-            ? '修改已保存并加入待处理队列，待执行设备领取或手动启动'
-            : res.deviceOnline
-              ? `修改已保存，正在送达 ${targetName}（等待接收）`
-              : `修改已保存。${targetName}恢复后继续，无需再次提交`,
+          res.deliveryState === 'pending_next_round' || res.pendingNextRound
+            ? res.message ||
+                '新一轮修改已开始，该意见已记录为待处理，尚未送达正在执行的轮次（将在下一轮自动纳入，或由签收人确认处置）'
+            : res.deliveryState === 'waiting_rule_fix'
+              ? res.message || '修改要求已保存，等待规则精简'
+              : res.deliveryState === 'unassigned'
+                ? '修改已保存并加入待处理队列，待执行设备领取或手动启动'
+                : res.deviceOnline
+                  ? `修改已保存，正在送达 ${targetName}（等待接收）`
+                  : `修改已保存。${targetName}恢复后继续，无需再次提交`,
         );
         setEditing(false);
         setLoopFeedback('');
@@ -531,7 +537,7 @@ export function CanvasDetail({
             <h2>{topic.title}</h2>
             <span data-wb="work-badge" data-work={tone}>
               <i />
-              {status}
+              {statusDisplay}
             </span>
           </div>
           <button
@@ -652,7 +658,11 @@ export function CanvasDetail({
             return (
               <div key={q.questionId} data-wb="blocking-question">
                 <strong>
-                  {replied ? '已答复 · 等待执行端接收' : '需要你决定'}
+                  {replied
+                    ? '已答复 · 等待执行端接收'
+                    : detail?.workSummary?.forMe === false && q.assignee
+                      ? `等待 ${displayName(q.assignee)} 决定`
+                      : '需要你决定'}
                   {q.round ? ` · 第 ${q.round} 轮` : ''}
                   {q.assignee ? ` · 负责确认：${displayName(q.assignee)}` : ''}
                 </strong>
@@ -891,7 +901,7 @@ export function CanvasDetail({
             <div data-wb="loop-head">
               <strong>
                 后台持续推进 · {toolDisplayName(loop.tool)} · 第 {loop.attempt}/{loop.maxAttempts}{' '}
-                轮 · {status}
+                轮 · {statusDisplay}
               </strong>
               {loopActive && (
                 <button

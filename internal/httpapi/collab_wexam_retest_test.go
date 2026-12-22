@@ -922,3 +922,476 @@ func TestWExamAef37e72RetestGaps(t *testing.T) {
 		}
 	})
 }
+
+func TestWExamD254528fRetestGaps(t *testing.T) {
+	t.Setenv("AGENTFLOW_AUTH_REQUIRED", "1")
+	t.Setenv("AGENTFLOW_SESSION_SECRET", "wexam-d254528f-secret-0123456789abcdef")
+	t.Setenv("WEBUDDY_SIGNUP_ENABLED", "1")
+	t.Setenv("AGENTFLOW_SCHEDULER_ENABLED", "false")
+	t.Setenv("WEBUDDY_DATA_DIR", t.TempDir())
+
+	var mu sync.Mutex
+	var cards []string
+	feishuSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/auth/v3/tenant_access_token/internal":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "tenant_access_token": "tok-d25", "expire": 7200})
+		case strings.HasPrefix(r.URL.Path, "/im/v1/messages"):
+			var body map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			cards = append(cards, body["content"])
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "msg": "ok"})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer feishuSrv.Close()
+
+	store, err := repo.OpenTest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	notifSvc := notification.New(store)
+	notifSvc.PublicURL = "https://buddy.example.com"
+	notifSvc.FeishuApp.APIBase = feishuSrv.URL
+	srv := NewWithNotifications(store, engine.New(store, runtime.NewManager(filepath.Join(t.TempDir(), "ws"))), tracker.NewService(), "", "", notifSvc)
+
+	regIdx := 0
+	register := func(loginName, cnName string) (domain.User, *http.Cookie) {
+		t.Helper()
+		regIdx++
+		raw, _ := json.Marshal(map[string]any{"login": loginName, "password": "pass12345678", "name": cnName})
+		req := httptest.NewRequest(http.MethodPost, "http://example.com/api/auth/register", bytes.NewReader(raw))
+		req.RemoteAddr = fmt.Sprintf("10.32.0.%d:12345", regIdx)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", "http://example.com")
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("register %s failed (%d): %s", loginName, w.Code, w.Body.String())
+		}
+		var out struct {
+			User domain.User `json:"user"`
+		}
+		_ = json.Unmarshal(w.Body.Bytes(), &out)
+		if cnName != "" && out.User.ID > 0 {
+			out.User.ChineseName = cnName
+			_ = store.PutUser(out.User)
+		}
+		for _, ck := range w.Result().Cookies() {
+			if ck.Value != "" {
+				return out.User, ck
+			}
+		}
+		t.Fatalf("no cookie for %s", loginName)
+		return domain.User{}, nil
+	}
+
+	_, _ = register("d25_admin", "管理员")
+	zhouyue, ckZhou := register("zhouyue", "周悦")
+	linxi, ckLin := register("linxi", "林溪")
+	suning, ckSu := register("suning", "苏宁")
+
+	members := []domain.ProjectMember{
+		{UserID: zhouyue.ID, Role: "owner"},
+		{UserID: linxi.ID, Role: "member"},
+		{UserID: suning.ID, Role: "member"},
+	}
+	otherProj := domain.Project{ID: "proj-other", Key: "OTHER", Name: "其他业务", OwnerID: zhouyue.ID, Members: members}
+	wexamProj := domain.Project{ID: "proj-wexam", Key: "WEXAM", Name: "WExam", OwnerID: zhouyue.ID, Members: members}
+	for _, p := range []domain.Project{otherProj, wexamProj} {
+		if err := store.PutProject(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	now := time.Now().UTC()
+	_, _ = store.UpsertCollabDevice(domain.CollabDevice{
+		ID: "dev-linux-box", OwnerUserID: linxi.ID, OwnerName: "林溪",
+		Name: "dev-linux-box", OS: "linux", Arch: "amd64",
+		Tools: []string{"codex"}, Status: "online", LastSeenAt: now,
+	})
+
+	bot := domain.NotificationBot{
+		ID: "bot-d25", ProjectID: otherProj.ID, OwnerID: zhouyue.ID,
+		Provider: domain.BotProviderFeishuApp, Name: "Webuddy",
+		BotID: "cli_d25_test", VerificationToken: "vtok_d25",
+		Enabled: true, InteractionEnabled: true, SecretConfigured: true,
+	}
+	if err := store.SaveNotificationBot(bot, "secret-d25"); err != nil {
+		t.Fatal(err)
+	}
+	for _, b := range []struct {
+		id  string
+		uid int64
+	}{{"ou_zhouyue", zhouyue.ID}, {"ou_linxi", linxi.ID}, {"ou_suning", suning.ID}} {
+		if err := store.DB.Create(&domain.BotUserBinding{
+			ID: "bind-" + b.id, BotID: bot.BotID, SenderID: b.id, UserID: b.uid,
+		}).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	callAs := func(ck *http.Cookie, method, path string, payload any) *httptest.ResponseRecorder {
+		var body []byte
+		if payload != nil {
+			body, _ = json.Marshal(payload)
+		}
+		req := httptest.NewRequest(method, "http://example.com"+path, bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", "http://example.com")
+		if ck != nil {
+			req.AddCookie(ck)
+		}
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, req)
+		return w
+	}
+
+	postFeishuAs := func(senderOpenID, evID, text string) *httptest.ResponseRecorder {
+		contentJSON, _ := json.Marshal(map[string]string{"text": text})
+		return callAs(nil, http.MethodPost, "/api/integrations/feishu/events", map[string]any{
+			"schema": "2.0",
+			"header": map[string]any{
+				"event_id":   evID,
+				"event_type": "im.message.receive_v1",
+				"token":      "vtok_d25",
+				"app_id":     bot.BotID,
+			},
+			"event": map[string]any{
+				"sender": map[string]any{
+					"sender_type": "user",
+					"sender_id":   map[string]any{"open_id": senderOpenID},
+				},
+				"message": map[string]any{
+					"message_id":   "om_" + evID,
+					"chat_id":      "oc_d25_group",
+					"chat_type":    "group",
+					"message_type": "text",
+					"content":      string(contentJSON),
+				},
+			},
+		})
+	}
+	totalTopics := func() int {
+		all, _ := store.ListCollabTopics("")
+		return len(all)
+	}
+
+	// ---- P0-1: Explicit project tag MUST be a hard scope constraint for signoff/dispatch/review/return/show ----
+	t.Run("P0_1_ExplicitProjectHardBoundAndFullwidthTags", func(t *testing.T) {
+		wCreate := postFeishuAs("ou_zhouyue", "ev_d25_p01_create", "@_user_1 #WEXAM 断点续学\n执行：林溪，签收：周悦。")
+		var rCreate map[string]any
+		_ = json.Unmarshal(wCreate.Body.Bytes(), &rCreate)
+		wexamID := fmt.Sprint(rCreate["topicId"])
+		shortID := feishuShortID(wexamID)
+		if wexamID == "" || shortID == "" {
+			t.Fatalf("create WExam topic failed: %s", wCreate.Body.String())
+		}
+
+		// Attach a verified delivery candidate on WExam so it is ready to sign off.
+		wEv := callAs(ckLin, http.MethodPost, "/api/collab/topics/"+wexamID+"/loop-events", map[string]any{
+			"eventId": "ev-d25-v1", "kind": "outcome", "source": "loop", "status": "review",
+			"round": 1, "tool": "codex", "deviceId": "dev-linux-box", "summary": "学习中断后可继续上次进度",
+			"files":  []map[string]any{{"path": "resume.patch", "change": "added"}},
+			"checks": []map[string]any{{"name": "verify", "status": "passed"}},
+		})
+		if wEv.Code != http.StatusOK {
+			t.Fatalf("post candidate failed (%d): %s", wEv.Code, wEv.Body.String())
+		}
+
+		// 1. "#OTHER 签收" when OTHER is empty MUST NOT close WExam!
+		wEmptySign := postFeishuAs("ou_zhouyue", "ev_d25_empty_no", "@_user_1 #OTHER 签收")
+		topAfter1, _, _ := store.GetCollabTopic(wexamID)
+		if topAfter1.Status == "resolved" {
+			t.Fatalf("P0-1 REPRODUCED (#OTHER 签收 on empty OTHER): closed WExam topic %s! resp=%s", wexamID, wEmptySign.Body.String())
+		}
+
+		// 2. "#OTHER 签收 <wexamShort>" when OTHER is empty MUST NOT close WExam!
+		wEmptyIDSign := postFeishuAs("ou_zhouyue", "ev_d25_empty_id", "@_user_1 #OTHER 签收 "+shortID)
+		topAfter2, _, _ := store.GetCollabTopic(wexamID)
+		if topAfter2.Status == "resolved" {
+			t.Fatalf("P0-1 REPRODUCED (#OTHER 签收 <wexamShort>): closed WExam topic %s! resp=%s", wexamID, wEmptyIDSign.Body.String())
+		}
+
+		// 3. "#OTHER 派发 dev-linux-box codex <wexamShort>" MUST NOT dispatch WExam (0 commands created)!
+		cmdsBefore, _ := store.ListCollabCommands(wexamID, 50)
+		wWrongRun := postFeishuAs("ou_linxi", "ev_d25_wrong_run", "@_user_1 #OTHER 派发 dev-linux-box codex "+shortID)
+		cmdsAfter, _ := store.ListCollabCommands(wexamID, 50)
+		if len(cmdsAfter) != len(cmdsBefore) {
+			t.Fatalf("P0-1 REPRODUCED (#OTHER 派发 <wexamShort>): created command on WExam! before=%d after=%d resp=%s", len(cmdsBefore), len(cmdsAfter), wWrongRun.Body.String())
+		}
+
+		// 4. Even when OTHER has its own topic, "#OTHER 签收 <wexamShort>" & "#OTHER 派发 ... <wexamShort>" MUST NOT touch WExam!
+		_ = postFeishuAs("ou_zhouyue", "ev_d25_other_seed", "@_user_1 #OTHER 其他团队报表")
+		_ = postFeishuAs("ou_zhouyue", "ev_d25_busy_id", "@_user_1 #OTHER 签收 "+shortID)
+		topAfter4, _, _ := store.GetCollabTopic(wexamID)
+		if topAfter4.Status == "resolved" {
+			t.Fatalf("P0-1 REPRODUCED (#OTHER 签收 <wexamShort> with populated OTHER): closed WExam!")
+		}
+		_ = postFeishuAs("ou_linxi", "ev_d25_pop_run", "@_user_1 #OTHER 派发 dev-linux-box codex "+shortID)
+		cmdsAfterPop, _ := store.ListCollabCommands(wexamID, 50)
+		if len(cmdsAfterPop) != len(cmdsBefore) {
+			t.Fatalf("P0-1 REPRODUCED (#OTHER 派发 with populated OTHER): dispatched WExam!")
+		}
+
+		// 5. Control: "#WEXAM 签收" properly signs off WExam!
+		wRight := postFeishuAs("ou_zhouyue", "ev_d25_right_no", "@_user_1 #WEXAM 签收")
+		topRight, _, _ := store.GetCollabTopic(wexamID)
+		if topRight.Status != "resolved" {
+			t.Fatalf("control failed (#WEXAM 签收): expected resolved, got %s resp=%s", topRight.Status, wRight.Body.String())
+		}
+
+		// 6. Fullwidth tags: "【WEXAM】断点续学" and "＃WEXAM：断点续学" must route to proj-wexam!
+		for idx, msg := range []string{"@_user_1 【WEXAM】断点续学", "@_user_1 ＃WEXAM：断点续学"} {
+			wFW := postFeishuAs("ou_zhouyue", fmt.Sprintf("ev_d25_fw_%d", idx), msg)
+			var rFW map[string]any
+			_ = json.Unmarshal(wFW.Body.Bytes(), &rFW)
+			topFW, ok, _ := store.GetCollabTopic(fmt.Sprint(rFW["topicId"]))
+			if !ok || topFW.ProjectID != wexamProj.ID || topFW.Title != "断点续学" {
+				t.Fatalf("P0-1 REPRODUCED (fullwidth tag %q): got ok=%v proj=%q title=%q body=%s", msg, ok, topFW.ProjectID, topFW.Title, wFW.Body.String())
+			}
+		}
+	})
+
+	// ---- P0-2: Spaces before colon, role aliases (复核人), natural language, and 验收 criteria separation ----
+	t.Run("P0_2_FeishuRoleSpacesAliasesNaturalLanguageAndCriteria", func(t *testing.T) {
+		cases := []struct {
+			id       string
+			msg      string
+			wantAss  int64
+			wantRev  int64
+			wantSign int64
+		}{
+			{"space_cn", "@_user_1 #WEXAM 断点续学。\n执行：林溪，复核 ：苏宁。", linxi.ID, suning.ID, zhouyue.ID},
+			{"space_en", "@_user_1 #WEXAM 断点续学。\n执行：林溪，复核 : 苏宁。", linxi.ID, suning.ID, zhouyue.ID},
+			{"alias_rev", "@_user_1 #WEXAM 断点续学。\n执行：林溪，复核人：苏宁。", linxi.ID, suning.ID, zhouyue.ID},
+			{"space_ass", "@_user_1 #WEXAM 断点续学。\n执行 ：林溪，复核：苏宁。", linxi.ID, suning.ID, zhouyue.ID},
+			{"space_sign", "@_user_1 #WEXAM 断点续学。\n执行：林溪，签收 ：苏宁。", linxi.ID, 0, suning.ID},
+			{"natural_1", "@_user_1 #WEXAM 断点续学。\n请林溪执行，苏宁复核，我签收。", linxi.ID, suning.ID, zhouyue.ID},
+			{"natural_2", "@_user_1 #WEXAM 请林溪处理断点续学，苏宁复核，我签收。", linxi.ID, suning.ID, zhouyue.ID},
+			{"paren_role", "@_user_1 #WEXAM 断点续学。\n执行：林溪，复核：苏宁（测试）", linxi.ID, suning.ID, zhouyue.ID},
+			{"criteria_short", "@_user_1 #WEXAM 断点续学。\n执行：林溪，复核：苏宁。\n验收：不发重奖", linxi.ID, suning.ID, zhouyue.ID},
+		}
+		for _, tc := range cases {
+			w := postFeishuAs("ou_zhouyue", "ev_d25_p02_"+tc.id, tc.msg)
+			var r map[string]any
+			_ = json.Unmarshal(w.Body.Bytes(), &r)
+			top, ok, _ := store.GetCollabTopic(fmt.Sprint(r["topicId"]))
+			if !ok {
+				t.Fatalf("P0-2 REPRODUCED (%s): topic not created! body=%s", tc.id, w.Body.String())
+			}
+			if top.AssigneeUserID != tc.wantAss || top.ReviewerUserID != tc.wantRev || top.SignerUserID != tc.wantSign {
+				t.Fatalf("P0-2 REPRODUCED (%s): got ass=%d(%s) rev=%d(%s) sign=%d(%s), want %d/%d/%d",
+					tc.id, top.AssigneeUserID, top.AssigneeName, top.ReviewerUserID, top.ReviewerName, top.SignerUserID, top.SignerName,
+					tc.wantAss, tc.wantRev, tc.wantSign)
+			}
+		}
+
+		// P2: Creation card should recommend ACTUAL online Linux device (dev-linux-box), NOT hardcoded laptop/Windows!
+		mu.Lock()
+		lastCard := ""
+		if len(cards) > 0 {
+			lastCard = cards[len(cards)-1]
+		}
+		mu.Unlock()
+		if strings.Contains(lastCard, "laptop claude") || strings.Contains(lastCard, "Windows") {
+			t.Fatalf("P2 REPRODUCED: Feishu receipt hardcoded laptop/Windows when only Linux dev-linux-box is online: %s", lastCard)
+		}
+		if !strings.Contains(lastCard, "dev-linux-box") {
+			t.Fatalf("P2 REPRODUCED: Feishu receipt did not mention actual online device dev-linux-box: %s", lastCard)
+		}
+
+		// Conflicting duplicate reviewer ("复核：苏宁，复核：林溪") must be blocked!
+		before := totalTopics()
+		wDupRev := postFeishuAs("ou_zhouyue", "ev_d25_p02_duprev", "@_user_1 #WEXAM 断点续学。\n执行：林溪，复核：苏宁，复核：林溪。")
+		if wDupRev.Code != http.StatusOK || totalTopics() != before {
+			t.Fatalf("expected conflicting duplicate reviewer to be rejected, got body=%s delta=%d", wDupRev.Body.String(), totalTopics()-before)
+		}
+	})
+
+	// ---- P1-2: Restart recovery must paginate >50 receipts AND preserve attempts count ----
+	t.Run("P1_2_FeishuRestartRecoveryPaginatesOver50AndPreservesAttempts", func(t *testing.T) {
+		mu.Lock()
+		beforeCards := len(cards)
+		mu.Unlock()
+
+		baseTime := time.Now().UTC().Add(-2 * time.Minute)
+		for i := 1; i <= 55; i++ {
+			eid := fmt.Sprintf("ev_batch_%03d", i)
+			if err := store.SaveFeishuEventReceipt(domain.FeishuEventReceipt{
+				EventID:   eid,
+				BotID:     bot.ID,
+				MessageID: "om_" + eid,
+				ChatID:    "oc_d25_group",
+				Action:    "created_topic",
+				TopicID:   fmt.Sprintf("ct_batch_%03d", i),
+				ReplyMD:   fmt.Sprintf("### 回执 %03d", i),
+				ReplySent: false,
+				Attempts:  1,
+				CreatedAt: baseTime.Add(time.Duration(i) * time.Millisecond),
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Trigger restart recovery on a fresh collabHandlers (empty memory map, simulating process restart).
+		freshH := &collabHandlers{deps: &deps{repo: store}, notifications: &notificationHandlers{service: notifSvc}}
+		freshH.recoverPendingFeishuReceipts()
+
+		deadline := time.Now().Add(4 * time.Second)
+		sentDelta := 0
+		for time.Now().Before(deadline) {
+			mu.Lock()
+			sentDelta = len(cards) - beforeCards
+			mu.Unlock()
+			if sentDelta >= 55 {
+				break
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		if sentDelta != 55 {
+			t.Fatalf("P1-2 REPRODUCED: expected all 55 pending receipts recovered after restart, got %d", sentDelta)
+		}
+		rec55, found, _ := store.GetFeishuEventReceipt("ev_batch_055")
+		if !found || !rec55.ReplySent || rec55.Attempts < 2 {
+			t.Fatalf("P1-2/P2 REPRODUCED: batch-055 expected ReplySent=true & Attempts>=2, got found=%v rec=%+v", found, rec55)
+		}
+	})
+
+	// ---- P1-3 (#78): Pending late feedback requires explicit disposition before signoff & clears on V3 adoption ----
+	t.Run("P1_3_LateFeedbackDispositionAndV3Adoption", func(t *testing.T) {
+		createTopicWithLate := func(tag string) (string, string) {
+			wWR := callAs(ckZhou, http.MethodPost, "/api/collab/work-requests", map[string]any{
+				"requestId":      "wr-78-" + tag,
+				"projectId":      wexamProj.ID,
+				"title":          "双人返修测试 " + tag,
+				"description":    "实现边界校验",
+				"assigneeUserId": linxi.ID,
+				"reviewerUserId": suning.ID,
+				"signerUserId":   zhouyue.ID,
+			})
+			var wr struct {
+				TopicID string `json:"topicId"`
+			}
+			_ = json.Unmarshal(wWR.Body.Bytes(), &wr)
+			// Deliver V1
+			wEv1 := callAs(ckLin, http.MethodPost, "/api/collab/topics/"+wr.TopicID+"/loop-events", map[string]any{
+				"eventId": "ev-78-v1-" + tag, "kind": "outcome", "source": "loop", "status": "review",
+				"round": 1, "tool": "codex", "deviceId": "dev-linux-box", "summary": "V1 完成",
+				"files":  []map[string]any{{"path": "a.txt", "change": "added"}},
+				"checks": []map[string]any{{"name": "verify", "status": "passed"}},
+			})
+			var ev1Out struct {
+				Candidate struct {
+					ID string `json:"id"`
+				} `json:"candidate"`
+			}
+			_ = json.Unmarshal(wEv1.Body.Bytes(), &ev1Out)
+			v1ID := ev1Out.Candidate.ID
+			if v1ID == "" {
+				t.Fatalf("missing v1 candidate id: %s", wEv1.Body.String())
+			}
+			// B triggers round 2 rework, Companion claims it
+			callAs(ckZhou, http.MethodPost, "/api/collab/topics/"+wr.TopicID+"/follow-up", map[string]any{
+				"requestId": "fu-78-1-" + tag, "candidateId": v1ID, "feedback": "请补充边界值校验",
+			})
+			cmds, _ := store.ListCollabCommandsByFilter(wr.TopicID, nil, "continue", 0, 10)
+			cmds[0].Status = "claimed"
+			_, _ = store.UpdateCollabCommand(cmds[0])
+			// A submits late feedback after round 2 already started
+			wLate := callAs(ckLin, http.MethodPost, "/api/collab/topics/"+wr.TopicID+"/follow-up", map[string]any{
+				"requestId": "fu-78-late-" + tag, "candidateId": v1ID, "feedback": "需要增加空表测试",
+			})
+			if wLate.Code != http.StatusCreated || !strings.Contains(wLate.Body.String(), "pending_next_round") {
+				t.Fatalf("expected pending_next_round on late feedback, got %d: %s", wLate.Code, wLate.Body.String())
+			}
+			// Round 2 completes V2, C approves V2
+			cmds[0].Status = "applied"
+			_, _ = store.UpdateCollabCommand(cmds[0])
+			if top, ok, _ := store.GetCollabTopic(wr.TopicID); ok {
+				top.ActiveRound = 2
+				_ = store.SaveCollabTopicMetadata(top)
+			}
+			wEv2 := callAs(ckLin, http.MethodPost, "/api/collab/topics/"+wr.TopicID+"/loop-events", map[string]any{
+				"eventId": "ev-78-v2-" + tag, "kind": "outcome", "source": "loop", "status": "review",
+				"round": 2, "tool": "codex", "deviceId": "dev-linux-box", "summary": "V2 完成边界校验",
+				"files":  []map[string]any{{"path": "a.txt", "change": "modified"}},
+				"checks": []map[string]any{{"name": "verify", "status": "passed"}},
+			})
+			var ev2Out struct {
+				Candidate struct {
+					ID string `json:"id"`
+				} `json:"candidate"`
+			}
+			_ = json.Unmarshal(wEv2.Body.Bytes(), &ev2Out)
+			v2ID := ev2Out.Candidate.ID
+			callAs(ckSu, http.MethodPost, "/api/collab/topics/"+wr.TopicID+"/reviews", map[string]any{
+				"requestId": "rev-78-v2-" + tag, "candidateId": v2ID, "decision": "approved",
+			})
+			return wr.TopicID, v2ID
+		}
+
+		// Path A: Bare signoff on V2 with unadopted late feedback MUST return 409 pending_late_feedback;
+		// explicit ignorePendingLateFeedback=true succeeds and clears lateFeedbackCount!
+		tidA, v2A := createTopicWithLate("ignore")
+		wBareAcc := callAs(ckZhou, http.MethodPost, "/api/collab/topics/"+tidA+"/accept", map[string]any{
+			"requestId": "acc-78-bare", "candidateId": v2A, "stage": "business_accepted",
+		})
+		if wBareAcc.Code != http.StatusConflict || !strings.Contains(wBareAcc.Body.String(), "pending_late_feedback") {
+			t.Fatalf("P1-3 REPRODUCED: bare accept on V2 with unadopted late feedback returned %d instead of 409 pending_late_feedback: %s", wBareAcc.Code, wBareAcc.Body.String())
+		}
+		wIgnAcc := callAs(ckZhou, http.MethodPost, "/api/collab/topics/"+tidA+"/accept", map[string]any{
+			"requestId": "acc-78-ignore", "candidateId": v2A, "stage": "business_accepted", "ignorePendingLateFeedback": true,
+		})
+		if wIgnAcc.Code != http.StatusCreated {
+			t.Fatalf("expected explicit ignorePendingLateFeedback=true to succeed, got %d: %s", wIgnAcc.Code, wIgnAcc.Body.String())
+		}
+
+		// Path B: Opening V3 adopts the late feedback -> lateFeedbackCount becomes 0 and V3 signs off cleanly!
+		tidB, v2B := createTopicWithLate("v3")
+		time.Sleep(10 * time.Millisecond)
+		callAs(ckZhou, http.MethodPost, "/api/collab/topics/"+tidB+"/follow-up", map[string]any{
+			"requestId": "fu-78-v3", "candidateId": v2B, "feedback": "另请更新标题",
+		})
+		cmdsB, _ := store.ListCollabCommandsByFilter(tidB, nil, "continue", 0, 10)
+		for _, cm := range cmdsB {
+			if cm.Status == "queued" {
+				cm.Status = "applied"
+				_, _ = store.UpdateCollabCommand(cm)
+			}
+		}
+		if top, ok, _ := store.GetCollabTopic(tidB); ok {
+			top.ActiveRound = 3
+			_ = store.SaveCollabTopicMetadata(top)
+		}
+		callAs(ckLin, http.MethodPost, "/api/collab/topics/"+tidB+"/loop-events", map[string]any{
+			"eventId": "ev-78-v3", "kind": "outcome", "source": "loop", "status": "review",
+			"round": 3, "tool": "codex", "deviceId": "dev-linux-box", "summary": "V3 已纳入空表测试并更新标题",
+			"files":  []map[string]any{{"path": "a.txt", "change": "modified"}},
+			"checks": []map[string]any{{"name": "verify", "status": "passed"}},
+		})
+		wDet3 := callAs(ckZhou, http.MethodGet, "/api/collab/topics/"+tidB, nil)
+		var d3 struct {
+			WorkSummary *CollabWorkSummary `json:"workSummary"`
+		}
+		_ = json.Unmarshal(wDet3.Body.Bytes(), &d3)
+		if d3.WorkSummary == nil || d3.WorkSummary.LateFeedbackCount != 0 || d3.WorkSummary.CandidateID == "" {
+			t.Fatalf("P1-3 REPRODUCED: after V3 adopted late feedback, expected LateFeedbackCount=0 and candidateId, got %+v", d3.WorkSummary)
+		}
+		v3ID := d3.WorkSummary.CandidateID
+		callAs(ckSu, http.MethodPost, "/api/collab/topics/"+tidB+"/reviews", map[string]any{
+			"requestId": "rev-78-v3", "candidateId": v3ID, "decision": "approved",
+		})
+		wAccV3 := callAs(ckZhou, http.MethodPost, "/api/collab/topics/"+tidB+"/accept", map[string]any{
+			"requestId": "acc-78-v3", "candidateId": v3ID, "stage": "business_accepted",
+		})
+		if wAccV3.Code != http.StatusCreated {
+			t.Fatalf("expected V3 signoff to succeed without ignore flag after V3 adopted late feedback, got %d: %s", wAccV3.Code, wAccV3.Body.String())
+		}
+	})
+}

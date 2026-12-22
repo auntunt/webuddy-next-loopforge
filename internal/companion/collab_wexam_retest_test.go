@@ -2,6 +2,9 @@ package companion
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -227,5 +230,159 @@ func TestWExamAef37e72LargeDeliveryUploadAndPatchFallback(t *testing.T) {
 	}
 	if !hasPatch {
 		t.Fatalf("P1-5 REPRODUCED: 45-file overflow delivery missing downloadable unified changes.patch artifact; got %d artifacts", len(arts45))
+	}
+}
+
+func TestWExamD254528fLargePatchAllThreeGitStates(t *testing.T) {
+	t.Setenv("WEBUDDY_COMPANION_HOME", t.TempDir())
+	t.Setenv("WEBUDDY_COMPANION_DISABLE_KEYRING", "1")
+
+	for _, mode := range []string{"staged45", "committed45", "mixed45"} {
+		t.Run(mode, func(t *testing.T) {
+			var mu sync.Mutex
+			uploadedB64 := map[string]string{}
+			apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/sources") {
+					var body map[string]any
+					_ = json.NewDecoder(r.Body).Decode(&body)
+					fn, _ := body["fileName"].(string)
+					mu.Lock()
+					uploadedB64[fn], _ = body["contentBase64"].(string)
+					mu.Unlock()
+					w.WriteHeader(http.StatusCreated)
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"id":          "cs_" + fn,
+						"fileName":    fn,
+						"downloadUrl": "/api/collab/topics/ct_patch/sources/cs_" + fn + "/raw",
+					})
+					return
+				}
+				http.NotFound(w, r)
+			}))
+			defer apiSrv.Close()
+
+			svc, err := NewService(Config{ServerURL: apiSrv.URL, APIToken: "tok-patch"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer svc.PTYs.CloseAll()
+
+			ws := t.TempDir()
+			runGit := func(dir string, args ...string) string {
+				t.Helper()
+				cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+				out, err := cmd.CombinedOutput()
+				if err != nil {
+					t.Fatalf("git %v in %s failed: %v\n%s", args, dir, err, string(out))
+				}
+				return strings.TrimSpace(string(out))
+			}
+			runGit(ws, "init", "-q")
+			runGit(ws, "config", "user.email", "test@example.com")
+			runGit(ws, "config", "user.name", "Test")
+
+			// Seed 12 tracked baseline files + 1 unrelated baseline file.
+			for i := 1; i <= 12; i++ {
+				rel := fmt.Sprintf("wesearch/mod_%02d.py", i)
+				full := filepath.Join(ws, filepath.FromSlash(rel))
+				_ = os.MkdirAll(filepath.Dir(full), 0o755)
+				_ = os.WriteFile(full, []byte(fmt.Sprintf("# base %d\nVALUE = %d\n", i, i)), 0o644)
+			}
+			_ = os.WriteFile(filepath.Join(ws, "README.md"), []byte("baseline\n"), 0o644)
+			runGit(ws, "add", "-A")
+			runGit(ws, "commit", "-q", "-m", "baseline")
+			baseHead := runGit(ws, "rev-parse", "HEAD")
+
+			// Make a clean clone of baseHead BEFORE changes to verify patch restoration independently.
+			cleanClone := filepath.Join(t.TempDir(), "clean-base")
+			runGit(t.TempDir(), "clone", "-q", ws, cleanClone)
+
+			// Apply 12 tracked modifications + 33 new files = 45 total changed files!
+			files := make([]OutcomeFile, 0, 45)
+			expectedSHA := map[string]string{}
+			for i := 1; i <= 12; i++ {
+				rel := fmt.Sprintf("wesearch/mod_%02d.py", i)
+				full := filepath.Join(ws, filepath.FromSlash(rel))
+				content := []byte(fmt.Sprintf("# updated %d (%s)\nVALUE = %d\n", i, mode, i*10))
+				_ = os.WriteFile(full, content, 0o644)
+				sum := sha256.Sum256(content)
+				expectedSHA[rel] = hex.EncodeToString(sum[:])
+				files = append(files, OutcomeFile{Path: rel, Change: "modified"})
+			}
+			for i := 1; i <= 33; i++ {
+				rel := fmt.Sprintf("zextra/sample-%02d.txt", i)
+				full := filepath.Join(ws, filepath.FromSlash(rel))
+				_ = os.MkdirAll(filepath.Dir(full), 0o755)
+				content := []byte(fmt.Sprintf("sample %02d (%s)\n", i, mode))
+				_ = os.WriteFile(full, content, 0o644)
+				sum := sha256.Sum256(content)
+				expectedSHA[rel] = hex.EncodeToString(sum[:])
+				files = append(files, OutcomeFile{Path: rel, Change: "added"})
+			}
+
+			switch mode {
+			case "staged45":
+				runGit(ws, "add", "-A")
+			case "committed45":
+				runGit(ws, "add", "-A")
+				runGit(ws, "commit", "-q", "-m", "deliver all 45")
+			case "mixed45":
+				// 12 unstaged tracked modifications + 33 untracked new files (leave untouched in git)
+			}
+
+			st := CollabLoopState{
+				TopicID:       "ct_patch",
+				WorkspacePath: ws,
+				Round:         1,
+				LeaseID:       "lease-" + mode,
+				Tool:          "codex",
+				baseline:      &RunBaseline{Head: baseHead},
+			}
+			arts := svc.Loops.buildUploadedArtifacts(context.Background(), st, files, st.LeaseID)
+			var patchB64 string
+			mu.Lock()
+			for fn, b64 := range uploadedB64 {
+				if strings.HasSuffix(fn, "-changes.patch") {
+					patchB64 = b64
+					break
+				}
+			}
+			mu.Unlock()
+			if patchB64 == "" {
+				t.Fatalf("[%s] missing uploaded changes.patch (arts=%d)", mode, len(arts))
+			}
+			patchBytes, err := base64.StdEncoding.DecodeString(patchB64)
+			if err != nil {
+				t.Fatal(err)
+			}
+			patchPath := filepath.Join(t.TempDir(), mode+".patch")
+			if err := os.WriteFile(patchPath, patchBytes, 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			// Verify git apply --check and git apply on cleanClone restore ALL 45/45 files byte-for-byte!
+			checkCmd := exec.Command("git", "-C", cleanClone, "apply", "--check", patchPath)
+			if out, err := checkCmd.CombinedOutput(); err != nil {
+				t.Fatalf("P1-1 REPRODUCED [%s]: git apply --check failed: %v\n%s", mode, err, string(out))
+			}
+			applyCmd := exec.Command("git", "-C", cleanClone, "apply", patchPath)
+			if out, err := applyCmd.CombinedOutput(); err != nil {
+				t.Fatalf("P1-1 REPRODUCED [%s]: git apply failed: %v\n%s", mode, err, string(out))
+			}
+			restored := 0
+			for rel, want := range expectedSHA {
+				raw, err := os.ReadFile(filepath.Join(cleanClone, filepath.FromSlash(rel)))
+				if err != nil {
+					continue
+				}
+				sum := sha256.Sum256(raw)
+				if hex.EncodeToString(sum[:]) == want {
+					restored++
+				}
+			}
+			if restored != 45 {
+				t.Fatalf("P1-1 REPRODUCED [%s]: patch only restored %d/45 files on clean base", mode, restored)
+			}
+		})
 	}
 }

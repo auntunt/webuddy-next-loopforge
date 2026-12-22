@@ -91,15 +91,22 @@ func (s *Store) SaveFeishuEventReceipt(rec domain.FeishuEventReceipt) error {
 }
 
 func (s *Store) ListPendingFeishuEventReceipts(since time.Time, limit int) ([]domain.FeishuEventReceipt, error) {
+	return s.ListPendingFeishuEventReceiptsPage(since, time.Time{}, "", limit)
+}
+
+func (s *Store) ListPendingFeishuEventReceiptsPage(since time.Time, afterCreatedAt time.Time, afterEventID string, limit int) ([]domain.FeishuEventReceipt, error) {
 	if s == nil || s.DB == nil {
 		return nil, nil
 	}
 	if limit <= 0 {
-		limit = 50
+		limit = 100
+	}
+	q := s.DB.Where("reply_sent = ? AND created_at >= ?", false, since.UTC())
+	if !afterCreatedAt.IsZero() {
+		q = q.Where("(created_at > ?) OR (created_at = ? AND event_id > ?)", afterCreatedAt.UTC(), afterCreatedAt.UTC(), afterEventID)
 	}
 	var rows []feishuEventReceiptRow
-	err := s.DB.Where("reply_sent = ? AND created_at >= ?", false, since.UTC()).
-		Order("created_at ASC").
+	err := q.Order("created_at ASC, event_id ASC").
 		Limit(limit).
 		Find(&rows).Error
 	if err != nil {
