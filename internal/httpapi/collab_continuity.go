@@ -5106,6 +5106,16 @@ func (h *collabHandlers) ingestLoopEvent(c *gin.Context) {
 			notifyKey = "fail:" + in.EventID
 			notifyType = "failed"
 			notifyMsg = fmt.Sprintf("【执行失败】%s — %s", fresh.Title, nonEmptyStr(in.Error, in.Summary))
+			nextIssueStatus = "blocked"
+			if staleCmds, cErr := tx.ListCollabCommandsByFilter(t.ID, []string{"claimed"}, "", 0, 50); cErr == nil {
+				for _, cm := range staleCmds {
+					if cm.Kind != "cancel" && (cm.TargetRound == 0 || cm.TargetRound <= run.Round) {
+						cm.Status = "rejected"
+						cm.RejectReason = nonEmptyStr(strings.TrimSpace(in.Error), "执行失败")
+						_, _ = tx.UpdateCollabCommand(cm)
+					}
+				}
+			}
 		}
 		if normStatus == "running" {
 			nextIssueStatus = "in_progress"
@@ -6708,9 +6718,9 @@ func (h *collabHandlers) inbox(c *gin.Context) {
 				}
 			}
 		}
-		_, latestTR := latestTakeoverRequest(entries)
+		trEntry, latestTR := latestTakeoverRequest(entries)
 		var openTR *collabTakeoverRequest
-		if latestTR != nil && latestTR.Status == "open" && (!hasRun || !isActiveCollabRun(latest.Status)) {
+		if isOpenTakeoverActive(trEntry, latestTR, latest, hasRun) {
 			openTR = latestTR
 		}
 		base := inboxItem{
@@ -7038,9 +7048,9 @@ func (h *collabHandlers) topicsBySource(c *gin.Context) {
 				break
 			}
 		}
-		_, latestTR := latestTakeoverRequest(entries)
+		trEntry, latestTR := latestTakeoverRequest(entries)
 		var openTR *collabTakeoverRequest
-		if latestTR != nil && latestTR.Status == "open" && (!hasRun || !isActiveCollabRun(latest.Status)) {
+		if isOpenTakeoverActive(trEntry, latestTR, latest, hasRun) {
 			openTR = latestTR
 		}
 		execOffline := false

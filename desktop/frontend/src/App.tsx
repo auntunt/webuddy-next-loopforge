@@ -346,9 +346,10 @@ export default function App() {
     }
     if (transition.shouldRefreshRemote) {
       void loadRemote();
+      void loadCollabTopics();
     }
     return lRes.status === 'fulfilled' ? nextList : null;
-  }, [clearDeliveryConfirmTimer, loadRemote]);
+  }, [clearDeliveryConfirmTimer, loadRemote, loadCollabTopics]);
 
   const openTaskModal = useCallback(async (modalMode: 'quit' | 'manage', preloadedStatus?: BridgeStatus | null) => {
     const [loops, st] = await Promise.all([
@@ -414,7 +415,12 @@ export default function App() {
       : 0;
 
   useEffect(() => {
-    const wake = () => { if (home && !document.hidden) void loadRemote(); };
+    const wake = () => {
+      if (home && !document.hidden) {
+        void loadRemote();
+        void loadCollabTopics();
+      }
+    };
     const onVisibility = () => { if (!document.hidden) wake(); };
     window.addEventListener('focus', wake);
     document.addEventListener('visibilitychange', onVisibility);
@@ -430,9 +436,33 @@ export default function App() {
       document.removeEventListener('visibilitychange', onVisibility);
       if (interval !== undefined) window.clearInterval(interval);
     };
-  }, [home, pendingReviewCount, remoteStale, loadRemote]);
+  }, [home, pendingReviewCount, remoteStale, loadRemote, loadCollabTopics]);
 
-  const backHome = () => { setSurface('desk'); void loadRemote(); void refreshPendingLoops(); };
+  // Subscribe to real-time server invalidation hints via Companion SSE proxy so
+  // Feishu-created demands & peer updates appear on DeskHome within <1s without extra idle polling.
+  useEffect(() => {
+    if (!bridgeBase || !remoteData?.authOk || !remoteData?.reachable || remoteData?.user?.isGuest) return;
+    if (typeof EventSource === 'undefined') return;
+    let debounceTimer: number | null = null;
+    const scheduleSync = () => {
+      if (debounceTimer !== null) return;
+      debounceTimer = window.setTimeout(() => {
+        debounceTimer = null;
+        void loadRemote();
+        void loadCollabTopics();
+      }, 250);
+    };
+    const es = new EventSource(`${bridgeBase}/api/webuddy/events`);
+    es.addEventListener('collab_changed', scheduleSync);
+    es.addEventListener('issue_changed', scheduleSync);
+    es.addEventListener('run_changed', scheduleSync);
+    return () => {
+      if (debounceTimer !== null) window.clearTimeout(debounceTimer);
+      es.close();
+    };
+  }, [bridgeBase, remoteData?.authOk, remoteData?.reachable, remoteData?.user?.isGuest, loadRemote, loadCollabTopics]);
+
+  const backHome = () => { setSurface('desk'); void loadRemote(); void loadCollabTopics(); void refreshPendingLoops(); };
 
   const currentWorktree = (stateData?.worktrees || []).find(w => w.id === selectedWtId) || null;
   const currentScopeKey = kbScopeKey(currentWorktree?.projectId, currentWorktree?.id);

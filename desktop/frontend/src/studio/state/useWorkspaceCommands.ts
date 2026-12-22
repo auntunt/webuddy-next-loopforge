@@ -10,7 +10,6 @@ import {
 import type { CommandDraft } from '../components/CommandComposer';
 import { loadTaskDetail } from './deliverySheet';
 import { sendCommandDraft } from './sendCommandDraft';
-import { taskState } from './taskState';
 
 export interface LocalWorkspaceProject {
   environmentId: string;
@@ -215,14 +214,13 @@ export function useWorkspaceCommands(
       });
     } else if (action === 'deliver' || action === 'reopen') {
       const current = await refresh(id);
-      if (
-        action === 'deliver' &&
-        (taskState(current.topic, current) !== '待验收' ||
-          current.deliveryError ||
-          (current.deliverySheet?.currentCandidate &&
-            current.deliverySheet.deliveryStage !== 'business_accepted'))
-      ) {
-        throw new Error('事项状态已更新，请重新核对交付回执。');
+      if (action === 'deliver') {
+        const hasAcceptedCandidate =
+          Boolean(current.deliverySheet?.currentCandidate) &&
+          current.deliverySheet?.deliveryStage === 'business_accepted';
+        if (current.deliveryError || !hasAcceptedCandidate) {
+          throw new Error('需先提交交付版本并由指定签收人完成正式验收，不能直接确认通过。');
+        }
       }
       await api.updateCollabTopic(base, id, {
         expectedUpdatedAt: current.topic.updatedAt,

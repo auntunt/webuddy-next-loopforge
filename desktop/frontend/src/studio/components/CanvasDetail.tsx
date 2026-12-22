@@ -470,7 +470,15 @@ export function CanvasDetail({
   };
 
   const confirm = () => {
-    if (candidate && !sheet.signed) {
+    if (!candidate) {
+      setSection('delivery');
+      return;
+    }
+    if (!sheet.signed) {
+      if (!sheet.canSign) {
+        setSection('delivery');
+        return;
+      }
       setSection('sign');
       return;
     }
@@ -602,7 +610,20 @@ export function CanvasDetail({
               )}
               {detail.linkedIssue?.key && (
                 <span>
-                  需求 {detail.linkedIssue.key}（{detail.linkedIssue.status}）
+                  需求 {detail.linkedIssue.key}（
+                  {status === '没有完成' && detail.linkedIssue.status === 'in_progress'
+                    ? '执行失败'
+                    : (
+                        {
+                          todo: '待开始',
+                          in_progress: '进行中',
+                          in_review: '待验收',
+                          blocked: '已阻塞',
+                          done: '已完成',
+                          cancelled: '已取消',
+                        }[detail.linkedIssue.status] ?? detail.linkedIssue.status
+                      )}
+                  ）
                 </span>
               )}
               {(detail.rules?.length ?? 0) > 0 && <span>已生效规则 {detail.rules!.length} 条</span>}
@@ -735,19 +756,27 @@ export function CanvasDetail({
                 <button
                   type="button"
                   disabled={
-                    unavailable || !!detail?.deliveryError || (!!candidate && !sheet.canSign)
+                    unavailable ||
+                    !!detail?.deliveryError ||
+                    (!!candidate && !sheet.canSign)
                   }
                   onClick={confirm}
                 >
-                  {sheet.returned
-                    ? '已退回，等待新版本'
-                    : candidate?.stale || candidate?.needsReverify
-                      ? '需按新决议复验'
-                      : sheet.incomplete
-                        ? '证据待补齐'
-                        : sheet.awaitingNextEnv
-                          ? '记录下一环境验收'
-                          : '✓ 确认通过'}
+                  {!candidate
+                    ? '打开交付单登记候选'
+                    : sheet.returned
+                      ? '已退回，等待新版本'
+                      : sheet.formalReviewBlocked
+                        ? `待 ${topic.reviewerName || '复核人'} 复核`
+                        : sheet.signerBlocked
+                          ? `待 ${topic.signerName || detail?.workSummary?.signerName || '指定签收人'} 签收`
+                          : candidate.stale || candidate.needsReverify
+                            ? '需按新决议复验'
+                            : sheet.incomplete
+                              ? '证据待补齐'
+                              : sheet.awaitingNextEnv
+                                ? '记录下一环境验收'
+                                : '✓ 确认通过'}
                 </button>
                 <button type="button" aria-expanded={editing} onClick={() => setEditing(!editing)}>
                   接着改
@@ -918,9 +947,11 @@ export function CanvasDetail({
                 {toolDisplayName(ptySession.toolId)} ·{' '}
                 {ptySession.state === 'exited'
                   ? `已退出 (${ptySession.exitCode ?? 0})`
-                  : ptySession.state === 'needs_input'
-                    ? '等待确认'
-                    : '运行中'}
+                  : status === '没有完成'
+                    ? '执行失败'
+                    : ptySession.state === 'needs_input'
+                      ? '等待确认'
+                      : '运行中'}
               </strong>
               <small>{ptySession.worktreePath}</small>
             </div>

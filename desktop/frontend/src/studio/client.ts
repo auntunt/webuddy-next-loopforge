@@ -633,6 +633,10 @@ export interface CollabTopicDetail {
     formalReview?: CollabFormalReviewSummary | null;
     state?: string;
     stateLabel?: string;
+    headline?: string;
+    signerName?: string;
+    forMe?: boolean;
+    allowedActions?: string[];
     round?: number;
     contextVersion?: number;
     decisionRevision?: number;

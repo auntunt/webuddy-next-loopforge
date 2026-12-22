@@ -233,12 +233,18 @@ export function TaskFocusView({
               </SelectPopup>
             </Select>
           )}
-          {action === 'deliver' &&
-          !sheet.legacy &&
-          sheet.current &&
-          detail?.deliverySheet?.deliveryStage !== 'business_accepted' ? (
-            <Button disabled={offline || !sheet.canSign} onClick={() => sheetRef.current?.openSignoff()}>
-              {sheet.formalReviewBlocked ? '等待复核通过' : '确认通过'}
+          {action === 'deliver' && !sheet.signed ? (
+            <Button
+              disabled={offline || (!!sheet.current && !sheet.canSign)}
+              onClick={() => sheetRef.current?.openSignoff()}
+            >
+              {!sheet.current
+                ? '登记交付候选'
+                : sheet.formalReviewBlocked
+                  ? '等待复核通过'
+                  : sheet.signerBlocked
+                    ? `待 ${topic.signerName || detail?.workSummary?.signerName || '指定签收人'} 签收`
+                    : '确认通过'}
             </Button>
           ) : (
             <Button
@@ -297,15 +303,35 @@ export function TaskFocusView({
           <time dateTime={updatedAt}>{relativeTime(now, updatedAt)}</time>
         </p>
 
-        {detail?.loop && (
-          <p data-wb="session">
-            <BotIcon size={16} />
-            <RunProgress phase={detail.loop.status} />
-            <span>
-              后台执行 · {detail.loop.tool} · 第 {detail.loop.attempt}/{detail.loop.maxAttempts} 轮
-            </span>
-          </p>
-        )}
+        {detail?.loop && (() => {
+          const runRound = detail.latestRun?.round ?? 0;
+          const loopRound = detail.loop.round ?? 0;
+          const effectiveLoopStatus =
+            detail.latestRun &&
+            runRound >= loopRound &&
+            ['failed', 'cancelled', 'done'].includes(detail.latestRun.status || '')
+              ? detail.latestRun.status
+              : detail.loop.status;
+          const phaseText =
+            ({
+              queued: '排队中',
+              running: '运行中',
+              verifying: '验证中',
+              waiting_human: '等待答复',
+              failed: '执行失败',
+              done: '已完成',
+              cancelled: '已取消',
+            } as Record<string, string>)[effectiveLoopStatus || ''] ?? effectiveLoopStatus;
+          return (
+            <p data-wb="session">
+              <BotIcon size={16} />
+              <RunProgress phase={phaseText} />
+              <span>
+                后台执行 · {detail.loop.tool} · 第 {detail.loop.attempt}/{detail.loop.maxAttempts} 轮
+              </span>
+            </p>
+          );
+        })()}
         <section data-wb="conclusion">
           <div data-wb="conclusion-heading">
             <h2>

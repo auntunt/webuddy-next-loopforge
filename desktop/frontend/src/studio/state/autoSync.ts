@@ -1,7 +1,7 @@
-import type { ScopedThreadRef } from "./chatShare";
-import type { TaskOutcome } from "./taskOutcome";
-import { shareBody } from "./chatShare";
-import { plainSummary } from "./taskState";
+import type { ScopedThreadRef } from "./chatShare.ts";
+import type { TaskOutcome } from "./taskOutcome.ts";
+import { shareBody } from "./chatShare.ts";
+import { plainSummary } from "./taskState.ts";
 
 const SYNCED_TURNS_KEY = "webuddy.auto-synced-turns.v1";
 const LAST_SPACE_KEY = "webuddy.last-space.v1";

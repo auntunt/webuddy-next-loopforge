@@ -215,6 +215,13 @@ export function deliverySheet(detail: CollabTopicDetail | undefined) {
       current.needsReverify ||
       incomplete,
   );
+  const ws = detail?.workSummary;
+  const signerBlocked = Boolean(
+    ws &&
+      ws.state === 'waiting_signoff' &&
+      ((Array.isArray(ws.allowedActions) && !ws.allowedActions.includes('accept_delivery')) ||
+        ws.forMe === false),
+  );
   const active = !!current && !returned && !signed && !current.invalidatedByCandidateId;
   return {
     legacy,
@@ -224,6 +231,7 @@ export function deliverySheet(detail: CollabTopicDetail | undefined) {
     formalReviewRequired,
     formalReviewApproved,
     formalReviewBlocked,
+    signerBlocked,
     returned,
     signed,
     awaitingNextEnv,
@@ -234,6 +242,7 @@ export function deliverySheet(detail: CollabTopicDetail | undefined) {
     canSign:
       !blockedByCandidate &&
       !formalReviewBlocked &&
+      !signerBlocked &&
       !review?.blindSpotUnacknowledged &&
       (!legacy || (!!detail && taskState(detail.topic, detail) === '待验收')),
   };

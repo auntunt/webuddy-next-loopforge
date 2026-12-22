@@ -3,12 +3,14 @@ package companion
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1961,6 +1963,7 @@ func (l *CollabLoops) buildUploadedArtifacts(ctx context.Context, s CollabLoopSt
 	}
 	canUpload := l.svc != nil && l.svc.canContactCollabServer()
 	uploaded := 0
+	usedAttachNames := make(map[string]bool, len(files))
 	for _, f := range files {
 		art := domain.DeliveryArtifact{Path: f.Path, Change: f.Change, Evidence: f.Evidence}
 		if f.Change == "deleted" || s.WorkspacePath == "" || !filepath.IsLocal(filepath.FromSlash(f.Path)) {
@@ -2003,7 +2006,8 @@ func (l *CollabLoops) buildUploadedArtifacts(ctx context.Context, s CollabLoopSt
 
 		// Best-effort upload snapshot so browser-only reviewers can open/download under project RBAC.
 		if canUpload && uploaded < maxUploadedFiles && info.Size() <= maxUploadBytes && len(data) == int(info.Size()) {
-			rawBase := filepath.Base(f.Path)
+			normRel := filepath.ToSlash(filepath.Clean(strings.TrimSpace(f.Path)))
+			rawBase := filepath.Base(normRel)
 			ext := filepath.Ext(rawBase)
 			stem := strings.Trim(artifactSafeCharRe.ReplaceAllString(strings.TrimSuffix(rawBase, ext), "_"), "_.")
 			if stem == "" {
@@ -2013,16 +2017,48 @@ func (l *CollabLoops) buildUploadedArtifacts(ctx context.Context, s CollabLoopSt
 			if safeExt == "" || safeExt == "." {
 				safeExt = ".bin"
 			}
+			dirPart := filepath.ToSlash(filepath.Dir(normRel))
+			dirPrefix := ""
+			if dirPart != "" && dirPart != "." && dirPart != "/" {
+				dirPrefix = strings.Trim(artifactSafeCharRe.ReplaceAllString(strings.ReplaceAll(dirPart, "/", "_"), "_"), "_.")
+				if len(dirPrefix) > 48 {
+					dirPrefix = dirPrefix[len(dirPrefix)-48:]
+				}
+			}
 			base := stem + safeExt
 			attachName := fmt.Sprintf("r%d-%s-%s", max(1, s.Round), leaseTag, base)
+			if dirPrefix != "" {
+				attachName = fmt.Sprintf("r%d-%s-%s__%s", max(1, s.Round), leaseTag, dirPrefix, base)
+			}
+			if usedAttachNames[attachName] || len(attachName) > 180 {
+				pathHash := sha256.Sum256([]byte(normRel))
+				attachName = fmt.Sprintf("r%d-%s-%x-%s", max(1, s.Round), leaseTag, pathHash[:4], base)
+			}
+			usedAttachNames[attachName] = true
 			upCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 			src, upErr := l.svc.API().UploadCollabSourceJSON(upCtx, s.TopicID, map[string]any{
 				"fileName":      attachName,
 				"contentBase64": base64.StdEncoding.EncodeToString(data),
-				"caption":       "artifact:" + f.Path + ":" + leaseTag,
+				"caption":       "artifact:" + normRel + ":" + leaseTag,
 				"uploadedBy":    s.Tool,
 			})
 			cancel()
+			if upErr != nil {
+				var httpErr *HTTPStatusError
+				if errors.As(upErr, &httpErr) && httpErr.StatusCode == http.StatusConflict {
+					pathHash := sha256.Sum256([]byte(normRel + "|" + attachName))
+					retryName := fmt.Sprintf("r%d-%s-%x-%s", max(1, s.Round), leaseTag, pathHash[:4], base)
+					usedAttachNames[retryName] = true
+					upCtx2, cancel2 := context.WithTimeout(ctx, 8*time.Second)
+					src, upErr = l.svc.API().UploadCollabSourceJSON(upCtx2, s.TopicID, map[string]any{
+						"fileName":      retryName,
+						"contentBase64": base64.StdEncoding.EncodeToString(data),
+						"caption":       "artifact:" + normRel + ":" + leaseTag,
+						"uploadedBy":    s.Tool,
+					})
+					cancel2()
+				}
+			}
 			if upErr == nil && strings.TrimSpace(src.DownloadURL) != "" {
 				art.URL = strings.TrimSpace(src.DownloadURL)
 				uploaded++

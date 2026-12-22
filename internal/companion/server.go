@@ -130,6 +130,38 @@ func NewServer(svc *Service) http.Handler {
 		}
 		c.JSON(http.StatusCreated, out)
 	})
+	r.GET("/api/webuddy/events", func(c *gin.Context) {
+		resp, err := svc.API().StreamWebuddyEvents(c.Request.Context())
+		if err != nil {
+			writeProxyError(c, err)
+			return
+		}
+		defer resp.Body.Close()
+		c.Header("Content-Type", "text/event-stream; charset=utf-8")
+		c.Header("Cache-Control", "no-cache, no-transform")
+		c.Header("Connection", "keep-alive")
+		c.Header("X-Accel-Buffering", "no")
+		c.Status(http.StatusOK)
+		flusher, canFlush := c.Writer.(http.Flusher)
+		if canFlush {
+			flusher.Flush()
+		}
+		buf := make([]byte, 4096)
+		for {
+			n, rErr := resp.Body.Read(buf)
+			if n > 0 {
+				if _, wErr := c.Writer.Write(buf[:n]); wErr != nil {
+					return
+				}
+				if canFlush {
+					flusher.Flush()
+				}
+			}
+			if rErr != nil {
+				return
+			}
+		}
+	})
 	r.GET("/api/collab/topics", func(c *gin.Context) {
 		out, err := svc.API().ListCollabTopics(c.Request.Context(), c.Query("projectId"))
 		if err != nil {

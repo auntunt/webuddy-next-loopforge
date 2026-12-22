@@ -465,11 +465,12 @@ func (h *collabHandlers) buildCollabWorkSummary(
 	}
 
 	signerUID := t.SignerUserID
-	signerName := strings.TrimSpace(t.SignerName)
-	if signerName == "" && signerUID > 0 {
-		signerName = h.lookupUserDisplayName(signerUID)
+	designatedSignerName := strings.TrimSpace(t.SignerName)
+	if designatedSignerName == "" && signerUID > 0 {
+		designatedSignerName = h.lookupUserDisplayName(signerUID)
 	}
-	if signerName == "" {
+	signerName := designatedSignerName
+	if signerName == "" && t.Status != "resolved" {
 		signerName = nonEmptyStr(t.CreatedBy, t.UpdatedBy)
 	}
 	reviewerUID := t.ReviewerUserID
@@ -538,9 +539,9 @@ func (h *collabHandlers) buildCollabWorkSummary(
 			}
 		}
 	}
-	_, latestTR := latestTakeoverRequest(entries)
+	trEntry, latestTR := latestTakeoverRequest(entries)
 	var openTR *collabTakeoverRequest
-	if latestTR != nil && latestTR.Status == "open" && (!hasRun || !isActiveCollabRun(latestRun.Status)) {
+	if isOpenTakeoverActive(trEntry, latestTR, latestRun, hasRun) {
 		openTR = latestTR
 	}
 	if assigneeName == "" && latestTR != nil {
@@ -755,15 +756,28 @@ func (h *collabHandlers) buildCollabWorkSummary(
 	switch {
 	case t.Status == "resolved" || (sheet.CurrentCandidate != nil && sheet.CurrentCandidate.LatestStage == domain.AcceptanceStageBusinessAccepted && sheet.DeliveryStage != "awaiting_target_env"):
 		s.State = "completed"
-		s.StateLabel = "已完成"
-		s.ProgressPct = 100
-		signerLbl := nonEmptyStr(receiptSummaryName(receiptSummary), signerName)
+		acceptedBy := receiptSummaryName(receiptSummary)
 		verLbl := nonEmptyStr(s.VersionLabel, "结果")
 		rowInfo := ""
 		if primaryArt != nil && primaryArt.IsTable && primaryArt.Table != nil {
 			rowInfo = fmt.Sprintf(" · %d 笔", primaryArt.Table.TotalRows)
 		}
-		s.Headline = fmt.Sprintf("%s已签收 %s%s", signerLbl, verLbl, rowInfo)
+		if acceptedBy != "" {
+			s.StateLabel = "已完成"
+			s.ProgressPct = 100
+			s.Headline = fmt.Sprintf("%s已签收 %s%s", acceptedBy, verLbl, rowInfo)
+		} else {
+			// Topic was closed directly via status="resolved" with NO formal acceptance receipt:
+			// NEVER fabricate "<creator>已签收" or attribute signoff to someone who never signed!
+			closedBy := nonEmptyStr(strings.TrimSpace(t.UpdatedBy), "协作者")
+			s.StateLabel = "已关闭（未验收）"
+			if sheet.CurrentCandidate != nil {
+				s.ProgressPct = 80
+			} else {
+				s.ProgressPct = 0
+			}
+			s.Headline = fmt.Sprintf("%s已直接关闭（未经正式签收）", closedBy)
+		}
 		s.PrimaryAction = "下载结果"
 		if hasDownloadable {
 			s.AllowedActions = append(s.AllowedActions, "download")
@@ -1038,6 +1052,25 @@ func receiptSummaryName(r *CollabReceiptSummary) string {
 		return ""
 	}
 	return strings.TrimSpace(r.AcceptedBy)
+}
+
+func isOpenTakeoverActive(trEntry *domain.CollabEntry, tr *collabTakeoverRequest, latestRun domain.CollabDispatchRun, hasRun bool) bool {
+	if tr == nil || tr.Status != "open" {
+		return false
+	}
+	if hasRun && isActiveCollabRun(latestRun.Status) {
+		return false
+	}
+	if hasRun && latestRun.Status == "failed" {
+		runTs := latestRun.UpdatedAt
+		if runTs.IsZero() {
+			runTs = latestRun.CreatedAt
+		}
+		if trEntry == nil || runTs.IsZero() || !trEntry.CreatedAt.After(runTs) {
+			return false
+		}
+	}
+	return true
 }
 
 // evaluateCurrentFormalReview is a placeholder hook implemented fully in PR 3's

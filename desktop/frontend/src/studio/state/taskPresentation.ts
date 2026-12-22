@@ -3,10 +3,10 @@ import type {
   CollabTopic,
   CollabTopicDetail,
   CompanionPtySession,
-} from '../client';
-import { latestOutcome } from './taskOutcome';
-import { taskState, taskTimeline } from './taskState';
-import type { StudioThreadShell } from './taskRun';
+} from '../client.ts';
+import { latestOutcome } from './taskOutcome.ts';
+import { taskState, taskTimeline } from './taskState.ts';
+import type { StudioThreadShell } from './taskRun.ts';
 
 export function runLabel(thread?: StudioThreadShell | null) {
   if (thread?.hasPendingApprovals || thread?.hasPendingUserInput) return '需要你回答';
@@ -68,11 +68,22 @@ export function taskPresentation(
     detail?.workSummary?.formalReview ??
     null;
 
+  const latestRunRound = detail?.latestRun?.round ?? 0;
+  const loopRound = loop?.round ?? 0;
+  const authoritativeRunTerminated = Boolean(
+    detail?.latestRun &&
+      latestRunRound >= loopRound &&
+      ['failed', 'cancelled'].includes(latestRunStatus),
+  );
+
   function derive(): keyof typeof priority {
     if (pty?.state === 'needs_input' || live === '需要你回答' || openQuestions.length > 0) {
       return '需要你回答';
     }
     if (pendingReply) return '等待执行端';
+    if (authoritativeRunTerminated) {
+      return latestRunStatus === 'cancelled' ? '已停止' : '没有完成';
+    }
     if (
       pty?.state === 'working' ||
       live === '执行中' ||

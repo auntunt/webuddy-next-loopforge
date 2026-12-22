@@ -1139,6 +1139,32 @@ func (c *Client) StreamCollabSourceRaw(ctx context.Context, topicID, sourceID, r
 	return resp, nil
 }
 
+// StreamWebuddyEvents opens a long-lived SSE stream to the remote server's /api/webuddy/events endpoint.
+func (c *Client) StreamWebuddyEvents(ctx context.Context) (*http.Response, error) {
+	if strings.TrimSpace(c.baseURL) == "" {
+		return nil, errors.New("serverUrl is not configured")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/api/webuddy/events", nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "text/event-stream")
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+	client := &http.Client{Transport: apiTransport}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode >= 400 {
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		return nil, &HTTPStatusError{StatusCode: resp.StatusCode, body: raw, Message: extractAPIError(raw)}
+	}
+	return resp, nil
+}
+
 // SyncWorkspaceSessions pushes one or more cross-device workspace/session checkpoints to the server.
 func (c *Client) SyncWorkspaceSessions(ctx context.Context, payload map[string]any) ([]domain.WorkspaceSessionSync, int, error) {
 	var out struct {

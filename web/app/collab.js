@@ -3857,6 +3857,7 @@ function collabStartForbidden(progress) {
 
 function collabStatusPillText(topic, progress, statusLabels = {draft:'待开始',active:'进行中',resolved:'已解决'}) {
   if (progress?.runCancelled) return `第 ${progress.roundNo || 1} 轮已取消`;
+  if (progress?.status === '处理失败') return '执行失败';
   if (progress?.isQueued) return `第 ${progress.roundNo || 1} 轮已排队`;
   return statusLabels[topic?.status] || topic?.status || '';
 }
@@ -4447,7 +4448,11 @@ function collabRenderProgress() {
   const bar = $('#ctProgress'), result = $('#ctResult');
   const metaParts = [];
   if (t.executorDeviceName) metaParts.push('执行端：' + t.executorDeviceName);
-  const displayIssueStatus = (d.linkedIssue?.status === 'cancelled' && (progress.isQueued || status === '正在处理')) ? 'in_progress' : d.linkedIssue?.status;
+  const displayIssueStatus = (d.linkedIssue?.status === 'cancelled' && (progress.isQueued || status === '正在处理'))
+    ? 'in_progress'
+    : (status === '处理失败' && d.linkedIssue?.status === 'in_progress')
+      ? 'blocked'
+      : d.linkedIssue?.status;
   if (d.linkedIssue?.key) metaParts.push(`需求 <a href="${escapeHTML(d.linkedIssue.url)}">${escapeHTML(d.linkedIssue.key)}</a>（${escapeHTML(displayIssueStatus)}）`);
   if ((d.rules || []).length) metaParts.push(`已生效规则 ${d.rules.length} 条`);
   if (d.run?.pendingSyncCount > 0) metaParts.push(`待同步回执 ${d.run.pendingSyncCount} 条`);

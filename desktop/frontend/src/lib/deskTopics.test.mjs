@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { aggregateDeskCollabTopics } from './deskTopics.ts';
 import { buildCancelLoopGuardFromState } from '../studio/client.ts';
 import { deliverySheet, candidateChip } from '../studio/state/deliverySheet.ts';
+import { taskPresentation } from '../studio/state/taskPresentation.ts';
 
 test('aggregateDeskCollabTopics includes standalone active topics and deduplicates issues/loops/widgets', () => {
   const topics = [
@@ -220,4 +221,107 @@ test('deliverySheet blocks signoff until PR3 formalReview is approved and unlock
   });
   assert.equal(viaWorkSummary.formalReviewApproved, true);
   assert.equal(viaWorkSummary.canSign, true);
+});
+
+test('WExam P0-2: deliverySheet blocks signoff when workSummary omits accept_delivery (non-signer) or when no candidate exists', () => {
+  const noCandDetail = {
+    topic: {
+      id: 'ct_nocand',
+      projectId: 'proj-wexam',
+      slug: 'resume',
+      title: '断点续学',
+      status: 'active',
+      docMarkdown: '实现断点续学',
+      signerUserId: 1,
+      signerName: '周悦',
+      createdAt: '2026-12-22T01:00:00Z',
+      updatedAt: '2026-12-22T01:05:00Z',
+    },
+    sources: [],
+    entries: [
+      {
+        id: 'e1',
+        topicId: 'ct_nocand',
+        kind: 'fix_receipt',
+        authorName: '林溪',
+        bodyMarkdown: '改完了',
+        createdAt: '2026-12-22T01:05:00Z',
+      },
+    ],
+    deliverySheet: {
+      topic: { id: 'ct_nocand', projectId: 'proj-wexam', title: '断点续学', status: 'active', updatedAt: '2026-12-22T01:05:00Z' },
+      deliveryStage: 'in_progress',
+      candidates: [],
+      acceptanceReceipts: [],
+      linkedAutoTestRuns: [],
+      nextGap: '尚无交付候选',
+      generatedAt: '2026-12-22T01:05:00Z',
+    },
+  };
+  assert.equal(deliverySheet(noCandDetail).canSign, false);
+
+  const nonSignerDetail = {
+    ...noCandDetail,
+    deliverySheet: {
+      ...noCandDetail.deliverySheet,
+      deliveryStage: 'in_verification',
+      currentCandidateId: 'cand_1',
+      currentCandidate: {
+        id: 'cand_1',
+        versionLabel: 'V1',
+        commitOrRef: 'abc',
+        targetEnv: 'local_sample',
+        verificationStatus: 'passed',
+        createdAt: '2026-12-22T01:05:00Z',
+        isCurrent: true,
+        receipts: [],
+        autoTestRuns: [],
+      },
+    },
+    workSummary: {
+      state: 'waiting_signoff',
+      signerName: '周悦',
+      forMe: false,
+      allowedActions: ['download'],
+    },
+  };
+  const view = deliverySheet(nonSignerDetail);
+  assert.equal(view.canSign, false, 'non-signer developer MUST NOT be allowed to sign off in UI');
+});
+
+test('WExam P2: taskPresentation must not show 正在做 when authoritative latestRun failed at same/newer round', () => {
+  const topic = {
+    id: 'ct_fail_contradict',
+    projectId: 'proj-wexam',
+    slug: 'resume',
+    title: '断点续学',
+    status: 'active',
+    docMarkdown: '实现断点续学',
+    createdAt: '2026-12-22T01:00:00Z',
+    updatedAt: '2026-12-22T01:05:00Z',
+  };
+  const detail = {
+    topic,
+    sources: [],
+    entries: [],
+    latestRun: {
+      id: 'run_1',
+      topicId: topic.id,
+      status: 'failed',
+      verdict: 'failed',
+      round: 1,
+      lastError: 'unittest failed',
+    },
+  };
+  const staleRunningLoop = {
+    id: 'lp_1',
+    topicId: topic.id,
+    status: 'running',
+    round: 1,
+    attempt: 1,
+    maxAttempts: 3,
+    updatedAt: '2026-12-22T01:04:00Z',
+  };
+  const pres = taskPresentation(topic, detail, null, undefined, staleRunningLoop);
+  assert.equal(pres.label, '没有完成', 'failed latestRun at same round must beat stale running loop');
 });

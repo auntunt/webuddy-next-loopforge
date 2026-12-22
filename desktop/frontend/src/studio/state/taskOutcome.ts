@@ -1,5 +1,5 @@
-import type { CollabTopicDetail } from "../client";
-import { extractMentionedFiles, extractAutoSyncSummary } from "./autoSync";
+import type { CollabTopicDetail } from "../client.ts";
+import { extractMentionedFiles, extractAutoSyncSummary } from "./autoSync.ts";
 
 export interface TaskOutcome {
   schemaVersion: 1;

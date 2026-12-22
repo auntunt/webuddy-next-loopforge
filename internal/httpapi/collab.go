@@ -6,7 +6,9 @@ import (
 	"agentflow/internal/repo"
 	"agentflow/internal/webuddykb"
 	"crypto/sha1"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -519,6 +521,16 @@ func (h *collabHandlers) saveTopic(c *gin.Context) {
 		}
 		status = 201
 	} else {
+		// Pre-resolve caller identity BEFORE acquiring the SQLite write transaction to avoid
+		// nested DB reads against the single-connection test pool.
+		callerUID := h.actorUserID(c)
+		callerName := strings.TrimSpace(h.actor(c))
+		callerLogin := ""
+		if u, ok := h.requestUser(c.Request, true); ok && u != nil {
+			callerLogin = strings.TrimSpace(u.LoginName)
+		}
+		callerIsAdmin := h.isPlatformAdmin(c.Request)
+
 		err = withCollabWrite(h.repo, t, func(tx *repo.Store, fresh domain.CollabTopic) error {
 			if in.ExpectedUpdatedAt != nil {
 				expected, parseErr := time.Parse(time.RFC3339Nano, strings.TrimSpace(*in.ExpectedUpdatedAt))
@@ -553,13 +565,33 @@ func (h *collabHandlers) saveTopic(c *gin.Context) {
 			if fresh.Status == "resolved" && prevStatus != "resolved" {
 				entries, _ := tx.ListCollabEntries(fresh.ID)
 				curCand, hasCur, curStage, curAccEnv := currentDeliveryCandidateState(entries)
+				fullyAccepted := hasCur && isCandidateFullyAccepted(curCand, curStage, curAccEnv)
 				requiresFormalAccept := fresh.ReviewerUserID > 0 || fresh.SignerUserID > 0
-				if requiresFormalAccept && (!hasCur || !isCandidateFullyAccepted(curCand, curStage, curAccEnv)) {
+				if requiresFormalAccept && !fullyAccepted {
 					return &deliveryError{
 						status:  409,
 						code:    "acceptance_required",
 						message: "请通过正式复核与签收完成本议题，不能直接将状态改为已解决",
 						current: &fresh,
+					}
+				}
+				if !fullyAccepted && authRequired() {
+					isProjOwner := false
+					if proj, ok := tx.Project(fresh.ProjectID); ok && proj.OwnerID > 0 && proj.OwnerID == callerUID {
+						isProjOwner = true
+					}
+					isCreator := strings.TrimSpace(fresh.CreatedBy) != "" &&
+						((callerName != "" && strings.EqualFold(strings.TrimSpace(fresh.CreatedBy), callerName)) ||
+							(callerLogin != "" && strings.EqualFold(strings.TrimSpace(fresh.CreatedBy), callerLogin)))
+					// Non-creator/non-owner members (e.g. a developer implementing someone else's task)
+					// must NEVER self-resolve a topic without going through formal acceptance.
+					if !callerIsAdmin && !isProjOwner && !isCreator {
+						return &deliveryError{
+							status:  403,
+							code:    "acceptance_required",
+							message: "仅需求发起人/指定签收人或经过正式验收后才能结项，不能直接将任务标记为已解决",
+							current: &fresh,
+						}
 					}
 				}
 			}
@@ -667,6 +699,58 @@ func collabSafeFilename(name string) (string, error) {
 	}
 	return name, nil
 }
+
+// disambiguateArtifactFileName derives a collision-free flat filename for delivery
+// artifacts sharing the same basename across different directories (e.g. frontend/learn.js
+// vs backend/learn.js), using the relative path embedded in caption ("artifact:<relPath>:...").
+func disambiguateArtifactFileName(baseName, caption string, taken map[string]bool) string {
+	ext := filepath.Ext(baseName)
+	stem := strings.TrimSuffix(baseName, ext)
+	if stem == "" {
+		stem = "artifact"
+	}
+	rel := strings.TrimPrefix(caption, "artifact:")
+	if idx := strings.LastIndex(rel, ":"); idx > 0 {
+		rel = rel[:idx]
+	}
+	rel = strings.TrimSpace(strings.ReplaceAll(rel, "\\", "/"))
+	dir := filepath.ToSlash(filepath.Dir(rel))
+	if dir != "" && dir != "." && dir != "/" {
+		cleanDir := strings.Map(func(r rune) rune {
+			switch {
+			case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_':
+				return r
+			case r == '/' || r == ' ' || r == '.':
+				return '_'
+			default:
+				return -1
+			}
+		}, dir)
+		cleanDir = strings.Trim(cleanDir, "_")
+		if len(cleanDir) > 48 {
+			cleanDir = cleanDir[len(cleanDir)-48:]
+		}
+		if cleanDir != "" {
+			cand := cleanDir + "__" + baseName
+			if len(cand) <= 190 && !taken[cand] {
+				return cand
+			}
+		}
+	}
+	sum := sha256.Sum256([]byte(rel + "|" + baseName))
+	tag := hex.EncodeToString(sum[:4])
+	cand := stem + "-" + tag + ext
+	if !taken[cand] && len(cand) <= 190 {
+		return cand
+	}
+	for i := 2; i < 1000; i++ {
+		next := fmt.Sprintf("%s-%s-%d%s", stem, tag, i, ext)
+		if !taken[next] && len(next) <= 190 {
+			return next
+		}
+	}
+	return baseName
+}
 func (h *collabHandlers) upload(c *gin.Context) {
 	t, ok := h.topic(c)
 	if !ok {
@@ -755,6 +839,17 @@ func (h *collabHandlers) upload(c *gin.Context) {
 	if err != nil {
 		collabError(c, 400, err)
 		return
+	}
+	if strings.HasPrefix(caption, "artifact:") {
+		if existingSources, listErr := h.repo.ListCollabSources(t.ID); listErr == nil {
+			taken := make(map[string]bool, len(existingSources))
+			for _, ex := range existingSources {
+				taken[ex.FileName] = true
+			}
+			if taken[name] {
+				name = disambiguateArtifactFileName(name, caption, taken)
+			}
+		}
 	}
 	if contentType == "" || contentType == "application/octet-stream" {
 		if extMime := mime.TypeByExtension(filepath.Ext(name)); extMime != "" {
