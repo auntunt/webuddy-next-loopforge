@@ -474,13 +474,18 @@ func (p *FeishuAppProvider) Send(ctx context.Context, appID, appSecret, targetID
 
 // ReplyCard replies directly to a Feishu message ID with an Interactive Card.
 func (p *FeishuAppProvider) ReplyCard(ctx context.Context, appID, appSecret, messageID, content string) error {
+	_, err := p.ReplyCardWithID(ctx, appID, appSecret, messageID, content)
+	return err
+}
+
+func (p *FeishuAppProvider) ReplyCardWithID(ctx context.Context, appID, appSecret, messageID, content string) (string, error) {
 	messageID = strings.TrimSpace(messageID)
 	if messageID == "" {
-		return errors.New("messageID is required")
+		return "", errors.New("messageID is required")
 	}
 	cardBytes, err := json.Marshal(BuildFeishuCard(content))
 	if err != nil {
-		return err
+		return "", err
 	}
 	payload, _ := json.Marshal(map[string]any{
 		"msg_type": "interactive",
@@ -490,33 +495,37 @@ func (p *FeishuAppProvider) ReplyCard(ctx context.Context, appID, appSecret, mes
 	for attempt := 0; attempt < 2; attempt++ {
 		tok, err := p.tenantAccessToken(ctx, appID, appSecret, attempt > 0)
 		if err != nil {
-			return err
+			return "", err
 		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 		if err != nil {
-			return err
+			return "", err
 		}
 		req.Header.Set("Authorization", "Bearer "+tok)
 		req.Header.Set("Content-Type", "application/json; charset=utf-8")
 		resp, err := p.httpClient().Do(req)
 		if err != nil {
-			return err
+			return "", err
 		}
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		_ = resp.Body.Close()
 		var out struct {
 			Code int    `json:"code"`
 			Msg  string `json:"msg"`
+			Data struct {
+				MessageID string `json:"message_id"`
+			} `json:"data"`
 		}
 		if json.Unmarshal(raw, &out) == nil {
 			if out.Code == 99991663 && attempt == 0 {
 				continue
 			}
 			if out.Code != 0 {
-				return &ProviderError{Code: out.Code, Message: "飞书回复失败：" + out.Msg}
+				return "", &ProviderError{Code: out.Code, Message: "飞书回复失败：" + out.Msg}
 			}
+			return strings.TrimSpace(out.Data.MessageID), nil
 		}
-		return nil
+		return "", nil
 	}
-	return errors.New("飞书回复消息失败")
+	return "", errors.New("飞书回复消息失败")
 }

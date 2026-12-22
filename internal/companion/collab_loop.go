@@ -1409,7 +1409,13 @@ func (l *CollabLoops) advance(parent context.Context, initial CollabLoopState) e
 	isRealRun := reflect.ValueOf(l.run).Pointer() == reflect.ValueOf(runLoop).Pointer()
 	if failure == nil {
 		files = DiffWorkspaceSinceBaseline(s.WorkspacePath, s.baseline)
-		files, missingFiles, violatingFiles, deliverableIssues, deliveryKind, failure = checkLoopDeliverablesWithContract(s, files, commitChanged, isRealRun)
+		effectiveCommitChanged := commitChanged
+		if !effectiveCommitChanged && len(files) == 0 && s.Round > 1 && baseHead != "" && strings.TrimSpace(s.VerifyCmd) == "" {
+			if pub, _ := verifyCommitPublishedOnRemote(ctx, s.WorkspacePath, s.ExpectedRepoOrigin, "", baseHead); pub {
+				effectiveCommitChanged = true
+			}
+		}
+		files, missingFiles, violatingFiles, deliverableIssues, deliveryKind, failure = checkLoopDeliverablesWithContract(s, files, effectiveCommitChanged, isRealRun)
 	}
 	s, err = transition(func(s *CollabLoopState) {
 		previous := s.LastError
@@ -1880,6 +1886,11 @@ func (l *CollabLoops) receipt(ctx context.Context, s CollabLoopState, files []Ou
 			liveOrigin = redactCloneURL(actualRepoOrigin(ctx, s.WorkspacePath))
 		}
 		artRep := l.buildUploadedArtifactsReport(ctx, s, files, lease, baseHead, liveHead, liveBranch)
+		headPublishedOnRemote := artRep.OmittedPublishedOnRemote
+		publishedRef := artRep.PublishedRef
+		if hasGitMeta && liveHead != "" && publishedRef == "" && !headPublishedOnRemote && artRep.IncompleteReason != "unpushed_commit" {
+			headPublishedOnRemote, publishedRef = verifyCommitPublishedOnRemote(ctx, s.WorkspacePath, s.ExpectedRepoOrigin, liveBranch, liveHead)
+		}
 		evBody := map[string]any{
 			"eventId":                       eventID,
 			"kind":                          "outcome",
@@ -1899,6 +1910,8 @@ func (l *CollabLoops) receipt(ctx context.Context, s CollabLoopState, files []Ou
 			"branch":                        liveBranch,
 			"expectedBranch":                s.ExpectedBranch,
 			"headCommit":                    liveHead,
+			"headPublishedOnRemote":         headPublishedOnRemote,
+			"publishedRef":                  publishedRef,
 			"ancestorCommits":               liveAncestors,
 			"contextVersion":                s.ContextVersion,
 			"decisionRevision":              s.DecisionRevision,
@@ -1955,6 +1968,7 @@ type uploadedArtifactsReport struct {
 	Artifacts                []domain.DeliveryArtifact
 	OmittedCommittedInHead   bool
 	OmittedPublishedOnRemote bool
+	PublishedRef             string
 	IncompleteReason         string
 	Unretrievable            []string
 }
@@ -2158,8 +2172,9 @@ func (l *CollabLoops) buildUploadedArtifactsReport(ctx context.Context, s Collab
 			rep.IncompleteReason = "uncommitted_files"
 			rep.Unretrievable = missingInHead
 		} else {
-			published := verifyCommitPublishedOnRemote(ctx, s.WorkspacePath, s.ExpectedRepoOrigin, liveBranch, liveHead)
+			published, pubRef := verifyCommitPublishedOnRemote(ctx, s.WorkspacePath, s.ExpectedRepoOrigin, liveBranch, liveHead)
 			rep.OmittedPublishedOnRemote = published
+			rep.PublishedRef = pubRef
 			if !published {
 				rep.IncompleteReason = "unpushed_commit"
 				rep.Unretrievable = append([]string(nil), omittedPaths...)
@@ -2170,11 +2185,12 @@ func (l *CollabLoops) buildUploadedArtifactsReport(ctx context.Context, s Collab
 }
 
 // verifyCommitPublishedOnRemote checks read-only whether headCommit is actually reachable
-// on the shared Git remote so recipients can fetch the exact commit. Never pushes or mutates local refs.
-func verifyCommitPublishedOnRemote(ctx context.Context, workspacePath, expectedOrigin, branch, headCommit string) bool {
+// on the shared Git remote so recipients can fetch the exact commit, and returns the exact
+// published ref (e.g. refs/heads/<branch> or refs/tags/<tag>). Never pushes or mutates local refs.
+func verifyCommitPublishedOnRemote(ctx context.Context, workspacePath, expectedOrigin, branch, headCommit string) (bool, string) {
 	headCommit = strings.TrimSpace(headCommit)
 	if workspacePath == "" || headCommit == "" {
-		return false
+		return false, ""
 	}
 	remoteTarget := ""
 	if out, err := gitOutput(ctx, workspacePath, "remote", "get-url", "origin"); err == nil && strings.TrimSpace(out) != "" {
@@ -2183,7 +2199,7 @@ func verifyCommitPublishedOnRemote(ctx context.Context, workspacePath, expectedO
 		remoteTarget = strings.TrimSpace(expectedOrigin)
 	}
 	if remoteTarget == "" {
-		return false
+		return false, ""
 	}
 	lsCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
@@ -2191,29 +2207,52 @@ func verifyCommitPublishedOnRemote(ctx context.Context, workspacePath, expectedO
 	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
 	outBytes, err := cmd.Output()
 	if err != nil {
-		return false
+		return false, ""
 	}
 	wantBranchRef := ""
 	if b := strings.TrimSpace(branch); b != "" && b != "HEAD" {
 		wantBranchRef = "refs/heads/" + b
 	}
+	type remoteRefTip struct {
+		sha string
+		ref string
+	}
 	var branchTip string
-	var otherHeadTips []string
+	var exactHeadRef string
+	var exactTagRef string
+	var otherHeads []remoteRefTip
+	var tagTips []remoteRefTip
 	for _, line := range strings.Split(string(outBytes), "\n") {
 		fields := strings.Fields(line)
 		if len(fields) < 2 {
 			continue
 		}
 		sha := strings.TrimSpace(fields[0])
-		ref := strings.TrimSpace(fields[1])
+		rawRef := strings.TrimSpace(fields[1])
+		cleanRef := strings.TrimSuffix(rawRef, "^{}")
 		if strings.EqualFold(sha, headCommit) {
-			return true
+			if wantBranchRef != "" && cleanRef == wantBranchRef {
+				return true, wantBranchRef
+			}
+			if strings.HasPrefix(cleanRef, "refs/heads/") && exactHeadRef == "" {
+				exactHeadRef = cleanRef
+			} else if strings.HasPrefix(cleanRef, "refs/tags/") && exactTagRef == "" {
+				exactTagRef = cleanRef
+			}
 		}
-		if wantBranchRef != "" && ref == wantBranchRef {
+		if wantBranchRef != "" && cleanRef == wantBranchRef {
 			branchTip = sha
-		} else if strings.HasPrefix(ref, "refs/heads/") {
-			otherHeadTips = append(otherHeadTips, sha)
+		} else if strings.HasPrefix(cleanRef, "refs/heads/") {
+			otherHeads = append(otherHeads, remoteRefTip{sha: sha, ref: cleanRef})
+		} else if strings.HasPrefix(cleanRef, "refs/tags/") {
+			tagTips = append(tagTips, remoteRefTip{sha: sha, ref: cleanRef})
 		}
+	}
+	if exactHeadRef != "" {
+		return true, exactHeadRef
+	}
+	if exactTagRef != "" {
+		return true, exactTagRef
 	}
 	checkTipAncestor := func(tipSHA, refSpec string) bool {
 		if tipSHA == "" {
@@ -2240,14 +2279,19 @@ func verifyCommitPublishedOnRemote(ctx context.Context, workspacePath, expectedO
 		return false
 	}
 	if branchTip != "" && checkTipAncestor(branchTip, wantBranchRef) {
-		return true
+		return true, wantBranchRef
 	}
-	for _, tip := range otherHeadTips {
-		if checkTipAncestor(tip, "") {
-			return true
+	for _, oh := range otherHeads {
+		if checkTipAncestor(oh.sha, oh.ref) {
+			return true, oh.ref
 		}
 	}
-	return false
+	for _, tt := range tagTips {
+		if checkTipAncestor(tt.sha, "") {
+			return true, tt.ref
+		}
+	}
+	return false, ""
 }
 
 // verifyOmittedFilesInHead checks byte-for-byte whether every omitted working-tree path is already

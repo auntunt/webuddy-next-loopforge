@@ -389,12 +389,15 @@ func (h *collabHandlers) recordAcceptance(c *gin.Context) {
 					if checked, present := verifyCommitExistsInBoundLocalRepo(tx, fresh, nonEmptyStr(strings.TrimSpace(v.RepositoryID), strings.TrimSpace(fresh.RepositoryID)), strings.TrimSpace(v.RepoOrigin), strings.TrimSpace(v.HeadCommit)); checked && !present {
 						vCopy := v
 						vCopy.ArtifactCompletenessReason = "unpushed_commit"
+						if len(vCopy.UnretrievableArtifacts) == 0 {
+							vCopy.UnretrievableArtifacts = omittedArtifactPaths(v.Artifacts)
+						}
 						return &deliveryError{
 							status:  422,
 							code:    "artifacts_incomplete",
 							message: formatIncompleteArtifactsMessage(vCopy, "签收"),
 							extra: map[string]any{
-								"missingArtifacts":           v.UnretrievableArtifacts,
+								"missingArtifacts":           vCopy.UnretrievableArtifacts,
 								"artifactsOmittedCount":      v.ArtifactsOmittedCount,
 								"artifactCompletenessReason": "unpushed_commit",
 							},
@@ -822,6 +825,17 @@ func (h *collabHandlers) buildUnifiedDeliverySheet(t domain.CollabTopic, entries
 				}
 			}
 			if v.SourceKind == "loop_verified" {
+				if v.ArtifactsOmittedCount > 0 && v.ArtifactsComplete && v.PatchDownloadURL == "" && v.OmittedFilesCommittedInHead && strings.TrimSpace(v.HeadCommit) != "" {
+					if checked, present := verifyCommitExistsInBoundLocalRepo(h.repo, t, nonEmptyStr(strings.TrimSpace(v.RepositoryID), strings.TrimSpace(t.RepositoryID)), strings.TrimSpace(v.RepoOrigin), strings.TrimSpace(v.HeadCommit)); checked && !present {
+						v.ArtifactsComplete = false
+						v.OmittedFilesPublishedOnRemote = false
+						v.ArtifactCompletenessReason = "unpushed_commit"
+						v.GitFetchHint = ""
+						if len(v.UnretrievableArtifacts) == 0 {
+							v.UnretrievableArtifacts = omittedArtifactPaths(v.Artifacts)
+						}
+					}
+				}
 				v.NextRoundRules = h.nextRoundOrdinaryRules(t, v.DeliveryCandidate)
 			}
 		}
@@ -1322,6 +1336,8 @@ func computeNextGap(s domain.UnifiedDeliverySheet) (string, string) {
 		return "needs_reverify", label + " 须按最新要求重验" + suffix
 	case v.SourceKind == "loop_verified" && !v.EvidenceComplete:
 		return "in_verification", fmt.Sprintf("%s 证据待补齐 · 缺少%s", label, strings.Join(missingLoopEvidence(v.DeliveryCandidate), "、")) + suffix
+	case v.SourceKind == "loop_verified" && v.ArtifactsOmittedCount > 0 && !v.ArtifactsComplete:
+		return "in_verification", fmt.Sprintf("%s 交付文件不完整 · 暂不能复核或签收", label) + suffix
 	case v.CodeReview != nil && v.CodeReview.BlindSpotUnacknowledged > 0:
 		return "in_verification", fmt.Sprintf("%s 存在 %d 处未认领技术盲区 · 待研发人工核查", label, v.CodeReview.BlindSpotUnacknowledged) + suffix
 	case v.NeedsReverify:
@@ -1429,13 +1445,32 @@ func resolveLocalGitRepoPathForCheck(raw string) string {
 	return ""
 }
 
+func omittedArtifactPaths(artifacts []domain.DeliveryArtifact) []string {
+	var out []string
+	for _, a := range artifacts {
+		if a.Change == "patch" || a.Change == "deleted" || strings.TrimSpace(a.URL) != "" {
+			continue
+		}
+		if p := strings.TrimSpace(a.Path); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
 // verifyCommitExistsInBoundLocalRepo performs a read-only check against a locally reachable
-// shared Git repository configured on the project (e.g. local bare repo or mirror). Returns
-// checked=false when the repository is a remote network URL unreachable from the server directly.
+// shared Git repository configured on the project (e.g. local bare repo or mirror) to verify
+// that headCommit is reachable from at least one live branch or tag ref (not merely a dangling
+// object left behind after branch deletion).
 func verifyCommitExistsInBoundLocalRepo(store *repo.Store, t domain.CollabTopic, repoID, repoOrigin, headCommit string) (checked bool, present bool) {
+	checked, present, _ = verifyCommitReachableInBoundLocalRepo(store, t, repoID, repoOrigin, headCommit)
+	return checked, present
+}
+
+func verifyCommitReachableInBoundLocalRepo(store *repo.Store, t domain.CollabTopic, repoID, repoOrigin, headCommit string) (checked bool, present bool, publishedRef string) {
 	headCommit = strings.TrimSpace(headCommit)
 	if headCommit == "" {
-		return false, false
+		return false, false, ""
 	}
 	var candidates []string
 	if store != nil {
@@ -1454,6 +1489,10 @@ func verifyCommitExistsInBoundLocalRepo(store *repo.Store, t domain.CollabTopic,
 	if p := resolveLocalGitRepoPathForCheck(repoOrigin); p != "" {
 		candidates = append(candidates, p)
 	}
+	wantBranchRef := ""
+	if b := strings.TrimSpace(t.BaseBranch); b != "" && b != "HEAD" {
+		wantBranchRef = "refs/heads/" + b
+	}
 	for _, repoDir := range candidates {
 		// Ensure repoDir is actually a git repository (bare or worktree) before checking.
 		isGit := false
@@ -1466,10 +1505,34 @@ func verifyCommitExistsInBoundLocalRepo(store *repo.Store, t domain.CollabTopic,
 			continue
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		cmd := exec.CommandContext(ctx, "git", "-C", repoDir, "cat-file", "-e", headCommit+"^{commit}")
-		err := cmd.Run()
+		cmd := exec.CommandContext(ctx, "git", "-C", repoDir, "for-each-ref", "--format=%(refname)", "--contains", headCommit, "refs/heads", "refs/tags")
+		out, err := cmd.Output()
 		cancel()
-		return true, err == nil
+		if err != nil {
+			return true, false, ""
+		}
+		var firstHead, firstTag string
+		for _, ln := range strings.Split(string(out), "\n") {
+			ref := strings.TrimSpace(ln)
+			if ref == "" {
+				continue
+			}
+			if wantBranchRef != "" && ref == wantBranchRef {
+				return true, true, ref
+			}
+			if strings.HasPrefix(ref, "refs/heads/") && firstHead == "" {
+				firstHead = ref
+			} else if strings.HasPrefix(ref, "refs/tags/") && firstTag == "" {
+				firstTag = ref
+			}
+		}
+		if firstHead != "" {
+			return true, true, firstHead
+		}
+		if firstTag != "" {
+			return true, true, firstTag
+		}
+		return true, false, ""
 	}
-	return false, false
+	return false, false, ""
 }

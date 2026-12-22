@@ -253,12 +253,15 @@ func (h *collabHandlers) recordReview(c *gin.Context) {
 				if checked, present := verifyCommitExistsInBoundLocalRepo(tx, fresh, nonEmptyStr(strings.TrimSpace(cand.RepositoryID), strings.TrimSpace(fresh.RepositoryID)), strings.TrimSpace(cand.RepoOrigin), strings.TrimSpace(cand.HeadCommit)); checked && !present {
 					candCopy := cand
 					candCopy.ArtifactCompletenessReason = "unpushed_commit"
+					if len(candCopy.UnretrievableArtifacts) == 0 {
+						candCopy.UnretrievableArtifacts = omittedArtifactPaths(cand.Artifacts)
+					}
 					return &deliveryError{
 						status:  422,
 						code:    "artifacts_incomplete",
 						message: formatIncompleteArtifactsMessage(candCopy, "复核通过"),
 						extra: map[string]any{
-							"missingArtifacts":           cand.UnretrievableArtifacts,
+							"missingArtifacts":           candCopy.UnretrievableArtifacts,
 							"artifactsOmittedCount":      cand.ArtifactsOmittedCount,
 							"artifactCompletenessReason": "unpushed_commit",
 						},

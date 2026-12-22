@@ -722,7 +722,7 @@
 }
 @media (prefers-reduced-motion: no-preference) {
   .wb-sync svg,
-  .wb-desk:not(.offline) .wb-micro:not(.pause) svg {
+  .wb-desk:not(.offline) .wb-micro.spin svg {
     animation: wb-rotate 3s linear infinite;
   }
 }

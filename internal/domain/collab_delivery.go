@@ -92,6 +92,7 @@ type DeliveryCandidate struct {
 	ArtifactsOmittedCount         int                `json:"artifactsOmittedCount,omitempty"`
 	OmittedFilesCommittedInHead   bool               `json:"omittedFilesCommittedInHead,omitempty"`
 	OmittedFilesPublishedOnRemote bool               `json:"omittedFilesPublishedOnRemote,omitempty"`
+	PublishedRef                  string             `json:"publishedRef,omitempty"`
 	ArtifactCompletenessReason    string             `json:"artifactCompletenessReason,omitempty"`
 	UnretrievableArtifacts        []string           `json:"unretrievableArtifacts,omitempty"`
 	PatchDownloadURL            string             `json:"patchDownloadUrl,omitempty"`

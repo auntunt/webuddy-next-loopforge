@@ -40,16 +40,46 @@ const labels = {
   stopped: '已停止',
 } as const;
 
+function hasPendingCommandNewerThanCandidate(
+  detail?: CollabTopicDetail,
+  kinds: string[] = ['continue', 'start', 'reply'],
+): boolean {
+  const cand = detail?.deliverySheet?.currentCandidate;
+  const hasDeliveredCand = Boolean(cand && detail?.deliverySheet?.deliveryStage !== 'returned');
+  const candRound = cand?.round ?? 0;
+  const candTime = cand?.createdAt ? Date.parse(cand.createdAt) : NaN;
+  const pendingCmds = (detail?.commands ?? []).filter(
+    (c) => (c.status === 'queued' || c.status === 'claimed') && kinds.includes(c.kind),
+  );
+  return pendingCmds.some((c) => {
+    if (c.kind === 'reply') return true;
+    if (!hasDeliveredCand) return true;
+    const cmdRound = c.round ?? c.targetRound ?? 0;
+    if (candRound > 0 && cmdRound > 0) {
+      if (cmdRound > candRound) return true;
+      if (cmdRound < candRound) return false;
+      // Same round: only treat as newer if created strictly after the candidate (e.g. follow-up before round increment).
+      const cmdTime = c.createdAt ? Date.parse(c.createdAt) : NaN;
+      if (Number.isFinite(candTime) && Number.isFinite(cmdTime)) {
+        return cmdTime > candTime;
+      }
+      return false;
+    }
+    if (Number.isFinite(candTime) && c.createdAt) {
+      const cmdTime = Date.parse(c.createdAt);
+      if (Number.isFinite(cmdTime)) return cmdTime > candTime;
+    }
+    return false;
+  });
+}
+
 export function isLoopSupersededByDelivery(
   detail?: CollabTopicDetail,
   loop?: CollabLoopState | null,
 ): boolean {
   if (!loop || !['queued', 'running', 'verifying'].includes(loop.status)) return false;
   const loopRound = loop.round ?? 0;
-  const pendingCmds = (detail?.commands ?? []).filter(
-    (c) => (c.status === 'queued' || c.status === 'claimed') && (c.kind === 'continue' || c.kind === 'start' || c.kind === 'reply'),
-  );
-  if (pendingCmds.length > 0) return false;
+  if (hasPendingCommandNewerThanCandidate(detail, ['continue', 'start', 'reply'])) return false;
   const latestRun = detail?.latestRun;
   const latestRunRound = latestRun?.round ?? 0;
   const latestRunStatus = latestRun?.status || latestRun?.verdict || '';
@@ -98,7 +128,16 @@ export function taskPresentation(
     (c) => c.status === 'queued' || c.status === 'claimed',
   );
   const pendingReply = repliedQuestions.length > 0 || pendingCmds.some((c) => c.kind === 'reply');
-  const pendingContinue = pendingCmds.some((c) => c.kind === 'continue' || c.kind === 'start');
+  const pendingContinue = hasPendingCommandNewerThanCandidate(detail, ['continue', 'start']);
+  const loopSuperseded = isLoopSupersededByDelivery(detail, loop);
+  const deliveredCand = detail?.deliverySheet?.currentCandidate;
+  const ptySupersededByDelivery = Boolean(
+    pty?.state === 'working' &&
+      loopSuperseded &&
+      deliveredCand &&
+      detail?.deliverySheet?.deliveryStage !== 'returned' &&
+      (!deliveredCand.createdAt || !pty.startedAt || Date.parse(pty.startedAt) <= Date.parse(deliveredCand.createdAt)),
+  );
   const latestRunStatus = detail?.latestRun?.status || detail?.latestRun?.verdict || '';
   const formalReview =
     detail?.deliverySheet?.formalReview ??
@@ -141,11 +180,11 @@ export function taskPresentation(
       return latestRunStatus === 'cancelled' ? '已停止' : '没有完成';
     }
     if (
-      pty?.state === 'working' ||
+      (pty?.state === 'working' && !ptySupersededByDelivery) ||
       live === '执行中' ||
       (loop &&
         ['queued', 'running', 'verifying'].includes(loop.status) &&
-        !isLoopSupersededByDelivery(detail, loop))
+        !loopSuperseded)
     ) {
       return '正在做';
     }

@@ -4565,8 +4565,10 @@ type loopEventInput struct {
 	WorktreeID             string                    `json:"worktreeId"`
 	Branch                 string                    `json:"branch"`
 	ExpectedBranch         string                    `json:"expectedBranch"`
-	HeadCommit             string                    `json:"headCommit"`
-	AncestorCommits        []string                  `json:"ancestorCommits"`
+	HeadCommit                    string                    `json:"headCommit"`
+	HeadPublishedOnRemote         bool                      `json:"headPublishedOnRemote"`
+	PublishedRef                  string                    `json:"publishedRef"`
+	AncestorCommits               []string                  `json:"ancestorCommits"`
 	Summary                string                    `json:"summary"`
 	Detail                 string                    `json:"detail"`
 	Error                  string                    `json:"error"`
@@ -4888,15 +4890,81 @@ func (h *collabHandlers) ingestLoopEvent(c *gin.Context) {
 				if deliveryKind == "text_answer" && (contract.HasConstraints() || domain.LooksLikeNoChangesOutput(in.Summary+"\n"+in.Detail)) {
 					deliveryKind = "artifact"
 				}
+				curHead := strings.TrimSpace(in.HeadCommit)
+				publishedRef := strings.TrimSpace(in.PublishedRef)
+				headPublished := in.ArtifactProofChecked && (in.HeadPublishedOnRemote || in.OmittedFilesPublishedOnRemote) && curHead != ""
+				if headPublished {
+					if checked, present, liveRef := verifyCommitReachableInBoundLocalRepo(tx, fresh, nonEmptyStr(strings.TrimSpace(in.RepositoryID), strings.TrimSpace(fresh.RepositoryID)), strings.TrimSpace(in.RepoOrigin), curHead); checked {
+						if !present {
+							headPublished = false
+							publishedRef = ""
+						} else if publishedRef == "" && liveRef != "" {
+							publishedRef = liveRef
+						}
+					}
+				}
+				prevUnresolved := prevActiveCand.ID != "" &&
+					prevActiveCand.SourceKind == "loop_verified" &&
+					prevActiveCand.ArtifactsOmittedCount > 0 &&
+					!prevActiveCand.ArtifactsComplete
+				if !prevUnresolved && prevActiveCand.ID != "" &&
+					prevActiveCand.SourceKind == "loop_verified" &&
+					prevActiveCand.ArtifactsOmittedCount > 0 &&
+					prevActiveCand.PatchDownloadURL == "" &&
+					prevActiveCand.OmittedFilesCommittedInHead &&
+					strings.TrimSpace(prevActiveCand.HeadCommit) != "" {
+					if checked, present := verifyCommitExistsInBoundLocalRepo(tx, fresh, nonEmptyStr(strings.TrimSpace(prevActiveCand.RepositoryID), strings.TrimSpace(fresh.RepositoryID)), strings.TrimSpace(prevActiveCand.RepoOrigin), strings.TrimSpace(prevActiveCand.HeadCommit)); checked && !present {
+						prevUnresolved = true
+					}
+				}
+				var prevMissingPaths []string
+				if prevUnresolved {
+					if len(prevActiveCand.UnretrievableArtifacts) > 0 {
+						prevMissingPaths = appendUniqueFold(nil, prevActiveCand.UnretrievableArtifacts...)
+					} else {
+						prevMissingPaths = appendUniqueFold(nil, omittedArtifactPaths(prevActiveCand.Artifacts)...)
+					}
+				}
+				prevHead := strings.TrimSpace(prevActiveCand.HeadCommit)
+				curDescendsFromPrev := false
+				if prevHead != "" && curHead != "" {
+					if strings.EqualFold(curHead, prevHead) {
+						curDescendsFromPrev = true
+					} else {
+						for _, anc := range in.AncestorCommits {
+							if strings.EqualFold(strings.TrimSpace(anc), prevHead) {
+								curDescendsFromPrev = true
+								break
+							}
+						}
+					}
+				}
+				repairedPriorDelivery := in.ArtifactProofChecked &&
+					prevUnresolved &&
+					prevActiveCand.OmittedFilesCommittedInHead &&
+					headPublished &&
+					curDescendsFromPrev &&
+					!hasNonDeletedFile && !refChanged &&
+					len(missingFiles) == 0 && len(violatingFiles) == 0 && len(deliverableIssues) == 0 &&
+					hasPassedCheck && !hasFailedCheck
+
 				hasArtifact := false
 				if deliveryKind == "text_answer" {
 					hasArtifact = strings.TrimSpace(nonEmptyStr(in.Summary, in.Detail)) != ""
+				} else if repairedPriorDelivery {
+					hasArtifact = true
 				} else {
 					hasArtifact = (refChanged || hasNonDeletedFile) && len(missingFiles) == 0 && len(violatingFiles) == 0 && len(deliverableIssues) == 0 && !(!hasNonDeletedFile && !refChanged && domain.LooksLikeNoChangesOutput(in.Summary))
 				}
 				commitRef := ""
 				if refChanged {
 					commitRef = rawRef
+				} else if repairedPriorDelivery && curHead != "" {
+					if len(curHead) > 8 {
+						commitRef = curHead[:8]
+					} else {
+						commitRef = curHead
+					}
 				} else if hasNonDeletedFile {
 					for _, f := range in.Files {
 						if f.Change != "deleted" && strings.TrimSpace(f.Path) != "" {
@@ -4904,6 +4972,9 @@ func (h *collabHandlers) ingestLoopEvent(c *gin.Context) {
 							break
 						}
 					}
+				}
+				if repairedPriorDelivery && strings.TrimSpace(prevActiveCand.BaselineCommit) != "" {
+					baseRef = strings.TrimSpace(prevActiveCand.BaselineCommit)
 				}
 				evidenceComplete := hasArtifact && hasPassedCheck && !hasFailedCheck
 				verStatus := domain.VerificationUnverified
@@ -4930,12 +5001,17 @@ func (h *collabHandlers) ingestLoopEvent(c *gin.Context) {
 					adoptedDecRev = formalDecisionRevisionAt(entries, run.CreatedAt)
 					hasDecRev = true
 				}
+				candFiles := in.Files
 				artifactsTotal := 0
 				artifactsDownloadable := 0
 				anyFileHasRealMeta := false
 				patchDownloadURL := ""
 				omittedFilePaths := make([]string, 0)
+				inFileByPath := make(map[string]domain.DeliveryArtifact, len(in.Files))
 				for _, af := range in.Files {
+					if p := strings.TrimSpace(af.Path); p != "" && af.Change != "patch" {
+						inFileByPath[p] = af
+					}
 					if af.Change == "patch" {
 						if patchDownloadURL == "" && strings.TrimSpace(af.URL) != "" {
 							patchDownloadURL = strings.TrimSpace(af.URL)
@@ -4956,13 +5032,23 @@ func (h *collabHandlers) ingestLoopEvent(c *gin.Context) {
 					}
 				}
 				artifactsOmitted := max(0, artifactsTotal-artifactsDownloadable)
-				isSyntheticMetaOnly := !in.ArtifactProofChecked && artifactsDownloadable == 0 && len(in.UnretrievableArtifacts) == 0 && !anyFileHasRealMeta && strings.TrimSpace(in.HeadCommit) == ""
+				isSyntheticMetaOnly := !in.ArtifactProofChecked && artifactsDownloadable == 0 && len(in.UnretrievableArtifacts) == 0 && !anyFileHasRealMeta && curHead == ""
 				omittedCommittedInHead := false
 				omittedPublishedOnRemote := false
 				completenessReason := ""
 				artifactsComplete := true
 				var unretrievableArtifacts []string
-				if artifactsOmitted > 0 && patchDownloadURL == "" && !isSyntheticMetaOnly {
+				if repairedPriorDelivery {
+					candFiles = append([]domain.DeliveryArtifact(nil), prevActiveCand.Artifacts...)
+					artifactsTotal = prevActiveCand.ArtifactsTotal
+					artifactsDownloadable = prevActiveCand.ArtifactsDownloadable
+					artifactsOmitted = prevActiveCand.ArtifactsOmittedCount
+					omittedCommittedInHead = true
+					omittedPublishedOnRemote = true
+					artifactsComplete = true
+					completenessReason = ""
+					unretrievableArtifacts = nil
+				} else if artifactsOmitted > 0 && patchDownloadURL == "" && !isSyntheticMetaOnly {
 					if !in.ArtifactProofChecked {
 						// Legacy Companion (pre-f71eff00 / 9360d8bf): never infer completeness from missing proof fields
 						// (covers old-single 0/1 oversized files, old-large45, and old-published45).
@@ -4970,13 +5056,18 @@ func (h *collabHandlers) ingestLoopEvent(c *gin.Context) {
 						completenessReason = "legacy_companion_unverified"
 						unretrievableArtifacts = omittedFilePaths
 					} else {
-						omittedCommittedInHead = in.OmittedFilesCommittedInHead && len(in.UnretrievableArtifacts) == 0 && strings.TrimSpace(in.HeadCommit) != ""
+						omittedCommittedInHead = in.OmittedFilesCommittedInHead && curHead != "" && strings.TrimSpace(in.ArtifactCompletenessReason) != "uncommitted_files"
 						omittedPublishedOnRemote = omittedCommittedInHead && in.OmittedFilesPublishedOnRemote
 						// Server-side defense-in-depth: if the project's bound repo is locally accessible on disk,
-						// independently verify that the delivered full commit object exists in that shared repo.
+						// independently verify that the delivered full commit is reachable from a live branch/tag ref.
 						if omittedPublishedOnRemote {
-							if checked, present := verifyCommitExistsInBoundLocalRepo(tx, fresh, nonEmptyStr(strings.TrimSpace(in.RepositoryID), strings.TrimSpace(fresh.RepositoryID)), strings.TrimSpace(in.RepoOrigin), strings.TrimSpace(in.HeadCommit)); checked && !present {
-								omittedPublishedOnRemote = false
+							if checked, present, liveRef := verifyCommitReachableInBoundLocalRepo(tx, fresh, nonEmptyStr(strings.TrimSpace(in.RepositoryID), strings.TrimSpace(fresh.RepositoryID)), strings.TrimSpace(in.RepoOrigin), curHead); checked {
+								if !present {
+									omittedPublishedOnRemote = false
+									publishedRef = ""
+								} else if publishedRef == "" && liveRef != "" {
+									publishedRef = liveRef
+								}
 							}
 						}
 						if omittedPublishedOnRemote {
@@ -5005,28 +5096,118 @@ func (h *collabHandlers) ingestLoopEvent(c *gin.Context) {
 					completenessReason = nonEmptyStr(strings.TrimSpace(in.ArtifactCompletenessReason), "uncommitted_files")
 					unretrievableArtifacts = append([]string(nil), in.UnretrievableArtifacts...)
 				}
+
+				// P1-1: Carry forward unresolved missing artifacts from the immediately preceding
+				// incomplete candidate so a rework round that only adds a note (e.g. note-stale45)
+				// or does nothing (noop-stale45) CANNOT bypass missing-artifact enforcement!
+				carriedPriorPublished := false
+				if prevUnresolved && !repairedPriorDelivery && len(prevMissingPaths) > 0 {
+					unretSet := make(map[string]bool, len(unretrievableArtifacts))
+					for _, u := range unretrievableArtifacts {
+						unretSet[strings.TrimSpace(u)] = true
+					}
+					var stillMissing []string
+					for _, p := range prevMissingPaths {
+						p = strings.TrimSpace(p)
+						if p == "" {
+							continue
+						}
+						if af, ok := inFileByPath[p]; ok {
+							if af.Change == "deleted" || strings.TrimSpace(af.URL) != "" {
+								continue
+							}
+							if artifactsComplete && !unretSet[p] {
+								continue
+							}
+							stillMissing = append(stillMissing, p)
+							continue
+						}
+						if in.ArtifactProofChecked && prevActiveCand.OmittedFilesCommittedInHead && headPublished && curDescendsFromPrev && !unretSet[p] {
+							continue
+						}
+						stillMissing = append(stillMissing, p)
+					}
+					if len(stillMissing) > 0 {
+						addedMissing := 0
+						for _, p := range stillMissing {
+							if _, inCur := inFileByPath[p]; !inCur {
+								addedMissing++
+							}
+						}
+						artifactsTotal += addedMissing
+						artifactsOmitted += addedMissing
+						artifactsComplete = false
+						omittedPublishedOnRemote = false
+						unretrievableArtifacts = appendUniqueFold(unretrievableArtifacts, stillMissing...)
+						if completenessReason == "" {
+							if !in.ArtifactProofChecked {
+								completenessReason = "legacy_companion_unverified"
+							} else if prevActiveCand.OmittedFilesCommittedInHead && curDescendsFromPrev {
+								omittedCommittedInHead = true
+								completenessReason = "unpushed_commit"
+							} else {
+								completenessReason = nonEmptyStr(prevActiveCand.ArtifactCompletenessReason, "uncommitted_files")
+							}
+						}
+					} else if prevActiveCand.OmittedFilesCommittedInHead && headPublished && curDescendsFromPrev {
+						// Prior missing files are now verified published on the shared remote in curHead
+						// (e.g. upload-stale45: note added AND full history pushed). Record git-retrieval
+						// provenance on V2 so recipients get exact fetch hints and post-delivery branch
+						// withdrawal (withdraw45) is still detected.
+						carriedPriorPublished = true
+						addedPublished := 0
+						for _, p := range prevMissingPaths {
+							if _, inCur := inFileByPath[strings.TrimSpace(p)]; !inCur {
+								addedPublished++
+							}
+						}
+						if addedPublished > 0 {
+							artifactsTotal += addedPublished
+							artifactsOmitted += addedPublished
+						}
+						omittedCommittedInHead = true
+						omittedPublishedOnRemote = true
+					}
+				}
+
 				gitFetchHint := ""
 				if artifactsComplete {
-					fullHead := strings.TrimSpace(in.HeadCommit)
 					b := strings.TrimSpace(in.Branch)
-					if fullHead != "" && b != "" {
-						gitFetchHint = fmt.Sprintf("git fetch origin %s && git checkout %s", b, fullHead)
-					} else if fullHead != "" {
-						gitFetchHint = fmt.Sprintf("git fetch && git checkout %s", fullHead)
-					} else if b != "" {
+					if curHead != "" {
+						if strings.HasPrefix(publishedRef, "refs/tags/") {
+							gitFetchHint = fmt.Sprintf("git fetch origin %s:%s && git checkout %s", publishedRef, publishedRef, curHead)
+						} else if strings.HasPrefix(publishedRef, "refs/heads/") {
+							pubBranch := strings.TrimPrefix(publishedRef, "refs/heads/")
+							gitFetchHint = fmt.Sprintf("git fetch origin %s && git checkout %s", pubBranch, curHead)
+						} else if b != "" && b != "HEAD" {
+							gitFetchHint = fmt.Sprintf("git fetch origin %s && git checkout %s", b, curHead)
+						} else {
+							gitFetchHint = fmt.Sprintf("git fetch && git checkout %s", curHead)
+						}
+					} else if b != "" && b != "HEAD" {
 						gitFetchHint = fmt.Sprintf("git fetch && git checkout %s", b)
 					}
 				}
 				evSummary := nonEmptyStr(in.Summary, "已由后台 Loop 验证完成")
-				if artifactsOmitted > 0 && !isSyntheticMetaOnly {
+				if repairedPriorDelivery {
+					shortHead := curHead
+					if len(shortHead) > 8 {
+						shortHead = shortHead[:8]
+					}
+					evSummary += fmt.Sprintf("（已补推先前提交 %s 至共享仓库，先前未同步的 %d 个文件现已可通过 Git 完整获取）", shortHead, artifactsOmitted)
+				} else if artifactsOmitted > 0 && !isSyntheticMetaOnly {
 					if patchDownloadURL != "" {
 						evSummary += fmt.Sprintf("（验证证据齐全；单独上传 %d/%d 个改动文件，其余 %d 个已随完整变更补丁附带下载）", artifactsDownloadable, artifactsTotal, artifactsOmitted)
 					} else if artifactsComplete && omittedPublishedOnRemote {
-						shortHead := strings.TrimSpace(in.HeadCommit)
+						shortHead := curHead
 						if len(shortHead) > 8 {
 							shortHead = shortHead[:8]
 						}
-						evSummary += fmt.Sprintf("（验证证据齐全；单独上传 %d/%d 个改动文件，其余 %d 个已核对推送至共享仓库提交 %s，可按精确提交通过 Git 获取）", artifactsDownloadable, artifactsTotal, artifactsOmitted, shortHead)
+						if carriedPriorPublished {
+							evSummary += fmt.Sprintf("（验证证据齐全；先前未同步的 %d 个文件已随提交 %s 推送至共享仓库，可按精确提交通过 Git 获取）", artifactsOmitted, shortHead)
+						} else {
+							evSummary += fmt.Sprintf("（验证证据齐全；单独上传 %d/%d 个改动文件，其余 %d 个已核对推送至共享仓库提交 %s，可按精确提交通过 Git 获取）", artifactsDownloadable, artifactsTotal, artifactsOmitted, shortHead)
+						}
 					} else if !artifactsComplete {
 						evSummary += "（" + formatIncompleteArtifactsMessage(domain.DeliveryCandidate{
 							ArtifactsDownloadable:       artifactsDownloadable,
@@ -5035,7 +5216,7 @@ func (h *collabHandlers) ingestLoopEvent(c *gin.Context) {
 							OmittedFilesCommittedInHead: omittedCommittedInHead,
 							ArtifactCompletenessReason:  completenessReason,
 							UnretrievableArtifacts:      unretrievableArtifacts,
-							HeadCommit:                  strings.TrimSpace(in.HeadCommit),
+							HeadCommit:                  curHead,
 						}, "复核或签收") + "）"
 					}
 				}
@@ -5052,7 +5233,7 @@ func (h *collabHandlers) ingestLoopEvent(c *gin.Context) {
 					WorktreeID:                    strings.TrimSpace(in.WorktreeID),
 					Branch:                        strings.TrimSpace(in.Branch),
 					ExpectedBranch:                strings.TrimSpace(in.ExpectedBranch),
-					HeadCommit:                    strings.TrimSpace(in.HeadCommit),
+					HeadCommit:                    curHead,
 					AncestorCommits:               in.AncestorCommits,
 					ContextVersion:                adoptedCV,
 					DecisionRevision:              adoptedDecRev,
@@ -5070,11 +5251,12 @@ func (h *collabHandlers) ingestLoopEvent(c *gin.Context) {
 					ArtifactsOmittedCount:         artifactsOmitted,
 					OmittedFilesCommittedInHead:   omittedCommittedInHead,
 					OmittedFilesPublishedOnRemote: omittedPublishedOnRemote,
+					PublishedRef:                  publishedRef,
 					ArtifactCompletenessReason:    completenessReason,
 					UnretrievableArtifacts:        unretrievableArtifacts,
 					PatchDownloadURL:              patchDownloadURL,
 					GitFetchHint:                  gitFetchHint,
-					Artifacts:                     in.Files,
+					Artifacts:                     candFiles,
 					Checks:                        in.Checks,
 					AppliedRules:                  rulesUsed,
 					VersionLabel:          fmt.Sprintf("V%d", existingCount+1),
@@ -6728,6 +6910,8 @@ func (h *collabHandlers) inbox(c *gin.Context) {
 		EvidenceSummary        string                       `json:"evidenceSummary,omitempty"`
 		LateFeedbackCount      int                          `json:"lateFeedbackCount,omitempty"`
 		PendingLateFeedback    []CollabLateFeedbackItem     `json:"pendingLateFeedback,omitempty"`
+		ArtifactsIncomplete    bool                         `json:"artifactsIncomplete,omitempty"`
+		UnretrievableArtifacts []string                     `json:"unretrievableArtifacts,omitempty"`
 		ProgressPct            int                          `json:"progressPct,omitempty"`
 		NotificationConfigured bool                         `json:"notificationConfigured"`
 	}
@@ -6830,6 +7014,8 @@ func (h *collabHandlers) inbox(c *gin.Context) {
 			item.EvidenceSummary = ws.EvidenceSummary
 			item.LateFeedbackCount = ws.LateFeedbackCount
 			item.PendingLateFeedback = ws.PendingLateFeedback
+			item.ArtifactsIncomplete = ws.ArtifactsIncomplete
+			item.UnretrievableArtifacts = ws.UnretrievableArtifacts
 			item.ProgressPct = ws.ProgressPct
 			if ws.Receipt != nil && ws.Receipt.AcceptedBy != "" {
 				item.AcceptedBy = ws.Receipt.AcceptedBy

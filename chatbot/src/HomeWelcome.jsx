@@ -555,12 +555,16 @@ function HomeWorkCard({
             className="home-work-btn-primary"
             data-home-action="return_rework"
             disabled={isBusy}
-            onClick={() =>
-              onReturnRework(
-                item,
-                trimmedNote || "交付文件不完整，请先推送完整提交或补齐缺失文件后重新交付",
-              )
-            }
+            onClick={() => {
+              const missingPaths = Array.isArray(item.unretrievableArtifacts)
+                ? item.unretrievableArtifacts.filter(Boolean)
+                : [];
+              const verPrefix = item.versionLabel ? `${item.versionLabel} ` : "";
+              const defaultNote = missingPaths.length > 0
+                ? `${verPrefix}交付文件不完整（缺失：${missingPaths.slice(0, 6).join("、")}${missingPaths.length > 6 ? ` 等 ${missingPaths.length} 项` : ""}），请先推送完整提交或补齐缺失文件后重新交付`
+                : `${verPrefix}交付文件不完整，请先推送完整提交或补齐缺失文件后重新交付`;
+              onReturnRework(item, trimmedNote || defaultNote);
+            }}
           >
             {isBusy ? "正在退回…" : "退回补齐"}
           </button>
@@ -644,7 +648,7 @@ function HomeWorkCard({
           )
         ) : null}
 
-        {!canTakeover && !canReview && !canAccept && item.forMe && typeof onOpenView === "function" ? (
+        {!canTakeover && !canReview && !canAccept && !(isArtifactsIncomplete && canReturn && typeof onReturnRework === "function") && item.forMe && typeof onOpenView === "function" ? (
           <button
             type="button"
             className="home-work-btn-primary"

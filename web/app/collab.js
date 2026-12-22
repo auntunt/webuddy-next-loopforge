@@ -3553,7 +3553,8 @@ function collabProgress(d) {
   const roundNo = Math.max(baseRound, queuedContinueNextRound);
   let status = '', headline = '', primaryAction = '', offlineSwitch = false, isQueued = false;
   const candStale = !!candidate && (candidate.stale || candidate.needsReverify);
-  const candIncomplete = candidate?.sourceKind === 'loop_verified' && !candidate?.evidenceComplete;
+  const candArtifactsIncomplete = candidate?.sourceKind === 'loop_verified' && Number(candidate?.artifactsOmittedCount || 0) > 0 && candidate?.artifactsComplete === false;
+  const candIncomplete = (candidate?.sourceKind === 'loop_verified' && !candidate?.evidenceComplete) || candArtifactsIncomplete;
   const pendingReverify = candStale && candidate.latestStage !== 'returned' && (pendingContinueCmd || (isNewerActiveRound && ['queued','queued_for_device','running','verifying'].includes(verdict)));
   const staleOldLabel = collabArtifactFormat(candidate) || candidate?.versionLabel || '旧版成果';
   if (recent && !executorOffline && !runCancelled) {
@@ -3671,10 +3672,12 @@ function collabProgress(d) {
     } else if (pendingContinueCmd.kind === 'continue' || candidate?.latestStage === 'returned') {
       isQueued = true;
       const hasDirtyDoc = collabDirty(docDrafts[d.topic?.id], d.topic);
-      if (hasDirtyDoc) {
+      const hasUnsavedFollowDraft = Boolean(String(followUps[d.topic?.id]?.text || '').trim());
+      if (hasDirtyDoc || hasUnsavedFollowDraft) {
+        const draftLabel = hasDirtyDoc ? '正文有未保存草稿，离开前请先保存' : '补充说明有未保存草稿，离开前请先提交或清空';
         headline = verdict === 'queued_for_device'
-          ? collabWaitDeviceText('返修要求已提交（正文有未保存草稿，离开前请先保存；', targetDeviceName, '恢复后继续）')
-          : collabWaitDeviceText('返修要求已提交（正文有未保存草稿，离开前请先保存；正在等', targetDeviceName, '接收）');
+          ? collabWaitDeviceText(`返修要求已提交（${draftLabel}；`, targetDeviceName, '恢复后继续）')
+          : collabWaitDeviceText(`返修要求已提交（${draftLabel}；正在等`, targetDeviceName, '接收）');
       } else {
         headline = verdict === 'queued_for_device'
           ? collabWaitDeviceText('修改已保存，可以关页（', targetDeviceName, '恢复后继续）')
@@ -3738,6 +3741,10 @@ function collabProgress(d) {
       status = '需要你补充';
       headline = candidate.reverifyReason || `${candidate.versionLabel} 基于旧要求，需按新要求复验`;
       primaryAction = '查看结果';
+    } else if (candArtifactsIncomplete) {
+      status = '处理失败';
+      headline = `${candidate.versionLabel} 交付文件不完整，暂不能复核或签收`;
+      primaryAction = '查看结果';
     } else if (candIncomplete) {
       status = '处理失败';
       headline = `${candidate.versionLabel} 证据待补齐，暂不能验收`;
@@ -3775,6 +3782,9 @@ function collabProgress(d) {
     if (candStale && candidate?.verificationStatus === 'passed') {
       status = '需要你补充';
       headline = candidate.reverifyReason || `${candidate.versionLabel} 基于旧要求，需按新要求复验`;
+    } else if (candArtifactsIncomplete) {
+      status = '处理失败';
+      headline = `${candidate.versionLabel} 交付文件不完整，暂不能复核或签收`;
     } else if (candIncomplete) {
       status = '处理失败';
       headline = `${candidate.versionLabel} 证据待补齐，暂不能验收`;
@@ -3994,7 +4004,8 @@ function collabResultHTML(d, {candidate:c, ai, receipt, questions, accepted, has
       ? (staleByRule ? '旧版本曾通过 · 团队规则已变更' : '旧版本曾通过 · 要求已变更')
       : (staleByRule ? `${verified} · 团队规则已变更` : `${verified} · 要求已变更`))
     : verified;
-  const incomplete = c?.sourceKind === 'loop_verified' && !c?.evidenceComplete;
+  const artifactsIncomplete = c?.sourceKind === 'loop_verified' && Number(c?.artifactsOmittedCount || 0) > 0 && c?.artifactsComplete === false;
+  const incomplete = (c?.sourceKind === 'loop_verified' && !c?.evidenceComplete) || artifactsIncomplete;
   const runActiveNewRound = !!isNewerActiveRound
     || (!!c && Number(c.round || 0) > 0 && Number(d.topic?.activeRound || 0) > Number(c.round))
     || (['queued','queued_for_device','stopping_old_device','stop_unconfirmed','running','verifying'].includes(verdict)
@@ -4033,6 +4044,7 @@ function collabResultHTML(d, {candidate:c, ai, receipt, questions, accepted, has
   else if (notCurrent) acceptLabel = '旧版本不可验收';
   else if (runActiveNewRound) acceptLabel = '新一轮执行中，请等待新版本';
   else if (stale) acceptLabel = staleByRule ? '按新规则复验' : '按新要求复验';
+  else if (artifactsIncomplete) acceptLabel = '交付文件不完整，暂不能签收';
   else if (incomplete) acceptLabel = '证据待补齐';
   else if (notDesignatedSigner) acceptLabel = `待指定签收人（${d.topic?.signerName || topicOwner || '发起人'}）签收`;
   else if (accepted && hasNextStage) acceptLabel = '记录下一环境验收';
@@ -4066,10 +4078,13 @@ function collabResultHTML(d, {candidate:c, ai, receipt, questions, accepted, has
   const lateCount = Number(d.workSummary?.lateFeedbackCount || 0);
   const lateItems = Array.isArray(d.workSummary?.pendingLateFeedback) ? d.workSummary.pendingLateFeedback : [];
   const hasPendingLate = lateCount > 0 && !(accepted && !hasNextStage && d.topic.status === 'resolved') && !returned && !runActiveNewRound;
+  const lateNoticeDesc = showStaleReverifyPrimary
+    ? `这些意见在上一轮修改已开始后提交，且需求已更新。点击下方「${esc(reverifyLabel)}」或提交修改要求后，将一并带入下一轮验证。`
+    : '这些意见在上一轮修改已开始后提交，未被当前版本自动执行。你可以将它们纳入下一轮修改，或明确选择忽略后再签收。';
   const lateNoticeHTML = hasPendingLate
     ? `<div class="ct-late-feedback-notice" data-late-feedback-notice="true">
         <strong>有 ${lateCount} 条补充意见尚未纳入本轮交付</strong>
-        <p class="ct-muted">这些意见在上一轮修改已开始后提交，未被当前版本自动执行。你可以将它们纳入下一轮修改，或明确选择忽略后再签收。</p>
+        <p class="ct-muted">${lateNoticeDesc}</p>
         ${lateItems.length ? `<ul>${lateItems.map(lf => `<li>${lf.authorName ? `<strong>${esc(lf.authorName)}</strong>：` : ''}${esc(lf.body || lf.summary || '')}</li>`).join('')}</ul>` : ''}
       </div>`
     : '';
@@ -4606,23 +4621,43 @@ function collabRenderProgress() {
     const button = e.currentTarget;
     if (button.disabled) return;
     button.disabled = true;
-    const curTopic = collabUI.detail?.topic?.id === t.id ? collabUI.detail.topic : t;
-    const byRule = /规则/.test(String(candidate?.reverifyReason || ''));
-    const feedback = byRule
-      ? '请按最新团队规则重新验证并更新交付。'
-      : '请按最新要求重新验证并更新交付。';
-    const payload = {
-      feedback,
-      candidateId: candidate?.id || '',
-      requestId: collabRequestId(),
-      parentEntryId: candidate?.id || '',
-    };
-    if (curTopic?.updatedAt) payload.expectedUpdatedAt = curTopic.updatedAt;
-    if (Number(curTopic?.contextVersion || 0) > 0) payload.expectedContextVersion = Number(curTopic.contextVersion);
-    const expRound = Number(candidate?.round || curTopic?.activeRound || 0);
-    if (expRound > 0) payload.expectedRound = expRound;
     try {
+      let curDetail = collabUI.detail?.topic?.id === t.id ? collabUI.detail : d;
+      let curTopic = curDetail.topic || t;
+      const byRule = /规则/.test(String(candidate?.reverifyReason || ''));
+      const actionText = byRule ? '按新规则复验' : '按新要求复验';
+      collabFlushDocMarkdown(curTopic);
+      if (collabDirty(docDrafts[t.id], curTopic) || (collabUI.detail?.topic?.id === t.id && collabUI.detail?.remoteConflict)) {
+        const savedOk = await collabSaveBeforeAccept(
+          collabUI.detail?.topic?.id === t.id ? collabUI.detail : {topic: curTopic},
+          {actionLabel: actionText, retryLabel: actionText},
+        );
+        if (!savedOk) return;
+        curDetail = collabUI.detail?.topic?.id === t.id ? collabUI.detail : curDetail;
+        curTopic = curDetail.topic || curTopic;
+      }
+      const extraText = String($('#ctFollow')?.elements?.text?.value || followUps[t.id]?.text || '').trim();
+      const baseFeedback = byRule
+        ? '请按最新团队规则重新验证并更新交付。'
+        : '请按最新要求重新验证并更新交付。';
+      const feedback = extraText ? `${baseFeedback}\n${extraText}` : baseFeedback;
+      const payload = {
+        feedback,
+        candidateId: candidate?.id || '',
+        requestId: collabRequestId(),
+        parentEntryId: candidate?.id || '',
+      };
+      if (curTopic?.updatedAt) payload.expectedUpdatedAt = curTopic.updatedAt;
+      if (Number(curTopic?.contextVersion || 0) > 0) payload.expectedContextVersion = Number(curTopic.contextVersion);
+      const expRound = Number(candidate?.round || curTopic?.activeRound || 0);
+      if (expRound > 0) payload.expectedRound = expRound;
       const res = await collabPost(t.id, '/follow-up', payload);
+      if (followUps[t.id]) {
+        delete followUps[t.id];
+        collabPersist();
+      }
+      if ($('#ctFollow')?.elements?.text) $('#ctFollow').elements.text.value = '';
+      collabIndicators(curTopic);
       fetch('http://127.0.0.1:17390/api/collab/commands/poll', {
         method:'POST', credentials:'omit', redirect:'error', signal:AbortSignal.timeout(1500),
       }).catch(() => null);
@@ -4633,6 +4668,16 @@ function collabRenderProgress() {
       }
       await collabRefreshCards(t.id);
       if (collabUI.detail?.topic?.id === t.id) collabRender();
+    } catch (err) {
+      if (err?.status === 409 && collabUI.detail?.topic?.id === t.id) {
+        if (err?.body?.current) {
+          collabSyncServerTopic(collabUI.detail, err.body.current);
+          collabRenderConflictPanel(collabUI.detail.topic);
+        }
+        toast(err.message || '协作议题已被更新，请核对最新内容后再重新复验', 'warn');
+        return;
+      }
+      throw err;
     } finally {
       if (button.isConnected) button.disabled = false;
     }

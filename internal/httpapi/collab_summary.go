@@ -946,7 +946,9 @@ func (h *collabHandlers) buildCollabWorkSummary(
 		if primaryArt != nil && primaryArt.IsTable && primaryArt.Table != nil {
 			rowHint = fmt.Sprintf(" · %d 笔", primaryArt.Table.TotalRows)
 		}
-		if reviewSummary != nil && reviewSummary.Valid && reviewerName != "" {
+		if artifactsIncomplete {
+			s.Headline = fmt.Sprintf("%s 交付文件不完整，暂不能签收", verLbl)
+		} else if reviewSummary != nil && reviewSummary.Valid && reviewerName != "" {
 			s.Headline = fmt.Sprintf("%s已复核 %s%s", reviewerName, verLbl, rowHint)
 		} else {
 			gapText := sheet.NextGap

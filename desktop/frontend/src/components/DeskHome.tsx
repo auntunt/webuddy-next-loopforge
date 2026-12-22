@@ -371,7 +371,7 @@ export function DeskHome(p: HomeProps) {
         onClick={() => (wait ? p.viewQuestion(l) : p.manage())}
         title={simple([l.topicTitle, desc, label])}
       >
-        <span className={'wb-micro' + (wait ? ' pause' : '')}>
+        <span className={'wb-micro' + (wait ? ' pause' : !confirmed ? ' spin' : '')}>
           {confirmed ? <CheckCheck /> : wait ? <CircleHelp /> : <CircleDashed />}
         </span>
         <span className="wb-text">

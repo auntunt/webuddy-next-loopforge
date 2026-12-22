@@ -363,6 +363,7 @@ export interface CollabCommand {
   status: 'queued' | 'claimed' | 'applied' | 'rejected' | 'superseded';
   targetDeviceId?: string;
   targetRunId?: string;
+  round?: number;
   targetRound?: number;
   questionId?: string;
   candidateId?: string;

@@ -695,3 +695,68 @@ func TestWExamF71eff00OversizedRemotePublishCheck(t *testing.T) {
 		})
 	}
 }
+
+func TestWExam964fdf09PublishedRefOtherBranchAndTag(t *testing.T) {
+	runGitIn := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Tester",
+			"GIT_AUTHOR_EMAIL=tester@example.com",
+			"GIT_COMMITTER_NAME=Tester",
+			"GIT_COMMITTER_EMAIL=tester@example.com",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v in %s failed: %v\n%s", args, dir, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	for _, mode := range []string{"otherbranch45", "tag45_lightweight", "tag45_annotated"} {
+		t.Run(mode, func(t *testing.T) {
+			root := t.TempDir()
+			bareDir := filepath.Join(root, "shared.git")
+			if err := os.MkdirAll(bareDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			runGitIn(bareDir, "init", "--bare", "-q")
+			repoDir := filepath.Join(root, "work")
+			runGitIn(root, "clone", "-q", bareDir, repoDir)
+			if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("init\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			runGitIn(repoDir, "add", ".")
+			runGitIn(repoDir, "commit", "-q", "-m", "base")
+			branch := runGitIn(repoDir, "rev-parse", "--abbrev-ref", "HEAD")
+			runGitIn(repoDir, "push", "-q", "-u", "origin", branch)
+
+			if err := os.WriteFile(filepath.Join(repoDir, "deliver.txt"), []byte("payload-"+mode+"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			runGitIn(repoDir, "add", ".")
+			runGitIn(repoDir, "commit", "-q", "-m", "delivery")
+			liveHead := runGitIn(repoDir, "rev-parse", "HEAD")
+
+			wantRef := ""
+			switch mode {
+			case "otherbranch45":
+				runGitIn(repoDir, "push", "-q", "origin", "HEAD:refs/heads/release-alt")
+				wantRef = "refs/heads/release-alt"
+			case "tag45_lightweight":
+				runGitIn(repoDir, "tag", "deliver-v1")
+				runGitIn(repoDir, "push", "-q", "origin", "refs/tags/deliver-v1")
+				wantRef = "refs/tags/deliver-v1"
+			case "tag45_annotated":
+				runGitIn(repoDir, "tag", "-a", "deliver-ann-v1", "-m", "annotated delivery")
+				runGitIn(repoDir, "push", "-q", "origin", "refs/tags/deliver-ann-v1")
+				wantRef = "refs/tags/deliver-ann-v1"
+			}
+
+			pub, pubRef := verifyCommitPublishedOnRemote(context.Background(), repoDir, bareDir, branch, liveHead)
+			if !pub || pubRef != wantRef {
+				t.Fatalf("[%s] got pub=%v ref=%q want pub=true ref=%q", mode, pub, pubRef, wantRef)
+			}
+		})
+	}
+}

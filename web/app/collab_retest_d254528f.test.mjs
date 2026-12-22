@@ -446,3 +446,94 @@ test('P1-3 & P2 (f71eff00 late78 doc/doc-note/blank): adopt-late saves dirty doc
   await adoptFailBtn.onclick({currentTarget: adoptFailBtn});
   assert.equal(abortedFollowCalls, 0, 'adopt-late must NEVER call /follow-up when saving dirty doc fails');
 });
+
+test('P1-3 & P2 (964fdf09 late78/reverify & conflict & incomplete): [data-reverify] carries #ctFollow note, clears draft, suppresses 可以关页 while draft exists, and hides 可验收 on incomplete artifacts', async () => {
+  let followCalls = [];
+  const env = makeEnv({
+    apiHandler: async (url, opts, body) => {
+      if (url.endsWith('/follow-up')) {
+        followCalls.push(body);
+        return {ok: true, deliveryState: 'waiting_device_ack', deviceOnline: true, targetDeviceName: '设备 A'};
+      }
+      return {};
+    },
+  });
+  const topic = {
+    id: 'ct_reverify_964',
+    projectId: 'proj-wexam',
+    title: '并发合并后复验',
+    status: 'active',
+    docMarkdown: '合并后的正文。',
+    activeRound: 2,
+    signerUserId: 1,
+    signerName: '周悦',
+    contextVersion: 4,
+    updatedAt: '2026-12-22T04:00:00Z',
+  };
+  const candStale = {
+    id: 'dc_v2_stale',
+    versionLabel: 'V2',
+    round: 2,
+    isCurrent: true,
+    stale: true,
+    reverifyReason: '任务正文已更新',
+    verificationStatus: 'passed',
+    evidenceSummary: 'V2 完成',
+    evidenceComplete: true,
+    artifactsComplete: true,
+    sourceKind: 'loop_verified',
+    targetEnv: 'local_sample',
+  };
+  env.hooks.collabUI.detail = {
+    topic,
+    entries: [],
+    sources: [],
+    commands: [],
+    sheet: {currentCandidate: candStale, deliveryStage: 'needs_reverify', decisionRevision: {revisionNumber: 1}},
+    workSummary: {
+      lateFeedbackCount: 1,
+      pendingLateFeedback: [{entryId: 'ce_l1', authorName: '甲', body: '需要增加空表测试。'}],
+    },
+  };
+  // P2: When stale reverify is primary (merged doc), lateNoticeHTML MUST NOT mention hidden "忽略后再签收" button!
+  const staleHtml = env.ctx.collabResultHTML(env.hooks.collabUI.detail, {
+    candidate: candStale, ai: null, receipt: null, questions: [], accepted: false,
+    hasNextStage: false, isNewerActiveRound: false, verdict: 'review', pendingCmds: [],
+  });
+  assert.doesNotMatch(staleHtml, /或明确选择忽略后再签收/, 'P2 REPRODUCED [conflict notice]: stale reverify card must not point to hidden ignore-and-signoff action');
+
+  // P1-3: User typed "调整进度显示。" in #ctFollow, then clicked [data-reverify]
+  env.followText.value = '调整进度显示。';
+  env.hooks.followUps[topic.id] = {text: '调整进度显示。', candidateId: candStale.id, requestId: 'req-rv-1'};
+  // Before clicking, check collabProgress never says 可以关页 while followUps text is unsaved!
+  const progWithFollowDraft = env.ctx.collabProgress({
+    ...env.hooks.collabUI.detail,
+    commands: [{id: 'cmd_1', kind: 'continue', status: 'queued', round: 3, targetDeviceId: 'dev_a'}],
+  });
+  assert.doesNotMatch(progWithFollowDraft.headline, /可以关页/, 'P1-3 REPRODUCED [paired-0]: must not show 可以关页 while #ctFollow has unsaved draft text');
+
+  const resNode = env.getNode('#ctResult');
+  const reverifyBtn = {disabled: false, isConnected: true};
+  resNode.childrenMap.set('[data-reverify]', reverifyBtn);
+  env.ctx.collabRefreshCards = async () => {};
+  env.ctx.collabRender = () => {};
+  env.ctx.collabRenderProgress();
+  await reverifyBtn.onclick({currentTarget: reverifyBtn});
+
+  assert.equal(followCalls.length, 1, 'expected 1 /follow-up call from [data-reverify]');
+  assert.match(followCalls[0].feedback, /调整进度显示。/, 'P1-3 REPRODUCED [reverify]: [data-reverify] dropped #ctFollow note!');
+  assert.equal(env.hooks.followUps[topic.id], undefined, 'reverify must clear followUps draft after submitting it');
+  assert.equal(env.followText.value, '', 'reverify must clear #ctFollow textarea value');
+
+  // P1-2 Detail contradiction: when candidate has artifactsComplete=false, collabProgress must NOT say 可验收!
+  const candInc = {...candStale, id: 'dc_inc', stale: false, artifactsOmittedCount: 5, artifactsComplete: false};
+  const progInc = env.ctx.collabProgress({
+    topic,
+    entries: [],
+    sources: [],
+    commands: [],
+    latestRun: {id: 'run_1', round: 2, status: 'done', verdict: 'done'},
+    sheet: {currentCandidate: candInc, deliveryStage: 'in_verification'},
+  });
+  assert.doesNotMatch(progInc.headline, /可验收/, 'P1-2 REPRODUCED [detail]: incomplete artifacts must never display 可验收');
+});

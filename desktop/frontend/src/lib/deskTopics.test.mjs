@@ -760,3 +760,77 @@ test('WExam P2 (f71eff00 deskok): partitionDeskReviews excludes colleague waitin
   assert.equal(forZhouyue.peerReviews.length, 0);
   assert.equal(forZhouyue.myReviews[0].waitLabel, '待你签收');
 });
+
+test('WExam P2 (964fdf09 ownok): stale same-round claimed command must not keep 正在做 once V1 candidate & waiting_signoff arrive', () => {
+  const topic = {
+    id: 'ct_ownok_964',
+    projectId: 'proj-wexam',
+    slug: 'ownok',
+    title: '断点续学',
+    status: 'active',
+    activeRound: 1,
+    docMarkdown: '实现断点续学',
+    signerName: '林溪',
+    createdAt: '2026-12-22T01:00:00Z',
+    updatedAt: '2026-12-22T01:05:00Z',
+  };
+  const detailV1 = {
+    topic,
+    sources: [],
+    entries: [],
+    // Stale round-1 claimed command still present in snapshot when V1 candidate & waiting_signoff already arrived!
+    commands: [{ id: 'cmd_r1', kind: 'start', status: 'claimed', round: 1 }],
+    latestRun: {
+      id: 'run_ownok',
+      round: 1,
+      status: 'done',
+      verdict: 'review',
+      createdAt: '2026-12-22T01:00:01Z',
+      updatedAt: '2026-12-22T01:00:05Z',
+    },
+    deliverySheet: {
+      topic: { id: topic.id, projectId: topic.projectId, title: topic.title, status: 'active', updatedAt: topic.updatedAt },
+      deliveryStage: 'tech_ready',
+      currentCandidateId: 'dc_ownok_v1',
+      currentCandidate: {
+        id: 'dc_ownok_v1',
+        round: 1,
+        versionLabel: 'V1',
+        commitOrRef: 'abc123',
+        targetEnv: 'local_sample',
+        verificationStatus: 'passed',
+        evidenceComplete: true,
+        createdAt: '2026-12-22T01:00:05Z',
+        isCurrent: true,
+        receipts: [],
+        autoTestRuns: [],
+      },
+      candidates: [],
+      acceptanceReceipts: [],
+      linkedAutoTestRuns: [],
+      nextGap: '',
+      generatedAt: '2026-12-22T01:00:05Z',
+    },
+    workSummary: {
+      state: 'waiting_signoff',
+      stateLabel: '待林溪签收',
+      nextActor: '林溪',
+      signerName: '林溪',
+      round: 1,
+      forMe: true,
+      allowedActions: ['accept_delivery', 'return_rework'],
+    },
+  };
+  const staleLoop = {
+    id: 'loop_ownok',
+    topicId: topic.id,
+    round: 1,
+    attempt: 1,
+    maxAttempts: 3,
+    tool: 'claude',
+    status: 'running',
+    updatedAt: '2026-12-22T01:00:02Z',
+  };
+  const pres = taskPresentation(topic, detailV1, null, undefined, staleLoop);
+  assert.equal(pres.displayLabel, '等你确认', 'P2 REPRODUCED [ownok]: stale round-1 claimed command must not keep 正在做 alongside V1');
+});

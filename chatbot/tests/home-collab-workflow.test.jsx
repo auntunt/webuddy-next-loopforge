@@ -729,12 +729,18 @@ describe("HomeWelcome inline cards", () => {
     expect(verifyDigest).toContain("答完第2题退出");
     expect(verifyDigest).not.toContain("如何验证AI自习室第一关支持断点续学");
 
-    // 3. Incomplete artifacts card must render 1-click "退回补齐" primary button and NO "复核通过"!
+    // 3. Incomplete artifacts card must render EXACTLY ONE 1-click "退回补齐" button (no duplicate detail-open button!) and NO "复核通过"!
     const incCard = document.querySelector('[data-topic-id="ct_incomplete_rev"]');
     expect(incCard?.textContent || "").not.toContain("复核通过");
+    const allReturnBtns = Array.from(incCard?.querySelectorAll("button") || []).filter((b) =>
+      (b.textContent || "").includes("退回补齐"),
+    );
+    expect(allReturnBtns).toHaveLength(1);
     const returnBtn = incCard?.querySelector('button[data-home-action="return_rework"]');
     expect(returnBtn).toBeTruthy();
     expect(returnBtn?.textContent).toContain("退回补齐");
     expect(returnBtn).not.toBeDisabled();
+    await userEvent.click(returnBtn);
+    expect(onReturnRework).toHaveBeenCalledTimes(1);
   });
 });

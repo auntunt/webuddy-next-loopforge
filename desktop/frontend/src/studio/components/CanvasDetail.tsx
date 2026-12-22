@@ -17,7 +17,7 @@ import {
 } from '../client';
 import { displayName, metadata } from '../state/canvas';
 import { deliverySheet } from '../state/deliverySheet';
-import { taskPresentation } from '../state/taskPresentation';
+import { isLoopSupersededByDelivery, taskPresentation } from '../state/taskPresentation';
 import { taskRun } from '../state/taskRun';
 import type { Studio } from '../state/useStudioCanvas';
 import { AgentPill } from './AgentSwitch';
@@ -355,7 +355,10 @@ export function CanvasDetail({
   const meta = metadata(topic);
   const ptySession = s.topicPtySession?.(topic.id);
   const ptyRunning = Boolean(ptySession && ptySession.state !== 'exited');
-  const loopActive = Boolean(loop && ['queued', 'running', 'verifying'].includes(loop.status));
+  const loopSuperseded = isLoopSupersededByDelivery(detail, loop);
+  const loopActive = Boolean(
+    loop && ['queued', 'running', 'verifying'].includes(loop.status) && !loopSuperseded,
+  );
   const resolvedView: 'pty' | 'team' =
     activeView === 'pty' && ptySession
       ? 'pty'
@@ -936,7 +939,7 @@ export function CanvasDetail({
           )}
         </div>
         {loop && (
-          <div data-wb="loop-strip" data-status={loop.status}>
+          <div data-wb="loop-strip" data-status={loopSuperseded ? 'done' : loop.status}>
             <div data-wb="loop-head">
               <strong>
                 后台持续推进 · {toolDisplayName(loop.tool)} · 第 {loop.attempt}/{loop.maxAttempts}{' '}
