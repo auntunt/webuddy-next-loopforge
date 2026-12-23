@@ -254,11 +254,23 @@ func TestDesktopP03PositiveControlBusinessClarificationRoutesToYimo(t *testing.T
 	_ = json.Unmarshal(rawWR, &wr)
 	topicID := wr.Topic.ID
 
-	h.call(h.cookieA, http.MethodPost, "/api/collab/topics/"+topicID+"/accept-takeover", map[string]any{
+	_, rawAccept := h.call(h.cookieA, http.MethodPost, "/api/collab/topics/"+topicID+"/accept-takeover", map[string]any{
 		"requestId": "at-biz-1",
 		"deviceId":  "dev-linxi",
 		"tool":      "codex",
 	}, http.StatusCreated)
+	var acceptResp struct {
+		Command struct {
+			ID string `json:"id"`
+		} `json:"command"`
+	}
+	_ = json.Unmarshal(rawAccept, &acceptResp)
+	if acceptResp.Command.ID != "" {
+		h.call(h.cookieA, http.MethodPost, "/api/collab/commands/"+acceptResp.Command.ID+"/ack", map[string]any{
+			"deviceId": "dev-linxi",
+			"status":   "applied",
+		}, http.StatusOK)
+	}
 
 	// Genuine business clarification question -> routes to Yimo!
 	h.call(h.cookieA, http.MethodPost, "/api/collab/topics/"+topicID+"/loop-events", map[string]any{
@@ -280,14 +292,27 @@ func TestDesktopP03PositiveControlBusinessClarificationRoutesToYimo(t *testing.T
 	_, rawYimo := h.call(h.cookieB, http.MethodGet, "/api/collab/topics/"+topicID, nil, http.StatusOK)
 	var yimoView struct {
 		WorkSummary struct {
-			State     string `json:"state"`
-			ForMe     bool   `json:"forMe"`
-			NextActor string `json:"nextActor"`
+			State           string `json:"state"`
+			ForMe           bool   `json:"forMe"`
+			NextActor       string `json:"nextActor"`
+			ExecutionTarget *struct {
+				ToolInitialized    bool   `json:"toolInitialized"`
+				ModelRunning       bool   `json:"modelRunning"`
+				DispatchStage      string `json:"dispatchStage"`
+				DispatchStageLabel string `json:"dispatchStageLabel"`
+			} `json:"executionTarget"`
 		} `json:"workSummary"`
 	}
 	_ = json.Unmarshal(rawYimo, &yimoView)
 	if yimoView.WorkSummary.State != "needs_reply" || !yimoView.WorkSummary.ForMe {
 		t.Fatalf("genuine business decision must route to Yimo with forMe=true, got %+v", yimoView.WorkSummary)
+	}
+	if yimoView.WorkSummary.ExecutionTarget == nil ||
+		!yimoView.WorkSummary.ExecutionTarget.ToolInitialized ||
+		yimoView.WorkSummary.ExecutionTarget.ModelRunning ||
+		yimoView.WorkSummary.ExecutionTarget.DispatchStage != "waiting_human" ||
+		yimoView.WorkSummary.ExecutionTarget.DispatchStageLabel != "待确认" {
+		t.Fatalf("waiting_human must expose executionTarget dispatchStage=waiting_human/待确认 & toolInitialized=true, got %+v", yimoView.WorkSummary.ExecutionTarget)
 	}
 
 	// Yimo replies cleanly -> queues ONE reply command.
