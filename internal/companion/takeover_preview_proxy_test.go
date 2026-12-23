@@ -179,6 +179,148 @@ func TestTakeoverAndPreviewCompanionProxy_RoundtripAndZeroBearerLeak(t *testing.
 	}
 }
 
+func TestTakeoverPreviewCompanionProxy_NativeRedirectAndSessionPathZeroBearerLeak(t *testing.T) {
+	var mu sync.Mutex
+	seenAuthHeaders := map[string]string{}
+	seenMethods := []string{}
+	var mockServerURL string
+
+	mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seenAuthHeaders[r.Method+" "+r.URL.Path] = r.Header.Get("Authorization")
+		seenMethods = append(seenMethods, r.Method+" "+r.URL.Path)
+		mu.Unlock()
+
+		// Echo CORS header like Webuddy server does to verify Companion deduplicates Access-Control-Allow-Origin.
+		if orig := r.Header.Get("Origin"); orig != "" {
+			w.Header().Set("Access-Control-Allow-Origin", orig)
+			w.Header().Set("Vary", "Origin")
+		}
+
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/app-preview/_cand/cand-v1/_auth":
+			// Simulate server returning a server-rooted absolute 302 Location to verify Companion rewrites it
+			// back to a path-rooted relative Location so the iframe stays on Companion's loopback origin!
+			w.Header().Set("Content-Security-Policy", "default-src 'self'; object-src 'none'; frame-ancestors 'self' wails://wails http://127.0.0.1:*")
+			w.Header().Set("Location", mockServerURL+"/app-preview/_s/ephemeral-sid-99/login?tab=1")
+			w.WriteHeader(http.StatusFound)
+
+		case r.Method == http.MethodGet && r.URL.Path == "/app-preview/_s/ephemeral-sid-99/login":
+			w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; object-src 'none'; frame-ancestors 'self' wails://wails http://127.0.0.1:*")
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write([]byte(`<!doctype html><html><head><script defer src="/app-preview/_s/ephemeral-sid-99/js/login.js"></script></head><body><script>document.addEventListener('DOMContentLoaded',()=>console.log('ready'));</script>native-wexam-login</body></html>`))
+
+		case r.Method == http.MethodPost && r.URL.Path == "/app-preview/_s/ephemeral-sid-99/api/login":
+			w.Header().Set("Location", "/app-preview/_s/ephemeral-sid-99/exam")
+			w.WriteHeader(http.StatusFound)
+
+		case (r.Method == http.MethodPut || r.Method == http.MethodPatch || r.Method == http.MethodDelete) && r.URL.Path == "/app-preview/_s/ephemeral-sid-99/api/draft":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true,"method":"` + r.Method + `"}`))
+
+		case r.Method == http.MethodGet && r.URL.Path == "/app-preview/_s/revoked-sid/exam":
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusGone)
+			_, _ = w.Write([]byte(`{"ok":false,"error":"session reset"}`))
+
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockServer.Close()
+	mockServerURL = mockServer.URL
+
+	home := t.TempDir()
+	t.Setenv("WEBUDDY_COMPANION_HOME", home)
+	t.Setenv("WEBUDDY_COMPANION_DISABLE_KEYRING", "1")
+	cfg := DefaultConfig()
+	cfg.ServerURL = mockServer.URL
+	cfg.APIToken = "companion-secret-bearer-token-must-never-leak"
+	cfg.WorktreeRoot = filepath.Join(home, "worktrees")
+	cfg.RepoCacheRoot = filepath.Join(home, "repos")
+	svc, err := NewService(cfg)
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	handler := NewServer(svc)
+
+	doReq := func(method, path string, body string, headers map[string]string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, "http://127.0.0.1:17390"+path, strings.NewReader(body))
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		return w
+	}
+
+	// 1. /_cand/:cid/_auth?code=... returns 302 and Companion rewrites server-rooted Location -> relative /app-preview/_s/...
+	wAuth := doReq(http.MethodGet, "/app-preview/_cand/cand-v1/_auth?code=one-time-xyz", "", map[string]string{
+		"Authorization": "Bearer incoming-must-be-stripped",
+	})
+	if wAuth.Code != http.StatusFound {
+		t.Fatalf("expected 302 from Companion _auth proxy, got %d %s", wAuth.Code, wAuth.Body.String())
+	}
+	gotLoc := wAuth.Header().Get("Location")
+	if gotLoc != "/app-preview/_s/ephemeral-sid-99/login?tab=1" {
+		t.Fatalf("expected Companion to rewrite server-rooted Location to relative path, got %q", gotLoc)
+	}
+	if strings.Contains(wAuth.Body.String(), "document.write") || strings.Contains(wAuth.Body.String(), "document.open") {
+		t.Fatalf("_auth redirect must not contain document.write")
+	}
+
+	// 2. Follow Location natively on Companion's /app-preview/_s/*path -> serves native HTML with <script defer> & DOMContentLoaded!
+	wPage := doReq(http.MethodGet, gotLoc, "", map[string]string{
+		"Authorization": "Bearer incoming-must-be-stripped-2",
+		"Origin":        "http://127.0.0.1:17390",
+	})
+	if wPage.Code != http.StatusOK || !strings.Contains(wPage.Body.String(), `<script defer src="/app-preview/_s/ephemeral-sid-99/js/login.js">`) || !strings.Contains(wPage.Body.String(), "DOMContentLoaded") {
+		t.Fatalf("GET %s via Companion proxy failed: %d %s", gotLoc, wPage.Code, wPage.Body.String())
+	}
+	if aca := wPage.Header().Values("Access-Control-Allow-Origin"); len(aca) != 1 || aca[0] != "http://127.0.0.1:17390" {
+		t.Fatalf("expected single deduplicated Access-Control-Allow-Origin header, got %v", aca)
+	}
+	if !strings.Contains(wPage.Header().Get("Content-Security-Policy"), "wails://wails") {
+		t.Fatalf("CSP lost frame-ancestors through Companion proxy: %q", wPage.Header().Get("Content-Security-Policy"))
+	}
+
+	// 3. POST redirect + PUT/PATCH/DELETE on /app-preview/_s/*path with zero Bearer leak!
+	wPost := doReq(http.MethodPost, "/app-preview/_s/ephemeral-sid-99/api/login", `{"user":"yimo"}`, map[string]string{
+		"Authorization": "Bearer must-not-leak",
+		"Origin":        "http://127.0.0.1:17390",
+	})
+	if wPost.Code != http.StatusFound || wPost.Header().Get("Location") != "/app-preview/_s/ephemeral-sid-99/exam" {
+		t.Fatalf("POST /app-preview/_s/.../api/login failed: %d loc=%q", wPost.Code, wPost.Header().Get("Location"))
+	}
+	for _, m := range []string{http.MethodPut, http.MethodPatch, http.MethodDelete} {
+		wMut := doReq(m, "/app-preview/_s/ephemeral-sid-99/api/draft", `{"answer":"ok"}`, map[string]string{
+			"Authorization": "Bearer must-not-leak-" + m,
+			"Origin":        "wails://wails",
+		})
+		if wMut.Code != http.StatusOK {
+			t.Fatalf("%s /app-preview/_s/.../api/draft failed: %d %s", m, wMut.Code, wMut.Body.String())
+		}
+	}
+
+	// 4. Revoked/expired 410 status propagates cleanly through Companion proxy.
+	wGone := doReq(http.MethodGet, "/app-preview/_s/revoked-sid/exam", "", nil)
+	if wGone.Code != http.StatusGone {
+		t.Fatalf("expected 410 propagated for revoked _s sid, got %d", wGone.Code)
+	}
+
+	// 5. CRITICAL security invariant: ZERO Authorization headers EVER reached upstream on ANY preview route!
+	mu.Lock()
+	defer mu.Unlock()
+	for route, authHdr := range seenAuthHeaders {
+		if authHdr != "" {
+			t.Fatalf("CRITICAL: Companion leaked Authorization header %q on preview route %s", authHdr, route)
+		}
+	}
+}
+
 func TestAutoFreezeAndLocalTakeoverEndpoint_EndToEndAndNegativeControl(t *testing.T) {
 	ctx := context.Background()
 	_, dutyRepo, localRepo, baselineSHA := setupTwoDeviceRepos(t, "vnet")

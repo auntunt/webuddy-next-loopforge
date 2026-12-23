@@ -105,7 +105,9 @@ func cors() gin.HandlerFunc {
 		origin := c.GetHeader("Origin")
 		if origin != "" {
 			u, err := url.Parse(origin)
-			isCandPreview := strings.HasPrefix(c.Request.URL.Path, "/app-preview/_cand/")
+			isCandPreview := strings.HasPrefix(c.Request.URL.Path, "/app-preview/_cand/") ||
+				strings.HasPrefix(c.Request.URL.Path, "/app-preview/_s/") ||
+				c.Request.URL.Path == "/app-preview/_s"
 			allowed := err == nil && strings.EqualFold(u.Host, c.Request.Host)
 			if !allowed && isCandPreview {
 				allowed = isAuthorizedPreviewOrigin(origin, c.Request.Host)
@@ -119,10 +121,11 @@ func cors() gin.HandlerFunc {
 			c.Header("Access-Control-Allow-Origin", origin)
 			if isCandPreview {
 				c.Header("Access-Control-Allow-Headers", "Content-Type, X-Webuddy-Preview-Session")
+				c.Header("Access-Control-Allow-Methods", "GET,HEAD,PUT,PATCH,POST,DELETE,OPTIONS")
 			} else {
 				c.Header("Access-Control-Allow-Headers", "Content-Type")
+				c.Header("Access-Control-Allow-Methods", "GET,PUT,POST,DELETE,OPTIONS")
 			}
-			c.Header("Access-Control-Allow-Methods", "GET,PUT,POST,DELETE,OPTIONS")
 		}
 		if c.Request.Method == http.MethodOptions {
 			c.Writer.WriteHeader(204)

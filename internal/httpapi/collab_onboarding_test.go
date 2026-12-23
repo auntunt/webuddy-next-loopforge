@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -573,5 +574,106 @@ func TestStartPageReusesDeployDesktopAndWebuddyProtocol(t *testing.T) {
 	}
 	if !strings.HasPrefix(jResp.TopicDeepLink, "webuddy://topic?") {
 		t.Fatalf("expected read-only topic deep link, got %q", jResp.TopicDeepLink)
+	}
+}
+
+func TestStartPageBusinessCopyAndPairingCodeFallback(t *testing.T) {
+	env := setupOnboardingTestEnv(t)
+
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "Webuddy-Companion-macOS-arm64.zip"), []byte("PK\x03\x04mac"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("WEBUDDY_DESKTOP_DIR", dir)
+
+	// Logged-in user visits /start with topicId.
+	req := httptest.NewRequest(http.MethodGet, "/start?topicId=ct_demo_2&projectId=proj-wexam", nil)
+	req.Host = "127.0.0.1:18080"
+	req.Header.Set("Accept", "text/html")
+	req.AddCookie(env.adminCookie)
+	rec := httptest.NewRecorder()
+	env.router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /start (authed) failed: %d %s", rec.Code, rec.Body.String())
+	}
+	htmlBody := rec.Body.String()
+
+	// Strip <style>, <script>, and HTML tags to audit ONLY visible first-screen prose!
+	stripStyleRe := regexp.MustCompile(`(?is)<style\b[^>]*>.*?</style>`)
+	stripScriptRe := regexp.MustCompile(`(?is)<script\b[^>]*>.*?</script>`)
+	stripTagRe := regexp.MustCompile(`<[^>]+>`)
+	visibleText := stripTagRe.ReplaceAllString(stripScriptRe.ReplaceAllString(stripStyleRe.ReplaceAllString(htmlBody, " "), " "), " ")
+
+	// 1. Visible prose MUST show plain business Chinese 3-step copy & pairing-code fallback UI.
+	for _, want := range []string{
+		"① 下载并安装 Webuddy 桌面端",
+		"② 一键打开或输入配对码加入团队",
+		"③ 在桌面窗口直接发起与验收需求",
+		"一键打开桌面端并加入团队",
+		"复制配对码",
+		"连接团队",
+		"下载安装包",
+	} {
+		if !strings.Contains(visibleText, want) {
+			t.Fatalf("visible /start text missing business copy %q", want)
+		}
+	}
+
+	// 2. Visible prose MUST NOT expose raw /deploy/desktop, webuddy://, or technical protocol jargon!
+	for _, forbidden := range []string{
+		"/deploy/desktop",
+		"webuddy://",
+		"API Token",
+		"协议",
+		"afp_",
+	} {
+		if strings.Contains(visibleText, forbidden) {
+			t.Fatalf("visible /start prose leaked technical jargon/secret %q", forbidden)
+		}
+	}
+
+	// 3. Download buttons MUST still link to /deploy/desktop/... under clean button labels,
+	//    and pairing fallback container elements must be present in DOM.
+	for _, wantDOM := range []string{
+		`href="/deploy/desktop/Webuddy-Companion-macOS-arm64.zip"`,
+		`href="/deploy/desktop"`,
+		`id="wbPairBtn"`,
+		`id="wbPairFallback"`,
+		`id="wbPairCodeText"`,
+		`id="wbCopyPairCodeBtn"`,
+		`id="wbShowPairCodeBtn"`,
+	} {
+		if !strings.Contains(htmlBody, wantDOM) {
+			t.Fatalf("/start HTML missing required DOM element/link %q", wantDOM)
+		}
+	}
+
+	// 4. /start.js must display the short-lived pairing code from POST /api/onboarding/pair-codes
+	//    on desktop launch fallback and wire one-click copy + input preservation without protocol jargon.
+	jsRec := httptest.NewRecorder()
+	env.router.ServeHTTP(jsRec, httptest.NewRequest(http.MethodGet, "/start.js", nil))
+	if jsRec.Code != http.StatusOK {
+		t.Fatalf("GET /start.js failed: %d", jsRec.Code)
+	}
+	jsBody := jsRec.Body.String()
+	for _, wantJS := range []string{
+		"/api/onboarding/pair-codes",
+		"res.data.code",
+		"showPairCodeFallback",
+		"wbCopyPairCodeBtn",
+		"wbPairFallback",
+		"wbPairCodeText",
+		"复制配对码",
+		"连接团队",
+		"您的输入已保留",
+		"navigator.clipboard",
+		"execCommand('copy')",
+	} {
+		if !strings.Contains(jsBody, wantJS) {
+			t.Fatalf("/start.js missing pairing-code fallback logic %q", wantJS)
+		}
+	}
+	if strings.Contains(jsBody, "注册 webuddy:// 协议") {
+		t.Fatalf("/start.js still contains raw protocol jargon in user-facing fallback message")
 	}
 }

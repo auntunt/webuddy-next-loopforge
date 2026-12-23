@@ -50,6 +50,7 @@ func (s *Service) registerTakeoverPreviewProxyRoutes(r *gin.Engine) {
 
 	// Isolated candidate preview iframe reverse proxy (NEVER injects Companion Bearer token!).
 	r.Any("/app-preview/_cand/*path", s.proxyCandidatePreviewFrame)
+	r.Any("/app-preview/_s/*path", s.proxyCandidatePreviewFrame)
 }
 
 func (s *Service) companionServerHTTPRequest(ctx context.Context, method, path string, body []byte, contentType string) ([]byte, int, http.Header, error) {
@@ -554,9 +555,68 @@ func (s *Service) proxyAuthedServerRequest(c *gin.Context) {
 	_, _ = io.Copy(c.Writer, io.LimitReader(resp.Body, 64<<20))
 }
 
-// proxyCandidatePreviewFrame reverse-proxies /app-preview/_cand/*path to cfg.ServerURL
-// WITHOUT injecting Companion's Authorization: Bearer token, while preserving
-// X-Webuddy-Preview-Session, Origin, Referer, Cookie, Set-Cookie, and Content-Security-Policy.
+// rewriteCompanionPreviewRedirectLocation converts absolute or server-rooted redirect
+// Location headers pointing back at cfg.ServerURL into path-rooted relative URLs
+// (e.g. /app-preview/_s/<sid>/...) so the preview iframe stays on Companion's loopback origin.
+func rewriteCompanionPreviewRedirectLocation(loc string, target *url.URL) (string, bool) {
+	loc = strings.TrimSpace(loc)
+	if loc == "" || target == nil || target.Host == "" {
+		return "", false
+	}
+	basePath := strings.TrimRight(target.Path, "/")
+	stripBasePath := func(p string) string {
+		if basePath != "" && strings.HasPrefix(p, basePath+"/app-preview/") {
+			return strings.TrimPrefix(p, basePath)
+		}
+		return p
+	}
+	if strings.HasPrefix(loc, "//") {
+		if lu, err := url.Parse("http:" + loc); err == nil && strings.EqualFold(lu.Host, target.Host) {
+			out := stripBasePath(lu.Path)
+			if out == "" {
+				out = "/"
+			}
+			if lu.RawQuery != "" {
+				out += "?" + lu.RawQuery
+			}
+			if lu.Fragment != "" {
+				out += "#" + lu.Fragment
+			}
+			return out, true
+		}
+		return "", false
+	}
+	if strings.HasPrefix(loc, "/") {
+		if basePath != "" && strings.HasPrefix(loc, basePath+"/app-preview/") {
+			return strings.TrimPrefix(loc, basePath), true
+		}
+		return "", false
+	}
+	lu, err := url.Parse(loc)
+	if err != nil || !lu.IsAbs() || !strings.EqualFold(lu.Host, target.Host) {
+		return "", false
+	}
+	out := stripBasePath(lu.Path)
+	if out == "" {
+		out = "/"
+	}
+	if !strings.HasPrefix(out, "/") {
+		out = "/" + out
+	}
+	if lu.RawQuery != "" {
+		out += "?" + lu.RawQuery
+	}
+	if lu.Fragment != "" {
+		out += "#" + lu.Fragment
+	}
+	return out, true
+}
+
+// proxyCandidatePreviewFrame reverse-proxies /app-preview/_cand/*path and
+// /app-preview/_s/*path to cfg.ServerURL WITHOUT injecting Companion's
+// Authorization: Bearer token, while preserving Origin, Referer, Cookie,
+// Set-Cookie, Content-Security-Policy, and rewriting server-rooted 302
+// Location redirects so the iframe stays on the Companion loopback origin.
 func (s *Service) proxyCandidatePreviewFrame(c *gin.Context) {
 	cfg := s.Config()
 	base := strings.TrimRight(strings.TrimSpace(cfg.ServerURL), "/")
@@ -577,6 +637,26 @@ func (s *Service) proxyCandidatePreviewFrame(c *gin.Context) {
 		r.Host = target.Host
 		// CRITICAL: NEVER forward or inject Companion's Bearer token into the preview iframe proxy!
 		r.Header.Del("Authorization")
+	}
+	proxy.ModifyResponse = func(resp *http.Response) error {
+		if loc := resp.Header.Get("Location"); loc != "" {
+			if rewritten, ok := rewriteCompanionPreviewRedirectLocation(loc, target); ok {
+				resp.Header.Set("Location", rewritten)
+			}
+		}
+		// Avoid duplicate CORS headers when Companion's loopbackOriginGuard and the
+		// upstream server both emit Access-Control-Allow-* headers.
+		for _, hdr := range []string{
+			"Access-Control-Allow-Origin",
+			"Access-Control-Allow-Methods",
+			"Access-Control-Allow-Headers",
+			"Vary",
+		} {
+			if resp.Header.Get(hdr) != "" && c.Writer.Header().Get(hdr) != "" {
+				c.Writer.Header().Del(hdr)
+			}
+		}
+		return nil
 	}
 	proxy.ErrorHandler = func(w http.ResponseWriter, _ *http.Request, perr error) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")

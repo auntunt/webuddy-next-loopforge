@@ -474,19 +474,34 @@ func (h *webuddyEnvHandlers) previewStop(c *gin.Context) {
 }
 
 var htmlRootAttrRe = regexp.MustCompile(`(?i)(\b(?:href|src|action)\s*=\s*["'])(/(?:[^/"'][^"']*)?["'])`)
+var headOpenTagRe = regexp.MustCompile(`(?i)<head\b[^>]*>`)
 var jsRootNavRe = regexp.MustCompile("(\\b(?:window\\.)?location(?:\\.href\\s*=|\\s*=|\\.(?:replace|assign)\\s*\\()\\s*[\"'`])(/(?:[^/\"'`][^\"'`]*)?[\"'`])")
+var jsFetchRootRe = regexp.MustCompile("((?:^|[^.\\w$])(?:window\\.)?fetch\\s*\\(\\s*[\"'`])(/(?:[^/\"'`][^\"'`]*)?[\"'`])")
+var jsXHROpenRootRe = regexp.MustCompile("(\\.open\\s*\\(\\s*[\"'`][A-Za-z]+[\"'`]\\s*,\\s*[\"'`])(/(?:[^/\"'`][^\"'`]*)?[\"'`])")
+var jsModuleFromRootRe = regexp.MustCompile(`(\b(?:import|export)\b[^;\n]*?\bfrom\s*["'])(/(?:[^/"'][^"']*)?["'])`)
+var jsDynamicImportRootRe = regexp.MustCompile("((?:^|[^.\\w$])import\\s*\\(\\s*[\"'`])(/(?:[^/\"'`][^\"'`]*)?[\"'`])")
+var jsSideEffectImportRootRe = regexp.MustCompile("((?:^|[;\\n\\r{}])\\s*import\\s*[\"'`])(/(?:[^/\"'`][^\"'`]*)?[\"'`])")
 
-func rewriteJSRootNav(src, prefix string) string {
-	out := jsRootNavRe.ReplaceAllStringFunc(src, func(m string) string {
-		sub := jsRootNavRe.FindStringSubmatch(m)
+func rewriteRootMatch(re *regexp.Regexp, src, prefix string) string {
+	return re.ReplaceAllStringFunc(src, func(m string) string {
+		sub := re.FindStringSubmatch(m)
 		if len(sub) != 3 {
 			return m
 		}
-		if strings.HasPrefix(sub[2], prefix+"/") {
+		if strings.HasPrefix(sub[2], prefix+"/") || sub[2] == prefix+`"` || sub[2] == prefix+`'` || sub[2] == prefix+"`" {
 			return m
 		}
 		return sub[1] + prefix + sub[2]
 	})
+}
+
+func rewriteJSRootNav(src, prefix string) string {
+	out := rewriteRootMatch(jsRootNavRe, src, prefix)
+	out = rewriteRootMatch(jsFetchRootRe, out, prefix)
+	out = rewriteRootMatch(jsXHROpenRootRe, out, prefix)
+	out = rewriteRootMatch(jsModuleFromRootRe, out, prefix)
+	out = rewriteRootMatch(jsDynamicImportRootRe, out, prefix)
+	out = rewriteRootMatch(jsSideEffectImportRootRe, out, prefix)
 	return rewriteDynamicLocationCalls(out, prefix)
 }
 
@@ -582,6 +597,10 @@ func (h *webuddyEnvHandlers) previewProxy(c *gin.Context) {
 	pid := strings.TrimSpace(c.Param("projectId"))
 	if pid == "_cand" {
 		h.candidatePreviewProxy(c)
+		return
+	}
+	if pid == "_s" {
+		h.ephemeralSessionPreviewProxy(c)
 		return
 	}
 	if authRequired() {
@@ -852,16 +871,18 @@ type previewAuthCode struct {
 }
 
 type candidatePreviewSession struct {
-	SessionID       string
-	UserID          int64
-	UserName        string
-	CandidateID     string
-	ProjectID       string
-	TopicID         string
-	ExpiresAt       time.Time
-	mu              sync.Mutex
-	upstreamCookies map[string]*http.Cookie // server-side upstream jar (e.g. exam_session, exam_session.sig)
-	resetCount      int
+	SessionID          string
+	UserID             int64
+	UserName           string
+	CandidateID        string
+	ProjectID          string
+	TopicID            string
+	ExpiresAt          time.Time
+	revoked            bool // invalidated by explicit reset/revocation (blocks both _s and _cand)
+	revokedPathSession bool // invalidated for /app-preview/_s/<sid> path access
+	mu                 sync.Mutex
+	upstreamCookies    map[string]*http.Cookie // server-side upstream jar (e.g. exam_session, exam_session.sig)
+	resetCount         int
 }
 
 func (s *candidatePreviewSession) storeUpstreamCookies(cookies []*http.Cookie) {
@@ -1194,7 +1215,7 @@ func (m *candidatePreviewManager) lookupSession(candidateID, sid string) (*candi
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	sess, ok := m.sessions[sid]
-	if !ok || sess == nil {
+	if !ok || sess == nil || sess.revoked {
 		return nil, false
 	}
 	if sess.CandidateID != candidateID || time.Now().After(sess.ExpiresAt) {
@@ -1208,12 +1229,39 @@ func (m *candidatePreviewManager) lookupSession(candidateID, sid string) (*candi
 	return sess, true
 }
 
-func (m *candidatePreviewManager) resetUserCandidate(candidateID string, userID int64) (int, string, error) {
+func (m *candidatePreviewManager) lookupSessionByID(sid string) (*candidatePreviewSession, string) {
+	sid = strings.TrimSpace(sid)
+	if sid == "" {
+		return nil, "missing"
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	sess, ok := m.sessions[sid]
+	if !ok || sess == nil {
+		return nil, "missing"
+	}
+	if sess.revoked || sess.revokedPathSession {
+		return nil, "revoked"
+	}
+	if time.Now().After(sess.ExpiresAt) {
+		delete(m.sessions, sid)
+		return nil, "expired"
+	}
+	// Slide short-lived expiry while actively operated.
+	sess.ExpiresAt = time.Now().Add(previewSessionTTL)
+	return sess, ""
+}
+
+func (m *candidatePreviewManager) resetUserCandidate(candidateID string, userID int64, revokeSession bool) (int, string, error) {
 	m.mu.Lock()
 	inst := m.instances[candidateID]
 	var matched []*candidatePreviewSession
 	for _, s := range m.sessions {
 		if s.CandidateID == candidateID && s.UserID == userID {
+			s.revokedPathSession = true
+			if revokeSession {
+				s.revoked = true
+			}
 			matched = append(matched, s)
 		}
 	}
@@ -1776,7 +1824,24 @@ func (h *webuddyEnvHandlers) candidatePreviewReset(c *gin.Context) {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "请先登录"})
 		return
 	}
-	count, _, err := defaultCandidatePreviewMgr.resetUserCandidate(cid, userID)
+	m := defaultCandidatePreviewMgr
+	m.mu.Lock()
+	inst := m.instances[cid]
+	var activeUserSessions []*candidatePreviewSession
+	if inst != nil && inst.ResetUpstreamPath != "" {
+		for _, s := range m.sessions {
+			if s.CandidateID == cid && s.UserID == userID && !s.revoked {
+				activeUserSessions = append(activeUserSessions, s)
+			}
+		}
+	}
+	m.mu.Unlock()
+	if inst != nil && inst.ResetUpstreamPath != "" {
+		for _, s := range activeUserSessions {
+			h.forwardUpstreamUserReset(c.Request.Context(), inst, s)
+		}
+	}
+	count, _, err := m.resetUserCandidate(cid, userID, true)
 	if err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
 		return
@@ -1853,10 +1918,191 @@ func extractSafeTarGz(destDir string, raw []byte) error {
 	return nil
 }
 
+func sanitizePreviewNextPath(raw, fallback string) string {
+	cand := strings.TrimSpace(raw)
+	if cand == "" || !strings.HasPrefix(cand, "/") || strings.HasPrefix(cand, "//") || strings.ContainsAny(cand, "\\\r\n") {
+		cand = strings.TrimSpace(fallback)
+	}
+	if cand == "" || !strings.HasPrefix(cand, "/") || strings.HasPrefix(cand, "//") || strings.ContainsAny(cand, "\\\r\n") {
+		return "/"
+	}
+	return cand
+}
+
+func buildPreviewAuthRedirectTarget(sid, nextPath string, reqQuery url.Values) string {
+	cleanPath := nextPath
+	var targetQuery url.Values
+	if idx := strings.IndexByte(nextPath, '?'); idx >= 0 {
+		cleanPath = nextPath[:idx]
+		if parsed, err := url.ParseQuery(nextPath[idx+1:]); err == nil {
+			targetQuery = parsed
+		}
+	}
+	if cleanPath == "" || !strings.HasPrefix(cleanPath, "/") || strings.HasPrefix(cleanPath, "//") {
+		cleanPath = "/"
+	}
+	for k, vals := range reqQuery {
+		if k == "code" || k == "next" {
+			continue
+		}
+		if targetQuery == nil {
+			targetQuery = url.Values{}
+		}
+		if _, exists := targetQuery[k]; !exists {
+			for _, v := range vals {
+				targetQuery.Add(k, v)
+			}
+		}
+	}
+	dest := "/app-preview/_s/" + url.PathEscape(sid) + cleanPath
+	if encoded := targetQuery.Encode(); encoded != "" {
+		dest += "?" + encoded
+	}
+	return dest
+}
+
+func hasForbiddenPreviewQueryParam(c *gin.Context) bool {
+	for _, forbiddenKey := range []string{"token", "api_key", "apiKey", "access_token", "session", "sid", "password"} {
+		if strings.TrimSpace(c.Query(forbiddenKey)) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func writePreviewSessionError(c *gin.Context, status int, title, detail string) {
+	c.Header("Content-Security-Policy", rewritePreviewCSP("", authorizedPreviewFrameAncestors()))
+	accept := strings.ToLower(c.GetHeader("Accept"))
+	isDocNav := c.Request.Method == http.MethodGet &&
+		(strings.Contains(accept, "text/html") || accept == "" || accept == "*/*") &&
+		!strings.Contains(accept, "application/json") &&
+		!strings.Contains(c.Request.URL.Path, "/api/")
+	if isDocNav {
+		c.Data(status, "text/html; charset=utf-8", []byte(fmt.Sprintf(
+			`<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>%s</title></head><body style="font-family:-apple-system,BlinkMacSystemFont,sans-serif;padding:28px;color:#334155"><h3 style="margin:0 0 8px;color:#991b1b">%s</h3><p style="margin:0;line-height:1.6">%s</p></body></html>`,
+			html.EscapeString(title),
+			html.EscapeString(title),
+			html.EscapeString(detail),
+		)))
+		return
+	}
+	c.JSON(status, gin.H{"ok": false, "error": detail})
+}
+
+// ephemeralSessionPreviewProxy serves ALL HTTP methods on /app-preview/_s/:sid
+// and /app-preview/_s/:sid/*path as native HTTP requests backed by the
+// short-lived server-side ephemeral session (zero 3rd-party cookies, zero
+// document.write, full native <script defer> & DOMContentLoaded execution).
+func (h *webuddyEnvHandlers) ephemeralSessionPreviewProxy(c *gin.Context) {
+	// Clear default middleware X-Frame-Options / CSP so there is NEVER a conflicting duplicate CSP header.
+	c.Writer.Header().Del("X-Frame-Options")
+	c.Writer.Header().Del("Content-Security-Policy")
+	c.Header("Referrer-Policy", "no-referrer")
+	c.Header("Cache-Control", "no-store, private")
+	c.Header("X-Webuddy-Preview-Isolated", "1")
+
+	if hasForbiddenPreviewQueryParam(c) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "安全策略禁止通过 URL 传递长期凭据或会话令牌"})
+		return
+	}
+
+	// Parse /app-preview/_s/<sid>/<rest...> from c.Param("path") (or :sid if directly routed).
+	rawRest := strings.TrimPrefix(c.Param("path"), "/")
+	sid := strings.TrimSpace(c.Param("sid"))
+	subPath := "/"
+	if sid != "" {
+		if rawRest != "" {
+			subPath = "/" + rawRest
+		}
+	} else {
+		if rawRest == "" {
+			writePreviewSessionError(c, http.StatusUnauthorized, "体验会话未授权", "缺少临时体验会话标识，请返回 Webuddy 点击「立即体验」。")
+			return
+		}
+		parts := strings.SplitN(rawRest, "/", 2)
+		sid = strings.TrimSpace(parts[0])
+		if len(parts) == 2 && parts[1] != "" {
+			subPath = "/" + parts[1]
+		}
+	}
+	if sid == "" {
+		writePreviewSessionError(c, http.StatusUnauthorized, "体验会话未授权", "缺少临时体验会话标识，请返回 Webuddy 点击「立即体验」。")
+		return
+	}
+
+	m := defaultCandidatePreviewMgr
+	sess, reason := m.lookupSessionByID(sid)
+	if sess == nil {
+		if reason == "revoked" {
+			writePreviewSessionError(c, http.StatusGone, "体验会话已重置", "当前体验会话已被重置或回收，请返回 Webuddy 重新点击「立即体验」。")
+			return
+		}
+		if reason == "expired" {
+			writePreviewSessionError(c, http.StatusGone, "体验会话已过期", "临时体验会话已过期，请返回 Webuddy 重新点击「立即体验」。")
+			return
+		}
+		writePreviewSessionError(c, http.StatusUnauthorized, "体验会话无效", "未找到对应的临时体验会话，请返回 Webuddy 重新点击「立即体验」。")
+		return
+	}
+
+	m.mu.Lock()
+	inst := m.instances[sess.CandidateID]
+	m.mu.Unlock()
+	if inst == nil || !inst.isAlive() {
+		writePreviewSessionError(c, http.StatusGone, "候选预览已停止", fmt.Sprintf("候选版本预览 (%s) 当前未运行，请返回 Webuddy 点击「立即体验」重新启动。", sess.CandidateID))
+		return
+	}
+	inst.touch()
+
+	prefix := "/app-preview/_s/" + url.PathEscape(sid)
+	// Ensure trailing slash on bare /app-preview/_s/<sid> so relative assets resolve inside the session prefix.
+	if c.Request.URL.Path == prefix && (c.Request.Method == http.MethodGet || c.Request.Method == http.MethodHead) {
+		dest := prefix + "/"
+		if c.Request.URL.RawQuery != "" {
+			dest += "?" + c.Request.URL.RawQuery
+		}
+		c.Header("Content-Security-Policy", rewritePreviewCSP("", authorizedPreviewFrameAncestors()))
+		c.Header("Location", dest)
+		c.Status(http.StatusFound)
+		return
+	}
+
+	// In-preview isolated per-user reset: POST /app-preview/_s/:sid/_reset
+	if subPath == "/_reset" && c.Request.Method == http.MethodPost {
+		if !isAuthorizedPreviewOrigin(c.GetHeader("Origin"), c.Request.Host) {
+			c.JSON(http.StatusForbidden, gin.H{"code": "CSRF_ORIGIN_MISMATCH", "error": "跨站请求已拦截"})
+			return
+		}
+		if inst.ResetUpstreamPath != "" {
+			h.forwardUpstreamUserReset(c.Request.Context(), inst, sess)
+		}
+		count, _, _ := m.resetUserCandidate(sess.CandidateID, sess.UserID, true)
+		c.JSON(http.StatusOK, gin.H{
+			"ok":          true,
+			"candidateId": sess.CandidateID,
+			"userId":      sess.UserID,
+			"resetCount":  count,
+			"scope":       "self_candidate_only",
+		})
+		return
+	}
+
+	// Enforce Same-Origin CSRF protection on state-changing requests at the proxy boundary.
+	if c.Request.Method != http.MethodGet && c.Request.Method != http.MethodHead && c.Request.Method != http.MethodOptions {
+		if !isAuthorizedPreviewOrigin(c.GetHeader("Origin"), c.Request.Host) {
+			c.JSON(http.StatusForbidden, gin.H{"code": "CSRF_ORIGIN_MISMATCH", "error": "禁止跨站伪造请求提交到预览实例"})
+			return
+		}
+	}
+
+	h.proxyCandidateRequest(c, inst, sess, prefix, c.Request.Method, subPath, c.Request.URL.RawQuery)
+}
+
 // candidatePreviewProxy serves /app-preview/_cand/:candidateId/*path with:
-//   - Short-lived single-use candidate+user auth (_auth) — ZERO long-lived tokens in URL!
-//   - Cookie-less re-attach (_attach) using sessionStorage + X-Webuddy-Preview-Session so
-//     first load, next page, refresh, data submit, and reset work even if WebView blocks 3rd-party cookies!
+//   - Short-lived single-use candidate+user auth (_auth) returning a native HTTP 302
+//     redirect to /app-preview/_s/<ephemeralSid>/<nextPath> — ZERO long-lived tokens
+//     in URL and ZERO document.open/write/close!
+//   - Backward-compatible cookie-less /_attach & /_reset endpoints for existing callers.
 //   - Server-side per-user-per-candidate upstream CookieJar (captures WExam exam_session & exam_session.sig
 //     including Secure/HttpOnly/SameSite=Lax without cross-candidate Path=/ leakage or SESSION_KICKED collisions).
 //   - Safe CSP preservation (keeps all upstream directives, narrowly sets frame-ancestors).
@@ -1881,11 +2127,9 @@ func (h *webuddyEnvHandlers) candidatePreviewProxy(c *gin.Context) {
 	prefix := "/app-preview/_cand/" + url.PathEscape(cid)
 
 	// Strictly reject any long-lived token/credential passed via URL query parameters!
-	for _, forbiddenKey := range []string{"token", "api_key", "apiKey", "access_token", "session", "sid", "password"} {
-		if strings.TrimSpace(c.Query(forbiddenKey)) != "" {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "安全策略禁止通过 URL 传递长期凭据或会话令牌"})
-			return
-		}
+	if hasForbiddenPreviewQueryParam(c) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "安全策略禁止通过 URL 传递长期凭据或会话令牌"})
+		return
 	}
 
 	// Clear default middleware X-Frame-Options / CSP so there is NEVER a conflicting duplicate CSP header.
@@ -1906,7 +2150,9 @@ func (h *webuddyEnvHandlers) candidatePreviewProxy(c *gin.Context) {
 	}
 	inst.touch()
 
-	// 1. One-time short-lived auth code exchange: /_auth?code=<single-use-code>
+	// 1. One-time short-lived auth code exchange: /_auth?code=<single-use-code>&next=<optional-path>
+	//    Atomically consumes code, binds ephemeral session, and issues native HTTP 302 redirect
+	//    to /app-preview/_s/<ephemeralSid>/<nextPath> so the iframe loads HTML natively!
 	if subPath == "/_auth" {
 		code := c.Query("code")
 		sess, entryPath, err := m.consumeAuthCode(cid, code)
@@ -1925,15 +2171,12 @@ func (h *webuddyEnvHandlers) candidatePreviewProxy(c *gin.Context) {
 			Secure:   c.Request.TLS != nil || strings.EqualFold(c.GetHeader("X-Forwarded-Proto"), "https"),
 			MaxAge:   int(previewSessionTTL.Seconds()),
 		})
-		targetURL := prefix + entryPath
+		nextPath := sanitizePreviewNextPath(c.Query("next"), entryPath)
+		redirectTarget := buildPreviewAuthRedirectTarget(sess.SessionID, nextPath, c.Request.URL.Query())
 		c.Header("Content-Security-Policy", rewritePreviewCSP("", authorizedPreviewFrameAncestors()))
 		c.Header(previewSessionHeader, sess.SessionID)
-		// Render clean bootstrap document: immediately scrubs ?code= via history.replaceState,
-		// stores ephemeral preview session in sessionStorage (zero 3rd-party cookie dependency!),
-		// and fetches/renders the target entry page via same-origin _attach!
-		bootHTML := fmt.Sprintf(`<!doctype html><html><head><meta charset="utf-8"><title>正在进入隔离体验…</title></head><body><script>(function(){var cid=%q,sid=%q,target=%q,prefix=%q;try{sessionStorage.setItem('wb_cprev_sid:'+cid,sid);}catch(e){}try{history.replaceState(null,'',target);}catch(e){}fetch(prefix+'/_attach',{method:'POST',headers:{'Content-Type':'application/json','%s':sid},body:JSON.stringify({path:%q})}).then(function(r){return r.text().then(function(t){if(!r.ok){document.body.innerHTML='<p style="font-family:sans-serif;padding:24px;color:#991b1b">无法加载预览页面 ('+r.status+')</p>';return;}document.open();document.write(t);document.close();});}).catch(function(err){document.body.innerHTML='<p style="font-family:sans-serif;padding:24px;color:#991b1b">预览加载失败：'+String(err)+'</p>';});})();</script></body></html>`,
-			cid, sess.SessionID, targetURL, prefix, previewSessionHeader, entryPath)
-		c.Data(http.StatusOK, "text/html; charset=utf-8", []byte(bootHTML))
+		c.Header("Location", redirectTarget)
+		c.Data(http.StatusFound, "text/plain; charset=utf-8", []byte("Redirecting to isolated preview..."))
 		return
 	}
 
@@ -1946,7 +2189,7 @@ func (h *webuddyEnvHandlers) candidatePreviewProxy(c *gin.Context) {
 	}
 	sess, authed := m.lookupSession(cid, sid)
 
-	// 2. Cookie-less re-attach endpoint: POST /_attach { path, query } with X-Webuddy-Preview-Session
+	// 2. Cookie-less re-attach endpoint (backward compatibility): POST /_attach { path, query } with X-Webuddy-Preview-Session
 	if subPath == "/_attach" && c.Request.Method == http.MethodPost {
 		if !authed {
 			c.JSON(http.StatusUnauthorized, gin.H{"error": "体验会话已过期，请重新点击「立即体验」"})
@@ -1983,7 +2226,7 @@ func (h *webuddyEnvHandlers) candidatePreviewProxy(c *gin.Context) {
 		if inst.ResetUpstreamPath != "" {
 			h.forwardUpstreamUserReset(c.Request.Context(), inst, sess)
 		}
-		count, _, _ := m.resetUserCandidate(cid, sess.UserID)
+		count, _, _ := m.resetUserCandidate(cid, sess.UserID, false)
 		c.JSON(http.StatusOK, gin.H{
 			"ok":          true,
 			"candidateId": cid,
@@ -1994,15 +2237,15 @@ func (h *webuddyEnvHandlers) candidatePreviewProxy(c *gin.Context) {
 		return
 	}
 
-	// 4. Handle unauthenticated browser navigation/refresh when 3rd-party cookies are blocked:
-	//    return the lightweight cookie-less re-attach HTML shell (reads ephemeral sid from sessionStorage).
+	// 4. Handle unauthenticated browser navigation on legacy /_cand/:cid/* when 3rd-party cookies
+	//    are blocked: redirect cleanly to native /app-preview/_s/<sid>/<subPath> (NEVER document.write!).
 	if !authed {
 		accept := strings.ToLower(c.GetHeader("Accept"))
 		isDocNav := c.Request.Method == http.MethodGet && (strings.Contains(accept, "text/html") || accept == "" || accept == "*/*")
 		if isDocNav && !strings.HasPrefix(subPath, "/api/") {
 			c.Header("Content-Security-Policy", rewritePreviewCSP("", authorizedPreviewFrameAncestors()))
-			reattachHTML := fmt.Sprintf(`<!doctype html><html><head><meta charset="utf-8"><title>正在恢复隔离体验…</title></head><body><script>(function(){var cid=%q,prefix=%q,sub=%q,q=%q;var sid='';try{sid=sessionStorage.getItem('wb_cprev_sid:'+cid)||'';}catch(e){}if(!sid){document.body.innerHTML='<p style="font-family:sans-serif;padding:24px;color:#991b1b">未获得体验授权或会话已过期，请返回 Webuddy 点击「立即体验」。</p>';return;}fetch(prefix+'/_attach',{method:'POST',headers:{'Content-Type':'application/json','%s':sid},body:JSON.stringify({path:sub,query:q})}).then(function(r){return r.text().then(function(t){if(!r.ok){document.body.innerHTML='<p style="font-family:sans-serif;padding:24px;color:#991b1b">体验会话已失效，请重新点击「立即体验」</p>';return;}document.open();document.write(t);document.close();});});})();</script></body></html>`,
-				cid, prefix, subPath, c.Request.URL.RawQuery, previewSessionHeader)
+			reattachHTML := fmt.Sprintf(`<!doctype html><html><head><meta charset="utf-8"><title>正在恢复隔离体验…</title></head><body><script>(function(){var cid=%q,sub=%q,q=%q;var sid='';try{sid=sessionStorage.getItem('wb_cprev_sid:'+cid)||'';}catch(e){}if(!sid){document.body.innerHTML='<p style="font-family:sans-serif;padding:24px;color:#991b1b">未获得体验授权或会话已过期，请返回 Webuddy 点击「立即体验」。</p>';return;}window.location.replace('/app-preview/_s/'+encodeURIComponent(sid)+sub+(q?'?'+q:''));})();</script></body></html>`,
+				cid, subPath, c.Request.URL.RawQuery)
 			c.Data(http.StatusOK, "text/html; charset=utf-8", []byte(reattachHTML))
 			return
 		}
@@ -2116,9 +2359,25 @@ func (h *webuddyEnvHandlers) proxyCandidateRequest(
 			resp.Header.Del("Set-Cookie")
 		}
 
-		// Rewrite root-relative redirect Location headers to stay inside this candidate preview prefix.
-		if loc := resp.Header.Get("Location"); strings.HasPrefix(loc, "/") && !strings.HasPrefix(loc, "//") && !strings.HasPrefix(loc, prefix+"/") {
-			resp.Header.Set("Location", prefix+loc)
+		// Rewrite root-relative or upstream-origin redirect Location headers to stay inside this preview prefix.
+		if loc := strings.TrimSpace(resp.Header.Get("Location")); loc != "" {
+			if strings.HasPrefix(loc, "/") && !strings.HasPrefix(loc, "//") {
+				if !strings.HasPrefix(loc, prefix+"/") && loc != prefix {
+					resp.Header.Set("Location", prefix+loc)
+				}
+			} else if lu, err := url.Parse(loc); err == nil && lu.IsAbs() && strings.EqualFold(lu.Host, target.Host) {
+				reqURI := lu.RequestURI()
+				if !strings.HasPrefix(reqURI, "/") {
+					reqURI = "/" + reqURI
+				}
+				if !strings.HasPrefix(reqURI, prefix+"/") && reqURI != prefix {
+					reqURI = prefix + reqURI
+				}
+				if lu.Fragment != "" {
+					reqURI += "#" + lu.Fragment
+				}
+				resp.Header.Set("Location", reqURI)
+			}
 		}
 
 		// Preserve ALL upstream CSP directives while narrowly updating ONLY frame-ancestors!
@@ -2136,21 +2395,11 @@ func (h *webuddyEnvHandlers) proxyCandidateRequest(
 				return err
 			}
 			htmlStr := string(bodyBytes)
-			htmlStr = htmlRootAttrRe.ReplaceAllStringFunc(htmlStr, func(m string) string {
-				sub := htmlRootAttrRe.FindStringSubmatch(m)
-				if len(sub) != 3 {
-					return m
-				}
-				if strings.HasPrefix(sub[2], prefix+"/") {
-					return m
-				}
-				return sub[1] + prefix + sub[2]
-			})
+			htmlStr = rewriteRootMatch(htmlRootAttrRe, htmlStr, prefix)
 			htmlStr = rewriteJSRootNav(htmlStr, prefix)
 			shim := buildCandidatePreviewShim(inst.CandidateID, prefix, sess.SessionID)
-			lower := strings.ToLower(htmlStr)
-			if idx := strings.Index(lower, "<head>"); idx >= 0 {
-				htmlStr = htmlStr[:idx+6] + shim + htmlStr[idx+6:]
+			if locIdx := headOpenTagRe.FindStringIndex(htmlStr); locIdx != nil {
+				htmlStr = htmlStr[:locIdx[1]] + shim + htmlStr[locIdx[1]:]
 			} else {
 				htmlStr = shim + htmlStr
 			}
@@ -2177,11 +2426,15 @@ func (h *webuddyEnvHandlers) proxyCandidateRequest(
 
 	c.Writer.Header().Del("X-Frame-Options")
 	c.Writer.Header().Del("Content-Security-Policy")
+	c.Writer.Header().Del("Referrer-Policy")
+	c.Writer.Header().Del("Cache-Control")
+	c.Writer.Header().Del("X-Webuddy-Preview-Isolated")
 	// Wrap c.Writer to avoid Gin's deprecated CloseNotify panic when serving over httptest.ResponseRecorder.
 	proxy.ServeHTTP(nonCloseNotifyWriter{ResponseWriter: c.Writer}, c.Request)
 }
 
 func buildCandidatePreviewShim(candidateID, prefix, sid string) string {
-	return fmt.Sprintf(`<script>(function(){var CID=%q,P=%q,SID=%q,HDR=%q;try{if(SID)sessionStorage.setItem('wb_cprev_sid:'+CID,SID);}catch(e){}function getSid(){try{return sessionStorage.getItem('wb_cprev_sid:'+CID)||SID;}catch(e){return SID;}}function rw(u){return(typeof u==='string'&&u.startsWith('/')&&!u.startsWith('//')&&!u.startsWith(P+'/')&&u!==P)?P+u:u;}window.__wbPrevRw=rw;var f=window.fetch;if(f){window.fetch=function(u,o){var opts=Object.assign({},o||{});var h=new Headers(opts.headers||undefined);var s=getSid();if(s&&!h.has(HDR))h.set(HDR,s);opts.headers=h;return f.call(this,rw(u),opts);};}if(window.XMLHttpRequest){var xo=XMLHttpRequest.prototype.open;var xs=XMLHttpRequest.prototype.send;XMLHttpRequest.prototype.open=function(m,u){var a=Array.prototype.slice.call(arguments);a[1]=rw(u);return xo.apply(this,a);};XMLHttpRequest.prototype.send=function(){try{var s=getSid();if(s)this.setRequestHeader(HDR,s);}catch(e){}return xs.apply(this,arguments);};}if(window.history){['pushState','replaceState'].forEach(function(k){var orig=history[k];if(orig){history[k]=function(st,t,u){return orig.call(this,st,t,u!=null?rw(String(u)):u);};}});}document.addEventListener('click',function(ev){var a=ev.target&&ev.target.closest?ev.target.closest('a[href]'):null;if(!a)return;var href=a.getAttribute('href');if(href&&href.startsWith('/')&&!href.startsWith('//')&&!href.startsWith(P+'/')){a.setAttribute('href',P+href);}},true);})();</script>`,
-		candidateID, prefix, sid, previewSessionHeader)
+	useHeader := !strings.HasPrefix(prefix, "/app-preview/_s/")
+	return fmt.Sprintf(`<script>(function(){var CID=%q,P=%q,SID=%q,HDR=%q,USE_HDR=%t;try{if(SID)sessionStorage.setItem('wb_cprev_sid:'+CID,SID);}catch(e){}function getSid(){try{return sessionStorage.getItem('wb_cprev_sid:'+CID)||SID;}catch(e){return SID;}}function rwStr(u){if(typeof u!=='string')return u;if(u.startsWith('/')&&!u.startsWith('//')&&!u.startsWith(P+'/')&&u!==P)return P+u;if(window.location&&location.origin&&u.startsWith(location.origin+'/')){var p=u.slice(location.origin.length);if(!p.startsWith(P+'/')&&p!==P)return location.origin+P+p;}return u;}function rw(u){if(typeof u==='string')return rwStr(u);if(typeof URL!=='undefined'&&u instanceof URL&&window.location&&u.origin===location.origin){var p=u.pathname;if(p.startsWith('/')&&!p.startsWith(P+'/')&&p!==P){var nu=new URL(u.href);nu.pathname=P+p;return nu;}}return u;}window.__wbPrevRw=rw;var f=window.fetch;if(f){window.fetch=function(u,o){var req=u;if(typeof Request!=='undefined'&&u instanceof Request){var ru=rwStr(u.url);if(ru!==u.url)req=new Request(ru,u);}else{req=rw(u);}if(!USE_HDR)return f.call(this,req,o);var opts=Object.assign({},o||{});var h=new Headers(opts.headers||undefined);var s=getSid();if(s&&!h.has(HDR))h.set(HDR,s);opts.headers=h;return f.call(this,req,opts);};}if(window.XMLHttpRequest){var xo=XMLHttpRequest.prototype.open;var xs=XMLHttpRequest.prototype.send;XMLHttpRequest.prototype.open=function(m,u){var a=Array.prototype.slice.call(arguments);a[1]=rw(u);return xo.apply(this,a);};if(USE_HDR){XMLHttpRequest.prototype.send=function(){try{var s=getSid();if(s)this.setRequestHeader(HDR,s);}catch(e){}return xs.apply(this,arguments);};}}if(window.history){['pushState','replaceState'].forEach(function(k){var orig=history[k];if(orig){history[k]=function(st,t,u){return orig.call(this,st,t,u!=null?rw(String(u)):u);};}});}document.addEventListener('click',function(ev){var a=ev.target&&ev.target.closest?ev.target.closest('a[href]'):null;if(!a)return;var href=a.getAttribute('href');if(href&&href.startsWith('/')&&!href.startsWith('//')&&!href.startsWith(P+'/')&&href!==P){a.setAttribute('href',P+href);}},true);document.addEventListener('submit',function(ev){var form=ev.target&&ev.target.tagName==='FORM'?ev.target:null;if(!form)return;var act=form.getAttribute('action');if(act&&act.startsWith('/')&&!act.startsWith('//')&&!act.startsWith(P+'/')&&act!==P){form.setAttribute('action',P+act);}},true);})();</script>`,
+		candidateID, prefix, sid, previewSessionHeader, useHeader)
 }

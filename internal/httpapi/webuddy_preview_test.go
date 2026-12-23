@@ -220,14 +220,22 @@ func TestPreviewCandidateProxy_WExamStrictSecurityAndCookieLessFlow(t *testing.T
 		t.Fatalf("expected 400 when passing token in preview URL, got %d %s", wBadURL.Code, wBadURL.Body.String())
 	}
 
-	// 3. Exchange short-lived one-time code (NO browser cookies sent!).
+	// 3. Exchange short-lived one-time code (NO browser cookies sent!):
+	//    MUST return native HTTP 302 redirect to /app-preview/_s/<ephemeralSid>/login with ZERO document.open/write!
 	wAuth := doReq(http.MethodGet, launchDTO.AuthBootstrapURL, nil, nil, nil)
-	if wAuth.Code != http.StatusOK {
-		t.Fatalf("one-time _auth failed: %d %s", wAuth.Code, wAuth.Body.String())
+	if wAuth.Code != http.StatusFound && wAuth.Code != http.StatusSeeOther {
+		t.Fatalf("one-time _auth expected 302/303 native redirect, got %d %s", wAuth.Code, wAuth.Body.String())
+	}
+	if strings.Contains(wAuth.Body.String(), "document.open") || strings.Contains(wAuth.Body.String(), "document.write") {
+		t.Fatalf("_auth MUST NOT emit document.open/document.write bootstrap HTML: %s", wAuth.Body.String())
 	}
 	yimoPreviewSID := wAuth.Header().Get(previewSessionHeader)
 	if yimoPreviewSID == "" {
 		t.Fatal("expected ephemeral preview session ID header on _auth")
+	}
+	wantRedirectLoc := "/app-preview/_s/" + yimoPreviewSID + "/login"
+	if gotLoc := wAuth.Header().Get("Location"); gotLoc != wantRedirectLoc {
+		t.Fatalf("expected _auth Location=%q, got %q", wantRedirectLoc, gotLoc)
 	}
 
 	// 4. Replay of the same one-time code MUST be rejected with 401!
@@ -295,11 +303,12 @@ func TestPreviewCandidateProxy_WExamStrictSecurityAndCookieLessFlow(t *testing.T
 	if wNext.Code != http.StatusOK || !strings.Contains(wNext.Body.String(), "伊默提交了超过十个汉字的真实简答题答案") {
 		t.Fatalf("next page /result lost session/data: %d %s", wNext.Code, wNext.Body.String())
 	}
-	// Simulate cookie-less iframe refresh: raw GET /exam without cookies returns re-attach shell (not 401/leak),
-	// then _attach restores the exact authenticated /exam page!
+	// Simulate cookie-less legacy iframe refresh on /_cand/: raw GET /exam without cookies returns
+	// lightweight redirect shell to /app-preview/_s/ (NEVER leaking upstream data and NEVER using document.write!),
+	// while backward-compatible _attach still restores the exact authenticated /exam page!
 	wRefreshShell := doReq(http.MethodGet, "/app-preview/_cand/cand-v1/exam", nil, nil, map[string]string{"Accept": "text/html"})
-	if wRefreshShell.Code != http.StatusOK || strings.Contains(wRefreshShell.Body.String(), "伊默提交") || !strings.Contains(wRefreshShell.Body.String(), "/_attach") {
-		t.Fatalf("expected cookie-less re-attach shell without leaking upstream data: %d %s", wRefreshShell.Code, wRefreshShell.Body.String())
+	if wRefreshShell.Code != http.StatusOK || strings.Contains(wRefreshShell.Body.String(), "伊默提交") || !strings.Contains(wRefreshShell.Body.String(), "/app-preview/_s/") || strings.Contains(wRefreshShell.Body.String(), "document.write") {
+		t.Fatalf("expected cookie-less redirect shell without leaking upstream data or using document.write: %d %s", wRefreshShell.Code, wRefreshShell.Body.String())
 	}
 	wRefresh := doReq(http.MethodPost, "/app-preview/_cand/cand-v1/_attach", map[string]any{"path": "/exam"}, nil, map[string]string{
 		previewSessionHeader: yimoPreviewSID,
@@ -481,5 +490,406 @@ func TestPreviewRewriteJSRootNav_DynamicLocationAssignAndWExamAutoSeed(t *testin
 	defer inst2.stopProcessPreserveSnapshot()
 	if target, err := os.Readlink(filepath.Join(snapDir2, "node_modules")); err != nil || target != fallbackNM {
 		t.Fatalf("expected node_modules symlink to %s, got target=%q err=%v", fallbackNM, target, err)
+	}
+}
+
+// TestPreviewNativeRedirectSession_DeferScriptsDOMContentLoadedAndUserIsolation proves Item 3 end-to-end:
+//   - GET /app-preview/_cand/:cid/_auth?code=...&next=... atomically consumes single-use code and returns 302
+//     to /app-preview/_s/<ephemeralSid>/<next> (preserving query params, rejecting open redirects & code replays,
+//     ZERO document.open/write/close).
+//   - Native HTTP requests on /app-preview/_s/:sid and /app-preview/_s/:sid/*path across GET/HEAD/POST/PUT/PATCH/DELETE/OPTIONS
+//     serve genuine HTML with <base>, <script defer>, ES module imports, <form action>, DOMContentLoaded, fetch, XHR,
+//     location.assign/replace, backtick template literals, and HTTP 302 Location redirects rewritten to /app-preview/_s/<sid>/...
+//   - Server-side per-user CookieJar captures & replays Secure/HttpOnly/SameSite=Lax cookies with ZERO browser cookies.
+//   - POST /api/webuddy/preview/candidates/:cid/reset invalidates ONLY that user's _s/<sid> (410 Gone) + upstream cookies
+//     without kicking other users (Suning keeps working uninterrupted!).
+//   - Expired, revoked, unknown sessions and stopped candidates return clean 401/410 with safe CSP & no X-Frame-Options.
+func TestPreviewNativeRedirectSession_DeferScriptsDOMContentLoadedAndUserIsolation(t *testing.T) {
+	t.Setenv("AGENTFLOW_AUTH_REQUIRED", "1")
+	t.Setenv("AGENTFLOW_SESSION_SECRET", "preview-native-redirect-secret")
+	t.Setenv("WEBUDDY_SIGNUP_ENABLED", "1")
+
+	origTenantStore := defaultTenantStore
+	defaultTenantStore = &tenantStore{path: filepath.Join(t.TempDir(), "tenants.json")}
+	t.Cleanup(func() { defaultTenantStore = origTenantStore })
+
+	origMgr := defaultCandidatePreviewMgr
+	mgr := newCandidatePreviewManager()
+	mgr.maxActive = 2
+	mgr.rootDir = t.TempDir()
+	defaultCandidatePreviewMgr = mgr
+	t.Cleanup(func() { defaultCandidatePreviewMgr = origMgr })
+
+	var upMu sync.Mutex
+	savedBySession := map[string]string{}
+	methodsSeen := map[string]bool{}
+	seq := 0
+	var upstreamURL string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upMu.Lock()
+		methodsSeen[r.Method+" "+r.URL.Path] = true
+		upMu.Unlock()
+
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; object-src 'none'; frame-ancestors 'self'")
+		w.Header().Set("X-Frame-Options", "DENY")
+
+		if r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch || r.Method == http.MethodDelete {
+			if got, want := r.Header.Get("Origin"), "https://"+r.Host; got != want {
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"code":"CSRF_ORIGIN_MISMATCH"}`))
+				return
+			}
+		}
+
+		switch r.URL.Path {
+		case "/", "/login":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write([]byte(`<!doctype html><html><head data-app="wexam"><base href="/"><title>WExam</title><link rel="stylesheet" href="/css/main.css"><script defer src="/js/login.js"></script><script type="module" src="/js/mod.js"></script></head><body><form method="POST" action="/login-submit"><button type="submit">Go</button></form><a href="/exam">Exam</a><script>document.addEventListener('DOMContentLoaded',function(){fetch('/api/me');});</script></body></html>`))
+		case "/js/login.js":
+			w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+			_, _ = w.Write([]byte("document.addEventListener('DOMContentLoaded', () => {\n  fetch('/api/login', { method: 'POST' });\n  fetch(`/api/attempts/${attemptId}/submit`, { method: 'POST' });\n  const x = new XMLHttpRequest(); x.open('PATCH', '/api/draft');\n  location.assign(nextTarget);\n  location.replace(`/result?id=${attemptId}`);\n});\n"))
+		case "/js/mod.js":
+			w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+			_, _ = w.Write([]byte("import { boot } from '/js/helper.js';\nimport '/js/poly.js';\nconst lazy = () => import(`/js/${page}.js`);\nboot(lazy);\n"))
+		case "/login-submit":
+			if !strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+				http.Error(w, "https required", http.StatusBadRequest)
+				return
+			}
+			upMu.Lock()
+			seq++
+			sval := fmt.Sprintf("wexam-native-%d", seq)
+			upMu.Unlock()
+			http.SetCookie(w, &http.Cookie{Name: "exam_session", Value: sval, Path: "/", HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode})
+			http.SetCookie(w, &http.Cookie{Name: "exam_session.sig", Value: "sig-" + sval, Path: "/", HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode})
+			w.Header().Set("Location", "/exam?from=form")
+			w.WriteHeader(http.StatusFound)
+		case "/abs-redirect":
+			w.Header().Set("Location", upstreamURL+"/exam?from=abs#top")
+			w.WriteHeader(http.StatusFound)
+		case "/exam":
+			ck, err1 := r.Cookie("exam_session")
+			sig, err2 := r.Cookie("exam_session.sig")
+			if err1 != nil || err2 != nil || sig.Value != "sig-"+ck.Value {
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				_, _ = w.Write([]byte(`<!doctype html><html><head></head><body>unauthenticated</body></html>`))
+				return
+			}
+			upMu.Lock()
+			ans := savedBySession[ck.Value]
+			upMu.Unlock()
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write([]byte(fmt.Sprintf(`<!doctype html><html><head><script defer src="/js/login.js"></script></head><body><div id="sess">%s</div><div id="ans">%s</div><div id="q">%s</div></body></html>`, ck.Value, ans, r.URL.RawQuery)))
+		case "/api/draft":
+			ck, err := r.Cookie("exam_session")
+			if err != nil {
+				http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+				return
+			}
+			var body struct {
+				Answer string `json:"answer"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			upMu.Lock()
+			savedBySession[ck.Value] = r.Method + ":" + body.Answer
+			upMu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true,"method":"` + r.Method + `"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+	upstreamURL = upstream.URL
+
+	store, err := repo.OpenTest()
+	if err != nil {
+		t.Fatalf("OpenTest: %v", err)
+	}
+	defer store.Close()
+	srv := New(store, engine.New(store, runtime.NewManager(filepath.Join(t.TempDir(), "workspaces"))), tracker.NewService(), "", "")
+
+	doReq := func(method, path string, body any, ck *http.Cookie, headers map[string]string) *httptest.ResponseRecorder {
+		var buf bytes.Buffer
+		if body != nil {
+			_ = json.NewEncoder(&buf).Encode(body)
+		}
+		req := httptest.NewRequest(method, "http://127.0.0.1:8080"+path, &buf)
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		if ck != nil {
+			req.AddCookie(ck)
+		}
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, req)
+		return w
+	}
+
+	reg := func(login, name string) (domain.User, *http.Cookie) {
+		w := doReq(http.MethodPost, "/api/auth/register", map[string]any{"login": login, "password": "Passw0rd1!", "name": name}, nil, map[string]string{"Origin": "http://127.0.0.1:8080"})
+		if w.Code != http.StatusOK {
+			t.Fatalf("register %s: %d %s", login, w.Code, w.Body.String())
+		}
+		var out struct {
+			User domain.User `json:"user"`
+		}
+		_ = json.Unmarshal(w.Body.Bytes(), &out)
+		for _, ck := range w.Result().Cookies() {
+			if ck.Name == authCookieName {
+				return out.User, ck
+			}
+		}
+		t.Fatalf("missing cookie for %s", login)
+		return domain.User{}, nil
+	}
+
+	yimo, yimoCk := reg("yimo", "伊默")
+	suning, suningCk := reg("suning", "苏宁")
+	_ = doReq(http.MethodPost, "/api/tenants/"+DefaultTenantID+"/members", map[string]any{"loginName": suning.LoginName, "role": "member"}, yimoCk, map[string]string{"Origin": "http://127.0.0.1:8080"})
+	_ = store.PutProject(domain.Project{
+		ID:      "proj-wexam",
+		Name:    "WExam",
+		OwnerID: yimo.ID,
+		Members: []domain.ProjectMember{{UserID: suning.ID, Role: "member"}},
+	})
+	_ = defaultTenantStore.bindProjectTenant("proj-wexam", DefaultTenantID)
+
+	// 1. Launch cand-native for Yimo.
+	wLaunch := doReq(http.MethodPost, "/api/webuddy/preview/candidates/cand-native/launch", map[string]any{
+		"projectId":     "proj-wexam",
+		"entryPath":     "/login",
+		"upstreamUrl":   upstream.URL,
+		"upstreamHttps": true,
+	}, yimoCk, map[string]string{"Origin": "http://127.0.0.1:8080"})
+	if wLaunch.Code != http.StatusOK {
+		t.Fatalf("launch failed: %d %s", wLaunch.Code, wLaunch.Body.String())
+	}
+	var launchDTO candidatePreviewStatusDTO
+	_ = json.Unmarshal(wLaunch.Body.Bytes(), &launchDTO)
+
+	// 2. Native HTTP 302 redirect on /_auth?code=...&next=/exam?tab=2&extra=1 (preserves query params, no code in target!).
+	authURLWithNext := launchDTO.AuthBootstrapURL + "&next=" + url.QueryEscape("/exam?tab=2") + "&extra=1"
+	wAuth := doReq(http.MethodGet, authURLWithNext, nil, nil, nil)
+	if wAuth.Code != http.StatusFound {
+		t.Fatalf("expected 302 from _auth, got %d %s", wAuth.Code, wAuth.Body.String())
+	}
+	yimoLoc := wAuth.Header().Get("Location")
+	if !strings.HasPrefix(yimoLoc, "/app-preview/_s/") || !strings.Contains(yimoLoc, "/exam?") || !strings.Contains(yimoLoc, "tab=2") || !strings.Contains(yimoLoc, "extra=1") || strings.Contains(yimoLoc, "code=") {
+		t.Fatalf("unexpected _auth redirect Location: %q", yimoLoc)
+	}
+	if strings.Contains(wAuth.Body.String(), "document.open") || strings.Contains(wAuth.Body.String(), "document.write") {
+		t.Fatalf("_auth response must never contain document.open/write: %s", wAuth.Body.String())
+	}
+	// Single-use code replay rejected with 401.
+	if wReplay := doReq(http.MethodGet, launchDTO.AuthBootstrapURL, nil, nil, nil); wReplay.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on replayed code, got %d", wReplay.Code)
+	}
+
+	// Extract ephemeral sid from Location: /app-preview/_s/<sid>/exam?...
+	yimoSID := strings.Split(strings.TrimPrefix(yimoLoc, "/app-preview/_s/"), "/")[0]
+	yimoBase := "/app-preview/_s/" + yimoSID
+
+	// 2b. Open-redirect guard on next=https://evil.example falls back safely to entryPath (/login).
+	wLaunch2 := doReq(http.MethodPost, "/api/webuddy/preview/candidates/cand-native/launch", map[string]any{
+		"projectId": "proj-wexam",
+		"entryPath": "/login",
+	}, suningCk, map[string]string{"Origin": "http://127.0.0.1:8080"})
+	var suningLaunch candidatePreviewStatusDTO
+	_ = json.Unmarshal(wLaunch2.Body.Bytes(), &suningLaunch)
+	wSuningAuth := doReq(http.MethodGet, suningLaunch.AuthBootstrapURL+"&next="+url.QueryEscape("https://evil.example/steal"), nil, nil, nil)
+	if wSuningAuth.Code != http.StatusFound {
+		t.Fatalf("suning _auth failed: %d", wSuningAuth.Code)
+	}
+	suningLoc := wSuningAuth.Header().Get("Location")
+	if !strings.HasPrefix(suningLoc, "/app-preview/_s/") || !strings.HasSuffix(suningLoc, "/login") || strings.Contains(suningLoc, "evil.example") {
+		t.Fatalf("open redirect not blocked in next param: %q", suningLoc)
+	}
+	suningSID := strings.Split(strings.TrimPrefix(suningLoc, "/app-preview/_s/"), "/")[0]
+	suningBase := "/app-preview/_s/" + suningSID
+
+	// 3. Bare /app-preview/_s/<sid> redirects cleanly to trailing slash /app-preview/_s/<sid>/
+	wBare := doReq(http.MethodGet, yimoBase+"?v=1", nil, nil, nil)
+	if wBare.Code != http.StatusFound || wBare.Header().Get("Location") != yimoBase+"/?v=1" {
+		t.Fatalf("expected bare _s/<sid> redirect to trailing slash, got %d loc=%q", wBare.Code, wBare.Header().Get("Location"))
+	}
+
+	// 4. Native GET HTML load: verifies <base>, <script defer>, ES module, <form action>, DOMContentLoaded,
+	//    fetch, safe frame-ancestors, stripped X-Frame-Options, and ZERO document.write!
+	wLoginPage := doReq(http.MethodGet, yimoBase+"/login", nil, nil, map[string]string{"Accept": "text/html"})
+	if wLoginPage.Code != http.StatusOK {
+		t.Fatalf("GET %s/login failed: %d %s", yimoBase, wLoginPage.Code, wLoginPage.Body.String())
+	}
+	loginHTML := wLoginPage.Body.String()
+	for _, want := range []string{
+		`<base href="` + yimoBase + `/">`,
+		`href="` + yimoBase + `/css/main.css"`,
+		`<script defer src="` + yimoBase + `/js/login.js"></script>`,
+		`<script type="module" src="` + yimoBase + `/js/mod.js"></script>`,
+		`<form method="POST" action="` + yimoBase + `/login-submit">`,
+		`<a href="` + yimoBase + `/exam">`,
+		`DOMContentLoaded`,
+		`fetch('` + yimoBase + `/api/me')`,
+	} {
+		if !strings.Contains(loginHTML, want) {
+			t.Fatalf("rewritten native HTML missing %q\nHTML:\n%s", want, loginHTML)
+		}
+	}
+	if strings.Contains(loginHTML, "document.write") || strings.Contains(loginHTML, "document.open") {
+		t.Fatalf("native HTML must never contain document.open/write")
+	}
+	if wLoginPage.Header().Get("X-Frame-Options") != "" {
+		t.Fatalf("X-Frame-Options must be stripped, got %q", wLoginPage.Header().Get("X-Frame-Options"))
+	}
+	csp := wLoginPage.Header().Get("Content-Security-Policy")
+	if !strings.Contains(csp, "wails://wails") || !strings.Contains(csp, "wails://wails.localhost") || !strings.Contains(csp, "http://127.0.0.1:*") || !strings.Contains(csp, "object-src 'none'") {
+		t.Fatalf("unexpected CSP header: %q", csp)
+	}
+	if len(wLoginPage.Header().Values("Cache-Control")) != 1 || len(wLoginPage.Header().Values("Referrer-Policy")) != 1 {
+		t.Fatalf("duplicate security headers detected: cache=%v ref=%v", wLoginPage.Header().Values("Cache-Control"), wLoginPage.Header().Values("Referrer-Policy"))
+	}
+
+	// 5. External deferred JS & ES module JS rewriting (fetch, template literal, XHR.open, location.assign/replace, ES import).
+	wJS := doReq(http.MethodGet, yimoBase+"/js/login.js", nil, nil, nil)
+	if wJS.Code != http.StatusOK {
+		t.Fatalf("GET login.js failed: %d", wJS.Code)
+	}
+	for _, want := range []string{
+		"fetch('" + yimoBase + "/api/login'",
+		"fetch(`" + yimoBase + "/api/attempts/${attemptId}/submit`",
+		"x.open('PATCH', '" + yimoBase + "/api/draft')",
+		"location.assign((window.__wbPrevRw?window.__wbPrevRw(nextTarget):(nextTarget)))",
+		"location.replace(`" + yimoBase + "/result?id=${attemptId}`)",
+	} {
+		if !strings.Contains(wJS.Body.String(), want) {
+			t.Fatalf("rewritten login.js missing %q\nJS:\n%s", want, wJS.Body.String())
+		}
+	}
+	wMod := doReq(http.MethodGet, yimoBase+"/js/mod.js", nil, nil, nil)
+	if wMod.Code != http.StatusOK {
+		t.Fatalf("GET mod.js failed: %d", wMod.Code)
+	}
+	for _, want := range []string{
+		"from '" + yimoBase + "/js/helper.js'",
+		"import '" + yimoBase + "/js/poly.js'",
+		"import(`" + yimoBase + "/js/${page}.js`)",
+	} {
+		if !strings.Contains(wMod.Body.String(), want) {
+			t.Fatalf("rewritten mod.js missing %q\nJS:\n%s", want, wMod.Body.String())
+		}
+	}
+
+	// 6. Native form POST login -> 302 Location rewritten to /app-preview/_s/<sid>/exam?from=form,
+	//    upstream Secure/HttpOnly/SameSite=Lax cookies stored server-side & stripped from browser!
+	wFormPost := doReq(http.MethodPost, yimoBase+"/login-submit", nil, nil, map[string]string{"Origin": "http://127.0.0.1:17390"})
+	if wFormPost.Code != http.StatusFound || wFormPost.Header().Get("Location") != yimoBase+"/exam?from=form" {
+		t.Fatalf("expected 302 to %s/exam?from=form, got %d loc=%q body=%s", yimoBase, wFormPost.Code, wFormPost.Header().Get("Location"), wFormPost.Body.String())
+	}
+	if len(wFormPost.Result().Cookies()) != 0 {
+		t.Fatalf("upstream Set-Cookie leaked to browser: %+v", wFormPost.Result().Cookies())
+	}
+	// Upstream absolute Location redirect (http://127.0.0.1:<port>/exam?from=abs#top) also rewrites into _s/<sid>!
+	wAbsRedir := doReq(http.MethodGet, yimoBase+"/abs-redirect", nil, nil, nil)
+	if wAbsRedir.Code != http.StatusFound || wAbsRedir.Header().Get("Location") != yimoBase+"/exam?from=abs#top" {
+		t.Fatalf("expected rewritten absolute Location, got %d loc=%q", wAbsRedir.Code, wAbsRedir.Header().Get("Location"))
+	}
+
+	// 7. All HTTP methods (HEAD, OPTIONS, PUT, PATCH, DELETE) + CSRF guard on /app-preview/_s/<sid>/*
+	if wHead := doReq(http.MethodHead, yimoBase+"/exam", nil, nil, nil); wHead.Code != http.StatusOK {
+		t.Fatalf("HEAD /exam failed: %d", wHead.Code)
+	}
+	wOpt := doReq(http.MethodOptions, yimoBase+"/api/draft", nil, nil, map[string]string{"Origin": "wails://wails"})
+	if wOpt.Code != http.StatusNoContent || wOpt.Header().Get("Access-Control-Allow-Origin") != "wails://wails" {
+		t.Fatalf("OPTIONS with wails://wails failed: %d acao=%q", wOpt.Code, wOpt.Header().Get("Access-Control-Allow-Origin"))
+	}
+	if wEvil := doReq(http.MethodPost, yimoBase+"/api/draft", map[string]any{"answer": "csrf"}, nil, map[string]string{"Origin": "https://evil.attacker"}); wEvil.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-origin POST on _s, got %d", wEvil.Code)
+	}
+	for _, m := range []string{http.MethodPut, http.MethodPatch, http.MethodDelete} {
+		wMut := doReq(m, yimoBase+"/api/draft", map[string]any{"answer": "yimo-" + m}, nil, map[string]string{"Origin": "wails://wails"})
+		if wMut.Code != http.StatusOK {
+			t.Fatalf("%s /api/draft failed: %d %s", m, wMut.Code, wMut.Body.String())
+		}
+	}
+	// Verify native GET /exam sees Yimo's saved state with ZERO browser cookies!
+	wYimoExam := doReq(http.MethodGet, yimoBase+"/exam?check=1", nil, nil, nil)
+	if wYimoExam.Code != http.StatusOK || !strings.Contains(wYimoExam.Body.String(), "DELETE:yimo-DELETE") || !strings.Contains(wYimoExam.Body.String(), "check=1") {
+		t.Fatalf("Yimo native GET /exam did not preserve session state/query: %d %s", wYimoExam.Code, wYimoExam.Body.String())
+	}
+
+	// 8. Suning logs in & saves her own answer on the same candidate (complete isolation from Yimo!).
+	if wSLogin := doReq(http.MethodPost, suningBase+"/login-submit", nil, nil, map[string]string{"Origin": "http://127.0.0.1:17390"}); wSLogin.Code != http.StatusFound {
+		t.Fatalf("Suning login-submit failed: %d", wSLogin.Code)
+	}
+	if wSDraft := doReq(http.MethodPut, suningBase+"/api/draft", map[string]any{"answer": "suning-isolated-ok"}, nil, map[string]string{"Origin": "http://127.0.0.1:17390"}); wSDraft.Code != http.StatusOK {
+		t.Fatalf("Suning PUT /api/draft failed: %d", wSDraft.Code)
+	}
+
+	// 9. Yimo calls POST /api/webuddy/preview/candidates/cand-native/reset ->
+	//    invalidates ONLY Yimo's _s/<yimoSID> (410 Gone) + clears cookies, WITHOUT disturbing Suning!
+	wReset := doReq(http.MethodPost, "/api/webuddy/preview/candidates/cand-native/reset", nil, yimoCk, map[string]string{"Origin": "http://127.0.0.1:8080"})
+	if wReset.Code != http.StatusOK {
+		t.Fatalf("Yimo candidate reset failed: %d %s", wReset.Code, wReset.Body.String())
+	}
+	wYimoAfterReset := doReq(http.MethodGet, yimoBase+"/exam", nil, nil, map[string]string{"Accept": "text/html"})
+	if wYimoAfterReset.Code != http.StatusGone {
+		t.Fatalf("expected 410 Gone for Yimo's invalidated _s/<sid> after reset, got %d %s", wYimoAfterReset.Code, wYimoAfterReset.Body.String())
+	}
+	wSuningAfterReset := doReq(http.MethodGet, suningBase+"/exam", nil, nil, nil)
+	if wSuningAfterReset.Code != http.StatusOK || !strings.Contains(wSuningAfterReset.Body.String(), "PUT:suning-isolated-ok") {
+		t.Fatalf("Yimo reset MUST NOT disturb Suning's _s/<sid> session: %d %s", wSuningAfterReset.Code, wSuningAfterReset.Body.String())
+	}
+
+	// 10. Negative security & lifecycle checks: unknown sid -> 401, expired sid -> 410,
+	//     in-preview _s/<sid>/_reset -> 410 (self-only), forbidden ?token= -> 400, stopped candidate -> 410.
+	if wUnknown := doReq(http.MethodGet, "/app-preview/_s/nonexistent-sid/exam", nil, nil, nil); wUnknown.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unknown _s sid, got %d", wUnknown.Code)
+	}
+	// Mint a third session for Yimo, expire it on the server, and verify 410 Gone.
+	wLaunchExp := doReq(http.MethodPost, "/api/webuddy/preview/candidates/cand-native/launch", map[string]any{
+		"projectId": "proj-wexam",
+		"entryPath": "/login",
+	}, yimoCk, map[string]string{"Origin": "http://127.0.0.1:8080"})
+	var expDTO candidatePreviewStatusDTO
+	_ = json.Unmarshal(wLaunchExp.Body.Bytes(), &expDTO)
+	wExpAuth := doReq(http.MethodGet, expDTO.AuthBootstrapURL, nil, nil, nil)
+	expSID := strings.Split(strings.TrimPrefix(wExpAuth.Header().Get("Location"), "/app-preview/_s/"), "/")[0]
+	mgr.mu.Lock()
+	if s := mgr.sessions[expSID]; s != nil {
+		s.ExpiresAt = s.ExpiresAt.Add(-2 * previewSessionTTL)
+	}
+	mgr.mu.Unlock()
+	if wExpired := doReq(http.MethodGet, "/app-preview/_s/"+expSID+"/exam", nil, nil, map[string]string{"Accept": "text/html"}); wExpired.Code != http.StatusGone {
+		t.Fatalf("expected 410 Gone for expired _s sid, got %d %s", wExpired.Code, wExpired.Body.String())
+	}
+	// Mint a fourth session for Yimo and call in-preview POST /app-preview/_s/<sid>/_reset -> invalidates ONLY Yimo, Suning intact!
+	wLaunchRst := doReq(http.MethodPost, "/api/webuddy/preview/candidates/cand-native/launch", map[string]any{
+		"projectId": "proj-wexam",
+		"entryPath": "/login",
+	}, yimoCk, map[string]string{"Origin": "http://127.0.0.1:8080"})
+	var rstDTO candidatePreviewStatusDTO
+	_ = json.Unmarshal(wLaunchRst.Body.Bytes(), &rstDTO)
+	wRstAuth := doReq(http.MethodGet, rstDTO.AuthBootstrapURL, nil, nil, nil)
+	rstSID := strings.Split(strings.TrimPrefix(wRstAuth.Header().Get("Location"), "/app-preview/_s/"), "/")[0]
+	if wInRst := doReq(http.MethodPost, "/app-preview/_s/"+rstSID+"/_reset", nil, nil, map[string]string{"Origin": "http://127.0.0.1:17390"}); wInRst.Code != http.StatusOK {
+		t.Fatalf("in-preview _s/_reset failed: %d %s", wInRst.Code, wInRst.Body.String())
+	}
+	if wAfterInRst := doReq(http.MethodGet, "/app-preview/_s/"+rstSID+"/exam", nil, nil, nil); wAfterInRst.Code != http.StatusGone {
+		t.Fatalf("expected 410 Gone after in-preview _s/_reset, got %d", wAfterInRst.Code)
+	}
+	if wSuningStill := doReq(http.MethodGet, suningBase+"/exam", nil, nil, nil); wSuningStill.Code != http.StatusOK || !strings.Contains(wSuningStill.Body.String(), "PUT:suning-isolated-ok") {
+		t.Fatalf("in-preview _s/_reset by Yimo must not affect Suning: %d %s", wSuningStill.Code, wSuningStill.Body.String())
+	}
+	if wBadQ := doReq(http.MethodGet, suningBase+"/exam?token=leak", nil, nil, nil); wBadQ.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for forbidden ?token= on _s, got %d", wBadQ.Code)
+	}
+	if wStop := doReq(http.MethodPost, "/api/webuddy/preview/candidates/cand-native/stop", nil, yimoCk, map[string]string{"Origin": "http://127.0.0.1:8080"}); wStop.Code != http.StatusOK {
+		t.Fatalf("stop candidate failed: %d", wStop.Code)
+	}
+	if wStopped := doReq(http.MethodGet, suningBase+"/exam", nil, nil, nil); wStopped.Code != http.StatusGone {
+		t.Fatalf("expected 410 Gone for _s/<sid> after candidate stopped, got %d %s", wStopped.Code, wStopped.Body.String())
 	}
 }

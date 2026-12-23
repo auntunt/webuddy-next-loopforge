@@ -1113,20 +1113,19 @@ func (h *collabOnboardingHandlers) serveStartPage(c *gin.Context) {
 			continue
 		}
 		dlRows.WriteString(fmt.Sprintf(
-			`<div class="dl-row" data-platform="%s" data-arch="%s"><div><div class="dl-title">%s</div><div class="dl-meta">%s · %s</div></div><a class="btn btn-secondary" href="%s">下载安装包</a></div>`,
+			`<div class="dl-row" data-platform="%s" data-arch="%s"><div><div class="dl-title">%s</div><div class="dl-meta">%s</div></div><a class="btn btn-secondary" href="%s">下载安装包</a></div>`,
 			html.EscapeString(a.Platform),
 			html.EscapeString(a.Arch),
 			html.EscapeString(a.Label),
-			html.EscapeString(a.Filename),
 			html.EscapeString(formatByteSize(a.Size)),
 			html.EscapeString(a.Download),
 		))
 	}
 	if dlRows.Len() == 0 {
-		dlRows.WriteString(`<div class="empty">当前环境尚未上传安装包，可直接打开已安装的 Webuddy Companion 或查看 <a href="/deploy/desktop">/deploy/desktop</a>。</div>`)
+		dlRows.WriteString(`<div class="empty">当前环境暂未上传桌面安装包，若已安装可直接进入第 2 步打开桌面端，或<a href="/deploy/desktop">查看安装说明与全部下载项</a>。</div>`)
 	}
 
-	signedInBanner := `<p class="hint">首次使用？打开桌面客户端，填入下方服务器地址与管理员发放的<strong>短期一次性邀请码</strong>即可直接加入团队，无需复制网页 API Token。</p>`
+	signedInBanner := `<p class="hint">安装并打开 Webuddy 桌面端后，点击「连接团队」，填入下方团队地址和管理员发放的<strong>一次性邀请码</strong>即可直接加入团队。</p>`
 	pairButtonHTML := ""
 	if loggedIn && user != nil {
 		display := strings.TrimSpace(user.ChineseName)
@@ -1134,16 +1133,16 @@ func (h *collabOnboardingHandlers) serveStartPage(c *gin.Context) {
 			display = user.LoginName
 		}
 		signedInBanner = fmt.Sprintf(
-			`<p class="hint">当前网页已登录为 <strong>%s</strong>。您可以一键生成短期一次性配对码并唤起已安装的桌面客户端，或在客户端内手动输入邀请码加入。</p>`,
+			`<p class="hint">当前已登录为 <strong>%s</strong>。点击下方按钮一键打开桌面端并自动加入团队；如果桌面端未自动弹出，页面会直接展示短期配对码，复制后粘贴到桌面「连接团队」窗口即可。</p>`,
 			html.EscapeString(display),
 		)
-		pairButtonHTML = `<button type="button" id="wbPairBtn" class="btn btn-primary">打开桌面客户端并配对当前账号</button>`
+		pairButtonHTML = `<button type="button" id="wbPairBtn" class="btn btn-primary">一键打开桌面端并加入团队</button>`
 	}
 
 	topicActionHTML := ""
 	if topicDeepLink != "" {
 		topicActionHTML = fmt.Sprintf(
-			`<button type="button" id="wbOpenTopicBtn" class="btn %s" data-deeplink="%s">在桌面客户端只读打开该议题</button>`,
+			`<button type="button" id="wbOpenTopicBtn" class="btn %s" data-deeplink="%s">在桌面端打开此议题</button>`,
 			func() string {
 				if pairButtonHTML == "" {
 					return "btn-primary"
@@ -1161,10 +1160,16 @@ func (h *collabOnboardingHandlers) serveStartPage(c *gin.Context) {
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>开始使用 Webuddy 桌面端</title>
 <style>
-  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #f6f7f9; color: #111827; margin: 0; padding: 32px 16px; }
-  .wrap { max-width: 740px; margin: 0 auto; }
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif; background: #f6f7f9; color: #111827; margin: 0; padding: 32px 16px; }
+  .wrap { max-width: 760px; margin: 0 auto; }
   h1 { font-size: 26px; margin: 0 0 8px; }
-  .sub { color: #4b5563; font-size: 14px; margin-bottom: 20px; }
+  .sub { color: #4b5563; font-size: 14px; line-height: 1.6; margin-bottom: 20px; }
+  .steps { list-style: none; padding: 0; margin: 0 0 18px; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+  @media (max-width: 640px) { .steps { grid-template-columns: 1fr; } }
+  .step { background: #fff; border: 1px solid #e5e7eb; border-radius: 12px; padding: 14px 16px; }
+  .step-num { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; border-radius: 999px; background: #eff6ff; color: #1d4ed8; font-size: 12px; font-weight: 700; margin-bottom: 8px; }
+  .step-title { font-size: 14px; font-weight: 600; color: #111827; margin: 0 0 4px; }
+  .step-desc { font-size: 12.5px; color: #4b5563; line-height: 1.5; margin: 0; }
   .card { background: #fff; border: 1px solid #e5e7eb; border-radius: 14px; padding: 20px; margin-bottom: 16px; }
   .card h2 { font-size: 16px; margin: 0 0 10px; }
   .hint { color: #374151; font-size: 14px; line-height: 1.6; margin: 0 0 14px; }
@@ -1185,39 +1190,87 @@ func (h *collabOnboardingHandlers) serveStartPage(c *gin.Context) {
   .status.show { display: block; }
   .status.err { background: #fef2f2; border: 1px solid #fecaca; color: #991b1b; }
   .status.info { background: #eff6ff; border: 1px solid #bfdbfe; color: #1e40af; }
+  .status.ok { background: #ecfdf5; border: 1px solid #a7f3d0; color: #065f46; }
+  .pair-fallback { margin-top: 14px; padding: 14px 16px; border-radius: 10px; background: #f8fafc; border: 1px solid #cbd5e1; display: none; }
+  .pair-fallback.show { display: block; }
+  .pair-fallback-title { font-size: 13.5px; font-weight: 600; color: #0f172a; margin: 0 0 6px; }
+  .pair-fallback-desc { font-size: 12.5px; color: #475569; line-height: 1.55; margin: 0 0 10px; }
+  .pair-code-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+  .pair-code-value { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 17px; font-weight: 700; letter-spacing: 0.06em; padding: 8px 12px; border-radius: 8px; background: #fff; border: 1px solid #cbd5e1; color: #0f172a; user-select: all; }
+  .pair-code-meta { font-size: 12px; color: #64748b; margin-top: 8px; }
+  .guide-list { margin: 0; padding-left: 18px; color: #374151; font-size: 13.5px; line-height: 1.7; }
   .empty { color: #6b7280; font-size: 13px; padding: 8px 0; }
+  .hidden { display: none !important; }
 </style>
 </head>
 <body data-server-url="%s" data-topic-id="%s" data-project-id="%s">
 <div class="wrap">
-  <h1>欢迎使用 Webuddy 桌面端</h1>
-  <div class="sub">团队协作客户端入口 · 复用 <a href="/deploy/desktop">/deploy/desktop</a> 与 <code>webuddy://</code> 协议</div>
+  <h1>开始使用 Webuddy 桌面端</h1>
+  <div class="sub">只需三步即可加入团队工作台，在桌面窗口直接发起需求、在线体验效果并完成验收。</div>
+
+  <ol class="steps" aria-label="上手三步骤">
+    <li class="step">
+      <span class="step-num">1</span>
+      <div class="step-title">① 下载并安装 Webuddy 桌面端</div>
+      <p class="step-desc">选择当前电脑对应的安装包完成安装；若已安装可直接进入下一步。</p>
+    </li>
+    <li class="step">
+      <span class="step-num">2</span>
+      <div class="step-title">② 一键打开或输入配对码加入团队</div>
+      <p class="step-desc">点击一键打开桌面端；若未自动弹出，复制短期配对码粘贴到桌面「连接团队」窗口。</p>
+    </li>
+    <li class="step">
+      <span class="step-num">3</span>
+      <div class="step-title">③ 在桌面窗口直接发起与验收需求</div>
+      <p class="step-desc">在一个桌面窗口内查看待办、在线试用最新效果并一键确认签收。</p>
+    </li>
+  </ol>
 
   <div class="card">
-    <h2>1. 直接打开已安装的桌面客户端</h2>
+    <h2>① 下载并安装 Webuddy 桌面端</h2>
+    %s
+    <div class="actions">
+      <a class="btn btn-secondary" href="/deploy/desktop">查看全部系统安装包</a>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>② 一键打开或输入配对码加入团队</h2>
     %s
     <div class="field">
-      <label for="wbServerInput">团队服务器地址</label>
-      <input id="wbServerInput" type="url" value="%s" placeholder="https://your-webuddy-server">
+      <label for="wbServerInput">团队地址</label>
+      <input id="wbServerInput" type="url" value="%s" placeholder="https://your-team-address">
     </div>
     <div class="field">
-      <label for="wbCodeInput">短期一次性邀请码（可选，用于唤起客户端直接配对或保留备用）</label>
+      <label for="wbCodeInput">一次性邀请码或配对码（选填）</label>
       <input id="wbCodeInput" type="text" autocomplete="off" spellcheck="false" placeholder="例如 WB-XXXX-XXXX-XXXX">
     </div>
     <div class="actions">
       %s
       %s
-      <button type="button" id="wbLaunchInviteBtn" class="btn btn-secondary">用邀请码唤起桌面端</button>
+      <button type="button" id="wbLaunchInviteBtn" class="btn btn-secondary">用邀请码打开桌面端</button>
+      <button type="button" id="wbShowPairCodeBtn" class="btn btn-secondary hidden">桌面端未弹出？查看配对码</button>
     </div>
     <div id="wbStartStatus" class="status" role="status" aria-live="polite"></div>
+    <div id="wbPairFallback" class="pair-fallback" aria-live="polite">
+      <div class="pair-fallback-title">桌面端未自动打开？请使用下方短期配对码手动加入</div>
+      <p class="pair-fallback-desc">打开已安装的 Webuddy 桌面端，进入「连接团队」窗口，粘贴下方短期配对码并确认团队地址即可加入团队。</p>
+      <div class="pair-code-row">
+        <code id="wbPairCodeText" class="pair-code-value"></code>
+        <button type="button" id="wbCopyPairCodeBtn" class="btn btn-primary">复制配对码</button>
+        <button type="button" id="wbCopyServerBtn" class="btn btn-secondary">复制团队地址</button>
+      </div>
+      <div id="wbPairCodeMeta" class="pair-code-meta">该配对码仅短期有效且仅可使用一次，请勿转发给他人。</div>
+    </div>
   </div>
 
   <div class="card">
-    <h2>2. 下载对应系统的桌面客户端</h2>
-    %s
-    <div class="actions">
-      <a class="btn btn-secondary" href="/deploy/desktop">查看全部安装包与校验信息</a>
-    </div>
+    <h2>③ 在桌面窗口直接发起与验收需求</h2>
+    <ul class="guide-list">
+      <li>加入团队后，桌面首页会自动同步你的待处理事项与团队最新进展。</li>
+      <li>收到新交付版本时，可直接点击「立即体验」在线试用，提出修改意见或一键签收。</li>
+      <li>所有沟通记录、版本进展与验收结果都在桌面端实时同步，无需反复切换网页。</li>
+    </ul>
   </div>
 </div>
 <script src="/start.js"></script>
@@ -1226,18 +1279,19 @@ func (h *collabOnboardingHandlers) serveStartPage(c *gin.Context) {
 		html.EscapeString(origin),
 		html.EscapeString(topicID),
 		html.EscapeString(projectID),
+		dlRows.String(),
 		signedInBanner,
 		html.EscapeString(origin),
 		pairButtonHTML,
 		topicActionHTML,
-		dlRows.String(),
 	)
 	c.Data(http.StatusOK, "text/html; charset=utf-8", []byte(page))
 }
 
 // GET /start.js
 // External script for /start (complies with strict script-src 'self' CSP).
-// Preserves user inputs if webuddy:// launch fails or desktop is not yet installed.
+// Preserves user inputs if desktop app launch fails or is not yet installed,
+// and displays a one-click copyable short-lived pairing code fallback.
 func (h *collabOnboardingHandlers) serveStartScript(c *gin.Context) {
 	c.Header("Cache-Control", "no-store")
 	c.Header("X-Content-Type-Options", "nosniff")
@@ -1248,23 +1302,86 @@ func (h *collabOnboardingHandlers) serveStartScript(c *gin.Context) {
   var pairBtn = document.getElementById('wbPairBtn');
   var topicBtn = document.getElementById('wbOpenTopicBtn');
   var inviteBtn = document.getElementById('wbLaunchInviteBtn');
+  var showPairBtn = document.getElementById('wbShowPairCodeBtn');
+  var pairFallbackEl = document.getElementById('wbPairFallback');
+  var pairCodeTextEl = document.getElementById('wbPairCodeText');
+  var pairCodeMetaEl = document.getElementById('wbPairCodeMeta');
+  var copyPairBtn = document.getElementById('wbCopyPairCodeBtn');
+  var copyServerBtn = document.getElementById('wbCopyServerBtn');
   var body = document.body || {};
   var topicId = (body.dataset && body.dataset.topicId) || '';
   var projectId = (body.dataset && body.dataset.projectId) || '';
+  var currentPairCode = '';
+  var currentPairExpiresAt = '';
 
   function showStatus(msg, kind) {
     if (!statusEl) return;
     statusEl.textContent = msg;
-    statusEl.className = 'status show ' + (kind === 'err' ? 'err' : 'info');
+    var cls = 'info';
+    if (kind === 'err') cls = 'err';
+    else if (kind === 'ok') cls = 'ok';
+    statusEl.className = 'status show ' + cls;
   }
 
-  function launchDeepLink(url, fallbackMsg) {
+  function showPairCodeFallback(code, expiresAt, customStatus) {
+    if (!code) return;
+    currentPairCode = code;
+    currentPairExpiresAt = expiresAt || '';
+    if (pairCodeTextEl) pairCodeTextEl.textContent = code;
+    if (pairCodeMetaEl) {
+      var hint = '该短期配对码仅可使用一次，请打开桌面端「连接团队」窗口粘贴使用。';
+      if (currentPairExpiresAt) {
+        try {
+          var d = new Date(currentPairExpiresAt);
+          if (!isNaN(d.getTime())) {
+            hint = '有效至 ' + d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) + '，仅可使用一次。请打开桌面端「连接团队」窗口粘贴使用。';
+          }
+        } catch (e) {}
+      }
+      pairCodeMetaEl.textContent = hint;
+    }
+    if (pairFallbackEl) pairFallbackEl.className = 'pair-fallback show';
+    if (copyPairBtn) copyPairBtn.textContent = '复制配对码';
+    if (customStatus) showStatus(customStatus, 'info');
+  }
+
+  function copyPlainText(text, onDone) {
+    if (!text) return;
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      navigator.clipboard.writeText(text).then(function () {
+        onDone(true);
+      }).catch(function () {
+        onDone(legacyCopy(text));
+      });
+      return;
+    }
+    onDone(legacyCopy(text));
+  }
+
+  function legacyCopy(text) {
+    try {
+      var ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      var ok = document.execCommand('copy');
+      document.body.removeChild(ta);
+      return Boolean(ok);
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function launchDeepLink(url, fallbackMsg, onFallback) {
     var blurred = false;
     var onBlur = function () { blurred = true; };
     var onVis = function () { if (document.hidden) blurred = true; };
     window.addEventListener('blur', onBlur, { once: true });
     document.addEventListener('visibilitychange', onVis, { once: true });
-    showStatus('正在尝试唤起本地 Webuddy Companion 桌面端…', 'info');
+    showStatus('正在尝试打开 Webuddy 桌面端…', 'info');
     try {
       window.location.href = url;
     } catch (e) {
@@ -1274,18 +1391,63 @@ func (h *collabOnboardingHandlers) serveStartScript(c *gin.Context) {
       window.removeEventListener('blur', onBlur);
       document.removeEventListener('visibilitychange', onVis);
       if (!blurred) {
+        if (typeof onFallback === 'function') onFallback();
         showStatus(
-          fallbackMsg || '未能自动打开桌面客户端。您的输入已保留，请先下载安装上方客户端，或在已打开的客户端内点击「加入团队」粘贴邀请码。',
+          fallbackMsg || '未能自动打开桌面客户端。您的输入已保留，请先下载安装桌面端，或在桌面端「连接团队」窗口粘贴配对码加入。',
           'err'
         );
       }
     }, 1800);
   }
 
+  if (copyPairBtn) {
+    copyPairBtn.addEventListener('click', function () {
+      if (!currentPairCode) return;
+      copyPlainText(currentPairCode, function (ok) {
+        if (ok) {
+          copyPairBtn.textContent = '已复制 ✓';
+          showStatus('已复制短期配对码，请打开 Webuddy 桌面端，在「连接团队」窗口中粘贴并确认加入。', 'ok');
+          window.setTimeout(function () {
+            if (copyPairBtn) copyPairBtn.textContent = '复制配对码';
+          }, 2400);
+        } else {
+          showStatus('请手动选中并复制上方配对码，再粘贴到桌面端「连接团队」窗口。', 'info');
+        }
+      });
+    });
+  }
+
+  if (copyServerBtn) {
+    copyServerBtn.addEventListener('click', function () {
+      var server = (serverInput && serverInput.value ? serverInput.value.trim() : '');
+      if (!server) return;
+      copyPlainText(server, function (ok) {
+        if (ok) {
+          copyServerBtn.textContent = '已复制地址 ✓';
+          showStatus('已复制团队地址，可在桌面端「连接团队」窗口中直接粘贴。', 'ok');
+          window.setTimeout(function () {
+            if (copyServerBtn) copyServerBtn.textContent = '复制团队地址';
+          }, 2400);
+        }
+      });
+    });
+  }
+
+  if (showPairBtn) {
+    showPairBtn.addEventListener('click', function () {
+      if (!currentPairCode) return;
+      showPairCodeFallback(
+        currentPairCode,
+        currentPairExpiresAt,
+        '已为您展示短期配对码。您的输入已保留，请点击「复制配对码」后粘贴到桌面端「连接团队」窗口。'
+      );
+    });
+  }
+
   if (pairBtn) {
     pairBtn.addEventListener('click', function () {
       pairBtn.disabled = true;
-      showStatus('正在生成一次性短期配对码…', 'info');
+      showStatus('正在为您准备一次性短期配对码…', 'info');
       fetch('/api/onboarding/pair-codes', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1299,9 +1461,17 @@ func (h *collabOnboardingHandlers) serveStartScript(c *gin.Context) {
           if (!res.ok || !res.data || !res.data.deepLink) {
             throw new Error((res.data && res.data.error) || '生成配对码失败，请重试');
           }
+          currentPairCode = res.data.code || '';
+          currentPairExpiresAt = res.data.expiresAt || '';
+          if (currentPairCode && showPairBtn) {
+            showPairBtn.classList.remove('hidden');
+          }
           launchDeepLink(
             res.data.deepLink,
-            '未能自动唤起桌面端。您可先下载安装客户端，或直接复制刚才生成的短期邀请码/配对码在客户端内完成加入。'
+            '未能自动打开桌面端。您的输入已保留，请点击下方「复制配对码」，手动打开 Webuddy 桌面端并在「连接团队」窗口中粘贴加入。',
+            function () {
+              showPairCodeFallback(currentPairCode, currentPairExpiresAt);
+            }
           );
         })
         .catch(function (err) {
@@ -1319,7 +1489,7 @@ func (h *collabOnboardingHandlers) serveStartScript(c *gin.Context) {
       if (!link) return;
       launchDeepLink(
         link,
-        '未能自动打开桌面客户端。请确认已安装 Webuddy Companion 并注册 webuddy:// 协议；当前页面内容已保留，可重试。'
+        '未能自动打开桌面端。您的输入已保留，请确认已安装并启动 Webuddy 桌面端后重试。'
       );
     });
   }
@@ -1329,7 +1499,7 @@ func (h *collabOnboardingHandlers) serveStartScript(c *gin.Context) {
       var code = (codeInput && codeInput.value ? codeInput.value.trim() : '');
       var server = (serverInput && serverInput.value ? serverInput.value.trim() : '');
       if (!code) {
-        showStatus('请先输入管理员提供的短期一次性邀请码，或在桌面端打开后再输入。', 'err');
+        showStatus('请先输入管理员提供的一次性邀请码，或在桌面端「连接团队」窗口中输入。', 'err');
         if (codeInput) codeInput.focus();
         return;
       }
@@ -1340,7 +1510,10 @@ func (h *collabOnboardingHandlers) serveStartScript(c *gin.Context) {
       if (projectId) params.set('projectId', projectId);
       launchDeepLink(
         'webuddy://pair?' + params.toString(),
-        '未能自动唤起桌面客户端。您填写的服务器地址和邀请码已保留在页面中，请安装桌面端后打开并粘贴完成加入。'
+        '未能自动打开桌面端。您的输入已保留，请手动打开 Webuddy 桌面端，在「连接团队」窗口粘贴该邀请码即可加入。',
+        function () {
+          showPairCodeFallback(code, '');
+        }
       );
     });
   }
