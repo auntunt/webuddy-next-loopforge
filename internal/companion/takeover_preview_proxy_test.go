@@ -427,4 +427,25 @@ func TestAutoFreezeAndLocalTakeoverEndpoint_EndToEndAndNegativeControl(t *testin
 	if pickErr != nil || chosen.ID != posOut.Worktree.ID {
 		t.Fatalf("selectManagedWorktreeCandidate must accept verified takeover worktree without branch mismatch: chosen=%+v err=%v", chosen, pickErr)
 	}
+
+	// 4. Verify POST /api/collab/topics/:id/candidates/:candidateId/local-freeze freezes & uploads on-demand (incl. Chinese filename)!
+	if err := os.MkdirAll(filepath.Join(dutyRepo, "docs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dutyRepo, "docs", "出题方案指导手册.md"), []byte("# 更新手册\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dutyHTTP := NewServer(dutySvc)
+	lfBody, _ := json.Marshal(map[string]any{
+		"worktreePath":   dutyRepo,
+		"targetBranch":   "vnet",
+		"baselineCommit": baselineSHA,
+	})
+	lfReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:17390/api/collab/topics/topic-e2e/candidates/cand-v1/local-freeze", bytes.NewReader(lfBody))
+	lfReq.Header.Set("Content-Type", "application/json")
+	lfW := httptest.NewRecorder()
+	dutyHTTP.ServeHTTP(lfW, lfReq)
+	if lfW.Code != http.StatusOK || !strings.Contains(lfW.Body.String(), `"uploaded":true`) || !strings.Contains(lfW.Body.String(), "docs/出题方案指导手册.md") {
+		t.Fatalf("local-freeze endpoint failed: code=%d body=%s", lfW.Code, lfW.Body.String())
+	}
 }

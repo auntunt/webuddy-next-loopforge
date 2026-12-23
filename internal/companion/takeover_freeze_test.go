@@ -447,3 +447,67 @@ func TestTakeoverFreeze_NegativeControls_StopsAtIncompleteWithZeroModelCalls(t *
 		}
 	})
 }
+
+func TestTakeoverFreeze_NonASCIIChineseFilenames(t *testing.T) {
+	ctx := context.Background()
+	_, dutyRepo, localRepo, baselineSHA := setupTwoDeviceRepos(t, "vnet")
+
+	// Modify and create non-ASCII Chinese filenames (like real WExam docs/出题方案指导手册.md).
+	docsDir := filepath.Join(dutyRepo, "docs")
+	if err := os.MkdirAll(docsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	zhRel := "docs/出题方案指导手册.md"
+	zhContent := "# 出题方案指导手册\n\n简答题禁止拖拽输入，保底分需满 10 个汉字。\n"
+	if err := os.WriteFile(filepath.Join(dutyRepo, filepath.FromSlash(zhRel)), []byte(zhContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dutyRepo, "server", "grading.js"), []byte("exports.floor = (cn >= 10 ? 0.5 : 0);\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	dutySvc := newTestCompanionService(t, "duty-zh")
+	frozen, err := dutySvc.FreezeCandidateSnapshot(ctx, FreezeCandidateRequest{
+		WorktreePath:   dutyRepo,
+		TopicID:        "topic-zh-doc",
+		CandidateID:    "cand-v1-zh",
+		VersionLabel:   "V1",
+		ProjectID:      "proj-wexam",
+		TargetBranch:   "vnet",
+		BaselineCommit: baselineSHA,
+	})
+	if err != nil {
+		t.Fatalf("FreezeCandidateSnapshot with Chinese filename failed: %v", err)
+	}
+	if _, ok := frozen.Manifest.KeyFileDigests[zhRel]; !ok {
+		t.Fatalf("expected unquoted Chinese path %q in KeyFileDigests, got %+v", zhRel, frozen.Manifest.KeyFileDigests)
+	}
+	for k := range frozen.Manifest.KeyFileDigests {
+		if strings.HasPrefix(k, `"`) || strings.Contains(k, `\345`) {
+			t.Fatalf("octal-escaped path leaked into KeyFileDigests: %q", k)
+		}
+	}
+
+	// Reconstruct V1 on local machine via snapshot archive & verify exact tree SHA + Chinese file content!
+	localSvc := newTestCompanionService(t, "linxi-zh")
+	modelCalls := 0
+	res, err := localSvc.TakeoverFrozenCandidate(ctx, TakeoverFrozenCandidateRequest{
+		Manifest:             frozen.Manifest,
+		RepoPath:             localRepo,
+		SnapshotArchiveBytes: frozen.SnapshotArchiveBytes,
+		RunV2Model: func(_ context.Context, wtPath string) error {
+			modelCalls++
+			got, rErr := os.ReadFile(filepath.Join(wtPath, filepath.FromSlash(zhRel)))
+			if rErr != nil || string(got) != zhContent {
+				t.Fatalf("reconstructed Chinese file mismatch: err=%v got=%q", rErr, string(got))
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("TakeoverFrozenCandidate with Chinese filename failed: %v", err)
+	}
+	if !res.Verification.CanStartV2 || !res.Verification.TreeMatched || res.Verification.ActualTreeSHA != frozen.Manifest.FrozenTreeSHA || modelCalls != 1 {
+		t.Fatalf("Chinese filename takeover verification failed: ver=%+v calls=%d", res.Verification, modelCalls)
+	}
+}

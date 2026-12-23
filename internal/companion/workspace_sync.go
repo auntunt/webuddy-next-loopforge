@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -682,7 +683,7 @@ func (s *Service) FreezeCandidateSnapshot(ctx context.Context, req FreezeCandida
 	}
 
 	// Verify zero handoff/webuddy metadata leaked into the frozen business tree.
-	lsOut, err := gitOutput(ctx, wtPath, "ls-tree", "-r", "--name-only", treeSHA)
+	lsOut, err := gitOutput(ctx, wtPath, "-c", "core.quotepath=false", "ls-tree", "-r", "--name-only", treeSHA)
 	if err != nil {
 		return out, fmt.Errorf("inspect frozen tree: %w", err)
 	}
@@ -735,7 +736,7 @@ func (s *Service) FreezeCandidateSnapshot(ctx context.Context, req FreezeCandida
 
 	changedSet := map[string]string{} // path -> status (A/M/D/...)
 	if baseline != "" && baseline != frozenCommitSHA {
-		if diffNames, dErr := gitOutput(ctx, wtPath, "diff", "--name-status", "--no-renames", baseline, frozenCommitSHA); dErr == nil {
+		if diffNames, dErr := gitOutput(ctx, wtPath, "-c", "core.quotepath=false", "diff", "--name-status", "--no-renames", baseline, frozenCommitSHA); dErr == nil {
 			for _, line := range strings.Split(diffNames, "\n") {
 				line = strings.TrimSpace(line)
 				if line == "" {
@@ -753,7 +754,7 @@ func (s *Service) FreezeCandidateSnapshot(ctx context.Context, req FreezeCandida
 				changedSet[rel] = st
 			}
 		}
-		if patchBytes, pErr := gitBytesWithEnv(ctx, wtPath, nil, "diff", "--binary", baseline, frozenCommitSHA); pErr == nil {
+		if patchBytes, pErr := gitBytesWithEnv(ctx, wtPath, nil, "-c", "core.quotepath=false", "diff", "--binary", baseline, frozenCommitSHA); pErr == nil {
 			out.BaselinePatch = string(patchBytes)
 		}
 	} else {
@@ -880,7 +881,7 @@ func (s *Service) FreezeCandidateSnapshot(ctx context.Context, req FreezeCandida
 }
 
 func isWorktreeDirty(ctx context.Context, dir string) (bool, error) {
-	statusOut, err := gitOutput(ctx, dir, "status", "--porcelain")
+	statusOut, err := gitOutput(ctx, dir, "-c", "core.quotepath=false", "status", "--porcelain")
 	if err != nil {
 		return false, err
 	}
@@ -1433,6 +1434,7 @@ func (s *Service) autoFreezeDeliveredLoopCandidate(ctx context.Context, loopStat
 
 	sheet, err := s.API().GetCollabDeliverySheet(freezeCtx, loopState.TopicID)
 	if err != nil {
+		log.Printf("auto-freeze candidate %s (fetch delivery-sheet): %v", loopState.TopicID, err)
 		return
 	}
 	var cand *domain.DeliveryCandidateView
@@ -1449,6 +1451,7 @@ func (s *Service) autoFreezeDeliveredLoopCandidate(ctx context.Context, loopStat
 		cand = &sheet.Candidates[len(sheet.Candidates)-1]
 	}
 	if cand == nil || strings.TrimSpace(cand.ID) == "" {
+		log.Printf("auto-freeze candidate %s: no candidate found in delivery-sheet (eventID=%s)", loopState.TopicID, eventID)
 		return
 	}
 
@@ -1476,7 +1479,10 @@ func (s *Service) autoFreezeDeliveredLoopCandidate(ctx context.Context, loopStat
 		PushRefToRemote:  false,
 	})
 	if err != nil {
+		log.Printf("auto-freeze candidate %s/%s: %v", loopState.TopicID, cand.ID, err)
 		return
 	}
-	_ = s.uploadFrozenCandidateSnapshot(freezeCtx, loopState.TopicID, cand.ID, frozen)
+	if err := s.uploadFrozenCandidateSnapshot(freezeCtx, loopState.TopicID, cand.ID, frozen); err != nil {
+		log.Printf("auto-freeze candidate %s/%s (upload): %v", loopState.TopicID, cand.ID, err)
+	}
 }
