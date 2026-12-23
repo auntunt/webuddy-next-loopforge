@@ -456,4 +456,30 @@ func TestPreviewRewriteJSRootNav_DynamicLocationAssignAndWExamAutoSeed(t *testin
 	if err != nil || string(seededBytes) != "SEEDED_DEMO_OK" {
 		t.Fatalf("expected scripts/seed_demo.js to seed DATA_DIR/exam.db automatically: err=%v content=%q logs=%v", err, string(seededBytes), inst.snapshotLogs())
 	}
+
+	// 4. WEBUDDY_PREVIEW_NODE_MODULES_DIR env fallback symlinks prebuilt node_modules when sourceRepoPath is empty.
+	fallbackNM := filepath.Join(tmp, "prebuilt_nm")
+	if err := os.MkdirAll(filepath.Join(fallbackNM, "dummy-mod"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	snapDir2 := filepath.Join(tmp, "snap2")
+	dataDir2 := filepath.Join(tmp, "data2")
+	_ = os.MkdirAll(snapDir2, 0o755)
+	_ = os.MkdirAll(dataDir2, 0o755)
+	_ = os.WriteFile(filepath.Join(snapDir2, "package.json"), []byte(pkgJSON), 0o644)
+	_ = os.WriteFile(filepath.Join(snapDir2, "server.js"), []byte(serverJS), 0o644)
+	t.Setenv("WEBUDDY_PREVIEW_NODE_MODULES_DIR", fallbackNM)
+
+	inst2 := &candidatePreviewInstance{
+		CandidateID: "cand-nm-fallback",
+		SnapshotDir: snapDir2,
+		DataRootDir: dataDir2,
+	}
+	if err := mgr.startIsolatedNodeOrStaticProcess(context.Background(), inst2, ""); err != nil {
+		t.Fatalf("startIsolatedNodeOrStaticProcess with WEBUDDY_PREVIEW_NODE_MODULES_DIR failed: %v", err)
+	}
+	defer inst2.stopProcessPreserveSnapshot()
+	if target, err := os.Readlink(filepath.Join(snapDir2, "node_modules")); err != nil || target != fallbackNM {
+		t.Fatalf("expected node_modules symlink to %s, got target=%q err=%v", fallbackNM, target, err)
+	}
 }

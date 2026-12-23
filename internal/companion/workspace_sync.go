@@ -540,7 +540,7 @@ func ComputeBusinessTreeSHA(ctx context.Context, wtPath string) (string, error) 
 		return "", err
 	}
 	_, _ = gitOutputWithEnv(ctx, wtPath, idxEnv, "rm", "-r", "--cached", "--ignore-unmatch", "-q", "--",
-		".webuddy", ".webuddy-handoff.md", ".webuddy-tmh-mcp.json")
+		".webuddy", ".webuddy-handoff.md", ".webuddy-tmh-mcp.json", "node_modules")
 	treeOut, err := gitOutputWithEnv(ctx, wtPath, idxEnv, "write-tree")
 	if err != nil {
 		return "", err
@@ -1414,5 +1414,69 @@ func sameOriginNormalized(a, b string) bool {
 		s = strings.TrimSuffix(s, ".git")
 		return s
 	}
-	return norm(a) == norm(b)
+	if norm(a) == norm(b) {
+		return true
+	}
+	return false
+}
+
+// autoFreezeDeliveredLoopCandidate freezes the delivered workspace business tree
+// right after a loop outcome flushes to the server and uploads its frozen commit/tree
+// manifest + snapshot archive to POST /api/collab/topics/:id/candidates/:candId/freeze.
+// Best-effort: never blocks or fails the already-recorded delivery receipt.
+func (s *Service) autoFreezeDeliveredLoopCandidate(ctx context.Context, loopState CollabLoopState, eventID, summary, commitRef string) {
+	if s == nil || s.API() == nil || strings.TrimSpace(loopState.TopicID) == "" || strings.TrimSpace(loopState.WorkspacePath) == "" {
+		return
+	}
+	freezeCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	defer cancel()
+
+	sheet, err := s.API().GetCollabDeliverySheet(freezeCtx, loopState.TopicID)
+	if err != nil {
+		return
+	}
+	var cand *domain.DeliveryCandidateView
+	for i := range sheet.Candidates {
+		if eventID != "" && strings.TrimSpace(sheet.Candidates[i].EventID) == strings.TrimSpace(eventID) {
+			cand = &sheet.Candidates[i]
+			break
+		}
+	}
+	if cand == nil && sheet.CurrentCandidate != nil {
+		cand = sheet.CurrentCandidate
+	}
+	if cand == nil && len(sheet.Candidates) > 0 {
+		cand = &sheet.Candidates[len(sheet.Candidates)-1]
+	}
+	if cand == nil || strings.TrimSpace(cand.ID) == "" {
+		return
+	}
+
+	baseline := firstNonEmptyStr(strings.TrimSpace(cand.BaselineCommit), strings.TrimSpace(cand.PatchBaseCommit))
+	if baseline == "" && loopState.baseline != nil {
+		baseline = strings.TrimSpace(loopState.baseline.Head)
+	}
+	targetBranch := firstNonEmptyStr(strings.TrimSpace(cand.ExpectedBranch), strings.TrimSpace(sheet.Topic.BaseBranch), strings.TrimSpace(loopState.ExpectedBranch))
+	devID, devName := s.DeviceIdentity()
+
+	frozen, err := s.FreezeCandidateSnapshot(freezeCtx, FreezeCandidateRequest{
+		WorktreePath:     loopState.WorkspacePath,
+		TopicID:          loopState.TopicID,
+		CandidateID:      cand.ID,
+		VersionLabel:     firstNonEmptyStr(cand.VersionLabel, "V1"),
+		ProjectID:        firstNonEmptyStr(loopState.ProjectID, sheet.Topic.ProjectID),
+		RepositoryID:     firstNonEmptyStr(loopState.RepositoryID, cand.RepositoryID, sheet.Topic.RepositoryID),
+		TargetBranch:     targetBranch,
+		BaselineCommit:   baseline,
+		SourceDeviceID:   devID,
+		SourceDeviceName: devName,
+		HandoffMarkdown:  strings.TrimSpace(summary),
+		OriginalPrompt:   firstNonEmptyStr(strings.TrimSpace(loopState.BaseGoalPrompt), strings.TrimSpace(loopState.GoalPrompt)),
+		AppliedRules:     append([]domain.CollabRuleRef(nil), loopState.RuleRefs...),
+		PushRefToRemote:  false,
+	})
+	if err != nil {
+		return
+	}
+	_ = s.uploadFrozenCandidateSnapshot(freezeCtx, loopState.TopicID, cand.ID, frozen)
 }
