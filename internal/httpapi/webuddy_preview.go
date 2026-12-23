@@ -1,9 +1,15 @@
 package httpapi
 
 import (
+	"archive/tar"
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"html"
@@ -16,6 +22,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -168,6 +175,19 @@ func allocFreeLocalPort() (int, error) {
 
 func detectPreviewQuickPaths(repoPath string) []string {
 	paths := []string{"/"}
+	seen := map[string]bool{"/": true}
+	// Detect WExam clean routes (server/index.js blocks direct *.html access).
+	if info, err := os.Stat(filepath.Join(repoPath, "server", "index.js")); err == nil && !info.IsDir() {
+		if _, pErr := os.Stat(filepath.Join(repoPath, "public", "exam.html")); pErr == nil {
+			for _, u := range []string{"/login", "/exam", "/result", "/admin"} {
+				if !seen[u] {
+					seen[u] = true
+					paths = append(paths, u)
+				}
+			}
+			return paths
+		}
+	}
 	candidates := []struct {
 		file string
 		url  string
@@ -177,7 +197,6 @@ func detectPreviewQuickPaths(repoPath string) []string {
 		{"admin.html", "/admin.html"},
 		{"login.html", "/login.html"},
 	}
-	seen := map[string]bool{"/": true}
 	for _, c := range candidates {
 		if info, err := os.Stat(filepath.Join(repoPath, c.file)); err == nil && !info.IsDir() {
 			if !seen[c.url] {
@@ -455,10 +474,10 @@ func (h *webuddyEnvHandlers) previewStop(c *gin.Context) {
 }
 
 var htmlRootAttrRe = regexp.MustCompile(`(?i)(\b(?:href|src|action)\s*=\s*["'])(/(?:[^/"'][^"']*)?["'])`)
-var jsRootNavRe = regexp.MustCompile(`(\b(?:window\.)?location(?:\.href\s*=|\s*=|\.(?:replace|assign)\s*\()\s*["'])(/(?:[^/"'][^"']*)?["'])`)
+var jsRootNavRe = regexp.MustCompile("(\\b(?:window\\.)?location(?:\\.href\\s*=|\\s*=|\\.(?:replace|assign)\\s*\\()\\s*[\"'`])(/(?:[^/\"'`][^\"'`]*)?[\"'`])")
 
 func rewriteJSRootNav(src, prefix string) string {
-	return jsRootNavRe.ReplaceAllStringFunc(src, func(m string) string {
+	out := jsRootNavRe.ReplaceAllStringFunc(src, func(m string) string {
 		sub := jsRootNavRe.FindStringSubmatch(m)
 		if len(sub) != 3 {
 			return m
@@ -468,17 +487,109 @@ func rewriteJSRootNav(src, prefix string) string {
 		}
 		return sub[1] + prefix + sub[2]
 	})
+	return rewriteDynamicLocationCalls(out, prefix)
+}
+
+func isJSIdentChar(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$'
+}
+
+// rewriteDynamicLocationCalls rewrites dynamic expressions passed to
+// location.assign(expr) / location.replace(expr) (e.g. WExam login.html's
+// location.assign(destination(me))) so runtime root-relative URLs stay inside
+// the isolated preview prefix via window.__wbPrevRw.
+func rewriteDynamicLocationCalls(src, prefix string) string {
+	targets := []string{"location.assign(", "location.replace("}
+	var b strings.Builder
+	b.Grow(len(src))
+	i := 0
+	for i < len(src) {
+		matched := ""
+		for _, tok := range targets {
+			if strings.HasPrefix(src[i:], tok) {
+				if i == 0 || !isJSIdentChar(src[i-1]) {
+					matched = tok
+					break
+				}
+			}
+		}
+		if matched == "" {
+			b.WriteByte(src[i])
+			i++
+			continue
+		}
+		argStart := i + len(matched)
+		// Find balanced closing paren respecting JS quotes, template literals, and escapes.
+		depth := 1
+		j := argStart
+		var quote byte
+		for j < len(src) && depth > 0 {
+			ch := src[j]
+			if quote != 0 {
+				if ch == '\\' && j+1 < len(src) {
+					j += 2
+					continue
+				}
+				if ch == quote {
+					quote = 0
+				}
+				j++
+				continue
+			}
+			switch ch {
+			case '\'', '"', '`':
+				quote = ch
+			case '(':
+				depth++
+			case ')':
+				depth--
+				if depth == 0 {
+					goto foundEnd
+				}
+			}
+			j++
+		}
+	foundEnd:
+		if depth != 0 {
+			b.WriteString(matched)
+			i = argStart
+			continue
+		}
+		arg := strings.TrimSpace(src[argStart:j])
+		alreadyStaticPrefixed := len(arg) >= 2 &&
+			((arg[0] == '\'' && arg[len(arg)-1] == '\'') ||
+				(arg[0] == '"' && arg[len(arg)-1] == '"') ||
+				(arg[0] == '`' && arg[len(arg)-1] == '`')) &&
+			strings.HasPrefix(arg[1:len(arg)-1], prefix)
+		alreadyWrapped := strings.Contains(arg, "__wbPrevRw")
+		if arg == "" || alreadyStaticPrefixed || alreadyWrapped {
+			b.WriteString(src[i : j+1])
+		} else {
+			b.WriteString(matched)
+			b.WriteString("(window.__wbPrevRw?window.__wbPrevRw(")
+			b.WriteString(arg)
+			b.WriteString("):(")
+			b.WriteString(arg)
+			b.WriteString(")))")
+		}
+		i = j + 1
+	}
+	return b.String()
 }
 
 // ANY /app-preview/:projectId and /app-preview/:projectId/*path
 func (h *webuddyEnvHandlers) previewProxy(c *gin.Context) {
+	pid := strings.TrimSpace(c.Param("projectId"))
+	if pid == "_cand" {
+		h.candidatePreviewProxy(c)
+		return
+	}
 	if authRequired() {
 		if _, ok := h.requestUser(c.Request, true); !ok {
 			c.String(http.StatusUnauthorized, "请先登录 Webuddy 后再访问项目实时预览")
 			return
 		}
 	}
-	pid := strings.TrimSpace(c.Param("projectId"))
 	if pid == "" {
 		c.String(http.StatusBadRequest, "missing projectId")
 		return
@@ -549,9 +660,10 @@ func (h *webuddyEnvHandlers) previewProxy(c *gin.Context) {
 		if loc := resp.Header.Get("Location"); strings.HasPrefix(loc, "/") && !strings.HasPrefix(loc, "//") && !strings.HasPrefix(loc, prefix+"/") {
 			resp.Header.Set("Location", prefix+loc)
 		}
-		// Allow embedding in same-origin Webuddy chat preview iframe
+		// Preserve upstream CSP directives while narrowly adjusting frame-ancestors
+		// for authorized Webuddy host origins (never drop protective directives!).
 		resp.Header.Del("X-Frame-Options")
-		resp.Header.Del("Content-Security-Policy")
+		resp.Header.Set("Content-Security-Policy", rewritePreviewCSP(resp.Header.Get("Content-Security-Policy"), authorizedPreviewFrameAncestors()))
 
 		ct := strings.ToLower(resp.Header.Get("Content-Type"))
 		if strings.Contains(ct, "text/html") {
@@ -575,7 +687,7 @@ func (h *webuddyEnvHandlers) previewProxy(c *gin.Context) {
 			// Also rewrite inline JS root-relative location redirects (e.g. location.href = '/login.html')
 			htmlStr = rewriteJSRootNav(htmlStr, prefix)
 			// Inject fetch/XHR/history prefix shim so SPA /api/, /auth/, /files/ calls route through /app-preview/<pid>
-			shim := fmt.Sprintf(`<script>(function(){var P=%q;function rw(u){return(typeof u==='string'&&u.startsWith('/')&&!u.startsWith('//')&&!u.startsWith(P+'/')&&u!==P)?P+u:u;}var f=window.fetch;if(f){window.fetch=function(u,o){return f.call(this,rw(u),o);};}if(window.XMLHttpRequest){var xo=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){var a=Array.prototype.slice.call(arguments);a[1]=rw(u);return xo.apply(this,a);};}if(window.history){['pushState','replaceState'].forEach(function(k){var orig=history[k];if(orig){history[k]=function(s,t,u){return orig.call(this,s,t,u!=null?rw(String(u)):u);};}});}})();</script>`, prefix)
+			shim := fmt.Sprintf(`<script>(function(){var P=%q;function rw(u){return(typeof u==='string'&&u.startsWith('/')&&!u.startsWith('//')&&!u.startsWith(P+'/')&&u!==P)?P+u:u;}window.__wbPrevRw=rw;var f=window.fetch;if(f){window.fetch=function(u,o){return f.call(this,rw(u),o);};}if(window.XMLHttpRequest){var xo=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){var a=Array.prototype.slice.call(arguments);a[1]=rw(u);return xo.apply(this,a);};}if(window.history){['pushState','replaceState'].forEach(function(k){var orig=history[k];if(orig){history[k]=function(s,t,u){return orig.call(this,s,t,u!=null?rw(String(u)):u);};}});}})();</script>`, prefix)
 			lower := strings.ToLower(htmlStr)
 			if idx := strings.Index(lower, "<head>"); idx >= 0 {
 				htmlStr = htmlStr[:idx+6] + shim + htmlStr[idx+6:]
@@ -604,5 +716,1462 @@ func (h *webuddyEnvHandlers) previewProxy(c *gin.Context) {
 		}
 		return nil
 	}
-	proxy.ServeHTTP(c.Writer, c.Request)
+	c.Writer.Header().Del("X-Frame-Options")
+	c.Writer.Header().Del("Content-Security-Policy")
+	// Wrap c.Writer to avoid Gin's deprecated CloseNotify panic when serving over httptest.ResponseRecorder.
+	proxy.ServeHTTP(nonCloseNotifyWriter{ResponseWriter: c.Writer}, c.Request)
+}
+
+type nonCloseNotifyWriter struct {
+	http.ResponseWriter
+}
+
+func (w nonCloseNotifyWriter) Flush() {
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+// =============================================================================
+// Isolated Per-Candidate App Preview Proxy & One-Time Candidate+User Auth
+// =============================================================================
+
+const (
+	defaultMaxActiveCandidatePreviews = 1 // 16GB device resource cap; busy requests queue without killing active preview
+	previewAuthCodeTTL                = 60 * time.Second
+	previewSessionTTL                 = 25 * time.Minute
+	previewSessionHeader              = "X-Webuddy-Preview-Session"
+)
+
+func authorizedPreviewFrameAncestors() string {
+	if env := strings.TrimSpace(os.Getenv("WEBUDDY_PREVIEW_FRAME_ANCESTORS")); env != "" {
+		// Reject wildcard "*" to prevent relaxing embedding security.
+		parts := strings.Fields(env)
+		safe := make([]string, 0, len(parts))
+		for _, p := range parts {
+			if p == "*" {
+				continue
+			}
+			safe = append(safe, p)
+		}
+		if len(safe) > 0 {
+			return strings.Join(safe, " ")
+		}
+	}
+	return "'self' http://127.0.0.1:* http://localhost:* wails://wails wails://wails.localhost http://wails.localhost https://wails.localhost"
+}
+
+// rewritePreviewCSP preserves ALL upstream CSP directives (default-src, script-src,
+// object-src, base-uri, form-action, etc.) and narrowly updates ONLY frame-ancestors
+// to the authorized Webuddy host origins. Never strips protective directives or uses "*".
+func rewritePreviewCSP(upstreamCSP, frameAncestors string) string {
+	fa := strings.TrimSpace(frameAncestors)
+	if fa == "" || fa == "*" {
+		fa = authorizedPreviewFrameAncestors()
+	}
+	raw := strings.TrimSpace(upstreamCSP)
+	if raw == "" {
+		return "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self'; form-action 'self'; base-uri 'self'; object-src 'none'; frame-ancestors " + fa
+	}
+	parts := strings.Split(raw, ";")
+	out := make([]string, 0, len(parts)+1)
+	replaced := false
+	for _, p := range parts {
+		d := strings.TrimSpace(p)
+		if d == "" {
+			continue
+		}
+		lower := strings.ToLower(d)
+		if lower == "frame-ancestors" || strings.HasPrefix(lower, "frame-ancestors ") {
+			out = append(out, "frame-ancestors "+fa)
+			replaced = true
+			continue
+		}
+		out = append(out, d)
+	}
+	if !replaced {
+		out = append(out, "frame-ancestors "+fa)
+	}
+	return strings.Join(out, "; ")
+}
+
+func isAuthorizedPreviewOrigin(origin, reqHost string) bool {
+	o := strings.TrimSpace(origin)
+	if o == "" {
+		return true
+	}
+	if strings.EqualFold(o, "null") {
+		return false
+	}
+	u, err := url.Parse(o)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	if strings.EqualFold(u.Host, strings.TrimSpace(reqHost)) {
+		return true
+	}
+	if strings.EqualFold(u.Scheme, "wails") {
+		return true
+	}
+	hostLower := strings.ToLower(u.Hostname())
+	if hostLower == "127.0.0.1" || hostLower == "localhost" || hostLower == "wails" || hostLower == "wails.localhost" {
+		return true
+	}
+	// Allow origins explicitly listed in WEBUDDY_PREVIEW_FRAME_ANCESTORS.
+	for _, tok := range strings.Fields(authorizedPreviewFrameAncestors()) {
+		if strings.EqualFold(tok, o) {
+			return true
+		}
+	}
+	return false
+}
+
+func randomPreviewOpaqueToken(nBytes int) string {
+	buf := make([]byte, nBytes)
+	if _, err := rand.Read(buf); err != nil {
+		return fmt.Sprintf("prv_%d", time.Now().UnixNano())
+	}
+	return base64.RawURLEncoding.EncodeToString(buf)
+}
+
+func previewCookieNameForCandidate(candidateID string) string {
+	sum := sha256.Sum256([]byte(candidateID))
+	return "wb_cprev_" + hex.EncodeToString(sum[:6])
+}
+
+type previewAuthCode struct {
+	Code        string
+	UserID      int64
+	UserName    string
+	CandidateID string
+	ProjectID   string
+	TopicID     string
+	EntryPath   string
+	ExpiresAt   time.Time
+	Used        bool
+}
+
+type candidatePreviewSession struct {
+	SessionID       string
+	UserID          int64
+	UserName        string
+	CandidateID     string
+	ProjectID       string
+	TopicID         string
+	ExpiresAt       time.Time
+	mu              sync.Mutex
+	upstreamCookies map[string]*http.Cookie // server-side upstream jar (e.g. exam_session, exam_session.sig)
+	resetCount      int
+}
+
+func (s *candidatePreviewSession) storeUpstreamCookies(cookies []*http.Cookie) {
+	if len(cookies) == 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.upstreamCookies == nil {
+		s.upstreamCookies = map[string]*http.Cookie{}
+	}
+	for _, ck := range cookies {
+		if ck == nil || strings.TrimSpace(ck.Name) == "" {
+			continue
+		}
+		if ck.MaxAge < 0 || (!ck.Expires.IsZero() && ck.Expires.Before(time.Now())) {
+			delete(s.upstreamCookies, ck.Name)
+			continue
+		}
+		cp := *ck
+		s.upstreamCookies[ck.Name] = &cp
+	}
+}
+
+func (s *candidatePreviewSession) snapshotUpstreamCookies() []*http.Cookie {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.upstreamCookies) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(s.upstreamCookies))
+	for k := range s.upstreamCookies {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make([]*http.Cookie, 0, len(keys))
+	now := time.Now()
+	for _, k := range keys {
+		ck := s.upstreamCookies[k]
+		if !ck.Expires.IsZero() && ck.Expires.Before(now) {
+			delete(s.upstreamCookies, k)
+			continue
+		}
+		cp := *ck
+		out = append(out, &cp)
+	}
+	return out
+}
+
+func (s *candidatePreviewSession) resetCookies() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.upstreamCookies = map[string]*http.Cookie{}
+	s.resetCount++
+	return s.resetCount
+}
+
+type candidatePreviewInstance struct {
+	CandidateID       string
+	ProjectID         string
+	TopicID           string
+	FrozenCommitSHA   string
+	FrozenTreeSHA     string
+	SnapshotDir       string // preserved on disk even after stop
+	DataRootDir       string // isolated per-candidate DATA_DIR (never touches source repo ./data)
+	UpstreamURL       string // http://127.0.0.1:<port> or test upstream URL
+	UpstreamHTTPS     bool   // true when upstream enforces COOKIE_SECURE=1 / HTTPS Origin
+	ResetUpstreamPath string // optional upstream reset endpoint
+	Port              int
+	QuickPaths        []string
+	Command           string
+	StartedAt         time.Time
+	lastActivityAt    atomic.Int64
+	cmd               *exec.Cmd
+	staticSrv         *http.Server
+	mu                sync.Mutex
+	logs              []string
+	active            bool
+	exited            bool
+	exitErr           string
+	externalUpstream  bool // true when backed by externally managed/test upstream URL
+}
+
+func (inst *candidatePreviewInstance) touch() {
+	inst.lastActivityAt.Store(time.Now().Unix())
+}
+
+func (inst *candidatePreviewInstance) appendLog(line string) {
+	line = strings.TrimSpace(line)
+	if line == "" {
+		return
+	}
+	inst.mu.Lock()
+	inst.logs = append(inst.logs, line)
+	if len(inst.logs) > 40 {
+		inst.logs = inst.logs[len(inst.logs)-40:]
+	}
+	inst.mu.Unlock()
+}
+
+func (inst *candidatePreviewInstance) snapshotLogs() []string {
+	inst.mu.Lock()
+	defer inst.mu.Unlock()
+	out := make([]string, len(inst.logs))
+	copy(out, inst.logs)
+	return out
+}
+
+func (inst *candidatePreviewInstance) isAlive() bool {
+	inst.mu.Lock()
+	active := inst.active
+	exited := inst.exited
+	ext := inst.externalUpstream
+	port := inst.Port
+	inst.mu.Unlock()
+	if !active || exited {
+		return false
+	}
+	if ext {
+		return strings.TrimSpace(inst.UpstreamURL) != ""
+	}
+	if port <= 0 {
+		return false
+	}
+	conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), 250*time.Millisecond)
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
+	return true
+}
+
+func (inst *candidatePreviewInstance) stopProcessPreserveSnapshot() {
+	inst.mu.Lock()
+	inst.active = false
+	inst.exited = true
+	srv := inst.staticSrv
+	cmd := inst.cmd
+	inst.staticSrv = nil
+	inst.cmd = nil
+	inst.mu.Unlock()
+	if srv != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = srv.Shutdown(ctx)
+		cancel()
+	}
+	if cmd != nil && cmd.Process != nil {
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+		time.Sleep(200 * time.Millisecond)
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+}
+
+type queuedCandidatePreview struct {
+	CandidateID string
+	ProjectID   string
+	TopicID     string
+	RequestedBy int64
+	QueuedAt    time.Time
+}
+
+type candidatePreviewStatusDTO struct {
+	OK                bool     `json:"ok"`
+	State             string   `json:"state"` // running | queued | stopped
+	Running           bool     `json:"running"`
+	Queued            bool     `json:"queued,omitempty"`
+	QueuePosition     int      `json:"queuePosition,omitempty"`
+	ActiveCandidateID string   `json:"activeCandidateId,omitempty"`
+	MaxActivePreviews int      `json:"maxActivePreviews"`
+	CandidateID       string   `json:"candidateId"`
+	ProjectID         string   `json:"projectId,omitempty"`
+	TopicID           string   `json:"topicId,omitempty"`
+	FrozenCommitSHA   string   `json:"frozenCommitSha,omitempty"`
+	FrozenTreeSHA     string   `json:"frozenTreeSha,omitempty"`
+	SnapshotPreserved bool     `json:"snapshotPreserved"`
+	DataIsolated      bool     `json:"dataIsolated"`
+	HostBridgeAccess  bool     `json:"hostBridgeAccess"` // ALWAYS false
+	AuthBootstrapURL  string   `json:"authBootstrapUrl,omitempty"`
+	PreviewBaseURL    string   `json:"previewBaseUrl,omitempty"`
+	QuickPaths        []string `json:"quickPaths,omitempty"`
+	Message           string   `json:"message,omitempty"`
+	Error             string   `json:"error,omitempty"`
+}
+
+type candidatePreviewManager struct {
+	mu          sync.Mutex
+	maxActive   int
+	rootDir     string
+	instances   map[string]*candidatePreviewInstance
+	queue       []queuedCandidatePreview
+	authCodes   map[string]*previewAuthCode
+	sessions    map[string]*candidatePreviewSession
+}
+
+func newCandidatePreviewManager() *candidatePreviewManager {
+	maxAct := defaultMaxActiveCandidatePreviews
+	if env := strings.TrimSpace(os.Getenv("WEBUDDY_MAX_ACTIVE_PREVIEWS")); env != "" {
+		if n, err := strconv.Atoi(env); err == nil && n > 0 {
+			maxAct = n
+		}
+	}
+	return &candidatePreviewManager{
+		maxActive: maxAct,
+		instances: map[string]*candidatePreviewInstance{},
+		authCodes: map[string]*previewAuthCode{},
+		sessions:  map[string]*candidatePreviewSession{},
+	}
+}
+
+var defaultCandidatePreviewMgr = newCandidatePreviewManager()
+
+func (m *candidatePreviewManager) storageRoot() string {
+	if strings.TrimSpace(m.rootDir) != "" {
+		return m.rootDir
+	}
+	if env := strings.TrimSpace(os.Getenv("WEBUDDY_CANDIDATE_PREVIEW_DIR")); env != "" {
+		return env
+	}
+	return filepath.Join(os.TempDir(), "webuddy-candidate-previews")
+}
+
+func (m *candidatePreviewManager) activeCountLocked(excludeCandidateID string) (int, string) {
+	count := 0
+	firstActive := ""
+	for cid, inst := range m.instances {
+		if cid == excludeCandidateID {
+			continue
+		}
+		if inst != nil && inst.isAlive() {
+			count++
+			if firstActive == "" {
+				firstActive = cid
+			}
+		}
+	}
+	return count, firstActive
+}
+
+func (m *candidatePreviewManager) queuePositionLocked(candidateID string) int {
+	for i, q := range m.queue {
+		if q.CandidateID == candidateID {
+			return i + 1
+		}
+	}
+	return 0
+}
+
+func (m *candidatePreviewManager) removeFromQueueLocked(candidateID string) {
+	out := m.queue[:0]
+	for _, q := range m.queue {
+		if q.CandidateID != candidateID {
+			out = append(out, q)
+		}
+	}
+	m.queue = out
+}
+
+func (m *candidatePreviewManager) mintOneTimeAuthCodeLocked(userID int64, userName, candidateID, projectID, topicID, entryPath string) string {
+	now := time.Now()
+	// Opportunistically prune expired codes.
+	for k, c := range m.authCodes {
+		if c.Used || c.ExpiresAt.Before(now) {
+			delete(m.authCodes, k)
+		}
+	}
+	code := randomPreviewOpaqueToken(24)
+	ep := strings.TrimSpace(entryPath)
+	if ep == "" || !strings.HasPrefix(ep, "/") || strings.HasPrefix(ep, "//") {
+		ep = "/"
+	}
+	m.authCodes[code] = &previewAuthCode{
+		Code:        code,
+		UserID:      userID,
+		UserName:    userName,
+		CandidateID: candidateID,
+		ProjectID:   projectID,
+		TopicID:     topicID,
+		EntryPath:   ep,
+		ExpiresAt:   now.Add(previewAuthCodeTTL),
+	}
+	return code
+}
+
+func (m *candidatePreviewManager) consumeAuthCode(candidateID, code string) (*candidatePreviewSession, string, error) {
+	code = strings.TrimSpace(code)
+	if code == "" {
+		return nil, "", fmt.Errorf("缺少一次性体验授权码")
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ac, ok := m.authCodes[code]
+	if !ok {
+		return nil, "", fmt.Errorf("体验授权码无效或已过期，请重新点击「立即体验」")
+	}
+	if ac.Used {
+		delete(m.authCodes, code)
+		return nil, "", fmt.Errorf("体验授权码已使用（一次性授权不可重复使用）")
+	}
+	if time.Now().After(ac.ExpiresAt) {
+		delete(m.authCodes, code)
+		return nil, "", fmt.Errorf("体验授权码已过期，请重新点击「立即体验」")
+	}
+	if ac.CandidateID != candidateID {
+		return nil, "", fmt.Errorf("体验授权码与目标候选版本不匹配")
+	}
+	// Atomically consume single-use code!
+	ac.Used = true
+	delete(m.authCodes, code)
+
+	sid := randomPreviewOpaqueToken(24)
+	sess := &candidatePreviewSession{
+		SessionID:       sid,
+		UserID:          ac.UserID,
+		UserName:        ac.UserName,
+		CandidateID:     ac.CandidateID,
+		ProjectID:       ac.ProjectID,
+		TopicID:         ac.TopicID,
+		ExpiresAt:       time.Now().Add(previewSessionTTL),
+		upstreamCookies: map[string]*http.Cookie{},
+	}
+	m.sessions[sid] = sess
+	return sess, ac.EntryPath, nil
+}
+
+func (m *candidatePreviewManager) lookupSession(candidateID, sid string) (*candidatePreviewSession, bool) {
+	sid = strings.TrimSpace(sid)
+	if sid == "" {
+		return nil, false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	sess, ok := m.sessions[sid]
+	if !ok || sess == nil {
+		return nil, false
+	}
+	if sess.CandidateID != candidateID || time.Now().After(sess.ExpiresAt) {
+		if time.Now().After(sess.ExpiresAt) {
+			delete(m.sessions, sid)
+		}
+		return nil, false
+	}
+	// Slide short-lived expiry while actively operated.
+	sess.ExpiresAt = time.Now().Add(previewSessionTTL)
+	return sess, true
+}
+
+func (m *candidatePreviewManager) resetUserCandidate(candidateID string, userID int64) (int, string, error) {
+	m.mu.Lock()
+	inst := m.instances[candidateID]
+	var matched []*candidatePreviewSession
+	for _, s := range m.sessions {
+		if s.CandidateID == candidateID && s.UserID == userID {
+			matched = append(matched, s)
+		}
+	}
+	m.mu.Unlock()
+
+	if inst == nil {
+		return 0, "", fmt.Errorf("候选预览实例不存在: %s", candidateID)
+	}
+	totalResets := 0
+	for _, s := range matched {
+		totalResets = s.resetCookies()
+	}
+	// Recreate ONLY this user's isolated state directory under this candidate's DataRootDir.
+	userDir := filepath.Join(inst.DataRootDir, "users", fmt.Sprintf("u_%d", userID))
+	_ = os.RemoveAll(userDir)
+	_ = os.MkdirAll(userDir, 0o755)
+	return totalResets, userDir, nil
+}
+
+// RegisterTestCandidateUpstream attaches an isolated upstream HTTP server directly
+// to a candidate preview slot (used for automated tests and isolated external deployments).
+func (m *candidatePreviewManager) RegisterTestCandidateUpstream(candidateID, projectID, topicID, upstreamURL string, upstreamHTTPS bool, quickPaths []string) *candidatePreviewInstance {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	root := m.storageRoot()
+	snapDir := filepath.Join(root, "snapshots", safeTakeoverFilename(candidateID))
+	dataDir := filepath.Join(root, "data", safeTakeoverFilename(candidateID))
+	_ = os.MkdirAll(snapDir, 0o755)
+	_ = os.MkdirAll(dataDir, 0o755)
+	if len(quickPaths) == 0 {
+		quickPaths = []string{"/", "/login", "/exam", "/result"}
+	}
+	inst := &candidatePreviewInstance{
+		CandidateID:      candidateID,
+		ProjectID:        projectID,
+		TopicID:          topicID,
+		SnapshotDir:      snapDir,
+		DataRootDir:      dataDir,
+		UpstreamURL:      strings.TrimRight(upstreamURL, "/"),
+		UpstreamHTTPS:    upstreamHTTPS,
+		QuickPaths:       quickPaths,
+		StartedAt:        time.Now(),
+		active:           true,
+		externalUpstream: true,
+	}
+	inst.touch()
+	m.instances[candidateID] = inst
+	m.removeFromQueueLocked(candidateID)
+	return inst
+}
+
+type candidatePreviewLaunchInput struct {
+	ProjectID         string   `json:"projectId"`
+	TopicID           string   `json:"topicId"`
+	EntryPath         string   `json:"entryPath"`
+	FrozenCommitSHA   string   `json:"frozenCommitSha"`
+	FrozenTreeSHA     string   `json:"frozenTreeSha"`
+	UpstreamURL       string   `json:"upstreamUrl,omitempty"`       // optional isolated deployment URL (loopback only)
+	UpstreamHTTPS     bool     `json:"upstreamHttps,omitempty"`     // true when upstream uses COOKIE_SECURE=1 / HTTPS Origin
+	ResetUpstreamPath string   `json:"resetUpstreamPath,omitempty"` // optional upstream per-user reset endpoint
+	QuickPaths        []string `json:"quickPaths,omitempty"`
+}
+
+func isSafeLoopbackUpstreamURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return false
+	}
+	h := strings.ToLower(u.Hostname())
+	return h == "127.0.0.1" || h == "localhost" || h == "::1"
+}
+
+func (m *candidatePreviewManager) startIsolatedNodeOrStaticProcess(ctx context.Context, inst *candidatePreviewInstance, sourceRepoPath string) error {
+	port, err := allocFreeLocalPort()
+	if err != nil {
+		return err
+	}
+	inst.Port = port
+	inst.UpstreamURL = fmt.Sprintf("http://127.0.0.1:%d", port)
+	inst.QuickPaths = detectPreviewQuickPaths(inst.SnapshotDir)
+
+	pkgPath := filepath.Join(inst.SnapshotDir, "package.json")
+	if _, err := os.Stat(pkgPath); err == nil {
+		// Reuse prebuilt node_modules (important for native addons like better-sqlite3 in WExam!)
+		// via read-only symlink when snapshot has no node_modules yet.
+		snapNM := filepath.Join(inst.SnapshotDir, "node_modules")
+		if _, nmErr := os.Stat(snapNM); nmErr != nil && sourceRepoPath != "" {
+			srcNM := filepath.Join(sourceRepoPath, "node_modules")
+			if st, sErr := os.Stat(srcNM); sErr == nil && st.IsDir() {
+				_ = os.Symlink(srcNM, snapNM)
+			}
+		}
+		if _, nmErr := os.Stat(snapNM); nmErr != nil {
+			inst.appendLog("正在安装隔离预览依赖...")
+			icCtx, icCancel := context.WithTimeout(ctx, 2*time.Minute)
+			ic := exec.CommandContext(icCtx, "npm", "install", "--omit=dev", "--no-audit", "--no-fund")
+			ic.Dir = inst.SnapshotDir
+			out, iErr := ic.CombinedOutput()
+			icCancel()
+			if iErr != nil {
+				tail := strings.TrimSpace(string(out))
+				if len(tail) > 400 {
+					tail = tail[len(tail)-400:]
+				}
+				return fmt.Errorf("隔离预览依赖安装失败: %v (%s)", iErr, tail)
+			}
+		}
+
+		startCmd := []string{"npm", "start"}
+		if rawPkg, rErr := os.ReadFile(pkgPath); rErr == nil {
+			var pkg struct {
+				Scripts map[string]string `json:"scripts"`
+			}
+			if json.Unmarshal(rawPkg, &pkg) == nil {
+				if strings.TrimSpace(pkg.Scripts["start"]) != "" {
+					startCmd = []string{"npm", "start"}
+				} else if strings.TrimSpace(pkg.Scripts["dev"]) != "" {
+					startCmd = []string{"npm", "run", "dev"}
+				} else if _, err := os.Stat(filepath.Join(inst.SnapshotDir, "server", "index.js")); err == nil {
+					startCmd = []string{"node", "server/index.js"}
+				}
+			}
+		}
+		inst.Command = strings.Join(startCmd, " ")
+		cmd := exec.Command(startCmd[0], startCmd[1:]...)
+		cmd.Dir = inst.SnapshotDir
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		var cleanEnv []string
+		for _, kv := range os.Environ() {
+			k := kv
+			if idx := strings.IndexByte(kv, '='); idx > 0 {
+				k = strings.ToUpper(kv[:idx])
+			}
+			if strings.Contains(k, "API_KEY") || strings.Contains(k, "TOKEN") || strings.Contains(k, "SECRET") || strings.Contains(k, "PASSWORD") ||
+				strings.Contains(k, "DSN") || strings.Contains(k, "DATABASE_URL") || strings.Contains(k, "ENCRYPT_KEY") || strings.Contains(k, "MYSQL_PWD") {
+				continue
+			}
+			cleanEnv = append(cleanEnv, kv)
+		}
+		publicScheme := "http"
+		cookieSecure := "0"
+		if inst.UpstreamHTTPS {
+			publicScheme = "https"
+			cookieSecure = "1"
+		}
+		// Crucial WExam vnet @94dec8f isolation:
+		//   - DATA_DIR points to this candidate's isolated scratch directory (NEVER source ./data/exam.db!)
+		//   - PUBLIC_URL is a valid origin URL (parseOriginUrl in server/security.js)
+		//   - COOKIE_SECURE aligns with X-Forwarded-Proto forwarded by proxy
+		cmd.Env = append(cleanEnv,
+			fmt.Sprintf("PORT=%d", port),
+			"HOST=127.0.0.1",
+			"NODE_ENV=development",
+			"DATA_DIR="+inst.DataRootDir,
+			"COOKIE_SECURE="+cookieSecure,
+			fmt.Sprintf("PUBLIC_URL=%s://127.0.0.1:%d", publicScheme, port),
+			"SESSION_SECRET=webuddy-cand-"+safeTakeoverFilename(inst.CandidateID),
+		)
+		// Auto-seed WExam isolated scratch DATA_DIR before boot so preview opens with demo exams
+		// instead of an empty database (never touches source repo's ./data/exam.db!).
+		seedScript := filepath.Join(inst.SnapshotDir, "scripts", "seed_demo.js")
+		examDBPath := filepath.Join(inst.DataRootDir, "exam.db")
+		if info, sErr := os.Stat(seedScript); sErr == nil && !info.IsDir() {
+			if _, dbErr := os.Stat(examDBPath); dbErr != nil {
+				inst.appendLog("正在为隔离预览初始化测试数据 (scripts/seed_demo.js)...")
+				seedCtx, seedCancel := context.WithTimeout(ctx, 30*time.Second)
+				seedCmd := exec.CommandContext(seedCtx, "node", "scripts/seed_demo.js")
+				seedCmd.Dir = inst.SnapshotDir
+				seedCmd.Env = append(cleanEnv, "DATA_DIR="+inst.DataRootDir)
+				seedOut, runErr := seedCmd.CombinedOutput()
+				seedCancel()
+				if runErr != nil {
+					inst.appendLog(fmt.Sprintf("seed_demo.js 初始化警告: %v (%s)", runErr, strings.TrimSpace(string(seedOut))))
+				} else {
+					inst.appendLog("隔离预览测试数据初始化完成")
+				}
+			}
+		}
+
+		stdout, _ := cmd.StdoutPipe()
+		stderr, _ := cmd.StderrPipe()
+		if err := cmd.Start(); err != nil {
+			return fmt.Errorf("启动候选隔离预览失败: %w", err)
+		}
+		inst.cmd = cmd
+		scanPipe := func(r io.Reader) {
+			if r == nil {
+				return
+			}
+			sc := bufio.NewScanner(r)
+			for sc.Scan() {
+				inst.appendLog(sc.Text())
+			}
+		}
+		go scanPipe(stdout)
+		go scanPipe(stderr)
+		go func() {
+			waitErr := cmd.Wait()
+			inst.mu.Lock()
+			inst.exited = true
+			inst.active = false
+			if waitErr != nil {
+				inst.exitErr = waitErr.Error()
+			}
+			inst.mu.Unlock()
+		}()
+	} else {
+		staticRoot := inst.SnapshotDir
+		if info, err := os.Stat(filepath.Join(inst.SnapshotDir, "public")); err == nil && info.IsDir() {
+			staticRoot = filepath.Join(inst.SnapshotDir, "public")
+		}
+		inst.Command = "static-candidate-preview (" + filepath.Base(staticRoot) + ")"
+		srv := &http.Server{
+			Addr:    fmt.Sprintf("127.0.0.1:%d", port),
+			Handler: http.FileServer(http.Dir(staticRoot)),
+		}
+		inst.staticSrv = srv
+		go func() {
+			if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+				inst.mu.Lock()
+				inst.exited = true
+				inst.active = false
+				inst.exitErr = err.Error()
+				inst.mu.Unlock()
+			}
+		}()
+	}
+
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), 200*time.Millisecond)
+		if err == nil {
+			_ = conn.Close()
+			inst.mu.Lock()
+			inst.active = true
+			inst.exited = false
+			inst.mu.Unlock()
+			inst.touch()
+			return nil
+		}
+		inst.mu.Lock()
+		exited := inst.exited
+		exitErr := inst.exitErr
+		inst.mu.Unlock()
+		if exited {
+			return fmt.Errorf("隔离预览进程提前退出 (%s): %s", exitErr, strings.Join(inst.snapshotLogs(), " | "))
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	inst.stopProcessPreserveSnapshot()
+	return fmt.Errorf("隔离预览服务 15 秒内未就绪")
+}
+
+// GET /api/webuddy/preview/candidates/:candidateId/status
+func (h *webuddyEnvHandlers) candidatePreviewStatus(c *gin.Context) {
+	cid := strings.TrimSpace(c.Param("candidateId"))
+	pid := strings.TrimSpace(c.Query("projectId"))
+	if authRequired() {
+		if _, ok := h.requestUser(c.Request, true); !ok {
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "请先登录"})
+			return
+		}
+		if pid != "" && !h.requireProjectReader(c, pid) {
+			return
+		}
+	}
+	m := defaultCandidatePreviewMgr
+	m.mu.Lock()
+	inst := m.instances[cid]
+	qPos := m.queuePositionLocked(cid)
+	_, activeCID := m.activeCountLocked("")
+	maxAct := m.maxActive
+	m.mu.Unlock()
+
+	dto := candidatePreviewStatusDTO{
+		OK:                true,
+		State:             "stopped",
+		Running:           false,
+		Queued:            qPos > 0,
+		QueuePosition:     qPos,
+		ActiveCandidateID: activeCID,
+		MaxActivePreviews: maxAct,
+		CandidateID:       cid,
+		ProjectID:         pid,
+		DataIsolated:      true,
+		HostBridgeAccess:  false,
+		PreviewBaseURL:    fmt.Sprintf("/app-preview/_cand/%s/", url.PathEscape(cid)),
+	}
+	if inst != nil {
+		dto.ProjectID = firstNonEmpty(inst.ProjectID, pid)
+		dto.TopicID = inst.TopicID
+		dto.FrozenCommitSHA = inst.FrozenCommitSHA
+		dto.FrozenTreeSHA = inst.FrozenTreeSHA
+		dto.QuickPaths = inst.QuickPaths
+		if inst.SnapshotDir != "" {
+			if _, err := os.Stat(inst.SnapshotDir); err == nil {
+				dto.SnapshotPreserved = true
+			}
+		}
+		if inst.isAlive() {
+			dto.State = "running"
+			dto.Running = true
+		} else if qPos > 0 {
+			dto.State = "queued"
+		}
+	} else if qPos > 0 {
+		dto.State = "queued"
+	}
+	c.JSON(http.StatusOK, dto)
+}
+
+// POST /api/webuddy/preview/candidates/:candidateId/launch
+// Starts (or queues under 1-active-preview 16GB limit without killing an active preview)
+// an isolated per-candidate app preview and issues a short-lived single-use auth code
+// bound strictly to (userId, candidateId).
+func (h *webuddyEnvHandlers) candidatePreviewLaunch(c *gin.Context) {
+	cid := strings.TrimSpace(c.Param("candidateId"))
+	if cid == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "candidateId is required"})
+		return
+	}
+	var userID int64
+	userName := "preview-user"
+	if u, ok := h.requestUser(c.Request, true); ok && u != nil {
+		userID = u.ID
+		userName = firstNonEmpty(strings.TrimSpace(u.ChineseName), strings.TrimSpace(u.LoginName))
+	} else if authRequired() {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "请先登录 Webuddy 后再体验候选预览"})
+		return
+	}
+
+	var in candidatePreviewLaunchInput
+	_ = c.ShouldBindJSON(&in)
+	pid := strings.TrimSpace(in.ProjectID)
+	if authRequired() && pid != "" && !h.requireProjectReader(c, pid) {
+		return
+	}
+
+	m := defaultCandidatePreviewMgr
+	m.mu.Lock()
+	existing := m.instances[cid]
+	if existing != nil && existing.isAlive() {
+		existing.touch()
+		code := m.mintOneTimeAuthCodeLocked(userID, userName, cid, existing.ProjectID, existing.TopicID, in.EntryPath)
+		m.mu.Unlock()
+		c.JSON(http.StatusOK, candidatePreviewStatusDTO{
+			OK:                true,
+			State:             "running",
+			Running:           true,
+			ActiveCandidateID: cid,
+			MaxActivePreviews: m.maxActive,
+			CandidateID:       cid,
+			ProjectID:         existing.ProjectID,
+			TopicID:           existing.TopicID,
+			FrozenCommitSHA:   existing.FrozenCommitSHA,
+			FrozenTreeSHA:     existing.FrozenTreeSHA,
+			SnapshotPreserved: true,
+			DataIsolated:      true,
+			HostBridgeAccess:  false,
+			AuthBootstrapURL:  fmt.Sprintf("/app-preview/_cand/%s/_auth?code=%s", url.PathEscape(cid), url.QueryEscape(code)),
+			PreviewBaseURL:    fmt.Sprintf("/app-preview/_cand/%s/", url.PathEscape(cid)),
+			QuickPaths:        existing.QuickPaths,
+			Message:           "已签发一次性候选体验授权（绑定本人与当前版本）",
+		})
+		return
+	}
+
+	// Enforce 1-active-preview resource cap (16GB device): NEVER kill an actively operated preview!
+	activeCount, activeCID := m.activeCountLocked(cid)
+	if activeCount >= m.maxActive {
+		qPos := m.queuePositionLocked(cid)
+		if qPos == 0 {
+			m.queue = append(m.queue, queuedCandidatePreview{
+				CandidateID: cid,
+				ProjectID:   pid,
+				TopicID:     strings.TrimSpace(in.TopicID),
+				RequestedBy: userID,
+				QueuedAt:    time.Now().UTC(),
+			})
+			qPos = len(m.queue)
+		}
+		maxAct := m.maxActive
+		m.mu.Unlock()
+		c.JSON(http.StatusAccepted, candidatePreviewStatusDTO{
+			OK:                true,
+			State:             "queued",
+			Running:           false,
+			Queued:            true,
+			QueuePosition:     qPos,
+			ActiveCandidateID: activeCID,
+			MaxActivePreviews: maxAct,
+			CandidateID:       cid,
+			ProjectID:         pid,
+			TopicID:           strings.TrimSpace(in.TopicID),
+			SnapshotPreserved: true,
+			DataIsolated:      true,
+			HostBridgeAccess:  false,
+			Message:           fmt.Sprintf("当前已有正在操作的预览实例（%s），已加入排队第 %d 位，不会终止正在操作的预览", activeCID, qPos),
+		})
+		return
+	}
+	m.mu.Unlock()
+
+	// Prepare isolated per-candidate snapshot directory & isolated DATA_DIR.
+	root := m.storageRoot()
+	snapDir := filepath.Join(root, "snapshots", safeTakeoverFilename(cid))
+	dataDir := filepath.Join(root, "data", safeTakeoverFilename(cid))
+	if err := os.MkdirAll(snapDir, 0o755); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+
+	inst := &candidatePreviewInstance{
+		CandidateID:       cid,
+		ProjectID:         pid,
+		TopicID:           strings.TrimSpace(in.TopicID),
+		FrozenCommitSHA:   strings.TrimSpace(in.FrozenCommitSHA),
+		FrozenTreeSHA:     strings.TrimSpace(in.FrozenTreeSHA),
+		SnapshotDir:       snapDir,
+		DataRootDir:       dataDir,
+		UpstreamHTTPS:     in.UpstreamHTTPS,
+		ResetUpstreamPath: strings.TrimSpace(in.ResetUpstreamPath),
+		StartedAt:         time.Now(),
+	}
+
+	if strings.TrimSpace(in.UpstreamURL) != "" {
+		if !isSafeLoopbackUpstreamURL(in.UpstreamURL) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "隔离预览上游仅允许回环测试地址 (127.0.0.1 / localhost)"})
+			return
+		}
+		inst.UpstreamURL = strings.TrimRight(strings.TrimSpace(in.UpstreamURL), "/")
+		inst.externalUpstream = true
+		inst.active = true
+		inst.QuickPaths = in.QuickPaths
+		if len(inst.QuickPaths) == 0 {
+			inst.QuickPaths = []string{"/", "/login", "/exam", "/result"}
+		}
+		inst.touch()
+	} else {
+		// Check if a frozen candidate snapshot archive was uploaded for this topic+candidate.
+		var sourceRepoPath string
+		if pid != "" {
+			_, _, sourceRepoPath = h.resolveProjectAndRepoPath(pid)
+		}
+		if rec, found := defaultTakeoverStore.get(strings.TrimSpace(in.TopicID), cid); found && rec.SnapshotArchivePath != "" {
+			if rawArch, err := os.ReadFile(rec.SnapshotArchivePath); err == nil {
+				if err := extractPreviewSnapshotTarGz(snapDir, rawArch); err != nil {
+					c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("解压候选快照失败: %v", err)})
+					return
+				}
+				inst.FrozenCommitSHA = firstNonEmpty(inst.FrozenCommitSHA, rec.Manifest.FrozenCommitSHA)
+				inst.FrozenTreeSHA = firstNonEmpty(inst.FrozenTreeSHA, rec.Manifest.FrozenTreeSHA)
+			}
+		} else if sourceRepoPath != "" {
+			// Fallback: serve isolated preview directly from snapshot dir or repo dir only if admin/isolated test.
+			inst.SnapshotDir = sourceRepoPath
+		}
+		if err := m.startIsolatedNodeOrStaticProcess(c.Request.Context(), inst, sourceRepoPath); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+	}
+
+	m.mu.Lock()
+	// Re-check queue limit atomically before committing active instance.
+	if act, actCID := m.activeCountLocked(cid); act >= m.maxActive {
+		m.mu.Unlock()
+		if !inst.externalUpstream {
+			inst.stopProcessPreserveSnapshot()
+		}
+		c.JSON(http.StatusAccepted, candidatePreviewStatusDTO{
+			OK:                true,
+			State:             "queued",
+			Running:           false,
+			Queued:            true,
+			QueuePosition:     1,
+			ActiveCandidateID: actCID,
+			MaxActivePreviews: m.maxActive,
+			CandidateID:       cid,
+			Message:           fmt.Sprintf("当前已有活跃预览 (%s)，已排队等待", actCID),
+		})
+		return
+	}
+	m.instances[cid] = inst
+	m.removeFromQueueLocked(cid)
+	code := m.mintOneTimeAuthCodeLocked(userID, userName, cid, inst.ProjectID, inst.TopicID, in.EntryPath)
+	m.mu.Unlock()
+
+	c.JSON(http.StatusOK, candidatePreviewStatusDTO{
+		OK:                true,
+		State:             "running",
+		Running:           true,
+		ActiveCandidateID: cid,
+		MaxActivePreviews: m.maxActive,
+		CandidateID:       cid,
+		ProjectID:         inst.ProjectID,
+		TopicID:           inst.TopicID,
+		FrozenCommitSHA:   inst.FrozenCommitSHA,
+		FrozenTreeSHA:     inst.FrozenTreeSHA,
+		SnapshotPreserved: true,
+		DataIsolated:      true,
+		HostBridgeAccess:  false,
+		AuthBootstrapURL:  fmt.Sprintf("/app-preview/_cand/%s/_auth?code=%s", url.PathEscape(cid), url.QueryEscape(code)),
+		PreviewBaseURL:    fmt.Sprintf("/app-preview/_cand/%s/", url.PathEscape(cid)),
+		QuickPaths:        inst.QuickPaths,
+		Message:           "隔离候选预览已启动，已签发短期一次性授权",
+	})
+}
+
+// POST /api/webuddy/preview/candidates/:candidateId/stop
+func (h *webuddyEnvHandlers) candidatePreviewStop(c *gin.Context) {
+	cid := strings.TrimSpace(c.Param("candidateId"))
+	if authRequired() {
+		if _, ok := h.requestUser(c.Request, true); !ok {
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "请先登录"})
+			return
+		}
+	}
+	m := defaultCandidatePreviewMgr
+	m.mu.Lock()
+	inst := m.instances[cid]
+	var nextQueued string
+	if inst != nil {
+		inst.stopProcessPreserveSnapshot()
+	}
+	if len(m.queue) > 0 {
+		nextQueued = m.queue[0].CandidateID
+	}
+	m.mu.Unlock()
+	c.JSON(http.StatusOK, gin.H{
+		"ok":                true,
+		"candidateId":       cid,
+		"stopped":           true,
+		"snapshotPreserved": true,
+		"nextQueued":        nextQueued,
+	})
+}
+
+// POST /api/webuddy/preview/candidates/:candidateId/reset
+func (h *webuddyEnvHandlers) candidatePreviewReset(c *gin.Context) {
+	cid := strings.TrimSpace(c.Param("candidateId"))
+	var userID int64
+	if u, ok := h.requestUser(c.Request, true); ok && u != nil {
+		userID = u.ID
+	} else if authRequired() {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "请先登录"})
+		return
+	}
+	count, _, err := defaultCandidatePreviewMgr.resetUserCandidate(cid, userID)
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"ok":          true,
+		"candidateId": cid,
+		"userId":      userID,
+		"resetCount":  count,
+		"scope":       "self_candidate_only",
+		"message":     "已仅重置您本人在当前候选版本中的体验数据与会话，不影响他人和其他版本",
+	})
+}
+
+func extractPreviewSnapshotTarGz(destDir string, raw []byte) error {
+	if err := validateBusinessArchiveTarGz(raw); err != nil {
+		return err
+	}
+	return extractSafeTarGz(destDir, raw)
+}
+
+func extractSafeTarGz(destDir string, raw []byte) error {
+	// Reuse tar.gz extraction with strict traversal & .webuddy guard.
+	gzr, err := gzip.NewReader(bytes.NewReader(raw))
+	if err != nil {
+		return err
+	}
+	defer gzr.Close()
+	tr := tar.NewReader(gzr)
+	absDest, err := filepath.Abs(destDir)
+	if err != nil {
+		return err
+	}
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		if hdr.Typeflag == tar.TypeXGlobalHeader || hdr.Typeflag == tar.TypeXHeader {
+			continue
+		}
+		rel := filepath.ToSlash(filepath.Clean(hdr.Name))
+		rel = strings.TrimPrefix(rel, "./")
+		if rel == "" || rel == "." || strings.HasPrefix(rel, "/") || strings.HasPrefix(rel, "../") || strings.Contains(rel, "/../") || rel == ".git" || strings.HasPrefix(rel, ".git/") {
+			continue
+		}
+		target := filepath.Join(absDest, filepath.FromSlash(rel))
+		if target != absDest && !strings.HasPrefix(target, absDest+string(filepath.Separator)) {
+			continue
+		}
+		switch hdr.Typeflag {
+		case tar.TypeDir:
+			_ = os.MkdirAll(target, 0o755)
+		case tar.TypeReg, tar.TypeRegA:
+			_ = os.MkdirAll(filepath.Dir(target), 0o755)
+			mode := os.FileMode(hdr.Mode & 0o777)
+			if mode == 0 {
+				mode = 0o644
+			}
+			f, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+			if err != nil {
+				return err
+			}
+			_, copyErr := io.Copy(f, io.LimitReader(tr, 64<<20))
+			_ = f.Close()
+			if copyErr != nil {
+				return copyErr
+			}
+		}
+	}
+	return nil
+}
+
+// candidatePreviewProxy serves /app-preview/_cand/:candidateId/*path with:
+//   - Short-lived single-use candidate+user auth (_auth) — ZERO long-lived tokens in URL!
+//   - Cookie-less re-attach (_attach) using sessionStorage + X-Webuddy-Preview-Session so
+//     first load, next page, refresh, data submit, and reset work even if WebView blocks 3rd-party cookies!
+//   - Server-side per-user-per-candidate upstream CookieJar (captures WExam exam_session & exam_session.sig
+//     including Secure/HttpOnly/SameSite=Lax without cross-candidate Path=/ leakage or SESSION_KICKED collisions).
+//   - Safe CSP preservation (keeps all upstream directives, narrowly sets frame-ancestors).
+//   - Same-Origin CSRF & X-Forwarded-Proto alignment for WExam vnet @94dec8f.
+func (h *webuddyEnvHandlers) candidatePreviewProxy(c *gin.Context) {
+	// Parse /app-preview/_cand/<candidateId>/<rest...> from c.Param("path")
+	rawRest := strings.TrimPrefix(c.Param("path"), "/")
+	if rawRest == "" {
+		c.String(http.StatusBadRequest, "missing candidateId")
+		return
+	}
+	parts := strings.SplitN(rawRest, "/", 2)
+	cid := strings.TrimSpace(parts[0])
+	subPath := "/"
+	if len(parts) == 2 && parts[1] != "" {
+		subPath = "/" + parts[1]
+	}
+	if cid == "" {
+		c.String(http.StatusBadRequest, "missing candidateId")
+		return
+	}
+	prefix := "/app-preview/_cand/" + url.PathEscape(cid)
+
+	// Strictly reject any long-lived token/credential passed via URL query parameters!
+	for _, forbiddenKey := range []string{"token", "api_key", "apiKey", "access_token", "session", "sid", "password"} {
+		if strings.TrimSpace(c.Query(forbiddenKey)) != "" {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "安全策略禁止通过 URL 传递长期凭据或会话令牌"})
+			return
+		}
+	}
+
+	// Clear default middleware X-Frame-Options / CSP so there is NEVER a conflicting duplicate CSP header.
+	c.Writer.Header().Del("X-Frame-Options")
+	c.Writer.Header().Del("Content-Security-Policy")
+	c.Header("Referrer-Policy", "no-referrer")
+	c.Header("Cache-Control", "no-store, private")
+	c.Header("X-Webuddy-Preview-Isolated", "1")
+
+	m := defaultCandidatePreviewMgr
+	m.mu.Lock()
+	inst := m.instances[cid]
+	m.mu.Unlock()
+	if inst == nil || !inst.isAlive() {
+		c.Header("Content-Security-Policy", rewritePreviewCSP("", authorizedPreviewFrameAncestors()))
+		c.Data(http.StatusServiceUnavailable, "text/html; charset=utf-8", []byte(fmt.Sprintf(`<!doctype html><html><body style="font-family:sans-serif;padding:28px;color:#334155"><h3>候选版本预览未运行 (%s)</h3><p>请在 Webuddy 详情卡中点击「立即体验」启动或排队进入该候选版本。</p></body></html>`, html.EscapeString(cid))))
+		return
+	}
+	inst.touch()
+
+	// 1. One-time short-lived auth code exchange: /_auth?code=<single-use-code>
+	if subPath == "/_auth" {
+		code := c.Query("code")
+		sess, entryPath, err := m.consumeAuthCode(cid, code)
+		if err != nil {
+			c.Header("Content-Security-Policy", rewritePreviewCSP("", authorizedPreviewFrameAncestors()))
+			c.Data(http.StatusUnauthorized, "text/html; charset=utf-8", []byte(fmt.Sprintf(`<!doctype html><html><body style="font-family:sans-serif;padding:28px;color:#991b1b"><h3>体验授权无效</h3><p>%s</p></body></html>`, html.EscapeString(err.Error()))))
+			return
+		}
+		cookieName := previewCookieNameForCandidate(cid)
+		http.SetCookie(c.Writer, &http.Cookie{
+			Name:     cookieName,
+			Value:    sess.SessionID,
+			Path:     prefix + "/",
+			HttpOnly: true,
+			SameSite: http.SameSiteLaxMode,
+			Secure:   c.Request.TLS != nil || strings.EqualFold(c.GetHeader("X-Forwarded-Proto"), "https"),
+			MaxAge:   int(previewSessionTTL.Seconds()),
+		})
+		targetURL := prefix + entryPath
+		c.Header("Content-Security-Policy", rewritePreviewCSP("", authorizedPreviewFrameAncestors()))
+		c.Header(previewSessionHeader, sess.SessionID)
+		// Render clean bootstrap document: immediately scrubs ?code= via history.replaceState,
+		// stores ephemeral preview session in sessionStorage (zero 3rd-party cookie dependency!),
+		// and fetches/renders the target entry page via same-origin _attach!
+		bootHTML := fmt.Sprintf(`<!doctype html><html><head><meta charset="utf-8"><title>正在进入隔离体验…</title></head><body><script>(function(){var cid=%q,sid=%q,target=%q,prefix=%q;try{sessionStorage.setItem('wb_cprev_sid:'+cid,sid);}catch(e){}try{history.replaceState(null,'',target);}catch(e){}fetch(prefix+'/_attach',{method:'POST',headers:{'Content-Type':'application/json','%s':sid},body:JSON.stringify({path:%q})}).then(function(r){return r.text().then(function(t){if(!r.ok){document.body.innerHTML='<p style="font-family:sans-serif;padding:24px;color:#991b1b">无法加载预览页面 ('+r.status+')</p>';return;}document.open();document.write(t);document.close();});}).catch(function(err){document.body.innerHTML='<p style="font-family:sans-serif;padding:24px;color:#991b1b">预览加载失败：'+String(err)+'</p>';});})();</script></body></html>`,
+			cid, sess.SessionID, targetURL, prefix, previewSessionHeader, entryPath)
+		c.Data(http.StatusOK, "text/html; charset=utf-8", []byte(bootHTML))
+		return
+	}
+
+	// Authenticate request via ephemeral preview session header OR first-party cookie (NO URL tokens!).
+	sid := strings.TrimSpace(c.GetHeader(previewSessionHeader))
+	if sid == "" {
+		if ck, err := c.Request.Cookie(previewCookieNameForCandidate(cid)); err == nil && ck != nil {
+			sid = strings.TrimSpace(ck.Value)
+		}
+	}
+	sess, authed := m.lookupSession(cid, sid)
+
+	// 2. Cookie-less re-attach endpoint: POST /_attach { path, query } with X-Webuddy-Preview-Session
+	if subPath == "/_attach" && c.Request.Method == http.MethodPost {
+		if !authed {
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "体验会话已过期，请重新点击「立即体验」"})
+			return
+		}
+		var body struct {
+			Path  string `json:"path"`
+			Query string `json:"query"`
+		}
+		_ = c.ShouldBindJSON(&body)
+		targetPath := strings.TrimSpace(body.Path)
+		if targetPath == "" || !strings.HasPrefix(targetPath, "/") || strings.HasPrefix(targetPath, "//") {
+			targetPath = "/"
+		}
+		targetPath = strings.TrimPrefix(targetPath, prefix)
+		if targetPath == "" {
+			targetPath = "/"
+		}
+		h.proxyCandidateRequest(c, inst, sess, prefix, http.MethodGet, targetPath, strings.TrimPrefix(strings.TrimSpace(body.Query), "?"))
+		return
+	}
+
+	// 3. In-preview isolated per-user reset: POST /_reset
+	if subPath == "/_reset" && c.Request.Method == http.MethodPost {
+		if !authed {
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "体验会话已过期"})
+			return
+		}
+		if !isAuthorizedPreviewOrigin(c.GetHeader("Origin"), c.Request.Host) {
+			c.JSON(http.StatusForbidden, gin.H{"code": "CSRF_ORIGIN_MISMATCH", "error": "跨站请求已拦截"})
+			return
+		}
+		// Forward reset to upstream reset endpoint if configured, using ONLY this user's cookies.
+		if inst.ResetUpstreamPath != "" {
+			h.forwardUpstreamUserReset(c.Request.Context(), inst, sess)
+		}
+		count, _, _ := m.resetUserCandidate(cid, sess.UserID)
+		c.JSON(http.StatusOK, gin.H{
+			"ok":          true,
+			"candidateId": cid,
+			"userId":      sess.UserID,
+			"resetCount":  count,
+			"scope":       "self_candidate_only",
+		})
+		return
+	}
+
+	// 4. Handle unauthenticated browser navigation/refresh when 3rd-party cookies are blocked:
+	//    return the lightweight cookie-less re-attach HTML shell (reads ephemeral sid from sessionStorage).
+	if !authed {
+		accept := strings.ToLower(c.GetHeader("Accept"))
+		isDocNav := c.Request.Method == http.MethodGet && (strings.Contains(accept, "text/html") || accept == "" || accept == "*/*")
+		if isDocNav && !strings.HasPrefix(subPath, "/api/") {
+			c.Header("Content-Security-Policy", rewritePreviewCSP("", authorizedPreviewFrameAncestors()))
+			reattachHTML := fmt.Sprintf(`<!doctype html><html><head><meta charset="utf-8"><title>正在恢复隔离体验…</title></head><body><script>(function(){var cid=%q,prefix=%q,sub=%q,q=%q;var sid='';try{sid=sessionStorage.getItem('wb_cprev_sid:'+cid)||'';}catch(e){}if(!sid){document.body.innerHTML='<p style="font-family:sans-serif;padding:24px;color:#991b1b">未获得体验授权或会话已过期，请返回 Webuddy 点击「立即体验」。</p>';return;}fetch(prefix+'/_attach',{method:'POST',headers:{'Content-Type':'application/json','%s':sid},body:JSON.stringify({path:sub,query:q})}).then(function(r){return r.text().then(function(t){if(!r.ok){document.body.innerHTML='<p style="font-family:sans-serif;padding:24px;color:#991b1b">体验会话已失效，请重新点击「立即体验」</p>';return;}document.open();document.write(t);document.close();});});})();</script></body></html>`,
+				cid, prefix, subPath, c.Request.URL.RawQuery, previewSessionHeader)
+			c.Data(http.StatusOK, "text/html; charset=utf-8", []byte(reattachHTML))
+			return
+		}
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "体验会话未授权或已过期"})
+		return
+	}
+
+	// 5. Enforce Same-Origin CSRF protection on state-changing requests at the proxy boundary itself!
+	if c.Request.Method != http.MethodGet && c.Request.Method != http.MethodHead && c.Request.Method != http.MethodOptions {
+		if !isAuthorizedPreviewOrigin(c.GetHeader("Origin"), c.Request.Host) {
+			c.JSON(http.StatusForbidden, gin.H{"code": "CSRF_ORIGIN_MISMATCH", "error": "禁止跨站伪造请求提交到预览实例"})
+			return
+		}
+	}
+
+	h.proxyCandidateRequest(c, inst, sess, prefix, c.Request.Method, subPath, c.Request.URL.RawQuery)
+}
+
+func (h *webuddyEnvHandlers) forwardUpstreamUserReset(ctx context.Context, inst *candidatePreviewInstance, sess *candidatePreviewSession) {
+	target, err := url.Parse(inst.UpstreamURL)
+	if err != nil {
+		return
+	}
+	reqURL := strings.TrimRight(inst.UpstreamURL, "/") + inst.ResetUpstreamPath
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, reqURL, nil)
+	if err != nil {
+		return
+	}
+	scheme := "http"
+	if inst.UpstreamHTTPS {
+		scheme = "https"
+		req.Header.Set("X-Forwarded-Proto", "https")
+	}
+	req.Host = target.Host
+	req.Header.Set("Origin", scheme+"://"+target.Host)
+	req.Header.Set("Referer", scheme+"://"+target.Host+"/")
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	for _, ck := range sess.snapshotUpstreamCookies() {
+		req.AddCookie(ck)
+	}
+	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+	if err == nil && resp != nil {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}
+}
+
+func (h *webuddyEnvHandlers) proxyCandidateRequest(
+	c *gin.Context,
+	inst *candidatePreviewInstance,
+	sess *candidatePreviewSession,
+	prefix, method, upstreamPath, rawQuery string,
+) {
+	target, err := url.Parse(inst.UpstreamURL)
+	if err != nil {
+		c.String(http.StatusBadGateway, "invalid preview upstream")
+		return
+	}
+	upstreamScheme := "http"
+	if inst.UpstreamHTTPS || strings.EqualFold(target.Scheme, "https") {
+		upstreamScheme = "https"
+	}
+
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	origDirector := proxy.Director
+	proxy.Director = func(r *http.Request) {
+		origDirector(r)
+		r.Method = method
+		if method == http.MethodGet {
+			r.Body = http.NoBody
+			r.ContentLength = 0
+		}
+		r.URL.Path = upstreamPath
+		r.URL.RawPath = ""
+		r.URL.RawQuery = rawQuery
+		r.Host = target.Host
+		r.Header.Del("Accept-Encoding")
+		r.Header.Del("If-None-Match")
+		r.Header.Del("If-Modified-Since")
+
+		// Strip ALL Webuddy platform auth headers & cookies so host credentials NEVER reach upstream!
+		r.Header.Del("Authorization")
+		r.Header.Del("Cookie")
+		for k := range r.Header {
+			if strings.HasPrefix(strings.ToLower(k), "x-webuddy-") {
+				r.Header.Del(k)
+			}
+		}
+
+		// Align Same-Origin CSRF headers + X-Forwarded-Proto for WExam vnet @94dec8f!
+		originURL := upstreamScheme + "://" + target.Host
+		if upstreamScheme == "https" {
+			r.Header.Set("X-Forwarded-Proto", "https")
+		}
+		r.Header.Set("Origin", originURL)
+		r.Header.Set("Referer", originURL+upstreamPath)
+		r.Header.Set("Sec-Fetch-Site", "same-origin")
+
+		// Replay ONLY this (userId, candidateId) server-side upstream cookies (e.g. exam_session & exam_session.sig)!
+		for _, ck := range sess.snapshotUpstreamCookies() {
+			r.AddCookie(ck)
+		}
+	}
+
+	proxy.ModifyResponse = func(resp *http.Response) error {
+		// Capture ALL upstream Set-Cookie headers (e.g. exam_session + exam_session.sig)
+		// into the server-side per-user-per-candidate jar and strip from browser response
+		// so cookies NEVER collide across candidates or fail under WebView 3rd-party cookie blocking!
+		if upstreamSet := resp.Cookies(); len(upstreamSet) > 0 {
+			sess.storeUpstreamCookies(upstreamSet)
+			resp.Header.Del("Set-Cookie")
+		}
+
+		// Rewrite root-relative redirect Location headers to stay inside this candidate preview prefix.
+		if loc := resp.Header.Get("Location"); strings.HasPrefix(loc, "/") && !strings.HasPrefix(loc, "//") && !strings.HasPrefix(loc, prefix+"/") {
+			resp.Header.Set("Location", prefix+loc)
+		}
+
+		// Preserve ALL upstream CSP directives while narrowly updating ONLY frame-ancestors!
+		resp.Header.Del("X-Frame-Options")
+		resp.Header.Set("Content-Security-Policy", rewritePreviewCSP(resp.Header.Get("Content-Security-Policy"), authorizedPreviewFrameAncestors()))
+		resp.Header.Set("Referrer-Policy", "no-referrer")
+		resp.Header.Set("Cache-Control", "no-store, private")
+		resp.Header.Set("X-Webuddy-Preview-Isolated", "1")
+
+		ct := strings.ToLower(resp.Header.Get("Content-Type"))
+		if strings.Contains(ct, "text/html") {
+			bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+			resp.Body.Close()
+			if err != nil {
+				return err
+			}
+			htmlStr := string(bodyBytes)
+			htmlStr = htmlRootAttrRe.ReplaceAllStringFunc(htmlStr, func(m string) string {
+				sub := htmlRootAttrRe.FindStringSubmatch(m)
+				if len(sub) != 3 {
+					return m
+				}
+				if strings.HasPrefix(sub[2], prefix+"/") {
+					return m
+				}
+				return sub[1] + prefix + sub[2]
+			})
+			htmlStr = rewriteJSRootNav(htmlStr, prefix)
+			shim := buildCandidatePreviewShim(inst.CandidateID, prefix, sess.SessionID)
+			lower := strings.ToLower(htmlStr)
+			if idx := strings.Index(lower, "<head>"); idx >= 0 {
+				htmlStr = htmlStr[:idx+6] + shim + htmlStr[idx+6:]
+			} else {
+				htmlStr = shim + htmlStr
+			}
+			newBytes := []byte(htmlStr)
+			resp.Body = io.NopCloser(bytes.NewReader(newBytes))
+			resp.ContentLength = int64(len(newBytes))
+			resp.Header.Set("Content-Length", strconv.Itoa(len(newBytes)))
+			resp.Header.Del("ETag")
+		} else if strings.Contains(ct, "javascript") {
+			bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+			resp.Body.Close()
+			if err != nil {
+				return err
+			}
+			jsStr := rewriteJSRootNav(string(bodyBytes), prefix)
+			newBytes := []byte(jsStr)
+			resp.Body = io.NopCloser(bytes.NewReader(newBytes))
+			resp.ContentLength = int64(len(newBytes))
+			resp.Header.Set("Content-Length", strconv.Itoa(len(newBytes)))
+			resp.Header.Del("ETag")
+		}
+		return nil
+	}
+
+	c.Writer.Header().Del("X-Frame-Options")
+	c.Writer.Header().Del("Content-Security-Policy")
+	// Wrap c.Writer to avoid Gin's deprecated CloseNotify panic when serving over httptest.ResponseRecorder.
+	proxy.ServeHTTP(nonCloseNotifyWriter{ResponseWriter: c.Writer}, c.Request)
+}
+
+func buildCandidatePreviewShim(candidateID, prefix, sid string) string {
+	return fmt.Sprintf(`<script>(function(){var CID=%q,P=%q,SID=%q,HDR=%q;try{if(SID)sessionStorage.setItem('wb_cprev_sid:'+CID,SID);}catch(e){}function getSid(){try{return sessionStorage.getItem('wb_cprev_sid:'+CID)||SID;}catch(e){return SID;}}function rw(u){return(typeof u==='string'&&u.startsWith('/')&&!u.startsWith('//')&&!u.startsWith(P+'/')&&u!==P)?P+u:u;}window.__wbPrevRw=rw;var f=window.fetch;if(f){window.fetch=function(u,o){var opts=Object.assign({},o||{});var h=new Headers(opts.headers||undefined);var s=getSid();if(s&&!h.has(HDR))h.set(HDR,s);opts.headers=h;return f.call(this,rw(u),opts);};}if(window.XMLHttpRequest){var xo=XMLHttpRequest.prototype.open;var xs=XMLHttpRequest.prototype.send;XMLHttpRequest.prototype.open=function(m,u){var a=Array.prototype.slice.call(arguments);a[1]=rw(u);return xo.apply(this,a);};XMLHttpRequest.prototype.send=function(){try{var s=getSid();if(s)this.setRequestHeader(HDR,s);}catch(e){}return xs.apply(this,arguments);};}if(window.history){['pushState','replaceState'].forEach(function(k){var orig=history[k];if(orig){history[k]=function(st,t,u){return orig.call(this,st,t,u!=null?rw(String(u)):u);};}});}document.addEventListener('click',function(ev){var a=ev.target&&ev.target.closest?ev.target.closest('a[href]'):null;if(!a)return;var href=a.getAttribute('href');if(href&&href.startsWith('/')&&!href.startsWith('//')&&!href.startsWith(P+'/')){a.setAttribute('href',P+href);}},true);})();</script>`,
+		candidateID, prefix, sid, previewSessionHeader)
 }

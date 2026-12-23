@@ -266,6 +266,7 @@ func NewServer(svc *Service) http.Handler {
 		}
 		c.JSON(http.StatusCreated, out)
 	})
+	svc.registerTakeoverPreviewProxyRoutes(r)
 	r.POST("/api/collab/topics/:id/accept", func(c *gin.Context) {
 		var body map[string]any
 		if err := c.ShouldBindJSON(&body); err != nil {

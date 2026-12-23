@@ -1,0 +1,459 @@
+package httpapi
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"agentflow/internal/domain"
+	"agentflow/internal/engine"
+	"agentflow/internal/repo"
+	"agentflow/internal/runtime"
+	"agentflow/internal/tracker"
+)
+
+// TestPreviewCandidateProxy_WExamStrictSecurityAndCookieLessFlow verifies Section 4 against
+// a WExam vnet @94dec8f-equivalent upstream server that enforces:
+//   - Strict CSP with frame-ancestors 'self' + X-Frame-Options: SAMEORIGIN
+//   - cookie-session pair (exam_session + exam_session.sig) with Secure + HttpOnly + SameSite=Lax
+//     requiring X-Forwarded-Proto: https
+//   - Strict Same-Origin CSRF guard on POST/PUT/PATCH/DELETE (rejecting Origin mismatch with 403 CSRF_ORIGIN_MISMATCH)
+// And verifies that WITHOUT sending ANY browser cookies (simulating WKWebView/WebKitGTK 3rd-party cookie blocking)
+// and WITHOUT putting long-lived tokens in URLs, first load, next page, refresh, data submit, and isolated
+// per-user reset all succeed, while 1-active-preview queuing preserves active previews and old snapshots!
+func TestPreviewCandidateProxy_WExamStrictSecurityAndCookieLessFlow(t *testing.T) {
+	t.Setenv("AGENTFLOW_AUTH_REQUIRED", "1")
+	t.Setenv("AGENTFLOW_SESSION_SECRET", "preview-test-secret")
+	t.Setenv("WEBUDDY_SIGNUP_ENABLED", "1")
+
+	origTenantStore := defaultTenantStore
+	defaultTenantStore = &tenantStore{path: filepath.Join(t.TempDir(), "tenants.json")}
+	t.Cleanup(func() { defaultTenantStore = origTenantStore })
+
+	origMgr := defaultCandidatePreviewMgr
+	mgr := newCandidatePreviewManager()
+	mgr.maxActive = 1
+	mgr.rootDir = t.TempDir()
+	defaultCandidatePreviewMgr = mgr
+	t.Cleanup(func() { defaultCandidatePreviewMgr = origMgr })
+
+	// Realistic WExam vnet @94dec8f mock upstream enforcing CSP, Secure cookie-session, and Same-Origin CSRF.
+	var upMu sync.Mutex
+	userDrafts := map[string]string{} // exam_session cookie value -> submitted answer
+	sessionSeq := 0
+	wexamUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Always emit WExam's exact production security headers!
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self'; form-action 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'self'")
+		w.Header().Set("X-Frame-Options", "SAMEORIGIN")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+
+		// Enforce WExam Same-Origin CSRF guard on mutating methods.
+		if r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch || r.Method == http.MethodDelete {
+			origin := r.Header.Get("Origin")
+			wantOrigin := "https://" + r.Host
+			if origin != wantOrigin {
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"code":"CSRF_ORIGIN_MISMATCH","error":"origin mismatch: got ` + origin + ` want ` + wantOrigin + `"}`))
+				return
+			}
+		}
+
+		// Enforce WExam COOKIE_SECURE=1 requirement: only issue Secure session cookie when X-Forwarded-Proto: https.
+		requireHTTPSProto := func() bool {
+			return strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+		}
+
+		switch r.URL.Path {
+		case "/login":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write([]byte(`<!doctype html><html><head><title>WExam Login</title></head><body><a href="/exam">Enter Exam</a><script>function go(){location.replace(` + "`/result?id=1`" + `);}</script></body></html>`))
+		case "/api/login":
+			if !requireHTTPSProto() {
+				http.Error(w, "secure cookie requires https proto", http.StatusBadRequest)
+				return
+			}
+			upMu.Lock()
+			sessionSeq++
+			sidVal := fmt.Sprintf("wexam-sess-%d", sessionSeq)
+			upMu.Unlock()
+			http.SetCookie(w, &http.Cookie{Name: "exam_session", Value: sidVal, Path: "/", HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode})
+			http.SetCookie(w, &http.Cookie{Name: "exam_session.sig", Value: "sig-" + sidVal, Path: "/", HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode})
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true,"session":"` + sidVal + `"}`))
+		case "/exam":
+			ck, err := r.Cookie("exam_session")
+			sig, err2 := r.Cookie("exam_session.sig")
+			if err != nil || err2 != nil || sig.Value != "sig-"+ck.Value {
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				_, _ = w.Write([]byte(`<!doctype html><html><head></head><body>unauthenticated-exam</body></html>`))
+				return
+			}
+			upMu.Lock()
+			draft := userDrafts[ck.Value]
+			upMu.Unlock()
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write([]byte(fmt.Sprintf(`<!doctype html><html><head></head><body><h1>Exam Page</h1><div id="sid">%s</div><div id="saved">%s</div><a href="/result">Next Result</a></body></html>`, ck.Value, draft)))
+		case "/result":
+			ck, err := r.Cookie("exam_session")
+			if err != nil {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			upMu.Lock()
+			draft := userDrafts[ck.Value]
+			upMu.Unlock()
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write([]byte(fmt.Sprintf(`<!doctype html><html><head></head><body><h1>Result Page</h1><div id="answer">%s</div></body></html>`, draft)))
+		case "/api/attempts/1/submit":
+			ck, err := r.Cookie("exam_session")
+			if err != nil {
+				http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+				return
+			}
+			var payload struct {
+				Answer string `json:"answer"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&payload)
+			upMu.Lock()
+			userDrafts[ck.Value] = payload.Answer
+			upMu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true,"saved":"` + payload.Answer + `"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer wexamUpstream.Close()
+
+	store, err := repo.OpenTest()
+	if err != nil {
+		t.Fatalf("OpenTest: %v", err)
+	}
+	defer store.Close()
+
+	srv := New(store, engine.New(store, runtime.NewManager(filepath.Join(t.TempDir(), "workspaces"))), tracker.NewService(), "", "")
+
+	doReq := func(method, path string, body any, ck *http.Cookie, headers map[string]string) *httptest.ResponseRecorder {
+		var buf bytes.Buffer
+		if body != nil {
+			_ = json.NewEncoder(&buf).Encode(body)
+		}
+		req := httptest.NewRequest(method, "http://127.0.0.1:8080"+path, &buf)
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		req.Header.Set("Origin", "http://127.0.0.1:8080")
+		if ck != nil {
+			req.AddCookie(ck)
+		}
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, req)
+		return w
+	}
+
+	register := func(login, name string) (domain.User, *http.Cookie) {
+		w := doReq(http.MethodPost, "/api/auth/register", map[string]any{"login": login, "password": "Passw0rd1!", "name": name}, nil, nil)
+		if w.Code != http.StatusOK {
+			t.Fatalf("register %s failed: %d %s", login, w.Code, w.Body.String())
+		}
+		var out struct {
+			User domain.User `json:"user"`
+		}
+		_ = json.Unmarshal(w.Body.Bytes(), &out)
+		for _, ck := range w.Result().Cookies() {
+			if ck.Name == authCookieName {
+				return out.User, ck
+			}
+		}
+		t.Fatalf("no auth cookie for %s", login)
+		return domain.User{}, nil
+	}
+
+	admin, adminCookie := register("yimo", "伊默")
+	suning, suningCookie := register("suning", "苏宁")
+	_ = doReq(http.MethodPost, "/api/tenants/"+DefaultTenantID+"/members", map[string]any{
+		"loginName": suning.LoginName,
+		"role":      "member",
+	}, adminCookie, nil)
+	_ = store.PutProject(domain.Project{
+		ID:      "proj-wexam",
+		Name:    "WExam",
+		OwnerID: admin.ID,
+		Members: []domain.ProjectMember{{UserID: suning.ID, Role: "member"}},
+	})
+	_ = defaultTenantStore.bindProjectTenant("proj-wexam", DefaultTenantID)
+
+	// 1. Launch isolated candidate V1 preview attached to WExam mock upstream (HTTPS Secure Cookie mode).
+	wLaunch := doReq(http.MethodPost, "/api/webuddy/preview/candidates/cand-v1/launch", map[string]any{
+		"projectId":       "proj-wexam",
+		"topicId":         "topic-1",
+		"entryPath":       "/login",
+		"upstreamUrl":     wexamUpstream.URL,
+		"upstreamHttps":   true,
+		"frozenCommitSha": "94dec8fa341b96757cf3f26d293b898c1a950391",
+		"frozenTreeSha":   "bee306c1d606c9bb6ed727a7e97b10d346f8efda",
+	}, adminCookie, nil)
+	if wLaunch.Code != http.StatusOK {
+		t.Fatalf("launch cand-v1 failed: %d %s", wLaunch.Code, wLaunch.Body.String())
+	}
+	var launchDTO candidatePreviewStatusDTO
+	_ = json.Unmarshal(wLaunch.Body.Bytes(), &launchDTO)
+	if !launchDTO.Running || launchDTO.HostBridgeAccess || !launchDTO.DataIsolated || launchDTO.AuthBootstrapURL == "" {
+		t.Fatalf("unexpected launch DTO: %+v", launchDTO)
+	}
+
+	// 2. Security check: URL long-lived token parameters MUST be rejected!
+	wBadURL := doReq(http.MethodGet, "/app-preview/_cand/cand-v1/login?token=long-lived-secret", nil, nil, nil)
+	if wBadURL.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when passing token in preview URL, got %d %s", wBadURL.Code, wBadURL.Body.String())
+	}
+
+	// 3. Exchange short-lived one-time code (NO browser cookies sent!).
+	wAuth := doReq(http.MethodGet, launchDTO.AuthBootstrapURL, nil, nil, nil)
+	if wAuth.Code != http.StatusOK {
+		t.Fatalf("one-time _auth failed: %d %s", wAuth.Code, wAuth.Body.String())
+	}
+	yimoPreviewSID := wAuth.Header().Get(previewSessionHeader)
+	if yimoPreviewSID == "" {
+		t.Fatal("expected ephemeral preview session ID header on _auth")
+	}
+
+	// 4. Replay of the same one-time code MUST be rejected with 401!
+	wReplay := doReq(http.MethodGet, launchDTO.AuthBootstrapURL, nil, nil, nil)
+	if wReplay.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on replayed one-time auth code, got %d", wReplay.Code)
+	}
+
+	// 5. Verify ZERO-COOKIE-DEPENDENCY end-to-end flow for Yimo (no browser cookies sent on any request!):
+	//    (a) First load /login via _attach -> verify CSP preserved (object-src 'none') + narrow frame-ancestors + template literal rewrite!
+	wFirst := doReq(http.MethodPost, "/app-preview/_cand/cand-v1/_attach", map[string]any{"path": "/login"}, nil, map[string]string{
+		previewSessionHeader: yimoPreviewSID,
+	})
+	if wFirst.Code != http.StatusOK {
+		t.Fatalf("first load _attach failed: %d %s", wFirst.Code, wFirst.Body.String())
+	}
+	csp := wFirst.Header().Get("Content-Security-Policy")
+	if !strings.Contains(csp, "object-src 'none'") || !strings.Contains(csp, "default-src 'self'") || !strings.Contains(csp, "frame-ancestors 'self'") || !strings.Contains(csp, "wails://wails") || strings.Contains(csp, "frame-ancestors *") {
+		t.Fatalf("CSP must preserve upstream directives & narrow frame-ancestors including wails://wails (never *): got %q", csp)
+	}
+	if len(wFirst.Header().Values("Content-Security-Policy")) != 1 {
+		t.Fatalf("expected exactly 1 CSP header (no middleware conflict), got %v", wFirst.Header().Values("Content-Security-Policy"))
+	}
+	if wFirst.Header().Get("X-Frame-Options") != "" {
+		t.Fatalf("X-Frame-Options should be removed when replaced by strict CSP frame-ancestors, got %q", wFirst.Header().Get("X-Frame-Options"))
+	}
+	if !strings.Contains(wFirst.Body.String(), "location.replace(`/app-preview/_cand/cand-v1/result?id=1`)") {
+		t.Fatalf("expected template literal location.replace rewrite in HTML:\n%s", wFirst.Body.String())
+	}
+
+	//    (b) Login POST /api/login (upstream enforces Same-Origin CSRF + COOKIE_SECURE=1 + X-Forwarded-Proto: https)
+	//        Server-side jar captures exam_session & exam_session.sig and strips Set-Cookie from iframe response!
+	wLogin := doReq(http.MethodPost, "/app-preview/_cand/cand-v1/api/login", map[string]any{"username": "tester01"}, nil, map[string]string{
+		previewSessionHeader: yimoPreviewSID,
+	})
+	if wLogin.Code != http.StatusOK {
+		t.Fatalf("WExam POST /api/login failed (CSRF/SecureCookie proxy broken): %d %s", wLogin.Code, wLogin.Body.String())
+	}
+	if len(wLogin.Result().Cookies()) != 0 {
+		t.Fatalf("upstream Set-Cookie should stay in server-side jar, not leak to iframe browser: %+v", wLogin.Result().Cookies())
+	}
+
+	//    (c) Cross-site CSRF attempt against proxy MUST be blocked with 403!
+	wEvilCSRF := doReq(http.MethodPost, "/app-preview/_cand/cand-v1/api/attempts/1/submit", map[string]any{"answer": "hacked"}, nil, map[string]string{
+		previewSessionHeader: yimoPreviewSID,
+		"Origin":             "https://evil.attacker.example",
+	})
+	if wEvilCSRF.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 CSRF block for evil Origin, got %d %s", wEvilCSRF.Code, wEvilCSRF.Body.String())
+	}
+
+	//    (d) Real data submit POST /api/attempts/1/submit from macOS WKWebView origin wails://wails (NO cookies sent!)
+	wSubmit := doReq(http.MethodPost, "/app-preview/_cand/cand-v1/api/attempts/1/submit", map[string]any{"answer": "伊默提交了超过十个汉字的真实简答题答案"}, nil, map[string]string{
+		previewSessionHeader: yimoPreviewSID,
+		"Origin":             "wails://wails",
+	})
+	if wSubmit.Code != http.StatusOK {
+		t.Fatalf("WExam data submit from macOS wails://wails origin failed: %d %s", wSubmit.Code, wSubmit.Body.String())
+	}
+
+	//    (e) Next page (/result) & Refresh (/exam via _attach without cookies) preserve Yimo's submitted state!
+	wNext := doReq(http.MethodPost, "/app-preview/_cand/cand-v1/_attach", map[string]any{"path": "/result"}, nil, map[string]string{
+		previewSessionHeader: yimoPreviewSID,
+	})
+	if wNext.Code != http.StatusOK || !strings.Contains(wNext.Body.String(), "伊默提交了超过十个汉字的真实简答题答案") {
+		t.Fatalf("next page /result lost session/data: %d %s", wNext.Code, wNext.Body.String())
+	}
+	// Simulate cookie-less iframe refresh: raw GET /exam without cookies returns re-attach shell (not 401/leak),
+	// then _attach restores the exact authenticated /exam page!
+	wRefreshShell := doReq(http.MethodGet, "/app-preview/_cand/cand-v1/exam", nil, nil, map[string]string{"Accept": "text/html"})
+	if wRefreshShell.Code != http.StatusOK || strings.Contains(wRefreshShell.Body.String(), "伊默提交") || !strings.Contains(wRefreshShell.Body.String(), "/_attach") {
+		t.Fatalf("expected cookie-less re-attach shell without leaking upstream data: %d %s", wRefreshShell.Code, wRefreshShell.Body.String())
+	}
+	wRefresh := doReq(http.MethodPost, "/app-preview/_cand/cand-v1/_attach", map[string]any{"path": "/exam"}, nil, map[string]string{
+		previewSessionHeader: yimoPreviewSID,
+	})
+	if wRefresh.Code != http.StatusOK || !strings.Contains(wRefresh.Body.String(), "伊默提交了超过十个汉字的真实简答题答案") {
+		t.Fatalf("refresh /exam lost session/data: %d %s", wRefresh.Code, wRefresh.Body.String())
+	}
+
+	// 6. Per-user isolation & self-only reset: Suning gets her OWN session on cand-v1; Yimo resetting MUST NOT disturb Suning!
+	wSuningLaunch := doReq(http.MethodPost, "/api/webuddy/preview/candidates/cand-v1/launch", map[string]any{
+		"projectId": "proj-wexam",
+		"entryPath": "/login",
+	}, suningCookie, nil)
+	if wSuningLaunch.Code != http.StatusOK {
+		t.Fatalf("Suning launch existing cand-v1 failed: %d %s", wSuningLaunch.Code, wSuningLaunch.Body.String())
+	}
+	var suningDTO candidatePreviewStatusDTO
+	_ = json.Unmarshal(wSuningLaunch.Body.Bytes(), &suningDTO)
+	wSuningAuth := doReq(http.MethodGet, suningDTO.AuthBootstrapURL, nil, nil, nil)
+	suningPreviewSID := wSuningAuth.Header().Get(previewSessionHeader)
+	if suningPreviewSID == "" || suningPreviewSID == yimoPreviewSID {
+		t.Fatalf("Suning must get a distinct user-bound preview session: %q vs %q", suningPreviewSID, yimoPreviewSID)
+	}
+	_ = doReq(http.MethodPost, "/app-preview/_cand/cand-v1/api/login", map[string]any{"username": "suning"}, nil, map[string]string{previewSessionHeader: suningPreviewSID})
+	_ = doReq(http.MethodPost, "/app-preview/_cand/cand-v1/api/attempts/1/submit", map[string]any{"answer": "苏宁独立复核答案内容超过十个字"}, nil, map[string]string{previewSessionHeader: suningPreviewSID})
+
+	// Yimo resets her own preview session/data.
+	wReset := doReq(http.MethodPost, "/app-preview/_cand/cand-v1/_reset", nil, nil, map[string]string{previewSessionHeader: yimoPreviewSID})
+	if wReset.Code != http.StatusOK {
+		t.Fatalf("Yimo _reset failed: %d %s", wReset.Code, wReset.Body.String())
+	}
+	// After Yimo's reset, Yimo's /exam is cleared (unauthenticated), while Suning's /result STILL has Suning's answer!
+	wYimoAfterReset := doReq(http.MethodPost, "/app-preview/_cand/cand-v1/_attach", map[string]any{"path": "/exam"}, nil, map[string]string{previewSessionHeader: yimoPreviewSID})
+	if !strings.Contains(wYimoAfterReset.Body.String(), "unauthenticated-exam") {
+		t.Fatalf("expected Yimo's session to be reset, got: %s", wYimoAfterReset.Body.String())
+	}
+	wSuningAfterYimoReset := doReq(http.MethodPost, "/app-preview/_cand/cand-v1/_attach", map[string]any{"path": "/result"}, nil, map[string]string{previewSessionHeader: suningPreviewSID})
+	if !strings.Contains(wSuningAfterYimoReset.Body.String(), "苏宁独立复核答案内容超过十个字") {
+		t.Fatalf("Yimo's reset MUST NOT disturb Suning's isolated preview data: %s", wSuningAfterYimoReset.Body.String())
+	}
+
+	// 7. 1-active-preview queue limit (16GB device): launching cand-v2 while cand-v1 is active MUST queue (202) and NOT kill cand-v1!
+	wLaunchV2 := doReq(http.MethodPost, "/api/webuddy/preview/candidates/cand-v2/launch", map[string]any{
+		"projectId":     "proj-wexam",
+		"entryPath":     "/login",
+		"upstreamUrl":   wexamUpstream.URL,
+		"upstreamHttps": true,
+	}, adminCookie, nil)
+	if wLaunchV2.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 queued when 1 active preview is busy, got %d %s", wLaunchV2.Code, wLaunchV2.Body.String())
+	}
+	var v2DTO candidatePreviewStatusDTO
+	_ = json.Unmarshal(wLaunchV2.Body.Bytes(), &v2DTO)
+	if !v2DTO.Queued || v2DTO.QueuePosition != 1 || v2DTO.ActiveCandidateID != "cand-v1" {
+		t.Fatalf("unexpected queue DTO: %+v", v2DTO)
+	}
+	// Verify cand-v1 is STILL alive and Suning can keep using it uninterrupted!
+	wSuningStillWorks := doReq(http.MethodPost, "/app-preview/_cand/cand-v1/_attach", map[string]any{"path": "/result"}, nil, map[string]string{previewSessionHeader: suningPreviewSID})
+	if wSuningStillWorks.Code != http.StatusOK || !strings.Contains(wSuningStillWorks.Body.String(), "苏宁独立复核答案内容超过十个字") {
+		t.Fatalf("queuing cand-v2 MUST NOT kill active cand-v1: %d %s", wSuningStillWorks.Code, wSuningStillWorks.Body.String())
+	}
+
+	// Stop cand-v1 -> preserves snapshot, reports cand-v2 as nextQueued, and now cand-v2 can launch!
+	wStopV1 := doReq(http.MethodPost, "/api/webuddy/preview/candidates/cand-v1/stop", nil, adminCookie, nil)
+	if wStopV1.Code != http.StatusOK || !strings.Contains(wStopV1.Body.String(), `"snapshotPreserved":true`) || !strings.Contains(wStopV1.Body.String(), `"nextQueued":"cand-v2"`) {
+		t.Fatalf("stop cand-v1 unexpected response: %d %s", wStopV1.Code, wStopV1.Body.String())
+	}
+	wLaunchV2Now := doReq(http.MethodPost, "/api/webuddy/preview/candidates/cand-v2/launch", map[string]any{
+		"projectId":     "proj-wexam",
+		"entryPath":     "/login",
+		"upstreamUrl":   wexamUpstream.URL,
+		"upstreamHttps": true,
+	}, adminCookie, nil)
+	if wLaunchV2Now.Code != http.StatusOK {
+		t.Fatalf("expected cand-v2 to launch cleanly after cand-v1 stopped, got %d %s", wLaunchV2Now.Code, wLaunchV2Now.Body.String())
+	}
+	// Verify cand-v1 snapshot is still marked preserved in status!
+	wV1Status := doReq(http.MethodGet, "/api/webuddy/preview/candidates/cand-v1/status?projectId="+url.QueryEscape("proj-wexam"), nil, adminCookie, nil)
+	if wV1Status.Code != http.StatusOK || !strings.Contains(wV1Status.Body.String(), `"snapshotPreserved":true`) {
+		t.Fatalf("expected cand-v1 snapshotPreserved=true after stop: %d %s", wV1Status.Code, wV1Status.Body.String())
+	}
+}
+
+func TestPreviewRewriteJSRootNav_DynamicLocationAssignAndWExamAutoSeed(t *testing.T) {
+	prefix := "/app-preview/_cand/cand-v1"
+
+	// 1. Dynamic location.assign(destination(me)) from WExam login.html:109 must be rewritten through window.__wbPrevRw!
+	loginJS := `if (me) { location.assign(destination(me)); } else { window.location.replace(buildNext(user, '/')); }`
+	rewritten := rewriteJSRootNav(loginJS, prefix)
+	if !strings.Contains(rewritten, "location.assign((window.__wbPrevRw?window.__wbPrevRw(destination(me)):(destination(me))))") {
+		t.Fatalf("expected dynamic location.assign(destination(me)) rewritten via __wbPrevRw, got:\n%s", rewritten)
+	}
+	if !strings.Contains(rewritten, "window.location.replace((window.__wbPrevRw?window.__wbPrevRw(buildNext(user, '/')):(buildNext(user, '/'))))") {
+		t.Fatalf("expected dynamic window.location.replace(...) rewritten via __wbPrevRw, got:\n%s", rewritten)
+	}
+	// Static template literal still rewrites directly without double-wrapping.
+	tplJS := "location.replace(`/result?id=${id}`);"
+	rewrittenTpl := rewriteJSRootNav(tplJS, prefix)
+	if rewrittenTpl != "location.replace(`/app-preview/_cand/cand-v1/result?id=${id}`);" {
+		t.Fatalf("unexpected static template literal rewrite: %s", rewrittenTpl)
+	}
+	// Candidate preview shim exposes window.__wbPrevRw.
+	shim := buildCandidatePreviewShim("cand-v1", prefix, "sid-1")
+	if !strings.Contains(shim, "window.__wbPrevRw=rw;") {
+		t.Fatalf("expected shim to expose window.__wbPrevRw, got:\n%s", shim)
+	}
+
+	// 2. macOS WKWebView origin wails://wails is accepted by isAuthorizedPreviewOrigin and included in frame-ancestors.
+	if !isAuthorizedPreviewOrigin("wails://wails", "127.0.0.1:8080") {
+		t.Fatal("expected wails://wails to be authorized preview origin")
+	}
+	if !strings.Contains(authorizedPreviewFrameAncestors(), "wails://wails") {
+		t.Fatalf("expected wails://wails in frame-ancestors, got %q", authorizedPreviewFrameAncestors())
+	}
+
+	// 3. Auto-seed WExam DATA_DIR via scripts/seed_demo.js when exam.db does not exist yet.
+	tmp := t.TempDir()
+	snapDir := filepath.Join(tmp, "snap")
+	dataDir := filepath.Join(tmp, "data")
+	if err := os.MkdirAll(filepath.Join(snapDir, "scripts"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(snapDir, "node_modules"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pkgJSON := `{"name":"wexam-seed-test","scripts":{"start":"node server.js"}}`
+	if err := os.WriteFile(filepath.Join(snapDir, "package.json"), []byte(pkgJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	seedJS := `const fs=require('fs'),path=require('path'); fs.writeFileSync(path.join(process.env.DATA_DIR,'exam.db'),'SEEDED_DEMO_OK');`
+	if err := os.WriteFile(filepath.Join(snapDir, "scripts", "seed_demo.js"), []byte(seedJS), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	serverJS := `const http=require('http'); http.createServer((req,res)=>res.end('ok')).listen(Number(process.env.PORT),'127.0.0.1');`
+	if err := os.WriteFile(filepath.Join(snapDir, "server.js"), []byte(serverJS), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr := newCandidatePreviewManager()
+	inst := &candidatePreviewInstance{
+		CandidateID: "cand-seed-test",
+		SnapshotDir: snapDir,
+		DataRootDir: dataDir,
+	}
+	if err := mgr.startIsolatedNodeOrStaticProcess(context.Background(), inst, ""); err != nil {
+		t.Fatalf("startIsolatedNodeOrStaticProcess failed: %v", err)
+	}
+	defer inst.stopProcessPreserveSnapshot()
+
+	seededBytes, err := os.ReadFile(filepath.Join(dataDir, "exam.db"))
+	if err != nil || string(seededBytes) != "SEEDED_DEMO_OK" {
+		t.Fatalf("expected scripts/seed_demo.js to seed DATA_DIR/exam.db automatically: err=%v content=%q logs=%v", err, string(seededBytes), inst.snapshotLogs())
+	}
+}

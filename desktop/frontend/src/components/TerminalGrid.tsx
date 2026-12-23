@@ -1,9 +1,10 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
-import { BookOpen, ExternalLink, Play, Plus, Terminal as TerminalIcon, X, Zap } from 'lucide-react';
+import { BookOpen, ExternalLink, Play, Plus, Search, Terminal as TerminalIcon, X, Zap } from 'lucide-react';
 import { getWSBase } from '../lib/api';
 import { waitingLoopOwnerHint, type BackgroundSummary } from '../lib/backgroundState';
+import { resolveInAppTopicEntry, type InAppTopicFocus } from '../lib/inAppEntry';
 import type { PTYSessionSummary, PendingCollabLoop, ToolInfo, WorktreeStatus } from '../lib/types';
 
 interface TerminalPaneProps {
@@ -190,6 +191,9 @@ interface TerminalGridProps {
   onOpenNewWorktree: () => void;
   onOpenKBDrawer: () => void;
   onManageLoops: () => void;
+  onOpenInAppTopic?: (topicId: string, focus?: InAppTopicFocus) => void;
+  onOpenInAppCollab?: () => void;
+  onOpenPalette?: () => void;
   onOpenCollabWeb: (loop?: PendingCollabLoop) => void;
   onExitSession: () => void;
 }
@@ -206,8 +210,44 @@ export function TerminalGrid(props: TerminalGridProps) {
     bgSummary,
     serverUrl,
   } = props;
+  const [missingTopicNotice, setMissingTopicNotice] = useState<string>('');
   const hasBgWork = bgSummary.hasTasks || !bgSummary.reachable;
   const hasServerUrl = Boolean(serverUrl && /^https?:\/\//i.test(serverUrl));
+
+  const openLoopInApp = (lp: PendingCollabLoop) => {
+    const resolved = resolveInAppTopicEntry({
+      topicId: lp.topicId,
+      title: lp.topicTitle,
+      status: lp.status,
+      questionId: lp.questionId,
+    });
+    if (resolved.kind === 'in_app_topic') {
+      setMissingTopicNotice('');
+      if (props.onOpenInAppTopic) {
+        props.onOpenInAppTopic(resolved.topicId, resolved.focus);
+      } else {
+        window.dispatchEvent(
+          new CustomEvent('webuddy:open-in-app-topic', {
+            detail: { topicId: resolved.topicId, focus: resolved.focus },
+          }),
+        );
+        props.onOpenInAppCollab?.();
+      }
+      return;
+    }
+    setMissingTopicNotice(`「${resolved.title}」${resolved.recoveryHint}`);
+  };
+
+  const openCollabInApp = () => {
+    setMissingTopicNotice('');
+    if (props.onOpenInAppCollab) {
+      props.onOpenInAppCollab();
+    } else {
+      window.dispatchEvent(
+        new CustomEvent('webuddy:open-in-app-section', { detail: { section: 'collab' } }),
+      );
+    }
+  };
   // Only the selected worktree's running sessions can occupy panes.
   const orderedIds = new Set([...paneSessionIds, ...sessions.map(s => s.id)]);
   const visible = Array.from(orderedIds)
@@ -338,16 +378,25 @@ export function TerminalGrid(props: TerminalGridProps) {
                             待确认问题：{lp.humanQuestion}
                           </div>
                         )}
-                        {hasServerUrl && (lp.topicId || lp.questionId) && (
-                          <div className="mt-2 flex justify-end">
+                        {(lp.topicId || lp.questionId || hasServerUrl) && (
+                          <div className="mt-2 flex flex-wrap items-center justify-end gap-1.5">
                             <button
                               type="button"
-                              onClick={() => props.onOpenCollabWeb(lp)}
-                              className="inline-flex items-center gap-1 rounded border border-[var(--border)] bg-[var(--card)] px-2 py-0.5 text-[11px] font-medium text-[var(--primary)] hover:bg-[var(--accent)]"
+                              onClick={() => openLoopInApp(lp)}
+                              className="inline-flex items-center gap-1 rounded border border-[var(--primary)]/50 bg-[var(--card)] px-2 py-0.5 text-[11px] font-medium text-[var(--primary)] hover:bg-[var(--accent)]"
                             >
-                              <ExternalLink className="h-3 w-3" />
-                              <span>{lp.status === 'waiting_human' ? '直达此确认项' : '查看该议题'}</span>
+                              <span>{lp.status === 'waiting_human' ? '直达此确认项' : '在应用内查看议题'}</span>
                             </button>
+                            {hasServerUrl && (
+                              <button
+                                type="button"
+                                onClick={() => props.onOpenCollabWeb(lp)}
+                                className="inline-flex items-center gap-1 rounded border border-[var(--border)] bg-[var(--card)] px-2 py-0.5 text-[10.5px] text-[var(--muted-foreground)] hover:bg-[var(--accent)] hover:text-[var(--foreground)]"
+                              >
+                                <ExternalLink className="h-3 w-3" />
+                                <span>在浏览器中打开</span>
+                              </button>
+                            )}
                           </div>
                         )}
                       </div>
@@ -355,16 +404,46 @@ export function TerminalGrid(props: TerminalGridProps) {
                   </div>
                 )}
 
+                {missingTopicNotice && (
+                  <div
+                    role="status"
+                    data-wb="terminal-missing-link"
+                    className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--warning)]/50 bg-[var(--background)] px-3 py-2 text-[11.5px] text-[var(--foreground)]"
+                  >
+                    <span>{missingTopicNotice}</span>
+                    {props.onOpenPalette && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMissingTopicNotice('');
+                          props.onOpenPalette?.();
+                        }}
+                        className="inline-flex items-center gap-1 rounded border border-[var(--border)] bg-[var(--card)] px-2 py-0.5 text-[11px] hover:bg-[var(--accent)]"
+                      >
+                        <Search className="h-3 w-3" />
+                        <span>在客户端内查找</span>
+                      </button>
+                    )}
+                  </div>
+                )}
+
                 <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border)] pt-3.5">
                   <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={openCollabInApp}
+                      className="flex h-8 items-center gap-1.5 rounded-md border border-[var(--primary)] bg-[var(--primary)] px-3 text-[12px] font-medium text-[var(--primary-foreground)] hover:brightness-110"
+                    >
+                      <span>在应用内查看协作进度</span>
+                    </button>
                     {hasServerUrl && (
                       <button
                         type="button"
                         onClick={() => props.onOpenCollabWeb()}
-                        className="flex h-8 items-center gap-1.5 rounded-md border border-[var(--primary)] bg-[var(--primary)] px-3 text-[12px] font-medium text-[var(--primary-foreground)] hover:brightness-110"
+                        className="flex h-8 items-center gap-1.5 rounded-md border border-[var(--border)] bg-[var(--background)] px-2.5 text-[11.5px] font-medium text-[var(--muted-foreground)] hover:bg-[var(--accent)] hover:text-[var(--foreground)]"
                       >
                         <ExternalLink className="h-3.5 w-3.5" />
-                        <span>在网页查看协作进度</span>
+                        <span>在浏览器中打开</span>
                       </button>
                     )}
                     <button

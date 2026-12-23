@@ -113,7 +113,15 @@ type DeliveryCandidate struct {
 	PatchDeltaPaths               []string                   `json:"patchDeltaPaths,omitempty"`
 	PatchBaseCommit               string                     `json:"patchBaseCommit,omitempty"`
 	GitFetchHint                  string                     `json:"gitFetchHint,omitempty"`
-	Artifacts                []DeliveryArtifact `json:"artifacts,omitempty"`
+	// Frozen V1/Vn snapshot provenance kept strictly separate from handoff markdown.
+	FrozenCommitSHA       string            `json:"frozenCommitSha,omitempty"`
+	FrozenTreeSHA         string            `json:"frozenTreeSha,omitempty"`
+	TakeoverRef           string            `json:"takeoverRef,omitempty"`
+	SnapshotArchiveURL    string            `json:"snapshotArchiveUrl,omitempty"`
+	SnapshotArchiveSHA256 string            `json:"snapshotArchiveSha256,omitempty"`
+	KeyFileDigests        map[string]string `json:"keyFileDigests,omitempty"`
+	FrozenAt              *time.Time        `json:"frozenAt,omitempty"`
+	Artifacts             []DeliveryArtifact `json:"artifacts,omitempty"`
 	Checks                   []DeliveryCheck    `json:"checks,omitempty"`
 	AppliedRules             []CollabRuleRef    `json:"appliedRules,omitempty"`
 	ID                       string             `json:"id"`
@@ -291,4 +299,108 @@ type UnifiedDeliverySheet struct {
 	NextOwner          string                       `json:"nextOwner,omitempty"`
 	NextGap            string                       `json:"nextGap"` // deterministic 1-line summary e.g. "样例已绿 · 待客户内网验证 · 责任人：林夏"
 	GeneratedAt        time.Time                    `json:"generatedAt"`
+}
+
+const (
+	TakeoverStatusVerified   = "verified"
+	TakeoverStatusIncomplete = "incomplete"
+
+	TakeoverDisplayVerified   = "已核对 V1 文件树"
+	TakeoverDisplayIncomplete = "尚未取齐 V1"
+
+	// KeyFileDeletedDigest marks a business file deleted between baseline and frozen V1.
+	KeyFileDeletedDigest = "__deleted__"
+
+	// Authentic delivery progress stages after acceptance/signoff.
+	DeliveryProgressSignedOff = "signed_off"
+	DeliveryProgressPROpened  = "pr_opened"
+	DeliveryProgressMerged    = "merged"
+	DeliveryProgressDeployed  = "deployed"
+)
+
+// CandidateFreezeManifest captures the immutable V1/Vn business code snapshot
+// frozen by an execution device. Handoff markdown is tracked separately and
+// MUST never be committed into FrozenTreeSHA.
+type CandidateFreezeManifest struct {
+	CandidateID           string            `json:"candidateId"`
+	TopicID               string            `json:"topicId"`
+	VersionLabel          string            `json:"versionLabel,omitempty"`
+	ProjectID             string            `json:"projectId,omitempty"`
+	RepositoryID          string            `json:"repositoryId,omitempty"`
+	RepoOrigin            string            `json:"repoOrigin,omitempty"`
+	TargetBranch          string            `json:"targetBranch,omitempty"`
+	Branch                string            `json:"branch,omitempty"`
+	BaselineCommit        string            `json:"baselineCommit,omitempty"`
+	FrozenCommitSHA       string            `json:"frozenCommitSha"`
+	FrozenTreeSHA         string            `json:"frozenTreeSha"`
+	TakeoverRef           string            `json:"takeoverRef,omitempty"`
+	TransferMethod        string            `json:"transferMethod,omitempty"` // git_ref | snapshot_archive | baseline_patch
+	ChangedFiles          []string          `json:"changedFiles,omitempty"`
+	KeyFileDigests        map[string]string `json:"keyFileDigests,omitempty"`
+	SnapshotArchiveURL    string            `json:"snapshotArchiveUrl,omitempty"`
+	SnapshotArchiveSHA256 string            `json:"snapshotArchiveSha256,omitempty"`
+	PatchBaseCommit       string            `json:"patchBaseCommit,omitempty"`
+	SourceDeviceID        string            `json:"sourceDeviceId,omitempty"`
+	SourceDeviceName      string            `json:"sourceDeviceName,omitempty"`
+	HandoffPath           string            `json:"handoffPath,omitempty"`
+	HandoffMarkdown       string            `json:"handoffMarkdown,omitempty"`
+	OriginalPrompt        string            `json:"originalPrompt,omitempty"`
+	ReviewComments        []string          `json:"reviewComments,omitempty"`
+	AppliedRules          []CollabRuleRef   `json:"appliedRules,omitempty"`
+	FrozenAt              time.Time         `json:"frozenAt"`
+}
+
+// CandidateTakeoverVerification is the gate result produced before a local
+// device is allowed to start V2 execution on top of a frozen V1 candidate.
+type CandidateTakeoverVerification struct {
+	Status            string   `json:"status"`       // verified | incomplete
+	DisplayLabel      string   `json:"displayLabel"` // 已核对 V1 文件树 | 尚未取齐 V1
+	CanStartV2        bool     `json:"canStartV2"`
+	TreeMatched       bool     `json:"treeMatched"`
+	ExpectedCommitSHA string   `json:"expectedCommitSha,omitempty"`
+	ActualCommitSHA   string   `json:"actualCommitSha,omitempty"`
+	ExpectedTreeSHA   string   `json:"expectedTreeSha,omitempty"`
+	ActualTreeSHA     string   `json:"actualTreeSha,omitempty"`
+	MissingFiles      []string `json:"missingFiles,omitempty"`
+	MismatchedFiles   []string `json:"mismatchedFiles,omitempty"`
+	RefetchAvailable  bool     `json:"refetchAvailable"`
+	RefetchReason     string   `json:"refetchReason,omitempty"`
+	Message           string   `json:"message,omitempty"`
+	WorktreePath      string   `json:"worktreePath,omitempty"`
+	HandoffPath       string   `json:"handoffPath,omitempty"`
+	ModelCallsMade    int      `json:"modelCallsMade"`
+}
+
+// CandidatePRProgressStep represents one authentic post-signoff milestone.
+type CandidatePRProgressStep struct {
+	Key        string `json:"key"`   // signed_off | pr_opened | merged | deployed
+	Label      string `json:"label"` // 已签收 | 已提 PR | 已合入 | 已上线
+	Reached    bool   `json:"reached"`
+	VerifiedAt string `json:"verifiedAt,omitempty"`
+	Detail     string `json:"detail,omitempty"`
+}
+
+// CandidatePRDeliveryStatus tracks verified frozen-SHA PR submission and real delivery progress.
+type CandidatePRDeliveryStatus struct {
+	CandidateID            string                    `json:"candidateId"`
+	TopicID                string                    `json:"topicId,omitempty"`
+	ProjectID              string                    `json:"projectId,omitempty"`
+	TargetBranch           string                    `json:"targetBranch"`
+	SourceBranch           string                    `json:"sourceBranch,omitempty"`
+	SignoffFrozenCommitSHA string                    `json:"signoffFrozenCommitSha"`
+	SignoffFrozenTreeSHA   string                    `json:"signoffFrozenTreeSha,omitempty"`
+	PRURL                  string                    `json:"prUrl,omitempty"`
+	PRNumber               int                       `json:"prNumber,omitempty"`
+	PRState                string                    `json:"prState,omitempty"`
+	PRBaseBranch           string                    `json:"prBaseBranch,omitempty"`
+	PRHeadSHA              string                    `json:"prHeadSha,omitempty"`
+	PRTreeSHA              string                    `json:"prTreeSha,omitempty"`
+	RemoteStepVerified     bool                      `json:"remoteStepVerified"`
+	LocalVerified          bool                      `json:"localVerified"`
+	DuplicateBlocked       bool                      `json:"duplicateBlocked,omitempty"`
+	Verified               bool                      `json:"verified"`
+	MismatchReason         string                    `json:"mismatchReason,omitempty"`
+	CurrentStage           string                    `json:"currentStage"` // signed_off | pr_opened | merged | deployed | pending_signoff
+	CurrentStageLabel      string                    `json:"currentStageLabel"`
+	Steps                  []CandidatePRProgressStep `json:"steps"`
 }

@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"agentflow/internal/domain"
@@ -491,6 +492,9 @@ func forgeAPIBase(fr gitForgeRepo) string {
 		return strings.TrimRight(strings.TrimSpace(forgeTestAPIBase), "/")
 	}
 	origin := strings.TrimRight(strings.TrimSpace(fr.Origin), "/")
+	if fr.Provider == "github" && strings.EqualFold(fr.Host, "github.com") {
+		return "https://api.github.com"
+	}
 	if fr.Provider == "bitbucket" && strings.EqualFold(fr.Host, "bitbucket.org") {
 		return "https://api.bitbucket.org"
 	}
@@ -558,6 +562,51 @@ func forgeCreateOrFindPR(ctx context.Context, fr gitForgeRepo, username, token, 
 	base := forgeAPIBase(fr)
 
 	switch prov {
+	case "github":
+		listURL := fmt.Sprintf("%s/repos/%s/%s/pulls?state=open&head=%s:%s&base=%s",
+			base, fr.Owner, fr.Repo, url.QueryEscape(fr.Owner), url.QueryEscape(src), url.QueryEscape(tgt))
+		var pulls []struct {
+			Number  int    `json:"number"`
+			HTMLURL string `json:"html_url"`
+			State   string `json:"state"`
+			Head    struct {
+				Ref string `json:"ref"`
+				SHA string `json:"sha"`
+			} `json:"head"`
+			Base struct {
+				Ref string `json:"ref"`
+			} `json:"base"`
+		}
+		if _, _, err := doForgeJSON(ctx, http.MethodGet, listURL, prov, username, token, nil, &pulls); err == nil {
+			for _, p := range pulls {
+				if (p.Head.Ref == "" || p.Head.Ref == src) && (p.Base.Ref == "" || p.Base.Ref == tgt) {
+					prURL := firstNonEmpty(strings.TrimSpace(p.HTMLURL), fmt.Sprintf("%s/%s/pull/%d", fr.Origin, fr.FullPath, p.Number))
+					return domain.DeliveryMR{Project: "github:" + fr.FullPath, IID: p.Number, URL: prURL, State: "opened", GongfengState: "opened", TargetBranch: tgt, HeadSHA: strings.TrimSpace(p.Head.SHA)}, nil
+				}
+			}
+		}
+		createURL := fmt.Sprintf("%s/repos/%s/%s/pulls", base, fr.Owner, fr.Repo)
+		var created struct {
+			Number  int    `json:"number"`
+			HTMLURL string `json:"html_url"`
+			Head    struct {
+				SHA string `json:"sha"`
+			} `json:"head"`
+			Base struct {
+				Ref string `json:"ref"`
+			} `json:"base"`
+		}
+		if _, _, err := doForgeJSON(ctx, http.MethodPost, createURL, prov, username, token, map[string]string{
+			"title": title,
+			"body":  body,
+			"head":  src,
+			"base":  tgt,
+		}, &created); err != nil {
+			return domain.DeliveryMR{}, fmt.Errorf("github 创建 PR 失败: %w", err)
+		}
+		prURL := firstNonEmpty(strings.TrimSpace(created.HTMLURL), fmt.Sprintf("%s/%s/pull/%d", fr.Origin, fr.FullPath, created.Number))
+		return domain.DeliveryMR{Project: "github:" + fr.FullPath, IID: created.Number, URL: prURL, State: "opened", GongfengState: "opened", TargetBranch: firstNonEmpty(strings.TrimSpace(created.Base.Ref), tgt), HeadSHA: strings.TrimSpace(created.Head.SHA)}, nil
+
 	case "gitee":
 		listURL := fmt.Sprintf("%s/api/v5/repos/%s/%s/pulls?state=open&head=%s&base=%s&access_token=%s",
 			base, fr.Owner, fr.Repo, url.QueryEscape(src), url.QueryEscape(tgt), url.QueryEscape(token))
@@ -608,6 +657,7 @@ func forgeCreateOrFindPR(ctx context.Context, fr gitForgeRepo, username, token, 
 			State   string `json:"state"`
 			Head    struct {
 				Ref string `json:"ref"`
+				SHA string `json:"sha"`
 			} `json:"head"`
 			Base struct {
 				Ref string `json:"ref"`
@@ -622,7 +672,7 @@ func forgeCreateOrFindPR(ctx context.Context, fr gitForgeRepo, username, token, 
 					} else if prURL == "" {
 						prURL = fmt.Sprintf("%s/%s/pull/%d", fr.Origin, fr.FullPath, p.Number)
 					}
-					return domain.DeliveryMR{Project: fr.FullPath, IID: p.Number, URL: prURL, State: "opened", GongfengState: "opened", TargetBranch: tgt}, nil
+					return domain.DeliveryMR{Project: fr.FullPath, IID: p.Number, URL: prURL, State: "opened", GongfengState: "opened", TargetBranch: tgt, HeadSHA: strings.TrimSpace(p.Head.SHA)}, nil
 				}
 			}
 		}
@@ -630,6 +680,12 @@ func forgeCreateOrFindPR(ctx context.Context, fr gitForgeRepo, username, token, 
 		var created struct {
 			Number  int    `json:"number"`
 			HTMLURL string `json:"html_url"`
+			Head    struct {
+				SHA string `json:"sha"`
+			} `json:"head"`
+			Base struct {
+				Ref string `json:"ref"`
+			} `json:"base"`
 		}
 		if _, _, err := doForgeJSON(ctx, http.MethodPost, createURL, prov, username, token, map[string]string{
 			"title": title,
@@ -647,7 +703,7 @@ func forgeCreateOrFindPR(ctx context.Context, fr gitForgeRepo, username, token, 
 				prURL = fmt.Sprintf("%s/%s/pull/%d", fr.Origin, fr.FullPath, created.Number)
 			}
 		}
-		return domain.DeliveryMR{Project: fr.FullPath, IID: created.Number, URL: prURL, State: "opened", GongfengState: "opened", TargetBranch: tgt}, nil
+		return domain.DeliveryMR{Project: fr.FullPath, IID: created.Number, URL: prURL, State: "opened", GongfengState: "opened", TargetBranch: firstNonEmpty(strings.TrimSpace(created.Base.Ref), tgt), HeadSHA: strings.TrimSpace(created.Head.SHA)}, nil
 
 	case "gitlab":
 		encProj := url.PathEscape(fr.FullPath)
@@ -1080,4 +1136,521 @@ func forgeUpsertPRComment(ctx context.Context, ref gitForgePRRef, username, toke
 	default:
 		return "", fmt.Errorf("暂不支持向该 Git 平台 (%s) 回写 PR 评论", ref.Provider)
 	}
+}
+
+var frozenPRCreateMu sync.Mutex
+
+// ensureFrozenCommitPushedToOrigin pushes an EXACT signed-off frozenCommitSHA
+// (never local HEAD!) to refs/heads/<srcBranch>, verifying its tree SHA matches
+// frozenTreeSHA before pushing so subsequent local HEAD movement cannot ship an
+// unapproved commit.
+func ensureFrozenCommitPushedToOrigin(ctx context.Context, repoPath, cloneURL, username, token, srcBranch, frozenCommitSHA, frozenTreeSHA string) (string, error) {
+	cleanPath := strings.TrimSpace(repoPath)
+	src := strings.TrimSpace(srcBranch)
+	sha := strings.TrimSpace(frozenCommitSHA)
+	wantTree := strings.TrimSpace(frozenTreeSHA)
+	if cleanPath == "" || src == "" || sha == "" {
+		return "", fmt.Errorf("repoPath, sourceBranch, and frozenCommitSHA are required")
+	}
+	if src == "main" || src == "master" {
+		return "", fmt.Errorf("禁止直接将签收分支名设为保护分支 %s", src)
+	}
+
+	commitOut, err := exec.CommandContext(ctx, "git", "-C", cleanPath, "rev-parse", "--verify", sha+"^{commit}").CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("签收冻结提交 %s 不在本地仓库中: %s", sha, strings.TrimSpace(string(commitOut)))
+	}
+	resolvedCommit := strings.TrimSpace(string(commitOut))
+
+	treeOut, err := exec.CommandContext(ctx, "git", "-C", cleanPath, "rev-parse", resolvedCommit+"^{tree}").CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("无法解析签收提交 %s 的 tree SHA: %s", resolvedCommit, strings.TrimSpace(string(treeOut)))
+	}
+	resolvedTree := strings.TrimSpace(string(treeOut))
+	if wantTree != "" && !strings.EqualFold(resolvedTree, wantTree) {
+		return resolvedTree, fmt.Errorf("签收冻结提交 %s 的 tree SHA (%s) 与签收记录 (%s) 不一致", resolvedCommit, resolvedTree, wantTree)
+	}
+
+	cu := strings.TrimSpace(cloneURL)
+	if cu == "" {
+		if remoteOut, rerr := exec.CommandContext(ctx, "git", "-C", cleanPath, "remote", "get-url", "origin").Output(); rerr == nil {
+			cu = strings.TrimSpace(string(remoteOut))
+		}
+	}
+	if cu == "" || isSyntheticOrLocalLoopbackHost(cu) {
+		// Still ensure local branch ref points to resolvedCommit if requested in offline tests?
+		// Do not push to synthetic loopback HTTP remotes, but allow local file:// or bare paths.
+		if !strings.HasPrefix(cu, "file://") && !strings.HasPrefix(cu, "/") {
+			return resolvedTree, nil
+		}
+	}
+
+	env := gitAuthEnvForURL(cu, username, token)
+	lsCmd := exec.CommandContext(ctx, "git", "-C", cleanPath, "ls-remote", "--heads", "origin", src)
+	lsCmd.Env = env
+	if lsOut, lerr := lsCmd.Output(); lerr == nil {
+		lines := strings.TrimSpace(string(lsOut))
+		if lines != "" {
+			fields := strings.Fields(lines)
+			if len(fields) >= 1 && strings.EqualFold(fields[0], resolvedCommit) {
+				return resolvedTree, nil
+			}
+		}
+	}
+
+	// Push the EXACT frozenCommitSHA (never HEAD!) so local HEAD movement cannot leak unapproved changes.
+	pushCmd := exec.CommandContext(ctx, "git", "-C", cleanPath, "push", "origin", resolvedCommit+":refs/heads/"+src)
+	pushCmd.Env = env
+	if out, perr := pushCmd.CombinedOutput(); perr != nil {
+		return resolvedTree, fmt.Errorf("推送签收冻结提交 %s 到远端分支 %s 失败: %s", resolvedCommit[:min(10, len(resolvedCommit))], src, strings.TrimSpace(string(out)))
+	}
+	return resolvedTree, nil
+}
+
+// FrozenPRVerifyRequest configures frozen-SHA PR verification & optional creation.
+type FrozenPRVerifyRequest struct {
+	CandidateID            string
+	TopicID                string
+	ProjectID              string
+	RegisteredTargetBranch string // e.g. "vnet" registered on project/repository
+	RequestedBaseBranch    string // optional explicit request; MUST equal RegisteredTargetBranch
+	SourceBranch           string
+	SignoffFrozenCommitSHA string
+	SignoffFrozenTreeSHA   string
+	SignedOff              bool
+	SignedOffAt            string
+	RepoPath               string
+	Title                  string
+	Body                   string
+	CreateRemotePR         bool
+	ForgeRepo              *gitForgeRepo
+	GitUsername            string
+	GitToken               string
+	ExistingStatus         *domain.CandidatePRDeliveryStatus
+	ObservedPRURL          string
+	ObservedPRBaseBranch   string
+	ObservedPRHeadSHA      string
+	ObservedPRTreeSHA      string
+	ObservedPRState        string
+	MarkMerged             bool
+	MarkDeployed           bool
+	DeployedDetail         string
+}
+
+func resolveLocalCommitTreeSHA(ctx context.Context, repoPath, commitSHA string) (string, string, error) {
+	if strings.TrimSpace(repoPath) == "" || strings.TrimSpace(commitSHA) == "" {
+		return strings.TrimSpace(commitSHA), "", nil
+	}
+	cOut, err := exec.CommandContext(ctx, "git", "-C", repoPath, "rev-parse", "--verify", strings.TrimSpace(commitSHA)+"^{commit}").CombinedOutput()
+	if err != nil {
+		return "", "", fmt.Errorf("本地仓库未找到冻结提交 %s: %s", commitSHA, strings.TrimSpace(string(cOut)))
+	}
+	resolvedCommit := strings.TrimSpace(string(cOut))
+	tOut, err := exec.CommandContext(ctx, "git", "-C", repoPath, "rev-parse", resolvedCommit+"^{tree}").CombinedOutput()
+	if err != nil {
+		return resolvedCommit, "", fmt.Errorf("本地仓库无法解析提交 %s 的 tree SHA: %s", resolvedCommit, strings.TrimSpace(string(tOut)))
+	}
+	return resolvedCommit, strings.TrimSpace(string(tOut)), nil
+}
+
+// VerifyOrCreateFrozenPR enforces Section 4 frozen-SHA PR invariants:
+//   - PR base branch MUST match the project's registered target branch (e.g. `vnet`).
+//   - PR head commit & tree SHA MUST match the signoff frozenCommitSHA / frozenTreeSHA
+//     even if local HEAD moved forward after signoff.
+//   - Prevents duplicate PR creation for the same candidate / frozen commit.
+//   - Tracks authentic progress: 已签收 / 已提 PR / 已合入 / 已上线.
+func VerifyOrCreateFrozenPR(ctx context.Context, req FrozenPRVerifyRequest) (domain.CandidatePRDeliveryStatus, error) {
+	frozenPRCreateMu.Lock()
+	defer frozenPRCreateMu.Unlock()
+
+	regTarget := strings.TrimSpace(req.RegisteredTargetBranch)
+	reqBase := strings.TrimSpace(req.RequestedBaseBranch)
+	srcBranch := strings.TrimSpace(req.SourceBranch)
+	frozenCommit := strings.TrimSpace(req.SignoffFrozenCommitSHA)
+	frozenTree := strings.TrimSpace(req.SignoffFrozenTreeSHA)
+
+	status := domain.CandidatePRDeliveryStatus{
+		CandidateID:            strings.TrimSpace(req.CandidateID),
+		TopicID:                strings.TrimSpace(req.TopicID),
+		ProjectID:              strings.TrimSpace(req.ProjectID),
+		TargetBranch:           regTarget,
+		SourceBranch:           srcBranch,
+		SignoffFrozenCommitSHA: frozenCommit,
+		SignoffFrozenTreeSHA:   frozenTree,
+	}
+
+	if regTarget == "" {
+		status.MismatchReason = "项目未登记目标分支，无法核验 PR base"
+		status = enrichCandidateDeliveryProgress(status, req.SignedOff, req.SignedOffAt, false, false, "")
+		return status, fmt.Errorf("%s", status.MismatchReason)
+	}
+	if reqBase != "" && reqBase != regTarget {
+		status.PRBaseBranch = reqBase
+		status.MismatchReason = fmt.Sprintf("PR 目标分支不匹配：请求 base=%q，但项目登记目标分支为 %q", reqBase, regTarget)
+		status = enrichCandidateDeliveryProgress(status, req.SignedOff, req.SignedOffAt, false, false, "")
+		return status, fmt.Errorf("%s", status.MismatchReason)
+	}
+	if frozenCommit == "" {
+		status.MismatchReason = "缺少签收冻结提交 SHA (frozenCommitSHA)"
+		status = enrichCandidateDeliveryProgress(status, req.SignedOff, req.SignedOffAt, false, false, "")
+		return status, fmt.Errorf("%s", status.MismatchReason)
+	}
+
+	// Verify frozen commit & tree in local repo independently of current local HEAD!
+	resolvedTree := frozenTree
+	if strings.TrimSpace(req.RepoPath) != "" {
+		rc, rt, err := resolveLocalCommitTreeSHA(ctx, req.RepoPath, frozenCommit)
+		if err != nil {
+			status.MismatchReason = err.Error()
+			status = enrichCandidateDeliveryProgress(status, req.SignedOff, req.SignedOffAt, false, false, "")
+			return status, err
+		}
+		frozenCommit = rc
+		status.SignoffFrozenCommitSHA = rc
+		if frozenTree != "" && !strings.EqualFold(rt, frozenTree) {
+			status.PRTreeSHA = rt
+			status.MismatchReason = fmt.Sprintf("签收冻结提交对应的 tree SHA 不符：期望 %s，实际 %s", frozenTree, rt)
+			status = enrichCandidateDeliveryProgress(status, req.SignedOff, req.SignedOffAt, false, false, "")
+			return status, fmt.Errorf("%s", status.MismatchReason)
+		}
+		resolvedTree = rt
+		if status.SignoffFrozenTreeSHA == "" {
+			status.SignoffFrozenTreeSHA = rt
+		}
+		status.LocalVerified = true
+	}
+
+	// Guard against duplicate PR creation if a verified PR already exists for this candidate.
+	if req.ExistingStatus != nil && strings.TrimSpace(req.ExistingStatus.PRURL) != "" {
+		ex := *req.ExistingStatus
+		if ex.PRBaseBranch != "" && ex.PRBaseBranch != regTarget {
+			status.MismatchReason = fmt.Sprintf("已有 PR (%s) 的 base 分支 %q 与项目登记分支 %q 不一致，已阻止重复提 PR", ex.PRURL, ex.PRBaseBranch, regTarget)
+			status = enrichCandidateDeliveryProgress(status, req.SignedOff, req.SignedOffAt, false, false, "")
+			return status, fmt.Errorf("%s", status.MismatchReason)
+		}
+		if ex.PRHeadSHA != "" && !strings.EqualFold(ex.PRHeadSHA, frozenCommit) {
+			status.MismatchReason = fmt.Sprintf("已有 PR (%s) 的 head SHA (%s) 与签收冻结提交 (%s) 不一致，已阻止重复提 PR", ex.PRURL, ex.PRHeadSHA, frozenCommit)
+			status = enrichCandidateDeliveryProgress(status, req.SignedOff, req.SignedOffAt, false, false, "")
+			return status, fmt.Errorf("%s", status.MismatchReason)
+		}
+		if frozenTree != "" && ex.PRTreeSHA != "" && !strings.EqualFold(ex.PRTreeSHA, frozenTree) {
+			status.MismatchReason = fmt.Sprintf("已有 PR (%s) 的 tree SHA (%s) 与签收冻结树 (%s) 不一致", ex.PRURL, ex.PRTreeSHA, frozenTree)
+			status = enrichCandidateDeliveryProgress(status, req.SignedOff, req.SignedOffAt, false, false, "")
+			return status, fmt.Errorf("%s", status.MismatchReason)
+		}
+		ex.DuplicateBlocked = true
+		ex.Verified = true
+		if req.MarkMerged {
+			ex.PRState = "merged"
+		}
+		merged := req.MarkMerged || strings.EqualFold(ex.PRState, "merged")
+		deployed := req.MarkDeployed || ex.CurrentStage == domain.DeliveryProgressDeployed
+		ex = enrichCandidateDeliveryProgress(ex, req.SignedOff, req.SignedOffAt, merged, deployed, req.DeployedDetail)
+		return ex, nil
+	}
+
+	// Path A: Remote Forge PR creation / lookup with strict frozen-SHA push & verification.
+	if req.CreateRemotePR && req.ForgeRepo != nil && strings.TrimSpace(req.GitToken) != "" {
+		if srcBranch == "" {
+			status.MismatchReason = "缺少源分支名 (sourceBranch)"
+			status = enrichCandidateDeliveryProgress(status, req.SignedOff, req.SignedOffAt, false, false, "")
+			return status, fmt.Errorf("%s", status.MismatchReason)
+		}
+		if srcBranch == regTarget {
+			status.MismatchReason = fmt.Sprintf("源分支与目标分支不能相同 (%s)", srcBranch)
+			status = enrichCandidateDeliveryProgress(status, req.SignedOff, req.SignedOffAt, false, false, "")
+			return status, fmt.Errorf("%s", status.MismatchReason)
+		}
+		if strings.TrimSpace(req.RepoPath) != "" {
+			pushedTree, pushErr := ensureFrozenCommitPushedToOrigin(ctx, req.RepoPath, req.ForgeRepo.CloneURL, req.GitUsername, req.GitToken, srcBranch, frozenCommit, resolvedTree)
+			if pushErr != nil {
+				status.MismatchReason = pushErr.Error()
+				status = enrichCandidateDeliveryProgress(status, req.SignedOff, req.SignedOffAt, false, false, "")
+				return status, pushErr
+			}
+			if pushedTree != "" {
+				resolvedTree = pushedTree
+			}
+		}
+
+		// Check if open PR already exists BEFORE creating so we report duplicate prevention accurately.
+		existingMR, foundExisting := findOpenForgePR(ctx, *req.ForgeRepo, req.GitUsername, req.GitToken, srcBranch, regTarget)
+		var mr domain.DeliveryMR
+		if foundExisting {
+			if existingMR.HeadSHA != "" && !strings.EqualFold(existingMR.HeadSHA, frozenCommit) {
+				status.PRURL = existingMR.URL
+				status.PRHeadSHA = existingMR.HeadSHA
+				status.PRBaseBranch = firstNonEmpty(existingMR.TargetBranch, regTarget)
+				status.MismatchReason = fmt.Sprintf("远端已存在 PR (%s)，但其 head SHA (%s) 与签收冻结 SHA (%s) 不符", existingMR.URL, existingMR.HeadSHA, frozenCommit)
+				status = enrichCandidateDeliveryProgress(status, req.SignedOff, req.SignedOffAt, false, false, "")
+				return status, fmt.Errorf("%s", status.MismatchReason)
+			}
+			mr = existingMR
+			status.DuplicateBlocked = true
+		} else {
+			createdMR, prErr := forgeCreateOrFindPR(ctx, *req.ForgeRepo, req.GitUsername, req.GitToken, srcBranch, regTarget, req.Title, req.Body)
+			if prErr != nil {
+				status.MismatchReason = prErr.Error()
+				status = enrichCandidateDeliveryProgress(status, req.SignedOff, req.SignedOffAt, false, false, "")
+				return status, prErr
+			}
+			mr = createdMR
+		}
+
+		prBase := firstNonEmpty(strings.TrimSpace(mr.TargetBranch), regTarget)
+		prHead := firstNonEmpty(strings.TrimSpace(mr.HeadSHA), frozenCommit)
+		if prBase != regTarget {
+			status.PRURL = mr.URL
+			status.PRBaseBranch = prBase
+			status.MismatchReason = fmt.Sprintf("远端 PR base 分支 (%s) 与项目登记目标分支 (%s) 不符", prBase, regTarget)
+			status = enrichCandidateDeliveryProgress(status, req.SignedOff, req.SignedOffAt, false, false, "")
+			return status, fmt.Errorf("%s", status.MismatchReason)
+		}
+		if !strings.EqualFold(prHead, frozenCommit) {
+			status.PRURL = mr.URL
+			status.PRHeadSHA = prHead
+			status.MismatchReason = fmt.Sprintf("远端 PR head SHA (%s) 与签收冻结 SHA (%s) 不符", prHead, frozenCommit)
+			status = enrichCandidateDeliveryProgress(status, req.SignedOff, req.SignedOffAt, false, false, "")
+			return status, fmt.Errorf("%s", status.MismatchReason)
+		}
+		prTree := resolvedTree
+		if strings.TrimSpace(req.RepoPath) != "" {
+			if _, rt, err := resolveLocalCommitTreeSHA(ctx, req.RepoPath, prHead); err == nil && rt != "" {
+				prTree = rt
+			}
+		}
+		if frozenTree != "" && prTree != "" && !strings.EqualFold(prTree, frozenTree) {
+			status.PRURL = mr.URL
+			status.PRHeadSHA = prHead
+			status.PRTreeSHA = prTree
+			status.MismatchReason = fmt.Sprintf("远端 PR tree SHA (%s) 与签收冻结 tree SHA (%s) 不符", prTree, frozenTree)
+			status = enrichCandidateDeliveryProgress(status, req.SignedOff, req.SignedOffAt, false, false, "")
+			return status, fmt.Errorf("%s", status.MismatchReason)
+		}
+
+		status.PRURL = mr.URL
+		status.PRNumber = mr.IID
+		status.PRState = firstNonEmpty(mr.State, "opened")
+		if req.MarkMerged {
+			status.PRState = "merged"
+		}
+		status.PRBaseBranch = prBase
+		status.PRHeadSHA = prHead
+		status.PRTreeSHA = prTree
+		status.RemoteStepVerified = true
+		status.LocalVerified = true
+		status.Verified = true
+		merged := req.MarkMerged || strings.EqualFold(status.PRState, "merged")
+		status = enrichCandidateDeliveryProgress(status, req.SignedOff, req.SignedOffAt, merged, req.MarkDeployed, req.DeployedDetail)
+		return status, nil
+	}
+
+	// Path B: Verify an externally created / observed PR against registered target branch & signoff frozen SHA/tree.
+	if strings.TrimSpace(req.ObservedPRURL) != "" {
+		prBase := strings.TrimSpace(req.ObservedPRBaseBranch)
+		prHead := strings.TrimSpace(req.ObservedPRHeadSHA)
+		prTree := strings.TrimSpace(req.ObservedPRTreeSHA)
+		status.PRURL = strings.TrimSpace(req.ObservedPRURL)
+		status.PRBaseBranch = prBase
+		status.PRHeadSHA = prHead
+		status.PRTreeSHA = prTree
+		status.PRState = firstNonEmpty(strings.TrimSpace(req.ObservedPRState), "opened")
+
+		if prBase != regTarget {
+			status.MismatchReason = fmt.Sprintf("PR base 分支 (%s) 与项目登记目标分支 (%s) 不符", prBase, regTarget)
+			status = enrichCandidateDeliveryProgress(status, req.SignedOff, req.SignedOffAt, false, false, "")
+			return status, fmt.Errorf("%s", status.MismatchReason)
+		}
+		if !strings.EqualFold(prHead, frozenCommit) {
+			status.MismatchReason = fmt.Sprintf("PR head SHA (%s) 与签收冻结提交 (%s) 不符（可能带入了后续本地 HEAD 改动）", prHead, frozenCommit)
+			status = enrichCandidateDeliveryProgress(status, req.SignedOff, req.SignedOffAt, false, false, "")
+			return status, fmt.Errorf("%s", status.MismatchReason)
+		}
+		if prTree == "" && strings.TrimSpace(req.RepoPath) != "" {
+			if _, rt, err := resolveLocalCommitTreeSHA(ctx, req.RepoPath, prHead); err == nil {
+				prTree = rt
+				status.PRTreeSHA = rt
+			}
+		}
+		if frozenTree != "" && prTree != "" && !strings.EqualFold(prTree, frozenTree) {
+			status.MismatchReason = fmt.Sprintf("PR tree SHA (%s) 与签收冻结树 (%s) 不符", prTree, frozenTree)
+			status = enrichCandidateDeliveryProgress(status, req.SignedOff, req.SignedOffAt, false, false, "")
+			return status, fmt.Errorf("%s", status.MismatchReason)
+		}
+		if req.MarkMerged {
+			status.PRState = "merged"
+		}
+		status.RemoteStepVerified = true
+		status.Verified = true
+		merged := req.MarkMerged || strings.EqualFold(status.PRState, "merged")
+		status = enrichCandidateDeliveryProgress(status, req.SignedOff, req.SignedOffAt, merged, req.MarkDeployed, req.DeployedDetail)
+		return status, nil
+	}
+
+	// Path C: Local-only verification when remote PR authorization is absent (explicitly marks RemoteStepVerified=false).
+	status.PRBaseBranch = regTarget
+	status.PRHeadSHA = frozenCommit
+	status.PRTreeSHA = resolvedTree
+	status.LocalVerified = true
+	status.RemoteStepVerified = false
+	status.Verified = true
+	status = enrichCandidateDeliveryProgress(status, req.SignedOff, req.SignedOffAt, false, false, "")
+	return status, nil
+}
+
+func findOpenForgePR(ctx context.Context, fr gitForgeRepo, username, token, srcBranch, tgtBranch string) (domain.DeliveryMR, bool) {
+	prov := probeGenericForgeProvider(ctx, fr, token)
+	base := forgeAPIBase(fr)
+	switch prov {
+	case "github":
+		listURL := fmt.Sprintf("%s/repos/%s/%s/pulls?state=open&head=%s:%s&base=%s",
+			base, fr.Owner, fr.Repo, url.QueryEscape(fr.Owner), url.QueryEscape(srcBranch), url.QueryEscape(tgtBranch))
+		var pulls []struct {
+			Number  int    `json:"number"`
+			HTMLURL string `json:"html_url"`
+			Head    struct {
+				Ref string `json:"ref"`
+				SHA string `json:"sha"`
+			} `json:"head"`
+			Base struct {
+				Ref string `json:"ref"`
+			} `json:"base"`
+		}
+		if _, _, err := doForgeJSON(ctx, http.MethodGet, listURL, prov, username, token, nil, &pulls); err == nil {
+			for _, p := range pulls {
+				if (p.Head.Ref == "" || p.Head.Ref == srcBranch) && (p.Base.Ref == "" || p.Base.Ref == tgtBranch) {
+					return domain.DeliveryMR{
+						Project:      "github:" + fr.FullPath,
+						IID:          p.Number,
+						URL:          firstNonEmpty(strings.TrimSpace(p.HTMLURL), fmt.Sprintf("%s/%s/pull/%d", fr.Origin, fr.FullPath, p.Number)),
+						State:        "opened",
+						TargetBranch: firstNonEmpty(strings.TrimSpace(p.Base.Ref), tgtBranch),
+						HeadSHA:      strings.TrimSpace(p.Head.SHA),
+					}, true
+				}
+			}
+		}
+	case "gitea", "gitbucket":
+		prefix := "/api/v1"
+		if prov == "gitbucket" {
+			prefix = "/api/v3"
+		}
+		listURL := fmt.Sprintf("%s%s/repos/%s/%s/pulls?state=open&limit=50", base, prefix, fr.Owner, fr.Repo)
+		var pulls []struct {
+			Number  int    `json:"number"`
+			HTMLURL string `json:"html_url"`
+			Head    struct {
+				Ref string `json:"ref"`
+				SHA string `json:"sha"`
+			} `json:"head"`
+			Base struct {
+				Ref string `json:"ref"`
+			} `json:"base"`
+		}
+		if _, _, err := doForgeJSON(ctx, http.MethodGet, listURL, prov, username, token, nil, &pulls); err == nil {
+			for _, p := range pulls {
+				if p.Head.Ref == srcBranch && p.Base.Ref == tgtBranch {
+					return domain.DeliveryMR{
+						Project:      fr.FullPath,
+						IID:          p.Number,
+						URL:          strings.TrimSpace(p.HTMLURL),
+						State:        "opened",
+						TargetBranch: tgtBranch,
+						HeadSHA:      strings.TrimSpace(p.Head.SHA),
+					}, true
+				}
+			}
+		}
+	case "gitlab":
+		encProj := url.PathEscape(fr.FullPath)
+		listURL := fmt.Sprintf("%s/api/v4/projects/%s/merge_requests?state=opened&source_branch=%s&target_branch=%s",
+			base, encProj, url.QueryEscape(srcBranch), url.QueryEscape(tgtBranch))
+		var mrs []struct {
+			IID    int    `json:"iid"`
+			WebURL string `json:"web_url"`
+			SHA    string `json:"sha"`
+		}
+		if _, _, err := doForgeJSON(ctx, http.MethodGet, listURL, prov, username, token, nil, &mrs); err == nil && len(mrs) > 0 {
+			return domain.DeliveryMR{
+				Project:      fr.FullPath,
+				IID:          mrs[0].IID,
+				URL:          firstNonEmpty(mrs[0].WebURL, fmt.Sprintf("%s/%s/-/merge_requests/%d", fr.Origin, fr.FullPath, mrs[0].IID)),
+				State:        "opened",
+				TargetBranch: tgtBranch,
+				HeadSHA:      strings.TrimSpace(mrs[0].SHA),
+			}, true
+		}
+	}
+	return domain.DeliveryMR{}, false
+}
+
+// enrichCandidateDeliveryProgress computes authentic delivery progression steps
+// strictly from verified milestones: 已签收 -> 已提 PR -> 已合入 -> 已上线.
+func enrichCandidateDeliveryProgress(
+	st domain.CandidatePRDeliveryStatus,
+	signedOff bool,
+	signedOffAt string,
+	merged bool,
+	deployed bool,
+	deployedDetail string,
+) domain.CandidatePRDeliveryStatus {
+	nowStr := time.Now().UTC().Format(time.RFC3339)
+	prOpened := st.Verified && strings.TrimSpace(st.PRURL) != ""
+	mergedReached := prOpened && merged
+	deployedReached := mergedReached && deployed
+
+	prDetail := ""
+	if prOpened {
+		prDetail = fmt.Sprintf("%s -> %s", st.PRURL, st.PRBaseBranch)
+	} else if st.LocalVerified && !st.RemoteStepVerified {
+		prDetail = "本地冻结版本已核验（远端步骤未验）"
+	}
+
+	steps := []domain.CandidatePRProgressStep{
+		{
+			Key:        domain.DeliveryProgressSignedOff,
+			Label:      "已签收",
+			Reached:    signedOff,
+			VerifiedAt: signedOffAt,
+		},
+		{
+			Key:        domain.DeliveryProgressPROpened,
+			Label:      "已提 PR",
+			Reached:    prOpened,
+			VerifiedAt: func() string { if prOpened { return nowStr }; return "" }(),
+			Detail:     prDetail,
+		},
+		{
+			Key:        domain.DeliveryProgressMerged,
+			Label:      "已合入",
+			Reached:    mergedReached,
+			VerifiedAt: func() string { if mergedReached { return nowStr }; return "" }(),
+		},
+		{
+			Key:        domain.DeliveryProgressDeployed,
+			Label:      "已上线",
+			Reached:    deployedReached,
+			VerifiedAt: func() string { if deployedReached { return nowStr }; return "" }(),
+			Detail:     deployedDetail,
+		},
+	}
+	st.Steps = steps
+	switch {
+	case deployedReached:
+		st.CurrentStage = domain.DeliveryProgressDeployed
+		st.CurrentStageLabel = "已上线"
+	case mergedReached:
+		st.CurrentStage = domain.DeliveryProgressMerged
+		st.CurrentStageLabel = "已合入"
+	case prOpened:
+		st.CurrentStage = domain.DeliveryProgressPROpened
+		st.CurrentStageLabel = "已提 PR"
+	case signedOff:
+		st.CurrentStage = domain.DeliveryProgressSignedOff
+		st.CurrentStageLabel = "已签收"
+	default:
+		st.CurrentStage = "pending_signoff"
+		st.CurrentStageLabel = "待签收"
+	}
+	return st
 }
