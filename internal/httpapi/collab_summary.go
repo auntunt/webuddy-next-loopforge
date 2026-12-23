@@ -68,16 +68,47 @@ type CollabCandidateVersionView struct {
 	Artifacts          []CollabArtifactView `json:"artifacts,omitempty"`
 }
 
+// CollabEnvBlock captures a structured execution-environment or CLI initialization
+// failure routed strictly to the executor / device owner (never the business initiator).
+type CollabEnvBlock struct {
+	EventID     string `json:"eventId,omitempty"`
+	RunID       string `json:"runId,omitempty"`
+	Round       int    `json:"round,omitempty"`
+	Attempt     int    `json:"attempt,omitempty"`
+	Reason      string `json:"reason"`
+	ErrorClass  string `json:"errorClass,omitempty"`
+	Summary     string `json:"summary"`
+	Diagnostic  string `json:"diagnostic,omitempty"`
+	DeviceID    string `json:"deviceId,omitempty"`
+	DeviceName  string `json:"deviceName,omitempty"`
+	Tool        string `json:"tool,omitempty"`
+	OwnerUserID int64  `json:"ownerUserId,omitempty"`
+	OwnerName   string `json:"ownerName,omitempty"`
+	Status      string `json:"status"` // open | rechecking | resolved
+	CanRecheck  bool   `json:"canRecheck,omitempty"`
+	CreatedAt   string `json:"createdAt,omitempty"`
+	ResolvedAt  string `json:"resolvedAt,omitempty"`
+}
+
 // CollabExecutionTargetView describes where execution will run or is running.
 type CollabExecutionTargetView struct {
-	DeviceID         string                `json:"deviceId,omitempty"`
-	DeviceName       string                `json:"deviceName,omitempty"`
-	RepoID           string                `json:"repoId,omitempty"`
-	RepoName         string                `json:"repoName,omitempty"`
-	Branch           string                `json:"branch,omitempty"`
-	DeviceOnline     bool                  `json:"deviceOnline"`
-	EligibleDevices  []domain.CollabDevice `json:"eligibleDevices,omitempty"`
-	AuthBoundaryNote string                `json:"authBoundaryNote,omitempty"`
+	DeviceID           string                `json:"deviceId,omitempty"`
+	DeviceName         string                `json:"deviceName,omitempty"`
+	RepoID             string                `json:"repoId,omitempty"`
+	RepoName           string                `json:"repoName,omitempty"`
+	Branch             string                `json:"branch,omitempty"`
+	Model              string                `json:"model,omitempty"`
+	ExecutionMode      string                `json:"executionMode,omitempty"`      // duty_device | assignee_takeover | team_open | local_device | discussion
+	ExecutionModeLabel string                `json:"executionModeLabel,omitempty"` // 值班设备代跑 | 待同事接手 | 团队待认领 | 本机执行 | 纯讨论
+	DispatchStage      string                `json:"dispatchStage,omitempty"`      // not_dispatched | queued | running | env_blocked | delivered
+	DispatchStageLabel string                `json:"dispatchStageLabel,omitempty"` // 未派发 | 已派发 | 待设备就绪 | 已进入模型执行 | 执行环境受阻 | 已交付
+	DeviceOnline       bool                  `json:"deviceOnline"`
+	CLIDetected        bool                  `json:"cliDetected"`
+	ToolInitialized    bool                  `json:"toolInitialized"`
+	ModelRunning       bool                  `json:"modelRunning"`
+	Delivered          bool                  `json:"delivered"`
+	EligibleDevices    []domain.CollabDevice `json:"eligibleDevices,omitempty"`
+	AuthBoundaryNote   string                `json:"authBoundaryNote,omitempty"`
 }
 
 // CollabFormalReviewSummary aliases domain.DeliveryFormalReviewSummary so server
@@ -124,7 +155,7 @@ type CollabWorkSummary struct {
 	ContextVersion   int                          `json:"contextVersion"`
 	DecisionRevision int                          `json:"decisionRevision"`
 	TopicUpdatedAt   time.Time                    `json:"topicUpdatedAt,omitempty"`
-	State            string                       `json:"state"` // waiting_takeover | queued_for_device | running | waiting_review | returned | waiting_signoff | completed | needs_reply | failed | stop_unconfirmed | executor_offline | needs_reverify | draft
+	State            string                       `json:"state"` // waiting_takeover | queued_for_device | running | env_blocked | waiting_review | returned | waiting_signoff | completed | needs_reply | failed | stop_unconfirmed | executor_offline | needs_reverify | draft
 	StateLabel       string                       `json:"stateLabel"`
 	Headline         string                       `json:"headline"`
 	PrimaryAction    string                       `json:"primaryAction,omitempty"`
@@ -140,6 +171,8 @@ type CollabWorkSummary struct {
 	ForMe            bool                         `json:"forMe"`
 	AllowedActions   []string                     `json:"allowedActions"`
 	ExecutionTarget  *CollabExecutionTargetView   `json:"executionTarget,omitempty"`
+	EnvBlock         *CollabEnvBlock              `json:"envBlock,omitempty"`
+	RetryAttempt     int                          `json:"retryAttempt,omitempty"`
 	Artifact         *CollabArtifactView          `json:"artifact,omitempty"`
 	Artifacts        []CollabArtifactView         `json:"artifacts,omitempty"`
 	Versions         []CollabCandidateVersionView `json:"versions,omitempty"`
@@ -598,18 +631,30 @@ func (h *collabHandlers) buildCollabWorkSummary(
 	}
 
 	// Execution target preview (respects strict device ownership/authorization).
+	activeTool := strings.TrimSpace(t.ExecutorTool)
+	if activeTool == "" && hasRun {
+		activeTool = strings.TrimSpace(latestRun.BuilderModel)
+	}
 	execTarget := &CollabExecutionTargetView{
 		RepoID:           t.RepositoryID,
 		RepoName:         repoName,
 		Branch:           branch,
+		Model:            activeTool,
 		AuthBoundaryNote: "本任务退回后沿用本机，可暂停",
 	}
+	var boundExecDev domain.CollabDevice
+	hasBoundExecDev := false
 	if t.ExecutorDeviceID != "" {
 		execTarget.DeviceID = t.ExecutorDeviceID
 		execTarget.DeviceName = t.ExecutorDeviceName
 		if ed, ok, _ := h.repo.GetCollabDevice(t.ExecutorDeviceID); ok {
+			boundExecDev = ed
+			hasBoundExecDev = true
 			execTarget.DeviceOnline = ed.Status == "online"
 			execTarget.DeviceName = nonEmptyStr(execTarget.DeviceName, ed.Name)
+			if len(ed.Tools) > 0 {
+				execTarget.CLIDetected = activeTool == "" || deviceSupportsTool(ed, activeTool)
+			}
 		}
 	} else if c != nil && openTR != nil && canActOnTakeover(actorUID, isOwnerOrAdmin, openTR) {
 		reqTool := ""
@@ -678,7 +723,16 @@ func (h *collabHandlers) buildCollabWorkSummary(
 		reviewSummary = h.evaluateCurrentFormalReview(t, entries, sheet.CurrentCandidate, currentArtifacts)
 	}
 
-	// Blocking question check.
+	// Blocking question & environment-block checks.
+	activeEnvBlock := extractLatestEnvBlock(entries, max(t.ActiveRound, latestRun.Round))
+	if activeEnvBlock != nil && activeEnvBlock.Status == "open" {
+		if activeEnvBlock.OwnerName == "" {
+			activeEnvBlock.OwnerName = nonEmptyStr(assigneeName, execTarget.DeviceName)
+		}
+		if activeEnvBlock.OwnerUserID == 0 {
+			activeEnvBlock.OwnerUserID = assigneeUID
+		}
+	}
 	questions := extractBlockingQuestionsForRound(entries, t.ActiveRound)
 	var openQ *domain.CollabBlockingQuestion
 	if !(hasRun && strings.EqualFold(strings.TrimSpace(latestRun.Status), "cancelled")) {
@@ -734,35 +788,36 @@ func (h *collabHandlers) buildCollabWorkSummary(
 	}
 
 	s := CollabWorkSummary{
-		IssueID:          t.LinkedIssueID,
-		IssueKey:         issueKey,
-		TopicID:          t.ID,
-		ProjectID:        t.ProjectID,
-		ProjectName:      nonEmptyStr(proj.Name, t.ProjectID),
+		IssueID:            t.LinkedIssueID,
+		IssueKey:           issueKey,
+		TopicID:            t.ID,
+		ProjectID:          t.ProjectID,
+		ProjectName:        nonEmptyStr(proj.Name, t.ProjectID),
 		Title:              t.Title,
 		Description:        t.DocMarkdown,
 		AcceptanceCriteria: strings.TrimSpace(t.AcceptanceCriteria),
 		Round:              max(t.ActiveRound, latestRun.Round),
-		ContextVersion:   max(1, t.ContextVersion),
-		DecisionRevision: sheet.DecisionRevision.RevisionNumber,
-		TopicUpdatedAt:   t.UpdatedAt,
-		RequestedBy:      nonEmptyStr(t.CreatedBy, t.UpdatedBy),
-		AssigneeUserID:   assigneeUID,
-		AssigneeName:     assigneeName,
-		ReviewerUserID:   reviewerUID,
-		ReviewerName:     reviewerName,
-		SignerUserID:     signerUID,
-		SignerName:       signerName,
-		AllowedActions:   []string{},
-		ExecutionTarget:  execTarget,
-		Artifact:         primaryArt,
-		Artifacts:        currentArtifacts,
-		Versions:         versions,
-		Review:           reviewSummary,
-		Receipt:          receiptSummary,
-		OpenQuestion:     openQ,
-		LatestReturnNote: latestReturnNote,
-		LatestReturnBy:   latestReturnBy,
+		RetryAttempt:       latestRun.Attempt,
+		ContextVersion:     max(1, t.ContextVersion),
+		DecisionRevision:   sheet.DecisionRevision.RevisionNumber,
+		TopicUpdatedAt:     t.UpdatedAt,
+		RequestedBy:        nonEmptyStr(t.CreatedBy, t.UpdatedBy),
+		AssigneeUserID:     assigneeUID,
+		AssigneeName:       assigneeName,
+		ReviewerUserID:     reviewerUID,
+		ReviewerName:       reviewerName,
+		SignerUserID:       signerUID,
+		SignerName:         signerName,
+		AllowedActions:     []string{},
+		ExecutionTarget:    execTarget,
+		Artifact:           primaryArt,
+		Artifacts:          currentArtifacts,
+		Versions:           versions,
+		Review:             reviewSummary,
+		Receipt:            receiptSummary,
+		OpenQuestion:       openQ,
+		LatestReturnNote:   latestReturnNote,
+		LatestReturnBy:     latestReturnBy,
 	}
 	if openTR != nil && strings.TrimSpace(openTR.RequestedBy) != "" {
 		s.RequestedBy = openTR.RequestedBy
@@ -819,6 +874,69 @@ func (h *collabHandlers) buildCollabWorkSummary(
 		}
 	}
 
+	// Populate separated execution mode & dispatch stage telemetry so UI never
+	// conflates device online / CLI detected / tool initialized / model running / delivered.
+	isDutyDevice := hasBoundExecDev && boundExecDev.OwnerUserID == 0
+	switch {
+	case isDutyDevice:
+		execTarget.ExecutionMode = "duty_device"
+		if assigneeName != "" {
+			execTarget.ExecutionModeLabel = fmt.Sprintf("值班设备代跑（负责人：%s）", assigneeName)
+		} else {
+			execTarget.ExecutionModeLabel = "值班设备代跑"
+		}
+	case openTR != nil && openTR.AssigneeUserID > 0:
+		execTarget.ExecutionMode = "assignee_takeover"
+		execTarget.ExecutionModeLabel = fmt.Sprintf("等待 %s 接手", nonEmptyStr(assigneeName, openTR.AssigneeName))
+	case openTR != nil:
+		execTarget.ExecutionMode = "team_open"
+		execTarget.ExecutionModeLabel = "团队待认领"
+	case t.ExecutorDeviceID != "":
+		execTarget.ExecutionMode = "local_device"
+		execTarget.ExecutionModeLabel = fmt.Sprintf("%s 执行", nonEmptyStr(assigneeName, nonEmptyStr(execDevName, "执行设备")))
+	default:
+		execTarget.ExecutionMode = "discussion"
+		execTarget.ExecutionModeLabel = "纯讨论"
+	}
+
+	envBlockedActive := (activeEnvBlock != nil && activeEnvBlock.Status == "open") ||
+		(hasRun && strings.EqualFold(strings.TrimSpace(latestRun.Status), "env_blocked"))
+	if envBlockedActive && activeEnvBlock != nil && activeEnvBlock.ErrorClass == "cli_missing" {
+		execTarget.CLIDetected = false
+	}
+	execTarget.Delivered = sheet.CurrentCandidate != nil
+	switch {
+	case envBlockedActive:
+		execTarget.ToolInitialized = false
+		execTarget.ModelRunning = false
+		execTarget.DispatchStage = "env_blocked"
+		execTarget.DispatchStageLabel = "执行环境受阻"
+	case execTarget.Delivered:
+		execTarget.ToolInitialized = true
+		execTarget.ModelRunning = false
+		execTarget.DispatchStage = "delivered"
+		execTarget.DispatchStageLabel = "已交付"
+	case hasRun && (latestRun.Status == "running" || latestRun.Status == "verifying"):
+		execTarget.ToolInitialized = true
+		execTarget.ModelRunning = true
+		execTarget.DispatchStage = "running"
+		execTarget.DispatchStageLabel = "已进入模型执行"
+	case len(cmds) > 0 || (hasRun && (latestRun.Status == "queued" || latestRun.Status == "queued_for_device")):
+		execTarget.ToolInitialized = false
+		execTarget.ModelRunning = false
+		execTarget.DispatchStage = "queued"
+		if execOffline {
+			execTarget.DispatchStageLabel = "待设备就绪"
+		} else {
+			execTarget.DispatchStageLabel = "已派发"
+		}
+	default:
+		execTarget.ToolInitialized = false
+		execTarget.ModelRunning = false
+		execTarget.DispatchStage = "not_dispatched"
+		execTarget.DispatchStageLabel = "未派发"
+	}
+
 	// Canonical state machine — produces ONE unambiguous state for the current round.
 	candReady := sheet.CurrentCandidate != nil &&
 		sheet.CurrentCandidate.LatestStage != domain.AcceptanceStageReturned &&
@@ -871,6 +989,62 @@ func (h *collabHandlers) buildCollabWorkSummary(
 		s.PrimaryAction = "查看并确认接管"
 		s.NextActor = nonEmptyStr(latestRun.CreatedBy, signerName)
 		s.ForMe = canWrite && (isOwnerOrAdmin || matchesActor(0, latestRun.CreatedBy) || matchesActor(0, t.CreatedBy))
+
+	case envBlockedActive:
+		s.State = "env_blocked"
+		s.StateLabel = "执行环境受阻"
+		s.ProgressPct = 20
+		blk := CollabEnvBlock{
+			Round:       s.Round,
+			Attempt:     latestRun.Attempt,
+			Reason:      "env_blocked",
+			Summary:     nonEmptyStr(latestRun.LastError, "执行环境暂时无法启动任务，请检查本机环境后继续"),
+			DeviceID:    execDevID,
+			DeviceName:  execDevName,
+			Tool:        activeTool,
+			OwnerUserID: assigneeUID,
+			OwnerName:   nonEmptyStr(assigneeName, execDevName),
+			Status:      "open",
+		}
+		if activeEnvBlock != nil {
+			blk = *activeEnvBlock
+			if blk.OwnerName == "" {
+				blk.OwnerName = nonEmptyStr(assigneeName, execDevName)
+			}
+			if blk.OwnerUserID == 0 {
+				blk.OwnerUserID = assigneeUID
+			}
+		}
+		ownerName := nonEmptyStr(blk.OwnerName, nonEmptyStr(assigneeName, "执行人"))
+		ownerUID := blk.OwnerUserID
+		if ownerUID == 0 {
+			ownerUID = assigneeUID
+		}
+		isTechOwner := false
+		if !authRequired() {
+			isTechOwner = true
+		} else if ownerUID > 0 {
+			isTechOwner = actorUID == ownerUID || isOwnerOrAdmin
+		} else if ownerName != "" {
+			isTechOwner = matchesActor(0, ownerName) || isOwnerOrAdmin
+		} else {
+			isTechOwner = isOwnerOrAdmin
+		}
+		canRecheck := canWrite && isTechOwner
+		blk.CanRecheck = canRecheck
+		s.EnvBlock = &blk
+		s.OpenQuestion = nil
+		s.NextActor = ownerName
+		s.NextActorUserID = ownerUID
+		s.ForMe = canRecheck
+		if canRecheck {
+			s.Headline = nonEmptyStr(blk.Summary, "执行环境受阻，请修复后重新检查并继续")
+			s.PrimaryAction = "重新检查并继续"
+			s.AllowedActions = append(s.AllowedActions, "recheck_env")
+		} else {
+			s.Headline = fmt.Sprintf("%s的电脑暂时无法启动任务，等%s处理", ownerName, ownerName)
+			s.PrimaryAction = "查看详情"
+		}
 
 	case openQ != nil:
 		s.State = "needs_reply"
@@ -1068,14 +1242,21 @@ func (h *collabHandlers) buildCollabWorkSummary(
 
 	case len(cmds) > 0 || (hasRun && (latestRun.Status == "queued" || latestRun.Status == "queued_for_device")):
 		s.State = "queued_for_device"
-		s.StateLabel = "执行中"
+		if execOffline {
+			s.StateLabel = "待设备就绪"
+		} else {
+			s.StateLabel = "已派发"
+		}
 		s.ProgressPct = 25
+		devLabel := nonEmptyStr(formatDeviceLabelCN(nonEmptyStr(execDevName, t.ExecutorDeviceName)), "执行设备")
 		if execOffline && hasPendingReply {
 			s.Headline = "答复已保存，原电脑离线，等待恢复或转交其他设备"
 		} else if execOffline {
-			s.Headline = fmt.Sprintf("%s 已离线，等待恢复后按原任务续跑", formatDeviceLabelCN(nonEmptyStr(execDevName, t.ExecutorDeviceName)))
+			s.Headline = fmt.Sprintf("%s 暂未就绪（离线），任务已保留，等待恢复后继续", devLabel)
+		} else if isDutyDevice && assigneeName != "" {
+			s.Headline = fmt.Sprintf("已派发给值班设备 %s 代跑（负责人：%s · 等待接收）", devLabel, assigneeName)
 		} else {
-			s.Headline = fmt.Sprintf("已交给 %s 处理 · 你可以离开", nonEmptyStr(formatDeviceLabelCN(nonEmptyStr(execDevName, t.ExecutorDeviceName)), "执行设备"))
+			s.Headline = fmt.Sprintf("已派发给 %s（等待接收）", devLabel)
 		}
 		s.NextActor = nonEmptyStr(assigneeName, execDevName)
 		s.NextActorUserID = assigneeUID

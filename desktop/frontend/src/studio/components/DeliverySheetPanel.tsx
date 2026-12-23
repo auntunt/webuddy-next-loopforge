@@ -1,5 +1,12 @@
-import { useImperativeHandle, useRef, useState, type Ref } from 'react';
-import { BookMarkedIcon, CheckCircle2Icon, ChevronRightIcon, ShieldCheckIcon, TriangleAlertIcon } from 'lucide-react';
+import { useEffect, useImperativeHandle, useRef, useState, type Ref } from 'react';
+import {
+  BookMarkedIcon,
+  CheckCircle2Icon,
+  ChevronRightIcon,
+  RefreshCwIcon,
+  ShieldCheckIcon,
+  TriangleAlertIcon,
+} from 'lucide-react';
 import {
   Button,
   Input,
@@ -21,6 +28,7 @@ import {
   stagesOf,
   type Candidate,
 } from '../state/deliverySheet';
+import { deriveDeliverySheetPhase, recheckCollabTopicEnv } from '../state/unifiedTakeover';
 
 export function CandidateChip({ detail }: { detail: CollabTopicDetail | undefined }) {
   const view = deliverySheet(detail);
@@ -163,6 +171,7 @@ export function DeliverySheetPanel({
   ref?: Ref<SheetHandle>;
 }) {
   const view = deliverySheet(detail);
+  const phase = deriveDeliverySheetPhase(detail);
   const {
     current,
     history,
@@ -178,16 +187,49 @@ export function DeliverySheetPanel({
   } = view;
   const entryIds = new Set(detail.entries.map((entry) => entry.id));
   const stages = current && stagesOf(current);
-  const [open, setOpen] = useState(defaultOpen);
+  const [open, setOpen] = useState(defaultOpen || phase.autoOpen);
   const panel = useRef<HTMLDetailsElement>(null);
   const [drawer, setDrawer] = useState<{ kind: Drawer; id: string | undefined } | null>(
     signOnOpen && canSign ? { kind: 'signoff', id: current?.id } : null,
   );
   const [busy, setBusy] = useState(false);
+  const [recheckingEnv, setRecheckingEnv] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [env, setEnv] = useState<DeliveryEnv>(signOnOpen && stages ? stages.env : 'local_sample');
   const [ruleScope, setRuleScope] = useState<'project' | 'org'>('project');
+
+  useEffect(() => {
+    if (phase.autoOpen) setOpen(true);
+  }, [phase.autoOpen, detail.topic.id]);
+
+  const handleRecheckEnv = async () => {
+    if (busy || recheckingEnv || offline || !phase.envBlock?.canRecheck) return;
+    setRecheckingEnv(true);
+    setError('');
+    setNotice('');
+    try {
+      const res = await recheckCollabTopicEnv({
+        base,
+        topic: detail.topic,
+        deviceId: phase.envBlock.deviceId || undefined,
+        tool: phase.envBlock.tool || undefined,
+        requestId: randomUUID(),
+        api,
+      });
+      setNotice(
+        res.message ||
+          (res.deviceOnline
+            ? '已触发执行环境重新检查，恢复后将仅续跑原任务一次（不消耗新预算）'
+            : '执行设备暂未在线，设备上线后请重新检查'),
+      );
+      await onChanged().catch(() => {});
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setRecheckingEnv(false);
+    }
+  };
 
   const kind = drawer?.kind;
   const verifying = kind === 'sample' || kind === 'target';
@@ -369,16 +411,96 @@ export function DeliverySheetPanel({
         {current ? (
           <CandidateChip detail={detail} />
         ) : (
-          <small>{offline ? '离线画布' : detail.deliveryError ? '暂不可用' : '纯讨论议题'}</small>
+          <small>
+            {offline ? '离线画布' : detail.deliveryError ? '暂不可用' : phase.summaryBadge}
+          </small>
         )}
       </summary>
       <div data-wb="sheet-body">
         {offline ? (
-          <span>离线画布 · 联网后可登记候选版本</span>
+          <span>离线画布 · 联网后可同步任务与交付状态</span>
         ) : detail.deliveryError ? (
           <span role="alert">{detail.deliveryError}</span>
         ) : (
-          !current && <span>{view.gap || '纯讨论议题 · 如需交付可登记首个候选版本'}</span>
+          !current && (
+            <div data-wb="delivery-empty-status" data-phase={phase.kind}>
+              <div className="flex flex-wrap items-center gap-2 text-[13px] font-medium">
+                <span>{phase.headline}</span>
+                {phase.executionModeLabel && (
+                  <small className="opacity-75">· {phase.executionModeLabel}</small>
+                )}
+                {phase.retryAttempt > 0 && (
+                  <small className="opacity-75">· 执行尝试 {phase.retryAttempt} 次（未产出交付版本）</small>
+                )}
+              </div>
+              <p className="m-0 text-[12.5px] opacity-85">{phase.description}</p>
+              {phase.kind !== 'discussion' && (
+                <div
+                  data-wb="dispatch-stages"
+                  className="mt-1.5 flex flex-wrap gap-1.5 text-[11.5px]"
+                >
+                  {(
+                    [
+                      ['设备在线', phase.stages.deviceOnline],
+                      ['检测到 CLI', phase.stages.cliDetected],
+                      ['工具已初始化', phase.stages.toolInitialized],
+                      ['模型执行中', phase.stages.modelRunning],
+                      ['已交付', phase.stages.delivered],
+                    ] as const
+                  ).map(([label, ok]) => (
+                    <span
+                      key={label}
+                      data-stage-ok={ok ? 'true' : 'false'}
+                      className="rounded border border-[var(--wb-line)] px-1.5 py-0.5"
+                    >
+                      {ok ? '✓' : '·'} {label}
+                    </span>
+                  ))}
+                </div>
+              )}
+              {phase.kind === 'env_blocked' && phase.envBlock && (
+                <div
+                  data-wb="env-blocked-panel"
+                  role="status"
+                  className="mt-2 rounded-md border border-[var(--wb-warning)]/40 bg-[var(--wb-warning)]/5 p-2.5 text-[12.5px]"
+                >
+                  <div className="flex items-center gap-1.5 font-medium text-[var(--wb-warning)]">
+                    <TriangleAlertIcon size={14} />
+                    <span>
+                      执行环境诊断 · {phase.envBlock.errorClass}
+                      {phase.envBlock.deviceName ? ` · ${phase.envBlock.deviceName}` : ''}
+                    </span>
+                  </div>
+                  <p className="mt-1 mb-0">{phase.envBlock.summary}</p>
+                  {phase.envBlock.canRecheck && phase.envBlock.diagnostic && (
+                    <pre
+                      data-wb="env-diagnostic"
+                      className="mt-1.5 max-h-28 overflow-auto whitespace-pre-wrap break-all rounded bg-black/5 p-2 text-[11.5px] font-mono"
+                    >
+                      {phase.envBlock.diagnostic}
+                    </pre>
+                  )}
+                  {phase.envBlock.canRecheck && (
+                    <div className="mt-2 flex items-center gap-2">
+                      <Button
+                        size="sm"
+                        variant="default"
+                        data-wb="env-recheck-btn"
+                        disabled={busy || recheckingEnv}
+                        onClick={() => void handleRecheckEnv()}
+                      >
+                        <RefreshCwIcon size={14} className={recheckingEnv ? 'animate-spin' : ''} />
+                        {recheckingEnv ? '正在重新检查…' : '重新检查并继续'}
+                      </Button>
+                      <small className="opacity-75">
+                        仅在环境恢复后续跑原任务一次，未恢复不消耗新轮次预算
+                      </small>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )
         )}
         {current && stages && (
           <>
@@ -482,14 +604,16 @@ export function DeliverySheetPanel({
             ) : (
               !drawer && (
                 <>
-                  <Button
-                    size="sm"
-                    variant={returned ? 'default' : 'ghost'}
-                    disabled={busy}
-                    onClick={() => start('register')}
-                  >
-                    {current ? '登记新候选' : '登记首个候选'}
-                  </Button>
+                  {(current || phase.showManualRegister) && (
+                    <Button
+                      size="sm"
+                      variant={returned ? 'default' : 'ghost'}
+                      disabled={busy}
+                      onClick={() => start('register')}
+                    >
+                      {current ? '登记新候选' : '登记首个候选'}
+                    </Button>
+                  )}
                   {active && formalReviewRequired && !formalReviewApproved && (
                     <Button
                       size="sm"
