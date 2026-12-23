@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   BotIcon,
   ChevronLeftIcon,
@@ -7,6 +7,11 @@ import {
   FileIcon,
   FileTextIcon,
 } from 'lucide-react';
+import {
+  clearCanvasDetailDraft,
+  loadCanvasDetailDraft,
+  saveCanvasDetailDraft,
+} from '../../lib/inAppEntry';
 import ChatMarkdown, {
   Button,
   Select,
@@ -18,18 +23,30 @@ import ChatMarkdown, {
   TooltipPopup,
   TooltipTrigger,
 } from '../adapters/ui';
-import { useStableCallback } from '../adapters/utils';
-import type { CollabTopic, CollabTopicDetail } from '../client';
-import { matchLocalProject } from '../state/canvas';
+import { randomUUID, useStableCallback } from '../adapters/utils';
+import {
+  webuddyCompanionApi as api,
+  type CollabBlockingQuestion,
+  type CollabTopic,
+  type CollabTopicDetail,
+} from '../client';
+import { displayName, matchLocalProject } from '../state/canvas';
 import { splitThreadSource } from '../state/chatShare';
 import { deliverySheet } from '../state/deliverySheet';
+import {
+  shouldShowConfirmDecision,
+  shouldShowLocalStart,
+  type ViewerIdentity,
+} from '../state/studioFocusHelpers';
 import { taskPresentation } from '../state/taskPresentation';
 import { taskState } from '../state/taskState';
+import { CandidateAcceptanceCard } from './CandidateAcceptanceCard';
 import { fileSize } from './CommandComposer';
 import { DeliverySheetPanel, type SheetHandle } from './DeliverySheetPanel';
 import { EvidenceTrail, Stance } from './EvidenceTrail';
 import { RunProgress, useTaskRun } from './RunProgress';
 import { Avatar, latestDecision, relativeTime, taskUpdatedAt, useRelativeClock } from './TaskBoard';
+import { TaskOutcomeCard } from './TaskOutcomeCard';
 
 export function TaskFocusView({
   base,
@@ -45,6 +62,8 @@ export function TaskFocusView({
   onBack,
   outside,
   projects,
+  onNotify,
+  currentUser,
 }: {
   base: string;
   topic: CollabTopic;
@@ -62,6 +81,8 @@ export function TaskFocusView({
   onBack: () => void;
   outside: number;
   projects: Array<{ id: string; name: string; projectId: string; environmentId: string }>;
+  onNotify?: (message: string) => void;
+  currentUser?: ViewerIdentity | null;
 }) {
   const now = useRelativeClock();
   const heading = useRef<HTMLHeadingElement>(null);
@@ -73,10 +94,77 @@ export function TaskFocusView({
   const [editing, setEditing] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const [previewOpen, setPreviewOpen] = useState(false);
+  const [prStatusRevision, setPrStatusRevision] = useState(0);
+  const [fetchedUser, setFetchedUser] = useState<ViewerIdentity | null>(null);
+  const initialDraft = loadCanvasDetailDraft(topic.id);
+  const [feedbackOpen, setFeedbackOpen] = useState(initialDraft.editing);
+  const [feedbackText, setFeedbackText] = useState(initialDraft.loopFeedback);
+  const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>(initialDraft.replyDrafts);
+
   const run = useTaskRun(topic);
   const [project, setProject] = useState(
     matchLocalProject(projects, topic.projectId)?.id ?? projects[0]?.id ?? '',
   );
+
+  useEffect(() => {
+    const restored = loadCanvasDetailDraft(topic.id);
+    setFeedbackOpen(restored.editing);
+    setFeedbackText(restored.loopFeedback);
+    setReplyDrafts(restored.replyDrafts);
+  }, [topic.id]);
+
+  // Resolve logged-in viewer identity if neither prop nor deliverySheet provides it yet.
+  useEffect(() => {
+    if (currentUser?.id || detail?.deliverySheet?.viewerUserId || !base || offline) return;
+    let cancelled = false;
+    void api
+      .fetchRemote(base)
+      .then((res) => {
+        if (!cancelled && res?.user) setFetchedUser(res.user);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [base, offline, currentUser?.id, detail?.deliverySheet?.viewerUserId]);
+
+  const effectiveUser = currentUser ?? fetchedUser;
+
+  const noticeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const notify = useCallback(
+    (msg: string) => {
+      setNotice(msg);
+      onNotify?.(msg);
+      if (noticeTimer.current) clearTimeout(noticeTimer.current);
+      noticeTimer.current = setTimeout(() => setNotice(''), 5000);
+    },
+    [onNotify],
+  );
+  useEffect(() => {
+    return () => {
+      if (noticeTimer.current) clearTimeout(noticeTimer.current);
+    };
+  }, []);
+
+  const setFeedbackOpenPersisted = (next: boolean) => {
+    setFeedbackOpen(next);
+    saveCanvasDetailDraft(topic.id, { editing: next });
+  };
+  const setFeedbackTextPersisted = (next: string) => {
+    setFeedbackText(next);
+    saveCanvasDetailDraft(topic.id, { loopFeedback: next });
+  };
+  const updateReplyDraftsPersisted = (
+    updater: (old: Record<string, string>) => Record<string, string>,
+  ) => {
+    setReplyDrafts((old) => {
+      const next = updater(old);
+      saveCanvasDetailDraft(topic.id, { replyDrafts: next });
+      return next;
+    });
+  };
 
   const queue = useRef(Promise.resolve());
   const save = useStableCallback(async (text: string) => {
@@ -94,29 +182,143 @@ export function TaskFocusView({
   }, [draft, topic.docMarkdown, save]);
 
   const state = taskState(topic, detail, run.label);
+  const presentation = taskPresentation(topic, detail, null, undefined, detail?.loop);
   const sheetRef = useRef<SheetHandle>(null);
   const sheet = deliverySheet(detail);
-  const action =
-    state === '已交付' || state === '已结项'
+  const candidate = sheet.current;
+  const hasCandidate = Boolean(candidate || (detail?.deliverySheet?.candidates?.length ?? 0) > 0);
+  const showConfirmDecision = Boolean(detail) && shouldShowConfirmDecision(topic, detail);
+  const canStartLocally = shouldShowLocalStart({
+    topic,
+    detail,
+    currentUser: effectiveUser,
+  });
+
+  const action: 'review' | 'decide' | 'start' | 'deliver' | 'reopen' | null =
+    topic.status === 'resolved' || state === '已交付' || state === '已结项'
       ? 'reopen'
-      : state === '草稿'
-        ? 'review'
-        : state === '待验收'
+      : sheet.signed
+        ? 'deliver'
+        : candidate
           ? 'deliver'
-          : state === '已拍板' || state === '待修改' || state === '没有完成' || state === '已停止'
-            ? 'start'
-            : 'decide';
+          : state === '草稿'
+            ? 'review'
+            : showConfirmDecision
+              ? 'decide'
+              : (state === '已拍板' || state === '待修改' || state === '没有完成' || state === '已停止') &&
+                  !hasCandidate &&
+                  canStartLocally &&
+                  ![
+                    '正在做',
+                    '等待执行端',
+                    '执行环境受阻',
+                    '需要你回答',
+                    '待复核',
+                    '等你确认',
+                  ].includes(presentation.label)
+                ? 'start'
+                : null;
 
   const act = async () => {
+    if (!action) return;
     setBusy(true);
     setError('');
     try {
       if (draft !== undefined && draft !== topic.docMarkdown) await save(draft);
       await onAction(action, project);
+      if (action === 'deliver' || action === 'reopen') {
+        setPrStatusRevision((n) => n + 1);
+      }
     } catch (e) {
       setError(String(e).replace(/^Error:\s*/, ''));
     }
     setBusy(false);
+  };
+
+  const handleSheetChanged = useCallback(async () => {
+    const res = await onRefresh();
+    setPrStatusRevision((n) => n + 1);
+    return res;
+  }, [onRefresh]);
+
+  const handleSignoffSuccess = useCallback(() => {
+    setPrStatusRevision((n) => n + 1);
+  }, []);
+
+  const submitFeedback = async () => {
+    const trimmed = feedbackText.trim();
+    if (!trimmed || busy || offline) return;
+    setBusy(true);
+    setError('');
+    try {
+      try {
+        const res = await api.followUpCollabTopic(base, topic.id, {
+          feedback: trimmed,
+          ...(candidate ? { candidateId: candidate.id, parentEntryId: candidate.id } : {}),
+          requestId: randomUUID(),
+        });
+        void api.pollCollabCommands(base).catch(() => {});
+        await onRefresh();
+        setPrStatusRevision((n) => n + 1);
+        const targetName =
+          res.targetDeviceName || displayName(topic.executorDeviceName || '') || '执行设备';
+        notify(
+          res.deliveryState === 'pending_next_round' || res.pendingNextRound
+            ? res.message || '这条意见已保存。当前一轮已开始，签收人可将它加入下一轮或选择忽略。'
+            : res.deliveryState === 'waiting_rule_fix'
+              ? res.message || '修改要求已保存，等待规则精简'
+              : res.deliveryState === 'unassigned'
+                ? '修改已保存并加入待处理队列，待执行设备领取或手动启动'
+                : res.deviceOnline
+                  ? `修改已保存，正在送达 ${targetName}（等待接收）`
+                  : `修改已保存。${targetName}恢复后继续，无需再次提交`,
+        );
+      } catch (err) {
+        const httpErr = err as { routeMissing?: boolean };
+        if (!httpErr?.routeMissing) throw err;
+        await api.createCollabEntry(base, topic.id, {
+          kind: 'comment',
+          bodyMarkdown: trimmed,
+          summary: '验收意见',
+        });
+        await onRefresh();
+        notify('验收意见已保存到讨论记录');
+      }
+      setFeedbackOpenPersisted(false);
+      setFeedbackTextPersisted('');
+      clearCanvasDetailDraft(topic.id);
+    } catch (e) {
+      setError(String(e).replace(/^Error:\s*/, ''));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const submitQuestionReply = async (q: CollabBlockingQuestion) => {
+    const reply = (replyDrafts[q.questionId] ?? '').trim();
+    if (!reply || busy || offline) return;
+    setBusy(true);
+    setError('');
+    try {
+      const res = await api.replyCollabQuestion(base, topic.id, q.questionId, {
+        reply,
+        requestId: randomUUID(),
+      });
+      updateReplyDraftsPersisted((old) => {
+        const next = { ...old };
+        delete next[q.questionId];
+        return next;
+      });
+      void api.pollCollabCommands(base).catch(() => {});
+      await onRefresh();
+      notify(
+        res.deviceOnline ? '已答复，等待执行端接收' : '已答复。执行设备恢复后将继续，无需重复提交',
+      );
+    } catch (e) {
+      setError(String(e).replace(/^Error:\s*/, ''));
+    } finally {
+      setBusy(false);
+    }
   };
 
   const back = () => {
@@ -187,9 +389,12 @@ export function TaskFocusView({
     ...projects.map((p) => ({ value: p.id, label: p.name })),
   ];
 
+  const questions = [...presentation.openQuestions, ...presentation.repliedQuestions];
+
   return (
     <section
       data-wb="focus"
+      data-preview-open={previewOpen ? 'true' : undefined}
       onScroll={(e) => {
         const title = heading.current;
         if (title) {
@@ -214,7 +419,7 @@ export function TaskFocusView({
         </div>
         <div data-wb="focus-title">
           <span data-wb="task-state" data-state={state}>
-            {taskPresentation(topic, detail, null, undefined, detail?.loop).displayLabel}
+            {presentation.displayLabel}
           </span>
           {past && <strong>{topic.title}</strong>}
         </div>
@@ -235,18 +440,32 @@ export function TaskFocusView({
           )}
           {action === 'deliver' && !sheet.signed ? (
             <Button
-              disabled={offline || (!!sheet.current && !sheet.canSign)}
-              onClick={() => sheetRef.current?.openSignoff()}
+              disabled={
+                offline ||
+                (!!candidate &&
+                  !sheet.canSign &&
+                  !sheet.formalReviewBlocked &&
+                  (sheet.returned || sheet.signerBlocked))
+              }
+              onClick={() =>
+                sheet.formalReviewBlocked
+                  ? sheetRef.current?.openDelivery()
+                  : sheetRef.current?.openSignoff()
+              }
             >
-              {!sheet.current
+              {!candidate
                 ? '登记交付候选'
-                : sheet.formalReviewBlocked
-                  ? '等待复核通过'
-                  : sheet.signerBlocked
-                    ? `待 ${topic.signerName || detail?.workSummary?.signerName || '指定签收人'} 签收`
-                    : '确认通过'}
+                : sheet.returned
+                  ? '已退回，等待新版本'
+                  : sheet.formalReviewBlocked
+                    ? `待 ${topic.reviewerName || '复核人'} 复核`
+                    : sheet.signerBlocked
+                      ? `待 ${topic.signerName || detail?.workSummary?.signerName || '指定签收人'} 签收`
+                      : sheet.canSign
+                        ? '确认通过'
+                        : '查看交付单'}
             </Button>
-          ) : (
+          ) : action ? (
             <Button
               disabled={
                 busy ||
@@ -266,9 +485,14 @@ export function TaskFocusView({
                     reopen: '重新打开',
                   }[action]}
             </Button>
-          )}
+          ) : null}
         </div>
       </header>
+      {notice && (
+        <div role="status" data-wb="focus-notice">
+          {notice}
+        </div>
+      )}
       {error && (
         <div role="alert" data-wb="inline-alert">
           <p>{error}</p>
@@ -332,10 +556,164 @@ export function TaskFocusView({
             </p>
           );
         })()}
+
+        {questions.map((q) => {
+          const replied = q.status === 'replied';
+          const qDraft = replyDrafts[q.questionId] ?? '';
+          return (
+            <div key={q.questionId} data-wb="blocking-question">
+              <strong>
+                {replied
+                  ? '已答复 · 等待执行端接收'
+                  : detail?.workSummary?.forMe === false && q.assignee
+                    ? `等待 ${displayName(q.assignee)} 决定`
+                    : '需要你决定'}
+                {q.round ? ` · 第 ${q.round} 轮` : ''}
+                {q.assignee ? ` · 负责确认：${displayName(q.assignee)}` : ''}
+              </strong>
+              <p>{q.prompt}</p>
+              {q.impact && <small>影响：{q.impact}</small>}
+              {replied ? (
+                <small>
+                  已提交答复：{q.reply || ''}（执行设备确认接收后才会恢复为「正在做」）
+                </small>
+              ) : (
+                <>
+                  {(q.options?.length ?? 0) > 0 && (
+                    <div data-wb="question-options">
+                      {q.options!.map((opt) => (
+                        <button
+                          key={opt}
+                          type="button"
+                          onClick={() =>
+                            updateReplyDraftsPersisted((old) => ({ ...old, [q.questionId]: opt }))
+                          }
+                        >
+                          {opt}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  <form
+                    data-wb="session-input"
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      if (qDraft.trim()) void submitQuestionReply(q);
+                    }}
+                  >
+                    <textarea
+                      aria-label={`答复 ${q.prompt}`}
+                      placeholder="输入决定（仅用于本次任务，不会自动升级为全员规则）"
+                      rows={2}
+                      value={qDraft}
+                      onChange={(e) =>
+                        updateReplyDraftsPersisted((old) => ({
+                          ...old,
+                          [q.questionId]: e.target.value,
+                        }))
+                      }
+                    />
+                    <button type="submit" disabled={busy || offline || !qDraft.trim()}>
+                      答复并继续
+                    </button>
+                  </form>
+                </>
+              )}
+            </div>
+          );
+        })}
+
+        {candidate && (
+          <div data-wb="focus-acceptance">
+            <CandidateAcceptanceCard
+              base={base}
+              topic={topic}
+              detail={detail}
+              candidate={candidate}
+              outcomeSummary={presentation.outcome?.summary}
+              signed={sheet.signed}
+              canSign={sheet.canSign}
+              returned={sheet.returned}
+              disabled={offline}
+              busy={busy}
+              prStatusRevision={prStatusRevision}
+              onGiveFeedback={() => setFeedbackOpenPersisted(true)}
+              onOpenSignoff={() =>
+                sheet.canSign
+                  ? sheetRef.current?.openSignoff()
+                  : sheetRef.current?.openDelivery()
+              }
+              onRefreshTopic={handleSheetChanged}
+              onNotify={notify}
+              onPreviewOpenChange={setPreviewOpen}
+            />
+            {feedbackOpen && (
+              <form
+                data-wb="session-input"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void submitFeedback();
+                }}
+              >
+                <textarea
+                  aria-label="补充验收意见"
+                  placeholder="写下你的修改意见或验收反馈…"
+                  rows={2}
+                  value={feedbackText}
+                  onChange={(e) => setFeedbackTextPersisted(e.target.value)}
+                />
+                <button type="submit" disabled={busy || offline || !feedbackText.trim()}>
+                  {busy ? '提交中…' : '提交意见'}
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => setFeedbackOpenPersisted(false)}
+                >
+                  收起
+                </button>
+              </form>
+            )}
+            {presentation.outcome && (
+              <details data-wb="dev-details">
+                <summary>研发明细（变更文件、冻结版本与验证日志）</summary>
+                <TaskOutcomeCard
+                  key={presentation.outcome.eventId}
+                  outcome={presentation.outcome}
+                  base={base}
+                  variant="detail"
+                />
+              </details>
+            )}
+            {((candidate.appliedRules?.length ?? 0) > 0 || (detail?.rules?.length ?? 0) > 0) && (
+              <details data-wb="rules-details">
+                <summary>
+                  已应用{' '}
+                  {(candidate.appliedRules?.length ? candidate.appliedRules : detail!.rules!).length}{' '}
+                  条已批准规则（点击展开来源）
+                </summary>
+                <ul>
+                  {(candidate.appliedRules?.length ? candidate.appliedRules : detail!.rules!).map(
+                    (r) => (
+                      <li key={`${r.id}@${r.version}`}>
+                        <code>
+                          {r.id}@v{r.version || 1}
+                        </code>{' '}
+                        {r.title}
+                        {r.approvedBy ? ` · 审批人：${displayName(r.approvedBy)}` : ''}
+                      </li>
+                    ),
+                  )}
+                </ul>
+              </details>
+            )}
+          </div>
+        )}
+
         <section data-wb="conclusion">
           <div data-wb="conclusion-heading">
             <h2>
-              {action === 'decide' ? '待拍板的结论' : state === '草稿' ? '结论草稿' : '当前结论'}
+              {showConfirmDecision ? '待拍板的结论' : state === '草稿' ? '结论草稿' : '当前结论'}
             </h2>
             <Button
               size="sm"
@@ -382,7 +760,7 @@ export function TaskFocusView({
               )}
             </section>
           )}
-          {action === 'decide' && (
+          {showConfirmDecision && (
             <p data-wb="next-step">
               <BotIcon size={15} />
               拍板后可选择项目，交给 AI 执行
@@ -395,9 +773,16 @@ export function TaskFocusView({
             base={base}
             detail={detail}
             offline={offline}
-            onChanged={onRefresh}
+            onChanged={handleSheetChanged}
+            onSignoffSuccess={handleSignoffSuccess}
             defaultOpen={
-              !!sheet.current && !sheet.signed && (state === '待验收' || state === '有分歧' || sheet.formalReviewBlocked)
+              !!sheet.current &&
+              !sheet.signed &&
+              (state === '待验收' ||
+                state === '有分歧' ||
+                sheet.formalReviewBlocked ||
+                presentation.label === '待复核' ||
+                presentation.label === '等你确认')
             }
           />
         )}

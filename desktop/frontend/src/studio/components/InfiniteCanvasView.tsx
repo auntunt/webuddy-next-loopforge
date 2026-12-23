@@ -26,6 +26,7 @@ import { CompactCanvas, useArtifactNodes, type CanvasNode } from "./CanvasArtifa
 import { CanvasDetail, CanvasMenu, DeleteTopic, menuPoint } from "./CanvasDetail";
 import { AgentSwitch } from "./AgentSwitch";
 import { TONE, type Tone, PANEL, displayName, groupByName, metadata } from "../state/canvas";
+import { shouldShowLocalStart } from "../state/studioFocusHelpers";
 import { plainSummary } from "../state/taskState";
 import type { Studio } from "../state/useStudioCanvas";
 import { useCanvasLayout } from "../state/useCanvasLayout";
@@ -642,21 +643,26 @@ function Deck({
                 </small>
                 <CandidateChip detail={s.details[topic.id]} />
               </button>
-              {label === "未开始" && (
-                <button
-                  type="button"
-                  data-wb="quick-start"
-                  disabled={s.busy || s.offline || !!s.local[topic.id]}
-                  onClick={() =>
-                    void s.perform(async () => {
-                      if ((await s.dispatch(topic, s.device.id)) === "started")
-                        s.setDetailId(topic.id);
-                    })
-                  }
-                >
-                  ▶ 让 {s.device.label} 开始做
-                </button>
-              )}
+              {label === "未开始" &&
+                shouldShowLocalStart({
+                  topic,
+                  detail: s.details[topic.id],
+                  currentUser: s.currentUser,
+                }) && (
+                  <button
+                    type="button"
+                    data-wb="quick-start"
+                    disabled={s.busy || s.offline || !!s.local[topic.id]}
+                    onClick={() =>
+                      void s.perform(async () => {
+                        if ((await s.dispatch(topic, s.device.id)) === "started")
+                          s.setDetailId(topic.id);
+                      })
+                    }
+                  >
+                    ▶ 让 {s.device.label} 开始做
+                  </button>
+                )}
               <button
                 type="button"
                 data-wb="card-more"
@@ -958,23 +964,28 @@ function Stage({
               {board && !manual ? "查看关联对话" : "打开对话"}
             </button>
           )}
-          {!menu.boardId && topic && (
-            <>
-              
-              <button
-                type="button"
-                disabled={s.busy}
-                onClick={() =>
-                  void s.perform(async () => {
-                    const result = await s.dispatch(topic, s.device.id);
-                    if (result === "started") s.setDetailId(topic.id);
-                  })
-                }
-              >
-                交给 {s.device.label}
-              </button>
-            </>
-          )}
+          {!menu.boardId &&
+            topic &&
+            shouldShowLocalStart({
+              topic,
+              detail: s.details[topic.id],
+              currentUser: s.currentUser,
+            }) && (
+              <>
+                <button
+                  type="button"
+                  disabled={s.busy}
+                  onClick={() =>
+                    void s.perform(async () => {
+                      const result = await s.dispatch(topic, s.device.id);
+                      if (result === "started") s.setDetailId(topic.id);
+                    })
+                  }
+                >
+                  交给 {s.device.label}
+                </button>
+              </>
+            )}
           {board && (
             <button type="button" onClick={() => layout.dismiss(board.id, board.title)}>
               从画布隐藏

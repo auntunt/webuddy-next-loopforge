@@ -53,15 +53,20 @@ import {
   type OnboardingStatus,
   type PendingTopicTarget,
 } from './lib/onboarding';
+import {
+  EMPTY_TERMINAL_RETENTION,
+  dismissTerminalSession,
+  isAbnormalSessionExit,
+  recordSessionExit,
+  replacePaneSessionId,
+  selectRunningTerminalSessions,
+  selectVisibleTerminalSessions,
+  syncRetentionWithStateSessions,
+  type TerminalRetentionState,
+} from './lib/terminalSessions';
 import type { BackendHealth, BridgeStatus, ContextSnippet, ContextStaleStatus, DistillationReport, PTYSessionSummary, PendingCollabLoop, RemoteSnapshot, RiskCheckResult, StateResponse, WorkspaceSessionSync } from './lib/types';
 
 const THEME_KEY = 'wb-companion:theme';
-
-function runningSessions(sessions: PTYSessionSummary[], wt: { id: string; path: string } | null) {
-  if (!wt) return [];
-  return sessions.filter(s => s.state !== 'exited' && s.worktreePath === wt.path && (!s.worktreeId || s.worktreeId === wt.id))
-    .sort((a, b) => b.startedAt.localeCompare(a.startedAt) || b.id.localeCompare(a.id));
-}
 
 export default function App() {
   const [dark, setDark] = useState(() => {
@@ -123,6 +128,9 @@ export default function App() {
   const [layoutCount, setLayoutCount] = useState<1 | 2 | 4>(1);
   const [paneSessionIds, setPaneSessionIds] = useState<string[]>([]);
   const [preferredSessionId, setPreferredSessionId] = useState('');
+  const [terminalRetention, setTerminalRetention] = useState<TerminalRetentionState>(EMPTY_TERMINAL_RETENTION);
+  const [retryingSessionId, setRetryingSessionId] = useState<string | null>(null);
+  const sessionOutputTailsRef = useRef<Record<string, string>>({});
   const [removal, setRemoval] = useState<{ id: string; path: string; dirtyFiles?: string[] } | null>(null);
   const [removing, setRemoving] = useState(false);
   const stateRequest = useRef(0);
@@ -456,6 +464,9 @@ export default function App() {
       }
       if (request === stateRequest.current) {
         setStateData(s);
+        setTerminalRetention(prev =>
+          syncRetentionWithStateSessions(prev, s.sessions || [], sessionOutputTailsRef.current),
+        );
         setSelectedWtId(cur => (s.worktrees.some(w => w.id === cur) ? cur : s.worktrees[0]?.id || ''));
         if (!viewInitializedRef.current) {
           viewInitializedRef.current = true;
@@ -586,7 +597,22 @@ export default function App() {
   const kbSummary = summarizeKBSelection(currentKBScope, kbSnippets);
   const selectedKeySet = new Set(currentKBScope.selectedKeys);
 
-  const sessions = runningSessions(stateData?.sessions || [], currentWorktree);
+  const sessions = useMemo(
+    () =>
+      selectVisibleTerminalSessions({
+        sessions: stateData?.sessions || [],
+        worktree: currentWorktree,
+        retention: terminalRetention,
+      }),
+    [stateData?.sessions, currentWorktree, terminalRetention],
+  );
+  const failedOutputTails = useMemo(() => {
+    const out: Record<string, string> = {};
+    for (const [id, snap] of Object.entries(terminalRetention.retainedFailed)) {
+      if (snap.outputTail) out[id] = snap.outputTail;
+    }
+    return out;
+  }, [terminalRetention.retainedFailed]);
   const activeSessionId = sessions.find(s => s.id === preferredSessionId)?.id ?? sessions[0]?.id ?? null;
 
   const loadKB = useCallback(async (opts?: { query?: string; scopeKey?: string; projectId?: string; worktreeId?: string; alsoRefreshCatalog?: boolean; restoreFromWritten?: boolean }) => {
@@ -1002,6 +1028,87 @@ export default function App() {
       if (prev.slice(0, layoutCount).includes(sid)) return prev;
       return [sid, ...prev.filter(id => id !== sid)].slice(0, layoutCount);
     });
+  };
+
+  const dismissFailedSession = useCallback(async (sid: string) => {
+    setTerminalRetention(prev => dismissTerminalSession(prev, sid));
+    setPaneSessionIds(prev => prev.filter(id => id !== sid));
+    delete sessionOutputTailsRef.current[sid];
+    await companionApi.killPTY(sid).catch(() => {});
+    await loadState();
+  }, [loadState]);
+
+  const handleSessionExit = useCallback((exited: PTYSessionSummary, outputTail: string) => {
+    if (outputTail) {
+      sessionOutputTailsRef.current[exited.id] = outputTail;
+    }
+    if (isAbnormalSessionExit(exited)) {
+      setTerminalRetention(prev => recordSessionExit(prev, exited, outputTail));
+      setStateData(prev => {
+        if (!prev) return prev;
+        const exists = prev.sessions.some(s => s.id === exited.id);
+        return {
+          ...prev,
+          sessions: exists
+            ? prev.sessions.map(s => (s.id === exited.id ? { ...s, ...exited, state: 'exited' } : s))
+            : [...prev.sessions, { ...exited, state: 'exited' }],
+        };
+      });
+      return;
+    }
+    if (exited.exitCode === 0) {
+      // Normal exit (exitCode === 0): clean up cleanly as before.
+      setTerminalRetention(prev => recordSessionExit(prev, exited, outputTail));
+      setPaneSessionIds(prev => prev.filter(id => id !== exited.id));
+      delete sessionOutputTailsRef.current[exited.id];
+    }
+    void loadState();
+  }, [loadState]);
+
+  const retryFailedSession = async (failed: PTYSessionSummary) => {
+    const targetWorktree =
+      (stateData?.worktrees || []).find(
+        w => (failed.worktreeId && w.id === failed.worktreeId) || w.path === failed.worktreePath,
+      ) ?? currentWorktree;
+    if (!targetWorktree) {
+      notify('未找到对应 Worktree，无法重试启动', 'err');
+      return;
+    }
+    setRetryingSessionId(failed.id);
+    try {
+      const boundTopicId = targetWorktree.ticketId?.startsWith('ct_') ? targetWorktree.ticketId : undefined;
+      const res = await companionApi.startPTY({
+        worktreeId: targetWorktree.id,
+        tool: failed.toolId,
+        topicId: boundTopicId,
+        cols: 110,
+        rows: 32,
+      });
+      if (res.contextStale && typeof res.contextStale.status === 'string' && res.contextStale.status.trim() !== '') {
+        const launchScopeKey = kbScopeKey(targetWorktree.projectId, targetWorktree.id);
+        setKbStaleByScope(prev => ({ ...prev, [launchScopeKey]: res.contextStale ?? null }));
+        setKbStaleDismissed(prev => {
+          const next = { ...prev };
+          delete next[launchScopeKey];
+          return next;
+        });
+      }
+      if (res.contextWarning) {
+        notify(res.contextWarning, 'info');
+      }
+      // Clear the failed session ONLY after retry succeeds.
+      setTerminalRetention(prev => dismissTerminalSession(prev, failed.id));
+      setPaneSessionIds(prev => replacePaneSessionId(prev, failed.id, res.session.id, layoutCount));
+      setPreferredSessionId(res.session.id);
+      setActiveView('tui');
+      delete sessionOutputTailsRef.current[failed.id];
+      void companionApi.killPTY(failed.id).catch(() => {});
+      await loadState();
+    } catch (e) {
+      notify((e as Error).message, 'err');
+    } finally {
+      setRetryingSessionId(cur => (cur === failed.id ? null : cur));
+    }
   };
 
   const launchTUI = async (tool: string) => {
@@ -1725,7 +1832,7 @@ export default function App() {
             setActiveView('tui');
             if (!snapshot) throw new Error('工作区已准备好，请刷新后启动助手');
             const agents = snapshot.tools.filter(t => t.available && t.kind === 'tui' && t.id !== 'shell');
-            const runningAgents = runningSessions(snapshot.sessions, worktree)
+            const runningAgents = selectRunningTerminalSessions(snapshot.sessions, worktree)
               .filter(s => agents.some(t => t.id === s.toolId));
             const existing = runningAgents.find(s => s.id === activeSessionId) ?? runningAgents[0];
             const agent = agents.find(t => t.id === existing?.toolId)
@@ -1792,11 +1899,21 @@ export default function App() {
                 tools={stateData?.tools || []}
                 bgSummary={bgSummary}
                 serverUrl={stateData?.config?.serverUrl}
+                retryingSessionId={retryingSessionId}
+                failedOutputTails={failedOutputTails}
                 onSelectSession={selectSession}
                 onInjectSession={sid => materializeKB(sid)}
                 onKillSession={async sid => {
-                  await companionApi.killPTY(sid);
-                  loadState();
+                  setTerminalRetention(prev => dismissTerminalSession(prev, sid));
+                  setPaneSessionIds(prev => prev.filter(id => id !== sid));
+                  delete sessionOutputTailsRef.current[sid];
+                  await companionApi.killPTY(sid).catch(() => {});
+                  await loadState();
+                }}
+                onDismissFailedSession={sid => void dismissFailedSession(sid)}
+                onRetrySession={sess => void retryFailedSession(sess)}
+                onOutputTail={(sid, tail) => {
+                  sessionOutputTailsRef.current[sid] = tail;
                 }}
                 onLaunchTUI={launchTUI}
                 onOpenNewWorktree={() => setNewWtOpen(true)}
@@ -1809,7 +1926,7 @@ export default function App() {
                 onOpenInAppCollab={() => openSection('collab')}
                 onOpenPalette={() => setPaletteOpen(true)}
                 onOpenCollabWeb={openCollabWeb}
-                onExitSession={() => loadState()}
+                onExitSession={handleSessionExit}
               />
             ) : (
               <TasteGraphView
@@ -1895,11 +2012,16 @@ export default function App() {
             onRequestClear={() => setKbClearOpen(true)}
             onWriteContext={() => void materializeKB('')}
             onInjectActive={() => {
-              if (!activeSessionId) {
+              const targetSess = sessions.find(s => s.id === activeSessionId);
+              if (!targetSess) {
                 notify('请先启动至少一个 TUI 会话', 'err');
                 return;
               }
-              void materializeKB(activeSessionId);
+              if (targetSess.state === 'exited') {
+                notify('当前终端会话已退出，请先点击「重试启动」后再注入', 'err');
+                return;
+              }
+              void materializeKB(targetSess.id);
             }}
             riskResult={riskResult}
             riskLoading={riskLoading}

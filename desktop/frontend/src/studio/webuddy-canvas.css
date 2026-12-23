@@ -4980,24 +4980,205 @@
 [data-wb="role-assign-bar"] {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: 8px;
-  padding: 6px 0 2px;
+  padding: 6px 4px 2px;
   grid-column: 1 / -1;
 }
 [data-wb="role-assign-bar"] label {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 6px;
   font-size: 12px;
+  font-weight: 500;
   color: var(--wb-muted);
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--wb-line) 85%, transparent);
+  background: color-mix(in srgb, var(--wb-paper) 72%, var(--wb-card));
+  transition: border-color 140ms var(--wb-ease), background 140ms var(--wb-ease);
+}
+[data-wb="role-assign-bar"] label[data-selected="true"] {
+  border-color: color-mix(in srgb, var(--wb-blue) 55%, var(--wb-line));
+  background: color-mix(in srgb, var(--wb-blue) 10%, var(--wb-card));
+  color: var(--wb-blue);
 }
 [data-wb="role-assign-bar"] select {
   font-size: 12px;
-  padding: 3px 8px;
+  font-weight: 550;
+  padding: 1px 4px;
+  border-radius: var(--wb-r-sm);
+  border: 0;
+  background: transparent;
+  color: var(--wb-ink);
+  cursor: pointer;
+}
+[data-wb="role-assign-bar"] select:focus-visible {
+  outline: none;
+}
+[data-wb="role-assign-bar"] [data-wb="role-clear"] {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: inherit;
+  opacity: 0.7;
+}
+[data-wb="role-assign-bar"] [data-wb="role-clear"]:hover {
+  opacity: 1;
+}
+[data-wb="studio"] [data-wb="composer"] > button[type="submit"][data-text-submit="true"] {
+  width: auto;
+  min-width: max-content;
+  padding-inline: 16px;
+}
+[data-wb="composer"][data-expanded="true"]:has([data-wb="role-assign-bar"]) [data-wb="attachment-list"] {
+  grid-row: 5;
+}
+@media (max-width: 639px) {
+  [data-wb="composer"][data-expanded="true"]:has([data-wb="role-assign-bar"]) > button:first-of-type,
+  [data-wb="composer"][data-expanded="true"]:has([data-wb="role-assign-bar"]) > button[type="submit"] {
+    grid-row: 6;
+  }
+}
+
+/* Item 1 & Item 3: CandidateAcceptanceCard & tall full-width isolated preview */
+[data-wb="focus-notice"] {
+  color: var(--wb-st-run);
+  background: color-mix(in srgb, var(--wb-st-run) 10%, var(--wb-card));
+  border: 1px solid color-mix(in srgb, var(--wb-st-run) 32%, transparent);
+  border-radius: var(--wb-r-md);
+  padding: 10px 14px;
+  width: min(680px, 100% - 48px);
+  margin: 8px auto 0;
+  font-size: 13px;
+}
+[data-wb="focus-acceptance"] {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-bottom: 18px;
+}
+[data-wb="focus"][data-preview-open="true"] [data-wb="prose"],
+[data-wb="focus"]:has([data-wb="isolated-app-preview"]) [data-wb="prose"] {
+  width: min(1200px, 100% - 32px);
+}
+[data-wb="canvas-detail"][data-dock="true"][data-preview-open="true"],
+[data-wb="canvas-detail"][data-dock="true"]:has([data-wb="isolated-app-preview"]) {
+  width: min(1080px, calc(100vw - 40px));
+}
+[data-wb="task-top"][data-preview-open="true"],
+[data-wb="task-top"]:has([data-wb="isolated-app-preview"]) {
+  flex: 1 1 auto;
+  max-height: none;
+  min-height: 0;
+}
+[data-wb="canvas-detail"][data-preview-open="true"] [data-wb="team-chat"],
+[data-wb="canvas-detail"]:has([data-wb="isolated-app-preview"]) [data-wb="team-chat"] {
+  flex: 0 0 auto;
+  max-height: 220px;
+}
+[data-wb="business-acceptance-card"] {
+  color: var(--wb-ink);
+  background: var(--wb-card);
+  border-color: var(--wb-line);
+}
+[data-wb="business-acceptance-card"] [data-wb="acceptance-actions"] button,
+[data-wb="business-acceptance-card"] [data-wb="preview-toolbar"] button,
+[data-wb="business-acceptance-card"] [data-wb="skippable-rule-candidate"] button,
+[data-wb="business-acceptance-card"] [data-wb="local-takeover-incomplete"] button {
+  padding: 5px 11px;
   border-radius: var(--wb-r-sm);
   border: 1px solid var(--wb-line);
-  background: var(--wb-card);
+  background: var(--wb-paper);
   color: var(--wb-ink);
+  font-size: 12px;
+  font-weight: 550;
+  line-height: 1.35;
+}
+[data-wb="business-acceptance-card"] [data-wb="acceptance-actions"] button[data-wb="launch-candidate-preview"] {
+  background: var(--wb-ink);
+  color: var(--wb-card);
+  border-color: var(--wb-ink);
+}
+[data-wb="business-acceptance-card"] [data-wb="acceptance-actions"] button:hover:not(:disabled),
+[data-wb="business-acceptance-card"] [data-wb="preview-toolbar"] button:hover:not(:disabled),
+[data-wb="business-acceptance-card"] [data-wb="skippable-rule-candidate"] button:hover:not(:disabled) {
+  border-color: var(--wb-blue);
+  color: var(--wb-blue);
+}
+[data-wb="business-acceptance-card"] [data-wb="acceptance-actions"] button[data-wb="launch-candidate-preview"]:hover:not(:disabled) {
+  background: var(--wb-blue);
+  border-color: var(--wb-blue);
+  color: var(--wb-card);
+}
+[data-wb="business-acceptance-card"] button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+[data-wb="isolated-app-preview"] {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  background: var(--wb-card);
+}
+[data-wb="preview-stage"] {
+  position: relative;
+  width: 100%;
+  min-height: 560px;
+  height: 68vh;
+  display: flex;
+  flex-direction: column;
+  background: #fff;
+}
+[data-wb="preview-stage"] > iframe[data-wb="isolated-app-preview-frame"] {
+  width: 100%;
+  height: 100%;
+  min-height: 560px;
+  flex: 1 1 auto;
+  border: 0;
+  display: block;
+  background: #fff;
+}
+[data-wb="preview-fullscreen-backdrop"] {
+  position: fixed;
+  inset: 0;
+  z-index: 59;
+  background: rgb(0 0 0 / 48%);
+  border: 0;
+  padding: 0;
+  margin: 0;
+}
+[data-wb="isolated-app-preview"][data-fullscreen="true"] {
+  position: fixed;
+  inset: 16px;
+  z-index: 60;
+  margin: 0;
+  width: auto;
+  height: calc(100vh - 32px);
+  max-height: none;
+  border-radius: var(--wb-r-lg);
+  box-shadow: 0 24px 64px rgb(0 0 0 / 32%), 0 0 0 1px var(--wb-line);
+}
+[data-wb="isolated-app-preview"][data-fullscreen="true"] [data-wb="preview-stage"] {
+  flex: 1 1 auto;
+  min-height: 0;
+  height: auto;
+}
+[data-wb="isolated-app-preview"][data-fullscreen="true"] [data-wb="preview-stage"] > iframe[data-wb="isolated-app-preview-frame"] {
+  min-height: 0;
+  height: 100%;
+}
+[data-wb="dev-details"] {
+  font-size: 13px;
+  color: var(--wb-muted);
+}
+[data-wb="dev-details"] > summary {
+  padding: 6px 0;
+  font-weight: 550;
 }
 [data-wb="kb-workspace"] {
   display: grid;

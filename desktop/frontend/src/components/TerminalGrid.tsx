@@ -1,20 +1,26 @@
 import { useEffect, useRef, useState } from 'react';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
-import { BookOpen, ExternalLink, Play, Plus, Search, Terminal as TerminalIcon, X, Zap } from 'lucide-react';
+import { BookOpen, ExternalLink, Play, Plus, RotateCw, Search, Terminal as TerminalIcon, X, Zap } from 'lucide-react';
 import { getWSBase } from '../lib/api';
 import { waitingLoopOwnerHint, type BackgroundSummary } from '../lib/backgroundState';
 import { resolveInAppTopicEntry, type InAppTopicFocus } from '../lib/inAppEntry';
+import { captureOutputTail, isAbnormalSessionExit } from '../lib/terminalSessions';
 import type { PTYSessionSummary, PendingCollabLoop, ToolInfo, WorktreeStatus } from '../lib/types';
 
 interface TerminalPaneProps {
   session: PTYSessionSummary;
   active: boolean;
   dark: boolean;
+  retrying?: boolean;
+  fallbackOutputTail?: string;
   onFocus: () => void;
   onInject: (sessionId: string) => void;
   onKill: (sessionId: string) => void;
-  onExit: () => void;
+  onDismissFailed: (sessionId: string) => void;
+  onRetry: (session: PTYSessionSummary) => void;
+  onOutputTail?: (sessionId: string, tail: string) => void;
+  onExit: (session: PTYSessionSummary, outputTail: string) => void;
 }
 
 function readTermTheme() {
@@ -27,13 +33,38 @@ function readTermTheme() {
   };
 }
 
-function TerminalPane({ session, active, dark, onFocus, onInject, onKill, onExit }: TerminalPaneProps) {
+function TerminalPane({
+  session,
+  active,
+  dark,
+  retrying = false,
+  fallbackOutputTail = '',
+  onFocus,
+  onInject,
+  onKill,
+  onDismissFailed,
+  onRetry,
+  onOutputTail,
+  onExit,
+}: TerminalPaneProps) {
   const hostRef = useRef<HTMLDivElement>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
+  const outputTailRef = useRef(fallbackOutputTail);
+  const onExitRef = useRef(onExit);
+  onExitRef.current = onExit;
+  const onOutputTailRef = useRef(onOutputTail);
+  onOutputTailRef.current = onOutputTail;
+  const sessionRef = useRef(session);
+  sessionRef.current = session;
+  const fallbackTailRef = useRef(fallbackOutputTail);
+  fallbackTailRef.current = fallbackOutputTail;
+  const [localExitSummary, setLocalExitSummary] = useState<PTYSessionSummary | null>(null);
 
   useEffect(() => {
+    setLocalExitSummary(null);
+    outputTailRef.current = fallbackTailRef.current || '';
     const host = hostRef.current;
     if (!host) return;
 
@@ -52,7 +83,29 @@ function TerminalPane({ session, active, dark, onFocus, onInject, onKill, onExit
     fitRef.current = fitAddon;
 
     let closed = false;
+    let receivedLiveData = false;
+    let receivedExitEvent = false;
+    let fallbackHydrated = false;
     let ro: ResizeObserver | null = null;
+
+    const hydrateFallbackIfNeeded = () => {
+      if (receivedLiveData || receivedExitEvent || fallbackHydrated) return;
+      const tail = fallbackTailRef.current || outputTailRef.current;
+      if (tail) {
+        fallbackHydrated = true;
+        term.write(tail);
+        if (isAbnormalSessionExit(sessionRef.current)) {
+          term.write(
+            `\r\n\x1b[31m[启动失败 · 退出码 ${sessionRef.current.exitCode ?? 1}]\x1b[0m\r\n`,
+          );
+        }
+      } else if (isAbnormalSessionExit(sessionRef.current)) {
+        fallbackHydrated = true;
+        term.write(
+          `\x1b[31m[进程异常退出 · 退出码 ${sessionRef.current.exitCode ?? 1}，未捕获到标准输出]\x1b[0m\r\n`,
+        );
+      }
+    };
 
     const sendResize = () => {
       try {
@@ -76,12 +129,29 @@ function TerminalPane({ session, active, dark, onFocus, onInject, onKill, onExit
         if (active) term.focus();
       };
       ws.onmessage = ev => {
-        const msg = JSON.parse(ev.data as string) as { type: string; data?: string };
+        const msg = JSON.parse(ev.data as string) as {
+          type: string;
+          data?: string;
+          summary?: PTYSessionSummary;
+        };
         if (msg.type === 'data' && msg.data) {
+          receivedLiveData = true;
           term.write(msg.data);
+          outputTailRef.current = captureOutputTail(outputTailRef.current, msg.data);
+          onOutputTailRef.current?.(session.id, outputTailRef.current);
         } else if (msg.type === 'exit') {
-          term.write('\r\n\x1b[90m[session exited]\x1b[0m\r\n');
-          onExit();
+          receivedExitEvent = true;
+          const exitSummary: PTYSessionSummary = msg.summary
+            ? { ...sessionRef.current, ...msg.summary, state: 'exited' }
+            : { ...sessionRef.current, state: 'exited' };
+          setLocalExitSummary(exitSummary);
+          const code = exitSummary.exitCode ?? 0;
+          if (code !== 0) {
+            term.write(`\r\n\x1b[31m[启动失败 · 退出码 ${code}]\x1b[0m\r\n`);
+          } else {
+            term.write('\r\n\x1b[90m[session exited]\x1b[0m\r\n');
+          }
+          onExitRef.current(exitSummary, outputTailRef.current);
         }
       };
 
@@ -94,7 +164,13 @@ function TerminalPane({ session, active, dark, onFocus, onInject, onKill, onExit
       ro = new ResizeObserver(() => sendResize());
       ro.observe(host);
 
-      ws.onclose = () => dataDisposable.dispose();
+      ws.onerror = () => {
+        hydrateFallbackIfNeeded();
+      };
+      ws.onclose = () => {
+        dataDisposable.dispose();
+        hydrateFallbackIfNeeded();
+      };
     });
 
     const timer = window.setTimeout(sendResize, 40);
@@ -123,50 +199,106 @@ function TerminalPane({ session, active, dark, onFocus, onInject, onKill, onExit
     }
   }, [active]);
 
-  const dotClass =
-    session.state === 'working'
+  const effectiveSession =
+    localExitSummary && localExitSummary.id === session.id ? localExitSummary : session;
+  const abnormalExit = isAbnormalSessionExit(effectiveSession);
+  const exitCode = effectiveSession.exitCode ?? 1;
+
+  const dotClass = abnormalExit
+    ? 'bg-[var(--destructive)]'
+    : effectiveSession.state === 'working'
       ? 'bg-[var(--success)] shadow-[0_0_6px_var(--success)]'
-      : session.state === 'needs_input'
+      : effectiveSession.state === 'needs_input'
         ? 'bg-[var(--warning)]'
         : 'bg-[var(--muted-foreground)] opacity-45';
 
   return (
     <div
+      data-wb="terminal-pane"
+      data-failed={abnormalExit ? 'true' : undefined}
       onClick={onFocus}
       className={`flex min-h-0 min-w-0 flex-col overflow-hidden rounded-lg border bg-[var(--term-bg)] transition ${
-        active ? 'border-[var(--input)]' : 'border-[var(--border)]'
+        abnormalExit
+          ? 'border-[var(--destructive)]/55'
+          : active
+            ? 'border-[var(--input)]'
+            : 'border-[var(--border)]'
       }`}
     >
-      <div className="flex h-[30px] shrink-0 items-center justify-between border-b border-[var(--border)] bg-[var(--card)] px-2.5 text-[11.5px]">
+      <div className="flex h-[32px] shrink-0 items-center justify-between gap-2 border-b border-[var(--border)] bg-[var(--card)] px-2.5 text-[11.5px]">
         <div className="flex min-w-0 items-center gap-2">
           <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${dotClass}`} />
-          <span className="font-medium text-[var(--foreground)]">{session.toolId}</span>
+          <span className="font-medium text-[var(--foreground)]">{effectiveSession.toolId}</span>
           <span className="truncate text-[var(--muted-foreground)]">
-            {session.worktreePath.split('/').pop()}
+            {effectiveSession.worktreePath.split('/').pop()}
           </span>
+          {abnormalExit && (
+            <span
+              data-wb="pty-exit-badge"
+              className="shrink-0 rounded bg-[var(--destructive-soft)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--destructive)]"
+            >
+              启动失败 · 退出码 {exitCode}
+            </span>
+          )}
         </div>
-        <div className="flex items-center gap-1">
-          <button
-            onClick={e => {
-              e.stopPropagation();
-              onInject(session.id);
-            }}
-            title="挂载知识并注入当前会话"
-            className="flex h-5 items-center gap-1 rounded px-1.5 text-[11px] text-[var(--muted-foreground)] hover:bg-[var(--accent)] hover:text-[var(--foreground)]"
-          >
-            <Zap className="h-3 w-3" />
-            <span>注入</span>
-          </button>
-          <button
-            onClick={e => {
-              e.stopPropagation();
-              onKill(session.id);
-            }}
-            title="关闭会话"
-            className="flex h-5 w-5 items-center justify-center rounded text-[var(--muted-foreground)] hover:bg-[var(--accent)] hover:text-[var(--destructive)]"
-          >
-            <X className="h-3 w-3" />
-          </button>
+        <div className="flex shrink-0 items-center gap-1">
+          {abnormalExit ? (
+            <>
+              <button
+                type="button"
+                data-wb="pty-retry-btn"
+                disabled={retrying}
+                onClick={e => {
+                  e.stopPropagation();
+                  onRetry(effectiveSession);
+                }}
+                title="使用同一工具和工作区重新启动"
+                className="flex h-5 items-center gap-1 rounded border border-[var(--primary)]/50 bg-[var(--primary-soft)] px-2 text-[11px] font-medium text-[var(--primary)] hover:brightness-110 disabled:opacity-50"
+              >
+                <RotateCw className={`h-3 w-3 ${retrying ? 'animate-spin' : ''}`} />
+                <span>{retrying ? '重试中…' : '重试启动'}</span>
+              </button>
+              <button
+                type="button"
+                data-wb="pty-close-failed-btn"
+                onClick={e => {
+                  e.stopPropagation();
+                  onDismissFailed(effectiveSession.id);
+                }}
+                title="关闭失败终端"
+                className="flex h-5 items-center gap-1 rounded px-1.5 text-[11px] text-[var(--muted-foreground)] hover:bg-[var(--accent)] hover:text-[var(--destructive)]"
+              >
+                <X className="h-3 w-3" />
+                <span>关闭</span>
+              </button>
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                onClick={e => {
+                  e.stopPropagation();
+                  onInject(effectiveSession.id);
+                }}
+                title="挂载知识并注入当前会话"
+                className="flex h-5 items-center gap-1 rounded px-1.5 text-[11px] text-[var(--muted-foreground)] hover:bg-[var(--accent)] hover:text-[var(--foreground)]"
+              >
+                <Zap className="h-3 w-3" />
+                <span>注入</span>
+              </button>
+              <button
+                type="button"
+                onClick={e => {
+                  e.stopPropagation();
+                  onKill(effectiveSession.id);
+                }}
+                title="关闭会话"
+                className="flex h-5 w-5 items-center justify-center rounded text-[var(--muted-foreground)] hover:bg-[var(--accent)] hover:text-[var(--destructive)]"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            </>
+          )}
         </div>
       </div>
       <div ref={hostRef} className="min-h-0 flex-1 overflow-hidden p-1.5" />
@@ -184,9 +316,14 @@ interface TerminalGridProps {
   tools: ToolInfo[];
   bgSummary: BackgroundSummary;
   serverUrl?: string;
+  retryingSessionId?: string | null;
+  failedOutputTails?: Record<string, string>;
   onSelectSession: (id: string) => void;
   onInjectSession: (id: string) => void;
   onKillSession: (id: string) => void;
+  onDismissFailedSession: (id: string) => void;
+  onRetrySession: (session: PTYSessionSummary) => void;
+  onOutputTail?: (sessionId: string, tail: string) => void;
   onLaunchTUI: (toolId: string) => void;
   onOpenNewWorktree: () => void;
   onOpenKBDrawer: () => void;
@@ -195,7 +332,7 @@ interface TerminalGridProps {
   onOpenInAppCollab?: () => void;
   onOpenPalette?: () => void;
   onOpenCollabWeb: (loop?: PendingCollabLoop) => void;
-  onExitSession: () => void;
+  onExitSession: (session: PTYSessionSummary, outputTail: string) => void;
 }
 
 export function TerminalGrid(props: TerminalGridProps) {
@@ -265,6 +402,7 @@ export function TerminalGrid(props: TerminalGridProps) {
         <div className="flex h-[34px] shrink-0 items-center gap-1 overflow-x-auto border-b border-[var(--border)] bg-[var(--sidebar)] px-3">
           {sessions.map(s => {
             const active = s.id === activeSessionId;
+            const failed = isAbnormalSessionExit(s);
             return (
               <button
                 key={s.id}
@@ -277,15 +415,23 @@ export function TerminalGrid(props: TerminalGridProps) {
               >
                 <span
                   className={`h-1.5 w-1.5 rounded-full ${
-                    s.state === 'working'
-                      ? 'bg-[var(--success)]'
-                      : s.state === 'needs_input'
-                        ? 'bg-[var(--warning)]'
-                        : 'bg-[var(--muted-foreground)] opacity-45'
+                    failed
+                      ? 'bg-[var(--destructive)]'
+                      : s.state === 'working'
+                        ? 'bg-[var(--success)]'
+                        : s.state === 'needs_input'
+                          ? 'bg-[var(--warning)]'
+                          : 'bg-[var(--muted-foreground)] opacity-45'
                   }`}
                 />
                 <span>{s.toolId}</span>
-                <span className="opacity-55">{s.worktreePath.split('/').pop()}</span>
+                {failed ? (
+                  <span className="text-[10.5px] font-medium text-[var(--destructive)]">
+                    失败({s.exitCode})
+                  </span>
+                ) : (
+                  <span className="opacity-55">{s.worktreePath.split('/').pop()}</span>
+                )}
               </button>
             );
           })}
@@ -528,9 +674,14 @@ export function TerminalGrid(props: TerminalGridProps) {
               session={sess}
               active={sess.id === activeSessionId}
               dark={dark}
+              retrying={props.retryingSessionId === sess.id}
+              fallbackOutputTail={props.failedOutputTails?.[sess.id] || ''}
               onFocus={() => props.onSelectSession(sess.id)}
               onInject={props.onInjectSession}
               onKill={props.onKillSession}
+              onDismissFailed={props.onDismissFailedSession}
+              onRetry={props.onRetrySession}
+              onOutputTail={props.onOutputTail}
               onExit={props.onExitSession}
             />
           ))
