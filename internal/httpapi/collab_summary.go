@@ -688,11 +688,13 @@ func (h *collabHandlers) buildCollabWorkSummary(
 	// Latest return note & actor on current/recent returned candidate.
 	latestReturnNote := ""
 	latestReturnBy := ""
+	var latestReturnAt time.Time
 	for i := len(sheet.AcceptanceReceipts) - 1; i >= 0; i-- {
 		rec := sheet.AcceptanceReceipts[i]
 		if rec.Stage == domain.AcceptanceStageReturned {
 			latestReturnNote = strings.TrimSpace(rec.Note)
 			latestReturnBy = strings.TrimSpace(rec.ActorName)
+			latestReturnAt = rec.CreatedAt
 			break
 		}
 	}
@@ -1172,7 +1174,7 @@ func (h *collabHandlers) buildCollabWorkSummary(
 			s.AllowedActions = append(s.AllowedActions, "download")
 		}
 
-	case openTR != nil:
+	case openTR != nil && !(sheet.CurrentCandidate != nil && sheet.CurrentCandidate.LatestStage == domain.AcceptanceStageReturned && (trEntry == nil || latestReturnAt.IsZero() || !trEntry.CreatedAt.After(latestReturnAt))):
 		s.State = "waiting_takeover"
 		s.StateLabel = "等接手"
 		s.ProgressPct = 10
@@ -1229,18 +1231,50 @@ func (h *collabHandlers) buildCollabWorkSummary(
 		s.NextActor = nonEmptyStr(actorName, signerName)
 		s.ForMe = true
 
-	case sheet.CurrentCandidate != nil && sheet.CurrentCandidate.LatestStage == domain.AcceptanceStageReturned && (len(cmds) > 0 || (hasRun && isActiveCollabRun(latestRun.Status))):
+	case sheet.CurrentCandidate != nil && sheet.CurrentCandidate.LatestStage == domain.AcceptanceStageReturned:
 		s.State = "returned"
-		s.StateLabel = "已退回 · 正在重做"
 		s.ProgressPct = 40
 		verLbl := nonEmptyStr(sheet.CurrentCandidate.VersionLabel, "上一版")
-		if latestReturnBy != "" {
-			s.Headline = fmt.Sprintf("%s退回 %s · 正在重做 · 你可以离开", latestReturnBy, verLbl)
-		} else {
-			s.Headline = fmt.Sprintf("%s 已退回，正在重做 · 你可以离开", verLbl)
+		hasClaimedCmd := false
+		for _, cm := range cmds {
+			switch strings.ToLower(strings.TrimSpace(cm.Status)) {
+			case "claimed", "running", "executing":
+				hasClaimedCmd = true
+			}
 		}
-		s.NextActor = nonEmptyStr(assigneeName, execDevName)
-		s.NextActorUserID = assigneeUID
+		runStatusLower := strings.ToLower(strings.TrimSpace(latestRun.Status))
+		hasActiveExecutingRun := hasRun && (runStatusLower == "running" || runStatusLower == "verifying")
+		hasNoExecutor := t.AssigneeUserID == 0 && strings.TrimSpace(t.AssigneeName) == "" && assigneeUID == 0 && strings.TrimSpace(t.ExecutorDeviceID) == ""
+
+		switch {
+		case hasActiveExecutingRun || hasClaimedCmd:
+			s.StateLabel = "已退回 · 正在重做"
+			if latestReturnBy != "" {
+				s.Headline = fmt.Sprintf("%s退回 %s · 正在重做 · 你可以离开", latestReturnBy, verLbl)
+			} else {
+				s.Headline = fmt.Sprintf("%s 已退回，正在重做 · 你可以离开", verLbl)
+			}
+			s.NextActor = nonEmptyStr(assigneeName, execDevName)
+			s.NextActorUserID = assigneeUID
+		case hasNoExecutor:
+			s.StateLabel = "已退回 · 待指派执行人"
+			if latestReturnBy != "" {
+				s.Headline = fmt.Sprintf("%s 已退回 %s，待指派执行人", latestReturnBy, verLbl)
+			} else {
+				s.Headline = fmt.Sprintf("%s 已退回，待指派执行人", verLbl)
+			}
+			s.NextActor = ""
+			s.NextActorUserID = 0
+		default:
+			s.StateLabel = "已退回 · 待执行人接手"
+			if latestReturnBy != "" {
+				s.Headline = fmt.Sprintf("%s 已退回 %s，待执行人接手", latestReturnBy, verLbl)
+			} else {
+				s.Headline = fmt.Sprintf("%s 已退回，待执行人接手", verLbl)
+			}
+			s.NextActor = nonEmptyStr(assigneeName, execDevName)
+			s.NextActorUserID = assigneeUID
+		}
 		if hasDownloadable {
 			s.AllowedActions = append(s.AllowedActions, "download")
 		}
@@ -1277,22 +1311,6 @@ func (h *collabHandlers) buildCollabWorkSummary(
 			s.Headline = "正在停止原设备，尚未接手"
 		} else {
 			s.Headline = fmt.Sprintf("%s 正在处理第 %d 轮 · 你可以离开", nonEmptyStr(formatDeviceLabelCN(execDevName), nonEmptyStr(latestRun.BuilderModel, "执行端")), max(1, latestRun.Round))
-		}
-		s.NextActor = nonEmptyStr(assigneeName, execDevName)
-		s.NextActorUserID = assigneeUID
-		if hasDownloadable {
-			s.AllowedActions = append(s.AllowedActions, "download")
-		}
-
-	case sheet.CurrentCandidate != nil && sheet.CurrentCandidate.LatestStage == domain.AcceptanceStageReturned:
-		s.State = "returned"
-		s.StateLabel = "已退回"
-		s.ProgressPct = 40
-		verLbl := nonEmptyStr(sheet.CurrentCandidate.VersionLabel, "上一版")
-		if latestReturnBy != "" {
-			s.Headline = fmt.Sprintf("%s 已退回 %s，等待重做", latestReturnBy, verLbl)
-		} else {
-			s.Headline = fmt.Sprintf("%s 已退回，等待重做", verLbl)
 		}
 		s.NextActor = nonEmptyStr(assigneeName, execDevName)
 		s.NextActorUserID = assigneeUID

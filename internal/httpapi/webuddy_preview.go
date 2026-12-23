@@ -22,6 +22,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -29,6 +30,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"agentflow/internal/domain"
 
 	"github.com/gin-gonic/gin"
 )
@@ -1292,7 +1295,7 @@ func (m *candidatePreviewManager) RegisterTestCandidateUpstream(candidateID, pro
 	_ = os.MkdirAll(snapDir, 0o755)
 	_ = os.MkdirAll(dataDir, 0o755)
 	if len(quickPaths) == 0 {
-		quickPaths = []string{"/", "/login", "/exam", "/result"}
+		quickPaths = []string{"/"}
 	}
 	inst := &candidatePreviewInstance{
 		CandidateID:      candidateID,
@@ -1411,6 +1414,7 @@ func (m *candidatePreviewManager) startIsolatedNodeOrStaticProcess(ctx context.C
 			}
 			cleanEnv = append(cleanEnv, kv)
 		}
+		cleanEnv = slices.Clip(cleanEnv)
 		publicScheme := "http"
 		cookieSecure := "0"
 		if inst.UpstreamHTTPS {
@@ -1679,14 +1683,6 @@ func (h *webuddyEnvHandlers) candidatePreviewLaunch(c *gin.Context) {
 	root := m.storageRoot()
 	snapDir := filepath.Join(root, "snapshots", safeTakeoverFilename(cid))
 	dataDir := filepath.Join(root, "data", safeTakeoverFilename(cid))
-	if err := os.MkdirAll(snapDir, 0o755); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-		return
-	}
-	if err := os.MkdirAll(dataDir, 0o755); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-		return
-	}
 
 	inst := &candidatePreviewInstance{
 		CandidateID:       cid,
@@ -1706,12 +1702,20 @@ func (h *webuddyEnvHandlers) candidatePreviewLaunch(c *gin.Context) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "隔离预览上游仅允许回环测试地址 (127.0.0.1 / localhost)"})
 			return
 		}
+		if err := os.MkdirAll(snapDir, 0o755); err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			return
+		}
+		if err := os.MkdirAll(dataDir, 0o755); err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			return
+		}
 		inst.UpstreamURL = strings.TrimRight(strings.TrimSpace(in.UpstreamURL), "/")
 		inst.externalUpstream = true
 		inst.active = true
 		inst.QuickPaths = in.QuickPaths
 		if len(inst.QuickPaths) == 0 {
-			inst.QuickPaths = []string{"/", "/login", "/exam", "/result"}
+			inst.QuickPaths = []string{"/"}
 		}
 		inst.touch()
 	} else {
@@ -1720,18 +1724,63 @@ func (h *webuddyEnvHandlers) candidatePreviewLaunch(c *gin.Context) {
 		if pid != "" {
 			_, _, sourceRepoPath = h.resolveProjectAndRepoPath(pid)
 		}
-		if rec, found := defaultTakeoverStore.get(strings.TrimSpace(in.TopicID), cid); found && rec.SnapshotArchivePath != "" {
-			if rawArch, err := os.ReadFile(rec.SnapshotArchivePath); err == nil {
-				if err := extractPreviewSnapshotTarGz(snapDir, rawArch); err != nil {
-					c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("解压候选快照失败: %v", err)})
-					return
+		topicID := strings.TrimSpace(in.TopicID)
+		targetCommit := strings.TrimSpace(in.FrozenCommitSHA)
+		targetTree := strings.TrimSpace(in.FrozenTreeSHA)
+		snapshotLoaded := false
+
+		if rec, found := defaultTakeoverStore.get(topicID, cid); found && rec != nil {
+			targetCommit = firstNonEmpty(targetCommit, strings.TrimSpace(rec.Manifest.FrozenCommitSHA))
+			targetTree = firstNonEmpty(targetTree, strings.TrimSpace(rec.Manifest.FrozenTreeSHA))
+			if rec.SnapshotArchivePath != "" {
+				if rawArch, err := os.ReadFile(rec.SnapshotArchivePath); err == nil {
+					if err := os.MkdirAll(snapDir, 0o755); err != nil {
+						c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+						return
+					}
+					if err := extractPreviewSnapshotTarGz(snapDir, rawArch); err != nil {
+						c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("解压候选快照失败: %v", err)})
+						return
+					}
+					inst.FrozenCommitSHA = firstNonEmpty(inst.FrozenCommitSHA, rec.Manifest.FrozenCommitSHA)
+					inst.FrozenTreeSHA = firstNonEmpty(inst.FrozenTreeSHA, rec.Manifest.FrozenTreeSHA)
+					snapshotLoaded = true
 				}
-				inst.FrozenCommitSHA = firstNonEmpty(inst.FrozenCommitSHA, rec.Manifest.FrozenCommitSHA)
-				inst.FrozenTreeSHA = firstNonEmpty(inst.FrozenTreeSHA, rec.Manifest.FrozenTreeSHA)
 			}
-		} else if sourceRepoPath != "" {
-			// Fallback: serve isolated preview directly from snapshot dir or repo dir only if admin/isolated test.
-			inst.SnapshotDir = sourceRepoPath
+		}
+
+		if !snapshotLoaded && (targetCommit == "" || targetTree == "") && topicID != "" && h.repo != nil {
+			if entries, err := h.repo.ListCollabEntries(topicID); err == nil {
+				for _, e := range entries {
+					if e.Kind != domain.CollabEntryKindDeliveryCandidate {
+						continue
+					}
+					var dc domain.DeliveryCandidate
+					if json.Unmarshal([]byte(e.MetaJSON), &dc) == nil && (dc.ID == cid || e.ID == cid) {
+						targetCommit = firstNonEmpty(targetCommit, strings.TrimSpace(dc.FrozenCommitSHA), strings.TrimSpace(dc.HeadCommit), strings.TrimSpace(dc.CommitOrRef))
+						targetTree = firstNonEmpty(targetTree, strings.TrimSpace(dc.FrozenTreeSHA))
+					}
+				}
+			}
+		}
+
+		if !snapshotLoaded {
+			if resolvedCommit, resolvedTree, ok := checkoutVerifiedCandidateSnapshot(c.Request.Context(), sourceRepoPath, targetCommit, targetTree, snapDir); ok {
+				inst.FrozenCommitSHA = firstNonEmpty(inst.FrozenCommitSHA, resolvedCommit)
+				inst.FrozenTreeSHA = firstNonEmpty(inst.FrozenTreeSHA, resolvedTree)
+				snapshotLoaded = true
+			}
+		}
+
+		if !snapshotLoaded {
+			c.JSON(http.StatusConflict, gin.H{
+				"error": "当前候选版本快照尚未同步到服务端，请由执行设备完成冻结上传后再点击立即体验",
+			})
+			return
+		}
+		if err := os.MkdirAll(dataDir, 0o755); err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			return
 		}
 		if err := m.startIsolatedNodeOrStaticProcess(c.Request.Context(), inst, sourceRepoPath); err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
@@ -1861,6 +1910,98 @@ func extractPreviewSnapshotTarGz(destDir string, raw []byte) error {
 		return err
 	}
 	return extractSafeTarGz(destDir, raw)
+}
+
+func isSafeGitRefArg(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.HasPrefix(s, "-") {
+		return false
+	}
+	return !strings.ContainsAny(s, " \t\r\n\x00")
+}
+
+// checkoutVerifiedCandidateSnapshot exports an exact, cryptographically verified
+// commit/tree from sourceRepoPath into the isolated snapDir. It NEVER falls back
+// to an unverified working tree or moving branch without a matching tree SHA.
+func checkoutVerifiedCandidateSnapshot(ctx context.Context, sourceRepoPath, targetCommit, targetTree, snapDir string) (string, string, bool) {
+	repoDir := strings.TrimSpace(sourceRepoPath)
+	commitRef := strings.TrimSpace(targetCommit)
+	treeRef := strings.TrimSpace(targetTree)
+	if repoDir == "" || (commitRef == "" && treeRef == "") {
+		return "", "", false
+	}
+	if info, err := os.Stat(repoDir); err != nil || !info.IsDir() {
+		return "", "", false
+	}
+	if commitRef != "" && !isSafeGitRefArg(commitRef) {
+		return "", "", false
+	}
+	if treeRef != "" && !isSafeGitRefArg(treeRef) {
+		return "", "", false
+	}
+
+	gitCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+
+	var resolvedCommit, resolvedTree, archiveTarget string
+	if commitRef != "" {
+		// Require either an immutable hex commit SHA or an explicit frozenTreeSha to verify against.
+		if !isHexCommitPrefix(commitRef) && treeRef == "" {
+			return "", "", false
+		}
+		out, err := exec.CommandContext(gitCtx, "git", "-C", repoDir, "rev-parse", "--verify", "--quiet", commitRef+"^{commit}").Output()
+		if err != nil {
+			return "", "", false
+		}
+		resolvedCommit = strings.TrimSpace(string(out))
+		if !isHexCommitPrefix(resolvedCommit) {
+			return "", "", false
+		}
+		treeOut, err := exec.CommandContext(gitCtx, "git", "-C", repoDir, "rev-parse", "--verify", "--quiet", resolvedCommit+"^{tree}").Output()
+		if err != nil {
+			return "", "", false
+		}
+		resolvedTree = strings.TrimSpace(string(treeOut))
+		if resolvedTree == "" {
+			return "", "", false
+		}
+		if treeRef != "" && !commitSHAMatchesPrefix(resolvedTree, treeRef) {
+			return "", "", false
+		}
+		archiveTarget = resolvedCommit
+	} else {
+		if !isHexCommitPrefix(treeRef) {
+			return "", "", false
+		}
+		typeOut, err := exec.CommandContext(gitCtx, "git", "-C", repoDir, "cat-file", "-t", treeRef).Output()
+		if err != nil || strings.TrimSpace(string(typeOut)) != "tree" {
+			return "", "", false
+		}
+		treeOut, err := exec.CommandContext(gitCtx, "git", "-C", repoDir, "rev-parse", "--verify", "--quiet", treeRef+"^{tree}").Output()
+		if err != nil {
+			return "", "", false
+		}
+		resolvedTree = strings.TrimSpace(string(treeOut))
+		if resolvedTree == "" {
+			return "", "", false
+		}
+		archiveTarget = resolvedTree
+	}
+
+	rawArchive, err := exec.CommandContext(gitCtx, "git", "-C", repoDir, "archive", "--format=tar.gz", archiveTarget).Output()
+	if err != nil || len(rawArchive) == 0 {
+		return "", "", false
+	}
+	if err := os.RemoveAll(snapDir); err != nil {
+		return "", "", false
+	}
+	if err := os.MkdirAll(snapDir, 0o755); err != nil {
+		return "", "", false
+	}
+	if err := extractSafeTarGz(snapDir, rawArchive); err != nil {
+		return "", "", false
+	}
+	return resolvedCommit, resolvedTree, true
 }
 
 func extractSafeTarGz(destDir string, raw []byte) error {

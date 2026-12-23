@@ -100,3 +100,79 @@ func TestRegisterFirstAccountBecomesAdminAndSignupToggle(t *testing.T) {
 		t.Fatalf("local avatar: %d %s", photo.Code, photo.Body.String())
 	}
 }
+
+func TestRegisterPersistsChineseName(t *testing.T) {
+	t.Setenv("AGENTFLOW_AUTH_REQUIRED", "true")
+	t.Setenv("AGENTFLOW_SCHEDULER_ENABLED", "false")
+	origTenantStore := defaultTenantStore
+	defaultTenantStore = &tenantStore{path: filepath.Join(t.TempDir(), "tenants.json")}
+	t.Cleanup(func() { defaultTenantStore = origTenantStore })
+
+	s, err := repo.OpenTest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.Close)
+	h := New(s, engine.New(s, runtime.NewManager(t.TempDir())), nil, "", "")
+
+	postRegister := func(body string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("POST", "http://localhost/api/auth/register", bytes.NewBufferString(body))
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Origin", "http://localhost")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w
+	}
+
+	// First account (becomes platform admin) with chineseName persists both admin role & chineseName.
+	w1 := postRegister(`{"login":"yimo","password":"a-long-enough-password","chineseName":"伊默"}`)
+	if w1.Code != 200 {
+		t.Fatalf("register yimo failed: %d %s", w1.Code, w1.Body.String())
+	}
+	var out1 struct {
+		Admin bool `json:"admin"`
+		User  struct {
+			ID              int64  `json:"id"`
+			LoginName       string `json:"loginName"`
+			ChineseName     string `json:"chineseName"`
+			IsPlatformAdmin bool   `json:"isPlatformAdmin"`
+		} `json:"user"`
+	}
+	if err := json.Unmarshal(w1.Body.Bytes(), &out1); err != nil {
+		t.Fatal(err)
+	}
+	if !out1.Admin || !out1.User.IsPlatformAdmin || out1.User.ChineseName != "伊默" {
+		t.Fatalf("expected admin user with chineseName=伊默, got %+v", out1)
+	}
+	if dbU, ok := s.UserByLoginName("yimo"); !ok || dbU.ChineseName != "伊默" || !s.IsPlatformAdmin("yimo") {
+		t.Fatalf("DB user mismatch for yimo: ok=%v user=%+v admin=%v", ok, dbU, s.IsPlatformAdmin("yimo"))
+	}
+
+	// Regular member with trimmed chineseName persists cleanly and is returned by /api/auth/current.
+	w2 := postRegister(`{"login":"linxi","password":"a-long-enough-password","chineseName":"  林溪  "}`)
+	if w2.Code != 200 {
+		t.Fatalf("register linxi failed: %d %s", w2.Code, w2.Body.String())
+	}
+	var out2 struct {
+		User struct {
+			LoginName   string `json:"loginName"`
+			ChineseName string `json:"chineseName"`
+		} `json:"user"`
+	}
+	_ = json.Unmarshal(w2.Body.Bytes(), &out2)
+	if out2.User.ChineseName != "林溪" {
+		t.Fatalf("expected trimmed chineseName=林溪, got %+v", out2.User)
+	}
+	if dbU, ok := s.UserByLoginName("linxi"); !ok || dbU.ChineseName != "林溪" {
+		t.Fatalf("DB user mismatch for linxi: ok=%v user=%+v", ok, dbU)
+	}
+	curReq := httptest.NewRequest("GET", "http://localhost/api/auth/current", nil)
+	for _, ck := range w2.Result().Cookies() {
+		curReq.AddCookie(ck)
+	}
+	curRec := httptest.NewRecorder()
+	h.ServeHTTP(curRec, curReq)
+	if curRec.Code != 200 || !strings.Contains(curRec.Body.String(), `"chineseName":"林溪"`) {
+		t.Fatalf("expected /api/auth/current to return chineseName=林溪, got %d %s", curRec.Code, curRec.Body.String())
+	}
+}

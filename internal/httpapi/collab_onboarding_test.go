@@ -3,6 +3,7 @@ package httpapi
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -675,5 +676,161 @@ func TestStartPageBusinessCopyAndPairingCodeFallback(t *testing.T) {
 	}
 	if strings.Contains(jsBody, "注册 webuddy:// 协议") {
 		t.Fatalf("/start.js still contains raw protocol jargon in user-facing fallback message")
+	}
+}
+
+func TestOnboardingConcurrentInvitesPreserveAllProjectMembers(t *testing.T) {
+	env := setupOnboardingTestEnv(t)
+
+	const memberCount = 8
+	type inviteCase struct {
+		userID int64
+		login  string
+		code   string
+	}
+	cases := make([]inviteCase, 0, memberCount)
+	for i := 0; i < memberCount; i++ {
+		login := fmt.Sprintf("concurrent_u%d", i+1)
+		cn := fmt.Sprintf("并发成员%d", i+1)
+		createRec := env.doJSON(http.MethodPost, "/api/onboarding/invites", map[string]any{
+			"tenantId":    env.teamID,
+			"projectIds":  []string{env.wexamProj.ID},
+			"loginName":   login,
+			"chineseName": cn,
+			"role":        "member",
+			"ttlSeconds":  300,
+		}, env.adminCookie, "")
+		if createRec.Code != http.StatusCreated {
+			t.Fatalf("create invite %s failed: %d %s", login, createRec.Code, createRec.Body.String())
+		}
+		var created struct {
+			Code   string `json:"code"`
+			Invite struct {
+				TargetUserID int64 `json:"targetUserId"`
+			} `json:"invite"`
+		}
+		if err := json.Unmarshal(createRec.Body.Bytes(), &created); err != nil {
+			t.Fatal(err)
+		}
+		if created.Code == "" || created.Invite.TargetUserID <= 0 {
+			t.Fatalf("unexpected invite payload for %s: %+v", login, created)
+		}
+		cases = append(cases, inviteCase{
+			userID: created.Invite.TargetUserID,
+			login:  login,
+			code:   created.Code,
+		})
+	}
+
+	// Redeem all distinct invites simultaneously under -race to verify onboardingProjectMemberMu
+	// prevents read-modify-write lost updates on Project.Members.
+	startCh := make(chan struct{})
+	statuses := make([]int, memberCount)
+	bodies := make([]string, memberCount)
+	var wg sync.WaitGroup
+	wg.Add(memberCount)
+	for i, tc := range cases {
+		go func(idx int, c inviteCase) {
+			defer wg.Done()
+			<-startCh
+			rec := env.doJSON(http.MethodPost, "/api/onboarding/exchange", map[string]any{
+				"code":       c.code,
+				"deviceId":   fmt.Sprintf("dev-conc-%d", idx),
+				"deviceName": fmt.Sprintf("Device %d", idx),
+			}, nil, "")
+			statuses[idx] = rec.Code
+			bodies[idx] = rec.Body.String()
+		}(i, tc)
+	}
+	close(startCh)
+	wg.Wait()
+
+	for i, code := range statuses {
+		if code != http.StatusOK {
+			t.Fatalf("concurrent invite exchange #%d (%s) failed: status=%d body=%s", i, cases[i].login, code, bodies[i])
+		}
+	}
+
+	proj, ok := env.store.Project(env.wexamProj.ID)
+	if !ok {
+		t.Fatalf("project %s disappeared", env.wexamProj.ID)
+	}
+	memberSet := make(map[int64]bool, len(proj.Members))
+	for _, m := range proj.Members {
+		memberSet[m.UserID] = true
+	}
+	for _, tc := range cases {
+		if !memberSet[tc.userID] {
+			t.Fatalf("member %s (id=%d) was dropped from Project.Members during concurrent invite redemption! members=%+v", tc.login, tc.userID, proj.Members)
+		}
+	}
+}
+
+func TestOnboardingInviteAndExchangePersistChineseName(t *testing.T) {
+	env := setupOnboardingTestEnv(t)
+
+	// 1. Existing user with fallback login as ChineseName gets updated when invite supplies chineseName.
+	if err := env.store.PutUser(domain.User{LoginName: "chenkai", ChineseName: "chenkai"}); err != nil {
+		t.Fatalf("PutUser chenkai: %v", err)
+	}
+	invExisting := env.doJSON(http.MethodPost, "/api/onboarding/invites", map[string]any{
+		"tenantId":    env.teamID,
+		"projectIds":  []string{env.wexamProj.ID},
+		"loginName":   "chenkai",
+		"chineseName": "陈凯",
+		"ttlSeconds":  300,
+	}, env.adminCookie, "")
+	if invExisting.Code != http.StatusCreated {
+		t.Fatalf("create invite for existing user failed: %d %s", invExisting.Code, invExisting.Body.String())
+	}
+	if u, ok := env.store.UserByLoginName("chenkai"); !ok || u.ChineseName != "陈凯" {
+		t.Fatalf("expected createInvite to persist chineseName=陈凯 for existing user, got ok=%v user=%+v", ok, u)
+	}
+
+	// 2. Open invite redeemed via /api/onboarding/exchange supplying chineseName persists to DB and session read-back.
+	if err := env.store.PutUser(domain.User{LoginName: "zhouyue", ChineseName: "zhouyue"}); err != nil {
+		t.Fatalf("PutUser zhouyue: %v", err)
+	}
+	openInv := env.doJSON(http.MethodPost, "/api/onboarding/invites", map[string]any{
+		"tenantId":   env.teamID,
+		"projectIds": []string{env.wexamProj.ID},
+		"ttlSeconds": 300,
+	}, env.adminCookie, "")
+	if openInv.Code != http.StatusCreated {
+		t.Fatalf("create open invite failed: %d %s", openInv.Code, openInv.Body.String())
+	}
+	var openCreated struct {
+		Code string `json:"code"`
+	}
+	_ = json.Unmarshal(openInv.Body.Bytes(), &openCreated)
+
+	exchRec := env.doJSON(http.MethodPost, "/api/onboarding/exchange", map[string]any{
+		"code":        openCreated.Code,
+		"loginName":   "zhouyue",
+		"chineseName": "周悦",
+		"deviceId":    "dev-zhouyue",
+	}, nil, "")
+	if exchRec.Code != http.StatusOK {
+		t.Fatalf("open invite exchange with chineseName failed: %d %s", exchRec.Code, exchRec.Body.String())
+	}
+	var exchOut struct {
+		SessionToken string `json:"sessionToken"`
+		User         struct {
+			LoginName   string `json:"loginName"`
+			ChineseName string `json:"chineseName"`
+		} `json:"user"`
+	}
+	if err := json.Unmarshal(exchRec.Body.Bytes(), &exchOut); err != nil {
+		t.Fatal(err)
+	}
+	if exchOut.User.LoginName != "zhouyue" || exchOut.User.ChineseName != "周悦" {
+		t.Fatalf("expected exchanged user chineseName=周悦, got %+v", exchOut.User)
+	}
+	if u, ok := env.store.UserByLoginName("zhouyue"); !ok || u.ChineseName != "周悦" {
+		t.Fatalf("expected DB chineseName=周悦 after exchange, got ok=%v user=%+v", ok, u)
+	}
+	sessRec := env.doJSON(http.MethodGet, "/api/onboarding/session", nil, nil, exchOut.SessionToken)
+	if sessRec.Code != http.StatusOK || !strings.Contains(sessRec.Body.String(), `"chineseName":"周悦"`) {
+		t.Fatalf("expected GET /api/onboarding/session to return chineseName=周悦, got %d %s", sessRec.Code, sessRec.Body.String())
 	}
 }

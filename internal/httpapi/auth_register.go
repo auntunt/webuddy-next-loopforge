@@ -66,14 +66,16 @@ func (h *authHandlers) authRegister(c *gin.Context) {
 	}
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 4096)
 	var input struct {
-		Login    string `json:"login"`
-		Password string `json:"password"`
+		Login       string `json:"login"`
+		Password    string `json:"password"`
+		ChineseName string `json:"chineseName"`
 	}
 	if c.ShouldBindJSON(&input) != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid registration request"})
 		return
 	}
 	input.Login = strings.TrimSpace(input.Login)
+	input.ChineseName = strings.TrimSpace(input.ChineseName)
 	if !loginPattern.MatchString(input.Login) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "用户名需 2–64 位，以字母或数字开头，只能包含字母、数字、_ . -"})
 		return
@@ -96,6 +98,14 @@ func (h *authHandlers) authRegister(c *gin.Context) {
 		return
 	}
 	u, err := h.repo.CreateLocalAccount(input.Login, input.Password, first)
+	if err == nil && input.ChineseName != "" && u.ChineseName != input.ChineseName {
+		u.ChineseName = input.ChineseName
+		if putErr := h.repo.PutUser(u); putErr != nil {
+			err = putErr
+		} else if refreshed, ok := h.repo.User(u.ID); ok {
+			u = refreshed
+		}
+	}
 	if err == nil {
 		if first {
 			defaultTenantStore.ensureUserInDefaultTenant(u.ID, true)
