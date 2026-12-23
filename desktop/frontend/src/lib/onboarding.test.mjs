@@ -141,8 +141,9 @@ test('Section 1: webuddy:// read-only topic locate vs pairing callback, stash on
   );
   assert.equal(unverified.kind, 'topic_error');
 
-  // 3. Verified topic link arriving before view initialization -> waits for view init!
-  const coldStart = resolveDeepLinkEvent(
+  // 3. Verified topic link arriving on cold start BEFORE frontend isPaired / viewReady hydrate ->
+  // MUST NOT open SettingsModal or treat as unpaired; waits cleanly for view init and locates once!
+  const coldStartBeforeHydrate = resolveDeepLinkEvent(
     {
       ok: true,
       action: 'topic',
@@ -150,12 +151,29 @@ test('Section 1: webuddy:// read-only topic locate vs pairing callback, stash on
       topicId: 'ct_wexam_1',
       topicTitle: '统一提示',
       verified: true,
+      requiresPairing: false,
     },
-    { isPaired: true, viewReady: false },
+    { isPaired: false, viewReady: false },
   );
-  assert.equal(coldStart.kind, 'stash_topic_for_view_init');
+  assert.equal(coldStartBeforeHydrate.kind, 'stash_topic_for_view_init');
+  assert.notEqual(coldStartBeforeHydrate.openOnboardingModal, true);
 
-  // 4. Verified topic link when view is ready -> locate_topic (read-only)!
+  const coldStartViewReadyBeforeIsPaired = resolveDeepLinkEvent(
+    {
+      ok: true,
+      action: 'topic',
+      readOnly: true,
+      topicId: 'ct_wexam_1',
+      topicTitle: '统一提示',
+      verified: true,
+      requiresPairing: false,
+    },
+    { isPaired: false, viewReady: true },
+  );
+  assert.equal(coldStartViewReadyBeforeIsPaired.kind, 'locate_topic');
+  assert.notEqual(coldStartViewReadyBeforeIsPaired.openOnboardingModal, true);
+
+  // 4. Verified topic link when view is ready and paired -> locate_topic (read-only)!
   const located = resolveDeepLinkEvent(
     {
       ok: true,
