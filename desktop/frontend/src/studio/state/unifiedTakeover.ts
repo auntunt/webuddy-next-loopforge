@@ -419,28 +419,6 @@ export function deriveDeliverySheetPhase(detail: CollabTopicDetail): DeliveryShe
   );
   const deliveryVersionLabel = currentCandidate?.versionLabel || '';
 
-  if (currentCandidate) {
-    return {
-      kind: 'has_candidate',
-      summaryBadge: currentCandidate.versionLabel || '已交付',
-      headline: `当前候选 ${currentCandidate.versionLabel}`,
-      description: currentCandidate.evidenceSummary || '',
-      responsibleActor,
-      executionModeLabel,
-      showManualRegister: !isReviewerOnly,
-      autoOpen: false,
-      stages: {
-        deviceOnline: execTarget?.deviceOnline ?? true,
-        cliDetected: execTarget?.cliDetected ?? true,
-        toolInitialized: execTarget?.toolInitialized ?? true,
-        modelRunning: false,
-        delivered: true,
-      },
-      deliveryVersionLabel,
-      retryAttempt,
-    };
-  }
-
   const isEnvBlocked =
     wsState === 'env_blocked' ||
     latestRunStatus === 'env_blocked' ||
@@ -479,7 +457,7 @@ export function deriveDeliverySheetPhase(detail: CollabTopicDetail): DeliveryShe
         cliDetected: execTarget?.cliDetected ?? errorClass !== 'missing_tool',
         toolInitialized: false,
         modelRunning: false,
-        delivered: false,
+        delivered: Boolean(currentCandidate),
       },
       envBlock: {
         errorClass,
@@ -492,7 +470,29 @@ export function deriveDeliverySheetPhase(detail: CollabTopicDetail): DeliveryShe
         canRecheck,
         retryAttempt,
       },
-      deliveryVersionLabel: '',
+      deliveryVersionLabel,
+      retryAttempt,
+    };
+  }
+
+  if (currentCandidate) {
+    return {
+      kind: 'has_candidate',
+      summaryBadge: currentCandidate.versionLabel || '已交付',
+      headline: `当前候选 ${currentCandidate.versionLabel}`,
+      description: currentCandidate.evidenceSummary || '',
+      responsibleActor,
+      executionModeLabel,
+      showManualRegister: !isReviewerOnly,
+      autoOpen: false,
+      stages: {
+        deviceOnline: execTarget?.deviceOnline ?? true,
+        cliDetected: execTarget?.cliDetected ?? true,
+        toolInitialized: execTarget?.toolInitialized ?? true,
+        modelRunning: false,
+        delivered: true,
+      },
+      deliveryVersionLabel,
       retryAttempt,
     };
   }

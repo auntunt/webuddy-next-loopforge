@@ -21,6 +21,7 @@ export function runLabel(thread?: StudioThreadShell | null) {
 
 const priority = {
   需要你回答: 0,
+  执行环境受阻: 1,
   等你确认: 1,
   待复核: 1,
   没有完成: 2,
@@ -74,6 +75,12 @@ function hasPendingCommandNewerThanCandidate(
 }
 
 export function isLatestRunSupersededByDelivery(detail?: CollabTopicDetail): boolean {
+  if (
+    detail?.workSummary?.state === 'env_blocked' ||
+    detail?.latestRun?.status === 'env_blocked'
+  ) {
+    return false;
+  }
   const cand = detail?.deliverySheet?.currentCandidate;
   if (!cand || detail?.deliverySheet?.deliveryStage === 'returned' || cand.verificationStatus === 'failed') {
     return false;
@@ -113,7 +120,7 @@ export function isLoopSupersededByDelivery(
   if (
     latestRun &&
     latestRunRound >= loopRound &&
-    ['review', 'done', 'waiting_human', 'failed', 'cancelled'].includes(latestRunStatus)
+    ['review', 'done', 'waiting_human', 'env_blocked', 'failed', 'cancelled'].includes(latestRunStatus)
   ) {
     return true;
   }
@@ -122,13 +129,13 @@ export function isLoopSupersededByDelivery(
     cand &&
     detail?.deliverySheet?.deliveryStage !== 'returned' &&
     (cand.round ?? 0) >= loopRound &&
-    !(latestRun && latestRunRound > (cand.round ?? 0) && ['queued', 'queued_for_device', 'running', 'verifying'].includes(latestRunStatus))
+    !(latestRun && latestRunRound > (cand.round ?? 0) && ['queued', 'queued_for_device', 'running', 'verifying', 'env_blocked'].includes(latestRunStatus))
   ) {
     return true;
   }
   const wsState = detail?.workSummary?.state || '';
   if (
-    ['waiting_review', 'waiting_signoff', 'completed', 'needs_reply', 'failed'].includes(wsState) &&
+    ['waiting_review', 'waiting_signoff', 'completed', 'needs_reply', 'env_blocked', 'failed'].includes(wsState) &&
     (detail?.workSummary?.round ?? 0) >= loopRound
   ) {
     return true;
@@ -203,6 +210,12 @@ export function taskPresentation(
       return '需要你回答';
     }
     if (pendingReply) return '等待执行端';
+    if (
+      detail?.workSummary?.state === 'env_blocked' ||
+      (latestRunStatus === 'env_blocked' && !pendingContinue)
+    ) {
+      return '执行环境受阻';
+    }
     if (authoritativeRunTerminated) {
       return latestRunStatus === 'cancelled' ? '已停止' : '没有完成';
     }
@@ -383,31 +396,40 @@ export function taskPresentation(
   }
 
   const forOther = !forMe && Boolean(nextActor);
-  const displayLabel = replyAssigneePending
-    ? '正在确认答复人'
-    : deliveryRolePending
-      ? label === '待复核'
-        ? '正在确认复核人'
-        : '确认交付状态中'
-      : forOther
-        ? label === '等你确认'
-          ? `等${nextActor}确认`
-          : label === '需要你回答'
-            ? `等${nextActor}回答`
-            : label === '待复核'
-              ? `等${nextActor}复核`
-              : label
-        : label;
+  const displayLabel =
+    label === '执行环境受阻' || wsState === 'env_blocked'
+      ? forMe
+        ? '执行环境受阻'
+        : nextActor
+          ? `等${nextActor}处理`
+          : '执行环境受阻'
+      : replyAssigneePending
+        ? '正在确认答复人'
+        : deliveryRolePending
+          ? label === '待复核'
+            ? '正在确认复核人'
+            : '确认交付状态中'
+          : forOther
+            ? label === '等你确认'
+              ? `等${nextActor}确认`
+              : label === '需要你回答'
+                ? `等${nextActor}回答`
+                : label === '待复核'
+                  ? `等${nextActor}复核`
+                  : label
+            : label;
   const tone =
-    label === '正在做'
-      ? 'running'
-      : label === '已完成'
-        ? 'done'
-        : label === '没有完成'
-          ? 'blocked'
-          : priority[label] < 2 || label === '等待执行端'
-            ? 'review'
-            : 'idle';
+    label === '执行环境受阻' || wsState === 'env_blocked'
+      ? 'blocked'
+      : label === '正在做'
+        ? 'running'
+        : label === '已完成'
+          ? 'done'
+          : label === '没有完成'
+            ? 'blocked'
+            : priority[label] < 2 || label === '等待执行端'
+              ? 'review'
+              : 'idle';
   return {
     label,
     displayLabel,
