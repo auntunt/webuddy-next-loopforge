@@ -1,6 +1,11 @@
 import { useState } from 'react';
 import { randomUUID } from '../adapters/utils';
-import { claimAndDispatchTeamTopic } from './unifiedTakeover';
+import {
+  buildWorkRequestPayload,
+  claimAndDispatchTeamTopic,
+  formatDispatchStatusMessage,
+  resolveDispatchPlan,
+} from './unifiedTakeover';
 import {
   webuddyCompanionApi as api,
   type CollabKBSearchItem,
@@ -97,30 +102,23 @@ export function useWorkspaceCommands(
 
   const send = async (initial: CommandDraft, progress: (next: CommandDraft) => void) => {
     let id: string;
-    const hasRoles = Boolean(
-      !initial.target &&
-        initial.projectId &&
-        (initial.assigneeUserId || initial.reviewerUserId || initial.signerUserId),
-    );
+    const plan = resolveDispatchPlan({
+      intent: initial.intent ?? 'team',
+      projectId: initial.projectId,
+      text: initial.text,
+      title: initial.title,
+      target: initial.target,
+      assigneeUserId: initial.assigneeUserId,
+      reviewerUserId: initial.reviewerUserId,
+      signerUserId: initial.signerUserId,
+    });
+    const hasRoles = Boolean(!initial.target && plan.createWorkRequest);
     if (hasRoles) {
-      const title =
-        initial.title?.trim() ||
-        initial.text.trim().split('\n')[0]?.slice(0, 80) ||
-        initial.files[0]?.name ||
-        '新协作任务';
-      const created = await api.createWorkRequest(base, {
-        requestId: randomUUID(),
-        projectId: initial.projectId,
-        ...(initial.repositoryId ? { repositoryId: initial.repositoryId } : {}),
-        ...(initial.baseBranch ? { baseBranch: initial.baseBranch } : {}),
-        title,
-        description: initial.text.trim(),
-        ...(initial.acceptanceCriteria ? { acceptanceCriteria: initial.acceptanceCriteria } : {}),
-        ...(initial.assigneeUserId ? { assigneeUserId: initial.assigneeUserId } : {}),
-        ...(initial.reviewerUserId ? { reviewerUserId: initial.reviewerUserId } : {}),
-        ...(initial.signerUserId ? { signerUserId: initial.signerUserId } : {}),
-        openToTeam: true,
+      const payload = buildWorkRequestPayload(initial, {
+        mode: plan.mode,
+        fallbackRequestId: randomUUID(),
       });
+      const created = await api.createWorkRequest(base, payload);
       const tid = created.topic?.id || created.workSummary?.topicId;
       if (!tid) throw new Error('未能创建协作任务');
       id = tid;
@@ -132,7 +130,11 @@ export function useWorkspaceCommands(
       id = await sendCommandDraft(base, initial, progress);
     }
     const detail = await refresh(id);
-    setReceipt({ text: hasRoles ? '已发起协作任务' : '已收进这件事', topicId: id, sources: [] });
+    setReceipt({
+      text: hasRoles ? plan.statusNotice : '已收进这件事（未派发执行）',
+      topicId: id,
+      sources: [],
+    });
     if (
       !hasRoles &&
       detail.topic.status !== 'draft' &&
@@ -230,27 +232,40 @@ export function useWorkspaceCommands(
     } else {
       const topicDetail = await api.fetchCollabTopic(base, id);
       const topic = topicDetail.topic;
+      const requestedDevice = (opts?.device ?? '').trim();
+      const isRemoteDevice = Boolean(
+        requestedDevice &&
+          requestedDevice !== 'local-agent' &&
+          !requestedDevice.startsWith('local-agent:'),
+      );
       const project =
         opts?.resolvedProject ??
         projects.find((p) => `${p.environmentId}:${p.id}` === projectId || p.id === projectId);
-      if (!project?.workspaceRoot) throw new Error('请选择这件事的本机执行项目目录。');
-      const health = await api.fetchHealth(base).catch(() => null);
+      if (!isRemoteDevice && !project?.workspaceRoot) {
+        throw new Error('当前选择在本机执行，请先为该项目关联本机仓库目录。');
+      }
+      const health = isRemoteDevice ? null : await api.fetchHealth(base).catch(() => null);
+      const targetDeviceId = isRemoteDevice ? requestedDevice : health?.deviceId;
       const tool: 'codex' | 'claude' = opts?.toolId === 'claude' ? 'claude' : 'codex';
       const result = await claimAndDispatchTeamTopic({
         base,
         topic,
         detail: topicDetail,
-        ...(health?.deviceId ? { targetDeviceId: health.deviceId } : {}),
+        ...(targetDeviceId ? { targetDeviceId } : {}),
         tool,
-        accept: true,
+        accept: !isRemoteDevice,
         requestId: randomUUID(),
         api,
       });
       options?.onCompanionRefresh?.();
       setReceipt({
-        text: result.alreadyActive
-          ? '当前已有进行中的执行轮次'
-          : `已认领并启动 ${opts?.agentLabel || tool} 执行`,
+        text: formatDispatchStatusMessage({
+          mode: result.mode,
+          alreadyActive: result.alreadyActive,
+          deviceOnline: result.deviceOnline,
+          deviceLabel: opts?.agentLabel || tool,
+          awaitingActor: topic.assigneeName || opts?.agentLabel || tool,
+        }),
         topicId: id,
         sources: [],
         original: topic.docMarkdown || topic.title,

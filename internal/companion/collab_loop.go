@@ -85,6 +85,11 @@ type CollabLoopState struct {
 	LastEvidence           string                 `json:"lastEvidence"`
 	LastError              string                 `json:"lastError"`
 	WaitReason             string                 `json:"waitReason,omitempty"`
+	ExecutionStage         string                 `json:"executionStage,omitempty"`
+	FailureKind            string                 `json:"failureKind,omitempty"`
+	ErrorClass             string                 `json:"errorClass,omitempty"`
+	DiagnosticSnippet      string                 `json:"diagnosticSnippet,omitempty"`
+	ModelInvoked           bool                   `json:"modelInvoked,omitempty"`
 	QuestionID             string                 `json:"questionId,omitempty"`
 	HumanQuestion          string                 `json:"humanQuestion"`
 	Assignee               string                 `json:"assignee,omitempty"`
@@ -250,8 +255,264 @@ type CollabLoops struct {
 	states      []CollabLoopState
 	workers     map[string]context.CancelFunc
 	workerDone  map[string]chan struct{}
-	run, verify loopAction
+	run, verify   loopAction
+	checkEnv      func(context.Context, CollabLoopState) *EnvBlockFailure
 	skipPreflight bool
+}
+
+// EnvBlockFailure captures a deterministic local environment or CLI initialization
+// failure that belongs to the executor/device owner rather than the business initiator.
+type EnvBlockFailure struct {
+	Reason     string `json:"reason"`
+	ErrorClass string `json:"errorClass"`
+	Summary    string `json:"summary"`
+	Diagnostic string `json:"diagnostic,omitempty"`
+}
+
+func (e *EnvBlockFailure) Error() string {
+	if e == nil {
+		return ""
+	}
+	if strings.TrimSpace(e.Summary) != "" {
+		return e.Summary
+	}
+	return e.Diagnostic
+}
+
+func isEnvBlockedWaitReason(reason string) bool {
+	switch strings.ToLower(strings.TrimSpace(reason)) {
+	case "env_blocked", "tool_init_failed", "missing_tool", "missing_verify_tool",
+		"readonly_filesystem", "state_db_unwritable", "permission_denied", "cli_unconfigured",
+		"worktree_branch_mismatch", "worktree_identity_mismatch", "worktree_origin_mismatch",
+		"worktree_local_only", "worktree_handoff_mismatch", "worktree_history_changed":
+		return true
+	}
+	return false
+}
+
+func clipDiagnosticSnippet(raw string) string {
+	clean := strings.TrimSpace(CleanTerminalText([]byte(raw)))
+	if clean == "" {
+		return ""
+	}
+	return clipArtifactPreview(clean, 12, 600)
+}
+
+func classifyLoopEnvFailure(err error, output, tool string) *EnvBlockFailure {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, errLoopDecision) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return nil
+	}
+	toolName := strings.TrimSpace(tool)
+	if toolName == "" {
+		toolName = "codex"
+	}
+	combined := strings.TrimSpace(err.Error())
+	if out := strings.TrimSpace(output); out != "" {
+		if combined == "" {
+			combined = out
+		} else {
+			combined = combined + "\n" + out
+		}
+	}
+	lower := strings.ToLower(combined)
+	diag := clipDiagnosticSnippet(combined)
+
+	// 1. Missing CLI binary on PATH.
+	if errors.Is(err, exec.ErrNotFound) ||
+		strings.Contains(lower, "cli not found on path") ||
+		strings.Contains(lower, "executable file not found") ||
+		(strings.Contains(lower, "command not found") && (strings.Contains(lower, toolName) || strings.Contains(lower, "codex") || strings.Contains(lower, "claude"))) {
+		return &EnvBlockFailure{
+			Reason:     "missing_tool",
+			ErrorClass: "cli_missing",
+			Summary:    fmt.Sprintf("本机未检测到执行工具 %s（PATH 中不存在），请安装并确认可执行路径后重检", toolName),
+			Diagnostic: diag,
+		}
+	}
+
+	// 2. Read-only filesystem or unwritable CLI state DB (e.g. codex app-server / state_5.sqlite os error 30).
+	hasSQLite := strings.Contains(lower, "sqlite") || strings.Contains(lower, "state_5.sqlite")
+	hasROFS := strings.Contains(lower, "read-only file system") ||
+		strings.Contains(lower, "os error 30") ||
+		strings.Contains(lower, "erofs") ||
+		strings.Contains(lower, "readonly database") ||
+		strings.Contains(lower, "failed to initialize in-process app-server client")
+	if hasROFS || (hasSQLite && (strings.Contains(lower, "unable to open") || strings.Contains(lower, "cannot open") || strings.Contains(lower, "readonly") || strings.Contains(lower, "read-only") || strings.Contains(lower, "permission denied") || strings.Contains(lower, "os error 13"))) {
+		errClass := "readonly_filesystem"
+		summary := fmt.Sprintf("执行工具 %s 初始化失败：本机文件系统只读，无法写入状态目录", toolName)
+		if hasSQLite {
+			errClass = "state_db_unwritable"
+			summary = fmt.Sprintf("执行工具 %s 初始化失败：本机状态库不可写（只读文件系统或权限受限）", toolName)
+		}
+		return &EnvBlockFailure{
+			Reason:     "tool_init_failed",
+			ErrorClass: errClass,
+			Summary:    summary,
+			Diagnostic: diag,
+		}
+	}
+
+	// 3. Unconfigured / unauthenticated CLI during initialization.
+	if strings.Contains(lower, "not logged in") ||
+		strings.Contains(lower, "please run `codex login`") ||
+		strings.Contains(lower, "please run codex login") ||
+		strings.Contains(lower, "please log in") ||
+		strings.Contains(lower, "authentication required") ||
+		strings.Contains(lower, "missing api key") ||
+		strings.Contains(lower, "invalid_api_key") ||
+		((strings.Contains(lower, "openai_api_key") || strings.Contains(lower, "anthropic_api_key")) &&
+			(strings.Contains(lower, "not set") || strings.Contains(lower, "missing") || strings.Contains(lower, "required"))) {
+		return &EnvBlockFailure{
+			Reason:     "tool_init_failed",
+			ErrorClass: "cli_unconfigured",
+			Summary:    fmt.Sprintf("执行工具 %s 未完成认证或配置，请在本机完成登录/配置后重检", toolName),
+			Diagnostic: diag,
+		}
+	}
+
+	// 4. Deterministic permission denied accessing CLI config/state/workspace.
+	if strings.Contains(lower, "permission denied") ||
+		strings.Contains(lower, "os error 13") ||
+		strings.Contains(lower, "eacces") ||
+		strings.Contains(lower, "operation not permitted") {
+		return &EnvBlockFailure{
+			Reason:     "env_blocked",
+			ErrorClass: "permission_denied",
+			Summary:    fmt.Sprintf("执行工具 %s 访问本机目录或状态文件权限受阻，请检查权限后重检", toolName),
+			Diagnostic: diag,
+		}
+	}
+
+	return nil
+}
+
+func probeDirWritable(dir string) error {
+	f, err := os.CreateTemp(dir, ".webuddy-write-probe-*")
+	if err != nil {
+		return err
+	}
+	name := f.Name()
+	closeErr := f.Close()
+	rmErr := os.Remove(name)
+	return errors.Join(closeErr, rmErr)
+}
+
+func defaultCheckLoopEnv(ctx context.Context, svc *Service, s CollabLoopState) *EnvBlockFailure {
+	tool := strings.TrimSpace(s.Tool)
+	if tool == "" {
+		tool = "codex"
+	}
+	if _, err := collabWorkspace(s.WorkspacePath); err != nil {
+		return &EnvBlockFailure{
+			Reason:     "env_blocked",
+			ErrorClass: "workspace_unwritable",
+			Summary:    fmt.Sprintf("工作区目录不可用：%v", err),
+			Diagnostic: clipDiagnosticSnippet(err.Error()),
+		}
+	}
+	if err := probeDirWritable(s.WorkspacePath); err != nil {
+		if cls := classifyLoopEnvFailure(err, s.WorkspacePath, tool); cls != nil {
+			return cls
+		}
+		return &EnvBlockFailure{
+			Reason:     "env_blocked",
+			ErrorClass: "workspace_unwritable",
+			Summary:    fmt.Sprintf("工作区目录不可写（%s），请检查磁盘与权限后重检", s.WorkspacePath),
+			Diagnostic: clipDiagnosticSnippet(err.Error()),
+		}
+	}
+	if idErr := verifyLoopWorkspaceIdentity(ctx, svc, s); idErr != nil {
+		return &EnvBlockFailure{
+			Reason:     idErr.Code,
+			ErrorClass: "worktree_mismatch",
+			Summary:    idErr.Error(),
+			Diagnostic: clipDiagnosticSnippet(idErr.Error()),
+		}
+	}
+	if pfErr := PreflightLoop(s); pfErr != nil {
+		if strings.Contains(pfErr.Error(), "验证命令") {
+			return &EnvBlockFailure{
+				Reason:     "missing_verify_tool",
+				ErrorClass: "verify_tool_missing",
+				Summary:    pfErr.Error(),
+				Diagnostic: clipDiagnosticSnippet(pfErr.Error()),
+			}
+		}
+		if cls := classifyLoopEnvFailure(pfErr, "", tool); cls != nil {
+			return cls
+		}
+		return &EnvBlockFailure{
+			Reason:     "missing_tool",
+			ErrorClass: "cli_missing",
+			Summary:    pfErr.Error(),
+			Diagnostic: clipDiagnosticSnippet(pfErr.Error()),
+		}
+	}
+
+	// Probe CLI state directory & SQLite state files (e.g. ~/.codex/state_5.sqlite) before running CLI.
+	var stateDir string
+	if tool == "codex" {
+		stateDir = strings.TrimSpace(os.Getenv("CODEX_HOME"))
+		if stateDir == "" {
+			if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+				stateDir = filepath.Join(home, ".codex")
+			}
+		}
+	} else if tool == "claude" {
+		stateDir = strings.TrimSpace(os.Getenv("CLAUDE_CONFIG_DIR"))
+		if stateDir == "" {
+			if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+				stateDir = filepath.Join(home, ".claude")
+			}
+		}
+	}
+	if stateDir != "" {
+		if info, err := os.Stat(stateDir); err == nil && info.IsDir() {
+			if wErr := probeDirWritable(stateDir); wErr != nil {
+				if cls := classifyLoopEnvFailure(wErr, stateDir, tool); cls != nil {
+					return cls
+				}
+				return &EnvBlockFailure{
+					Reason:     "tool_init_failed",
+					ErrorClass: "readonly_filesystem",
+					Summary:    fmt.Sprintf("执行工具 %s 状态目录不可写（%s）", tool, stateDir),
+					Diagnostic: clipDiagnosticSnippet(wErr.Error() + " (" + stateDir + ")"),
+				}
+			}
+			if tool == "codex" {
+				if entries, rErr := os.ReadDir(stateDir); rErr == nil {
+					for _, ent := range entries {
+						name := ent.Name()
+						if ent.IsDir() || !strings.HasSuffix(strings.ToLower(name), ".sqlite") {
+							continue
+						}
+						dbPath := filepath.Join(stateDir, name)
+						f, oErr := os.OpenFile(dbPath, os.O_RDWR, 0)
+						if oErr != nil {
+							return &EnvBlockFailure{
+								Reason:     "tool_init_failed",
+								ErrorClass: "state_db_unwritable",
+								Summary:    fmt.Sprintf("执行工具 %s 状态库不可写：%s", tool, dbPath),
+								Diagnostic: clipDiagnosticSnippet(fmt.Sprintf("cannot open %s for read-write: %v", dbPath, oErr)),
+							}
+						}
+						_ = f.Close()
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (l *CollabLoops) runEnvCheck(ctx context.Context, s CollabLoopState) *EnvBlockFailure {
+	if l.checkEnv != nil {
+		return l.checkEnv(ctx, s)
+	}
+	return defaultCheckLoopEnv(ctx, l.svc, s)
 }
 
 func newCollabLoops(s *Service) *CollabLoops {
@@ -322,7 +583,7 @@ func (l *CollabLoops) NeedsSyncPoll() bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	for _, s := range l.states {
-		if l.find(s.TopicID, "").ID == s.ID && (s.active() || s.Status == "waiting_human") {
+		if l.find(s.TopicID, "").ID == s.ID && (s.active() || s.Status == "waiting_human" || s.Status == "env_blocked") {
 			return true
 		}
 	}
@@ -483,7 +744,7 @@ func (l *CollabLoops) RecoverLoops(ctx context.Context) error {
 		}
 		if s.active() {
 			candidates = append(candidates, s)
-		} else if s.Status == "waiting_human" && s.isServerDispatched() {
+		} else if (s.Status == "waiting_human" || s.Status == "env_blocked") && s.isServerDispatched() {
 			waitingCandidates = append(waitingCandidates, s)
 		}
 	}
@@ -544,7 +805,7 @@ func (l *CollabLoops) RecoverLoops(ctx context.Context) error {
 		auth, reason := l.verifyExecutionAuthority(ctx, cand)
 		l.mu.Lock()
 		s := l.find(cand.TopicID, "")
-		if s.ID != cand.ID || s.Status != "waiting_human" {
+		if s.ID != cand.ID || (s.Status != "waiting_human" && s.Status != "env_blocked") {
 			continue
 		}
 		if auth == authorityRevoked {
@@ -575,6 +836,7 @@ func (l *CollabLoops) StartLoop(s CollabLoopState) (CollabLoopState, error) {
 			return old, nil
 		}
 	}
+	resumedEnvBlock := false
 	if old := l.find(s.TopicID, ""); old.active() {
 		if s.RequestID != "" {
 			old.Requests = append(old.Requests, s.RequestID)
@@ -582,6 +844,24 @@ func (l *CollabLoops) StartLoop(s CollabLoopState) (CollabLoopState, error) {
 			return old, err
 		}
 		return old, nil
+	} else if old.ID != "" && (old.Status == "env_blocked" || isEnvBlockedWaitReason(old.WaitReason)) {
+		resumedEnvBlock = true
+		if strings.TrimSpace(s.BaseGoalPrompt) == "" {
+			s.BaseGoalPrompt = old.BaseGoalPrompt
+		}
+		for _, fb := range old.HistoryFeedback {
+			if !slices.Contains(s.HistoryFeedback, fb) {
+				s.HistoryFeedback = append(s.HistoryFeedback, fb)
+			}
+		}
+		for _, fb := range old.PendingFeedback {
+			if !slices.Contains(s.PendingFeedback, fb) {
+				s.PendingFeedback = append(s.PendingFeedback, fb)
+			}
+		}
+		if old.Round > 0 && s.Round <= old.Round {
+			s.Round = old.Round
+		}
 	}
 	s.defaults()
 	if s.Tool != "codex" && s.Tool != "claude" {
@@ -597,7 +877,7 @@ func (l *CollabLoops) StartLoop(s CollabLoopState) (CollabLoopState, error) {
 			s.BaseGoalPrompt = s.GoalPrompt
 		}
 	}
-	if strings.TrimSpace(s.GoalPrompt) == "" || s.HasRules {
+	if strings.TrimSpace(s.GoalPrompt) == "" || s.HasRules || (resumedEnvBlock && (len(s.HistoryFeedback) > 0 || len(s.PendingFeedback) > 0)) {
 		s.GoalPrompt = s.effectivePrompt()
 	}
 	dir, err := collabWorkspace(s.WorkspacePath)
@@ -651,7 +931,9 @@ func (l *CollabLoops) enqueue(s CollabLoopState) (CollabLoopState, error) {
 		s.Round = 1
 	}
 	s.Status, s.LeaseID, s.StartedAt = "queued", rand.Text(), time.Now().UTC()
+	s.ExecutionStage = "queued"
 	s.Attempt, s.LastError, s.HumanQuestion, s.WaitReason, s.QuestionID = 0, "", "", "", ""
+	s.FailureKind, s.ErrorClass, s.DiagnosticSnippet, s.ModelInvoked = "", "", "", false
 	s.Assignee, s.AssigneeUserID, s.ForMe = "", 0, nil
 	s.baseline, s.ExecutionOutput, s.LastEvidence = nil, "", ""
 	s.DeliveryKind, s.MissingFiles, s.ViolatingFiles, s.DeliverableIssues = "", nil, nil, nil
@@ -660,6 +942,76 @@ func (l *CollabLoops) enqueue(s CollabLoopState) (CollabLoopState, error) {
 	}
 	l.schedule(s)
 	return s, nil
+}
+
+// RecheckAndResume re-checks the local execution environment for an env_blocked loop.
+// If the environment is still unhealthy, it updates diagnostics without consuming an
+// attempt, bumping the round, or invoking the model. Only when healthy does it resume
+// the original task ONCE, preserving the original prompt and all collected answers.
+func (l *CollabLoops) RecheckAndResume(ctx context.Context, topicID, requestID string) (CollabLoopState, error) {
+	l.mu.Lock()
+	if requestID != "" {
+		if old := l.find(topicID, requestID); old.ID != "" {
+			l.mu.Unlock()
+			return old, nil
+		}
+	}
+	cur := l.find(topicID, "")
+	if cur.ID == "" {
+		l.mu.Unlock()
+		return cur, errors.New("未找到对应的本机任务")
+	}
+	if cur.active() {
+		l.mu.Unlock()
+		return cur, nil
+	}
+	if cur.Status != "env_blocked" && !isEnvBlockedWaitReason(cur.WaitReason) {
+		l.mu.Unlock()
+		return cur, errors.New("当前任务未处于环境受阻状态")
+	}
+	l.mu.Unlock()
+
+	if envFail := l.runEnvCheck(ctx, cur); envFail != nil {
+		l.mu.Lock()
+		latest := l.find(topicID, "")
+		if latest.ID != cur.ID || latest.active() {
+			l.mu.Unlock()
+			return latest, envFail
+		}
+		latest.Status = "env_blocked"
+		latest.ExecutionStage = "env_blocked"
+		latest.FailureKind = envFail.Reason
+		latest.WaitReason = envFail.Reason
+		latest.ErrorClass = envFail.ErrorClass
+		latest.LastError = envFail.Summary
+		latest.DiagnosticSnippet = envFail.Diagnostic
+		latest.HumanQuestion = ""
+		latest.QuestionID = ""
+		latest.ModelInvoked = false
+		_ = l.save(&latest)
+		l.mu.Unlock()
+		l.report(ctx, latest, "")
+		return latest, envFail
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if requestID != "" {
+		if old := l.find(topicID, requestID); old.ID != "" {
+			return old, nil
+		}
+	}
+	s := l.find(topicID, "")
+	if s.ID == "" || s.active() {
+		return s, nil
+	}
+	if s.Status != "env_blocked" && !isEnvBlockedWaitReason(s.WaitReason) {
+		return s, nil
+	}
+	if requestID != "" {
+		s.Requests = append(s.Requests, requestID)
+	}
+	return l.enqueue(s)
 }
 
 func waitWorkerDone(ctx context.Context, done <-chan struct{}, limit time.Duration) {
@@ -739,7 +1091,7 @@ func (l *CollabLoops) CancelLoopGuarded(ctx context.Context, topic string, guard
 		l.mu.Unlock()
 		return s, CancelOutcomeAlreadyCancelled, nil
 	}
-	if !s.active() && s.Status != "waiting_human" {
+	if !s.active() && s.Status != "waiting_human" && s.Status != "env_blocked" {
 		l.mu.Unlock()
 		return s, CancelOutcomeAlreadyTerminal, nil
 	}
@@ -804,7 +1156,7 @@ func (l *CollabLoops) cancelLoop(ctx context.Context, topic, reason string, sile
 		}
 		return s, errors.New("议题没有 Loop")
 	}
-	if !s.active() && s.Status != "waiting_human" {
+	if !s.active() && s.Status != "waiting_human" && s.Status != "env_blocked" {
 		cancel := l.workers[topic]
 		done := l.workerDone[topic]
 		l.mu.Unlock()
@@ -1337,6 +1689,10 @@ func (l *CollabLoops) advance(parent context.Context, initial CollabLoopState) e
 			s, err = transition(func(s *CollabLoopState) {
 				s.LastError = idErr.Error()
 				s.WaitReason = idErr.Code
+				s.FailureKind = "env_blocked"
+				s.ErrorClass = "worktree_mismatch"
+				s.DiagnosticSnippet = clipDiagnosticSnippet(idErr.Error())
+				s.ExecutionStage = "env_blocked"
 				s.waitQuestion(idErr.Error())
 			})
 			if err == nil && s.ID != "" {
@@ -1344,30 +1700,35 @@ func (l *CollabLoops) advance(parent context.Context, initial CollabLoopState) e
 			}
 			return err
 		}
-		headMonitor = startWorkspaceHeadMonitor(ctx, s)
-		s, err = transition(func(s *CollabLoopState) {
-			s.Status = "running"
-			s.Attempt++
-		})
-		if err != nil || s.ID == "" {
-			return err
-		}
-		if s.Attempt == 1 && !l.skipPreflight && reflect.ValueOf(l.run).Pointer() == reflect.ValueOf(runLoop).Pointer() {
-			if pfErr := PreflightLoop(s); pfErr != nil {
-				reason := "missing_tool"
-				if strings.Contains(pfErr.Error(), "验证命令") {
-					reason = "missing_verify_tool"
-				}
+		if s.Attempt == 0 && (l.checkEnv != nil || (!l.skipPreflight && reflect.ValueOf(l.run).Pointer() == reflect.ValueOf(runLoop).Pointer())) {
+			if envFail := l.runEnvCheck(ctx, s); envFail != nil {
 				s, err = transition(func(s *CollabLoopState) {
-					s.LastError = pfErr.Error()
-					s.WaitReason = reason
-					s.wait(pfErr.Error())
+					s.Status = "env_blocked"
+					s.ExecutionStage = "env_blocked"
+					s.FailureKind = envFail.Reason
+					s.WaitReason = envFail.Reason
+					s.ErrorClass = envFail.ErrorClass
+					s.LastError = envFail.Summary
+					s.DiagnosticSnippet = envFail.Diagnostic
+					s.HumanQuestion = ""
+					s.QuestionID = ""
+					s.ModelInvoked = false
 				})
 				if err == nil && s.ID != "" {
 					l.report(parent, s, initial.LeaseID)
 				}
 				return err
 			}
+		}
+		headMonitor = startWorkspaceHeadMonitor(ctx, s)
+		s, err = transition(func(s *CollabLoopState) {
+			s.Status = "running"
+			s.ExecutionStage = "model_running"
+			s.ModelInvoked = true
+			s.Attempt++
+		})
+		if err != nil || s.ID == "" {
+			return err
 		}
 		if s.Attempt == 1 {
 			base := CaptureWorkspaceBaseline(s.WorkspacePath)
@@ -1391,6 +1752,7 @@ func (l *CollabLoops) advance(parent context.Context, initial CollabLoopState) e
 			cleanOutput := CleanTerminalText([]byte(output))
 			s, err = transition(func(s *CollabLoopState) {
 				s.Status = "verifying"
+				s.ExecutionStage = "verifying"
 				s.ExecutionOutput = cleanOutput
 				s.LastEvidence = ""
 			})
@@ -1404,6 +1766,10 @@ func (l *CollabLoops) advance(parent context.Context, initial CollabLoopState) e
 			s, err = transition(func(s *CollabLoopState) {
 				s.LastError = idErr.Error()
 				s.WaitReason = idErr.Code
+				s.FailureKind = "env_blocked"
+				s.ErrorClass = "worktree_mismatch"
+				s.DiagnosticSnippet = clipDiagnosticSnippet(idErr.Error())
+				s.ExecutionStage = "env_blocked"
 				s.waitQuestion(idErr.Error())
 			})
 			if err == nil && s.ID != "" {
@@ -1423,6 +1789,10 @@ func (l *CollabLoops) advance(parent context.Context, initial CollabLoopState) e
 			s, err = transition(func(s *CollabLoopState) {
 				s.LastError = idErr.Error()
 				s.WaitReason = idErr.Code
+				s.FailureKind = "env_blocked"
+				s.ErrorClass = "worktree_mismatch"
+				s.DiagnosticSnippet = clipDiagnosticSnippet(idErr.Error())
+				s.ExecutionStage = "env_blocked"
 				s.waitQuestion(idErr.Error())
 			})
 			if err == nil && s.ID != "" {
@@ -1459,6 +1829,10 @@ func (l *CollabLoops) advance(parent context.Context, initial CollabLoopState) e
 		}
 		files, missingFiles, violatingFiles, deliverableIssues, deliveryKind, failure = checkLoopDeliverablesWithContract(s, files, effectiveCommitChanged, isRealRun)
 	}
+	var envFail *EnvBlockFailure
+	if failure != nil && ctx.Err() == nil {
+		envFail = classifyLoopEnvFailure(failure, output, s.Tool)
+	}
 	s, err = transition(func(s *CollabLoopState) {
 		previous := s.LastError
 		s.LastEvidence, s.LastError = output, ""
@@ -1472,52 +1846,71 @@ func (l *CollabLoops) advance(parent context.Context, initial CollabLoopState) e
 		switch {
 		case ctx.Err() != nil:
 			s.WaitReason = "timeout"
+			s.ExecutionStage = "waiting_business"
 			s.wait("已达到执行时间上限")
 		case errors.Is(failure, errLoopDecision) || requiresDecision.MatchString(s.LastError):
 			s.WaitReason = "decision_required"
+			s.FailureKind = "business_decision"
+			s.ExecutionStage = "waiting_business"
 			s.waitQuestion(extractDecisionQuestion(output, s.LastError))
-		case errors.Is(failure, exec.ErrNotFound) || strings.Contains(s.LastError, "CLI not found on PATH"):
-			s.WaitReason = "missing_tool"
-			s.wait("本机缺少所需命令，请确认执行工具和 PATH")
+		case envFail != nil:
+			// Deterministic environment / CLI initialization failure: stop immediately,
+			// NEVER retry or rewrite as budget_exhausted asking business to adjust goals.
+			s.Status = "env_blocked"
+			s.ExecutionStage = "env_blocked"
+			s.FailureKind = envFail.Reason
+			s.WaitReason = envFail.Reason
+			s.ErrorClass = envFail.ErrorClass
+			s.LastError = envFail.Summary
+			s.DiagnosticSnippet = envFail.Diagnostic
+			s.HumanQuestion = ""
+			s.QuestionID = ""
+			s.ModelInvoked = false
 		case errors.Is(failure, errPromptTooLargeForArgv):
 			s.WaitReason = "prompt_too_large"
+			s.ExecutionStage = "waiting_business"
 			s.wait(failure.Error())
 		case failure == nil && len(s.PendingFeedback) == 0:
 			verified = true
 			s.Status = "done"
+			s.ExecutionStage = "delivered"
 			if s.RequireHumanAcceptance {
 				s.Status = "waiting_human"
 				s.WaitReason = "acceptance_required"
+				s.ExecutionStage = "waiting_business"
 				s.HumanQuestion = "验证通过，请议题负责人核对本轮交付与目标，确认验收或提出修改意见。"
 			}
 		case s.Attempt >= s.MaxAttempts:
 			s.WaitReason = "budget_exhausted"
+			s.ExecutionStage = "waiting_business"
 			if len(deliverableIssues) > 0 {
-				s.wait(fmt.Sprintf("已用完 %d 轮执行预算，交付仍不满足要求：%s", s.MaxAttempts, strings.Join(deliverableIssues, "；")))
+				s.wait(fmt.Sprintf("已用完 %d 次执行尝试预算，交付仍不满足要求：%s", s.MaxAttempts, strings.Join(deliverableIssues, "；")))
 			} else if len(missingFiles) > 0 {
-				s.wait(fmt.Sprintf("已用完 %d 轮执行预算，仍缺少要求的文件：%s", s.MaxAttempts, strings.Join(missingFiles, "、")))
+				s.wait(fmt.Sprintf("已用完 %d 次执行尝试预算，仍缺少要求的文件：%s", s.MaxAttempts, strings.Join(missingFiles, "、")))
 			} else {
-				s.wait(fmt.Sprintf("已用完 %d 轮执行预算", s.MaxAttempts))
+				s.wait(fmt.Sprintf("已用完 %d 次执行尝试预算", s.MaxAttempts))
 			}
 		case failure != nil && previous == s.LastError:
 			s.WaitReason = "repeated_error"
+			s.ExecutionStage = "waiting_business"
 			if len(deliverableIssues) > 0 {
-				s.wait(fmt.Sprintf("连续两轮交付仍不满足要求：%s", strings.Join(deliverableIssues, "；")))
+				s.wait(fmt.Sprintf("连续两次尝试交付仍不满足要求：%s", strings.Join(deliverableIssues, "；")))
 			} else if len(missingFiles) > 0 {
-				s.wait(fmt.Sprintf("连续两轮未生成要求的文件：%s", strings.Join(missingFiles, "、")))
+				s.wait(fmt.Sprintf("连续两次尝试未生成要求的文件：%s", strings.Join(missingFiles, "、")))
 			} else if strings.Contains(failure.Error(), "未产生任何文件改动") {
 				s.wait(failure.Error())
 			} else {
-				s.wait("连续两轮出现相同错误，请检查本机验证记录")
+				s.wait("连续两次尝试出现相同错误，请检查本机验证记录")
 			}
 		default:
 			s.Status = "queued"
+			s.ExecutionStage = "queued"
 		}
 	})
 	if err == nil && s.ID != "" {
 		if verified {
 			l.receipt(parent, s, files, initial.LeaseID, baseHead, commitChanged)
-		} else {
+		} else if s.Status != "queued" {
 			l.report(parent, s, initial.LeaseID)
 		}
 	}
@@ -1683,14 +2076,29 @@ func (l *CollabLoops) report(ctx context.Context, s CollabLoopState, lease strin
 	if lease == "" {
 		lease = s.LeaseID
 	}
-	e := domain.CollabEntry{Kind: "ai_session", AuthorKind: "ai", AgentName: s.Tool, Summary: fmt.Sprintf("第 %d 轮验证通过", s.Attempt), BodyMarkdown: "验证已通过，详细证据保存在本机 Loop 记录中。"}
-	if s.VerifyCmd == "" {
+	e := domain.CollabEntry{
+		Kind:         "ai_session",
+		AuthorKind:   "ai",
+		AgentName:    s.Tool,
+		Summary:      fmt.Sprintf("第 %d 轮（第 %d 次尝试）验证通过", max(1, s.Round), max(1, s.Attempt)),
+		BodyMarkdown: "验证已通过，详细证据已同步至交付单。",
+	}
+	if s.VerifyCmd == "" && strings.TrimSpace(s.LastEvidence) != "" {
 		e.BodyMarkdown = CleanTerminalText([]byte(s.LastEvidence))
 	}
-	if s.LastError != "" {
-		e.Kind = "comment"
-		e.Summary = fmt.Sprintf("第 %d 轮未通过验证", s.Attempt)
-		e.BodyMarkdown = "请查看本机 Loop 的验证记录。"
+	if s.Status == "env_blocked" {
+		e.Kind = "orchestrator_note"
+		e.AuthorKind = "system"
+		e.Summary = firstNonEmptyStr(s.LastError, "执行环境受阻，待设备负责人检查后继续")
+		e.BodyMarkdown = e.Summary
+		if strings.TrimSpace(s.DiagnosticSnippet) != "" {
+			e.BodyMarkdown += "\n\n```\n" + s.DiagnosticSnippet + "\n```"
+		}
+	} else if s.LastError != "" {
+		e.Kind = "orchestrator_note"
+		e.AuthorKind = "system"
+		e.Summary = fmt.Sprintf("第 %d 轮（第 %d 次尝试）执行未通过", max(1, s.Round), max(1, s.Attempt))
+		e.BodyMarkdown = firstNonEmptyStr(clipDiagnosticSnippet(s.LastError), e.Summary)
 	}
 	if s.HumanQuestion != "" {
 		e.Kind = "comment"
@@ -1698,7 +2106,7 @@ func (l *CollabLoops) report(ctx context.Context, s CollabLoopState, lease strin
 		e.Summary = s.HumanQuestion
 		e.BodyMarkdown = s.HumanQuestion
 	}
-	if l.svc != nil && l.svc.Outbox != nil && (s.HumanQuestion != "" || s.Status == "failed") {
+	if l.svc != nil && l.svc.Outbox != nil && (s.HumanQuestion != "" || s.Status == "failed" || s.Status == "env_blocked") {
 		devID, devName := l.svc.DeviceIdentity()
 		if s.DeviceID != "" {
 			devID = s.DeviceID
@@ -1710,7 +2118,10 @@ func (l *CollabLoops) report(ctx context.Context, s CollabLoopState, lease strin
 		eventID := fmt.Sprintf("loop:%s:report:%s:%d", s.ID, leaseKey, s.Attempt)
 		kind := "status"
 		qid := ""
-		if s.HumanQuestion != "" {
+		if s.Status == "env_blocked" {
+			kind = "env_blocked"
+			eventID = fmt.Sprintf("loop:%s:env:%s:%d", s.ID, leaseKey, s.StateVersion)
+		} else if s.HumanQuestion != "" {
 			kind = "question"
 			qid = s.QuestionID
 			if qid == "" {
@@ -1730,6 +2141,11 @@ func (l *CollabLoops) report(ctx context.Context, s CollabLoopState, lease strin
 			"tool":           s.Tool,
 			"source":         "loop",
 			"status":         s.Status,
+			"executionStage": s.ExecutionStage,
+			"failureKind":    s.FailureKind,
+			"errorClass":     s.ErrorClass,
+			"diagnostic":     s.DiagnosticSnippet,
+			"modelInvoked":   s.ModelInvoked,
 			"contextVersion": s.ContextVersion,
 			"summary":        e.Summary,
 			"detail":         e.BodyMarkdown,
@@ -1749,6 +2165,9 @@ func (l *CollabLoops) report(ctx context.Context, s CollabLoopState, lease strin
 			FallbackBody: fb,
 		})
 		l.svc.Outbox.Flush(ctx)
+		return
+	}
+	if s.Status == "queued" {
 		return
 	}
 	if _, err := l.svc.API().CreateCollabEntry(ctx, s.TopicID, e); err != nil {
@@ -1859,11 +2278,11 @@ func checkLoopDeliverablesWithContract(s CollabLoopState, files []OutcomeFile, c
 }
 
 func (l *CollabLoops) receipt(ctx context.Context, s CollabLoopState, files []OutcomeFile, lease, baseHead string, commitChanged bool) {
-	summary := fmt.Sprintf("第 %d 轮验证通过", s.Attempt)
+	summary := fmt.Sprintf("第 %d 轮（第 %d 次尝试）验证通过", max(1, s.Round), max(1, s.Attempt))
 	if s.ExecutionOutput != "" || len(files) > 0 {
 		summary = outcomeSummary(s.ExecutionOutput, files)
 	}
-	detail := fmt.Sprintf("\n\n第 %d 轮验证通过", s.Attempt)
+	detail := fmt.Sprintf("\n\n第 %d 轮（第 %d 次尝试）验证通过", max(1, s.Round), max(1, s.Attempt))
 	if s.ExecutionOutput != summary {
 		detail = s.ExecutionOutput + detail
 	}

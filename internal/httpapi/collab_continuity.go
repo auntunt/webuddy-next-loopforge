@@ -637,7 +637,11 @@ func (h *collabHandlers) enrichTopicDetail(c *gin.Context, t domain.CollabTopic,
 	}
 	if allSources, sErr := h.repo.ListCollabSources(t.ID); sErr == nil {
 		if sheet, shErr := h.buildUnifiedDeliverySheet(t, entries); shErr == nil {
-			resp["workSummary"] = h.buildCollabWorkSummary(c, t, entries, allSources, sheet)
+			ws := h.buildCollabWorkSummary(c, t, entries, allSources, sheet)
+			resp["workSummary"] = ws
+			if ws.EnvBlock != nil {
+				resp["envBlock"] = ws.EnvBlock
+			}
 		}
 	}
 }
@@ -2128,6 +2132,7 @@ func (h *collabHandlers) dispatchTopic(c *gin.Context) {
 		return
 	}
 	explicitReopen := in.AllowReopen || strings.EqualFold(strings.TrimSpace(in.Intent), "new_round") || strings.EqualFold(strings.TrimSpace(in.Intent), "reopen")
+	isEnvRecheck := strings.EqualFold(strings.TrimSpace(in.Intent), "env_recheck")
 	sourceRef := strings.TrimSpace(in.SourceRef)
 	reqID := strings.TrimSpace(in.RequestID)
 	if reqID == "" {
@@ -2255,6 +2260,29 @@ func (h *collabHandlers) dispatchTopic(c *gin.Context) {
 		if err != nil {
 			return err
 		}
+		if isEnvRecheck {
+			ownerUID := targetDev.OwnerUserID
+			if ownerUID == 0 {
+				ownerUID = fresh.AssigneeUserID
+			}
+			allowedRecheck := !authRequired() || isOwnerOrAdmin ||
+				(ownerUID > 0 && ownerUID == actorUID) ||
+				(fresh.AssigneeUserID > 0 && fresh.AssigneeUserID == actorUID)
+			if !allowedRecheck {
+				return &deliveryError{
+					status:  403,
+					code:    "forbidden",
+					message: "仅执行人、设备主人、项目负责人或管理员可以重新检查本机环境并继续",
+				}
+			}
+			if targetDev.ID != "" && !deviceOnline {
+				return &deliveryError{
+					status:  409,
+					code:    "executor_offline",
+					message: fmt.Sprintf("%s 当前离线，请先恢复在线后再重新检查并继续", formatDeviceLabelCN(nonEmptyStr(targetDev.Name, targetDev.ID))),
+				}
+			}
+		}
 		_, latestTR := latestTakeoverRequest(entries)
 		var openTR *collabTakeoverRequest
 		if latestTR != nil && latestTR.Status == "open" {
@@ -2268,6 +2296,11 @@ func (h *collabHandlers) dispatchTopic(c *gin.Context) {
 				}
 			}
 		}
+		requesterToSharedDuty := openTR != nil &&
+			openTR.RequestedByUserID > 0 &&
+			openTR.RequestedByUserID == actorUID &&
+			targetDev.ID != "" &&
+			targetDev.OwnerUserID == 0
 		curCand, hasCurCand, curCandStage, curCandAccEnv := currentDeliveryCandidateState(entries)
 		resolvedOrAccepted := fresh.Status == "resolved" || isCandidateFullyAccepted(curCand, curCandStage, curCandAccEnv)
 		reopenExtra := ""
@@ -2282,7 +2315,7 @@ func (h *collabHandlers) dispatchTopic(c *gin.Context) {
 					extra:   map[string]any{"alreadyResolved": true, "topic": fresh},
 				}
 			}
-			if openTR != nil && !canActOnTakeover(actorUID, isOwnerOrAdmin, openTR) {
+			if openTR != nil && !canActOnTakeover(actorUID, isOwnerOrAdmin, openTR) && !requesterToSharedDuty {
 				return &deliveryError{
 					status:  403,
 					code:    "takeover_assigned_to_other",
@@ -2361,7 +2394,7 @@ func (h *collabHandlers) dispatchTopic(c *gin.Context) {
 				return nil
 			}
 		} else {
-			if openTR != nil && !canActOnTakeover(actorUID, isOwnerOrAdmin, openTR) {
+			if openTR != nil && !canActOnTakeover(actorUID, isOwnerOrAdmin, openTR) && !requesterToSharedDuty {
 				return &deliveryError{
 					status:  403,
 					code:    "takeover_assigned_to_other",
@@ -2498,7 +2531,7 @@ func (h *collabHandlers) dispatchTopic(c *gin.Context) {
 			updatedTopic = fresh
 			return nil
 		}
-		if fresh.Status != "resolved" && !in.ForceRestart {
+		if fresh.Status != "resolved" && !in.ForceRestart && !isEnvRecheck {
 			openQs := openBlockingQuestionsForRound(entries, fresh.ActiveRound)
 			isWaiting := latestErr == nil && hasLatest && strings.EqualFold(strings.TrimSpace(latest.Status), "waiting_human")
 			hasOpenQ := len(openQs) > 0 && (!hasLatest || (!strings.EqualFold(latest.Status, "cancelled") && !strings.EqualFold(latest.Status, "failed")))
@@ -2573,8 +2606,16 @@ func (h *collabHandlers) dispatchTopic(c *gin.Context) {
 			return bindErr
 		}
 		reuseRound := false
-		if prevRun, pOK, _ := tx.LatestCollabDispatchRun(t.ID); pOK && prevRun.Status == "failed" && fresh.ActiveRound > 0 && prevRun.Round == fresh.ActiveRound && prevRun.LeaseID == "" && prevRun.InstanceID == "" {
-			reuseRound = true
+		if prevRun, pOK, _ := tx.LatestCollabDispatchRun(t.ID); pOK && fresh.ActiveRound > 0 && prevRun.Round == fresh.ActiveRound {
+			if isEnvRecheck || strings.EqualFold(strings.TrimSpace(prevRun.Status), "env_blocked") {
+				reuseRound = true
+			} else if prevRun.Status == "failed" && prevRun.LeaseID == "" && prevRun.InstanceID == "" {
+				reuseRound = true
+			}
+		}
+		if isEnvRecheck {
+			updateEnvBlockEntriesStatus(tx, entries, fresh.ActiveRound, "rechecking")
+			closeEnvBlockingQuestionsForRecheck(tx, entries, fresh.ActiveRound)
 		}
 		if !reuseRound || fresh.ActiveRound <= 0 {
 			fresh.ActiveRound++
@@ -2674,6 +2715,10 @@ func (h *collabHandlers) dispatchTopic(c *gin.Context) {
 		if reopenExtra != "" {
 			metaMap["reopenReason"] = reopenExtra
 		}
+		if isEnvRecheck {
+			metaMap["envRecheck"] = true
+			metaMap["preserveRound"] = true
+		}
 		applyContractMeta(metaMap, frozen.DeliverableContract)
 		meta, _ := json.Marshal(metaMap)
 		cmd = domain.CollabCommand{
@@ -2772,7 +2817,7 @@ func (h *collabHandlers) dispatchTopic(c *gin.Context) {
 	if linkedIssue != nil {
 		linkedIssue.Status = "in_progress"
 	}
-	c.JSON(201, gin.H{
+	resp := gin.H{
 		"ok":                     true,
 		"run":                    run,
 		"command":                cmd,
@@ -2790,7 +2835,11 @@ func (h *collabHandlers) dispatchTopic(c *gin.Context) {
 		"targetDeviceName":       updatedTopic.ExecutorDeviceName,
 		"deviceOnline":           deviceOnline,
 		"notificationConfigured": h.hasNotificationChannel(updatedTopic.ProjectID),
-	})
+	}
+	if isEnvRecheck {
+		resp["envRecheck"] = true
+	}
+	c.JSON(201, resp)
 }
 
 // POST /api/collab/topics/:id/follow-up
@@ -4573,6 +4622,11 @@ type loopEventInput struct {
 	Detail                 string                    `json:"detail"`
 	Error                  string                    `json:"error"`
 	Reason                 string                    `json:"reason"`
+	FailureKind            string                    `json:"failureKind"`
+	ErrorClass             string                    `json:"errorClass"`
+	Diagnostic             string                    `json:"diagnostic"`
+	ExecutionStage         string                    `json:"executionStage"`
+	ModelInvoked           *bool                     `json:"modelInvoked"`
 	QuestionID             string                    `json:"questionId"`
 	Question               string                    `json:"question"`
 	Options                []string                  `json:"options"`
@@ -5715,8 +5769,87 @@ func (h *collabHandlers) ingestLoopEvent(c *gin.Context) {
 			}
 		}
 
-		// Blocking question -> structured CollabBlockingQuestion entry.
-		if in.Question != "" && (in.Kind == "question" || normStatus == "waiting_human") && normStatus != "cancelled" {
+		envBlockedEvt := isStrictEnvBlockedLoopEvent(in, normStatus)
+		if envBlockedEvt {
+			normStatus = "env_blocked"
+			verdict = "env_blocked"
+		}
+		if normStatus == "running" || (in.Kind == "outcome" && normStatus != "failed" && normStatus != "cancelled") || normStatus == "cancelled" {
+			updateEnvBlockEntriesStatus(tx, entries, round, "resolved")
+		}
+		// Environment / CLI init failure -> route strictly to executor/device owner (NEVER business initiator!).
+		if envBlockedEvt {
+			ownerUID, ownerName, devLabel := h.resolveEnvBlockOwner(tx, fresh, nonEmptyStr(in.DeviceID, fresh.ExecutorDeviceID), in.DeviceName)
+			summaryText := nonEmptyStr(strings.TrimSpace(in.Summary), nonEmptyStr(strings.TrimSpace(in.Error), "执行环境初始化失败，请检查本机环境后重新检查并继续"))
+			diagText := nonEmptyStr(strings.TrimSpace(in.Diagnostic), strings.TrimSpace(in.Error))
+			run.Status = "env_blocked"
+			run.Verdict = "env_blocked"
+			run.Summary = summaryText
+			run.LastError = summaryText
+			if !entryExists {
+				blk := CollabEnvBlock{
+					EventID:     in.EventID,
+					RunID:       in.RunID,
+					Round:       round,
+					Attempt:     in.Attempt,
+					Reason:      nonEmptyStr(strings.TrimSpace(in.Reason), "env_blocked"),
+					ErrorClass:  strings.TrimSpace(in.ErrorClass),
+					Summary:     summaryText,
+					Diagnostic:  diagText,
+					DeviceID:    nonEmptyStr(in.DeviceID, fresh.ExecutorDeviceID),
+					DeviceName:  devLabel,
+					Tool:        nonEmptyStr(in.Tool, fresh.ExecutorTool),
+					OwnerUserID: ownerUID,
+					OwnerName:   ownerName,
+					Status:      "open",
+					CreatedAt:   time.Now().UTC().Format(time.RFC3339),
+				}
+				metaObj := map[string]any{
+					"kind":        "env_blocked",
+					"eventId":     blk.EventID,
+					"runId":       blk.RunID,
+					"round":       blk.Round,
+					"attempt":     blk.Attempt,
+					"reason":      blk.Reason,
+					"errorClass":  blk.ErrorClass,
+					"summary":     blk.Summary,
+					"diagnostic":  blk.Diagnostic,
+					"deviceId":    blk.DeviceID,
+					"deviceName":  blk.DeviceName,
+					"tool":        blk.Tool,
+					"ownerUserId": blk.OwnerUserID,
+					"ownerName":   blk.OwnerName,
+					"status":      blk.Status,
+					"createdAt":   blk.CreatedAt,
+				}
+				rawMeta, _ := json.Marshal(metaObj)
+				body := summaryText
+				if diagText != "" {
+					body += "\n\n```\n" + diagText + "\n```"
+				}
+				if _, err := tx.CreateCollabEntry(domain.CollabEntry{
+					ID:           "ce_" + uuid.NewString(),
+					TopicID:      t.ID,
+					Kind:         "orchestrator_note",
+					AuthorKind:   "system",
+					AuthorName:   "执行环境诊断",
+					AgentName:    nonEmptyStr(in.Tool, fresh.ExecutorTool),
+					Summary:      summaryText,
+					BodyMarkdown: body,
+					MetaJSON:     string(rawMeta),
+					Items:        []domain.CollabAuditItem{},
+				}); err != nil {
+					return err
+				}
+			}
+			notifyKey = "env:" + in.EventID
+			notifyType = "env_blocked"
+			notifyMsg = fmt.Sprintf("【执行环境受阻】%s — %s（请 %s 检查并恢复后继续）", fresh.Title, summaryText, nonEmptyStr(ownerName, "执行负责人"))
+			nextIssueStatus = "blocked"
+		}
+
+		// Blocking question -> structured CollabBlockingQuestion entry (skipped for strict env_blocked events).
+		if !envBlockedEvt && in.Question != "" && (in.Kind == "question" || normStatus == "waiting_human") && normStatus != "cancelled" {
 			qid := nonEmptyStr(strings.TrimSpace(in.QuestionID), "q_"+in.EventID)
 			promptText := strings.TrimSpace(in.Question)
 			qExists := false
@@ -5738,6 +5871,18 @@ func (h *collabHandlers) ingestLoopEvent(c *gin.Context) {
 			}
 			if !qExists {
 				qAssignee := nonEmptyStr(strings.TrimSpace(in.Assignee), nonEmptyStr(fresh.UpdatedBy, fresh.CreatedBy))
+				qAssigneeUID := lookupUserIDByNameIn(tx, qAssignee)
+				var allowedUIDs []int64
+				if isEnvBlockedReason(in.Reason) || strings.EqualFold(strings.TrimSpace(in.FailureKind), "env_blocked") {
+					ownerUID, ownerName, _ := h.resolveEnvBlockOwner(tx, fresh, nonEmptyStr(in.DeviceID, fresh.ExecutorDeviceID), in.DeviceName)
+					if ownerName != "" {
+						qAssignee = ownerName
+					}
+					if ownerUID > 0 {
+						qAssigneeUID = ownerUID
+						allowedUIDs = []int64{ownerUID}
+					}
+				}
 				q := domain.CollabBlockingQuestion{
 					EventID:        in.EventID,
 					QuestionID:     qid,
@@ -5749,7 +5894,8 @@ func (h *collabHandlers) ingestLoopEvent(c *gin.Context) {
 					Options:        in.Options,
 					Impact:         strings.TrimSpace(in.Impact),
 					Assignee:       qAssignee,
-					AssigneeUserID: lookupUserIDByNameIn(tx, qAssignee),
+					AssigneeUserID: qAssigneeUID,
+					AllowedUserIDs: allowedUIDs,
 					Status:         "open",
 				}
 				raw, _ := json.Marshal(q)
@@ -7224,6 +7370,7 @@ func (h *collabHandlers) inbox(c *gin.Context) {
 		Scope                  string                       `json:"scope,omitempty"` // mine | team
 		AllowedActions         []string                     `json:"allowedActions,omitempty"`
 		ExecutionTarget        *CollabExecutionTargetView   `json:"executionTarget,omitempty"`
+		EnvBlock               *CollabEnvBlock              `json:"envBlock,omitempty"`
 		Artifact               *CollabArtifactView          `json:"artifact,omitempty"`
 		Artifacts              []CollabArtifactView         `json:"artifacts,omitempty"`
 		Versions               []CollabCandidateVersionView `json:"versions,omitempty"`
@@ -7248,6 +7395,7 @@ func (h *collabHandlers) inbox(c *gin.Context) {
 		"takeoverRequested":  0,
 		"stopUnconfirmed":    0,
 		"executorOffline":    0,
+		"envBlocked":         0,
 		"failed":             0,
 		"needsReverify":      0,
 		"totalNeedsAction":   0,
@@ -7279,6 +7427,8 @@ func (h *collabHandlers) inbox(c *gin.Context) {
 			summary["stopUnconfirmed"]++
 		case "executor_offline":
 			summary["executorOffline"]++
+		case "env_blocked":
+			summary["envBlocked"]++
 		case "failed":
 			summary["failed"]++
 		case "needs_reverify":
@@ -7328,6 +7478,7 @@ func (h *collabHandlers) inbox(c *gin.Context) {
 			item.NextActorUserID = ws.NextActorUserID
 			item.AllowedActions = ws.AllowedActions
 			item.ExecutionTarget = ws.ExecutionTarget
+			item.EnvBlock = ws.EnvBlock
 			item.Artifact = ws.Artifact
 			item.Artifacts = ws.Artifacts
 			item.Versions = ws.Versions
@@ -7455,6 +7606,19 @@ func (h *collabHandlers) inbox(c *gin.Context) {
 			base.AssigneeName = nonEmptyStr(latest.CreatedBy, ownerName)
 			base.ForMe = canWrite && (isOwnerOrAdmin || matchesActor(0, latest.CreatedBy) || matchesActor(0, t.CreatedBy))
 			addNeeds(base)
+		case ws.State == "env_blocked":
+			base.Category = "env_blocked"
+			base.Headline = ws.Headline
+			base.PrimaryAction = ws.PrimaryAction
+			base.AssigneeName = ws.NextActor
+			base.AssigneeUserID = ws.NextActorUserID
+			base.ForMe = ws.ForMe
+			base.EnvBlock = ws.EnvBlock
+			if base.ForMe {
+				addNeeds(base)
+			} else {
+				running = append(running, base)
+			}
 		case openQ != nil:
 			base.Category = "needs_reply"
 			base.Headline = openQ.Prompt
@@ -7795,6 +7959,8 @@ func (h *collabHandlers) topicsBySource(c *gin.Context) {
 			stageLabel = fmt.Sprintf("等 %s 接手", nonEmptyStr(openTR.AssigneeName, "同事"))
 		case hasPendingCmd || (hasRun && isActiveCollabRun(latest.Status)):
 			stage, stageLabel = "running", "处理中"
+		case hasRun && latest.Status == "env_blocked":
+			stage, stageLabel = "env_blocked", "执行环境受阻"
 		case hasRun && latest.Status == "failed":
 			stage, stageLabel = "failed", "处理失败"
 		}
@@ -7826,4 +7992,155 @@ func (h *collabHandlers) topicsBySource(c *gin.Context) {
 		items = append(items, item)
 	}
 	c.JSON(200, gin.H{"ok": true, "items": items})
+}
+
+func isEnvBlockedReason(reason string) bool {
+	switch strings.ToLower(strings.TrimSpace(reason)) {
+	case "env_blocked", "tool_init_failed", "missing_tool", "missing_verify_tool",
+		"readonly_filesystem", "state_db_unwritable", "permission_denied", "cli_unconfigured",
+		"worktree_branch_mismatch", "worktree_identity_mismatch", "worktree_origin_mismatch",
+		"worktree_local_only", "worktree_handoff_mismatch", "worktree_history_changed":
+		return true
+	}
+	return false
+}
+
+func isStrictEnvBlockedLoopEvent(in loopEventInput, normStatus string) bool {
+	if strings.EqualFold(strings.TrimSpace(in.Kind), "env_blocked") || normStatus == "env_blocked" {
+		return true
+	}
+	fk := strings.ToLower(strings.TrimSpace(in.FailureKind))
+	if (fk == "env_blocked" || fk == "tool_init_failed") && strings.TrimSpace(in.Question) == "" {
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(in.Reason)) {
+	case "env_blocked", "tool_init_failed", "readonly_filesystem", "state_db_unwritable", "permission_denied", "cli_unconfigured":
+		return true
+	case "missing_tool", "missing_verify_tool":
+		return strings.TrimSpace(in.Question) == ""
+	}
+	return false
+}
+
+func (h *collabHandlers) resolveEnvBlockOwner(tx *repo.Store, fresh domain.CollabTopic, devID, fallbackDevName string) (ownerUID int64, ownerName, devName string) {
+	devName = strings.TrimSpace(nonEmptyStr(fallbackDevName, fresh.ExecutorDeviceName))
+	if devID != "" && tx != nil {
+		if dev, found, err := tx.GetCollabDevice(devID); err == nil && found {
+			devName = nonEmptyStr(devName, dev.Name)
+			if dev.OwnerUserID > 0 {
+				ownerUID = dev.OwnerUserID
+				ownerName = strings.TrimSpace(dev.OwnerName)
+				if ownerName == "" {
+					if u, ok := tx.User(dev.OwnerUserID); ok {
+						ownerName = nonEmptyStr(strings.TrimSpace(u.ChineseName), strings.TrimSpace(u.LoginName))
+					}
+				}
+			}
+		}
+	}
+	if ownerUID == 0 && fresh.AssigneeUserID > 0 {
+		ownerUID = fresh.AssigneeUserID
+		ownerName = nonEmptyStr(ownerName, strings.TrimSpace(fresh.AssigneeName))
+		if ownerName == "" && tx != nil {
+			if u, ok := tx.User(fresh.AssigneeUserID); ok {
+				ownerName = nonEmptyStr(strings.TrimSpace(u.ChineseName), strings.TrimSpace(u.LoginName))
+			}
+		}
+	}
+	if ownerName == "" && strings.TrimSpace(fresh.AssigneeName) != "" {
+		ownerName = strings.TrimSpace(fresh.AssigneeName)
+	}
+	if ownerUID == 0 && fresh.ProjectID != "" && tx != nil {
+		if proj, ok := tx.Project(fresh.ProjectID); ok && proj.OwnerID > 0 {
+			ownerUID = proj.OwnerID
+			if u, uOK := tx.User(proj.OwnerID); uOK {
+				ownerName = nonEmptyStr(ownerName, nonEmptyStr(strings.TrimSpace(u.ChineseName), strings.TrimSpace(u.LoginName)))
+			}
+		}
+	}
+	return ownerUID, ownerName, devName
+}
+
+func extractLatestEnvBlock(entries []domain.CollabEntry, activeRound int) *CollabEnvBlock {
+	for i := len(entries) - 1; i >= 0; i-- {
+		e := entries[i]
+		if e.Kind != "orchestrator_note" || !strings.Contains(e.MetaJSON, `"kind":"env_blocked"`) {
+			continue
+		}
+		var blk CollabEnvBlock
+		if json.Unmarshal([]byte(e.MetaJSON), &blk) != nil {
+			continue
+		}
+		if blk.Round > 0 && activeRound > 0 && blk.Round < activeRound {
+			continue
+		}
+		if blk.Status == "resolved" {
+			return nil
+		}
+		if blk.Status == "" {
+			blk.Status = "open"
+		}
+		return &blk
+	}
+	return nil
+}
+
+func updateEnvBlockEntriesStatus(tx *repo.Store, entries []domain.CollabEntry, round int, nextStatus string) {
+	if tx == nil {
+		return
+	}
+	nowRFC := time.Now().UTC().Format(time.RFC3339)
+	for i := range entries {
+		e := entries[i]
+		if e.Kind != "orchestrator_note" || !strings.Contains(e.MetaJSON, `"kind":"env_blocked"`) {
+			continue
+		}
+		var rawMap map[string]any
+		if json.Unmarshal([]byte(e.MetaJSON), &rawMap) != nil {
+			continue
+		}
+		st, _ := rawMap["status"].(string)
+		if st == "resolved" || st == nextStatus {
+			continue
+		}
+		if rVal, ok := rawMap["round"].(float64); ok && round > 0 && int(rVal) > round {
+			continue
+		}
+		rawMap["status"] = nextStatus
+		if nextStatus == "resolved" {
+			rawMap["resolvedAt"] = nowRFC
+		}
+		if encoded, err := json.Marshal(rawMap); err == nil {
+			e.MetaJSON = string(encoded)
+			_, _ = tx.UpdateCollabEntry(e)
+		}
+	}
+}
+
+func closeEnvBlockingQuestionsForRecheck(tx *repo.Store, entries []domain.CollabEntry, round int) {
+	if tx == nil {
+		return
+	}
+	for i := range entries {
+		e := entries[i]
+		if e.Stance != "question" || strings.TrimSpace(e.MetaJSON) == "" {
+			continue
+		}
+		var q domain.CollabBlockingQuestion
+		if json.Unmarshal([]byte(e.MetaJSON), &q) != nil {
+			continue
+		}
+		if q.Status != "open" || !isEnvBlockedReason(q.Reason) {
+			continue
+		}
+		if round > 0 && q.Round > 0 && q.Round > round {
+			continue
+		}
+		q.Status = "resolved"
+		q.AppliedAt = time.Now().UTC().Format(time.RFC3339)
+		if encoded, err := json.Marshal(q); err == nil {
+			e.MetaJSON = string(encoded)
+			_, _ = tx.UpdateCollabEntry(e)
+		}
+	}
 }

@@ -33,7 +33,14 @@ import {
 } from './canvas';
 import { isExecutableCliAgent } from './localAgents';
 import { quickTitle, sendCommandDraft } from './sendCommandDraft';
-import { claimAndDispatchTeamTopic } from './unifiedTakeover';
+import {
+  buildWorkRequestPayload,
+  claimAndDispatchTeamTopic,
+  formatDispatchStatusMessage,
+  recheckCollabTopicEnv,
+  resolveDispatchPlan,
+  type DispatchIntentMode,
+} from './unifiedTakeover';
 import {
   ModelUnavailable,
   StartedWithWarning,
@@ -569,10 +576,18 @@ export function useStudioCanvas(
     await createTopic(draft, progress, kind).finally(() => setPending(''));
   }
 
+  function resolveMemberName(pid: string, userId?: number): string {
+    if (!userId) return '';
+    const list = membersByProject[pid] ?? Object.values(membersByProject).flat();
+    const found = list.find((m) => m.userId === userId);
+    return found ? (found.displayName || found.chineseName || found.loginName || '') : '';
+  }
+
   async function createTopic(
     draft: CommandDraft,
     progress: (draft: CommandDraft) => void,
     kind = '',
+    dispatchMode?: DispatchIntentMode,
   ) {
     if (draft.files.some((f) => f.size > 200 * 1024 * 1024)) {
       throw new Error('每个附件最大 200 MB，原文件未作处理。');
@@ -617,23 +632,29 @@ export function useStudioCanvas(
         !id &&
           !widget &&
           draft.projectId &&
-          (draft.assigneeUserId || draft.reviewerUserId || draft.signerUserId),
+          (draft.assigneeUserId ||
+            draft.reviewerUserId ||
+            draft.signerUserId ||
+            dispatchMode === 'auto_duty' ||
+            dispatchMode === 'team_open' ||
+            dispatchMode === 'assignee'),
       );
       if (!id) {
         if (hasRoles) {
-          const wr = await api.createWorkRequest(base, {
-            requestId: randomUUID(),
-            projectId: draft.projectId,
-            ...(draft.repositoryId ? { repositoryId: draft.repositoryId } : {}),
-            ...(draft.baseBranch ? { baseBranch: draft.baseBranch } : {}),
-            title,
-            description: docMarkdown,
-            ...(draft.acceptanceCriteria ? { acceptanceCriteria: draft.acceptanceCriteria } : {}),
-            ...(draft.assigneeUserId ? { assigneeUserId: draft.assigneeUserId } : {}),
-            ...(draft.reviewerUserId ? { reviewerUserId: draft.reviewerUserId } : {}),
-            ...(draft.signerUserId ? { signerUserId: draft.signerUserId } : {}),
-            openToTeam: true,
-          });
+          const effectiveMode: DispatchIntentMode =
+            dispatchMode ?? (draft.assigneeUserId ? 'assignee' : 'team_open');
+          const payload = buildWorkRequestPayload(
+            {
+              ...draft,
+              title,
+              text: docMarkdown,
+            },
+            {
+              mode: effectiveMode,
+              fallbackRequestId: randomUUID(),
+            },
+          );
+          const wr = await api.createWorkRequest(base, payload);
           const tid = wr.topic?.id || wr.workSummary?.topicId;
           if (!tid) throw new Error('未能创建协作任务');
           id = tid;
@@ -895,43 +916,91 @@ export function useStudioCanvas(
     opts?.onCompanionRefresh?.();
     setDetailId(topic.id);
     if (result.alreadyActive) {
-      notify('当前已有进行中的执行轮次；新决议将在下一安全阶段采纳');
+      notify(
+        formatDispatchStatusMessage({
+          mode: result.mode,
+          alreadyActive: true,
+          deviceOnline: result.deviceOnline,
+          deviceLabel: dest.label,
+          awaitingActor: topic.assigneeName || dest.label,
+        }),
+      );
       return 'handoff-recorded';
     }
-    if (result.mode === 'accepted_takeover') {
-      notify(
-        result.deviceOnline
-          ? `已认领并交给 ${dest.label} 开始执行`
-          : `已认领任务。${dest.label}恢复后自动继续`,
-      );
-      return isLocalTarget ? 'started' : 'handoff-recorded';
-    }
     notify(
-      result.deviceOnline
-        ? isLocalTarget
-          ? `已通过统一任务流启动本机 ${dest.label}`
-          : `任务已派发至 ${dest.label}（等待接收）`
-        : `任务已保存。${dest.label}恢复后继续，无需再次提交`,
+      formatDispatchStatusMessage({
+        mode: result.mode,
+        alreadyActive: false,
+        deviceOnline: result.deviceOnline,
+        deviceLabel: dest.label,
+        awaitingActor: topic.assigneeName || dest.label,
+      }),
     );
     return isLocalTarget ? 'started' : 'handoff-recorded';
   }
 
+  async function recheckTopicEnv(
+    topic: CollabTopic,
+    targetOpts?: { deviceId?: string; tool?: string },
+  ) {
+    const res = await recheckCollabTopicEnv({
+      base,
+      topic,
+      deviceId: targetOpts?.deviceId || topic.executorDeviceId || undefined,
+      tool: targetOpts?.tool || topic.executorTool || undefined,
+      requestId: randomUUID(),
+      api,
+    });
+    await data.refresh(topic.id).catch(() => {});
+    opts?.onCompanionRefresh?.();
+    notify(
+      res.message ||
+        (res.deviceOnline
+          ? '已触发执行环境重新检查，恢复后将续跑原任务一次'
+          : '执行设备暂离线，上线后请重新检查'),
+    );
+    return res;
+  }
+
   async function send(draft: CommandDraft, progress: (next: CommandDraft) => void) {
-    if (draft.intent === 'team') {
-      await createTopic(draft, progress);
+    const tid = draft.projectId;
+    const hasLocalWorkspace = Boolean(
+      resolveProject(tid)?.workspaceRoot || (tid && assignedFor(tid)?.localPath),
+    );
+    const plan = resolveDispatchPlan({
+      intent: draft.intent,
+      projectId: tid,
+      text: draft.text,
+      title: draft.title,
+      target: draft.target,
+      assigneeUserId: draft.assigneeUserId,
+      assigneeName: resolveMemberName(tid, draft.assigneeUserId),
+      reviewerUserId: draft.reviewerUserId,
+      signerUserId: draft.signerUserId,
+      currentUserId: remoteHub?.user?.id,
+      selectedDevice: device,
+      devices,
+      hasLocalWorkspace,
+      offline,
+    });
+
+    if (plan.blockedReason) {
+      throw new Error(plan.blockedReason);
+    }
+
+    const topic = await createTopic(draft, progress, '', plan.mode);
+    if (!plan.shouldDispatchToDevice || !plan.targetDevice) {
+      if (plan.isDispatched) {
+        setDetailId(topic.id);
+        notify(plan.statusNotice);
+      }
       return;
     }
-    if (offline || device.status === 'offline') throw new Error('请先连接可用的 AI');
-    const tid = draft.projectId;
-    if (device.role === 'local') {
-      if (!resolveProject(tid)?.workspaceRoot && !(tid && assignedFor(tid)?.localPath)) {
-        throw new Error('请先选择已关联本机目录的项目');
-      }
-    }
-    const topic = await createTopic(draft, progress);
+
     try {
-      if ((await dispatch(topic, device.id, false, draft.text)) !== 'started') {
-        throw new Error('设备未启动');
+      const dispatchRes = await dispatch(topic, plan.targetDevice.id, false, draft.text);
+      if (dispatchRes !== 'started' && dispatchRes !== 'handoff-recorded') {
+        throw new Error('执行端暂未就绪');
       }
       setDetailId(topic.id);
     } catch (error) {
@@ -939,10 +1008,20 @@ export function useStudioCanvas(
         notify(error.message);
         return;
       }
+      if (plan.mode === 'auto_duty') {
+        // Keep the work request intact and clearly report who is awaited; never fail creation or falsely claim started.
+        setDetailId(topic.id);
+        notify(
+          `任务已保存，暂未派发至值守设备（${
+            error instanceof Error ? error.message : String(error)
+          }），等待 ${plan.awaitingActorLabel} 接手`,
+        );
+        return;
+      }
       throw new Error(
-        '任务已保存，AI 启动失败：' +
+        '任务已保存，执行派发失败：' +
           (error instanceof Error ? error.message : String(error)) +
-          '。点击开始做重试',
+          '。可重试或改派给同事执行',
       );
     }
   }
@@ -996,6 +1075,7 @@ export function useStudioCanvas(
     create,
     send,
     dispatch,
+    recheckTopicEnv,
     bindings,
     setBindings,
     resolveTopicProject,

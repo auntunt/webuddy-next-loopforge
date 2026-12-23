@@ -327,3 +327,105 @@ test('WExam P1 (4f4c1a59 cold/coldme2): initial desktop startup seeing recentFin
   assert.equal(trSteady.shouldRefreshRemote, false);
   assert.deepEqual(trSteady.coldRecentTopicIds, []);
 });
+
+test('P0-3 / Unstarted clarity: brand-new unstarted task, env_blocked, waiting_human, or non-delivery outbox drain NEVER shows 「任务已结束，正在同步交付」', () => {
+  // 1) Companion with authoritative recentFinishedLoops=[] drains an outbox ack/env_blocked event (pendingSyncCount 1 -> 0):
+  //    Must refresh remote state, but deliveryFinished MUST be false!
+  const outboxPending = snapshotLocalSyncState(
+    [],
+    { activeLoops: 0, waitingLoops: 0, pendingSyncCount: 1, recentFinishedLoops: [] },
+    true,
+  );
+  const outboxDrained = snapshotLocalSyncState(
+    [],
+    { activeLoops: 0, waitingLoops: 0, pendingSyncCount: 0, recentFinishedLoops: [] },
+    true,
+  );
+  const trDrain = detectLocalSyncTransition(outboxPending, outboxDrained);
+  assert.equal(trDrain.shouldRefreshRemote, true);
+  assert.equal(trDrain.deliveryFinished, false, 'non-delivery outbox drain must NOT trigger delivery syncing cue');
+
+  // 2) Active loop transitions to env_blocked (leaves ListPending, NOT in recentFinishedLoops):
+  //    Must refresh remote immediately (loop_changed), but deliveryFinished MUST be false!
+  const runningLoop = snapshotLocalSyncState(
+    [{ id: 'lp_env_1', topicId: 'ct_env_1', status: 'running', round: 1, updatedAt: '2026-12-23T09:00:00Z' }],
+    { activeLoops: 1, waitingLoops: 0, pendingSyncCount: 0, recentFinishedLoops: [] },
+    true,
+  );
+  const envBlockedAfter = snapshotLocalSyncState(
+    [],
+    { activeLoops: 0, waitingLoops: 0, pendingSyncCount: 0, recentFinishedLoops: [] },
+    true,
+  );
+  const trEnvBlocked = detectLocalSyncTransition(runningLoop, envBlockedAfter);
+  assert.equal(trEnvBlocked.shouldRefreshRemote, true);
+  assert.equal(trEnvBlocked.deliveryFinished, false, 'loop exiting to env_blocked/failed/cancelled must NOT claim task finished');
+  assert.deepEqual(trEnvBlocked.finishedTopicIds, []);
+
+  // 3) waiting_human loop disappearing (even without recentFinishedLoops field) MUST NOT trigger deliveryFinished!
+  const waitingLoop = snapshotLocalSyncState(
+    [{ id: 'lp_w1', topicId: 'ct_wait_1', status: 'waiting_human', round: 1, questionId: 'q_1', updatedAt: '2026-12-23T09:00:00Z' }],
+    { activeLoops: 0, waitingLoops: 1, pendingSyncCount: 0 },
+    true,
+  );
+  const afterCancelWait = snapshotLocalSyncState(
+    [],
+    { activeLoops: 0, waitingLoops: 0, pendingSyncCount: 0 },
+    true,
+  );
+  const trCancelWait = detectLocalSyncTransition(waitingLoop, afterCancelWait);
+  assert.equal(trCancelWait.deliveryFinished, false, 'vanishing waiting_human loop must NOT trigger deliveryFinished');
+
+  // 4) Non-delivery status (env_blocked / failed / round 0) accidentally present in recentFinishedLoops is ignored!
+  const badWatermark = snapshotLocalSyncState(
+    [],
+    {
+      activeLoops: 0,
+      waitingLoops: 0,
+      pendingSyncCount: 0,
+      recentFinishedLoops: [
+        { topicId: 'ct_env_bad', loopId: 'lp_b1', round: 1, status: 'env_blocked', finishedAt: '2026-12-23T09:01:00Z' },
+        { topicId: 'ct_unstarted', loopId: 'lp_b2', round: 0, status: 'review', finishedAt: '2026-12-23T09:01:00Z' },
+      ],
+    },
+    true,
+  );
+  const trBad = detectLocalSyncTransition(null, badWatermark);
+  assert.deepEqual(trBad.coldRecentTopicIds, [], 'env_blocked or round-0 entries must never enroll as finished deliveries');
+
+  // 5) findUnconfirmedRecentFinishedTopics MUST skip brand-new unstarted / waiting_takeover / env_blocked topics!
+  const remoteUnstarted = {
+    serverUrl: 'http://127.0.0.1:8080',
+    reachable: true,
+    authOk: true,
+    issues: [
+      { id: 'i_todo', projectId: 'p1', number: 1, title: '全新未开工', status: 'todo', priority: 'medium', collabTopicId: 'ct_new_1' },
+      { id: 'i_blk', projectId: 'p1', number: 2, title: '环境受阻', status: 'blocked', priority: 'medium', collabTopicId: 'ct_blk_1' },
+    ],
+    reviews: [],
+    runs: [],
+  };
+  const unconfirmed = findUnconfirmedRecentFinishedTopics(
+    ['ct_new_1', 'ct_blk_1'],
+    remoteUnstarted,
+    [
+      { id: 'ct_new_1', status: 'active', activeRound: 0, workSummary: { state: 'waiting_takeover' } },
+      { id: 'ct_blk_1', status: 'active', activeRound: 1, workSummary: { state: 'env_blocked' } },
+    ],
+    { ct_blk_1: 1 },
+  );
+  assert.deepEqual(unconfirmed, [], 'unstarted waiting_takeover and env_blocked topics must never keep delivery-syncing banner alive');
+
+  // 6) deriveDeskHomeSyncView suppresses 「任务已结束，正在同步交付」 when unstarted tasks exist without confirmed finished topics!
+  const unstartedHome = deriveDeskHomeSyncView({
+    syncingDelivery: true,
+    pendingCount: 0,
+    hasLocalTasks: false,
+    offline: false,
+    remoteStale: false,
+    unstartedTaskCount: 1,
+    hasConfirmedFinishedTopics: false,
+  });
+  assert.equal(unstartedHome.showDeliverySyncing, false, 'brand-new unstarted task on DeskHome must NEVER show 任务已结束，正在同步交付');
+  assert.equal(unstartedHome.subtitle, '');
+});
