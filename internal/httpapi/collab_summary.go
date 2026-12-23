@@ -930,6 +930,11 @@ func (h *collabHandlers) buildCollabWorkSummary(
 		} else {
 			execTarget.DispatchStageLabel = "已派发"
 		}
+	case hasRun && latestRun.Status == "waiting_human":
+		execTarget.ToolInitialized = true
+		execTarget.ModelRunning = false
+		execTarget.DispatchStage = "waiting_human"
+		execTarget.DispatchStageLabel = "待确认"
 	default:
 		execTarget.ToolInitialized = false
 		execTarget.ModelRunning = false
