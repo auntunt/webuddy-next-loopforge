@@ -449,3 +449,107 @@ func TestAutoFreezeAndLocalTakeoverEndpoint_EndToEndAndNegativeControl(t *testin
 		t.Fatalf("local-freeze endpoint failed: code=%d body=%s", lfW.Code, lfW.Body.String())
 	}
 }
+
+func TestTakeoverVerifyExecutionAuthority_AllowsVerifiedTakeoverBranchAndRejectsDrift(t *testing.T) {
+	ctx := context.Background()
+	topicBaseBranch := "vnet"
+
+	mockSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet && r.URL.Path == "/api/collab/topics/topic-auth" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"topic": map[string]any{
+					"id":               "topic-auth",
+					"projectId":        "proj-wexam",
+					"repositoryId":     "repo-wexam",
+					"baseBranch":       topicBaseBranch,
+					"status":           "active",
+					"executorDeviceId": "dev-linxi-e2e",
+					"activeRound":      2,
+				},
+			})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer mockSrv.Close()
+
+	svc := newTestCompanionService(t, "dev-linxi-e2e")
+	cfg := svc.Config()
+	cfg.ServerURL = mockSrv.URL
+	cfg.APIToken = "linxi-test-token"
+	cfg.DeviceID = "dev-linxi-e2e"
+	if err := svc.UpdateConfig(cfg); err != nil {
+		t.Fatalf("UpdateConfig: %v", err)
+	}
+
+	takeoverBranch := "webuddy/takeover-dc_13ae759a-1766489000"
+	wtDir := filepath.Join(t.TempDir(), "wt-takeover")
+	if err := os.MkdirAll(wtDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	svc.Worktrees.mu.Lock()
+	svc.Worktrees.entries["wt-takeover-v1"] = WorktreeEntry{
+		ID:         "wt-takeover-v1",
+		ProjectID:  "proj-wexam",
+		RepoID:     "repo-wexam",
+		TicketID:   "topic-auth",
+		Branch:     takeoverBranch,
+		BaseBranch: "vnet",
+		Path:       wtDir,
+	}
+	svc.Worktrees.entries["wt-other-topic"] = WorktreeEntry{
+		ID:         "wt-other-topic",
+		ProjectID:  "proj-wexam",
+		RepoID:     "repo-wexam",
+		TicketID:   "topic-other",
+		Branch:     takeoverBranch,
+		BaseBranch: "vnet",
+		Path:       wtDir,
+	}
+	svc.Worktrees.mu.Unlock()
+
+	baseState := CollabLoopState{
+		ID:             "loop-v2",
+		TopicID:        "topic-auth",
+		RepositoryID:   "repo-wexam",
+		WorktreeID:     "wt-takeover-v1",
+		WorkspacePath:  wtDir,
+		ExpectedBranch: takeoverBranch,
+		CommandID:      "cmd-v2",
+		DeviceID:       "dev-linxi-e2e",
+		Round:          2,
+		Status:         "queued",
+	}
+
+	loops := svc.Loops
+	if loops == nil {
+		loops = newCollabLoops(svc)
+	}
+
+	// 1. Positive: verified takeover worktree on webuddy/takeover-* targeting vnet MUST be allowed.
+	if auth, reason := loops.verifyExecutionAuthority(ctx, baseState); auth != authorityAllow {
+		t.Fatalf("expected authorityAllow for verified takeover worktree targeting vnet, got auth=%v reason=%q", auth, reason)
+	}
+
+	// 2. Negative: topic baseBranch changed from vnet to main -> MUST revoke authority.
+	topicBaseBranch = "main"
+	if auth, reason := loops.verifyExecutionAuthority(ctx, baseState); auth != authorityRevoked || !strings.Contains(reason, "议题目标分支已变更为 main") {
+		t.Fatalf("expected authorityRevoked when topic baseBranch changed to main, got auth=%v reason=%q", auth, reason)
+	}
+	topicBaseBranch = "vnet"
+
+	// 3. Negative: unrelated branch (not webuddy/takeover-*) -> MUST revoke authority.
+	unrelated := baseState
+	unrelated.ExpectedBranch = "feat/unrelated"
+	if auth, reason := loops.verifyExecutionAuthority(ctx, unrelated); auth != authorityRevoked {
+		t.Fatalf("expected authorityRevoked for unrelated branch, got auth=%v reason=%q", auth, reason)
+	}
+
+	// 4. Negative: takeover worktree belongs to another topic -> MUST revoke authority.
+	wrongTopic := baseState
+	wrongTopic.WorktreeID = "wt-other-topic"
+	if auth, reason := loops.verifyExecutionAuthority(ctx, wrongTopic); auth != authorityRevoked {
+		t.Fatalf("expected authorityRevoked when takeover worktree belongs to another topic, got auth=%v reason=%q", auth, reason)
+	}
+}

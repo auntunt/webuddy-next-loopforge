@@ -29,12 +29,14 @@ import (
 var hexSHARe = regexp.MustCompile(`^[0-9a-fA-F]{40,64}$`)
 
 type storedTakeoverSnapshot struct {
-	Manifest            domain.CandidateFreezeManifest `json:"manifest"`
-	SnapshotArchivePath string                         `json:"snapshotArchivePath,omitempty"`
-	GitBundlePath       string                         `json:"gitBundlePath,omitempty"`
-	BaselinePatchPath   string                         `json:"baselinePatchPath,omitempty"`
+	Manifest            domain.CandidateFreezeManifest    `json:"manifest"`
+	SnapshotArchivePath string                            `json:"snapshotArchivePath,omitempty"`
+	GitBundlePath       string                            `json:"gitBundlePath,omitempty"`
+	BaselinePatchPath   string                            `json:"baselinePatchPath,omitempty"`
 	PRStatus            *domain.CandidatePRDeliveryStatus `json:"prStatus,omitempty"`
-	UpdatedAt           time.Time                      `json:"updatedAt"`
+	VerifiedTakeover    bool                              `json:"verifiedTakeover,omitempty"`
+	LastVerifiedAt      *time.Time                        `json:"lastVerifiedAt,omitempty"`
+	UpdatedAt           time.Time                         `json:"updatedAt"`
 }
 
 type takeoverSnapshotStore struct {
@@ -134,6 +136,70 @@ func (s *takeoverSnapshotStore) put(rec *storedTakeoverSnapshot) error {
 	s.records[takeoverRecordKey(rec.Manifest.TopicID, rec.Manifest.CandidateID)] = &cp
 	s.mu.Unlock()
 	return nil
+}
+
+// checkTakeoverBranchForTopic inspects in-memory and on-disk takeover snapshots
+// for topicID to check whether any snapshot targets topicBranch (or has an empty
+// target branch) and whether existing snapshots target a conflicting branch.
+func (s *takeoverSnapshotStore) checkTakeoverBranchForTopic(topicID, topicBranch string) (matched bool, targetConflict bool) {
+	tid := strings.TrimSpace(topicID)
+	want := normalizeProvenanceBranch(topicBranch)
+	if tid == "" {
+		return false, false
+	}
+	hasOtherTarget := false
+	checkRec := func(rec *storedTakeoverSnapshot) {
+		if rec == nil || strings.TrimSpace(rec.Manifest.TopicID) != tid {
+			return
+		}
+		recTarget := normalizeProvenanceBranch(rec.Manifest.TargetBranch)
+		if want == "" || recTarget == "" || recTarget == want {
+			matched = true
+		} else {
+			hasOtherTarget = true
+		}
+	}
+	s.mu.RLock()
+	for _, rec := range s.records {
+		checkRec(rec)
+	}
+	s.mu.RUnlock()
+	if !matched {
+		topicDir := filepath.Join(s.rootDir(), safeTakeoverFilename(tid))
+		if entries, err := os.ReadDir(topicDir); err == nil {
+			for _, ent := range entries {
+				if !ent.IsDir() {
+					continue
+				}
+				raw, rErr := os.ReadFile(filepath.Join(topicDir, ent.Name(), "manifest.json"))
+				if rErr != nil {
+					continue
+				}
+				var loaded storedTakeoverSnapshot
+				if json.Unmarshal(raw, &loaded) == nil {
+					checkRec(&loaded)
+				}
+			}
+		}
+	}
+	return matched, !matched && hasOtherTarget
+}
+
+func isVerifiedTakeoverBranchForTopic(topicID, topicBranch, gotBranch, wantBranch string) bool {
+	if !strings.HasPrefix(gotBranch, "webuddy/takeover-") {
+		return false
+	}
+	matched, targetConflict := defaultTakeoverStore.checkTakeoverBranchForTopic(topicID, topicBranch)
+	if targetConflict {
+		return false
+	}
+	if wantBranch != "" && gotBranch == wantBranch {
+		return true
+	}
+	if matched && (wantBranch == "" || wantBranch == topicBranch || wantBranch == gotBranch) {
+		return true
+	}
+	return false
 }
 
 func validateBusinessArchiveTarGz(raw []byte) error {
@@ -617,6 +683,10 @@ func (h *collabHandlers) verifyCandidateTakeover(c *gin.Context) {
 		res.CanStartV2 = true
 		res.RefetchAvailable = false
 		res.Message = fmt.Sprintf("%s（tree %s）", domain.TakeoverDisplayVerified, res.ActualTreeSHA[:min(10, len(res.ActualTreeSHA))])
+		now := time.Now().UTC()
+		rec.VerifiedTakeover = true
+		rec.LastVerifiedAt = &now
+		_ = defaultTakeoverStore.put(rec)
 		c.JSON(http.StatusOK, gin.H{"ok": true, "verification": res})
 		return
 	}

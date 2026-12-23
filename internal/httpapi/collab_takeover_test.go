@@ -217,3 +217,90 @@ func TestTakeoverHTTP_FreezeSnapshotPackageAndVerify(t *testing.T) {
 		t.Fatalf("expected delivery-sheet to expose frozen SHAs: code=%d body=%s", wSheet.Code, wSheet.Body.String())
 	}
 }
+
+func TestDeliveryProvenance_AllowsVerifiedTakeoverBranchAndRejectsUnrelated(t *testing.T) {
+	origStore := defaultTakeoverStore
+	defaultTakeoverStore = &takeoverSnapshotStore{
+		baseDir: t.TempDir(),
+		records: map[string]*storedTakeoverSnapshot{},
+	}
+	t.Cleanup(func() { defaultTakeoverStore = origStore })
+
+	h := &collabHandlers{}
+	topic := domain.CollabTopic{
+		ID:         "topic-takeover-prov",
+		ProjectID:  "proj-wexam",
+		BaseBranch: "vnet",
+	}
+
+	// 1. Positive: takeover branch matches candidate ExpectedBranch (set by Companion's takeover worktree).
+	if reason := h.deliveryProvenanceMismatchReason(nil, topic, domain.DeliveryCandidate{
+		ID:             "cand-v2-a",
+		Branch:         "webuddy/takeover-dc_13ae759a-1766489000",
+		ExpectedBranch: "webuddy/takeover-dc_13ae759a-1766489000",
+	}); reason != "" {
+		t.Fatalf("expected verified takeover branch matching ExpectedBranch to pass, got %q", reason)
+	}
+
+	// 2. Negative: unrelated branch MUST be rejected even if ExpectedBranch matches it.
+	if reason := h.deliveryProvenanceMismatchReason(nil, topic, domain.DeliveryCandidate{
+		ID:             "cand-v2-bad",
+		Branch:         "feat/unrelated",
+		ExpectedBranch: "feat/unrelated",
+	}); !strings.Contains(reason, "与议题指定分支 vnet 不一致") {
+		t.Fatalf("expected unrelated branch to be rejected, got %q", reason)
+	}
+
+	// 3. Negative: takeover branch with empty ExpectedBranch and NO record in defaultTakeoverStore MUST be rejected.
+	if reason := h.deliveryProvenanceMismatchReason(nil, topic, domain.DeliveryCandidate{
+		ID:     "cand-v2-unverified",
+		Branch: "webuddy/takeover-spoof-999",
+	}); !strings.Contains(reason, "与议题指定分支 vnet 不一致") {
+		t.Fatalf("expected unverified takeover branch without store record to be rejected, got %q", reason)
+	}
+
+	// Register a verified frozen takeover snapshot for topic targeting vnet.
+	if err := defaultTakeoverStore.put(&storedTakeoverSnapshot{
+		Manifest: domain.CandidateFreezeManifest{
+			TopicID:         topic.ID,
+			CandidateID:     "cand-v1",
+			TargetBranch:    "vnet",
+			FrozenCommitSHA: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			FrozenTreeSHA:   "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+		},
+		VerifiedTakeover: true,
+	}); err != nil {
+		t.Fatalf("put takeover snapshot: %v", err)
+	}
+
+	// 4. Positive: verified in defaultTakeoverStore targeting vnet allows empty or topic-matching ExpectedBranch.
+	for _, exp := range []string{"", "vnet", "webuddy/takeover-cand-v1-123"} {
+		if reason := h.deliveryProvenanceMismatchReason(nil, topic, domain.DeliveryCandidate{
+			ID:             "cand-v2-store",
+			Branch:         "webuddy/takeover-cand-v1-123",
+			ExpectedBranch: exp,
+		}); reason != "" {
+			t.Fatalf("expected store-verified takeover branch (ExpectedBranch=%q) to pass, got %q", exp, reason)
+		}
+	}
+
+	// 5. Negative: mismatched ExpectedBranch MUST still be rejected.
+	if reason := h.deliveryProvenanceMismatchReason(nil, topic, domain.DeliveryCandidate{
+		ID:             "cand-v2-exp-mismatch",
+		Branch:         "webuddy/takeover-cand-v1-123",
+		ExpectedBranch: "webuddy/takeover-other-456",
+	}); !strings.Contains(reason, "不能验收") {
+		t.Fatalf("expected mismatched ExpectedBranch to be rejected, got %q", reason)
+	}
+
+	// 6. Negative: topic BaseBranch moved to main while takeover snapshot targeted vnet -> MUST reject!
+	movedTopic := topic
+	movedTopic.BaseBranch = "main"
+	if reason := h.deliveryProvenanceMismatchReason(nil, movedTopic, domain.DeliveryCandidate{
+		ID:             "cand-v2-moved",
+		Branch:         "webuddy/takeover-cand-v1-123",
+		ExpectedBranch: "webuddy/takeover-cand-v1-123",
+	}); !strings.Contains(reason, "与议题指定分支 main 不一致") {
+		t.Fatalf("expected topic baseBranch drift to main to be rejected, got %q", reason)
+	}
+}
