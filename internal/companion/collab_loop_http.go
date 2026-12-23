@@ -231,6 +231,28 @@ func isVerifiedTakeoverWorktreeForTopic(wt WorktreeEntry, topicID, wantBranch st
 	return normalizeGitBranchName(wt.BaseBranch) == want
 }
 
+func (l *CollabLoops) isVerifiedTakeoverLoopForBranch(s CollabLoopState, wantBranch string) bool {
+	exp := normalizeGitBranchName(s.ExpectedBranch)
+	if !strings.HasPrefix(exp, "webuddy/takeover-") || l == nil || l.svc == nil || l.svc.Worktrees == nil {
+		return false
+	}
+	if strings.TrimSpace(s.TopicID) == "" {
+		return false
+	}
+	key := strings.TrimSpace(s.WorktreeID)
+	if key == "" {
+		key = strings.TrimSpace(s.WorkspacePath)
+	}
+	if key == "" {
+		return false
+	}
+	wt, ok := l.svc.Worktrees.Get(key)
+	if !ok || wt == nil {
+		return false
+	}
+	return isVerifiedTakeoverWorktreeForTopic(*wt, s.TopicID, wantBranch) && normalizeGitBranchName(wt.Branch) == exp
+}
+
 func worktreeMatchesExplicitBranch(wt WorktreeStatus, wantBranch string) bool {
 	want := normalizeGitBranchName(wantBranch)
 	if want == "" {
@@ -831,7 +853,7 @@ func (l *CollabLoops) ApplyRemoteCommand(ctx context.Context, cmd domain.CollabC
 	nextSHA := strings.TrimSpace(meta.HeadCommitSHA)
 	nextBoundWT := strings.TrimSpace(meta.BoundWorkspaceID)
 	repoChanged := nextRepo != "" && current.ID != "" && nextRepo != strings.TrimSpace(current.RepositoryID)
-	branchChanged := nextBranch != "" && current.ID != "" && nextBranch != normalizeGitBranchName(current.ExpectedBranch)
+	branchChanged := nextBranch != "" && current.ID != "" && nextBranch != normalizeGitBranchName(current.ExpectedBranch) && !l.isVerifiedTakeoverLoopForBranch(current, nextBranch)
 	boundChanged := nextBoundWT != "" && current.ID != "" && nextBoundWT != strings.TrimSpace(current.WorktreeID)
 	shaChanged := false
 	if nextSHA != "" && current.ID != "" && strings.TrimSpace(current.WorkspacePath) != "" {
@@ -870,7 +892,7 @@ func (l *CollabLoops) ApplyRemoteCommand(ctx context.Context, cmd domain.CollabC
 				return current, errors.New("目标仓库已变更，但无法唯一确认新仓库工作区，已阻止在旧仓库继续执行")
 			}
 		} else {
-			if branchChanged && normalizeGitBranchName(target.ExpectedBranch) != nextBranch {
+			if branchChanged && normalizeGitBranchName(target.ExpectedBranch) != nextBranch && !l.isVerifiedTakeoverLoopForBranch(target, nextBranch) {
 				return current, fmt.Errorf("目标分支已变更为 %s，但解析结果分支为 %s，已阻止在旧目录继续执行", nextBranch, target.ExpectedBranch)
 			}
 			if boundChanged && target.WorktreeID != nextBoundWT {

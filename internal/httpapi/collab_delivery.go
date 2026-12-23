@@ -1229,11 +1229,13 @@ func (h *collabHandlers) deliveryProvenanceMismatchReason(store *repo.Store, t d
 		}
 	}
 	gotBranch := normalizeProvenanceBranch(v.Branch)
-	if topicBranch := normalizeProvenanceBranch(t.BaseBranch); topicBranch != "" && gotBranch != "" && gotBranch != topicBranch {
+	wantBranch := normalizeProvenanceBranch(v.ExpectedBranch)
+	topicBranch := normalizeProvenanceBranch(t.BaseBranch)
+	verifiedTakeoverBranch := isVerifiedTakeoverBranchForTopic(t.ID, topicBranch, gotBranch, wantBranch)
+	if topicBranch != "" && gotBranch != "" && gotBranch != topicBranch && !verifiedTakeoverBranch {
 		return fmt.Sprintf("本轮交付来自工作分支 %s，与议题指定分支 %s 不一致，不能验收，请切回正确分支重新执行", gotBranch, topicBranch)
 	}
-	wantBranch := normalizeProvenanceBranch(v.ExpectedBranch)
-	if wantBranch != "" && gotBranch != "" && gotBranch != wantBranch {
+	if wantBranch != "" && gotBranch != "" && gotBranch != wantBranch && !(verifiedTakeoverBranch && wantBranch == topicBranch) {
 		return fmt.Sprintf("本轮交付来自工作分支 %s，与要求分支 %s 不一致，不能验收，请切回正确分支重新执行", gotBranch, wantBranch)
 	}
 	if wantSHA := strings.TrimSpace(t.HeadCommitSHA); wantSHA != "" && v.SourceKind == "loop_verified" {

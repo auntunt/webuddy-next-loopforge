@@ -148,7 +148,9 @@ func (l *CollabLoops) verifyExecutionAuthority(ctx context.Context, s CollabLoop
 		return authorityRevoked, fmt.Sprintf("议题目标仓库已变更为 %s（当前本机工作区属于 %s），停止在旧仓库续跑", wantRepo, s.RepositoryID)
 	}
 	if wantBranch := normalizeGitBranchName(detail.Topic.BaseBranch); wantBranch != "" && normalizeGitBranchName(s.ExpectedBranch) != "" && wantBranch != normalizeGitBranchName(s.ExpectedBranch) {
-		return authorityRevoked, fmt.Sprintf("议题目标分支已变更为 %s（当前本机工作区属于 %s），停止在旧分支续跑", wantBranch, s.ExpectedBranch)
+		if !l.isVerifiedTakeoverLoopForBranch(s, wantBranch) {
+			return authorityRevoked, fmt.Sprintf("议题目标分支已变更为 %s（当前本机工作区属于 %s），停止在旧分支续跑", wantBranch, s.ExpectedBranch)
+		}
 	}
 	if detail.Topic.ExecutorDeviceID != "" && myDev != "" && detail.Topic.ExecutorDeviceID != myDev {
 		return authorityRevoked, "任务已转交给其他执行设备，停止本机续跑"

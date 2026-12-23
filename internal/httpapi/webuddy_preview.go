@@ -1452,7 +1452,7 @@ func (m *candidatePreviewManager) startIsolatedNodeOrStaticProcess(ctx context.C
 		}()
 	}
 
-	deadline := time.Now().Add(15 * time.Second)
+	deadline := time.Now().Add(30 * time.Second)
 	for time.Now().Before(deadline) {
 		conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), 200*time.Millisecond)
 		if err == nil {
@@ -1474,7 +1474,7 @@ func (m *candidatePreviewManager) startIsolatedNodeOrStaticProcess(ctx context.C
 		time.Sleep(250 * time.Millisecond)
 	}
 	inst.stopProcessPreserveSnapshot()
-	return fmt.Errorf("隔离预览服务 15 秒内未就绪")
+	return fmt.Errorf("隔离预览服务 30 秒内未就绪")
 }
 
 // GET /api/webuddy/preview/candidates/:candidateId/status
