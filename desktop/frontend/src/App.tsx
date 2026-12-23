@@ -1659,6 +1659,7 @@ export default function App() {
       <Sidebar
         onHome={backHome}
         onOpenSection={openSection}
+        onOpenInAppTopic={openInAppTopic}
         collapsed={sidebarCollapsed}
         worktrees={stateData?.worktrees || []}
         selectedWtId={selectedWtId}
@@ -1798,6 +1799,9 @@ export default function App() {
                   setDrawerOpen(true);
                 }}
                 onManageLoops={() => void openTaskModal('manage')}
+                onOpenInAppTopic={openInAppTopic}
+                onOpenInAppCollab={() => openSection('collab')}
+                onOpenPalette={() => setPaletteOpen(true)}
                 onOpenCollabWeb={openCollabWeb}
                 onExitSession={() => loadState()}
               />

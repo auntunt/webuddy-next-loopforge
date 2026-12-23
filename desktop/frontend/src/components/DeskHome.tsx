@@ -229,6 +229,7 @@ export function DeskHome(p: HomeProps) {
     hasLocalTasks: b.hasTasks,
     offline,
     remoteStale: p.stale,
+    unstartedTaskCount: takeoverCount,
   });
   const first =
     unbound &&
