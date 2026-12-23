@@ -416,3 +416,175 @@ func TestDesktopP02SharedDutyDeviceDispatchPreservesAssigneeAndBlocksPersonalHij
 		t.Fatalf("expected executionMode=duty_device (值班设备代跑), got %+v", det.WorkSummary.ExecutionTarget)
 	}
 }
+
+func TestDesktopP0TopicListWorkSummaryEnvBlockedAndWaitingReview(t *testing.T) {
+	// userB = 伊默 (initiator & signer), userA = 林溪 (executor), userC = 苏宁 (formal reviewer)
+	h := newThreeUserHarness(t, [3]string{"伊默", "林溪", "苏宁"}, "WExam", "OtherProj")
+
+	h.call(h.cookieA, http.MethodPost, "/api/collab/devices/heartbeat", map[string]any{
+		"deviceId": "dev-linxi",
+		"name":     "林溪的电脑",
+		"os":       "darwin",
+		"arch":     "arm64",
+		"tools":    []string{"codex"},
+	}, http.StatusOK)
+
+	findTopic := func(cookie *http.Cookie, id string) domain.CollabTopic {
+		t.Helper()
+		_, raw := h.call(cookie, http.MethodGet, "/api/collab/topics?projectId="+h.proj.ID, nil, http.StatusOK)
+		var list []domain.CollabTopic
+		if err := json.Unmarshal(raw, &list); err != nil {
+			t.Fatalf("decode topic list: %v (%s)", err, raw)
+		}
+		for _, item := range list {
+			if item.ID == id {
+				return item
+			}
+		}
+		t.Fatalf("topic %s not found in GET /api/collab/topics", id)
+		return domain.CollabTopic{}
+	}
+
+	// --- Scenario A: env_blocked topic returned by GET /api/collab/topics ---
+	_, rawEnvWR := h.call(h.cookieB, http.MethodPost, "/api/collab/work-requests", map[string]any{
+		"requestId":      "wr-list-env-blocked",
+		"projectId":      h.proj.ID,
+		"title":          "试考提示统一改造",
+		"description":    "统一不计成绩提示。",
+		"assigneeUserId": h.userA.ID,
+		"reviewerUserId": h.userC.ID,
+		"signerUserId":   h.userB.ID,
+	}, http.StatusCreated)
+	var envWR struct {
+		Topic struct {
+			ID string `json:"id"`
+		} `json:"topic"`
+	}
+	_ = json.Unmarshal(rawEnvWR, &envWR)
+	envTopicID := envWR.Topic.ID
+
+	h.call(h.cookieA, http.MethodPost, "/api/collab/topics/"+envTopicID+"/accept-takeover", map[string]any{
+		"requestId": "at-list-env-1",
+		"deviceId":  "dev-linxi",
+		"tool":      "codex",
+	}, http.StatusCreated)
+
+	h.call(h.cookieA, http.MethodPost, "/api/collab/topics/"+envTopicID+"/loop-events", map[string]any{
+		"eventId":        "evt-list-rofs-1",
+		"kind":           "env_blocked",
+		"deviceId":       "dev-linxi",
+		"deviceName":     "林溪的电脑",
+		"runId":          "loop_list_rofs_1",
+		"leaseId":        "lease_list_rofs_1",
+		"round":          1,
+		"attempt":        1,
+		"tool":           "codex",
+		"source":         "loop",
+		"status":         "env_blocked",
+		"reason":         "tool_init_failed",
+		"failureKind":    "tool_init_failed",
+		"errorClass":     "state_db_unwritable",
+		"summary":        "执行工具 codex 初始化失败：状态库不可写",
+		"error":          "执行工具 codex 初始化失败：状态库不可写",
+		"diagnostic":     "Read-only file system (os error 30)",
+		"executionStage": "env_blocked",
+	}, http.StatusOK)
+
+	linxiEnv := findTopic(h.cookieA, envTopicID)
+	if linxiEnv.WorkSummary == nil || linxiEnv.WorkSummary.State != "env_blocked" || !linxiEnv.WorkSummary.ForMe {
+		t.Fatalf("Linxi list item must report env_blocked with forMe=true, got %+v", linxiEnv.WorkSummary)
+	}
+	if linxiEnv.WorkSummary.PrimaryAction != "重新检查并继续" || linxiEnv.WorkSummary.NextActor != "林溪" {
+		t.Fatalf("Linxi list item must include primaryAction=重新检查并继续 and nextActor=林溪, got %+v", linxiEnv.WorkSummary)
+	}
+	if linxiEnv.WorkSummary.EnvBlock == nil || !linxiEnv.WorkSummary.EnvBlock.CanRecheck || linxiEnv.EnvBlock == nil {
+		t.Fatalf("Linxi list item must include envBlock with canRecheck=true, got ws=%+v top=%+v", linxiEnv.WorkSummary.EnvBlock, linxiEnv.EnvBlock)
+	}
+
+	yimoEnv := findTopic(h.cookieB, envTopicID)
+	if yimoEnv.WorkSummary == nil || yimoEnv.WorkSummary.State != "env_blocked" || yimoEnv.WorkSummary.ForMe {
+		t.Fatalf("Yimo list item must report env_blocked with forMe=false, got %+v", yimoEnv.WorkSummary)
+	}
+	if !strings.Contains(yimoEnv.WorkSummary.Headline, "林溪") || (yimoEnv.WorkSummary.EnvBlock != nil && yimoEnv.WorkSummary.EnvBlock.CanRecheck) {
+		t.Fatalf("Yimo list item must show non-technical wait copy for 林溪 and canRecheck=false, got %+v", yimoEnv.WorkSummary)
+	}
+
+	suningEnv := findTopic(h.cookieC, envTopicID)
+	if suningEnv.WorkSummary == nil || suningEnv.WorkSummary.State != "env_blocked" || suningEnv.WorkSummary.ForMe {
+		t.Fatalf("Suning list item must report env_blocked with forMe=false (never waiting_review), got %+v", suningEnv.WorkSummary)
+	}
+	if suningEnv.WorkSummary.NextActor != "林溪" {
+		t.Fatalf("Suning list item must attribute env_blocked to 林溪, got %q", suningEnv.WorkSummary.NextActor)
+	}
+
+	// --- Scenario B: delivered V1 awaiting review with EMPTY executorDeviceId ---
+	_, rawRevWR := h.call(h.cookieB, http.MethodPost, "/api/collab/work-requests", map[string]any{
+		"requestId":      "wr-list-v1-no-device",
+		"projectId":      h.proj.ID,
+		"title":          "成绩导出 CSV 补齐考生编号",
+		"description":    "导出明细新增考生编号列。",
+		"assigneeUserId": h.userA.ID,
+		"reviewerUserId": h.userC.ID,
+		"signerUserId":   h.userB.ID,
+	}, http.StatusCreated)
+	var revWR struct {
+		Topic struct {
+			ID string `json:"id"`
+		} `json:"topic"`
+	}
+	_ = json.Unmarshal(rawRevWR, &revWR)
+	revTopicID := revWR.Topic.ID
+
+	// Register V1 delivery candidate directly without claiming a device (executorDeviceId stays empty!).
+	_, rawCand := h.call(h.cookieA, http.MethodPost, "/api/collab/topics/"+revTopicID+"/candidates", map[string]any{
+		"versionLabel":       "V1",
+		"commitOrRef":        "abc1234",
+		"targetEnv":          "local_sample",
+		"verificationStatus": "passed",
+		"evidenceSummary":    "V1 本地样例验证通过",
+	}, http.StatusCreated)
+	var cand struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(rawCand, &cand)
+	if cand.ID == "" {
+		t.Fatalf("expected created V1 candidate id, got %s", rawCand)
+	}
+
+	suningRev := findTopic(h.cookieC, revTopicID)
+	if suningRev.ExecutorDeviceID != "" {
+		t.Fatalf("precondition: expected empty executorDeviceId, got %q", suningRev.ExecutorDeviceID)
+	}
+	if suningRev.WorkSummary == nil || suningRev.WorkSummary.State != "waiting_review" || !suningRev.WorkSummary.ForMe {
+		t.Fatalf("Suning must see waiting_review with forMe=true even when executorDeviceId is empty, got %+v", suningRev.WorkSummary)
+	}
+	if !suningRev.HasCandidate || !suningRev.WorkSummary.HasCandidate || suningRev.WorkSummary.VersionLabel != "V1" || suningRev.WorkSummary.NextActor != "苏宁" {
+		t.Fatalf("Suning list item must carry V1 candidate + nextActor=苏宁, got hasCand=%v ws=%+v", suningRev.HasCandidate, suningRev.WorkSummary)
+	}
+
+	yimoRev := findTopic(h.cookieB, revTopicID)
+	if yimoRev.WorkSummary == nil || yimoRev.WorkSummary.State != "waiting_review" || yimoRev.WorkSummary.ForMe || yimoRev.WorkSummary.NextActor != "苏宁" {
+		t.Fatalf("Yimo must see waiting_review / nextActor=苏宁 / forMe=false (never waiting_takeover), got %+v", yimoRev.WorkSummary)
+	}
+	linxiRev := findTopic(h.cookieA, revTopicID)
+	if linxiRev.WorkSummary == nil || linxiRev.WorkSummary.State != "waiting_review" || linxiRev.WorkSummary.ForMe || linxiRev.WorkSummary.NextActor != "苏宁" {
+		t.Fatalf("Linxi must see waiting_review / nextActor=苏宁 / forMe=false (never takeover), got %+v", linxiRev.WorkSummary)
+	}
+
+	// Approve formal review -> transitions cleanly to waiting_signoff for Yimo!
+	h.call(h.cookieC, http.MethodPost, "/api/collab/topics/"+revTopicID+"/reviews", map[string]any{
+		"requestId":   "rev-list-approve-1",
+		"candidateId": cand.ID,
+		"decision":    "approved",
+		"note":        "预览核对无误，放行给业务签收",
+	}, http.StatusCreated)
+
+	yimoSign := findTopic(h.cookieB, revTopicID)
+	if yimoSign.WorkSummary == nil || yimoSign.WorkSummary.State != "waiting_signoff" || !yimoSign.WorkSummary.ForMe || yimoSign.WorkSummary.NextActor != "伊默" {
+		t.Fatalf("Yimo must see waiting_signoff with forMe=true after review approval, got %+v", yimoSign.WorkSummary)
+	}
+	linxiSign := findTopic(h.cookieA, revTopicID)
+	if linxiSign.WorkSummary == nil || linxiSign.WorkSummary.State != "waiting_signoff" || linxiSign.WorkSummary.ForMe || linxiSign.WorkSummary.NextActor != "伊默" {
+		t.Fatalf("Linxi must see waiting_signoff with forMe=false and nextActor=伊默, got %+v", linxiSign.WorkSummary)
+	}
+}

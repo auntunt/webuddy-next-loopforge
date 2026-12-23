@@ -8144,3 +8144,114 @@ func closeEnvBlockingQuestionsForRecheck(tx *repo.Store, entries []domain.Collab
 		}
 	}
 }
+
+func (h *collabHandlers) preferredUserDisplayName(uid int64, stored string) string {
+	cur := strings.TrimSpace(stored)
+	if uid <= 0 || h == nil || h.repo == nil {
+		return cur
+	}
+	u, ok := h.repo.User(uid)
+	if !ok {
+		return cur
+	}
+	cn := strings.TrimSpace(u.ChineseName)
+	ln := strings.TrimSpace(u.LoginName)
+	if cn != "" && (cur == "" || strings.EqualFold(cur, ln)) {
+		return cn
+	}
+	return nonEmptyStr(cur, ln)
+}
+
+func toDomainTopicEnvBlock(blk *CollabEnvBlock) *domain.CollabTopicEnvBlock {
+	if blk == nil {
+		return nil
+	}
+	return &domain.CollabTopicEnvBlock{
+		EventID:     blk.EventID,
+		RunID:       blk.RunID,
+		Round:       blk.Round,
+		Attempt:     blk.Attempt,
+		Reason:      blk.Reason,
+		ErrorClass:  blk.ErrorClass,
+		Summary:     blk.Summary,
+		Diagnostic:  blk.Diagnostic,
+		DeviceID:    blk.DeviceID,
+		DeviceName:  blk.DeviceName,
+		Tool:        blk.Tool,
+		OwnerUserID: blk.OwnerUserID,
+		OwnerName:   blk.OwnerName,
+		Status:      blk.Status,
+		CanRecheck:  blk.CanRecheck,
+		CreatedAt:   blk.CreatedAt,
+		ResolvedAt:  blk.ResolvedAt,
+	}
+}
+
+// enrichTopicListSummaries attaches authoritative server workSummary / envBlock /
+// candidate metadata to each item returned by GET /api/collab/topics so DeskHome
+// and Companion stay 100% consistent with GET /api/collab/topics/:id and /inbox.
+func (h *collabHandlers) enrichTopicListSummaries(c *gin.Context, topics []domain.CollabTopic) {
+	if h == nil || h.repo == nil || len(topics) == 0 {
+		return
+	}
+	for i := range topics {
+		t := &topics[i]
+		if t.AssigneeUserID > 0 {
+			t.AssigneeName = h.preferredUserDisplayName(t.AssigneeUserID, t.AssigneeName)
+		}
+		if t.ReviewerUserID > 0 {
+			t.ReviewerName = h.preferredUserDisplayName(t.ReviewerUserID, t.ReviewerName)
+		}
+		if t.SignerUserID > 0 {
+			t.SignerName = h.preferredUserDisplayName(t.SignerUserID, t.SignerName)
+		}
+		entries, err := h.repo.ListCollabEntries(t.ID)
+		if err != nil {
+			continue
+		}
+		allSources, _ := h.repo.ListCollabSources(t.ID)
+		sheet, err := h.buildUnifiedDeliverySheet(*t, entries)
+		if err != nil {
+			continue
+		}
+		ws := h.buildCollabWorkSummary(c, *t, entries, allSources, sheet)
+		hasCand := sheet.CurrentCandidate != nil
+		t.DeliveryStage = sheet.DeliveryStage
+		t.HasCandidate = hasCand
+		envBlk := toDomainTopicEnvBlock(ws.EnvBlock)
+		if envBlk != nil && envBlk.OwnerUserID > 0 {
+			envBlk.OwnerName = h.preferredUserDisplayName(envBlk.OwnerUserID, envBlk.OwnerName)
+		}
+		nextActor := ws.NextActor
+		if ws.NextActorUserID > 0 {
+			nextActor = h.preferredUserDisplayName(ws.NextActorUserID, nextActor)
+		}
+		summary := &domain.CollabTopicWorkSummary{
+			State:           ws.State,
+			StateLabel:      ws.StateLabel,
+			Headline:        ws.Headline,
+			PrimaryAction:   ws.PrimaryAction,
+			NextActor:       nextActor,
+			NextActorUserID: ws.NextActorUserID,
+			AssigneeUserID:  ws.AssigneeUserID,
+			AssigneeName:    h.preferredUserDisplayName(ws.AssigneeUserID, ws.AssigneeName),
+			ReviewerUserID:  ws.ReviewerUserID,
+			ReviewerName:    h.preferredUserDisplayName(ws.ReviewerUserID, ws.ReviewerName),
+			SignerUserID:    ws.SignerUserID,
+			SignerName:      h.preferredUserDisplayName(ws.SignerUserID, ws.SignerName),
+			ForMe:           ws.ForMe,
+			Round:           ws.Round,
+			CandidateID:     ws.CandidateID,
+			VersionLabel:    ws.VersionLabel,
+			HasCandidate:    hasCand,
+			DeliveryStage:   sheet.DeliveryStage,
+			AllowedActions:  ws.AllowedActions,
+			EnvBlock:        envBlk,
+			ProgressPct:     ws.ProgressPct,
+		}
+		t.WorkSummary = summary
+		if envBlk != nil {
+			t.EnvBlock = envBlk
+		}
+	}
+}

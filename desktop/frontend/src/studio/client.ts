@@ -173,6 +173,50 @@ export interface RiskCheckResult {
   summary: string;
 }
 
+export interface CollabTopicEnvBlock {
+  eventId?: string;
+  runId?: string;
+  round?: number;
+  attempt?: number;
+  reason: string;
+  errorClass?: string;
+  summary: string;
+  diagnostic?: string;
+  deviceId?: string;
+  deviceName?: string;
+  tool?: string;
+  ownerUserId?: number;
+  ownerName?: string;
+  status: string;
+  canRecheck?: boolean;
+  createdAt?: string;
+  resolvedAt?: string;
+}
+
+export interface CollabTopicWorkSummary {
+  state: string;
+  stateLabel?: string;
+  headline?: string;
+  primaryAction?: string;
+  nextActor?: string;
+  nextActorUserId?: number;
+  assigneeUserId?: number;
+  assigneeName?: string;
+  reviewerUserId?: number;
+  reviewerName?: string;
+  signerUserId?: number;
+  signerName?: string;
+  forMe?: boolean;
+  round?: number;
+  candidateId?: string;
+  versionLabel?: string;
+  hasCandidate?: boolean;
+  deliveryStage?: string;
+  allowedActions?: string[];
+  envBlock?: CollabTopicEnvBlock | null;
+  progressPct?: number;
+}
+
 export interface CollabTopic {
   id: string;
   projectId?: string;
@@ -210,6 +254,10 @@ export interface CollabTopic {
   verifyCmd?: string;
   maxAttempts?: number;
   maxDurationSec?: number;
+  deliveryStage?: string;
+  hasCandidate?: boolean;
+  workSummary?: CollabTopicWorkSummary | null;
+  envBlock?: CollabTopicEnvBlock | null;
 }
 
 export interface CollabSource {
@@ -664,7 +712,9 @@ export interface CollabTopicDetail {
     state?: string;
     stateLabel?: string;
     headline?: string;
+    primaryAction?: string;
     nextActor?: string;
+    nextActorUserId?: number;
     assigneeUserId?: number;
     assigneeName?: string;
     reviewerUserId?: number;
@@ -673,11 +723,14 @@ export interface CollabTopicDetail {
     signerName?: string;
     forMe?: boolean;
     allowedActions?: string[];
+    envBlock?: CollabTopicEnvBlock | null;
+    versionLabel?: string;
     lateFeedbackCount?: number;
     round?: number;
     contextVersion?: number;
     decisionRevision?: number;
   } | null;
+  envBlock?: CollabTopicEnvBlock | null;
   notificationConfigured?: boolean;
   pendingDecisionAdoption?: CollabPendingDecisionAdoption | null;
   topic: CollabTopic;

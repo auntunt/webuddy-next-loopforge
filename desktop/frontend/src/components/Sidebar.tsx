@@ -2,6 +2,8 @@ import { useState } from 'react';
 import {
   BookOpen,
   BrainCircuit,
+  ChevronDown,
+  ChevronRight,
   ExternalLink,
   Home,
   Moon,
@@ -18,6 +20,7 @@ import {
   Square,
 } from 'lucide-react';
 import { waitingLoopOwnerHint, type BackgroundSummary } from '../lib/backgroundState';
+import { isCollabOnlyDeskMode, resolveDeskDisplayName } from '../lib/deskTopics';
 import { resolveInAppTopicEntry, type InAppTopicFocus } from '../lib/inAppEntry';
 import type { PendingCollabLoop, RemoteSnapshot, RunnerStatus, WorktreeStatus } from '../lib/types';
 
@@ -74,6 +77,15 @@ export function Sidebar(props: SidebarProps) {
     hint: string;
     onExternal?: () => void;
   } | null>(null);
+  const [localWorkExpanded, setLocalWorkExpanded] = useState(false);
+
+  const hasTeamSession = Boolean(remote?.authOk && remote.user && !remote.user.isGuest);
+  const collabOnly = isCollabOnlyDeskMode({
+    worktreeCount: worktrees.length,
+    hasTeam: hasTeamSession,
+    runnerRunning: Boolean(runner?.running),
+  });
+  const displayName = resolveDeskDisplayName({ remoteUser: remote?.user });
 
   const openLoopInApp = (lp: PendingCollabLoop) => {
     const resolved = resolveInAppTopicEntry({
@@ -413,48 +425,70 @@ export function Sidebar(props: SidebarProps) {
           </div>
         )}
 
-        <div className="px-1.5 pt-2 pb-1 text-[11px] font-medium text-[var(--sidebar-muted)]">
-          工作区 ({worktrees.length})
-        </div>
-        {worktrees.length === 0 ? (
-          <div className="px-2 py-2 text-[11.5px] text-[var(--sidebar-muted)]">
-            暂无工作区，点击右上 + 新建
+        {collabOnly ? (
+          <div className="pt-2">
+            <button
+              type="button"
+              data-testid="sidebar-local-tools-toggle"
+              aria-expanded={localWorkExpanded}
+              onClick={() => setLocalWorkExpanded(v => !v)}
+              className="flex w-full items-center justify-between rounded-md px-1.5 py-1 text-[11px] font-medium text-[var(--sidebar-muted)] hover:bg-[var(--sidebar-row-hover)] hover:text-[var(--foreground)]"
+            >
+              <span>本地开发工具（工作区 / 终端）</span>
+              {localWorkExpanded ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+            </button>
+            {localWorkExpanded && (
+              <div className="mt-1 px-2 py-1 text-[11.5px] text-[var(--sidebar-muted)]">
+                暂无工作区，点击右上 + 新建
+              </div>
+            )}
           </div>
         ) : (
-          worktrees.map(wt => {
-            const active = wt.id === selectedWtId;
-            return (
-              <div
-                key={wt.id}
-                onClick={() => props.onSelectWorktree(wt.id)}
-                className={`group mb-0.5 flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 transition ${
-                  active
-                    ? 'bg-[var(--sidebar-row-active)] shadow-[0_0_0_1px_var(--border)]'
-                    : 'hover:bg-[var(--sidebar-row-hover)]'
-                }`}
-              >
-                <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${dotColor(wt.sessionState)}`} />
-                <div className="min-w-0 flex-1">
-                  <div className="truncate text-[12.5px] font-medium text-[var(--foreground)]">
-                    {wt.title || wt.branch}
-                  </div>
-                  <div className="truncate text-[11px] text-[var(--sidebar-muted)]">
-                    {wt.branch} · {wt.dirtyCount > 0 ? `${wt.dirtyCount} 改动` : 'clean'}
-                  </div>
-                </div>
-                <button
-                  onClick={e => {
-                    e.stopPropagation();
-                    props.onDeleteWorktree(wt.id);
-                  }}
-                  title="移除工作区…" aria-label={`移除工作区 ${wt.title || wt.branch}`}
-                  className="hidden h-5 w-5 shrink-0 items-center justify-center rounded text-[var(--sidebar-muted)] hover:bg-[var(--accent)] hover:text-[var(--destructive)] group-hover:flex"
-                >
-                  <Trash2 className="h-3 w-3" />
-                </button>
+          <>
+            <div className="px-1.5 pt-2 pb-1 text-[11px] font-medium text-[var(--sidebar-muted)]">
+              工作区 ({worktrees.length})
+            </div>
+            {worktrees.length === 0 ? (
+              <div className="px-2 py-2 text-[11.5px] text-[var(--sidebar-muted)]">
+                暂无工作区，点击右上 + 新建
               </div>
-            );
-          })
+            ) : (
+              worktrees.map(wt => {
+                const active = wt.id === selectedWtId;
+                return (
+                  <div
+                    key={wt.id}
+                    onClick={() => props.onSelectWorktree(wt.id)}
+                    className={`group mb-0.5 flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 transition ${
+                      active
+                        ? 'bg-[var(--sidebar-row-active)] shadow-[0_0_0_1px_var(--border)]'
+                        : 'hover:bg-[var(--sidebar-row-hover)]'
+                    }`}
+                  >
+                    <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${dotColor(wt.sessionState)}`} />
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate text-[12.5px] font-medium text-[var(--foreground)]">
+                        {wt.title || wt.branch}
+                      </div>
+                      <div className="truncate text-[11px] text-[var(--sidebar-muted)]">
+                        {wt.branch} · {wt.dirtyCount > 0 ? `${wt.dirtyCount} 改动` : 'clean'}
+                      </div>
+                    </div>
+                    <button
+                      onClick={e => {
+                        e.stopPropagation();
+                        props.onDeleteWorktree(wt.id);
+                      }}
+                      title="移除工作区…" aria-label={`移除工作区 ${wt.title || wt.branch}`}
+                      className="hidden h-5 w-5 shrink-0 items-center justify-center rounded text-[var(--sidebar-muted)] hover:bg-[var(--accent)] hover:text-[var(--destructive)] group-hover:flex"
+                    >
+                      <Trash2 className="h-3 w-3" />
+                    </button>
+                  </div>
+                );
+              })
+            )}
+          </>
         )}
 
         <div className="px-1.5 pt-3 pb-1 text-[11px] font-medium text-[var(--sidebar-muted)]">
@@ -617,7 +651,7 @@ export function Sidebar(props: SidebarProps) {
               : !remote.reachable
                 ? '远端离线'
                 : remote.authOk && remote.user
-                  ? `在线 · ${remote.user.chineseName || remote.user.loginName}`
+                  ? `在线 · ${displayName || remote.user.loginName}`
                   : '远端可达 (访客)'}
           </span>
           <button
