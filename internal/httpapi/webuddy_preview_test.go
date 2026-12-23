@@ -2,11 +2,13 @@ package httpapi
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -243,8 +245,8 @@ func TestPreviewCandidateProxy_WExamStrictSecurityAndCookieLessFlow(t *testing.T
 		t.Fatalf("first load _attach failed: %d %s", wFirst.Code, wFirst.Body.String())
 	}
 	csp := wFirst.Header().Get("Content-Security-Policy")
-	if !strings.Contains(csp, "object-src 'none'") || !strings.Contains(csp, "default-src 'self'") || !strings.Contains(csp, "frame-ancestors 'self'") || strings.Contains(csp, "frame-ancestors *") {
-		t.Fatalf("CSP must preserve upstream directives & narrow frame-ancestors (never *): got %q", csp)
+	if !strings.Contains(csp, "object-src 'none'") || !strings.Contains(csp, "default-src 'self'") || !strings.Contains(csp, "frame-ancestors 'self'") || !strings.Contains(csp, "wails://wails") || strings.Contains(csp, "frame-ancestors *") {
+		t.Fatalf("CSP must preserve upstream directives & narrow frame-ancestors including wails://wails (never *): got %q", csp)
 	}
 	if len(wFirst.Header().Values("Content-Security-Policy")) != 1 {
 		t.Fatalf("expected exactly 1 CSP header (no middleware conflict), got %v", wFirst.Header().Values("Content-Security-Policy"))
@@ -277,12 +279,13 @@ func TestPreviewCandidateProxy_WExamStrictSecurityAndCookieLessFlow(t *testing.T
 		t.Fatalf("expected 403 CSRF block for evil Origin, got %d %s", wEvilCSRF.Code, wEvilCSRF.Body.String())
 	}
 
-	//    (d) Real data submit POST /api/attempts/1/submit (NO cookies sent!)
+	//    (d) Real data submit POST /api/attempts/1/submit from macOS WKWebView origin wails://wails (NO cookies sent!)
 	wSubmit := doReq(http.MethodPost, "/app-preview/_cand/cand-v1/api/attempts/1/submit", map[string]any{"answer": "伊默提交了超过十个汉字的真实简答题答案"}, nil, map[string]string{
 		previewSessionHeader: yimoPreviewSID,
+		"Origin":             "wails://wails",
 	})
 	if wSubmit.Code != http.StatusOK {
-		t.Fatalf("WExam data submit failed: %d %s", wSubmit.Code, wSubmit.Body.String())
+		t.Fatalf("WExam data submit from macOS wails://wails origin failed: %d %s", wSubmit.Code, wSubmit.Body.String())
 	}
 
 	//    (e) Next page (/result) & Refresh (/exam via _attach without cookies) preserve Yimo's submitted state!
@@ -377,5 +380,80 @@ func TestPreviewCandidateProxy_WExamStrictSecurityAndCookieLessFlow(t *testing.T
 	wV1Status := doReq(http.MethodGet, "/api/webuddy/preview/candidates/cand-v1/status?projectId="+url.QueryEscape("proj-wexam"), nil, adminCookie, nil)
 	if wV1Status.Code != http.StatusOK || !strings.Contains(wV1Status.Body.String(), `"snapshotPreserved":true`) {
 		t.Fatalf("expected cand-v1 snapshotPreserved=true after stop: %d %s", wV1Status.Code, wV1Status.Body.String())
+	}
+}
+
+func TestPreviewRewriteJSRootNav_DynamicLocationAssignAndWExamAutoSeed(t *testing.T) {
+	prefix := "/app-preview/_cand/cand-v1"
+
+	// 1. Dynamic location.assign(destination(me)) from WExam login.html:109 must be rewritten through window.__wbPrevRw!
+	loginJS := `if (me) { location.assign(destination(me)); } else { window.location.replace(buildNext(user, '/')); }`
+	rewritten := rewriteJSRootNav(loginJS, prefix)
+	if !strings.Contains(rewritten, "location.assign((window.__wbPrevRw?window.__wbPrevRw(destination(me)):(destination(me))))") {
+		t.Fatalf("expected dynamic location.assign(destination(me)) rewritten via __wbPrevRw, got:\n%s", rewritten)
+	}
+	if !strings.Contains(rewritten, "window.location.replace((window.__wbPrevRw?window.__wbPrevRw(buildNext(user, '/')):(buildNext(user, '/'))))") {
+		t.Fatalf("expected dynamic window.location.replace(...) rewritten via __wbPrevRw, got:\n%s", rewritten)
+	}
+	// Static template literal still rewrites directly without double-wrapping.
+	tplJS := "location.replace(`/result?id=${id}`);"
+	rewrittenTpl := rewriteJSRootNav(tplJS, prefix)
+	if rewrittenTpl != "location.replace(`/app-preview/_cand/cand-v1/result?id=${id}`);" {
+		t.Fatalf("unexpected static template literal rewrite: %s", rewrittenTpl)
+	}
+	// Candidate preview shim exposes window.__wbPrevRw.
+	shim := buildCandidatePreviewShim("cand-v1", prefix, "sid-1")
+	if !strings.Contains(shim, "window.__wbPrevRw=rw;") {
+		t.Fatalf("expected shim to expose window.__wbPrevRw, got:\n%s", shim)
+	}
+
+	// 2. macOS WKWebView origin wails://wails is accepted by isAuthorizedPreviewOrigin and included in frame-ancestors.
+	if !isAuthorizedPreviewOrigin("wails://wails", "127.0.0.1:8080") {
+		t.Fatal("expected wails://wails to be authorized preview origin")
+	}
+	if !strings.Contains(authorizedPreviewFrameAncestors(), "wails://wails") {
+		t.Fatalf("expected wails://wails in frame-ancestors, got %q", authorizedPreviewFrameAncestors())
+	}
+
+	// 3. Auto-seed WExam DATA_DIR via scripts/seed_demo.js when exam.db does not exist yet.
+	tmp := t.TempDir()
+	snapDir := filepath.Join(tmp, "snap")
+	dataDir := filepath.Join(tmp, "data")
+	if err := os.MkdirAll(filepath.Join(snapDir, "scripts"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(snapDir, "node_modules"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pkgJSON := `{"name":"wexam-seed-test","scripts":{"start":"node server.js"}}`
+	if err := os.WriteFile(filepath.Join(snapDir, "package.json"), []byte(pkgJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	seedJS := `const fs=require('fs'),path=require('path'); fs.writeFileSync(path.join(process.env.DATA_DIR,'exam.db'),'SEEDED_DEMO_OK');`
+	if err := os.WriteFile(filepath.Join(snapDir, "scripts", "seed_demo.js"), []byte(seedJS), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	serverJS := `const http=require('http'); http.createServer((req,res)=>res.end('ok')).listen(Number(process.env.PORT),'127.0.0.1');`
+	if err := os.WriteFile(filepath.Join(snapDir, "server.js"), []byte(serverJS), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr := newCandidatePreviewManager()
+	inst := &candidatePreviewInstance{
+		CandidateID: "cand-seed-test",
+		SnapshotDir: snapDir,
+		DataRootDir: dataDir,
+	}
+	if err := mgr.startIsolatedNodeOrStaticProcess(context.Background(), inst, ""); err != nil {
+		t.Fatalf("startIsolatedNodeOrStaticProcess failed: %v", err)
+	}
+	defer inst.stopProcessPreserveSnapshot()
+
+	seededBytes, err := os.ReadFile(filepath.Join(dataDir, "exam.db"))
+	if err != nil || string(seededBytes) != "SEEDED_DEMO_OK" {
+		t.Fatalf("expected scripts/seed_demo.js to seed DATA_DIR/exam.db automatically: err=%v content=%q logs=%v", err, string(seededBytes), inst.snapshotLogs())
 	}
 }

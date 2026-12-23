@@ -477,7 +477,7 @@ var htmlRootAttrRe = regexp.MustCompile(`(?i)(\b(?:href|src|action)\s*=\s*["'])(
 var jsRootNavRe = regexp.MustCompile("(\\b(?:window\\.)?location(?:\\.href\\s*=|\\s*=|\\.(?:replace|assign)\\s*\\()\\s*[\"'`])(/(?:[^/\"'`][^\"'`]*)?[\"'`])")
 
 func rewriteJSRootNav(src, prefix string) string {
-	return jsRootNavRe.ReplaceAllStringFunc(src, func(m string) string {
+	out := jsRootNavRe.ReplaceAllStringFunc(src, func(m string) string {
 		sub := jsRootNavRe.FindStringSubmatch(m)
 		if len(sub) != 3 {
 			return m
@@ -487,6 +487,94 @@ func rewriteJSRootNav(src, prefix string) string {
 		}
 		return sub[1] + prefix + sub[2]
 	})
+	return rewriteDynamicLocationCalls(out, prefix)
+}
+
+func isJSIdentChar(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$'
+}
+
+// rewriteDynamicLocationCalls rewrites dynamic expressions passed to
+// location.assign(expr) / location.replace(expr) (e.g. WExam login.html's
+// location.assign(destination(me))) so runtime root-relative URLs stay inside
+// the isolated preview prefix via window.__wbPrevRw.
+func rewriteDynamicLocationCalls(src, prefix string) string {
+	targets := []string{"location.assign(", "location.replace("}
+	var b strings.Builder
+	b.Grow(len(src))
+	i := 0
+	for i < len(src) {
+		matched := ""
+		for _, tok := range targets {
+			if strings.HasPrefix(src[i:], tok) {
+				if i == 0 || !isJSIdentChar(src[i-1]) {
+					matched = tok
+					break
+				}
+			}
+		}
+		if matched == "" {
+			b.WriteByte(src[i])
+			i++
+			continue
+		}
+		argStart := i + len(matched)
+		// Find balanced closing paren respecting JS quotes, template literals, and escapes.
+		depth := 1
+		j := argStart
+		var quote byte
+		for j < len(src) && depth > 0 {
+			ch := src[j]
+			if quote != 0 {
+				if ch == '\\' && j+1 < len(src) {
+					j += 2
+					continue
+				}
+				if ch == quote {
+					quote = 0
+				}
+				j++
+				continue
+			}
+			switch ch {
+			case '\'', '"', '`':
+				quote = ch
+			case '(':
+				depth++
+			case ')':
+				depth--
+				if depth == 0 {
+					goto foundEnd
+				}
+			}
+			j++
+		}
+	foundEnd:
+		if depth != 0 {
+			b.WriteString(matched)
+			i = argStart
+			continue
+		}
+		arg := strings.TrimSpace(src[argStart:j])
+		alreadyStaticPrefixed := len(arg) >= 2 &&
+			((arg[0] == '\'' && arg[len(arg)-1] == '\'') ||
+				(arg[0] == '"' && arg[len(arg)-1] == '"') ||
+				(arg[0] == '`' && arg[len(arg)-1] == '`')) &&
+			strings.HasPrefix(arg[1:len(arg)-1], prefix)
+		alreadyWrapped := strings.Contains(arg, "__wbPrevRw")
+		if arg == "" || alreadyStaticPrefixed || alreadyWrapped {
+			b.WriteString(src[i : j+1])
+		} else {
+			b.WriteString(matched)
+			b.WriteString("(window.__wbPrevRw?window.__wbPrevRw(")
+			b.WriteString(arg)
+			b.WriteString("):(")
+			b.WriteString(arg)
+			b.WriteString(")))")
+		}
+		i = j + 1
+	}
+	return b.String()
 }
 
 // ANY /app-preview/:projectId and /app-preview/:projectId/*path
@@ -599,7 +687,7 @@ func (h *webuddyEnvHandlers) previewProxy(c *gin.Context) {
 			// Also rewrite inline JS root-relative location redirects (e.g. location.href = '/login.html')
 			htmlStr = rewriteJSRootNav(htmlStr, prefix)
 			// Inject fetch/XHR/history prefix shim so SPA /api/, /auth/, /files/ calls route through /app-preview/<pid>
-			shim := fmt.Sprintf(`<script>(function(){var P=%q;function rw(u){return(typeof u==='string'&&u.startsWith('/')&&!u.startsWith('//')&&!u.startsWith(P+'/')&&u!==P)?P+u:u;}var f=window.fetch;if(f){window.fetch=function(u,o){return f.call(this,rw(u),o);};}if(window.XMLHttpRequest){var xo=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){var a=Array.prototype.slice.call(arguments);a[1]=rw(u);return xo.apply(this,a);};}if(window.history){['pushState','replaceState'].forEach(function(k){var orig=history[k];if(orig){history[k]=function(s,t,u){return orig.call(this,s,t,u!=null?rw(String(u)):u);};}});}})();</script>`, prefix)
+			shim := fmt.Sprintf(`<script>(function(){var P=%q;function rw(u){return(typeof u==='string'&&u.startsWith('/')&&!u.startsWith('//')&&!u.startsWith(P+'/')&&u!==P)?P+u:u;}window.__wbPrevRw=rw;var f=window.fetch;if(f){window.fetch=function(u,o){return f.call(this,rw(u),o);};}if(window.XMLHttpRequest){var xo=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){var a=Array.prototype.slice.call(arguments);a[1]=rw(u);return xo.apply(this,a);};}if(window.history){['pushState','replaceState'].forEach(function(k){var orig=history[k];if(orig){history[k]=function(s,t,u){return orig.call(this,s,t,u!=null?rw(String(u)):u);};}});}})();</script>`, prefix)
 			lower := strings.ToLower(htmlStr)
 			if idx := strings.Index(lower, "<head>"); idx >= 0 {
 				htmlStr = htmlStr[:idx+6] + shim + htmlStr[idx+6:]
@@ -670,7 +758,7 @@ func authorizedPreviewFrameAncestors() string {
 			return strings.Join(safe, " ")
 		}
 	}
-	return "'self' http://127.0.0.1:* http://localhost:* wails://wails.localhost http://wails.localhost https://wails.localhost"
+	return "'self' http://127.0.0.1:* http://localhost:* wails://wails wails://wails.localhost http://wails.localhost https://wails.localhost"
 }
 
 // rewritePreviewCSP preserves ALL upstream CSP directives (default-src, script-src,
@@ -722,8 +810,11 @@ func isAuthorizedPreviewOrigin(origin, reqHost string) bool {
 	if strings.EqualFold(u.Host, strings.TrimSpace(reqHost)) {
 		return true
 	}
+	if strings.EqualFold(u.Scheme, "wails") {
+		return true
+	}
 	hostLower := strings.ToLower(u.Hostname())
-	if hostLower == "127.0.0.1" || hostLower == "localhost" || hostLower == "wails.localhost" {
+	if hostLower == "127.0.0.1" || hostLower == "localhost" || hostLower == "wails" || hostLower == "wails.localhost" {
 		return true
 	}
 	// Allow origins explicitly listed in WEBUDDY_PREVIEW_FRAME_ANCESTORS.
@@ -1281,6 +1372,27 @@ func (m *candidatePreviewManager) startIsolatedNodeOrStaticProcess(ctx context.C
 			fmt.Sprintf("PUBLIC_URL=%s://127.0.0.1:%d", publicScheme, port),
 			"SESSION_SECRET=webuddy-cand-"+safeTakeoverFilename(inst.CandidateID),
 		)
+		// Auto-seed WExam isolated scratch DATA_DIR before boot so preview opens with demo exams
+		// instead of an empty database (never touches source repo's ./data/exam.db!).
+		seedScript := filepath.Join(inst.SnapshotDir, "scripts", "seed_demo.js")
+		examDBPath := filepath.Join(inst.DataRootDir, "exam.db")
+		if info, sErr := os.Stat(seedScript); sErr == nil && !info.IsDir() {
+			if _, dbErr := os.Stat(examDBPath); dbErr != nil {
+				inst.appendLog("正在为隔离预览初始化测试数据 (scripts/seed_demo.js)...")
+				seedCtx, seedCancel := context.WithTimeout(ctx, 30*time.Second)
+				seedCmd := exec.CommandContext(seedCtx, "node", "scripts/seed_demo.js")
+				seedCmd.Dir = inst.SnapshotDir
+				seedCmd.Env = append(cleanEnv, "DATA_DIR="+inst.DataRootDir)
+				seedOut, runErr := seedCmd.CombinedOutput()
+				seedCancel()
+				if runErr != nil {
+					inst.appendLog(fmt.Sprintf("seed_demo.js 初始化警告: %v (%s)", runErr, strings.TrimSpace(string(seedOut))))
+				} else {
+					inst.appendLog("隔离预览测试数据初始化完成")
+				}
+			}
+		}
+
 		stdout, _ := cmd.StdoutPipe()
 		stderr, _ := cmd.StderrPipe()
 		if err := cmd.Start(); err != nil {
@@ -2060,6 +2172,6 @@ func (h *webuddyEnvHandlers) proxyCandidateRequest(
 }
 
 func buildCandidatePreviewShim(candidateID, prefix, sid string) string {
-	return fmt.Sprintf(`<script>(function(){var CID=%q,P=%q,SID=%q,HDR=%q;try{if(SID)sessionStorage.setItem('wb_cprev_sid:'+CID,SID);}catch(e){}function getSid(){try{return sessionStorage.getItem('wb_cprev_sid:'+CID)||SID;}catch(e){return SID;}}function rw(u){return(typeof u==='string'&&u.startsWith('/')&&!u.startsWith('//')&&!u.startsWith(P+'/')&&u!==P)?P+u:u;}var f=window.fetch;if(f){window.fetch=function(u,o){var opts=Object.assign({},o||{});var h=new Headers(opts.headers||undefined);var s=getSid();if(s&&!h.has(HDR))h.set(HDR,s);opts.headers=h;return f.call(this,rw(u),opts);};}if(window.XMLHttpRequest){var xo=XMLHttpRequest.prototype.open;var xs=XMLHttpRequest.prototype.send;XMLHttpRequest.prototype.open=function(m,u){var a=Array.prototype.slice.call(arguments);a[1]=rw(u);return xo.apply(this,a);};XMLHttpRequest.prototype.send=function(){try{var s=getSid();if(s)this.setRequestHeader(HDR,s);}catch(e){}return xs.apply(this,arguments);};}if(window.history){['pushState','replaceState'].forEach(function(k){var orig=history[k];if(orig){history[k]=function(st,t,u){return orig.call(this,st,t,u!=null?rw(String(u)):u);};}});}document.addEventListener('click',function(ev){var a=ev.target&&ev.target.closest?ev.target.closest('a[href]'):null;if(!a)return;var href=a.getAttribute('href');if(href&&href.startsWith('/')&&!href.startsWith('//')&&!href.startsWith(P+'/')){a.setAttribute('href',P+href);}},true);})();</script>`,
+	return fmt.Sprintf(`<script>(function(){var CID=%q,P=%q,SID=%q,HDR=%q;try{if(SID)sessionStorage.setItem('wb_cprev_sid:'+CID,SID);}catch(e){}function getSid(){try{return sessionStorage.getItem('wb_cprev_sid:'+CID)||SID;}catch(e){return SID;}}function rw(u){return(typeof u==='string'&&u.startsWith('/')&&!u.startsWith('//')&&!u.startsWith(P+'/')&&u!==P)?P+u:u;}window.__wbPrevRw=rw;var f=window.fetch;if(f){window.fetch=function(u,o){var opts=Object.assign({},o||{});var h=new Headers(opts.headers||undefined);var s=getSid();if(s&&!h.has(HDR))h.set(HDR,s);opts.headers=h;return f.call(this,rw(u),opts);};}if(window.XMLHttpRequest){var xo=XMLHttpRequest.prototype.open;var xs=XMLHttpRequest.prototype.send;XMLHttpRequest.prototype.open=function(m,u){var a=Array.prototype.slice.call(arguments);a[1]=rw(u);return xo.apply(this,a);};XMLHttpRequest.prototype.send=function(){try{var s=getSid();if(s)this.setRequestHeader(HDR,s);}catch(e){}return xs.apply(this,arguments);};}if(window.history){['pushState','replaceState'].forEach(function(k){var orig=history[k];if(orig){history[k]=function(st,t,u){return orig.call(this,st,t,u!=null?rw(String(u)):u);};}});}document.addEventListener('click',function(ev){var a=ev.target&&ev.target.closest?ev.target.closest('a[href]'):null;if(!a)return;var href=a.getAttribute('href');if(href&&href.startsWith('/')&&!href.startsWith('//')&&!href.startsWith(P+'/')){a.setAttribute('href',P+href);}},true);})();</script>`,
 		candidateID, prefix, sid, previewSessionHeader)
 }

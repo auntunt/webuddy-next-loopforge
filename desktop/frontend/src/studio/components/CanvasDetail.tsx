@@ -434,7 +434,6 @@ function CandidateAcceptanceCard({
     let cancelled = false;
     void fetch(
       `${apiBase}/api/collab/topics/${encodeURIComponent(topic.id)}/candidates/${encodeURIComponent(candidate.id)}/pr-status`,
-      { credentials: 'include' },
     )
       .then((r) => (r.ok ? r.json() : null))
       .then((data: CandidatePRProgressResponse | null) => {
@@ -456,7 +455,6 @@ function CandidateAcceptanceCard({
         `${apiBase}/api/webuddy/preview/candidates/${encodeURIComponent(candidate.id)}/launch`,
         {
           method: 'POST',
-          credentials: 'include',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             projectId: topic.projectId,
@@ -493,7 +491,6 @@ function CandidateAcceptanceCard({
         `${apiBase}/api/webuddy/preview/candidates/${encodeURIComponent(candidate.id)}/reset`,
         {
           method: 'POST',
-          credentials: 'include',
           headers: { 'Content-Type': 'application/json' },
         },
       );
@@ -514,7 +511,7 @@ function CandidateAcceptanceCard({
     try {
       await fetch(
         `${apiBase}/api/webuddy/preview/candidates/${encodeURIComponent(candidate.id)}/stop`,
-        { method: 'POST', credentials: 'include' },
+        { method: 'POST' },
       );
       setPreviewOpen(false);
       setPreviewState(null);

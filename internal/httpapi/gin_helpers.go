@@ -105,14 +105,23 @@ func cors() gin.HandlerFunc {
 		origin := c.GetHeader("Origin")
 		if origin != "" {
 			u, err := url.Parse(origin)
-			if err != nil || !strings.EqualFold(u.Host, c.Request.Host) {
+			isCandPreview := strings.HasPrefix(c.Request.URL.Path, "/app-preview/_cand/")
+			allowed := err == nil && strings.EqualFold(u.Host, c.Request.Host)
+			if !allowed && isCandPreview {
+				allowed = isAuthorizedPreviewOrigin(origin, c.Request.Host)
+			}
+			if !allowed {
 				c.JSON(http.StatusForbidden, map[string]string{"error": "cross-origin request denied"})
 				c.Abort()
 				return
 			}
 			c.Header("Vary", "Origin")
 			c.Header("Access-Control-Allow-Origin", origin)
-			c.Header("Access-Control-Allow-Headers", "Content-Type")
+			if isCandPreview {
+				c.Header("Access-Control-Allow-Headers", "Content-Type, X-Webuddy-Preview-Session")
+			} else {
+				c.Header("Access-Control-Allow-Headers", "Content-Type")
+			}
 			c.Header("Access-Control-Allow-Methods", "GET,PUT,POST,DELETE,OPTIONS")
 		}
 		if c.Request.Method == http.MethodOptions {
