@@ -1,8 +1,12 @@
 import { useImperativeHandle, useRef, useState, type ReactNode, type Ref } from 'react';
-import { ArrowUpIcon, CheckIcon, FileIcon, PaperclipIcon, XIcon } from 'lucide-react';
+import { ArrowUpIcon, CheckIcon, FileIcon, PaperclipIcon, ShieldCheckIcon, UserCheckIcon, XIcon } from 'lucide-react';
 import { Button } from '../adapters/ui';
 import { autoGrowTextarea, randomUUID, useMediaQuery } from '../adapters/utils';
 import type { ProjectMember } from '../client';
+import {
+  deriveComposerSubmitLabel,
+  formatProjectMemberName,
+} from '../state/studioFocusHelpers';
 import type { Studio } from '../state/useStudioCanvas';
 import { AgentPill } from './AgentSwitch';
 
@@ -111,8 +115,20 @@ export function CommandComposer({
     setBusy(false);
   };
 
-  const submitLabel = intent === 'ai' ? '开始做' : '发给团队';
-  const memberLabel = (m: ProjectMember) => m.displayName || m.chineseName || m.loginName;
+  const currentUserId = canvas?.currentUser?.id;
+  const assignedToColleague = Boolean(
+    draft?.assigneeUserId && (!currentUserId || draft.assigneeUserId !== currentUserId),
+  );
+  const submitLabel = deriveComposerSubmitLabel({
+    canvas: Boolean(canvas),
+    intent,
+    expanded,
+    assigneeUserId: draft?.assigneeUserId,
+    currentUserId,
+    members,
+  });
+  const showRoleBar = canCreate && members.length > 0;
+  const memberLabel = (m: ProjectMember) => formatProjectMemberName(m);
 
   return (
     <footer data-wb="composer-wrap" hidden={hidden}>
@@ -125,7 +141,7 @@ export function CommandComposer({
       <form
         data-wb="composer"
         data-expanded={expanded}
-        data-compact={!canvas && !expanded && canCreate && !ready && !target}
+        data-compact={!canvas && !expanded && canCreate && !ready && !target && !showRoleBar}
         onSubmit={(e) => {
           e.preventDefault();
           void send();
@@ -148,11 +164,11 @@ export function CommandComposer({
                     </button>
                   ))}
                 </div>
-                {intent === 'ai' && <AgentPill s={canvas} />}
+                {intent === 'ai' && !assignedToColleague && <AgentPill s={canvas} />}
               </>
             )}
 
-            {!canvas && (ready || expanded || target) && (
+            {!canvas && (ready || expanded || target || showRoleBar) && (
               <small>
                 {canCreate && !target ? '发到全队 · ' + (projectName || '未指定项目') : label}
               </small>
@@ -188,10 +204,11 @@ export function CommandComposer({
             />
           </div>
         )}
-        {expanded && canCreate && members.length > 0 && (
-          <div data-wb="role-assign-bar">
-            <label>
-              执行人
+        {showRoleBar && (
+          <div data-wb="role-assign-bar" aria-label="指派执行人与复核人">
+            <label data-selected={draft?.assigneeUserId ? 'true' : 'false'}>
+              <UserCheckIcon size={12} aria-hidden="true" />
+              <span>执行人</span>
               <select
                 aria-label="指定执行人"
                 disabled={busy}
@@ -210,9 +227,24 @@ export function CommandComposer({
                   </option>
                 ))}
               </select>
+              {draft?.assigneeUserId && (
+                <button
+                  type="button"
+                  data-wb="role-clear"
+                  aria-label="清除执行人"
+                  disabled={busy}
+                  onClick={(e) => {
+                    e.preventDefault();
+                    setDraft({ ...lock(), assigneeUserId: undefined });
+                  }}
+                >
+                  <XIcon size={11} />
+                </button>
+              )}
             </label>
-            <label>
-              正式复核人
+            <label data-selected={draft?.reviewerUserId ? 'true' : 'false'}>
+              <ShieldCheckIcon size={12} aria-hidden="true" />
+              <span>复核人</span>
               <select
                 aria-label="指定正式复核人"
                 disabled={busy}
@@ -231,9 +263,23 @@ export function CommandComposer({
                   </option>
                 ))}
               </select>
+              {draft?.reviewerUserId && (
+                <button
+                  type="button"
+                  data-wb="role-clear"
+                  aria-label="清除复核人"
+                  disabled={busy}
+                  onClick={(e) => {
+                    e.preventDefault();
+                    setDraft({ ...lock(), reviewerUserId: undefined });
+                  }}
+                >
+                  <XIcon size={11} />
+                </button>
+              )}
             </label>
-            <label>
-              最终签收人
+            <label data-selected={draft?.signerUserId ? 'true' : 'false'}>
+              <span>签收人</span>
               <select
                 aria-label="指定最终签收人"
                 disabled={busy}
@@ -252,6 +298,20 @@ export function CommandComposer({
                   </option>
                 ))}
               </select>
+              {draft?.signerUserId && (
+                <button
+                  type="button"
+                  data-wb="role-clear"
+                  aria-label="清除签收人"
+                  disabled={busy}
+                  onClick={(e) => {
+                    e.preventDefault();
+                    setDraft({ ...lock(), signerUserId: undefined });
+                  }}
+                >
+                  <XIcon size={11} />
+                </button>
+              )}
             </label>
           </div>
         )}
@@ -281,6 +341,9 @@ export function CommandComposer({
               !canvas &&
               !expanded &&
               !draft?.title &&
+              !draft?.assigneeUserId &&
+              !draft?.reviewerUserId &&
+              !draft?.signerUserId &&
               value.startsWith('找 ') &&
               !draft?.files.length
             ) {
@@ -331,11 +394,12 @@ export function CommandComposer({
         <Button
           type="submit"
           variant={ready ? 'default' : 'ghost'}
-          size={canvas || expanded ? 'default' : 'icon'}
-          aria-label={canvas ? submitLabel : expanded ? '提交需求' : '发送'}
+          size={canvas || expanded || assignedToColleague ? 'default' : 'icon'}
+          data-text-submit={canvas || expanded || assignedToColleague ? 'true' : undefined}
+          aria-label={submitLabel}
           disabled={busy || !ready}
         >
-          {canvas ? submitLabel : expanded ? '提交需求' : <ArrowUpIcon size={16} />}
+          {canvas || expanded || assignedToColleague ? submitLabel : <ArrowUpIcon size={16} />}
         </Button>
         {!!draft?.files.length && (
           <div data-wb="attachment-list">

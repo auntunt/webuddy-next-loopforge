@@ -151,7 +151,10 @@ function focusDrawer(node: HTMLFormElement | null) {
 
 const envOptions = Object.entries(environments).map(([value, label]) => ({ value, label }));
 type Drawer = 'register' | 'return' | 'signoff' | 'sample' | 'target' | 'formal_review' | 'promote_rule';
-export type SheetHandle = { openSignoff: () => void };
+export type SheetHandle = {
+  openSignoff: () => void;
+  openDelivery: () => void;
+};
 
 export function DeliverySheetPanel({
   base,
@@ -160,6 +163,7 @@ export function DeliverySheetPanel({
   defaultOpen = false,
   signOnOpen = false,
   onChanged,
+  onSignoffSuccess,
   ref,
 }: {
   base: string;
@@ -168,6 +172,7 @@ export function DeliverySheetPanel({
   defaultOpen?: boolean;
   signOnOpen?: boolean;
   onChanged: () => Promise<unknown>;
+  onSignoffSuccess?: (candidateId?: string) => void;
   ref?: Ref<SheetHandle>;
 }) {
   const view = deliverySheet(detail);
@@ -253,7 +258,16 @@ export function DeliverySheetPanel({
   useImperativeHandle(ref, () => ({
     openSignoff() {
       if (!busy && !blocked && canSign && !drawer) start('signoff');
-      else setOpen(true);
+      else if (!busy && !blocked && active && formalReviewRequired && !formalReviewApproved && !drawer) {
+        start('formal_review');
+      } else setOpen(true);
+      panel.current?.scrollIntoView({ block: 'nearest' });
+    },
+    openDelivery() {
+      setOpen(true);
+      if (!busy && !blocked && active && formalReviewRequired && !formalReviewApproved && !drawer) {
+        start('formal_review');
+      }
       panel.current?.scrollIntoView({ block: 'nearest' });
     },
   }));
@@ -364,7 +378,21 @@ export function DeliverySheetPanel({
         }
       }
       setDrawer(null);
-      await onChanged().catch(() => setError('已保存，刷新失败，请重新读取交付单。'));
+      const notifySignoff =
+        kind === 'signoff' ||
+        kind === 'formal_review' ||
+        kind === 'sample' ||
+        kind === 'target' ||
+        kind === 'return';
+      try {
+        await onChanged();
+      } catch {
+        setError('已保存，刷新失败，请重新读取交付单。');
+      } finally {
+        if (notifySignoff) {
+          onSignoffSuccess?.(current?.id);
+        }
+      }
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     }
