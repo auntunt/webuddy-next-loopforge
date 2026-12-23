@@ -1333,6 +1333,10 @@ function bind(){
     if(modal.id==='scheduleModal')return closeScheduleJobModal();
     modal.classList.remove('open');
   }));
+  const isApplePlatform=/mac|iphone|ipad|ipod/i.test(String(navigator?.userAgentData?.platform||navigator?.platform||navigator?.userAgent||''));
+  const cmdKLabel=isApplePlatform?'⌘K':'Ctrl+K';
+  if($('#commandPaletteKbd'))$('#commandPaletteKbd').textContent=cmdKLabel;
+  if($('#commandPaletteFooterKbd'))$('#commandPaletteFooterKbd').textContent=`${cmdKLabel} 快速唤起`;
   document.addEventListener('keydown',e=>{
     if((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==='k'){e.preventDefault();openCommandPalette();return}
     if(!$('#commandPalette').hidden){

@@ -61,6 +61,17 @@ type DeliveryCheck struct {
 	Summary string `json:"summary,omitempty"`
 }
 
+// DeliveryRemoteDependency tracks a delivered file path that recipients must fetch
+// via a specific shared Git commit (rather than direct HTTP upload) so cross-round
+// rework candidates inherit and re-verify remote reachability even after later rounds.
+type DeliveryRemoteDependency struct {
+	Path         string `json:"path"`
+	RepositoryID string `json:"repositoryId,omitempty"`
+	RepoOrigin   string `json:"repoOrigin,omitempty"`
+	HeadCommit   string `json:"headCommit,omitempty"`
+	PublishedRef string `json:"publishedRef,omitempty"`
+}
+
 // DeliveryCandidate is a concrete artifact/version offered for verification & acceptance.
 type DeliveryCandidate struct {
 	RequestID                string             `json:"requestId,omitempty"`
@@ -93,9 +104,10 @@ type DeliveryCandidate struct {
 	OmittedFilesCommittedInHead   bool               `json:"omittedFilesCommittedInHead,omitempty"`
 	OmittedFilesPublishedOnRemote bool               `json:"omittedFilesPublishedOnRemote,omitempty"`
 	PublishedRef                  string             `json:"publishedRef,omitempty"`
-	ArtifactCompletenessReason    string             `json:"artifactCompletenessReason,omitempty"`
-	RemoteArtifactPaths           []string           `json:"remoteArtifactPaths,omitempty"`
-	UnretrievableArtifacts        []string           `json:"unretrievableArtifacts,omitempty"`
+	ArtifactCompletenessReason    string                     `json:"artifactCompletenessReason,omitempty"`
+	RemoteArtifactPaths           []string                   `json:"remoteArtifactPaths,omitempty"`
+	RemoteDependencies            []DeliveryRemoteDependency `json:"remoteDependencies,omitempty"`
+	UnretrievableArtifacts        []string                   `json:"unretrievableArtifacts,omitempty"`
 	PatchDownloadURL            string             `json:"patchDownloadUrl,omitempty"`
 	GitFetchHint             string             `json:"gitFetchHint,omitempty"`
 	Artifacts                []DeliveryArtifact `json:"artifacts,omitempty"`
@@ -157,16 +169,23 @@ type CollabTopicReview struct {
 }
 
 type DeliveryTopicSummary struct {
-	ID            string    `json:"id"`
-	ProjectID     string    `json:"projectId"`
-	RepositoryID  string    `json:"repositoryId,omitempty"`
-	Title         string    `json:"title"`
+	ID             string    `json:"id"`
+	ProjectID      string    `json:"projectId"`
+	RepositoryID   string    `json:"repositoryId,omitempty"`
+	Title          string    `json:"title"`
 	Status         string    `json:"status"` // draft | active | resolved (kept distinct from deliveryStage!)
 	ContextVersion int       `json:"contextVersion,omitempty"`
 	BaseBranch     string    `json:"baseBranch,omitempty"`
-	HeadCommitSHA string    `json:"headCommitSha,omitempty"`
-	UpdatedBy     string    `json:"updatedBy,omitempty"`
-	UpdatedAt     time.Time `json:"updatedAt"`
+	HeadCommitSHA  string    `json:"headCommitSha,omitempty"`
+	AssigneeUserID int64     `json:"assigneeUserId,omitempty"`
+	AssigneeName   string    `json:"assigneeName,omitempty"`
+	ReviewerUserID int64     `json:"reviewerUserId,omitempty"`
+	ReviewerName   string    `json:"reviewerName,omitempty"`
+	SignerUserID   int64     `json:"signerUserId,omitempty"`
+	SignerName     string    `json:"signerName,omitempty"`
+	CreatedBy      string    `json:"createdBy,omitempty"`
+	UpdatedBy      string    `json:"updatedBy,omitempty"`
+	UpdatedAt      time.Time `json:"updatedAt"`
 }
 
 type DeliveryDecisionRevision struct {

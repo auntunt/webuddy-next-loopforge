@@ -485,6 +485,13 @@ export interface DeliveryTopicSummary {
   status: string;
   baseBranch?: string;
   headCommitSha?: string;
+  assigneeUserId?: number;
+  assigneeName?: string;
+  reviewerUserId?: number;
+  reviewerName?: string;
+  signerUserId?: number;
+  signerName?: string;
+  createdBy?: string;
   updatedBy?: string;
   updatedAt: string;
 }
@@ -571,6 +578,8 @@ export interface UnifiedDeliverySheet {
   linkedCodeReview?: DeliveryCodeReviewSummary;
   linkedAutoTestRuns: DeliveryAutoTestSummary[];
   formalReview?: CollabFormalReviewSummary | null;
+  viewerUserId?: number;
+  viewerName?: string;
   nextOwner?: string;
   nextGap: string;
   generatedAt: string;
@@ -656,6 +665,11 @@ export interface CollabTopicDetail {
     stateLabel?: string;
     headline?: string;
     nextActor?: string;
+    assigneeUserId?: number;
+    assigneeName?: string;
+    reviewerUserId?: number;
+    reviewerName?: string;
+    signerUserId?: number;
     signerName?: string;
     forMe?: boolean;
     allowedActions?: string[];

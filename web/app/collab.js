@@ -4620,7 +4620,9 @@ function collabRenderProgress() {
   if (reverifyBtn) reverifyBtn.onclick = collabAction(async e => {
     const button = e.currentTarget;
     if (button.disabled) return;
+    const followSnap = collabSnapshotFollowDraft(t.id, candidate);
     button.disabled = true;
+    collabSetFollowEditorLocked(true);
     try {
       let curDetail = collabUI.detail?.topic?.id === t.id ? collabUI.detail : d;
       let curTopic = curDetail.topic || t;
@@ -4636,7 +4638,7 @@ function collabRenderProgress() {
         curDetail = collabUI.detail?.topic?.id === t.id ? collabUI.detail : curDetail;
         curTopic = curDetail.topic || curTopic;
       }
-      const extraText = collabCurrentFollowDraftText(t.id, candidate);
+      const extraText = followSnap.extraText;
       const baseFeedback = byRule
         ? '请按最新团队规则重新验证并更新交付。'
         : '请按最新要求重新验证并更新交付。';
@@ -4652,14 +4654,14 @@ function collabRenderProgress() {
       const expRound = Number(candidate?.round || curTopic?.activeRound || 0);
       if (expRound > 0) payload.expectedRound = expRound;
       const res = await collabPost(t.id, '/follow-up', payload);
-      collabClearCurrentFollowDraft(t.id, candidate);
+      const preservedNewInput = collabClearSubmittedFollowDraft(followSnap);
       collabIndicators(curTopic);
       fetch('http://127.0.0.1:17390/api/collab/commands/poll', {
         method:'POST', credentials:'omit', redirect:'error', signal:AbortSignal.timeout(1500),
       }).catch(() => null);
       if (res?.deliveryState === 'waiting_rule_fix' && res?.message) {
         toast(res.message, 'warn');
-      } else {
+      } else if (!preservedNewInput) {
         toast(byRule ? '已提交按新规则复验' : '已提交按新要求复验');
       }
       await collabRefreshCards(t.id);
@@ -4675,6 +4677,7 @@ function collabRenderProgress() {
       }
       throw err;
     } finally {
+      collabSetFollowEditorLocked(false);
       if (button.isConnected) button.disabled = false;
     }
   });
@@ -4698,7 +4701,9 @@ function collabRenderProgress() {
   if (adoptLateBtn) adoptLateBtn.onclick = collabAction(async e => {
     const button = e.currentTarget;
     if (button.disabled) return;
+    const followSnap = collabSnapshotFollowDraft(t.id, candidate);
     button.disabled = true;
+    collabSetFollowEditorLocked(true);
     try {
       let curDetail = collabUI.detail?.topic?.id === t.id ? collabUI.detail : d;
       let curTopic = curDetail.topic || t;
@@ -4715,7 +4720,7 @@ function collabRenderProgress() {
         curDetail = collabUI.detail?.topic?.id === t.id ? collabUI.detail : curDetail;
         curTopic = curDetail.topic || curTopic;
       }
-      const extraText = collabCurrentFollowDraftText(t.id, candidate);
+      const extraText = followSnap.extraText;
       const feedback = extraText || '请将待处理补充意见一并纳入下一轮修改';
       const payload = {
         feedback,
@@ -4728,7 +4733,7 @@ function collabRenderProgress() {
       const expRound = Number(candidate?.round || curTopic?.activeRound || 0);
       if (expRound > 0) payload.expectedRound = expRound;
       const res = await collabPost(t.id, '/follow-up', payload);
-      collabClearCurrentFollowDraft(t.id, candidate);
+      const preservedNewInput = collabClearSubmittedFollowDraft(followSnap);
       collabIndicators(curTopic);
       fetch('http://127.0.0.1:17390/api/collab/commands/poll', {
         method:'POST', credentials:'omit', redirect:'error', signal:AbortSignal.timeout(1500),
@@ -4736,10 +4741,12 @@ function collabRenderProgress() {
       const targetName = res?.targetDeviceName || curTopic.executorDeviceName || '执行设备';
       if (res?.deliveryState === 'waiting_rule_fix' && res?.message) {
         toast(res.message, 'warn');
-      } else if (res?.deviceOnline) {
-        toast(`已将待处理补充意见纳入下一轮修改（正在送达 ${targetName}）`);
-      } else {
-        toast(`已将待处理补充意见纳入下一轮修改（${targetName}恢复后继续）`);
+      } else if (!preservedNewInput) {
+        if (res?.deviceOnline) {
+          toast(`已将待处理补充意见纳入下一轮修改（正在送达 ${targetName}）`);
+        } else {
+          toast(`已将待处理补充意见纳入下一轮修改（${targetName}恢复后继续）`);
+        }
       }
       await collabRefreshCards(t.id);
       if (collabUI.detail?.topic?.id === t.id) collabRender();
@@ -4754,6 +4761,7 @@ function collabRenderProgress() {
       }
       throw err;
     } finally {
+      collabSetFollowEditorLocked(false);
       if (button.isConnected) button.disabled = false;
     }
   });
@@ -4893,12 +4901,99 @@ function collabIsFollowDraftStale(draft, candidate) {
   const cr = Number(candidate.round || 0);
   return dr > 0 && cr > 0 && dr < cr;
 }
+let collabFollowDraftRevSeq = 0;
+const collabFollowDraftRevByTopic = {};
+function collabBumpFollowDraftRev(topicId) {
+  collabFollowDraftRevSeq += 1;
+  collabFollowDraftRevByTopic[topicId] = collabFollowDraftRevSeq;
+  if (followUps[topicId]) followUps[topicId].draftRev = collabFollowDraftRevSeq;
+  return collabFollowDraftRevSeq;
+}
+function collabGetFollowDraftRev(topicId) {
+  return Number(collabFollowDraftRevByTopic[topicId] || followUps[topicId]?.draftRev || 0);
+}
 function collabCurrentFollowDraftText(topicId, candidate) {
   const draft = followUps[topicId];
   if (collabIsFollowDraftStale(draft, candidate)) return '';
   const form = $('#ctFollow');
   if (form?.dataset?.staleDraft === '1') return '';
   return String(form?.elements?.text?.value || draft?.text || '').trim();
+}
+function collabSnapshotFollowDraft(topicId, candidate) {
+  const draft = followUps[topicId];
+  const stale = collabIsFollowDraftStale(draft, candidate);
+  const form = $('#ctFollow');
+  const formStale = form?.dataset?.staleDraft === '1';
+  const extraText = (stale || formStale)
+    ? ''
+    : String(form?.elements?.text?.value || draft?.text || '').trim();
+  const rawValue = (stale || formStale)
+    ? ''
+    : String(form?.elements?.text?.value ?? draft?.text ?? '');
+  return {
+    topicId,
+    candidate,
+    extraText,
+    rawValue,
+    draftRev: collabGetFollowDraftRev(topicId),
+    hadActiveDraft: !stale && !formStale && (Boolean(draft) || extraText !== ''),
+  };
+}
+function collabSetFollowEditorLocked(locked) {
+  const form = $('#ctFollow');
+  if (form?.elements?.text) form.elements.text.readOnly = Boolean(locked);
+  const submitBtn = form?.querySelector?.('button');
+  if (submitBtn) submitBtn.disabled = Boolean(locked);
+  const notice = $('#ctFollowNotice');
+  for (const sel of ['#ctFollowCarryOver', '#ctFollowRewrite', '#ctFollowReplacePrev', '#ctFollowDiscardPrev', '#ctFollowUndoCarryOver']) {
+    const el = notice?.querySelector?.(sel);
+    if (el) el.disabled = Boolean(locked);
+  }
+}
+function collabClearSubmittedFollowDraft(snap) {
+  if (!snap) return false;
+  const {topicId, candidate, extraText, rawValue, draftRev, hadActiveDraft} = snap;
+  const draft = followUps[topicId];
+  const isCurrentTopic = !collabUI.detail?.topic?.id || collabUI.detail.topic.id === topicId;
+  const form = isCurrentTopic ? $('#ctFollow') : null;
+  if (collabIsFollowDraftStale(draft, candidate)) return false;
+  if (form?.dataset?.staleDraft === '1') return false;
+  const curRev = collabGetFollowDraftRev(topicId);
+  const curDraftText = String(draft?.text ?? '');
+  const curFormVal = form?.elements?.text ? String(form.elements.text.value ?? '') : null;
+  const textChanged = (curRev !== draftRev)
+    || (curDraftText.trim() !== '' && curDraftText.trim() !== extraText)
+    || (curFormVal !== null && curFormVal !== rawValue && curFormVal.trim() !== '' && curFormVal.trim() !== extraText);
+  if (textChanged) {
+    const preserved = (curFormVal !== null && curFormVal.trim() !== '') ? curFormVal : curDraftText;
+    if (preserved.trim()) {
+      if (followUps[topicId]) {
+        followUps[topicId].text = preserved;
+      } else {
+        followUps[topicId] = {
+          candidateId: candidate?.id || '',
+          candidateLabel: candidate?.versionLabel || '',
+          expectedRound: Number(candidate?.round || 0),
+          text: preserved,
+          requestId: collabRequestId(),
+          draftRev: curRev,
+        };
+      }
+      collabPersist();
+      if (form?.elements?.text && form.elements.text.value !== preserved) {
+        form.elements.text.value = preserved;
+      }
+    }
+    toast('刚才新增的内容还没有发送，已为你保留在输入框中。', 'warn');
+    return true;
+  }
+  if (!hadActiveDraft) return false;
+  if (followUps[topicId]) {
+    delete followUps[topicId];
+    collabPersist();
+  }
+  if (form?.elements?.text) form.elements.text.value = '';
+  return false;
 }
 function collabClearCurrentFollowDraft(topicId, candidate) {
   const draft = followUps[topicId];
@@ -5346,10 +5441,12 @@ function collabSyncFollowUpForm(t, progress) {
     </div>`;
     const carryBtn = notice.querySelector?.('#ctFollowCarryOver');
     if (carryBtn) carryBtn.onclick = () => {
+      if (carryBtn.disabled) return;
       const curD = collabUI.detail?.topic?.id === id ? collabUI.detail : detail;
       const curP = curD ? collabProgress(curD) : prog;
       const txt = String(followUps[id]?.text ?? oldText);
       followUps[id] = collabNewFollowDraft(curD, curP, txt);
+      collabBumpFollowDraftRev(id);
       collabPersist();
       if (form?.elements?.text) form.elements.text.value = txt;
       collabSyncFollowUpForm(curD?.topic || t, curP);
@@ -5358,9 +5455,11 @@ function collabSyncFollowUpForm(t, progress) {
     };
     const rewriteBtn = notice.querySelector?.('#ctFollowRewrite');
     if (rewriteBtn) rewriteBtn.onclick = () => {
+      if (rewriteBtn.disabled) return;
       const curD = collabUI.detail?.topic?.id === id ? collabUI.detail : detail;
       const curP = curD ? collabProgress(curD) : prog;
       followUps[id] = collabNewFollowDraft(curD, curP, '');
+      collabBumpFollowDraftRev(id);
       collabPersist();
       if (form?.elements?.text) form.elements.text.value = '';
       collabSyncFollowUpForm(curD?.topic || t, curP);
@@ -5518,6 +5617,7 @@ function collabBindFollowUp(t) {
     if (!followUps[id]) return;
     const hadText = String(followUps[id].text || '').trim() !== '';
     followUps[id].text = form.elements.text.value;
+    collabBumpFollowDraftRev(id);
     const nowText = String(followUps[id].text || '').trim() !== '';
     collabPersist(); collabIndicators(t);
     if (followUps[id].previousDraft && hadText !== nowText) {
@@ -5528,13 +5628,17 @@ function collabBindFollowUp(t) {
     e.preventDefault();
     const follow = followUps[id], button = form.querySelector?.('button');
     const curDetail = collabUI.detail?.topic?.id === id ? collabUI.detail : null;
+    const curProgAtClick = curDetail ? collabProgress(curDetail) : null;
     const hasPendingLate = Number(curDetail?.workSummary?.lateFeedbackCount || 0) > 0;
     const resolvedText = String(follow?.text || form.elements.text?.value || '').trim()
       || (hasPendingLate ? '请将待处理补充意见一并纳入下一轮修改' : '');
     if (button?.disabled || !resolvedText) return;
     if (follow && !follow.text?.trim()) follow.text = resolvedText;
+    const followSnap = collabSnapshotFollowDraft(id, curProgAtClick?.candidate);
+    const snapFeedback = follow ? String(follow.text || resolvedText) : resolvedText;
     if (button) button.disabled = true;
     form.elements.text.readOnly = true;
+    collabSetFollowEditorLocked(true);
     try {
       let curTopic = collabUI.detail?.topic?.id === id ? collabUI.detail.topic : t;
       const curProg = collabUI.detail?.topic?.id === id ? collabProgress(collabUI.detail) : null;
@@ -5553,7 +5657,7 @@ function collabBindFollowUp(t) {
         curTopic = collabUI.detail?.topic?.id === id ? collabUI.detail.topic : curTopic;
       }
       const payload = {
-        feedback: follow.text,
+        feedback: snapFeedback,
         candidateId: follow.candidateId,
         requestId: follow.requestId,
         parentEntryId: follow.parentEntryId,
@@ -5565,8 +5669,10 @@ function collabBindFollowUp(t) {
       // Always record return + feedback + queued command on the shared server first
       // so reviewers on browser-only devices never need a local Companion or repository.
       const res = await collabPost(id, '/follow-up', payload);
-      if (followUps[id] === follow) delete followUps[id];
-      collabPersist();
+      if (!collabClearSubmittedFollowDraft(followSnap) && followUps[id] === follow) {
+        delete followUps[id];
+        collabPersist();
+      }
       // Best-effort nudge to a local Companion (only claims commands targeting its own deviceId).
       fetch('http://127.0.0.1:17390/api/collab/commands/poll', {
         method:'POST', credentials:'omit', redirect:'error', signal:AbortSignal.timeout(1500),

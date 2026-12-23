@@ -926,3 +926,123 @@ test('WExam P2 (7edc7241 ownok5 mixed-direct): torn snapshot with stale running 
   const presV2Run = taskPresentation(v2RunningDetail.topic, v2RunningDetail, null, undefined, doneLoop);
   assert.equal(presV2Run.displayLabel, '正在做', 'control: genuine round-2 running over V1 must remain 正在做');
 });
+
+test('WExam P1 (31e2a709 teamcache & owndirect): stale running workSummary + delivered V1 must NEVER substitute executor as reviewer or drop self-signer forMe', () => {
+  // 1. teamcache: Linxi is executor, Suning is reviewer, Zhouyue is signer.
+  // Both detail reads return stale running workSummary (nextActor='林溪', forMe=false), while deliverySheet has V1 tech_ready!
+  const teamTopic = {
+    id: 'ct_teamcache_31e',
+    projectId: 'proj-wexam',
+    slug: 'teamcache',
+    title: '断点续学',
+    status: 'active',
+    activeRound: 1,
+    docMarkdown: '实现断点续学',
+    assigneeUserId: 4,
+    assigneeName: '林溪',
+    reviewerUserId: 5,
+    reviewerName: '苏宁',
+    signerUserId: 3,
+    signerName: '周悦',
+    createdAt: '2026-12-23T01:00:00Z',
+    updatedAt: '2026-12-23T01:05:00Z',
+  };
+  const v1Cand = {
+    id: 'dc_tc_v1',
+    round: 1,
+    versionLabel: 'V1',
+    commitOrRef: 'abc123',
+    targetEnv: 'local_sample',
+    verificationStatus: 'passed',
+    evidenceComplete: true,
+    createdAt: '2026-12-23T01:00:05Z',
+    isCurrent: true,
+    receipts: [],
+    autoTestRuns: [],
+  };
+  const staleTeamDetail = {
+    topic: teamTopic,
+    sources: [],
+    entries: [],
+    commands: [{ id: 'cmd_tc1', kind: 'start', status: 'applied', round: 1 }],
+    latestRun: {
+      id: 'run_tc1',
+      round: 1,
+      status: 'running',
+      verdict: 'running',
+      createdAt: '2026-12-23T01:00:01Z',
+      updatedAt: '2026-12-23T01:00:02Z',
+    },
+    formalReview: { required: true, status: 'pending', valid: false, reviewerUserId: 5, reviewerName: '苏宁' },
+    deliverySheet: {
+      topic: { id: teamTopic.id, projectId: teamTopic.projectId, title: teamTopic.title, status: 'active', updatedAt: teamTopic.updatedAt },
+      deliveryStage: 'tech_ready',
+      currentCandidateId: v1Cand.id,
+      currentCandidate: v1Cand,
+      candidates: [v1Cand],
+      acceptanceReceipts: [],
+      linkedAutoTestRuns: [],
+      nextGap: 'V1 样例通过，可验收',
+      generatedAt: '2026-12-23T01:00:05Z',
+    },
+    workSummary: {
+      state: 'running',
+      stateLabel: '执行中',
+      nextActor: '林溪',
+      assigneeUserId: 4,
+      assigneeName: '林溪',
+      reviewerUserId: 5,
+      reviewerName: '苏宁',
+      signerUserId: 3,
+      signerName: '周悦',
+      round: 1,
+      forMe: false,
+      allowedActions: [],
+    },
+  };
+  const presTeam = taskPresentation(teamTopic, staleTeamDetail, null, undefined, null);
+  assert.equal(presTeam.displayLabel, '等苏宁复核', 'P1 REPRODUCED [teamcache]: stale running workSummary.nextActor (林溪) must NEVER be displayed as 等林溪复核!');
+  assert.equal(presTeam.forMe, false);
+
+  // Also test when reviewerName is genuinely unknown during stale detail -> must show 正在确认复核人, NEVER 等林溪复核!
+  const unknownRevTopic = { ...teamTopic, reviewerName: '' };
+  const unknownRevDetail = {
+    ...staleTeamDetail,
+    topic: unknownRevTopic,
+    formalReview: { required: true, status: 'pending', valid: false, reviewerUserId: 5, reviewerName: '' },
+    workSummary: { ...staleTeamDetail.workSummary, reviewerName: '' },
+  };
+  const presUnknownRev = taskPresentation(unknownRevTopic, unknownRevDetail, null, undefined, null);
+  assert.equal(presUnknownRev.displayLabel, '正在确认复核人', 'P1 REPRODUCED [teamcache unknown reviewer]: must show 正在确认复核人 instead of 等林溪复核');
+
+  // 2. owndirect: Linxi is BOTH executor and signer, no reviewer.
+  // Stale running workSummary has forMe=false, nextActor='林溪', while deliverySheet already has V1 tech_ready!
+  const ownTopic = {
+    ...teamTopic,
+    id: 'ct_owndirect_31e',
+    reviewerUserId: 0,
+    reviewerName: '',
+    signerUserId: 4,
+    signerName: '林溪',
+  };
+  const staleOwnDetail = {
+    ...staleTeamDetail,
+    topic: ownTopic,
+    formalReview: { required: false, status: 'pending', valid: false },
+    workSummary: {
+      state: 'running',
+      stateLabel: '执行中',
+      nextActor: '林溪',
+      assigneeUserId: 4,
+      assigneeName: '林溪',
+      signerUserId: 4,
+      signerName: '林溪',
+      round: 1,
+      forMe: false,
+      allowedActions: [],
+    },
+  };
+  const presOwn = taskPresentation(ownTopic, staleOwnDetail, null, undefined, null);
+  assert.equal(presOwn.displayLabel, '等你确认', 'P1 REPRODUCED [owndirect]: self-signer must remain 等你确认 instead of degrading to 等林溪确认');
+  assert.equal(presOwn.forMe, true);
+});

@@ -120,7 +120,7 @@ export function CommandPalette({ open, items, headerBanner, onClose }: CommandPa
                 }
               }
             }}
-            placeholder="搜索任务、工作区或操作"
+            placeholder="搜索工作区、快捷操作或视图"
             className="flex-1 bg-transparent text-[13px] text-[var(--foreground)] outline-none placeholder:text-[var(--muted-foreground)]"
           />
           <kbd className="rounded border border-[var(--border)] bg-[var(--card)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--muted-foreground)]">

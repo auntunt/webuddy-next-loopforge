@@ -5,6 +5,7 @@ import { Button } from "../adapters/ui";
 import { useTaskCards } from "./TaskBoard";
 import { plainSummary } from "../state/taskState";
 import { Fragment, useEffect, useRef, useState } from "react";
+import { detectDesktopOS } from "../../lib/backgroundState";
 import {
   webuddyCompanionApi as api,
   type CollabKBSearchItem,
@@ -147,6 +148,7 @@ export function CommandPalette({
       </>
     );
   };
+  const createShortcut = detectDesktopOS() === "darwin" ? "⌘↵" : "Ctrl+↵";
   return (
     <>
       <button
@@ -236,7 +238,7 @@ export function CommandPalette({
             <p>没有找到相关事项或文档</p>
             {canCreate && (
               <Button variant="ghost" size="sm" onClick={() => onCreate(query)}>
-                ⌘↵ 新建事项
+                {createShortcut} 新建事项
               </Button>
             )}
           </div>
@@ -246,7 +248,7 @@ export function CommandPalette({
           {canCreate && (
             <>
               {" "}
-              · <Kbd>⌘↵</Kbd> 新建
+              · <Kbd>{createShortcut}</Kbd> 新建
             </>
           )}
         </footer>

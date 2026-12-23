@@ -942,8 +942,8 @@ export function CanvasDetail({
           <div data-wb="loop-strip" data-status={loopSuperseded ? 'done' : loop.status}>
             <div data-wb="loop-head">
               <strong>
-                后台持续推进 · {toolDisplayName(loop.tool)} · 第 {loop.attempt}/{loop.maxAttempts}{' '}
-                轮 · {statusDisplay}
+                后台持续推进 · {toolDisplayName(loop.tool)} · 第 {loop.round || candidate?.round || 1}{' '}
+                轮 · 第 {loop.attempt}/{loop.maxAttempts} 次尝试 · {statusDisplay}
               </strong>
               {loopActive && (
                 <button

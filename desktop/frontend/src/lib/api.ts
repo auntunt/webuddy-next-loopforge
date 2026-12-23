@@ -67,17 +67,29 @@ export async function pickRepoFolder(): Promise<string> {
 }
 
 export class ApiError extends Error {
+  readonly status: number;
+  readonly code?: string;
+  readonly dirtyFiles?: string[];
   readonly data?: Record<string, unknown>;
   constructor(
     message: string,
-    readonly status: number,
-    readonly code?: string,
-    readonly dirtyFiles?: string[],
+    status: number,
+    code?: string,
+    dirtyFiles?: string[],
     data?: Record<string, unknown>,
   ) {
     super(message);
+    this.status = status;
+    this.code = code;
+    this.dirtyFiles = dirtyFiles;
     this.data = data;
   }
+}
+
+export function isValidStateResponse(v: unknown): v is StateResponse {
+  if (!v || typeof v !== 'object') return false;
+  const obj = v as Record<string, unknown>;
+  return Array.isArray(obj.worktrees);
 }
 
 async function req<T>(path: string, opts: RequestInit & { timeoutMs?: number } = {}): Promise<T> {
@@ -91,12 +103,30 @@ async function req<T>(path: string, opts: RequestInit & { timeoutMs?: number } =
       ...fetchOpts,
       signal: fetchOpts.signal ?? ac?.signal,
     });
-    const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
     if (!res.ok) {
-      const errMsg = typeof data.error === 'string' && data.error ? data.error : `HTTP ${res.status}`;
-      const code = typeof data.code === 'string' ? data.code : undefined;
-      const dirtyFiles = Array.isArray(data.dirtyFiles) ? (data.dirtyFiles as string[]) : undefined;
-      throw new ApiError(errMsg, res.status, code, dirtyFiles, data);
+      const errData = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+      const errMsg = typeof errData.error === 'string' && errData.error ? errData.error : `HTTP ${res.status}`;
+      const code = typeof errData.code === 'string' ? errData.code : undefined;
+      const dirtyFiles = Array.isArray(errData.dirtyFiles) ? (errData.dirtyFiles as string[]) : undefined;
+      throw new ApiError(errMsg, res.status, code, dirtyFiles, errData);
+    }
+    if (res.status === 204) {
+      return {} as T;
+    }
+    // P1-2 (statelag): NEVER swallow AbortError or truncated JSON body reads on HTTP 200 responses
+    // as `{}` — throwing preserves the previous valid React state instead of crashing on undefined fields.
+    let data: unknown;
+    try {
+      data = await res.json();
+    } catch (err) {
+      if (ac?.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+        throw new ApiError('Companion 响应正文读取超时', 408, 'body_timeout');
+      }
+      throw new ApiError(
+        err instanceof Error ? `Companion 响应解析失败: ${err.message}` : 'Companion 响应解析失败',
+        res.status,
+        'invalid_json',
+      );
     }
     return data as T;
   } finally {
@@ -113,7 +143,13 @@ export const companionApi = {
       needsSyncPoll?: boolean;
       pendingSyncCount?: number;
     }>('/api/health', { timeoutMs }),
-  fetchState: () => req<StateResponse>('/api/state', { timeoutMs: 3000 }),
+  fetchState: async () => {
+    const data = await req<StateResponse>('/api/state', { timeoutMs: 3000 });
+    if (!isValidStateResponse(data)) {
+      throw new ApiError('Companion 状态快照不完整（缺少 worktrees）', 502, 'incomplete_state');
+    }
+    return data;
+  },
   fetchRemote: (projectId = '') =>
     req<RemoteSnapshot>('/api/remote' + (projectId ? `?projectId=${encodeURIComponent(projectId)}` : '')),
   fetchKB: (projectId = '', q = '', signal?: AbortSignal, worktreeId = '') =>

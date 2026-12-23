@@ -769,8 +769,8 @@ export function DeskHome(p: HomeProps) {
                   <button className="wb-note" title={b.leaveDescription} onClick={p.manage}>
                     <Monitor />
                     {!working && questions.length
-                      ? '可以关闭窗口。保持电脑唤醒，收到答复后会自动继续。'
-                      : '保持电脑唤醒，关闭窗口后后台仍会继续。'}
+                      ? b.quitShortHint.replace('任务继续', '收到答复后会自动继续')
+                      : b.quitShortHint}
                     <ChevronRight />
                   </button>
                 )}

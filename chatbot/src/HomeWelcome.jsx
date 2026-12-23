@@ -186,6 +186,7 @@ function compactSummaryText(raw, maxLen = 140) {
 
 function splitTakeoverDescription(rawDescription, rawTitle) {
   const titleNorm = String(rawTitle || "").trim().replace(/[。！!？?]+$/, "");
+  const titlePrefix = String(rawTitle || "").trim().replace(/(?:\.{3}|…)+$/, "").replace(/[。！!？?]+$/, "");
   const sourceLines = [];
   const bodyLines = [];
   for (const rawLine of String(rawDescription || "").split(/\r?\n/)) {
@@ -197,12 +198,18 @@ function splitTakeoverDescription(rawDescription, rawTitle) {
     }
     const stripped = ln.replace(/^#+\s*/, "").trim();
     const lnNorm = stripped.replace(/[。！!？?]+$/, "");
-    if (titleNorm && lnNorm === titleNorm) continue;
+    const lnNoEllipsis = stripped.replace(/(?:\.{3}|…)+$/, "").replace(/[。！!？?]+$/, "");
+    if ((titleNorm && lnNorm === titleNorm) || (titlePrefix && lnNoEllipsis === titlePrefix)) continue;
     bodyLines.push(stripped);
   }
   let body = bodyLines.join("\n").trim();
-  if (titleNorm && body.startsWith(titleNorm)) {
-    const rest = body.slice(titleNorm.length).replace(/^[。，,：:；;\s]+/, "").trim();
+  const matchPrefix = titlePrefix && body.startsWith(titlePrefix)
+    ? titlePrefix
+    : titleNorm && body.startsWith(titleNorm)
+      ? titleNorm
+      : "";
+  if (matchPrefix) {
+    const rest = body.slice(matchPrefix.length).replace(/^[。，,：:；;\s]+/, "").trim();
     if (rest) body = rest;
   }
   return {

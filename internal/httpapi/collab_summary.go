@@ -803,26 +803,27 @@ func (h *collabHandlers) buildCollabWorkSummary(
 	s.LateFeedbackCount = len(pendingLate)
 	artifactsIncomplete := sheet.CurrentCandidate != nil &&
 		sheet.CurrentCandidate.SourceKind == "loop_verified" &&
-		sheet.CurrentCandidate.ArtifactsOmittedCount > 0 &&
-		!sheet.CurrentCandidate.ArtifactsComplete
-	if !artifactsIncomplete && sheet.CurrentCandidate != nil &&
-		sheet.CurrentCandidate.SourceKind == "loop_verified" &&
-		sheet.CurrentCandidate.ArtifactsOmittedCount > 0 &&
-		sheet.CurrentCandidate.PatchDownloadURL == "" &&
-		sheet.CurrentCandidate.OmittedFilesCommittedInHead &&
-		strings.TrimSpace(sheet.CurrentCandidate.HeadCommit) != "" {
-		if checked, present := verifyCommitExistsInBoundLocalRepo(h.repo, t, nonEmptyStr(strings.TrimSpace(sheet.CurrentCandidate.RepositoryID), strings.TrimSpace(t.RepositoryID)), strings.TrimSpace(sheet.CurrentCandidate.RepoOrigin), strings.TrimSpace(sheet.CurrentCandidate.HeadCommit)); checked && !present {
+		!sheet.CurrentCandidate.ArtifactsComplete &&
+		(sheet.CurrentCandidate.ArtifactsOmittedCount > 0 || len(sheet.CurrentCandidate.RemoteDependencies) > 0 || len(sheet.CurrentCandidate.UnretrievableArtifacts) > 0)
+	var liveMissingDeps []string
+	if !artifactsIncomplete && sheet.CurrentCandidate != nil && sheet.CurrentCandidate.SourceKind == "loop_verified" {
+		if missingDeps, withdrawn := verifyCandidateRemoteDependencies(h.repo, t, sheet.CurrentCandidate.DeliveryCandidate); withdrawn {
 			artifactsIncomplete = true
+			liveMissingDeps = missingDeps
 		}
 	}
 	if artifactsIncomplete {
 		s.ArtifactsIncomplete = true
-		missingPaths := candidateRemoteDependentPaths(sheet.CurrentCandidate.DeliveryCandidate)
+		missingPaths := appendUniqueFold(liveMissingDeps, candidateRemoteDependentPaths(sheet.CurrentCandidate.DeliveryCandidate)...)
 		if len(missingPaths) > 0 {
 			s.UnretrievableArtifacts = append([]string(nil), missingPaths...)
 		}
-		if strings.Contains(s.EvidenceSummary, "可按精确提交通过 Git 获取") || strings.Contains(s.EvidenceSummary, "验证证据齐全") {
-			s.EvidenceSummary = refreshWithdrawnEvidenceSummary(sheet.CurrentCandidate.DeliveryCandidate)
+		if strings.Contains(s.EvidenceSummary, "可按精确提交通过 Git 获取") || strings.Contains(s.EvidenceSummary, "验证证据齐全") || len(liveMissingDeps) > 0 {
+			candCopy := sheet.CurrentCandidate.DeliveryCandidate
+			if len(missingPaths) > 0 {
+				candCopy.UnretrievableArtifacts = missingPaths
+			}
+			s.EvidenceSummary = refreshWithdrawnEvidenceSummary(candCopy)
 		}
 	}
 

@@ -378,14 +378,17 @@ export default function App() {
     const request = ++stateRequest.current;
     try {
       const s = await companionApi.fetchState();
+      if (!s || !Array.isArray(s.worktrees)) {
+        return;
+      }
       if (request === stateRequest.current) {
         setStateData(s);
-        setSelectedWtId(cur => s.worktrees.some(w => w.id === cur) ? cur : s.worktrees[0]?.id || '');
+        setSelectedWtId(cur => (s.worktrees.some(w => w.id === cur) ? cur : s.worktrees[0]?.id || ''));
       }
       void refreshBridgeStatus();
       return s;
     } catch {
-      // bridge starting up
+      // bridge starting up or transient response body timeout — keep last valid state intact
     }
   }, [refreshBridgeStatus]);
 

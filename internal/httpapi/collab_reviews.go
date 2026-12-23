@@ -236,36 +236,39 @@ func (h *collabHandlers) recordReview(c *gin.Context) {
 		if cand.SourceKind == "loop_verified" && !cand.EvidenceComplete {
 			return &deliveryError{status: 422, code: "evidence_incomplete", message: "本轮交付证据尚未齐全，暂不能复核通过"}
 		}
-		if cand.SourceKind == "loop_verified" && cand.ArtifactsOmittedCount > 0 {
-			if !cand.ArtifactsComplete {
+		if cand.SourceKind == "loop_verified" {
+			if !cand.ArtifactsComplete && (cand.ArtifactsOmittedCount > 0 || len(cand.RemoteDependencies) > 0 || len(cand.UnretrievableArtifacts) > 0) {
 				return &deliveryError{
 					status:  422,
 					code:    "artifacts_incomplete",
 					message: formatIncompleteArtifactsMessage(cand, "复核通过"),
 					extra: map[string]any{
 						"missingArtifacts":           cand.UnretrievableArtifacts,
-						"artifactsOmittedCount":      cand.ArtifactsOmittedCount,
-						"artifactCompletenessReason": cand.ArtifactCompletenessReason,
+						"artifactsOmittedCount":      max(cand.ArtifactsOmittedCount, len(cand.UnretrievableArtifacts)),
+						"artifactCompletenessReason": nonEmptyStr(cand.ArtifactCompletenessReason, "unpushed_commit"),
 					},
 				}
 			}
-			if cand.PatchDownloadURL == "" && cand.OmittedFilesCommittedInHead && strings.TrimSpace(cand.HeadCommit) != "" {
-				if checked, present := verifyCommitExistsInBoundLocalRepo(tx, fresh, nonEmptyStr(strings.TrimSpace(cand.RepositoryID), strings.TrimSpace(fresh.RepositoryID)), strings.TrimSpace(cand.RepoOrigin), strings.TrimSpace(cand.HeadCommit)); checked && !present {
-					candCopy := cand
-					candCopy.ArtifactCompletenessReason = "unpushed_commit"
-					if len(candCopy.UnretrievableArtifacts) == 0 {
-						candCopy.UnretrievableArtifacts = candidateRemoteDependentPaths(cand)
-					}
-					return &deliveryError{
-						status:  422,
-						code:    "artifacts_incomplete",
-						message: formatIncompleteArtifactsMessage(candCopy, "复核通过"),
-						extra: map[string]any{
-							"missingArtifacts":           candCopy.UnretrievableArtifacts,
-							"artifactsOmittedCount":      cand.ArtifactsOmittedCount,
-							"artifactCompletenessReason": "unpushed_commit",
-						},
-					}
+			if missingDeps, withdrawn := verifyCandidateRemoteDependencies(tx, fresh, cand); withdrawn {
+				candCopy := cand
+				candCopy.ArtifactsComplete = false
+				candCopy.ArtifactCompletenessReason = "unpushed_commit"
+				if len(missingDeps) > 0 {
+					candCopy.UnretrievableArtifacts = appendUniqueFold(candCopy.UnretrievableArtifacts, missingDeps...)
+				}
+				if len(candCopy.UnretrievableArtifacts) == 0 {
+					candCopy.UnretrievableArtifacts = candidateRemoteDependentPaths(cand)
+				}
+				candCopy.ArtifactsOmittedCount = max(candCopy.ArtifactsOmittedCount, len(candCopy.UnretrievableArtifacts))
+				return &deliveryError{
+					status:  422,
+					code:    "artifacts_incomplete",
+					message: formatIncompleteArtifactsMessage(candCopy, "复核通过"),
+					extra: map[string]any{
+						"missingArtifacts":           candCopy.UnretrievableArtifacts,
+						"artifactsOmittedCount":      max(1, candCopy.ArtifactsOmittedCount),
+						"artifactCompletenessReason": "unpushed_commit",
+					},
 				}
 			}
 		}

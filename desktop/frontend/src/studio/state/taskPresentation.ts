@@ -73,6 +73,33 @@ function hasPendingCommandNewerThanCandidate(
   });
 }
 
+export function isLatestRunSupersededByDelivery(detail?: CollabTopicDetail): boolean {
+  const cand = detail?.deliverySheet?.currentCandidate;
+  if (!cand || detail?.deliverySheet?.deliveryStage === 'returned' || cand.verificationStatus === 'failed') {
+    return false;
+  }
+  const latestRunRound = detail?.latestRun?.round ?? 0;
+  if ((cand.round ?? 0) < latestRunRound) {
+    return false;
+  }
+  const allQuestions = detail?.questions ?? [];
+  const repliedQuestions = allQuestions.filter((q) => q.status === 'replied');
+  const pendingCmds = (detail?.commands ?? []).filter(
+    (c) => c.status === 'queued' || c.status === 'claimed',
+  );
+  const pendingReply = repliedQuestions.length > 0 || pendingCmds.some((c) => c.kind === 'reply');
+  const pendingContinue = hasPendingCommandNewerThanCandidate(detail, ['continue', 'start']);
+  if (pendingContinue || pendingReply) {
+    return false;
+  }
+  return (
+    detail?.deliverySheet?.deliveryStage === 'tech_ready' ||
+    detail?.deliverySheet?.deliveryStage === 'business_accepted' ||
+    cand.verificationStatus === 'passed' ||
+    ['waiting_review', 'waiting_signoff', 'completed'].includes(detail?.workSummary?.state || '')
+  );
+}
+
 export function isLoopSupersededByDelivery(
   detail?: CollabTopicDetail,
   loop?: CollabLoopState | null,
@@ -208,19 +235,7 @@ export function taskPresentation(
     if (ptyExitedAndLatest && pty) {
       return pty.exitCode ? '没有完成' : '已停止';
     }
-    const candForRun = detail?.deliverySheet?.currentCandidate;
-    const latestRunSupersededByDelivery = Boolean(
-      candForRun &&
-        detail?.deliverySheet?.deliveryStage !== 'returned' &&
-        candForRun.verificationStatus !== 'failed' &&
-        (candForRun.round ?? 0) >= latestRunRound &&
-        !pendingContinue &&
-        !pendingReply &&
-        (detail?.deliverySheet?.deliveryStage === 'tech_ready' ||
-          detail?.deliverySheet?.deliveryStage === 'business_accepted' ||
-          candForRun.verificationStatus === 'passed' ||
-          ['waiting_review', 'waiting_signoff', 'completed'].includes(detail?.workSummary?.state || '')),
-    );
+    const latestRunSupersededByDelivery = isLatestRunSupersededByDelivery(detail);
     if (['queued', 'running', 'verifying'].includes(latestRunStatus) && !latestRunSupersededByDelivery) {
       return '正在做';
     }
@@ -260,24 +275,116 @@ export function taskPresentation(
   const replyAssigneePending = Boolean(
     label === '需要你回答' && !ptyNeedsInput && !serverConfirmedNeedsReply,
   );
-  const nextActor = (detail?.workSummary?.nextActor || '').trim();
-  const forMe = replyAssigneePending
+  // P1 (teamcache & owndirect): When deliverySheet has already landed V1+ while detail.workSummary
+  // is still cached at an earlier "running" / "queued" state, workSummary.nextActor and workSummary.forMe
+  // belong to the OLD execution phase (executor!), NOT the newly delivered review/signoff phase!
+  const wsState = detail?.workSummary?.state || '';
+  const detailBehindDelivery = Boolean(
+    isLatestRunSupersededByDelivery(detail) &&
+      ['running', 'queued', 'queued_for_device', 'waiting_takeover', ''].includes(wsState),
+  );
+  const viewerUID = detail?.deliverySheet?.viewerUserId || 0;
+  const viewerName = (detail?.deliverySheet?.viewerName || '').trim();
+  const assigneeUID =
+    detail?.deliverySheet?.topic?.assigneeUserId ||
+    detail?.topic?.assigneeUserId ||
+    topic.assigneeUserId ||
+    detail?.workSummary?.assigneeUserId ||
+    0;
+  const assigneeName = (
+    detail?.deliverySheet?.topic?.assigneeName ||
+    detail?.topic?.assigneeName ||
+    topic.assigneeName ||
+    detail?.workSummary?.assigneeName ||
+    ''
+  ).trim();
+  const authReviewerUID =
+    formalReview?.reviewerUserId ||
+    detail?.deliverySheet?.topic?.reviewerUserId ||
+    detail?.topic?.reviewerUserId ||
+    topic.reviewerUserId ||
+    detail?.workSummary?.reviewerUserId ||
+    0;
+  const authReviewerName = (
+    formalReview?.reviewerName ||
+    detail?.deliverySheet?.topic?.reviewerName ||
+    detail?.topic?.reviewerName ||
+    topic.reviewerName ||
+    detail?.workSummary?.reviewerName ||
+    ''
+  ).trim();
+  const authSignerUID =
+    detail?.deliverySheet?.topic?.signerUserId ||
+    detail?.topic?.signerUserId ||
+    topic.signerUserId ||
+    detail?.workSummary?.signerUserId ||
+    0;
+  const authSignerName = (
+    detail?.deliverySheet?.topic?.signerName ||
+    detail?.topic?.signerName ||
+    topic.signerName ||
+    detail?.workSummary?.signerName ||
+    detail?.deliverySheet?.topic?.createdBy ||
+    topic.createdBy ||
+    ''
+  ).trim();
+
+  let nextActor = (detail?.workSummary?.nextActor || '').trim();
+  let forMe = replyAssigneePending
     ? false
     : ptyNeedsInput
       ? true
       : detail?.workSummary?.forMe !== false;
+  let deliveryRolePending = false;
+
+  if (detailBehindDelivery) {
+    if (label === '待复核') {
+      nextActor = authReviewerName;
+      if (!authReviewerName) {
+        forMe = false;
+        deliveryRolePending = true;
+      } else if (viewerUID > 0 && authReviewerUID > 0) {
+        forMe = viewerUID === authReviewerUID;
+      } else if (viewerName) {
+        forMe = viewerName === authReviewerName;
+      } else {
+        forMe = false;
+      }
+    } else if (label === '等你确认') {
+      nextActor = authSignerName;
+      if (viewerUID > 0 && authSignerUID > 0) {
+        forMe = viewerUID === authSignerUID;
+      } else if (viewerName && authSignerName) {
+        forMe = viewerName === authSignerName;
+      } else if (authSignerUID > 0 && assigneeUID > 0 && authSignerUID === assigneeUID) {
+        forMe = true;
+      } else if (authSignerName && assigneeName && authSignerName === assigneeName) {
+        forMe = true;
+      } else if (!authSignerName) {
+        forMe = false;
+        deliveryRolePending = true;
+      } else {
+        forMe = false;
+      }
+    }
+  }
+
   const forOther = !forMe && Boolean(nextActor);
   const displayLabel = replyAssigneePending
     ? '正在确认答复人'
-    : forOther
-      ? label === '等你确认'
-        ? `等${nextActor}确认`
-        : label === '需要你回答'
-          ? `等${nextActor}回答`
-          : label === '待复核'
-            ? `等${nextActor}复核`
-            : label
-      : label;
+    : deliveryRolePending
+      ? label === '待复核'
+        ? '正在确认复核人'
+        : '确认交付状态中'
+      : forOther
+        ? label === '等你确认'
+          ? `等${nextActor}确认`
+          : label === '需要你回答'
+            ? `等${nextActor}回答`
+            : label === '待复核'
+              ? `等${nextActor}复核`
+              : label
+        : label;
   const tone =
     label === '正在做'
       ? 'running'

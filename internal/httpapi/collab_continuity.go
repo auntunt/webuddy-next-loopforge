@@ -4905,51 +4905,56 @@ func (h *collabHandlers) ingestLoopEvent(c *gin.Context) {
 				}
 				prevUnresolved := prevActiveCand.ID != "" &&
 					prevActiveCand.SourceKind == "loop_verified" &&
-					prevActiveCand.ArtifactsOmittedCount > 0 &&
-					!prevActiveCand.ArtifactsComplete
-				if !prevUnresolved && prevActiveCand.ID != "" &&
-					prevActiveCand.SourceKind == "loop_verified" &&
-					prevActiveCand.ArtifactsOmittedCount > 0 &&
-					prevActiveCand.PatchDownloadURL == "" &&
-					prevActiveCand.OmittedFilesCommittedInHead &&
-					strings.TrimSpace(prevActiveCand.HeadCommit) != "" {
-					if checked, present := verifyCommitExistsInBoundLocalRepo(tx, fresh, nonEmptyStr(strings.TrimSpace(prevActiveCand.RepositoryID), strings.TrimSpace(fresh.RepositoryID)), strings.TrimSpace(prevActiveCand.RepoOrigin), strings.TrimSpace(prevActiveCand.HeadCommit)); checked && !present {
+					!prevActiveCand.ArtifactsComplete &&
+					(prevActiveCand.ArtifactsOmittedCount > 0 || len(prevActiveCand.RemoteDependencies) > 0 || len(prevActiveCand.UnretrievableArtifacts) > 0)
+				prevWithdrawnPaths := []string(nil)
+				if prevActiveCand.ID != "" && prevActiveCand.SourceKind == "loop_verified" {
+					if missingDeps, withdrawn := verifyCandidateRemoteDependencies(tx, fresh, prevActiveCand); withdrawn {
 						prevUnresolved = true
+						prevWithdrawnPaths = missingDeps
+					}
+				}
+				// Always collect active remote dependencies from prevActiveCand (EVEN when prevActiveCand
+				// is currently complete & published!) so V3+ inherits per-path source commits and catches
+				// post-V3 shared-branch withdrawal (late / between).
+				prevDeps := candidateEffectiveRemoteDeps(prevActiveCand)
+				if len(prevDeps) == 0 && prevUnresolved && prevActiveCand.ArtifactsOmittedCount > 0 {
+					resolvedLater := map[string]bool{}
+					var histCands []domain.DeliveryCandidate
+					for i := range entries {
+						if entries[i].Kind != domain.CollabEntryKindDeliveryCandidate {
+							continue
+						}
+						var hc domain.DeliveryCandidate
+						if json.Unmarshal([]byte(entries[i].MetaJSON), &hc) == nil {
+							histCands = append(histCands, hc)
+						}
+					}
+					seenHist := map[string]bool{}
+					for i := len(histCands) - 1; i >= 0; i-- {
+						hc := histCands[i]
+						for _, a := range hc.Artifacts {
+							p := strings.TrimSpace(a.Path)
+							if p != "" && (a.Change == "deleted" || strings.TrimSpace(a.URL) != "") {
+								resolvedLater[strings.ToLower(p)] = true
+							}
+						}
+						for _, d := range candidateEffectiveRemoteDeps(hc) {
+							k := strings.ToLower(strings.TrimSpace(d.Path))
+							if k == "" || resolvedLater[k] || seenHist[k] {
+								continue
+							}
+							seenHist[k] = true
+							prevDeps = append(prevDeps, d)
+						}
 					}
 				}
 				var prevMissingPaths []string
-				if prevUnresolved {
-					prevMissingPaths = candidateRemoteDependentPaths(prevActiveCand)
-					if len(prevMissingPaths) == 0 {
-						// Recover remote-dependent paths from earlier candidates in the same topic if
-						// an intermediate candidate didn't persist RemoteArtifactPaths, excluding any
-						// path later uploaded directly or deleted.
-						resolvedLater := map[string]bool{}
-						var histCands []domain.DeliveryCandidate
-						for i := range entries {
-							if entries[i].Kind != domain.CollabEntryKindDeliveryCandidate {
-								continue
-							}
-							var hc domain.DeliveryCandidate
-							if json.Unmarshal([]byte(entries[i].MetaJSON), &hc) == nil {
-								histCands = append(histCands, hc)
-							}
-						}
-						for i := len(histCands) - 1; i >= 0; i-- {
-							hc := histCands[i]
-							for _, a := range hc.Artifacts {
-								p := strings.TrimSpace(a.Path)
-								if p != "" && (a.Change == "deleted" || strings.TrimSpace(a.URL) != "") {
-									resolvedLater[strings.ToLower(p)] = true
-								}
-							}
-							for _, p := range candidateRemoteDependentPaths(hc) {
-								if !resolvedLater[strings.ToLower(strings.TrimSpace(p))] {
-									prevMissingPaths = appendUniqueFold(prevMissingPaths, p)
-								}
-							}
-						}
-					}
+				for _, d := range prevDeps {
+					prevMissingPaths = appendUniqueFold(prevMissingPaths, d.Path)
+				}
+				if len(prevWithdrawnPaths) > 0 {
+					prevMissingPaths = appendUniqueFold(prevMissingPaths, prevWithdrawnPaths...)
 				}
 				prevHead := strings.TrimSpace(prevActiveCand.HeadCommit)
 				curDescendsFromPrev := false
@@ -4965,9 +4970,11 @@ func (h *collabHandlers) ingestLoopEvent(c *gin.Context) {
 						}
 					}
 				}
+				prevCommittedOrDeps := prevActiveCand.OmittedFilesCommittedInHead || len(prevDeps) > 0
+				prevNeededRemotePublish := prevUnresolved || (len(prevDeps) > 0 && !prevActiveCand.OmittedFilesPublishedOnRemote)
 				repairedPriorDelivery := in.ArtifactProofChecked &&
-					prevUnresolved &&
-					prevActiveCand.OmittedFilesCommittedInHead &&
+					prevNeededRemotePublish &&
+					prevCommittedOrDeps &&
 					headPublished &&
 					curDescendsFromPrev &&
 					!hasNonDeletedFile && !refChanged &&
@@ -5065,19 +5072,51 @@ func (h *collabHandlers) ingestLoopEvent(c *gin.Context) {
 				artifactsComplete := true
 				var unretrievableArtifacts []string
 				var remoteArtifactPaths []string
+				var remoteDependencies []domain.DeliveryRemoteDependency
+				upsertRemoteDep := func(d domain.DeliveryRemoteDependency) {
+					p := strings.TrimSpace(d.Path)
+					if p == "" {
+						return
+					}
+					d.Path = p
+					for i := range remoteDependencies {
+						if strings.EqualFold(remoteDependencies[i].Path, p) {
+							remoteDependencies[i] = d
+							return
+						}
+					}
+					remoteDependencies = append(remoteDependencies, d)
+					remoteArtifactPaths = appendUniqueFold(remoteArtifactPaths, p)
+				}
 				if repairedPriorDelivery {
 					candFiles = append([]domain.DeliveryArtifact(nil), prevActiveCand.Artifacts...)
-					artifactsTotal = prevActiveCand.ArtifactsTotal
+					artifactsTotal = max(prevActiveCand.ArtifactsTotal, len(prevMissingPaths))
 					artifactsDownloadable = prevActiveCand.ArtifactsDownloadable
-					artifactsOmitted = prevActiveCand.ArtifactsOmittedCount
+					artifactsOmitted = max(prevActiveCand.ArtifactsOmittedCount, len(prevMissingPaths))
 					omittedCommittedInHead = true
 					omittedPublishedOnRemote = true
 					artifactsComplete = true
 					completenessReason = ""
 					unretrievableArtifacts = nil
-					remoteArtifactPaths = appendUniqueFold(nil, prevMissingPaths...)
+					for _, p := range prevMissingPaths {
+						upsertRemoteDep(domain.DeliveryRemoteDependency{
+							Path:         p,
+							RepositoryID: nonEmptyStr(strings.TrimSpace(in.RepositoryID), strings.TrimSpace(fresh.RepositoryID)),
+							RepoOrigin:   strings.TrimSpace(in.RepoOrigin),
+							HeadCommit:   curHead,
+							PublishedRef: publishedRef,
+						})
+					}
 				} else if artifactsOmitted > 0 && patchDownloadURL == "" && !isSyntheticMetaOnly {
-					remoteArtifactPaths = appendUniqueFold(remoteArtifactPaths, omittedFilePaths...)
+					for _, p := range omittedFilePaths {
+						upsertRemoteDep(domain.DeliveryRemoteDependency{
+							Path:         p,
+							RepositoryID: nonEmptyStr(strings.TrimSpace(in.RepositoryID), strings.TrimSpace(fresh.RepositoryID)),
+							RepoOrigin:   strings.TrimSpace(in.RepoOrigin),
+							HeadCommit:   curHead,
+							PublishedRef: publishedRef,
+						})
+					}
 					if !in.ArtifactProofChecked {
 						// Legacy Companion (pre-f71eff00 / 9360d8bf): never infer completeness from missing proof fields
 						// (covers old-single 0/1 oversized files, old-large45, and old-published45).
@@ -5126,22 +5165,22 @@ func (h *collabHandlers) ingestLoopEvent(c *gin.Context) {
 					unretrievableArtifacts = append([]string(nil), in.UnretrievableArtifacts...)
 				}
 
-				// P1-1: Carry forward unresolved missing artifacts from the immediately preceding
-				// incomplete candidate (including multi-round V1 -> V2 push -> withdraw -> V3!)
-				// so a rework round that only adds a note CANNOT bypass missing-artifact enforcement.
+				// P1-1: Carry forward remote-dependent artifacts across ALL rounds (even when V2 was
+				// published & alive when V3 was delivered!), keeping per-path source commits so post-V3
+				// or post-review branch withdrawal (late / between) still blocks with 422!
 				carriedPriorPublished := false
-				if prevUnresolved && !repairedPriorDelivery {
-					if len(prevMissingPaths) == 0 && prevActiveCand.ArtifactsOmittedCount > 0 {
+				if !repairedPriorDelivery && (prevUnresolved || len(prevDeps) > 0) {
+					if len(prevDeps) == 0 && prevUnresolved && prevActiveCand.ArtifactsOmittedCount > 0 {
 						// Safety invariant: if a prior candidate had omitted files whose paths couldn't
 						// be recovered, NEVER treat an empty path list as complete unless the new commit
 						// is verified published and descends from prevHead.
-						if !(in.ArtifactProofChecked && prevActiveCand.OmittedFilesCommittedInHead && headPublished && curDescendsFromPrev) {
+						if !(in.ArtifactProofChecked && prevCommittedOrDeps && headPublished && curDescendsFromPrev) {
 							artifactsTotal += prevActiveCand.ArtifactsOmittedCount
 							artifactsOmitted += prevActiveCand.ArtifactsOmittedCount
 							artifactsComplete = false
 							omittedPublishedOnRemote = false
 							if completenessReason == "" {
-								if prevActiveCand.OmittedFilesCommittedInHead && curDescendsFromPrev {
+								if prevCommittedOrDeps && curDescendsFromPrev {
 									omittedCommittedInHead = true
 									completenessReason = "unpushed_commit"
 								} else {
@@ -5155,15 +5194,15 @@ func (h *collabHandlers) ingestLoopEvent(c *gin.Context) {
 							omittedCommittedInHead = true
 							omittedPublishedOnRemote = true
 						}
-					} else if len(prevMissingPaths) > 0 {
+					} else if len(prevDeps) > 0 {
 						unretSet := make(map[string]bool, len(unretrievableArtifacts))
 						for _, u := range unretrievableArtifacts {
 							unretSet[strings.TrimSpace(u)] = true
 						}
 						var stillMissing []string
-						var stillRemoteDependent []string
-						for _, p := range prevMissingPaths {
-							p = strings.TrimSpace(p)
+						var newlyPublishedRemote []string
+						for _, dep := range prevDeps {
+							p := strings.TrimSpace(dep.Path)
 							if p == "" {
 								continue
 							}
@@ -5173,22 +5212,52 @@ func (h *collabHandlers) ingestLoopEvent(c *gin.Context) {
 								}
 								if artifactsComplete && !unretSet[p] {
 									if patchDownloadURL == "" {
-										stillRemoteDependent = appendUniqueFold(stillRemoteDependent, p)
+										upsertRemoteDep(domain.DeliveryRemoteDependency{
+											Path:         p,
+											RepositoryID: nonEmptyStr(strings.TrimSpace(in.RepositoryID), nonEmptyStr(dep.RepositoryID, strings.TrimSpace(fresh.RepositoryID))),
+											RepoOrigin:   nonEmptyStr(strings.TrimSpace(in.RepoOrigin), dep.RepoOrigin),
+											HeadCommit:   curHead,
+											PublishedRef: publishedRef,
+										})
 									}
 									continue
 								}
 								stillMissing = append(stillMissing, p)
-								stillRemoteDependent = appendUniqueFold(stillRemoteDependent, p)
+								upsertRemoteDep(domain.DeliveryRemoteDependency{
+									Path:         p,
+									RepositoryID: nonEmptyStr(strings.TrimSpace(in.RepositoryID), nonEmptyStr(dep.RepositoryID, strings.TrimSpace(fresh.RepositoryID))),
+									RepoOrigin:   nonEmptyStr(strings.TrimSpace(in.RepoOrigin), dep.RepoOrigin),
+									HeadCommit:   curHead,
+									PublishedRef: publishedRef,
+								})
 								continue
 							}
-							if in.ArtifactProofChecked && prevActiveCand.OmittedFilesCommittedInHead && headPublished && curDescendsFromPrev && !unretSet[p] {
-								stillRemoteDependent = appendUniqueFold(stillRemoteDependent, p)
+							// File was NOT modified in the current round (e.g. V3 only updated redelivery.txt).
+							if in.ArtifactProofChecked && prevCommittedOrDeps && headPublished && curDescendsFromPrev && !unretSet[p] {
+								upsertRemoteDep(domain.DeliveryRemoteDependency{
+									Path:         p,
+									RepositoryID: nonEmptyStr(strings.TrimSpace(in.RepositoryID), nonEmptyStr(dep.RepositoryID, strings.TrimSpace(fresh.RepositoryID))),
+									RepoOrigin:   nonEmptyStr(strings.TrimSpace(in.RepoOrigin), dep.RepoOrigin),
+									HeadCommit:   curHead,
+									PublishedRef: publishedRef,
+								})
+								if prevUnresolved {
+									newlyPublishedRemote = appendUniqueFold(newlyPublishedRemote, p)
+								}
 								continue
 							}
-							stillMissing = append(stillMissing, p)
-							stillRemoteDependent = appendUniqueFold(stillRemoteDependent, p)
+							// Check whether the prior round's source commit is still live on the shared remote.
+							depAlive := false
+							depCommit := strings.TrimSpace(dep.HeadCommit)
+							if depCommit != "" && !prevUnresolved {
+								checked, present := verifyCommitExistsInBoundLocalRepo(tx, fresh, nonEmptyStr(dep.RepositoryID, nonEmptyStr(prevActiveCand.RepositoryID, fresh.RepositoryID)), nonEmptyStr(dep.RepoOrigin, prevActiveCand.RepoOrigin), depCommit)
+								depAlive = (checked && present) || (!checked && prevActiveCand.ArtifactsComplete && prevActiveCand.OmittedFilesPublishedOnRemote)
+							}
+							upsertRemoteDep(dep)
+							if !depAlive {
+								stillMissing = append(stillMissing, p)
+							}
 						}
-						remoteArtifactPaths = appendUniqueFold(remoteArtifactPaths, stillRemoteDependent...)
 						if len(stillMissing) > 0 {
 							addedMissing := 0
 							for _, p := range stillMissing {
@@ -5204,21 +5273,17 @@ func (h *collabHandlers) ingestLoopEvent(c *gin.Context) {
 							if completenessReason == "" {
 								if !in.ArtifactProofChecked {
 									completenessReason = "legacy_companion_unverified"
-								} else if prevActiveCand.OmittedFilesCommittedInHead && curDescendsFromPrev {
+								} else if prevCommittedOrDeps && curDescendsFromPrev {
 									omittedCommittedInHead = true
 									completenessReason = "unpushed_commit"
 								} else {
 									completenessReason = nonEmptyStr(prevActiveCand.ArtifactCompletenessReason, "uncommitted_files")
 								}
 							}
-						} else if prevActiveCand.OmittedFilesCommittedInHead && headPublished && curDescendsFromPrev && len(stillRemoteDependent) > 0 {
-							// Prior missing files are now verified published on the shared remote in curHead
-							// (e.g. upload-stale45: note added AND full history pushed). Persist exact
-							// RemoteArtifactPaths so post-delivery branch withdrawal + V3 rework ALWAYS
-							// remembers which files depend on the shared Git commit!
+						} else if prevCommittedOrDeps && headPublished && curDescendsFromPrev && len(newlyPublishedRemote) > 0 {
 							carriedPriorPublished = true
 							addedPublished := 0
-							for _, p := range stillRemoteDependent {
+							for _, p := range newlyPublishedRemote {
 								if _, inCur := inFileByPath[strings.TrimSpace(p)]; !inCur {
 									addedPublished++
 								}
@@ -5317,6 +5382,7 @@ func (h *collabHandlers) ingestLoopEvent(c *gin.Context) {
 					PublishedRef:                  publishedRef,
 					ArtifactCompletenessReason:    completenessReason,
 					RemoteArtifactPaths:           remoteArtifactPaths,
+					RemoteDependencies:            remoteDependencies,
 					UnretrievableArtifacts:        unretrievableArtifacts,
 					PatchDownloadURL:              patchDownloadURL,
 					GitFetchHint:                  gitFetchHint,

@@ -804,4 +804,43 @@ describe("HomeWelcome inline cards", () => {
     expect(wdDigest).not.toContain("可按精确提交通过 Git 获取");
     expect(wdDigest).toContain("zextra/z-large.dat");
   });
+
+  test("P2 (31e2a709 home-phone truncated title): takeover card strips truncated ellipsis title prefix from body while keeping resume.patch and role line", () => {
+    render(
+      <HomeWelcome
+        onOpenView={vi.fn()}
+        onAcceptTakeover={vi.fn()}
+        collabInbox={{
+          needsAction: [
+            {
+              topicId: "ct_phone_trunc_31e",
+              projectId: "proj-wexam",
+              projectName: "WExam",
+              issueKey: "WEXAM-1",
+              title: "AI自习室第一关支持断点续学。答完第2题退出，再进从第3题继续，保留错题和进度，不重复发星。…",
+              headline: "周悦请你接手",
+              description:
+                "# AI自习室第一关支持断点续学。答完第2题退出，再进从第3题继续，保留错题和进度，不重复发星。…\n\n> 来自飞书会话 `oc_fake`（发送者 `ou_zhouyue`）\n\nAI自习室第一关支持断点续学。答完第2题退出，再进从第3题继续，保留错题和进度，不重复发星。交付 resume.patch\n执行：林溪，复核：苏宁，签收：周悦。",
+              requestedBy: "周悦",
+              category: "takeover_requested",
+              state: "waiting_takeover",
+              stateLabel: "等接手",
+              primaryAction: "接手并开始",
+              forMe: true,
+              allowedActions: ["accept_takeover"],
+            },
+          ],
+          running: [],
+          completed: [],
+          summary: { totalNeedsAction: 1, mineCount: 1 },
+        }}
+      />,
+    );
+
+    const card = document.querySelector('[data-topic-id="ct_phone_trunc_31e"]');
+    const descText = card?.querySelector(".home-work-desc")?.textContent || "";
+    expect(descText).not.toContain("AI自习室第一关支持断点续学");
+    expect(descText).toContain("交付 resume.patch");
+    expect(descText).toContain("执行：林溪，复核：苏宁，签收：周悦");
+  });
 });

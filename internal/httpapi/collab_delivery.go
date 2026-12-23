@@ -372,39 +372,42 @@ func (h *collabHandlers) recordAcceptance(c *gin.Context) {
 				missing := missingLoopEvidence(v)
 				return &deliveryError{status: 422, code: "evidence_incomplete", message: "本轮交付证据尚未齐全，缺少：" + strings.Join(missing, "、") + "，请补齐后再验收", extra: map[string]any{"missing": missing}}
 			}
-			if v.SourceKind == "loop_verified" && v.ArtifactsOmittedCount > 0 {
-				if !v.ArtifactsComplete {
-					return &deliveryError{
-						status:  422,
-						code:    "artifacts_incomplete",
-						message: formatIncompleteArtifactsMessage(v, "签收"),
-						extra: map[string]any{
-							"missingArtifacts":           v.UnretrievableArtifacts,
-							"artifactsOmittedCount":      v.ArtifactsOmittedCount,
-							"artifactCompletenessReason": v.ArtifactCompletenessReason,
-						},
+				if v.SourceKind == "loop_verified" {
+					if !v.ArtifactsComplete && (v.ArtifactsOmittedCount > 0 || len(v.RemoteDependencies) > 0 || len(v.UnretrievableArtifacts) > 0) {
+						return &deliveryError{
+							status:  422,
+							code:    "artifacts_incomplete",
+							message: formatIncompleteArtifactsMessage(v, "签收"),
+							extra: map[string]any{
+								"missingArtifacts":           v.UnretrievableArtifacts,
+								"artifactsOmittedCount":      max(v.ArtifactsOmittedCount, len(v.UnretrievableArtifacts)),
+								"artifactCompletenessReason": nonEmptyStr(v.ArtifactCompletenessReason, "unpushed_commit"),
+							},
+						}
 					}
-				}
-				if v.PatchDownloadURL == "" && v.OmittedFilesCommittedInHead && strings.TrimSpace(v.HeadCommit) != "" {
-					if checked, present := verifyCommitExistsInBoundLocalRepo(tx, fresh, nonEmptyStr(strings.TrimSpace(v.RepositoryID), strings.TrimSpace(fresh.RepositoryID)), strings.TrimSpace(v.RepoOrigin), strings.TrimSpace(v.HeadCommit)); checked && !present {
+					if missingDeps, withdrawn := verifyCandidateRemoteDependencies(tx, fresh, v); withdrawn {
 						vCopy := v
+						vCopy.ArtifactsComplete = false
 						vCopy.ArtifactCompletenessReason = "unpushed_commit"
+						if len(missingDeps) > 0 {
+							vCopy.UnretrievableArtifacts = appendUniqueFold(vCopy.UnretrievableArtifacts, missingDeps...)
+						}
 						if len(vCopy.UnretrievableArtifacts) == 0 {
 							vCopy.UnretrievableArtifacts = candidateRemoteDependentPaths(v)
 						}
+						vCopy.ArtifactsOmittedCount = max(vCopy.ArtifactsOmittedCount, len(vCopy.UnretrievableArtifacts))
 						return &deliveryError{
 							status:  422,
 							code:    "artifacts_incomplete",
 							message: formatIncompleteArtifactsMessage(vCopy, "签收"),
 							extra: map[string]any{
 								"missingArtifacts":           vCopy.UnretrievableArtifacts,
-								"artifactsOmittedCount":      v.ArtifactsOmittedCount,
+								"artifactsOmittedCount":      max(1, vCopy.ArtifactsOmittedCount),
 								"artifactCompletenessReason": "unpushed_commit",
 							},
 						}
 					}
 				}
-			}
 			if reason := h.deliveryProvenanceMismatchReason(tx, fresh, v); reason != "" {
 				return &deliveryError{status: 409, code: "candidate_stale", message: reason}
 			}
@@ -704,22 +707,69 @@ func (h *collabHandlers) deliverySheet(c *gin.Context) {
 		collabError(c, 500, err)
 		return
 	}
-	c.JSON(200, sheet)
+	var formalRev *CollabFormalReviewSummary
+	if t.ReviewerUserID > 0 {
+		var arts []CollabArtifactView
+		if sheet.CurrentCandidate != nil {
+			sources, _ := h.repo.ListCollabSources(t.ID)
+			srcByID := make(map[string]domain.CollabSource, len(sources))
+			for _, src := range sources {
+				srcByID[src.ID] = src
+			}
+			arts = h.buildCandidateArtifacts(t.ID, sheet.CurrentCandidate.DeliveryCandidate, srcByID)
+		}
+		formalRev = h.evaluateFormalReviewInStore(h.repo, t, entries, sheet.CurrentCandidate, arts)
+	}
+	viewerUID := h.actorUserID(c)
+	viewerName := ""
+	if viewerUID > 0 {
+		viewerName = h.lookupUserDisplayName(viewerUID)
+	}
+	c.JSON(200, struct {
+		domain.UnifiedDeliverySheet
+		FormalReview *CollabFormalReviewSummary `json:"formalReview,omitempty"`
+		ViewerUserID int64                      `json:"viewerUserId,omitempty"`
+		ViewerName   string                     `json:"viewerName,omitempty"`
+	}{
+		UnifiedDeliverySheet: sheet,
+		FormalReview:         formalRev,
+		ViewerUserID:         viewerUID,
+		ViewerName:           viewerName,
+	})
 }
 
 func (h *collabHandlers) buildUnifiedDeliverySheet(t domain.CollabTopic, entries []domain.CollabEntry) (domain.UnifiedDeliverySheet, error) {
+	assigneeName := strings.TrimSpace(t.AssigneeName)
+	if assigneeName == "" && t.AssigneeUserID > 0 {
+		assigneeName = h.lookupUserDisplayName(t.AssigneeUserID)
+	}
+	reviewerName := strings.TrimSpace(t.ReviewerName)
+	if reviewerName == "" && t.ReviewerUserID > 0 {
+		reviewerName = h.lookupUserDisplayName(t.ReviewerUserID)
+	}
+	signerName := strings.TrimSpace(t.SignerName)
+	if signerName == "" && t.SignerUserID > 0 {
+		signerName = h.lookupUserDisplayName(t.SignerUserID)
+	}
 	s := domain.UnifiedDeliverySheet{
 		Topic: domain.DeliveryTopicSummary{
-			ID:            t.ID,
-			ProjectID:     t.ProjectID,
-			RepositoryID:  t.RepositoryID,
-			Title:         t.Title,
+			ID:             t.ID,
+			ProjectID:      t.ProjectID,
+			RepositoryID:   t.RepositoryID,
+			Title:          t.Title,
 			Status:         t.Status,
 			ContextVersion: max(1, t.ContextVersion),
 			BaseBranch:     t.BaseBranch,
-			HeadCommitSHA: t.HeadCommitSHA,
-			UpdatedBy:     t.UpdatedBy,
-			UpdatedAt:     t.UpdatedAt,
+			HeadCommitSHA:  t.HeadCommitSHA,
+			AssigneeUserID: t.AssigneeUserID,
+			AssigneeName:   assigneeName,
+			ReviewerUserID: t.ReviewerUserID,
+			ReviewerName:   reviewerName,
+			SignerUserID:   t.SignerUserID,
+			SignerName:     signerName,
+			CreatedBy:      t.CreatedBy,
+			UpdatedBy:      t.UpdatedBy,
+			UpdatedAt:      t.UpdatedAt,
 		},
 		DecisionRevision: deliveryDecision(t, entries), GeneratedAt: time.Now().UTC(),
 		Candidates: []domain.DeliveryCandidateView{}, AcceptanceReceipts: []domain.AcceptanceReceipt{}, LinkedAutoTestRuns: []domain.DeliveryAutoTestSummary{},
@@ -825,15 +875,19 @@ func (h *collabHandlers) buildUnifiedDeliverySheet(t domain.CollabTopic, entries
 				}
 			}
 			if v.SourceKind == "loop_verified" {
-				if v.ArtifactsOmittedCount > 0 && v.ArtifactsComplete && v.PatchDownloadURL == "" && v.OmittedFilesCommittedInHead && strings.TrimSpace(v.HeadCommit) != "" {
-					if checked, present := verifyCommitExistsInBoundLocalRepo(h.repo, t, nonEmptyStr(strings.TrimSpace(v.RepositoryID), strings.TrimSpace(t.RepositoryID)), strings.TrimSpace(v.RepoOrigin), strings.TrimSpace(v.HeadCommit)); checked && !present {
+				if v.ArtifactsComplete {
+					if missingDeps, withdrawn := verifyCandidateRemoteDependencies(h.repo, t, v.DeliveryCandidate); withdrawn {
 						v.ArtifactsComplete = false
 						v.OmittedFilesPublishedOnRemote = false
 						v.ArtifactCompletenessReason = "unpushed_commit"
 						v.GitFetchHint = ""
+						if len(missingDeps) > 0 {
+							v.UnretrievableArtifacts = appendUniqueFold(v.UnretrievableArtifacts, missingDeps...)
+						}
 						if len(v.UnretrievableArtifacts) == 0 {
 							v.UnretrievableArtifacts = candidateRemoteDependentPaths(v.DeliveryCandidate)
 						}
+						v.ArtifactsOmittedCount = max(v.ArtifactsOmittedCount, len(v.UnretrievableArtifacts))
 						v.EvidenceSummary = refreshWithdrawnEvidenceSummary(v.DeliveryCandidate)
 					}
 				}
@@ -1461,10 +1515,128 @@ func omittedArtifactPaths(artifacts []domain.DeliveryArtifact) []string {
 
 func candidateRemoteDependentPaths(c domain.DeliveryCandidate) []string {
 	var out []string
+	for _, dep := range c.RemoteDependencies {
+		if p := strings.TrimSpace(dep.Path); p != "" {
+			out = appendUniqueFold(out, p)
+		}
+	}
 	out = appendUniqueFold(out, c.RemoteArtifactPaths...)
 	out = appendUniqueFold(out, c.UnretrievableArtifacts...)
 	out = appendUniqueFold(out, omittedArtifactPaths(c.Artifacts)...)
 	return out
+}
+
+func candidateEffectiveRemoteDeps(c domain.DeliveryCandidate) []domain.DeliveryRemoteDependency {
+	if c.SourceKind != "loop_verified" || c.PatchDownloadURL != "" {
+		return nil
+	}
+	seen := map[string]bool{}
+	var out []domain.DeliveryRemoteDependency
+	addDep := func(d domain.DeliveryRemoteDependency) {
+		p := strings.TrimSpace(d.Path)
+		if p == "" {
+			return
+		}
+		k := strings.ToLower(p)
+		if seen[k] {
+			return
+		}
+		seen[k] = true
+		d.Path = p
+		out = append(out, d)
+	}
+	for _, dep := range c.RemoteDependencies {
+		addDep(dep)
+	}
+	// Only synthesize fallback remote dependencies from RemoteArtifactPaths or omitted artifacts
+	// when the candidate actually recorded remote-dependent paths or omitted files with a real
+	// headCommit (never on synthetic metadata-only test candidates where HeadCommit == "").
+	if len(c.RemoteArtifactPaths) > 0 || (c.ArtifactsOmittedCount > 0 && strings.TrimSpace(c.HeadCommit) != "") {
+		for _, p := range candidateRemoteDependentPaths(c) {
+			addDep(domain.DeliveryRemoteDependency{
+				Path:         p,
+				RepositoryID: strings.TrimSpace(c.RepositoryID),
+				RepoOrigin:   strings.TrimSpace(c.RepoOrigin),
+				HeadCommit:   strings.TrimSpace(c.HeadCommit),
+				PublishedRef: strings.TrimSpace(c.PublishedRef),
+			})
+		}
+	}
+	return out
+}
+
+func candidateAncestorsContain(c domain.DeliveryCandidate, commit string) bool {
+	commit = strings.TrimSpace(commit)
+	if commit == "" {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(c.HeadCommit), commit) {
+		return true
+	}
+	for _, anc := range c.AncestorCommits {
+		if strings.EqualFold(strings.TrimSpace(anc), commit) {
+			return true
+		}
+	}
+	return false
+}
+
+// verifyCandidateRemoteDependencies checks live shared-remote reachability for EVERY
+// file path that recipients must retrieve via Git — including dependencies inherited
+// from earlier rounds (V1/V2) even when the current round (V3) only modified small files.
+func verifyCandidateRemoteDependencies(store *repo.Store, t domain.CollabTopic, c domain.DeliveryCandidate) (missingPaths []string, withdrawn bool) {
+	if c.SourceKind != "loop_verified" || c.PatchDownloadURL != "" {
+		return nil, false
+	}
+	type checkRes struct {
+		checked bool
+		present bool
+	}
+	cache := map[string]checkRes{}
+	checkCommit := func(repoID, repoOrigin, commit string) (bool, bool) {
+		rid := nonEmptyStr(strings.TrimSpace(repoID), nonEmptyStr(strings.TrimSpace(c.RepositoryID), strings.TrimSpace(t.RepositoryID)))
+		orig := nonEmptyStr(strings.TrimSpace(repoOrigin), strings.TrimSpace(c.RepoOrigin))
+		commit = strings.TrimSpace(commit)
+		if commit == "" {
+			return false, false
+		}
+		k := rid + "\x00" + orig + "\x00" + strings.ToLower(commit)
+		if v, ok := cache[k]; ok {
+			return v.checked, v.present
+		}
+		chk, pres := verifyCommitExistsInBoundLocalRepo(store, t, rid, orig, commit)
+		cache[k] = checkRes{checked: chk, present: pres}
+		return chk, pres
+	}
+
+	deps := candidateEffectiveRemoteDeps(c)
+	curHead := strings.TrimSpace(c.HeadCommit)
+	for _, dep := range deps {
+		depHead := nonEmptyStr(strings.TrimSpace(dep.HeadCommit), curHead)
+		if depHead == "" {
+			missingPaths = appendUniqueFold(missingPaths, dep.Path)
+			withdrawn = true
+			continue
+		}
+		checked, present := checkCommit(dep.RepositoryID, dep.RepoOrigin, depHead)
+		if checked && !present {
+			// If current candidate's own HeadCommit descends from depHead AND is reachable on remote,
+			// recipients can still retrieve dep.Path from curHead!
+			if curHead != "" && !strings.EqualFold(curHead, depHead) && candidateAncestorsContain(c, depHead) {
+				if chkCur, presCur := checkCommit(c.RepositoryID, c.RepoOrigin, curHead); chkCur && presCur {
+					continue
+				}
+			}
+			missingPaths = appendUniqueFold(missingPaths, dep.Path)
+			withdrawn = true
+		}
+	}
+	if len(deps) == 0 && c.ArtifactsOmittedCount > 0 && c.OmittedFilesCommittedInHead && curHead != "" {
+		if checked, present := checkCommit(c.RepositoryID, c.RepoOrigin, curHead); checked && !present {
+			withdrawn = true
+		}
+	}
+	return missingPaths, withdrawn
 }
 
 func refreshWithdrawnEvidenceSummary(c domain.DeliveryCandidate) string {

@@ -629,3 +629,164 @@ test('P0-3 (7edc7241 stale-auto & stale-carry): [data-reverify] MUST NOT send or
   assert.match(followCalls[1].feedback, /给历史订单增加空表测试/, 'stale-carry must send explicitly carried V2 draft');
   assert.equal(env.hooks.followUps[topic.id], undefined, 'stale-carry must clear submitted V2 draft');
 });
+
+test('P0-3 & P1-4 (31e2a709 stale-put / stale-slow / stale-adopt-put / stale-adopt-slow): click-time snapshot prevents post-click text leaking during doc PUT and preserves post-click text during follow-up POST', async () => {
+  // ---- Scenario A (stale-put): dirty doc PUT delayed; user types extra text while PUT is in flight ----
+  let releasePut = null;
+  let followCallsPut = [];
+  const envPut = makeEnv({
+    apiHandler: async (url, opts, body) => {
+      if (opts.method === 'PUT' && url.includes('/api/collab/topics/ct_stale_put_31e')) {
+        await new Promise(resolve => { releasePut = resolve; });
+        return {
+          id: 'ct_stale_put_31e',
+          projectId: 'proj-wexam',
+          title: '订单导出',
+          status: 'active',
+          docMarkdown: body.docMarkdown,
+          activeRound: 2,
+          contextVersion: 3,
+          updatedAt: '2026-12-23T02:00:00Z',
+        };
+      }
+      if (url.endsWith('/follow-up')) {
+        followCallsPut.push(body);
+        return {ok: true, deliveryState: 'waiting_device_ack', deviceOnline: true, targetDeviceName: '设备 A'};
+      }
+      return {};
+    },
+  });
+  const topicPut = {
+    id: 'ct_stale_put_31e',
+    projectId: 'proj-wexam',
+    title: '订单导出',
+    status: 'active',
+    docMarkdown: '原始正文。',
+    activeRound: 2,
+    signerUserId: 1,
+    signerName: '乙',
+    contextVersion: 2,
+    updatedAt: '2026-12-23T01:00:00Z',
+  };
+  const candV2Put = {
+    id: 'dc_v2_put',
+    versionLabel: 'V2',
+    round: 2,
+    isCurrent: true,
+    stale: true,
+    reverifyReason: '需求正文已更新',
+    verificationStatus: 'passed',
+    evidenceSummary: 'V2 完成',
+    evidenceComplete: true,
+    artifactsComplete: true,
+    sourceKind: 'loop_verified',
+    targetEnv: 'local_sample',
+  };
+  envPut.hooks.collabUI.detail = {
+    topic: topicPut,
+    entries: [],
+    sources: [],
+    commands: [],
+    sheet: {currentCandidate: candV2Put, candidates: [candV2Put], deliveryStage: 'needs_reverify', decisionRevision: {revisionNumber: 1}},
+    workSummary: {lateFeedbackCount: 0, pendingLateFeedback: []},
+  };
+  const docFormPut = envPut.getNode('#ctDoc');
+  const mdInputPut = envPut.getNode('#ctMarkdown');
+  mdInputPut.value = '导出时保留表头。';
+  docFormPut.elements = {
+    title: {value: topicPut.title},
+    status: {value: topicPut.status},
+    docMarkdown: mdInputPut,
+    baseBranch: {value: ''},
+    headCommitSha: {value: ''},
+    repositoryId: {value: ''},
+    acceptanceCriteria: {value: ''},
+    verifyCmd: {value: ''},
+    maxAttempts: {value: '3'},
+    maxDurationSec: {value: '1800'},
+    metricsJson: {value: ''},
+  };
+  envPut.ctx.collabFlushDocMarkdown(topicPut);
+  envPut.hooks.followUps[topicPut.id] = {
+    text: '请调整进度条。',
+    candidateId: candV2Put.id,
+    candidateLabel: 'V2',
+    expectedRound: 2,
+    requestId: 'req-put-1',
+  };
+  envPut.followText.value = '请调整进度条。';
+  envPut.ctx.collabBindFollowUp(topicPut);
+  const resNodePut = envPut.getNode('#ctResult');
+  const reverifyBtnPut = {disabled: false, isConnected: true};
+  resNodePut.childrenMap.set('[data-reverify]', reverifyBtnPut);
+  envPut.ctx.collabRefreshCards = async () => {};
+  envPut.ctx.collabRender = () => {};
+  envPut.ctx.collabRenderProgress();
+
+  const clickPromisePut = reverifyBtnPut.onclick({currentTarget: reverifyBtnPut});
+  // Wait for PUT to be in flight
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(typeof releasePut, 'function', 'PUT should be in flight');
+  // Simulate user typing an unconfirmed second sentence during PUT (even if input wasn't locked)
+  envPut.followText.value = '请调整进度条。\n请追加年度空表测试。';
+  envPut.getNode('#ctFollow').oninput?.();
+  releasePut();
+  await clickPromisePut;
+
+  assert.equal(followCallsPut.length, 1, 'expected 1 /follow-up call after PUT');
+  assert.match(followCallsPut[0].feedback, /请调整进度条/, 'initial clicked sentence must be sent');
+  assert.doesNotMatch(followCallsPut[0].feedback, /请追加年度空表测试/, 'P0-3 REPRODUCED [stale-put]: post-click text typed during PUT leaked into /follow-up POST!');
+  assert.match(String(envPut.hooks.followUps[topicPut.id]?.text || ''), /请追加年度空表测试/, 'P1-4 REPRODUCED [stale-put]: post-click text must be preserved locally after 201!');
+
+  // ---- Scenario B (stale-slow): /follow-up POST delayed; user types extra text while POST is in flight ----
+  let releasePost = null;
+  let followCallsSlow = [];
+  const envSlow = makeEnv({
+    apiHandler: async (url, _opts, body) => {
+      if (url.endsWith('/follow-up')) {
+        followCallsSlow.push(body);
+        await new Promise(resolve => { releasePost = resolve; });
+        return {ok: true, deliveryState: 'waiting_device_ack', deviceOnline: true, targetDeviceName: '设备 A'};
+      }
+      return {};
+    },
+  });
+  const topicSlow = {...topicPut, id: 'ct_stale_slow_31e'};
+  envSlow.hooks.collabUI.detail = {
+    topic: topicSlow,
+    entries: [],
+    sources: [],
+    commands: [],
+    sheet: {currentCandidate: candV2Put, candidates: [candV2Put], deliveryStage: 'tech_ready', decisionRevision: {revisionNumber: 1}},
+    workSummary: {lateFeedbackCount: 1, pendingLateFeedback: [{entryId: 'ce_l1', authorName: '甲', body: '空表'}]},
+  };
+  envSlow.hooks.followUps[topicSlow.id] = {
+    text: '另请更新标题。',
+    candidateId: candV2Put.id,
+    candidateLabel: 'V2',
+    expectedRound: 2,
+    requestId: 'req-slow-1',
+  };
+  envSlow.followText.value = '另请更新标题。';
+  envSlow.ctx.collabBindFollowUp(topicSlow);
+  const resNodeSlow = envSlow.getNode('#ctResult');
+  const adoptBtnSlow = {disabled: false, isConnected: true};
+  resNodeSlow.childrenMap.set('[data-adopt-late-feedback]', adoptBtnSlow);
+  envSlow.ctx.collabRefreshCards = async () => {};
+  envSlow.ctx.collabRender = () => {};
+  envSlow.ctx.collabRenderProgress();
+
+  const clickPromiseSlow = adoptBtnSlow.onclick({currentTarget: adoptBtnSlow});
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(typeof releasePost, 'function', 'POST should be in flight');
+  // Simulate user typing extra text while POST is waiting
+  envSlow.followText.value = '另请更新标题。\n计入已取消订单。';
+  envSlow.getNode('#ctFollow').oninput?.();
+  releasePost();
+  await clickPromiseSlow;
+
+  assert.equal(followCallsSlow.length, 1);
+  assert.equal(followCallsSlow[0].feedback, '另请更新标题。');
+  assert.match(String(envSlow.hooks.followUps[topicSlow.id]?.text || ''), /计入已取消订单/, 'P1-4 REPRODUCED [stale-adopt-slow]: post-click text typed during POST was wiped on 201!');
+  assert.match(String(envSlow.followText.value || ''), /计入已取消订单/, 'P1-4 REPRODUCED [stale-adopt-slow]: textarea value was wiped on 201!');
+});

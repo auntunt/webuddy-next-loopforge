@@ -21,6 +21,7 @@ import {
   metadata,
   openObjections,
 } from "../state/canvas";
+import { isLatestRunSupersededByDelivery } from "../state/taskPresentation";
 import { deliverySheet } from "../state/deliverySheet";
 import { isTopicClaimedOnServer } from "../state/unifiedTakeover";
 import type { Studio } from "../state/useStudioCanvas";
@@ -211,7 +212,8 @@ function Widget({
     detail?.latestRun &&
       ["queued", "queued_for_device", "running", "verifying"].includes(
         detail.latestRun.status ?? "",
-      ),
+      ) &&
+      !isLatestRunSupersededByDelivery(detail),
   );
   const accepted =
     Boolean(acceptEntry) || serverClaimed || businessAccepted || Boolean(localSigned);
