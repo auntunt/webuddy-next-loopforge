@@ -364,20 +364,41 @@ func (h *collabOnboardingHandlers) createInvite(c *gin.Context) {
 
 	var targetUser domain.User
 	var hasTargetUser bool
+	reqChineseName := strings.TrimSpace(req.ChineseName)
 	if req.UserID > 0 {
 		u, found := h.repo.User(req.UserID)
 		if !found {
 			c.JSON(http.StatusNotFound, gin.H{"ok": false, "code": "target_user_not_found", "error": "指定的成员账号不存在"})
 			return
 		}
+		if reqChineseName != "" && strings.TrimSpace(u.ChineseName) != reqChineseName {
+			u.ChineseName = reqChineseName
+			if err := h.repo.PutUser(u); err != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"ok": false, "code": "user_update_failed", "error": "更新受邀成员显示名失败"})
+				return
+			}
+			if refreshed, ok := h.repo.User(u.ID); ok {
+				u = refreshed
+			}
+		}
 		targetUser = u
 		hasTargetUser = true
 	} else if login := strings.TrimSpace(req.LoginName); login != "" {
 		if u, found := h.repo.UserByLoginName(login); found {
+			if reqChineseName != "" && strings.TrimSpace(u.ChineseName) != reqChineseName {
+				u.ChineseName = reqChineseName
+				if err := h.repo.PutUser(u); err != nil {
+					c.JSON(http.StatusInternalServerError, gin.H{"ok": false, "code": "user_update_failed", "error": "更新受邀成员显示名失败"})
+					return
+				}
+				if refreshed, ok := h.repo.User(u.ID); ok {
+					u = refreshed
+				}
+			}
 			targetUser = u
 			hasTargetUser = true
 		} else {
-			display := strings.TrimSpace(req.ChineseName)
+			display := reqChineseName
 			if display == "" {
 				display = login
 			}
@@ -425,6 +446,8 @@ func (h *collabOnboardingHandlers) createInvite(c *gin.Context) {
 		rec.TargetUserID = targetUser.ID
 		rec.TargetLoginName = targetUser.LoginName
 		rec.TargetChineseName = targetUser.ChineseName
+	} else if reqChineseName != "" {
+		rec.TargetChineseName = reqChineseName
 	}
 	if actor != nil {
 		rec.CreatedByUserID = actor.ID
@@ -659,11 +682,12 @@ func (h *collabOnboardingHandlers) createPairCode(c *gin.Context) {
 func (h *collabOnboardingHandlers) exchangeCode(c *gin.Context) {
 	c.Header("Cache-Control", "no-store")
 	var req struct {
-		Code       string `json:"code"`
-		InviteCode string `json:"inviteCode"`
-		DeviceID   string `json:"deviceId"`
-		DeviceName string `json:"deviceName"`
-		LoginName  string `json:"loginName"`
+		Code        string `json:"code"`
+		InviteCode  string `json:"inviteCode"`
+		DeviceID    string `json:"deviceId"`
+		DeviceName  string `json:"deviceName"`
+		LoginName   string `json:"loginName"`
+		ChineseName string `json:"chineseName"`
 	}
 	if !decode(c, &req) {
 		return
@@ -763,8 +787,29 @@ func (h *collabOnboardingHandlers) exchangeCode(c *gin.Context) {
 		h.store.mu.Unlock()
 	}
 
+	// Persist chineseName if supplied on exchange (or carried on the invite when user has only a fallback login display name).
+	desiredChineseName := strings.TrimSpace(req.ChineseName)
+	if desiredChineseName == "" && (strings.TrimSpace(user.ChineseName) == "" || strings.TrimSpace(user.ChineseName) == user.LoginName) {
+		desiredChineseName = strings.TrimSpace(recCopy.TargetChineseName)
+	}
+	if desiredChineseName != "" && strings.TrimSpace(user.ChineseName) != desiredChineseName && h.repo != nil {
+		user.ChineseName = desiredChineseName
+		if err := h.repo.PutUser(user); err != nil {
+			rollbackUse()
+			c.JSON(http.StatusInternalServerError, gin.H{"ok": false, "code": "user_update_failed", "error": "更新成员显示名失败，请重试"})
+			return
+		}
+		if refreshed, ok := h.repo.User(user.ID); ok {
+			user = refreshed
+		}
+	}
+
 	// Step 2: Ensure tenant & project memberships.
-	h.applyInviteMemberships(user, recCopy)
+	if err := h.applyInviteMemberships(user, recCopy); err != nil {
+		rollbackUse()
+		c.JSON(http.StatusInternalServerError, gin.H{"ok": false, "code": "membership_update_failed", "error": "加入项目成员失败，请重试"})
+		return
+	}
 
 	// Step 3: Mint a desktop session API token persisted in repo.
 	plainToken, err := newAPIToken()
@@ -843,7 +888,11 @@ func (h *collabOnboardingHandlers) resolveExchangeUser(rec *onboardingInviteReco
 	return user, "", "", 0
 }
 
-func (h *collabOnboardingHandlers) applyInviteMemberships(user domain.User, rec onboardingInviteRecord) {
+// onboardingProjectMemberMu serializes read-modify-write updates on Project.Members
+// during invite redemption so concurrent redemptions to the same project never drop members.
+var onboardingProjectMemberMu sync.Mutex
+
+func (h *collabOnboardingHandlers) applyInviteMemberships(user domain.User, rec onboardingInviteRecord) error {
 	defaultTenantStore.ensureLoaded()
 	tid := strings.TrimSpace(rec.TenantID)
 	if tid == "" {
@@ -869,6 +918,8 @@ func (h *collabOnboardingHandlers) applyInviteMemberships(user domain.User, rec 
 
 	if len(rec.ProjectIDs) > 0 && h.repo != nil {
 		projRole := normalizeTenantRole(rec.Role)
+		onboardingProjectMemberMu.Lock()
+		defer onboardingProjectMemberMu.Unlock()
 		for _, pid := range rec.ProjectIDs {
 			proj, found := h.repo.Project(pid)
 			if !found {
@@ -886,10 +937,13 @@ func (h *collabOnboardingHandlers) applyInviteMemberships(user domain.User, rec 
 					UserID: user.ID,
 					Role:   projRole,
 				})
-				_ = h.repo.PutProject(proj)
+				if err := h.repo.PutProject(proj); err != nil {
+					return fmt.Errorf("put project %s members: %w", pid, err)
+				}
 			}
 		}
 	}
+	return nil
 }
 
 // GET /api/onboarding/session

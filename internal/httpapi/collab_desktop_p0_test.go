@@ -588,3 +588,169 @@ func TestDesktopP0TopicListWorkSummaryEnvBlockedAndWaitingReview(t *testing.T) {
 		t.Fatalf("Linxi must see waiting_signoff with forMe=false and nextActor=伊默, got %+v", linxiSign.WorkSummary)
 	}
 }
+
+func TestDesktopP0ReturnedCandidateStatusCopy(t *testing.T) {
+	// userB = 伊默 (initiator & signer), userA = 林溪 (executor), userC = 苏宁 (reviewer)
+	h := newThreeUserHarness(t, [3]string{"伊默", "林溪", "苏宁"}, "WExam", "OtherProj")
+
+	h.call(h.cookieA, http.MethodPost, "/api/collab/devices/heartbeat", map[string]any{
+		"deviceId": "dev-linxi-ret",
+		"name":     "林溪的电脑",
+		"os":       "darwin",
+		"arch":     "arm64",
+		"tools":    []string{"codex"},
+	}, http.StatusOK)
+
+	fetchSummary := func(cookie *http.Cookie, topicID string) CollabWorkSummary {
+		t.Helper()
+		_, raw := h.call(cookie, http.MethodGet, "/api/collab/topics/"+topicID, nil, http.StatusOK)
+		var det struct {
+			WorkSummary CollabWorkSummary `json:"workSummary"`
+		}
+		if err := json.Unmarshal(raw, &det); err != nil {
+			t.Fatalf("decode topic detail %s: %v (%s)", topicID, err, raw)
+		}
+		return det.WorkSummary
+	}
+
+	// --- State 1: Returned with NO designated executor AND NO executor device -> 已退回 · 待指派执行人 ---
+	_, rawNoExecTopic := h.call(h.cookieB, http.MethodPost, "/api/collab/topics", map[string]any{
+		"projectId":   h.proj.ID,
+		"title":       "无执行人退回文案校验",
+		"docMarkdown": "验证未指派执行人且无执行设备时退回后的状态文案。",
+	}, http.StatusCreated)
+	var noExecTopic struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(rawNoExecTopic, &noExecTopic)
+	if noExecTopic.ID == "" {
+		t.Fatalf("expected created topic id, got %s", rawNoExecTopic)
+	}
+	_, rawNoExecCand := h.call(h.cookieB, http.MethodPost, "/api/collab/topics/"+noExecTopic.ID+"/candidates", map[string]any{
+		"versionLabel":       "V1",
+		"commitOrRef":        "1111111",
+		"targetEnv":          "local_sample",
+		"verificationStatus": "passed",
+		"evidenceSummary":    "V1 已提交",
+	}, http.StatusCreated)
+	var noExecCand struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(rawNoExecCand, &noExecCand)
+
+	// Return V1 via follow-up (creates an unclaimed queued command, still NO assignee and NO device!).
+	h.call(h.cookieB, http.MethodPost, "/api/collab/topics/"+noExecTopic.ID+"/follow-up", map[string]any{
+		"requestId":   "ret-no-exec-1",
+		"candidateId": noExecCand.ID,
+		"feedback":    "按钮颜色需调整，请重新修改",
+	}, http.StatusCreated)
+
+	wsNoExec := fetchSummary(h.cookieB, noExecTopic.ID)
+	if wsNoExec.State != "returned" || wsNoExec.StateLabel != "已退回 · 待指派执行人" {
+		t.Fatalf("expected State=returned StateLabel=已退回 · 待指派执行人 when no assignee and no device, got state=%q label=%q headline=%q", wsNoExec.State, wsNoExec.StateLabel, wsNoExec.Headline)
+	}
+	if strings.Contains(wsNoExec.Headline, "正在重做") {
+		t.Fatalf("headline must not falsely claim 正在重做 when no executor assigned: %q", wsNoExec.Headline)
+	}
+
+	// --- State 2 & State 3: Returned with designated executor (unclaimed queued -> claimed -> running) ---
+	_, rawWR := h.call(h.cookieB, http.MethodPost, "/api/collab/work-requests", map[string]any{
+		"requestId":      "wr-ret-states-1",
+		"projectId":      h.proj.ID,
+		"title":          "有执行人退回状态细化",
+		"description":    "区分待执行人接手与正在重做。",
+		"assigneeUserId": h.userA.ID,
+		"reviewerUserId": h.userC.ID,
+		"signerUserId":   h.userB.ID,
+	}, http.StatusCreated)
+	var wr struct {
+		Topic struct {
+			ID string `json:"id"`
+		} `json:"topic"`
+	}
+	_ = json.Unmarshal(rawWR, &wr)
+	execTopicID := wr.Topic.ID
+
+	_, rawExecCand := h.call(h.cookieA, http.MethodPost, "/api/collab/topics/"+execTopicID+"/candidates", map[string]any{
+		"versionLabel":       "V1",
+		"commitOrRef":        "2222222",
+		"targetEnv":          "local_sample",
+		"verificationStatus": "passed",
+		"evidenceSummary":    "V1 本地样例通过",
+	}, http.StatusCreated)
+	var execCand struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(rawExecCand, &execCand)
+
+	// Return V1 -> queues an unclaimed continue command (NO device has claimed it and NO run is running/verifying).
+	h.call(h.cookieC, http.MethodPost, "/api/collab/topics/"+execTopicID+"/follow-up", map[string]any{
+		"requestId":   "ret-queued-1",
+		"candidateId": execCand.ID,
+		"feedback":    "导出表头缺少考生编号，请补齐",
+	}, http.StatusCreated)
+
+	wsQueued := fetchSummary(h.cookieB, execTopicID)
+	if wsQueued.State != "returned" || wsQueued.StateLabel != "已退回 · 待执行人接手" {
+		t.Fatalf("expected State=returned StateLabel=已退回 · 待执行人接手 for unclaimed queued command, got state=%q label=%q headline=%q", wsQueued.State, wsQueued.StateLabel, wsQueued.Headline)
+	}
+	if strings.Contains(wsQueued.Headline, "正在重做") {
+		t.Fatalf("headline must not falsely claim 正在重做 when command is still unclaimed queued: %q", wsQueued.Headline)
+	}
+
+	// Even if a queued_for_device run exists (not yet running/verifying), still 待执行人接手!
+	if _, err := h.store.CreateCollabDispatchRun(domain.CollabDispatchRun{
+		ID:           "run_ret_queued_1",
+		TopicID:      execTopicID,
+		Round:        2,
+		Attempt:      1,
+		Status:       "queued_for_device",
+		TargetDevice: "dev-linxi-ret",
+		BuilderModel: "codex",
+		CreatedBy:    "苏宁",
+	}); err != nil {
+		t.Fatalf("CreateCollabDispatchRun queued_for_device: %v", err)
+	}
+	wsQueuedRun := fetchSummary(h.cookieB, execTopicID)
+	if wsQueuedRun.State != "returned" || wsQueuedRun.StateLabel != "已退回 · 待执行人接手" {
+		t.Fatalf("queued_for_device run must still show 已退回 · 待执行人接手, got state=%q label=%q", wsQueuedRun.State, wsQueuedRun.StateLabel)
+	}
+
+	// State 3a: Once executor device claims the queued command -> 已退回 · 正在重做!
+	pendingCmds, err := h.store.ListPendingCollabCommandsForTopics([]string{execTopicID})
+	if err != nil || len(pendingCmds) == 0 {
+		t.Fatalf("expected pending queued command for %s, got err=%v cmds=%+v", execTopicID, err, pendingCmds)
+	}
+	claimedCmd := pendingCmds[0]
+	claimedCmd.Status = "claimed"
+	claimedCmd.ClaimedByDeviceID = "dev-linxi-ret"
+	if _, err := h.store.UpdateCollabCommand(claimedCmd); err != nil {
+		t.Fatalf("UpdateCollabCommand claimed: %v", err)
+	}
+	wsClaimed := fetchSummary(h.cookieB, execTopicID)
+	if wsClaimed.State != "returned" || wsClaimed.StateLabel != "已退回 · 正在重做" {
+		t.Fatalf("claimed rework command must show 已退回 · 正在重做, got state=%q label=%q headline=%q", wsClaimed.State, wsClaimed.StateLabel, wsClaimed.Headline)
+	}
+
+	// State 3b: Once command is applied and run is actively running/verifying -> 已退回 · 正在重做!
+	claimedCmd.Status = "applied"
+	if _, err := h.store.UpdateCollabCommand(claimedCmd); err != nil {
+		t.Fatalf("UpdateCollabCommand applied: %v", err)
+	}
+	if _, err := h.store.CreateCollabDispatchRun(domain.CollabDispatchRun{
+		ID:           "run_ret_running_1",
+		TopicID:      execTopicID,
+		Round:        2,
+		Attempt:      2,
+		Status:       "running",
+		TargetDevice: "dev-linxi-ret",
+		BuilderModel: "codex",
+		CreatedBy:    "林溪",
+	}); err != nil {
+		t.Fatalf("CreateCollabDispatchRun running: %v", err)
+	}
+	wsRunning := fetchSummary(h.cookieB, execTopicID)
+	if wsRunning.State != "returned" || wsRunning.StateLabel != "已退回 · 正在重做" {
+		t.Fatalf("running rework loop must show 已退回 · 正在重做, got state=%q label=%q headline=%q", wsRunning.State, wsRunning.StateLabel, wsRunning.Headline)
+	}
+}

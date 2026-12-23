@@ -1,7 +1,9 @@
 package httpapi
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -9,7 +11,10 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -897,5 +902,314 @@ func TestPreviewNativeRedirectSession_DeferScriptsDOMContentLoadedAndUserIsolati
 	}
 	if wStopped := doReq(http.MethodGet, suningBase+"/exam", nil, nil, nil); wStopped.Code != http.StatusGone {
 		t.Fatalf("expected 410 Gone for _s/<sid> after candidate stopped, got %d %s", wStopped.Code, wStopped.Body.String())
+	}
+}
+
+func TestPreviewCandidateHotfix_CleanEnvClip_ForbidStaleFallback_DefaultQuickPaths(t *testing.T) {
+	// --- (a) Point 1a: slices.Clip(cleanEnv) isolates cmd.Env PORT from seedCmd.Env ---
+	// Pad os.Environ() until an unclipped cleanEnv slice has >= 16 spare capacity slots,
+	// which without slices.Clip deterministically causes seedCmd.Env = append(cleanEnv, "DATA_DIR=...")
+	// to overwrite PORT=... in cmd.Env.
+	for pad := 0; ; pad++ {
+		var probe []string
+		for _, kv := range os.Environ() {
+			k := kv
+			if idx := strings.IndexByte(kv, '='); idx > 0 {
+				k = strings.ToUpper(kv[:idx])
+			}
+			if strings.Contains(k, "API_KEY") || strings.Contains(k, "TOKEN") || strings.Contains(k, "SECRET") || strings.Contains(k, "PASSWORD") ||
+				strings.Contains(k, "DSN") || strings.Contains(k, "DATABASE_URL") || strings.Contains(k, "ENCRYPT_KEY") || strings.Contains(k, "MYSQL_PWD") {
+				continue
+			}
+			probe = append(probe, kv)
+		}
+		if cap(probe)-len(probe) >= 16 {
+			break
+		}
+		t.Setenv(fmt.Sprintf("WB_PREVIEW_CLIP_PAD_%d", pad), "1")
+	}
+
+	tmp := t.TempDir()
+	clipSnap := filepath.Join(tmp, "clip-snap")
+	clipData := filepath.Join(tmp, "clip-data")
+	if err := os.MkdirAll(filepath.Join(clipSnap, "scripts"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(clipSnap, "node_modules"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(clipData, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(clipSnap, "package.json"), []byte(`{"name":"clip-test","scripts":{"start":"node server.js"}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(clipSnap, "scripts", "seed_demo.js"), []byte(`const fs=require('fs'),path=require('path'); fs.writeFileSync(path.join(process.env.DATA_DIR,'exam.db'),'SEEDED_CLIP_OK');`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	serverClipJS := `const http=require('http');
+const p=Number(process.env.PORT);
+if(!Number.isInteger(p)||p<=0){ console.error('MISSING_PORT:'+process.env.PORT); process.exit(2); }
+http.createServer((req,res)=>{ res.setHeader('Content-Type','application/json'); res.end(JSON.stringify({port:String(process.env.PORT), dataDir:process.env.DATA_DIR||''})); }).listen(p,'127.0.0.1');`
+	if err := os.WriteFile(filepath.Join(clipSnap, "server.js"), []byte(serverClipJS), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	clipMgr := newCandidatePreviewManager()
+	clipInst := &candidatePreviewInstance{
+		CandidateID: "cand-clip-port",
+		SnapshotDir: clipSnap,
+		DataRootDir: clipData,
+	}
+	if err := clipMgr.startIsolatedNodeOrStaticProcess(context.Background(), clipInst, ""); err != nil {
+		t.Fatalf("startIsolatedNodeOrStaticProcess failed (PORT likely overwritten by seedCmd.Env): %v", err)
+	}
+	defer clipInst.stopProcessPreserveSnapshot()
+	resp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/check", clipInst.Port))
+	if err != nil {
+		t.Fatalf("GET isolated preview failed: %v", err)
+	}
+	var envEcho struct {
+		Port    string `json:"port"`
+		DataDir string `json:"dataDir"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&envEcho)
+	_ = resp.Body.Close()
+	if envEcho.Port != strconv.Itoa(clipInst.Port) || envEcho.DataDir != clipData {
+		t.Fatalf("expected isolated env port=%d dataDir=%q, got %+v", clipInst.Port, clipData, envEcho)
+	}
+	if seeded, err := os.ReadFile(filepath.Join(clipData, "exam.db")); err != nil || string(seeded) != "SEEDED_CLIP_OK" {
+		t.Fatalf("expected seed_demo.js output, got err=%v content=%q", err, string(seeded))
+	}
+
+	// --- (b) & (c) Point 1b: forbid silent stale-repo fallback + default QuickPaths == ["/"] ---
+	t.Setenv("AGENTFLOW_AUTH_REQUIRED", "1")
+	t.Setenv("AGENTFLOW_SESSION_SECRET", "preview-hotfix-1b-secret")
+	t.Setenv("WEBUDDY_SIGNUP_ENABLED", "1")
+
+	origTenantStore := defaultTenantStore
+	defaultTenantStore = &tenantStore{path: filepath.Join(t.TempDir(), "tenants.json")}
+	t.Cleanup(func() { defaultTenantStore = origTenantStore })
+
+	origMgr := defaultCandidatePreviewMgr
+	mgr := newCandidatePreviewManager()
+	mgr.maxActive = 1
+	mgr.rootDir = t.TempDir()
+	defaultCandidatePreviewMgr = mgr
+	t.Cleanup(func() {
+		mgr.mu.Lock()
+		for _, inst := range mgr.instances {
+			inst.stopProcessPreserveSnapshot()
+		}
+		mgr.mu.Unlock()
+		defaultCandidatePreviewMgr = origMgr
+	})
+
+	origTakeover := defaultTakeoverStore
+	defaultTakeoverStore = &takeoverSnapshotStore{
+		baseDir: t.TempDir(),
+		records: map[string]*storedTakeoverSnapshot{},
+	}
+	t.Cleanup(func() { defaultTakeoverStore = origTakeover })
+
+	// Create a real local git repository representing the server's stale sourceRepoPath.
+	staleRepo := filepath.Join(tmp, "stale-repo")
+	if err := os.MkdirAll(staleRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", staleRepo}, args...)...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v failed: %v (%s)", args, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+	runGit("init", "-b", "main")
+	runGit("config", "user.email", "test@webuddy.local")
+	runGit("config", "user.name", "Webuddy Test")
+	if err := os.WriteFile(filepath.Join(staleRepo, "index.html"), []byte("<html><body>STALE_SERVER_REPO_V0</body></html>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "index.html")
+	runGit("commit", "-m", "initial stale commit")
+	c1Commit := runGit("rev-parse", "HEAD")
+	c1Tree := runGit("rev-parse", "HEAD^{tree}")
+
+	store, err := repo.OpenTest()
+	if err != nil {
+		t.Fatalf("OpenTest: %v", err)
+	}
+	defer store.Close()
+	srv := New(store, engine.New(store, runtime.NewManager(filepath.Join(t.TempDir(), "workspaces"))), tracker.NewService(), "", "")
+
+	doReq := func(method, path string, body any, ck *http.Cookie) *httptest.ResponseRecorder {
+		var buf bytes.Buffer
+		if body != nil {
+			_ = json.NewEncoder(&buf).Encode(body)
+		}
+		req := httptest.NewRequest(method, "http://127.0.0.1:8080"+path, &buf)
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		req.Header.Set("Origin", "http://127.0.0.1:8080")
+		if ck != nil {
+			req.AddCookie(ck)
+		}
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, req)
+		return w
+	}
+
+	wReg := doReq(http.MethodPost, "/api/auth/register", map[string]any{"login": "owner1b", "password": "Passw0rd1!", "chineseName": "负责人"}, nil)
+	if wReg.Code != http.StatusOK {
+		t.Fatalf("register owner failed: %d %s", wReg.Code, wReg.Body.String())
+	}
+	var regOut struct {
+		User domain.User `json:"user"`
+	}
+	_ = json.Unmarshal(wReg.Body.Bytes(), &regOut)
+	var ownerCk *http.Cookie
+	for _, ck := range wReg.Result().Cookies() {
+		if ck.Name == authCookieName {
+			ownerCk = ck
+		}
+	}
+	if err := store.PutProject(domain.Project{
+		ID:                  "proj-stale",
+		Name:                "StaleApp",
+		OwnerID:             regOut.User.ID,
+		DefaultRepositoryID: "repo-stale",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.PutRepository(domain.Repository{
+		ID:            "repo-stale",
+		ProjectID:     "proj-stale",
+		Name:          "stale-app",
+		LocalPath:     staleRepo,
+		DefaultBranch: "main",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = defaultTenantStore.bindProjectTenant("proj-stale", DefaultTenantID)
+
+	const wantMissingSnapshotErr = "当前候选版本快照尚未同步到服务端，请由执行设备完成冻结上传后再点击立即体验"
+
+	// (b1) Missing snapshot + no commit/tree -> MUST return 409 with exact Chinese error, never fall back to staleRepo.
+	wMissing := doReq(http.MethodPost, "/api/webuddy/preview/candidates/cand-unsynced-1/launch", map[string]any{
+		"projectId": "proj-stale",
+		"topicId":   "topic-1b",
+	}, ownerCk)
+	if wMissing.Code != http.StatusConflict {
+		t.Fatalf("expected 409 when snapshot is missing and commit is unverified, got %d %s", wMissing.Code, wMissing.Body.String())
+	}
+	var missErr struct {
+		Error string `json:"error"`
+	}
+	_ = json.Unmarshal(wMissing.Body.Bytes(), &missErr)
+	if missErr.Error != wantMissingSnapshotErr {
+		t.Fatalf("expected exact error %q, got %q", wantMissingSnapshotErr, missErr.Error)
+	}
+
+	// (b2) Missing snapshot + unknown commit SHA not present in local repo -> MUST return 409 with exact message.
+	wUnknownSHA := doReq(http.MethodPost, "/api/webuddy/preview/candidates/cand-unsynced-2/launch", map[string]any{
+		"projectId":       "proj-stale",
+		"topicId":         "topic-1b",
+		"frozenCommitSha": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+	}, ownerCk)
+	if wUnknownSHA.Code != http.StatusConflict {
+		t.Fatalf("expected 409 for commit missing from local repo, got %d %s", wUnknownSHA.Code, wUnknownSHA.Body.String())
+	}
+	_ = json.Unmarshal(wUnknownSHA.Body.Bytes(), &missErr)
+	if missErr.Error != wantMissingSnapshotErr {
+		t.Fatalf("expected exact error %q, got %q", wantMissingSnapshotErr, missErr.Error)
+	}
+
+	// (b3) Missing snapshot + moving branch ref without frozenTreeSha -> MUST return 409 (never serve stale branch).
+	wBranchOnly := doReq(http.MethodPost, "/api/webuddy/preview/candidates/cand-unsynced-3/launch", map[string]any{
+		"projectId":       "proj-stale",
+		"topicId":         "topic-1b",
+		"frozenCommitSha": "main",
+	}, ownerCk)
+	if wBranchOnly.Code != http.StatusConflict {
+		t.Fatalf("expected 409 for unverified moving branch ref, got %d %s", wBranchOnly.Code, wBranchOnly.Body.String())
+	}
+
+	// (b4) Missing snapshot + verified exact commit & tree in local repo -> exports into isolated snapDir and succeeds!
+	wVerifiedCommit := doReq(http.MethodPost, "/api/webuddy/preview/candidates/cand-verified-commit/launch", map[string]any{
+		"projectId":       "proj-stale",
+		"topicId":         "topic-1b",
+		"frozenCommitSha": c1Commit,
+		"frozenTreeSha":   c1Tree,
+	}, ownerCk)
+	if wVerifiedCommit.Code != http.StatusOK {
+		t.Fatalf("expected 200 for verified exact commit in local repo, got %d %s", wVerifiedCommit.Code, wVerifiedCommit.Body.String())
+	}
+	mgr.mu.Lock()
+	verInst := mgr.instances["cand-verified-commit"]
+	mgr.mu.Unlock()
+	if verInst == nil || verInst.SnapshotDir == staleRepo {
+		t.Fatalf("verified commit checkout must run from isolated snapDir, never sourceRepoPath directly: %+v", verInst)
+	}
+	_ = doReq(http.MethodPost, "/api/webuddy/preview/candidates/cand-verified-commit/stop", nil, ownerCk)
+
+	// (b5) Uploaded frozen snapshot archive in defaultTakeoverStore -> extracts & serves frozen snapshot!
+	var archBuf bytes.Buffer
+	gzw := gzip.NewWriter(&archBuf)
+	tw := tar.NewWriter(gzw)
+	frozenHTML := []byte("<html><body>FROZEN_SNAPSHOT_V2_OK</body></html>")
+	if err := tw.WriteHeader(&tar.Header{Name: "index.html", Mode: 0o644, Size: int64(len(frozenHTML))}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw.Write(frozenHTML); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gzw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	archPath := filepath.Join(tmp, "cand-snap-v2.tar.gz")
+	if err := os.WriteFile(archPath, archBuf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := defaultTakeoverStore.put(&storedTakeoverSnapshot{
+		Manifest: domain.CandidateFreezeManifest{
+			TopicID:         "topic-1b",
+			CandidateID:     "cand-snap-v2",
+			FrozenCommitSHA: "1111111111111111111111111111111111111111",
+			FrozenTreeSHA:   "2222222222222222222222222222222222222222",
+		},
+		SnapshotArchivePath: archPath,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	wSnap := doReq(http.MethodPost, "/api/webuddy/preview/candidates/cand-snap-v2/launch", map[string]any{
+		"projectId": "proj-stale",
+		"topicId":   "topic-1b",
+	}, ownerCk)
+	if wSnap.Code != http.StatusOK {
+		t.Fatalf("expected 200 when frozen snapshot archive exists, got %d %s", wSnap.Code, wSnap.Body.String())
+	}
+	_ = doReq(http.MethodPost, "/api/webuddy/preview/candidates/cand-snap-v2/stop", nil, ownerCk)
+
+	// (c) Default unconfigured QuickPaths is ["/"] (no hardcoded /exam).
+	dummyUp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("<html><body>ok</body></html>"))
+	}))
+	defer dummyUp.Close()
+	wQP := doReq(http.MethodPost, "/api/webuddy/preview/candidates/cand-default-qp/launch", map[string]any{
+		"projectId":   "proj-stale",
+		"upstreamUrl": dummyUp.URL,
+	}, ownerCk)
+	if wQP.Code != http.StatusOK {
+		t.Fatalf("launch with upstreamUrl failed: %d %s", wQP.Code, wQP.Body.String())
+	}
+	var qpDTO candidatePreviewStatusDTO
+	_ = json.Unmarshal(wQP.Body.Bytes(), &qpDTO)
+	if !reflect.DeepEqual(qpDTO.QuickPaths, []string{"/"}) {
+		t.Fatalf("expected default QuickPaths to be [\"/\"], got %#v", qpDTO.QuickPaths)
 	}
 }
