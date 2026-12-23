@@ -44,7 +44,8 @@ func (s *Service) registerTakeoverPreviewProxyRoutes(r *gin.Engine) {
 	r.POST("/api/collab/topics/:id/candidates/:candidateId/pr-verify", s.proxyAuthedServerRequest)
 	r.GET("/api/collab/topics/:id/candidates/:candidateId/pr-status", s.proxyAuthedServerRequest)
 
-	// Local machine frozen V1 takeover orchestration ("在我的电脑继续").
+	// Local machine frozen V1 freeze & takeover orchestration.
+	r.POST("/api/collab/topics/:id/candidates/:candidateId/local-freeze", s.handleLocalFreezeCandidate)
 	r.POST("/api/collab/topics/:id/candidates/:candidateId/local-takeover", s.handleLocalTakeoverCandidate)
 
 	// Isolated candidate preview iframe reverse proxy (NEVER injects Companion Bearer token!).
@@ -130,6 +131,139 @@ func (s *Service) uploadFrozenCandidateSnapshot(ctx context.Context, topicID, ca
 		return fmt.Errorf("freeze upload failed (%d): %s", status, strings.TrimSpace(string(respBytes)))
 	}
 	return nil
+}
+
+type localFreezeCandidateHTTPInput struct {
+	WorktreePath    string `json:"worktreePath"`
+	WorkspacePath   string `json:"workspacePath"`
+	RepoPath        string `json:"repoPath"`
+	ProjectID       string `json:"projectId"`
+	RepositoryID    string `json:"repositoryId"`
+	VersionLabel    string `json:"versionLabel"`
+	TargetBranch    string `json:"targetBranch"`
+	BaselineCommit  string `json:"baselineCommit"`
+	HandoffMarkdown string `json:"handoffMarkdown"`
+	OriginalPrompt  string `json:"originalPrompt"`
+	PushRefToRemote bool   `json:"pushRefToRemote"`
+}
+
+// POST /api/collab/topics/:id/candidates/:candidateId/local-freeze
+// Freezes an already-delivered candidate on this Companion's local repo/worktree
+// and uploads its frozen commit/tree manifest + snapshot tar.gz to the Webuddy server.
+func (s *Service) handleLocalFreezeCandidate(c *gin.Context) {
+	ctx := c.Request.Context()
+	topicID := strings.TrimSpace(c.Param("id"))
+	candidateID := strings.TrimSpace(c.Param("candidateId"))
+	if topicID == "" || candidateID == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"ok": false, "error": "topicId and candidateId are required"})
+		return
+	}
+	var in localFreezeCandidateHTTPInput
+	_ = c.ShouldBindJSON(&in)
+
+	projectID := strings.TrimSpace(in.ProjectID)
+	repoID := strings.TrimSpace(in.RepositoryID)
+	versionLabel := strings.TrimSpace(in.VersionLabel)
+	targetBranch := strings.TrimSpace(in.TargetBranch)
+	baseline := strings.TrimSpace(in.BaselineCommit)
+	handoffMD := strings.TrimSpace(in.HandoffMarkdown)
+	origPrompt := strings.TrimSpace(in.OriginalPrompt)
+	var appliedRules []domain.CollabRuleRef
+
+	// Enrich missing metadata from delivery-sheet when available.
+	if s.API() != nil {
+		if sheet, err := s.API().GetCollabDeliverySheet(ctx, topicID); err == nil {
+			if projectID == "" {
+				projectID = strings.TrimSpace(sheet.Topic.ProjectID)
+			}
+			if repoID == "" {
+				repoID = strings.TrimSpace(sheet.Topic.RepositoryID)
+			}
+			if targetBranch == "" {
+				targetBranch = strings.TrimSpace(sheet.Topic.BaseBranch)
+			}
+			for i := range sheet.Candidates {
+				if sheet.Candidates[i].ID == candidateID {
+					cand := sheet.Candidates[i]
+					versionLabel = firstNonEmptyStr(versionLabel, cand.VersionLabel)
+					repoID = firstNonEmptyStr(repoID, cand.RepositoryID)
+					targetBranch = firstNonEmptyStr(targetBranch, cand.ExpectedBranch, cand.Branch)
+					baseline = firstNonEmptyStr(baseline, cand.BaselineCommit, cand.PatchBaseCommit)
+					handoffMD = firstNonEmptyStr(handoffMD, cand.EvidenceSummary)
+					appliedRules = append([]domain.CollabRuleRef(nil), cand.AppliedRules...)
+					break
+				}
+			}
+		}
+	}
+
+	wtPath := firstNonEmptyStr(strings.TrimSpace(in.WorktreePath), strings.TrimSpace(in.WorkspacePath), strings.TrimSpace(in.RepoPath))
+	if wtPath == "" && s.Worktrees != nil {
+		list := s.Worktrees.List(ctx, nil)
+		for _, wt := range list {
+			if wt.Exists && !wt.LocalOnly && wt.TicketID == topicID {
+				wtPath = wt.Path
+				break
+			}
+		}
+		if wtPath == "" && repoID != "" {
+			for _, wt := range list {
+				if wt.Exists && !wt.LocalOnly && wt.RepoID == repoID {
+					wtPath = wt.Path
+					break
+				}
+			}
+		}
+		if wtPath == "" && projectID != "" {
+			for _, wt := range list {
+				if wt.Exists && !wt.LocalOnly && wt.ProjectID == projectID {
+					wtPath = wt.Path
+					break
+				}
+			}
+		}
+	}
+	if wtPath == "" {
+		cfg := s.Config()
+		wtPath = cfg.ResolveRepoPath("", repoID, projectID, "")
+	}
+	if wtPath == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"ok": false, "error": "无法定位本机工作区或仓库目录，请传入 worktreePath/repoPath 或先绑定本地仓库"})
+		return
+	}
+
+	devID, devName := s.DeviceIdentity()
+	frozen, err := s.FreezeCandidateSnapshot(ctx, FreezeCandidateRequest{
+		WorktreePath:     wtPath,
+		TopicID:          topicID,
+		CandidateID:      candidateID,
+		VersionLabel:     firstNonEmptyStr(versionLabel, "V1"),
+		ProjectID:        projectID,
+		RepositoryID:     repoID,
+		TargetBranch:     targetBranch,
+		BaselineCommit:   baseline,
+		SourceDeviceID:   devID,
+		SourceDeviceName: devName,
+		HandoffMarkdown:  handoffMD,
+		OriginalPrompt:   origPrompt,
+		AppliedRules:     appliedRules,
+		PushRefToRemote:  in.PushRefToRemote,
+	})
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"ok": false, "error": fmt.Sprintf("冻结 V1 快照失败: %v", err)})
+		return
+	}
+	if err := s.uploadFrozenCandidateSnapshot(ctx, topicID, candidateID, frozen); err != nil {
+		c.JSON(http.StatusBadGateway, gin.H{"ok": false, "manifest": frozen.Manifest, "error": fmt.Sprintf("上传冻结快照失败: %v", err)})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"ok":                true,
+		"uploaded":          true,
+		"manifest":          frozen.Manifest,
+		"refPushedToRemote": frozen.RefPushedToRemote,
+		"handoffPath":       frozen.HandoffPath,
+	})
 }
 
 type localTakeoverCandidateHTTPInput struct {
