@@ -1,6 +1,8 @@
+import { useState } from 'react';
 import {
   BookOpen,
   BrainCircuit,
+  ExternalLink,
   Home,
   Moon,
   Orbit,
@@ -16,11 +18,13 @@ import {
   Square,
 } from 'lucide-react';
 import { waitingLoopOwnerHint, type BackgroundSummary } from '../lib/backgroundState';
+import { resolveInAppTopicEntry, type InAppTopicFocus } from '../lib/inAppEntry';
 import type { PendingCollabLoop, RemoteSnapshot, RunnerStatus, WorktreeStatus } from '../lib/types';
 
 interface SidebarProps {
   onHome: () => void;
   onOpenSection?: (section: 'canvas' | 'flow' | 'collab' | 'kb') => void;
+  onOpenInAppTopic?: (topicId: string, focus?: InAppTopicFocus) => void;
   collapsed: boolean;
   worktrees: WorktreeStatus[];
   selectedWtId: string;
@@ -64,6 +68,75 @@ export function Sidebar(props: SidebarProps) {
     dark,
     runner,
   } = props;
+
+  const [missingLinkNotice, setMissingLinkNotice] = useState<{
+    title: string;
+    hint: string;
+    onExternal?: () => void;
+  } | null>(null);
+
+  const openLoopInApp = (lp: PendingCollabLoop) => {
+    const resolved = resolveInAppTopicEntry({
+      topicId: lp.topicId,
+      title: lp.topicTitle,
+      status: lp.status,
+      questionId: lp.questionId,
+    });
+    if (resolved.kind === 'in_app_topic') {
+      setMissingLinkNotice(null);
+      if (props.onOpenInAppTopic) {
+        props.onOpenInAppTopic(resolved.topicId, resolved.focus);
+      } else {
+        window.dispatchEvent(
+          new CustomEvent('webuddy:open-in-app-topic', {
+            detail: { topicId: resolved.topicId, focus: resolved.focus },
+          }),
+        );
+        if (props.onOpenSection) props.onOpenSection('collab');
+        else props.onManageLoops();
+      }
+      return;
+    }
+    setMissingLinkNotice({
+      title: resolved.title,
+      hint: resolved.recoveryHint,
+      onExternal: props.onOpenLoopLink ? () => props.onOpenLoopLink?.(lp) : undefined,
+    });
+  };
+
+  const openDeliveryInApp = (it: {
+    title: string;
+    ticketId?: string;
+    projectId?: string;
+    status?: string;
+    collabTopicId?: string;
+  }) => {
+    const resolved = resolveInAppTopicEntry({
+      collabTopicId: it.collabTopicId,
+      title: it.title,
+      status: it.status,
+    });
+    if (resolved.kind === 'in_app_topic') {
+      setMissingLinkNotice(null);
+      if (props.onOpenInAppTopic) {
+        props.onOpenInAppTopic(resolved.topicId, resolved.focus);
+      } else {
+        window.dispatchEvent(
+          new CustomEvent('webuddy:open-in-app-topic', {
+            detail: { topicId: resolved.topicId, focus: resolved.focus },
+          }),
+        );
+        if (props.onOpenSection) props.onOpenSection('collab');
+        else props.onOpenDelivery(it);
+      }
+      return;
+    }
+    setMissingLinkNotice({
+      title: resolved.title,
+      hint: resolved.recoveryHint,
+      onExternal: () => props.onOpenDelivery(it),
+    });
+  };
 
   const hasBackgroundWork = bgSummary.hasTasks || !bgSummary.reachable;
 
@@ -191,6 +264,60 @@ export function Sidebar(props: SidebarProps) {
 
       {/* Worktree + Remote Tree */}
       <div className="flex-1 overflow-y-auto px-2 py-1">
+        {missingLinkNotice && (
+          <div
+            role="status"
+            data-wb="sidebar-missing-link"
+            className="mb-2 rounded-lg border border-[var(--warning)]/50 bg-[var(--card)] p-2 text-[11px] text-[var(--foreground)]"
+          >
+            <div className="font-medium">「{missingLinkNotice.title}」缺少议题标识</div>
+            <p className="mt-0.5 text-[10.5px] leading-snug text-[var(--sidebar-muted)]">
+              {missingLinkNotice.hint}
+            </p>
+            <div className="mt-1.5 flex flex-wrap items-center gap-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setMissingLinkNotice(null);
+                  props.onOpenPalette();
+                }}
+                className="rounded border border-[var(--border)] bg-[var(--background)] px-1.5 py-0.5 text-[10px] hover:bg-[var(--accent)]"
+              >
+                客户端内查找
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMissingLinkNotice(null);
+                  props.onRefresh();
+                }}
+                className="rounded border border-[var(--border)] bg-[var(--background)] px-1.5 py-0.5 text-[10px] hover:bg-[var(--accent)]"
+              >
+                刷新恢复
+              </button>
+              {missingLinkNotice.onExternal && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const fn = missingLinkNotice.onExternal;
+                    setMissingLinkNotice(null);
+                    fn?.();
+                  }}
+                  className="rounded border border-[var(--border)] bg-[var(--background)] px-1.5 py-0.5 text-[10px] text-[var(--sidebar-muted)] hover:bg-[var(--accent)]"
+                >
+                  在浏览器中打开
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setMissingLinkNotice(null)}
+                className="ml-auto px-1 text-[10px] text-[var(--sidebar-muted)] hover:text-[var(--foreground)]"
+              >
+                关闭
+              </button>
+            </div>
+          </div>
+        )}
         {hasBackgroundWork && (
           <div
             data-bg-card="sidebar"
@@ -241,27 +368,45 @@ export function Sidebar(props: SidebarProps) {
             {bgSummary.sortedLoops.length > 0 && (
               <div className="mt-1.5 space-y-1">
                 {bgSummary.sortedLoops.slice(0, 4).map(lp => (
-                  <button
+                  <div
                     key={lp.id}
-                    type="button"
-                    onClick={() => (lp.status === 'waiting_human' && props.onOpenLoopLink ? props.onOpenLoopLink(lp) : props.onManageLoops())}
-                    title={lp.status === 'waiting_human' ? '在网页端直达此确认问题' : '管理后台任务'}
-                    className="flex w-full flex-col rounded-md border border-[var(--border)] bg-[var(--background)] px-2 py-1.5 text-left transition hover:bg-[var(--sidebar-row-hover)]"
+                    className="flex items-stretch gap-1 rounded-md border border-[var(--border)] bg-[var(--background)] transition hover:bg-[var(--sidebar-row-hover)]"
                   >
-                    <div className="flex items-center justify-between gap-1">
-                      <span className="truncate text-[11.5px] font-medium text-[var(--foreground)]">
-                        {lp.topicTitle || lp.topicId}
-                      </span>
-                      <span className="shrink-0 rounded bg-[var(--muted)] px-1 py-0.5 text-[9.5px] text-[var(--foreground)]">
-                        {lp.status === 'waiting_human' ? (lp.forMe === false ? '等同事确认' : '等你确认') : '执行中'}
-                      </span>
-                    </div>
-                    <div className="mt-0.5 truncate text-[10px] text-[var(--sidebar-muted)]">
-                      {lp.status === 'waiting_human'
-                        ? waitingLoopOwnerHint(lp)
-                        : `第 ${Math.max(1, lp.round || 1)} 轮${lp.projectName ? ` · ${lp.projectName}` : ''}`}
-                    </div>
-                  </button>
+                    <button
+                      type="button"
+                      onClick={() => openLoopInApp(lp)}
+                      title={lp.status === 'waiting_human' ? '在应用内直达此确认项' : '在应用内查看该议题'}
+                      className="flex min-w-0 flex-1 flex-col px-2 py-1.5 text-left"
+                    >
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="truncate text-[11.5px] font-medium text-[var(--foreground)]">
+                          {lp.topicTitle || lp.topicId}
+                        </span>
+                        <span className="shrink-0 rounded bg-[var(--muted)] px-1 py-0.5 text-[9.5px] text-[var(--foreground)]">
+                          {lp.status === 'waiting_human' ? (lp.forMe === false ? '等同事确认' : '等你确认') : '执行中'}
+                        </span>
+                      </div>
+                      <div className="mt-0.5 truncate text-[10px] text-[var(--sidebar-muted)]">
+                        {lp.status === 'waiting_human'
+                          ? waitingLoopOwnerHint(lp)
+                          : `第 ${Math.max(1, lp.round || 1)} 轮${lp.projectName ? ` · ${lp.projectName}` : ''}`}
+                      </div>
+                    </button>
+                    {props.onOpenLoopLink && (
+                      <button
+                        type="button"
+                        onClick={e => {
+                          e.stopPropagation();
+                          props.onOpenLoopLink?.(lp);
+                        }}
+                        title="在浏览器中打开"
+                        aria-label="在浏览器中打开"
+                        className="flex w-6 shrink-0 items-center justify-center border-l border-[var(--border)] text-[var(--sidebar-muted)] hover:bg-[var(--accent)] hover:text-[var(--foreground)]"
+                      >
+                        <ExternalLink className="h-3 w-3" />
+                      </button>
+                    )}
+                  </div>
                 ))}
               </div>
             )}
@@ -331,7 +476,7 @@ export function Sidebar(props: SidebarProps) {
                 <button
                   type="button"
                   onClick={() =>
-                    props.onOpenDelivery({
+                    openDeliveryInApp({
                       title: it.title,
                       ticketId: it.ticketId,
                       projectId: it.projectId,
@@ -339,7 +484,7 @@ export function Sidebar(props: SidebarProps) {
                       collabTopicId: it.collabTopicId,
                     })
                   }
-                  title="查看网页交付与验收结果（不创建工作区或启动助手）"
+                  title="在应用内查看交付与验收结果（不创建工作区或启动助手）"
                   className="flex min-w-0 flex-1 items-center gap-2 text-left"
                 >
                   <span className="shrink-0 rounded border border-[var(--border)] bg-[var(--muted)] px-1 py-0.5 font-mono text-[10px] text-[var(--sidebar-muted)]">
@@ -349,6 +494,24 @@ export function Sidebar(props: SidebarProps) {
                     <div className="truncate text-[12px] text-[var(--foreground)]">{it.title}</div>
                     <div className="truncate text-[10.5px] text-[var(--sidebar-muted)]">{it.sub}</div>
                   </div>
+                </button>
+                <button
+                  type="button"
+                  onClick={e => {
+                    e.stopPropagation();
+                    props.onOpenDelivery({
+                      title: it.title,
+                      ticketId: it.ticketId,
+                      projectId: it.projectId,
+                      status: it.status,
+                      collabTopicId: it.collabTopicId,
+                    });
+                  }}
+                  title="在浏览器中打开"
+                  aria-label="在浏览器中打开"
+                  className="flex h-6 w-6 shrink-0 items-center justify-center rounded border border-transparent text-[var(--sidebar-muted)] hover:border-[var(--border)] hover:bg-[var(--accent)] hover:text-[var(--foreground)]"
+                >
+                  <ExternalLink className="h-3 w-3" />
                 </button>
                 <button
                   type="button"

@@ -7,6 +7,12 @@ import {
   type ReactNode,
 } from 'react';
 import { SquareTerminalIcon, XIcon } from 'lucide-react';
+import {
+  clearCanvasDetailDraft,
+  deriveReusableRuleCandidate,
+  loadCanvasDetailDraft,
+  saveCanvasDetailDraft,
+} from '../../lib/inAppEntry';
 import { randomUUID } from '../adapters/utils';
 import {
   buildCancelLoopGuardFromState,
@@ -175,7 +181,7 @@ function TeamChat({
   topic: CollabTopic;
   onStarted: () => void;
 }) {
-  const [text, setText] = useState('');
+  const [text, setText] = useState(() => loadCanvasDetailDraft(topic.id).teamChatText);
   const [target, setTarget] = useState('');
   const messages = useRef<HTMLDivElement>(null);
   const [error, setError] = useState('');
@@ -183,6 +189,15 @@ function TeamChat({
   const entries = [...(detail?.entries ?? [])].sort(
     (a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt),
   );
+
+  useEffect(() => {
+    setText(loadCanvasDetailDraft(topic.id).teamChatText);
+  }, [topic.id]);
+
+  const updateChatText = (next: string) => {
+    setText(next);
+    saveCanvasDetailDraft(topic.id, { teamChatText: next });
+  };
 
   const send = () => {
     const message = text.trim();
@@ -200,7 +215,7 @@ function TeamChat({
         if (target) {
           if ((await s.dispatch(topic, target, false, message)) === 'started') onStarted();
         } else await s.entry(topic, message);
-        setText('');
+        updateChatText('');
         requestAnimationFrame(() => {
           if (messages.current) messages.current.scrollTop = messages.current.scrollHeight;
         });
@@ -316,7 +331,7 @@ function TeamChat({
           rows={1}
           value={text}
           readOnly={s.busy}
-          onChange={(e) => setText(e.target.value)}
+          onChange={(e) => updateChatText(e.target.value)}
           onKeyDown={(e) => {
             if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
               e.preventDefault();
@@ -329,6 +344,351 @@ function TeamChat({
         </button>
       </div>
     </div>
+  );
+}
+
+interface CandidatePreviewLaunchResponse {
+  ok?: boolean;
+  state?: 'running' | 'queued' | 'stopped';
+  running?: boolean;
+  queued?: boolean;
+  queuePosition?: number;
+  activeCandidateId?: string;
+  candidateId?: string;
+  authBootstrapUrl?: string;
+  previewBaseUrl?: string;
+  quickPaths?: string[];
+  frozenCommitSha?: string;
+  frozenTreeSha?: string;
+  message?: string;
+  error?: string;
+}
+
+interface CandidatePRProgressResponse {
+  ok?: boolean;
+  status?: {
+    targetBranch?: string;
+    prUrl?: string;
+    prBaseBranch?: string;
+    prHeadSha?: string;
+    prTreeSha?: string;
+    verified?: boolean;
+    remoteStepVerified?: boolean;
+    currentStage?: string;
+    currentStageLabel?: string;
+    steps?: Array<{
+      key: string;
+      label: string;
+      reached: boolean;
+      detail?: string;
+    }>;
+  };
+}
+
+function CandidateAcceptanceCard({
+  base,
+  topic,
+  candidate,
+  outcomeSummary,
+  signed,
+  canSign,
+  returned,
+  disabled,
+  onGiveFeedback,
+  onOpenSignoff,
+}: {
+  base: string;
+  topic: CollabTopic;
+  candidate: NonNullable<ReturnType<typeof deliverySheet>['current']>;
+  outcomeSummary?: string;
+  signed: boolean;
+  canSign: boolean;
+  returned: boolean;
+  disabled: boolean;
+  onGiveFeedback: () => void;
+  onOpenSignoff: () => void;
+}) {
+  const extended = candidate as typeof candidate & {
+    frozenCommitSha?: string;
+    frozenTreeSha?: string;
+    expectedBranch?: string;
+    branch?: string;
+  };
+  const apiBase = base.replace(/\/+$/, '');
+  const [previewOpen, setPreviewOpen] = useState(false);
+  const [previewBusy, setPreviewBusy] = useState(false);
+  const [previewState, setPreviewState] = useState<CandidatePreviewLaunchResponse | null>(null);
+  const [previewEntryPath, setPreviewEntryPath] = useState('/');
+  const [previewNonce, setPreviewNonce] = useState(0);
+  const [previewError, setPreviewError] = useState('');
+  const [previewNotice, setPreviewNotice] = useState('');
+  const [prStatus, setPrStatus] = useState<CandidatePRProgressResponse['status'] | null>(null);
+
+  useEffect(() => {
+    setPreviewOpen(false);
+    setPreviewState(null);
+    setPreviewError('');
+    setPreviewNotice('');
+    setPrStatus(null);
+    if (!apiBase || !topic.id || !candidate.id || disabled) return;
+    let cancelled = false;
+    void fetch(
+      `${apiBase}/api/collab/topics/${encodeURIComponent(topic.id)}/candidates/${encodeURIComponent(candidate.id)}/pr-status`,
+      { credentials: 'include' },
+    )
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: CandidatePRProgressResponse | null) => {
+        if (!cancelled && data?.ok && data.status) setPrStatus(data.status);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [apiBase, topic.id, candidate.id, disabled]);
+
+  const launchPreview = async (entryPath = previewEntryPath) => {
+    if (previewBusy || disabled) return;
+    setPreviewBusy(true);
+    setPreviewError('');
+    setPreviewNotice('');
+    try {
+      const res = await fetch(
+        `${apiBase}/api/webuddy/preview/candidates/${encodeURIComponent(candidate.id)}/launch`,
+        {
+          method: 'POST',
+          credentials: 'include',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            projectId: topic.projectId,
+            topicId: topic.id,
+            entryPath,
+            frozenCommitSha: extended.frozenCommitSha || '',
+            frozenTreeSha: extended.frozenTreeSha || '',
+          }),
+        },
+      );
+      const data = (await res.json().catch(() => ({}))) as CandidatePreviewLaunchResponse;
+      if (!res.ok && res.status !== 202) {
+        throw new Error(data.error || `启动隔离体验失败 (HTTP ${res.status})`);
+      }
+      setPreviewEntryPath(entryPath);
+      setPreviewState(data);
+      setPreviewOpen(true);
+      setPreviewNonce((n) => n + 1);
+      if (data.message) setPreviewNotice(data.message);
+    } catch (err) {
+      setPreviewError(err instanceof Error ? err.message : String(err));
+      setPreviewOpen(true);
+    } finally {
+      setPreviewBusy(false);
+    }
+  };
+
+  const resetMyPreviewData = async () => {
+    if (previewBusy) return;
+    setPreviewBusy(true);
+    setPreviewError('');
+    try {
+      const res = await fetch(
+        `${apiBase}/api/webuddy/preview/candidates/${encodeURIComponent(candidate.id)}/reset`,
+        {
+          method: 'POST',
+          credentials: 'include',
+          headers: { 'Content-Type': 'application/json' },
+        },
+      );
+      const data = (await res.json().catch(() => ({}))) as { message?: string; error?: string };
+      if (!res.ok) throw new Error(data.error || '重置体验数据失败');
+      setPreviewNotice(data.message || '已仅重置您本人在当前版本的体验数据');
+      // Re-issue a fresh short-lived one-time code so the iframe reloads cleanly.
+      await launchPreview(previewEntryPath);
+    } catch (err) {
+      setPreviewError(err instanceof Error ? err.message : String(err));
+      setPreviewBusy(false);
+    }
+  };
+
+  const stopPreview = async () => {
+    setPreviewBusy(true);
+    setPreviewError('');
+    try {
+      await fetch(
+        `${apiBase}/api/webuddy/preview/candidates/${encodeURIComponent(candidate.id)}/stop`,
+        { method: 'POST', credentials: 'include' },
+      );
+      setPreviewOpen(false);
+      setPreviewState(null);
+      setPreviewNotice('已释放预览名额，当前版本快照已保留');
+    } catch (err) {
+      setPreviewError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPreviewBusy(false);
+    }
+  };
+
+  const whatChanged = candidate.evidenceSummary?.trim() || outcomeSummary?.trim() || '本轮候选版本已提交，可点击立即体验核对效果。';
+  const howToTry =
+    (topic as CollabTopic & { acceptanceCriteria?: string }).acceptanceCriteria?.trim() ||
+    '点击「立即体验」在隔离应用环境中操作首屏、翻页、刷新、提交与重置，验证原问题已解决且正常流程可用。';
+  const isSuperseded = Boolean(candidate.invalidatedByCandidateId);
+  const iframeSrc =
+    previewState?.state === 'running' && previewState.authBootstrapUrl
+      ? `${apiBase}${previewState.authBootstrapUrl}`
+      : '';
+  const targetBranch = extended.expectedBranch || topic.baseBranch || prStatus?.targetBranch || '';
+
+  return (
+    <section data-wb="business-acceptance-card" className="rounded-lg border border-[var(--border)] bg-[var(--card)] p-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <strong>{candidate.versionLabel || '当前候选'}</strong>
+          {targetBranch && (
+            <span className="rounded bg-[var(--muted)] px-1.5 py-0.5 text-[10.5px] text-[var(--muted-foreground)]">
+              目标分支：{targetBranch}
+            </span>
+          )}
+          {extended.frozenCommitSha && (
+            <code className="rounded bg-[var(--muted)] px-1.5 py-0.5 text-[10px]">
+              冻结 {extended.frozenCommitSha.slice(0, 8)}
+              {extended.frozenTreeSha ? ` · tree ${extended.frozenTreeSha.slice(0, 8)}` : ''}
+            </code>
+          )}
+          {isSuperseded && (
+            <span className="rounded bg-[var(--warning)]/20 px-1.5 py-0.5 text-[10.5px]">
+              旧版本（不可签收新版）
+            </span>
+          )}
+        </div>
+        {prStatus?.currentStageLabel && (
+          <span data-wb="delivery-progress-badge" className="rounded bg-[var(--muted)] px-2 py-0.5 text-[11px] font-medium">
+            进度：{prStatus.currentStageLabel}
+          </span>
+        )}
+      </div>
+
+      <div className="mt-2 space-y-1.5 text-[12.5px]">
+        <div>
+          <strong>改了什么：</strong>
+          <span>{whatChanged}</span>
+        </div>
+        <div>
+          <strong>怎么试：</strong>
+          <span>{howToTry}</span>
+        </div>
+      </div>
+
+      {prStatus?.steps && prStatus.steps.length > 0 && (
+        <div data-wb="delivery-progress-steps" className="mt-2 flex flex-wrap items-center gap-1.5 text-[11px]">
+          {prStatus.steps.map((st) => (
+            <span
+              key={st.key}
+              data-reached={st.reached ? '1' : '0'}
+              className={`rounded px-1.5 py-0.5 ${
+                st.reached ? 'bg-[var(--success)]/20 font-medium' : 'bg-[var(--muted)] opacity-60'
+              }`}
+              title={st.detail || st.label}
+            >
+              {st.reached ? '✓ ' : '○ '}
+              {st.label}
+            </span>
+          ))}
+        </div>
+      )}
+
+      <div className="mt-2.5 flex flex-wrap items-center gap-2">
+        <button
+          type="button"
+          data-wb="launch-candidate-preview"
+          disabled={disabled || previewBusy}
+          onClick={() => void launchPreview(previewEntryPath)}
+        >
+          {previewBusy ? '正在准备隔离体验…' : previewOpen && previewState?.running ? '重新进入体验' : '▶ 立即体验'}
+        </button>
+        <button type="button" disabled={disabled} onClick={onGiveFeedback}>
+          提意见
+        </button>
+        <button
+          type="button"
+          disabled={disabled || isSuperseded || (!canSign && !signed)}
+          onClick={onOpenSignoff}
+          title={isSuperseded ? '旧版本卡片不可签收当前新版' : undefined}
+        >
+          {signed ? '查看签收记录' : returned ? '已退回 · 查看交付单' : canSign ? '签收当前版' : '查看复核与签收'}
+        </button>
+      </div>
+
+      {previewNotice && (
+        <p data-wb="preview-notice" className="mt-2 text-[11.5px] opacity-80">
+          {previewNotice}
+        </p>
+      )}
+      {previewError && (
+        <p role="alert" data-wb="preview-error" className="mt-2 text-[12px] text-[var(--destructive)]">
+          隔离预览受阻：{previewError}（不会自动跳转到系统浏览器冒充通过）
+        </p>
+      )}
+
+      {previewOpen && previewState?.state === 'queued' && (
+        <div data-wb="preview-queue-notice" className="mt-2.5 rounded border border-[var(--warning)]/50 p-2.5 text-[12px]">
+          <p>
+            当前设备预览名额已满（活跃预览：<code>{previewState.activeCandidateId || '其他版本'}</code>
+            ），已加入排队第 <strong>{previewState.queuePosition || 1}</strong> 位，不会中断正在操作的预览。
+          </p>
+          <button
+            type="button"
+            disabled={previewBusy}
+            className="mt-1.5"
+            onClick={() => void launchPreview(previewEntryPath)}
+          >
+            重新检查并进入
+          </button>
+        </div>
+      )}
+
+      {previewOpen && iframeSrc && (
+        <div data-wb="isolated-app-preview" className="mt-2.5 overflow-hidden rounded-lg border border-[var(--border)]">
+          <div className="flex flex-wrap items-center justify-between gap-1.5 border-b border-[var(--border)] bg-[var(--muted)]/50 px-2.5 py-1.5 text-[11.5px]">
+            <div className="flex flex-wrap items-center gap-1">
+              <span>隔离应用预览 · {candidate.versionLabel}（无宿主权限）</span>
+              {(previewState?.quickPaths || ['/']).slice(0, 5).map((qp) => (
+                <button
+                  key={qp}
+                  type="button"
+                  disabled={previewBusy}
+                  onClick={() => void launchPreview(qp)}
+                  className="rounded border border-[var(--border)] bg-[var(--background)] px-1.5 py-0.5 text-[10.5px]"
+                >
+                  {qp}
+                </button>
+              ))}
+            </div>
+            <div className="flex items-center gap-1">
+              <button type="button" disabled={previewBusy} onClick={() => void launchPreview(previewEntryPath)}>
+                刷新
+              </button>
+              <button type="button" disabled={previewBusy} onClick={() => void resetMyPreviewData()}>
+                重置我的体验数据
+              </button>
+              <button type="button" disabled={previewBusy} onClick={() => void stopPreview()}>
+                释放名额
+              </button>
+              <button type="button" onClick={() => setPreviewOpen(false)}>
+                收起
+              </button>
+            </div>
+          </div>
+          <iframe
+            key={`${candidate.id}:${previewNonce}`}
+            title={`隔离应用预览 · ${candidate.versionLabel}`}
+            data-wb="isolated-app-preview-frame"
+            src={iframeSrc}
+            sandbox="allow-scripts allow-forms allow-same-origin"
+            referrerPolicy="no-referrer"
+            style={{ width: '100%', height: '460px', border: 0, background: '#fff' }}
+          />
+        </div>
+      )}
+    </section>
   );
 }
 
@@ -345,9 +705,36 @@ export function CanvasDetail({
   const [section, setSection] = useState('');
   const [activeView, setActiveView] = useState<'auto' | 'pty' | 'team'>('auto');
   const [loop, setLoop] = useState<CollabLoopState | null>(s.details[topic.id]?.loop ?? null);
-  const [editing, setEditing] = useState(false);
-  const [loopFeedback, setLoopFeedback] = useState('');
-  const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
+  const initialDraft = loadCanvasDetailDraft(topic.id);
+  const [editing, setEditing] = useState(initialDraft.editing);
+  const [loopFeedback, setLoopFeedback] = useState(initialDraft.loopFeedback);
+  const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>(initialDraft.replyDrafts);
+  const [skippedRuleKey, setSkippedRuleKey] = useState('');
+
+  useEffect(() => {
+    const restored = loadCanvasDetailDraft(topic.id);
+    setEditing(restored.editing);
+    setLoopFeedback(restored.loopFeedback);
+    setReplyDrafts(restored.replyDrafts);
+  }, [topic.id]);
+
+  const setEditingPersisted = (next: boolean) => {
+    setEditing(next);
+    saveCanvasDetailDraft(topic.id, { editing: next });
+  };
+  const setLoopFeedbackPersisted = (next: string) => {
+    setLoopFeedback(next);
+    saveCanvasDetailDraft(topic.id, { loopFeedback: next });
+  };
+  const updateReplyDraftsPersisted = (
+    updater: (old: Record<string, string>) => Record<string, string>,
+  ) => {
+    setReplyDrafts((old) => {
+      const next = updater(old);
+      saveCanvasDetailDraft(topic.id, { replyDrafts: next });
+      return next;
+    });
+  };
 
   const toggle = (key: string) => setSection(section === key ? '' : key);
   const close = () => s.setDetailId('');
@@ -456,7 +843,7 @@ export function CanvasDetail({
       reply,
       requestId: randomUUID(),
     });
-    setReplyDrafts((old) => {
+    updateReplyDraftsPersisted((old) => {
       const next = { ...old };
       delete next[q.questionId];
       return next;
@@ -497,8 +884,9 @@ export function CanvasDetail({
                   ? `修改已保存，正在送达 ${targetName}（等待接收）`
                   : `修改已保存。${targetName}恢复后继续，无需再次提交`,
         );
-        setEditing(false);
-        setLoopFeedback('');
+        setEditingPersisted(false);
+        setLoopFeedbackPersisted('');
+        clearCanvasDetailDraft(topic.id);
         showProgress();
         return;
       } catch (err) {
@@ -518,8 +906,9 @@ export function CanvasDetail({
     } else if ((await s.dispatch(topic, s.device.id, false, trimmed)) !== 'started') {
       return;
     }
-    setEditing(false);
-    setLoopFeedback('');
+    setEditingPersisted(false);
+    setLoopFeedbackPersisted('');
+    clearCanvasDetailDraft(topic.id);
     showProgress();
   };
 
@@ -719,7 +1108,7 @@ export function CanvasDetail({
                             key={opt}
                             type="button"
                             onClick={() =>
-                              setReplyDrafts((old) => ({ ...old, [q.questionId]: opt }))
+                              updateReplyDraftsPersisted((old) => ({ ...old, [q.questionId]: opt }))
                             }
                           >
                             {opt}
@@ -740,7 +1129,7 @@ export function CanvasDetail({
                         rows={2}
                         value={draft}
                         onChange={(e) =>
-                          setReplyDrafts((old) => ({ ...old, [q.questionId]: e.target.value }))
+                          updateReplyDraftsPersisted((old) => ({ ...old, [q.questionId]: e.target.value }))
                         }
                       />
                       <button type="submit" disabled={unavailable || !draft.trim()}>
@@ -761,11 +1150,84 @@ export function CanvasDetail({
                   : `任务已排队，等待 ${displayName(topic.executorDeviceName || '') || '执行设备'} 接收。`}
             </p>
           )}
+          {candidate && (
+            <CandidateAcceptanceCard
+              base={s.base}
+              topic={topic}
+              candidate={candidate}
+              outcomeSummary={outcome?.summary}
+              signed={sheet.signed}
+              canSign={sheet.canSign}
+              returned={sheet.returned}
+              disabled={unavailable}
+              onGiveFeedback={() => setEditingPersisted(true)}
+              onOpenSignoff={confirm}
+            />
+          )}
           {outcome ? (
-            <TaskOutcomeCard key={outcome.eventId} outcome={outcome} base={s.base} variant="detail" />
+            <details data-wb="dev-details">
+              <summary>研发明细（变更文件、冻结版本与验证日志）</summary>
+              <TaskOutcomeCard key={outcome.eventId} outcome={outcome} base={s.base} variant="detail" />
+            </details>
           ) : initial ? (
             <p>AI 还没开始。可以直接使用这条任务的要求。</p>
           ) : null}
+          {(() => {
+            const ruleCandidate = deriveReusableRuleCandidate({
+              topicTitle: topic.title,
+              candidateCount: detail?.deliverySheet?.candidates?.length ?? (candidate ? 1 : 0),
+              currentVersionLabel: candidate?.versionLabel,
+              currentEvidenceSummary: candidate?.evidenceSummary,
+              receipts: detail?.deliverySheet?.acceptanceReceipts ?? candidate?.receipts,
+              entries: detail?.entries,
+            });
+            const ruleKey = `${topic.id}:${candidate?.id || ''}:${ruleCandidate.sourceEntryId || ''}`;
+            if (!ruleCandidate.eligible || skippedRuleKey === ruleKey || unavailable || !topic.projectId) {
+              return null;
+            }
+            return (
+              <div data-wb="skippable-rule-candidate" className="rounded-lg border border-[var(--border)] bg-[var(--muted)]/40 p-2.5 text-[12px]">
+                <div className="flex items-center justify-between gap-2">
+                  <strong>候选团队规则（可跳过 · 独立于个人经验与签收凭条）</strong>
+                  <button
+                    type="button"
+                    data-wb="skip-rule-candidate"
+                    onClick={() => setSkippedRuleKey(ruleKey)}
+                  >
+                    跳过
+                  </button>
+                </div>
+                <p className="mt-1 opacity-80">{ruleCandidate.reason}</p>
+                <p className="mt-1 whitespace-pre-wrap">{ruleCandidate.suggestedContent}</p>
+                <div className="mt-2 flex items-center gap-2">
+                  <button
+                    type="button"
+                    data-wb="approve-rule-candidate"
+                    disabled={s.busy}
+                    onClick={() =>
+                      void s.perform(async () => {
+                        const res = await api.promoteCollabTopicRule(s.base, topic.id, {
+                          ...(ruleCandidate.sourceEntryId ? { sourceEntryId: ruleCandidate.sourceEntryId } : {}),
+                          scope: 'project',
+                          title: ruleCandidate.suggestedTitle,
+                          content: ruleCandidate.suggestedContent,
+                          approve: true,
+                        });
+                        setSkippedRuleKey(ruleKey);
+                        await s.refresh(topic.id);
+                        s.notify(`已由授权成员确认沉淀为团队规则（v${res.item?.version || 1}），可在团队知识库查看来源`);
+                      })
+                    }
+                  >
+                    确认沉淀为团队规则
+                  </button>
+                  <button type="button" onClick={() => setSkippedRuleKey(ruleKey)}>
+                    暂不沉淀（跳过）
+                  </button>
+                </div>
+              </div>
+            );
+          })()}
           {((candidate?.appliedRules?.length ?? 0) > 0 || (detail?.rules?.length ?? 0) > 0) && (
             <details data-wb="rules-details">
               <summary>
@@ -805,7 +1267,7 @@ export function CanvasDetail({
                 <button type="button" onClick={() => setSection('delivery')}>
                   打开交付单并复核
                 </button>
-                <button type="button" aria-expanded={editing} onClick={() => setEditing(!editing)}>
+                <button type="button" aria-expanded={editing} onClick={() => setEditingPersisted(!editing)}>
                   退回/接着改
                 </button>
               </>
@@ -836,7 +1298,7 @@ export function CanvasDetail({
                                 ? '记录下一环境验收'
                                 : '✓ 确认通过'}
                 </button>
-                <button type="button" aria-expanded={editing} onClick={() => setEditing(!editing)}>
+                <button type="button" aria-expanded={editing} onClick={() => setEditingPersisted(!editing)}>
                   接着改
                 </button>
               </>
@@ -851,7 +1313,7 @@ export function CanvasDetail({
                     正在确认答复人…
                   </button>
                 ) : statusForMe ? (
-                  <button type="button" onClick={() => setEditing(true)}>
+                  <button type="button" onClick={() => setEditingPersisted(true)}>
                     去回答
                   </button>
                 ) : null
@@ -867,7 +1329,7 @@ export function CanvasDetail({
                 onClick={() =>
                   void s.perform(async () => {
                     await s.act(topic.id, 'reopen', '');
-                    setEditing(true);
+                    setEditingPersisted(true);
                   })
                 }
               >
@@ -897,7 +1359,7 @@ export function CanvasDetail({
                 aria-label="补充要求"
                 placeholder="想让 AI 继续做什么？"
                 value={loopFeedback}
-                onChange={(e) => setLoopFeedback(e.target.value)}
+                onChange={(e) => setLoopFeedbackPersisted(e.target.value)}
               />
               <button type="submit" disabled={unavailable || !loopFeedback.trim()}>
                 发送给 AI
@@ -969,7 +1431,7 @@ export function CanvasDetail({
             {!loop.humanQuestion && loop.lastEvidence && <p>{loop.lastEvidence}</p>}
             {!loop.humanQuestion && loop.lastError && <p>{loop.lastError}</p>}
             {loop.status !== 'cancelled' && !editing && (
-              <button type="button" onClick={() => setEditing(true)}>
+              <button type="button" onClick={() => setEditingPersisted(true)}>
                 补充修改意见
               </button>
             )}

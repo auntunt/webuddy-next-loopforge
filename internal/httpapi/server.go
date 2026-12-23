@@ -888,6 +888,7 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 	g.POST("/api/webuddy/preview/stop", api.webuddyEnv.previewStop)
 	g.Any("/app-preview/:projectId", api.webuddyEnv.previewProxy)
 	g.Any("/app-preview/:projectId/*path", api.webuddyEnv.previewProxy)
+	api.registerTakeoverAndPreviewRoutes(g)
 	g.GET("/api/webuddy/builtin-agent/status", api.webuddyEnv.builtinStatus)
 	g.PUT("/api/webuddy/builtin-agent/config", api.webuddyEnv.builtinSaveConfig)
 	g.POST("/api/webuddy/builtin-agent/chat", api.webuddyKB.builtinChat)
