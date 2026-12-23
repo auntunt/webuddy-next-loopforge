@@ -153,9 +153,11 @@ export function shouldShowLocalStart(input: {
   >;
   detail?: CollabTopicDetail | null;
   currentUser?: ViewerIdentity | null;
+  hasLocalWorkspace?: boolean;
 }): boolean {
-  const { topic, detail, currentUser } = input;
+  const { topic, detail, currentUser, hasLocalWorkspace } = input;
   if (!topic) return false;
+  if (hasLocalWorkspace === false) return false;
   if (topic.status === 'resolved') return false;
   if (detail?.deliverySheet?.currentCandidate || (detail?.deliverySheet?.candidates?.length ?? 0) > 0) {
     return false;
@@ -309,4 +311,211 @@ export async function refreshCandidatePRStatusAfterSignoff(params: {
     fetchCandidatePRStatus(apiBase, topicId, candidateId, fetchImpl).catch(() => null),
   ]);
   return status;
+}
+
+export interface BestEffortLocalFreezeParams {
+  apiBase: string;
+  topicId: string;
+  candidateId?: string | null;
+  projectId?: string;
+  repositoryId?: string;
+  versionLabel?: string;
+  targetBranch?: string;
+  handoffMarkdown?: string;
+  fetchImpl?: FetchLike;
+  onFrozen?: () => Promise<unknown> | unknown;
+}
+
+export interface BestEffortLocalFreezeResult {
+  attempted: boolean;
+  frozen: boolean;
+}
+
+export function extractCandidateId(
+  candidate: { id?: string; candidate?: { id?: string } } | null | undefined,
+): string {
+  return String(candidate?.id || candidate?.candidate?.id || '').trim();
+}
+
+/**
+ * Hotfix Point 1c: Best-effort POST .../candidates/:candidateId/local-freeze after
+ * manual candidate registration so frozen snapshot & live preview are immediately ready
+ * when registered from a device with a local project workspace. Never throws or blocks
+ * registration when no local workspace exists or the request fails.
+ */
+export async function triggerBestEffortLocalFreeze(
+  params: BestEffortLocalFreezeParams,
+): Promise<BestEffortLocalFreezeResult> {
+  const cleanBase = (params.apiBase ?? '').trim().replace(/\/+$/, '');
+  const topicId = (params.topicId ?? '').trim();
+  const candidateId = (params.candidateId ?? '').trim();
+  if (!cleanBase || !topicId || !candidateId) {
+    return { attempted: false, frozen: false };
+  }
+  const fetchImpl = params.fetchImpl ?? (fetch as unknown as FetchLike);
+  const url = `${cleanBase}/api/collab/topics/${encodeURIComponent(topicId)}/candidates/${encodeURIComponent(candidateId)}/local-freeze`;
+  const payload: Record<string, string> = {};
+  if (params.projectId?.trim()) payload.projectId = params.projectId.trim();
+  if (params.repositoryId?.trim()) payload.repositoryId = params.repositoryId.trim();
+  if (params.versionLabel?.trim()) payload.versionLabel = params.versionLabel.trim();
+  if (params.targetBranch?.trim()) payload.targetBranch = params.targetBranch.trim();
+  if (params.handoffMarkdown?.trim()) payload.handoffMarkdown = params.handoffMarkdown.trim();
+  try {
+    const res = await fetchImpl(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      return { attempted: true, frozen: false };
+    }
+    const data = (await res.json().catch(() => null)) as { ok?: boolean } | null;
+    const frozen = data?.ok !== false;
+    if (frozen && params.onFrozen) {
+      try {
+        await params.onFrozen();
+      } catch {
+        // Refresh error must never break best-effort local-freeze.
+      }
+    }
+    return { attempted: true, frozen };
+  } catch {
+    return { attempted: true, frozen: false };
+  }
+}
+
+export type TopicOpenRequest = {
+  id: string;
+  nonce: number;
+} | null;
+
+export type StudioSurfaceKind =
+  | { kind: 'board' }
+  | { kind: 'task'; id: string };
+
+/**
+ * Hotfix Point 2: Advance monotonic topic open request so repeated clicks on the
+ * exact same task ID from DeskHome still trigger TaskFocusView navigation cleanly.
+ */
+export function nextTopicOpenRequest(
+  prev: TopicOpenRequest,
+  topicId: string,
+  lastNonce = prev?.nonce ?? 0,
+): TopicOpenRequest {
+  const cleanId = (topicId ?? '').trim();
+  if (!cleanId) return prev;
+  const baseNonce = Math.max(prev?.nonce ?? 0, lastNonce);
+  return { id: cleanId, nonce: baseNonce + 1 };
+}
+
+export interface StudioNavTransitionInput<S extends string = string> {
+  prevSection: S;
+  section: S;
+  currentSurface: StudioSurfaceKind;
+  topicRequest: TopicOpenRequest;
+  lastHandledNonce: number;
+}
+
+export interface StudioNavTransitionResult<S extends string = string> {
+  nextSection: S;
+  nextHandledNonce: number;
+  shouldSwitchMode: boolean;
+  nextSurface: StudioSurfaceKind;
+  openedTopicId: string | null;
+}
+
+/**
+ * Hotfix Point 2: Unified StudioWorkspace navigation resolver.
+ * When entering `collab` with an unhandled TopicOpenRequest, ALWAYS open
+ * TaskFocusView directly and NEVER overwrite surface back to `board`.
+ */
+export function resolveStudioNavTransition<S extends string = string>(
+  input: StudioNavTransitionInput<S>,
+): StudioNavTransitionResult<S> {
+  const { prevSection, section, currentSurface, topicRequest, lastHandledNonce } = input;
+  const sectionChanged = prevSection !== section;
+  const reqId = (topicRequest?.id ?? '').trim();
+  const reqNonce = topicRequest?.nonce ?? 0;
+  const hasNewTopicRequest = Boolean(reqId && reqNonce > 0 && reqNonce !== lastHandledNonce);
+
+  if (hasNewTopicRequest && section === 'collab') {
+    return {
+      nextSection: section,
+      nextHandledNonce: reqNonce,
+      shouldSwitchMode: sectionChanged,
+      nextSurface: { kind: 'task', id: reqId },
+      openedTopicId: reqId,
+    };
+  }
+
+  if (sectionChanged) {
+    return {
+      nextSection: section,
+      nextHandledNonce: lastHandledNonce,
+      shouldSwitchMode: true,
+      nextSurface: { kind: 'board' },
+      openedTopicId: null,
+    };
+  }
+
+  if (hasNewTopicRequest) {
+    return {
+      nextSection: section,
+      nextHandledNonce: reqNonce,
+      shouldSwitchMode: false,
+      nextSurface: { kind: 'task', id: reqId },
+      openedTopicId: reqId,
+    };
+  }
+
+  return {
+    nextSection: section,
+    nextHandledNonce: lastHandledNonce,
+    shouldSwitchMode: false,
+    nextSurface: currentSurface,
+    openedTopicId: null,
+  };
+}
+
+/**
+ * Hotfix Point 4a: Returns `true` ONLY when formal review is required & unapproved AND
+ * (if a designated reviewer `reviewerUserId > 0` exists) the current viewer matches
+ * `reviewerUserId`. Fails closed for non-reviewers (initiator/signer/executor/unknown).
+ */
+export function canClickFormalReviewApprove(
+  detail: CollabTopicDetail | null | undefined,
+  viewerUserIdOverride?: number | null,
+): boolean {
+  if (!detail) return false;
+  const formalReview =
+    detail.deliverySheet?.formalReview ??
+    detail.formalReview ??
+    detail.workSummary?.review ??
+    detail.workSummary?.formalReview ??
+    null;
+
+  const reviewerUserId = Number(
+    detail.deliverySheet?.topic?.reviewerUserId ||
+      detail.topic?.reviewerUserId ||
+      formalReview?.reviewerUserId ||
+      detail.workSummary?.reviewerUserId ||
+      0,
+  );
+
+  const formalReviewRequired = Boolean(formalReview?.required || reviewerUserId > 0);
+  const formalReviewApproved = Boolean(
+    formalReview?.valid && formalReview?.status === 'approved',
+  );
+  if (!formalReviewRequired || formalReviewApproved) {
+    return false;
+  }
+
+  if (reviewerUserId > 0) {
+    const viewerUserId = Number(
+      viewerUserIdOverride || detail.deliverySheet?.viewerUserId || 0,
+    );
+    return viewerUserId > 0 && viewerUserId === reviewerUserId;
+  }
+
+  return true;
 }

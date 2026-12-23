@@ -28,6 +28,11 @@ import {
   stagesOf,
   type Candidate,
 } from '../state/deliverySheet';
+import {
+  canClickFormalReviewApprove,
+  extractCandidateId,
+  triggerBestEffortLocalFreeze,
+} from '../state/studioFocusHelpers';
 import { deriveDeliverySheetPhase, recheckCollabTopicEnv } from '../state/unifiedTakeover';
 
 export function CandidateChip({ detail }: { detail: CollabTopicDetail | undefined }) {
@@ -190,6 +195,7 @@ export function DeliverySheetPanel({
     formalReviewBlocked,
     canSign,
   } = view;
+  const canFormalReview = canClickFormalReviewApprove(detail);
   const entryIds = new Set(detail.entries.map((entry) => entry.id));
   const stages = current && stagesOf(current);
   const [open, setOpen] = useState(defaultOpen || phase.autoOpen);
@@ -258,14 +264,14 @@ export function DeliverySheetPanel({
   useImperativeHandle(ref, () => ({
     openSignoff() {
       if (!busy && !blocked && canSign && !drawer) start('signoff');
-      else if (!busy && !blocked && active && formalReviewRequired && !formalReviewApproved && !drawer) {
+      else if (!busy && !blocked && active && canFormalReview && !drawer) {
         start('formal_review');
       } else setOpen(true);
       panel.current?.scrollIntoView({ block: 'nearest' });
     },
     openDelivery() {
       setOpen(true);
-      if (!busy && !blocked && active && formalReviewRequired && !formalReviewApproved && !drawer) {
+      if (!busy && !blocked && active && canFormalReview && !drawer) {
         start('formal_review');
       }
       panel.current?.scrollIntoView({ block: 'nearest' });
@@ -276,7 +282,10 @@ export function DeliverySheetPanel({
     if (busy || blocked || !drawer) return;
     if (
       kind !== 'promote_rule' &&
-      (drawer.id !== current?.id || (!register && !active) || (kind === 'signoff' && !canSign))
+      (drawer.id !== current?.id ||
+        (!register && !active) ||
+        (kind === 'signoff' && !canSign) ||
+        (kind === 'formal_review' && !canFormalReview))
     ) {
       setError('当前候选已更新，请取消后重新核对。');
       return;
@@ -327,13 +336,27 @@ export function DeliverySheetPanel({
     setNotice('');
     try {
       if (register) {
-        await registerCandidate(base, detail.topic.id, {
+        const created = await registerCandidate(base, detail.topic.id, {
           commitOrRef: field('ref'),
           versionLabel: field('version') || undefined,
           targetEnv: env,
           evidenceSummary: note,
           reviewId: field('review') || undefined,
         });
+        const createdId = extractCandidateId(created);
+        if (createdId && base) {
+          void triggerBestEffortLocalFreeze({
+            apiBase: base,
+            topicId: detail.topic.id,
+            candidateId: createdId,
+            projectId: detail.topic.projectId || detail.deliverySheet?.topic?.projectId,
+            repositoryId: detail.topic.repositoryId || detail.deliverySheet?.topic?.repositoryId,
+            versionLabel: created?.versionLabel || field('version') || undefined,
+            targetBranch: detail.topic.baseBranch || detail.deliverySheet?.topic?.baseBranch,
+            handoffMarkdown: note,
+            onFrozen: () => onChanged(),
+          });
+        }
       } else if (kind === 'formal_review' && current) {
         await api.recordFormalReview(base, detail.topic.id, {
           requestId: randomUUID(),
@@ -656,7 +679,7 @@ export function DeliverySheetPanel({
                       {current ? '登记新候选' : '登记首个候选'}
                     </Button>
                   )}
-                  {active && formalReviewRequired && !formalReviewApproved && (
+                  {active && canFormalReview && (
                     <Button
                       size="sm"
                       variant="default"

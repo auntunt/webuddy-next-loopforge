@@ -23,6 +23,7 @@ import {
 } from "../state/canvas";
 import { isLatestRunSupersededByDelivery } from "../state/taskPresentation";
 import { deliverySheet } from "../state/deliverySheet";
+import { shouldShowLocalStart } from "../state/studioFocusHelpers";
 import { isTopicClaimedOnServer } from "../state/unifiedTakeover";
 import type { Studio } from "../state/useStudioCanvas";
 import type { Item } from "../state/canvasLayout";
@@ -222,6 +223,24 @@ function Widget({
     topic.assigneeName ||
     topic.executorDeviceName ||
     "";
+  const hasLocalWorkspace = Boolean(
+    s.resolveTopicProject(topic)?.workspaceRoot ||
+      s.projects.some((p) => Boolean(p.workspaceRoot)),
+  );
+  const canStartLocally = shouldShowLocalStart({
+    topic,
+    detail,
+    currentUser: s.currentUser,
+    hasLocalWorkspace,
+  });
+  const designatedAssigneeName = (
+    detail?.deliverySheet?.topic?.assigneeName ||
+    detail?.topic?.assigneeName ||
+    topic.assigneeName ||
+    detail?.workSummary?.assigneeName ||
+    detail?.takeoverRequest?.assigneeName ||
+    ""
+  ).trim();
   const votes = entries.filter((e) => e.summary === "画布投票");
   const decision = latestDecision(detail);
   const isHandoffKind = kind === "handoff" || kind === "delivery";
@@ -394,7 +413,10 @@ function Widget({
               <button type="button" onClick={() => s.setDetailId(topic.id)}>
                 查看详情 ↗
               </button>
-              {!(businessAccepted && !sheet.awaitingNextEnv) && !runActive && !serverClaimed && (
+              {!(businessAccepted && !sheet.awaitingNextEnv) &&
+                !runActive &&
+                !serverClaimed &&
+                canStartLocally && (
                 <button
                   type="button"
                   disabled={s.busy || signing || s.device.status === "offline"}
@@ -415,6 +437,23 @@ function Widget({
             先查看分歧并拍板
             <small>{openObjections(detail).length} 条未解决 →</small>
           </button>
+        ) : !canStartLocally ? (
+          <div data-wb="handoff-done">
+            <p data-wb="handoff-receipt">
+              <span>
+                {designatedAssigneeName
+                  ? `已指派给 ${designatedAssigneeName}，等待其接手执行`
+                  : !hasLocalWorkspace
+                    ? "当前设备未绑定本地仓库，请在执行设备上接手"
+                    : "等待执行人接手"}
+              </span>
+            </p>
+            <div data-wb="handoff-after">
+              <button type="button" onClick={() => s.setDetailId(topic.id)}>
+                查看详情 ↗
+              </button>
+            </div>
+          </div>
         ) : (
           <>
             {handoffError && <p data-wb="handoff-error">{handoffError}</p>}

@@ -11,6 +11,7 @@ import { ContextClearModal, ContextConflictModal, ManualTasteModal, NewWorktreeM
 import { ApiError, companionApi, getBridgeURL } from './lib/api';
 import { StudioWorkspace, type UnifiedStudioSection } from './studio/StudioWorkspace';
 import { webuddyCompanionApi, type CollabTopic } from './studio/client';
+import { nextTopicOpenRequest, type TopicOpenRequest } from './studio/state/studioFocusHelpers';
 import { buildDeliveryURL, buildLoopQuestionURL, deriveBackgroundSummary, hasConfirmedReplyReceipt } from './lib/backgroundState';
 import {
   advanceHealthReachability,
@@ -77,7 +78,8 @@ export default function App() {
   const [surface, setSurface] = useState<'start' | 'desk' | 'canvas' | 'flow' | 'collab' | 'kb' | 'local'>('start');
   const [bridgeBase, setBridgeBase] = useState('http://127.0.0.1:17390');
   const [studioMounted, setStudioMounted] = useState(false);
-  const [studioTopicId, setStudioTopicId] = useState('');
+  const [studioTopicRequest, setStudioTopicRequest] = useState<TopicOpenRequest>(null);
+  const studioTopicNonceRef = useRef(0);
   const [collabTopics, setCollabTopics] = useState<CollabTopic[]>([]);
   const collabTopicsRef = useRef<CollabTopic[]>([]);
   collabTopicsRef.current = collabTopics;
@@ -89,10 +91,14 @@ export default function App() {
       : 'desk';
   const openSection = useCallback((sec: UnifiedNavSection) => {
     if (sec !== 'desk') setStudioMounted(true);
+    setStudioTopicRequest(null);
     setSurface(sec);
   }, []);
   const openInAppTopic = useCallback((topicId: string) => {
-    setStudioTopicId(topicId);
+    const next = nextTopicOpenRequest(null, topicId, studioTopicNonceRef.current);
+    if (!next) return;
+    studioTopicNonceRef.current = next.nonce;
+    setStudioTopicRequest(next);
     setStudioMounted(true);
     setSurface('collab');
   }, []);
@@ -574,7 +580,7 @@ export default function App() {
     };
   }, [bridgeBase, remoteData?.authOk, remoteData?.reachable, remoteData?.user?.isGuest, clearDeliveryConfirmTimer, loadRemote, loadCollabTopics]);
 
-  const backHome = () => { setSurface('desk'); void loadRemote(); void loadCollabTopics(); void refreshPendingLoops(); };
+  const backHome = () => { setStudioTopicRequest(null); setSurface('desk'); void loadRemote(); void loadCollabTopics(); void refreshPendingLoops(); };
 
   const currentWorktree = (stateData?.worktrees || []).find(w => w.id === selectedWtId) || null;
   const currentScopeKey = kbScopeKey(currentWorktree?.projectId, currentWorktree?.id);
@@ -1694,7 +1700,7 @@ export default function App() {
             <StudioWorkspace
               base={bridgeBase}
               section={studioSection}
-              initialTopicId={studioTopicId}
+              initialTopicRequest={studioTopicRequest}
               stateData={stateData}
               kbBridge={kbBridge}
               onSelectSection={sec => openSection(sec)}
