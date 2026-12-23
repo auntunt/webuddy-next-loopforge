@@ -921,3 +921,122 @@ test('WExam P1/P2 (e7eb69b6 late): previousDraft survives empty-box/new-note rev
   await Promise.all([p1, p2]);
   assert.equal(twinCalls.length, 1, 'P2 REPRODUCED [stale-continuous-twin]: twin click sent 2 /follow-up requests!');
 });
+
+test('WExam P1 (4f4c1a59 stale-stack): carrying V2 to V3 or opening V3 manual box preserves untouched V1 across refresh and V4 submit', async () => {
+  const sent = [];
+  const env = makeEnv({
+    apiHandler: async (url, _opts, body) => {
+      if (url.endsWith('/follow-up')) {
+        sent.push(body);
+        return {ok: true, deliveryState: 'waiting_device_ack', deviceOnline: true, targetDeviceName: '设备 A'};
+      }
+      return {};
+    },
+  });
+  const candV1 = {id: 'dc_s1', versionLabel: 'V1', round: 1, isCurrent: false, receipts: []};
+  const candV2 = {id: 'dc_s2', versionLabel: 'V2', round: 2, isCurrent: true, receipts: []};
+  const candV3 = {id: 'dc_s3', versionLabel: 'V3', round: 3, isCurrent: true, receipts: []};
+  const topic = {id: 'ct_stack_4f4c', title: '多轮草稿栈', status: 'active', activeRound: 2, contextVersion: 2, updatedAt: '2026-12-23T01:00:00Z', docMarkdown: '需求'};
+
+  // 1. Start with unsent V1 draft, V2 arrives -> click 继续修改 -> write V2 draft -> BOTH V1 and V2 exist
+  env.hooks.collabUI.detail = {
+    topic, entries: [], sources: [], commands: [],
+    sheet: {currentCandidate: candV2, candidates: [candV1, candV2], deliveryStage: 'tech_ready', decisionRevision: {revisionNumber: 1}},
+    workSummary: {lateFeedbackCount: 0},
+  };
+  env.hooks.followUps[topic.id] = {text: '给历史订单增加空表测试。', candidateId: candV1.id, candidateLabel: 'V1', expectedRound: 1, requestId: 'req-v1'};
+  env.ctx.collabBindFollowUp(topic);
+  const resNode = env.getNode('#ctResult');
+  const followBtn = {disabled: false, isConnected: true};
+  resNode.childrenMap.set('[data-follow]', followBtn);
+  env.ctx.collabRefreshCards = async () => {};
+  env.ctx.collabRender = () => {};
+  env.ctx.collabRenderProgress();
+
+  followBtn.onclick();
+  env.followText.value = '另请更新标题。';
+  env.getNode('#ctFollow').oninput?.();
+
+  // 2. V3 arrives (colleague re-verified) -> refresh renders stale notice for V2, user clicks 带到 V3 修改!
+  env.hooks.collabUI.detail.topic = {...topic, activeRound: 3};
+  env.hooks.collabUI.detail.sheet = {currentCandidate: candV3, candidates: [candV1, candV2, candV3], deliveryStage: 'tech_ready', decisionRevision: {revisionNumber: 1}};
+  const notice = env.getNode('#ctFollowNotice');
+  const carryBtn = {disabled: false, isConnected: true};
+  notice.childrenMap.set('#ctFollowCarryOver', carryBtn);
+  env.ctx.collabSyncFollowUpForm(env.hooks.collabUI.detail.topic);
+  carryBtn.onclick();
+
+  // Immediately after carrying V2 -> V3 (BEFORE submit!), V1 MUST still be preserved!
+  const afterCarry = env.hooks.followUps[topic.id];
+  const hasV1AfterCarry = afterCarry?.previousDraft?.text === '给历史订单增加空表测试。'
+    || (Array.isArray(afterCarry?.previousDrafts) && afterCarry.previousDrafts.some(x => x.text === '给历史订单增加空表测试。'));
+  assert.equal(hasV1AfterCarry, true, 'P1-2 REPRODUCED [stale-stack-carry]: V1 draft vanished immediately when carrying V2 to V3!');
+
+  // Submit V2 text (201) -> ONLY V2 sent; V1 MUST survive for V4!
+  await env.getNode('#ctFollow').onsubmit({preventDefault() {}});
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].feedback, '另请更新标题。');
+  assert.equal(env.hooks.followUps[topic.id]?.text, '给历史订单增加空表测试。', 'P1-2 REPRODUCED [stale-stack-carry after V4]: V1 draft vanished after submitting V2!');
+
+  // ---- Case B (stale-stack-manual): V1 + V2 exist -> V3 arrives -> click 继续修改 & submit V3 -> BOTH V2 and V1 MUST survive! ----
+  const sentB = [];
+  const envB = makeEnv({
+    apiHandler: async (url, _opts, body) => {
+      if (url.endsWith('/follow-up')) {
+        sentB.push(body);
+        return {ok: true, deliveryState: 'waiting_device_ack', deviceOnline: true, targetDeviceName: '设备 A'};
+      }
+      return {};
+    },
+  });
+  const topicB = {...topic, id: 'ct_stack_manual_4f4c', activeRound: 2};
+  envB.hooks.collabUI.detail = {
+    topic: topicB, entries: [], sources: [], commands: [],
+    sheet: {currentCandidate: candV2, candidates: [candV1, candV2], deliveryStage: 'tech_ready', decisionRevision: {revisionNumber: 1}},
+    workSummary: {lateFeedbackCount: 0},
+  };
+  envB.hooks.followUps[topicB.id] = {text: '给历史订单增加空表测试。', candidateId: candV1.id, candidateLabel: 'V1', expectedRound: 1, requestId: 'req-b1'};
+  envB.ctx.collabBindFollowUp(topicB);
+  const resB = envB.getNode('#ctResult');
+  const followBtnB = {disabled: false, isConnected: true};
+  resB.childrenMap.set('[data-follow]', followBtnB);
+  envB.ctx.collabRefreshCards = async () => {};
+  envB.ctx.collabRender = () => {};
+  envB.ctx.collabRenderProgress();
+
+  // Open V2 manual box & type V2 draft
+  followBtnB.onclick();
+  envB.followText.value = '另请更新标题。';
+  envB.getNode('#ctFollow').oninput?.();
+
+  // V3 arrives -> click 继续修改 to open V3 manual box & type V3 draft
+  envB.hooks.collabUI.detail.topic = {...topicB, activeRound: 3};
+  envB.hooks.collabUI.detail.sheet = {currentCandidate: candV3, candidates: [candV1, candV2, candV3], deliveryStage: 'tech_ready', decisionRevision: {revisionNumber: 1}};
+  envB.ctx.collabRenderProgress();
+  followBtnB.onclick();
+  envB.followText.value = '请调整进度条。';
+  envB.getNode('#ctFollow').oninput?.();
+
+  const stackBeforeSubmit = envB.hooks.followUps[topicB.id]?.previousDrafts || [];
+  assert.equal(stackBeforeSubmit.length, 2, 'P1-2 REPRODUCED [stale-stack-manual]: V3 manual box must preserve BOTH V2 and V1!');
+  assert.equal(stackBeforeSubmit[0].text, '另请更新标题。');
+  assert.equal(stackBeforeSubmit[1].text, '给历史订单增加空表测试。');
+
+  // Submit V3 -> ONLY V3 is sent; V2 becomes restored draft AND V1 remains in its previousDrafts!
+  await envB.getNode('#ctFollow').onsubmit({preventDefault() {}});
+  assert.equal(sentB.length, 1);
+  assert.equal(sentB[0].feedback, '请调整进度条。');
+  assert.equal(envB.hooks.followUps[topicB.id]?.text, '另请更新标题。');
+  assert.equal(envB.hooks.followUps[topicB.id]?.previousDraft?.text, '给历史订单增加空表测试。', 'P1-2 REPRODUCED [stale-stack-manual after V4]: V1 lost after submitting V3!');
+
+  // ---- Case C (stale-stack-discard): explicitly discarding V1 removes ONLY V1 while keeping V2 ----
+  const noticeB = envB.getNode('#ctFollowNotice');
+  const discBtn = {disabled: false, isConnected: true};
+  noticeB.childrenMap.set('#ctFollowDiscardPrev', discBtn);
+  envB.hooks.collabUI.detail.sheet = {currentCandidate: candV2, candidates: [candV1, candV2], deliveryStage: 'tech_ready', decisionRevision: {revisionNumber: 1}};
+  envB.ctx.collabSyncFollowUpForm(envB.hooks.collabUI.detail.topic);
+  discBtn.onclick();
+  assert.equal(envB.hooks.followUps[topicB.id]?.text, '另请更新标题。');
+  assert.equal(envB.hooks.followUps[topicB.id]?.previousDraft, undefined);
+  assert.equal(envB.hooks.followUps[topicB.id]?.previousDrafts, undefined);
+});

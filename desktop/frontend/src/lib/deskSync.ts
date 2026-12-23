@@ -24,12 +24,14 @@ export interface LocalSyncSnapshot {
   topicIds: string[];
   loopStates: Record<string, string>;
   recentFinishedKeys: Record<string, string>;
+  recentFinishedRounds: Record<string, number>;
 }
 
 export interface LocalSyncTransition {
   shouldRefreshRemote: boolean;
   deliveryFinished: boolean;
   finishedTopicIds: string[];
+  coldRecentTopicIds: string[];
   reason: 'idle' | 'delivery_finished' | 'sync_drained' | 'loop_changed' | 'reconnected';
 }
 
@@ -66,11 +68,13 @@ export function snapshotLocalSyncState(
     : loopWaiting;
   const pendingSyncCount = reachable ? Math.max(0, healthSnap?.pendingSyncCount ?? 0) : 0;
   const recentFinishedKeys: Record<string, string> = {};
+  const recentFinishedRounds: Record<string, number> = {};
   if (reachable && Array.isArray(healthSnap?.recentFinishedLoops)) {
     for (const fin of healthSnap.recentFinishedLoops) {
       const tid = String(fin?.topicId || '').trim();
       if (!tid) continue;
       recentFinishedKeys[tid] = `${fin.loopId || ''}|${fin.round || 0}|${fin.status || ''}|${fin.finishedAt || ''}`;
+      recentFinishedRounds[tid] = Number(fin.round || 0);
     }
   }
 
@@ -82,7 +86,16 @@ export function snapshotLocalSyncState(
     topicIds,
     loopStates,
     recentFinishedKeys,
+    recentFinishedRounds,
   };
+}
+
+function collectColdRecentTopicIds(snap: LocalSyncSnapshot): string[] {
+  if (!snap.reachable) return [];
+  const activeSet = new Set(snap.topicIds);
+  return Object.keys(snap.recentFinishedKeys || {})
+    .filter(tid => Boolean(tid) && !activeSet.has(tid))
+    .sort();
 }
 
 export function detectLocalSyncTransition(
@@ -94,6 +107,7 @@ export function detectLocalSyncTransition(
       shouldRefreshRemote: false,
       deliveryFinished: false,
       finishedTopicIds: [],
+      coldRecentTopicIds: collectColdRecentTopicIds(next),
       reason: 'idle',
     };
   }
@@ -102,6 +116,7 @@ export function detectLocalSyncTransition(
       shouldRefreshRemote: false,
       deliveryFinished: false,
       finishedTopicIds: [],
+      coldRecentTopicIds: [],
       reason: 'idle',
     };
   }
@@ -110,6 +125,7 @@ export function detectLocalSyncTransition(
       shouldRefreshRemote: true,
       deliveryFinished: false,
       finishedTopicIds: [],
+      coldRecentTopicIds: collectColdRecentTopicIds(next),
       reason: 'reconnected',
     };
   }
@@ -133,6 +149,7 @@ export function detectLocalSyncTransition(
       shouldRefreshRemote: true,
       deliveryFinished: true,
       finishedTopicIds: allFinishedTopicIds,
+      coldRecentTopicIds: [],
       reason: 'delivery_finished',
     };
   }
@@ -143,6 +160,7 @@ export function detectLocalSyncTransition(
       shouldRefreshRemote: true,
       deliveryFinished: allClear,
       finishedTopicIds: [],
+      coldRecentTopicIds: [],
       reason: 'sync_drained',
     };
   }
@@ -163,6 +181,7 @@ export function detectLocalSyncTransition(
       shouldRefreshRemote: true,
       deliveryFinished: false,
       finishedTopicIds: [],
+      coldRecentTopicIds: [],
       reason: 'loop_changed',
     };
   }
@@ -171,6 +190,7 @@ export function detectLocalSyncTransition(
     shouldRefreshRemote: false,
     deliveryFinished: false,
     finishedTopicIds: [],
+    coldRecentTopicIds: [],
     reason: 'idle',
   };
 }
@@ -328,6 +348,40 @@ export function remoteShowsFinishedTopics(
     iss => Boolean(iss.collabTopicId && want.has(iss.collabTopicId))
       && (iss.status === 'in_review' || iss.status === 'done'),
   );
+}
+
+export function findUnconfirmedRecentFinishedTopics(
+  topicIds: string[],
+  remote: RemoteSnapshot | null,
+  collabTopics?: Array<{ id: string; status?: string; activeRound?: number }> | null,
+  recentFinishedRounds?: Record<string, number> | null,
+): string[] {
+  if (!topicIds.length) return [];
+  const topicById = new Map<string, { id: string; status?: string; activeRound?: number }>();
+  for (const t of collabTopics || []) {
+    if (t?.id) topicById.set(t.id, t);
+  }
+  const issues = Array.isArray(remote?.issues) ? remote!.issues : [];
+  const unconfirmed: string[] = [];
+  for (const rawTid of topicIds) {
+    const tid = String(rawTid || '').trim();
+    if (!tid) continue;
+    const ct = topicById.get(tid);
+    if (ct?.status === 'resolved') continue;
+    const finRound = Number(recentFinishedRounds?.[tid] || 0);
+    if (finRound > 0 && Number(ct?.activeRound || 0) > finRound) continue;
+    if (!remote) {
+      unconfirmed.push(tid);
+      continue;
+    }
+    const issueConfirmed = issues.some(
+      iss => iss.collabTopicId === tid && (iss.status === 'in_review' || iss.status === 'done'),
+    );
+    if (!issueConfirmed) {
+      unconfirmed.push(tid);
+    }
+  }
+  return unconfirmed;
 }
 
 export function deriveDeskHomeSyncView(opts: {

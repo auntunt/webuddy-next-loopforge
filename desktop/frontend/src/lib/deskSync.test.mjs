@@ -6,6 +6,7 @@ import {
   deriveDeskHomeSyncView,
   deriveRemoteRefreshIntervalMs,
   detectLocalSyncTransition,
+  findUnconfirmedRecentFinishedTopics,
   mergeRemoteSnapshotResult,
   nextDeliveryConfirmDelayMs,
   resolveTaskModalPresentation,
@@ -251,4 +252,78 @@ test('WExam P1 (e7eb69b6 proxyauto/proxyfast): sub-600ms fast task missed by act
   assert.equal(steadyIdle.shouldRefreshRemote, false);
   assert.equal(steadyIdle.deliveryFinished, false);
   assert.equal(steadyIdle.reason, 'idle');
+});
+
+test('WExam P1 (4f4c1a59 cold/coldme2): initial desktop startup seeing recentFinishedLoops surfaces coldRecentTopicIds so 6s stale /api/issues still confirms promptly without breaking idle', () => {
+  const coldSnap = snapshotLocalSyncState([], {
+    activeLoops: 0,
+    waitingLoops: 0,
+    pendingSyncCount: 0,
+    recentFinishedLoops: [{ topicId: 'ct_cold_1', loopId: 'lp_cold_1', round: 1, status: 'done', finishedAt: '2026-12-23T06:00:00Z' }],
+  }, true);
+  const tr = detectLocalSyncTransition(null, coldSnap);
+  assert.deepEqual(tr.coldRecentTopicIds, ['ct_cold_1'], 'P1-3 REPRODUCED [cold/coldme2]: initial snapshot dropped recentFinishedLoops and slept 60s!');
+
+  // When topic is already running in a newer active loop, do not enroll it as cold finished.
+  const activeNewRound = snapshotLocalSyncState(
+    [{ id: 'lp_2', topicId: 'ct_cold_1', status: 'running', round: 2 }],
+    {
+      activeLoops: 1,
+      waitingLoops: 0,
+      pendingSyncCount: 0,
+      recentFinishedLoops: [{ topicId: 'ct_cold_1', loopId: 'lp_cold_1', round: 1, status: 'done', finishedAt: '2026-12-23T06:00:00Z' }],
+    },
+    true,
+  );
+  const trActive = detectLocalSyncTransition(null, activeNewRound);
+  assert.deepEqual(trActive.coldRecentTopicIds, []);
+
+  // Reconnect after offline ALSO surfaces recentFinishedLoops for confirmation.
+  const offlineSnap = snapshotLocalSyncState([], null, false);
+  const trReconn = detectLocalSyncTransition(offlineSnap, coldSnap);
+  assert.equal(trReconn.reason, 'reconnected');
+  assert.deepEqual(trReconn.coldRecentTopicIds, ['ct_cold_1']);
+
+  // findUnconfirmedRecentFinishedTopics checks each topic individually:
+  // 1) Stale /api/issues still showing in_progress -> unconfirmed (keeps syncing!)
+  const staleRemote = {
+    serverUrl: 'http://127.0.0.1:8080',
+    reachable: true,
+    authOk: true,
+    issues: [
+      { id: 'i1', projectId: 'p1', number: 1, title: '旧已完成', status: 'done', priority: 'medium', collabTopicId: 'ct_old_done' },
+      { id: 'i2', projectId: 'p1', number: 2, title: '冷启动任务', status: 'in_progress', priority: 'medium', collabTopicId: 'ct_cold_1' },
+    ],
+    reviews: [],
+    runs: [],
+  };
+  assert.deepEqual(
+    findUnconfirmedRecentFinishedTopics(['ct_old_done', 'ct_cold_1'], staleRemote, [], { ct_cold_1: 1 }),
+    ['ct_cold_1'],
+    'must not let an older done topic mask a stale in_progress topic!',
+  );
+
+  // 2) Fresh /api/issues showing in_review (coldcontrol) -> confirmed immediately (0 extra retries!)
+  const freshRemote = {
+    ...staleRemote,
+    issues: [{ id: 'i2', projectId: 'p1', number: 2, title: '冷启动任务', status: 'in_review', priority: 'medium', collabTopicId: 'ct_cold_1' }],
+  };
+  assert.deepEqual(findUnconfirmedRecentFinishedTopics(['ct_cold_1'], freshRemote, [], { ct_cold_1: 1 }), []);
+
+  // 3) Already signed off (resolved in collabTopics) -> confirmed immediately!
+  assert.deepEqual(
+    findUnconfirmedRecentFinishedTopics(['ct_cold_1'], { ...staleRemote, issues: [] }, [{ id: 'ct_cold_1', status: 'resolved', activeRound: 1 }], { ct_cold_1: 1 }),
+    [],
+  );
+
+  // 4) Same topic already entered a newer round (activeRound 2 > finished round 1) -> no stale confirmation loop!
+  assert.deepEqual(
+    findUnconfirmedRecentFinishedTopics(['ct_cold_1'], staleRemote, [{ id: 'ct_cold_1', status: 'active', activeRound: 2 }], { ct_cold_1: 1 }),
+    [],
+  );
+
+  // 5) Subsequent steady idle polls with unchanged coldSnap stay completely silent!
+  const trSteady = detectLocalSyncTransition(coldSnap, coldSnap);
+  assert.equal(trSteady.shouldRefreshRemote, false);
+  assert.deepEqual(trSteady.coldRecentTopicIds, []);
 });

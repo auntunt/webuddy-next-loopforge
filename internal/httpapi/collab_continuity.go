@@ -4585,6 +4585,11 @@ type loopEventInput struct {
 	OmittedFilesPublishedOnRemote bool                      `json:"omittedFilesPublishedOnRemote"`
 	ArtifactCompletenessReason    string                    `json:"artifactCompletenessReason"`
 	UnretrievableArtifacts        []string                  `json:"unretrievableArtifacts"`
+	PatchBaseCommit               string                    `json:"patchBaseCommit"`
+	PatchBasePublishedOnRemote    bool                      `json:"patchBasePublishedOnRemote"`
+	PatchBasePublishedRef         string                    `json:"patchBasePublishedRef"`
+	PatchSelfContainedPaths       []string                  `json:"patchSelfContainedPaths"`
+	PatchDeltaPaths               []string                  `json:"patchDeltaPaths"`
 	Checks                        []domain.DeliveryCheck    `json:"checks"`
 	AppliedRules                  []domain.CollabRuleRef    `json:"appliedRules"`
 }
@@ -5040,8 +5045,15 @@ func (h *collabHandlers) ingestLoopEvent(c *gin.Context) {
 				anyFileHasRealMeta := false
 				patchDownloadURL := ""
 				patchCoveredPaths := make([]string, 0)
+				patchDeltaPaths := make([]string, 0)
 				omittedFilePaths := make([]string, 0)
 				inFileByPath := make(map[string]domain.DeliveryArtifact, len(in.Files))
+				prevDepByPath := make(map[string]domain.DeliveryRemoteDependency, len(prevDeps))
+				for _, pd := range prevDeps {
+					if k := strings.ToLower(strings.TrimSpace(pd.Path)); k != "" {
+						prevDepByPath[k] = pd
+					}
+				}
 				for _, af := range in.Files {
 					if p := strings.TrimSpace(af.Path); p != "" && af.Change != "patch" {
 						inFileByPath[p] = af
@@ -5066,13 +5078,75 @@ func (h *collabHandlers) ingestLoopEvent(c *gin.Context) {
 					}
 				}
 				if patchDownloadURL != "" {
-					for _, af := range in.Files {
-						if af.Change == "patch" || af.Change == "deleted" {
-							continue
+					if len(in.PatchSelfContainedPaths) > 0 || len(in.PatchDeltaPaths) > 0 {
+						for _, p := range in.PatchSelfContainedPaths {
+							if p = strings.TrimSpace(p); p != "" {
+								patchCoveredPaths = appendUniqueFold(patchCoveredPaths, p)
+							}
 						}
-						if p := strings.TrimSpace(af.Path); p != "" {
-							patchCoveredPaths = appendUniqueFold(patchCoveredPaths, p)
+						for _, p := range in.PatchDeltaPaths {
+							if p = strings.TrimSpace(p); p == "" {
+								continue
+							}
+							if af, ok := inFileByPath[p]; ok && strings.TrimSpace(af.URL) != "" {
+								continue
+							}
+							patchDeltaPaths = appendUniqueFold(patchDeltaPaths, p)
 						}
+					} else {
+						// Fallback for legacy Companion / HTTP payloads without explicit delta classification:
+						// ONLY brand-new files ("added" and not already a prior remote dep) are self-contained;
+						// modifications to existing/prior files produce incremental patches requiring the base file!
+						for _, af := range in.Files {
+							if af.Change == "patch" || af.Change == "deleted" || strings.TrimSpace(af.URL) != "" {
+								continue
+							}
+							p := strings.TrimSpace(af.Path)
+							if p == "" {
+								continue
+							}
+							_, wasPrevDep := prevDepByPath[strings.ToLower(p)]
+							if strings.EqualFold(strings.TrimSpace(af.Change), "added") && !wasPrevDep {
+								patchCoveredPaths = appendUniqueFold(patchCoveredPaths, p)
+							} else {
+								patchDeltaPaths = appendUniqueFold(patchDeltaPaths, p)
+							}
+						}
+					}
+				}
+				patchCoveredSet := make(map[string]bool, len(patchCoveredPaths))
+				for _, p := range patchCoveredPaths {
+					patchCoveredSet[strings.ToLower(strings.TrimSpace(p))] = true
+				}
+				patchDeltaSet := make(map[string]bool, len(patchDeltaPaths))
+				for _, p := range patchDeltaPaths {
+					patchDeltaSet[strings.ToLower(strings.TrimSpace(p))] = true
+				}
+				patchBaseCommit := strings.TrimSpace(in.PatchBaseCommit)
+				if patchBaseCommit == "" && len(patchDeltaPaths) > 0 {
+					if baseRef != "" {
+						for _, anc := range in.AncestorCommits {
+							anc = strings.TrimSpace(anc)
+							if anc != "" && (strings.EqualFold(anc, baseRef) || strings.HasPrefix(strings.ToLower(anc), strings.ToLower(baseRef))) {
+								patchBaseCommit = anc
+								break
+							}
+						}
+						if patchBaseCommit == "" && prevHead != "" && (strings.EqualFold(prevHead, baseRef) || strings.HasPrefix(strings.ToLower(prevHead), strings.ToLower(baseRef))) {
+							patchBaseCommit = prevHead
+						}
+					}
+					if patchBaseCommit == "" && prevHead != "" && !strings.EqualFold(prevHead, curHead) {
+						patchBaseCommit = prevHead
+					}
+					if patchBaseCommit == "" && len(in.AncestorCommits) >= 2 {
+						patchBaseCommit = strings.TrimSpace(in.AncestorCommits[1])
+					}
+					if patchBaseCommit == "" && prevHead != "" {
+						patchBaseCommit = prevHead
+					}
+					if patchBaseCommit == "" {
+						patchBaseCommit = baseRef
 					}
 				}
 				artifactsOmitted := max(0, artifactsTotal-artifactsDownloadable)
@@ -5176,6 +5250,81 @@ func (h *collabHandlers) ingestLoopEvent(c *gin.Context) {
 					unretrievableArtifacts = append([]string(nil), in.UnretrievableArtifacts...)
 				}
 
+				// P1-1: Incremental delta patches modifying an existing omitted file ALWAYS require a
+				// recipient-retrievable base (either curHead published on remote, or patchBaseCommit
+				// live and reachable on the shared remote) so missing/unpushed/withdrawn bases block 422!
+				if !repairedPriorDelivery && !isSyntheticMetaOnly && len(patchDeltaPaths) > 0 {
+					effRepoID := nonEmptyStr(strings.TrimSpace(in.RepositoryID), strings.TrimSpace(fresh.RepositoryID))
+					effOrigin := strings.TrimSpace(in.RepoOrigin)
+					var deltaMissing []string
+					deltaAnyPublished := false
+					for _, p := range patchDeltaPaths {
+						if headPublished {
+							upsertRemoteDep(domain.DeliveryRemoteDependency{
+								Path:         p,
+								RepositoryID: effRepoID,
+								RepoOrigin:   effOrigin,
+								HeadCommit:   curHead,
+								PublishedRef: publishedRef,
+							})
+							deltaAnyPublished = true
+							continue
+						}
+						depCommit := patchBaseCommit
+						depRef := strings.TrimSpace(in.PatchBasePublishedRef)
+						prevDep, hadPrevDep := prevDepByPath[strings.ToLower(p)]
+						if hadPrevDep {
+							if depCommit == "" {
+								depCommit = strings.TrimSpace(prevDep.HeadCommit)
+							}
+							if depRef == "" {
+								depRef = strings.TrimSpace(prevDep.PublishedRef)
+							}
+						}
+						baseAlive := false
+						if depCommit != "" {
+							checked, present, liveRef := verifyCommitReachableInBoundLocalRepo(tx, fresh, effRepoID, effOrigin, depCommit)
+							if checked {
+								baseAlive = present
+								if present && depRef == "" && liveRef != "" {
+									depRef = liveRef
+								}
+							} else if in.ArtifactProofChecked && len(in.PatchDeltaPaths) > 0 {
+								baseAlive = in.PatchBasePublishedOnRemote
+							} else if hadPrevDep {
+								baseAlive = !prevUnresolved && prevActiveCand.ArtifactsComplete && prevActiveCand.OmittedFilesPublishedOnRemote && strings.TrimSpace(prevDep.HeadCommit) != ""
+							} else if in.ArtifactProofChecked {
+								baseAlive = in.PatchBasePublishedOnRemote
+							}
+						}
+						upsertRemoteDep(domain.DeliveryRemoteDependency{
+							Path:         p,
+							RepositoryID: effRepoID,
+							RepoOrigin:   effOrigin,
+							HeadCommit:   depCommit,
+							PublishedRef: depRef,
+						})
+						if baseAlive {
+							deltaAnyPublished = true
+						} else {
+							deltaMissing = appendUniqueFold(deltaMissing, p)
+						}
+					}
+					if len(deltaMissing) > 0 {
+						artifactsComplete = false
+						omittedPublishedOnRemote = false
+						unretrievableArtifacts = appendUniqueFold(unretrievableArtifacts, deltaMissing...)
+						if completenessReason == "" {
+							completenessReason = "unpushed_commit"
+						}
+					} else if deltaAnyPublished && artifactsComplete {
+						if headPublished {
+							omittedCommittedInHead = true
+						}
+						omittedPublishedOnRemote = true
+					}
+				}
+
 				// P1-1: Carry forward remote-dependent artifacts across ALL rounds (even when V2 was
 				// published & alive when V3 was delivered!), keeping per-path source commits so post-V3
 				// or post-review branch withdrawal (late / between) still blocks with 422!
@@ -5219,6 +5368,14 @@ func (h *collabHandlers) ingestLoopEvent(c *gin.Context) {
 							}
 							if af, ok := inFileByPath[p]; ok {
 								if af.Change == "deleted" || strings.TrimSpace(af.URL) != "" {
+									continue
+								}
+								if patchDeltaSet[strings.ToLower(p)] {
+									// Already evaluated & recorded with its exact required base/head commit above.
+									continue
+								}
+								if patchDownloadURL != "" && patchCoveredSet[strings.ToLower(p)] {
+									// Truly self-contained addition recreated from /dev/null by changes.patch.
 									continue
 								}
 								if artifactsComplete && !unretSet[p] {
@@ -5412,6 +5569,8 @@ func (h *collabHandlers) ingestLoopEvent(c *gin.Context) {
 					UnretrievableArtifacts:        unretrievableArtifacts,
 					PatchDownloadURL:              patchDownloadURL,
 					PatchCoveredPaths:             patchCoveredPaths,
+					PatchDeltaPaths:               patchDeltaPaths,
+					PatchBaseCommit:               patchBaseCommit,
 					GitFetchHint:                  gitFetchHint,
 					Artifacts:                     candFiles,
 					Checks:                        in.Checks,
@@ -5422,7 +5581,17 @@ func (h *collabHandlers) ingestLoopEvent(c *gin.Context) {
 					RequiredTargetEnv:     reqEnv,
 					VerificationStatus:    verStatus,
 					EvidenceSummary:       evSummary,
-					OwnerName:             nonEmptyStr(fresh.UpdatedBy, fresh.CreatedBy),
+					OwnerName: func() string {
+						if sn := strings.TrimSpace(fresh.SignerName); sn != "" {
+							return sn
+						}
+						if fresh.SignerUserID > 0 {
+							if sn := strings.TrimSpace(h.lookupUserDisplayName(fresh.SignerUserID)); sn != "" {
+								return sn
+							}
+						}
+						return nonEmptyStr(fresh.CreatedBy, fresh.UpdatedBy)
+					}(),
 					SupersedesCandidateID: prevActiveCand.ID,
 					CreatedBy:             nonEmptyStr(in.Tool, actor),
 					CreatedAt:             time.Now().UTC(),

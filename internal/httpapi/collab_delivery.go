@@ -736,6 +736,12 @@ func (h *collabHandlers) deliverySheet(c *gin.Context) {
 	sheet.FormalReview = formalRev
 	sheet.ViewerUserID = viewerUID
 	sheet.ViewerName = viewerName
+	if formalRev != nil && formalRev.Required && !formalRev.Valid &&
+		sheet.CurrentCandidate != nil &&
+		sheet.CurrentCandidate.LatestStage != domain.AcceptanceStageReturned &&
+		sheet.CurrentCandidate.LatestStage != domain.AcceptanceStageBusinessAccepted {
+		sheet.NextOwner = nonEmptyStr(strings.TrimSpace(formalRev.ReviewerName), nonEmptyStr(strings.TrimSpace(sheet.Topic.ReviewerName), sheet.NextOwner))
+	}
 	sheet.DeliveryStage, sheet.NextGap = computeNextGap(sheet)
 	c.JSON(200, sheet)
 }
@@ -753,6 +759,7 @@ func (h *collabHandlers) buildUnifiedDeliverySheet(t domain.CollabTopic, entries
 	if signerName == "" && t.SignerUserID > 0 {
 		signerName = h.lookupUserDisplayName(t.SignerUserID)
 	}
+	defaultNextOwner := nonEmptyStr(signerName, nonEmptyStr(t.CreatedBy, t.UpdatedBy))
 	s := domain.UnifiedDeliverySheet{
 		Topic: domain.DeliveryTopicSummary{
 			ID:             t.ID,
@@ -775,7 +782,7 @@ func (h *collabHandlers) buildUnifiedDeliverySheet(t domain.CollabTopic, entries
 		},
 		DecisionRevision: deliveryDecision(t, entries), GeneratedAt: time.Now().UTC(),
 		Candidates: []domain.DeliveryCandidateView{}, AcceptanceReceipts: []domain.AcceptanceReceipt{}, LinkedAutoTestRuns: []domain.DeliveryAutoTestSummary{},
-		NextOwner: nonEmptyStr(t.UpdatedBy, t.CreatedBy),
+		NextOwner: defaultNextOwner,
 	}
 	index := map[string]int{}
 	for _, e := range entries {
@@ -848,7 +855,13 @@ func (h *collabHandlers) buildUnifiedDeliverySheet(t domain.CollabTopic, entries
 			v.IsCurrent = true
 			s.CurrentCandidate = v
 			s.LinkedCodeReview = v.CodeReview
-			s.NextOwner = nonEmptyStr(v.OwnerName, s.NextOwner)
+			if signerName != "" {
+				s.NextOwner = signerName
+			} else if v.SourceKind == "loop_verified" {
+				s.NextOwner = nonEmptyStr(defaultNextOwner, v.OwnerName)
+			} else {
+				s.NextOwner = nonEmptyStr(v.OwnerName, s.NextOwner)
+			}
 			if n := len(v.Receipts); n > 0 {
 				s.NextOwner = nonEmptyStr(v.Receipts[n-1].NextOwner, s.NextOwner)
 			}
@@ -1473,6 +1486,12 @@ func formatIncompleteArtifactsMessage(c domain.DeliveryCandidate, actionLabel st
 			missingCount = max(1, c.ArtifactsOmittedCount)
 		}
 		if c.PatchDownloadURL != "" {
+			if len(c.PatchDeltaPaths) > 0 {
+				return fmt.Sprintf(
+					"交付文件尚未完整同步到共享仓库：增量补丁依赖的 %d 份原件无法从共享仓库取回（%s），暂不能%s；请先推送对应基线提交或补传完整文件后重新交付",
+					missingCount, missingText, actionLabel,
+				)
+			}
 			return fmt.Sprintf(
 				"交付文件尚未完整同步到共享仓库：仍有 %d 份先前依赖文件无法通过补丁或 Git 取全（%s），暂不能%s；请先推送对应提交或补传文件后重新交付",
 				missingCount, missingText, actionLabel,
@@ -1540,19 +1559,28 @@ func candidatePatchCoveredSet(c domain.DeliveryCandidate) map[string]bool {
 	if strings.TrimSpace(c.PatchDownloadURL) == "" {
 		return nil
 	}
+	deltaSet := make(map[string]bool, len(c.PatchDeltaPaths))
+	for _, p := range c.PatchDeltaPaths {
+		if k := strings.ToLower(strings.TrimSpace(p)); k != "" {
+			deltaSet[k] = true
+		}
+	}
 	covered := make(map[string]bool)
-	if len(c.PatchCoveredPaths) > 0 {
+	if len(c.PatchCoveredPaths) > 0 || len(c.PatchDeltaPaths) > 0 {
 		for _, p := range c.PatchCoveredPaths {
-			if k := strings.ToLower(strings.TrimSpace(p)); k != "" {
+			if k := strings.ToLower(strings.TrimSpace(p)); k != "" && !deltaSet[k] {
 				covered[k] = true
 			}
 		}
 		return covered
 	}
-	// Backward compatibility when older/test payloads set PatchDownloadURL without explicit PatchCoveredPaths:
-	// a round's changes.patch ONLY covers files reported in THAT round's c.Artifacts (never untouched prior-round deps).
+	// Backward compatibility when older/test payloads set PatchDownloadURL without explicit PatchCoveredPaths/PatchDeltaPaths:
+	// ONLY brand-new "added" files are self-contained; modified files require a retrievable base commit!
 	for _, a := range c.Artifacts {
 		if a.Change == "patch" || a.Change == "deleted" {
+			continue
+		}
+		if !strings.EqualFold(strings.TrimSpace(a.Change), "added") {
 			continue
 		}
 		if k := strings.ToLower(strings.TrimSpace(a.Path)); k != "" {

@@ -760,3 +760,123 @@ func TestWExam964fdf09PublishedRefOtherBranchAndTag(t *testing.T) {
 		})
 	}
 }
+
+func TestWExam4f4c1a59DeltaPatchBaseClassification(t *testing.T) {
+	t.Setenv("WEBUDDY_COMPANION_HOME", t.TempDir())
+	t.Setenv("WEBUDDY_COMPANION_DISABLE_KEYRING", "1")
+
+	makeBigBuf := func(size int) []byte {
+		buf := make([]byte, size)
+		var x uint32 = 0x13579bdf
+		for i := range buf {
+			x ^= x << 13
+			x ^= x >> 17
+			x ^= x << 5
+			buf[i] = byte(x)
+		}
+		return buf
+	}
+	runGitIn := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Tester", "GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Tester", "GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v in %s failed: %v\n%s", args, dir, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	for _, tc := range []struct {
+		name               string
+		pushBase           bool
+		wantDelta          bool
+		wantBasePublished  bool
+	}{
+		{name: "unpushed_delta_base", pushBase: false, wantDelta: true, wantBasePublished: false},
+		{name: "pushed_delta_base", pushBase: true, wantDelta: true, wantBasePublished: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			bareDir := filepath.Join(root, "origin.git")
+			repoDir := filepath.Join(root, "work")
+			_ = os.MkdirAll(bareDir, 0o755)
+			runGitIn(bareDir, "init", "--bare", "-q", "-b", "main")
+			_ = os.MkdirAll(repoDir, 0o755)
+			runGitIn(repoDir, "init", "-q", "-b", "main")
+			runGitIn(repoDir, "remote", "add", "origin", bareDir)
+			_ = os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("init\n"), 0o644)
+			runGitIn(repoDir, "add", ".")
+			runGitIn(repoDir, "commit", "-q", "-m", "init")
+			runGitIn(repoDir, "push", "-q", "-u", "origin", "main")
+			runGitIn(repoDir, "checkout", "-q", "-b", "feat/review-deck")
+
+			// V1 commits >2MiB binary file locally (optionally pushed)
+			_ = os.MkdirAll(filepath.Join(repoDir, "zextra"), 0o755)
+			rawV1 := makeBigBuf(2*1024*1024 + 512*1024)
+			_ = os.WriteFile(filepath.Join(repoDir, "zextra/z-large.dat"), rawV1, 0o644)
+			runGitIn(repoDir, "add", ".")
+			runGitIn(repoDir, "commit", "-q", "-m", "v1 large")
+			v1Head := runGitIn(repoDir, "rev-parse", "HEAD")
+			if tc.pushBase {
+				runGitIn(repoDir, "push", "-q", "-u", "origin", "feat/review-deck")
+			}
+
+			// V2 appends 1 byte to zextra/z-large.dat (producing a tiny delta changes.patch!)
+			// AND adds a brand-new compressible >2MiB file zextra/z-new.txt (self-contained in changes.patch!)
+			_ = os.WriteFile(filepath.Join(repoDir, "zextra/z-large.dat"), append(rawV1, '1'), 0o644)
+			_ = os.WriteFile(filepath.Join(repoDir, "zextra/z-new.txt"), []byte(strings.Repeat("A", 2*1024*1024+16)), 0o644)
+			runGitIn(repoDir, "add", ".")
+			runGitIn(repoDir, "commit", "-q", "-m", "v2 delta+new")
+			v2Head := runGitIn(repoDir, "rev-parse", "HEAD")
+
+			var upCount int
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				upCount++
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"id":          fmt.Sprintf("src_%d", upCount),
+					"downloadUrl": fmt.Sprintf("/api/collab/topics/ct_delta/sources/src_%d/raw", upCount),
+				})
+			}))
+			defer srv.Close()
+
+			svc, err := NewService(Config{ServerURL: srv.URL, APIToken: "tok-delta"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer svc.PTYs.CloseAll()
+
+			st := CollabLoopState{
+				ID:                 "loop_delta_" + tc.name,
+				TopicID:            "ct_delta",
+				Round:              2,
+				LeaseID:            "lease2",
+				Tool:               "codex",
+				WorkspacePath:      repoDir,
+				ExpectedRepoOrigin: bareDir,
+				baseline:           &RunBaseline{Head: v1Head},
+			}
+			files := []OutcomeFile{
+				{Path: "zextra/z-large.dat", Change: "modified"},
+				{Path: "zextra/z-new.txt", Change: "added"},
+			}
+			rep := svc.Loops.buildUploadedArtifactsReport(context.Background(), st, files, st.LeaseID, v1Head, v2Head, "feat/review-deck")
+			if len(rep.PatchDeltaPaths) != 1 || rep.PatchDeltaPaths[0] != "zextra/z-large.dat" {
+				t.Fatalf("[%s] expected PatchDeltaPaths=[zextra/z-large.dat], got %v", tc.name, rep.PatchDeltaPaths)
+			}
+			if len(rep.PatchSelfContainedPaths) != 1 || rep.PatchSelfContainedPaths[0] != "zextra/z-new.txt" {
+				t.Fatalf("[%s] expected PatchSelfContainedPaths=[zextra/z-new.txt], got %v", tc.name, rep.PatchSelfContainedPaths)
+			}
+			if rep.PatchBaseCommit != v1Head {
+				t.Fatalf("[%s] expected PatchBaseCommit=%s, got %s", tc.name, v1Head, rep.PatchBaseCommit)
+			}
+			if rep.PatchBasePublishedOnRemote != tc.wantBasePublished {
+				t.Fatalf("[%s] expected PatchBasePublishedOnRemote=%v, got %v (ref=%q)", tc.name, tc.wantBasePublished, rep.PatchBasePublishedOnRemote, rep.PatchBasePublishedRef)
+			}
+		})
+	}
+}

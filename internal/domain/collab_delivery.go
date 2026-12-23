@@ -110,6 +110,8 @@ type DeliveryCandidate struct {
 	UnretrievableArtifacts        []string                   `json:"unretrievableArtifacts,omitempty"`
 	PatchDownloadURL              string                     `json:"patchDownloadUrl,omitempty"`
 	PatchCoveredPaths             []string                   `json:"patchCoveredPaths,omitempty"`
+	PatchDeltaPaths               []string                   `json:"patchDeltaPaths,omitempty"`
+	PatchBaseCommit               string                     `json:"patchBaseCommit,omitempty"`
 	GitFetchHint                  string                     `json:"gitFetchHint,omitempty"`
 	Artifacts                []DeliveryArtifact `json:"artifacts,omitempty"`
 	Checks                   []DeliveryCheck    `json:"checks,omitempty"`

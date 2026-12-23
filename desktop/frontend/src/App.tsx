@@ -17,9 +17,9 @@ import {
   createRemoteRefreshCoalescer,
   deriveRemoteRefreshIntervalMs,
   detectLocalSyncTransition,
+  findUnconfirmedRecentFinishedTopics,
   mergeRemoteSnapshotResult,
   nextDeliveryConfirmDelayMs,
-  remoteShowsFinishedTopics,
   snapshotLocalSyncState,
   type LocalSyncSnapshot,
 } from './lib/deskSync';
@@ -64,6 +64,9 @@ export default function App() {
   const [studioMounted, setStudioMounted] = useState(false);
   const [studioTopicId, setStudioTopicId] = useState('');
   const [collabTopics, setCollabTopics] = useState<CollabTopic[]>([]);
+  const collabTopicsRef = useRef<CollabTopic[]>([]);
+  collabTopicsRef.current = collabTopics;
+  const recentFinishedRoundsRef = useRef<Record<string, number>>({});
   const home = surface !== 'local';
   const deskSection: UnifiedNavSection =
     surface === 'canvas' || surface === 'flow' || surface === 'collab' || surface === 'kb'
@@ -204,7 +207,10 @@ export default function App() {
     try {
       const base = await getBridgeURL();
       const res = await webuddyCompanionApi.fetchCollabTopics(base);
-      if (Array.isArray(res.topics)) setCollabTopics(res.topics);
+      if (Array.isArray(res.topics)) {
+        collabTopicsRef.current = res.topics;
+        setCollabTopics(res.topics);
+      }
     } catch {
       // non-blocking when offline or not signed in
     }
@@ -241,14 +247,25 @@ export default function App() {
         setRemoteStale(merged.stale);
         const pendingTopics = pendingFinishedTopicsRef.current;
         if (pendingTopics.length > 0) {
-          const confirmed = !merged.stale && remoteShowsFinishedTopics(merged.remote, pendingTopics);
+          const remaining = merged.stale
+            ? pendingTopics
+            : findUnconfirmedRecentFinishedTopics(
+                pendingTopics,
+                merged.remote,
+                collabTopicsRef.current,
+                recentFinishedRoundsRef.current,
+              );
+          const confirmed = !merged.stale && remaining.length === 0;
           const nextDelay = nextDeliveryConfirmDelayMs(deliveryConfirmAttemptsRef.current);
           if (confirmed || nextDelay === null) {
             pendingFinishedTopicsRef.current = [];
             deliveryConfirmAttemptsRef.current = 0;
             clearDeliveryConfirmTimer();
             setSyncingDelivery(false);
+            if (confirmed) void loadCollabTopics();
           } else {
+            pendingFinishedTopicsRef.current = remaining;
+            setSyncingDelivery(true);
             deliveryConfirmAttemptsRef.current += 1;
             clearDeliveryConfirmTimer();
             deliveryConfirmTimerRef.current = window.setTimeout(() => {
@@ -274,7 +291,7 @@ export default function App() {
     } finally {
       if (request === remoteRequest.current) setRefreshing(false);
     }
-  }, [clearDeliveryConfirmTimer]);
+  }, [clearDeliveryConfirmTimer, loadCollabTopics]);
 
   const remoteCoalescerRef = useRef<ReturnType<typeof createRemoteRefreshCoalescer> | null>(null);
   if (!remoteCoalescerRef.current) {
@@ -333,8 +350,10 @@ export default function App() {
       setPendingLoops(nextList);
     }
     const nextSnap = snapshotLocalSyncState(nextList, nextHealthSnap, nextReach.reachable);
+    recentFinishedRoundsRef.current = nextSnap.recentFinishedRounds;
     const transition = detectLocalSyncTransition(localSyncSnapRef.current, nextSnap);
     localSyncSnapRef.current = nextSnap;
+    let shouldTriggerRemote = transition.shouldRefreshRemote;
     if (transition.deliveryFinished) {
       if (transition.finishedTopicIds.length > 0) {
         const mergedTopics = new Set([...pendingFinishedTopicsRef.current, ...transition.finishedTopicIds]);
@@ -343,8 +362,31 @@ export default function App() {
       deliveryConfirmAttemptsRef.current = 0;
       clearDeliveryConfirmTimer();
       setSyncingDelivery(true);
+    } else if (transition.coldRecentTopicIds.length > 0) {
+      const unconfirmed = findUnconfirmedRecentFinishedTopics(
+        transition.coldRecentTopicIds,
+        remoteDataRef.current,
+        collabTopicsRef.current,
+        nextSnap.recentFinishedRounds,
+      );
+      if (unconfirmed.length > 0) {
+        const mergedTopics = new Set([...pendingFinishedTopicsRef.current, ...unconfirmed]);
+        pendingFinishedTopicsRef.current = Array.from(mergedTopics);
+        deliveryConfirmAttemptsRef.current = 0;
+        clearDeliveryConfirmTimer();
+        if (remoteDataRef.current !== null) {
+          setSyncingDelivery(true);
+          if (!shouldTriggerRemote) {
+            const firstDelay = nextDeliveryConfirmDelayMs(0) ?? 600;
+            deliveryConfirmTimerRef.current = window.setTimeout(() => {
+              deliveryConfirmTimerRef.current = null;
+              void remoteCoalescerRef.current?.trigger();
+            }, firstDelay);
+          }
+        }
+      }
     }
-    if (transition.shouldRefreshRemote) {
+    if (shouldTriggerRemote) {
       void loadRemote();
       void loadCollabTopics();
     }

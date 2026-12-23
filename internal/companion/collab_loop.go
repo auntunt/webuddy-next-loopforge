@@ -1979,6 +1979,11 @@ func (l *CollabLoops) receipt(ctx context.Context, s CollabLoopState, files []Ou
 			"omittedFilesPublishedOnRemote": artRep.OmittedPublishedOnRemote,
 			"artifactCompletenessReason":    artRep.IncompleteReason,
 			"unretrievableArtifacts":        artRep.Unretrievable,
+			"patchBaseCommit":               artRep.PatchBaseCommit,
+			"patchBasePublishedOnRemote":    artRep.PatchBasePublishedOnRemote,
+			"patchBasePublishedRef":         artRep.PatchBasePublishedRef,
+			"patchSelfContainedPaths":       artRep.PatchSelfContainedPaths,
+			"patchDeltaPaths":               artRep.PatchDeltaPaths,
 			"checks":                        []domain.DeliveryCheck{{Name: check, Status: "passed"}},
 			"appliedRules":                  appliedRules,
 		}
@@ -2007,12 +2012,17 @@ func (l *CollabLoops) receipt(ctx context.Context, s CollabLoopState, files []Ou
 var artifactSafeCharRe = regexp.MustCompile(`[^A-Za-z0-9._-]+`)
 
 type uploadedArtifactsReport struct {
-	Artifacts                []domain.DeliveryArtifact
-	OmittedCommittedInHead   bool
-	OmittedPublishedOnRemote bool
-	PublishedRef             string
-	IncompleteReason         string
-	Unretrievable            []string
+	Artifacts                  []domain.DeliveryArtifact
+	OmittedCommittedInHead     bool
+	OmittedPublishedOnRemote   bool
+	PublishedRef               string
+	IncompleteReason           string
+	Unretrievable              []string
+	PatchBaseCommit            string
+	PatchBasePublishedOnRemote bool
+	PatchBasePublishedRef      string
+	PatchSelfContainedPaths    []string
+	PatchDeltaPaths            []string
 }
 
 func (l *CollabLoops) buildUploadedArtifacts(ctx context.Context, s CollabLoopState, files []OutcomeFile, lease string) []domain.DeliveryArtifact {
@@ -2192,11 +2202,50 @@ func (l *CollabLoops) buildUploadedArtifactsReport(ctx context.Context, s Collab
 		}
 	}
 
+	// P1-1: When omitted files exist AND a unified patch was uploaded, classify each omitted file
+	// into truly self-contained additions (did NOT exist in baseHead, so `git apply` creates it from
+	// `/dev/null`) vs incremental deltas (ALREADY existed in baseHead, so recipients MUST be able to
+	// fetch `baseHead` or the published current commit from the shared remote!).
+	rep := uploadedArtifactsReport{Artifacts: artifacts}
+	if canUpload && omittedUploadCount > 0 && patchUploaded && s.WorkspacePath != "" {
+		fullBase := strings.TrimSpace(baseHead)
+		if fullBase != "" {
+			if resolved, rErr := gitOutput(ctx, s.WorkspacePath, "rev-parse", fullBase); rErr == nil && strings.TrimSpace(resolved) != "" {
+				fullBase = strings.TrimSpace(resolved)
+			}
+		} else if resolved, rErr := gitOutput(ctx, s.WorkspacePath, "rev-parse", "HEAD"); rErr == nil && strings.TrimSpace(resolved) != "" {
+			fullBase = strings.TrimSpace(resolved)
+		}
+		if fullBase != "" {
+			for _, rel := range omittedPaths {
+				rel = filepath.ToSlash(filepath.Clean(strings.TrimSpace(rel)))
+				if rel == "" || rel == "." {
+					continue
+				}
+				catCmd := exec.CommandContext(ctx, "git", "-C", s.WorkspacePath, "cat-file", "-e", fullBase+":"+rel)
+				if catCmd.Run() == nil {
+					rep.PatchDeltaPaths = append(rep.PatchDeltaPaths, rel)
+				} else {
+					rep.PatchSelfContainedPaths = append(rep.PatchSelfContainedPaths, rel)
+				}
+			}
+			if len(rep.PatchDeltaPaths) > 0 {
+				rep.PatchBaseCommit = fullBase
+				if strings.TrimSpace(liveBranch) == "" {
+					if out, err := gitOutput(ctx, s.WorkspacePath, "rev-parse", "--abbrev-ref", "HEAD"); err == nil {
+						liveBranch = strings.TrimSpace(out)
+					}
+				}
+				rep.PatchBasePublishedOnRemote, rep.PatchBasePublishedRef = verifyCommitPublishedOnRemote(ctx, s.WorkspacePath, s.ExpectedRepoOrigin, liveBranch, fullBase)
+			}
+		} else {
+			rep.PatchDeltaPaths = append([]string(nil), omittedPaths...)
+		}
+	}
 	// P1-1: When omitted files exist AND no complete patch could be uploaded (e.g. >4 MiB patch cap),
 	// verify BOTH:
 	//   1) every omitted working-tree file matches local HEAD byte-for-byte; AND
 	//   2) local HEAD is actually published/reachable on the bound shared remote (read-only, NEVER auto-push!).
-	rep := uploadedArtifactsReport{Artifacts: artifacts}
 	if canUpload && omittedUploadCount > 0 && !patchUploaded {
 		if strings.TrimSpace(liveHead) == "" && s.WorkspacePath != "" {
 			if out, err := gitOutput(ctx, s.WorkspacePath, "rev-parse", "HEAD"); err == nil {

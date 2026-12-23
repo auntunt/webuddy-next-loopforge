@@ -550,12 +550,14 @@ function members(cards: Cards) {
 }
 function Deck({
   name,
+  byInitiator,
   memberMenu,
   cards,
   s,
   onDrop,
 }: {
   name: string;
+  byInitiator?: boolean;
   memberMenu: (event: MouseEvent, id: string) => void;
   cards: Cards;
   s: Studio;
@@ -564,6 +566,7 @@ function Deck({
   const [open, setOpen] = useState(false);
   const runningCount = cards.filter((c) => c.presentation.label === "正在做").length;
   const blockedCount = cards.filter((c) => c.presentation.priority < 3).length;
+  const headingLabel = byInitiator && name !== "团队" ? `${name}发起` : name;
   return (
     <>
       <button
@@ -573,7 +576,7 @@ function Deck({
         onClick={() => setOpen(!open)}
       >
         <b data-wb="monogram">{name[0]}</b>
-        <strong>{name}</strong>
+        <strong>{headingLabel}</strong>
         {runningCount > 0 ? (
           <span data-wb="work-badge" data-work="running">
             <i />
@@ -582,7 +585,7 @@ function Deck({
         ) : blockedCount > 0 ? (
           <span data-wb="work-badge" data-work="blocked">
             <i />
-            待处理 · {blockedCount}
+            {byInitiator ? `${blockedCount} 项待推进` : `待处理 · ${blockedCount}`}
           </span>
         ) : (
           <span data-wb="work-badge" data-work="idle">
@@ -891,6 +894,7 @@ function Stage({
         <section data-wb="canvas-stack" data-tone={tone} data-drag="">
           {s.current ? (
             <Deck
+              byInitiator
               memberMenu={(e, id) => setMenu({ point: menuPoint(e), id })}
               name={name}
               cards={items}
