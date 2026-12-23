@@ -33,7 +33,12 @@ import {
 import type { BackgroundSummary } from '../lib/backgroundState';
 import { hasConfirmedReplyReceipt } from '../lib/backgroundState';
 import { deriveDeskHomeSyncView, hasPartialSectionFailure } from '../lib/deskSync';
-import { aggregateDeskCollabTopics, partitionDeskReviews } from '../lib/deskTopics';
+import {
+  aggregateDeskCollabTopics,
+  deriveDeskLocalToolsVisibility,
+  partitionDeskReviews,
+  resolveDeskDisplayName,
+} from '../lib/deskTopics';
 import { deriveConnectionStatusMatrix, type OnboardingStatus } from '../lib/onboarding';
 import type { StateResponse, RemoteSnapshot, PendingCollabLoop, WorkspaceSessionSync } from '../lib/types';
 import type { CollabTopic } from '../studio/client';
@@ -143,6 +148,8 @@ export function DeskHome(p: HomeProps) {
   const { remote: r, summary: b, state: s, compact } = p;
   const activeSection: UnifiedNavSection = p.activeSection ?? 'desk';
   const [panel, setPanel] = useState<'main' | 'work'>('main');
+  const [localRailExpanded, setLocalRailExpanded] = useState(false);
+  const [localAssistantsExpanded, setLocalAssistantsExpanded] = useState(false);
   const inStudioSection = activeSection !== 'desk';
   const selectNav = (sec: UnifiedNavSection) => {
     setPanel('main');
@@ -172,10 +179,21 @@ export function DeskHome(p: HomeProps) {
     (onboardingVerified || (r?.authOk && !r.user?.isGuest && (r.reachable || p.stale)))
   );
   const team = !!(hasTeamData && (onboardingVerified || (r?.reachable && !p.stale)));
-  const name =
-    (onboardingVerified && (p.onboarding?.user?.chineseName || p.onboarding?.user?.loginName)) ||
-    (hasTeamData && (r?.user?.chineseName || r?.user?.loginName)) ||
-    '';
+  const name = resolveDeskDisplayName({
+    onboardingUser: onboardingVerified ? p.onboarding?.user : null,
+    remoteUser: hasTeamData ? r?.user : null,
+  });
+  const currentUserId =
+    (onboardingVerified ? p.onboarding?.user?.id : undefined) ??
+    (hasTeamData ? r?.user?.id : undefined);
+  const currentUserName =
+    (onboardingVerified ? (p.onboarding?.user?.chineseName || '').trim() : '') ||
+    (hasTeamData ? (r?.user?.chineseName || '').trim() : '') ||
+    undefined;
+  const currentUserLogin =
+    (onboardingVerified ? (p.onboarding?.user?.loginName || '').trim() : '') ||
+    (hasTeamData ? (r?.user?.loginName || '').trim() : '') ||
+    undefined;
   const teamName = connMatrix.teamName;
   const unbound = !!s && !s.tokenConfigured && !hasTeamData;
   const offline = p.checked && !b.reachable;
@@ -187,6 +205,11 @@ export function DeskHome(p: HomeProps) {
   const teamUnavailable = teamMissing && (p.stale || r?.reachable === false || p.onboarding?.code === 'server_unreachable');
   const workspaces = s?.worktrees || [];
   const tools = s?.tools.filter((t) => t.available && t.kind === 'tui' && t.id !== 'shell') || [];
+  const localToolsVis = deriveDeskLocalToolsVisibility({
+    worktreeCount: workspaces.length,
+    hasTeam: hasTeamData,
+    runnerRunning: Boolean(s?.runner?.running),
+  });
   const projectList = onboardingVerified
     ? p.onboarding?.projects || []
     : (hasTeamData && r?.projects) || [];
@@ -203,9 +226,9 @@ export function DeskHome(p: HomeProps) {
           issues: r?.issues || [],
           topics: p.collabTopics || [],
           linkedTopicIds: linked,
-          currentUserId: r?.user?.id,
-          currentUserName: r?.user?.chineseName,
-          currentUserLogin: r?.user?.loginName,
+          currentUserId,
+          currentUserName,
+          currentUserLogin,
         })
       : { myReviews: [], peerReviews: [] };
   const activeCollabTopics =
@@ -214,13 +237,15 @@ export function DeskHome(p: HomeProps) {
           topics: p.collabTopics || [],
           issues: r?.issues || [],
           loops: b.sortedLoops,
-          currentUserId: r?.user?.id,
-          currentUserName: r?.user?.chineseName,
-          currentUserLogin: r?.user?.loginName,
+          currentUserId,
+          currentUserName,
+          currentUserLogin,
         })
       : [];
-  const takeoverCount = activeCollabTopics.filter((t) => t.needsMyTakeover).length;
-  const pending = questions.length + myReviews.length;
+  const pinnedEnvBlocked = activeCollabTopics.filter((t) => t.pinnedAlert && t.isEnvBlocked);
+  const remainingCollabTopics = activeCollabTopics.filter((t) => !(t.pinnedAlert && t.isEnvBlocked));
+  const takeoverCount = remainingCollabTopics.filter((t) => t.needsMyTakeover).length;
+  const pending = pinnedEnvBlocked.length + questions.length + myReviews.length;
   const working = b.activeCount;
   const unlisted = Math.max(0, b.totalCount - b.sortedLoops.length);
   const syncView = deriveDeskHomeSyncView({
@@ -246,15 +271,16 @@ export function DeskHome(p: HomeProps) {
     } else p.openWeb(page);
   };
   const messages = [
+    pinnedEnvBlocked.length ? `有 ${pinnedEnvBlocked.length} 项任务执行环境受阻，需你处理` : '',
     questions.length ? `有 ${questions.length} 个问题待确认` : '',
     myReviews.length ? `${myReviews.length} 份交付待验收` : '',
     takeoverCount ? `${takeoverCount} 项任务等你接手` : '',
     working ? `${working} 项任务在后台执行` : '',
-    !questions.length && !myReviews.length && !takeoverCount && !working && peerReviews.length
+    !pinnedEnvBlocked.length && !questions.length && !myReviews.length && !takeoverCount && !working && peerReviews.length
       ? `${peerReviews.length} 份交付${peerReviews[0].waitLabel}`
       : '',
-    !questions.length && !myReviews.length && !takeoverCount && !working && !peerReviews.length && activeCollabTopics.length
-      ? `${activeCollabTopics.length} 项团队协作进行中`
+    !pinnedEnvBlocked.length && !questions.length && !myReviews.length && !takeoverCount && !working && !peerReviews.length && remainingCollabTopics.length
+      ? `${remainingCollabTopics.length} 项团队协作进行中`
       : '',
   ].filter(Boolean);
   const title = checking
@@ -310,6 +336,37 @@ export function DeskHome(p: HomeProps) {
     </button>
   ));
   const actionRows = [
+    ...pinnedEnvBlocked.map((t) => {
+      const detail = simple([
+        project(t.projectId),
+        t.headline || '执行环境受阻，请修复后重新检查并继续',
+      ]);
+      return (
+        <button
+          key={'eb:' + t.id}
+          className="wb-row wb-row-blocked"
+          data-testid="desk-env-blocked-pin"
+          data-topic-id={t.id}
+          data-topic-state="env_blocked"
+          onClick={() => (p.onOpenTopic ? p.onOpenTopic(t.id) : selectNav('collab'))}
+          title={simple([t.title, t.badge, detail])}
+        >
+          <span className="wb-tile blocked">
+            <CircleAlert />
+          </span>
+          <span className="wb-text">
+            <span className="wb-row-headline">
+              <strong>{t.title}</strong>
+              <span className="wb-phase blocked">{t.badge}</span>
+            </span>
+            <small>{detail}</small>
+          </span>
+          <span className="wb-cta alert">
+            {t.primaryAction || '重新检查并继续'} <ArrowUpRight />
+          </span>
+        </button>
+      );
+    }),
     ...questions.map((l) => {
       const text = l.humanQuestion || l.topicTitle || '查看待确认的问题';
       const detail = simple([
@@ -331,7 +388,7 @@ export function DeskHome(p: HomeProps) {
             <strong>{text}</strong>
             <small>{detail}</small>
           </span>
-          <span className={'wb-cta' + (l === questions[0] && !offline ? ' primary' : '')}>
+          <span className={'wb-cta' + (!pinnedEnvBlocked.length && l === questions[0] && !offline ? ' primary' : '')}>
             {offline ? '看进度' : '去答复'} <ArrowUpRight />
           </span>
         </button>
@@ -352,7 +409,7 @@ export function DeskHome(p: HomeProps) {
           <strong>{i.title || '查看交付'}</strong>
           <small>{simple([project(i.projectId), waitLabel, i.number ? '#' + i.number : ''])}</small>
         </span>
-        <span className={'wb-cta' + (!questions.length && myReviews[0]?.issue === i ? ' primary' : '')}>
+        <span className={'wb-cta' + (!pinnedEnvBlocked.length && !questions.length && myReviews[0]?.issue === i ? ' primary' : '')}>
           查看交付 <ArrowUpRight />
         </span>
       </button>
@@ -443,18 +500,20 @@ export function DeskHome(p: HomeProps) {
             <ArrowRight />
           </span>
         </button>
-        <button className="wb-row" onClick={p.create}>
-          <span className="wb-tile done">
-            <FolderPlus />
-          </span>
-          <span className="wb-text">
-            <strong>让这台电脑执行任务（可选）</strong>
-            <small>仅在需要本机运行代码任务时配置 Git 仓库与本地工作区；发起需求、复核和签收无需配置。</small>
-          </span>
-          <span className="wb-cta">
-            新建工作区 <Plus />
-          </span>
-        </button>
+        {!localToolsVis.collabOnly && (
+          <button className="wb-row" onClick={p.create}>
+            <span className="wb-tile done">
+              <FolderPlus />
+            </span>
+            <span className="wb-text">
+              <strong>让这台电脑执行任务（可选）</strong>
+              <small>仅在需要本机运行代码任务时配置 Git 仓库与本地工作区；发起需求、复核和签收无需配置。</small>
+            </span>
+            <span className="wb-cta">
+              新建工作区 <Plus />
+            </span>
+          </button>
+        )}
       </div>
     </Section>
   );
@@ -514,48 +573,87 @@ export function DeskHome(p: HomeProps) {
                 <BookOpen />
                 团队知识库
               </button>
-              <button className="wb-link" onClick={() => p.local()}>
-                <SquareTerminal />
-                本地终端
-              </button>
-            </nav>
-          </div>
-          <div className="wb-scope">
-            <div className="wb-scopehead">
-              <button
-                className={activeSection === 'desk' && panel === 'work' ? 'active' : ''}
-                onClick={() => {
-                  selectNav('desk');
-                  setPanel('work');
-                }}
-              >
-                本地工作区
-              </button>
-              <button className="wb-icon" title="新建本地工作区" aria-label="新建本地工作区" onClick={p.create}>
-                <Plus size={16} />
-              </button>
-            </div>
-            <div className="wb-folders">
-              {workspaces.map((w) => (
-                <button
-                  className="wb-link"
-                  key={w.id}
-                  onClick={() => p.local(w.id)}
-                  title={simple([w.title, w.branch, w.path])}
-                >
-                  <Folder size={16} />
-                  <span>{w.title || w.branch}</span>
-                  {w.activeSessions > 0 && <i className="wb-live" aria-label="有活动会话" />}
-                </button>
-              ))}
-              {!workspaces.length && (
-                <button className="wb-link wb-invite" onClick={p.create}>
-                  <FolderPlus />
-                  添加工作区
+              {localToolsVis.showLocalTerminalInPrimaryNav && (
+                <button className="wb-link" onClick={() => p.local()}>
+                  <SquareTerminal />
+                  本地终端
                 </button>
               )}
-            </div>
+            </nav>
           </div>
+          {localToolsVis.collapseLocalToolsByDefault ? (
+            <div className="wb-scope wb-scope-collab">
+              <button
+                type="button"
+                className="wb-local-toggle"
+                data-testid="desk-local-tools-toggle"
+                aria-expanded={localRailExpanded}
+                onClick={() => setLocalRailExpanded((v) => !v)}
+              >
+                <span>本地开发工具</span>
+                {localRailExpanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+              </button>
+              {localRailExpanded && (
+                <div className="wb-folders" data-testid="desk-local-tools-panel">
+                  <button className="wb-link" onClick={() => p.local()}>
+                    <SquareTerminal />
+                    本地终端
+                  </button>
+                  <button
+                    className="wb-link"
+                    onClick={() => {
+                      selectNav('desk');
+                      setPanel('work');
+                    }}
+                  >
+                    <Monitor />
+                    本机助手{tools.length ? ` (${tools.length})` : ''}
+                  </button>
+                  <button className="wb-link wb-invite" onClick={p.create}>
+                    <FolderPlus />
+                    添加工作区
+                  </button>
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="wb-scope">
+              <div className="wb-scopehead">
+                <button
+                  className={activeSection === 'desk' && panel === 'work' ? 'active' : ''}
+                  onClick={() => {
+                    selectNav('desk');
+                    setPanel('work');
+                  }}
+                >
+                  本地工作区
+                </button>
+                <button className="wb-icon" title="新建本地工作区" aria-label="新建本地工作区" onClick={p.create}>
+                  <Plus size={16} />
+                </button>
+              </div>
+              <div className="wb-folders">
+                {workspaces.map((w) => (
+                  <button
+                    className="wb-link"
+                    key={w.id}
+                    onClick={() => p.local(w.id)}
+                    title={simple([w.title, w.branch, w.path])}
+                  >
+                    <Folder size={16} />
+                    <span>{w.title || w.branch}</span>
+                    {w.activeSessions > 0 && <i className="wb-live" aria-label="有活动会话" />}
+                  </button>
+                ))}
+                {!workspaces.length && (
+                  <button className="wb-link wb-invite" onClick={p.create}>
+                    <FolderPlus />
+                    添加工作区
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
           <div className="wb-identity">
             <button onClick={p.settings} className="wb-user" title="团队连接与设置">
               <span className="wb-initial">
@@ -688,7 +786,14 @@ export function DeskHome(p: HomeProps) {
                       }}
                     >
                       {[
-                        { key: 'team', pill: connMatrix.team, onClick: p.settings },
+                        {
+                          key: 'team',
+                          pill:
+                            connMatrix.team.state === 'ok' && name
+                              ? { ...connMatrix.team, detail: `当前成员：${name}` }
+                              : connMatrix.team,
+                          onClick: p.settings,
+                        },
                         { key: 'device', pill: connMatrix.device, onClick: offline ? p.refresh : p.settings },
                         {
                           key: 'project',
@@ -784,10 +889,10 @@ export function DeskHome(p: HomeProps) {
                     </div>
                   </Section>
                 )}
-                {activeCollabTopics.length > 0 && (
+                {remainingCollabTopics.length > 0 && (
                   <Section
                     title="团队协作事项"
-                    count={activeCollabTopics.length}
+                    count={remainingCollabTopics.length}
                     more={
                       <button className="wb-more" onClick={() => selectNav('canvas')}>
                         在无限画布查看 <ChevronRight />
@@ -796,34 +901,52 @@ export function DeskHome(p: HomeProps) {
                   >
                     <div className="wb-joblist">
                       <ShowRows limit={4}>
-                        {activeCollabTopics.map((t) => (
-                          <button
-                            key={'ct:' + t.id}
-                            className="wb-row wb-job"
-                            onClick={() => (p.onOpenTopic ? p.onOpenTopic(t.id) : selectNav('collab'))}
-                            title={simple([t.title, project(t.projectId), t.badge])}
-                          >
-                            <span className="wb-micro">
-                              <UsersRound />
-                            </span>
-                            <span className="wb-text">
-                              <strong>{t.title}</strong>
-                              <small>
-                                {simple([
-                                  project(t.projectId),
-                                  t.assigneeName ? `执行 ${t.assigneeName}` : undefined,
-                                  t.reviewerName ? `复核 ${t.reviewerName}` : undefined,
-                                  t.signerName ? `签收 ${t.signerName}` : undefined,
-                                  t.entryCount ? `${t.entryCount} 条讨论` : undefined,
-                                ])}
-                              </small>
-                            </span>
-                            <span className={'wb-phase' + (t.needsMyTakeover ? ' takeover' : '')}>
-                              {t.badge}
-                            </span>
-                            <ChevronRight size={16} />
-                          </button>
-                        ))}
+                        {remainingCollabTopics.map((t) => {
+                          const phaseClass =
+                            'wb-phase' +
+                            (t.tone === 'alert'
+                              ? ' blocked'
+                              : t.tone === 'action' || t.needsMyTakeover
+                                ? ' takeover'
+                                : t.tone === 'review'
+                                  ? ' review'
+                                  : t.tone === 'waiting'
+                                    ? ' pause'
+                                    : '');
+                          const metaLine = t.isEnvBlocked
+                            ? simple([project(t.projectId), '执行环境受阻', t.headline])
+                            : simple([
+                                project(t.projectId),
+                                t.versionLabel,
+                                t.headline,
+                                !t.headline && t.assigneeName ? `执行 ${t.assigneeName}` : undefined,
+                                !t.headline && t.reviewerName ? `复核 ${t.reviewerName}` : undefined,
+                                !t.headline && t.signerName ? `签收 ${t.signerName}` : undefined,
+                                t.entryCount ? `${t.entryCount} 条讨论` : undefined,
+                              ]);
+                          return (
+                            <button
+                              key={'ct:' + t.id}
+                              className="wb-row wb-job"
+                              data-topic-id={t.id}
+                              data-topic-state={t.state || ''}
+                              onClick={() => (p.onOpenTopic ? p.onOpenTopic(t.id) : selectNav('collab'))}
+                              title={simple([t.title, project(t.projectId), t.badge, t.headline])}
+                            >
+                              <span className={'wb-micro' + (t.isEnvBlocked ? ' pause' : '')}>
+                                {t.isEnvBlocked ? <CircleAlert /> : <UsersRound />}
+                              </span>
+                              <span className="wb-text">
+                                <strong>{t.title}</strong>
+                                <small>{metaLine}</small>
+                              </span>
+                              <span className={phaseClass}>
+                                {t.badge}
+                              </span>
+                              <ChevronRight size={16} />
+                            </button>
+                          );
+                        })}
                       </ShowRows>
                     </div>
                   </Section>
@@ -891,12 +1014,40 @@ export function DeskHome(p: HomeProps) {
                       >
                         <div className="wb-joblist">{list.slice(0, 3)}</div>
                       </Section>
+                    ) : localToolsVis.showLocalAssistantsExpandedByDefault ? (
+                      normalTools
                     ) : (
-                      (!team || Boolean(p.onboarding?.localExecutionEnabled) || tools.length > 0) ? normalTools : null
+                      <div className="wb-local-collapse">
+                        <button
+                          type="button"
+                          className="wb-local-collapse-btn"
+                          data-testid="desk-local-assistants-toggle"
+                          aria-expanded={localAssistantsExpanded}
+                          onClick={() => setLocalAssistantsExpanded((v) => !v)}
+                        >
+                          <span>本地开发工具（本机助手 / 本地终端）</span>
+                          {localAssistantsExpanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                        </button>
+                        {localAssistantsExpanded && (
+                          <div className="wb-local-collapse-body" data-testid="desk-local-assistants-panel">
+                            {normalTools}
+                            <div className="wb-local-collapse-actions">
+                              <button type="button" className="wb-more" onClick={() => p.local()}>
+                                <SquareTerminal size={14} />
+                                打开本地终端
+                              </button>
+                              <button type="button" className="wb-more" onClick={p.create}>
+                                <FolderPlus size={14} />
+                                新建本地工作区
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
                     )}
                   </>
                 )}
-                {!offline && team && (Boolean(p.syncedSessions?.length) || Boolean(p.onSyncWorkspaces)) && (
+                {!offline && team && (Boolean(p.syncedSessions?.length) || (!localToolsVis.collabOnly && Boolean(p.onSyncWorkspaces))) && (
                   <Section
                     title="跨设备会话与工作区"
                     count={p.syncedSessions?.length || undefined}

@@ -44,9 +44,61 @@ type CollabTopic struct {
 	UpdatedBy      string    `json:"updatedBy"`
 	CreatedAt      time.Time `json:"createdAt"`
 	UpdatedAt      time.Time `json:"updatedAt"`
-	SourceCount    int64     `json:"sourceCount"`
-	EntryCount     int64     `json:"entryCount"`
-	AuditCount     int64     `json:"auditCount"`
+	SourceCount    int64                   `json:"sourceCount"`
+	EntryCount     int64                   `json:"entryCount"`
+	AuditCount     int64                   `json:"auditCount"`
+	DeliveryStage  string                  `json:"deliveryStage,omitempty"`
+	HasCandidate   bool                    `json:"hasCandidate,omitempty"`
+	WorkSummary    *CollabTopicWorkSummary `json:"workSummary,omitempty"`
+	EnvBlock       *CollabTopicEnvBlock    `json:"envBlock,omitempty"`
+}
+
+// CollabTopicEnvBlock mirrors execution-environment block diagnostics on topic list
+// responses so DeskHome and Companion stay aligned with /topics/:id and /inbox.
+type CollabTopicEnvBlock struct {
+	EventID     string `json:"eventId,omitempty"`
+	RunID       string `json:"runId,omitempty"`
+	Round       int    `json:"round,omitempty"`
+	Attempt     int    `json:"attempt,omitempty"`
+	Reason      string `json:"reason"`
+	ErrorClass  string `json:"errorClass,omitempty"`
+	Summary     string `json:"summary"`
+	Diagnostic  string `json:"diagnostic,omitempty"`
+	DeviceID    string `json:"deviceId,omitempty"`
+	DeviceName  string `json:"deviceName,omitempty"`
+	Tool        string `json:"tool,omitempty"`
+	OwnerUserID int64  `json:"ownerUserId,omitempty"`
+	OwnerName   string `json:"ownerName,omitempty"`
+	Status      string `json:"status"`
+	CanRecheck  bool   `json:"canRecheck,omitempty"`
+	CreatedAt   string `json:"createdAt,omitempty"`
+	ResolvedAt  string `json:"resolvedAt,omitempty"`
+}
+
+// CollabTopicWorkSummary is the compact authoritative collaboration status projected
+// onto GET /api/collab/topics items (and round-tripped through Companion).
+type CollabTopicWorkSummary struct {
+	State           string               `json:"state"`
+	StateLabel      string               `json:"stateLabel,omitempty"`
+	Headline        string               `json:"headline,omitempty"`
+	PrimaryAction   string               `json:"primaryAction,omitempty"`
+	NextActor       string               `json:"nextActor,omitempty"`
+	NextActorUserID int64                `json:"nextActorUserId,omitempty"`
+	AssigneeUserID  int64                `json:"assigneeUserId,omitempty"`
+	AssigneeName    string               `json:"assigneeName,omitempty"`
+	ReviewerUserID  int64                `json:"reviewerUserId,omitempty"`
+	ReviewerName    string               `json:"reviewerName,omitempty"`
+	SignerUserID    int64                `json:"signerUserId,omitempty"`
+	SignerName      string               `json:"signerName,omitempty"`
+	ForMe           bool                 `json:"forMe"`
+	Round           int                  `json:"round,omitempty"`
+	CandidateID     string               `json:"candidateId,omitempty"`
+	VersionLabel    string               `json:"versionLabel,omitempty"`
+	HasCandidate    bool                 `json:"hasCandidate,omitempty"`
+	DeliveryStage   string               `json:"deliveryStage,omitempty"`
+	AllowedActions  []string             `json:"allowedActions,omitempty"`
+	EnvBlock        *CollabTopicEnvBlock `json:"envBlock,omitempty"`
+	ProgressPct     int                  `json:"progressPct,omitempty"`
 }
 
 type CollabSourceBinding struct {

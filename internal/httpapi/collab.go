@@ -195,6 +195,7 @@ func (h *collabHandlers) list(c *gin.Context) {
 		return
 	}
 	topics = h.readableTopics(c, topics)
+	h.enrichTopicListSummaries(c, topics)
 	c.JSON(200, topics)
 }
 func (h *collabHandlers) detail(c *gin.Context) {

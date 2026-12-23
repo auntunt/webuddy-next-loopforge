@@ -1,6 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { aggregateDeskCollabTopics, partitionDeskReviews } from './deskTopics.ts';
+import {
+  aggregateDeskCollabTopics,
+  deriveDeskLocalToolsVisibility,
+  isCollabOnlyDeskMode,
+  partitionDeskReviews,
+  resolveDeskDisplayName,
+} from './deskTopics.ts';
 import { buildCancelLoopGuardFromState } from '../studio/client.ts';
 import { deliverySheet, candidateChip } from '../studio/state/deliverySheet.ts';
 import { taskPresentation } from '../studio/state/taskPresentation.ts';
@@ -1144,4 +1150,398 @@ test('WExam P1/P2 (e7eb69b6 teamself/teamonce/teamcache): stale waiting_review d
   const chip = candidateChip(deliverySheet(pendingRevDetail));
   assert.ok(!chip.includes('可验收'), `P2 REPRODUCED [teamcache candidateChip]: should not say 可验收 while 苏宁 review pending, got ${chip}`);
   assert.ok(chip.includes('苏宁') && chip.includes('复核'), `P2 [teamcache candidateChip]: expected 待 苏宁 复核, got ${chip}`);
+});
+
+test('Item 2 Bug A: env_blocked pins & highlights at top for Linxi (forMe=true) and NEVER displays 复核 · suning on any user', () => {
+  const blockedTopicBase = {
+    id: 'ct_env_blocked_1',
+    projectId: 'proj-wexam',
+    slug: 'trial-notice',
+    title: '统一试考提示，明确不计成绩',
+    status: 'active',
+    docMarkdown: '统一不计成绩提示',
+    assigneeUserId: 4,
+    assigneeName: '林溪',
+    reviewerUserId: 5,
+    reviewerName: '苏宁',
+    signerUserId: 3,
+    signerName: '伊默',
+    executorDeviceId: 'dev-linxi',
+    createdBy: '伊默',
+    entryCount: 2,
+    createdAt: '2026-12-23T08:00:00Z',
+    updatedAt: '2026-12-23T08:05:00Z',
+  };
+  const newerTakeoverTopic = {
+    id: 'ct_newer_takeover',
+    projectId: 'proj-wexam',
+    slug: 'newer',
+    title: '更新的普通待接手需求',
+    status: 'active',
+    docMarkdown: '普通需求',
+    assigneeUserId: 4,
+    assigneeName: '林溪',
+    createdBy: '伊默',
+    entryCount: 1,
+    createdAt: '2026-12-23T09:00:00Z',
+    updatedAt: '2026-12-23T09:30:00Z',
+    workSummary: {
+      state: 'waiting_takeover',
+      stateLabel: '等接手',
+      nextActor: '林溪',
+      nextActorUserId: 4,
+      forMe: true,
+    },
+  };
+
+  // 1. Linxi (executor / device owner): env_blocked MUST pin to index 0 above newer topics with unmistakable alert badge!
+  const linxiTopic = {
+    ...blockedTopicBase,
+    workSummary: {
+      state: 'env_blocked',
+      stateLabel: '执行环境受阻',
+      headline: '执行工具 codex 初始化失败：状态库不可写',
+      primaryAction: '重新检查并继续',
+      nextActor: '林溪',
+      nextActorUserId: 4,
+      forMe: true,
+      envBlock: {
+        reason: 'tool_init_failed',
+        errorClass: 'state_db_unwritable',
+        summary: '执行工具 codex 初始化失败：状态库不可写',
+        diagnostic: 'Read-only file system (os error 30)',
+        ownerUserId: 4,
+        ownerName: '林溪',
+        status: 'open',
+        canRecheck: true,
+      },
+    },
+  };
+  const linxiRows = aggregateDeskCollabTopics({
+    topics: [newerTakeoverTopic, linxiTopic],
+    issues: [],
+    loops: [],
+    currentUserId: 4,
+    currentUserName: '林溪',
+    currentUserLogin: 'linxi',
+  });
+  assert.equal(linxiRows.length, 2);
+  assert.equal(linxiRows[0].id, 'ct_env_blocked_1', 'env_blocked MUST pin above newer normal tasks on Linxi DeskHome');
+  assert.equal(linxiRows[0].pinnedAlert, true);
+  assert.equal(linxiRows[0].isEnvBlocked, true);
+  assert.equal(linxiRows[0].tone, 'alert');
+  assert.equal(linxiRows[0].badge, '执行环境受阻 · 需你处理');
+  assert.equal(linxiRows[0].primaryAction, '重新检查并继续');
+  assert.ok(!linxiRows[0].badge.includes('复核'), 'env_blocked must NEVER display 复核 · suning');
+
+  // 2. Yimo (initiator/signer) & Suning (reviewer): accurate non-technical wait status, NEVER 复核 · suning or technical diagnostics!
+  const nonExecTopic = {
+    ...blockedTopicBase,
+    workSummary: {
+      state: 'env_blocked',
+      stateLabel: '执行环境受阻',
+      headline: '林溪的电脑暂时无法启动任务，等林溪处理',
+      primaryAction: '查看详情',
+      nextActor: '林溪',
+      nextActorUserId: 4,
+      forMe: false,
+      envBlock: {
+        reason: 'tool_init_failed',
+        errorClass: 'state_db_unwritable',
+        summary: '执行工具 codex 初始化失败：状态库不可写',
+        diagnostic: 'Read-only file system (os error 30)',
+        ownerUserId: 4,
+        ownerName: '林溪',
+        status: 'open',
+        canRecheck: false,
+      },
+    },
+  };
+  const yimoRows = aggregateDeskCollabTopics({
+    topics: [nonExecTopic],
+    issues: [],
+    loops: [],
+    currentUserId: 3,
+    currentUserName: '伊默',
+    currentUserLogin: 'yimo',
+  });
+  assert.equal(yimoRows.length, 1);
+  assert.equal(yimoRows[0].pinnedAlert, undefined);
+  assert.equal(yimoRows[0].isEnvBlocked, true);
+  assert.equal(yimoRows[0].badge, '等 林溪 处理');
+  assert.ok(!yimoRows[0].badge.includes('复核') && !yimoRows[0].badge.includes('苏宁'));
+  assert.ok(!(yimoRows[0].headline || '').includes('os error 30'));
+
+  const suningRows = aggregateDeskCollabTopics({
+    topics: [nonExecTopic],
+    issues: [],
+    loops: [],
+    currentUserId: 5,
+    currentUserName: '苏宁',
+    currentUserLogin: 'suning',
+  });
+  assert.equal(suningRows.length, 1);
+  assert.equal(suningRows[0].badge, '等 林溪 处理');
+  assert.equal(suningRows[0].forMe, undefined);
+  assert.ok(!suningRows[0].badge.includes('复核') && !suningRows[0].badge.includes('苏宁'));
+
+  // 3. Even if a stale linked issue is still marked in_review (e.g. V2 rework hit env_blocked after V1),
+  //    partitionDeskReviews skips it and aggregateDeskCollabTopics still surfaces & pins env_blocked for Linxi!
+  const staleReviewIssue = {
+    id: 'iss_v1_env_blk',
+    projectId: 'proj-wexam',
+    number: 9,
+    title: blockedTopicBase.title,
+    status: 'in_review',
+    priority: 'medium',
+    collabTopicId: blockedTopicBase.id,
+    collabSummary: { state: 'env_blocked', forMe: true, nextActor: '林溪' },
+  };
+  const partitioned = partitionDeskReviews({
+    issues: [staleReviewIssue],
+    topics: [linxiTopic],
+    linkedTopicIds: new Set(),
+    currentUserId: 4,
+    currentUserName: '林溪',
+    currentUserLogin: 'linxi',
+  });
+  assert.equal(partitioned.myReviews.length, 0);
+  assert.equal(partitioned.peerReviews.length, 0);
+  const linxiWithStaleIssue = aggregateDeskCollabTopics({
+    topics: [linxiTopic],
+    issues: [staleReviewIssue],
+    loops: [],
+    currentUserId: 4,
+    currentUserName: '林溪',
+    currentUserLogin: 'linxi',
+  });
+  assert.equal(linxiWithStaleIssue.length, 1);
+  assert.equal(linxiWithStaleIssue[0].pinnedAlert, true);
+  assert.equal(linxiWithStaleIssue[0].badge, '执行环境受阻 · 需你处理');
+});
+
+test('Item 2 Bug B: waiting_review & waiting_signoff with empty executorDeviceId NEVER show 待 linxi 接手 or 你来接手', () => {
+  const baseV1Topic = {
+    id: 'ct_v1_no_device',
+    projectId: 'proj-wexam',
+    slug: 'v1-review',
+    title: '成绩导出 CSV 补齐考生编号',
+    status: 'active',
+    docMarkdown: '补齐考生编号',
+    assigneeUserId: 4,
+    assigneeName: 'linxi',
+    reviewerUserId: 5,
+    reviewerName: '苏宁',
+    signerUserId: 3,
+    signerName: '伊默',
+    executorDeviceId: '',
+    activeRunId: '',
+    hasCandidate: true,
+    deliveryStage: 'tech_ready',
+    createdBy: '伊默',
+    entryCount: 3,
+    createdAt: '2026-12-23T08:00:00Z',
+    updatedAt: '2026-12-23T08:15:00Z',
+  };
+
+  // Waiting review: Suning sees 待你复核, Yimo & Linxi see 待 苏宁 复核 (NEVER 待 linxi 接手!)
+  const suningView = aggregateDeskCollabTopics({
+    topics: [
+      {
+        ...baseV1Topic,
+        workSummary: {
+          state: 'waiting_review',
+          stateLabel: '待苏宁复核',
+          headline: 'V1 待你复核',
+          primaryAction: '复核通过',
+          nextActor: '苏宁',
+          nextActorUserId: 5,
+          versionLabel: 'V1',
+          hasCandidate: true,
+          forMe: true,
+        },
+      },
+    ],
+    issues: [],
+    loops: [],
+    currentUserId: 5,
+    currentUserName: '苏宁',
+    currentUserLogin: 'suning',
+  });
+  assert.equal(suningView[0].badge, '待你复核');
+  assert.equal(suningView[0].needsMyTakeover, undefined);
+  assert.equal(suningView[0].tone, 'review');
+
+  const yimoView = aggregateDeskCollabTopics({
+    topics: [
+      {
+        ...baseV1Topic,
+        workSummary: {
+          state: 'waiting_review',
+          stateLabel: '待苏宁复核',
+          headline: '等 苏宁 复核 V1',
+          nextActor: '苏宁',
+          nextActorUserId: 5,
+          versionLabel: 'V1',
+          hasCandidate: true,
+          forMe: false,
+        },
+      },
+    ],
+    issues: [],
+    loops: [],
+    currentUserId: 3,
+    currentUserName: '伊默',
+    currentUserLogin: 'yimo',
+  });
+  assert.equal(yimoView[0].badge, '待 苏宁 复核');
+  assert.equal(yimoView[0].needsMyTakeover, undefined);
+  assert.ok(!yimoView[0].badge.includes('接手'));
+
+  const linxiView = aggregateDeskCollabTopics({
+    topics: [
+      {
+        ...baseV1Topic,
+        workSummary: {
+          state: 'waiting_review',
+          stateLabel: '待苏宁复核',
+          headline: '等 苏宁 复核 V1',
+          nextActor: '苏宁',
+          nextActorUserId: 5,
+          versionLabel: 'V1',
+          hasCandidate: true,
+          forMe: false,
+        },
+      },
+    ],
+    issues: [],
+    loops: [],
+    currentUserId: 4,
+    currentUserName: '林溪',
+    currentUserLogin: 'linxi',
+  });
+  assert.equal(linxiView[0].badge, '待 苏宁 复核');
+  assert.equal(linxiView[0].needsMyTakeover, undefined);
+  assert.ok(!linxiView[0].badge.includes('接手'));
+
+  // Waiting signoff: Yimo sees 待你签收, Linxi sees 待 伊默 签收!
+  const yimoSignView = aggregateDeskCollabTopics({
+    topics: [
+      {
+        ...baseV1Topic,
+        workSummary: {
+          state: 'waiting_signoff',
+          stateLabel: '待伊默签收',
+          headline: '苏宁已复核 V1',
+          primaryAction: '签收 V1',
+          nextActor: '伊默',
+          nextActorUserId: 3,
+          versionLabel: 'V1',
+          hasCandidate: true,
+          forMe: true,
+        },
+      },
+    ],
+    issues: [],
+    loops: [],
+    currentUserId: 3,
+    currentUserName: '伊默',
+    currentUserLogin: 'yimo',
+  });
+  assert.equal(yimoSignView[0].badge, '待你签收');
+  assert.equal(yimoSignView[0].needsMyTakeover, undefined);
+
+  const linxiSignView = aggregateDeskCollabTopics({
+    topics: [
+      {
+        ...baseV1Topic,
+        workSummary: {
+          state: 'waiting_signoff',
+          stateLabel: '待伊默签收',
+          headline: '苏宁已复核 V1',
+          nextActor: '伊默',
+          nextActorUserId: 3,
+          versionLabel: 'V1',
+          hasCandidate: true,
+          forMe: false,
+        },
+      },
+    ],
+    issues: [],
+    loops: [],
+    currentUserId: 4,
+    currentUserName: '林溪',
+    currentUserLogin: 'linxi',
+  });
+  assert.equal(linxiSignView[0].badge, '待 伊默 签收');
+  assert.equal(linxiSignView[0].needsMyTakeover, undefined);
+
+  // Even without workSummary, hasCandidate=true MUST suppress heuristic "待 linxi 接手"!
+  const candidateOnlyFallback = aggregateDeskCollabTopics({
+    topics: [baseV1Topic],
+    issues: [],
+    loops: [],
+    currentUserId: 3,
+    currentUserName: '伊默',
+    currentUserLogin: 'yimo',
+  });
+  assert.equal(candidateOnlyFallback[0].badge, '待 苏宁 复核');
+  assert.equal(candidateOnlyFallback[0].needsMyTakeover, undefined);
+});
+
+test('Item 4②: collab-only mode collapses 本机助手 & 本地终端 by default and prefers chineseName over loginName', () => {
+  // Collab-only members (Yimo & Suning: connected to team, 0 worktrees, runner off)
+  assert.equal(isCollabOnlyDeskMode({ worktreeCount: 0, hasTeam: true, runnerRunning: false }), true);
+  const collabVis = deriveDeskLocalToolsVisibility({ worktreeCount: 0, hasTeam: true, runnerRunning: false });
+  assert.deepEqual(collabVis, {
+    collabOnly: true,
+    collapseLocalToolsByDefault: true,
+    showLocalTerminalInPrimaryNav: false,
+    showLocalAssistantsExpandedByDefault: false,
+  });
+
+  // Executor with local worktree bound (Linxi): local tools remain directly visible
+  assert.equal(isCollabOnlyDeskMode({ worktreeCount: 1, hasTeam: true, runnerRunning: false }), false);
+  const devVis = deriveDeskLocalToolsVisibility({ worktreeCount: 1, hasTeam: true, runnerRunning: false });
+  assert.deepEqual(devVis, {
+    collabOnly: false,
+    collapseLocalToolsByDefault: false,
+    showLocalTerminalInPrimaryNav: true,
+    showLocalAssistantsExpandedByDefault: true,
+  });
+
+  // Unbound local-only mode: keep local tools visible
+  assert.equal(isCollabOnlyDeskMode({ worktreeCount: 0, hasTeam: false, runnerRunning: false }), false);
+
+  // Display name preference: always prefer chineseName over loginName across onboarding & remote
+  assert.equal(
+    resolveDeskDisplayName({
+      onboardingUser: { loginName: 'yimo', chineseName: '伊默' },
+      remoteUser: { loginName: 'yimo', chineseName: '' },
+    }),
+    '伊默',
+  );
+  assert.equal(
+    resolveDeskDisplayName({
+      onboardingUser: { loginName: 'yimo', chineseName: '   ' },
+      remoteUser: { loginName: 'yimo', chineseName: '伊默' },
+    }),
+    '伊默',
+    'must check remoteUser.chineseName before falling back to onboardingUser.loginName',
+  );
+  assert.equal(
+    resolveDeskDisplayName({
+      onboardingUser: { loginName: 'suning', chineseName: '' },
+      remoteUser: { loginName: 'suning', chineseName: '' },
+    }),
+    'suning',
+    'falls back to loginName when chineseName is empty',
+  );
+  assert.equal(
+    resolveDeskDisplayName({
+      onboardingUser: { loginName: 'guest', chineseName: '访客', isGuest: true },
+      remoteUser: { loginName: 'linxi', chineseName: '林溪' },
+    }),
+    '林溪',
+  );
 });

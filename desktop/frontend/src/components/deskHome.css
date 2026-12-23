@@ -821,3 +821,106 @@
   background: var(--soft);
   box-shadow: none;
 }
+
+.wb-row-blocked {
+  background: color-mix(in srgb, var(--honey) 58%, var(--chip));
+}
+.wb-row-blocked:hover {
+  background: color-mix(in srgb, var(--honey) 80%, var(--chip));
+}
+.wb-row-headline {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.wb-tile.blocked {
+  background: #fde8e8;
+  color: #c4322a;
+}
+.dark .wb-tile.blocked {
+  background: #422024;
+  color: #ff9a95;
+}
+.wb-phase.blocked {
+  color: #b42318;
+  background: #fde8e8;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-weight: 620;
+  max-width: none;
+}
+.dark .wb-phase.blocked {
+  color: #ffb4ae;
+  background: #4a2125;
+}
+.wb-phase.review {
+  color: var(--green);
+  background: var(--mint);
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-weight: 600;
+}
+.wb-desk .wb-cta.alert {
+  background: #c4322a;
+  color: #fff;
+  border-color: #9e221b;
+  box-shadow: 0 2px 4px #c4322a2e;
+}
+.wb-row:hover .wb-cta.alert {
+  background: #a9261f;
+  color: #fff;
+  border-color: #8b1c16;
+}
+.wb-scope-collab {
+  justify-content: flex-start;
+  padding-top: 12px;
+}
+.wb-desk .wb-local-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  padding: 6px 12px;
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 540;
+  color: var(--soft);
+}
+.wb-desk .wb-local-toggle:hover {
+  background: var(--hair);
+  color: var(--ink);
+}
+.wb-local-collapse {
+  margin-top: 22px;
+  border-top: 1px solid var(--rule);
+  padding-top: 12px;
+}
+.wb-desk .wb-local-collapse-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--soft);
+  padding: 4px 2px;
+}
+.wb-desk .wb-local-collapse-btn:hover {
+  color: var(--accent);
+}
+.wb-local-collapse-body {
+  margin-top: 6px;
+}
+.wb-local-collapse-body .wb-block {
+  margin-top: 10px;
+}
+.wb-local-collapse-actions {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin-top: 10px;
+}
+.wb-local-collapse-actions .wb-more {
+  margin-left: 0;
+  gap: 6px;
+}
