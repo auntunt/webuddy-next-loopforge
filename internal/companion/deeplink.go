@@ -15,7 +15,8 @@ import (
 // DeepLinkAction represents a parsed webuddy:// URL command.
 type DeepLinkAction struct {
 	Raw        string `json:"raw"`
-	Action     string `json:"action"` // eject | open | wake
+	Action     string `json:"action"` // eject | open | wake | topic | pair
+	TopicID    string `json:"topicId,omitempty"`
 	TicketID   string `json:"ticketId,omitempty"`
 	ProjectID  string `json:"projectId,omitempty"`
 	ReviewID   string `json:"reviewId,omitempty"`
@@ -31,15 +32,47 @@ type DeepLinkAction struct {
 	Prompt     string `json:"prompt,omitempty"`
 	Path       string `json:"path,omitempty"`
 	Terminal   bool   `json:"terminal,omitempty"`
+	ReadOnly   bool   `json:"readOnly,omitempty"`
+	LoginName  string `json:"loginName,omitempty"`
+	HasCode    bool   `json:"hasCode,omitempty"`
+	// Code is intentionally excluded from JSON so short-lived pairing/invite codes are never logged or emitted to UI state.
+	Code string `json:"-"`
 }
 
 // DeepLinkResult summarizes the outcome of dispatching a webuddy:// action.
 type DeepLinkResult struct {
-	Action       string         `json:"action"`
-	Worktree     *WorktreeEntry `json:"worktree,omitempty"`
-	WokeTool     string         `json:"wokeTool,omitempty"`
-	ServerSynced bool           `json:"serverSynced,omitempty"`
-	Message      string         `json:"message"`
+	Action          string                  `json:"action"`
+	ReadOnly        bool                    `json:"readOnly,omitempty"`
+	TopicID         string                  `json:"topicId,omitempty"`
+	TopicTitle      string                  `json:"topicTitle,omitempty"`
+	ProjectID       string                  `json:"projectId,omitempty"`
+	ServerURL       string                  `json:"serverUrl,omitempty"`
+	Verified        bool                    `json:"verified,omitempty"`
+	Located         bool                    `json:"located,omitempty"`
+	RequiresPairing bool                    `json:"requiresPairing,omitempty"`
+	Paired          bool                    `json:"paired,omitempty"`
+	User            *UserInfo               `json:"user,omitempty"`
+	Team            *OnboardingTeamInfo     `json:"team,omitempty"`
+	Projects        []OnboardingProjectInfo `json:"projects,omitempty"`
+	Worktree        *WorktreeEntry          `json:"worktree,omitempty"`
+	WokeTool        string                  `json:"wokeTool,omitempty"`
+	ServerSynced    bool                    `json:"serverSynced,omitempty"`
+	Code            string                  `json:"code,omitempty"`
+	Message         string                  `json:"message"`
+}
+
+func hasForbiddenLongLivedCredentialParam(q url.Values) bool {
+	for k, vals := range q {
+		switch strings.ToLower(strings.TrimSpace(k)) {
+		case "token", "apitoken", "api_token", "sessiontoken", "session_token", "password", "secret":
+			for _, v := range vals {
+				if strings.TrimSpace(v) != "" {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // ParseDeepLink parses and validates a webuddy:// URL.
@@ -51,23 +84,65 @@ func ParseDeepLink(rawURL string) (*DeepLinkAction, error) {
 	if !strings.EqualFold(u.Scheme, "webuddy") {
 		return nil, fmt.Errorf("unsupported URL scheme %q (expected webuddy://)", u.Scheme)
 	}
+	q := u.Query()
+	if hasForbiddenLongLivedCredentialParam(q) {
+		return nil, &OnboardingError{
+			Status: http.StatusBadRequest,
+			Code:   "credential_in_url_forbidden",
+			Msg:    "禁止在 webuddy:// 链接中传递长期凭据，请使用短期一次性邀请码或配对码",
+		}
+	}
+
 	action := strings.ToLower(strings.TrimSpace(u.Host))
-	if action == "" {
-		action = strings.ToLower(strings.Trim(strings.TrimSpace(u.Path), "/"))
+	pathRest := strings.Trim(strings.TrimSpace(u.Path), "/")
+	if action == "" && pathRest != "" {
+		if head, tail, ok := strings.Cut(pathRest, "/"); ok {
+			action = strings.ToLower(strings.TrimSpace(head))
+			pathRest = strings.TrimSpace(tail)
+		} else {
+			action = strings.ToLower(pathRest)
+			pathRest = ""
+		}
 	}
 	switch action {
 	case "eject", "open", "wake":
+	case "topic", "locate":
+		action = "topic"
+	case "pair", "join":
+		action = "pair"
 	default:
 		return nil, fmt.Errorf("unsupported webuddy:// action %q", action)
 	}
 
-	q := u.Query()
 	lineNum, _ := strconv.Atoi(strings.TrimSpace(q.Get("line")))
 	termFlag := strings.EqualFold(strings.TrimSpace(q.Get("terminal")), "true") || strings.TrimSpace(q.Get("terminal")) == "1"
 
+	topicID := strings.TrimSpace(firstNonEmptyStr(q.Get("topicId"), q.Get("topic")))
+	if action == "topic" && topicID == "" && pathRest != "" && !strings.Contains(pathRest, "/") {
+		topicID = pathRest
+	}
+	code := strings.TrimSpace(firstNonEmptyStr(q.Get("code"), q.Get("pairCode"), q.Get("inviteCode")))
+	serverURL := strings.TrimRight(strings.TrimSpace(firstNonEmptyStr(q.Get("server"), q.Get("serverUrl"))), "/")
+
+	if action == "topic" && topicID == "" {
+		return nil, &OnboardingError{
+			Status: http.StatusBadRequest,
+			Code:   "topic_id_required",
+			Msg:    "只读议题链接缺少 topicId",
+		}
+	}
+	if action == "pair" && code == "" {
+		return nil, &OnboardingError{
+			Status: http.StatusBadRequest,
+			Code:   "invite_code_required",
+			Msg:    "配对回连链接缺少一次性配对码",
+		}
+	}
+
 	return &DeepLinkAction{
-		Raw:        rawURL,
+		Raw:        SanitizeDeepLinkURL(rawURL),
 		Action:     action,
+		TopicID:    topicID,
 		TicketID:   strings.TrimSpace(q.Get("ticketId")),
 		ProjectID:  strings.TrimSpace(q.Get("projectId")),
 		ReviewID:   strings.TrimSpace(q.Get("reviewId")),
@@ -76,13 +151,17 @@ func ParseDeepLink(rawURL string) (*DeepLinkAction, error) {
 		BaseBranch: strings.TrimSpace(q.Get("baseBranch")),
 		RepoURL:    firstNonEmptyStr(q.Get("repoCloneUrl"), q.Get("repo")),
 		RepoPath:   strings.TrimSpace(q.Get("repoPath")),
-		ServerURL:  strings.TrimRight(strings.TrimSpace(q.Get("server")), "/"),
+		ServerURL:  serverURL,
 		Tool:       firstNonEmptyStr(q.Get("tool"), q.Get("app")),
 		File:       strings.TrimSpace(q.Get("file")),
 		Line:       lineNum,
 		Prompt:     strings.TrimSpace(q.Get("prompt")),
 		Path:       firstNonEmptyStr(q.Get("path"), q.Get("worktree")),
 		Terminal:   termFlag,
+		ReadOnly:   action == "topic" || action == "pair",
+		LoginName:  strings.TrimSpace(q.Get("loginName")),
+		HasCode:    code != "",
+		Code:       code,
 	}, nil
 }
 
@@ -102,6 +181,47 @@ func DispatchDeepLink(ctx context.Context, svc *Service, rawURL string, tryDaemo
 	}
 
 	switch act.Action {
+	case "topic":
+		// Strictly read-only: verifies auth and project membership, never creates worktrees,
+		// never spawns PTYs, never dispatches commands, and never starts a model.
+		return VerifyReadOnlyTopicAccess(ctx, svc, act.TopicID, act.ProjectID, act.ServerURL)
+
+	case "pair":
+		// Strictly pairing callback: exchanges short-lived single-use code, reads back verified
+		// user + team + accessible projects, and optionally verifies an accompanying read-only topicId.
+		joinRes, jErr := JoinWithInviteCode(ctx, svc, OnboardingJoinRequest{
+			ServerURL:  act.ServerURL,
+			InviteCode: act.Code,
+			LoginName:  act.LoginName,
+		})
+		if jErr != nil {
+			return nil, jErr
+		}
+		res := &DeepLinkResult{
+			Action:    "pair",
+			ReadOnly:  true,
+			Paired:    true,
+			ServerURL: joinRes.ServerURL,
+			User:      joinRes.User,
+			Team:      joinRes.Team,
+			Projects:  joinRes.Projects,
+			TopicID:   firstNonEmptyStr(act.TopicID, joinRes.TopicID),
+			ProjectID: firstNonEmptyStr(act.ProjectID, joinRes.ProjectID),
+			Message: fmt.Sprintf("已加入团队「%s」（%s）",
+				firstNonEmptyStr(joinRes.Team.Name, joinRes.Team.ID),
+				firstNonEmptyStr(joinRes.User.ChineseName, joinRes.User.LoginName),
+			),
+		}
+		if res.TopicID != "" {
+			if topicCheck, tErr := VerifyReadOnlyTopicAccess(ctx, svc, res.TopicID, res.ProjectID, ""); tErr == nil && topicCheck != nil && topicCheck.Verified {
+				res.Verified = true
+				res.TopicID = topicCheck.TopicID
+				res.TopicTitle = topicCheck.TopicTitle
+				res.ProjectID = topicCheck.ProjectID
+			}
+		}
+		return res, nil
+
 	case "open":
 		target := act.Path
 		if target == "" {

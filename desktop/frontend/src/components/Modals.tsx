@@ -1,9 +1,15 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { FolderOpen, Link2 } from 'lucide-react';
+import { FolderOpen, Link2, ShieldCheck, AlertCircle, LogOut } from 'lucide-react';
 import { pickRepoFolder } from '../lib/api';
 import { waitingLoopOwnerHint, type BackgroundSummary } from '../lib/backgroundState';
 import { resolveTaskModalPresentation } from '../lib/deskSync';
 import { inferUniqueAuthorizedProject } from '../lib/kbSelection';
+import {
+  formatOnboardingError,
+  validateOnboardingSubmission,
+  type OnboardingJoinResult,
+  type OnboardingStatus,
+} from '../lib/onboarding';
 import type { BridgeStatus, ConfigView, PendingCollabLoop, RemoteSnapshot } from '../lib/types';
 
 interface NewWorktreeModalProps {
@@ -126,87 +132,398 @@ export function NewWorktreeModal({ open, repoPaths, remote, onClose, onCreate }:
 interface SettingsModalProps {
   open: boolean;
   config: ConfigView | null;
+  tokenConfigured?: boolean;
+  onboarding?: OnboardingStatus | null;
+  initialError?: string;
+  pendingTopicNotice?: string;
   onClose: () => void;
-  onSave: (body: Record<string, unknown>) => void;
+  onSave: (body: Record<string, unknown>) => Promise<void> | void;
+  onJoinInvite?: (req: { serverUrl: string; inviteCode: string; loginName?: string }) => Promise<OnboardingJoinResult | void>;
+  onDisconnect?: () => Promise<void> | void;
   onInstallProtocol: () => void;
 }
 
-export function SettingsModal({ open, config, onClose, onSave, onInstallProtocol }: SettingsModalProps) {
+export function SettingsModal({
+  open,
+  config,
+  tokenConfigured,
+  onboarding,
+  initialError,
+  pendingTopicNotice,
+  onClose,
+  onSave,
+  onJoinInvite,
+  onDisconnect,
+  onInstallProtocol,
+}: SettingsModalProps) {
   const [serverUrl, setServerUrl] = useState('');
+  const [inviteCode, setInviteCode] = useState('');
   const [apiToken, setApiToken] = useState('');
   const [wtRoot, setWtRoot] = useState('');
   const [repoPaths, setRepoPaths] = useState('{}');
   const [runnerToken, setRunnerToken] = useState('');
+  const [errorMsg, setErrorMsg] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  const hasExistingSession = Boolean(tokenConfigured || onboarding?.tokenConfigured);
+  const verifiedConnected = Boolean(onboarding?.teamConnected && onboarding?.user && !onboarding.user.isGuest);
 
   const wasOpenRef = useRef(false);
   useLayoutEffect(() => {
     const opening = open && !wasOpenRef.current;
     wasOpenRef.current = open;
     if (opening) {
-      setServerUrl(config?.serverUrl || '');
+      setServerUrl(config?.serverUrl || onboarding?.serverUrl || '');
+      setInviteCode('');
       setApiToken('');
       setWtRoot(config?.worktreeRoot || '');
       setRepoPaths(JSON.stringify(config?.repoPaths || {}, null, 2));
       setRunnerToken('');
+      setErrorMsg(initialError || '');
+      setBusy(false);
     }
-  }, [open, config]);
+  }, [open, config, onboarding?.serverUrl, initialError]);
+
+  useEffect(() => {
+    if (open && initialError) {
+      setErrorMsg(initialError);
+    }
+  }, [open, initialError]);
 
   if (!open) return null;
 
+  const handleJoinInvite = async () => {
+    if (busy) return;
+    const check = validateOnboardingSubmission({
+      mode: 'invite',
+      serverUrl,
+      inviteCode,
+      hasExistingSession,
+    });
+    if (!check.ok) {
+      setErrorMsg(check.error || formatOnboardingError(check.code));
+      return;
+    }
+    if (!onJoinInvite) {
+      setErrorMsg('当前版本暂不支持邀请码加入，请联系管理员');
+      return;
+    }
+    setErrorMsg('');
+    setBusy(true);
+    try {
+      await onJoinInvite({
+        serverUrl: check.normalizedServerUrl!,
+        inviteCode: check.normalizedInviteCode!,
+      });
+      setInviteCode('');
+    } catch (e) {
+      const err = e as { code?: string; message?: string };
+      setErrorMsg(formatOnboardingError(err?.code, err?.message));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSaveAdvancedOrSettings = async () => {
+    if (busy) return;
+    const check = validateOnboardingSubmission({
+      mode: hasExistingSession ? 'settings' : 'token',
+      serverUrl,
+      apiToken,
+      hasExistingSession,
+    });
+    if (!check.ok) {
+      setErrorMsg(check.error || formatOnboardingError(check.code));
+      return;
+    }
+    let parsedRepoPaths: Record<string, string> = {};
+    try {
+      const parsed = JSON.parse(repoPaths || '{}');
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error('仓库本地路径映射必须是 JSON 对象');
+      }
+      parsedRepoPaths = parsed as Record<string, string>;
+    } catch (e) {
+      setErrorMsg(`仓库本地路径映射 JSON 格式有误：${(e as Error).message}`);
+      return;
+    }
+
+    const body: Record<string, unknown> = {
+      serverUrl: check.normalizedServerUrl,
+      worktreeRoot: wtRoot,
+      repoPaths: parsedRepoPaths,
+      requireAuth: !hasExistingSession,
+      verifyAuth: Boolean(apiToken.trim()),
+    };
+    // Preserve existing valid session when left blank on an already-connected client.
+    if (apiToken.trim()) {
+      body.apiToken = apiToken.trim();
+    }
+    if (runnerToken.trim()) {
+      body.runner = { bootstrapToken: runnerToken.trim(), enabled: true };
+    }
+
+    setErrorMsg('');
+    setBusy(true);
+    try {
+      await onSave(body);
+    } catch (e) {
+      const err = e as { code?: string; message?: string };
+      setErrorMsg(formatOnboardingError(err?.code, err?.message));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
-    <div onClick={onClose} className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm">
-      <div onClick={e => e.stopPropagation()} className="max-h-[92vh] w-[480px] max-w-[94vw] overflow-y-auto rounded-xl bg-[var(--popover)] p-6 shadow-[var(--shadow-popover)]">
-        <h3 className="mb-3.5 text-[17px] font-semibold">连接团队</h3>
-        <div className="mb-2.5">
-          <label className="mb-1 block text-[11.5px] text-[var(--muted-foreground)]">团队服务器地址</label>
-          <input value={serverUrl} onChange={e => setServerUrl(e.target.value)} className="h-8 w-full rounded-md border border-[var(--border)] bg-[var(--background)] px-2.5 text-[12.5px] outline-none focus:border-[var(--primary)]" />
-        </div>
-        <div className="mb-2.5">
-          <label className="mb-1 block text-[11.5px] text-[var(--muted-foreground)]">个人访问令牌（已连接时可留空）</label>
-          <input type="password" value={apiToken} onChange={e => setApiToken(e.target.value)} placeholder="在网页版的个人设置中获取 API Token" className="h-8 w-full rounded-md border border-[var(--border)] bg-[var(--background)] px-2.5 text-[12.5px] outline-none focus:border-[var(--primary)]" />
-        </div>
-        <details className="mb-4">
-          <summary className="mb-3 cursor-pointer text-[12px] text-[var(--muted-foreground)]">高级设置 · 工作区、仓库映射和执行器</summary>
-        <div className="mb-2.5">
-          <label className="mb-1 block text-[11.5px] text-[var(--muted-foreground)]">本地工作区根目录</label>
-          <input value={wtRoot} onChange={e => setWtRoot(e.target.value)} className="h-8 w-full rounded-md border border-[var(--border)] bg-[var(--background)] px-2.5 text-[12.5px] outline-none focus:border-[var(--primary)]" />
-        </div>
-        <div className="mb-2.5">
-          <label className="mb-1 block text-[11.5px] text-[var(--muted-foreground)]">仓库本地路径映射 JSON</label>
-          <textarea rows={3} value={repoPaths} onChange={e => setRepoPaths(e.target.value)} className="w-full rounded-md border border-[var(--border)] bg-[var(--background)] p-2 font-mono text-[11.5px] outline-none focus:border-[var(--primary)]" />
-        </div>
-        <div className="mb-4">
-          <label className="mb-1 block text-[11.5px] text-[var(--muted-foreground)]">Runner Bootstrap Token（可选）</label>
-          <input type="password" value={runnerToken} onChange={e => setRunnerToken(e.target.value)} className="h-8 w-full rounded-md border border-[var(--border)] bg-[var(--background)] px-2.5 text-[12.5px] outline-none focus:border-[var(--primary)]" />
+    <div onClick={() => !busy && onClose()} className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm">
+      <div
+        onClick={e => e.stopPropagation()}
+        data-testid="onboarding-modal"
+        className="max-h-[92vh] w-[500px] max-w-[94vw] overflow-y-auto rounded-xl bg-[var(--popover)] p-6 shadow-[var(--shadow-popover)]"
+      >
+        <div className="mb-3">
+          <h3 className="text-[17px] font-semibold">
+            {verifiedConnected ? '团队连接与设备设置' : '加入团队'}
+          </h3>
+          <p className="mt-1 text-[12px] leading-relaxed text-[var(--muted-foreground)]">
+            {verifiedConnected
+              ? '您已加入团队，可直接查看和协作项目。下方「让这台电脑执行任务」仅在需要本机运行代码时选填。'
+              : '输入管理员发放的短期一次性邀请码即可加入团队，无需去网页复制长期 API Token，也无需配置 Git 或 CLI。'}
+          </p>
         </div>
 
-        </details>
-        <div className="flex items-center justify-between">
-          <button onClick={onInstallProtocol} className="flex h-7 items-center gap-1.5 rounded-md border border-[var(--border)] bg-[var(--card)] px-2.5 text-[11.5px] hover:bg-[var(--accent)]">
-            <Link2 className="h-3.5 w-3.5" />
-            <span>注册 webuddy:// 协议</span>
-          </button>
-          <div className="flex gap-2">
-            <button onClick={onClose} className="h-8 rounded-md border border-[var(--border)] bg-[var(--card)] px-3 text-[12px] hover:bg-[var(--accent)]">
+        {pendingTopicNotice && !verifiedConnected && (
+          <div
+            data-testid="pending-topic-banner"
+            className="mb-3 rounded-lg border border-[var(--primary)]/30 bg-[var(--primary)]/10 px-3 py-2 text-[12px] text-[var(--foreground)]"
+          >
+            {pendingTopicNotice}
+          </div>
+        )}
+
+        {verifiedConnected && onboarding?.user && (
+          <div
+            data-testid="onboarding-verified-summary"
+            className="mb-4 rounded-lg border border-emerald-500/30 bg-emerald-500/10 p-3 text-[12px]"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 font-medium text-emerald-700 dark:text-emerald-300">
+                <ShieldCheck className="h-4 w-4" />
+                <span>
+                  {onboarding.user.chineseName || onboarding.user.loginName}
+                  {onboarding.team?.name ? ` · ${onboarding.team.name}` : ''}
+                </span>
+              </div>
+              {onDisconnect && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={async () => {
+                    setBusy(true);
+                    setErrorMsg('');
+                    try {
+                      await onDisconnect();
+                    } catch (e) {
+                      setErrorMsg((e as Error).message || '退出团队连接失败');
+                    } finally {
+                      setBusy(false);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] text-[var(--muted-foreground)] hover:bg-[var(--accent)] hover:text-[var(--foreground)]"
+                >
+                  <LogOut className="h-3 w-3" />
+                  <span>退出团队</span>
+                </button>
+              )}
+            </div>
+            <div className="mt-1.5 flex flex-wrap gap-2 text-[11.5px] text-[var(--muted-foreground)]">
+              <span>团队已连接</span>
+              <span>·</span>
+              <span>{onboarding.localExecutionEnabled ? '本机在线（可本地执行）' : '本机在线（仅协作）'}</span>
+              <span>·</span>
+              <span>
+                可访问项目：
+                {onboarding.projects?.length
+                  ? onboarding.projects.map(p => p.name || p.key || p.id).join('、')
+                  : '暂无'}
+                {onboarding.runnableProjectCount > 0 ? `（${onboarding.runnableProjectCount} 个可接单）` : ''}
+              </span>
+            </div>
+          </div>
+        )}
+
+        {errorMsg && (
+          <div
+            role="alert"
+            data-testid="onboarding-error"
+            className="mb-3 flex items-start gap-2 rounded-lg border border-red-500/35 bg-red-500/10 px-3 py-2 text-[12px] text-red-700 dark:text-red-300"
+          >
+            <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            <span>{errorMsg}</span>
+          </div>
+        )}
+
+        <form
+          onSubmit={e => {
+            e.preventDefault();
+            if (!verifiedConnected || inviteCode.trim()) {
+              void handleJoinInvite();
+            } else {
+              void handleSaveAdvancedOrSettings();
+            }
+          }}
+        >
+          <div className="mb-2.5">
+            <label className="mb-1 block text-[11.5px] font-medium text-[var(--muted-foreground)]">团队服务器地址</label>
+            <input
+              data-testid="onboarding-server-url"
+              value={serverUrl}
+              disabled={busy}
+              onChange={e => {
+                setServerUrl(e.target.value);
+                if (errorMsg) setErrorMsg('');
+              }}
+              placeholder="http://127.0.0.1:8080 或 https://buddy.example.com"
+              className="h-8 w-full rounded-md border border-[var(--border)] bg-[var(--background)] px-2.5 text-[12.5px] outline-none focus:border-[var(--primary)]"
+            />
+          </div>
+
+          <div className="mb-3.5">
+            <label className="mb-1 block text-[11.5px] font-medium text-[var(--muted-foreground)]">
+              {verifiedConnected ? '使用新短期邀请码切换/重连（留空保留当前有效会话）' : '短期一次性邀请码'}
+            </label>
+            <input
+              data-testid="onboarding-invite-code"
+              type="text"
+              autoFocus={!verifiedConnected}
+              autoComplete="off"
+              spellCheck={false}
+              disabled={busy}
+              value={inviteCode}
+              onChange={e => {
+                setInviteCode(e.target.value);
+                if (errorMsg) setErrorMsg('');
+              }}
+              placeholder="例如 WB-XXXX-XXXX-XXXX（由管理员发放，单次有效）"
+              className="h-9 w-full rounded-md border border-[var(--border)] bg-[var(--background)] px-2.5 font-mono text-[13px] tracking-wide outline-none focus:border-[var(--primary)]"
+            />
+          </div>
+
+          <div className="mb-4 flex items-center justify-end gap-2">
+            <button
+              type="button"
+              disabled={busy}
+              onClick={onClose}
+              className="h-8 rounded-md border border-[var(--border)] bg-[var(--card)] px-3 text-[12px] hover:bg-[var(--accent)]"
+            >
               取消
             </button>
-            <button
-              onClick={() => {
-                const body: Record<string, unknown> = {
-                  serverUrl,
-                  worktreeRoot: wtRoot,
-                  repoPaths: JSON.parse(repoPaths || '{}'),
-                };
-                if (apiToken.trim()) body.apiToken = apiToken.trim();
-                if (runnerToken.trim()) body.runner = { bootstrapToken: runnerToken.trim(), enabled: true };
-                onSave(body);
+            {!verifiedConnected ? (
+              <button
+                type="submit"
+                disabled={busy}
+                data-testid="onboarding-join-submit"
+                className="h-8 rounded-md border border-[var(--primary)] bg-[var(--primary)] px-3.5 text-[12px] font-medium text-[var(--primary-foreground)] hover:brightness-110 disabled:opacity-60"
+              >
+                {busy ? '正在验证团队与项目…' : '确认加入'}
+              </button>
+            ) : inviteCode.trim() ? (
+              <button
+                type="submit"
+                disabled={busy}
+                data-testid="onboarding-join-submit"
+                className="h-8 rounded-md border border-[var(--primary)] bg-[var(--primary)] px-3.5 text-[12px] font-medium text-[var(--primary-foreground)] hover:brightness-110 disabled:opacity-60"
+              >
+                {busy ? '正在切换账号…' : '使用邀请码重新加入'}
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={busy}
+                data-testid="onboarding-save-settings"
+                onClick={() => void handleSaveAdvancedOrSettings()}
+                className="h-8 rounded-md border border-[var(--primary)] bg-[var(--primary)] px-3.5 text-[12px] font-medium text-[var(--primary-foreground)] hover:brightness-110 disabled:opacity-60"
+              >
+                {busy ? '正在保存…' : '保存设置'}
+              </button>
+            )}
+          </div>
+        </form>
+
+        <details className="rounded-lg border border-[var(--border)]/70 bg-[var(--background)]/40 p-3">
+          <summary className="cursor-pointer text-[12px] font-medium text-[var(--muted-foreground)]">
+            让这台电脑执行任务（可选） · 本地工作区、仓库映射与高级设置
+          </summary>
+          <p className="mt-2 mb-3 text-[11.5px] leading-relaxed text-[var(--muted-foreground)]">
+            仅发起需求、复核和签收无需填写以下内容；如需让这台电脑本地运行开发任务或使用高级令牌排障，再展开配置。
+          </p>
+          <div className="mb-2.5">
+            <label className="mb-1 block text-[11.5px] text-[var(--muted-foreground)]">本地工作区根目录</label>
+            <input
+              value={wtRoot}
+              disabled={busy}
+              onChange={e => setWtRoot(e.target.value)}
+              className="h-8 w-full rounded-md border border-[var(--border)] bg-[var(--background)] px-2.5 text-[12.5px] outline-none focus:border-[var(--primary)]"
+            />
+          </div>
+          <div className="mb-2.5">
+            <label className="mb-1 block text-[11.5px] text-[var(--muted-foreground)]">仓库本地路径映射 JSON</label>
+            <textarea
+              rows={3}
+              value={repoPaths}
+              disabled={busy}
+              onChange={e => setRepoPaths(e.target.value)}
+              className="w-full rounded-md border border-[var(--border)] bg-[var(--background)] p-2 font-mono text-[11.5px] outline-none focus:border-[var(--primary)]"
+            />
+          </div>
+          <div className="mb-2.5">
+            <label className="mb-1 block text-[11.5px] text-[var(--muted-foreground)]">Runner Bootstrap Token（可选）</label>
+            <input
+              type="password"
+              value={runnerToken}
+              disabled={busy}
+              onChange={e => setRunnerToken(e.target.value)}
+              className="h-8 w-full rounded-md border border-[var(--border)] bg-[var(--background)] px-2.5 text-[12.5px] outline-none focus:border-[var(--primary)]"
+            />
+          </div>
+          <div className="mb-3">
+            <label className="mb-1 block text-[11.5px] text-[var(--muted-foreground)]">
+              {hasExistingSession ? '高级访问令牌（留空将保留当前有效会话）' : '高级访问令牌（仅管理员排障备用，普通入组请使用上方邀请码）'}
+            </label>
+            <input
+              data-testid="onboarding-advanced-token"
+              type="password"
+              value={apiToken}
+              disabled={busy}
+              onChange={e => {
+                setApiToken(e.target.value);
+                if (errorMsg) setErrorMsg('');
               }}
-              className="h-8 rounded-md border border-[var(--primary)] bg-[var(--primary)] px-3 text-[12px] font-medium text-[var(--primary-foreground)] hover:brightness-110"
+              placeholder={hasExistingSession ? '留空则保持当前登录态不变' : '仅高级排障时填写，日常加入请用上方短期邀请码'}
+              className="h-8 w-full rounded-md border border-[var(--border)] bg-[var(--background)] px-2.5 text-[12.5px] outline-none focus:border-[var(--primary)]"
+            />
+          </div>
+          <div className="flex items-center justify-between gap-2 pt-1">
+            <button
+              type="button"
+              onClick={onInstallProtocol}
+              className="flex h-7 items-center gap-1.5 rounded-md border border-[var(--border)] bg-[var(--card)] px-2.5 text-[11.5px] hover:bg-[var(--accent)]"
             >
-              保存
+              <Link2 className="h-3.5 w-3.5" />
+              <span>注册 webuddy:// 协议</span>
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              data-testid="onboarding-save-advanced"
+              onClick={() => void handleSaveAdvancedOrSettings()}
+              className="h-7 rounded-md border border-[var(--border)] bg-[var(--card)] px-3 text-[11.5px] font-medium hover:bg-[var(--accent)] disabled:opacity-60"
+            >
+              {hasExistingSession ? '保存本地执行设置' : '使用高级配置连接'}
             </button>
           </div>
-        </div>
+        </details>
       </div>
     </div>
   );

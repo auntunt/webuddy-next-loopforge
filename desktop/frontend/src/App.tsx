@@ -43,6 +43,16 @@ import {
   type ExpectedSnippetRef,
   type KBScopeState,
 } from './lib/kbSelection';
+import {
+  consumePendingDesktopDeepLinks,
+  createPendingTopicStash,
+  formatOnboardingError,
+  onboardingApi,
+  resolveDeepLinkEvent,
+  type DeepLinkEventPayload,
+  type OnboardingStatus,
+  type PendingTopicTarget,
+} from './lib/onboarding';
 import type { BackendHealth, BridgeStatus, ContextSnippet, ContextStaleStatus, DistillationReport, PTYSessionSummary, PendingCollabLoop, RemoteSnapshot, RiskCheckResult, StateResponse, WorkspaceSessionSync } from './lib/types';
 
 const THEME_KEY = 'wb-companion:theme';
@@ -165,6 +175,16 @@ export default function App() {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [newWtOpen, setNewWtOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsInitialError, setSettingsInitialError] = useState('');
+  const [onboardingStatus, setOnboardingStatus] = useState<OnboardingStatus | null>(null);
+  const onboardingStatusRef = useRef<OnboardingStatus | null>(null);
+  onboardingStatusRef.current = onboardingStatus;
+  const [viewInitialized, setViewInitialized] = useState(false);
+  const viewInitializedRef = useRef(false);
+  viewInitializedRef.current = viewInitialized;
+  const pendingTopicStashRef = useRef(createPendingTopicStash());
+  const [pendingTopicNotice, setPendingTopicNotice] = useState('');
+  const [pendingTopicVersion, setPendingTopicVersion] = useState(0);
   const [manualTasteOpen, setManualTasteOpen] = useState(false);
   const [bridgeStatus, setBridgeStatus] = useState<BridgeStatus | null>(null);
   const [backendHealth, setBackendHealth] = useState<BackendHealth>({ reachable: true });
@@ -416,6 +436,17 @@ export default function App() {
     }
   }, [stateData?.config?.serverUrl]);
 
+  const loadOnboardingStatus = useCallback(async () => {
+    try {
+      const st = await onboardingApi.fetchStatus();
+      onboardingStatusRef.current = st;
+      setOnboardingStatus(st);
+      return st;
+    } catch {
+      return null;
+    }
+  }, []);
+
   const loadState = useCallback(async () => {
     const request = ++stateRequest.current;
     try {
@@ -426,6 +457,10 @@ export default function App() {
       if (request === stateRequest.current) {
         setStateData(s);
         setSelectedWtId(cur => (s.worktrees.some(w => w.id === cur) ? cur : s.worktrees[0]?.id || ''));
+        if (!viewInitializedRef.current) {
+          viewInitializedRef.current = true;
+          setViewInitialized(true);
+        }
       }
       void refreshBridgeStatus();
       return s;
@@ -672,10 +707,11 @@ export default function App() {
   useEffect(() => {
     loadState();
     loadRemote();
+    void loadOnboardingStatus();
     void loadCollabTopics();
     void refreshBridgeStatus();
     void refreshPendingLoops();
-  }, [loadState, loadRemote, loadCollabTopics, refreshBridgeStatus, refreshPendingLoops]);
+  }, [loadState, loadRemote, loadOnboardingStatus, loadCollabTopics, refreshBridgeStatus, refreshPendingLoops]);
 
   useEffect(() => {
     if (paletteOpen) {
@@ -763,16 +799,169 @@ export default function App() {
     }
   }, [activeView, distillReport, loadDistill]);
 
-  // Listen to native Wails deep-link events & keyboard shortcuts
+  const isPairedSession = Boolean(
+    onboardingStatus?.teamConnected ||
+      (stateData?.tokenConfigured && remoteData?.authOk && !remoteData?.user?.isGuest),
+  );
+  const isPairedSessionRef = useRef(isPairedSession);
+  isPairedSessionRef.current = isPairedSession;
+
+  const openVerifiedPendingTopicOnce = useCallback(
+    async (explicitTarget?: PendingTopicTarget | null) => {
+      const target = explicitTarget || pendingTopicStashRef.current.consumeOnce();
+      if (!target?.topicId) return;
+      if (explicitTarget) {
+        pendingTopicStashRef.current.clear();
+      }
+      setPendingTopicNotice('');
+      try {
+        let verifiedTopicId = target.topicId;
+        let topicTitle = target.topicTitle || '';
+        if (!target.verified) {
+          const check = await onboardingApi.verifyReadOnlyTopic({
+            topicId: target.topicId,
+            projectId: target.projectId,
+            serverUrl: target.serverUrl,
+          });
+          if (check.requiresPairing) {
+            pendingTopicStashRef.current.stash(target);
+            setPendingTopicNotice('完成加入后，将自动在应用内只读打开目标议题。');
+            setSettingsOpen(true);
+            return;
+          }
+          if (!check.verified || !check.topicId) {
+            notify(formatOnboardingError(check.code, check.error || '未能校验议题访问权限'), 'err');
+            return;
+          }
+          verifiedTopicId = check.topicId;
+          topicTitle = check.topicTitle || topicTitle;
+        }
+        openInAppTopic(verifiedTopicId);
+        notify(`已在应用内只读打开议题「${topicTitle || verifiedTopicId}」`, 'ok');
+      } catch (e) {
+        const err = e as { code?: string; message?: string };
+        notify(formatOnboardingError(err?.code, err?.message), 'err');
+      }
+    },
+    [notify, openInAppTopic],
+  );
+
+  // When pairing completes and view has initialized, open any stashed read-only topicId ONCE.
   useEffect(() => {
-    const offLink = window.runtime?.EventsOn?.('companion:deeplink', () => {
-      notify('已接收 webuddy:// 唤醒任务并同步工作区', 'ok');
-      loadState();
+    if (!viewInitialized || !isPairedSession) return;
+    if (!pendingTopicStashRef.current.peek()) return;
+    void openVerifiedPendingTopicOnce();
+  }, [viewInitialized, isPairedSession, pendingTopicVersion, openVerifiedPendingTopicOnce]);
+
+  const handleDeepLinkEvent = useCallback(
+    (rawPayload: unknown) => {
+      const payload = (rawPayload && typeof rawPayload === 'object' ? rawPayload : null) as DeepLinkEventPayload | null;
+      const res = resolveDeepLinkEvent(payload, {
+        isPaired: isPairedSessionRef.current,
+        viewReady: viewInitializedRef.current,
+      });
+      switch (res.kind) {
+        case 'locate_topic':
+          if (res.topicId) {
+            pendingTopicStashRef.current.clear();
+            setPendingTopicNotice('');
+            openInAppTopic(res.topicId);
+            if (res.message) notify(res.message, 'ok');
+          }
+          break;
+        case 'stash_topic_for_view_init':
+          if (res.topicId) {
+            pendingTopicStashRef.current.stash({
+              topicId: res.topicId,
+              topicTitle: res.topicTitle,
+              projectId: res.projectId,
+              serverUrl: res.serverUrl,
+              verified: true,
+            });
+            setPendingTopicVersion(v => v + 1);
+          }
+          break;
+        case 'stash_topic_for_pairing':
+          if (res.topicId) {
+            pendingTopicStashRef.current.stash({
+              topicId: res.topicId,
+              projectId: res.projectId,
+              serverUrl: res.serverUrl,
+              verified: false,
+            });
+            setPendingTopicNotice('完成加入后，将自动在应用内只读打开目标议题。');
+            setSettingsInitialError('');
+            setSettingsOpen(true);
+            setPendingTopicVersion(v => v + 1);
+            if (res.message) notify(res.message, 'info');
+          }
+          break;
+        case 'pair_success':
+          setSettingsInitialError('');
+          setSettingsOpen(false);
+          if (res.message) notify(res.message, 'ok');
+          void Promise.all([loadState(), loadRemote(), loadOnboardingStatus(), loadCollabTopics()]).then(() => {
+            if (res.topicId) {
+              if (viewInitializedRef.current && res.verified) {
+                pendingTopicStashRef.current.clear();
+                setPendingTopicNotice('');
+                openInAppTopic(res.topicId);
+                notify(`已在应用内只读打开议题「${res.topicTitle || res.topicId}」`, 'ok');
+              } else {
+                pendingTopicStashRef.current.stash({
+                  topicId: res.topicId,
+                  topicTitle: res.topicTitle,
+                  projectId: res.projectId,
+                  serverUrl: res.serverUrl,
+                  verified: Boolean(res.verified),
+                });
+                setPendingTopicVersion(v => v + 1);
+              }
+            } else if (pendingTopicStashRef.current.peek()) {
+              setPendingTopicVersion(v => v + 1);
+            }
+          });
+          break;
+        case 'pair_error':
+          setSettingsInitialError(res.message || '配对失败，请在当前窗口重试');
+          setSettingsOpen(true);
+          break;
+        case 'topic_error':
+          if (res.message) notify(res.message, 'err');
+          break;
+        case 'legacy_action':
+          if (res.message) notify(res.message, 'ok');
+          if (res.shouldReloadState) void loadState();
+          break;
+        case 'legacy_error':
+          if (res.message) notify(res.message, 'err');
+          break;
+        default:
+          break;
+      }
+    },
+    [loadCollabTopics, loadOnboardingStatus, loadRemote, loadState, notify, openInAppTopic],
+  );
+
+  // Listen to native Wails deep-link events, drain cold-start deep links once, & bind keyboard shortcuts
+  useEffect(() => {
+    const offLink = window.runtime?.EventsOn?.('companion:deeplink', (payload: unknown) => {
+      handleDeepLinkEvent(payload);
     });
     const offToast = window.runtime?.EventsOn?.('companion:toast', (payload: unknown) => {
       const p = payload as { kind?: 'info' | 'ok' | 'err'; message?: string };
       if (p?.message) notify(p.message, p.kind || 'info');
     });
+
+    void consumePendingDesktopDeepLinks()
+      .then(queued => {
+        for (const item of queued) {
+          handleDeepLinkEvent(item);
+        }
+      })
+      .catch(() => {
+        // non-Wails browser dev preview
+      });
 
     const onKey = (ev: KeyboardEvent) => {
       if (!(ev.metaKey || ev.ctrlKey)) return;
@@ -798,7 +987,7 @@ export default function App() {
       offToast?.();
       window.removeEventListener('keydown', onKey);
     };
-  }, [loadState, notify, home, setActiveView]);
+  }, [handleDeepLinkEvent, notify, home, setActiveView]);
 
   const selectSession = (sid: string) => {
     setPreferredSessionId(sid);
@@ -1380,7 +1569,7 @@ export default function App() {
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-[var(--background)] text-[var(--foreground)]">
       {home && <DeskHome
-        state={stateData} remote={remoteData} collabTopics={collabTopics} summary={bgSummary}
+        state={stateData} remote={remoteData} onboarding={onboardingStatus} collabTopics={collabTopics} summary={bgSummary}
         checked={!!backendHealth.lastCheckedAt} stale={remoteStale} refreshing={refreshing}
         syncingDelivery={syncingDelivery}
         dark={dark} compact={sidebarCollapsed}
@@ -1416,7 +1605,7 @@ export default function App() {
         }
         collapse={() => setSidebarCollapsed(c => !c)}
         toggleDark={toggleTheme}
-        refresh={() => {void loadState(); void loadRemote(); void loadCollabTopics(); void refreshPendingLoops(); void loadWorkspaceSessions();}}
+        refresh={() => {void loadState(); void loadRemote(); void loadOnboardingStatus(); void loadCollabTopics(); void refreshPendingLoops(); void loadWorkspaceSessions();}}
         search={() => setPaletteOpen(true)} settings={() => setSettingsOpen(true)}
         create={() => setNewWtOpen(true)}
         local={id => { if (id) setSelectedWtId(id); setActiveView('tui'); }}
@@ -1497,8 +1686,15 @@ export default function App() {
         }}
         onOpenPalette={() => setPaletteOpen(true)}
         onManageLoops={() => void openTaskModal('manage')}
-        onOpenLoopLink={openCollabWeb}
+        onOpenLoopLink={loop => {
+          if (loop?.topicId) openInAppTopic(loop.topicId);
+          else openCollabWeb(loop);
+        }}
         onOpenDelivery={item => {
+          if (item.collabTopicId) {
+            openInAppTopic(item.collabTopicId);
+            return;
+          }
           const url = buildDeliveryURL(stateData?.config?.serverUrl, item);
           if (!url) {
             notify('尚未配置 Webuddy 服务器地址', 'err');
@@ -1870,19 +2066,58 @@ export default function App() {
       <SettingsModal
         open={settingsOpen}
         config={stateData?.config || null}
-        onClose={() => setSettingsOpen(false)}
-        onSave={async body => {
-          try {
-            await companionApi.updateConfig(body);
-            setRemoteData(null);
-            setSettingsOpen(false);
-            notify('配置已保存', 'ok');
-            loadState();
-            loadRemote();
-            loadKB();
-          } catch (e) {
-            notify((e as Error).message, 'err');
+        tokenConfigured={Boolean(stateData?.tokenConfigured)}
+        onboarding={onboardingStatus}
+        initialError={settingsInitialError}
+        pendingTopicNotice={pendingTopicNotice}
+        onClose={() => {
+          setSettingsInitialError('');
+          setSettingsOpen(false);
+        }}
+        onJoinInvite={async ({ serverUrl, inviteCode, loginName }) => {
+          const res = await onboardingApi.joinWithInviteCode({ serverUrl, inviteCode, loginName });
+          setSettingsInitialError('');
+          setOnboardingStatus(res.status);
+          onboardingStatusRef.current = res.status;
+          setRemoteData(null);
+          setSettingsOpen(false);
+          const who = res.user?.chineseName || res.user?.loginName || '';
+          const teamLabel = res.team?.name || res.team?.id || '团队';
+          const projCount = Array.isArray(res.projects) ? res.projects.length : 0;
+          notify(`已加入「${teamLabel}」${who ? `（${who}）` : ''} · 已加载 ${projCount} 个项目`, 'ok');
+          void loadState();
+          void loadRemote();
+          void loadCollabTopics();
+          void loadKB();
+          if (res.topicId) {
+            void openVerifiedPendingTopicOnce({
+              topicId: res.topicId,
+              projectId: res.projectId,
+              serverUrl: res.serverUrl,
+              verified: false,
+            });
+          } else if (pendingTopicStashRef.current.peek()) {
+            void openVerifiedPendingTopicOnce();
           }
+          return res;
+        }}
+        onDisconnect={async () => {
+          await onboardingApi.disconnect();
+          setRemoteData(null);
+          setSettingsInitialError('');
+          await Promise.all([loadState(), loadOnboardingStatus()]);
+          notify('已退出当前团队连接', 'info');
+        }}
+        onSave={async body => {
+          await companionApi.updateConfig(body);
+          setRemoteData(null);
+          setSettingsInitialError('');
+          setSettingsOpen(false);
+          const refreshed = await loadOnboardingStatus();
+          notify(refreshed?.teamConnected ? '设置已保存，团队会话保持有效' : '本地执行设置已保存', 'ok');
+          void loadState();
+          void loadRemote();
+          void loadKB();
         }}
         onInstallProtocol={async () => {
           try {

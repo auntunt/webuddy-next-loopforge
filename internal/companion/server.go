@@ -680,6 +680,74 @@ func NewServer(svc *Service) http.Handler {
 		c.JSON(http.StatusOK, snap)
 	})
 
+	r.GET("/api/onboarding/status", func(c *gin.Context) {
+		c.Header("Cache-Control", "no-store")
+		c.JSON(http.StatusOK, GetOnboardingStatus(c.Request.Context(), svc))
+	})
+
+	r.POST("/api/onboarding/join", func(c *gin.Context) {
+		c.Header("Cache-Control", "no-store")
+		var req OnboardingJoinRequest
+		if err := c.ShouldBindJSON(&req); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"ok": false, "code": "invalid_request", "error": err.Error()})
+			return
+		}
+		res, err := JoinWithInviteCode(c.Request.Context(), svc, req)
+		if err != nil {
+			var oe *OnboardingError
+			if errors.As(err, &oe) {
+				status := oe.Status
+				if status == 0 {
+					status = http.StatusBadRequest
+				}
+				c.JSON(status, gin.H{"ok": false, "code": oe.Code, "error": oe.Msg})
+				return
+			}
+			c.JSON(http.StatusBadRequest, gin.H{"ok": false, "code": "join_failed", "error": err.Error()})
+			return
+		}
+		c.JSON(http.StatusOK, res)
+	})
+
+	r.POST("/api/onboarding/disconnect", func(c *gin.Context) {
+		c.Header("Cache-Control", "no-store")
+		next := svc.Config()
+		next.APIToken = ""
+		if err := svc.UpdateConfig(next); err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"ok": false, "code": "disconnect_failed", "error": err.Error()})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"ok": true, "tokenConfigured": false})
+	})
+
+	r.POST("/api/onboarding/verify-topic", func(c *gin.Context) {
+		c.Header("Cache-Control", "no-store")
+		var req struct {
+			TopicID   string `json:"topicId"`
+			ProjectID string `json:"projectId"`
+			ServerURL string `json:"serverUrl"`
+		}
+		if err := c.ShouldBindJSON(&req); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"ok": false, "code": "invalid_request", "error": err.Error()})
+			return
+		}
+		res, err := VerifyReadOnlyTopicAccess(c.Request.Context(), svc, req.TopicID, req.ProjectID, req.ServerURL)
+		if err != nil {
+			var oe *OnboardingError
+			if errors.As(err, &oe) {
+				status := oe.Status
+				if status == 0 {
+					status = http.StatusBadRequest
+				}
+				c.JSON(status, gin.H{"ok": false, "code": oe.Code, "error": oe.Msg})
+				return
+			}
+			c.JSON(http.StatusBadRequest, gin.H{"ok": false, "code": "verify_failed", "error": err.Error()})
+			return
+		}
+		c.JSON(http.StatusOK, res)
+	})
+
 	r.PUT("/api/config", func(c *gin.Context) {
 		var body struct {
 			GitKBRepoURL    *string           `json:"gitKbRepoUrl"`
@@ -687,6 +755,8 @@ func NewServer(svc *Service) http.Handler {
 			GitKBLocalPath  *string           `json:"gitKbLocalPath"`
 			ServerURL       *string           `json:"serverUrl"`
 			APIToken        *string           `json:"apiToken"`
+			VerifyAuth      *bool             `json:"verifyAuth"`
+			RequireAuth     *bool             `json:"requireAuth"`
 			WorktreeRoot    *string           `json:"worktreeRoot"`
 			DefaultTUI      *string           `json:"defaultTui"`
 			DefaultDesktop  *string           `json:"defaultDesktop"`
@@ -702,7 +772,8 @@ func NewServer(svc *Service) http.Handler {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
-		next := svc.Config()
+		prev := svc.Config()
+		next := prev
 		if body.GitKBRepoURL != nil {
 			next.GitKBRepoURL = strings.TrimSpace(*body.GitKBRepoURL)
 		}
@@ -715,9 +786,36 @@ func NewServer(svc *Service) http.Handler {
 		if body.ServerURL != nil {
 			next.ServerURL = strings.TrimSpace(*body.ServerURL)
 		}
-		if body.APIToken != nil && !strings.Contains(*body.APIToken, "...") && *body.APIToken != "********" {
-			next.APIToken = strings.TrimSpace(*body.APIToken)
+
+		tokenProvided := false
+		if body.APIToken != nil {
+			trimmedTok := strings.TrimSpace(*body.APIToken)
+			if trimmedTok == "" {
+				// P0-1 guard:
+				// - Unconfigured client submitting a blank token MUST be rejected.
+				// - Already connected client submitting blank MUST preserve existing valid session.
+				if !prev.HasAPIToken() {
+					c.JSON(http.StatusBadRequest, gin.H{
+						"ok":    false,
+						"code":  "credential_required",
+						"error": "尚未连接团队，请输入短期邀请码或有效凭证后再连接",
+					})
+					return
+				}
+			} else if !strings.Contains(trimmedTok, "...") && trimmedTok != "********" {
+				next.APIToken = trimmedTok
+				tokenProvided = true
+			}
 		}
+		if (body.RequireAuth != nil && *body.RequireAuth) && !next.HasAPIToken() {
+			c.JSON(http.StatusBadRequest, gin.H{
+				"ok":    false,
+				"code":  "credential_required",
+				"error": "尚未连接团队，请输入短期邀请码或有效凭证后再连接",
+			})
+			return
+		}
+
 		if body.WorktreeRoot != nil && strings.TrimSpace(*body.WorktreeRoot) != "" {
 			next.WorktreeRoot = strings.TrimSpace(*body.WorktreeRoot)
 		}
@@ -748,6 +846,37 @@ func NewServer(svc *Service) http.Handler {
 			}
 			next.Runner.Enabled = body.Runner.Enabled
 		}
+
+		// Validate serverUrl & gitUrl before verifying auth against remote.
+		if err := validateConfig(next); err != nil && !(errors.Is(err, errGitURL) && next.GitKBRepoURL == prev.GitKBRepoURL) {
+			status := http.StatusInternalServerError
+			if errors.Is(err, errServerURL) || errors.Is(err, errGitURL) {
+				status = http.StatusBadRequest
+			}
+			c.JSON(status, gin.H{"ok": false, "code": "invalid_config", "error": err.Error()})
+			return
+		}
+
+		var verification *OnboardingSessionVerification
+		shouldVerify := (body.VerifyAuth != nil && *body.VerifyAuth) || (tokenProvided && (body.VerifyAuth == nil || *body.VerifyAuth))
+		if shouldVerify {
+			ver, vErr := VerifySessionAgainstServer(c.Request.Context(), next.ServerURL, next.APIToken)
+			if vErr != nil {
+				var oe *OnboardingError
+				if errors.As(vErr, &oe) {
+					status := oe.Status
+					if status == 0 {
+						status = http.StatusUnauthorized
+					}
+					c.JSON(status, gin.H{"ok": false, "code": oe.Code, "error": oe.Msg})
+					return
+				}
+				c.JSON(http.StatusUnauthorized, gin.H{"ok": false, "code": "auth_verify_failed", "error": vErr.Error()})
+				return
+			}
+			verification = ver
+		}
+
 		if err := svc.UpdateConfig(next); err != nil {
 			status := http.StatusInternalServerError
 			if errors.Is(err, errServerURL) || errors.Is(err, errGitURL) {
@@ -756,7 +885,18 @@ func NewServer(svc *Service) http.Handler {
 			c.JSON(status, gin.H{"error": err.Error()})
 			return
 		}
-		c.JSON(http.StatusOK, gin.H{"ok": true, "config": svc.Config().Redacted()})
+		resp := gin.H{
+			"ok":              true,
+			"config":          svc.Config().Redacted(),
+			"tokenConfigured": svc.Config().HasAPIToken(),
+		}
+		if verification != nil {
+			resp["verified"] = true
+			resp["user"] = verification.User
+			resp["team"] = verification.Team
+			resp["projects"] = verification.Projects
+		}
+		c.JSON(http.StatusOK, resp)
 	})
 
 	r.POST("/api/worktrees", func(c *gin.Context) {
@@ -943,12 +1083,21 @@ func NewServer(svc *Service) http.Handler {
 			URL string `json:"url"`
 		}
 		if err := c.ShouldBindJSON(&body); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			c.JSON(http.StatusBadRequest, gin.H{"ok": false, "code": "invalid_request", "error": err.Error()})
 			return
 		}
 		res, err := DispatchDeepLink(c.Request.Context(), svc, body.URL, false)
 		if err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			var oe *OnboardingError
+			if errors.As(err, &oe) {
+				status := oe.Status
+				if status == 0 {
+					status = http.StatusBadRequest
+				}
+				c.JSON(status, gin.H{"ok": false, "code": oe.Code, "error": oe.Msg})
+				return
+			}
+			c.JSON(http.StatusBadRequest, gin.H{"ok": false, "code": "deeplink_failed", "error": err.Error()})
 			return
 		}
 		c.JSON(http.StatusOK, res)

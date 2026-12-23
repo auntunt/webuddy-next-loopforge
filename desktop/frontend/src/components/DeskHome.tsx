@@ -34,6 +34,7 @@ import type { BackgroundSummary } from '../lib/backgroundState';
 import { hasConfirmedReplyReceipt } from '../lib/backgroundState';
 import { deriveDeskHomeSyncView, hasPartialSectionFailure } from '../lib/deskSync';
 import { aggregateDeskCollabTopics, partitionDeskReviews } from '../lib/deskTopics';
+import { deriveConnectionStatusMatrix, type OnboardingStatus } from '../lib/onboarding';
 import type { StateResponse, RemoteSnapshot, PendingCollabLoop, WorkspaceSessionSync } from '../lib/types';
 import type { CollabTopic } from '../studio/client';
 
@@ -45,6 +46,7 @@ type Topic = PendingCollabLoop;
 interface HomeProps {
   state: StateResponse | null;
   remote: RemoteSnapshot | null;
+  onboarding?: OnboardingStatus | null;
   collabTopics?: CollabTopic[];
   summary: BackgroundSummary;
   checked: boolean;
@@ -156,20 +158,39 @@ export function DeskHome(p: HomeProps) {
           ? '下午好'
           : '晚上好';
   const localReady = p.checked && b.reachable;
-  const hasTeamData = !!(s && r?.authOk && !r.user?.isGuest && (r.reachable || p.stale));
-  const team = !!(hasTeamData && r?.reachable && !p.stale);
-  const name = (hasTeamData && (r?.user?.chineseName || r?.user?.loginName)) || '';
+  const connMatrix = deriveConnectionStatusMatrix({
+    checked: p.checked,
+    backendReachable: b.reachable,
+    state: s,
+    remote: r,
+    onboarding: p.onboarding ?? null,
+    stale: p.stale,
+  });
+  const onboardingVerified = Boolean(p.onboarding?.teamConnected && p.onboarding?.user && !p.onboarding.user.isGuest);
+  const hasTeamData = !!(
+    s &&
+    (onboardingVerified || (r?.authOk && !r.user?.isGuest && (r.reachable || p.stale)))
+  );
+  const team = !!(hasTeamData && (onboardingVerified || (r?.reachable && !p.stale)));
+  const name =
+    (onboardingVerified && (p.onboarding?.user?.chineseName || p.onboarding?.user?.loginName)) ||
+    (hasTeamData && (r?.user?.chineseName || r?.user?.loginName)) ||
+    '';
+  const teamName = connMatrix.teamName;
   const unbound = !!s && !s.tokenConfigured && !hasTeamData;
   const offline = p.checked && !b.reachable;
   const checking = !p.checked || (!s && !offline);
-  const teamMissing = !checking && !team && !unbound && (!!r || p.stale);
+  const teamMissing = !checking && !team && !unbound && (!!r || !!p.onboarding || p.stale);
   const partialDegraded = Boolean(
     hasTeamData && p.stale && r?.reachable && (hasPartialSectionFailure(r, 'issues') || !!r?.warnings?.length),
   );
-  const teamUnavailable = teamMissing && (p.stale || r?.reachable === false);
+  const teamUnavailable = teamMissing && (p.stale || r?.reachable === false || p.onboarding?.code === 'server_unreachable');
   const workspaces = s?.worktrees || [];
   const tools = s?.tools.filter((t) => t.available && t.kind === 'tui' && t.id !== 'shell') || [];
-  const projects = new Map(((hasTeamData && r?.projects) || []).map((x) => [x.id, x.name || x.key]));
+  const projectList = onboardingVerified
+    ? p.onboarding?.projects || []
+    : (hasTeamData && r?.projects) || [];
+  const projects = new Map(projectList.map((x) => [x.id, x.name || x.key]));
   const project = (id?: string, fallback?: string) => (id && projects.get(id)) || fallback || id || '团队协作';
   const simple = (xs: Array<string | undefined>) => xs.filter(Boolean).join('  ·  ');
   const linked = new Set(b.sortedLoops.map((l) => l.topicId));
@@ -249,7 +270,7 @@ export function DeskHome(p: HomeProps) {
     : offline
       ? b.headline
       : first
-        ? '连接团队接收协作任务，或直接在本机开始工作。'
+        ? '输入短期邀请码加入团队即可开始协作；无需网页令牌、Git 或 CLI。'
         : messages.length
           ? messages.join('，') + '。'
           : syncView.showDeliverySyncing
@@ -261,11 +282,13 @@ export function DeskHome(p: HomeProps) {
                 : team
                   ? r?.warnings?.length
                     ? '部分团队信息暂时无法更新。'
-                    : '暂时没有待处理的任务。'
+                    : connMatrix.projectNames.length
+                      ? `已加入${teamName ? `「${teamName}」` : '团队'}，当前可访问项目：${connMatrix.projectNames.join('、')}。`
+                      : '已加入团队，暂时没有待处理的任务。'
                   : hasTeamData && p.stale
                     ? '团队连接暂不可用，当前显示上次同步记录。'
                     : unbound
-                      ? '本地工作区可用。连接团队后可以同步任务。'
+                      ? '输入短期邀请码即可加入团队并查看项目。'
                       : '本地工作区可用，团队信息暂未同步。';
   const list = workspaces.map((w) => (
     <button key={w.id} title={w.path} onClick={() => p.local(w.id)} className="wb-row wb-work">
@@ -402,7 +425,7 @@ export function DeskHome(p: HomeProps) {
   const quickStart = (
     <Section title={first ? '从这里开始' : '开始工作'}>
       <div className="wb-sheet">
-        <button className="wb-row" onClick={() => action('collaboration')}>
+        <button className="wb-row" data-testid="desk-connect-team-btn" onClick={() => action('collaboration')}>
           <span className="wb-tile">
             <UsersRound />
           </span>
@@ -410,12 +433,12 @@ export function DeskHome(p: HomeProps) {
             <strong>{unbound ? '连接团队' : '发起团队协作'}</strong>
             <small>
               {unbound
-                ? '填写团队地址和个人访问令牌，同步团队任务。'
-                : '在无限画布或协作清单提出需求，和同事一起跟进交付。'}
+                ? '输入管理员发放的短期一次性邀请码即可加入团队，无需网页令牌、Git 或 CLI。'
+                : '在无限画布或协作清单提出需求，直接派给同事或值班设备，和团队一起跟进交付。'}
             </small>
           </span>
           <span className="wb-cta primary">
-            {unbound ? '去连接' : '进入协作'}
+            {unbound ? '输入邀请码' : '进入协作'}
             <ArrowRight />
           </span>
         </button>
@@ -424,11 +447,11 @@ export function DeskHome(p: HomeProps) {
             <FolderPlus />
           </span>
           <span className="wb-text">
-            <strong>新建本地工作区</strong>
-            <small>选择 Git 仓库，为任务准备独立分支。</small>
+            <strong>让这台电脑执行任务（可选）</strong>
+            <small>仅在需要本机运行代码任务时配置 Git 仓库与本地工作区；发起需求、复核和签收无需配置。</small>
           </span>
           <span className="wb-cta">
-            新建 <Plus />
+            新建工作区 <Plus />
           </span>
         </button>
       </div>
@@ -543,9 +566,11 @@ export function DeskHome(p: HomeProps) {
                   {checking
                     ? '正在连接'
                     : team
-                      ? '已连接团队'
+                      ? teamName
+                        ? `已连接 · ${teamName}`
+                        : '已连接团队'
                       : unbound
-                        ? '尚未连接团队'
+                        ? '尚未加入团队'
                         : partialDegraded
                           ? '部分同步受限'
                           : teamUnavailable
@@ -652,6 +677,68 @@ export function DeskHome(p: HomeProps) {
                     </div>
                     <h1 title={title}>{title}</h1>
                     <p>{line}</p>
+                    <div
+                      data-testid="connection-status-strip"
+                      style={{
+                        display: 'flex',
+                        flexWrap: 'wrap',
+                        gap: '8px',
+                        marginTop: '12px',
+                      }}
+                    >
+                      {[
+                        { key: 'team', pill: connMatrix.team, onClick: p.settings },
+                        { key: 'device', pill: connMatrix.device, onClick: offline ? p.refresh : p.settings },
+                        {
+                          key: 'project',
+                          pill: connMatrix.project,
+                          onClick: () => action('collaboration'),
+                        },
+                      ].map(({ key, pill, onClick }) => {
+                        const dotColor =
+                          pill.state === 'ok'
+                            ? 'var(--dot)'
+                            : pill.state === 'warn'
+                              ? 'var(--ochre)'
+                              : pill.state === 'checking'
+                                ? 'var(--accent)'
+                                : 'var(--soft)';
+                        return (
+                          <button
+                            key={key}
+                            type="button"
+                            data-testid={`status-pill-${key}`}
+                            data-state={pill.state}
+                            title={pill.detail}
+                            onClick={onClick}
+                            style={{
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: '6px',
+                              padding: '4px 10px',
+                              borderRadius: '999px',
+                              border: '1px solid var(--hair)',
+                              background: 'var(--chip)',
+                              color: 'var(--copy)',
+                              fontSize: '12px',
+                              lineHeight: '1.3',
+                            }}
+                          >
+                            <span
+                              aria-hidden="true"
+                              style={{
+                                width: '7px',
+                                height: '7px',
+                                borderRadius: '999px',
+                                background: dotColor,
+                                display: 'inline-block',
+                              }}
+                            />
+                            <span>{pill.label}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
                   </div>
                 </div>
                 {offline && (
@@ -804,7 +891,7 @@ export function DeskHome(p: HomeProps) {
                         <div className="wb-joblist">{list.slice(0, 3)}</div>
                       </Section>
                     ) : (
-                      normalTools
+                      (!team || Boolean(p.onboarding?.localExecutionEnabled) || tools.length > 0) ? normalTools : null
                     )}
                   </>
                 )}

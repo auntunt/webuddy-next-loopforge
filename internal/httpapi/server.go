@@ -113,6 +113,7 @@ type Server struct {
 	webuddyEnv      *webuddyEnvHandlers      // webuddy_env.go
 	webuddyAutoTest *webuddyAutoTestHandlers // webuddy_autotest.go
 	webuddyMCPv2    *webuddyMCPv2Handlers    // webuddy_mcp_v2.go
+	onboarding      *collabOnboardingHandlers // collab_onboarding.go
 }
 
 func New(s *repo.Store, e *engine.Engine, syncSvc *tracker.Service, basicUser, basicPass string) *gin.Engine {
@@ -362,6 +363,7 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 		webuddyKB:       &webuddyKBHandlers{deps: d, svc: kbSvc},
 		webuddyEnv:      &webuddyEnvHandlers{deps: d},
 		webuddyAutoTest: &webuddyAutoTestHandlers{deps: d},
+		onboarding:      newCollabOnboardingHandlers(d),
 	}
 	api.webuddyMCPv2 = &webuddyMCPv2Handlers{
 		deps:       d,
@@ -511,6 +513,13 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 	g.GET("/api/auth/tokens", api.tokens.authTokens)
 	g.POST("/api/auth/tokens", api.tokens.authTokens)
 	g.DELETE("/api/auth/tokens/:id", api.tokens.authToken)
+	// --- desktop onboarding & short-lived single-use invite / pairing ---
+	g.POST("/api/onboarding/invites", api.onboarding.createInvite)
+	g.GET("/api/onboarding/invites", api.onboarding.listInvites)
+	g.DELETE("/api/onboarding/invites/:id", api.onboarding.revokeInvite)
+	g.POST("/api/onboarding/pair-codes", api.onboarding.createPairCode)
+	g.POST("/api/onboarding/exchange", api.onboarding.exchangeCode)
+	g.GET("/api/onboarding/session", api.onboarding.getVerifiedSession)
 	g.GET("/api/users", api.users.users)
 	g.GET("/api/platform/admins", api.users.platformAdmins)
 	g.PUT("/api/platform/admins", api.users.platformAdmins)
@@ -1049,6 +1058,8 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 	g.GET("/deploy/webuddy-companion", serveCompanionBinary)
 	g.GET("/deploy/desktop", serveDesktopReleaseIndex)
 	g.GET("/deploy/desktop/:filename", serveDesktopReleaseArtifact)
+	g.GET("/start", api.onboarding.serveStartPage)
+	g.GET("/start.js", api.onboarding.serveStartScript)
 	mcpHandler := mcpserver.New(mcpserver.LocalInvoker{Handler: g}).HTTPHandler()
 	g.Any("/mcp", func(c *gin.Context) {
 		ctx := withConversationSession(c.Request.Context(), c.GetHeader(chatSessionHeader))

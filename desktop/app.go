@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -21,14 +22,16 @@ import (
 
 // App bridges the native Wails desktop window with the supervised webuddy-companion daemon.
 type App struct {
-	mu              sync.Mutex
-	bridgeInitMu    sync.Mutex
-	ctx             context.Context
-	bridgeURL       string
-	daemonCmd       *exec.Cmd
-	ownsDaemon      bool
-	forceStopOnQuit bool
-	pendingDeepLink string
+	mu               sync.Mutex
+	bridgeInitMu     sync.Mutex
+	ctx              context.Context
+	bridgeURL        string
+	daemonCmd        *exec.Cmd
+	ownsDaemon       bool
+	forceStopOnQuit  bool
+	pendingDeepLink  string
+	frontendReady    bool
+	pendingDeepLinks []map[string]any
 }
 
 // SetPendingDeepLink records a webuddy:// URL supplied on process launch (e.g. Windows protocol open).
@@ -68,10 +71,101 @@ func (a *App) startup(ctx context.Context) {
 	}
 	if pending != "" {
 		go func() {
-			time.Sleep(250 * time.Millisecond)
 			_ = a.HandleDeepLink(pending)
 		}()
 	}
+}
+
+// ConsumePendingDeepLinks marks the desktop UI as ready to handle deep links and drains
+// any cold-start webuddy:// events that arrived before frontend listeners mounted.
+func (a *App) ConsumePendingDeepLinks() []map[string]any {
+	a.mu.Lock()
+	a.frontendReady = true
+	queued := a.pendingDeepLinks
+	a.pendingDeepLinks = nil
+	a.mu.Unlock()
+	if queued == nil {
+		return []map[string]any{}
+	}
+	return queued
+}
+
+func (a *App) deliverDeepLinkEvent(payload map[string]any) {
+	if payload == nil {
+		return
+	}
+	sanitized := sanitizeDeepLinkPayload(payload)
+	a.mu.Lock()
+	ready := a.frontendReady
+	ctx := a.ctx
+	if !ready || ctx == nil || ctx.Value("frontend") == nil {
+		a.pendingDeepLinks = append(a.pendingDeepLinks, sanitized)
+		a.mu.Unlock()
+		return
+	}
+	a.mu.Unlock()
+	wailsruntime.EventsEmit(ctx, "companion:deeplink", sanitized)
+}
+
+func sanitizeDeepLinkPayload(in map[string]any) map[string]any {
+	out := make(map[string]any, len(in))
+	for k, v := range in {
+		switch strings.ToLower(strings.TrimSpace(k)) {
+		case "code", "paircode", "invitecode", "token", "apitoken", "sessiontoken", "password", "secret":
+			// Never forward raw secrets/codes in UI event payloads.
+			if strings.EqualFold(k, "code") {
+				// Preserve machine-readable error code values (e.g. invite_expired) while blocking raw WB-/WBP- codes.
+				if s, ok := v.(string); ok {
+					upper := strings.ToUpper(strings.TrimSpace(s))
+					if !strings.HasPrefix(upper, "WB-") && !strings.HasPrefix(upper, "WBP-") {
+						out[k] = s
+					}
+				}
+			}
+			continue
+		default:
+			out[k] = v
+		}
+	}
+	return out
+}
+
+func parseSafeDeepLinkHint(rawURL string) (action, topicID, projectID, serverURL string) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || !strings.EqualFold(u.Scheme, "webuddy") {
+		return "", "", "", ""
+	}
+	action = strings.ToLower(strings.TrimSpace(u.Host))
+	pathRest := strings.Trim(strings.TrimSpace(u.Path), "/")
+	if action == "" && pathRest != "" {
+		if head, tail, ok := strings.Cut(pathRest, "/"); ok {
+			action = strings.ToLower(strings.TrimSpace(head))
+			pathRest = strings.TrimSpace(tail)
+		} else {
+			action = strings.ToLower(pathRest)
+			pathRest = ""
+		}
+	}
+	switch action {
+	case "locate":
+		action = "topic"
+	case "join":
+		action = "pair"
+	}
+	q := u.Query()
+	topicID = strings.TrimSpace(q.Get("topicId"))
+	if topicID == "" {
+		topicID = strings.TrimSpace(q.Get("topic"))
+	}
+	if action == "topic" && topicID == "" && pathRest != "" && !strings.Contains(pathRest, "/") {
+		topicID = pathRest
+	}
+	projectID = strings.TrimSpace(q.Get("projectId"))
+	serverURL = strings.TrimRight(strings.TrimSpace(q.Get("server")), "/")
+	if serverURL == "" {
+		serverURL = strings.TrimRight(strings.TrimSpace(q.Get("serverUrl")), "/")
+	}
+	return action, topicID, projectID, serverURL
 }
 
 // BridgeStatus describes the local Companion connection, daemon ownership, and task counts.
@@ -414,46 +508,68 @@ func (a *App) OpenExternalURL(raw string) {
 
 // HandleDeepLink processes an incoming webuddy:// URL delivered to the native desktop app.
 func (a *App) HandleDeepLink(rawURL string) error {
+	actionHint, topicHint, projectHint, serverHint := parseSafeDeepLinkHint(rawURL)
 	if err := a.ensureBridge(); err != nil {
+		a.deliverDeepLinkEvent(map[string]any{
+			"ok":        false,
+			"action":    actionHint,
+			"topicId":   topicHint,
+			"projectId": projectHint,
+			"serverUrl": serverHint,
+			"code":      "bridge_unavailable",
+			"error":     fmt.Sprintf("本地后台未就绪: %v", err),
+		})
 		return err
 	}
 	a.mu.Lock()
 	bridge := a.bridgeURL
-	ctx := a.ctx
 	a.mu.Unlock()
 
 	payload, _ := json.Marshal(map[string]string{"url": rawURL})
 	client := &http.Client{Timeout: 8 * time.Second}
 	resp, err := client.Post(bridge+"/api/deeplink", "application/json", bytes.NewReader(payload))
 	if err != nil {
-		if ctx != nil {
-			wailsruntime.EventsEmit(ctx, "companion:toast", map[string]string{
-				"kind":    "err",
-				"message": fmt.Sprintf("深链处理失败: %v", err),
-			})
+		errPayload := map[string]any{
+			"ok":        false,
+			"action":    actionHint,
+			"topicId":   topicHint,
+			"projectId": projectHint,
+			"serverUrl": serverHint,
+			"code":      "bridge_unreachable",
+			"error":     fmt.Sprintf("深链处理失败: %v", err),
 		}
+		a.deliverDeepLinkEvent(errPayload)
 		return err
 	}
 	defer resp.Body.Close()
 
 	var body map[string]any
 	_ = json.NewDecoder(resp.Body).Decode(&body)
+	if body == nil {
+		body = map[string]any{}
+	}
 	if resp.StatusCode >= 400 {
 		errMsg := fmt.Sprintf("HTTP %d", resp.StatusCode)
 		if s, ok := body["error"].(string); ok && s != "" {
 			errMsg = s
 		}
-		if ctx != nil {
-			wailsruntime.EventsEmit(ctx, "companion:toast", map[string]string{
-				"kind":    "err",
-				"message": "深链处理失败: " + errMsg,
-			})
+		errCode, _ := body["code"].(string)
+		errPayload := map[string]any{
+			"ok":        false,
+			"action":    actionHint,
+			"topicId":   topicHint,
+			"projectId": projectHint,
+			"serverUrl": serverHint,
+			"code":      errCode,
+			"error":     errMsg,
 		}
+		a.deliverDeepLinkEvent(errPayload)
 		return errors.New(errMsg)
 	}
-	if ctx != nil {
-		wailsruntime.EventsEmit(ctx, "companion:deeplink", body)
+	if _, hasOK := body["ok"]; !hasOK {
+		body["ok"] = true
 	}
+	a.deliverDeepLinkEvent(body)
 	return nil
 }
 
