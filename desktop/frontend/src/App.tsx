@@ -836,6 +836,8 @@ export default function App() {
           verifiedTopicId = check.topicId;
           topicTitle = check.topicTitle || topicTitle;
         }
+        setSettingsInitialError('');
+        setSettingsOpen(false);
         openInAppTopic(verifiedTopicId);
         notify(`已在应用内只读打开议题「${topicTitle || verifiedTopicId}」`, 'ok');
       } catch (e) {
@@ -846,10 +848,12 @@ export default function App() {
     [notify, openInAppTopic],
   );
 
-  // When pairing completes and view has initialized, open any stashed read-only topicId ONCE.
+  // When pairing completes (or Companion already verified the cold-start topic) and view has initialized,
+  // open any stashed read-only topicId ONCE.
   useEffect(() => {
-    if (!viewInitialized || !isPairedSession) return;
-    if (!pendingTopicStashRef.current.peek()) return;
+    const peeked = pendingTopicStashRef.current.peek();
+    if (!viewInitialized || !peeked) return;
+    if (!isPairedSession && !peeked.verified) return;
     void openVerifiedPendingTopicOnce();
   }, [viewInitialized, isPairedSession, pendingTopicVersion, openVerifiedPendingTopicOnce]);
 
@@ -865,6 +869,8 @@ export default function App() {
           if (res.topicId) {
             pendingTopicStashRef.current.clear();
             setPendingTopicNotice('');
+            setSettingsInitialError('');
+            setSettingsOpen(false);
             openInAppTopic(res.topicId);
             if (res.message) notify(res.message, 'ok');
           }

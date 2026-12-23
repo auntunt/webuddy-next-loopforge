@@ -441,7 +441,8 @@ export function resolveDeepLinkEvent(
         message: formatOnboardingError(raw.code, raw.error || raw.message || '只读打开议题失败'),
       };
     }
-    if (raw.requiresPairing || !ctx.isPaired) {
+    const companionVerified = raw.verified === true && !raw.requiresPairing;
+    if (raw.requiresPairing || (!ctx.isPaired && !companionVerified)) {
       if (!topicId) {
         return {
           kind: 'topic_error',
