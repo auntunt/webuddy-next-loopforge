@@ -677,6 +677,9 @@ func TestPreviewNativeRedirectSession_DeferScriptsDOMContentLoadedAndUserIsolati
 	if wAuth.Code != http.StatusFound {
 		t.Fatalf("expected 302 from _auth, got %d %s", wAuth.Code, wAuth.Body.String())
 	}
+	if rp := wAuth.Header().Get("Referrer-Policy"); rp != "no-referrer" {
+		t.Fatalf("expected _auth 302 to keep Referrer-Policy: no-referrer so ?code= never leaks, got %q", rp)
+	}
 	yimoLoc := wAuth.Header().Get("Location")
 	if !strings.HasPrefix(yimoLoc, "/app-preview/_s/") || !strings.Contains(yimoLoc, "/exam?") || !strings.Contains(yimoLoc, "tab=2") || !strings.Contains(yimoLoc, "extra=1") || strings.Contains(yimoLoc, "code=") {
 		t.Fatalf("unexpected _auth redirect Location: %q", yimoLoc)
@@ -750,6 +753,9 @@ func TestPreviewNativeRedirectSession_DeferScriptsDOMContentLoadedAndUserIsolati
 	}
 	if len(wLoginPage.Header().Values("Cache-Control")) != 1 || len(wLoginPage.Header().Values("Referrer-Policy")) != 1 {
 		t.Fatalf("duplicate security headers detected: cache=%v ref=%v", wLoginPage.Header().Values("Cache-Control"), wLoginPage.Header().Values("Referrer-Policy"))
+	}
+	if rp := wLoginPage.Header().Get("Referrer-Policy"); rp != "same-origin" {
+		t.Fatalf("proxied /app-preview/_s/ document MUST emit Referrer-Policy: same-origin (never no-referrer, which forces Origin: null on form POST), got %q", rp)
 	}
 
 	// 5. External deferred JS & ES module JS rewriting (fetch, template literal, XHR.open, location.assign/replace, ES import).

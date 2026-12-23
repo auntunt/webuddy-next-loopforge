@@ -1995,9 +1995,11 @@ func writePreviewSessionError(c *gin.Context, status int, title, detail string) 
 // document.write, full native <script defer> & DOMContentLoaded execution).
 func (h *webuddyEnvHandlers) ephemeralSessionPreviewProxy(c *gin.Context) {
 	// Clear default middleware X-Frame-Options / CSP so there is NEVER a conflicting duplicate CSP header.
+	// Use Referrer-Policy: same-origin (not no-referrer!) so Chromium/WebKit preserve the real same-origin
+	// Origin header on <form method="POST"> navigations while still stripping Referer for all cross-origin requests.
 	c.Writer.Header().Del("X-Frame-Options")
 	c.Writer.Header().Del("Content-Security-Policy")
-	c.Header("Referrer-Policy", "no-referrer")
+	c.Header("Referrer-Policy", "same-origin")
 	c.Header("Cache-Control", "no-store, private")
 	c.Header("X-Webuddy-Preview-Isolated", "1")
 
@@ -2133,9 +2135,11 @@ func (h *webuddyEnvHandlers) candidatePreviewProxy(c *gin.Context) {
 	}
 
 	// Clear default middleware X-Frame-Options / CSP so there is NEVER a conflicting duplicate CSP header.
+	// Use Referrer-Policy: same-origin (not no-referrer!) so Chromium/WebKit preserve the real same-origin
+	// Origin header on <form method="POST"> navigations while still stripping Referer for all cross-origin requests.
 	c.Writer.Header().Del("X-Frame-Options")
 	c.Writer.Header().Del("Content-Security-Policy")
-	c.Header("Referrer-Policy", "no-referrer")
+	c.Header("Referrer-Policy", "same-origin")
 	c.Header("Cache-Control", "no-store, private")
 	c.Header("X-Webuddy-Preview-Isolated", "1")
 
@@ -2154,6 +2158,7 @@ func (h *webuddyEnvHandlers) candidatePreviewProxy(c *gin.Context) {
 	//    Atomically consumes code, binds ephemeral session, and issues native HTTP 302 redirect
 	//    to /app-preview/_s/<ephemeralSid>/<nextPath> so the iframe loads HTML natively!
 	if subPath == "/_auth" {
+		c.Header("Referrer-Policy", "no-referrer")
 		code := c.Query("code")
 		sess, entryPath, err := m.consumeAuthCode(cid, code)
 		if err != nil {
@@ -2381,9 +2386,11 @@ func (h *webuddyEnvHandlers) proxyCandidateRequest(
 		}
 
 		// Preserve ALL upstream CSP directives while narrowly updating ONLY frame-ancestors!
+		// Use Referrer-Policy: same-origin so Chromium/WebKit send real same-origin Origin on
+		// <form method="POST"> while keeping Referer stripped on cross-origin requests.
 		resp.Header.Del("X-Frame-Options")
 		resp.Header.Set("Content-Security-Policy", rewritePreviewCSP(resp.Header.Get("Content-Security-Policy"), authorizedPreviewFrameAncestors()))
-		resp.Header.Set("Referrer-Policy", "no-referrer")
+		resp.Header.Set("Referrer-Policy", "same-origin")
 		resp.Header.Set("Cache-Control", "no-store, private")
 		resp.Header.Set("X-Webuddy-Preview-Isolated", "1")
 
