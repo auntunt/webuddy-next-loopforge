@@ -19,6 +19,10 @@ import { StudioTools } from './components/StudioTools';
 import { TaskBoard } from './components/TaskBoard';
 import { TaskFocusView } from './components/TaskFocusView';
 import { useStudioCanvas, type Mode } from './state/useStudioCanvas';
+import {
+  resolveStudioNavTransition,
+  type TopicOpenRequest,
+} from './state/studioFocusHelpers';
 import { deriveLocalProjects, useWorkspaceCommands } from './state/useWorkspaceCommands';
 import { useWorkspaceData } from './state/useWorkspaceData';
 import './webuddy-canvas.css';
@@ -33,7 +37,7 @@ export type UnifiedStudioSection = 'canvas' | 'flow' | 'collab' | 'kb';
 export function StudioWorkspace({
   base,
   section,
-  initialTopicId,
+  initialTopicRequest,
   stateData,
   kbBridge,
   onSelectSection,
@@ -45,7 +49,7 @@ export function StudioWorkspace({
 }: {
   base: string;
   section: UnifiedStudioSection;
-  initialTopicId?: string;
+  initialTopicRequest?: TopicOpenRequest;
   stateData: StateResponse | null;
   kbBridge: UnifiedKBBridgeProps;
   onSelectSection: (section: UnifiedStudioSection) => void;
@@ -81,20 +85,8 @@ export function StudioWorkspace({
     onCompanionRefresh,
   });
 
-  // Sync external unified rail navigation with Studio mode
-  const prevSectionRef = useRef(section);
-  useEffect(() => {
-    if (prevSectionRef.current !== section) {
-      prevSectionRef.current = section;
-      const targetMode = sectionToMode(section);
-      if (studio.mode !== targetMode) {
-        studio.switchMode(targetMode);
-      }
-      setSurface({ kind: 'board' });
-    }
-  }, [section, studio]);
-
   // Propagate internal mode changes (e.g. FocusFlow "一键转成画布卡片并切回") back to unified nav rail
+  const prevSectionRef = useRef(section);
   const handleModeSwitch = useStableCallback((next: Mode) => {
     studio.switchMode(next);
     const mapped: UnifiedStudioSection = next === 'board' ? 'collab' : next;
@@ -102,18 +94,16 @@ export function StudioWorkspace({
     onSelectSection(mapped);
   });
 
+  const initialTaskId =
+    section === 'collab' && initialTopicRequest?.id?.trim()
+      ? initialTopicRequest.id.trim()
+      : '';
   const [surface, setSurface] = useState<Surface>(
-    initialTopicId ? { kind: 'task', id: initialTopicId, seen: {} } : { kind: 'board' },
+    initialTaskId ? { kind: 'task', id: initialTaskId, seen: {} } : { kind: 'board' },
   );
-
-  const prevInitialTopicRef = useRef(initialTopicId || '');
-  useEffect(() => {
-    const nextId = initialTopicId || '';
-    if (nextId && nextId !== prevInitialTopicRef.current) {
-      prevInitialTopicRef.current = nextId;
-      setSurface({ kind: 'task', id: nextId, seen: {} });
-    }
-  }, [initialTopicId]);
+  const surfaceRef = useRef(surface);
+  surfaceRef.current = surface;
+  const lastHandledTopicNonceRef = useRef(initialTaskId ? (initialTopicRequest?.nonce ?? 0) : 0);
 
   const viewMode = studio.mode;
   const scope = studio.projectId;
@@ -133,6 +123,45 @@ export function StudioWorkspace({
   const [drafts, setDrafts] = useState<Record<string, { text: string; baseline: CollabTopic }>>({});
   const [searchQuery, setSearchQuery] = useState('');
   const composer = useRef<CommandComposerHandle>(null);
+
+  const switchStudioMode = useStableCallback((next: Mode) => {
+    if (studio.mode !== next) {
+      studio.switchMode(next);
+    }
+  });
+
+  // Sync external unified rail navigation & DeskHome topic open requests atomically so
+  // switching from desk -> collab with an explicit topic request ALWAYS opens TaskFocusView
+  // directly (even on repeated clicks of the same topic ID) instead of clobbering to board.
+  useEffect(() => {
+    const cur = surfaceRef.current;
+    const transition = resolveStudioNavTransition({
+      prevSection: prevSectionRef.current,
+      section,
+      currentSurface: cur.kind === 'task' ? { kind: 'task', id: cur.id } : { kind: 'board' },
+      topicRequest: initialTopicRequest ?? null,
+      lastHandledNonce: lastHandledTopicNonceRef.current,
+    });
+    prevSectionRef.current = transition.nextSection;
+    lastHandledTopicNonceRef.current = transition.nextHandledNonce;
+    if (transition.shouldSwitchMode) {
+      switchStudioMode(sectionToMode(section));
+    }
+    if (transition.openedTopicId) {
+      setReceiptDetail(false);
+      setSearch(false);
+      setSurface({ kind: 'task', id: transition.openedTopicId, seen: {} });
+      void data.refresh(transition.openedTopicId).catch(() => {});
+    } else if (transition.shouldSwitchMode) {
+      setSurface({ kind: 'board' });
+    }
+  }, [
+    section,
+    initialTopicRequest?.id,
+    initialTopicRequest?.nonce,
+    switchStudioMode,
+    data.refresh,
+  ]);
 
   const openSearch = (query = '') => {
     studio.setPanel('');
