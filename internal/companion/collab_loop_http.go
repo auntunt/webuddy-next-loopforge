@@ -217,6 +217,20 @@ func headCommitMatchesPin(head, pin string) bool {
 	return false
 }
 
+func isVerifiedTakeoverWorktreeForTopic(wt WorktreeEntry, topicID, wantBranch string) bool {
+	if !strings.HasPrefix(strings.TrimSpace(wt.Branch), "webuddy/takeover-") {
+		return false
+	}
+	if strings.TrimSpace(topicID) == "" || strings.TrimSpace(wt.TicketID) != strings.TrimSpace(topicID) {
+		return false
+	}
+	want := normalizeGitBranchName(wantBranch)
+	if want == "" {
+		return true
+	}
+	return normalizeGitBranchName(wt.BaseBranch) == want
+}
+
 func worktreeMatchesExplicitBranch(wt WorktreeStatus, wantBranch string) bool {
 	want := normalizeGitBranchName(wantBranch)
 	if want == "" {
@@ -254,10 +268,10 @@ func selectManagedWorktreeCandidate(ctx context.Context, topic domain.CollabTopi
 	if wantWTID != "" {
 		for _, wt := range candidates {
 			if wt.ID == wantWTID {
-				if wantBranch != "" && !worktreeMatchesExplicitBranch(wt, wantBranch) {
+				if wantBranch != "" && !worktreeMatchesExplicitBranch(wt, wantBranch) && !isVerifiedTakeoverWorktreeForTopic(wt.WorktreeEntry, topic.ID, wantBranch) {
 					return WorktreeStatus{}, fmt.Errorf("指定工作区 %s 当前分支为 %s，与任务要求分支 %s 不一致，请核对后重试", wantWTID, firstNonEmptyStr(wt.CurrentBranch, wt.Branch), wantBranch)
 				}
-				if wantSHA != "" {
+				if wantSHA != "" && !isVerifiedTakeoverWorktreeForTopic(wt.WorktreeEntry, topic.ID, wantBranch) {
 					if exact, anc := worktreeMatchesExplicitSHA(ctx, wt, wantSHA); !exact && !anc {
 						return WorktreeStatus{}, fmt.Errorf("指定工作区 %s 未包含任务要求的提交 %s，请核对后重试", wantWTID, wantSHA)
 					}
@@ -266,6 +280,25 @@ func selectManagedWorktreeCandidate(ctx context.Context, topic domain.CollabTopi
 			}
 		}
 		return WorktreeStatus{}, fmt.Errorf("仓库 %s 未找到任务指定的工作区 %s，已暂停以避免误入其他工作区", repoLabel, wantWTID)
+	}
+
+	// Prefer a verified takeover worktree explicitly reconstructed for this topic & target branch.
+	if strings.TrimSpace(topic.ID) != "" {
+		var takeoverMatches []WorktreeStatus
+		for _, wt := range candidates {
+			if isVerifiedTakeoverWorktreeForTopic(wt.WorktreeEntry, topic.ID, wantBranch) {
+				takeoverMatches = append(takeoverMatches, wt)
+			}
+		}
+		if len(takeoverMatches) > 0 {
+			best := takeoverMatches[0]
+			for _, wt := range takeoverMatches[1:] {
+				if wt.LastUsedAt > best.LastUsedAt {
+					best = wt
+				}
+			}
+			return best, nil
+		}
 	}
 
 	if wantBranch != "" {
@@ -580,13 +613,22 @@ func (svc *Service) resolveLoop(ctx context.Context, id string, r loopRequest) (
 		return s, boundWTNotFoundErr(firstNonEmptyStr(s.RepositoryID, s.ProjectID), wantBoundWT)
 	}
 	if wantBranch != "" {
-		if curBr, brErr := gitOutput(ctx, dir, "rev-parse", "--abbrev-ref", "HEAD"); brErr == nil {
-			curBr = normalizeGitBranchName(curBr)
-			if curBr != "" && curBr != wantBranch {
-				return s, fmt.Errorf("本机工作区当前分支为 %s，与任务指定分支 %s 不一致，已暂停以避免误入其他分支", curBr, wantBranch)
+		isVerifiedTakeoverWT := false
+		if s.WorktreeID != "" && svc.Worktrees != nil {
+			if wt, ok := svc.Worktrees.Get(s.WorktreeID); ok && isVerifiedTakeoverWorktreeForTopic(*wt, id, wantBranch) {
+				isVerifiedTakeoverWT = true
+				s.ExpectedBranch = wt.Branch
 			}
 		}
-		s.ExpectedBranch = wantBranch
+		if !isVerifiedTakeoverWT {
+			if curBr, brErr := gitOutput(ctx, dir, "rev-parse", "--abbrev-ref", "HEAD"); brErr == nil {
+				curBr = normalizeGitBranchName(curBr)
+				if curBr != "" && curBr != wantBranch {
+					return s, fmt.Errorf("本机工作区当前分支为 %s，与任务指定分支 %s 不一致，已暂停以避免误入其他分支", curBr, wantBranch)
+				}
+			}
+			s.ExpectedBranch = wantBranch
+		}
 	}
 	s.TargetHeadCommitSHA = wantSHA
 	if wantSHA != "" {

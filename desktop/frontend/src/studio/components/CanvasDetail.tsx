@@ -385,6 +385,34 @@ interface CandidatePRProgressResponse {
   };
 }
 
+interface LocalTakeoverResponse {
+  ok?: boolean;
+  error?: string;
+  transferUsed?: string;
+  handoffTriggered?: boolean;
+  worktree?: {
+    id?: string;
+    path?: string;
+    branch?: string;
+  };
+  verification?: {
+    status?: string;
+    displayLabel?: string;
+    canStartV2?: boolean;
+    treeMatched?: boolean;
+    expectedTreeSha?: string;
+    actualTreeSha?: string;
+    missingFiles?: string[];
+    mismatchedFiles?: string[];
+    refetchAvailable?: boolean;
+    refetchReason?: string;
+    message?: string;
+    worktreePath?: string;
+    handoffPath?: string;
+    modelCallsMade?: number;
+  };
+}
+
 function CandidateAcceptanceCard({
   base,
   topic,
@@ -396,6 +424,7 @@ function CandidateAcceptanceCard({
   disabled,
   onGiveFeedback,
   onOpenSignoff,
+  onRefreshTopic,
 }: {
   base: string;
   topic: CollabTopic;
@@ -407,6 +436,7 @@ function CandidateAcceptanceCard({
   disabled: boolean;
   onGiveFeedback: () => void;
   onOpenSignoff: () => void;
+  onRefreshTopic: () => Promise<unknown>;
 }) {
   const extended = candidate as typeof candidate & {
     frozenCommitSha?: string;
@@ -423,6 +453,12 @@ function CandidateAcceptanceCard({
   const [previewError, setPreviewError] = useState('');
   const [previewNotice, setPreviewNotice] = useState('');
   const [prStatus, setPrStatus] = useState<CandidatePRProgressResponse['status'] | null>(null);
+  const [prVerifyBusy, setPrVerifyBusy] = useState(false);
+  const [prVerifyMsg, setPrVerifyMsg] = useState('');
+  const [prVerifyErr, setPrVerifyErr] = useState('');
+  const [takeoverBusy, setTakeoverBusy] = useState(false);
+  const [takeoverState, setTakeoverState] = useState<LocalTakeoverResponse | null>(null);
+  const [takeoverError, setTakeoverError] = useState('');
 
   useEffect(() => {
     setPreviewOpen(false);
@@ -430,6 +466,10 @@ function CandidateAcceptanceCard({
     setPreviewError('');
     setPreviewNotice('');
     setPrStatus(null);
+    setPrVerifyMsg('');
+    setPrVerifyErr('');
+    setTakeoverState(null);
+    setTakeoverError('');
     if (!apiBase || !topic.id || !candidate.id || disabled) return;
     let cancelled = false;
     void fetch(
@@ -523,6 +563,73 @@ function CandidateAcceptanceCard({
     }
   };
 
+  const runLocalTakeover = async () => {
+    if (takeoverBusy || disabled) return;
+    setTakeoverBusy(true);
+    setTakeoverError('');
+    try {
+      const res = await fetch(
+        `${apiBase}/api/collab/topics/${encodeURIComponent(topic.id)}/candidates/${encodeURIComponent(candidate.id)}/local-takeover`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ handoff: true }),
+        },
+      );
+      const data = (await res.json().catch(() => ({}))) as LocalTakeoverResponse;
+      setTakeoverState(data);
+      if (!res.ok || !data.ok || !data.verification?.canStartV2) {
+        setTakeoverError(
+          data.verification?.message || data.error || '尚未取齐 V1：文件树核对未通过，未启动 V2',
+        );
+      } else {
+        await onRefreshTopic().catch(() => {});
+      }
+    } catch (err) {
+      setTakeoverError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setTakeoverBusy(false);
+    }
+  };
+
+  const targetBranch = extended.expectedBranch || topic.baseBranch || prStatus?.targetBranch || '';
+
+  const verifyFrozenVersion = async () => {
+    if (prVerifyBusy || disabled) return;
+    setPrVerifyBusy(true);
+    setPrVerifyErr('');
+    setPrVerifyMsg('');
+    try {
+      const res = await fetch(
+        `${apiBase}/api/collab/topics/${encodeURIComponent(topic.id)}/candidates/${encodeURIComponent(candidate.id)}/pr-verify`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            ...(targetBranch ? { targetBranch } : {}),
+          }),
+        },
+      );
+      const data = (await res.json().catch(() => ({}))) as CandidatePRProgressResponse & {
+        error?: string;
+      };
+      if (data.status) setPrStatus(data.status);
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || `冻结版本核验失败 (HTTP ${res.status})`);
+      }
+      const st = data.status;
+      setPrVerifyMsg(
+        st?.remoteStepVerified
+          ? `已核验 PR 目标分支 ${st.prBaseBranch || targetBranch} 与冻结提交 ${st.prHeadSha?.slice(0, 8) || ''}`
+          : `本地冻结版本已核验（目标分支 ${st?.prBaseBranch || targetBranch || '-'} · commit ${st?.prHeadSha?.slice(0, 8) || ''} · tree ${st?.prTreeSha?.slice(0, 8) || ''}，远端步骤未验）`,
+      );
+    } catch (err) {
+      setPrVerifyErr(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPrVerifyBusy(false);
+    }
+  };
+
   const whatChanged = candidate.evidenceSummary?.trim() || outcomeSummary?.trim() || '本轮候选版本已提交，可点击立即体验核对效果。';
   const howToTry =
     (topic as CollabTopic & { acceptanceCriteria?: string }).acceptanceCriteria?.trim() ||
@@ -532,7 +639,6 @@ function CandidateAcceptanceCard({
     previewState?.state === 'running' && previewState.authBootstrapUrl
       ? `${apiBase}${previewState.authBootstrapUrl}`
       : '';
-  const targetBranch = extended.expectedBranch || topic.baseBranch || prStatus?.targetBranch || '';
 
   return (
     <section data-wb="business-acceptance-card" className="rounded-lg border border-[var(--border)] bg-[var(--card)] p-3">
@@ -601,6 +707,14 @@ function CandidateAcceptanceCard({
         >
           {previewBusy ? '正在准备隔离体验…' : previewOpen && previewState?.running ? '重新进入体验' : '▶ 立即体验'}
         </button>
+        <button
+          type="button"
+          data-wb="local-takeover-btn"
+          disabled={disabled || takeoverBusy}
+          onClick={() => void runLocalTakeover()}
+        >
+          {takeoverBusy ? '正在核对并拉取 V1…' : '在我的电脑继续'}
+        </button>
         <button type="button" disabled={disabled} onClick={onGiveFeedback}>
           提意见
         </button>
@@ -612,7 +726,77 @@ function CandidateAcceptanceCard({
         >
           {signed ? '查看签收记录' : returned ? '已退回 · 查看交付单' : canSign ? '签收当前版' : '查看复核与签收'}
         </button>
+        {signed && (
+          <button
+            type="button"
+            data-wb="verify-frozen-pr-btn"
+            disabled={disabled || prVerifyBusy}
+            onClick={() => void verifyFrozenVersion()}
+          >
+            {prVerifyBusy ? '正在核验冻结版本…' : '核验冻结版本'}
+          </button>
+        )}
       </div>
+
+      {takeoverState?.verification?.canStartV2 && (
+        <div
+          role="status"
+          data-wb="local-takeover-verified"
+          className="mt-2 rounded border border-[var(--success)]/50 bg-[var(--success)]/10 px-2.5 py-2 text-[11.5px]"
+        >
+          <strong>{takeoverState.verification.displayLabel || '已核对 V1 文件树'}</strong>
+          <div>
+            工作区：<code>{takeoverState.worktree?.path || takeoverState.verification.worktreePath}</code>
+            {takeoverState.worktree?.branch ? ` · 分支 ${takeoverState.worktree.branch}` : ''}
+          </div>
+          {takeoverState.verification.actualTreeSha && (
+            <div>
+              tree SHA：<code>{takeoverState.verification.actualTreeSha.slice(0, 12)}</code>
+              {takeoverState.handoffTriggered ? ' · 已交接至本机继续 V2' : ''}
+            </div>
+          )}
+        </div>
+      )}
+
+      {(takeoverError || (takeoverState?.verification && !takeoverState.verification.canStartV2)) && (
+        <div
+          role="alert"
+          data-wb="local-takeover-incomplete"
+          className="mt-2 rounded border border-[var(--warning)]/60 bg-[var(--warning)]/10 px-2.5 py-2 text-[11.5px]"
+        >
+          <strong>{takeoverState?.verification?.displayLabel || '尚未取齐 V1'}</strong>
+          <p className="mt-0.5">{takeoverError || takeoverState?.verification?.message}</p>
+          {(takeoverState?.verification?.missingFiles?.length ?? 0) > 0 && (
+            <p className="mt-0.5">
+              缺少文件：{takeoverState!.verification!.missingFiles!.join('、')}
+            </p>
+          )}
+          <div className="mt-1.5 flex items-center gap-2">
+            <button
+              type="button"
+              data-wb="local-takeover-refetch"
+              disabled={takeoverBusy}
+              onClick={() => void runLocalTakeover()}
+            >
+              重新获取
+            </button>
+            <span className="opacity-75">
+              V2 模型调用数：{takeoverState?.verification?.modelCallsMade ?? 0}
+            </span>
+          </div>
+        </div>
+      )}
+
+      {prVerifyMsg && (
+        <p role="status" data-wb="pr-verify-ok" className="mt-2 text-[11.5px] text-[var(--success)]">
+          ✓ {prVerifyMsg}
+        </p>
+      )}
+      {prVerifyErr && (
+        <p role="alert" data-wb="pr-verify-err" className="mt-2 text-[11.5px] text-[var(--destructive)]">
+          冻结版本核验未通过：{prVerifyErr}
+        </p>
+      )}
 
       {previewNotice && (
         <p data-wb="preview-notice" className="mt-2 text-[11.5px] opacity-80">
@@ -1159,6 +1343,7 @@ export function CanvasDetail({
               disabled={unavailable}
               onGiveFeedback={() => setEditingPersisted(true)}
               onOpenSignoff={confirm}
+              onRefreshTopic={() => s.refresh(topic.id)}
             />
           )}
           {outcome ? (

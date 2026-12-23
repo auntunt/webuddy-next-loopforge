@@ -2000,6 +2000,7 @@ func (l *CollabLoops) receipt(ctx context.Context, s CollabLoopState, files []Ou
 			FallbackBody: fb,
 		})
 		l.svc.Outbox.Flush(ctx)
+		l.svc.autoFreezeDeliveredLoopCandidate(ctx, s, eventID, summary, commitRef)
 		return
 	}
 	o := TaskOutcome{TopicID: s.TopicID, RunID: s.ID, EventID: eventID, Source: "loop", Status: "review", Summary: summary, Files: files, Checks: []OutcomeCheck{{Name: check, Status: "passed"}}, Question: s.HumanQuestion}

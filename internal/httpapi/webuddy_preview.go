@@ -1298,12 +1298,22 @@ func (m *candidatePreviewManager) startIsolatedNodeOrStaticProcess(ctx context.C
 	pkgPath := filepath.Join(inst.SnapshotDir, "package.json")
 	if _, err := os.Stat(pkgPath); err == nil {
 		// Reuse prebuilt node_modules (important for native addons like better-sqlite3 in WExam!)
-		// via read-only symlink when snapshot has no node_modules yet.
+		// via read-only symlink when snapshot has no node_modules yet: first try sourceRepoPath,
+		// then fallback to WEBUDDY_PREVIEW_NODE_MODULES_DIR (for zero-local-repo server configs).
 		snapNM := filepath.Join(inst.SnapshotDir, "node_modules")
-		if _, nmErr := os.Stat(snapNM); nmErr != nil && sourceRepoPath != "" {
-			srcNM := filepath.Join(sourceRepoPath, "node_modules")
-			if st, sErr := os.Stat(srcNM); sErr == nil && st.IsDir() {
-				_ = os.Symlink(srcNM, snapNM)
+		if _, nmErr := os.Stat(snapNM); nmErr != nil {
+			nmCandidates := []string{}
+			if strings.TrimSpace(sourceRepoPath) != "" {
+				nmCandidates = append(nmCandidates, filepath.Join(sourceRepoPath, "node_modules"))
+			}
+			if envNM := strings.TrimSpace(os.Getenv("WEBUDDY_PREVIEW_NODE_MODULES_DIR")); envNM != "" {
+				nmCandidates = append(nmCandidates, envNM, filepath.Join(envNM, "node_modules"))
+			}
+			for _, srcNM := range nmCandidates {
+				if st, sErr := os.Stat(srcNM); sErr == nil && st.IsDir() {
+					_ = os.Symlink(srcNM, snapNM)
+					break
+				}
 			}
 		}
 		if _, nmErr := os.Stat(snapNM); nmErr != nil {
