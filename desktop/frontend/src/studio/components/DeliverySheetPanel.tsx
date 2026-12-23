@@ -408,15 +408,66 @@ export function DeliverySheetPanel({
       <summary>
         <ChevronRightIcon size={15} />
         交付单
+        {phase.kind === 'env_blocked' && (
+          <small data-wb="env-blocked-badge">{phase.summaryBadge}</small>
+        )}
         {current ? (
           <CandidateChip detail={detail} />
         ) : (
-          <small>
-            {offline ? '离线画布' : detail.deliveryError ? '暂不可用' : phase.summaryBadge}
-          </small>
+          phase.kind !== 'env_blocked' && (
+            <small>
+              {offline ? '离线画布' : detail.deliveryError ? '暂不可用' : phase.summaryBadge}
+            </small>
+          )
         )}
       </summary>
       <div data-wb="sheet-body">
+        {!offline && !detail.deliveryError && phase.kind === 'env_blocked' && phase.envBlock && (
+          <div
+            data-wb="env-blocked-panel"
+            role="status"
+            className="rounded-md border border-[var(--wb-warning)]/40 bg-[var(--wb-warning)]/5 p-2.5 text-[12.5px]"
+          >
+            <div className="flex items-center gap-1.5 font-medium text-[var(--wb-warning)]">
+              <TriangleAlertIcon size={14} />
+              <span>
+                {phase.envBlock.canRecheck
+                  ? `执行环境诊断 · ${phase.envBlock.errorClass}${
+                      phase.envBlock.deviceName ? ` · ${phase.envBlock.deviceName}` : ''
+                    }`
+                  : phase.headline}
+              </span>
+            </div>
+            <p className="mt-1 mb-0">
+              {phase.envBlock.canRecheck ? phase.envBlock.summary : phase.description}
+            </p>
+            {phase.envBlock.canRecheck && phase.envBlock.diagnostic && (
+              <pre
+                data-wb="env-diagnostic"
+                className="mt-1.5 max-h-28 overflow-auto whitespace-pre-wrap break-all rounded bg-black/5 p-2 text-[11.5px] font-mono"
+              >
+                {phase.envBlock.diagnostic}
+              </pre>
+            )}
+            {phase.envBlock.canRecheck && (
+              <div className="mt-2 flex items-center gap-2">
+                <Button
+                  size="sm"
+                  variant="default"
+                  data-wb="env-recheck-btn"
+                  disabled={busy || recheckingEnv}
+                  onClick={() => void handleRecheckEnv()}
+                >
+                  <RefreshCwIcon size={14} className={recheckingEnv ? 'animate-spin' : ''} />
+                  {recheckingEnv ? '正在重新检查…' : '重新检查并继续'}
+                </Button>
+                <small className="opacity-75">
+                  仅在环境恢复后续跑原任务一次，未恢复不消耗新轮次预算
+                </small>
+              </div>
+            )}
+          </div>
+        )}
         {offline ? (
           <span>离线画布 · 联网后可同步任务与交付状态</span>
         ) : detail.deliveryError ? (
@@ -424,16 +475,20 @@ export function DeliverySheetPanel({
         ) : (
           !current && (
             <div data-wb="delivery-empty-status" data-phase={phase.kind}>
-              <div className="flex flex-wrap items-center gap-2 text-[13px] font-medium">
-                <span>{phase.headline}</span>
-                {phase.executionModeLabel && (
-                  <small className="opacity-75">· {phase.executionModeLabel}</small>
-                )}
-                {phase.retryAttempt > 0 && (
-                  <small className="opacity-75">· 执行尝试 {phase.retryAttempt} 次（未产出交付版本）</small>
-                )}
-              </div>
-              <p className="m-0 text-[12.5px] opacity-85">{phase.description}</p>
+              {phase.kind !== 'env_blocked' && (
+                <>
+                  <div className="flex flex-wrap items-center gap-2 text-[13px] font-medium">
+                    <span>{phase.headline}</span>
+                    {phase.executionModeLabel && (
+                      <small className="opacity-75">· {phase.executionModeLabel}</small>
+                    )}
+                    {phase.retryAttempt > 0 && (
+                      <small className="opacity-75">· 执行尝试 {phase.retryAttempt} 次（未产出交付版本）</small>
+                    )}
+                  </div>
+                  <p className="m-0 text-[12.5px] opacity-85">{phase.description}</p>
+                </>
+              )}
               {phase.kind !== 'discussion' && (
                 <div
                   data-wb="dispatch-stages"
@@ -456,47 +511,6 @@ export function DeliverySheetPanel({
                       {ok ? '✓' : '·'} {label}
                     </span>
                   ))}
-                </div>
-              )}
-              {phase.kind === 'env_blocked' && phase.envBlock && (
-                <div
-                  data-wb="env-blocked-panel"
-                  role="status"
-                  className="mt-2 rounded-md border border-[var(--wb-warning)]/40 bg-[var(--wb-warning)]/5 p-2.5 text-[12.5px]"
-                >
-                  <div className="flex items-center gap-1.5 font-medium text-[var(--wb-warning)]">
-                    <TriangleAlertIcon size={14} />
-                    <span>
-                      执行环境诊断 · {phase.envBlock.errorClass}
-                      {phase.envBlock.deviceName ? ` · ${phase.envBlock.deviceName}` : ''}
-                    </span>
-                  </div>
-                  <p className="mt-1 mb-0">{phase.envBlock.summary}</p>
-                  {phase.envBlock.canRecheck && phase.envBlock.diagnostic && (
-                    <pre
-                      data-wb="env-diagnostic"
-                      className="mt-1.5 max-h-28 overflow-auto whitespace-pre-wrap break-all rounded bg-black/5 p-2 text-[11.5px] font-mono"
-                    >
-                      {phase.envBlock.diagnostic}
-                    </pre>
-                  )}
-                  {phase.envBlock.canRecheck && (
-                    <div className="mt-2 flex items-center gap-2">
-                      <Button
-                        size="sm"
-                        variant="default"
-                        data-wb="env-recheck-btn"
-                        disabled={busy || recheckingEnv}
-                        onClick={() => void handleRecheckEnv()}
-                      >
-                        <RefreshCwIcon size={14} className={recheckingEnv ? 'animate-spin' : ''} />
-                        {recheckingEnv ? '正在重新检查…' : '重新检查并继续'}
-                      </Button>
-                      <small className="opacity-75">
-                        仅在环境恢复后续跑原任务一次，未恢复不消耗新轮次预算
-                      </small>
-                    </div>
-                  )}
                 </div>
               )}
             </div>

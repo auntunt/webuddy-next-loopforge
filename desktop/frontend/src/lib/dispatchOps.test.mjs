@@ -7,6 +7,7 @@ import {
   recheckCollabTopicEnv,
   resolveDispatchPlan,
 } from '../studio/state/unifiedTakeover.ts';
+import { taskPresentation } from '../studio/state/taskPresentation.ts';
 
 test('P0-2: initiator (Yimo) with 0 local repo and 0 local CLI can dispatch to colleague, duty device, or team-open without local repo/CLI check', () => {
   const offlineLocalDevice = {
@@ -424,4 +425,160 @@ test('P0-3: recheckCollabTopicEnv dispatches intent=env_recheck and polls compan
   assert.equal(seen[0].body.deviceId, 'dev-linxi');
   assert.equal(seen[0].body.requestId, 'req-recheck-1');
   assert.equal(seen[1].fn, 'poll');
+});
+
+test('P0-3 (V2 env_blocked after V1 exists): deriveDeliverySheetPhase and taskPresentation surface env_blocked recovery UI & header badge even when V1 candidate is present', () => {
+  const topic = {
+    id: 'ct_v1_then_v2_env_blocked',
+    projectId: 'proj-wexam',
+    slug: 'v2-env-blocked',
+    title: '简答题防拖拽与保底分门槛',
+    status: 'active',
+    activeRound: 2,
+    docMarkdown: '业务需求正文',
+    assigneeUserId: 2,
+    assigneeName: '林溪',
+    reviewerUserId: 3,
+    reviewerName: '苏宁',
+    signerUserId: 1,
+    signerName: '伊默',
+    executorDeviceId: 'dev-linxi',
+    executorDeviceName: '林溪 MacBook',
+    createdAt: '2026-12-23T09:00:00Z',
+    updatedAt: '2026-12-23T09:20:00Z',
+  };
+
+  const v1DeliverySheet = {
+    topic: {
+      id: topic.id,
+      projectId: topic.projectId,
+      title: topic.title,
+      status: 'active',
+      assigneeUserId: 2,
+      assigneeName: '林溪',
+      reviewerUserId: 3,
+      reviewerName: '苏宁',
+      signerUserId: 1,
+      signerName: '伊默',
+      updatedAt: topic.updatedAt,
+    },
+    decisionRevision: { revisionNumber: 1, openDisagreements: 0, consensusState: 'decided' },
+    deliveryStage: 'in_verification',
+    currentCandidateId: 'cand_v1',
+    currentCandidate: {
+      id: 'cand_v1',
+      round: 1,
+      versionLabel: 'V1',
+      commitOrRef: '269d7192',
+      targetEnv: 'local_sample',
+      verificationStatus: 'passed',
+      evidenceSummary: 'V1 值守机初版交付',
+      createdBy: '值守机',
+      createdAt: '2026-12-23T09:10:00Z',
+      isCurrent: true,
+      stale: false,
+      needsReverify: false,
+      receipts: [],
+      autoTestRuns: [],
+    },
+    candidates: [],
+    acceptanceReceipts: [],
+    linkedAutoTestRuns: [],
+    formalReview: {
+      status: 'pending',
+      reviewerUserId: 3,
+      reviewerName: '苏宁',
+      valid: false,
+      required: true,
+    },
+    nextGap: '',
+    generatedAt: topic.updatedAt,
+  };
+
+  const linxiDetail = {
+    topic,
+    sources: [],
+    entries: [],
+    deliverySheet: { ...v1DeliverySheet, viewerUserId: 2, viewerName: '林溪' },
+    latestRun: {
+      id: 'run_r2',
+      round: 2,
+      attempt: 0,
+      status: 'env_blocked',
+      lastError: 'Read-only file system (os error 30): state_5.sqlite',
+    },
+    workSummary: {
+      state: 'env_blocked',
+      stateLabel: '执行环境受阻',
+      headline: '本机执行环境受阻，排查恢复后点击「重新检查并继续」',
+      nextActor: '林溪',
+      assigneeUserId: 2,
+      assigneeName: '林溪',
+      reviewerUserId: 3,
+      reviewerName: '苏宁',
+      signerUserId: 1,
+      signerName: '伊默',
+      forMe: true,
+      allowedActions: ['recheck_env'],
+      round: 2,
+      envBlock: {
+        errorClass: 'state_db_unwritable',
+        summary: '本机 CLI 状态目录只读（state_5.sqlite / os error 30）',
+        diagnostic: 'ERROR state db: Read-only file system (os error 30) state_5.sqlite',
+        ownerName: '林溪',
+        deviceId: 'dev-linxi',
+        deviceName: '林溪 MacBook',
+        tool: 'codex',
+        canRecheck: true,
+        status: 'open',
+      },
+      executionTarget: {
+        deviceOnline: true,
+        cliDetected: true,
+        toolInitialized: false,
+        modelRunning: false,
+        delivered: true,
+      },
+    },
+  };
+
+  const linxiPhase = deriveDeliverySheetPhase(linxiDetail);
+  assert.equal(linxiPhase.kind, 'env_blocked', 'V2 env_blocked MUST NOT be masked by existing V1 candidate');
+  assert.equal(linxiPhase.autoOpen, true);
+  assert.equal(linxiPhase.envBlock?.canRecheck, true);
+  assert.match(linxiPhase.envBlock?.diagnostic || '', /os error 30/);
+  assert.equal(linxiPhase.deliveryVersionLabel, 'V1');
+
+  const linxiPres = taskPresentation(topic, linxiDetail, null, undefined, null);
+  assert.equal(linxiPres.label, '执行环境受阻');
+  assert.equal(linxiPres.displayLabel, '执行环境受阻');
+  assert.equal(linxiPres.tone, 'blocked');
+  assert.equal(linxiPres.forMe, true);
+
+  const yimoDetail = {
+    ...linxiDetail,
+    deliverySheet: { ...v1DeliverySheet, viewerUserId: 1, viewerName: '伊默' },
+    workSummary: {
+      ...linxiDetail.workSummary,
+      headline: '林溪的电脑暂时无法启动任务，等林溪处理',
+      forMe: false,
+      allowedActions: [],
+      envBlock: {
+        ...linxiDetail.workSummary.envBlock,
+        summary: '林溪的电脑暂时无法启动任务，等林溪处理',
+        canRecheck: false,
+      },
+    },
+  };
+
+  const yimoPhase = deriveDeliverySheetPhase(yimoDetail);
+  assert.equal(yimoPhase.kind, 'env_blocked');
+  assert.equal(yimoPhase.envBlock?.canRecheck, false);
+  assert.match(yimoPhase.headline, /林溪的电脑暂时无法启动任务，等林溪处理/);
+
+  const yimoPres = taskPresentation(topic, yimoDetail, null, undefined, null);
+  assert.equal(yimoPres.label, '执行环境受阻');
+  assert.equal(yimoPres.displayLabel, '等林溪处理', 'must show 等林溪处理 rather than falling through to 等林溪复核');
+  assert.equal(yimoPres.tone, 'blocked');
+  assert.equal(yimoPres.forMe, false);
 });
