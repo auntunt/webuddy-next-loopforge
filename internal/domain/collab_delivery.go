@@ -108,8 +108,9 @@ type DeliveryCandidate struct {
 	RemoteArtifactPaths           []string                   `json:"remoteArtifactPaths,omitempty"`
 	RemoteDependencies            []DeliveryRemoteDependency `json:"remoteDependencies,omitempty"`
 	UnretrievableArtifacts        []string                   `json:"unretrievableArtifacts,omitempty"`
-	PatchDownloadURL            string             `json:"patchDownloadUrl,omitempty"`
-	GitFetchHint             string             `json:"gitFetchHint,omitempty"`
+	PatchDownloadURL              string                     `json:"patchDownloadUrl,omitempty"`
+	PatchCoveredPaths             []string                   `json:"patchCoveredPaths,omitempty"`
+	GitFetchHint                  string                     `json:"gitFetchHint,omitempty"`
 	Artifacts                []DeliveryArtifact `json:"artifacts,omitempty"`
 	Checks                   []DeliveryCheck    `json:"checks,omitempty"`
 	AppliedRules             []CollabRuleRef    `json:"appliedRules,omitempty"`
@@ -254,17 +255,38 @@ type DeliveryCandidateView struct {
 	AutoTestRuns   []DeliveryAutoTestSummary  `json:"autoTestRuns"`
 }
 
+// DeliveryFormalReviewSummary summarizes the designated reviewer's conclusion on
+// the current delivery candidate. Shared by server and Companion proxy.
+type DeliveryFormalReviewSummary struct {
+	ID             string    `json:"id,omitempty"`
+	CandidateID    string    `json:"candidateId,omitempty"`
+	VersionLabel   string    `json:"versionLabel,omitempty"`
+	Round          int       `json:"round,omitempty"`
+	Status         string    `json:"status"` // pending | approved | returned | invalidated
+	ReviewerUserID int64     `json:"reviewerUserId,omitempty"`
+	ReviewerName   string    `json:"reviewerName,omitempty"`
+	Note           string    `json:"note,omitempty"`
+	FileDigest     string    `json:"fileDigest,omitempty"`
+	Valid          bool      `json:"valid"`
+	InvalidReason  string    `json:"invalidReason,omitempty"`
+	ReviewedAt     time.Time `json:"reviewedAt,omitempty"`
+	Required       bool      `json:"required"`
+}
+
 type UnifiedDeliverySheet struct {
-	Topic              DeliveryTopicSummary       `json:"topic"`
-	DecisionRevision   DeliveryDecisionRevision   `json:"decisionRevision"`
-	DeliveryStage      string                     `json:"deliveryStage"` // not_started | in_verification | awaiting_target_env | needs_reverify | returned | tech_ready | business_accepted
-	CurrentCandidateID string                     `json:"currentCandidateId,omitempty"`
-	CurrentCandidate   *DeliveryCandidateView     `json:"currentCandidate,omitempty"`
-	Candidates         []DeliveryCandidateView    `json:"candidates"`         // chronological V1..Vn with preserved old evidence
-	AcceptanceReceipts []AcceptanceReceipt        `json:"acceptanceReceipts"` // full append-only receipt log across all candidates
-	LinkedCodeReview   *DeliveryCodeReviewSummary `json:"linkedCodeReview,omitempty"`
-	LinkedAutoTestRuns []DeliveryAutoTestSummary  `json:"linkedAutoTestRuns"` // deduplicated by run.ID, strictly bound to candidates
-	NextOwner          string                     `json:"nextOwner,omitempty"`
-	NextGap            string                     `json:"nextGap"` // deterministic 1-line summary e.g. "样例已绿 · 待客户内网验证 · 责任人：林夏"
-	GeneratedAt        time.Time                  `json:"generatedAt"`
+	Topic              DeliveryTopicSummary         `json:"topic"`
+	DecisionRevision   DeliveryDecisionRevision     `json:"decisionRevision"`
+	DeliveryStage      string                       `json:"deliveryStage"` // not_started | in_verification | awaiting_target_env | needs_reverify | returned | tech_ready | business_accepted
+	CurrentCandidateID string                       `json:"currentCandidateId,omitempty"`
+	CurrentCandidate   *DeliveryCandidateView       `json:"currentCandidate,omitempty"`
+	Candidates         []DeliveryCandidateView      `json:"candidates"`         // chronological V1..Vn with preserved old evidence
+	AcceptanceReceipts []AcceptanceReceipt          `json:"acceptanceReceipts"` // full append-only receipt log across all candidates
+	LinkedCodeReview   *DeliveryCodeReviewSummary   `json:"linkedCodeReview,omitempty"`
+	LinkedAutoTestRuns []DeliveryAutoTestSummary    `json:"linkedAutoTestRuns"` // deduplicated by run.ID, strictly bound to candidates
+	FormalReview       *DeliveryFormalReviewSummary `json:"formalReview,omitempty"`
+	ViewerUserID       int64                        `json:"viewerUserId,omitempty"`
+	ViewerName         string                       `json:"viewerName,omitempty"`
+	NextOwner          string                       `json:"nextOwner,omitempty"`
+	NextGap            string                       `json:"nextGap"` // deterministic 1-line summary e.g. "样例已绿 · 待客户内网验证 · 责任人：林夏"
+	GeneratedAt        time.Time                    `json:"generatedAt"`
 }

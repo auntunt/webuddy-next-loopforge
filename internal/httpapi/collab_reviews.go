@@ -238,13 +238,17 @@ func (h *collabHandlers) recordReview(c *gin.Context) {
 		}
 		if cand.SourceKind == "loop_verified" {
 			if !cand.ArtifactsComplete && (cand.ArtifactsOmittedCount > 0 || len(cand.RemoteDependencies) > 0 || len(cand.UnretrievableArtifacts) > 0) {
+				omittedCnt := max(cand.ArtifactsOmittedCount, len(cand.UnretrievableArtifacts))
+				if cand.PatchDownloadURL != "" && len(cand.UnretrievableArtifacts) > 0 {
+					omittedCnt = len(cand.UnretrievableArtifacts)
+				}
 				return &deliveryError{
 					status:  422,
 					code:    "artifacts_incomplete",
 					message: formatIncompleteArtifactsMessage(cand, "复核通过"),
 					extra: map[string]any{
 						"missingArtifacts":           cand.UnretrievableArtifacts,
-						"artifactsOmittedCount":      max(cand.ArtifactsOmittedCount, len(cand.UnretrievableArtifacts)),
+						"artifactsOmittedCount":      max(1, omittedCnt),
 						"artifactCompletenessReason": nonEmptyStr(cand.ArtifactCompletenessReason, "unpushed_commit"),
 					},
 				}
@@ -254,12 +258,16 @@ func (h *collabHandlers) recordReview(c *gin.Context) {
 				candCopy.ArtifactsComplete = false
 				candCopy.ArtifactCompletenessReason = "unpushed_commit"
 				if len(missingDeps) > 0 {
-					candCopy.UnretrievableArtifacts = appendUniqueFold(candCopy.UnretrievableArtifacts, missingDeps...)
+					candCopy.UnretrievableArtifacts = append([]string(nil), missingDeps...)
 				}
 				if len(candCopy.UnretrievableArtifacts) == 0 {
 					candCopy.UnretrievableArtifacts = candidateRemoteDependentPaths(cand)
 				}
-				candCopy.ArtifactsOmittedCount = max(candCopy.ArtifactsOmittedCount, len(candCopy.UnretrievableArtifacts))
+				if candCopy.PatchDownloadURL != "" && len(candCopy.UnretrievableArtifacts) > 0 {
+					candCopy.ArtifactsOmittedCount = len(candCopy.UnretrievableArtifacts)
+				} else {
+					candCopy.ArtifactsOmittedCount = max(candCopy.ArtifactsOmittedCount, len(candCopy.UnretrievableArtifacts))
+				}
 				return &deliveryError{
 					status:  422,
 					code:    "artifacts_incomplete",

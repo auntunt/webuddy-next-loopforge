@@ -88,7 +88,21 @@ export function useWorkspaceData(base: string) {
           const hasOpenQuestion = detail.questions?.some(
             (q) => q.status === 'open' || q.status === 'replied',
           );
-          if (hasPendingCmd || hasActiveRun || hasActiveLoop) {
+          const listTs = Date.parse(topic.updatedAt || '');
+          const detailTs = Date.parse(detail.topic?.updatedAt || '');
+          const sheetTs = Date.parse(detail.deliverySheet?.topic?.updatedAt || '');
+          const detailLagging =
+            (Number.isFinite(listTs) && Number.isFinite(detailTs) && detailTs < listTs) ||
+            (Number.isFinite(sheetTs) && Number.isFinite(detailTs) && detailTs < sheetTs) ||
+            (detail.topic?.status && detail.topic.status !== topic.status) ||
+            (detail.workSummary?.state === 'waiting_review' &&
+              Boolean(
+                detail.deliverySheet?.formalReview?.valid &&
+                  detail.deliverySheet?.formalReview?.status === 'approved',
+              )) ||
+            (detail.deliverySheet?.deliveryStage === 'business_accepted' &&
+              detail.workSummary?.state !== 'completed');
+          if (hasPendingCmd || hasActiveRun || hasActiveLoop || detailLagging) {
             anyActive = true;
           }
           if (
@@ -96,7 +110,8 @@ export function useWorkspaceData(base: string) {
             !hasActiveLoop &&
             !hasPendingCmd &&
             !hasActiveRun &&
-            !hasOpenQuestion
+            !hasOpenQuestion &&
+            !detailLagging
           ) {
             versions.set(topic.id, version);
           }

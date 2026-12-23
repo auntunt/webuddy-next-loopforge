@@ -611,22 +611,28 @@ func NewServer(svc *Service) http.Handler {
 			pending = svc.Outbox.PendingCount("")
 		}
 		activeLoops, waitingLoops, needsPoll := 0, 0, false
+		var recentFinished []RecentFinishedLoop
 		if svc.Loops != nil {
 			activeLoops = svc.Loops.ActiveCount()
 			waitingLoops = svc.Loops.WaitingHumanCount()
 			needsPoll = svc.Loops.NeedsSyncPoll()
+			recentFinished = svc.Loops.RecentFinished(2 * time.Minute)
+		}
+		if recentFinished == nil {
+			recentFinished = []RecentFinishedLoop{}
 		}
 		resp := gin.H{
-			"ok":               true,
-			"service":          "webuddy-companion",
-			"version":          BuildVersion,
-			"commit":           BuildCommit,
-			"deviceId":         devID,
-			"deviceName":       devName,
-			"activeLoops":      activeLoops,
-			"waitingLoops":     waitingLoops,
-			"needsSyncPoll":    needsPoll,
-			"pendingSyncCount": pending,
+			"ok":                  true,
+			"service":             "webuddy-companion",
+			"version":             BuildVersion,
+			"commit":              BuildCommit,
+			"deviceId":            devID,
+			"deviceName":          devName,
+			"activeLoops":         activeLoops,
+			"waitingLoops":        waitingLoops,
+			"needsSyncPoll":       needsPoll,
+			"pendingSyncCount":    pending,
+			"recentFinishedLoops": recentFinished,
 		}
 		if svc.Updater != nil {
 			resp["update"] = svc.Updater.Status()

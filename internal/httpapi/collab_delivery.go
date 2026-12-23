@@ -374,13 +374,17 @@ func (h *collabHandlers) recordAcceptance(c *gin.Context) {
 			}
 				if v.SourceKind == "loop_verified" {
 					if !v.ArtifactsComplete && (v.ArtifactsOmittedCount > 0 || len(v.RemoteDependencies) > 0 || len(v.UnretrievableArtifacts) > 0) {
+						omittedCnt := max(v.ArtifactsOmittedCount, len(v.UnretrievableArtifacts))
+						if v.PatchDownloadURL != "" && len(v.UnretrievableArtifacts) > 0 {
+							omittedCnt = len(v.UnretrievableArtifacts)
+						}
 						return &deliveryError{
 							status:  422,
 							code:    "artifacts_incomplete",
 							message: formatIncompleteArtifactsMessage(v, "签收"),
 							extra: map[string]any{
 								"missingArtifacts":           v.UnretrievableArtifacts,
-								"artifactsOmittedCount":      max(v.ArtifactsOmittedCount, len(v.UnretrievableArtifacts)),
+								"artifactsOmittedCount":      max(1, omittedCnt),
 								"artifactCompletenessReason": nonEmptyStr(v.ArtifactCompletenessReason, "unpushed_commit"),
 							},
 						}
@@ -390,12 +394,16 @@ func (h *collabHandlers) recordAcceptance(c *gin.Context) {
 						vCopy.ArtifactsComplete = false
 						vCopy.ArtifactCompletenessReason = "unpushed_commit"
 						if len(missingDeps) > 0 {
-							vCopy.UnretrievableArtifacts = appendUniqueFold(vCopy.UnretrievableArtifacts, missingDeps...)
+							vCopy.UnretrievableArtifacts = append([]string(nil), missingDeps...)
 						}
 						if len(vCopy.UnretrievableArtifacts) == 0 {
 							vCopy.UnretrievableArtifacts = candidateRemoteDependentPaths(v)
 						}
-						vCopy.ArtifactsOmittedCount = max(vCopy.ArtifactsOmittedCount, len(vCopy.UnretrievableArtifacts))
+						if vCopy.PatchDownloadURL != "" && len(vCopy.UnretrievableArtifacts) > 0 {
+							vCopy.ArtifactsOmittedCount = len(vCopy.UnretrievableArtifacts)
+						} else {
+							vCopy.ArtifactsOmittedCount = max(vCopy.ArtifactsOmittedCount, len(vCopy.UnretrievableArtifacts))
+						}
 						return &deliveryError{
 							status:  422,
 							code:    "artifacts_incomplete",
@@ -725,17 +733,11 @@ func (h *collabHandlers) deliverySheet(c *gin.Context) {
 	if viewerUID > 0 {
 		viewerName = h.lookupUserDisplayName(viewerUID)
 	}
-	c.JSON(200, struct {
-		domain.UnifiedDeliverySheet
-		FormalReview *CollabFormalReviewSummary `json:"formalReview,omitempty"`
-		ViewerUserID int64                      `json:"viewerUserId,omitempty"`
-		ViewerName   string                     `json:"viewerName,omitempty"`
-	}{
-		UnifiedDeliverySheet: sheet,
-		FormalReview:         formalRev,
-		ViewerUserID:         viewerUID,
-		ViewerName:           viewerName,
-	})
+	sheet.FormalReview = formalRev
+	sheet.ViewerUserID = viewerUID
+	sheet.ViewerName = viewerName
+	sheet.DeliveryStage, sheet.NextGap = computeNextGap(sheet)
+	c.JSON(200, sheet)
 }
 
 func (h *collabHandlers) buildUnifiedDeliverySheet(t domain.CollabTopic, entries []domain.CollabEntry) (domain.UnifiedDeliverySheet, error) {
@@ -882,12 +884,16 @@ func (h *collabHandlers) buildUnifiedDeliverySheet(t domain.CollabTopic, entries
 						v.ArtifactCompletenessReason = "unpushed_commit"
 						v.GitFetchHint = ""
 						if len(missingDeps) > 0 {
-							v.UnretrievableArtifacts = appendUniqueFold(v.UnretrievableArtifacts, missingDeps...)
+							v.UnretrievableArtifacts = append([]string(nil), missingDeps...)
 						}
 						if len(v.UnretrievableArtifacts) == 0 {
 							v.UnretrievableArtifacts = candidateRemoteDependentPaths(v.DeliveryCandidate)
 						}
-						v.ArtifactsOmittedCount = max(v.ArtifactsOmittedCount, len(v.UnretrievableArtifacts))
+						if v.PatchDownloadURL != "" && len(v.UnretrievableArtifacts) > 0 {
+							v.ArtifactsOmittedCount = len(v.UnretrievableArtifacts)
+						} else {
+							v.ArtifactsOmittedCount = max(v.ArtifactsOmittedCount, len(v.UnretrievableArtifacts))
+						}
 						v.EvidenceSummary = refreshWithdrawnEvidenceSummary(v.DeliveryCandidate)
 					}
 				}
@@ -1391,7 +1397,7 @@ func computeNextGap(s domain.UnifiedDeliverySheet) (string, string) {
 		return "needs_reverify", label + " 须按最新要求重验" + suffix
 	case v.SourceKind == "loop_verified" && !v.EvidenceComplete:
 		return "in_verification", fmt.Sprintf("%s 证据待补齐 · 缺少%s", label, strings.Join(missingLoopEvidence(v.DeliveryCandidate), "、")) + suffix
-	case v.SourceKind == "loop_verified" && v.ArtifactsOmittedCount > 0 && !v.ArtifactsComplete:
+	case v.SourceKind == "loop_verified" && !v.ArtifactsComplete && (v.ArtifactsOmittedCount > 0 || len(v.UnretrievableArtifacts) > 0 || len(v.RemoteDependencies) > 0):
 		return "in_verification", fmt.Sprintf("%s 交付文件不完整 · 暂不能复核或签收", label) + suffix
 	case v.CodeReview != nil && v.CodeReview.BlindSpotUnacknowledged > 0:
 		return "in_verification", fmt.Sprintf("%s 存在 %d 处未认领技术盲区 · 待研发人工核查", label, v.CodeReview.BlindSpotUnacknowledged) + suffix
@@ -1403,6 +1409,13 @@ func computeNextGap(s domain.UnifiedDeliverySheet) (string, string) {
 			return "needs_reverify", label + " 须复验：" + v.ReverifyReason + suffix
 		}
 		return "needs_reverify", label + " 须按最新决定重验" + suffix
+	case v.LatestStage != domain.AcceptanceStageBusinessAccepted && s.FormalReview != nil && s.FormalReview.Required && !s.FormalReview.Valid &&
+		(v.VerificationStatus == domain.VerificationPassed || v.LatestStage == domain.AcceptanceStageTechReady):
+		reviewer := nonEmptyStr(strings.TrimSpace(s.FormalReview.ReviewerName), nonEmptyStr(strings.TrimSpace(s.Topic.ReviewerName), "指定复核人"))
+		if s.FormalReview.Status == "invalidated" {
+			return "tech_ready", fmt.Sprintf("%s 复核已失效 · 待 %s 重新复核", label, reviewer)
+		}
+		return "tech_ready", fmt.Sprintf("样例通过，待 %s 复核", reviewer)
 	case v.LatestStage != domain.AcceptanceStageBusinessAccepted && v.TargetEnv == domain.DeliveryEnvLocalSample && !acceptedTarget &&
 		(v.VerificationStatus == domain.VerificationPassed || v.LatestStage == domain.AcceptanceStageTechReady):
 		if reqEnv != "" && reqEnv != domain.DeliveryEnvLocalSample {
@@ -1455,9 +1468,19 @@ func formatIncompleteArtifactsMessage(c domain.DeliveryCandidate, actionLabel st
 		if shortHead != "" {
 			commitHint = "（" + shortHead + "）"
 		}
+		missingCount := len(missing)
+		if missingCount == 0 {
+			missingCount = max(1, c.ArtifactsOmittedCount)
+		}
+		if c.PatchDownloadURL != "" {
+			return fmt.Sprintf(
+				"交付文件尚未完整同步到共享仓库：仍有 %d 份先前依赖文件无法通过补丁或 Git 取全（%s），暂不能%s；请先推送对应提交或补传文件后重新交付",
+				missingCount, missingText, actionLabel,
+			)
+		}
 		return fmt.Sprintf(
 			"交付文件尚未同步到共享仓库：仅直链上传 %d/%d 个改动文件，其余 %d 个虽已本地提交%s但未推送到共享仓库，同事无法通过 Git 取全（%s），暂不能%s；请先推送提交或补传文件后重新交付",
-			c.ArtifactsDownloadable, c.ArtifactsTotal, c.ArtifactsOmittedCount, commitHint, missingText, actionLabel,
+			c.ArtifactsDownloadable, c.ArtifactsTotal, missingCount, commitHint, missingText, actionLabel,
 		)
 	default:
 		unretCount := len(missing)
@@ -1513,23 +1536,58 @@ func omittedArtifactPaths(artifacts []domain.DeliveryArtifact) []string {
 	return out
 }
 
+func candidatePatchCoveredSet(c domain.DeliveryCandidate) map[string]bool {
+	if strings.TrimSpace(c.PatchDownloadURL) == "" {
+		return nil
+	}
+	covered := make(map[string]bool)
+	if len(c.PatchCoveredPaths) > 0 {
+		for _, p := range c.PatchCoveredPaths {
+			if k := strings.ToLower(strings.TrimSpace(p)); k != "" {
+				covered[k] = true
+			}
+		}
+		return covered
+	}
+	// Backward compatibility when older/test payloads set PatchDownloadURL without explicit PatchCoveredPaths:
+	// a round's changes.patch ONLY covers files reported in THAT round's c.Artifacts (never untouched prior-round deps).
+	for _, a := range c.Artifacts {
+		if a.Change == "patch" || a.Change == "deleted" {
+			continue
+		}
+		if k := strings.ToLower(strings.TrimSpace(a.Path)); k != "" {
+			covered[k] = true
+		}
+	}
+	return covered
+}
+
 func candidateRemoteDependentPaths(c domain.DeliveryCandidate) []string {
+	patchCovered := candidatePatchCoveredSet(c)
 	var out []string
-	for _, dep := range c.RemoteDependencies {
-		if p := strings.TrimSpace(dep.Path); p != "" {
+	addIfUncovered := func(paths ...string) {
+		for _, raw := range paths {
+			p := strings.TrimSpace(raw)
+			if p == "" || patchCovered[strings.ToLower(p)] {
+				continue
+			}
 			out = appendUniqueFold(out, p)
 		}
 	}
-	out = appendUniqueFold(out, c.RemoteArtifactPaths...)
-	out = appendUniqueFold(out, c.UnretrievableArtifacts...)
-	out = appendUniqueFold(out, omittedArtifactPaths(c.Artifacts)...)
+	for _, dep := range c.RemoteDependencies {
+		addIfUncovered(dep.Path)
+	}
+	addIfUncovered(c.RemoteArtifactPaths...)
+	addIfUncovered(c.UnretrievableArtifacts...)
+	addIfUncovered(omittedArtifactPaths(c.Artifacts)...)
 	return out
 }
 
 func candidateEffectiveRemoteDeps(c domain.DeliveryCandidate) []domain.DeliveryRemoteDependency {
-	if c.SourceKind != "loop_verified" || c.PatchDownloadURL != "" {
+	if c.SourceKind != "loop_verified" {
 		return nil
 	}
+	patchCovered := candidatePatchCoveredSet(c)
 	seen := map[string]bool{}
 	var out []domain.DeliveryRemoteDependency
 	addDep := func(d domain.DeliveryRemoteDependency) {
@@ -1538,7 +1596,7 @@ func candidateEffectiveRemoteDeps(c domain.DeliveryCandidate) []domain.DeliveryR
 			return
 		}
 		k := strings.ToLower(p)
-		if seen[k] {
+		if patchCovered[k] || seen[k] {
 			return
 		}
 		seen[k] = true
@@ -1551,7 +1609,7 @@ func candidateEffectiveRemoteDeps(c domain.DeliveryCandidate) []domain.DeliveryR
 	// Only synthesize fallback remote dependencies from RemoteArtifactPaths or omitted artifacts
 	// when the candidate actually recorded remote-dependent paths or omitted files with a real
 	// headCommit (never on synthetic metadata-only test candidates where HeadCommit == "").
-	if len(c.RemoteArtifactPaths) > 0 || (c.ArtifactsOmittedCount > 0 && strings.TrimSpace(c.HeadCommit) != "") {
+	if len(c.RemoteArtifactPaths) > 0 || (c.PatchDownloadURL == "" && c.ArtifactsOmittedCount > 0 && strings.TrimSpace(c.HeadCommit) != "") {
 		for _, p := range candidateRemoteDependentPaths(c) {
 			addDep(domain.DeliveryRemoteDependency{
 				Path:         p,
@@ -1583,9 +1641,10 @@ func candidateAncestorsContain(c domain.DeliveryCandidate, commit string) bool {
 
 // verifyCandidateRemoteDependencies checks live shared-remote reachability for EVERY
 // file path that recipients must retrieve via Git — including dependencies inherited
-// from earlier rounds (V1/V2) even when the current round (V3) only modified small files.
+// from earlier rounds (V1/V2) even when the current round (V3) has a changes.patch
+// covering only V3's own files!
 func verifyCandidateRemoteDependencies(store *repo.Store, t domain.CollabTopic, c domain.DeliveryCandidate) (missingPaths []string, withdrawn bool) {
-	if c.SourceKind != "loop_verified" || c.PatchDownloadURL != "" {
+	if c.SourceKind != "loop_verified" {
 		return nil, false
 	}
 	type checkRes struct {
@@ -1631,7 +1690,7 @@ func verifyCandidateRemoteDependencies(store *repo.Store, t domain.CollabTopic, 
 			withdrawn = true
 		}
 	}
-	if len(deps) == 0 && c.ArtifactsOmittedCount > 0 && c.OmittedFilesCommittedInHead && curHead != "" {
+	if len(deps) == 0 && c.PatchDownloadURL == "" && c.ArtifactsOmittedCount > 0 && c.OmittedFilesCommittedInHead && curHead != "" {
 		if checked, present := checkCommit(c.RepositoryID, c.RepoOrigin, curHead); checked && !present {
 			withdrawn = true
 		}
@@ -1645,13 +1704,18 @@ func refreshWithdrawnEvidenceSummary(c domain.DeliveryCandidate) string {
 		"（验证证据齐全；",
 		"（已补推先前提交",
 		"（交付文件尚未同步到共享仓库",
+		"（交付文件尚未完整同步到共享仓库",
 		"（交付文件不完整",
+		"（共享仓库分支或提交已不可用",
 	} {
 		if idx := strings.Index(base, marker); idx >= 0 {
 			base = strings.TrimSpace(base[:idx])
 		}
 	}
-	missing := candidateRemoteDependentPaths(c)
+	missing := append([]string(nil), c.UnretrievableArtifacts...)
+	if len(missing) == 0 {
+		missing = candidateRemoteDependentPaths(c)
+	}
 	count := len(missing)
 	if count == 0 {
 		count = max(1, c.ArtifactsOmittedCount)

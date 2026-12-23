@@ -1046,3 +1046,102 @@ test('WExam P1 (31e2a709 teamcache & owndirect): stale running workSummary + del
   assert.equal(presOwn.displayLabel, '等你确认', 'P1 REPRODUCED [owndirect]: self-signer must remain 等你确认 instead of degrading to 等林溪确认');
   assert.equal(presOwn.forMe, true);
 });
+
+test('WExam P1/P2 (e7eb69b6 teamself/teamonce/teamcache): stale waiting_review detail with approved deliverySheet.formalReview must flip to signer, and candidateChip must not show 可验收 while review pending', async () => {
+  const { deliverySheet, candidateChip } = await import('../studio/state/deliverySheet.ts');
+  const v1Cand = {
+    id: 'dc_team_e7eb',
+    round: 1,
+    versionLabel: 'V1',
+    commitOrRef: 'abc1234',
+    targetEnv: 'local_sample',
+    verificationStatus: 'passed',
+    evidenceComplete: true,
+    createdAt: '2026-12-23T01:00:05Z',
+    isCurrent: true,
+    receipts: [],
+    autoTestRuns: [],
+  };
+  const teamTopic = {
+    id: 'ct_teamself_e7eb',
+    projectId: 'proj-wexam',
+    slug: 'teamself',
+    title: '断点续学',
+    status: 'active',
+    activeRound: 1,
+    docMarkdown: '实现断点续学',
+    assigneeUserId: 4,
+    assigneeName: '林溪',
+    reviewerUserId: 5,
+    reviewerName: '苏宁',
+    signerUserId: 3,
+    signerName: '周悦',
+    createdBy: '周悦',
+    createdAt: '2026-12-23T01:00:00Z',
+    updatedAt: '2026-12-23T01:05:00Z',
+  };
+
+  // 1. teamself (Zhouyue viewing): detail.workSummary is stale at waiting_review (nextActor='苏宁', forMe=false),
+  //    while deliverySheet ALREADY carries formalReview={required:true, valid:true, status:'approved'} & viewerUserId=3!
+  const staleWaitingReviewForZhouyue = {
+    topic: teamTopic,
+    sources: [],
+    entries: [],
+    commands: [],
+    latestRun: { id: 'run_1', round: 1, status: 'done', verdict: 'review', createdAt: '2026-12-23T01:00:01Z', updatedAt: '2026-12-23T01:00:05Z' },
+    formalReview: { required: true, status: 'pending', valid: false, reviewerUserId: 5, reviewerName: '苏宁' },
+    deliverySheet: {
+      topic: { id: teamTopic.id, projectId: teamTopic.projectId, title: teamTopic.title, status: 'active', signerUserId: 3, signerName: '周悦', reviewerUserId: 5, reviewerName: '苏宁', updatedAt: '2026-12-23T01:06:00Z' },
+      deliveryStage: 'tech_ready',
+      currentCandidateId: v1Cand.id,
+      currentCandidate: v1Cand,
+      candidates: [v1Cand],
+      acceptanceReceipts: [],
+      linkedAutoTestRuns: [],
+      formalReview: { required: true, status: 'approved', valid: true, reviewerUserId: 5, reviewerName: '苏宁' },
+      viewerUserId: 3,
+      viewerName: '周悦',
+      nextGap: '样例通过，可验收 · 责任人：周悦',
+      generatedAt: '2026-12-23T01:06:00Z',
+    },
+    workSummary: {
+      state: 'waiting_review',
+      stateLabel: '待苏宁复核',
+      nextActor: '苏宁',
+      assigneeUserId: 4,
+      assigneeName: '林溪',
+      reviewerUserId: 5,
+      reviewerName: '苏宁',
+      signerUserId: 3,
+      signerName: '周悦',
+      round: 1,
+      forMe: false,
+      allowedActions: [],
+    },
+  };
+  const presZhou = taskPresentation(teamTopic, staleWaitingReviewForZhouyue, null, undefined, null);
+  assert.equal(presZhou.displayLabel, '等你确认', 'P1 REPRODUCED [teamself]: stale waiting_review detail kept 苏宁 instead of 等你确认!');
+  assert.equal(presZhou.forMe, true, 'P1 REPRODUCED [teamself]: signer Zhouyue must have forMe=true once formalReview is approved!');
+
+  // 2. teamonce (Linxi viewing): same stale waiting_review detail, viewerUserId=4 (林溪) -> MUST say 等周悦确认, forMe=false!
+  const staleWaitingReviewForLinxi = {
+    ...staleWaitingReviewForZhouyue,
+    deliverySheet: { ...staleWaitingReviewForZhouyue.deliverySheet, viewerUserId: 4, viewerName: '林溪' },
+  };
+  const presLin = taskPresentation(teamTopic, staleWaitingReviewForLinxi, null, undefined, null);
+  assert.equal(presLin.displayLabel, '等周悦确认', 'P1 REPRODUCED [teamonce]: stale waiting_review detail showed 苏宁 instead of 等周悦确认!');
+  assert.equal(presLin.forMe, false);
+
+  // 3. P2 (teamcache candidateChip): when formalReview is pending, candidateChip MUST NOT show "可验收" even if gap string says so!
+  const pendingRevDetail = {
+    ...staleWaitingReviewForZhouyue,
+    deliverySheet: {
+      ...staleWaitingReviewForZhouyue.deliverySheet,
+      formalReview: { required: true, status: 'pending', valid: false, reviewerUserId: 5, reviewerName: '苏宁' },
+      nextGap: '样例通过，可验收 · 责任人：周悦',
+    },
+  };
+  const chip = candidateChip(deliverySheet(pendingRevDetail));
+  assert.ok(!chip.includes('可验收'), `P2 REPRODUCED [teamcache candidateChip]: should not say 可验收 while 苏宁 review pending, got ${chip}`);
+  assert.ok(chip.includes('苏宁') && chip.includes('复核'), `P2 [teamcache candidateChip]: expected 待 苏宁 复核, got ${chip}`);
+});

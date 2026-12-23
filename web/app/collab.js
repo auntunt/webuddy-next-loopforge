@@ -4619,8 +4619,9 @@ function collabRenderProgress() {
   const reverifyBtn = result.querySelector('[data-reverify]');
   if (reverifyBtn) reverifyBtn.onclick = collabAction(async e => {
     const button = e.currentTarget;
-    if (button.disabled) return;
+    if (button.disabled || collabFollowInFlight[t.id]) return;
     const followSnap = collabSnapshotFollowDraft(t.id, candidate);
+    collabFollowInFlight[t.id] = true;
     button.disabled = true;
     collabSetFollowEditorLocked(true);
     try {
@@ -4677,6 +4678,7 @@ function collabRenderProgress() {
       }
       throw err;
     } finally {
+      delete collabFollowInFlight[t.id];
       collabSetFollowEditorLocked(false);
       if (button.isConnected) button.disabled = false;
     }
@@ -4700,8 +4702,9 @@ function collabRenderProgress() {
   const adoptLateBtn = result.querySelector('[data-adopt-late-feedback]');
   if (adoptLateBtn) adoptLateBtn.onclick = collabAction(async e => {
     const button = e.currentTarget;
-    if (button.disabled) return;
+    if (button.disabled || collabFollowInFlight[t.id]) return;
     const followSnap = collabSnapshotFollowDraft(t.id, candidate);
+    collabFollowInFlight[t.id] = true;
     button.disabled = true;
     collabSetFollowEditorLocked(true);
     try {
@@ -4761,6 +4764,7 @@ function collabRenderProgress() {
       }
       throw err;
     } finally {
+      delete collabFollowInFlight[t.id];
       collabSetFollowEditorLocked(false);
       if (button.isConnected) button.disabled = false;
     }
@@ -4780,7 +4784,12 @@ function collabRenderProgress() {
     } else if (collabIsFollowDraftStale(followUps[t.id], curProgress?.candidate)) {
       const prev = followUps[t.id];
       const oldLbl = collabFollowDraftVersionLabel(prev, curDetail);
-      followUps[t.id] = collabNewFollowDraft(curDetail, curProgress, '', {text: prev.text, label: oldLbl});
+      followUps[t.id] = collabNewFollowDraft(curDetail, curProgress, '', {
+        text: prev.text,
+        label: oldLbl,
+        candidateId: prev.candidateId || '',
+        expectedRound: Number(prev.expectedRound || 0),
+      });
       if (form?.elements?.text) form.elements.text.value = '';
       collabPersist();
     }
@@ -4903,6 +4912,7 @@ function collabIsFollowDraftStale(draft, candidate) {
 }
 let collabFollowDraftRevSeq = 0;
 const collabFollowDraftRevByTopic = {};
+const collabFollowInFlight = {};
 function collabBumpFollowDraftRev(topicId) {
   collabFollowDraftRevSeq += 1;
   collabFollowDraftRevByTopic[topicId] = collabFollowDraftRevSeq;
@@ -4945,10 +4955,27 @@ function collabSetFollowEditorLocked(locked) {
   const submitBtn = form?.querySelector?.('button');
   if (submitBtn) submitBtn.disabled = Boolean(locked);
   const notice = $('#ctFollowNotice');
-  for (const sel of ['#ctFollowCarryOver', '#ctFollowRewrite', '#ctFollowReplacePrev', '#ctFollowDiscardPrev', '#ctFollowUndoCarryOver']) {
+  for (const sel of ['#ctFollowCarryOver', '#ctFollowRewrite', '#ctFollowReplacePrev', '#ctFollowDiscardPrev', '#ctFollowUndoCarryOver', '#ctFollowDismissUndo']) {
     const el = notice?.querySelector?.(sel);
     if (el) el.disabled = Boolean(locked);
   }
+  const resEl = $('#ctResult');
+  for (const sel of ['[data-reverify]', '[data-adopt-late-feedback]']) {
+    const el = resEl?.querySelector?.(sel);
+    if (el) el.disabled = Boolean(locked);
+  }
+}
+function collabRestorePreviousDraft(topicId, prevDraft) {
+  if (!prevDraft || !String(prevDraft.text || '').trim()) return false;
+  followUps[topicId] = {
+    candidateId: prevDraft.candidateId || 'prev-version',
+    candidateLabel: prevDraft.label || '旧版本',
+    expectedRound: Number(prevDraft.expectedRound || 1),
+    text: String(prevDraft.text),
+    requestId: collabRequestId(),
+  };
+  collabPersist();
+  return true;
 }
 function collabClearSubmittedFollowDraft(snap) {
   if (!snap) return false;
@@ -4958,6 +4985,9 @@ function collabClearSubmittedFollowDraft(snap) {
   const form = isCurrentTopic ? $('#ctFollow') : null;
   if (collabIsFollowDraftStale(draft, candidate)) return false;
   if (form?.dataset?.staleDraft === '1') return false;
+  const untouchedPrev = (draft?.previousDraft && String(draft.previousDraft.text || '').trim())
+    ? {...draft.previousDraft}
+    : null;
   const curRev = collabGetFollowDraftRev(topicId);
   const curDraftText = String(draft?.text ?? '');
   const curFormVal = form?.elements?.text ? String(form.elements.text.value ?? '') : null;
@@ -4979,6 +5009,9 @@ function collabClearSubmittedFollowDraft(snap) {
           draftRev: curRev,
         };
       }
+      if (untouchedPrev && !followUps[topicId].previousDraft) {
+        followUps[topicId].previousDraft = untouchedPrev;
+      }
       collabPersist();
       if (form?.elements?.text && form.elements.text.value !== preserved) {
         form.elements.text.value = preserved;
@@ -4988,6 +5021,11 @@ function collabClearSubmittedFollowDraft(snap) {
     return true;
   }
   if (!hadActiveDraft) return false;
+  if (untouchedPrev) {
+    collabRestorePreviousDraft(topicId, untouchedPrev);
+    if (form?.elements?.text) form.elements.text.value = '';
+    return true;
+  }
   if (followUps[topicId]) {
     delete followUps[topicId];
     collabPersist();
@@ -5027,7 +5065,12 @@ function collabNewFollowDraft(detail, progress, text = '', previousDraft = null)
     requestId: collabRequestId(),
   };
   if (previousDraft && String(previousDraft.text || '').trim()) {
-    out.previousDraft = {text: String(previousDraft.text), label: String(previousDraft.label || '旧版本')};
+    out.previousDraft = {
+      text: String(previousDraft.text),
+      label: String(previousDraft.label || '旧版本'),
+      candidateId: previousDraft.candidateId || '',
+      expectedRound: Number(previousDraft.expectedRound || 0),
+    };
   }
   return out;
 }
@@ -5077,11 +5120,16 @@ function collabSyncFollowUpForm(t, progress) {
   const detail = collabUI.detail?.topic?.id === id ? collabUI.detail : null;
   const prog = progress || (detail ? collabProgress(detail) : null);
   const resolved = collabIsFinallyResolved(t, prog);
-  const draft = followUps[id];
+  let draft = followUps[id];
   const esc = escapeHTML;
   if (resolved) {
     if (form) form.hidden = true;
-    const text = String(draft?.text || '');
+    let text = String(draft?.text || '');
+    if (!text.trim() && draft?.previousDraft && String(draft.previousDraft.text || '').trim()) {
+      collabRestorePreviousDraft(id, draft.previousDraft);
+      draft = followUps[id];
+      text = String(draft?.text || '');
+    }
     if (!notice) return;
     if (!text.trim()) {
       if (!notice.hidden || notice.innerHTML) { notice.hidden = true; notice.innerHTML = ''; notice.renderKey = ''; }
@@ -5413,27 +5461,33 @@ function collabSyncFollowUpForm(t, progress) {
   if (collabIsFollowDraftStale(draft, curCand)) {
     const oldText = String(draft.text || '');
     if (!oldText.trim()) {
-      delete followUps[id];
-      collabPersist();
-      if (form) form.hidden = true;
-      if (notice && (!notice.hidden || notice.innerHTML)) { notice.hidden = true; notice.innerHTML = ''; notice.renderKey = ''; }
-      return;
+      if (draft.previousDraft && String(draft.previousDraft.text || '').trim()) {
+        collabRestorePreviousDraft(id, draft.previousDraft);
+        draft = followUps[id];
+      } else {
+        delete followUps[id];
+        collabPersist();
+        if (form) form.hidden = true;
+        if (notice && (!notice.hidden || notice.innerHTML)) { notice.hidden = true; notice.innerHTML = ''; notice.renderKey = ''; }
+        return;
+      }
     }
+    const staleOldText = String(draft.text || '');
     if (form) {
       form.hidden = true;
       if (form.dataset) form.dataset.staleDraft = '1';
-      if (form.elements?.text && form.elements.text.value !== oldText) form.elements.text.value = oldText;
+      if (form.elements?.text && form.elements.text.value !== staleOldText) form.elements.text.value = staleOldText;
     }
     if (!notice) return;
     const oldVerLabel = collabFollowDraftVersionLabel(draft, detail);
-    const key = JSON.stringify(['stale', id, oldVerLabel, curVerLabel, oldText]);
+    const key = JSON.stringify(['stale', id, oldVerLabel, curVerLabel, staleOldText]);
     notice.hidden = false;
     if (notice.renderKey === key) return;
     notice.renderKey = key;
     notice.innerHTML = `<div class="ct-card ct-device-card" role="status">
       <strong>你有一份针对 ${esc(oldVerLabel)} 的未发送意见</strong>
       <p class="ct-muted">当前最新交付已更新为 ${esc(curVerLabel)}，原草稿已保留且不会自动发送。请选择将其带到 ${esc(curVerLabel)} 修改，或针对 ${esc(curVerLabel)} 重新编写。</p>
-      <pre style="white-space:pre-wrap;margin:6px 0;padding:8px;border:1px solid var(--border,rgba(128,128,128,.25));border-radius:6px;max-height:140px;overflow:auto">${esc(oldText)}</pre>
+      <pre style="white-space:pre-wrap;margin:6px 0;padding:8px;border:1px solid var(--border,rgba(128,128,128,.25));border-radius:6px;max-height:140px;overflow:auto">${esc(staleOldText)}</pre>
       <div class="ct-card-actions">
         <button type="button" class="ct-btn-primary" id="ctFollowCarryOver">带到 ${esc(curVerLabel)} 修改</button>
         <button type="button" id="ctFollowRewrite">重新写</button>
@@ -5444,7 +5498,7 @@ function collabSyncFollowUpForm(t, progress) {
       if (carryBtn.disabled) return;
       const curD = collabUI.detail?.topic?.id === id ? collabUI.detail : detail;
       const curP = curD ? collabProgress(curD) : prog;
-      const txt = String(followUps[id]?.text ?? oldText);
+      const txt = String(followUps[id]?.text ?? staleOldText);
       followUps[id] = collabNewFollowDraft(curD, curP, txt);
       collabBumpFollowDraftRev(id);
       collabPersist();
@@ -5497,7 +5551,12 @@ function collabSyncFollowUpForm(t, progress) {
         if (hasLive) {
           followUps[id].undoCarryOver = {
             mode: 'append', prevText: liveText, separator: '\n\n', resultText: nextText,
-            previousDraft: {text: prevTxt, label: prevLbl},
+            previousDraft: {
+              text: prevTxt,
+              label: prevLbl,
+              candidateId: followUps[id].previousDraft?.candidateId || '',
+              expectedRound: Number(followUps[id].previousDraft?.expectedRound || 0),
+            },
           };
         } else {
           delete followUps[id].undoCarryOver;
@@ -5520,7 +5579,12 @@ function collabSyncFollowUpForm(t, progress) {
         if (!followUps[id] || !followUps[id].previousDraft) return;
         followUps[id].undoCarryOver = {
           mode: 'replace', prevText: liveText, resultText: prevTxt,
-          previousDraft: {text: prevTxt, label: prevLbl},
+          previousDraft: {
+            text: prevTxt,
+            label: prevLbl,
+            candidateId: followUps[id].previousDraft?.candidateId || '',
+            expectedRound: Number(followUps[id].previousDraft?.expectedRound || 0),
+          },
         };
         followUps[id].text = prevTxt;
         delete followUps[id].previousDraft;
@@ -5574,7 +5638,12 @@ function collabSyncFollowUpForm(t, progress) {
           partial = false;
         }
         followUps[id].text = targetText;
-        followUps[id].previousDraft = {text: String(snap.previousDraft.text), label: String(snap.previousDraft.label || '旧版本')};
+        followUps[id].previousDraft = {
+          text: String(snap.previousDraft.text),
+          label: String(snap.previousDraft.label || '旧版本'),
+          candidateId: snap.previousDraft.candidateId || '',
+          expectedRound: Number(snap.previousDraft.expectedRound || 0),
+        };
         delete followUps[id].undoCarryOver;
         collabPersist();
         if (form?.elements?.text) form.elements.text.value = followUps[id].text;
@@ -5632,10 +5701,11 @@ function collabBindFollowUp(t) {
     const hasPendingLate = Number(curDetail?.workSummary?.lateFeedbackCount || 0) > 0;
     const resolvedText = String(follow?.text || form.elements.text?.value || '').trim()
       || (hasPendingLate ? '请将待处理补充意见一并纳入下一轮修改' : '');
-    if (button?.disabled || !resolvedText) return;
+    if (button?.disabled || collabFollowInFlight[id] || !resolvedText) return;
     if (follow && !follow.text?.trim()) follow.text = resolvedText;
     const followSnap = collabSnapshotFollowDraft(id, curProgAtClick?.candidate);
     const snapFeedback = follow ? String(follow.text || resolvedText) : resolvedText;
+    collabFollowInFlight[id] = true;
     if (button) button.disabled = true;
     form.elements.text.readOnly = true;
     collabSetFollowEditorLocked(true);
@@ -5711,6 +5781,8 @@ function collabBindFollowUp(t) {
       }
       throw err;
     } finally {
+      delete collabFollowInFlight[id];
+      collabSetFollowEditorLocked(false);
       if (button) button.disabled = false;
       form.elements.text.readOnly = false;
     }

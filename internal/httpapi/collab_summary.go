@@ -80,23 +80,9 @@ type CollabExecutionTargetView struct {
 	AuthBoundaryNote string                `json:"authBoundaryNote,omitempty"`
 }
 
-// CollabFormalReviewSummary summarizes the designated reviewer's conclusion on
-// the current delivery candidate.
-type CollabFormalReviewSummary struct {
-	ID                 string    `json:"id,omitempty"`
-	CandidateID        string    `json:"candidateId,omitempty"`
-	VersionLabel       string    `json:"versionLabel,omitempty"`
-	Round              int       `json:"round,omitempty"`
-	Status             string    `json:"status"` // pending | approved | returned | invalidated
-	ReviewerUserID     int64     `json:"reviewerUserId,omitempty"`
-	ReviewerName       string    `json:"reviewerName,omitempty"`
-	Note               string    `json:"note,omitempty"`
-	FileDigest         string    `json:"fileDigest,omitempty"`
-	Valid              bool      `json:"valid"`
-	InvalidReason      string    `json:"invalidReason,omitempty"`
-	ReviewedAt         time.Time `json:"reviewedAt,omitempty"`
-	Required           bool      `json:"required"`
-}
+// CollabFormalReviewSummary aliases domain.DeliveryFormalReviewSummary so server
+// responses and Companion proxy round-trips share the exact same schema.
+type CollabFormalReviewSummary = domain.DeliveryFormalReviewSummary
 
 // CollabReceiptSummary summarizes business signoff for unified page views.
 type CollabReceiptSummary struct {
@@ -814,7 +800,13 @@ func (h *collabHandlers) buildCollabWorkSummary(
 	}
 	if artifactsIncomplete {
 		s.ArtifactsIncomplete = true
-		missingPaths := appendUniqueFold(liveMissingDeps, candidateRemoteDependentPaths(sheet.CurrentCandidate.DeliveryCandidate)...)
+		missingPaths := append([]string(nil), liveMissingDeps...)
+		if len(missingPaths) == 0 {
+			missingPaths = appendUniqueFold(missingPaths, sheet.CurrentCandidate.UnretrievableArtifacts...)
+		}
+		if len(missingPaths) == 0 {
+			missingPaths = appendUniqueFold(missingPaths, candidateRemoteDependentPaths(sheet.CurrentCandidate.DeliveryCandidate)...)
+		}
 		if len(missingPaths) > 0 {
 			s.UnretrievableArtifacts = append([]string(nil), missingPaths...)
 		}

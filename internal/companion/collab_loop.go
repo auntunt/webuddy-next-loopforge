@@ -350,6 +350,48 @@ func (l *CollabLoops) ListPending() []CollabLoopState {
 	return out
 }
 
+// RecentFinishedLoop is a lightweight watermark exposed by /api/health so desktop
+// clients never miss a fast task that started and finished between 600ms UI polls.
+type RecentFinishedLoop struct {
+	TopicID    string `json:"topicId"`
+	LoopID     string `json:"loopId"`
+	Round      int    `json:"round"`
+	Status     string `json:"status"`
+	FinishedAt string `json:"finishedAt"`
+}
+
+// RecentFinished returns latest-per-topic loops that completed (review/done) within window.
+func (l *CollabLoops) RecentFinished(window time.Duration) []RecentFinishedLoop {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if window <= 0 {
+		window = 2 * time.Minute
+	}
+	cutoff := time.Now().UTC().Add(-window)
+	var out []RecentFinishedLoop
+	for _, s := range l.states {
+		if l.find(s.TopicID, "").ID != s.ID {
+			continue
+		}
+		if s.Status != "review" && s.Status != "done" {
+			continue
+		}
+		if !s.UpdatedAt.IsZero() && s.UpdatedAt.After(cutoff) {
+			out = append(out, RecentFinishedLoop{
+				TopicID:    s.TopicID,
+				LoopID:     s.ID,
+				Round:      s.Round,
+				Status:     s.Status,
+				FinishedAt: s.UpdatedAt.UTC().Format(time.RFC3339Nano),
+			})
+		}
+	}
+	slices.SortFunc(out, func(a, b RecentFinishedLoop) int {
+		return strings.Compare(b.FinishedAt, a.FinishedAt)
+	})
+	return out
+}
+
 func (l *CollabLoops) save(s *CollabLoopState) error {
 	s.StateVersion++
 	s.UpdatedAt = time.Now().UTC()

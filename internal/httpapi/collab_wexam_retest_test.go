@@ -4042,3 +4042,569 @@ func TestWExam31e2a709RetestGaps(t *testing.T) {
 		}
 	})
 }
+
+func TestWExamE7eb69b6RetestGaps(t *testing.T) {
+	t.Setenv("AGENTFLOW_AUTH_REQUIRED", "1")
+	t.Setenv("AGENTFLOW_SESSION_SECRET", "wexam-e7eb69b6-secret-0123456789abcd")
+	t.Setenv("WEBUDDY_SIGNUP_ENABLED", "1")
+	t.Setenv("WEBUDDY_DATA_DIR", t.TempDir())
+
+	feishuSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/auth/v3/tenant_access_token/internal":
+			_, _ = w.Write([]byte(`{"code":0,"tenant_access_token":"tok-e7eb","expire":7200}`))
+		case strings.HasPrefix(r.URL.Path, "/im/v1/messages/") && strings.HasSuffix(r.URL.Path, "/reply"),
+			r.URL.Path == "/im/v1/messages":
+			_, _ = w.Write([]byte(`{"code":0,"msg":"ok","data":{"message_id":"om_bot_e7eb"}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer feishuSrv.Close()
+
+	store, err := repo.OpenTest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	notifSvc := notification.New(store)
+	notifSvc.PublicURL = "http://127.0.0.1:41065"
+	notifSvc.FeishuApp.APIBase = feishuSrv.URL
+	srv := NewWithNotifications(store, engine.New(store, runtime.NewManager(filepath.Join(t.TempDir(), "ws"))), tracker.NewService(), "", "", notifSvc)
+
+	regIdx := 0
+	register := func(loginName, cnName string) (domain.User, *http.Cookie) {
+		t.Helper()
+		regIdx++
+		raw, _ := json.Marshal(map[string]any{"login": loginName, "password": "pass12345678", "name": cnName})
+		req := httptest.NewRequest(http.MethodPost, "http://example.com/api/auth/register", bytes.NewReader(raw))
+		req.RemoteAddr = fmt.Sprintf("10.97.0.%d:12345", regIdx)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", "http://example.com")
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("register %s failed (%d): %s", loginName, w.Code, w.Body.String())
+		}
+		var out struct {
+			User domain.User `json:"user"`
+		}
+		_ = json.Unmarshal(w.Body.Bytes(), &out)
+		if cnName != "" && out.User.ID > 0 {
+			out.User.ChineseName = cnName
+			_ = store.PutUser(out.User)
+		}
+		for _, ck := range w.Result().Cookies() {
+			if ck.Value != "" {
+				return out.User, ck
+			}
+		}
+		t.Fatalf("no cookie for %s", loginName)
+		return domain.User{}, nil
+	}
+
+	_, _ = register("e7eb_admin", "管理员")
+	zhouyue, ckZhou := register("zhouyue", "周悦")
+	linxi, ckLin := register("linxi", "林溪")
+	suning, ckSu := register("suning", "苏宁")
+
+	members := []domain.ProjectMember{
+		{UserID: zhouyue.ID, Role: "owner"},
+		{UserID: linxi.ID, Role: "member"},
+		{UserID: suning.ID, Role: "member"},
+	}
+	otherProj := domain.Project{ID: "proj-other", Key: "OTHER", Name: "其他业务", OwnerID: zhouyue.ID, Members: members}
+	wexamProj := domain.Project{ID: "proj-wexam", Key: "WEXAM", Name: "WExam", OwnerID: zhouyue.ID, Members: members}
+	for _, p := range []domain.Project{otherProj, wexamProj} {
+		if err := store.PutProject(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	bot := domain.NotificationBot{
+		ID: "bot-e7eb", ProjectID: otherProj.ID, OwnerID: zhouyue.ID,
+		Provider: domain.BotProviderFeishuApp, Name: "Webuddy", BotID: "cli_e7eb_test",
+		VerificationToken: "vtok_e7eb", Enabled: true, InteractionEnabled: true, SecretConfigured: true,
+	}
+	if err := store.SaveNotificationBot(bot, "secret-e7eb"); err != nil {
+		t.Fatal(err)
+	}
+	for _, b := range []domain.BotUserBinding{
+		{ID: "bind-z-e7eb", BotID: bot.BotID, SenderID: "ou_zhouyue", UserID: zhouyue.ID},
+		{ID: "bind-l-e7eb", BotID: bot.BotID, SenderID: "ou_linxi", UserID: linxi.ID},
+		{ID: "bind-s-e7eb", BotID: bot.BotID, SenderID: "ou_suning", UserID: suning.ID},
+	} {
+		if err := store.DB.Create(&b).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	callAs := func(ck *http.Cookie, method, path string, payload any) *httptest.ResponseRecorder {
+		var body []byte
+		if payload != nil {
+			body, _ = json.Marshal(payload)
+		}
+		req := httptest.NewRequest(method, "http://example.com"+path, bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", "http://example.com")
+		if ck != nil {
+			req.AddCookie(ck)
+		}
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, req)
+		return w
+	}
+
+	postFeishu := func(evID, text, parentID string) map[string]any {
+		contentJSON, _ := json.Marshal(map[string]string{"text": text})
+		msg := map[string]any{
+			"message_id": "om_" + evID, "chat_id": "oc_e7eb_p2p",
+			"chat_type": "p2p", "message_type": "text", "content": string(contentJSON),
+		}
+		if parentID != "" {
+			msg["parent_id"] = parentID
+		}
+		w := callAs(nil, http.MethodPost, "/api/integrations/feishu/events", map[string]any{
+			"schema": "2.0",
+			"header": map[string]any{"event_id": evID, "event_type": "im.message.receive_v1", "token": "vtok_e7eb", "app_id": bot.BotID},
+			"event": map[string]any{
+				"sender":  map[string]any{"sender_type": "user", "sender_id": map[string]any{"open_id": "ou_zhouyue"}},
+				"message": msg,
+			},
+		})
+		if w.Code != http.StatusOK {
+			t.Fatalf("feishu %s status %d: %s", evID, w.Code, w.Body.String())
+		}
+		var out map[string]any
+		_ = json.Unmarshal(w.Body.Bytes(), &out)
+		return out
+	}
+
+	// ---- P0-1 & P0-3: Wrapped title, blockquote card, multi-ref conflicts, and business 备注：/时间： preservation ----
+	t.Run("P0_1_And_P0_3_FeishuReplyRoutingConflictAndNotePreservation", func(t *testing.T) {
+		mkBlockedPair := func(tag string) (wexamID, wexamShort, wexamKey, otherID, otherShort, otherKey, wexamMsgID string) {
+			t.Helper()
+			// Clean previous open questions so OTHER default fallback can easily fire if parser misses ref!
+			for _, pid := range []string{wexamProj.ID, otherProj.ID} {
+				if tops, err := store.ListCollabTopics(pid); err == nil {
+					for _, tp := range tops {
+						tp.Status = "resolved"
+						_, _ = store.UpdateCollabTopic(tp)
+					}
+				}
+			}
+			createQ := func(pid, title, qText string) (string, string, string) {
+				w := callAs(ckZhou, http.MethodPost, "/api/collab/work-requests", map[string]any{
+					"projectId": pid, "title": title, "description": title,
+					"assigneeUserId": linxi.ID, "reviewerUserId": suning.ID, "signerUserId": zhouyue.ID,
+				})
+				if w.Code != http.StatusCreated {
+					t.Fatalf("create %s failed: %d %s", tag, w.Code, w.Body.String())
+				}
+				var res struct {
+					Topic struct {
+						ID            string `json:"id"`
+						LinkedIssueID string `json:"linkedIssueId"`
+					} `json:"topic"`
+				}
+				_ = json.Unmarshal(w.Body.Bytes(), &res)
+				tid := res.Topic.ID
+				short := feishuShortID(tid)
+				key := ""
+				if iss, ok := store.Issue(res.Topic.LinkedIssueID); ok {
+					if pr, ok2 := store.Project(pid); ok2 {
+						key = fmt.Sprintf("%s-%d", pr.Key, iss.Number)
+					}
+				}
+				wq := callAs(ckLin, http.MethodPost, "/api/collab/topics/"+tid+"/loop-events", map[string]any{
+					"eventId": "evq-" + tag + "-" + short, "kind": "question", "source": "loop",
+					"round": 1, "tool": "codex", "questionId": "q_" + short, "question": qText,
+				})
+				if wq.Code != http.StatusOK {
+					t.Fatalf("question %s failed: %d %s", tag, wq.Code, wq.Body.String())
+				}
+				return tid, short, key
+			}
+			wexamID, wexamShort, wexamKey = createQ(wexamProj.ID, "学生错题重新练习，答对奖励多少星？", "每题答对奖励多少颗星？")
+			otherID, otherShort, otherKey = createQ(otherProj.ID, "年度经营报表使用什么金额单位？", "金额单位用元还是万元？")
+			wexamMsgID = "om_quote_" + tag + "_" + wexamShort
+			_ = store.DB.Create(&domain.FeishuEventReceipt{
+				EventID: "ev_rec_" + tag + "_" + wexamShort, BotID: bot.ID, ChatID: "oc_e7eb_p2p", Action: "created_topic",
+				TopicID: wexamID, MessageID: wexamMsgID, ReplyMessageID: wexamMsgID, ReplySent: true,
+			}).Error
+			return
+		}
+
+		latestReply := func(tid string) (string, int) {
+			entries, _ := store.ListCollabEntries(tid)
+			qs := extractBlockingQuestions(entries)
+			cmds, _ := store.ListCollabCommands(tid, 20)
+			replyCmds := 0
+			for _, cm := range cmds {
+				if cm.Kind == "reply" {
+					replyCmds++
+				}
+			}
+			if len(qs) > 0 {
+				return strings.TrimSpace(qs[len(qs)-1].Reply), replyCmds
+			}
+			return "", replyCmds
+		}
+
+		// 1. Wrapped title (z-hardbreak / y-mobilewrap)
+		wID, wShort, _, oID, _, _, _ := mkBlockedPair("hardbreak")
+		res := postFeishu("ev_z_hardbreak", fmt.Sprintf("回复 任务：学生错题重新练习，\n答对奖励多少星？（短号 %s）\n每题奖励两颗星", wShort), "")
+		wAns, wCmds := latestReply(wID)
+		oAns, oCmds := latestReply(oID)
+		if res["action"] != "replied_question" || wCmds != 1 || oCmds != 0 || wAns != "每题奖励两颗星" || oAns != "" {
+			t.Fatalf("P0-1 REPRODUCED [z-hardbreak]: action=%v wCmds=%d oCmds=%d wAns=%q oAns=%q", res["action"], wCmds, oCmds, wAns, oAns)
+		}
+
+		// 2. Double wrapped title (y-mobilewrap2)
+		wID, wShort, _, oID, _, _, _ = mkBlockedPair("mobilewrap2")
+		res = postFeishu("ev_y_mobilewrap2", fmt.Sprintf("回复 任务：学生错题重新练习，\n答对奖励多少星？\n（短号 %s）\n每题奖励两颗星", wShort), "")
+		wAns, wCmds = latestReply(wID)
+		oAns, oCmds = latestReply(oID)
+		if res["action"] != "replied_question" || wCmds != 1 || oCmds != 0 || wAns != "每题奖励两颗星" || oAns != "" {
+			t.Fatalf("P0-1 REPRODUCED [y-mobilewrap2]: action=%v wCmds=%d oCmds=%d wAns=%q oAns=%q", res["action"], wCmds, oCmds, wAns, oAns)
+		}
+
+		// 3. Blockquote copied card (z-quote / y-forward)
+		wID, wShort, _, oID, _, _, _ = mkBlockedPair("quote")
+		res = postFeishu("ev_z_quote", fmt.Sprintf("回复 > 项目：WExam\n> 任务：学生错题重新练习，答对奖励多少星？（短号 %s）\n每题奖励两颗星", wShort), "")
+		wAns, wCmds = latestReply(wID)
+		oAns, oCmds = latestReply(oID)
+		if res["action"] != "replied_question" || wCmds != 1 || oCmds != 0 || wAns != "每题奖励两颗星" || oAns != "" {
+			t.Fatalf("P0-1 REPRODUCED [z-quote]: action=%v wCmds=%d oCmds=%d wAns=%q oAns=%q", res["action"], wCmds, oCmds, wAns, oAns)
+		}
+
+		// 4. Multi-ref conflicts MUST reject with reply_error and 0 writes to BOTH tasks!
+		conflicts := []struct {
+			name  string
+			build func(wID, wShort, wKey, oID, oShort, oKey string) string
+		}{
+			{"y-multikey", func(_, _, wKey, _, _, oKey string) string { return fmt.Sprintf("回复 %s %s 每题奖励两颗星", wKey, oKey) }},
+			{"z-two", func(wID, _, _, _, _, oKey string) string { return fmt.Sprintf("回复 %s\nhttp://127.0.0.1:41065/#collab:%s\n每题奖励两颗星", oKey, wID) }},
+			{"y-url2", func(wID, _, _, oID, _, _ string) string { return fmt.Sprintf("回复 http://127.0.0.1:41065/#collab:%s\nhttp://127.0.0.1:41065/#collab:%s\n每题奖励两颗星", oID, wID) }},
+			{"y-url2rev", func(wID, _, _, oID, _, _ string) string { return fmt.Sprintf("回复 http://127.0.0.1:41065/#collab:%s\nhttp://127.0.0.1:41065/#collab:%s\n每题奖励两颗星", wID, oID) }},
+			{"y-cardnumber", func(_, wShort, _, _, oShort, _ string) string { return fmt.Sprintf("回复 项目：WExam\n任务：学生错题重新练习，答对奖励多少星？（短号 %s）\n短号：%s\n每题奖励两颗星", wShort, oShort) }},
+			{"y-multicard", func(_, wShort, _, _, oShort, _ string) string { return fmt.Sprintf("回复 项目：WExam\n任务：学生错题重新练习，答对奖励多少星？（短号 %s）\n项目：其他业务\n任务：年度经营报表使用什么金额单位？（短号 %s）\n每题奖励两颗星", wShort, oShort) }},
+			{"y-multicardother", func(_, wShort, _, _, oShort, _ string) string { return fmt.Sprintf("回复 项目：其他业务\n任务：年度经营报表使用什么金额单位？（短号 %s）\n项目：WExam\n任务：学生错题重新练习，答对奖励多少星？（短号 %s）\n每题奖励两颗星", oShort, wShort) }},
+		}
+		for _, tc := range conflicts {
+			wID, wShort, wKey, oID, oShort, oKey, _ := mkBlockedPair(tc.name)
+			r := postFeishu("ev_"+tc.name, tc.build(wID, wShort, wKey, oID, oShort, oKey), "")
+			_, wc := latestReply(wID)
+			_, oc := latestReply(oID)
+			if r["action"] != "reply_error" || wc != 0 || oc != 0 {
+				t.Fatalf("P0-1 REPRODUCED [%s]: expected reply_error & 0/0 cmds, got action=%v wCmds=%d oCmds=%d", tc.name, r["action"], wc, oc)
+			}
+		}
+
+		// 5. Same-target repeated refs (y-samecard, y-sametwice, y-projectcard) -> WExam with clean answer!
+		wID, wShort, wKey, oID, _, _, _ := mkBlockedPair("samecard")
+		rSame := postFeishu("ev_y_samecard", fmt.Sprintf("回复 项目：WExam\n任务：学生错题重新练习，答对奖励多少星？（短号 %s）\n项目：WExam\n任务：学生错题重新练习，答对奖励多少星？（短号 %s）\n每题奖励两颗星", wShort, wShort), "")
+		wAns, wCmds = latestReply(wID)
+		if rSame["action"] != "replied_question" || wCmds != 1 || wAns != "每题奖励两颗星" {
+			t.Fatalf("P2 REPRODUCED [y-samecard]: action=%v wCmds=%d wAns=%q", rSame["action"], wCmds, wAns)
+		}
+		wID, wShort, wKey, oID, _, _, _ = mkBlockedPair("sametwice")
+		rTwice := postFeishu("ev_y_sametwice", fmt.Sprintf("回复 %s\nhttp://127.0.0.1:41065/#collab:%s\n每题奖励两颗星", wKey, wID), "")
+		wAns, wCmds = latestReply(wID)
+		if rTwice["action"] != "replied_question" || wCmds != 1 || wAns != "每题奖励两颗星" {
+			t.Fatalf("P2 REPRODUCED [y-sametwice]: action=%v wCmds=%d wAns=%q", rTwice["action"], wCmds, wAns)
+		}
+
+		// 6. P0-3: Business constraints starting with 备注： and 时间： MUST NOT be stripped!
+		wID, wShort, wKey, _, _, _, _ = mkBlockedPair("biznote")
+		rNote := postFeishu("ev_y_biznote", fmt.Sprintf("回复 %s 备注：只限首答，重练不发星。\n每题奖励两颗星", wKey), "")
+		wAns, wCmds = latestReply(wID)
+		if rNote["action"] != "replied_question" || wCmds != 1 || !strings.Contains(wAns, "备注：只限首答，重练不发星。") || !strings.Contains(wAns, "每题奖励两颗星") {
+			t.Fatalf("P0-3 REPRODUCED [y-business-note]: action=%v wAns=%q", rNote["action"], wAns)
+		}
+
+		wID, wShort, _, _, _, _, _ = mkBlockedPair("bizcard")
+		rCard := postFeishu("ev_y_bizcard", fmt.Sprintf("回复 项目：WExam\n任务：学生错题重新练习，答对奖励多少星？（短号 %s）\n备注：只限首答，重练不发星。\n每题奖励两颗星", wShort), "")
+		wAns, wCmds = latestReply(wID)
+		if rCard["action"] != "replied_question" || wCmds != 1 || !strings.Contains(wAns, "备注：只限首答，重练不发星。") || !strings.Contains(wAns, "每题奖励两颗星") {
+			t.Fatalf("P0-3 REPRODUCED [y-business-card]: action=%v wAns=%q", rCard["action"], wAns)
+		}
+
+		wID, _, _, _, _, _, wMsg := mkBlockedPair("bizquote")
+		rQ := postFeishu("ev_y_bizquote", "回复 备注：只限首答，重练不发星。\n每题奖励两颗星", wMsg)
+		wAns, wCmds = latestReply(wID)
+		if rQ["action"] != "replied_question" || wCmds != 1 || !strings.Contains(wAns, "备注：只限首答，重练不发星。") || !strings.Contains(wAns, "每题奖励两颗星") {
+			t.Fatalf("P0-3 REPRODUCED [y-business-quoted]: action=%v wAns=%q", rQ["action"], wAns)
+		}
+
+		wID, _, wKey, _, _, _, _ = mkBlockedPair("bizdate")
+		rDate := postFeishu("ev_y_bizdate", fmt.Sprintf("回复 %s 时间：每天早上 8 点", wKey), "")
+		wAns, wCmds = latestReply(wID)
+		if rDate["action"] != "replied_question" || wCmds != 1 || wAns != "时间：每天早上 8 点" {
+			t.Fatalf("P0-3 REPRODUCED [y-business-date]: action=%v wAns=%q", rDate["action"], wAns)
+		}
+
+		wID, _, wKey, _, _, _, _ = mkBlockedPair("biztime")
+		rTime := postFeishu("ev_y_biztime", fmt.Sprintf("回复 %s 时间：每天早上 8 点\n每题奖励两颗星", wKey), "")
+		wAns, wCmds = latestReply(wID)
+		if rTime["action"] != "replied_question" || wCmds != 1 || !strings.Contains(wAns, "时间：每天早上 8 点") || !strings.Contains(wAns, "每题奖励两颗星") {
+			t.Fatalf("P0-3 REPRODUCED [y-business-time]: action=%v wAns=%q", rTime["action"], wAns)
+		}
+	})
+
+	// ---- P0-2 + P1-5: Natural-language role patterns ("请苏宁做代码复核", "苏宁做 QA", "复核人请指定苏宁") ----
+	t.Run("P0_2_And_P1_5_NaturalLanguageRoleGaps", func(t *testing.T) {
+		positiveCases := []struct {
+			id   string
+			text string
+		}{
+			{"doreview", "#WEXAM 学习关卡支持断点续学。\n林溪执行，请苏宁做代码复核，我签收。"},
+			{"simpledo", "#WEXAM 学习关卡支持断点续学。\n林溪执行，苏宁做代码复核，我签收。"},
+			{"doqa", "#WEXAM 学习关卡支持断点续学。\n林溪执行，苏宁做 QA，我签收。"},
+			{"please_assign", "#WEXAM 学习关卡支持断点续学。\n林溪执行，复核人请指定苏宁，我签收。"},
+		}
+		for _, tc := range positiveCases {
+			res := postFeishu("ev_nat_"+tc.id, tc.text, "")
+			if res["action"] != "created_topic" {
+				t.Fatalf("P0-2/P1-5 REPRODUCED [%s]: expected created_topic, got %v", tc.id, res)
+			}
+			tid := fmt.Sprint(res["topicId"])
+			top, ok, _ := store.GetCollabTopic(tid)
+			if !ok || top.ReviewerUserID != suning.ID {
+				t.Fatalf("P0-2 REPRODUCED [%s]: expected reviewerUserId=%d (苏宁), got %d", tc.id, suning.ID, top.ReviewerUserID)
+			}
+			if top.AssigneeUserID != linxi.ID || top.SignerUserID != zhouyue.ID {
+				t.Fatalf("P0-2 [%s]: expected assignee=%d signer=%d, got assignee=%d signer=%d", tc.id, linxi.ID, zhouyue.ID, top.AssigneeUserID, top.SignerUserID)
+			}
+		}
+		for _, bad := range []struct{ id, text string }{
+			{"unknown_do", "#WEXAM 学习关卡支持断点续学。\n林溪执行，请王小明做代码复核，我签收。"},
+			{"unknown_qa", "#WEXAM 学习关卡支持断点续学。\n林溪执行，王小明做 QA，我签收。"},
+		} {
+			res := postFeishu("ev_nat_"+bad.id, bad.text, "")
+			if res["action"] != "invalid_role" {
+				t.Fatalf("P0-2 guard [%s]: expected invalid_role, got %v", bad.id, res)
+			}
+		}
+		for _, prose := range []struct{ id, text string }{
+			{"prose_qa", "#WEXAM QA反馈页增加统计入口"},
+			{"prose_req", "#WEXAM 复核人必填"},
+		} {
+			res := postFeishu("ev_nat_"+prose.id, prose.text, "")
+			if res["action"] != "created_topic" {
+				t.Fatalf("P0-2 prose control [%s]: expected created_topic, got %v", prose.id, res)
+			}
+			top, _, _ := store.GetCollabTopic(fmt.Sprint(res["topicId"]))
+			if top.ReviewerUserID != 0 {
+				t.Fatalf("P0-2 prose control [%s]: expected reviewer=0, got %d", prose.id, top.ReviewerUserID)
+			}
+		}
+	})
+
+	// ---- P1-1 + P2s: Cross-round patch delivery MUST preserve & live-verify uncovered prior RemoteDependencies ----
+	t.Run("P1_1_CrossRoundPatchDeliveryPreservesPriorRemoteDeps", func(t *testing.T) {
+		runGit := func(dir string, args ...string) string {
+			t.Helper()
+			cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+			cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0",
+				"GIT_AUTHOR_NAME=Linxi", "GIT_AUTHOR_EMAIL=linxi@example.com",
+				"GIT_COMMITTER_NAME=Linxi", "GIT_COMMITTER_EMAIL=linxi@example.com")
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("git %v in %s failed: %v\n%s", args, dir, err, string(out))
+			}
+			return strings.TrimSpace(string(out))
+		}
+
+		setupPatchFlow := func(tag string, withdrawBeforeV3 bool) (tid, bare, work, repoID, h2, h3, cidV3 string) {
+			t.Helper()
+			root := t.TempDir()
+			bare = filepath.Join(root, "remote.git")
+			work = filepath.Join(root, "work")
+			_ = os.MkdirAll(bare, 0o755)
+			runGit(bare, "init", "--bare", "-q")
+			runGit(root, "clone", "-q", bare, work)
+			_ = os.WriteFile(filepath.Join(work, "README.md"), []byte("init\n"), 0o644)
+			runGit(work, "add", ".")
+			runGit(work, "commit", "-q", "-m", "init")
+			runGit(work, "branch", "-M", "main")
+			runGit(work, "push", "-q", "-u", "origin", "main")
+			baseHead := runGit(work, "rev-parse", "HEAD")
+
+			repoID = "repo-e7eb-" + tag
+			if err := store.PutRepository(domain.Repository{
+				ID: repoID, ProjectID: wexamProj.ID, Name: "repo-" + tag, CloneURL: bare, LocalPath: bare, DefaultBranch: "main",
+			}); err != nil {
+				t.Fatal(err)
+			}
+			wCr := callAs(ckZhou, http.MethodPost, "/api/collab/work-requests", map[string]any{
+				"projectId": wexamProj.ID, "repositoryId": repoID, "baseBranch": "feat/v2-" + tag, "title": "跨轮补丁测试 " + tag,
+				"description": "保留旧轮次大文件", "assigneeUserId": linxi.ID, "reviewerUserId": suning.ID, "signerUserId": zhouyue.ID,
+			})
+			var crOut struct {
+				Topic struct{ ID string `json:"id"` } `json:"topic"`
+			}
+			_ = json.Unmarshal(wCr.Body.Bytes(), &crOut)
+			tid = crOut.Topic.ID
+
+			// V2: commit zextra/z-large.dat on feat/v2-<tag> and push it; deliver V2 with z-large.dat omitted (remote dep).
+			runGit(work, "checkout", "-q", "-b", "feat/v2-"+tag)
+			_ = os.MkdirAll(filepath.Join(work, "zextra"), 0o755)
+			_ = os.WriteFile(filepath.Join(work, "zextra/z-large.dat"), []byte("LARGE_V2_PAYLOAD"), 0o644)
+			runGit(work, "add", ".")
+			runGit(work, "commit", "-q", "-m", "v2 large")
+			h2 = runGit(work, "rev-parse", "HEAD")
+			runGit(work, "push", "-q", "-u", "origin", "feat/v2-"+tag)
+
+			wV2 := callAs(ckLin, http.MethodPost, "/api/collab/topics/"+tid+"/loop-events", map[string]any{
+				"eventId": "ev-v2-" + tag, "kind": "outcome", "source": "loop", "status": "review",
+				"round": 2, "tool": "codex", "repositoryId": repoID, "repoOrigin": bare,
+				"branch": "feat/v2-" + tag, "baselineCommit": baseHead[:8], "headCommit": h2,
+				"ancestorCommits": []string{h2, baseHead}, "commitOrRef": h2[:8], "summary": "V2 大文件提交",
+				"files": []map[string]any{
+					{"path": "zextra/z-large.dat", "change": "added", "sizeBytes": 3145728},
+					{"path": "zextra/a.txt", "change": "added", "sizeBytes": 12, "url": "/api/collab/topics/" + tid + "/sources/sa2/raw"},
+				},
+				"checks": []map[string]any{{"name": "verify", "status": "passed"}},
+				"artifactProofChecked": true, "omittedFilesCommittedInHead": true, "omittedFilesPublishedOnRemote": true,
+				"headPublishedOnRemote": true, "publishedRef": "refs/heads/feat/v2-" + tag,
+			})
+			var v2Out map[string]any
+			_ = json.Unmarshal(wV2.Body.Bytes(), &v2Out)
+			cidV2 := fmt.Sprint(v2Out["candidate"].(map[string]any)["id"])
+
+			if withdrawBeforeV3 {
+				runGit(bare, "branch", "-D", "feat/v2-"+tag)
+				runGit(bare, "prune", "--expire=now")
+			}
+
+			// Return V2 -> V3 creates a NEW >2MiB file covered by changes.patch, unpushed commit H3!
+			_ = callAs(ckSu, http.MethodPost, "/api/collab/topics/"+tid+"/follow-up", map[string]any{
+				"requestId": "ret-v2-" + tag, "candidateId": cidV2, "feedback": "请追加新文件",
+			})
+			_ = os.WriteFile(filepath.Join(work, "zextra/v3-plus.bin"), []byte("V3_PLUS_PATCHED"), 0o644)
+			runGit(work, "add", ".")
+			runGit(work, "commit", "-q", "-m", "v3 plus unpushed")
+			h3 = runGit(work, "rev-parse", "HEAD")
+
+			wV3 := callAs(ckLin, http.MethodPost, "/api/collab/topics/"+tid+"/loop-events", map[string]any{
+				"eventId": "ev-v3-" + tag, "kind": "outcome", "source": "loop", "status": "review",
+				"round": 3, "tool": "codex", "repositoryId": repoID, "repoOrigin": bare,
+				"branch": "feat/v2-" + tag, "baselineCommit": h2[:8], "headCommit": h3,
+				"ancestorCommits": []string{h3, h2, baseHead}, "commitOrRef": h3[:8], "summary": "V3 补丁交付",
+				"files": []map[string]any{
+					{"path": "zextra/v3-plus.bin", "change": "added", "sizeBytes": 2097153},
+					{"path": "changes.patch", "change": "patch", "sizeBytes": 2098000, "url": "/api/collab/topics/" + tid + "/sources/spatch3/raw"},
+				},
+				"checks": []map[string]any{{"name": "verify", "status": "passed"}},
+				"artifactProofChecked": true, "headPublishedOnRemote": false,
+			})
+			var v3Out map[string]any
+			_ = json.Unmarshal(wV3.Body.Bytes(), &v3Out)
+			cidV3 = fmt.Sprint(v3Out["candidate"].(map[string]any)["id"])
+			return
+		}
+
+		// Case 1 (fileplus): V2 alive when V3 (with changes.patch) arrives -> THEN V2 branch withdrawn -> V3 review & accept MUST be 422!
+		tidP, bareP, _, _, h2P, h3P, cidV3P := setupPatchFlow("fileplus", false)
+		// Before withdrawal (filekeep): V3 is complete, AND GitFetchHint must NOT suggest unpushed h3P!
+		wShKeep := callAs(ckSu, http.MethodGet, "/api/collab/topics/"+tidP+"/delivery-sheet", nil)
+		var shKeep domain.UnifiedDeliverySheet
+		_ = json.Unmarshal(wShKeep.Body.Bytes(), &shKeep)
+		if shKeep.CurrentCandidate == nil || !shKeep.CurrentCandidate.ArtifactsComplete {
+			t.Fatalf("P1-1 control [filekeep]: expected V3 artifactsComplete=true while V2 alive, got %+v", shKeep.CurrentCandidate)
+		}
+		if strings.Contains(shKeep.CurrentCandidate.GitFetchHint, h3P) || strings.Contains(shKeep.CurrentCandidate.GitFetchHint, h3P[:8]) {
+			t.Fatalf("P2 REPRODUCED [filekeep GitFetchHint]: hint points to unpushed V3 HEAD %s: %q (published V2 is %s)", h3P[:8], shKeep.CurrentCandidate.GitFetchHint, h2P[:8])
+		}
+		// Verify domain.UnifiedDeliverySheet round-trip preserves FormalReview, ViewerUserID, ViewerName (Companion proxy!) AND NextGap says pending review!
+		rtRaw, _ := json.Marshal(shKeep)
+		var rtMap map[string]any
+		_ = json.Unmarshal(rtRaw, &rtMap)
+		if _, hasFR := rtMap["formalReview"]; !hasFR {
+			t.Fatalf("P1-3 REPRODUCED [Companion UnifiedDeliverySheet]: formalReview dropped on domain.UnifiedDeliverySheet round-trip!")
+		}
+		if int64(rtMap["viewerUserId"].(float64)) != suning.ID || fmt.Sprint(rtMap["viewerName"]) != "苏宁" {
+			t.Fatalf("P1-3 REPRODUCED [Companion UnifiedDeliverySheet]: viewerUserId/viewerName dropped: %v / %v", rtMap["viewerUserId"], rtMap["viewerName"])
+		}
+		if strings.Contains(shKeep.NextGap, "可验收") {
+			t.Fatalf("P2 REPRODUCED [nextGap pending formal review]: should not say 可验收 before 苏宁 reviews, got %q", shKeep.NextGap)
+		}
+
+		// Now withdraw V2 branch!
+		runGit(bareP, "branch", "-D", "feat/v2-fileplus")
+		runGit(bareP, "prune", "--expire=now")
+		wRevP := callAs(ckSu, http.MethodPost, "/api/collab/topics/"+tidP+"/reviews", map[string]any{
+			"requestId": "rev-fileplus", "candidateId": cidV3P, "decision": "approved",
+		})
+		if wRevP.Code != http.StatusUnprocessableEntity {
+			t.Fatalf("P1-1 REPRODUCED [fileplus review]: V3 with changes.patch allowed review after V2 branch withdrawn! got %d %s", wRevP.Code, wRevP.Body.String())
+		}
+		var revPErr map[string]any
+		_ = json.Unmarshal(wRevP.Body.Bytes(), &revPErr)
+		if ma, ok := revPErr["missingArtifacts"].([]any); !ok || len(ma) != 1 || fmt.Sprint(ma[0]) != "zextra/z-large.dat" {
+			t.Fatalf("P2 REPRODUCED [fileplus missingArtifacts]: expected only [zextra/z-large.dat], got %v (full body: %s)", revPErr["missingArtifacts"], wRevP.Body.String())
+		}
+		wAccP := callAs(ckZhou, http.MethodPost, "/api/collab/topics/"+tidP+"/accept", map[string]any{
+			"requestId": "acc-fileplus", "candidateId": cidV3P, "stage": "business_accepted",
+		})
+		if wAccP.Code != http.StatusUnprocessableEntity {
+			t.Fatalf("P1-1 REPRODUCED [fileplus accept]: expected 422, got %d %s", wAccP.Code, wAccP.Body.String())
+		}
+
+		// Case 2 (deckbetween): Suning approves V3 (with changes.patch) while V2 alive -> THEN V2 branch withdrawn -> Zhouyue accept MUST be 422!
+		tidB, bareB, _, _, _, _, cidV3B := setupPatchFlow("deckbetween", false)
+		if w := callAs(ckSu, http.MethodPost, "/api/collab/topics/"+tidB+"/reviews", map[string]any{"requestId": "rev-db", "candidateId": cidV3B, "decision": "approved"}); w.Code != http.StatusCreated {
+			t.Fatalf("P1-1 [deckbetween review]: expected 201, got %d %s", w.Code, w.Body.String())
+		}
+		runGit(bareB, "branch", "-D", "feat/v2-deckbetween")
+		runGit(bareB, "prune", "--expire=now")
+		if w := callAs(ckZhou, http.MethodPost, "/api/collab/topics/"+tidB+"/accept", map[string]any{"requestId": "acc-db", "candidateId": cidV3B, "stage": "business_accepted"}); w.Code != http.StatusUnprocessableEntity {
+			t.Fatalf("P1-1 REPRODUCED [deckbetween accept]: expected 422, got %d %s", w.Code, w.Body.String())
+		}
+
+		// Case 3 (deck4): V3 had changes.patch -> V4 has NO patch -> THEN V2 branch withdrawn -> V4 review & accept MUST STILL be 422!
+		tid4, bare4, work4, repo4, h24, h34, cidV34 := setupPatchFlow("deck4", false)
+		_ = callAs(ckSu, http.MethodPost, "/api/collab/topics/"+tid4+"/follow-up", map[string]any{
+			"requestId": "ret-v3-d4", "candidateId": cidV34, "feedback": "请再调一个小文件",
+		})
+		_ = os.WriteFile(filepath.Join(work4, "zextra/v4-small.txt"), []byte("v4"), 0o644)
+		runGit(work4, "add", ".")
+		runGit(work4, "commit", "-q", "-m", "v4 small")
+		h4 := runGit(work4, "rev-parse", "HEAD")
+		wV4 := callAs(ckLin, http.MethodPost, "/api/collab/topics/"+tid4+"/loop-events", map[string]any{
+			"eventId": "ev-v4-d4", "kind": "outcome", "source": "loop", "status": "review",
+			"round": 4, "tool": "codex", "repositoryId": repo4, "repoOrigin": bare4,
+			"branch": "feat/v2-deck4", "baselineCommit": h34[:8], "headCommit": h4,
+			"ancestorCommits": []string{h4, h34, h24}, "commitOrRef": h4[:8], "summary": "V4 小改动",
+			"files": []map[string]any{{"path": "zextra/v4-small.txt", "change": "added", "sizeBytes": 2, "url": "/api/collab/topics/" + tid4 + "/sources/sv4/raw"}},
+			"checks": []map[string]any{{"name": "verify", "status": "passed"}},
+			"artifactProofChecked": true, "headPublishedOnRemote": false,
+		})
+		var v4Out map[string]any
+		_ = json.Unmarshal(wV4.Body.Bytes(), &v4Out)
+		cidV4 := fmt.Sprint(v4Out["candidate"].(map[string]any)["id"])
+		runGit(bare4, "branch", "-D", "feat/v2-deck4")
+		runGit(bare4, "prune", "--expire=now")
+		if w := callAs(ckSu, http.MethodPost, "/api/collab/topics/"+tid4+"/reviews", map[string]any{"requestId": "rev-d4", "candidateId": cidV4, "decision": "approved"}); w.Code != http.StatusUnprocessableEntity {
+			t.Fatalf("P1-1 REPRODUCED [deck4 review]: V4 lost V2 dep after V3 had patch! got %d %s", w.Code, w.Body.String())
+		}
+
+		// Case 4 (uiearly): V2 branch already withdrawn BEFORE V3 delivers with changes.patch -> summary MUST NOT say 验证证据齐全 and missing count MUST be 1!
+		tidE, _, _, _, _, _, _ := setupPatchFlow("uiearly", true)
+		wShE := callAs(ckSu, http.MethodGet, "/api/collab/topics/"+tidE+"/delivery-sheet", nil)
+		var shE domain.UnifiedDeliverySheet
+		_ = json.Unmarshal(wShE.Body.Bytes(), &shE)
+		if shE.CurrentCandidate == nil || shE.CurrentCandidate.ArtifactsComplete {
+			t.Fatalf("P1-1 [uiearly]: expected V3 artifactsComplete=false, got %+v", shE.CurrentCandidate)
+		}
+		if strings.Contains(shE.CurrentCandidate.EvidenceSummary, "验证证据齐全") {
+			t.Fatalf("P2 REPRODUCED [uiearly summary]: incomplete V3 still says 验证证据齐全: %q", shE.CurrentCandidate.EvidenceSummary)
+		}
+		if len(shE.CurrentCandidate.UnretrievableArtifacts) != 1 || shE.CurrentCandidate.UnretrievableArtifacts[0] != "zextra/z-large.dat" {
+			t.Fatalf("P2 REPRODUCED [uiearly missing list]: expected [zextra/z-large.dat], got %v", shE.CurrentCandidate.UnretrievableArtifacts)
+		}
+	})
+}

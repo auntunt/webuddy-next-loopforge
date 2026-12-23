@@ -5039,6 +5039,7 @@ func (h *collabHandlers) ingestLoopEvent(c *gin.Context) {
 				artifactsDownloadable := 0
 				anyFileHasRealMeta := false
 				patchDownloadURL := ""
+				patchCoveredPaths := make([]string, 0)
 				omittedFilePaths := make([]string, 0)
 				inFileByPath := make(map[string]domain.DeliveryArtifact, len(in.Files))
 				for _, af := range in.Files {
@@ -5062,6 +5063,16 @@ func (h *collabHandlers) ingestLoopEvent(c *gin.Context) {
 						artifactsDownloadable++
 					} else if p := strings.TrimSpace(af.Path); p != "" {
 						omittedFilePaths = append(omittedFilePaths, p)
+					}
+				}
+				if patchDownloadURL != "" {
+					for _, af := range in.Files {
+						if af.Change == "patch" || af.Change == "deleted" {
+							continue
+						}
+						if p := strings.TrimSpace(af.Path); p != "" {
+							patchCoveredPaths = appendUniqueFold(patchCoveredPaths, p)
+						}
 					}
 				}
 				artifactsOmitted := max(0, artifactsTotal-artifactsDownloadable)
@@ -5301,18 +5312,32 @@ func (h *collabHandlers) ingestLoopEvent(c *gin.Context) {
 				gitFetchHint := ""
 				if artifactsComplete {
 					b := strings.TrimSpace(in.Branch)
-					if curHead != "" {
-						if strings.HasPrefix(publishedRef, "refs/tags/") {
-							gitFetchHint = fmt.Sprintf("git fetch origin %s:%s && git checkout %s", publishedRef, publishedRef, curHead)
-						} else if strings.HasPrefix(publishedRef, "refs/heads/") {
-							pubBranch := strings.TrimPrefix(publishedRef, "refs/heads/")
-							gitFetchHint = fmt.Sprintf("git fetch origin %s && git checkout %s", pubBranch, curHead)
-						} else if b != "" && b != "HEAD" {
-							gitFetchHint = fmt.Sprintf("git fetch origin %s && git checkout %s", b, curHead)
-						} else {
-							gitFetchHint = fmt.Sprintf("git fetch && git checkout %s", curHead)
+					hintCommit := ""
+					hintRef := ""
+					if headPublished && curHead != "" {
+						hintCommit = curHead
+						hintRef = publishedRef
+					} else if len(remoteDependencies) > 0 {
+						for _, dep := range remoteDependencies {
+							if dc := strings.TrimSpace(dep.HeadCommit); dc != "" {
+								hintCommit = dc
+								hintRef = strings.TrimSpace(dep.PublishedRef)
+								break
+							}
 						}
-					} else if b != "" && b != "HEAD" {
+					}
+					if hintCommit != "" {
+						if strings.HasPrefix(hintRef, "refs/tags/") {
+							gitFetchHint = fmt.Sprintf("git fetch origin %s:%s && git checkout %s", hintRef, hintRef, hintCommit)
+						} else if strings.HasPrefix(hintRef, "refs/heads/") {
+							pubBranch := strings.TrimPrefix(hintRef, "refs/heads/")
+							gitFetchHint = fmt.Sprintf("git fetch origin %s && git checkout %s", pubBranch, hintCommit)
+						} else if b != "" && b != "HEAD" {
+							gitFetchHint = fmt.Sprintf("git fetch origin %s && git checkout %s", b, hintCommit)
+						} else {
+							gitFetchHint = fmt.Sprintf("git fetch && git checkout %s", hintCommit)
+						}
+					} else if headPublished && b != "" && b != "HEAD" {
 						gitFetchHint = fmt.Sprintf("git fetch && git checkout %s", b)
 					}
 				}
@@ -5323,6 +5348,17 @@ func (h *collabHandlers) ingestLoopEvent(c *gin.Context) {
 						shortHead = shortHead[:8]
 					}
 					evSummary += fmt.Sprintf("（已补推先前提交 %s 至共享仓库，先前未同步的 %d 个文件现已可通过 Git 完整获取）", shortHead, artifactsOmitted)
+				} else if !artifactsComplete && (artifactsOmitted > 0 || len(unretrievableArtifacts) > 0) && !isSyntheticMetaOnly {
+					evSummary += "（" + formatIncompleteArtifactsMessage(domain.DeliveryCandidate{
+						ArtifactsDownloadable:       artifactsDownloadable,
+						ArtifactsTotal:              artifactsTotal,
+						ArtifactsOmittedCount:       artifactsOmitted,
+						OmittedFilesCommittedInHead: omittedCommittedInHead,
+						ArtifactCompletenessReason:  completenessReason,
+						UnretrievableArtifacts:      unretrievableArtifacts,
+						PatchDownloadURL:            patchDownloadURL,
+						HeadCommit:                  curHead,
+					}, "复核或签收") + "）"
 				} else if artifactsOmitted > 0 && !isSyntheticMetaOnly {
 					if patchDownloadURL != "" {
 						evSummary += fmt.Sprintf("（验证证据齐全；单独上传 %d/%d 个改动文件，其余 %d 个已随完整变更补丁附带下载）", artifactsDownloadable, artifactsTotal, artifactsOmitted)
@@ -5336,16 +5372,6 @@ func (h *collabHandlers) ingestLoopEvent(c *gin.Context) {
 						} else {
 							evSummary += fmt.Sprintf("（验证证据齐全；单独上传 %d/%d 个改动文件，其余 %d 个已核对推送至共享仓库提交 %s，可按精确提交通过 Git 获取）", artifactsDownloadable, artifactsTotal, artifactsOmitted, shortHead)
 						}
-					} else if !artifactsComplete {
-						evSummary += "（" + formatIncompleteArtifactsMessage(domain.DeliveryCandidate{
-							ArtifactsDownloadable:       artifactsDownloadable,
-							ArtifactsTotal:              artifactsTotal,
-							ArtifactsOmittedCount:       artifactsOmitted,
-							OmittedFilesCommittedInHead: omittedCommittedInHead,
-							ArtifactCompletenessReason:  completenessReason,
-							UnretrievableArtifacts:      unretrievableArtifacts,
-							HeadCommit:                  curHead,
-						}, "复核或签收") + "）"
 					}
 				}
 				cand := domain.DeliveryCandidate{
@@ -5385,6 +5411,7 @@ func (h *collabHandlers) ingestLoopEvent(c *gin.Context) {
 					RemoteDependencies:            remoteDependencies,
 					UnretrievableArtifacts:        unretrievableArtifacts,
 					PatchDownloadURL:              patchDownloadURL,
+					PatchCoveredPaths:             patchCoveredPaths,
 					GitFetchHint:                  gitFetchHint,
 					Artifacts:                     candFiles,
 					Checks:                        in.Checks,

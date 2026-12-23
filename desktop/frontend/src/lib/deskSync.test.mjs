@@ -231,3 +231,24 @@ test('R23/R24 Desktop P1 (cache & peer): progressive delivery confirm covers >15
   const m3 = advanceHealthReachability(m2.reachable, m2.missStreak, false, 3);
   assert.deepEqual(m3, { reachable: false, missStreak: 3 });
 });
+
+test('WExam P1 (e7eb69b6 proxyauto/proxyfast): sub-600ms fast task missed by active poll still triggers deliveryFinished via recentFinishedLoops while idle stays silent', () => {
+  const before = snapshotLocalSyncState([], { activeLoops: 0, waitingLoops: 0, pendingSyncCount: 0, recentFinishedLoops: [] }, true);
+  // Task starts and completes in 40ms between two 600ms polls: activeLoops is 0 in BOTH snapshots!
+  const afterFast = snapshotLocalSyncState([], {
+    activeLoops: 0,
+    waitingLoops: 0,
+    pendingSyncCount: 0,
+    recentFinishedLoops: [{ topicId: 'ct_fast_1', loopId: 'lp_fast_1', round: 1, status: 'review', finishedAt: '2026-12-23T01:00:00.200Z' }],
+  }, true);
+  const tr = detectLocalSyncTransition(before, afterFast);
+  assert.equal(tr.shouldRefreshRemote, true, 'P1-4 REPRODUCED [proxyfast]: sub-600ms completed task missed activeLoops transition!');
+  assert.equal(tr.deliveryFinished, true, 'P1-4 REPRODUCED [proxyfast]: deliveryFinished must start bounded confirmation cadence!');
+  assert.deepEqual(tr.finishedTopicIds, ['ct_fast_1']);
+
+  // Subsequent idle poll with the SAME recentFinishedLoops must NOT re-trigger refresh!
+  const steadyIdle = detectLocalSyncTransition(afterFast, afterFast);
+  assert.equal(steadyIdle.shouldRefreshRemote, false);
+  assert.equal(steadyIdle.deliveryFinished, false);
+  assert.equal(steadyIdle.reason, 'idle');
+});

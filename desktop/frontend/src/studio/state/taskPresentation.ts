@@ -217,7 +217,14 @@ export function taskPresentation(
     }
     if (pendingContinue) return '等待执行端';
     if (latestRunStatus === 'queued_for_device') return '等待执行端';
-    if (state === '已交付' || state === '已结项') return '已完成';
+    if (
+      state === '已交付' ||
+      state === '已结项' ||
+      detail?.deliverySheet?.deliveryStage === 'business_accepted' ||
+      detail?.deliverySheet?.currentCandidate?.latestStage === 'business_accepted'
+    ) {
+      return '已完成';
+    }
     if (ptyExitedAndLatest && pty?.exitCode) {
       return '没有完成';
     }
@@ -249,7 +256,6 @@ export function taskPresentation(
     if (
       detail?.deliverySheet?.currentCandidate &&
       detail.deliverySheet.deliveryStage !== 'returned' &&
-      detail.deliverySheet.deliveryStage !== 'business_accepted' &&
       formalReview?.required &&
       !formalReview.valid
     ) {
@@ -275,13 +281,20 @@ export function taskPresentation(
   const replyAssigneePending = Boolean(
     label === '需要你回答' && !ptyNeedsInput && !serverConfirmedNeedsReply,
   );
-  // P1 (teamcache & owndirect): When deliverySheet has already landed V1+ while detail.workSummary
-  // is still cached at an earlier "running" / "queued" state, workSummary.nextActor and workSummary.forMe
-  // belong to the OLD execution phase (executor!), NOT the newly delivered review/signoff phase!
+  // P1 (teamcache, owndirect, teamself, teamonce): When deliverySheet has already landed V1+
+  // OR formalReview has already been approved while detail.workSummary is still cached at an
+  // earlier phase (running/queued/waiting_review), workSummary.nextActor and workSummary.forMe
+  // belong to the OLD phase, NOT the newly active review/signoff phase!
   const wsState = detail?.workSummary?.state || '';
+  const sheetFormalApproved = Boolean(
+    detail?.deliverySheet?.formalReview?.valid &&
+      detail?.deliverySheet?.formalReview?.status === 'approved',
+  );
   const detailBehindDelivery = Boolean(
-    isLatestRunSupersededByDelivery(detail) &&
-      ['running', 'queued', 'queued_for_device', 'waiting_takeover', ''].includes(wsState),
+    (isLatestRunSupersededByDelivery(detail) &&
+      ['running', 'queued', 'queued_for_device', 'waiting_takeover', ''].includes(wsState)) ||
+      (wsState === 'waiting_review' && sheetFormalApproved) ||
+      (detail?.deliverySheet?.deliveryStage === 'business_accepted' && wsState !== 'completed'),
   );
   const viewerUID = detail?.deliverySheet?.viewerUserId || 0;
   const viewerName = (detail?.deliverySheet?.viewerName || '').trim();

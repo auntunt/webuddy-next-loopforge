@@ -790,3 +790,134 @@ test('P0-3 & P1-4 (31e2a709 stale-put / stale-slow / stale-adopt-put / stale-ado
   assert.match(String(envSlow.hooks.followUps[topicSlow.id]?.text || ''), /计入已取消订单/, 'P1-4 REPRODUCED [stale-adopt-slow]: post-click text typed during POST was wiped on 201!');
   assert.match(String(envSlow.followText.value || ''), /计入已取消订单/, 'P1-4 REPRODUCED [stale-adopt-slow]: textarea value was wiped on 201!');
 });
+
+test('WExam P1/P2 (e7eb69b6 late): previousDraft survives empty-box/new-note reverify & adopt, 503 re-enables undo controls, and twin buttons block duplicate POST', async () => {
+  // ---- Case 1 (stale-previous-empty): V1 draft -> V2 arrives -> click 继续修改 -> empty box -> click 按新要求复验 -> V1 draft MUST survive! ----
+  const followCalls1 = [];
+  const env1 = makeEnv({
+    apiHandler: async (url, _opts, body) => {
+      if (url.endsWith('/follow-up')) {
+        followCalls1.push(body);
+        return {ok: true, deliveryState: 'waiting_device_ack', deviceOnline: true, targetDeviceName: '设备 A'};
+      }
+      return {};
+    },
+  });
+  const topic1 = {id: 'ct_prev_empty_e7eb', title: '保留旧稿', status: 'active', activeRound: 2, contextVersion: 2, updatedAt: '2026-12-23T01:00:00Z', docMarkdown: '需求'};
+  const candV1 = {id: 'dc_v1', versionLabel: 'V1', round: 1, isCurrent: false, receipts: []};
+  const candV2 = {id: 'dc_v2', versionLabel: 'V2', round: 2, isCurrent: true, stale: true, needsReverify: true, reverifyReason: '需求已更新', receipts: []};
+  env1.hooks.collabUI.detail = {
+    topic: topic1,
+    entries: [],
+    sources: [],
+    commands: [],
+    sheet: {currentCandidate: candV2, candidates: [candV1, candV2], deliveryStage: 'needs_reverify', decisionRevision: {revisionNumber: 1}},
+    workSummary: {lateFeedbackCount: 0, pendingLateFeedback: []},
+  };
+  env1.hooks.followUps[topic1.id] = {
+    text: 'V1旧稿必须保留',
+    candidateId: candV1.id,
+    candidateLabel: 'V1',
+    expectedRound: 1,
+    requestId: 'req-v1',
+  };
+  env1.ctx.collabBindFollowUp(topic1);
+  const res1 = env1.getNode('#ctResult');
+  const followBtn1 = {disabled: false, isConnected: true};
+  const reverifyBtn1 = {disabled: false, isConnected: true};
+  res1.childrenMap.set('[data-follow]', followBtn1);
+  res1.childrenMap.set('[data-reverify]', reverifyBtn1);
+  env1.ctx.collabRefreshCards = async () => {};
+  env1.ctx.collabRender = () => {};
+  env1.ctx.collabRenderProgress();
+
+  // User clicks "继续修改" -> opens empty V2 box with previousDraft={V1}
+  followBtn1.onclick();
+  assert.equal(env1.hooks.followUps[topic1.id]?.previousDraft?.text, 'V1旧稿必须保留');
+  assert.equal(env1.followText.value, '');
+
+  // User clicks "按新要求复验" WITHOUT typing anything or clicking carry-over/discard
+  await reverifyBtn1.onclick({currentTarget: reverifyBtn1});
+  assert.equal(followCalls1.length, 1);
+  assert.doesNotMatch(followCalls1[0].feedback, /V1旧稿必须保留/, 'V1 previousDraft must NOT be auto-sent');
+  assert.ok(
+    env1.hooks.followUps[topic1.id]?.text === 'V1旧稿必须保留' || env1.hooks.followUps[topic1.id]?.previousDraft?.text === 'V1旧稿必须保留',
+    'P1-2 REPRODUCED [stale-previous-empty]: untouched V1 previousDraft was wiped on empty-box reverify!',
+  );
+
+  // ---- Case 2 (stale-previous-undo-submit-fail): ordinary submit 503 MUST re-enable #ctFollowUndoCarryOver ----
+  const env2 = makeEnv({
+    apiHandler: async (url) => {
+      if (url.endsWith('/follow-up')) {
+        const err = new Error('HTTP 503');
+        err.status = 503;
+        throw err;
+      }
+      return {};
+    },
+  });
+  const topic2 = {...topic1, id: 'ct_undo_503_e7eb'};
+  env2.hooks.collabUI.detail = {
+    topic: topic2, entries: [], sources: [], commands: [],
+    sheet: {currentCandidate: candV2, candidates: [candV1, candV2], deliveryStage: 'tech_ready', decisionRevision: {revisionNumber: 1}},
+    workSummary: {lateFeedbackCount: 0},
+  };
+  env2.hooks.followUps[topic2.id] = {
+    text: 'V2新意见\n\nV1旧稿',
+    candidateId: candV2.id,
+    candidateLabel: 'V2',
+    expectedRound: 2,
+    requestId: 'req-v2-503',
+    undoCarryOver: {mode: 'append', prevText: 'V2新意见', separator: '\n\n', resultText: 'V2新意见\n\nV1旧稿', previousDraft: {text: 'V1旧稿', label: 'V1'}},
+  };
+  env2.followText.value = 'V2新意见\n\nV1旧稿';
+  const notice2 = env2.getNode('#ctFollowNotice');
+  const undoBtn2 = {disabled: false, isConnected: true};
+  notice2.childrenMap.set('#ctFollowUndoCarryOver', undoBtn2);
+  env2.ctx.collabBindFollowUp(topic2);
+  await env2.getNode('#ctFollow').onsubmit({preventDefault() {}});
+  assert.equal(undoBtn2.disabled, false, 'P2 REPRODUCED [stale-previous-undo-submit-fail]: #ctFollowUndoCarryOver stayed disabled after 503!');
+
+  // ---- Case 3 (stale-continuous-twin): slow #ctFollow.onsubmit MUST block simultaneous [data-reverify] click ----
+  let releaseTwin = null;
+  const twinCalls = [];
+  const env3 = makeEnv({
+    apiHandler: async (url, _opts, body) => {
+      if (url.endsWith('/follow-up')) {
+        twinCalls.push(body);
+        await new Promise(r => { releaseTwin = r; });
+        return {ok: true, deliveryState: 'waiting_device_ack', deviceOnline: true, targetDeviceName: '设备 A'};
+      }
+      return {};
+    },
+  });
+  const topic3 = {...topic1, id: 'ct_twin_e7eb'};
+  env3.hooks.collabUI.detail = {
+    topic: topic3, entries: [], sources: [], commands: [],
+    sheet: {currentCandidate: candV2, candidates: [candV1, candV2], deliveryStage: 'needs_reverify', decisionRevision: {revisionNumber: 1}},
+    workSummary: {lateFeedbackCount: 0},
+  };
+  env3.hooks.followUps[topic3.id] = {
+    text: '第一次提交意见',
+    candidateId: candV2.id,
+    candidateLabel: 'V2',
+    expectedRound: 2,
+    requestId: 'req-twin-1',
+  };
+  env3.followText.value = '第一次提交意见';
+  env3.ctx.collabBindFollowUp(topic3);
+  const res3 = env3.getNode('#ctResult');
+  const reverifyBtn3 = {disabled: false, isConnected: true};
+  res3.childrenMap.set('[data-reverify]', reverifyBtn3);
+  env3.ctx.collabRefreshCards = async () => {};
+  env3.ctx.collabRender = () => {};
+  env3.ctx.collabRenderProgress();
+
+  const p1 = env3.getNode('#ctFollow').onsubmit({preventDefault() {}});
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(reverifyBtn3.disabled, true, 'P2 REPRODUCED [stale-continuous-twin]: [data-reverify] must be disabled while #ctFollow POST is in flight!');
+  const p2 = reverifyBtn3.onclick({currentTarget: reverifyBtn3});
+  releaseTwin();
+  await Promise.all([p1, p2]);
+  assert.equal(twinCalls.length, 1, 'P2 REPRODUCED [stale-continuous-twin]: twin click sent 2 /follow-up requests!');
+});

@@ -447,7 +447,28 @@ export default function App() {
     if (!bridgeBase || !remoteData?.authOk || !remoteData?.reachable || remoteData?.user?.isGuest) return;
     if (typeof EventSource === 'undefined') return;
     let debounceTimer: number | null = null;
-    const scheduleSync = () => {
+    const scheduleSync = (ev?: MessageEvent) => {
+      // If a server-side collab_changed event arrives for a topic whose linked issue
+      // in /api/issues is still lagging behind a read cache (e.g. fast <600ms task or
+      // peer delivery), enroll it in the bounded progressive confirmation schedule.
+      if (ev?.data && typeof ev.data === 'string') {
+        try {
+          const parsed = JSON.parse(ev.data) as { type?: string; entityId?: string };
+          const eid = String(parsed?.entityId || '').trim();
+          if (parsed?.type === 'collab_changed' && eid.startsWith('ct_')) {
+            const curIssues = remoteDataRef.current?.issues || [];
+            const linked = curIssues.find(i => i.collabTopicId === eid);
+            if (!linked || (linked.status !== 'in_review' && linked.status !== 'done')) {
+              const mergedTopics = new Set([...pendingFinishedTopicsRef.current, eid]);
+              pendingFinishedTopicsRef.current = Array.from(mergedTopics);
+              deliveryConfirmAttemptsRef.current = 0;
+              clearDeliveryConfirmTimer();
+            }
+          }
+        } catch {
+          // ignore non-JSON ping payloads
+        }
+      }
       if (debounceTimer !== null) return;
       debounceTimer = window.setTimeout(() => {
         debounceTimer = null;
@@ -456,14 +477,14 @@ export default function App() {
       }, 250);
     };
     const es = new EventSource(`${bridgeBase}/api/webuddy/events`);
-    es.addEventListener('collab_changed', scheduleSync);
-    es.addEventListener('issue_changed', scheduleSync);
-    es.addEventListener('run_changed', scheduleSync);
+    es.addEventListener('collab_changed', scheduleSync as EventListener);
+    es.addEventListener('issue_changed', scheduleSync as EventListener);
+    es.addEventListener('run_changed', scheduleSync as EventListener);
     return () => {
       if (debounceTimer !== null) window.clearTimeout(debounceTimer);
       es.close();
     };
-  }, [bridgeBase, remoteData?.authOk, remoteData?.reachable, remoteData?.user?.isGuest, loadRemote, loadCollabTopics]);
+  }, [bridgeBase, remoteData?.authOk, remoteData?.reachable, remoteData?.user?.isGuest, clearDeliveryConfirmTimer, loadRemote, loadCollabTopics]);
 
   const backHome = () => { setSurface('desk'); void loadRemote(); void loadCollabTopics(); void refreshPendingLoops(); };
 

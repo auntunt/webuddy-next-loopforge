@@ -843,4 +843,72 @@ describe("HomeWelcome inline cards", () => {
     expect(descText).toContain("交付 resume.patch");
     expect(descText).toContain("执行：林溪，复核：苏宁，签收：周悦");
   });
+
+  test("P2 (e7eb69b6 ui36keep): current V3 download links render first while historical returned V1/V2 links collapse into details", () => {
+    const { container } = render(
+      <HomeWelcome
+        onOpenView={vi.fn()}
+        onApproveReview={vi.fn()}
+        onReturnRework={vi.fn()}
+        collabInbox={{
+          needsAction: [
+            {
+              topicId: "ct_ui36keep_e7eb",
+              projectId: "proj-wexam",
+              projectName: "WExam",
+              issueKey: "WEXAM-9",
+              title: "批量多版本交付附件排序",
+              category: "waiting_review",
+              state: "waiting_review",
+              stateLabel: "待你复核",
+              versionLabel: "V3",
+              candidateId: "dc_v3",
+              primaryAction: "复核通过",
+              forMe: true,
+              allowedActions: ["approve_review", "return_rework", "download"],
+              versions: [
+                {
+                  candidateId: "dc_v1",
+                  versionLabel: "V1",
+                  isCurrent: false,
+                  returned: true,
+                  artifacts: [{ path: "old1.txt", fileName: "old1.txt", downloadUrl: "/api/dl/v1-old1" }],
+                },
+                {
+                  candidateId: "dc_v2",
+                  versionLabel: "V2",
+                  isCurrent: false,
+                  returned: true,
+                  artifacts: [{ path: "old2.txt", fileName: "old2.txt", downloadUrl: "/api/dl/v2-old2" }],
+                },
+                {
+                  candidateId: "dc_v3",
+                  versionLabel: "V3",
+                  isCurrent: true,
+                  returned: false,
+                  artifacts: [
+                    { path: "new3.txt", fileName: "new3.txt", downloadUrl: "/api/dl/v3-new3" },
+                    { path: "changes.patch", fileName: "changes.patch", downloadUrl: "/api/dl/v3-patch" },
+                  ],
+                },
+              ],
+            },
+          ],
+          running: [],
+          completed: [],
+          summary: { waitingReview: 1, totalNeedsAction: 1, mineCount: 1 },
+        }}
+      />,
+    );
+
+    const links = Array.from(container.querySelectorAll(".home-work-download-link"));
+    expect(links.length).toBeGreaterThanOrEqual(4);
+    expect(links[0].getAttribute("data-download-version")).toBe("V3");
+    expect(links[1].getAttribute("data-download-version")).toBe("V3");
+    const historyDetails = container.querySelector(".home-work-history-downloads");
+    expect(historyDetails).not.toBeNull();
+    expect(historyDetails.hasAttribute("open")).toBe(false);
+    expect(historyDetails.textContent).toContain("V1");
+    expect(historyDetails.textContent).toContain("V2");
+  });
 });

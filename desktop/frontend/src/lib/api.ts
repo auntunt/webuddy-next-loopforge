@@ -142,6 +142,13 @@ export const companionApi = {
       waitingLoops?: number;
       needsSyncPoll?: boolean;
       pendingSyncCount?: number;
+      recentFinishedLoops?: Array<{
+        topicId: string;
+        loopId?: string;
+        round?: number;
+        status?: string;
+        finishedAt?: string;
+      }>;
     }>('/api/health', { timeoutMs }),
   fetchState: async () => {
     const data = await req<StateResponse>('/api/state', { timeoutMs: 3000 });

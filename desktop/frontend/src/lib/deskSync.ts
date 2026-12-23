@@ -1,10 +1,19 @@
 import type { PendingCollabLoop, RemoteSnapshot } from './types';
 
+export interface RecentFinishedLoopHint {
+  topicId: string;
+  loopId?: string;
+  round?: number;
+  status?: string;
+  finishedAt?: string;
+}
+
 export interface LocalSyncHealth {
   activeLoops?: number;
   waitingLoops?: number;
   needsSyncPoll?: boolean;
   pendingSyncCount?: number;
+  recentFinishedLoops?: RecentFinishedLoopHint[];
 }
 
 export interface LocalSyncSnapshot {
@@ -14,6 +23,7 @@ export interface LocalSyncSnapshot {
   pendingSyncCount: number;
   topicIds: string[];
   loopStates: Record<string, string>;
+  recentFinishedKeys: Record<string, string>;
 }
 
 export interface LocalSyncTransition {
@@ -55,6 +65,14 @@ export function snapshotLocalSyncState(
     ? Math.max(loopWaiting, healthSnap?.waitingLoops ?? 0)
     : loopWaiting;
   const pendingSyncCount = reachable ? Math.max(0, healthSnap?.pendingSyncCount ?? 0) : 0;
+  const recentFinishedKeys: Record<string, string> = {};
+  if (reachable && Array.isArray(healthSnap?.recentFinishedLoops)) {
+    for (const fin of healthSnap.recentFinishedLoops) {
+      const tid = String(fin?.topicId || '').trim();
+      if (!tid) continue;
+      recentFinishedKeys[tid] = `${fin.loopId || ''}|${fin.round || 0}|${fin.status || ''}|${fin.finishedAt || ''}`;
+    }
+  }
 
   return {
     reachable,
@@ -63,6 +81,7 @@ export function snapshotLocalSyncState(
     pendingSyncCount,
     topicIds,
     loopStates,
+    recentFinishedKeys,
   };
 }
 
@@ -97,16 +116,23 @@ export function detectLocalSyncTransition(
 
   const nextSet = new Set(next.topicIds);
   const finishedTopicIds = prev.topicIds.filter(tid => !nextSet.has(tid));
+  const newlyFinishedByWatermark: string[] = [];
+  for (const [tid, key] of Object.entries(next.recentFinishedKeys || {})) {
+    if (key && prev.recentFinishedKeys?.[tid] !== key) {
+      newlyFinishedByWatermark.push(tid);
+    }
+  }
+  const allFinishedTopicIds = Array.from(new Set([...finishedTopicIds, ...newlyFinishedByWatermark]));
   const prevTotal = prev.activeCount + prev.waitingCount;
   const nextTotal = next.activeCount + next.waitingCount;
   const activeDropped = next.activeCount < prev.activeCount && nextTotal < prevTotal;
   const syncDrained = prev.pendingSyncCount > 0 && next.pendingSyncCount < prev.pendingSyncCount;
 
-  if (finishedTopicIds.length > 0 || activeDropped) {
+  if (allFinishedTopicIds.length > 0 || activeDropped) {
     return {
       shouldRefreshRemote: true,
       deliveryFinished: true,
-      finishedTopicIds,
+      finishedTopicIds: allFinishedTopicIds,
       reason: 'delivery_finished',
     };
   }

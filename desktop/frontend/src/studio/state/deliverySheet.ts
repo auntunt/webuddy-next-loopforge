@@ -39,7 +39,19 @@ export async function loadTaskDetail(base: string, id: string): Promise<CollabTo
           (['queued', 'queued_for_device', 'running', 'verifying'].includes(latestRunStatus) ||
             ['running', 'queued', 'queued_for_device'].includes(wsState)),
       );
-      if (tornRunningVsDelivered) {
+      const sheetFormalApproved = Boolean(
+        sheet?.formalReview?.valid && sheet?.formalReview?.status === 'approved',
+      );
+      const sheetAccepted = Boolean(
+        sheet?.deliveryStage === 'business_accepted' || cand?.latestStage === 'business_accepted',
+      );
+      const tornReviewVsSignoff = Boolean(
+        (sheetFormalApproved &&
+          (wsState === 'waiting_review' ||
+            (detail.formalReview && (!detail.formalReview.valid || detail.formalReview.status !== 'approved')))) ||
+          (sheetAccepted && wsState !== 'completed' && detail.topic?.status !== 'resolved'),
+      );
+      if (tornRunningVsDelivered || tornReviewVsSignoff) {
         try {
           detail = await api.fetchCollabTopic(base, id);
         } catch {
@@ -288,6 +300,9 @@ export function candidateChip(view: ReturnType<typeof deliverySheet>) {
           : current.needsReverify
             ? '待复验'
             : '待验证';
+  if (formalReviewRequired && !formalReviewApproved && !returned && !signed) {
+    return `${current.versionLabel} · ${status}`;
+  }
   return gap?.startsWith(current.versionLabel + ' ') ? gap : `${current.versionLabel} · ${gap || status}`;
 }
 

@@ -344,31 +344,52 @@ function ArtifactPreviewBlock({ item }) {
           <pre className="home-work-preview-text">{art.previewText}</pre>
         </details>
       ) : null}
-      {downloadableVersions.length > 0 ? (
-        <div className="home-work-downloads" aria-label="下载版本原件">
-          {downloadableVersions.map((ver) => {
-            const dlArts = (ver.artifacts || []).filter((a) => a && a.downloadUrl);
-            const resolved = disambiguateArtifactLabels(dlArts);
-            return dlArts.map((a, idx) => {
-              const label = resolved[idx]?.displayLabel || a.fileName || a.path || "";
-              const dlName = resolved[idx]?.downloadName || a.fileName || `${ver.versionLabel}-${idx}`;
-              return (
-                <a
-                  key={`${ver.candidateId}-${idx}`}
-                  href={a.downloadUrl}
-                  download={dlName}
-                  className={`home-work-download-link${ver.returned ? " is-returned" : ""}${ver.isCurrent ? " is-current" : ""}`}
-                  data-download-version={ver.versionLabel}
-                  data-download-file={label}
-                >
-                  下载 {ver.versionLabel} {label ? `(${label})` : ""}
-                  {ver.returned ? " · 已退回" : ver.accepted ? " · 已签收" : ""}
-                </a>
-              );
-            });
-          })}
-        </div>
-      ) : null}
+      {downloadableVersions.length > 0 ? (() => {
+        const currentVers = downloadableVersions.filter((v) => v.isCurrent);
+        const primaryVers = currentVers.length > 0 ? currentVers : [downloadableVersions[downloadableVersions.length - 1]];
+        const primarySet = new Set(primaryVers);
+        const historyVers = downloadableVersions.filter((v) => !primarySet.has(v));
+        const renderVersionLinks = (ver) => {
+          const dlArts = (ver.artifacts || []).filter((a) => a && a.downloadUrl);
+          const resolved = disambiguateArtifactLabels(dlArts);
+          return dlArts.map((a, idx) => {
+            const label = resolved[idx]?.displayLabel || a.fileName || a.path || "";
+            const dlName = resolved[idx]?.downloadName || a.fileName || `${ver.versionLabel}-${idx}`;
+            return (
+              <a
+                key={`${ver.candidateId}-${idx}`}
+                href={a.downloadUrl}
+                download={dlName}
+                className={`home-work-download-link${ver.returned ? " is-returned" : ""}${ver.isCurrent ? " is-current" : ""}`}
+                data-download-version={ver.versionLabel}
+                data-download-file={label}
+              >
+                下载 {ver.versionLabel} {label ? `(${label})` : ""}
+                {ver.returned ? " · 已退回" : ver.accepted ? " · 已签收" : ""}
+              </a>
+            );
+          });
+        };
+        const historyFileCount = historyVers.reduce(
+          (sum, v) => sum + (v.artifacts || []).filter((a) => a && a.downloadUrl).length,
+          0,
+        );
+        return (
+          <div className="home-work-downloads" aria-label="下载版本原件">
+            {primaryVers.map(renderVersionLinks)}
+            {historyVers.length > 0 ? (
+              <details className="home-work-history-downloads">
+                <summary>
+                  查看历史版本附件（{historyVers.map((v) => v.versionLabel).join("、")}，共 {historyFileCount} 份）
+                </summary>
+                <div className="home-work-downloads is-history">
+                  {historyVers.map(renderVersionLinks)}
+                </div>
+              </details>
+            ) : null}
+          </div>
+        );
+      })() : null}
     </div>
   );
 }
