@@ -1380,38 +1380,68 @@ func (m *candidatePreviewManager) startIsolatedNodeOrStaticProcess(ctx context.C
 	inst.QuickPaths = detectPreviewQuickPaths(inst.SnapshotDir)
 
 	if _, err := os.Stat(pkgPath); err == nil {
-		// Reuse prebuilt node_modules (important for native addons like better-sqlite3 in WExam!)
-		// via read-only symlink when snapshot has no node_modules yet: first try sourceRepoPath,
-		// then fallback to WEBUDDY_PREVIEW_NODE_MODULES_DIR (for zero-local-repo server configs).
 		snapNM := filepath.Join(inst.SnapshotDir, "node_modules")
-		if _, nmErr := os.Stat(snapNM); nmErr != nil {
-			nmCandidates := []string{}
-			if strings.TrimSpace(sourceRepoPath) != "" {
-				nmCandidates = append(nmCandidates, filepath.Join(sourceRepoPath, "node_modules"))
+		if strings.TrimSpace(os.Getenv("WEBUDDY_PREVIEW_CACHE_ROOT")) != "" {
+			pkg, pErr := parsePreviewPackageJSON(pkgPath)
+			if pErr != nil {
+				return pErr
 			}
-			if envNM := strings.TrimSpace(os.Getenv("WEBUDDY_PREVIEW_NODE_MODULES_DIR")); envNM != "" {
-				nmCandidates = append(nmCandidates, envNM, filepath.Join(envNM, "node_modules"))
+			hostTarget, tErr := detectHostNodeRuntimeTarget(ctx)
+			if tErr != nil {
+				return tErr
 			}
-			for _, srcNM := range nmCandidates {
-				if st, sErr := os.Stat(srcNM); sErr == nil && st.IsDir() {
-					_ = os.Symlink(srcNM, snapNM)
-					break
+			if err := validatePreviewNodeEngines(pkg.Engines["node"], hostTarget); err != nil {
+				return err
+			}
+			if pkg.runtimeDependencyCount() > 0 {
+				if _, existsErr := os.Lstat(snapNM); existsErr == nil {
+					return fmt.Errorf("冻结快照内已存在 node_modules，拒绝在启用管理员只读依赖缓存时混用工作区/快照自带依赖")
+				}
+				expectedKey, kErr := computeSnapshotDepCacheKey(inst.SnapshotDir, hostTarget)
+				if kErr != nil {
+					return kErr
+				}
+				verifiedNM, cErr := resolveConfiguredAdminDepCache(inst.SnapshotDir, expectedKey, false)
+				if cErr != nil {
+					return cErr
+				}
+				if sErr := os.Symlink(verifiedNM, snapNM); sErr != nil {
+					return fmt.Errorf("挂载管理员只读依赖缓存失败: %w", sErr)
 				}
 			}
-		}
-		if _, nmErr := os.Stat(snapNM); nmErr != nil {
-			inst.appendLog("正在安装隔离预览依赖...")
-			icCtx, icCancel := context.WithTimeout(ctx, 2*time.Minute)
-			ic := exec.CommandContext(icCtx, "npm", "install", "--omit=dev", "--no-audit", "--no-fund")
-			ic.Dir = inst.SnapshotDir
-			out, iErr := ic.CombinedOutput()
-			icCancel()
-			if iErr != nil {
-				tail := strings.TrimSpace(string(out))
-				if len(tail) > 400 {
-					tail = tail[len(tail)-400:]
+		} else {
+			// Reuse prebuilt node_modules (important for native addons like better-sqlite3 in WExam!)
+			// via read-only symlink when snapshot has no node_modules yet: first try sourceRepoPath,
+			// then fallback to WEBUDDY_PREVIEW_NODE_MODULES_DIR (for zero-local-repo server configs).
+			if _, nmErr := os.Stat(snapNM); nmErr != nil {
+				nmCandidates := []string{}
+				if strings.TrimSpace(sourceRepoPath) != "" {
+					nmCandidates = append(nmCandidates, filepath.Join(sourceRepoPath, "node_modules"))
 				}
-				return fmt.Errorf("隔离预览依赖安装失败: %v (%s)", iErr, tail)
+				if envNM := strings.TrimSpace(os.Getenv("WEBUDDY_PREVIEW_NODE_MODULES_DIR")); envNM != "" {
+					nmCandidates = append(nmCandidates, envNM, filepath.Join(envNM, "node_modules"))
+				}
+				for _, srcNM := range nmCandidates {
+					if st, sErr := os.Stat(srcNM); sErr == nil && st.IsDir() {
+						_ = os.Symlink(srcNM, snapNM)
+						break
+					}
+				}
+			}
+			if _, nmErr := os.Stat(snapNM); nmErr != nil {
+				inst.appendLog("正在安装隔离预览依赖...")
+				icCtx, icCancel := context.WithTimeout(ctx, 2*time.Minute)
+				ic := exec.CommandContext(icCtx, "npm", "install", "--omit=dev", "--no-audit", "--no-fund")
+				ic.Dir = inst.SnapshotDir
+				out, iErr := ic.CombinedOutput()
+				icCancel()
+				if iErr != nil {
+					tail := strings.TrimSpace(string(out))
+					if len(tail) > 400 {
+						tail = tail[len(tail)-400:]
+					}
+					return fmt.Errorf("隔离预览依赖安装失败: %v (%s)", iErr, tail)
+				}
 			}
 		}
 

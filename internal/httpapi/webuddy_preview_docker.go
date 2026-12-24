@@ -32,8 +32,14 @@ var safeDockerImageRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,199}
 var safeNodeEntryTokenRe = regexp.MustCompile(`^[A-Za-z0-9._/-]+$`)
 
 type previewPackageJSON struct {
-	Scripts      map[string]string `json:"scripts"`
-	Dependencies map[string]string `json:"dependencies"`
+	Scripts              map[string]string `json:"scripts"`
+	Dependencies         map[string]string `json:"dependencies"`
+	OptionalDependencies map[string]string `json:"optionalDependencies"`
+	Engines              map[string]string `json:"engines"`
+}
+
+func (p previewPackageJSON) runtimeDependencyCount() int {
+	return len(p.Dependencies) + len(p.OptionalDependencies)
 }
 
 func shouldUseDockerPreviewRuntime() bool {
@@ -91,36 +97,6 @@ func resolveDockerPreviewStartCmd(snapDir string, pkg previewPackageJSON) ([]str
 		return []string{"node", "server.js"}, nil
 	}
 	return nil, errors.New("package.json 未提供可启动的 Node 预览入口")
-}
-
-// resolveDockerPreviewNodeModules resolves an isolated prebuilt node_modules directory for Docker
-// preview (never falls back to online npm install or arbitrary host repo directories).
-func resolveDockerPreviewNodeModules(snapDir string) (mountSrc string, inSnapshot bool, err error) {
-	snapNM := filepath.Join(snapDir, "node_modules")
-	if st, sErr := os.Stat(snapNM); sErr == nil && st.IsDir() {
-		return "", true, nil
-	}
-	candidates := []string{}
-	for _, envKey := range []string{"WEBUDDY_PREVIEW_DOCKER_NODE_MODULES_DIR", "WEBUDDY_PREVIEW_NODE_MODULES_DIR"} {
-		if envNM := strings.TrimSpace(os.Getenv(envKey)); envNM != "" {
-			candidates = append(candidates, envNM, filepath.Join(envNM, "node_modules"))
-		}
-	}
-	for _, cand := range candidates {
-		st, sErr := os.Stat(cand)
-		if sErr != nil || !st.IsDir() {
-			continue
-		}
-		abs, aErr := filepath.Abs(cand)
-		if aErr != nil {
-			continue
-		}
-		if realPath, rErr := filepath.EvalSymlinks(abs); rErr == nil {
-			abs = realPath
-		}
-		return abs, false, nil
-	}
-	return "", false, nil
 }
 
 type dockerPreviewRunSpec struct {
@@ -247,22 +223,49 @@ func (m *candidatePreviewManager) startIsolatedDockerNodeProcess(ctx context.Con
 	if err != nil {
 		return err
 	}
+	runtimeTarget, runtimeMetaErr := inspectVerifiedDockerImageRuntime(ctx, dockerBin, resolvedImg, img)
 
 	pkg, err := parsePreviewPackageJSON(pkgPath)
 	if err != nil {
 		return err
+	}
+	if runtimeMetaErr == nil {
+		if err := validatePreviewNodeEngines(pkg.Engines["node"], runtimeTarget); err != nil {
+			return err
+		}
 	}
 	startCmd, err := resolveDockerPreviewStartCmd(inst.SnapshotDir, pkg)
 	if err != nil {
 		return err
 	}
 
-	nmMount, nmInSnap, err := resolveDockerPreviewNodeModules(inst.SnapshotDir)
-	if err != nil {
-		return err
-	}
-	if len(pkg.Dependencies) > 0 && !nmInSnap && nmMount == "" {
-		return fmt.Errorf("离线 Docker 隔离预览缺少预构建的隔离依赖缓存 node_modules（应用声明了 %d 个依赖，请先准备独立非生产缓存目录并配置 WEBUDDY_PREVIEW_DOCKER_NODE_MODULES_DIR 或 WEBUDDY_PREVIEW_NODE_MODULES_DIR）；预览容器禁用外网且禁止联网下载依赖", len(pkg.Dependencies))
+	var nmMount string
+	if depCount := pkg.runtimeDependencyCount(); depCount > 0 {
+		// Never trust workspace/snapshot node_modules as dependency cache or lockfile.
+		if !hasAnyDockerAdminCacheEnv() {
+			if runtimeMetaErr == nil {
+				expectedKey, keyErr := computeSnapshotDepCacheKey(inst.SnapshotDir, runtimeTarget)
+				if keyErr != nil {
+					return keyErr
+				}
+				return fmt.Errorf("离线 Docker 隔离预览缺少预构建的隔离依赖缓存 node_modules（应用声明了 %d 个依赖，期望 cacheKey=%s，平台=%s，Node=%d，锁模式=%s；请先由管理员准备只读缓存并配置 WEBUDDY_PREVIEW_DOCKER_CACHE_ROOT 或 WEBUDDY_PREVIEW_DOCKER_NODE_MODULES_DIR）；预览容器禁用外网且禁止使用工作区自带 node_modules",
+					depCount, expectedKey.CacheKey, expectedKey.Platform.platformString(), expectedKey.Platform.NodeMajor, expectedKey.LockMode)
+			}
+			return fmt.Errorf("离线 Docker 隔离预览缺少预构建的隔离依赖缓存 node_modules（应用声明了 %d 个依赖，请先由管理员准备只读缓存并配置 WEBUDDY_PREVIEW_DOCKER_CACHE_ROOT 或 WEBUDDY_PREVIEW_DOCKER_NODE_MODULES_DIR）；预览容器禁用外网且禁止联网下载依赖", depCount)
+		}
+		if runtimeMetaErr != nil {
+			return fmt.Errorf("离线 Docker 隔离预览无法确定镜像运行平台与 Node 主版本，拒绝挂载未校验的依赖缓存: %w", runtimeMetaErr)
+		}
+		expectedKey, err := computeSnapshotDepCacheKey(inst.SnapshotDir, runtimeTarget)
+		if err != nil {
+			return err
+		}
+		nmMount, err = resolveConfiguredAdminDepCache(inst.SnapshotDir, expectedKey, true)
+		if err != nil {
+			return err
+		}
+	} else if nmInfo, nmErr := os.Lstat(filepath.Join(inst.SnapshotDir, "node_modules")); nmErr == nil && nmInfo.Mode()&os.ModeSymlink != 0 {
+		return errors.New("冻结快照内禁止包含 node_modules 符号链接")
 	}
 
 	// Ensure parent preview data root stays private to host user while candidate scratch DATA_DIR
