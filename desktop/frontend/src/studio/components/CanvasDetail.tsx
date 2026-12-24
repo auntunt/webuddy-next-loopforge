@@ -22,6 +22,15 @@ import {
 } from '../client';
 import { displayName, hasOnlyLocalOnlyWorktrees, metadata } from '../state/canvas';
 import { deliverySheet } from '../state/deliverySheet';
+import {
+  buildConfirmReviewDeliveryPayload,
+  buildNormalQuestionReplyPayload,
+  evaluateAmbiguousReviewConfirm,
+  executeQuestionActionOnce,
+  extractReviewConfirmContext,
+  formatReviewConfirmErrorMessage,
+  isReviewConfirmStaleError,
+} from '../state/reviewConfirm';
 import { shouldShowLocalStart } from '../state/studioFocusHelpers';
 import { isLoopSupersededByDelivery, taskPresentation } from '../state/taskPresentation';
 import { taskRun } from '../state/taskRun';
@@ -32,6 +41,7 @@ import { CandidateAcceptanceCard } from './CandidateAcceptanceCard';
 import { fileSize } from './CommandComposer';
 import { DeliverySheetPanel } from './DeliverySheetPanel';
 import { Stance } from './EvidenceTrail';
+import { ReviewConfirmSnapshotPanel } from './ReviewConfirmSnapshotPanel';
 import { TaskOutcomeCard } from './TaskOutcomeCard';
 
 function toolDisplayName(toolId: string): string {
@@ -496,23 +506,88 @@ export function CanvasDetail({
   const showProgress = () => setActiveView('auto');
   const teamChatView = <TeamChat s={s} topic={topic} onStarted={showProgress} />;
 
+  const inFlightQuestionsRef = useRef(new Set<string>());
+  const [confirmErrors, setConfirmErrors] = useState<Record<string, string>>({});
+  const [questionBusyId, setQuestionBusyId] = useState('');
+  const reviewConfirmCtx = extractReviewConfirmContext(topic, detail);
+
   const submitQuestionReply = async (q: CollabBlockingQuestion) => {
-    const reply = (replyDrafts[q.questionId] ?? '').trim();
-    if (!reply) return;
-    const res = await api.replyCollabQuestion(s.base, topic.id, q.questionId, {
-      reply,
-      requestId: randomUUID(),
+    const payload = buildNormalQuestionReplyPayload(replyDrafts[q.questionId] ?? '', randomUUID());
+    if (!payload) return;
+    const key = `${topic.id}:${q.questionId}`;
+    await executeQuestionActionOnce(inFlightQuestionsRef.current, key, async () => {
+      setQuestionBusyId(q.questionId);
+      setConfirmErrors((old) => {
+        if (!old[q.questionId]) return old;
+        const next = { ...old };
+        delete next[q.questionId];
+        return next;
+      });
+      try {
+        const res = await api.replyCollabQuestion(s.base, topic.id, q.questionId, payload);
+        updateReplyDraftsPersisted((old) => {
+          const next = { ...old };
+          delete next[q.questionId];
+          return next;
+        });
+        void api.pollCollabCommands(s.base).catch(() => {});
+        await s.refresh(topic.id);
+        s.notify(
+          res.deviceOnline ? '已答复，等待执行端接收' : '已答复。执行设备恢复后将继续，无需重复提交',
+        );
+      } finally {
+        setQuestionBusyId('');
+      }
     });
-    updateReplyDraftsPersisted((old) => {
-      const next = { ...old };
-      delete next[q.questionId];
-      return next;
-    });
-    void api.pollCollabCommands(s.base).catch(() => {});
-    await s.refresh(topic.id);
-    s.notify(
-      res.deviceOnline ? '已答复，等待执行端接收' : '已答复。执行设备恢复后将继续，无需重复提交',
+  };
+
+  const confirmAmbiguousReview = async (q: CollabBlockingQuestion) => {
+    const payload = buildConfirmReviewDeliveryPayload(
+      q,
+      reviewConfirmCtx,
+      replyDrafts[q.questionId] ?? '',
+      randomUUID(),
     );
+    if (!payload) {
+      const check = evaluateAmbiguousReviewConfirm(q, reviewConfirmCtx);
+      if (check.isAmbiguousReview && !check.eligible && check.staleReason) {
+        setConfirmErrors((old) => ({ ...old, [q.questionId]: check.staleReason }));
+      }
+      return;
+    }
+    const key = `${topic.id}:${q.questionId}`;
+    await executeQuestionActionOnce(inFlightQuestionsRef.current, key, async () => {
+      setQuestionBusyId(q.questionId);
+      setConfirmErrors((old) => {
+        if (!old[q.questionId]) return old;
+        const next = { ...old };
+        delete next[q.questionId];
+        return next;
+      });
+      try {
+        const res = await api.replyCollabQuestion(s.base, topic.id, q.questionId, payload);
+        updateReplyDraftsPersisted((old) => {
+          const next = { ...old };
+          delete next[q.questionId];
+          return next;
+        });
+        void api.pollCollabCommands(s.base).catch(() => {});
+        await s.refresh(topic.id);
+        s.notify(
+          res.deviceOnline
+            ? '已提交人工审查确认，等待执行端核验快照并交付'
+            : '已保存人工审查确认；执行设备恢复后将核验快照一致性再交付',
+        );
+      } catch (e) {
+        const msg = formatReviewConfirmErrorMessage(e);
+        setConfirmErrors((old) => ({ ...old, [q.questionId]: msg }));
+        if (isReviewConfirmStaleError(e)) {
+          await s.refresh(topic.id).catch(() => {});
+        }
+      } finally {
+        setQuestionBusyId('');
+      }
+    });
   };
 
   const start = async (text = '', targetDeviceId?: string) => {
@@ -764,6 +839,8 @@ export function CanvasDetail({
           {[...openQuestions, ...repliedQuestions].map((q) => {
             const replied = q.status === 'replied';
             const draft = replyDrafts[q.questionId] ?? '';
+            const confirmEval = evaluateAmbiguousReviewConfirm(q, reviewConfirmCtx);
+            const qBusy = s.busy || questionBusyId === q.questionId;
             return (
               <div key={q.questionId} data-wb="blocking-question">
                 <strong>
@@ -807,17 +884,38 @@ export function CanvasDetail({
                     >
                       <textarea
                         aria-label={`答复 ${q.prompt}`}
-                        placeholder="输入决定（仅用于本次任务，不会自动升级为全员规则）"
+                        placeholder={
+                          confirmEval.isAmbiguousReview
+                            ? '输入普通答复（重跑审查），或填写人工核对说明后再显式点击下方「确认当前快照并交付」'
+                            : '输入决定（仅用于本次任务，不会自动升级为全员规则）'
+                        }
                         rows={2}
                         value={draft}
                         onChange={(e) =>
                           updateReplyDraftsPersisted((old) => ({ ...old, [q.questionId]: e.target.value }))
                         }
                       />
-                      <button type="submit" disabled={unavailable || !draft.trim()}>
+                      <button type="submit" disabled={unavailable || qBusy || !draft.trim()}>
                         答复并继续
                       </button>
                     </form>
+                    <ReviewConfirmSnapshotPanel
+                      evalState={confirmEval}
+                      busy={qBusy}
+                      offline={s.offline || !!s.local[topic.id]}
+                      draft={draft}
+                      error={confirmErrors[q.questionId]}
+                      onConfirm={() => void s.perform(() => confirmAmbiguousReview(q))}
+                      onRefresh={() => {
+                        setConfirmErrors((old) => {
+                          if (!old[q.questionId]) return old;
+                          const next = { ...old };
+                          delete next[q.questionId];
+                          return next;
+                        });
+                        void s.refresh(topic.id);
+                      }}
+                    />
                   </>
                 )}
               </div>

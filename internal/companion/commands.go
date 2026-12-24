@@ -101,8 +101,11 @@ type commandMeta struct {
 	HandoffCancel       bool                   `json:"handoffCancel"`
 	MaxAttempts         int                    `json:"maxAttempts"`
 	MaxDurationSec      int                    `json:"maxDurationSec"`
-	QuestionID          string                 `json:"questionId"`
-	Prompt              string                 `json:"prompt"`
+	QuestionID              string                 `json:"questionId"`
+	ReplyAction             string                 `json:"replyAction"`
+	ExpectedWorkspaceDigest string                 `json:"expectedWorkspaceDigest"`
+	ExpectedBusinessTreeSHA string                 `json:"expectedBusinessTreeSha"`
+	Prompt                  string                 `json:"prompt"`
 	RuleRefs            []domain.CollabRuleRef `json:"ruleRefs"`
 	RulesMarkdown       string                 `json:"rulesMarkdown"`
 	HasRules            bool                   `json:"hasRules"`

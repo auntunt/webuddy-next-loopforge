@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,14 +16,17 @@ import (
 	"agentflow/internal/domain"
 )
 
-func TestRunLoopNormalizesLegacyDeliveryPromptForHeadlessCLI(t *testing.T) {
+func TestRunLoopPreservesPromptVerbatimWithoutSpeculativeRewrite(t *testing.T) {
 	dir := fakeAstra(t)
 	ws := t.TempDir()
-	legacyPrompt := "# 协作议题：WTS-7\n\n## 文档正文（已冻结 v1）\n仅在根目录新建 WEBUDDY-WTS7-LOCAL-TEST.txt。\n\n## 交付要求\n完成后请将实际改动文件、测试/验证证据及未决问题回写到同一议题。\n"
+	// Even when a prompt is 100% isomorphic to a legacy frozen envelope ending with the old
+	// system footer, Companion MUST pass it verbatim without speculative text-based rewriting
+	// because text shape alone cannot prove system provenance over user-authored content.
+	isomorphicPrompt := "# 协作议题：WTS-7\n\n## 冻结上下文快照\n- 议题：ct_wts7\n\n## 文档正文（已冻结 v1）\n仅在根目录新建 WEBUDDY-WTS7-LOCAL-TEST.txt。\n\n## 交付要求\n完成后请将实际改动文件、测试/验证证据及未决问题回写到同一议题。\n"
 	if _, err := runLoop(context.Background(), CollabLoopState{
 		WorkspacePath:  ws,
 		Tool:           "codex",
-		GoalPrompt:     legacyPrompt,
+		GoalPrompt:     isomorphicPrompt,
 		StartedAt:      time.Now(),
 		MaxDurationSec: 30,
 	}); err != nil {
@@ -36,11 +40,9 @@ func TestRunLoopNormalizesLegacyDeliveryPromptForHeadlessCLI(t *testing.T) {
 	if strings.Contains(gotArgs, "--approve-for-me") {
 		t.Fatalf("headless runLoop must not relax approval flags: %q", gotArgs)
 	}
-	if !strings.Contains(gotArgs, domain.CollabDeliveryFooterArtifact) {
-		t.Fatalf("expected runLoop to upgrade legacy delivery footer for headless CLI, got %q", gotArgs)
-	}
-	if strings.Contains(gotArgs, "请将实际改动文件、测试/验证证据及未决问题回写到同一议题。") {
-		t.Fatalf("legacy manual write-back instruction must not reach headless CLI: %q", gotArgs)
+	wantArgs := "exec\n-C\n" + ws + "\n--\n" + isomorphicPrompt + "\n"
+	if gotArgs != wantArgs {
+		t.Fatalf("runLoop must pass GoalPrompt verbatim without speculative rewrite.\ngot:  %q\nwant: %q", gotArgs, wantArgs)
 	}
 }
 
@@ -170,6 +172,10 @@ func TestEvaluateAutoReviewVerdicts(t *testing.T) {
 			name:   "unrecognized_neutral_prose",
 			review: "Reviewed WEBUDDY-WTS6-LOCAL-TEST.txt which contains one line of text.",
 		},
+		{
+			name:   "wts8_no_behavior_effect_whitespace_only_must_stay_default_deny",
+			review: "The changes consist of a README HTML comment and an untracked local test text file. Neither affects application behavior, and the diff passes whitespace validation.",
+		},
 	}
 	for _, tc := range blockDecisionCases {
 		t.Run("block_decision/"+tc.name, func(t *testing.T) {
@@ -181,6 +187,25 @@ func TestEvaluateAutoReviewVerdicts(t *testing.T) {
 				t.Fatalf("expected errLoopDecision for %q, got %v", tc.review, err)
 			}
 		})
+	}
+
+	// Verify strict classification: only pure default-deny prose yields errAutoReviewAmbiguous;
+	// risks, uncertainty, clean-tree, and explicit approvals MUST NOT yield errAutoReviewAmbiguous.
+	if err := evaluateAutoReview("The changes consist of a README HTML comment and an untracked local test text file. Neither affects application behavior, and the diff passes whitespace validation."); !errors.Is(err, errAutoReviewAmbiguous) {
+		t.Fatalf("expected pure default-deny WTS-8 wording to classify as errAutoReviewAmbiguous, got %v", err)
+	}
+	for _, nonConfirmable := range []string{
+		"",
+		"The working tree is clean. There are no staged, unstaged, or untracked changes to review.",
+		"No apparent functional regression, however it contains hardcoded credentials.",
+		"No blocking issues found, but login may fail when token is empty.",
+		"无法确认该新增文件是否为预期产物，请人工核查。",
+		"Approval required: allow dropping legacy table?",
+	} {
+		err := evaluateAutoReview(nonConfirmable)
+		if errors.Is(err, errAutoReviewAmbiguous) {
+			t.Fatalf("risk/uncertainty/clean-tree/approval %q must NEVER classify as confirmable errAutoReviewAmbiguous", nonConfirmable)
+		}
 	}
 
 	findingCases := []struct {
@@ -376,4 +401,742 @@ exit 2
 	if !strings.Contains(end.HumanQuestion, "自动审查结论不明确") || !strings.Contains(end.HumanQuestion, "hardcoded credentials") {
 		t.Fatalf("expected risk detail preserved in HumanQuestion, got %q", end.HumanQuestion)
 	}
+	if end.PausedWorkspaceDigest != "" {
+		t.Fatalf("risk pause must NOT record confirmable workspace digest, got %q", end.PausedWorkspaceDigest)
+	}
+	// Attempting explicit confirm_review_delivery on a risk pause MUST be rejected.
+	if _, cErr := svc.Loops.ApplyRemoteCommand(context.Background(), domain.CollabCommand{
+		ID: "cmd-bad-confirm-risk", TopicID: "t", RequestID: "req-bad-confirm-risk",
+		Kind: "reply", QuestionID: end.QuestionID, TargetRound: end.Round,
+		PayloadMarkdown: "强行确认风险",
+	}, commandMeta{ReplyAction: "confirm_review_delivery"}); cErr == nil {
+		t.Fatal("confirm_review_delivery must be rejected when paused due to review risk/uncertainty")
+	}
+}
+
+func TestHumanConfirmAmbiguousReviewBindingRestartAndInvalidation(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("WEBUDDY_COMPANION_HOME", home)
+	t.Setenv("WEBUDDY_COMPANION_DISABLE_KEYRING", "1")
+
+	dir := t.TempDir()
+	if err := runGit(context.Background(), dir, "init", "-b", "Webuddy-team-sim-20261224-wts7"); err != nil {
+		t.Fatal(err)
+	}
+	_ = runGit(context.Background(), dir, "config", "user.email", "t@example.com")
+	_ = runGit(context.Background(), dir, "config", "user.name", "t")
+	_ = os.WriteFile(filepath.Join(dir, "README.md"), []byte("# WExam\n"), 0o600)
+	_ = runGit(context.Background(), dir, "add", "README.md")
+	if err := runGit(context.Background(), dir, "commit", "-m", "init"); err != nil {
+		t.Fatal(err)
+	}
+	// Pre-existing untracked WTS-7 file already in worktree before WTS-8 starts.
+	_ = os.WriteFile(filepath.Join(dir, "WEBUDDY-WTS7-LOCAL-TEST.txt"), []byte("webuddy wts7 local test\n"), 0o644)
+
+	binDir := t.TempDir()
+	reviewScript := `#!/bin/sh
+if [ "$1" = "review" ]; then
+  printf '%s\n' "The changes consist of a README HTML comment and an untracked local test text file. Neither affects application behavior, and the diff passes whitespace validation."
+  exit 0
+fi
+exit 2
+`
+	if err := os.WriteFile(filepath.Join(binDir, "codex"), []byte(reviewScript), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	var mu sync.Mutex
+	var outcomes []map[string]any
+	newSvc := func() *Service {
+		svc, err := NewService(Config{ServerURL: "http://127.0.0.1:9", APIToken: "tok-test"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		svc.API().http.Transport = rtFunc(func(r *http.Request) (*http.Response, error) {
+			if strings.HasSuffix(r.URL.Path, "/loop-events") && r.Body != nil {
+				var ev map[string]any
+				if json.NewDecoder(r.Body).Decode(&ev) == nil && ev["kind"] == "outcome" {
+					mu.Lock()
+					outcomes = append(outcomes, ev)
+					mu.Unlock()
+				}
+			}
+			return jsonResp(200, `{"ok":true}`), nil
+		})
+		svc.Loops.skipPreflight = true
+		svc.Loops.verify = verifyLoop
+		svc.Loops.run = func(_ context.Context, st CollabLoopState) (string, error) {
+			if err := os.WriteFile(filepath.Join(st.WorkspacePath, "README.md"), []byte("# WExam\n\n<!-- WEBUDDY-WTS8-LOCAL-TEST -->\n"), 0o600); err != nil {
+				return "", err
+			}
+			return "已追加合法 ASCII HTML 注释到 README.md。", nil
+		}
+		return svc
+	}
+
+	svc1 := newSvc()
+	if _, err := svc1.Loops.StartLoop(CollabLoopState{
+		TopicID:             "t",
+		TopicTitle:          "WTS-8：隔离已跟踪文件修改验证",
+		WorkspacePath:       dir,
+		ExpectedBranch:      "Webuddy-team-sim-20261224-wts7",
+		Tool:                "codex",
+		ContextVersion:      2,
+		DecisionRevision:    1,
+		HasDecisionRevision: true,
+		GoalPrompt:          "修改 README.md 追加 HTML 注释",
+		BaseGoalPrompt:      "修改 README.md 追加 HTML 注释",
+		HasExpectedFiles:    true,
+		MaxAttempts:         3,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	paused := loopIdle(t, svc1.Loops, "waiting_human")
+	if paused.WaitReason != "auto_review_ambiguous" || paused.PausedWorkspaceDigest == "" || paused.PausedBusinessTreeSHA == "" || paused.PausedRound != 1 || paused.PausedContextVersion != 2 || !paused.PausedHasDecisionRevision || paused.PausedDecisionRevision != 1 {
+		t.Fatalf("expected auto_review_ambiguous pause with full immutable bindings, got %+v", paused)
+	}
+
+	// Simulate Companion restart: RecoverLoops must restore baseline, PausedWorkspaceDigest, PausedBusinessTreeSHA, and PausedFileHashes from disk.
+	svc2 := newSvc()
+	if err := svc2.Loops.RecoverLoops(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	validMeta := commandMeta{
+		ReplyAction:             "confirm_review_delivery",
+		ContextVersion:          2,
+		DecisionRevision:        1,
+		HasDecisionRevision:     true,
+		ExpectedWorkspaceDigest: paused.PausedWorkspaceDigest,
+		ExpectedBusinessTreeSHA: paused.PausedBusinessTreeSHA,
+	}
+	// Negative binding checks: missing/zero/old/new/wrong bindings MUST ALL be rejected (fail-closed).
+	badCases := []struct {
+		name string
+		cmd  domain.CollabCommand
+		meta commandMeta
+	}{
+		{"wrong_question_id", domain.CollabCommand{ID: "c1", TopicID: "t", RequestID: "r1", Kind: "reply", QuestionID: "wrong-q", TargetRound: 1, PayloadMarkdown: "确认"}, validMeta},
+		{"zero_target_round", domain.CollabCommand{ID: "c2", TopicID: "t", RequestID: "r2", Kind: "reply", QuestionID: paused.QuestionID, TargetRound: 0, PayloadMarkdown: "确认"}, validMeta},
+		{"wrong_target_round", domain.CollabCommand{ID: "c3", TopicID: "t", RequestID: "r3", Kind: "reply", QuestionID: paused.QuestionID, TargetRound: 2, PayloadMarkdown: "确认"}, validMeta},
+		{"missing_context_version", domain.CollabCommand{ID: "c4", TopicID: "t", RequestID: "r4", Kind: "reply", QuestionID: paused.QuestionID, TargetRound: 1, PayloadMarkdown: "确认"}, func() commandMeta { m := validMeta; m.ContextVersion = 0; return m }()},
+		{"older_context_version", domain.CollabCommand{ID: "c5", TopicID: "t", RequestID: "r5", Kind: "reply", QuestionID: paused.QuestionID, TargetRound: 1, PayloadMarkdown: "确认"}, func() commandMeta { m := validMeta; m.ContextVersion = 1; return m }()},
+		{"newer_context_version", domain.CollabCommand{ID: "c6", TopicID: "t", RequestID: "r6", Kind: "reply", QuestionID: paused.QuestionID, TargetRound: 1, PayloadMarkdown: "确认"}, func() commandMeta { m := validMeta; m.ContextVersion = 3; return m }()},
+		{"missing_decision_revision", domain.CollabCommand{ID: "c7", TopicID: "t", RequestID: "r7", Kind: "reply", QuestionID: paused.QuestionID, TargetRound: 1, PayloadMarkdown: "确认"}, func() commandMeta { m := validMeta; m.HasDecisionRevision = false; m.DecisionRevision = 0; return m }()},
+		{"older_decision_revision", domain.CollabCommand{ID: "c8", TopicID: "t", RequestID: "r8", Kind: "reply", QuestionID: paused.QuestionID, TargetRound: 1, PayloadMarkdown: "确认"}, func() commandMeta { m := validMeta; m.DecisionRevision = 0; return m }()},
+		{"newer_decision_revision", domain.CollabCommand{ID: "c9", TopicID: "t", RequestID: "r9", Kind: "reply", QuestionID: paused.QuestionID, TargetRound: 1, PayloadMarkdown: "确认"}, func() commandMeta { m := validMeta; m.DecisionRevision = 2; return m }()},
+		{"empty_workspace_digest", domain.CollabCommand{ID: "c10", TopicID: "t", RequestID: "r10", Kind: "reply", QuestionID: paused.QuestionID, TargetRound: 1, PayloadMarkdown: "确认"}, func() commandMeta { m := validMeta; m.ExpectedWorkspaceDigest = ""; return m }()},
+		{"wrong_workspace_digest", domain.CollabCommand{ID: "c11", TopicID: "t", RequestID: "r11", Kind: "reply", QuestionID: paused.QuestionID, TargetRound: 1, PayloadMarkdown: "确认"}, func() commandMeta { m := validMeta; m.ExpectedWorkspaceDigest = "0000bad"; return m }()},
+		{"empty_business_tree", domain.CollabCommand{ID: "c12a", TopicID: "t", RequestID: "r12a", Kind: "reply", QuestionID: paused.QuestionID, TargetRound: 1, PayloadMarkdown: "确认"}, func() commandMeta { m := validMeta; m.ExpectedBusinessTreeSHA = ""; return m }()},
+		{"wrong_business_tree", domain.CollabCommand{ID: "c12", TopicID: "t", RequestID: "r12", Kind: "reply", QuestionID: paused.QuestionID, TargetRound: 1, PayloadMarkdown: "确认"}, func() commandMeta { m := validMeta; m.ExpectedBusinessTreeSHA = "deadbeef"; return m }()},
+	}
+	for _, bc := range badCases {
+		if _, err := svc2.Loops.ApplyRemoteCommand(context.Background(), bc.cmd, bc.meta); err == nil {
+			t.Fatalf("case %s: expected rejection, got nil", bc.name)
+		}
+	}
+
+	// Positive explicit human confirmation with exact bindings delivers README.md (excluding pre-existing untouched WTS-7!)
+	// and marks check as "人工复核确认" (not "自动审查").
+	done, err := svc2.Loops.ApplyRemoteCommand(context.Background(), domain.CollabCommand{
+		ID: "c-ok", TopicID: "t", RequestID: "r-ok", Kind: "reply", QuestionID: paused.QuestionID, TargetRound: 1,
+		PayloadMarkdown: "已独立核对 README.md diff 与空白检查，确认放行交付。",
+	}, validMeta)
+	if err != nil {
+		t.Fatalf("expected valid confirm_review_delivery to succeed, got %v", err)
+	}
+	if done.Status != "done" || done.PausedWorkspaceDigest != "" || done.ReviewConfirmSource != "human_confirmed_ambiguous_review" {
+		t.Fatalf("unexpected confirmed state: %+v", done)
+	}
+	if !strings.Contains(done.LastEvidence, "Neither affects application behavior") || !strings.Contains(done.LastEvidence, "已独立核对 README.md diff") {
+		t.Fatalf("LastEvidence must preserve both original review and human confirmation: %q", done.LastEvidence)
+	}
+	mu.Lock()
+	if len(outcomes) != 1 {
+		mu.Unlock()
+		t.Fatalf("expected 1 emitted outcome, got %d", len(outcomes))
+	}
+	rawEv, _ := json.Marshal(outcomes[0])
+	mu.Unlock()
+	if !strings.Contains(string(rawEv), "README.md") || strings.Contains(string(rawEv), "WEBUDDY-WTS7-LOCAL-TEST.txt") {
+		t.Fatalf("outcome files must include README.md from pre-pause baseline and exclude untouched WTS-7, got %s", rawEv)
+	}
+	if !strings.Contains(string(rawEv), "人工复核确认") {
+		t.Fatalf("outcome checks must audibly record 人工复核确认, got %s", rawEv)
+	}
+}
+
+func TestWorkspaceMutationAfterPauseInvalidatesConfirmAndBaselineSurvivesSameRoundReply(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("WEBUDDY_COMPANION_HOME", home)
+	t.Setenv("WEBUDDY_COMPANION_DISABLE_KEYRING", "1")
+
+	dir := t.TempDir()
+	if err := runGit(context.Background(), dir, "init", "-b", "Webuddy-team-sim-20261224-wts7"); err != nil {
+		t.Fatal(err)
+	}
+	_ = runGit(context.Background(), dir, "config", "user.email", "t@example.com")
+	_ = runGit(context.Background(), dir, "config", "user.name", "t")
+	_ = os.WriteFile(filepath.Join(dir, "README.md"), []byte("# WExam\n"), 0o600)
+	_ = runGit(context.Background(), dir, "add", "README.md")
+	if err := runGit(context.Background(), dir, "commit", "-m", "init"); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var lastOutcome map[string]any
+	var runCount int
+	var reviewMode string
+	reviewMode = "ambiguous"
+
+	makeSvc := func() *Service {
+		svc, err := NewService(Config{ServerURL: "http://127.0.0.1:9", APIToken: "tok-test"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		svc.API().http.Transport = rtFunc(func(r *http.Request) (*http.Response, error) {
+			if strings.HasSuffix(r.URL.Path, "/loop-events") && r.Body != nil {
+				var ev map[string]any
+				if json.NewDecoder(r.Body).Decode(&ev) == nil && ev["kind"] == "outcome" {
+					mu.Lock()
+					lastOutcome = ev
+					mu.Unlock()
+				}
+			}
+			return jsonResp(200, `{"ok":true}`), nil
+		})
+		svc.Loops.skipPreflight = true
+		svc.Loops.verify = func(_ context.Context, _ CollabLoopState) (string, error) {
+			if reviewMode == "ambiguous" {
+				out := "The changes consist of a README HTML comment. Neither affects application behavior, and the diff passes whitespace validation."
+				return out, evaluateAutoReview(out)
+			}
+			out := "No issues found."
+			return out, evaluateAutoReview(out)
+		}
+		svc.Loops.run = func(_ context.Context, st CollabLoopState) (string, error) {
+			runCount++
+			if runCount == 1 {
+				if err := os.WriteFile(filepath.Join(st.WorkspacePath, "README.md"), []byte("# WExam\n\n<!-- WEBUDDY-WTS8-LOCAL-TEST -->\n"), 0o600); err != nil {
+					return "", err
+				}
+				return "已修改 README.md。", nil
+			}
+			// Subsequent same-round reply: add NOTES.md if requested, otherwise zero-edit re-check.
+			if strings.Contains(st.GoalPrompt, "再补充 NOTES.md") {
+				if err := os.WriteFile(filepath.Join(st.WorkspacePath, "NOTES.md"), []byte("extra note\n"), 0o600); err != nil {
+					return "", err
+				}
+				return "已补充 NOTES.md。", nil
+			}
+			if strings.Contains(st.GoalPrompt, "不要再修改文件") {
+				return "已复核 README.md，未再次修改文件。", nil
+			}
+			return "已复核。", nil
+		}
+		return svc
+	}
+
+	svc1 := makeSvc()
+	if _, err := svc1.Loops.StartLoop(CollabLoopState{
+		TopicID: "t", TopicTitle: "WTS-8 基线与变更失效回归", WorkspacePath: dir,
+		ExpectedBranch: "Webuddy-team-sim-20261224-wts7", Tool: "codex",
+		GoalPrompt: "修改 README.md", BaseGoalPrompt: "修改 README.md",
+		HasExpectedFiles: true, MaxAttempts: 3,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	paused := loopIdle(t, svc1.Loops, "waiting_human")
+	if paused.WaitReason != "auto_review_ambiguous" || paused.PausedWorkspaceDigest == "" {
+		t.Fatalf("expected auto_review_ambiguous pause, got %+v", paused)
+	}
+
+	// 1. Mutate README.md after pause -> restart -> confirm_review_delivery MUST fail and invalidate old binding!
+	_ = os.WriteFile(filepath.Join(dir, "README.md"), []byte("# WExam\n\n<!-- WEBUDDY-WTS8-LOCAL-TEST-MODIFIED -->\n"), 0o600)
+	svc2 := makeSvc()
+	if err := svc2.Loops.RecoverLoops(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc2.Loops.ApplyRemoteCommand(context.Background(), domain.CollabCommand{
+		ID: "c-stale", TopicID: "t", RequestID: "r-stale", Kind: "reply", QuestionID: paused.QuestionID, TargetRound: 1,
+		PayloadMarkdown: "文件已变但尝试确认旧审查",
+	}, commandMeta{
+		ReplyAction: "confirm_review_delivery", ContextVersion: 1, DecisionRevision: 0, HasDecisionRevision: true,
+		ExpectedWorkspaceDigest: paused.PausedWorkspaceDigest, ExpectedBusinessTreeSHA: paused.PausedBusinessTreeSHA,
+	}); err == nil || !strings.Contains(err.Error(), "已发生变化") {
+		t.Fatalf("expected file-mutation invalidation error, got %v", err)
+	}
+	afterInvalid := svc2.Loops.Get("t")
+	if afterInvalid == nil || afterInvalid.PausedWorkspaceDigest != "" || afterInvalid.PausedBusinessTreeSHA != "" || afterInvalid.WaitReason != "decision_required" {
+		t.Fatalf("expected stale confirmation invalidated, got %+v", afterInvalid)
+	}
+
+	// 2. Normal free-text reply ("本次范围满足要求，不要再修改文件") MUST NOT auto-confirm when review is still ambiguous!
+	if _, err := svc2.Loops.ApplyRemoteCommand(context.Background(), domain.CollabCommand{
+		ID: "c-free-text", TopicID: "t", RequestID: "r-free-text", Kind: "reply", QuestionID: paused.QuestionID, TargetRound: 1,
+		PayloadMarkdown: "本次范围满足要求，不要再修改文件，继续现有审查与交付流程。",
+	}, commandMeta{}); err != nil {
+		t.Fatalf("free-text reply failed: %v", err)
+	}
+	pausedAgain := loopIdle(t, svc2.Loops, "waiting_human")
+	if pausedAgain.WaitReason != "auto_review_ambiguous" {
+		t.Fatalf("free-text reply must still re-run review and stay default-deny paused, got %+v", pausedAgain)
+	}
+
+	// 3. Now review passes after a same-round reply making a subsequent file addition (NOTES.md)
+	//    without touching pre-pause README.md: preserved baseline across restart MUST retain BOTH!
+	reviewMode = "pass"
+	if _, err := svc2.Loops.ApplyRemoteCommand(context.Background(), domain.CollabCommand{
+		ID: "c-pass-followup", TopicID: "t", RequestID: "r-pass-followup", Kind: "reply", QuestionID: pausedAgain.QuestionID, TargetRound: 1,
+		PayloadMarkdown: "保留已改 README.md，再补充 NOTES.md 并继续审查。",
+	}, commandMeta{}); err != nil {
+		t.Fatalf("same-round follow-up reply failed: %v", err)
+	}
+	done := loopIdle(t, svc2.Loops, "done")
+	if done.DeliveryKind != "artifact" {
+		t.Fatalf("expected artifact delivery with preserved baseline, got kind=%q err=%q", done.DeliveryKind, done.LastError)
+	}
+	mu.Lock()
+	rawEv, _ := json.Marshal(lastOutcome)
+	mu.Unlock()
+	if !strings.Contains(string(rawEv), "README.md") || !strings.Contains(string(rawEv), "NOTES.md") {
+		t.Fatalf("same-round reply after restart must deliver BOTH pre-pause README.md and post-pause NOTES.md, got %s", rawEv)
+	}
+
+	// 4. Also verify a same-round reply making ZERO extra edits after pause + restart STILL delivers pre-pause README.md.
+	reviewMode = "ambiguous"
+	runCount = 0
+	dir2 := t.TempDir()
+	if err := runGit(context.Background(), dir2, "init", "-b", "Webuddy-team-sim-20261224-wts7"); err != nil {
+		t.Fatal(err)
+	}
+	_ = runGit(context.Background(), dir2, "config", "user.email", "t@example.com")
+	_ = runGit(context.Background(), dir2, "config", "user.name", "t")
+	_ = os.WriteFile(filepath.Join(dir2, "README.md"), []byte("# WExam\n"), 0o600)
+	_ = runGit(context.Background(), dir2, "add", "README.md")
+	if err := runGit(context.Background(), dir2, "commit", "-m", "init"); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("WEBUDDY_COMPANION_HOME", t.TempDir())
+	svc3 := makeSvc()
+	if _, err := svc3.Loops.StartLoop(CollabLoopState{
+		TopicID: "t", TopicTitle: "WTS-8 零额外修改续跑回归", WorkspacePath: dir2,
+		ExpectedBranch: "Webuddy-team-sim-20261224-wts7", Tool: "codex",
+		GoalPrompt: "修改 README.md", BaseGoalPrompt: "修改 README.md",
+		HasExpectedFiles: true, MaxAttempts: 3,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	p3 := loopIdle(t, svc3.Loops, "waiting_human")
+	svc4 := makeSvc()
+	if err := svc4.Loops.RecoverLoops(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	reviewMode = "pass"
+	if _, err := svc4.Loops.ApplyRemoteCommand(context.Background(), domain.CollabCommand{
+		ID: "c-pass-noedit", TopicID: "t", RequestID: "r-pass-noedit", Kind: "reply", QuestionID: p3.QuestionID, TargetRound: 1,
+		PayloadMarkdown: "不要再修改文件，继续审查并交付。",
+	}, commandMeta{}); err != nil {
+		t.Fatalf("same-round zero-edit reply failed: %v", err)
+	}
+	done4 := loopIdle(t, svc4.Loops, "done")
+	if done4.DeliveryKind != "artifact" {
+		t.Fatalf("expected artifact delivery on zero-edit reply after restart, got kind=%q err=%q", done4.DeliveryKind, done4.LastError)
+	}
+	mu.Lock()
+	rawEv4, _ := json.Marshal(lastOutcome)
+	mu.Unlock()
+	if !strings.Contains(string(rawEv4), "README.md") {
+		t.Fatalf("same-round zero-edit reply after restart must still deliver pre-pause README.md, got %s", rawEv4)
+	}
+}
+
+func TestConfirmAmbiguousReviewTOCTOUAndABAAgainstSnapshotArtifactsAndFreeze(t *testing.T) {
+	const contentA = "# WExam\n\n<!-- WEBUDDY-WTS8-LOCAL-TEST -->\n"
+	const contentB = "# WExam\n\n<!-- TAMPERED-IN-FLIGHT-B -->\n"
+
+	initRepo := func(t *testing.T) string {
+		t.Helper()
+		dir := t.TempDir()
+		if err := runGit(context.Background(), dir, "init", "-b", "Webuddy-team-sim-20261224-wts7"); err != nil {
+			t.Fatal(err)
+		}
+		_ = runGit(context.Background(), dir, "config", "user.email", "t@example.com")
+		_ = runGit(context.Background(), dir, "config", "user.name", "t")
+		_ = os.WriteFile(filepath.Join(dir, "README.md"), []byte("# WExam\n"), 0o600)
+		_ = runGit(context.Background(), dir, "add", "README.md")
+		if err := runGit(context.Background(), dir, "commit", "-m", "init"); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+
+	// 1. ABA during captureWorkspaceSnapshot itself (tree captures A, file read sees B, disk restored to A):
+	//    Single-pass hashFileSinglePass computes fileSHA and Git blob OID from the exact same stream,
+	//    so tree(A) vs blobOID(B) MUST fail closed instead of splitting PausedBusinessTreeSHA and PausedFileHashes.
+	t.Run("capture_snapshot_aba_fails_closed", func(t *testing.T) {
+		dir := initRepo(t)
+		readmePath := filepath.Join(dir, "README.md")
+		_ = os.WriteFile(readmePath, []byte(contentA), 0o600)
+
+		beforeSnapshotFileReadHook = func(rel string) {
+			if rel == "README.md" {
+				_ = os.WriteFile(readmePath, []byte(contentB), 0o600)
+			}
+		}
+		afterSnapshotFileReadHook = func(rel string) {
+			if rel == "README.md" {
+				_ = os.WriteFile(readmePath, []byte(contentA), 0o600)
+			}
+		}
+		t.Cleanup(func() {
+			beforeSnapshotFileReadHook = nil
+			afterSnapshotFileReadHook = nil
+		})
+
+		if _, err := captureWorkspaceSnapshot(context.Background(), dir); err == nil {
+			t.Fatal("captureWorkspaceSnapshot MUST reject A->B->A write between ComputeBusinessTreeSHA and file read")
+		}
+		// Disk is back to A; without the ABA write, snapshot succeeds cleanly.
+		beforeSnapshotFileReadHook = nil
+		afterSnapshotFileReadHook = nil
+		snap, err := captureWorkspaceSnapshot(context.Background(), dir)
+		if err != nil || snap.BusinessTreeSHA == "" || snap.FileHashes["README.md"] != sha256HexBytes([]byte(contentA)) {
+			t.Fatalf("clean captureWorkspaceSnapshot failed: snap=%+v err=%v", snap, err)
+		}
+	})
+
+	// 2. ABA during artifact upload read (disk is A before and after, os.OpenInRoot reads B, restored to A):
+	//    Direct per-file SHA-256 verification against immutable pause pin MUST reject with 0 /sources uploads and 0 outcomes.
+	t.Run("artifact_read_aba_rejected_before_upload_and_commit", func(t *testing.T) {
+		t.Setenv("WEBUDDY_COMPANION_HOME", t.TempDir())
+		t.Setenv("WEBUDDY_COMPANION_DISABLE_KEYRING", "1")
+		dir := initRepo(t)
+		readmePath := filepath.Join(dir, "README.md")
+
+		var mu sync.Mutex
+		sourceUploads := 0
+		outcomes := 0
+		svc, err := NewService(Config{ServerURL: "http://127.0.0.1:9", APIToken: "tok-test"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		svc.API().http.Transport = rtFunc(func(r *http.Request) (*http.Response, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			if strings.Contains(r.URL.Path, "/sources") {
+				sourceUploads++
+				return jsonResp(201, `{"downloadUrl":"/dl/x"}`), nil
+			}
+			if strings.HasSuffix(r.URL.Path, "/loop-events") && r.Body != nil {
+				var ev map[string]any
+				if json.NewDecoder(r.Body).Decode(&ev) == nil && ev["kind"] == "outcome" {
+					outcomes++
+				}
+			}
+			return jsonResp(200, `{"ok":true}`), nil
+		})
+		svc.Loops.skipPreflight = true
+		svc.Loops.verify = func(_ context.Context, _ CollabLoopState) (string, error) {
+			out := "The changes consist of a README HTML comment. Neither affects application behavior."
+			return out, evaluateAutoReview(out)
+		}
+		svc.Loops.run = func(_ context.Context, st CollabLoopState) (string, error) {
+			if err := os.WriteFile(filepath.Join(st.WorkspacePath, "README.md"), []byte(contentA), 0o600); err != nil {
+				return "", err
+			}
+			return "done A", nil
+		}
+		if _, err := svc.Loops.StartLoop(CollabLoopState{
+			TopicID: "t", TopicTitle: "ABA Artifact Test", WorkspacePath: dir,
+			ExpectedBranch: "Webuddy-team-sim-20261224-wts7", Tool: "codex",
+			ContextVersion: 1, DecisionRevision: 0, HasDecisionRevision: true,
+			GoalPrompt: "修改 README.md", BaseGoalPrompt: "修改 README.md", HasExpectedFiles: true, MaxAttempts: 3,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		paused := loopIdle(t, svc.Loops, "waiting_human")
+		if paused.WaitReason != "auto_review_ambiguous" || paused.PausedBusinessTreeSHA == "" {
+			t.Fatalf("expected ambiguous pause, got %+v", paused)
+		}
+
+		// Inject exact A->B->A right around os.OpenInRoot for README.md.
+		svc.Loops.beforeArtifactRead = func(rel string) {
+			if rel == "README.md" {
+				_ = os.WriteFile(readmePath, []byte(contentB), 0o600)
+			}
+		}
+		svc.Loops.afterArtifactRead = func(rel string) {
+			if rel == "README.md" {
+				_ = os.WriteFile(readmePath, []byte(contentA), 0o600)
+			}
+		}
+
+		_, cErr := svc.Loops.ApplyRemoteCommand(context.Background(), domain.CollabCommand{
+			ID: "c-aba-art", TopicID: "t", RequestID: "r-aba-art", Kind: "reply",
+			QuestionID: paused.QuestionID, TargetRound: 1, PayloadMarkdown: "确认交付",
+		}, commandMeta{
+			ReplyAction: "confirm_review_delivery", ContextVersion: 1, DecisionRevision: 0, HasDecisionRevision: true,
+			ExpectedWorkspaceDigest: paused.PausedWorkspaceDigest, ExpectedBusinessTreeSHA: paused.PausedBusinessTreeSHA,
+		})
+		if cErr == nil {
+			t.Fatal("confirm_review_delivery MUST abort on artifact-read A->B->A even when disk is restored to A")
+		}
+		// Prove disk really is back to A right now (showing before/after digest alone would have been fooled!).
+		afterDisk, _ := os.ReadFile(readmePath)
+		if string(afterDisk) != contentA {
+			t.Fatalf("expected disk restored to A, got %q", string(afterDisk))
+		}
+		mu.Lock()
+		gotUploads, gotOutcomes := sourceUploads, outcomes
+		mu.Unlock()
+		if gotUploads != 0 || gotOutcomes != 0 {
+			t.Fatalf("expected 0 source uploads and 0 outcomes on artifact-read ABA, got uploads=%d outcomes=%d", gotUploads, gotOutcomes)
+		}
+		cur := svc.Loops.Get("t")
+		if cur == nil || cur.Status != "waiting_human" || cur.WaitReason != "decision_required" || cur.PausedWorkspaceDigest != "" || cur.PausedBusinessTreeSHA != "" {
+			t.Fatalf("expected loop stayed waiting_human and invalidated confirmation, got %+v", cur)
+		}
+	})
+
+	// 3. Concurrent drift right before commit (after staging/upload, before l.save(done)):
+	//    MUST abort with 0 emitted outcome events and invalidate confirmation.
+	t.Run("pre_commit_drift_aborts_before_done_and_outcome", func(t *testing.T) {
+		t.Setenv("WEBUDDY_COMPANION_HOME", t.TempDir())
+		t.Setenv("WEBUDDY_COMPANION_DISABLE_KEYRING", "1")
+		dir := initRepo(t)
+		readmePath := filepath.Join(dir, "README.md")
+
+		var mu sync.Mutex
+		outcomes := 0
+		svc, err := NewService(Config{ServerURL: "http://127.0.0.1:9", APIToken: "tok-test"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		svc.API().http.Transport = rtFunc(func(r *http.Request) (*http.Response, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			if strings.Contains(r.URL.Path, "/sources") {
+				return jsonResp(201, `{"downloadUrl":"/dl/x"}`), nil
+			}
+			if strings.HasSuffix(r.URL.Path, "/loop-events") && r.Body != nil {
+				var ev map[string]any
+				if json.NewDecoder(r.Body).Decode(&ev) == nil && ev["kind"] == "outcome" {
+					outcomes++
+				}
+			}
+			return jsonResp(200, `{"ok":true}`), nil
+		})
+		svc.Loops.skipPreflight = true
+		svc.Loops.verify = func(_ context.Context, _ CollabLoopState) (string, error) {
+			out := "The changes consist of a README HTML comment. Neither affects application behavior."
+			return out, evaluateAutoReview(out)
+		}
+		svc.Loops.run = func(_ context.Context, st CollabLoopState) (string, error) {
+			return "done A", os.WriteFile(filepath.Join(st.WorkspacePath, "README.md"), []byte(contentA), 0o600)
+		}
+		if _, err := svc.Loops.StartLoop(CollabLoopState{
+			TopicID: "t", TopicTitle: "Pre-commit Drift Test", WorkspacePath: dir,
+			ExpectedBranch: "Webuddy-team-sim-20261224-wts7", Tool: "codex",
+			ContextVersion: 1, DecisionRevision: 0, HasDecisionRevision: true,
+			GoalPrompt: "修改 README.md", BaseGoalPrompt: "修改 README.md", HasExpectedFiles: true, MaxAttempts: 3,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		paused := loopIdle(t, svc.Loops, "waiting_human")
+		svc.Loops.beforeConfirmCommit = func() {
+			_ = os.WriteFile(readmePath, []byte(contentB), 0o600)
+		}
+		if _, err := svc.Loops.ApplyRemoteCommand(context.Background(), domain.CollabCommand{
+			ID: "c-drift", TopicID: "t", RequestID: "r-drift", Kind: "reply",
+			QuestionID: paused.QuestionID, TargetRound: 1, PayloadMarkdown: "确认交付",
+		}, commandMeta{
+			ReplyAction: "confirm_review_delivery", ContextVersion: 1, DecisionRevision: 0, HasDecisionRevision: true,
+			ExpectedWorkspaceDigest: paused.PausedWorkspaceDigest, ExpectedBusinessTreeSHA: paused.PausedBusinessTreeSHA,
+		}); err == nil {
+			t.Fatal("pre-commit drift MUST abort confirmation")
+		}
+		mu.Lock()
+		gotOutcomes := outcomes
+		mu.Unlock()
+		if gotOutcomes != 0 {
+			t.Fatalf("expected 0 outcomes on pre-commit drift, got %d", gotOutcomes)
+		}
+		cur := svc.Loops.Get("t")
+		if cur == nil || cur.Status != "waiting_human" || cur.WaitReason != "decision_required" || cur.PausedWorkspaceDigest != "" {
+			t.Fatalf("expected loop stayed waiting_human and invalidated confirmation, got %+v", cur)
+		}
+	})
+
+	// 4. Auto-freeze ABA counterexample (A->B right before git add -A in ComputeBusinessTreeSHA, B->A right after):
+	//    Both pre-freeze and post-freeze workspace digests equal A, YET FreezeCandidateSnapshot's direct
+	//    immutable ExpectedTreeSHA check MUST catch tree(B) != tree(A) and emit 0 freeze uploads & 0 refs;
+	//    then the clean path succeeds with FrozenTreeSHA == tree(A) and keyFileDigests["README.md"] == sha256(A).
+	t.Run("autofreeze_aba_rejected_and_clean_path_succeeds", func(t *testing.T) {
+		t.Setenv("WEBUDDY_COMPANION_HOME", t.TempDir())
+		t.Setenv("WEBUDDY_COMPANION_DISABLE_KEYRING", "1")
+		dir := initRepo(t)
+		readmePath := filepath.Join(dir, "README.md")
+		_ = os.WriteFile(readmePath, []byte(contentA), 0o600)
+
+		snapA, err := captureWorkspaceSnapshot(context.Background(), dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pin := &confirmedWorkspacePin{
+			WorkspaceDigest: snapA.Digest,
+			HeadSHA:         snapA.HeadSHA,
+			BusinessTreeSHA: snapA.BusinessTreeSHA,
+			FileHashes:      snapA.FileHashes,
+		}
+
+		var mu sync.Mutex
+		freezeUploads := 0
+		var uploadedTreeSHA string
+		var uploadedReadmeDigest string
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			defer mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			if strings.HasSuffix(r.URL.Path, "/delivery-sheet") {
+				_, _ = w.Write([]byte(`{"topic":{"id":"t-freeze","projectId":"p1","baseBranch":"Webuddy-team-sim-20261224-wts7"},"candidates":[{"id":"cand_1","eventId":"ev_1","versionLabel":"V1"}]}`))
+				return
+			}
+			if strings.HasSuffix(r.URL.Path, "/freeze") {
+				freezeUploads++
+				var body map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				uploadedTreeSHA, _ = body["frozenTreeSha"].(string)
+				if kfd, ok := body["keyFileDigests"].(map[string]any); ok {
+					uploadedReadmeDigest, _ = kfd["README.md"].(string)
+				}
+				_, _ = w.Write([]byte(`{"ok":true}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}))
+		defer ts.Close()
+
+		svc, err := NewService(Config{ServerURL: ts.URL, APIToken: "tok-test"})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Inject exact A->B->A inside ComputeBusinessTreeSHA ONLY during FreezeCandidateSnapshot (second call after pre-check).
+		calls := 0
+		beforeBusinessTreeAddHook = func(wt string) {
+			calls++
+			if calls == 2 {
+				_ = os.WriteFile(readmePath, []byte(contentB), 0o600)
+			}
+		}
+		afterBusinessTreeAddHook = func(wt string) {
+			if calls == 2 {
+				_ = os.WriteFile(readmePath, []byte(contentA), 0o600)
+			}
+		}
+		t.Cleanup(func() {
+			beforeBusinessTreeAddHook = nil
+			afterBusinessTreeAddHook = nil
+		})
+
+		loopSt := CollabLoopState{TopicID: "t-freeze", WorkspacePath: dir, ExpectedBranch: "Webuddy-team-sim-20261224-wts7"}
+		svc.autoFreezeDeliveredLoopCandidateWithPin(context.Background(), loopSt, "ev_1", "summary", "", pin)
+		if calls != 2 {
+			t.Fatalf("expected ComputeBusinessTreeSHA ABA hook to fire on freeze call #2, got calls=%d", calls)
+		}
+
+		// Verify disk is STILL A (proving before/after workspace digest alone would have been fooled!).
+		beforeBusinessTreeAddHook = nil
+		afterBusinessTreeAddHook = nil
+		postSnap, err := captureWorkspaceSnapshot(context.Background(), dir)
+		if err != nil || postSnap.Digest != snapA.Digest {
+			t.Fatalf("expected disk restored to A, got err=%v digest=%s want=%s", err, postSnap.Digest, snapA.Digest)
+		}
+		mu.Lock()
+		gotFreezeUploads := freezeUploads
+		mu.Unlock()
+		if gotFreezeUploads != 0 {
+			t.Fatalf("auto-freeze MUST NOT upload frozen tree B under A->B->A attack, got uploads=%d", gotFreezeUploads)
+		}
+		if _, refErr := gitOutput(context.Background(), dir, "rev-parse", "--verify", "refs/webuddy/candidates/t-freeze/cand_1"); refErr == nil {
+			t.Fatal("candidate ref MUST NOT be created when FreezeCandidateSnapshot rejects ABA tree mismatch")
+		}
+
+		// Clean path (no ABA mutation): freeze MUST succeed and upload exact immutable FrozenTreeSHA == tree(A) & README digest == sha256(A).
+		svc.autoFreezeDeliveredLoopCandidateWithPin(context.Background(), loopSt, "ev_1", "summary", "", pin)
+		mu.Lock()
+		gotFreezeUploads = freezeUploads
+		gotTree := uploadedTreeSHA
+		gotReadme := uploadedReadmeDigest
+		mu.Unlock()
+		if gotFreezeUploads != 1 || gotTree != snapA.BusinessTreeSHA || gotReadme != sha256HexBytes([]byte(contentA)) {
+			t.Fatalf("clean auto-freeze expected 1 upload with tree=%s readme=%s, got uploads=%d tree=%s readme=%s",
+				snapA.BusinessTreeSHA, sha256HexBytes([]byte(contentA)), gotFreezeUploads, gotTree, gotReadme)
+		}
+	})
+
+	// 5. Mode, symlink ABA, and exclusion boundaries.
+	t.Run("mode_symlink_aba_and_exclusions", func(t *testing.T) {
+		dir := initRepo(t)
+		scriptPath := filepath.Join(dir, "run.sh")
+		_ = os.WriteFile(scriptPath, []byte("#!/bin/sh\necho ok\n"), 0o644)
+		snap1, err := captureWorkspaceSnapshot(context.Background(), dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Flip executable mode bit (0644 -> 0755): digest AND businessTreeSHA MUST change.
+		if err := os.Chmod(scriptPath, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		snap2, err := captureWorkspaceSnapshot(context.Background(), dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if snap2.Digest == snap1.Digest || snap2.BusinessTreeSHA == snap1.BusinessTreeSHA {
+			t.Fatalf("chmod +x must change both Digest and BusinessTreeSHA: snap1=%+v snap2=%+v", snap1, snap2)
+		}
+
+		// Symlink ABA during snapshot capture (tree sees targetA, os.Readlink sees targetB, restored to targetA): MUST fail closed.
+		linkPath := filepath.Join(dir, "doc-link")
+		if err := os.Symlink("README.md", linkPath); err != nil {
+			t.Fatal(err)
+		}
+		beforeSnapshotFileReadHook = func(rel string) {
+			if rel == "doc-link" {
+				_ = os.Remove(linkPath)
+				_ = os.Symlink("run.sh", linkPath)
+			}
+		}
+		afterSnapshotFileReadHook = func(rel string) {
+			if rel == "doc-link" {
+				_ = os.Remove(linkPath)
+				_ = os.Symlink("README.md", linkPath)
+			}
+		}
+		t.Cleanup(func() {
+			beforeSnapshotFileReadHook = nil
+			afterSnapshotFileReadHook = nil
+		})
+		if _, err := captureWorkspaceSnapshot(context.Background(), dir); err == nil {
+			t.Fatal("symlink target ABA during captureWorkspaceSnapshot MUST fail closed")
+		}
+		beforeSnapshotFileReadHook = nil
+		afterSnapshotFileReadHook = nil
+		snapLink, err := captureWorkspaceSnapshot(context.Background(), dir)
+		if err != nil || snapLink.FileHashes["doc-link"] != "link:README.md" {
+			t.Fatalf("clean symlink snapshot failed: snap=%+v err=%v", snapLink, err)
+		}
+
+		// Excluded metadata (.webuddy-handoff.md) must NOT pollute BusinessTreeSHA.
+		_ = os.WriteFile(filepath.Join(dir, ".webuddy-handoff.md"), []byte("handoff\n"), 0o600)
+		snapWithMeta, err := captureWorkspaceSnapshot(context.Background(), dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if snapWithMeta.BusinessTreeSHA != snapLink.BusinessTreeSHA {
+			t.Fatalf("excluded .webuddy-handoff.md must not alter BusinessTreeSHA: got %s want %s", snapWithMeta.BusinessTreeSHA, snapLink.BusinessTreeSHA)
+		}
+	})
 }

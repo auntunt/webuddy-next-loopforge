@@ -314,8 +314,14 @@ type CollabBlockingQuestion struct {
 	QuestionID        string   `json:"questionId"`
 	RunID             string   `json:"runId,omitempty"`
 	LeaseID           string   `json:"leaseId,omitempty"`
-	Round             int      `json:"round,omitempty"`
-	Reason            string   `json:"reason,omitempty"` // decision_required | budget_exhausted | timeout | repeated_error | missing_tool | missing_verify_tool
+	Round               int      `json:"round,omitempty"`
+	ContextVersion      int      `json:"contextVersion,omitempty"`
+	DecisionRevision    int      `json:"decisionRevision"`
+	HasDecisionRevision bool     `json:"hasDecisionRevision,omitempty"`
+	Reason              string   `json:"reason,omitempty"` // decision_required | auto_review_ambiguous | budget_exhausted | timeout | repeated_error | missing_tool | missing_verify_tool
+	WorkspaceDigest     string   `json:"workspaceDigest,omitempty"`
+	BusinessTreeSHA     string   `json:"businessTreeSha,omitempty"`
+	ChangedFiles        []string `json:"changedFiles,omitempty"`
 	Prompt            string   `json:"prompt"`
 	Options           []string `json:"options,omitempty"`
 	Impact            string   `json:"impact,omitempty"`

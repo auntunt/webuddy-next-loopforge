@@ -1,6 +1,7 @@
 package companion
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -10,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net/http"
 	"os"
 	"os/exec"
@@ -92,6 +94,17 @@ type CollabLoopState struct {
 	ModelInvoked           bool                   `json:"modelInvoked,omitempty"`
 	QuestionID             string                 `json:"questionId,omitempty"`
 	HumanQuestion          string                 `json:"humanQuestion"`
+	PausedRound               int                    `json:"pausedRound,omitempty"`
+	PausedContextVersion      int                    `json:"pausedContextVersion,omitempty"`
+	PausedDecisionRevision    int                    `json:"pausedDecisionRevision,omitempty"`
+	PausedHasDecisionRevision bool                   `json:"pausedHasDecisionRevision,omitempty"`
+	PausedHeadSHA             string                 `json:"pausedHeadSha,omitempty"`
+	PausedBusinessTreeSHA     string                 `json:"pausedBusinessTreeSha,omitempty"`
+	PausedWorkspaceDigest     string                 `json:"pausedWorkspaceDigest,omitempty"`
+	PausedChangedFiles        []string               `json:"pausedChangedFiles,omitempty"`
+	PausedFileHashes          map[string]string      `json:"pausedFileHashes,omitempty"`
+	PausedReviewOutput        string                 `json:"pausedReviewOutput,omitempty"`
+	ReviewConfirmSource       string                 `json:"reviewConfirmSource,omitempty"`
 	Assignee               string                 `json:"assignee,omitempty"`
 	AssigneeUserID         int64                  `json:"assigneeUserId,omitempty"`
 	ForMe                  *bool                  `json:"forMe,omitempty"`
@@ -104,6 +117,19 @@ type CollabLoopState struct {
 
 func (s CollabLoopState) active() bool {
 	return s.Status == "queued" || s.Status == "running" || s.Status == "verifying"
+}
+
+func (s *CollabLoopState) clearPausedConfirm() {
+	s.PausedRound = 0
+	s.PausedContextVersion = 0
+	s.PausedDecisionRevision = 0
+	s.PausedHasDecisionRevision = false
+	s.PausedHeadSHA = ""
+	s.PausedBusinessTreeSHA = ""
+	s.PausedWorkspaceDigest = ""
+	s.PausedChangedFiles = nil
+	s.PausedFileHashes = nil
+	s.PausedReviewOutput = ""
 }
 
 func (s CollabLoopState) isServerDispatched() bool {
@@ -257,9 +283,13 @@ type CollabLoops struct {
 	states      []CollabLoopState
 	workers     map[string]context.CancelFunc
 	workerDone  map[string]chan struct{}
-	run, verify   loopAction
-	checkEnv      func(context.Context, CollabLoopState) *EnvBlockFailure
-	skipPreflight bool
+	run, verify         loopAction
+	checkEnv            func(context.Context, CollabLoopState) *EnvBlockFailure
+	skipPreflight       bool
+	beforeArtifactRead  func(rel string)
+	afterArtifactRead   func(rel string)
+	beforeConfirmUpload func()
+	beforeConfirmCommit func()
 }
 
 // EnvBlockFailure captures a deterministic local environment or CLI initialization
@@ -660,7 +690,14 @@ func (l *CollabLoops) save(s *CollabLoopState) error {
 	s.UpdatedAt = time.Now().UTC()
 	if !s.active() {
 		s.LeaseID = ""
-		s.baseline = nil
+		// Preserve round baseline across waiting_human/env_blocked (and restarts) so same-round
+		// replies retain files already modified before the pause. Clear baseline on terminal states.
+		if s.Status != "waiting_human" && s.Status != "env_blocked" {
+			s.baseline = nil
+		}
+		if s.Status != "waiting_human" || s.WaitReason != "auto_review_ambiguous" {
+			s.clearPausedConfirm()
+		}
 	}
 	s.GuardToken = s.computeGuardToken()
 	// Do not share writable slices with API callers or injected executors.
@@ -676,6 +713,8 @@ func (l *CollabLoops) save(s *CollabLoopState) error {
 	stored.MissingFiles = slices.Clone(s.MissingFiles)
 	stored.ViolatingFiles = slices.Clone(s.ViolatingFiles)
 	stored.DeliverableIssues = slices.Clone(s.DeliverableIssues)
+	stored.PausedChangedFiles = slices.Clone(s.PausedChangedFiles)
+	stored.PausedFileHashes = maps.Clone(s.PausedFileHashes)
 	next := slices.Clone(l.states)
 	i := slices.IndexFunc(next, func(old CollabLoopState) bool { return old.ID == s.ID })
 	if i < 0 {
@@ -926,6 +965,10 @@ func (l *CollabLoops) StartLoop(s CollabLoopState) (CollabLoopState, error) {
 }
 
 func (l *CollabLoops) enqueue(s CollabLoopState) (CollabLoopState, error) {
+	return l.enqueueWithOptions(s, false)
+}
+
+func (l *CollabLoops) enqueueWithOptions(s CollabLoopState, preserveBaseline bool) (CollabLoopState, error) {
 	if s.DeviceID == "" && l.svc != nil {
 		s.DeviceID, _ = l.svc.DeviceIdentity()
 	}
@@ -935,9 +978,14 @@ func (l *CollabLoops) enqueue(s CollabLoopState) (CollabLoopState, error) {
 	s.Status, s.LeaseID, s.StartedAt = "queued", rand.Text(), time.Now().UTC()
 	s.ExecutionStage = "queued"
 	s.Attempt, s.LastError, s.HumanQuestion, s.WaitReason, s.QuestionID = 0, "", "", "", ""
+	s.clearPausedConfirm()
+	s.ReviewConfirmSource = ""
 	s.FailureKind, s.ErrorClass, s.DiagnosticSnippet, s.ModelInvoked = "", "", "", false
 	s.Assignee, s.AssigneeUserID, s.ForMe = "", 0, nil
-	s.baseline, s.ExecutionOutput, s.LastEvidence = nil, "", ""
+	if !preserveBaseline {
+		s.baseline = nil
+	}
+	s.ExecutionOutput, s.LastEvidence = "", ""
 	s.DeliveryKind, s.MissingFiles, s.ViolatingFiles, s.DeliverableIssues = "", nil, nil, nil
 	if err := l.save(&s); err != nil {
 		return s, err
@@ -1764,7 +1812,7 @@ func (l *CollabLoops) advance(parent context.Context, initial CollabLoopState) e
 		if err != nil || s.ID == "" {
 			return err
 		}
-		if s.Attempt == 1 {
+		if s.Attempt == 1 && s.baseline == nil {
 			base := CaptureWorkspaceBaseline(s.WorkspacePath)
 			s, err = transition(func(s *CollabLoopState) { s.baseline = base })
 			if err != nil || s.ID == "" {
@@ -1867,6 +1915,14 @@ func (l *CollabLoops) advance(parent context.Context, initial CollabLoopState) e
 	if failure != nil && ctx.Err() == nil {
 		envFail = classifyLoopEnvFailure(failure, output, s.Tool)
 	}
+	var pausedSnap workspaceSnapshot
+	hasPausedSnap := false
+	if failure != nil && ctx.Err() == nil && errors.Is(failure, errAutoReviewAmbiguous) {
+		if snap, dErr := captureWorkspaceSnapshot(ctx, s.WorkspacePath); dErr == nil && snap.Digest != "" && snap.BusinessTreeSHA != "" {
+			pausedSnap = snap
+			hasPausedSnap = true
+		}
+	}
 	s, err = transition(func(s *CollabLoopState) {
 		previous := s.LastError
 		s.LastEvidence, s.LastError = output, ""
@@ -1874,6 +1930,8 @@ func (l *CollabLoops) advance(parent context.Context, initial CollabLoopState) e
 		s.MissingFiles = slices.Clone(missingFiles)
 		s.ViolatingFiles = slices.Clone(violatingFiles)
 		s.DeliverableIssues = slices.Clone(deliverableIssues)
+		s.clearPausedConfirm()
+		s.ReviewConfirmSource = ""
 		if failure != nil {
 			s.LastError = strings.TrimSpace(failure.Error() + "\n" + output)
 		}
@@ -1884,6 +1942,19 @@ func (l *CollabLoops) advance(parent context.Context, initial CollabLoopState) e
 			s.wait("已达到执行时间上限")
 		case errors.Is(failure, errLoopDecision) || requiresDecision.MatchString(s.LastError):
 			s.WaitReason = "decision_required"
+			if errors.Is(failure, errAutoReviewAmbiguous) && hasPausedSnap {
+				s.WaitReason = "auto_review_ambiguous"
+				s.PausedRound = max(1, s.Round)
+				s.PausedContextVersion = max(1, s.ContextVersion)
+				s.PausedDecisionRevision = s.DecisionRevision
+				s.PausedHasDecisionRevision = true
+				s.PausedHeadSHA = pausedSnap.HeadSHA
+				s.PausedBusinessTreeSHA = pausedSnap.BusinessTreeSHA
+				s.PausedWorkspaceDigest = pausedSnap.Digest
+				s.PausedChangedFiles = slices.Clone(pausedSnap.ChangedFiles)
+				s.PausedFileHashes = maps.Clone(pausedSnap.FileHashes)
+				s.PausedReviewOutput = strings.TrimSpace(output)
+			}
 			s.FailureKind = "business_decision"
 			s.ExecutionStage = "waiting_business"
 			s.waitQuestion(extractDecisionQuestion(output, s.LastError))
@@ -1951,35 +2022,39 @@ func (l *CollabLoops) advance(parent context.Context, initial CollabLoopState) e
 	return err
 }
 
-var errLoopDecision = errors.New("需要人工确认")
+var (
+	errLoopDecision              = errors.New("需要人工确认")
+	errAutoReviewAmbiguous       = fmt.Errorf("%w：自动审查结论不明确", errLoopDecision)
+	errAutoReviewRiskOrUncertain = fmt.Errorf("%w：自动审查结论不明确", errLoopDecision)
+	errAutoReviewNoChanges       = fmt.Errorf("%w：自动审查结论不明确", errLoopDecision)
+)
 var requiresDecision = regexp.MustCompile(`(?im)^(waiting_human|approval required|human (approval|decision) required|需要人工(确认|决策)|请确认是否授权)`)
 
 func runLoop(ctx context.Context, s CollabLoopState) (string, error) {
 	timeout := time.Until(s.deadline())
-	prompt := domain.NormalizeHeadlessDeliveryPrompt(s.GoalPrompt)
-	promptBytes := len(prompt)
+	promptBytes := len(s.GoalPrompt)
 	if s.Tool == "claude" {
 		if promptBytes > maxArgvPromptBytes {
-			if _, _, err := writeManagedPromptFile(s.WorkspacePath, prompt); err != nil {
+			if _, _, err := writeManagedPromptFile(s.WorkspacePath, s.GoalPrompt); err != nil {
 				return "", err
 			}
-			return loopCommandWithStdin(ctx, s.WorkspacePath, prompt, "claude", "-p")
+			return loopCommandWithStdin(ctx, s.WorkspacePath, s.GoalPrompt, "claude", "-p")
 		}
-		return loopCommand(ctx, s.WorkspacePath, "claude", "-p", "--", prompt)
+		return loopCommand(ctx, s.WorkspacePath, "claude", "-p", "--", s.GoalPrompt)
 	}
 	if s.ThreadID != "" {
 		if promptBytes > maxArgvPromptBytes {
 			return "", fmt.Errorf("%w（codex queue 仅支持 --message 命令行参数，当前提示词 %d UTF-8 字节超出安全上限 %d 字节，请精简规则或开启新会话执行）", errPromptTooLargeForArgv, promptBytes, maxArgvPromptBytes)
 		}
-		return runAstra(ctx, timeout, s.WorkspacePath, "queue", "--thread", s.ThreadID, "--message", prompt, "--resume", "-C", s.WorkspacePath)
+		return runAstra(ctx, timeout, s.WorkspacePath, "queue", "--thread", s.ThreadID, "--message", s.GoalPrompt, "--resume", "-C", s.WorkspacePath)
 	}
 	if promptBytes > maxArgvPromptBytes {
-		if _, _, err := writeManagedPromptFile(s.WorkspacePath, prompt); err != nil {
+		if _, _, err := writeManagedPromptFile(s.WorkspacePath, s.GoalPrompt); err != nil {
 			return "", err
 		}
-		return runAstraWithStdin(ctx, timeout, s.WorkspacePath, prompt, "exec", "-C", s.WorkspacePath, "-")
+		return runAstraWithStdin(ctx, timeout, s.WorkspacePath, s.GoalPrompt, "exec", "-C", s.WorkspacePath, "-")
 	}
-	return runAstra(ctx, timeout, s.WorkspacePath, "exec", "-C", s.WorkspacePath, "--", prompt)
+	return runAstra(ctx, timeout, s.WorkspacePath, "exec", "-C", s.WorkspacePath, "--", s.GoalPrompt)
 }
 
 func loopCommand(ctx context.Context, dir, bin string, args ...string) (string, error) {
@@ -2071,10 +2146,349 @@ func hasUnnegatedReviewRisk(review string) bool {
 	return false
 }
 
+var errConfirmWorkspaceDrifted = errors.New("workspace drifted during confirmed review delivery")
+
+type workspaceSnapshot struct {
+	Digest          string
+	HeadSHA         string
+	BusinessTreeSHA string
+	ChangedFiles    []string
+	FileHashes      map[string]string
+}
+
+type confirmedWorkspacePin struct {
+	WorkspaceDigest string
+	HeadSHA         string
+	BusinessTreeSHA string
+	FileHashes      map[string]string
+}
+
+func (p *confirmedWorkspacePin) matchesSnapshot(snap workspaceSnapshot) bool {
+	if p == nil {
+		return true
+	}
+	if strings.TrimSpace(p.WorkspaceDigest) == "" || strings.TrimSpace(p.BusinessTreeSHA) == "" {
+		return false
+	}
+	if snap.Digest != strings.TrimSpace(p.WorkspaceDigest) {
+		return false
+	}
+	if snap.BusinessTreeSHA != strings.TrimSpace(p.BusinessTreeSHA) {
+		return false
+	}
+	if strings.TrimSpace(p.HeadSHA) != "" && snap.HeadSHA != strings.TrimSpace(p.HeadSHA) {
+		return false
+	}
+	return true
+}
+
+func isExcludedFromBusinessTree(rel string) bool {
+	clean := filepath.ToSlash(filepath.Clean(strings.TrimSpace(rel)))
+	if isWebuddyMetaRelPath(clean) {
+		return true
+	}
+	return clean == "node_modules" || strings.HasPrefix(clean, "node_modules/")
+}
+
+var (
+	beforeSnapshotFileReadHook func(rel string)
+	afterSnapshotFileReadHook  func(rel string)
+)
+
+func gitBlobOIDForBytes(ctx context.Context, workspacePath, repoRel string, data []byte) (string, error) {
+	args := []string{"-C", workspacePath, "hash-object", "--stdin"}
+	if repoRel != "" {
+		args = []string{"-C", workspacePath, "hash-object", "--path=" + repoRel, "--stdin"}
+	}
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Stdin = bytes.NewReader(data)
+	out, err := cmd.Output()
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+// gitTreeEntry inspects an immutable tree object entry without touching the working tree.
+func gitTreeEntry(ctx context.Context, workspacePath, treeSHA, repoRel string) (mode, objType, oid string, found bool, err error) {
+	raw, err := gitBytesWithEnv(ctx, workspacePath, nil, "-c", "core.quotepath=false", "ls-tree", "-z", treeSHA, "--", repoRel)
+	if err != nil {
+		return "", "", "", false, err
+	}
+	for _, rec := range bytes.Split(raw, []byte{0}) {
+		if len(rec) == 0 {
+			continue
+		}
+		tab := bytes.IndexByte(rec, '\t')
+		if tab <= 0 {
+			continue
+		}
+		name := string(rec[tab+1:])
+		if name != repoRel {
+			continue
+		}
+		fields := strings.Fields(string(rec[:tab]))
+		if len(fields) != 3 {
+			continue
+		}
+		return fields[0], fields[1], fields[2], true, nil
+	}
+	return "", "", "", false, nil
+}
+
+// hashFileSinglePass reads fullPath ONCE and streams the exact same byte sequence
+// simultaneously into SHA-256 and (optionally) `git hash-object --path=<repoRel> --stdin`.
+// This makes it impossible for fileSHA and gitOID to come from two different reads (defeats ABA).
+func hashFileSinglePass(ctx context.Context, workspacePath, repoRel, fullPath string, computeGitOID bool) (int64, string, string, error) {
+	f, err := os.Open(fullPath)
+	if err != nil {
+		return 0, "", "", err
+	}
+	defer f.Close()
+	fh := sha256.New()
+	if !computeGitOID {
+		n, copyErr := io.Copy(fh, f)
+		if copyErr != nil {
+			return 0, "", "", copyErr
+		}
+		return n, fmt.Sprintf("%x", fh.Sum(nil)), "", nil
+	}
+	cmd := exec.CommandContext(ctx, "git", "-C", workspacePath, "hash-object", "--path="+repoRel, "--stdin")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return 0, "", "", err
+	}
+	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		return 0, "", "", err
+	}
+	n, copyErr := io.Copy(io.MultiWriter(fh, stdin), f)
+	closeErr := stdin.Close()
+	waitErr := cmd.Wait()
+	if copyErr != nil {
+		return 0, "", "", copyErr
+	}
+	if closeErr != nil {
+		return 0, "", "", closeErr
+	}
+	if waitErr != nil {
+		return 0, "", "", fmt.Errorf("git hash-object: %s", strings.TrimSpace(stderr.String()))
+	}
+	return n, fmt.Sprintf("%x", fh.Sum(nil)), strings.TrimSpace(stdout.String()), nil
+}
+
+func (p *confirmedWorkspacePin) verifyFileBytes(ctx context.Context, workspacePath, rel string, fullData []byte, rawSHA256, gotGitOID string) bool {
+	if p == nil {
+		return true
+	}
+	normRel := filepath.ToSlash(filepath.Clean(strings.TrimSpace(rel)))
+	if normRel == "" || normRel == "." {
+		return false
+	}
+	if want, ok := p.FileHashes[normRel]; ok {
+		return want != "" && rawSHA256 != "" && rawSHA256 == want
+	}
+	// File was clean (committed in HeadSHA) at pause time: verify directly against immutable BusinessTreeSHA blob OID.
+	if strings.TrimSpace(p.BusinessTreeSHA) == "" || isExcludedFromBusinessTree(normRel) {
+		return false
+	}
+	prefix, err := gitOutput(ctx, workspacePath, "rev-parse", "--show-prefix")
+	if err != nil {
+		return false
+	}
+	repoRel := strings.TrimSuffix(prefix, "\n") + normRel
+	mode, objType, wantOID, found, err := gitTreeEntry(ctx, workspacePath, p.BusinessTreeSHA, repoRel)
+	if err != nil || !found || objType != "blob" || (mode != "100644" && mode != "100755") {
+		return false
+	}
+	if gotGitOID != "" {
+		return gotGitOID == wantOID
+	}
+	if fullData != nil {
+		oid, err := gitBlobOIDForBytes(ctx, workspacePath, repoRel, fullData)
+		return err == nil && oid == wantOID
+	}
+	return false
+}
+
+func (p *confirmedWorkspacePin) verifyDeletedPath(ctx context.Context, workspacePath, rel string) bool {
+	if p == nil {
+		return true
+	}
+	normRel := filepath.ToSlash(filepath.Clean(strings.TrimSpace(rel)))
+	if normRel == "" || normRel == "." {
+		return false
+	}
+	if want, ok := p.FileHashes[normRel]; ok {
+		return want == "deleted"
+	}
+	if strings.TrimSpace(p.BusinessTreeSHA) == "" || isExcludedFromBusinessTree(normRel) {
+		return false
+	}
+	prefix, err := gitOutput(ctx, workspacePath, "rev-parse", "--show-prefix")
+	if err != nil {
+		return false
+	}
+	repoRel := strings.TrimSuffix(prefix, "\n") + normRel
+	_, err = gitOutput(ctx, workspacePath, "rev-parse", "--verify", p.BusinessTreeSHA+":"+repoRel)
+	return err != nil
+}
+
+func computeWorkspaceDigest(ctx context.Context, workspacePath string) (string, error) {
+	snap, err := captureWorkspaceSnapshot(ctx, workspacePath)
+	if err != nil {
+		return "", err
+	}
+	return snap.Digest, nil
+}
+
+func captureWorkspaceSnapshot(ctx context.Context, workspacePath string) (workspaceSnapshot, error) {
+	var snap workspaceSnapshot
+	if strings.TrimSpace(workspacePath) == "" {
+		return snap, errors.New("empty workspace path")
+	}
+	treeSHA, err := ComputeBusinessTreeSHA(ctx, workspacePath)
+	if err != nil || strings.TrimSpace(treeSHA) == "" {
+		return snap, fmt.Errorf("failed to compute business tree SHA: %w", err)
+	}
+	prefix, err := gitOutput(ctx, workspacePath, "rev-parse", "--show-prefix")
+	if err != nil {
+		return snap, fmt.Errorf("failed to resolve repo prefix: %w", err)
+	}
+	prefix = strings.TrimSuffix(prefix, "\n")
+	head, changes := workspaceStatus(ctx, workspacePath)
+	if changes == nil {
+		return snap, errors.New("failed to inspect workspace status")
+	}
+	branch, _ := gitOutput(ctx, workspacePath, "rev-parse", "--abbrev-ref", "HEAD")
+	stagedRaw, _ := gitOutput(ctx, workspacePath, "--no-optional-locks", "diff", "--cached", "--raw", "--no-abbrev", "--", ".")
+	respectsFileMode := true
+	if fm, fmErr := gitOutput(ctx, workspacePath, "config", "--bool", "core.filemode"); fmErr == nil && strings.EqualFold(strings.TrimSpace(fm), "false") {
+		respectsFileMode = false
+	}
+	h := sha256.New()
+	fmt.Fprintf(h, "head:%s\nbranch:%s\ntree:%s\nstaged:%s\n", head, strings.TrimSpace(branch), treeSHA, stagedRaw)
+	paths := make([]string, 0, len(changes))
+	for p := range changes {
+		paths = append(paths, p)
+	}
+	slices.Sort(paths)
+	changedFiles := make([]string, 0, len(paths))
+	fileHashes := make(map[string]string, len(paths))
+	for _, p := range paths {
+		status := changes[p]
+		changedFiles = append(changedFiles, strings.TrimSpace(status)+" "+p)
+		full := filepath.Join(workspacePath, filepath.FromSlash(p))
+		repoRel := prefix + p
+		excluded := isExcludedFromBusinessTree(p)
+		if beforeSnapshotFileReadHook != nil {
+			beforeSnapshotFileReadHook(p)
+		}
+		info, statErr := os.Lstat(full)
+		if statErr != nil {
+			if afterSnapshotFileReadHook != nil {
+				afterSnapshotFileReadHook(p)
+			}
+			if os.IsNotExist(statErr) {
+				if !excluded {
+					_, _, _, found, tErr := gitTreeEntry(ctx, workspacePath, treeSHA, repoRel)
+					if tErr != nil || found {
+						return snap, errors.New("concurrent workspace modification detected during snapshot capture (deleted file still in tree)")
+					}
+				}
+				fileHashes[p] = "deleted"
+				fmt.Fprintf(h, "file:%s\x00%s\x00missing\n", p, status)
+				continue
+			}
+			return snap, statErr
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			target, rlErr := os.Readlink(full)
+			if afterSnapshotFileReadHook != nil {
+				afterSnapshotFileReadHook(p)
+			}
+			if rlErr != nil {
+				return snap, rlErr
+			}
+			if !excluded {
+				mode, objType, wantOID, found, tErr := gitTreeEntry(ctx, workspacePath, treeSHA, repoRel)
+				if tErr != nil || !found || mode != "120000" || objType != "blob" {
+					return snap, errors.New("concurrent workspace modification detected during snapshot capture (symlink mode mismatch)")
+				}
+				gotOID, oidErr := gitBlobOIDForBytes(ctx, workspacePath, "", []byte(target))
+				if oidErr != nil || gotOID != wantOID {
+					return snap, errors.New("concurrent workspace modification detected during snapshot capture (symlink target mismatch)")
+				}
+			}
+			fileHashes[p] = "link:" + target
+			fmt.Fprintf(h, "link:%s\x00%s\x00%s\n", p, status, target)
+			continue
+		}
+		if !info.Mode().IsRegular() {
+			if afterSnapshotFileReadHook != nil {
+				afterSnapshotFileReadHook(p)
+			}
+			if !excluded {
+				mode, objType, wantOID, found, tErr := gitTreeEntry(ctx, workspacePath, treeSHA, repoRel)
+				if tErr != nil || !found || mode != "160000" || objType != "commit" {
+					return snap, errors.New("concurrent workspace modification detected during snapshot capture (unsupported non-regular entry)")
+				}
+				fileHashes[p] = "gitlink:" + wantOID
+				fmt.Fprintf(h, "gitlink:%s\x00%s\x00%s\n", p, status, wantOID)
+				continue
+			}
+			fileHashes[p] = fmt.Sprintf("mode:%o", info.Mode())
+			fmt.Fprintf(h, "mode:%s\x00%s\x00%o\n", p, status, info.Mode())
+			continue
+		}
+		// Single-pass read: compute raw SHA-256 and Git blob OID from the exact same byte stream
+		// so treeSHA and fileHashes can NEVER split even under A->B->A writes.
+		n, fileSHA, gotOID, readErr := hashFileSinglePass(ctx, workspacePath, repoRel, full, !excluded)
+		if afterSnapshotFileReadHook != nil {
+			afterSnapshotFileReadHook(p)
+		}
+		if readErr != nil {
+			return snap, readErr
+		}
+		execMode := "100644"
+		if info.Mode()&0111 != 0 {
+			execMode = "100755"
+		}
+		if !excluded {
+			mode, objType, wantOID, found, tErr := gitTreeEntry(ctx, workspacePath, treeSHA, repoRel)
+			if tErr != nil || !found || objType != "blob" || (mode != "100644" && mode != "100755") {
+				return snap, errors.New("concurrent workspace modification detected during snapshot capture (regular file tree entry mismatch)")
+			}
+			if respectsFileMode && mode != execMode {
+				return snap, errors.New("concurrent workspace modification detected during snapshot capture (file mode mismatch)")
+			}
+			if gotOID != wantOID {
+				return snap, errors.New("concurrent workspace modification detected during snapshot capture (blob OID mismatch)")
+			}
+		}
+		fileHashes[p] = fileSHA
+		fmt.Fprintf(h, "file:%s\x00%s\x00%s\x00%d\x00%s\n", p, status, execMode, n, fileSHA)
+	}
+	if head != "" {
+		if head2, hErr := gitOutput(ctx, workspacePath, "rev-parse", "--verify", "HEAD"); hErr != nil || strings.TrimSpace(head2) != head {
+			return snap, errors.New("concurrent HEAD change detected during snapshot capture")
+		}
+	}
+	snap.Digest = fmt.Sprintf("%x", h.Sum(nil))
+	snap.HeadSHA = head
+	snap.BusinessTreeSHA = treeSHA
+	snap.ChangedFiles = changedFiles
+	snap.FileHashes = fileHashes
+	return snap, nil
+}
+
 func evaluateAutoReview(review string) error {
 	trimmed := strings.TrimSpace(review)
 	if trimmed == "" {
-		return fmt.Errorf("%w：自动审查结论不明确", errLoopDecision)
+		return errAutoReviewNoChanges
 	}
 	if requiresDecision.MatchString(trimmed) {
 		return errLoopDecision
@@ -2082,11 +2496,14 @@ func evaluateAutoReview(review string) error {
 	if reviewFinding.MatchString(trimmed) {
 		return errors.New("自动审查发现待修复项")
 	}
-	if reviewNoChangesToReview.MatchString(trimmed) || reviewUncertaintyOrCaveat.MatchString(trimmed) || hasUnnegatedReviewRisk(trimmed) {
-		return fmt.Errorf("%w：自动审查结论不明确", errLoopDecision)
+	if reviewNoChangesToReview.MatchString(trimmed) {
+		return errAutoReviewNoChanges
+	}
+	if reviewUncertaintyOrCaveat.MatchString(trimmed) || hasUnnegatedReviewRisk(trimmed) {
+		return errAutoReviewRiskOrUncertain
 	}
 	if !reviewPass.MatchString(trimmed) {
-		return fmt.Errorf("%w：自动审查结论不明确", errLoopDecision)
+		return errAutoReviewAmbiguous
 	}
 	return nil
 }
@@ -2259,14 +2676,19 @@ func (l *CollabLoops) report(ctx context.Context, s CollabLoopState, lease strin
 			"failureKind":    s.FailureKind,
 			"errorClass":     s.ErrorClass,
 			"diagnostic":     s.DiagnosticSnippet,
-			"modelInvoked":   s.ModelInvoked,
-			"contextVersion": s.ContextVersion,
-			"summary":        e.Summary,
-			"detail":         e.BodyMarkdown,
-			"error":          s.LastError,
-			"reason":         s.WaitReason,
-			"questionId":     qid,
-			"question":       s.HumanQuestion,
+			"modelInvoked":        s.ModelInvoked,
+			"contextVersion":      func() int { if s.WaitReason == "auto_review_ambiguous" && s.PausedContextVersion > 0 { return s.PausedContextVersion }; return s.ContextVersion }(),
+			"decisionRevision":    func() int { if s.WaitReason == "auto_review_ambiguous" && s.PausedHasDecisionRevision { return s.PausedDecisionRevision }; return s.DecisionRevision }(),
+			"hasDecisionRevision": s.HasDecisionRevision || (s.WaitReason == "auto_review_ambiguous" && s.PausedHasDecisionRevision),
+			"summary":             e.Summary,
+			"detail":              e.BodyMarkdown,
+			"error":               s.LastError,
+			"reason":              s.WaitReason,
+			"workspaceDigest":     s.PausedWorkspaceDigest,
+			"businessTreeSha":     s.PausedBusinessTreeSHA,
+			"changedFiles":        s.PausedChangedFiles,
+			"questionId":          qid,
+			"question":            s.HumanQuestion,
 		}
 		raw, _ := json.Marshal(evBody)
 		fb, _ := json.Marshal(e)
@@ -2439,7 +2861,28 @@ func checkLoopDeliverablesWithContract(s CollabLoopState, files []OutcomeFile, c
 	return files, nil, nil, nil, "artifact", nil
 }
 
+type preparedLoopReceipt struct {
+	eventID     string
+	summary     string
+	detail      string
+	commitRef   string
+	check       string
+	hasOutbox   bool
+	outboxEvent OutboxEvent
+	outcome     TaskOutcome
+	lease       string
+}
+
 func (l *CollabLoops) receipt(ctx context.Context, s CollabLoopState, files []OutcomeFile, lease, baseHead string, commitChanged bool) {
+	prep, err := l.prepareReceipt(ctx, s, files, lease, baseHead, commitChanged, nil)
+	if err != nil {
+		log.Printf("collab loop %s prepare receipt: %v", s.ID, err)
+		return
+	}
+	l.emitPreparedReceipt(ctx, s, prep, nil)
+}
+
+func (l *CollabLoops) prepareReceipt(ctx context.Context, s CollabLoopState, files []OutcomeFile, lease, baseHead string, commitChanged bool, pin *confirmedWorkspacePin) (preparedLoopReceipt, error) {
 	summary := fmt.Sprintf("第 %d 轮（第 %d 次尝试）验证通过", max(1, s.Round), max(1, s.Attempt))
 	if s.ExecutionOutput != "" || len(files) > 0 {
 		summary = outcomeSummary(s.ExecutionOutput, files)
@@ -2456,8 +2899,18 @@ func (l *CollabLoops) receipt(ctx context.Context, s CollabLoopState, files []Ou
 		check = "验证命令"
 	} else if s.DeliveryKind == "text_answer" {
 		check = "文字答复"
+	} else if s.ReviewConfirmSource == "human_confirmed_ambiguous_review" {
+		check = "人工复核确认"
 	}
 	eventID := "loop:" + lease + ":verified"
+	prep := preparedLoopReceipt{
+		eventID: eventID,
+		summary: summary,
+		detail:  strings.TrimSpace(detail),
+		check:   check,
+		lease:   lease,
+		outcome: TaskOutcome{TopicID: s.TopicID, RunID: s.ID, EventID: eventID, Source: "loop", Status: "review", Summary: summary, Files: files, Checks: []OutcomeCheck{{Name: check, Status: "passed"}}, Question: s.HumanQuestion},
+	}
 	if l.svc != nil && l.svc.Outbox != nil {
 		devID, devName := l.svc.DeviceIdentity()
 		if s.DeviceID != "" {
@@ -2499,6 +2952,9 @@ func (l *CollabLoops) receipt(ctx context.Context, s CollabLoopState, files []Ou
 			if out, hErr := gitOutput(ctx, s.WorkspacePath, "rev-parse", "HEAD"); hErr == nil {
 				liveHead = strings.TrimSpace(out)
 			}
+			if pin != nil && strings.TrimSpace(pin.HeadSHA) != "" && liveHead != strings.TrimSpace(pin.HeadSHA) {
+				return preparedLoopReceipt{}, errConfirmWorkspaceDrifted
+			}
 			if out, aErr := gitOutput(ctx, s.WorkspacePath, "rev-list", "--max-count=128", "HEAD"); aErr == nil {
 				for _, ln := range strings.Split(out, "\n") {
 					if sha := strings.TrimSpace(ln); sha != "" {
@@ -2508,7 +2964,10 @@ func (l *CollabLoops) receipt(ctx context.Context, s CollabLoopState, files []Ou
 			}
 			liveOrigin = redactCloneURL(actualRepoOrigin(ctx, s.WorkspacePath))
 		}
-		artRep := l.buildUploadedArtifactsReport(ctx, s, files, lease, baseHead, liveHead, liveBranch)
+		artRep, artErr := l.buildUploadedArtifactsReportWithPin(ctx, s, files, lease, baseHead, liveHead, liveBranch, pin)
+		if artErr != nil {
+			return preparedLoopReceipt{}, artErr
+		}
 		headPublishedOnRemote := artRep.OmittedPublishedOnRemote
 		publishedRef := artRep.PublishedRef
 		if hasGitMeta && liveHead != "" && publishedRef == "" && !headPublishedOnRemote && artRep.IncompleteReason != "unpushed_commit" {
@@ -2569,25 +3028,35 @@ func (l *CollabLoops) receipt(ctx context.Context, s CollabLoopState, files []Ou
 			"appliedRules":                  appliedRules,
 		}
 		raw, _ := json.Marshal(evBody)
-		o := TaskOutcome{TopicID: s.TopicID, RunID: s.ID, EventID: eventID, Source: "loop", Status: "review", Summary: summary, Files: files, Checks: []OutcomeCheck{{Name: check, Status: "passed"}}, Question: s.HumanQuestion}
-		oMeta, _ := json.Marshal(o)
+		oMeta, _ := json.Marshal(prep.outcome)
 		fb, _ := json.Marshal(domain.CollabEntry{Kind: "fix_receipt", AuthorKind: "ai", AgentName: s.Tool, CommitSHA: commitRef, Summary: summary, BodyMarkdown: strings.TrimSpace(detail), MetaJSON: string(oMeta)})
-		_ = l.svc.Outbox.Enqueue(OutboxEvent{
+		prep.commitRef = commitRef
+		prep.hasOutbox = true
+		prep.outboxEvent = OutboxEvent{
 			ID:           eventID,
 			TopicID:      s.TopicID,
 			Endpoint:     collabAPIPath(s.TopicID) + "/loop-events",
 			Payload:      raw,
 			FallbackPath: collabAPIPath(s.TopicID) + "/entries",
 			FallbackBody: fb,
-		})
+		}
+		return prep, nil
+	}
+	return prep, nil
+}
+
+func (l *CollabLoops) emitPreparedReceipt(ctx context.Context, s CollabLoopState, prep preparedLoopReceipt, pin *confirmedWorkspacePin) {
+	if prep.hasOutbox && l.svc != nil && l.svc.Outbox != nil {
+		_ = l.svc.Outbox.Enqueue(prep.outboxEvent)
 		l.svc.Outbox.Flush(ctx)
-		l.svc.autoFreezeDeliveredLoopCandidate(ctx, s, eventID, summary, commitRef)
+		l.svc.autoFreezeDeliveredLoopCandidateWithPin(ctx, s, prep.eventID, prep.summary, prep.commitRef, pin)
 		return
 	}
-	o := TaskOutcome{TopicID: s.TopicID, RunID: s.ID, EventID: eventID, Source: "loop", Status: "review", Summary: summary, Files: files, Checks: []OutcomeCheck{{Name: check, Status: "passed"}}, Question: s.HumanQuestion}
-	l.svc.postOutcome(ctx, s.Tool, o, strings.TrimSpace(detail))
+	if l.svc != nil {
+		l.svc.postOutcome(ctx, s.Tool, prep.outcome, prep.detail)
+	}
 	if s.HumanQuestion != "" {
-		l.report(ctx, s, lease)
+		l.report(ctx, s, prep.lease)
 	}
 }
 
@@ -2620,6 +3089,11 @@ func (l *CollabLoops) buildUploadedArtifactsWithBase(ctx context.Context, s Coll
 }
 
 func (l *CollabLoops) buildUploadedArtifactsReport(ctx context.Context, s CollabLoopState, files []OutcomeFile, lease, baseHead, liveHead, liveBranch string) uploadedArtifactsReport {
+	rep, _ := l.buildUploadedArtifactsReportWithPin(ctx, s, files, lease, baseHead, liveHead, liveBranch, nil)
+	return rep
+}
+
+func (l *CollabLoops) buildUploadedArtifactsReportWithPin(ctx context.Context, s CollabLoopState, files []OutcomeFile, lease, baseHead, liveHead, liveBranch string, pin *confirmedWorkspacePin) (uploadedArtifactsReport, error) {
 	const (
 		maxUploadedFiles    = 40
 		maxUploadBytes      = 2 << 20
@@ -2640,42 +3114,208 @@ func (l *CollabLoops) buildUploadedArtifactsReport(ctx context.Context, s Collab
 		leaseTag = "run"
 	}
 	canUpload := l.svc != nil && l.svc.canContactCollabServer()
-	uploaded := 0
-	var totalUploadedBytes int64
+	type stagedUpload struct {
+		artIndex   int
+		normRel    string
+		attachName string
+		base       string
+		data       []byte
+		sizeBytes  int64
+	}
+	staged := make([]stagedUpload, 0, len(files))
+	stagedCount := 0
+	var stagedBytes int64
 	omittedPaths := make([]string, 0)
 	usedAttachNames := make(map[string]bool, len(files))
+
+	repoPrefix := ""
+	if pin != nil && s.WorkspacePath != "" {
+		if pref, pErr := gitOutput(ctx, s.WorkspacePath, "rev-parse", "--show-prefix"); pErr == nil {
+			repoPrefix = strings.TrimSuffix(pref, "\n")
+		}
+	}
+
+	// Stage 1: read all artifacts locally and verify every file's actual bytes directly
+	// against the immutable pause-time pin (defeats A->B->A TOCTOU BEFORE any upload).
 	for _, f := range files {
 		art := domain.DeliveryArtifact{Path: f.Path, Change: f.Change, Evidence: f.Evidence}
-		if f.Change == "deleted" || s.WorkspacePath == "" || !filepath.IsLocal(filepath.FromSlash(f.Path)) {
+		normRel := filepath.ToSlash(filepath.Clean(strings.TrimSpace(f.Path)))
+		if f.Change == "deleted" {
+			if pin != nil && !pin.verifyDeletedPath(ctx, s.WorkspacePath, normRel) {
+				return uploadedArtifactsReport{}, errConfirmWorkspaceDrifted
+			}
 			artifacts = append(artifacts, art)
 			continue
 		}
+		if s.WorkspacePath == "" || !filepath.IsLocal(filepath.FromSlash(f.Path)) {
+			if pin != nil {
+				return uploadedArtifactsReport{}, errConfirmWorkspaceDrifted
+			}
+			artifacts = append(artifacts, art)
+			continue
+		}
+		if pin != nil && l.beforeArtifactRead != nil {
+			l.beforeArtifactRead(normRel)
+		}
+		if pin != nil {
+			// Check os.Lstat before os.OpenInRoot so symlinks are never dereferenced as regular files.
+			linfo, lErr := os.Lstat(filepath.Join(s.WorkspacePath, filepath.FromSlash(f.Path)))
+			if lErr != nil {
+				if l.afterArtifactRead != nil {
+					l.afterArtifactRead(normRel)
+				}
+				return uploadedArtifactsReport{}, errConfirmWorkspaceDrifted
+			}
+			if linfo.Mode()&os.ModeSymlink != 0 {
+				target, rlErr := os.Readlink(filepath.Join(s.WorkspacePath, filepath.FromSlash(f.Path)))
+				if l.afterArtifactRead != nil {
+					l.afterArtifactRead(normRel)
+				}
+				if rlErr != nil {
+					return uploadedArtifactsReport{}, errConfirmWorkspaceDrifted
+				}
+				if want, ok := pin.FileHashes[normRel]; ok {
+					if want != "link:"+target {
+						return uploadedArtifactsReport{}, errConfirmWorkspaceDrifted
+					}
+				} else if !isExcludedFromBusinessTree(normRel) {
+					mode, objType, wantOID, found, tErr := gitTreeEntry(ctx, s.WorkspacePath, pin.BusinessTreeSHA, repoPrefix+normRel)
+					gotOID, oErr := gitBlobOIDForBytes(ctx, s.WorkspacePath, "", []byte(target))
+					if tErr != nil || oErr != nil || !found || mode != "120000" || objType != "blob" || gotOID != wantOID {
+						return uploadedArtifactsReport{}, errConfirmWorkspaceDrifted
+					}
+				} else {
+					return uploadedArtifactsReport{}, errConfirmWorkspaceDrifted
+				}
+				artifacts = append(artifacts, art)
+				continue
+			}
+		}
 		file, err := os.OpenInRoot(s.WorkspacePath, filepath.FromSlash(f.Path))
 		if err != nil {
-			omittedPaths = append(omittedPaths, filepath.ToSlash(filepath.Clean(strings.TrimSpace(f.Path))))
+			if pin != nil && l.afterArtifactRead != nil {
+				l.afterArtifactRead(normRel)
+			}
+			if pin != nil {
+				return uploadedArtifactsReport{}, errConfirmWorkspaceDrifted
+			}
+			omittedPaths = append(omittedPaths, normRel)
 			artifacts = append(artifacts, art)
 			continue
 		}
 		info, statErr := file.Stat()
 		if statErr != nil || !info.Mode().IsRegular() {
 			_ = file.Close()
-			omittedPaths = append(omittedPaths, filepath.ToSlash(filepath.Clean(strings.TrimSpace(f.Path))))
+			if pin != nil && l.afterArtifactRead != nil {
+				l.afterArtifactRead(normRel)
+			}
+			if pin != nil {
+				return uploadedArtifactsReport{}, errConfirmWorkspaceDrifted
+			}
+			omittedPaths = append(omittedPaths, normRel)
 			artifacts = append(artifacts, art)
 			continue
 		}
 		art.SizeBytes = info.Size()
 		var data []byte
-		if info.Size() > 0 && info.Size() <= maxUploadBytes {
-			data, _ = io.ReadAll(io.LimitReader(file, maxUploadBytes))
-		} else if info.Size() > maxUploadBytes {
-			data, _ = io.ReadAll(io.LimitReader(file, maxPreviewBytes))
+		var rawSHA256 string
+		var streamedGitOID string
+		if info.Size() <= maxUploadBytes {
+			var readErr error
+			data, readErr = io.ReadAll(io.LimitReader(file, maxUploadBytes+1))
+			if pin != nil && (readErr != nil || int64(len(data)) != info.Size()) {
+				_ = file.Close()
+				if l.afterArtifactRead != nil {
+					l.afterArtifactRead(normRel)
+				}
+				return uploadedArtifactsReport{}, errConfirmWorkspaceDrifted
+			}
+			if int64(len(data)) > maxUploadBytes {
+				data = data[:maxUploadBytes]
+			}
+			if pin != nil {
+				rawSHA256 = sha256HexBytes(data)
+			}
+		} else {
+			fh := sha256.New()
+			if pin != nil {
+				// Single-pass stream for >2MiB files: compute SHA-256 and Git blob OID together
+				// without a second disk read (handles both dirty files and clean committed files under filters).
+				needGitOID := false
+				if _, ok := pin.FileHashes[normRel]; !ok && !isExcludedFromBusinessTree(normRel) {
+					needGitOID = true
+				}
+				var hashCmd *exec.Cmd
+				var hashOut bytes.Buffer
+				var hashIn io.WriteCloser
+				dst := io.Writer(fh)
+				if needGitOID {
+					hashCmd = exec.CommandContext(ctx, "git", "-C", s.WorkspacePath, "hash-object", "--path="+repoPrefix+normRel, "--stdin")
+					hashCmd.Stdout = &hashOut
+					var pipeErr error
+					hashIn, pipeErr = hashCmd.StdinPipe()
+					if pipeErr != nil || hashCmd.Start() != nil {
+						_ = file.Close()
+						if l.afterArtifactRead != nil {
+							l.afterArtifactRead(normRel)
+						}
+						return uploadedArtifactsReport{}, errConfirmWorkspaceDrifted
+					}
+					dst = io.MultiWriter(fh, hashIn)
+				}
+				previewBuf, readErr := io.ReadAll(io.TeeReader(io.LimitReader(file, maxPreviewBytes), dst))
+				data = previewBuf
+				_, copyErr := io.Copy(dst, file)
+				if hashIn != nil {
+					_ = hashIn.Close()
+				}
+				var waitErr error
+				if hashCmd != nil {
+					waitErr = hashCmd.Wait()
+					streamedGitOID = strings.TrimSpace(hashOut.String())
+				}
+				if readErr != nil || copyErr != nil || waitErr != nil {
+					_ = file.Close()
+					if l.afterArtifactRead != nil {
+						l.afterArtifactRead(normRel)
+					}
+					return uploadedArtifactsReport{}, errConfirmWorkspaceDrifted
+				}
+				rawSHA256 = fmt.Sprintf("%x", fh.Sum(nil))
+			} else {
+				data, _ = io.ReadAll(io.LimitReader(file, maxPreviewBytes))
+			}
 		}
 		_ = file.Close()
+		if pin != nil && l.afterArtifactRead != nil {
+			l.afterArtifactRead(normRel)
+		}
+
+		if pin != nil {
+			var fullDataForPin []byte
+			if info.Size() <= maxUploadBytes {
+				fullDataForPin = data
+			}
+			if !pin.verifyFileBytes(ctx, s.WorkspacePath, normRel, fullDataForPin, rawSHA256, streamedGitOID) {
+				return uploadedArtifactsReport{}, errConfirmWorkspaceDrifted
+			}
+		}
 
 		// Build a bounded inline diff/text preview (redacted via CleanTerminalText).
 		if f.Change == "modified" {
-			if diffOut, dErr := gitOutput(ctx, s.WorkspacePath, "diff", "--no-color", "--", f.Path); dErr == nil && strings.TrimSpace(diffOut) != "" {
-				art.Preview = clipArtifactPreview(CleanTerminalText([]byte(diffOut)), maxPreviewLines, 3000)
+			if pin != nil {
+				// Derive diff preview strictly from immutable Git objects (baseRef vs PausedBusinessTreeSHA),
+				// never from the mutable working tree.
+				diffBase := firstNonEmptyStr(strings.TrimSpace(baseHead), strings.TrimSpace(pin.HeadSHA))
+				if diffBase != "" && strings.TrimSpace(pin.BusinessTreeSHA) != "" {
+					if diffOut, dErr := gitOutput(ctx, s.WorkspacePath, "diff", "--no-color", diffBase, pin.BusinessTreeSHA, "--", repoPrefix+normRel); dErr == nil && strings.TrimSpace(diffOut) != "" {
+						art.Preview = clipArtifactPreview(CleanTerminalText([]byte(diffOut)), maxPreviewLines, 3000)
+					}
+				}
+			} else {
+				if diffOut, dErr := gitOutput(ctx, s.WorkspacePath, "diff", "--no-color", "--", f.Path); dErr == nil && strings.TrimSpace(diffOut) != "" {
+					art.Preview = clipArtifactPreview(CleanTerminalText([]byte(diffOut)), maxPreviewLines, 3000)
+				}
 			}
 		}
 		if art.Preview == "" && len(data) > 0 && utf8.Valid(data[:min(len(data), maxPreviewBytes)]) && !strings.ContainsRune(string(data[:min(len(data), 512)]), '\x00') {
@@ -2686,9 +3326,9 @@ func (l *CollabLoops) buildUploadedArtifactsReport(ctx context.Context, s Collab
 			art.Preview = clipArtifactPreview(CleanTerminalText(sample), maxPreviewLines, 3000)
 		}
 
-		// Best-effort upload snapshot so browser-only reviewers can open/download under project RBAC.
-		if canUpload && uploaded < maxUploadedFiles && info.Size() <= maxUploadBytes && totalUploadedBytes+info.Size() <= maxTotalUploadBytes && len(data) == int(info.Size()) {
-			normRel := filepath.ToSlash(filepath.Clean(strings.TrimSpace(f.Path)))
+		artIdx := len(artifacts)
+		artifacts = append(artifacts, art)
+		if canUpload && stagedCount < maxUploadedFiles && info.Size() <= maxUploadBytes && stagedBytes+info.Size() <= maxTotalUploadBytes && len(data) == int(info.Size()) {
 			rawBase := filepath.Base(normRel)
 			ext := filepath.Ext(rawBase)
 			stem := strings.Trim(artifactSafeCharRe.ReplaceAllString(strings.TrimSuffix(rawBase, ext), "_"), "_.")
@@ -2717,56 +3357,97 @@ func (l *CollabLoops) buildUploadedArtifactsReport(ctx context.Context, s Collab
 				attachName = fmt.Sprintf("r%d-%s-%x-%s", max(1, s.Round), leaseTag, pathHash[:4], base)
 			}
 			usedAttachNames[attachName] = true
-			upCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-			src, upErr := l.svc.API().UploadCollabSourceJSON(upCtx, s.TopicID, map[string]any{
-				"fileName":      attachName,
-				"contentBase64": base64.StdEncoding.EncodeToString(data),
-				"caption":       "artifact:" + normRel + ":" + leaseTag,
-				"uploadedBy":    s.Tool,
+			staged = append(staged, stagedUpload{
+				artIndex:   artIdx,
+				normRel:    normRel,
+				attachName: attachName,
+				base:       base,
+				data:       data,
+				sizeBytes:  info.Size(),
 			})
-			cancel()
-			if upErr != nil {
-				var httpErr *HTTPStatusError
-				if errors.As(upErr, &httpErr) && httpErr.StatusCode == http.StatusConflict {
-					pathHash := sha256.Sum256([]byte(normRel + "|" + attachName))
-					retryName := fmt.Sprintf("r%d-%s-%x-%s", max(1, s.Round), leaseTag, pathHash[:4], base)
-					usedAttachNames[retryName] = true
-					upCtx2, cancel2 := context.WithTimeout(ctx, 8*time.Second)
-					src, upErr = l.svc.API().UploadCollabSourceJSON(upCtx2, s.TopicID, map[string]any{
-						"fileName":      retryName,
-						"contentBase64": base64.StdEncoding.EncodeToString(data),
-						"caption":       "artifact:" + normRel + ":" + leaseTag,
-						"uploadedBy":    s.Tool,
-					})
-					cancel2()
-				}
-			}
-			if upErr == nil && strings.TrimSpace(src.DownloadURL) != "" {
-				art.URL = strings.TrimSpace(src.DownloadURL)
-				uploaded++
-				totalUploadedBytes += info.Size()
-			} else {
-				omittedPaths = append(omittedPaths, normRel)
-			}
+			stagedCount++
+			stagedBytes += info.Size()
 		} else if canUpload {
-			omittedPaths = append(omittedPaths, filepath.ToSlash(filepath.Clean(strings.TrimSpace(f.Path))))
+			omittedPaths = append(omittedPaths, normRel)
 		}
-		artifacts = append(artifacts, art)
+	}
+
+	var stagedPatchBytes []byte
+	if canUpload && len(omittedPaths) > 0 && s.WorkspacePath != "" {
+		patchBytes, verified := buildVerifiedUnifiedDeliveryPatchWithPin(ctx, s.WorkspacePath, baseHead, files, maxPatchBytes, pin)
+		if pin != nil && !verified {
+			return uploadedArtifactsReport{}, errConfirmWorkspaceDrifted
+		}
+		if len(patchBytes) > 0 && verified {
+			stagedPatchBytes = patchBytes
+		}
+	}
+
+	// Pre-upload TOCTOU gate: verify workspace still matches pin BEFORE any remote /sources upload.
+	if pin != nil {
+		if l.beforeConfirmUpload != nil {
+			l.beforeConfirmUpload()
+		}
+		liveSnap, snapErr := captureWorkspaceSnapshot(ctx, s.WorkspacePath)
+		if snapErr != nil || !pin.matchesSnapshot(liveSnap) {
+			return uploadedArtifactsReport{}, errConfirmWorkspaceDrifted
+		}
+	}
+
+	// Stage 2: upload ONLY the already-verified in-memory bytes (never re-read mutable disk).
+	for _, st := range staged {
+		upCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		src, upErr := l.svc.API().UploadCollabSourceJSON(upCtx, s.TopicID, map[string]any{
+			"fileName":      st.attachName,
+			"contentBase64": base64.StdEncoding.EncodeToString(st.data),
+			"caption":       "artifact:" + st.normRel + ":" + leaseTag,
+			"uploadedBy":    s.Tool,
+		})
+		cancel()
+		if upErr != nil {
+			var httpErr *HTTPStatusError
+			if errors.As(upErr, &httpErr) && httpErr.StatusCode == http.StatusConflict {
+				pathHash := sha256.Sum256([]byte(st.normRel + "|" + st.attachName))
+				retryName := fmt.Sprintf("r%d-%s-%x-%s", max(1, s.Round), leaseTag, pathHash[:4], st.base)
+				usedAttachNames[retryName] = true
+				upCtx2, cancel2 := context.WithTimeout(ctx, 8*time.Second)
+				src, upErr = l.svc.API().UploadCollabSourceJSON(upCtx2, s.TopicID, map[string]any{
+					"fileName":      retryName,
+					"contentBase64": base64.StdEncoding.EncodeToString(st.data),
+					"caption":       "artifact:" + st.normRel + ":" + leaseTag,
+					"uploadedBy":    s.Tool,
+				})
+				cancel2()
+			}
+		}
+		if upErr == nil && strings.TrimSpace(src.DownloadURL) != "" {
+			artifacts[st.artIndex].URL = strings.TrimSpace(src.DownloadURL)
+		} else {
+			omittedPaths = append(omittedPaths, st.normRel)
+		}
 	}
 
 	omittedUploadCount := len(omittedPaths)
 	patchUploaded := false
-	// When any changed file exceeded individual upload limits (count or size budget), generate
-	// a complete unified git diff from the round's baseline commit covering committed, staged,
-	// unstaged, untracked, and deleted files, then verify git apply + per-file SHA-256 on a clean
-	// checkout before labeling it as a complete recovery patch.
+	// When any changed file exceeded individual upload limits (count or size budget), upload the
+	// verified unified patch. If a runtime upload failure caused new omittedPaths after staging,
+	// build the verified patch now (still pinned if pin != nil).
 	if canUpload && omittedUploadCount > 0 && s.WorkspacePath != "" {
-		if patchBytes, verified := buildVerifiedUnifiedDeliveryPatch(ctx, s.WorkspacePath, baseHead, files, maxPatchBytes); len(patchBytes) > 0 && verified {
+		if len(stagedPatchBytes) == 0 {
+			patchBytes, verified := buildVerifiedUnifiedDeliveryPatchWithPin(ctx, s.WorkspacePath, baseHead, files, maxPatchBytes, pin)
+			if pin != nil && !verified {
+				return uploadedArtifactsReport{}, errConfirmWorkspaceDrifted
+			}
+			if len(patchBytes) > 0 && verified {
+				stagedPatchBytes = patchBytes
+			}
+		}
+		if len(stagedPatchBytes) > 0 {
 			patchName := fmt.Sprintf("r%d-%s-changes.patch", max(1, s.Round), leaseTag)
 			upCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 			src, upErr := l.svc.API().UploadCollabSourceJSON(upCtx, s.TopicID, map[string]any{
 				"fileName":      patchName,
-				"contentBase64": base64.StdEncoding.EncodeToString(patchBytes),
+				"contentBase64": base64.StdEncoding.EncodeToString(stagedPatchBytes),
 				"caption":       "artifact-bundle:changes.patch:" + leaseTag,
 				"uploadedBy":    s.Tool,
 			})
@@ -2778,7 +3459,7 @@ func (l *CollabLoops) buildUploadedArtifactsReport(ctx context.Context, s Collab
 					Change:    "patch",
 					Evidence:  fmt.Sprintf("完整变更补丁（已通过干净基线校验，涵盖全部 %d 项改动，含超限未单独上传的 %d 个文件）", len(files), omittedUploadCount),
 					URL:       strings.TrimSpace(src.DownloadURL),
-					SizeBytes: int64(len(patchBytes)),
+					SizeBytes: int64(len(stagedPatchBytes)),
 				})
 			}
 		}
@@ -2854,7 +3535,7 @@ func (l *CollabLoops) buildUploadedArtifactsReport(ctx context.Context, s Collab
 			}
 		}
 	}
-	return rep
+	return rep, nil
 }
 
 // verifyCommitPublishedOnRemote checks read-only whether headCommit is actually reachable
@@ -3004,6 +3685,10 @@ func verifyOmittedFilesInHead(ctx context.Context, workspacePath, headCommit str
 // and deleted files) using an isolated temporary GIT_INDEX_FILE, and verifies it applies cleanly
 // and restores every file byte-for-byte on a fresh copy of baseRef.
 func buildVerifiedUnifiedDeliveryPatch(ctx context.Context, workspacePath, baseHead string, files []OutcomeFile, maxBytes int) ([]byte, bool) {
+	return buildVerifiedUnifiedDeliveryPatchWithPin(ctx, workspacePath, baseHead, files, maxBytes, nil)
+}
+
+func buildVerifiedUnifiedDeliveryPatchWithPin(ctx context.Context, workspacePath, baseHead string, files []OutcomeFile, maxBytes int, pin *confirmedWorkspacePin) ([]byte, bool) {
 	if workspacePath == "" || len(files) == 0 {
 		return nil, false
 	}
@@ -3110,13 +3795,25 @@ func buildVerifiedUnifiedDeliveryPatch(ctx context.Context, workspacePath, baseH
 		return nil, false
 	}
 	for _, rel := range presentPaths {
-		origRaw, err1 := os.ReadFile(filepath.Join(workspacePath, filepath.FromSlash(rel)))
 		restoredRaw, err2 := os.ReadFile(filepath.Join(verifyDir, filepath.FromSlash(rel)))
-		if err1 != nil || err2 != nil || sha256.Sum256(origRaw) != sha256.Sum256(restoredRaw) {
+		if err2 != nil {
+			return nil, false
+		}
+		if pin != nil {
+			if !pin.verifyFileBytes(ctx, workspacePath, rel, restoredRaw, sha256HexBytes(restoredRaw), "") {
+				return nil, false
+			}
+			continue
+		}
+		origRaw, err1 := os.ReadFile(filepath.Join(workspacePath, filepath.FromSlash(rel)))
+		if err1 != nil || sha256.Sum256(origRaw) != sha256.Sum256(restoredRaw) {
 			return nil, false
 		}
 	}
 	for _, rel := range deletedPaths {
+		if pin != nil && !pin.verifyDeletedPath(ctx, workspacePath, rel) {
+			return nil, false
+		}
 		if _, err := os.Stat(filepath.Join(verifyDir, filepath.FromSlash(rel))); err == nil {
 			return nil, false
 		}

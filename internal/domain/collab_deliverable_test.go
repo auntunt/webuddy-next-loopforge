@@ -145,21 +145,14 @@ func TestConsultationAndNoChangesHelpers(t *testing.T) {
 		t.Fatal("normal coding prompt with new footer must NOT be read-only")
 	}
 
-	// Headless delivery prompt normalizer upgrades legacy server boilerplate, is idempotent,
-	// and leaves plain user prompts untouched.
-	normalized := NormalizeHeadlessDeliveryPrompt(normalFrozenCode)
-	if !strings.Contains(normalized, CollabDeliveryFooterArtifact) || strings.Contains(normalized, "请将实际改动文件、测试/验证证据及未决问题回写到同一议题。") {
-		t.Fatalf("expected legacy artifact footer upgraded, got %q", normalized)
-	}
-	if NormalizeHeadlessDeliveryPrompt(normalized) != normalized {
-		t.Fatal("NormalizeHeadlessDeliveryPrompt must be idempotent")
-	}
-	if got := NormalizeHeadlessDeliveryPrompt("goal"); got != "goal" {
-		t.Fatalf("plain user prompt must remain untouched, got %q", got)
-	}
-	drop := BuildCollabDropBundle(CollabTopic{ID: "ct-1", Title: "修复空指针", DocMarkdown: "修复登录空指针"}, nil, nil)
+	// Drop bundle emits the updated headless footer at the source without altering user docMarkdown.
+	userBodyWithLegacyQuote := "请核查旧模板：\n\n## 交付要求\n" + legacyCollabDeliveryFooterArtifact
+	drop := BuildCollabDropBundle(CollabTopic{ID: "ct-1", Title: "核查旧模板", DocMarkdown: userBodyWithLegacyQuote}, nil, nil)
 	if !strings.Contains(drop.PromptMarkdown, CollabDropFooterLine) {
 		t.Fatalf("expected BuildCollabDropBundle to use updated headless footer, got %q", drop.PromptMarkdown)
+	}
+	if !strings.Contains(drop.PromptMarkdown, userBodyWithLegacyQuote) {
+		t.Fatalf("BuildCollabDropBundle must preserve user docMarkdown verbatim even when it quotes legacy footer, got %q", drop.PromptMarkdown)
 	}
 }
 

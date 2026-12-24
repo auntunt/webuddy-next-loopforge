@@ -429,12 +429,20 @@ export interface CollabBlockingQuestion {
   runId?: string;
   leaseId?: string;
   round?: number;
+  contextVersion?: number;
+  decisionRevision?: number;
+  hasDecisionRevision?: boolean;
   reason?: string;
+  workspaceDigest?: string;
+  businessTreeSha?: string;
+  changedFiles?: string[];
   prompt: string;
   options?: string[];
   impact?: string;
   assignee?: string;
-  status?: 'open' | 'replied' | 'resolved';
+  assigneeUserId?: number;
+  forMe?: boolean;
+  status?: 'open' | 'replied' | 'resolved' | 'closed' | 'superseded';
   reply?: string;
   repliedBy?: string;
   repliedAt?: string;
@@ -1306,7 +1314,16 @@ export const webuddyCompanionApi = {
     base: string,
     topicId: string,
     questionId: string,
-    body: { reply: string; requestId?: string },
+    body: {
+      reply: string;
+      requestId?: string;
+      action?: 'reply' | 'confirm_review_delivery';
+      round?: number;
+      contextVersion?: number;
+      decisionRevision?: number;
+      workspaceDigest?: string;
+      businessTreeSha?: string;
+    },
   ) =>
     req<{
       ok: true;

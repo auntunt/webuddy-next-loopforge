@@ -78,6 +78,14 @@
 #collabRoot .ct-summary-meta {font-size:12px;color:var(--hui-muted)}
 #collabRoot .ct-summary-meta a {color:var(--hui-accent);text-decoration:none}
 #collabRoot .ct-question-card {border-left:4px solid #d99b26;background:color-mix(in srgb,#d99b26 7%,var(--hui-surface))}
+#collabRoot .ct-review-confirm-box {margin-top:10px;padding:10px 12px;border:1px dashed var(--hui-border);border-radius:8px;background:var(--hui-surface);display:flex;flex-direction:column;gap:6px}
+#collabRoot .ct-review-confirm-head {display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12.5px}
+#collabRoot .ct-review-confirm-meta {display:flex;flex-wrap:wrap;gap:6px 12px;font-size:12px;color:var(--hui-muted)}
+#collabRoot .ct-review-confirm-files ul {margin:4px 0 0;padding-left:18px;font-size:12px}
+#collabRoot .ct-review-confirm-stale,#collabRoot .ct-review-confirm-error {margin:0;padding:6px 8px;border:1px solid #d99b26;border-radius:6px;font-size:12px;background:color-mix(in srgb,#d99b26 10%,var(--hui-surface))}
+#collabRoot .ct-review-confirm-actions {display:flex;flex-direction:column;align-items:flex-start;gap:4px}
+#collabRoot .ct-btn-confirm-review {font-size:12.5px;font-weight:600;padding:6px 12px;border-radius:6px;border:1px solid var(--hui-accent);background:transparent;color:var(--hui-accent);cursor:pointer}
+#collabRoot .ct-btn-confirm-review:disabled {opacity:.45;cursor:not-allowed}
 #collabRoot .ct-device-picker {margin-bottom:10px}
 #collabRoot .ct-device-card {margin-top:0;border-left:4px solid var(--hui-accent);background:var(--hui-soft)}
 #collabRoot .ct-device-card select {width:auto;margin-top:0;min-width:180px}

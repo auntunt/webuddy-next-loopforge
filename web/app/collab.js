@@ -787,6 +787,151 @@ try {
 const {docDrafts, commentDrafts, commentStance, followUps} = collabDrafts;
 const collabHandoffs = new Map();
 const collabPreservedReplyDrafts = new Map();
+const collabQuestionInFlight = new Set();
+const collabQuestionConfirmErrors = new Map();
+const COLLAB_STALE_CONFIRM_CODES = new Set([
+  'workspace_digest_mismatch',
+  'business_tree_mismatch',
+  'round_mismatch',
+  'context_version_mismatch',
+  'decision_revision_mismatch',
+  'confirm_review_not_allowed',
+  'confirm_review_missing_digest',
+  'confirm_review_missing_tree',
+  'question_stale',
+  'question_already_replied',
+  'question_closed',
+  'run_cancelled',
+]);
+
+function collabExtractReviewConfirmContext(d) {
+  const topic = d?.topic || {};
+  const topicActiveRound = Math.max(
+    Number(topic.activeRound || 0),
+    Number(d?.workSummary?.round || 0),
+  );
+  const topicContextVersion = Math.max(
+    Number(topic.contextVersion || 0),
+    Number(d?.workSummary?.contextVersion || 0),
+  );
+  const sheetRev = d?.sheet?.decisionRevision?.revisionNumber;
+  const wsRev = d?.workSummary?.decisionRevision;
+  let hasCurrentDecisionRevision = false;
+  let currentDecisionRevision = 0;
+  if (Number.isInteger(sheetRev) && sheetRev >= 0) {
+    hasCurrentDecisionRevision = true;
+    currentDecisionRevision = sheetRev;
+  } else if (Number.isInteger(wsRev) && wsRev >= 0) {
+    hasCurrentDecisionRevision = true;
+    currentDecisionRevision = wsRev;
+  }
+  return {
+    ...(topicActiveRound > 0 ? {topicActiveRound} : {}),
+    ...(topicContextVersion > 0 ? {topicContextVersion} : {}),
+    ...(hasCurrentDecisionRevision ? {currentDecisionRevision, hasCurrentDecisionRevision: true} : {}),
+  };
+}
+
+function collabEvaluateAmbiguousReviewConfirm(q, dOrCtx) {
+  if (!q || String(q.reason || '').trim() !== 'auto_review_ambiguous') {
+    return {isAmbiguousReview: false, eligible: false, staleReason: '', snapshot: null};
+  }
+  const ctx = dOrCtx && ('topic' in dOrCtx || 'sheet' in dOrCtx || 'workSummary' in dOrCtx)
+    ? collabExtractReviewConfirmContext(dOrCtx)
+    : (dOrCtx || {});
+  const status = String(q.status || 'open').trim();
+  const round = Number.isInteger(q.round) && q.round > 0 ? q.round : 0;
+  const contextVersion = Number.isInteger(q.contextVersion) && q.contextVersion > 0 ? q.contextVersion : 0;
+  const hasDecisionRevision = q.hasDecisionRevision === true && Number.isInteger(q.decisionRevision) && q.decisionRevision >= 0;
+  const decisionRevision = hasDecisionRevision ? q.decisionRevision : -1;
+  const workspaceDigest = typeof q.workspaceDigest === 'string' ? q.workspaceDigest.trim() : '';
+  const businessTreeSha = typeof q.businessTreeSha === 'string' ? q.businessTreeSha.trim() : '';
+  const changedFiles = Array.isArray(q.changedFiles)
+    ? q.changedFiles.map(f => String(f || '').trim()).filter(Boolean)
+    : [];
+  const hasAllBindings = Boolean(String(q.questionId || '').trim())
+    && round > 0 && contextVersion > 0 && hasDecisionRevision
+    && workspaceDigest.length > 0 && businessTreeSha.length > 0;
+  const snapshot = hasAllBindings ? {
+    questionId: String(q.questionId).trim(),
+    round,
+    contextVersion,
+    decisionRevision,
+    workspaceDigest,
+    workspaceDigestShort: workspaceDigest.length > 12 ? workspaceDigest.slice(0, 12) : workspaceDigest,
+    businessTreeSha,
+    businessTreeShaShort: businessTreeSha.length > 12 ? businessTreeSha.slice(0, 12) : businessTreeSha,
+    changedFiles,
+  } : null;
+  if (status !== 'open') {
+    return {isAmbiguousReview: true, eligible: false, staleReason: '该阻塞问题已答复或已关闭，不能重复确认；请刷新查看最新进展。', snapshot};
+  }
+  if (!snapshot) {
+    return {
+      isAmbiguousReview: true,
+      eligible: false,
+      staleReason: '当前暂停记录缺少完整快照指纹、不可变树摘要或版本绑定，已禁止直接放行；请刷新或使用「答复并继续」重新审查。',
+      snapshot: null,
+    };
+  }
+  if (Number.isInteger(ctx.topicActiveRound) && ctx.topicActiveRound > 0 && ctx.topicActiveRound !== snapshot.round) {
+    return {
+      isAmbiguousReview: true,
+      eligible: false,
+      staleReason: `任务当前已处于第 ${ctx.topicActiveRound} 轮（本快照属于第 ${snapshot.round} 轮），旧确认已失效，请刷新核对最新状态。`,
+      snapshot,
+    };
+  }
+  if (Number.isInteger(ctx.topicContextVersion) && ctx.topicContextVersion > 0 && ctx.topicContextVersion !== snapshot.contextVersion) {
+    return {
+      isAmbiguousReview: true,
+      eligible: false,
+      staleReason: `议题上下文已更新至 v${ctx.topicContextVersion}（本快照基于 v${snapshot.contextVersion}），旧确认已失效，请刷新后重新核验。`,
+      snapshot,
+    };
+  }
+  if (ctx.hasCurrentDecisionRevision && Number.isInteger(ctx.currentDecisionRevision) && ctx.currentDecisionRevision >= 0 && ctx.currentDecisionRevision !== snapshot.decisionRevision) {
+    return {
+      isAmbiguousReview: true,
+      eligible: false,
+      staleReason: `议题正式决议已更新至 R${ctx.currentDecisionRevision}（本快照基于 R${snapshot.decisionRevision}），旧确认已失效，请刷新后重新核验。`,
+      snapshot,
+    };
+  }
+  return {isAmbiguousReview: true, eligible: true, staleReason: '', snapshot};
+}
+
+function collabBuildNormalQuestionReplyPayload(replyText, requestId) {
+  const reply = String(replyText || '').trim();
+  const reqId = String(requestId || '').trim();
+  if (!reply || !reqId) return null;
+  return {reply, requestId: reqId};
+}
+
+function collabBuildConfirmReviewDeliveryPayload(q, dOrCtx, replyText, requestId) {
+  const reply = String(replyText || '').trim();
+  const reqId = String(requestId || '').trim();
+  if (!reply || !reqId) return null;
+  const evalState = collabEvaluateAmbiguousReviewConfirm(q, dOrCtx);
+  if (!evalState.eligible || !evalState.snapshot) return null;
+  return {
+    reply,
+    requestId: reqId,
+    action: 'confirm_review_delivery',
+    round: evalState.snapshot.round,
+    contextVersion: evalState.snapshot.contextVersion,
+    decisionRevision: evalState.snapshot.decisionRevision,
+    workspaceDigest: evalState.snapshot.workspaceDigest,
+    businessTreeSha: evalState.snapshot.businessTreeSha,
+  };
+}
+
+function collabIsReviewConfirmStaleError(err) {
+  if (!err || typeof err !== 'object') return false;
+  if (typeof err.code === 'string' && COLLAB_STALE_CONFIRM_CODES.has(err.code)) return true;
+  if (err.status === 409) return true;
+  return false;
+}
 function collabPersist() {
   try { sessionStorage.setItem(collabDraftKey, JSON.stringify(collabDrafts)); }
   catch (_) {
@@ -3906,7 +4051,9 @@ function collabRenderQuestions(d, progress) {
       <textarea readonly rows="2" aria-label="已保留的答复内容">${esc(preserved.text)}</textarea>
       <div class="ct-card-actions"><button type="button" data-copy-preserved>复制内容</button><button type="button" data-clear-preserved>清除暂存</button></div>
     </article>` : '';
+  const questionById = new Map();
   const html = draftHtml + items.map(q => {
+    questionById.set(q.questionId, q);
     const replied = q.status === 'replied';
     const assigneeName = String(q.assignee || d.topic.updatedBy || '议题负责人');
     const isAssignee = collabQuestionForMe(q, d.topic);
@@ -3922,11 +4069,46 @@ function collabRenderQuestions(d, progress) {
     const repliedNotice = progress.waitingRuleFix
       ? `已提交答复：${esc(q.reply || '')} · 强制规则超出单次完整传达上限，待精简规则后将自动继续，无需重复提交。`
       : `已提交答复：${esc(q.reply || '')} · 现在可以关页，无需停留等待（执行设备确认接收后将自动恢复为「正在处理」）。`;
+    const confirmEval = replied ? {isAmbiguousReview: false, eligible: false, staleReason: '', snapshot: null} : collabEvaluateAmbiguousReviewConfirm(q, d);
+    const confirmErr = collabQuestionConfirmErrors.get(d.topic.id + ':' + q.questionId) || '';
+    const confirmSnapHtml = confirmEval.isAmbiguousReview ? (() => {
+      const snap = confirmEval.snapshot;
+      const metaHtml = snap ? `<div class="ct-review-confirm-meta">
+        <span>轮次：第 ${snap.round} 轮</span>
+        <span>上下文：v${snap.contextVersion}</span>
+        <span>决议：R${snap.decisionRevision}</span>
+        <span title="${esc(snap.workspaceDigest)}">工作区指纹：<code>${esc(snap.workspaceDigestShort)}</code></span>
+        <span title="${esc(snap.businessTreeSha)}">不可变树：<code>${esc(snap.businessTreeShaShort)}</code></span>
+      </div>
+      <div class="ct-review-confirm-files">
+        <p class="ct-muted">本次暂停捕获的变更范围（与上述指纹/树摘要一致）：</p>
+        ${snap.changedFiles.length ? `<ul>${snap.changedFiles.map(f => `<li><code>${esc(f)}</code></li>`).join('')}</ul>` : '<p class="ct-muted">（无脏文件清单，仅按不可变树摘要绑定当前提交态）</p>'}
+      </div>` : '';
+      const staleHtml = !confirmEval.eligible && confirmEval.staleReason
+        ? `<p class="ct-review-confirm-stale" role="alert" data-review-confirm-stale>${esc(confirmEval.staleReason)}</p>`
+        : '';
+      const errHtml = confirmErr
+        ? `<p class="ct-review-confirm-error" role="alert" data-review-confirm-error>${esc(confirmErr)}</p>`
+        : '';
+      const actionHtml = confirmEval.eligible
+        ? `<div class="ct-review-confirm-actions">
+            <button type="button" class="ct-btn-confirm-review" data-confirm-review-delivery="${esc(q.questionId)}">确认当前快照并交付</button>
+            <span class="ct-muted">仅在你已独立核对上方变更与摘要后显式点击；点击「答复并继续」将按普通答复重跑审查，不会直接放行。</span>
+          </div>`
+        : '';
+      return `<div class="ct-review-confirm-box" data-review-confirm-snapshot="${esc(q.questionId)}">
+        <div class="ct-review-confirm-head"><strong>待人工确认的自动审查快照</strong><button type="button" class="ct-q-opt" data-refresh-review-snapshot="${esc(q.questionId)}">刷新状态</button></div>
+        ${metaHtml}${staleHtml}${errHtml}${actionHtml}
+      </div>`;
+    })() : '';
+    const replyPlaceholder = confirmEval.isAmbiguousReview
+      ? '输入普通答复（重跑审查），或填写人工核对说明后再显式点击下方「确认当前快照并交付」'
+      : '输入决定后点击答复并继续';
     return `<article class="ct-card ct-question-card" data-question="${esc(q.questionId)}">
       <header><div class="ct-card-top"><strong>${cardTitle}</strong>${q.round ? `<span class="ct-pill">第 ${q.round} 轮</span>` : ''}</div><span>${esc(roleLabel)}</span></header>
       <p>${esc(q.prompt)}</p>
       ${q.impact ? `<p class="ct-muted">影响：${esc(q.impact)}</p>` : ''}
-      ${replied ? `<p class="ct-muted">${repliedNotice}</p>` : `${opts ? `<div class="ct-card-actions">${opts}</div>` : ''}<form data-reply-form="${esc(q.questionId)}"><label>答复（仅用于本次任务，不会自动升级为全员规则）<textarea name="reply" required rows="2" placeholder="输入决定后点击答复并继续"></textarea></label><button type="submit" class="ct-btn-primary">答复并继续</button></form>`}
+      ${replied ? `<p class="ct-muted">${repliedNotice}</p>` : `${opts ? `<div class="ct-card-actions">${opts}</div>` : ''}<form data-reply-form="${esc(q.questionId)}"><label>答复（仅用于本次任务，不会自动升级为全员规则）<textarea name="reply" required rows="2" placeholder="${esc(replyPlaceholder)}"></textarea></label><button type="submit" class="ct-btn-primary">答复并继续</button></form>${confirmSnapHtml}`}
     </article>`;
   }).join('');
   if (host.renderKey === html) return;
@@ -3945,15 +4127,32 @@ function collabRenderQuestions(d, progress) {
     const form = host.querySelector(`[data-reply-form="${CSS.escape(btn.dataset.qId)}"]`);
     if (form?.elements?.reply) { form.elements.reply.value = btn.dataset.qOpt; form.elements.reply.focus(); }
   });
+  host.querySelectorAll('[data-refresh-review-snapshot]').forEach(btn => btn.onclick = collabAction(async () => {
+    const qid = btn.dataset.refreshReviewSnapshot;
+    collabQuestionConfirmErrors.delete(d.topic.id + ':' + qid);
+    await collabRefreshCards(d.topic.id);
+    toast('已刷新最新审查状态');
+  }));
+  const escAttr = v => (typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(v) : String(v ?? '').replace(/["\\]/g, '\\$&'));
+  const setQuestionButtonsDisabled = (qid, disabled) => {
+    const form = host.querySelector(`[data-reply-form="${escAttr(qid)}"]`);
+    const submitBtn = form?.querySelector?.('button');
+    if (submitBtn) submitBtn.disabled = disabled;
+    const confirmBtn = host.querySelector(`[data-confirm-review-delivery="${escAttr(qid)}"]`);
+    if (confirmBtn) confirmBtn.disabled = disabled;
+  };
   host.querySelectorAll('[data-reply-form]').forEach(form => form.onsubmit = collabAction(async e => {
     e.preventDefault();
     const qid = form.dataset.replyForm;
-    const reply = (form.elements.reply?.value || '').trim();
-    if (!reply) return;
-    const btn = form.querySelector('button');
-    if (btn) btn.disabled = true;
+    const payload = collabBuildNormalQuestionReplyPayload(form.elements.reply?.value, collabRequestId());
+    if (!payload) return;
+    const flightKey = d.topic.id + ':' + qid;
+    if (collabQuestionInFlight.has(flightKey)) return;
+    collabQuestionInFlight.add(flightKey);
+    collabQuestionConfirmErrors.delete(flightKey);
+    setQuestionButtonsDisabled(qid, true);
     try {
-      const res = await collabPost(d.topic.id, '/questions/' + encodeURIComponent(qid) + '/reply', {reply, requestId: collabRequestId()});
+      const res = await collabPost(d.topic.id, '/questions/' + encodeURIComponent(qid) + '/reply', payload);
       collabPreservedReplyDrafts.delete(d.topic.id);
       if (res?.deliveryState === 'waiting_rule_fix') {
         toast(res.message || '答复已保存，等待规则精简');
@@ -3965,7 +4164,7 @@ function collabRenderQuestions(d, progress) {
     } catch (err) {
       if (err?.status === 409 && ['run_cancelled', 'question_already_replied', 'question_closed', 'question_stale'].includes(err?.code)) {
         collabPreservedReplyDrafts.set(d.topic.id, {
-          text: reply,
+          text: payload.reply,
           reason: err.message || '当前任务已取消或问题已关闭，已为你保留输入内容。',
         });
         toast(err.message || '当前任务已取消，已保留你输入的内容');
@@ -3973,7 +4172,63 @@ function collabRenderQuestions(d, progress) {
         return;
       }
       throw err;
-    } finally { if (btn) btn.disabled = false; }
+    } finally {
+      collabQuestionInFlight.delete(flightKey);
+      setQuestionButtonsDisabled(qid, false);
+    }
+  }));
+  host.querySelectorAll('[data-confirm-review-delivery]').forEach(confirmBtn => confirmBtn.onclick = collabAction(async () => {
+    const qid = confirmBtn.dataset.confirmReviewDelivery;
+    const q = questionById.get(qid);
+    const form = host.querySelector(`[data-reply-form="${escAttr(qid)}"]`);
+    const reply = String(form?.elements?.reply?.value || '').trim();
+    if (!reply) {
+      toast('请先填写人工核对与确认说明，再点击确认当前快照并交付');
+      form?.elements?.reply?.focus?.();
+      return;
+    }
+    const flightKey = d.topic.id + ':' + qid;
+    const payload = collabBuildConfirmReviewDeliveryPayload(q, d, reply, collabRequestId());
+    if (!payload) {
+      const check = collabEvaluateAmbiguousReviewConfirm(q, d);
+      const staleMsg = check.staleReason || '当前审查快照已失效或缺少绑定信息，已阻止放行；请刷新核对最新状态。';
+      collabQuestionConfirmErrors.set(flightKey, staleMsg);
+      toast(staleMsg);
+      await collabRefreshCards(d.topic.id);
+      return;
+    }
+    if (collabQuestionInFlight.has(flightKey)) return;
+    collabQuestionInFlight.add(flightKey);
+    collabQuestionConfirmErrors.delete(flightKey);
+    setQuestionButtonsDisabled(qid, true);
+    try {
+      const res = await collabPost(d.topic.id, '/questions/' + encodeURIComponent(qid) + '/reply', payload);
+      collabPreservedReplyDrafts.delete(d.topic.id);
+      fetch('http://127.0.0.1:17390/api/collab/commands/poll', {method:'POST', credentials:'omit', redirect:'error', signal:AbortSignal.timeout(1500)}).catch(() => null);
+      toast(res?.deviceOnline ? '已提交人工审查确认，等待执行端核验快照并交付' : '已保存人工审查确认；执行设备恢复后将核验快照一致性再交付');
+      await collabRefreshCards(d.topic.id);
+    } catch (err) {
+      if (collabIsReviewConfirmStaleError(err)) {
+        const msg = (err?.message || '当前审查快照已变更或确认已失效') + '（已阻止放行，请刷新核对最新变更与审查状态）';
+        collabQuestionConfirmErrors.set(flightKey, msg);
+        collabPreservedReplyDrafts.set(d.topic.id, {
+          text: reply,
+          reason: msg,
+        });
+        toast(msg);
+        await collabRefreshCards(d.topic.id);
+        return;
+      }
+      const msg = err?.message || '人工确认提交失败，请刷新确认当前状态后再决定。';
+      collabQuestionConfirmErrors.set(flightKey, msg);
+      toast(msg);
+      collabRenderQuestions(d, progress);
+      const nextForm = host.querySelector(`[data-reply-form="${escAttr(qid)}"]`);
+      if (nextForm?.elements?.reply) nextForm.elements.reply.value = reply;
+    } finally {
+      collabQuestionInFlight.delete(flightKey);
+      setQuestionButtonsDisabled(qid, false);
+    }
   }));
 }
 

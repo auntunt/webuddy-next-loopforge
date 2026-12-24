@@ -71,7 +71,15 @@ type FreezeCandidateRequest struct {
 	AppliedRules     []domain.CollabRuleRef
 	PushRefToRemote  bool
 	SnapshotDir      string // optional directory to persist snapshot archive & handoff outside repo
+	ExpectedTreeSHA  string // optional immutable Git tree SHA pin: reject freeze if computed tree differs (defeats ABA)
+	ExpectedHeadSHA  string // optional immutable HEAD commit SHA pin: reject freeze if HEAD differs
 }
+
+var (
+	errFrozenTreeMismatch     = errors.New("frozen business tree mismatch")
+	beforeBusinessTreeAddHook func(wtPath string)
+	afterBusinessTreeAddHook  func(wtPath string)
+)
 
 // FreezeCandidateResult returns the frozen V1 provenance and controlled transfer payloads.
 type FreezeCandidateResult struct {
@@ -537,8 +545,14 @@ func ComputeBusinessTreeSHA(ctx context.Context, wtPath string) (string, error) 
 
 	// Seed from HEAD if it exists so tracked-but-ignored files stay consistent.
 	_, _ = gitOutputWithEnv(ctx, wtPath, idxEnv, "read-tree", "HEAD")
+	if beforeBusinessTreeAddHook != nil {
+		beforeBusinessTreeAddHook(wtPath)
+	}
 	if _, err := gitOutputWithEnv(ctx, wtPath, idxEnv, "add", "-A", "--", "."); err != nil {
 		return "", err
+	}
+	if afterBusinessTreeAddHook != nil {
+		afterBusinessTreeAddHook(wtPath)
 	}
 	_, _ = gitOutputWithEnv(ctx, wtPath, idxEnv, "rm", "-r", "--cached", "--ignore-unmatch", "-q", "--",
 		".webuddy", ".webuddy-handoff.md", ".webuddy-tmh-mcp.json", "node_modules")
@@ -680,6 +694,18 @@ func (s *Service) FreezeCandidateSnapshot(ctx context.Context, req FreezeCandida
 	treeSHA, err := ComputeBusinessTreeSHA(ctx, wtPath)
 	if err != nil {
 		return out, fmt.Errorf("compute frozen business tree SHA: %w", err)
+	}
+	if wantHead := strings.TrimSpace(req.ExpectedHeadSHA); wantHead != "" {
+		postHead := ""
+		if hOut, hErr := gitOutput(ctx, wtPath, "rev-parse", "HEAD"); hErr == nil {
+			postHead = strings.TrimSpace(hOut)
+		}
+		if headSHA != wantHead || postHead != wantHead {
+			return out, fmt.Errorf("%w: head %q/%q != expected %q", errFrozenTreeMismatch, headSHA, postHead, wantHead)
+		}
+	}
+	if wantTree := strings.TrimSpace(req.ExpectedTreeSHA); wantTree != "" && treeSHA != wantTree {
+		return out, fmt.Errorf("%w: frozen tree %s != expected %s", errFrozenTreeMismatch, treeSHA, wantTree)
 	}
 
 	// Verify zero handoff/webuddy metadata leaked into the frozen business tree.
@@ -1424,13 +1450,36 @@ func sameOriginNormalized(a, b string) bool {
 // autoFreezeDeliveredLoopCandidate freezes the delivered workspace business tree
 // right after a loop outcome flushes to the server and uploads its frozen commit/tree
 // manifest + snapshot archive to POST /api/collab/topics/:id/candidates/:candId/freeze.
+// When pin is non-nil (human-confirmed ambiguous review delivery), FreezeCandidateSnapshot
+// directly verifies the produced immutable Git tree SHA (and HEAD SHA) against the pause-time
+// pin BEFORE creating commit/ref/archive/bundle and BEFORE upload — defeating A->B->A TOCTOU
+// even if the working tree is restored to A after git add captures B.
 // Best-effort: never blocks or fails the already-recorded delivery receipt.
 func (s *Service) autoFreezeDeliveredLoopCandidate(ctx context.Context, loopState CollabLoopState, eventID, summary, commitRef string) {
+	s.autoFreezeDeliveredLoopCandidateWithPin(ctx, loopState, eventID, summary, commitRef, nil)
+}
+
+func (s *Service) autoFreezeDeliveredLoopCandidateWithPin(ctx context.Context, loopState CollabLoopState, eventID, summary, commitRef string, pin *confirmedWorkspacePin) {
 	if s == nil || s.API() == nil || strings.TrimSpace(loopState.TopicID) == "" || strings.TrimSpace(loopState.WorkspacePath) == "" {
 		return
 	}
 	freezeCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
+
+	expectedTreeSHA := ""
+	expectedHeadSHA := ""
+	if pin != nil {
+		expectedTreeSHA = strings.TrimSpace(pin.BusinessTreeSHA)
+		expectedHeadSHA = strings.TrimSpace(pin.HeadSHA)
+		if expectedTreeSHA == "" {
+			log.Printf("auto-freeze candidate %s aborted: missing immutable businessTreeSHA pin", loopState.TopicID)
+			return
+		}
+		if snap, dErr := captureWorkspaceSnapshot(freezeCtx, loopState.WorkspacePath); dErr != nil || !pin.matchesSnapshot(snap) {
+			log.Printf("auto-freeze candidate %s aborted before freeze: workspace drifted from pin (err=%v)", loopState.TopicID, dErr)
+			return
+		}
+	}
 
 	sheet, err := s.API().GetCollabDeliverySheet(freezeCtx, loopState.TopicID)
 	if err != nil {
@@ -1477,9 +1526,15 @@ func (s *Service) autoFreezeDeliveredLoopCandidate(ctx context.Context, loopStat
 		OriginalPrompt:   firstNonEmptyStr(strings.TrimSpace(loopState.BaseGoalPrompt), strings.TrimSpace(loopState.GoalPrompt)),
 		AppliedRules:     append([]domain.CollabRuleRef(nil), loopState.RuleRefs...),
 		PushRefToRemote:  false,
+		ExpectedTreeSHA:  expectedTreeSHA,
+		ExpectedHeadSHA:  expectedHeadSHA,
 	})
 	if err != nil {
 		log.Printf("auto-freeze candidate %s/%s: %v", loopState.TopicID, cand.ID, err)
+		return
+	}
+	if expectedTreeSHA != "" && strings.TrimSpace(frozen.Manifest.FrozenTreeSHA) != expectedTreeSHA {
+		log.Printf("auto-freeze candidate %s/%s aborted before upload: immutable FrozenTreeSHA %s != expected %s", loopState.TopicID, cand.ID, frozen.Manifest.FrozenTreeSHA, expectedTreeSHA)
 		return
 	}
 	if err := s.uploadFrozenCandidateSnapshot(freezeCtx, loopState.TopicID, cand.ID, frozen); err != nil {

@@ -363,11 +363,7 @@ func (r Runner) RuntimeAuthMode(provider string) string {
 
 func SupportsRunnerLogin(provider string) bool {
 	switch strings.ToLower(strings.TrimSpace(provider)) {
-	case "codex", "claude-code", "agy", "opencode",
-		"gemini-cli", "cursor", "kimi", "command-code",
-		"qwen-code", "copilot", "trae", "windsurf",
-		"aider", "cline", "amp", "goose", "auggie",
-		"devin", "pi", "dsh", "zcode":
+	case "codex", "claude-code", "agy", "opencode":
 		return true
 	default:
 		return false

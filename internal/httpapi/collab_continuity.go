@@ -2003,6 +2003,10 @@ func (h *collabHandlers) ackCommand(c *gin.Context) {
 			}
 			// Reopen blocking question if the reply command itself was rejected so the user is not stranded.
 			if cur.Kind == "reply" && cur.QuestionID != "" {
+				var rejectedMeta struct {
+					ReplyAction string `json:"replyAction"`
+				}
+				_ = json.Unmarshal([]byte(cur.MetaJSON), &rejectedMeta)
 				if entries, eErr := tx.ListCollabEntries(t.ID); eErr == nil {
 					for _, e := range entries {
 						if e.Stance != "question" || strings.TrimSpace(e.MetaJSON) == "" {
@@ -2011,6 +2015,13 @@ func (h *collabHandlers) ackCommand(c *gin.Context) {
 						var q domain.CollabBlockingQuestion
 						if json.Unmarshal([]byte(e.MetaJSON), &q) == nil && q.QuestionID == cur.QuestionID && q.Status == "replied" {
 							q.Status = "open"
+							if strings.TrimSpace(rejectedMeta.ReplyAction) == "confirm_review_delivery" && strings.TrimSpace(q.Reason) == "auto_review_ambiguous" {
+								// Invalidate server-side confirmation binding too so rejected confirmations cannot be retried.
+								q.Reason = "decision_required"
+								q.WorkspaceDigest = ""
+								q.BusinessTreeSHA = ""
+								q.ChangedFiles = nil
+							}
 							if raw, mErr := json.Marshal(q); mErr == nil {
 								e.MetaJSON = string(raw)
 								_, _ = tx.UpdateCollabEntry(e)
@@ -3375,8 +3386,14 @@ func (h *collabHandlers) replyQuestion(c *gin.Context) {
 		return
 	}
 	var in struct {
-		RequestID string `json:"requestId"`
-		Reply     string `json:"reply"`
+		RequestID        string `json:"requestId"`
+		Reply            string `json:"reply"`
+		Action           string `json:"action"`
+		WorkspaceDigest  string `json:"workspaceDigest"`
+		BusinessTreeSHA  string `json:"businessTreeSha"`
+		Round            int    `json:"round"`
+		ContextVersion   int    `json:"contextVersion"`
+		DecisionRevision *int   `json:"decisionRevision"`
 	}
 	if err := c.ShouldBindJSON(&in); err != nil {
 		collabError(c, 400, err)
@@ -3385,6 +3402,11 @@ func (h *collabHandlers) replyQuestion(c *gin.Context) {
 	reply := strings.TrimSpace(in.Reply)
 	if reply == "" {
 		collabError(c, 400, errors.New("请填写答复内容"))
+		return
+	}
+	replyAction := strings.TrimSpace(in.Action)
+	if replyAction != "" && replyAction != "reply" && replyAction != "confirm_review_delivery" {
+		collabError(c, 400, errors.New("不支持的答复动作"))
 		return
 	}
 	reqID := strings.TrimSpace(in.RequestID)
@@ -3475,19 +3497,86 @@ func (h *collabHandlers) replyQuestion(c *gin.Context) {
 		if q.Round > 0 && fresh.ActiveRound > 0 && q.Round < fresh.ActiveRound {
 			return &deliveryError{status: 409, code: "question_stale", message: "该问题属于更早的执行轮次，已过期"}
 		}
+		if replyAction == "confirm_review_delivery" {
+			if strings.TrimSpace(q.Reason) != "auto_review_ambiguous" {
+				return &deliveryError{
+					status:  409,
+					code:    "confirm_review_not_allowed",
+					message: "仅当自动审查因结论不明确暂停且未发现风险或不确定隐患时，才允许人工确认审查并交付；当前阻塞项需正常答复或修复后继续。",
+				}
+			}
+			if strings.TrimSpace(q.WorkspaceDigest) == "" {
+				return &deliveryError{
+					status:  409,
+					code:    "confirm_review_missing_digest",
+					message: "当前暂停记录缺少工作区指纹绑定，不能直接确认审查并交付；请重新执行审查。",
+				}
+			}
+			wantDigest := strings.TrimSpace(in.WorkspaceDigest)
+			if wantDigest == "" || wantDigest != strings.TrimSpace(q.WorkspaceDigest) {
+				return &deliveryError{
+					status:  409,
+					code:    "workspace_digest_mismatch",
+					message: "必须显式携带且精确匹配当前待确认审查的工作区状态指纹，不能跳过或复用旧确认。",
+				}
+			}
+			if strings.TrimSpace(q.BusinessTreeSHA) == "" {
+				return &deliveryError{
+					status:  409,
+					code:    "confirm_review_missing_tree",
+					message: "当前暂停记录缺少不可变文件树摘要绑定，不能直接确认审查并交付；请重新执行审查。",
+				}
+			}
+			wantTree := strings.TrimSpace(in.BusinessTreeSHA)
+			if wantTree == "" || wantTree != strings.TrimSpace(q.BusinessTreeSHA) {
+				return &deliveryError{
+					status:  409,
+					code:    "business_tree_mismatch",
+					message: "必须显式携带且精确匹配当前待确认审查的不可变文件树摘要，不能跳过或复用旧确认。",
+				}
+			}
+			curRound := max(1, fresh.ActiveRound)
+			if q.Round <= 0 || in.Round <= 0 || in.Round != q.Round || q.Round != curRound {
+				return &deliveryError{
+					status:  409,
+					code:    "round_mismatch",
+					message: "确认轮次缺失或与当前活跃轮次不一致，不能跨轮复用旧确认。",
+				}
+			}
+			curCtxVer := max(1, fresh.ContextVersion)
+			if q.ContextVersion <= 0 || in.ContextVersion <= 0 || in.ContextVersion != q.ContextVersion || q.ContextVersion != curCtxVer {
+				return &deliveryError{
+					status:  409,
+					code:    "context_version_mismatch",
+					message: "议题上下文版本缺失或已发生变化，不能确认旧版本下的审查结果，请重新核验。",
+				}
+			}
+			curDecRev, _ := formalDecisionRevision(entries)
+			if !q.HasDecisionRevision || in.DecisionRevision == nil || *in.DecisionRevision != q.DecisionRevision || q.DecisionRevision != curDecRev {
+				return &deliveryError{
+					status:  409,
+					code:    "decision_revision_mismatch",
+					message: "议题决议版本缺失或已发生变化，不能确认旧决议下的审查结果，请重新核验。",
+				}
+			}
+		}
 		now := time.Now().UTC()
 		sources, _ := tx.ListCollabSources(t.ID)
 		baseReplyContract := topicDeliverableContract(fresh, sources)
 		prevReplyContract, _ := effectiveTopicDeliverableContract(fresh, entries, sources)
-		replyDir := domain.ParseDeliverableDirective(reply, topicSourceExcludeNames(sources))
-		if replyDir.Conflict != "" {
-			return &deliveryError{status: 409, code: "deliverable_conflict", message: replyDir.Conflict}
-		}
-		nextReplyContract := domain.ApplyDeliverableContract(prevReplyContract, replyDir, "reply", max(1, fresh.ContextVersion))
-		replyContractChanged := !domain.EqualDeliverableContracts(prevReplyContract, nextReplyContract)
-		if replyContractChanged && domain.VerifyCmdReferencesObsoleteTarget(fresh.VerifyCmd, prevReplyContract.ExpectedFiles, nextReplyContract.ExpectedFiles, replyDir) {
-			fresh.VerifyCmd = ""
-			_ = tx.SaveCollabTopicMetadata(fresh)
+		nextReplyContract := prevReplyContract
+		replyContractChanged := false
+		if replyAction != "confirm_review_delivery" {
+			replyDir := domain.ParseDeliverableDirective(reply, topicSourceExcludeNames(sources))
+			if replyDir.Conflict != "" {
+				return &deliveryError{status: 409, code: "deliverable_conflict", message: replyDir.Conflict}
+			}
+			nextReplyContract = domain.ApplyDeliverableContract(prevReplyContract, replyDir, "reply", max(1, fresh.ContextVersion))
+			replyContractChanged = !domain.EqualDeliverableContracts(prevReplyContract, nextReplyContract)
+			if replyContractChanged && domain.VerifyCmdReferencesObsoleteTarget(fresh.VerifyCmd, prevReplyContract.ExpectedFiles, nextReplyContract.ExpectedFiles, replyDir) {
+				fresh.VerifyCmd = ""
+				_ = tx.SaveCollabTopicMetadata(fresh)
+			}
 		}
 		replyMetaMap := map[string]any{
 			"questionId":           q.QuestionID,
@@ -3495,6 +3584,11 @@ func (h *collabHandlers) replyQuestion(c *gin.Context) {
 			"round":                q.Round,
 			"isSingleTaskDecision": true,
 			"isProjectRule":        false,
+		}
+		if replyAction == "confirm_review_delivery" {
+			replyMetaMap["replyAction"] = replyAction
+			replyMetaMap["expectedWorkspaceDigest"] = strings.TrimSpace(q.WorkspaceDigest)
+			replyMetaMap["expectedBusinessTreeSha"] = strings.TrimSpace(q.BusinessTreeSHA)
 		}
 		if replyContractChanged {
 			replyMetaMap["hasDeliverableContract"] = true
@@ -3505,6 +3599,10 @@ func (h *collabHandlers) replyQuestion(c *gin.Context) {
 			replyMetaMap["contextVersion"] = max(1, fresh.ContextVersion)
 		}
 		replyMeta, _ := json.Marshal(replyMetaMap)
+		replySummary := "答复并继续"
+		if replyAction == "confirm_review_delivery" {
+			replySummary = "人工确认审查并交付"
+		}
 		createdReply, err := tx.CreateCollabEntry(domain.CollabEntry{
 			ID:            "ce_" + uuid.NewString(),
 			TopicID:       t.ID,
@@ -3513,7 +3611,7 @@ func (h *collabHandlers) replyQuestion(c *gin.Context) {
 			Stance:        "decision",
 			AuthorKind:    "human",
 			AuthorName:    actor,
-			Summary:       "答复并继续",
+			Summary:       replySummary,
 			BodyMarkdown:  reply,
 			MetaJSON:      string(replyMeta),
 			Items:         []domain.CollabAuditItem{},
@@ -3559,6 +3657,11 @@ func (h *collabHandlers) replyQuestion(c *gin.Context) {
 			"baseBranch":          fresh.BaseBranch,
 			"headCommitSha":       fresh.HeadCommitSHA,
 			"boundWorkspaceId":    fresh.BoundWorkspaceID,
+		}
+		if replyAction == "confirm_review_delivery" {
+			cmdMetaMap["replyAction"] = replyAction
+			cmdMetaMap["expectedWorkspaceDigest"] = strings.TrimSpace(q.WorkspaceDigest)
+			cmdMetaMap["expectedBusinessTreeSha"] = strings.TrimSpace(q.BusinessTreeSHA)
 		}
 		if replyReopenExtra != "" {
 			cmdMetaMap["reopenReason"] = replyReopenExtra
@@ -4652,6 +4755,9 @@ type loopEventInput struct {
 	ModelInvoked           *bool                     `json:"modelInvoked"`
 	QuestionID             string                    `json:"questionId"`
 	Question               string                    `json:"question"`
+	WorkspaceDigest        string                    `json:"workspaceDigest"`
+	BusinessTreeSHA        string                    `json:"businessTreeSha"`
+	ChangedFiles           []string                  `json:"changedFiles"`
 	Options                []string                  `json:"options"`
 	Impact                 string                    `json:"impact"`
 	Assignee               string                    `json:"assignee"`
@@ -5915,13 +6021,19 @@ func (h *collabHandlers) ingestLoopEvent(c *gin.Context) {
 					}
 				}
 				q := domain.CollabBlockingQuestion{
-					EventID:        in.EventID,
-					QuestionID:     qid,
-					RunID:          in.RunID,
-					LeaseID:        in.LeaseID,
-					Round:          round,
-					Reason:         nonEmptyStr(in.Reason, "decision_required"),
-					Prompt:         strings.TrimSpace(in.Question),
+					EventID:             in.EventID,
+					QuestionID:          qid,
+					RunID:               in.RunID,
+					LeaseID:             in.LeaseID,
+					Round:               round,
+					ContextVersion:      in.ContextVersion,
+					DecisionRevision:    in.DecisionRevision,
+					HasDecisionRevision: in.HasDecisionRevision,
+					Reason:              nonEmptyStr(in.Reason, "decision_required"),
+					WorkspaceDigest:     strings.TrimSpace(in.WorkspaceDigest),
+					BusinessTreeSHA:     strings.TrimSpace(in.BusinessTreeSHA),
+					ChangedFiles:        nonNilStrings(in.ChangedFiles),
+					Prompt:              strings.TrimSpace(in.Question),
 					Options:        in.Options,
 					Impact:         strings.TrimSpace(in.Impact),
 					Assignee:       qAssignee,

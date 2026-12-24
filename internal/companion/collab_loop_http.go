@@ -921,6 +921,9 @@ func (l *CollabLoops) ApplyRemoteCommand(ctx context.Context, cmd domain.CollabC
 		}
 		redirect = &target
 	}
+	if cmd.Kind == "reply" && strings.TrimSpace(meta.ReplyAction) == "confirm_review_delivery" {
+		return l.confirmAmbiguousReviewDelivery(ctx, cmd, meta, reqID, redirect != nil)
+	}
 	note := strings.TrimSpace(cmd.PayloadMarkdown)
 	if cmd.Kind == "reply" && cmd.QuestionID != "" {
 		note = "人工答复（" + cmd.QuestionID + "）：" + note
@@ -1004,15 +1007,255 @@ func (l *CollabLoops) ApplyRemoteCommand(ctx context.Context, cmd domain.CollabC
 	s.Requests = append(s.Requests, reqID)
 	s.PendingFeedback = append(s.PendingFeedback, note)
 	if !s.active() {
+		preserveBaseline := false
 		if cmd.Kind == "reply" {
+			sameRound := cmd.TargetRound <= 0 || cmd.TargetRound == s.Round
+			preserveBaseline = redirect == nil && s.baseline != nil && sameRound
 			s.Round = max(s.Round, cmd.TargetRound)
 		} else {
 			s.Round = max(s.Round, cmd.TargetRound) + 1
 		}
-		return l.enqueue(s)
+		return l.enqueueWithOptions(s, preserveBaseline)
 	}
 	err := l.save(&s)
 	return s, err
+}
+
+// confirmAmbiguousReviewDelivery handles an explicit authorized human confirmation for
+// an ambiguous default-deny auto-review pause (WaitReason == "auto_review_ambiguous").
+// It never runs on free-text replies, requires exact non-zero bindings for questionId,
+// round, contextVersion, decisionRevision, workspaceDigest, and immutable businessTreeSHA,
+// verifies every delivered file/patch/frozen tree directly against the immutable pause-time
+// content pin (defeating A->B->A TOCTOU), and invalidates stale paused confirmations on drift.
+func (l *CollabLoops) confirmAmbiguousReviewDelivery(ctx context.Context, cmd domain.CollabCommand, meta commandMeta, reqID string, redirected bool) (CollabLoopState, error) {
+	rationale := strings.TrimSpace(cmd.PayloadMarkdown)
+	if rationale == "" {
+		return CollabLoopState{}, errors.New("请填写人工确认说明")
+	}
+	l.mu.Lock()
+	if old := l.find(cmd.TopicID, reqID); old.ID != "" {
+		l.mu.Unlock()
+		return old, nil
+	}
+	s := l.find(cmd.TopicID, "")
+	l.mu.Unlock()
+
+	if s.ID == "" {
+		return s, errors.New("未找到对应的本机任务，无法确认审查并交付")
+	}
+	if s.Status == "cancelled" {
+		return s, errLoopCancelled
+	}
+	if s.Status != "waiting_human" || s.WaitReason != "auto_review_ambiguous" {
+		return s, errors.New("当前任务未处于可人工确认的自动审查暂停状态，不能直接放行交付")
+	}
+	if strings.TrimSpace(cmd.QuestionID) == "" || strings.TrimSpace(cmd.QuestionID) != strings.TrimSpace(s.QuestionID) {
+		return s, errors.New("人工确认对应的阻塞问题编号不匹配，不能复用旧确认")
+	}
+	if s.PausedRound <= 0 || s.PausedRound != s.Round || cmd.TargetRound <= 0 || cmd.TargetRound != s.Round {
+		return s, errors.New("人工确认对应的执行轮次缺失或已变更，不能跨轮复用旧确认")
+	}
+	if redirected {
+		return s, errors.New("目标仓库、分支或工作区绑定已变更，不能确认旧审查结果，请重新执行审查")
+	}
+	wantCtx := s.PausedContextVersion
+	if wantCtx <= 0 || max(1, s.ContextVersion) != wantCtx || meta.ContextVersion <= 0 || meta.ContextVersion != wantCtx {
+		return s, errors.New("议题上下文版本缺失或与暂停时版本不一致，不能确认旧审查结果，请重新核验")
+	}
+	if !s.PausedHasDecisionRevision || !meta.HasDecisionRevision || s.DecisionRevision != s.PausedDecisionRevision || meta.DecisionRevision != s.PausedDecisionRevision {
+		return s, errors.New("议题决议版本缺失或与暂停时版本不一致，不能确认旧审查结果，请重新核验")
+	}
+	pausedDigest := strings.TrimSpace(s.PausedWorkspaceDigest)
+	pausedTreeSHA := strings.TrimSpace(s.PausedBusinessTreeSHA)
+	if pausedDigest == "" || pausedTreeSHA == "" {
+		return s, errors.New("缺少暂停时的不可变工作区指纹或文件树摘要绑定，不能直接确认审查并交付")
+	}
+	wantDigest := strings.TrimSpace(meta.ExpectedWorkspaceDigest)
+	if wantDigest == "" || wantDigest != pausedDigest {
+		return s, errors.New("工作区状态指纹缺失或与当前待确认审查不一致，不能跳过或复用旧确认")
+	}
+	wantTree := strings.TrimSpace(meta.ExpectedBusinessTreeSHA)
+	if wantTree == "" || wantTree != pausedTreeSHA {
+		return s, errors.New("不可变文件树摘要缺失或与当前待确认审查不一致，不能跳过或复用旧确认")
+	}
+
+	invalidatePausedConfirm := func() CollabLoopState {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		if cur := l.find(cmd.TopicID, ""); cur.ID == s.ID && cur.StateVersion == s.StateVersion {
+			cur.clearPausedConfirm()
+			cur.WaitReason = "decision_required"
+			_ = l.save(&cur)
+			return cur
+		}
+		return s
+	}
+
+	pin := &confirmedWorkspacePin{
+		WorkspaceDigest: pausedDigest,
+		HeadSHA:         strings.TrimSpace(s.PausedHeadSHA),
+		BusinessTreeSHA: pausedTreeSHA,
+		FileHashes:      s.PausedFileHashes,
+	}
+
+	// Hold the repo-level lock across verification, artifact reading/packaging, state commit,
+	// and freeze so concurrent Companion worktree mutations are serialized.
+	repoLockKey := firstNonEmptyStr(strings.TrimSpace(s.ExpectedGitCommonDir), strings.TrimSpace(s.WorkspacePath))
+	if repoLockKey != "" {
+		unlockRepo := lockRepo(repoLockKey)
+		defer unlockRepo()
+	}
+
+	if idErr := verifyLoopWorkspaceIdentity(ctx, l.svc, s); idErr != nil {
+		return s, idErr
+	}
+	// Verify immutable pause-time tree object still exists in Git object store.
+	if objType, tErr := gitOutput(ctx, s.WorkspacePath, "cat-file", "-t", pausedTreeSHA); tErr != nil || strings.TrimSpace(objType) != "tree" {
+		return invalidatePausedConfirm(), errors.New("暂停时的不可变文件树对象不可用，旧审查确认已失效，请重新执行审查")
+	}
+	liveSnap1, err := captureWorkspaceSnapshot(ctx, s.WorkspacePath)
+	if err != nil {
+		return s, fmt.Errorf("无法校验当前工作区指纹，已拒绝放行交付：%w", err)
+	}
+	if !pin.matchesSnapshot(liveSnap1) {
+		return invalidatePausedConfirm(), errors.New("工作区自上次自动审查暂停后已发生变化，旧审查确认已失效，请重新执行审查")
+	}
+
+	baseHead := ""
+	if s.baseline != nil {
+		baseHead = strings.TrimSpace(s.baseline.Head)
+	}
+	commitChanged := false
+	if baseHead != "" && liveSnap1.HeadSHA != "" && liveSnap1.HeadSHA != baseHead {
+		commitChanged = true
+	}
+	files := DiffWorkspaceSinceBaseline(s.WorkspacePath, s.baseline)
+	checkState := s
+	if meta.HasExpectedFiles {
+		checkState.ExpectedFiles = slices.Clone(meta.ExpectedFiles)
+		checkState.OnlyExts = slices.Clone(meta.OnlyExts)
+		checkState.ForbiddenFiles = slices.Clone(meta.ForbiddenFiles)
+		checkState.ForbiddenExts = slices.Clone(meta.ForbiddenExts)
+		checkState.HasExpectedFiles = true
+	}
+	files, missingFiles, violatingFiles, deliverableIssues, deliveryKind, delivErr := checkLoopDeliverablesWithContract(checkState, files, commitChanged, true)
+	if delivErr != nil {
+		return s, delivErr
+	}
+
+	digestPrefix := pausedDigest
+	if len(digestPrefix) > 12 {
+		digestPrefix = digestPrefix[:12]
+	}
+	treePrefix := pausedTreeSHA
+	if len(treePrefix) > 12 {
+		treePrefix = treePrefix[:12]
+	}
+	confirmNote := fmt.Sprintf("人工确认审查并交付（%s / digest:%s / tree:%s）：%s", cmd.QuestionID, digestPrefix, treePrefix, rationale)
+	evidence := confirmNote
+	if prevReview := strings.TrimSpace(s.PausedReviewOutput); prevReview != "" {
+		evidence = prevReview + "\n\n" + confirmNote
+	}
+	lease := rand.Text()
+
+	draftCur := s
+	if meta.HasExpectedFiles {
+		draftCur.ExpectedFiles = slices.Clone(meta.ExpectedFiles)
+		draftCur.OnlyExts = slices.Clone(meta.OnlyExts)
+		draftCur.ForbiddenFiles = slices.Clone(meta.ForbiddenFiles)
+		draftCur.ForbiddenExts = slices.Clone(meta.ForbiddenExts)
+		draftCur.HasExpectedFiles = true
+	}
+	draftCur.CommandID = cmd.ID
+	draftCur.Requests = append(slices.Clone(s.Requests), reqID)
+	draftCur.HistoryFeedback = append(slices.Clone(s.HistoryFeedback), confirmNote)
+	draftCur.PendingFeedback = nil
+	draftCur.DeliveryKind = deliveryKind
+	draftCur.MissingFiles = slices.Clone(missingFiles)
+	draftCur.ViolatingFiles = slices.Clone(violatingFiles)
+	draftCur.DeliverableIssues = slices.Clone(deliverableIssues)
+	draftCur.LastEvidence = evidence
+	draftCur.LastError = ""
+	draftCur.HumanQuestion = ""
+	draftCur.QuestionID = ""
+	draftCur.WaitReason = ""
+	draftCur.FailureKind = ""
+	draftCur.ErrorClass = ""
+	draftCur.clearPausedConfirm()
+	draftCur.ReviewConfirmSource = "human_confirmed_ambiguous_review"
+	draftCur.Status = "done"
+	draftCur.ExecutionStage = "delivered"
+	if draftCur.RequireHumanAcceptance {
+		draftCur.Status = "waiting_human"
+		draftCur.WaitReason = "acceptance_required"
+		draftCur.ExecutionStage = "waiting_business"
+		draftCur.HumanQuestion = "人工确认审查通过，请议题负责人核对本轮交付与目标，确认验收或提出修改意见。"
+	}
+
+	// Read, cryptographically verify every file/patch against the immutable pause-time pin,
+	// and prepare the exact outcome payload BEFORE mutating loop state or emitting any outcome.
+	prep, prepErr := l.prepareReceipt(ctx, draftCur, files, lease, baseHead, commitChanged, pin)
+	if prepErr != nil {
+		if errors.Is(prepErr, errConfirmWorkspaceDrifted) {
+			return invalidatePausedConfirm(), errors.New("工作区在封存交付期间发生变化，旧审查确认已失效，已中止交付并请重新执行审查")
+		}
+		return s, prepErr
+	}
+
+	if l.beforeConfirmCommit != nil {
+		l.beforeConfirmCommit()
+	}
+	if idErr := verifyLoopWorkspaceIdentity(ctx, l.svc, s); idErr != nil {
+		return invalidatePausedConfirm(), idErr
+	}
+	liveSnap2, err := captureWorkspaceSnapshot(ctx, s.WorkspacePath)
+	if err != nil || !pin.matchesSnapshot(liveSnap2) {
+		return invalidatePausedConfirm(), errors.New("工作区在提交交付前发生变化，旧审查确认已失效，已中止交付并请重新执行审查")
+	}
+
+	l.mu.Lock()
+	if old := l.find(cmd.TopicID, reqID); old.ID != "" {
+		l.mu.Unlock()
+		return old, nil
+	}
+	cur := l.find(cmd.TopicID, "")
+	if cur.ID != s.ID || cur.StateVersion != s.StateVersion || cur.Status != "waiting_human" || cur.WaitReason != "auto_review_ambiguous" {
+		l.mu.Unlock()
+		return cur, errors.New("任务状态已变化，人工确认审查已取消，请重新核对")
+	}
+	if meta.HasExpectedFiles {
+		cur.ExpectedFiles = slices.Clone(meta.ExpectedFiles)
+		cur.OnlyExts = slices.Clone(meta.OnlyExts)
+		cur.ForbiddenFiles = slices.Clone(meta.ForbiddenFiles)
+		cur.ForbiddenExts = slices.Clone(meta.ForbiddenExts)
+		cur.HasExpectedFiles = true
+	}
+	cur.CommandID = cmd.ID
+	cur.Requests = append(cur.Requests, reqID)
+	cur.HistoryFeedback = append(cur.HistoryFeedback, confirmNote)
+	cur.PendingFeedback = nil
+	cur.DeliveryKind = deliveryKind
+	cur.MissingFiles = slices.Clone(missingFiles)
+	cur.ViolatingFiles = slices.Clone(violatingFiles)
+	cur.DeliverableIssues = slices.Clone(deliverableIssues)
+	cur.LastEvidence = evidence
+	cur.LastError = ""
+	cur.HumanQuestion = draftCur.HumanQuestion
+	cur.QuestionID = ""
+	cur.WaitReason = draftCur.WaitReason
+	cur.FailureKind = ""
+	cur.ErrorClass = ""
+	cur.clearPausedConfirm()
+	cur.ReviewConfirmSource = "human_confirmed_ambiguous_review"
+	cur.Status = draftCur.Status
+	cur.ExecutionStage = draftCur.ExecutionStage
+	saveErr := l.save(&cur)
+	l.mu.Unlock()
+	if saveErr != nil {
+		return cur, saveErr
+	}
+	l.emitPreparedReceipt(ctx, cur, prep, pin)
+	return cur, nil
 }
 
 func (svc *Service) enrichWaitingLoopAssignee(ctx context.Context, lp *CollabLoopState) {
