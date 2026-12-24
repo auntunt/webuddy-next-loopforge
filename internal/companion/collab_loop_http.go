@@ -1517,7 +1517,12 @@ func (svc *Service) registerLoopRoutes(r *gin.Engine) {
 		c.JSON(200, gin.H{"ok": true, "deviceId": devID, "deviceName": devName, "workspacePath": s.WorkspacePath, "tool": s.Tool})
 	})
 	r.POST("/api/collab/commands/poll", func(c *gin.Context) {
-		applied := svc.PollCollabCommands(c.Request.Context())
+		// Detach from transient HTTP wake-up client timeouts (e.g. Web UI AbortSignal.timeout(1500))
+		// while remaining bound to the Companion service lifecycle context so service shutdown
+		// still cancels in-flight polls cleanly without orphan execution.
+		pollCtx, cancel := context.WithTimeout(svc.lifecycleContext(), 45*time.Second)
+		defer cancel()
+		applied := svc.PollCollabCommands(pollCtx)
 		devID, _ := svc.DeviceIdentity()
 		c.JSON(200, gin.H{"ok": true, "deviceId": devID, "applied": applied, "pendingSyncCount": svc.Outbox.PendingCount("")})
 	})

@@ -789,6 +789,7 @@ const collabHandoffs = new Map();
 const collabPreservedReplyDrafts = new Map();
 const collabQuestionInFlight = new Set();
 const collabQuestionConfirmErrors = new Map();
+const collabHydratedRejectedCmds = new Set();
 const COLLAB_STALE_CONFIRM_CODES = new Set([
   'workspace_digest_mismatch',
   'business_tree_mismatch',
@@ -803,6 +804,24 @@ const COLLAB_STALE_CONFIRM_CODES = new Set([
   'question_closed',
   'run_cancelled',
 ]);
+
+function collabFindRejectedConfirmDraft(q, d) {
+  if (!q || String(q.status || 'open').trim() !== 'open') return null;
+  const cmdId = String(q.commandId || '').trim();
+  if (!cmdId) return null;
+  const cmds = Array.isArray(d?.commands) ? d.commands : [];
+  const cmd = cmds.find(c => c && c.id === cmdId && c.status === 'rejected');
+  if (!cmd) return null;
+  let replyAction = '';
+  try {
+    const parsed = cmd.metaJson ? JSON.parse(cmd.metaJson) : null;
+    replyAction = String(parsed?.replyAction || '').trim();
+  } catch (_) {}
+  if (replyAction !== 'confirm_review_delivery') return null;
+  const text = String(cmd.payloadMarkdown || q.reply || '').trim();
+  const reason = String(cmd.rejectReason || '').trim();
+  return {commandId: cmdId, text, reason};
+}
 
 function collabExtractReviewConfirmContext(d) {
   const topic = d?.topic || {};
@@ -4051,7 +4070,14 @@ function collabRenderQuestions(d, progress) {
       <textarea readonly rows="2" aria-label="已保留的答复内容">${esc(preserved.text)}</textarea>
       <div class="ct-card-actions"><button type="button" data-copy-preserved>复制内容</button><button type="button" data-clear-preserved>清除暂存</button></div>
     </article>` : '';
+  const existingDrafts = new Map();
+  host.querySelectorAll?.('[data-reply-form]')?.forEach?.(form => {
+    const qid = form?.dataset?.replyForm;
+    const val = form?.elements?.reply?.value;
+    if (qid && typeof val === 'string' && val.length > 0) existingDrafts.set(qid, val);
+  });
   const questionById = new Map();
+  const rejectedDraftByQid = new Map();
   const html = draftHtml + items.map(q => {
     questionById.set(q.questionId, q);
     const replied = q.status === 'replied';
@@ -4070,7 +4096,12 @@ function collabRenderQuestions(d, progress) {
       ? `已提交答复：${esc(q.reply || '')} · 强制规则超出单次完整传达上限，待精简规则后将自动继续，无需重复提交。`
       : `已提交答复：${esc(q.reply || '')} · 现在可以关页，无需停留等待（执行设备确认接收后将自动恢复为「正在处理」）。`;
     const confirmEval = replied ? {isAmbiguousReview: false, eligible: false, staleReason: '', snapshot: null} : collabEvaluateAmbiguousReviewConfirm(q, d);
+    const rejectedConfirm = replied ? null : collabFindRejectedConfirmDraft(q, d);
+    if (rejectedConfirm) rejectedDraftByQid.set(q.questionId, rejectedConfirm);
     const confirmErr = collabQuestionConfirmErrors.get(d.topic.id + ':' + q.questionId) || '';
+    const rejectedNoticeHtml = !replied && rejectedConfirm && !confirmEval.isAmbiguousReview
+      ? `<p class="ct-review-confirm-error" role="alert" data-review-confirm-error data-rejected-confirm-cmd="${esc(rejectedConfirm.commandId)}">旧审查确认已被执行端拒绝：${esc(rejectedConfirm.reason || '工作区或审查快照已发生变化')}。原快照已作废且未生成交付候选，已为你恢复刚才输入的说明，可修改后点击「答复并继续」重新执行审查。</p>`
+      : '';
     const confirmSnapHtml = confirmEval.isAmbiguousReview ? (() => {
       const snap = confirmEval.snapshot;
       const metaHtml = snap ? `<div class="ct-review-confirm-meta">
@@ -4108,12 +4139,38 @@ function collabRenderQuestions(d, progress) {
       <header><div class="ct-card-top"><strong>${cardTitle}</strong>${q.round ? `<span class="ct-pill">第 ${q.round} 轮</span>` : ''}</div><span>${esc(roleLabel)}</span></header>
       <p>${esc(q.prompt)}</p>
       ${q.impact ? `<p class="ct-muted">影响：${esc(q.impact)}</p>` : ''}
-      ${replied ? `<p class="ct-muted">${repliedNotice}</p>` : `${opts ? `<div class="ct-card-actions">${opts}</div>` : ''}<form data-reply-form="${esc(q.questionId)}"><label>答复（仅用于本次任务，不会自动升级为全员规则）<textarea name="reply" required rows="2" placeholder="${esc(replyPlaceholder)}"></textarea></label><button type="submit" class="ct-btn-primary">答复并继续</button></form>${confirmSnapHtml}`}
+      ${replied ? `<p class="ct-muted">${repliedNotice}</p>` : `${opts ? `<div class="ct-card-actions">${opts}</div>` : ''}${rejectedNoticeHtml}<form data-reply-form="${esc(q.questionId)}"><label>答复（仅用于本次任务，不会自动升级为全员规则）<textarea name="reply" required rows="2" placeholder="${esc(replyPlaceholder)}"></textarea></label><button type="submit" class="ct-btn-primary">答复并继续</button></form>${confirmSnapHtml}`}
     </article>`;
   }).join('');
-  if (host.renderKey === html) return;
+  const escAttr = v => (typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(v) : String(v ?? '').replace(/["\\]/g, '\\$&'));
+  const restoreRejectedDrafts = () => {
+    for (const [qid, rej] of rejectedDraftByQid.entries()) {
+      const form = host.querySelector(`[data-reply-form="${escAttr(qid)}"]`);
+      const field = form?.elements?.reply;
+      if (!field) continue;
+      if (existingDrafts.has(qid)) {
+        field.value = existingDrafts.get(qid);
+        continue;
+      }
+      const hydKey = d.topic.id + ':' + rej.commandId;
+      if (!collabHydratedRejectedCmds.has(hydKey) && rej.text) {
+        collabHydratedRejectedCmds.add(hydKey);
+        if (!String(field.value || '').trim()) field.value = rej.text;
+      }
+    }
+    for (const [qid, val] of existingDrafts.entries()) {
+      if (rejectedDraftByQid.has(qid)) continue;
+      const form = host.querySelector(`[data-reply-form="${escAttr(qid)}"]`);
+      if (form?.elements?.reply && !form.elements.reply.value) form.elements.reply.value = val;
+    }
+  };
+  if (host.renderKey === html) {
+    restoreRejectedDrafts();
+    return;
+  }
   host.renderKey = html;
   host.innerHTML = html;
+  restoreRejectedDrafts();
   const copyBtn = host.querySelector('[data-copy-preserved]');
   if (copyBtn && preserved) copyBtn.onclick = async () => {
     try { await navigator?.clipboard?.writeText?.(preserved.text); toast('已复制保留内容'); } catch (_) { toast('请从文本框手动复制'); }
@@ -4133,7 +4190,6 @@ function collabRenderQuestions(d, progress) {
     await collabRefreshCards(d.topic.id);
     toast('已刷新最新审查状态');
   }));
-  const escAttr = v => (typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(v) : String(v ?? '').replace(/["\\]/g, '\\$&'));
   const setQuestionButtonsDisabled = (qid, disabled) => {
     const form = host.querySelector(`[data-reply-form="${escAttr(qid)}"]`);
     const submitBtn = form?.querySelector?.('button');

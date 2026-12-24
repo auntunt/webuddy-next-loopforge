@@ -28,6 +28,7 @@ import {
   evaluateAmbiguousReviewConfirm,
   executeQuestionActionOnce,
   extractReviewConfirmContext,
+  findRejectedReviewConfirmDraft,
   formatReviewConfirmErrorMessage,
   isReviewConfirmStaleError,
 } from '../state/reviewConfirm';
@@ -507,9 +508,31 @@ export function CanvasDetail({
   const teamChatView = <TeamChat s={s} topic={topic} onStarted={showProgress} />;
 
   const inFlightQuestionsRef = useRef(new Set<string>());
+  const hydratedRejectedConfirmRef = useRef(new Set<string>());
   const [confirmErrors, setConfirmErrors] = useState<Record<string, string>>({});
   const [questionBusyId, setQuestionBusyId] = useState('');
   const reviewConfirmCtx = extractReviewConfirmContext(topic, detail);
+
+  useEffect(() => {
+    const qs = detail?.questions || [];
+    const cmds = detail?.commands || [];
+    for (const q of qs) {
+      const rej = findRejectedReviewConfirmDraft(q, cmds);
+      if (!rej) continue;
+      const key = `${topic.id}:${rej.commandId}`;
+      if (hydratedRejectedConfirmRef.current.has(key)) continue;
+      hydratedRejectedConfirmRef.current.add(key);
+      if (rej.text) {
+        updateReplyDraftsPersisted((old) =>
+          (old[q.questionId] || '').trim() ? old : { ...old, [q.questionId]: rej.text },
+        );
+      }
+      setConfirmErrors((old) => ({
+        ...old,
+        [q.questionId]: `旧审查确认已被执行端拒绝：${rej.reason || '工作区或审查快照已发生变化'}。原快照已作废且未生成交付候选，已为你恢复刚才输入的说明，可修改后点击「答复并继续」重新执行审查。`,
+      }));
+    }
+  }, [topic.id, detail?.questions, detail?.commands]);
 
   const submitQuestionReply = async (q: CollabBlockingQuestion) => {
     const payload = buildNormalQuestionReplyPayload(replyDrafts[q.questionId] ?? '', randomUUID());
@@ -873,6 +896,11 @@ export function CanvasDetail({
                             {opt}
                           </button>
                         ))}
+                      </div>
+                    )}
+                    {!confirmEval.isAmbiguousReview && confirmErrors[q.questionId] && (
+                      <div role="alert" data-wb="review-confirm-error">
+                        <p>{confirmErrors[q.questionId]}</p>
                       </div>
                     )}
                     <form

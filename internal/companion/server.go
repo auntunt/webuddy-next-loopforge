@@ -1806,6 +1806,8 @@ func Serve(ctx context.Context, svc *Service, addr string) error {
 	defer listener.Close()
 	serveCtx, serveCancel := context.WithCancel(ctx)
 	defer serveCancel()
+	svc.setLifecycleContext(serveCtx)
+	defer svc.setLifecycleContext(nil)
 	if err := svc.Loops.RecoverLoops(serveCtx); err != nil {
 		return err
 	}

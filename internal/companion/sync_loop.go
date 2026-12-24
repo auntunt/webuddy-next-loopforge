@@ -153,8 +153,10 @@ func (s *Service) StartBackgroundSync(ctx context.Context) {
 			probeCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 			_ = s.SendDeviceHeartbeat(probeCtx)
 			s.pollSyncOnce(probeCtx)
-			s.PollCollabCommands(probeCtx)
 			cancel()
+			cmdCtx, cmdCancel := context.WithTimeout(ctx, 45*time.Second)
+			s.PollCollabCommands(cmdCtx)
+			cmdCancel()
 		}
 		ticker := time.NewTicker(30 * time.Second)
 		cmdTicker := time.NewTicker(2 * time.Second)
@@ -172,7 +174,7 @@ func (s *Service) StartBackgroundSync(ctx context.Context) {
 				}
 				if s.canContactCollabServer() || (s.Loops != nil && s.Loops.NeedsSyncPoll()) || (s.Outbox != nil && s.Outbox.PendingCount("") > 0) {
 					lastCmdPoll = time.Now()
-					cmdCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+					cmdCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 					s.PollCollabCommands(cmdCtx)
 					cancel()
 				}
@@ -180,9 +182,11 @@ func (s *Service) StartBackgroundSync(ctx context.Context) {
 				probeCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 				_ = s.SendDeviceHeartbeat(probeCtx)
 				s.pollSyncOnce(probeCtx)
-				s.PollCollabCommands(probeCtx)
 				s.PushWorkspaceSessionsIfChanged(probeCtx)
 				cancel()
+				cmdCtx, cmdCancel := context.WithTimeout(ctx, 45*time.Second)
+				s.PollCollabCommands(cmdCtx)
+				cmdCancel()
 			}
 		}
 	}()

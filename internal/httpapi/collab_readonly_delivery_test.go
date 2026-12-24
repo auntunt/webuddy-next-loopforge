@@ -785,3 +785,259 @@ exit 2
 		t.Fatalf("expected frozenTreeSha == paused businessTreeSha (%s), got %q (raw=%s)", wantTree, gotTree, rawCand)
 	}
 }
+
+// TestStaleConfirmRejectionRecoversViaNormalReplyEndToEnd reproduces the real UI bug where:
+//  1. A pause happens on auto_review_ambiguous (tree1).
+//  2. The workspace mutates on disk (tree2 != tree1).
+//  3. Explicit confirm_review_delivery for tree1 is queued (201) and asynchronously rejected by Companion.
+//  4. The server MUST keep latestRun in waiting_human (NOT failed!), emit truthful rejection copy
+//     (NEVER "找不到项目目录"), and reopen the question downgraded to decision_required with 0 candidates.
+//  5. A subsequent normal reply on the reopened question MUST NOT retire the local loop, MUST re-run
+//     codex exec + review preserving Round 1 baseline, and produce a fresh snapshot bound to tree2.
+//  6. Explicit confirm_review_delivery against tree2 MUST succeed and freeze tree2 cleanly.
+func TestStaleConfirmRejectionRecoversViaNormalReplyEndToEnd(t *testing.T) {
+	t.Setenv("AGENTFLOW_AUTH_REQUIRED", "0")
+	t.Setenv("WEBUDDY_DATA_DIR", t.TempDir())
+	t.Setenv("WEBUDDY_TEAM_KB_DIR", t.TempDir())
+	t.Setenv("WEBUDDY_COMPANION_HOME", t.TempDir())
+	t.Setenv("WEBUDDY_COMPANION_DISABLE_KEYRING", "1")
+
+	origTenant := defaultTenantStore
+	defaultTenantStore = &tenantStore{path: filepath.Join(t.TempDir(), "tenants.json")}
+	t.Cleanup(func() { defaultTenantStore = origTenant })
+
+	store, err := repo.OpenTest()
+	if err != nil {
+		t.Fatalf("OpenTest: %v", err)
+	}
+	t.Cleanup(func() { store.Close() })
+
+	srv := New(store, engine.New(store, runtime.NewManager(filepath.Join(t.TempDir(), "ws"))), tracker.NewService(), "", "")
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	workDir := t.TempDir()
+	runCmdInDir(t, workDir, "git", "init", "-b", "sim-ui-test")
+	runCmdInDir(t, workDir, "git", "config", "user.email", "sim@example.com")
+	runCmdInDir(t, workDir, "git", "config", "user.name", "sim")
+	if err := os.WriteFile(filepath.Join(workDir, "README.md"), []byte("# Sim Repo\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runCmdInDir(t, workDir, "git", "add", "README.md")
+	runCmdInDir(t, workDir, "git", "commit", "-m", "init")
+
+	binDir := t.TempDir()
+	codexStub := `#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "codex 0.0.1-test"
+  exit 0
+fi
+if [ "$1" = "review" ]; then
+  printf '%s\n' "The changes consist of a README HTML comment. Neither affects application behavior, and the diff passes whitespace validation."
+  exit 0
+fi
+if [ "$1" = "exec" ]; then
+  if ! grep -q "SYNTHETIC-MODE-A" README.md; then
+    printf '\n<!-- SYNTHETIC-MODE-A -->\n' >> README.md
+  fi
+  printf '%s\n' "已更新 README.md。"
+  exit 0
+fi
+exit 2
+`
+	if err := os.WriteFile(filepath.Join(binDir, "codex"), []byte(codexStub), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	svc, err := companion.NewService(companion.Config{
+		ServerURL: ts.URL,
+		APIToken:  "tok-offline-e2e-recover",
+		RepoPaths: map[string]string{"sim-ui": workDir},
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	devID, _ := svc.DeviceIdentity()
+	_ = store.PutProject(domain.Project{ID: "sim-ui", Key: "SIM", Name: "Sim UI"})
+	_, _ = store.UpsertCollabDevice(domain.CollabDevice{ID: devID, Name: "Isolated-ModeA-Sim", Status: "online", Tools: []string{"codex"}})
+
+	httpJSON := func(method, path string, body any, wantCode int) map[string]any {
+		t.Helper()
+		var buf bytes.Buffer
+		if body != nil {
+			_ = json.NewEncoder(&buf).Encode(body)
+		}
+		req, err := http.NewRequest(method, ts.URL+path, &buf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var raw bytes.Buffer
+		_, _ = raw.ReadFrom(resp.Body)
+		if resp.StatusCode != wantCode {
+			t.Fatalf("%s %s: got %d want %d: %s", method, path, resp.StatusCode, wantCode, raw.String())
+		}
+		var out map[string]any
+		_ = json.Unmarshal(raw.Bytes(), &out)
+		return out
+	}
+
+	waitOpenAmbiguous := func(tid, skipQID string) map[string]any {
+		t.Helper()
+		deadline := time.Now().Add(15 * time.Second)
+		for time.Now().Before(deadline) {
+			svc.Outbox.Flush(context.Background())
+			detail := httpJSON("GET", "/api/collab/topics/"+tid, nil, 200)
+			if qs, ok := detail["questions"].([]any); ok {
+				for i := len(qs) - 1; i >= 0; i-- {
+					q, _ := qs[i].(map[string]any)
+					qid, _ := q["questionId"].(string)
+					if qid != skipQID && q["status"] == "open" && q["reason"] == "auto_review_ambiguous" {
+						return q
+					}
+				}
+			}
+			time.Sleep(80 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for open auto_review_ambiguous question (skipQID=%q)", skipQID)
+		return nil
+	}
+
+	// 1. Dispatch -> first pause on tree1.
+	tp := httpJSON("POST", "/api/collab/topics", map[string]any{
+		"title":       "过期确认拒绝后普通答复恢复闭环",
+		"projectId":   "sim-ui",
+		"baseBranch":  "sim-ui-test",
+		"docMarkdown": "修改 README.md 追加测试注释",
+	}, 201)
+	tid := tp["id"].(string)
+	httpJSON("POST", "/api/collab/topics/"+tid+"/dispatch", map[string]any{
+		"requestId": "disp-rec-1", "deviceId": devID, "tool": "codex",
+	}, 201)
+	if applied := svc.PollCollabCommands(context.Background()); applied != 1 {
+		t.Fatalf("expected initial dispatch applied=1, got %d", applied)
+	}
+	q1 := waitOpenAmbiguous(tid, "")
+	qid1, _ := q1["questionId"].(string)
+	digest1, _ := q1["workspaceDigest"].(string)
+	tree1, _ := q1["businessTreeSha"].(string)
+
+	// 2. Mutate README.md on disk after pause (stale drift).
+	f, err := os.OpenFile(filepath.Join(workDir, "README.md"), os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString("<!-- STALE-AFTER-PAUSE -->\n"); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	f.Close()
+
+	// 3. Submit confirm_review_delivery bound to old tree1 -> Companion rejects asynchronously.
+	staleResp := httpJSON("POST", "/api/collab/topics/"+tid+"/questions/"+qid1+"/reply", map[string]any{
+		"requestId":        "req-stale-confirm",
+		"action":           "confirm_review_delivery",
+		"round":            int(q1["round"].(float64)),
+		"contextVersion":   int(q1["contextVersion"].(float64)),
+		"decisionRevision": int(q1["decisionRevision"].(float64)),
+		"workspaceDigest":  digest1,
+		"businessTreeSha":  tree1,
+		"reply":            "过期确认说明：用于验证异步拒单保留与恢复",
+	}, 201)
+	staleCmdObj, _ := staleResp["command"].(map[string]any)
+	staleCmdID, _ := staleCmdObj["id"].(string)
+	svc.PollCollabCommands(context.Background())
+	svc.Outbox.Flush(context.Background())
+
+	// 4. Verify run stayed waiting_human (NOT failed!), copy is truthful (NEVER 找不到项目目录),
+	//    question reopened as decision_required with cleared bindings, and 0 candidates exist.
+	afterReject := httpJSON("GET", "/api/collab/topics/"+tid, nil, 200)
+	latestRun, _ := afterReject["latestRun"].(map[string]any)
+	if latestRun["status"] != "waiting_human" {
+		t.Fatalf("stale confirm rejection MUST keep latestRun in waiting_human (never failed), got %+v", latestRun)
+	}
+	ws, _ := afterReject["workSummary"].(map[string]any)
+	if ws["state"] != "needs_reply" {
+		t.Fatalf("expected workSummary.state=needs_reply after stale confirm reject, got %+v", ws)
+	}
+	rawRejectDetail, _ := json.Marshal(afterReject)
+	if strings.Contains(string(rawRejectDetail), "找不到项目目录") || strings.Contains(string(rawRejectDetail), "恢复项目目录") {
+		t.Fatalf("stale confirm rejection MUST NOT emit misleading 找不到项目目录 copy: %s", rawRejectDetail)
+	}
+	if !strings.Contains(string(rawRejectDetail), "拒绝了已失效的审查确认") || !strings.Contains(string(rawRejectDetail), "答复并继续") {
+		t.Fatalf("expected truthful stale rejection copy with 答复并继续 recovery hint: %s", rawRejectDetail)
+	}
+	sheetMid := httpJSON("GET", "/api/collab/topics/"+tid+"/delivery-sheet", nil, 200)
+	if sheetMid["currentCandidate"] != nil {
+		t.Fatalf("expected 0 candidates after stale confirm rejection, got %+v", sheetMid["currentCandidate"])
+	}
+	// Verify rejected command retains payloadMarkdown and rejectReason for UI editable draft restore.
+	var foundRejCmd bool
+	if cmds, ok := afterReject["commands"].([]any); ok {
+		for _, item := range cmds {
+			cm, _ := item.(map[string]any)
+			pm, _ := cm["payloadMarkdown"].(string)
+			rr, _ := cm["rejectReason"].(string)
+			if cm["id"] == staleCmdID && cm["status"] == "rejected" &&
+				strings.Contains(pm, "过期确认说明") &&
+				strings.Contains(rr, "旧审查确认已失效") {
+				foundRejCmd = true
+			}
+		}
+	}
+	if !foundRejCmd {
+		t.Fatalf("expected rejected confirm command %s with payloadMarkdown & rejectReason in topic detail", staleCmdID)
+	}
+
+	// 5. Submit normal recovery reply on the reopened question -> Companion MUST NOT retire loop ->
+	//    re-runs exec + review preserving Round 1 baseline -> emits fresh auto_review_ambiguous bound to tree2!
+	httpJSON("POST", "/api/collab/topics/"+tid+"/questions/"+qid1+"/reply", map[string]any{
+		"requestId": "req-normal-recover",
+		"reply":     "请按当前工作区最新 README.md 重新执行审查",
+	}, 201)
+	if applied := svc.PollCollabCommands(context.Background()); applied != 1 {
+		t.Fatalf("expected normal recovery reply applied=1, got %d", applied)
+	}
+	q2 := waitOpenAmbiguous(tid, qid1)
+	qid2, _ := q2["questionId"].(string)
+	digest2, _ := q2["workspaceDigest"].(string)
+	tree2, _ := q2["businessTreeSha"].(string)
+	if tree2 == "" || tree2 == tree1 || digest2 == "" || digest2 == digest1 {
+		t.Fatalf("expected fresh snapshot reflecting mutated README (tree1=%s tree2=%s digest1=%s digest2=%s)", tree1, tree2, digest1, digest2)
+	}
+
+	// 6. Explicit confirm_review_delivery against fresh consistent tree2 -> succeeds & freezes tree2!
+	httpJSON("POST", "/api/collab/topics/"+tid+"/questions/"+qid2+"/reply", map[string]any{
+		"requestId":        "req-fresh-confirm",
+		"action":           "confirm_review_delivery",
+		"round":            int(q2["round"].(float64)),
+		"contextVersion":   int(q2["contextVersion"].(float64)),
+		"decisionRevision": int(q2["decisionRevision"].(float64)),
+		"workspaceDigest":  digest2,
+		"businessTreeSha":  tree2,
+		"reply":            "已核对最新 README.md（含新增标记），确认当前快照并交付。",
+	}, 201)
+	if applied := svc.PollCollabCommands(context.Background()); applied != 1 {
+		t.Fatalf("expected fresh confirm_review_delivery applied=1, got %d", applied)
+	}
+	svc.Outbox.Flush(context.Background())
+
+	sheetFinal := httpJSON("GET", "/api/collab/topics/"+tid+"/delivery-sheet", nil, 200)
+	curCand, _ := sheetFinal["currentCandidate"].(map[string]any)
+	if curCand == nil {
+		t.Fatalf("expected delivered candidate after recovery + consistent confirm, got %+v", sheetFinal)
+	}
+	if gotTree, _ := curCand["frozenTreeSha"].(string); gotTree != tree2 {
+		t.Fatalf("expected frozenTreeSha == fresh tree2 (%s), got %q", tree2, gotTree)
+	}
+	rawFinal, _ := json.Marshal(curCand)
+	if !strings.Contains(string(rawFinal), "人工复核确认") || !strings.Contains(string(rawFinal), "README.md") {
+		t.Fatalf("expected 人工复核确认 and README.md in recovered candidate, got %s", rawFinal)
+	}
+}

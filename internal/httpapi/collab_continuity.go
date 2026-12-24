@@ -1626,6 +1626,14 @@ func friendlyRejectReason(devName, raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	lower := strings.ToLower(trimmed)
 	switch {
+	case strings.Contains(trimmed, "旧审查确认已失效") ||
+		strings.Contains(trimmed, "旧确认已失效") ||
+		strings.Contains(trimmed, "不能跳过或复用旧确认") ||
+		strings.Contains(trimmed, "不能复用旧确认") ||
+		strings.Contains(trimmed, "不能确认旧审查结果") ||
+		strings.Contains(trimmed, "不能直接确认审查并交付") ||
+		strings.Contains(trimmed, "不能直接放行交付"):
+		return fmt.Sprintf("%s 拒绝了已失效的审查确认：%s", label, truncateText(trimmed, 160))
 	case strings.Contains(trimmed, "候选团队工作区") || strings.Contains(trimmed, "多个工作区") || strings.Contains(trimmed, "纯本地工作区") || strings.Contains(trimmed, "目标仓库已变更") || strings.Contains(trimmed, "旧版执行端"):
 		return fmt.Sprintf("%s：%s", label, truncateText(trimmed, 160))
 	case strings.Contains(lower, "工作区") || strings.Contains(lower, "no such file") || strings.Contains(lower, "not exist") || strings.Contains(lower, "not found") || strings.Contains(lower, "不存在") || strings.Contains(lower, "目录"):
@@ -1957,12 +1965,58 @@ func (h *collabHandlers) ackCommand(c *gin.Context) {
 				updatedTopic = fresh
 				return nil
 			}
+			isConfirmReviewReject := false
+			if cur.Kind == "reply" && strings.TrimSpace(cur.MetaJSON) != "" {
+				var rejectedMeta struct {
+					ReplyAction string `json:"replyAction"`
+				}
+				if json.Unmarshal([]byte(cur.MetaJSON), &rejectedMeta) == nil && strings.TrimSpace(rejectedMeta.ReplyAction) == "confirm_review_delivery" {
+					isConfirmReviewReject = true
+				}
+			}
 			friendlyReason = friendlyRejectReason(dev.Name, cur.RejectReason)
+			// Reopen blocking question BEFORE updating the run so a rejected confirm_review_delivery
+			// keeps the active run in waiting_human (instead of terminally failing it and retiring
+			// the local Companion loop on the user's subsequent recovery reply).
+			reopenedQuestion := false
+			if cur.Kind == "reply" && cur.QuestionID != "" {
+				if entries, eErr := tx.ListCollabEntries(t.ID); eErr == nil {
+					for _, e := range entries {
+						if e.Stance != "question" || strings.TrimSpace(e.MetaJSON) == "" {
+							continue
+						}
+						var q domain.CollabBlockingQuestion
+						if json.Unmarshal([]byte(e.MetaJSON), &q) == nil && q.QuestionID == cur.QuestionID && q.Status == "replied" {
+							q.Status = "open"
+							if isConfirmReviewReject && strings.TrimSpace(q.Reason) == "auto_review_ambiguous" {
+								// Invalidate server-side confirmation binding too so rejected confirmations cannot be retried.
+								q.Reason = "decision_required"
+								q.WorkspaceDigest = ""
+								q.BusinessTreeSHA = ""
+								q.ChangedFiles = nil
+							}
+							if raw, mErr := json.Marshal(q); mErr == nil {
+								e.MetaJSON = string(raw)
+								_, _ = tx.UpdateCollabEntry(e)
+								reopenedQuestion = true
+							}
+							break
+						}
+					}
+				}
+			}
 			if rOK && (cur.TargetRunID == "" || run.ID == cur.TargetRunID || isActiveCollabRun(run.Status)) {
-				run.Status = "failed"
-				run.Verdict = "failed"
-				run.LastError = friendlyReason
-				run.Summary = friendlyReason
+				if isConfirmReviewReject && reopenedQuestion {
+					run.Status = "waiting_human"
+					run.Verdict = "waiting_human"
+					run.LastError = ""
+					run.Summary = friendlyReason
+				} else {
+					run.Status = "failed"
+					run.Verdict = "failed"
+					run.LastError = friendlyReason
+					run.Summary = friendlyReason
+				}
 				_, _ = tx.UpdateCollabDispatchRun(run)
 			}
 			// If a start command from an accepted takeover failed to launch before execution began,
@@ -2001,36 +2055,6 @@ func (h *collabHandlers) ackCommand(c *gin.Context) {
 					}
 				}
 			}
-			// Reopen blocking question if the reply command itself was rejected so the user is not stranded.
-			if cur.Kind == "reply" && cur.QuestionID != "" {
-				var rejectedMeta struct {
-					ReplyAction string `json:"replyAction"`
-				}
-				_ = json.Unmarshal([]byte(cur.MetaJSON), &rejectedMeta)
-				if entries, eErr := tx.ListCollabEntries(t.ID); eErr == nil {
-					for _, e := range entries {
-						if e.Stance != "question" || strings.TrimSpace(e.MetaJSON) == "" {
-							continue
-						}
-						var q domain.CollabBlockingQuestion
-						if json.Unmarshal([]byte(e.MetaJSON), &q) == nil && q.QuestionID == cur.QuestionID && q.Status == "replied" {
-							q.Status = "open"
-							if strings.TrimSpace(rejectedMeta.ReplyAction) == "confirm_review_delivery" && strings.TrimSpace(q.Reason) == "auto_review_ambiguous" {
-								// Invalidate server-side confirmation binding too so rejected confirmations cannot be retried.
-								q.Reason = "decision_required"
-								q.WorkspaceDigest = ""
-								q.BusinessTreeSHA = ""
-								q.ChangedFiles = nil
-							}
-							if raw, mErr := json.Marshal(q); mErr == nil {
-								e.MetaJSON = string(raw)
-								_, _ = tx.UpdateCollabEntry(e)
-							}
-							break
-						}
-					}
-				}
-			}
 			rejectEventID := "reject:" + cur.ID
 			noteExists := false
 			if entries, eErr := tx.ListCollabEntries(t.ID); eErr == nil {
@@ -2043,7 +2067,13 @@ func (h *collabHandlers) ackCommand(c *gin.Context) {
 				}
 			}
 			if !noteExists {
-				metaRaw, _ := json.Marshal(map[string]any{"eventId": rejectEventID, "commandId": cur.ID, "deviceId": dev.ID, "reason": cur.RejectReason})
+				noteMeta := map[string]any{"eventId": rejectEventID, "commandId": cur.ID, "deviceId": dev.ID, "reason": cur.RejectReason}
+				actionHint := "恢复项目目录或工具环境后可直接点击「重试」或「开始处理」，也可以转交给其他在线设备。"
+				if isConfirmReviewReject {
+					noteMeta["replyAction"] = "confirm_review_delivery"
+					actionHint = "原审查快照已作废，未生成交付候选。请在当前待答复卡片中输入说明并点击「答复并继续」重新执行审查，获取最新快照后再决定是否确认交付。"
+				}
+				metaRaw, _ := json.Marshal(noteMeta)
 				_, _ = tx.CreateCollabEntry(domain.CollabEntry{
 					ID:           "ce_" + uuid.NewString(),
 					TopicID:      t.ID,
@@ -2051,14 +2081,19 @@ func (h *collabHandlers) ackCommand(c *gin.Context) {
 					AuthorKind:   "ai",
 					AuthorName:   dev.Name,
 					Summary:      friendlyReason,
-					BodyMarkdown: fmt.Sprintf("%s\n\n原因详情：%s\n\n恢复项目目录或工具环境后可直接点击「重试」或「开始处理」，也可以转交给其他在线设备。", friendlyReason, nonEmptyStr(cur.RejectReason, "设备拒绝接收")),
+					BodyMarkdown: fmt.Sprintf("%s\n\n原因详情：%s\n\n%s", friendlyReason, nonEmptyStr(cur.RejectReason, "设备拒绝接收"), actionHint),
 					MetaJSON:     string(metaRaw),
 					Items:        []domain.CollabAuditItem{},
 				})
 			}
 			notifyKey = rejectEventID
-			notifyType = "failed"
-			notifyMsg = fmt.Sprintf("【设备拒单】%s — %s", fresh.Title, friendlyReason)
+			if isConfirmReviewReject && reopenedQuestion {
+				notifyType = "blocked"
+				notifyMsg = fmt.Sprintf("【审查确认已失效】%s — %s", fresh.Title, friendlyReason)
+			} else {
+				notifyType = "failed"
+				notifyMsg = fmt.Sprintf("【设备拒单】%s — %s", fresh.Title, friendlyReason)
+			}
 			nextIssueStatus = "blocked"
 		}
 		updatedTopic = fresh

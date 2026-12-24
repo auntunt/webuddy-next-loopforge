@@ -9,6 +9,7 @@ import {
   evaluateAmbiguousReviewConfirm,
   executeQuestionActionOnce,
   extractReviewConfirmContext,
+  findRejectedReviewConfirmDraft,
   formatReviewConfirmErrorMessage,
   isReviewConfirmStaleError,
 } from '../studio/state/reviewConfirm.ts';
@@ -211,10 +212,56 @@ test('Desktop views wire ReviewConfirmSnapshotPanel separately from normal form 
     assert.match(src, /buildNormalQuestionReplyPayload/, `${name} must use normal payload builder for form submit`);
     assert.match(src, /buildConfirmReviewDeliveryPayload/, `${name} must use explicit confirm payload builder`);
     assert.match(src, /executeQuestionActionOnce/, `${name} must guard duplicate in-flight actions`);
+    assert.match(src, /findRejectedReviewConfirmDraft/, `${name} must restore editable draft on async confirm rejection`);
     assert.match(src, /<ReviewConfirmSnapshotPanel/, `${name} must render ReviewConfirmSnapshotPanel`);
   }
   assert.match(panelSrc, /type="button"[\s\S]*data-wb="confirm-review-delivery"/, 'confirm button must be explicit type=button (never form submit)');
   assert.match(panelSrc, /workspaceDigestShort/);
   assert.match(panelSrc, /businessTreeShaShort/);
   assert.match(panelSrc, /changedFiles/);
+});
+
+test('findRejectedReviewConfirmDraft extracts editable draft ONLY for open question with rejected confirm_review_delivery command', () => {
+  const qOpen = makeValidQuestion({
+    reason: 'decision_required',
+    status: 'open',
+    commandId: 'cmd_rej_confirm',
+    reply: '用户原说明',
+  });
+  const cmds = [
+    {
+      id: 'cmd_rej_confirm',
+      topicId: 't1',
+      requestId: 'r1',
+      kind: 'reply',
+      status: 'rejected',
+      payloadMarkdown: '用户原说明（来自命令）',
+      rejectReason: '工作区自上次自动审查暂停后已发生变化，旧审查确认已失效，请重新执行审查',
+      metaJson: JSON.stringify({ replyAction: 'confirm_review_delivery' }),
+    },
+    {
+      id: 'cmd_rej_normal',
+      topicId: 't1',
+      requestId: 'r2',
+      kind: 'reply',
+      status: 'rejected',
+      payloadMarkdown: '普通答复',
+      rejectReason: '其他错误',
+      metaJson: JSON.stringify({}),
+    },
+  ];
+  assert.deepEqual(findRejectedReviewConfirmDraft(qOpen, cmds), {
+    commandId: 'cmd_rej_confirm',
+    text: '用户原说明（来自命令）',
+    reason: '工作区自上次自动审查暂停后已发生变化，旧审查确认已失效，请重新执行审查',
+  });
+  // Normal rejected reply (without replyAction=confirm_review_delivery) does not match.
+  assert.equal(findRejectedReviewConfirmDraft({ ...qOpen, commandId: 'cmd_rej_normal' }, cmds), null);
+  // Already replied/closed question does not restore.
+  assert.equal(findRejectedReviewConfirmDraft({ ...qOpen, status: 'replied' }, cmds), null);
+  // Applied command does not restore.
+  assert.equal(
+    findRejectedReviewConfirmDraft(qOpen, [{ ...cmds[0], status: 'applied' }]),
+    null,
+  );
 });

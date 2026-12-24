@@ -58,6 +58,9 @@ type Service struct {
 	client        *Client
 	saveMu        sync.Mutex
 	publishMu     sync.Mutex
+	lifecycleMu   sync.RWMutex
+	lifecycleCtx  context.Context
+	pollSem       chan struct{}
 	outcomeEvents sync.Map
 	Worktrees     *WorktreeManager
 	PTYs          *PTYManager
@@ -77,6 +80,7 @@ func NewService(cfg Config) (*Service, error) {
 	svc := &Service{
 		cfg:       cfg,
 		client:    NewClient(cfg.ServerURL, cfg.APIToken),
+		pollSem:   make(chan struct{}, 1),
 		Worktrees: wt,
 		PTYs:      NewPTYManager(),
 		Runner:    NewRunnerBridge(),
@@ -107,6 +111,28 @@ func (s *Service) Config() Config {
 	cfg := s.cfg
 	cfg.RepoPaths = maps.Clone(cfg.RepoPaths)
 	return cfg
+}
+
+func (s *Service) setLifecycleContext(ctx context.Context) {
+	if s == nil {
+		return
+	}
+	s.lifecycleMu.Lock()
+	s.lifecycleCtx = ctx
+	s.lifecycleMu.Unlock()
+}
+
+func (s *Service) lifecycleContext() context.Context {
+	if s == nil {
+		return context.Background()
+	}
+	s.lifecycleMu.RLock()
+	ctx := s.lifecycleCtx
+	s.lifecycleMu.RUnlock()
+	if ctx != nil {
+		return ctx
+	}
+	return context.Background()
 }
 
 // API returns a stable server and token pair for an operation.

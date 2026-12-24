@@ -1,4 +1,10 @@
-import type { CollabBlockingQuestion, CollabTopic, CollabTopicDetail } from '../client';
+import type { CollabBlockingQuestion, CollabCommand, CollabTopic, CollabTopicDetail } from '../client';
+
+export interface RejectedReviewConfirmDraft {
+  commandId: string;
+  text: string;
+  reason: string;
+}
 
 export interface ReviewConfirmSnapshot {
   questionId: string;
@@ -260,6 +266,30 @@ export function formatReviewConfirmErrorMessage(err: unknown): string {
     return `${detail}（已阻止放行，请刷新核对最新变更与审查状态）`;
   }
   return raw || '人工确认提交失败，请刷新确认当前状态后再决定。';
+}
+
+export function findRejectedReviewConfirmDraft(
+  q: CollabBlockingQuestion | null | undefined,
+  commands: readonly CollabCommand[] | null | undefined,
+): RejectedReviewConfirmDraft | null {
+  if (!q || String(q.status || 'open').trim() !== 'open') return null;
+  const cmdId = String(q.commandId || '').trim();
+  if (!cmdId || !Array.isArray(commands)) return null;
+  const cmd = commands.find((c) => c && c.id === cmdId && c.status === 'rejected');
+  if (!cmd) return null;
+  let replyAction = '';
+  try {
+    const parsed = cmd.metaJson ? (JSON.parse(cmd.metaJson) as { replyAction?: string }) : null;
+    replyAction = String(parsed?.replyAction || '').trim();
+  } catch {
+    replyAction = '';
+  }
+  if (replyAction !== 'confirm_review_delivery') return null;
+  return {
+    commandId: cmdId,
+    text: String(cmd.payloadMarkdown || q.reply || '').trim(),
+    reason: String(cmd.rejectReason || '').trim(),
+  };
 }
 
 export async function executeQuestionActionOnce<T>(

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1139,4 +1140,567 @@ func TestConfirmAmbiguousReviewTOCTOUAndABAAgainstSnapshotArtifactsAndFreeze(t *
 			t.Fatalf("excluded .webuddy-handoff.md must not alter BusinessTreeSHA: got %s want %s", snapWithMeta.BusinessTreeSHA, snapLink.BusinessTreeSHA)
 		}
 	})
+}
+
+func TestPollCollabCommandsHTTPDisconnectDoesNotKillConfirmAutoFreeze(t *testing.T) {
+	t.Setenv("WEBUDDY_COMPANION_HOME", t.TempDir())
+	t.Setenv("WEBUDDY_COMPANION_DISABLE_KEYRING", "1")
+
+	dir := t.TempDir()
+	runGitOrFail := func(args ...string) string {
+		t.Helper()
+		out, err := gitOutput(context.Background(), dir, args...)
+		if err != nil {
+			t.Fatalf("git %v: %v", args, err)
+		}
+		return strings.TrimSpace(out)
+	}
+	runGitOrFail("init", "-b", "sim-ui-test")
+	runGitOrFail("config", "user.email", "test@example.com")
+	runGitOrFail("config", "user.name", "Test")
+	readmePath := filepath.Join(dir, "README.md")
+	if err := os.WriteFile(readmePath, []byte("# Repo\n\nBaseline.\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGitOrFail("add", "README.md")
+	runGitOrFail("commit", "-m", "init")
+	baseHead := runGitOrFail("rev-parse", "HEAD")
+
+	// Keep working tree clean at HEAD before StartLoop so baseline == HEAD;
+	// svc.Loops.run writes deliveredBody and triggers the ambiguous-review pause.
+	deliveredBody := "# Repo\n\nBaseline.\n\n<!-- SYNTHETIC-MODE-A-UI-TEST -->\n<!-- SYNTHETIC-STALE-PATCH-20261224 -->\n"
+	commonDir, err := gitCommonDir(context.Background(), dir)
+	if err != nil {
+		t.Fatalf("gitCommonDir: %v", err)
+	}
+
+	const topicID = "t"
+	const cmdID = "cmd_poll_disconnect_1"
+	const candID = "dc_poll_disconnect_v1"
+
+	var mu sync.Mutex
+	var pollClientCancel context.CancelFunc
+	var queuedCmd *domain.CollabCommand
+	freezeDoneCh := make(chan struct{}, 1)
+	ackDoneCh := make(chan struct{}, 1)
+	var freezeBody map[string]any
+	var ackStatus string
+	var verifiedEventID string
+
+	collabSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/collab/commands/claim":
+			mu.Lock()
+			cmd := queuedCmd
+			queuedCmd = nil
+			mu.Unlock()
+			if cmd == nil {
+				_, _ = w.Write([]byte(`{"ok":true,"commands":[]}`))
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":       true,
+				"commands": []domain.CollabCommand{*cmd},
+			})
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/sources"):
+			_, _ = w.Write([]byte(`{"ok":true,"source":{"id":"cs_1","rawUrl":"/api/collab/topics/` + topicID + `/sources/cs_1/raw"}}`))
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/loop-events"):
+			var ev map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&ev)
+			mu.Lock()
+			if id, _ := ev["eventId"].(string); id != "" {
+				verifiedEventID = id
+			}
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/delivery-sheet"):
+			// Simulate the browser's 1.5s AbortSignal.timeout firing right before FreezeCandidateSnapshot
+			// runs `git archive --format=tar.gz` — previously this killed git with `signal: killed`.
+			mu.Lock()
+			evID := verifiedEventID
+			cancelFn := pollClientCancel
+			mu.Unlock()
+			if cancelFn != nil {
+				cancelFn()
+				time.Sleep(40 * time.Millisecond)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"topic": map[string]any{"id": topicID, "projectId": "sim-ui", "baseBranch": "sim-ui-test"},
+				"candidates": []map[string]any{{
+					"id":             candID,
+					"eventId":        evID,
+					"versionLabel":   "V1",
+					"baselineCommit": baseHead,
+					"expectedBranch": "sim-ui-test",
+				}},
+			})
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/candidates/"+candID+"/freeze"):
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			freezeBody = body
+			mu.Unlock()
+			select {
+			case freezeDoneCh <- struct{}{}:
+			default:
+			}
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/collab/commands/"+cmdID+"/ack":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			ackStatus, _ = body["status"].(string)
+			mu.Unlock()
+			select {
+			case ackDoneCh <- struct{}{}:
+			default:
+			}
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		default:
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}
+	}))
+	defer collabSrv.Close()
+
+	svc, err := NewService(Config{
+		ServerURL:  collabSrv.URL,
+		APIToken:   "tok-test",
+		DeviceID:   "dev_test_poll",
+		DeviceName: "Test-Poll-Disconnect",
+		RepoPaths:  map[string]string{"sim-ui": dir},
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	svc.Loops.skipPreflight = true
+	svc.Loops.run = func(_ context.Context, st CollabLoopState) (string, error) {
+		if err := os.WriteFile(filepath.Join(st.WorkspacePath, "README.md"), []byte(deliveredBody), 0o600); err != nil {
+			return "", err
+		}
+		return "已向合成仓库 README.md 追加 HTML 注释。", nil
+	}
+	svc.Loops.verify = func(_ context.Context, _ CollabLoopState) (string, error) {
+		out := "The changes consist of a README HTML comment. Neither affects application behavior."
+		return out, evaluateAutoReview(out)
+	}
+	if _, err := svc.Loops.StartLoop(CollabLoopState{
+		TopicID:              topicID,
+		TopicTitle:           "Poll Disconnect Auto-Freeze Test",
+		ProjectID:            "sim-ui",
+		WorkspacePath:        dir,
+		ExpectedGitCommonDir: commonDir,
+		ExpectedBranch:       "sim-ui-test",
+		Tool:                 "codex",
+		Round:                1,
+		ContextVersion:       2,
+		DecisionRevision:     0,
+		HasDecisionRevision:  true,
+		HasExpectedFiles:     true,
+		GoalPrompt:           "仅修改 README.md",
+		BaseGoalPrompt:       "仅修改 README.md",
+		MaxAttempts:          3,
+		MaxDurationSec:       300,
+	}); err != nil {
+		t.Fatalf("StartLoop: %v", err)
+	}
+	paused := loopIdle(t, svc.Loops, "waiting_human")
+	if paused.WaitReason != "auto_review_ambiguous" || paused.PausedBusinessTreeSHA == "" {
+		t.Fatalf("expected ambiguous review pause with pinned tree, got %+v", paused)
+	}
+	snap, err := captureWorkspaceSnapshot(context.Background(), dir)
+	if err != nil {
+		t.Fatalf("captureWorkspaceSnapshot: %v", err)
+	}
+	if paused.PausedBusinessTreeSHA != snap.BusinessTreeSHA {
+		t.Fatalf("paused businessTreeSha=%s, want %s", paused.PausedBusinessTreeSHA, snap.BusinessTreeSHA)
+	}
+
+	metaBytes, _ := json.Marshal(map[string]any{
+		"replyAction":             "confirm_review_delivery",
+		"questionId":              paused.QuestionID,
+		"contextVersion":          2,
+		"decisionRevision":        0,
+		"hasDecisionRevision":     true,
+		"round":                   1,
+		"expectedWorkspaceDigest": paused.PausedWorkspaceDigest,
+		"expectedBusinessTreeSha": paused.PausedBusinessTreeSHA,
+	})
+	mu.Lock()
+	queuedCmd = &domain.CollabCommand{
+		ID:              cmdID,
+		TopicID:         topicID,
+		RequestID:       "req-poll-disconnect-confirm",
+		Kind:            "reply",
+		TargetDeviceID:  "dev_test_poll",
+		TargetRound:     1,
+		QuestionID:      paused.QuestionID,
+		Tool:            "codex",
+		PayloadMarkdown: "已核对一致快照，确认交付",
+		MetaJSON:        string(metaBytes),
+	}
+	mu.Unlock()
+
+	compSrv := httptest.NewServer(NewServer(svc))
+	defer compSrv.Close()
+
+	clientCtx, cancel := context.WithCancel(context.Background())
+	mu.Lock()
+	pollClientCancel = cancel
+	mu.Unlock()
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(clientCtx, http.MethodPost, compSrv.URL+"/api/collab/commands/poll", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, reqErr := compSrv.Client().Do(req)
+	if resp != nil {
+		_ = resp.Body.Close()
+	}
+	// The client intentionally cancelled mid-poll when delivery-sheet was hit.
+	if reqErr == nil {
+		t.Log("poll completed before client cancel propagated; verifying freeze and ack still succeeded")
+	}
+
+	select {
+	case <-freezeDoneCh:
+	case <-time.After(15 * time.Second):
+		t.Fatal("timed out waiting for auto-freeze upload after HTTP /api/collab/commands/poll client disconnect")
+	}
+	select {
+	case <-ackDoneCh:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for command ack flush after HTTP /api/collab/commands/poll client disconnect")
+	}
+
+	mu.Lock()
+	gotFreeze := freezeBody
+	gotAck := ackStatus
+	mu.Unlock()
+
+	if gotTree, _ := gotFreeze["frozenTreeSha"].(string); gotTree != snap.BusinessTreeSHA {
+		t.Fatalf("uploaded frozenTreeSha=%q, want %q", gotTree, snap.BusinessTreeSHA)
+	}
+	if b64, _ := gotFreeze["snapshotArchiveBase64"].(string); strings.TrimSpace(b64) == "" {
+		t.Fatalf("expected non-empty snapshotArchiveBase64 in freeze upload, got %+v", gotFreeze)
+	}
+	if kfd, _ := gotFreeze["keyFileDigests"].(map[string]any); kfd["README.md"] != sha256HexBytes([]byte(deliveredBody)) {
+		t.Fatalf("uploaded README.md digest=%v, want %s", kfd["README.md"], sha256HexBytes([]byte(deliveredBody)))
+	}
+	if gotAck != "applied" {
+		t.Fatalf("expected command ack status=applied, got %q", gotAck)
+	}
+	cur := svc.Loops.Get(topicID)
+	if cur == nil || cur.Status != "done" || cur.ReviewConfirmSource != "human_confirmed_ambiguous_review" {
+		t.Fatalf("expected delivered done loop, got %+v", cur)
+	}
+}
+
+func TestPollCollabCommandsServiceStopCancelsInFlightAndPreventsOrphan(t *testing.T) {
+	t.Setenv("WEBUDDY_COMPANION_HOME", t.TempDir())
+	t.Setenv("WEBUDDY_COMPANION_DISABLE_KEYRING", "1")
+
+	claimEntered := make(chan struct{}, 1)
+	claimUnblocked := make(chan struct{}, 1)
+	collabSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/collab/commands/claim" {
+			select {
+			case claimEntered <- struct{}{}:
+			default:
+			}
+			<-r.Context().Done()
+			select {
+			case claimUnblocked <- struct{}{}:
+			default:
+			}
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer collabSrv.Close()
+
+	svc, err := NewService(Config{
+		ServerURL:  collabSrv.URL,
+		APIToken:   "tok-test",
+		DeviceID:   "dev_test_shutdown",
+		DeviceName: "Test-Shutdown",
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	serveCtx, serveCancel := context.WithCancel(context.Background())
+	defer serveCancel()
+	svc.setLifecycleContext(serveCtx)
+	defer svc.setLifecycleContext(nil)
+
+	compSrv := httptest.NewServer(NewServer(svc))
+	defer compSrv.Close()
+
+	clientCtx, clientCancel := context.WithCancel(context.Background())
+	req, err := http.NewRequestWithContext(clientCtx, http.MethodPost, compSrv.URL+"/api/collab/commands/poll", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqDone := make(chan error, 1)
+	go func() {
+		resp, doErr := compSrv.Client().Do(req)
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		reqDone <- doErr
+	}()
+
+	select {
+	case <-claimEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for PollCollabCommands to call /commands/claim")
+	}
+
+	// 1. Cancel HTTP client request: in-flight poll MUST stay alive (not aborted by client disconnect).
+	clientCancel()
+	select {
+	case <-reqDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("client request did not return after clientCancel")
+	}
+	select {
+	case <-claimUnblocked:
+		t.Fatal("client disconnect MUST NOT cancel in-flight PollCollabCommands")
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	// 2. Cancel service lifecycle context (service stop): in-flight poll MUST terminate promptly without orphan execution.
+	serveCancel()
+	select {
+	case <-claimUnblocked:
+	case <-time.After(2 * time.Second):
+		t.Fatal("service stop did not cancel in-flight PollCollabCommands promptly (orphan risk)")
+	}
+
+	// 3. Verify pollSem was released cleanly after shutdown cancellation.
+	acquired := make(chan struct{}, 1)
+	go func() {
+		svc.pollSem <- struct{}{}
+		<-svc.pollSem
+		acquired <- struct{}{}
+	}()
+	select {
+	case <-acquired:
+	case <-time.After(2 * time.Second):
+		t.Fatal("pollSem remained locked after service stop cancellation")
+	}
+}
+
+func TestPollCollabCommandsConcurrentRetryAndDuplicateLeaseNoDoubleDelivery(t *testing.T) {
+	t.Setenv("WEBUDDY_COMPANION_HOME", t.TempDir())
+	t.Setenv("WEBUDDY_COMPANION_DISABLE_KEYRING", "1")
+
+	dir := t.TempDir()
+	runGitOrFail := func(args ...string) string {
+		t.Helper()
+		out, err := gitOutput(context.Background(), dir, args...)
+		if err != nil {
+			t.Fatalf("git %v: %v", args, err)
+		}
+		return strings.TrimSpace(out)
+	}
+	runGitOrFail("init", "-b", "sim-ui-test")
+	runGitOrFail("config", "user.email", "test@example.com")
+	runGitOrFail("config", "user.name", "Test")
+	readmePath := filepath.Join(dir, "README.md")
+	if err := os.WriteFile(readmePath, []byte("# Repo\n\nBaseline.\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGitOrFail("add", "README.md")
+	runGitOrFail("commit", "-m", "init")
+	baseHead := runGitOrFail("rev-parse", "HEAD")
+
+	deliveredBody := "# Repo\n\nBaseline.\n\n<!-- SYNTHETIC-MODE-A-UI-TEST -->\n"
+	commonDir, err := gitCommonDir(context.Background(), dir)
+	if err != nil {
+		t.Fatalf("gitCommonDir: %v", err)
+	}
+
+	const topicID = "t"
+	const cmdID = "cmd_poll_dedupe_1"
+	const candID = "dc_poll_dedupe_v1"
+
+	var mu sync.Mutex
+	inFlightClaims := 0
+	maxConcurrentClaims := 0
+	var deliverCmd domain.CollabCommand
+	claimCalls := 0
+	verifiedEvents := 0
+	freezeUploads := 0
+	ackStatuses := []string{}
+	var verifiedEventID string
+
+	collabSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/collab/commands/claim":
+			mu.Lock()
+			inFlightClaims++
+			if inFlightClaims > maxConcurrentClaims {
+				maxConcurrentClaims = inFlightClaims
+			}
+			claimCalls++
+			callNo := claimCalls
+			cmd := deliverCmd
+			mu.Unlock()
+			time.Sleep(60 * time.Millisecond)
+			mu.Lock()
+			inFlightClaims--
+			mu.Unlock()
+			// Return the exact same command TWICE (simulating retry / post-lease redelivery)
+			if callNo <= 2 && cmd.ID != "" {
+				_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "commands": []domain.CollabCommand{cmd}})
+				return
+			}
+			_, _ = w.Write([]byte(`{"ok":true,"commands":[]}`))
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/sources"):
+			_, _ = w.Write([]byte(`{"ok":true,"source":{"id":"cs_1","rawUrl":"/api/collab/topics/` + topicID + `/sources/cs_1/raw"}}`))
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/loop-events"):
+			var ev map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&ev)
+			mu.Lock()
+			if ev["kind"] == "verified" || strings.HasSuffix(fmt.Sprint(ev["eventId"]), ":verified") {
+				verifiedEvents++
+				verifiedEventID, _ = ev["eventId"].(string)
+			}
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/delivery-sheet"):
+			mu.Lock()
+			evID := verifiedEventID
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"topic": map[string]any{"id": topicID, "projectId": "sim-ui", "baseBranch": "sim-ui-test"},
+				"candidates": []map[string]any{{
+					"id": candID, "eventId": evID, "versionLabel": "V1", "baselineCommit": baseHead, "expectedBranch": "sim-ui-test",
+				}},
+			})
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/candidates/"+candID+"/freeze"):
+			mu.Lock()
+			freezeUploads++
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/collab/commands/"+cmdID+"/ack":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			ackStatuses = append(ackStatuses, fmt.Sprint(body["status"]))
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		default:
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}
+	}))
+	defer collabSrv.Close()
+
+	svc, err := NewService(Config{
+		ServerURL:  collabSrv.URL,
+		APIToken:   "tok-test",
+		DeviceID:   "dev_test_dedupe",
+		DeviceName: "Test-Dedupe",
+		RepoPaths:  map[string]string{"sim-ui": dir},
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	svc.Loops.skipPreflight = true
+	svc.Loops.run = func(_ context.Context, st CollabLoopState) (string, error) {
+		if err := os.WriteFile(filepath.Join(st.WorkspacePath, "README.md"), []byte(deliveredBody), 0o600); err != nil {
+			return "", err
+		}
+		return "done", nil
+	}
+	svc.Loops.verify = func(_ context.Context, _ CollabLoopState) (string, error) {
+		out := "The changes consist of a README HTML comment. Neither affects application behavior."
+		return out, evaluateAutoReview(out)
+	}
+	if _, err := svc.Loops.StartLoop(CollabLoopState{
+		TopicID:              topicID,
+		TopicTitle:           "Poll Dedupe Test",
+		ProjectID:            "sim-ui",
+		WorkspacePath:        dir,
+		ExpectedGitCommonDir: commonDir,
+		ExpectedBranch:       "sim-ui-test",
+		Tool:                 "codex",
+		Round:                1,
+		ContextVersion:       2,
+		DecisionRevision:     0,
+		HasDecisionRevision:  true,
+		HasExpectedFiles:     true,
+		GoalPrompt:           "仅修改 README.md",
+		BaseGoalPrompt:       "仅修改 README.md",
+		MaxAttempts:          3,
+		MaxDurationSec:       300,
+	}); err != nil {
+		t.Fatalf("StartLoop: %v", err)
+	}
+	paused := loopIdle(t, svc.Loops, "waiting_human")
+	metaBytes, _ := json.Marshal(map[string]any{
+		"replyAction":             "confirm_review_delivery",
+		"questionId":              paused.QuestionID,
+		"contextVersion":          2,
+		"decisionRevision":        0,
+		"hasDecisionRevision":     true,
+		"round":                   1,
+		"expectedWorkspaceDigest": paused.PausedWorkspaceDigest,
+		"expectedBusinessTreeSha": paused.PausedBusinessTreeSHA,
+	})
+	mu.Lock()
+	deliverCmd = domain.CollabCommand{
+		ID:              cmdID,
+		TopicID:         topicID,
+		RequestID:       "req-poll-dedupe-1",
+		Kind:            "reply",
+		TargetDeviceID:  "dev_test_dedupe",
+		TargetRound:     1,
+		QuestionID:      paused.QuestionID,
+		Tool:            "codex",
+		PayloadMarkdown: "已核对一致快照，确认交付",
+		MetaJSON:        string(metaBytes),
+	}
+	mu.Unlock()
+
+	compSrv := httptest.NewServer(NewServer(svc))
+	defer compSrv.Close()
+
+	// Fire 2 concurrent HTTP /api/collab/commands/poll calls while the server redelivers the same command twice.
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			resp, postErr := compSrv.Client().Post(compSrv.URL+"/api/collab/commands/poll", "application/json", nil)
+			if postErr == nil && resp != nil {
+				_ = resp.Body.Close()
+			}
+		}()
+	}
+	wg.Wait()
+
+	mu.Lock()
+	gotMaxConc := maxConcurrentClaims
+	gotVerified := verifiedEvents
+	gotFreezes := freezeUploads
+	gotAcks := append([]string(nil), ackStatuses...)
+	mu.Unlock()
+
+	if gotMaxConc != 1 {
+		t.Fatalf("expected PollCollabCommands serialized via pollSem (maxConcurrentClaims=1), got %d", gotMaxConc)
+	}
+	if gotVerified != 1 {
+		t.Fatalf("expected exactly 1 verified delivery event despite duplicate claim/retry, got %d", gotVerified)
+	}
+	if gotFreezes != 1 {
+		t.Fatalf("expected exactly 1 freeze upload despite duplicate claim/retry, got %d", gotFreezes)
+	}
+	if len(gotAcks) == 0 || gotAcks[0] != "applied" {
+		t.Fatalf("expected applied ack, got %v", gotAcks)
+	}
 }

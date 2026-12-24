@@ -418,6 +418,8 @@ export interface CollabCommand {
   questionId?: string;
   candidateId?: string;
   payloadMarkdown?: string;
+  metaJson?: string;
+  rejectReason?: string;
   createdBy?: string;
   createdAt?: string;
   appliedAt?: string;

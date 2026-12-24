@@ -115,6 +115,14 @@ type commandMeta struct {
 // PollCollabCommands flushes pending outbound events, claims queued commands for
 // this device, applies each exactly once, and enqueues durable acks.
 func (s *Service) PollCollabCommands(ctx context.Context) int {
+	if s.pollSem != nil {
+		select {
+		case s.pollSem <- struct{}{}:
+			defer func() { <-s.pollSem }()
+		case <-ctx.Done():
+			return 0
+		}
+	}
 	if s.Outbox != nil {
 		s.Outbox.Flush(ctx)
 	}

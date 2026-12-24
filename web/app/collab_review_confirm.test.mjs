@@ -284,3 +284,49 @@ test('Web UI hides confirm button and prompts refresh on missing bindings, versi
   assert.doesNotMatch(hRisk.host.innerHTML, /data-review-confirm-snapshot/);
   assert.equal(hRisk.getConfirmBtn('q_amb_1'), undefined);
 });
+
+test('Web UI restores editable reply draft and shows truthful error after async Companion rejection of confirm_review_delivery', () => {
+  const dReopened = makeDetail(
+    {
+      reason: 'decision_required',
+      status: 'open',
+      workspaceDigest: '',
+      businessTreeSha: '',
+      changedFiles: null,
+      commandId: 'cmd_rej_1',
+      reply: '我刚才手写的核对说明，拒单后应恢复到可编辑输入框',
+    },
+    {},
+    {},
+  );
+  dReopened.commands = [
+    {
+      id: 'cmd_rej_1',
+      kind: 'reply',
+      status: 'rejected',
+      questionId: 'q_amb_1',
+      payloadMarkdown: '我刚才手写的核对说明，拒单后应恢复到可编辑输入框',
+      rejectReason: '工作区自上次自动审查暂停后已发生变化，旧审查确认已失效，请重新执行审查',
+      metaJson: JSON.stringify({ replyAction: 'confirm_review_delivery' }),
+    },
+  ];
+
+  const h = createHarness(dReopened);
+  h.context.collabRenderQuestions(dReopened, h.context.collabProgress(dReopened));
+
+  // Inline error shows real stale reason (never 找不到项目目录), confirm button is gone,
+  // and editable textarea is prefilled with the user's rejected rationale.
+  assert.equal(h.getConfirmBtn('q_amb_1'), undefined);
+  assert.match(h.host.innerHTML, /data-rejected-confirm-cmd="cmd_rej_1"/);
+  assert.match(h.host.innerHTML, /工作区自上次自动审查暂停后已发生变化/);
+  assert.doesNotMatch(h.host.innerHTML, /找不到项目目录/);
+  assert.equal(
+    h.getForm('q_amb_1').elements.reply.value,
+    '我刚才手写的核对说明，拒单后应恢复到可编辑输入框',
+  );
+
+  // Subsequent user edits must NOT be clobbered on a polling re-render!
+  h.getForm('q_amb_1').elements.reply.value = '用户修改后的重审指令';
+  h.context.collabRenderQuestions(dReopened, h.context.collabProgress(dReopened));
+  assert.equal(h.getForm('q_amb_1').elements.reply.value, '用户修改后的重审指令');
+});
