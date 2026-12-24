@@ -2108,6 +2108,10 @@ func (h *collabHandlers) dispatchTopic(c *gin.Context) {
 		Tool                   string `json:"tool"`
 		DeviceID               string `json:"deviceId"`
 		DeviceName             string `json:"deviceName"`
+		BoundWorkspaceID       string `json:"boundWorkspaceId"`
+		WorktreeID             string `json:"worktreeId"`
+		RepositoryID           string `json:"repositoryId"`
+		BaseBranch             string `json:"baseBranch"`
 		ExpectedUpdatedAt      string `json:"expectedUpdatedAt"`
 		ExpectedContextVersion int    `json:"expectedContextVersion"`
 		ExpectedRound          int    `json:"expectedRound"`
@@ -2129,6 +2133,14 @@ func (h *collabHandlers) dispatchTopic(c *gin.Context) {
 	}
 	reopenReason := strings.TrimSpace(in.ReopenReason)
 	if reopenReason != "" && !validCollabInput(c, reopenReason) {
+		return
+	}
+	reqBoundWT := nonEmptyStr(strings.TrimSpace(in.BoundWorkspaceID), strings.TrimSpace(in.WorktreeID))
+	reqRepoID := strings.TrimSpace(in.RepositoryID)
+	reqBaseBranch := strings.TrimSpace(in.BaseBranch)
+	if (reqBoundWT != "" && !validCollabInput(c, reqBoundWT)) ||
+		(reqRepoID != "" && !validCollabInput(c, reqRepoID)) ||
+		(reqBaseBranch != "" && !validCollabInput(c, reqBaseBranch)) {
 		return
 	}
 	explicitReopen := in.AllowReopen || strings.EqualFold(strings.TrimSpace(in.Intent), "new_round") || strings.EqualFold(strings.TrimSpace(in.Intent), "reopen")
@@ -2470,6 +2482,9 @@ func (h *collabHandlers) dispatchTopic(c *gin.Context) {
 					resolvedID = reqDevID
 					resolvedName = nonEmptyStr(strings.TrimSpace(in.DeviceName), reqDevID)
 				}
+				if err := applyDispatchWorkspaceHints(tx, &fresh, reqBoundWT, reqRepoID, reqBaseBranch); err != nil {
+					return err
+				}
 				frozen = h.buildFrozenContext(fresh, entries, sources, "")
 				fresh.ExecutorDeviceID = resolvedID
 				fresh.ExecutorDeviceName = resolvedName
@@ -2590,6 +2605,9 @@ func (h *collabHandlers) dispatchTopic(c *gin.Context) {
 		}
 		if in.MaxDurationSec > 0 {
 			fresh.MaxDurationSec = min(in.MaxDurationSec, 14400)
+		}
+		if err := applyDispatchWorkspaceHints(tx, &fresh, reqBoundWT, reqRepoID, reqBaseBranch); err != nil {
+			return err
 		}
 		var budgetErr *deliveryError
 		frozen, budgetErr = h.validateMandatoryRulesForCommand(fresh, entries, sources, reopenExtra, "")
@@ -6915,6 +6933,10 @@ type acceptTakeoverInput struct {
 	RequestID              string  `json:"requestId"`
 	Tool                   string  `json:"tool"`
 	DeviceID               string  `json:"deviceId"`
+	BoundWorkspaceID       string  `json:"boundWorkspaceId"`
+	WorktreeID             string  `json:"worktreeId"`
+	RepositoryID           string  `json:"repositoryId"`
+	BaseBranch             string  `json:"baseBranch"`
 	ToolExplicit           bool    `json:"toolExplicit"`
 	ConfirmToolSwitch      bool    `json:"confirmToolSwitch"`
 	ExpectedUpdatedAt      string  `json:"expectedUpdatedAt"`
@@ -6922,6 +6944,36 @@ type acceptTakeoverInput struct {
 	Title                  *string `json:"title"`
 	DocMarkdown            *string `json:"docMarkdown"`
 	AcceptanceCriteria     *string `json:"acceptanceCriteria"`
+}
+
+func applyDispatchWorkspaceHints(tx *repo.Store, fresh *domain.CollabTopic, reqBoundWT, reqRepoID, reqBaseBranch string) error {
+	if fresh == nil {
+		return nil
+	}
+	repoOrBranchChanged := false
+	if strings.TrimSpace(fresh.BoundWorkspaceID) == "" && reqBoundWT != "" {
+		fresh.BoundWorkspaceID = reqBoundWT
+	}
+	if strings.TrimSpace(fresh.RepositoryID) == "" && reqRepoID != "" {
+		if rp, ok := tx.Repository(reqRepoID); ok {
+			if strings.TrimSpace(fresh.ProjectID) == "" || strings.TrimSpace(rp.ProjectID) == "" || strings.TrimSpace(rp.ProjectID) == strings.TrimSpace(fresh.ProjectID) {
+				fresh.RepositoryID = reqRepoID
+				repoOrBranchChanged = true
+			}
+		}
+	}
+	if strings.TrimSpace(fresh.BaseBranch) == "" && reqBaseBranch != "" {
+		fresh.BaseBranch = reqBaseBranch
+		repoOrBranchChanged = true
+	}
+	if repoOrBranchChanged {
+		saved, err := tx.UpdateCollabTopic(*fresh)
+		if err != nil {
+			return err
+		}
+		*fresh = saved
+	}
+	return nil
 }
 
 // POST /api/collab/topics/:id/accept-takeover
@@ -6941,9 +6993,15 @@ func (h *collabHandlers) acceptTakeover(c *gin.Context) {
 }
 
 func (h *collabHandlers) acceptTakeoverTopic(c *gin.Context, t domain.CollabTopic, in acceptTakeoverInput) {
+	reqBoundWT := nonEmptyStr(strings.TrimSpace(in.BoundWorkspaceID), strings.TrimSpace(in.WorktreeID))
+	reqRepoID := strings.TrimSpace(in.RepositoryID)
+	reqBaseBranch := strings.TrimSpace(in.BaseBranch)
 	if (in.Title != nil && !validCollabInput(c, *in.Title)) ||
 		(in.DocMarkdown != nil && !validCollabInput(c, *in.DocMarkdown)) ||
-		(in.AcceptanceCriteria != nil && !validCollabInput(c, *in.AcceptanceCriteria)) {
+		(in.AcceptanceCriteria != nil && !validCollabInput(c, *in.AcceptanceCriteria)) ||
+		(reqBoundWT != "" && !validCollabInput(c, reqBoundWT)) ||
+		(reqRepoID != "" && !validCollabInput(c, reqRepoID)) ||
+		(reqBaseBranch != "" && !validCollabInput(c, reqBaseBranch)) {
 		return
 	}
 	explicitReqID := strings.TrimSpace(in.RequestID)
@@ -7122,6 +7180,9 @@ func (h *collabHandlers) acceptTakeoverTopic(c *gin.Context, t domain.CollabTopi
 		if bindErr := validateBoundIssueBeforeRunLocked(tx, &fresh); bindErr != nil {
 			return bindErr
 		}
+		if err := applyDispatchWorkspaceHints(tx, &fresh, reqBoundWT, reqRepoID, reqBaseBranch); err != nil {
+			return err
+		}
 		acceptReopenExtra := activeCycleReopenInstruction(tx, fresh, entries, fresh.ActiveRound, "")
 		frozen, budgetErr := h.validateMandatoryRulesForCommand(fresh, entries, sources, acceptReopenExtra, "")
 		if budgetErr != nil {
@@ -7189,6 +7250,10 @@ func (h *collabHandlers) acceptTakeoverTopic(c *gin.Context, t domain.CollabTopi
 			"round":               fresh.ActiveRound,
 			"runId":               run.ID,
 			"linkedIssueId":       fresh.LinkedIssueID,
+			"repositoryId":        fresh.RepositoryID,
+			"baseBranch":          fresh.BaseBranch,
+			"headCommitSha":       fresh.HeadCommitSHA,
+			"boundWorkspaceId":    fresh.BoundWorkspaceID,
 			"takeoverAcceptedBy":  actor,
 		}
 		applyContractMeta(metaMap, frozen.DeliverableContract)

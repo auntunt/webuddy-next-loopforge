@@ -1333,15 +1333,22 @@ func NewServer(svc *Service) http.Handler {
 		wtID := strings.TrimSpace(c.Query("worktreeId"))
 		ctx := c.Request.Context()
 
-		snippets, warnings := svc.aggregateKB(ctx, pid, q)
+		var targetWT *WorktreeEntry
+		localOnly := false
+		if wtID != "" && svc.Worktrees != nil {
+			if wt, ok := svc.Worktrees.Get(wtID); ok {
+				targetWT = wt
+				localOnly = wt.LocalOnly
+			}
+		}
+
+		snippets, warnings := svc.aggregateKBWithScope(ctx, pid, q, localOnly)
 		for i := range snippets {
 			snippets[i].ContentSHA256 = snippetContentDigest(snippets[i])
 		}
 		resp := gin.H{"ok": true, "snippets": snippets, "warnings": warnings}
-		if q == "" && wtID != "" && svc.Worktrees != nil {
-			if wt, ok := svc.Worktrees.Get(wtID); ok {
-				resp["contextStale"] = checkWorktreeContextStale(wt.Path, pid != "", snippets, warnings)
-			}
+		if q == "" && targetWT != nil {
+			resp["contextStale"] = checkWorktreeContextStale(targetWT.Path, pid != "" && !localOnly, snippets, warnings)
 		}
 		c.JSON(http.StatusOK, resp)
 	})
@@ -1363,7 +1370,7 @@ func NewServer(svc *Service) http.Handler {
 			req.InjectSessionID = req.SessionID
 		}
 
-		if _, _, _, err := resolveContextTarget(svc.Worktrees, svc.PTYs, req.MaterializeContextRequest); errors.Is(err, ErrSessionWorktreeMismatch) {
+		if _, _, _, _, err := resolveContextTarget(svc.Worktrees, svc.PTYs, req.MaterializeContextRequest); errors.Is(err, ErrSessionWorktreeMismatch) {
 			c.JSON(http.StatusConflict, gin.H{"ok": false, "error": err.Error(), "code": "session_worktree_mismatch", "fileModified": false})
 			return
 		}
@@ -1395,7 +1402,7 @@ func NewServer(svc *Service) http.Handler {
 		}
 
 		if req.VerifyCatalog && !req.Clear {
-			_, wtProjectID, _, err := resolveContextTarget(svc.Worktrees, svc.PTYs, req.MaterializeContextRequest)
+			_, wtProjectID, wtLocalOnly, _, err := resolveContextTarget(svc.Worktrees, svc.PTYs, req.MaterializeContextRequest)
 			if errors.Is(err, ErrSessionWorktreeMismatch) {
 				c.JSON(http.StatusConflict, gin.H{"ok": false, "error": err.Error(), "code": "session_worktree_mismatch", "fileModified": false})
 				return
@@ -1405,7 +1412,7 @@ func NewServer(svc *Service) http.Handler {
 				return
 			}
 			reqPID := strings.TrimSpace(req.ProjectID)
-			if reqPID != "" && wtProjectID != "" && reqPID != wtProjectID {
+			if err := validateContextTargetProjectScope(reqPID, wtProjectID, wtLocalOnly, req.Clear, req.Snippets); errors.Is(err, ErrWorktreeProjectMismatch) {
 				c.JSON(http.StatusConflict, gin.H{"ok": false, "error": ErrWorktreeProjectMismatch.Error(), "code": "worktree_project_mismatch", "fileModified": false})
 				return
 			}
@@ -1448,10 +1455,19 @@ func NewServer(svc *Service) http.Handler {
 				}
 				var catalog []ContextSnippet
 				var warnings []string
-				if needsRemote {
+				if wtLocalOnly {
+					for _, k := range desiredKeys {
+						src, _, ok := strings.Cut(k, ":")
+						if !ok || src != "taste" {
+							c.JSON(http.StatusConflict, gin.H{"ok": false, "error": ErrWorktreeProjectMismatch.Error(), "code": "worktree_project_mismatch", "fileModified": false})
+							return
+						}
+					}
+					catalog, warnings = svc.aggregateKBWithScope(c.Request.Context(), "", "", true)
+				} else if needsRemote {
 					catalog, warnings = svc.aggregateKB(c.Request.Context(), pid, "")
 				} else {
-					catalog, warnings = svc.localKBSnippets("")
+					catalog, warnings = svc.localKBSnippetsForProject(pid, "", false)
 				}
 				catalogByKey := make(map[string]ContextSnippet, len(catalog))
 				nonExecutableByKey := make(map[string]ContextSnippet)

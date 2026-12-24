@@ -367,6 +367,18 @@ func selectManagedWorktreeCandidate(ctx context.Context, topic domain.CollabTopi
 	return WorktreeStatus{}, fmt.Errorf("仓库 %s 存在 %d 个候选团队工作区，无法自动判断本次执行位置，请明确指定工作区、基线分支或提交后重试", repoLabel, len(candidates))
 }
 
+func hasExistingLocalOnlyWorktree(ctx context.Context, wm *WorktreeManager) bool {
+	if wm == nil {
+		return false
+	}
+	for _, wt := range wm.List(ctx, nil) {
+		if wt.Exists && wt.LocalOnly {
+			return true
+		}
+	}
+	return false
+}
+
 func (svc *Service) resolveLoop(ctx context.Context, id string, r loopRequest) (CollabLoopState, error) {
 	devID, _ := svc.DeviceIdentity()
 	s := CollabLoopState{TopicID: id, RequestID: r.RequestID, DeviceID: devID, CommandID: r.CommandID, Round: r.Round, ContextVersion: r.ContextVersion, DecisionRevision: r.DecisionRevision, HasDecisionRevision: r.HasDecisionRevision, LinkedIssueID: r.LinkedIssueID, TopicTitle: strings.TrimSpace(r.TopicTitle), ProjectID: strings.TrimSpace(r.ProjectID), ProjectName: strings.TrimSpace(r.ProjectName), RepositoryID: strings.TrimSpace(r.RepositoryID), RuleRefs: r.RuleRefs, RulesMarkdown: r.RulesMarkdown, HasRules: r.HasRules, ExpectedFiles: slices.Clone(r.ExpectedFiles), OnlyExts: slices.Clone(r.OnlyExts), ForbiddenFiles: slices.Clone(r.ForbiddenFiles), ForbiddenExts: slices.Clone(r.ForbiddenExts), HasExpectedFiles: r.HasExpectedFiles, WorkspacePath: strings.TrimSpace(r.WorkspacePath), WorktreeID: r.WorktreeID, Tool: r.Tool, ThreadID: r.ThreadID, GoalPrompt: r.GoalPrompt, BaseGoalPrompt: r.BasePromptMarkdown, VerifyCmd: r.VerifyCmd, RequireHumanAcceptance: r.RequireHumanAcceptance, MaxAttempts: r.MaxAttempts, MaxDurationSec: r.MaxDurationSec}
@@ -557,7 +569,11 @@ func (svc *Service) resolveLoop(ctx context.Context, id string, r loopRequest) (
 				}
 			}
 			if s.WorkspacePath == "" {
-				return s, fmt.Errorf("未找到目标仓库 %s 对应的本机工作区或仓库路径，已中止以避免误入同项目其他仓库", targetRepoID)
+				msg := fmt.Sprintf("未找到目标仓库 %s 对应的本机工作区或仓库路径，已中止以避免误入同项目其他仓库", targetRepoID)
+				if hasExistingLocalOnlyWorktree(ctx, svc.Worktrees) {
+					msg += "（检测到本机仅有纯本地工作区，团队派发不会自动写入纯本地工作区；请为该项目关联本机仓库目录或新建关联项目的团队工作区）"
+				}
+				return s, errors.New(msg)
 			}
 		} else {
 			if d.Topic.ProjectID != "" {
@@ -592,7 +608,11 @@ func (svc *Service) resolveLoop(ctx context.Context, id string, r loopRequest) (
 				s.WorkspacePath = matchLocalGitRepo(probe, discoverLocalGitRepos(defaultWorkspaceScanRoots()))
 			}
 			if s.WorkspacePath == "" {
-				return s, errors.New("缺少本机工作区路径，请指定 workspacePath、有效 worktreeId 或配置项目仓库路径")
+				msg := "缺少本机工作区路径，请指定 workspacePath、有效 worktreeId 或配置项目仓库路径"
+				if hasExistingLocalOnlyWorktree(ctx, svc.Worktrees) {
+					msg += "（检测到本机仅有纯本地工作区，团队派发不会自动写入纯本地工作区；请为该项目关联本机仓库目录或新建关联项目的团队工作区）"
+				}
+				return s, errors.New(msg)
 			}
 		}
 	}
