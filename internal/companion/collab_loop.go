@@ -2004,9 +2004,91 @@ func loopCommandWithStdin(ctx context.Context, dir, stdinText, bin string, args 
 	return strings.TrimSpace(string(out)), err
 }
 
-var reviewFinding = regexp.MustCompile(`(?i)\[P[0-3]\]|^FAIL\b`)
+var reviewFinding = regexp.MustCompile(`(?im)\[P[0-3]\]|^(?:\s*[-*•]\s*)?(?:FAIL|REJECT(?:ED)?|REQUEST[ _]CHANGES)\b|\bpatch\s+is\s+incorrect\b|\b(?:found|identified|detected)\s+[1-9]\d*\s+(?:(?:actionable|blocking|critical|high[- ]severity|security)\s+){0,2}(?:issues?|findings?|bugs?|defects?|problems?|regressions?|vulnerabilities)\b`)
 
-var reviewPass = regexp.MustCompile(`(?i)^(pass(ed)?|ok)\b|no (actionable |blocking |significant )?(issues|findings|bugs|problems)|did(n.t| not) (find|identify) any|未发现|没有发现|审查通过`)
+var reviewNoChangesToReview = regexp.MustCompile(`(?i)\bworking\s+tree\s+is\s+clean\b|\bnothing\s+to\s+review\b|\bno\s+(?:staged,?\s*unstaged,?\s*(?:or|and)\s*untracked\s+)?changes\s+to\s+review\b|\bthere\s+are\s+no\s+[^.\n]{0,60}changes\s+to\s+review\b|工作区(?:干净|无改动|没有任何改动)|无可审查(?:的)?(?:改动|变更)|没有可审查的(?:改动|变更)`)
+
+var reviewUncertaintyOrCaveat = regexp.MustCompile(`(?i)` +
+	`\b(?:unable|could\s+not|couldn't|cannot|can't|failed)\s+to\s+(?:review|inspect|verify|confirm|assess|determine|validate|evaluate|check)\b` +
+	`|\b(?:did\s+not|didn't)\s+(?:review|inspect|verify|check)\b` +
+	`|\b(?:unclear|uncertain|ambiguous|inconclusive|not\s+enough\s+context|insufficient\s+context|cannot\s+be\s+sure|cannot\s+guarantee|hard\s+to\s+tell)\b` +
+	`|\b(?:needs?|requires?)\s+(?:manual|human|further)\s+(?:review|verification|confirmation|inspection|check|attention)\b` +
+	`|\b(?:verify\s+manually|verify\s+whether|please\s+confirm|manual\s+verification\s+recommended)\b` +
+	`|\b(?:however|except|nonetheless|nevertheless)\b` +
+	`|\bbut\b[^.\n]{0,120}\b(?:may|might|could|should|need|needs|missing|lacks?|fail|fails|failing|break|breaks|broken|risk|risks|risky|issue|issues|bug|bugs|problem|problems|concern|concerns|warning|unclear|uncertain|unsafe|wrong|incorrect|invalid|unexpected|unintended|untested|unverified|leak|leaks|secret|secrets|credential|credentials)\b` +
+	`|无法(?:审查|检查|确认|验证|判断|评估)|未能(?:审查|检查|验证)|不能(?:确认|保证|判断)|不确定|存疑|待(?:人工)?(?:确认|核实|核查|复核)|需(?:要)?(?:人工|手动|进一步)(?:确认|核查|验证|审查)|结论不明确|上下文不足` +
+	`|(?:(?:但是|不过|然而|除了|警告|注意：)|(?:[，,；;。\n]|^)\s*但)[^。\n]{0,80}(?:风险|隐患|问题|缺陷|错误|漏洞|回归|失败|异常|缺失|缺少|不确定|无法|需要|建议修复|可能|越权|泄露|未验证|未测试)`)
+
+var reviewCodeSpanOrPath = regexp.MustCompile("`[^`]*`|(?:[A-Za-z0-9._-]+/)+[A-Za-z0-9._-]+|\\b[A-Za-z0-9-]+(?:_[A-Za-z0-9-]+)+\\b|\\b[A-Za-z0-9_-]+\\.(?:go|ts|tsx|js|jsx|py|rs|java|rb|php|sh|md|txt|json|ya?ml|toml|sql|css|html|env|bak)\\b")
+
+var reviewRiskTermEN = regexp.MustCompile(`(?i)` +
+	`\b(?:regressions?|vulnerabilities|vulnerability|bugs?|defects?|risks?|risky|concerns?|warnings?|caveats?|unsafe|suspicious|unintended|unintentional|accidental|accidentally|broken|breaks|failing|corrupts?)\b` +
+	`|\b(?:race\s+condition|data\s+loss|memory\s+leak|null\s+pointer|nil\s+pointer|sql\s+injection|infinite\s+loop|deadlock)\b` +
+	`|\b(?:security\s+(?:risk|issue|flaw|problem|concern|bug|vulnerability|hole)|(?:credential|secret|token)\s+leaks?|hardcoded\s+(?:secrets?|passwords?|credentials?|tokens?|api\s*keys?))\b` +
+	`|\b(?:high|medium|critical|potential|possible|significant|serious|severe|major|blocking|actionable|remaining|residual|unresolved)\s+(?:risks?|issues?|problems?|concerns?|findings?|bugs?|defects?|regressions?|errors?|failures?|vulnerabilities)\b` +
+	`|\bmissing\s+(?:check|validation|auth|authentication|authorization|guard|error\s+handling|null\s+check|nil\s+check|lock|test|tests|file|files)\b`)
+
+var reviewRiskTermZH = regexp.MustCompile(`(?:安全风险|安全隐患|安全漏洞|漏洞|越权风险|注入风险|数据丢失|竞态条件|死锁|内存泄漏|硬编码(?:密钥|密码|凭据)|功能回归|回归风险|回归问题|待修复项|潜在风险|潜在问题|潜在缺陷|明显风险|明显缺陷|严重问题|阻塞问题|阻塞项|不安全|存在风险|存在隐患|存在问题|存在缺陷|存在错误|风险较高|仍有风险|有风险|有隐患|需修复|建议修复)`)
+
+var reviewClauseResetEN = regexp.MustCompile(`(?i)(?:[.;:!?\n]|\b(?:found|detected|identified|observed|seen|reported|introduced)\s*,|,\s*(?:and|while|whereas|only|just|with|containing|introducing|causing|exposing|leaving|missing|it|this|there|the|a|an|which)\b|\b(?:and|while|whereas)\s+(?:(?:it|this|there)\s+)?(?:is|are|was|were|has|have|had|introduces?|causes?|creates?|leaves?|contains?|exposes?|allows?|breaks?|fails?|may|might|could|would|should)\b)`)
+
+var reviewLocalNegationEN = regexp.MustCompile(`(?i)\b(?:no|not|without|zero|neither|nor|never|none|free\s+of|didn't|did\s+not|doesn't|does\s+not|don't|do\s+not|won't|will\s+not)\b`)
+
+var reviewClauseResetZH = regexp.MustCompile(`[。；：！？\n，,;:]`)
+
+var reviewLocalNegationZH = regexp.MustCompile(`(?:未|无|没有|没|不|非|零)`)
+
+var reviewPass = regexp.MustCompile(`(?i)` +
+	`^(?:pass(?:ed)?|ok|lgtm)\b` +
+	`|\b(?:no|zero)\s+(?:(?:apparent|obvious|actionable|blocking|significant|material|critical|major|minor|functional|behavioral|behavioural|runtime|code|security|review)\s+){0,3}(?:issues?|findings?|bugs?|problems?|defects?|errors?|regressions?|vulnerabilities|concerns?|risks?)\b` +
+	`|\b(?:did(?:n't| not)|does(?:n't| not)|do(?:n't| not))\s+(?:find|identify|detect|spot|see|observe|introduce)\s+(?:any\s+)?(?:(?:apparent|obvious|actionable|blocking|significant|functional|security)\s+){0,2}(?:issues?|findings?|bugs?|problems?|defects?|errors?|regressions?|vulnerabilities|concerns?|risks?)\b` +
+	`|\bdid(?:n.t| not)\s+(?:find|identify)\s+any\b` +
+	`|\bwithout\s+(?:any\s+)?(?:(?:apparent|obvious|functional|blocking|significant|security)\s+){0,2}(?:issues?|findings?|bugs?|problems?|defects?|errors?|regressions?|vulnerabilities|concerns?|risks?)\b` +
+	`|\b(?:patch\s+is\s+correct|looks\s+good(?:\s+to\s+me)?|changes?\s+look\s+good|nothing\s+to\s+flag)\b` +
+	`|(?:未发现|没有发现|无明显(?:问题|风险|缺陷|隐患|功能回归|回归)|未引入(?:明显的?|潜在的?)?(?:问题|风险|缺陷|隐患|功能回归|回归)|审查通过)`)
+
+func hasUnnegatedReviewRisk(review string) bool {
+	prose := reviewCodeSpanOrPath.ReplaceAllString(review, " ")
+	for _, loc := range reviewRiskTermEN.FindAllStringIndex(prose, -1) {
+		prefix := prose[:loc[0]]
+		if resets := reviewClauseResetEN.FindAllStringIndex(prefix, -1); len(resets) > 0 {
+			prefix = prefix[resets[len(resets)-1][1]:]
+		}
+		if !reviewLocalNegationEN.MatchString(prefix) {
+			return true
+		}
+	}
+	for _, loc := range reviewRiskTermZH.FindAllStringIndex(prose, -1) {
+		prefix := prose[:loc[0]]
+		if resets := reviewClauseResetZH.FindAllStringIndex(prefix, -1); len(resets) > 0 {
+			prefix = prefix[resets[len(resets)-1][1]:]
+		}
+		if !reviewLocalNegationZH.MatchString(prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func evaluateAutoReview(review string) error {
+	trimmed := strings.TrimSpace(review)
+	if trimmed == "" {
+		return fmt.Errorf("%w：自动审查结论不明确", errLoopDecision)
+	}
+	if requiresDecision.MatchString(trimmed) {
+		return errLoopDecision
+	}
+	if reviewFinding.MatchString(trimmed) {
+		return errors.New("自动审查发现待修复项")
+	}
+	if reviewNoChangesToReview.MatchString(trimmed) || reviewUncertaintyOrCaveat.MatchString(trimmed) || hasUnnegatedReviewRisk(trimmed) {
+		return fmt.Errorf("%w：自动审查结论不明确", errLoopDecision)
+	}
+	if !reviewPass.MatchString(trimmed) {
+		return fmt.Errorf("%w：自动审查结论不明确", errLoopDecision)
+	}
+	return nil
+}
 
 func verifyLoop(ctx context.Context, s CollabLoopState) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 180*time.Second)
@@ -2021,14 +2103,8 @@ func verifyLoop(ctx context.Context, s CollabLoopState) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if requiresDecision.MatchString(review) {
-		return review, errLoopDecision
-	}
-	if reviewFinding.MatchString(review) {
-		return review, errors.New("自动审查发现待修复项")
-	}
-	if !reviewPass.MatchString(review) {
-		return review, fmt.Errorf("%w：自动审查结论不明确", errLoopDecision)
+	if err := evaluateAutoReview(review); err != nil {
+		return review, err
 	}
 	return review, nil
 }
