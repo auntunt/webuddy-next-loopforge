@@ -42,6 +42,8 @@ type GitKBPublishRequest struct {
 	Content      string   `json:"content"`
 	Summary      string   `json:"summary"`
 	Tags         []string `json:"tags"`
+	ProjectID    string   `json:"projectId,omitempty"`
+	Scope        string   `json:"scope,omitempty"` // "project" | "org"
 	Commit       bool     `json:"commit"`
 	CreateBranch bool     `json:"createBranch"`
 	Push         bool     `json:"push"`
@@ -54,6 +56,8 @@ type GitKBPublishResult struct {
 	CommitSHA      string `json:"commitSha"`
 	Pushed         bool   `json:"pushed"`
 	FallbackBranch bool   `json:"fallbackBranch,omitempty"`
+	ProjectID      string `json:"projectId,omitempty"`
+	Scope          string `json:"scope,omitempty"`
 }
 
 type gitKBMetadata struct {
@@ -61,7 +65,20 @@ type gitKBMetadata struct {
 	Category  string `yaml:"category"`
 	Summary   string `yaml:"summary"`
 	Tags      any    `yaml:"tags"`
+	ProjectID string `yaml:"projectId,omitempty"`
+	Scope     string `yaml:"scope,omitempty"`
 	UpdatedAt string `yaml:"updatedAt,omitempty"`
+}
+
+func normalizeGitKBScope(scope, projectID string) string {
+	s := strings.ToLower(strings.TrimSpace(scope))
+	if s == "project" || s == "org" {
+		return s
+	}
+	if strings.TrimSpace(projectID) != "" {
+		return "project"
+	}
+	return "org"
 }
 
 func (s GitKBStore) List(query string) ([]ContextSnippet, error) {
@@ -170,7 +187,19 @@ func (s GitKBStore) listLocked(query string) ([]ContextSnippet, []string, error)
 				}
 			}
 		}
-		sn := ContextSnippet{ID: "git_kb:" + rel, Source: "git_kb", Title: firstNonEmptyStr(title, fallback), Category: firstNonEmptyStr(meta.Category, category), Summary: meta.Summary, Tags: tags, Content: strings.TrimSpace(content)}
+		srcPID := strings.TrimSpace(meta.ProjectID)
+		scope := normalizeGitKBScope(meta.Scope, srcPID)
+		sn := ContextSnippet{
+			ID:              "git_kb:" + rel,
+			Source:          "git_kb",
+			Title:           firstNonEmptyStr(title, fallback),
+			Category:        firstNonEmptyStr(meta.Category, category),
+			Summary:         meta.Summary,
+			Tags:            tags,
+			Content:         strings.TrimSpace(content),
+			Scope:           scope,
+			SourceProjectID: srcPID,
+		}
 		if textmatch.Score(query, sn.Title, sn.Summary, sn.Category, strings.Join(sn.Tags, " "), sn.Content) > 0 {
 			snippets = append(snippets, sn)
 		}
@@ -289,6 +318,15 @@ func (s GitKBStore) Publish(ctx context.Context, req GitKBPublishRequest) (*GitK
 	if strings.TrimSpace(req.Title) == "" || strings.TrimSpace(req.Content) == "" {
 		return nil, errors.New("title and content are required")
 	}
+	projectID := strings.TrimSpace(req.ProjectID)
+	rawScope := strings.ToLower(strings.TrimSpace(req.Scope))
+	if rawScope != "" && rawScope != "project" && rawScope != "org" {
+		return nil, errors.New("scope must be project or org")
+	}
+	scope := normalizeGitKBScope(rawScope, projectID)
+	if scope == "project" && projectID == "" {
+		return nil, errors.New("projectId is required when scope is project")
+	}
 	normalizeConfig(&s.cfg)
 	root, err := filepath.Abs(s.cfg.GitKBLocalPath)
 	if err != nil {
@@ -320,12 +358,23 @@ func (s GitKBStore) Publish(ctx context.Context, req GitKBPublishRequest) (*GitK
 	}
 	skipWrite, skipCommit := false, false
 	if raw, err := os.ReadFile(path); err == nil {
-		_, body, hasFront := strings.Cut(string(raw), "\n---\n")
-		if !hasFront {
-			body = string(raw)
+		rawStr := strings.ReplaceAll(string(raw), "\r\n", "\n")
+		existingMeta := gitKBMetadata{}
+		body := rawStr
+		lines := strings.Split(rawStr, "\n")
+		if len(lines) > 0 && strings.TrimSpace(lines[0]) == "---" {
+			for i := 1; i < len(lines); i++ {
+				if strings.TrimSpace(lines[i]) == "---" {
+					_ = yaml.Unmarshal([]byte(strings.Join(lines[1:i], "\n")), &existingMeta)
+					body = strings.Join(lines[i+1:], "\n")
+					break
+				}
+			}
 		}
-		if strings.TrimSpace(body) == strings.TrimSpace("# "+title+"\n\n"+content) {
-			res := &GitKBPublishResult{FilePath: path, RelativePath: rel, Deduplicated: true}
+		existingScope := normalizeGitKBScope(existingMeta.Scope, existingMeta.ProjectID)
+		sameScope := existingScope == scope && strings.EqualFold(strings.TrimSpace(existingMeta.ProjectID), projectID)
+		if sameScope && strings.TrimSpace(body) == strings.TrimSpace("# "+title+"\n\n"+content) {
+			res := &GitKBPublishResult{FilePath: path, RelativePath: rel, Deduplicated: true, ProjectID: projectID, Scope: scope}
 			if _, err := os.Stat(filepath.Join(root, ".git")); err != nil {
 				return res, nil
 			}
@@ -355,7 +404,7 @@ func (s GitKBStore) Publish(ctx context.Context, req GitKBPublishRequest) (*GitK
 		for i, tag := range req.Tags {
 			tags[i] = redactSecrets(tag)
 		}
-		front, err := yaml.Marshal(gitKBMetadata{Title: title, Category: category, Summary: summary, Tags: tags, UpdatedAt: time.Now().UTC().Format(time.RFC3339Nano)})
+		front, err := yaml.Marshal(gitKBMetadata{Title: title, Category: category, Summary: summary, Tags: tags, ProjectID: projectID, Scope: scope, UpdatedAt: time.Now().UTC().Format(time.RFC3339Nano)})
 		if err != nil {
 			return nil, err
 		}
@@ -363,7 +412,7 @@ func (s GitKBStore) Publish(ctx context.Context, req GitKBPublishRequest) (*GitK
 			return nil, err
 		}
 	}
-	res := &GitKBPublishResult{FilePath: path, RelativePath: rel, Deduplicated: skipWrite}
+	res := &GitKBPublishResult{FilePath: path, RelativePath: rel, Deduplicated: skipWrite, ProjectID: projectID, Scope: scope}
 	if _, err := os.Stat(filepath.Join(root, ".git")); err == nil {
 		if req.Commit {
 			if !skipCommit {

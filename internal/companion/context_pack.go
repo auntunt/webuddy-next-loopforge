@@ -168,7 +168,7 @@ type ContextSelectionError struct {
 
 func (e *ContextSelectionError) Error() string { return e.Message }
 
-func resolveContextTarget(wtMgr *WorktreeManager, ptyMgr *PTYManager, req MaterializeContextRequest) (wtPath, wtProjectID string, sess *PTYSession, err error) {
+func resolveContextTarget(wtMgr *WorktreeManager, ptyMgr *PTYManager, req MaterializeContextRequest) (wtPath, wtProjectID string, wtLocalOnly bool, sess *PTYSession, err error) {
 	suppliedPath := strings.TrimSpace(req.WorktreePath)
 	wtPath = suppliedPath
 	resolved := false
@@ -176,18 +176,24 @@ func resolveContextTarget(wtMgr *WorktreeManager, ptyMgr *PTYManager, req Materi
 		if wt, ok := wtMgr.Get(req.WorktreeID); ok {
 			wtPath = wt.Path
 			wtProjectID = strings.TrimSpace(wt.ProjectID)
+			wtLocalOnly = wt.LocalOnly
 			resolved = true
+		}
+	} else if suppliedPath != "" && wtMgr != nil {
+		if wt, ok := wtMgr.Get(suppliedPath); ok && canonicalPath(wt.Path) == canonicalPath(suppliedPath) {
+			wtProjectID = strings.TrimSpace(wt.ProjectID)
+			wtLocalOnly = wt.LocalOnly
 		}
 	}
 	sid := strings.TrimSpace(req.InjectSessionID)
 	if sid != "" {
 		if ptyMgr == nil {
-			return "", "", nil, errors.New("PTY manager unavailable")
+			return "", "", false, nil, errors.New("PTY manager unavailable")
 		}
 		var ok bool
 		sess, ok = ptyMgr.Get(sid)
 		if !ok {
-			return "", "", nil, fmt.Errorf("target PTY session %q not found", sid)
+			return "", "", false, nil, fmt.Errorf("target PTY session %q not found", sid)
 		}
 		session := sess.Summary()
 		sessionPath := filepath.Clean(session.WorktreePath)
@@ -196,19 +202,51 @@ func resolveContextTarget(wtMgr *WorktreeManager, ptyMgr *PTYManager, req Materi
 		if idMismatch ||
 			(suppliedPath != "" && filepath.Clean(suppliedPath) != sessionPath) ||
 			(wtPath != "" && filepath.Clean(wtPath) != sessionPath) {
-			return "", "", nil, ErrSessionWorktreeMismatch
+			return "", "", false, nil, ErrSessionWorktreeMismatch
 		}
 		if session.State == "exited" {
-			return "", "", nil, errors.New("target PTY session has exited")
+			return "", "", false, nil, errors.New("target PTY session has exited")
 		}
 	}
 	if wtPath == "" {
-		return "", "", nil, errors.New("worktreeId or worktreePath is required")
+		return "", "", false, nil, errors.New("worktreeId or worktreePath is required")
 	}
 	if info, statErr := os.Stat(wtPath); statErr != nil || !info.IsDir() {
-		return "", "", nil, fmt.Errorf("worktree directory not found: %s", wtPath)
+		return "", "", false, nil, fmt.Errorf("worktree directory not found: %s", wtPath)
 	}
-	return wtPath, wtProjectID, sess, nil
+	return wtPath, wtProjectID, wtLocalOnly, sess, nil
+}
+
+func validateContextTargetProjectScope(reqPID, wtProjectID string, wtLocalOnly, clear bool, snippets []ContextSnippet) error {
+	reqPID = strings.TrimSpace(reqPID)
+	wtProjectID = strings.TrimSpace(wtProjectID)
+	if wtLocalOnly && reqPID != "" {
+		return ErrWorktreeProjectMismatch
+	}
+	if reqPID != "" && wtProjectID != "" && !strings.EqualFold(reqPID, wtProjectID) {
+		return ErrWorktreeProjectMismatch
+	}
+	if clear {
+		return nil
+	}
+	targetPID := firstNonEmptyStr(wtProjectID, reqPID)
+	for _, sn := range snippets {
+		src := strings.ToLower(strings.TrimSpace(sn.Source))
+		srcPID := strings.TrimSpace(sn.SourceProjectID)
+		scope := strings.ToLower(strings.TrimSpace(sn.Scope))
+		if wtLocalOnly {
+			if srcPID != "" || (src != "" && src != "taste") {
+				return ErrWorktreeProjectMismatch
+			}
+			continue
+		}
+		if srcPID != "" && scope != "org" {
+			if targetPID == "" || !strings.EqualFold(srcPID, targetPID) {
+				return ErrWorktreeProjectMismatch
+			}
+		}
+	}
+	return nil
 }
 
 func shortContextSHA256(s string) string {
@@ -658,19 +696,28 @@ func EvaluateWorktreeContextForLaunch(ctx context.Context, svc *Service, wtPath,
 		}
 	}
 
+	wtLocalOnly := false
+	if svc != nil && svc.Worktrees != nil {
+		if wt, ok := svc.Worktrees.Get(wtPath); ok && canonicalPath(wt.Path) == canonicalPath(wtPath) {
+			wtLocalOnly = wt.LocalOnly
+		}
+	}
+
 	var catalog []ContextSnippet
 	var warnings []string
 	if svc != nil {
-		if needsRemote {
+		if wtLocalOnly {
+			catalog, warnings = svc.aggregateKBWithScope(ctx, "", "", true)
+		} else if needsRemote {
 			catalog, warnings = svc.aggregateKB(ctx, pid, "")
 		} else {
-			catalog, warnings = svc.localKBSnippets("")
+			catalog, warnings = svc.localKBSnippetsForProject(pid, "", false)
 		}
 	} else if needsRemote {
 		warnings = []string{"shared_kb: unavailable", "project_kb: unavailable", "rules: unavailable"}
 	}
 
-	st := checkWorktreeContextStale(wtPath, pid != "", catalog, warnings)
+	st := checkWorktreeContextStale(wtPath, pid != "" && !wtLocalOnly, catalog, warnings)
 	if st.SafeToAutoReference {
 		return st, ""
 	}
@@ -973,12 +1020,12 @@ func reconcileContextForPreserveAndReplace(existing, newInner, prevInner string)
 // ignores .webuddy/ in .git/info/exclude so git status stays clean, protects existing
 // manual edits, and optionally sends a short ~30-token activation pointer into a running PTY session.
 func MaterializeContext(ctx context.Context, wtMgr *WorktreeManager, ptyMgr *PTYManager, req MaterializeContextRequest) (*MaterializeContextResult, error) {
-	wtPath, wtProjectID, sess, err := resolveContextTarget(wtMgr, ptyMgr, req)
+	wtPath, wtProjectID, wtLocalOnly, sess, err := resolveContextTarget(wtMgr, ptyMgr, req)
 	if err != nil {
 		return nil, err
 	}
-	if pid := strings.TrimSpace(req.ProjectID); pid != "" && wtProjectID != "" && pid != wtProjectID {
-		return nil, ErrWorktreeProjectMismatch
+	if err := validateContextTargetProjectScope(req.ProjectID, wtProjectID, wtLocalOnly, req.Clear, req.Snippets); err != nil {
+		return nil, err
 	}
 
 	mode := strings.TrimSpace(req.Mode)

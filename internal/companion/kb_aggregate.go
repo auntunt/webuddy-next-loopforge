@@ -10,15 +10,44 @@ import (
 	"agentflow/internal/textmatch"
 )
 
-func (s *Service) localKBParts(q string) (gitItems, taste []ContextSnippet, localWarnings []string) {
-	gitItems, localWarnings, err := (GitKBStore{cfg: s.Config()}).list(q)
-	if err != nil {
-		localWarnings = append(localWarnings, "git_kb: "+redactSecrets(err.Error()))
+func isGitKBSnippetInProjectScope(sn ContextSnippet, pid string) bool {
+	scope := strings.ToLower(strings.TrimSpace(sn.Scope))
+	srcPID := strings.TrimSpace(sn.SourceProjectID)
+	pid = strings.TrimSpace(pid)
+	if scope == "project" || (srcPID != "" && scope != "org") {
+		return pid != "" && strings.EqualFold(srcPID, pid)
 	}
+	// Legacy unscoped git_kb files or explicit org-scoped items remain visible for team worktrees.
+	return true
+}
+
+func (s *Service) localTasteSnippets(q string) []ContextSnippet {
+	var taste []ContextSnippet
 	saved, _ := LoadTasteStore()
 	for _, a := range saved {
 		if (a.Status == "approved" || a.Status == "published") && textmatch.Score(q, a.Title, a.Dimension, a.SourceTool, a.Rule) > 0 {
 			taste = append(taste, ContextSnippet{ID: a.ID, Source: "taste", Category: a.Dimension, Title: a.Title, Summary: a.SourceTool, Content: a.Rule, Tags: []string{a.Dimension, a.SourceTool}})
+		}
+	}
+	return taste
+}
+
+func (s *Service) localKBParts(q string) (gitItems, taste []ContextSnippet, localWarnings []string) {
+	return s.localKBPartsForProject("", q, false)
+}
+
+func (s *Service) localKBPartsForProject(pid, q string, localOnly bool) (gitItems, taste []ContextSnippet, localWarnings []string) {
+	taste = s.localTasteSnippets(q)
+	if localOnly {
+		return nil, taste, nil
+	}
+	rawGitItems, localWarnings, err := (GitKBStore{cfg: s.Config()}).list(q)
+	if err != nil {
+		localWarnings = append(localWarnings, "git_kb: "+redactSecrets(err.Error()))
+	}
+	for _, sn := range rawGitItems {
+		if isGitKBSnippetInProjectScope(sn, pid) {
+			gitItems = append(gitItems, sn)
 		}
 	}
 	return gitItems, taste, localWarnings
@@ -46,11 +75,22 @@ func mergeKBGroups(groups ...[]ContextSnippet) []ContextSnippet {
 
 // localKBSnippets loads only local git_kb and approved taste snippets without network roundtrips.
 func (s *Service) localKBSnippets(q string) ([]ContextSnippet, []string) {
-	gitItems, taste, localWarnings := s.localKBParts(q)
+	return s.localKBSnippetsForProject("", q, false)
+}
+
+func (s *Service) localKBSnippetsForProject(pid, q string, localOnly bool) ([]ContextSnippet, []string) {
+	gitItems, taste, localWarnings := s.localKBPartsForProject(pid, q, localOnly)
 	return mergeKBGroups(gitItems, taste), localWarnings
 }
 
 func (s *Service) aggregateKB(ctx context.Context, pid, q string) ([]ContextSnippet, []string) {
+	return s.aggregateKBWithScope(ctx, pid, q, false)
+}
+
+func (s *Service) aggregateKBWithScope(ctx context.Context, pid, q string, localOnly bool) ([]ContextSnippet, []string) {
+	if localOnly {
+		return s.localKBSnippetsForProject("", q, true)
+	}
 	client := s.API()
 	var wg sync.WaitGroup
 	var mu sync.Mutex
@@ -105,7 +145,7 @@ func (s *Service) aggregateKB(ctx context.Context, pid, q string) ([]ContextSnip
 		}
 		return items, err
 	})
-	gitItems, taste, localWarnings := s.localKBParts(q)
+	gitItems, taste, localWarnings := s.localKBPartsForProject(pid, q, false)
 	wg.Wait()
 	// Merge in priority order regardless of network completion order.
 	snippets := mergeKBGroups(gitItems, groups["rules"], groups["project_kb"], groups["shared_kb"], taste)
