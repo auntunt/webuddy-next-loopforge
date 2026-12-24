@@ -1210,6 +1210,94 @@ func LooksLikeNoChangesOutput(text string) bool {
 	return noChangesOutputRe.MatchString(strings.TrimSpace(text))
 }
 
+// StripCollabPromptBoilerplate removes system-generated wrapper headings and
+// boilerplate sections added by buildFrozenContext / BuildCollabDropBundle so
+// goal classification only inspects user-authored requirements and decisions.
+func StripCollabPromptBoilerplate(text string) string {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return ""
+	}
+	if !strings.Contains(trimmed, "# 协作议题：") &&
+		!strings.Contains(trimmed, "## 冻结上下文快照") &&
+		!strings.Contains(trimmed, "## 文档正文") &&
+		!strings.Contains(trimmed, "## 交付要求") &&
+		!strings.Contains(trimmed, "## 系统性排查与防漂移要求") {
+		return trimmed
+	}
+
+	const (
+		secKeep = iota
+		secDrop
+		secDeliveryBoilerplate
+		secAuditBoilerplate
+	)
+	mode := secKeep
+	var out []string
+	for _, rawLine := range strings.Split(trimmed, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if strings.HasPrefix(line, "# 协作议题：") {
+			if title := strings.TrimSpace(strings.TrimPrefix(line, "# 协作议题：")); title != "" {
+				out = append(out, title)
+			}
+			mode = secKeep
+			continue
+		}
+		if strings.HasPrefix(line, "## ") {
+			switch {
+			case strings.HasPrefix(line, "## 冻结上下文快照"),
+				strings.HasPrefix(line, "## 本次生效的已批准规则"),
+				strings.HasPrefix(line, "## 规则冲突提醒"),
+				strings.HasPrefix(line, "## 记忆与规则优先级"),
+				strings.HasPrefix(line, "## 议题元数据"),
+				strings.HasPrefix(line, "## 源头素材"),
+				strings.HasPrefix(line, "## 系统性排查与防漂移要求"):
+				mode = secDrop
+				continue
+			case line == "## 交付要求":
+				mode = secDeliveryBoilerplate
+				continue
+			case strings.HasPrefix(line, "## 待处理审计项与人工批注"):
+				mode = secAuditBoilerplate
+				continue
+			case strings.HasPrefix(line, "## 文档正文"),
+				strings.HasPrefix(line, "## 验收条件"),
+				strings.HasPrefix(line, "## 最新正式决议"),
+				strings.HasPrefix(line, "## 未解决意见与修改要求"),
+				strings.HasPrefix(line, "## 本次任务已确认的业务答复"),
+				strings.HasPrefix(line, "## 交办补充任务要求"),
+				strings.HasPrefix(line, "## 本次追加指示"),
+				strings.HasPrefix(line, "## 本轮生效交付目标"):
+				mode = secKeep
+				continue
+			default:
+				mode = secKeep
+				out = append(out, rawLine)
+				continue
+			}
+		}
+		switch mode {
+		case secDrop:
+			continue
+		case secDeliveryBoilerplate:
+			if line == "" ||
+				line == "完成后请将实际改动文件、测试/验证证据及未决问题回写到同一议题。" ||
+				line == "完成后请将文字报告/核验结论及未决问题直接输出返回（只读/咨询任务无需修改文件）。" {
+				continue
+			}
+			out = append(out, rawLine)
+		case secAuditBoilerplate:
+			if line == "" || line == "已划掉项明确排除，不得重新加入本次任务。" {
+				continue
+			}
+			out = append(out, rawLine)
+		default:
+			out = append(out, rawLine)
+		}
+	}
+	return strings.TrimSpace(strings.Join(out, "\n"))
+}
+
 func stripNegatedMutationPhrases(text string) string {
 	return negatedMutateClauseRe.ReplaceAllString(text, " ")
 }
@@ -1232,7 +1320,7 @@ func IsConsultationGoal(text string, expectedFiles []string) bool {
 	if len(expectedFiles) > 0 {
 		return false
 	}
-	trimmed := strings.TrimSpace(text)
+	trimmed := StripCollabPromptBoilerplate(text)
 	if trimmed == "" || !consultCueRe.MatchString(trimmed) {
 		return false
 	}
@@ -1249,7 +1337,7 @@ func IsReadOnlyReportGoal(text string, expectedFiles []string) bool {
 	if len(expectedFiles) > 0 {
 		return false
 	}
-	trimmed := strings.TrimSpace(text)
+	trimmed := StripCollabPromptBoilerplate(text)
 	if trimmed == "" {
 		return false
 	}

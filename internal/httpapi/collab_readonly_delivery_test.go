@@ -65,15 +65,25 @@ func TestReadOnlyReportTextAnswerParityWithNormalCodeGate(t *testing.T) {
 		return out
 	}
 
-	// 1. WTS-2 read-only report topic with negated "不要修改文件" + substantive report mentioning
-	//    "working tree is clean" / "未作任何修改" MUST deliver as text_answer and pass acceptance.
-	wts2Doc := "WTS-2：这是隔离只读验证，仅在当前关联的 Webuddy-team-sim-20261224-0618 worktree 中执行。请报告工作区绝对路径、Git 当前分支和 HEAD 短提交，列出根目录文件名，并摘要 README 前几段。不要读取 .env、密钥或个人数据；不要修改文件、运行服务、提交、推送或部署。完成后返回结果。"
+	// 1. WTS-3 read-only report topic: dispatch freezes read-only prompt (no "实际改动文件" boilerplate),
+	//    and loop-events with deliveryKind=text_answer + substantive report mentioning "working tree is clean" / "未作任何修改"
+	//    MUST deliver as text_answer and pass acceptance.
+	wts2Doc := "WTS-3：这是隔离只读验证，仅在当前关联的 Webuddy-team-sim-20261224-0618 worktree 中执行。请报告工作区绝对路径、Git 当前分支和 HEAD 短提交，列出根目录文件名，并摘要 README 前几段。不要读取 .env、密钥或个人数据；不要修改文件、运行服务、提交、推送或部署。完成后返回结果。"
 	tRO := call("POST", "/api/collab/topics", map[string]any{
-		"title":       "WTS-2：隔离只读验证",
+		"title":       "WTS-3：这是隔离只读验证，仅在当前关联的 Webuddy-team-sim-20261224",
 		"projectId":   "wexam-sim",
 		"docMarkdown": wts2Doc,
 	}, 201)
 	bRO := "/api/collab/topics/" + tRO["id"].(string)
+	dispRO := call("POST", bRO+"/dispatch", map[string]any{
+		"requestId": "req-wts3-dispatch",
+		"deviceId":  "dev-mac-1",
+		"tool":      "codex",
+	}, 201)
+	promptRO, _ := dispRO["promptMarkdown"].(string)
+	if !domain.IsReadOnlyReportGoal(promptRO, nil) {
+		t.Fatalf("dispatched frozen prompt for WTS-3 must still classify as read-only: %q", promptRO)
+	}
 	evRO := call("POST", bRO+"/loop-events", map[string]any{
 		"eventId":       "ev-wts2-ok",
 		"kind":          "outcome",

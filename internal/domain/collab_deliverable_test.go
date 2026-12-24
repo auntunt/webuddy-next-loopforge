@@ -108,6 +108,26 @@ func TestConsultationAndNoChangesHelpers(t *testing.T) {
 	if !HasSubstantiveTextAnswer("## WTS-2 只读验证通过\n当前分支：Webuddy-team-sim-20261224-0618\nHEAD：164bf19\n工作区无变更（working tree is clean），未作任何修改。") {
 		t.Fatal("substantive read-only report mentioning clean tree/no changes should pass")
 	}
+
+	// Frozen context envelope (exact WTS-3 production prompt with server "## 交付要求" boilerplate containing "实际改动文件").
+	wts3FrozenPrompt := "# 协作议题：WTS-3：这是隔离只读验证，仅在当前关联的 Webuddy-team-sim-20261224\n\n" +
+		"## 冻结上下文快照\n- 议题：ct_5d0dfafc\n- 项目：wexam-team-sim-20261224-0618\n- 基线分支：Webuddy-team-sim-20261224-0618\n\n" +
+		"## 文档正文（已冻结 v1）\n" +
+		"WTS-3：这是隔离只读验证，仅在当前关联的 Webuddy-team-sim-20261224-0618 worktree 中执行。请报告工作区绝对路径、Git 当前分支和 HEAD 短提交，列出根目录文件名，并摘要 README 前几段。不要读取 .env、密钥或个人数据；不要修改文件、运行服务、提交、推送或部署。完成后返回结果。\n\n" +
+		"## 交付要求\n完成后请将实际改动文件、测试/验证证据及未决问题回写到同一议题。\n"
+	if !IsReadOnlyReportGoal(wts3FrozenPrompt, nil) || !IsTextOnlyDeliveryGoal(wts3FrozenPrompt, nil) {
+		t.Fatalf("frozen WTS-3 prompt with server delivery footer must qualify as read-only report; stripped=%q", StripCollabPromptBoilerplate(wts3FrozenPrompt))
+	}
+
+	// Frozen context envelope with an affirmative user mutation inside "## 本次追加指示" or "## 未解决意见与修改要求" MUST stay non-readonly!
+	wts3MutatedFrozen := wts3FrozenPrompt + "\n## 未解决意见与修改要求\n- [alice] 补充：顺便修复 README 错别字\n"
+	if IsReadOnlyReportGoal(wts3MutatedFrozen, nil) || IsTextOnlyDeliveryGoal(wts3MutatedFrozen, nil) {
+		t.Fatal("frozen prompt with affirmative user mutation in follow-up section must NOT be read-only")
+	}
+	normalFrozenCode := "# 协作议题：修复登录空指针\n\n## 冻结上下文快照\n- 议题：ct_code\n\n## 文档正文（已冻结 v1）\n请修复登录接口空指针异常。\n\n## 交付要求\n完成后请将实际改动文件、测试/验证证据及未决问题回写到同一议题。\n"
+	if IsReadOnlyReportGoal(normalFrozenCode, nil) || IsTextOnlyDeliveryGoal(normalFrozenCode, nil) {
+		t.Fatal("normal coding frozen prompt must NOT be read-only")
+	}
 }
 
 func TestDeliverableMatchingAndDirectives(t *testing.T) {

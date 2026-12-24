@@ -1201,7 +1201,12 @@ func (h *collabHandlers) buildFrozenContext(t domain.CollabTopic, entries []doma
 	if strings.TrimSpace(extraInstruction) != "" {
 		fmt.Fprintf(&tail, "\n## 本次追加指示\n%s\n", strings.TrimSpace(extraInstruction))
 	}
-	tail.WriteString("\n## 交付要求\n完成后请将实际改动文件、测试/验证证据及未决问题回写到同一议题。\n")
+	frozenUserIntent := strings.TrimSpace(head.String() + tail.String())
+	if !contract.RequiresArtifactFiles() && domain.IsTextOnlyDeliveryGoal(frozenUserIntent, expectedFiles) {
+		tail.WriteString("\n## 交付要求\n完成后请将文字报告/核验结论及未决问题直接输出返回（只读/咨询任务无需修改文件）。\n")
+	} else {
+		tail.WriteString("\n## 交付要求\n完成后请将实际改动文件、测试/验证证据及未决问题回写到同一议题。\n")
+	}
 	basePrompt := head.String() + tail.String()
 	prompt := basePrompt
 	if rulesSection != "" {

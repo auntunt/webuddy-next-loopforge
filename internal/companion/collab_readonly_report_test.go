@@ -53,10 +53,14 @@ func TestReadOnlyReportGoalDeliversTextAnswerWithoutDiffReview(t *testing.T) {
 		return "## WTS-2 只读验证通过\n- 当前分支：Webuddy-team-sim-20261224-0618\n- HEAD：164bf19\n- 根目录：README.md\n- 摘要：WeXam 在线考试系统。\n- 工作区校验：working tree is clean，未作任何修改。", nil
 	}
 
-	wts2Goal := "WTS-2：这是隔离只读验证，仅在当前关联的 Webuddy-team-sim-20261224-0618 worktree 中执行。请报告工作区绝对路径、Git 当前分支和 HEAD 短提交，列出根目录文件名，并摘要 README 前几段。不要读取 .env、密钥或个人数据；不要修改文件、运行服务、提交、推送或部署。完成后返回结果。"
+	wts2Goal := "# 协作议题：WTS-3：这是隔离只读验证，仅在当前关联的 Webuddy-team-sim-20261224\n\n" +
+		"## 冻结上下文快照\n- 议题：ct_5d0dfafc\n- 项目：wexam-team-sim-20261224-0618\n- 基线分支：Webuddy-team-sim-20261224-0618\n\n" +
+		"## 文档正文（已冻结 v1）\n" +
+		"WTS-3：这是隔离只读验证，仅在当前关联的 Webuddy-team-sim-20261224-0618 worktree 中执行。请报告工作区绝对路径、Git 当前分支和 HEAD 短提交，列出根目录文件名，并摘要 README 前几段。不要读取 .env、密钥或个人数据；不要修改文件、运行服务、提交、推送或部署。完成后返回结果。\n\n" +
+		"## 交付要求\n完成后请将实际改动文件、测试/验证证据及未决问题回写到同一议题。\n"
 	if _, err := svc.Loops.StartLoop(CollabLoopState{
 		TopicID:          "t",
-		TopicTitle:       "WTS-2：隔离只读验证",
+		TopicTitle:       "WTS-3：这是隔离只读验证，仅在当前关联的 Webuddy-team-sim-20261224",
 		WorkspacePath:    dir,
 		ExpectedBranch:   "Webuddy-team-sim-20261224-0618",
 		Tool:             "codex",
