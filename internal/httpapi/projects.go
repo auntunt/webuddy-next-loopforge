@@ -47,23 +47,26 @@ func (h *projectsHandlers) projects(c *gin.Context) {
 		}
 		v := body.Project
 		existing, exists := h.repo.Project(v.ID)
-		if v.BusinessDomainID != "" && (!exists || v.BusinessDomainID != existing.BusinessDomainID) {
-			c.JSON(400, gin.H{"error": "请通过业务域归属接口调整项目归属"})
-			return
-		}
-		if exists {
-			v.BusinessDomainID = existing.BusinessDomainID
-		}
-		if exists && existing.ArchivedAt != nil {
-			c.JSON(http.StatusConflict, gin.H{"error": "项目「" + existing.Name + "」已删除，标识 " + existing.ID + " 仍被占用；请换一个标识，或先恢复该项目"})
-			return
-		}
-		v.ArchivedAt, v.ArchivedBy = nil, 0
 		if authRequired() {
 			user, ok := h.requestUser(r, true)
 			if !ok {
 				c.JSON(401, gin.H{"error": "请先登录"})
 				return
+			}
+			activeTenant := h.currentActiveTenant(r)
+			if exists {
+				projTenant := defaultTenantStore.projectTenant(existing.ID)
+				if projTenant != activeTenant {
+					// Cross-tenant duplicate project ID (active or archived, POST or PUT,
+					// including platform admins operating from a different active space):
+					// reject with 409 without leaking the other tenant or project details,
+					// and preserve the original project and its owner/permissions untouched.
+					c.JSON(http.StatusConflict, gin.H{
+						"error": "项目标识已被占用，请更换其他标识后重试",
+						"code":  "project_id_conflict",
+					})
+					return
+				}
 			}
 			if !exists && v.OwnerID == 0 {
 				v.OwnerID = user.ID
@@ -86,6 +89,18 @@ func (h *projectsHandlers) projects(c *gin.Context) {
 				}
 			}
 		}
+		if v.BusinessDomainID != "" && (!exists || v.BusinessDomainID != existing.BusinessDomainID) {
+			c.JSON(400, gin.H{"error": "请通过业务域归属接口调整项目归属"})
+			return
+		}
+		if exists {
+			v.BusinessDomainID = existing.BusinessDomainID
+		}
+		if exists && existing.ArchivedAt != nil {
+			c.JSON(http.StatusConflict, gin.H{"error": "项目「" + existing.Name + "」已删除，标识 " + existing.ID + " 仍被占用；请换一个标识，或先恢复该项目"})
+			return
+		}
+		v.ArchivedAt, v.ArchivedBy = nil, 0
 		isNew := true
 		if existing, ok := h.repo.Project(v.ID); ok {
 			isNew = false
