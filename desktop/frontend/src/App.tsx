@@ -1386,6 +1386,24 @@ export default function App() {
       } else if (
         e instanceof ApiError &&
         e.status === 409 &&
+        e.code === 'worktree_project_mismatch'
+      ) {
+        setKbConflict(null);
+        setKbClearOpen(false);
+        void loadKB({
+          query: '',
+          scopeKey,
+          projectId: currentScopePid,
+          worktreeId: currentScopeWtId,
+          localOnly: currentScopeLocalOnly,
+        });
+        notify(
+          e.message || '当前工作区与所选知识库项目作用域不匹配，已中止写入 .webuddy/context.md。',
+          'err',
+        );
+      } else if (
+        e instanceof ApiError &&
+        e.status === 409 &&
         (e.code === 'context_selection_unavailable' || e.code === 'incomplete_context_selection')
       ) {
         const data = e.data || {};

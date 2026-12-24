@@ -981,11 +981,19 @@ export async function claimAndDispatchTeamTopic(params: {
     detail?.takeoverRequest?.status === 'open' || wsState === 'waiting_takeover';
   const shouldAcceptTakeover = accept || hasOpenTakeover;
 
+  const effectiveRepositoryId = (repositoryId ?? '').trim() || (topic.repositoryId ?? '').trim();
+  const effectiveBoundWorkspaceId =
+    (boundWorkspaceId ?? '').trim() || (topic.boundWorkspaceId ?? '').trim();
+  const effectiveBaseBranch = (baseBranch ?? '').trim() || (topic.baseBranch ?? '').trim();
+
   if (shouldAcceptTakeover) {
     try {
       const accepted = await api.acceptTakeover(base, topic.id, {
         requestId,
         ...(targetDeviceId ? { deviceId: targetDeviceId } : {}),
+        ...(effectiveRepositoryId ? { repositoryId: effectiveRepositoryId } : {}),
+        ...(effectiveBoundWorkspaceId ? { boundWorkspaceId: effectiveBoundWorkspaceId } : {}),
+        ...(effectiveBaseBranch ? { baseBranch: effectiveBaseBranch } : {}),
         tool,
         ...(topic.updatedAt ? { expectedUpdatedAt: topic.updatedAt } : {}),
         ...(topic.contextVersion ? { expectedContextVersion: topic.contextVersion } : {}),
@@ -1006,11 +1014,6 @@ export async function claimAndDispatchTeamTopic(params: {
       // Topic was not created with an open takeover_request; proceed to atomic /dispatch.
     }
   }
-
-  const effectiveRepositoryId = (repositoryId ?? '').trim() || (topic.repositoryId ?? '').trim();
-  const effectiveBoundWorkspaceId =
-    (boundWorkspaceId ?? '').trim() || (topic.boundWorkspaceId ?? '').trim();
-  const effectiveBaseBranch = (baseBranch ?? '').trim() || (topic.baseBranch ?? '').trim();
 
   const queued = await api.dispatchCollabTopic(base, topic.id, {
     requestId,

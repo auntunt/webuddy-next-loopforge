@@ -796,6 +796,8 @@ export interface GitKBPublishResult {
   branch: string;
   commitSha: string;
   pushed: boolean;
+  projectId?: string;
+  scope?: 'project' | 'org';
 }
 
 export type CompanionToolInfo = {
@@ -919,6 +921,9 @@ export const webuddyCompanionApi = {
     body: {
       requestId?: string;
       deviceId?: string;
+      boundWorkspaceId?: string;
+      repositoryId?: string;
+      baseBranch?: string;
       tool?: 'codex' | 'claude';
       note?: string;
       expectedUpdatedAt?: string;

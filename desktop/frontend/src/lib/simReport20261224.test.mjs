@@ -190,6 +190,37 @@ test('WB-01: claimAndDispatchTeamTopic forwards boundWorkspaceId, repositoryId, 
   assert.equal(dispatchCalls[0].body.repositoryId, 'repo-intel');
   assert.equal(dispatchCalls[0].body.baseBranch, 'main');
   assert.equal(dispatchCalls[0].body.tool, 'codex');
+
+  // Also verify acceptTakeover forwards boundWorkspaceId, repositoryId, and baseBranch to POST /accept-takeover
+  const takeoverCalls = [];
+  const takeRes = await claimAndDispatchTeamTopic({
+    base: 'http://127.0.0.1:17390',
+    topic,
+    detail: { topic, sources: [], entries: [], workSummary: { state: 'waiting_takeover' } },
+    targetDeviceId: 'dev-local-1',
+    boundWorkspaceId: 'wt-intel-team',
+    repositoryId: 'repo-intel',
+    baseBranch: 'main',
+    tool: 'codex',
+    accept: true,
+    requestId: 'req-wb01-takeover',
+    api: {
+      acceptTakeover: async (_base, tid, body) => {
+        takeoverCalls.push({ tid, body });
+        return { ok: true, deviceOnline: true, topic };
+      },
+      dispatchCollabTopic: async () => {
+        throw new Error('should not fall back to dispatch when acceptTakeover succeeds');
+      },
+      pollCollabCommands: async () => ({ ok: true, applied: 1 }),
+    },
+  });
+  assert.equal(takeRes.mode, 'accepted_takeover');
+  assert.equal(takeoverCalls.length, 1);
+  assert.equal(takeoverCalls[0].body.boundWorkspaceId, 'wt-intel-team');
+  assert.equal(takeoverCalls[0].body.repositoryId, 'repo-intel');
+  assert.equal(takeoverCalls[0].body.baseBranch, 'main');
+  assert.equal(takeoverCalls[0].body.tool, 'codex');
 });
 
 // =============================================================================
@@ -464,16 +495,21 @@ test('WB-03: KB default scope, option labels, scope mismatch detector, and mount
   assert.equal(blockProjectRuleOnLocal.allowed, false);
   assert.equal(blockProjectRuleOnLocal.action, 'block');
 
-  const confirmTeamOnLocal = validateKBMountTarget([orgRule], localWt);
-  assert.equal(confirmTeamOnLocal.allowed, false);
-  assert.equal(confirmTeamOnLocal.action, 'confirm');
+  const blockTeamOnLocal = validateKBMountTarget([orgRule], localWt);
+  assert.equal(blockTeamOnLocal.allowed, false);
+  assert.equal(blockTeamOnLocal.action, 'block');
+  assert.equal(blockTeamOnLocal.reason, 'local_only_team_rules');
 
   const allowTasteOnLocal = validateKBMountTarget([tasteAtom], localWt);
   assert.equal(allowTasteOnLocal.allowed, true);
   assert.equal(allowTasteOnLocal.action, 'allow');
 
   const allowMatchingTeam = validateKBMountTarget(
-    [{ ...intelRule, sourceProjectId: 'proj-wexam' }, orgRule],
+    [
+      { ...intelRule, sourceProjectId: 'PROJ-WEXAM' },
+      { ...intelRule, id: 'r-org-tagged', scope: 'org', sourceProjectId: 'intel-system' },
+      orgRule,
+    ],
     teamWt,
   );
   assert.equal(allowMatchingTeam.allowed, true);
@@ -658,10 +694,17 @@ test('Structural regression guard: WB-01..WB-05 UI wiring, accurate copy, and cl
   // WB-03 wiring
   assert.match(appSrc, /applyUnfilteredKBLoad\([^)]*\{\s*localOnly\s*\}/);
   assert.match(appSrc, /validateKBMountTarget\(/);
+  assert.match(appSrc, /e\.code === 'worktree_project_mismatch'/);
   assert.match(workspaceSrc, /resolveDefaultKBProjectScope\(/);
   assert.match(kbViewSrc, /formatWorktreeScopeOptionLabel\(/);
   assert.match(kbViewSrc, /detectKBScopeMismatch\(/);
   assert.match(kbViewSrc, /data-wb="kb-scope-banner"/);
+
+  // WB-01 acceptTakeover contract alignment
+  assert.match(
+    clientSrc,
+    /acceptTakeover:[\s\S]*?boundWorkspaceId\?: string;[\s\S]*?repositoryId\?: string;[\s\S]*?baseBranch\?: string;/,
+  );
 
   // WB-04 copy & scoped publish contract
   assert.match(

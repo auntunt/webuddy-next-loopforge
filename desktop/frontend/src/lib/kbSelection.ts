@@ -993,9 +993,11 @@ export function validateKBMountTarget(
   const wtPid = (targetWorktree.projectId || '').trim();
   const projectScopedMismatches = snippets.filter(sn => {
     const srcPid = (sn.sourceProjectId || '').trim();
+    const scope = (sn.scope || '').trim().toLowerCase();
     if (!srcPid) return false;
     if (targetWorktree.localOnly) return true;
-    return !wtPid || srcPid !== wtPid;
+    if (scope === 'org') return false;
+    return !wtPid || srcPid.toLowerCase() !== wtPid.toLowerCase();
   });
 
   if (projectScopedMismatches.length > 0) {
@@ -1018,10 +1020,10 @@ export function validateKBMountTarget(
   if (targetWorktree.localOnly && teamSnippets.length > 0) {
     return {
       allowed: false,
-      action: 'confirm',
+      action: 'block',
       reason: 'local_only_team_rules',
       mismatchedSnippets: teamSnippets,
-      message: `当前目标工作区为纯本地工作区，确认手动将 ${teamSnippets.length} 条团队知识规则写入 .webuddy/context.md？`,
+      message: `已阻止挂载：当前目标工作区为纯本地工作区，仅允许挂载个人本地规则，已阻止将 ${teamSnippets.length} 条团队知识规则写入 .webuddy/context.md。`,
     };
   }
 
