@@ -1956,29 +1956,30 @@ var requiresDecision = regexp.MustCompile(`(?im)^(waiting_human|approval require
 
 func runLoop(ctx context.Context, s CollabLoopState) (string, error) {
 	timeout := time.Until(s.deadline())
-	promptBytes := len(s.GoalPrompt)
+	prompt := domain.NormalizeHeadlessDeliveryPrompt(s.GoalPrompt)
+	promptBytes := len(prompt)
 	if s.Tool == "claude" {
 		if promptBytes > maxArgvPromptBytes {
-			if _, _, err := writeManagedPromptFile(s.WorkspacePath, s.GoalPrompt); err != nil {
+			if _, _, err := writeManagedPromptFile(s.WorkspacePath, prompt); err != nil {
 				return "", err
 			}
-			return loopCommandWithStdin(ctx, s.WorkspacePath, s.GoalPrompt, "claude", "-p")
+			return loopCommandWithStdin(ctx, s.WorkspacePath, prompt, "claude", "-p")
 		}
-		return loopCommand(ctx, s.WorkspacePath, "claude", "-p", "--", s.GoalPrompt)
+		return loopCommand(ctx, s.WorkspacePath, "claude", "-p", "--", prompt)
 	}
 	if s.ThreadID != "" {
 		if promptBytes > maxArgvPromptBytes {
 			return "", fmt.Errorf("%w（codex queue 仅支持 --message 命令行参数，当前提示词 %d UTF-8 字节超出安全上限 %d 字节，请精简规则或开启新会话执行）", errPromptTooLargeForArgv, promptBytes, maxArgvPromptBytes)
 		}
-		return runAstra(ctx, timeout, s.WorkspacePath, "queue", "--thread", s.ThreadID, "--message", s.GoalPrompt, "--resume", "-C", s.WorkspacePath)
+		return runAstra(ctx, timeout, s.WorkspacePath, "queue", "--thread", s.ThreadID, "--message", prompt, "--resume", "-C", s.WorkspacePath)
 	}
 	if promptBytes > maxArgvPromptBytes {
-		if _, _, err := writeManagedPromptFile(s.WorkspacePath, s.GoalPrompt); err != nil {
+		if _, _, err := writeManagedPromptFile(s.WorkspacePath, prompt); err != nil {
 			return "", err
 		}
-		return runAstraWithStdin(ctx, timeout, s.WorkspacePath, s.GoalPrompt, "exec", "-C", s.WorkspacePath, "-")
+		return runAstraWithStdin(ctx, timeout, s.WorkspacePath, prompt, "exec", "-C", s.WorkspacePath, "-")
 	}
-	return runAstra(ctx, timeout, s.WorkspacePath, "exec", "-C", s.WorkspacePath, "--", s.GoalPrompt)
+	return runAstra(ctx, timeout, s.WorkspacePath, "exec", "-C", s.WorkspacePath, "--", prompt)
 }
 
 func loopCommand(ctx context.Context, dir, bin string, args ...string) (string, error) {

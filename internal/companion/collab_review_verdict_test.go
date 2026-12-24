@@ -10,7 +10,39 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
+
+	"agentflow/internal/domain"
 )
+
+func TestRunLoopNormalizesLegacyDeliveryPromptForHeadlessCLI(t *testing.T) {
+	dir := fakeAstra(t)
+	ws := t.TempDir()
+	legacyPrompt := "# 协作议题：WTS-7\n\n## 文档正文（已冻结 v1）\n仅在根目录新建 WEBUDDY-WTS7-LOCAL-TEST.txt。\n\n## 交付要求\n完成后请将实际改动文件、测试/验证证据及未决问题回写到同一议题。\n"
+	if _, err := runLoop(context.Background(), CollabLoopState{
+		WorkspacePath:  ws,
+		Tool:           "codex",
+		GoalPrompt:     legacyPrompt,
+		StartedAt:      time.Now(),
+		MaxDurationSec: 30,
+	}); err != nil {
+		t.Fatalf("runLoop failed: %v", err)
+	}
+	rawArgs, err := os.ReadFile(filepath.Join(dir, "args"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotArgs := string(rawArgs)
+	if strings.Contains(gotArgs, "--approve-for-me") {
+		t.Fatalf("headless runLoop must not relax approval flags: %q", gotArgs)
+	}
+	if !strings.Contains(gotArgs, domain.CollabDeliveryFooterArtifact) {
+		t.Fatalf("expected runLoop to upgrade legacy delivery footer for headless CLI, got %q", gotArgs)
+	}
+	if strings.Contains(gotArgs, "请将实际改动文件、测试/验证证据及未决问题回写到同一议题。") {
+		t.Fatalf("legacy manual write-back instruction must not reach headless CLI: %q", gotArgs)
+	}
+}
 
 func TestEvaluateAutoReviewVerdicts(t *testing.T) {
 	passCases := []struct {

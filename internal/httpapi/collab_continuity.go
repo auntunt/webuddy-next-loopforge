@@ -1203,9 +1203,9 @@ func (h *collabHandlers) buildFrozenContext(t domain.CollabTopic, entries []doma
 	}
 	frozenUserIntent := strings.TrimSpace(head.String() + tail.String())
 	if !contract.RequiresArtifactFiles() && domain.IsTextOnlyDeliveryGoal(frozenUserIntent, expectedFiles) {
-		tail.WriteString("\n## 交付要求\n完成后请将文字报告/核验结论及未决问题直接输出返回（只读/咨询任务无需修改文件）。\n")
+		tail.WriteString("\n## 交付要求\n" + domain.CollabDeliveryFooterReadOnly + "\n")
 	} else {
-		tail.WriteString("\n## 交付要求\n完成后请将实际改动文件、测试/验证证据及未决问题回写到同一议题。\n")
+		tail.WriteString("\n## 交付要求\n" + domain.CollabDeliveryFooterArtifact + "\n")
 	}
 	basePrompt := head.String() + tail.String()
 	prompt := basePrompt

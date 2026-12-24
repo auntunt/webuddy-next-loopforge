@@ -2,6 +2,7 @@ package domain
 
 import (
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -127,6 +128,38 @@ func TestConsultationAndNoChangesHelpers(t *testing.T) {
 	normalFrozenCode := "# 协作议题：修复登录空指针\n\n## 冻结上下文快照\n- 议题：ct_code\n\n## 文档正文（已冻结 v1）\n请修复登录接口空指针异常。\n\n## 交付要求\n完成后请将实际改动文件、测试/验证证据及未决问题回写到同一议题。\n"
 	if IsReadOnlyReportGoal(normalFrozenCode, nil) || IsTextOnlyDeliveryGoal(normalFrozenCode, nil) {
 		t.Fatal("normal coding frozen prompt must NOT be read-only")
+	}
+
+	// New headless delivery footer (both artifact & read-only) must also be stripped cleanly
+	// so read-only vs artifact classification never drifts.
+	wts3NewFrozen := "# 协作议题：WTS-3\n\n## 文档正文（已冻结 v1）\n只读核查当前分支与 HEAD，不要修改文件，完成后返回结果。\n\n## 交付要求\n" + CollabDeliveryFooterArtifact + "\n"
+	if !IsReadOnlyReportGoal(wts3NewFrozen, nil) || !IsTextOnlyDeliveryGoal(wts3NewFrozen, nil) {
+		t.Fatalf("new artifact delivery footer must be stripped for read-only classification; stripped=%q", StripCollabPromptBoilerplate(wts3NewFrozen))
+	}
+	wts3NewRO := "# 协作议题：WTS-3\n\n## 文档正文（已冻结 v1）\n只读核查当前分支与 HEAD，不要修改文件，完成后返回结果。\n\n## 交付要求\n" + CollabDeliveryFooterReadOnly + "\n"
+	if !IsReadOnlyReportGoal(wts3NewRO, nil) || !IsTextOnlyDeliveryGoal(wts3NewRO, nil) {
+		t.Fatalf("new read-only delivery footer must be stripped cleanly; stripped=%q", StripCollabPromptBoilerplate(wts3NewRO))
+	}
+	normalNewCode := "# 协作议题：修复登录空指针\n\n## 文档正文（已冻结 v1）\n请修复登录接口空指针异常。\n\n## 交付要求\n" + CollabDeliveryFooterArtifact + "\n"
+	if IsReadOnlyReportGoal(normalNewCode, nil) || IsTextOnlyDeliveryGoal(normalNewCode, nil) {
+		t.Fatal("normal coding prompt with new footer must NOT be read-only")
+	}
+
+	// Headless delivery prompt normalizer upgrades legacy server boilerplate, is idempotent,
+	// and leaves plain user prompts untouched.
+	normalized := NormalizeHeadlessDeliveryPrompt(normalFrozenCode)
+	if !strings.Contains(normalized, CollabDeliveryFooterArtifact) || strings.Contains(normalized, "请将实际改动文件、测试/验证证据及未决问题回写到同一议题。") {
+		t.Fatalf("expected legacy artifact footer upgraded, got %q", normalized)
+	}
+	if NormalizeHeadlessDeliveryPrompt(normalized) != normalized {
+		t.Fatal("NormalizeHeadlessDeliveryPrompt must be idempotent")
+	}
+	if got := NormalizeHeadlessDeliveryPrompt("goal"); got != "goal" {
+		t.Fatalf("plain user prompt must remain untouched, got %q", got)
+	}
+	drop := BuildCollabDropBundle(CollabTopic{ID: "ct-1", Title: "修复空指针", DocMarkdown: "修复登录空指针"}, nil, nil)
+	if !strings.Contains(drop.PromptMarkdown, CollabDropFooterLine) {
+		t.Fatalf("expected BuildCollabDropBundle to use updated headless footer, got %q", drop.PromptMarkdown)
 	}
 }
 

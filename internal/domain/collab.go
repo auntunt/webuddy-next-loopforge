@@ -406,7 +406,7 @@ func BuildCollabDropBundle(topic CollabTopic, entry *CollabEntry, sources []Coll
 	for _, s := range sources {
 		fmt.Fprintf(&p, "- %s — %s\n", s.RepoRelativePath, s.Caption)
 	}
-	fmt.Fprintf(&p, "\n## 文档正文\n%s\n\n## 系统性排查与防漂移要求（Anthropic Review 准则）\n1. 先阅读文档、源头素材与仓库 REVIEW.md（若存在），核对验收 Commit SHA。\n2. **同类问题全仓横扫（Same-Bug Sweep）**：每修复一条 BUG 项，必须检索整个仓库/PR 中是否存在同类实例并一次性修全，避免只改单点遗漏其他文件。\n3. **增量聚焦（Delta Focus）**：严格按上述高信号 BUG 项与人工批注执行，严禁擅自恢复已划掉项或顺带大改无关历史代码。\n4. 保留原始附件不压缩删减；完成针对性测试并记录验证证据后，回传修复回执。\n", topic.DocMarkdown)
+	fmt.Fprintf(&p, "\n## 文档正文\n%s\n\n## 系统性排查与防漂移要求（Anthropic Review 准则）\n1. 先阅读文档、源头素材与仓库 REVIEW.md（若存在），核对验收 Commit SHA。\n2. **同类问题全仓横扫（Same-Bug Sweep）**：每修复一条 BUG 项，必须检索整个仓库/PR 中是否存在同类实例并一次性修全，避免只改单点遗漏其他文件。\n3. **增量聚焦（Delta Focus）**：严格按上述高信号 BUG 项与人工批注执行，严禁擅自恢复已划掉项或顺带大改无关历史代码。\n%s\n", topic.DocMarkdown, CollabDropFooterLine)
 	b.PromptMarkdown = p.String()
 	return b
 }

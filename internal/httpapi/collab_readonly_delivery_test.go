@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"agentflow/internal/domain"
@@ -84,6 +85,9 @@ func TestReadOnlyReportTextAnswerParityWithNormalCodeGate(t *testing.T) {
 	if !domain.IsReadOnlyReportGoal(promptRO, nil) {
 		t.Fatalf("dispatched frozen prompt for WTS-3 must still classify as read-only: %q", promptRO)
 	}
+	if !strings.Contains(promptRO, domain.CollabDeliveryFooterReadOnly) {
+		t.Fatalf("expected read-only headless delivery footer in dispatched prompt, got %q", promptRO)
+	}
 	evRO := call("POST", bRO+"/loop-events", map[string]any{
 		"eventId":       "ev-wts2-ok",
 		"kind":          "outcome",
@@ -145,6 +149,18 @@ func TestReadOnlyReportTextAnswerParityWithNormalCodeGate(t *testing.T) {
 		"docMarkdown": "不要修改旧配置，请修复登录接口空指针异常并返回错误码。",
 	}, 201)
 	bCode := "/api/collab/topics/" + tCode["id"].(string)
+	dispCode := call("POST", bCode+"/dispatch", map[string]any{
+		"requestId": "req-code-dispatch",
+		"deviceId":  "dev-mac-1",
+		"tool":      "codex",
+	}, 201)
+	promptCode, _ := dispCode["promptMarkdown"].(string)
+	if !strings.Contains(promptCode, domain.CollabDeliveryFooterArtifact) {
+		t.Fatalf("expected artifact headless delivery footer in dispatched prompt, got %q", promptCode)
+	}
+	if strings.Contains(promptCode, "请将实际改动文件、测试/验证证据及未决问题回写到同一议题。") {
+		t.Fatalf("artifact dispatched prompt must not tell headless executor to manually write back to topic: %q", promptCode)
+	}
 	evCode := call("POST", bCode+"/loop-events", map[string]any{
 		"eventId":       "ev-code-noop",
 		"kind":          "outcome",

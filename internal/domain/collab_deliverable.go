@@ -1210,6 +1210,39 @@ func LooksLikeNoChangesOutput(text string) bool {
 	return noChangesOutputRe.MatchString(strings.TrimSpace(text))
 }
 
+const (
+	legacyCollabDeliveryFooterArtifact = "完成后请将实际改动文件、测试/验证证据及未决问题回写到同一议题。"
+	legacyCollabDeliveryFooterReadOnly = "完成后请将文字报告/核验结论及未决问题直接输出返回（只读/咨询任务无需修改文件）。"
+	legacyCollabDropFooterLine         = "4. 保留原始附件不压缩删减；完成针对性测试并记录验证证据后，回传修复回执。"
+
+	// CollabDeliveryFooterReadOnly instructs headless executors to return text results directly
+	// and let Webuddy Companion handle verification and topic write-back without interactive API calls.
+	CollabDeliveryFooterReadOnly = "完成后请直接输出文字报告、核验结论以及任何失败或未决问题（只读/咨询任务无需修改文件）；由 Webuddy Companion 自动接收、核验并回写到同一议题，无需自行调用 Webuddy 接口或等待交互审批。"
+	// CollabDeliveryFooterArtifact instructs headless executors to output changed files, verification
+	// evidence, and any failures/unresolved items directly while letting Companion handle review and write-back.
+	CollabDeliveryFooterArtifact = "完成后请直接输出实际改动文件、测试/验证证据以及任何失败或未决问题；由 Webuddy Companion 自动接收、审核并回写到同一议题，无需自行调用 Webuddy 接口或等待交互审批。"
+	// CollabDropFooterLine is the drop-bundle counterpart for headless/local execution.
+	CollabDropFooterLine = "4. 保留原始附件不压缩删减；完成针对性测试并记录验证证据，如实报告任何失败或未决问题并直接输出结果，由 Webuddy Companion 自动接收、审核并回写议题，无需自行调用 Webuddy 接口或等待交互审批。"
+)
+
+// NormalizeHeadlessDeliveryPrompt upgrades legacy system-appended "回写到同一议题" delivery
+// boilerplate (e.g. when a newer Companion connects to an older server) so headless executors
+// return results directly instead of attempting interactive Webuddy API/MCP write-backs.
+// User-authored prompt text without those exact system boilerplate lines is returned unchanged.
+func NormalizeHeadlessDeliveryPrompt(prompt string) string {
+	out := prompt
+	if strings.Contains(out, legacyCollabDeliveryFooterArtifact) {
+		out = strings.ReplaceAll(out, legacyCollabDeliveryFooterArtifact, CollabDeliveryFooterArtifact)
+	}
+	if strings.Contains(out, legacyCollabDeliveryFooterReadOnly) {
+		out = strings.ReplaceAll(out, legacyCollabDeliveryFooterReadOnly, CollabDeliveryFooterReadOnly)
+	}
+	if strings.Contains(out, legacyCollabDropFooterLine) {
+		out = strings.ReplaceAll(out, legacyCollabDropFooterLine, CollabDropFooterLine)
+	}
+	return out
+}
+
 // StripCollabPromptBoilerplate removes system-generated wrapper headings and
 // boilerplate sections added by buildFrozenContext / BuildCollabDropBundle so
 // goal classification only inspects user-authored requirements and decisions.
@@ -1281,8 +1314,10 @@ func StripCollabPromptBoilerplate(text string) string {
 			continue
 		case secDeliveryBoilerplate:
 			if line == "" ||
-				line == "完成后请将实际改动文件、测试/验证证据及未决问题回写到同一议题。" ||
-				line == "完成后请将文字报告/核验结论及未决问题直接输出返回（只读/咨询任务无需修改文件）。" {
+				line == legacyCollabDeliveryFooterArtifact ||
+				line == legacyCollabDeliveryFooterReadOnly ||
+				line == CollabDeliveryFooterArtifact ||
+				line == CollabDeliveryFooterReadOnly {
 				continue
 			}
 			out = append(out, rawLine)
