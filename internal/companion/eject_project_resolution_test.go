@@ -427,3 +427,173 @@ func TestEjectProjectRepoResolution_LegacyExplicitAndRemoteRepoCompat(t *testing
 		}
 	})
 }
+
+func TestEjectProjectRepoResolution_ExplicitRepoIDEmptyCloneAndLocalPath(t *testing.T) {
+	t.Run("single_repo_project_explicit_repoID_empty_clone_uses_project_mapping", func(t *testing.T) {
+		repoA := initMarkedGitRepo(t, filepath.Join(t.TempDir(), "single-a"), "SINGLE-A")
+		ts := newEjectTestServer(t, []map[string]any{
+			{"id": "repo-only", "projectId": "proj-single", "name": "only", "cloneUrl": "", "localPath": ""},
+		}, []map[string]any{}, http.StatusOK)
+		_, router := newIsolatedEjectService(t, ts.URL, map[string]string{"proj-single": repoA})
+
+		rec, body := postEjectJSON(t, router, map[string]any{
+			"ticketId":     "ISS-SINGLE-1",
+			"projectId":    "proj-single",
+			"repositoryId": "repo-only",
+			"noWake":       true,
+		})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 for single-repo explicit repoID with project mapping, got %d: %s", rec.Code, rec.Body.String())
+		}
+		wtMap, _ := body["worktree"].(map[string]any)
+		wtPath, _ := wtMap["path"].(string)
+		marker, err := os.ReadFile(filepath.Join(wtPath, "PROJECT.txt"))
+		if err != nil || strings.TrimSpace(string(marker)) != "SINGLE-A" {
+			t.Fatalf("expected SINGLE-A marker, got %q err=%v", string(marker), err)
+		}
+	})
+
+	t.Run("multi_repo_project_explicit_repoID_empty_clone_uses_exact_repoID_bound_worktree", func(t *testing.T) {
+		base := t.TempDir()
+		repoA := initMarkedGitRepo(t, filepath.Join(base, "repo-a"), "REPO-A")
+		repoB := initMarkedGitRepo(t, filepath.Join(base, "repo-b"), "REPO-B")
+		ts := newEjectTestServer(t, []map[string]any{
+			{"id": "repo-a", "projectId": "proj-multi", "name": "svc", "cloneUrl": "", "localPath": ""},
+			{"id": "repo-b", "projectId": "proj-multi", "name": "svc", "cloneUrl": "", "localPath": ""},
+		}, []map[string]any{}, http.StatusOK)
+		// Even with proj-multi mapped to repoA, explicit repo-b MUST resolve repo-b's exact bound worktree!
+		svc, router := newIsolatedEjectService(t, ts.URL, map[string]string{"proj-multi": repoA})
+
+		if _, err := svc.Worktrees.EnsureWorktree(t.Context(), EnsureWorktreeRequest{
+			ProjectID: "proj-multi", RepoID: "repo-b", RepoPath: repoB, Branch: "feat/b", BaseBranch: "main",
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		rec, body := postEjectJSON(t, router, map[string]any{
+			"ticketId":     "ISS-MULTI-B",
+			"projectId":    "proj-multi",
+			"repositoryId": "repo-b",
+			"noWake":       true,
+		})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 via exact (projectId, repoId) bound worktree, got %d: %s", rec.Code, rec.Body.String())
+		}
+		wtMap, _ := body["worktree"].(map[string]any)
+		wtPath, _ := wtMap["path"].(string)
+		marker, err := os.ReadFile(filepath.Join(wtPath, "PROJECT.txt"))
+		if err != nil || strings.TrimSpace(string(marker)) != "REPO-B" {
+			t.Fatalf("expected REPO-B marker, got %q err=%v", string(marker), err)
+		}
+	})
+
+	t.Run("multi_repo_project_explicit_repoID_empty_clone_rejects_project_mapping_untyped_cross_project_and_local_only", func(t *testing.T) {
+		base := t.TempDir()
+		repoA := initMarkedGitRepo(t, filepath.Join(base, "repo-a"), "REPO-A")
+		repoB := initMarkedGitRepo(t, filepath.Join(base, "repo-b"), "REPO-B")
+		repoUntyped := initMarkedGitRepo(t, filepath.Join(base, "repo-untyped"), "UNTYPED")
+		ts := newEjectTestServer(t, []map[string]any{
+			{"id": "repo-a", "projectId": "proj-multi", "name": "a", "cloneUrl": "", "localPath": ""},
+			{"id": "repo-b", "projectId": "proj-multi", "name": "b", "cloneUrl": "", "localPath": ""},
+		}, []map[string]any{}, http.StatusOK)
+		svc, router := newIsolatedEjectService(t, ts.URL, map[string]string{"proj-multi": repoA})
+
+		// Untyped worktree (RepoID=="") in proj-multi, repo-a worktree in proj-multi,
+		// cross-project repo-b worktree in other-proj, and local-only worktree in repoB:
+		// NONE may satisfy explicit (proj-multi, repo-b).
+		if _, err := svc.Worktrees.EnsureWorktree(t.Context(), EnsureWorktreeRequest{
+			ProjectID: "proj-multi", RepoPath: repoUntyped, Branch: "feat/untyped", BaseBranch: "main",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := svc.Worktrees.EnsureWorktree(t.Context(), EnsureWorktreeRequest{
+			ProjectID: "proj-multi", RepoID: "repo-a", RepoPath: repoA, Branch: "feat/a", BaseBranch: "main",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := svc.Worktrees.EnsureWorktree(t.Context(), EnsureWorktreeRequest{
+			ProjectID: "other-proj", RepoID: "repo-b", RepoPath: repoB, Branch: "feat/other-b", BaseBranch: "main",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := svc.Worktrees.EnsureWorktree(t.Context(), EnsureWorktreeRequest{
+			LocalOnly: true, RepoPath: repoB, Branch: "local/b", BaseBranch: "main",
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		beforeCount := len(svc.Worktrees.List(t.Context(), nil))
+		rec, _ := postEjectJSON(t, router, map[string]any{
+			"ticketId":     "ISS-MULTI-B-DENY",
+			"projectId":    "proj-multi",
+			"repositoryId": "repo-b",
+			"noWake":       true,
+		})
+		if rec.Code == http.StatusOK {
+			t.Fatalf("expected fail-closed 400 when multi-repo explicit repo-b has no exact binding, got 200: %s", rec.Body.String())
+		}
+		if after := len(svc.Worktrees.List(t.Context(), nil)); after != beforeCount {
+			t.Fatalf("expected no new worktree on fail-closed reject, before=%d after=%d", beforeCount, after)
+		}
+	})
+
+	t.Run("explicit_repoID_empty_clone_without_project_identity_fails_closed", func(t *testing.T) {
+		repoOrphan := initMarkedGitRepo(t, filepath.Join(t.TempDir(), "orphan"), "ORPHAN")
+		ts := newEjectTestServer(t, []map[string]any{
+			{"id": "repo-orphan", "projectId": "", "name": "orphan", "cloneUrl": "", "localPath": ""},
+		}, []map[string]any{}, http.StatusOK)
+		svc, router := newIsolatedEjectService(t, ts.URL, map[string]string{"other-proj": repoOrphan})
+
+		if _, err := svc.Worktrees.EnsureWorktree(t.Context(), EnsureWorktreeRequest{
+			ProjectID: "other-proj", RepoID: "repo-orphan", RepoPath: repoOrphan, Branch: "feat/orphan", BaseBranch: "main",
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		rec, _ := postEjectJSON(t, router, map[string]any{
+			"ticketId":     "ISS-ORPHAN",
+			"repositoryId": "repo-orphan",
+			"noWake":       true,
+		})
+		if rec.Code == http.StatusOK {
+			t.Fatalf("expected fail-closed when both request and repo record lack projectId, got 200: %s", rec.Body.String())
+		}
+	})
+
+	t.Run("multi_repo_explicit_repoID_conflicting_multiple_exact_bound_repos_fails_closed", func(t *testing.T) {
+		base := t.TempDir()
+		repoB1 := initMarkedGitRepo(t, filepath.Join(base, "repo-b1"), "B1")
+		repoB2 := initMarkedGitRepo(t, filepath.Join(base, "repo-b2"), "B2")
+		ts := newEjectTestServer(t, []map[string]any{
+			{"id": "repo-a", "projectId": "proj-multi", "name": "a", "cloneUrl": "", "localPath": ""},
+			{"id": "repo-b", "projectId": "proj-multi", "name": "b", "cloneUrl": "", "localPath": ""},
+		}, []map[string]any{}, http.StatusOK)
+		svc, router := newIsolatedEjectService(t, ts.URL, map[string]string{})
+
+		if _, err := svc.Worktrees.EnsureWorktree(t.Context(), EnsureWorktreeRequest{
+			ProjectID: "proj-multi", RepoID: "repo-b", RepoPath: repoB1, Branch: "feat/b1", BaseBranch: "main",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := svc.Worktrees.EnsureWorktree(t.Context(), EnsureWorktreeRequest{
+			ProjectID: "proj-multi", RepoID: "repo-b", RepoPath: repoB2, Branch: "feat/b2", BaseBranch: "main",
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		beforeCount := len(svc.Worktrees.List(t.Context(), nil))
+		rec, _ := postEjectJSON(t, router, map[string]any{
+			"ticketId":     "ISS-MULTI-B-AMBIG",
+			"projectId":    "proj-multi",
+			"repositoryId": "repo-b",
+			"noWake":       true,
+		})
+		if rec.Code == http.StatusOK {
+			t.Fatalf("expected fail-closed when multiple distinct repos claim exact (proj-multi, repo-b), got 200: %s", rec.Body.String())
+		}
+		if after := len(svc.Worktrees.List(t.Context(), nil)); after != beforeCount {
+			t.Fatalf("expected no new worktree on ambiguous reject, before=%d after=%d", beforeCount, after)
+		}
+	})
+}
+

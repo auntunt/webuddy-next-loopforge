@@ -342,6 +342,35 @@ func (s *Service) EjectAndWake(ctx context.Context, req EjectWakeRequest) (*Deep
 					wtReq.RepoName = matched.Name
 					wtReq.RepoID = matched.ID
 					wtReq.RepoPath = matched.LocalPath
+					matchedProjectID := firstNonEmptyStr(wtReq.ProjectID, strings.TrimSpace(matched.ProjectID))
+					if wtReq.ProjectID == "" && matchedProjectID != "" {
+						wtReq.ProjectID = matchedProjectID
+					}
+					matchedProjRepos := 0
+					if matchedProjectID != "" {
+						for _, rp := range repos {
+							if strings.TrimSpace(rp.ProjectID) == matchedProjectID {
+								matchedProjRepos++
+							}
+						}
+					}
+					hasDirectLocalMatch := cfg.ResolveRepoPath(wtReq.RepoPath, wtReq.RepoID, "", "") != "" ||
+						(matchedProjRepos <= 1 && cfg.ResolveRepoPath("", "", wtReq.RepoName, "") != "")
+					if strings.TrimSpace(wtReq.CloneURL) == "" && !hasDirectLocalMatch {
+						if matchedProjectID == "" {
+							return nil, fmt.Errorf("仓库 %s 缺少 cloneUrl/本地路径且无所属项目标识，已中止以避免误猜仓库", wtReq.RepoID)
+						}
+						isSoleProjectRepo := strings.TrimSpace(matched.ProjectID) == matchedProjectID && matchedProjRepos == 1
+						resolvedPath, resolveErr := s.resolveProjectLocalRepoForEject(
+							ctx, cfg, matchedProjectID, wtReq.RepoID,
+							isSoleProjectRepo,
+							!isSoleProjectRepo,
+						)
+						if resolveErr != nil {
+							return nil, resolveErr
+						}
+						wtReq.RepoPath = resolvedPath
+					}
 				} else if cfg.ResolveRepoPath("", wtReq.RepoID, "", "") == "" {
 					return nil, fmt.Errorf("未找到任务指定的仓库 %s，已中止以避免检出同项目其他仓库", wtReq.RepoID)
 				}
@@ -359,7 +388,7 @@ func (s *Service) EjectAndWake(ctx context.Context, req EjectWakeRequest) (*Deep
 					wtReq.RepoID = rp.ID
 					wtReq.RepoPath = rp.LocalPath
 					if strings.TrimSpace(wtReq.CloneURL) == "" && cfg.ResolveRepoPath(wtReq.RepoPath, wtReq.RepoID, wtReq.RepoName, "") == "" {
-						resolvedPath, resolveErr := s.resolveProjectLocalRepoForEject(ctx, cfg, wtReq.ProjectID, wtReq.RepoID)
+						resolvedPath, resolveErr := s.resolveProjectLocalRepoForEject(ctx, cfg, wtReq.ProjectID, wtReq.RepoID, true, false)
 						if resolveErr != nil {
 							return nil, resolveErr
 						}
@@ -368,7 +397,7 @@ func (s *Service) EjectAndWake(ctx context.Context, req EjectWakeRequest) (*Deep
 				} else if len(projRepos) > 1 {
 					return nil, fmt.Errorf("项目 %s 关联了 %d 个仓库，当前任务未明确指定目标仓库，请先指定仓库后再检出", wtReq.ProjectID, len(projRepos))
 				} else {
-					resolvedPath, resolveErr := s.resolveProjectLocalRepoForEject(ctx, cfg, wtReq.ProjectID, "")
+					resolvedPath, resolveErr := s.resolveProjectLocalRepoForEject(ctx, cfg, wtReq.ProjectID, "", true, false)
 					if resolveErr != nil {
 						return nil, resolveErr
 					}
@@ -425,18 +454,24 @@ func (s *Service) EjectAndWake(ctx context.Context, req EjectWakeRequest) (*Deep
 
 // resolveProjectLocalRepoForEject resolves an unambiguous local Git repository for a project
 // that has no remote repository cloneUrl/localPath match, using exact cfg.RepoPaths[projectID]
-// and/or explicitly bound non-local-only team worktrees for projectID. Any conflict, broken
-// explicit mapping, multi-repo ambiguity, or missing binding fails closed.
-func (s *Service) resolveProjectLocalRepoForEject(ctx context.Context, cfg Config, projectID, repoID string) (string, error) {
+// (only when allowProjectMapping is true) and/or explicitly bound non-local-only team worktrees
+// for projectID (requiring exact wt.RepoID == repoID when requireExactRepoID is true).
+// Any conflict, broken explicit mapping, multi-repo ambiguity, or missing binding fails closed.
+func (s *Service) resolveProjectLocalRepoForEject(ctx context.Context, cfg Config, projectID, repoID string, allowProjectMapping, requireExactRepoID bool) (string, error) {
 	projectID = strings.TrimSpace(projectID)
 	repoID = strings.TrimSpace(repoID)
 	if projectID == "" {
 		return "", errors.New("缺少项目标识，无法解析项目本地仓库")
 	}
+	if repoID != "" && cfg.RepoPaths != nil {
+		if raw, ok := cfg.RepoPaths[repoID]; ok && strings.TrimSpace(raw) != "" {
+			return "", fmt.Errorf("仓库 %s 配置的本地仓库映射不存在或不是有效目录: %s", repoID, expandHome(strings.TrimSpace(raw)))
+		}
+	}
 
 	var mappedRoot, mappedCommon string
 	hasMapped := false
-	if cfg.RepoPaths != nil {
+	if allowProjectMapping && cfg.RepoPaths != nil {
 		if raw, ok := cfg.RepoPaths[projectID]; ok && strings.TrimSpace(raw) != "" {
 			hasMapped = true
 			abs := expandHome(strings.TrimSpace(raw))
@@ -463,7 +498,12 @@ func (s *Service) resolveProjectLocalRepoForEject(ctx context.Context, cfg Confi
 			if wt.LocalOnly || strings.TrimSpace(wt.ProjectID) != projectID {
 				continue
 			}
-			if repoID != "" && strings.TrimSpace(wt.RepoID) != "" && strings.TrimSpace(wt.RepoID) != repoID {
+			wtRepoID := strings.TrimSpace(wt.RepoID)
+			if requireExactRepoID {
+				if repoID == "" || wtRepoID != repoID {
+					continue
+				}
+			} else if repoID != "" && wtRepoID != "" && wtRepoID != repoID {
 				continue
 			}
 			if !wt.Exists {
