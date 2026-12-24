@@ -26,6 +26,10 @@ type User struct {
 	IsPlatformAdmin bool      `json:"isPlatformAdmin,omitempty"`
 	AuthTime        time.Time `json:"authTime"`
 	AvatarURL       string    `json:"avatarUrl,omitempty"`
+	FeishuOpenID    string    `json:"feishuOpenId,omitempty"`
+	FeishuUnionID   string    `json:"feishuUnionId,omitempty"`
+	FeishuUserID    string    `json:"feishuUserId,omitempty"`
+	FeishuEmail     string    `json:"feishuEmail,omitempty"`
 }
 
 // ToDomain 将 auth.User 转换为持久化层实体 domain.User。

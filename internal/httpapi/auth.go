@@ -320,7 +320,9 @@ func (h *authHandlers) authCurrent(c *gin.Context) {
 		if h.isUserDisabled(user.ID, user.LoginName) {
 			h.clearAuthCookie(c.Writer, c.Request)
 		} else {
-			user.AvatarURL = auth.AvatarURL(user.LoginName, 100)
+			if strings.TrimSpace(user.AvatarURL) == "" {
+				user.AvatarURL = auth.AvatarURL(user.LoginName, 100)
+			}
 			if token, signErr := h.getAuthClient().SignUser(user); signErr == nil && token != "" {
 				h.setAuthCookie(c.Writer, c.Request, token)
 			}
@@ -343,7 +345,9 @@ func (h *authHandlers) authCurrent(c *gin.Context) {
 			} else {
 				if user.LoginName != "" {
 					h.syncAuthUserRecord(user, "cookie")
-					user.AvatarURL = auth.AvatarURL(user.LoginName, 100)
+					if strings.TrimSpace(user.AvatarURL) == "" {
+						user.AvatarURL = auth.AvatarURL(user.LoginName, 100)
+					}
 				}
 				if h.isUserDisabled(user.ID, user.LoginName) {
 					h.clearAuthCookie(c.Writer, r)

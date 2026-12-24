@@ -50,9 +50,10 @@ type deps struct {
 	authClient *auth.Client
 	api        http.Handler
 	// passwordAttempts is this server's brute-force budget (auth_password.go).
-	passwordAttempts *passwordLimiter
-	revokedSessions  *sessionRevocationStore
-	envProber        *envprobe.ProbeManager
+	passwordAttempts  *passwordLimiter
+	revokedSessions   *sessionRevocationStore
+	feishuStates      *feishuOAuthStateStore
+	envProber         *envprobe.ProbeManager
 	runnerProfiles    *stdsync.Map
 	runnerControls    *runnerControlHub
 	runners           *runnersHandlers
@@ -107,12 +108,12 @@ type Server struct {
 	notifications   *notificationHandlers
 	botInteractions *botInteractionHandlers
 	botIdentities   *botIdentityHandlers
-	know            *knowledgeHandlers   // knowledge.go / knowledge_proxy.go
-	codeReview      *codeReviewHandlers  // codereview.go
-	webuddyKB       *webuddyKBHandlers       // webuddy_kb.go
-	webuddyEnv      *webuddyEnvHandlers      // webuddy_env.go
-	webuddyAutoTest *webuddyAutoTestHandlers // webuddy_autotest.go
-	webuddyMCPv2    *webuddyMCPv2Handlers    // webuddy_mcp_v2.go
+	know            *knowledgeHandlers        // knowledge.go / knowledge_proxy.go
+	codeReview      *codeReviewHandlers       // codereview.go
+	webuddyKB       *webuddyKBHandlers        // webuddy_kb.go
+	webuddyEnv      *webuddyEnvHandlers       // webuddy_env.go
+	webuddyAutoTest *webuddyAutoTestHandlers  // webuddy_autotest.go
+	webuddyMCPv2    *webuddyMCPv2Handlers     // webuddy_mcp_v2.go
 	onboarding      *collabOnboardingHandlers // collab_onboarding.go
 }
 
@@ -152,6 +153,7 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 		authClient:       auth.NewClientFromEnv(),
 		passwordAttempts: newPasswordLimiter(),
 		revokedSessions:  newSessionRevocationStore(),
+		feishuStates:     newFeishuOAuthStateStore(),
 		envProber:        envprobe.NewProbeManager(envprobe.DefaultProbeTTL),
 		runnerProfiles:   &stdsync.Map{},
 	}
@@ -500,6 +502,10 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 	g.GET("/api/auth/gongfeng", api.auth.gongfengOAuthStatus)
 	g.GET("/api/auth/gongfeng/start", api.auth.gongfengOAuthStart)
 	g.GET("/api/auth/gongfeng/callback", api.auth.gongfengOAuthCallback)
+	g.GET("/api/auth/feishu/status", api.auth.feishuOAuthStatus)
+	g.GET("/api/auth/feishu/login", api.auth.feishuOAuthLogin)
+	g.GET("/api/auth/feishu/start", api.auth.feishuOAuthLogin)
+	g.GET("/api/auth/feishu/callback", api.auth.feishuOAuthCallback)
 	g.GET("/api/auth/github", api.github.status)
 	g.PUT("/api/auth/github/config", api.github.configure)
 	g.POST("/api/auth/github/device", api.github.start)
@@ -1279,7 +1285,7 @@ func (s *Server) bootstrap(c *gin.Context) {
 		"activeTenantId": activeTenantID,
 		"tenants":        tenantSummaries,
 		"storage":        s.repo.StorageInfo(),
-		"capabilities": map[string]bool{"docker": runtime.DockerReady()},
+		"capabilities":   map[string]bool{"docker": runtime.DockerReady()},
 		// Set when users without their own CodeBuddy API Key can still chat
 		// and run SOPs on the platform's shared key, limited to these models
 		// (sponsoredModel is the default).

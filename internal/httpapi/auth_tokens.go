@@ -100,7 +100,7 @@ func protectedAccessPath(path string) bool {
 	switch path {
 	// gongfeng/start checks the session itself so a signed-out browser
 	// gets a page that says so, not a bare JSON 401.
-	case "/api/health", "/api/auth/password", "/api/auth/setup", "/api/auth/register", "/api/auth/current", "/api/auth/exchange", "/api/auth/logout", "/api/auth/local", "/api/auth/photo", "/api/auth/gongfeng/start", "/api/auth/gongfeng/callback", "/api/onboarding/exchange":
+	case "/api/health", "/api/auth/password", "/api/auth/setup", "/api/auth/register", "/api/auth/current", "/api/auth/exchange", "/api/auth/logout", "/api/auth/local", "/api/auth/photo", "/api/auth/gongfeng/start", "/api/auth/gongfeng/callback", "/api/auth/feishu/status", "/api/auth/feishu/login", "/api/auth/feishu/start", "/api/auth/feishu/callback", "/api/onboarding/exchange":
 		return false
 	default:
 		if strings.HasPrefix(path, "/api/auth/photo/") {
@@ -253,6 +253,16 @@ func (d deps) annotateUser(user *auth.User) *auth.User {
 	}
 	if d.repo != nil {
 		user.IsPlatformAdmin = d.repo.IsPlatformAdmin(user.LoginName)
+		if strings.TrimSpace(user.FeishuOpenID) == "" && user.ID > 0 {
+			if bindings, err := d.repo.BotUserBindings(user.ID); err == nil && len(bindings) > 0 {
+				for _, b := range bindings {
+					if sid := strings.TrimSpace(b.SenderID); sid != "" {
+						user.FeishuOpenID = sid
+						break
+					}
+				}
+			}
+		}
 		return user
 	}
 	user.IsPlatformAdmin = repo.IsAllowlistedPlatformAdmin(user.LoginName)
