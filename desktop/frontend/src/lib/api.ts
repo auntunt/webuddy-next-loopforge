@@ -15,6 +15,7 @@ import type {
   TasteAtom,
   WorkspaceSessionSync,
 } from './types';
+export type { OnboardingStatus as OnboardingSessionStatus, OnboardingUserInfo } from './onboarding';
 
 declare global {
   interface Window {
@@ -64,6 +65,15 @@ export async function pickRepoFolder(): Promise<string> {
     return await window.go.main.App.PickRepoFolder();
   }
   return '';
+}
+
+export function openExternalURL(url: string): void {
+  if (typeof window === 'undefined') return;
+  if (window.go?.main?.App?.OpenExternalURL) {
+    void window.go.main.App.OpenExternalURL(url);
+    return;
+  }
+  window.open(url, '_blank', 'noopener,noreferrer');
 }
 
 export class ApiError extends Error {
