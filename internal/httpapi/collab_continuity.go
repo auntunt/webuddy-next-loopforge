@@ -4958,14 +4958,22 @@ func (h *collabHandlers) ingestLoopEvent(c *gin.Context) {
 				deliveryKind := strings.TrimSpace(in.DeliveryKind)
 				sourcesForCheck, _ := tx.ListCollabSources(t.ID)
 				contract, _ := effectiveTopicDeliverableContract(fresh, entries, sourcesForCheck)
-				if deliveryKind != "text_answer" && adoptedCV >= max(1, fresh.ContextVersion) && (in.CommitChanged != nil || baseRef != "" || hasNonDeletedFile || contract.HasConstraints()) {
+				topicGoalText := strings.TrimSpace(fresh.Title + "\n" + fresh.DocMarkdown + "\n" + fresh.AcceptanceCriteria)
+				textAnswerContent := strings.TrimSpace(nonEmptyStr(in.Detail, in.Summary))
+				if strings.TrimSpace(in.Summary) != "" && strings.TrimSpace(in.Detail) != "" && !strings.Contains(in.Detail, in.Summary) {
+					textAnswerContent = strings.TrimSpace(in.Summary + "\n" + in.Detail)
+				}
+				if (deliveryKind != "text_answer" || hasNonDeletedFile) && adoptedCV >= max(1, fresh.ContextVersion) && (in.CommitChanged != nil || baseRef != "" || hasNonDeletedFile || contract.HasConstraints()) {
 					mf, vf, issues := domain.ValidateDeliverables(contract, dFiles, topicSourceExcludeNames(sourcesForCheck))
 					missingFiles = appendUniqueFold(missingFiles, mf...)
 					violatingFiles = appendUniqueFold(violatingFiles, vf...)
 					deliverableIssues = appendUniqueFold(deliverableIssues, issues...)
 				}
-				if deliveryKind == "text_answer" && (contract.HasConstraints() || domain.LooksLikeNoChangesOutput(in.Summary+"\n"+in.Detail)) {
-					deliveryKind = "artifact"
+				if deliveryKind == "text_answer" {
+					isTextGoal := !contract.RequiresArtifactFiles() && domain.IsTextOnlyDeliveryGoal(topicGoalText, contract.ExpectedFiles)
+					if contract.RequiresArtifactFiles() || !isTextGoal || !domain.HasSubstantiveTextAnswer(textAnswerContent) || len(violatingFiles) > 0 || len(deliverableIssues) > 0 {
+						deliveryKind = "artifact"
+					}
 				}
 				curHead := strings.TrimSpace(in.HeadCommit)
 				publishedRef := strings.TrimSpace(in.PublishedRef)
@@ -5060,7 +5068,7 @@ func (h *collabHandlers) ingestLoopEvent(c *gin.Context) {
 
 				hasArtifact := false
 				if deliveryKind == "text_answer" {
-					hasArtifact = strings.TrimSpace(nonEmptyStr(in.Summary, in.Detail)) != ""
+					hasArtifact = domain.HasSubstantiveTextAnswer(textAnswerContent)
 				} else if repairedPriorDelivery {
 					hasArtifact = true
 				} else {

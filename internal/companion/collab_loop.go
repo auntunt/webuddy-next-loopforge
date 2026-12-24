@@ -1280,7 +1280,7 @@ func (s *CollabLoopState) wait(reason string) {
 func (s *CollabLoopState) waitQuestion(question string) {
 	q := strings.TrimSpace(question)
 	if q == "" {
-		s.wait("工具需要人工确认，请查看本机执行记录")
+		s.wait("执行已暂停等待人工确认（未返回具体原因），请查看本机执行记录")
 		return
 	}
 	s.Status = "waiting_human"
@@ -1328,7 +1328,39 @@ func extractDecisionQuestion(output, lastErr string) string {
 	}
 	trimmedErr := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(lastErr), errLoopDecision.Error()))
 	trimmedErr = strings.TrimLeft(trimmedErr, ":：-— \t\n")
-	return extractFrom(trimmedErr)
+	if q := extractFrom(trimmedErr); q != "" {
+		return q
+	}
+	// Surface the concrete blocking cause/output rather than replacing it with
+	// a misleading generic "tool requires manual confirmation" fallback.
+	fallback := strings.TrimSpace(CleanTerminalText([]byte(trimmedErr)))
+	if fallback == "" {
+		fallback = strings.TrimSpace(CleanTerminalText([]byte(output)))
+	}
+	if fallback == "" {
+		return ""
+	}
+	lines := strings.Split(fallback, "\n")
+	kept := make([]string, 0, 4)
+	for _, ln := range lines {
+		t := strings.TrimSpace(ln)
+		if t == "" {
+			continue
+		}
+		kept = append(kept, t)
+		if len(kept) >= 4 {
+			break
+		}
+	}
+	joined := strings.TrimSpace(strings.Join(kept, "；"))
+	if joined == "" {
+		return ""
+	}
+	runes := []rune(joined)
+	if len(runes) > 360 {
+		joined = strings.TrimSpace(string(runes[:360])) + "…"
+	}
+	return "执行已暂停，需要人工确认：" + joined
 }
 
 func stripBakedRulesSection(prompt string) string {
@@ -1982,6 +2014,9 @@ func verifyLoop(ctx context.Context, s CollabLoopState) (string, error) {
 	if strings.TrimSpace(s.VerifyCmd) != "" {
 		return loopCommand(ctx, s.WorkspacePath, "sh", "-c", s.VerifyCmd)
 	}
+	if canVerifyAsCleanTextOnlyDelivery(ctx, s) {
+		return "只读/咨询文字报告已核验（工作区无改动）", nil
+	}
 	review, err := runAstraReview(ctx, s.WorkspacePath, "review", "--uncommitted")
 	if err != nil {
 		return "", err
@@ -2182,10 +2217,17 @@ func checkLoopDeliverables(s CollabLoopState, files []OutcomeFile, commitChanged
 	return out, missing, kind, err
 }
 
-func checkLoopDeliverablesWithContract(s CollabLoopState, files []OutcomeFile, commitChanged, isRealRun bool) ([]OutcomeFile, []string, []string, []string, string, error) {
+func loopGoalAndContract(s CollabLoopState, isRealRun bool) (string, domain.DeliverableContract) {
 	goalText := strings.TrimSpace(s.BaseGoalPrompt)
 	if goalText == "" {
 		goalText = stripBakedRulesSection(s.GoalPrompt)
+	}
+	if title := strings.TrimSpace(s.TopicTitle); title != "" && !strings.Contains(goalText, title) {
+		if goalText != "" {
+			goalText = title + "\n" + goalText
+		} else {
+			goalText = title
+		}
 	}
 	contract := domain.DeliverableContract{
 		ExpectedFiles:  s.ExpectedFiles,
@@ -2197,7 +2239,45 @@ func checkLoopDeliverablesWithContract(s CollabLoopState, files []OutcomeFile, c
 		d := domain.ParseDeliverableDirective(goalText, nil)
 		contract = domain.ApplyDeliverableContract(domain.DeliverableContract{}, d, "goal", s.ContextVersion)
 	}
-	contract = contract.Normalize()
+	return goalText, contract.Normalize()
+}
+
+func canVerifyAsCleanTextOnlyDelivery(ctx context.Context, s CollabLoopState) bool {
+	if strings.TrimSpace(s.VerifyCmd) != "" {
+		return false
+	}
+	goalText, contract := loopGoalAndContract(s, true)
+	if contract.RequiresArtifactFiles() || !domain.IsTextOnlyDeliveryGoal(goalText, contract.ExpectedFiles) {
+		return false
+	}
+	if !domain.HasSubstantiveTextAnswer(s.ExecutionOutput) {
+		return false
+	}
+	if strings.TrimSpace(s.WorkspacePath) == "" {
+		return true
+	}
+	if s.baseline != nil {
+		files := DiffWorkspaceSinceBaseline(s.WorkspacePath, s.baseline)
+		for _, f := range files {
+			if f.Change != "deleted" && strings.TrimSpace(f.Path) != "" {
+				return false
+			}
+		}
+		if baseHead := strings.TrimSpace(s.baseline.Head); baseHead != "" {
+			if outHead, hErr := gitOutput(ctx, s.WorkspacePath, "rev-parse", "--verify", "HEAD"); hErr == nil {
+				if curHead := strings.TrimSpace(outHead); curHead != "" && curHead != baseHead {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	_, changes := workspaceStatus(ctx, s.WorkspacePath)
+	return len(changes) == 0
+}
+
+func checkLoopDeliverablesWithContract(s CollabLoopState, files []OutcomeFile, commitChanged, isRealRun bool) ([]OutcomeFile, []string, []string, []string, string, error) {
+	goalText, contract := loopGoalAndContract(s, isRealRun)
 	expected := contract.ExpectedFiles
 	actualPaths := make([]string, 0, len(files))
 	hasRealFile := false
@@ -2262,12 +2342,15 @@ func checkLoopDeliverablesWithContract(s CollabLoopState, files []OutcomeFile, c
 		}
 	}
 	if !hasRealFile && !commitChanged {
+		if !contract.RequiresArtifactFiles() && domain.IsTextOnlyDeliveryGoal(goalText, expected) {
+			if domain.HasSubstantiveTextAnswer(s.ExecutionOutput) {
+				return files, nil, nil, nil, "text_answer", nil
+			}
+			return files, nil, nil, nil, "artifact", errors.New("只读/咨询任务未返回有效文字结果，无法作为有效交付")
+		}
 		if isRealRun {
 			if noChanges {
 				return files, nil, nil, nil, "artifact", errors.New("本轮执行未产生任何文件改动或新提交（工具返回无变更）")
-			}
-			if !contract.HasConstraints() && domain.IsConsultationGoal(goalText, expected) && len([]rune(strings.TrimSpace(s.ExecutionOutput))) >= 12 {
-				return files, nil, nil, nil, "text_answer", nil
 			}
 			if strings.TrimSpace(s.VerifyCmd) == "" {
 				return files, nil, nil, nil, "artifact", errors.New("本轮执行未产生任何文件改动或新提交，无法作为有效交付")

@@ -61,6 +61,53 @@ func TestConsultationAndNoChangesHelpers(t *testing.T) {
 	if IsConsultationGoal("咨询：导出权限方案，请新建 policy.md", nil) {
 		t.Fatal("explicit create verb must not be consultation")
 	}
+	if !IsConsultationGoal("咨询：导出权限方案，不要修改代码，给出简要建议即可。", nil) {
+		t.Fatal("consultation with negated mutation phrase should still be consultation")
+	}
+
+	// Read-only report goals (WTS-2 style) & negated mutation phrases.
+	wts2Goal := "WTS-2：这是隔离只读验证，仅在当前关联的 Webuddy-team-sim-20261224-0618 worktree 中执行。请报告工作区绝对路径、Git 当前分支和 HEAD 短提交，列出根目录文件名，并摘要 README 前几段。不要读取 .env、密钥或个人数据；不要修改文件、运行服务、提交、推送或部署。完成后返回结果。"
+	if !IsReadOnlyReportGoal(wts2Goal, nil) || !IsTextOnlyDeliveryGoal(wts2Goal, nil) {
+		t.Fatal("WTS-2 explicit read-only goal should qualify as read-only text delivery")
+	}
+	if !IsReadOnlyReportGoal("列出根目录并摘要 README 前几段，不要修改任何文件。", nil) {
+		t.Fatal("no-modification + report cue should qualify as read-only text delivery")
+	}
+	if !IsReadOnlyReportGoal("Read-only inspection: do not modify any files, report git branch and README summary.", nil) {
+		t.Fatal("English read-only inspection should qualify")
+	}
+
+	// Negative controls: normal code-modification tasks or affirmative mutations after negation MUST NOT match.
+	for _, neg := range []string{
+		"修复登录接口空指针",
+		"支持批量导出（仅导出已核验记录）",
+		"不要修改旧文件，请新建 report.md",
+		"不要改动业务代码，只修复登录 bug",
+		"不要删除旧数据，修改导出脚本",
+		"只读检查后顺便修复 README 错别字",
+		"不要修改 config.yaml",
+		"don't modify existing files, fix the login bug",
+	} {
+		if IsReadOnlyReportGoal(neg, nil) || IsTextOnlyDeliveryGoal(neg, nil) {
+			t.Fatalf("must NOT classify non-readonly/mutating goal as text-only: %q", neg)
+		}
+	}
+	if IsReadOnlyReportGoal(wts2Goal, []string{"report.md"}) {
+		t.Fatal("goal with explicit expectedFiles must not be read-only text delivery")
+	}
+
+	// Substantive text answer check: rejects empty & bare no-changes stubs, allows real reports mentioning no-changes.
+	for _, emptyOrStub := range []string{"", "   ", "No changes made.", "未作任何修改。", "The working tree is clean."} {
+		if HasSubstantiveTextAnswer(emptyOrStub) {
+			t.Fatalf("empty/bare stub must NOT be substantive text answer: %q", emptyOrStub)
+		}
+	}
+	if !HasSubstantiveTextAnswer("建议按项目成员角色分级授权。") {
+		t.Fatal("real consultation text answer should be substantive")
+	}
+	if !HasSubstantiveTextAnswer("## WTS-2 只读验证通过\n当前分支：Webuddy-team-sim-20261224-0618\nHEAD：164bf19\n工作区无变更（working tree is clean），未作任何修改。") {
+		t.Fatal("substantive read-only report mentioning clean tree/no changes should pass")
+	}
 }
 
 func TestDeliverableMatchingAndDirectives(t *testing.T) {

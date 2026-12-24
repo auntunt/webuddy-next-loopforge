@@ -52,10 +52,15 @@ var (
 	forbidExtRe       = regexp.MustCompile(`(?i)(?:不再|不要|无需(?:再)?|不需要|停止|取消|禁止)\s*(?:交付|生成|输出|导出|保留|提供|产生|产出|使用)?\s*[^\n，,。；;！？!]{0,12}` + formatWordPattern)
 	bareFormatRe      = regexp.MustCompile(`(?i)` + formatWordPattern)
 
-	noChangesOutputRe = regexp.MustCompile(`(?i)(?:^|\b)(?:no changes(?:\s+were)?\s+made|nothing to commit|no files?\s+(?:were\s+)?(?:changed|modified|created|updated|written)|working tree clean)(?:\b|[.!])|未作(?:任何)?修改|没有(?:任何)?(?:修改|改动|变更)|无需修改|未生成(?:任何)?文件`)
-	consultCueRe      = regexp.MustCompile(`(?i)咨询|请问|问答|答疑|如何|为什么|怎么(?:做|设计|规划|选)|方案建议|调研|解释一下|说明一下|评估一下|给出(?:简要)?建议|how (?:to|should|do i)|why (?:does|is)|explain|advice|recommend`)
-	strongMutateCueRe = regexp.MustCompile(`(?i)新建|创建|生成|修复|写入|保存为|删除|编写|补(?:充|齐)|create|generate|write|fix|delete`)
-	mutateCueRe       = regexp.MustCompile(`(?i)新建|创建|生成|修改|修复|改动|实现|重构|写入|保存为|删除|编写|补充|新增|开发|patch|implement|refactor|create|generate|write|fix|delete|modify`)
+	noChangesOutputRe     = regexp.MustCompile(`(?i)(?:^|\b)(?:no changes(?:\s+were)?\s+made|nothing to commit|no files?\s+(?:were\s+)?(?:changed|modified|created|updated|written)|working tree (?:is )?clean)(?:\b|[.!])|未作(?:任何)?修改|没有(?:任何)?(?:修改|改动|变更)|无需修改|未生成(?:任何)?文件`)
+	consultCueRe          = regexp.MustCompile(`(?i)咨询|请问|问答|答疑|如何|为什么|怎么(?:做|设计|规划|选)|方案建议|调研|解释一下|说明一下|评估一下|给出(?:简要)?建议|how (?:to|should|do i)|why (?:does|is)|explain|advice|recommend`)
+	strongMutateCueRe     = regexp.MustCompile(`(?i)新建|创建|生成|修复|写入|保存为|删除|编写|补(?:充|齐)|create|generate|write|fix|delete`)
+	mutateCueRe           = regexp.MustCompile(`(?i)新建|创建|生成|修改|修复|改动|实现|重构|写入|保存为|删除|编写|补充|新增|开发|patch|implement|refactor|create|generate|write|fix|delete|modify`)
+	negatedMutateClauseRe = regexp.MustCompile(`(?i)(?:不要(?:再)?|请勿|切勿|严禁|禁止|不得|不能|无需(?:再)?|不需要(?:再)?|勿|不(?:做|进行)?|do\s+not|don't|never|without)\s*(?:任何)?(?:(?:修改|改动|更改|变更|编辑|新建|创建|生成|修复|实现|重构|写入|保存|删除|编写|补充|新增|开发|运行(?:服务)?|启动(?:服务)?|提交|推送|部署|modify(?:ing)?|edit(?:ing)?|chang(?:e|ing)|creat(?:e|ing)|generat(?:e|ing)|writ(?:e|ing)|fix(?:ing)?|delet(?:e|ing)|implement(?:ing)?|refactor(?:ing)?|patch(?:ing)?|run(?:ning)?|start(?:ing)?|commit(?:ting)?|push(?:ing)?)(?:\s*(?:任何)?(?:文件|代码|仓库|目录|内容|数据|配置|服务|any\s+files?|files?|code))?\s*(?:[、/]|以及|和|或|或者|or|and)?\s*)+`)
+	readOnlyExplicitRe    = regexp.MustCompile(`(?i)只读|read[- ]?only|readonly|只看不改|仅检查不修改`)
+	noFileMutationCueRe   = regexp.MustCompile(`(?i)(?:不要(?:再)?|请勿|切勿|严禁|禁止|不得|无需(?:再)?|不需要(?:再)?|勿|不)\s*(?:任何)?(?:修改|改动|更改|写入|新建|创建|生成|编辑|变更)\s*(?:任何)?(?:文件|代码|仓库|目录|内容)|无需(?:产出|生成|输出)文件|do\s+not\s+(?:modify|edit|change|write)|don't\s+(?:modify|edit|change|write)|no\s+file\s+changes?|without\s+(?:modifying|editing|changing)`)
+	readOnlyReportCueRe   = regexp.MustCompile(`(?i)报告|列出|清单|摘要|总结|汇总|检查|核验|验证|巡检|排查|查看|确认|盘点|统计|分析|说明|输出|返回结果|report|list|summar(?:y|ize)|inspect|check|verify|audit|overview`)
+	textAnswerTrimRe      = regexp.MustCompile(`[\s\p{P}\p{S}]+`)
 )
 
 // DeliverableContract captures the effective deliverable rules for a single
@@ -78,6 +83,11 @@ type DeliverableFile struct {
 // HasConstraints reports whether the contract imposes any file or format rule.
 func (c DeliverableContract) HasConstraints() bool {
 	return len(c.ExpectedFiles) > 0 || len(c.OnlyExts) > 0 || len(c.ForbiddenFiles) > 0 || len(c.ForbiddenExts) > 0
+}
+
+// RequiresArtifactFiles reports whether the contract requires concrete file outputs.
+func (c DeliverableContract) RequiresArtifactFiles() bool {
+	return len(c.ExpectedFiles) > 0 || len(c.OnlyExts) > 0
 }
 
 // Normalize returns a canonical copy of c with deduplicated paths and lowercase extensions.
@@ -1200,6 +1210,22 @@ func LooksLikeNoChangesOutput(text string) bool {
 	return noChangesOutputRe.MatchString(strings.TrimSpace(text))
 }
 
+func stripNegatedMutationPhrases(text string) string {
+	return negatedMutateClauseRe.ReplaceAllString(text, " ")
+}
+
+// HasSubstantiveTextAnswer reports whether output contains real text content
+// beyond empty whitespace or a bare "no changes made" disclaimer.
+func HasSubstantiveTextAnswer(text string) bool {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return false
+	}
+	remainder := noChangesOutputRe.ReplaceAllString(trimmed, " ")
+	remainder = textAnswerTrimRe.ReplaceAllString(remainder, "")
+	return len([]rune(remainder)) >= 12
+}
+
 // IsConsultationGoal reports whether a topic reads like a pure advisory/Q&A
 // request that does not require workspace file edits.
 func IsConsultationGoal(text string, expectedFiles []string) bool {
@@ -1210,10 +1236,37 @@ func IsConsultationGoal(text string, expectedFiles []string) bool {
 	if trimmed == "" || !consultCueRe.MatchString(trimmed) {
 		return false
 	}
+	affirmative := stripNegatedMutationPhrases(trimmed)
 	if strings.Contains(trimmed, "咨询：") || strings.Contains(trimmed, "咨询:") || strings.HasPrefix(trimmed, "请问") {
-		return !strongMutateCueRe.MatchString(trimmed)
+		return !strongMutateCueRe.MatchString(affirmative)
 	}
-	return !mutateCueRe.MatchString(trimmed)
+	return !mutateCueRe.MatchString(affirmative)
+}
+
+// IsReadOnlyReportGoal reports whether a topic explicitly requests a read-only
+// inspection or report without workspace file modifications or artifacts.
+func IsReadOnlyReportGoal(text string, expectedFiles []string) bool {
+	if len(expectedFiles) > 0 {
+		return false
+	}
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return false
+	}
+	if !readOnlyExplicitRe.MatchString(trimmed) {
+		if !(noFileMutationCueRe.MatchString(trimmed) && readOnlyReportCueRe.MatchString(trimmed)) {
+			return false
+		}
+	}
+	affirmative := stripNegatedMutationPhrases(trimmed)
+	return !mutateCueRe.MatchString(affirmative)
+}
+
+// IsTextOnlyDeliveryGoal reports whether a topic can legitimately complete with
+// a substantive text result and zero workspace file changes (either consultation
+// Q&A or an explicit read-only report goal).
+func IsTextOnlyDeliveryGoal(text string, expectedFiles []string) bool {
+	return IsConsultationGoal(text, expectedFiles) || IsReadOnlyReportGoal(text, expectedFiles)
 }
 
 // ArtifactFormatLabel extracts a concise uppercase extension label (e.g. "CSV",
