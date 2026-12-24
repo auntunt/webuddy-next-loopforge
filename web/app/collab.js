@@ -1,5 +1,5 @@
 // Collaborative topics: Git-backed live doc, source archival, Anthropic-style high-signal AI audit cards, and lightweight batch swipe review.
-const collabUI = {projectId: '', filterInitialized: false, projectSwitching: false, inFlightCreateKeys: new Set(), createNotices: {}, topics: [], detail: null, inbox: null, loadError: '', topicsCollapsed: false, topicsToggled: false, revision: 0, centerTab: 'doc', tool: '', toolExplicit: false, swipe: {items: [], index: 0, passed: [], rejected: []}};
+const collabUI = {projectId: '', filterInitialized: false, projectSwitching: false, inFlightCreateKeys: new Set(), createNotices: {}, topics: [], detail: null, inbox: null, loadError: '', topicsCollapsed: false, topicsToggled: false, revision: 0, centerTab: 'doc', tool: '', toolExplicit: false, previewByKey: {}, swipe: {items: [], index: 0, passed: [], rejected: []}};
 function collabProjects() { return state.data?.projects || []; }
 function collabValidProject(id) { return !!id && collabProjects().some(p => p.id === id); }
 function collabResolveCreateProject(explicit) {
@@ -2345,6 +2345,7 @@ function collabRender() {
     <aside class="ct-timeline">
       <div id="ctQuestions"></div>
       <div id="ctResult" tabindex="-1"></div>
+      <div id="ctCandidatePreview" class="ct-preview-host" hidden></div>
       <div id="ctFollowNotice" class="ct-device-picker" hidden></div>
       <form id="ctFollow" hidden><label>继续修改<textarea name="text" ${Number(collabUI.detail?.workSummary?.lateFeedbackCount || 0) > 0 ? '' : 'required'} rows="4"></textarea></label><button class="ct-btn-primary">提交修改要求</button></form>
       <form id="ctEntry"><span id="ctCommentState" class="ct-muted" role="status"></span>
@@ -4399,8 +4400,18 @@ function collabResultHTML(d, {candidate:c, ai, receipt, questions, accepted, has
         ${lateItems.length ? `<ul>${lateItems.map(lf => `<li>${lf.authorName ? `<strong>${esc(lf.authorName)}</strong>：` : ''}${esc(lf.body || lf.summary || '')}</li>`).join('')}</ul>` : ''}
       </div>`
     : '';
+  const candIdentityHTML = collabCandidateIdentityHTML(d, c);
+  const previewBtnDisabled = !c?.id || returned || notCurrent || runActiveNewRound || incomplete;
+  const previewBtnTitle = returned
+    ? '该版本已退回，请等待下一版候选'
+    : runActiveNewRound
+      ? '新一轮执行中，请等待新版本'
+      : incomplete
+        ? '交付证据待补齐'
+        : '启动当前冻结版本的隔离体验环境（独立测试数据，不影响生产）';
   return `<article class="ct-card" style="overflow-wrap:anywhere">
     <h2>结果交付卡 · ${esc(c?.versionLabel || 'AI 会话')} · ${verifiedLabel}</h2>
+    ${candIdentityHTML}
     <p>${esc(c?.evidenceSummary || ai?.summary || ai?.bodyMarkdown || '查看时间线中的完整记录')}</p>
     ${lateNoticeHTML}
     ${primaryArtifacts.length ? `<div class="ct-primary-artifacts">${primaryArtifacts.map(renderArtifact).join('')}</div>` : ''}
@@ -4408,6 +4419,8 @@ function collabResultHTML(d, {candidate:c, ai, receipt, questions, accepted, has
     ${nextRules.length ? `<details><summary>另有 ${nextRules.length} 条新增普通规则（生效于下次）</summary><ul>${nextRules.map(r => `<li><code>${esc(r.id)}@v${r.version || 1}</code> ${esc(r.title)}${r.approvedBy ? ' · 审批人：' + esc(r.approvedBy) : ''}</li>`).join('')}</ul></details>` : ''}
     <details><summary>查看产物与技术细节</summary>
       ${ref ? `<p>版本 <code>${esc(ref)}</code></p>` : ''}
+      ${c?.frozenCommitSha ? `<p>冻结提交 <code>${esc(c.frozenCommitSha)}</code></p>` : ''}
+      ${c?.frozenTreeSha ? `<p>不可变树 <code>${esc(c.frozenTreeSha)}</code></p>` : ''}
       ${d.topic.baseBranch ? `<p>基线分支 <code>${esc(d.topic.baseBranch)}</code></p>` : ''}
       ${extraArtifacts.map(renderArtifact).join('')}
       ${(c?.checks || []).map(ck => `<p>验证：${esc(ck.name)} · ${esc(ck.status)}</p>`).join('')}
@@ -4417,6 +4430,7 @@ function collabResultHTML(d, {candidate:c, ai, receipt, questions, accepted, has
     ${showTeamCollabHint ? `<p class="ct-muted">${notDesignatedSigner ? `主责人：${esc(topicOwner)} · 业务签收由指定签收人（${esc(d.topic?.signerName || topicOwner)}）完成，同项目成员可核对后退回修改` : `主责人：${esc(topicOwner)} · 同项目成员均可核对后退回修改或确认完成`}</p>` : ''}
     ${!d.sheet ? '<p>交付单暂不可用，请等待刷新后验收</p>' : !c ? '<p>确认时将此会话登记为未验证的本地样例</p>' : ''}
     <div class="ct-card-actions">
+      ${c?.id ? `<button type="button" data-launch-preview ${previewBtnDisabled ? 'disabled' : ''} title="${esc(previewBtnTitle)}">立即体验（隔离预览）</button>` : ''}
       ${showStaleReverifyPrimary
         ? `<button type="button" class="ct-btn-primary" data-reverify ${reverifyInFlight ? 'disabled' : ''}>${reverifyLabel}</button>`
         : hasPendingLate && !acceptDisabled
@@ -4424,6 +4438,219 @@ function collabResultHTML(d, {candidate:c, ai, receipt, questions, accepted, has
           : `<button type="button" class="ct-btn-primary" data-accept ${acceptDisabled ? 'disabled' : ''}>${acceptLabel}</button>`}
       ${!(returned || runActiveNewRound || (accepted && !hasNextStage && d.topic.status === 'resolved') || (hasPendingLate && !acceptDisabled && !showStaleReverifyPrimary)) ? '<button type="button" data-follow>继续修改</button>' : ''}
     </div></article>`;
+}
+function collabShortSha(raw) {
+  const s = String(raw || '').trim();
+  return s ? s.slice(0, 8) : '';
+}
+function collabSafePreviewAuthUrl(raw) {
+  const s = String(raw || '').trim();
+  if (!/^\/app-preview\/_cand\/[^?#\s]+\/_auth\?code=[^#\s]+$/.test(s)) return '';
+  return s;
+}
+function collabCandidatePreviewKey(topicId, candidateId) {
+  return `${String(topicId || '').trim()}:${String(candidateId || '').trim()}`;
+}
+function collabGetCandidatePreviewState(topicId, candidateId) {
+  const key = collabCandidatePreviewKey(topicId, candidateId);
+  if (!collabUI.previewByKey || typeof collabUI.previewByKey !== 'object') collabUI.previewByKey = {};
+  return collabUI.previewByKey[key] || null;
+}
+function collabSetCandidatePreviewState(topicId, candidateId, patch) {
+  const key = collabCandidatePreviewKey(topicId, candidateId);
+  if (!collabUI.previewByKey || typeof collabUI.previewByKey !== 'object') collabUI.previewByKey = {};
+  const prev = collabUI.previewByKey[key] || {
+    open: false, busy: false, state: '', queuePosition: 0, activeCandidateId: '',
+    authBootstrapUrl: '', previewBaseUrl: '', frozenCommitSha: '', frozenTreeSha: '',
+    quickPaths: [], message: '', error: '', rev: 0,
+  };
+  const next = {...prev, ...patch};
+  collabUI.previewByKey[key] = next;
+  return next;
+}
+function collabCandidateStageLabel(cand, currentId) {
+  const st = String(cand?.latestStage || '').trim();
+  if (st === 'business_accepted') return '已签收';
+  if (st === 'returned') return '已退回';
+  if (cand?.id && cand.id === currentId) return '当前待验收';
+  return '历史版本';
+}
+function collabCandidateIdentityHTML(d, c) {
+  if (!c) return '';
+  const esc = escapeHTML;
+  const ver = c.versionLabel || (Number(c.round || 0) > 0 ? `V${c.round}` : '当前候选');
+  const commitSha = collabShortSha(c.frozenCommitSha || c.headCommit || c.commitOrRef);
+  const treeSha = collabShortSha(c.frozenTreeSha);
+  const branch = String(c.branch || c.expectedBranch || d?.topic?.baseBranch || '').trim();
+  const stageLbl = collabCandidateStageLabel(c, c.id);
+  const pills = [
+    `<span class="ct-pill ct-pill-status">版本 ${esc(ver)} · ${esc(stageLbl)}</span>`,
+    commitSha ? `<span class="ct-pill ct-pill-mono" title="冻结提交 SHA">提交 ${esc(commitSha)}</span>` : '',
+    treeSha ? `<span class="ct-pill ct-pill-mono" title="不可变内容树 SHA">树 ${esc(treeSha)}</span>` : '',
+    branch ? `<span class="ct-pill ct-pill-mono" title="分支">${esc(branch)}</span>` : '',
+  ].filter(Boolean).join('');
+  const allCands = Array.isArray(d?.sheet?.candidates) ? d.sheet.candidates : [];
+  let historyHTML = '';
+  if (allCands.length > 1) {
+    const items = allCands.map(it => {
+      const lbl = it.versionLabel || (Number(it.round || 0) > 0 ? `V${it.round}` : '候选');
+      const stLbl = collabCandidateStageLabel(it, c.id);
+      const tSha = collabShortSha(it.frozenTreeSha || it.frozenCommitSha || it.commitOrRef);
+      const isCur = it.id === c.id;
+      return `<span class="ct-cand-step${isCur ? ' is-current' : ''}" data-candidate-step="${esc(it.id || lbl)}">${esc(lbl)} · ${esc(stLbl)}${tSha ? ` (${esc(tSha)})` : ''}</span>`;
+    }).join('<span class="ct-cand-arrow" aria-hidden="true">→</span>');
+    historyHTML = `<div class="ct-candidate-history" data-candidate-history="true"><span class="ct-muted">同单版本轨迹：</span>${items}</div>`;
+  }
+  return `<div class="ct-candidate-identity" data-candidate-identity="true"><div class="ct-candidate-pills">${pills}</div>${historyHTML}</div>`;
+}
+function collabCandidatePreviewPanelHTML(t, c, pst) {
+  if (!c?.id || !pst || !pst.open) return '';
+  const esc = escapeHTML;
+  const ver = c.versionLabel || (Number(c.round || 0) > 0 ? `V${c.round}` : '当前候选');
+  const commitSha = collabShortSha(pst.frozenCommitSha || c.frozenCommitSha || c.commitOrRef);
+  const treeSha = collabShortSha(pst.frozenTreeSha || c.frozenTreeSha);
+  const safeUrl = collabSafePreviewAuthUrl(pst.authBootstrapUrl);
+  const verMeta = [ver, commitSha ? `提交 ${commitSha}` : '', treeSha ? `树 ${treeSha}` : ''].filter(Boolean).join(' · ');
+  let bodyHTML = '';
+  if (pst.busy && !safeUrl && pst.state !== 'queued') {
+    bodyHTML = `<p class="ct-muted">正在准备隔离体验环境，请稍候…</p>`;
+  } else if (pst.error) {
+    bodyHTML = `<div class="ct-preview-error" role="alert"><strong>隔离体验暂不可用</strong><p>${esc(pst.error)}</p></div>`;
+  } else if (pst.state === 'queued') {
+    bodyHTML = `<div class="ct-preview-queued" role="status"><strong>当前已有正在操作的预览，已排队第 ${esc(String(pst.queuePosition || 1))} 位</strong><p class="ct-muted">${esc(pst.message || '不会中断他人正在操作的预览，请稍后刷新排队状态。')}</p></div>`;
+  } else if (safeUrl) {
+    bodyHTML = `<iframe class="ct-preview-frame" data-preview-iframe="true" src="${esc(safeUrl)}" title="${esc(`隔离预览 ${ver}`)}" referrerpolicy="same-origin"></iframe>`;
+  } else {
+    bodyHTML = `<p class="ct-muted">${esc(pst.message || '点击「立即体验（隔离预览）」打开当前冻结版本。')}</p>`;
+  }
+  return `<section class="ct-card ct-preview-panel" data-candidate-preview-panel="${esc(c.id)}">
+    <div class="ct-preview-head">
+      <div>
+        <strong>隔离体验环境 · ${esc(verMeta)}</strong>
+        <p class="ct-muted">独立测试数据，不影响生产；双方按同一冻结版本核对。</p>
+      </div>
+      <div class="ct-preview-actions">
+        ${safeUrl ? `<button type="button" data-preview-new-tab ${pst.busy ? 'disabled' : ''}>新标签打开</button>` : ''}
+        ${safeUrl ? `<button type="button" data-preview-reset ${pst.busy ? 'disabled' : ''}>重置我的体验数据</button>` : ''}
+        ${pst.state === 'queued' || pst.error ? `<button type="button" data-preview-refresh ${pst.busy ? 'disabled' : ''}>重新检查</button>` : ''}
+        <button type="button" data-preview-stop ${pst.busy ? 'disabled' : ''}>关闭预览</button>
+      </div>
+    </div>
+    ${pst.message && safeUrl ? `<p class="ct-muted ct-preview-notice">${esc(pst.message)}</p>` : ''}
+    ${bodyHTML}
+  </section>`;
+}
+async function collabLaunchCandidatePreview(t, c, opts = {}) {
+  if (!t?.id || !c?.id) return;
+  const openNewTab = opts.openNewTab === true;
+  const cur = collabGetCandidatePreviewState(t.id, c.id);
+  if (cur?.busy) return;
+  collabSetCandidatePreviewState(t.id, c.id, {open: true, busy: true, error: ''});
+  if (collabUI.detail?.topic?.id === t.id) collabRenderCandidatePreview(collabUI.detail, collabProgress(collabUI.detail));
+  try {
+    const data = await api(`/api/webuddy/preview/candidates/${encodeURIComponent(c.id)}/launch`, {
+      method: 'POST',
+      body: JSON.stringify({
+        projectId: t.projectId || '',
+        topicId: t.id,
+        entryPath: opts.entryPath || '/',
+        frozenCommitSha: c.frozenCommitSha || '',
+        frozenTreeSha: c.frozenTreeSha || '',
+      }),
+    });
+    const safeUrl = collabSafePreviewAuthUrl(data?.authBootstrapUrl);
+    if (openNewTab) {
+      collabSetCandidatePreviewState(t.id, c.id, {busy: false, error: ''});
+      if (safeUrl && typeof window !== 'undefined' && typeof window.open === 'function') {
+        window.open(safeUrl, '_blank', 'noopener,noreferrer');
+      } else if (!safeUrl) {
+        toast(data?.message || '当前预览排队中或尚未就绪，暂不能新标签打开', 'warn');
+      }
+      return;
+    }
+    const prev = collabGetCandidatePreviewState(t.id, c.id);
+    collabSetCandidatePreviewState(t.id, c.id, {
+      open: true,
+      busy: false,
+      state: String(data?.state || (safeUrl ? 'running' : '')),
+      queuePosition: Number(data?.queuePosition || 0),
+      activeCandidateId: String(data?.activeCandidateId || ''),
+      authBootstrapUrl: safeUrl,
+      previewBaseUrl: String(data?.previewBaseUrl || ''),
+      frozenCommitSha: String(data?.frozenCommitSha || c.frozenCommitSha || ''),
+      frozenTreeSha: String(data?.frozenTreeSha || c.frozenTreeSha || ''),
+      quickPaths: Array.isArray(data?.quickPaths) ? data.quickPaths : [],
+      message: String(data?.message || ''),
+      error: '',
+      rev: Number(prev?.rev || 0) + 1,
+    });
+  } catch (err) {
+    collabSetCandidatePreviewState(t.id, c.id, {
+      open: true,
+      busy: false,
+      error: err?.message || '启动隔离预览失败',
+    });
+  } finally {
+    if (collabUI.detail?.topic?.id === t.id) collabRenderCandidatePreview(collabUI.detail, collabProgress(collabUI.detail));
+  }
+}
+async function collabResetCandidatePreview(t, c) {
+  if (!t?.id || !c?.id) return;
+  const cur = collabGetCandidatePreviewState(t.id, c.id);
+  if (cur?.busy) return;
+  collabSetCandidatePreviewState(t.id, c.id, {open: true, busy: true, error: ''});
+  if (collabUI.detail?.topic?.id === t.id) collabRenderCandidatePreview(collabUI.detail, collabProgress(collabUI.detail));
+  try {
+    const res = await api(`/api/webuddy/preview/candidates/${encodeURIComponent(c.id)}/reset`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+    collabSetCandidatePreviewState(t.id, c.id, {busy: false, message: String(res?.message || '已重置你在当前版本的体验数据')});
+    await collabLaunchCandidatePreview(t, c, {openNewTab: false});
+  } catch (err) {
+    collabSetCandidatePreviewState(t.id, c.id, {open: true, busy: false, error: err?.message || '重置体验数据失败'});
+    if (collabUI.detail?.topic?.id === t.id) collabRenderCandidatePreview(collabUI.detail, collabProgress(collabUI.detail));
+  }
+}
+async function collabStopCandidatePreview(t, c) {
+  if (!t?.id || !c?.id) return;
+  collabSetCandidatePreviewState(t.id, c.id, {busy: true, error: ''});
+  if (collabUI.detail?.topic?.id === t.id) collabRenderCandidatePreview(collabUI.detail, collabProgress(collabUI.detail));
+  try {
+    await api(`/api/webuddy/preview/candidates/${encodeURIComponent(c.id)}/stop`, {method: 'POST', body: JSON.stringify({})});
+  } catch (_) {}
+  collabSetCandidatePreviewState(t.id, c.id, {
+    open: false, busy: false, state: 'stopped', authBootstrapUrl: '', message: '已关闭预览并释放体验名额（冻结快照已保留）', error: '',
+  });
+  if (collabUI.detail?.topic?.id === t.id) collabRenderCandidatePreview(collabUI.detail, collabProgress(collabUI.detail));
+}
+function collabRenderCandidatePreview(d, progress) {
+  const host = typeof $ === 'function' ? $('#ctCandidatePreview') : null;
+  if (!host) return;
+  const t = d?.topic;
+  const c = progress?.candidate;
+  const pst = t?.id && c?.id ? collabGetCandidatePreviewState(t.id, c.id) : null;
+  if (!t?.id || !c?.id || !pst || !pst.open) {
+    host.hidden = true;
+    if (host.renderKey !== '') {
+      host.renderKey = '';
+      host.innerHTML = '';
+    }
+    return;
+  }
+  const key = JSON.stringify([t.id, c.id, pst.open, pst.busy, pst.state, pst.queuePosition, pst.authBootstrapUrl, pst.error, pst.message, pst.rev]);
+  host.hidden = false;
+  if (host.renderKey === key) return;
+  host.renderKey = key;
+  host.innerHTML = collabCandidatePreviewPanelHTML(t, c, pst);
+  const newTabBtn = host.querySelector('[data-preview-new-tab]');
+  if (newTabBtn) newTabBtn.onclick = collabAction(() => collabLaunchCandidatePreview(t, c, {openNewTab: true}));
+  const resetBtn = host.querySelector('[data-preview-reset]');
+  if (resetBtn) resetBtn.onclick = collabAction(() => collabResetCandidatePreview(t, c));
+  const refreshBtn = host.querySelector('[data-preview-refresh]');
+  if (refreshBtn) refreshBtn.onclick = collabAction(() => collabLaunchCandidatePreview(t, c, {openNewTab: false}));
+  const stopBtn = host.querySelector('[data-preview-stop]');
+  if (stopBtn) stopBtn.onclick = collabAction(() => collabStopCandidatePreview(t, c));
 }
 function collabCanAcceptTakeover(d) {
   const tr = d?.takeoverRequest;
@@ -4915,12 +5142,17 @@ function collabRenderProgress() {
   }
   collabRenderQuestions(d, progress);
   collabSyncFollowUpForm(t, progress);
+  collabRenderCandidatePreview(d, progress);
   const html = collabResultHTML(d, progress);
   const key = JSON.stringify([candidate?.id, candidate?.latestStage, candidate?.stale, ai?.id, receipt?.id, html]);
   if (result.renderKey === key) return;
   result.renderKey = key;
   result.innerHTML = html;
   if (!html) return;
+  const previewLaunchBtn = result.querySelector('[data-launch-preview]');
+  if (previewLaunchBtn && candidate?.id) {
+    previewLaunchBtn.onclick = collabAction(() => collabLaunchCandidatePreview(t, candidate, {openNewTab: false}));
+  }
   if (ai) {
     const sessBtn = result.querySelector('[data-session]');
     if (sessBtn) sessBtn.onclick = () => {

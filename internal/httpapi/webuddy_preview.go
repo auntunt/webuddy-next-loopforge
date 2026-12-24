@@ -967,6 +967,10 @@ type candidatePreviewInstance struct {
 	exited            bool
 	exitErr           string
 	externalUpstream  bool // true when backed by externally managed/test upstream URL
+	dockerBinary      string
+	dockerContainer   string
+	dockerPort        int
+	dockerTransport   *http.Transport
 }
 
 func (inst *candidatePreviewInstance) touch() {
@@ -1000,12 +1004,23 @@ func (inst *candidatePreviewInstance) isAlive() bool {
 	exited := inst.exited
 	ext := inst.externalUpstream
 	port := inst.Port
+	dockerContainer := inst.dockerContainer
 	inst.mu.Unlock()
 	if !active || exited {
 		return false
 	}
 	if ext {
 		return strings.TrimSpace(inst.UpstreamURL) != ""
+	}
+	if dockerContainer != "" {
+		probeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		conn, err := inst.dialDockerLoopback(probeCtx, "tcp", fmt.Sprintf("127.0.0.1:%d", port))
+		if err != nil {
+			return false
+		}
+		_ = conn.Close()
+		return true
 	}
 	if port <= 0 {
 		return false
@@ -1024,9 +1039,22 @@ func (inst *candidatePreviewInstance) stopProcessPreserveSnapshot() {
 	inst.exited = true
 	srv := inst.staticSrv
 	cmd := inst.cmd
+	dockerBin := inst.dockerBinary
+	dockerContainer := inst.dockerContainer
+	dockerTr := inst.dockerTransport
 	inst.staticSrv = nil
 	inst.cmd = nil
+	inst.dockerContainer = ""
+	inst.dockerTransport = nil
 	inst.mu.Unlock()
+	if dockerTr != nil {
+		dockerTr.CloseIdleConnections()
+	}
+	if dockerBin != "" && dockerContainer != "" {
+		rmCtx, rmCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = exec.CommandContext(rmCtx, dockerBin, "rm", "-f", dockerContainer).Run()
+		rmCancel()
+	}
 	if srv != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		_ = srv.Shutdown(ctx)
@@ -1338,6 +1366,11 @@ func isSafeLoopbackUpstreamURL(raw string) bool {
 }
 
 func (m *candidatePreviewManager) startIsolatedNodeOrStaticProcess(ctx context.Context, inst *candidatePreviewInstance, sourceRepoPath string) error {
+	pkgPath := filepath.Join(inst.SnapshotDir, "package.json")
+	if _, err := os.Stat(pkgPath); err == nil && shouldUseDockerPreviewRuntime() {
+		return m.startIsolatedDockerNodeProcess(ctx, inst, pkgPath)
+	}
+
 	port, err := allocFreeLocalPort()
 	if err != nil {
 		return err
@@ -1346,7 +1379,6 @@ func (m *candidatePreviewManager) startIsolatedNodeOrStaticProcess(ctx context.C
 	inst.UpstreamURL = fmt.Sprintf("http://127.0.0.1:%d", port)
 	inst.QuickPaths = detectPreviewQuickPaths(inst.SnapshotDir)
 
-	pkgPath := filepath.Join(inst.SnapshotDir, "package.json")
 	if _, err := os.Stat(pkgPath); err == nil {
 		// Reuse prebuilt node_modules (important for native addons like better-sqlite3 in WExam!)
 		// via read-only symlink when snapshot has no node_modules yet: first try sourceRepoPath,
@@ -2456,6 +2488,9 @@ func (h *webuddyEnvHandlers) proxyCandidateRequest(
 	}
 
 	proxy := httputil.NewSingleHostReverseProxy(target)
+	if tr := inst.upstreamTransport(); tr != nil {
+		proxy.Transport = tr
+	}
 	origDirector := proxy.Director
 	proxy.Director = func(r *http.Request) {
 		origDirector(r)

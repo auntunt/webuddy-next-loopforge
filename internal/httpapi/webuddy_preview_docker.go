@@ -1,0 +1,509 @@
+package httpapi
+
+import (
+	"bufio"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	defaultPreviewDockerImage = "node:20-bookworm"
+	defaultPreviewDockerPort  = 3000
+	dockerPreviewEntryScript  = `if [ -f /app/scripts/seed_demo.js ] && [ ! -f /data/exam.db ]; then node /app/scripts/seed_demo.js || true; fi; exec "$@"`
+	dockerPreviewBridgeScript = `const net=require('net');const p=Number(process.argv[1]||3000);const s=net.connect({host:'127.0.0.1',port:p});let ok=false;s.once('connect',()=>{ok=true;process.stdout.write('OK\n');process.stdin.pipe(s);s.pipe(process.stdout);});s.on('error',e=>{if(!ok)process.stderr.write((e&&e.message)||'connect error');process.exit(1);});s.on('close',()=>process.exit(0));process.stdin.on('end',()=>s.end());`
+)
+
+var safeDockerImageRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,199}$`)
+var safeNodeEntryTokenRe = regexp.MustCompile(`^[A-Za-z0-9._/-]+$`)
+
+type previewPackageJSON struct {
+	Scripts      map[string]string `json:"scripts"`
+	Dependencies map[string]string `json:"dependencies"`
+}
+
+func shouldUseDockerPreviewRuntime() bool {
+	pref := strings.ToLower(strings.TrimSpace(os.Getenv("WEBUDDY_PREVIEW_RUNTIME")))
+	if pref == "docker" {
+		return true
+	}
+	if pref == "host" {
+		return false
+	}
+	_, nodeErr := exec.LookPath("node")
+	_, npmErr := exec.LookPath("npm")
+	return nodeErr != nil || npmErr != nil
+}
+
+func resolvePreviewDockerImage() (string, error) {
+	img := strings.TrimSpace(os.Getenv("WEBUDDY_PREVIEW_DOCKER_IMAGE"))
+	if img == "" {
+		img = defaultPreviewDockerImage
+	}
+	if !safeDockerImageRe.MatchString(img) || strings.HasPrefix(img, "-") {
+		return "", fmt.Errorf("无效的 Docker 预览镜像名称: %q", img)
+	}
+	return img, nil
+}
+
+func parsePreviewPackageJSON(pkgPath string) (previewPackageJSON, error) {
+	raw, err := os.ReadFile(pkgPath)
+	if err != nil {
+		return previewPackageJSON{}, err
+	}
+	var pkg previewPackageJSON
+	if err := json.Unmarshal(raw, &pkg); err != nil {
+		return previewPackageJSON{}, fmt.Errorf("解析 package.json 失败: %w", err)
+	}
+	return pkg, nil
+}
+
+// resolveDockerPreviewStartCmd picks a safe container start command without shell interpolation.
+func resolveDockerPreviewStartCmd(snapDir string, pkg previewPackageJSON) ([]string, error) {
+	if start := strings.TrimSpace(pkg.Scripts["start"]); start != "" {
+		fields := strings.Fields(start)
+		if len(fields) == 2 && fields[0] == "node" && safeNodeEntryTokenRe.MatchString(fields[1]) && !strings.HasPrefix(fields[1], "/") && !strings.Contains(fields[1], "..") {
+			return []string{"node", fields[1]}, nil
+		}
+		return []string{"npm", "start"}, nil
+	}
+	if strings.TrimSpace(pkg.Scripts["dev"]) != "" {
+		return []string{"npm", "run", "dev"}, nil
+	}
+	if _, err := os.Stat(filepath.Join(snapDir, "server", "index.js")); err == nil {
+		return []string{"node", "server/index.js"}, nil
+	}
+	if _, err := os.Stat(filepath.Join(snapDir, "server.js")); err == nil {
+		return []string{"node", "server.js"}, nil
+	}
+	return nil, errors.New("package.json 未提供可启动的 Node 预览入口")
+}
+
+// resolveDockerPreviewNodeModules resolves an isolated prebuilt node_modules directory for Docker
+// preview (never falls back to online npm install or arbitrary host repo directories).
+func resolveDockerPreviewNodeModules(snapDir string) (mountSrc string, inSnapshot bool, err error) {
+	snapNM := filepath.Join(snapDir, "node_modules")
+	if st, sErr := os.Stat(snapNM); sErr == nil && st.IsDir() {
+		return "", true, nil
+	}
+	candidates := []string{}
+	for _, envKey := range []string{"WEBUDDY_PREVIEW_DOCKER_NODE_MODULES_DIR", "WEBUDDY_PREVIEW_NODE_MODULES_DIR"} {
+		if envNM := strings.TrimSpace(os.Getenv(envKey)); envNM != "" {
+			candidates = append(candidates, envNM, filepath.Join(envNM, "node_modules"))
+		}
+	}
+	for _, cand := range candidates {
+		st, sErr := os.Stat(cand)
+		if sErr != nil || !st.IsDir() {
+			continue
+		}
+		abs, aErr := filepath.Abs(cand)
+		if aErr != nil {
+			continue
+		}
+		if realPath, rErr := filepath.EvalSymlinks(abs); rErr == nil {
+			abs = realPath
+		}
+		return abs, false, nil
+	}
+	return "", false, nil
+}
+
+type dockerPreviewRunSpec struct {
+	ContainerName string
+	Image         string
+	Port          int
+	SnapDir       string
+	DataDir       string
+	NodeModules   string // optional read-only external isolated cache dir mounted at /app/node_modules
+	CandidateID   string
+	UpstreamHTTPS bool
+	StartCmd      []string
+}
+
+func buildDockerPreviewRunArgs(spec dockerPreviewRunSpec) []string {
+	publicScheme := "http"
+	cookieSecure := "0"
+	if spec.UpstreamHTTPS {
+		publicScheme = "https"
+		cookieSecure = "1"
+	}
+	port := spec.Port
+	if port <= 0 {
+		port = defaultPreviewDockerPort
+	}
+	args := []string{
+		"run", "-d", "--rm",
+		"--name", spec.ContainerName,
+		"--pull=never",
+		"--network=none",
+		"--read-only",
+		"--tmpfs", "/tmp:rw,noexec,nosuid,size=64m",
+		"--cap-drop=ALL",
+		"--security-opt=no-new-privileges:true",
+		"--pids-limit=128",
+		"--memory=512m",
+		"--cpus=1",
+		"--user=1000:1000",
+		"-w", "/app",
+		"-v", spec.SnapDir + ":/app:ro",
+		"-v", spec.DataDir + ":/data:rw",
+	}
+	if strings.TrimSpace(spec.NodeModules) != "" {
+		args = append(args, "-v", spec.NodeModules+":/app/node_modules:ro")
+	}
+	// Explicit minimal environment allowlist ONLY (never inherit host env, tokens, or secrets).
+	args = append(args,
+		"-e", fmt.Sprintf("PORT=%d", port),
+		"-e", "HOST=127.0.0.1",
+		"-e", "NODE_ENV=development",
+		"-e", "DATA_DIR=/data",
+		"-e", "COOKIE_SECURE="+cookieSecure,
+		"-e", fmt.Sprintf("PUBLIC_URL=%s://127.0.0.1:%d", publicScheme, port),
+		"-e", "SESSION_SECRET=webuddy-cand-"+safeTakeoverFilename(spec.CandidateID),
+		"-e", "HOME=/tmp",
+		"-e", "npm_config_cache=/tmp/.npm",
+		"-e", "npm_config_offline=true",
+		"-e", "npm_config_update_notifier=false",
+		spec.Image,
+		"sh", "-c", dockerPreviewEntryScript, "--",
+	)
+	args = append(args, spec.StartCmd...)
+	return args
+}
+
+func makeDockerPreviewContainerName(candidateID string) string {
+	var b [4]byte
+	_, _ = rand.Read(b[:])
+	slug := strings.ToLower(safeTakeoverFilename(candidateID))
+	if len(slug) > 32 {
+		slug = slug[:32]
+	}
+	return fmt.Sprintf("webuddy-prev-%s-%s", slug, hex.EncodeToString(b[:]))
+}
+
+// resolveVerifiedLocalDockerImage verifies that img exists locally without pulling
+// and returns the immutable local image reference/ID to pass to `docker run --pull=never`.
+func resolveVerifiedLocalDockerImage(ctx context.Context, dockerBin, img string) (string, error) {
+	inspectCtx, inspectCancel := context.WithTimeout(ctx, 8*time.Second)
+	inspectOut, inspectErr := exec.CommandContext(inspectCtx, dockerBin, "image", "inspect", "--format", "{{.Id}}", "--", img).CombinedOutput()
+	inspectCancel()
+	if inspectErr == nil {
+		if id := strings.TrimSpace(string(inspectOut)); id != "" {
+			return id, nil
+		}
+		return img, nil
+	}
+	// Fallback for Docker containerd stores where `docker images` lists the tag
+	// even if short-name `docker image inspect <repo:tag>` misses it: resolve exact tag -> sha256 ID.
+	listCtx, listCancel := context.WithTimeout(ctx, 8*time.Second)
+	listOut, listErr := exec.CommandContext(listCtx, dockerBin, "images", "--no-trunc", "--format", "{{.Repository}}:{{.Tag}}\t{{.ID}}").CombinedOutput()
+	listCancel()
+	if listErr == nil {
+		for _, line := range strings.Split(string(listOut), "\n") {
+			parts := strings.SplitN(strings.TrimSpace(line), "\t", 2)
+			if len(parts) != 2 {
+				continue
+			}
+			repoTag, id := strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1])
+			if (repoTag == img || repoTag == "docker.io/library/"+img) && id != "" {
+				vCtx, vCancel := context.WithTimeout(ctx, 8*time.Second)
+				vOut, vErr := exec.CommandContext(vCtx, dockerBin, "image", "inspect", "--format", "{{.Id}}", "--", id).CombinedOutput()
+				vCancel()
+				if vErr == nil && strings.TrimSpace(string(vOut)) != "" {
+					return strings.TrimSpace(string(vOut)), nil
+				}
+			}
+		}
+	}
+	return "", fmt.Errorf("本机 Docker 未预置隔离预览镜像 %s（离线模式禁止拉取镜像）: %s", img, strings.TrimSpace(string(inspectOut)))
+}
+
+func (m *candidatePreviewManager) startIsolatedDockerNodeProcess(ctx context.Context, inst *candidatePreviewInstance, pkgPath string) error {
+	dockerBin, err := exec.LookPath("docker")
+	if err != nil {
+		return errors.New("宿主机缺少 node/npm 且未找到 docker，无法启动隔离预览（离线模式禁止自动安装软件）")
+	}
+	img, err := resolvePreviewDockerImage()
+	if err != nil {
+		return err
+	}
+	// Verify local image exists strictly offline (never pull) and pin to immutable local image ID.
+	resolvedImg, err := resolveVerifiedLocalDockerImage(ctx, dockerBin, img)
+	if err != nil {
+		return err
+	}
+
+	pkg, err := parsePreviewPackageJSON(pkgPath)
+	if err != nil {
+		return err
+	}
+	startCmd, err := resolveDockerPreviewStartCmd(inst.SnapshotDir, pkg)
+	if err != nil {
+		return err
+	}
+
+	nmMount, nmInSnap, err := resolveDockerPreviewNodeModules(inst.SnapshotDir)
+	if err != nil {
+		return err
+	}
+	if len(pkg.Dependencies) > 0 && !nmInSnap && nmMount == "" {
+		return fmt.Errorf("离线 Docker 隔离预览缺少预构建的隔离依赖缓存 node_modules（应用声明了 %d 个依赖，请先准备独立非生产缓存目录并配置 WEBUDDY_PREVIEW_DOCKER_NODE_MODULES_DIR 或 WEBUDDY_PREVIEW_NODE_MODULES_DIR）；预览容器禁用外网且禁止联网下载依赖", len(pkg.Dependencies))
+	}
+
+	// Ensure parent preview data root stays private to host user while candidate scratch DATA_DIR
+	// is writable by the non-root container UID (1000:1000).
+	_ = os.Chmod(filepath.Dir(inst.DataRootDir), 0o700)
+	if err := os.MkdirAll(inst.DataRootDir, 0o777); err != nil {
+		return err
+	}
+	_ = os.Chmod(inst.DataRootDir, 0o777)
+
+	absSnap, err := filepath.Abs(inst.SnapshotDir)
+	if err != nil {
+		return err
+	}
+	absData, err := filepath.Abs(inst.DataRootDir)
+	if err != nil {
+		return err
+	}
+
+	containerName := makeDockerPreviewContainerName(inst.CandidateID)
+	runArgs := buildDockerPreviewRunArgs(dockerPreviewRunSpec{
+		ContainerName: containerName,
+		Image:         resolvedImg,
+		Port:          defaultPreviewDockerPort,
+		SnapDir:       absSnap,
+		DataDir:       absData,
+		NodeModules:   nmMount,
+		CandidateID:   inst.CandidateID,
+		UpstreamHTTPS: inst.UpstreamHTTPS,
+		StartCmd:      startCmd,
+	})
+
+	runCtx, runCancel := context.WithTimeout(ctx, 20*time.Second)
+	runOut, runErr := exec.CommandContext(runCtx, dockerBin, runArgs...).CombinedOutput()
+	runCancel()
+	if runErr != nil {
+		return fmt.Errorf("启动离线 Docker 隔离预览容器失败: %v (%s)", runErr, strings.TrimSpace(string(runOut)))
+	}
+
+	inst.Port = defaultPreviewDockerPort
+	inst.UpstreamURL = fmt.Sprintf("http://127.0.0.1:%d", defaultPreviewDockerPort)
+	inst.QuickPaths = detectPreviewQuickPaths(inst.SnapshotDir)
+	inst.Command = fmt.Sprintf("docker(--network=none %s): %s", img, strings.Join(startCmd, " "))
+	inst.mu.Lock()
+	inst.dockerBinary = dockerBin
+	inst.dockerContainer = containerName
+	inst.dockerPort = defaultPreviewDockerPort
+	inst.dockerTransport = &http.Transport{
+		DialContext:         inst.dialDockerLoopback,
+		MaxIdleConns:        8,
+		MaxIdleConnsPerHost: 8,
+		IdleConnTimeout:     60 * time.Second,
+		DisableCompression:  true,
+	}
+	inst.mu.Unlock()
+
+	// Stream container logs in background without keeping container tied to request ctx.
+	logCmd := exec.Command(dockerBin, "logs", "-f", containerName)
+	logOut, _ := logCmd.StdoutPipe()
+	logErr, _ := logCmd.StderrPipe()
+	if logCmd.Start() == nil {
+		scanPipe := func(r io.Reader) {
+			if r == nil {
+				return
+			}
+			sc := bufio.NewScanner(r)
+			for sc.Scan() {
+				inst.appendLog(sc.Text())
+			}
+		}
+		go scanPipe(logOut)
+		go scanPipe(logErr)
+		go func() {
+			_ = logCmd.Wait()
+		}()
+	}
+
+	deadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline) {
+		probeCtx, probeCancel := context.WithTimeout(ctx, 2*time.Second)
+		conn, dErr := inst.dialDockerLoopback(probeCtx, "tcp", fmt.Sprintf("127.0.0.1:%d", defaultPreviewDockerPort))
+		probeCancel()
+		if dErr == nil {
+			_ = conn.Close()
+			inst.mu.Lock()
+			inst.active = true
+			inst.exited = false
+			inst.mu.Unlock()
+			inst.touch()
+			return nil
+		}
+		// Check whether container already exited early.
+		stCtx, stCancel := context.WithTimeout(ctx, 2*time.Second)
+		stOut, stErr := exec.CommandContext(stCtx, dockerBin, "inspect", "-f", "{{.State.Running}}", containerName).CombinedOutput()
+		stCancel()
+		if stErr != nil || strings.TrimSpace(string(stOut)) != "true" {
+			inst.stopProcessPreserveSnapshot()
+			return fmt.Errorf("Docker 隔离预览容器提前退出: %s", strings.Join(inst.snapshotLogs(), " | "))
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+	inst.stopProcessPreserveSnapshot()
+	return fmt.Errorf("Docker 隔离预览服务 30 秒内未就绪: %s", strings.Join(inst.snapshotLogs(), " | "))
+}
+
+func (inst *candidatePreviewInstance) upstreamTransport() http.RoundTripper {
+	inst.mu.Lock()
+	defer inst.mu.Unlock()
+	if inst.dockerContainer != "" && inst.dockerTransport != nil {
+		return inst.dockerTransport
+	}
+	return nil
+}
+
+// dialDockerLoopback bridges a single host-side TCP stream to container 127.0.0.1:<port>
+// over `docker exec -i` stdio pipes while the container itself stays strictly on `--network=none`.
+func (inst *candidatePreviewInstance) dialDockerLoopback(ctx context.Context, _, _ string) (net.Conn, error) {
+	inst.mu.Lock()
+	dockerBin := inst.dockerBinary
+	container := inst.dockerContainer
+	port := inst.dockerPort
+	inst.mu.Unlock()
+	if dockerBin == "" || container == "" || port <= 0 {
+		return nil, errors.New("docker preview instance not running")
+	}
+
+	cmd := exec.Command(dockerBin, "exec", "-i", container, "node", "-e", dockerPreviewBridgeScript, strconv.Itoa(port))
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		_ = stdin.Close()
+		return nil, err
+	}
+	var errBuf strings.Builder
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		_ = stdin.Close()
+		_ = stdout.Close()
+		return nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		_ = stdout.Close()
+		_ = stderr.Close()
+		return nil, err
+	}
+
+	br := bufio.NewReader(stdout)
+	readyCh := make(chan error, 1)
+	go func() {
+		line, rErr := br.ReadString('\n')
+		if rErr != nil {
+			errBytes, _ := io.ReadAll(io.LimitReader(stderr, 512))
+			errBuf.Write(errBytes)
+			readyCh <- fmt.Errorf("docker loopback bridge read failed: %w (%s)", rErr, strings.TrimSpace(errBuf.String()))
+			return
+		}
+		if strings.TrimSpace(line) != "OK" {
+			readyCh <- fmt.Errorf("docker loopback bridge unexpected handshake: %q", strings.TrimSpace(line))
+			return
+		}
+		readyCh <- nil
+	}()
+
+	select {
+	case <-ctx.Done():
+		_ = stdin.Close()
+		_ = stdout.Close()
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		_ = cmd.Wait()
+		return nil, ctx.Err()
+	case err := <-readyCh:
+		if err != nil {
+			_ = stdin.Close()
+			_ = stdout.Close()
+			if cmd.Process != nil {
+				_ = cmd.Process.Kill()
+			}
+			_ = cmd.Wait()
+			return nil, err
+		}
+	}
+
+	go func() {
+		_, _ = io.Copy(io.Discard, stderr)
+	}()
+
+	return &dockerExecConn{
+		cmd:       cmd,
+		stdin:     stdin,
+		stdout:    stdout,
+		br:        br,
+		container: container,
+		port:      port,
+	}, nil
+}
+
+type dockerExecAddr string
+
+func (a dockerExecAddr) Network() string { return "docker-exec" }
+func (a dockerExecAddr) String() string  { return string(a) }
+
+type dockerExecConn struct {
+	cmd       *exec.Cmd
+	stdin     io.WriteCloser
+	stdout    io.ReadCloser
+	br        *bufio.Reader
+	container string
+	port      int
+	closeOnce sync.Once
+}
+
+func (c *dockerExecConn) Read(p []byte) (int, error)  { return c.br.Read(p) }
+func (c *dockerExecConn) Write(p []byte) (int, error) { return c.stdin.Write(p) }
+func (c *dockerExecConn) Close() error {
+	c.closeOnce.Do(func() {
+		_ = c.stdin.Close()
+		_ = c.stdout.Close()
+		if c.cmd != nil && c.cmd.Process != nil {
+			done := make(chan struct{})
+			go func() {
+				_ = c.cmd.Wait()
+				close(done)
+			}()
+			select {
+			case <-done:
+			case <-time.After(150 * time.Millisecond):
+				_ = c.cmd.Process.Kill()
+				<-done
+			}
+		}
+	})
+	return nil
+}
+func (c *dockerExecConn) LocalAddr() net.Addr  { return dockerExecAddr("host-preview-proxy") }
+func (c *dockerExecConn) RemoteAddr() net.Addr { return dockerExecAddr(fmt.Sprintf("%s:127.0.0.1:%d", c.container, c.port)) }
+func (c *dockerExecConn) SetDeadline(time.Time) error      { return nil }
+func (c *dockerExecConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *dockerExecConn) SetWriteDeadline(time.Time) error { return nil }
