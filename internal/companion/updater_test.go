@@ -204,6 +204,76 @@ func TestSelfUpdaterRejectsBadChecksumAndBadHeaderAndNotFound(t *testing.T) {
 	}
 }
 
+func TestSelfUpdaterNeverMutatesMacAppBundle(t *testing.T) {
+	t.Setenv("WEBUDDY_COMPANION_HOME", t.TempDir())
+	t.Setenv("WEBUDDY_COMPANION_AUTO_UPDATE", "1")
+
+	for _, tc := range []struct {
+		path string
+		want bool
+	}{
+		{"/Applications/Webuddy Companion.app/Contents/MacOS/webuddy-companion", true},
+		{"/Users/alice/Downloads/Webuddy Companion 5.app/Contents/Resources/webuddy-companion", true},
+		{"/Users/cloudwaveai/webuddy-server/bin/webuddy-companion", false},
+		{"/usr/local/bin/webuddy-companion", false},
+		{`C:\Webuddy\webuddy-companion.exe`, false},
+	} {
+		if got := isMacAppBundleExecutable(tc.path); got != tc.want {
+			t.Fatalf("isMacAppBundleExecutable(%q) = %v, want %v", tc.path, got, tc.want)
+		}
+	}
+
+	root := t.TempDir()
+	macosDir := filepath.Join(root, "Webuddy Companion.app", "Contents", "MacOS")
+	if err := os.MkdirAll(macosDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(macosDir, "webuddy-companion")
+	v1 := sampleExecutableBytes("signed-app-v1")
+	if err := os.WriteFile(bin, v1, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var hits atomic.Int32
+	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		http.Error(w, "should not be contacted for macOS app bundle", http.StatusInternalServerError)
+	}))
+	defer remote.Close()
+
+	svc, err := NewService(Config{ServerURL: remote.URL, APIToken: "tok-test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	u := newSelfUpdater(svc)
+	u.binaryPathFn = func() (string, bool, error) { return bin, false, nil }
+	u.busyReasonFn = func() string { return "" }
+
+	st, err := u.CheckAndApply(context.Background())
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if st.Enabled || st.State != "disabled" || st.BusyReason != "macos_app_bundle" || u.IsReady() {
+		t.Fatalf("expected disabled macos_app_bundle status, got %+v", st)
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("expected 0 remote update requests for macOS .app bundle, got %d", hits.Load())
+	}
+
+	// Verify bundle binary is untouched and NO .prev or temp files were created inside Contents/MacOS.
+	gotBytes, err := os.ReadFile(bin)
+	if err != nil || string(gotBytes) != string(v1) {
+		t.Fatalf("bundle binary was mutated: err=%v len=%d", err, len(gotBytes))
+	}
+	entries, err := os.ReadDir(macosDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "webuddy-companion" {
+		t.Fatalf("unexpected files created inside .app/Contents/MacOS: %+v", entries)
+	}
+}
+
 func TestServeReturnsErrUpdateReadyOnManualCheck(t *testing.T) {
 	t.Setenv("WEBUDDY_COMPANION_HOME", t.TempDir())
 	t.Setenv("WEBUDDY_COMPANION_AUTO_UPDATE", "1")

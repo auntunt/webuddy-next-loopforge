@@ -143,7 +143,7 @@ func (u *SelfUpdater) Status() UpdateStatus {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	st := u.status
-	st.Enabled = u.enabled()
+	st.Enabled = u.enabled() && st.BusyReason != "macos_app_bundle"
 	if !st.Enabled && !u.ready.Load() {
 		st.State = "disabled"
 	}
@@ -186,7 +186,7 @@ func (s *Service) updateBusyReason() string {
 // Start launches the periodic background update loop until ctx is cancelled or
 // an update is installed.
 func (u *SelfUpdater) Start(ctx context.Context) {
-	if bin, ephemeral, err := u.binaryPathFn(); err == nil && !ephemeral && bin != "" {
+	if bin, ephemeral, err := u.binaryPathFn(); err == nil && !ephemeral && !isMacAppBundleExecutable(bin) && bin != "" {
 		cleanupStaleUpdateFiles(bin)
 	}
 	go func() {
@@ -252,6 +252,15 @@ func (u *SelfUpdater) CheckAndApply(ctx context.Context) (UpdateStatus, error) {
 			st.State = "disabled"
 			st.LastError = ""
 			st.BusyReason = "ephemeral_binary"
+		})
+		return u.Status(), nil
+	}
+	if isMacAppBundleExecutable(bin) {
+		u.setStatus(func(st *UpdateStatus) {
+			st.Enabled = false
+			st.State = "disabled"
+			st.LastError = ""
+			st.BusyReason = "macos_app_bundle"
 		})
 		return u.Status(), nil
 	}
@@ -570,6 +579,19 @@ func isEphemeralExecutable(path string) bool {
 		}
 	}
 	return false
+}
+
+// isMacAppBundleExecutable reports whether path resides inside a macOS .app
+// bundle (e.g. /Applications/Webuddy Companion.app/Contents/MacOS/...).
+// Modifying or adding files (such as .prev or staged downloads) inside a signed
+// .app bundle invalidates its _CodeSignature seal and causes macOS Gatekeeper
+// to report the app as damaged.
+func isMacAppBundleExecutable(path string) bool {
+	if strings.TrimSpace(path) == "" {
+		return false
+	}
+	norm := strings.ToLower(filepath.ToSlash(filepath.Clean(path)))
+	return strings.Contains(norm, ".app/contents/")
 }
 
 func cleanupStaleUpdateFiles(binary string) {
