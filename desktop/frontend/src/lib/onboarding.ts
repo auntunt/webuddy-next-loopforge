@@ -6,6 +6,9 @@ export interface OnboardingUserInfo {
   chineseName?: string;
   isGuest?: boolean;
   isAdmin?: boolean;
+  feishuOpenId?: string;
+  feishuUnionId?: string;
+  feishuUserId?: string;
 }
 
 export interface OnboardingTeamInfo {
@@ -181,6 +184,23 @@ export function normalizeServerUrl(raw: string): string | null {
   } catch {
     return null;
   }
+}
+
+/** Builds the browser Feishu OAuth login URL that redirects back to /start?auto_pair=1 for desktop pairing. */
+export function buildFeishuConnectURL(serverUrl: string): string | null {
+  const normalized = normalizeServerUrl(serverUrl);
+  if (!normalized) return null;
+  return `${normalized}/api/auth/feishu/login?next=%2Fstart%3Fauto_pair%3D1`;
+}
+
+/** Picks the primary Feishu identifier for UI display (prefers OpenID, falls back to UnionID / UserID). */
+export function resolveFeishuDisplayId(user?: OnboardingUserInfo | null): string {
+  if (!user) return '';
+  return (
+    String(user.feishuOpenId || '').trim() ||
+    String(user.feishuUnionId || '').trim() ||
+    String(user.feishuUserId || '').trim()
+  );
 }
 
 /**

@@ -90,6 +90,9 @@ export interface RemoteSnapshot {
     loginName: string;
     isGuest?: boolean;
     chineseName?: string;
+    feishuOpenId?: string;
+    feishuUnionId?: string;
+    feishuUserId?: string;
   };
   issues: Array<{
     id: string;

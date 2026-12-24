@@ -1,11 +1,13 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { FolderOpen, Link2, ShieldCheck, AlertCircle, LogOut } from 'lucide-react';
-import { pickRepoFolder } from '../lib/api';
+import { FolderOpen, Link2, ShieldCheck, AlertCircle, LogOut, ExternalLink } from 'lucide-react';
+import { openExternalURL, pickRepoFolder } from '../lib/api';
 import { waitingLoopOwnerHint, type BackgroundSummary } from '../lib/backgroundState';
 import { resolveTaskModalPresentation } from '../lib/deskSync';
 import { inferUniqueAuthorizedProject } from '../lib/kbSelection';
 import {
+  buildFeishuConnectURL,
   formatOnboardingError,
+  resolveFeishuDisplayId,
   validateOnboardingSubmission,
   type OnboardingJoinResult,
   type OnboardingStatus,
@@ -156,7 +158,7 @@ export function SettingsModal({
   onDisconnect,
   onInstallProtocol,
 }: SettingsModalProps) {
-  const [serverUrl, setServerUrl] = useState('');
+  const [serverUrl, setServerUrl] = useState(() => config?.serverUrl || onboarding?.serverUrl || '');
   const [inviteCode, setInviteCode] = useState('');
   const [apiToken, setApiToken] = useState('');
   const [wtRoot, setWtRoot] = useState('');
@@ -167,6 +169,7 @@ export function SettingsModal({
 
   const hasExistingSession = Boolean(tokenConfigured || onboarding?.tokenConfigured);
   const verifiedConnected = Boolean(onboarding?.teamConnected && onboarding?.user && !onboarding.user.isGuest);
+  const feishuDisplayId = resolveFeishuDisplayId(onboarding?.user);
 
   const wasOpenRef = useRef(false);
   useLayoutEffect(() => {
@@ -191,6 +194,17 @@ export function SettingsModal({
   }, [open, initialError]);
 
   if (!open) return null;
+
+  const handleFeishuConnect = () => {
+    if (busy) return;
+    const url = buildFeishuConnectURL(serverUrl);
+    if (!url) {
+      setErrorMsg(formatOnboardingError('invalid_server_url'));
+      return;
+    }
+    setErrorMsg('');
+    openExternalURL(url);
+  };
 
   const handleJoinInvite = async () => {
     if (busy) return;
@@ -350,6 +364,17 @@ export function SettingsModal({
                 {onboarding.runnableProjectCount > 0 ? `（${onboarding.runnableProjectCount} 个可接单）` : ''}
               </span>
             </div>
+            {feishuDisplayId && (
+              <div
+                data-testid="onboarding-feishu-id"
+                className="mt-1.5 flex items-center gap-1.5 text-[11.5px] text-[var(--muted-foreground)]"
+              >
+                <span>飞书 ID：</span>
+                <code className="rounded bg-[var(--background)]/70 px-1.5 py-0.5 font-mono text-[11px] text-[var(--foreground)] select-all">
+                  {feishuDisplayId}
+                </code>
+              </div>
+            )}
           </div>
         )}
 
@@ -387,6 +412,22 @@ export function SettingsModal({
               placeholder="http://127.0.0.1:8080 或 https://buddy.example.com"
               className="h-8 w-full rounded-md border border-[var(--border)] bg-[var(--background)] px-2.5 text-[12.5px] outline-none focus:border-[var(--primary)]"
             />
+          </div>
+
+          <div className="mb-3.5 rounded-lg border border-[#3370ff]/35 bg-[#3370ff]/8 p-3">
+            <button
+              type="button"
+              data-testid="feishu-login-connect-btn"
+              disabled={busy || !serverUrl.trim()}
+              onClick={handleFeishuConnect}
+              className="flex h-9 w-full items-center justify-center gap-2 rounded-md bg-[#3370ff] px-3.5 text-[12.5px] font-medium text-white shadow-sm transition hover:bg-[#2860e8] disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <span>飞书一键登录并连接</span>
+              <ExternalLink className="h-3.5 w-3.5" />
+            </button>
+            <p className="mt-1.5 text-[11px] leading-relaxed text-[var(--muted-foreground)]">
+              将在浏览器中打开飞书登录，完成后自动带回您的账号与一次性配对码并连接本机桌面端。
+            </p>
           </div>
 
           <div className="mb-3.5">
@@ -528,6 +569,8 @@ export function SettingsModal({
     </div>
   );
 }
+
+export const ConnectTeamModal = SettingsModal;
 
 interface ManualTasteModalProps {
   open: boolean;

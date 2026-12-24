@@ -267,6 +267,21 @@ input::placeholder,textarea::placeholder{color:var(--muted-2)}
 .json-help{font-size:var(--fs-sm);color:var(--muted);background:var(--panel-2);border:1px solid var(--line);border-radius:var(--radius-sm);padding:9px;margin-top:var(--sp-2)}
 .danger-text{color:var(--red)!important}
 
+/* ---------- 登录页飞书 OAuth 区块 ---------- */
+body.login-page{overflow:auto}
+.login-oauth-section{margin-top:16px;display:grid;gap:12px}
+.login-divider{display:flex;align-items:center;gap:12px;color:var(--muted);font-size:12px}
+.login-divider::before,.login-divider::after{content:"";flex:1;height:1px;background:var(--line)}
+.feishu-login-btn{
+  width:100%;padding:11px 14px;gap:8px;text-decoration:none;font-weight:600;
+  border:1px solid rgba(51,112,255,.38);background:rgba(51,112,255,.10);color:var(--text-strong);
+}
+.feishu-login-btn:hover{background:rgba(51,112,255,.18);border-color:rgba(51,112,255,.65);color:var(--text-strong)}
+[data-theme="light"] .feishu-login-btn{background:rgba(51,112,255,.07);border-color:rgba(51,112,255,.32);color:#1f4fd6}
+[data-theme="light"] .feishu-login-btn:hover{background:rgba(51,112,255,.14);border-color:#3370ff;color:#1d4ed8}
+.feishu-login-btn .feishu-icon{flex:none;color:#3370ff}
+.feishu-login-btn.is-loading{opacity:.72;pointer-events:none}
+
 @media (prefers-reduced-motion:reduce){
   *,*:before,*:after{scroll-behavior:auto!important;animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important}
 }
