@@ -40,6 +40,7 @@ import {
 } from '../state/studioFocusHelpers';
 import { taskPresentation } from '../state/taskPresentation';
 import { taskState } from '../state/taskState';
+import { resolveRetryDevice, type DispatchDeviceCandidate } from '../state/unifiedTakeover';
 import { CandidateAcceptanceCard } from './CandidateAcceptanceCard';
 import { fileSize } from './CommandComposer';
 import { DeliverySheetPanel, type SheetHandle } from './DeliverySheetPanel';
@@ -62,6 +63,9 @@ export function TaskFocusView({
   onBack,
   outside,
   projects,
+  devices,
+  currentDevice,
+  onSelectDevice,
   onNotify,
   currentUser,
 }: {
@@ -75,12 +79,16 @@ export function TaskFocusView({
   onAction: (
     action: 'review' | 'decide' | 'start' | 'deliver' | 'reopen',
     project: string,
+    device?: DispatchDeviceCandidate,
   ) => Promise<void>;
   offline: boolean;
   onRefresh: () => Promise<unknown>;
   onBack: () => void;
   outside: number;
   projects: Array<{ id: string; name: string; projectId: string; environmentId: string }>;
+  devices?: DispatchDeviceCandidate[];
+  currentDevice?: DispatchDeviceCandidate;
+  onSelectDevice?: (deviceId: string) => void;
   onNotify?: (message: string) => void;
   currentUser?: ViewerIdentity | null;
 }) {
@@ -107,12 +115,14 @@ export function TaskFocusView({
   const [project, setProject] = useState(
     matchLocalProject(projects, topic.projectId)?.id ?? projects[0]?.id ?? '',
   );
+  const [retryDeviceOverride, setRetryDeviceOverride] = useState<string | null>(null);
 
   useEffect(() => {
     const restored = loadCanvasDetailDraft(topic.id);
     setFeedbackOpen(restored.editing);
     setFeedbackText(restored.loopFeedback);
     setReplyDrafts(restored.replyDrafts);
+    setRetryDeviceOverride(null);
   }, [topic.id]);
 
   // Resolve logged-in viewer identity if neither prop nor deliverySheet provides it yet.
@@ -219,13 +229,19 @@ export function TaskFocusView({
                 ? 'start'
                 : null;
 
+  const isRetryState = state === '没有完成' || state === '已停止';
+  const retryDevice =
+    devices && devices.length > 0 && currentDevice
+      ? resolveRetryDevice(topic, detail, devices, currentDevice, retryDeviceOverride)
+      : currentDevice;
+
   const act = async () => {
     if (!action) return;
     setBusy(true);
     setError('');
     try {
       if (draft !== undefined && draft !== topic.docMarkdown) await save(draft);
-      await onAction(action, project);
+      await onAction(action, project, action === 'start' ? retryDevice : undefined);
       if (action === 'deliver' || action === 'reopen') {
         setPrStatusRevision((n) => n + 1);
       }
@@ -425,18 +441,39 @@ export function TaskFocusView({
         </div>
         <div data-wb="primary-action">
           {action === 'start' && (
-            <Select items={options} value={project} onValueChange={(value) => setProject(value ?? '')}>
-              <SelectTrigger variant="ghost" data-wb="scope-trigger" aria-label="执行项目">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectPopup>
-                {options.map((p) => (
-                  <SelectItem key={p.value} value={p.value}>
-                    {p.label}
-                  </SelectItem>
-                ))}
-              </SelectPopup>
-            </Select>
+            <>
+              <Select items={options} value={project} onValueChange={(value) => setProject(value ?? '')}>
+                <SelectTrigger variant="ghost" data-wb="scope-trigger" aria-label="执行项目">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectPopup>
+                  {options.map((p) => (
+                    <SelectItem key={p.value} value={p.value}>
+                      {p.label}
+                    </SelectItem>
+                  ))}
+                </SelectPopup>
+              </Select>
+              {devices && devices.length > 0 && retryDevice && (
+                <select
+                  aria-label="选择重试执行 Agent"
+                  data-wb="field"
+                  value={retryDevice.id}
+                  onChange={(e) => {
+                    const nextId = e.target.value;
+                    setRetryDeviceOverride(nextId);
+                    onSelectDevice?.(nextId);
+                  }}
+                >
+                  {devices.map((d) => (
+                    <option key={d.id} value={d.id} disabled={d.status === 'offline'}>
+                      {d.label}
+                      {d.status === 'offline' ? ' · 离线' : ''}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </>
           )}
           {action === 'deliver' && !sheet.signed ? (
             <Button
@@ -480,7 +517,10 @@ export function TaskFocusView({
                 : {
                     review: '提交评审',
                     decide: '确认拍板',
-                    start: '交给 AI 执行',
+                    start:
+                      isRetryState && retryDevice
+                        ? `用 ${retryDevice.label} 重新开始`
+                        : '交给 AI 执行',
                     deliver: sheet.signed ? '结项' : '确认通过',
                     reopen: '重新打开',
                   }[action]}

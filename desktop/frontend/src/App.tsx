@@ -41,6 +41,7 @@ import {
   restoreKBScopeFromWritten,
   summarizeKBSelection,
   toggleKBKey,
+  validateKBMountTarget,
   type ExpectedSnippetRef,
   type KBScopeState,
 } from './lib/kbSelection';
@@ -583,9 +584,10 @@ export default function App() {
   const backHome = () => { setStudioTopicRequest(null); setSurface('desk'); void loadRemote(); void loadCollabTopics(); void refreshPendingLoops(); };
 
   const currentWorktree = (stateData?.worktrees || []).find(w => w.id === selectedWtId) || null;
-  const currentScopeKey = kbScopeKey(currentWorktree?.projectId, currentWorktree?.id);
-  const currentScopePid = currentWorktree?.projectId || '';
+  const currentScopeLocalOnly = Boolean(currentWorktree?.localOnly);
+  const currentScopePid = currentScopeLocalOnly ? '' : (currentWorktree?.projectId || '');
   const currentScopeWtId = currentWorktree?.id || '';
+  const currentScopeKey = kbScopeKey(currentScopePid, currentScopeWtId);
   kbScopeKeyRef.current = currentScopeKey;
   const currentKBScope = kbScopes[currentScopeKey] ?? emptyKBScope();
   const currentKBStale = kbStaleByScope[currentScopeKey] ?? null;
@@ -621,9 +623,10 @@ export default function App() {
   }, [terminalRetention.retainedFailed]);
   const activeSessionId = sessions.find(s => s.id === preferredSessionId)?.id ?? sessions[0]?.id ?? null;
 
-  const loadKB = useCallback(async (opts?: { query?: string; scopeKey?: string; projectId?: string; worktreeId?: string; alsoRefreshCatalog?: boolean; restoreFromWritten?: boolean }) => {
+  const loadKB = useCallback(async (opts?: { query?: string; scopeKey?: string; projectId?: string; worktreeId?: string; localOnly?: boolean; alsoRefreshCatalog?: boolean; restoreFromWritten?: boolean }) => {
     const scopeKey = opts?.scopeKey ?? kbScopeKeyRef.current;
-    const pid = opts?.projectId ?? currentScopePid;
+    const localOnly = opts?.localOnly ?? currentScopeLocalOnly;
+    const pid = localOnly ? '' : (opts?.projectId ?? currentScopePid);
     const wtId = opts?.worktreeId ?? currentScopeWtId;
     const q = opts?.query ?? kbQueryRef.current;
     kbAbortRef.current?.abort();
@@ -671,8 +674,8 @@ export default function App() {
         const base = prev[scopeKey] ?? emptyKBScope();
         const updated = q.trim() === ''
           ? (opts?.restoreFromWritten
-            ? restoreKBScopeFromWritten(base, nextSnippets, warnings, res.contextStale ?? null)
-            : applyUnfilteredKBLoad(base, nextSnippets, warnings, res.contextStale ?? null))
+            ? restoreKBScopeFromWritten(base, nextSnippets, warnings, res.contextStale ?? null, { localOnly })
+            : applyUnfilteredKBLoad(base, nextSnippets, warnings, res.contextStale ?? null, { localOnly }))
           : applyFilteredKBLoad(base, nextSnippets, warnings);
         return { ...prev, [scopeKey]: updated };
       });
@@ -693,8 +696,8 @@ export default function App() {
           setKbScopes(prev => {
             const base = prev[scopeKey] ?? emptyKBScope();
             const updated = opts?.restoreFromWritten
-              ? restoreKBScopeFromWritten(base, fullSnippets, full.warnings || [], full.contextStale ?? null)
-              : applyUnfilteredKBLoad(base, fullSnippets, full.warnings || [], full.contextStale ?? null);
+              ? restoreKBScopeFromWritten(base, fullSnippets, full.warnings || [], full.contextStale ?? null, { localOnly })
+              : applyUnfilteredKBLoad(base, fullSnippets, full.warnings || [], full.contextStale ?? null, { localOnly });
             return { ...prev, [scopeKey]: updated };
           });
         }).catch(() => {});
@@ -709,7 +712,7 @@ export default function App() {
         setKbLoading(false);
       }
     }
-  }, [currentScopePid, currentScopeWtId, notify]);
+  }, [currentScopeLocalOnly, currentScopePid, currentScopeWtId, notify]);
 
   const loadDiff = useCallback(async (wtId: string) => {
     const request = ++diffRequest.current;
@@ -815,8 +818,14 @@ export default function App() {
     setKbError('');
     setKbConflict(null);
     setKbClearOpen(false);
-    void loadKB({ query: '', scopeKey: currentScopeKey, projectId: currentScopePid });
-  }, [currentScopeKey, currentScopePid, loadKB]);
+    void loadKB({
+      query: '',
+      scopeKey: currentScopeKey,
+      projectId: currentScopePid,
+      worktreeId: currentScopeWtId,
+      localOnly: currentScopeLocalOnly,
+    });
+  }, [currentScopeKey, currentScopePid, currentScopeWtId, currentScopeLocalOnly, loadKB]);
 
   useEffect(() => {
     setRiskResult(null);
@@ -1219,13 +1228,28 @@ export default function App() {
         payloadSnippets = check.snippets;
         selectedKeys = check.selectedKeys;
       }
+      const mountGuard = validateKBMountTarget(payloadSnippets, currentWorktree);
+      if (!mountGuard.allowed) {
+        if (mountGuard.action === 'block') {
+          notify(mountGuard.message || '所选规则与当前目标工作区项目不匹配，已阻止挂载。', 'err');
+          return;
+        }
+        if (mountGuard.action === 'confirm' && !useFrozen) {
+          const ok = window.confirm(
+            mountGuard.message || '当前目标工作区为纯本地工作区，确认手动挂载团队知识规则？',
+          );
+          if (!ok) return;
+        }
+      }
     } else if (kbWriting) {
       notify('正在写入 .webuddy/context.md，请稍候', 'err');
       return;
     }
 
     const targetWorktreeId = useFrozen && frozenConflict ? frozenConflict.worktreeId : currentWorktree.id;
-    const targetProjectId = useFrozen && frozenConflict ? frozenConflict.projectId : (currentWorktree.projectId || '');
+    const targetProjectId = currentWorktree.localOnly
+      ? ''
+      : (useFrozen && frozenConflict ? frozenConflict.projectId : (currentWorktree.projectId || ''));
     const expectedSnippets = clear
       ? undefined
       : (useFrozen && frozenConflict?.expectedSnippets
@@ -1649,6 +1673,9 @@ export default function App() {
     () => ({
       worktrees: stateData?.worktrees || [],
       selectedWtId,
+      activeWorktree: currentWorktree,
+      activeWorktreeProjectId: currentWorktree?.projectId || '',
+      activeWorktreeLocalOnly: Boolean(currentWorktree?.localOnly),
       onSelectWorktree: (id: string) => setSelectedWtId(id),
       snippets: kbSnippets,
       selectedKeySet,
@@ -1679,7 +1706,7 @@ export default function App() {
       hasActiveSession: Boolean(activeSessionId),
     }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [stateData?.worktrees, selectedWtId, kbSnippets, currentKBScope, kbLoading, kbWriting, kbError, currentKBStale, currentScopeKey, activeSessionId],
+    [stateData?.worktrees, selectedWtId, currentWorktree, kbSnippets, currentKBScope, kbLoading, kbWriting, kbError, currentKBStale, currentScopeKey, activeSessionId],
   );
 
   const studioSection: UnifiedStudioSection =

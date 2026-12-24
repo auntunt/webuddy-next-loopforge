@@ -1148,6 +1148,8 @@ export const webuddyCompanionApi = {
       content: string;
       summary?: string;
       tags?: string[];
+      projectId?: string;
+      scope?: 'project' | 'org';
       commit?: boolean;
       createBranch?: boolean;
       push?: boolean;

@@ -43,17 +43,29 @@ export function AgentSwitch({ s }: { s: Studio }) {
   );
 }
 
-/** Compact pill for the bottom composer. */
-export function AgentPill({ s }: { s: Studio }) {
+/** Compact pill for the bottom composer and retry bars. */
+export function AgentPill({
+  s,
+  value,
+  onChange,
+}: {
+  s: Studio;
+  value?: string;
+  onChange?: (deviceId: string) => void;
+}) {
   const hasRemote = s.remoteDevices.length > 0;
+  const activeDevice = (value ? s.devices.find((d) => d.id === value) : undefined) ?? s.device;
   return (
-    <label data-wb="agent-pill" data-status={s.device.status}>
+    <label data-wb="agent-pill" data-status={activeDevice.status}>
       <i aria-hidden="true" />
       交给
       <select
         aria-label="选择执行 Agent"
-        value={s.device.id}
-        onChange={(e) => s.setDeviceId(e.target.value)}
+        value={activeDevice.id}
+        onChange={(e) => {
+          if (onChange) onChange(e.target.value);
+          else s.setDeviceId(e.target.value);
+        }}
       >
         <optgroup label="本机 Agent">
           {s.localAgents.map((d) => (
