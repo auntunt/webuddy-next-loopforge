@@ -24,14 +24,14 @@ import (
 )
 
 const (
-	onboardingCodeAlphabet      = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
-	defaultOnboardingInviteTTL  = 15 * time.Minute
-	defaultOnboardingPairTTL    = 5 * time.Minute
-	minOnboardingCodeTTL        = 5 * time.Second
-	maxOnboardingCodeTTL        = 24 * time.Hour
-	desktopSessionTokenTTL      = 30 * 24 * time.Hour
-	onboardingKindInvite        = "invite"
-	onboardingKindPair          = "pair"
+	onboardingCodeAlphabet     = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+	defaultOnboardingInviteTTL = 15 * time.Minute
+	defaultOnboardingPairTTL   = 5 * time.Minute
+	minOnboardingCodeTTL       = 5 * time.Second
+	maxOnboardingCodeTTL       = 24 * time.Hour
+	desktopSessionTokenTTL     = 30 * 24 * time.Hour
+	onboardingKindInvite       = "invite"
+	onboardingKindPair         = "pair"
 )
 
 type onboardingInviteRecord struct {
@@ -1116,6 +1116,9 @@ func (h *collabOnboardingHandlers) serveStartPage(c *gin.Context) {
 	origin := requestOriginURL(c.Request)
 	topicID := strings.TrimSpace(c.Query("topicId"))
 	projectID := strings.TrimSpace(c.Query("projectId"))
+	autoPair := strings.TrimSpace(c.Query("auto_pair"))
+	loginError := strings.TrimSpace(c.Query("login_error"))
+	feishuEnabled := h.feishuOAuthEnabled()
 
 	var releaseIdx desktopReleaseIndex
 	releaseAvailable := false
@@ -1130,7 +1133,25 @@ func (h *collabOnboardingHandlers) serveStartPage(c *gin.Context) {
 	if !loggedIn || user == nil || user.IsGuest {
 		user = nil
 		loggedIn = false
+	} else {
+		user = h.annotateUser(user)
 	}
+
+	nextQuery := url.Values{}
+	if topicID != "" {
+		nextQuery.Set("topicId", topicID)
+	}
+	if projectID != "" {
+		nextQuery.Set("projectId", projectID)
+	}
+	if autoPair != "" {
+		nextQuery.Set("auto_pair", autoPair)
+	}
+	startNext := "/start"
+	if encoded := nextQuery.Encode(); encoded != "" {
+		startNext += "?" + encoded
+	}
+	feishuLoginHref := feishuLoginPath + "?next=" + url.QueryEscape(startNext)
 
 	topicDeepLink := ""
 	if topicID != "" {
@@ -1148,15 +1169,17 @@ func (h *collabOnboardingHandlers) serveStartPage(c *gin.Context) {
 	wantJSON := strings.EqualFold(c.Query("format"), "json") || (c.GetHeader("Accept") != "" && !strings.Contains(c.GetHeader("Accept"), "text/html") && strings.Contains(c.GetHeader("Accept"), "application/json"))
 	if wantJSON {
 		c.JSON(http.StatusOK, gin.H{
-			"ok":               true,
-			"serverUrl":        origin,
-			"topicId":          topicID,
-			"projectId":        projectID,
-			"topicDeepLink":    topicDeepLink,
-			"loggedIn":         loggedIn,
-			"desktopReleases":  releaseIdx,
-			"releaseAvailable": releaseAvailable,
-			"deployDesktopUrl": "/deploy/desktop",
+			"ok":                 true,
+			"serverUrl":          origin,
+			"topicId":            topicID,
+			"projectId":          projectID,
+			"topicDeepLink":      topicDeepLink,
+			"loggedIn":           loggedIn,
+			"feishuLoginEnabled": feishuEnabled,
+			"feishuLoginUrl":     feishuLoginHref,
+			"desktopReleases":    releaseIdx,
+			"releaseAvailable":   releaseAvailable,
+			"deployDesktopUrl":   "/deploy/desktop",
 		})
 		return
 	}
@@ -1181,16 +1204,45 @@ func (h *collabOnboardingHandlers) serveStartPage(c *gin.Context) {
 
 	signedInBanner := `<p class="hint">安装并打开 Webuddy 桌面端后，点击「连接团队」，填入下方团队地址和管理员发放的<strong>一次性邀请码</strong>即可直接加入团队。</p>`
 	pairButtonHTML := ""
+	feishuLoginButtonHTML := ""
 	if loggedIn && user != nil {
 		display := strings.TrimSpace(user.ChineseName)
 		if display == "" {
 			display = user.LoginName
 		}
+		feishuIDParts := make([]string, 0, 3)
+		if oid := strings.TrimSpace(user.FeishuOpenID); oid != "" {
+			feishuIDParts = append(feishuIDParts, "open_id: "+oid)
+		}
+		if uid := strings.TrimSpace(user.FeishuUnionID); uid != "" {
+			feishuIDParts = append(feishuIDParts, "union_id: "+uid)
+		}
+		if fid := strings.TrimSpace(user.FeishuUserID); fid != "" {
+			feishuIDParts = append(feishuIDParts, "user_id: "+fid)
+		}
+		feishuIDHTML := ""
+		if len(feishuIDParts) > 0 {
+			feishuIDHTML = fmt.Sprintf(`（飞书 ID：<code>%s</code>）`, html.EscapeString(strings.Join(feishuIDParts, " / ")))
+		}
 		signedInBanner = fmt.Sprintf(
-			`<p class="hint">当前已登录为 <strong>%s</strong>。点击下方按钮一键打开桌面端并自动加入团队；如果桌面端未自动弹出，页面会直接展示短期配对码，复制后粘贴到桌面「连接团队」窗口即可。</p>`,
+			`<p class="hint">当前已登录为 <strong>%s</strong>%s。点击下方按钮一键打开桌面端并自动加入团队；如果桌面端未自动弹出，页面会直接展示短期配对码，复制后粘贴到桌面「连接团队」窗口即可。</p>`,
 			html.EscapeString(display),
+			feishuIDHTML,
 		)
 		pairButtonHTML = `<button type="button" id="wbPairBtn" class="btn btn-primary">一键打开桌面端并加入团队</button>`
+	} else if feishuEnabled {
+		signedInBanner = `<p class="hint">点击下方「使用飞书登录」完成身份验证，即可一键打开桌面端并自动加入团队；也可以直接使用管理员发放的<strong>一次性邀请码</strong>加入。</p>`
+		feishuLoginButtonHTML = fmt.Sprintf(
+			`<a id="wbFeishuLoginBtn" class="btn btn-primary" href="%s">使用飞书登录</a>`,
+			html.EscapeString(feishuLoginHref),
+		)
+	}
+
+	statusClass := "status"
+	statusText := ""
+	if loginError != "" {
+		statusClass = "status show err"
+		statusText = html.EscapeString(loginError)
 	}
 
 	topicActionHTML := ""
@@ -1198,7 +1250,7 @@ func (h *collabOnboardingHandlers) serveStartPage(c *gin.Context) {
 		topicActionHTML = fmt.Sprintf(
 			`<button type="button" id="wbOpenTopicBtn" class="btn %s" data-deeplink="%s">在桌面端打开此议题</button>`,
 			func() string {
-				if pairButtonHTML == "" {
+				if pairButtonHTML == "" && feishuLoginButtonHTML == "" {
 					return "btn-primary"
 				}
 				return "btn-secondary"
@@ -1302,10 +1354,11 @@ func (h *collabOnboardingHandlers) serveStartPage(c *gin.Context) {
     <div class="actions">
       %s
       %s
+      %s
       <button type="button" id="wbLaunchInviteBtn" class="btn btn-secondary">用邀请码打开桌面端</button>
       <button type="button" id="wbShowPairCodeBtn" class="btn btn-secondary hidden">桌面端未弹出？查看配对码</button>
     </div>
-    <div id="wbStartStatus" class="status" role="status" aria-live="polite"></div>
+    <div id="wbStartStatus" class="%s" role="status" aria-live="polite">%s</div>
     <div id="wbPairFallback" class="pair-fallback" aria-live="polite">
       <div class="pair-fallback-title">桌面端未自动打开？请使用下方短期配对码手动加入</div>
       <p class="pair-fallback-desc">打开已安装的 Webuddy 桌面端，进入「连接团队」窗口，粘贴下方短期配对码并确认团队地址即可加入团队。</p>
@@ -1336,8 +1389,11 @@ func (h *collabOnboardingHandlers) serveStartPage(c *gin.Context) {
 		dlRows.String(),
 		signedInBanner,
 		html.EscapeString(origin),
+		feishuLoginButtonHTML,
 		pairButtonHTML,
 		topicActionHTML,
+		statusClass,
+		statusText,
 	)
 	c.Data(http.StatusOK, "text/html; charset=utf-8", []byte(page))
 }
@@ -1353,6 +1409,7 @@ func (h *collabOnboardingHandlers) serveStartScript(c *gin.Context) {
   var statusEl = document.getElementById('wbStartStatus');
   var serverInput = document.getElementById('wbServerInput');
   var codeInput = document.getElementById('wbCodeInput');
+  var feishuLoginBtn = document.getElementById('wbFeishuLoginBtn');
   var pairBtn = document.getElementById('wbPairBtn');
   var topicBtn = document.getElementById('wbOpenTopicBtn');
   var inviteBtn = document.getElementById('wbLaunchInviteBtn');
@@ -1367,6 +1424,11 @@ func (h *collabOnboardingHandlers) serveStartScript(c *gin.Context) {
   var projectId = (body.dataset && body.dataset.projectId) || '';
   var currentPairCode = '';
   var currentPairExpiresAt = '';
+  var searchParams = null;
+  try {
+    searchParams = new URLSearchParams(window.location.search || '');
+  } catch (e) {}
+  var loginErrorParam = searchParams ? (searchParams.get('login_error') || '').trim() : '';
 
   function showStatus(msg, kind) {
     if (!statusEl) return;
@@ -1570,6 +1632,19 @@ func (h *collabOnboardingHandlers) serveStartScript(c *gin.Context) {
         }
       );
     });
+  }
+
+  if (loginErrorParam) {
+    showStatus(loginErrorParam, 'err');
+  }
+  if (/Lark|Feishu/i.test((navigator && navigator.userAgent) || '') && !pairBtn && feishuLoginBtn && feishuLoginBtn.href && !loginErrorParam) {
+    window.location.replace(feishuLoginBtn.href);
+    return;
+  }
+  var autoPairDone = false;
+  if (!autoPairDone && pairBtn && searchParams && searchParams.get('auto_pair') === '1') {
+    autoPairDone = true;
+    pairBtn.click();
   }
 })();
 `

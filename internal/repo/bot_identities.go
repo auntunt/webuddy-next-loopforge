@@ -31,6 +31,44 @@ func (r *UsersRepo) BotUserBinding(bot, sender string) (domain.BotUserBinding, e
 	return out, err
 }
 
+// UpsertBotUserBinding idempotently creates or updates the (botID, senderID) -> userID
+// binding across both SQLite and MySQL while preserving CreatedAt on existing rows.
+func (r *UsersRepo) UpsertBotUserBinding(botID, senderID string, userID int64, now time.Time) (domain.BotUserBinding, error) {
+	botID = strings.TrimSpace(botID)
+	senderID = strings.TrimSpace(senderID)
+	if botID == "" || senderID == "" || userID <= 0 {
+		return domain.BotUserBinding{}, errors.New("botID, senderID, and positive userID are required")
+	}
+	if r == nil || r.DB == nil {
+		return domain.BotUserBinding{}, errors.New("repository unavailable")
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		now = now.UTC()
+	}
+	id := botIdentityID(botID, senderID)
+	var out domain.BotUserBinding
+	err := r.DB.Transaction(func(tx *gorm.DB) error {
+		row := domain.BotUserBinding{
+			ID:        id,
+			BotID:     botID,
+			SenderID:  senderID,
+			UserID:    userID,
+			CreatedAt: now,
+			UpdatedAt: now,
+		}
+		if err := tx.Clauses(clause.OnConflict{
+			Columns:   []clause.Column{{Name: "id"}},
+			DoUpdates: clause.AssignmentColumns([]string{"bot_id", "sender_id", "user_id", "updated_at"}),
+		}).Create(&row).Error; err != nil {
+			return err
+		}
+		return tx.Where("id = ?", id).First(&out).Error
+	})
+	return out, err
+}
+
 // Serialize all challenge creation/claim/confirmation/revocation on the same
 // stable binding row, including while the user has not yet completed binding.
 func (r *UsersRepo) botBindingRow(tx *gorm.DB, id string) (domain.BotUserBinding, error) {

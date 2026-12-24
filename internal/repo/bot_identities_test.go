@@ -251,3 +251,81 @@ func TestBotBindingChallengeCleanupRetentionAndIsolation(t *testing.T) {
 		t.Fatal("cancelled cleanup ignored context")
 	}
 }
+
+func TestUpsertBotUserBindingIdempotentAndUpdatesUser(t *testing.T) {
+	s, err := OpenTest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	t1 := time.Date(2026, 12, 24, 1, 0, 0, 0, time.UTC)
+	t2 := t1.Add(5 * time.Minute)
+	t3 := t2.Add(5 * time.Minute)
+
+	// Invalid arguments rejected.
+	if _, err := s.UpsertBotUserBinding("", "ou_1", 10, t1); err == nil {
+		t.Fatal("expected error for empty botID")
+	}
+	if _, err := s.UpsertBotUserBinding("cli_1", "", 10, t1); err == nil {
+		t.Fatal("expected error for empty senderID")
+	}
+	if _, err := s.UpsertBotUserBinding("cli_1", "ou_1", 0, t1); err == nil {
+		t.Fatal("expected error for zero userID")
+	}
+
+	// Create new binding.
+	b1, err := s.UpsertBotUserBinding("cli_feishu_app", "ou_alice", 101, t1)
+	if err != nil {
+		t.Fatalf("first upsert failed: %v", err)
+	}
+	if b1.BotID != "cli_feishu_app" || b1.SenderID != "ou_alice" || b1.UserID != 101 {
+		t.Fatalf("unexpected created binding: %+v", b1)
+	}
+	if !b1.CreatedAt.UTC().Equal(t1) || !b1.UpdatedAt.UTC().Equal(t1) {
+		t.Fatalf("unexpected timestamps on create: created=%v updated=%v", b1.CreatedAt, b1.UpdatedAt)
+	}
+
+	// Idempotent re-upsert preserves CreatedAt and updates UpdatedAt.
+	b2, err := s.UpsertBotUserBinding("cli_feishu_app", "ou_alice", 101, t2)
+	if err != nil {
+		t.Fatalf("second upsert failed: %v", err)
+	}
+	if b2.ID != b1.ID || b2.UserID != 101 || !b2.CreatedAt.UTC().Equal(t1) || !b2.UpdatedAt.UTC().Equal(t2) {
+		t.Fatalf("unexpected idempotent binding: %+v (want id=%s created=%v updated=%v)", b2, b1.ID, t1, t2)
+	}
+
+	// Updating to a different userID updates in place without duplicating rows.
+	b3, err := s.UpsertBotUserBinding("cli_feishu_app", "ou_alice", 202, t3)
+	if err != nil {
+		t.Fatalf("rebind upsert failed: %v", err)
+	}
+	if b3.ID != b1.ID || b3.UserID != 202 || !b3.CreatedAt.UTC().Equal(t1) || !b3.UpdatedAt.UTC().Equal(t3) {
+		t.Fatalf("unexpected updated binding: %+v", b3)
+	}
+
+	got, err := s.BotUserBinding("cli_feishu_app", "ou_alice")
+	if err != nil || got.UserID != 202 {
+		t.Fatalf("BotUserBinding read-back: %+v err=%v", got, err)
+	}
+	listOld, err := s.BotUserBindings(101)
+	if err != nil || len(listOld) != 0 {
+		t.Fatalf("old user should have 0 bindings, got %+v err=%v", listOld, err)
+	}
+	listNew, err := s.BotUserBindings(202)
+	if err != nil || len(listNew) != 1 || listNew[0].SenderID != "ou_alice" {
+		t.Fatalf("new user should have 1 binding, got %+v err=%v", listNew, err)
+	}
+
+	// Revoke then upsert cleanly rebinds.
+	if err := s.RevokeBotUserBinding(got.ID, 202, t3.Add(time.Minute)); err != nil {
+		t.Fatalf("revoke failed: %v", err)
+	}
+	if _, err := s.BotUserBinding("cli_feishu_app", "ou_alice"); err == nil {
+		t.Fatal("revoked binding still active")
+	}
+	b4, err := s.UpsertBotUserBinding("cli_feishu_app", "ou_alice", 303, t3.Add(2*time.Minute))
+	if err != nil || b4.UserID != 303 {
+		t.Fatalf("rebind after revoke failed: %+v err=%v", b4, err)
+	}
+}
