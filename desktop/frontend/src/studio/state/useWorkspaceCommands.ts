@@ -16,6 +16,7 @@ import type { CommandDraft } from '../components/CommandComposer';
 import {
   deriveLocalProjects,
   hasOnlyLocalOnlyWorktrees,
+  resolveWorktreeDispatchBranch,
   type LocalWorkspaceProject,
 } from './canvas';
 import { loadTaskDetail } from './deliverySheet';
@@ -213,6 +214,7 @@ export function useWorkspaceCommands(
       const tool: 'codex' | 'claude' = opts?.toolId === 'claude' ? 'claude' : 'codex';
       const validTeamWorktreeId =
         project?.worktreeId && !project.localOnly ? project.worktreeId : undefined;
+      const validDispatchBranch = resolveWorktreeDispatchBranch(project);
       const result = await claimAndDispatchTeamTopic({
         base,
         topic,
@@ -222,7 +224,7 @@ export function useWorkspaceCommands(
         ...(project?.repositoryId && !project.localOnly
           ? { repositoryId: project.repositoryId }
           : {}),
-        ...(project?.baseBranch && !project.localOnly ? { baseBranch: project.baseBranch } : {}),
+        ...(validDispatchBranch ? { baseBranch: validDispatchBranch } : {}),
         tool,
         accept: !isRemoteDevice,
         requestId: randomUUID(),

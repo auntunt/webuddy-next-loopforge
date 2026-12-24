@@ -37,6 +37,7 @@ import {
   matchLocalProject,
   metadata,
   metrics,
+  resolveWorktreeDispatchBranch,
   uniqueLabels,
 } from './canvas';
 import { isExecutableCliAgent } from './localAgents';
@@ -655,9 +656,14 @@ export function useStudioCanvas(
         if (hasRoles) {
           const effectiveMode: DispatchIntentMode =
             dispatchMode ?? (draft.assigneeUserId ? 'assignee' : 'team_open');
+          const localWorkBranch =
+            effectiveMode === 'local' && !draft.baseBranch
+              ? resolveWorktreeDispatchBranch(resolveProject(draft.projectId))
+              : undefined;
           const payload = buildWorkRequestPayload(
             {
               ...draft,
+              ...(localWorkBranch ? { baseBranch: localWorkBranch } : {}),
               title,
               text: docMarkdown,
             },
@@ -808,6 +814,8 @@ export function useStudioCanvas(
     }
     const tool = resolveLocalCliTool(chosen) === 'claude' ? 'claude' : 'codex';
     const requestId = randomUUID();
+    const validDispatchBranch =
+      (topic.baseBranch ?? '').trim() || resolveWorktreeDispatchBranch(project);
     let frozen: Awaited<ReturnType<typeof api.dispatchCollabTopic>> | null = null;
     try {
       frozen = await api.dispatchCollabTopic(base, topic.id, {
@@ -817,7 +825,7 @@ export function useStudioCanvas(
         ...(topic.boundWorkspaceId || project?.worktreeId
           ? { boundWorkspaceId: topic.boundWorkspaceId || project?.worktreeId }
           : {}),
-        ...(topic.baseBranch ? { baseBranch: topic.baseBranch } : {}),
+        ...(validDispatchBranch ? { baseBranch: validDispatchBranch } : {}),
         ...(topic.headCommitSha ? { headCommitSha: topic.headCommitSha } : {}),
         expectedUpdatedAt: topic.updatedAt,
         ...(topic.contextVersion ? { expectedContextVersion: topic.contextVersion } : {}),
@@ -846,7 +854,7 @@ export function useStudioCanvas(
       workspacePath,
       ...(project?.worktreeId ? { worktreeId: project.worktreeId } : {}),
       ...(topic.repositoryId ? { repositoryId: topic.repositoryId } : {}),
-      ...(topic.baseBranch ? { baseBranch: topic.baseBranch } : {}),
+      ...(validDispatchBranch ? { baseBranch: validDispatchBranch } : {}),
       ...(topic.headCommitSha ? { headCommitSha: topic.headCommitSha } : {}),
       tool,
       requestId,
@@ -954,8 +962,7 @@ export function useStudioCanvas(
         : undefined;
     const validRepositoryId =
       resolvedProject && !resolvedProject.localOnly ? resolvedProject.repositoryId : undefined;
-    const validBaseBranch =
-      resolvedProject && !resolvedProject.localOnly ? resolvedProject.baseBranch : undefined;
+    const validDispatchBranch = resolveWorktreeDispatchBranch(resolvedProject);
     let result;
     try {
       result = await claimAndDispatchTeamTopic({
@@ -965,7 +972,7 @@ export function useStudioCanvas(
         ...(targetDeviceId ? { targetDeviceId } : {}),
         ...(validTeamWorktreeId ? { boundWorkspaceId: validTeamWorktreeId } : {}),
         ...(validRepositoryId ? { repositoryId: validRepositoryId } : {}),
-        ...(validBaseBranch ? { baseBranch: validBaseBranch } : {}),
+        ...(validDispatchBranch ? { baseBranch: validDispatchBranch } : {}),
         tool: serverTool,
         accept,
         requestId: randomUUID(),

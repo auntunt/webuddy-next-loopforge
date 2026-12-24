@@ -9,11 +9,13 @@ export interface WorktreeStatus {
   id: string;
   localOnly?: boolean;
   projectId?: string;
+  repoId?: string;
   ticketId?: string;
   title: string;
   repoPath: string;
   path: string;
   branch: string;
+  currentBranch?: string;
   baseBranch?: string;
   dirtyCount: number;
   sessionState: string;

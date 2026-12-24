@@ -152,12 +152,22 @@ export interface LocalWorkspaceProject {
   worktreeId?: string;
   projectId?: string;
   repositoryId?: string;
+  /** Worktree's active working branch (`wt.branch`), e.g. `Webuddy-team-sim-20261224-0618`. */
+  branch?: string;
+  /** Worktree's live checked-out HEAD branch (`wt.currentBranch`) if reported by Companion. */
+  currentBranch?: string;
+  /** Worktree's fork base branch (`wt.baseBranch`), e.g. `webuddy-simulation-20261224`. Never send as task working branch. */
   baseBranch?: string;
   localOnly?: boolean;
 }
 
 export function deriveLocalProjects(
-  worktrees: ReadonlyArray<Pick<WorktreeStatus, "id" | "localOnly" | "projectId" | "title" | "path" | "branch" | "baseBranch">>,
+  worktrees: ReadonlyArray<
+    Pick<
+      WorktreeStatus,
+      "id" | "localOnly" | "projectId" | "repoId" | "title" | "path" | "branch" | "currentBranch" | "baseBranch"
+    >
+  >,
   repoPaths?: Record<string, string>,
 ): LocalWorkspaceProject[] {
   const out: LocalWorkspaceProject[] = [];
@@ -170,6 +180,9 @@ export function deriveLocalProjects(
     const bucket = isLocalOnly ? seenLocalRoots : seenTeamRoots;
     if (bucket.has(key)) continue;
     bucket.add(key);
+    const workingBranch = (wt.branch ?? "").trim() || undefined;
+    const liveBranch = (wt.currentBranch ?? "").trim() || undefined;
+    const forkBaseBranch = (wt.baseBranch ?? "").trim() || undefined;
     out.push({
       environmentId: "local",
       id: wt.projectId || wt.id,
@@ -177,7 +190,10 @@ export function deriveLocalProjects(
       workspaceRoot: wt.path,
       worktreeId: wt.id,
       projectId: wt.projectId,
-      baseBranch: wt.baseBranch || wt.branch,
+      ...(wt.repoId ? { repositoryId: wt.repoId } : {}),
+      ...(workingBranch ? { branch: workingBranch } : {}),
+      ...(liveBranch ? { currentBranch: liveBranch } : {}),
+      ...(forkBaseBranch ? { baseBranch: forkBaseBranch } : {}),
       localOnly: isLocalOnly,
     });
   }
@@ -198,6 +214,24 @@ export function deriveLocalProjects(
     }
   }
   return out;
+}
+
+/**
+ * Resolve the working branch of a team-eligible local worktree for dispatch/takeover.
+ *
+ * Server (`CollabTopic.BaseBranch`) and Companion (`selectManagedWorktreeCandidate`) validate
+ * the task's required branch against the worktree's working branch (`wt.branch` / `wt.currentBranch`),
+ * NOT the fork base branch (`wt.baseBranch`) it was created from.
+ */
+export function resolveWorktreeDispatchBranch(
+  project?: Pick<LocalWorkspaceProject, "branch" | "currentBranch" | "localOnly">,
+): string | undefined {
+  if (!project || project.localOnly) return undefined;
+  const working = (project.branch ?? "").trim();
+  if (working && working !== "HEAD") return working;
+  const current = (project.currentBranch ?? "").trim();
+  if (current && current !== "HEAD") return current;
+  return undefined;
 }
 
 /** Exclude pure-local (`localOnly: true`) worktrees from Infinite Canvas team spaces & team dispatch. */

@@ -981,10 +981,12 @@ export async function claimAndDispatchTeamTopic(params: {
     detail?.takeoverRequest?.status === 'open' || wsState === 'waiting_takeover';
   const shouldAcceptTakeover = accept || hasOpenTakeover;
 
-  const effectiveRepositoryId = (repositoryId ?? '').trim() || (topic.repositoryId ?? '').trim();
+  const effectiveRepositoryId =
+    (topic.repositoryId ?? '').trim() || (repositoryId ?? '').trim();
   const effectiveBoundWorkspaceId =
-    (boundWorkspaceId ?? '').trim() || (topic.boundWorkspaceId ?? '').trim();
-  const effectiveBaseBranch = (baseBranch ?? '').trim() || (topic.baseBranch ?? '').trim();
+    (topic.boundWorkspaceId ?? '').trim() || (boundWorkspaceId ?? '').trim();
+  const effectiveBaseBranch =
+    (topic.baseBranch ?? '').trim() || (baseBranch ?? '').trim();
 
   if (shouldAcceptTakeover) {
     try {

@@ -615,3 +615,51 @@ func TestSim20261224_WB04_GitKBProjectScopeAndNonDestructivePublish(t *testing.T
 		t.Fatalf("local worktree .webuddy/context.md should not be created by GitKB publish")
 	}
 }
+
+func TestSim20261224_WorktreeBranchVsBaseBranchSelection(t *testing.T) {
+	wt := WorktreeStatus{
+		WorktreeEntry: WorktreeEntry{
+			ID:         "wt-wexam-sim-0618",
+			ProjectID:  "wexam-team-sim-20261224-0618",
+			Path:       "/tmp/wt/wexam-team-sim-20261224-0618",
+			Branch:     "Webuddy-team-sim-20261224-0618",
+			BaseBranch: "webuddy-simulation-20261224",
+		},
+		CurrentBranch: "Webuddy-team-sim-20261224-0618",
+		Exists:        true,
+	}
+
+	// Dispatching with the worktree's working branch succeeds cleanly.
+	picked, err := selectManagedWorktreeCandidate(t.Context(), domain.CollabTopic{
+		ID:               "ct_wts_ok",
+		ProjectID:        "wexam-team-sim-20261224-0618",
+		BoundWorkspaceID: wt.ID,
+		BaseBranch:       "Webuddy-team-sim-20261224-0618",
+	}, "", wt.ID, []WorktreeStatus{wt})
+	if err != nil {
+		t.Fatalf("expected working branch match to succeed, got err=%v", err)
+	}
+	if picked.ID != wt.ID {
+		t.Fatalf("expected worktree %s, got %s", wt.ID, picked.ID)
+	}
+
+	// Passing the fork baseBranch instead of the working branch remains strictly rejected.
+	if _, err := selectManagedWorktreeCandidate(t.Context(), domain.CollabTopic{
+		ID:               "ct_wts_fork_base",
+		ProjectID:        "wexam-team-sim-20261224-0618",
+		BoundWorkspaceID: wt.ID,
+		BaseBranch:       "webuddy-simulation-20261224",
+	}, "", wt.ID, []WorktreeStatus{wt}); err == nil || !strings.Contains(err.Error(), "与任务要求分支") {
+		t.Fatalf("expected fork baseBranch mismatch to be rejected, got err=%v", err)
+	}
+
+	// Case-sensitive branch check remains enforced.
+	if _, err := selectManagedWorktreeCandidate(t.Context(), domain.CollabTopic{
+		ID:               "ct_wts_case",
+		ProjectID:        "wexam-team-sim-20261224-0618",
+		BoundWorkspaceID: wt.ID,
+		BaseBranch:       "webuddy-team-sim-20261224-0618",
+	}, "", wt.ID, []WorktreeStatus{wt}); err == nil || !strings.Contains(err.Error(), "与任务要求分支") {
+		t.Fatalf("expected case-mismatched working branch to be rejected, got err=%v", err)
+	}
+}

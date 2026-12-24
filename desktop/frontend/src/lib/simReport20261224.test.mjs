@@ -17,6 +17,7 @@ import {
   filterTeamCanvasProjects,
   hasOnlyLocalOnlyWorktrees,
   matchLocalProject,
+  resolveWorktreeDispatchBranch,
 } from '../studio/state/canvas.ts';
 import {
   loadSavedCanvasDevice,
@@ -82,9 +83,121 @@ test('WB-01: deriveLocalProjects preserves localOnly and never lets a localOnly 
   assert.equal(localEntry?.localOnly, true);
   assert.equal(teamEntry?.localOnly, false);
   assert.equal(teamEntry?.worktreeId, 'wt-team-1');
+  assert.equal(teamEntry?.branch, 'feat/wb01');
   assert.equal(teamEntry?.baseBranch, 'main');
+  assert.equal(resolveWorktreeDispatchBranch(teamEntry), 'feat/wb01');
   assert.ok(repoEntry, 'localOnly worktree must NOT shadow team repoPaths mapping');
   assert.equal(repoEntry?.localOnly, false);
+});
+
+test('WB-01-branch: worktree dispatch uses working branch (not fork baseBranch) and respects existing topic.baseBranch', async () => {
+  const projects = deriveLocalProjects([
+    {
+      id: 'wt-wexam-sim-0618',
+      localOnly: false,
+      projectId: 'wexam-team-sim-20261224-0618',
+      title: 'wexam-sim',
+      path: '/tmp/wt/wexam-team-sim-20261224-0618',
+      branch: 'Webuddy-team-sim-20261224-0618',
+      currentBranch: 'Webuddy-team-sim-20261224-0618',
+      baseBranch: 'webuddy-simulation-20261224',
+    },
+    {
+      id: 'wt-local-only-branch',
+      localOnly: true,
+      projectId: 'wexam-team-sim-20261224-0618',
+      title: 'pure-local',
+      path: '/tmp/wt/pure-local',
+      branch: 'local-scratch',
+      baseBranch: 'main',
+    },
+    {
+      id: 'wt-detached',
+      localOnly: false,
+      projectId: 'detached-proj',
+      title: 'detached',
+      path: '/tmp/wt/detached',
+      branch: 'HEAD',
+      currentBranch: 'HEAD',
+      baseBranch: 'main',
+    },
+  ]);
+
+  const teamWT = projects.find((p) => p.worktreeId === 'wt-wexam-sim-0618');
+  const localWT = projects.find((p) => p.worktreeId === 'wt-local-only-branch');
+  const detachedWT = projects.find((p) => p.worktreeId === 'wt-detached');
+
+  assert.equal(teamWT?.branch, 'Webuddy-team-sim-20261224-0618');
+  assert.equal(teamWT?.currentBranch, 'Webuddy-team-sim-20261224-0618');
+  assert.equal(teamWT?.baseBranch, 'webuddy-simulation-20261224');
+  assert.equal(resolveWorktreeDispatchBranch(teamWT), 'Webuddy-team-sim-20261224-0618');
+  assert.equal(resolveWorktreeDispatchBranch(localWT), undefined);
+  assert.equal(resolveWorktreeDispatchBranch(detachedWT), undefined);
+  assert.equal(
+    resolveWorktreeDispatchBranch({ branch: '', currentBranch: 'feat/live-only', localOnly: false }),
+    'feat/live-only',
+  );
+  assert.equal(
+    resolveWorktreeDispatchBranch({ branch: '', currentBranch: '', localOnly: false }),
+    undefined,
+  );
+
+  // Dispatching an unbound topic sends the worktree's working branch, NEVER its fork baseBranch.
+  const unboundTopic = makeTopic({ projectId: 'wexam-team-sim-20261224-0618' });
+  const dispatchBodies = [];
+  await claimAndDispatchTeamTopic({
+    base: 'http://127.0.0.1:17390',
+    topic: unboundTopic,
+    detail: { topic: unboundTopic, sources: [], entries: [] },
+    targetDeviceId: 'dev-local-1',
+    boundWorkspaceId: teamWT?.worktreeId,
+    baseBranch: resolveWorktreeDispatchBranch(teamWT),
+    tool: 'codex',
+    accept: false,
+    requestId: 'req-work-branch-1',
+    api: {
+      acceptTakeover: async () => {
+        throw new Error('unexpected acceptTakeover');
+      },
+      dispatchCollabTopic: async (_base, _tid, body) => {
+        dispatchBodies.push(body);
+        return { ok: true, deviceOnline: true, alreadyActive: false };
+      },
+      pollCollabCommands: async () => ({ ok: true, applied: 1 }),
+    },
+  });
+  assert.equal(dispatchBodies.length, 1);
+  assert.equal(dispatchBodies[0].boundWorkspaceId, 'wt-wexam-sim-0618');
+  assert.equal(dispatchBodies[0].baseBranch, 'Webuddy-team-sim-20261224-0618');
+  assert.notEqual(dispatchBodies[0].baseBranch, 'webuddy-simulation-20261224');
+
+  // If the topic already pins an explicit branch on server, claimAndDispatchTeamTopic preserves it.
+  const pinnedTopic = makeTopic({
+    projectId: 'wexam-team-sim-20261224-0618',
+    baseBranch: 'Monthly-Export',
+  });
+  await claimAndDispatchTeamTopic({
+    base: 'http://127.0.0.1:17390',
+    topic: pinnedTopic,
+    detail: { topic: pinnedTopic, sources: [], entries: [] },
+    targetDeviceId: 'dev-local-1',
+    boundWorkspaceId: teamWT?.worktreeId,
+    baseBranch: resolveWorktreeDispatchBranch(teamWT),
+    tool: 'codex',
+    accept: false,
+    requestId: 'req-work-branch-2',
+    api: {
+      acceptTakeover: async () => {
+        throw new Error('unexpected acceptTakeover');
+      },
+      dispatchCollabTopic: async (_base, _tid, body) => {
+        dispatchBodies.push(body);
+        return { ok: true, deviceOnline: true, alreadyActive: false };
+      },
+      pollCollabCommands: async () => ({ ok: true, applied: 1 }),
+    },
+  });
+  assert.equal(dispatchBodies[1].baseBranch, 'Monthly-Export');
 });
 
 test('WB-01: localOnly worktrees are excluded from Canvas spaces and team dispatch resolution', () => {
@@ -675,6 +788,10 @@ test('Structural regression guard: WB-01..WB-05 UI wiring, accurate copy, and cl
     'utf8',
   );
   const clientSrc = readFileSync(resolve(__dirname, '../studio/client.ts'), 'utf8');
+  const workspaceCommandsSrc = readFileSync(
+    resolve(__dirname, '../studio/state/useWorkspaceCommands.ts'),
+    'utf8',
+  );
   const appSrc = readFileSync(resolve(__dirname, '../App.tsx'), 'utf8');
   const workspaceSrc = readFileSync(resolve(__dirname, '../studio/StudioWorkspace.tsx'), 'utf8');
 
@@ -686,6 +803,10 @@ test('Structural regression guard: WB-01..WB-05 UI wiring, accurate copy, and cl
     /当前仅有纯本地工作区，不接收团队派发；请为该项目关联本机仓库目录或新建关联项目的团队工作区/,
   );
   assert.match(studioCanvasSrc, /boundWorkspaceId:\s*validTeamWorktreeId/);
+  assert.match(studioCanvasSrc, /resolveWorktreeDispatchBranch\(resolvedProject\)/);
+  assert.doesNotMatch(studioCanvasSrc, /resolvedProject\.baseBranch/);
+  assert.match(workspaceCommandsSrc, /resolveWorktreeDispatchBranch\(project\)/);
+  assert.doesNotMatch(workspaceCommandsSrc, /project\?\.baseBranch/);
 
   // WB-02 wiring
   assert.match(canvasArtifactsSrc, /deriveHandoffWidgetState\(/);
