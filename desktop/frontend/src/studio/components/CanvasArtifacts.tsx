@@ -2,6 +2,7 @@
 import { CandidateChip } from "./DeliverySheetPanel";
 import { createContext, useContext, useState, type ReactNode } from "react";
 import {
+  AlertTriangleIcon,
   ChartNoAxesColumnIcon,
   CheckCircle2Icon,
   MilestoneIcon,
@@ -12,9 +13,11 @@ import {
   PackageOpenIcon,
   ZapIcon,
 } from "lucide-react";
+import { buildGitKBPublishPayload } from "../../lib/kbSelection";
 import { webuddyCompanionApi as api, type CollabTopic } from "../client";
 import {
   WIDGET,
+  hasOnlyLocalOnlyWorktrees,
   isDegradedTemplate,
   parseTable,
   type WidgetKind,
@@ -24,7 +27,11 @@ import {
 import { isLatestRunSupersededByDelivery } from "../state/taskPresentation";
 import { deliverySheet } from "../state/deliverySheet";
 import { shouldShowLocalStart } from "../state/studioFocusHelpers";
-import { isTopicClaimedOnServer } from "../state/unifiedTakeover";
+import {
+  deriveHandoffWidgetState,
+  isTopicClaimedOnServer,
+  resolveRetryDevice,
+} from "../state/unifiedTakeover";
 import type { Studio } from "../state/useStudioCanvas";
 import type { Item } from "../state/canvasLayout";
 import { type useTaskCards, latestDecision } from "./TaskBoard";
@@ -216,8 +223,17 @@ function Widget({
       ) &&
       !isLatestRunSupersededByDelivery(detail),
   );
+  const handoffState = deriveHandoffWidgetState(topic, detail, {
+    hasOpenObjections: openObjections(detail).length > 0,
+    hasAcceptEntry: Boolean(acceptEntry),
+  });
+  const isTerminalOrBlocked =
+    handoffState.kind === "env_blocked" ||
+    handoffState.kind === "failed" ||
+    handoffState.kind === "cancelled";
   const accepted =
-    Boolean(acceptEntry) || serverClaimed || businessAccepted || Boolean(localSigned);
+    !isTerminalOrBlocked &&
+    (Boolean(acceptEntry) || serverClaimed || businessAccepted || Boolean(localSigned));
   const claimedLabel =
     detail?.takeoverRequest?.acceptedBy ||
     topic.assigneeName ||
@@ -225,14 +241,17 @@ function Widget({
     "";
   const hasLocalWorkspace = Boolean(
     s.resolveTopicProject(topic)?.workspaceRoot ||
-      s.projects.some((p) => Boolean(p.workspaceRoot)),
+      s.projects.some((p) => !p.localOnly && Boolean(p.workspaceRoot)),
   );
+  const onlyLocalWorktrees =
+    !hasLocalWorkspace && hasOnlyLocalOnlyWorktrees(s.projects, topic.projectId);
   const canStartLocally = shouldShowLocalStart({
     topic,
     detail,
     currentUser: s.currentUser,
     hasLocalWorkspace,
   });
+  const retryDevice = resolveRetryDevice(topic, detail, s.devices, s.device);
   const designatedAssigneeName = (
     detail?.deliverySheet?.topic?.assigneeName ||
     detail?.topic?.assigneeName ||
@@ -244,20 +263,28 @@ function Widget({
   const votes = entries.filter((e) => e.summary === "画布投票");
   const decision = latestDecision(detail);
   const isHandoffKind = kind === "handoff" || kind === "delivery";
-  const Icon = isHandoffKind && accepted ? CheckCircle2Icon : (icons[kind] ?? PackageOpenIcon);
+  const Icon = isHandoffKind
+    ? isTerminalOrBlocked
+      ? AlertTriangleIcon
+      : accepted
+        ? CheckCircle2Icon
+        : (icons[kind] ?? PackageOpenIcon)
+    : (icons[kind] ?? PackageOpenIcon);
   const sameTitle = custom && topic.title === TITLE[kind];
   const tasks = kind === "checklist" ? cards.map((c) => c.topic) : [];
   const rows = tasks.length ? tasks : [topic];
   const checked = rows.filter((t) => checkedIds.has(t.id)).length;
   const result = entries.findLast((e) => e.kind === "orchestrator_note")?.bodyMarkdown;
   const headerTitle = isHandoffKind
-    ? businessAccepted
-      ? "已验收交付"
-      : accepted
-        ? "已接手"
-        : openObjections(detail).length > 0
-          ? "待拍板交接"
-          : (TITLE[kind] ?? TITLE.handoff)
+    ? isTerminalOrBlocked
+      ? handoffState.title
+      : businessAccepted
+        ? "已验收交付"
+        : accepted
+          ? "已接手"
+          : openObjections(detail).length > 0
+            ? "待拍板交接"
+            : (TITLE[kind] ?? TITLE.handoff)
     : (TITLE[kind] ?? TITLE.handoff);
   const runSignAndDispatch = () => {
     setHandoffError("");
@@ -321,13 +348,15 @@ function Widget({
               ? checked + " / " + rows.length
               : !isHandoffKind
                 ? null
-                : businessAccepted
-                  ? "已验收"
-                  : accepted
-                    ? "已接手"
-                    : openObjections(detail).length > 0
-                      ? "有分歧"
-                      : "待接手"}
+                : isTerminalOrBlocked
+                  ? handoffState.badge
+                  : businessAccepted
+                    ? "已验收"
+                    : accepted
+                      ? "已接手"
+                      : openObjections(detail).length > 0
+                        ? "有分歧"
+                        : "待接手"}
         </small>
       </h3>
       {!sameTitle && (custom || kind !== "checklist") && (
@@ -395,7 +424,43 @@ function Widget({
         </div>
       )}
       {isHandoffKind &&
-        (accepted ? (
+        (isTerminalOrBlocked ? (
+          <div data-wb="handoff-done" data-tone={handoffState.tone}>
+            <p data-wb="handoff-error">
+              <AlertTriangleIcon size={14} />
+              <span>{handoffState.headline}</span>
+            </p>
+            <div data-wb="handoff-after">
+              <button type="button" onClick={() => s.setDetailId(topic.id)}>
+                查看详情 ↗
+              </button>
+              {canStartLocally && (
+                <button
+                  type="button"
+                  disabled={
+                    s.busy ||
+                    signing ||
+                    (handoffState.kind !== "env_blocked" && retryDevice.status === "offline")
+                  }
+                  onClick={() =>
+                    void s.perform(async () => {
+                      setHandoffError("");
+                      if (handoffState.kind === "env_blocked") {
+                        await s.recheckTopicEnv(topic);
+                      } else {
+                        await s.dispatch(topic, retryDevice.id, false);
+                      }
+                    })
+                  }
+                >
+                  {handoffState.kind === "env_blocked"
+                    ? "重新检查并继续"
+                    : `用 ${retryDevice.label} 重试`}
+                </button>
+              )}
+            </div>
+          </div>
+        ) : accepted ? (
           <div data-wb="handoff-done">
             <p data-wb="handoff-receipt">
               <CheckCircle2Icon size={14} />
@@ -444,7 +509,9 @@ function Widget({
                 {designatedAssigneeName
                   ? `已指派给 ${designatedAssigneeName}，等待其接手执行`
                   : !hasLocalWorkspace
-                    ? "当前设备未绑定本地仓库，请在执行设备上接手"
+                    ? onlyLocalWorktrees
+                      ? "当前仅有纯本地工作区，不接收团队派发；请为该项目关联本机仓库目录或新建关联项目的团队工作区"
+                      : "当前设备未绑定本地仓库，请在执行设备上接手"
                     : "等待执行人接手"}
               </span>
             </p>
@@ -452,6 +519,19 @@ function Widget({
               <button type="button" onClick={() => s.setDetailId(topic.id)}>
                 查看详情 ↗
               </button>
+              {!hasLocalWorkspace && topic.projectId && (
+                <button
+                  type="button"
+                  disabled={s.busy}
+                  onClick={() =>
+                    void s.perform(async () => {
+                      await s.pickLocalFolderForProject(topic.projectId!);
+                    })
+                  }
+                >
+                  关联本机仓库目录
+                </button>
+              )}
             </div>
           </div>
         ) : (
@@ -525,11 +605,24 @@ export function useArtifactNodes(
   function add(kind: string, topic: CollabTopic | undefined, manual = false) {
     if (!topic || (!manual && kinds.has(kind))) return;
     const detail = s.details[topic.id];
-    const urgent = kind === "poll" && openObjections(detail).length > 0;
+    const isHandoffNode = kind === "handoff" || kind === "delivery";
+    const handoffState = isHandoffNode
+      ? deriveHandoffWidgetState(topic, detail, {
+          hasOpenObjections: openObjections(detail).length > 0,
+          hasAcceptEntry: Boolean(
+            detail?.entries.some((e) => e.summary === "接手任务" || e.summary === "签收接单"),
+          ),
+        })
+      : null;
+    const handoffUrgent =
+      handoffState?.kind === "failed" || handoffState?.kind === "env_blocked";
+    const urgent = (kind === "poll" && openObjections(detail).length > 0) || handoffUrgent;
     const accepted =
-      detail?.entries.some((e) => e.summary === "接手任务" || e.summary === "签收接单") ||
-      isTopicClaimedOnServer(topic, detail) ||
-      topic.status === "resolved";
+      !handoffUrgent &&
+      handoffState?.kind !== "cancelled" &&
+      (detail?.entries.some((e) => e.summary === "接手任务" || e.summary === "签收接单") ||
+        isTopicClaimedOnServer(topic, detail) ||
+        topic.status === "resolved");
     const fresh = manual && topic.id === s.fresh;
     const collective = ["checklist", "timeline", "metric_matrix"].includes(kind);
     const focal = fresh
@@ -551,15 +644,17 @@ export function useArtifactNodes(
     nodes.push({
       id: manual ? "w:" + topic.id : "auto:" + kind,
       kind: "artifact",
-      title: TITLE[kind] ?? WIDGET.handoff.title,
+      title: isHandoffNode && handoffState ? handoffState.title : (TITLE[kind] ?? WIDGET.handoff.title),
       h: estimates[kind as WidgetKind] ?? 208,
       tone: urgent
         ? "urgent"
-        : kind === "handoff" ||
-            kind === "delivery" ||
-            (kind === "checklist" && tasks.length && tasks.every((c) => checkedIds.has(c.topic.id)))
-          ? "done"
-          : "active",
+        : handoffState?.kind === "cancelled"
+          ? "draft"
+          : kind === "handoff" ||
+              kind === "delivery" ||
+              (kind === "checklist" && tasks.length && tasks.every((c) => checkedIds.has(c.topic.id)))
+            ? "done"
+            : "active",
       ...(kind === "timeline" ? { span: "wide" } : {}),
       createdAt: topic.createdAt,
       focal,
@@ -661,20 +756,26 @@ export function useArtifactNodes(
                 onClick={() =>
                   void s.perform(async () => {
                     if (!s.offline && !s.local[target?.id ?? ""]) {
-                      const { result } = await api.publishGitKB(s.base, {
-                        title: suggested?.title || "分歧处理约定",
-                        content: rule,
-                        category: "rules",
-                        commit: true,
-                        push: true,
-                      });
+                      const publishProjectId = target?.projectId || s.projectId || "";
+                      const { result } = await api.publishGitKB(
+                        s.base,
+                        buildGitKBPublishPayload({
+                          title: suggested?.title || "分歧处理约定",
+                          content: rule,
+                          category: "rules",
+                          projectId: publishProjectId,
+                          scope: publishProjectId ? "project" : "org",
+                          commit: true,
+                          push: true,
+                        }),
+                      );
                       if (!result.pushed) {
                         s.notify("已写入本地 Git，尚未推送");
                         return;
                       }
                       setAdopted(rule);
                       if (target) await s.patch(target, { adoptedRule: rule });
-                      s.notify("已同步到团队资料");
+                      s.notify("已写入团队知识库（需在目标工作区手动挂载）");
                     } else {
                       setAdopted(rule);
                       s.notify("仅本次离线画布采纳", () => setAdopted(""));
@@ -682,7 +783,7 @@ export function useArtifactNodes(
                   })
                 }
               >
-                采纳并同步给所有 AI
+                采纳并写入团队知识库
               </button>
             )}
           </MicroBody>

@@ -367,11 +367,16 @@ function applyKeysFromCatalog(
   };
 }
 
+export interface ApplyKBLoadOptions {
+  localOnly?: boolean;
+}
+
 export function restoreKBScopeFromWritten(
   prev: KBScopeState,
   snippets: ContextSnippet[],
   warnings: string[] = [],
   contextStale?: ContextStaleStatus | null,
+  opts?: ApplyKBLoadOptions,
 ): KBScopeState {
   const catalogByKey: Record<string, ContextSnippet> = {};
   for (const sn of snippets) {
@@ -383,7 +388,7 @@ export function restoreKBScopeFromWritten(
   if (contextStale?.hasManagedFile) {
     return applyKeysFromCatalog(prev, [], catalogByKey, warnings, contextStale);
   }
-  return applyUnfilteredKBLoad(prev, snippets, warnings, contextStale);
+  return applyUnfilteredKBLoad(prev, snippets, warnings, contextStale, opts);
 }
 
 export function applyUnfilteredKBLoad(
@@ -391,6 +396,7 @@ export function applyUnfilteredKBLoad(
   snippets: ContextSnippet[],
   warnings: string[] = [],
   contextStale?: ContextStaleStatus | null,
+  opts?: ApplyKBLoadOptions,
 ): KBScopeState {
   const catalogByKey: Record<string, ContextSnippet> = {};
   for (const sn of snippets) {
@@ -405,7 +411,10 @@ export function applyUnfilteredKBLoad(
     if (contextStale?.hasManagedFile) {
       return applyKeysFromCatalog(prev, [], catalogByKey, warnings, contextStale);
     }
-    const initial = snippets.filter(isKBSnippetExecutable).slice(0, 6);
+    const eligible = opts?.localOnly
+      ? snippets.filter(sn => sn.source === 'taste' && isKBSnippetExecutable(sn))
+      : snippets.filter(isKBSnippetExecutable);
+    const initial = eligible.slice(0, 6);
     const selectedKeys = initial.map(kbSnippetKey);
     const selectedByKey: Record<string, ContextSnippet> = {};
     for (const sn of initial) {
@@ -887,5 +896,170 @@ export function inferUniqueAuthorizedProject(
     projectId: '',
     ambiguous: false,
     reason: '未匹配到唯一项目映射，请手动选择团队项目或保留纯本地',
+  };
+}
+
+/**
+ * WB-03: Derive default project filter when entering KnowledgeBaseView.
+ * Pure-local (`localOnly: true`) or unbound worktrees default to `""` (全部项目 / 只读浏览模式)
+ * instead of silently landing on an unrelated Canvas project such as `intel-system`.
+ * Team worktrees bound to a real `projectId` (`!localOnly`) align to `worktree.projectId`.
+ */
+export function resolveDefaultKBProjectScope(
+  worktree: { projectId?: string; localOnly?: boolean } | null | undefined,
+): string {
+  if (!worktree || worktree.localOnly) return '';
+  return (worktree.projectId || '').trim();
+}
+
+/**
+ * WB-03: Format `<option>` label for the target local worktree selector in KnowledgeBaseView.
+ */
+export function formatWorktreeScopeOptionLabel(
+  wt: { title?: string; branch: string; projectId?: string; localOnly?: boolean },
+): string {
+  const base = `${wt.title || wt.branch} (${wt.branch})`;
+  if (wt.localOnly) return `${base} · 纯本地`;
+  const pid = (wt.projectId || '').trim();
+  if (pid) return `${base} · 项目 ${pid}`;
+  return base;
+}
+
+export interface KBScopeMismatchInfo {
+  mismatch: boolean;
+  reason: 'none' | 'local_only' | 'cross_project' | 'unbound_worktree';
+  bannerTitle: string;
+  bannerDetail: string;
+}
+
+/**
+ * WB-03: Detect scope mismatch between left-pane KB browsing project and right-pane mount target worktree.
+ */
+export function detectKBScopeMismatch(
+  kbProjectId: string | undefined,
+  targetWorktree: { id?: string; title?: string; projectId?: string; localOnly?: boolean } | null | undefined,
+): KBScopeMismatchInfo {
+  if (!targetWorktree) {
+    return { mismatch: false, reason: 'none', bannerTitle: '', bannerDetail: '' };
+  }
+  const leftPid = (kbProjectId || '').trim();
+  const wtPid = (targetWorktree.projectId || '').trim();
+  if (targetWorktree.localOnly) {
+    return {
+      mismatch: true,
+      reason: 'local_only',
+      bannerTitle: '纯本地工作区隔离保护',
+      bannerDetail: leftPid
+        ? `左侧仅只读浏览项目「${leftPid}」的知识库；右侧实际挂载目标为纯本地工作区，不会自动加载团队项目规则。`
+        : '左侧为团队知识只读浏览区；右侧实际挂载目标为纯本地工作区，不会自动加载团队项目规则。',
+    };
+  }
+  if (leftPid && !wtPid) {
+    return {
+      mismatch: true,
+      reason: 'unbound_worktree',
+      bannerTitle: '浏览范围与目标工作区作用域不同',
+      bannerDetail: `左侧正在只读浏览项目「${leftPid}」，右侧实际挂载目标工作区尚未绑定团队项目；右侧挂载仅影响目标工作区。`,
+    };
+  }
+  if (leftPid && wtPid && leftPid !== wtPid) {
+    return {
+      mismatch: true,
+      reason: 'cross_project',
+      bannerTitle: '跨项目浏览提示',
+      bannerDetail: `左侧正在只读浏览项目「${leftPid}」，右侧实际挂载目标属于项目「${wtPid}」；请核对作用域后再挂载。`,
+    };
+  }
+  return { mismatch: false, reason: 'none', bannerTitle: '', bannerDetail: '' };
+}
+
+export interface KBMountGuardResult {
+  allowed: boolean;
+  action: 'allow' | 'block' | 'confirm';
+  reason?: 'cross_project_rules' | 'local_only_team_rules';
+  message?: string;
+  mismatchedSnippets?: ContextSnippet[];
+}
+
+/**
+ * WB-03: Guard manual mount/inject when target worktree is `localOnly` or selected snippets
+ * belong to a different project than the target worktree.
+ */
+export function validateKBMountTarget(
+  snippets: ReadonlyArray<ContextSnippet>,
+  targetWorktree: { id?: string; projectId?: string; localOnly?: boolean } | null | undefined,
+): KBMountGuardResult {
+  if (!targetWorktree) return { allowed: true, action: 'allow' };
+  const wtPid = (targetWorktree.projectId || '').trim();
+  const projectScopedMismatches = snippets.filter(sn => {
+    const srcPid = (sn.sourceProjectId || '').trim();
+    if (!srcPid) return false;
+    if (targetWorktree.localOnly) return true;
+    return !wtPid || srcPid !== wtPid;
+  });
+
+  if (projectScopedMismatches.length > 0) {
+    const titles = projectScopedMismatches
+      .map(s => s.title)
+      .slice(0, 3)
+      .join('、');
+    return {
+      allowed: false,
+      action: 'block',
+      reason: 'cross_project_rules',
+      mismatchedSnippets: projectScopedMismatches,
+      message: targetWorktree.localOnly
+        ? `已阻止挂载：所选规则包含团队项目专属规则（${titles}），纯本地工作区不能挂载其他项目的专属规则。`
+        : `已阻止挂载：所选规则包含其他项目的专属规则（${titles}），与目标工作区项目「${wtPid || '未绑定'}」不匹配。`,
+    };
+  }
+
+  const teamSnippets = snippets.filter(sn => sn.source !== 'taste');
+  if (targetWorktree.localOnly && teamSnippets.length > 0) {
+    return {
+      allowed: false,
+      action: 'confirm',
+      reason: 'local_only_team_rules',
+      mismatchedSnippets: teamSnippets,
+      message: `当前目标工作区为纯本地工作区，确认手动将 ${teamSnippets.length} 条团队知识规则写入 .webuddy/context.md？`,
+    };
+  }
+
+  return { allowed: true, action: 'allow' };
+}
+
+/**
+ * WB-04: Build scoped payload for `POST /api/kb/git/publish`.
+ * Defaults to `scope: "project"` when a projectId is present and `scope` isn't explicitly `"org"`;
+ * uses `scope: "org"` (without projectId) when browsing all projects or explicitly chosen.
+ */
+export function buildGitKBPublishPayload(input: {
+  title: string;
+  content: string;
+  category?: string;
+  projectId?: string;
+  scope?: 'project' | 'org';
+  commit?: boolean;
+  push?: boolean;
+}): {
+  title: string;
+  content: string;
+  category: string;
+  scope: 'project' | 'org';
+  projectId?: string;
+  commit: boolean;
+  push: boolean;
+} {
+  const cleanProjectId = (input.projectId || '').trim();
+  const effectiveScope: 'project' | 'org' =
+    input.scope === 'org' || !cleanProjectId ? 'org' : 'project';
+  return {
+    title: input.title.trim(),
+    content: input.content.trim(),
+    category: input.category || 'rules',
+    scope: effectiveScope,
+    ...(effectiveScope === 'project' && cleanProjectId ? { projectId: cleanProjectId } : {}),
+    commit: input.commit ?? true,
+    push: input.push ?? true,
   };
 }

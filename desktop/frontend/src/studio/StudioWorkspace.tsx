@@ -1,6 +1,7 @@
 import { Activity, useEffect, useMemo, useRef, useState } from 'react';
 import { ExternalLinkIcon, SearchIcon } from 'lucide-react';
 import type { StateResponse } from '../lib/types';
+import { resolveDefaultKBProjectScope } from '../lib/kbSelection';
 import { Button } from './adapters/ui';
 import { isMacPlatform, useStableCallback } from './adapters/utils';
 import type { CollabKBSearchItem, CollabTopic } from './client';
@@ -18,6 +19,7 @@ import { KnowledgeDocView } from './components/KnowledgeDocView';
 import { StudioTools } from './components/StudioTools';
 import { TaskBoard } from './components/TaskBoard';
 import { TaskFocusView } from './components/TaskFocusView';
+import { filterTeamCanvasProjects } from './state/canvas';
 import { useStudioCanvas, type Mode } from './state/useStudioCanvas';
 import {
   resolveStudioNavTransition,
@@ -110,6 +112,50 @@ export function StudioWorkspace({
   const canvas = surface.kind === 'board' && viewMode === 'canvas';
   const flow = surface.kind === 'board' && viewMode === 'flow';
   const kbView = surface.kind === 'board' && viewMode === 'kb';
+
+  const [kbManualProjectId, setKbManualProjectId] = useState<string | null>(null);
+  const [wasKbView, setWasKbView] = useState(kbView);
+  if (kbView !== wasKbView) {
+    setWasKbView(kbView);
+    if (kbView) {
+      setKbManualProjectId(null);
+    }
+  }
+  const activeKbWorktree =
+    kbBridge.activeWorktree ??
+    kbBridge.worktrees.find((wt) => wt.id === kbBridge.selectedWtId) ??
+    null;
+  const defaultKbProjectId = resolveDefaultKBProjectScope({
+    projectId: kbBridge.activeWorktreeProjectId ?? activeKbWorktree?.projectId,
+    localOnly: kbBridge.activeWorktreeLocalOnly ?? activeKbWorktree?.localOnly,
+  });
+  const effectiveKbProjectId =
+    kbManualProjectId !== null ? kbManualProjectId : defaultKbProjectId;
+  const effectiveKbProjectName = effectiveKbProjectId
+    ? (studio.spaces.find((sp) => sp.id === effectiveKbProjectId)?.name ?? effectiveKbProjectId)
+    : '';
+  const studioForTools = useMemo(
+    () =>
+      kbView
+        ? {
+            ...studio,
+            space: effectiveKbProjectId,
+            projectId: effectiveKbProjectId,
+            current: effectiveKbProjectId
+              ? (studio.spaces.find((sp) => sp.id === effectiveKbProjectId) ?? {
+                  id: effectiveKbProjectId,
+                  name: effectiveKbProjectName,
+                  topics: [],
+                })
+              : undefined,
+            select: (id: string) => {
+              setKbManualProjectId(id);
+              studio.setPanel('');
+            },
+          }
+        : studio,
+    [kbView, studio, effectiveKbProjectId, effectiveKbProjectName],
+  );
 
   const closePanel = useStableCallback(() => {
     studio.setPanel('');
@@ -235,7 +281,7 @@ export function StudioWorkspace({
       {surface.kind === 'board' && (
         <header data-wb="header" inert={search}>
           <StudioTools
-            s={studio}
+            s={studioForTools}
             search={() => openSearch()}
             onOpenFullKB={() => handleModeSwitch('kb')}
           />
@@ -351,8 +397,8 @@ export function StudioWorkspace({
         {surface.kind === 'board' && kbView && (
           <KnowledgeBaseView
             base={base}
-            projectId={scope}
-            projectName={studio.current?.name ?? ''}
+            projectId={effectiveKbProjectId}
+            projectName={effectiveKbProjectName}
             kbBridge={kbBridge}
             onNotify={(msg) => studio.notify(msg)}
           />
@@ -430,10 +476,24 @@ export function StudioWorkspace({
                 },
               }))
             }
-            onAction={(action, project) => commands.act(selected.id, action, project)}
+            onAction={(action, project, chosenDevice) => {
+              const effectiveDevice = chosenDevice ?? studio.device;
+              const toolId =
+                effectiveDevice.cliToolId ||
+                (effectiveDevice.id.toLowerCase().includes('claude') ? 'claude' : 'codex');
+              return commands.act(selected.id, action, project, {
+                device: effectiveDevice.id,
+                toolId,
+                agentLabel: effectiveDevice.label,
+              });
+            }}
             onBack={back}
             outside={outside}
-            projects={commands.projects.map((p) => ({
+            devices={studio.devices}
+            currentDevice={studio.device}
+            onSelectDevice={studio.setDeviceId}
+            currentUser={studio.currentUser}
+            projects={filterTeamCanvasProjects(commands.projects).map((p) => ({
               id: `${p.environmentId}:${p.id}`,
               projectId: p.id,
               name: p.title,

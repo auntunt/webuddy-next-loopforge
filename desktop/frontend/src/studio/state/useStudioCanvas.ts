@@ -15,7 +15,13 @@ import {
   type RstackSummary,
 } from '../client';
 import type { CommandDraft } from '../components/CommandComposer';
-import { ALL_SPACES_SENTINEL, loadSavedCanvasSpace, saveCanvasSpace } from './autoSync';
+import {
+  ALL_SPACES_SENTINEL,
+  loadSavedCanvasDevice,
+  loadSavedCanvasSpace,
+  saveCanvasDevice,
+  saveCanvasSpace,
+} from './autoSync';
 import {
   INBOX_LABEL,
   INBOX_SPACE,
@@ -24,7 +30,9 @@ import {
   PANEL,
   WIDGET,
   deviceLabel,
+  filterTeamCanvasProjects,
   groupByName,
+  hasOnlyLocalOnlyWorktrees,
   isRawUuid,
   matchLocalProject,
   metadata,
@@ -114,7 +122,11 @@ export function useStudioCanvas(
       saveCanvasSpace(initialSpace);
     }
   }
-  const [deviceId, setDeviceId] = useState('');
+  const [deviceId, setDeviceIdState] = useState<string>(() => loadSavedCanvasDevice());
+  const setDeviceId = useCallback((nextId: string) => {
+    setDeviceIdState(nextId);
+    saveCanvasDevice(nextId);
+  }, []);
   const [localDeviceId, setLocalDeviceId] = useState('');
   const [fleet, setFleet] = useState<CollabDevices | null>(null);
   const [localTools, setLocalTools] = useState<CompanionToolInfo[]>([]);
@@ -399,7 +411,7 @@ export function useStudioCanvas(
   const groups = groupByName(all, keyOf);
   if (dimension === '项目') {
     for (const hp of hubProjects) if (!groups.has(hp.id)) groups.set(hp.id, []);
-    for (const p of commands.projects) {
+    for (const p of filterTeamCanvasProjects(commands.projects)) {
       const alreadyCovered = Array.from(groups.keys()).some(
         (k) => k !== INBOX_SPACE && matchLocalProject(commands.projects, k, hubHintFor(k)) === p,
       );
@@ -691,14 +703,18 @@ export function useStudioCanvas(
     if (tid && tid !== INBOX_SPACE) {
       const boundProject = bindings[`project:${tid}`];
       if (boundProject) {
-        const found = commands.projects.find((p) => `${p.environmentId}:${p.id}` === boundProject);
+        const found = commands.projects.find(
+          (p) => !p.localOnly && `${p.environmentId}:${p.id}` === boundProject,
+        );
         if (found) return found;
       }
       return matchLocalProject(commands.projects, tid, hubHintFor(tid));
     }
     const bound = bindings[device.id] || bindings[LOCAL_AGENT_ID];
     if (bound) {
-      const found = commands.projects.find((p) => `${p.environmentId}:${p.id}` === bound);
+      const found = commands.projects.find(
+        (p) => !p.localOnly && `${p.environmentId}:${p.id}` === bound,
+      );
       if (found) return found;
     }
     return matchLocalProject(commands.projects, undefined);
@@ -706,7 +722,9 @@ export function useStudioCanvas(
 
   function resolveTopicProject(topic: CollabTopic): LocalWorkspaceProject | undefined {
     if (topic.boundWorkspaceId) {
-      const byWt = commands.projects.find((p) => p.worktreeId === topic.boundWorkspaceId);
+      const byWt = commands.projects.find(
+        (p) => !p.localOnly && p.worktreeId === topic.boundWorkspaceId,
+      );
       if (byWt) return byWt;
     }
     return resolveProject((topic.projectId ?? '').trim());
@@ -731,14 +749,18 @@ export function useStudioCanvas(
 
   async function resolveTopicWorkspacePath(topic: CollabTopic, chosen: StudioDevice) {
     const existing = resolveTopicProject(topic);
-    if (existing?.workspaceRoot) return { workspacePath: existing.workspaceRoot, project: existing };
+    if (existing?.workspaceRoot && !existing.localOnly) {
+      return { workspacePath: existing.workspaceRoot, project: existing };
+    }
     const tid = (topic.projectId ?? '').trim();
     const matched = tid && tid !== INBOX_SPACE ? assignedFor(tid) : undefined;
     if (matched?.localPath) return { workspacePath: matched.localPath, project: undefined };
     if (tid && tid !== INBOX_SPACE) return { workspacePath: '', project: undefined };
     const bound = bindings[chosen.id] || bindings[LOCAL_AGENT_ID];
     if (bound) {
-      const found = commands.projects.find((p) => `${p.environmentId}:${p.id}` === bound);
+      const found = commands.projects.find(
+        (p) => !p.localOnly && `${p.environmentId}:${p.id}` === bound,
+      );
       if (found?.workspaceRoot) return { workspacePath: found.workspaceRoot, project: found };
     }
     return { workspacePath: '', project: undefined };
@@ -878,12 +900,44 @@ export function useStudioCanvas(
       return 'local-only';
     }
     const isLocalTarget = dest.role === 'local';
+    let resolvedProject: LocalWorkspaceProject | undefined;
     if (isLocalTarget) {
-      const { workspacePath } = await resolveTopicWorkspacePath(topic, dest);
-      if (!workspacePath) {
-        setDeviceId(dest.id);
-        if (!detailId) setPanel(PANEL.agent);
-        throw new Error(`先在「AI 与设备」或「本地工作区」为 ${dest.label} 关联目标目录`);
+      let resolved = await resolveTopicWorkspacePath(topic, dest);
+      resolvedProject = resolved.project;
+      const tid = (topic.projectId ?? '').trim();
+      const hasTeamProjectId = Boolean(tid && tid !== INBOX_SPACE);
+      if (!resolved.workspacePath) {
+        const onlyLocal = hasOnlyLocalOnlyWorktrees(
+          commands.projects,
+          tid,
+          hasTeamProjectId ? hubHintFor(tid) : undefined,
+        );
+        if (hasTeamProjectId) {
+          const picked = await pickLocalFolderForProject(tid).catch(() => '');
+          if (picked) {
+            resolved = {
+              workspacePath: picked,
+              project: {
+                environmentId: 'local',
+                id: tid,
+                title: picked.split(/[\\/]/).filter(Boolean).at(-1) || tid,
+                workspaceRoot: picked,
+                projectId: tid,
+                localOnly: false,
+              },
+            };
+            resolvedProject = resolved.project;
+          }
+        }
+        if (!resolved.workspacePath) {
+          setDeviceId(dest.id);
+          if (!detailId) setPanel(PANEL.agent);
+          throw new Error(
+            onlyLocal
+              ? '当前仅有纯本地工作区，不接收团队派发；请为该项目关联本机仓库目录或新建关联项目的团队工作区'
+              : `先在「AI 与设备」或「本地工作区」为 ${dest.label} 关联目标目录`,
+          );
+        }
       }
     }
     const targetDeviceId = isLocalTarget ? await resolveLocalDeviceId() : dest.id;
@@ -894,6 +948,14 @@ export function useStudioCanvas(
     if (trimmedOutline && trimmedOutline !== baseText) {
       await entry(topic, trimmedOutline, undefined, '补充执行指示').catch(() => {});
     }
+    const validTeamWorktreeId =
+      resolvedProject?.worktreeId && !resolvedProject.localOnly
+        ? resolvedProject.worktreeId
+        : undefined;
+    const validRepositoryId =
+      resolvedProject && !resolvedProject.localOnly ? resolvedProject.repositoryId : undefined;
+    const validBaseBranch =
+      resolvedProject && !resolvedProject.localOnly ? resolvedProject.baseBranch : undefined;
     let result;
     try {
       result = await claimAndDispatchTeamTopic({
@@ -901,6 +963,9 @@ export function useStudioCanvas(
         topic,
         detail: details[topic.id],
         ...(targetDeviceId ? { targetDeviceId } : {}),
+        ...(validTeamWorktreeId ? { boundWorkspaceId: validTeamWorktreeId } : {}),
+        ...(validRepositoryId ? { repositoryId: validRepositoryId } : {}),
+        ...(validBaseBranch ? { baseBranch: validBaseBranch } : {}),
         tool: serverTool,
         accept,
         requestId: randomUUID(),
@@ -967,6 +1032,13 @@ export function useStudioCanvas(
     const hasLocalWorkspace = Boolean(
       resolveProject(tid)?.workspaceRoot || (tid && assignedFor(tid)?.localPath),
     );
+    const onlyLocalWorktrees =
+      !hasLocalWorkspace &&
+      hasOnlyLocalOnlyWorktrees(
+        commands.projects,
+        tid,
+        tid && tid !== INBOX_SPACE ? hubHintFor(tid) : undefined,
+      );
     const plan = resolveDispatchPlan({
       intent: draft.intent,
       projectId: tid,
@@ -981,6 +1053,7 @@ export function useStudioCanvas(
       selectedDevice: device,
       devices,
       hasLocalWorkspace,
+      onlyLocalWorktrees,
       offline,
     });
 

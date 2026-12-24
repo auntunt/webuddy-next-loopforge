@@ -5,6 +5,7 @@ import { plainSummary } from "./taskState.ts";
 
 const SYNCED_TURNS_KEY = "webuddy.auto-synced-turns.v1";
 const LAST_SPACE_KEY = "webuddy.last-space.v1";
+const LAST_DEVICE_KEY = "webuddy.last-device.v1";
 const MAX_SYNCED_KEYS = 120;
 export const ALL_SPACES_SENTINEL = "__ALL__";
 
@@ -46,6 +47,24 @@ export function loadSavedCanvasSpace(): string | null {
 export function saveCanvasSpace(spaceId: string): void {
   try {
     localStorage.setItem(LAST_SPACE_KEY, spaceId ? spaceId : ALL_SPACES_SENTINEL);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function loadSavedCanvasDevice(): string {
+  try {
+    return localStorage.getItem(LAST_DEVICE_KEY) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+export function saveCanvasDevice(deviceId: string): void {
+  try {
+    const clean = (deviceId || "").trim();
+    if (clean) localStorage.setItem(LAST_DEVICE_KEY, clean);
+    else localStorage.removeItem(LAST_DEVICE_KEY);
   } catch {
     // ignore storage errors
   }

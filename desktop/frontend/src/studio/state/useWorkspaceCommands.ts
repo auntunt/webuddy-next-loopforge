@@ -11,22 +11,17 @@ import {
   type CollabKBSearchItem,
   type CollabTopic,
   type CollabTopicDetail,
-  type WorktreeStatus,
 } from '../client';
 import type { CommandDraft } from '../components/CommandComposer';
+import {
+  deriveLocalProjects,
+  hasOnlyLocalOnlyWorktrees,
+  type LocalWorkspaceProject,
+} from './canvas';
 import { loadTaskDetail } from './deliverySheet';
 import { sendCommandDraft } from './sendCommandDraft';
 
-export interface LocalWorkspaceProject {
-  environmentId: string;
-  id: string;
-  title: string;
-  workspaceRoot: string;
-  worktreeId?: string;
-  projectId?: string;
-  repositoryId?: string;
-  baseBranch?: string;
-}
+export { deriveLocalProjects, type LocalWorkspaceProject };
 
 export class ModelUnavailable extends Error {
   constructor(message: string) {
@@ -40,45 +35,6 @@ export class StartedWithWarning extends Error {
     super(message);
     this.name = 'StartedWithWarning';
   }
-}
-
-export function deriveLocalProjects(
-  worktrees: WorktreeStatus[],
-  repoPaths?: Record<string, string>,
-): LocalWorkspaceProject[] {
-  const out: LocalWorkspaceProject[] = [];
-  const seenRoots = new Set<string>();
-  for (const wt of worktrees) {
-    if (!wt.path) continue;
-    const key = wt.path.replace(/[\\/]+$/, '');
-    if (seenRoots.has(key)) continue;
-    seenRoots.add(key);
-    out.push({
-      environmentId: 'local',
-      id: wt.projectId || wt.id,
-      title: wt.title || wt.path.split(/[\\/]/).filter(Boolean).at(-1) || wt.id,
-      workspaceRoot: wt.path,
-      worktreeId: wt.id,
-      projectId: wt.projectId,
-      baseBranch: wt.baseBranch || wt.branch,
-    });
-  }
-  if (repoPaths) {
-    for (const [key, root] of Object.entries(repoPaths)) {
-      if (!root) continue;
-      const norm = root.replace(/[\\/]+$/, '');
-      if (seenRoots.has(norm)) continue;
-      seenRoots.add(norm);
-      out.push({
-        environmentId: 'local',
-        id: key,
-        title: root.split(/[\\/]/).filter(Boolean).at(-1) || key,
-        workspaceRoot: root,
-        projectId: key,
-      });
-    }
-  }
-  return out;
 }
 
 export function useWorkspaceCommands(
@@ -238,20 +194,35 @@ export function useWorkspaceCommands(
           requestedDevice !== 'local-agent' &&
           !requestedDevice.startsWith('local-agent:'),
       );
+      const teamProjects = projects.filter((p) => !p.localOnly);
       const project =
-        opts?.resolvedProject ??
-        projects.find((p) => `${p.environmentId}:${p.id}` === projectId || p.id === projectId);
+        (opts?.resolvedProject && !opts.resolvedProject.localOnly
+          ? opts.resolvedProject
+          : undefined) ??
+        teamProjects.find((p) => `${p.environmentId}:${p.id}` === projectId || p.id === projectId);
       if (!isRemoteDevice && !project?.workspaceRoot) {
-        throw new Error('当前选择在本机执行，请先为该项目关联本机仓库目录。');
+        const onlyLocal = hasOnlyLocalOnlyWorktrees(projects, topic.projectId || projectId);
+        throw new Error(
+          onlyLocal
+            ? '当前仅有纯本地工作区，不接收团队派发；请为该项目关联本机仓库目录或新建关联项目的团队工作区'
+            : '当前选择在本机执行，请先为该项目关联本机仓库目录。',
+        );
       }
       const health = isRemoteDevice ? null : await api.fetchHealth(base).catch(() => null);
       const targetDeviceId = isRemoteDevice ? requestedDevice : health?.deviceId;
       const tool: 'codex' | 'claude' = opts?.toolId === 'claude' ? 'claude' : 'codex';
+      const validTeamWorktreeId =
+        project?.worktreeId && !project.localOnly ? project.worktreeId : undefined;
       const result = await claimAndDispatchTeamTopic({
         base,
         topic,
         detail: topicDetail,
         ...(targetDeviceId ? { targetDeviceId } : {}),
+        ...(validTeamWorktreeId ? { boundWorkspaceId: validTeamWorktreeId } : {}),
+        ...(project?.repositoryId && !project.localOnly
+          ? { repositoryId: project.repositoryId }
+          : {}),
+        ...(project?.baseBranch && !project.localOnly ? { baseBranch: project.baseBranch } : {}),
         tool,
         accept: !isRemoteDevice,
         requestId: randomUUID(),

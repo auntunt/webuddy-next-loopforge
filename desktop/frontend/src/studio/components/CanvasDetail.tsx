@@ -20,11 +20,12 @@ import {
   type CollabLoopState,
   type CollabTopic,
 } from '../client';
-import { displayName, metadata } from '../state/canvas';
+import { displayName, hasOnlyLocalOnlyWorktrees, metadata } from '../state/canvas';
 import { deliverySheet } from '../state/deliverySheet';
 import { shouldShowLocalStart } from '../state/studioFocusHelpers';
 import { isLoopSupersededByDelivery, taskPresentation } from '../state/taskPresentation';
 import { taskRun } from '../state/taskRun';
+import { resolveRetryDevice } from '../state/unifiedTakeover';
 import type { Studio } from '../state/useStudioCanvas';
 import { AgentPill } from './AgentSwitch';
 import { CandidateAcceptanceCard } from './CandidateAcceptanceCard';
@@ -367,12 +368,14 @@ export function CanvasDetail({
   const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>(initialDraft.replyDrafts);
   const [previewOpen, setPreviewOpen] = useState(false);
   const [prStatusRevision, setPrStatusRevision] = useState(0);
+  const [retryDeviceOverride, setRetryDeviceOverride] = useState<string | null>(null);
 
   useEffect(() => {
     const restored = loadCanvasDetailDraft(topic.id);
     setEditing(restored.editing);
     setLoopFeedback(restored.loopFeedback);
     setReplyDrafts(restored.replyDrafts);
+    setRetryDeviceOverride(null);
   }, [topic.id]);
 
   const setEditingPersisted = (next: boolean) => {
@@ -512,7 +515,7 @@ export function CanvasDetail({
     );
   };
 
-  const start = async (text = '') => {
+  const start = async (text = '', targetDeviceId?: string) => {
     const trimmed = text.trim();
     const shouldQueueFollowUp = Boolean(
       trimmed &&
@@ -560,7 +563,7 @@ export function CanvasDetail({
         feedback: trimmed || meta.rawSpoken || topic.docMarkdown || topic.title,
       });
       setLoop(res.loop);
-    } else if ((await s.dispatch(topic, s.device.id, false, trimmed)) !== 'started') {
+    } else if ((await s.dispatch(topic, targetDeviceId || s.device.id, false, trimmed)) !== 'started') {
       return;
     }
     setEditingPersisted(false);
@@ -592,6 +595,16 @@ export function CanvasDetail({
     detail,
     currentUser: s.currentUser,
   });
+  const retryDevice = resolveRetryDevice(
+    topic,
+    detail,
+    s.devices,
+    s.device,
+    retryDeviceOverride,
+  );
+  const onlyLocalWorktrees =
+    !s.resolveTopicProject(topic)?.workspaceRoot &&
+    hasOnlyLocalOnlyWorktrees(s.projects, topic.projectId);
   const designatedAssigneeName = (
     topic.assigneeName ||
     detail?.workSummary?.assigneeName ||
@@ -875,6 +888,26 @@ export function CanvasDetail({
               </ul>
             </details>
           )}
+          {canStartLocally && onlyLocalWorktrees && (
+            <p data-wb="handoff-error">
+              <span>
+                当前仅有纯本地工作区，不接收团队派发；请为该项目关联本机仓库目录或新建关联项目的团队工作区。
+              </span>
+              {topic.projectId && (
+                <button
+                  type="button"
+                  disabled={s.busy}
+                  onClick={() =>
+                    void s.perform(async () => {
+                      await s.pickLocalFolderForProject(topic.projectId!);
+                    })
+                  }
+                >
+                  关联本机仓库目录
+                </button>
+              )}
+            </p>
+          )}
           <div data-wb="task-actions">
             {initial ? (
               canStartLocally ? (
@@ -965,13 +998,23 @@ export function CanvasDetail({
             ) : (
               status !== '正在做' &&
               canStartLocally && (
-                <button
-                  type="button"
-                  disabled={unavailable}
-                  onClick={() => void s.perform(() => start())}
-                >
-                  重新开始
-                </button>
+                <>
+                  <button
+                    type="button"
+                    disabled={unavailable || retryDevice.status === 'offline'}
+                    onClick={() => void s.perform(() => start('', retryDevice.id))}
+                  >
+                    用 {retryDevice.label} 重新开始
+                  </button>
+                  <AgentPill
+                    s={s}
+                    value={retryDevice.id}
+                    onChange={(nextId) => {
+                      setRetryDeviceOverride(nextId);
+                      s.setDeviceId(nextId);
+                    }}
+                  />
+                </>
               )
             )}
           </div>

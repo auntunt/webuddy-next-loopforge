@@ -45,6 +45,7 @@ export interface DispatchPlanInput {
   selectedDevice?: DispatchDeviceCandidate | null;
   devices?: DispatchDeviceCandidate[];
   hasLocalWorkspace?: boolean;
+  onlyLocalWorktrees?: boolean;
   offline?: boolean;
 }
 
@@ -311,7 +312,9 @@ export function resolveDispatchPlan(input: DispatchPlanInput): DispatchPlan {
   } else if (!localCliOnline) {
     blockedReason = '本机尚未检测到可用 CLI 执行工具；请先安装，或直接改派给同事/值守设备执行';
   } else if (!input.hasLocalWorkspace) {
-    blockedReason = '当前选择在这台电脑执行，请先为该项目关联本机仓库目录（或改派给同事/值守设备）';
+    blockedReason = input.onlyLocalWorktrees
+      ? '当前仅有纯本地工作区，不接收团队派发；请为该项目关联本机仓库目录或新建关联项目的团队工作区'
+      : '当前选择在这台电脑执行，请先为该项目关联本机仓库目录（或改派给同事/值守设备）';
   }
   return {
     mode: 'local',
@@ -716,26 +719,229 @@ export async function recheckCollabTopicEnv(params: {
   return res;
 }
 
+const UNCLAIMED_OR_TERMINAL_WS_STATES = new Set([
+  'waiting_takeover',
+  'draft',
+  'open',
+  'failed',
+  'env_blocked',
+  'cancelled',
+]);
+
+const TERMINAL_UNCLAIMED_STATUSES = new Set(['failed', 'env_blocked', 'cancelled']);
+
 /**
  * Authoritative check for whether a server team topic has already been claimed/started.
  * Replaces legacy comment-only checks so Canvas, Board, and Inbox share one lifecycle.
+ * Terminal failure / env_blocked / cancelled states NEVER count as claimed/accepted.
  */
 export function isTopicClaimedOnServer(
   topic: CollabTopic,
   detail?: CollabTopicDetail,
 ): boolean {
   if (topic.status === 'resolved') return true;
+  const ws = (detail?.workSummary?.state ?? topic.workSummary?.state ?? '').trim().toLowerCase();
+  const latestRunStatus = (detail?.latestRun?.status ?? '').trim().toLowerCase();
+  if (ws && TERMINAL_UNCLAIMED_STATUSES.has(ws)) return false;
+  if (latestRunStatus && TERMINAL_UNCLAIMED_STATUSES.has(latestRunStatus)) return false;
   if (detail?.takeoverRequest?.status === 'accepted') return true;
-  if (detail?.latestRun && detail.latestRun.status !== 'failed') return true;
-  if (topic.executorDeviceId && detail?.workSummary?.state !== 'waiting_takeover') return true;
-  const ws = detail?.workSummary?.state ?? '';
-  if (
-    ws &&
-    !['waiting_takeover', 'draft', 'open', 'failed'].includes(ws)
-  ) {
+  if (detail?.latestRun && !TERMINAL_UNCLAIMED_STATUSES.has(latestRunStatus)) return true;
+  if (topic.executorDeviceId && !UNCLAIMED_OR_TERMINAL_WS_STATES.has(ws)) return true;
+  if (ws && !UNCLAIMED_OR_TERMINAL_WS_STATES.has(ws)) {
     return true;
   }
   return false;
+}
+
+export interface HandoffWidgetState {
+  kind:
+    | 'business_accepted'
+    | 'env_blocked'
+    | 'failed'
+    | 'cancelled'
+    | 'accepted'
+    | 'disputed'
+    | 'pending';
+  title: string;
+  badge: string;
+  tone: 'done' | 'urgent' | 'warn' | 'active';
+  canvasTone: 'done' | 'urgent' | 'active' | 'draft';
+  icon: 'check' | 'warning' | 'package';
+  headline: string;
+}
+
+/**
+ * WB-02: Derive truthful handoff card/widget state from authoritative workSummary / latestRun.
+ * Ensures failed, env_blocked, and cancelled topics NEVER display green 「已接手」.
+ */
+export function deriveHandoffWidgetState(
+  topic: CollabTopic,
+  detail?: CollabTopicDetail | null,
+  opts?: { hasOpenObjections?: boolean; hasAcceptEntry?: boolean },
+): HandoffWidgetState {
+  if (topic.status === 'resolved') {
+    const ver = detail?.deliverySheet?.currentCandidate?.versionLabel;
+    return {
+      kind: 'business_accepted',
+      title: '已验收交付',
+      badge: '已验收',
+      tone: 'done',
+      canvasTone: 'done',
+      icon: 'check',
+      headline: `已完成业务验收${ver ? ` · ${ver}` : ''}`,
+    };
+  }
+  const ws = (detail?.workSummary?.state ?? topic.workSummary?.state ?? '').trim().toLowerCase();
+  const latestRunStatus = (detail?.latestRun?.status ?? '').trim().toLowerCase();
+  const loopStatus = (detail?.loop?.status ?? '').trim().toLowerCase();
+  const wsHeadline = (detail?.workSummary?.headline ?? topic.workSummary?.headline ?? '').trim();
+  const runError = (detail?.latestRun?.lastError ?? detail?.loop?.lastError ?? '').trim();
+  const activeWs = [
+    'running',
+    'queued',
+    'queued_for_device',
+    'verifying',
+    'waiting_review',
+    'waiting_signoff',
+    'completed',
+    'done',
+  ].includes(ws);
+
+  if (ws === 'env_blocked' || latestRunStatus === 'env_blocked') {
+    return {
+      kind: 'env_blocked',
+      title: '执行环境受阻',
+      badge: '执行环境受阻',
+      tone: 'urgent',
+      canvasTone: 'urgent',
+      icon: 'warning',
+      headline: wsHeadline || runError || '执行环境受阻，排查恢复后可继续原任务',
+    };
+  }
+  if (ws === 'failed' || latestRunStatus === 'failed' || (loopStatus === 'failed' && !activeWs)) {
+    return {
+      kind: 'failed',
+      title: '没有完成',
+      badge: '没有完成',
+      tone: 'urgent',
+      canvasTone: 'urgent',
+      icon: 'warning',
+      headline: wsHeadline || runError || '上次执行未能完成，请查看详情后重试',
+    };
+  }
+  if (
+    ws === 'cancelled' ||
+    latestRunStatus === 'cancelled' ||
+    (loopStatus === 'cancelled' && !activeWs)
+  ) {
+    return {
+      kind: 'cancelled',
+      title: '已停止',
+      badge: '已停止',
+      tone: 'warn',
+      canvasTone: 'draft',
+      icon: 'warning',
+      headline: wsHeadline || runError || '本次执行已停止',
+    };
+  }
+  if (isTopicClaimedOnServer(topic, detail ?? undefined) || opts?.hasAcceptEntry) {
+    return {
+      kind: 'accepted',
+      title: '已接手',
+      badge: '已接手',
+      tone: 'done',
+      canvasTone: 'done',
+      icon: 'check',
+      headline: wsHeadline || '',
+    };
+  }
+  if (opts?.hasOpenObjections) {
+    return {
+      kind: 'disputed',
+      title: '待拍板交接',
+      badge: '有分歧',
+      tone: 'urgent',
+      canvasTone: 'urgent',
+      icon: 'package',
+      headline: '',
+    };
+  }
+  return {
+    kind: 'pending',
+    title: '待接手任务',
+    badge: '待接手',
+    tone: 'active',
+    canvasTone: 'done',
+    icon: 'package',
+    headline: '',
+  };
+}
+
+function normalizeRetryToolHint(raw: string): string {
+  const s = raw.trim().toLowerCase();
+  if (!s) return '';
+  if (s.includes('codex')) return 'codex';
+  if (s.includes('claude')) return 'claude';
+  if (s.includes('gemini')) return 'gemini';
+  if (s.includes('kimi')) return 'kimi';
+  if (s.includes('opencode')) return 'opencode';
+  if (s.includes('cursor')) return 'cursor-agent';
+  return s;
+}
+
+/**
+ * WB-05: Resolve which execution device should be used when retrying a topic.
+ * - If the user explicitly selected an override device on the retry UI, honor it.
+ * - Otherwise prefer the topic's prior CLI tool (`topic.executorTool || detail?.latestRun?.builderModel`)
+ *   when that tool is available online in `devices`, instead of silently reverting to `currentDevice`
+ *   (e.g. `Claude Code` when the topic was previously run on `Codex CLI`).
+ * - Falls back to `currentDevice` when no prior tool hint matches an online device.
+ */
+export function resolveRetryDevice<T extends DispatchDeviceCandidate>(
+  topic: Pick<CollabTopic, 'executorTool' | 'executorDeviceId'> | null | undefined,
+  detail: Pick<CollabTopicDetail, 'latestRun' | 'loop' | 'workSummary'> | null | undefined,
+  devices: ReadonlyArray<T>,
+  currentDevice: T,
+  explicitOverrideId?: string | null,
+): T {
+  const override = (explicitOverrideId ?? '').trim();
+  if (override) {
+    const chosen = devices.find((d) => d.id === override && d.status !== 'offline');
+    if (chosen) return chosen;
+  }
+  const ws = detail?.workSummary as ExtendedWorkSummary | null | undefined;
+  const rawTool = (
+    topic?.executorTool ||
+    detail?.latestRun?.builderModel ||
+    detail?.loop?.tool ||
+    ws?.envBlock?.tool ||
+    ws?.executionTarget?.tool ||
+    ''
+  ).trim();
+  const toolKey = normalizeRetryToolHint(rawTool);
+  if (toolKey) {
+    const exactLocalId = `local-agent:cli:${toolKey}`;
+    const online = devices.filter((d) => d.status !== 'offline');
+    const byLocalId = online.find((d) => d.id.toLowerCase() === exactLocalId);
+    if (byLocalId) return byLocalId;
+    const byCliTool = online.find(
+      (d) => d.role === 'local' && normalizeRetryToolHint(d.cliToolId || '') === toolKey,
+    );
+    if (byCliTool) return byCliTool;
+    const byLocalName = online.find(
+      (d) =>
+        d.role === 'local' &&
+        normalizeRetryToolHint(`${d.id} ${d.name} ${d.label}`) === toolKey,
+    );
+    if (byLocalName) return byLocalName;
+    const byAnyDevice = online.find(
+      (d) =>
+        normalizeRetryToolHint(d.cliToolId || '') === toolKey ||
+        normalizeRetryToolHint(`${d.id} ${d.name} ${d.label}`) === toolKey,
+    );
+    if (byAnyDevice) return byAnyDevice;
+  }
+  return currentDevice;
 }
 
 /**
@@ -749,12 +955,27 @@ export async function claimAndDispatchTeamTopic(params: {
   topic: CollabTopic;
   detail?: CollabTopicDetail;
   targetDeviceId?: string;
+  boundWorkspaceId?: string;
+  repositoryId?: string;
+  baseBranch?: string;
   tool: 'codex' | 'claude';
   accept: boolean;
   requestId: string;
   api: UnifiedTakeoverApi;
 }): Promise<ClaimAndDispatchResult> {
-  const { base, topic, detail, targetDeviceId, tool, accept, requestId, api } = params;
+  const {
+    base,
+    topic,
+    detail,
+    targetDeviceId,
+    boundWorkspaceId,
+    repositoryId,
+    baseBranch,
+    tool,
+    accept,
+    requestId,
+    api,
+  } = params;
   const wsState = detail?.workSummary?.state ?? '';
   const hasOpenTakeover =
     detail?.takeoverRequest?.status === 'open' || wsState === 'waiting_takeover';
@@ -786,13 +1007,18 @@ export async function claimAndDispatchTeamTopic(params: {
     }
   }
 
+  const effectiveRepositoryId = (repositoryId ?? '').trim() || (topic.repositoryId ?? '').trim();
+  const effectiveBoundWorkspaceId =
+    (boundWorkspaceId ?? '').trim() || (topic.boundWorkspaceId ?? '').trim();
+  const effectiveBaseBranch = (baseBranch ?? '').trim() || (topic.baseBranch ?? '').trim();
+
   const queued = await api.dispatchCollabTopic(base, topic.id, {
     requestId,
     tool,
     ...(targetDeviceId ? { deviceId: targetDeviceId } : {}),
-    ...(topic.repositoryId ? { repositoryId: topic.repositoryId } : {}),
-    ...(topic.boundWorkspaceId ? { boundWorkspaceId: topic.boundWorkspaceId } : {}),
-    ...(topic.baseBranch ? { baseBranch: topic.baseBranch } : {}),
+    ...(effectiveRepositoryId ? { repositoryId: effectiveRepositoryId } : {}),
+    ...(effectiveBoundWorkspaceId ? { boundWorkspaceId: effectiveBoundWorkspaceId } : {}),
+    ...(effectiveBaseBranch ? { baseBranch: effectiveBaseBranch } : {}),
     ...(topic.headCommitSha ? { headCommitSha: topic.headCommitSha } : {}),
     ...(topic.updatedAt ? { expectedUpdatedAt: topic.updatedAt } : {}),
     ...(topic.contextVersion ? { expectedContextVersion: topic.contextVersion } : {}),

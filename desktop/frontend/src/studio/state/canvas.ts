@@ -1,5 +1,5 @@
-import { taskTimeline, type taskState } from "./taskState";
-import type { CollabTopic, CollabTopicDetail } from "../client";
+import { taskTimeline, type taskState } from "./taskState.ts";
+import type { CollabTopic, CollabTopicDetail, WorktreeStatus } from "../client.ts";
 
 function widget(title: string, pill: string, prompt: string) {
   return { title, pill: "+ " + pill, prompt };
@@ -144,12 +144,77 @@ export function uniqueLabels<T extends { label: string }>(list: T[]) {
   });
 }
 
+export interface LocalWorkspaceProject {
+  environmentId: string;
+  id: string;
+  title: string;
+  workspaceRoot: string;
+  worktreeId?: string;
+  projectId?: string;
+  repositoryId?: string;
+  baseBranch?: string;
+  localOnly?: boolean;
+}
+
+export function deriveLocalProjects(
+  worktrees: ReadonlyArray<Pick<WorktreeStatus, "id" | "localOnly" | "projectId" | "title" | "path" | "branch" | "baseBranch">>,
+  repoPaths?: Record<string, string>,
+): LocalWorkspaceProject[] {
+  const out: LocalWorkspaceProject[] = [];
+  const seenTeamRoots = new Set<string>();
+  const seenLocalRoots = new Set<string>();
+  for (const wt of worktrees) {
+    if (!wt.path) continue;
+    const key = wt.path.replace(/[\\/]+$/, "");
+    const isLocalOnly = Boolean(wt.localOnly);
+    const bucket = isLocalOnly ? seenLocalRoots : seenTeamRoots;
+    if (bucket.has(key)) continue;
+    bucket.add(key);
+    out.push({
+      environmentId: "local",
+      id: wt.projectId || wt.id,
+      title: wt.title || wt.path.split(/[\\/]/).filter(Boolean).at(-1) || wt.id,
+      workspaceRoot: wt.path,
+      worktreeId: wt.id,
+      projectId: wt.projectId,
+      baseBranch: wt.baseBranch || wt.branch,
+      localOnly: isLocalOnly,
+    });
+  }
+  if (repoPaths) {
+    for (const [key, root] of Object.entries(repoPaths)) {
+      if (!root) continue;
+      const norm = root.replace(/[\\/]+$/, "");
+      if (seenTeamRoots.has(norm)) continue;
+      seenTeamRoots.add(norm);
+      out.push({
+        environmentId: "local",
+        id: key,
+        title: root.split(/[\\/]/).filter(Boolean).at(-1) || key,
+        workspaceRoot: root,
+        projectId: key,
+        localOnly: false,
+      });
+    }
+  }
+  return out;
+}
+
+/** Exclude pure-local (`localOnly: true`) worktrees from Infinite Canvas team spaces & team dispatch. */
+export function filterTeamCanvasProjects<T extends { localOnly?: boolean }>(
+  projects: ReadonlyArray<T>,
+): T[] {
+  return projects.filter((p) => !p.localOnly);
+}
+
 export type LocalProjectLike = {
   id: string;
   title?: string;
   name?: string;
   workspaceRoot?: string;
   projectId?: string;
+  worktreeId?: string;
+  localOnly?: boolean;
 };
 
 function repoSlug(raw: string | undefined) {
@@ -163,17 +228,19 @@ function repoSlug(raw: string | undefined) {
 }
 
 /**
- * Resolve a topic's projectId (or Hub project metadata) to a local workspace project.
- * Never silently falls back to an unrelated project when projectId is explicitly set.
+ * Resolve a topic's projectId (or Hub project metadata) to a team-eligible local workspace project.
+ * Always excludes `localOnly: true` worktrees and never silently falls back to an unrelated project
+ * when projectId is explicitly set.
  */
 export function matchLocalProject<T extends LocalProjectLike>(
   projects: ReadonlyArray<T>,
   projectId: string | undefined,
   hubHint?: { name?: string; repoUrl?: string },
 ): T | undefined {
+  const eligible = projects.filter((p) => !p.localOnly);
   const id = (projectId ?? "").trim();
   if (!id || id === INBOX_SPACE) {
-    return projects.length === 1 ? projects[0] : undefined;
+    return eligible.length === 1 ? eligible[0] : undefined;
   }
   const candidates = [id, hubHint?.name, hubHint?.repoUrl]
     .map((v) => (v ?? "").trim())
@@ -181,14 +248,37 @@ export function matchLocalProject<T extends LocalProjectLike>(
   const exact = new Set(candidates.map((v) => v.toLowerCase()));
   const slugs = new Set(candidates.map(repoSlug).filter(Boolean));
   const matches = (field?: string) => !!field && exact.has(field.trim().toLowerCase());
-  const ids = projects.filter((p) => p.id === id || p.projectId === id);
+  const ids = eligible.filter((p) => p.id === id || p.projectId === id);
   if (ids.length) return ids.length === 1 ? ids[0] : undefined;
-  const names = projects.filter((p) => [p.title, p.name, p.workspaceRoot].some(matches));
+  const names = eligible.filter((p) => [p.title, p.name, p.workspaceRoot].some(matches));
   if (names.length) return names.length === 1 ? names[0] : undefined;
-  const repos = projects.filter((p) =>
+  const repos = eligible.filter((p) =>
     [p.workspaceRoot, p.title, p.name, p.id, p.projectId].some((field) =>
       slugs.has(repoSlug(field)),
     ),
   );
   return repos.length === 1 ? repos[0] : undefined;
+}
+
+/**
+ * Returns true when this device has pure-local (`localOnly: true`) worktree(s)
+ * and NO team-eligible (`!localOnly`) workspace matching the given projectId (either
+ * because all workspaces on this device are pure-local, or the only matching local
+ * worktree for that project is marked `localOnly`).
+ */
+export function hasOnlyLocalOnlyWorktrees<T extends LocalProjectLike>(
+  projects: ReadonlyArray<T>,
+  projectId?: string,
+  hubHint?: { name?: string; repoUrl?: string },
+): boolean {
+  const withRoot = projects.filter((p) => Boolean(p.workspaceRoot));
+  const localOnlyList = withRoot.filter((p) => Boolean(p.localOnly));
+  if (localOnlyList.length === 0) return false;
+  if (matchLocalProject(withRoot, projectId, hubHint)) return false;
+  const teamList = withRoot.filter((p) => !p.localOnly);
+  if (teamList.length === 0) return true;
+  const id = (projectId ?? "").trim();
+  if (!id || id === INBOX_SPACE) return false;
+  const normalizedLocal = localOnlyList.map((p) => ({ ...p, localOnly: false }));
+  return Boolean(matchLocalProject(normalizedLocal, id, hubHint));
 }

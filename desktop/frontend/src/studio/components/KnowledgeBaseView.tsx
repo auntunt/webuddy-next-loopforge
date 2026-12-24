@@ -11,13 +11,24 @@ import {
   ZapIcon,
 } from 'lucide-react';
 import type { ContextSnippet, ContextStaleStatus, WorktreeStatus } from '../../lib/types';
-import { isKBSnippetExecutable, kbSnippetKey, type KBPendingChange } from '../../lib/kbSelection';
+import {
+  buildGitKBPublishPayload,
+  detectKBScopeMismatch,
+  formatWorktreeScopeOptionLabel,
+  isKBSnippetExecutable,
+  kbSnippetKey,
+  validateKBMountTarget,
+  type KBPendingChange,
+} from '../../lib/kbSelection';
 import ChatMarkdown, { Button, Input, Textarea } from '../adapters/ui';
 import { webuddyCompanionApi as api, type CollabKBSearchItem } from '../client';
 
 export interface UnifiedKBBridgeProps {
   worktrees: WorktreeStatus[];
   selectedWtId: string;
+  activeWorktree?: WorktreeStatus | null;
+  activeWorktreeProjectId?: string;
+  activeWorktreeLocalOnly?: boolean;
   onSelectWorktree: (id: string) => void;
   snippets: ContextSnippet[];
   selectedKeySet: Set<string>;
@@ -68,7 +79,12 @@ export function KnowledgeBaseView({
   const [creatingRule, setCreatingRule] = useState(false);
   const [ruleTitle, setRuleTitle] = useState('');
   const [ruleContent, setRuleContent] = useState('');
+  const [ruleScope, setRuleScope] = useState<'project' | 'org'>(() => (projectId ? 'project' : 'org'));
   const [publishing, setPublishing] = useState(false);
+
+  useEffect(() => {
+    setRuleScope(projectId ? 'project' : 'org');
+  }, [projectId, creatingRule]);
 
   const runSearch = async (q: string) => {
     if (!base) return;
@@ -144,14 +160,21 @@ export function KnowledgeBaseView({
     if (!ruleTitle.trim() || !ruleContent.trim()) return;
     setPublishing(true);
     try {
-      const { result } = await api.publishGitKB(base, {
-        title: ruleTitle.trim(),
-        content: ruleContent.trim(),
+      const payload = buildGitKBPublishPayload({
+        title: ruleTitle,
+        content: ruleContent,
         category: 'rules',
+        projectId,
+        scope: ruleScope,
         commit: true,
         push: true,
       });
-      onNotify(result.pushed ? '新规则已提交并推送到团队知识库' : '新规则已保存到本地知识仓库');
+      const { result } = await api.publishGitKB(base, payload);
+      onNotify(
+        result.pushed
+          ? '新规则已写入团队知识库（需在目标工作区手动挂载后生效）'
+          : '新规则已保存到本地知识仓库',
+      );
       setRuleTitle('');
       setRuleContent('');
       setCreatingRule(false);
@@ -165,6 +188,15 @@ export function KnowledgeBaseView({
   };
 
   const pendingChanges = Object.values(kbBridge.pendingChangedByKey);
+  const targetWorktree =
+    kbBridge.worktrees.find((wt) => wt.id === kbBridge.selectedWtId) ??
+    kbBridge.activeWorktree ??
+    null;
+  const scopeMismatch = detectKBScopeMismatch(projectId, targetWorktree);
+  const selectedSnippets = kbBridge.snippets.filter((sn) =>
+    kbBridge.selectedKeySet.has(kbSnippetKey(sn)),
+  );
+  const mountGuard = validateKBMountTarget(selectedSnippets, targetWorktree);
 
   return (
     <div data-wb="kb-workspace" data-testid="unified-kb-view">
@@ -221,7 +253,29 @@ export function KnowledgeBaseView({
 
         {creatingRule && (
           <form data-wb="kb-card" className="flex flex-col gap-2.5" onSubmit={(e) => void handlePublishRule(e)}>
-            <strong className="text-[13px]">发布新团队规则（自动同步所有 AI 工作区）</strong>
+            <strong className="text-[13px]">发布新团队规则（写入团队知识库，需在目标工作区手动挂载）</strong>
+            <div className="flex flex-wrap items-center gap-1.5 text-[12px]" role="group" aria-label="规则适用范围">
+              <span className="opacity-75">适用范围：</span>
+              <Button
+                type="button"
+                size="xs"
+                variant={ruleScope === 'project' ? 'default' : 'ghost'}
+                disabled={publishing || !projectId}
+                title={!projectId ? '当前为全部项目浏览模式，请先选择项目再发布项目级规则' : undefined}
+                onClick={() => setRuleScope('project')}
+              >
+                当前项目{projectName ? `（${projectName}）` : ''}
+              </Button>
+              <Button
+                type="button"
+                size="xs"
+                variant={ruleScope === 'org' ? 'default' : 'ghost'}
+                disabled={publishing}
+                onClick={() => setRuleScope('org')}
+              >
+                全团队共享
+              </Button>
+            </div>
             <Input
               placeholder="规则标题（如：API 金额必须使用分整型）"
               value={ruleTitle}
@@ -242,7 +296,7 @@ export function KnowledgeBaseView({
                 取消
               </Button>
               <Button size="sm" type="submit" disabled={publishing}>
-                {publishing ? '发布中…' : '保存并同步'}
+                {publishing ? '发布中…' : '发布到知识库'}
               </Button>
             </div>
           </form>
@@ -327,7 +381,7 @@ export function KnowledgeBaseView({
                 >
                   {kbBridge.worktrees.map((wt) => (
                     <option key={wt.id} value={wt.id}>
-                      {wt.title || wt.branch} ({wt.branch})
+                      {formatWorktreeScopeOptionLabel(wt)}
                     </option>
                   ))}
                 </select>
@@ -338,6 +392,30 @@ export function KnowledgeBaseView({
               </Button>
             </div>
           </div>
+
+          {scopeMismatch.mismatch && (
+            <div
+              data-wb="kb-scope-banner"
+              data-reason={scopeMismatch.reason}
+              className="flex items-start gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[12px]"
+            >
+              <AlertTriangleIcon size={14} className="shrink-0 mt-0.5 text-[var(--wb-warning)]" />
+              <div className="min-w-0">
+                <strong className="block">{scopeMismatch.bannerTitle}</strong>
+                <span className="opacity-90">{scopeMismatch.bannerDetail}</span>
+              </div>
+            </div>
+          )}
+
+          {mountGuard.action === 'block' && mountGuard.message && (
+            <div
+              role="alert"
+              className="flex items-start gap-2 rounded-md border border-red-500/30 bg-red-500/10 px-3 py-2 text-[12px] text-red-700 dark:text-red-300"
+            >
+              <AlertTriangleIcon size={14} className="shrink-0 mt-0.5" />
+              <span>{mountGuard.message}</span>
+            </div>
+          )}
 
           {kbBridge.kbError && <small className="text-[var(--wb-warning)]">{kbBridge.kbError}</small>}
 
@@ -408,7 +486,12 @@ export function KnowledgeBaseView({
             <Button
               size="sm"
               variant="default"
-              disabled={!kbBridge.selectedWtId || kbBridge.kbWriting || pendingChanges.length > 0}
+              disabled={
+                !kbBridge.selectedWtId ||
+                kbBridge.kbWriting ||
+                pendingChanges.length > 0 ||
+                mountGuard.action === 'block'
+              }
               onClick={kbBridge.onWriteContext}
             >
               <FileCode2Icon size={14} />
@@ -418,7 +501,12 @@ export function KnowledgeBaseView({
               <Button
                 size="sm"
                 variant="outline"
-                disabled={!kbBridge.selectedWtId || kbBridge.kbWriting || pendingChanges.length > 0}
+                disabled={
+                  !kbBridge.selectedWtId ||
+                  kbBridge.kbWriting ||
+                  pendingChanges.length > 0 ||
+                  mountGuard.action === 'block'
+                }
                 onClick={kbBridge.onInjectActive}
               >
                 <ZapIcon size={14} />

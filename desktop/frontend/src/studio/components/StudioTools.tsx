@@ -290,14 +290,16 @@ export function StudioTools({
                     <option value="">
                       {s.device.role === 'local' ? '自动匹配卡片项目' : '只留交接说明，不自动执行'}
                     </option>
-                    {s.projects.map((p) => {
-                      const id = p.environmentId + ':' + p.id;
-                      return (
-                        <option key={id} value={id}>
-                          {p.title}
-                        </option>
-                      );
-                    })}
+                    {s.projects
+                      .filter((p) => !p.localOnly)
+                      .map((p) => {
+                        const id = p.environmentId + ':' + p.id;
+                        return (
+                          <option key={id} value={id}>
+                            {p.title}
+                          </option>
+                        );
+                      })}
                   </select>
                 </label>
                 {s.projectId && (
@@ -329,7 +331,7 @@ export function StudioTools({
                     })
                   }
                 >
-                  同步团队规则到所有 AI
+                  拉取团队知识库
                 </button>
               </>
             )}
