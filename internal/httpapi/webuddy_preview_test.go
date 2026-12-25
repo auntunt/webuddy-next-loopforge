@@ -1389,4 +1389,90 @@ async function doLogin(data) {
 			t.Fatalf("expected idempotent rewrite:\nonce:  %s\ntwice: %s", once, twice)
 		}
 	})
+
+	t.Run("multiline_ternary_parenthesized_regex_and_nested_template_regressions", func(t *testing.T) {
+		cases := []struct {
+			name string
+			in   string
+			want []string
+		}{
+			{
+				name: "newline_right_after_equals",
+				in:   "location.href =\n  cond ? '/a' : '/b';",
+				want: []string{"location.href =\n  (window.__wbPrevRw?window.__wbPrevRw(cond ? '/a' : '/b'):(cond ? '/a' : '/b'));"},
+			},
+			{
+				name: "multiline_ternary_question_and_colon_on_next_lines",
+				in:   "location.href = cond\n  ? '/a'\n  : '/b';",
+				want: []string{"location.href = (window.__wbPrevRw?window.__wbPrevRw(cond\n  ? '/a'\n  : '/b'):(cond\n  ? '/a'\n  : '/b'));"},
+			},
+			{
+				name: "parenthesized_ternary_both_branches",
+				in:   "ok ? (location.href = nextUrl) : (location.href = '/b');",
+				want: []string{
+					"(location.href = (window.__wbPrevRw?window.__wbPrevRw(nextUrl):(nextUrl)))",
+					"(location.href = '/app-preview/_cand/cand-v1/b')",
+				},
+			},
+			{
+				name: "parenthesized_ternary_both_dynamic_branches",
+				in:   "ok ? (location.href = nextUrl) : (location.href = fallbackUrl);",
+				want: []string{
+					"(location.href = (window.__wbPrevRw?window.__wbPrevRw(nextUrl):(nextUrl)))",
+					"(location.href = (window.__wbPrevRw?window.__wbPrevRw(fallbackUrl):(fallbackUrl)))",
+				},
+			},
+			{
+				name: "regex_literal_with_quote_before_location_assignment",
+				in:   "const re = /foo'/;\nlocation.href = nextUrl;",
+				want: []string{"const re = /foo'/;\nlocation.href = (window.__wbPrevRw?window.__wbPrevRw(nextUrl):(nextUrl));"},
+			},
+			{
+				name: "regex_literal_with_semicolon_inside_rhs",
+				in:   "location.href = /a;b/.test(x) ? '/a' : '/b';",
+				want: []string{"location.href = (window.__wbPrevRw?window.__wbPrevRw(/a;b/.test(x) ? '/a' : '/b'):(/a;b/.test(x) ? '/a' : '/b'));"},
+			},
+			{
+				name: "nested_template_literal_with_quote_before_location_assignment",
+				in:   "const s = `${`'`}`;\nlocation.href = nextUrl;",
+				want: []string{"const s = `${`'`}`;\nlocation.href = (window.__wbPrevRw?window.__wbPrevRw(nextUrl):(nextUrl));"},
+			},
+			{
+				name: "comma_delimited_and_trailing_comment",
+				in:   "(location.href = nextUrl, done());\nlocation.href = cond // check\n  ? '/a'\n  : '/b';",
+				want: []string{
+					"(location.href = (window.__wbPrevRw?window.__wbPrevRw(nextUrl):(nextUrl)), done());",
+					"window.__wbPrevRw(cond // check\n  ? '/a'\n  : '/b')",
+				},
+			},
+		}
+
+		nodeBin, hasNode := "", false
+		if p, err := exec.LookPath("node"); err == nil {
+			nodeBin, hasNode = p, true
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				got := rewriteJSRootNav(tc.in, prefix)
+				for _, w := range tc.want {
+					if !strings.Contains(got, w) {
+						t.Fatalf("missing expected %q in rewritten output:\n%s", w, got)
+					}
+				}
+				if got2 := rewriteJSRootNav(got, prefix); got2 != got {
+					t.Fatalf("rewrite not idempotent:\nfirst:\n%s\nsecond:\n%s", got, got2)
+				}
+				if hasNode {
+					tmpJS := filepath.Join(t.TempDir(), "check.js")
+					if err := os.WriteFile(tmpJS, []byte(got), 0o644); err != nil {
+						t.Fatal(err)
+					}
+					if out, err := exec.Command(nodeBin, "--check", tmpJS).CombinedOutput(); err != nil {
+						t.Fatalf("node --check failed on rewritten JS: %v (%s)\nJS:\n%s", err, string(out), got)
+					}
+				}
+			})
+		}
+	})
 }

@@ -218,6 +218,13 @@ func ensureDockerNodeModulesMountpoint(snapDir string) error {
 	if err != nil {
 		return err
 	}
+	snapInfo, err := os.Lstat(absSnap)
+	if err != nil {
+		return fmt.Errorf("检查冻结快照根目录失败: %w", err)
+	}
+	if snapInfo.Mode()&os.ModeSymlink != 0 || !snapInfo.IsDir() {
+		return errors.New("冻结快照根目录禁止为符号链接或非目录")
+	}
 	mp := filepath.Join(absSnap, "node_modules")
 	info, err := os.Lstat(mp)
 	if err != nil {

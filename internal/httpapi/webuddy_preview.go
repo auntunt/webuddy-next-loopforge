@@ -617,14 +617,161 @@ func matchLocationAssignment(src string, i int) (int, bool) {
 	return p, true
 }
 
+func isJSRegexPrecedingKeyword(ident string) bool {
+	switch ident {
+	case "return", "throw", "case", "typeof", "void", "delete", "await", "yield", "in", "of", "else", "new", "do", "export", "default":
+		return true
+	}
+	return false
+}
+
+func scanJSRegexLiteral(src string, start int) (int, bool) {
+	if start >= len(src) || src[start] != '/' {
+		return start, false
+	}
+	if start+1 < len(src) && (src[start+1] == '/' || src[start+1] == '*') {
+		return start, false
+	}
+	j := start + 1
+	inClass := false
+	for j < len(src) {
+		c := src[j]
+		if c == '\\' {
+			if j+1 >= len(src) || src[j+1] == '\n' || src[j+1] == '\r' {
+				return start, false
+			}
+			j += 2
+			continue
+		}
+		if c == '\n' || c == '\r' {
+			return start, false
+		}
+		if c == '[' {
+			inClass = true
+			j++
+			continue
+		}
+		if c == ']' {
+			inClass = false
+			j++
+			continue
+		}
+		if c == '/' && !inClass {
+			j++
+			for j < len(src) && ((src[j] >= 'a' && src[j] <= 'z') || (src[j] >= 'A' && src[j] <= 'Z')) {
+				j++
+			}
+			return j, true
+		}
+		j++
+	}
+	return start, false
+}
+
+func endsWithJSContinuationOp(s string) bool {
+	t := strings.TrimRight(s, " \t\r\n")
+	if t == "" {
+		return false
+	}
+	if strings.HasSuffix(t, "&&") || strings.HasSuffix(t, "||") || strings.HasSuffix(t, "??") {
+		return true
+	}
+	last := t[len(t)-1]
+	if last == '?' || last == ':' {
+		return true
+	}
+	if last == '+' {
+		return len(t) < 2 || t[len(t)-2] != '+'
+	}
+	return false
+}
+
+func startsWithJSContinuationOp(src string, pos int) bool {
+	k := pos
+	for k < len(src) {
+		c := src[k]
+		if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+			k++
+			continue
+		}
+		if c == '/' && k+1 < len(src) {
+			if src[k+1] == '/' {
+				k += 2
+				for k < len(src) && src[k] != '\n' && src[k] != '\r' {
+					k++
+				}
+				continue
+			}
+			if src[k+1] == '*' {
+				k += 2
+				for k+1 < len(src) && !(src[k] == '*' && src[k+1] == '/') {
+					k++
+				}
+				if k+1 < len(src) {
+					k += 2
+				} else {
+					k = len(src)
+				}
+				continue
+			}
+		}
+		break
+	}
+	if k >= len(src) {
+		return false
+	}
+	switch src[k] {
+	case '?', ':':
+		return true
+	case '.':
+		return !strings.HasPrefix(src[k:], "...")
+	case '&':
+		return strings.HasPrefix(src[k:], "&&")
+	case '|':
+		return strings.HasPrefix(src[k:], "||")
+	case '+':
+		return k+1 >= len(src) || src[k+1] != '+'
+	}
+	return false
+}
+
 // rewriteDynamicLocationAssignments wraps dynamic RHS expressions assigned to
 // standalone (window|self|globalThis.)?location(.href)? = expr via window.__wbPrevRw
-// so runtime redirects (including ternaries like data.role === 'admin' ? '/admin.html' : '/')
+// so runtime redirects (including multi-line ternaries like data.role === 'admin' ? '/admin.html' : '/')
 // stay inside the isolated preview prefix without mutating object properties or comparisons.
 func rewriteDynamicLocationAssignments(src, prefix string) string {
 	var b strings.Builder
 	b.Grow(len(src))
 	i := 0
+	regexAllowed := true
+	var templateStack []int
+
+	scanTemplateSegment := func() {
+		for i < len(src) {
+			c := src[i]
+			if c == '\\' && i+1 < len(src) {
+				b.WriteString(src[i : i+2])
+				i += 2
+				continue
+			}
+			if c == '`' {
+				b.WriteByte(c)
+				i++
+				regexAllowed = false
+				return
+			}
+			if c == '$' && i+1 < len(src) && src[i+1] == '{' {
+				b.WriteString("${")
+				i += 2
+				templateStack = append(templateStack, 1)
+				regexAllowed = true
+				return
+			}
+			b.WriteByte(c)
+			i++
+		}
+	}
+
 	for i < len(src) {
 		ch := src[i]
 		if ch == '/' && i+1 < len(src) && src[i+1] == '/' {
@@ -650,7 +797,7 @@ func rewriteDynamicLocationAssignments(src, prefix string) string {
 			b.WriteString(src[start:i])
 			continue
 		}
-		if ch == '\'' || ch == '"' || ch == '`' {
+		if ch == '\'' || ch == '"' {
 			start := i
 			q := ch
 			i++
@@ -666,18 +813,91 @@ func rewriteDynamicLocationAssignments(src, prefix string) string {
 				i++
 			}
 			b.WriteString(src[start:i])
+			regexAllowed = false
 			continue
 		}
-		eqIdx, ok := matchLocationAssignment(src, i)
-		if !ok {
+		if ch == '`' {
 			b.WriteByte(ch)
 			i++
+			scanTemplateSegment()
 			continue
 		}
+		if ch == '/' && regexAllowed {
+			if end, ok := scanJSRegexLiteral(src, i); ok {
+				b.WriteString(src[i:end])
+				i = end
+				regexAllowed = false
+				continue
+			}
+		}
+		if len(templateStack) > 0 {
+			if ch == '{' {
+				templateStack[len(templateStack)-1]++
+				b.WriteByte(ch)
+				i++
+				regexAllowed = true
+				continue
+			}
+			if ch == '}' {
+				top := len(templateStack) - 1
+				templateStack[top]--
+				b.WriteByte(ch)
+				i++
+				if templateStack[top] == 0 {
+					templateStack = templateStack[:top]
+					scanTemplateSegment()
+				} else {
+					regexAllowed = true
+				}
+				continue
+			}
+		}
+
+		eqIdx, ok := matchLocationAssignment(src, i)
+		if !ok {
+			if isJSIdentChar(ch) {
+				start := i
+				for i < len(src) && isJSIdentChar(src[i]) {
+					i++
+				}
+				ident := src[start:i]
+				b.WriteString(ident)
+				if (start == 0 || src[start-1] != '.') && isJSRegexPrecedingKeyword(ident) {
+					regexAllowed = true
+				} else {
+					regexAllowed = false
+				}
+				continue
+			}
+			if (ch == '+' || ch == '-') && i+1 < len(src) && src[i+1] == ch {
+				b.WriteString(src[i : i+2])
+				i += 2
+				regexAllowed = false
+				continue
+			}
+			b.WriteByte(ch)
+			i++
+			switch ch {
+			case ' ', '\t':
+				// preserve regexAllowed
+			case ')', ']', '.':
+				regexAllowed = false
+			default:
+				regexAllowed = true
+			}
+			continue
+		}
+
 		rhsStart := eqIdx + 1
 		j := rhsStart
 		parenDepth, bracketDepth, braceDepth := 0, 0, 0
 		var quote byte
+		inTemplate := false
+		var rhsTplStack []int
+		hasToken := false
+		rhsRegexAllowed := true
+		lastNonTriviaEnd := rhsStart
+
 		for j < len(src) {
 			c := src[j]
 			if quote != 0 {
@@ -687,15 +907,50 @@ func rewriteDynamicLocationAssignments(src, prefix string) string {
 				}
 				if c == quote {
 					quote = 0
+					rhsRegexAllowed = false
+					lastNonTriviaEnd = j + 1
 				}
+				j++
+				continue
+			}
+			if inTemplate {
+				if c == '\\' && j+1 < len(src) {
+					j += 2
+					continue
+				}
+				if c == '`' {
+					inTemplate = false
+					rhsRegexAllowed = false
+					lastNonTriviaEnd = j + 1
+					j++
+					continue
+				}
+				if c == '$' && j+1 < len(src) && src[j+1] == '{' {
+					inTemplate = false
+					rhsTplStack = append(rhsTplStack, 1)
+					rhsRegexAllowed = true
+					j += 2
+					continue
+				}
+				j++
+				continue
+			}
+			if c == ' ' || c == '\t' {
+				j++
+				continue
+			}
+			if c == '\n' || c == '\r' {
+				if hasToken && parenDepth == 0 && bracketDepth == 0 && braceDepth == 0 && len(rhsTplStack) == 0 {
+					if !endsWithJSContinuationOp(src[rhsStart:lastNonTriviaEnd]) && !startsWithJSContinuationOp(src, j) {
+						goto rhsEnd
+					}
+				}
+				rhsRegexAllowed = true
 				j++
 				continue
 			}
 			if c == '/' && j+1 < len(src) {
 				if src[j+1] == '/' {
-					if parenDepth == 0 && bracketDepth == 0 && braceDepth == 0 {
-						break
-					}
 					j += 2
 					for j < len(src) && src[j] != '\n' && src[j] != '\r' {
 						j++
@@ -714,44 +969,157 @@ func rewriteDynamicLocationAssignments(src, prefix string) string {
 					}
 					continue
 				}
+				if rhsRegexAllowed {
+					if end, rOK := scanJSRegexLiteral(src, j); rOK {
+						hasToken = true
+						j = end
+						lastNonTriviaEnd = j
+						rhsRegexAllowed = false
+						continue
+					}
+				}
 			}
-			switch c {
-			case '\'', '"', '`':
+			if c == '\'' || c == '"' {
+				hasToken = true
 				quote = c
-			case '(':
+				j++
+				lastNonTriviaEnd = j
+				continue
+			}
+			if c == '`' {
+				hasToken = true
+				inTemplate = true
+				j++
+				lastNonTriviaEnd = j
+				continue
+			}
+			if c == '(' {
+				hasToken = true
 				parenDepth++
-			case ')':
+				j++
+				lastNonTriviaEnd = j
+				rhsRegexAllowed = true
+				continue
+			}
+			if c == ')' {
+				if parenDepth == 0 && bracketDepth == 0 && braceDepth == 0 && len(rhsTplStack) == 0 {
+					goto rhsEnd
+				}
 				if parenDepth > 0 {
 					parenDepth--
 				}
-			case '[':
+				hasToken = true
+				j++
+				lastNonTriviaEnd = j
+				rhsRegexAllowed = false
+				continue
+			}
+			if c == '[' {
+				hasToken = true
 				bracketDepth++
-			case ']':
+				j++
+				lastNonTriviaEnd = j
+				rhsRegexAllowed = true
+				continue
+			}
+			if c == ']' {
 				if bracketDepth > 0 {
 					bracketDepth--
 				}
-			case '{':
-				braceDepth++
-			case '}':
+				hasToken = true
+				j++
+				lastNonTriviaEnd = j
+				rhsRegexAllowed = false
+				continue
+			}
+			if c == '{' {
+				hasToken = true
+				if len(rhsTplStack) > 0 {
+					rhsTplStack[len(rhsTplStack)-1]++
+				} else {
+					braceDepth++
+				}
+				j++
+				lastNonTriviaEnd = j
+				rhsRegexAllowed = true
+				continue
+			}
+			if c == '}' {
+				if len(rhsTplStack) > 0 {
+					top := len(rhsTplStack) - 1
+					rhsTplStack[top]--
+					j++
+					lastNonTriviaEnd = j
+					if rhsTplStack[top] == 0 {
+						rhsTplStack = rhsTplStack[:top]
+						inTemplate = true
+					} else {
+						rhsRegexAllowed = true
+					}
+					continue
+				}
 				if braceDepth > 0 {
 					braceDepth--
-				} else if parenDepth == 0 && bracketDepth == 0 {
-					goto rhsEnd
+					hasToken = true
+					j++
+					lastNonTriviaEnd = j
+					rhsRegexAllowed = true
+					continue
 				}
-			case ';', '\n', '\r':
-				if parenDepth == 0 && bracketDepth == 0 && braceDepth == 0 {
+				if parenDepth == 0 && bracketDepth == 0 {
 					goto rhsEnd
 				}
 			}
+			if c == ';' || c == ',' {
+				if parenDepth == 0 && bracketDepth == 0 && braceDepth == 0 && len(rhsTplStack) == 0 {
+					goto rhsEnd
+				}
+				hasToken = true
+				j++
+				lastNonTriviaEnd = j
+				rhsRegexAllowed = true
+				continue
+			}
+			if isJSIdentChar(c) {
+				start := j
+				for j < len(src) && isJSIdentChar(src[j]) {
+					j++
+				}
+				hasToken = true
+				lastNonTriviaEnd = j
+				ident := src[start:j]
+				if (start == 0 || src[start-1] != '.') && isJSRegexPrecedingKeyword(ident) {
+					rhsRegexAllowed = true
+				} else {
+					rhsRegexAllowed = false
+				}
+				continue
+			}
+			if (c == '+' || c == '-') && j+1 < len(src) && src[j+1] == c {
+				hasToken = true
+				j += 2
+				lastNonTriviaEnd = j
+				rhsRegexAllowed = false
+				continue
+			}
+			hasToken = true
 			j++
+			lastNonTriviaEnd = j
+			if c == '.' {
+				rhsRegexAllowed = false
+			} else {
+				rhsRegexAllowed = true
+			}
 		}
 	rhsEnd:
-		rawRHS := src[rhsStart:j]
+		rawRHS := src[rhsStart:lastNonTriviaEnd]
+		trailingTrivia := src[lastNonTriviaEnd:j]
 		rhsTrimmed := strings.TrimSpace(rawRHS)
-		if quote != 0 || parenDepth != 0 || bracketDepth != 0 || braceDepth != 0 ||
+		if quote != 0 || inTemplate || len(rhsTplStack) != 0 || parenDepth != 0 || bracketDepth != 0 || braceDepth != 0 ||
 			rhsTrimmed == "" || strings.Contains(rhsTrimmed, "__wbPrevRw") || isSinglePrefixedJSLiteral(rhsTrimmed, prefix) {
 			b.WriteString(src[i:j])
 			i = j
+			regexAllowed = false
 			continue
 		}
 		trimmedStart := strings.Index(rawRHS, rhsTrimmed)
@@ -765,7 +1133,9 @@ func rewriteDynamicLocationAssignments(src, prefix string) string {
 		b.WriteString(rhsTrimmed)
 		b.WriteString("))")
 		b.WriteString(trailWS)
+		b.WriteString(trailingTrivia)
 		i = j
+		regexAllowed = false
 	}
 	return b.String()
 }

@@ -348,6 +348,23 @@ func TestDockerPreviewEnsureNodeModulesMountpoint(t *testing.T) {
 		}
 	})
 
+	t.Run("symlinked_snapDir_fails_closed", func(t *testing.T) {
+		realSnap := t.TempDir()
+		symSnap := filepath.Join(t.TempDir(), "sym-snap")
+		if err := os.Symlink(realSnap, symSnap); err != nil {
+			t.Fatal(err)
+		}
+		err := ensureDockerNodeModulesMountpoint(symSnap)
+		if err == nil || !strings.Contains(err.Error(), "冻结快照根目录禁止为符号链接或非目录") {
+			t.Fatalf("expected symlinked snapDir fail-closed error, got %v", err)
+		}
+		// Trailing slash must also be cleaned and rejected.
+		errSlash := ensureDockerNodeModulesMountpoint(symSnap + string(filepath.Separator))
+		if errSlash == nil || !strings.Contains(errSlash.Error(), "冻结快照根目录禁止为符号链接或非目录") {
+			t.Fatalf("expected symlinked snapDir with trailing slash to fail closed, got %v", errSlash)
+		}
+	})
+
 	t.Run("re_extract_and_cleanup_compatibility_with_0555_mountpoint", func(t *testing.T) {
 		parent := t.TempDir()
 		snapDir := filepath.Join(parent, "snap-cand-b1")
