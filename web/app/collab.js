@@ -4448,6 +4448,11 @@ function collabSafePreviewAuthUrl(raw) {
   if (!/^\/app-preview\/_cand\/[^?#\s]+\/_auth\?code=[^#\s]+$/.test(s)) return '';
   return s;
 }
+function collabSafePreviewQuickPath(raw) {
+  const s = String(raw || '').trim();
+  if (!/^\/(?!\/)[^\s?#]*$/.test(s)) return '';
+  return s;
+}
 function collabCandidatePreviewKey(topicId, candidateId) {
   return `${String(topicId || '').trim()}:${String(candidateId || '').trim()}`;
 }
@@ -4511,6 +4516,12 @@ function collabCandidatePreviewPanelHTML(t, c, pst) {
   const treeSha = collabShortSha(pst.frozenTreeSha || c.frozenTreeSha);
   const safeUrl = collabSafePreviewAuthUrl(pst.authBootstrapUrl);
   const verMeta = [ver, commitSha ? `提交 ${commitSha}` : '', treeSha ? `树 ${treeSha}` : ''].filter(Boolean).join(' · ');
+  const quickPaths = safeUrl && Array.isArray(pst.quickPaths)
+    ? pst.quickPaths.map(collabSafePreviewQuickPath).filter(Boolean)
+    : [];
+  const quickPathsHTML = quickPaths.length > 1
+    ? `<div class="ct-preview-paths" data-preview-paths="true"><span class="ct-muted">快捷页面：</span>${quickPaths.map(p => `<button type="button" class="ct-preview-path-pill" data-preview-path="${esc(p)}" ${pst.busy ? 'disabled' : ''}>${esc(p === '/' ? '首页 (/)' : p)}</button>`).join('')}</div>`
+    : '';
   let bodyHTML = '';
   if (pst.busy && !safeUrl && pst.state !== 'queued') {
     bodyHTML = `<p class="ct-muted">正在准备隔离体验环境，请稍候…</p>`;
@@ -4537,6 +4548,7 @@ function collabCandidatePreviewPanelHTML(t, c, pst) {
       </div>
     </div>
     ${pst.message && safeUrl ? `<p class="ct-muted ct-preview-notice">${esc(pst.message)}</p>` : ''}
+    ${quickPathsHTML}
     ${bodyHTML}
   </section>`;
 }
@@ -4638,11 +4650,30 @@ function collabRenderCandidatePreview(d, progress) {
     }
     return;
   }
-  const key = JSON.stringify([t.id, c.id, pst.open, pst.busy, pst.state, pst.queuePosition, pst.authBootstrapUrl, pst.error, pst.message, pst.rev]);
+  const key = JSON.stringify([t.id, c.id, pst.open, pst.busy, pst.state, pst.queuePosition, pst.authBootstrapUrl, pst.error, pst.message, Array.isArray(pst.quickPaths) ? pst.quickPaths : [], pst.rev]);
   host.hidden = false;
   if (host.renderKey === key) return;
   host.renderKey = key;
   host.innerHTML = collabCandidatePreviewPanelHTML(t, c, pst);
+  const pathBtns = typeof host.querySelectorAll === 'function' ? host.querySelectorAll('[data-preview-path]') : [];
+  for (const btn of pathBtns) {
+    btn.onclick = collabAction(() => {
+      const cleanPath = collabSafePreviewQuickPath(btn.dataset?.previewPath ?? btn.getAttribute?.('data-preview-path'));
+      if (!cleanPath) return;
+      const frame = host.querySelector('[data-preview-iframe]');
+      let sessionBase = '';
+      try {
+        const pathname = String(frame?.contentWindow?.location?.pathname || '');
+        const m = pathname.match(/^(\/app-preview\/_s\/[^/]+)/);
+        if (m) sessionBase = m[1];
+      } catch (_) {}
+      if (sessionBase && typeof frame?.contentWindow?.location?.assign === 'function') {
+        frame.contentWindow.location.assign(sessionBase + cleanPath);
+        return;
+      }
+      return collabLaunchCandidatePreview(t, c, {openNewTab: false, entryPath: cleanPath});
+    });
+  }
   const newTabBtn = host.querySelector('[data-preview-new-tab]');
   if (newTabBtn) newTabBtn.onclick = collabAction(() => collabLaunchCandidatePreview(t, c, {openNewTab: true}));
   const resetBtn = host.querySelector('[data-preview-reset]');

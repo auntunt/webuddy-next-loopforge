@@ -8,6 +8,8 @@ const source = readFileSync(new URL('./collab.js', import.meta.url), 'utf8');
 function makeNode(selectorNames = []) {
   let html = '';
   const buttons = new Map();
+  let pathButtons = [];
+  let iframeNode = null;
   return {
     hidden: false,
     renderKey: '',
@@ -16,16 +18,36 @@ function makeNode(selectorNames = []) {
     set innerHTML(val) {
       html = String(val || '');
       buttons.clear();
+      pathButtons = [];
+      iframeNode = null;
       for (const name of selectorNames) {
         if (html.includes(name)) {
           buttons.set(`[${name}]`, { disabled: false, onclick: null });
         }
       }
+      if (html.includes('data-preview-iframe')) {
+        iframeNode = { contentWindow: null };
+        buttons.set('[data-preview-iframe]', iframeNode);
+      }
+      const matches = html.matchAll(/data-preview-path="([^"]*)"/g);
+      for (const m of matches) {
+        const valDecoded = m[1].replaceAll('&quot;', '"').replaceAll('&lt;', '<').replaceAll('&gt;', '>').replaceAll('&amp;', '&');
+        pathButtons.push({
+          disabled: false,
+          onclick: null,
+          dataset: { previewPath: valDecoded },
+          getAttribute: (attr) => (attr === 'data-preview-path' ? valDecoded : null),
+        });
+      }
     },
     querySelector(sel) {
+      if (sel === '[data-preview-iframe]') return iframeNode;
       return buttons.get(sel) || null;
     },
-    querySelectorAll() { return []; },
+    querySelectorAll(sel) {
+      if (sel === '[data-preview-path]') return pathButtons;
+      return [];
+    },
     focus() {},
     scrollIntoView() {},
   };
@@ -76,7 +98,7 @@ function createPreviewHarness(detail, apiImpl) {
     },
   });
 
-  const apiBox = vm.runInContext(source + '\n({collabUI, collabProgress, collabResultHTML, collabRenderProgress, collabRenderCandidatePreview, collabSafePreviewAuthUrl})', ctx);
+  const apiBox = vm.runInContext(source + '\n({collabUI, collabProgress, collabResultHTML, collabRenderProgress, collabRenderCandidatePreview, collabSafePreviewAuthUrl, collabSafePreviewQuickPath})', ctx);
   apiBox.collabUI.detail = detail;
   return { ...apiBox, calls, openedUrls, toasts, resultHost, previewHost };
 }
@@ -241,4 +263,77 @@ test('handles queued preview, offline cache error truthfully, rejects unsafe red
   h.collabUI.detail = detailV2;
   h.collabRenderProgress(detailV2);
   assert.equal(h.previewHost.hidden, true);
+});
+
+test('sanitizes quickPaths, updates renderKey, and navigates inside active /app-preview/_s/<sid> session without re-calling /launch', async () => {
+  const candV1 = {
+    id: 'dc_qp', versionLabel: 'V1', round: 1, latestStage: 'ready_for_acceptance',
+    verificationStatus: 'passed', evidenceComplete: true, isCurrent: true,
+    frozenCommitSha: '1111aaaa2222bbbb', frozenTreeSha: 'aaaa1111bbbb2222',
+  };
+  const detail = makeWExamDetail({ candidates: [candV1], currentCandidate: candV1 });
+  let launchCount = 0;
+  let lastEntryPath = '';
+  let quickPathsPayload = ['/', '/admin.html', '/login.html', '//evil.com', 'https://evil.com/x', 'javascript:alert(1)', '/bad?token=1', '/bad#frag'];
+  const h = createPreviewHarness(detail, async (path, _opts, body) => {
+    if (path.endsWith('/launch')) {
+      launchCount += 1;
+      lastEntryPath = body?.entryPath || '';
+      return {
+        ok: true,
+        state: 'running',
+        running: true,
+        authBootstrapUrl: `/app-preview/_cand/dc_qp/_auth?code=qp_${launchCount}`,
+        quickPaths: quickPathsPayload,
+        message: '隔离候选预览已启动',
+      };
+    }
+    return {};
+  });
+
+  // Path sanitization checks
+  assert.equal(h.collabSafePreviewQuickPath('/'), '/');
+  assert.equal(h.collabSafePreviewQuickPath('/admin.html'), '/admin.html');
+  assert.equal(h.collabSafePreviewQuickPath('//evil.com'), '');
+  assert.equal(h.collabSafePreviewQuickPath('https://evil.com'), '');
+  assert.equal(h.collabSafePreviewQuickPath('javascript:alert(1)'), '');
+  assert.equal(h.collabSafePreviewQuickPath('/bad?token=1'), '');
+  assert.equal(h.collabSafePreviewQuickPath('/bad#hash'), '');
+
+  h.collabRenderProgress(detail);
+  await h.resultHost.querySelector('[data-launch-preview]').onclick();
+  assert.equal(launchCount, 1);
+
+  const pills = h.previewHost.querySelectorAll('[data-preview-path]');
+  assert.deepEqual(pills.map(p => p.dataset.previewPath), ['/', '/admin.html', '/login.html']);
+
+  // 1. Active /app-preview/_s/<sid> session in iframe -> uses frame.contentWindow.location.assign WITHOUT calling /launch!
+  const assignedUrls = [];
+  const frame = h.previewHost.querySelector('[data-preview-iframe]');
+  assert.ok(frame);
+  frame.contentWindow = {
+    location: {
+      pathname: '/app-preview/_s/sid_preserve_123/login.html',
+      assign: (u) => assignedUrls.push(u),
+    },
+  };
+  await pills[1].onclick(); // /admin.html
+  assert.deepEqual(assignedUrls, ['/app-preview/_s/sid_preserve_123/admin.html']);
+  assert.equal(launchCount, 1, 'must NOT re-call /launch when _s/<sid> session is active');
+
+  // 2. If reading frame.contentWindow.location throws (or no _s/<sid> loaded), fall back to /launch with entryPath.
+  Object.defineProperty(frame, 'contentWindow', {
+    configurable: true,
+    get() { throw new Error('cross-origin blocked'); },
+  });
+  await pills[2].onclick(); // /login.html
+  assert.equal(launchCount, 2);
+  assert.equal(lastEntryPath, '/login.html');
+
+  // 3. renderKey includes quickPaths so updating quickPaths re-renders pills cleanly.
+  const rkBefore = h.previewHost.renderKey;
+  quickPathsPayload = ['/', '/exam'];
+  await h.resultHost.querySelector('[data-launch-preview]').onclick();
+  assert.notEqual(h.previewHost.renderKey, rkBefore);
+  assert.deepEqual(h.previewHost.querySelectorAll('[data-preview-path]').map(p => p.dataset.previewPath), ['/', '/exam']);
 });

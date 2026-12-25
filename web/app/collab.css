@@ -122,6 +122,9 @@
 #collabRoot .ct-preview-head {display:flex;flex-wrap:wrap;align-items:flex-start;justify-content:space-between;gap:8px;margin-bottom:8px}
 #collabRoot .ct-preview-head p {margin:3px 0 0}
 #collabRoot .ct-preview-actions {display:flex;flex-wrap:wrap;gap:6px}
+#collabRoot .ct-preview-paths {display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:4px 0 8px}
+#collabRoot .ct-preview-path-pill {display:inline-flex;align-items:center;padding:3px 9px;border-radius:999px;font-size:11.5px;border:1px solid var(--hui-border);background:var(--hui-soft);color:var(--hui-text);cursor:pointer}
+#collabRoot .ct-preview-path-pill:hover {border-color:var(--hui-accent);background:color-mix(in srgb,var(--hui-accent) 10%,var(--hui-surface))}
 #collabRoot .ct-preview-notice {margin:4px 0 8px}
 #collabRoot .ct-preview-frame {width:100%;height:560px;border:1px solid var(--hui-border);border-radius:8px;background:#fff}
 #collabRoot .ct-preview-error {padding:10px 12px;border-radius:8px;border:1px solid color-mix(in srgb,#d94646 45%,var(--hui-border));background:color-mix(in srgb,#d94646 8%,var(--hui-surface));font-size:12.5px}

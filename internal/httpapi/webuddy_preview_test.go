@@ -1213,3 +1213,180 @@ http.createServer((req,res)=>{ res.setHeader('Content-Type','application/json');
 		t.Fatalf("expected default QuickPaths to be [\"/\"], got %#v", qpDTO.QuickPaths)
 	}
 }
+
+func TestDetectPreviewQuickPaths_CleanRoutesVsStaticHTML(t *testing.T) {
+	t.Run("clean_route_server_index_returns_clean_paths", func(t *testing.T) {
+		repo := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(repo, "server"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(repo, "public"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for _, f := range []string{"exam.html", "login.html", "admin.html"} {
+			if err := os.WriteFile(filepath.Join(repo, "public", f), []byte("<html></html>"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		vnetServer := `
+const express = require('express');
+const app = express();
+app.get('/login', (req, res) => res.sendFile('login.html'));
+app.get('/exam', (req, res) => res.sendFile('exam.html'));
+app.get('/result', (req, res) => res.sendFile('result.html'));
+app.get('/admin', (req, res) => res.sendFile('admin.html'));
+`
+		if err := os.WriteFile(filepath.Join(repo, "server", "index.js"), []byte(vnetServer), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		got := detectPreviewQuickPaths(repo)
+		want := []string{"/", "/login", "/exam", "/result", "/admin"}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("expected clean quickPaths %#v, got %#v", want, got)
+		}
+	})
+
+	t.Run("express_static_only_wexam_164bf198_falls_through_to_html_paths", func(t *testing.T) {
+		repo := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(repo, "server"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(repo, "public"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for _, f := range []string{"exam.html", "login.html", "admin.html", "result.html"} {
+			if err := os.WriteFile(filepath.Join(repo, "public", f), []byte("<html></html>"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// Matches WExam origin/main 164bf198 server/index.js (express.static + ADMIN_HOST adminOnly array, NO /login or /exam clean routes).
+		wexamMainServer := `
+const express = require('express');
+const path = require('path');
+const app = express();
+const ADMIN_HOST = (process.env.ADMIN_HOST || '').toLowerCase();
+if (ADMIN_HOST) {
+  app.use((req, res, next) => {
+    const adminOnly = ['/admin.html', '/js/admin.js'];
+    if (!isAdminHost && adminOnly.includes(req.path)) return res.status(404).send('Not Found');
+    next();
+  });
+}
+app.use(express.static(path.join(__dirname, '..', 'public')));
+`
+		if err := os.WriteFile(filepath.Join(repo, "server", "index.js"), []byte(wexamMainServer), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		got := detectPreviewQuickPaths(repo)
+		want := []string{"/", "/admin.html", "/login.html"}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("expected static HTML quickPaths %#v, got %#v", want, got)
+		}
+	})
+}
+
+func TestPreviewRewriteDynamicLocationAssignments_B2b(t *testing.T) {
+	prefix := "/app-preview/_cand/cand-v1"
+
+	t.Run("ternary_login_redirect_public_login_html_95", func(t *testing.T) {
+		js := `async function doLogin() {
+  const data = await post('/api/login', {});
+  location.href = data.role === 'admin' ? '/admin.html' : '/';
+}`
+		got := rewriteJSRootNav(js, prefix)
+		wantLine := "location.href = (window.__wbPrevRw?window.__wbPrevRw(data.role === 'admin' ? '/admin.html' : '/'):(data.role === 'admin' ? '/admin.html' : '/'));"
+		if !strings.Contains(got, wantLine) {
+			t.Fatalf("expected ternary location.href rewrite %q, got:\n%s", wantLine, got)
+		}
+	})
+
+	t.Run("html_inline_onclick_preserved_through_ModifyResponse", func(t *testing.T) {
+		origMgr := defaultCandidatePreviewMgr
+		mgr := newCandidatePreviewManager()
+		mgr.maxActive = 1
+		mgr.rootDir = t.TempDir()
+		defaultCandidatePreviewMgr = mgr
+		t.Cleanup(func() { defaultCandidatePreviewMgr = origMgr })
+
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write([]byte(`<!doctype html><html><head><title>Login</title></head><body><button class="secondary" onclick="location.href='/'">返回大厅</button><script>
+async function doLogin(data) {
+  location.href = data.role === 'admin' ? '/admin.html' : '/';
+}
+</script></body></html>`))
+		}))
+		defer upstream.Close()
+
+		store, err := repo.OpenTest()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+		t.Setenv("AGENTFLOW_AUTH_REQUIRED", "0")
+		srv := New(store, engine.New(store, runtime.NewManager(filepath.Join(t.TempDir(), "workspaces"))), tracker.NewService(), "", "")
+
+		mgr.RegisterTestCandidateUpstream("cand-b2b", "proj-1", "topic-1", upstream.URL, false, []string{"/", "/login.html"})
+		reqLaunch := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/api/webuddy/preview/candidates/cand-b2b/launch", strings.NewReader(`{"projectId":"proj-1","entryPath":"/login.html"}`))
+		reqLaunch.Header.Set("Content-Type", "application/json")
+		wLaunch := httptest.NewRecorder()
+		srv.ServeHTTP(wLaunch, reqLaunch)
+		if wLaunch.Code != http.StatusOK {
+			t.Fatalf("launch failed: %d %s", wLaunch.Code, wLaunch.Body.String())
+		}
+		var launchDTO candidatePreviewStatusDTO
+		_ = json.Unmarshal(wLaunch.Body.Bytes(), &launchDTO)
+		reqAuth := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080"+launchDTO.AuthBootstrapURL, nil)
+		wAuth := httptest.NewRecorder()
+		srv.ServeHTTP(wAuth, reqAuth)
+		if wAuth.Code != http.StatusFound {
+			t.Fatalf("auth failed: %d", wAuth.Code)
+		}
+		sessPrefix := strings.TrimSuffix(wAuth.Header().Get("Location"), "/login.html")
+
+		reqPage := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080"+sessPrefix+"/login.html", nil)
+		wPage := httptest.NewRecorder()
+		srv.ServeHTTP(wPage, reqPage)
+		if wPage.Code != http.StatusOK {
+			t.Fatalf("GET /login.html failed: %d %s", wPage.Code, wPage.Body.String())
+		}
+		body := wPage.Body.String()
+		wantBtn := `<button class="secondary" onclick="location.href='` + sessPrefix + `/'">返回大厅</button>`
+		if !strings.Contains(body, wantBtn) {
+			t.Fatalf("expected inline onclick attribute statically rewritten and NOT wrapped/truncated (%q), got:\n%s", wantBtn, body)
+		}
+		wantScript := "location.href = (window.__wbPrevRw?window.__wbPrevRw(data.role === 'admin' ? '/admin.html' : '/'):(data.role === 'admin' ? '/admin.html' : '/'));"
+		if !strings.Contains(body, wantScript) {
+			t.Fatalf("expected <script> ternary location.href rewritten via __wbPrevRw, got:\n%s", body)
+		}
+	})
+
+	t.Run("non_global_property_rejection", func(t *testing.T) {
+		js := `obj.location = '/x'; foo.location.href = '/y'; mylocation = '/z';`
+		got := rewriteJSRootNav(js, prefix)
+		if got != js {
+			t.Fatalf("expected non-global property assignments untouched, got:\n%s", got)
+		}
+	})
+
+	t.Run("comparison_and_arrow_rejection", func(t *testing.T) {
+		js := `if (location.href === '/admin.html') {} if (window.location == '/login.html') {} const f = location => location;`
+		got := rewriteJSRootNav(js, prefix)
+		if got != js {
+			t.Fatalf("expected comparisons/arrow untouched, got:\n%s", got)
+		}
+	})
+
+	t.Run("idempotency", func(t *testing.T) {
+		already := `location.href = '/app-preview/_cand/cand-v1/admin.html';`
+		if got := rewriteJSRootNav(already, prefix); got != already {
+			t.Fatalf("expected already-prefixed assignment untouched, got:\n%s", got)
+		}
+		ternary := `location.href = data.role === 'admin' ? '/admin.html' : '/';`
+		once := rewriteJSRootNav(ternary, prefix)
+		twice := rewriteJSRootNav(once, prefix)
+		if once != twice {
+			t.Fatalf("expected idempotent rewrite:\nonce:  %s\ntwice: %s", once, twice)
+		}
+	})
+}

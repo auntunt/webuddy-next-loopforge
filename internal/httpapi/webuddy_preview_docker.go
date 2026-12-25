@@ -209,6 +209,48 @@ func resolveVerifiedLocalDockerImage(ctx context.Context, dockerBin, img string)
 	return "", fmt.Errorf("本机 Docker 未预置隔离预览镜像 %s（离线模式禁止拉取镜像）: %s", img, strings.TrimSpace(string(inspectOut)))
 }
 
+// ensureDockerNodeModulesMountpoint guarantees that <snapDir>/node_modules exists
+// as an empty read-only (0555) directory before `docker run` mounts /app:ro and
+// /app/node_modules:ro, avoiding runc EROFS mkdirat failures while failing closed
+// on any pre-existing non-empty directory, symlink, or regular file.
+func ensureDockerNodeModulesMountpoint(snapDir string) error {
+	absSnap, err := filepath.Abs(snapDir)
+	if err != nil {
+		return err
+	}
+	mp := filepath.Join(absSnap, "node_modules")
+	info, err := os.Lstat(mp)
+	if err != nil {
+		if os.IsNotExist(err) {
+			if mkErr := os.Mkdir(mp, 0o555); mkErr != nil {
+				return fmt.Errorf("创建 Docker 预览 node_modules 挂载点失败: %w", mkErr)
+			}
+			if chErr := os.Chmod(mp, 0o555); chErr != nil {
+				return fmt.Errorf("设置 Docker 预览 node_modules 挂载点权限失败: %w", chErr)
+			}
+			return nil
+		}
+		return fmt.Errorf("检查冻结快照 node_modules 挂载点失败: %w", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return errors.New("冻结快照内禁止包含 node_modules 符号链接")
+	}
+	if !info.IsDir() {
+		return errors.New("冻结快照内 node_modules 必须为空目录，禁止包含同名文件")
+	}
+	entries, err := os.ReadDir(mp)
+	if err != nil {
+		return fmt.Errorf("读取冻结快照 node_modules 目录失败: %w", err)
+	}
+	if len(entries) > 0 {
+		return errors.New("冻结快照内禁止包含非空 node_modules")
+	}
+	if err := os.Chmod(mp, 0o555); err != nil {
+		return fmt.Errorf("设置冻结快照 node_modules 空挂载点只读权限失败: %w", err)
+	}
+	return nil
+}
+
 func (m *candidatePreviewManager) startIsolatedDockerNodeProcess(ctx context.Context, inst *candidatePreviewInstance, pkgPath string) error {
 	dockerBin, err := exec.LookPath("docker")
 	if err != nil {
@@ -283,6 +325,11 @@ func (m *candidatePreviewManager) startIsolatedDockerNodeProcess(ctx context.Con
 	absData, err := filepath.Abs(inst.DataRootDir)
 	if err != nil {
 		return err
+	}
+	if nmMount != "" {
+		if err := ensureDockerNodeModulesMountpoint(absSnap); err != nil {
+			return err
+		}
 	}
 
 	containerName := makeDockerPreviewContainerName(inst.CandidateID)

@@ -176,19 +176,49 @@ func allocFreeLocalPort() (int, error) {
 	return addr.Port, nil
 }
 
+func serverIndexDefinesCleanWExamRoutes(serverIndexPath string) bool {
+	f, err := os.Open(serverIndexPath)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, 512*1024))
+	if err != nil || len(raw) == 0 {
+		return false
+	}
+	src := string(raw)
+	hasRoute := func(route string) bool {
+		return strings.Contains(src, "'"+route+"'") ||
+			strings.Contains(src, `"`+route+`"`) ||
+			strings.Contains(src, "`"+route+"`")
+	}
+	if hasRoute("/login") && hasRoute("/exam") {
+		return true
+	}
+	blocksHTML := (strings.Contains(src, "endsWith('.html')") ||
+		strings.Contains(src, `endsWith(".html")`) ||
+		strings.Contains(src, "\\.html")) &&
+		(strings.Contains(src, "404") || strings.Contains(src, "403") || strings.Contains(src, "redirect"))
+	return blocksHTML
+}
+
 func detectPreviewQuickPaths(repoPath string) []string {
 	paths := []string{"/"}
 	seen := map[string]bool{"/": true}
-	// Detect WExam clean routes (server/index.js blocks direct *.html access).
-	if info, err := os.Stat(filepath.Join(repoPath, "server", "index.js")); err == nil && !info.IsDir() {
+	// Detect WExam clean routes ONLY when server/index.js actually registers clean routes
+	// or explicitly blocks direct *.html access; static-only server/index.js falls through to *.html.
+	serverIndexPath := filepath.Join(repoPath, "server", "index.js")
+	if info, err := os.Stat(serverIndexPath); err == nil && !info.IsDir() {
 		if _, pErr := os.Stat(filepath.Join(repoPath, "public", "exam.html")); pErr == nil {
-			for _, u := range []string{"/login", "/exam", "/result", "/admin"} {
-				if !seen[u] {
-					seen[u] = true
-					paths = append(paths, u)
+			if serverIndexDefinesCleanWExamRoutes(serverIndexPath) {
+				for _, u := range []string{"/login", "/exam", "/result", "/admin"} {
+					if !seen[u] {
+						seen[u] = true
+						paths = append(paths, u)
+					}
 				}
+				return paths
 			}
-			return paths
 		}
 	}
 	candidates := []struct {
@@ -478,12 +508,13 @@ func (h *webuddyEnvHandlers) previewStop(c *gin.Context) {
 
 var htmlRootAttrRe = regexp.MustCompile(`(?i)(\b(?:href|src|action)\s*=\s*["'])(/(?:[^/"'][^"']*)?["'])`)
 var headOpenTagRe = regexp.MustCompile(`(?i)<head\b[^>]*>`)
-var jsRootNavRe = regexp.MustCompile("(\\b(?:window\\.)?location(?:\\.href\\s*=|\\s*=|\\.(?:replace|assign)\\s*\\()\\s*[\"'`])(/(?:[^/\"'`][^\"'`]*)?[\"'`])")
+var jsRootNavRe = regexp.MustCompile("((?:^|[^.\\w$])(?:(?:window|self|globalThis)\\.)?location(?:\\.href\\s*=|\\s*=|\\.(?:replace|assign)\\s*\\()\\s*[\"'`])(/(?:[^/\"'`][^\"'`]*)?[\"'`])")
 var jsFetchRootRe = regexp.MustCompile("((?:^|[^.\\w$])(?:window\\.)?fetch\\s*\\(\\s*[\"'`])(/(?:[^/\"'`][^\"'`]*)?[\"'`])")
 var jsXHROpenRootRe = regexp.MustCompile("(\\.open\\s*\\(\\s*[\"'`][A-Za-z]+[\"'`]\\s*,\\s*[\"'`])(/(?:[^/\"'`][^\"'`]*)?[\"'`])")
 var jsModuleFromRootRe = regexp.MustCompile(`(\b(?:import|export)\b[^;\n]*?\bfrom\s*["'])(/(?:[^/"'][^"']*)?["'])`)
 var jsDynamicImportRootRe = regexp.MustCompile("((?:^|[^.\\w$])import\\s*\\(\\s*[\"'`])(/(?:[^/\"'`][^\"'`]*)?[\"'`])")
 var jsSideEffectImportRootRe = regexp.MustCompile("((?:^|[;\\n\\r{}])\\s*import\\s*[\"'`])(/(?:[^/\"'`][^\"'`]*)?[\"'`])")
+var htmlScriptBlockRe = regexp.MustCompile(`(?i)(<script\b[^>]*>)([\s\S]*?)(</script>)`)
 
 func rewriteRootMatch(re *regexp.Regexp, src, prefix string) string {
 	return re.ReplaceAllStringFunc(src, func(m string) string {
@@ -498,18 +529,245 @@ func rewriteRootMatch(re *regexp.Regexp, src, prefix string) string {
 	})
 }
 
-func rewriteJSRootNav(src, prefix string) string {
+func rewriteJSRootNavStatic(src, prefix string) string {
 	out := rewriteRootMatch(jsRootNavRe, src, prefix)
 	out = rewriteRootMatch(jsFetchRootRe, out, prefix)
 	out = rewriteRootMatch(jsXHROpenRootRe, out, prefix)
 	out = rewriteRootMatch(jsModuleFromRootRe, out, prefix)
 	out = rewriteRootMatch(jsDynamicImportRootRe, out, prefix)
-	out = rewriteRootMatch(jsSideEffectImportRootRe, out, prefix)
-	return rewriteDynamicLocationCalls(out, prefix)
+	return rewriteRootMatch(jsSideEffectImportRootRe, out, prefix)
+}
+
+func rewriteJSRootNav(src, prefix string) string {
+	out := rewriteJSRootNavStatic(src, prefix)
+	out = rewriteDynamicLocationCalls(out, prefix)
+	return rewriteDynamicLocationAssignments(out, prefix)
+}
+
+func rewriteJSRootNavHTML(htmlStr, prefix string) string {
+	out := rewriteJSRootNavStatic(htmlStr, prefix)
+	return htmlScriptBlockRe.ReplaceAllStringFunc(out, func(m string) string {
+		sub := htmlScriptBlockRe.FindStringSubmatch(m)
+		if len(sub) != 4 || strings.TrimSpace(sub[2]) == "" {
+			return m
+		}
+		body := rewriteDynamicLocationCalls(sub[2], prefix)
+		body = rewriteDynamicLocationAssignments(body, prefix)
+		return sub[1] + body + sub[3]
+	})
 }
 
 func isJSIdentChar(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$'
+}
+
+func isSinglePrefixedJSLiteral(s, prefix string) bool {
+	if len(s) < 2 {
+		return false
+	}
+	q := s[0]
+	if (q != '\'' && q != '"' && q != '`') || s[len(s)-1] != q {
+		return false
+	}
+	for k := 1; k < len(s)-1; k++ {
+		if s[k] == '\\' {
+			k++
+			if k >= len(s)-1 {
+				return false
+			}
+			continue
+		}
+		if s[k] == q {
+			return false
+		}
+	}
+	return strings.HasPrefix(s[1:len(s)-1], prefix)
+}
+
+func matchLocationAssignment(src string, i int) (int, bool) {
+	if i > 0 && (isJSIdentChar(src[i-1]) || src[i-1] == '.') {
+		return 0, false
+	}
+	p := i
+	for _, obj := range []string{"window.", "self.", "globalThis."} {
+		if strings.HasPrefix(src[p:], obj) {
+			p += len(obj)
+			break
+		}
+	}
+	if !strings.HasPrefix(src[p:], "location") {
+		return 0, false
+	}
+	p += len("location")
+	if strings.HasPrefix(src[p:], ".href") {
+		p += len(".href")
+	}
+	for p < len(src) && (src[p] == ' ' || src[p] == '\t' || src[p] == '\r' || src[p] == '\n') {
+		p++
+	}
+	if p >= len(src) || src[p] != '=' {
+		return 0, false
+	}
+	if p > 0 && (src[p-1] == '!' || src[p-1] == '<' || src[p-1] == '>' || src[p-1] == '=') {
+		return 0, false
+	}
+	if p+1 < len(src) && (src[p+1] == '=' || src[p+1] == '>') {
+		return 0, false
+	}
+	return p, true
+}
+
+// rewriteDynamicLocationAssignments wraps dynamic RHS expressions assigned to
+// standalone (window|self|globalThis.)?location(.href)? = expr via window.__wbPrevRw
+// so runtime redirects (including ternaries like data.role === 'admin' ? '/admin.html' : '/')
+// stay inside the isolated preview prefix without mutating object properties or comparisons.
+func rewriteDynamicLocationAssignments(src, prefix string) string {
+	var b strings.Builder
+	b.Grow(len(src))
+	i := 0
+	for i < len(src) {
+		ch := src[i]
+		if ch == '/' && i+1 < len(src) && src[i+1] == '/' {
+			start := i
+			i += 2
+			for i < len(src) && src[i] != '\n' && src[i] != '\r' {
+				i++
+			}
+			b.WriteString(src[start:i])
+			continue
+		}
+		if ch == '/' && i+1 < len(src) && src[i+1] == '*' {
+			start := i
+			i += 2
+			for i+1 < len(src) && !(src[i] == '*' && src[i+1] == '/') {
+				i++
+			}
+			if i+1 < len(src) {
+				i += 2
+			} else {
+				i = len(src)
+			}
+			b.WriteString(src[start:i])
+			continue
+		}
+		if ch == '\'' || ch == '"' || ch == '`' {
+			start := i
+			q := ch
+			i++
+			for i < len(src) {
+				if src[i] == '\\' && i+1 < len(src) {
+					i += 2
+					continue
+				}
+				if src[i] == q {
+					i++
+					break
+				}
+				i++
+			}
+			b.WriteString(src[start:i])
+			continue
+		}
+		eqIdx, ok := matchLocationAssignment(src, i)
+		if !ok {
+			b.WriteByte(ch)
+			i++
+			continue
+		}
+		rhsStart := eqIdx + 1
+		j := rhsStart
+		parenDepth, bracketDepth, braceDepth := 0, 0, 0
+		var quote byte
+		for j < len(src) {
+			c := src[j]
+			if quote != 0 {
+				if c == '\\' && j+1 < len(src) {
+					j += 2
+					continue
+				}
+				if c == quote {
+					quote = 0
+				}
+				j++
+				continue
+			}
+			if c == '/' && j+1 < len(src) {
+				if src[j+1] == '/' {
+					if parenDepth == 0 && bracketDepth == 0 && braceDepth == 0 {
+						break
+					}
+					j += 2
+					for j < len(src) && src[j] != '\n' && src[j] != '\r' {
+						j++
+					}
+					continue
+				}
+				if src[j+1] == '*' {
+					j += 2
+					for j+1 < len(src) && !(src[j] == '*' && src[j+1] == '/') {
+						j++
+					}
+					if j+1 < len(src) {
+						j += 2
+					} else {
+						j = len(src)
+					}
+					continue
+				}
+			}
+			switch c {
+			case '\'', '"', '`':
+				quote = c
+			case '(':
+				parenDepth++
+			case ')':
+				if parenDepth > 0 {
+					parenDepth--
+				}
+			case '[':
+				bracketDepth++
+			case ']':
+				if bracketDepth > 0 {
+					bracketDepth--
+				}
+			case '{':
+				braceDepth++
+			case '}':
+				if braceDepth > 0 {
+					braceDepth--
+				} else if parenDepth == 0 && bracketDepth == 0 {
+					goto rhsEnd
+				}
+			case ';', '\n', '\r':
+				if parenDepth == 0 && bracketDepth == 0 && braceDepth == 0 {
+					goto rhsEnd
+				}
+			}
+			j++
+		}
+	rhsEnd:
+		rawRHS := src[rhsStart:j]
+		rhsTrimmed := strings.TrimSpace(rawRHS)
+		if quote != 0 || parenDepth != 0 || bracketDepth != 0 || braceDepth != 0 ||
+			rhsTrimmed == "" || strings.Contains(rhsTrimmed, "__wbPrevRw") || isSinglePrefixedJSLiteral(rhsTrimmed, prefix) {
+			b.WriteString(src[i:j])
+			i = j
+			continue
+		}
+		trimmedStart := strings.Index(rawRHS, rhsTrimmed)
+		leadWS := rawRHS[:trimmedStart]
+		trailWS := rawRHS[trimmedStart+len(rhsTrimmed):]
+		b.WriteString(src[i:rhsStart])
+		b.WriteString(leadWS)
+		b.WriteString("(window.__wbPrevRw?window.__wbPrevRw(")
+		b.WriteString(rhsTrimmed)
+		b.WriteString("):(")
+		b.WriteString(rhsTrimmed)
+		b.WriteString("))")
+		b.WriteString(trailWS)
+		i = j
+	}
+	return b.String()
 }
 
 // rewriteDynamicLocationCalls rewrites dynamic expressions passed to
@@ -707,7 +965,7 @@ func (h *webuddyEnvHandlers) previewProxy(c *gin.Context) {
 				return sub[1] + prefix + sub[2]
 			})
 			// Also rewrite inline JS root-relative location redirects (e.g. location.href = '/login.html')
-			htmlStr = rewriteJSRootNav(htmlStr, prefix)
+			htmlStr = rewriteJSRootNavHTML(htmlStr, prefix)
 			// Inject fetch/XHR/history prefix shim so SPA /api/, /auth/, /files/ calls route through /app-preview/<pid>
 			shim := fmt.Sprintf(`<script>(function(){var P=%q;function rw(u){return(typeof u==='string'&&u.startsWith('/')&&!u.startsWith('//')&&!u.startsWith(P+'/')&&u!==P)?P+u:u;}window.__wbPrevRw=rw;var f=window.fetch;if(f){window.fetch=function(u,o){return f.call(this,rw(u),o);};}if(window.XMLHttpRequest){var xo=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){var a=Array.prototype.slice.call(arguments);a[1]=rw(u);return xo.apply(this,a);};}if(window.history){['pushState','replaceState'].forEach(function(k){var orig=history[k];if(orig){history[k]=function(s,t,u){return orig.call(this,s,t,u!=null?rw(String(u)):u);};}});}})();</script>`, prefix)
 			lower := strings.ToLower(htmlStr)
@@ -2609,7 +2867,7 @@ func (h *webuddyEnvHandlers) proxyCandidateRequest(
 			}
 			htmlStr := string(bodyBytes)
 			htmlStr = rewriteRootMatch(htmlRootAttrRe, htmlStr, prefix)
-			htmlStr = rewriteJSRootNav(htmlStr, prefix)
+			htmlStr = rewriteJSRootNavHTML(htmlStr, prefix)
 			shim := buildCandidatePreviewShim(inst.CandidateID, prefix, sess.SessionID)
 			if locIdx := headOpenTagRe.FindStringIndex(htmlStr); locIdx != nil {
 				htmlStr = htmlStr[:locIdx[1]] + shim + htmlStr[locIdx[1]:]
