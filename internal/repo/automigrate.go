@@ -100,12 +100,23 @@ func widenMySQLTextColumns(db *gorm.DB) error {
 			}
 		}
 	}
+	var ruleIDMaxLen int64
+	if err := db.Raw(
+		`SELECT COALESCE(CHARACTER_MAXIMUM_LENGTH, 0) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'rules' AND COLUMN_NAME = 'id' LIMIT 1`,
+	).Scan(&ruleIDMaxLen).Error; err == nil && ruleIDMaxLen > 0 && ruleIDMaxLen < 128 {
+		if err := db.Exec("ALTER TABLE `rules` MODIFY COLUMN `id` VARCHAR(128) NOT NULL").Error; err != nil {
+			return fmt.Errorf("widen rules.id to VARCHAR(128): %w", err)
+		}
+	}
 	return nil
 }
 
 func needsUTF8MB4Table(model any) bool {
 	switch model.(type) {
-	case domain.BotInteraction, runArtifactRow, collabTopicRow, collabSourceRow, collabSourceBindingRow, collabCreateRequestRow, collabPrivateNoteRow, collabEntryRow, collabDispatchRunRow, collabInterventionRow, collabDeviceRow, collabCommandRow, feishuEventReceiptRow:
+	case domain.BotInteraction, runArtifactRow, collabTopicRow, collabSourceRow, collabSourceBindingRow, collabCreateRequestRow, collabPrivateNoteRow, collabEntryRow, collabDispatchRunRow, collabInterventionRow, collabDeviceRow, collabCommandRow, feishuEventReceiptRow,
+		workItemRow, workItemCandidateRow, workItemEntryRow, workItemReviewRow, workItemSignoffRow, workItemConfirmChallengeRow, workItemCandidateEvidenceRow, workItemSmartEntryRequestRow, tasteAtomRow,
+		cloudCompanionDeviceRow, cloudTokenUsageEventRow, cloudSharedKeyRow,
+		projectWorkspaceSpecRow, workCheckpointRow:
 		return true
 	}
 	return false

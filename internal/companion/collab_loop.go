@@ -5,14 +5,13 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
 	"maps"
-	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -159,49 +158,31 @@ func (l *CollabLoops) verifyExecutionAuthority(ctx context.Context, s CollabLoop
 	}
 	checkCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
-	detail, err := l.svc.API().GetCollabTopic(checkCtx, s.TopicID)
+	detail, err := l.svc.API().GetWorkItem(checkCtx, s.TopicID)
 	if err != nil {
 		var httpErr *HTTPStatusError
 		if errors.As(err, &httpErr) && (httpErr.StatusCode == 403 || httpErr.StatusCode == 404) {
-			return authorityRevoked, "议题不存在或当前设备已无执行权限，停止本机续跑"
+			return authorityRevoked, "工作项不存在或当前设备已无执行权限，停止本机续跑"
 		}
 		return authorityRetryLater, err.Error()
 	}
-	if detail.Topic.Status == "resolved" {
-		return authorityRevoked, "议题已完成，停止本机续跑"
+	wi := detail.WorkItem
+	if wi.Status == domain.WorkItemStatusCompleted || wi.Status == domain.WorkItemStatusArchived {
+		return authorityRevoked, "工作项已完成，停止本机续跑"
 	}
-	if wantRepo := strings.TrimSpace(detail.Topic.RepositoryID); wantRepo != "" && strings.TrimSpace(s.RepositoryID) != "" && wantRepo != strings.TrimSpace(s.RepositoryID) {
-		return authorityRevoked, fmt.Sprintf("议题目标仓库已变更为 %s（当前本机工作区属于 %s），停止在旧仓库续跑", wantRepo, s.RepositoryID)
+	if strings.EqualFold(strings.TrimSpace(wi.DeliveryStage), "stopping_old_device") || strings.EqualFold(strings.TrimSpace(wi.DeliveryStage), "stop_unconfirmed") {
+		return authorityRetryLater, "正在等待旧设备停止确认，暂缓本机续跑"
 	}
-	if wantBranch := normalizeGitBranchName(detail.Topic.BaseBranch); wantBranch != "" && normalizeGitBranchName(s.ExpectedBranch) != "" && wantBranch != normalizeGitBranchName(s.ExpectedBranch) {
+	if wantRepo := strings.TrimSpace(wi.RepositoryID); wantRepo != "" && strings.TrimSpace(s.RepositoryID) != "" && wantRepo != strings.TrimSpace(s.RepositoryID) {
+		return authorityRevoked, fmt.Sprintf("工作项目标仓库已变更为 %s（当前本机工作区属于 %s），停止在旧仓库续跑", wantRepo, s.RepositoryID)
+	}
+	if wantBranch := normalizeGitBranchName(wi.BaseBranch); wantBranch != "" && normalizeGitBranchName(s.ExpectedBranch) != "" && wantBranch != normalizeGitBranchName(s.ExpectedBranch) {
 		if !l.isVerifiedTakeoverLoopForBranch(s, wantBranch) {
-			return authorityRevoked, fmt.Sprintf("议题目标分支已变更为 %s（当前本机工作区属于 %s），停止在旧分支续跑", wantBranch, s.ExpectedBranch)
+			return authorityRevoked, fmt.Sprintf("工作项目标分支已变更为 %s（当前本机工作区属于 %s），停止在旧分支续跑", wantBranch, s.ExpectedBranch)
 		}
 	}
-	if detail.Topic.ExecutorDeviceID != "" && myDev != "" && detail.Topic.ExecutorDeviceID != myDev {
-		return authorityRevoked, "任务已转交给其他执行设备，停止本机续跑"
-	}
-	if s.Round > 0 && detail.Topic.ActiveRound > s.Round {
+	if s.Round > 0 && wi.ActiveRound > s.Round {
 		return authorityRevoked, "任务已进入更新轮次，停止本机续跑"
-	}
-	if detail.LatestRun != nil {
-		if detail.LatestRun.TargetDevice != "" && myDev != "" && detail.LatestRun.TargetDevice != myDev {
-			return authorityRevoked, "最新执行轮次已分配给其他设备，停止本机续跑"
-		}
-		if detail.LatestRun.Status == "stopping_old_device" || detail.LatestRun.Status == "stop_unconfirmed" {
-			return authorityRetryLater, "服务端正在等待原设备确认停止，暂不启动本机执行"
-		}
-		if s.Round > 0 && detail.LatestRun.Round == s.Round && (detail.LatestRun.Status == "done" || detail.LatestRun.Status == "cancelled" || detail.LatestRun.Status == "failed") {
-			return authorityRevoked, "当前轮次在服务端已结束，停止本机续跑"
-		}
-	}
-	for _, cm := range detail.Commands {
-		if cm.ID == s.CommandID && cm.Status == "awaiting_stop" {
-			return authorityRetryLater, "对应派发指令正在等待原设备停止确认，暂不启动"
-		}
-		if cm.ID == s.CommandID && (cm.Status == "superseded" || cm.Status == "cancelled") {
-			return authorityRevoked, "对应派发指令已被替代或取消，停止本机续跑"
-		}
 	}
 	return authorityAllow, ""
 }
@@ -2538,8 +2519,7 @@ func (l *CollabLoops) dispatch(ctx context.Context, s CollabLoopState) {
 		}
 		deviceName = name
 	}
-	data := map[string]any{
-		"topicId":          s.TopicID,
+	metaBytes, _ := json.Marshal(map[string]any{
 		"requestId":        fmt.Sprintf("%s-%d", s.LeaseID, s.Attempt),
 		"instanceId":       s.ID,
 		"leaseId":          s.LeaseID,
@@ -2550,16 +2530,15 @@ func (l *CollabLoops) dispatch(ctx context.Context, s CollabLoopState) {
 		"builderModel":     s.Tool,
 		"contextVersion":   s.ContextVersion,
 		"status":           "running",
-		"verdict":          "running",
-	}
+	})
 	api := l.svc.API()
-	err := api.postJSON(ctx, "/api/collab/rstack-dispatch", data, nil)
-	var status *HTTPStatusError
-	if errors.As(err, &status) && status.StatusCode == 404 {
-		_, err = api.RecordCollabDispatchRun(ctx, data)
-	}
+	_, err := api.CreateWorkItemEntry(ctx, s.TopicID, map[string]any{
+		"kind":         domain.WorkItemEntryKindHandoff,
+		"bodyMarkdown": fmt.Sprintf("本机执行器 %s (%s) 已开始第 %d 轮执行", firstNonEmptyStr(deviceName, deviceID), s.Tool, max(1, s.Round)),
+		"metaJson":     string(metaBytes),
+	})
 	if err != nil {
-		log.Printf("collab loop %s dispatch: %v", s.ID, err)
+		log.Printf("work-item loop %s dispatch: %v", s.ID, err)
 	}
 }
 
@@ -2571,11 +2550,11 @@ func (l *CollabLoops) enqueueStatusEvent(ctx context.Context, s CollabLoopState,
 	if s.DeviceID != "" {
 		devID = s.DeviceID
 	}
-	summary := ""
+	summary := fmt.Sprintf("第 %d 轮状态变更：%s", max(s.Round, 1), status)
 	if status == "cancelled" {
 		summary = fmt.Sprintf("已在设备 %s 取消第 %d 轮任务；如需继续请重新开始。", firstNonEmptyStr(devName, devID, "本机"), max(s.Round, 1))
 	}
-	payload, _ := json.Marshal(map[string]any{
+	metaBytes, _ := json.Marshal(map[string]any{
 		"eventId":        eventID,
 		"kind":           "status",
 		"deviceId":       devID,
@@ -2588,14 +2567,18 @@ func (l *CollabLoops) enqueueStatusEvent(ctx context.Context, s CollabLoopState,
 		"source":         "loop",
 		"status":         status,
 		"reason":         s.WaitReason,
-		"summary":        summary,
 		"contextVersion": s.ContextVersion,
 		"error":          s.LastError,
+	})
+	payload, _ := json.Marshal(map[string]any{
+		"kind":         domain.WorkItemEntryKindHandoff,
+		"bodyMarkdown": summary,
+		"metaJson":     string(metaBytes),
 	})
 	_ = l.svc.Outbox.Enqueue(OutboxEvent{
 		ID:       eventID,
 		TopicID:  s.TopicID,
-		Endpoint: collabAPIPath(s.TopicID) + "/loop-events",
+		Endpoint: workItemsAPIPath(s.TopicID) + "/entries",
 		Payload:  payload,
 	})
 	l.svc.Outbox.Flush(ctx)
@@ -2607,35 +2590,30 @@ func (l *CollabLoops) report(ctx context.Context, s CollabLoopState, lease strin
 	if lease == "" {
 		lease = s.LeaseID
 	}
-	e := domain.CollabEntry{
-		Kind:         "ai_session",
-		AuthorKind:   "ai",
-		AgentName:    s.Tool,
-		Summary:      fmt.Sprintf("第 %d 轮（第 %d 次尝试）验证通过", max(1, s.Round), max(1, s.Attempt)),
-		BodyMarkdown: "验证已通过，详细证据已同步至交付单。",
-	}
+	entryKind := domain.WorkItemEntryKindHandoff
+	entryStance := ""
+	summary := fmt.Sprintf("第 %d 轮（第 %d 次尝试）验证通过", max(1, s.Round), max(1, s.Attempt))
+	bodyMarkdown := "验证已通过，详细证据已同步至交付单。"
 	if s.VerifyCmd == "" && strings.TrimSpace(s.LastEvidence) != "" {
-		e.BodyMarkdown = CleanTerminalText([]byte(s.LastEvidence))
+		bodyMarkdown = CleanTerminalText([]byte(s.LastEvidence))
 	}
 	if s.Status == "env_blocked" {
-		e.Kind = "orchestrator_note"
-		e.AuthorKind = "system"
-		e.Summary = firstNonEmptyStr(s.LastError, "执行环境受阻，待设备负责人检查后继续")
-		e.BodyMarkdown = e.Summary
+		entryKind = domain.WorkItemEntryKindAudit
+		summary = firstNonEmptyStr(s.LastError, "执行环境受阻，待设备负责人检查后继续")
+		bodyMarkdown = summary
 		if strings.TrimSpace(s.DiagnosticSnippet) != "" {
-			e.BodyMarkdown += "\n\n```\n" + s.DiagnosticSnippet + "\n```"
+			bodyMarkdown += "\n\n```\n" + s.DiagnosticSnippet + "\n```"
 		}
 	} else if s.LastError != "" {
-		e.Kind = "orchestrator_note"
-		e.AuthorKind = "system"
-		e.Summary = fmt.Sprintf("第 %d 轮（第 %d 次尝试）执行未通过", max(1, s.Round), max(1, s.Attempt))
-		e.BodyMarkdown = firstNonEmptyStr(clipDiagnosticSnippet(s.LastError), e.Summary)
+		entryKind = domain.WorkItemEntryKindAudit
+		summary = fmt.Sprintf("第 %d 轮（第 %d 次尝试）执行未通过", max(1, s.Round), max(1, s.Attempt))
+		bodyMarkdown = firstNonEmptyStr(clipDiagnosticSnippet(s.LastError), summary)
 	}
 	if s.HumanQuestion != "" {
-		e.Kind = "comment"
-		e.Stance = "question"
-		e.Summary = s.HumanQuestion
-		e.BodyMarkdown = s.HumanQuestion
+		entryKind = domain.WorkItemEntryKindQuestion
+		entryStance = "question"
+		summary = s.HumanQuestion
+		bodyMarkdown = s.HumanQuestion
 	}
 	if l.svc != nil && l.svc.Outbox != nil && (s.HumanQuestion != "" || s.Status == "failed" || s.Status == "env_blocked") {
 		devID, devName := l.svc.DeviceIdentity()
@@ -2659,29 +2637,27 @@ func (l *CollabLoops) report(ctx context.Context, s CollabLoopState, lease strin
 				qid = fmt.Sprintf("q_%s_%s_%d", s.ID, leaseKey, s.Attempt)
 			}
 		}
-		evBody := map[string]any{
-			"eventId":        eventID,
-			"kind":           kind,
-			"stance":         e.Stance,
-			"deviceId":       devID,
-			"deviceName":     devName,
-			"runId":          s.ID,
-			"leaseId":        lease,
-			"round":          s.Round,
-			"attempt":        s.Attempt,
-			"tool":           s.Tool,
-			"source":         "loop",
-			"status":         s.Status,
-			"executionStage": s.ExecutionStage,
-			"failureKind":    s.FailureKind,
-			"errorClass":     s.ErrorClass,
-			"diagnostic":     s.DiagnosticSnippet,
+		metaBytes, _ := json.Marshal(map[string]any{
+			"eventId":             eventID,
+			"kind":                kind,
+			"deviceId":            devID,
+			"deviceName":          devName,
+			"runId":               s.ID,
+			"leaseId":             lease,
+			"round":               s.Round,
+			"attempt":             s.Attempt,
+			"tool":                s.Tool,
+			"source":              "loop",
+			"status":              s.Status,
+			"executionStage":      s.ExecutionStage,
+			"failureKind":         s.FailureKind,
+			"errorClass":          s.ErrorClass,
+			"diagnostic":          s.DiagnosticSnippet,
 			"modelInvoked":        s.ModelInvoked,
 			"contextVersion":      func() int { if s.WaitReason == "auto_review_ambiguous" && s.PausedContextVersion > 0 { return s.PausedContextVersion }; return s.ContextVersion }(),
 			"decisionRevision":    func() int { if s.WaitReason == "auto_review_ambiguous" && s.PausedHasDecisionRevision { return s.PausedDecisionRevision }; return s.DecisionRevision }(),
 			"hasDecisionRevision": s.HasDecisionRevision || (s.WaitReason == "auto_review_ambiguous" && s.PausedHasDecisionRevision),
-			"summary":             e.Summary,
-			"detail":              e.BodyMarkdown,
+			"summary":             summary,
 			"error":               s.LastError,
 			"reason":              s.WaitReason,
 			"workspaceDigest":     s.PausedWorkspaceDigest,
@@ -2689,16 +2665,18 @@ func (l *CollabLoops) report(ctx context.Context, s CollabLoopState, lease strin
 			"changedFiles":        s.PausedChangedFiles,
 			"questionId":          qid,
 			"question":            s.HumanQuestion,
-		}
-		raw, _ := json.Marshal(evBody)
-		fb, _ := json.Marshal(e)
+		})
+		raw, _ := json.Marshal(map[string]any{
+			"kind":         entryKind,
+			"stance":       entryStance,
+			"bodyMarkdown": bodyMarkdown,
+			"metaJson":     string(metaBytes),
+		})
 		_ = l.svc.Outbox.Enqueue(OutboxEvent{
-			ID:           eventID,
-			TopicID:      s.TopicID,
-			Endpoint:     collabAPIPath(s.TopicID) + "/loop-events",
-			Payload:      raw,
-			FallbackPath: collabAPIPath(s.TopicID) + "/entries",
-			FallbackBody: fb,
+			ID:       eventID,
+			TopicID:  s.TopicID,
+			Endpoint: workItemsAPIPath(s.TopicID) + "/entries",
+			Payload:  raw,
 		})
 		l.svc.Outbox.Flush(ctx)
 		return
@@ -2706,8 +2684,13 @@ func (l *CollabLoops) report(ctx context.Context, s CollabLoopState, lease strin
 	if s.Status == "queued" {
 		return
 	}
-	if _, err := l.svc.API().CreateCollabEntry(ctx, s.TopicID, e); err != nil {
-		log.Printf("collab loop %s receipt: %v", s.ID, err)
+	if _, err := l.svc.API().CreateWorkItemEntry(ctx, s.TopicID, map[string]any{
+		"kind":         entryKind,
+		"stance":       entryStance,
+		"bodyMarkdown": bodyMarkdown,
+		"metaJson":     fmt.Sprintf(`{"runId":%q,"round":%d,"attempt":%d,"tool":%q,"summary":%q}`, s.ID, s.Round, s.Attempt, s.Tool, summary),
+	}); err != nil {
+		log.Printf("work-item loop %s receipt: %v", s.ID, err)
 	}
 }
 
@@ -3027,18 +3010,19 @@ func (l *CollabLoops) prepareReceipt(ctx context.Context, s CollabLoopState, fil
 			"checks":                        []domain.DeliveryCheck{{Name: check, Status: "passed"}},
 			"appliedRules":                  appliedRules,
 		}
-		raw, _ := json.Marshal(evBody)
-		oMeta, _ := json.Marshal(prep.outcome)
-		fb, _ := json.Marshal(domain.CollabEntry{Kind: "fix_receipt", AuthorKind: "ai", AgentName: s.Tool, CommitSHA: commitRef, Summary: summary, BodyMarkdown: strings.TrimSpace(detail), MetaJSON: string(oMeta)})
+		raw, _ := json.Marshal(map[string]any{
+			"kind":         domain.WorkItemEntryKindHandoff,
+			"stance":       func() string { if s.HumanQuestion != "" { return "question" }; return "" }(),
+			"bodyMarkdown": strings.TrimSpace(detail),
+			"metaJson":     string(func() []byte { b, _ := json.Marshal(evBody); return b }()),
+		})
 		prep.commitRef = commitRef
 		prep.hasOutbox = true
 		prep.outboxEvent = OutboxEvent{
-			ID:           eventID,
-			TopicID:      s.TopicID,
-			Endpoint:     collabAPIPath(s.TopicID) + "/loop-events",
-			Payload:      raw,
-			FallbackPath: collabAPIPath(s.TopicID) + "/entries",
-			FallbackBody: fb,
+			ID:       eventID,
+			TopicID:  s.TopicID,
+			Endpoint: workItemsAPIPath(s.TopicID) + "/entries",
+			Payload:  raw,
 		}
 		return prep, nil
 	}
@@ -3394,44 +3378,15 @@ func (l *CollabLoops) buildUploadedArtifactsReportWithPin(ctx context.Context, s
 		}
 	}
 
-	// Stage 2: upload ONLY the already-verified in-memory bytes (never re-read mutable disk).
+	// Stage 2: expose already-verified artifacts via local WorkItem artifact preview endpoint
+	// (no retired /sources uploads; immutable candidate snapshots handle remote persistence).
+	_ = leaseTag
 	for _, st := range staged {
-		upCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-		src, upErr := l.svc.API().UploadCollabSourceJSON(upCtx, s.TopicID, map[string]any{
-			"fileName":      st.attachName,
-			"contentBase64": base64.StdEncoding.EncodeToString(st.data),
-			"caption":       "artifact:" + st.normRel + ":" + leaseTag,
-			"uploadedBy":    s.Tool,
-		})
-		cancel()
-		if upErr != nil {
-			var httpErr *HTTPStatusError
-			if errors.As(upErr, &httpErr) && httpErr.StatusCode == http.StatusConflict {
-				pathHash := sha256.Sum256([]byte(st.normRel + "|" + st.attachName))
-				retryName := fmt.Sprintf("r%d-%s-%x-%s", max(1, s.Round), leaseTag, pathHash[:4], st.base)
-				usedAttachNames[retryName] = true
-				upCtx2, cancel2 := context.WithTimeout(ctx, 8*time.Second)
-				src, upErr = l.svc.API().UploadCollabSourceJSON(upCtx2, s.TopicID, map[string]any{
-					"fileName":      retryName,
-					"contentBase64": base64.StdEncoding.EncodeToString(st.data),
-					"caption":       "artifact:" + st.normRel + ":" + leaseTag,
-					"uploadedBy":    s.Tool,
-				})
-				cancel2()
-			}
-		}
-		if upErr == nil && strings.TrimSpace(src.DownloadURL) != "" {
-			artifacts[st.artIndex].URL = strings.TrimSpace(src.DownloadURL)
-		} else {
-			omittedPaths = append(omittedPaths, st.normRel)
-		}
+		artifacts[st.artIndex].URL = "/api/v1/work-items/" + url.PathEscape(s.TopicID) + "/artifact-preview?path=" + url.QueryEscape(st.normRel)
 	}
 
 	omittedUploadCount := len(omittedPaths)
 	patchUploaded := false
-	// When any changed file exceeded individual upload limits (count or size budget), upload the
-	// verified unified patch. If a runtime upload failure caused new omittedPaths after staging,
-	// build the verified patch now (still pinned if pin != nil).
 	if canUpload && omittedUploadCount > 0 && s.WorkspacePath != "" {
 		if len(stagedPatchBytes) == 0 {
 			patchBytes, verified := buildVerifiedUnifiedDeliveryPatchWithPin(ctx, s.WorkspacePath, baseHead, files, maxPatchBytes, pin)
@@ -3443,25 +3398,13 @@ func (l *CollabLoops) buildUploadedArtifactsReportWithPin(ctx context.Context, s
 			}
 		}
 		if len(stagedPatchBytes) > 0 {
-			patchName := fmt.Sprintf("r%d-%s-changes.patch", max(1, s.Round), leaseTag)
-			upCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			src, upErr := l.svc.API().UploadCollabSourceJSON(upCtx, s.TopicID, map[string]any{
-				"fileName":      patchName,
-				"contentBase64": base64.StdEncoding.EncodeToString(stagedPatchBytes),
-				"caption":       "artifact-bundle:changes.patch:" + leaseTag,
-				"uploadedBy":    s.Tool,
+			patchUploaded = true
+			artifacts = append(artifacts, domain.DeliveryArtifact{
+				Path:      "changes.patch",
+				Change:    "patch",
+				Evidence:  fmt.Sprintf("完整变更补丁（已通过干净基线校验，涵盖全部 %d 项改动，含超限未单独预览的 %d 个文件）", len(files), omittedUploadCount),
+				SizeBytes: int64(len(stagedPatchBytes)),
 			})
-			cancel()
-			if upErr == nil && strings.TrimSpace(src.DownloadURL) != "" {
-				patchUploaded = true
-				artifacts = append(artifacts, domain.DeliveryArtifact{
-					Path:      "changes.patch",
-					Change:    "patch",
-					Evidence:  fmt.Sprintf("完整变更补丁（已通过干净基线校验，涵盖全部 %d 项改动，含超限未单独上传的 %d 个文件）", len(files), omittedUploadCount),
-					URL:       strings.TrimSpace(src.DownloadURL),
-					SizeBytes: int64(len(stagedPatchBytes)),
-				})
-			}
 		}
 	}
 

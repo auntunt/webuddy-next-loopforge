@@ -26,22 +26,22 @@ func TestRetestBe6d292VerifyExecutionAuthorityWaitsForStopConfirmation(t *testin
 	}{
 		{
 			name: "stopping_old_device",
-			body: `{"topic":{"id":"t1","status":"active","executorDeviceId":"dev_a","activeRound":2},"latestRun":{"id":"r2","round":2,"targetDevice":"dev_a","status":"stopping_old_device"},"commands":[{"id":"cmd_2","status":"awaiting_stop"}]}`,
+			body: `{"workItem":{"id":"t1","status":"active","deliveryStage":"stopping_old_device","activeRound":2}}`,
 			want: authorityRetryLater,
 		},
 		{
 			name: "stop_unconfirmed",
-			body: `{"topic":{"id":"t1","status":"active","executorDeviceId":"dev_a","activeRound":2},"latestRun":{"id":"r2","round":2,"targetDevice":"dev_a","status":"stop_unconfirmed"},"commands":[{"id":"cmd_2","status":"awaiting_stop"}]}`,
+			body: `{"workItem":{"id":"t1","status":"active","deliveryStage":"stop_unconfirmed","activeRound":2}}`,
 			want: authorityRetryLater,
 		},
 		{
-			name: "awaiting_stop_cmd",
-			body: `{"topic":{"id":"t1","status":"active","executorDeviceId":"dev_a","activeRound":2},"latestRun":{"id":"r2","round":2,"targetDevice":"dev_a","status":"queued"},"commands":[{"id":"cmd_2","status":"awaiting_stop"}]}`,
-			want: authorityRetryLater,
+			name: "superseded_round",
+			body: `{"workItem":{"id":"t1","status":"active","deliveryStage":"running","activeRound":3}}`,
+			want: authorityRevoked,
 		},
 		{
-			name: "queued_allowed",
-			body: `{"topic":{"id":"t1","status":"active","executorDeviceId":"dev_a","activeRound":2},"latestRun":{"id":"r2","round":2,"targetDevice":"dev_a","status":"queued"},"commands":[{"id":"cmd_2","status":"queued"}]}`,
+			name: "active_allowed",
+			body: `{"workItem":{"id":"t1","status":"active","deliveryStage":"running","activeRound":2}}`,
 			want: authorityAllow,
 		},
 	}

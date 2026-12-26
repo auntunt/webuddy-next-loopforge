@@ -20,6 +20,10 @@ import (
 )
 
 func TestFeishuWebhookBotWorkspaceNotifyAndEventsCallback(t *testing.T) {
+	tmpHome := t.TempDir()
+	t.Setenv("HOME", tmpHome)
+	resetFileBackedStoresForTest(tmpHome)
+	t.Cleanup(func() { resetFileBackedStoresForTest("") })
 	t.Setenv("AGENTFLOW_AUTH_REQUIRED", "0")
 	t.Setenv("WEBUDDY_FEISHU_ALLOW_CUSTOM_WEBHOOK_HOST", "1")
 
@@ -107,7 +111,7 @@ func TestFeishuWebhookBotWorkspaceNotifyAndEventsCallback(t *testing.T) {
 	}
 
 	// 3. Push a cross-device key workspace sync with notifyTeam=true and drain queue.
-	syncW := doJSON("POST", "/api/collab/workspace-sessions/sync", map[string]any{
+	syncW := doJSON("POST", "/api/v1/workspace-sessions/sync", map[string]any{
 		"projectId":    proj.ID,
 		"repoName":     "intel-system",
 		"deviceId":     "dev-win-1",
@@ -339,15 +343,15 @@ func TestFeishuCoordinatorCommandsAndWebSocketFlow(t *testing.T) {
 		t.Fatalf("unexpected devices reply: %s", lastReply())
 	}
 
-	// 3. Natural language P2P message creates real collab topic.
+	// 3. Natural language P2P message creates real WorkItem.
 	sendWS("ev_create", "p2p", "#intel-system 给抓取流水线增加超时统计")
-	topics, err := store.ListCollabTopics(proj.ID)
+	topics, err := store.ListWorkItems(repo.WorkItemListFilter{ProjectID: proj.ID, View: "all"})
 	if err != nil || len(topics) != 1 {
-		t.Fatalf("expected 1 created topic, got %d err=%v", len(topics), err)
+		t.Fatalf("expected 1 created workItem, got %d err=%v", len(topics), err)
 	}
 	topic := topics[0]
 	shortID := feishuShortID(topic.ID)
-	if !strings.Contains(lastReply(), shortID) || !strings.Contains(lastReply(), "https://buddy.cloudwaveai.cn/#collab:") {
+	if !strings.Contains(lastReply(), shortID) || !strings.Contains(lastReply(), "https://buddy.cloudwaveai.cn/#workitem:") {
 		t.Fatalf("expected shortID & deep link in create reply: %s", lastReply())
 	}
 
@@ -357,7 +361,7 @@ func TestFeishuCoordinatorCommandsAndWebSocketFlow(t *testing.T) {
 		t.Fatalf("unexpected dispatch reply: %s", lastReply())
 	}
 
-	// 5. Simulate blocking question from Windows agent -> reply from Feishu!
+	// 5. Simulate blocking question entry -> reply from Feishu!
 	doJSON := func(method, path string, payload any) *httptest.ResponseRecorder {
 		body, _ := json.Marshal(payload)
 		req := httptest.NewRequest(method, "http://example.com"+path, bytes.NewReader(body))
@@ -367,10 +371,9 @@ func TestFeishuCoordinatorCommandsAndWebSocketFlow(t *testing.T) {
 		srv.ServeHTTP(w, req)
 		return w
 	}
-	if w := doJSON("POST", "/api/collab/topics/"+topic.ID+"/loop-events", map[string]any{
-		"eventId": "evq-fs-1", "kind": "question", "status": "waiting_human", "round": 1,
-		"questionId": "q_timeout_unit", "question": "超时统计单位用秒还是毫秒？",
-	}); w.Code != 200 {
+	if w := doJSON("POST", "/api/v1/work-items/"+topic.ID+"/entries", map[string]any{
+		"kind": "question", "bodyMarkdown": "超时统计单位用秒还是毫秒？",
+	}); w.Code != 201 {
 		t.Fatalf("post question failed (%d): %s", w.Code, w.Body.String())
 	}
 	sendWS("ev_reply", "p2p", "回复 "+shortID+" 统一使用毫秒并在摘要里折算秒")
@@ -379,8 +382,10 @@ func TestFeishuCoordinatorCommandsAndWebSocketFlow(t *testing.T) {
 	}
 
 	// 6. Simulate V1 candidate -> return from Feishu -> V2 candidate -> approve -> signoff from Feishu!
-	if w := doJSON("POST", "/api/collab/topics/"+topic.ID+"/candidates", map[string]any{
-		"commitOrRef": "111aaaa", "versionLabel": "V1", "targetEnv": "local_sample", "evidenceSummary": "V1 初版超时统计",
+	if w := doJSON("POST", "/api/v1/work-items/"+topic.ID+"/candidates", map[string]any{
+		"commitSha": "1111111111111111111111111111111111111111",
+		"treeSha":   "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		"versionLabel": "V1", "targetEnv": "local_sample", "evidenceSummary": "V1 初版超时统计",
 	}); w.Code != 201 {
 		t.Fatalf("register V1 failed (%d): %s", w.Code, w.Body.String())
 	}
@@ -388,34 +393,25 @@ func TestFeishuCoordinatorCommandsAndWebSocketFlow(t *testing.T) {
 	if !strings.Contains(lastReply(), "已退回返修") {
 		t.Fatalf("unexpected return card: %s", lastReply())
 	}
-	if w := doJSON("POST", "/api/collab/topics/"+topic.ID+"/loop-events", map[string]any{
-		"eventId":     "ev-v2-out",
-		"kind":        "outcome",
-		"deviceId":    "dev_win_laptop",
-		"round":       2,
-		"source":      "loop",
-		"status":      "review",
-		"commitOrRef": "222bbbb",
-		"targetEnv":   "local_sample",
-		"summary":     "V2 补齐边界单测全部通过",
-		"files":       []map[string]any{{"path": "intel/auto.py", "change": "modified"}},
-		"checks":      []map[string]any{{"name": "unit", "status": "passed"}},
-	}); w.Code != 200 {
-		t.Fatalf("deliver V2 loop outcome failed (%d): %s", w.Code, w.Body.String())
+	if w := doJSON("POST", "/api/v1/work-items/"+topic.ID+"/candidates", map[string]any{
+		"commitSha": "2222222222222222222222222222222222222222",
+		"treeSha":   "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+		"versionLabel": "V2", "targetEnv": "local_sample", "evidenceSummary": "V2 补齐边界单测全部通过",
+		"changedFiles": []string{"intel/auto.py"},
+	}); w.Code != 201 {
+		t.Fatalf("deliver V2 candidate failed (%d): %s", w.Code, w.Body.String())
 	}
-	// Designate formal reviewer and verify PR3 gate is enforced even via Feishu!
-	freshTopic, ok, err := store.GetCollabTopic(topic.ID)
-	if err != nil || !ok {
-		t.Fatalf("get topic failed: ok=%v err=%v", ok, err)
-	}
-	freshTopic.ReviewerUserID = user.ID
-	freshTopic.ReviewerName = "李逸斌"
-	if _, err := store.UpdateCollabTopic(freshTopic); err != nil {
+	// Designate formal reviewer and verify gate is enforced even via Feishu!
+	if _, err := store.UpdateWorkItem(topic.ID, func(wi *domain.WorkItem) (bool, error) {
+		wi.ReviewerUserID = user.ID
+		wi.ReviewerName = "李逸斌"
+		return false, nil
+	}); err != nil {
 		t.Fatalf("set reviewer failed: %v", err)
 	}
 	sendWS("ev_acc_blocked", "p2p", "签收 "+shortID+" 试图跳过复核")
 	if !strings.Contains(lastReply(), "业务签收未放行") || !strings.Contains(lastReply(), "复核") {
-		t.Fatalf("expected PR3 formal review gate to block signoff before approval, got: %s", lastReply())
+		t.Fatalf("expected formal review gate to block signoff before approval, got: %s", lastReply())
 	}
 	sendWS("ev_app", "p2p", "复核通过 "+shortID+" 边界单测已核验")
 	if !strings.Contains(lastReply(), "正式复核已通过") {

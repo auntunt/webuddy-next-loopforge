@@ -24,17 +24,21 @@ func TestCollabRetestCbd65fefWaitingLoopAssigneeEnrichment(t *testing.T) {
 
 	var mode atomic.Int32 // 0 = forMe true (Alice), 1 = forMe false (Bob), 2 = server unreachable
 	l.svc.API().http.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/api/collab/topics/") {
+		if r.Method == http.MethodGet && r.URL.Path == "/api/auth/current" {
+			if mode.Load() == 2 {
+				return nil, errors.New("connection refused")
+			}
+			return jsonResp(200, `{"id":101,"loginName":"alice"}`), nil
+		}
+		if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/api/v1/work-items/") {
 			switch mode.Load() {
 			case 0:
 				return jsonResp(200, `{
-					"topic": {"id":"`+s.TopicID+`","title":"明细导出"},
-					"questions": [{"questionId":"q_round1","round":1,"prompt":"请确认是否导出明细表","assignee":"alice","assigneeUserId":101,"forMe":true,"status":"open"}]
+					"workItem": {"id":"`+s.TopicID+`","title":"明细导出","assigneeName":"alice","assigneeUserId":101}
 				}`), nil
 			case 1:
 				return jsonResp(200, `{
-					"topic": {"id":"`+s.TopicID+`","title":"明细导出"},
-					"questions": [{"questionId":"q_round1_bob","round":1,"prompt":"请确认是否导出明细表","assignee":"bob","assigneeUserId":102,"forMe":false,"status":"open"}]
+					"workItem": {"id":"`+s.TopicID+`","title":"明细导出","assigneeName":"bob","assigneeUserId":102}
 				}`), nil
 			default:
 				return nil, errors.New("connection refused")
@@ -53,13 +57,13 @@ func TestCollabRetestCbd65fefWaitingLoopAssigneeEnrichment(t *testing.T) {
 	defer ts.Close()
 
 	getLoops := func() []map[string]any {
-		resp, err := http.Get(ts.URL + "/api/collab/loops")
+		resp, err := http.Get(ts.URL + "/api/v1/loops")
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer resp.Body.Close()
 		if resp.StatusCode != 200 {
-			t.Fatalf("GET /api/collab/loops status=%d", resp.StatusCode)
+			t.Fatalf("GET /api/v1/loops status=%d", resp.StatusCode)
 		}
 		var out struct {
 			Loops []map[string]any `json:"loops"`

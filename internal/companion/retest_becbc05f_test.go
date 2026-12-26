@@ -31,9 +31,9 @@ func TestRetestBecbc05f_P002_BoundWorkspaceUnavailableNeverFallsBackToRoot(t *te
 				LocalPath: repoDir,
 				CloneURL:  "https://git.local.test/acme/export-sample.git",
 			}})
-		case "/api/collab/topics/ct_bound":
-			_ = json.NewEncoder(w).Encode(CollabTopicDetail{
-				Topic: domain.CollabTopic{
+		case "/api/v1/work-items/ct_bound":
+			_ = json.NewEncoder(w).Encode(WorkItemDetail{
+				WorkItem: domain.WorkItem{
 					ID:               "ct_bound",
 					Title:            "绑定测试",
 					ProjectID:        "proj-p",
@@ -111,7 +111,7 @@ func TestRetestBecbc05f_P003_P1A_P1B_CaseSensitiveBranchAndBranchBeforeExactSHA(
 	// P0-3 & P1-B: case-sensitive branch matching picks exact Monthly-Export over monthly-export.
 	lowerWT := WorktreeStatus{WorktreeEntry: WorktreeEntry{ID: "wt_lower", Path: "/tmp/lower", Branch: "monthly-export"}, CurrentBranch: "monthly-export", Exists: true}
 	upperWT := WorktreeStatus{WorktreeEntry: WorktreeEntry{ID: "wt_upper", Path: "/tmp/upper", Branch: "Monthly-Export"}, CurrentBranch: "Monthly-Export", Exists: true}
-	chosen, err := selectManagedWorktreeCandidate(context.Background(), domain.CollabTopic{
+	chosen, err := selectManagedWorktreeCandidate(context.Background(), domain.WorkItem{
 		ID:         "ct_case",
 		BaseBranch: "Monthly-Export",
 	}, "repo-p", "", []WorktreeStatus{lowerWT, upperWT})
@@ -121,7 +121,7 @@ func TestRetestBecbc05f_P003_P1A_P1B_CaseSensitiveBranchAndBranchBeforeExactSHA(
 	if chosen.ID != "wt_upper" {
 		t.Fatalf("P1-B: expected wt_upper, got %s", chosen.ID)
 	}
-	if _, err := selectManagedWorktreeCandidate(context.Background(), domain.CollabTopic{
+	if _, err := selectManagedWorktreeCandidate(context.Background(), domain.WorkItem{
 		ID:         "ct_case_only_lower",
 		BaseBranch: "Monthly-Export",
 	}, "repo-p", "", []WorktreeStatus{lowerWT}); err == nil {
@@ -163,7 +163,7 @@ func TestRetestBecbc05f_P003_P1A_P1B_CaseSensitiveBranchAndBranchBeforeExactSHA(
 		t.Fatal(err)
 	}
 	cands := svc.Worktrees.List(context.Background(), nil)
-	picked, err := selectManagedWorktreeCandidate(context.Background(), domain.CollabTopic{
+	picked, err := selectManagedWorktreeCandidate(context.Background(), domain.WorkItem{
 		ID:            "ct_p1a",
 		BaseBranch:    "monthly-export",
 		HeadCommitSHA: devSHA,
@@ -175,7 +175,7 @@ func TestRetestBecbc05f_P003_P1A_P1B_CaseSensitiveBranchAndBranchBeforeExactSHA(
 		t.Fatalf("P1-A: expected monthly worktree %s, got %s", wtMonthly.ID, picked.ID)
 	}
 	// Control: when baseBranch is empty and headCommitSha == devSHA, exact HEAD (v2-dev) still wins.
-	pickedExact, err := selectManagedWorktreeCandidate(context.Background(), domain.CollabTopic{
+	pickedExact, err := selectManagedWorktreeCandidate(context.Background(), domain.WorkItem{
 		ID:            "ct_exact",
 		HeadCommitSHA: devSHA,
 	}, "repo-p", "", cands)
@@ -216,9 +216,9 @@ func TestRetestBecbc05f_P004_HeadSHAChangeToAncestorExactHEADSwitchesOnReply(t *
 				LocalPath: repoDir,
 				CloneURL:  "https://git.local.test/acme/export-sample.git",
 			}})
-		case "/api/collab/topics/ct_sha":
-			_ = json.NewEncoder(w).Encode(CollabTopicDetail{
-				Topic: domain.CollabTopic{
+		case "/api/v1/work-items/ct_sha":
+			_ = json.NewEncoder(w).Encode(WorkItemDetail{
+				WorkItem: domain.WorkItem{
 					ID:            "ct_sha",
 					Title:         "SHA 改派",
 					ProjectID:     "proj-p",

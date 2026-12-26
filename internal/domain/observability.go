@@ -26,6 +26,7 @@ type TelemetrySource struct {
 type TelemetryContext struct {
 	ExecutionPinned bool   `json:"executionPinned,omitempty"`
 	ProjectID       string `json:"projectId,omitempty"`
+	WorkItemID      string `json:"workItemId,omitempty"`
 	IssueID         string `json:"issueId,omitempty"`
 	// TAPDID is the external requirement key; local IssueID may differ across imports.
 	TAPDID            string `json:"tapdId,omitempty"`

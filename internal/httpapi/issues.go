@@ -32,12 +32,11 @@ type issueListPage struct {
 	HasMore bool                `json:"hasMore"`
 }
 
-// issuesHandlers 依赖 tasks（列表/详情触发任务状态同步）、stream（发起 clarify）与 collab（统一协作状态摘要）。
+// issuesHandlers 依赖 tasks（列表/详情触发任务状态同步）与 stream（发起 clarify）。
 type issuesHandlers struct {
 	*deps
 	tasks  *tasksHandlers
 	stream *streamHandlers
-	collab *collabHandlers
 }
 
 func (h issuesHandlers) importTAPD(c *gin.Context) {

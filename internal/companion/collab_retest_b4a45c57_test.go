@@ -37,7 +37,7 @@ func TestRetestB4a45c57ListPendingLoopsAndCancelWaiting(t *testing.T) {
 	ts := httptest.NewServer(NewServer(l.svc))
 	defer ts.Close()
 
-	resp, err := http.Get(ts.URL + "/api/collab/loops")
+	resp, err := http.Get(ts.URL + "/api/v1/loops")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,13 +64,13 @@ func TestRetestB4a45c57ListPendingLoopsAndCancelWaiting(t *testing.T) {
 	}
 
 	// Ensure sensitive internal fields (goalPrompt, leaseId) are omitted from the list endpoint.
-	rawResp, _ := http.Get(ts.URL + "/api/collab/loops")
+	rawResp, _ := http.Get(ts.URL + "/api/v1/loops")
 	var rawMap map[string]any
 	_ = json.NewDecoder(rawResp.Body).Decode(&rawMap)
 	rawResp.Body.Close()
 	rawBytes, _ := json.Marshal(rawMap)
 	if strings.Contains(string(rawBytes), "goalPrompt") || strings.Contains(string(rawBytes), "leaseId") {
-		t.Fatalf("expected goalPrompt/leaseId omitted from /api/collab/loops: %s", string(rawBytes))
+		t.Fatalf("expected goalPrompt/leaseId omitted from /api/v1/loops: %s", string(rawBytes))
 	}
 
 	// Cancel waiting_human loop via HTTP using its live guardToken/stateVersion -> removes it from pending list & WaitingHumanCount drops to 0.
@@ -82,7 +82,7 @@ func TestRetestB4a45c57ListPendingLoopsAndCancelWaiting(t *testing.T) {
 		"expectedStatus":       listed.Loops[0].Status,
 		"expectedQuestionId":   listed.Loops[0].QuestionID,
 	})
-	cResp, err := http.Post(ts.URL+"/api/collab/topics/"+s.TopicID+"/loop/cancel", "application/json", bytes.NewReader(guardBody))
+	cResp, err := http.Post(ts.URL+"/api/v1/work-items/"+s.TopicID+"/loop/cancel", "application/json", bytes.NewReader(guardBody))
 	if err != nil {
 		t.Fatal(err)
 	}

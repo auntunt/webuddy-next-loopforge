@@ -96,12 +96,12 @@ func TestOutcomeTerminal(t *testing.T) {
 	}
 }
 
-func outcomeEntries(t *testing.T, u *loopUpstream) []domain.CollabEntry {
+func outcomeEntries(t *testing.T, u *loopUpstream) []domain.WorkItemEntry {
 	t.Helper()
-	var out []domain.CollabEntry
+	var out []domain.WorkItemEntry
 	for _, line := range strings.Split(u.log(), "\n") {
-		if body, ok := strings.CutPrefix(line, "POST /api/collab/topics/t/entries "); ok {
-			var entry domain.CollabEntry
+		if body, ok := strings.CutPrefix(line, "POST /api/v1/work-items/t/entries "); ok {
+			var entry domain.WorkItemEntry
 			if err := json.Unmarshal([]byte(body), &entry); err != nil {
 				t.Fatal(err)
 			}
@@ -116,7 +116,7 @@ func TestOutcomePTYExit(t *testing.T) {
 		status, kind, text string
 		code               int
 	}{
-		{"review", "fix_receipt", "修复完成", 0}, {"failed", "ai_session", "发生错误", 2}, {"stopped", "ai_session", "", 0}, {"waiting_input", "ai_session", "Proceed?", 0},
+		{"review", domain.WorkItemEntryKindHandoff, "修复完成", 0}, {"failed", domain.WorkItemEntryKindComment, "发生错误", 2}, {"stopped", domain.WorkItemEntryKindComment, "", 0}, {"waiting_input", domain.WorkItemEntryKindComment, "Proceed?", 0},
 	} {
 		t.Run(tc.status, func(t *testing.T) {
 			l, state, u := loopFixture(t)
@@ -148,12 +148,15 @@ func TestOutcomePTYExit(t *testing.T) {
 func outcomeLoopEvents(t *testing.T, u *loopUpstream) []map[string]any {
 	t.Helper()
 	var out []map[string]any
-	for _, line := range strings.Split(u.log(), "\n") {
-		if body, ok := strings.CutPrefix(line, "POST /api/collab/topics/t/loop-events "); ok {
-			var ev map[string]any
-			if err := json.Unmarshal([]byte(body), &ev); err != nil {
-				t.Fatal(err)
-			}
+	for _, entry := range outcomeEntries(t, u) {
+		if entry.MetaJSON == "" {
+			continue
+		}
+		var ev map[string]any
+		if err := json.Unmarshal([]byte(entry.MetaJSON), &ev); err != nil {
+			t.Fatal(err)
+		}
+		if ev["kind"] == "outcome" {
 			out = append(out, ev)
 		}
 	}
@@ -210,7 +213,7 @@ func TestOutcomePreviewAndEntry(t *testing.T) {
 	}
 	get := func(path string) *httptest.ResponseRecorder {
 		w := httptest.NewRecorder()
-		h.ServeHTTP(w, httptest.NewRequest("GET", "/api/collab/topics/t/artifact-preview?workspacePath="+url.QueryEscape(outside)+"&path="+url.QueryEscape(path), nil))
+		h.ServeHTTP(w, httptest.NewRequest("GET", "/api/v1/work-items/t/artifact-preview?workspacePath="+url.QueryEscape(outside)+"&path="+url.QueryEscape(path), nil))
 		return w
 	}
 	for _, path := range []string{".git/config", "../file", "/etc/hosts", "a/../file", ".env", ".ENV.prod", "secret.md", "a/toKen.txt", "a.pem", "foo.KEY", "alias", "escape/file", "bad.bin", "invalid", "file", ""} {
@@ -227,7 +230,7 @@ func TestOutcomePreviewAndEntry(t *testing.T) {
 	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &out) != nil || !out.OK || !out.Truncated || out.Size != previewLimit+2 || len(out.Content) != previewLimit-1 || out.Name != "报告.md" {
 		t.Fatal(w.Code, out.Size, len(out.Content))
 	}
-	req := httptest.NewRequest("POST", "/api/collab/topics/t/entries", strings.NewReader(`{"kind":"fix_receipt","metaJson":"{\"schemaVersion\":1}"}`))
+	req := httptest.NewRequest("POST", "/api/v1/work-items/t/entries", strings.NewReader(`{"kind":"handoff","metaJson":"{\"schemaVersion\":1}"}`))
 	w = httptest.NewRecorder()
 	h.ServeHTTP(w, req)
 	if entries := outcomeEntries(t, u); w.Code != 201 || len(entries) != 1 || entries[0].MetaJSON != `{"schemaVersion":1}` {

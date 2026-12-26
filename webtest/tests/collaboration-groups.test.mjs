@@ -41,13 +41,13 @@ test('creating a collaboration room uses the existing prompt and posts the room'
     app.evaluate('clearTimeout(roomsPollTimer)');
     return app.close();
   });
-  app.router.post('/api/rooms', (call) => ({
+  app.router.post('/api/v1/work-items', (call) => ({
     id: 'room-1', name: call.body.name, projectId: call.body.projectId, members: [],
   }));
-  app.router.get(/^\/api\/rooms\?/, [{
+  app.router.get(/^\/api\/v1\/work-items\?/, [{
     id: 'room-1', name: '需求值班群', projectId: 'project-1', members: [],
   }]);
-  app.router.get(/^\/api\/rooms\/room-1\/messages/, []);
+  app.router.get(/^\/api\/v1\/work-items\/room-1\/entries/, []);
   await loadRooms(app);
 
   app.document.querySelector('#newRoom').click();
@@ -62,9 +62,9 @@ test('creating a collaboration room uses the existing prompt and posts the room'
   app.document.querySelector('#confirmOkBtn').click();
   await settle(8);
 
-  const created = app.router.calls.filter((call) => call.method === 'POST' && call.path === '/api/rooms');
+  const created = app.router.calls.filter((call) => call.method === 'POST' && call.path === '/api/v1/work-items');
   assert.equal(created.length, 1);
-  assert.deepEqual(created[0].body, { projectId: 'project-1', name: '需求值班群' });
+  assert.deepEqual(created[0].body, { projectId: 'project-1', title: '需求值班群', name: '需求值班群', kind: 'room' });
   assert.match(app.document.body.textContent, /已创建协作群/);
 });
 

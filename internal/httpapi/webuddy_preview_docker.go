@@ -15,10 +15,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"agentflow/internal/preview"
 )
 
 const (
@@ -109,6 +112,65 @@ type dockerPreviewRunSpec struct {
 	CandidateID   string
 	UpstreamHTTPS bool
 	StartCmd      []string
+	Env           map[string]string
+	BuildCommands [][]string
+	SeedCommands  [][]string
+	SeedMarker    string
+}
+
+func shellSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func buildDockerPreviewEntryScript(spec dockerPreviewRunSpec) string {
+	if len(spec.BuildCommands) == 0 && len(spec.SeedCommands) == 0 {
+		return dockerPreviewEntryScript
+	}
+	var b strings.Builder
+	for _, argv := range spec.BuildCommands {
+		if len(argv) == 0 {
+			continue
+		}
+		for i, tok := range argv {
+			if i > 0 {
+				b.WriteByte(' ')
+			}
+			b.WriteString(shellSingleQuote(tok))
+		}
+		b.WriteString(" || exit $?; ")
+	}
+	if len(spec.SeedCommands) > 0 {
+		marker := strings.TrimSpace(spec.SeedMarker)
+		if marker == "" {
+			marker = ".ade_seeded"
+		}
+		markerPath := "/data/" + strings.TrimPrefix(filepath.ToSlash(filepath.Clean(marker)), "/")
+		b.WriteString("if [ ! -f ")
+		b.WriteString(shellSingleQuote(markerPath))
+		b.WriteString(" ]; then ")
+		for _, argv := range spec.SeedCommands {
+			if len(argv) == 0 {
+				continue
+			}
+			for i, tok := range argv {
+				if i > 0 {
+					b.WriteByte(' ')
+				}
+				b.WriteString(shellSingleQuote(tok))
+			}
+			b.WriteString(" || true; ")
+		}
+		if spec.SeedMarker == "" {
+			b.WriteString("touch ")
+			b.WriteString(shellSingleQuote(markerPath))
+			b.WriteString(" || true; ")
+		}
+		b.WriteString("fi; ")
+	} else {
+		b.WriteString("if [ -f /app/scripts/seed_demo.js ] && [ ! -f /data/exam.db ]; then node /app/scripts/seed_demo.js || true; fi; ")
+	}
+	b.WriteString("exec \"$@\"")
+	return b.String()
 }
 
 func buildDockerPreviewRunArgs(spec dockerPreviewRunSpec) []string {
@@ -125,6 +187,8 @@ func buildDockerPreviewRunArgs(spec dockerPreviewRunSpec) []string {
 	args := []string{
 		"run", "-d", "--rm",
 		"--name", spec.ContainerName,
+		"--label", "webuddy.preview=1",
+		"--label", "webuddy.candidate=" + safeTakeoverFilename(spec.CandidateID),
 		"--pull=never",
 		"--network=none",
 		"--read-only",
@@ -142,6 +206,17 @@ func buildDockerPreviewRunArgs(spec dockerPreviewRunSpec) []string {
 	if strings.TrimSpace(spec.NodeModules) != "" {
 		args = append(args, "-v", spec.NodeModules+":/app/node_modules:ro")
 	}
+	// Apply contract env only if valid & non-secret; system isolation vars below always override.
+	if len(spec.Env) > 0 && preview.ValidateContractEnv(spec.Env) == nil {
+		keys := make([]string, 0, len(spec.Env))
+		for k := range spec.Env {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			args = append(args, "-e", k+"="+spec.Env[k])
+		}
+	}
 	// Explicit minimal environment allowlist ONLY (never inherit host env, tokens, or secrets).
 	args = append(args,
 		"-e", fmt.Sprintf("PORT=%d", port),
@@ -156,10 +231,72 @@ func buildDockerPreviewRunArgs(spec dockerPreviewRunSpec) []string {
 		"-e", "npm_config_offline=true",
 		"-e", "npm_config_update_notifier=false",
 		spec.Image,
-		"sh", "-c", dockerPreviewEntryScript, "--",
+		"sh", "-c", buildDockerPreviewEntryScript(spec), "--",
 	)
 	args = append(args, spec.StartCmd...)
 	return args
+}
+
+var adePreviewContainerPrefixes = []string{"webuddy-prev-", "webuddy-cand-"}
+
+func isADEPreviewContainerName(name string) bool {
+	trimmed := strings.TrimPrefix(strings.TrimSpace(name), "/")
+	for _, prefix := range adePreviewContainerPrefixes {
+		if strings.HasPrefix(trimmed, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func filterADEPreviewContainerNames(names []string) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, raw := range names {
+		name := strings.TrimPrefix(strings.TrimSpace(raw), "/")
+		if name == "" || seen[name] || !isADEPreviewContainerName(name) {
+			continue
+		}
+		seen[name] = true
+		out = append(out, name)
+	}
+	return out
+}
+
+// cleanupOrphanedPreviewContainers removes ONLY containers matching webuddy-prev- or webuddy-cand-
+// prefixes so unrelated or Mode-A containers are never touched.
+func cleanupOrphanedPreviewContainers(ctx context.Context, dockerBin string) ([]string, error) {
+	if strings.TrimSpace(dockerBin) == "" {
+		var err error
+		dockerBin, err = exec.LookPath("docker")
+		if err != nil {
+			return nil, nil
+		}
+	}
+	psCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	out, err := exec.CommandContext(psCtx, dockerBin, "ps", "-a", "--format", "{{.Names}}").CombinedOutput()
+	cancel()
+	if err != nil {
+		return nil, fmt.Errorf("list preview containers: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	targets := filterADEPreviewContainerNames(strings.Split(string(out), "\n"))
+	var removed []string
+	for _, name := range targets {
+		rmCtx, rmCancel := context.WithTimeout(ctx, 5*time.Second)
+		rmErr := exec.CommandContext(rmCtx, dockerBin, "rm", "-f", name).Run()
+		rmCancel()
+		if rmErr == nil {
+			removed = append(removed, name)
+		}
+	}
+	return removed, nil
+}
+
+func (m *candidatePreviewManager) CleanupOrphanedDockerPreviews(ctx context.Context) ([]string, error) {
+	if !shouldUseDockerPreviewRuntime() {
+		return nil, nil
+	}
+	return cleanupOrphanedPreviewContainers(ctx, "")
 }
 
 func makeDockerPreviewContainerName(candidateID string) string {
@@ -259,6 +396,10 @@ func ensureDockerNodeModulesMountpoint(snapDir string) error {
 }
 
 func (m *candidatePreviewManager) startIsolatedDockerNodeProcess(ctx context.Context, inst *candidatePreviewInstance, pkgPath string) error {
+	return m.startIsolatedDockerNodeProcessWithContract(ctx, inst, pkgPath, nil)
+}
+
+func (m *candidatePreviewManager) startIsolatedDockerNodeProcessWithContract(ctx context.Context, inst *candidatePreviewInstance, pkgPath string, contract *preview.ADEContract) error {
 	dockerBin, err := exec.LookPath("docker")
 	if err != nil {
 		return errors.New("宿主机缺少 node/npm 且未找到 docker，无法启动隔离预览（离线模式禁止自动安装软件）")
@@ -283,9 +424,55 @@ func (m *candidatePreviewManager) startIsolatedDockerNodeProcess(ctx context.Con
 			return err
 		}
 	}
-	startCmd, err := resolveDockerPreviewStartCmd(inst.SnapshotDir, pkg)
-	if err != nil {
-		return err
+
+	var startCmd []string
+	var contractEnv map[string]string
+	var buildCmds [][]string
+	var seedCmds [][]string
+	var seedMarker string
+	port := defaultPreviewDockerPort
+	quickPaths := detectPreviewQuickPaths(inst.SnapshotDir)
+	if contract != nil {
+		if contract.Preview.Port > 0 {
+			port = contract.Preview.Port
+		}
+		for _, bc := range contract.Build.Commands {
+			argv, bErr := preview.ParseCommandArgv(bc)
+			if bErr != nil {
+				return bErr
+			}
+			buildCmds = append(buildCmds, argv)
+		}
+		if strings.TrimSpace(contract.Preview.Command) != "" {
+			argv, pErr := preview.ParseCommandArgv(contract.Preview.Command)
+			if pErr != nil {
+				return pErr
+			}
+			startCmd = argv
+		}
+		if len(contract.Preview.Env) > 0 {
+			if eErr := preview.ValidateContractEnv(contract.Preview.Env); eErr != nil {
+				return eErr
+			}
+			contractEnv = contract.Preview.Env
+		}
+		for _, sc := range contract.Seed.Commands {
+			argv, sErr := preview.ParseCommandArgv(sc)
+			if sErr != nil {
+				return sErr
+			}
+			seedCmds = append(seedCmds, argv)
+		}
+		seedMarker = contract.Seed.MarkerFile
+		if len(contract.Preview.QuickPaths) > 0 {
+			quickPaths = append([]string(nil), contract.Preview.QuickPaths...)
+		}
+	}
+	if len(startCmd) == 0 {
+		startCmd, err = resolveDockerPreviewStartCmd(inst.SnapshotDir, pkg)
+		if err != nil {
+			return err
+		}
 	}
 
 	var nmMount string
@@ -343,13 +530,17 @@ func (m *candidatePreviewManager) startIsolatedDockerNodeProcess(ctx context.Con
 	runArgs := buildDockerPreviewRunArgs(dockerPreviewRunSpec{
 		ContainerName: containerName,
 		Image:         resolvedImg,
-		Port:          defaultPreviewDockerPort,
+		Port:          port,
 		SnapDir:       absSnap,
 		DataDir:       absData,
 		NodeModules:   nmMount,
 		CandidateID:   inst.CandidateID,
 		UpstreamHTTPS: inst.UpstreamHTTPS,
 		StartCmd:      startCmd,
+		Env:           contractEnv,
+		BuildCommands: buildCmds,
+		SeedCommands:  seedCmds,
+		SeedMarker:    seedMarker,
 	})
 
 	runCtx, runCancel := context.WithTimeout(ctx, 20*time.Second)
@@ -359,14 +550,14 @@ func (m *candidatePreviewManager) startIsolatedDockerNodeProcess(ctx context.Con
 		return fmt.Errorf("启动离线 Docker 隔离预览容器失败: %v (%s)", runErr, strings.TrimSpace(string(runOut)))
 	}
 
-	inst.Port = defaultPreviewDockerPort
-	inst.UpstreamURL = fmt.Sprintf("http://127.0.0.1:%d", defaultPreviewDockerPort)
-	inst.QuickPaths = detectPreviewQuickPaths(inst.SnapshotDir)
+	inst.Port = port
+	inst.UpstreamURL = fmt.Sprintf("http://127.0.0.1:%d", port)
+	inst.QuickPaths = quickPaths
 	inst.Command = fmt.Sprintf("docker(--network=none %s): %s", img, strings.Join(startCmd, " "))
 	inst.mu.Lock()
 	inst.dockerBinary = dockerBin
 	inst.dockerContainer = containerName
-	inst.dockerPort = defaultPreviewDockerPort
+	inst.dockerPort = port
 	inst.dockerTransport = &http.Transport{
 		DialContext:         inst.dialDockerLoopback,
 		MaxIdleConns:        8,
@@ -400,7 +591,7 @@ func (m *candidatePreviewManager) startIsolatedDockerNodeProcess(ctx context.Con
 	deadline := time.Now().Add(30 * time.Second)
 	for time.Now().Before(deadline) {
 		probeCtx, probeCancel := context.WithTimeout(ctx, 2*time.Second)
-		conn, dErr := inst.dialDockerLoopback(probeCtx, "tcp", fmt.Sprintf("127.0.0.1:%d", defaultPreviewDockerPort))
+		conn, dErr := inst.dialDockerLoopback(probeCtx, "tcp", fmt.Sprintf("127.0.0.1:%d", port))
 		probeCancel()
 		if dErr == nil {
 			_ = conn.Close()

@@ -8,7 +8,7 @@ import (
 	"testing"
 )
 
-func TestSyncSnapshotPopulatesCollabTopicID(t *testing.T) {
+func TestSyncSnapshotPopulatesWorkItems(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
@@ -23,15 +23,18 @@ func TestSyncSnapshotPopulatesCollabTopicID(t *testing.T) {
 		case "/api/issues":
 			_ = json.NewEncoder(w).Encode([]map[string]any{
 				{"id": "iss-rev", "projectId": "proj-1", "number": 12, "title": "验收单", "status": "in_review", "priority": "high"},
-				{"id": "iss-open", "projectId": "proj-1", "number": 13, "title": "继续做", "status": "todo", "priority": "medium"},
 			})
 		case "/api/runs":
 			_ = json.NewEncoder(w).Encode([]any{})
 		case "/api/reviews":
 			_ = json.NewEncoder(w).Encode([]any{})
-		case "/api/collab/topics":
-			_ = json.NewEncoder(w).Encode([]map[string]any{
-				{"id": "topic-rev", "projectId": "proj-1", "title": "验收议题", "linkedIssueId": "iss-rev"},
+		case "/api/v1/work-items":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []map[string]any{
+					{"id": "wi-rev", "key": "PROJ-12", "projectId": "proj-1", "title": "验收工作项", "status": "in_review", "deliveryStage": "awaiting_review"},
+					{"id": "wi-open", "key": "PROJ-13", "projectId": "proj-1", "title": "继续做", "status": "open", "deliveryStage": "not_started"},
+				},
+				"total": 2,
 			})
 		default:
 			w.WriteHeader(http.StatusNotFound)
@@ -41,14 +44,11 @@ func TestSyncSnapshotPopulatesCollabTopicID(t *testing.T) {
 
 	client := NewClient(srv.URL, "tok")
 	snap := client.SyncSnapshot(context.Background(), "")
-	if len(snap.Issues) != 2 {
-		t.Fatalf("expected 2 issues, got %d", len(snap.Issues))
+	if len(snap.WorkItems) != 2 {
+		t.Fatalf("expected 2 workItems, got %d", len(snap.WorkItems))
 	}
-	if snap.Issues[0].CollabTopicID != "topic-rev" {
-		t.Fatalf("expected CollabTopicID=topic-rev, got %q", snap.Issues[0].CollabTopicID)
-	}
-	if snap.Issues[1].CollabTopicID != "" {
-		t.Fatalf("expected empty CollabTopicID for unlinked issue, got %q", snap.Issues[1].CollabTopicID)
+	if snap.WorkItems[0].ID != "wi-rev" || snap.WorkItems[0].DeliveryStage != "awaiting_review" {
+		t.Fatalf("unexpected first workItem: %+v", snap.WorkItems[0])
 	}
 }
 
@@ -71,8 +71,8 @@ func TestSyncSnapshotTracksPartialFailedSections(t *testing.T) {
 			_ = json.NewEncoder(w).Encode([]any{})
 		case "/api/codereview/reviews":
 			_ = json.NewEncoder(w).Encode(map[string]any{"reviews": []any{}})
-		case "/api/collab/topics":
-			_ = json.NewEncoder(w).Encode([]any{})
+		case "/api/v1/work-items":
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}, "total": 0})
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}

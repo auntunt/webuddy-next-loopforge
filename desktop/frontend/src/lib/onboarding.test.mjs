@@ -227,6 +227,56 @@ test('Section 1: webuddy:// read-only topic locate vs pairing callback, stash on
     assert.equal(legacy.kind, 'legacy_action');
     assert.equal(legacy.shouldReloadState, true);
   }
+
+  // 8. Verified checkpoint continue deep link restores context and triggers state reload.
+  const contOk = resolveDeepLinkEvent(
+    {
+      ok: true,
+      action: 'continue',
+      checkpointId: 'cp_abc123',
+      projectId: 'proj-wexam',
+      worktreeId: 'wt_restored_1',
+      verified: true,
+      message: '已恢复交接现场',
+    },
+    { isPaired: true, viewReady: true },
+  );
+  assert.equal(contOk.kind, 'continue');
+  assert.equal(contOk.checkpointId, 'cp_abc123');
+  assert.equal(contOk.worktreeId, 'wt_restored_1');
+  assert.equal(contOk.verified, true);
+  assert.equal(contOk.shouldReloadState, true);
+
+  const contNested = resolveDeepLinkEvent(
+    {
+      ok: true,
+      action: 'continue',
+      checkpointId: 'cp_nested_1',
+      projectId: 'proj-wexam',
+      worktree: { id: 'wt_nested_1', path: '/tmp/wt1' },
+      verified: true,
+      message: '已恢复交接现场',
+    },
+    { isPaired: true, viewReady: true },
+  );
+  assert.equal(contNested.kind, 'continue');
+  assert.equal(contNested.worktreeId, 'wt_nested_1');
+  assert.equal(contNested.worktreePath, '/tmp/wt1');
+  assert.equal(contNested.verified, true);
+  assert.equal(contNested.shouldReloadState, true);
+
+  const contErr = resolveDeepLinkEvent(
+    {
+      ok: false,
+      action: 'continue',
+      checkpointId: 'cp_missing',
+      code: 'snapshot_missing',
+      error: '缺少代码快照，无法安全恢复',
+    },
+    { isPaired: true, viewReady: true },
+  );
+  assert.equal(contErr.kind, 'legacy_error');
+  assert.match(contErr.message || '', /快照/);
 });
 
 test('Security: redacts invite codes, pairing codes, and long-lived tokens from errors', () => {

@@ -63,6 +63,11 @@ func ClassifyRiskTier(rec domain.CodeReviewRecord, diffText string) string {
 			return "RED_LINE"
 		}
 	}
+	if strings.TrimSpace(rec.RepoPath) != "" && len(files) > 0 {
+		if hits, _, _, cerr := DetectADEHighRiskHits(rec.RepoPath, files); len(hits) > 0 || cerr != nil {
+			return "RED_LINE"
+		}
+	}
 
 	curFile := ""
 	for _, rawLine := range strings.Split(src, "\n") {
@@ -217,6 +222,17 @@ func DetectBlindSpots(rec domain.CodeReviewRecord, diffText string) []domain.Bli
 			continue
 		}
 		addItem("unknown", "审查声明的待核查边界", "", 0, gt)
+	}
+	if strings.TrimSpace(rec.RepoPath) != "" {
+		files := ExtractChangedFilesFromDiff(src)
+		if len(files) == 0 {
+			for _, p := range rec.Parts {
+				if strings.TrimSpace(p.File) != "" {
+					files = append(files, strings.TrimSpace(p.File))
+				}
+			}
+		}
+		collectADEHighRiskBlindSpots(rec.RepoPath, files, addItem)
 	}
 
 	// Keep any manually-registered blind spots already saved on rec that weren't matched above.

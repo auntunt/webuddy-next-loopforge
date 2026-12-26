@@ -4,6 +4,8 @@ import (
 	"agentflow/internal/domain"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -190,19 +193,20 @@ type EjectPayload struct {
 
 // RemoteSnapshot bundles synchronized entities and non-fatal sync warnings.
 type RemoteSnapshot struct {
-	ServerURL    string        `json:"serverUrl"`
-	Reachable    bool          `json:"reachable"`
-	AuthOK       bool          `json:"authOk"`
-	FetchedAt    string        `json:"fetchedAt"`
-	Health       HealthInfo    `json:"health"`
-	User         *UserInfo     `json:"user,omitempty"`
-	Projects     []ProjectItem `json:"projects"`
-	Repositories []RepoItem    `json:"repositories"`
-	Issues       []IssueItem   `json:"issues"`
-	Runs         []RunItem     `json:"runs"`
-	Reviews        []ReviewItem  `json:"reviews"`
-	Warnings       []string      `json:"warnings,omitempty"`
-	FailedSections []string      `json:"failedSections,omitempty"`
+	ServerURL      string            `json:"serverUrl"`
+	Reachable      bool              `json:"reachable"`
+	AuthOK         bool              `json:"authOk"`
+	FetchedAt      string            `json:"fetchedAt"`
+	Health         HealthInfo        `json:"health"`
+	User           *UserInfo         `json:"user,omitempty"`
+	Projects       []ProjectItem     `json:"projects"`
+	Repositories   []RepoItem        `json:"repositories"`
+	WorkItems      []domain.WorkItem `json:"workItems"`
+	Issues         []IssueItem       `json:"issues"`
+	Runs           []RunItem         `json:"runs"`
+	Reviews        []ReviewItem      `json:"reviews"`
+	Warnings       []string          `json:"warnings,omitempty"`
+	FailedSections []string          `json:"failedSections,omitempty"`
 }
 
 // Health checks GET /api/health.
@@ -374,14 +378,37 @@ func (c *Client) EjectReview(ctx context.Context, reviewID string) (*EjectPayloa
 	return &out, nil
 }
 
-// EjectSpace invokes POST /api/spaces/:id/eject.
-func (c *Client) EjectSpace(ctx context.Context, spaceID string) (*EjectPayload, error) {
-	var out EjectPayload
-	path := "/api/spaces/" + url.PathEscape(strings.TrimSpace(spaceID)) + "/eject"
-	if err := c.postJSON(ctx, path, map[string]any{}, &out); err != nil {
+// EjectWorkItem resolves a WorkItem and its repository into an EjectPayload without calling retired /api/spaces routes.
+func (c *Client) EjectWorkItem(ctx context.Context, workItemID string) (*EjectPayload, error) {
+	detail, err := c.GetWorkItem(ctx, workItemID)
+	if err != nil {
 		return nil, err
 	}
-	return &out, nil
+	wi := detail.WorkItem
+	out := &EjectPayload{
+		OK:           true,
+		Ejected:      true,
+		TicketID:     wi.ID,
+		ProjectID:    wi.ProjectID,
+		RepositoryID: wi.RepositoryID,
+		RunID:        wi.ActiveRunID,
+		BaseBranch:   wi.BaseBranch,
+	}
+	if wi.RepositoryID != "" {
+		if repos, rErr := c.ListRepositories(ctx); rErr == nil {
+			for _, rp := range repos {
+				if rp.ID == wi.RepositoryID {
+					out.RepoCloneURL = rp.CloneURL
+					out.RepoPath = rp.LocalPath
+					if out.BaseBranch == "" {
+						out.BaseBranch = rp.DefaultBranch
+					}
+					break
+				}
+			}
+		}
+	}
+	return out, nil
 }
 
 // TriggerRereview triggers POST /api/codereview/reviews/:id/rereview.
@@ -546,6 +573,7 @@ func (c *Client) SyncSnapshot(ctx context.Context, projectID string) RemoteSnaps
 		FetchedAt:    time.Now().UTC().Format(time.RFC3339),
 		Projects:     []ProjectItem{},
 		Repositories: []RepoItem{},
+		WorkItems:    []domain.WorkItem{},
 		Issues:       []IssueItem{},
 		Runs:         []RunItem{},
 		Reviews:      []ReviewItem{},
@@ -586,7 +614,6 @@ func (c *Client) SyncSnapshot(ctx context.Context, projectID string) RemoteSnaps
 	snap.Health = health
 
 	var wg sync.WaitGroup
-	var issueTopics []domain.CollabTopic
 	wg.Add(7)
 
 	go func() {
@@ -625,6 +652,17 @@ func (c *Client) SyncSnapshot(ctx context.Context, projectID string) RemoteSnaps
 	}()
 	go func() {
 		defer wg.Done()
+		items, err := c.ListWorkItems(ctx, projectID, "", "")
+		if err != nil {
+			addWarn("workItems", err)
+			return
+		}
+		mu.Lock()
+		snap.WorkItems = items
+		mu.Unlock()
+	}()
+	go func() {
+		defer wg.Done()
 		items, err := c.ListIssues(ctx, projectID)
 		if err != nil {
 			addWarn("issues", err)
@@ -656,30 +694,7 @@ func (c *Client) SyncSnapshot(ctx context.Context, projectID string) RemoteSnaps
 		snap.Reviews = items
 		mu.Unlock()
 	}()
-	go func() {
-		defer wg.Done()
-		items, err := c.ListCollabTopics(ctx, projectID)
-		if err != nil {
-			return
-		}
-		mu.Lock()
-		issueTopics = items
-		mu.Unlock()
-	}()
 	wg.Wait()
-	if len(issueTopics) > 0 && len(snap.Issues) > 0 {
-		byIssue := make(map[string]string, len(issueTopics))
-		for _, t := range issueTopics {
-			if t.LinkedIssueID != "" && t.ID != "" {
-				byIssue[t.LinkedIssueID] = t.ID
-			}
-		}
-		for i := range snap.Issues {
-			if tid, ok := byIssue[snap.Issues[i].ID]; ok {
-				snap.Issues[i].CollabTopicID = tid
-			}
-		}
-	}
 	return snap
 }
 
@@ -757,7 +772,7 @@ func (c *Client) doConditional(ctx context.Context, method, path string, body io
 		req.Header.Set("If-None-Match", etag)
 	}
 	limit := int64(4 << 20)
-	if method == http.MethodGet && strings.HasPrefix(path, "/api/collab/topics") {
+	if method == http.MethodGet && strings.HasPrefix(path, "/api/v1/work-items") {
 		limit = 16 << 20
 	}
 	var data []byte
@@ -837,22 +852,32 @@ func strField(m map[string]any, keys ...string) string {
 	return ""
 }
 
-// CollabTopicDetail is the platform's topic detail response.
-type CollabTopicDetail struct {
-	Topic     domain.CollabTopic             `json:"topic"`
-	Sources   []domain.CollabSource          `json:"sources"`
-	Entries   []domain.CollabEntry           `json:"entries"`
-	Questions []domain.CollabBlockingQuestion `json:"questions,omitempty"`
-	LatestRun *domain.CollabDispatchRun      `json:"latestRun,omitempty"`
-	Commands  []domain.CollabCommand         `json:"commands,omitempty"`
+// WorkItemDetail mirrors GET /api/v1/work-items/:id.
+type WorkItemDetail struct {
+	WorkItem         domain.WorkItem        `json:"workItem"`
+	CurrentCandidate *domain.Candidate      `json:"currentCandidate,omitempty"`
+	Candidates       []domain.Candidate     `json:"candidates"`
+	Entries          []domain.WorkItemEntry `json:"entries"`
+	Subtasks         []domain.WorkItem      `json:"subtasks"`
 }
 
-func collabAPIPath(topicID string) string { return "/api/collab/topics/" + url.PathEscape(topicID) }
-func (c *Client) CollabSyncState(ctx context.Context, projectID string) (CollabSyncState, error) {
+func workItemsAPIPath(workItemID string) string {
+	return "/api/v1/work-items/" + url.PathEscape(strings.TrimSpace(workItemID))
+}
+
+// GetWorkItemSyncState fetches GET /api/v1/work-items and computes a deterministic sync revision.
+func (c *Client) GetWorkItemSyncState(ctx context.Context, projectID string) (CollabSyncState, error) {
 	c.cacheMu.Lock()
 	cached := c.states[projectID]
 	c.cacheMu.Unlock()
-	path := "/api/collab/sync-state?projectId=" + url.QueryEscape(projectID)
+	q := url.Values{}
+	if strings.TrimSpace(projectID) != "" {
+		q.Set("projectId", strings.TrimSpace(projectID))
+	}
+	path := "/api/v1/work-items"
+	if enc := q.Encode(); enc != "" {
+		path += "?" + enc
+	}
 	raw, status, etag, err := c.doConditional(ctx, http.MethodGet, path, nil, cached.etag)
 	var out CollabSyncState
 	if err != nil {
@@ -867,8 +892,29 @@ func (c *Client) CollabSyncState(ctx context.Context, projectID string) (CollabS
 	if status >= 400 {
 		return out, &HTTPStatusError{StatusCode: status, body: raw, Message: extractAPIError(raw)}
 	}
-	if err := json.Unmarshal(raw, &out); err != nil {
+	var resp struct {
+		Items []domain.WorkItem `json:"items"`
+		Total int               `json:"total"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil {
 		return out, err
+	}
+	items := append([]domain.WorkItem(nil), resp.Items...)
+	sort.Slice(items, func(i, j int) bool { return items[i].ID < items[j].ID })
+	h := sha256.New()
+	var latest time.Time
+	for _, it := range items {
+		fmt.Fprintf(h, "%s|%s|%s|%d|%d|%d|%s\n", it.ID, it.Status, it.DeliveryStage, it.ContextVersion, it.DecisionRevision, it.ActiveRound, it.CurrentCandidateID)
+		if it.UpdatedAt.After(latest) {
+			latest = it.UpdatedAt
+		}
+	}
+	out = CollabSyncState{
+		Revision:   hex.EncodeToString(h.Sum(nil))[:16],
+		TopicCount: max(resp.Total, len(items)),
+	}
+	if !latest.IsZero() {
+		out.LatestUpdatedAt = latest.UTC().Format(time.RFC3339Nano)
 	}
 	c.cacheMu.Lock()
 	c.states[projectID] = syncCacheEntry{etag: etag, state: out}
@@ -876,76 +922,267 @@ func (c *Client) CollabSyncState(ctx context.Context, projectID string) (CollabS
 	return out, nil
 }
 
-func (c *Client) ListCollabTopics(ctx context.Context, projectID string) ([]domain.CollabTopic, error) {
-	var out []domain.CollabTopic
-	err := c.getJSON(ctx, "/api/collab/topics?projectId="+url.QueryEscape(projectID), &out)
+func (c *Client) SmartEntryWorkItem(ctx context.Context, req map[string]any) (map[string]any, error) {
+	var out map[string]any
+	err := c.postJSON(ctx, "/api/v1/work-items/smart-entry", req, &out)
 	return out, err
 }
-func (c *Client) GetCollabTopic(ctx context.Context, topicID string) (CollabTopicDetail, error) {
-	var out CollabTopicDetail
-	err := c.getJSON(ctx, collabAPIPath(topicID), &out)
-	return out, err
-}
-func (c *Client) BuildCollabDrop(ctx context.Context, topicID, entryID string) (domain.CollabDropBundle, error) {
-	var out struct {
-		Bundle domain.CollabDropBundle `json:"bundle"`
+
+func (c *Client) ListWorkItems(ctx context.Context, projectID, view, status string) ([]domain.WorkItem, error) {
+	q := url.Values{}
+	if strings.TrimSpace(projectID) != "" {
+		q.Set("projectId", strings.TrimSpace(projectID))
 	}
-	err := c.postJSON(ctx, collabAPIPath(topicID)+"/entries/"+url.PathEscape(entryID)+"/build-drop", struct{}{}, &out)
-	return out.Bundle, err
+	if strings.TrimSpace(view) != "" {
+		q.Set("view", strings.TrimSpace(view))
+	}
+	if strings.TrimSpace(status) != "" {
+		q.Set("status", strings.TrimSpace(status))
+	}
+	path := "/api/v1/work-items"
+	if enc := q.Encode(); enc != "" {
+		path += "?" + enc
+	}
+	var wrap struct {
+		Items []domain.WorkItem `json:"items"`
+	}
+	if err := c.getJSON(ctx, path, &wrap); err != nil {
+		return nil, err
+	}
+	if wrap.Items == nil {
+		return []domain.WorkItem{}, nil
+	}
+	return wrap.Items, nil
 }
-func (c *Client) CreateCollabTopic(ctx context.Context, req map[string]any) (domain.CollabTopic, error) {
-	var out domain.CollabTopic
-	err := c.postJSON(ctx, "/api/collab/topics", req, &out)
+
+func (c *Client) CreateWorkItem(ctx context.Context, req map[string]any) (domain.WorkItem, error) {
+	var wrap struct {
+		WorkItem domain.WorkItem `json:"workItem"`
+	}
+	err := c.postJSON(ctx, "/api/v1/work-items", req, &wrap)
+	return wrap.WorkItem, err
+}
+
+func (c *Client) GetWorkItem(ctx context.Context, workItemID string) (WorkItemDetail, error) {
+	var out WorkItemDetail
+	err := c.getJSON(ctx, workItemsAPIPath(workItemID), &out)
 	return out, err
 }
-func (c *Client) UpdateCollabTopic(ctx context.Context, topicID string, req map[string]any) (domain.CollabTopic, error) {
-	var out domain.CollabTopic
-	err := c.doJSON(ctx, http.MethodPut, collabAPIPath(topicID), req, &out)
-	return out, err
+
+func (c *Client) UpdateWorkItem(ctx context.Context, workItemID string, req map[string]any) (domain.WorkItem, error) {
+	var wrap struct {
+		WorkItem domain.WorkItem `json:"workItem"`
+	}
+	err := c.doJSON(ctx, http.MethodPatch, workItemsAPIPath(workItemID), req, &wrap)
+	return wrap.WorkItem, err
 }
-func (c *Client) DeleteCollabTopic(ctx context.Context, topicID string) error {
-	return c.doJSON(ctx, http.MethodDelete, collabAPIPath(topicID), nil, nil)
+
+func (c *Client) DeleteWorkItem(ctx context.Context, workItemID string) error {
+	return c.doJSON(ctx, http.MethodDelete, workItemsAPIPath(workItemID), nil, nil)
 }
-func (c *Client) UploadCollabSourceJSON(ctx context.Context, topicID string, req map[string]any) (domain.CollabSource, error) {
-	var out domain.CollabSource
-	err := c.postJSON(ctx, collabAPIPath(topicID)+"/sources", req, &out)
-	return out, err
-}
-func (c *Client) GetCollabDeliverySheet(ctx context.Context, topicID string) (domain.UnifiedDeliverySheet, error) {
-	var out domain.UnifiedDeliverySheet
-	err := c.getJSON(ctx, collabAPIPath(topicID)+"/delivery-sheet", &out)
-	return out, err
-}
-func (c *Client) CreateCollabDeliveryCandidate(ctx context.Context, topicID string, req map[string]any) (domain.DeliveryCandidate, error) {
-	var out domain.DeliveryCandidate
-	err := c.postJSON(ctx, collabAPIPath(topicID)+"/candidates", req, &out)
-	return out, err
-}
-func (c *Client) RecordCollabAcceptance(ctx context.Context, topicID string, req map[string]any) (domain.AcceptanceReceipt, error) {
-	var out domain.AcceptanceReceipt
-	err := c.postJSON(ctx, collabAPIPath(topicID)+"/accept", req, &out)
-	return out, err
-}
-func (c *Client) CreateCollabWorkRequest(ctx context.Context, req map[string]any) (map[string]any, error) {
+
+func (c *Client) CreateWorkItemSubtask(ctx context.Context, workItemID string, req map[string]any) (map[string]any, error) {
 	var out map[string]any
-	err := c.postJSON(ctx, "/api/collab/work-requests", req, &out)
+	err := c.postJSON(ctx, workItemsAPIPath(workItemID)+"/subtasks", req, &out)
 	return out, err
 }
-func (c *Client) RecordCollabReview(ctx context.Context, topicID string, req map[string]any) (map[string]any, error) {
+
+func (c *Client) UpdateWorkItemPolicy(ctx context.Context, workItemID string, req map[string]any) (domain.WorkItem, error) {
+	var wrap struct {
+		WorkItem domain.WorkItem `json:"workItem"`
+	}
+	err := c.doJSON(ctx, http.MethodPut, workItemsAPIPath(workItemID)+"/policy", req, &wrap)
+	return wrap.WorkItem, err
+}
+
+func (c *Client) DispatchWorkItem(ctx context.Context, workItemID string, req map[string]any) (map[string]any, error) {
 	var out map[string]any
-	err := c.postJSON(ctx, collabAPIPath(topicID)+"/reviews", req, &out)
+	err := c.postJSON(ctx, workItemsAPIPath(workItemID)+"/dispatch", req, &out)
 	return out, err
 }
-func (c *Client) RequestCollabTakeover(ctx context.Context, topicID string, req map[string]any) (map[string]any, error) {
+
+func (c *Client) CreateWorkItemEntry(ctx context.Context, workItemID string, req map[string]any) (domain.WorkItemEntry, error) {
+	var wrap struct {
+		Entry domain.WorkItemEntry `json:"entry"`
+	}
+	err := c.postJSON(ctx, workItemsAPIPath(workItemID)+"/entries", req, &wrap)
+	return wrap.Entry, err
+}
+
+func (c *Client) PatchWorkItemEntry(ctx context.Context, workItemID, entryID string, req map[string]any) (domain.WorkItemEntry, error) {
+	var wrap struct {
+		Entry domain.WorkItemEntry `json:"entry"`
+	}
+	err := c.doJSON(ctx, http.MethodPatch, workItemsAPIPath(workItemID)+"/entries/"+url.PathEscape(strings.TrimSpace(entryID)), req, &wrap)
+	return wrap.Entry, err
+}
+
+func (c *Client) ListWorkItemCandidates(ctx context.Context, workItemID string) ([]domain.Candidate, string, error) {
+	var wrap struct {
+		Candidates         []domain.Candidate `json:"candidates"`
+		CurrentCandidateID string             `json:"currentCandidateId"`
+	}
+	err := c.getJSON(ctx, workItemsAPIPath(workItemID)+"/candidates", &wrap)
+	return wrap.Candidates, wrap.CurrentCandidateID, err
+}
+
+func (c *Client) CreateWorkItemCandidate(ctx context.Context, workItemID string, req map[string]any) (domain.Candidate, domain.WorkItem, error) {
+	var wrap struct {
+		Candidate domain.Candidate `json:"candidate"`
+		WorkItem  domain.WorkItem  `json:"workItem"`
+	}
+	err := c.postJSON(ctx, workItemsAPIPath(workItemID)+"/candidates", req, &wrap)
+	return wrap.Candidate, wrap.WorkItem, err
+}
+
+func (c *Client) GetWorkItemDeliverySheet(ctx context.Context, workItemID string) (domain.WorkItemDeliverySheet, error) {
+	var out domain.WorkItemDeliverySheet
+	err := c.getJSON(ctx, workItemsAPIPath(workItemID)+"/delivery-sheet", &out)
+	return out, err
+}
+
+func (c *Client) CreateWorkItemConfirmChallenge(ctx context.Context, workItemID, candidateID, action string) (domain.WorkItemConfirmChallenge, error) {
+	var out domain.WorkItemConfirmChallenge
+	path := workItemsAPIPath(workItemID) + "/candidates/" + url.PathEscape(strings.TrimSpace(candidateID)) + "/confirm-challenge"
+	err := c.postJSON(ctx, path, map[string]any{"action": action}, &out)
+	return out, err
+}
+
+func (c *Client) RecordWorkItemReview(ctx context.Context, workItemID, candidateID string, req map[string]any) (map[string]any, error) {
 	var out map[string]any
-	err := c.postJSON(ctx, collabAPIPath(topicID)+"/request-takeover", req, &out)
+	path := workItemsAPIPath(workItemID) + "/candidates/" + url.PathEscape(strings.TrimSpace(candidateID)) + "/reviews"
+	err := c.postJSON(ctx, path, req, &out)
 	return out, err
 }
-func (c *Client) AcceptCollabTakeover(ctx context.Context, topicID string, req map[string]any) (map[string]any, error) {
+
+func (c *Client) RunWorkItemAutomatedReview(ctx context.Context, workItemID, candidateID string, req map[string]any) (map[string]any, error) {
 	var out map[string]any
-	err := c.postJSON(ctx, collabAPIPath(topicID)+"/accept-takeover", req, &out)
+	path := workItemsAPIPath(workItemID) + "/candidates/" + url.PathEscape(strings.TrimSpace(candidateID)) + "/reviews/run"
+	err := c.postJSON(ctx, path, req, &out)
 	return out, err
 }
+
+func (c *Client) AckWorkItemBlindSpots(ctx context.Context, workItemID, candidateID string, req map[string]any) (map[string]any, error) {
+	var out map[string]any
+	path := workItemsAPIPath(workItemID) + "/candidates/" + url.PathEscape(strings.TrimSpace(candidateID)) + "/blindspots/ack"
+	err := c.postJSON(ctx, path, req, &out)
+	return out, err
+}
+
+func (c *Client) RecordWorkItemSignoff(ctx context.Context, workItemID, candidateID string, req map[string]any) (map[string]any, error) {
+	var out map[string]any
+	path := workItemsAPIPath(workItemID) + "/candidates/" + url.PathEscape(strings.TrimSpace(candidateID)) + "/signoffs"
+	err := c.postJSON(ctx, path, req, &out)
+	return out, err
+}
+
+func (c *Client) GetWorkItemTMHImpact(ctx context.Context, workItemID, candidateID string) (map[string]any, error) {
+	var out map[string]any
+	path := workItemsAPIPath(workItemID) + "/candidates/" + url.PathEscape(strings.TrimSpace(candidateID)) + "/tmh-impact"
+	err := c.getJSON(ctx, path, &out)
+	return out, err
+}
+
+func (c *Client) RunWorkItemAutoTest(ctx context.Context, workItemID, candidateID string, req map[string]any) (map[string]any, error) {
+	var out map[string]any
+	path := workItemsAPIPath(workItemID) + "/candidates/" + url.PathEscape(strings.TrimSpace(candidateID)) + "/autotest/run"
+	err := c.postJSON(ctx, path, req, &out)
+	return out, err
+}
+
+func (c *Client) GetWorkItemTraceReplay(ctx context.Context, workItemID, candidateID string) (map[string]any, error) {
+	var out map[string]any
+	path := workItemsAPIPath(workItemID) + "/candidates/" + url.PathEscape(strings.TrimSpace(candidateID)) + "/trace-replay"
+	err := c.getJSON(ctx, path, &out)
+	return out, err
+}
+
+func (c *Client) PinTraceReplayGuardrail(ctx context.Context, workItemID, candidateID string, req map[string]any) (map[string]any, error) {
+	var out map[string]any
+	path := workItemsAPIPath(workItemID) + "/candidates/" + url.PathEscape(strings.TrimSpace(candidateID)) + "/trace-replay/pin"
+	err := c.postJSON(ctx, path, req, &out)
+	return out, err
+}
+
+func (c *Client) GetWorkItemROI(ctx context.Context, workItemID string) (domain.WorkItemROI, error) {
+	var out domain.WorkItemROI
+	err := c.getJSON(ctx, workItemsAPIPath(workItemID)+"/roi", &out)
+	return out, err
+}
+
+func (c *Client) DownloadWorkItemCandidateSnapshot(ctx context.Context, workItemID, candidateID string) (*http.Response, error) {
+	path := workItemsAPIPath(workItemID) + "/candidates/" + url.PathEscape(strings.TrimSpace(candidateID)) + "/snapshot"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+path, nil)
+	if err != nil {
+		return nil, err
+	}
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+	var tr http.RoundTripper = apiTransport
+	if c.http != nil && c.http.Transport != nil {
+		tr = c.http.Transport
+	}
+	client := &http.Client{Transport: tr, Timeout: 5 * time.Minute}
+	resp, err := doWithRetry(client, req, nil)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode >= 400 {
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		return nil, &HTTPStatusError{StatusCode: resp.StatusCode, body: raw, Message: fmt.Sprintf("snapshot returned HTTP %d: %s", resp.StatusCode, extractAPIError(raw))}
+	}
+	return resp, nil
+}
+
+// ---------- Taste Graph (/api/v1/taste/*) ----------
+
+func (c *Client) GetTasteReport(ctx context.Context, projectID string) (domain.TasteReport, error) {
+	var out domain.TasteReport
+	path := "/api/v1/taste/report"
+	if strings.TrimSpace(projectID) != "" {
+		path += "?projectId=" + url.QueryEscape(strings.TrimSpace(projectID))
+	}
+	err := c.getJSON(ctx, path, &out)
+	return out, err
+}
+
+func (c *Client) UpsertServerTasteAtoms(ctx context.Context, projectID string, atoms []domain.TasteAtom) ([]domain.TasteAtom, error) {
+	var wrap struct {
+		OK    bool               `json:"ok"`
+		Atoms []domain.TasteAtom `json:"atoms"`
+	}
+	err := c.postJSON(ctx, "/api/v1/taste/atoms", map[string]any{
+		"projectId": strings.TrimSpace(projectID),
+		"atoms":     atoms,
+	}, &wrap)
+	return wrap.Atoms, err
+}
+
+func (c *Client) DistillTasteFromWorkItem(ctx context.Context, workItemID, note string) (map[string]any, error) {
+	var out map[string]any
+	err := c.postJSON(ctx, "/api/v1/taste/distill-from-work-item", map[string]any{
+		"workItemId": strings.TrimSpace(workItemID),
+		"note":       strings.TrimSpace(note),
+	}, &out)
+	return out, err
+}
+
+func (c *Client) PublishServerTasteAtom(ctx context.Context, atomID, projectID, scope string, mandatory, promoteAsRule bool) (map[string]any, error) {
+	var out map[string]any
+	err := c.postJSON(ctx, "/api/v1/taste/publish", map[string]any{
+		"atomId":        strings.TrimSpace(atomID),
+		"projectId":     strings.TrimSpace(projectID),
+		"scope":         strings.TrimSpace(scope),
+		"mandatory":     mandatory,
+		"promoteAsRule": promoteAsRule,
+	}, &out)
+	return out, err
+}
+
+// ---------- Project Members & KB ----------
+
 func (c *Client) ListProjectMembers(ctx context.Context, projectID string) (map[string]any, error) {
 	pid := strings.TrimSpace(projectID)
 	var proj struct {
@@ -1008,156 +1245,24 @@ func (c *Client) ListProjectMembers(ctx context.Context, projectID string) (map[
 	}, nil
 }
 
-func (c *Client) PatchCollabEntry(ctx context.Context, topicID, entryID string, req map[string]any) (domain.CollabEntry, error) {
-	var out domain.CollabEntry
-	err := c.doJSON(ctx, http.MethodPatch, collabAPIPath(topicID)+"/entries/"+url.PathEscape(entryID), req, &out)
-	return out, err
-}
-func (c *Client) CreateCollabEntry(ctx context.Context, topicID string, req domain.CollabEntry) (domain.CollabEntry, error) {
-	var out domain.CollabEntry
-	err := c.postJSON(ctx, collabAPIPath(topicID)+"/entries", req, &out)
-	return out, err
-}
-func (c *Client) OrchestrateCollab(ctx context.Context, req map[string]any) (map[string]any, error) {
-	var out map[string]any
-	err := c.postJSON(ctx, "/api/collab/orchestrate", req, &out)
-	return out, err
-}
-func (c *Client) PolishCollabPrompt(ctx context.Context, req map[string]any) (map[string]any, error) {
-	var out map[string]any
-	err := c.postJSON(ctx, "/api/collab/polish-prompt", req, &out)
-	return out, err
-}
-func (c *Client) GetCollabDevices(ctx context.Context) (map[string]any, error) {
-	var out map[string]any
-	err := c.getJSON(ctx, "/api/collab/devices", &out)
-	return out, err
-}
-func (c *Client) SearchCollabKB(ctx context.Context, req map[string]any) (map[string]any, error) {
-	var out map[string]any
-	err := c.postJSON(ctx, "/api/collab/kb/search", req, &out)
-	return out, err
-}
-func (c *Client) GetCollabKBDocument(ctx context.Context, source, docPath, projectID string) (map[string]any, error) {
-	var out map[string]any
-	q := url.Values{}
-	if source != "" {
-		q.Set("source", source)
-	}
-	q.Set("path", docPath)
-	if projectID != "" {
-		q.Set("projectId", projectID)
-	}
-	err := c.getJSON(ctx, "/api/collab/kb/document?"+q.Encode(), &out)
-	return out, err
-}
-func (c *Client) GetCollabRstackSummary(ctx context.Context, topicID string) (map[string]any, error) {
-	var out map[string]any
-	q := ""
-	if topicID != "" {
-		q = "?topicId=" + url.QueryEscape(topicID)
-	}
-	err := c.getJSON(ctx, "/api/collab/rstack-summary"+q, &out)
-	return out, err
-}
-func (c *Client) RecordCollabDispatchRun(ctx context.Context, req map[string]any) (map[string]any, error) {
-	var out map[string]any
-	err := c.postJSON(ctx, "/api/collab/dispatch-runs", req, &out)
-	return out, err
-}
-func (c *Client) CollabDeviceHeartbeat(ctx context.Context, req map[string]any) error {
-	return c.postJSON(ctx, "/api/collab/devices/heartbeat", req, nil)
-}
-func (c *Client) ClaimCollabCommands(ctx context.Context, deviceID string) ([]domain.CollabCommand, error) {
-	var out struct {
-		Commands []domain.CollabCommand `json:"commands"`
-	}
-	err := c.getJSON(ctx, "/api/collab/commands/claim?deviceId="+url.QueryEscape(deviceID), &out)
-	return out.Commands, err
-}
-func (c *Client) GetCollabTopicRules(ctx context.Context, topicID, query string) ([]domain.CollabRuleRef, []domain.CollabRuleConflict, error) {
-	var out struct {
-		Rules     []domain.CollabRuleRef      `json:"rules"`
-		Conflicts []domain.CollabRuleConflict `json:"conflicts"`
-	}
-	path := collabAPIPath(topicID) + "/rules"
-	if strings.TrimSpace(query) != "" {
-		path += "?q=" + url.QueryEscape(query)
-	}
-	err := c.getJSON(ctx, path, &out)
-	return out.Rules, out.Conflicts, err
-}
-func (c *Client) ProxyCollabGet(ctx context.Context, path string) (map[string]any, error) {
+func (c *Client) ProxyGet(ctx context.Context, path string) (map[string]any, error) {
 	var out map[string]any
 	err := c.getJSON(ctx, path, &out)
 	return out, err
 }
-func (c *Client) ProxyCollabPost(ctx context.Context, path string, body any) (map[string]any, error) {
+
+func (c *Client) ProxyPost(ctx context.Context, path string, body any) (map[string]any, error) {
 	var out map[string]any
 	err := c.postJSON(ctx, path, body, &out)
 	return out, err
 }
-func (c *Client) ProxyCollabMultipartUpload(ctx context.Context, topicID, contentType string, body io.Reader) (domain.CollabSource, error) {
-	var out domain.CollabSource
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+collabAPIPath(topicID)+"/sources", body)
-	if err != nil {
-		return out, err
-	}
-	req.Header.Set("Content-Type", contentType)
-	if c.token != "" {
-		req.Header.Set("Authorization", "Bearer "+c.token)
-	}
-	client := &http.Client{Transport: apiTransport, Timeout: 5 * time.Minute}
-	res, err := client.Do(req)
-	if err != nil {
-		return out, err
-	}
-	defer res.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(res.Body, 2<<20))
-	if err != nil {
-		return out, err
-	}
-	if res.StatusCode >= 400 {
-		return out, &HTTPStatusError{StatusCode: res.StatusCode, body: raw, Message: extractAPIError(raw)}
-	}
-	if err := json.Unmarshal(raw, &out); err != nil {
-		return out, err
-	}
-	return out, nil
-}
-func (c *Client) StreamCollabSourceRaw(ctx context.Context, topicID, sourceID, rangeHeader string) (*http.Response, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+collabAPIPath(topicID)+"/sources/"+url.PathEscape(sourceID)+"/raw", nil)
-	if err != nil {
-		return nil, err
-	}
-	if c.token != "" {
-		req.Header.Set("Authorization", "Bearer "+c.token)
-	}
-	if rangeHeader != "" {
-		req.Header.Set("Range", rangeHeader)
-	}
-	client := &http.Client{Transport: apiTransport, Timeout: 5 * time.Minute}
-	resp, err := doWithRetry(client, req, nil)
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode >= 400 || resp.StatusCode == http.StatusNotModified {
-		defer resp.Body.Close()
-		raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-		if err != nil {
-			return nil, err
-		}
-		return nil, &HTTPStatusError{StatusCode: resp.StatusCode, body: raw, Message: fmt.Sprintf("source returned HTTP %d: %s", resp.StatusCode, extractAPIError(raw))}
-	}
-	return resp, nil
-}
 
-// StreamWebuddyEvents opens a long-lived SSE stream to the remote server's /api/webuddy/events endpoint.
-func (c *Client) StreamWebuddyEvents(ctx context.Context) (*http.Response, error) {
+// StreamADEEvents opens a long-lived SSE stream to the remote server's /api/v1/events endpoint.
+func (c *Client) StreamADEEvents(ctx context.Context) (*http.Response, error) {
 	if strings.TrimSpace(c.baseURL) == "" {
 		return nil, errors.New("serverUrl is not configured")
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/api/webuddy/events", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/api/v1/events", nil)
 	if err != nil {
 		return nil, err
 	}
@@ -1165,7 +1270,11 @@ func (c *Client) StreamWebuddyEvents(ctx context.Context) (*http.Response, error
 	if c.token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.token)
 	}
-	client := &http.Client{Transport: apiTransport}
+	var tr http.RoundTripper = apiTransport
+	if c.http != nil && c.http.Transport != nil {
+		tr = c.http.Transport
+	}
+	client := &http.Client{Transport: tr}
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
@@ -1185,7 +1294,7 @@ func (c *Client) SyncWorkspaceSessions(ctx context.Context, payload map[string]a
 		Items    []domain.WorkspaceSessionSync `json:"items"`
 		Notified int                           `json:"notified"`
 	}
-	if err := c.doJSON(ctx, http.MethodPost, "/api/collab/workspace-sessions/sync", payload, &out); err != nil {
+	if err := c.doJSON(ctx, http.MethodPost, "/api/v1/workspace-sessions/sync", payload, &out); err != nil {
 		return nil, 0, err
 	}
 	return out.Items, out.Notified, nil
@@ -1200,7 +1309,7 @@ func (c *Client) ListWorkspaceSessions(ctx context.Context, scope, projectID str
 	if strings.TrimSpace(projectID) != "" {
 		q.Set("projectId", strings.TrimSpace(projectID))
 	}
-	ep := "/api/collab/workspace-sessions"
+	ep := "/api/v1/workspace-sessions"
 	if enc := q.Encode(); enc != "" {
 		ep += "?" + enc
 	}
@@ -1221,7 +1330,7 @@ func (c *Client) GetWorkspaceSession(ctx context.Context, id string) (domain.Wor
 	var out struct {
 		Item domain.WorkspaceSessionSync `json:"item"`
 	}
-	if err := c.doJSON(ctx, http.MethodGet, "/api/collab/workspace-sessions/"+url.PathEscape(strings.TrimSpace(id)), nil, &out); err != nil {
+	if err := c.doJSON(ctx, http.MethodGet, "/api/v1/workspace-sessions/"+url.PathEscape(strings.TrimSpace(id)), nil, &out); err != nil {
 		return domain.WorkspaceSessionSync{}, err
 	}
 	return out.Item, nil
@@ -1240,8 +1349,53 @@ func (c *Client) NotifyWorkspaceSession(ctx context.Context, id, projectID, note
 	if strings.TrimSpace(note) != "" {
 		body["note"] = strings.TrimSpace(note)
 	}
-	if err := c.doJSON(ctx, http.MethodPost, "/api/collab/workspace-sessions/"+url.PathEscape(strings.TrimSpace(id))+"/notify", body, &out); err != nil {
+	if err := c.doJSON(ctx, http.MethodPost, "/api/v1/workspace-sessions/"+url.PathEscape(strings.TrimSpace(id))+"/notify", body, &out); err != nil {
 		return 0, err
 	}
 	return out.Queued, nil
+}
+
+// SendHubDeviceHeartbeat posts device presence and capabilities to /api/v1/hub/devices/heartbeat.
+func (c *Client) SendHubDeviceHeartbeat(ctx context.Context, payload map[string]any) (map[string]any, error) {
+	var out map[string]any
+	if err := c.doJSON(ctx, http.MethodPost, "/api/v1/hub/devices/heartbeat", payload, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// ReportHubTokenUsage submits token accounting events to /api/v1/hub/usage/report.
+func (c *Client) ReportHubTokenUsage(ctx context.Context, deviceID, deviceName string, events []map[string]any) (map[string]any, error) {
+	var out map[string]any
+	body := map[string]any{
+		"deviceId":   strings.TrimSpace(deviceID),
+		"deviceName": strings.TrimSpace(deviceName),
+		"events":     events,
+	}
+	if err := c.doJSON(ctx, http.MethodPost, "/api/v1/hub/usage/report", body, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// FetchHubOverview fetches lightweight Cloud Hub overview metrics for the signed-in user.
+func (c *Client) FetchHubOverview(ctx context.Context) (map[string]any, error) {
+	var out map[string]any
+	if err := c.doJSON(ctx, http.MethodGet, "/api/v1/hub/overview?scope=mine&range=14d", nil, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// FetchHubRuntimeKeys fetches authorized device-syncable keys (masked summaries for team-shared keys).
+func (c *Client) FetchHubRuntimeKeys(ctx context.Context, deviceID string) (map[string]any, error) {
+	ep := "/api/v1/hub/devices/runtime-keys"
+	if did := strings.TrimSpace(deviceID); did != "" {
+		ep += "?deviceId=" + url.QueryEscape(did)
+	}
+	var out map[string]any
+	if err := c.doJSON(ctx, http.MethodGet, ep, nil, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
 }

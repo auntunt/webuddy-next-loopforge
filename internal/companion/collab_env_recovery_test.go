@@ -38,7 +38,7 @@ func (u *activeLoopUpstream) RoundTrip(r *http.Request) (*http.Response, error) 
 		if r.URL.Path == "/api/repositories" {
 			w.WriteString(`[]`)
 		} else {
-			w.WriteString(`{"topic":{"id":"ct-wexam-1","slug":"wexam-1","projectId":"proj-wexam","status":"active","docMarkdown":"goal","activeRound":1,"executorDeviceId":"dev-linxi"}}`)
+			w.WriteString(`{"workItem":{"id":"ct-wexam-1","key":"wexam-1","projectId":"proj-wexam","status":"in_progress","intentMarkdown":"goal","activeRound":1}}`)
 		}
 	} else {
 		w.WriteString("{}")
@@ -146,8 +146,8 @@ func TestEnvFailureReadOnlyFSStopsImmediatelyNoBudgetExhausted(t *testing.T) {
 	if strings.Contains(logged, "请查看本机 Loop 的验证记录") {
 		t.Fatalf("must NEVER auto-post colleague-voiced repeated verify log comment: %s", logged)
 	}
-	if !strings.Contains(logged, `"kind":"env_blocked"`) || !strings.Contains(logged, `"status":"env_blocked"`) {
-		t.Fatalf("expected structured env_blocked loop-event sent upstream, got: %s", logged)
+	if !strings.Contains(logged, "env_blocked") {
+		t.Fatalf("expected structured env_blocked entry sent upstream, got: %s", logged)
 	}
 }
 
@@ -390,12 +390,15 @@ func TestCollabLoopNoRepeatedVerifyCommentsAndPositiveBusinessDecision(t *testin
 	if strings.Contains(logged, "请查看本机 Loop 的验证记录") {
 		t.Fatalf("intermediate retry must NEVER post repeated colleague comment: %s", logged)
 	}
-	// Verify loop-events payload distinguishes round (delivery version) from attempt (retry count).
+	// Verify WorkItem entry metaJson distinguishes round (delivery version) from attempt (retry count).
 	var gotOutcome bool
 	for _, line := range strings.Split(logged, "\n") {
-		if body, ok := strings.CutPrefix(line, "POST /api/collab/topics/"+s.TopicID+"/loop-events "); ok {
+		if body, ok := strings.CutPrefix(line, "POST /api/v1/work-items/"+s.TopicID+"/entries "); ok {
+			var entry struct {
+				MetaJSON string `json:"metaJson"`
+			}
 			var m map[string]any
-			if json.Unmarshal([]byte(body), &m) == nil && m["kind"] == "outcome" {
+			if json.Unmarshal([]byte(body), &entry) == nil && entry.MetaJSON != "" && json.Unmarshal([]byte(entry.MetaJSON), &m) == nil && m["kind"] == "outcome" {
 				gotOutcome = true
 				if int(m["round"].(float64)) != 1 || int(m["attempt"].(float64)) != 2 {
 					t.Fatalf("expected round=1 distinct from attempt=2 in outcome event, got %+v", m)

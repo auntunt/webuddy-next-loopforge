@@ -1000,6 +1000,7 @@ async function boot(){
   settleBootLoader();
   if(!['approvals','issues','runs','sops'].includes(state.currentView))preloadApprovalBadge();
   restoreRequirementComposer();
+  window.WebuddyADE?.connectADEEventStream?.();
 }
 const BOOT_LOADER_CHAT_TIMEOUT_MS=8000;
 let nativeChatReady=false,bootLoaderTimer=0;
@@ -1123,6 +1124,9 @@ function bind(){
   $('#commandPaletteTrigger').onclick=openCommandPalette;
   $('#commandPalette').onclick=e=>{if(e.target===$('#commandPalette'))closeCommandPalette()};
   $('#commandSearch').oninput=renderCommandResults;
+  $$('#adeModeSwitch [data-ade-mode]').forEach(btn=>{
+    btn.onclick=()=>window.WebuddyADE?.setMode?.(btn.dataset.adeMode||'focus');
+  });
   $('#commandResults').onclick=e=>{const item=e.target.closest('[data-command-index]');if(item)executeCommand(Number(item.dataset.commandIndex))};
   $('#commandResults').onmousemove=e=>{const item=e.target.closest('[data-command-index]');if(!item)return;const idx=Number(item.dataset.commandIndex);if(idx!==commandSelectedIndex){commandSelectedIndex=idx;highlightCommandSelection()}};
   $$('[data-issue-view]').forEach(btn=>btn.onclick=()=>setIssueView(btn.dataset.issueView));
@@ -1431,6 +1435,7 @@ function bind(){
       const cu=new URL(location.href);cu.searchParams.delete('topicId');cu.searchParams.delete('projectId');cu.hash='#/collab';history.replaceState(null,'',cu);
       if(typeof collabRender==='function')collabRender();
       loadCollabView();
+      window.WebuddyADE?.mountFocusWorkspace?.('#collabRoot');
     }
     if(typeof refreshWebuddyFloatingReview==='function')refreshWebuddyFloatingReview();
     if($('#sopsView').classList.contains('active'))refreshWorkflowMetrics();

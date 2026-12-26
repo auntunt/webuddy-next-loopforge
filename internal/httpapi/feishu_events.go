@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -24,7 +25,7 @@ import (
 var (
 	feishuMentionRe              = regexp.MustCompile(`@_user_\d+\s*`)
 	feishuLeadingMentionRe       = regexp.MustCompile(`^(?:@_user_\d+\s*)+`)
-	feishuStructuredRefRe        = regexp.MustCompile(`^(?:ct_[0-9a-fA-F-]{4,}|[0-9a-fA-F]{8}-[0-9a-fA-F-]{4,}|[A-Za-z][A-Za-z0-9_-]{1,15}-\d+)$`)
+	feishuStructuredRefRe        = regexp.MustCompile(`^(?:wi_[0-9a-fA-F-]{4,}|ct_[0-9a-fA-F-]{4,}|[0-9a-fA-F]{8}-[0-9a-fA-F-]{4,}|[A-Za-z][A-Za-z0-9_-]{1,15}-\d+)$`)
 	feishuHexShortRe             = regexp.MustCompile(`^[0-9a-fA-F]{6,12}$`)
 	feishuHexLetterRe            = regexp.MustCompile(`[a-fA-F]`)
 	feishuDigitsOnlyRe           = regexp.MustCompile(`^\d+$`)
@@ -41,13 +42,13 @@ var (
 	feishuRoleFirstCompactRe     = regexp.MustCompile(`^(?:再|并|然后|接着|最后|另外|改为|改由)?(?:质量|代码|技术|业务|最终)?(执行人|负责人|开发人|开发人员|复核人|审核人|审查人|评审人|把关人|复审人|审校人|核验人|测试负责人|测试人|测试人员|质检人|质检员|代码评审人|代码审查人|代码评审|代码审查|QA|qa|Qa|签收人|验收人)(.+)$`)
 	feishuReplyCmdPrefixRe       = regexp.MustCompile("(?s)^(?:/reply|回复|答复)(?:[ \\t\\x{3000}]*[:：]\\s*|\\s+)(.*)$")
 	feishuReplyNoGapCmdRe        = regexp.MustCompile("(?s)^(?:回复|答复)([^\\s:：].*)$")
-	feishuReplyURLRefRe          = regexp.MustCompile("^(?:[>＞][ \\t\\x{3000}]*)*(?:(?:任务链接|直达任务|链接|详情|地址|见)[ \\t\\x{3000}]*[:：]?[ \\t\\x{3000}]*)?(?:\\[([^\\]]*)\\]\\()?<?https?://[^\\s<>()（）\\[\\]【】]+#collab:(ct_[0-9a-fA-F-]+)[^\\s<>()（）\\[\\]【】，,；;。！？!]*>?\\)?")
-	feishuReplyAnyURLRefRe       = regexp.MustCompile("https?://[^\\s<>()（）\\[\\]【】]+#collab:(ct_[0-9a-fA-F-]+)[^\\s<>()（）\\[\\]【】，,；;。！？!]*")
+	feishuReplyURLRefRe          = regexp.MustCompile("^(?:[>＞][ \\t\\x{3000}]*)*(?:(?:任务链接|直达任务|链接|详情|地址|见)[ \\t\\x{3000}]*[:：]?[ \\t\\x{3000}]*)?(?:\\[([^\\]]*)\\]\\()?<?https?://[^\\s<>()（）\\[\\]【】]+#(?:collab|workitem):((?:wi|ct)_[0-9a-fA-F-]+)[^\\s<>()（）\\[\\]【】，,；;。！？!]*>?\\)?")
+	feishuReplyAnyURLRefRe       = regexp.MustCompile("https?://[^\\s<>()（）\\[\\]【】]+#(?:collab|workitem):((?:wi|ct)_[0-9a-fA-F-]+)[^\\s<>()（）\\[\\]【】，,；;。！？!]*")
 	feishuReplyCardLineRefRe     = regexp.MustCompile("^(?:[>＞][ \\t\\x{3000}]*)*(?:(?:\\*\\*|__)?(?:任务|议题)[ \\t\\x{3000}]*[:：]?[ \\t\\x{3000}]*)?([^\\r\\n]{0,200}?)[（(\\[【][ \\t\\x{3000}]*(?:短号|编号|ID|id)[ \\t\\x{3000}]*[:：]?[ \\t\\x{3000}]*(?:`)?([#＃]?[A-Za-z0-9_-]{4,64})(?:`)?[ \\t\\x{3000}]*[）)\\]】](?:\\*\\*|__)?")
 	feishuReplyLabeledRefRe      = regexp.MustCompile("^(?:[>＞][ \\t\\x{3000}]*)*(?:[（(\\[【`]\\s*)?(?:(?:(?:任务|议题)[ \\t\\x{3000}]*)?(?:短号|编号|ID|id)[ \\t\\x{3000}]*[:：]?[ \\t\\x{3000}]*|(?:任务|议题)[ \\t\\x{3000}]+)([#＃]?[^\\s，,；;。！？!?:：）)\\]】`]+)(?:[ \\t\\x{3000}]*[）)\\]】`])?")
-	feishuReplyBareRefPrefixRe   = regexp.MustCompile("^(?:[>＞][ \\t\\x{3000}]*)*(?:(?:\\*\\*|__|\\*)?[ \\t\\x{3000}]*)?(?:[（(\\[【`]\\s*)?([#＃]?(?:ct_[0-9a-fA-F-]{4,}|[0-9a-fA-F]{8}-[0-9a-fA-F-]{4,}|[A-Za-z][A-Za-z0-9_-]{1,15}-\\d+|[0-9a-fA-F]{6,12}))(?:[ \\t\\x{3000}]*[）)\\]】`])?(?:\\*\\*|__|\\*)?")
+	feishuReplyBareRefPrefixRe   = regexp.MustCompile("^(?:[>＞][ \\t\\x{3000}]*)*(?:(?:\\*\\*|__|\\*)?[ \\t\\x{3000}]*)?(?:[（(\\[【`]\\s*)?([#＃]?(?:wi_[0-9a-fA-F-]{4,}|ct_[0-9a-fA-F-]{4,}|[0-9a-fA-F]{8}-[0-9a-fA-F-]{4,}|[A-Za-z][A-Za-z0-9_-]{1,15}-\\d+|[0-9a-fA-F]{6,12}))(?:[ \\t\\x{3000}]*[）)\\]】`])?(?:\\*\\*|__|\\*)?")
 	feishuIssueKeyScanRe         = regexp.MustCompile(`(?i)\b([A-Za-z][A-Za-z0-9_-]{1,15}-\d+)\b`)
-	feishuCollabIDScanRe         = regexp.MustCompile(`(?i)\b(ct_[0-9a-fA-F-]{4,})\b`)
+	feishuCollabIDScanRe         = regexp.MustCompile(`(?i)\b((?:wi|ct)_[0-9a-fA-F-]{4,})\b`)
 	feishuShortParenScanRe       = regexp.MustCompile("[（(\\[【][ \\t\\x{3000}]*(?:短号|编号|ID|id)[ \\t\\x{3000}]*[:：]?[ \\t\\x{3000}]*(?:`)?([#＃]?[A-Za-z0-9_-]{4,64})(?:`)?[ \\t\\x{3000}]*[）)\\]】]")
 	feishuLabeledLineScanRe      = regexp.MustCompile("(?m)^[ \\t\\x{3000}]*(?:[>＞][ \\t\\x{3000}]*)*(?:\\*\\*|__)?(?:(?:任务|议题)[ \\t\\x{3000}]*)?(?:短号|编号|ID|id)(?:\\*\\*|__)?[ \\t\\x{3000}]*[:：][ \\t\\x{3000}]*(?:`)?([#＃]?[A-Za-z0-9_-]{4,64})(?:`)?[ \\t\\x{3000}]*$")
 	feishuCardHeadingLineRe      = regexp.MustCompile(`^(?:[>＞][ \t\x{3000}]*)*#{1,4}[ \t]+[^\r\n]+$`)
@@ -63,6 +64,34 @@ var (
 	feishuASCIILoginRe           = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9._-]{1,23}$`)
 )
 
+type feishuHandlers struct {
+	*deps
+	workItems     *workItemsHandlers
+	notifications *notificationHandlers
+	router        http.Handler
+	feishuDedupMu sync.Mutex
+	feishuDedup   map[string]*feishuEventState
+}
+
+func (h *feishuHandlers) userCanAccessProjectMember(projectID string, userID int64, write bool) bool {
+	if write {
+		return h.projectMemberWrites(projectID, userID)
+	}
+	return h.projectMemberReads(projectID, userID)
+}
+
+func (h *feishuHandlers) lookupUserDisplayName(userID int64) string {
+	return lookupUserDisplayNameInStore(h.repo, userID)
+}
+
+func (h *feishuHandlers) getWorkItemAsTopic(id string) (domain.WorkItem, bool) {
+	if h.repo == nil {
+		return domain.WorkItem{}, false
+	}
+	wi, ok, err := h.repo.GetWorkItem(id)
+	return wi, ok && err == nil
+}
+
 type feishuEventState struct {
 	inFlight  bool
 	retrying  bool
@@ -74,7 +103,7 @@ type feishuEventState struct {
 	updatedAt time.Time
 }
 
-func (h *collabHandlers) beginFeishuEvent(eventID string) (existing *feishuEventState, retryReply bool, skip bool) {
+func (h *feishuHandlers) beginFeishuEvent(eventID string) (existing *feishuEventState, retryReply bool, skip bool) {
 	eventID = strings.TrimSpace(eventID)
 	if eventID == "" {
 		return nil, false, false
@@ -124,11 +153,11 @@ func (h *collabHandlers) beginFeishuEvent(eventID string) (existing *feishuEvent
 	return nil, false, false
 }
 
-func (h *collabHandlers) finishFeishuEvent(eventID string, bot domain.NotificationBot, messageID, chatID, action, topicID, replyMD string, replySent bool, lastErr string, drop bool) {
+func (h *feishuHandlers) finishFeishuEvent(eventID string, bot domain.NotificationBot, messageID, chatID, action, topicID, replyMD string, replySent bool, lastErr string, drop bool) {
 	h.finishFeishuEventWithReplyID(eventID, bot, messageID, "", chatID, action, topicID, replyMD, replySent, lastErr, drop)
 }
 
-func (h *collabHandlers) finishFeishuEventWithReplyID(eventID string, bot domain.NotificationBot, messageID, replyMessageID, chatID, action, topicID, replyMD string, replySent bool, lastErr string, drop bool) {
+func (h *feishuHandlers) finishFeishuEventWithReplyID(eventID string, bot domain.NotificationBot, messageID, replyMessageID, chatID, action, topicID, replyMD string, replySent bool, lastErr string, drop bool) {
 	eventID = strings.TrimSpace(eventID)
 	if eventID == "" {
 		return
@@ -174,7 +203,7 @@ func (h *collabHandlers) finishFeishuEventWithReplyID(eventID string, bot domain
 	}
 }
 
-func (h *collabHandlers) scheduleFeishuReplyRetry(eventID string, bot domain.NotificationBot, messageID, chatID, action, topicID, replyMD string) {
+func (h *feishuHandlers) scheduleFeishuReplyRetry(eventID string, bot domain.NotificationBot, messageID, chatID, action, topicID, replyMD string) {
 	eventID = strings.TrimSpace(eventID)
 	if eventID == "" || strings.TrimSpace(replyMD) == "" {
 		return
@@ -266,7 +295,7 @@ func (h *collabHandlers) scheduleFeishuReplyRetry(eventID string, bot domain.Not
 
 // recoverPendingFeishuReceipts resumes automatic redelivery for ALL recent unsent Feishu
 // receipt cards persisted before a server restart using cursor-based pagination.
-func (h *collabHandlers) recoverPendingFeishuReceipts() {
+func (h *feishuHandlers) recoverPendingFeishuReceipts() {
 	if h == nil || h.repo == nil || h.notifications == nil || h.notifications.service == nil {
 		return
 	}
@@ -348,7 +377,7 @@ type feishuMentionBinding struct {
 	IsBot       bool
 }
 
-func (h *collabHandlers) findFeishuBotForEvent(botParamID, appID, token, chatID string) (domain.NotificationBot, bool) {
+func (h *feishuHandlers) findFeishuBotForEvent(botParamID, appID, token, chatID string) (domain.NotificationBot, bool) {
 	if h.repo == nil {
 		return domain.NotificationBot{}, false
 	}
@@ -388,7 +417,7 @@ func (h *collabHandlers) findFeishuBotForEvent(botParamID, appID, token, chatID 
 
 // handleFeishuWSEvent handles events delivered over Feishu Open Platform official
 // WebSocket Long Connection (wss://) — zero public webhook URL required.
-func (h *collabHandlers) handleFeishuWSEvent(ctx context.Context, bot domain.NotificationBot, _ string, rawPayload []byte) error {
+func (h *feishuHandlers) handleFeishuWSEvent(ctx context.Context, bot domain.NotificationBot, _ string, rawPayload []byte) error {
 	var env feishuEventEnvelope
 	if err := json.Unmarshal(rawPayload, &env); err != nil {
 		return fmt.Errorf("decode feishu ws event: %w", err)
@@ -404,7 +433,7 @@ func (h *collabHandlers) handleFeishuWSEvent(ctx context.Context, bot domain.Not
 // feishuEvents handles official Feishu Open Platform HTTP Event Subscription callbacks:
 // 1. url_verification challenge handshake
 // 2. im.message.receive_v1: full Webuddy daily coordination commands or topic creation
-func (h *collabHandlers) feishuEvents(c *gin.Context) {
+func (h *feishuHandlers) feishuEvents(c *gin.Context) {
 	var env feishuEventEnvelope
 	if err := c.ShouldBindJSON(&env); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid feishu event payload"})
@@ -448,7 +477,7 @@ func (h *collabHandlers) feishuEvents(c *gin.Context) {
 	c.JSON(http.StatusOK, resp)
 }
 
-func (h *collabHandlers) processFeishuEvent(ctx context.Context, bot domain.NotificationBot, env feishuEventEnvelope) (string, string, error) {
+func (h *feishuHandlers) processFeishuEvent(ctx context.Context, bot domain.NotificationBot, env feishuEventEnvelope) (string, string, error) {
 	eventID := strings.TrimSpace(env.Header.EventID)
 	msgID := env.Event.Message.MessageID
 	chatID := env.Event.Message.ChatID
@@ -492,7 +521,7 @@ func (h *collabHandlers) processFeishuEvent(ctx context.Context, bot domain.Noti
 	return action, topicID, nil
 }
 
-func (h *collabHandlers) executeFeishuEvent(ctx context.Context, bot domain.NotificationBot, env feishuEventEnvelope) (string, string, string, error) {
+func (h *feishuHandlers) executeFeishuEvent(ctx context.Context, bot domain.NotificationBot, env feishuEventEnvelope) (string, string, string, error) {
 	if env.Header.EventType != "im.message.receive_v1" {
 		return "ignored:" + env.Header.EventType, "", "", nil
 	}
@@ -613,7 +642,7 @@ func (h *collabHandlers) executeFeishuEvent(ctx context.Context, bot domain.Noti
 	}
 	if isReplyCmd {
 		parsed := h.parseFeishuReplyStructure(replyRest)
-		var topic domain.CollabTopic
+		var topic domain.WorkItem
 		var errMsg, answer string
 		if parsed.malformed {
 			return "reply_error", "", "### 回复失败\n未能识别完整的任务编号，为避免答错任务已停止提交。\n\n用法：`回复 <任务短ID> <答复内容>`", nil
@@ -649,9 +678,9 @@ func (h *collabHandlers) executeFeishuEvent(ctx context.Context, bot domain.Noti
 		}
 		if parsed.explicit && len(parsed.refs) > 0 {
 			// Verify EVERY extracted reference (card short ID, issue key, URL, Markdown link label, trailing short ID)
-			// resolves cleanly and agrees on the EXACT same topic and project!
+			// resolves cleanly and agrees on the EXACT same workItem and project!
 			answer = parsed.answer
-			var resolved domain.CollabTopic
+			var resolved domain.WorkItem
 			for idxRef, ref := range parsed.refs {
 				candTopic, refErr := h.resolveFeishuTopic(replyProjectID, ref, true, replyExplicitProject)
 				if refErr != "" {
@@ -670,7 +699,7 @@ func (h *collabHandlers) executeFeishuEvent(ctx context.Context, bot domain.Noti
 			topic = resolved
 			if errMsg == "" && quotedTopicID != "" && topic.ID != quotedTopicID {
 				quotedTitle := quotedTopicID
-				if qt, ok, _ := h.repo.GetCollabTopic(quotedTopicID); ok && strings.TrimSpace(qt.Title) != "" {
+				if qt, ok := h.getWorkItemAsTopic(quotedTopicID); ok && strings.TrimSpace(qt.Title) != "" {
 					quotedTitle = fmt.Sprintf("「%s」（`%s`）", qt.Title, feishuShortID(qt.ID))
 				}
 				return "reply_error", "", fmt.Sprintf("### 回复目标冲突，已停止提交\n你引用的消息对应任务 %s，但消息中指定的编号指向任务「%s」（`%s`）。请确认目标后重新发送。", quotedTitle, topic.Title, feishuShortID(topic.ID)), nil
@@ -679,7 +708,7 @@ func (h *collabHandlers) executeFeishuEvent(ctx context.Context, bot domain.Noti
 				answer = stripCopiedFeishuTopicPrefix(answer, topic)
 			}
 		} else if quotedTopicID != "" {
-			qt, ok, _ := h.repo.GetCollabTopic(quotedTopicID)
+			qt, ok := h.getWorkItemAsTopic(quotedTopicID)
 			if !ok {
 				return "reply_error", "", "### 回复失败\n所引用消息对应的任务不存在，请改用 `回复 <任务短ID> <答复内容>`。", nil
 			}
@@ -714,8 +743,8 @@ func (h *collabHandlers) executeFeishuEvent(ctx context.Context, bot domain.Noti
 			return "reply_no_open_question", topic.ID, fmt.Sprintf("### 任务「%s」当前没有待答复的阻塞问题\n%s", topic.Title, feishuTopicLinkLine(publicBase, topic.ID)), nil
 		}
 		code, body := h.invokeFeishuInternalAPI(ctx, bot, senderOpenID, http.MethodPost,
-			"/api/collab/topics/"+url.PathEscape(topic.ID)+"/questions/"+url.PathEscape(qID)+"/reply",
-			map[string]any{"reply": answer, "requestId": "feishu-" + nonEmptyStr(env.Header.EventID, randomID())},
+			"/api/v1/work-items/"+url.PathEscape(topic.ID)+"/entries",
+			map[string]any{"kind": "comment", "parentEntryId": qID, "bodyMarkdown": answer},
 		)
 		if code >= 400 {
 			return "reply_failed", topic.ID, fmt.Sprintf("### 回复提交失败（HTTP %d）\n%s\n%s", code, extractFeishuAPIError(body), feishuTopicLinkLine(publicBase, topic.ID)), nil
@@ -738,11 +767,10 @@ func (h *collabHandlers) executeFeishuEvent(ctx context.Context, bot domain.Noti
 			return "dispatch_error", "", "### 无法定位任务\n" + topicErr, nil
 		}
 		code, body := h.invokeFeishuInternalAPI(ctx, bot, senderOpenID, http.MethodPost,
-			"/api/collab/topics/"+url.PathEscape(topic.ID)+"/dispatch",
+			"/api/v1/work-items/"+url.PathEscape(topic.ID)+"/dispatch",
 			map[string]any{
-				"deviceId":  dev.ID,
-				"tool":      toolName,
-				"requestId": "feishu-" + nonEmptyStr(env.Header.EventID, randomID()),
+				"executorTool": toolName,
+				"note":         fmt.Sprintf("通过飞书派发到设备 %s (%s)", dev.Name, dev.ID),
 			},
 		)
 		if code >= 400 {
@@ -767,13 +795,21 @@ func (h *collabHandlers) executeFeishuEvent(ctx context.Context, bot domain.Noti
 		if note == "" {
 			note = "通过飞书协作助手确认复核通过"
 		}
+		nonce, candObj, chalCode, chalBody := h.issueFeishuConfirmChallenge(ctx, bot, senderOpenID, topic.ID, candID, domain.ConfirmActionReviewApprove)
+		if chalCode >= 400 {
+			return "approve_failed", topic.ID, fmt.Sprintf("### 正式复核未通过（HTTP %d）\n%s\n%s", chalCode, extractFeishuAPIError(chalBody), feishuTopicLinkLine(publicBase, topic.ID)), nil
+		}
 		code, body := h.invokeFeishuInternalAPI(ctx, bot, senderOpenID, http.MethodPost,
-			"/api/collab/topics/"+url.PathEscape(topic.ID)+"/reviews",
+			"/api/v1/work-items/"+url.PathEscape(topic.ID)+"/candidates/"+url.PathEscape(candID)+"/reviews",
 			map[string]any{
-				"candidateId": candID,
-				"decision":    "approved",
-				"note":        note,
-				"requestId":   "feishu-" + nonEmptyStr(env.Header.EventID, randomID()),
+				"decision":                 "approved",
+				"note":                     note,
+				"requestId":                "feishu-" + nonEmptyStr(env.Header.EventID, randomID()),
+				"challengeNonce":           nonce,
+				"expectedTreeSha":          candObj.TreeSHA,
+				"expectedContextVersion":   topic.ContextVersion,
+				"expectedDecisionRevision": topic.DecisionRevision,
+				"expectedRound":            topic.ActiveRound,
 			},
 		)
 		if code >= 400 {
@@ -795,16 +831,25 @@ func (h *collabHandlers) executeFeishuEvent(ctx context.Context, bot domain.Noti
 			return "return_error", topic.ID, "### 退回返修失败\n请填写具体修改意见，例如：`退回 " + feishuShortID(topic.ID) + " 补齐单测并修复金额精度`", nil
 		}
 		candID, verLabel := h.latestCandidateID(topic.ID)
-		payload := map[string]any{
-			"feedback":  feedback,
-			"requestId": "feishu-" + nonEmptyStr(env.Header.EventID, randomID()),
+		if candID == "" {
+			return "return_error", topic.ID, "### 退回返修失败\n当前尚无待处理候选版本。", nil
 		}
-		if candID != "" {
-			payload["candidateId"] = candID
+		nonce, candObj, chalCode, chalBody := h.issueFeishuConfirmChallenge(ctx, bot, senderOpenID, topic.ID, candID, domain.ConfirmActionReviewReturn)
+		if chalCode >= 400 {
+			return "return_failed", topic.ID, fmt.Sprintf("### 退回返修失败（HTTP %d）\n%s\n%s", chalCode, extractFeishuAPIError(chalBody), feishuTopicLinkLine(publicBase, topic.ID)), nil
 		}
 		code, body := h.invokeFeishuInternalAPI(ctx, bot, senderOpenID, http.MethodPost,
-			"/api/collab/topics/"+url.PathEscape(topic.ID)+"/follow-up",
-			payload,
+			"/api/v1/work-items/"+url.PathEscape(topic.ID)+"/candidates/"+url.PathEscape(candID)+"/reviews",
+			map[string]any{
+				"decision":                 "returned",
+				"note":                     feedback,
+				"requestId":                "feishu-" + nonEmptyStr(env.Header.EventID, randomID()),
+				"challengeNonce":           nonce,
+				"expectedTreeSha":          candObj.TreeSHA,
+				"expectedContextVersion":   topic.ContextVersion,
+				"expectedDecisionRevision": topic.DecisionRevision,
+				"expectedRound":            topic.ActiveRound,
+			},
 		)
 		if code >= 400 {
 			return "return_failed", topic.ID, fmt.Sprintf("### 退回返修失败（HTTP %d）\n%s\n%s", code, extractFeishuAPIError(body), feishuTopicLinkLine(publicBase, topic.ID)), nil
@@ -828,12 +873,21 @@ func (h *collabHandlers) executeFeishuEvent(ctx context.Context, bot domain.Noti
 		if note == "" {
 			note = "通过飞书协作助手确认业务签收"
 		}
+		nonce, candObj, chalCode, chalBody := h.issueFeishuConfirmChallenge(ctx, bot, senderOpenID, topic.ID, candID, domain.ConfirmActionSignoffAccept)
+		if chalCode >= 400 {
+			return "accept_failed", topic.ID, fmt.Sprintf("### 业务签收未放行（HTTP %d）\n%s\n%s", chalCode, extractFeishuAPIError(chalBody), feishuTopicLinkLine(publicBase, topic.ID)), nil
+		}
 		code, body := h.invokeFeishuInternalAPI(ctx, bot, senderOpenID, http.MethodPost,
-			"/api/collab/topics/"+url.PathEscape(topic.ID)+"/accept",
+			"/api/v1/work-items/"+url.PathEscape(topic.ID)+"/candidates/"+url.PathEscape(candID)+"/signoffs",
 			map[string]any{
-				"candidateId": candID,
-				"stage":       "business_accepted",
-				"note":        note,
+				"stage":                    "business_accepted",
+				"note":                     note,
+				"requestId":                "feishu-so-" + nonEmptyStr(env.Header.EventID, randomID()),
+				"challengeNonce":           nonce,
+				"expectedTreeSha":          candObj.TreeSHA,
+				"expectedContextVersion":   topic.ContextVersion,
+				"expectedDecisionRevision": topic.DecisionRevision,
+				"expectedRound":            topic.ActiveRound,
 			},
 		)
 		if code >= 400 {
@@ -849,7 +903,7 @@ func (h *collabHandlers) executeFeishuEvent(ctx context.Context, bot domain.Noti
 	if quotedTopicID != "" && !explicitProject && !isExplicitFeishuCreateIntent(effectiveText) {
 		if qID := h.latestOpenQuestionID(quotedTopicID); qID != "" {
 			qtTitle := quotedTopicID
-			if qt, ok, _ := h.repo.GetCollabTopic(quotedTopicID); ok && strings.TrimSpace(qt.Title) != "" {
+			if qt, ok := h.getWorkItemAsTopic(quotedTopicID); ok && strings.TrimSpace(qt.Title) != "" {
 				qtTitle = qt.Title
 			}
 			shortRef := feishuShortID(quotedTopicID)
@@ -875,14 +929,13 @@ func (h *collabHandlers) executeFeishuEvent(ctx context.Context, bot domain.Noti
 	if roleErr != "" {
 		return "invalid_role", "", roleErr, nil
 	}
-	var createdTopic domain.CollabTopic
+	var createdTopic domain.WorkItem
 	if h.router != nil {
 		wrPayload := map[string]any{
-			"projectId":   projectID,
-			"title":       title,
-			"description": docMarkdown,
-			"requestId":   "feishu-wr-" + nonEmptyStr(env.Header.EventID, randomID()),
-			"openToTeam":  assigneeUID == 0,
+			"projectId": projectID,
+			"title":     title,
+			"prompt":    docMarkdown,
+			"requestId": "feishu-wr-" + nonEmptyStr(env.Header.EventID, randomID()),
 		}
 		if strings.TrimSpace(acceptanceCriteria) != "" {
 			wrPayload["acceptanceCriteria"] = strings.TrimSpace(acceptanceCriteria)
@@ -896,21 +949,19 @@ func (h *collabHandlers) executeFeishuEvent(ctx context.Context, bot domain.Noti
 		if signerUID > 0 {
 			wrPayload["signerUserId"] = signerUID
 		}
-		code, body := h.invokeFeishuInternalAPI(ctx, bot, senderOpenID, http.MethodPost, "/api/collab/work-requests", wrPayload)
+		code, body := h.invokeFeishuInternalAPI(ctx, bot, senderOpenID, http.MethodPost, "/api/v1/work-items/smart-entry", wrPayload)
 		if code >= 200 && code < 300 {
 			var wrOut struct {
-				Topic domain.CollabTopic `json:"topic"`
+				WorkItem domain.WorkItem `json:"workItem"`
 			}
-			if json.Unmarshal(body, &wrOut) == nil && strings.TrimSpace(wrOut.Topic.ID) != "" {
-				createdTopic = wrOut.Topic
+			if json.Unmarshal(body, &wrOut) == nil && strings.TrimSpace(wrOut.WorkItem.ID) != "" {
+				createdTopic = wrOut.WorkItem
 			}
 		} else if code >= 400 && code < 500 {
 			return "create_failed", "", fmt.Sprintf("### 创建协作任务失败（HTTP %d）\n%s", code, extractFeishuAPIError(body)), nil
 		}
 	}
 	if strings.TrimSpace(createdTopic.ID) == "" {
-		topicID := "ct_" + randomID()
-		slug := "feishu-" + strings.ToLower(randomID()[:8])
 		now := time.Now().UTC()
 		actor := h.resolveFeishuActorUser(bot, senderOpenID)
 		creatorName := "飞书(" + senderLabel + ")"
@@ -926,30 +977,32 @@ func (h *collabHandlers) executeFeishuEvent(ctx context.Context, bot domain.Noti
 		if fallbackSignerUID > 0 && fallbackSignerName == "" {
 			fallbackSignerName = h.lookupUserDisplayName(fallbackSignerUID)
 		}
-		topic := domain.CollabTopic{
-			ID:             topicID,
-			ProjectID:      projectID,
-			Slug:           slug,
-			Title:          title,
-			Status:         "active",
-			DocMarkdown:    docMarkdown,
-			AssigneeUserID: assigneeUID,
-			AssigneeName:   h.lookupUserDisplayName(assigneeUID),
-			ReviewerUserID: reviewerUID,
-			ReviewerName:   h.lookupUserDisplayName(reviewerUID),
-			SignerUserID:   fallbackSignerUID,
-			SignerName:     fallbackSignerName,
-			CreatedBy:      creatorName,
-			UpdatedBy:      creatorName,
-			CreatedAt:      now,
-			UpdatedAt:      now,
+		wi := domain.WorkItem{
+			ProjectID:          projectID,
+			Title:              title,
+			IntentMarkdown:     docMarkdown,
+			AcceptanceCriteria: strings.TrimSpace(acceptanceCriteria),
+			Kind:               domain.WorkItemKindFeature,
+			Priority:           domain.WorkItemPriorityMedium,
+			Status:             domain.WorkItemStatusActive,
+			DeliveryStage:      domain.DeliveryStageNotStarted,
+			AssigneeUserID:     assigneeUID,
+			AssigneeName:       h.lookupUserDisplayName(assigneeUID),
+			ReviewerUserID:     reviewerUID,
+			ReviewerName:       h.lookupUserDisplayName(reviewerUID),
+			SignerUserID:       fallbackSignerUID,
+			SignerName:         fallbackSignerName,
+			CreatedBy:          creatorName,
+			UpdatedBy:          creatorName,
+			CreatedAt:          now,
+			UpdatedAt:          now,
 		}
-		saved, err := h.repo.CreateCollabTopic(topic)
+		saved, err := h.repo.CreateWorkItem(wi)
 		if err != nil {
 			return "", "", "", err
 		}
 		createdTopic = saved
-		defaultEventHub.publish("collab_changed", projectID, createdTopic.ID)
+		defaultEventHub.publish("work_item_changed", projectID, createdTopic.ID)
 	}
 
 	topicID := createdTopic.ID
@@ -998,7 +1051,7 @@ func feishuFirstLineTitle(text string) string {
 	return first
 }
 
-func (h *collabHandlers) buildFeishuQuickDispatchHint(shortID string) string {
+func (h *feishuHandlers) buildFeishuQuickDispatchHint(shortID string) string {
 	if h.repo != nil {
 		if devs, err := h.repo.ListCollabDevices(); err == nil {
 			for _, d := range devs {
@@ -1102,7 +1155,7 @@ func trimFeishuRoleToken(raw string) string {
 	return strings.TrimSpace(s)
 }
 
-func (h *collabHandlers) preprocessFeishuMentions(bot domain.NotificationBot, rawText string, mentions []feishuEventMention) (string, map[string]feishuMentionBinding) {
+func (h *feishuHandlers) preprocessFeishuMentions(bot domain.NotificationBot, rawText string, mentions []feishuEventMention) (string, map[string]feishuMentionBinding) {
 	bindings := make(map[string]feishuMentionBinding, len(mentions))
 	if len(mentions) == 0 {
 		// Legacy payloads without mentions metadata: strip ONLY leading bot @mention(s),
@@ -1184,7 +1237,7 @@ func splitFeishuLeadingToken(rest string) (rawToken string, tail string) {
 	return rawToken, strings.TrimSpace(tail)
 }
 
-func (h *collabHandlers) resolveQuotedFeishuTopicID(bot domain.NotificationBot, env feishuEventEnvelope) (topicID string, hasQuote bool) {
+func (h *feishuHandlers) resolveQuotedFeishuTopicID(bot domain.NotificationBot, env feishuEventEnvelope) (topicID string, hasQuote bool) {
 	parentID := strings.TrimSpace(env.Event.Message.ParentID)
 	rootID := strings.TrimSpace(env.Event.Message.RootID)
 	if parentID == "" && rootID == "" {
@@ -1219,7 +1272,7 @@ func isExplicitFeishuCreateIntent(text string) bool {
 	return false
 }
 
-func stripCopiedFeishuTopicPrefix(answer string, topic domain.CollabTopic) string {
+func stripCopiedFeishuTopicPrefix(answer string, topic domain.WorkItem) string {
 	s := strings.TrimSpace(answer)
 	if s == "" {
 		return ""
@@ -1313,11 +1366,11 @@ func isSystemFeishuCardBoilerplateLine(trimmed string) bool {
 		feishuCardMetaLinkRe.MatchString(trimmed)
 }
 
-func (h *collabHandlers) hasExistingIssueKey(key string) bool {
+func (h *feishuHandlers) hasExistingIssueKey(key string) bool {
 	if h.repo == nil || strings.TrimSpace(key) == "" {
 		return false
 	}
-	if all, err := h.repo.ListCollabTopics(""); err == nil {
+	if all, err := h.repo.ListWorkItems(repo.WorkItemListFilter{View: "all"}); err == nil {
 		for _, t := range all {
 			if ik := h.topicIssueKey(t); ik != "" && strings.EqualFold(ik, strings.TrimSpace(key)) {
 				return true
@@ -1327,7 +1380,7 @@ func (h *collabHandlers) hasExistingIssueKey(key string) bool {
 	return false
 }
 
-func (h *collabHandlers) parseFeishuReplyStructure(rest string) feishuParsedReply {
+func (h *feishuHandlers) parseFeishuReplyStructure(rest string) feishuParsedReply {
 	normalized := strings.ReplaceAll(strings.TrimSpace(rest), "\r\n", "\n")
 	if normalized == "" {
 		return feishuParsedReply{}
@@ -1619,7 +1672,7 @@ func (h *collabHandlers) parseFeishuReplyStructure(rest string) feishuParsedRepl
 //   - "（短号 703a4661） 每题..." / "短号：557ee46c 每题..." / "任务 WEXAM-1：每题..."
 //   - "**WEXAM-1** 每题..." / "`b8f22339` 每题..." / "【8f6fb36a】 统一使用万元" / "ebc0fd67每题..."
 // While preserving natural numeric/date answers like "100,000 元", "100000 元", "10000000 元", and "20261222 起生效".
-func (h *collabHandlers) extractFeishuLeadingRef(rest string) (ref string, answer string, explicit bool, malformed bool) {
+func (h *feishuHandlers) extractFeishuLeadingRef(rest string) (ref string, answer string, explicit bool, malformed bool) {
 	rest = strings.TrimSpace(rest)
 	if rest == "" {
 		return "", "", false, false
@@ -1707,22 +1760,11 @@ func (h *collabHandlers) extractFeishuLeadingRef(rest string) (ref string, answe
 	return "", rest, false, false
 }
 
-func (h *collabHandlers) topicIssueKey(t domain.CollabTopic) string {
-	if h.repo == nil || strings.TrimSpace(t.LinkedIssueID) == "" || strings.TrimSpace(t.ProjectID) == "" {
-		return ""
-	}
-	iss, ok := h.repo.Issue(t.LinkedIssueID)
-	if !ok || iss.Number <= 0 {
-		return ""
-	}
-	proj, ok := h.repo.Project(t.ProjectID)
-	if !ok || strings.TrimSpace(proj.Key) == "" {
-		return ""
-	}
-	return fmt.Sprintf("%s-%d", strings.TrimSpace(proj.Key), iss.Number)
+func (h *feishuHandlers) topicIssueKey(t domain.WorkItem) string {
+	return strings.TrimSpace(t.Key)
 }
 
-func (h *collabHandlers) isExplicitFeishuTopicRef(rawToken string) bool {
+func (h *feishuHandlers) isExplicitFeishuTopicRef(rawToken string) bool {
 	tok := strings.TrimSpace(rawToken)
 	if tok == "" {
 		return false
@@ -1740,16 +1782,13 @@ func (h *collabHandlers) isExplicitFeishuTopicRef(rawToken string) bool {
 	if feishuHexShortRe.MatchString(clean) && feishuHexLetterRe.MatchString(clean) {
 		return true
 	}
-	// Pure digits (e.g. "100000" in "#OTHER 回复 100000 元") are ONLY treated as explicit
-	// task IDs when they actually match an existing topic's ID / shortID across any project
-	// (e.g. UUID short IDs like "14766872" or "97170844").
 	if h.repo != nil && len(clean) >= 4 {
 		lower := strings.ToLower(clean)
-		if all, err := h.repo.ListCollabTopics(""); err == nil {
+		if all, err := h.repo.ListWorkItems(repo.WorkItemListFilter{View: "all"}); err == nil {
 			for _, t := range all {
 				idLower := strings.ToLower(t.ID)
 				shortLower := strings.ToLower(feishuShortID(t.ID))
-				if idLower == lower || shortLower == lower || strings.HasPrefix(strings.TrimPrefix(idLower, "ct_"), lower) {
+				if idLower == lower || shortLower == lower || strings.HasPrefix(strings.TrimPrefix(idLower, "wi_"), lower) || strings.HasPrefix(strings.TrimPrefix(idLower, "ct_"), lower) {
 					return true
 				}
 				if ik := h.topicIssueKey(t); ik != "" && strings.EqualFold(ik, clean) {
@@ -1891,7 +1930,7 @@ func expandFeishuRoleClauses(text string) string {
 	return out
 }
 
-func (h *collabHandlers) userHasOtherFeishuBinding(botID string, userID int64, mentionOpenID string) bool {
+func (h *feishuHandlers) userHasOtherFeishuBinding(botID string, userID int64, mentionOpenID string) bool {
 	if h.repo == nil || userID <= 0 || strings.TrimSpace(mentionOpenID) == "" {
 		return false
 	}
@@ -1907,7 +1946,7 @@ func (h *collabHandlers) userHasOtherFeishuBinding(botID string, userID int64, m
 	return false
 }
 
-func (h *collabHandlers) parseFeishuInlineRoles(botID, projectID, text string, senderUID int64, mentionBindings map[string]feishuMentionBinding) (assigneeUID, reviewerUID, signerUID int64, acceptanceCriteria string, roleErr string) {
+func (h *feishuHandlers) parseFeishuInlineRoles(botID, projectID, text string, senderUID int64, mentionBindings map[string]feishuMentionBinding) (assigneeUID, reviewerUID, signerUID int64, acceptanceCriteria string, roleErr string) {
 	if h.repo == nil || strings.TrimSpace(projectID) == "" {
 		return 0, 0, 0, "", ""
 	}
@@ -2518,7 +2557,7 @@ func (h *collabHandlers) parseFeishuInlineRoles(botID, projectID, text string, s
 	return assigneeUID, reviewerUID, signerUID, acceptanceCriteria, ""
 }
 
-func (h *collabHandlers) listFeishuAvailableProjectNames() []string {
+func (h *feishuHandlers) listFeishuAvailableProjectNames() []string {
 	if h.repo == nil {
 		return nil
 	}
@@ -2536,7 +2575,7 @@ func (h *collabHandlers) listFeishuAvailableProjectNames() []string {
 }
 
 func feishuShortID(topicID string) string {
-	trimmed := strings.TrimPrefix(strings.TrimSpace(topicID), "ct_")
+	trimmed := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(topicID), "wi_"), "ct_")
 	if len(trimmed) > 8 {
 		return trimmed[:8]
 	}
@@ -2547,7 +2586,7 @@ func feishuTopicLinkLine(publicBase, topicID string) string {
 	if publicBase == "" || strings.TrimSpace(topicID) == "" {
 		return ""
 	}
-	return "直达任务：" + publicBase + "/#collab:" + url.PathEscape(topicID)
+	return "直达任务：" + publicBase + "/#workitem:" + url.PathEscape(topicID)
 }
 
 func parseFeishuTopicAndRest(rest string) (string, string) {
@@ -2575,7 +2614,7 @@ func extractFeishuAPIError(body []byte) string {
 	return s
 }
 
-func (h *collabHandlers) projectDisplayName(projectID string) string {
+func (h *feishuHandlers) projectDisplayName(projectID string) string {
 	if h.repo != nil && strings.TrimSpace(projectID) != "" {
 		if p, ok := h.repo.Project(projectID); ok && strings.TrimSpace(p.Name) != "" {
 			return p.Name
@@ -2584,7 +2623,7 @@ func (h *collabHandlers) projectDisplayName(projectID string) string {
 	return projectID
 }
 
-func (h *collabHandlers) resolveFeishuProject(tag string) (string, []string) {
+func (h *feishuHandlers) resolveFeishuProject(tag string) (string, []string) {
 	tag = strings.TrimSpace(tag)
 	if tag == "" || h.repo == nil {
 		return "", nil
@@ -2635,24 +2674,24 @@ func (h *collabHandlers) resolveFeishuProject(tag string) (string, []string) {
 	return "", nil
 }
 
-func (h *collabHandlers) resolveFeishuProjectID(tag string) string {
+func (h *feishuHandlers) resolveFeishuProjectID(tag string) string {
 	id, _ := h.resolveFeishuProject(tag)
 	return id
 }
 
-func (h *collabHandlers) resolveFeishuTopic(projectID, ref string, requireOpenQuestion, explicitProject bool) (domain.CollabTopic, string) {
+func (h *feishuHandlers) resolveFeishuTopic(projectID, ref string, requireOpenQuestion, explicitProject bool) (domain.WorkItem, string) {
 	if h.repo == nil {
-		return domain.CollabTopic{}, "服务端存储未就绪"
+		return domain.WorkItem{}, "服务端存储未就绪"
 	}
-	topics, _ := h.repo.ListCollabTopics(projectID)
+	topics, _ := h.repo.ListWorkItems(repo.WorkItemListFilter{ProjectID: projectID, View: "all"})
 	if len(topics) == 0 && projectID != "" && !explicitProject {
-		topics, _ = h.repo.ListCollabTopics("")
+		topics, _ = h.repo.ListWorkItems(repo.WorkItemListFilter{View: "all"})
 	}
 	ref = strings.TrimSpace(strings.TrimPrefix(ref, "#"))
 	if ref == "" {
-		var cands []domain.CollabTopic
+		var cands []domain.WorkItem
 		for _, t := range topics {
-			if strings.EqualFold(t.Status, "resolved") || strings.EqualFold(t.Status, "archived") {
+			if t.Status == domain.WorkItemStatusCompleted || t.Status == domain.WorkItemStatusArchived {
 				continue
 			}
 			if requireOpenQuestion && h.latestOpenQuestionID(t.ID) == "" {
@@ -2669,71 +2708,67 @@ func (h *collabHandlers) resolveFeishuTopic(projectID, ref string, requireOpenQu
 				scopeLabel = fmt.Sprintf("指定项目「%s」", h.projectDisplayName(projectID))
 			}
 			if requireOpenQuestion {
-				return domain.CollabTopic{}, scopeLabel + "没有待答复的阻塞问题，已停止操作以避免影响其他项目"
+				return domain.WorkItem{}, scopeLabel + "没有待答复的阻塞问题，已停止操作以避免影响其他项目"
 			}
-			return domain.CollabTopic{}, scopeLabel + "没有进行中的协作任务，已停止操作以避免影响其他项目"
+			return domain.WorkItem{}, scopeLabel + "没有进行中的协作任务，已停止操作以避免影响其他项目"
 		}
-		return domain.CollabTopic{}, fmt.Sprintf("存在 %d 项进行中任务，请指定任务短号（发送 `进度` 可查看短号）", len(cands))
+		return domain.WorkItem{}, fmt.Sprintf("存在 %d 项进行中任务，请指定任务短号（发送 `进度` 可查看短号）", len(cands))
 	}
 
 	lower := strings.ToLower(ref)
 	structuredRef := h.isExplicitFeishuTopicRef(ref)
-	var matches []domain.CollabTopic
+	var matches []domain.WorkItem
 	for _, t := range topics {
 		idLower := strings.ToLower(t.ID)
 		shortLower := strings.ToLower(feishuShortID(t.ID))
 		issueKey := h.topicIssueKey(t)
-		if idLower == lower || shortLower == lower || strings.HasPrefix(strings.TrimPrefix(idLower, "ct_"), lower) ||
+		if idLower == lower || shortLower == lower || strings.HasPrefix(strings.TrimPrefix(idLower, "wi_"), lower) || strings.HasPrefix(strings.TrimPrefix(idLower, "ct_"), lower) ||
 			(len(lower) >= 6 && strings.HasSuffix(idLower, lower)) ||
 			(issueKey != "" && strings.EqualFold(issueKey, ref)) {
 			matches = append(matches, t)
 			continue
 		}
-		// Never match an explicit structured ref (e.g. WExam's short ID "14766872") against
-		// another task's title text (e.g. "参考任务 14766872"), and never use title search for /reply!
 		if !structuredRef && !requireOpenQuestion && strings.Contains(strings.ToLower(t.Title), lower) {
 			matches = append(matches, t)
 		}
 	}
 	if len(matches) == 0 && projectID != "" {
+		all, _ := h.repo.ListWorkItems(repo.WorkItemListFilter{View: "all"})
 		if explicitProject {
-			// Hard scope constraint: NEVER widen to another project when user explicitly specified #project.
-			all, _ := h.repo.ListCollabTopics("")
 			for _, t := range all {
 				idLower := strings.ToLower(t.ID)
 				shortLower := strings.ToLower(feishuShortID(t.ID))
 				issueKey := h.topicIssueKey(t)
-				if idLower == lower || shortLower == lower || strings.HasPrefix(strings.TrimPrefix(idLower, "ct_"), lower) ||
+				if idLower == lower || shortLower == lower || strings.HasPrefix(strings.TrimPrefix(idLower, "wi_"), lower) || strings.HasPrefix(strings.TrimPrefix(idLower, "ct_"), lower) ||
 					(issueKey != "" && strings.EqualFold(issueKey, ref)) {
-					return domain.CollabTopic{}, fmt.Sprintf(
+					return domain.WorkItem{}, fmt.Sprintf(
 						"未在指定项目「%s」中找到任务 `%s`（该任务实际属于项目「%s」），已停止操作以防跨项目误操作；请改用 `#%s` 后重试",
 						h.projectDisplayName(projectID), ref, h.projectDisplayName(t.ProjectID), h.projectDisplayName(t.ProjectID),
 					)
 				}
 			}
-			return domain.CollabTopic{}, fmt.Sprintf("未在指定项目「%s」中找到匹配 `%s` 的协作任务（发送 `#%s 进度` 查看列表）", h.projectDisplayName(projectID), ref, h.projectDisplayName(projectID))
+			return domain.WorkItem{}, fmt.Sprintf("未在指定项目「%s」中找到匹配 `%s` 的协作任务（发送 `#%s 进度` 查看列表）", h.projectDisplayName(projectID), ref, h.projectDisplayName(projectID))
 		}
-		all, _ := h.repo.ListCollabTopics("")
 		for _, t := range all {
 			idLower := strings.ToLower(t.ID)
 			shortLower := strings.ToLower(feishuShortID(t.ID))
 			issueKey := h.topicIssueKey(t)
-			if idLower == lower || shortLower == lower || strings.HasPrefix(strings.TrimPrefix(idLower, "ct_"), lower) ||
+			if idLower == lower || shortLower == lower || strings.HasPrefix(strings.TrimPrefix(idLower, "wi_"), lower) || strings.HasPrefix(strings.TrimPrefix(idLower, "ct_"), lower) ||
 				(issueKey != "" && strings.EqualFold(issueKey, ref)) {
 				matches = append(matches, t)
 			}
 		}
 	}
 	if len(matches) == 0 {
-		return domain.CollabTopic{}, fmt.Sprintf("未找到匹配 `%s` 的协作任务（发送 `进度` 查看列表）", ref)
+		return domain.WorkItem{}, fmt.Sprintf("未找到匹配 `%s` 的协作任务（发送 `进度` 查看列表）", ref)
 	}
 	if len(matches) > 1 {
-		return domain.CollabTopic{}, fmt.Sprintf("匹配到 %d 个任务，请使用更完整的 8 位短号", len(matches))
+		return domain.WorkItem{}, fmt.Sprintf("匹配到 %d 个任务，请使用更完整的 8 位短号", len(matches))
 	}
 	return matches[0], ""
 }
 
-func (h *collabHandlers) resolveFeishuDevice(query string) (domain.CollabDevice, string) {
+func (h *feishuHandlers) resolveFeishuDevice(query string) (domain.CollabDevice, string) {
 	if h.repo == nil {
 		return domain.CollabDevice{}, "服务端存储未就绪"
 	}
@@ -2779,39 +2814,51 @@ func isFeishuDeviceOnline(d domain.CollabDevice) bool {
 	return strings.EqualFold(strings.TrimSpace(d.Status), "online") && time.Since(d.LastSeenAt) < 5*time.Minute
 }
 
-func (h *collabHandlers) latestOpenQuestionID(topicID string) string {
-	entries, err := h.repo.ListCollabEntries(topicID)
+func (h *feishuHandlers) latestOpenQuestionID(workItemID string) string {
+	entries, err := h.repo.ListWorkItemEntries(workItemID)
 	if err != nil {
 		return ""
 	}
-	qs := extractBlockingQuestions(entries)
-	for i := len(qs) - 1; i >= 0; i-- {
-		st := strings.ToLower(strings.TrimSpace(qs[i].Status))
-		if st == "" || st == "open" {
-			return qs[i].QuestionID
+	answered := map[string]bool{}
+	for _, e := range entries {
+		if e.ParentEntryID != "" && e.Kind == domain.WorkItemEntryKindComment {
+			answered[e.ParentEntryID] = true
+		}
+	}
+	for i := len(entries) - 1; i >= 0; i-- {
+		if entries[i].Kind == domain.WorkItemEntryKindQuestion && !answered[entries[i].ID] {
+			return entries[i].ID
 		}
 	}
 	return ""
 }
 
-func (h *collabHandlers) latestCandidateID(topicID string) (string, string) {
-	entries, err := h.repo.ListCollabEntries(topicID)
-	if err != nil {
+func (h *feishuHandlers) latestCandidateID(workItemID string) (string, string) {
+	cands, err := h.repo.ListCandidates(workItemID)
+	if err != nil || len(cands) == 0 {
 		return "", ""
 	}
-	for i := len(entries) - 1; i >= 0; i-- {
-		if entries[i].Kind != domain.CollabEntryKindDeliveryCandidate || strings.TrimSpace(entries[i].MetaJSON) == "" {
-			continue
-		}
-		var cand domain.DeliveryCandidate
-		if json.Unmarshal([]byte(entries[i].MetaJSON), &cand) == nil && strings.TrimSpace(cand.ID) != "" {
-			return cand.ID, nonEmptyStr(cand.VersionLabel, "V1")
-		}
-	}
-	return "", ""
+	last := cands[len(cands)-1]
+	return last.ID, nonEmptyStr(last.VersionLabel, "V1")
 }
 
-func (h *collabHandlers) resolveFeishuActorUser(bot domain.NotificationBot, senderOpenID string) *auth.User {
+func (h *feishuHandlers) issueFeishuConfirmChallenge(ctx context.Context, bot domain.NotificationBot, senderOpenID, workItemID, candID, action string) (string, domain.Candidate, int, []byte) {
+	cand, _, _ := h.repo.GetCandidate(workItemID, candID)
+	code, body := h.invokeFeishuInternalAPI(ctx, bot, senderOpenID, http.MethodPost,
+		"/api/v1/work-items/"+url.PathEscape(workItemID)+"/candidates/"+url.PathEscape(candID)+"/confirm-challenge",
+		map[string]any{"action": action},
+	)
+	if code >= 400 {
+		return "", cand, code, body
+	}
+	var out struct {
+		Nonce string `json:"nonce"`
+	}
+	_ = json.Unmarshal(body, &out)
+	return out.Nonce, cand, code, body
+}
+
+func (h *feishuHandlers) resolveFeishuActorUser(bot domain.NotificationBot, senderOpenID string) *auth.User {
 	if h.repo == nil {
 		return nil
 	}
@@ -2843,7 +2890,7 @@ func (h *collabHandlers) resolveFeishuActorUser(bot domain.NotificationBot, send
 	}
 }
 
-func (h *collabHandlers) invokeFeishuInternalAPI(ctx context.Context, bot domain.NotificationBot, senderOpenID, method, path string, payload any) (int, []byte) {
+func (h *feishuHandlers) invokeFeishuInternalAPI(ctx context.Context, bot domain.NotificationBot, senderOpenID, method, path string, payload any) (int, []byte) {
 	if h.router == nil {
 		return http.StatusServiceUnavailable, []byte(`{"error":"internal router unavailable"}`)
 	}
@@ -2860,7 +2907,7 @@ func (h *collabHandlers) invokeFeishuInternalAPI(ctx context.Context, bot domain
 	return w.Code, w.Body.Bytes()
 }
 
-func (h *collabHandlers) buildFeishuHelpMarkdown(projectID, publicBase string) string {
+func (h *feishuHandlers) buildFeishuHelpMarkdown(projectID, publicBase string) string {
 	onlineCount := 0
 	if devs, err := h.repo.ListCollabDevices(); err == nil {
 		for _, d := range devs {
@@ -2890,7 +2937,7 @@ func (h *collabHandlers) buildFeishuHelpMarkdown(projectID, publicBase string) s
 	return strings.Join(lines, "\n")
 }
 
-func (h *collabHandlers) buildFeishuDevicesMarkdown(publicBase string) string {
+func (h *feishuHandlers) buildFeishuDevicesMarkdown(publicBase string) string {
 	devs, _ := h.repo.ListCollabDevices()
 	lines := []string{"### Webuddy 跨设备执行节点"}
 	if len(devs) == 0 {
@@ -2919,13 +2966,13 @@ func (h *collabHandlers) buildFeishuDevicesMarkdown(publicBase string) string {
 	return strings.Join(lines, "\n")
 }
 
-func (h *collabHandlers) buildFeishuTopicDetailMarkdown(t domain.CollabTopic, publicBase string) string {
+func (h *feishuHandlers) buildFeishuTopicDetailMarkdown(t domain.WorkItem, publicBase string) string {
 	candID, verLabel := h.latestCandidateID(t.ID)
 	openQ := h.latestOpenQuestionID(t.ID)
 	lines := []string{
 		fmt.Sprintf("### 任务详情 · %s", t.Title),
 		fmt.Sprintf("- 短号：`%s`（完整 `%s`）", feishuShortID(t.ID), t.ID),
-		fmt.Sprintf("- 项目：**%s** · 状态：`%s`", h.projectDisplayName(t.ProjectID), t.Status),
+		fmt.Sprintf("- 项目：**%s** · 状态：`%s`", h.projectDisplayName(t.ProjectID), string(t.Status)),
 	}
 	if t.AssigneeName != "" || t.ReviewerName != "" || t.SignerName != "" {
 		lines = append(lines, fmt.Sprintf("- 分工：主责 %s · 复核 %s · 签收 %s",
@@ -2943,12 +2990,12 @@ func (h *collabHandlers) buildFeishuTopicDetailMarkdown(t domain.CollabTopic, pu
 	return strings.Join(lines, "\n")
 }
 
-func (h *collabHandlers) buildFeishuProjectStatusMarkdown(projectID, publicBase string) string {
+func (h *feishuHandlers) buildFeishuProjectStatusMarkdown(projectID, publicBase string) string {
 	projName := h.projectDisplayName(projectID)
-	topics, _ := h.repo.ListCollabTopics(projectID)
-	activeTopics := make([]domain.CollabTopic, 0, 8)
+	topics, _ := h.repo.ListWorkItems(repo.WorkItemListFilter{ProjectID: projectID, View: "focus"})
+	activeTopics := make([]domain.WorkItem, 0, 8)
 	for _, t := range topics {
-		if !strings.EqualFold(t.Status, "resolved") && !strings.EqualFold(t.Status, "archived") {
+		if t.Status != domain.WorkItemStatusCompleted && t.Status != domain.WorkItemStatusArchived {
 			activeTopics = append(activeTopics, t)
 			if len(activeTopics) >= 8 {
 				break
@@ -2974,7 +3021,7 @@ func (h *collabHandlers) buildFeishuProjectStatusMarkdown(projectID, publicBase 
 			if _, ver := h.latestCandidateID(t.ID); ver != "" {
 				extra += " · " + ver
 			}
-			lines = append(lines, fmt.Sprintf("  - `%s` **%s**（%s%s）", feishuShortID(t.ID), t.Title, t.Status, extra))
+			lines = append(lines, fmt.Sprintf("  - `%s` **%s**（%s%s）", feishuShortID(t.ID), t.Title, string(t.Status), extra))
 		}
 	}
 	if len(wsItems) > 0 {
@@ -2989,12 +3036,12 @@ func (h *collabHandlers) buildFeishuProjectStatusMarkdown(projectID, publicBase 
 	return strings.Join(lines, "\n")
 }
 
-func (h *collabHandlers) replyFeishuEvent(ctx context.Context, bot domain.NotificationBot, messageID, chatID, markdown string) error {
+func (h *feishuHandlers) replyFeishuEvent(ctx context.Context, bot domain.NotificationBot, messageID, chatID, markdown string) error {
 	_, err := h.replyFeishuEventWithID(ctx, bot, messageID, chatID, markdown)
 	return err
 }
 
-func (h *collabHandlers) replyFeishuEventWithID(ctx context.Context, bot domain.NotificationBot, messageID, chatID, markdown string) (string, error) {
+func (h *feishuHandlers) replyFeishuEventWithID(ctx context.Context, bot domain.NotificationBot, messageID, chatID, markdown string) (string, error) {
 	if h.notifications == nil || h.notifications.service == nil || h.repo == nil {
 		return "", nil
 	}

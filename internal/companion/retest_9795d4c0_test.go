@@ -47,34 +47,34 @@ func TestRetest9795d4c0P0AMultiRepoLoopResolutionAndTaskCardEject(t *testing.T) 
 			_ = json.NewEncoder(w).Encode([]map[string]any{
 				{"id": "iss-backend", "projectId": "proj-p", "number": 2, "title": "后端账单处理", "status": "todo", "repositoryId": "repo-backend"},
 			})
-		case "/api/collab/topics/ct-backend":
+		case "/api/v1/work-items/ct-backend":
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"topic": domain.CollabTopic{
-					ID:           "ct-backend",
-					ProjectID:    "proj-p",
-					RepositoryID: "repo-backend",
-					Title:        "后端账单处理",
-					DocMarkdown:  "在后端仓导出订单",
+				"workItem": domain.WorkItem{
+					ID:             "ct-backend",
+					ProjectID:      "proj-p",
+					RepositoryID:   "repo-backend",
+					Title:          "后端账单处理",
+					IntentMarkdown: "在后端仓导出订单",
 				},
 			})
-		case "/api/collab/topics/ct-primary":
+		case "/api/v1/work-items/ct-primary":
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"topic": domain.CollabTopic{
-					ID:           "ct-primary",
-					ProjectID:    "proj-p",
-					RepositoryID: "repo-p",
-					Title:        "主仓账单处理",
-					DocMarkdown:  "在主仓导出订单",
+				"workItem": domain.WorkItem{
+					ID:             "ct-primary",
+					ProjectID:      "proj-p",
+					RepositoryID:   "repo-p",
+					Title:          "主仓账单处理",
+					IntentMarkdown: "在主仓导出订单",
 				},
 			})
-		case "/api/collab/topics/ct-missing":
+		case "/api/v1/work-items/ct-missing":
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"topic": domain.CollabTopic{
-					ID:           "ct-missing",
-					ProjectID:    "proj-p",
-					RepositoryID: "repo-unmapped",
-					Title:        "未映射仓库任务",
-					DocMarkdown:  "在未映射仓执行",
+				"workItem": domain.WorkItem{
+					ID:             "ct-missing",
+					ProjectID:      "proj-p",
+					RepositoryID:   "repo-unmapped",
+					Title:          "未映射仓库任务",
+					IntentMarkdown: "在未映射仓执行",
 				},
 			})
 		default:

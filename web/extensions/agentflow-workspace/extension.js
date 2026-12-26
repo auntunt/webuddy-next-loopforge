@@ -116,13 +116,25 @@ function workspaceGone(err) {
 }
 
 class AgentFlowFS {
-  constructor(runId) {
+  constructor(runId, opts = {}) {
     this.runId = runId;
+    this.mode = opts.mode || 'run';
+    this.workItemId = opts.workItemId || runId;
+    this.candidateId = opts.candidateId || '';
+    this.treeSha = opts.treeSha || '';
+    this.readOnly = opts.readOnly === true || this.mode === 'workitem';
     this._tree = null;
     this._versions = new Map();
     this._changes = [];
     this._emitter = new vscode.EventEmitter();
     this.onDidChangeFile = this._emitter.event;
+  }
+
+  _candidateQuery() {
+    const q = new URLSearchParams();
+    if (this.candidateId) q.set('candidateId', this.candidateId);
+    if (this.treeSha) q.set('treeSha', this.treeSha);
+    return q.toString();
   }
 
   watch() {
@@ -137,6 +149,12 @@ class AgentFlowFS {
     if (this._tree) return this._tree;
     if (this._pending) return this._pending;
     this._pending = (async () => {
+      if (this.mode === 'workitem') {
+        const qs = this._candidateQuery();
+        const tree = await this._api(`/api/v1/work-items/${encodeURIComponent(this.workItemId)}/vscode/tree${qs ? '?' + qs : ''}`);
+        this._tree = Array.isArray(tree.entries) ? tree.entries : [];
+        return this._tree;
+      }
       const info = await this._api(`/api/runs/${encodeURIComponent(this.runId)}/workspace`);
       if (!info.available) {
         throw workspaceGone(vscode.FileSystemError.Unavailable(info.reason || '工作区不可用'));
@@ -176,7 +194,8 @@ class AgentFlowFS {
     const exact = entries.find(item => item.path === path);
     if (exact) {
       const mtime = exact.modifiedAt ? Date.parse(exact.modifiedAt) || now : now;
-      return exact.type === 'directory' ? Dir(exact.name, mtime) : File(exact.name, exact.size || 0, mtime);
+      const isDir = exact.kind === 'dir' || exact.type === 'directory';
+      return isDir ? Dir(exact.name, mtime) : File(exact.name, exact.size || 0, mtime);
     }
     if (entries.some(item => item.path.startsWith(path + '/'))) return Dir(path.split('/').pop(), now);
     throw vscode.FileSystemError.FileNotFound(uri);
@@ -194,7 +213,8 @@ class AgentFlowFS {
       if (!rest) continue;
       const slash = rest.indexOf('/');
       const name = slash === -1 ? rest : rest.slice(0, slash);
-      const type = slash === -1 && entry.type !== 'directory' ? FileType.File : FileType.Directory;
+      const isDir = entry.kind === 'dir' || entry.type === 'directory';
+      const type = slash === -1 && !isDir ? FileType.File : FileType.Directory;
       if (!seen.has(name) || type === FileType.Directory) seen.set(name, type);
     }
     return [...seen.entries()];
@@ -205,6 +225,14 @@ class AgentFlowFS {
     if (!path) throw vscode.FileSystemError.FileIsADirectory(uri);
     const ref = uriQuery(uri).get('ref');
     if (ref === 'empty') return new TextEncoder().encode('');
+    if (this.mode === 'workitem') {
+      const q = new URLSearchParams({ path });
+      if (this.candidateId) q.set('candidateId', this.candidateId);
+      if (this.treeSha) q.set('treeSha', this.treeSha);
+      if (ref) q.set('ref', ref);
+      const file = await this._api(`/api/v1/work-items/${encodeURIComponent(this.workItemId)}/vscode/file?${q.toString()}`);
+      return new TextEncoder().encode(file.content || '');
+    }
     const q = ref ? `&ref=${encodeURIComponent(ref)}` : '';
     const file = await this._api(`/api/runs/${encodeURIComponent(this.runId)}/workspace/file?path=${encodeURIComponent(path)}${q}`);
     if(!ref && file.sha256)this._versions.set(path,file.sha256);
@@ -212,6 +240,7 @@ class AgentFlowFS {
   }
 
   async writeFile(uri,content,options) {
+    if(this.readOnly||this.mode==='workitem')throw vscode.FileSystemError.NoPermissions('只读候选快照禁止写入');
     if(uriQuery(uri).get('ref'))throw vscode.FileSystemError.NoPermissions();
     const path=uriPath(uri),expected=this._versions.get(path);
     if(!expected&&!options?.create)throw vscode.FileSystemError.Unavailable('请先读取文件后保存');
@@ -227,8 +256,12 @@ class AgentFlowFS {
 }
 
 class AgentFlowBaseFS {
-  constructor(runId) {
+  constructor(runId, opts = {}) {
     this.runId = runId;
+    this.mode = opts.mode || 'run';
+    this.workItemId = opts.workItemId || runId;
+    this.candidateId = opts.candidateId || '';
+    this.treeSha = opts.treeSha || '';
     this._originals = new Map();
     this._emitter = new vscode.EventEmitter();
     this.onDidChangeFile = this._emitter.event;
@@ -240,8 +273,18 @@ class AgentFlowBaseFS {
 
   async _load(path) {
     if (this._originals.has(path)) return this._originals.get(path);
-    const body = await fetchJSON(`/api/runs/${encodeURIComponent(this.runId)}/workspace/diff?path=${encodeURIComponent(path)}`);
-    const content = typeof body.original === 'string' ? body.original : '';
+    let body;
+    if (this.mode === 'workitem') {
+      const q = new URLSearchParams({ path });
+      if (this.candidateId) q.set('candidateId', this.candidateId);
+      if (this.treeSha) q.set('treeSha', this.treeSha);
+      body = await fetchJSON(`/api/v1/work-items/${encodeURIComponent(this.workItemId)}/vscode/diff?${q.toString()}`);
+    } else {
+      body = await fetchJSON(`/api/runs/${encodeURIComponent(this.runId)}/workspace/diff?path=${encodeURIComponent(path)}`);
+    }
+    const content = typeof body.diff === 'string'
+      ? body.diff
+      : (typeof body.original === 'string' ? body.original : '');
     this._originals.set(path, content);
     return content;
   }
@@ -652,11 +695,23 @@ function registerWorkspaceTerminal(context,runId){
 function activate(context) {
   const folder = vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders[0];
   const runId = folder && folder.uri.authority ? decodeURIComponent(folder.uri.authority) : '';
+  const query = folder ? uriQuery(folder.uri) : new URLSearchParams();
+  const mode = query.get('mode') || 'run';
+  const workItemId = query.get('workItemId') || runId;
+  const candidateId = query.get('candidateId') || '';
+  const treeSha = query.get('treeSha') || '';
+  const isReadOnly = query.get('writable') !== '1' || mode === 'workitem';
   if (!runId) {
-    vscode.window.showErrorMessage('缺少 Run ID，无法打开 SOP 工作区');
+    vscode.window.showErrorMessage('缺少 Run 或 WorkItem ID，无法打开工作区');
     return;
   }
-  registerWorkspaceTerminal(context,runId);
+  if (!isReadOnly) {
+    registerWorkspaceTerminal(context, runId);
+  } else {
+    context.subscriptions.push(vscode.commands.registerCommand('agentflow.newTerminal', () => {
+      vscode.window.showErrorMessage('只读候选快照已禁用交互式终端');
+    }));
+  }
   const names = repositoryNames(context);
   const initialChanges = configuredChanges();
   const controls = [];
@@ -678,12 +733,12 @@ function activate(context) {
       console.error('[agentflow] failed to register SCM for', name, err);
     }
   }
-  const fs = new AgentFlowFS(runId);
+  const fs = new AgentFlowFS(runId, { mode, workItemId, candidateId, treeSha, readOnly: isReadOnly });
   if (initialChanges.length) fs._changes = initialChanges;
-  const baseFs = new AgentFlowBaseFS(runId);
+  const baseFs = new AgentFlowBaseFS(runId, { mode, workItemId, candidateId, treeSha });
   const decorations = new vscode.EventEmitter();
   context.subscriptions.push(decorations);
-  context.subscriptions.push(vscode.workspace.registerFileSystemProvider('agentflow', fs, { isCaseSensitive: true, isReadonly: uriQuery(folder.uri).get('writable') !== '1' }));
+  context.subscriptions.push(vscode.workspace.registerFileSystemProvider('agentflow', fs, { isCaseSensitive: true, isReadonly: isReadOnly }));
   context.subscriptions.push(vscode.workspace.registerFileSystemProvider(BASE_SCHEME, baseFs, { isCaseSensitive: true, isReadonly: true }));
   if (typeof vscode.workspace.registerFileSearchProvider === 'function') {
     context.subscriptions.push(vscode.workspace.registerFileSearchProvider('agentflow', {
@@ -699,6 +754,7 @@ function activate(context) {
       async provideTextSearchResults(query, options, progress) {
         const q = String(query.pattern || '').trim();
         if (q.length < 2) return { limitHit: false };
+        if (mode === 'workitem') return { limitHit: false };
         const result = await fs._api(`/api/runs/${encodeURIComponent(runId)}/workspace/search?q=${encodeURIComponent(q)}`);
         for (const item of result.results || []) {
           progress.report({
@@ -728,7 +784,9 @@ function activate(context) {
     }
   }));
   decorations.fire(undefined);
-  startStatusAutoRefresh(context, runId, fs, baseFs, controls, decorations);
+  if (mode !== 'workitem') {
+    startStatusAutoRefresh(context, runId, fs, baseFs, controls, decorations);
+  }
   fs._entries().catch(err => {
     if (err && err.workspaceGone) {
       console.info('[agentflow] workspace no longer available:', err.message);

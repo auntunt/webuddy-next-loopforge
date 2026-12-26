@@ -288,14 +288,18 @@ type ContextRevisedItem struct {
 }
 
 type contextFileMeta struct {
-	MetaVersion   int                  `json:"metaVersion,omitempty"`
-	ProjectID     string               `json:"projectId,omitempty"`
-	WrittenKeys   []string             `json:"writtenKeys"`
-	WrittenItems  []contextWrittenItem `json:"writtenItems,omitempty"`
-	UpdatedAt     string               `json:"updatedAt,omitempty"`
-	ContextSHA256 string               `json:"contextSha256,omitempty"`
-	InnerSHA256   string               `json:"innerSha256,omitempty"`
-	LastInner     string               `json:"lastInner,omitempty"`
+	MetaVersion       int                  `json:"metaVersion,omitempty"`
+	ProjectID         string               `json:"projectId,omitempty"`
+	AutoManaged       bool                 `json:"autoManaged,omitempty"`
+	SnippetCount      int                  `json:"snippetCount,omitempty"`
+	MandatoryCount    int                  `json:"mandatoryCount,omitempty"`
+	KnowledgeRevision string               `json:"knowledgeRevision,omitempty"`
+	WrittenKeys       []string             `json:"writtenKeys"`
+	WrittenItems      []contextWrittenItem `json:"writtenItems,omitempty"`
+	UpdatedAt         string               `json:"updatedAt,omitempty"`
+	ContextSHA256     string               `json:"contextSha256,omitempty"`
+	InnerSHA256       string               `json:"innerSha256,omitempty"`
+	LastInner         string               `json:"lastInner,omitempty"`
 }
 
 // ContextStaleStatus reports whether an existing .webuddy/context.md contains
@@ -680,6 +684,19 @@ func EvaluateWorktreeContextForLaunch(ctx context.Context, svc *Service, wtPath,
 	}
 
 	pid := firstNonEmptyStr(strings.TrimSpace(projectID), strings.TrimSpace(meta.ProjectID))
+	// Fast path for auto-managed project rules written by AutoApplyEffectiveKnowledge.
+	if meta.AutoManaged && hashOK && (meta.InnerSHA256 == "" || fullContextSHA256(oldInner) == meta.InnerSHA256) && pid != "" && svc != nil {
+		bundle, err := svc.fetchEffectiveKnowledgeBundle(ctx, pid)
+		if err != nil {
+			return &ContextStaleStatus{Status: "unreachable", UnreachableCount: max(1, meta.MandatoryCount)},
+				"暂时无法核验自动应用的项目规范（来源不可达或不支持），已跳过自动引用并直接启动助手。"
+		}
+		if bundle.Revision == meta.KnowledgeRevision {
+			return &ContextStaleStatus{Status: "fresh", SafeToAutoReference: true}, ""
+		}
+		return &ContextStaleStatus{Status: "stale", HasStale: true, StaleCount: max(1, meta.SnippetCount)},
+			"项目规范已有更新或撤销，请刷新后再启动助手。"
+	}
 	needsRemote := false
 	checkKeys := meta.WrittenKeys
 	if meta.MetaVersion >= 2 && len(meta.WrittenItems) > 0 {

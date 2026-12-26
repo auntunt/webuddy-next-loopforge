@@ -9,10 +9,10 @@ import (
 )
 
 func TestWorkspaceSessionSyncRoundTripRedactionAndTeamKeyWork(t *testing.T) {
-	h := newThreeUserHarness(t, [3]string{"周悦", "林溪", "苏宁"}, "零售运营", "渠道分析")
+	h := newADEThreeUserHarness(t, [3]string{"周悦", "林溪", "苏宁"}, "零售运营", "渠道分析")
 
 	// 1. Tech A pushes a workspace/session checkpoint from Mac with a secret inside a turn.
-	_, rawSync := h.call(h.cookieA, "POST", "/api/collab/workspace-sessions/sync", map[string]any{
+	_, rawSync := h.call(h.cookieA, "POST", "/api/v1/workspace-sessions/sync", map[string]any{
 		"projectId":     h.proj.ID,
 		"repoName":      "export-sample",
 		"repoUrl":       "https://github.com/team/export-sample.git",
@@ -50,24 +50,24 @@ func TestWorkspaceSessionSyncRoundTripRedactionAndTeamKeyWork(t *testing.T) {
 	}
 
 	// 2. Tech A lists own synced sessions (from another device, e.g. Windows).
-	_, rawListA := h.call(h.cookieA, "GET", "/api/collab/workspace-sessions?scope=mine", nil, http.StatusOK)
+	_, rawListA := h.call(h.cookieA, "GET", "/api/v1/workspace-sessions?scope=mine", nil, http.StatusOK)
 	if !strings.Contains(string(rawListA), item.ID) {
 		t.Fatalf("owner list missing synced item: %s", string(rawListA))
 	}
 
 	// 3. Ops B cannot see A's private "mine" list, but CAN see A's keyWork item in scope=team.
-	_, rawListBMine := h.call(h.cookieB, "GET", "/api/collab/workspace-sessions?scope=mine", nil, http.StatusOK)
+	_, rawListBMine := h.call(h.cookieB, "GET", "/api/v1/workspace-sessions?scope=mine", nil, http.StatusOK)
 	if strings.Contains(string(rawListBMine), item.ID) {
 		t.Fatalf("other user mine list must be isolated: %s", string(rawListBMine))
 	}
-	_, rawListBTeam := h.call(h.cookieB, "GET", "/api/collab/workspace-sessions?scope=team&projectId="+h.proj.ID, nil, http.StatusOK)
+	_, rawListBTeam := h.call(h.cookieB, "GET", "/api/v1/workspace-sessions?scope=team&projectId="+h.proj.ID, nil, http.StatusOK)
 	if !strings.Contains(string(rawListBTeam), item.ID) {
 		t.Fatalf("team keyWork list should include shared milestone: %s", string(rawListBTeam))
 	}
 
 	// 4. Outsider cannot view team keyWork item.
-	h.call(h.cookieOut, "GET", "/api/collab/workspace-sessions/"+item.ID, nil, http.StatusForbidden)
+	h.call(h.cookieOut, "GET", "/api/v1/workspace-sessions/"+item.ID, nil, http.StatusForbidden)
 
 	// 5. Ops B cannot delete A's synced checkpoint.
-	h.call(h.cookieB, "DELETE", "/api/collab/workspace-sessions/"+item.ID, nil, http.StatusNotFound)
+	h.call(h.cookieB, "DELETE", "/api/v1/workspace-sessions/"+item.ID, nil, http.StatusNotFound)
 }

@@ -1,6 +1,7 @@
 package companion
 
 import (
+	"context"
 	"crypto/sha1"
 	"encoding/hex"
 	"encoding/json"
@@ -13,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"agentflow/internal/domain"
 )
 
 // TasteDimensionSpec describes one of the 6 engineering taste dimensions tracked by the distillation graph.
@@ -71,14 +74,16 @@ type TasteAtom struct {
 	Rule            string  `json:"rule"`
 	Rationale       string  `json:"rationale,omitempty"`
 	EvidenceQuote   string  `json:"evidenceQuote,omitempty"`
-	SourceTool      string  `json:"sourceTool"` // claude | codex | cursor | workbuddy | companion | manual
-	SourceSessionID string  `json:"sourceSessionId,omitempty"`
-	Project         string  `json:"project,omitempty"`
-	Frequency       int     `json:"frequency"`
-	Confidence      float64 `json:"confidence"`
-	Status          string  `json:"status"` // candidate | approved | published | dismissed
-	SharedKBID      string  `json:"sharedKbId,omitempty"`
-	UpdatedAt       string  `json:"updatedAt"`
+	SourceTool       string  `json:"sourceTool"` // work_item | claude | codex | cursor | workbuddy | companion | manual
+	SourceSessionID  string  `json:"sourceSessionId,omitempty"`
+	SourceWorkItemID string  `json:"sourceWorkItemId,omitempty"`
+	Project          string  `json:"project,omitempty"`
+	Frequency        int     `json:"frequency"`
+	Confidence       float64 `json:"confidence"`
+	Status           string  `json:"status"` // candidate | approved | published | dismissed
+	SharedKBID       string  `json:"sharedKbId,omitempty"`
+	RuleID           string  `json:"ruleId,omitempty"`
+	UpdatedAt        string  `json:"updatedAt"`
 }
 
 // DimensionCoverage reports distillation completeness for one engineering dimension.
@@ -518,4 +523,238 @@ func minFloat(a, b float64) float64 {
 		return a
 	}
 	return b
+}
+
+// ToDomainTasteAtom converts a local companion TasteAtom into the unified ADE domain.TasteAtom.
+func ToDomainTasteAtom(a TasteAtom, defaultProjectID string) domain.TasteAtom {
+	ensureAtomIdentity(&a)
+	return domain.TasteAtom{
+		ID:            a.ID,
+		ProjectID:     firstNonEmptyStr(a.Project, defaultProjectID),
+		Dimension:     a.Dimension,
+		Title:         a.Title,
+		Rule:          a.Rule,
+		Rationale:     a.Rationale,
+		EvidenceQuote: a.EvidenceQuote,
+		SourceTool:       firstNonEmptyStr(a.SourceTool, "companion"),
+		SourceWorkItemID: a.SourceWorkItemID,
+		Frequency:        max(1, a.Frequency),
+		Confidence:       a.Confidence,
+		Status:           firstNonEmptyStr(a.Status, "approved"),
+		SharedKBID:       a.SharedKBID,
+		RuleID:           a.RuleID,
+	}
+}
+
+// FromDomainTasteAtom converts a server domain.TasteAtom into the local companion TasteAtom.
+func FromDomainTasteAtom(d domain.TasteAtom) TasteAtom {
+	updated := ""
+	if !d.UpdatedAt.IsZero() {
+		updated = d.UpdatedAt.UTC().Format(time.RFC3339)
+	}
+	return TasteAtom{
+		ID:            d.ID,
+		Dimension:     d.Dimension,
+		Title:         d.Title,
+		Rule:          d.Rule,
+		Rationale:     d.Rationale,
+		EvidenceQuote: d.EvidenceQuote,
+		SourceTool:       firstNonEmptyStr(d.SourceTool, "work_item"),
+		SourceWorkItemID: d.SourceWorkItemID,
+		Project:          d.ProjectID,
+		Frequency:        max(1, d.Frequency),
+		Confidence:       d.Confidence,
+		Status:           firstNonEmptyStr(d.Status, "candidate"),
+		SharedKBID:       d.SharedKBID,
+		RuleID:           d.RuleID,
+		UpdatedAt:     updated,
+	}
+}
+
+// MergeServerTasteAtoms persists server-derived or updated TasteAtoms into local taste.json.
+func MergeServerTasteAtoms(serverAtoms []domain.TasteAtom) ([]TasteAtom, error) {
+	tasteMu.Lock()
+	defer tasteMu.Unlock()
+	local, err := LoadTasteStore()
+	if err != nil {
+		return nil, err
+	}
+	byID := make(map[string]TasteAtom, len(local))
+	order := make([]string, 0, len(local)+len(serverAtoms))
+	for _, a := range local {
+		byID[a.ID] = a
+		order = append(order, a.ID)
+	}
+	changed := false
+	for _, sd := range serverAtoms {
+		converted := FromDomainTasteAtom(sd)
+		ensureAtomIdentity(&converted)
+		if cur, ok := byID[converted.ID]; ok {
+			if statusRank(converted.Status) < statusRank(cur.Status) || (converted.SharedKBID != "" && cur.SharedKBID == "") {
+				if converted.EvidenceQuote == "" {
+					converted.EvidenceQuote = cur.EvidenceQuote
+				}
+				if converted.SourceSessionID == "" {
+					converted.SourceSessionID = cur.SourceSessionID
+				}
+				byID[converted.ID] = converted
+				changed = true
+			}
+			continue
+		}
+		byID[converted.ID] = converted
+		order = append(order, converted.ID)
+		changed = true
+	}
+	out := make([]TasteAtom, 0, len(order))
+	for _, id := range order {
+		out = append(out, byID[id])
+	}
+	if changed {
+		if err := SaveTasteStore(out); err != nil {
+			return out, err
+		}
+	}
+	return out, nil
+}
+
+// BuildSyncedTasteReport harvests local CLI sessions, syncs local taste atoms with /api/v1/taste/*,
+// merges server-side distilled atoms back to taste.json, and produces the unified DistillationReport.
+func (s *Service) BuildSyncedTasteReport(ctx context.Context, projectID string) (DistillationReport, *domain.TasteReport, HarvestSummary, error) {
+	summary := HarvestLocalSessions(nil)
+	saved, _ := LoadTasteStore()
+
+	var serverRep *domain.TasteReport
+	api := s.API()
+	if api != nil && strings.TrimSpace(s.Config().ServerURL) != "" {
+		if len(saved) > 0 {
+			toPush := make([]domain.TasteAtom, 0, len(saved))
+			for _, a := range saved {
+				if a.Status == "dismissed" {
+					continue
+				}
+				toPush = append(toPush, ToDomainTasteAtom(a, projectID))
+			}
+			if len(toPush) > 0 {
+				_, _ = api.UpsertServerTasteAtoms(ctx, projectID, toPush)
+			}
+		}
+		if rep, err := api.GetTasteReport(ctx, projectID); err == nil {
+			serverRep = &rep
+			if merged, mErr := MergeServerTasteAtoms(rep.Atoms); mErr == nil {
+				saved = merged
+			}
+		}
+	}
+
+	var remoteKB []SharedKBItem
+	if api != nil && strings.TrimSpace(s.Config().ServerURL) != "" {
+		if items, err := api.ListSharedKBForProject(ctx, "", "", projectID); err == nil {
+			remoteKB = items
+		} else if items, err := api.ListSharedKB(ctx, "", ""); err == nil {
+			remoteKB = items
+		}
+	}
+
+	rep := AnalyzeDistillation(summary, remoteKB, saved)
+	return rep, serverRep, summary, nil
+}
+
+// SyncAndSaveTasteAtom saves one or more TasteAtoms to local taste.json and pushes them to /api/v1/taste/atoms.
+func (s *Service) SyncAndSaveTasteAtom(ctx context.Context, projectID string, atom TasteAtom) (TasteAtom, []domain.TasteAtom, error) {
+	saved, err := UpsertTasteAtom(atom)
+	if err != nil {
+		return saved, nil, err
+	}
+	if s.API() != nil && strings.TrimSpace(s.Config().ServerURL) != "" {
+		serverAtoms, err := s.API().UpsertServerTasteAtoms(ctx, projectID, []domain.TasteAtom{ToDomainTasteAtom(saved, projectID)})
+		return saved, serverAtoms, err
+	}
+	return saved, nil, nil
+}
+
+// PublishTasteAtomToServer ensures the atom is synced to /api/v1/taste/atoms, publishes it via
+// POST /api/v1/taste/publish (creating SharedKnowledgeItem + optional RuleDefinition), and updates taste.json.
+func (s *Service) PublishTasteAtomToServer(ctx context.Context, atomID string, atom *TasteAtom, projectID, scope string, mandatory, promoteAsRule bool) (map[string]any, TasteAtom, error) {
+	s.publishMu.Lock()
+	defer s.publishMu.Unlock()
+
+	var target TasteAtom
+	if atom != nil && strings.TrimSpace(atom.Rule) != "" {
+		target = *atom
+		ensureAtomIdentity(&target)
+	} else if strings.TrimSpace(atomID) != "" {
+		saved, err := LoadTasteStore()
+		if err != nil {
+			return nil, target, err
+		}
+		for _, a := range saved {
+			if a.ID == strings.TrimSpace(atomID) {
+				target = a
+				break
+			}
+		}
+		if target.ID == "" {
+			target.ID = strings.TrimSpace(atomID)
+		}
+	}
+
+	if target.ID == "" && strings.TrimSpace(target.Rule) == "" {
+		return nil, target, errors.New("atomId or atom.rule is required")
+	}
+
+	if strings.TrimSpace(target.Rule) != "" {
+		stored, err := LoadTasteStore()
+		if err == nil {
+			for _, a := range stored {
+				if a.ID == target.ID && a.Status == "published" && a.SharedKBID != "" {
+					return map[string]any{
+						"ok":           true,
+						"deduplicated": true,
+						"atom":         a,
+						"remote":       map[string]any{"deduplicated": true, "item": map[string]any{"id": a.SharedKBID}},
+					}, a, nil
+				}
+			}
+		}
+		savedLocal, err := UpsertTasteAtom(target)
+		if err == nil {
+			target = savedLocal
+		}
+		if s.API() != nil && strings.TrimSpace(s.Config().ServerURL) != "" {
+			_, _ = s.API().UpsertServerTasteAtoms(ctx, projectID, []domain.TasteAtom{ToDomainTasteAtom(target, projectID)})
+		}
+	}
+
+	if s.API() == nil || strings.TrimSpace(s.Config().ServerURL) == "" {
+		return nil, target, errors.New("serverUrl is not configured")
+	}
+	resp, err := s.API().PublishServerTasteAtom(ctx, target.ID, projectID, scope, mandatory, promoteAsRule)
+	if err != nil {
+		return nil, target, err
+	}
+
+	if srvAtomMap, ok := resp["atom"].(map[string]any); ok {
+		if target.Rule == "" {
+			target.Rule = strField(srvAtomMap, "rule")
+		}
+		if target.Title == "" {
+			target.Title = strField(srvAtomMap, "title")
+		}
+		if target.Dimension == "" {
+			target.Dimension = strField(srvAtomMap, "dimension")
+		}
+	}
+	target.Status = "published"
+	if kbMap, ok := resp["knowledgeItem"].(map[string]any); ok {
+		if id := strField(kbMap, "id"); id != "" {
+			target.SharedKBID = id
+		}
+	}
+	if strings.TrimSpace(target.Rule) != "" {
+		if updated, uErr := UpsertTasteAtom(target); uErr == nil {
+			target = updated
+		}
+	}
+	return resp, target, nil
 }

@@ -365,13 +365,7 @@ func (u *SelfUpdater) CheckAndApply(ctx context.Context) (UpdateStatus, error) {
 func (u *SelfUpdater) endpoint() string {
 	cfg := u.svc.Config()
 	base := strings.TrimRight(strings.TrimSpace(cfg.ServerURL), "/")
-	path := "/runners/webuddy-companion"
-	if cfg.HasAPIToken() {
-		// Authenticated /api/collab/* path passes through SSO-fronting reverse proxies
-		// (e.g. nginx auth_request gateways that redirect non-/api/ paths to SSO login).
-		path = "/api/collab/companion/binary"
-	}
-	return fmt.Sprintf("%s%s?os=%s&arch=%s", base, path, u.targetOS, u.targetArch)
+	return fmt.Sprintf("%s/runners/webuddy-companion?os=%s&arch=%s", base, u.targetOS, u.targetArch)
 }
 
 func (u *SelfUpdater) newRequest(ctx context.Context, method, rawURL string) (*http.Request, error) {

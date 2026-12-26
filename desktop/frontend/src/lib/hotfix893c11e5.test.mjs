@@ -97,7 +97,7 @@ test('Point 1c: triggerBestEffortLocalFreeze posts local-freeze on Companion, re
   assert.equal(calls.length, 1);
   assert.equal(
     calls[0].url,
-    'http://127.0.0.1:17390/api/collab/topics/ct_hotfix_1/candidates/cand_v1/local-freeze',
+    'http://127.0.0.1:17390/api/v1/work-items/ct_hotfix_1/candidates/cand_v1/local-freeze',
   );
   assert.equal(calls[0].method, 'POST');
   assert.equal(calls[0].body.projectId, 'proj_wexam');

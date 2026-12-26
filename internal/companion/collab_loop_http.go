@@ -278,22 +278,22 @@ func worktreeMatchesExplicitSHA(ctx context.Context, wt WorktreeStatus, wantSHA 
 
 // selectManagedWorktreeCandidate chooses a unique team worktree without falling back to LastUsedAt,
 // and validates explicit BoundWorkspaceID, HeadCommitSHA, and BaseBranch even when only 1 worktree exists.
-func selectManagedWorktreeCandidate(ctx context.Context, topic domain.CollabTopic, targetRepoID, explicitWorktreeID string, candidates []WorktreeStatus) (WorktreeStatus, error) {
+func selectManagedWorktreeCandidate(ctx context.Context, wi domain.WorkItem, targetRepoID, explicitWorktreeID string, candidates []WorktreeStatus) (WorktreeStatus, error) {
 	if len(candidates) == 0 {
 		return WorktreeStatus{}, nil
 	}
-	repoLabel := firstNonEmptyStr(targetRepoID, topic.ProjectID, "目标仓库")
-	wantWTID := firstNonEmptyStr(explicitWorktreeID, topic.BoundWorkspaceID)
-	wantSHA := strings.TrimSpace(topic.HeadCommitSHA)
-	wantBranch := strings.TrimSpace(topic.BaseBranch)
+	repoLabel := firstNonEmptyStr(targetRepoID, wi.ProjectID, "目标仓库")
+	wantWTID := firstNonEmptyStr(explicitWorktreeID, wi.BoundWorkspaceID)
+	wantSHA := strings.TrimSpace(wi.HeadCommitSHA)
+	wantBranch := strings.TrimSpace(wi.BaseBranch)
 
 	if wantWTID != "" {
 		for _, wt := range candidates {
 			if wt.ID == wantWTID {
-				if wantBranch != "" && !worktreeMatchesExplicitBranch(wt, wantBranch) && !isVerifiedTakeoverWorktreeForTopic(wt.WorktreeEntry, topic.ID, wantBranch) {
+				if wantBranch != "" && !worktreeMatchesExplicitBranch(wt, wantBranch) && !isVerifiedTakeoverWorktreeForTopic(wt.WorktreeEntry, wi.ID, wantBranch) {
 					return WorktreeStatus{}, fmt.Errorf("指定工作区 %s 当前分支为 %s，与任务要求分支 %s 不一致，请核对后重试", wantWTID, firstNonEmptyStr(wt.CurrentBranch, wt.Branch), wantBranch)
 				}
-				if wantSHA != "" && !isVerifiedTakeoverWorktreeForTopic(wt.WorktreeEntry, topic.ID, wantBranch) {
+				if wantSHA != "" && !isVerifiedTakeoverWorktreeForTopic(wt.WorktreeEntry, wi.ID, wantBranch) {
 					if exact, anc := worktreeMatchesExplicitSHA(ctx, wt, wantSHA); !exact && !anc {
 						return WorktreeStatus{}, fmt.Errorf("指定工作区 %s 未包含任务要求的提交 %s，请核对后重试", wantWTID, wantSHA)
 					}
@@ -304,11 +304,11 @@ func selectManagedWorktreeCandidate(ctx context.Context, topic domain.CollabTopi
 		return WorktreeStatus{}, fmt.Errorf("仓库 %s 未找到任务指定的工作区 %s，已暂停以避免误入其他工作区", repoLabel, wantWTID)
 	}
 
-	// Prefer a verified takeover worktree explicitly reconstructed for this topic & target branch.
-	if strings.TrimSpace(topic.ID) != "" {
+	// Prefer a verified takeover worktree explicitly reconstructed for this work item & target branch.
+	if strings.TrimSpace(wi.ID) != "" {
 		var takeoverMatches []WorktreeStatus
 		for _, wt := range candidates {
-			if isVerifiedTakeoverWorktreeForTopic(wt.WorktreeEntry, topic.ID, wantBranch) {
+			if isVerifiedTakeoverWorktreeForTopic(wt.WorktreeEntry, wi.ID, wantBranch) {
 				takeoverMatches = append(takeoverMatches, wt)
 			}
 		}
@@ -427,25 +427,26 @@ func (svc *Service) resolveLoop(ctx context.Context, id string, r loopRequest) (
 		}
 	}
 	if s.WorkspacePath == "" {
-		d, err := svc.API().GetCollabTopic(ctx, id)
+		d, err := svc.API().GetWorkItem(ctx, id)
 		if err != nil {
 			return s, err
 		}
+		wi := d.WorkItem
 		if s.TopicTitle == "" {
-			s.TopicTitle = strings.TrimSpace(d.Topic.Title)
+			s.TopicTitle = strings.TrimSpace(wi.Title)
 		}
 		if s.ProjectID == "" {
-			s.ProjectID = strings.TrimSpace(d.Topic.ProjectID)
+			s.ProjectID = strings.TrimSpace(wi.ProjectID)
 		}
-		targetRepoID := firstNonEmptyStr(s.RepositoryID, d.Topic.RepositoryID)
+		targetRepoID := firstNonEmptyStr(s.RepositoryID, wi.RepositoryID)
 		s.RepositoryID = targetRepoID
-		wantBranch = normalizeGitBranchName(firstNonEmptyStr(wantBranch, d.Topic.BaseBranch))
-		wantSHA = firstNonEmptyStr(wantSHA, d.Topic.HeadCommitSHA)
-		wantBoundWT = firstNonEmptyStr(wantBoundWT, d.Topic.BoundWorkspaceID)
-		effectiveTopic := d.Topic
-		effectiveTopic.BaseBranch = wantBranch
-		effectiveTopic.HeadCommitSHA = wantSHA
-		effectiveTopic.BoundWorkspaceID = wantBoundWT
+		wantBranch = normalizeGitBranchName(firstNonEmptyStr(wantBranch, wi.BaseBranch))
+		wantSHA = firstNonEmptyStr(wantSHA, wi.HeadCommitSHA)
+		wantBoundWT = firstNonEmptyStr(wantBoundWT, wi.BoundWorkspaceID)
+		effectiveWI := wi
+		effectiveWI.BaseBranch = wantBranch
+		effectiveWI.HeadCommitSHA = wantSHA
+		effectiveWI.BoundWorkspaceID = wantBoundWT
 		s.WorktreeID = ""
 
 		var projRepos []RepoItem
@@ -454,22 +455,22 @@ func (svc *Service) resolveLoop(ctx context.Context, id string, r loopRequest) (
 			repos = list
 			reposKnown = true
 			for _, rp := range repos {
-				if d.Topic.ProjectID == "" || rp.ProjectID == d.Topic.ProjectID {
+				if wi.ProjectID == "" || rp.ProjectID == wi.ProjectID {
 					projRepos = append(projRepos, rp)
 				}
 			}
 		}
 		// Do not guess a fallback directory or project mapping when the repository catalog
 		// is temporarily unavailable; defer and auto-retry once /api/repositories recovers.
-		if !reposKnown && (targetRepoID != "" || d.Topic.ProjectID != "") {
+		if !reposKnown && (targetRepoID != "" || wi.ProjectID != "") {
 			return s, fmt.Errorf("%w", errCatalogUnavailable)
 		}
 
-		// If topic omitted repositoryId on a multi-repo project, check the project's explicit defaultRepositoryId.
-		if targetRepoID == "" && d.Topic.ProjectID != "" && len(projRepos) > 1 {
+		// If work item omitted repositoryId on a multi-repo project, check the project's explicit defaultRepositoryId.
+		if targetRepoID == "" && wi.ProjectID != "" && len(projRepos) > 1 {
 			if projs, pErr := svc.API().ListProjects(ctx); pErr == nil {
 				for _, p := range projs {
-					if p.ID == d.Topic.ProjectID && strings.TrimSpace(p.DefaultRepositoryID) != "" {
+					if p.ID == wi.ProjectID && strings.TrimSpace(p.DefaultRepositoryID) != "" {
 						targetRepoID = strings.TrimSpace(p.DefaultRepositoryID)
 						s.RepositoryID = targetRepoID
 						break
@@ -477,7 +478,7 @@ func (svc *Service) resolveLoop(ctx context.Context, id string, r loopRequest) (
 				}
 			}
 			if targetRepoID == "" {
-				return s, fmt.Errorf("项目 %s 包含多个仓库，当前议题未指定目标仓库，请明确选择 repositoryId 后再执行", d.Topic.ProjectID)
+				return s, fmt.Errorf("项目 %s 包含多个仓库，当前工作项未指定目标仓库，请明确选择 repositoryId 后再执行", wi.ProjectID)
 			}
 		}
 		if targetRepoID == "" && len(projRepos) == 1 {
@@ -487,7 +488,7 @@ func (svc *Service) resolveLoop(ctx context.Context, id string, r loopRequest) (
 		} else if targetRepoID != "" && reposKnown {
 			for i := range repos {
 				rp := &repos[i]
-				if rp.ID == targetRepoID && (d.Topic.ProjectID == "" || rp.ProjectID == "" || rp.ProjectID == d.Topic.ProjectID) {
+				if rp.ID == targetRepoID && (wi.ProjectID == "" || rp.ProjectID == "" || rp.ProjectID == wi.ProjectID) {
 					targetRepo = rp
 					break
 				}
@@ -511,22 +512,22 @@ func (svc *Service) resolveLoop(ctx context.Context, id string, r loopRequest) (
 			// that belong to the exact target repository; disambiguate explicitly rather than by LastUsedAt.
 			var candidates []WorktreeStatus
 			for _, wt := range svc.Worktrees.List(ctx, nil) {
-				if !wt.Exists || wt.LocalOnly || (d.Topic.ProjectID != "" && wt.ProjectID != d.Topic.ProjectID) {
+				if !wt.Exists || wt.LocalOnly || (wi.ProjectID != "" && wt.ProjectID != wi.ProjectID) {
 					continue
 				}
-				if worktreeMatchesTargetRepo(ctx, wt, targetRepoID, d.Topic.ProjectID, targetRepo, expectedCommon, repos, cfg) {
+				if worktreeMatchesTargetRepo(ctx, wt, targetRepoID, wi.ProjectID, targetRepo, expectedCommon, repos, cfg) {
 					candidates = append(candidates, wt)
 				}
 			}
 			if len(candidates) > 0 {
-				chosen, pickErr := selectManagedWorktreeCandidate(ctx, effectiveTopic, targetRepoID, r.WorktreeID, candidates)
+				chosen, pickErr := selectManagedWorktreeCandidate(ctx, effectiveWI, targetRepoID, r.WorktreeID, candidates)
 				if pickErr != nil {
 					return s, pickErr
 				}
 				s.WorkspacePath = chosen.Path
 				s.WorktreeID = chosen.ID
 			} else if wantBoundWT != "" {
-				return s, boundWTNotFoundErr(firstNonEmptyStr(targetRepoID, d.Topic.ProjectID), wantBoundWT)
+				return s, boundWTNotFoundErr(firstNonEmptyStr(targetRepoID, wi.ProjectID), wantBoundWT)
 			}
 			// 2. Fallback to exact repository local path mapping (never projectID mapping on multi-repo projects).
 			if s.WorkspacePath == "" && expectedLocal != "" {
@@ -543,10 +544,10 @@ func (svc *Service) resolveLoop(ctx context.Context, id string, r loopRequest) (
 				}
 			}
 			// 4. Single-repo legacy fallback ONLY when project has <=1 repo AND targetRepo exists (never when unknown repo or multi-repo).
-			if s.WorkspacePath == "" && len(projRepos) <= 1 && targetRepo != nil && d.Topic.ProjectID != "" {
+			if s.WorkspacePath == "" && len(projRepos) <= 1 && targetRepo != nil && wi.ProjectID != "" {
 				var singleCandidates []WorktreeStatus
 				for _, wt := range svc.Worktrees.List(ctx, nil) {
-					if !wt.Exists || wt.LocalOnly || wt.ProjectID != d.Topic.ProjectID {
+					if !wt.Exists || wt.LocalOnly || wt.ProjectID != wi.ProjectID {
 						continue
 					}
 					if wt.RepoID != "" && wt.RepoID != targetRepoID {
@@ -555,7 +556,7 @@ func (svc *Service) resolveLoop(ctx context.Context, id string, r loopRequest) (
 					singleCandidates = append(singleCandidates, wt)
 				}
 				if len(singleCandidates) > 0 {
-					chosen, pickErr := selectManagedWorktreeCandidate(ctx, effectiveTopic, targetRepoID, r.WorktreeID, singleCandidates)
+					chosen, pickErr := selectManagedWorktreeCandidate(ctx, effectiveWI, targetRepoID, r.WorktreeID, singleCandidates)
 					if pickErr != nil {
 						return s, pickErr
 					}
@@ -563,7 +564,7 @@ func (svc *Service) resolveLoop(ctx context.Context, id string, r loopRequest) (
 					s.WorktreeID = chosen.ID
 				}
 				if s.WorkspacePath == "" {
-					if cand := cfg.ResolveRepoPath("", "", d.Topic.ProjectID, ""); cand != "" {
+					if cand := cfg.ResolveRepoPath("", "", wi.ProjectID, ""); cand != "" {
 						s.WorkspacePath = cand
 					}
 				}
@@ -576,32 +577,32 @@ func (svc *Service) resolveLoop(ctx context.Context, id string, r loopRequest) (
 				return s, errors.New(msg)
 			}
 		} else {
-			if d.Topic.ProjectID != "" {
+			if wi.ProjectID != "" {
 				var projCandidates []WorktreeStatus
 				for _, wt := range svc.Worktrees.List(ctx, nil) {
-					if wt.Exists && !wt.LocalOnly && wt.ProjectID == d.Topic.ProjectID {
+					if wt.Exists && !wt.LocalOnly && wt.ProjectID == wi.ProjectID {
 						projCandidates = append(projCandidates, wt)
 					}
 				}
 				if len(projCandidates) > 0 {
-					chosen, pickErr := selectManagedWorktreeCandidate(ctx, effectiveTopic, targetRepoID, r.WorktreeID, projCandidates)
+					chosen, pickErr := selectManagedWorktreeCandidate(ctx, effectiveWI, targetRepoID, r.WorktreeID, projCandidates)
 					if pickErr != nil {
 						return s, pickErr
 					}
 					s.WorkspacePath = chosen.Path
 					s.WorktreeID = chosen.ID
 				} else if wantBoundWT != "" {
-					return s, boundWTNotFoundErr(firstNonEmptyStr(targetRepoID, d.Topic.ProjectID), wantBoundWT)
+					return s, boundWTNotFoundErr(firstNonEmptyStr(targetRepoID, wi.ProjectID), wantBoundWT)
 				}
 			}
 			if s.WorkspacePath == "" {
-				s.WorkspacePath = cfg.ResolveRepoPath("", targetRepoID, d.Topic.ProjectID, "")
+				s.WorkspacePath = cfg.ResolveRepoPath("", targetRepoID, wi.ProjectID, "")
 			}
-			if s.WorkspacePath == "" && strings.TrimSpace(d.Topic.ProjectID) != "" {
-				full, cloneURL := extractRepoHintFromTopic(d.Topic)
+			if s.WorkspacePath == "" && strings.TrimSpace(wi.ProjectID) != "" {
+				full, cloneURL := extractRepoHintFromWorkItem(wi)
 				probe := CollabAssignedProject{
-					ID:           d.Topic.ProjectID,
-					Name:         d.Topic.ProjectID,
+					ID:           wi.ProjectID,
+					Name:         wi.ProjectID,
 					RepoFullName: full,
 					CloneURL:     cloneURL,
 				}
@@ -739,43 +740,41 @@ func (l *CollabLoops) ContinueLoop(ctx context.Context, id string, f loopFeedbac
 		return current, errLoopCancelled
 	}
 	api := l.svc.API()
-	d, err := api.GetCollabTopic(ctx, id)
+	d, err := api.GetWorkItem(ctx, id)
 	if err != nil {
 		return current, err
 	}
 	var seed CollabLoopState
 	if current.ID == "" {
-		seed, err = l.svc.resolveLoop(ctx, id, loopRequest{RequestID: f.RequestID, GoalPrompt: domain.BuildCollabDropBundle(d.Topic, nil, d.Sources).PromptMarkdown})
+		seed, err = l.svc.resolveLoop(ctx, id, loopRequest{RequestID: f.RequestID, GoalPrompt: buildWorkItemDropMarkdown(d.WorkItem, d.Entries, "")})
 		if err != nil {
 			return current, err
 		}
 		seed.defaults()
 		seed.ID = "loop_" + rand.Text()
 	}
-	if f.CandidateID != "" {
-		_, err = api.RecordCollabAcceptance(ctx, id, map[string]any{"candidateId": f.CandidateID, "stage": "returned", "note": f.Feedback, "requestId": f.RequestID})
-		if err != nil {
-			return current, err
-		}
-		if f.ParentEntryID == "" {
-			f.ParentEntryID = f.CandidateID
-		}
-	}
-	if d.Topic.Status != "active" {
-		if _, err = api.UpdateCollabTopic(ctx, id, map[string]any{"status": "active"}); err != nil {
+	if d.WorkItem.Status != domain.WorkItemStatusActive {
+		if _, err = api.UpdateWorkItem(ctx, id, map[string]any{"status": string(domain.WorkItemStatusActive)}); err != nil {
 			return current, err
 		}
 	}
-	meta, _ := json.Marshal(map[string]string{"loopFeedback": f.RequestID})
+	meta, _ := json.Marshal(map[string]string{"loopFeedback": f.RequestID, "candidateId": f.CandidateID})
 	recorded := false
 	for _, e := range d.Entries {
-		if e.Kind == "comment" && e.MetaJSON == string(meta) {
+		if e.Kind == domain.WorkItemEntryKindComment && e.MetaJSON == string(meta) {
 			recorded = true
 			break
 		}
 	}
 	if !recorded {
-		_, err = api.CreateCollabEntry(ctx, id, domain.CollabEntry{ParentEntryID: f.ParentEntryID, Kind: "comment", Stance: "disagree", Summary: "继续修改", BodyMarkdown: f.Feedback, MetaJSON: string(meta)})
+		_, err = api.CreateWorkItemEntry(ctx, id, map[string]any{
+			"candidateId":   f.CandidateID,
+			"parentEntryId": f.ParentEntryID,
+			"kind":          domain.WorkItemEntryKindComment,
+			"stance":        "disagree",
+			"bodyMarkdown":  f.Feedback,
+			"metaJson":      string(meta),
+		})
 		if err != nil {
 			return current, err
 		}
@@ -827,13 +826,13 @@ func (l *CollabLoops) ApplyRemoteCommand(ctx context.Context, cmd domain.CollabC
 	}
 	var seed CollabLoopState
 	if current.ID == "" {
-		d, err := l.svc.API().GetCollabTopic(ctx, cmd.TopicID)
+		d, err := l.svc.API().GetWorkItem(ctx, cmd.TopicID)
 		if err != nil {
 			return current, err
 		}
 		basePrompt := strings.TrimSpace(meta.BasePromptMarkdown)
 		if basePrompt == "" {
-			basePrompt = domain.BuildCollabDropBundle(d.Topic, nil, d.Sources).PromptMarkdown
+			basePrompt = buildWorkItemDropMarkdown(d.WorkItem, d.Entries, "")
 		}
 		seed, err = l.svc.resolveLoop(ctx, cmd.TopicID, loopRequest{
 			RequestID:           reqID,
@@ -1268,73 +1267,32 @@ func (svc *Service) enrichWaitingLoopAssignee(ctx context.Context, lp *CollabLoo
 	}
 	qCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 	defer cancel()
-	detail, err := api.GetCollabTopic(qCtx, lp.TopicID)
-	if err != nil || len(detail.Questions) == 0 {
+	detail, err := api.GetWorkItem(qCtx, lp.TopicID)
+	if err != nil {
 		return
 	}
-	var matched *domain.CollabBlockingQuestion
-	if strings.TrimSpace(lp.QuestionID) != "" {
-		for i := len(detail.Questions) - 1; i >= 0; i-- {
-			if detail.Questions[i].QuestionID == lp.QuestionID {
-				q := detail.Questions[i]
-				matched = &q
-				break
-			}
+	if strings.TrimSpace(detail.WorkItem.AssigneeName) != "" {
+		lp.Assignee = strings.TrimSpace(detail.WorkItem.AssigneeName)
+	}
+	if detail.WorkItem.AssigneeUserID > 0 {
+		lp.AssigneeUserID = detail.WorkItem.AssigneeUserID
+		if u, uErr := api.CurrentUser(qCtx); uErr == nil && u.ID > 0 {
+			forMe := u.ID == lp.AssigneeUserID
+			lp.ForMe = &forMe
 		}
-	}
-	if matched == nil && lp.Round > 0 {
-		for i := len(detail.Questions) - 1; i >= 0; i-- {
-			if detail.Questions[i].Status == "open" && detail.Questions[i].Round == lp.Round {
-				q := detail.Questions[i]
-				matched = &q
-				break
-			}
-		}
-	}
-	if matched == nil {
-		for i := len(detail.Questions) - 1; i >= 0; i-- {
-			if detail.Questions[i].Status == "open" {
-				q := detail.Questions[i]
-				matched = &q
-				break
-			}
-		}
-	}
-	if matched == nil {
-		return
-	}
-	var forMePtr *bool
-	if matched.ForMe != nil {
-		v := *matched.ForMe
-		forMePtr = &v
-	}
-	if strings.TrimSpace(lp.QuestionID) == "" && strings.TrimSpace(matched.QuestionID) != "" {
-		lp.QuestionID = strings.TrimSpace(matched.QuestionID)
-	}
-	if strings.TrimSpace(matched.Assignee) != "" {
-		lp.Assignee = strings.TrimSpace(matched.Assignee)
-	}
-	if matched.AssigneeUserID > 0 {
-		lp.AssigneeUserID = matched.AssigneeUserID
-	}
-	if forMePtr != nil {
-		lp.ForMe = forMePtr
 	}
 	svc.Loops.mu.Lock()
 	for i := range svc.Loops.states {
 		st := &svc.Loops.states[i]
 		if st.ID == lp.ID && st.Round == lp.Round && st.Status == "waiting_human" {
-			if strings.TrimSpace(st.QuestionID) == "" && lp.QuestionID != "" {
-				st.QuestionID = lp.QuestionID
-			}
 			if lp.Assignee != "" {
 				st.Assignee = lp.Assignee
 			}
 			if lp.AssigneeUserID > 0 {
 				st.AssigneeUserID = lp.AssigneeUserID
 			}
-			if forMePtr != nil {
-				v := *forMePtr
+			if lp.ForMe != nil {
+				v := *lp.ForMe
 				st.ForMe = &v
 			}
 			break
@@ -1344,7 +1302,7 @@ func (svc *Service) enrichWaitingLoopAssignee(ctx context.Context, lp *CollabLoo
 }
 
 func (svc *Service) registerLoopRoutes(r *gin.Engine) {
-	const path = "/api/collab/topics/:id/loop"
+	const path = "/api/v1/work-items/:id/loop"
 	reply := func(c *gin.Context, s CollabLoopState, err error) {
 		if err != nil {
 			var upstream *HTTPStatusError
@@ -1421,7 +1379,7 @@ func (svc *Service) registerLoopRoutes(r *gin.Engine) {
 		}
 		c.JSON(200, gin.H{"ok": true, "loop": lp})
 	})
-	r.GET("/api/collab/loops", func(c *gin.Context) {
+	r.GET("/api/v1/loops", func(c *gin.Context) {
 		loops := svc.Loops.ListPending()
 		for i := range loops {
 			if loops[i].Status == "waiting_human" && (loops[i].ForMe == nil || strings.TrimSpace(loops[i].Assignee) == "") {
@@ -1516,7 +1474,7 @@ func (svc *Service) registerLoopRoutes(r *gin.Engine) {
 		devID, devName := svc.DeviceIdentity()
 		c.JSON(200, gin.H{"ok": true, "deviceId": devID, "deviceName": devName, "workspacePath": s.WorkspacePath, "tool": s.Tool})
 	})
-	r.POST("/api/collab/commands/poll", func(c *gin.Context) {
+	r.POST("/api/v1/commands/poll", func(c *gin.Context) {
 		// Detach from transient HTTP wake-up client timeouts (e.g. Web UI AbortSignal.timeout(1500))
 		// while remaining bound to the Companion service lifecycle context so service shutdown
 		// still cancels in-flight polls cleanly without orphan execution.

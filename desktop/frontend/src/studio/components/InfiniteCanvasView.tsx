@@ -99,12 +99,14 @@ function Viewport({
   detail,
   hero,
   boardMenu,
+  onNodeMoved,
 }: {
   boardMenu: (event: MouseEvent, node: CanvasNode) => void;
   nodes: CanvasNode[];
   layout: ReturnType<typeof useCanvasLayout>;
   detail: string;
   hero: string | undefined;
+  onNodeMoved?: (id: string, x: number, y: number) => void;
 }) {
   const gt = useGT();
   const viewport = useRef<HTMLDivElement>(null),
@@ -323,6 +325,7 @@ function Viewport({
         if (d.active) {
           const { x, y } = point(e, d);
           layout.move(d.id, x, y, rects, k);
+          onNodeMoved?.(d.id, x, y);
         }
         cancel();
       }}
@@ -444,6 +447,7 @@ function Viewport({
                           if (dx || dy) {
                             e.preventDefault();
                             layout.move(n.id, r.x + dx, r.y + dy, rects, k);
+                            onNodeMoved?.(n.id, r.x + dx, r.y + dy);
                           }
                         }}
                       >
@@ -956,6 +960,14 @@ function Stage({
         boardMenu={(e, n) =>
           setMenu({ point: menuPoint(e), id: n.topicIds?.[0] ?? "", boardId: n.id })
         }
+        onNodeMoved={(id, x, y) => {
+          const moved = nodes.find((n) => n.id === id);
+          const tid = moved?.topicIds?.length === 1 ? moved.topicIds[0] : "";
+          const topic = tid ? byId.get(tid)?.topic : undefined;
+          if (topic) {
+            void s.patch(topic, { canvasLayout: { x: Math.round(x), y: Math.round(y) } }).catch(() => {});
+          }
+        }}
       />
       {menu && (
         <CanvasMenu point={menu.point} close={() => setMenu(null)}>

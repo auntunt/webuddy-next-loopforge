@@ -1,4 +1,6 @@
+import { useEffect, useState } from 'react';
 import { ShieldCheck } from 'lucide-react';
+import { companionApi } from '../lib/api';
 import { isKBSnippetExecutable, kbSnippetKey, type KBPendingChange, type KBSelectionSummary, type KBWriteRecord } from '../lib/kbSelection';
 import type { ContextSnippet, ContextStaleStatus, RiskCheckResult } from '../lib/types';
 
@@ -21,6 +23,7 @@ interface RightDrawerProps {
   kbWriting: boolean;
   kbError: string;
   hasWorktree: boolean;
+  worktreePath?: string;
   onChangeKbQuery: (q: string) => void;
   onClearQuery: () => void;
   onReloadKB: () => void;
@@ -52,7 +55,7 @@ function staleBannerMessage(st: ContextStaleStatus): string {
     return `暂时无法核验 .webuddy/context.md 中的 ${unreachN || 1} 条规则（来源不可达），启动助手时将跳过自动引用；请恢复连接后点击「刷新检查」。`;
   }
   if (st.status === 'unverified' || (st.unverifiedLegacy && missingN === 0 && revisedN === 0)) {
-    return '当前工作区 .webuddy/context.md 尚未核验（旧格式元数据或生成区存在外部改动），启动助手时将跳过自动引用；为保护手写备注，不会自动改写文件。';
+    return '当前工作区 .webuddy/context.md 尚未核验（旧版记录或自动同步区域存在手工改动），启动助手时将跳过自动引用；为保护手写备注，不会自动改写文件。';
   }
   if (missingN > 0 && revisedN > 0) {
     return `当前工作区 .webuddy/context.md 包含 ${missingN} 条已撤销或失效规则、${revisedN} 条已在团队侧更新的规则。为保护手写备注，不会自动改写文件。`;
@@ -60,7 +63,7 @@ function staleBannerMessage(st: ContextStaleStatus): string {
   if (revisedN > 0) {
     return `当前工作区 .webuddy/context.md 包含 ${revisedN} 条已在团队侧更新的旧版本规则。为保护手写备注，不会自动改写文件；请「核对并更新」以同步最新版本。`;
   }
-  return `当前工作区 .webuddy/context.md 包含 ${st.staleCount || missingN} 条已撤销或失效的旧规则。为保护手写备注，不会自动改写文件；请核对后清空生成区或重新写入。`;
+  return `当前工作区 .webuddy/context.md 包含 ${st.staleCount || missingN} 条已撤销或失效的旧规则。为保护手写备注，不会自动改写文件；请核对后重置自动同步区域或重新更新。`;
 }
 export function RightDrawer(props: RightDrawerProps) {
   const {
@@ -82,6 +85,38 @@ export function RightDrawer(props: RightDrawerProps) {
   } = props;
 
   const trimmedQuery = kbQuery.trim();
+  const [notesText, setNotesText] = useState('');
+  const [notesSaving, setNotesSaving] = useState(false);
+  const [notesMsg, setNotesMsg] = useState('');
+
+  useEffect(() => {
+    const wt = (props.worktreePath || '').trim();
+    if (!open || tab !== 'kb' || !wt) {
+      setNotesText('');
+      setNotesMsg('');
+      return;
+    }
+    let alive = true;
+    void companionApi.getWorktreeNotes(wt).then((res) => {
+      if (alive) setNotesText(res.content || '');
+    }).catch(() => {});
+    return () => { alive = false; };
+  }, [open, tab, props.worktreePath]);
+
+  const handleSaveNotes = async () => {
+    const wt = (props.worktreePath || '').trim();
+    if (!wt) return;
+    setNotesSaving(true);
+    setNotesMsg('');
+    try {
+      await companionApi.saveWorktreeNotes(wt, notesText);
+      setNotesMsg('已保存个人备注（与团队规范分离，不会被覆盖）');
+    } catch (e) {
+      setNotesMsg(e instanceof Error ? e.message : '保存备注失败');
+    } finally {
+      setNotesSaving(false);
+    }
+  };
   const stale = props.contextStale;
   const showStale = Boolean(stale && (stale.hasStale || stale.status === 'unreachable' || stale.status === 'unverified') && !props.staleDismissed);
   const staleActive = stale?.activeWrittenCount || 0;
@@ -125,7 +160,7 @@ export function RightDrawer(props: RightDrawerProps) {
               tab === 'kb' ? 'bg-[var(--card)] text-[var(--foreground)] shadow-sm' : 'text-[var(--muted-foreground)]'
             }`}
           >
-            知识嵌入 (零 MCP)
+            项目规范（自动应用）
           </button>
           <button
             onClick={() => props.onChangeTab('inspect')}
@@ -140,12 +175,38 @@ export function RightDrawer(props: RightDrawerProps) {
 
       {tab === 'kb' ? (
         <div className="flex min-h-0 flex-1 flex-col">
+          <div className="border-b border-[var(--border)] bg-[var(--card)]/60 p-2.5 text-[11px] leading-relaxed text-[var(--muted-foreground)]">
+            <div className="font-medium text-[var(--foreground)]">项目已生效规范会在启动任务时自动应用</div>
+            <div>无需手动勾选挂载；个人手写备注独立保存于 .webuddy/notes.md。</div>
+            {props.worktreePath ? (
+              <div className="mt-2 space-y-1.5">
+                <textarea
+                  rows={2}
+                  value={notesText}
+                  onChange={e => setNotesText(e.target.value)}
+                  placeholder="在这里写仅自己保留的个人工作备注…"
+                  className="w-full rounded border border-[var(--border)] bg-[var(--background)] px-2 py-1 text-[11.5px] text-[var(--foreground)] outline-none focus:border-[var(--primary)]"
+                />
+                <div className="flex items-center justify-between gap-2">
+                  <span className="truncate text-[10.5px] text-[var(--muted-foreground)]">{notesMsg || '自动分离存储，永不被团队规范覆盖'}</span>
+                  <button
+                    type="button"
+                    disabled={notesSaving}
+                    onClick={() => void handleSaveNotes()}
+                    className="shrink-0 rounded border border-[var(--border)] bg-[var(--card)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--foreground)] hover:bg-[var(--accent)] disabled:opacity-50"
+                  >
+                    {notesSaving ? '保存中…' : '保存备注'}
+                  </button>
+                </div>
+              </div>
+            ) : null}
+          </div>
           <div className="flex gap-1.5 border-b border-[var(--border)] p-2.5">
             <input
               value={kbQuery}
               onChange={e => props.onChangeKbQuery(e.target.value)}
               onKeyDown={e => e.key === 'Enter' && props.onReloadKB()}
-              placeholder="过滤团队知识 / 规则 / 品味…"
+              placeholder="搜索项目规范或参考资料…"
               className="h-7 min-w-0 flex-1 rounded-md border border-[var(--border)] bg-[var(--card)] px-2.5 text-[12px] outline-none focus:border-[var(--primary)]"
             />
             <button
@@ -179,7 +240,7 @@ export function RightDrawer(props: RightDrawerProps) {
                 </div>
               ) : (
                 <div className="px-1 py-4 text-[12px] leading-relaxed text-[var(--muted-foreground)]">
-                  暂无已确认知识或规则。可前往左侧「自我蒸馏图谱」确认几条个人品味，或在设置中绑定 Webuddy API Token。
+                  暂无项目经验或规范。可在「项目经验」页分享经验，项目成员下次启动任务将自动应用。
                 </div>
               )
             ) : (

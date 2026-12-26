@@ -33,9 +33,9 @@ func TestSim20261224_WB01_LocalOnlyExcludedAndTeamWorktreeBoundResolves(t *testi
 		switch r.URL.Path {
 		case "/api/repositories":
 			_ = json.NewEncoder(w).Encode(serverRepos)
-		case "/api/collab/topics/ct_wb01":
-			_ = json.NewEncoder(w).Encode(CollabTopicDetail{
-				Topic: domain.CollabTopic{
+		case "/api/v1/work-items/ct_wb01":
+			_ = json.NewEncoder(w).Encode(WorkItemDetail{
+				WorkItem: domain.WorkItem{
 					ID:               "ct_wb01",
 					Title:            "WB-01 派发路由测试",
 					ProjectID:        "proj-wexam",
@@ -630,7 +630,7 @@ func TestSim20261224_WorktreeBranchVsBaseBranchSelection(t *testing.T) {
 	}
 
 	// Dispatching with the worktree's working branch succeeds cleanly.
-	picked, err := selectManagedWorktreeCandidate(t.Context(), domain.CollabTopic{
+	picked, err := selectManagedWorktreeCandidate(t.Context(), domain.WorkItem{
 		ID:               "ct_wts_ok",
 		ProjectID:        "wexam-team-sim-20261224-0618",
 		BoundWorkspaceID: wt.ID,
@@ -644,7 +644,7 @@ func TestSim20261224_WorktreeBranchVsBaseBranchSelection(t *testing.T) {
 	}
 
 	// Passing the fork baseBranch instead of the working branch remains strictly rejected.
-	if _, err := selectManagedWorktreeCandidate(t.Context(), domain.CollabTopic{
+	if _, err := selectManagedWorktreeCandidate(t.Context(), domain.WorkItem{
 		ID:               "ct_wts_fork_base",
 		ProjectID:        "wexam-team-sim-20261224-0618",
 		BoundWorkspaceID: wt.ID,
@@ -654,7 +654,7 @@ func TestSim20261224_WorktreeBranchVsBaseBranchSelection(t *testing.T) {
 	}
 
 	// Case-sensitive branch check remains enforced.
-	if _, err := selectManagedWorktreeCandidate(t.Context(), domain.CollabTopic{
+	if _, err := selectManagedWorktreeCandidate(t.Context(), domain.WorkItem{
 		ID:               "ct_wts_case",
 		ProjectID:        "wexam-team-sim-20261224-0618",
 		BoundWorkspaceID: wt.ID,

@@ -258,9 +258,9 @@ func (svc *Service) postOutcome(ctx context.Context, tool string, o TaskOutcome,
 	if o.Checks == nil {
 		o.Checks = []OutcomeCheck{}
 	}
-	kind := "ai_session"
+	kind := domain.WorkItemEntryKindComment
 	if o.Status == "review" {
-		kind = "fix_receipt"
+		kind = domain.WorkItemEntryKindHandoff
 	}
 	var body strings.Builder
 	body.WriteString(o.Summary)
@@ -279,7 +279,12 @@ func (svc *Service) postOutcome(ctx context.Context, tool string, o TaskOutcome,
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	_, err = svc.API().CreateCollabEntry(ctx, o.TopicID, domain.CollabEntry{Kind: kind, AuthorKind: "ai", AgentName: tool, Summary: o.Summary, BodyMarkdown: body.String(), MetaJSON: string(meta)})
+	_, err = svc.API().CreateWorkItemEntry(ctx, o.TopicID, map[string]any{
+		"kind":         kind,
+		"bodyMarkdown": body.String(),
+		"metaJson":     string(meta),
+		"authorName":   tool,
+	})
 	if err != nil {
 		log.Printf("task outcome %s: %s", o.EventID, redactSecrets(err.Error()))
 	}

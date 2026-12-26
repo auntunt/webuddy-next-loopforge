@@ -13,6 +13,12 @@ import type {
   RiskCheckResult,
   StateResponse,
   TasteAtom,
+  TasteReport,
+  WorkItem,
+  WorkItemConfirmChallenge,
+  WorkItemDetail,
+  WorkItemROI,
+  WorkItemSmartEntryResult,
   WorkspaceSessionSync,
 } from './types';
 export type { OnboardingStatus as OnboardingSessionStatus, OnboardingUserInfo } from './onboarding';
@@ -40,6 +46,35 @@ declare global {
 
 let cachedBridgeURL = '';
 
+export function resolveDefaultBridgeURL(): string {
+  if (typeof window !== 'undefined' && window.location) {
+    try {
+      const explicit = new URLSearchParams(window.location.search).get('bridge');
+      if (explicit) {
+        const parsed = new URL(explicit);
+        if (
+          (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+          (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost')
+        ) {
+          return parsed.origin;
+        }
+      }
+    } catch {
+      // ignore invalid bridge query param
+    }
+    const { protocol, hostname, port, origin } = window.location;
+    if (
+      (protocol === 'http:' || protocol === 'https:') &&
+      (hostname === '127.0.0.1' || hostname === 'localhost') &&
+      port &&
+      port !== '5173'
+    ) {
+      return origin;
+    }
+  }
+  return 'http://127.0.0.1:17390';
+}
+
 export async function getBridgeURL(): Promise<string> {
   if (cachedBridgeURL) return cachedBridgeURL;
   try {
@@ -51,7 +86,7 @@ export async function getBridgeURL(): Promise<string> {
   } catch {
     // fallback in browser dev preview
   }
-  cachedBridgeURL = 'http://127.0.0.1:17390';
+  cachedBridgeURL = resolveDefaultBridgeURL();
   return cachedBridgeURL;
 }
 
@@ -211,7 +246,10 @@ export const companionApi = {
       contextWarning?: string;
     }>('/api/pty/sessions', { method: 'POST', body: JSON.stringify(body) }),
   killPTY: (id: string) => req<{ ok: boolean }>(`/api/pty/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
-  fetchDistillReport: () => req<{ ok: boolean; report: DistillationReport }>('/api/distill/report?refresh=1'),
+  fetchDistillReport: (projectId = '') =>
+    req<{ ok: boolean; report: DistillationReport; serverReport?: TasteReport }>(
+      `/api/v1/taste/report${projectId ? '?projectId=' + encodeURIComponent(projectId) : ''}`,
+    ),
   fetchWorkspaceSessions: (scope: 'mine' | 'team' = 'mine', projectId = '') =>
     req<{ ok: boolean; items: WorkspaceSessionSync[]; currentDeviceId?: string }>(
       `/api/workspace-sessions?scope=${encodeURIComponent(scope)}${projectId ? `&projectId=${encodeURIComponent(projectId)}` : ''}`,
@@ -234,19 +272,103 @@ export const companionApi = {
       body: JSON.stringify(body),
       timeoutMs: 8000,
     }),
-  saveTasteAtom: (atom: Partial<TasteAtom>) =>
-    req<{ ok: boolean; atom: TasteAtom }>('/api/distill/atoms', { method: 'POST', body: JSON.stringify(atom) }),
-  publishTasteAtom: (atom: TasteAtom, projectId = '') =>
-    req<{ ok: boolean; atom: TasteAtom }>('/api/distill/publish', { method: 'POST', body: JSON.stringify({ atom, projectId }) }),
+  saveTasteAtom: (atom: Partial<TasteAtom>, projectId = '') =>
+    req<{ ok: boolean; atom: TasteAtom }>('/api/v1/taste/atoms', {
+      method: 'POST',
+      body: JSON.stringify(projectId ? { ...atom, projectId } : atom),
+    }),
+  distillFromWorkItem: (workItemId: string, note = '') =>
+    req<{ ok: boolean; distilled?: TasteAtom[]; atom?: TasteAtom; count?: number }>('/api/v1/taste/distill-from-work-item', {
+      method: 'POST',
+      body: JSON.stringify({ workItemId, note }),
+    }),
+  publishTasteAtom: (
+    atom: TasteAtom,
+    projectId = '',
+    opts: { scope?: 'project' | 'org'; mandatory?: boolean; promoteAsRule?: boolean } = {},
+  ) =>
+    req<{ ok: boolean; atom: TasteAtom; knowledgeItem?: unknown; ruleId?: string }>('/api/v1/taste/publish', {
+      method: 'POST',
+      body: JSON.stringify({
+        atomId: atom.id,
+        atom,
+        projectId,
+        scope: opts.scope ?? 'project',
+        mandatory: !!opts.mandatory,
+        promoteAsRule: opts.promoteAsRule ?? true,
+      }),
+    }),
   updateConfig: (body: Record<string, unknown>) =>
     req<{ ok: boolean }>('/api/config', { method: 'PUT', body: JSON.stringify(body) }),
   toggleRunner: (running: boolean) =>
     req<{ ok: boolean }>(running ? '/api/runner/stop' : '/api/runner/start', { method: 'POST' }),
   installProtocol: () => req<{ ok: boolean; path: string }>('/api/install-protocol', { method: 'POST', body: '{}' }),
-  fetchPendingLoops: () => req<{ ok: boolean; loops: PendingCollabLoop[] }>('/api/collab/loops', { timeoutMs: 1500 }),
-  cancelCollabLoop: (topicId: string, guard: CancelLoopGuard) =>
-    req<CancelLoopResult>(`/api/collab/topics/${encodeURIComponent(topicId)}/loop/cancel`, {
+  fetchPendingLoops: () => req<{ ok: boolean; loops: PendingCollabLoop[] }>('/api/v1/loops', { timeoutMs: 1500 }),
+  cancelCollabLoop: (workItemId: string, guard: CancelLoopGuard) =>
+    req<CancelLoopResult>(`/api/v1/work-items/${encodeURIComponent(workItemId)}/loop/cancel`, {
       method: 'POST',
       body: JSON.stringify(guard),
     }),
+  smartEntryWorkItem: (body: { projectId: string; prompt?: string; title?: string; repositoryId?: string; baseBranch?: string; autoDispatch?: boolean }) =>
+    req<WorkItemSmartEntryResult>('/api/v1/work-items/smart-entry', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  listWorkItems: (params: { projectId?: string; view?: 'focus' | 'backlog' | 'all'; status?: string; q?: string } = {}) => {
+    const qs = new URLSearchParams();
+    if (params.projectId) qs.set('projectId', params.projectId);
+    if (params.view) qs.set('view', params.view);
+    if (params.status) qs.set('status', params.status);
+    if (params.q) qs.set('q', params.q);
+    const suffix = qs.toString();
+    return req<{ items: WorkItem[]; total: number }>(`/api/v1/work-items${suffix ? `?${suffix}` : ''}`);
+  },
+  getWorkItem: (id: string) => req<WorkItemDetail>(`/api/v1/work-items/${encodeURIComponent(id)}`),
+  patchWorkItem: (id: string, patch: Record<string, unknown>) =>
+    req<{ workItem: WorkItem }>(`/api/v1/work-items/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+  createConfirmChallenge: (workItemId: string, candidateId: string, action: string) =>
+    req<WorkItemConfirmChallenge>(
+      `/api/v1/work-items/${encodeURIComponent(workItemId)}/candidates/${encodeURIComponent(candidateId)}/confirm-challenge`,
+      { method: 'POST', body: JSON.stringify({ action }) },
+    ),
+  fetchWorkItemROI: (workItemId: string) =>
+    req<WorkItemROI>(`/api/v1/work-items/${encodeURIComponent(workItemId)}/roi`),
+  checkProjectReadiness: (projectId: string) =>
+    req<{ ok: boolean; readiness: Record<string, unknown> }>(`/api/projects/${encodeURIComponent(projectId)}/readiness`),
+  prepareProject: (projectId: string, body: { branch?: string; ticketId?: string } = {}) =>
+    req<{ ok: boolean; result: Record<string, unknown> }>(`/api/projects/${encodeURIComponent(projectId)}/prepare`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  fetchProjectMembers: (projectId: string) =>
+    req<{
+      ok?: boolean;
+      members?: Array<{ userId: number; loginName?: string; chineseName?: string; displayName?: string; role?: string }>;
+      items?: Array<{ userId: number; loginName?: string; chineseName?: string; displayName?: string; role?: string }>;
+    }>(`/api/v1/projects/${encodeURIComponent(projectId)}/members`),
+  listCheckpoints: (scope: 'assigned_to_me' | 'project' | 'mine' = 'assigned_to_me', projectId = '') => {
+    const qs = new URLSearchParams({ scope });
+    if (projectId) qs.set('projectId', projectId);
+    return req<{ items: Array<Record<string, unknown>> }>(`/api/v1/checkpoints?${qs.toString()}`);
+  },
+  createCheckpoint: (body: Record<string, unknown>) =>
+    req<{ ok: boolean; checkpoint: Record<string, unknown>; deepLink: string }>('/api/checkpoints/create', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  continueCheckpoint: (checkpointId: string, body: { collabMode?: string; wake?: boolean; tool?: string } = {}) =>
+    req<{ ok: boolean; result: Record<string, unknown> }>(`/api/checkpoints/${encodeURIComponent(checkpointId)}/continue`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  saveWorktreeNotes: (worktreePath: string, content: string) =>
+    req<{ ok: boolean; notesPath: string }>('/api/worktrees/notes', {
+      method: 'POST',
+      body: JSON.stringify({ worktreePath, content }),
+    }),
+  getWorktreeNotes: (worktreePath: string) =>
+    req<{ ok: boolean; content: string }>(`/api/worktrees/notes?worktreePath=${encodeURIComponent(worktreePath)}`),
 };

@@ -15,11 +15,11 @@ assert.equal(vm.runInContext('collabLinkedTopic()',context),'ct_one');
 loc.hash='#/collab/ct_two';assert.equal(vm.runInContext('collabLinkedTopic()',context),'ct_two');
 loc.hash='';assert.equal(vm.runInContext('collabLinkedTopic()',context),'ct_query');
 vm.runInContext('collabRender=()=>{}',context);
-let finishFirst;context.api=path=>path.endsWith('ct_first')?new Promise(resolve=>finishFirst=resolve):Promise.resolve({topic:{id:'ct_second'}});
+let finishFirst;context.api=path=>path.endsWith('ct_first')?new Promise(resolve=>finishFirst=resolve):Promise.resolve({workItem:{id:'ct_second'}});
 (async()=>{
  const first=vm.runInContext("collabSelect('ct_first')",context);
  await vm.runInContext("collabSelect('ct_second')",context);
- finishFirst({topic:{id:'ct_first'}});await first;
+ finishFirst({workItem:{id:'ct_first'}});await first;
  assert.equal(vm.runInContext('collabUI.detail.topic.id',context),'ct_second');
  assert.equal(loc.hash,'#collab:ct_second');
 })().catch(e=>{console.error(e);process.exitCode=1});

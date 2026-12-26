@@ -264,7 +264,7 @@ func (s *Service) EjectAndWake(ctx context.Context, req EjectWakeRequest) (*Deep
 			synced = true
 		}
 	} else if req.SpaceID != "" {
-		if p, err := client.EjectSpace(ctx, req.SpaceID); err == nil {
+		if p, err := client.EjectWorkItem(ctx, req.SpaceID); err == nil {
 			payload = p
 			synced = true
 		}
@@ -424,8 +424,11 @@ func (s *Service) EjectAndWake(ctx context.Context, req EjectWakeRequest) (*Deep
 	}
 
 	res := &DeepLinkResult{
+		OK:           true,
 		Action:       "eject",
 		Worktree:     entry,
+		WorktreeID:   entry.ID,
+		WorktreePath: entry.Path,
 		ServerSynced: synced,
 		Message:      fmt.Sprintf("Worktree ready at %s (%s)", entry.Path, entry.Branch),
 	}

@@ -547,6 +547,7 @@ func VerifyReadOnlyTopicAccess(ctx context.Context, svc *Service, topicID, expec
 	cfg := svc.Config()
 	if !cfg.HasAPIToken() {
 		return &DeepLinkResult{
+			OK:              true,
 			Action:          "topic",
 			ReadOnly:        true,
 			TopicID:         tid,
@@ -565,6 +566,7 @@ func VerifyReadOnlyTopicAccess(ctx context.Context, svc *Service, topicID, expec
 		var oe *OnboardingError
 		if errors.As(err, &oe) && oe.Code == "unauthorized" {
 			return &DeepLinkResult{
+				OK:              true,
 				Action:          "topic",
 				ReadOnly:        true,
 				TopicID:         tid,
@@ -580,13 +582,14 @@ func VerifyReadOnlyTopicAccess(ctx context.Context, svc *Service, topicID, expec
 		return nil, err
 	}
 
-	detail, err := svc.API().GetCollabTopic(ctx, tid)
+	detail, err := svc.API().GetWorkItem(ctx, tid)
 	if err != nil {
 		var hs *HTTPStatusError
 		if errors.As(err, &hs) {
 			switch hs.StatusCode {
 			case http.StatusUnauthorized:
 				return &DeepLinkResult{
+					OK:              true,
 					Action:          "topic",
 					ReadOnly:        true,
 					TopicID:         tid,
@@ -596,35 +599,35 @@ func VerifyReadOnlyTopicAccess(ctx context.Context, svc *Service, topicID, expec
 					Located:         false,
 					RequiresPairing: true,
 					Code:            "pairing_required",
-					Message:         "当前团队会话已失效，请重新连接后查看议题",
+					Message:         "当前团队会话已失效，请重新连接后查看工作项",
 				}, nil
 			case http.StatusForbidden:
 				return nil, &OnboardingError{
 					Status: http.StatusForbidden,
 					Code:   "topic_forbidden",
-					Msg:    "当前账号无权查看该议题",
+					Msg:    "当前账号无权查看该工作项",
 				}
 			case http.StatusNotFound:
 				return nil, &OnboardingError{
 					Status: http.StatusNotFound,
 					Code:   "topic_not_found",
-					Msg:    "未找到该议题，请核对链接是否正确",
+					Msg:    "未找到该工作项，请核对链接是否正确",
 				}
 			}
 		}
 		return nil, &OnboardingError{
 			Status: http.StatusBadGateway,
 			Code:   "topic_fetch_failed",
-			Msg:    "校验议题归属失败，请稍后重试",
+			Msg:    "校验工作项归属失败，请稍后重试",
 		}
 	}
 
-	topicPID := strings.TrimSpace(detail.Topic.ProjectID)
+	topicPID := strings.TrimSpace(detail.WorkItem.ProjectID)
 	if pidHint != "" && topicPID != "" && pidHint != topicPID {
 		return nil, &OnboardingError{
 			Status: http.StatusForbidden,
 			Code:   "topic_project_mismatch",
-			Msg:    "议题所属项目与链接声明的项目不一致，已拦截打开",
+			Msg:    "工作项所属项目与链接声明的项目不一致，已拦截打开",
 		}
 	}
 	if topicPID != "" {
@@ -639,23 +642,24 @@ func VerifyReadOnlyTopicAccess(ctx context.Context, svc *Service, topicID, expec
 			return nil, &OnboardingError{
 				Status: http.StatusForbidden,
 				Code:   "topic_forbidden",
-				Msg:    "当前账号无权访问该议题所属项目",
+				Msg:    "当前账号无权访问该工作项所属项目",
 			}
 		}
 	}
 
 	return &DeepLinkResult{
+		OK:         true,
 		Action:     "topic",
 		ReadOnly:   true,
-		TopicID:    firstNonEmptyStr(detail.Topic.ID, tid),
-		TopicTitle: strings.TrimSpace(detail.Topic.Title),
+		TopicID:    firstNonEmptyStr(detail.WorkItem.ID, tid),
+		TopicTitle: strings.TrimSpace(detail.WorkItem.Title),
 		ProjectID:  topicPID,
 		ServerURL:  cfg.ServerURL,
 		Verified:   true,
 		Located:    false, // Located becomes true only in the desktop UI after openInAppTopic runs.
 		User:       ver.User,
 		Team:       ver.Team,
-		Message:    fmt.Sprintf("已校验议题「%s」，准备在应用内只读打开", firstNonEmptyStr(detail.Topic.Title, tid)),
+		Message:    fmt.Sprintf("已校验议题「%s」，准备在应用内只读打开", firstNonEmptyStr(detail.WorkItem.Title, tid)),
 	}, nil
 }
 

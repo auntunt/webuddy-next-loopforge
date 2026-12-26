@@ -98,7 +98,7 @@ func TestRetest75ec8cdCancelAndDeliverableContract(t *testing.T) {
 	}
 	var loopEventsPosted atomic.Int32
 	svc.API().http.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		if r.URL.Path == "/api/collab/topics/t_cancel/loop-events" {
+		if r.URL.Path == "/api/v1/work-items/t_cancel/entries" {
 			loopEventsPosted.Add(1)
 		}
 		return jsonResp(200, `{"ok":true}`), nil

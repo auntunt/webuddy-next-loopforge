@@ -2,6 +2,7 @@ package repo
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -22,36 +23,63 @@ type payloadRow struct {
 
 // payloadOne reads a single JSON payload row by primary key.
 func payloadOne[T any](db *gorm.DB, table, id string) (T, bool) {
+	item, ok, err := payloadOneWithError[T](db, table, id)
+	if err != nil {
+		var zero T
+		return zero, false
+	}
+	return item, ok
+}
+
+// payloadOneWithError reads a single JSON payload row by primary key,
+// returning (zero, false, nil) only when the row does not exist and propagating
+// database or JSON decode errors so callers can fail closed.
+func payloadOneWithError[T any](db *gorm.DB, table, id string) (T, bool, error) {
 	var zero T
 	var row payloadRow
-	if err := db.Table(table).Where("id = ?", id).Take(&row).Error; err != nil {
-		return zero, false
+	err := db.Table(table).Where("id = ?", id).Take(&row).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return zero, false, nil
+	}
+	if err != nil {
+		return zero, false, fmt.Errorf("%s get %s: %w", table, id, err)
 	}
 	var item T
-	if json.Unmarshal(row.Payload, &item) != nil {
-		return zero, false
+	if err := json.Unmarshal(row.Payload, &item); err != nil {
+		return zero, false, fmt.Errorf("%s decode %s: %w", table, id, err)
 	}
-	return item, true
+	return item, true, nil
 }
 
 // payloadList reads every JSON payload row matching the optional condition.
 func payloadList[T any](db *gorm.DB, table, query string, args ...any) []T {
+	out, err := payloadListWithError[T](db, table, query, args...)
+	if err != nil {
+		return []T{}
+	}
+	return out
+}
+
+// payloadListWithError reads every JSON payload row matching the optional condition,
+// returning an error if the database query fails or any row's JSON payload is corrupted.
+func payloadListWithError[T any](db *gorm.DB, table, query string, args ...any) ([]T, error) {
 	q := db.Table(table)
 	if query != "" {
 		q = q.Where(query, args...)
 	}
 	var rows []payloadRow
-	if q.Find(&rows).Error != nil {
-		return []T{}
+	if err := q.Find(&rows).Error; err != nil {
+		return nil, fmt.Errorf("%s list: %w", table, err)
 	}
 	out := make([]T, 0, len(rows))
 	for _, row := range rows {
 		var item T
-		if json.Unmarshal(row.Payload, &item) == nil {
-			out = append(out, item)
+		if err := json.Unmarshal(row.Payload, &item); err != nil {
+			return nil, fmt.Errorf("%s decode %s: %w", table, row.ID, err)
 		}
+		out = append(out, item)
 	}
-	return out
+	return out, nil
 }
 
 // upsert inserts a row, replacing every column when the primary key already

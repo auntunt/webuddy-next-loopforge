@@ -34,7 +34,7 @@ export function taskState(topic: CollabTopic, detail?: CollabTopicDetail, liveLa
   if (liveLabel === "执行中" || liveLabel === "卡住了") return liveLabel;
   if (liveLabel === "需要你回答" || liveLabel === "没有完成" || liveLabel === "已停止")
     return liveLabel;
-  const stage = detail?.deliverySheet?.deliveryStage;
+  const stage = detail?.deliverySheet?.deliveryStage ?? topic.deliveryStage;
   if (stage === "returned") return "待修改";
   if (stage === "business_accepted") {
     if (topic.status === "resolved") return "已交付";

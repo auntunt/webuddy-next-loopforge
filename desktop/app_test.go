@@ -3,18 +3,33 @@ package main
 import (
 	"context"
 	"net/http"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 )
 
 func TestBridgeStartupAndHealth(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	t.Setenv("WEBUDDY_COMPANION_HOME", t.TempDir())
 	t.Setenv("WEBUDDY_COMPANION_DISABLE_KEYRING", "1")
 	t.Setenv("WEBUDDY_LISTEN_ADDR", "127.0.0.1:0")
 	sidecar, err := filepath.Abs("../bin/webuddy-companion")
 	if err != nil {
 		t.Fatal(err)
+	}
+	if _, statErr := os.Stat(sidecar); statErr != nil {
+		sidecar = filepath.Join(t.TempDir(), "webuddy-companion")
+		repoRoot, err := filepath.Abs("..")
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command("go", "build", "-o", sidecar, "./cmd/webuddy-companion")
+		cmd.Dir = repoRoot
+		if out, buildErr := cmd.CombinedOutput(); buildErr != nil {
+			t.Fatalf("fallback build webuddy-companion failed: %v\n%s", buildErr, string(out))
+		}
 	}
 	t.Setenv("WEBUDDY_COMPANION_BIN", sidecar)
 

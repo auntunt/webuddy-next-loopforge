@@ -62,11 +62,13 @@ type workspaceSyncUpsertInput struct {
 	RecentTurns       []domain.WorkspaceSessionTurn `json:"recentTurns"`
 	HandoffMarkdown   string                        `json:"handoffMarkdown"`
 	KeyWork           bool                          `json:"keyWork"`
+	Visibility        string                        `json:"visibility"` // private | project | team
+	CheckpointID      string                        `json:"checkpointId"`
 	Status            string                        `json:"status"`
 	NotifyTeam        bool                          `json:"notifyTeam"`
 }
 
-func (h *collabHandlers) syncWorkspaceSessions(c *gin.Context) {
+func (h *workItemsHandlers) syncWorkspaceSessions(c *gin.Context) {
 	if h.repo == nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "store unavailable"})
 		return
@@ -178,6 +180,12 @@ func (h *collabHandlers) syncWorkspaceSessions(c *gin.Context) {
 				title = strings.TrimSpace(title + " · " + b)
 			}
 		}
+		vis := strings.ToLower(strings.TrimSpace(in.Visibility))
+		switch vis {
+		case "project", "team":
+		default:
+			vis = "private"
+		}
 		rec := domain.WorkspaceSessionSync{
 			ID:                syncID,
 			TenantID:          tenantID,
@@ -208,6 +216,8 @@ func (h *collabHandlers) syncWorkspaceSessions(c *gin.Context) {
 			RecentTurns:       turns,
 			HandoffMarkdown:   handoff,
 			KeyWork:           in.KeyWork,
+			Visibility:        vis,
+			CheckpointID:      strings.TrimSpace(in.CheckpointID),
 			Status:            status,
 			SyncedAt:          time.Now().UTC(),
 		}
@@ -230,7 +240,7 @@ func (h *collabHandlers) syncWorkspaceSessions(c *gin.Context) {
 	})
 }
 
-func (h *collabHandlers) listWorkspaceSessions(c *gin.Context) {
+func (h *workItemsHandlers) listWorkspaceSessions(c *gin.Context) {
 	if h.repo == nil {
 		c.JSON(http.StatusOK, gin.H{"items": []domain.WorkspaceSessionSync{}})
 		return
@@ -266,7 +276,7 @@ func (h *collabHandlers) listWorkspaceSessions(c *gin.Context) {
 			return
 		}
 		filter.ProjectIDs = accessible
-		filter.KeyOnly = true // Team scope surfaces explicitly marked key work only.
+		filter.SharedOnly = true // Team scope strictly excludes private cross-device drafts.
 	} else {
 		filter.OwnerUserID = myID
 	}
@@ -279,7 +289,7 @@ func (h *collabHandlers) listWorkspaceSessions(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"items": items})
 }
 
-func (h *collabHandlers) getWorkspaceSession(c *gin.Context) {
+func (h *workItemsHandlers) getWorkspaceSession(c *gin.Context) {
 	if h.repo == nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "sync record not found"})
 		return
@@ -299,7 +309,8 @@ func (h *collabHandlers) getWorkspaceSession(c *gin.Context) {
 		return
 	}
 	if user != nil && item.OwnerUserID != user.ID && !h.isPlatformAdmin(c.Request) {
-		if !item.KeyWork || item.ProjectID == "" || !h.canReadProject(c, item.ProjectID) {
+		isShared := item.Visibility == "project" || item.Visibility == "team"
+		if !isShared || item.ProjectID == "" || !h.canReadProject(c, item.ProjectID) {
 			c.JSON(http.StatusForbidden, gin.H{"error": "无权查看该工作区同步记录"})
 			return
 		}
@@ -307,7 +318,7 @@ func (h *collabHandlers) getWorkspaceSession(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"item": item})
 }
 
-func (h *collabHandlers) deleteWorkspaceSession(c *gin.Context) {
+func (h *workItemsHandlers) deleteWorkspaceSession(c *gin.Context) {
 	if h.repo == nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "sync record not found"})
 		return
@@ -333,7 +344,7 @@ func (h *collabHandlers) deleteWorkspaceSession(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"ok": true})
 }
 
-func (h *collabHandlers) notifyWorkspaceSession(c *gin.Context) {
+func (h *workItemsHandlers) notifyWorkspaceSession(c *gin.Context) {
 	if h.repo == nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "store unavailable"})
 		return
@@ -382,7 +393,7 @@ func (h *collabHandlers) notifyWorkspaceSession(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"ok": true, "queued": queued})
 }
 
-func (h *collabHandlers) enqueueWorkspaceSyncNotification(item domain.WorkspaceSessionSync) (queued int, configured bool) {
+func (h *workItemsHandlers) enqueueWorkspaceSyncNotification(item domain.WorkspaceSessionSync) (queued int, configured bool) {
 	if h.repo == nil || strings.TrimSpace(item.ProjectID) == "" {
 		return 0, false
 	}
@@ -468,7 +479,7 @@ func (h *collabHandlers) enqueueWorkspaceSyncNotification(item domain.WorkspaceS
 	return queued, configured
 }
 
-func (h *collabHandlers) canReadProject(c *gin.Context, projectID string) bool {
+func (h *workItemsHandlers) canReadProject(c *gin.Context, projectID string) bool {
 	if !authRequired() || h.isPlatformAdmin(c.Request) {
 		return true
 	}
@@ -476,10 +487,10 @@ func (h *collabHandlers) canReadProject(c *gin.Context, projectID string) bool {
 	if !ok || user == nil {
 		return false
 	}
-	return h.userCanAccessProjectMember(projectID, user.ID, false)
+	return h.projectMemberReads(projectID, user.ID)
 }
 
-func (h *collabHandlers) accessibleProjectIDs(c *gin.Context) []string {
+func (h *workItemsHandlers) accessibleProjectIDs(c *gin.Context) []string {
 	if h.repo == nil {
 		return nil
 	}

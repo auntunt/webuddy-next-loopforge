@@ -1,0 +1,670 @@
+/* ==========================================================================
+   Webuddy 4-Pillar ADE Focus Workspace & Taste Graph Styles (web/app/ade-workitems.css)
+   Restrained editorial cards, 1px hairline borders, .hui-badge[data-tone],
+   responsive layout at 1440px & 390px with zero horizontal overflow.
+   ========================================================================== */
+
+#collabView.page-view {
+  padding: 0;
+  overflow-x: clip;
+}
+
+.ade-shell {
+  max-width: 1440px;
+  margin: 0 auto;
+  padding: 18px 24px 42px;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  min-width: 0;
+}
+
+/* Smart Entry Composer */
+.ade-smart-entry {
+  background: var(--hui-surface);
+  border: 1px solid var(--hui-border);
+  border-radius: 16px;
+  padding: 16px 18px;
+  box-shadow: var(--hui-panel-shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  transition: border-color 160ms ease, box-shadow 160ms ease;
+}
+
+.ade-smart-entry.is-dragover {
+  border-color: var(--hui-accent);
+  box-shadow: 0 0 0 3px var(--hui-accent-soft);
+}
+
+.ade-smart-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.ade-smart-title {
+  margin: 0;
+  font-family: var(--wb-font-serif, Georgia, serif);
+  font-size: 20px;
+  font-weight: 600;
+  color: var(--hui-text);
+  letter-spacing: -0.015em;
+}
+
+.ade-smart-subtitle {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--hui-muted);
+}
+
+.ade-smart-input {
+  width: 100%;
+  box-sizing: border-box;
+  min-height: 76px;
+  resize: vertical;
+  padding: 12px 14px;
+  border: 1px solid var(--hui-border-strong);
+  border-radius: 12px;
+  background: var(--hui-canvas);
+  color: var(--hui-text);
+  font-family: var(--wb-font-sans, var(--hui-sans));
+  font-size: 14px;
+  line-height: 1.62;
+}
+
+.ade-smart-input:focus {
+  outline: 0;
+  border-color: var(--hui-accent);
+  box-shadow: 0 0 0 3px var(--hui-accent-soft);
+  background: var(--hui-surface);
+}
+
+.ade-smart-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.ade-smart-left,
+.ade-smart-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.ade-select {
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--hui-border-strong);
+  border-radius: 8px;
+  background: var(--hui-surface);
+  color: var(--hui-text);
+  font-size: 12.5px;
+  max-width: 100%;
+}
+
+.ade-policy-drawer {
+  border-top: 1px solid var(--hui-border-soft);
+  padding-top: 12px;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 10px;
+}
+
+.ade-policy-drawer[hidden] {
+  display: none;
+}
+
+.ade-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.ade-field label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--hui-muted);
+}
+
+.ade-field input,
+.ade-field select,
+.ade-field textarea {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 7px 10px;
+  border: 1px solid var(--hui-border-strong);
+  border-radius: 8px;
+  background: var(--hui-surface);
+  color: var(--hui-text);
+  font-size: 12.5px;
+}
+
+.ade-attachment-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.ade-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--hui-border);
+  background: var(--hui-soft);
+  color: var(--hui-text);
+  font-size: 12px;
+}
+
+.ade-chip button {
+  border: 0;
+  background: transparent;
+  color: var(--hui-muted);
+  cursor: pointer;
+  padding: 0 2px;
+}
+
+/* Primary Focus Workspace Grid */
+.ade-workspace {
+  display: grid;
+  grid-template-columns: 310px minmax(0, 1fr);
+  gap: 18px;
+  align-items: start;
+  min-width: 0;
+}
+
+.ade-stream-panel {
+  background: var(--hui-surface);
+  border: 1px solid var(--hui-border);
+  border-radius: 14px;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.ade-stream-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ade-stream-search {
+  width: 100%;
+  box-sizing: border-box;
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--hui-border);
+  border-radius: 8px;
+  background: var(--hui-canvas);
+  color: var(--hui-text);
+  font-size: 12.5px;
+}
+
+.ade-group-label {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--hui-muted);
+  margin: 6px 0 4px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.ade-wi-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ade-wi-card {
+  width: 100%;
+  text-align: left;
+  border: 1px solid var(--hui-border);
+  border-radius: 10px;
+  padding: 10px 11px;
+  background: var(--hui-surface);
+  color: var(--hui-text);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  transition: border-color 150ms ease, background-color 150ms ease;
+}
+
+.ade-wi-card:hover {
+  border-color: var(--hui-border-strong);
+  background: var(--hui-canvas);
+}
+
+.ade-wi-card.is-selected {
+  border-color: var(--hui-accent);
+  background: var(--hui-accent-soft);
+}
+
+.ade-wi-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+.ade-wi-key {
+  font-family: var(--wb-font-mono, var(--hui-mono));
+  font-size: 11px;
+  color: var(--hui-muted);
+}
+
+.ade-wi-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.38;
+  overflow-wrap: anywhere;
+}
+
+.ade-wi-gap {
+  font-size: 11.5px;
+  color: var(--hui-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Focus Center Pane */
+.ade-focus-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+.ade-card {
+  background: var(--hui-surface);
+  border: 1px solid var(--hui-border);
+  border-radius: 14px;
+  padding: 16px 18px;
+  box-shadow: var(--hui-panel-shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.ade-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.ade-focus-title {
+  margin: 4px 0 0;
+  font-family: var(--wb-font-serif, Georgia, serif);
+  font-size: 24px;
+  font-weight: 600;
+  line-height: 1.24;
+  letter-spacing: -0.015em;
+  color: var(--hui-text);
+}
+
+.ade-meta-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ade-doc-editor {
+  width: 100%;
+  box-sizing: border-box;
+  min-height: 110px;
+  padding: 12px 14px;
+  border: 1px solid var(--hui-border);
+  border-radius: 10px;
+  background: var(--hui-canvas);
+  color: var(--hui-text);
+  font-family: var(--wb-font-sans, var(--hui-sans));
+  font-size: 13.5px;
+  line-height: 1.65;
+  resize: vertical;
+}
+
+.ade-subtasks-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ade-subtask-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border: 1px solid var(--hui-border-soft);
+  border-radius: 8px;
+  background: var(--hui-canvas);
+  font-size: 12.5px;
+  flex-wrap: wrap;
+}
+
+.ade-inline-form {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ade-inline-form input {
+  flex: 1 1 200px;
+  min-width: 0;
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--hui-border-strong);
+  border-radius: 8px;
+  background: var(--hui-surface);
+  color: var(--hui-text);
+  font-size: 12.5px;
+}
+
+/* Candidate Version Bar */
+.ade-candidate-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--hui-border);
+  background: var(--hui-soft);
+}
+
+.ade-candidate-pills {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ade-sha-pill {
+  font-family: var(--wb-font-mono, var(--hui-mono));
+  font-size: 11.5px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  background: var(--hui-surface);
+  border: 1px solid var(--hui-border);
+  color: var(--hui-text);
+}
+
+/* Verification Evidence Strip */
+.ade-evidence-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.ade-ev-box {
+  border: 1px solid var(--hui-border);
+  border-radius: 12px;
+  padding: 12px 14px;
+  background: var(--hui-canvas);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ade-ev-box-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ade-ev-box-head strong {
+  font-size: 13px;
+  color: var(--hui-text);
+}
+
+.ade-ev-detail {
+  font-size: 12.5px;
+  color: var(--hui-secondary);
+  line-height: 1.55;
+}
+
+/* Trace Replay Red-Black Table */
+.ade-tr-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.ade-tr-table th,
+.ade-tr-table td {
+  padding: 7px 8px;
+  border-bottom: 1px solid var(--hui-border-soft);
+  text-align: left;
+  vertical-align: top;
+}
+
+.ade-tr-before {
+  color: var(--hui-error);
+}
+
+.ade-tr-after {
+  color: var(--hui-text);
+  font-weight: 500;
+}
+
+/* ABA Action Bar & Modal */
+.ade-action-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 14px 16px;
+  border: 1px solid var(--hui-border-strong);
+  border-radius: 14px;
+  background: var(--hui-surface);
+}
+
+.ade-action-buttons {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ade-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 9500;
+  background: var(--hui-scrim);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+
+.ade-modal-backdrop[hidden] {
+  display: none;
+}
+
+.ade-modal-card {
+  width: 100%;
+  max-width: 520px;
+  background: var(--hui-surface);
+  border: 1px solid var(--hui-border-strong);
+  border-radius: 16px;
+  padding: 20px 22px;
+  box-shadow: var(--hui-popover-shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.ade-aba-snapshot {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--hui-soft);
+  border: 1px solid var(--hui-border);
+  font-size: 12px;
+}
+
+/* Taste Graph 6-Dimension SVG & Atom Cards */
+.ade-taste-layout {
+  display: grid;
+  grid-template-columns: minmax(280px, 420px) minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+
+.ade-taste-svg-box {
+  background: var(--hui-surface);
+  border: 1px solid var(--hui-border);
+  border-radius: 14px;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+
+.ade-taste-svg {
+  width: 100%;
+  max-width: 380px;
+  height: auto;
+  display: block;
+}
+
+.ade-taste-atoms {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.ade-atom-card {
+  border: 1px solid var(--hui-border);
+  border-radius: 12px;
+  padding: 12px 14px;
+  background: var(--hui-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ade-entries-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ade-entry-item {
+  border: 1px solid var(--hui-border-soft);
+  border-radius: 10px;
+  padding: 9px 12px;
+  background: var(--hui-canvas);
+  font-size: 12.5px;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.ade-shell,
+.ade-card,
+.ade-smart-entry,
+.ade-focus-pane,
+.ade-taste-svg-box,
+.ade-atom-card {
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.ade-meta-row,
+.ade-candidate-bar,
+.ade-candidate-pills,
+.ade-wi-card-top {
+  flex-wrap: wrap;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.ade-meta-row .hui-badge,
+.ade-candidate-bar .hui-badge,
+.ade-rule-pills .hui-badge,
+.ade-wi-card-top .hui-badge,
+.ade-ev-box .hui-badge,
+.ade-taste-svg-box .hui-badge,
+.ade-atom-card .hui-badge,
+.ade-badge-wrap {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  min-width: 0;
+  height: auto;
+}
+
+.ade-sha-pill,
+.ade-wi-key,
+.ade-wi-title,
+.ade-focus-title,
+.ade-ev-detail,
+.ade-tr-table code {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+@media (max-width: 960px) {
+  .ade-workspace,
+  .ade-evidence-grid,
+  .ade-taste-layout {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 520px) {
+  .ade-shell {
+    padding: 12px 12px 28px;
+  }
+  .ade-aba-snapshot {
+    grid-template-columns: 1fr;
+  }
+  .ade-focus-title {
+    font-size: 20px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ade-smart-entry,
+  .ade-wi-card {
+    transition: none;
+  }
+}

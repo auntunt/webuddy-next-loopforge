@@ -16,10 +16,11 @@
     { id: 'tables', label: '数据表清单', simpleLabel: '数据表清单' },
     { id: 'questions', label: '待澄清问题', simpleLabel: '待澄清问题' },
     { id: 'evidence', label: '源码行号核验', simpleLabel: '源码行号核验' },
+    { id: 'taste', label: '品味图谱', simpleLabel: '品味图谱' },
   ];
   const KB_VALID_VIEW_IDS = new Set(KB_ALL_VIEWS.map(v => v.id));
   const KB_DEFAULT_VIEW_PREFS = {
-    pinned: ['docs', 'blueprint', 'statecharts', 'impact', 'chain', 'shared'],
+    pinned: ['docs', 'blueprint', 'statecharts', 'impact', 'chain', 'shared', 'taste'],
     defaultTab: 'docs',
   };
 
@@ -1315,6 +1316,7 @@
     else if (kbState.tab === 'flows') bodyHTML = renderFlowsTab(ov);
     else if (kbState.tab === 'tables') bodyHTML = renderTablesTab(ov);
     else if (kbState.tab === 'evidence') bodyHTML = renderEvidenceTab();
+    else if (kbState.tab === 'taste') bodyHTML = '<div id="wbKbTasteHost"></div>';
     else bodyHTML = renderDocsTab(ov);
 
     const ps = ov.pageStats || {};
@@ -1958,6 +1960,9 @@
         repoPath: kbState.repoPath,
         overview: ov,
       });
+    }
+    if (kbState.tab === 'taste' && window.WebuddyTasteGraph) {
+      window.WebuddyTasteGraph.loadReport(root.querySelector('#wbKbTasteHost'), activeProjectId());
     }
   }
 

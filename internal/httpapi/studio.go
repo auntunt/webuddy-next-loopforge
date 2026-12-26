@@ -195,7 +195,16 @@ func studioFileServer(static fs.FS) http.Handler {
 			_, _ = w.Write([]byte(injectBuildCommit(string(raw))))
 			return
 		}
-		if r.URL.Path == "/" || r.URL.Path == "/index.html" || r.URL.Path == "/vscode.html" {
+		if r.URL.Path == "/hub" || r.URL.Path == "/hub.html" || (r.URL.Path == "/" && r.URL.Query().Get("view") == "" && r.URL.Query().Get("legacy") == "") {
+			if raw, err := fs.ReadFile(static, "hub.html"); err == nil {
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				w.Header().Set("Cache-Control", "no-cache")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(stampStudioIndex(static, raw))
+				return
+			}
+		}
+		if r.URL.Path == "/" || r.URL.Path == "/index.html" || r.URL.Path == "/studio.html" || r.URL.Path == "/vscode.html" {
 			// 每次请求实时读取并重新计算版本哈希，
 			// 保证前端文件修改后无需重启服务即可生效。
 			name := "index.html"

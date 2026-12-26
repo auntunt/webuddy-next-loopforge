@@ -261,7 +261,8 @@ func (s *Service) buildLocalWorkspaceSyncItems(ctx context.Context, req PushWork
 			"summary":           summary,
 			"recentTurns":       turns,
 			"handoffMarkdown":   handoffMD,
-			"keyWork":           req.KeyWork || wt.DirtyCount > 0 || wt.ActiveSessions > 0,
+			"keyWork":           req.KeyWork,
+			"visibility":        "private",
 			"status":            status,
 			"notifyTeam":        req.NotifyTeam,
 		})
@@ -976,13 +977,20 @@ func extractFrozenTarGz(destDir string, archiveBytes []byte) error {
 			if mode == 0 {
 				mode = 0o644
 			}
+			const maxSingleFileBytes = 64 << 20
 			f, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
 			if err != nil {
 				return err
 			}
-			if _, err := io.Copy(f, io.LimitReader(tr, 64<<20)); err != nil {
+			written, err := io.Copy(f, io.LimitReader(tr, maxSingleFileBytes+1))
+			if err != nil {
 				_ = f.Close()
 				return err
+			}
+			if written > maxSingleFileBytes {
+				_ = f.Close()
+				_ = os.Remove(target)
+				return fmt.Errorf("snapshot file exceeds 64MB limit: %s", hdr.Name)
 			}
 			if err := f.Close(); err != nil {
 				return err
@@ -1253,17 +1261,13 @@ func (s *Service) TakeoverFrozenCandidate(ctx context.Context, req TakeoverFroze
 	}
 	repoSlug := sanitizeSlug(filepath.Base(repoRoot)) + "-" + repoIdentityHash(commonDir)
 	takeoverSlug := fmt.Sprintf("takeover-%s-%s", sanitizeSlug(firstNonEmptyStr(m.TopicID, "topic")), sanitizeSlug(firstNonEmptyStr(m.CandidateID, "v1")))
-	wtPath := filepath.Join(wtBaseRoot, repoSlug, takeoverSlug)
-	if stInfo, statErr := os.Stat(wtPath); statErr == nil && stInfo.IsDir() {
-		// Never overwrite an existing dirty directory; allocate a clean sibling path!
-		dirty, _ := isWorktreeDirty(ctx, wtPath)
-		if dirty {
-			wtPath = fmt.Sprintf("%s-%d", wtPath, time.Now().UnixNano()%1000000)
-		} else {
-			// Remove clean stale worktree registration before recreating cleanly.
-			_ = runGit(ctx, repoRoot, "worktree", "remove", "--force", wtPath)
-			_ = os.RemoveAll(wtPath)
+	baseTakeoverPath := filepath.Join(wtBaseRoot, repoSlug, takeoverSlug)
+	wtPath := baseTakeoverPath
+	for attempt := 0; attempt < 100; attempt++ {
+		if _, statErr := os.Stat(wtPath); statErr != nil {
+			break
 		}
+		wtPath = fmt.Sprintf("%s-%d", baseTakeoverPath, time.Now().UnixNano()%100000000+int64(attempt))
 	}
 	if err := os.MkdirAll(filepath.Dir(wtPath), 0o755); err != nil {
 		return out, err
@@ -1313,13 +1317,13 @@ func (s *Service) TakeoverFrozenCandidate(ctx context.Context, req TakeoverFroze
 		if out.TransferUsed == "" {
 			out.TransferUsed = "git_ref"
 		}
-		if err := runGit(ctx, repoRoot, "worktree", "add", "-B", takeoverBranch, wtPath, m.FrozenCommitSHA); err != nil {
+		if err := runGit(ctx, repoRoot, "worktree", "add", "-b", takeoverBranch, wtPath, m.FrozenCommitSHA); err != nil {
 			return out, fmt.Errorf("create takeover worktree from frozen commit: %w", err)
 		}
 
 	case strings.TrimSpace(req.BaselinePatch) != "" && commitPresent(firstNonEmptyStr(m.PatchBaseCommit, m.BaselineCommit)):
 		baseSHA := firstNonEmptyStr(m.PatchBaseCommit, m.BaselineCommit)
-		if err := runGit(ctx, repoRoot, "worktree", "add", "-B", takeoverBranch, wtPath, baseSHA); err != nil {
+		if err := runGit(ctx, repoRoot, "worktree", "add", "-b", takeoverBranch, wtPath, baseSHA); err != nil {
 			return out, fmt.Errorf("create takeover worktree from baseline: %w", err)
 		}
 		tmpP, pErr := os.MkdirTemp("", "wb-takeover-patch-*")
@@ -1449,7 +1453,7 @@ func sameOriginNormalized(a, b string) bool {
 
 // autoFreezeDeliveredLoopCandidate freezes the delivered workspace business tree
 // right after a loop outcome flushes to the server and uploads its frozen commit/tree
-// manifest + snapshot archive to POST /api/collab/topics/:id/candidates/:candId/freeze.
+// manifest + snapshot archive to POST /api/v1/work-items/:id/candidates.
 // When pin is non-nil (human-confirmed ambiguous review delivery), FreezeCandidateSnapshot
 // directly verifies the produced immutable Git tree SHA (and HEAD SHA) against the pause-time
 // pin BEFORE creating commit/ref/archive/bundle and BEFORE upload — defeating A->B->A TOCTOU
@@ -1481,43 +1485,40 @@ func (s *Service) autoFreezeDeliveredLoopCandidateWithPin(ctx context.Context, l
 		}
 	}
 
-	sheet, err := s.API().GetCollabDeliverySheet(freezeCtx, loopState.TopicID)
+	sheet, err := s.API().GetWorkItemDeliverySheet(freezeCtx, loopState.TopicID)
 	if err != nil {
 		log.Printf("auto-freeze candidate %s (fetch delivery-sheet): %v", loopState.TopicID, err)
 		return
 	}
-	var cand *domain.DeliveryCandidateView
-	for i := range sheet.Candidates {
-		if eventID != "" && strings.TrimSpace(sheet.Candidates[i].EventID) == strings.TrimSpace(eventID) {
-			cand = &sheet.Candidates[i]
-			break
-		}
-	}
-	if cand == nil && sheet.CurrentCandidate != nil {
-		cand = sheet.CurrentCandidate
-	}
+	cand := sheet.CurrentCandidate
 	if cand == nil && len(sheet.Candidates) > 0 {
 		cand = &sheet.Candidates[len(sheet.Candidates)-1]
 	}
-	if cand == nil || strings.TrimSpace(cand.ID) == "" {
-		log.Printf("auto-freeze candidate %s: no candidate found in delivery-sheet (eventID=%s)", loopState.TopicID, eventID)
-		return
+	candID := ""
+	versionLabel := fmt.Sprintf("V%d", max(1, len(sheet.Candidates)+1))
+	baseline := ""
+	targetBranch := strings.TrimSpace(sheet.WorkItem.BaseBranch)
+	repoID := strings.TrimSpace(sheet.WorkItem.RepositoryID)
+	if cand != nil && strings.TrimSpace(cand.ID) != "" && strings.TrimSpace(cand.RunID) == strings.TrimSpace(loopState.ID) {
+		candID = cand.ID
+		versionLabel = firstNonEmptyStr(cand.VersionLabel, versionLabel)
+		baseline = strings.TrimSpace(cand.BaselineCommitSHA)
+		targetBranch = firstNonEmptyStr(strings.TrimSpace(cand.BaseBranch), targetBranch)
+		repoID = firstNonEmptyStr(strings.TrimSpace(cand.RepositoryID), repoID)
 	}
-
-	baseline := firstNonEmptyStr(strings.TrimSpace(cand.BaselineCommit), strings.TrimSpace(cand.PatchBaseCommit))
 	if baseline == "" && loopState.baseline != nil {
 		baseline = strings.TrimSpace(loopState.baseline.Head)
 	}
-	targetBranch := firstNonEmptyStr(strings.TrimSpace(cand.ExpectedBranch), strings.TrimSpace(sheet.Topic.BaseBranch), strings.TrimSpace(loopState.ExpectedBranch))
+	targetBranch = firstNonEmptyStr(targetBranch, strings.TrimSpace(loopState.ExpectedBranch))
 	devID, devName := s.DeviceIdentity()
 
 	frozen, err := s.FreezeCandidateSnapshot(freezeCtx, FreezeCandidateRequest{
 		WorktreePath:     loopState.WorkspacePath,
 		TopicID:          loopState.TopicID,
-		CandidateID:      cand.ID,
-		VersionLabel:     firstNonEmptyStr(cand.VersionLabel, "V1"),
-		ProjectID:        firstNonEmptyStr(loopState.ProjectID, sheet.Topic.ProjectID),
-		RepositoryID:     firstNonEmptyStr(loopState.RepositoryID, cand.RepositoryID, sheet.Topic.RepositoryID),
+		CandidateID:      candID,
+		VersionLabel:     versionLabel,
+		ProjectID:        firstNonEmptyStr(loopState.ProjectID, sheet.WorkItem.ProjectID),
+		RepositoryID:     firstNonEmptyStr(loopState.RepositoryID, repoID),
 		TargetBranch:     targetBranch,
 		BaselineCommit:   baseline,
 		SourceDeviceID:   devID,
@@ -1530,14 +1531,14 @@ func (s *Service) autoFreezeDeliveredLoopCandidateWithPin(ctx context.Context, l
 		ExpectedHeadSHA:  expectedHeadSHA,
 	})
 	if err != nil {
-		log.Printf("auto-freeze candidate %s/%s: %v", loopState.TopicID, cand.ID, err)
+		log.Printf("auto-freeze candidate %s/%s: %v", loopState.TopicID, candID, err)
 		return
 	}
 	if expectedTreeSHA != "" && strings.TrimSpace(frozen.Manifest.FrozenTreeSHA) != expectedTreeSHA {
-		log.Printf("auto-freeze candidate %s/%s aborted before upload: immutable FrozenTreeSHA %s != expected %s", loopState.TopicID, cand.ID, frozen.Manifest.FrozenTreeSHA, expectedTreeSHA)
+		log.Printf("auto-freeze candidate %s/%s aborted before upload: immutable FrozenTreeSHA %s != expected %s", loopState.TopicID, candID, frozen.Manifest.FrozenTreeSHA, expectedTreeSHA)
 		return
 	}
-	if err := s.uploadFrozenCandidateSnapshot(freezeCtx, loopState.TopicID, cand.ID, frozen); err != nil {
-		log.Printf("auto-freeze candidate %s/%s (upload): %v", loopState.TopicID, cand.ID, err)
+	if err := s.uploadFrozenCandidateSnapshot(freezeCtx, loopState.TopicID, candID, frozen); err != nil {
+		log.Printf("auto-freeze candidate %s/%s (upload): %v", loopState.TopicID, candID, err)
 	}
 }

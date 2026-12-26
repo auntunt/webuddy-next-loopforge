@@ -77,9 +77,14 @@ func (d deps) projectMemberReads(projectID string, userID int64) bool {
 		return false
 	}
 	p, found := d.repo.Project(pid)
-	if !found {
+	return d.projectMemberReadsWithProject(p, found, userID)
+}
+
+func (d deps) projectMemberReadsWithProject(p domain.Project, found bool, userID int64) bool {
+	if !found || strings.TrimSpace(p.ID) == "" {
 		return false
 	}
+	pid := strings.TrimSpace(p.ID)
 	tid := defaultTenantStore.projectTenant(pid)
 	isExplicitMember := p.OwnerID == userID
 	if !isExplicitMember {

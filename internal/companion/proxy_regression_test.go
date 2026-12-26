@@ -57,9 +57,9 @@ func TestProxyPreservesUpstreamConflict(t *testing.T) {
 	const payload = "{\"error\":\"conflict\",\"current\":{\"id\":\"t\"}}"
 	svc := testLocalService(t, func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method + " " + r.URL.Path {
-		case "PUT /api/collab/topics/t":
+		case "PATCH /api/v1/work-items/t":
 			w.WriteHeader(409)
-		case "POST /api/collab/orchestrate":
+		case "POST /api/v1/work-items/smart-entry":
 			w.WriteHeader(403)
 		default:
 			http.NotFound(w, r)
@@ -71,7 +71,7 @@ func TestProxyPreservesUpstreamConflict(t *testing.T) {
 	for _, tc := range []struct {
 		method, path string
 		status       int
-	}{{"PUT", "/api/collab/topics/t", 409}, {"POST", "/api/collab/orchestrate", 403}} {
+	}{{"PATCH", "/api/v1/work-items/t", 409}, {"POST", "/api/v1/work-items/smart-entry", 403}} {
 		if got := localRequest(t, h, tc.method, tc.path, "{}", tc.status); got != payload {
 			t.Fatalf("lost upstream body: %s", got)
 		}
@@ -100,47 +100,41 @@ func TestClientRetriesIdempotentGET(t *testing.T) {
 }
 
 func TestClientReportsOversizeBody(t *testing.T) {
-	svc := testLocalService(t, func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, strings.Repeat(" ", 5<<20), "[]") })
+	svc := testLocalService(t, func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, strings.Repeat(" ", 5<<20), `{"items":[]}`) })
 	if _, err := svc.API().Health(t.Context()); err == nil || !strings.Contains(err.Error(), "exceeds") {
 		t.Fatalf("oversize: %v", err)
 	}
-	if _, err := svc.API().ListCollabTopics(t.Context(), ""); err != nil {
+	if _, err := svc.API().ListWorkItems(t.Context(), "", "", ""); err != nil {
 		t.Fatal(err)
 	}
 }
 
-func TestDropStreamsLargeSource(t *testing.T) {
+func TestDropWritesLargeIntentDoc(t *testing.T) {
+	bigDoc := strings.Repeat("a", 128*1024)
 	svc := testLocalService(t, func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/api/collab/topics/t":
-			json.NewEncoder(w).Encode(CollabTopicDetail{Topic: domain.CollabTopic{ID: "t", Slug: "topic"}, Sources: []domain.CollabSource{{ID: "s", RepoRelativePath: ".webuddy/topics/topic/sources/video.mp4"}}})
-		case "/api/collab/topics/t/sources/s/raw":
-			block := make([]byte, 1<<20)
-			for range 20 {
-				if _, err := w.Write(block); err != nil {
-					return
-				}
-			}
+		case "/api/v1/work-items/t":
+			_ = json.NewEncoder(w).Encode(WorkItemDetail{WorkItem: domain.WorkItem{ID: "t", Key: "topic", IntentMarkdown: bigDoc}})
 		default:
 			http.NotFound(w, r)
 		}
 	})
-	out, err := svc.DropCollabTopic(t.Context(), CollabDropRequest{TopicID: "t", WorkspacePath: t.TempDir(), SyncSources: true})
-	if err != nil || len(out.SyncedSources) != 1 {
+	out, err := svc.DropCollabTopic(t.Context(), CollabDropRequest{TopicID: "t", WorkspacePath: t.TempDir(), SyncDoc: true})
+	if err != nil || out.DocFilePath == "" {
 		t.Fatalf("drop: %+v %v", out, err)
 	}
-	info, err := os.Stat(out.SyncedSources[0])
-	if err != nil || info.Size() != 20<<20 {
-		t.Fatalf("source: %v %v", info, err)
+	info, err := os.Stat(out.DocFilePath)
+	if err != nil || info.Size() != int64(len(bigDoc)) {
+		t.Fatalf("doc: %v %v", info, err)
 	}
 }
 
-func TestCollabSyncState304UsesCache(t *testing.T) {
+func TestWorkItemSyncState304UsesCache(t *testing.T) {
 	var hits atomic.Int32
 	svc := testLocalService(t, func(w http.ResponseWriter, r *http.Request) {
 		if hits.Add(1) == 1 {
 			w.Header().Set("ETag", "\"rev1\"")
-			fmt.Fprint(w, "{\"revision\":\"rev1\",\"topicCount\":4}")
+			fmt.Fprint(w, "{\"items\":[{\"id\":\"wi_1\"}],\"total\":4}")
 			return
 		}
 		if r.Header.Get("If-None-Match") != "\"rev1\"" {
@@ -149,8 +143,8 @@ func TestCollabSyncState304UsesCache(t *testing.T) {
 		w.WriteHeader(304)
 	})
 	for range 2 {
-		st, err := svc.API().CollabSyncState(t.Context(), "p")
-		if err != nil || st.Revision != "rev1" || st.TopicCount != 4 {
+		st, err := svc.API().GetWorkItemSyncState(t.Context(), "p")
+		if err != nil || st.TopicCount != 4 {
 			t.Fatalf("%+v %v", st, err)
 		}
 	}
@@ -169,7 +163,7 @@ func TestKBAggregateParallel(t *testing.T) {
 	h := NewServer(svc)
 	start := time.Now()
 	localRequest(t, h, "GET", "/api/kb?projectId=p", "", 200)
-	if elapsed := time.Since(start); elapsed >= 2*time.Second || hits.Load() != 3 {
+	if elapsed := time.Since(start); elapsed >= 2*time.Second || hits.Load() != 4 {
 		t.Fatalf("hits %d elapsed %v", hits.Load(), elapsed)
 	}
 }
@@ -193,19 +187,24 @@ func TestKBAggregateDedup(t *testing.T) {
 }
 
 func TestDistillPublishIdempotent(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("WEBUDDY_COMPANION_HOME", t.TempDir())
 	var hits atomic.Int32
 	svc := testLocalService(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != "POST" || r.URL.Path != "/api/webuddy/kb/shared" {
+		switch {
+		case r.Method == "POST" && r.URL.Path == "/api/v1/taste/atoms":
+			fmt.Fprint(w, `{"ok":true,"atoms":[]}`)
+		case r.Method == "POST" && r.URL.Path == "/api/v1/taste/publish":
+			hits.Add(1)
+			fmt.Fprint(w, `{"ok":true,"knowledgeItem":{"id":"remote"}}`)
+		default:
 			http.NotFound(w, r)
-			return
 		}
-		hits.Add(1)
-		fmt.Fprint(w, "{\"item\":{\"id\":\"remote\"}}")
 	})
 	h := NewServer(svc)
 	for i := range 2 {
-		raw := localRequest(t, h, "POST", "/api/distill/publish", "{\"atom\":{\"rule\":\"keep tests green\"}}", 200)
-		if i == 1 && (!strings.Contains(raw, "\"deduplicated\":true") || !strings.Contains(raw, "\"id\":\"remote\"")) {
+		raw := localRequest(t, h, "POST", "/api/v1/taste/publish", `{"atom":{"rule":"keep tests green"}}`, 200)
+		if i == 1 && (!strings.Contains(raw, `"deduplicated":true`) || !strings.Contains(raw, `"id":"remote"`)) {
 			t.Fatal(raw)
 		}
 	}

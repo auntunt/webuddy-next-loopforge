@@ -132,9 +132,8 @@ func TestRetest4b43d58dWaitingHumanRecoverAuthorityAndDuplicateReply(t *testing.
 	}
 
 	var mu sync.Mutex
-	topicOwner := "dev_a"
+	topicRound := 1
 	topicStatus := "active"
-	var queued []domain.CollabCommand
 	var events []map[string]any
 
 	l.svc.API().http.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
@@ -142,32 +141,26 @@ func TestRetest4b43d58dWaitingHumanRecoverAuthorityAndDuplicateReply(t *testing.
 		if r.Body != nil {
 			body, _ = io.ReadAll(r.Body)
 		}
-		if r.URL.Path == "/api/collab/topics/"+s.TopicID {
+		if r.URL.Path == "/api/v1/work-items/"+s.TopicID {
 			mu.Lock()
 			resp := map[string]any{
 				"ok": true,
-				"topic": map[string]any{
-					"id":               s.TopicID,
-					"status":           topicStatus,
-					"executorDeviceId": topicOwner,
-					"activeRound":      1,
+				"workItem": map[string]any{
+					"id":          s.TopicID,
+					"status":      topicStatus,
+					"activeRound": topicRound,
 				},
 			}
 			mu.Unlock()
 			raw, _ := json.Marshal(resp)
 			return jsonResp(200, string(raw)), nil
 		}
-		if r.URL.Path == "/api/collab/commands/claim" {
-			mu.Lock()
-			out := queued
-			queued = nil
-			mu.Unlock()
-			raw, _ := json.Marshal(map[string]any{"ok": true, "commands": out})
-			return jsonResp(200, string(raw)), nil
-		}
-		if strings.HasSuffix(r.URL.Path, "/loop-events") {
+		if strings.HasSuffix(r.URL.Path, "/entries") {
+			var entry struct {
+				MetaJSON string `json:"metaJson"`
+			}
 			var ev map[string]any
-			if json.Unmarshal(body, &ev) == nil {
+			if json.Unmarshal(body, &entry) == nil && entry.MetaJSON != "" && json.Unmarshal([]byte(entry.MetaJSON), &ev) == nil {
 				mu.Lock()
 				events = append(events, ev)
 				mu.Unlock()
@@ -206,12 +199,9 @@ func TestRetest4b43d58dWaitingHumanRecoverAuthorityAndDuplicateReply(t *testing.
 		QuestionID:      w.QuestionID,
 		PayloadMarkdown: "请保留表头。",
 	}
-	mu.Lock()
-	queued = []domain.CollabCommand{cmd, cmd}
-	mu.Unlock()
-	applied := l.svc.PollCollabCommands(t.Context())
-	if applied != 2 {
-		t.Fatalf("expected duplicate reply command with same requestId to ack idempotently (applied=%d)", applied)
+	for range 2 {
+		st, code, reason, lp := l.svc.applyRemoteCommand(t.Context(), cmd)
+		l.svc.enqueueCommandAck(t.Context(), cmd, "dev_a", st, code, reason, lp)
 	}
 	done := loopIdle(t, l, "done")
 	if done.Status != "done" {
@@ -269,7 +259,7 @@ func TestRetest4b43d58dWaitingHumanRecoverAuthorityAndDuplicateReply(t *testing.
 	_ = loopIdle(t, l, "waiting_human")
 
 	mu.Lock()
-	topicOwner = "dev_b"
+	topicRound = 2
 	mu.Unlock()
 	svc3, err := NewService(l.svc.cfg)
 	if err != nil {

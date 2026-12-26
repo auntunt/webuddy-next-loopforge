@@ -150,7 +150,8 @@ async function loadRooms() {
     return;
   }
   try {
-    const rooms = await api('/api/rooms?projectId=' + encodeURIComponent(projectId), {silent: true});
+    const roomsRes = await api('/api/v1/work-items?kind=room&projectId=' + encodeURIComponent(projectId), {silent: true});
+    const rooms = Array.isArray(roomsRes) ? roomsRes : (roomsRes?.items || []);
     rs.items = rooms || [];
     if (!rs.items.some(room => room.id === rs.activeId)) rs.activeId = rs.items[0]?.id || '';
     renderRoomList(rs.items);
@@ -210,7 +211,8 @@ async function openRoom(id, keepScroll) {
     return;
   }
   try {
-    const messages = await api('/api/rooms/' + encodeURIComponent(id) + '/messages', {silent: true});
+    const messagesRes = await api('/api/v1/work-items/' + encodeURIComponent(id) + '/entries', {silent: true});
+    const messages = Array.isArray(messagesRes) ? messagesRes : (messagesRes?.entries || []);
     renderRoomThread(room, messages || [], keepScroll);
   } catch (error) {
     toast(error.message);
@@ -234,7 +236,8 @@ async function refreshRoomMessages() {
   if (!id || !log) return;
   const near = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
   try {
-    const messages = await api('/api/rooms/' + encodeURIComponent(id) + '/messages', {silent: true});
+    const messagesRes = await api('/api/v1/work-items/' + encodeURIComponent(id) + '/entries', {silent: true});
+    const messages = Array.isArray(messagesRes) ? messagesRes : (messagesRes?.entries || []);
     if (rs.activeId !== id) return;
     const room = (rs.items || []).find(item => item.id === id);
     renderRoomThread(room, messages || [], !near);
@@ -612,7 +615,7 @@ async function decideRoomStep(action, runId, nodeId, name) {
     if (reason == null) return;
   }
   try {
-    await api('/api/rooms/' + encodeURIComponent(id) + '/decisions', {method: 'POST', body: JSON.stringify({runId, nodeId, action, reason: String(reason || '').trim()})});
+    await api('/api/v1/work-items/' + encodeURIComponent(id) + '/entries', {method: 'POST', body: JSON.stringify({kind: 'decision', bodyMarkdown: `${action}: ${name}` + (reason ? ` (${String(reason).trim()})` : ''), metaJson: JSON.stringify({runId, nodeId, action, reason: String(reason || '').trim()})})});
     toast(action === 'approve' ? '已批准' : '已打回');
     await refreshRoomMessages();
   } catch (error) {
@@ -628,7 +631,7 @@ async function renameRoom() {
   const next = String(name).trim();
   if (!next || next === room.name) return;
   try {
-    const updated = await api('/api/rooms/' + encodeURIComponent(room.id), {method: 'PATCH', body: JSON.stringify({name: next})});
+    const updated = await api('/api/v1/work-items/' + encodeURIComponent(room.id), {method: 'PATCH', body: JSON.stringify({title: next, name: next})});
     room.name = updated.name || next;
     renderRoomList(roomState().items || []);
     const title = $('#roomTitle');
@@ -645,7 +648,8 @@ async function createRoom() {
   const name = await afPrompt({title: '新建协作群', message: '群名称会显示在当前项目的群列表里。', label: '群名称', placeholder: '例如：需求值班群', confirmText: '创建'});
   if (!name || !String(name).trim()) return;
   try {
-    const room = await api('/api/rooms', {method: 'POST', body: JSON.stringify({projectId, name: String(name).trim()})});
+    const createdRes = await api('/api/v1/work-items', {method: 'POST', body: JSON.stringify({projectId, title: String(name).trim(), name: String(name).trim(), kind: 'room'})});
+    const room = createdRes?.workItem || createdRes;
     roomState().activeId = room.id;
     await loadRooms();
     toast('已创建协作群');
@@ -666,7 +670,7 @@ async function sendRoomMessage() {
   if (!id) return toast('先选择一个群');
   if (!body) return;
   try {
-    await api('/api/rooms/' + encodeURIComponent(id) + '/messages', {method: 'POST', body: JSON.stringify({body})});
+    await api('/api/v1/work-items/' + encodeURIComponent(id) + '/entries', {method: 'POST', body: JSON.stringify({bodyMarkdown: body, body})});
     input.value = '';
     closeRoomMention();
     syncRoomComposer();
@@ -693,7 +697,7 @@ async function dispatchRoomIssue() {
   const button = $('#roomDispatch');
   button.disabled = true;
   try {
-    const result = await api('/api/rooms/' + encodeURIComponent(id) + '/issues', {method: 'POST', body: JSON.stringify({title, description, workflowIds})});
+    const result = await api('/api/v1/work-items/' + encodeURIComponent(id) + '/subtasks', {method: 'POST', body: JSON.stringify({title, description, workflowIds})});
     $('#roomInput').value = '';
     rs.sops = [];
     rs.mode = 'chat';

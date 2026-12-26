@@ -134,12 +134,32 @@ type sharedKBStore struct {
 
 var defaultSharedKBStore = &sharedKBStore{}
 
-func (s *sharedKBStore) ensureLoaded() {
+func (s *sharedKBStore) resetForTest(baseDir string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.loaded {
-		return
+	s.loaded = false
+	s.items = nil
+	if strings.TrimSpace(baseDir) != "" {
+		s.path = filepath.Join(baseDir, ".webuddy-shared-kb.json")
+	} else {
+		s.path = ""
 	}
+}
+
+var webuddyTestFallbackDir string
+
+func resetFileBackedStoresForTest(baseDir string) {
+	if strings.TrimSpace(baseDir) == "" {
+		baseDir = webuddyTestFallbackDir
+	}
+	defaultSharedKBStore.resetForTest(baseDir)
+	defaultTenantStore.resetForTest(baseDir)
+	defaultGovStore.resetForTest(baseDir)
+}
+
+func (s *sharedKBStore) ensureLoadedWithError() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.path == "" {
 		home, _ := os.UserHomeDir()
 		if home == "" {
@@ -147,13 +167,31 @@ func (s *sharedKBStore) ensureLoaded() {
 		}
 		s.path = filepath.Join(home, ".webuddy-shared-kb.json")
 	}
-	if raw, err := os.ReadFile(s.path); err == nil {
-		var list []SharedKnowledgeItem
-		if json.Unmarshal(raw, &list) == nil {
-			s.items = list
-		}
+	if s.loaded {
+		return nil
 	}
+	raw, err := os.ReadFile(s.path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			s.loaded = true
+			return nil
+		}
+		return fmt.Errorf("read shared kb store %s: %w", s.path, err)
+	}
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		return fmt.Errorf("parse shared kb store %s: empty or truncated file", s.path)
+	}
+	var list []SharedKnowledgeItem
+	if err := json.Unmarshal(raw, &list); err != nil {
+		return fmt.Errorf("parse shared kb store %s: %w", s.path, err)
+	}
+	s.items = list
 	s.loaded = true
+	return nil
+}
+
+func (s *sharedKBStore) ensureLoaded() {
+	_ = s.ensureLoadedWithError()
 }
 
 func (s *sharedKBStore) saveLocked() error {
@@ -161,7 +199,17 @@ func (s *sharedKBStore) saveLocked() error {
 }
 
 func (s *sharedKBStore) list(tenantID, q, sourceType string) []SharedKnowledgeItem {
-	s.ensureLoaded()
+	out, err := s.listWithError(tenantID, q, sourceType)
+	if err != nil {
+		return []SharedKnowledgeItem{}
+	}
+	return out
+}
+
+func (s *sharedKBStore) listWithError(tenantID, q, sourceType string) ([]SharedKnowledgeItem, error) {
+	if err := s.ensureLoadedWithError(); err != nil {
+		return nil, err
+	}
 	tid := strings.TrimSpace(tenantID)
 	if tid == "" {
 		tid = DefaultTenantID
@@ -191,7 +239,7 @@ func (s *sharedKBStore) list(tenantID, q, sourceType string) []SharedKnowledgeIt
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].UpdatedAt > out[j].UpdatedAt
 	})
-	return out
+	return out, nil
 }
 
 func effectiveSharedKBScope(it SharedKnowledgeItem) string {
@@ -360,25 +408,179 @@ func (s *sharedKBStore) listForProject(tenantID, projectID, q, sourceType string
 	return out
 }
 
+func cloneSharedKnowledgeItem(it SharedKnowledgeItem) SharedKnowledgeItem {
+	cp := it
+	if it.Tags != nil {
+		cp.Tags = append([]string(nil), it.Tags...)
+	}
+	if it.EvidenceRefs != nil {
+		cp.EvidenceRefs = append([]string(nil), it.EvidenceRefs...)
+	}
+	if it.History != nil {
+		cp.History = append([]SharedKnowledgeRevision(nil), it.History...)
+	}
+	return cp
+}
+
+func (s *sharedKBStore) restoreItemsStrict(tenantID string, prevItems []SharedKnowledgeItem) error {
+	if len(prevItems) == 0 {
+		return nil
+	}
+	if err := s.ensureLoadedWithError(); err != nil {
+		return err
+	}
+	tid := strings.TrimSpace(tenantID)
+	if tid == "" {
+		tid = DefaultTenantID
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	snapshot := make([]SharedKnowledgeItem, len(s.items))
+	copy(snapshot, s.items)
+	for _, prev := range prevItems {
+		replaced := false
+		for i := range s.items {
+			if s.items[i].TenantID == tid && s.items[i].ID == prev.ID {
+				s.items[i] = cloneSharedKnowledgeItem(prev)
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			s.items = append(s.items, cloneSharedKnowledgeItem(prev))
+		}
+	}
+	if err := s.saveLocked(); err != nil {
+		s.items = snapshot
+		return err
+	}
+	return nil
+}
+
+func isTasteManagedSharedKBItem(it SharedKnowledgeItem) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(it.SourceRelPath)), "taste/")
+}
+
 func (s *sharedKBStore) revokeByHuman(tenantID, id, actor, reason string) (SharedKnowledgeItem, bool) {
-	s.ensureLoaded()
+	if err := s.ensureLoadedWithError(); err != nil {
+		return SharedKnowledgeItem{}, false
+	}
 	now := time.Now().UTC().Format(time.RFC3339)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for i := range s.items {
 		if s.items[i].TenantID == tenantID && s.items[i].ID == id {
+			if isTasteManagedSharedKBItem(s.items[i]) {
+				return s.items[i], false
+			}
+			prev := s.items[i]
 			s.items[i].Revoked = true
 			s.items[i].ApprovalStatus = "revoked"
 			s.items[i].RevokedBy = strings.TrimSpace(actor)
 			s.items[i].RevokedAt = now
 			s.items[i].RevokeReason = strings.TrimSpace(reason)
 			s.items[i].UpdatedAt = now
-			_ = s.saveLocked()
+			if err := s.saveLocked(); err != nil {
+				s.items[i] = prev
+				return prev, false
+			}
 			defaultRuleFixWakeHub.notify(effectiveSharedKBScope(s.items[i]), s.items[i].SourceProjectID)
 			return s.items[i], true
 		}
 	}
 	return SharedKnowledgeItem{}, false
+}
+
+func (s *sharedKBStore) findExistingForUpsert(tenantID, id, sourceProjectID, sourceRelPath string) (SharedKnowledgeItem, bool) {
+	s.ensureLoaded()
+	tid := strings.TrimSpace(tenantID)
+	if tid == "" {
+		tid = DefaultTenantID
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if strings.TrimSpace(id) != "" {
+		for _, it := range s.items {
+			if it.TenantID == tid && it.ID == id {
+				return it, true
+			}
+		}
+	}
+	if strings.TrimSpace(sourceProjectID) != "" && strings.TrimSpace(sourceRelPath) != "" {
+		for _, it := range s.items {
+			if it.TenantID == tid && it.SourceProjectID == sourceProjectID && it.SourceRelPath == sourceRelPath {
+				return it, true
+			}
+		}
+	}
+	return SharedKnowledgeItem{}, false
+}
+
+func (s *sharedKBStore) restoreOrDeleteOnRollback(tenantID, createdID string, prev SharedKnowledgeItem, hadPrev bool) error {
+	s.ensureLoaded()
+	tid := strings.TrimSpace(tenantID)
+	if tid == "" {
+		tid = DefaultTenantID
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	snapshot := make([]SharedKnowledgeItem, len(s.items))
+	copy(snapshot, s.items)
+
+	if hadPrev {
+		replaced := false
+		for i := range s.items {
+			if s.items[i].TenantID == tid && s.items[i].ID == prev.ID {
+				s.items[i] = prev
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			s.items = append(s.items, prev)
+		}
+	} else {
+		filtered := make([]SharedKnowledgeItem, 0, len(s.items))
+		for _, it := range s.items {
+			if it.TenantID == tid && it.ID == createdID {
+				continue
+			}
+			filtered = append(filtered, it)
+		}
+		s.items = filtered
+	}
+	if err := s.saveLocked(); err != nil {
+		s.items = snapshot
+		return err
+	}
+	return nil
+}
+
+func (s *sharedKBStore) revokeByHumanStrict(tenantID, id, actor, reason string) error {
+	if err := s.ensureLoadedWithError(); err != nil {
+		return err
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.items {
+		if s.items[i].TenantID == tenantID && s.items[i].ID == id {
+			prev := s.items[i]
+			s.items[i].Revoked = true
+			s.items[i].ApprovalStatus = "revoked"
+			s.items[i].RevokedBy = strings.TrimSpace(actor)
+			s.items[i].RevokedAt = now
+			s.items[i].RevokeReason = strings.TrimSpace(reason)
+			s.items[i].UpdatedAt = now
+			if err := s.saveLocked(); err != nil {
+				s.items[i] = prev
+				return err
+			}
+			defaultRuleFixWakeHub.notify(effectiveSharedKBScope(s.items[i]), s.items[i].SourceProjectID)
+			return nil
+		}
+	}
+	return nil
 }
 
 func normalizeSharedDedupKey(item SharedKnowledgeItem) string {
@@ -454,7 +656,28 @@ func mergeUniqueStrings(a, b []string) []string {
 }
 
 func (s *sharedKBStore) upsert(item SharedKnowledgeItem) (SharedKnowledgeItem, error) {
-	s.ensureLoaded()
+	saved, _, err := s.upsertInternalWithRollback(item, false)
+	return saved, err
+}
+
+func (s *sharedKBStore) upsertWithRollback(item SharedKnowledgeItem) (SharedKnowledgeItem, func() error, error) {
+	return s.upsertInternalWithRollback(item, false)
+}
+
+func (s *sharedKBStore) upsertTasteManagedWithRollback(item SharedKnowledgeItem) (SharedKnowledgeItem, func() error, error) {
+	return s.upsertInternalWithRollback(item, true)
+}
+
+// upsertInternalWithRollback fails closed if the backing store cannot be read/parsed,
+// reserves taste/* entries exclusively for the taste coordinator, captures the exact
+// matched row under the same write lock, and returns a rollback closure.
+func (s *sharedKBStore) upsertInternalWithRollback(item SharedKnowledgeItem, allowTasteManaged bool) (SharedKnowledgeItem, func() error, error) {
+	if err := s.ensureLoadedWithError(); err != nil {
+		return SharedKnowledgeItem{}, nil, err
+	}
+	if !allowTasteManaged && isTasteManagedSharedKBItem(item) {
+		return SharedKnowledgeItem{}, nil, fmt.Errorf("taste_managed_kb: taste/* entries must be mutated through the taste coordinator")
+	}
 	now := time.Now().UTC().Format(time.RFC3339)
 	if item.TenantID == "" {
 		item.TenantID = DefaultTenantID
@@ -462,42 +685,63 @@ func (s *sharedKBStore) upsert(item SharedKnowledgeItem) (SharedKnowledgeItem, e
 	if item.SourceType == "" {
 		item.SourceType = "experience"
 	}
-	dedupKey := normalizeSharedDedupKey(item)
+	sourceRel := strings.TrimSpace(item.SourceRelPath)
+	item.SourceRelPath = sourceRel
+	isTasteItem := strings.HasPrefix(sourceRel, "taste/")
+	var dedupKey string
+	if isTasteItem {
+		dedupKey = "taste:" + strings.TrimSpace(strings.TrimPrefix(sourceRel, "taste/"))
+	} else {
+		dedupKey = normalizeSharedDedupKey(item)
+	}
 	item.DedupKey = dedupKey
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	matchIdx := -1
-	// 1. Exact project KB page match
-	if item.SourceProjectID != "" && item.SourceRelPath != "" {
-		for i := range s.items {
-			if s.items[i].TenantID == item.TenantID &&
-				s.items[i].SourceProjectID == item.SourceProjectID &&
-				s.items[i].SourceRelPath == item.SourceRelPath {
-				matchIdx = i
-				break
-			}
-		}
-	}
-	// 2. Experience / requirement_doc / sop_lesson deduplication by normalized key
-	if matchIdx < 0 && dedupKey != "" && (item.SourceType == "experience" || item.SourceType == "sop_lesson" || item.SourceType == "requirement_doc" || item.SourceType == "code_review" || item.SourceType == "collab_rule") {
+	if isTasteItem {
+		// Each TasteAtom has a distinct 1:1 SharedKB entry so archiving one atom never disables another with the same title.
 		for i := range s.items {
 			if s.items[i].TenantID != item.TenantID {
 				continue
 			}
-			existingKey := s.items[i].DedupKey
-			if existingKey == "" {
-				existingKey = normalizeSharedDedupKey(s.items[i])
-			}
-			if existingKey == dedupKey {
+			if (item.ID != "" && s.items[i].ID == item.ID) || strings.TrimSpace(s.items[i].SourceRelPath) == sourceRel {
 				matchIdx = i
 				break
+			}
+		}
+	} else {
+		// 1. Exact project KB page match
+		if item.SourceProjectID != "" && sourceRel != "" {
+			for i := range s.items {
+				if s.items[i].TenantID == item.TenantID &&
+					s.items[i].SourceProjectID == item.SourceProjectID &&
+					s.items[i].SourceRelPath == sourceRel {
+					matchIdx = i
+					break
+				}
+			}
+		}
+		// 2. Experience / requirement_doc / sop_lesson deduplication by normalized key (never merge into taste/* entries).
+		if matchIdx < 0 && dedupKey != "" && (item.SourceType == "experience" || item.SourceType == "sop_lesson" || item.SourceType == "requirement_doc" || item.SourceType == "code_review" || item.SourceType == "collab_rule") {
+			for i := range s.items {
+				if s.items[i].TenantID != item.TenantID || strings.HasPrefix(strings.TrimSpace(s.items[i].SourceRelPath), "taste/") {
+					continue
+				}
+				existingKey := s.items[i].DedupKey
+				if existingKey == "" {
+					existingKey = normalizeSharedDedupKey(s.items[i])
+				}
+				if existingKey == dedupKey {
+					matchIdx = i
+					break
+				}
 			}
 		}
 	}
 
 	if matchIdx >= 0 {
-		old := s.items[matchIdx]
+		old := cloneSharedKnowledgeItem(s.items[matchIdx])
 		oldVer := max(1, old.Version)
 		item.ID = old.ID
 		item.CreatedAt = old.CreatedAt
@@ -514,13 +758,21 @@ func (s *sharedKBStore) upsert(item SharedKnowledgeItem) (SharedKnowledgeItem, e
 			item.HitCount = max(1, old.HitCount) + 1
 			s.items[matchIdx] = item
 			err := s.saveLocked()
-			if err == nil && (effectiveSharedKBScope(old) != effectiveSharedKBScope(item) || old.Mandatory != item.Mandatory || old.ApprovalStatus != item.ApprovalStatus || old.Revoked != item.Revoked || old.ExpiresAt != item.ExpiresAt || old.SourceProjectID != item.SourceProjectID) {
+			if err != nil {
+				s.items[matchIdx] = old
+				return old, nil, err
+			}
+			if effectiveSharedKBScope(old) != effectiveSharedKBScope(item) || old.Mandatory != item.Mandatory || old.ApprovalStatus != item.ApprovalStatus || old.Revoked != item.Revoked || old.ExpiresAt != item.ExpiresAt || old.SourceProjectID != item.SourceProjectID {
 				defaultRuleFixWakeHub.notify(effectiveSharedKBScope(item), item.SourceProjectID)
 				if old.SourceProjectID != "" && old.SourceProjectID != item.SourceProjectID {
 					defaultRuleFixWakeHub.notify(effectiveSharedKBScope(old), old.SourceProjectID)
 				}
 			}
-			return item, err
+			tid := item.TenantID
+			createdID := item.ID
+			return item, func() error {
+				return s.restoreOrDeleteOnRollback(tid, createdID, old, true)
+			}, nil
 		}
 
 		// Content changed: archive old revision into History (preserve old & new values!) and detect conflicts
@@ -547,13 +799,19 @@ func (s *sharedKBStore) upsert(item SharedKnowledgeItem) (SharedKnowledgeItem, e
 		}
 		s.items[matchIdx] = item
 		err := s.saveLocked()
-		if err == nil {
-			defaultRuleFixWakeHub.notify(effectiveSharedKBScope(item), item.SourceProjectID)
-			if old.SourceProjectID != "" && old.SourceProjectID != item.SourceProjectID {
-				defaultRuleFixWakeHub.notify(effectiveSharedKBScope(old), old.SourceProjectID)
-			}
+		if err != nil {
+			s.items[matchIdx] = old
+			return old, nil, err
 		}
-		return item, err
+		defaultRuleFixWakeHub.notify(effectiveSharedKBScope(item), item.SourceProjectID)
+		if old.SourceProjectID != "" && old.SourceProjectID != item.SourceProjectID {
+			defaultRuleFixWakeHub.notify(effectiveSharedKBScope(old), old.SourceProjectID)
+		}
+		tid := item.TenantID
+		createdID := item.ID
+		return item, func() error {
+			return s.restoreOrDeleteOnRollback(tid, createdID, old, true)
+		}, nil
 	}
 
 	if item.ID == "" {
@@ -571,21 +829,36 @@ func (s *sharedKBStore) upsert(item SharedKnowledgeItem) (SharedKnowledgeItem, e
 	item.UpdatedAt = now
 	s.items = append(s.items, item)
 	err := s.saveLocked()
-	if err == nil {
-		defaultRuleFixWakeHub.notify(effectiveSharedKBScope(item), item.SourceProjectID)
+	if err != nil {
+		s.items = s.items[:len(s.items)-1]
+		return SharedKnowledgeItem{}, nil, err
 	}
-	return item, err
+	defaultRuleFixWakeHub.notify(effectiveSharedKBScope(item), item.SourceProjectID)
+	tid := item.TenantID
+	createdID := item.ID
+	return item, func() error {
+		return s.restoreOrDeleteOnRollback(tid, createdID, SharedKnowledgeItem{}, false)
+	}, nil
 }
 
 func (s *sharedKBStore) resolveConflict(tenantID, id string) (SharedKnowledgeItem, bool) {
-	s.ensureLoaded()
+	if err := s.ensureLoadedWithError(); err != nil {
+		return SharedKnowledgeItem{}, false
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for i := range s.items {
 		if s.items[i].TenantID == tenantID && s.items[i].ID == id {
+			if isTasteManagedSharedKBItem(s.items[i]) {
+				return s.items[i], false
+			}
+			prev := s.items[i]
 			s.items[i].Conflict = false
 			s.items[i].ConflictNote = ""
-			_ = s.saveLocked()
+			if err := s.saveLocked(); err != nil {
+				s.items[i] = prev
+				return prev, false
+			}
 			return s.items[i], true
 		}
 	}
@@ -593,14 +866,19 @@ func (s *sharedKBStore) resolveConflict(tenantID, id string) (SharedKnowledgeIte
 }
 
 func (s *sharedKBStore) markConflict(tenantID, id, note string) {
-	s.ensureLoaded()
+	if err := s.ensureLoadedWithError(); err != nil {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for i := range s.items {
 		if s.items[i].TenantID == tenantID && s.items[i].ID == id {
+			prev := s.items[i]
 			s.items[i].Conflict = true
 			s.items[i].ConflictNote = note
-			_ = s.saveLocked()
+			if err := s.saveLocked(); err != nil {
+				s.items[i] = prev
+			}
 			return
 		}
 	}
@@ -671,12 +949,18 @@ func (s *sharedKBStore) requirementDocPrompt(tenantID, projectID string) string 
 }
 
 func (s *sharedKBStore) confirmByHuman(tenantID, id, actor string) (SharedKnowledgeItem, bool) {
-	s.ensureLoaded()
+	if err := s.ensureLoadedWithError(); err != nil {
+		return SharedKnowledgeItem{}, false
+	}
 	now := time.Now().UTC().Format(time.RFC3339)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for i := range s.items {
 		if s.items[i].TenantID == tenantID && s.items[i].ID == id {
+			if isTasteManagedSharedKBItem(s.items[i]) {
+				return s.items[i], false
+			}
+			prev := s.items[i]
 			s.items[i].VerifiedByHuman = true
 			s.items[i].VerifiedBy = strings.TrimSpace(actor)
 			s.items[i].ApprovalStatus = "approved"
@@ -687,7 +971,10 @@ func (s *sharedKBStore) confirmByHuman(tenantID, id, actor string) (SharedKnowle
 			s.items[i].Conflict = false
 			s.items[i].ConflictNote = ""
 			s.items[i].UpdatedAt = now
-			_ = s.saveLocked()
+			if err := s.saveLocked(); err != nil {
+				s.items[i] = prev
+				return prev, false
+			}
 			defaultRuleFixWakeHub.notify(effectiveSharedKBScope(s.items[i]), s.items[i].SourceProjectID)
 			return s.items[i], true
 		}
@@ -696,13 +983,22 @@ func (s *sharedKBStore) confirmByHuman(tenantID, id, actor string) (SharedKnowle
 }
 
 func (s *sharedKBStore) remove(tenantID, id string) bool {
-	s.ensureLoaded()
+	if err := s.ensureLoadedWithError(); err != nil {
+		return false
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for i, it := range s.items {
 		if it.TenantID == tenantID && it.ID == id {
+			if isTasteManagedSharedKBItem(it) {
+				return false
+			}
+			prev := append([]SharedKnowledgeItem(nil), s.items...)
 			s.items = append(s.items[:i], s.items[i+1:]...)
-			_ = s.saveLocked()
+			if err := s.saveLocked(); err != nil {
+				s.items = prev
+				return false
+			}
 			defaultRuleFixWakeHub.notify(effectiveSharedKBScope(it), it.SourceProjectID)
 			return true
 		}
@@ -955,6 +1251,10 @@ func (h *webuddyEnvHandlers) publishSharedKB(c *gin.Context) {
 			approvalStatus = "draft"
 		}
 	}
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(req.SourceRelPath)), "taste/") {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "taste/* 路径由项目经验系统托管，请通过项目经验接口发布"})
+		return
+	}
 	item, err := defaultSharedKBStore.upsert(SharedKnowledgeItem{
 		TenantID:          tid,
 		Title:             strings.TrimSpace(req.Title),
@@ -1087,6 +1387,10 @@ func (h *webuddyEnvHandlers) deleteSharedKB(c *gin.Context) {
 	if _, ok := h.canMutateSharedKB(c, tid, id); !ok {
 		return
 	}
+	if existing, ok := defaultSharedKBStore.get(tid, id); ok && isTasteManagedSharedKBItem(existing) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "该知识条目由项目经验规则托管，请通过项目经验接口停用"})
+		return
+	}
 	if !defaultSharedKBStore.remove(tid, id) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "共享知识条目不存在"})
 		return
@@ -1147,6 +1451,10 @@ func (h *webuddyEnvHandlers) resolveSharedKBConflict(c *gin.Context) {
 	if _, ok := h.canMutateSharedKB(c, tid, id); !ok {
 		return
 	}
+	if existing, ok := defaultSharedKBStore.get(tid, id); ok && isTasteManagedSharedKBItem(existing) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "该知识条目由项目经验规则托管，请通过项目经验接口维护"})
+		return
+	}
 	item, ok := defaultSharedKBStore.resolveConflict(tid, id)
 	if !ok {
 		c.JSON(http.StatusNotFound, gin.H{"error": "知识条目不存在"})
@@ -1160,6 +1468,10 @@ func (h *webuddyEnvHandlers) confirmSharedKB(c *gin.Context) {
 	tid := h.currentActiveTenant(c.Request)
 	id := strings.TrimSpace(c.Param("id"))
 	if _, ok := h.canMutateSharedKB(c, tid, id); !ok {
+		return
+	}
+	if existing, ok := defaultSharedKBStore.get(tid, id); ok && isTasteManagedSharedKBItem(existing) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "该知识条目由项目经验规则托管，请通过项目经验接口发布"})
 		return
 	}
 	actor := "平台成员"
@@ -1179,6 +1491,10 @@ func (h *webuddyEnvHandlers) revokeSharedKB(c *gin.Context) {
 	tid := h.currentActiveTenant(c.Request)
 	id := strings.TrimSpace(c.Param("id"))
 	if _, ok := h.canMutateSharedKB(c, tid, id); !ok {
+		return
+	}
+	if existing, ok := defaultSharedKBStore.get(tid, id); ok && isTasteManagedSharedKBItem(existing) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "该知识条目由项目经验规则托管，请通过项目经验接口停用"})
 		return
 	}
 	actor := "平台成员"

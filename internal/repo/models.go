@@ -138,7 +138,7 @@ type agentRow struct {
 func (agentRow) TableName() string { return "agents" }
 
 type ruleRow struct {
-	ID      string     `gorm:"column:id;primaryKey;size:64"`
+	ID      string     `gorm:"column:id;primaryKey;size:128"`
 	Name    string     `gorm:"column:name;size:255"`
 	Payload []byte     `gorm:"column:payload;type:json"`
 	Updated *time.Time `gorm:"column:updated_at"`
@@ -779,6 +779,9 @@ func allModels() []any {
 		knowledgeSettingsRow{}, knowledgeSubmissionRow{},
 		codeReviewRow{}, codeReviewFeedbackRow{},
 		PlatformGitSSHHost{},
+		workItemRow{}, workItemCandidateRow{}, workItemEntryRow{}, workItemReviewRow{}, workItemSignoffRow{}, workItemConfirmChallengeRow{}, workItemCandidateEvidenceRow{}, workItemSmartEntryRequestRow{}, tasteAtomRow{},
+		cloudCompanionDeviceRow{}, cloudTokenUsageEventRow{}, cloudSharedKeyRow{},
+		projectWorkspaceSpecRow{}, workCheckpointRow{},
 	}
 }
 
@@ -872,13 +875,75 @@ type workspaceSessionSyncRow struct {
 	RecentTurnsJSON   string    `gorm:"type:longtext"`
 	HandoffMarkdown   string    `gorm:"type:longtext"`
 	KeyWork           bool
-	Status            string    `gorm:"size:32"`
+	Visibility        string `gorm:"size:24;default:private;index:idx_ws_sync_visibility"`
+	CheckpointID      string `gorm:"size:96"`
+	Status            string `gorm:"size:32"`
 	SyncedAt          time.Time
 	CreatedAt         time.Time
 	UpdatedAt         time.Time `gorm:"index:idx_ws_sync_owner_updated,priority:2;index:idx_ws_sync_project_updated,priority:2"`
 }
 
 func (workspaceSessionSyncRow) TableName() string { return "workspace_session_syncs" }
+
+type projectWorkspaceSpecRow struct {
+	ProjectID              string    `gorm:"primaryKey;size:96"`
+	TenantID               string    `gorm:"index:idx_pws_tenant;size:96"`
+	RepositoryID           string    `gorm:"size:128"`
+	RepoCloneURL           string    `gorm:"type:text"`
+	BaseBranch             string    `gorm:"size:191"`
+	EnvironmentID          string    `gorm:"size:128"`
+	KnowledgePolicy        string    `gorm:"size:32"`
+	BaselineCommitSHA      string    `gorm:"size:128"`
+	BaselineTreeSHA        string    `gorm:"size:128"`
+	BaselineSnapshotSHA256 string    `gorm:"size:128"`
+	BaselineSnapshotPath   string    `gorm:"type:text"`
+	UpdatedByUserID        int64
+	UpdatedByName          string    `gorm:"size:191"`
+	UpdatedAt              time.Time
+}
+
+func (projectWorkspaceSpecRow) TableName() string { return "project_workspace_specs" }
+
+type workCheckpointRow struct {
+	ID                    string    `gorm:"primaryKey;size:96"`
+	TenantID              string    `gorm:"size:96"`
+	ProjectID             string    `gorm:"index:idx_wcp_project_created,priority:1;size:96"`
+	WorkItemID            string    `gorm:"index:idx_wcp_work_item;size:96"`
+	ParentCheckpointID    string    `gorm:"size:96"`
+	CandidateID           string    `gorm:"size:96"`
+	SessionSyncID         string    `gorm:"size:128"`
+	CreatedByUserID       int64     `gorm:"index:idx_wcp_creator"`
+	CreatedByName         string    `gorm:"size:191"`
+	TargetUserID          int64     `gorm:"index:idx_wcp_target_status,priority:1"`
+	TargetUserName        string    `gorm:"size:191"`
+	CollabMode            string    `gorm:"size:32"`
+	RepositoryID          string    `gorm:"size:128"`
+	RepoCloneURL          string    `gorm:"type:text"`
+	BaseBranch            string    `gorm:"size:191"`
+	Branch                string    `gorm:"size:191"`
+	BaseCommitSHA         string    `gorm:"size:128"`
+	CommitSHA             string    `gorm:"size:128"`
+	TreeSHA               string    `gorm:"size:128"`
+	SnapshotArchiveSHA256 string    `gorm:"size:128"`
+	SnapshotArchivePath   string    `gorm:"type:text"`
+	HasCodeSnapshot       bool
+	Goal                  string    `gorm:"type:text"`
+	CompletedJSON         string    `gorm:"type:longtext"`
+	DecisionsJSON         string    `gorm:"type:longtext"`
+	RemainingJSON         string    `gorm:"type:longtext"`
+	ChangedFilesJSON      string    `gorm:"type:text"`
+	KnowledgeRevision     string    `gorm:"size:96"`
+	AppliedRulesJSON      string    `gorm:"type:longtext"`
+	SourceToolID          string    `gorm:"size:64"`
+	ExternalSessionID     string    `gorm:"size:191"`
+	ConversationTurnsJSON string    `gorm:"type:longtext"`
+	Visibility            string    `gorm:"size:24"`
+	Status                string    `gorm:"index:idx_wcp_target_status,priority:2;size:32"`
+	CreatedAt             time.Time `gorm:"index:idx_wcp_project_created,priority:2"`
+	UpdatedAt             time.Time
+}
+
+func (workCheckpointRow) TableName() string { return "work_checkpoints" }
 
 type collabWorkRequestRow struct {
 	TenantID          string `gorm:"primaryKey;size:96"`
@@ -1085,3 +1150,233 @@ type collabEntryRow struct {
 }
 
 func (collabEntryRow) TableName() string { return "collab_entries" }
+
+type workItemRow struct {
+	ID                 string     `gorm:"column:id;primaryKey;size:96"`
+	ProjectID          string     `gorm:"column:project_id;index:idx_work_items_project;uniqueIndex:uq_work_items_project_key,priority:1;size:96"`
+	RepositoryID       string     `gorm:"column:repository_id;size:128"`
+	ParentID           string     `gorm:"column:parent_id;index:idx_work_items_parent;size:96"`
+	Key                string     `gorm:"column:item_key;uniqueIndex:uq_work_items_project_key,priority:2;size:64"`
+	Status             string     `gorm:"column:status;index:idx_work_items_status;size:32"`
+	DeliveryStage      string     `gorm:"column:delivery_stage;index:idx_work_items_delivery_stage;size:32"`
+	Kind               string     `gorm:"column:kind;size:32"`
+	Priority           string     `gorm:"column:priority;size:32"`
+	AssigneeUserID     int64      `gorm:"column:assignee_user_id;index:idx_work_items_assignee"`
+	ReviewerUserID     int64      `gorm:"column:reviewer_user_id"`
+	SignerUserID       int64      `gorm:"column:signer_user_id"`
+	ContextVersion     int        `gorm:"column:context_version"`
+	DecisionRevision   int        `gorm:"column:decision_revision"`
+	ActiveRound        int        `gorm:"column:active_round"`
+	ActiveRunID        string     `gorm:"column:active_run_id;size:96"`
+	CurrentCandidateID string     `gorm:"column:current_candidate_id;size:96"`
+	Payload            []byte     `gorm:"column:payload;type:json"`
+	Created            *time.Time `gorm:"column:created_at"`
+	Updated            *time.Time `gorm:"column:updated_at"`
+}
+
+func (workItemRow) TableName() string { return "work_items" }
+
+type workItemCandidateRow struct {
+	ID                 string     `gorm:"column:id;primaryKey;size:96"`
+	WorkItemID         string     `gorm:"column:work_item_id;index:idx_wi_cand_work_item;uniqueIndex:uq_wi_cand_version,priority:1;size:96"`
+	VersionLabel       string     `gorm:"column:version_label;uniqueIndex:uq_wi_cand_version,priority:2;size:32"`
+	Round              int        `gorm:"column:round"`
+	RunID              *string    `gorm:"column:run_id;uniqueIndex:uq_wi_cand_run_id;size:96"`
+	CommitSHA          string     `gorm:"column:commit_sha;size:64"`
+	TreeSHA            string     `gorm:"column:tree_sha;index:idx_wi_cand_tree;size:64"`
+	ArtifactsDigest    string     `gorm:"column:artifacts_digest;size:64"`
+	WriterID           string     `gorm:"column:writer_id;size:128"`
+	WriterKind         string     `gorm:"column:writer_kind;size:32"`
+	VerificationStatus string     `gorm:"column:verification_status;size:32"`
+	SupersededByID     string     `gorm:"column:superseded_by_id;size:96"`
+	Payload            []byte     `gorm:"column:payload;type:json"`
+	Created            *time.Time `gorm:"column:created_at"`
+}
+
+func (workItemCandidateRow) TableName() string { return "work_item_candidates" }
+
+type workItemEntryRow struct {
+	ID            string     `gorm:"column:id;primaryKey;size:96"`
+	WorkItemID    string     `gorm:"column:work_item_id;index:idx_wi_entries_wi;size:96"`
+	CandidateID   string     `gorm:"column:candidate_id;index:idx_wi_entries_cand;size:96"`
+	ParentEntryID string     `gorm:"column:parent_entry_id;size:96"`
+	Kind          string     `gorm:"column:kind;index:idx_wi_entries_kind;size:32"`
+	Stance        string     `gorm:"column:stance;size:32"`
+	AuthorUserID  int64      `gorm:"column:author_user_id"`
+	AuthorName    string     `gorm:"column:author_name;size:128"`
+	MetaJSON      string     `gorm:"column:meta_json;type:longtext"`
+	BodyMarkdown  string     `gorm:"column:body_markdown;type:longtext"`
+	Created       *time.Time `gorm:"column:created_at"`
+	Updated       *time.Time `gorm:"column:updated_at"`
+}
+
+func (workItemEntryRow) TableName() string { return "work_item_entries" }
+
+type workItemReviewRow struct {
+	ID               string     `gorm:"column:id;primaryKey;size:96"`
+	WorkItemID       string     `gorm:"column:work_item_id;index:idx_wi_rev_wi;uniqueIndex:uq_wi_rev_req,priority:1;size:96"`
+	CandidateID      string     `gorm:"column:candidate_id;index:idx_wi_rev_cand;size:96"`
+	TreeSHA          string     `gorm:"column:tree_sha;index:idx_wi_rev_tree;size:64"`
+	RequestID        string     `gorm:"column:request_id;uniqueIndex:uq_wi_rev_req,priority:2;size:128"`
+	ReviewKind       string     `gorm:"column:review_kind;size:32"`
+	Decision         string     `gorm:"column:decision;size:32"`
+	ReviewerUserID   int64      `gorm:"column:reviewer_user_id"`
+	ReviewerID       string     `gorm:"column:reviewer_id;size:128"`
+	WriterID         string     `gorm:"column:writer_id;size:128"`
+	ContextVersion   int        `gorm:"column:context_version"`
+	DecisionRevision int        `gorm:"column:decision_revision"`
+	ArtifactsDigest  string     `gorm:"column:artifacts_digest;size:64"`
+	ChallengeNonce   string     `gorm:"column:challenge_nonce;size:128"`
+	Valid            bool       `gorm:"column:valid"`
+	InvalidReason    string     `gorm:"column:invalid_reason;type:text"`
+	Payload          []byte     `gorm:"column:payload;type:json"`
+	Created          *time.Time `gorm:"column:created_at"`
+}
+
+func (workItemReviewRow) TableName() string { return "work_item_reviews" }
+
+type workItemSignoffRow struct {
+	ID             string     `gorm:"column:id;primaryKey;size:96"`
+	WorkItemID     string     `gorm:"column:work_item_id;index:idx_wi_signoff_wi;uniqueIndex:uq_wi_signoff_req,priority:1;size:96"`
+	CandidateID    string     `gorm:"column:candidate_id;index:idx_wi_signoff_cand;size:96"`
+	TreeSHA        string     `gorm:"column:tree_sha;index:idx_wi_signoff_tree;size:64"`
+	RequestID      string     `gorm:"column:request_id;uniqueIndex:uq_wi_signoff_req,priority:2;size:128"`
+	Stage          string     `gorm:"column:stage;size:32"`
+	Env            string     `gorm:"column:env;size:32"`
+	SignerUserID   int64      `gorm:"column:signer_user_id"`
+	ChallengeNonce string     `gorm:"column:challenge_nonce;size:128"`
+	Note           string     `gorm:"column:note;type:text"`
+	Payload        []byte     `gorm:"column:payload;type:json"`
+	Created        *time.Time `gorm:"column:created_at"`
+}
+
+func (workItemSignoffRow) TableName() string { return "work_item_signoffs" }
+
+type workItemConfirmChallengeRow struct {
+	Nonce            string     `gorm:"column:nonce;primaryKey;size:128"`
+	WorkItemID       string     `gorm:"column:work_item_id;index:idx_wi_chal_wi;size:96"`
+	CandidateID      string     `gorm:"column:candidate_id;size:96"`
+	TreeSHA          string     `gorm:"column:tree_sha;size:64"`
+	ContextVersion   int        `gorm:"column:context_version"`
+	DecisionRevision int        `gorm:"column:decision_revision"`
+	Round            int        `gorm:"column:round"`
+	Action           string     `gorm:"column:action;size:32"`
+	ActorUserID      int64      `gorm:"column:actor_user_id"`
+	ExpiresAt        time.Time  `gorm:"column:expires_at"`
+	ConsumedAt       *time.Time `gorm:"column:consumed_at"`
+	Created          *time.Time `gorm:"column:created_at"`
+}
+
+func (workItemConfirmChallengeRow) TableName() string { return "work_item_confirm_challenges" }
+
+type workItemCandidateEvidenceRow struct {
+	ID          string     `gorm:"column:id;primaryKey;size:96"`
+	WorkItemID  string     `gorm:"column:work_item_id;index:idx_wi_ev_wi;size:96"`
+	CandidateID string     `gorm:"column:candidate_id;index:idx_wi_ev_cand;size:96"`
+	TreeSHA     string     `gorm:"column:tree_sha;index:idx_wi_ev_tree;size:64"`
+	Kind        string     `gorm:"column:kind;index:idx_wi_ev_kind;size:32"`
+	Payload     []byte     `gorm:"column:payload;type:json"`
+	Created     *time.Time `gorm:"column:created_at"`
+	Updated     *time.Time `gorm:"column:updated_at"`
+}
+
+func (workItemCandidateEvidenceRow) TableName() string { return "work_item_candidate_evidences" }
+
+type workItemSmartEntryRequestRow struct {
+	ProjectID       string     `gorm:"column:project_id;primaryKey;size:96"`
+	CreatedByUserID int64      `gorm:"column:created_by_user_id;primaryKey;autoIncrement:false"`
+	RequestID       string     `gorm:"column:request_id;primaryKey;size:128"`
+	WorkItemID      string     `gorm:"column:work_item_id;size:96"`
+	ContentSHA256   string     `gorm:"column:content_sha256;size:64"`
+	Created         *time.Time `gorm:"column:created_at"`
+}
+
+func (workItemSmartEntryRequestRow) TableName() string { return "work_item_smart_entry_requests" }
+
+type tasteAtomRow struct {
+	ID                string     `gorm:"column:id;primaryKey;size:96"`
+	TenantID          string     `gorm:"column:tenant_id;index:idx_taste_tenant;size:96"`
+	UserID            int64      `gorm:"column:user_id;index:idx_taste_user"`
+	ProjectID         string     `gorm:"column:project_id;index:idx_taste_project;size:96"`
+	Dimension         string     `gorm:"column:dimension;index:idx_taste_dim;size:32"`
+	Status            string     `gorm:"column:status;index:idx_taste_status;size:32"`
+	SharedKBID        string     `gorm:"column:shared_kb_id;size:96"`
+	SourceWorkItemID  string     `gorm:"column:source_work_item_id;size:96"`
+	SourceCandidateID string     `gorm:"column:source_candidate_id;size:96"`
+	Payload           []byte     `gorm:"column:payload;type:json"`
+	Created           *time.Time `gorm:"column:created_at"`
+	Updated           *time.Time `gorm:"column:updated_at"`
+}
+
+func (tasteAtomRow) TableName() string { return "taste_atoms" }
+
+type cloudCompanionDeviceRow struct {
+	DeviceID        string     `gorm:"column:device_id;primaryKey;size:128"`
+	OwnerUserID     int64      `gorm:"column:owner_user_id;index:idx_hub_devices_owner_updated,priority:1"`
+	OwnerName       string     `gorm:"column:owner_name;size:191"`
+	TenantID        string     `gorm:"column:tenant_id;index:idx_hub_devices_tenant_status,priority:1;size:96"`
+	DeviceName      string     `gorm:"column:device_name;size:191"`
+	DeviceOS        string     `gorm:"column:device_os;size:64"`
+	ClientVersion   string     `gorm:"column:client_version;size:64"`
+	ListenAddr      string     `gorm:"column:listen_addr;size:128"`
+	CLIToolsJSON    string     `gorm:"column:cli_tools_json;type:text"`
+	ActiveWorktrees int        `gorm:"column:active_worktrees"`
+	ActiveSessions  int        `gorm:"column:active_sessions"`
+	Status          string     `gorm:"column:status;index:idx_hub_devices_tenant_status,priority:2;size:32"`
+	LastHeartbeatAt *time.Time `gorm:"column:last_heartbeat_at"`
+	CreatedAt       *time.Time `gorm:"column:created_at"`
+	UpdatedAt       *time.Time `gorm:"column:updated_at;index:idx_hub_devices_owner_updated,priority:2"`
+}
+
+func (cloudCompanionDeviceRow) TableName() string { return "cloud_companion_devices" }
+
+type cloudTokenUsageEventRow struct {
+	ID           string     `gorm:"column:id;primaryKey;size:128"`
+	TenantID     string     `gorm:"column:tenant_id;index:idx_hub_usage_tenant_time,priority:1;size:96"`
+	UserID       int64      `gorm:"column:user_id;index:idx_hub_usage_user_time,priority:1"`
+	UserName     string     `gorm:"column:user_name;size:191"`
+	ProjectID    string     `gorm:"column:project_id;size:96"`
+	DeviceID     string     `gorm:"column:device_id;size:128"`
+	DeviceName   string     `gorm:"column:device_name;size:191"`
+	SessionID    string     `gorm:"column:session_id;size:191"`
+	WorkItemID   string     `gorm:"column:work_item_id;size:128"`
+	Title        string     `gorm:"column:title;size:255"`
+	ToolID       string     `gorm:"column:tool_id;size:64"`
+	Provider     string     `gorm:"column:provider;size:64"`
+	Model        string     `gorm:"column:model;size:128"`
+	KeyID        string     `gorm:"column:key_id;index:idx_hub_usage_key;size:128"`
+	KeySource    string     `gorm:"column:key_source;size:32"`
+	InputTokens  int64      `gorm:"column:input_tokens"`
+	OutputTokens int64      `gorm:"column:output_tokens"`
+	CachedTokens int64      `gorm:"column:cached_tokens"`
+	TotalTokens  int64      `gorm:"column:total_tokens"`
+	RecordedAt   *time.Time `gorm:"column:recorded_at;index:idx_hub_usage_user_time,priority:2;index:idx_hub_usage_tenant_time,priority:2"`
+}
+
+func (cloudTokenUsageEventRow) TableName() string { return "cloud_token_usage_events" }
+
+type cloudSharedKeyRow struct {
+	ID                string     `gorm:"column:id;primaryKey;size:128"`
+	TenantID          string     `gorm:"column:tenant_id;index:idx_hub_keys_tenant_status,priority:1;size:96"`
+	OwnerUserID       int64      `gorm:"column:owner_user_id;index:idx_hub_keys_owner"`
+	OwnerName         string     `gorm:"column:owner_name;size:191"`
+	Label             string     `gorm:"column:label;size:191"`
+	Provider          string     `gorm:"column:provider;size:64"`
+	BaseURL           string     `gorm:"column:base_url;size:512"`
+	EnvVarName        string     `gorm:"column:env_var_name;size:128"`
+	SecretCiphertext  string     `gorm:"column:secret_ciphertext;type:text"`
+	MaskedPreview     string     `gorm:"column:masked_preview;size:64"`
+	SecretFingerprint string     `gorm:"column:secret_fingerprint;size:64"`
+	AllowedModelsJSON string     `gorm:"column:allowed_models_json;type:text"`
+	ShareScope        string     `gorm:"column:share_scope;size:32"`
+	SharedUserIDsJSON string     `gorm:"column:shared_user_ids_json;type:text"`
+	AllowDeviceSync   bool       `gorm:"column:allow_device_sync"`
+	DailyTokenLimit   int64      `gorm:"column:daily_token_limit"`
+	UsedTokensTotal   int64      `gorm:"column:used_tokens_total"`
+	Status            string     `gorm:"column:status;index:idx_hub_keys_tenant_status,priority:2;size:32"`
+	LastUsedAt        *time.Time `gorm:"column:last_used_at"`
+	CreatedAt         *time.Time `gorm:"column:created_at"`
+	UpdatedAt         *time.Time `gorm:"column:updated_at"`
+}
+
+func (cloudSharedKeyRow) TableName() string { return "cloud_shared_keys" }

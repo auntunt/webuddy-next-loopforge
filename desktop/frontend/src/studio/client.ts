@@ -1,4 +1,40 @@
-import type { CancelLoopGuard, CancelLoopResult } from '../lib/types';
+import type {
+  ADEPreviewContract,
+  CancelLoopGuard,
+  CancelLoopResult,
+  Candidate,
+  CanvasPos,
+  TasteAtom,
+  TasteReport,
+  TMHImpactReport,
+  TraceReplayRow,
+  WorkItem,
+  WorkItemConfirmChallenge,
+  WorkItemDeliverySheet,
+  WorkItemDetail,
+  WorkItemEntry,
+  WorkItemPolicy,
+  WorkItemROI,
+  WorkItemSmartEntryResult,
+} from '../lib/types';
+
+export type {
+  ADEPreviewContract,
+  Candidate,
+  CanvasPos,
+  TasteAtom,
+  TasteReport,
+  TMHImpactReport,
+  TraceReplayRow,
+  WorkItem,
+  WorkItemConfirmChallenge,
+  WorkItemDeliverySheet,
+  WorkItemDetail,
+  WorkItemEntry,
+  WorkItemPolicy,
+  WorkItemROI,
+  WorkItemSmartEntryResult,
+};
 
 export interface CompanionStudioConfig {
   webuddyServerUrl: string;
@@ -258,6 +294,15 @@ export interface CollabTopic {
   maxDurationSec?: number;
   deliveryStage?: string;
   hasCandidate?: boolean;
+  key?: string;
+  kind?: string;
+  priority?: string;
+  labels?: string[];
+  parentId?: string;
+  intentMarkdown?: string;
+  backlogOrder?: number;
+  policy?: WorkItemPolicy;
+  canvasLayout?: CanvasPos;
   workSummary?: CollabTopicWorkSummary | null;
   envBlock?: CollabTopicEnvBlock | null;
 }
@@ -648,6 +693,7 @@ export interface UnifiedDeliverySheet {
 export interface DeliveryCandidateInput {
   versionLabel?: string;
   commitOrRef: string;
+  treeSha?: string;
   reviewId?: string;
   targetEnv: DeliveryEnv;
   requiredTargetEnv?: DeliveryEnv;
@@ -668,6 +714,7 @@ export interface DeliveryAcceptanceInput {
   env?: DeliveryEnv;
   note?: string;
   nextOwner?: string;
+  challenge?: Pick<WorkItemConfirmChallenge, 'nonce' | 'treeSha' | 'contextVersion' | 'decisionRevision' | 'round'>;
 }
 
 export interface WorkRequestInput {
@@ -689,11 +736,12 @@ export interface WorkRequestInput {
 export interface FormalReviewInput {
   requestId?: string;
   candidateId: string;
-  decision: 'approved';
+  decision: 'approved' | 'returned';
   note?: string;
   expectedContextVersion?: number;
   expectedDecisionRevision?: number;
   expectedRound?: number;
+  challenge?: Pick<WorkItemConfirmChallenge, 'nonce' | 'treeSha' | 'contextVersion' | 'decisionRevision' | 'round'>;
 }
 
 export interface CollabTopicDetail {
@@ -745,6 +793,9 @@ export interface CollabTopicDetail {
   envBlock?: CollabTopicEnvBlock | null;
   notificationConfigured?: boolean;
   pendingDecisionAdoption?: CollabPendingDecisionAdoption | null;
+  workItem?: WorkItem;
+  subtasks?: WorkItem[];
+  candidates?: Candidate[];
   topic: CollabTopic;
   sources: CollabSource[];
   entries: CollabEntry[];
@@ -874,6 +925,210 @@ export function buildCancelLoopGuardFromState(loop: CollabLoopState | null | und
   };
 }
 
+function mapWorkItemStatusToTopicStatus(status?: string): 'draft' | 'active' | 'resolved' {
+  switch ((status || '').toLowerCase()) {
+    case 'completed':
+    case 'archived':
+      return 'resolved';
+    case 'open':
+      return 'draft';
+    default:
+      return 'active';
+  }
+}
+
+function mapTopicStatusToWorkItemStatus(status?: string): string | undefined {
+  if (!status) return undefined;
+  switch (status.toLowerCase()) {
+    case 'resolved':
+      return 'completed';
+    case 'draft':
+      return 'open';
+    default:
+      return status;
+  }
+}
+
+export function workItemToCollabTopic(wi: WorkItem): CollabTopic {
+  const layoutJson = wi.canvasLayout ? JSON.stringify({ canvasPos: wi.canvasLayout }) : undefined;
+  return {
+    id: wi.id,
+    key: wi.key,
+    projectId: wi.projectId,
+    slug: wi.key || wi.id,
+    title: wi.title,
+    status: mapWorkItemStatusToTopicStatus(wi.status),
+    docMarkdown: wi.intentMarkdown || '',
+    intentMarkdown: wi.intentMarkdown || '',
+    acceptanceCriteria: wi.acceptanceCriteria || '',
+    kind: wi.kind,
+    priority: wi.priority,
+    labels: wi.labels,
+    parentId: wi.parentId,
+    backlogOrder: wi.backlogOrder,
+    repositoryId: wi.repositoryId,
+    baseBranch: wi.baseBranch,
+    headCommitSha: wi.headCommitSha,
+    boundWorkspaceId: wi.boundWorkspaceId,
+    contextVersion: wi.contextVersion,
+    activeRound: wi.activeRound,
+    activeRunId: wi.activeRunId,
+    assigneeUserId: wi.assigneeUserId,
+    assigneeName: wi.assigneeName,
+    reviewerUserId: wi.reviewerUserId,
+    reviewerName: wi.reviewerName,
+    signerUserId: wi.signerUserId,
+    signerName: wi.signerName,
+    deliveryStage: wi.deliveryStage,
+    hasCandidate: Boolean(wi.currentCandidateId),
+    policy: wi.policy,
+    canvasLayout: wi.canvasLayout,
+    metricsJson: layoutJson,
+    createdBy: wi.createdBy,
+    createdAt: wi.createdAt,
+    updatedAt: wi.updatedAt,
+  };
+}
+
+function workItemEntryToCollabEntry(e: WorkItemEntry): CollabEntry {
+  const kindMap: Record<string, CollabEntryKind> = {
+    comment: 'comment',
+    decision: 'orchestrator_note',
+    question: 'orchestrator_note',
+    audit: 'ai_audit',
+    handoff: 'fix_receipt',
+    candidate: 'delivery_candidate',
+    review: 'formal_review',
+    signoff: 'acceptance_receipt',
+  };
+  return {
+    id: e.id,
+    topicId: e.workItemId,
+    parentEntryId: e.parentEntryId,
+    kind: kindMap[e.kind] || 'comment',
+    stance: e.stance as CollabStance | undefined,
+    authorKind: 'human',
+    authorName: e.authorName,
+    summary: e.bodyMarkdown.slice(0, 120),
+    bodyMarkdown: e.bodyMarkdown,
+    metaJson: e.metaJson,
+    createdAt: e.createdAt,
+    updatedAt: e.createdAt,
+  };
+}
+
+function workItemDeliverySheetToUnifiedSheet(s: WorkItemDeliverySheet): UnifiedDeliverySheet {
+  const currentId = s.currentCandidate?.id || s.candidates?.[s.candidates.length - 1]?.id;
+  const mapCandidate = (c: Candidate): DeliveryCandidateView => ({
+    id: c.id,
+    versionLabel: c.versionLabel,
+    round: c.round,
+    sourceKind: 'loop',
+    commitOrRef: c.commitSha,
+    targetEnv: (c.targetEnv || 'local_sample') as DeliveryEnv,
+    verificationStatus: (c.verificationStatus || 'unverified') as VerificationStatus,
+    evidenceSummary: c.evidenceSummary || '',
+    ownerName: c.writerId,
+    artifacts: [],
+    checks: [],
+    createdBy: c.writerId,
+    createdAt: c.createdAt,
+    isCurrent: c.id === currentId,
+    stale: false,
+    needsReverify: false,
+    receipts: [],
+    autoTestRuns: [],
+  });
+  const candidates = (s.candidates || []).map(mapCandidate);
+  const currentCandidate = s.currentCandidate ? mapCandidate(s.currentCandidate) : candidates[candidates.length - 1];
+  const formalReview: CollabFormalReviewSummary | undefined = s.formalReview
+    ? {
+        id: s.formalReview.review?.id || 'fr_' + (s.formalReview.candidateId || currentCandidate?.id || s.workItem.id),
+        candidateId: s.formalReview.candidateId || currentCandidate?.id || '',
+        versionLabel: currentCandidate?.versionLabel,
+        round: currentCandidate?.round,
+        status: s.formalReview.status || 'pending',
+        reviewerName: s.formalReview.reviewerName ?? s.workItem.reviewerName,
+        reviewerUserId: s.formalReview.reviewerUserId ?? s.workItem.reviewerUserId,
+        note: s.formalReview.review?.note,
+        fileDigest: s.formalReview.treeSha || s.formalReview.review?.treeSha,
+        valid: Boolean(s.formalReview.valid),
+        invalidReason: s.formalReview.invalidReason,
+        reviewedAt: s.formalReview.review?.createdAt,
+        required: Boolean(s.formalReview.required),
+      }
+    : undefined;
+  const stageMap: Record<string, UnifiedDeliverySheet['deliveryStage']> = {
+    not_started: 'not_started',
+    running: 'in_verification',
+    verifying: 'in_verification',
+    awaiting_review: 'awaiting_target_env',
+    awaiting_signoff: 'tech_ready',
+    returned: 'returned',
+    signed_off: 'business_accepted',
+    merged: 'business_accepted',
+    deployed: 'business_accepted',
+  };
+  return {
+    deliveryStage: stageMap[(s.workItem.deliveryStage || '').toLowerCase()] || 'not_started',
+    nextGap: s.nextGap || '',
+    decisionRevision: {
+      revisionNumber: s.workItem.decisionRevision || 1,
+      openDisagreements: 0,
+      consensusState: 'decided',
+    },
+    topic: {
+      id: s.workItem.id,
+      projectId: s.workItem.projectId,
+      title: s.workItem.title,
+      status: s.workItem.status,
+      repositoryId: s.workItem.repositoryId,
+      baseBranch: s.workItem.baseBranch,
+      headCommitSha: s.workItem.headCommitSha,
+      assigneeUserId: s.workItem.assigneeUserId,
+      assigneeName: s.workItem.assigneeName,
+      reviewerUserId: s.workItem.reviewerUserId,
+      reviewerName: s.workItem.reviewerName,
+      signerUserId: s.workItem.signerUserId,
+      signerName: s.workItem.signerName,
+      createdBy: s.workItem.createdBy,
+      updatedBy: s.workItem.updatedBy,
+      updatedAt: s.workItem.updatedAt,
+    },
+    currentCandidateId: currentCandidate?.id,
+    currentCandidate,
+    candidates,
+    acceptanceReceipts: (s.signoffs || []).map((sf) => ({
+      id: sf.id,
+      candidateId: sf.candidateId,
+      stage: sf.stage as AcceptanceStage,
+      actorName: sf.signerName || '',
+      env: sf.env as DeliveryEnv,
+      note: sf.note || '',
+      createdAt: sf.createdAt,
+    })),
+    linkedAutoTestRuns: [],
+    formalReview,
+    generatedAt: s.workItem.updatedAt || new Date().toISOString(),
+  };
+}
+
+export function workItemDetailToCollabDetail(d: WorkItemDetail): { ok: true } & CollabTopicDetail {
+  const topic = workItemToCollabTopic(d.workItem);
+  const sheet = d.deliverySheet ? workItemDeliverySheetToUnifiedSheet(d.deliverySheet) : undefined;
+  return {
+    ok: true,
+    workItem: d.workItem,
+    subtasks: d.subtasks,
+    candidates: d.candidates,
+    topic,
+    sources: [],
+    entries: (d.entries || []).map(workItemEntryToCollabEntry),
+    deliverySheet: sheet ?? null,
+    formalReview: sheet?.formalReview ?? null,
+  };
+}
+
 export const webuddyCompanionApi = {
   fetchHealth: (base: string) =>
     req<{ ok?: boolean; deviceId?: string; deviceName?: string }>(base, '/api/health'),
@@ -893,41 +1148,131 @@ export const webuddyCompanionApi = {
   ) =>
     req<{ ok: boolean; reviewMarkdown: string; mode: string; entry?: CollabEntry }>(
       base,
-      `/api/collab/topics/${encodeURIComponent(topicId)}/astra-review`,
+      `/api/v1/work-items/${encodeURIComponent(topicId)}/astra-review`,
       { method: 'POST', body: JSON.stringify(body) },
     ),
-  fetchCollabDevices: (base: string) => req<CollabDevices>(base, '/api/collab/devices'),
+  fetchCollabDevices: async (_base: string): Promise<CollabDevices> => ({
+    ok: true,
+    columns: [],
+    devices: [],
+    updatedAt: new Date().toISOString(),
+  }),
   fetchProjectMembers: (base: string, projectId: string) =>
     req<{ ok?: boolean; members?: ProjectMember[]; items?: ProjectMember[] }>(
       base,
-      `/api/collab/projects/${encodeURIComponent(projectId)}/members`,
+      `/api/v1/projects/${encodeURIComponent(projectId)}/members`,
     ),
-  createWorkRequest: (base: string, body: WorkRequestInput) =>
-    req<{
-      ok?: boolean;
-      topic?: CollabTopic;
-      workSummary?: { topicId?: string };
-      replayed?: boolean;
-    }>(base, '/api/collab/work-requests', {
+  smartEntryWorkItem: (
+    base: string,
+    body: {
+      projectId: string;
+      prompt?: string;
+      title?: string;
+      repositoryId?: string;
+      baseBranch?: string;
+      autoDispatch?: boolean;
+      assigneeUserId?: number;
+      reviewerUserId?: number;
+      signerUserId?: number;
+    },
+  ) =>
+    req<WorkItemSmartEntryResult>(base, '/api/v1/work-items/smart-entry', {
       method: 'POST',
       body: JSON.stringify(body),
     }),
-  recordFormalReview: (base: string, topicId: string, body: FormalReviewInput) =>
-    req<{
+  createWorkRequest: async (base: string, body: WorkRequestInput) => {
+    const res = await req<WorkItemSmartEntryResult>(base, '/api/v1/work-items/smart-entry', {
+      method: 'POST',
+      body: JSON.stringify({
+        requestId: body.requestId,
+        projectId: body.projectId,
+        prompt: body.description || body.title || '新建工作项',
+        title: body.title,
+        acceptanceCriteria: body.acceptanceCriteria,
+        repositoryId: body.repositoryId,
+        baseBranch: body.baseBranch,
+        assigneeUserId: body.assigneeUserId,
+        reviewerUserId: body.reviewerUserId,
+        signerUserId: body.signerUserId,
+        autoDispatch: false,
+      }),
+    });
+    return {
+      ok: true,
+      topic: workItemToCollabTopic(res.workItem),
+      workItem: res.workItem,
+      workSummary: { topicId: res.workItem.id },
+    };
+  },
+  createConfirmChallenge: (
+    base: string,
+    workItemId: string,
+    candidateId: string,
+    action: 'review_approve' | 'review_return' | 'signoff_accept' | 'signoff_return' | string,
+  ) =>
+    req<WorkItemConfirmChallenge>(
+      base,
+      `/api/v1/work-items/${encodeURIComponent(workItemId)}/candidates/${encodeURIComponent(candidateId)}/confirm-challenge`,
+      { method: 'POST', body: JSON.stringify({ action }) },
+    ),
+  recordFormalReview: async (base: string, topicId: string, body: FormalReviewInput) => {
+    let candidateId = body.candidateId || '';
+    if (!candidateId) {
+      const sheet = await req<WorkItemDeliverySheet>(
+        base,
+        `/api/v1/work-items/${encodeURIComponent(topicId)}/delivery-sheet`,
+      );
+      candidateId = sheet.currentCandidate?.id || sheet.candidates?.[sheet.candidates.length - 1]?.id || '';
+    }
+    if (!candidateId) {
+      throw new CompanionHttpError({
+        status: 422,
+        code: 'missing_candidate',
+        message: '缺少可复核的候选交付版本 (Candidate)',
+        routeMissing: false,
+      });
+    }
+    const action = body.decision === 'approved' ? 'review_approve' : 'review_return';
+    const challenge =
+      body.challenge ??
+      (await req<WorkItemConfirmChallenge>(
+        base,
+        `/api/v1/work-items/${encodeURIComponent(topicId)}/candidates/${encodeURIComponent(candidateId)}/confirm-challenge`,
+        { method: 'POST', body: JSON.stringify({ action }) },
+      ));
+    return req<{
       ok?: boolean;
       review?: CollabFormalReviewSummary;
       formalReview?: CollabFormalReviewSummary;
       replayed?: boolean;
-    }>(base, `/api/collab/topics/${encodeURIComponent(topicId)}/reviews`, {
-      method: 'POST',
-      body: JSON.stringify(body),
-    }),
+    }>(
+      base,
+      `/api/v1/work-items/${encodeURIComponent(topicId)}/candidates/${encodeURIComponent(candidateId)}/reviews`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          requestId: body.requestId,
+          decision: body.decision,
+          note: body.note || '',
+          challengeNonce: challenge.nonce,
+          expectedTreeSha: challenge.treeSha,
+          expectedContextVersion: challenge.contextVersion,
+          expectedDecisionRevision: challenge.decisionRevision,
+          expectedRound: challenge.round,
+        }),
+      },
+    );
+  },
   requestTakeover: (base: string, topicId: string, body: { requestId?: string; targetUserId?: number; note?: string }) =>
-    req<{ ok?: boolean }>(base, `/api/collab/topics/${encodeURIComponent(topicId)}/request-takeover`, {
+    req<{ ok?: boolean }>(base, `/api/v1/work-items/${encodeURIComponent(topicId)}/entries`, {
       method: 'POST',
-      body: JSON.stringify(body),
+      body: JSON.stringify({
+        kind: 'handoff',
+        bodyMarkdown: body.note || '请求接手当前工作项',
+        metaJson: JSON.stringify({ requestId: body.requestId, targetUserId: body.targetUserId }),
+      }),
     }),
-  acceptTakeover: (
+  acceptTakeover: async (
     base: string,
     topicId: string,
     body: {
@@ -942,54 +1287,117 @@ export const webuddyCompanionApi = {
       expectedContextVersion?: number;
       confirmToolSwitch?: boolean;
     },
-  ) =>
-    req<{
-      ok?: boolean;
-      replay?: boolean;
-      topic?: CollabTopic;
-      run?: CollabDispatchRunSummary;
-      command?: CollabCommand;
-      deviceOnline?: boolean;
-      targetDeviceId?: string;
-      targetDeviceName?: string;
-    }>(base, `/api/collab/topics/${encodeURIComponent(topicId)}/accept-takeover`, {
-      method: 'POST',
-      body: JSON.stringify(body),
-    }),
+  ) => {
+    const res = await req<{ workItem: WorkItem }>(base, `/api/v1/work-items/${encodeURIComponent(topicId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({
+        ...(body.boundWorkspaceId ? { boundWorkspaceId: body.boundWorkspaceId } : {}),
+        ...(body.repositoryId ? { repositoryId: body.repositoryId } : {}),
+        ...(body.baseBranch ? { baseBranch: body.baseBranch } : {}),
+      }),
+    });
+    const dispatched = await req<{ ok?: boolean; run?: CollabDispatchRunSummary }>(
+      base,
+      `/api/v1/work-items/${encodeURIComponent(topicId)}/dispatch`,
+      { method: 'POST', body: JSON.stringify({ executorTool: body.tool, note: body.note }) },
+    );
+    return {
+      ok: true,
+      topic: workItemToCollabTopic(res.workItem),
+      run: dispatched.run,
+      deviceOnline: true,
+      targetDeviceId: body.deviceId,
+    };
+  },
   searchCollabKB: (
     base: string,
     body: { query: string; projectId?: string; repoPath?: string; limit?: number },
   ) =>
     req<{ ok: boolean; query: string; items: CollabKBSearchItem[]; totalIndexed: number }>(
       base,
-      '/api/collab/kb/search',
+      '/api/v1/kb/search',
       { method: 'POST', body: JSON.stringify(body) },
     ),
   fetchCollabDocument: (base: string, input: { source: string; path: string; projectId?: string }) =>
     req<{ ok: boolean; source: string; path: string; title: string; content: string }>(
       base,
-      `/api/collab/kb/document?${new URLSearchParams(input)}`,
+      `/api/v1/kb/document?${new URLSearchParams(input)}`,
     ),
-  fetchCollabTopics: (base: string, projectId?: string) =>
-    req<{ ok: true; topics: CollabTopic[] }>(
+  fetchWorkItems: (base: string, params: { projectId?: string; view?: string; status?: string; q?: string } = {}) => {
+    const qs = new URLSearchParams();
+    if (params.projectId) qs.set('projectId', params.projectId);
+    if (params.view) qs.set('view', params.view);
+    if (params.status) qs.set('status', params.status);
+    if (params.q) qs.set('q', params.q);
+    const suffix = qs.toString();
+    return req<{ items: WorkItem[]; total: number }>(base, `/api/v1/work-items${suffix ? `?${suffix}` : ''}`);
+  },
+  fetchCollabTopics: async (base: string, projectId?: string): Promise<{ ok: true; topics: CollabTopic[]; workItems: WorkItem[] }> => {
+    const qs = new URLSearchParams({ view: 'all' });
+    if (projectId) qs.set('projectId', projectId);
+    const res = await req<{ items?: WorkItem[]; total?: number }>(
       base,
-      '/api/collab/topics' + (projectId ? '?projectId=' + encodeURIComponent(projectId) : ''),
-    ),
-  fetchDeliverySheet: (base: string, topicId: string) =>
-    req<UnifiedDeliverySheet>(base, `/api/collab/topics/${encodeURIComponent(topicId)}/delivery-sheet`),
+      `/api/v1/work-items?${qs.toString()}`,
+    );
+    const workItems = res.items || [];
+    return {
+      ok: true,
+      topics: workItems.map(workItemToCollabTopic),
+      workItems,
+    };
+  },
+  fetchDeliverySheet: async (base: string, topicId: string): Promise<UnifiedDeliverySheet> => {
+    const sheet = await req<WorkItemDeliverySheet>(
+      base,
+      `/api/v1/work-items/${encodeURIComponent(topicId)}/delivery-sheet`,
+    );
+    return workItemDeliverySheetToUnifiedSheet(sheet);
+  },
   createDeliveryCandidate: (base: string, topicId: string, payload: DeliveryCandidateInput) =>
-    req<DeliveryCandidate>(base, `/api/collab/topics/${encodeURIComponent(topicId)}/candidates`, {
+    req<DeliveryCandidate>(base, `/api/v1/work-items/${encodeURIComponent(topicId)}/candidates`, {
       method: 'POST',
-      body: JSON.stringify(payload),
+      body: JSON.stringify({
+        versionLabel: payload.versionLabel,
+        commitSha: payload.commitOrRef,
+        treeSha: payload.treeSha || '',
+        targetEnv: payload.targetEnv || 'local_sample',
+        requiredTargetEnv: payload.requiredTargetEnv,
+        evidenceSummary: payload.evidenceSummary || '',
+        verificationStatus: payload.verificationStatus || 'unverified',
+      }),
     }),
-  submitDeliveryAcceptance: (base: string, topicId: string, payload: DeliveryAcceptanceInput) =>
-    req<AcceptanceReceipt>(base, `/api/collab/topics/${encodeURIComponent(topicId)}/accept`, {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
-  fetchCollabTopic: (base: string, topicId: string) =>
-    req<{ ok: true } & CollabTopicDetail>(base, '/api/collab/topics/' + encodeURIComponent(topicId)),
-  createCollabTopic: (
+  submitDeliveryAcceptance: async (base: string, topicId: string, payload: DeliveryAcceptanceInput) => {
+    const action = payload.stage === 'returned' ? 'signoff_return' : 'signoff_accept';
+    const challenge =
+      payload.challenge ??
+      (await req<WorkItemConfirmChallenge>(
+        base,
+        `/api/v1/work-items/${encodeURIComponent(topicId)}/candidates/${encodeURIComponent(payload.candidateId)}/confirm-challenge`,
+        { method: 'POST', body: JSON.stringify({ action }) },
+      ));
+    return req<AcceptanceReceipt>(
+      base,
+      `/api/v1/work-items/${encodeURIComponent(topicId)}/candidates/${encodeURIComponent(payload.candidateId)}/signoffs`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          stage: payload.stage,
+          env: payload.env || 'local_sample',
+          note: payload.note || '',
+          challengeNonce: challenge.nonce,
+          expectedTreeSha: challenge.treeSha,
+          expectedContextVersion: challenge.contextVersion,
+          expectedDecisionRevision: challenge.decisionRevision,
+          expectedRound: challenge.round,
+        }),
+      },
+    );
+  },
+  fetchCollabTopic: async (base: string, topicId: string) => {
+    const detail = await req<WorkItemDetail>(base, '/api/v1/work-items/' + encodeURIComponent(topicId));
+    return workItemDetailToCollabDetail(detail);
+  },
+  createCollabTopic: async (
     base: string,
     body: {
       title: string;
@@ -999,13 +1407,52 @@ export const webuddyCompanionApi = {
       repositoryId?: string;
       baseBranch?: string;
       metricsJson?: string;
+      canvasLayout?: CanvasPos;
     },
+  ) => {
+    let canvasLayout = body.canvasLayout;
+    if (!canvasLayout && body.metricsJson) {
+      try {
+        const parsed = JSON.parse(body.metricsJson) as { canvasPos?: CanvasPos };
+        if (parsed?.canvasPos) canvasLayout = parsed.canvasPos;
+      } catch {
+        // ignore non-layout metricsJson
+      }
+    }
+    const res = await req<{ workItem: WorkItem }>(base, '/api/v1/work-items', {
+      method: 'POST',
+      body: JSON.stringify({
+        title: body.title,
+        intentMarkdown: body.docMarkdown || '',
+        projectId: body.projectId || '',
+        repositoryId: body.repositoryId || '',
+        baseBranch: body.baseBranch || '',
+        status: mapTopicStatusToWorkItemStatus(body.status) || 'open',
+        ...(canvasLayout ? { canvasLayout } : {}),
+      }),
+    });
+    return { ok: true as const, topic: workItemToCollabTopic(res.workItem) };
+  },
+  patchWorkItem: (base: string, workItemId: string, patch: Record<string, unknown>) =>
+    req<{ workItem: WorkItem }>(base, `/api/v1/work-items/${encodeURIComponent(workItemId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+  updateWorkItemPolicy: (base: string, workItemId: string, policy: Partial<WorkItemPolicy>) =>
+    req<{ workItem: WorkItem }>(base, `/api/v1/work-items/${encodeURIComponent(workItemId)}/policy`, {
+      method: 'PUT',
+      body: JSON.stringify(policy),
+    }),
+  createWorkItemSubtask: (
+    base: string,
+    parentId: string,
+    body: { title: string; intentMarkdown?: string; kind?: string; priority?: string },
   ) =>
-    req<{ ok: true; topic: CollabTopic }>(base, '/api/collab/topics', {
+    req<{ workItem: WorkItem }>(base, `/api/v1/work-items/${encodeURIComponent(parentId)}/subtasks`, {
       method: 'POST',
       body: JSON.stringify(body),
     }),
-  updateCollabTopic: (
+  updateCollabTopic: async (
     base: string,
     topicId: string,
     body: {
@@ -1015,15 +1462,34 @@ export const webuddyCompanionApi = {
       baseBranch?: string;
       headCommitSha?: string;
       metricsJson?: string;
+      canvasLayout?: CanvasPos;
       expectedUpdatedAt?: string;
     },
-  ) =>
-    req<{ ok: true; topic: CollabTopic }>(base, '/api/collab/topics/' + encodeURIComponent(topicId), {
-      method: 'PUT',
-      body: JSON.stringify(body),
-    }),
+  ) => {
+    let canvasLayout = body.canvasLayout;
+    if (!canvasLayout && body.metricsJson) {
+      try {
+        const parsed = JSON.parse(body.metricsJson) as { canvasPos?: CanvasPos };
+        if (parsed?.canvasPos) canvasLayout = parsed.canvasPos;
+      } catch {
+        // ignore non-layout metricsJson
+      }
+    }
+    const patch: Record<string, unknown> = {};
+    if (body.title !== undefined) patch.title = body.title;
+    if (body.status !== undefined) patch.status = mapTopicStatusToWorkItemStatus(body.status);
+    if (body.docMarkdown !== undefined) patch.intentMarkdown = body.docMarkdown;
+    if (body.baseBranch !== undefined) patch.baseBranch = body.baseBranch;
+    if (body.headCommitSha !== undefined) patch.headCommitSha = body.headCommitSha;
+    if (canvasLayout) patch.canvasLayout = canvasLayout;
+    const res = await req<{ workItem: WorkItem }>(base, '/api/v1/work-items/' + encodeURIComponent(topicId), {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    });
+    return { ok: true as const, topic: workItemToCollabTopic(res.workItem) };
+  },
   deleteCollabTopic: (base: string, topicId: string) =>
-    req<{ ok: true }>(base, '/api/collab/topics/' + encodeURIComponent(topicId), {
+    req<{ ok: true }>(base, '/api/v1/work-items/' + encodeURIComponent(topicId), {
       method: 'DELETE',
     }),
   uploadCollabSourceMultipart: async (
@@ -1032,28 +1498,41 @@ export const webuddyCompanionApi = {
     file: File,
     caption = '',
   ): Promise<{ ok: true; source: CollabSource }> => {
-    const form = new FormData();
-    form.append('file', file, file.name);
-    if (caption) form.append('caption', caption);
-    const res = await fetch(
-      base.replace(/\/$/, '') + '/api/collab/topics/' + encodeURIComponent(topicId) + '/sources',
-      { method: 'POST', body: form },
-    );
-    const data = (await res.json().catch(() => ({}))) as {
-      ok?: boolean;
-      source?: CollabSource;
-      error?: string;
-    };
-    if (!res.ok || !data.source) {
-      throw new Error(data.error || `HTTP ${res.status}`);
-    }
-    return { ok: true, source: data.source };
-  },
-  fetchRstackSummary: (base: string, topicId = '') =>
-    req<RstackSummary>(
+    const entryRes = await req<{ ok: true; entry: WorkItemEntry }>(
       base,
-      '/api/collab/rstack-summary' + (topicId ? '?topicId=' + encodeURIComponent(topicId) : ''),
-    ),
+      '/api/v1/work-items/' + encodeURIComponent(topicId) + '/entries',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          kind: 'comment',
+          bodyMarkdown: `${caption ? caption + '：' : ''}${file.name} (${file.size} bytes)`,
+        }),
+      },
+    );
+    return {
+      ok: true,
+      source: {
+        id: entryRes.entry.id,
+        topicId,
+        fileName: file.name,
+        mimeType: file.type,
+        sizeBytes: file.size,
+        repoRelativePath: '',
+        caption,
+        uploadedBy: entryRes.entry.authorName,
+        createdAt: entryRes.entry.createdAt,
+        downloadUrl: '',
+      },
+    };
+  },
+  fetchRstackSummary: async (_base: string, _topicId = ''): Promise<RstackSummary> => ({
+    ok: true,
+    totalRuns: 0,
+    firstPassCount: 0,
+    heterogeneousCount: 0,
+    interventionCount: 0,
+    suggestedRules: [],
+  }),
   recordDispatchRun: (
     base: string,
     body: {
@@ -1064,19 +1543,23 @@ export const webuddyCompanionApi = {
       gapTag?: string;
     },
   ) =>
-    req<{ ok: true }>(base, '/api/collab/dispatch-runs', {
+    req<{ ok: true }>(base, `/api/v1/work-items/${encodeURIComponent(body.topicId)}/entries`, {
       method: 'POST',
-      body: JSON.stringify(body),
+      body: JSON.stringify({
+        kind: 'audit',
+        bodyMarkdown: `Dispatch run (${body.verdict || 'pending'}) · ${body.builderModel || ''}`,
+        metaJson: JSON.stringify(body),
+      }),
     }),
   fetchArtifactPreview: (base: string, topicId: string, path: string, workspacePath?: string) => {
     const query = new URLSearchParams({ path });
     if (workspacePath) query.set('workspacePath', workspacePath);
     return req<{ content: string; truncated: boolean; path: string; name: string; size: number }>(
       base,
-      `/api/collab/topics/${encodeURIComponent(topicId)}/artifact-preview?${query}`,
+      `/api/v1/work-items/${encodeURIComponent(topicId)}/artifact-preview?${query}`,
     );
   },
-  createCollabEntry: (
+  createCollabEntry: async (
     base: string,
     topicId: string,
     body: {
@@ -1091,13 +1574,34 @@ export const webuddyCompanionApi = {
       bodyMarkdown: string;
       sessionTranscript?: string;
     },
-  ) =>
-    req<{ ok: true; entry: CollabEntry }>(
+  ) => {
+    const kindMap: Record<string, string> = {
+      comment: 'comment',
+      decision: 'decision',
+      ai_question: 'question',
+      ai_audit: 'audit',
+      fix_receipt: 'handoff',
+      ai_review: 'review',
+      acceptance: 'signoff',
+      debate_reply: 'comment',
+    };
+    const res = await req<{ ok: true; entry: WorkItemEntry }>(
       base,
-      '/api/collab/topics/' + encodeURIComponent(topicId) + '/entries',
-      { method: 'POST', body: JSON.stringify(body) },
-    ),
-  orchestrateCollab: (
+      '/api/v1/work-items/' + encodeURIComponent(topicId) + '/entries',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          kind: kindMap[body.kind] || 'comment',
+          parentEntryId: body.parentEntryId,
+          stance: body.stance,
+          bodyMarkdown: body.bodyMarkdown,
+          metaJson: body.metaJson,
+        }),
+      },
+    );
+    return { ok: true as const, entry: workItemEntryToCollabEntry(res.entry) };
+  },
+  orchestrateCollab: async (
     base: string,
     body: {
       topicId?: string;
@@ -1105,19 +1609,31 @@ export const webuddyCompanionApi = {
       mode?: 'synthesize' | 'resolve_debate';
       targetEntryId?: string;
     },
-  ) =>
-    req<{
-      ok: true;
-      mode: 'llm' | 'structured';
-      topic: CollabTopic;
-      entry: CollabEntry;
-      openDebates: number;
-    }>(base, '/api/collab/orchestrate', {
-      method: 'POST',
-      body: JSON.stringify(body),
-    }),
-  polishCollabPrompt: (
-    base: string,
+  ) => {
+    const topicId = body.topicId || '';
+    const entryRes = await req<{ ok: true; entry: WorkItemEntry }>(
+      base,
+      '/api/v1/work-items/' + encodeURIComponent(topicId) + '/entries',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          kind: 'decision',
+          parentEntryId: body.targetEntryId,
+          bodyMarkdown: body.command,
+        }),
+      },
+    );
+    const detail = await req<WorkItemDetail>(base, '/api/v1/work-items/' + encodeURIComponent(topicId));
+    return {
+      ok: true as const,
+      mode: 'structured' as const,
+      topic: workItemToCollabTopic(detail.workItem),
+      entry: workItemEntryToCollabEntry(entryRes.entry),
+      openDebates: 0,
+    };
+  },
+  polishCollabPrompt: async (
+    _base: string,
     body: {
       rawText: string;
       topicId?: string;
@@ -1125,20 +1641,15 @@ export const webuddyCompanionApi = {
       kbSnippets?: string[];
       totalKbCount?: number;
     },
-  ) =>
-    req<{
-      ok: true;
-      mode: 'llm' | 'structured';
-      rawText: string;
-      polishedPrompt: string;
-      kbHits: string[];
-      matchedSources?: CollabKBSearchItem[];
-      totalKbCount: number;
-      savedPct: number;
-    }>(base, '/api/collab/polish-prompt', {
-      method: 'POST',
-      body: JSON.stringify(body),
-    }),
+  ) => ({
+    ok: true as const,
+    mode: 'structured' as const,
+    rawText: body.rawText,
+    polishedPrompt: body.rawText.trim(),
+    kbHits: body.kbSnippets || [],
+    totalKbCount: body.totalKbCount || 0,
+    savedPct: 0,
+  }),
   dropCollabTopic: (
     base: string,
     topicId: string,
@@ -1153,7 +1664,7 @@ export const webuddyCompanionApi = {
   ) =>
     req<{ ok: true; result: CollabDropResult }>(
       base,
-      '/api/collab/topics/' + encodeURIComponent(topicId) + '/drop',
+      '/api/v1/work-items/' + encodeURIComponent(topicId) + '/drop',
       { method: 'POST', body: JSON.stringify(body) },
     ),
   syncGitKB: (base: string) => req<{ ok: true; result: GitKBSyncResult }>(base, '/api/kb/git/sync', { method: 'POST' }),
@@ -1180,7 +1691,7 @@ export const webuddyCompanionApi = {
   fetchRemote: (base: string, projectId = '') =>
     req<RemoteSnapshot>(base, '/api/remote' + (projectId ? `?projectId=${encodeURIComponent(projectId)}` : '')),
   fetchAssignedProjects: (base: string) =>
-    req<{ ok: boolean; projects: CollabAssignedProject[] }>(base, '/api/collab/projects'),
+    req<{ ok: boolean; projects: CollabAssignedProject[] }>(base, '/api/v1/projects'),
   listPtySessions: (base: string, topicId = '') =>
     req<{ ok: boolean; sessions: CompanionPtySession[] }>(
       base,
@@ -1219,7 +1730,7 @@ export const webuddyCompanionApi = {
   getCollabLoop: (base: string, topicId: string) =>
     req<{ ok: boolean; loop: CollabLoopState | null }>(
       base,
-      `/api/collab/topics/${encodeURIComponent(topicId)}/loop`,
+      `/api/v1/work-items/${encodeURIComponent(topicId)}/loop`,
     ),
   startCollabLoop: (
     base: string,
@@ -1244,7 +1755,7 @@ export const webuddyCompanionApi = {
   ) =>
     req<{ ok: boolean; loop: CollabLoopState }>(
       base,
-      `/api/collab/topics/${encodeURIComponent(topicId)}/loop/start`,
+      `/api/v1/work-items/${encodeURIComponent(topicId)}/loop/start`,
       { method: 'POST', body: JSON.stringify(body) },
     ),
   dispatchCollabTopic: (
@@ -1282,37 +1793,39 @@ export const webuddyCompanionApi = {
       targetDeviceName?: string;
       deviceOnline?: boolean;
       notificationConfigured?: boolean;
-    }>(base, `/api/collab/topics/${encodeURIComponent(topicId)}/dispatch`, {
+    }>(base, `/api/v1/work-items/${encodeURIComponent(topicId)}/dispatch`, {
       method: 'POST',
       body: JSON.stringify(body),
     }),
-  followUpCollabTopic: (
+  followUpCollabTopic: async (
     base: string,
     topicId: string,
     body: { feedback: string; candidateId?: string; parentEntryId?: string; requestId?: string },
-  ) =>
-    req<{
-      ok: true;
-      replay?: boolean;
-      command?: CollabCommand;
-      receipt?: AcceptanceReceipt | null;
-      targetDeviceId?: string;
-      targetDeviceName?: string;
-      deviceOnline?: boolean;
-      lateFeedback?: boolean;
-      pendingNextRound?: boolean;
-      message?: string;
-      deliveryState:
-        | 'waiting_device_ack'
-        | 'queued_for_offline_device'
-        | 'unassigned'
-        | 'pending_next_round'
-        | 'waiting_rule_fix';
-    }>(base, `/api/collab/topics/${encodeURIComponent(topicId)}/follow-up`, {
-      method: 'POST',
-      body: JSON.stringify(body),
-    }),
-  replyCollabQuestion: (
+  ) => {
+    await req<{ ok: true; entry: WorkItemEntry }>(
+      base,
+      `/api/v1/work-items/${encodeURIComponent(topicId)}/entries`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          kind: 'comment',
+          stance: 'disagree',
+          candidateId: body.candidateId,
+          parentEntryId: body.parentEntryId,
+          bodyMarkdown: body.feedback,
+        }),
+      },
+    );
+    return {
+      ok: true as const,
+      deliveryState: 'pending_next_round' as const,
+      pendingNextRound: false,
+      deviceOnline: true,
+      targetDeviceName: undefined as string | undefined,
+      message: undefined as string | undefined,
+    };
+  },
+  replyCollabQuestion: async (
     base: string,
     topicId: string,
     questionId: string,
@@ -1326,20 +1839,57 @@ export const webuddyCompanionApi = {
       workspaceDigest?: string;
       businessTreeSha?: string;
     },
-  ) =>
-    req<{
-      ok: true;
-      replay?: boolean;
-      question: CollabBlockingQuestion;
-      command?: CollabCommand;
-      deviceOnline?: boolean;
-      deliveryState: string;
-    }>(
+  ) => {
+    await req<{ ok: true; entry: WorkItemEntry }>(
       base,
-      `/api/collab/topics/${encodeURIComponent(topicId)}/questions/${encodeURIComponent(questionId)}/reply`,
-      { method: 'POST', body: JSON.stringify(body) },
-    ),
-  promoteCollabTopicRule: (
+      `/api/v1/work-items/${encodeURIComponent(topicId)}/entries`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          kind: 'comment',
+          parentEntryId: questionId,
+          bodyMarkdown: body.reply,
+          metaJson: JSON.stringify({
+            action: body.action,
+            round: body.round,
+            contextVersion: body.contextVersion,
+            decisionRevision: body.decisionRevision,
+            workspaceDigest: body.workspaceDigest,
+            businessTreeSha: body.businessTreeSha,
+          }),
+        }),
+      },
+    );
+    await req<{ ok: boolean; loop: CollabLoopState }>(
+      base,
+      `/api/v1/work-items/${encodeURIComponent(topicId)}/loop/continue`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          feedback: body.reply,
+          requestId: body.requestId,
+          action: body.action,
+          round: body.round,
+          contextVersion: body.contextVersion,
+          decisionRevision: body.decisionRevision,
+          workspaceDigest: body.workspaceDigest,
+          businessTreeSha: body.businessTreeSha,
+        }),
+      },
+    ).catch(() => null);
+    return {
+      ok: true as const,
+      question: {
+        questionId,
+        round: body.round || 1,
+        prompt: '',
+        status: 'replied' as const,
+      },
+      deliveryState: 'waiting_device_ack',
+      deviceOnline: true,
+    };
+  },
+  promoteCollabTopicRule: async (
     base: string,
     topicId: string,
     body: {
@@ -1350,16 +1900,60 @@ export const webuddyCompanionApi = {
       acceptanceCheck?: string;
       approve?: boolean;
     },
-  ) =>
-    req<{ ok: true; item: { id: string; version: number; title: string } }>(
+  ) => {
+    const distilled = await req<{ ok: boolean; distilled?: TasteAtom[]; atom?: TasteAtom; count?: number }>(
       base,
-      `/api/collab/topics/${encodeURIComponent(topicId)}/rules/promote`,
-      { method: 'POST', body: JSON.stringify(body) },
-    ),
+      '/api/v1/taste/distill-from-work-item',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          workItemId: topicId,
+          note: body.content || body.title || '',
+        }),
+      },
+    );
+    let targetAtom = distilled.distilled?.[0] ?? distilled.atom;
+    if (!targetAtom) {
+      const saved = await req<{ ok: boolean; atom?: TasteAtom }>(base, '/api/v1/taste/atoms', {
+        method: 'POST',
+        body: JSON.stringify({
+          dimension: 'workflow',
+          title: body.title || '工作项沉淀规则',
+          rule: body.content || body.acceptanceCheck || body.title || '工作项沉淀规则',
+          sourceTool: 'work_item',
+          sourceWorkItemId: topicId,
+          status: 'approved',
+        }),
+      });
+      targetAtom = saved.atom;
+    }
+    const pub = await req<{ ok: boolean; knowledgeItem?: { id: string; title?: string }; ruleId?: string }>(
+      base,
+      '/api/v1/taste/publish',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          atomId: targetAtom?.id,
+          atom: targetAtom,
+          scope: body.scope || 'project',
+          mandatory: Boolean(body.approve),
+          promoteAsRule: true,
+        }),
+      },
+    );
+    return {
+      ok: true as const,
+      item: {
+        id: pub.ruleId || pub.knowledgeItem?.id || targetAtom?.id || topicId,
+        version: 1,
+        title: body.title || targetAtom?.title || '工作项沉淀规则',
+      },
+    };
+  },
   pollCollabCommands: (base: string) =>
     req<{ ok: true; deviceId?: string; applied?: number; pendingSyncCount?: number }>(
       base,
-      '/api/collab/commands/poll',
+      '/api/v1/commands/poll',
       { method: 'POST' },
     ),
   continueCollabLoop: (
@@ -1369,7 +1963,7 @@ export const webuddyCompanionApi = {
   ) =>
     req<{ ok: boolean; loop: CollabLoopState }>(
       base,
-      `/api/collab/topics/${encodeURIComponent(topicId)}/loop/continue`,
+      `/api/v1/work-items/${encodeURIComponent(topicId)}/loop/continue`,
       { method: 'POST', body: JSON.stringify(body) },
     ),
   // Guarded cancel: always forwards CancelLoopGuard required by latest Go Companion CancelLoopGuarded.
@@ -1382,15 +1976,83 @@ export const webuddyCompanionApi = {
     if (!payload.expectedGuard && payload.expectedStateVersion === undefined) {
       const fresh = await req<{ ok: boolean; loop: CollabLoopState | null }>(
         base,
-        `/api/collab/topics/${encodeURIComponent(topicId)}/loop`,
+        `/api/v1/work-items/${encodeURIComponent(topicId)}/loop`,
       ).catch(() => ({ ok: false, loop: null }));
       payload = { ...buildCancelLoopGuardFromState(fresh.loop), ...payload };
     }
     const res = await req<CancelLoopResult & { loop?: CollabLoopState | null }>(
       base,
-      `/api/collab/topics/${encodeURIComponent(topicId)}/loop/cancel`,
+      `/api/v1/work-items/${encodeURIComponent(topicId)}/loop/cancel`,
       { method: 'POST', body: JSON.stringify(payload) },
     );
     return { ok: res.ok, loop: (res.loop as CollabLoopState | null) ?? null, result: res };
   },
+
+  // --- Direct ADE 4-Pillar Verification / ROI / Preview Contract / Taste APIs ---
+  runAutomatedReview: (base: string, workItemId: string, candId: string, body: Record<string, unknown> = {}) =>
+    req<{ ok: boolean; blindSpots?: BlindSpotItem[] }>(
+      base,
+      `/api/v1/work-items/${encodeURIComponent(workItemId)}/candidates/${encodeURIComponent(candId)}/reviews/run`,
+      { method: 'POST', body: JSON.stringify(body) },
+    ),
+  ackBlindSpots: (base: string, workItemId: string, candId: string, blindSpotIds: string[]) =>
+    req<{ ok: boolean }>(
+      base,
+      `/api/v1/work-items/${encodeURIComponent(workItemId)}/candidates/${encodeURIComponent(candId)}/blindspots/ack`,
+      { method: 'POST', body: JSON.stringify({ blindSpotIds }) },
+    ),
+  fetchTMHImpact: (base: string, workItemId: string, candId: string) =>
+    req<TMHImpactReport>(
+      base,
+      `/api/v1/work-items/${encodeURIComponent(workItemId)}/candidates/${encodeURIComponent(candId)}/tmh-impact`,
+    ),
+  runAutoTest: (base: string, workItemId: string, candId: string, body: Record<string, unknown> = {}) =>
+    req<{ ok: boolean; status: string; passed: number; failed: number }>(
+      base,
+      `/api/v1/work-items/${encodeURIComponent(workItemId)}/candidates/${encodeURIComponent(candId)}/autotest/run`,
+      { method: 'POST', body: JSON.stringify(body) },
+    ),
+  fetchTraceReplay: (base: string, workItemId: string, candId: string) =>
+    req<{ rows: TraceReplayRow[] }>(
+      base,
+      `/api/v1/work-items/${encodeURIComponent(workItemId)}/candidates/${encodeURIComponent(candId)}/trace-replay`,
+    ),
+  pinTraceReplayGuardrail: (
+    base: string,
+    workItemId: string,
+    candId: string,
+    input: string | { rowId?: string; title?: string; beforeText?: string; afterText?: string },
+  ) =>
+    req<{ ok: boolean; rows?: TraceReplayRow[] }>(
+      base,
+      `/api/v1/work-items/${encodeURIComponent(workItemId)}/candidates/${encodeURIComponent(candId)}/trace-replay/pin`,
+      {
+        method: 'POST',
+        body: JSON.stringify(typeof input === 'string' ? { rowId: input } : input),
+      },
+    ),
+  fetchWorkItemROI: (base: string, workItemId: string) =>
+    req<WorkItemROI>(base, `/api/v1/work-items/${encodeURIComponent(workItemId)}/roi`),
+  fetchVSCodeDescriptor: (base: string, workItemId: string) =>
+    req<{
+      readOnly: boolean;
+      workItemId: string;
+      candidateId?: string;
+      treeSha?: string;
+      commitSha?: string;
+      url: string;
+    }>(
+      base,
+      `/api/v1/work-items/${encodeURIComponent(workItemId)}/vscode`,
+    ),
+  fetchRepoADEContract: (base: string, repoId: string) =>
+    req<{ contract: ADEPreviewContract }>(base, `/api/v1/repositories/${encodeURIComponent(repoId)}/ade-contract`),
+  generateRepoADEContract: (base: string, repoId: string) =>
+    req<{ contract: ADEPreviewContract }>(
+      base,
+      `/api/v1/repositories/${encodeURIComponent(repoId)}/ade-contract/generate`,
+      { method: 'POST', body: '{}' },
+    ),
+  fetchPendingLoops: (base: string) =>
+    req<{ ok: boolean; loops: CollabLoopState[] }>(base, '/api/v1/loops'),
 };

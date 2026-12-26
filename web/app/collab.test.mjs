@@ -52,7 +52,7 @@ function harness(storage = new Map()) {
       }
       const data = JSON.parse(options.body);
       calls.push({path, data});
-      if (options.method === 'PUT') return {...topic, ...data, updatedAt:'v2'};
+      if (options.method === 'PUT' || options.method === 'PATCH') return {...topic, ...data, updatedAt:'v2'};
       if (path.endsWith('/candidates')) return {id:'new', ...data};
       return data;
     },
@@ -120,7 +120,7 @@ test('start saves before handoff and offers a complete clipboard instruction whe
     throw new Error('offline');
   };
   await $('#ctStart').onclick();
-  assert.deepEqual(sent, ['http://127.0.0.1:17390/api/collab/topics/one/drop','codex','latest']);
+  assert.deepEqual(sent, ['http://127.0.0.1:17390/api/v1/work-items/one/drop','codex','latest']);
   assert.match(copied, /latest/);
   context.fetch = async () => ({ok:true, json:async () => ({ok:true})});
   await $('#ctStart').onclick();
@@ -167,7 +167,7 @@ test('accept signs the displayed candidate and resolves without submitting the d
   $('#ctDoc').oninput();
   const button = result.querySelector('[data-accept]');
   await button.onclick({currentTarget:button});
-  assert.equal(calls[0].path, '/api/collab/topics/one/accept');
+  assert.equal(calls[0].path, '/api/v1/work-items/one/accept');
   assert.equal(calls[0].data.candidateId, 'v2');
   assert.equal(calls[0].data.stage, 'business_accepted');
   assert.deepEqual(calls[1].data, {status:'resolved', expectedUpdatedAt:'v1'});
@@ -198,7 +198,7 @@ test('continue editing preserves the comment and retries a linked follow-up with
   assert.equal(JSON.parse(storage.get(storageKey)).followUps.one.text, 'revise');
   context.api = api;
   await form.onsubmit(submit);
-  const fuCalls = calls.filter(c => c.path === '/api/collab/topics/one/follow-up');
+  const fuCalls = calls.filter(c => c.path === '/api/v1/work-items/one/follow-up');
   assert.equal(fuCalls.length, 1);
   assert.equal(fuCalls[0].data.requestId, seenReqIds[0]);
   assert.equal(fuCalls[0].data.candidateId, 'v1');
@@ -252,7 +252,7 @@ test('session-only acceptance binds a receipt to an unverified candidate, and re
     return response;
   };
   await assert.rejects(context.collabAccept(topic, null, {id:'ai', summary:'done'}), /rejected/);
-  assert.equal(calls[0].path, '/api/collab/topics/one/candidates');
+  assert.equal(calls[0].path, '/api/v1/work-items/one/candidates');
   assert.equal(calls[0].data.verificationStatus, 'unverified');
   assert.equal(calls[0].data.supersedePrevious, false);
   assert.equal(calls[1].data.candidateId, 'new');
@@ -264,7 +264,7 @@ test('Astra review posts the local workspace, refreshes cards and handles offlin
   context.afPrompt = async () => '/local/repo';
   const button = $('#ctAstraReview');
   context.fetch = async (url, options) => {
-    assert.equal(url, 'http://127.0.0.1:17390/api/collab/topics/one/astra-review');
+    assert.equal(url, 'http://127.0.0.1:17390/api/v1/work-items/one/astra-review');
     assert.equal(options.method, 'POST');
     assert.deepEqual(JSON.parse(options.body), {workspacePath:'/local/repo', uncommitted:true});
     assert.equal(button.disabled, true);
@@ -282,7 +282,7 @@ test('Astra review posts the local workspace, refreshes cards and handles offlin
   assert.equal(button.disabled, false);
 });
 
-test('continue queues once on shared server, nudges local Companion poll, and newer runs supersede feedback', async () => {
+test('continue queues once on shared server and newer runs supersede feedback', async () => {
   const {context, detail, $, calls, messages} = harness();
   detail.sheet.currentCandidate = {id:'v1'};
   detail.entries.push({stance:'disagree', summary:'继续修改', createdAt:'2026-01-02'});
@@ -304,19 +304,12 @@ test('continue queues once on shared server, nudges local Companion poll, and ne
     }
     return res;
   };
-  const nudges = [];
-  context.fetch = async (url, opts) => {
-    nudges.push({url, method:opts.method});
-    return {ok:true, json:async () => ({ok:true, applied:1})};
-  };
   await form.onsubmit(submit);
-  const fuCalls = calls.filter(c => c.path === '/api/collab/topics/one/follow-up');
+  const fuCalls = calls.filter(c => c.path === '/api/v1/work-items/one/follow-up');
   assert.equal(fuCalls.length, 1);
   assert.equal(fuCalls[0].data.candidateId, 'v1');
   assert.ok(fuCalls[0].data.requestId);
   assert.equal(fuCalls[0].data.feedback, 'revise');
-  assert.equal(nudges.filter(n => n.url.includes('/loop/continue')).length, 0);
-  assert.ok(nudges.some(n => n.url === 'http://127.0.0.1:17390/api/collab/commands/poll'));
   assert.match(messages.at(-1), /等待接收/);
 });
 
@@ -340,10 +333,15 @@ test('server refusal preserves the follow-up draft and never calls local loop/co
   assert.equal(JSON.parse(storage.get(storageKey)).followUps.one.text, 'change');
 });
 
-test('polling reconciles local completion with an earlier dispatch', async () => {
-  const {context, topic, detail} = harness();
-  context.collabMarkRunning(topic, {id:'loop_3',status:'queued'});
-  context.fetch = async () => ({ok:true, json:async () => ({loop:{id:'loop_3',status:'done',updatedAt:'2026-02-02'}})});
-  await context.collabRefreshCards(topic.id);
-  assert.equal(context.collabProgress(detail).status, '结果已到');
+test('collabFetch normalizes /api/v1/work-items response workItem into detail.topic', async () => {
+  const {context} = harness();
+  context.api = async path => {
+    if (path.endsWith('/delivery-sheet')) return {currentCandidate:{id:'c2', versionLabel:'V2', verificationStatus:'passed'}};
+    assert.equal(path, '/api/v1/work-items/wi_norm');
+    return {workItem:{id:'wi_norm', title:'统一工作项', intentMarkdown:'目标文档', status:'reviewing'}, entries:[]};
+  };
+  const fetched = await context.collabFetch('wi_norm');
+  assert.equal(fetched.topic.id, 'wi_norm');
+  assert.equal(fetched.topic.docMarkdown, '目标文档');
+  assert.equal(fetched.sheet.currentCandidate.versionLabel, 'V2');
 });

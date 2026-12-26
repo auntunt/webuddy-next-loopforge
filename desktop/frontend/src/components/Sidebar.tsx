@@ -85,7 +85,7 @@ export function Sidebar(props: SidebarProps) {
     hasTeam: hasTeamSession,
     runnerRunning: Boolean(runner?.running),
   });
-  const displayName = resolveDeskDisplayName({ remoteUser: remote?.user });
+  const displayName = resolveDeskDisplayName({ user: remote?.user });
 
   const openLoopInApp = (lp: PendingCollabLoop) => {
     const resolved = resolveInAppTopicEntry({
@@ -168,35 +168,59 @@ export function Sidebar(props: SidebarProps) {
   }> = [];
 
   if (remote) {
-    remote.reviews.slice(0, 6).forEach(r =>
-      remoteItems.push({
-        key: 'rev:' + r.id,
-        badge: 'CR',
-        title: r.title || r.id,
-        sub: r.verdict || r.status,
-        reviewId: r.id,
-        ticketId: r.issueId || r.id,
-        projectId: r.projectId,
-        repoPath: r.repoPath,
-      }),
-    );
-    remote.issues
-      .filter(i => !['done', 'closed', 'cancelled'].includes(i.status))
-      .slice(0, 6)
-      .forEach(i =>
+    const workItems = remote.workItems || [];
+    if (workItems.length > 0) {
+      workItems
+        .filter(wi => !['completed', 'archived'].includes(wi.status))
+        .slice(0, 6)
+        .forEach(wi =>
+          remoteItems.push({
+            key: 'wi:' + wi.id,
+            badge: wi.key || wi.kind.toUpperCase().slice(0, 3),
+            title: wi.title,
+            sub:
+              wi.status === 'awaiting_review' || wi.status === 'awaiting_signoff'
+                ? '待验收 · 点击查看交付'
+                : wi.status,
+            status: wi.status,
+            collabTopicId: wi.id,
+            isDeliveryOnly: wi.status === 'awaiting_review' || wi.status === 'awaiting_signoff',
+            ticketId: wi.id,
+            projectId: wi.projectId,
+            repositoryId: wi.repositoryId || '',
+          }),
+        );
+    } else {
+      remote.reviews.slice(0, 6).forEach(r =>
         remoteItems.push({
-          key: 'iss:' + i.id,
-          badge: '#' + i.number,
-          title: i.title,
-          sub: i.status === 'in_review' ? '待验收 · 点击查看交付' : i.status,
-          status: i.status,
-          collabTopicId: i.collabTopicId,
-          isDeliveryOnly: i.status === 'in_review',
-          ticketId: i.id,
-          projectId: i.projectId,
-          repositoryId: i.repositoryId || i.repositoryIds?.[0] || '',
+          key: 'rev:' + r.id,
+          badge: 'CR',
+          title: r.title || r.id,
+          sub: r.verdict || r.status,
+          reviewId: r.id,
+          ticketId: r.issueId || r.id,
+          projectId: r.projectId,
+          repoPath: r.repoPath,
         }),
       );
+      remote.issues
+        .filter(i => !['done', 'closed', 'cancelled'].includes(i.status))
+        .slice(0, 6)
+        .forEach(i =>
+          remoteItems.push({
+            key: 'iss:' + i.id,
+            badge: '#' + i.number,
+            title: i.title,
+            sub: i.status === 'in_review' ? '待验收 · 点击查看交付' : i.status,
+            status: i.status,
+            collabTopicId: i.collabTopicId,
+            isDeliveryOnly: i.status === 'in_review',
+            ticketId: i.id,
+            projectId: i.projectId,
+            repositoryId: i.repositoryId || i.repositoryIds?.[0] || '',
+          }),
+        );
+    }
   }
 
   return (

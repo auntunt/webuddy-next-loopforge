@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-// CollabSyncState mirrors GET /api/collab/sync-state from the WeBuddy server.
+// CollabSyncState mirrors lightweight WorkItem sync state computed from GET /api/v1/work-items.
 type CollabSyncState struct {
 	Revision        string `json:"revision"`
 	TopicCount      int    `json:"topicCount"`
@@ -71,7 +71,7 @@ func (s *Service) SyncStatus(ctx context.Context, force bool) SyncStatusSnapshot
 func (s *Service) refreshCollab(ctx context.Context, next *SyncStatusSnapshot) {
 	next.LastPolledAt = time.Now().UTC().Format(time.RFC3339)
 	if client := s.API(); client != nil {
-		st, err := client.CollabSyncState(ctx, "")
+		st, err := client.GetWorkItemSyncState(ctx, "")
 		if err != nil {
 			next.CollabError = err.Error()
 			return

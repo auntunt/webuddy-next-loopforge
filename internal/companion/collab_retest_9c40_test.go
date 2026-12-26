@@ -62,17 +62,22 @@ func TestRetest9c40DeliverableGateAndArtifactUpload(t *testing.T) {
 	baseHead = strings.TrimSpace(baseHead)
 	_ = os.WriteFile(filepath.Join(dir, "result.csv"), []byte("id,name\nA,记录A\n"), 0o600)
 
-	var uploadedSource bool
+	var postedEntry bool
 	var loopEv map[string]any
 	svc, _ := NewService(Config{ServerURL: "http://127.0.0.1:9", APIToken: "tok-test"})
 	svc.API().http.Transport = rtFunc(func(r *http.Request) (*http.Response, error) {
-		if strings.HasSuffix(r.URL.Path, "/sources") {
-			uploadedSource = true
-			return jsonResp(201, `{"id":"cs_art_1","downloadUrl":"/api/collab/topics/t/sources/cs_art_1/raw"}`), nil
-		}
-		if strings.HasSuffix(r.URL.Path, "/loop-events") && r.Body != nil {
-			_ = json.NewDecoder(r.Body).Decode(&loopEv)
-			return jsonResp(200, `{"ok":true}`), nil
+		if strings.HasSuffix(r.URL.Path, "/entries") && r.Body != nil {
+			var entry struct {
+				MetaJSON string `json:"metaJson"`
+			}
+			if json.NewDecoder(r.Body).Decode(&entry) == nil && entry.MetaJSON != "" {
+				var m map[string]any
+				if json.Unmarshal([]byte(entry.MetaJSON), &m) == nil && m["kind"] == "outcome" {
+					postedEntry = true
+					loopEv = m
+				}
+			}
+			return jsonResp(201, `{"ok":true,"entry":{"id":"e_1"}}`), nil
 		}
 		return jsonResp(200, `{"ok":true}`), nil
 	})
@@ -82,8 +87,8 @@ func TestRetest9c40DeliverableGateAndArtifactUpload(t *testing.T) {
 		ExecutionOutput: "已生成 result.csv", DeliveryKind: "artifact",
 	}, []OutcomeFile{{Path: "result.csv", Change: "added", Evidence: "git status"}}, "lease123", baseHead, false)
 
-	if !uploadedSource || loopEv == nil {
-		t.Fatalf("expected artifact upload and loop-event, uploaded=%v ev=%v", uploadedSource, loopEv)
+	if !postedEntry || loopEv == nil {
+		t.Fatalf("expected outcome entry receipt, posted=%v ev=%v", postedEntry, loopEv)
 	}
 	if ref, _ := loopEv["commitOrRef"].(string); ref != "" {
 		t.Fatalf("unchanged baseline HEAD must not be emitted as commitOrRef, got %q", ref)
@@ -96,7 +101,7 @@ func TestRetest9c40DeliverableGateAndArtifactUpload(t *testing.T) {
 		t.Fatalf("expected 1 uploaded artifact, got %d", len(files))
 	}
 	art := files[0].(map[string]any)
-	if art["url"] != "/api/collab/topics/t/sources/cs_art_1/raw" || !strings.Contains(art["preview"].(string), "记录A") {
+	if art["url"] != "/api/v1/work-items/t/artifact-preview?path=result.csv" || !strings.Contains(art["preview"].(string), "记录A") {
 		t.Fatalf("unexpected artifact metadata: %+v", art)
 	}
 }

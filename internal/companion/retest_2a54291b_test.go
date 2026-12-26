@@ -144,9 +144,9 @@ func TestRetest2a54291b_P003_P004_P005_P107_TargetValidationAndSameRepoSwitch(t 
 			_ = json.NewEncoder(w).Encode([]map[string]any{
 				{"id": "repo-p", "projectId": "proj-p", "name": "export-sample", "cloneUrl": serverRepoCloneURL},
 			})
-		case "/api/collab/topics/ct_1":
+		case "/api/v1/work-items/ct_1":
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"topic": map[string]any{
+				"workItem": map[string]any{
 					"id":            "ct_1",
 					"projectId":     "proj-p",
 					"repositoryId":  "repo-p",

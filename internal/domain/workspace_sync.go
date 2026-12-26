@@ -42,6 +42,8 @@ type WorkspaceSessionSync struct {
 	RecentTurns       []WorkspaceSessionTurn `json:"recentTurns,omitempty"`
 	HandoffMarkdown   string                 `json:"handoffMarkdown,omitempty"`
 	KeyWork           bool                   `json:"keyWork"`
+	Visibility        string                 `json:"visibility,omitempty"` // private | project | team
+	CheckpointID      string                 `json:"checkpointId,omitempty"`
 	Status            string                 `json:"status"` // active | paused | handoff | completed
 	SyncedAt          time.Time              `json:"syncedAt"`
 	CreatedAt         time.Time              `json:"createdAt"`

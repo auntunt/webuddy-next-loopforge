@@ -3,6 +3,7 @@ package companion
 import (
 	"context"
 	"crypto/sha1"
+	"errors"
 	"strings"
 	"sync"
 	"time"
@@ -145,10 +146,49 @@ func (s *Service) aggregateKBWithScope(ctx context.Context, pid, q string, local
 		}
 		return items, err
 	})
+	fetch("server_taste", func(ctx context.Context) ([]ContextSnippet, error) {
+		rep, err := client.GetTasteReport(ctx, pid)
+		if err != nil {
+			var he *HTTPStatusError
+			if errors.As(err, &he) && he.StatusCode == 404 {
+				return nil, nil
+			}
+			return nil, err
+		}
+		var items []ContextSnippet
+		for _, a := range rep.Atoms {
+			if a.Status != "approved" && a.Status != "published" {
+				continue
+			}
+			aPID := strings.TrimSpace(a.ProjectID)
+			if aPID != "" && strings.TrimSpace(pid) != "" && aPID != strings.TrimSpace(pid) {
+				continue
+			}
+			if aPID != "" && strings.TrimSpace(pid) == "" {
+				continue
+			}
+			if textmatch.Score(q, a.Title, a.Dimension, a.SourceTool, a.Rule) > 0 {
+				execFlag := true
+				items = append(items, ContextSnippet{
+					ID:              a.ID,
+					Source:          "taste",
+					Category:        a.Dimension,
+					Title:           a.Title,
+					Summary:         firstNonEmptyStr(a.SourceTool, "taste"),
+					Content:         a.Rule,
+					Tags:            []string{a.Dimension, firstNonEmptyStr(a.SourceTool, "taste")},
+					Scope:           "project",
+					SourceProjectID: aPID,
+					Executable:      &execFlag,
+				})
+			}
+		}
+		return items, nil
+	})
 	gitItems, taste, localWarnings := s.localKBPartsForProject(pid, q, false)
 	wg.Wait()
 	// Merge in priority order regardless of network completion order.
-	snippets := mergeKBGroups(gitItems, groups["rules"], groups["project_kb"], groups["shared_kb"], taste)
+	snippets := mergeKBGroups(gitItems, groups["rules"], groups["project_kb"], groups["shared_kb"], groups["server_taste"], taste)
 	return snippets, append(localWarnings, warnings...)
 }
 

@@ -37,9 +37,12 @@ func (u *loopUpstream) RoundTrip(r *http.Request) (*http.Response, error) {
 		if r.URL.Path == "/api/repositories" {
 			w.WriteString(`[]`)
 		} else {
-			w.WriteString(`{"topic":{"id":"t","slug":"demo","projectId":"project","status":"resolved","docMarkdown":"goal"}}`)
+			w.WriteString(`{"workItem":{"id":"t","key":"demo","projectId":"project","status":"completed","intentMarkdown":"goal"}}`)
 		}
 	} else {
+		if strings.HasSuffix(r.URL.Path, "/entries") {
+			w.WriteHeader(http.StatusCreated)
+		}
 		w.WriteString("{}")
 	}
 	return w.Result(), nil
@@ -96,7 +99,7 @@ func loopIdle(t *testing.T, l *CollabLoops, status string) CollabLoopState {
 }
 func loopPost(t *testing.T, h http.Handler, path, body string) CollabLoopState {
 	t.Helper()
-	req := httptest.NewRequest("POST", "/api/collab/topics/t/"+path, strings.NewReader(body))
+	req := httptest.NewRequest("POST", "/api/v1/work-items/t/"+path, strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, req)
@@ -117,7 +120,7 @@ func TestCollabLoopDone(t *testing.T) {
 		t.Fatal(got, err)
 	}
 	end := loopIdle(t, l, "done")
-	if end.Attempt != 1 || end.LastEvidence != "passed" || end.LeaseID != "" || !strings.Contains(u.log(), "/rstack-dispatch") || !strings.Contains(u.log(), "验证通过") {
+	if end.Attempt != 1 || end.LastEvidence != "passed" || end.LeaseID != "" || !strings.Contains(u.log(), "POST /api/v1/work-items/t/entries") || !strings.Contains(u.log(), "验证通过") {
 		t.Fatal(end, u.log())
 	}
 }
@@ -217,7 +220,7 @@ func TestCollabLoopContinue(t *testing.T) {
 			}
 			end := loopIdle(t, l, "done")
 			log := u.log()
-			if count.Load() != 2 || len(end.PendingFeedback) != 0 || strings.Count(log, "继续修改") != 1 || !strings.Contains(log, `"stage":"returned"`) || !strings.Contains(log, `"status":"active"`) {
+			if count.Load() != 2 || len(end.PendingFeedback) != 0 || !strings.Contains(log, `"stance":"disagree"`) || !strings.Contains(log, `PATCH /api/v1/work-items/t`) {
 				t.Fatal(end, log)
 			}
 		})
@@ -418,13 +421,13 @@ func TestCollabLoopGetAndMissingWorkspace(t *testing.T) {
 	l, _, _ := loopFixture(t)
 	h := NewServer(l.svc)
 	w := httptest.NewRecorder()
-	h.ServeHTTP(w, httptest.NewRequest("GET", "/api/collab/topics/t/loop", nil))
+	h.ServeHTTP(w, httptest.NewRequest("GET", "/api/v1/work-items/t/loop", nil))
 	if w.Code != 200 || !strings.Contains(w.Body.String(), `"loop":null`) {
 		t.Fatal(w.Body.String())
 	}
 	l.svc.cfg.RepoPaths = nil
 	w = httptest.NewRecorder()
-	h.ServeHTTP(w, httptest.NewRequest("POST", "/api/collab/topics/t/drop", strings.NewReader(`{"wake":true}`)))
+	h.ServeHTTP(w, httptest.NewRequest("POST", "/api/v1/work-items/t/drop", strings.NewReader(`{"wake":true}`)))
 	if w.Code != 400 || !strings.Contains(w.Body.String(), "缺少本机工作区路径") {
 		t.Fatal(w.Code, w.Body.String())
 	}

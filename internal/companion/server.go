@@ -1,13 +1,11 @@
 package companion
 
 import (
-	"agentflow/internal/domain"
 	"context"
 	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -43,8 +41,37 @@ func NewServer(svc *Service) http.Handler {
 	}
 
 	r.GET("/", func(c *gin.Context) {
+		if uiDir := strings.TrimSpace(os.Getenv("WEBUDDY_COMPANION_UI_DIR")); uiDir != "" {
+			idx := filepath.Join(uiDir, "index.html")
+			if raw, err := os.ReadFile(idx); err == nil {
+				c.Data(http.StatusOK, "text/html; charset=utf-8", raw)
+				return
+			}
+		}
 		c.Data(http.StatusOK, "text/html; charset=utf-8", controlDeckHTML)
 	})
+	r.GET("/control-deck", func(c *gin.Context) {
+		c.Data(http.StatusOK, "text/html; charset=utf-8", controlDeckHTML)
+	})
+	if uiDir := strings.TrimSpace(os.Getenv("WEBUDDY_COMPANION_UI_DIR")); uiDir != "" {
+		assetsDir := filepath.Join(uiDir, "assets")
+		if fi, err := os.Stat(assetsDir); err == nil && fi.IsDir() {
+			r.Static("/assets", assetsDir)
+		}
+		r.NoRoute(func(c *gin.Context) {
+			if strings.HasPrefix(c.Request.URL.Path, "/api/") || strings.HasPrefix(c.Request.URL.Path, "/ws/") {
+				c.JSON(http.StatusNotFound, gin.H{"error": "not found"})
+				return
+			}
+			clean := filepath.Clean("/" + c.Request.URL.Path)
+			candidate := filepath.Join(uiDir, strings.TrimPrefix(clean, "/"))
+			if fi, err := os.Stat(candidate); err == nil && !fi.IsDir() {
+				c.File(candidate)
+				return
+			}
+			c.JSON(http.StatusNotFound, gin.H{"error": "not found"})
+		})
+	}
 
 	r.GET("/vendor/xterm.js", func(c *gin.Context) {
 		c.Data(http.StatusOK, "application/javascript; charset=utf-8", xtermJS)
@@ -54,6 +81,71 @@ func NewServer(svc *Service) http.Handler {
 		c.Data(http.StatusOK, "text/css; charset=utf-8", xtermCSS)
 	})
 
+	r.GET("/api/cloud-hub/status", func(c *gin.Context) {
+		devID, devName := svc.DeviceIdentity()
+		cfg := svc.Config()
+		out := gin.H{
+			"ok":         true,
+			"deviceId":   devID,
+			"deviceName": devName,
+			"serverUrl":  cfg.ServerURL,
+			"connected":  false,
+		}
+		if client := svc.API(); client != nil && svc.canContactCollabServer() {
+			if ov, err := client.FetchHubOverview(c.Request.Context()); err == nil {
+				out["connected"] = true
+				out["overview"] = ov
+			} else {
+				out["error"] = err.Error()
+			}
+			if rk, err := client.FetchHubRuntimeKeys(c.Request.Context(), devID); err == nil {
+				// Return strictly masked summaries to local browser/UI callers.
+				maskList := func(raw any) []gin.H {
+					arr, ok := raw.([]any)
+					if !ok {
+						return []gin.H{}
+					}
+					res := make([]gin.H, 0, len(arr))
+					for _, item := range arr {
+						if m, ok := item.(map[string]any); ok {
+							res = append(res, gin.H{
+								"keyId":           m["keyId"],
+								"label":           m["label"],
+								"provider":        m["provider"],
+								"envVarName":      m["envVarName"],
+								"maskedPreview":   m["maskedPreview"],
+								"ownerName":       m["ownerName"],
+								"allowedModels":   m["allowedModels"],
+								"dailyTokenLimit": m["dailyTokenLimit"],
+								"usedTokensToday": m["usedTokensToday"],
+								"borrowMode":      m["borrowMode"],
+							})
+						}
+					}
+					return res
+				}
+				out["personalKeys"] = maskList(rk["personalKeys"])
+				out["sharedKeys"] = maskList(rk["sharedKeys"])
+			}
+		}
+		c.JSON(http.StatusOK, out)
+	})
+	r.POST("/api/cloud-hub/usage", func(c *gin.Context) {
+		var body struct {
+			Events []map[string]any `json:"events"`
+		}
+		if err := c.ShouldBindJSON(&body); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		devID, devName := svc.DeviceIdentity()
+		res, err := svc.API().ReportHubTokenUsage(c.Request.Context(), devID, devName, body.Events)
+		if err != nil {
+			writeProxyError(c, err)
+			return
+		}
+		c.JSON(http.StatusOK, res)
+	})
 	r.GET("/api/sync/status", func(c *gin.Context) {
 		force := c.Query("force") == "1" || c.Query("force") == "true"
 		c.JSON(http.StatusOK, gin.H{"ok": true, "sync": svc.SyncStatus(c.Request.Context(), force)})
@@ -108,503 +200,8 @@ func NewServer(svc *Service) http.Handler {
 		}
 		c.JSON(http.StatusOK, gin.H{"ok": true, "queued": queued})
 	})
-	r.GET("/api/collab/projects", svc.listAssignedProjects)
-	r.GET("/api/collab/projects/:id/members", func(c *gin.Context) {
-		out, err := svc.API().ListProjectMembers(c.Request.Context(), c.Param("id"))
-		if err != nil {
-			writeProxyError(c, err)
-			return
-		}
-		c.JSON(http.StatusOK, out)
-	})
-	r.POST("/api/collab/work-requests", func(c *gin.Context) {
-		var body map[string]any
-		if err := c.ShouldBindJSON(&body); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-			return
-		}
-		out, err := svc.API().CreateCollabWorkRequest(c.Request.Context(), body)
-		if err != nil {
-			writeProxyError(c, err)
-			return
-		}
-		c.JSON(http.StatusCreated, out)
-	})
-	r.GET("/api/webuddy/events", func(c *gin.Context) {
-		resp, err := svc.API().StreamWebuddyEvents(c.Request.Context())
-		if err != nil {
-			writeProxyError(c, err)
-			return
-		}
-		defer resp.Body.Close()
-		c.Header("Content-Type", "text/event-stream; charset=utf-8")
-		c.Header("Cache-Control", "no-cache, no-transform")
-		c.Header("Connection", "keep-alive")
-		c.Header("X-Accel-Buffering", "no")
-		c.Status(http.StatusOK)
-		flusher, canFlush := c.Writer.(http.Flusher)
-		if canFlush {
-			flusher.Flush()
-		}
-		buf := make([]byte, 4096)
-		for {
-			n, rErr := resp.Body.Read(buf)
-			if n > 0 {
-				if _, wErr := c.Writer.Write(buf[:n]); wErr != nil {
-					return
-				}
-				if canFlush {
-					flusher.Flush()
-				}
-			}
-			if rErr != nil {
-				return
-			}
-		}
-	})
-	r.GET("/api/collab/topics", func(c *gin.Context) {
-		out, err := svc.API().ListCollabTopics(c.Request.Context(), c.Query("projectId"))
-		if err != nil {
-			writeProxyError(c, err)
-			return
-		}
-		if out == nil {
-			out = []domain.CollabTopic{}
-		}
-		c.JSON(http.StatusOK, gin.H{"ok": true, "topics": out})
-	})
-	r.POST("/api/collab/topics", func(c *gin.Context) {
-		var body map[string]any
-		if err := c.ShouldBindJSON(&body); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-			return
-		}
-		out, err := svc.API().CreateCollabTopic(c.Request.Context(), body)
-		if err != nil {
-			writeProxyError(c, err)
-			return
-		}
-		c.JSON(http.StatusCreated, gin.H{"ok": true, "topic": out})
-	})
-	r.PUT("/api/collab/topics/:id", func(c *gin.Context) {
-		var body map[string]any
-		if err := c.ShouldBindJSON(&body); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-			return
-		}
-		out, err := svc.API().UpdateCollabTopic(c.Request.Context(), c.Param("id"), body)
-		if err != nil {
-			writeProxyError(c, err)
-			return
-		}
-		c.JSON(http.StatusOK, gin.H{"ok": true, "topic": out})
-	})
-	r.DELETE("/api/collab/topics/:id", func(c *gin.Context) {
-		if err := svc.API().DeleteCollabTopic(c.Request.Context(), c.Param("id")); err != nil {
-			writeProxyError(c, err)
-			return
-		}
-		c.JSON(http.StatusOK, gin.H{"ok": true})
-	})
-	r.POST("/api/collab/topics/:id/sources", func(c *gin.Context) {
-		ct := c.GetHeader("Content-Type")
-		if strings.HasPrefix(strings.ToLower(ct), "multipart/form-data") {
-			out, err := svc.API().ProxyCollabMultipartUpload(c.Request.Context(), c.Param("id"), ct, c.Request.Body)
-			if err != nil {
-				writeProxyError(c, err)
-				return
-			}
-			c.JSON(http.StatusCreated, gin.H{"ok": true, "source": out})
-			return
-		}
-		var body map[string]any
-		if err := c.ShouldBindJSON(&body); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-			return
-		}
-		out, err := svc.API().UploadCollabSourceJSON(c.Request.Context(), c.Param("id"), body)
-		if err != nil {
-			writeProxyError(c, err)
-			return
-		}
-		c.JSON(http.StatusCreated, gin.H{"ok": true, "source": out})
-	})
-	r.GET("/api/collab/topics/:id/sources/:sourceId/raw", func(c *gin.Context) {
-		resp, err := svc.API().StreamCollabSourceRaw(c.Request.Context(), c.Param("id"), c.Param("sourceId"), c.GetHeader("Range"))
-		if err != nil {
-			writeProxyError(c, err)
-			return
-		}
-		defer resp.Body.Close()
-		for _, hdr := range []string{"Content-Type", "Content-Length", "Content-Range", "Accept-Ranges", "Content-Disposition", "Last-Modified", "ETag"} {
-			if v := resp.Header.Get(hdr); v != "" {
-				c.Header(hdr, v)
-			}
-		}
-		c.Status(resp.StatusCode)
-		_, _ = io.Copy(c.Writer, resp.Body)
-	})
-	r.GET("/api/collab/topics/:id/artifact-preview", svc.artifactPreview)
-	r.GET("/api/collab/topics/:id/delivery-sheet", func(c *gin.Context) {
-		out, err := svc.API().GetCollabDeliverySheet(c.Request.Context(), c.Param("id"))
-		if err != nil {
-			writeProxyError(c, err)
-			return
-		}
-		c.JSON(http.StatusOK, out)
-	})
-	r.POST("/api/collab/topics/:id/candidates", func(c *gin.Context) {
-		var body map[string]any
-		if err := c.ShouldBindJSON(&body); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-			return
-		}
-		out, err := svc.API().CreateCollabDeliveryCandidate(c.Request.Context(), c.Param("id"), body)
-		if err != nil {
-			writeProxyError(c, err)
-			return
-		}
-		c.JSON(http.StatusCreated, out)
-	})
-	svc.registerTakeoverPreviewProxyRoutes(r)
-	r.POST("/api/collab/topics/:id/accept", func(c *gin.Context) {
-		var body map[string]any
-		if err := c.ShouldBindJSON(&body); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-			return
-		}
-		out, err := svc.API().RecordCollabAcceptance(c.Request.Context(), c.Param("id"), body)
-		if err != nil {
-			writeProxyError(c, err)
-			return
-		}
-		c.JSON(http.StatusCreated, out)
-	})
-	r.POST("/api/collab/topics/:id/reviews", func(c *gin.Context) {
-		var body map[string]any
-		if err := c.ShouldBindJSON(&body); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-			return
-		}
-		out, err := svc.API().RecordCollabReview(c.Request.Context(), c.Param("id"), body)
-		if err != nil {
-			writeProxyError(c, err)
-			return
-		}
-		c.JSON(http.StatusCreated, out)
-	})
-	r.POST("/api/collab/topics/:id/request-takeover", func(c *gin.Context) {
-		var body map[string]any
-		if err := c.ShouldBindJSON(&body); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-			return
-		}
-		out, err := svc.API().RequestCollabTakeover(c.Request.Context(), c.Param("id"), body)
-		if err != nil {
-			writeProxyError(c, err)
-			return
-		}
-		c.JSON(http.StatusOK, out)
-	})
-	r.POST("/api/collab/topics/:id/accept-takeover", func(c *gin.Context) {
-		var body map[string]any
-		if err := c.ShouldBindJSON(&body); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-			return
-		}
-		out, err := svc.API().AcceptCollabTakeover(c.Request.Context(), c.Param("id"), body)
-		if err != nil {
-			writeProxyError(c, err)
-			return
-		}
-		go svc.PollCollabCommands(context.Background())
-		c.JSON(http.StatusOK, out)
-	})
-	r.POST("/api/collab/topics/:id/entries", func(c *gin.Context) {
-		var req domain.CollabEntry
-		if err := c.ShouldBindJSON(&req); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-			return
-		}
-		out, err := svc.API().CreateCollabEntry(c.Request.Context(), c.Param("id"), req)
-		if err != nil {
-			writeProxyError(c, err)
-			return
-		}
-		c.JSON(http.StatusCreated, gin.H{"ok": true, "entry": out})
-	})
-	r.PATCH("/api/collab/topics/:id/entries/:entryId", func(c *gin.Context) {
-		var body map[string]any
-		if err := c.ShouldBindJSON(&body); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-			return
-		}
-		out, err := svc.API().PatchCollabEntry(c.Request.Context(), c.Param("id"), c.Param("entryId"), body)
-		if err != nil {
-			writeProxyError(c, err)
-			return
-		}
-		c.JSON(http.StatusOK, gin.H{"ok": true, "entry": out})
-	})
-	r.POST("/api/collab/orchestrate", func(c *gin.Context) {
-		var body map[string]any
-		if err := c.ShouldBindJSON(&body); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-			return
-		}
-		out, err := svc.API().OrchestrateCollab(c.Request.Context(), body)
-		if err != nil {
-			writeProxyError(c, err)
-			return
-		}
-		c.JSON(http.StatusOK, out)
-	})
-	r.POST("/api/collab/polish-prompt", func(c *gin.Context) {
-		var body map[string]any
-		if err := c.ShouldBindJSON(&body); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-			return
-		}
-		out, err := svc.API().PolishCollabPrompt(c.Request.Context(), body)
-		if err != nil {
-			writeProxyError(c, err)
-			return
-		}
-		c.JSON(http.StatusOK, out)
-	})
-	r.GET("/api/collab/devices", func(c *gin.Context) {
-		out, err := svc.API().GetCollabDevices(c.Request.Context())
-		if err != nil {
-			writeProxyError(c, err)
-			return
-		}
-		c.JSON(http.StatusOK, out)
-	})
-	r.POST("/api/collab/kb/search", func(c *gin.Context) {
-		var body map[string]any
-		if err := c.ShouldBindJSON(&body); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-			return
-		}
-		out, err := svc.API().SearchCollabKB(c.Request.Context(), body)
-		if err != nil {
-			writeProxyError(c, err)
-			return
-		}
-		c.JSON(http.StatusOK, out)
-	})
-	r.GET("/api/collab/kb/document", func(c *gin.Context) {
-		out, err := svc.API().GetCollabKBDocument(c.Request.Context(), c.Query("source"), c.Query("path"), c.Query("projectId"))
-		if err != nil {
-			writeProxyError(c, err)
-			return
-		}
-		c.JSON(http.StatusOK, out)
-	})
-	r.GET("/api/collab/rstack-summary", func(c *gin.Context) {
-		out, err := svc.API().GetCollabRstackSummary(c.Request.Context(), c.Query("topicId"))
-		if err != nil {
-			writeProxyError(c, err)
-			return
-		}
-		c.JSON(http.StatusOK, out)
-	})
-	r.POST("/api/collab/dispatch-runs", func(c *gin.Context) {
-		var body map[string]any
-		if err := c.ShouldBindJSON(&body); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-			return
-		}
-		out, err := svc.API().RecordCollabDispatchRun(c.Request.Context(), body)
-		if err != nil {
-			writeProxyError(c, err)
-			return
-		}
-		c.JSON(http.StatusCreated, out)
-	})
-	r.GET("/api/collab/topics/:id", func(c *gin.Context) {
-		out, err := svc.API().ProxyCollabGet(c.Request.Context(), collabAPIPath(c.Param("id")))
-		if err != nil {
-			writeProxyError(c, err)
-			return
-		}
-		if out == nil {
-			out = map[string]any{}
-		}
-		if out["sources"] == nil {
-			out["sources"] = []any{}
-		}
-		if out["entries"] == nil {
-			out["entries"] = []any{}
-		}
-		out["ok"] = true
-		c.JSON(http.StatusOK, out)
-	})
-	proxyCollabPost := func(pathFn func(*gin.Context) string) gin.HandlerFunc {
-		return func(c *gin.Context) {
-			var body map[string]any
-			if c.Request.ContentLength != 0 {
-				if err := c.ShouldBindJSON(&body); err != nil {
-					c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-					return
-				}
-			}
-			if body == nil {
-				body = map[string]any{}
-			}
-			out, err := svc.API().ProxyCollabPost(c.Request.Context(), pathFn(c), body)
-			if err != nil {
-				writeProxyError(c, err)
-				return
-			}
-			targetPath := pathFn(c)
-			if strings.HasSuffix(targetPath, "/dispatch") || strings.HasSuffix(targetPath, "/follow-up") || strings.HasSuffix(targetPath, "/reply") {
-				go svc.PollCollabCommands(context.Background())
-			}
-			c.JSON(http.StatusOK, out)
-		}
-	}
-	r.GET("/api/collab/inbox", func(c *gin.Context) {
-		path := "/api/collab/inbox"
-		if pid := strings.TrimSpace(c.Query("projectId")); pid != "" {
-			path += "?projectId=" + url.QueryEscape(pid)
-		}
-		out, err := svc.API().ProxyCollabGet(c.Request.Context(), path)
-		if err != nil {
-			writeProxyError(c, err)
-			return
-		}
-		c.JSON(http.StatusOK, out)
-	})
-	r.GET("/api/collab/topics/:id/rules", func(c *gin.Context) {
-		path := collabAPIPath(c.Param("id")) + "/rules"
-		if q := strings.TrimSpace(c.Query("q")); q != "" {
-			path += "?q=" + url.QueryEscape(q)
-		}
-		out, err := svc.API().ProxyCollabGet(c.Request.Context(), path)
-		if err != nil {
-			writeProxyError(c, err)
-			return
-		}
-		c.JSON(http.StatusOK, out)
-	})
-	r.POST("/api/collab/topics/:id/freeze-context", proxyCollabPost(func(c *gin.Context) string { return collabAPIPath(c.Param("id")) + "/freeze-context" }))
-	r.POST("/api/collab/topics/:id/dispatch", proxyCollabPost(func(c *gin.Context) string { return collabAPIPath(c.Param("id")) + "/dispatch" }))
-	r.POST("/api/collab/topics/:id/follow-up", proxyCollabPost(func(c *gin.Context) string { return collabAPIPath(c.Param("id")) + "/follow-up" }))
-	r.POST("/api/collab/topics/:id/handoff", proxyCollabPost(func(c *gin.Context) string { return collabAPIPath(c.Param("id")) + "/handoff" }))
-	r.POST("/api/collab/topics/:id/questions/:questionId/reply", proxyCollabPost(func(c *gin.Context) string {
-		return collabAPIPath(c.Param("id")) + "/questions/" + url.PathEscape(c.Param("questionId")) + "/reply"
-	}))
-	r.POST("/api/collab/topics/:id/rules/promote", proxyCollabPost(func(c *gin.Context) string { return collabAPIPath(c.Param("id")) + "/rules/promote" }))
-	r.POST("/api/collab/topics/:id/astra-review", svc.astraReview)
-	r.POST("/api/collab/topics/:id/astra-queue", svc.astraQueue)
-	svc.registerLoopRoutes(r)
-	r.POST("/api/collab/topics/:id/drop", func(c *gin.Context) {
-		var body struct {
-			EntryID string `json:"entryId"`
-			loopRequest
-			TargetDeviceID string `json:"targetDeviceId"`
-			Wake           bool   `json:"wake"`
-			SyncDoc        *bool  `json:"syncDoc"`
-			SyncSources    *bool  `json:"syncSources"`
-		}
-		if err := c.ShouldBindJSON(&body); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-			return
-		}
-		if wantDev := strings.TrimSpace(body.TargetDeviceID); wantDev != "" {
-			if devID, _ := svc.DeviceIdentity(); devID != "" && devID != wantDev {
-				c.JSON(http.StatusConflict, gin.H{"error": "该任务已分配给其他执行设备", "code": "wrong_device"})
-				return
-			}
-		}
-		s, err := svc.resolveLoop(c.Request.Context(), c.Param("id"), body.loopRequest)
-		if err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-			return
-		}
-		syncDoc, syncSources := true, true
-		if body.SyncDoc != nil {
-			syncDoc = *body.SyncDoc
-		}
-		if body.SyncSources != nil {
-			syncSources = *body.SyncSources
-		}
-		out, err := svc.DropCollabTopic(c.Request.Context(), CollabDropRequest{
-			TopicID:                c.Param("id"),
-			EntryID:                body.EntryID,
-			WorkspacePath:          s.WorkspacePath,
-			SyncDoc:                syncDoc,
-			SyncSources:            syncSources,
-			ExpectedUpdatedAt:      body.ExpectedUpdatedAt,
-			ExpectedContextVersion: body.ExpectedContextVersion,
-		})
-		if err != nil {
-			var upstream *HTTPStatusError
-			if errors.Is(err, errCollabTopicConflict) {
-				c.JSON(http.StatusConflict, gin.H{"error": err.Error(), "code": "topic_conflict"})
-			} else if errors.As(err, &upstream) {
-				writeProxyError(c, err)
-			} else {
-				c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-			}
-			return
-		}
-		if body.Wake {
-			if s.GoalPrompt == "" {
-				s.GoalPrompt = out.PromptText
-			}
-			loop, err := svc.Loops.StartLoop(s)
-			if err != nil {
-				c.JSON(400, gin.H{"error": err.Error()})
-				return
-			}
-			if body.CommandID != "" && loop.active() {
-				devID, _ := svc.DeviceIdentity()
-				go svc.enqueueCommandAck(context.Background(), domain.CollabCommand{ID: body.CommandID, TopicID: c.Param("id"), Kind: "start"}, devID, "applied", "", "", loop)
-			}
-			c.JSON(200, gin.H{"ok": true, "result": out, "woke": loop.active(), "loop": loop})
-			return
-		}
-		c.JSON(http.StatusOK, gin.H{"ok": true, "result": out})
-	})
-	r.POST("/api/collab/topics/:id/receipt", func(c *gin.Context) {
-		var req CollabFixReceiptRequest
-		if err := c.ShouldBindJSON(&req); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-			return
-		}
-		req.TopicID = c.Param("id")
-		if _, err := collabWorkspace(req.WorkspacePath); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-			return
-		}
-		out, err := svc.PostCollabFixReceipt(c.Request.Context(), req)
-		if err != nil {
-			var upstream *HTTPStatusError
-			if errors.As(err, &upstream) {
-				writeProxyError(c, err)
-			} else {
-				c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-			}
-			return
-		}
-		c.JSON(http.StatusCreated, gin.H{"ok": true, "entry": out})
-	})
-	r.POST("/api/collab/topics/:id/promote-rule", func(c *gin.Context) {
-		var req CollabPromoteRuleRequest
-		if err := c.ShouldBindJSON(&req); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-			return
-		}
-		req.TopicID = c.Param("id")
-		out, err := svc.PromoteCollabRule(c.Request.Context(), req)
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-			return
-		}
-		c.JSON(http.StatusOK, gin.H{"ok": true, "result": out})
-	})
+	svc.registerWorkItemProxyRoutes(r)
+	svc.registerFoolproofCollabRoutes(r)
 	r.GET("/api/health", func(c *gin.Context) {
 		devID, devName := svc.DeviceIdentity()
 		pending := 0
@@ -1178,10 +775,35 @@ func NewServer(svc *Service) http.Handler {
 		var contextWarning string
 		contextSkipped := false
 		if strings.TrimSpace(body.Prompt) == "" && tool != "shell" {
-			for _, name := range []string{".webuddy/collab-drop.md", ".webuddy/task.md", ".webuddy/context.md", ".webuddy-handoff.md"} {
+			// Zero-touch auto-apply only for fresh worktrees or already auto-managed context files
+			// so legacy manually materialized context.md keeps its strict stale-gate behavior.
+			if wtProjectID != "" {
+				ctxDir := filepath.Join(wtPath, contextDirName)
+				_, ctxStatErr := os.Stat(filepath.Join(ctxDir, contextFileName))
+				prevMeta, metaOK := readContextMetaWithFound(ctxDir)
+				if os.IsNotExist(ctxStatErr) || (metaOK && prevMeta.AutoManaged) {
+					if autoSt, aErr := AutoApplyEffectiveKnowledge(c.Request.Context(), svc, wtPath, wtProjectID); aErr != nil {
+						contextWarning = "自动同步项目规范失败：" + aErr.Error()
+					} else if autoSt != nil && (autoSt.Status == "warning" || autoSt.NeedsDiffConfirm) && autoSt.MandatoryWarning != "" {
+						contextWarning = autoSt.MandatoryWarning
+					}
+				}
+			}
+			for _, name := range []string{".webuddy/checkpoint-handoff.md", ".webuddy/drop-active.md", ".webuddy/collab-drop.md", ".webuddy/task.md", ".webuddy/context.md", ".webuddy-handoff.md"} {
 				full := filepath.Join(wtPath, name)
 				if info, err := os.Lstat(full); err == nil && info.Mode().IsRegular() {
-					if name == ".webuddy/context.md" {
+					if name == ".webuddy/checkpoint-handoff.md" {
+						// Still verify context.md health so stale/unreachable mandatory rules are surfaced honestly.
+						if _, cErr := os.Stat(filepath.Join(wtPath, ".webuddy", "context.md")); cErr == nil {
+							if st, warn := EvaluateWorktreeContextForLaunch(c.Request.Context(), svc, wtPath, wtProjectID); st != nil {
+								contextStale = st
+								if !st.SafeToAutoReference {
+									contextWarning = warn
+									contextSkipped = true
+								}
+							}
+						}
+					} else if name == ".webuddy/context.md" {
 						st, warn := EvaluateWorktreeContextForLaunch(c.Request.Context(), svc, wtPath, wtProjectID)
 						if st != nil {
 							contextStale = st
@@ -1691,86 +1313,9 @@ func NewServer(svc *Service) http.Handler {
 		c.JSON(http.StatusOK, gin.H{"ok": true, "result": res})
 	})
 
-	r.GET("/api/distill/report", func(c *gin.Context) {
-		summary := HarvestLocalSessions(nil)
-		saved, _ := LoadTasteStore()
-		var remoteKB []SharedKBItem
-		if items, err := svc.API().ListSharedKB(c.Request.Context(), "", ""); err == nil {
-			remoteKB = items
-		}
-		rep := AnalyzeDistillation(summary, remoteKB, saved)
-		c.JSON(http.StatusOK, gin.H{
-			"ok":       true,
-			"report":   rep,
-			"sessions": summary.Sessions,
-			"warnings": summary.Warnings,
-		})
-	})
-
-	r.POST("/api/distill/atoms", func(c *gin.Context) {
-		var atom TasteAtom
-		if err := c.ShouldBindJSON(&atom); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-			return
-		}
-		saved, err := UpsertTasteAtom(atom)
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-			return
-		}
-		c.JSON(http.StatusOK, gin.H{"ok": true, "atom": saved})
-	})
-
-	r.POST("/api/distill/publish", func(c *gin.Context) {
-		var body struct {
-			Atom      TasteAtom `json:"atom"`
-			ProjectID string    `json:"projectId"`
-		}
-		if err := c.ShouldBindJSON(&body); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-			return
-		}
-		if strings.TrimSpace(body.Atom.Rule) == "" {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "atom.rule is required"})
-			return
-		}
-		svc.publishMu.Lock()
-		defer svc.publishMu.Unlock()
-		ensureAtomIdentity(&body.Atom)
-		atoms, err := LoadTasteStore()
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-			return
-		}
-		for _, a := range atoms {
-			if a.ID == body.Atom.ID && a.Status == "published" && a.SharedKBID != "" {
-				c.JSON(http.StatusOK, gin.H{"ok": true, "atom": a, "remote": gin.H{"deduplicated": true, "item": gin.H{"id": a.SharedKBID}}})
-				return
-			}
-		}
-		resp, err := svc.API().PublishSharedKB(c.Request.Context(), PublishSharedKBRequest{
-			Title:           firstNonEmptyStr(body.Atom.Title, truncateRunes(body.Atom.Rule, 36)),
-			Summary:         fmt.Sprintf("由 Webuddy Companion 从 %s 会话蒸馏 (%s)", firstNonEmptyStr(body.Atom.SourceTool, "local"), body.Atom.Dimension),
-			Content:         body.Atom.Rule,
-			SourceType:      "experience",
-			SourceProjectID: body.ProjectID,
-			Tags:            []string{"taste", body.Atom.Dimension, firstNonEmptyStr(body.Atom.SourceTool, "local")},
-		})
-		if err != nil {
-			writeProxyError(c, err)
-			return
-		}
-		body.Atom.Status = "published"
-		if item, ok := resp["item"].(map[string]any); ok {
-			body.Atom.SharedKBID = strField(item, "id")
-		}
-		saved, sErr := UpsertTasteAtom(body.Atom)
-		if sErr != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": sErr.Error()})
-			return
-		}
-		c.JSON(http.StatusOK, gin.H{"ok": true, "atom": saved, "remote": resp})
-	})
+	r.GET("/api/distill/report", svc.handleTasteReport)
+	r.POST("/api/distill/atoms", svc.handleTasteUpsertAtoms)
+	r.POST("/api/distill/publish", svc.handleTastePublish)
 
 	r.POST("/api/install-protocol", func(c *gin.Context) {
 		var body struct {

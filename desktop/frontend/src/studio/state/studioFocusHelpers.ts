@@ -283,7 +283,7 @@ export async function fetchCandidatePRStatus(
 ): Promise<CandidatePRProgressStatus | null> {
   const cleanBase = apiBase.replace(/\/+$/, '');
   if (!cleanBase || !topicId || !candidateId) return null;
-  const url = `${cleanBase}/api/collab/topics/${encodeURIComponent(topicId)}/candidates/${encodeURIComponent(candidateId)}/pr-status`;
+  const url = `${cleanBase}/api/v1/work-items/${encodeURIComponent(topicId)}/candidates/${encodeURIComponent(candidateId)}/pr-status`;
   const res = await fetchImpl(url, { cache: 'no-store' });
   if (!res.ok) return null;
   const data = (await res.json().catch(() => null)) as CandidatePRProgressResponse | null;
@@ -353,7 +353,7 @@ export async function triggerBestEffortLocalFreeze(
     return { attempted: false, frozen: false };
   }
   const fetchImpl = params.fetchImpl ?? (fetch as unknown as FetchLike);
-  const url = `${cleanBase}/api/collab/topics/${encodeURIComponent(topicId)}/candidates/${encodeURIComponent(candidateId)}/local-freeze`;
+  const url = `${cleanBase}/api/v1/work-items/${encodeURIComponent(topicId)}/candidates/${encodeURIComponent(candidateId)}/local-freeze`;
   const payload: Record<string, string> = {};
   if (params.projectId?.trim()) payload.projectId = params.projectId.trim();
   if (params.repositoryId?.trim()) payload.repositoryId = params.repositoryId.trim();

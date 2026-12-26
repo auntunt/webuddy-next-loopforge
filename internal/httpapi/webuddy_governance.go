@@ -53,17 +53,28 @@ type governanceStore struct {
 
 var defaultGovStore = &governanceStore{}
 
+func (g *governanceStore) resetForTest(baseDir string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.loaded = false
+	g.policy = PlatformPolicy{}
+	g.users = nil
+	g.baseDir = strings.TrimSpace(baseDir)
+}
+
 func (g *governanceStore) ensureLoaded() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.loaded {
 		return
 	}
-	home, _ := os.UserHomeDir()
-	if home == "" {
-		home = os.TempDir()
+	if strings.TrimSpace(g.baseDir) == "" {
+		home, _ := os.UserHomeDir()
+		if home == "" {
+			home = os.TempDir()
+		}
+		g.baseDir = home
 	}
-	g.baseDir = home
 	g.policy = PlatformPolicy{
 		AllowLooseProjects: true,
 		AllowArchiveUpload: true,

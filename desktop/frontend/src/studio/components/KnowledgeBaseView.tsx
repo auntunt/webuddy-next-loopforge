@@ -172,7 +172,7 @@ export function KnowledgeBaseView({
       const { result } = await api.publishGitKB(base, payload);
       onNotify(
         result.pushed
-          ? '新规则已写入团队知识库（需在目标工作区手动挂载后生效）'
+          ? '已分享为项目经验，项目成员下次启动任务将自动应用'
           : '新规则已保存到本地知识仓库',
       );
       setRuleTitle('');
@@ -253,7 +253,7 @@ export function KnowledgeBaseView({
 
         {creatingRule && (
           <form data-wb="kb-card" className="flex flex-col gap-2.5" onSubmit={(e) => void handlePublishRule(e)}>
-            <strong className="text-[13px]">发布新团队规则（写入团队知识库，需在目标工作区手动挂载）</strong>
+            <strong className="text-[13px]">发布新项目经验规则（写入知识库后，新启动的工作区会自动应用；已有手写配置保持不变）</strong>
             <div className="flex flex-wrap items-center gap-1.5 text-[12px]" role="group" aria-label="规则适用范围">
               <span className="opacity-75">适用范围：</span>
               <Button
@@ -359,7 +359,7 @@ export function KnowledgeBaseView({
           <div data-wb="kb-card" className="flex flex-col gap-1">
             <strong className="text-[14px]">点击左侧任意知识条目可阅读全文</strong>
             <small>
-              下方可直接勾选当前项目已批准的执行规则，安全写入工作区的 <code>.webuddy/context.md</code> 并一键注入 AI 终端。
+              下方可查看当前工作区已自动应用的项目规范，也可按需勾选附加参考资料更新到工作区。
             </small>
           </div>
         )}
@@ -369,7 +369,7 @@ export function KnowledgeBaseView({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <FolderGit2Icon size={16} />
-              <strong className="text-[14px]">工作区执行知识挂载（.webuddy/context.md）</strong>
+              <strong className="text-[14px]">当前工作区生效规范与附加参考（.webuddy/context.md）</strong>
             </div>
             <div className="flex items-center gap-2">
               {kbBridge.worktrees.length > 0 && (
@@ -478,7 +478,7 @@ export function KnowledgeBaseView({
               );
             })}
             {!kbBridge.snippets.length && !kbBridge.kbLoading && (
-              <small>当前工作区暂无可挂载的知识条目。</small>
+              <small>当前工作区暂无可用的项目经验条目。</small>
             )}
           </div>
 

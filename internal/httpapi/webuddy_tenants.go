@@ -62,6 +62,18 @@ type tenantStore struct {
 
 var defaultTenantStore = &tenantStore{}
 
+func (s *tenantStore) resetForTest(baseDir string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.loaded.Store(false)
+	s.state = tenantStateSnapshot{}
+	if strings.TrimSpace(baseDir) != "" {
+		s.path = filepath.Join(baseDir, ".webuddy-tenants.json")
+	} else {
+		s.path = ""
+	}
+}
+
 func randomInviteCode() string {
 	var b [5]byte
 	if _, err := rand.Read(b[:]); err == nil {
@@ -503,8 +515,20 @@ func (d deps) userCanManageTenant(userID int64, isPlatformAdmin bool, tenantID s
 func (d deps) visibleProjectIDSetForRequest(r *http.Request) map[string]bool {
 	activeTID := d.currentActiveTenant(r)
 	out := make(map[string]bool)
+	if !authRequired() || d.isPlatformAdmin(r) {
+		for _, p := range d.repo.Projects() {
+			if defaultTenantStore.projectTenant(p.ID) == activeTID {
+				out[p.ID] = true
+			}
+		}
+		return out
+	}
+	u, ok := d.requestUser(r, true)
+	if !ok || u == nil || u.ID <= 0 {
+		return out
+	}
 	for _, p := range d.repo.Projects() {
-		if defaultTenantStore.projectTenant(p.ID) == activeTID {
+		if defaultTenantStore.projectTenant(p.ID) == activeTID && d.projectMemberReads(p.ID, u.ID) {
 			out[p.ID] = true
 		}
 	}

@@ -1591,7 +1591,7 @@ async function collabSave(t) {
   let saved;
   collabBumpRefresh();
   try {
-    saved = await api(collabURL(t.id), {method:'PUT', body:JSON.stringify(payload)});
+    saved = await api(collabURL(t.id), {method:'PATCH', body:JSON.stringify(payload)});
   } catch (err) {
     const friendly = new Error(collabFriendlyError(err, '保存失败，请检查输入后重试，已保留你的正文草稿'));
     friendly.code = err?.code || '';
@@ -1735,25 +1735,41 @@ function collabUpdateNavBadge(inbox) {
 }
 async function collabFetchInbox(projectId = '', silent = true) {
   try {
-    const qs = projectId ? '?projectId=' + encodeURIComponent(projectId) : '';
-    const res = await api('/api/collab/inbox' + qs, {silent});
-    if (res && Array.isArray(res.needsAction)) {
-      collabUI.inbox = res;
-      if (!projectId) collabUpdateNavBadge(res);
+    const qs = projectId ? '?view=focus&projectId=' + encodeURIComponent(projectId) : '?view=focus';
+    const res = await api('/api/v1/work-items' + qs, {silent});
+    const isNeedsAction = x => ['awaiting_review', 'awaiting_signoff', 'returned'].includes(x?.status) || ['awaiting_review', 'awaiting_signoff', 'returned'].includes(x?.deliveryStage);
+    const isRunning = x => x?.status === 'active' || x?.deliveryStage === 'running' || x?.deliveryStage === 'verifying';
+    const needsAction = Array.isArray(res?.needsAction)
+      ? res.needsAction
+      : (Array.isArray(res?.items) ? res.items.filter(isNeedsAction) : []);
+    if (res) {
+      const normalized = Array.isArray(res?.needsAction)
+        ? res
+        : { needsAction, running: (res.items || []).filter(isRunning), summary: { totalNeedsAction: needsAction.length } };
+      collabUI.inbox = normalized;
+      if (!projectId) collabUpdateNavBadge(normalized);
       collabRenderInbox();
-      return res;
+      return normalized;
     }
   } catch (_) {}
   return null;
 }
 async function refreshCollabInboxBadge() {
   try {
-    const res = await api('/api/collab/inbox', {silent:true});
-    if (res && Array.isArray(res.needsAction)) {
-      collabUpdateNavBadge(res);
+    const res = await api('/api/v1/work-items?view=focus', {silent:true});
+    const isNeedsAction = x => ['awaiting_review', 'awaiting_signoff', 'returned'].includes(x?.status) || ['awaiting_review', 'awaiting_signoff', 'returned'].includes(x?.deliveryStage);
+    const isRunning = x => x?.status === 'active' || x?.deliveryStage === 'running' || x?.deliveryStage === 'verifying';
+    const needsAction = Array.isArray(res?.needsAction)
+      ? res.needsAction
+      : (Array.isArray(res?.items) ? res.items.filter(isNeedsAction) : []);
+    if (res) {
+      const normalized = Array.isArray(res?.needsAction)
+        ? res
+        : { needsAction, running: (res.items || []).filter(isRunning), summary: { totalNeedsAction: needsAction.length } };
+      collabUpdateNavBadge(normalized);
       const view = typeof $ === 'function' ? $('#collabView') : null;
       if (view?.classList?.contains?.('active') && !collabUI.loadError && !collabUI.projectId) {
-        collabUI.inbox = res;
+        collabUI.inbox = normalized;
         collabRenderInbox();
       }
     }
@@ -1783,7 +1799,7 @@ function collabApplyFocus(focus) {
     el?.scrollIntoView?.({ block: 'nearest' });
   }
 }
-function collabURL(id = collabUI.detail?.topic.id) { return '/api/collab/topics/' + encodeURIComponent(id); }
+function collabURL(id = collabUI.detail?.topic.id) { return '/api/v1/work-items/' + encodeURIComponent(id); }
 function collabAction(fn) { return async event => { try { await fn(event); } catch (e) { toast(e.message); } }; }
 function collabParseMetrics(raw) {
   if (!raw || !String(raw).trim()) return [];
@@ -1797,23 +1813,17 @@ async function collabFetch(id, silent = false) {
   const url = collabURL(id);
   const options = {silent, signal:globalThis.AbortSignal?.timeout?.(12000)};
   const handoff = collabHandoffs.get(id);
-  const [detail, sheet, summary, loop] = await Promise.all([
+  const [rawDetail, sheet] = await Promise.all([
     api(url, options),
     api(url + '/delivery-sheet', options).catch(() => null),
-    api('/api/collab/rstack-summary?topicId=' + encodeURIComponent(id), options).catch(() => null),
-    handoff && fetch('http://127.0.0.1:17390' + url + '/loop', {
-      credentials:'omit', redirect:'error', signal:AbortSignal.timeout(2000),
-    }).then(r => r.ok ? r.json() : null).then(r => r?.loop).catch(() => null),
   ]);
-  let run = detail.latestRun || summary?.recentRuns?.[0];
-  if (loop && loop.id === handoff.id && handoff === collabHandoffs.get(id)) {
-    const runRound = Number(run?.round || 0), loopRound = Number(loop.round || 0);
-    const sameOrNewer = !run || run.instanceId === loop.id || (loopRound > 0 && loopRound >= runRound) || Date.parse(loop.updatedAt) >= Date.parse(run.updatedAt || run.createdAt || 0);
-    if (sameOrNewer) {
-      run = {...(run || {}), id: loop.id, instanceId: loop.id, round: loopRound || runRound, status: loop.status, verdict: loop.status === 'done' ? 'passed' : loop.status, pendingSyncCount: loop.pendingSyncCount || 0, humanQuestion: loop.humanQuestion || '', updatedAt: loop.updatedAt};
-    }
-    if (!collabLoopActive(loop) && !(loop.pendingSyncCount > 0)) collabHandoffs.delete(id);
-  }
+  const topicObj = rawDetail?.topic || (rawDetail?.workItem ? {
+    ...rawDetail.workItem,
+    docMarkdown: rawDetail.workItem.intentMarkdown || rawDetail.workItem.docMarkdown || '',
+    activeRound: rawDetail.workItem.activeRound || 1,
+  } : null);
+  const detail = topicObj ? { ...rawDetail, topic: topicObj } : rawDetail;
+  let run = detail?.latestRun || sheet?.latestRun || null;
   const questions = Array.isArray(detail.questions) ? detail.questions : collabExtractQuestions(detail.entries || []);
   return {
     ...detail,
@@ -1837,7 +1847,7 @@ async function collabFetch(id, silent = false) {
     takeoverCandidates: Array.isArray(detail.takeoverCandidates) ? detail.takeoverCandidates : [],
     sheet,
     run,
-    summaryUnavailable: !summary && !loop && !detail.latestRun,
+    summaryUnavailable: !sheet?.latestRun && !detail?.latestRun,
   };
 }
 function collabExtractQuestions(entries) {
@@ -1854,7 +1864,8 @@ async function collabRefreshTopicList(silent = true) {
   if (collabUI.loadError) return;
   const pid = collabUI.projectId || '';
   try {
-    const list = await api('/api/collab/topics?projectId=' + encodeURIComponent(pid), {silent});
+    const res = await api('/api/v1/work-items?projectId=' + encodeURIComponent(pid), {silent});
+    const list = Array.isArray(res) ? res : (Array.isArray(res?.items) ? res.items : null);
     if (!Array.isArray(list) || (collabUI.projectId || '') !== pid) return;
     const prevKey = JSON.stringify((collabUI.topics || []).map(x => [x.id, x.title, x.status, x.sourceCount, x.auditCount, x.updatedAt]));
     const nextKey = JSON.stringify(list.map(x => [x.id, x.title, x.status, x.sourceCount, x.auditCount, x.updatedAt]));
@@ -1909,6 +1920,11 @@ async function loadCollabView() {
   collabUI.stopPoll?.();
   collabUI.loadError = '';
   const linkedId = collabLinkedTopic();
+  if (typeof window !== 'undefined' && window.WebuddyADE && typeof window.WebuddyADE.mountFocusWorkspace === 'function') {
+    await window.WebuddyADE.mountFocusWorkspace('#collabRoot', linkedId);
+    void refreshCollabInboxBadge();
+    return;
+  }
   const linkedFocus = collabLinkedFocus();
   const linkedPrompt = collabLinkedPrompt();
   const linkedTool = collabLinkedTool();
@@ -1952,10 +1968,11 @@ async function loadCollabView() {
           detail.devicePrompt = {code: 'no_available_device', message: '当前没有可用的执行设备，请同事接手或连接本机 Companion', devices: [], tool: wantTool, toolExplicit: wantExplicit};
         }
       }
-      const [topics, inbox] = await Promise.all([
-        api('/api/collab/topics?projectId=' + encodeURIComponent(collabUI.projectId)),
-        api('/api/collab/inbox' + (collabUI.projectId ? '?projectId=' + encodeURIComponent(collabUI.projectId) : ''), {silent:true}).catch(() => null),
+      const [rawTopics, inbox] = await Promise.all([
+        api('/api/v1/work-items?projectId=' + encodeURIComponent(collabUI.projectId)),
+        collabFetchInbox(collabUI.projectId, true),
       ]);
+      const topics = Array.isArray(rawTopics) ? rawTopics : (Array.isArray(rawTopics?.items) ? rawTopics.items : []);
       if (revision !== collabUI.revision) return;
       collabUI.projectSwitching = false;
       collabUI.topics = Array.isArray(topics) ? topics : [];
@@ -1995,10 +2012,11 @@ async function loadCollabView() {
     collabUI.detail = null;
     collabRender();
     const targetProjectId = collabUI.projectId;
-    const [topics, inbox] = await Promise.all([
-      api('/api/collab/topics?projectId=' + encodeURIComponent(targetProjectId)),
-      api('/api/collab/inbox' + (targetProjectId ? '?projectId=' + encodeURIComponent(targetProjectId) : ''), {silent:true}).catch(() => null),
+    const [rawTopics, inbox] = await Promise.all([
+      api('/api/v1/work-items?projectId=' + encodeURIComponent(targetProjectId)),
+      collabFetchInbox(targetProjectId, true),
     ]);
+    const topics = Array.isArray(rawTopics) ? rawTopics : (Array.isArray(rawTopics?.items) ? rawTopics.items : []);
     if (revision !== collabUI.revision || collabUI.projectId !== targetProjectId) return;
     if (inbox && Array.isArray(inbox.needsAction)) collabUI.inbox = inbox;
     const list = Array.isArray(topics) ? topics : [];
@@ -2028,7 +2046,8 @@ async function collabSelect(id, focus = '') {
     const topicPid = detail?.topic?.projectId || '';
     if (topicPid && collabUI.projectId && topicPid !== collabUI.projectId) {
       collabSyncProjectScope(topicPid);
-      const topics = await api('/api/collab/topics?projectId=' + encodeURIComponent(topicPid)).catch(() => null);
+      const rawTopics = await api('/api/v1/work-items?projectId=' + encodeURIComponent(topicPid)).catch(() => null);
+      const topics = Array.isArray(rawTopics) ? rawTopics : (Array.isArray(rawTopics?.items) ? rawTopics.items : null);
       if (revision !== collabUI.revision) return;
       if (Array.isArray(topics)) collabUI.topics = topics;
       void collabFetchInbox(topicPid, true);
@@ -2657,7 +2676,8 @@ function collabRender() {
         if (Number(submittedDraft?.assigneeUserId || 0) > 0) {
           payload.assigneeUserId = Number(submittedDraft.assigneeUserId);
         }
-        createdTopic = await api('/api/collab/topics', {method:'POST', body:JSON.stringify(payload)});
+        const createdRes = await api('/api/v1/work-items', {method:'POST', body:JSON.stringify(payload)});
+        createdTopic = createdRes?.workItem || createdRes;
       } catch (err) {
         const msg = String(err?.message || err || '');
         if (err?.status === 409 && err?.code === 'source_issue_changed') {
@@ -2712,7 +2732,7 @@ function collabRender() {
             : (nowProj?.name ? `在 ${nowProj.name} 创建并共享` : '+ 新建协作议题');
         }
       }
-      // POST /api/collab/topics succeeded! Decouple creation success from list refresh failure.
+      // POST /api/v1/work-items succeeded! Decouple creation success from list refresh failure.
       collabSetCreateNotice(draftBucketKey, null);
       if (collabUI.focusedDraftKey === draftBucketKey) collabUI.focusedDraftKey = '';
       collabMarkWorkbenchTransferPublished({
@@ -2767,7 +2787,8 @@ function collabRender() {
         }
       }
       try {
-        const refreshedTopics = await api('/api/collab/topics?projectId=' + encodeURIComponent(collabUI.projectId));
+        const refreshedRes = await api('/api/v1/work-items?projectId=' + encodeURIComponent(collabUI.projectId));
+        const refreshedTopics = Array.isArray(refreshedRes) ? refreshedRes : (Array.isArray(refreshedRes?.items) ? refreshedRes.items : []);
         if (submitRevision !== collabUI.revision || collabUI.projectId !== submitScopePid) return;
         collabUI.topics = Array.isArray(refreshedTopics) ? refreshedTopics : collabUI.topics;
         await collabSelect(createdTopic.id);
@@ -4214,7 +4235,6 @@ function collabRenderQuestions(d, progress) {
       if (res?.deliveryState === 'waiting_rule_fix') {
         toast(res.message || '答复已保存，等待规则精简');
       } else {
-        fetch('http://127.0.0.1:17390/api/collab/commands/poll', {method:'POST', credentials:'omit', redirect:'error', signal:AbortSignal.timeout(1500)}).catch(() => null);
         toast(res?.deviceOnline ? '答复已保存，可以关页（等待执行端接收）' : '答复已保存，可以关页（执行设备恢复后将继续，无需重复提交）');
       }
       await collabRefreshCards(d.topic.id);
@@ -4261,7 +4281,6 @@ function collabRenderQuestions(d, progress) {
     try {
       const res = await collabPost(d.topic.id, '/questions/' + encodeURIComponent(qid) + '/reply', payload);
       collabPreservedReplyDrafts.delete(d.topic.id);
-      fetch('http://127.0.0.1:17390/api/collab/commands/poll', {method:'POST', credentials:'omit', redirect:'error', signal:AbortSignal.timeout(1500)}).catch(() => null);
       toast(res?.deviceOnline ? '已提交人工审查确认，等待执行端核验快照并交付' : '已保存人工审查确认；执行设备恢复后将核验快照一致性再交付');
       await collabRefreshCards(d.topic.id);
     } catch (err) {
@@ -4560,7 +4579,7 @@ async function collabLaunchCandidatePreview(t, c, opts = {}) {
   collabSetCandidatePreviewState(t.id, c.id, {open: true, busy: true, error: ''});
   if (collabUI.detail?.topic?.id === t.id) collabRenderCandidatePreview(collabUI.detail, collabProgress(collabUI.detail));
   try {
-    const data = await api(`/api/webuddy/preview/candidates/${encodeURIComponent(c.id)}/launch`, {
+    const data = await api(`/api/v1/work-items/${encodeURIComponent(t.id)}/candidates/${encodeURIComponent(c.id)}/preview/launch`, {
       method: 'POST',
       body: JSON.stringify({
         projectId: t.projectId || '',
@@ -4613,7 +4632,7 @@ async function collabResetCandidatePreview(t, c) {
   collabSetCandidatePreviewState(t.id, c.id, {open: true, busy: true, error: ''});
   if (collabUI.detail?.topic?.id === t.id) collabRenderCandidatePreview(collabUI.detail, collabProgress(collabUI.detail));
   try {
-    const res = await api(`/api/webuddy/preview/candidates/${encodeURIComponent(c.id)}/reset`, {
+    const res = await api(`/api/v1/work-items/${encodeURIComponent(t.id)}/candidates/${encodeURIComponent(c.id)}/preview/reset`, {
       method: 'POST',
       body: JSON.stringify({}),
     });
@@ -4629,7 +4648,7 @@ async function collabStopCandidatePreview(t, c) {
   collabSetCandidatePreviewState(t.id, c.id, {busy: true, error: ''});
   if (collabUI.detail?.topic?.id === t.id) collabRenderCandidatePreview(collabUI.detail, collabProgress(collabUI.detail));
   try {
-    await api(`/api/webuddy/preview/candidates/${encodeURIComponent(c.id)}/stop`, {method: 'POST', body: JSON.stringify({})});
+    await api(`/api/v1/work-items/${encodeURIComponent(t.id)}/candidates/${encodeURIComponent(c.id)}/preview/stop`, {method: 'POST', body: JSON.stringify({})});
   } catch (_) {}
   collabSetCandidatePreviewState(t.id, c.id, {
     open: false, busy: false, state: 'stopped', authBootstrapUrl: '', message: '已关闭预览并释放体验名额（冻结快照已保留）', error: '',
@@ -4825,7 +4844,6 @@ function collabRenderDevicePicker(d, progress) {
         d.devicePrompt = null;
         if (res?.takeoverRequest) d.takeoverRequest = res.takeoverRequest;
         if (res?.topic) collabSyncServerTopic(d, res.topic);
-        fetch('http://127.0.0.1:17390/api/collab/commands/poll', {method:'POST', credentials:'omit', redirect:'error', signal:AbortSignal.timeout(1500)}).catch(() => null);
         toast(`已接手并交给 ${res?.targetDeviceName || '你的执行设备'}，可关闭网页`);
         await collabRefreshCards(d.topic.id);
       } catch (err) {
@@ -5231,9 +5249,6 @@ function collabRenderProgress() {
       const res = await collabPost(t.id, '/follow-up', payload);
       const preservedNewInput = collabClearSubmittedFollowDraft(followSnap);
       collabIndicators(curTopic);
-      fetch('http://127.0.0.1:17390/api/collab/commands/poll', {
-        method:'POST', credentials:'omit', redirect:'error', signal:AbortSignal.timeout(1500),
-      }).catch(() => null);
       if (res?.deliveryState === 'waiting_rule_fix' && res?.message) {
         toast(res.message, 'warn');
       } else if (!preservedNewInput) {
@@ -5312,9 +5327,6 @@ function collabRenderProgress() {
       const res = await collabPost(t.id, '/follow-up', payload);
       const preservedNewInput = collabClearSubmittedFollowDraft(followSnap);
       collabIndicators(curTopic);
-      fetch('http://127.0.0.1:17390/api/collab/commands/poll', {
-        method:'POST', credentials:'omit', redirect:'error', signal:AbortSignal.timeout(1500),
-      }).catch(() => null);
       const targetName = res?.targetDeviceName || curTopic.executorDeviceName || '执行设备';
       if (res?.deliveryState === 'waiting_rule_fix' && res?.message) {
         toast(res.message, 'warn');
@@ -5383,7 +5395,7 @@ async function collabSetStatus(t, status) {
   if (t.status === status) return;
   const body = {status, expectedUpdatedAt:t.updatedAt};
   if (Number(t.contextVersion || 0) > 0) body.expectedContextVersion = Number(t.contextVersion);
-  const saved = await api(collabURL(t.id), {method:'PUT', body:JSON.stringify(body)});
+  const saved = await api(collabURL(t.id), {method:'PATCH', body:JSON.stringify(body)});
   collabApplyStatus(t, saved, status);
 }
 function collabApplyStatus(t, saved, status) {
@@ -6405,10 +6417,6 @@ function collabBindFollowUp(t) {
         delete followUps[id];
         collabPersist();
       }
-      // Best-effort nudge to a local Companion (only claims commands targeting its own deviceId).
-      fetch('http://127.0.0.1:17390/api/collab/commands/poll', {
-        method:'POST', credentials:'omit', redirect:'error', signal:AbortSignal.timeout(1500),
-      }).catch(() => null);
       if (collabUI.detail?.topic.id === id) {
         await collabRefreshCards(id);
         collabRender();

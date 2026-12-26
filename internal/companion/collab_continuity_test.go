@@ -36,23 +36,20 @@ func TestOutcomeLoopReceiptLegacyFallback(t *testing.T) {
 		t.Fatal(err)
 	}
 	var mu sync.Mutex
-	var entries []domain.CollabEntry
+	var entries []domain.WorkItemEntry
 	l.svc.API().http.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		var body []byte
 		if r.Body != nil {
 			body, _ = io.ReadAll(r.Body)
 		}
-		if strings.HasSuffix(r.URL.Path, "/loop-events") {
-			return jsonResp(404, `{"error":"not found"}`), nil
-		}
 		if strings.HasSuffix(r.URL.Path, "/entries") {
-			var e domain.CollabEntry
+			var e domain.WorkItemEntry
 			if err := json.Unmarshal(body, &e); err == nil {
 				mu.Lock()
 				entries = append(entries, e)
 				mu.Unlock()
 			}
-			return jsonResp(201, `{"id":"ce_1"}`), nil
+			return jsonResp(201, `{"ok":true,"entry":{"id":"ce_1"}}`), nil
 		}
 		return jsonResp(200, `{}`), nil
 	})
@@ -65,8 +62,8 @@ func TestOutcomeLoopReceiptLegacyFallback(t *testing.T) {
 	loopIdle(t, l, "done")
 	mu.Lock()
 	defer mu.Unlock()
-	if len(entries) != 1 || entries[0].Kind != "fix_receipt" || entries[0].Summary != "旧服务端回退" {
-		t.Fatalf("expected legacy /entries fallback, got %+v", entries)
+	if len(entries) < 2 || entries[len(entries)-1].Kind != domain.WorkItemEntryKindHandoff || !strings.Contains(entries[len(entries)-1].MetaJSON, "旧服务端回退") {
+		t.Fatalf("expected /api/v1/work-items/:id/entries receipt, got %+v", entries)
 	}
 	if got := l.svc.Outbox.PendingCount("t"); got != 0 {
 		t.Fatalf("expected outbox drained after fallback, got %d", got)
@@ -101,7 +98,7 @@ func TestCollabOutboxPersistsAcrossRestartAndRetries(t *testing.T) {
 	if err := svc1.Outbox.Enqueue(OutboxEvent{
 		ID:       "ev_1",
 		TopicID:  "ct_1",
-		Endpoint: "/api/collab/topics/ct_1/loop-events",
+		Endpoint: "/api/v1/work-items/ct_1/entries",
 		Payload:  json.RawMessage(`{"eventId":"ev_1"}`),
 	}); err != nil {
 		t.Fatal(err)
@@ -110,7 +107,7 @@ func TestCollabOutboxPersistsAcrossRestartAndRetries(t *testing.T) {
 	_ = svc1.Outbox.Enqueue(OutboxEvent{
 		ID:       "ev_1",
 		TopicID:  "ct_1",
-		Endpoint: "/api/collab/topics/ct_1/loop-events",
+		Endpoint: "/api/v1/work-items/ct_1/entries",
 		Payload:  json.RawMessage(`{"eventId":"ev_1"}`),
 	})
 	if d, rem := svc1.Outbox.Flush(t.Context()); d != 0 || rem != 1 {
@@ -134,7 +131,7 @@ func TestCollabOutboxPersistsAcrossRestartAndRetries(t *testing.T) {
 	_ = svc2.Outbox.Enqueue(OutboxEvent{
 		ID:       "ev_2",
 		TopicID:  "ct_1",
-		Endpoint: "/api/collab/topics/ct_1/loop-events",
+		Endpoint: "/api/v1/work-items/ct_1/entries",
 		Payload:  json.RawMessage(`{"eventId":"ev_2"}`),
 	})
 	mode.Store(2)
@@ -182,7 +179,7 @@ func TestRecoverLoopsFlushesOutboxForDoneLoop(t *testing.T) {
 	}
 	var delivered atomic.Int32
 	svc.API().http.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		if strings.HasSuffix(r.URL.Path, "/loop-events") {
+		if strings.HasSuffix(r.URL.Path, "/entries") {
 			delivered.Add(1)
 		}
 		return jsonResp(200, `{}`), nil
@@ -195,7 +192,7 @@ func TestRecoverLoopsFlushesOutboxForDoneLoop(t *testing.T) {
 	if err := svc.Outbox.Enqueue(OutboxEvent{
 		ID:       "loop:L1:verified",
 		TopicID:  "t",
-		Endpoint: "/api/collab/topics/t/loop-events",
+		Endpoint: "/api/v1/work-items/t/entries",
 		Payload:  json.RawMessage(`{"eventId":"loop:L1:verified","kind":"outcome","status":"review"}`),
 	}); err != nil {
 		t.Fatal(err)
@@ -230,27 +227,21 @@ func TestPollCollabCommandsReplyAndContinueIdempotent(t *testing.T) {
 		}
 		return "done", nil
 	}
-	var queueMu sync.Mutex
-	var queued []domain.CollabCommand
+	var ackMu sync.Mutex
 	var acks []string
 	l.svc.API().http.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		var body []byte
 		if r.Body != nil {
 			body, _ = io.ReadAll(r.Body)
 		}
-		if r.URL.Path == "/api/collab/commands/claim" {
-			queueMu.Lock()
-			out := queued
-			queued = nil
-			queueMu.Unlock()
-			raw, _ := json.Marshal(map[string]any{"ok": true, "commands": out})
-			return jsonResp(200, string(raw)), nil
-		}
-		if strings.HasSuffix(r.URL.Path, "/ack") {
-			queueMu.Lock()
+		if strings.HasSuffix(r.URL.Path, "/entries") && (strings.Contains(string(body), "cmd_r1") || strings.Contains(string(body), "cmd_c1")) {
+			ackMu.Lock()
 			acks = append(acks, r.URL.Path+":"+string(body))
-			queueMu.Unlock()
-			return jsonResp(200, `{"ok":true}`), nil
+			ackMu.Unlock()
+			return jsonResp(201, `{"ok":true,"entry":{"id":"ack_1"}}`), nil
+		}
+		if r.Method == http.MethodGet && r.URL.Path == "/api/v1/work-items/t" {
+			return jsonResp(200, `{"workItem":{"id":"t","key":"demo","projectId":"project","status":"in_progress","intentMarkdown":"goal"}}`), nil
 		}
 		return jsonResp(200, `{"ok":true}`), nil
 	})
@@ -262,30 +253,28 @@ func TestPollCollabCommandsReplyAndContinueIdempotent(t *testing.T) {
 		t.Fatalf("want round 1, got %d", paused.Round)
 	}
 
-	// Enqueue reply command twice with same RequestID (simulate duplicate claim).
+	// Apply reply command twice with same RequestID (simulate duplicate delivery).
 	replyCmd := domain.CollabCommand{
 		ID: "cmd_r1", TopicID: "t", RequestID: "req_reply_1", Kind: "reply",
 		TargetDeviceID: "dev_a", TargetRound: 1, QuestionID: "q_1", PayloadMarkdown: "空结果也保留表头",
 	}
-	queueMu.Lock()
-	queued = []domain.CollabCommand{replyCmd, replyCmd}
-	queueMu.Unlock()
-	l.svc.PollCollabCommands(t.Context())
+	for range 2 {
+		st, code, reason, lp := l.svc.applyRemoteCommand(t.Context(), replyCmd)
+		l.svc.enqueueCommandAck(t.Context(), replyCmd, "dev_a", st, code, reason, lp)
+	}
 	afterReply := loopIdle(t, l, "done")
 	if afterReply.Round != 1 || runCount.Load() != 2 {
 		t.Fatalf("reply should resume round 1 once; round=%d runs=%d", afterReply.Round, runCount.Load())
 	}
 
-	// Enqueue continue command (round 2).
+	// Apply continue command (round 2).
 	contCmd := domain.CollabCommand{
 		ID: "cmd_c1", TopicID: "t", RequestID: "req_cont_1", Kind: "continue",
 		TargetDeviceID: "dev_a", TargetRound: 1, PayloadMarkdown: "请补充空表测试",
 		MetaJSON: `{"contextVersion":2,"ruleRefs":[{"id":"skb_1","version":1,"title":"仅导出已核验结果"}]}`,
 	}
-	queueMu.Lock()
-	queued = []domain.CollabCommand{contCmd}
-	queueMu.Unlock()
-	l.svc.PollCollabCommands(t.Context())
+	st, code, reason, lp := l.svc.applyRemoteCommand(t.Context(), contCmd)
+	l.svc.enqueueCommandAck(t.Context(), contCmd, "dev_a", st, code, reason, lp)
 	afterCont := loopIdle(t, l, "done")
 	if afterCont.Round != 2 || runCount.Load() != 3 {
 		t.Fatalf("continue should advance to round 2 once; round=%d runs=%d", afterCont.Round, runCount.Load())
@@ -298,8 +287,8 @@ func TestPollCollabCommandsReplyAndContinueIdempotent(t *testing.T) {
 	if !strings.Contains(seenPrompts[2], "请补充空表测试") || !strings.Contains(seenPrompts[2], "skb_1@v1") {
 		t.Fatalf("continue feedback or rule ref missing: %s", seenPrompts[2])
 	}
-	queueMu.Lock()
-	defer queueMu.Unlock()
+	ackMu.Lock()
+	defer ackMu.Unlock()
 	if len(acks) < 2 {
 		t.Fatalf("expected acks for reply and continue, got %v", acks)
 	}
@@ -308,7 +297,7 @@ func TestPollCollabCommandsReplyAndContinueIdempotent(t *testing.T) {
 func TestDropCollabTopicConflict(t *testing.T) {
 	l, s, _ := loopFixture(t)
 	l.svc.API().http.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		return jsonResp(200, `{"topic":{"id":"t","slug":"demo","projectId":"project","updatedAt":"2026-12-15T01:10:00Z","contextVersion":2,"docMarkdown":"V2"}}`), nil
+		return jsonResp(200, `{"workItem":{"id":"t","key":"demo","projectId":"project","updatedAt":"2026-12-15T01:10:00Z","contextVersion":2,"intentMarkdown":"V2"}}`), nil
 	})
 	_, err := l.svc.DropCollabTopic(t.Context(), CollabDropRequest{
 		TopicID:                "t",
@@ -367,36 +356,36 @@ func TestCompanionProxiesContinuityRoutesAndDetailFields(t *testing.T) {
 		seen = append(seen, r.Method+" "+r.URL.RequestURI())
 		mu.Unlock()
 		switch {
-		case r.Method == "GET" && r.URL.Path == "/api/collab/topics/ct_1":
-			return jsonResp(200, `{"topic":{"id":"ct_1","title":"demo","contextVersion":2},"sources":[],"entries":[],"questions":[{"questionId":"q1","status":"open","prompt":"保留表头？"}],"commands":[{"id":"cmd_1","kind":"continue","status":"queued"}],"rules":[{"id":"skb_1","version":1,"title":"仅导出已核验"}],"linkedIssue":{"id":"iss_ct_1","key":"EXP-1","status":"in_progress"},"latestRun":{"id":"cdr_1","round":1,"status":"waiting_human"},"notificationConfigured":false}`), nil
+		case r.Method == "GET" && r.URL.Path == "/api/v1/work-items/wi_1":
+			return jsonResp(200, `{"workItem":{"id":"wi_1","title":"demo","contextVersion":2},"entries":[],"candidates":[{"id":"cand_1","treeSha":"tree_1"}],"reviews":[],"signoffs":[],"deliverySheet":{"nextGap":"ok"}}`), nil
 		case r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/dispatch"):
-			return jsonResp(409, `{"code":"topic_conflict","error":"文档已更新"}`), nil
+			return jsonResp(409, `{"code":"work_item_conflict","error":"文档已更新"}`), nil
 		default:
 			return jsonResp(200, `{"ok":true,"deliveryState":"queued_for_offline_device"}`), nil
 		}
 	})
 	h := NewServer(l.svc)
 	w := httptest.NewRecorder()
-	h.ServeHTTP(w, httptest.NewRequest("GET", "/api/collab/topics/ct_1", nil))
-	if w.Code != 200 || !strings.Contains(w.Body.String(), `"questionId":"q1"`) || !strings.Contains(w.Body.String(), `"linkedIssue"`) || !strings.Contains(w.Body.String(), `"notificationConfigured":false`) {
+	h.ServeHTTP(w, httptest.NewRequest("GET", "/api/v1/work-items/wi_1", nil))
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"contextVersion":2`) || !strings.Contains(w.Body.String(), `"deliverySheet"`) {
 		t.Fatalf("detail proxy stripped fields: %d %s", w.Code, w.Body.String())
 	}
 	w = httptest.NewRecorder()
-	h.ServeHTTP(w, httptest.NewRequest("POST", "/api/collab/topics/ct_1/dispatch", strings.NewReader(`{"tool":"codex"}`)))
-	if w.Code != 409 || !strings.Contains(w.Body.String(), `"topic_conflict"`) {
+	h.ServeHTTP(w, httptest.NewRequest("POST", "/api/v1/work-items/wi_1/dispatch", strings.NewReader(`{"tool":"codex"}`)))
+	if w.Code != 409 || !strings.Contains(w.Body.String(), `"work_item_conflict"`) {
 		t.Fatalf("dispatch proxy lost 409 conflict: %d %s", w.Code, w.Body.String())
 	}
 	for _, tc := range [][2]string{
-		{"POST", "/api/collab/topics/ct_1/follow-up"},
-		{"POST", "/api/collab/topics/ct_1/questions/q1/reply"},
-		{"POST", "/api/collab/topics/ct_1/rules/promote"},
-		{"POST", "/api/collab/topics/ct_1/handoff"},
-		{"GET", "/api/collab/topics/ct_1/rules?q=export"},
-		{"GET", "/api/collab/inbox?projectId=p1"},
+		{"POST", "/api/v1/work-items/wi_1/subtasks"},
+		{"PUT", "/api/v1/work-items/wi_1/policy"},
+		{"POST", "/api/v1/work-items/wi_1/entries"},
+		{"POST", "/api/v1/work-items/wi_1/candidates/cand_1/confirm-challenge"},
+		{"GET", "/api/v1/work-items/wi_1/roi"},
+		{"GET", "/api/v1/work-items/wi_1/candidates/cand_1/tmh-impact"},
 	} {
 		var body io.Reader
-		if tc[0] == "POST" {
-			body = strings.NewReader(`{"feedback":"x","reply":"y"}`)
+		if tc[0] == "POST" || tc[0] == "PUT" {
+			body = strings.NewReader(`{"title":"x","action":"review_approve"}`)
 		}
 		req := httptest.NewRequest(tc[0], tc[1], body)
 		rw := httptest.NewRecorder()

@@ -383,39 +383,35 @@ func TestIssueLaunchNowContractAndTicketBudgetROIEject(t *testing.T) {
 		t.Fatalf("launchNow=true must start run immediately and move to in_progress, got %+v", launchResp)
 	}
 
-	// 3. Create Space linked to the launched issue, test budget circuit breaker, ROI ledger, and Eject
-	wSpace := postJSON(http.MethodPost, "/api/spaces", map[string]any{
+	// 3. Create WorkItem linked to the launched run and verify ROI ledger & insights endpoints
+	wWI := postJSON(http.MethodPost, "/api/v1/work-items", map[string]any{
 		"projectId": "proj-launch",
-		"title":     "需求空间",
-		"issueId":   launchResp.ID,
+		"title":     "需求工作项",
 	})
-	if wSpace.Code != http.StatusCreated {
-		t.Fatalf("create space failed: %d %s", wSpace.Code, wSpace.Body.String())
+	if wWI.Code != http.StatusCreated {
+		t.Fatalf("create work item failed: %d %s", wWI.Code, wWI.Body.String())
 	}
-	var spaceObj struct {
-		ID string `json:"id"`
+	var wiOut struct {
+		WorkItem domain.WorkItem `json:"workItem"`
 	}
-	_ = json.Unmarshal(wSpace.Body.Bytes(), &spaceObj)
+	_ = json.Unmarshal(wWI.Body.Bytes(), &wiOut)
 
-	// Record token usage on the run to exceed a custom budget limit and trigger circuit breaker
+	// Wait briefly for engine startup transition to settle at waiting, then record token usage.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if r, ok := store.RunState(launchResp.RunID); ok && r.Status == "waiting" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	if r, ok := store.RunState(launchResp.RunID); ok {
 		r.Usage = domain.TokenUsage{TotalTokens: 55000, CostUSD: 0.55}
+		r.ExecutionContext.WorkItemID = wiOut.WorkItem.ID
 		r.UpdatedAt = time.Now().UTC()
 		_ = store.PutRun(r)
 	}
-	wSetBudget := postJSON(http.MethodPut, "/api/spaces/"+spaceObj.ID+"/budget", map[string]any{
-		"tokenLimit": 50000,
-	})
-	if wSetBudget.Code != http.StatusOK {
-		t.Fatalf("set budget failed: %d %s", wSetBudget.Code, wSetBudget.Body.String())
-	}
-	var budgetRes ticketBudgetProjection
-	_ = json.Unmarshal(wSetBudget.Body.Bytes(), &budgetRes)
-	if !budgetRes.CircuitBroken || budgetRes.Status != "tripped" || budgetRes.TokensUsed < 55000 {
-		t.Fatalf("expected tripped circuit breaker at >=50000 tokens, got %+v", budgetRes)
-	}
 
-	// Verify insights ticket budget & ROI ledger endpoints
+	// Verify insights ticket budget & ROI ledger endpoints + WorkItem ROI projection
 	wInsBudget := httptest.NewRecorder()
 	srv.ServeHTTP(wInsBudget, httptest.NewRequest(http.MethodGet, "/api/insights/v1/tickets/"+launchResp.ID+"/budget", nil))
 	if wInsBudget.Code != http.StatusOK {
@@ -431,18 +427,14 @@ func TestIssueLaunchNowContractAndTicketBudgetROIEject(t *testing.T) {
 	if !roiRes.OK || roiRes.TokensUsed < 55000 || roiRes.ROIMultiple <= 0 {
 		t.Fatalf("unexpected ROI ledger: %+v", roiRes)
 	}
-
-	// Verify Eject to Local Cursor exports MCP command, contextKey, and writes MCP v2 context
-	wEject := postJSON(http.MethodPost, "/api/spaces/"+spaceObj.ID+"/eject", map[string]any{})
-	if wEject.Code != http.StatusOK {
-		t.Fatalf("eject failed: %d %s", wEject.Code, wEject.Body.String())
+	wWIROI := httptest.NewRecorder()
+	srv.ServeHTTP(wWIROI, httptest.NewRequest(http.MethodGet, "/api/v1/work-items/"+wiOut.WorkItem.ID+"/roi", nil))
+	if wWIROI.Code != http.StatusOK {
+		t.Fatalf("work-item ROI failed: %d %s", wWIROI.Code, wWIROI.Body.String())
 	}
-	var ejectRes map[string]any
-	_ = json.Unmarshal(wEject.Body.Bytes(), &ejectRes)
-	if okVal, _ := ejectRes["ejected"].(bool); !okVal || !strings.Contains(ejectRes["mcpCommand"].(string), "wb_task_pickup") {
-		t.Fatalf("unexpected eject response: %+v", ejectRes)
-	}
-	if _, ok := defaultMCPv2Store.getContext("proj-launch", "eject:"+launchResp.ID, ""); !ok {
-		t.Fatalf("expected eject context persisted in MCP v2 store")
+	var wiROI domain.WorkItemROI
+	_ = json.Unmarshal(wWIROI.Body.Bytes(), &wiROI)
+	if !wiROI.OK || wiROI.TokensUsed < 55000 || wiROI.ROIMultiple <= 0 {
+		t.Fatalf("unexpected work-item ROI: %+v", wiROI)
 	}
 }

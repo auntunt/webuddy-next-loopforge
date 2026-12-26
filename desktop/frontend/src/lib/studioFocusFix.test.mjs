@@ -347,7 +347,7 @@ test('Item 4③: post-signoff pr-status refresh immediately re-fetches stepper t
   assert.equal(calls.length, 2);
   assert.equal(
     calls[1].url,
-    'http://127.0.0.1:4177/api/collab/topics/topic-wexam-1/candidates/cand-v1/pr-status',
+    'http://127.0.0.1:4177/api/v1/work-items/topic-wexam-1/candidates/cand-v1/pr-status',
   );
   assert.equal(calls[1].cache, 'no-store');
   assert.equal(after?.signedOff, true);

@@ -50,6 +50,8 @@ func workspaceSessionSyncFromRow(r workspaceSessionSyncRow) domain.WorkspaceSess
 		RecentTurns:       turns,
 		HandoffMarkdown:   r.HandoffMarkdown,
 		KeyWork:           r.KeyWork,
+		Visibility:        firstNonEmptyStr(r.Visibility, "private"),
+		CheckpointID:      r.CheckpointID,
 		Status:            r.Status,
 		SyncedAt:          r.SyncedAt,
 		CreatedAt:         r.CreatedAt,
@@ -100,6 +102,8 @@ func workspaceSessionSyncToRow(v domain.WorkspaceSessionSync) workspaceSessionSy
 		RecentTurnsJSON:   turnsJSON,
 		HandoffMarkdown:   v.HandoffMarkdown,
 		KeyWork:           v.KeyWork,
+		Visibility:        firstNonEmptyStr(v.Visibility, "private"),
+		CheckpointID:      v.CheckpointID,
 		Status:            v.Status,
 		SyncedAt:          v.SyncedAt,
 		CreatedAt:         v.CreatedAt,
@@ -118,6 +122,12 @@ func (r *Store) UpsertWorkspaceSessionSync(v domain.WorkspaceSessionSync) (domai
 	}
 	if strings.TrimSpace(v.Status) == "" {
 		v.Status = "active"
+	}
+	switch strings.ToLower(strings.TrimSpace(v.Visibility)) {
+	case "project", "team":
+		v.Visibility = strings.ToLower(strings.TrimSpace(v.Visibility))
+	default:
+		v.Visibility = "private"
 	}
 	err := r.DB.Transaction(func(tx *gorm.DB) error {
 		var existing workspaceSessionSyncRow
@@ -157,12 +167,13 @@ func (r *Store) GetWorkspaceSessionSync(id string) (domain.WorkspaceSessionSync,
 
 // WorkspaceSessionSyncFilter controls list queries.
 type WorkspaceSessionSyncFilter struct {
-	OwnerUserID int64
-	ProjectIDs  []string
-	ProjectID   string
-	DeviceID    string
-	KeyOnly     bool
-	Limit       int
+	OwnerUserID  int64
+	ProjectIDs   []string
+	ProjectID    string
+	DeviceID     string
+	KeyOnly      bool
+	SharedOnly   bool // If true, restricts strictly to visibility IN ('project','team')
+	Limit        int
 }
 
 // ListWorkspaceSessionSyncs returns synced workspace/session checkpoints newest first.
@@ -181,6 +192,9 @@ func (r *Store) ListWorkspaceSessionSyncs(f WorkspaceSessionSyncFilter) ([]domai
 	}
 	if f.KeyOnly {
 		q = q.Where("key_work = ?", true)
+	}
+	if f.SharedOnly {
+		q = q.Where("visibility IN ?", []string{"project", "team"})
 	}
 	limit := f.Limit
 	if limit <= 0 || limit > 100 {

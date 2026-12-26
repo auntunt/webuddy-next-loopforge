@@ -830,7 +830,7 @@ test('Structural regression guard: WB-01..WB-05 UI wiring, accurate copy, and cl
   // WB-04 copy & scoped publish contract
   assert.match(
     kbViewSrc,
-    /发布新团队规则（写入团队知识库，需在目标工作区手动挂载）/,
+    /发布新项目经验规则（写入知识库后，新启动的工作区会自动应用；已有手写配置保持不变）/,
   );
   assert.match(kbViewSrc, /发布到知识库/);
   assert.match(kbViewSrc, /当前项目/);

@@ -222,8 +222,8 @@ func discoverLocalGitRepos(roots []string) []localGitRepo {
 	return found
 }
 
-func extractRepoHintFromTopic(t domain.CollabTopic) (repoFullName, cloneURL string) {
-	haystack := t.DocMarkdown + "\n" + t.Title + "\n" + t.MetricsJSON
+func extractRepoHintFromWorkItem(wi domain.WorkItem) (repoFullName, cloneURL string) {
+	haystack := wi.IntentMarkdown + "\n" + wi.Title + "\n" + wi.AcceptanceCriteria
 	if m := reGitHTTPURL.FindStringSubmatch(haystack); len(m) > 1 {
 		full := strings.TrimSuffix(m[1], ".git")
 		base := strings.TrimRight(m[0], "/)\n\r\t ,;\"']")
@@ -279,10 +279,10 @@ func (svc *Service) listAssignedProjects(c *gin.Context) {
 	api := svc.API()
 
 	var (
-		projects []ProjectItem
-		repos    []RepoItem
-		topics   []domain.CollabTopic
-		wg       sync.WaitGroup
+		projects  []ProjectItem
+		repos     []RepoItem
+		workItems []domain.WorkItem
+		wg        sync.WaitGroup
 	)
 	wg.Add(3)
 	go func() {
@@ -299,8 +299,8 @@ func (svc *Service) listAssignedProjects(c *gin.Context) {
 	}()
 	go func() {
 		defer wg.Done()
-		if items, err := api.ListCollabTopics(ctx, ""); err == nil {
-			topics = items
+		if items, err := api.ListWorkItems(ctx, "", "", ""); err == nil {
+			workItems = items
 		}
 	}()
 	wg.Wait()
@@ -365,18 +365,18 @@ func (svc *Service) listAssignedProjects(c *gin.Context) {
 			}
 		}
 	}
-	for _, t := range topics {
-		pid := strings.TrimSpace(t.ProjectID)
+	for _, wi := range workItems {
+		pid := strings.TrimSpace(wi.ProjectID)
 		if pid == "" || pid == "__inbox__" {
 			continue
 		}
-		p := ensure(pid, pid, "collab_topic")
+		p := ensure(pid, pid, "work_item")
 		if p == nil {
 			continue
 		}
 		p.TopicCount++
 		if p.CloneURL == "" || p.RepoFullName == "" {
-			full, url := extractRepoHintFromTopic(t)
+			full, url := extractRepoHintFromWorkItem(wi)
 			if p.RepoFullName == "" && full != "" {
 				p.RepoFullName = full
 			}

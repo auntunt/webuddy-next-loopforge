@@ -9,6 +9,9 @@ import (
 )
 
 func TestPTYSessionsListByTopicAndStartForTopic(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("WEBUDDY_COMPANION_HOME", t.TempDir())
+	t.Setenv("WEBUDDY_COMPANION_DISABLE_KEYRING", "1")
 	dir := t.TempDir()
 	svc, err := NewService(Config{})
 	if err != nil {

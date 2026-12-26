@@ -35,16 +35,16 @@ echo "## result"
 func astraServer(t *testing.T, dir string) http.Handler {
 	t.Helper()
 	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != "POST" || r.URL.Path != "/api/collab/topics/test/entries" {
+		if r.Method != "POST" || r.URL.Path != "/api/v1/work-items/test/entries" {
 			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
 		}
-		var entry domain.CollabEntry
+		var entry domain.WorkItemEntry
 		if err := json.NewDecoder(r.Body).Decode(&entry); err != nil {
 			t.Error(err)
 		}
 		entry.ID = "posted"
 		w.WriteHeader(http.StatusCreated)
-		json.NewEncoder(w).Encode(entry)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "entry": entry})
 	}))
 	t.Cleanup(remote.Close)
 	return NewServer(&Service{client: NewClient(remote.URL, "token"), Worktrees: &WorktreeManager{entries: map[string]WorktreeEntry{"wt": {Path: dir}}}})
@@ -53,7 +53,7 @@ func astraServer(t *testing.T, dir string) http.Handler {
 type astraResponse struct {
 	OK, Queued                                    bool
 	ThreadID, Output, Mode, ReviewMarkdown, Error string
-	Entry                                         domain.CollabEntry
+	Entry                                         domain.WorkItemEntry
 }
 
 func postAstra(t *testing.T, h http.Handler, action string, body map[string]any, status int) astraResponse {
@@ -63,7 +63,7 @@ func postAstra(t *testing.T, h http.Handler, action string, body map[string]any,
 		t.Fatal(err)
 	}
 	w := httptest.NewRecorder()
-	h.ServeHTTP(w, httptest.NewRequest("POST", "/api/collab/topics/test/astra-"+action, bytes.NewReader(data)))
+	h.ServeHTTP(w, httptest.NewRequest("POST", "/api/v1/work-items/test/astra-"+action, bytes.NewReader(data)))
 	var got astraResponse
 	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || w.Code != status || got.OK != (status == 200) || (status != 200 && got.Error == "") {
 		t.Fatalf("response %d: %s", w.Code, w.Body)
@@ -92,7 +92,7 @@ func TestAstraReviewPostsCollabEntry(t *testing.T) {
 	} {
 		got := postAstra(t, h, "review", tc.body, 200)
 		e := got.Entry
-		if got.Mode != tc.mode || got.ReviewMarkdown != "## result" || e.ID != "posted" || e.Kind != "ai_review" || e.AgentName != "GPT-6.3-Astra Review" || e.Summary != "Astra 自动代码审查" || e.BodyMarkdown != got.ReviewMarkdown {
+		if got.Mode != tc.mode || got.ReviewMarkdown != "## result" || e.ID != "posted" || e.Kind != domain.WorkItemEntryKindAudit || e.BodyMarkdown != got.ReviewMarkdown {
 			t.Fatalf("%+v", got)
 		}
 		checkAstraArgs(t, "review\n"+tc.args)
@@ -120,7 +120,7 @@ func TestAstraQueueSendsMessageAndRecordsEntry(t *testing.T) {
 	req["threadId"] = "thread"
 	got := postAstra(t, h, "queue", req, 200)
 	e := got.Entry
-	if !got.Queued || got.ThreadID != "thread" || got.Output != "## result" || e.ID != "posted" || e.Kind != "debate_reply" || e.AgentName != "GPT-6.3-Astra Queue" || e.Summary != "已追加到运行中会话" || e.BodyMarkdown != "follow up" {
+	if !got.Queued || got.ThreadID != "thread" || got.Output != "## result" || e.ID != "posted" || e.Kind != domain.WorkItemEntryKindComment || e.BodyMarkdown != "follow up" {
 		t.Fatalf("%+v", got)
 	}
 	checkAstraArgs(t, "queue\n--thread\nthread\n--message\nfollow up\n--resume\n-C\n"+dir)

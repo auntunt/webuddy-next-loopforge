@@ -289,7 +289,7 @@ export function useStudioCanvas(
     let stopped = false;
     let es: EventSource | null = null;
     try {
-      es = new EventSource(`${base.replace(/\/$/, '')}/api/webuddy/events`);
+      es = new EventSource(`${base.replace(/\/$/, '')}/api/v1/events`);
       const onChanged = () => {
         if (stopped) return;
         void refreshPtySessions();
@@ -297,9 +297,12 @@ export function useStudioCanvas(
           void data.refresh(detailId).catch(() => {});
         }
       };
-      es.addEventListener('collab_changed', onChanged);
+      es.addEventListener('work_item_changed', onChanged);
+      es.addEventListener('candidate_changed', onChanged);
+      es.addEventListener('review_changed', onChanged);
+      es.addEventListener('preview_changed', onChanged);
       es.addEventListener('run_changed', onChanged);
-      es.addEventListener('issue_changed', onChanged);
+      es.addEventListener('taste_changed', onChanged);
     } catch {
       es = null;
     }
@@ -517,15 +520,20 @@ export function useStudioCanvas(
 
   async function patch(topic: CollabTopic, values: Record<string, unknown>) {
     const metricsJson = JSON.stringify({ ...metrics(topic), ...values });
+    const canvasLayout = (values.canvasLayout ?? values.canvasPos) as CollabTopic['canvasLayout'] | undefined;
     if (local[topic.id]) {
       setLocal((old) => ({
         ...old,
-        [topic.id]: { ...old[topic.id]!, topic: { ...topic, metricsJson } },
+        [topic.id]: {
+          ...old[topic.id]!,
+          topic: { ...topic, metricsJson, ...(canvasLayout ? { canvasLayout } : {}) },
+        },
       }));
       return;
     }
     await api.updateCollabTopic(base, topic.id, {
       metricsJson,
+      ...(canvasLayout ? { canvasLayout } : {}),
       expectedUpdatedAt: topic.updatedAt,
     });
     await data.refresh(topic.id);

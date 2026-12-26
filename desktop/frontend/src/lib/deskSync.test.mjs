@@ -284,41 +284,54 @@ test('WExam P1 (4f4c1a59 cold/coldme2): initial desktop startup seeing recentFin
   assert.equal(trReconn.reason, 'reconnected');
   assert.deepEqual(trReconn.coldRecentTopicIds, ['ct_cold_1']);
 
-  // findUnconfirmedRecentFinishedTopics checks each topic individually:
-  // 1) Stale /api/issues still showing in_progress -> unconfirmed (keeps syncing!)
+  // findUnconfirmedRecentFinishedTopics checks each WorkItem individually:
+  // 1) Stale WorkItem still showing running -> unconfirmed (keeps syncing!)
   const staleRemote = {
     serverUrl: 'http://127.0.0.1:8080',
     reachable: true,
     authOk: true,
-    issues: [
-      { id: 'i1', projectId: 'p1', number: 1, title: '旧已完成', status: 'done', priority: 'medium', collabTopicId: 'ct_old_done' },
-      { id: 'i2', projectId: 'p1', number: 2, title: '冷启动任务', status: 'in_progress', priority: 'medium', collabTopicId: 'ct_cold_1' },
+    issues: [],
+    workItems: [
+      { id: 'ct_old_done', key: 'WI-1', projectId: 'p1', title: '旧已完成', intentMarkdown: '', kind: 'feature', priority: 'medium', status: 'completed', deliveryStage: 'signed_off', contextVersion: 1, decisionRevision: 1, activeRound: 1, policy: {}, createdBy: 'u', updatedBy: 'u', createdAt: '', updatedAt: '' },
+      { id: 'ct_cold_1', key: 'WI-2', projectId: 'p1', title: '冷启动任务', intentMarkdown: '', kind: 'feature', priority: 'medium', status: 'active', deliveryStage: 'running', contextVersion: 1, decisionRevision: 1, activeRound: 1, policy: {}, createdBy: 'u', updatedBy: 'u', createdAt: '', updatedAt: '' },
     ],
     reviews: [],
     runs: [],
   };
   assert.deepEqual(
-    findUnconfirmedRecentFinishedTopics(['ct_old_done', 'ct_cold_1'], staleRemote, [], { ct_cold_1: 1 }),
+    findUnconfirmedRecentFinishedTopics(['ct_old_done', 'ct_cold_1'], staleRemote, null, { ct_cold_1: 1 }),
     ['ct_cold_1'],
-    'must not let an older done topic mask a stale in_progress topic!',
+    'must not let an older completed work item mask a stale running work item!',
   );
 
-  // 2) Fresh /api/issues showing in_review (coldcontrol) -> confirmed immediately (0 extra retries!)
+  // 2) Fresh WorkItem showing awaiting_review (coldcontrol) -> confirmed immediately (0 extra retries!)
   const freshRemote = {
     ...staleRemote,
-    issues: [{ id: 'i2', projectId: 'p1', number: 2, title: '冷启动任务', status: 'in_review', priority: 'medium', collabTopicId: 'ct_cold_1' }],
+    workItems: [
+      { id: 'ct_cold_1', key: 'WI-2', projectId: 'p1', title: '冷启动任务', intentMarkdown: '', kind: 'feature', priority: 'medium', status: 'awaiting_review', deliveryStage: 'awaiting_review', contextVersion: 1, decisionRevision: 1, activeRound: 1, policy: {}, createdBy: 'u', updatedBy: 'u', createdAt: '', updatedAt: '' },
+    ],
   };
-  assert.deepEqual(findUnconfirmedRecentFinishedTopics(['ct_cold_1'], freshRemote, [], { ct_cold_1: 1 }), []);
+  assert.deepEqual(findUnconfirmedRecentFinishedTopics(['ct_cold_1'], freshRemote, null, { ct_cold_1: 1 }), []);
 
-  // 3) Already signed off (resolved in collabTopics) -> confirmed immediately!
+  // 3) Already signed off (completed in workItems) -> confirmed immediately!
   assert.deepEqual(
-    findUnconfirmedRecentFinishedTopics(['ct_cold_1'], { ...staleRemote, issues: [] }, [{ id: 'ct_cold_1', status: 'resolved', activeRound: 1 }], { ct_cold_1: 1 }),
+    findUnconfirmedRecentFinishedTopics(
+      ['ct_cold_1'],
+      { ...staleRemote, workItems: [] },
+      [{ ...staleRemote.workItems[1], status: 'completed', activeRound: 1 }],
+      { ct_cold_1: 1 },
+    ),
     [],
   );
 
-  // 4) Same topic already entered a newer round (activeRound 2 > finished round 1) -> no stale confirmation loop!
+  // 4) Same work item already entered a newer round (activeRound 2 > finished round 1) -> no stale confirmation loop!
   assert.deepEqual(
-    findUnconfirmedRecentFinishedTopics(['ct_cold_1'], staleRemote, [{ id: 'ct_cold_1', status: 'active', activeRound: 2 }], { ct_cold_1: 1 }),
+    findUnconfirmedRecentFinishedTopics(
+      ['ct_cold_1'],
+      staleRemote,
+      [{ ...staleRemote.workItems[1], status: 'active', activeRound: 2 }],
+      { ct_cold_1: 1 },
+    ),
     [],
   );
 
@@ -393,15 +406,12 @@ test('P0-3 / Unstarted clarity: brand-new unstarted task, env_blocked, waiting_h
   const trBad = detectLocalSyncTransition(null, badWatermark);
   assert.deepEqual(trBad.coldRecentTopicIds, [], 'env_blocked or round-0 entries must never enroll as finished deliveries');
 
-  // 5) findUnconfirmedRecentFinishedTopics MUST skip brand-new unstarted / waiting_takeover / env_blocked topics!
+  // 5) findUnconfirmedRecentFinishedTopics MUST skip brand-new unstarted / env_blocked work items!
   const remoteUnstarted = {
     serverUrl: 'http://127.0.0.1:8080',
     reachable: true,
     authOk: true,
-    issues: [
-      { id: 'i_todo', projectId: 'p1', number: 1, title: '全新未开工', status: 'todo', priority: 'medium', collabTopicId: 'ct_new_1' },
-      { id: 'i_blk', projectId: 'p1', number: 2, title: '环境受阻', status: 'blocked', priority: 'medium', collabTopicId: 'ct_blk_1' },
-    ],
+    issues: [],
     reviews: [],
     runs: [],
   };
@@ -409,8 +419,8 @@ test('P0-3 / Unstarted clarity: brand-new unstarted task, env_blocked, waiting_h
     ['ct_new_1', 'ct_blk_1'],
     remoteUnstarted,
     [
-      { id: 'ct_new_1', status: 'active', activeRound: 0, workSummary: { state: 'waiting_takeover' } },
-      { id: 'ct_blk_1', status: 'active', activeRound: 1, workSummary: { state: 'env_blocked' } },
+      { id: 'ct_new_1', key: 'WI-10', projectId: 'p1', title: '全新未开工', intentMarkdown: '', kind: 'feature', priority: 'medium', status: 'open', deliveryStage: 'waiting_takeover', contextVersion: 1, decisionRevision: 1, activeRound: 0, policy: {}, createdBy: 'u', updatedBy: 'u', createdAt: '', updatedAt: '' },
+      { id: 'ct_blk_1', key: 'WI-11', projectId: 'p1', title: '环境受阻', intentMarkdown: '', kind: 'feature', priority: 'medium', status: 'returned', deliveryStage: 'env_blocked', contextVersion: 1, decisionRevision: 1, activeRound: 1, policy: {}, createdBy: 'u', updatedBy: 'u', createdAt: '', updatedAt: '' },
     ],
     { ct_blk_1: 1 },
   );

@@ -12,7 +12,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-	"time"
 )
 
 // DeviceIdentity returns a stable local device ID persisted under HomeDir()/device-id
@@ -56,28 +55,52 @@ func (s *Service) canContactCollabServer() bool {
 	return true
 }
 
-// SendDeviceHeartbeat registers or refreshes this Companion's authenticated device presence.
+// SendDeviceHeartbeat reports live Companion presence and tool capabilities to
+// the lightweight Cloud Hub endpoint (/api/v1/hub/devices/heartbeat).
 func (s *Service) SendDeviceHeartbeat(ctx context.Context) error {
 	if !s.canContactCollabServer() {
 		return nil
 	}
-	id, name := s.DeviceIdentity()
-	tools := []string{}
+	client := s.API()
+	if client == nil {
+		return nil
+	}
+	devID, devName := s.DeviceIdentity()
+	cfg := s.Config()
+	tools := make([]string, 0, len(s.Tools()))
 	for _, t := range s.Tools() {
-		if t.Available && (t.Kind == "tui" || t.ID == "codex" || t.ID == "claude") {
+		if t.Available && strings.TrimSpace(t.ID) != "" {
 			tools = append(tools, t.ID)
 		}
 	}
-	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	return s.API().CollabDeviceHeartbeat(reqCtx, map[string]any{
-		"deviceId":     id,
-		"name":         name,
-		"os":           runtime.GOOS,
-		"arch":         runtime.GOARCH,
-		"tools":        tools,
-		"capabilities": []string{"repo_provenance_v1", "workspace_guard_v1"},
-	})
+	var ptys []PTYSessionSummary
+	if s.PTYs != nil {
+		ptys = s.PTYs.List()
+	}
+	ptyCount := len(ptys)
+	wtCount := 0
+	if s.Worktrees != nil {
+		wtCount = len(s.Worktrees.List(ctx, ptys))
+	}
+	payload := map[string]any{
+		"deviceId":        devID,
+		"deviceName":      devName,
+		"deviceOs":        runtime.GOOS + "/" + runtime.GOARCH,
+		"clientVersion":   nonEmpty(BuildVersion, "dev"),
+		"listenAddr":      cfg.ListenAddr,
+		"cliTools":        tools,
+		"activeWorktrees": wtCount,
+		"activeSessions":  ptyCount,
+	}
+	_, err := client.SendHubDeviceHeartbeat(ctx, payload)
+	return err
+}
+
+func nonEmpty(v, fallback string) string {
+	if strings.TrimSpace(v) != "" {
+		return strings.TrimSpace(v)
+	}
+	return fallback
 }
 
 type commandMeta struct {
@@ -112,8 +135,7 @@ type commandMeta struct {
 	BasePromptMarkdown  string                 `json:"basePromptMarkdown"`
 }
 
-// PollCollabCommands flushes pending outbound events, claims queued commands for
-// this device, applies each exactly once, and enqueues durable acks.
+// PollCollabCommands flushes pending outbound events and resumes pending local loops.
 func (s *Service) PollCollabCommands(ctx context.Context) int {
 	if s.pollSem != nil {
 		select {
@@ -129,101 +151,88 @@ func (s *Service) PollCollabCommands(ctx context.Context) int {
 	if !s.canContactCollabServer() || (s.Updater != nil && s.Updater.IsReady()) {
 		return 0
 	}
-	deviceID, _ := s.DeviceIdentity()
-	reqCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-	cmds, err := s.API().ClaimCollabCommands(reqCtx, deviceID)
-	cancel()
-	if err != nil {
-		var httpErr *HTTPStatusError
-		if errors.As(err, &httpErr) && (httpErr.StatusCode == 404 || httpErr.StatusCode == 401) {
-			return 0
-		}
-		return 0
-	}
 	if s.Loops != nil {
 		s.Loops.ResumePending(ctx)
 	}
-	applied := 0
-	for _, cmd := range cmds {
-		ackStatus := "applied"
-		ackReasonCode := ""
-		ackReason := ""
-		var loopState CollabLoopState
-		var applyErr error
-		var meta commandMeta
-		if strings.TrimSpace(cmd.MetaJSON) != "" {
-			_ = json.Unmarshal([]byte(cmd.MetaJSON), &meta)
-		}
-		switch cmd.Kind {
-		case "start":
-			// Never accept an arbitrary remote path; resolve strictly from local repo/worktree config.
-			resolved, rErr := s.resolveLoop(ctx, cmd.TopicID, loopRequest{
-				RequestID:           cmd.RequestID,
-				Tool:                cmd.Tool,
-				GoalPrompt:          cmd.PayloadMarkdown,
-				BasePromptMarkdown:  meta.BasePromptMarkdown,
-				RulesMarkdown:       meta.RulesMarkdown,
-				HasRules:            meta.HasRules,
-				VerifyCmd:           meta.VerifyCmd,
-				ExpectedFiles:       meta.ExpectedFiles,
-				OnlyExts:            meta.OnlyExts,
-				ForbiddenFiles:      meta.ForbiddenFiles,
-				ForbiddenExts:       meta.ForbiddenExts,
-				HasExpectedFiles:    meta.HasExpectedFiles,
-				MaxAttempts:         meta.MaxAttempts,
-				MaxDurationSec:      meta.MaxDurationSec,
-				CommandID:           cmd.ID,
-				Round:               max(cmd.TargetRound, meta.Round),
-				ContextVersion:      meta.ContextVersion,
-				DecisionRevision:    meta.DecisionRevision,
-				HasDecisionRevision: meta.HasDecisionRevision,
-				LinkedIssueID:       meta.LinkedIssueID,
-				RepositoryID:        meta.RepositoryID,
-				BaseBranch:          meta.BaseBranch,
-				HeadCommitSHA:       meta.HeadCommitSHA,
-				WorktreeID:          meta.BoundWorkspaceID,
-				RuleRefs:            meta.RuleRefs,
-			})
-			if rErr != nil {
-				applyErr = rErr
-			} else {
-				loopState, applyErr = s.Loops.StartLoop(resolved)
-			}
-		case "continue", "reply":
-			loopState, applyErr = s.Loops.ApplyRemoteCommand(ctx, cmd, meta)
-		case "cancel":
-			if meta.HandoffCancel {
-				loopState, applyErr = s.Loops.CancelLoopAndWait(ctx, cmd.TopicID, "任务已转交给其他执行设备，本机已停止", true)
-			} else {
-				loopState, applyErr = s.Loops.CancelLoop(cmd.TopicID)
-			}
-		default:
-			applyErr = fmt.Errorf("unsupported command kind: %s", cmd.Kind)
-		}
-		if applyErr != nil {
-			if errors.Is(applyErr, errCatalogUnavailable) {
-				ackStatus = "deferred"
-				ackReasonCode = "repo_catalog_unavailable"
-				ackReason = applyErr.Error()
-				log.Printf("collab command %s (%s) deferred until repository catalog recovers: %v", cmd.ID, cmd.Kind, applyErr)
-			} else {
-				ackStatus = "rejected"
-				ackReason = applyErr.Error()
-				log.Printf("collab command %s (%s) rejected: %v", cmd.ID, cmd.Kind, applyErr)
-			}
-		} else {
-			applied++
-		}
-		s.enqueueCommandAck(ctx, cmd, deviceID, ackStatus, ackReasonCode, ackReason, loopState)
+	return 0
+}
+
+func (s *Service) applyRemoteCommand(ctx context.Context, cmd domain.CollabCommand) (string, string, string, CollabLoopState) {
+	ackStatus := "applied"
+	ackReasonCode := ""
+	ackReason := ""
+	var loopState CollabLoopState
+	var applyErr error
+	var meta commandMeta
+	if strings.TrimSpace(cmd.MetaJSON) != "" {
+		_ = json.Unmarshal([]byte(cmd.MetaJSON), &meta)
 	}
-	return applied
+	switch cmd.Kind {
+	case "start":
+		resolved, rErr := s.resolveLoop(ctx, cmd.TopicID, loopRequest{
+			RequestID:           cmd.RequestID,
+			Tool:                cmd.Tool,
+			GoalPrompt:          cmd.PayloadMarkdown,
+			BasePromptMarkdown:  meta.BasePromptMarkdown,
+			RulesMarkdown:       meta.RulesMarkdown,
+			HasRules:            meta.HasRules,
+			VerifyCmd:           meta.VerifyCmd,
+			ExpectedFiles:       meta.ExpectedFiles,
+			OnlyExts:            meta.OnlyExts,
+			ForbiddenFiles:      meta.ForbiddenFiles,
+			ForbiddenExts:       meta.ForbiddenExts,
+			HasExpectedFiles:    meta.HasExpectedFiles,
+			MaxAttempts:         meta.MaxAttempts,
+			MaxDurationSec:      meta.MaxDurationSec,
+			CommandID:           cmd.ID,
+			Round:               max(cmd.TargetRound, meta.Round),
+			ContextVersion:      meta.ContextVersion,
+			DecisionRevision:    meta.DecisionRevision,
+			HasDecisionRevision: meta.HasDecisionRevision,
+			LinkedIssueID:       meta.LinkedIssueID,
+			RepositoryID:        meta.RepositoryID,
+			BaseBranch:          meta.BaseBranch,
+			HeadCommitSHA:       meta.HeadCommitSHA,
+			WorktreeID:          meta.BoundWorkspaceID,
+			RuleRefs:            meta.RuleRefs,
+		})
+		if rErr != nil {
+			applyErr = rErr
+		} else {
+			loopState, applyErr = s.Loops.StartLoop(resolved)
+		}
+	case "continue", "reply":
+		loopState, applyErr = s.Loops.ApplyRemoteCommand(ctx, cmd, meta)
+	case "cancel":
+		if meta.HandoffCancel {
+			loopState, applyErr = s.Loops.CancelLoopAndWait(ctx, cmd.TopicID, "任务已转交给其他执行设备，本机已停止", true)
+		} else {
+			loopState, applyErr = s.Loops.CancelLoop(cmd.TopicID)
+		}
+	default:
+		applyErr = fmt.Errorf("unsupported command kind: %s", cmd.Kind)
+	}
+	if applyErr != nil {
+		if errors.Is(applyErr, errCatalogUnavailable) {
+			ackStatus = "deferred"
+			ackReasonCode = "repo_catalog_unavailable"
+			ackReason = applyErr.Error()
+			log.Printf("work-item command %s (%s) deferred until repository catalog recovers: %v", cmd.ID, cmd.Kind, applyErr)
+		} else {
+			ackStatus = "rejected"
+			ackReason = applyErr.Error()
+			log.Printf("work-item command %s (%s) rejected: %v", cmd.ID, cmd.Kind, applyErr)
+		}
+	}
+	return ackStatus, ackReasonCode, ackReason, loopState
 }
 
 func (s *Service) enqueueCommandAck(ctx context.Context, cmd domain.CollabCommand, deviceID, status, reasonCode, reason string, loopState CollabLoopState) {
 	if s.Outbox == nil {
 		return
 	}
-	payloadMap := map[string]any{
+	metaMap := map[string]any{
+		"commandId":      cmd.ID,
 		"deviceId":       deviceID,
 		"status":         status,
 		"leaseId":        loopState.LeaseID,
@@ -232,9 +241,18 @@ func (s *Service) enqueueCommandAck(ctx context.Context, cmd domain.CollabComman
 		"reason":         reason,
 	}
 	if strings.TrimSpace(reasonCode) != "" {
-		payloadMap["reasonCode"] = strings.TrimSpace(reasonCode)
+		metaMap["reasonCode"] = strings.TrimSpace(reasonCode)
 	}
-	payload, _ := json.Marshal(payloadMap)
+	metaBytes, _ := json.Marshal(metaMap)
+	bodyText := fmt.Sprintf("本地指令回执 (%s): %s", cmd.Kind, status)
+	if strings.TrimSpace(reason) != "" {
+		bodyText += " — " + strings.TrimSpace(reason)
+	}
+	payload, _ := json.Marshal(map[string]any{
+		"kind":         domain.WorkItemEntryKindHandoff,
+		"bodyMarkdown": bodyText,
+		"metaJson":     string(metaBytes),
+	})
 	eventID := "ack:" + cmd.ID + ":" + status
 	if status == "deferred" {
 		eventID = "ack:" + cmd.ID + ":deferred:" + rand.Text()[:8]
@@ -242,7 +260,7 @@ func (s *Service) enqueueCommandAck(ctx context.Context, cmd domain.CollabComman
 	_ = s.Outbox.Enqueue(OutboxEvent{
 		ID:       eventID,
 		TopicID:  cmd.TopicID,
-		Endpoint: "/api/collab/commands/" + cmd.ID + "/ack",
+		Endpoint: workItemsAPIPath(cmd.TopicID) + "/entries",
 		Payload:  payload,
 	})
 	s.Outbox.Flush(ctx)

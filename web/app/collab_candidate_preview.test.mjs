@@ -202,13 +202,13 @@ test('renders frozen version identity, V1->V2 trajectory, and launches isolated 
   // Reset must call /reset then re-launch fresh code (otc_3)
   const resetBtn = h.previewHost.querySelector('[data-preview-reset]');
   await resetBtn.onclick();
-  assert.ok(h.calls.some(c => c.path === '/api/webuddy/preview/candidates/dc_v2/reset' && c.method === 'POST'));
+  assert.ok(h.calls.some(c => c.path.endsWith('/candidates/dc_v2/preview/reset') && c.method === 'POST'));
   assert.match(h.previewHost.innerHTML, /code=otc_3/);
 
   // Stop must call /stop and hide panel
   const stopBtn = h.previewHost.querySelector('[data-preview-stop]');
   await stopBtn.onclick();
-  assert.ok(h.calls.some(c => c.path === '/api/webuddy/preview/candidates/dc_v2/stop' && c.method === 'POST'));
+  assert.ok(h.calls.some(c => c.path.endsWith('/candidates/dc_v2/preview/stop') && c.method === 'POST'));
   assert.equal(h.previewHost.hidden, true);
 });
 

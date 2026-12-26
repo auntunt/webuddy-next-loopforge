@@ -45,6 +45,8 @@
   <link rel="stylesheet" href="/app/approvals-harness.css?v=20261030ap1">
   <link rel="stylesheet" href="/app/webuddy-core.css?v=20261125p2">
   <link rel="stylesheet" href="/app/t3-theme.css?v=20261207t3c">
+  <link rel="stylesheet" href="/app/warm-collab.css?v=20261225ade1">
+  <link rel="stylesheet" href="/app/ade-workitems.css?v=20261225ade1">
   <style>
     .boot-loader{position:fixed;inset:0;z-index:2147483000;display:flex;align-items:center;justify-content:center;background:#0a0e16;background:var(--bg,#0a0e16);color:#94a3bd;color:var(--muted,#94a3bd);transition:opacity .18s ease}
     [data-theme=light] .boot-loader{background:#f5f7fb;background:var(--bg,#f5f7fb);color:#475569;color:var(--muted,#475569)}
@@ -81,50 +83,50 @@
         <span class="rail-label">工作台</span>
       </button>
 
-      <!-- 2. 协作文档 / 需求（工单） -->
-      <button class="rail-btn nav" data-view="collab" data-tooltip="协作文档" aria-label="协作文档">
+      <!-- 2. 交付聚焦 (WorkItems) / 需求（工单） -->
+      <button class="rail-btn nav" data-view="collab" data-tooltip="交付聚焦" aria-label="交付聚焦">
         <svg class="agent-icon harness-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M14 3H6v18h12V7zM14 3v5h4M9 12h6M9 16h6"/></svg>
-        <span class="rail-label">协作</span>
+        <span class="rail-label">交付</span>
         <span id="collabNavBadge" class="nav-badge" hidden></span>
       </button>
-      <button class="rail-btn nav" data-view="issues" data-tooltip="需求与任务" aria-label="需求">
+      <button class="rail-btn nav" data-view="issues" data-ade-gov="1" data-tooltip="需求与任务" aria-label="需求">
         <svg class="agent-icon harness-icon" data-icon="form" data-icon-motion="idle" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><rect x="4" y="3.5" width="16" height="17" rx="2"/><path d="M8 8h8"/><path class="form-fields" d="M8 12h8M8 16h5"/></svg>
         <span class="rail-label">需求</span>
       </button>
 
       <!-- 2.5 运行记录（直达正在执行与历史交付） -->
-      <button class="rail-btn nav" data-jump="runs" data-nav-match="runs" data-tooltip="运行记录" aria-label="运行记录">
+      <button class="rail-btn nav" data-jump="runs" data-ade-gov="1" data-nav-match="runs" data-tooltip="运行记录" aria-label="运行记录">
         <svg class="agent-icon harness-icon" data-icon="runs" data-icon-motion="idle" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="9"/><path class="motion-target" d="M10 9l5 3-5 3z"/></svg>
         <span class="rail-label">运行</span>
       </button>
 
       <!-- 3. 流程模板 (SOP) -->
-      <button class="rail-btn nav" data-view="sops" data-pro-only="1" data-nav-match="flow" data-tooltip="执行流程 (SOP)" aria-label="流程模板">
+      <button class="rail-btn nav" data-view="sops" data-ade-gov="1" data-pro-only="1" data-nav-match="flow" data-tooltip="执行流程 (SOP)" aria-label="流程模板">
         <svg class="agent-icon harness-icon" data-icon="workflow" data-icon-motion="idle" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle class="node-a" cx="6" cy="6" r="2.2" fill="currentColor" fill-opacity="0"/><circle class="node-b" cx="6" cy="18" r="2.2" fill="currentColor" fill-opacity="0"/><circle class="node-c" cx="18" cy="12" r="2.2" fill="currentColor" fill-opacity="0"/><path pathLength="1" d="M8.2 6C12 6 14 8.2 16.45 10.45M8.2 18C12 18 14 15.8 16.45 13.55"/><path class="signal" pathLength="1" d="M8.2 6C12 6 14 8.2 16.45 10.45M8.2 18C12 18 14 15.8 16.45 13.55" opacity="0" stroke-width="2.5"/></svg>
         <span class="rail-label">流程</span>
       </button>
 
-      <!-- 4. 知识库与代码图谱 (Webuddy Core) -->
-      <button class="rail-btn nav" data-view="knowledgebase" data-tooltip="知识库与资料" aria-label="知识库">
+      <!-- 4. 知识库与品味图谱 (Webuddy Core) -->
+      <button class="rail-btn nav" data-view="knowledgebase" data-tooltip="知识库与品味图谱" aria-label="知识库">
         <svg class="agent-icon harness-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
-        <span class="rail-label">资料库</span>
+        <span class="rail-label">品味库</span>
       </button>
 
       <!-- 5. 审查（代码审查 + 流程确认，内置自动验证抽屉） -->
-      <button class="rail-btn nav" data-view="codereview" data-nav-match="approvals" data-tooltip="审查与流程确认" aria-label="审查">
+      <button class="rail-btn nav" data-view="codereview" data-ade-gov="1" data-nav-match="approvals" data-tooltip="审查与流程确认" aria-label="审查">
         <svg class="agent-icon harness-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/><line x1="14" y1="4" x2="10" y2="20"/></svg>
         <span class="rail-label">审查</span>
         <span id="approvalNavBadge" class="nav-badge" hidden></span>
       </button>
 
       <!-- 7. 效能统计 -->
-      <button class="rail-btn nav" data-view="observability" data-pro-only="1" data-tooltip="统计与用量" aria-label="统计">
+      <button class="rail-btn nav" data-view="observability" data-ade-gov="1" data-pro-only="1" data-tooltip="统计与用量" aria-label="统计">
         <svg class="agent-icon harness-icon" data-icon="chart" data-icon-motion="idle" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M4 19V5"/><path d="M4 19h16"/><path d="M8 17V9"/><path d="M12 17V7"/><path d="M16 17v-5"/></svg>
         <span class="rail-label">统计</span>
       </button>
 
       <!-- 9. 团队与租户管理 -->
-      <button class="rail-btn nav" data-view="platform" data-pro-only="1" data-tooltip="团队管理" aria-label="团队管理">
+      <button class="rail-btn nav" data-view="platform" data-ade-gov="1" data-pro-only="1" data-tooltip="团队管理" aria-label="团队管理">
         <svg class="agent-icon harness-icon" data-icon="users" data-icon-motion="idle" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="9" cy="8" r="3"/><path d="M3 20v-1a6 6 0 0 1 12 0v1"/><path d="M16 5a3 3 0 0 1 0 6"/><path d="M17 14a5 5 0 0 1 4 5v1"/></svg>
         <span class="rail-label">团队</span>
       </button>
@@ -206,6 +208,10 @@
   <!-- 顶栏：页面上下文 + 全局项目切换 + 关键操作 -->
   <header class="topbar">
     <div class="page-context"><b id="pageTitle">AI 工作台</b></div>
+    <div class="ade-mode-switch" id="adeModeSwitch" role="group" aria-label="工作模式切换">
+      <button type="button" class="ade-mode-btn is-active" data-ade-mode="focus" aria-pressed="true">交付视图</button>
+      <button type="button" class="ade-mode-btn" data-ade-mode="governance" aria-pressed="false">工程治理</button>
+    </div>
     <button id="commandPaletteTrigger" class="command-trigger" type="button"><span><svg class="agent-icon harness-icon" data-icon="search" data-icon-motion="idle" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg></span><b>搜索需求、运行、SOP 或 Agent</b><kbd id="commandPaletteKbd">Ctrl+K</kbd></button>
     <div class="topbar-spacer"></div>
     <div class="topbar-project" id="topbarTenantWrap" style="margin-right:6px">
@@ -1416,6 +1422,8 @@
   <script src="/app/hover-ink.js"></script>
   <script src="/app/sidebar-mode-motion.js"></script>
   <script src="/app/sliding-tabs.js?v=20261121lang1"></script>
+  <script src="/app/ade-taste-graph.js?v=20261225ade1"></script>
+  <script src="/app/ade-workitems.js?v=20261225ade1"></script>
   <script src="/app/collab.js"></script>
   <script src="/app/start.js"></script>
   </div>

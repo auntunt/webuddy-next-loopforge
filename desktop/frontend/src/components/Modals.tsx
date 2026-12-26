@@ -508,16 +508,18 @@ export function SettingsModal({
               className="h-8 w-full rounded-md border border-[var(--border)] bg-[var(--background)] px-2.5 text-[12.5px] outline-none focus:border-[var(--primary)]"
             />
           </div>
-          <div className="mb-2.5">
-            <label className="mb-1 block text-[11.5px] text-[var(--muted-foreground)]">仓库本地路径映射 JSON</label>
+          <details className="mb-2.5 rounded border border-[var(--border)]/60 bg-[var(--background)]/30 p-2">
+            <summary className="cursor-pointer text-[11px] text-[var(--muted-foreground)]">
+              内部路径缓存（自动维护，无需手填）
+            </summary>
             <textarea
               rows={3}
               value={repoPaths}
               disabled={busy}
               onChange={e => setRepoPaths(e.target.value)}
-              className="w-full rounded-md border border-[var(--border)] bg-[var(--background)] p-2 font-mono text-[11.5px] outline-none focus:border-[var(--primary)]"
+              className="mt-1.5 w-full rounded-md border border-[var(--border)] bg-[var(--background)] p-2 font-mono text-[11.5px] outline-none focus:border-[var(--primary)]"
             />
-          </div>
+          </details>
           <div className="mb-2.5">
             <label className="mb-1 block text-[11.5px] text-[var(--muted-foreground)]">Runner Bootstrap Token（可选）</label>
             <input
@@ -588,12 +590,12 @@ export function ManualTasteModal({ open, onClose, onSave }: ManualTasteModalProp
   return (
     <div onClick={onClose} className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm">
       <div onClick={e => e.stopPropagation()} className="w-[460px] max-w-[94vw] rounded-xl bg-[var(--popover)] p-4.5 shadow-[var(--shadow-popover)]">
-        <h3 className="mb-3.5 text-[14.5px] font-semibold">补充个人工程品味 / 约束</h3>
+        <h3 className="mb-3.5 text-[14.5px] font-semibold">补充项目经验 / 规范</h3>
         <div className="mb-3">
           <label className="mb-1 block text-[11.5px] text-[var(--muted-foreground)]">所属维度</label>
           <select value={dim} onChange={e => setDim(e.target.value)} className="h-8 w-full rounded-md border border-[var(--border)] bg-[var(--background)] px-2 text-[12.5px] outline-none">
             <option value="architecture">架构边界与分层</option>
-            <option value="coding_taste">编码品味与风格</option>
+            <option value="coding_taste">编码习惯与规范</option>
             <option value="anti_pattern">避坑红线与纠偏</option>
             <option value="workflow">研发协作与流程</option>
             <option value="domain_rule">业务规则与约束</option>

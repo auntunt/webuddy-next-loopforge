@@ -15,8 +15,10 @@ import (
 // DeepLinkAction represents a parsed webuddy:// URL command.
 type DeepLinkAction struct {
 	Raw        string `json:"raw"`
-	Action     string `json:"action"` // eject | open | wake | topic | pair
-	TopicID    string `json:"topicId,omitempty"`
+	Action       string `json:"action"` // eject | open | wake | topic | pair | continue
+	TopicID      string `json:"topicId,omitempty"`
+	CheckpointID string `json:"checkpointId,omitempty"`
+	CollabMode   string `json:"collabMode,omitempty"` // handoff | co_work | watch
 	TicketID   string `json:"ticketId,omitempty"`
 	ProjectID  string `json:"projectId,omitempty"`
 	ReviewID   string `json:"reviewId,omitempty"`
@@ -41,11 +43,15 @@ type DeepLinkAction struct {
 
 // DeepLinkResult summarizes the outcome of dispatching a webuddy:// action.
 type DeepLinkResult struct {
+	OK              bool                    `json:"ok"`
 	Action          string                  `json:"action"`
 	ReadOnly        bool                    `json:"readOnly,omitempty"`
 	TopicID         string                  `json:"topicId,omitempty"`
 	TopicTitle      string                  `json:"topicTitle,omitempty"`
 	ProjectID       string                  `json:"projectId,omitempty"`
+	CheckpointID    string                  `json:"checkpointId,omitempty"`
+	WorktreeID      string                  `json:"worktreeId,omitempty"`
+	WorktreePath    string                  `json:"worktreePath,omitempty"`
 	ServerURL       string                  `json:"serverUrl,omitempty"`
 	Verified        bool                    `json:"verified,omitempty"`
 	Located         bool                    `json:"located,omitempty"`
@@ -58,6 +64,7 @@ type DeepLinkResult struct {
 	WokeTool        string                  `json:"wokeTool,omitempty"`
 	ServerSynced    bool                    `json:"serverSynced,omitempty"`
 	Code            string                  `json:"code,omitempty"`
+	Error           string                  `json:"error,omitempty"`
 	Message         string                  `json:"message"`
 }
 
@@ -105,7 +112,7 @@ func ParseDeepLink(rawURL string) (*DeepLinkAction, error) {
 		}
 	}
 	switch action {
-	case "eject", "open", "wake":
+	case "eject", "open", "wake", "continue":
 	case "topic", "locate":
 		action = "topic"
 	case "pair", "join":
@@ -121,6 +128,11 @@ func ParseDeepLink(rawURL string) (*DeepLinkAction, error) {
 	if action == "topic" && topicID == "" && pathRest != "" && !strings.Contains(pathRest, "/") {
 		topicID = pathRest
 	}
+	checkpointID := strings.TrimSpace(firstNonEmptyStr(q.Get("checkpointId"), q.Get("cp")))
+	if action == "continue" && checkpointID == "" && pathRest != "" && !strings.Contains(pathRest, "/") {
+		checkpointID = pathRest
+	}
+	collabMode := strings.ToLower(strings.TrimSpace(firstNonEmptyStr(q.Get("mode"), q.Get("collabMode"))))
 	code := strings.TrimSpace(firstNonEmptyStr(q.Get("code"), q.Get("pairCode"), q.Get("inviteCode")))
 	serverURL := strings.TrimRight(strings.TrimSpace(firstNonEmptyStr(q.Get("server"), q.Get("serverUrl"))), "/")
 
@@ -129,6 +141,13 @@ func ParseDeepLink(rawURL string) (*DeepLinkAction, error) {
 			Status: http.StatusBadRequest,
 			Code:   "topic_id_required",
 			Msg:    "只读议题链接缺少 topicId",
+		}
+	}
+	if action == "continue" && checkpointID == "" && strings.TrimSpace(q.Get("projectId")) == "" {
+		return nil, &OnboardingError{
+			Status: http.StatusBadRequest,
+			Code:   "checkpoint_or_project_required",
+			Msg:    "接力链接缺少 checkpointId 或 projectId",
 		}
 	}
 	if action == "pair" && code == "" {
@@ -141,8 +160,10 @@ func ParseDeepLink(rawURL string) (*DeepLinkAction, error) {
 
 	return &DeepLinkAction{
 		Raw:        SanitizeDeepLinkURL(rawURL),
-		Action:     action,
-		TopicID:    topicID,
+		Action:       action,
+		TopicID:      topicID,
+		CheckpointID: checkpointID,
+		CollabMode:   collabMode,
 		TicketID:   strings.TrimSpace(q.Get("ticketId")),
 		ProjectID:  strings.TrimSpace(q.Get("projectId")),
 		ReviewID:   strings.TrimSpace(q.Get("reviewId")),
@@ -198,6 +219,7 @@ func DispatchDeepLink(ctx context.Context, svc *Service, rawURL string, tryDaemo
 			return nil, jErr
 		}
 		res := &DeepLinkResult{
+			OK:        true,
 			Action:    "pair",
 			ReadOnly:  true,
 			Paired:    true,
@@ -222,6 +244,78 @@ func DispatchDeepLink(ctx context.Context, svc *Service, rawURL string, tryDaemo
 		}
 		return res, nil
 
+	case "continue":
+		if act.CheckpointID != "" {
+			cpRes, err := svc.ContinueFromCheckpoint(ctx, ContinueCheckpointRequest{
+				CheckpointID: act.CheckpointID,
+				CollabMode:   act.CollabMode,
+				Wake:         act.Terminal,
+				Tool:         act.Tool,
+			})
+			if err != nil {
+				return nil, err
+			}
+			woke := ""
+			if cpRes.ModelCallsMade > 0 {
+				woke = cpRes.ToolID
+			}
+			ok := cpRes.Status == "restored" || cpRes.Status == "discussion_only"
+			wtID, wtPath := "", ""
+			if cpRes.Worktree != nil {
+				wtID = cpRes.Worktree.ID
+				wtPath = cpRes.Worktree.Path
+			}
+			errMsg := ""
+			if !ok {
+				errMsg = cpRes.Message
+			}
+			return &DeepLinkResult{
+				OK:           ok,
+				Action:       "continue",
+				ProjectID:    cpRes.ProjectID,
+				TopicID:      cpRes.WorkItemID,
+				CheckpointID: cpRes.CheckpointID,
+				WorktreeID:   wtID,
+				WorktreePath: wtPath,
+				Verified:     cpRes.CodeRestored && cpRes.TreeMatched,
+				Worktree:     cpRes.Worktree,
+				WokeTool:     woke,
+				Code:         cpRes.Status,
+				Error:        errMsg,
+				Message:      cpRes.Message,
+			}, nil
+		}
+		prepRes, err := svc.EnsureProjectReady(ctx, EnsureProjectReadyRequest{
+			ProjectID: act.ProjectID,
+			TicketID:  act.TicketID,
+			Branch:    act.Branch,
+		})
+		if err != nil {
+			return nil, err
+		}
+		ok := prepRes.CodeReady && prepRes.Worktree != nil
+		wtID, wtPath := "", ""
+		if prepRes.Worktree != nil {
+			wtID = prepRes.Worktree.ID
+			wtPath = prepRes.Worktree.Path
+		}
+		errMsg := ""
+		if !ok {
+			errMsg = prepRes.Message
+		}
+		return &DeepLinkResult{
+			OK:           ok,
+			Action:       "continue",
+			ProjectID:    prepRes.ProjectID,
+			WorktreeID:   wtID,
+			WorktreePath: wtPath,
+			Verified:     prepRes.CodeReady,
+			Worktree:     prepRes.Worktree,
+			Code:         prepRes.ActionCode,
+			Error:        errMsg,
+			Message:      prepRes.Message,
+		}, nil
+
 	case "open":
 		target := act.Path
 		if target == "" {
@@ -232,6 +326,7 @@ func DispatchDeepLink(ctx context.Context, svc *Service, rawURL string, tryDaemo
 			return nil, err
 		}
 		return &DeepLinkResult{
+			OK:       true,
 			Action:   "open",
 			WokeTool: app,
 			Message:  fmt.Sprintf("Opened %s in %s", target, app),
@@ -258,6 +353,7 @@ func DispatchDeepLink(ctx context.Context, svc *Service, rawURL string, tryDaemo
 			}
 		}
 		return &DeepLinkResult{
+			OK:       true,
 			Action:   "wake",
 			WokeTool: tool,
 			Message:  fmt.Sprintf("Woke %s in %s", tool, target),

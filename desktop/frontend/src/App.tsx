@@ -8,7 +8,7 @@ import { RightDrawer } from './components/RightDrawer';
 import { TasteGraphView } from './components/TasteGraphView';
 import { CommandPalette, type PaletteCommand } from './components/CommandPalette';
 import { ContextClearModal, ContextConflictModal, ManualTasteModal, NewWorktreeModal, RemoveWorktreeModal, ReusedDaemonQuitModal, SettingsModal } from './components/Modals';
-import { ApiError, companionApi, getBridgeURL } from './lib/api';
+import { ApiError, companionApi, getBridgeURL, resolveDefaultBridgeURL } from './lib/api';
 import { StudioWorkspace, type UnifiedStudioSection } from './studio/StudioWorkspace';
 import { webuddyCompanionApi, type CollabTopic } from './studio/client';
 import { nextTopicOpenRequest, type TopicOpenRequest } from './studio/state/studioFocusHelpers';
@@ -66,7 +66,7 @@ import {
   syncRetentionWithStateSessions,
   type TerminalRetentionState,
 } from './lib/terminalSessions';
-import type { BackendHealth, BridgeStatus, ContextSnippet, ContextStaleStatus, DistillationReport, PTYSessionSummary, PendingCollabLoop, RemoteSnapshot, RiskCheckResult, StateResponse, WorkspaceSessionSync } from './lib/types';
+import type { BackendHealth, BridgeStatus, ContextSnippet, ContextStaleStatus, DistillationReport, PTYSessionSummary, PendingCollabLoop, RemoteSnapshot, RiskCheckResult, StateResponse, WorkItem, WorkspaceSessionSync } from './lib/types';
 
 const THEME_KEY = 'wb-companion:theme';
 
@@ -77,13 +77,17 @@ export default function App() {
   });
   // Keep the terminal subtree alive when returning to the desk or switching unified studio views.
   const [surface, setSurface] = useState<'start' | 'desk' | 'canvas' | 'flow' | 'collab' | 'kb' | 'local'>('start');
-  const [bridgeBase, setBridgeBase] = useState('http://127.0.0.1:17390');
+  const [bridgeBase, setBridgeBase] = useState(() => resolveDefaultBridgeURL());
   const [studioMounted, setStudioMounted] = useState(false);
   const [studioTopicRequest, setStudioTopicRequest] = useState<TopicOpenRequest>(null);
   const studioTopicNonceRef = useRef(0);
   const [collabTopics, setCollabTopics] = useState<CollabTopic[]>([]);
   const collabTopicsRef = useRef<CollabTopic[]>([]);
   collabTopicsRef.current = collabTopics;
+  const [workItems, setWorkItems] = useState<WorkItem[]>([]);
+  const workItemsRef = useRef<WorkItem[]>([]);
+  workItemsRef.current = workItems;
+  const loadDistillRef = useRef<(() => Promise<void>) | null>(null);
   const recentFinishedRoundsRef = useRef<Record<string, number>>({});
   const home = surface !== 'local';
   const deskSection: UnifiedNavSection =
@@ -246,6 +250,10 @@ export default function App() {
         collabTopicsRef.current = res.topics;
         setCollabTopics(res.topics);
       }
+      if (Array.isArray(res.workItems)) {
+        workItemsRef.current = res.workItems;
+        setWorkItems(res.workItems);
+      }
     } catch {
       // non-blocking when offline or not signed in
     }
@@ -287,7 +295,7 @@ export default function App() {
             : findUnconfirmedRecentFinishedTopics(
                 pendingTopics,
                 merged.remote,
-                collabTopicsRef.current,
+                workItemsRef.current.length ? workItemsRef.current : merged.remote?.workItems,
                 recentFinishedRoundsRef.current,
               );
           const confirmed = !merged.stale && remaining.length === 0;
@@ -401,7 +409,7 @@ export default function App() {
       const unconfirmed = findUnconfirmedRecentFinishedTopics(
         transition.coldRecentTopicIds,
         remoteDataRef.current,
-        collabTopicsRef.current,
+        workItemsRef.current.length ? workItemsRef.current : remoteDataRef.current?.workItems,
         nextSnap.recentFinishedRounds,
       );
       if (unconfirmed.length > 0) {
@@ -509,7 +517,9 @@ export default function App() {
 
   const pendingReviewCount =
     remoteData && remoteData.authOk && !remoteData.user?.isGuest && (remoteData.reachable || remoteStale)
-      ? (remoteData.issues || []).filter(i => i.status === 'in_review').length
+      ? (workItems.length > 0 ? workItems : remoteData.workItems || []).filter(
+          wi => wi.status === 'awaiting_review' || wi.status === 'awaiting_signoff',
+        ).length || (remoteData.issues || []).filter(i => i.status === 'in_review').length
       : 0;
 
   useEffect(() => {
@@ -543,17 +553,30 @@ export default function App() {
     if (typeof EventSource === 'undefined') return;
     let debounceTimer: number | null = null;
     const scheduleSync = (ev?: MessageEvent) => {
-      // If a server-side collab_changed event arrives for a topic whose linked issue
-      // in /api/issues is still lagging behind a read cache (e.g. fast <600ms task or
-      // peer delivery), enroll it in the bounded progressive confirmation schedule.
+      // If a server-side WorkItem/Candidate/Review SSE event arrives before the cached snapshot
+      // catches up, enroll it in the bounded progressive confirmation schedule.
       if (ev?.data && typeof ev.data === 'string') {
         try {
-          const parsed = JSON.parse(ev.data) as { type?: string; entityId?: string };
-          const eid = String(parsed?.entityId || '').trim();
-          if (parsed?.type === 'collab_changed' && eid.startsWith('ct_')) {
-            const curIssues = remoteDataRef.current?.issues || [];
-            const linked = curIssues.find(i => i.collabTopicId === eid);
-            if (!linked || (linked.status !== 'in_review' && linked.status !== 'done')) {
+          const parsed = JSON.parse(ev.data) as { type?: string; entityId?: string; id?: string };
+          const eid = String(parsed?.entityId || parsed?.id || '').trim();
+          const kind = String(parsed?.type || ev.type || '').trim();
+          if (kind === 'taste_changed') {
+            void loadDistillRef.current?.();
+          }
+          if (
+            eid &&
+            (kind === 'work_item_changed' || kind === 'candidate_changed' || kind === 'review_changed')
+          ) {
+            const curItems = workItemsRef.current.length
+              ? workItemsRef.current
+              : remoteDataRef.current?.workItems || [];
+            const item = curItems.find(wi => wi.id === eid);
+            if (
+              !item ||
+              (item.status !== 'awaiting_review' &&
+                item.status !== 'awaiting_signoff' &&
+                item.status !== 'completed')
+            ) {
               const mergedTopics = new Set([...pendingFinishedTopicsRef.current, eid]);
               pendingFinishedTopicsRef.current = Array.from(mergedTopics);
               deliveryConfirmAttemptsRef.current = 0;
@@ -571,10 +594,13 @@ export default function App() {
         void loadCollabTopics();
       }, 250);
     };
-    const es = new EventSource(`${bridgeBase}/api/webuddy/events`);
-    es.addEventListener('collab_changed', scheduleSync as EventListener);
-    es.addEventListener('issue_changed', scheduleSync as EventListener);
+    const es = new EventSource(`${bridgeBase}/api/v1/events`);
+    es.addEventListener('work_item_changed', scheduleSync as EventListener);
+    es.addEventListener('candidate_changed', scheduleSync as EventListener);
+    es.addEventListener('review_changed', scheduleSync as EventListener);
+    es.addEventListener('preview_changed', scheduleSync as EventListener);
     es.addEventListener('run_changed', scheduleSync as EventListener);
+    es.addEventListener('taste_changed', scheduleSync as EventListener);
     return () => {
       if (debounceTimer !== null) window.clearTimeout(debounceTimer);
       es.close();
@@ -738,6 +764,7 @@ export default function App() {
       setDistillLoading(false);
     }
   }, [notify]);
+  loadDistillRef.current = loadDistill;
 
   useEffect(() => {
     loadState();
@@ -976,6 +1003,24 @@ export default function App() {
         case 'topic_error':
           if (res.message) notify(res.message, 'err');
           break;
+        case 'continue':
+          notify(res.message || '已恢复交接工作现场', res.verified ? 'ok' : 'info');
+          if (res.shouldReloadState) {
+            void Promise.all([loadState(), loadRemote(), loadCollabTopics()]).then(() => {
+              if (res.worktreeId) {
+                setSelectedWtId(res.worktreeId);
+                setActiveView('tui');
+              } else if (res.topicId) {
+                openInAppTopic(res.topicId);
+              }
+            });
+          } else if (res.worktreeId) {
+            setSelectedWtId(res.worktreeId);
+            setActiveView('tui');
+          } else if (res.topicId) {
+            openInAppTopic(res.topicId);
+          }
+          break;
         case 'legacy_action':
           if (res.message) notify(res.message, 'ok');
           if (res.shouldReloadState) void loadState();
@@ -1091,7 +1136,10 @@ export default function App() {
     }
     setRetryingSessionId(failed.id);
     try {
-      const boundTopicId = targetWorktree.ticketId?.startsWith('ct_') ? targetWorktree.ticketId : undefined;
+      const boundTopicId =
+        targetWorktree.ticketId?.startsWith('wi_') || targetWorktree.ticketId?.startsWith('ct_')
+          ? targetWorktree.ticketId
+          : undefined;
       const res = await companionApi.startPTY({
         worktreeId: targetWorktree.id,
         tool: failed.toolId,
@@ -1132,7 +1180,10 @@ export default function App() {
       return;
     }
     try {
-      const boundTopicId = currentWorktree.ticketId?.startsWith('ct_') ? currentWorktree.ticketId : undefined;
+      const boundTopicId =
+        currentWorktree.ticketId?.startsWith('wi_') || currentWorktree.ticketId?.startsWith('ct_')
+          ? currentWorktree.ticketId
+          : undefined;
       const res = await companionApi.startPTY({ worktreeId: currentWorktree.id, tool, topicId: boundTopicId, cols: 110, rows: 32 });
       if (res.contextStale && typeof res.contextStale.status === 'string' && res.contextStale.status.trim() !== '') {
         const launchScopeKey = kbScopeKey(currentWorktree.projectId, currentWorktree.id);
@@ -1733,7 +1784,7 @@ export default function App() {
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-[var(--background)] text-[var(--foreground)]">
       {home && <DeskHome
-        state={stateData} remote={remoteData} onboarding={onboardingStatus} collabTopics={collabTopics} summary={bgSummary}
+        state={stateData} remote={remoteData} onboarding={onboardingStatus} workItems={workItems} collabTopics={collabTopics} summary={bgSummary}
         checked={!!backendHealth.lastCheckedAt} stale={remoteStale} refreshing={refreshing}
         syncingDelivery={syncingDelivery}
         dark={dark} compact={sidebarCollapsed}
@@ -1769,7 +1820,7 @@ export default function App() {
         }
         collapse={() => setSidebarCollapsed(c => !c)}
         toggleDark={toggleTheme}
-        refresh={() => {void loadState(); void loadRemote(); void loadOnboardingStatus(); void loadCollabTopics(); void refreshPendingLoops(); void loadWorkspaceSessions();}}
+        refresh={() => Promise.all([loadState(), loadRemote(), loadOnboardingStatus(), loadCollabTopics(), refreshPendingLoops(), loadWorkspaceSessions()]).then(() => undefined)}
         search={() => setPaletteOpen(true)} settings={() => setSettingsOpen(true)}
         create={() => setNewWtOpen(true)}
         local={id => { if (id) setSelectedWtId(id); setActiveView('tui'); }}
@@ -1985,7 +2036,16 @@ export default function App() {
                 loading={distillLoading}
                 onScan={loadDistill}
                 onAddManual={() => setManualTasteOpen(true)}
-                onAction={async (action, atom) => {
+                onDistillWorkItem={async workItemId => {
+                  try {
+                    await companionApi.distillFromWorkItem(workItemId);
+                    notify('已从工作项提炼品味原子', 'ok');
+                    await loadDistill();
+                  } catch (e) {
+                    notify((e as Error).message, 'err');
+                  }
+                }}
+                onAction={async (action, atom, opts) => {
                   try {
                     if (action === 'approve' || action === 'dismiss') {
                       await companionApi.saveTasteAtom({
@@ -1994,7 +2054,11 @@ export default function App() {
                       });
                       notify(action === 'approve' ? '已确认为个人工程品味' : '已忽略', 'ok');
                     } else if (action === 'publish') {
-                      await companionApi.publishTasteAtom(atom, currentWorktree?.projectId || '');
+                      await companionApi.publishTasteAtom(
+                        atom,
+                        currentWorktree?.projectId || atom.projectId || '',
+                        { promoteAsRule: opts?.promoteAsRule ?? true },
+                      );
                       notify('已同步至 Webuddy 团队共享知识库', 'ok');
                     }
                     await loadDistill();
@@ -2007,10 +2071,11 @@ export default function App() {
             )}
           </main>
 
-          <RightDrawer
+            <RightDrawer
             open={drawerOpen}
             tab={drawerTab}
             onChangeTab={setDrawerTab}
+            worktreePath={currentWorktree?.path || ''}
             snippets={kbSnippets}
             selectedKeySet={selectedKeySet}
             summary={kbSummary}

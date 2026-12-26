@@ -44,7 +44,7 @@ func TestTakeoverAndPreviewCompanionProxy_RoundtripAndZeroBearerLeak(t *testing.
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			_, _ = w.Write([]byte(`<!doctype html><html><body>proxied-wexam-frame</body></html>`))
 
-		case r.Method == http.MethodPost && r.URL.Path == "/api/webuddy/preview/candidates/cand-v1/launch":
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/work-items/t-1/candidates/cand-v1/preview/launch":
 			mu.Lock()
 			lastAPIAuthHeader = r.Header.Get("Authorization")
 			mu.Unlock()
@@ -52,12 +52,12 @@ func TestTakeoverAndPreviewCompanionProxy_RoundtripAndZeroBearerLeak(t *testing.
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`{"ok":true,"state":"running","running":true,"authBootstrapUrl":"/app-preview/_cand/cand-v1/_auth?code=abc"}`))
 
-		case r.Method == http.MethodPost && r.URL.Path == "/api/webuddy/preview/candidates/cand-v2/launch":
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/work-items/t-1/candidates/cand-v2/preview/launch":
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusAccepted)
 			_, _ = w.Write([]byte(`{"ok":true,"state":"queued","queued":true,"queuePosition":1}`))
 
-		case r.Method == http.MethodGet && r.URL.Path == "/api/collab/topics/t-1/candidates/cand-v1/snapshot":
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/work-items/t-1/candidates/cand-v1/snapshot":
 			mu.Lock()
 			lastAPIAuthHeader = r.Header.Get("Authorization")
 			mu.Unlock()
@@ -67,8 +67,7 @@ func TestTakeoverAndPreviewCompanionProxy_RoundtripAndZeroBearerLeak(t *testing.
 			w.Header().Set("X-Webuddy-Archive-Sha256", "deadbeef")
 			_, _ = w.Write([]byte("RAW-TAR-GZ-BYTES"))
 
-		case strings.HasPrefix(r.URL.Path, "/api/collab/topics/t-1/candidates/cand-v1/") ||
-			strings.HasPrefix(r.URL.Path, "/api/webuddy/preview/candidates/cand-v1/"):
+		case strings.HasPrefix(r.URL.Path, "/api/v1/work-items/t-1/candidates/cand-v1/"):
 			mu.Lock()
 			lastAPIAuthHeader = r.Header.Get("Authorization")
 			mu.Unlock()
@@ -113,7 +112,7 @@ func TestTakeoverAndPreviewCompanionProxy_RoundtripAndZeroBearerLeak(t *testing.
 	}
 
 	// 1. Authenticated API proxy routes inject Companion Bearer token and preserve 200/202 & headers.
-	wLaunch := doReq(http.MethodPost, "/api/webuddy/preview/candidates/cand-v1/launch", map[string]any{"projectId": "proj-wexam"}, map[string]string{
+	wLaunch := doReq(http.MethodPost, "/api/v1/work-items/t-1/candidates/cand-v1/preview/launch", map[string]any{"projectId": "proj-wexam"}, map[string]string{
 		"Origin": "wails://wails",
 	})
 	if wLaunch.Code != http.StatusOK || !strings.Contains(wLaunch.Body.String(), "/app-preview/_cand/cand-v1/_auth") {
@@ -123,7 +122,7 @@ func TestTakeoverAndPreviewCompanionProxy_RoundtripAndZeroBearerLeak(t *testing.
 		t.Fatalf("expected Companion Bearer token forwarded to control-plane API, got %q", lastAPIAuthHeader)
 	}
 
-	wQueued := doReq(http.MethodPost, "/api/webuddy/preview/candidates/cand-v2/launch", map[string]any{"projectId": "proj-wexam"}, nil)
+	wQueued := doReq(http.MethodPost, "/api/v1/work-items/t-1/candidates/cand-v2/preview/launch", map[string]any{"projectId": "proj-wexam"}, nil)
 	if wQueued.Code != http.StatusAccepted || !strings.Contains(wQueued.Body.String(), `"queued":true`) {
 		t.Fatalf("expected 202 queued preserved through companion proxy, got %d %s", wQueued.Code, wQueued.Body.String())
 	}
@@ -132,14 +131,9 @@ func TestTakeoverAndPreviewCompanionProxy_RoundtripAndZeroBearerLeak(t *testing.
 		method string
 		path   string
 	}{
-		{http.MethodGet, "/api/webuddy/preview/candidates/cand-v1/status?projectId=proj-wexam"},
-		{http.MethodPost, "/api/webuddy/preview/candidates/cand-v1/reset"},
-		{http.MethodPost, "/api/webuddy/preview/candidates/cand-v1/stop"},
-		{http.MethodPost, "/api/collab/topics/t-1/candidates/cand-v1/freeze"},
-		{http.MethodGet, "/api/collab/topics/t-1/candidates/cand-v1/takeover-package"},
-		{http.MethodPost, "/api/collab/topics/t-1/candidates/cand-v1/verify-takeover"},
-		{http.MethodPost, "/api/collab/topics/t-1/candidates/cand-v1/pr-verify"},
-		{http.MethodGet, "/api/collab/topics/t-1/candidates/cand-v1/pr-status"},
+		{http.MethodGet, "/api/v1/work-items/t-1/candidates/cand-v1/preview/status?projectId=proj-wexam"},
+		{http.MethodPost, "/api/v1/work-items/t-1/candidates/cand-v1/preview/reset"},
+		{http.MethodPost, "/api/v1/work-items/t-1/candidates/cand-v1/preview/stop"},
 	} {
 		w := doReq(tc.method, tc.path, map[string]any{}, nil)
 		if w.Code != http.StatusOK {
@@ -147,7 +141,7 @@ func TestTakeoverAndPreviewCompanionProxy_RoundtripAndZeroBearerLeak(t *testing.
 		}
 	}
 
-	wSnap := doReq(http.MethodGet, "/api/collab/topics/t-1/candidates/cand-v1/snapshot", nil, nil)
+	wSnap := doReq(http.MethodGet, "/api/v1/work-items/t-1/candidates/cand-v1/snapshot", nil, nil)
 	if wSnap.Code != http.StatusOK || wSnap.Body.String() != "RAW-TAR-GZ-BYTES" || wSnap.Header().Get("X-Webuddy-Frozen-Tree") != "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" {
 		t.Fatalf("snapshot proxy failed: code=%d hdr=%q body=%q", wSnap.Code, wSnap.Header().Get("X-Webuddy-Frozen-Tree"), wSnap.Body.String())
 	}
@@ -361,36 +355,43 @@ func TestAutoFreezeAndLocalTakeoverEndpoint_EndToEndAndNegativeControl(t *testin
 		mu.Lock()
 		defer mu.Unlock()
 		switch {
-		case r.Method == http.MethodGet && r.URL.Path == "/api/collab/topics/topic-e2e/delivery-sheet":
-			_ = json.NewEncoder(w).Encode(domain.UnifiedDeliverySheet{
-				Topic: domain.DeliveryTopicSummary{
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/work-items/topic-e2e/delivery-sheet":
+			tree := frozenManifest.FrozenTreeSHA
+			if tamperTree {
+				tree = "0000000000000000000000000000000000000000"
+			}
+			cand := domain.Candidate{
+				ID:                    "cand-v1",
+				WorkItemID:            "topic-e2e",
+				VersionLabel:          "V1",
+				Round:                 1,
+				RepositoryID:          "repo-wexam",
+				BaseBranch:            "vnet",
+				BaselineCommitSHA:     baselineSHA,
+				CommitSHA:             frozenManifest.FrozenCommitSHA,
+				TreeSHA:               tree,
+				ChangedFiles:          frozenManifest.ChangedFiles,
+				KeyFileDigests:        frozenManifest.KeyFileDigests,
+				SnapshotArchiveSHA256: frozenManifest.SnapshotArchiveSHA256,
+			}
+			_ = json.NewEncoder(w).Encode(domain.WorkItemDeliverySheet{
+				WorkItem: domain.WorkItem{
 					ID:           "topic-e2e",
 					ProjectID:    "proj-wexam",
 					RepositoryID: "repo-wexam",
 					BaseBranch:   "vnet",
 				},
-				CurrentCandidate: &domain.DeliveryCandidateView{
-					DeliveryCandidate: domain.DeliveryCandidate{
-						ID:             "cand-v1",
-						EventID:        "evt-v1",
-						VersionLabel:   "V1",
-						RepositoryID:   "repo-wexam",
-						ExpectedBranch: "vnet",
-						BaselineCommit: baselineSHA,
-					},
-				},
+				CurrentCandidate: &cand,
+				Candidates:       []domain.Candidate{cand},
 			})
-		case r.Method == http.MethodPost && r.URL.Path == "/api/collab/topics/topic-e2e/candidates/cand-v1/freeze":
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/work-items/topic-e2e/candidates":
 			var body struct {
 				VersionLabel          string            `json:"versionLabel"`
 				RepositoryID          string            `json:"repositoryId"`
-				RepoOrigin            string            `json:"repoOrigin"`
-				TargetBranch          string            `json:"targetBranch"`
-				Branch                string            `json:"branch"`
-				BaselineCommit        string            `json:"baselineCommit"`
-				FrozenCommitSHA       string            `json:"frozenCommitSha"`
-				FrozenTreeSHA         string            `json:"frozenTreeSha"`
-				TakeoverRef           string            `json:"takeoverRef"`
+				BaseBranch            string            `json:"baseBranch"`
+				BaselineCommitSHA     string            `json:"baselineCommitSha"`
+				CommitSHA             string            `json:"commitSha"`
+				TreeSHA               string            `json:"treeSha"`
 				ChangedFiles          []string          `json:"changedFiles"`
 				KeyFileDigests        map[string]string `json:"keyFileDigests"`
 				SnapshotArchiveBase64 string            `json:"snapshotArchiveBase64"`
@@ -404,64 +405,38 @@ func TestAutoFreezeAndLocalTakeoverEndpoint_EndToEndAndNegativeControl(t *testin
 				TopicID:               "topic-e2e",
 				ProjectID:             "proj-wexam",
 				RepositoryID:          body.RepositoryID,
-				RepoOrigin:            body.RepoOrigin,
-				TargetBranch:          body.TargetBranch,
-				Branch:                body.Branch,
-				BaselineCommit:        body.BaselineCommit,
-				FrozenCommitSHA:       body.FrozenCommitSHA,
-				FrozenTreeSHA:         body.FrozenTreeSHA,
-				TakeoverRef:           body.TakeoverRef,
+				TargetBranch:          body.BaseBranch,
+				Branch:                body.BaseBranch,
+				BaselineCommit:        body.BaselineCommitSHA,
+				FrozenCommitSHA:       body.CommitSHA,
+				FrozenTreeSHA:         body.TreeSHA,
 				ChangedFiles:          body.ChangedFiles,
 				KeyFileDigests:        body.KeyFileDigests,
 				SnapshotArchiveSHA256: body.SnapshotArchiveSHA256,
 			}
-			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "manifest": frozenManifest})
-		case r.Method == http.MethodGet && r.URL.Path == "/api/collab/topics/topic-e2e/candidates/cand-v1/takeover-package":
-			m := frozenManifest
-			if tamperTree {
-				m.FrozenTreeSHA = "0000000000000000000000000000000000000000"
-			}
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"ok":                 true,
-				"manifest":           m,
-				"hasSnapshotArchive": len(frozenArchive) > 0,
-			})
-		case r.Method == http.MethodGet && r.URL.Path == "/api/collab/topics/topic-e2e/candidates/cand-v1/snapshot":
-			w.Header().Set("Content-Type", "application/gzip")
-			_, _ = w.Write(frozenArchive)
-		case r.Method == http.MethodPost && r.URL.Path == "/api/collab/topics/topic-e2e/candidates/cand-v1/verify-takeover":
-			verifyCalled = true
-			var in struct {
-				ActualTreeSHA string `json:"actualTreeSha"`
-			}
-			_ = json.NewDecoder(r.Body).Decode(&in)
-			want := frozenManifest.FrozenTreeSHA
-			if tamperTree {
-				want = "0000000000000000000000000000000000000000"
-			}
-			okMatch := in.ActualTreeSHA == want
-			st := domain.TakeoverStatusVerified
-			lbl := domain.TakeoverDisplayVerified
-			if !okMatch {
-				st = domain.TakeoverStatusIncomplete
-				lbl = domain.TakeoverDisplayIncomplete
-			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"ok": true,
-				"verification": domain.CandidateTakeoverVerification{
-					Status:           st,
-					DisplayLabel:     lbl,
-					CanStartV2:       okMatch,
-					TreeMatched:      okMatch,
-					ExpectedTreeSHA:  want,
-					ActualTreeSHA:    in.ActualTreeSHA,
-					RefetchAvailable: !okMatch,
+				"candidate": domain.Candidate{
+					ID:                    "cand-v1",
+					WorkItemID:            "topic-e2e",
+					VersionLabel:          body.VersionLabel,
+					TreeSHA:               body.TreeSHA,
+					CommitSHA:             body.CommitSHA,
+					ChangedFiles:          body.ChangedFiles,
+					KeyFileDigests:        body.KeyFileDigests,
+					SnapshotArchiveSHA256: body.SnapshotArchiveSHA256,
 				},
 			})
-		case r.Method == http.MethodPost && r.URL.Path == "/api/collab/topics/topic-e2e/handoff":
-			handoffCalls++
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/work-items/topic-e2e/candidates/cand-v1/snapshot":
+			w.Header().Set("Content-Type", "application/gzip")
+			_, _ = w.Write(frozenArchive)
+		case r.Method == http.MethodPatch && r.URL.Path == "/api/v1/work-items/topic-e2e":
 			_ = json.NewDecoder(r.Body).Decode(&lastHandoffBody)
-			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "handedOff": true})
+			_ = json.NewEncoder(w).Encode(map[string]any{"workItem": domain.WorkItem{ID: "topic-e2e"}})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/work-items/topic-e2e/entries":
+			verifyCalled = true
+			handoffCalls++
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "entry": domain.WorkItemEntry{ID: "e_takeover"}})
 		default:
 			http.NotFound(w, r)
 		}
@@ -501,7 +476,7 @@ func TestAutoFreezeAndLocalTakeoverEndpoint_EndToEndAndNegativeControl(t *testin
 		}
 	}
 
-	// 2. Linxi's local Companion calls POST /api/collab/topics/topic-e2e/candidates/cand-v1/local-takeover!
+	// 2. Linxi's local Companion calls POST /api/v1/work-items/topic-e2e/candidates/cand-v1/local-takeover!
 	linxiHome := t.TempDir()
 	t.Setenv("WEBUDDY_COMPANION_HOME", linxiHome)
 	linxiCfg := DefaultConfig()
@@ -522,7 +497,7 @@ func TestAutoFreezeAndLocalTakeoverEndpoint_EndToEndAndNegativeControl(t *testin
 	mu.Lock()
 	tamperTree = true
 	mu.Unlock()
-	negReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:17390/api/collab/topics/topic-e2e/candidates/cand-v1/local-takeover", strings.NewReader(`{"handoff":true}`))
+	negReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:17390/api/v1/work-items/topic-e2e/candidates/cand-v1/local-takeover", strings.NewReader(`{"handoff":true}`))
 	negReq.Header.Set("Content-Type", "application/json")
 	negW := httptest.NewRecorder()
 	linxiHTTP.ServeHTTP(negW, negReq)
@@ -534,7 +509,7 @@ func TestAutoFreezeAndLocalTakeoverEndpoint_EndToEndAndNegativeControl(t *testin
 	mu.Lock()
 	tamperTree = false
 	mu.Unlock()
-	posReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:17390/api/collab/topics/topic-e2e/candidates/cand-v1/local-takeover", strings.NewReader(`{"handoff":true}`))
+	posReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:17390/api/v1/work-items/topic-e2e/candidates/cand-v1/local-takeover", strings.NewReader(`{"handoff":true}`))
 	posReq.Header.Set("Content-Type", "application/json")
 	posW := httptest.NewRecorder()
 	linxiHTTP.ServeHTTP(posW, posReq)
@@ -551,8 +526,8 @@ func TestAutoFreezeAndLocalTakeoverEndpoint_EndToEndAndNegativeControl(t *testin
 	if !posOut.OK || !posOut.Verification.CanStartV2 || !posOut.HandoffTriggered || posOut.Worktree == nil || !verifyCalled || handoffCalls != 1 {
 		t.Fatalf("unexpected local-takeover response: %+v verifyCalled=%v handoffCalls=%d", posOut, verifyCalled, handoffCalls)
 	}
-	if lastHandoffBody["targetDeviceId"] != "dev-linxi" || lastHandoffBody["forceImmediate"] != true {
-		t.Fatalf("unexpected handoff payload: %+v", lastHandoffBody)
+	if lastHandoffBody["boundWorkspaceId"] != posOut.Worktree.ID {
+		t.Fatalf("unexpected boundWorkspaceId patch payload: %+v", lastHandoffBody)
 	}
 	// Verify dirty file in localRepo was NOT overwritten!
 	if got, err := os.ReadFile(dirtyFile); err != nil || string(got) != "keep me intact\n" {
@@ -561,7 +536,7 @@ func TestAutoFreezeAndLocalTakeoverEndpoint_EndToEndAndNegativeControl(t *testin
 
 	// 3. Verify selectManagedWorktreeCandidate picks the verified takeover worktree without worktree_branch_mismatch!
 	allWTs := linxiSvc.Worktrees.List(ctx, nil)
-	chosen, pickErr := selectManagedWorktreeCandidate(ctx, domain.CollabTopic{
+	chosen, pickErr := selectManagedWorktreeCandidate(ctx, domain.WorkItem{
 		ID:         "topic-e2e",
 		ProjectID:  "proj-wexam",
 		BaseBranch: "vnet",
@@ -570,7 +545,7 @@ func TestAutoFreezeAndLocalTakeoverEndpoint_EndToEndAndNegativeControl(t *testin
 		t.Fatalf("selectManagedWorktreeCandidate must accept verified takeover worktree without branch mismatch: chosen=%+v err=%v", chosen, pickErr)
 	}
 
-	// 4. Verify POST /api/collab/topics/:id/candidates/:candidateId/local-freeze freezes & uploads on-demand (incl. Chinese filename)!
+	// 4. Verify POST /api/v1/work-items/:id/candidates/:candId/local-freeze freezes & uploads on-demand (incl. Chinese filename)!
 	if err := os.MkdirAll(filepath.Join(dutyRepo, "docs"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -583,7 +558,7 @@ func TestAutoFreezeAndLocalTakeoverEndpoint_EndToEndAndNegativeControl(t *testin
 		"targetBranch":   "vnet",
 		"baselineCommit": baselineSHA,
 	})
-	lfReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:17390/api/collab/topics/topic-e2e/candidates/cand-v1/local-freeze", bytes.NewReader(lfBody))
+	lfReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:17390/api/v1/work-items/topic-e2e/candidates/cand-v1/local-freeze", bytes.NewReader(lfBody))
 	lfReq.Header.Set("Content-Type", "application/json")
 	lfW := httptest.NewRecorder()
 	dutyHTTP.ServeHTTP(lfW, lfReq)
@@ -598,16 +573,15 @@ func TestTakeoverVerifyExecutionAuthority_AllowsVerifiedTakeoverBranchAndRejects
 
 	mockSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		if r.Method == http.MethodGet && r.URL.Path == "/api/collab/topics/topic-auth" {
+		if r.Method == http.MethodGet && r.URL.Path == "/api/v1/work-items/topic-auth" {
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"topic": map[string]any{
-					"id":               "topic-auth",
-					"projectId":        "proj-wexam",
-					"repositoryId":     "repo-wexam",
-					"baseBranch":       topicBaseBranch,
-					"status":           "active",
-					"executorDeviceId": "dev-linxi-e2e",
-					"activeRound":      2,
+				"workItem": map[string]any{
+					"id":           "topic-auth",
+					"projectId":    "proj-wexam",
+					"repositoryId": "repo-wexam",
+					"baseBranch":   topicBaseBranch,
+					"status":       "active",
+					"activeRound":  2,
 				},
 			})
 			return
@@ -676,7 +650,7 @@ func TestTakeoverVerifyExecutionAuthority_AllowsVerifiedTakeoverBranchAndRejects
 
 	// 2. Negative: topic baseBranch changed from vnet to main -> MUST revoke authority.
 	topicBaseBranch = "main"
-	if auth, reason := loops.verifyExecutionAuthority(ctx, baseState); auth != authorityRevoked || !strings.Contains(reason, "议题目标分支已变更为 main") {
+	if auth, reason := loops.verifyExecutionAuthority(ctx, baseState); auth != authorityRevoked || !strings.Contains(reason, "工作项目标分支已变更为 main") {
 		t.Fatalf("expected authorityRevoked when topic baseBranch changed to main, got auth=%v reason=%q", auth, reason)
 	}
 	topicBaseBranch = "vnet"

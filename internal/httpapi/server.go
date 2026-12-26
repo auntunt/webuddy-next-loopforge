@@ -82,8 +82,12 @@ func (d deps) getAuthClient() *auth.Client {
 // 领域 handler 一律以指针持有：deps 是共享指针，schedule 服务装配后
 // 对所有领域可见；需要跨领域协作的领域（issues → tasks/stream）显式注入。
 type Server struct {
-	collab *collabHandlers
 	*deps
+	workItems       *workItemsHandlers
+	cloudHub        *cloudHubHandlers
+	taste           *tasteHandlers
+	adePreview      adePreviewHandler
+	feishu          *feishuHandlers
 	auth            *authHandlers // auth.go
 	github          *githubHandlers
 	users           *usersHandlers // users.go
@@ -140,7 +144,6 @@ func NewWithNotificationsAndBackground(ctx context.Context, s *repo.Store, e *en
 	router := newWithNotifications(s, e, syncSvc, basicUser, basicPass, notifications, bg, func(h *assistantHandlers, runs *runsHandlers) {
 		h.startSessionJanitor(ctx)
 		h.startAttachmentSweeper(ctx)
-		startHandoffStopSweeper(ctx, s)
 	})
 	return router, bg
 }
@@ -183,7 +186,19 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 	e.WorkspaceCheckpointTransport = func(ctx context.Context, run domain.Run, request domain.RunnerWorkspaceRequest) (domain.RunnerWorkspaceResponse, error) {
 		return runnerControls.requestWorkspace(ctx, e.RunExecutionRunner(run), request)
 	}
+	crSvc := codereview.NewService(d.repo, randomID)
+	kbSvc := webuddykb.NewService()
+	crSvc.SetGraphProvider(kbSvc)
+	knowSvc := knowledge.NewService(d.repo, randomID)
+	codeReviewH := &codeReviewHandlers{deps: d, svc: crSvc}
+	wiH := &workItemsHandlers{deps: d, knowSvc: knowSvc, codeKB: kbSvc, codeReview: codeReviewH, adePreview: unconfiguredADEPreviewHandler{}}
+	wiH.adePreview = newADEPreviewHandler(d, wiH)
+	tasteH := &tasteHandlers{deps: d, workItems: wiH}
+	feishuH := &feishuHandlers{deps: d, workItems: wiH}
+	prevSettled := e.OnRunSettled
+	_ = prevSettled
 	e.OnRunSettled = func(settled domain.Run) {
+		wiH.ensureCandidateForSettledRun(settled)
 		pid := strings.TrimSpace(settled.WorkflowSnapshot.ProjectID)
 		if pid == "" {
 			pid = strings.TrimSpace(settled.ExecutionContext.ProjectID)
@@ -201,9 +216,6 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 			projName = p.Name
 		}
 		tid := defaultTenantStore.projectTenant(pid)
-		// 1. Auto-harvest the latest non-empty knowledge.md / lessons-encoded.md artifact from this SOP run
-		// (or deliver.md / design.md for succeeded product/design SOP runs without a separate knowledge file)
-		// into the Tenant Shared KB (deduplicated to 1 entry per run).
 		latestKnowledge, isDeliveryFallback := selectSettledRunKnowledgeArtifact(settled)
 		if latestKnowledge != nil {
 			title, summary, _, body := parseKBMdFrontmatter(latestKnowledge.Content, "")
@@ -266,8 +278,6 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 				Author:            author,
 			})
 		}
-		// 2. Auto-trigger GitHub PR creation (when runner sandbox has no direct GitHub access)
-		// and incremental KB scan & stale page update for succeeded runs!
 		defaultEventHub.publish("run_changed", pid, settled.ID)
 		if settled.Status == "succeeded" {
 			go func(runSnapshot domain.Run, projID string) {
@@ -320,7 +330,6 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 					}
 				}
 			}(settled, pid)
-			// Only trigger async KB batch sync when this run targets a repository and is not a read-only audit/intake SOP.
 			if len(settled.RepositoryContexts()) > 0 && settled.WorkflowID != repo.PstackProveAuditWorkflowID && settled.WorkflowID != repo.PstackRecallIntakeWorkflowID {
 				_ = d.startAsyncKBBatchUpdate("sop-auto-sync", pid, 3, "", false)
 			}
@@ -330,13 +339,12 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 		// Silent Auto-Healer boot sweep: migrate retired project default SOPs (e.g. generic-backend-delivery).
 		d.silentHealAllProjectsOnBoot()
 	}
-	crSvc := codereview.NewService(d.repo, randomID)
-	kbSvc := webuddykb.NewService()
-	crSvc.SetGraphProvider(kbSvc)
-	knowSvc := knowledge.NewService(d.repo, randomID)
-	collabH := &collabHandlers{deps: d, knowSvc: knowSvc, codeKB: kbSvc}
 	api := &Server{
 		deps:            d,
+		workItems:       wiH,
+		taste:           tasteH,
+		adePreview:      wiH.adePreview,
+		feishu:          feishuH,
 		notifications:   &notificationHandlers{deps: d, service: notifications},
 		auth:            &authHandlers{deps: d},
 		github:          newGitHubHandlers(d),
@@ -349,9 +357,8 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 		mcp:             &mcpHandlers{deps: d},
 		market:          &marketHandlers{deps: d},
 		skillhub:        &skillhubHandlers{deps: d, client: newSkillhubClientFromEnv()},
-		issues:          &issuesHandlers{deps: d, tasks: tasks, stream: stream, collab: collabH},
+		issues:          &issuesHandlers{deps: d, tasks: tasks, stream: stream},
 		tasks:           tasks,
-		collab:          collabH,
 		runs:            &runsHandlers{deps: d, runnerControls: runnerControls, evalJobs: newRunEvalHub()},
 		previews:        &previewsHandlers{deps: d},
 		browser:         &browserHandlers{deps: d, runnerControls: runnerControls},
@@ -361,7 +368,7 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 		tokens:          &tokenHandlers{deps: d},
 		syncAPI:         &syncHandlers{deps: d},
 		know:            &knowledgeHandlers{deps: d, svc: knowSvc, activity: &knowledgeActivityLog{}},
-		codeReview:      &codeReviewHandlers{deps: d, svc: crSvc},
+		codeReview:      codeReviewH,
 		webuddyKB:       &webuddyKBHandlers{deps: d, svc: kbSvc},
 		webuddyEnv:      &webuddyEnvHandlers{deps: d},
 		webuddyAutoTest: &webuddyAutoTestHandlers{deps: d},
@@ -377,9 +384,11 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 	d.runners = api.runners
 	api.catalog.notifications = api.notifications
 	api.schedule.notifications = api.notifications
-	api.collab.notifications = api.notifications
+	api.workItems.notifications = api.notifications
+	api.cloudHub = &cloudHubHandlers{deps: d, onboarding: api.onboarding, workItems: api.workItems}
+	api.feishu.notifications = api.notifications
 	if api.notifications != nil && api.notifications.service != nil {
-		api.notifications.service.OnFeishuEvent = api.collab.handleFeishuWSEvent
+		api.notifications.service.OnFeishuEvent = api.feishu.handleFeishuWSEvent
 	}
 	if syncSvc != nil {
 		e.MergeIntoBranch = syncSvc.EnsureAndMergeBranchMR
@@ -403,7 +412,7 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 	}
 	api.runners.startRunnerSweeper()
 	runAfterGate(bg.gate(), stream.recoverClarifyJobs)
-	runAfterGate(bg.gate(), api.collab.recoverPendingFeishuReceipts)
+	runAfterGate(bg.gate(), api.feishu.recoverPendingFeishuReceipts)
 	g := gin.New()
 	g.HandleMethodNotAllowed = true
 	// master(net/http) 对带尾斜杠的 /api 子树路径按各自 handler 语义返回
@@ -427,8 +436,8 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 	if basicUser != "" && basicPass != "" {
 		g.Use(basicAuth(basicUser, basicPass))
 	}
-	g.Use(d.runWriteGuard(), d.assetWriteGuard())
-	api.collab.router = g
+	g.Use(d.runWriteGuard(), d.assetWriteGuard(), readOnlyVSCodeGuard())
+	api.feishu.router = g
 
 	g.GET("/api/notification-bots", api.notifications.bots)
 	g.POST("/api/notification-bots", api.notifications.bots)
@@ -439,58 +448,107 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 	g.POST("/api/notification-preview", api.notifications.preview)
 	g.GET("/api/notification-deliveries", api.notifications.deliveries)
 	g.POST("/api/notification-deliveries/:deliveryId/retry", api.notifications.retry)
-	g.POST("/api/integrations/feishu/events", api.collab.feishuEvents)
-	g.POST("/api/integrations/feishu/events/:botId", api.collab.feishuEvents)
+	g.POST("/api/integrations/feishu/events", api.feishu.feishuEvents)
+	g.POST("/api/integrations/feishu/events/:botId", api.feishu.feishuEvents)
 	g.GET("/api/integrations/feishu/status", api.notifications.feishuWSStatus)
 
-	// --- auth & users ---
-	g.GET("/api/collab/sync-state", api.collab.syncState)
-	g.GET("/api/collab/devices", api.collab.devices)
-	g.POST("/api/collab/devices/heartbeat", api.collab.deviceHeartbeat)
-	g.GET("/api/collab/inbox", api.collab.inbox)
-	g.POST("/api/collab/work-requests", api.collab.createWorkRequest)
-	g.POST("/api/collab/workspace-sessions/sync", api.collab.syncWorkspaceSessions)
-	g.GET("/api/collab/workspace-sessions", api.collab.listWorkspaceSessions)
-	g.GET("/api/collab/workspace-sessions/:id", api.collab.getWorkspaceSession)
-	g.POST("/api/collab/workspace-sessions/:id/notify", api.collab.notifyWorkspaceSession)
-	g.DELETE("/api/collab/workspace-sessions/:id", api.collab.deleteWorkspaceSession)
-	g.GET("/api/collab/commands/claim", api.collab.claimCommands)
-	g.POST("/api/collab/commands/:cmdId/ack", api.collab.ackCommand)
-	g.GET("/api/collab/companion/binary", serveCompanionBinary)
-	g.POST("/api/collab/kb/search", api.collab.kbSearch)
-	g.GET("/api/collab/kb/document", api.collab.kbDocument)
-	g.POST("/api/collab/orchestrate", api.collab.orchestrate)
-	g.POST("/api/collab/polish-prompt", api.collab.polishPrompt)
-	g.GET("/api/collab/rstack-summary", api.collab.rstackSummary)
-	g.POST("/api/collab/dispatch-runs", api.collab.recordDispatchRun)
-	g.POST("/api/collab/rstack-dispatch", api.collab.recordDispatchRun)
-	g.GET("/api/collab/topics", api.collab.list)
-	g.GET("/api/collab/topics/by-source", api.collab.topicsBySource)
-	g.POST("/api/collab/topics", api.collab.saveTopic)
-	g.GET("/api/collab/topics/:id", api.collab.detail)
-	g.PUT("/api/collab/topics/:id", api.collab.saveTopic)
-	g.DELETE("/api/collab/topics/:id", api.collab.deleteTopic)
-	g.POST("/api/collab/topics/:id/sources", api.collab.upload)
-	g.GET("/api/collab/topics/:id/sources/:sourceId/raw", api.collab.source)
-	g.DELETE("/api/collab/topics/:id/sources/:sourceId", api.collab.source)
-	g.POST("/api/collab/topics/:id/entries", api.collab.createEntry)
-	g.PATCH("/api/collab/topics/:id/entries/:entryId", api.collab.editEntry)
-	g.POST("/api/collab/topics/:id/entries/:entryId/build-drop", api.collab.editEntry)
-	g.GET("/api/collab/topics/:id/delivery-sheet", api.collab.deliverySheet)
-	g.POST("/api/collab/topics/:id/candidates", api.collab.createCandidate)
-	g.POST("/api/collab/topics/:id/reviews", api.collab.recordReview)
-	g.POST("/api/collab/topics/:id/accept", api.collab.recordAcceptance)
-	g.POST("/api/collab/topics/:id/freeze-context", api.collab.freezeContext)
-	g.POST("/api/collab/topics/:id/dispatch", api.collab.dispatchTopic)
-	g.POST("/api/collab/topics/:id/follow-up", api.collab.followUpTopic)
-	g.POST("/api/collab/topics/:id/handoff", api.collab.handoffTopic)
-	g.POST("/api/collab/topics/:id/cancel-handoff", api.collab.cancelHandoff)
-	g.POST("/api/collab/topics/:id/request-takeover", api.collab.requestTakeover)
-	g.POST("/api/collab/topics/:id/accept-takeover", api.collab.acceptTakeover)
-	g.POST("/api/collab/topics/:id/loop-events", api.collab.ingestLoopEvent)
-	g.POST("/api/collab/topics/:id/questions/:questionId/reply", api.collab.replyQuestion)
-	g.GET("/api/collab/topics/:id/rules", api.collab.listTopicRules)
-	g.POST("/api/collab/topics/:id/rules/promote", api.collab.promoteTopicRule)
+	// --- unified 4-pillar ADE v1 API (/api/v1/...) ---
+	g.POST("/api/v1/work-items/smart-entry", api.workItems.smartEntry)
+	g.GET("/api/v1/work-items", api.workItems.list)
+	g.POST("/api/v1/work-items", api.workItems.create)
+	g.GET("/api/v1/work-items/:id", api.workItems.detail)
+	g.PATCH("/api/v1/work-items/:id", api.workItems.update)
+	g.DELETE("/api/v1/work-items/:id", api.workItems.remove)
+	g.POST("/api/v1/work-items/:id/subtasks", api.workItems.createSubtask)
+	g.PUT("/api/v1/work-items/:id/policy", api.workItems.updatePolicy)
+	g.POST("/api/v1/work-items/:id/dispatch", api.workItems.dispatch)
+	g.POST("/api/v1/work-items/:id/entries", api.workItems.createEntry)
+	g.PATCH("/api/v1/work-items/:id/entries/:entryId", api.workItems.editEntry)
+	g.GET("/api/v1/work-items/:id/candidates", api.workItems.listCandidates)
+	g.POST("/api/v1/work-items/:id/candidates", api.workItems.createCandidate)
+	g.GET("/api/v1/work-items/:id/candidates/:candId/snapshot", api.workItems.downloadCandidateSnapshot)
+	g.GET("/api/v1/work-items/:id/delivery-sheet", api.workItems.deliverySheet)
+	g.POST("/api/v1/work-items/:id/candidates/:candId/confirm-challenge", api.workItems.createConfirmChallenge)
+	g.POST("/api/v1/work-items/:id/candidates/:candId/reviews", api.workItems.recordReview)
+	g.POST("/api/v1/work-items/:id/candidates/:candId/reviews/run", api.workItems.runAutomatedReview)
+	g.POST("/api/v1/work-items/:id/candidates/:candId/blindspots/ack", api.workItems.ackCandidateBlindSpots)
+	g.POST("/api/v1/work-items/:id/candidates/:candId/signoffs", api.workItems.recordSignoff)
+	g.GET("/api/v1/work-items/:id/candidates/:candId/tmh-impact", api.workItems.tmhImpact)
+	g.POST("/api/v1/work-items/:id/candidates/:candId/autotest/run", api.workItems.runCandidateAutoTest)
+	g.GET("/api/v1/work-items/:id/candidates/:candId/trace-replay", api.workItems.traceReplay)
+	g.POST("/api/v1/work-items/:id/candidates/:candId/trace-replay/pin", api.workItems.pinTraceReplayGuardrail)
+	g.GET("/api/v1/work-items/:id/candidates/:candId/pr-status", api.workItems.candidatePRStatus)
+	g.POST("/api/v1/work-items/:id/candidates/:candId/pr-verify", api.workItems.verifyCandidatePR)
+	g.POST("/api/v1/work-items/:id/eject", api.workItems.eject)
+	g.GET("/api/v1/work-items/:id/roi", api.workItems.roi)
+	g.GET("/api/v1/work-items/:id/vscode", api.workItems.vscodeDescriptor)
+	g.GET("/api/v1/work-items/:id/vscode/tree", api.workItems.vscodeTree)
+	g.GET("/api/v1/work-items/:id/vscode/file", api.workItems.vscodeFile)
+	g.GET("/api/v1/work-items/:id/vscode/diff", api.workItems.vscodeDiff)
+	for _, roPath := range []string{
+		"/api/v1/work-items/:id/vscode",
+		"/api/v1/work-items/:id/vscode/tree",
+		"/api/v1/work-items/:id/vscode/file",
+		"/api/v1/work-items/:id/vscode/diff",
+		"/api/v1/work-items/:id/vscode/write",
+		"/api/v1/work-items/:id/vscode/save",
+		"/api/v1/work-items/:id/vscode/delete",
+		"/api/v1/work-items/:id/vscode/terminal",
+	} {
+		for _, m := range []string{http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete} {
+			g.Handle(m, roPath, func(c *gin.Context) {
+				c.JSON(http.StatusForbidden, gin.H{
+					"error": "只读 VS Code 模式禁止写入或执行终端",
+					"code":  "read_only_vscode",
+				})
+			})
+		}
+	}
+	g.GET("/api/v1/repositories/:id/ade-contract", api.adePreview.GetRepoContract)
+	g.POST("/api/v1/repositories/:id/ade-contract/generate", api.adePreview.GenerateRepoContract)
+	g.POST("/api/v1/repositories/:id/ade-contract/export", api.adePreview.ExportRepoContract)
+	g.POST("/api/v1/work-items/:id/candidates/:candId/preview/launch", api.adePreview.LaunchCandidatePreview)
+	g.GET("/api/v1/work-items/:id/candidates/:candId/preview/status", api.adePreview.CandidatePreviewStatus)
+	g.POST("/api/v1/work-items/:id/candidates/:candId/preview/stop", api.adePreview.StopCandidatePreview)
+	g.POST("/api/v1/work-items/:id/candidates/:candId/preview/reset", api.adePreview.ResetCandidatePreview)
+	g.GET("/api/v1/taste/report", api.taste.report)
+	g.POST("/api/v1/taste/atoms", api.taste.upsertAtoms)
+	g.POST("/api/v1/taste/distill-from-work-item", api.taste.distillFromWorkItem)
+	g.POST("/api/v1/taste/publish", api.taste.publish)
+	g.GET("/api/v1/events", api.adeEvents)
+	g.POST("/api/v1/workspace-sessions/sync", api.workItems.syncWorkspaceSessions)
+	g.GET("/api/v1/workspace-sessions", api.workItems.listWorkspaceSessions)
+	g.GET("/api/v1/workspace-sessions/:id", api.workItems.getWorkspaceSession)
+	g.POST("/api/v1/workspace-sessions/:id/notify", api.workItems.notifyWorkspaceSession)
+	g.DELETE("/api/v1/workspace-sessions/:id", api.workItems.deleteWorkspaceSession)
+	// --- lightweight personal/team Cloud Hub v1 API (/api/v1/hub/...) ---
+	g.GET("/api/v1/hub/overview", api.cloudHub.overview)
+	g.GET("/api/v1/hub/my-work", api.cloudHub.myWork)
+	g.GET("/api/v1/projects/:id/effective-knowledge", api.workItems.getEffectiveKnowledge)
+	g.GET("/api/v1/projects/:id/workspace-spec", api.workItems.getProjectWorkspaceSpec)
+	g.PUT("/api/v1/projects/:id/workspace-spec", api.workItems.upsertProjectWorkspaceSpec)
+	g.GET("/api/v1/projects/:id/workspace-spec/snapshot", api.workItems.downloadProjectBaselineSnapshot)
+	g.POST("/api/v1/checkpoints", api.workItems.createCheckpoint)
+	g.GET("/api/v1/checkpoints", api.workItems.listCheckpoints)
+	g.GET("/api/v1/checkpoints/:id", api.workItems.getCheckpoint)
+	g.GET("/api/v1/checkpoints/:id/snapshot", api.workItems.downloadCheckpointSnapshot)
+	g.POST("/api/v1/checkpoints/:id/accept", api.workItems.acceptCheckpoint)
+	g.GET("/api/v1/hub/devices", api.cloudHub.listDevices)
+	g.POST("/api/v1/hub/devices/heartbeat", api.cloudHub.deviceHeartbeat)
+	g.POST("/api/v1/hub/devices/pair-code", api.cloudHub.createDevicePairCode)
+	g.GET("/api/v1/hub/devices/runtime-keys", api.cloudHub.deviceRuntimeKeys)
+	g.PATCH("/api/v1/hub/devices/:deviceId", api.cloudHub.updateDevice)
+	g.DELETE("/api/v1/hub/devices/:deviceId", api.cloudHub.revokeDevice)
+	g.GET("/api/v1/hub/usage", api.cloudHub.usage)
+	g.POST("/api/v1/hub/usage/report", api.cloudHub.reportUsage)
+	g.GET("/api/v1/hub/sessions", api.cloudHub.listSessions)
+	g.POST("/api/v1/hub/sessions/quick-dispatch", api.cloudHub.quickDispatch)
+	g.GET("/api/v1/hub/knowledge", api.cloudHub.listKnowledge)
+	g.POST("/api/v1/hub/knowledge/rules", api.cloudHub.mutateKnowledgeRule)
+	g.GET("/api/v1/hub/keys", api.cloudHub.listKeys)
+	g.POST("/api/v1/hub/keys", api.cloudHub.createKey)
+	g.PATCH("/api/v1/hub/keys/:id", api.cloudHub.updateKey)
+	g.DELETE("/api/v1/hub/keys/:id", api.cloudHub.deleteKey)
 	g.GET("/api/health", api.health)
 	g.GET("/api/webuddy/events", api.webuddyEvents)
 	g.GET("/api/auth/current", api.auth.authCurrent)
@@ -674,48 +732,6 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 	g.Any("/api/issues/:id/requirement", api.issues.issue)
 	g.Any("/api/issues/:id/sops", api.issues.issue)
 	g.Any("/api/issues/:id/dispatch", api.issues.issue)
-	rooms := &roomsHandlers{deps: d}
-	g.GET("/api/rooms", rooms.rooms)
-	g.POST("/api/rooms", rooms.rooms)
-	g.GET("/api/rooms/:id", rooms.room)
-	g.PATCH("/api/rooms/:id", rooms.room)
-	g.GET("/api/rooms/:id/messages", rooms.messages)
-	g.POST("/api/rooms/:id/messages", rooms.messages)
-	g.POST("/api/rooms/:id/issues", rooms.createIssue)
-	g.POST("/api/rooms/:id/decisions", rooms.decide)
-	spaces := &spacesHandlers{deps: d, rooms: rooms}
-	g.GET("/api/spaces", spaces.spaces)
-	g.POST("/api/spaces", spaces.spaces)
-	g.GET("/api/spaces/:id", spaces.space)
-	g.PATCH("/api/spaces/:id", spaces.space)
-	g.POST("/api/spaces/:id/requirement", spaces.requirement)
-	g.GET("/api/spaces/:id/messages", spaces.messages)
-	g.POST("/api/spaces/:id/messages", spaces.messages)
-	g.GET("/api/spaces/:id/members", spaces.members)
-	g.POST("/api/spaces/:id/members", spaces.members)
-	g.DELETE("/api/spaces/:id/members", spaces.members)
-	g.GET("/api/spaces/:id/threads", spaces.threads)
-	g.POST("/api/spaces/:id/threads", spaces.threads)
-	g.GET("/api/spaces/:id/artifacts", spaces.artifacts)
-	g.POST("/api/spaces/:id/artifacts", spaces.artifacts)
-	g.GET("/api/spaces/:id/artifacts/:artifactId", spaces.artifact)
-	g.PUT("/api/spaces/:id/artifacts/:artifactId", spaces.artifact)
-	g.DELETE("/api/spaces/:id/artifacts/:artifactId", spaces.artifact)
-	g.GET("/api/spaces/:id/artifacts/:artifactId/raw", spaces.artifactRaw)
-	g.GET("/api/spaces/:id/artifacts/:artifactId/revisions", spaces.artifactRevisions)
-	g.GET("/api/spaces/:id/artifacts/:artifactId/revisions/:version", spaces.artifactRevisions)
-	g.GET("/api/spaces/:id/catalog", spaces.catalog)
-	g.GET("/api/spaces/:id/attachments/:attachmentId", spaces.attachment)
-	g.GET("/api/spaces/:id/lanes", spaces.laneList)
-	g.GET("/api/spaces/:id/lanes/:runId", spaces.lane)
-	g.POST("/api/spaces/:id/sops", spaces.startSOPs)
-	g.POST("/api/spaces/:id/decisions", rooms.decide)
-	g.POST("/api/spaces/:id/flows", spaces.saveFlow)
-	g.GET("/api/spaces/:id/usage", spaces.usage)
-	g.GET("/api/spaces/:id/budget", spaces.budget)
-	g.PUT("/api/spaces/:id/budget", spaces.budget)
-	g.GET("/api/spaces/:id/roi", spaces.roi)
-	g.POST("/api/spaces/:id/eject", spaces.eject)
 	g.POST("/api/chat-clarify", api.stream.chatClarify)
 	g.GET("/api/chat-clarify", api.stream.attachChatClarify)
 	g.POST("/api/chat-clarify/cancel", api.stream.chatClarifyCancel)
@@ -903,7 +919,10 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 	g.POST("/api/webuddy/preview/stop", api.webuddyEnv.previewStop)
 	g.Any("/app-preview/:projectId", api.webuddyEnv.previewProxy)
 	g.Any("/app-preview/:projectId/*path", api.webuddyEnv.previewProxy)
-	api.registerTakeoverAndPreviewRoutes(g)
+	g.GET("/api/webuddy/preview/candidates/:candidateId/status", api.webuddyEnv.candidatePreviewStatus)
+	g.POST("/api/webuddy/preview/candidates/:candidateId/launch", api.webuddyEnv.candidatePreviewLaunch)
+	g.POST("/api/webuddy/preview/candidates/:candidateId/stop", api.webuddyEnv.candidatePreviewStop)
+	g.POST("/api/webuddy/preview/candidates/:candidateId/reset", api.webuddyEnv.candidatePreviewReset)
 	g.GET("/api/webuddy/builtin-agent/status", api.webuddyEnv.builtinStatus)
 	g.PUT("/api/webuddy/builtin-agent/config", api.webuddyEnv.builtinSaveConfig)
 	g.POST("/api/webuddy/builtin-agent/chat", api.webuddyKB.builtinChat)

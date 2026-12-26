@@ -181,7 +181,7 @@
     renderInto(container, Object.assign({}, o, { loading: true }));
     const endpoints = [];
     if (ticketId) endpoints.push('/api/insights/v1/tickets/' + encodeURIComponent(ticketId) + '/roi');
-    if (spaceId) endpoints.push('/api/spaces/' + encodeURIComponent(spaceId) + '/roi');
+    if (spaceId) endpoints.push('/api/v1/work-items/' + encodeURIComponent(spaceId) + '/roi');
     let lastErr = '';
     for (const url of endpoints) {
       try {

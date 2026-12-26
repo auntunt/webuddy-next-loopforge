@@ -82,6 +82,7 @@ export interface RemoteSnapshot {
   repositories?: Array<{ id: string; projectId?: string; name?: string; cloneUrl?: string }>;
   warnings?: string[];
   failedSections?: string[];
+  workItems?: WorkItem[];
   serverUrl: string;
   reachable: boolean;
   authOk: boolean;
@@ -217,14 +218,18 @@ export interface TasteAtom {
   dimension: string;
   title: string;
   rule: string;
+  rationale?: string;
   evidenceQuote?: string;
   sourceTool: string;
   sourceSessionId?: string;
+  sourceWorkItemId?: string;
   project?: string;
+  projectId?: string;
   frequency: number;
   confidence: number;
   status: 'candidate' | 'approved' | 'published' | 'dismissed';
   sharedKbId?: string;
+  ruleId?: string;
   updatedAt?: string;
 }
 
@@ -313,6 +318,8 @@ export interface WorkspaceSessionSync {
   recentTurns?: WorkspaceSessionTurn[];
   handoffMarkdown?: string;
   keyWork?: boolean;
+  visibility?: string;
+  checkpointId?: string;
   status?: string;
   syncedAt?: string;
   updatedAt?: string;
@@ -359,4 +366,329 @@ export interface CancelLoopResult {
   code?: string;
   error?: string;
   loop?: PendingCollabLoop;
+}
+
+// ============================================================================
+// Unified 4-Pillar ADE Domain Types (/api/v1/*)
+// ============================================================================
+
+export type WorkItemStatus =
+  | 'open'
+  | 'active'
+  | 'awaiting_review'
+  | 'awaiting_signoff'
+  | 'returned'
+  | 'completed'
+  | 'archived';
+
+export type DeliveryStage =
+  | 'not_started'
+  | 'running'
+  | 'verifying'
+  | 'awaiting_review'
+  | 'awaiting_signoff'
+  | 'returned'
+  | 'signed_off'
+  | 'merged'
+  | 'deployed';
+
+export interface CanvasPos {
+  x: number;
+  y: number;
+  width?: number;
+  height?: number;
+  collapsed?: boolean;
+}
+
+export interface WorkItemPolicy {
+  sopMode?: string; // none | attached | scheduled
+  workflowId?: string;
+  scheduleJobId?: string;
+  scheduleCron?: string;
+  scheduleEnabled?: boolean;
+  sandboxId?: string;
+  runnerId?: string;
+  executorTool?: string;
+  verifyCmd?: string;
+  previewTier?: string; // auto | l1_contract | l2_preset | static
+  requireHeteroAi?: boolean;
+  requireHumanReview?: boolean;
+  maxAttempts?: number;
+  maxDurationSec?: number;
+}
+
+export interface WorkItem {
+  id: string;
+  key: string;
+  projectId: string;
+  repositoryId?: string;
+  parentId?: string;
+  title: string;
+  intentMarkdown: string;
+  acceptanceCriteria?: string;
+  kind: 'feature' | 'bug' | 'chore' | 'sop_task' | 'question' | string;
+  priority: 'low' | 'medium' | 'high' | 'urgent' | string;
+  labels?: string[];
+  status: WorkItemStatus | string;
+  deliveryStage: DeliveryStage | string;
+  backlogOrder?: number;
+  baseBranch?: string;
+  headCommitSha?: string;
+  boundWorkspaceId?: string;
+  contextVersion: number;
+  decisionRevision: number;
+  activeRound: number;
+  activeRunId?: string;
+  currentCandidateId?: string;
+  assigneeUserId?: number;
+  assigneeName?: string;
+  reviewerUserId?: number;
+  reviewerName?: string;
+  signerUserId?: number;
+  signerName?: string;
+  policy: WorkItemPolicy;
+  canvasLayout?: CanvasPos;
+  createdByUserId?: number;
+  createdBy: string;
+  updatedBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface WorkItemEntry {
+  id: string;
+  workItemId: string;
+  candidateId?: string;
+  parentEntryId?: string;
+  kind: 'comment' | 'decision' | 'question' | 'audit' | 'handoff' | 'candidate' | 'review' | 'signoff' | string;
+  stance?: string;
+  authorUserId?: number;
+  authorName: string;
+  metaJson?: string;
+  bodyMarkdown: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface Candidate {
+  id: string;
+  workItemId: string;
+  versionLabel: string;
+  round: number;
+  runId?: string;
+  writerKind: 'human' | 'agent' | string;
+  writerId: string;
+  writerModel?: string;
+  writerFamily?: string;
+  repositoryId?: string;
+  baseBranch?: string;
+  baselineCommitSha?: string;
+  commitSha: string;
+  treeSha: string;
+  artifactsDigest: string;
+  keyFileDigests?: Record<string, string>;
+  changedFiles?: string[];
+  snapshotArchiveSha256?: string;
+  contextVersion: number;
+  decisionRevision: number;
+  appliedRulesHash?: string;
+  targetEnv: 'local_sample' | 'staging' | 'customer_intranet' | 'production' | string;
+  verificationStatus: 'unverified' | 'passed' | 'failed' | 'accepted_with_exception' | string;
+  evidenceSummary?: string;
+  supersedesCandidateId?: string;
+  supersededById?: string;
+  invalidationReason?: string;
+  createdAt: string;
+}
+
+export interface WorkItemReview {
+  id: string;
+  workItemId: string;
+  candidateId: string;
+  treeSha: string;
+  requestId: string;
+  reviewKind: 'formal_human' | 'automated_ai' | string;
+  decision: 'approved' | 'returned' | string;
+  reviewerUserId?: number;
+  reviewerId: string;
+  reviewerName?: string;
+  reviewerFamily?: string;
+  writerId?: string;
+  contextVersion: number;
+  decisionRevision: number;
+  artifactsDigest?: string;
+  appliedRulesHash?: string;
+  challengeNonce?: string;
+  valid: boolean;
+  invalidReason?: string;
+  note?: string;
+  codeReviewId?: string;
+  createdAt: string;
+}
+
+export interface WorkItemSignoff {
+  id: string;
+  workItemId: string;
+  candidateId: string;
+  treeSha: string;
+  requestId?: string;
+  stage: 'tech_ready' | 'business_accepted' | 'returned' | string;
+  env: string;
+  signerUserId?: number;
+  signerName?: string;
+  challengeNonce?: string;
+  note?: string;
+  createdAt: string;
+}
+
+export interface WorkItemConfirmChallenge {
+  ok?: boolean;
+  nonce: string;
+  workItemId: string;
+  candidateId: string;
+  treeSha: string;
+  contextVersion: number;
+  decisionRevision: number;
+  round: number;
+  action: 'review_approve' | 'review_return' | 'signoff_accept' | 'signoff_return' | string;
+  actorUserId?: number;
+  expiresAt: string;
+}
+
+export interface TMHImpactStats {
+  changedFiles: number;
+  upstreamFiles: number;
+  affectedEntrypoints: number;
+  touchedTables: number;
+  affectedFlows: number;
+}
+
+export interface TMHCodeMap {
+  available: boolean;
+  scanned?: boolean;
+  files?: Array<{ path?: string; role?: string; risk?: string }>;
+  flows?: Array<{ name: string; domain?: string; trigger?: string; file?: string; line?: number; tables?: string[] }>;
+  statecharts?: Array<{ title?: string; domain?: string; status?: string; rule: string; where?: string }>;
+  stats: TMHImpactStats;
+}
+
+export interface TMHImpactReport {
+  ok?: boolean;
+  candidateId: string;
+  treeSha: string;
+  codeMap?: TMHCodeMap;
+  highRiskHits?: string[];
+  blindSpots?: Array<{
+    id: string;
+    kind: string;
+    title: string;
+    file?: string;
+    description: string;
+    status: string;
+  }>;
+}
+
+export interface TraceReplayRow {
+  id: string;
+  ticketNo: string;
+  scene: string;
+  beforeText: string;
+  afterText: string;
+  changed: boolean;
+  summary?: string;
+  pinned?: boolean;
+}
+
+export interface WorkItemROI {
+  ok?: boolean;
+  workItemId: string;
+  key?: string;
+  title?: string;
+  projectId?: string;
+  tokensUsed: number;
+  costUsd: number;
+  costCny?: number;
+  executionMinutes: number;
+  estimatedManualHoursSaved: number;
+  blockingDefectsCaught: number;
+  blindSpotsAcknowledged: number;
+  newGuardrailsPinned?: number;
+  autoTestPassed?: number;
+  autoTestHealed?: number;
+  deliveryMode?: string;
+  deliveredPr?: string;
+  roiMultiple?: number;
+  generatedAt?: string;
+}
+
+export interface FormalReviewSummary {
+  required: boolean;
+  status: 'pending' | 'approved' | 'returned' | 'invalidated' | string;
+  valid: boolean;
+  invalidReason?: string;
+  candidateId?: string;
+  treeSha?: string;
+  reviewerUserId?: number;
+  reviewerName?: string;
+  review?: WorkItemReview;
+}
+
+export interface WorkItemDeliverySheet {
+  workItem: WorkItem;
+  currentCandidate?: Candidate;
+  candidates: Candidate[];
+  entries?: WorkItemEntry[];
+  subtasks?: WorkItem[];
+  reviews?: WorkItemReview[];
+  signoffs?: WorkItemSignoff[];
+  formalReview?: FormalReviewSummary;
+  formalReviewHistory?: WorkItemReview[];
+  tmhImpact?: TMHCodeMap;
+  highRiskHits?: string[];
+  blindSpots?: Array<{ id: string; kind: string; title: string; file?: string; description: string; status: string }>;
+  traceReplayRows?: TraceReplayRow[];
+  roi?: WorkItemROI;
+  nextGap: string;
+  allowedActions?: string[];
+}
+
+export interface WorkItemDetail {
+  ok?: boolean;
+  workItem: WorkItem;
+  subtasks?: WorkItem[];
+  entries: WorkItemEntry[];
+  candidates: Candidate[];
+  reviews: WorkItemReview[];
+  signoffs: WorkItemSignoff[];
+  deliverySheet?: WorkItemDeliverySheet;
+}
+
+export interface WorkItemSmartEntryResult {
+  ok: boolean;
+  workItem: WorkItem;
+  subtasks?: WorkItem[];
+  run?: { id: string; status: string };
+}
+
+export interface ADEPreviewContract {
+  id: string;
+  repositoryId: string;
+  previewKind: string;
+  devCommand?: string;
+  port?: number;
+  healthPath?: string;
+  envSchema?: Array<{ key: string; required?: boolean; description?: string }>;
+  verified?: boolean;
+  updatedAt?: string;
+}
+
+export interface TasteReport {
+  generatedAt: string;
+  projectId?: string;
+  overallScore: number;
+  dimensions: DimensionCoverage[];
+  atoms: TasteAtom[];
+  nodes?: Array<{ id: string; label: string; kind: string; saturation?: number; status?: string }>;
+  edges?: Array<{ from: string; to: string; kind?: string }>;
+  blindSpotAdvice: string[];
 }

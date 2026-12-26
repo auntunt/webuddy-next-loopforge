@@ -256,8 +256,10 @@ func (svc *Service) astraReview(c *gin.Context) {
 		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
 		return
 	}
-	entry, err := svc.API().CreateCollabEntry(ctx, c.Param("id"), domain.CollabEntry{
-		Kind: "ai_review", AuthorKind: "ai", AgentName: "GPT-6.3-Astra Review", Summary: "Astra 自动代码审查", BodyMarkdown: review, CommitSHA: req.Commit,
+	entry, err := svc.API().CreateWorkItemEntry(ctx, c.Param("id"), map[string]any{
+		"kind":         domain.WorkItemEntryKindAudit,
+		"bodyMarkdown": review,
+		"metaJson":     fmt.Sprintf(`{"source":"astra_review","mode":%q,"commit":%q}`, mode, req.Commit),
 	})
 	if err != nil {
 		writeProxyError(c, err)
@@ -295,8 +297,10 @@ func (svc *Service) astraQueue(c *gin.Context) {
 		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
 		return
 	}
-	entry, err := svc.API().CreateCollabEntry(ctx, c.Param("id"), domain.CollabEntry{
-		Kind: "debate_reply", AuthorKind: "ai", AgentName: "GPT-6.3-Astra Queue", Summary: "已追加到运行中会话", BodyMarkdown: req.Message,
+	entry, err := svc.API().CreateWorkItemEntry(ctx, c.Param("id"), map[string]any{
+		"kind":         domain.WorkItemEntryKindComment,
+		"bodyMarkdown": req.Message,
+		"metaJson":     fmt.Sprintf(`{"source":"astra_queue","threadId":%q}`, req.ThreadID),
 	})
 	result := gin.H{"ok": err == nil, "threadId": req.ThreadID, "queued": true, "output": output}
 	if err != nil {

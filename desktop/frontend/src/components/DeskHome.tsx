@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import {
   ArrowUpRight,
   ArrowRight,
@@ -23,6 +23,7 @@ import {
   RefreshCw,
   Search,
   Settings2,
+  Sparkles,
   SquareTerminal,
   Sun,
   UsersRound,
@@ -30,17 +31,18 @@ import {
   WifiOff,
   X,
 } from 'lucide-react';
+import { companionApi } from '../lib/api';
 import type { BackgroundSummary } from '../lib/backgroundState';
 import { hasConfirmedReplyReceipt } from '../lib/backgroundState';
 import { deriveDeskHomeSyncView, hasPartialSectionFailure } from '../lib/deskSync';
 import {
-  aggregateDeskCollabTopics,
+  aggregateDeskWorkItems,
   deriveDeskLocalToolsVisibility,
-  partitionDeskReviews,
+  partitionDeskWorkItemReviews,
   resolveDeskDisplayName,
 } from '../lib/deskTopics';
 import { deriveConnectionStatusMatrix, type OnboardingStatus } from '../lib/onboarding';
-import type { StateResponse, RemoteSnapshot, PendingCollabLoop, WorkspaceSessionSync } from '../lib/types';
+import type { StateResponse, RemoteSnapshot, PendingCollabLoop, WorkItem, WorkspaceSessionSync } from '../lib/types';
 import type { CollabTopic } from '../studio/client';
 
 import './deskHome.css';
@@ -52,6 +54,7 @@ interface HomeProps {
   state: StateResponse | null;
   remote: RemoteSnapshot | null;
   onboarding?: OnboardingStatus | null;
+  workItems?: WorkItem[];
   collabTopics?: CollabTopic[];
   summary: BackgroundSummary;
   checked: boolean;
@@ -66,7 +69,7 @@ interface HomeProps {
   studioSlot?: ReactNode;
   collapse: () => void;
   toggleDark: () => void;
-  refresh: () => void;
+  refresh: () => Promise<void> | void;
   search: () => void;
   settings: () => void;
   create: () => void;
@@ -150,6 +153,29 @@ export function DeskHome(p: HomeProps) {
   const [panel, setPanel] = useState<'main' | 'work'>('main');
   const [localRailExpanded, setLocalRailExpanded] = useState(false);
   const [localAssistantsExpanded, setLocalAssistantsExpanded] = useState(false);
+  const [assignedCps, setAssignedCps] = useState<Array<Record<string, unknown>>>([]);
+  const [cpBusyId, setCpBusyId] = useState('');
+  const [cpNotice, setCpNotice] = useState('');
+  const [handoffTarget, setHandoffTarget] = useState<{
+    worktreeId: string;
+    worktreePath: string;
+    projectId: string;
+    title: string;
+  } | null>(null);
+  const [handoffGoal, setHandoffGoal] = useState('');
+  const [handoffCompleted, setHandoffCompleted] = useState('');
+  const [handoffRemaining, setHandoffRemaining] = useState('');
+  const [handoffMode, setHandoffMode] = useState<'handoff' | 'co_work'>('handoff');
+  const [handoffAssigneeId, setHandoffAssigneeId] = useState<number>(0);
+  const [handoffMembers, setHandoffMembers] = useState<Array<{ userId: number; label: string }>>([]);
+  const [handoffMembersLoading, setHandoffMembersLoading] = useState(false);
+  const [handoffSubmitting, setHandoffSubmitting] = useState(false);
+  const [handoffError, setHandoffError] = useState('');
+  const [handoffLink, setHandoffLink] = useState('');
+  const [handoffCopied, setHandoffCopied] = useState(false);
+  const [smartInput, setSmartInput] = useState('');
+  const [smartCreating, setSmartCreating] = useState(false);
+  const [smartError, setSmartError] = useState('');
   const inStudioSection = activeSection !== 'desk';
   const selectNav = (sec: UnifiedNavSection) => {
     setPanel('main');
@@ -180,8 +206,10 @@ export function DeskHome(p: HomeProps) {
   );
   const team = !!(hasTeamData && (onboardingVerified || (r?.reachable && !p.stale)));
   const name = resolveDeskDisplayName({
-    onboardingUser: onboardingVerified ? p.onboarding?.user : null,
-    remoteUser: hasTeamData ? r?.user : null,
+    user: onboardingVerified ? p.onboarding?.user : (hasTeamData ? r?.user : null),
+    onboardingUserName: onboardingVerified
+      ? (p.onboarding?.user?.chineseName || p.onboarding?.user?.loginName || '').trim() || undefined
+      : undefined,
   });
   const currentUserId =
     (onboardingVerified ? p.onboarding?.user?.id : undefined) ??
@@ -198,9 +226,141 @@ export function DeskHome(p: HomeProps) {
   const unbound = !!s && !s.tokenConfigured && !hasTeamData;
   const offline = p.checked && !b.reachable;
   const checking = !p.checked || (!s && !offline);
+
+  useEffect(() => {
+    if (offline || !team) return;
+    let alive = true;
+    void companionApi.listCheckpoints('assigned_to_me').then((res) => {
+      if (alive && Array.isArray(res.items)) setAssignedCps(res.items);
+    }).catch(() => {});
+    return () => { alive = false; };
+  }, [offline, team, p.refreshing]);
+
+  const handleContinueCheckpoint = async (cpId: string, collabMode: 'handoff' | 'co_work') => {
+    setCpBusyId(cpId);
+    setCpNotice('');
+    try {
+      const res = await companionApi.continueCheckpoint(cpId, { collabMode, wake: false });
+      const result = (res.result || {}) as Record<string, unknown>;
+      const wt = (result.worktree || {}) as Record<string, unknown>;
+      const wtId = String(result.worktreeId || wt.id || '').trim();
+      const wiId = String(result.workItemId || '').trim();
+      const st = String(result.status || '');
+      const msg = String(result.message || '已处理接手请求');
+      setCpNotice(msg);
+      void companionApi.listCheckpoints('assigned_to_me').then((listRes) => {
+        if (Array.isArray(listRes.items)) setAssignedCps(listRes.items);
+      }).catch(() => {});
+      await Promise.resolve(p.refresh());
+      if (st === 'restored' && wtId) {
+        p.local(wtId);
+      } else if (st === 'discussion_only' && wiId) {
+        p.onOpenTopic?.(wiId);
+      }
+    } catch (e) {
+      setCpNotice(e instanceof Error ? e.message : '接手失败');
+    } finally {
+      setCpBusyId('');
+    }
+  };
+
+  const openHandoffDialog = (w: { id: string; path: string; projectId?: string; localOnly?: boolean; title?: string; branch?: string }) => {
+    const resolvedPid = (w.projectId || '').trim();
+    if (w.localOnly || !resolvedPid) return;
+    setHandoffTarget({
+      worktreeId: w.id,
+      worktreePath: w.path,
+      projectId: resolvedPid,
+      title: w.title || w.branch || w.path,
+    });
+    setHandoffGoal(w.title || w.branch || '');
+    setHandoffCompleted('');
+    setHandoffRemaining('');
+    setHandoffMode('handoff');
+    setHandoffAssigneeId(0);
+    setHandoffMembers([]);
+    setHandoffError('');
+    setHandoffLink('');
+    setHandoffCopied(false);
+    if (resolvedPid) {
+      setHandoffMembersLoading(true);
+      void companionApi.fetchProjectMembers(resolvedPid).then((res) => {
+        const rawList = Array.isArray(res.members) ? res.members : Array.isArray(res.items) ? res.items : [];
+        const mapped = rawList
+          .filter((m) => typeof m.userId === 'number' && m.userId > 0)
+          .map((m) => {
+            const base = (m.chineseName || m.displayName || m.loginName || `成员#${m.userId}`).trim();
+            return {
+              userId: m.userId,
+              label: m.userId === currentUserId ? `${base}（我）` : base,
+            };
+          });
+        setHandoffMembers(mapped);
+      }).catch(() => {
+        setHandoffMembers([]);
+      }).finally(() => {
+        setHandoffMembersLoading(false);
+      });
+    }
+  };
+
+  const submitHandoff = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!handoffTarget || handoffSubmitting) return;
+    const goal = handoffGoal.trim();
+    if (!goal) {
+      setHandoffError('请填写当前目标');
+      return;
+    }
+    if (!handoffTarget.projectId) {
+      setHandoffError('当前工作区未绑定团队项目，不能打包上传代码交接');
+      return;
+    }
+    setHandoffSubmitting(true);
+    setHandoffError('');
+    try {
+      const splitLines = (text: string) =>
+        text.split('\n').map((x) => x.trim()).filter(Boolean);
+      const selectedMember = handoffMembers.find((m) => m.userId === handoffAssigneeId);
+      const res = await companionApi.createCheckpoint({
+        worktreeId: handoffTarget.worktreeId,
+        worktreePath: handoffTarget.worktreePath,
+        projectId: handoffTarget.projectId,
+        collabMode: handoffMode,
+        targetUserId: handoffAssigneeId > 0 ? handoffAssigneeId : undefined,
+        targetUserName: selectedMember ? selectedMember.label.replace(/（我）$/, '') : undefined,
+        goal,
+        completed: splitLines(handoffCompleted),
+        remaining: splitLines(handoffRemaining),
+        visibility: 'project',
+      });
+      setHandoffLink(res.deepLink || '');
+      p.refresh();
+    } catch (err) {
+      setHandoffError(err instanceof Error ? err.message : '生成交接失败');
+    } finally {
+      setHandoffSubmitting(false);
+    }
+  };
+
+  const copyHandoffLink = async () => {
+    if (!handoffLink) return;
+    try {
+      await navigator.clipboard.writeText(handoffLink);
+      setHandoffCopied(true);
+      setTimeout(() => setHandoffCopied(false), 2000);
+    } catch {
+      setHandoffError('复制失败，请手动选中链接复制');
+    }
+  };
   const teamMissing = !checking && !team && !unbound && (!!r || !!p.onboarding || p.stale);
   const partialDegraded = Boolean(
-    hasTeamData && p.stale && r?.reachable && (hasPartialSectionFailure(r, 'issues') || !!r?.warnings?.length),
+    hasTeamData &&
+      p.stale &&
+      r?.reachable &&
+      (hasPartialSectionFailure(r, 'workItems') ||
+        hasPartialSectionFailure(r, 'issues') ||
+        !!r?.warnings?.length),
   );
   const teamUnavailable = teamMissing && (p.stale || r?.reachable === false || p.onboarding?.code === 'server_unreachable');
   const workspaces = s?.worktrees || [];
@@ -220,12 +380,43 @@ export function DeskHome(p: HomeProps) {
   const isQuestion = (l: Topic) => l.status === 'waiting_human' && !hasConfirmedReplyReceipt(l);
   const questions = b.sortedLoops.filter((l) => isQuestion(l) && l.forMe !== false);
   const background = b.sortedLoops.filter((l) => !questions.includes(l));
+  const effectiveWorkItems = p.workItems?.length ? p.workItems : r?.workItems || [];
+  const defaultProjectId =
+    projectList.find((x) => Boolean(x?.id))?.id ||
+    workspaces.find((w) => !w.localOnly && w.projectId)?.projectId ||
+    '';
+  const submitSmartEntry = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const text = smartInput.trim();
+    if (!text || smartCreating) return;
+    if (!defaultProjectId) {
+      setSmartError('请先在设置中关联团队项目后再快速创建工作项');
+      return;
+    }
+    setSmartCreating(true);
+    setSmartError('');
+    try {
+      const res = await companionApi.smartEntryWorkItem({
+        projectId: defaultProjectId,
+        prompt: text,
+        autoDispatch: false,
+      });
+      setSmartInput('');
+      p.refresh();
+      if (res.workItem?.id && p.onOpenTopic) {
+        p.onOpenTopic(res.workItem.id);
+      }
+    } catch (err) {
+      setSmartError((err as Error).message || '创建工作项失败');
+    } finally {
+      setSmartCreating(false);
+    }
+  };
   const { myReviews, peerReviews } =
     hasTeamData && !offline
-      ? partitionDeskReviews({
-          issues: r?.issues || [],
-          topics: p.collabTopics || [],
-          linkedTopicIds: linked,
+      ? partitionDeskWorkItemReviews({
+          workItems: effectiveWorkItems,
+          activeLoopIds: linked,
           currentUserId,
           currentUserName,
           currentUserLogin,
@@ -233,9 +424,8 @@ export function DeskHome(p: HomeProps) {
       : { myReviews: [], peerReviews: [] };
   const activeCollabTopics =
     hasTeamData && !offline
-      ? aggregateDeskCollabTopics({
-          topics: p.collabTopics || [],
-          issues: r?.issues || [],
+      ? aggregateDeskWorkItems({
+          workItems: effectiveWorkItems,
           loops: b.sortedLoops,
           currentUserId,
           currentUserName,
@@ -318,22 +508,60 @@ export function DeskHome(p: HomeProps) {
                       ? '输入短期邀请码即可加入团队并查看项目。'
                       : '本地工作区可用，团队信息暂未同步。';
   const list = workspaces.map((w) => (
-    <button key={w.id} title={w.path} onClick={() => p.local(w.id)} className="wb-row wb-work">
-      <span className="wb-tile">
-        <Folder />
-      </span>
-      <span className="wb-text">
-        <strong>{w.title || w.branch}</strong>
-        <small>
-          {simple([
-            w.projectId && project(w.projectId),
-            w.branch,
-            w.dirtyCount ? w.dirtyCount + ' 处改动' : '',
-          ])}
-        </small>
-      </span>
-      <ChevronRight size={16} />
-    </button>
+    <div key={w.id} title={w.path} className="wb-row wb-work" style={{ alignItems: 'center' }}>
+      <button
+        type="button"
+        onClick={() => p.local(w.id)}
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          gap: '12px',
+          flex: '1 1 auto',
+          minWidth: 0,
+          background: 'transparent',
+          border: 'none',
+          padding: 0,
+          textAlign: 'left',
+          color: 'inherit',
+          cursor: 'pointer',
+        }}
+      >
+        <span className="wb-tile">
+          <Folder />
+        </span>
+        <span className="wb-text">
+          <strong>{w.title || w.branch}</strong>
+          <small>
+            {simple([
+              w.projectId && project(w.projectId),
+              w.branch,
+              w.dirtyCount ? w.dirtyCount + ' 处改动' : '',
+            ])}
+          </small>
+        </span>
+      </button>
+      {!offline && team && !w.localOnly && Boolean((w.projectId || '').trim()) && (
+        <button
+          type="button"
+          className="wb-more"
+          data-testid={`handoff-btn-${w.id}`}
+          onClick={(e) => {
+            e.stopPropagation();
+            openHandoffDialog(w);
+          }}
+        >
+          交给同事
+        </button>
+      )}
+      <button
+        type="button"
+        aria-label="打开工作区"
+        onClick={() => p.local(w.id)}
+        style={{ background: 'transparent', border: 'none', color: 'inherit', padding: '4px', cursor: 'pointer' }}
+      >
+        <ChevronRight size={16} />
+      </button>
+    </div>
   ));
   const actionRows = [
     ...pinnedEnvBlocked.map((t) => {
@@ -394,41 +622,41 @@ export function DeskHome(p: HomeProps) {
         </button>
       );
     }),
-    ...myReviews.map(({ issue: i, waitLabel }) => (
+    ...myReviews.map(({ workItem: wi, waitLabel }) => (
       <button
-        key={'r' + i.id}
+        key={'r' + wi.id}
         className="wb-row"
-        onClick={() => p.viewResult(i)}
-        title={'网页查看交付 · ' + i.title}
+        onClick={() => (p.onOpenTopic ? p.onOpenTopic(wi.id) : selectNav('collab'))}
+        title={'查看交付 · ' + wi.title}
         data-delivery-only="1"
       >
         <span className="wb-tile done">
           <FileCheck2 />
         </span>
         <span className="wb-text">
-          <strong>{i.title || '查看交付'}</strong>
-          <small>{simple([project(i.projectId), waitLabel, i.number ? '#' + i.number : ''])}</small>
+          <strong>{wi.title || '查看交付'}</strong>
+          <small>{simple([project(wi.projectId), waitLabel, wi.key ? '#' + wi.key : ''])}</small>
         </span>
-        <span className={'wb-cta' + (!pinnedEnvBlocked.length && !questions.length && myReviews[0]?.issue === i ? ' primary' : '')}>
+        <span className={'wb-cta' + (!pinnedEnvBlocked.length && !questions.length && myReviews[0]?.workItem === wi ? ' primary' : '')}>
           查看交付 <ArrowUpRight />
         </span>
       </button>
     )),
   ];
-  const peerReviewRows = peerReviews.map(({ issue: i, waitLabel }) => (
+  const peerReviewRows = peerReviews.map(({ workItem: wi, waitLabel }) => (
     <button
-      key={'pr' + i.id}
+      key={'pr' + wi.id}
       className="wb-row wb-job"
-      onClick={() => p.viewResult(i)}
-      title={simple([i.title, project(i.projectId), waitLabel])}
+      onClick={() => (p.onOpenTopic ? p.onOpenTopic(wi.id) : selectNav('collab'))}
+      title={simple([wi.title, project(wi.projectId), waitLabel])}
       data-delivery-only="1"
     >
       <span className="wb-micro">
         <FileCheck2 />
       </span>
       <span className="wb-text">
-        <strong>{i.title || '查看交付'}</strong>
-        <small>{simple([project(i.projectId), waitLabel, i.number ? '#' + i.number : ''])}</small>
+        <strong>{wi.title || '查看交付'}</strong>
+        <small>{simple([project(wi.projectId), waitLabel, wi.key ? '#' + wi.key : ''])}</small>
       </span>
       <span className="wb-phase">{waitLabel}</span>
       <ArrowUpRight size={15} />
@@ -847,6 +1075,54 @@ export function DeskHome(p: HomeProps) {
                     </div>
                   </div>
                 </div>
+                {hasTeamData && !offline && (
+                  <form
+                    onSubmit={(e) => void submitSmartEntry(e)}
+                    data-testid="desk-smart-entry"
+                    style={{
+                      display: 'flex',
+                      flexWrap: 'wrap',
+                      alignItems: 'center',
+                      gap: '8px',
+                      marginBottom: '16px',
+                      padding: '10px 12px',
+                      borderRadius: '12px',
+                      border: '1px solid var(--hair)',
+                      background: 'var(--chip)',
+                    }}
+                  >
+                    <Sparkles size={15} style={{ color: 'var(--accent)', flexShrink: 0 }} />
+                    <input
+                      type="text"
+                      value={smartInput}
+                      onChange={(e) => setSmartInput(e.target.value)}
+                      placeholder="一句话发起 WorkItem（例如：修复登录态过期未跳转、补充审计日志…）"
+                      disabled={smartCreating}
+                      style={{
+                        flex: '1 1 260px',
+                        minWidth: '180px',
+                        background: 'transparent',
+                        border: 'none',
+                        outline: 'none',
+                        color: 'var(--copy)',
+                        fontSize: '13px',
+                      }}
+                    />
+                    <button
+                      type="submit"
+                      disabled={smartCreating || !smartInput.trim()}
+                      className="wb-cta primary"
+                      style={{ padding: '5px 12px', fontSize: '12px' }}
+                    >
+                      {smartCreating ? '解析中…' : '智能创建'}
+                    </button>
+                    {smartError && (
+                      <div style={{ width: '100%', fontSize: '11.5px', color: 'var(--destructive)' }}>
+                        {smartError}
+                      </div>
+                    )}
+                  </form>
+                )}
                 {offline && (
                   <button className="wb-alert" onClick={p.refresh}>
                     <WifiOff />
@@ -917,12 +1193,11 @@ export function DeskHome(p: HomeProps) {
                             ? simple([project(t.projectId), '执行环境受阻', t.headline])
                             : simple([
                                 project(t.projectId),
-                                t.versionLabel,
+                                t.deliveryStage && t.deliveryStage !== 'not_started' ? t.deliveryStage : undefined,
                                 t.headline,
                                 !t.headline && t.assigneeName ? `执行 ${t.assigneeName}` : undefined,
                                 !t.headline && t.reviewerName ? `复核 ${t.reviewerName}` : undefined,
                                 !t.headline && t.signerName ? `签收 ${t.signerName}` : undefined,
-                                t.entryCount ? `${t.entryCount} 条讨论` : undefined,
                               ]);
                           return (
                             <button
@@ -1047,6 +1322,44 @@ export function DeskHome(p: HomeProps) {
                     )}
                   </>
                 )}
+                {!offline && team && assignedCps.length > 0 && (
+                  <Section title="待我接手" count={assignedCps.length}>
+                    <div className="wb-joblist">
+                      {assignedCps.slice(0, 4).map((cp) => {
+                        const cpId = String(cp.id || '');
+                        const goal = String(cp.goal || '工作现场交接');
+                        const fromName = String(cp.createdByName || '同事');
+                        const hasSnap = Boolean(cp.hasCodeSnapshot);
+                        return (
+                          <div key={cpId} className="wb-row wb-job" style={{ alignItems: 'center' }}>
+                            <span className="wb-micro"><UsersRound /></span>
+                            <span className="wb-text">
+                              <strong>{goal}</strong>
+                              <small>{fromName} 交给你 · {hasSnap ? '含代码快照' : '纯讨论'}</small>
+                            </span>
+                            <button
+                              type="button"
+                              className="wb-phase"
+                              disabled={cpBusyId === cpId}
+                              onClick={() => void handleContinueCheckpoint(cpId, 'handoff')}
+                            >
+                              {cpBusyId === cpId ? '恢复中…' : '接着做'}
+                            </button>
+                            <button
+                              type="button"
+                              className="wb-more"
+                              disabled={cpBusyId === cpId}
+                              onClick={() => void handleContinueCheckpoint(cpId, 'co_work')}
+                            >
+                              一起做
+                            </button>
+                          </div>
+                        );
+                      })}
+                      {cpNotice && <div className="wb-tools"><small>{cpNotice}</small></div>}
+                    </div>
+                  </Section>
+                )}
                 {!offline && team && (Boolean(p.syncedSessions?.length) || (!localToolsVis.collabOnly && Boolean(p.onSyncWorkspaces))) && (
                   <Section
                     title="跨设备会话与工作区"
@@ -1059,7 +1372,7 @@ export function DeskHome(p: HomeProps) {
                           disabled={p.syncingWorkspaces}
                         >
                           <RefreshCw className={p.syncingWorkspaces ? 'wb-sync' : ''} />
-                          {p.syncingWorkspaces ? '同步中…' : '同步本机'}
+                          {p.syncingWorkspaces ? '保存中…' : '保存跨机草稿'}
                         </button>
                       ) : undefined
                     }
@@ -1081,11 +1394,19 @@ export function DeskHome(p: HomeProps) {
                               ws.branch,
                               ws.dirtySummary,
                             ]);
+                            const cpId = (ws.checkpointId || '').trim();
                             return (
                               <button
                                 key={ws.id}
                                 className="wb-row wb-job"
-                                onClick={() => p.onResumeWorkspace?.(ws)}
+                                disabled={Boolean(cpId && cpBusyId === cpId)}
+                                onClick={() => {
+                                  if (cpId) {
+                                    void handleContinueCheckpoint(cpId, 'handoff');
+                                  } else {
+                                    p.onResumeWorkspace?.(ws);
+                                  }
+                                }}
                                 title={simple([ws.title, desc, ws.summary])}
                               >
                                 <span className="wb-micro">
@@ -1096,7 +1417,13 @@ export function DeskHome(p: HomeProps) {
                                   <small>{desc || ws.summary || '已同步跨设备上下文'}</small>
                                 </span>
                                 <span className="wb-phase">
-                                  {isSelf ? '本机已同步' : '拉取继续'}
+                                  {cpId
+                                    ? cpBusyId === cpId
+                                      ? '恢复中…'
+                                      : '接着做'
+                                    : isSelf
+                                      ? '本机草稿（仅自己）'
+                                      : '恢复草稿'}
                                 </span>
                                 <ChevronRight size={16} />
                               </button>
@@ -1106,7 +1433,7 @@ export function DeskHome(p: HomeProps) {
                       </div>
                     ) : (
                       <div className="wb-tools">
-                        <small>点击「同步本机」可将当前 Git 分支与最近会话摘要同步到云端，在 Mac / Windows / 网页端无缝续接。</small>
+                        <small>保存后的跨机草稿仅自己可见，不会自动分享给同事；如需交接请使用「交给同事」。</small>
                       </div>
                     )}
                   </Section>
@@ -1132,6 +1459,157 @@ export function DeskHome(p: HomeProps) {
           </div>
         </div>
       </main>
+      {handoffTarget && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="交给同事"
+          data-testid="desk-handoff-modal"
+          style={{
+            position: 'fixed',
+            inset: 0,
+            zIndex: 80,
+            background: 'rgba(15, 23, 42, 0.45)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: '16px',
+          }}
+          onClick={() => !handoffSubmitting && setHandoffTarget(null)}
+        >
+          <form
+            onSubmit={(e) => void submitHandoff(e)}
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              width: '100%',
+              maxWidth: '460px',
+              borderRadius: '14px',
+              border: '1px solid var(--hair)',
+              background: 'var(--paper, var(--card))',
+              color: 'var(--copy)',
+              padding: '20px',
+              boxShadow: '0 20px 50px rgba(0, 0, 0, 0.25)',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '12px',
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
+              <strong style={{ fontSize: '15px' }}>交给同事：{handoffTarget.title}</strong>
+              <button
+                type="button"
+                className="wb-icon"
+                aria-label="关闭"
+                onClick={() => setHandoffTarget(null)}
+              >
+                <X size={16} />
+              </button>
+            </div>
+            {handoffLink ? (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', fontSize: '13px' }}>
+                <div>已打包当前工作区快照并生成交接链接，发给同事即可一键恢复到相同代码版本：</div>
+                <code
+                  style={{
+                    display: 'block',
+                    padding: '8px 10px',
+                    borderRadius: '8px',
+                    border: '1px solid var(--hair)',
+                    background: 'var(--chip)',
+                    wordBreak: 'break-all',
+                    fontSize: '12px',
+                  }}
+                >
+                  {handoffLink}
+                </code>
+                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px' }}>
+                  <button type="button" className="wb-cta" onClick={() => void copyHandoffLink()}>
+                    {handoffCopied ? '已复制' : '复制交接链接'}
+                  </button>
+                  <button type="button" className="wb-cta primary" onClick={() => setHandoffTarget(null)}>
+                    完成
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <>
+                <label style={{ display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '12.5px' }}>
+                  <span>当前目标 *</span>
+                  <input
+                    type="text"
+                    required
+                    value={handoffGoal}
+                    onChange={(e) => setHandoffGoal(e.target.value)}
+                    placeholder="例如：修复导出报表金额精度问题"
+                    style={{ padding: '7px 10px', borderRadius: '8px', border: '1px solid var(--hair)', background: 'var(--chip)', color: 'inherit' }}
+                  />
+                </label>
+                <label style={{ display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '12.5px' }}>
+                  <span>已完成内容（每行一条，选填）</span>
+                  <textarea
+                    rows={2}
+                    value={handoffCompleted}
+                    onChange={(e) => setHandoffCompleted(e.target.value)}
+                    placeholder="已修改核心计算逻辑&#10;已补本地单测"
+                    style={{ padding: '7px 10px', borderRadius: '8px', border: '1px solid var(--hair)', background: 'var(--chip)', color: 'inherit' }}
+                  />
+                </label>
+                <label style={{ display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '12.5px' }}>
+                  <span>接下来待做（每行一条，选填）</span>
+                  <textarea
+                    rows={2}
+                    value={handoffRemaining}
+                    onChange={(e) => setHandoffRemaining(e.target.value)}
+                    placeholder="补充边界用例&#10;在预览环境复核"
+                    style={{ padding: '7px 10px', borderRadius: '8px', border: '1px solid var(--hair)', background: 'var(--chip)', color: 'inherit' }}
+                  />
+                </label>
+                <div style={{ display: 'flex', gap: '10px', fontSize: '12.5px' }}>
+                  <label style={{ display: 'flex', flexDirection: 'column', gap: '4px', flex: 1 }}>
+                    <span>协作方式</span>
+                    <select
+                      value={handoffMode}
+                      onChange={(e) => setHandoffMode(e.target.value as 'handoff' | 'co_work')}
+                      style={{ padding: '7px 10px', borderRadius: '8px', border: '1px solid var(--hair)', background: 'var(--chip)', color: 'inherit' }}
+                    >
+                      <option value="handoff">交给同事接着做</option>
+                      <option value="co_work">拉同事一起做</option>
+                    </select>
+                  </label>
+                  <label style={{ display: 'flex', flexDirection: 'column', gap: '4px', flex: 1 }}>
+                    <span>指定同事（选填）</span>
+                    <select
+                      value={handoffAssigneeId}
+                      onChange={(e) => setHandoffAssigneeId(Number(e.target.value) || 0)}
+                      disabled={handoffMembersLoading}
+                      style={{ padding: '7px 10px', borderRadius: '8px', border: '1px solid var(--hair)', background: 'var(--chip)', color: 'inherit' }}
+                    >
+                      <option value={0}>
+                        {handoffMembersLoading ? '正在加载项目成员…' : '不指定（仅生成交接链接）'}
+                      </option>
+                      {handoffMembers.map((m) => (
+                        <option key={m.userId} value={m.userId}>
+                          {m.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+                {handoffError && (
+                  <div style={{ fontSize: '12px', color: 'var(--destructive, #dc2626)' }}>{handoffError}</div>
+                )}
+                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px', marginTop: '4px' }}>
+                  <button type="button" className="wb-cta" onClick={() => setHandoffTarget(null)} disabled={handoffSubmitting}>
+                    取消
+                  </button>
+                  <button type="submit" className="wb-cta primary" disabled={handoffSubmitting || !handoffGoal.trim()}>
+                    {handoffSubmitting ? '正在打包快照…' : '生成交接链接'}
+                  </button>
+                </div>
+              </>
+            )}
+          </form>
+        </div>
+      )}
     </div>
   );
 }

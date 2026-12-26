@@ -7,7 +7,12 @@ interface TasteGraphViewProps {
   loading: boolean;
   onScan: () => void;
   onAddManual: () => void;
-  onAction: (action: 'approve' | 'publish' | 'dismiss', atom: TasteAtom) => void;
+  onAction: (
+    action: 'approve' | 'publish' | 'dismiss',
+    atom: TasteAtom,
+    opts?: { promoteAsRule?: boolean },
+  ) => void;
+  onDistillWorkItem?: (workItemId: string) => void | Promise<void>;
 }
 
 const colorFor = (status: string) =>
@@ -24,6 +29,8 @@ export function TasteGraphView(props: TasteGraphViewProps) {
   const [selectedDim, setSelectedDim] = useState<string>('all');
   const [statusFilter, setStatusFilter] = useState<string>('all');
   const [highlightAtomId, setHighlightAtomId] = useState<string>('');
+  const [promoteAsRule, setPromoteAsRule] = useState<boolean>(true);
+  const [distillWorkItemId, setDistillWorkItemId] = useState<string>('');
 
   const dims = report?.dimensions || [];
   let atoms = report?.atoms || [];
@@ -41,7 +48,7 @@ export function TasteGraphView(props: TasteGraphViewProps) {
       {/* Header Bar */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border)] px-4 py-2.5">
         <div className="flex flex-wrap items-center gap-2.5">
-          <span className="text-[13.5px] font-semibold tracking-tight text-[var(--foreground)]">自我蒸馏知识图谱</span>
+          <span className="text-[13.5px] font-semibold tracking-tight text-[var(--foreground)]">AI 推荐经验与项目规范</span>
           <span
             className="rounded-md border border-[var(--border)] bg-[var(--muted)] px-2 py-0.5 font-mono text-[11px] font-semibold"
             style={{ color: report ? colorFor(report.overallScore >= 60 ? 'distilled' : report.overallScore >= 25 ? 'partial' : 'blindspot') : 'var(--muted-foreground)' }}
@@ -51,11 +58,37 @@ export function TasteGraphView(props: TasteGraphViewProps) {
           <span className="text-[12px] text-[var(--muted-foreground)]">
             {report
               ? `Claude ${counts.claude || 0} · Codex ${counts.codex || 0} · Cursor ${counts.cursor || 0} · WorkBuddy ${counts.workbuddy || 0} · Companion ${counts.companion || 0}（${report.totalMessages} 条消息）`
-              : '扫描本机桌面 Agent 会话提取工程品味'}
+              : '扫描本机 AI 会话，自动整理可复用的项目经验'}
           </span>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {props.onDistillWorkItem && (
+            <form
+              className="flex items-center gap-1"
+              onSubmit={e => {
+                e.preventDefault();
+                const id = distillWorkItemId.trim();
+                if (!id) return;
+                void Promise.resolve(props.onDistillWorkItem?.(id)).then(() => setDistillWorkItemId(''));
+              }}
+            >
+              <input
+                type="text"
+                value={distillWorkItemId}
+                onChange={e => setDistillWorkItemId(e.target.value)}
+                placeholder="WorkItem ID 提炼…"
+                className="h-7 w-36 rounded-md border border-[var(--border)] bg-[var(--card)] px-2 text-[11.5px] outline-none"
+              />
+              <button
+                type="submit"
+                disabled={loading || !distillWorkItemId.trim()}
+                className="flex h-7 items-center rounded-md border border-[var(--border)] bg-[var(--card)] px-2 text-[11.5px] font-medium hover:bg-[var(--accent)] disabled:opacity-50"
+              >
+                提炼
+              </button>
+            </form>
+          )}
           <button
             onClick={props.onAddManual}
             className="flex h-7 items-center gap-1 rounded-md border border-[var(--border)] bg-[var(--card)] px-2.5 text-[12px] font-medium hover:bg-[var(--accent)]"
@@ -110,7 +143,7 @@ export function TasteGraphView(props: TasteGraphViewProps) {
                         <line x1={dx} y1={dy} x2={ax} y2={ay} stroke={acol} strokeOpacity="0.3" strokeDasharray="2 3" />
                         <circle cx={ax} cy={ay} r={13} fill="var(--card)" stroke={acol} strokeWidth="1.4" />
                         <text x={ax} y={ay + 3} textAnchor="middle" fill="var(--muted-foreground)" fontSize="9">
-                          {a.sourceTool.slice(0, 6)}
+                          {a.sourceTool.slice(0, 10)}
                         </text>
                         <title>{`${a.title} — ${a.rule}`}</title>
                       </g>
@@ -130,7 +163,7 @@ export function TasteGraphView(props: TasteGraphViewProps) {
                       strokeWidth={selectedDim === d.id ? 2.6 : 1.6}
                     />
                     <text x={dx} y={dy - 3} textAnchor="middle" fill="var(--foreground)" fontSize="10.5" fontWeight="600">
-                      {d.label.slice(0, 6)}
+                      {d.label.slice(0, 10)}
                     </text>
                     <text x={dx} y={dy + 13} textAnchor="middle" fill={col} fontSize="10.5" fontWeight="600">
                       {d.saturation}%
@@ -151,7 +184,7 @@ export function TasteGraphView(props: TasteGraphViewProps) {
                   strokeWidth="2.2"
                 />
                 <text x={cx} y={cy - 3} textAnchor="middle" fill="var(--foreground)" fontSize="12" fontWeight="600">
-                  品味知识图谱
+                  项目经验图谱
                 </text>
                 <text
                   x={cx}
@@ -181,7 +214,7 @@ export function TasteGraphView(props: TasteGraphViewProps) {
                   <span style={{ color: colorFor(d.status) }}>{d.saturation}%</span>
                 </div>
                 <div className="mt-0.5 text-[10.5px] text-[var(--muted-foreground)]">
-                  已确认 {d.distilledCount} · 候选 {d.candidateCount} · 云端 {d.remoteKbCount}
+                  已采纳 {d.distilledCount} · 待采纳 {d.candidateCount} · 团队共享 {d.remoteKbCount}
                 </div>
               </button>
             ))}
@@ -192,18 +225,28 @@ export function TasteGraphView(props: TasteGraphViewProps) {
         <div className="flex min-h-0 flex-col bg-[var(--sidebar)]">
           <div className="flex items-center justify-between border-b border-[var(--border)] px-3 py-2">
             <span className="text-[11.5px] font-semibold text-[var(--muted-foreground)]">
-              品味知识列表 ({atoms.length})
+              项目经验列表 ({atoms.length})
             </span>
-            <select
-              value={statusFilter}
-              onChange={e => setStatusFilter(e.target.value)}
-              className="rounded border border-[var(--border)] bg-[var(--card)] px-2 py-1 text-[11.5px] outline-none"
-            >
+            <div className="flex items-center gap-2">
+              <label className="flex cursor-pointer items-center gap-1 text-[11px] text-[var(--muted-foreground)]">
+                <input
+                  type="checkbox"
+                  checked={promoteAsRule}
+                  onChange={e => setPromoteAsRule(e.target.checked)}
+                />
+                同步为项目规则
+              </label>
+              <select
+                value={statusFilter}
+                onChange={e => setStatusFilter(e.target.value)}
+                className="rounded border border-[var(--border)] bg-[var(--card)] px-2 py-1 text-[11.5px] outline-none"
+              >
               <option value="all">全部</option>
-              <option value="candidate">待确认</option>
-              <option value="approved">已确认品味</option>
-              <option value="published">已同步云端</option>
+              <option value="candidate">待采纳</option>
+              <option value="approved">已采纳</option>
+              <option value="published">已共享（自动生效）</option>
             </select>
+            </div>
           </div>
 
           {report && report.blindSpotAdvice.length > 0 && (
@@ -216,7 +259,7 @@ export function TasteGraphView(props: TasteGraphViewProps) {
           <div className="flex-1 overflow-y-auto p-2.5">
             {atoms.length === 0 ? (
               <div className="p-4 text-[12px] text-[var(--muted-foreground)]">
-                当前条件下暂无条目，可点击右上角「手工补充」添加该维度核心约束。
+                当前条件下暂无条目，可点击右上角「手工补充」补充常见项目经验。
               </div>
             ) : (
               atoms.map(a => (
@@ -235,7 +278,7 @@ export function TasteGraphView(props: TasteGraphViewProps) {
                         {a.dimension}
                       </span>
                       <span className="rounded border border-[var(--border)] bg-[var(--muted)] px-1.5 py-0.5 text-[10px] text-[var(--muted-foreground)]">
-                        {a.status === 'published' ? '已同步云端' : a.status === 'approved' ? '已确认品味' : '待确认'}
+                        {a.status === 'published' ? '已自动生效' : a.status === 'approved' ? '已采纳' : '待采纳'}
                       </span>
                     </div>
                     <span className="text-[11px] text-[var(--muted-foreground)]">频次 {a.frequency}</span>
@@ -257,16 +300,16 @@ export function TasteGraphView(props: TasteGraphViewProps) {
                         className="flex h-6 items-center gap-1 rounded border border-[var(--border)] bg-[var(--card)] px-2 text-[11px] font-medium hover:bg-[var(--accent)]"
                       >
                         <Check className="h-3 w-3 text-[var(--success)]" />
-                        <span>确认为品味</span>
+                        <span>采纳为项目经验</span>
                       </button>
                     )}
                     {a.status !== 'published' && (
                       <button
-                        onClick={() => props.onAction('publish', a)}
+                        onClick={() => props.onAction('publish', a, { promoteAsRule })}
                         className="flex h-6 items-center gap-1 rounded border border-[var(--primary)] bg-[var(--primary)] px-2 text-[11px] font-medium text-[var(--primary-foreground)] hover:brightness-110"
                       >
                         <CloudUpload className="h-3 w-3" />
-                        <span>同步 Webuddy</span>
+                        <span>分享给团队（自动生效）</span>
                       </button>
                     )}
                     <button

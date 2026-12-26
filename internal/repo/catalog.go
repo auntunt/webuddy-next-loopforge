@@ -119,8 +119,24 @@ func (r *CatalogRepo) Rules() []domain.RuleDefinition {
 	return out
 }
 
+// RulesWithError returns all rule definitions sorted by priority descending,
+// propagating query or JSON decode errors so callers can fail closed.
+func (r *CatalogRepo) RulesWithError() ([]domain.RuleDefinition, error) {
+	out, err := payloadListWithError[domain.RuleDefinition](r.DB, "rules", "")
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Priority > out[j].Priority })
+	return out, nil
+}
+
 func (r *CatalogRepo) Rule(id string) (domain.RuleDefinition, bool) {
 	return payloadOne[domain.RuleDefinition](r.DB, "rules", id)
+}
+
+// RuleWithError reads a single rule definition and propagates DB or decode errors.
+func (r *CatalogRepo) RuleWithError(id string) (domain.RuleDefinition, bool, error) {
+	return payloadOneWithError[domain.RuleDefinition](r.DB, "rules", id)
 }
 
 func (r *CatalogRepo) PutRule(v domain.RuleDefinition) error {
@@ -135,6 +151,15 @@ func (r *CatalogRepo) DeleteRule(id string) error {
 		return fmt.Errorf("rule not found")
 	}
 	return r.DB.Table("rules").Where("id = ?", id).Delete(nil).Error
+}
+
+// DeleteRuleIdempotent deletes a rule if present and succeeds cleanly if already absent.
+func (r *CatalogRepo) DeleteRuleIdempotent(id string) error {
+	clean := strings.TrimSpace(id)
+	if clean == "" {
+		return nil
+	}
+	return r.DB.Table("rules").Where("id = ?", clean).Delete(nil).Error
 }
 
 func (r *CatalogRepo) Skills() []domain.SkillDefinition {

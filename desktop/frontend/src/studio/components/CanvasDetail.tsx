@@ -250,12 +250,12 @@ function TeamChat({
               name={src.fileName}
               type={src.mediaKind === 'file' ? src.mimeType : src.mediaKind || src.mimeType}
               url={
+                src.downloadUrl ||
                 s.base.replace(/\/$/, '') +
-                '/api/collab/topics/' +
-                encodeURIComponent(topic.id) +
-                '/sources/' +
-                encodeURIComponent(src.id) +
-                '/raw'
+                  '/api/v1/work-items/' +
+                  encodeURIComponent(topic.id) +
+                  '/artifact-preview?path=' +
+                  encodeURIComponent(src.repoRelativePath || src.fileName)
               }
             />
           ))}

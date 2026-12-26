@@ -1,10 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  aggregateDeskCollabTopics,
+  aggregateDeskWorkItems,
   deriveDeskLocalToolsVisibility,
   isCollabOnlyDeskMode,
-  partitionDeskReviews,
+  partitionDeskWorkItemReviews,
   resolveDeskDisplayName,
 } from './deskTopics.ts';
 import { buildCancelLoopGuardFromState } from '../studio/client.ts';
@@ -12,73 +12,61 @@ import { deliverySheet, candidateChip } from '../studio/state/deliverySheet.ts';
 import { taskPresentation } from '../studio/state/taskPresentation.ts';
 import { claimAndDispatchTeamTopic, isTopicClaimedOnServer } from '../studio/state/unifiedTakeover.ts';
 
-test('aggregateDeskCollabTopics includes standalone active topics and deduplicates issues/loops/widgets', () => {
-  const topics = [
+test('aggregateDeskWorkItems includes active WorkItems and excludes completed/loop-owned items', () => {
+  const workItems = [
     {
       id: 'ct_standalone',
+      key: 'WI-1',
       projectId: 'proj-intel',
-      slug: 'intel',
       title: 'intel-system 情报抽取优化',
-      status: 'active',
-      docMarkdown: '优化检索',
+      status: 'awaiting_review',
+      deliveryStage: 'awaiting_review',
+      intentMarkdown: '优化检索',
       assigneeName: '林溪',
       reviewerName: '苏宁',
-      entryCount: 3,
+      contextVersion: 1,
+      decisionRevision: 1,
+      activeRound: 1,
+      currentCandidateId: 'cand_1',
+      policy: {},
+      createdBy: '伊默',
+      updatedBy: '林溪',
       createdAt: '2026-12-21T08:00:00Z',
       updatedAt: '2026-12-21T09:00:00Z',
     },
     {
-      id: 'ct_linked_review',
-      projectId: 'proj-intel',
-      slug: 'linked',
-      title: '已在待验收列表展示',
-      status: 'active',
-      docMarkdown: '',
-      linkedIssueId: 'iss-1',
-      createdAt: '2026-12-21T08:00:00Z',
-      updatedAt: '2026-12-21T09:30:00Z',
-    },
-    {
       id: 'ct_in_loop',
+      key: 'WI-2',
       projectId: 'proj-intel',
-      slug: 'loop',
       title: '正在本机后台运行',
       status: 'active',
-      docMarkdown: '',
+      deliveryStage: 'running',
+      intentMarkdown: '',
+      contextVersion: 1,
+      decisionRevision: 1,
+      activeRound: 1,
+      policy: {},
+      createdBy: '伊默',
+      updatedBy: '林溪',
       createdAt: '2026-12-21T08:00:00Z',
       updatedAt: '2026-12-21T09:20:00Z',
     },
     {
-      id: 'ct_widget',
-      projectId: 'proj-intel',
-      slug: 'widget',
-      title: '方案对比',
-      status: 'active',
-      docMarkdown: '',
-      metricsJson: JSON.stringify({ widget: 'slider' }),
-      createdAt: '2026-12-21T08:00:00Z',
-      updatedAt: '2026-12-21T09:10:00Z',
-    },
-    {
       id: 'ct_done',
+      key: 'WI-3',
       projectId: 'proj-intel',
-      slug: 'done',
       title: '已结项任务',
-      status: 'resolved',
-      docMarkdown: '',
+      status: 'completed',
+      deliveryStage: 'signed_off',
+      intentMarkdown: '',
+      contextVersion: 1,
+      decisionRevision: 1,
+      activeRound: 1,
+      policy: {},
+      createdBy: '伊默',
+      updatedBy: '伊默',
       createdAt: '2026-12-21T07:00:00Z',
       updatedAt: '2026-12-21T07:30:00Z',
-    },
-  ];
-  const issues = [
-    {
-      id: 'iss-1',
-      projectId: 'proj-intel',
-      number: 1,
-      title: '已在待验收列表展示',
-      status: 'in_review',
-      priority: 'high',
-      collabTopicId: 'ct_linked_review',
     },
   ];
   const loops = [
@@ -91,10 +79,10 @@ test('aggregateDeskCollabTopics includes standalone active topics and deduplicat
     },
   ];
 
-  const rows = aggregateDeskCollabTopics({ topics, issues, loops });
+  const rows = aggregateDeskWorkItems({ workItems, loops });
   assert.equal(rows.length, 1);
   assert.equal(rows[0].id, 'ct_standalone');
-  assert.equal(rows[0].badge, '复核 · 苏宁');
+  assert.equal(rows[0].badge, '待 苏宁 复核');
 });
 
 test('buildCancelLoopGuardFromState extracts required guard fields for CancelLoopGuarded', () => {
@@ -372,44 +360,53 @@ test('WExam P2: exited PTY with non-zero exitCode immediately reports 没有完�
   assert.equal(pres.label, '没有完成', 'exited PTY (exitCode=1) must override stale running status');
 });
 
-test('WExam P2: aggregateDeskCollabTopics highlights 你来接手 for assigned-to-me or open unassigned topics', () => {
-  const topics = [
+test('WExam P2: aggregateDeskWorkItems highlights 你来接手 for assigned-to-me or open unassigned work items', () => {
+  const workItems = [
     {
       id: 'ct_assigned_me',
+      key: 'w1',
       projectId: 'proj-wexam',
-      slug: 'w1',
       title: '指派给林溪的任务',
-      status: 'active',
-      docMarkdown: '断点续学',
+      status: 'open',
+      deliveryStage: 'not_started',
+      intentMarkdown: '断点续学',
       assigneeUserId: 4,
       assigneeName: '林溪',
       reviewerUserId: 5,
       reviewerName: '苏宁',
       signerUserId: 3,
       signerName: '周悦',
+      contextVersion: 1,
+      decisionRevision: 1,
+      activeRound: 0,
+      policy: {},
       createdBy: '周悦',
-      entryCount: 1,
+      updatedBy: '周悦',
       createdAt: '2026-12-22T08:00:00Z',
       updatedAt: '2026-12-22T08:01:00Z',
     },
     {
       id: 'ct_open_team',
+      key: 'w2',
       projectId: 'proj-wexam',
-      slug: 'w2',
       title: '未指派团队需求',
-      status: 'active',
-      docMarkdown: '断点续学',
+      status: 'open',
+      deliveryStage: 'not_started',
+      intentMarkdown: '断点续学',
       signerUserId: 3,
       signerName: '周悦',
+      contextVersion: 1,
+      decisionRevision: 1,
+      activeRound: 0,
+      policy: {},
       createdBy: '周悦',
-      entryCount: 1,
+      updatedBy: '周悦',
       createdAt: '2026-12-22T08:02:00Z',
       updatedAt: '2026-12-22T08:03:00Z',
     },
   ];
-  const rows = aggregateDeskCollabTopics({
-    topics,
-    issues: [],
+  const rows = aggregateDeskWorkItems({
+    workItems,
     loops: [],
     currentUserId: 4,
     currentUserName: '林溪',
@@ -725,27 +722,32 @@ test('WExam P2 (f71eff00 slowreply): waiting_human loop before server needs_repl
   assert.equal(presPty.replyAssigneePending, false);
 });
 
-test('WExam P2 (f71eff00 deskok): partitionDeskReviews excludes colleague waiting_signoff from personal pending count and labels wait actor', () => {
-  const issue = {
-    id: 'iss_1',
+test('WExam P2 (f71eff00 deskok): partitionDeskWorkItemReviews excludes colleague awaiting_signoff from personal pending count and labels wait actor', () => {
+  const wi = {
+    id: 'wi_1',
+    key: 'WI-1',
     projectId: 'proj-wexam',
-    number: 1,
     title: 'AI自习室断点续学',
-    status: 'in_review',
+    intentMarkdown: '',
+    kind: 'feature',
     priority: 'medium',
-    collabTopicId: 'ct_1',
-    collabSummary: {
-      state: 'waiting_signoff',
-      stateLabel: '待周悦签收',
-      nextActor: '周悦',
-      signerName: '周悦',
-      forMe: false,
-    },
+    status: 'awaiting_signoff',
+    deliveryStage: 'awaiting_signoff',
+    signerUserId: 3,
+    signerName: '周悦',
+    contextVersion: 1,
+    decisionRevision: 1,
+    activeRound: 1,
+    policy: {},
+    createdBy: '周悦',
+    updatedBy: '林溪',
+    createdAt: '',
+    updatedAt: '',
   };
-  // For executor Linxi (forMe=false): personal myReviews=0, peerReviews=1 with "等周悦签收"!
-  const forLinxi = partitionDeskReviews({
-    issues: [issue],
-    linkedTopicIds: new Set(),
+  // For executor Linxi: personal myReviews=0, peerReviews=1 with "等周悦签收"!
+  const forLinxi = partitionDeskWorkItemReviews({
+    workItems: [wi],
+    activeLoopIds: new Set(),
     currentUserId: 4,
     currentUserName: '林溪',
     currentUserLogin: 'linxi',
@@ -754,10 +756,10 @@ test('WExam P2 (f71eff00 deskok): partitionDeskReviews excludes colleague waitin
   assert.equal(forLinxi.peerReviews.length, 1);
   assert.equal(forLinxi.peerReviews[0].waitLabel, '等周悦签收');
 
-  // For signer Zhouyue (forMe=true): personal myReviews=1, peerReviews=0!
-  const forZhouyue = partitionDeskReviews({
-    issues: [{ ...issue, collabSummary: { ...issue.collabSummary, forMe: true } }],
-    linkedTopicIds: new Set(),
+  // For signer Zhouyue: personal myReviews=1, peerReviews=0!
+  const forZhouyue = partitionDeskWorkItemReviews({
+    workItems: [wi],
+    activeLoopIds: new Set(),
     currentUserId: 3,
     currentUserName: '周悦',
     currentUserLogin: 'zhouyue',
@@ -1153,73 +1155,52 @@ test('WExam P1/P2 (e7eb69b6 teamself/teamonce/teamcache): stale waiting_review d
 });
 
 test('Item 2 Bug A: env_blocked pins & highlights at top for Linxi (forMe=true) and NEVER displays 复核 · suning on any user', () => {
-  const blockedTopicBase = {
+  const blockedWorkItem = {
     id: 'ct_env_blocked_1',
+    key: 'trial-notice',
     projectId: 'proj-wexam',
-    slug: 'trial-notice',
     title: '统一试考提示，明确不计成绩',
-    status: 'active',
-    docMarkdown: '统一不计成绩提示',
+    status: 'returned',
+    deliveryStage: 'env_blocked',
+    intentMarkdown: '统一不计成绩提示',
     assigneeUserId: 4,
     assigneeName: '林溪',
     reviewerUserId: 5,
     reviewerName: '苏宁',
     signerUserId: 3,
     signerName: '伊默',
-    executorDeviceId: 'dev-linxi',
+    contextVersion: 1,
+    decisionRevision: 1,
+    activeRound: 1,
+    policy: {},
     createdBy: '伊默',
-    entryCount: 2,
+    updatedBy: '林溪',
     createdAt: '2026-12-23T08:00:00Z',
     updatedAt: '2026-12-23T08:05:00Z',
   };
-  const newerTakeoverTopic = {
+  const newerTakeoverWorkItem = {
     id: 'ct_newer_takeover',
+    key: 'newer',
     projectId: 'proj-wexam',
-    slug: 'newer',
     title: '更新的普通待接手需求',
-    status: 'active',
-    docMarkdown: '普通需求',
+    status: 'open',
+    deliveryStage: 'not_started',
+    intentMarkdown: '普通需求',
     assigneeUserId: 4,
     assigneeName: '林溪',
+    contextVersion: 1,
+    decisionRevision: 1,
+    activeRound: 0,
+    policy: {},
     createdBy: '伊默',
-    entryCount: 1,
+    updatedBy: '伊默',
     createdAt: '2026-12-23T09:00:00Z',
     updatedAt: '2026-12-23T09:30:00Z',
-    workSummary: {
-      state: 'waiting_takeover',
-      stateLabel: '等接手',
-      nextActor: '林溪',
-      nextActorUserId: 4,
-      forMe: true,
-    },
   };
 
-  // 1. Linxi (executor / device owner): env_blocked MUST pin to index 0 above newer topics with unmistakable alert badge!
-  const linxiTopic = {
-    ...blockedTopicBase,
-    workSummary: {
-      state: 'env_blocked',
-      stateLabel: '执行环境受阻',
-      headline: '执行工具 codex 初始化失败：状态库不可写',
-      primaryAction: '重新检查并继续',
-      nextActor: '林溪',
-      nextActorUserId: 4,
-      forMe: true,
-      envBlock: {
-        reason: 'tool_init_failed',
-        errorClass: 'state_db_unwritable',
-        summary: '执行工具 codex 初始化失败：状态库不可写',
-        diagnostic: 'Read-only file system (os error 30)',
-        ownerUserId: 4,
-        ownerName: '林溪',
-        status: 'open',
-        canRecheck: true,
-      },
-    },
-  };
-  const linxiRows = aggregateDeskCollabTopics({
-    topics: [newerTakeoverTopic, linxiTopic],
-    issues: [],
+  // 1. Linxi (executor): env_blocked MUST pin to index 0 above newer topics with alert tone!
+  const linxiRows = aggregateDeskWorkItems({
+    workItems: [newerTakeoverWorkItem, blockedWorkItem],
     loops: [],
     currentUserId: 4,
     currentUserName: '林溪',
@@ -1230,139 +1211,71 @@ test('Item 2 Bug A: env_blocked pins & highlights at top for Linxi (forMe=true) 
   assert.equal(linxiRows[0].pinnedAlert, true);
   assert.equal(linxiRows[0].isEnvBlocked, true);
   assert.equal(linxiRows[0].tone, 'alert');
-  assert.equal(linxiRows[0].badge, '执行环境受阻 · 需你处理');
-  assert.equal(linxiRows[0].primaryAction, '重新检查并继续');
+  assert.equal(linxiRows[0].badge, '本机环境阻塞');
   assert.ok(!linxiRows[0].badge.includes('复核'), 'env_blocked must NEVER display 复核 · suning');
 
-  // 2. Yimo (initiator/signer) & Suning (reviewer): accurate non-technical wait status, NEVER 复核 · suning or technical diagnostics!
-  const nonExecTopic = {
-    ...blockedTopicBase,
-    workSummary: {
-      state: 'env_blocked',
-      stateLabel: '执行环境受阻',
-      headline: '林溪的电脑暂时无法启动任务，等林溪处理',
-      primaryAction: '查看详情',
-      nextActor: '林溪',
-      nextActorUserId: 4,
-      forMe: false,
-      envBlock: {
-        reason: 'tool_init_failed',
-        errorClass: 'state_db_unwritable',
-        summary: '执行工具 codex 初始化失败：状态库不可写',
-        diagnostic: 'Read-only file system (os error 30)',
-        ownerUserId: 4,
-        ownerName: '林溪',
-        status: 'open',
-        canRecheck: false,
-      },
-    },
-  };
-  const yimoRows = aggregateDeskCollabTopics({
-    topics: [nonExecTopic],
-    issues: [],
+  // 2. Yimo & Suning: accurate status, NEVER 复核 · suning!
+  const yimoRows = aggregateDeskWorkItems({
+    workItems: [blockedWorkItem],
     loops: [],
     currentUserId: 3,
     currentUserName: '伊默',
     currentUserLogin: 'yimo',
   });
-  assert.equal(yimoRows.length, 1);
-  assert.equal(yimoRows[0].pinnedAlert, undefined);
   assert.equal(yimoRows[0].isEnvBlocked, true);
-  assert.equal(yimoRows[0].badge, '等 林溪 处理');
+  assert.equal(yimoRows[0].badge, '林溪 环境阻塞');
   assert.ok(!yimoRows[0].badge.includes('复核') && !yimoRows[0].badge.includes('苏宁'));
-  assert.ok(!(yimoRows[0].headline || '').includes('os error 30'));
 
-  const suningRows = aggregateDeskCollabTopics({
-    topics: [nonExecTopic],
-    issues: [],
+  const suningRows = aggregateDeskWorkItems({
+    workItems: [blockedWorkItem],
     loops: [],
     currentUserId: 5,
     currentUserName: '苏宁',
     currentUserLogin: 'suning',
   });
-  assert.equal(suningRows.length, 1);
-  assert.equal(suningRows[0].badge, '等 林溪 处理');
+  assert.equal(suningRows[0].badge, '林溪 环境阻塞');
   assert.equal(suningRows[0].forMe, undefined);
-  assert.ok(!suningRows[0].badge.includes('复核') && !suningRows[0].badge.includes('苏宁'));
 
-  // 3. Even if a stale linked issue is still marked in_review (e.g. V2 rework hit env_blocked after V1),
-  //    partitionDeskReviews skips it and aggregateDeskCollabTopics still surfaces & pins env_blocked for Linxi!
-  const staleReviewIssue = {
-    id: 'iss_v1_env_blk',
-    projectId: 'proj-wexam',
-    number: 9,
-    title: blockedTopicBase.title,
-    status: 'in_review',
-    priority: 'medium',
-    collabTopicId: blockedTopicBase.id,
-    collabSummary: { state: 'env_blocked', forMe: true, nextActor: '林溪' },
-  };
-  const partitioned = partitionDeskReviews({
-    issues: [staleReviewIssue],
-    topics: [linxiTopic],
-    linkedTopicIds: new Set(),
+  // 3. partitionDeskWorkItemReviews skips env_blocked work items!
+  const partitioned = partitionDeskWorkItemReviews({
+    workItems: [blockedWorkItem],
+    activeLoopIds: new Set(),
     currentUserId: 4,
     currentUserName: '林溪',
     currentUserLogin: 'linxi',
   });
   assert.equal(partitioned.myReviews.length, 0);
   assert.equal(partitioned.peerReviews.length, 0);
-  const linxiWithStaleIssue = aggregateDeskCollabTopics({
-    topics: [linxiTopic],
-    issues: [staleReviewIssue],
-    loops: [],
-    currentUserId: 4,
-    currentUserName: '林溪',
-    currentUserLogin: 'linxi',
-  });
-  assert.equal(linxiWithStaleIssue.length, 1);
-  assert.equal(linxiWithStaleIssue[0].pinnedAlert, true);
-  assert.equal(linxiWithStaleIssue[0].badge, '执行环境受阻 · 需你处理');
 });
 
-test('Item 2 Bug B: waiting_review & waiting_signoff with empty executorDeviceId NEVER show 待 linxi 接手 or 你来接手', () => {
-  const baseV1Topic = {
+test('Item 2 Bug B: awaiting_review & awaiting_signoff NEVER show 待 linxi 接手 or 你来接手', () => {
+  const baseV1WorkItem = {
     id: 'ct_v1_no_device',
+    key: 'v1-review',
     projectId: 'proj-wexam',
-    slug: 'v1-review',
     title: '成绩导出 CSV 补齐考生编号',
-    status: 'active',
-    docMarkdown: '补齐考生编号',
+    status: 'awaiting_review',
+    deliveryStage: 'awaiting_review',
+    intentMarkdown: '补齐考生编号',
     assigneeUserId: 4,
     assigneeName: 'linxi',
     reviewerUserId: 5,
     reviewerName: '苏宁',
     signerUserId: 3,
     signerName: '伊默',
-    executorDeviceId: '',
-    activeRunId: '',
-    hasCandidate: true,
-    deliveryStage: 'tech_ready',
+    currentCandidateId: 'cand_v1',
+    contextVersion: 1,
+    decisionRevision: 1,
+    activeRound: 1,
+    policy: {},
     createdBy: '伊默',
-    entryCount: 3,
+    updatedBy: '林溪',
     createdAt: '2026-12-23T08:00:00Z',
     updatedAt: '2026-12-23T08:15:00Z',
   };
 
-  // Waiting review: Suning sees 待你复核, Yimo & Linxi see 待 苏宁 复核 (NEVER 待 linxi 接手!)
-  const suningView = aggregateDeskCollabTopics({
-    topics: [
-      {
-        ...baseV1Topic,
-        workSummary: {
-          state: 'waiting_review',
-          stateLabel: '待苏宁复核',
-          headline: 'V1 待你复核',
-          primaryAction: '复核通过',
-          nextActor: '苏宁',
-          nextActorUserId: 5,
-          versionLabel: 'V1',
-          hasCandidate: true,
-          forMe: true,
-        },
-      },
-    ],
-    issues: [],
+  const suningView = aggregateDeskWorkItems({
+    workItems: [baseV1WorkItem],
     loops: [],
     currentUserId: 5,
     currentUserName: '苏宁',
@@ -1372,23 +1285,8 @@ test('Item 2 Bug B: waiting_review & waiting_signoff with empty executorDeviceId
   assert.equal(suningView[0].needsMyTakeover, undefined);
   assert.equal(suningView[0].tone, 'review');
 
-  const yimoView = aggregateDeskCollabTopics({
-    topics: [
-      {
-        ...baseV1Topic,
-        workSummary: {
-          state: 'waiting_review',
-          stateLabel: '待苏宁复核',
-          headline: '等 苏宁 复核 V1',
-          nextActor: '苏宁',
-          nextActorUserId: 5,
-          versionLabel: 'V1',
-          hasCandidate: true,
-          forMe: false,
-        },
-      },
-    ],
-    issues: [],
+  const yimoView = aggregateDeskWorkItems({
+    workItems: [baseV1WorkItem],
     loops: [],
     currentUserId: 3,
     currentUserName: '伊默',
@@ -1398,51 +1296,8 @@ test('Item 2 Bug B: waiting_review & waiting_signoff with empty executorDeviceId
   assert.equal(yimoView[0].needsMyTakeover, undefined);
   assert.ok(!yimoView[0].badge.includes('接手'));
 
-  const linxiView = aggregateDeskCollabTopics({
-    topics: [
-      {
-        ...baseV1Topic,
-        workSummary: {
-          state: 'waiting_review',
-          stateLabel: '待苏宁复核',
-          headline: '等 苏宁 复核 V1',
-          nextActor: '苏宁',
-          nextActorUserId: 5,
-          versionLabel: 'V1',
-          hasCandidate: true,
-          forMe: false,
-        },
-      },
-    ],
-    issues: [],
-    loops: [],
-    currentUserId: 4,
-    currentUserName: '林溪',
-    currentUserLogin: 'linxi',
-  });
-  assert.equal(linxiView[0].badge, '待 苏宁 复核');
-  assert.equal(linxiView[0].needsMyTakeover, undefined);
-  assert.ok(!linxiView[0].badge.includes('接手'));
-
-  // Waiting signoff: Yimo sees 待你签收, Linxi sees 待 伊默 签收!
-  const yimoSignView = aggregateDeskCollabTopics({
-    topics: [
-      {
-        ...baseV1Topic,
-        workSummary: {
-          state: 'waiting_signoff',
-          stateLabel: '待伊默签收',
-          headline: '苏宁已复核 V1',
-          primaryAction: '签收 V1',
-          nextActor: '伊默',
-          nextActorUserId: 3,
-          versionLabel: 'V1',
-          hasCandidate: true,
-          forMe: true,
-        },
-      },
-    ],
-    issues: [],
+  const yimoSignView = aggregateDeskWorkItems({
+    workItems: [{ ...baseV1WorkItem, status: 'awaiting_signoff', deliveryStage: 'awaiting_signoff' }],
     loops: [],
     currentUserId: 3,
     currentUserName: '伊默',
@@ -1451,23 +1306,8 @@ test('Item 2 Bug B: waiting_review & waiting_signoff with empty executorDeviceId
   assert.equal(yimoSignView[0].badge, '待你签收');
   assert.equal(yimoSignView[0].needsMyTakeover, undefined);
 
-  const linxiSignView = aggregateDeskCollabTopics({
-    topics: [
-      {
-        ...baseV1Topic,
-        workSummary: {
-          state: 'waiting_signoff',
-          stateLabel: '待伊默签收',
-          headline: '苏宁已复核 V1',
-          nextActor: '伊默',
-          nextActorUserId: 3,
-          versionLabel: 'V1',
-          hasCandidate: true,
-          forMe: false,
-        },
-      },
-    ],
-    issues: [],
+  const linxiSignView = aggregateDeskWorkItems({
+    workItems: [{ ...baseV1WorkItem, status: 'awaiting_signoff', deliveryStage: 'awaiting_signoff' }],
     loops: [],
     currentUserId: 4,
     currentUserName: '林溪',
@@ -1475,18 +1315,6 @@ test('Item 2 Bug B: waiting_review & waiting_signoff with empty executorDeviceId
   });
   assert.equal(linxiSignView[0].badge, '待 伊默 签收');
   assert.equal(linxiSignView[0].needsMyTakeover, undefined);
-
-  // Even without workSummary, hasCandidate=true MUST suppress heuristic "待 linxi 接手"!
-  const candidateOnlyFallback = aggregateDeskCollabTopics({
-    topics: [baseV1Topic],
-    issues: [],
-    loops: [],
-    currentUserId: 3,
-    currentUserName: '伊默',
-    currentUserLogin: 'yimo',
-  });
-  assert.equal(candidateOnlyFallback[0].badge, '待 苏宁 复核');
-  assert.equal(candidateOnlyFallback[0].needsMyTakeover, undefined);
 });
 
 test('Item 4②: collab-only mode collapses 本机助手 & 本地终端 by default and prefers chineseName over loginName', () => {
@@ -1513,34 +1341,33 @@ test('Item 4②: collab-only mode collapses 本机助手 & 本地终端 by defau
   // Unbound local-only mode: keep local tools visible
   assert.equal(isCollabOnlyDeskMode({ worktreeCount: 0, hasTeam: false, runnerRunning: false }), false);
 
-  // Display name preference: always prefer chineseName over loginName across onboarding & remote
+  // Display name preference: always prefer chineseName over loginName, falling back to onboardingUserName
   assert.equal(
     resolveDeskDisplayName({
-      onboardingUser: { loginName: 'yimo', chineseName: '伊默' },
-      remoteUser: { loginName: 'yimo', chineseName: '' },
+      user: { loginName: 'yimo', chineseName: '伊默' },
+      onboardingUserName: 'yimo',
     }),
     '伊默',
   );
   assert.equal(
     resolveDeskDisplayName({
-      onboardingUser: { loginName: 'yimo', chineseName: '   ' },
-      remoteUser: { loginName: 'yimo', chineseName: '伊默' },
+      user: { loginName: 'yimo', chineseName: '   ' },
+      onboardingUserName: '伊默',
     }),
     '伊默',
-    'must check remoteUser.chineseName before falling back to onboardingUser.loginName',
+    'falls back to onboardingUserName when user.chineseName is blank',
   );
   assert.equal(
     resolveDeskDisplayName({
-      onboardingUser: { loginName: 'suning', chineseName: '' },
-      remoteUser: { loginName: 'suning', chineseName: '' },
+      user: { loginName: 'suning', chineseName: '' },
     }),
     'suning',
     'falls back to loginName when chineseName is empty',
   );
   assert.equal(
     resolveDeskDisplayName({
-      onboardingUser: { loginName: 'guest', chineseName: '访客', isGuest: true },
-      remoteUser: { loginName: 'linxi', chineseName: '林溪' },
+      user: null,
+      onboardingUserName: '林溪',
     }),
     '林溪',
   );

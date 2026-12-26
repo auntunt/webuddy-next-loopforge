@@ -147,9 +147,11 @@ export function useWorkspaceData(base: string) {
     };
     if (typeof EventSource !== 'undefined') {
       try {
-        es = new EventSource(`${base.replace(/\/$/, '')}/api/webuddy/events`);
-        es.addEventListener('collab_changed', onServerEvent);
-        es.addEventListener('issue_changed', onServerEvent);
+        es = new EventSource(`${base.replace(/\/$/, '')}/api/v1/events`);
+        es.addEventListener('work_item_changed', onServerEvent);
+        es.addEventListener('candidate_changed', onServerEvent);
+        es.addEventListener('review_changed', onServerEvent);
+        es.addEventListener('preview_changed', onServerEvent);
         es.addEventListener('run_changed', onServerEvent);
       } catch {
         es = null;

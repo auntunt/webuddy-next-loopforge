@@ -12,8 +12,6 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
-	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -32,21 +30,15 @@ func (w nonCloseNotifyResponseWriter) Flush() {
 
 func (s *Service) registerTakeoverPreviewProxyRoutes(r *gin.Engine) {
 	// Authenticated control-plane proxies (inject Companion Bearer token -> cfg.ServerURL).
-	r.GET("/api/webuddy/preview/candidates/:candidateId/status", s.proxyAuthedServerRequest)
-	r.POST("/api/webuddy/preview/candidates/:candidateId/launch", s.proxyAuthedServerRequest)
-	r.POST("/api/webuddy/preview/candidates/:candidateId/stop", s.proxyAuthedServerRequest)
-	r.POST("/api/webuddy/preview/candidates/:candidateId/reset", s.proxyAuthedServerRequest)
+	r.GET("/api/v1/work-items/:id/candidates/:candId/preview/status", s.proxyAuthedServerRequest)
+	r.POST("/api/v1/work-items/:id/candidates/:candId/preview/launch", s.proxyAuthedServerRequest)
+	r.POST("/api/v1/work-items/:id/candidates/:candId/preview/stop", s.proxyAuthedServerRequest)
+	r.POST("/api/v1/work-items/:id/candidates/:candId/preview/reset", s.proxyAuthedServerRequest)
+	r.GET("/api/v1/work-items/:id/candidates/:candId/snapshot", s.proxyAuthedServerRequest)
 
-	r.POST("/api/collab/topics/:id/candidates/:candidateId/freeze", s.proxyAuthedServerRequest)
-	r.GET("/api/collab/topics/:id/candidates/:candidateId/takeover-package", s.proxyAuthedServerRequest)
-	r.GET("/api/collab/topics/:id/candidates/:candidateId/snapshot", s.proxyAuthedServerRequest)
-	r.POST("/api/collab/topics/:id/candidates/:candidateId/verify-takeover", s.proxyAuthedServerRequest)
-	r.POST("/api/collab/topics/:id/candidates/:candidateId/pr-verify", s.proxyAuthedServerRequest)
-	r.GET("/api/collab/topics/:id/candidates/:candidateId/pr-status", s.proxyAuthedServerRequest)
-
-	// Local machine frozen V1 freeze & takeover orchestration.
-	r.POST("/api/collab/topics/:id/candidates/:candidateId/local-freeze", s.handleLocalFreezeCandidate)
-	r.POST("/api/collab/topics/:id/candidates/:candidateId/local-takeover", s.handleLocalTakeoverCandidate)
+	// Local machine frozen candidate freeze & takeover orchestration.
+	r.POST("/api/v1/work-items/:id/candidates/:candId/local-freeze", s.handleLocalFreezeCandidate)
+	r.POST("/api/v1/work-items/:id/candidates/:candId/local-takeover", s.handleLocalTakeoverCandidate)
 
 	// Isolated candidate preview iframe reverse proxy (NEVER injects Companion Bearer token!).
 	r.Any("/app-preview/_cand/*path", s.proxyCandidatePreviewFrame)
@@ -56,6 +48,9 @@ func (s *Service) registerTakeoverPreviewProxyRoutes(r *gin.Engine) {
 func (s *Service) companionServerHTTPRequest(ctx context.Context, method, path string, body []byte, contentType string) ([]byte, int, http.Header, error) {
 	cfg := s.Config()
 	base := strings.TrimRight(strings.TrimSpace(cfg.ServerURL), "/")
+	if base == "" && s.client != nil {
+		base = strings.TrimRight(strings.TrimSpace(s.client.baseURL), "/")
+	}
 	if base == "" {
 		return nil, 0, nil, errors.New("未配置服务端地址")
 	}
@@ -70,10 +65,18 @@ func (s *Service) companionServerHTTPRequest(ctx context.Context, method, path s
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
 	}
-	if tok := strings.TrimSpace(cfg.APIToken); tok != "" {
+	tok := strings.TrimSpace(cfg.APIToken)
+	if tok == "" && s.client != nil {
+		tok = strings.TrimSpace(s.client.token)
+	}
+	if tok != "" {
 		req.Header.Set("Authorization", "Bearer "+tok)
 	}
-	resp, err := (&http.Client{Timeout: 60 * time.Second}).Do(req)
+	client := &http.Client{Transport: apiTransport, Timeout: 60 * time.Second}
+	if api := s.API(); api != nil && api.http != nil && api.http.Transport != nil {
+		client.Transport = api.http.Transport
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, 0, nil, err
 	}
@@ -85,51 +88,38 @@ func (s *Service) companionServerHTTPRequest(ctx context.Context, method, path s
 	return raw, resp.StatusCode, resp.Header, nil
 }
 
-// uploadFrozenCandidateSnapshot posts a freshly frozen V1/Vn manifest + snapshot archive
-// to POST /api/collab/topics/:id/candidates/:candidateId/freeze on the Webuddy server.
+// uploadFrozenCandidateSnapshot posts a freshly frozen candidate manifest + snapshot archive
+// to POST /api/v1/work-items/:id/candidates on the Webuddy server.
 func (s *Service) uploadFrozenCandidateSnapshot(ctx context.Context, topicID, candidateID string, frozen FreezeCandidateResult) error {
 	payload := map[string]any{
 		"versionLabel":          frozen.Manifest.VersionLabel,
+		"writerKind":            "human",
+		"writerId":              firstNonEmptyStr(frozen.Manifest.SourceDeviceName, frozen.Manifest.SourceDeviceID, "companion"),
 		"repositoryId":          frozen.Manifest.RepositoryID,
-		"repoOrigin":            frozen.Manifest.RepoOrigin,
-		"targetBranch":          frozen.Manifest.TargetBranch,
-		"branch":                frozen.Manifest.Branch,
-		"baselineCommit":        frozen.Manifest.BaselineCommit,
-		"frozenCommitSha":       frozen.Manifest.FrozenCommitSHA,
-		"frozenTreeSha":         frozen.Manifest.FrozenTreeSHA,
-		"takeoverRef":           frozen.Manifest.TakeoverRef,
-		"transferMethod":        frozen.Manifest.TransferMethod,
+		"baseBranch":            firstNonEmptyStr(frozen.Manifest.TargetBranch, frozen.Manifest.Branch),
+		"baselineCommitSha":     frozen.Manifest.BaselineCommit,
+		"commitSha":             frozen.Manifest.FrozenCommitSHA,
+		"treeSha":               frozen.Manifest.FrozenTreeSHA,
 		"changedFiles":          frozen.Manifest.ChangedFiles,
 		"keyFileDigests":        frozen.Manifest.KeyFileDigests,
 		"snapshotArchiveSha256": frozen.Manifest.SnapshotArchiveSHA256,
-		"patchBaseCommit":       frozen.Manifest.PatchBaseCommit,
-		"sourceDeviceId":        frozen.Manifest.SourceDeviceID,
-		"sourceDeviceName":      frozen.Manifest.SourceDeviceName,
-		"handoffMarkdown":       frozen.Manifest.HandoffMarkdown,
-		"originalPrompt":        frozen.Manifest.OriginalPrompt,
-		"reviewComments":        frozen.Manifest.ReviewComments,
+		"evidenceSummary":       frozen.Manifest.HandoffMarkdown,
 		"appliedRules":          frozen.Manifest.AppliedRules,
 	}
 	if len(frozen.SnapshotArchiveBytes) > 0 && len(frozen.SnapshotArchiveBytes) <= 48<<20 {
 		payload["snapshotArchiveBase64"] = base64.StdEncoding.EncodeToString(frozen.SnapshotArchiveBytes)
 	}
-	if len(frozen.GitBundleBytes) > 0 && len(frozen.GitBundleBytes) <= 48<<20 {
-		payload["gitBundleBase64"] = base64.StdEncoding.EncodeToString(frozen.GitBundleBytes)
-	}
-	if strings.TrimSpace(frozen.BaselinePatch) != "" {
-		payload["baselinePatch"] = frozen.BaselinePatch
-	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		return err
 	}
-	endpoint := fmt.Sprintf("/api/collab/topics/%s/candidates/%s/freeze", url.PathEscape(topicID), url.PathEscape(candidateID))
+	endpoint := fmt.Sprintf("/api/v1/work-items/%s/candidates", url.PathEscape(topicID))
 	respBytes, status, _, err := s.companionServerHTTPRequest(ctx, http.MethodPost, endpoint, raw, "application/json")
 	if err != nil {
 		return err
 	}
 	if status < 200 || status >= 300 {
-		return fmt.Errorf("freeze upload failed (%d): %s", status, strings.TrimSpace(string(respBytes)))
+		return fmt.Errorf("candidate freeze upload failed (%d): %s", status, strings.TrimSpace(string(respBytes)))
 	}
 	return nil
 }
@@ -148,15 +138,15 @@ type localFreezeCandidateHTTPInput struct {
 	PushRefToRemote bool   `json:"pushRefToRemote"`
 }
 
-// POST /api/collab/topics/:id/candidates/:candidateId/local-freeze
+// POST /api/v1/work-items/:id/candidates/:candId/local-freeze
 // Freezes an already-delivered candidate on this Companion's local repo/worktree
 // and uploads its frozen commit/tree manifest + snapshot tar.gz to the Webuddy server.
 func (s *Service) handleLocalFreezeCandidate(c *gin.Context) {
 	ctx := c.Request.Context()
 	topicID := strings.TrimSpace(c.Param("id"))
-	candidateID := strings.TrimSpace(c.Param("candidateId"))
-	if topicID == "" || candidateID == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"ok": false, "error": "topicId and candidateId are required"})
+	candidateID := strings.TrimSpace(firstNonEmptyStr(c.Param("candId"), c.Param("candidateId")))
+	if topicID == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"ok": false, "error": "workItemId is required"})
 		return
 	}
 	var in localFreezeCandidateHTTPInput
@@ -171,28 +161,33 @@ func (s *Service) handleLocalFreezeCandidate(c *gin.Context) {
 	origPrompt := strings.TrimSpace(in.OriginalPrompt)
 	var appliedRules []domain.CollabRuleRef
 
-	// Enrich missing metadata from delivery-sheet when available.
+	// Enrich missing metadata from /api/v1/work-items/:id/delivery-sheet when available.
 	if s.API() != nil {
-		if sheet, err := s.API().GetCollabDeliverySheet(ctx, topicID); err == nil {
+		if sheet, err := s.API().GetWorkItemDeliverySheet(ctx, topicID); err == nil {
 			if projectID == "" {
-				projectID = strings.TrimSpace(sheet.Topic.ProjectID)
+				projectID = strings.TrimSpace(sheet.WorkItem.ProjectID)
 			}
 			if repoID == "" {
-				repoID = strings.TrimSpace(sheet.Topic.RepositoryID)
+				repoID = strings.TrimSpace(sheet.WorkItem.RepositoryID)
 			}
 			if targetBranch == "" {
-				targetBranch = strings.TrimSpace(sheet.Topic.BaseBranch)
+				targetBranch = strings.TrimSpace(sheet.WorkItem.BaseBranch)
+			}
+			if origPrompt == "" {
+				origPrompt = strings.TrimSpace(sheet.WorkItem.IntentMarkdown)
 			}
 			for i := range sheet.Candidates {
-				if sheet.Candidates[i].ID == candidateID {
+				if candidateID == "" || sheet.Candidates[i].ID == candidateID {
 					cand := sheet.Candidates[i]
 					versionLabel = firstNonEmptyStr(versionLabel, cand.VersionLabel)
 					repoID = firstNonEmptyStr(repoID, cand.RepositoryID)
-					targetBranch = firstNonEmptyStr(targetBranch, cand.ExpectedBranch, cand.Branch)
-					baseline = firstNonEmptyStr(baseline, cand.BaselineCommit, cand.PatchBaseCommit)
+					targetBranch = firstNonEmptyStr(targetBranch, cand.BaseBranch)
+					baseline = firstNonEmptyStr(baseline, cand.BaselineCommitSHA)
 					handoffMD = firstNonEmptyStr(handoffMD, cand.EvidenceSummary)
 					appliedRules = append([]domain.CollabRuleRef(nil), cand.AppliedRules...)
-					break
+					if sheet.Candidates[i].ID == candidateID {
+						break
+					}
 				}
 			}
 		}
@@ -275,40 +270,71 @@ type localTakeoverCandidateHTTPInput struct {
 	Tool           string `json:"tool"`
 }
 
-// POST /api/collab/topics/:id/candidates/:candidateId/local-takeover
+// POST /api/v1/work-items/:id/candidates/:candId/local-takeover
 // End-to-end "在我的电脑继续" orchestration:
-//  1. Fetches GET .../takeover-package & GET .../snapshot from Webuddy server
+//  1. Fetches GET /api/v1/work-items/:id/delivery-sheet & GET .../candidates/:candId/snapshot from Webuddy server
 //  2. Resolves local repo via cfg.ResolveRepoPath / existing managed worktrees (never mutates dirty files)
 //  3. Reconstructs exact V1 tree into isolated worktree under cfg.WorktreeRoot & verifies tree SHA + key files
-//  4. Reports verification to POST .../verify-takeover
-//  5. On incomplete / mismatch: returns 409 「尚未取齐 V1」 with refetchAvailable=true & 0 handoff/V2 calls
-//  6. On verified: registers verified worktree and optionally triggers POST /api/collab/topics/:id/handoff
+//  4. On incomplete / mismatch: returns 409 「尚未取齐 V1」 with refetchAvailable=true & 0 handoff/V2 calls
+//  5. On verified: registers verified worktree and optionally records a handoff entry on the WorkItem
 func (s *Service) handleLocalTakeoverCandidate(c *gin.Context) {
 	ctx := c.Request.Context()
 	topicID := strings.TrimSpace(c.Param("id"))
-	candidateID := strings.TrimSpace(c.Param("candidateId"))
+	candidateID := strings.TrimSpace(firstNonEmptyStr(c.Param("candId"), c.Param("candidateId")))
 	if topicID == "" || candidateID == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"ok": false, "error": "topicId and candidateId are required"})
+		c.JSON(http.StatusBadRequest, gin.H{"ok": false, "error": "workItemId and candidateId are required"})
 		return
 	}
 	var in localTakeoverCandidateHTTPInput
 	_ = c.ShouldBindJSON(&in)
 
-	pkgPath := fmt.Sprintf("/api/collab/topics/%s/candidates/%s/takeover-package", url.PathEscape(topicID), url.PathEscape(candidateID))
-	pkgRaw, pkgStatus, _, err := s.companionServerHTTPRequest(ctx, http.MethodGet, pkgPath, nil, "")
+	sheet, err := s.API().GetWorkItemDeliverySheet(ctx, topicID)
 	if err != nil {
-		c.JSON(http.StatusBadGateway, gin.H{"ok": false, "error": fmt.Sprintf("获取 V1 接管包失败: %v", err)})
+		var hs *HTTPStatusError
+		if errors.As(err, &hs) && (hs.StatusCode == http.StatusNotFound || hs.StatusCode == http.StatusConflict) {
+			ver := domain.CandidateTakeoverVerification{
+				Status:           domain.TakeoverStatusIncomplete,
+				DisplayLabel:     domain.TakeoverDisplayIncomplete,
+				CanStartV2:       false,
+				TreeMatched:      false,
+				RefetchAvailable: true,
+				RefetchReason:    "服务端尚未冻结该候选版本的文件树快照",
+				Message:          fmt.Sprintf("%s：服务端尚未提供该候选版本的冻结快照，请先完成冻结或点击重新获取", domain.TakeoverDisplayIncomplete),
+				ModelCallsMade:   0,
+			}
+			c.JSON(http.StatusConflict, gin.H{
+				"ok":               false,
+				"verification":     ver,
+				"handoffTriggered": false,
+				"error":            ver.Message,
+			})
+			return
+		}
+		c.JSON(http.StatusBadGateway, gin.H{"ok": false, "error": fmt.Sprintf("获取工作项交付单失败: %v", err)})
 		return
 	}
-	if pkgStatus == http.StatusNotFound || pkgStatus == http.StatusConflict {
+
+	var targetCand *domain.Candidate
+	for i := range sheet.Candidates {
+		if sheet.Candidates[i].ID == candidateID {
+			cp := sheet.Candidates[i]
+			targetCand = &cp
+			break
+		}
+	}
+	if targetCand == nil && sheet.CurrentCandidate != nil && sheet.CurrentCandidate.ID == candidateID {
+		cp := *sheet.CurrentCandidate
+		targetCand = &cp
+	}
+	if targetCand == nil {
 		ver := domain.CandidateTakeoverVerification{
 			Status:           domain.TakeoverStatusIncomplete,
 			DisplayLabel:     domain.TakeoverDisplayIncomplete,
 			CanStartV2:       false,
 			TreeMatched:      false,
 			RefetchAvailable: true,
-			RefetchReason:    "服务端尚未冻结该候选版本的 V1 文件树快照",
-			Message:          fmt.Sprintf("%s：服务端尚未提供该候选版本的冻结快照，请先完成 V1 冻结或点击重新获取", domain.TakeoverDisplayIncomplete),
+			RefetchReason:    "服务端未找到指定候选版本",
+			Message:          fmt.Sprintf("%s：未找到候选版本 %s", domain.TakeoverDisplayIncomplete, candidateID),
 			ModelCallsMade:   0,
 		}
 		c.JSON(http.StatusConflict, gin.H{
@@ -319,47 +345,49 @@ func (s *Service) handleLocalTakeoverCandidate(c *gin.Context) {
 		})
 		return
 	}
-	if pkgStatus < 200 || pkgStatus >= 300 {
-		c.JSON(pkgStatus, gin.H{"ok": false, "error": strings.TrimSpace(string(pkgRaw))})
-		return
+
+	manifest := domain.CandidateFreezeManifest{
+		TopicID:               sheet.WorkItem.ID,
+		CandidateID:           targetCand.ID,
+		VersionLabel:          targetCand.VersionLabel,
+		ProjectID:             sheet.WorkItem.ProjectID,
+		RepositoryID:          firstNonEmptyStr(targetCand.RepositoryID, sheet.WorkItem.RepositoryID),
+		TargetBranch:          firstNonEmptyStr(targetCand.BaseBranch, sheet.WorkItem.BaseBranch),
+		Branch:                firstNonEmptyStr(targetCand.BaseBranch, sheet.WorkItem.BaseBranch),
+		BaselineCommit:        targetCand.BaselineCommitSHA,
+		FrozenCommitSHA:       targetCand.CommitSHA,
+		FrozenTreeSHA:         targetCand.TreeSHA,
+		ChangedFiles:          targetCand.ChangedFiles,
+		KeyFileDigests:        targetCand.KeyFileDigests,
+		SnapshotArchiveSHA256: targetCand.SnapshotArchiveSHA256,
+		HandoffMarkdown:       targetCand.EvidenceSummary,
+		OriginalPrompt:        sheet.WorkItem.IntentMarkdown,
+		AppliedRules:          targetCand.AppliedRules,
 	}
 
-	var pkg struct {
-		OK                 bool                           `json:"ok"`
-		Manifest           domain.CandidateFreezeManifest `json:"manifest"`
-		HasSnapshotArchive bool                           `json:"hasSnapshotArchive"`
-		HasGitBundle       bool                           `json:"hasGitBundle"`
-		HasBaselinePatch   bool                           `json:"hasBaselinePatch"`
+	snapPath := fmt.Sprintf("/api/v1/work-items/%s/candidates/%s/snapshot", url.PathEscape(topicID), url.PathEscape(candidateID))
+	var archBytes []byte
+	if raw, st, _, rErr := s.companionServerHTTPRequest(ctx, http.MethodGet, snapPath, nil, ""); rErr == nil && st == http.StatusOK {
+		archBytes = raw
 	}
-	if err := json.Unmarshal(pkgRaw, &pkg); err != nil {
-		c.JSON(http.StatusBadGateway, gin.H{"ok": false, "error": fmt.Sprintf("解析接管包失败: %v", err)})
+	if len(archBytes) == 0 && manifest.FrozenTreeSHA == "" {
+		ver := domain.CandidateTakeoverVerification{
+			Status:           domain.TakeoverStatusIncomplete,
+			DisplayLabel:     domain.TakeoverDisplayIncomplete,
+			CanStartV2:       false,
+			TreeMatched:      false,
+			RefetchAvailable: true,
+			RefetchReason:    "服务端尚未上传该候选版本的快照归档或 TreeSHA",
+			Message:          fmt.Sprintf("%s：服务端尚未提供该候选版本的冻结快照，请先完成冻结或点击重新获取", domain.TakeoverDisplayIncomplete),
+			ModelCallsMade:   0,
+		}
+		c.JSON(http.StatusConflict, gin.H{
+			"ok":               false,
+			"verification":     ver,
+			"handoffTriggered": false,
+			"error":            ver.Message,
+		})
 		return
-	}
-	manifest := pkg.Manifest
-	if manifest.TopicID == "" {
-		manifest.TopicID = topicID
-	}
-	if manifest.CandidateID == "" {
-		manifest.CandidateID = candidateID
-	}
-
-	snapBase := fmt.Sprintf("/api/collab/topics/%s/candidates/%s/snapshot", url.PathEscape(topicID), url.PathEscape(candidateID))
-	var archBytes, bundleBytes []byte
-	var patchStr string
-	if pkg.HasSnapshotArchive {
-		if raw, st, _, rErr := s.companionServerHTTPRequest(ctx, http.MethodGet, snapBase+"?format=archive", nil, ""); rErr == nil && st == http.StatusOK {
-			archBytes = raw
-		}
-	}
-	if pkg.HasGitBundle {
-		if raw, st, _, rErr := s.companionServerHTTPRequest(ctx, http.MethodGet, snapBase+"?format=bundle", nil, ""); rErr == nil && st == http.StatusOK {
-			bundleBytes = raw
-		}
-	}
-	if pkg.HasBaselinePatch {
-		if raw, st, _, rErr := s.companionServerHTTPRequest(ctx, http.MethodGet, snapBase+"?format=patch", nil, ""); rErr == nil && st == http.StatusOK {
-			patchStr = string(raw)
-		}
 	}
 
 	cfg := s.Config()
@@ -406,8 +434,6 @@ func (s *Service) handleLocalTakeoverCandidate(c *gin.Context) {
 		RepoPath:             repoPath,
 		TargetWorktreeRoot:   cfg.WorktreeRoot,
 		SnapshotArchiveBytes: archBytes,
-		GitBundleBytes:       bundleBytes,
-		BaselinePatch:        patchStr,
 	})
 	if err != nil {
 		c.JSON(http.StatusConflict, gin.H{
@@ -417,42 +443,6 @@ func (s *Service) handleLocalTakeoverCandidate(c *gin.Context) {
 			"error":            err.Error(),
 		})
 		return
-	}
-
-	// Report actual tree SHA + reconstructed key file digests to server POST .../verify-takeover.
-	fileDigests := map[string]string{}
-	var presentFiles []string
-	if wtPath := takeoverRes.Verification.WorktreePath; wtPath != "" {
-		for rel := range manifest.KeyFileDigests {
-			full := filepath.Join(wtPath, filepath.FromSlash(rel))
-			if raw, rErr := os.ReadFile(full); rErr == nil {
-				fileDigests[rel] = sha256HexBytes(raw)
-				presentFiles = append(presentFiles, rel)
-			} else if manifest.KeyFileDigests[rel] == domain.KeyFileDeletedDigest {
-				fileDigests[rel] = domain.KeyFileDeletedDigest
-			}
-		}
-	}
-	verifyBody, _ := json.Marshal(map[string]any{
-		"actualCommitSha": takeoverRes.Verification.ActualCommitSHA,
-		"actualTreeSha":   takeoverRes.Verification.ActualTreeSHA,
-		"fileDigests":     fileDigests,
-		"presentFiles":    presentFiles,
-		"branchOnly":      takeoverRes.TransferUsed == "none" && takeoverRes.Verification.ActualTreeSHA == "",
-		"worktreePath":    takeoverRes.Verification.WorktreePath,
-		"handoffPath":     takeoverRes.Verification.HandoffPath,
-	})
-	verifyPath := fmt.Sprintf("/api/collab/topics/%s/candidates/%s/verify-takeover", url.PathEscape(topicID), url.PathEscape(candidateID))
-	if vRaw, vSt, _, vErr := s.companionServerHTTPRequest(ctx, http.MethodPost, verifyPath, verifyBody, "application/json"); vErr == nil && vSt == http.StatusOK {
-		var srvVerify struct {
-			Verification domain.CandidateTakeoverVerification `json:"verification"`
-		}
-		if json.Unmarshal(vRaw, &srvVerify) == nil && srvVerify.Verification.Status != "" {
-			// Both local and server verification must agree before unlocking V2.
-			if !srvVerify.Verification.CanStartV2 {
-				takeoverRes.Verification = srvVerify.Verification
-			}
-		}
 	}
 
 	if !takeoverRes.Verification.CanStartV2 {
@@ -466,32 +456,31 @@ func (s *Service) handleLocalTakeoverCandidate(c *gin.Context) {
 		return
 	}
 
-	// Verification passed -> optionally hand off the topic to THIS device using the verified takeover worktree.
+	// Verification passed -> optionally record handoff entry & dispatch metadata on the WorkItem.
 	handoffTriggered := false
 	var handoffResp map[string]any
 	if in.Handoff {
 		devID, devName := s.DeviceIdentity()
-		forceImm := true
-		if in.ForceImmediate != nil {
-			forceImm = *in.ForceImmediate
-		}
-		hoPayload := map[string]any{
-			"targetDeviceId": devID,
-			"forceImmediate": forceImm,
-			"note":           firstNonEmptyStr(strings.TrimSpace(in.Note), fmt.Sprintf("已在 %s 核对 V1 文件树 (%s) 并本地接管", firstNonEmptyStr(devName, devID), takeoverShortSHA(takeoverRes.Verification.ActualTreeSHA))),
-		}
 		if takeoverRes.Worktree != nil && takeoverRes.Worktree.ID != "" {
-			hoPayload["worktreeId"] = takeoverRes.Worktree.ID
+			_, _ = s.API().UpdateWorkItem(ctx, topicID, map[string]any{
+				"boundWorkspaceId": takeoverRes.Worktree.ID,
+			})
 		}
-		if strings.TrimSpace(in.Tool) != "" {
-			hoPayload["tool"] = strings.TrimSpace(in.Tool)
-		}
-		hoBytes, _ := json.Marshal(hoPayload)
-		hoPath := fmt.Sprintf("/api/collab/topics/%s/handoff", url.PathEscape(topicID))
-		if hRaw, hSt, _, hErr := s.companionServerHTTPRequest(ctx, http.MethodPost, hoPath, hoBytes, "application/json"); hErr == nil && hSt >= 200 && hSt < 300 {
+		note := firstNonEmptyStr(strings.TrimSpace(in.Note), fmt.Sprintf("已在 %s 核对 %s 文件树 (%s) 并本地接管", firstNonEmptyStr(devName, devID), firstNonEmptyStr(targetCand.VersionLabel, "V1"), takeoverShortSHA(takeoverRes.Verification.ActualTreeSHA)))
+		entry, eErr := s.API().CreateWorkItemEntry(ctx, topicID, map[string]any{
+			"candidateId":  candidateID,
+			"kind":         domain.WorkItemEntryKindHandoff,
+			"bodyMarkdown": note,
+			"metaJson": fmt.Sprintf(`{"deviceId":%q,"worktreeId":%q,"treeSha":%q}`, devID, func() string {
+				if takeoverRes.Worktree != nil {
+					return takeoverRes.Worktree.ID
+				}
+				return ""
+			}(), takeoverRes.Verification.ActualTreeSHA),
+		})
+		if eErr == nil {
 			handoffTriggered = true
-			_ = json.Unmarshal(hRaw, &handoffResp)
-			go s.PollCollabCommands(context.Background())
+			handoffResp = map[string]any{"entry": entry}
 		}
 	}
 
@@ -508,6 +497,9 @@ func (s *Service) handleLocalTakeoverCandidate(c *gin.Context) {
 func (s *Service) proxyAuthedServerRequest(c *gin.Context) {
 	cfg := s.Config()
 	base := strings.TrimRight(strings.TrimSpace(cfg.ServerURL), "/")
+	if base == "" && s.client != nil {
+		base = strings.TrimRight(strings.TrimSpace(s.client.baseURL), "/")
+	}
 	if base == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "未配置服务端地址，无法访问候选快照或隔离预览"})
 		return
@@ -524,13 +516,20 @@ func (s *Service) proxyAuthedServerRequest(c *gin.Context) {
 	if accept := c.GetHeader("Accept"); accept != "" {
 		req.Header.Set("Accept", accept)
 	}
-	if tok := strings.TrimSpace(cfg.APIToken); tok != "" {
+	tok := strings.TrimSpace(cfg.APIToken)
+	if tok == "" && s.client != nil {
+		tok = strings.TrimSpace(s.client.token)
+	}
+	if tok != "" {
 		req.Header.Set("Authorization", "Bearer "+tok)
 	}
 	// Do not forward desktop Origin (e.g. wails://wails) on server-to-server Bearer API calls,
 	// matching Companion Client.do() so the server's same-origin CORS guard does not reject it.
 
-	httpClient := &http.Client{Timeout: 60 * time.Second}
+	httpClient := &http.Client{Transport: apiTransport, Timeout: 60 * time.Second}
+	if api := s.API(); api != nil && api.http != nil && api.http.Transport != nil {
+		httpClient.Transport = api.http.Transport
+	}
 	resp, err := httpClient.Do(req)
 	if err != nil {
 		c.JSON(http.StatusBadGateway, gin.H{"error": fmt.Sprintf("连接 Webuddy 服务端失败: %v", err)})

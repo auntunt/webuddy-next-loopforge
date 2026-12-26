@@ -10,6 +10,9 @@ import (
 )
 
 func TestListAssignedProjectsAggregatesTopicsReposAndDiscoversLocalPath(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("WEBUDDY_COMPANION_HOME", t.TempDir())
+	t.Setenv("WEBUDDY_COMPANION_DISABLE_KEYRING", "1")
 	wsRoot := t.TempDir()
 	localIntel := filepath.Join(wsRoot, "intel-system")
 	if err := os.MkdirAll(filepath.Join(localIntel, ".git"), 0755); err != nil {
@@ -34,11 +37,14 @@ func TestListAssignedProjectsAggregatesTopicsReposAndDiscoversLocalPath(t *testi
 			_ = json.NewEncoder(w).Encode([]RepoItem{
 				{ID: "r1", ProjectID: "proj-gitea", Provider: "gitea", Name: "gitea-core", CloneURL: "https://git.cloudwaveai.cn/team/gitea-core.git", DefaultBranch: "main"},
 			})
-		case "/api/collab/topics":
-			_ = json.NewEncoder(w).Encode([]map[string]any{
-				{"id": "t1", "projectId": "intel-system", "title": "intel 审查", "docMarkdown": "仓库：auntunt/intel-system"},
-				{"id": "t2", "projectId": "intel-system", "title": "intel 需求", "docMarkdown": "目标分析"},
-				{"id": "t3", "projectId": "", "title": "inbox"},
+		case "/api/v1/work-items":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []map[string]any{
+					{"id": "t1", "projectId": "intel-system", "title": "intel 审查", "intentMarkdown": "仓库：auntunt/intel-system"},
+					{"id": "t2", "projectId": "intel-system", "title": "intel 需求", "intentMarkdown": "目标分析"},
+					{"id": "t3", "projectId": "", "title": "inbox"},
+				},
+				"total": 3,
 			})
 		default:
 			http.NotFound(w, r)
@@ -52,7 +58,7 @@ func TestListAssignedProjectsAggregatesTopicsReposAndDiscoversLocalPath(t *testi
 	}
 	router := NewServer(svc)
 	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodGet, "/api/collab/projects", nil)
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/projects", nil)
 	router.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())

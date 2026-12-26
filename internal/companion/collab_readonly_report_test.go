@@ -35,9 +35,12 @@ func TestReadOnlyReportGoalDeliversTextAnswerWithoutDiffReview(t *testing.T) {
 		t.Fatal(err)
 	}
 	svc.API().http.Transport = rtFunc(func(r *http.Request) (*http.Response, error) {
-		if strings.HasSuffix(r.URL.Path, "/loop-events") && r.Body != nil {
+		if strings.HasSuffix(r.URL.Path, "/entries") && r.Body != nil {
+			var entry struct {
+				MetaJSON string `json:"metaJson"`
+			}
 			var ev map[string]any
-			if json.NewDecoder(r.Body).Decode(&ev) == nil && ev["kind"] == "outcome" {
+			if json.NewDecoder(r.Body).Decode(&entry) == nil && entry.MetaJSON != "" && json.Unmarshal([]byte(entry.MetaJSON), &ev) == nil && ev["kind"] == "outcome" {
 				mu.Lock()
 				outcomeEv = ev
 				mu.Unlock()

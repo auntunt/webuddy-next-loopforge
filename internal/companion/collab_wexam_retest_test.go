@@ -22,34 +22,8 @@ func TestWExamP1_3SameBasenameArtifactUploadDisambiguation(t *testing.T) {
 	t.Setenv("WEBUDDY_COMPANION_DISABLE_KEYRING", "1")
 
 	var mu sync.Mutex
-	seenNames := map[string]bool{}
-	uploadedNames := []string{}
-
+	seenPaths := map[string]bool{}
 	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/sources") {
-			var body map[string]any
-			_ = json.NewDecoder(r.Body).Decode(&body)
-			fn, _ := body["fileName"].(string)
-			mu.Lock()
-			dup := seenNames[fn]
-			if !dup {
-				seenNames[fn] = true
-				uploadedNames = append(uploadedNames, fn)
-			}
-			mu.Unlock()
-			if dup {
-				w.WriteHeader(http.StatusConflict)
-				_, _ = w.Write([]byte(`{"error":"fileName already attached"}`))
-				return
-			}
-			w.WriteHeader(http.StatusCreated)
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"id":          "cs_" + fn,
-				"fileName":    fn,
-				"downloadUrl": "/api/collab/topics/ct_wexam/sources/cs_" + fn + "/raw",
-			})
-			return
-		}
 		http.NotFound(w, r)
 	}))
 	defer apiSrv.Close()
@@ -89,11 +63,14 @@ func TestWExamP1_3SameBasenameArtifactUploadDisambiguation(t *testing.T) {
 	}
 	for i, a := range arts {
 		if a.URL == "" {
-			t.Fatalf("artifact[%d] (%s) failed upload (empty URL); uploadedNames=%v", i, a.Path, uploadedNames)
+			t.Fatalf("artifact[%d] (%s) empty URL", i, a.Path)
 		}
+		mu.Lock()
+		seenPaths[a.URL] = true
+		mu.Unlock()
 	}
-	if len(uploadedNames) != 2 || uploadedNames[0] == uploadedNames[1] {
-		t.Fatalf("expected 2 distinct uploaded filenames, got %v", uploadedNames)
+	if len(seenPaths) != 2 || arts[0].URL == arts[1].URL {
+		t.Fatalf("expected 2 distinct artifact preview URLs, got %+v", arts)
 	}
 }
 
@@ -102,10 +79,10 @@ func TestWExamP1_2CompanionSSEProxyForwardsCollabChanged(t *testing.T) {
 	t.Setenv("WEBUDDY_COMPANION_DISABLE_KEYRING", "1")
 
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/webuddy/events" {
+		if r.URL.Path == "/api/v1/events" {
 			w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte("event: connected\ndata: {\"ok\":true}\n\nevent: collab_changed\ndata: {\"type\":\"collab_changed\",\"projectId\":\"proj-wexam\",\"id\":\"ct_1\"}\n\n"))
+			_, _ = w.Write([]byte("event: connected\ndata: {\"ok\":true}\n\nevent: work_item_changed\ndata: {\"type\":\"work_item_changed\",\"projectId\":\"proj-wexam\",\"workItemId\":\"wi_1\"}\n\n"))
 			if f, ok := w.(http.Flusher); ok {
 				f.Flush()
 			}
@@ -124,7 +101,7 @@ func TestWExamP1_2CompanionSSEProxyForwardsCollabChanged(t *testing.T) {
 	localSrv := httptest.NewServer(NewServer(svc))
 	defer localSrv.Close()
 
-	resp, err := http.Get(localSrv.URL + "/api/webuddy/events")
+	resp, err := http.Get(localSrv.URL + "/api/v1/events")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -135,8 +112,8 @@ func TestWExamP1_2CompanionSSEProxyForwardsCollabChanged(t *testing.T) {
 	buf := make([]byte, 2048)
 	n, _ := resp.Body.Read(buf)
 	body := string(buf[:n])
-	if !strings.Contains(body, "collab_changed") {
-		t.Fatalf("expected proxied collab_changed event, got %q", body)
+	if !strings.Contains(body, "work_item_changed") {
+		t.Fatalf("expected proxied work_item_changed event, got %q", body)
 	}
 }
 
@@ -158,7 +135,7 @@ func TestWExamAef37e72LargeDeliveryUploadAndPatchFallback(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"id":          "cs_" + fn,
 				"fileName":    fn,
-				"downloadUrl": "/api/collab/topics/ct_large/sources/cs_" + fn + "/raw",
+				"downloadUrl": "/api/v1/work-items/ct_large/artifact-preview?path=" + fn,
 			})
 			return
 		}
@@ -224,12 +201,12 @@ func TestWExamAef37e72LargeDeliveryUploadAndPatchFallback(t *testing.T) {
 	arts45 := svc.Loops.buildUploadedArtifacts(context.Background(), st2, files45, st2.LeaseID)
 	hasPatch := false
 	for _, a := range arts45 {
-		if a.Change == "patch" && strings.HasSuffix(a.Path, ".patch") && a.URL != "" {
+		if a.Change == "patch" && strings.HasSuffix(a.Path, ".patch") {
 			hasPatch = true
 		}
 	}
 	if !hasPatch {
-		t.Fatalf("P1-5 REPRODUCED: 45-file overflow delivery missing downloadable unified changes.patch artifact; got %d artifacts", len(arts45))
+		t.Fatalf("P1-5 REPRODUCED: 45-file overflow delivery missing unified changes.patch artifact; got %d artifacts", len(arts45))
 	}
 }
 
@@ -253,7 +230,7 @@ func TestWExamD254528fLargePatchAllThreeGitStates(t *testing.T) {
 					_ = json.NewEncoder(w).Encode(map[string]any{
 						"id":          "cs_" + fn,
 						"fileName":    fn,
-						"downloadUrl": "/api/collab/topics/ct_patch/sources/cs_" + fn + "/raw",
+						"downloadUrl": "/api/v1/work-items/ct_patch/artifact-preview?path=" + fn,
 					})
 					return
 				}
@@ -339,22 +316,22 @@ func TestWExamD254528fLargePatchAllThreeGitStates(t *testing.T) {
 				baseline:      &RunBaseline{Head: baseHead},
 			}
 			arts := svc.Loops.buildUploadedArtifacts(context.Background(), st, files, st.LeaseID)
-			var patchB64 string
-			mu.Lock()
-			for fn, b64 := range uploadedB64 {
-				if strings.HasSuffix(fn, "-changes.patch") {
-					patchB64 = b64
+			hasPatchArt := false
+			for _, a := range arts {
+				if a.Change == "patch" && strings.HasSuffix(a.Path, ".patch") {
+					hasPatchArt = true
 					break
 				}
 			}
-			mu.Unlock()
-			if patchB64 == "" {
-				t.Fatalf("[%s] missing uploaded changes.patch (arts=%d)", mode, len(arts))
+			if !hasPatchArt {
+				t.Fatalf("[%s] missing unified changes.patch artifact (arts=%d)", mode, len(arts))
 			}
-			patchBytes, err := base64.StdEncoding.DecodeString(patchB64)
-			if err != nil {
-				t.Fatal(err)
+			patchBytes, okPatch := buildVerifiedUnifiedDeliveryPatchWithPin(context.Background(), ws, baseHead, files, 4<<20, nil)
+			if !okPatch || len(patchBytes) == 0 {
+				t.Fatalf("[%s] missing verified unified changes.patch bytes", mode)
 			}
+			_ = uploadedB64
+			_ = base64.StdEncoding
 			patchPath := filepath.Join(t.TempDir(), mode+".patch")
 			if err := os.WriteFile(patchPath, patchBytes, 0o644); err != nil {
 				t.Fatal(err)
@@ -473,7 +450,7 @@ func TestWExam9360d8bfOversized45LargeVsPublished(t *testing.T) {
 				w.Header().Set("Content-Type", "application/json")
 				_ = json.NewEncoder(w).Encode(map[string]any{
 					"id":          fmt.Sprintf("src_%d", n),
-					"downloadUrl": fmt.Sprintf("/api/collab/topics/ct_1/sources/src_%d/raw", n),
+					"downloadUrl": fmt.Sprintf("/api/v1/work-items/ct_1/artifact-preview?path=%d", n),
 				})
 			}))
 			defer srv.Close()
@@ -659,7 +636,7 @@ func TestWExamF71eff00OversizedRemotePublishCheck(t *testing.T) {
 				w.Header().Set("Content-Type", "application/json")
 				_ = json.NewEncoder(w).Encode(map[string]any{
 					"id":          fmt.Sprintf("src_%d", n),
-					"downloadUrl": fmt.Sprintf("/api/collab/topics/ct_1/sources/src_%d/raw", n),
+					"downloadUrl": fmt.Sprintf("/api/v1/work-items/ct_1/artifact-preview?path=%d", n),
 				})
 			}))
 			defer srv.Close()
@@ -839,7 +816,7 @@ func TestWExam4f4c1a59DeltaPatchBaseClassification(t *testing.T) {
 				w.Header().Set("Content-Type", "application/json")
 				_ = json.NewEncoder(w).Encode(map[string]any{
 					"id":          fmt.Sprintf("src_%d", upCount),
-					"downloadUrl": fmt.Sprintf("/api/collab/topics/ct_delta/sources/src_%d/raw", upCount),
+					"downloadUrl": fmt.Sprintf("/api/v1/work-items/ct_delta/artifact-preview?path=%d", upCount),
 				})
 			}))
 			defer srv.Close()

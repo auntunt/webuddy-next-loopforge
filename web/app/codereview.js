@@ -3025,7 +3025,7 @@
         } catch (firstErr) {
           const spaceId = rev.issueId || (crState.linkedRun && crState.linkedRun.id) || '';
           if (spaceId) {
-            res = await reqJSON('/api/spaces/' + encodeURIComponent(spaceId) + '/eject', {
+            res = await reqJSON('/api/v1/work-items/' + encodeURIComponent(spaceId) + '/eject', {
               method: 'POST',
               body: JSON.stringify({}),
             });
@@ -3203,7 +3203,7 @@
         budgetHost.querySelector('#wbCrBudgetEjectBtn')?.addEventListener('click', openEjectCursorModal);
         budgetHost.querySelector('#wbCrBudgetIncreaseBtn')?.addEventListener('click', async () => {
           try {
-            const updated = await reqJSON('/api/spaces/' + encodeURIComponent(spaceTarget) + '/budget', {
+            const updated = await reqJSON('/api/insights/v1/tickets/' + encodeURIComponent(ticketId) + '/budget', {
               method: 'PUT',
               body: JSON.stringify({ additionalTokens: 50000, resetCircuitBreaker: true }),
             });
@@ -3216,9 +3216,7 @@
       };
       reqJSON('/api/insights/v1/tickets/' + encodeURIComponent(ticketId) + '/budget')
         .then(renderBudget)
-        .catch(() => {
-          reqJSON('/api/spaces/' + encodeURIComponent(ticketId) + '/budget').then(renderBudget).catch(() => {});
-        });
+        .catch(() => {});
     }
 
     // Unified Delivery Sheet: Trace Replay Card & 1-Ticket ROI Ledger Card

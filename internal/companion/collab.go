@@ -12,7 +12,6 @@ import (
 	"regexp"
 	"strings"
 	"time"
-	"unicode"
 )
 
 var errCollabTopicConflict = errors.New("文档已被其他协作者更新，请刷新后再启动")
@@ -117,6 +116,49 @@ func collabWrite(root *os.Root, rel string, data []byte) error {
 	_, err = f.Write(data)
 	return errors.Join(err, f.Close())
 }
+func buildWorkItemDropMarkdown(wi domain.WorkItem, entries []domain.WorkItemEntry, selectedEntryID string) string {
+	var b strings.Builder
+	keyLabel := strings.TrimSpace(wi.Key)
+	if keyLabel != "" {
+		fmt.Fprintf(&b, "# 工作项 [%s] %s\n\n", keyLabel, wi.Title)
+	} else {
+		fmt.Fprintf(&b, "# 工作项：%s\n\n", wi.Title)
+	}
+	if strings.TrimSpace(wi.IntentMarkdown) != "" {
+		b.WriteString(strings.TrimSpace(wi.IntentMarkdown))
+		b.WriteString("\n\n")
+	}
+	if strings.TrimSpace(wi.AcceptanceCriteria) != "" {
+		b.WriteString("## 验收标准\n")
+		b.WriteString(strings.TrimSpace(wi.AcceptanceCriteria))
+		b.WriteString("\n\n")
+	}
+	var decisions []domain.WorkItemEntry
+	var selected *domain.WorkItemEntry
+	for i := range entries {
+		e := &entries[i]
+		if selectedEntryID != "" && e.ID == selectedEntryID {
+			selected = e
+		}
+		if e.Kind == domain.WorkItemEntryKindDecision {
+			decisions = append(decisions, *e)
+		}
+	}
+	if len(decisions) > 0 {
+		b.WriteString("## 团队正式决议\n")
+		for _, d := range decisions {
+			fmt.Fprintf(&b, "- (%s) %s\n", d.AuthorName, strings.TrimSpace(d.BodyMarkdown))
+		}
+		b.WriteString("\n")
+	}
+	if selected != nil && strings.TrimSpace(selected.BodyMarkdown) != "" {
+		b.WriteString("## 关联指示\n")
+		b.WriteString(strings.TrimSpace(selected.BodyMarkdown))
+		b.WriteString("\n")
+	}
+	return b.String()
+}
+
 func (s *Service) DropCollabTopic(ctx context.Context, req CollabDropRequest) (CollabDropResult, error) {
 	out := CollabDropResult{SyncedSources: []string{}}
 	workspace, err := collabWorkspace(req.WorkspacePath)
@@ -124,55 +166,27 @@ func (s *Service) DropCollabTopic(ctx context.Context, req CollabDropRequest) (C
 		return out, err
 	}
 	client := s.API()
-	detail, err := client.GetCollabTopic(ctx, req.TopicID)
+	detail, err := client.GetWorkItem(ctx, req.TopicID)
 	if err != nil {
 		return out, err
 	}
-	t := detail.Topic
+	wi := detail.WorkItem
 	if raw := strings.TrimSpace(req.ExpectedUpdatedAt); raw != "" {
-		if ts, parseErr := time.Parse(time.RFC3339Nano, raw); parseErr == nil && !t.UpdatedAt.IsZero() && !t.UpdatedAt.Truncate(time.Millisecond).Equal(ts.Truncate(time.Millisecond)) {
+		if ts, parseErr := time.Parse(time.RFC3339Nano, raw); parseErr == nil && !wi.UpdatedAt.IsZero() && !wi.UpdatedAt.Truncate(time.Millisecond).Equal(ts.Truncate(time.Millisecond)) {
 			return out, errCollabTopicConflict
 		}
 	}
-	if req.ExpectedContextVersion > 0 && t.ContextVersion > 0 && t.ContextVersion != req.ExpectedContextVersion {
+	if req.ExpectedContextVersion > 0 && wi.ContextVersion > 0 && wi.ContextVersion != req.ExpectedContextVersion {
 		return out, errCollabTopicConflict
 	}
-	if !collabSlugPattern.MatchString(t.Slug) {
-		return out, errors.New("invalid topic slug")
+	slug := firstNonEmptyStr(wi.Key, wi.ID)
+	if !collabSlugPattern.MatchString(slug) {
+		slug = strings.ReplaceAll(wi.ID, "/", "_")
 	}
-	prefix := ".webuddy/topics/" + t.Slug + "/"
-	seen := map[string]bool{}
-	for _, source := range detail.Sources {
-		rel := source.RepoRelativePath
-		name := strings.TrimPrefix(rel, prefix+"sources/")
-		if name == rel || name == "" || name == "." || strings.Contains(name, "..") || strings.ContainsAny(name, "/\\\x00\r\n") || strings.IndexFunc(name, unicode.IsControl) >= 0 || seen[rel] {
-			return out, fmt.Errorf("invalid source repository path: %s", rel)
-		}
-		seen[rel] = true
-	}
-	entryID := req.EntryID
-	if entryID == "" {
-		var latest *domain.CollabEntry
-		for i := range detail.Entries {
-			e := &detail.Entries[i]
-			if e.Kind == "ai_audit" && (latest == nil || !e.CreatedAt.Before(latest.CreatedAt)) {
-				latest = e
-			}
-		}
-		if latest != nil {
-			entryID = latest.ID
-		}
-	}
-	bundle := domain.BuildCollabDropBundle(t, nil, detail.Sources)
-	if entryID != "" {
-		bundle, err = client.BuildCollabDrop(ctx, t.ID, entryID)
-		if err != nil {
-			return out, err
-		}
-	}
-	out.TopicID = t.ID
-	out.TopicSlug = t.Slug
-	out.EntryID = entryID
+	prefix := ".webuddy/work-items/" + slug + "/"
+	out.TopicID = wi.ID
+	out.TopicSlug = slug
+	out.EntryID = req.EntryID
 	out.WorkspacePath = workspace
 	root, err := os.OpenRoot(workspace)
 	if err != nil {
@@ -180,56 +194,30 @@ func (s *Service) DropCollabTopic(ctx context.Context, req CollabDropRequest) (C
 	}
 	defer root.Close()
 	if req.SyncDoc {
-		rel := prefix + "doc.md"
-		if err = collabWrite(root, rel, []byte(t.DocMarkdown)); err != nil {
+		rel := prefix + "intent.md"
+		if err = collabWrite(root, rel, []byte(wi.IntentMarkdown)); err != nil {
 			return out, err
 		}
 		out.DocFilePath = filepath.Join(workspace, filepath.FromSlash(rel))
 	}
-	var paths strings.Builder
-	paths.WriteString("\n## 已同步的本地源头素材\n")
-	if req.SyncSources {
-		for _, source := range detail.Sources {
-			resp, err := client.StreamCollabSourceRaw(ctx, t.ID, source.ID, "")
-			if err != nil {
-				return out, err
-			}
-			_, err = collabWriteStream(root, source.RepoRelativePath, resp.Body, 200<<20)
-			resp.Body.Close()
-			if err != nil {
-				return out, err
-			}
-			absolute := filepath.Join(workspace, filepath.FromSlash(source.RepoRelativePath))
-			out.SyncedSources = append(out.SyncedSources, absolute)
-			if isCollabImage(absolute) {
-				out.ImagePaths = append(out.ImagePaths, absolute)
-			}
-			fmt.Fprintf(&paths, "- 相对路径：%s\n  绝对路径：%s\n", source.RepoRelativePath, absolute)
-		}
-	}
-	if len(out.SyncedSources) == 0 {
-		paths.WriteString("本次未同步附件。\n")
-	}
-	// Rebuild from structured data so dismissed text never leaks via a stale prompt.
-	bundle = domain.BuildCollabDropBundle(t, bundle.Entry, detail.Sources)
-	out.PromptText = bundle.PromptMarkdown + paths.String()
+	out.PromptText = buildWorkItemDropMarkdown(wi, detail.Entries, req.EntryID)
 	out.DropFilePath = filepath.Join(workspace, ".webuddy", "drop-active.md")
 	if err = collabWrite(root, ".webuddy/drop-active.md", []byte(out.PromptText)); err != nil {
 		return out, err
 	}
 	if commonDir, gErr := gitCommonDir(ctx, workspace); gErr == nil {
-		_ = ensureGitExclude(commonDir, []string{".webuddy/drop-active.md", ".webuddy/context.md", ".webuddy/topics/"})
+		_ = ensureGitExclude(commonDir, []string{".webuddy/drop-active.md", ".webuddy/context.md", ".webuddy/work-items/"})
 		if wsHead, hErr := gitOutput(ctx, workspace, "rev-parse", "--short", "HEAD"); hErr == nil {
 			out.WorkspaceHeadSHA = strings.TrimSpace(wsHead)
 		}
 	}
-	out.HeadMatches = t.HeadCommitSHA == "" || out.WorkspaceHeadSHA == "" ||
-		strings.HasPrefix(out.WorkspaceHeadSHA, t.HeadCommitSHA) ||
-		strings.HasPrefix(t.HeadCommitSHA, out.WorkspaceHeadSHA)
+	out.HeadMatches = wi.HeadCommitSHA == "" || out.WorkspaceHeadSHA == "" ||
+		strings.HasPrefix(out.WorkspaceHeadSHA, wi.HeadCommitSHA) ||
+		strings.HasPrefix(wi.HeadCommitSHA, out.WorkspaceHeadSHA)
 	return out, nil
 }
-func (s *Service) PostCollabFixReceipt(ctx context.Context, req CollabFixReceiptRequest) (domain.CollabEntry, error) {
-	var out domain.CollabEntry
+func (s *Service) PostCollabFixReceipt(ctx context.Context, req CollabFixReceiptRequest) (domain.WorkItemEntry, error) {
+	var out domain.WorkItemEntry
 	workspace, err := collabWorkspace(req.WorkspacePath)
 	if err != nil {
 		return out, err
@@ -261,7 +249,11 @@ func (s *Service) PostCollabFixReceipt(ctx context.Context, req CollabFixReceipt
 			return out, err
 		}
 	}
-	return s.API().CreateCollabEntry(ctx, req.TopicID, domain.CollabEntry{Kind: "fix_receipt", AuthorKind: "human", AuthorName: req.AuthorName, CommitSHA: commit, Summary: req.Summary, BodyMarkdown: req.Summary + "\n\n```diff\n" + evidence + "\n```"})
+	return s.API().CreateWorkItemEntry(ctx, req.TopicID, map[string]any{
+		"kind":         domain.WorkItemEntryKindHandoff,
+		"bodyMarkdown": req.Summary + "\n\n```diff\n" + evidence + "\n```",
+		"metaJson":     fmt.Sprintf(`{"source":"fix_receipt","authorName":%q,"commitSha":%q}`, req.AuthorName, commit),
+	})
 }
 
 type CollabPromoteRuleRequest struct {

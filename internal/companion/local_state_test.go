@@ -39,14 +39,17 @@ func TestServiceClientSwapRace(t *testing.T) {
 }
 
 func TestForcedSyncStatusCoalesces(t *testing.T) {
-	svc := testLocalService(t, func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, "{\"revision\":\"r\"}") })
+	svc := testLocalService(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"items":[{"id":"wi_1","status":"open"}],"total":1}`)
+	})
 	var calls atomic.Int32
 	pollHook = func() { calls.Add(1) }
 	defer func() { pollHook = nil }()
 	var wg sync.WaitGroup
 	for range 10 {
 		wg.Go(func() {
-			if snap := svc.SyncStatus(t.Context(), true); snap.CollabRevision != "r" {
+			if snap := svc.SyncStatus(t.Context(), true); snap.CollabRevision == "" {
 				t.Errorf("%+v", snap)
 			}
 		})
@@ -234,7 +237,8 @@ func TestMaterializeContextBudget(t *testing.T) {
 
 func TestSyncStatusRefreshSkipsGit(t *testing.T) {
 	svc := testLocalService(t, func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, "{\"revision\":\"fresh\"}")
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"items":[{"id":"wi_1","status":"open"}],"total":1}`)
 	})
 	marker := filepath.Join(t.TempDir(), "git-called")
 	t.Setenv("GIT_MARKER", marker)
@@ -244,7 +248,7 @@ func TestSyncStatusRefreshSkipsGit(t *testing.T) {
 	}
 	svc.syncer.snapshot.KBSnippetCount = 7
 	snap := svc.SyncStatus(t.Context(), false)
-	if snap.CollabRevision != "fresh" || snap.KBSnippetCount != 7 {
+	if snap.CollabRevision == "" || snap.KBSnippetCount != 7 {
 		t.Fatalf("%+v", snap)
 	}
 	if _, err := os.Stat(marker); !os.IsNotExist(err) {

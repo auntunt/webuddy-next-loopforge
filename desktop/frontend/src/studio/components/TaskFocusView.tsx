@@ -456,7 +456,7 @@ export function TaskFocusView({
   const attachments = !!detail?.sources.length && (
     <section aria-label="附件" data-wb="attachments">
       {detail.sources.map((source) => {
-        const url = `${base.replace(/\/$/, '')}/api/collab/topics/${encodeURIComponent(topic.id)}/sources/${encodeURIComponent(source.id)}/raw`;
+        const url = source.downloadUrl || `${base.replace(/\/$/, '')}/api/v1/work-items/${encodeURIComponent(topic.id)}/artifact-preview?path=${encodeURIComponent(source.repoRelativePath || source.fileName)}`;
         const pdf = source.mimeType === 'application/pdf';
         const Icon = pdf || source.mimeType.startsWith('text/') ? FileTextIcon : FileIcon;
         const file = (

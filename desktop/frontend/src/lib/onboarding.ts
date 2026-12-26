@@ -78,6 +78,11 @@ export interface DeepLinkEventPayload {
   topicId?: string;
   topicTitle?: string;
   projectId?: string;
+  checkpointId?: string;
+  worktreeId?: string;
+  worktreePath?: string;
+  worktree?: { id?: string; path?: string };
+  collabMode?: string;
   serverUrl?: string;
   verified?: boolean;
   located?: boolean;
@@ -143,11 +148,15 @@ export interface DeepLinkResolution {
     | 'topic_error'
     | 'legacy_action'
     | 'legacy_error'
+    | 'continue'
     | 'ignore';
   readOnly: boolean;
   topicId?: string;
   topicTitle?: string;
   projectId?: string;
+  checkpointId?: string;
+  worktreeId?: string;
+  worktreePath?: string;
   serverUrl?: string;
   verified?: boolean;
   openOnboardingModal?: boolean;
@@ -565,6 +574,34 @@ export function resolveDeepLinkEvent(
     };
   }
 
+  if (action === 'continue') {
+    const cpId = String(raw.checkpointId || '').trim();
+    const wtId = String(raw.worktreeId || raw.worktree?.id || '').trim();
+    const wtPath = String(raw.worktreePath || raw.worktree?.path || '').trim();
+    if (raw.ok === false) {
+      return {
+        kind: 'legacy_error',
+        readOnly: false,
+        checkpointId: cpId,
+        projectId,
+        code: raw.code,
+        message: redactSensitiveText(raw.error || raw.message || '恢复交接工作现场失败'),
+      };
+    }
+    return {
+      kind: 'continue',
+      readOnly: false,
+      checkpointId: cpId,
+      topicId,
+      projectId,
+      worktreeId: wtId,
+      worktreePath: wtPath,
+      verified: Boolean(raw.verified),
+      shouldReloadState: true,
+      code: raw.code,
+      message: redactSensitiveText(raw.message || '已恢复交接工作现场'),
+    };
+  }
   if (raw.ok === false) {
     return {
       kind: 'legacy_error',
@@ -642,6 +679,31 @@ async function resolveBridgeBase(): Promise<string> {
     if (url) return url.replace(/\/+$/, '');
   } catch {
     // fallback in dev preview
+  }
+  if (typeof window !== 'undefined' && window.location) {
+    try {
+      const explicit = new URLSearchParams(window.location.search).get('bridge');
+      if (explicit) {
+        const parsed = new URL(explicit);
+        if (
+          (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+          (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost')
+        ) {
+          return parsed.origin;
+        }
+      }
+    } catch {
+      // ignore invalid bridge query param
+    }
+    const { protocol, hostname, port, origin } = window.location;
+    if (
+      (protocol === 'http:' || protocol === 'https:') &&
+      (hostname === '127.0.0.1' || hostname === 'localhost') &&
+      port &&
+      port !== '5173'
+    ) {
+      return origin;
+    }
   }
   return 'http://127.0.0.1:17390';
 }

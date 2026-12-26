@@ -31,23 +31,20 @@ func TestRetest4948TwoConsecutiveQuestionsAndRedaction(t *testing.T) {
 	}
 	var mu sync.Mutex
 	var events []map[string]any
-	var queued []domain.CollabCommand
 	l.svc.API().http.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		var body []byte
 		if r.Body != nil {
 			body, _ = io.ReadAll(r.Body)
 		}
-		if r.URL.Path == "/api/collab/commands/claim" {
-			mu.Lock()
-			out := queued
-			queued = nil
-			mu.Unlock()
-			raw, _ := json.Marshal(map[string]any{"ok": true, "commands": out})
-			return jsonResp(200, string(raw)), nil
+		if r.Method == http.MethodGet && r.URL.Path == "/api/v1/work-items/t" {
+			return jsonResp(200, `{"workItem":{"id":"t","projectId":"project","status":"active","intentMarkdown":"goal"}}`), nil
 		}
-		if strings.HasSuffix(r.URL.Path, "/loop-events") {
+		if strings.HasSuffix(r.URL.Path, "/entries") {
+			var entry struct {
+				MetaJSON string `json:"metaJson"`
+			}
 			var ev map[string]any
-			if json.Unmarshal(body, &ev) == nil && ev["kind"] == "question" {
+			if json.Unmarshal(body, &entry) == nil && entry.MetaJSON != "" && json.Unmarshal([]byte(entry.MetaJSON), &ev) == nil && ev["kind"] == "question" {
 				mu.Lock()
 				events = append(events, ev)
 				mu.Unlock()
@@ -62,10 +59,7 @@ func TestRetest4948TwoConsecutiveQuestionsAndRedaction(t *testing.T) {
 	if p1.HumanQuestion != "空结果要保留表头吗？" {
 		t.Fatalf("expected concrete Q1, got %q", p1.HumanQuestion)
 	}
-	mu.Lock()
-	queued = []domain.CollabCommand{{ID: "c1", TopicID: "t", RequestID: "r1", Kind: "reply", TargetRound: 1, QuestionID: p1.QuestionID, PayloadMarkdown: "请保留表头"}}
-	mu.Unlock()
-	l.svc.PollCollabCommands(t.Context())
+	l.svc.applyRemoteCommand(t.Context(), domain.CollabCommand{ID: "c1", TopicID: "t", RequestID: "r1", Kind: "reply", TargetRound: 1, QuestionID: p1.QuestionID, PayloadMarkdown: "请保留表头"})
 	p2 := loopIdle(t, l, "waiting_human")
 	if p2.HumanQuestion != "导出 CSV 还是 JSON？" {
 		t.Fatalf("expected concrete Q2, got %q", p2.HumanQuestion)
@@ -160,7 +154,7 @@ func TestRetest4948DropRejectsWrongTargetDevice(t *testing.T) {
 	l, s, _ := loopFixture(t)
 	l.svc.cfg.DeviceID = "dev_a"
 	h := NewServer(l.svc)
-	req := httptest.NewRequest("POST", "/api/collab/topics/t/drop", strings.NewReader(`{"workspacePath":"`+s.WorkspacePath+`","targetDeviceId":"dev_c","wake":true}`))
+	req := httptest.NewRequest("POST", "/api/v1/work-items/t/drop", strings.NewReader(`{"workspacePath":"`+s.WorkspacePath+`","targetDeviceId":"dev_c","wake":true}`))
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, req)

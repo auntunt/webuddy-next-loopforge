@@ -19,6 +19,7 @@ import {
 } from '../adapters/ui';
 import { randomUUID } from '../adapters/utils';
 import { webuddyCompanionApi as api, type CollabTopicDetail, type DeliveryEnv } from '../client';
+import type { TMHImpactReport, TraceReplayRow, WorkItemConfirmChallenge, WorkItemPolicy, WorkItemROI } from '../../lib/types';
 import {
   candidateChip,
   deliverySheet,
@@ -209,6 +210,93 @@ export function DeliverySheetPanel({
   const [notice, setNotice] = useState('');
   const [env, setEnv] = useState<DeliveryEnv>(signOnOpen && stages ? stages.env : 'local_sample');
   const [ruleScope, setRuleScope] = useState<'project' | 'org'>('project');
+  const [adeBusy, setAdeBusy] = useState(false);
+  const [tmhReport, setTmhReport] = useState<TMHImpactReport | null>(null);
+  const [traceRows, setTraceRows] = useState<TraceReplayRow[] | null>(null);
+  const [roiReport, setRoiReport] = useState<WorkItemROI | null>(null);
+  const [vscodeInfo, setVscodeInfo] = useState<{ readOnly: boolean; url: string } | null>(null);
+  const [abaPending, setAbaPending] = useState<{
+    action: 'review_approve' | 'review_return' | 'signoff_accept' | 'signoff_return';
+    candidateId: string;
+    versionLabel: string;
+    challenge: WorkItemConfirmChallenge;
+    env: DeliveryEnv;
+    stage: 'tech_ready' | 'business_accepted' | 'returned';
+    note: string;
+  } | null>(null);
+
+  const curPolicy: WorkItemPolicy = {
+    ...(detail.topic.policy || {}),
+  };
+
+  const togglePolicy = async (key: 'requireHumanReview' | 'requireHeteroAi' | 'scheduleEnabled') => {
+    if (adeBusy || offline) return;
+    setAdeBusy(true);
+    setError('');
+    try {
+      await api.updateWorkItemPolicy(base, detail.topic.id, {
+        ...curPolicy,
+        [key]: !curPolicy[key],
+      });
+      setNotice('工作项策略已更新');
+      await onChanged();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setAdeBusy(false);
+    }
+  };
+
+  const confirmAndSubmitABA = async () => {
+    if (busy || !abaPending) return;
+    setBusy(true);
+    setError('');
+    try {
+      if (abaPending.action === 'review_approve' || abaPending.action === 'review_return') {
+        await api.recordFormalReview(base, detail.topic.id, {
+          requestId: randomUUID(),
+          candidateId: abaPending.candidateId,
+          decision: abaPending.action === 'review_approve' ? 'approved' : 'returned',
+          note: abaPending.note || (abaPending.action === 'review_approve' ? '复核通过' : '复核退回'),
+          expectedContextVersion: abaPending.challenge.contextVersion,
+          expectedDecisionRevision: abaPending.challenge.decisionRevision,
+          expectedRound: abaPending.challenge.round,
+          challenge: abaPending.challenge,
+        });
+        setNotice(
+          abaPending.action === 'review_approve'
+            ? `已完成 ${abaPending.versionLabel} 正式复核通过`
+            : `已退回 ${abaPending.versionLabel} 复核意见`,
+        );
+      } else {
+        await api.submitDeliveryAcceptance(base, detail.topic.id, {
+          candidateId: abaPending.candidateId,
+          stage: abaPending.stage,
+          env: abaPending.env,
+          note: abaPending.note,
+          challenge: abaPending.challenge,
+        });
+        if (abaPending.action === 'signoff_return') {
+          setNotice(`已退回 ${abaPending.versionLabel}`);
+          void api.pollCollabCommands(base).catch(() => {});
+        }
+      }
+      const cid = abaPending.candidateId;
+      setAbaPending(null);
+      setDrawer(null);
+      try {
+        await onChanged();
+      } catch {
+        setError('已保存，刷新失败，请重新读取交付单。');
+      } finally {
+        onSignoffSuccess?.(cid);
+      }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
 
   useEffect(() => {
     if (phase.autoOpen) setOpen(true);
@@ -330,6 +418,10 @@ export function DeliverySheetPanel({
       setError('请填写 Commit 或版本引用');
       return;
     }
+    if (register && !legacy && !field('treeSha')) {
+      setError('请填写 Tree SHA（可通过 git rev-parse HEAD^{tree} 获取）');
+      return;
+    }
 
     setBusy(true);
     setError('');
@@ -338,6 +430,7 @@ export function DeliverySheetPanel({
       if (register) {
         const created = await registerCandidate(base, detail.topic.id, {
           commitOrRef: field('ref'),
+          treeSha: field('treeSha') || undefined,
           versionLabel: field('version') || undefined,
           targetEnv: env,
           evidenceSummary: note,
@@ -358,47 +451,60 @@ export function DeliverySheetPanel({
           });
         }
       } else if (kind === 'formal_review' && current) {
-        await api.recordFormalReview(base, detail.topic.id, {
-          requestId: randomUUID(),
+        const reviewAction = failed ? 'review_return' : 'review_approve';
+        if (reviewAction === 'review_return' && !note) {
+          setError('退回复核时请填写修改说明');
+          setBusy(false);
+          return;
+        }
+        const challenge = await api.createConfirmChallenge(base, detail.topic.id, current.id, reviewAction);
+        setAbaPending({
+          action: reviewAction,
           candidateId: current.id,
-          decision: 'approved',
-          note: note || '复核通过',
-          ...(detail.topic.contextVersion ? { expectedContextVersion: detail.topic.contextVersion } : {}),
-          ...(detail.deliverySheet?.decisionRevision?.revisionNumber
-            ? { expectedDecisionRevision: detail.deliverySheet.decisionRevision.revisionNumber }
-            : {}),
-          ...(current.round ? { expectedRound: current.round } : {}),
+          versionLabel: current.versionLabel || current.id,
+          challenge,
+          env,
+          stage: 'returned',
+          note: note || (reviewAction === 'review_approve' ? '复核通过' : ''),
         });
-        setNotice(`已完成 ${current.versionLabel} 正式复核通过`);
+        setBusy(false);
+        return;
       } else if (current) {
-        if (legacy) await legacyAcceptance(base, detail.topic.id, current.id, returning, note);
-        else if (returning) {
-          try {
-            await api.followUpCollabTopic(base, detail.topic.id, {
-              feedback: note,
-              candidateId: current.id,
-              parentEntryId: current.id,
-              requestId: randomUUID(),
-            });
-            void api.pollCollabCommands(base).catch(() => {});
-          } catch (err) {
-            const httpErr = err as { routeMissing?: boolean };
-            if (!httpErr?.routeMissing) throw err;
-            await api.submitDeliveryAcceptance(base, detail.topic.id, {
-              candidateId: current.id,
-              stage: 'returned',
-              env,
-              note,
-            });
-          }
-        } else {
-          await api.submitDeliveryAcceptance(base, detail.topic.id, {
+        if (legacy) {
+          await legacyAcceptance(base, detail.topic.id, current.id, returning, note);
+        } else if (returning) {
+          const challenge = await api.createConfirmChallenge(base, detail.topic.id, current.id, 'signoff_return');
+          setAbaPending({
+            action: 'signoff_return',
             candidateId: current.id,
-            stage: verifying ? 'tech_ready' : 'business_accepted',
+            versionLabel: current.versionLabel || current.id,
+            challenge,
             env,
+            stage: 'returned',
             note,
           });
+          setBusy(false);
+          return;
+        } else {
+          const challenge = await api.createConfirmChallenge(base, detail.topic.id, current.id, 'signoff_accept');
+          setAbaPending({
+            action: 'signoff_accept',
+            candidateId: current.id,
+            versionLabel: current.versionLabel || current.id,
+            challenge,
+            env,
+            stage: verifying ? 'tech_ready' : 'business_accepted',
+            note,
+          });
+          setBusy(false);
+          return;
         }
+      } else if (returning) {
+        await api.followUpCollabTopic(base, detail.topic.id, {
+          feedback: note,
+          requestId: randomUUID(),
+        });
+        void api.pollCollabCommands(base).catch(() => {});
       }
       setDrawer(null);
       const notifySignoff =
@@ -790,6 +896,17 @@ export function DeliverySheetPanel({
                       Commit 或版本引用
                       <Input name="ref" required disabled={busy} />
                     </label>
+                    {!legacy && (
+                      <label>
+                        Tree SHA（40 位 Git 树摘要）
+                        <Input
+                          name="treeSha"
+                          required
+                          placeholder="git rev-parse HEAD^{tree}"
+                          disabled={busy}
+                        />
+                      </label>
+                    )}
                     <label>
                       版本号
                       <Input name="version" placeholder="自动编号" disabled={busy} />
@@ -866,9 +983,9 @@ export function DeliverySheetPanel({
                             ? '通过'
                             : '确认通过'}
               </Button>
-              {verifying && (
+              {(verifying || kind === 'formal_review') && (
                 <Button size="sm" type="submit" value="fail" variant="outline" disabled={busy}>
-                  未通过并退回
+                  {kind === 'formal_review' ? '退回复核' : '未通过并退回'}
                 </Button>
               )}
               <Button
@@ -877,6 +994,7 @@ export function DeliverySheetPanel({
                 variant="ghost"
                 disabled={busy}
                 onClick={() => {
+                  setAbaPending(null);
                   setDrawer(null);
                   setError('');
                 }}
@@ -886,8 +1004,273 @@ export function DeliverySheetPanel({
             </div>
           </form>
         )}
+        {abaPending && (
+          <div
+            data-wb="aba-confirm-panel"
+            role="dialog"
+            aria-label="ABA 不可变快照确认"
+            className="mt-2 rounded-md border border-[var(--wb-accent)]/40 bg-[var(--wb-accent)]/5 p-3 text-[12px]"
+          >
+            <div className="font-semibold">
+              请核对并确认：{abaPending.action === 'review_approve'
+                ? '正式复核通过'
+                : abaPending.action === 'review_return'
+                  ? '正式复核退回'
+                  : abaPending.action === 'signoff_return'
+                    ? '签收退回'
+                    : '确认签收通过'}
+            </div>
+            <div className="mt-1 space-y-0.5 font-mono text-[11.5px] opacity-90">
+              <div>Candidate：{abaPending.versionLabel} ({abaPending.candidateId})</div>
+              <div>TreeSHA：{abaPending.challenge.treeSha || '—'}</div>
+              <div>
+                Context：v{abaPending.challenge.contextVersion} · Decision：r{abaPending.challenge.decisionRevision} · Round：{abaPending.challenge.round}
+              </div>
+              <div>Nonce：{abaPending.challenge.nonce}</div>
+            </div>
+            <div className="mt-2 flex gap-2">
+              <Button
+                size="sm"
+                type="button"
+                data-wb="aba-confirm-submit"
+                variant={abaPending.action.endsWith('return') ? 'destructive-outline' : 'default'}
+                disabled={busy}
+                onClick={() => void confirmAndSubmitABA()}
+              >
+                {busy ? '提交中…' : '确认并提交'}
+              </Button>
+              <Button
+                size="sm"
+                type="button"
+                variant="ghost"
+                disabled={busy}
+                onClick={() => setAbaPending(null)}
+              >
+                取消
+              </Button>
+            </div>
+          </div>
+        )}
         {notice && <span className="text-[12.5px] text-[var(--wb-st-run)]">{notice}</span>}
         {error && <span role="alert">{error}</span>}
+        <details data-wb="ade-pillars">
+          <summary>ADE 工程治理 · 策略 / TMH 影响面 / Trace 回放 / ROI / 只读代码</summary>
+          <div className="mt-2 flex flex-col gap-2 text-[12px]">
+            <div className="flex flex-wrap gap-2">
+              {([
+                ['requireHumanReview', '要求人工复核'],
+                ['requireHeteroAi', '异构 AI 交叉审查'],
+                ['scheduleEnabled', '定时 SOP 调度'],
+              ] as const).map(([key, label]) => (
+                <label key={key} className="inline-flex cursor-pointer items-center gap-1 rounded border border-[var(--border)] px-2 py-0.5">
+                  <input
+                    type="checkbox"
+                    disabled={adeBusy || offline}
+                    checked={Boolean(curPolicy[key])}
+                    onChange={() => void togglePolicy(key)}
+                  />
+                  <span>{label}</span>
+                </label>
+              ))}
+              {curPolicy.executorTool && (
+                <span className="rounded border border-[var(--border)] px-2 py-0.5">
+                  执行器: {curPolicy.executorTool}
+                </span>
+              )}
+              {curPolicy.previewTier && (
+                <span className="rounded border border-[var(--border)] px-2 py-0.5">
+                  预览等级: {curPolicy.previewTier}
+                </span>
+              )}
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {current && (
+                <>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={adeBusy || offline}
+                    onClick={() =>
+                      void (async () => {
+                        setAdeBusy(true);
+                        setError('');
+                        try {
+                          const res = await api.fetchTMHImpact(base, detail.topic.id, current.id);
+                          setTmhReport(res);
+                        } catch (e) {
+                          setError(e instanceof Error ? e.message : String(e));
+                        } finally {
+                          setAdeBusy(false);
+                        }
+                      })()
+                    }
+                  >
+                    TMH 影响面
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={adeBusy || offline}
+                    onClick={() =>
+                      void (async () => {
+                        setAdeBusy(true);
+                        setError('');
+                        try {
+                          await api.runAutoTest(base, detail.topic.id, current.id);
+                          setNotice('已触发 AutoTest 自动验证');
+                          await onChanged();
+                        } catch (e) {
+                          setError(e instanceof Error ? e.message : String(e));
+                        } finally {
+                          setAdeBusy(false);
+                        }
+                      })()
+                    }
+                  >
+                    运行 AutoTest
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={adeBusy || offline}
+                    onClick={() =>
+                      void (async () => {
+                        setAdeBusy(true);
+                        setError('');
+                        try {
+                          const res = await api.fetchTraceReplay(base, detail.topic.id, current.id);
+                          setTraceRows(res.rows || []);
+                        } catch (e) {
+                          setError(e instanceof Error ? e.message : String(e));
+                        } finally {
+                          setAdeBusy(false);
+                        }
+                      })()
+                    }
+                  >
+                    Trace 回放
+                  </Button>
+                </>
+              )}
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={adeBusy || offline}
+                onClick={() =>
+                  void (async () => {
+                    setAdeBusy(true);
+                    setError('');
+                    try {
+                      const res = await api.fetchWorkItemROI(base, detail.topic.id);
+                      setRoiReport(res);
+                    } catch (e) {
+                      setError(e instanceof Error ? e.message : String(e));
+                    } finally {
+                      setAdeBusy(false);
+                    }
+                  })()
+                }
+              >
+                ROI 账本
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={adeBusy || offline}
+                onClick={() =>
+                  void (async () => {
+                    setAdeBusy(true);
+                    setError('');
+                    try {
+                      const res = await api.fetchVSCodeDescriptor(base, detail.topic.id);
+                      setVscodeInfo({ readOnly: res.readOnly, url: res.url });
+                    } catch (e) {
+                      setError(e instanceof Error ? e.message : String(e));
+                    } finally {
+                      setAdeBusy(false);
+                    }
+                  })()
+                }
+              >
+                只读代码视图
+              </Button>
+            </div>
+            {tmhReport && (
+              <div className="rounded border border-[var(--border)] p-2">
+                <div>
+                  变更文件 {tmhReport.codeMap?.stats?.changedFiles ?? 0} · 上游关联 {tmhReport.codeMap?.stats?.upstreamFiles ?? 0} · 受影响入口 {tmhReport.codeMap?.stats?.affectedEntrypoints ?? 0} · 受影响流程 {tmhReport.codeMap?.stats?.affectedFlows ?? 0}
+                </div>
+                {(tmhReport.highRiskHits?.length || 0) > 0 && (
+                  <div className="text-[var(--wb-warning)]">
+                    高风险命中：{tmhReport.highRiskHits!.slice(0, 4).join(', ')}
+                  </div>
+                )}
+                {(tmhReport.blindSpots?.length || 0) > 0 && (
+                  <div className="text-[var(--muted-foreground)]">
+                    盲点：{tmhReport.blindSpots!.map((b) => b.title).slice(0, 3).join(' · ')}
+                  </div>
+                )}
+              </div>
+            )}
+            {traceRows && (
+              <div className="rounded border border-[var(--border)] p-2">
+                {traceRows.length === 0 ? (
+                  <span className="text-[var(--muted-foreground)]">暂无 Trace 记录</span>
+                ) : (
+                  traceRows.slice(0, 5).map((tr) => (
+                    <div key={tr.id} className="flex items-center justify-between gap-2 py-0.5">
+                      <span>
+                        [{tr.pinned ? '已钉选' : '回放'}] {tr.scene}：{tr.beforeText} → {tr.afterText}
+                      </span>
+                      {current && !tr.pinned && (
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          disabled={adeBusy}
+                          onClick={() =>
+                            void (async () => {
+                              setAdeBusy(true);
+                              try {
+                                const next = await api.pinTraceReplayGuardrail(base, detail.topic.id, current.id, {
+                                  rowId: tr.id,
+                                  title: tr.scene,
+                                  beforeText: tr.beforeText,
+                                  afterText: tr.afterText,
+                                });
+                                setNotice('已钉选为回归护栏');
+                                if (next.rows) setTraceRows(next.rows);
+                                else {
+                                  const refreshed = await api.fetchTraceReplay(base, detail.topic.id, current.id);
+                                  setTraceRows(refreshed.rows || []);
+                                }
+                              } catch (e) {
+                                setError(e instanceof Error ? e.message : String(e));
+                              } finally {
+                                setAdeBusy(false);
+                              }
+                            })()
+                          }
+                        >
+                          钉选护栏
+                        </Button>
+                      )}
+                    </div>
+                  ))
+                )}
+              </div>
+            )}
+            {roiReport && (
+              <div className="rounded border border-[var(--border)] p-2">
+                执行 {roiReport.executionMinutes.toFixed(1)} 分钟 · 预计节省人工 {roiReport.estimatedManualHoursSaved.toFixed(1)} 小时 · 拦截缺陷 {roiReport.blockingDefectsCaught} · 确认盲点 {roiReport.blindSpotsAcknowledged} · Tokens {roiReport.tokensUsed} (${roiReport.costUsd.toFixed(4)})
+              </div>
+            )}
+            {vscodeInfo && (
+              <div className="rounded border border-[var(--border)] p-2">
+                只读 VSCode 代码树（readOnly={String(vscodeInfo.readOnly)}）：{vscodeInfo.url}
+              </div>
+            )}
+          </div>
+        </details>
         {history.length > 0 && (
           <details data-wb="sheet-history">
             <summary>历史候选与退回记录 · {history.length}</summary>

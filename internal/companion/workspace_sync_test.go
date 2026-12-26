@@ -59,7 +59,7 @@ func TestWorkspaceSessionPushAndCrossDeviceResume(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
-		case r.Method == http.MethodPost && r.URL.Path == "/api/collab/workspace-sessions/sync":
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/workspace-sessions/sync":
 			var body struct {
 				Items []domain.WorkspaceSessionSync `json:"items"`
 			}
@@ -78,8 +78,8 @@ func TestWorkspaceSessionPushAndCrossDeviceResume(t *testing.T) {
 			}
 			mu.Unlock()
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "items": out, "notified": 0})
-		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/collab/workspace-sessions/"):
-			id := strings.TrimPrefix(r.URL.Path, "/api/collab/workspace-sessions/")
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v1/workspace-sessions/"):
+			id := strings.TrimPrefix(r.URL.Path, "/api/v1/workspace-sessions/")
 			mu.Lock()
 			it, ok := store[id]
 			mu.Unlock()

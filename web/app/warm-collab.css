@@ -1,0 +1,253 @@
+/* ==========================================================================
+   Webuddy Warm Editorial Theme (web/app/warm-collab.css)
+   Declares ONLY --wb-* editorial tokens and consumes var(--hui-*) from harness-ui.css.
+   Zero --hui-* declarations here (enforced by web/harness_design_system_test.go).
+   Strict CSP safe: local system fonts only, zero external CDN requests.
+   ========================================================================== */
+
+:root,
+html[data-theme="light"] {
+  --wb-font-sans: "Geist Sans", "SF Pro Rounded", "SF Pro Display", "Helvetica Neue", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  --wb-font-serif: "Newsreader", "Iowan Old Style", "Songti SC", "STSong", Georgia, serif;
+  --wb-font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+
+  --wb-paper-shadow: 0 10px 28px rgba(38, 30, 20, 0.06), 0 1px 3px rgba(38, 30, 20, 0.04);
+  --wb-hairline: 1px solid var(--hui-border);
+
+  /* Bridge legacy theme variables onto the warm --hui-* tokens */
+  --bg: var(--hui-canvas);
+  --bg-soft: var(--hui-soft);
+  --panel: var(--hui-surface);
+  --panel-2: var(--hui-soft);
+  --panel-3: var(--hui-stage);
+  --line: var(--hui-border);
+  --line-strong: var(--hui-border-strong);
+  --text: var(--hui-text);
+  --text-strong: var(--hui-text);
+  --muted: var(--hui-muted);
+  --muted-2: var(--hui-tertiary);
+  --hover: rgba(45, 36, 26, 0.045);
+
+  --blue: var(--hui-accent);
+  --blue-soft: var(--hui-accent-soft);
+  --blue-dim: var(--hui-accent-hover);
+  --purple: #6D5D7E;
+  --green: var(--hui-success);
+  --amber: var(--hui-warn);
+  --red: var(--hui-error);
+  --accent-gradient: none;
+  --accent-gradient-soft: var(--hui-accent-soft);
+
+  --wb-pastel-green-bg: #EAF3EC;
+  --wb-pastel-green-fg: #2B6841;
+  --wb-pastel-blue-bg: #E8F1FA;
+  --wb-pastel-blue-fg: #235A8C;
+  --wb-pastel-amber-bg: #FBF2DB;
+  --wb-pastel-amber-fg: #8A5A0D;
+  --wb-pastel-red-bg: #FCECEB;
+  --wb-pastel-red-fg: #9C322D;
+
+  --shadow: var(--hui-popover-shadow);
+  --shadow-sm: var(--hui-panel-shadow);
+  --glow-blue: 0 0 0 2px color-mix(in srgb, var(--hui-accent) 22%, transparent);
+}
+
+html[data-theme="dark"] {
+  --wb-paper-shadow: 0 12px 30px rgba(0, 0, 0, 0.38);
+  --hover: rgba(250, 244, 235, 0.055);
+
+  --wb-pastel-green-bg: rgba(126, 195, 148, 0.14);
+  --wb-pastel-green-fg: #9FD4B0;
+  --wb-pastel-blue-bg: rgba(132, 180, 224, 0.14);
+  --wb-pastel-blue-fg: #A8CFF2;
+  --wb-pastel-amber-bg: rgba(226, 184, 106, 0.15);
+  --wb-pastel-amber-fg: #EED091;
+  --wb-pastel-red-bg: rgba(229, 141, 136, 0.15);
+  --wb-pastel-red-fg: #F2ACA8;
+}
+
+html,
+body {
+  background: var(--hui-canvas);
+  color: var(--hui-text);
+  font-family: var(--wb-font-sans);
+  line-height: 1.62;
+  letter-spacing: -0.005em;
+}
+
+code,
+pre,
+.mono,
+kbd,
+.ct-pill-mono,
+.ct-sha,
+.ct-kb-ver,
+.ade-mono {
+  font-family: var(--wb-font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.wb-editorial-title,
+.ade-editorial-title,
+#collabRoot .ct-empty-card h2 {
+  font-family: var(--wb-font-serif);
+  letter-spacing: -0.02em;
+  line-height: 1.2;
+  font-weight: 600;
+  color: var(--hui-text);
+}
+
+/* Warm rail & topbar */
+.platform-rail {
+  background: var(--hui-soft) !important;
+  border-right: 1px solid var(--hui-border) !important;
+}
+
+.rail-btn {
+  border-radius: 10px !important;
+  color: var(--hui-muted) !important;
+  transition: background-color 160ms ease, color 160ms ease, transform 140ms ease !important;
+}
+
+.rail-btn:hover {
+  background: var(--hover) !important;
+  color: var(--hui-text) !important;
+}
+
+.rail-btn.active {
+  background: var(--hui-surface) !important;
+  color: var(--hui-text) !important;
+  border: 1px solid var(--hui-border) !important;
+  box-shadow: var(--hui-panel-shadow) !important;
+}
+
+.topbar {
+  background: color-mix(in srgb, var(--hui-canvas) 92%, transparent) !important;
+  border-bottom: 1px solid var(--hui-border) !important;
+  backdrop-filter: blur(8px);
+}
+
+.command-trigger {
+  background: var(--hui-surface) !important;
+  border: 1px solid var(--hui-border) !important;
+  border-radius: 10px !important;
+  color: var(--hui-muted) !important;
+}
+
+.command-trigger:hover {
+  border-color: var(--hui-border-strong) !important;
+  color: var(--hui-text) !important;
+}
+
+.button.primary,
+#collabRoot .ct-btn-primary {
+  background: var(--hui-accent) !important;
+  border-color: var(--hui-accent) !important;
+  color: var(--hui-on-accent) !important;
+  border-radius: 8px !important;
+  box-shadow: none !important;
+}
+
+.button.primary:hover:not(:disabled),
+#collabRoot .ct-btn-primary:hover:not(:disabled) {
+  background: var(--hui-accent-hover) !important;
+  border-color: var(--hui-accent-hover) !important;
+}
+
+/* Mode switcher pill in topbar */
+.ade-mode-switch {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 9px;
+  background: var(--hui-soft);
+  border: 1px solid var(--hui-border);
+  gap: 2px;
+}
+
+.ade-mode-btn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--hui-muted);
+  font-family: var(--wb-font-sans);
+  font-size: 12px;
+  font-weight: 500;
+  padding: 4px 10px;
+  border-radius: 7px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 150ms ease, color 150ms ease;
+}
+
+.ade-mode-btn:hover {
+  color: var(--hui-text);
+}
+
+.ade-mode-btn.is-active {
+  background: var(--hui-surface);
+  color: var(--hui-text);
+  font-weight: 600;
+  box-shadow: var(--hui-ind-shadow);
+}
+
+/* Focus mode hides low-frequency governance buttons in the left rail (still accessible via Governance mode or Cmd+K) */
+body.ade-mode-focus .rail-btn[data-ade-gov="1"] {
+  display: none;
+}
+
+/* Governance mode overrides wb-simple-mode so all engineering & governance views remain accessible */
+body.ade-mode-governance .rail-btn[data-ade-gov="1"] {
+  display: flex !important;
+}
+
+/* KnowledgeBase & Collab editorial refinement */
+#collabView {
+  background: var(--hui-canvas);
+}
+
+#knowledgebaseView .wb-page,
+#codereviewView .wb-page {
+  max-width: 1240px;
+  margin: 0 auto;
+  padding: 24px 26px 48px;
+}
+
+#knowledgebaseView .wb-panel,
+#codereviewView .wb-panel,
+#autotestView .wb-at-card {
+  background: var(--hui-surface);
+  border: 1px solid var(--hui-border);
+  border-radius: 14px;
+  box-shadow: var(--hui-panel-shadow);
+}
+
+@keyframes wbFadeRise {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+#collabRoot .ade-workspace,
+#knowledgebaseView .wb-panel {
+  animation: wbFadeRise 240ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rail-btn,
+  .ade-mode-btn,
+  #collabRoot .ade-workspace,
+  #knowledgebaseView .wb-panel {
+    animation: none !important;
+    transition: none !important;
+  }
+}
+
+@media (max-width: 720px) {
+  .ade-mode-switch {
+    padding: 2px;
+  }
+  .ade-mode-btn {
+    padding: 4px 7px;
+    font-size: 11.5px;
+  }
+}

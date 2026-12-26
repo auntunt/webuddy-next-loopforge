@@ -26,6 +26,19 @@ func TestStudioIndexStampsAssetsWithContentHash(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	hubCSS, err := fs.ReadFile(static, "hub/hub.css")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hubJS, err := fs.ReadFile(static, "hub/hub.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hubCSSSum := sha256.Sum256(hubCSS)
+	hubJSSum := sha256.Sum256(hubJS)
+	wantHubCSS := hex.EncodeToString(hubCSSSum[:8])
+	wantHubJS := hex.EncodeToString(hubJSSum[:8])
+
 	js, err := fs.ReadFile(static, "app.js")
 	if err != nil {
 		t.Fatal(err)
@@ -39,16 +52,33 @@ func TestStudioIndexStampsAssetsWithContentHash(t *testing.T) {
 	}
 	t.Cleanup(func() { s.Close() })
 	h := New(s, engine.New(s, runtime.NewManager(filepath.Join(root, "workspaces"))), tracker.NewService(), "", "")
-	req := httptest.NewRequest(http.MethodGet, "/", nil)
+
+	// Default "/" serves the lightweight Cloud Hub shell (NOT the 65-script app.js bundle).
+	hubReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	hubRec := httptest.NewRecorder()
+	h.ServeHTTP(hubRec, hubReq)
+	if hubRec.Code != 200 {
+		t.Fatalf("GET /: %d", hubRec.Code)
+	}
+	hubHTML := hubRec.Body.String()
+	if !strings.Contains(hubHTML, "/hub/hub.css?v="+wantHubCSS) || !strings.Contains(hubHTML, "/hub/hub.js?v="+wantHubJS) {
+		t.Fatalf("GET / should serve stamped hub assets, got: %s", snippet(hubHTML, "hub.css"))
+	}
+	if strings.Contains(hubHTML, "/app.js") {
+		t.Fatalf("GET / must remain lightweight and not load /app.js")
+	}
+
+	// Legacy full Studio stays accessible on /studio.html and /?view=...
+	req := httptest.NewRequest(http.MethodGet, "/studio.html", nil)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != 200 {
-		t.Fatalf("GET /: %d", rec.Code)
+		t.Fatalf("GET /studio.html: %d", rec.Code)
 	}
 	body, _ := io.ReadAll(rec.Body)
 	html := string(body)
 	if !strings.Contains(html, "/app.js?v="+want) {
-		t.Fatalf("index.html should stamp app.js with content hash %s, got snippet around script: %s", want, snippet(html, "app.js"))
+		t.Fatalf("studio.html should stamp app.js with content hash %s, got snippet around script: %s", want, snippet(html, "app.js"))
 	}
 	if strings.Contains(html, "/app.js?v=20260820s6") || strings.Contains(html, "/app.js?v=20260820s5") {
 		t.Fatal("hand-edited cache-bust versions should be replaced")
@@ -59,7 +89,7 @@ func TestStudioIndexStampsAssetsWithContentHash(t *testing.T) {
 	}
 	cssHash := sha256.Sum256(css)
 	if want := `/observability.css?v=` + hex.EncodeToString(cssHash[:8]) + `"`; !strings.Contains(html, want) {
-		t.Fatalf("served index must use the activity stylesheet's content hash: want %s, got %s", want, snippet(html, "observability.css"))
+		t.Fatalf("served studio.html must use the activity stylesheet's content hash: want %s, got %s", want, snippet(html, "observability.css"))
 	}
 }
 

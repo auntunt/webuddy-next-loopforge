@@ -32,6 +32,7 @@ import (
 	"time"
 
 	"agentflow/internal/domain"
+	"agentflow/internal/preview"
 
 	"github.com/gin-gonic/gin"
 )
@@ -1585,6 +1586,9 @@ type candidatePreviewInstance struct {
 	Port              int
 	QuickPaths        []string
 	Command           string
+	PreviewTier       string // l1_contract | l2_preset | static
+	Preset            string // ade_yaml | node_server | vite_spa | ...
+	HealthcheckPath   string
 	StartedAt         time.Time
 	lastActivityAt    atomic.Int64
 	cmd               *exec.Cmd
@@ -1722,6 +1726,10 @@ type candidatePreviewStatusDTO struct {
 	AuthBootstrapURL  string   `json:"authBootstrapUrl,omitempty"`
 	PreviewBaseURL    string   `json:"previewBaseUrl,omitempty"`
 	QuickPaths        []string `json:"quickPaths,omitempty"`
+	Command           string   `json:"command,omitempty"`
+	PreviewTier       string   `json:"previewTier,omitempty"`
+	Preset            string   `json:"preset,omitempty"`
+	HealthcheckPath   string   `json:"healthcheckPath,omitempty"`
 	Message           string   `json:"message,omitempty"`
 	Error             string   `json:"error,omitempty"`
 }
@@ -1973,15 +1981,18 @@ func (m *candidatePreviewManager) RegisterTestCandidateUpstream(candidateID, pro
 }
 
 type candidatePreviewLaunchInput struct {
-	ProjectID         string   `json:"projectId"`
-	TopicID           string   `json:"topicId"`
-	EntryPath         string   `json:"entryPath"`
-	FrozenCommitSHA   string   `json:"frozenCommitSha"`
-	FrozenTreeSHA     string   `json:"frozenTreeSha"`
-	UpstreamURL       string   `json:"upstreamUrl,omitempty"`       // optional isolated deployment URL (loopback only)
-	UpstreamHTTPS     bool     `json:"upstreamHttps,omitempty"`     // true when upstream uses COOKIE_SECURE=1 / HTTPS Origin
-	ResetUpstreamPath string   `json:"resetUpstreamPath,omitempty"` // optional upstream per-user reset endpoint
-	QuickPaths        []string `json:"quickPaths,omitempty"`
+	ProjectID           string   `json:"projectId"`
+	TopicID             string   `json:"topicId"`
+	EntryPath           string   `json:"entryPath"`
+	FrozenCommitSHA     string   `json:"frozenCommitSha"`
+	FrozenTreeSHA       string   `json:"frozenTreeSha"`
+	UpstreamURL         string   `json:"upstreamUrl,omitempty"`       // optional isolated deployment URL (loopback only)
+	UpstreamHTTPS       bool     `json:"upstreamHttps,omitempty"`     // true when upstream uses COOKIE_SECURE=1 / HTTPS Origin
+	ResetUpstreamPath   string   `json:"resetUpstreamPath,omitempty"` // optional upstream per-user reset endpoint
+	QuickPaths          []string `json:"quickPaths,omitempty"`
+	SnapshotArchivePath string   `json:"-"` // authoritative WorkItem Candidate snapshot tar.gz path
+	SourceRepoPath      string   `json:"-"` // authoritative WorkItem/Candidate repository local path
+	PolicyPreviewTier   string   `json:"-"` // optional WorkItem.Policy.PreviewTier
 }
 
 func isSafeLoopbackUpstreamURL(raw string) bool {
@@ -1993,10 +2004,170 @@ func isSafeLoopbackUpstreamURL(raw string) bool {
 	return h == "127.0.0.1" || h == "localhost" || h == "::1"
 }
 
+func stripPreviewSecretEnv(environ []string) []string {
+	var cleanEnv []string
+	for _, kv := range environ {
+		k := kv
+		if idx := strings.IndexByte(kv, '='); idx > 0 {
+			k = strings.ToUpper(kv[:idx])
+		}
+		if strings.Contains(k, "API_KEY") || strings.Contains(k, "TOKEN") || strings.Contains(k, "SECRET") || strings.Contains(k, "PASSWORD") ||
+			strings.Contains(k, "DSN") || strings.Contains(k, "DATABASE_URL") || strings.Contains(k, "ENCRYPT_KEY") || strings.Contains(k, "MYSQL_PWD") {
+			continue
+		}
+		cleanEnv = append(cleanEnv, kv)
+	}
+	return slices.Clip(cleanEnv)
+}
+
+func resolveSnapshotADEContract(snapDir, sourceRepoPath, policyTier string) (preview.ADEContract, string, string, error) {
+	tierPref := strings.ToLower(strings.TrimSpace(policyTier))
+	if tierPref == "static" {
+		staticDir := "."
+		if st, err := os.Stat(filepath.Join(snapDir, "public")); err == nil && st.IsDir() {
+			staticDir = "public"
+		}
+		c := preview.ADEContract{
+			Version: preview.ADEContractSchemaVersion,
+			Preview: preview.ADEPreviewSpec{
+				Runtime:    "static",
+				StaticDir:  staticDir,
+				Entry:      "index.html",
+				QuickPaths: detectPreviewQuickPaths(snapDir),
+			},
+			Healthcheck: preview.ADEHealthcheckSpec{Path: "/", TimeoutSec: 30, ExpectStatus: []int{200, 302}},
+		}
+		return c, "static", "static_html", nil
+	}
+
+	contract, found, err := preview.LoadADEContract(snapDir)
+	if err != nil {
+		// Fail closed on invalid, symlink-escaped, or unsafe .webuddy/ade.yaml.
+		return preview.ADEContract{}, "", "", err
+	}
+	if found {
+		return contract, "l1_contract", "ade_yaml", nil
+	}
+	if strings.TrimSpace(sourceRepoPath) != "" {
+		repoContract, repoFound, repoErr := preview.LoadADEContract(sourceRepoPath)
+		if repoErr != nil {
+			return preview.ADEContract{}, "", "", repoErr
+		}
+		if repoFound {
+			return repoContract, "l1_contract", "ade_yaml", nil
+		}
+	}
+	if tierPref == "l1_contract" {
+		return preview.ADEContract{}, "", "", fmt.Errorf("工作项策略要求 L1 契约预览，但快照中未找到 %s", preview.ADEContractRelPath)
+	}
+
+	l2Contract, match, l2Err := preview.DetectADEContractPreset(snapDir)
+	if l2Err == nil {
+		tier := "l2_preset"
+		if match.Preset == "static_html" {
+			tier = "static"
+		}
+		return l2Contract, tier, match.Preset, nil
+	}
+
+	// Safe static fallback for arbitrary non-empty static directories without index.html.
+	staticDir := "."
+	if st, err := os.Stat(filepath.Join(snapDir, "public")); err == nil && st.IsDir() {
+		staticDir = "public"
+	}
+	fallback := preview.ADEContract{
+		Version: preview.ADEContractSchemaVersion,
+		Preview: preview.ADEPreviewSpec{
+			Runtime:    "static",
+			StaticDir:  staticDir,
+			Entry:      "index.html",
+			QuickPaths: detectPreviewQuickPaths(snapDir),
+		},
+	}
+	return fallback, "static", "static_html", nil
+}
+
+func resolveSafeStaticDirInSnapshot(snapDir, staticRel string) (string, error) {
+	absSnap, err := filepath.Abs(snapDir)
+	if err != nil {
+		return "", err
+	}
+	snapInfo, err := os.Lstat(absSnap)
+	if err != nil || snapInfo.Mode()&os.ModeSymlink != 0 || !snapInfo.IsDir() {
+		return "", fmt.Errorf("冻结快照根目录必须为真实目录")
+	}
+	evalSnap, err := filepath.EvalSymlinks(absSnap)
+	if err != nil {
+		return "", err
+	}
+	rel := strings.TrimSpace(staticRel)
+	if rel == "" || rel == "." {
+		return evalSnap, nil
+	}
+	target := filepath.Join(absSnap, filepath.FromSlash(rel))
+	info, err := os.Lstat(target)
+	if err != nil {
+		return "", fmt.Errorf("静态目录 %q 不存在: %w", rel, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return "", fmt.Errorf("静态目录 %q 必须为真实目录，禁止符号链接", rel)
+	}
+	evalTarget, err := filepath.EvalSymlinks(target)
+	if err != nil {
+		return "", err
+	}
+	relCheck, rErr := filepath.Rel(evalSnap, evalTarget)
+	if rErr != nil || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) || filepath.IsAbs(relCheck) {
+		return "", fmt.Errorf("静态目录 %q 路径逃逸出快照根目录", rel)
+	}
+	return evalTarget, nil
+}
+
+func runContractHealthcheck(port int, hc preview.ADEHealthcheckSpec) bool {
+	if strings.TrimSpace(hc.Path) == "" {
+		return true
+	}
+	client := &http.Client{
+		Timeout: 1500 * time.Millisecond,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	resp, err := client.Get(fmt.Sprintf("http://127.0.0.1:%d%s", port, hc.Path))
+	if err != nil || resp == nil {
+		return false
+	}
+	_ = resp.Body.Close()
+	if len(hc.ExpectStatus) == 0 {
+		return resp.StatusCode < 500
+	}
+	return slices.Contains(hc.ExpectStatus, resp.StatusCode)
+}
+
 func (m *candidatePreviewManager) startIsolatedNodeOrStaticProcess(ctx context.Context, inst *candidatePreviewInstance, sourceRepoPath string) error {
+	return m.startIsolatedNodeOrStaticProcessWithTier(ctx, inst, sourceRepoPath, "")
+}
+
+func (m *candidatePreviewManager) startIsolatedNodeOrStaticProcessWithTier(ctx context.Context, inst *candidatePreviewInstance, sourceRepoPath, policyTier string) error {
+	contract, tier, preset, err := resolveSnapshotADEContract(inst.SnapshotDir, sourceRepoPath, policyTier)
+	if err != nil {
+		return err
+	}
+	inst.PreviewTier = tier
+	inst.Preset = preset
+	inst.HealthcheckPath = contract.Healthcheck.Path
+
+	// Always reject symlinked node_modules in snapshot before any runtime/cache check
+	// (including runtimeDependencyCount == 0 or when WEBUDDY_PREVIEW_CACHE_ROOT is unset).
+	snapNM := filepath.Join(inst.SnapshotDir, "node_modules")
+	if nmInfo, lErr := os.Lstat(snapNM); lErr == nil && (nmInfo.Mode()&os.ModeSymlink != 0) {
+		return fmt.Errorf("冻结快照内存在非法符号链接 node_modules，安全策略拒绝启动隔离预览")
+	}
+
 	pkgPath := filepath.Join(inst.SnapshotDir, "package.json")
-	if _, err := os.Stat(pkgPath); err == nil && shouldUseDockerPreviewRuntime() {
-		return m.startIsolatedDockerNodeProcess(ctx, inst, pkgPath)
+	_, hasPkg := os.Stat(pkgPath)
+	if contract.Preview.Runtime == "node" && hasPkg == nil && shouldUseDockerPreviewRuntime() {
+		return m.startIsolatedDockerNodeProcessWithContract(ctx, inst, pkgPath, &contract)
 	}
 
 	port, err := allocFreeLocalPort()
@@ -2005,10 +2176,36 @@ func (m *candidatePreviewManager) startIsolatedNodeOrStaticProcess(ctx context.C
 	}
 	inst.Port = port
 	inst.UpstreamURL = fmt.Sprintf("http://127.0.0.1:%d", port)
-	inst.QuickPaths = detectPreviewQuickPaths(inst.SnapshotDir)
+	if len(contract.Preview.QuickPaths) > 0 {
+		inst.QuickPaths = append([]string(nil), contract.Preview.QuickPaths...)
+	} else {
+		inst.QuickPaths = detectPreviewQuickPaths(inst.SnapshotDir)
+	}
 
-	if _, err := os.Stat(pkgPath); err == nil {
-		snapNM := filepath.Join(inst.SnapshotDir, "node_modules")
+	cleanEnv := stripPreviewSecretEnv(os.Environ())
+	publicScheme := "http"
+	cookieSecure := "0"
+	if inst.UpstreamHTTPS {
+		publicScheme = "https"
+		cookieSecure = "1"
+	}
+	mergeContractEnv := func(base []string) []string {
+		out := append([]string(nil), base...)
+		if len(contract.Preview.Env) > 0 {
+			keys := make([]string, 0, len(contract.Preview.Env))
+			for k := range contract.Preview.Env {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			for _, k := range keys {
+				out = append(out, k+"="+contract.Preview.Env[k])
+			}
+		}
+		return out
+	}
+
+	// Prepare Node dependencies if package.json exists and either runtime is node or build commands exist.
+	if hasPkg == nil && (contract.Preview.Runtime == "node" || len(contract.Build.Commands) > 0) {
 		if strings.TrimSpace(os.Getenv("WEBUDDY_PREVIEW_CACHE_ROOT")) != "" {
 			pkg, pErr := parsePreviewPackageJSON(pkgPath)
 			if pErr != nil {
@@ -2037,10 +2234,8 @@ func (m *candidatePreviewManager) startIsolatedNodeOrStaticProcess(ctx context.C
 					return fmt.Errorf("挂载管理员只读依赖缓存失败: %w", sErr)
 				}
 			}
-		} else {
-			// Reuse prebuilt node_modules (important for native addons like better-sqlite3 in WExam!)
-			// via read-only symlink when snapshot has no node_modules yet: first try sourceRepoPath,
-			// then fallback to WEBUDDY_PREVIEW_NODE_MODULES_DIR (for zero-local-repo server configs).
+		} else if contract.Preview.Runtime == "node" {
+			// Reuse prebuilt node_modules via read-only symlink when snapshot has no node_modules yet.
 			if _, nmErr := os.Stat(snapNM); nmErr != nil {
 				nmCandidates := []string{}
 				if strings.TrimSpace(sourceRepoPath) != "" {
@@ -2059,8 +2254,9 @@ func (m *candidatePreviewManager) startIsolatedNodeOrStaticProcess(ctx context.C
 			if _, nmErr := os.Stat(snapNM); nmErr != nil {
 				inst.appendLog("正在安装隔离预览依赖...")
 				icCtx, icCancel := context.WithTimeout(ctx, 2*time.Minute)
-				ic := exec.CommandContext(icCtx, "npm", "install", "--omit=dev", "--no-audit", "--no-fund")
+				ic := exec.CommandContext(icCtx, "npm", "install", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund")
 				ic.Dir = inst.SnapshotDir
+				ic.Env = cleanEnv
 				out, iErr := ic.CombinedOutput()
 				icCancel()
 				if iErr != nil {
@@ -2072,78 +2268,130 @@ func (m *candidatePreviewManager) startIsolatedNodeOrStaticProcess(ctx context.C
 				}
 			}
 		}
+	}
 
-		startCmd := []string{"npm", "start"}
-		if rawPkg, rErr := os.ReadFile(pkgPath); rErr == nil {
-			var pkg struct {
-				Scripts map[string]string `json:"scripts"`
+	// Execute L1/L2 build commands when declared (with stripped env and bounded timeout).
+	if len(contract.Build.Commands) > 0 {
+		buildTimeout := time.Duration(contract.Build.TimeoutSec) * time.Second
+		if buildTimeout <= 0 {
+			buildTimeout = 120 * time.Second
+		}
+		for _, buildCmdStr := range contract.Build.Commands {
+			argv, pErr := preview.ParseCommandArgv(buildCmdStr)
+			if pErr != nil {
+				return fmt.Errorf("构建命令非法 (%s): %w", buildCmdStr, pErr)
 			}
-			if json.Unmarshal(rawPkg, &pkg) == nil {
-				if strings.TrimSpace(pkg.Scripts["start"]) != "" {
-					startCmd = []string{"npm", "start"}
-				} else if strings.TrimSpace(pkg.Scripts["dev"]) != "" {
-					startCmd = []string{"npm", "run", "dev"}
-				} else if _, err := os.Stat(filepath.Join(inst.SnapshotDir, "server", "index.js")); err == nil {
-					startCmd = []string{"node", "server/index.js"}
+			inst.appendLog("正在执行预览构建命令: " + buildCmdStr)
+			bCtx, bCancel := context.WithTimeout(ctx, buildTimeout)
+			bCmd := exec.CommandContext(bCtx, argv[0], argv[1:]...)
+			bCmd.Dir = inst.SnapshotDir
+			bCmd.Env = append(mergeContractEnv(cleanEnv), "DATA_DIR="+inst.DataRootDir, "CI=true")
+			bOut, bErr := bCmd.CombinedOutput()
+			bCancel()
+			if bErr != nil {
+				tail := strings.TrimSpace(string(bOut))
+				if len(tail) > 400 {
+					tail = tail[len(tail)-400:]
+				}
+				return fmt.Errorf("预览构建命令 %q 失败: %v (%s)", buildCmdStr, bErr, tail)
+			}
+		}
+	}
+
+	// Execute L1/L2 seed commands when marker file is absent in isolated DATA_DIR.
+	if len(contract.Seed.Commands) > 0 {
+		markerRel := contract.Seed.MarkerFile
+		if markerRel == "" {
+			markerRel = ".ade_seeded"
+		}
+		markerPath := filepath.Join(inst.DataRootDir, filepath.FromSlash(markerRel))
+		if _, dbErr := os.Stat(markerPath); dbErr != nil {
+			allSeedOK := true
+			for _, seedCmdStr := range contract.Seed.Commands {
+				argv, pErr := preview.ParseCommandArgv(seedCmdStr)
+				if pErr != nil {
+					return fmt.Errorf("初始化命令非法 (%s): %w", seedCmdStr, pErr)
+				}
+				inst.appendLog("正在为隔离预览初始化测试数据 (" + seedCmdStr + ")...")
+				seedCtx, seedCancel := context.WithTimeout(ctx, 30*time.Second)
+				seedCmd := exec.CommandContext(seedCtx, argv[0], argv[1:]...)
+				seedCmd.Dir = inst.SnapshotDir
+				seedCmd.Env = append(mergeContractEnv(cleanEnv), "DATA_DIR="+inst.DataRootDir)
+				seedOut, runErr := seedCmd.CombinedOutput()
+				seedCancel()
+				if runErr != nil {
+					allSeedOK = false
+					inst.appendLog(fmt.Sprintf("%s 初始化警告: %v (%s)", seedCmdStr, runErr, strings.TrimSpace(string(seedOut))))
+				} else {
+					inst.appendLog("隔离预览测试数据初始化完成")
 				}
 			}
+			if allSeedOK && contract.Seed.MarkerFile == "" {
+				_ = os.WriteFile(markerPath, []byte("ok\n"), 0o644)
+			}
 		}
-		inst.Command = strings.Join(startCmd, " ")
-		cmd := exec.Command(startCmd[0], startCmd[1:]...)
+	}
+
+	if contract.Preview.Runtime == "static" {
+		staticRoot, sErr := resolveSafeStaticDirInSnapshot(inst.SnapshotDir, contract.Preview.StaticDir)
+		if sErr != nil {
+			return sErr
+		}
+		inst.Command = fmt.Sprintf("static-%s (%s)", tier, filepath.Base(staticRoot))
+		fileHandler := http.FileServer(http.Dir(staticRoot))
+		if entry := strings.TrimSpace(contract.Preview.Entry); entry != "" && !strings.HasPrefix(entry, "/") && entry != "index.html" {
+			entryClean := filepath.ToSlash(filepath.Clean(entry))
+			orig := fileHandler
+			fileHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/" {
+					r2 := r.Clone(r.Context())
+					r2.URL.Path = "/" + entryClean
+					orig.ServeHTTP(w, r2)
+					return
+				}
+				orig.ServeHTTP(w, r)
+			})
+		}
+		srv := &http.Server{
+			Addr:    fmt.Sprintf("127.0.0.1:%d", port),
+			Handler: fileHandler,
+		}
+		inst.staticSrv = srv
+		go func() {
+			if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+				inst.mu.Lock()
+				inst.exited = true
+				inst.active = false
+				inst.exitErr = err.Error()
+				inst.mu.Unlock()
+			}
+		}()
+	} else {
+		argv, pErr := preview.ParseCommandArgv(contract.Preview.Command)
+		if pErr != nil {
+			return fmt.Errorf("预览启动命令非法 (%s): %w", contract.Preview.Command, pErr)
+		}
+		inst.Command = strings.Join(argv, " ")
+		cmd := exec.Command(argv[0], argv[1:]...)
 		cmd.Dir = inst.SnapshotDir
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-		var cleanEnv []string
-		for _, kv := range os.Environ() {
-			k := kv
-			if idx := strings.IndexByte(kv, '='); idx > 0 {
-				k = strings.ToUpper(kv[:idx])
-			}
-			if strings.Contains(k, "API_KEY") || strings.Contains(k, "TOKEN") || strings.Contains(k, "SECRET") || strings.Contains(k, "PASSWORD") ||
-				strings.Contains(k, "DSN") || strings.Contains(k, "DATABASE_URL") || strings.Contains(k, "ENCRYPT_KEY") || strings.Contains(k, "MYSQL_PWD") {
-				continue
-			}
-			cleanEnv = append(cleanEnv, kv)
-		}
-		cleanEnv = slices.Clip(cleanEnv)
-		publicScheme := "http"
-		cookieSecure := "0"
-		if inst.UpstreamHTTPS {
-			publicScheme = "https"
-			cookieSecure = "1"
-		}
-		// Crucial WExam vnet @94dec8f isolation:
-		//   - DATA_DIR points to this candidate's isolated scratch directory (NEVER source ./data/exam.db!)
+		// Crucial isolation invariants:
+		//   - DATA_DIR points to this candidate's isolated scratch directory (NEVER source repo data!)
 		//   - PUBLIC_URL is a valid origin URL (parseOriginUrl in server/security.js)
 		//   - COOKIE_SECURE aligns with X-Forwarded-Proto forwarded by proxy
-		cmd.Env = append(cleanEnv,
+		//   - cleanEnv has already stripped secrets and slices.Clip'd
+		envList := mergeContractEnv(cleanEnv)
+		if _, hasNodeEnv := contract.Preview.Env["NODE_ENV"]; !hasNodeEnv {
+			envList = append(envList, "NODE_ENV=development")
+		}
+		cmd.Env = append(envList,
 			fmt.Sprintf("PORT=%d", port),
 			"HOST=127.0.0.1",
-			"NODE_ENV=development",
 			"DATA_DIR="+inst.DataRootDir,
 			"COOKIE_SECURE="+cookieSecure,
 			fmt.Sprintf("PUBLIC_URL=%s://127.0.0.1:%d", publicScheme, port),
 			"SESSION_SECRET=webuddy-cand-"+safeTakeoverFilename(inst.CandidateID),
 		)
-		// Auto-seed WExam isolated scratch DATA_DIR before boot so preview opens with demo exams
-		// instead of an empty database (never touches source repo's ./data/exam.db!).
-		seedScript := filepath.Join(inst.SnapshotDir, "scripts", "seed_demo.js")
-		examDBPath := filepath.Join(inst.DataRootDir, "exam.db")
-		if info, sErr := os.Stat(seedScript); sErr == nil && !info.IsDir() {
-			if _, dbErr := os.Stat(examDBPath); dbErr != nil {
-				inst.appendLog("正在为隔离预览初始化测试数据 (scripts/seed_demo.js)...")
-				seedCtx, seedCancel := context.WithTimeout(ctx, 30*time.Second)
-				seedCmd := exec.CommandContext(seedCtx, "node", "scripts/seed_demo.js")
-				seedCmd.Dir = inst.SnapshotDir
-				seedCmd.Env = append(cleanEnv, "DATA_DIR="+inst.DataRootDir)
-				seedOut, runErr := seedCmd.CombinedOutput()
-				seedCancel()
-				if runErr != nil {
-					inst.appendLog(fmt.Sprintf("seed_demo.js 初始化警告: %v (%s)", runErr, strings.TrimSpace(string(seedOut))))
-				} else {
-					inst.appendLog("隔离预览测试数据初始化完成")
-				}
-			}
-		}
 
 		stdout, _ := cmd.StdoutPipe()
 		stderr, _ := cmd.StderrPipe()
@@ -2172,39 +2420,25 @@ func (m *candidatePreviewManager) startIsolatedNodeOrStaticProcess(ctx context.C
 			}
 			inst.mu.Unlock()
 		}()
-	} else {
-		staticRoot := inst.SnapshotDir
-		if info, err := os.Stat(filepath.Join(inst.SnapshotDir, "public")); err == nil && info.IsDir() {
-			staticRoot = filepath.Join(inst.SnapshotDir, "public")
-		}
-		inst.Command = "static-candidate-preview (" + filepath.Base(staticRoot) + ")"
-		srv := &http.Server{
-			Addr:    fmt.Sprintf("127.0.0.1:%d", port),
-			Handler: http.FileServer(http.Dir(staticRoot)),
-		}
-		inst.staticSrv = srv
-		go func() {
-			if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-				inst.mu.Lock()
-				inst.exited = true
-				inst.active = false
-				inst.exitErr = err.Error()
-				inst.mu.Unlock()
-			}
-		}()
 	}
 
-	deadline := time.Now().Add(30 * time.Second)
+	hcTimeout := 30 * time.Second
+	if contract.Healthcheck.TimeoutSec > 0 {
+		hcTimeout = time.Duration(contract.Healthcheck.TimeoutSec) * time.Second
+	}
+	deadline := time.Now().Add(hcTimeout)
 	for time.Now().Before(deadline) {
 		conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), 200*time.Millisecond)
 		if err == nil {
 			_ = conn.Close()
-			inst.mu.Lock()
-			inst.active = true
-			inst.exited = false
-			inst.mu.Unlock()
-			inst.touch()
-			return nil
+			if runContractHealthcheck(port, contract.Healthcheck) {
+				inst.mu.Lock()
+				inst.active = true
+				inst.exited = false
+				inst.mu.Unlock()
+				inst.touch()
+				return nil
+			}
 		}
 		inst.mu.Lock()
 		exited := inst.exited
@@ -2216,22 +2450,97 @@ func (m *candidatePreviewManager) startIsolatedNodeOrStaticProcess(ctx context.C
 		time.Sleep(250 * time.Millisecond)
 	}
 	inst.stopProcessPreserveSnapshot()
-	return fmt.Errorf("隔离预览服务 30 秒内未就绪")
+	return fmt.Errorf("隔离预览服务 %.0f 秒内未就绪", hcTimeout.Seconds())
+}
+
+func (d *deps) resolveCandidatePreviewAuthority(cid string) (authoritativePID string, wi *domain.WorkItem, cand *domain.Candidate) {
+	cid = strings.TrimSpace(cid)
+	if cid == "" {
+		return "", nil, nil
+	}
+	if d != nil && d.repo != nil && d.repo.WorkItemsRepo != nil {
+		if cRow, found, err := d.repo.WorkItemsRepo.GetCandidateByID(cid); err == nil && found {
+			if wRow, wFound, wErr := d.repo.WorkItemsRepo.GetWorkItem(cRow.WorkItemID); wErr == nil && wFound {
+				return strings.TrimSpace(wRow.ProjectID), &wRow, &cRow
+			}
+		}
+	}
+	m := defaultCandidatePreviewMgr
+	m.mu.Lock()
+	if inst := m.instances[cid]; inst != nil && strings.TrimSpace(inst.ProjectID) != "" {
+		authoritativePID = strings.TrimSpace(inst.ProjectID)
+	} else {
+		for _, q := range m.queue {
+			if q.CandidateID == cid && strings.TrimSpace(q.ProjectID) != "" {
+				authoritativePID = strings.TrimSpace(q.ProjectID)
+				break
+			}
+		}
+	}
+	m.mu.Unlock()
+	if authoritativePID != "" {
+		return authoritativePID, nil, nil
+	}
+	defaultTakeoverStore.mu.RLock()
+	for _, rec := range defaultTakeoverStore.records {
+		if rec != nil && strings.TrimSpace(rec.Manifest.CandidateID) == cid && strings.TrimSpace(rec.Manifest.ProjectID) != "" {
+			authoritativePID = strings.TrimSpace(rec.Manifest.ProjectID)
+			break
+		}
+	}
+	defaultTakeoverStore.mu.RUnlock()
+	return authoritativePID, nil, nil
+}
+
+func (h *webuddyEnvHandlers) authorizeCandidatePreviewAccess(c *gin.Context, cid, reqPID string, requireWrite bool) (string, *domain.WorkItem, *domain.Candidate, bool) {
+	authPID, wi, cand := h.resolveCandidatePreviewAuthority(cid)
+	reqPID = strings.TrimSpace(reqPID)
+	effectivePID := reqPID
+	if authPID != "" {
+		if reqPID != "" && reqPID != authPID {
+			if authRequired() {
+				c.JSON(http.StatusForbidden, gin.H{"error": "projectId 与候选版本所属项目不匹配"})
+				return "", nil, nil, false
+			}
+		}
+		effectivePID = authPID
+	}
+	if authRequired() {
+		if effectivePID == "" {
+			c.JSON(http.StatusForbidden, gin.H{"error": "projectId is required"})
+			return "", nil, nil, false
+		}
+		if requireWrite {
+			if !h.requireProjectWriter(c, effectivePID) {
+				return "", nil, nil, false
+			}
+		} else {
+			if !h.requireProjectReader(c, effectivePID) {
+				return "", nil, nil, false
+			}
+		}
+	}
+	return effectivePID, wi, cand, true
 }
 
 // GET /api/webuddy/preview/candidates/:candidateId/status
 func (h *webuddyEnvHandlers) candidatePreviewStatus(c *gin.Context) {
 	cid := strings.TrimSpace(c.Param("candidateId"))
-	pid := strings.TrimSpace(c.Query("projectId"))
+	reqPID := strings.TrimSpace(c.Query("projectId"))
 	if authRequired() {
 		if _, ok := h.requestUser(c.Request, true); !ok {
 			c.JSON(http.StatusUnauthorized, gin.H{"error": "请先登录"})
 			return
 		}
-		if pid != "" && !h.requireProjectReader(c, pid) {
-			return
-		}
 	}
+	pid, _, _, ok := h.authorizeCandidatePreviewAccess(c, cid, reqPID, false)
+	if !ok {
+		return
+	}
+	c.JSON(http.StatusOK, buildCandidatePreviewStatusDTO(cid, pid))
+}
+
+func buildCandidatePreviewStatusDTO(cid, pid string) candidatePreviewStatusDTO {
 	m := defaultCandidatePreviewMgr
 	m.mu.Lock()
 	inst := m.instances[cid]
@@ -2260,6 +2569,10 @@ func (h *webuddyEnvHandlers) candidatePreviewStatus(c *gin.Context) {
 		dto.FrozenCommitSHA = inst.FrozenCommitSHA
 		dto.FrozenTreeSHA = inst.FrozenTreeSHA
 		dto.QuickPaths = inst.QuickPaths
+		dto.Command = inst.Command
+		dto.PreviewTier = inst.PreviewTier
+		dto.Preset = inst.Preset
+		dto.HealthcheckPath = inst.HealthcheckPath
 		if inst.SnapshotDir != "" {
 			if _, err := os.Stat(inst.SnapshotDir); err == nil {
 				dto.SnapshotPreserved = true
@@ -2274,7 +2587,7 @@ func (h *webuddyEnvHandlers) candidatePreviewStatus(c *gin.Context) {
 	} else if qPos > 0 {
 		dto.State = "queued"
 	}
-	c.JSON(http.StatusOK, dto)
+	return dto
 }
 
 // POST /api/webuddy/preview/candidates/:candidateId/launch
@@ -2299,10 +2612,36 @@ func (h *webuddyEnvHandlers) candidatePreviewLaunch(c *gin.Context) {
 
 	var in candidatePreviewLaunchInput
 	_ = c.ShouldBindJSON(&in)
-	pid := strings.TrimSpace(in.ProjectID)
-	if authRequired() && pid != "" && !h.requireProjectReader(c, pid) {
+	pid, wi, cand, ok := h.authorizeCandidatePreviewAccess(c, cid, strings.TrimSpace(in.ProjectID), false)
+	if !ok {
 		return
 	}
+	if wi != nil && cand != nil {
+		in.UpstreamURL = ""
+		in.ResetUpstreamPath = ""
+		in.ProjectID = wi.ProjectID
+		in.TopicID = wi.ID
+		in.FrozenCommitSHA = cand.CommitSHA
+		in.FrozenTreeSHA = cand.TreeSHA
+		in.SnapshotArchivePath = resolveCandidateSnapshotPath(*cand)
+		in.PolicyPreviewTier = wi.Policy.PreviewTier
+		if repoID := nonEmptyStr(cand.RepositoryID, wi.RepositoryID); repoID != "" && h.repo != nil {
+			if rp, rok := h.repo.Repository(repoID); rok {
+				if lp := strings.TrimSpace(rp.LocalPath); lp != "" {
+					in.SourceRepoPath = lp
+				} else {
+					in.SourceRepoPath = strings.TrimSpace(h.effectiveKBRepoPath(c.Request.Context(), rp, 0, false, false))
+				}
+			}
+		}
+	} else {
+		in.ProjectID = pid
+	}
+	h.launchCandidatePreviewWithInput(c, cid, userID, userName, in)
+}
+
+func (d *deps) launchCandidatePreviewWithInput(c *gin.Context, cid string, userID int64, userName string, in candidatePreviewLaunchInput) {
+	pid := strings.TrimSpace(in.ProjectID)
 
 	m := defaultCandidatePreviewMgr
 	m.mu.Lock()
@@ -2328,6 +2667,10 @@ func (h *webuddyEnvHandlers) candidatePreviewLaunch(c *gin.Context) {
 			AuthBootstrapURL:  fmt.Sprintf("/app-preview/_cand/%s/_auth?code=%s", url.PathEscape(cid), url.QueryEscape(code)),
 			PreviewBaseURL:    fmt.Sprintf("/app-preview/_cand/%s/", url.PathEscape(cid)),
 			QuickPaths:        existing.QuickPaths,
+			Command:           existing.Command,
+			PreviewTier:       existing.PreviewTier,
+			Preset:            existing.Preset,
+			HealthcheckPath:   existing.HealthcheckPath,
 			Message:           "已签发一次性候选体验授权（绑定本人与当前版本）",
 		})
 		return
@@ -2409,38 +2752,55 @@ func (h *webuddyEnvHandlers) candidatePreviewLaunch(c *gin.Context) {
 		}
 		inst.touch()
 	} else {
-		// Check if a frozen candidate snapshot archive was uploaded for this topic+candidate.
-		var sourceRepoPath string
-		if pid != "" {
-			_, _, sourceRepoPath = h.resolveProjectAndRepoPath(pid)
+		sourceRepoPath := strings.TrimSpace(in.SourceRepoPath)
+		if sourceRepoPath == "" && pid != "" {
+			_, _, sourceRepoPath = d.resolveProjectAndRepoPath(pid)
 		}
 		topicID := strings.TrimSpace(in.TopicID)
 		targetCommit := strings.TrimSpace(in.FrozenCommitSHA)
 		targetTree := strings.TrimSpace(in.FrozenTreeSHA)
 		snapshotLoaded := false
 
-		if rec, found := defaultTakeoverStore.get(topicID, cid); found && rec != nil {
-			targetCommit = firstNonEmpty(targetCommit, strings.TrimSpace(rec.Manifest.FrozenCommitSHA))
-			targetTree = firstNonEmpty(targetTree, strings.TrimSpace(rec.Manifest.FrozenTreeSHA))
-			if rec.SnapshotArchivePath != "" {
-				if rawArch, err := os.ReadFile(rec.SnapshotArchivePath); err == nil {
-					if err := os.MkdirAll(snapDir, 0o755); err != nil {
-						c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-						return
+		// 1. Authoritative WorkItem Candidate SnapshotArchivePath bridge
+		if archPath := strings.TrimSpace(in.SnapshotArchivePath); archPath != "" {
+			if rawArch, err := os.ReadFile(archPath); err == nil {
+				if err := os.MkdirAll(snapDir, 0o755); err != nil {
+					c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+					return
+				}
+				if err := extractPreviewSnapshotTarGz(snapDir, rawArch); err != nil {
+					c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("解压候选快照失败: %v", err)})
+					return
+				}
+				snapshotLoaded = true
+			}
+		}
+
+		// 2. Fallback to uploaded takeover snapshot store
+		if !snapshotLoaded {
+			if rec, found := defaultTakeoverStore.get(topicID, cid); found && rec != nil {
+				targetCommit = firstNonEmpty(targetCommit, strings.TrimSpace(rec.Manifest.FrozenCommitSHA))
+				targetTree = firstNonEmpty(targetTree, strings.TrimSpace(rec.Manifest.FrozenTreeSHA))
+				if rec.SnapshotArchivePath != "" {
+					if rawArch, err := os.ReadFile(rec.SnapshotArchivePath); err == nil {
+						if err := os.MkdirAll(snapDir, 0o755); err != nil {
+							c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+							return
+						}
+						if err := extractPreviewSnapshotTarGz(snapDir, rawArch); err != nil {
+							c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("解压候选快照失败: %v", err)})
+							return
+						}
+						inst.FrozenCommitSHA = firstNonEmpty(inst.FrozenCommitSHA, rec.Manifest.FrozenCommitSHA)
+						inst.FrozenTreeSHA = firstNonEmpty(inst.FrozenTreeSHA, rec.Manifest.FrozenTreeSHA)
+						snapshotLoaded = true
 					}
-					if err := extractPreviewSnapshotTarGz(snapDir, rawArch); err != nil {
-						c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("解压候选快照失败: %v", err)})
-						return
-					}
-					inst.FrozenCommitSHA = firstNonEmpty(inst.FrozenCommitSHA, rec.Manifest.FrozenCommitSHA)
-					inst.FrozenTreeSHA = firstNonEmpty(inst.FrozenTreeSHA, rec.Manifest.FrozenTreeSHA)
-					snapshotLoaded = true
 				}
 			}
 		}
 
-		if !snapshotLoaded && (targetCommit == "" || targetTree == "") && topicID != "" && h.repo != nil {
-			if entries, err := h.repo.ListCollabEntries(topicID); err == nil {
+		if !snapshotLoaded && (targetCommit == "" || targetTree == "") && topicID != "" && d.repo != nil {
+			if entries, err := d.repo.ListCollabEntries(topicID); err == nil {
 				for _, e := range entries {
 					if e.Kind != domain.CollabEntryKindDeliveryCandidate {
 						continue
@@ -2472,7 +2832,7 @@ func (h *webuddyEnvHandlers) candidatePreviewLaunch(c *gin.Context) {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 			return
 		}
-		if err := m.startIsolatedNodeOrStaticProcess(c.Request.Context(), inst, sourceRepoPath); err != nil {
+		if err := m.startIsolatedNodeOrStaticProcessWithTier(c.Request.Context(), inst, sourceRepoPath, in.PolicyPreviewTier); err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
@@ -2520,6 +2880,10 @@ func (h *webuddyEnvHandlers) candidatePreviewLaunch(c *gin.Context) {
 		AuthBootstrapURL:  fmt.Sprintf("/app-preview/_cand/%s/_auth?code=%s", url.PathEscape(cid), url.QueryEscape(code)),
 		PreviewBaseURL:    fmt.Sprintf("/app-preview/_cand/%s/", url.PathEscape(cid)),
 		QuickPaths:        inst.QuickPaths,
+		Command:           inst.Command,
+		PreviewTier:       inst.PreviewTier,
+		Preset:            inst.Preset,
+		HealthcheckPath:   inst.HealthcheckPath,
 		Message:           "隔离候选预览已启动，已签发短期一次性授权",
 	})
 }
@@ -2532,6 +2896,9 @@ func (h *webuddyEnvHandlers) candidatePreviewStop(c *gin.Context) {
 			c.JSON(http.StatusUnauthorized, gin.H{"error": "请先登录"})
 			return
 		}
+	}
+	if _, _, _, ok := h.authorizeCandidatePreviewAccess(c, cid, strings.TrimSpace(c.Query("projectId")), true); !ok {
+		return
 	}
 	m := defaultCandidatePreviewMgr
 	m.mu.Lock()
@@ -2561,6 +2928,9 @@ func (h *webuddyEnvHandlers) candidatePreviewReset(c *gin.Context) {
 		userID = u.ID
 	} else if authRequired() {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "请先登录"})
+		return
+	}
+	if _, _, _, ok := h.authorizeCandidatePreviewAccess(c, cid, strings.TrimSpace(c.Query("projectId")), false); !ok {
 		return
 	}
 	m := defaultCandidatePreviewMgr
@@ -3100,7 +3470,7 @@ func (h *webuddyEnvHandlers) candidatePreviewProxy(c *gin.Context) {
 	h.proxyCandidateRequest(c, inst, sess, prefix, c.Request.Method, subPath, c.Request.URL.RawQuery)
 }
 
-func (h *webuddyEnvHandlers) forwardUpstreamUserReset(ctx context.Context, inst *candidatePreviewInstance, sess *candidatePreviewSession) {
+func (d *deps) forwardUpstreamUserReset(ctx context.Context, inst *candidatePreviewInstance, sess *candidatePreviewSession) {
 	target, err := url.Parse(inst.UpstreamURL)
 	if err != nil {
 		return

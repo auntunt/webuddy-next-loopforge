@@ -456,7 +456,7 @@
     if (sseSource) return;
     if (sseReconnectTimer) { clearTimeout(sseReconnectTimer); sseReconnectTimer = null; }
     try {
-      const es = new EventSource('/api/webuddy/events');
+      const es = new EventSource('/api/v1/events');
       sseSource = es;
       es.addEventListener('connected', () => {
         sseConnected = true;
@@ -466,6 +466,7 @@
       const onPush = (ev) => {
         let payload = {};
         try { payload = JSON.parse(ev.data || '{}'); } catch (_) {}
+        if (ev && ev.type && !payload.type) payload.type = ev.type;
         refreshFloating().finally(scheduleFloatingPoll);
         try {
           window.dispatchEvent(new CustomEvent('webuddy:sse-event', { detail: payload }));
@@ -475,12 +476,19 @@
           }
         } catch (_) {}
       };
-      es.addEventListener('run_changed', onPush);
-      es.addEventListener('group_message', onPush);
-      es.addEventListener('approval_changed', onPush);
-      es.addEventListener('issue_changed', onPush);
-      es.addEventListener('collab_changed', onPush);
-      es.addEventListener('workflow_changed', onPush);
+      [
+        'work_item_changed',
+        'candidate_changed',
+        'review_changed',
+        'preview_changed',
+        'run_changed',
+        'taste_changed',
+        'kb_changed',
+        'group_message',
+        'approval_changed',
+        'issue_changed',
+        'workflow_changed',
+      ].forEach(evtName => es.addEventListener(evtName, onPush));
       es.onerror = () => {
         sseConnected = false;
         try { es.close(); } catch (_) {}

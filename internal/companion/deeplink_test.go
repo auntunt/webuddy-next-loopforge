@@ -119,21 +119,21 @@ func TestDeepLinkReadOnlyTopicAndPairingDoNotSpawnWorktreeOrPTY(t *testing.T) {
 				"team":     map[string]any{"id": "tenant-wexam", "name": "WExam 协作组"},
 				"projects": []map[string]any{{"id": "proj-wexam", "key": "WEXAM", "name": "WExam", "runnable": true}},
 			})
-		case "GET /api/collab/topics/ct_wexam_1":
+		case "GET /api/v1/work-items/ct_wexam_1":
 			if r.Header.Get("Authorization") != "Bearer "+secretToken {
 				w.WriteHeader(http.StatusUnauthorized)
 				return
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"topic": map[string]any{"id": "ct_wexam_1", "projectId": "proj-wexam", "title": "统一试考提示"},
+				"workItem": map[string]any{"id": "ct_wexam_1", "projectId": "proj-wexam", "title": "统一试考提示"},
 			})
-		case "GET /api/collab/topics/ct_secret_other":
+		case "GET /api/v1/work-items/ct_secret_other":
 			if r.Header.Get("Authorization") != "Bearer "+secretToken {
 				w.WriteHeader(http.StatusUnauthorized)
 				return
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"topic": map[string]any{"id": "ct_secret_other", "projectId": "proj-other", "title": "未授权项目议题"},
+				"workItem": map[string]any{"id": "ct_secret_other", "projectId": "proj-other", "title": "未授权项目议题"},
 			})
 		default:
 			w.WriteHeader(http.StatusNotFound)

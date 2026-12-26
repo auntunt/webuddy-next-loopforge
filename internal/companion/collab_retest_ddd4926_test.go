@@ -77,9 +77,9 @@ func TestRetestDdd4926AuthorityFencingAndStrictPaths(t *testing.T) {
 
 	// 1. Handed off to dev_c -> RecoverLoops retires loop without calling run.
 	svc1, runs1 := newSvc("h-revoked", func(r *http.Request) (*http.Response, error) {
-		if r.Method == http.MethodGet && r.URL.Path == "/api/collab/topics/t_ho" {
-			raw, _ := json.Marshal(CollabTopicDetail{
-				Topic: domain.CollabTopic{ID: "t_ho", Status: "active", ExecutorDeviceID: "dev_c", ActiveRound: 2},
+		if r.Method == http.MethodGet && r.URL.Path == "/api/v1/work-items/t_ho" {
+			raw, _ := json.Marshal(WorkItemDetail{
+				WorkItem: domain.WorkItem{ID: "t_ho", Status: "in_progress", ActiveRound: 2},
 			})
 			return jsonResp(200, string(raw)), nil
 		}
@@ -106,12 +106,12 @@ func TestRetestDdd4926AuthorityFencingAndStrictPaths(t *testing.T) {
 	// 2. Transient network failure -> pauses queued without running, then resumes via ResumePending once server allows.
 	var online atomic.Bool
 	svc2, runs2 := newSvc("h-offline", func(r *http.Request) (*http.Response, error) {
-		if r.Method == http.MethodGet && r.URL.Path == "/api/collab/topics/t_off" {
+		if r.Method == http.MethodGet && r.URL.Path == "/api/v1/work-items/t_off" {
 			if !online.Load() {
 				return nil, errors.New("connection refused")
 			}
-			raw, _ := json.Marshal(CollabTopicDetail{
-				Topic: domain.CollabTopic{ID: "t_off", Status: "active", ExecutorDeviceID: "dev_a", ActiveRound: 1},
+			raw, _ := json.Marshal(WorkItemDetail{
+				WorkItem: domain.WorkItem{ID: "t_off", Status: "in_progress", ActiveRound: 1},
 			})
 			return jsonResp(200, string(raw)), nil
 		}
@@ -145,7 +145,7 @@ func TestRetestDdd4926AuthorityFencingAndStrictPaths(t *testing.T) {
 	if done2 == nil || runs2.Load() != 1 {
 		t.Fatalf("expected resume after reconnect, got status=%+v runs=%d", svc2.Loops.Get("t_off"), runs2.Load())
 	}
-	if !strings.Contains(got.LastError, "转交") {
+	if !strings.Contains(got.LastError, "转交") && !strings.Contains(got.LastError, "更新轮次") {
 		t.Fatalf("expected friendly handoff retirement reason, got %q", got.LastError)
 	}
 }

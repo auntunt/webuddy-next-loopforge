@@ -1,4 +1,4 @@
-import type { PendingCollabLoop, RemoteSnapshot } from './types';
+import type { PendingCollabLoop, RemoteSnapshot, WorkItem } from './types';
 
 export interface RecentFinishedLoopHint {
   topicId: string;
@@ -345,12 +345,13 @@ export function mergeRemoteSnapshotResult(
     };
   }
   const authFailed = hasPartialSectionFailure(next, 'auth');
+  const workItemsFailed = hasPartialSectionFailure(next, 'workItems');
   const issuesFailed = hasPartialSectionFailure(next, 'issues');
   const projectsFailed = hasPartialSectionFailure(next, 'projects');
   const reposFailed = hasPartialSectionFailure(next, 'repositories');
   const reviewsFailed = hasPartialSectionFailure(next, 'reviews');
   const runsFailed = hasPartialSectionFailure(next, 'runs');
-  const anyPartialFailure = authFailed || issuesFailed || projectsFailed || reposFailed || reviewsFailed || runsFailed;
+  const anyPartialFailure = authFailed || workItemsFailed || issuesFailed || projectsFailed || reposFailed || reviewsFailed || runsFailed;
 
   if (anyPartialFailure) {
     const merged: RemoteSnapshot = {
@@ -359,6 +360,7 @@ export function mergeRemoteSnapshotResult(
       user: authFailed && prevValid ? prev?.user : next.user,
       projects: projectsFailed && prevValid ? (prev?.projects || next.projects) : next.projects,
       repositories: reposFailed && prevValid ? (prev?.repositories || next.repositories) : next.repositories,
+      workItems: workItemsFailed && prevValid ? (prev?.workItems || next.workItems) : next.workItems,
       issues: issuesFailed && prevValid ? (prev?.issues || next.issues) : next.issues,
       reviews: reviewsFailed && prevValid ? (prev?.reviews || next.reviews) : next.reviews,
       runs: runsFailed && prevValid ? (prev?.runs || next.runs) : next.runs,
@@ -374,26 +376,13 @@ export function mergeRemoteSnapshotResult(
   };
 }
 
-export function remoteShowsFinishedTopics(
-  remote: RemoteSnapshot | null,
-  topicIds: string[],
-): boolean {
-  if (!remote || !Array.isArray(remote.issues) || topicIds.length === 0) return false;
-  const want = new Set(topicIds);
-  return remote.issues.some(
-    iss => Boolean(iss.collabTopicId && want.has(iss.collabTopicId))
-      && (iss.status === 'in_review' || iss.status === 'done'),
-  );
-}
-
-type TopicSyncHint = {
-  id: string;
-  status?: string;
-  activeRound?: number;
-  activeRunId?: string;
-  executorDeviceId?: string;
-  workSummary?: { state?: string } | null;
-};
+const CONFIRMED_DELIVERY_STAGES = new Set([
+  'awaiting_review',
+  'awaiting_signoff',
+  'signed_off',
+  'merged',
+  'deployed',
+]);
 
 const NON_DELIVERY_SYNC_STATES = new Set([
   'waiting_takeover',
@@ -403,53 +392,60 @@ const NON_DELIVERY_SYNC_STATES = new Set([
   'cancelled',
 ]);
 
-export function findUnconfirmedRecentFinishedTopics(
-  topicIds: string[],
+export function remoteShowsFinishedTopics(
   remote: RemoteSnapshot | null,
-  collabTopics?: Array<TopicSyncHint> | null,
+  workItemIds: string[],
+): boolean {
+  if (!remote || workItemIds.length === 0) return false;
+  const want = new Set(workItemIds);
+  const workItems = Array.isArray(remote.workItems) ? remote.workItems : [];
+  return workItems.some(
+    wi => want.has(wi.id)
+      && (wi.status === 'awaiting_review' || wi.status === 'awaiting_signoff' || wi.status === 'completed' || CONFIRMED_DELIVERY_STAGES.has(wi.deliveryStage)),
+  );
+}
+
+export function findUnconfirmedRecentFinishedTopics(
+  workItemIds: string[],
+  remote: RemoteSnapshot | null,
+  workItems?: WorkItem[] | null,
   recentFinishedRounds?: Record<string, number> | null,
 ): string[] {
-  if (!topicIds.length) return [];
-  const topicById = new Map<string, TopicSyncHint>();
-  for (const t of collabTopics || []) {
-    if (t?.id) topicById.set(t.id, t);
+  if (!workItemIds.length) return [];
+  const itemById = new Map<string, WorkItem>();
+  for (const wi of workItems || remote?.workItems || []) {
+    if (wi?.id) itemById.set(wi.id, wi);
   }
-  const issues = Array.isArray(remote?.issues) ? remote!.issues : [];
   const unconfirmed: string[] = [];
-  for (const rawTid of topicIds) {
-    const tid = String(rawTid || '').trim();
-    if (!tid) continue;
-    const ct = topicById.get(tid);
-    if (ct?.status === 'resolved' || ct?.status === 'draft') continue;
-    const wsState = String(ct?.workSummary?.state || '').trim().toLowerCase();
-    if (wsState && NON_DELIVERY_SYNC_STATES.has(wsState)) continue;
-    const finRound = Number(recentFinishedRounds?.[tid] || 0);
+  for (const rawId of workItemIds) {
+    const id = String(rawId || '').trim();
+    if (!id) continue;
+    const wi = itemById.get(id);
+    if (wi?.status === 'completed' || wi?.status === 'archived') continue;
+    const stage = String(wi?.deliveryStage || '').trim().toLowerCase();
+    if (stage && NON_DELIVERY_SYNC_STATES.has(stage)) continue;
+    const finRound = Number(recentFinishedRounds?.[id] || 0);
     if (
-      ct &&
-      !ct.activeRunId &&
-      !ct.executorDeviceId &&
-      Number(ct.activeRound || 0) <= 0 &&
+      wi &&
+      !wi.activeRunId &&
+      !wi.currentCandidateId &&
+      Number(wi.activeRound || 0) <= 0 &&
       finRound <= 0
     ) {
       continue;
     }
-    if (finRound > 0 && Number(ct?.activeRound || 0) > finRound) continue;
-    if (!remote) {
-      unconfirmed.push(tid);
+    if (finRound > 0 && Number(wi?.activeRound || 0) > finRound) continue;
+    if (!remote && !wi) {
+      unconfirmed.push(id);
       continue;
     }
-    const linkedIssue = issues.find(iss => iss.collabTopicId === tid);
-    if (linkedIssue && (linkedIssue.status === 'in_review' || linkedIssue.status === 'done')) {
+    if (wi && (wi.status === 'awaiting_review' || wi.status === 'awaiting_signoff' || CONFIRMED_DELIVERY_STAGES.has(stage))) {
       continue;
     }
-    if (
-      linkedIssue &&
-      finRound <= 0 &&
-      (linkedIssue.status === 'todo' || linkedIssue.status === 'blocked' || linkedIssue.status === 'cancelled')
-    ) {
+    if (wi && finRound <= 0 && wi.status === 'open') {
       continue;
     }
-    unconfirmed.push(tid);
+    unconfirmed.push(id);
   }
   return unconfirmed;
 }

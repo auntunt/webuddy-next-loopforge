@@ -67,7 +67,7 @@ func TestRetest5e39b888GuardedLoopCancelPreventsStaleAndCrossRoundCancel(t *test
 		GuardToken    string `json:"guardToken"`
 	}
 	fetchLoops := func() []listedLoop {
-		resp, err := http.Get(ts.URL + "/api/collab/loops")
+		resp, err := http.Get(ts.URL + "/api/v1/loops")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -83,7 +83,7 @@ func TestRetest5e39b888GuardedLoopCancelPreventsStaleAndCrossRoundCancel(t *test
 	}
 	postCancel := func(payload map[string]any) (int, map[string]any) {
 		raw, _ := json.Marshal(payload)
-		resp, err := http.Post(ts.URL+"/api/collab/topics/"+s.TopicID+"/loop/cancel", "application/json", bytes.NewReader(raw))
+		resp, err := http.Post(ts.URL+"/api/v1/work-items/"+s.TopicID+"/loop/cancel", "application/json", bytes.NewReader(raw))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -95,9 +95,9 @@ func TestRetest5e39b888GuardedLoopCancelPreventsStaleAndCrossRoundCancel(t *test
 
 	first := fetchLoops()
 	if len(first) != 1 || first[0].TopicTitle != "导出客户订单" || first[0].ProjectName != "intel-system" || first[0].GuardToken == "" || first[0].StateVersion <= 0 {
-		t.Fatalf("expected title/project/guard in /api/collab/loops, got %+v", first)
+		t.Fatalf("expected title/project/guard in /api/v1/loops, got %+v", first)
 	}
-	rawResp, _ := http.Get(ts.URL + "/api/collab/loops")
+	rawResp, _ := http.Get(ts.URL + "/api/v1/loops")
 	var rawMap map[string]any
 	_ = json.NewDecoder(rawResp.Body).Decode(&rawMap)
 	rawResp.Body.Close()
@@ -212,10 +212,12 @@ func TestRetest5e39b888ConcurrentDoubleCancelEmitsSingleCancel(t *testing.T) {
 		return "waiting_human: 需要确认吗？", nil
 	}
 	l.svc.API().http.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		if strings.HasSuffix(r.URL.Path, "/loop-events") && r.Body != nil {
+		if strings.HasSuffix(r.URL.Path, "/entries") && r.Body != nil {
+			var entry struct {
+				MetaJSON string `json:"metaJson"`
+			}
 			var m map[string]any
-			_ = json.NewDecoder(r.Body).Decode(&m)
-			if m["status"] == "cancelled" {
+			if json.NewDecoder(r.Body).Decode(&entry) == nil && entry.MetaJSON != "" && json.Unmarshal([]byte(entry.MetaJSON), &m) == nil && m["status"] == "cancelled" {
 				cancelEvents.Add(1)
 			}
 		}
@@ -243,7 +245,7 @@ func TestRetest5e39b888ConcurrentDoubleCancelEmitsSingleCancel(t *testing.T) {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			resp, err := http.Post(ts.URL+"/api/collab/topics/"+s.TopicID+"/loop/cancel", "application/json", bytes.NewReader(payload))
+			resp, err := http.Post(ts.URL+"/api/v1/work-items/"+s.TopicID+"/loop/cancel", "application/json", bytes.NewReader(payload))
 			if err != nil {
 				t.Error(err)
 				return
@@ -287,8 +289,8 @@ func TestRetest5e39b888ApplyRemoteCommandRejectsCancelledWithSentinel(t *testing
 		return "waiting_human: 需要确认吗？", nil
 	}
 	l.svc.API().http.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/api/collab/topics/") {
-			return jsonResp(200, `{"topic":{"id":"`+s.TopicID+`","slug":"demo","projectId":"project","title":"导出任务","status":"active"}}`), nil
+		if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/api/v1/work-items/") {
+			return jsonResp(200, `{"workItem":{"id":"`+s.TopicID+`","key":"demo","projectId":"project","title":"导出任务","status":"active"}}`), nil
 		}
 		return jsonResp(200, `{"ok":true}`), nil
 	})

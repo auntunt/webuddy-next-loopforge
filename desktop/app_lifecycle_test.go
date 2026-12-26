@@ -315,7 +315,7 @@ fi
 	}
 
 	var startResp loopStateResp
-	reqJSON("POST", bridgeURL+"/api/collab/topics/demo-wh/loop/start", map[string]any{
+	reqJSON("POST", bridgeURL+"/api/v1/work-items/demo-wh/loop/start", map[string]any{
 		"workspacePath": work,
 		"requestId":     "start-1",
 		"tool":          "codex",
@@ -327,7 +327,7 @@ fi
 	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
 		var st loopStateResp
-		reqJSON("GET", bridgeURL+"/api/collab/topics/demo-wh/loop", nil, &st)
+		reqJSON("GET", bridgeURL+"/api/v1/work-items/demo-wh/loop", nil, &st)
 		var hl healthResp
 		reqJSON("GET", bridgeURL+"/api/health", nil, &hl)
 		if st.Loop.Status == "waiting_human" && hl.PendingSyncCount == 0 {
@@ -363,11 +363,11 @@ fi
 	if err := os.WriteFile(filepath.Join(h, "answer"), []byte("yes"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	reqJSON("POST", bridgeURL+"/api/collab/topics/demo-wh/loop/continue", map[string]any{
+	reqJSON("POST", bridgeURL+"/api/v1/work-items/demo-wh/loop/continue", map[string]any{
 		"requestId": "reply-1",
 		"feedback":  "请保留表头。",
 	}, nil)
-	reqJSON("POST", bridgeURL+"/api/collab/topics/demo-wh/loop/continue", map[string]any{
+	reqJSON("POST", bridgeURL+"/api/v1/work-items/demo-wh/loop/continue", map[string]any{
 		"requestId": "reply-1",
 		"feedback":  "请保留表头。",
 	}, nil)
@@ -375,14 +375,14 @@ fi
 	deadline = time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
 		var st loopStateResp
-		reqJSON("GET", bridgeURL+"/api/collab/topics/demo-wh/loop", nil, &st)
+		reqJSON("GET", bridgeURL+"/api/v1/work-items/demo-wh/loop", nil, &st)
 		if st.Loop.Status == "done" {
 			break
 		}
 		time.Sleep(150 * time.Millisecond)
 	}
 	var finalSt loopStateResp
-	reqJSON("GET", bridgeURL+"/api/collab/topics/demo-wh/loop", nil, &finalSt)
+	reqJSON("GET", bridgeURL+"/api/v1/work-items/demo-wh/loop", nil, &finalSt)
 	if finalSt.Loop.Status != "done" {
 		t.Fatalf("expected done, got %+v", finalSt.Loop)
 	}
@@ -550,7 +550,7 @@ fi
 		t.Fatal("app1 should own daemon")
 	}
 	url := app1.GetBridgeURL()
-	reqJSON("POST", url+"/api/collab/topics/reopen-stop/loop/start", map[string]any{
+	reqJSON("POST", url+"/api/v1/work-items/reopen-stop/loop/start", map[string]any{
 		"workspacePath": work, "requestId": "go-1", "tool": "codex", "goalPrompt": "请生成 result.csv", "verifyCmd": "test -s result.csv", "maxAttempts": 1,
 	})
 	deadline := time.Now().Add(15 * time.Second)
@@ -602,7 +602,7 @@ fi
 	if err := os.WriteFile(filepath.Join(h, "answer"), []byte("yes"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	reqJSON("POST", url2+"/api/collab/topics/reopen-stop/loop/continue", map[string]any{"requestId": "ans-1", "feedback": "保留表头"})
+	reqJSON("POST", url2+"/api/v1/work-items/reopen-stop/loop/continue", map[string]any{"requestId": "ans-1", "feedback": "保留表头"})
 	deadline = time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
 		st := app3.GetBridgeStatus()

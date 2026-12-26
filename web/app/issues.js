@@ -205,7 +205,7 @@ function bindCollabIssuesLiveSync(){
   collabIssuesSSEBound=true;
   window.addEventListener('webuddy:sse-event',ev=>{
     const type=ev?.detail?.type||'';
-    if(type!=='collab_changed'&&type!=='issue_changed')return;
+    if(type!=='work_item_changed'&&type!=='candidate_changed'&&type!=='issue_changed'&&type!=='collab_changed')return;
     const issuesActive=$('#issuesView')?.classList.contains('active');
     if(!issuesActive&&!state.drawerOpen)return;
     if(collabIssuesSSEDebounce)clearTimeout(collabIssuesSSEDebounce);

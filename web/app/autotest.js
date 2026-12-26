@@ -498,14 +498,18 @@
         })
         .join('');
 
+      const safeHref = u => {
+        const s = String(u || '').trim();
+        return /^(https?:\/\/|\/(?!\/))/i.test(s) ? esc(s) : '#';
+      };
       const shots = (latestRun.stepResults || []).filter(s => s.screenshotUrl);
       const shotsHtml =
         shots.length > 0
           ? `<div class="wb-at-shots">
               ${shots
                 .map(
-                  s => `<a class="wb-at-shot" href="${esc(s.screenshotUrl)}" target="_blank" rel="noopener">
-                    <img src="${esc(s.screenshotUrl)}" alt="${esc(s.name)}" loading="lazy"/>
+                  s => `<a class="wb-at-shot" href="${safeHref(s.screenshotUrl)}" target="_blank" rel="noopener">
+                    <img src="${safeHref(s.screenshotUrl)}" alt="${esc(s.name)}" loading="lazy"/>
                     <span>#${s.stepIndex} ${esc(s.name)}</span>
                   </a>`
                 )
@@ -575,7 +579,7 @@
             </div>
           </h3>
           <div style="font-size:12.5px;color:var(--muted);line-height:1.65;margin-bottom:12px;">
-            <div>${ic('crosshair', 12)} <strong>目标站点</strong>：<a href="${esc(tc.baseUrl)}" target="_blank" rel="noopener">${esc(tc.baseUrl)}</a>
+            <div>${ic('crosshair', 12)} <strong>目标站点</strong>：<a href="${/^(https?:\/\/|\/(?!\/))/i.test(String(tc.baseUrl || '').trim()) ? esc(tc.baseUrl) : '#'}" target="_blank" rel="noopener">${esc(tc.baseUrl)}</a>
               ${tc.preconditionUrl ? ` · ${ic('key-round', 12)} <strong>前置状态直接注入</strong>：<code class="wb-at-mono">${esc(tc.preconditionUrl)}</code>` : ''}
             </div>
             <div>${ic('clipboard-check', 12)} <strong>产技测验收契约</strong>：${esc(tc.naturalRequirement)}</div>

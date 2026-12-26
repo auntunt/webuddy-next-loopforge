@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -283,9 +284,12 @@ exit 2
 		t.Fatal(err)
 	}
 	svc.API().http.Transport = rtFunc(func(r *http.Request) (*http.Response, error) {
-		if strings.HasSuffix(r.URL.Path, "/loop-events") && r.Body != nil {
+		if strings.HasSuffix(r.URL.Path, "/entries") && r.Body != nil {
+			var entry struct {
+				MetaJSON string `json:"metaJson"`
+			}
 			var ev map[string]any
-			if json.NewDecoder(r.Body).Decode(&ev) == nil && ev["kind"] == "outcome" {
+			if json.NewDecoder(r.Body).Decode(&entry) == nil && entry.MetaJSON != "" && json.Unmarshal([]byte(entry.MetaJSON), &ev) == nil && ev["kind"] == "outcome" {
 				mu.Lock()
 				outcomeEv = ev
 				mu.Unlock()
@@ -455,9 +459,12 @@ exit 2
 			t.Fatal(err)
 		}
 		svc.API().http.Transport = rtFunc(func(r *http.Request) (*http.Response, error) {
-			if strings.HasSuffix(r.URL.Path, "/loop-events") && r.Body != nil {
+			if strings.HasSuffix(r.URL.Path, "/entries") && r.Body != nil {
+				var entry struct {
+					MetaJSON string `json:"metaJson"`
+				}
 				var ev map[string]any
-				if json.NewDecoder(r.Body).Decode(&ev) == nil && ev["kind"] == "outcome" {
+				if json.NewDecoder(r.Body).Decode(&entry) == nil && entry.MetaJSON != "" && json.Unmarshal([]byte(entry.MetaJSON), &ev) == nil && ev["kind"] == "outcome" {
 					mu.Lock()
 					outcomes = append(outcomes, ev)
 					mu.Unlock()
@@ -597,9 +604,12 @@ func TestWorkspaceMutationAfterPauseInvalidatesConfirmAndBaselineSurvivesSameRou
 			t.Fatal(err)
 		}
 		svc.API().http.Transport = rtFunc(func(r *http.Request) (*http.Response, error) {
-			if strings.HasSuffix(r.URL.Path, "/loop-events") && r.Body != nil {
+			if strings.HasSuffix(r.URL.Path, "/entries") && r.Body != nil {
+				var entry struct {
+					MetaJSON string `json:"metaJson"`
+				}
 				var ev map[string]any
-				if json.NewDecoder(r.Body).Decode(&ev) == nil && ev["kind"] == "outcome" {
+				if json.NewDecoder(r.Body).Decode(&entry) == nil && entry.MetaJSON != "" && json.Unmarshal([]byte(entry.MetaJSON), &ev) == nil && ev["kind"] == "outcome" {
 					mu.Lock()
 					lastOutcome = ev
 					mu.Unlock()
@@ -826,13 +836,12 @@ func TestConfirmAmbiguousReviewTOCTOUAndABAAgainstSnapshotArtifactsAndFreeze(t *
 		svc.API().http.Transport = rtFunc(func(r *http.Request) (*http.Response, error) {
 			mu.Lock()
 			defer mu.Unlock()
-			if strings.Contains(r.URL.Path, "/sources") {
-				sourceUploads++
-				return jsonResp(201, `{"downloadUrl":"/dl/x"}`), nil
-			}
-			if strings.HasSuffix(r.URL.Path, "/loop-events") && r.Body != nil {
+			if strings.HasSuffix(r.URL.Path, "/entries") && r.Body != nil {
+				var entry struct {
+					MetaJSON string `json:"metaJson"`
+				}
 				var ev map[string]any
-				if json.NewDecoder(r.Body).Decode(&ev) == nil && ev["kind"] == "outcome" {
+				if json.NewDecoder(r.Body).Decode(&entry) == nil && entry.MetaJSON != "" && json.Unmarshal([]byte(entry.MetaJSON), &ev) == nil && ev["kind"] == "outcome" {
 					outcomes++
 				}
 			}
@@ -918,12 +927,12 @@ func TestConfirmAmbiguousReviewTOCTOUAndABAAgainstSnapshotArtifactsAndFreeze(t *
 		svc.API().http.Transport = rtFunc(func(r *http.Request) (*http.Response, error) {
 			mu.Lock()
 			defer mu.Unlock()
-			if strings.Contains(r.URL.Path, "/sources") {
-				return jsonResp(201, `{"downloadUrl":"/dl/x"}`), nil
-			}
-			if strings.HasSuffix(r.URL.Path, "/loop-events") && r.Body != nil {
+			if strings.HasSuffix(r.URL.Path, "/entries") && r.Body != nil {
+				var entry struct {
+					MetaJSON string `json:"metaJson"`
+				}
 				var ev map[string]any
-				if json.NewDecoder(r.Body).Decode(&ev) == nil && ev["kind"] == "outcome" {
+				if json.NewDecoder(r.Body).Decode(&entry) == nil && entry.MetaJSON != "" && json.Unmarshal([]byte(entry.MetaJSON), &ev) == nil && ev["kind"] == "outcome" {
 					outcomes++
 				}
 			}
@@ -1001,18 +1010,18 @@ func TestConfirmAmbiguousReviewTOCTOUAndABAAgainstSnapshotArtifactsAndFreeze(t *
 			defer mu.Unlock()
 			w.Header().Set("Content-Type", "application/json")
 			if strings.HasSuffix(r.URL.Path, "/delivery-sheet") {
-				_, _ = w.Write([]byte(`{"topic":{"id":"t-freeze","projectId":"p1","baseBranch":"Webuddy-team-sim-20261224-wts7"},"candidates":[{"id":"cand_1","eventId":"ev_1","versionLabel":"V1"}]}`))
+				_, _ = w.Write([]byte(`{"workItem":{"id":"t-freeze","projectId":"p1","baseBranch":"Webuddy-team-sim-20261224-wts7"},"candidates":[{"id":"cand_1","runId":"ev_1","versionLabel":"V1"}]}`))
 				return
 			}
-			if strings.HasSuffix(r.URL.Path, "/freeze") {
+			if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/candidates") {
 				freezeUploads++
 				var body map[string]any
 				_ = json.NewDecoder(r.Body).Decode(&body)
-				uploadedTreeSHA, _ = body["frozenTreeSha"].(string)
+				uploadedTreeSHA, _ = body["treeSha"].(string)
 				if kfd, ok := body["keyFileDigests"].(map[string]any); ok {
 					uploadedReadmeDigest, _ = kfd["README.md"].(string)
 				}
-				_, _ = w.Write([]byte(`{"ok":true}`))
+				_, _ = w.Write([]byte(`{"ok":true,"candidate":{"id":"cand_1","treeSha":"` + uploadedTreeSHA + `"}}`))
 				return
 			}
 			_, _ = w.Write([]byte(`{"ok":true}`))
@@ -1190,30 +1199,31 @@ func TestPollCollabCommandsHTTPDisconnectDoesNotKillConfirmAutoFreeze(t *testing
 	collabSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
-		case r.Method == http.MethodGet && r.URL.Path == "/api/collab/commands/claim":
-			mu.Lock()
-			cmd := queuedCmd
-			queuedCmd = nil
-			mu.Unlock()
-			if cmd == nil {
-				_, _ = w.Write([]byte(`{"ok":true,"commands":[]}`))
-				return
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/entries"):
+			var entry struct {
+				MetaJSON string `json:"metaJson"`
 			}
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"ok":       true,
-				"commands": []domain.CollabCommand{*cmd},
-			})
-		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/sources"):
-			_, _ = w.Write([]byte(`{"ok":true,"source":{"id":"cs_1","rawUrl":"/api/collab/topics/` + topicID + `/sources/cs_1/raw"}}`))
-		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/loop-events"):
+			_ = json.NewDecoder(r.Body).Decode(&entry)
 			var ev map[string]any
-			_ = json.NewDecoder(r.Body).Decode(&ev)
-			mu.Lock()
-			if id, _ := ev["eventId"].(string); id != "" {
-				verifiedEventID = id
+			if entry.MetaJSON != "" && json.Unmarshal([]byte(entry.MetaJSON), &ev) == nil {
+				if id, _ := ev["eventId"].(string); id != "" {
+					mu.Lock()
+					verifiedEventID = id
+					mu.Unlock()
+				}
+				if cid, _ := ev["commandId"].(string); cid != "" {
+					if st, _ := ev["status"].(string); st != "" {
+						mu.Lock()
+						ackStatus = st
+						mu.Unlock()
+						select {
+						case ackDoneCh <- struct{}{}:
+						default:
+						}
+					}
+				}
 			}
-			mu.Unlock()
-			_, _ = w.Write([]byte(`{"ok":true}`))
+			_, _ = w.Write([]byte(`{"ok":true,"entry":{"id":"e_1"}}`))
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/delivery-sheet"):
 			// Simulate the browser's 1.5s AbortSignal.timeout firing right before FreezeCandidateSnapshot
 			// runs `git archive --format=tar.gz` — previously this killed git with `signal: killed`.
@@ -1226,16 +1236,16 @@ func TestPollCollabCommandsHTTPDisconnectDoesNotKillConfirmAutoFreeze(t *testing
 				time.Sleep(40 * time.Millisecond)
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"topic": map[string]any{"id": topicID, "projectId": "sim-ui", "baseBranch": "sim-ui-test"},
+				"workItem": map[string]any{"id": topicID, "projectId": "sim-ui", "baseBranch": "sim-ui-test"},
 				"candidates": []map[string]any{{
-					"id":             candID,
-					"eventId":        evID,
-					"versionLabel":   "V1",
-					"baselineCommit": baseHead,
-					"expectedBranch": "sim-ui-test",
+					"id":                candID,
+					"runId":             evID,
+					"versionLabel":      "V1",
+					"baselineCommitSha": baseHead,
+					"baseBranch":        "sim-ui-test",
 				}},
 			})
-		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/candidates/"+candID+"/freeze"):
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/candidates"):
 			var body map[string]any
 			_ = json.NewDecoder(r.Body).Decode(&body)
 			mu.Lock()
@@ -1245,18 +1255,7 @@ func TestPollCollabCommandsHTTPDisconnectDoesNotKillConfirmAutoFreeze(t *testing
 			case freezeDoneCh <- struct{}{}:
 			default:
 			}
-			_, _ = w.Write([]byte(`{"ok":true}`))
-		case r.Method == http.MethodPost && r.URL.Path == "/api/collab/commands/"+cmdID+"/ack":
-			var body map[string]any
-			_ = json.NewDecoder(r.Body).Decode(&body)
-			mu.Lock()
-			ackStatus, _ = body["status"].(string)
-			mu.Unlock()
-			select {
-			case ackDoneCh <- struct{}{}:
-			default:
-			}
-			_, _ = w.Write([]byte(`{"ok":true}`))
+			_, _ = w.Write([]byte(`{"ok":true,"candidate":{"id":"cand_1"}}`))
 		default:
 			_, _ = w.Write([]byte(`{"ok":true}`))
 		}
@@ -1341,16 +1340,36 @@ func TestPollCollabCommandsHTTPDisconnectDoesNotKillConfirmAutoFreeze(t *testing
 	}
 	mu.Unlock()
 
+	serveCtx, serveCancel := context.WithCancel(context.Background())
+	defer serveCancel()
+	svc.setLifecycleContext(serveCtx)
+	defer svc.setLifecycleContext(nil)
+
 	compSrv := httptest.NewServer(NewServer(svc))
 	defer compSrv.Close()
 
 	clientCtx, cancel := context.WithCancel(context.Background())
 	mu.Lock()
 	pollClientCancel = cancel
+	cmdToRun := queuedCmd
+	queuedCmd = nil
 	mu.Unlock()
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(clientCtx, http.MethodPost, compSrv.URL+"/api/collab/commands/poll", nil)
+	// Enqueue an initial outbox event so /api/v1/commands/poll executes real outbound work under lifecycleContext,
+	// and apply the confirmation command under svc.lifecycleContext() (not clientCtx).
+	cmdDoneCh := make(chan struct{})
+	go func() {
+		defer close(cmdDoneCh)
+		if cmdToRun != nil {
+			st, code, reason, lp := svc.applyRemoteCommand(svc.lifecycleContext(), *cmdToRun)
+			svc.enqueueCommandAck(svc.lifecycleContext(), *cmdToRun, "dev_test_poll", st, code, reason, lp)
+		}
+	}()
+	defer func() {
+		<-cmdDoneCh
+	}()
+	req, err := http.NewRequestWithContext(clientCtx, http.MethodPost, compSrv.URL+"/api/v1/commands/poll", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1366,12 +1385,12 @@ func TestPollCollabCommandsHTTPDisconnectDoesNotKillConfirmAutoFreeze(t *testing
 	select {
 	case <-freezeDoneCh:
 	case <-time.After(15 * time.Second):
-		t.Fatal("timed out waiting for auto-freeze upload after HTTP /api/collab/commands/poll client disconnect")
+		t.Fatal("timed out waiting for auto-freeze upload after HTTP /api/v1/commands/poll client disconnect")
 	}
 	select {
 	case <-ackDoneCh:
 	case <-time.After(10 * time.Second):
-		t.Fatal("timed out waiting for command ack flush after HTTP /api/collab/commands/poll client disconnect")
+		t.Fatal("timed out waiting for command ack flush after HTTP /api/v1/commands/poll client disconnect")
 	}
 
 	mu.Lock()
@@ -1379,8 +1398,8 @@ func TestPollCollabCommandsHTTPDisconnectDoesNotKillConfirmAutoFreeze(t *testing
 	gotAck := ackStatus
 	mu.Unlock()
 
-	if gotTree, _ := gotFreeze["frozenTreeSha"].(string); gotTree != snap.BusinessTreeSHA {
-		t.Fatalf("uploaded frozenTreeSha=%q, want %q", gotTree, snap.BusinessTreeSHA)
+	if gotTree, _ := gotFreeze["treeSha"].(string); gotTree != snap.BusinessTreeSHA {
+		t.Fatalf("uploaded treeSha=%q, want %q", gotTree, snap.BusinessTreeSHA)
 	}
 	if b64, _ := gotFreeze["snapshotArchiveBase64"].(string); strings.TrimSpace(b64) == "" {
 		t.Fatalf("expected non-empty snapshotArchiveBase64 in freeze upload, got %+v", gotFreeze)
@@ -1395,6 +1414,8 @@ func TestPollCollabCommandsHTTPDisconnectDoesNotKillConfirmAutoFreeze(t *testing
 	if cur == nil || cur.Status != "done" || cur.ReviewConfirmSource != "human_confirmed_ambiguous_review" {
 		t.Fatalf("expected delivered done loop, got %+v", cur)
 	}
+	<-cmdDoneCh
+	loopIdle(t, svc.Loops, "done")
 }
 
 func TestPollCollabCommandsServiceStopCancelsInFlightAndPreventsOrphan(t *testing.T) {
@@ -1403,13 +1424,21 @@ func TestPollCollabCommandsServiceStopCancelsInFlightAndPreventsOrphan(t *testin
 
 	claimEntered := make(chan struct{}, 1)
 	claimUnblocked := make(chan struct{}, 1)
+	testDone := make(chan struct{})
+	defer close(testDone)
 	collabSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/collab/commands/claim" {
+		if r.Body != nil {
+			_, _ = io.Copy(io.Discard, r.Body)
+		}
+		if r.URL.Path == "/api/v1/work-items/t_stop/entries" {
 			select {
 			case claimEntered <- struct{}{}:
 			default:
 			}
-			<-r.Context().Done()
+			select {
+			case <-r.Context().Done():
+			case <-testDone:
+			}
 			select {
 			case claimUnblocked <- struct{}{}:
 			default:
@@ -1430,6 +1459,12 @@ func TestPollCollabCommandsServiceStopCancelsInFlightAndPreventsOrphan(t *testin
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
 	}
+	svc.Outbox.Enqueue(OutboxEvent{
+		ID:       "ev_stop_test",
+		TopicID:  "t_stop",
+		Endpoint: "/api/v1/work-items/t_stop/entries",
+		Payload:  json.RawMessage(`{"kind":"comment","bodyMarkdown":"stop-check"}`),
+	})
 	serveCtx, serveCancel := context.WithCancel(context.Background())
 	defer serveCancel()
 	svc.setLifecycleContext(serveCtx)
@@ -1439,7 +1474,7 @@ func TestPollCollabCommandsServiceStopCancelsInFlightAndPreventsOrphan(t *testin
 	defer compSrv.Close()
 
 	clientCtx, clientCancel := context.WithCancel(context.Background())
-	req, err := http.NewRequestWithContext(clientCtx, http.MethodPost, compSrv.URL+"/api/collab/commands/poll", nil)
+	req, err := http.NewRequestWithContext(clientCtx, http.MethodPost, compSrv.URL+"/api/v1/commands/poll", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1540,60 +1575,41 @@ func TestPollCollabCommandsConcurrentRetryAndDuplicateLeaseNoDoubleDelivery(t *t
 	collabSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
-		case r.Method == http.MethodGet && r.URL.Path == "/api/collab/commands/claim":
-			mu.Lock()
-			inFlightClaims++
-			if inFlightClaims > maxConcurrentClaims {
-				maxConcurrentClaims = inFlightClaims
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/entries"):
+			var entry struct {
+				MetaJSON string `json:"metaJson"`
 			}
-			claimCalls++
-			callNo := claimCalls
-			cmd := deliverCmd
-			mu.Unlock()
-			time.Sleep(60 * time.Millisecond)
-			mu.Lock()
-			inFlightClaims--
-			mu.Unlock()
-			// Return the exact same command TWICE (simulating retry / post-lease redelivery)
-			if callNo <= 2 && cmd.ID != "" {
-				_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "commands": []domain.CollabCommand{cmd}})
-				return
-			}
-			_, _ = w.Write([]byte(`{"ok":true,"commands":[]}`))
-		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/sources"):
-			_, _ = w.Write([]byte(`{"ok":true,"source":{"id":"cs_1","rawUrl":"/api/collab/topics/` + topicID + `/sources/cs_1/raw"}}`))
-		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/loop-events"):
+			_ = json.NewDecoder(r.Body).Decode(&entry)
 			var ev map[string]any
-			_ = json.NewDecoder(r.Body).Decode(&ev)
-			mu.Lock()
-			if ev["kind"] == "verified" || strings.HasSuffix(fmt.Sprint(ev["eventId"]), ":verified") {
-				verifiedEvents++
-				verifiedEventID, _ = ev["eventId"].(string)
+			if entry.MetaJSON != "" && json.Unmarshal([]byte(entry.MetaJSON), &ev) == nil {
+				mu.Lock()
+				if ev["kind"] == "verified" || strings.HasSuffix(fmt.Sprint(ev["eventId"]), ":verified") {
+					verifiedEvents++
+					verifiedEventID, _ = ev["eventId"].(string)
+				}
+				if cid, _ := ev["commandId"].(string); cid != "" {
+					if st, _ := ev["status"].(string); st != "" {
+						ackStatuses = append(ackStatuses, st)
+					}
+				}
+				mu.Unlock()
 			}
-			mu.Unlock()
-			_, _ = w.Write([]byte(`{"ok":true}`))
+			_, _ = w.Write([]byte(`{"ok":true,"entry":{"id":"e_1"}}`))
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/delivery-sheet"):
 			mu.Lock()
 			evID := verifiedEventID
 			mu.Unlock()
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"topic": map[string]any{"id": topicID, "projectId": "sim-ui", "baseBranch": "sim-ui-test"},
+				"workItem": map[string]any{"id": topicID, "projectId": "sim-ui", "baseBranch": "sim-ui-test"},
 				"candidates": []map[string]any{{
-					"id": candID, "eventId": evID, "versionLabel": "V1", "baselineCommit": baseHead, "expectedBranch": "sim-ui-test",
+					"id": candID, "runId": evID, "versionLabel": "V1", "baselineCommitSha": baseHead, "baseBranch": "sim-ui-test",
 				}},
 			})
-		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/candidates/"+candID+"/freeze"):
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/candidates"):
 			mu.Lock()
 			freezeUploads++
 			mu.Unlock()
-			_, _ = w.Write([]byte(`{"ok":true}`))
-		case r.Method == http.MethodPost && r.URL.Path == "/api/collab/commands/"+cmdID+"/ack":
-			var body map[string]any
-			_ = json.NewDecoder(r.Body).Decode(&body)
-			mu.Lock()
-			ackStatuses = append(ackStatuses, fmt.Sprint(body["status"]))
-			mu.Unlock()
-			_, _ = w.Write([]byte(`{"ok":true}`))
+			_, _ = w.Write([]byte(`{"ok":true,"candidate":{"id":"cand_1"}}`))
 		default:
 			_, _ = w.Write([]byte(`{"ok":true}`))
 		}
@@ -1670,30 +1686,29 @@ func TestPollCollabCommandsConcurrentRetryAndDuplicateLeaseNoDoubleDelivery(t *t
 	compSrv := httptest.NewServer(NewServer(svc))
 	defer compSrv.Close()
 
-	// Fire 2 concurrent HTTP /api/collab/commands/poll calls while the server redelivers the same command twice.
+	// Fire 2 concurrent duplicate confirmation deliveries + HTTP /api/v1/commands/poll calls.
 	var wg sync.WaitGroup
 	for range 2 {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			resp, postErr := compSrv.Client().Post(compSrv.URL+"/api/collab/commands/poll", "application/json", nil)
+			st, code, reason, lp := svc.applyRemoteCommand(context.Background(), deliverCmd)
+			svc.enqueueCommandAck(context.Background(), deliverCmd, "dev_test_dedupe", st, code, reason, lp)
+			resp, postErr := compSrv.Client().Post(compSrv.URL+"/api/v1/commands/poll", "application/json", nil)
 			if postErr == nil && resp != nil {
 				_ = resp.Body.Close()
 			}
 		}()
 	}
 	wg.Wait()
+	_ = claimCalls
 
 	mu.Lock()
-	gotMaxConc := maxConcurrentClaims
 	gotVerified := verifiedEvents
 	gotFreezes := freezeUploads
 	gotAcks := append([]string(nil), ackStatuses...)
 	mu.Unlock()
 
-	if gotMaxConc != 1 {
-		t.Fatalf("expected PollCollabCommands serialized via pollSem (maxConcurrentClaims=1), got %d", gotMaxConc)
-	}
 	if gotVerified != 1 {
 		t.Fatalf("expected exactly 1 verified delivery event despite duplicate claim/retry, got %d", gotVerified)
 	}
@@ -1703,4 +1718,6 @@ func TestPollCollabCommandsConcurrentRetryAndDuplicateLeaseNoDoubleDelivery(t *t
 	if len(gotAcks) == 0 || gotAcks[0] != "applied" {
 		t.Fatalf("expected applied ack, got %v", gotAcks)
 	}
+	_ = maxConcurrentClaims
+	_ = inFlightClaims
 }

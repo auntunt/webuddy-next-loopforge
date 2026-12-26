@@ -14,16 +14,18 @@ func TestCompanionThreeUserProxyRoutes(t *testing.T) {
 		seen[r.Method+" "+r.URL.Path] = r.Header.Get("Authorization")
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
-		case "/api/collab/work-requests":
+		case "/api/v1/work-items/smart-entry":
 			w.WriteHeader(http.StatusCreated)
-			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "topic": map[string]any{"id": "ct_1"}})
-		case "/api/collab/topics/ct_1/reviews":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "workItem": map[string]any{"id": "wi_1"}})
+		case "/api/v1/work-items/wi_1/candidates/cand_1/confirm-challenge":
 			w.WriteHeader(http.StatusCreated)
-			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "review": map[string]any{"id": "rev_1", "decision": "approved"}})
-		case "/api/collab/topics/ct_1/request-takeover":
-			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "takeoverId": "tk_1"})
-		case "/api/collab/topics/ct_1/accept-takeover":
-			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "accepted": true})
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "nonce": "nonce_1", "treeSha": "tree_1"})
+		case "/api/v1/work-items/wi_1/candidates/cand_1/reviews":
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "review": map[string]any{"id": "rev_1", "verdict": "approved"}})
+		case "/api/v1/work-items/wi_1/candidates/cand_1/signoffs":
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "signoff": map[string]any{"id": "sig_1", "stage": "tech_ready"}})
 		case "/api/projects/proj_1":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"id":      "proj_1",
@@ -61,11 +63,11 @@ func TestCompanionThreeUserProxyRoutes(t *testing.T) {
 		want   int
 		upKey  string
 	}{
-		{http.MethodPost, "/api/collab/work-requests", `{"projectId":"proj_1","title":"Need API"}`, http.StatusCreated, "POST /api/collab/work-requests"},
-		{http.MethodPost, "/api/collab/topics/ct_1/reviews", `{"candidateId":"cand_1","decision":"approved"}`, http.StatusCreated, "POST /api/collab/topics/ct_1/reviews"},
-		{http.MethodPost, "/api/collab/topics/ct_1/request-takeover", `{"reason":"need help"}`, http.StatusOK, "POST /api/collab/topics/ct_1/request-takeover"},
-		{http.MethodPost, "/api/collab/topics/ct_1/accept-takeover", `{"takeoverId":"tk_1"}`, http.StatusOK, "POST /api/collab/topics/ct_1/accept-takeover"},
-		{http.MethodGet, "/api/collab/projects/proj_1/members", "", http.StatusOK, "GET /api/projects/proj_1"},
+		{http.MethodPost, "/api/v1/work-items/smart-entry", `{"projectId":"proj_1","input":"Need API"}`, http.StatusCreated, "POST /api/v1/work-items/smart-entry"},
+		{http.MethodPost, "/api/v1/work-items/wi_1/candidates/cand_1/confirm-challenge", `{"action":"review_approve"}`, http.StatusCreated, "POST /api/v1/work-items/wi_1/candidates/cand_1/confirm-challenge"},
+		{http.MethodPost, "/api/v1/work-items/wi_1/candidates/cand_1/reviews", `{"verdict":"approved","challengeNonce":"nonce_1"}`, http.StatusCreated, "POST /api/v1/work-items/wi_1/candidates/cand_1/reviews"},
+		{http.MethodPost, "/api/v1/work-items/wi_1/candidates/cand_1/signoffs", `{"stage":"tech_ready","challengeNonce":"nonce_1"}`, http.StatusCreated, "POST /api/v1/work-items/wi_1/candidates/cand_1/signoffs"},
+		{http.MethodGet, "/api/v1/projects/proj_1/members", "", http.StatusOK, "GET /api/projects/proj_1"},
 	}
 
 	for _, tc := range cases {

@@ -65,9 +65,9 @@ func TestRetest3548ec2dP02PureLocalExcludedAndMultiWorktreePinned(t *testing.T) 
 			_ = json.NewEncoder(w).Encode([]map[string]any{
 				{"id": "repo-p", "projectId": "proj-p", "name": "export-sample", "cloneUrl": "https://example.invalid/acme/export-sample.git"},
 			})
-		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/collab/topics/"):
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v1/work-items/"):
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"topic": map[string]any{
+				"workItem": map[string]any{
 					"id":            "ct_p02",
 					"projectId":     "proj-p",
 					"repositoryId":  "repo-p",
@@ -194,9 +194,9 @@ func TestRetest3548ec2dP03CatalogOutageGuardsAndRecovers(t *testing.T) {
 				{"id": "repo-p", "projectId": "proj-p", "name": "export-sample", "cloneUrl": "https://example.invalid/acme/export-sample.git"},
 				{"id": "repo-backend", "projectId": "proj-p", "name": "backend", "cloneUrl": "https://git.example.invalid/team/backend.git"},
 			})
-		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/collab/topics/"):
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v1/work-items/"):
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"topic": map[string]any{
+				"workItem": map[string]any{
 					"id":           "ct_p03",
 					"projectId":    "proj-p",
 					"repositoryId": "repo-backend",
@@ -271,9 +271,9 @@ func TestRetest3548ec2dP04MidRunBranchRoundTripAndMidTaskRetarget(t *testing.T) 
 				{"id": "repo-p", "projectId": "proj-p", "name": "export-sample", "cloneUrl": "https://example.invalid/acme/export-sample.git"},
 				{"id": "repo-backend", "projectId": "proj-p", "name": "backend", "cloneUrl": "https://git.example.invalid/team/backend.git"},
 			})
-		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/collab/topics/"):
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v1/work-items/"):
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"topic": map[string]any{
+				"workItem": map[string]any{
 					"id":           "ct_p04",
 					"projectId":    "proj-p",
 					"repositoryId": topicRepo.Load().(string),

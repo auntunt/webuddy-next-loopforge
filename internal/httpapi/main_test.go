@@ -16,6 +16,7 @@ func TestMain(m *testing.M) {
 	os.Unsetenv("AGENTFLOW_CONVERSATION_DIR")
 	tmpDir, err := os.MkdirTemp("", "webuddy-httpapi-test-*")
 	if err == nil {
+		webuddyTestFallbackDir = tmpDir
 		defaultTenantStore.path = filepath.Join(tmpDir, "tenants.json")
 		defaultGovStore.baseDir = filepath.Join(tmpDir, "gov")
 		defaultSharedKBStore.path = filepath.Join(tmpDir, "shared-kb.json")

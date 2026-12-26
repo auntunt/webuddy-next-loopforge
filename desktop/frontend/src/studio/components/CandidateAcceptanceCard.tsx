@@ -180,7 +180,7 @@ export function CandidateAcceptanceCard({
     setPreviewNotice('');
     try {
       const res = await fetch(
-        `${apiBase}/api/webuddy/preview/candidates/${encodeURIComponent(candidate.id)}/launch`,
+        `${apiBase}/api/v1/work-items/${encodeURIComponent(topic.id)}/candidates/${encodeURIComponent(candidate.id)}/preview/launch`,
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -216,7 +216,7 @@ export function CandidateAcceptanceCard({
     setPreviewError('');
     try {
       const res = await fetch(
-        `${apiBase}/api/webuddy/preview/candidates/${encodeURIComponent(candidate.id)}/reset`,
+        `${apiBase}/api/v1/work-items/${encodeURIComponent(topic.id)}/candidates/${encodeURIComponent(candidate.id)}/preview/reset`,
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -238,7 +238,7 @@ export function CandidateAcceptanceCard({
     setPreviewError('');
     try {
       await fetch(
-        `${apiBase}/api/webuddy/preview/candidates/${encodeURIComponent(candidate.id)}/stop`,
+        `${apiBase}/api/v1/work-items/${encodeURIComponent(topic.id)}/candidates/${encodeURIComponent(candidate.id)}/preview/stop`,
         { method: 'POST' },
       );
       updatePreviewOpen(false);
@@ -257,7 +257,7 @@ export function CandidateAcceptanceCard({
     setTakeoverError('');
     try {
       const res = await fetch(
-        `${apiBase}/api/collab/topics/${encodeURIComponent(topic.id)}/candidates/${encodeURIComponent(candidate.id)}/local-takeover`,
+        `${apiBase}/api/v1/work-items/${encodeURIComponent(topic.id)}/candidates/${encodeURIComponent(candidate.id)}/local-takeover`,
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -290,7 +290,7 @@ export function CandidateAcceptanceCard({
     setPrVerifyMsg('');
     try {
       const res = await fetch(
-        `${apiBase}/api/collab/topics/${encodeURIComponent(topic.id)}/candidates/${encodeURIComponent(candidate.id)}/pr-verify`,
+        `${apiBase}/api/v1/work-items/${encodeURIComponent(topic.id)}/candidates/${encodeURIComponent(candidate.id)}/pr-verify`,
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
