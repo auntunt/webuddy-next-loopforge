@@ -199,8 +199,29 @@ function TeamChat({
   const messages = useRef<HTMLDivElement>(null);
   const [error, setError] = useState('');
   const detail = s.details[topic.id];
-  const entries = [...(detail?.entries ?? [])].sort(
+  const rawEntries = [...(detail?.entries ?? [])].sort(
     (a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt),
+  );
+  const isSystemDispatchNote = (e: (typeof rawEntries)[number]) =>
+    e.kind === 'ai_session' &&
+    e.agentName === 'Webuddy Studio' &&
+    /^(已发起第\s*\d+\s*轮执行派发|本机执行器\s+.+已开始)/.test((e.bodyMarkdown || '').trim());
+  const entries = rawEntries.reduce<Array<(typeof rawEntries)[number] & { _repeatCount?: number }>>(
+    (acc, cur) => {
+      const prev = acc[acc.length - 1];
+      if (
+        prev &&
+        isSystemDispatchNote(prev) &&
+        isSystemDispatchNote(cur) &&
+        (prev.bodyMarkdown || '').trim() === (cur.bodyMarkdown || '').trim()
+      ) {
+        acc[acc.length - 1] = { ...cur, _repeatCount: (prev._repeatCount ?? 1) + 1 };
+        return acc;
+      }
+      acc.push(cur);
+      return acc;
+    },
+    [],
   );
 
   useEffect(() => {
@@ -268,38 +289,49 @@ function TeamChat({
             />
           ))}
         </article>
-        {entries.map((e) => (
-          <article key={e.id} data-wb="bubble" id={`entry-${e.id}`} tabIndex={-1}>
-            <small>
-              {displayName(e.authorName || e.agentName || '')}{' '}
-              {e.stance && <Stance stance={e.stance} />}
-            </small>
-            <p>{e.bodyMarkdown}</p>
-            {(e.stance === 'decision' || e.kind === 'acceptance_receipt') &&
-              !s.offline &&
-              !s.local[topic.id] &&
-              topic.projectId && (
-                <button
-                  type="button"
-                  data-wb="promote-entry-btn"
-                  disabled={s.busy}
-                  onClick={() =>
-                    void s.perform(async () => {
-                      const res = await api.promoteCollabTopicRule(s.base, topic.id, {
-                        sourceEntryId: e.id,
-                        scope: 'project',
-                        approve: true,
-                      });
-                      await s.refresh(topic.id);
-                      s.notify(`已沉淀并批准项目规则（v${res.item.version || 1}）`);
-                    })
-                  }
-                >
-                  沉淀为规则
-                </button>
-              )}
-          </article>
-        ))}
+        {entries.map((e) =>
+          isSystemDispatchNote(e) ? (
+            <div
+              key={e.id}
+              id={`entry-${e.id}`}
+              className="mx-auto my-1 w-fit rounded-full bg-[var(--muted)]/70 px-3 py-1 text-[11px] text-[var(--muted-foreground)]"
+            >
+              {(e.bodyMarkdown || '').trim()}
+              {e._repeatCount && e._repeatCount > 1 ? ` ×${e._repeatCount}` : ''}
+            </div>
+          ) : (
+            <article key={e.id} data-wb="bubble" id={`entry-${e.id}`} tabIndex={-1}>
+              <small>
+                {displayName(e.authorName || e.agentName || '')}{' '}
+                {e.stance && <Stance stance={e.stance} />}
+              </small>
+              <p>{e.bodyMarkdown}</p>
+              {(e.stance === 'decision' || e.kind === 'acceptance_receipt') &&
+                !s.offline &&
+                !s.local[topic.id] &&
+                topic.projectId && (
+                  <button
+                    type="button"
+                    data-wb="promote-entry-btn"
+                    disabled={s.busy}
+                    onClick={() =>
+                      void s.perform(async () => {
+                        const res = await api.promoteCollabTopicRule(s.base, topic.id, {
+                          sourceEntryId: e.id,
+                          scope: 'project',
+                          approve: true,
+                        });
+                        await s.refresh(topic.id);
+                        s.notify(`已沉淀并批准项目规则（v${res.item.version || 1}）`);
+                      })
+                    }
+                  >
+                    沉淀为规则
+                  </button>
+                )}
+            </article>
+          ),
+        )}
       </div>
       {error && (
         <p role="alert" data-wb="handoff-error">
@@ -1299,6 +1331,34 @@ export function CanvasDetail({
                   切到本地终端交互 →
                 </button>
               )}
+              <button
+                type="button"
+                data-wb="freeze-worktree-candidate-btn"
+                disabled={s.busy || s.offline || !!s.local[topic.id]}
+                onClick={() =>
+                  void s.perform(async () => {
+                    const url = `${s.base.replace(/\/+$/, '')}/api/v1/work-items/${encodeURIComponent(topic.id)}/candidates/cand_local/local-freeze`;
+                    const resp = await fetch(url, {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({
+                        worktreePath: ptySession.worktreePath,
+                        projectId: topic.projectId || '',
+                        repositoryId: topic.repositoryId || '',
+                      }),
+                    });
+                    const data = (await resp.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+                    if (!resp.ok || !data.ok) {
+                      throw new Error(data.error || `提交候选版失败 (HTTP ${resp.status})`);
+                    }
+                    await s.refresh(topic.id);
+                    setSection('delivery');
+                    s.notify('已冻结工作区并提交候选版');
+                  })
+                }
+              >
+                提交当前工作区为候选版
+              </button>
               <button
                 type="button"
                 disabled={s.busy}

@@ -277,6 +277,11 @@ export function taskPresentation(
     if (outcome && time > Math.max(dispatch, decision) && state !== '有分歧') {
       return labels[outcome.status];
     }
+    const hasCurrentCandidate = Boolean(detail?.deliverySheet?.currentCandidate);
+    const stageStr = detail?.deliverySheet?.deliveryStage ?? topic.deliveryStage ?? '';
+    if (!hasCurrentCandidate && stageStr === 'running') {
+      return '正在做';
+    }
     if (state === '待验收' || detail?.deliverySheet?.deliveryStage === 'tech_ready') {
       return '等你确认';
     }

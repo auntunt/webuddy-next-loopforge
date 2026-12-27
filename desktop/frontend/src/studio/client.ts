@@ -1001,14 +1001,34 @@ function workItemEntryToCollabEntry(e: WorkItemEntry): CollabEntry {
     review: 'formal_review',
     signoff: 'acceptance_receipt',
   };
+  let meta: Record<string, unknown> | null = null;
+  if (e.metaJson) {
+    try {
+      const parsed = JSON.parse(e.metaJson) as unknown;
+      if (parsed && typeof parsed === 'object') {
+        meta = parsed as Record<string, unknown>;
+      }
+    } catch {
+      meta = null;
+    }
+  }
+  const isOutcomeReceipt =
+    e.kind === 'handoff' &&
+    Boolean(meta && (meta.kind === 'outcome' || meta.status === 'review'));
+  const isSystemDispatch =
+    e.kind === 'handoff' && !isOutcomeReceipt;
+  const mappedKind: CollabEntryKind = isSystemDispatch
+    ? 'ai_session'
+    : kindMap[e.kind] || 'comment';
   return {
     id: e.id,
     topicId: e.workItemId,
     parentEntryId: e.parentEntryId,
-    kind: kindMap[e.kind] || 'comment',
+    kind: mappedKind,
     stance: e.stance as CollabStance | undefined,
-    authorKind: 'human',
-    authorName: e.authorName,
+    authorKind: isSystemDispatch ? 'agent' : 'human',
+    authorName: isSystemDispatch ? 'Webuddy Studio' : e.authorName,
+    agentName: isSystemDispatch ? 'Webuddy Studio' : undefined,
     summary: e.bodyMarkdown.slice(0, 120),
     bodyMarkdown: e.bodyMarkdown,
     metaJson: e.metaJson,

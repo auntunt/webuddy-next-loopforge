@@ -13,7 +13,9 @@ export function taskTimeline(topic: CollabTopic, entries: CollabTopicDetail["ent
     if (
       entry.kind === "ai_session" &&
       ((!entry.metaJson && entry.agentName === "Webuddy Studio") ||
-        (entry.summary?.startsWith("已交给 ") && entry.bodyMarkdown?.startsWith("执行项目：")))
+        (entry.summary?.startsWith("已交给 ") && entry.bodyMarkdown?.startsWith("执行项目：")) ||
+        entry.bodyMarkdown?.startsWith("已发起第") ||
+        entry.bodyMarkdown?.startsWith("本机执行器"))
     )
       dispatch = Math.max(dispatch, time);
   }

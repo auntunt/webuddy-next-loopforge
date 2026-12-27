@@ -751,7 +751,15 @@ export function useStudioCanvas(
 
   const topicPtySession = (tid: string): CompanionPtySession | undefined => {
     const matches = ptySessions.filter((s) => s.topicId === tid);
-    return matches.find((s) => s.state !== 'exited') ?? matches[0];
+    const direct = matches.find((s) => s.state !== 'exited') ?? matches[0];
+    if (direct) return direct;
+    const topic = topics.find((t) => t.id === tid);
+    if (!topic) return undefined;
+    const proj = resolveTopicProject(topic);
+    if (!proj?.worktreeId) return undefined;
+    return ptySessions.find(
+      (s) => s.worktreeId === proj.worktreeId && s.state !== 'exited',
+    );
   };
 
   const stopTopicPty = async (sessionId: string) => {

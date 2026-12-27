@@ -663,9 +663,19 @@ func (svc *Service) resolveLoop(ctx context.Context, id string, r loopRequest) (
 	if wantBranch != "" {
 		isVerifiedTakeoverWT := false
 		if s.WorktreeID != "" && svc.Worktrees != nil {
-			if wt, ok := svc.Worktrees.Get(s.WorktreeID); ok && isVerifiedTakeoverWorktreeForTopic(*wt, id, wantBranch) {
-				isVerifiedTakeoverWT = true
-				s.ExpectedBranch = wt.Branch
+			if wt, ok := svc.Worktrees.Get(s.WorktreeID); ok {
+				if isVerifiedTakeoverWorktreeForTopic(*wt, id, wantBranch) {
+					isVerifiedTakeoverWT = true
+					s.ExpectedBranch = wt.Branch
+				} else if !wt.LocalOnly && normalizeGitBranchName(wt.BaseBranch) == wantBranch {
+					if curBr, brErr := gitOutput(ctx, dir, "rev-parse", "--abbrev-ref", "HEAD"); brErr == nil {
+						curBr = normalizeGitBranchName(curBr)
+						if curBr != "" && curBr == normalizeGitBranchName(wt.Branch) {
+							isVerifiedTakeoverWT = true
+							s.ExpectedBranch = curBr
+						}
+					}
+				}
 			}
 		}
 		if !isVerifiedTakeoverWT {
