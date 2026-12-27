@@ -170,38 +170,66 @@ func tenantMemberRole(t Tenant, userID int64) (string, bool) {
 }
 
 // ensureUserInDefaultTenant lazily adds legacy or admin users who belong to no
-// tenant yet into the default tenant.
+// tenant yet into the default tenant. When teamFullAccessEnabled() is true, it
+// also ensures every authenticated team member belongs to DefaultTenantID as
+// admin (preserving existing owner role) and switches personal-only active tenants
+// back to DefaultTenantID.
 func (s *tenantStore) ensureUserInDefaultTenant(userID int64, isPlatformAdmin bool) {
 	if userID <= 0 {
 		return
 	}
+	fullAccess := teamFullAccessEnabled()
 	s.ensureLoaded()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for _, t := range s.state.Tenants {
-		if _, ok := tenantMemberRole(t, userID); ok {
-			return
+	if !fullAccess {
+		for _, t := range s.state.Tenants {
+			if _, ok := tenantMemberRole(t, userID); ok {
+				return
+			}
 		}
 	}
 	def := s.state.Tenants[DefaultTenantID]
-	role := "member"
-	if isPlatformAdmin {
-		role = "owner"
-		if def.OwnerID == 0 {
-			def.OwnerID = userID
+	changed := false
+	existingRole, inDefault := tenantMemberRole(def, userID)
+	if !inDefault {
+		role := "member"
+		if isPlatformAdmin || fullAccess {
+			role = "admin"
+			if isPlatformAdmin && def.OwnerID == 0 {
+				role = "owner"
+				def.OwnerID = userID
+			} else if isPlatformAdmin && def.OwnerID == userID {
+				role = "owner"
+			}
+		}
+		def.Members = append(def.Members, TenantMember{
+			UserID:   userID,
+			Role:     role,
+			JoinedAt: time.Now().UTC().Format(time.RFC3339),
+		})
+		def.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+		s.state.Tenants[DefaultTenantID] = def
+		changed = true
+	} else if fullAccess && existingRole != "owner" && existingRole != "admin" {
+		for i := range def.Members {
+			if def.Members[i].UserID == userID {
+				def.Members[i].Role = "admin"
+				def.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+				s.state.Tenants[DefaultTenantID] = def
+				changed = true
+				break
+			}
 		}
 	}
-	def.Members = append(def.Members, TenantMember{
-		UserID:   userID,
-		Role:     role,
-		JoinedAt: time.Now().UTC().Format(time.RFC3339),
-	})
-	def.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
-	s.state.Tenants[DefaultTenantID] = def
-	if _, hasActive := s.state.UserActiveTenant[userID]; !hasActive {
+	active := strings.TrimSpace(s.state.UserActiveTenant[userID])
+	if active == "" || (fullAccess && strings.HasPrefix(active, "tenant-personal-")) {
 		s.state.UserActiveTenant[userID] = DefaultTenantID
+		changed = true
 	}
-	_ = s.saveLocked()
+	if changed {
+		_ = s.saveLocked()
+	}
 }
 
 // ensurePersonalTenantForUser creates an isolated personal workspace tenant for
@@ -264,7 +292,7 @@ func (s *tenantStore) ensureUserTenantMembership(userID int64, loginName string,
 	if userID <= 0 {
 		return DefaultTenantID
 	}
-	if isPlatformAdmin || hasDefaultProject {
+	if isPlatformAdmin || hasDefaultProject || teamFullAccessEnabled() {
 		s.ensureUserInDefaultTenant(userID, isPlatformAdmin)
 		return s.activeTenantForUser(userID, isPlatformAdmin)
 	}

@@ -5,6 +5,8 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -166,8 +168,54 @@ func (r *UsersRepo) DeleteGitHTTPCredential(userID int64, id string) error {
 	return r.DB.Where("user_id = ? AND id = ?", userID, id).Delete(&gitHTTPCredentialRow{}).Error
 }
 
+func teamSharedGitCredentialsEnabled() bool {
+	for _, envName := range []string{"AGENTFLOW_TEAM_FULL_ACCESS", "WEBUDDY_GITHUB_TEAM_SHARED"} {
+		if v, err := strconv.ParseBool(strings.TrimSpace(os.Getenv(envName))); err == nil && v {
+			return true
+		}
+	}
+	return false
+}
+
+// GitHTTPConnectionSummary returns metadata about a user's connection to host
+// without exposing the raw token. When teamSharedGitCredentialsEnabled() is true,
+// it falls back to the most recently updated team member credential for that host.
+func (r *UsersRepo) GitHTTPConnectionSummary(userID int64, host string) (connected bool, source string, cred domain.GitHTTPCredential, ownerUserID int64, updatedAt *time.Time) {
+	normalized, err := gitwork.HTTPSHostScope(host)
+	if err != nil {
+		normalized, err = gitwork.FlexibleGitHostScope(host)
+	}
+	if err != nil {
+		return false, "none", domain.GitHTTPCredential{}, 0, nil
+	}
+	id := gitHTTPCredentialID(normalized)
+	if userID > 0 {
+		var own gitHTTPCredentialRow
+		if err := r.DB.Select("user_id", "id", "name", "platform", "host", "username", "updated_at").
+			Where("user_id = ? AND id = ? AND token <> ''", userID, id).Limit(1).Find(&own).Error; err == nil && own.ID != "" {
+			return true, "personal", domain.GitHTTPCredential{
+				ID: own.ID, Name: own.Name, Platform: own.Platform, Host: own.Host, Username: own.Username,
+			}, own.UserID, own.Updated
+		}
+	}
+	if teamSharedGitCredentialsEnabled() && userID > 0 {
+		var shared gitHTTPCredentialRow
+		if err := r.DB.Select("user_id", "id", "name", "platform", "host", "username", "updated_at").
+			Where("id = ? AND host = ? AND token <> ''", id, normalized).
+			Order("updated_at DESC, user_id ASC").Limit(1).Find(&shared).Error; err == nil && shared.ID != "" {
+			return true, "team_shared", domain.GitHTTPCredential{
+				ID: shared.ID, Name: shared.Name, Platform: shared.Platform, Host: shared.Host, Username: shared.Username,
+			}, shared.UserID, shared.Updated
+		}
+	}
+	return false, "none", domain.GitHTTPCredential{}, 0, nil
+}
+
 // GitHTTPCredentialForHost returns the user's credential for exactly one
 // host[:port], refreshing a managed OAuth token first.
+// When teamSharedGitCredentialsEnabled() is true, teammates without a personal
+// credential for that host inherit the most recently updated team credential
+// for server-side repo access (never exposed in raw form to clients).
 func (r *UsersRepo) GitHTTPCredentialForHost(ctx context.Context, userID int64, host string) (domain.GitHTTPCredentialSecret, bool) {
 	normalized, err := gitwork.HTTPSHostScope(host)
 	if err != nil {
@@ -177,12 +225,20 @@ func (r *UsersRepo) GitHTTPCredentialForHost(ctx context.Context, userID int64, 
 		return domain.GitHTTPCredentialSecret{}, false
 	}
 	host = normalized
+	id := gitHTTPCredentialID(host)
 	var row gitHTTPCredentialRow
-	if err := r.DB.Where("user_id = ? AND id = ?", userID, gitHTTPCredentialID(host)).Limit(1).Find(&row).Error; err != nil {
+	if err := r.DB.Where("user_id = ? AND id = ?", userID, id).Limit(1).Find(&row).Error; err != nil {
 		return domain.GitHTTPCredentialSecret{}, false
 	}
 	if row.ID != "" && row.Host == host && row.Token != "" {
 		return row.secret(), true
+	}
+	if teamSharedGitCredentialsEnabled() {
+		var shared gitHTTPCredentialRow
+		if err := r.DB.Where("id = ? AND host = ? AND token <> ''", id, host).
+			Order("updated_at DESC, user_id ASC").Limit(1).Find(&shared).Error; err == nil && shared.ID != "" && shared.Token != "" {
+			return shared.secret(), true
+		}
 	}
 	if host != managedGitHost() {
 		return domain.GitHTTPCredentialSecret{}, false
@@ -201,6 +257,13 @@ func (r *UsersRepo) GitHTTPCredentialSecrets(ctx context.Context, userID int64) 
 	for _, credential := range credentials {
 		if secret, ok := r.GitHTTPCredentialForHost(ctx, userID, credential.Host); ok {
 			out[credential.Host] = domain.GitHTTPExecutionCredential{GitHTTPCredential: secret.GitHTTPCredential, Token: secret.Token, ExpiresAt: secret.ExpiresAt}
+		}
+	}
+	if teamSharedGitCredentialsEnabled() && userID > 0 {
+		if _, hasGH := out["github.com"]; !hasGH {
+			if secret, ok := r.GitHTTPCredentialForHost(ctx, userID, "github.com"); ok {
+				out["github.com"] = domain.GitHTTPExecutionCredential{GitHTTPCredential: secret.GitHTTPCredential, Token: secret.Token, ExpiresAt: secret.ExpiresAt}
+			}
 		}
 	}
 	return out
@@ -240,9 +303,16 @@ func (r *UsersRepo) GitHTTPWorkspaceHosts(userID int64) map[string]string {
 	if err != nil {
 		return nil
 	}
-	hosts := make(map[string]string, len(creds))
+	hosts := make(map[string]string, len(creds)+1)
 	for _, cred := range creds {
 		hosts[cred.Host] = cred.Platform
+	}
+	if teamSharedGitCredentialsEnabled() {
+		if _, hasGH := hosts["github.com"]; !hasGH {
+			if ok, _, _, _, _ := r.GitHTTPConnectionSummary(userID, "github.com"); ok {
+				hosts["github.com"] = domain.GitPlatformGitHub
+			}
+		}
 	}
 	return hosts
 }

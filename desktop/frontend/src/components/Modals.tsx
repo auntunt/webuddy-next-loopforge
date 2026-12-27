@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { FolderOpen, Link2, ShieldCheck, AlertCircle, LogOut, ExternalLink } from 'lucide-react';
-import { openExternalURL, pickRepoFolder } from '../lib/api';
+import { companionApi, openExternalURL, pickRepoFolder } from '../lib/api';
 import { waitingLoopOwnerHint, type BackgroundSummary } from '../lib/backgroundState';
 import { resolveTaskModalPresentation } from '../lib/deskSync';
 import { inferUniqueAuthorizedProject } from '../lib/kbSelection';
@@ -193,6 +193,44 @@ export function SettingsModal({
     }
   }, [open, initialError]);
 
+  const [ghBusy, setGhBusy] = useState(false);
+  const [ghMsg, setGhMsg] = useState('');
+  const [ghStatus, setGhStatus] = useState<{
+    localInstalled: boolean;
+    localAuth: boolean;
+    localLogin?: string;
+    localError?: string;
+    teamFullAccess?: boolean;
+    cloudConnected?: boolean;
+    cloudLabel?: string;
+    cloudSource?: string;
+  } | null>(null);
+
+  const loadGhStatus = async () => {
+    try {
+      const res = await companionApi.fetchLocalGitHubStatus();
+      setGhStatus({
+        localInstalled: Boolean(res.localGh?.installed),
+        localAuth: Boolean(res.localGh?.authenticated),
+        localLogin: res.localGh?.login,
+        localError: res.localGh?.error,
+        teamFullAccess: Boolean(res.cloudAccount?.teamFullAccess),
+        cloudConnected: Boolean(res.cloudAccount?.github?.connected),
+        cloudLabel: res.cloudAccount?.github?.accountLabel,
+        cloudSource: res.cloudAccount?.github?.source,
+      });
+    } catch {
+      setGhStatus(null);
+    }
+  };
+
+  useEffect(() => {
+    if (open && verifiedConnected) {
+      setGhMsg('');
+      void loadGhStatus();
+    }
+  }, [open, verifiedConnected]);
+
   if (!open) return null;
 
   const handleFeishuConnect = () => {
@@ -375,6 +413,73 @@ export function SettingsModal({
                 </code>
               </div>
             )}
+          </div>
+        )}
+
+        {verifiedConnected && (
+          <div
+            data-testid="github-account-card"
+            className="mb-4 rounded-lg border border-[var(--border)] bg-[var(--background)]/60 p-3 text-[12px]"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="font-medium text-[var(--foreground)]">账户权限与公司 GitHub 连接</div>
+              {ghStatus?.teamFullAccess && (
+                <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10.5px] font-medium text-emerald-700 dark:text-emerald-300">
+                  团队初期全权限已开启
+                </span>
+              )}
+            </div>
+            <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1 text-[11.5px] text-[var(--muted-foreground)]">
+              <span>
+                本机 gh：
+                {ghStatus?.localAuth
+                  ? `@${ghStatus.localLogin || '已登录'}`
+                  : (ghStatus?.localError || (ghStatus ? '未登录' : '检测中…'))}
+              </span>
+              <span>
+                团队 GitHub：
+                {ghStatus?.cloudConnected
+                  ? `${ghStatus.cloudLabel || '已连接'}${ghStatus.cloudSource === 'team_shared' ? '（团队共享）' : ''}`
+                  : '未连接'}
+              </span>
+            </div>
+            {ghMsg && (
+              <div className="mt-1.5 text-[11.5px] text-emerald-700 dark:text-emerald-300">{ghMsg}</div>
+            )}
+            <div className="mt-2.5 flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                data-testid="sync-local-gh-btn"
+                disabled={ghBusy || !ghStatus?.localAuth}
+                onClick={async () => {
+                  setGhBusy(true);
+                  setGhMsg('');
+                  setErrorMsg('');
+                  try {
+                    const res = await companionApi.syncLocalGitHubToTeam();
+                    setGhMsg(`已同步 @${res.login || ''} 到团队（全员可共享拉取仓库）`);
+                    await loadGhStatus();
+                  } catch (e) {
+                    setErrorMsg((e as Error).message || '同步本机 gh 失败');
+                  } finally {
+                    setGhBusy(false);
+                  }
+                }}
+                className="h-7 rounded-md border border-[var(--primary)] bg-[var(--primary)] px-2.5 text-[11.5px] font-medium text-[var(--primary-foreground)] hover:brightness-110 disabled:opacity-50"
+              >
+                {ghBusy ? '正在同步…' : '同步本机 gh 到团队'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const base = (serverUrl || onboarding?.serverUrl || '').replace(/\/$/, '');
+                  if (base) openExternalURL(`${base}/hub#/account`);
+                }}
+                className="h-7 rounded-md border border-[var(--border)] bg-[var(--card)] px-2.5 text-[11.5px] hover:bg-[var(--accent)]"
+              >
+                打开网页管理仓库
+              </button>
+            </div>
           </div>
         )}
 

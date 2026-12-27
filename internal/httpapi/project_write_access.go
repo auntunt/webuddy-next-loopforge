@@ -48,7 +48,10 @@ func (d deps) speakerProjectWriter(projectID string, user domain.User, userID in
 	if !authRequired() || projectID == "" {
 		return true
 	}
-	if login := strings.TrimSpace(user.LoginName); login != "" && d.repo.IsPlatformAdmin(login) {
+	if login := strings.TrimSpace(user.LoginName); login != "" && d.isPlatformAdminLogin(login) {
+		return true
+	}
+	if teamFullAccessEnabled() && userID > 0 && !d.isUserDisabled(userID, user.LoginName) {
 		return true
 	}
 	return d.projectMemberWrites(projectID, userID)
@@ -83,6 +86,9 @@ func (d deps) projectMemberReads(projectID string, userID int64) bool {
 func (d deps) projectMemberReadsWithProject(p domain.Project, found bool, userID int64) bool {
 	if !found || strings.TrimSpace(p.ID) == "" {
 		return false
+	}
+	if teamFullAccessEnabled() && userID > 0 && !d.isUserDisabled(userID, "") {
+		return true
 	}
 	pid := strings.TrimSpace(p.ID)
 	tid := defaultTenantStore.projectTenant(pid)
@@ -120,6 +126,9 @@ func (d deps) projectMemberReadsWithProject(p domain.Project, found bool, userID
 func (d deps) projectMemberWrites(projectID string, userID int64) bool {
 	pid := strings.TrimSpace(projectID)
 	if pid == "" {
+		return true
+	}
+	if teamFullAccessEnabled() && userID > 0 && !d.isUserDisabled(userID, "") {
 		return true
 	}
 	p, found := d.repo.Project(pid)

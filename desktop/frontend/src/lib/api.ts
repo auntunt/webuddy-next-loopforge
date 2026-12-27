@@ -371,4 +371,29 @@ export const companionApi = {
     }),
   getWorktreeNotes: (worktreePath: string) =>
     req<{ ok: boolean; content: string }>(`/api/worktrees/notes?worktreePath=${encodeURIComponent(worktreePath)}`),
+  fetchLocalGitHubStatus: () =>
+    req<{
+      ok: boolean;
+      localGh: {
+        installed: boolean;
+        authenticated: boolean;
+        login?: string;
+        scopes?: string[];
+        error?: string;
+      };
+      cloudAccount?: {
+        teamFullAccess?: boolean;
+        github?: {
+          connected?: boolean;
+          source?: string;
+          accountLabel?: string;
+          sharedWithTeam?: boolean;
+        };
+      };
+    }>('/api/github/local-status'),
+  syncLocalGitHubToTeam: () =>
+    req<{ ok: boolean; connected?: boolean; login?: string; scopes?: string[]; sharedWithTeam?: boolean }>(
+      '/api/github/sync-local-gh',
+      { method: 'POST', body: '{}' },
+    ),
 };

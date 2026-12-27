@@ -202,6 +202,7 @@ func NewServer(svc *Service) http.Handler {
 	})
 	svc.registerWorkItemProxyRoutes(r)
 	svc.registerFoolproofCollabRoutes(r)
+	svc.registerGitHubSyncRoutes(r)
 	r.GET("/api/health", func(c *gin.Context) {
 		devID, devName := svc.DeviceIdentity()
 		pending := 0

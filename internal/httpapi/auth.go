@@ -97,7 +97,7 @@ func (d deps) isSessionRevoked(rawCookie string) bool {
 	return d.revokedSessions != nil && d.revokedSessions.isRevoked(rawCookie)
 }
 
-func (d deps) isPlatformAdminLogin(loginName string) bool {
+func (d deps) isStrictPlatformAdminLogin(loginName string) bool {
 	if strings.TrimSpace(loginName) == "" {
 		return false
 	}
@@ -107,11 +107,32 @@ func (d deps) isPlatformAdminLogin(loginName string) bool {
 	return repo.IsAllowlistedPlatformAdmin(loginName)
 }
 
+func (d deps) isPlatformAdminLogin(loginName string) bool {
+	trimmed := strings.TrimSpace(loginName)
+	if trimmed == "" || strings.EqualFold(trimmed, "guest") {
+		return false
+	}
+	if d.isStrictPlatformAdminLogin(trimmed) {
+		return true
+	}
+	if !teamFullAccessEnabled() {
+		return false
+	}
+	if d.repo != nil {
+		if u, ok := d.repo.UserByLoginName(trimmed); ok {
+			if rec, hasRec := defaultGovStore.getUserRecord(u.ID); hasRec && rec.Disabled {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func (d deps) isUserDisabled(userID int64, loginName string) bool {
 	if userID <= 0 {
 		return false
 	}
-	if d.isPlatformAdminLogin(loginName) {
+	if d.isStrictPlatformAdminLogin(loginName) {
 		return false
 	}
 	rec, ok := defaultGovStore.getUserRecord(userID)

@@ -31,6 +31,10 @@
       title: '模型密钥',
       sub: '托管个人与团队共享模型 Key，控制可见范围与每日额度',
     },
+    account: {
+      title: '账户与 GitHub',
+      sub: '查看团队初期全权限状态、连接公司 GitHub 仓库并一键绑定项目',
+    },
   };
 
   const state = {
@@ -51,6 +55,11 @@
     sessions: [],
     knowledge: null,
     keys: null,
+    account: null,
+    ghRepos: [],
+    ghRepoQuery: '',
+    ghReposError: '',
+    ghPollTimer: null,
     sse: null,
   };
 
@@ -357,7 +366,16 @@
         </div>
       `;
     }
-    return projects.length ? `<div class="hub-card-grid">${projects.map((p) => `
+    return `
+      <div class="hub-toolbar">
+        <div class="hub-toolbar-group">
+          <span class="hub-section-sub">共 ${projects.length} 个团队项目</span>
+        </div>
+        <div class="hub-toolbar-group">
+          <button type="button" class="hub-btn hub-btn-primary" data-nav="account">从 GitHub 绑定项目</button>
+        </div>
+      </div>
+      ${projects.length ? `<div class="hub-card-grid">${projects.map((p) => `
       <div class="hub-card hub-cp-card">
         <div style="display:flex;justify-content:space-between;gap:8px;align-items:center">
           <h3 class="hub-device-name">${esc(p.name || p.key || p.id)}</h3>
@@ -370,7 +388,8 @@
           <a class="hub-btn hub-btn-sm" href="webuddy://continue?projectId=${encodeURIComponent(p.id)}">桌面端打开</a>
         </div>
       </div>
-    `).join('')}</div>` : `<div class="hub-card hub-empty">暂无可访问项目，请通过项目邀请链接加入。</div>`;
+    `).join('')}</div>` : `<div class="hub-card hub-empty">暂无可访问项目。点击右上角「从 GitHub 绑定项目」即可一键创建并共享给全员。</div>`}
+    `;
   }
 
   function renderOverview() {
@@ -765,6 +784,118 @@
     `;
   }
 
+  function renderAccount() {
+    const a = state.account;
+    if (!a) return `<div class="hub-loading">正在加载账户与 GitHub 状态...</div>`;
+    const u = a.user || {};
+    const gh = a.github || {};
+    const fullAccess = Boolean(a.teamFullAccess);
+    const q = String(state.ghRepoQuery || '').trim().toLowerCase();
+    const existingProjects = ((state.myWork && state.myWork.projects) || []);
+    const boundBySlug = new Set(existingProjects.map((p) => String(p.id || '').toLowerCase()));
+    const sortedRepos = (state.ghRepos || []).slice().sort((x, y) => {
+      const xa = String(x.full_name || '').toLowerCase().startsWith('cloudwaveai/') ? 0 : 1;
+      const ya = String(y.full_name || '').toLowerCase().startsWith('cloudwaveai/') ? 0 : 1;
+      if (xa !== ya) return xa - ya;
+      return String(x.full_name || '').localeCompare(String(y.full_name || ''));
+    });
+    const repos = q
+      ? sortedRepos.filter((r) => String(r.full_name || '').toLowerCase().includes(q))
+      : sortedRepos;
+    const permLabels = {
+      'project:create': '创建项目',
+      'project:write': '读写项目',
+      'work_item:create': '发起需求',
+      'work_item:claim': '认领开发',
+      'candidate:preview': '打开预览',
+      'candidate:review': '复核退回',
+      'candidate:signoff': '验收签收',
+      'github:repo_access': '共享 GitHub 仓库',
+      'knowledge:publish': '发布项目经验',
+    };
+    const perms = (a.permissions || []).map((k) => `<span class="hub-badge hub-badge-green">${esc(permLabels[k] || k)}</span>`).join('');
+    const sourceText = gh.source === 'personal'
+      ? `个人已连接 · ${esc(gh.accountLabel || 'GitHub')}`
+      : (gh.source === 'team_shared'
+        ? `继承团队共享 · ${esc(gh.accountLabel || 'GitHub')}${gh.ownerName ? '（由 ' + esc(gh.ownerName) + ' 提供）' : ''}`
+        : '尚未连接 GitHub');
+
+    return `
+      <div class="hub-card" style="margin-bottom:16px">
+        <div class="hub-section-head">
+          <div>
+            <h2 class="hub-section-title">账户与团队协作权限</h2>
+            <span class="hub-section-sub">${esc(u.displayName || u.loginName || '')} · 所在空间：${esc(u.teamName || u.tenantId || 'default')}</span>
+          </div>
+          <span class="hub-badge ${fullAccess ? 'hub-badge-green' : 'hub-badge-blue'}">${fullAccess ? '团队初期全权限已开启' : (u.isAdmin ? '管理员权限' : '标准成员权限')}</span>
+        </div>
+        <div class="hub-notice" style="margin-bottom:12px">
+          ${fullAccess
+            ? '当前已开启团队初期全权限协作：所有已登录同事自动拥有项目读写、需求创建、候选预览、复核退回与验收签收权限，仍保留「执行人与复核人分离（Writer ≠ Reviewer）」底线。'
+            : '当前采用按项目成员授权模式。'}
+        </div>
+        <div class="hub-tag-row">${perms}</div>
+      </div>
+
+      <div class="hub-card" style="margin-bottom:16px">
+        <div class="hub-section-head">
+          <div>
+            <h2 class="hub-section-title">公司 GitHub 连接</h2>
+            <span class="hub-section-sub">${sourceText}${gh.sharedWithTeam ? ' · 团队共享已就绪（不会向浏览器或他人暴露明文令牌）' : ''}</span>
+          </div>
+          <span class="hub-badge ${gh.connected ? 'hub-badge-green' : 'hub-badge-amber'}">${gh.connected ? '已连接' : '未连接'}</span>
+        </div>
+        <div class="hub-toolbar-group" style="margin-bottom:12px;flex-wrap:wrap">
+          <button type="button" class="hub-btn hub-btn-primary" data-action="gh-device-start">网页一键授权 GitHub</button>
+          <button type="button" class="hub-btn" data-action="gh-token-modal">${gh.source === 'personal' ? '更新个人 Token' : '填入个人 Token (PAT)'}</button>
+          ${gh.connected ? `<button type="button" class="hub-btn" data-action="gh-refresh-repos">刷新仓库列表</button>` : ''}
+          ${gh.source === 'personal' ? `<button type="button" class="hub-btn hub-btn-danger" data-action="gh-disconnect">断开我的连接</button>` : ''}
+        </div>
+        <div class="hub-section-sub">提示：若本机桌面端已登录 <code>gh</code> CLI，也可打开「Webuddy 桌面端 → 设置 → 同步本机 gh 到团队」一键同步。</div>
+      </div>
+
+      <div class="hub-card">
+        <div class="hub-section-head">
+          <div>
+            <h2 class="hub-section-title">从公司 GitHub 仓库一键绑定项目</h2>
+            <span class="hub-section-sub">绑定后全员无需手动配置本地路径映射，即可在 Web 与桌面端协同开发与验收</span>
+          </div>
+          <input class="hub-input" id="hubGHRepoSearch" placeholder="搜索仓库（如 WeExam）" value="${esc(state.ghRepoQuery || '')}" style="width:220px">
+        </div>
+        ${!gh.connected
+          ? `<div class="hub-empty">请先在上方连接 GitHub（或由管理员在桌面端一键同步 <code>gh</code>），连接后此处将自动列出 <code>cloudwaveai/*</code> 等可访问仓库。</div>`
+          : (state.ghReposError
+            ? `<div class="hub-empty">拉取仓库列表失败：${esc(state.ghReposError)}</div>`
+            : (repos.length
+              ? `<div class="hub-key-list">${repos.slice(0, 60).map((r) => {
+                const full = String(r.full_name || '');
+                const slug = (full.split('/').pop() || '').toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-|-$/g, '');
+                const alreadyBound = boundBySlug.has(slug);
+                const isOrg = full.toLowerCase().startsWith('cloudwaveai/');
+                return `<div class="hub-key-row">
+                  <div style="min-width:0">
+                    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                      <strong>${esc(full)}</strong>
+                      ${isOrg ? `<span class="hub-badge hub-badge-blue">公司仓库</span>` : ''}
+                      <span class="hub-badge">${r.private ? '私有' : '公开'}</span>
+                      <span class="hub-badge mono">${esc(r.default_branch || 'main')}</span>
+                      ${alreadyBound ? `<span class="hub-badge hub-badge-green">已绑定项目</span>` : ''}
+                    </div>
+                  </div>
+                  <div class="hub-toolbar-group">
+                    <button type="button" class="hub-btn hub-btn-sm ${alreadyBound ? '' : 'hub-btn-primary'}"
+                      data-action="gh-bind-project"
+                      data-full-name="${esc(full)}"
+                      data-html-url="${esc(r.html_url || '')}"
+                      data-branch="${esc(r.default_branch || 'main')}">${alreadyBound ? '更新绑定' : '绑定为团队项目'}</button>
+                  </div>
+                </div>`;
+              }).join('')}</div>`
+              : `<div class="hub-empty">未找到匹配的 GitHub 仓库。</div>`))}
+      </div>
+    `;
+  }
+
   function renderView() {
     const host = qs('#hubContent');
     if (!host) return;
@@ -775,6 +906,7 @@
     else if (state.view === 'sessions') host.innerHTML = renderSessions();
     else if (state.view === 'knowledge') host.innerHTML = renderKnowledge();
     else if (state.view === 'keys') host.innerHTML = renderKeys();
+    else if (state.view === 'account') host.innerHTML = renderAccount();
   }
 
   async function loadProjectDetail(pid) {
@@ -820,6 +952,26 @@
         state.knowledge = await api(`/api/v1/hub/knowledge?q=${encodeURIComponent(state.kbQuery)}`);
       } else if (state.view === 'keys') {
         state.keys = await api('/api/v1/hub/keys');
+      } else if (state.view === 'account') {
+        const [acct, mw] = await Promise.all([
+          api('/api/v1/hub/account'),
+          api('/api/v1/hub/my-work').catch(() => state.myWork || { projects: [] }),
+        ]);
+        state.account = acct;
+        state.myWork = mw;
+        updateUserChrome(acct.user);
+        state.ghReposError = '';
+        if (acct.github && acct.github.connected) {
+          try {
+            const rr = await api('/api/auth/github/repositories?page=1');
+            state.ghRepos = rr.repositories || [];
+          } catch (err) {
+            state.ghRepos = [];
+            state.ghReposError = err.message || '无法读取仓库列表';
+          }
+        } else {
+          state.ghRepos = [];
+        }
       }
       renderView();
     } catch (err) {
@@ -1254,6 +1406,73 @@
         await api('/api/auth/tokens/' + encodeURIComponent(actBtn.getAttribute('data-token-id')), { method: 'DELETE' });
         toast('访问令牌已吊销');
         await loadCurrentView();
+      } else if (action === 'gh-device-start') {
+        if (state.ghPollTimer) {
+          clearInterval(state.ghPollTimer);
+          state.ghPollTimer = null;
+        }
+        const dev = await api('/api/auth/github/device', { method: 'POST', body: '{}' });
+        openModal('连接公司 GitHub 账号', `
+          <div class="hub-section-sub" style="margin-bottom:8px">1. 复制下方一次性授权码；2. 打开 GitHub 验证页粘贴并授权（包含组织仓库访问）。</div>
+          <div class="hub-pair-code">${esc(dev.userCode)}</div>
+          <div class="hub-toolbar-group" style="justify-content:flex-end;margin-top:12px">
+            <button type="button" class="hub-btn" data-action="copy-text" data-copy="${esc(dev.userCode)}">复制授权码</button>
+            <a class="hub-btn hub-btn-primary" href="${esc(dev.verificationUri)}" target="_blank" rel="noopener">打开 GitHub 授权页</a>
+          </div>
+          <div class="hub-section-sub" id="hubGHPollStatus" style="margin-top:10px">正在等待你在 GitHub 完成授权...</div>
+        `);
+        const stepMs = Math.max(5, Number(dev.interval || 5)) * 1000;
+        state.ghPollTimer = window.setInterval(async () => {
+          try {
+            const p = await api('/api/auth/github/poll', {
+              method: 'POST',
+              body: JSON.stringify({ flowId: dev.flowId }),
+            });
+            if (p.status === 'connected') {
+              clearInterval(state.ghPollTimer);
+              state.ghPollTimer = null;
+              closeModal();
+              toast('GitHub 已连接：@' + (p.login || ''));
+              await loadCurrentView();
+            }
+          } catch (err) {
+            clearInterval(state.ghPollTimer);
+            state.ghPollTimer = null;
+            const st = qs('#hubGHPollStatus');
+            if (st) st.textContent = err.message || '授权已过期，请重试';
+          }
+        }, stepMs);
+      } else if (action === 'gh-token-modal') {
+        openModal('使用个人访问令牌 (PAT) 连接 GitHub', `
+          <form id="hubGHTokenForm">
+            <div class="hub-form-group">
+              <label class="hub-form-label">GitHub Personal Access Token（需具备 repo 权限）</label>
+              <input class="hub-input mono" style="width:100%" type="password" name="token" placeholder="ghp_... / gho_... / github_pat_..." required>
+              <div class="hub-form-help">令牌将仅提交至服务器核验并保存，页面与日志绝不回显明文。初期全权限模式下可供团队成员拉取仓库。</div>
+            </div>
+            <div style="display:flex;justify-content:flex-end;gap:8px">
+              <button type="button" class="hub-btn" data-action="close-modal">取消</button>
+              <button type="submit" class="hub-btn hub-btn-primary">验证并连接</button>
+            </div>
+          </form>
+        `);
+      } else if (action === 'gh-disconnect') {
+        await api('/api/v1/hub/github/token', { method: 'DELETE' });
+        toast('已断开个人 GitHub 连接');
+        await loadCurrentView();
+      } else if (action === 'gh-refresh-repos') {
+        await loadCurrentView();
+        toast('已刷新 GitHub 仓库列表');
+      } else if (action === 'gh-bind-project') {
+        const fullName = actBtn.getAttribute('data-full-name') || '';
+        const htmlUrl = actBtn.getAttribute('data-html-url') || '';
+        const branch = actBtn.getAttribute('data-branch') || 'main';
+        const res = await api('/api/v1/hub/github/bind-project', {
+          method: 'POST',
+          body: JSON.stringify({ fullName, htmlUrl, defaultBranch: branch }),
+        });
+        toast(`已绑定项目：${(res.project && res.project.name) || fullName}`);
+        await loadCurrentView();
       }
     } catch (err) {
       toast(err.message || '操作失败', 'error');
@@ -1366,6 +1585,14 @@
           </div>
         `);
         await loadCurrentView();
+      } else if (form.id === 'hubGHTokenForm') {
+        const res = await api('/api/v1/hub/github/token', {
+          method: 'POST',
+          body: JSON.stringify({ token: String(fd.get('token') || '').trim() }),
+        });
+        closeModal();
+        toast('GitHub 已验证连接：@' + (res.login || ''));
+        await loadCurrentView();
       }
     } catch (err) {
       toast(err.message || '提交失败', 'error');
@@ -1389,13 +1616,22 @@
       state.kbQuery = e.target.value || '';
       clearTimeout(searchTimer);
       searchTimer = setTimeout(() => void loadCurrentView(), 220);
+    } else if (e.target && e.target.id === 'hubGHRepoSearch') {
+      state.ghRepoQuery = e.target.value || '';
+      const pos = e.target.selectionStart;
+      renderView();
+      const refocused = qs('#hubGHRepoSearch');
+      if (refocused) {
+        refocused.focus();
+        try { refocused.setSelectionRange(pos, pos); } catch (_) {}
+      }
     }
   });
 
   document.addEventListener('keydown', (e) => {
     const tag = (e.target && e.target.tagName) || '';
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || e.metaKey || e.ctrlKey || e.altKey) return;
-    const keys = { '1': 'my-work', '2': 'projects', '3': 'knowledge', '4': 'overview', '5': 'devices', '6': 'keys' };
+    const keys = { '1': 'my-work', '2': 'projects', '3': 'knowledge', '4': 'overview', '5': 'devices', '6': 'keys', '7': 'account' };
     if (keys[e.key]) {
       setView(keys[e.key]);
     } else if (e.key === 'Escape') {
@@ -1422,6 +1658,13 @@
         localStorage.setItem('agentflow.theme', next);
       } catch (_) {}
     });
+    const userCard = qs('#hubUserCard');
+    if (userCard) {
+      userCard.addEventListener('click', (ev) => {
+        if (ev.target && ev.target.closest('#hubLogoutBtn')) return;
+        setView('account');
+      });
+    }
     qs('#hubLogoutBtn').addEventListener('click', async () => {
       try {
         await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' });

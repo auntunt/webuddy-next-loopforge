@@ -524,6 +524,10 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 	// --- lightweight personal/team Cloud Hub v1 API (/api/v1/hub/...) ---
 	g.GET("/api/v1/hub/overview", api.cloudHub.overview)
 	g.GET("/api/v1/hub/my-work", api.cloudHub.myWork)
+	g.GET("/api/v1/hub/account", api.cloudHub.account)
+	g.POST("/api/v1/hub/github/token", api.cloudHub.saveGitHubToken)
+	g.DELETE("/api/v1/hub/github/token", api.cloudHub.deleteGitHubToken)
+	g.POST("/api/v1/hub/github/bind-project", api.cloudHub.bindGitHubProject)
 	g.GET("/api/v1/projects/:id/effective-knowledge", api.workItems.getEffectiveKnowledge)
 	g.GET("/api/v1/projects/:id/workspace-spec", api.workItems.getProjectWorkspaceSpec)
 	g.PUT("/api/v1/projects/:id/workspace-spec", api.workItems.upsertProjectWorkspaceSpec)

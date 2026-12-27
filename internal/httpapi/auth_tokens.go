@@ -289,7 +289,7 @@ func (d deps) annotateUser(user *auth.User) *auth.User {
 		return user
 	}
 	if d.repo != nil {
-		user.IsPlatformAdmin = d.repo.IsPlatformAdmin(user.LoginName)
+		user.IsPlatformAdmin = d.isPlatformAdminLogin(user.LoginName)
 		if strings.TrimSpace(user.FeishuOpenID) == "" && user.ID > 0 {
 			if bindings, err := d.repo.BotUserBindings(user.ID); err == nil && len(bindings) > 0 {
 				for _, b := range bindings {
@@ -302,19 +302,22 @@ func (d deps) annotateUser(user *auth.User) *auth.User {
 		}
 		return user
 	}
-	user.IsPlatformAdmin = repo.IsAllowlistedPlatformAdmin(user.LoginName)
+	user.IsPlatformAdmin = d.isPlatformAdminLogin(user.LoginName)
 	return user
 }
 
 func (d deps) isPlatformAdmin(r *http.Request) bool {
 	user, ok := d.requestUser(r, true)
-	if !ok || user == nil {
+	if !ok || user == nil || user.IsGuest {
 		return false
 	}
-	if d.repo != nil {
-		return d.repo.IsPlatformAdmin(user.LoginName)
+	if d.isStrictPlatformAdminLogin(user.LoginName) {
+		return true
 	}
-	return repo.IsAllowlistedPlatformAdmin(user.LoginName)
+	if teamFullAccessEnabled() && user.ID > 0 && !d.isUserDisabled(user.ID, user.LoginName) {
+		return true
+	}
+	return false
 }
 
 // 路由: g.GET("/api/auth/tokens", h.authTokens)

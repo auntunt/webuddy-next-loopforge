@@ -117,6 +117,19 @@ func (h *workItemsHandlers) isProjectSoloMode(projectID string) bool {
 	if h.repo == nil || strings.TrimSpace(projectID) == "" {
 		return true
 	}
+	if teamFullAccessEnabled() {
+		if def, ok := defaultTenantStore.getTenant(DefaultTenantID); ok {
+			active := map[int64]bool{}
+			for _, m := range def.Members {
+				if m.UserID > 0 && !strings.EqualFold(strings.TrimSpace(m.Role), "viewer") {
+					active[m.UserID] = true
+				}
+			}
+			if len(active) > 1 {
+				return false
+			}
+		}
+	}
 	p, ok := h.repo.Project(strings.TrimSpace(projectID))
 	if !ok {
 		return true

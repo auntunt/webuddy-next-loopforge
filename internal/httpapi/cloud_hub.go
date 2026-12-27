@@ -445,10 +445,13 @@ func (h *cloudHubHandlers) listScopedWorkspaceSessions(user *auth.User, projectI
 }
 
 func (h *cloudHubHandlers) isPlatformAdminUser(u *auth.User) bool {
-	if u == nil {
+	if u == nil || u.IsGuest {
 		return false
 	}
-	if h.isPlatformAdminLogin(u.LoginName) {
+	if h.isStrictPlatformAdminLogin(u.LoginName) {
+		return true
+	}
+	if teamFullAccessEnabled() && u.ID > 0 && !h.isUserDisabled(u.ID, u.LoginName) {
 		return true
 	}
 	if rec, ok := defaultGovStore.getUserRecord(u.ID); ok && rec.Role == "admin" && !rec.Disabled {
