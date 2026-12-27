@@ -78,9 +78,14 @@ func probeLocalGHStatus(ctx context.Context) LocalGHStatus {
 	if bin == "" {
 		return LocalGHStatus{Installed: false, Error: "未检测到本机 gh CLI"}
 	}
+	env := os.Environ()
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		env = append(env, "HOME="+home)
+	}
 	c, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(c, bin, "auth", "status", "--hostname", "github.com")
+	cmd.Env = env
 	var buf bytes.Buffer
 	cmd.Stdout = &buf
 	cmd.Stderr = &buf
@@ -88,6 +93,24 @@ func probeLocalGHStatus(ctx context.Context) LocalGHStatus {
 	out := buf.String()
 	st := parseGHAuthStatus(out)
 	st.BinaryPath = bin
+	if !st.Authenticated {
+		if tok, tErr := readLocalGHToken(ctx); tErr == nil && tok != "" {
+			st.Authenticated = true
+			apiCtx, apiCancel := context.WithTimeout(ctx, 3*time.Second)
+			defer apiCancel()
+			apiCmd := exec.CommandContext(apiCtx, bin, "api", "user", "--jq", ".login")
+			apiCmd.Env = env
+			var loginBuf bytes.Buffer
+			apiCmd.Stdout = &loginBuf
+			if aErr := apiCmd.Run(); aErr == nil {
+				if login := strings.TrimSpace(loginBuf.String()); login != "" {
+					st.Login = login
+				}
+			}
+			st.Error = ""
+			return st
+		}
+	}
 	if err != nil && !st.Authenticated {
 		st.Error = "本机 gh 尚未登录 GitHub（可执行 gh auth login）"
 	}

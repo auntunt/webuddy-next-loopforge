@@ -56,10 +56,32 @@ type Service struct {
 	worker   *kbWorkerProcess
 }
 
+func resolveDefaultPython() string {
+	for _, name := range []string{"python3.12", "python3.11", "python3.10", "python3.9", "python3.8"} {
+		if p, err := exec.LookPath(name); err == nil && p != "" {
+			return p
+		}
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		for _, rel := range []string{".local/bin/python3.12", ".local/bin/python3.11", ".local/bin/python3.10"} {
+			candidate := filepath.Join(home, rel)
+			if fi, err := os.Stat(candidate); err == nil && !fi.IsDir() {
+				return candidate
+			}
+		}
+	}
+	for _, abs := range []string{"/opt/homebrew/bin/python3", "/usr/local/bin/python3"} {
+		if fi, err := os.Stat(abs); err == nil && !fi.IsDir() {
+			return abs
+		}
+	}
+	return "python3"
+}
+
 func NewService() *Service {
 	py := strings.TrimSpace(os.Getenv("WEBUDDY_PYTHON"))
 	if py == "" {
-		py = "python3"
+		py = resolveDefaultPython()
 	}
 	bridgePath, bridgeSource := resolveBridgePath()
 	return &Service{
