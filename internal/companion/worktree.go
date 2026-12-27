@@ -924,6 +924,44 @@ func hasSSHCommand(ctx context.Context, dir string) bool {
 	return err == nil && len(bytes.TrimSpace(out)) > 0
 }
 
+func companionGitBaseEnv() []string {
+	env := os.Environ()
+	hasHome := false
+	pathIdx := -1
+	for i, kv := range env {
+		if strings.HasPrefix(kv, "HOME=") && len(kv) > len("HOME=") {
+			hasHome = true
+		} else if strings.HasPrefix(kv, "PATH=") {
+			pathIdx = i
+		}
+	}
+	if !hasHome {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			env = append(env, "HOME="+home)
+		}
+	}
+	extraDirs := []string{"/opt/homebrew/bin", "/usr/local/bin"}
+	if pathIdx >= 0 {
+		cur := strings.TrimPrefix(env[pathIdx], "PATH=")
+		parts := strings.Split(cur, string(os.PathListSeparator))
+		seen := make(map[string]bool, len(parts))
+		for _, p := range parts {
+			if p != "" {
+				seen[p] = true
+			}
+		}
+		for _, d := range extraDirs {
+			if !seen[d] {
+				parts = append(parts, d)
+			}
+		}
+		env[pathIdx] = "PATH=" + strings.Join(parts, string(os.PathListSeparator))
+	} else {
+		env = append(env, "PATH="+strings.Join(append(extraDirs, "/usr/bin", "/bin", "/usr/sbin", "/sbin"), string(os.PathListSeparator)))
+	}
+	return append(env, "GIT_TERMINAL_PROMPT=0", "GCM_INTERACTIVE=never")
+}
+
 func gitCommand(ctx context.Context, dir string, args ...string) (*exec.Cmd, context.CancelFunc) {
 	cancel := context.CancelFunc(func() {})
 	if _, ok := ctx.Deadline(); !ok {
@@ -939,7 +977,7 @@ func gitCommand(ctx context.Context, dir string, args ...string) (*exec.Cmd, con
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = dir
 	cmd.WaitDelay = 3 * time.Second
-	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GCM_INTERACTIVE=never")
+	cmd.Env = companionGitBaseEnv()
 	if os.Getenv("GIT_SSH_COMMAND") == "" && os.Getenv("GIT_SSH") == "" && isNetworkGit(args) && !hasSSHCommand(ctx, dir) {
 		cmd.Env = append(cmd.Env, "GIT_SSH_COMMAND=ssh -o BatchMode=yes -o ConnectTimeout=15")
 	}

@@ -204,6 +204,8 @@ export function SettingsModal({
     cloudConnected?: boolean;
     cloudLabel?: string;
     cloudSource?: string;
+    gitKbRepoUrl?: string;
+    gitKbBranch?: string;
   } | null>(null);
 
   const loadGhStatus = async () => {
@@ -218,6 +220,8 @@ export function SettingsModal({
         cloudConnected: Boolean(res.cloudAccount?.github?.connected),
         cloudLabel: res.cloudAccount?.github?.accountLabel,
         cloudSource: res.cloudAccount?.github?.source,
+        gitKbRepoUrl: res.gitKbRepoUrl,
+        gitKbBranch: res.gitKbBranch || 'main',
       });
     } catch {
       setGhStatus(null);
@@ -441,6 +445,12 @@ export function SettingsModal({
                 {ghStatus?.cloudConnected
                   ? `${ghStatus.cloudLabel || '已连接'}${ghStatus.cloudSource === 'team_shared' ? '（团队共享）' : ''}`
                   : '未连接'}
+              </span>
+              <span>
+                团队知识库 GitHub：
+                {ghStatus?.gitKbRepoUrl
+                  ? `${ghStatus.gitKbRepoUrl.replace(/^https?:\/\/github\.com\//i, '').replace(/\.git$/i, '')} (${ghStatus.gitKbBranch || 'main'})`
+                  : '未绑定'}
               </span>
             </div>
             {ghMsg && (

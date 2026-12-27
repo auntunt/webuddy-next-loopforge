@@ -42,9 +42,12 @@ func (c *Client) PublishHubKnowledgeRule(ctx context.Context, req GitKBPublishRe
 		return "", err
 	}
 	ruleID := ""
-	if r, ok := created["rule"].(map[string]any); ok {
-		if id, ok := r["id"].(string); ok {
-			ruleID = strings.TrimSpace(id)
+	for _, key := range []string{"atom", "rule"} {
+		if r, ok := created[key].(map[string]any); ok {
+			if id, ok := r["id"].(string); ok && strings.TrimSpace(id) != "" {
+				ruleID = strings.TrimSpace(id)
+				break
+			}
 		}
 	}
 	if ruleID == "" {
@@ -53,7 +56,14 @@ func (c *Client) PublishHubKnowledgeRule(ctx context.Context, req GitKBPublishRe
 		}
 	}
 	if ruleID != "" {
-		pubBody := map[string]any{"action": "publish", "id": ruleID}
+		pubBody := map[string]any{
+			"action":    "publish",
+			"id":        ruleID,
+			"mandatory": true,
+		}
+		if pid := strings.TrimSpace(req.ProjectID); pid != "" {
+			pubBody["projectId"] = pid
+		}
 		var pubResp map[string]any
 		if err := c.doJSON(ctx, http.MethodPost, "/api/v1/hub/knowledge/rules", pubBody, &pubResp); err != nil {
 			return ruleID, err
@@ -181,12 +191,14 @@ func (s *Service) syncCloudHubKnowledgeIntoLocal(ctx context.Context, res *GitKB
 			wroteAny = true
 		}
 	}
-	if wroteAny && strings.TrimSpace(store.cfg.GitKBRepoURL) == "" {
+	if wroteAny {
 		if _, err := os.Stat(filepath.Join(root, ".git")); err == nil {
 			_ = runGit(ctx, root, "add", "--", "cloud-hub")
-			_ = runGit(ctx, root, "commit", "-m", "kb: sync cloud hub team rules")
-			if sha, sErr := gitOutput(ctx, root, "rev-parse", "HEAD"); sErr == nil {
-				res.HeadSHA = strings.TrimSpace(sha)
+			if st, sErr := gitOutput(ctx, root, "status", "--porcelain", "--", "cloud-hub"); sErr == nil && strings.TrimSpace(st) != "" {
+				_ = runGit(ctx, root, "commit", "--only", "-m", "kb: sync cloud hub team rules", "--", "cloud-hub")
+				if sha, sErr := gitOutput(ctx, root, "rev-parse", "HEAD"); sErr == nil {
+					res.HeadSHA = strings.TrimSpace(sha)
+				}
 			}
 		}
 	}

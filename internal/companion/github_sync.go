@@ -161,9 +161,12 @@ func (c *Client) SyncGitHubTokenToHub(ctx context.Context, token string) (map[st
 func (s *Service) registerGitHubSyncRoutes(r *gin.Engine) {
 	r.GET("/api/github/local-status", func(c *gin.Context) {
 		localStatus := probeLocalGHStatus(c.Request.Context())
+		cfg := s.Config()
 		out := gin.H{
-			"ok":      true,
-			"localGh": localStatus,
+			"ok":           true,
+			"localGh":      localStatus,
+			"gitKbRepoUrl": strings.TrimSpace(cfg.GitKBRepoURL),
+			"gitKbBranch":  firstNonEmptyStr(strings.TrimSpace(cfg.GitKBBranch), "main"),
 		}
 		if client := s.API(); client != nil && s.canContactCollabServer() {
 			if acct, err := client.FetchHubAccount(c.Request.Context()); err == nil {

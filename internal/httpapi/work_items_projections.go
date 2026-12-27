@@ -1390,6 +1390,105 @@ func (h *workItemsHandlers) resolvePRDeliveryContext(wi domain.WorkItem, cand do
 	return registeredTarget, repoRec, signedOff, signedOffAt
 }
 
+func sanitizePRBranchSeg(raw string) string {
+	var b strings.Builder
+	lastDash := false
+	for _, r := range strings.ToLower(strings.TrimSpace(raw)) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+			lastDash = false
+		} else if !lastDash && b.Len() > 0 {
+			b.WriteByte('-')
+			lastDash = true
+		}
+	}
+	return strings.Trim(b.String(), "-")
+}
+
+func deriveAutoWorkItemPRBranch(wi domain.WorkItem, cand domain.Candidate, targetBranch string) string {
+	wiSeg := sanitizePRBranchSeg(wi.Key)
+	if wiSeg == "" {
+		wiSeg = sanitizePRBranchSeg(wi.ID)
+		if len(wiSeg) > 12 {
+			wiSeg = wiSeg[:12]
+		}
+	}
+	if wiSeg == "" {
+		wiSeg = "item"
+	}
+	verSeg := sanitizePRBranchSeg(cand.VersionLabel)
+	if verSeg == "" {
+		verSeg = sanitizePRBranchSeg(cand.ID)
+		if len(verSeg) > 8 {
+			verSeg = verSeg[:8]
+		}
+	}
+	if verSeg == "" {
+		verSeg = "v1"
+	}
+	branch := "webuddy/" + wiSeg + "-" + verSeg
+	if branch == strings.TrimSpace(targetBranch) || branch == "main" || branch == "master" {
+		branch += "-pr"
+	}
+	return branch
+}
+
+func buildAutoWorkItemPRBody(wi domain.WorkItem, cand domain.Candidate) string {
+	var b strings.Builder
+	b.WriteString("## 交付摘要\n\n")
+	if s := strings.TrimSpace(cand.EvidenceSummary); s != "" {
+		b.WriteString(s + "\n\n")
+	} else {
+		b.WriteString("由 Webuddy 一键推送冻结候选版本并创建 PR。\n\n")
+	}
+	b.WriteString("## 版本锚点\n")
+	if k := strings.TrimSpace(wi.Key); k != "" {
+		b.WriteString(fmt.Sprintf("- 需求编号：`%s`\n", k))
+	}
+	b.WriteString(fmt.Sprintf("- 候选版本：`%s` (`%s`)\n", nonEmptyStr(strings.TrimSpace(cand.VersionLabel), "V1"), cand.ID))
+	if csha := strings.TrimSpace(cand.CommitSHA); csha != "" {
+		b.WriteString(fmt.Sprintf("- 冻结提交：`%s`\n", csha))
+	}
+	if tsha := strings.TrimSpace(cand.TreeSHA); tsha != "" {
+		b.WriteString(fmt.Sprintf("- 冻结文件树：`%s`\n", tsha))
+	}
+	return b.String()
+}
+
+func materializeGitBundleTempRepo(ctx context.Context, bundlePath, cloneURL, commitSHA string) (string, func(), error) {
+	bp := strings.TrimSpace(bundlePath)
+	cu := strings.TrimSpace(cloneURL)
+	sha := strings.TrimSpace(commitSHA)
+	if bp == "" || cu == "" || sha == "" {
+		return "", nil, fmt.Errorf("bundlePath, cloneURL and commitSHA are required")
+	}
+	if _, err := os.Stat(bp); err != nil {
+		return "", nil, err
+	}
+	tmpDir, err := os.MkdirTemp("", "webuddy-pr-bundle-*")
+	if err != nil {
+		return "", nil, err
+	}
+	cleanup := func() { _ = os.RemoveAll(tmpDir) }
+	if out, err := exec.CommandContext(ctx, "git", "init", "--bare", tmpDir).CombinedOutput(); err != nil {
+		cleanup()
+		return "", nil, fmt.Errorf("git init --bare: %s", strings.TrimSpace(string(out)))
+	}
+	if out, err := exec.CommandContext(ctx, "git", "-C", tmpDir, "remote", "add", "origin", cu).CombinedOutput(); err != nil {
+		cleanup()
+		return "", nil, fmt.Errorf("git remote add origin: %s", strings.TrimSpace(string(out)))
+	}
+	if out, err := exec.CommandContext(ctx, "git", "-C", tmpDir, "fetch", bp, "+refs/*:refs/bundle/*").CombinedOutput(); err != nil {
+		cleanup()
+		return "", nil, fmt.Errorf("git fetch bundle: %s", strings.TrimSpace(string(out)))
+	}
+	if out, err := exec.CommandContext(ctx, "git", "-C", tmpDir, "rev-parse", "--verify", sha+"^{commit}").CombinedOutput(); err != nil {
+		cleanup()
+		return "", nil, fmt.Errorf("bundle missing commit %s: %s", sha, strings.TrimSpace(string(out)))
+	}
+	return tmpDir, cleanup, nil
+}
+
 // GET /api/v1/work-items/:id/candidates/:candId/pr-status
 func (h *workItemsHandlers) candidatePRStatus(c *gin.Context) {
 	wi, ok := h.loadWorkItemForRead(c)
@@ -1487,20 +1586,49 @@ func (h *workItemsHandlers) verifyCandidatePR(c *gin.Context) {
 			}
 		}
 	}
+	sourceBranch := strings.TrimSpace(in.SourceBranch)
+	prTitle := strings.TrimSpace(in.Title)
+	prBody := strings.TrimSpace(in.Body)
+	if in.CreateRemotePR {
+		if sourceBranch == "" {
+			sourceBranch = deriveAutoWorkItemPRBranch(wi, cand, registeredTarget)
+		}
+		if prTitle == "" {
+			prefix := strings.TrimSpace(wi.Key)
+			ver := nonEmptyStr(strings.TrimSpace(cand.VersionLabel), "V1")
+			prTitle = fmt.Sprintf("%s (%s)", nonEmptyStr(strings.TrimSpace(wi.Title), "Webuddy 候选交付"), ver)
+			if prefix != "" {
+				prTitle = fmt.Sprintf("[%s] %s", prefix, prTitle)
+			}
+		}
+		if prBody == "" {
+			prBody = buildAutoWorkItemPRBody(wi, cand)
+		}
+	}
+	var cleanupBundleRepo func()
+	if in.CreateRemotePR && repoPath == "" && forgeRepo != nil && stored != nil && strings.TrimSpace(stored.GitBundlePath) != "" {
+		if tmpDir, cleanFn, bErr := materializeGitBundleTempRepo(c.Request.Context(), stored.GitBundlePath, forgeRepo.CloneURL, cand.CommitSHA); bErr == nil {
+			repoPath = tmpDir
+			cleanupBundleRepo = cleanFn
+		}
+	}
+	if cleanupBundleRepo != nil {
+		defer cleanupBundleRepo()
+	}
 	status, verr := VerifyOrCreateFrozenPR(c.Request.Context(), FrozenPRVerifyRequest{
 		CandidateID:            cand.ID,
 		TopicID:                wi.ID,
 		ProjectID:              wi.ProjectID,
 		RegisteredTargetBranch: registeredTarget,
 		RequestedBaseBranch:    strings.TrimSpace(in.TargetBranch),
-		SourceBranch:           strings.TrimSpace(in.SourceBranch),
+		SourceBranch:           sourceBranch,
 		SignoffFrozenCommitSHA: cand.CommitSHA,
 		SignoffFrozenTreeSHA:   cand.TreeSHA,
 		SignedOff:              signedOff,
 		SignedOffAt:            signedOffAt,
 		RepoPath:               repoPath,
-		Title:                  nonEmptyStr(strings.TrimSpace(in.Title), wi.Title),
-		Body:                   strings.TrimSpace(in.Body),
+		Title:                  prTitle,
+		Body:                   prBody,
 		CreateRemotePR:         in.CreateRemotePR,
 		ForgeRepo:              forgeRepo,
 		GitUsername:            gitUser,

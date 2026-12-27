@@ -4428,6 +4428,16 @@ function collabResultHTML(d, {candidate:c, ai, receipt, questions, accepted, has
       : incomplete
         ? '交付证据待补齐'
         : '启动当前冻结版本的隔离体验环境（独立测试数据，不影响生产）';
+  const prState = c?.id ? (collabCandidatePRState.get(c.id) || null) : null;
+  const prUrlSafe = prState?.prUrl && /^https:\/\/github\.com\//i.test(String(prState.prUrl)) ? String(prState.prUrl) : '';
+  const prBtnHTML = c?.id && prUrlSafe
+    ? `<a class="ct-btn-link" data-open-pr href="${esc(prUrlSafe)}" target="_blank" rel="noopener">查看 GitHub PR${prState?.prNumber ? ' #' + esc(String(prState.prNumber)) : ''} ↗</a>`
+    : (c?.id && accepted && !returned && !notCurrent
+      ? `<button type="button" data-create-github-pr ${prState?.busy ? 'disabled' : ''}>${prState?.busy ? '正在创建 GitHub PR…' : '一键创建 GitHub PR'}</button>`
+      : '');
+  const prNoticeHTML = prState?.error
+    ? `<p class="ct-muted" style="color:var(--danger,#b91c1c)" role="alert">GitHub PR 操作未通过：${esc(prState.error)}</p>`
+    : (prState?.message ? `<p class="ct-muted" role="status">✓ ${esc(prState.message)}</p>` : '');
   return `<article class="ct-card" style="overflow-wrap:anywhere">
     <h2>结果交付卡 · ${esc(c?.versionLabel || 'AI 会话')} · ${verifiedLabel}</h2>
     ${candIdentityHTML}
@@ -4448,8 +4458,10 @@ function collabResultHTML(d, {candidate:c, ai, receipt, questions, accepted, has
     ${notes.length ? `<h3>${(accepted && !hasNextStage && d.topic.status === 'resolved') ? '验收记录' : '需要你看'}</h3><ul>${notes.map(note => `<li>${esc(note)}</li>`).join('')}</ul>` : ''}
     ${showTeamCollabHint ? `<p class="ct-muted">${notDesignatedSigner ? `主责人：${esc(topicOwner)} · 业务签收由指定签收人（${esc(d.topic?.signerName || topicOwner)}）完成，同项目成员可核对后退回修改` : `主责人：${esc(topicOwner)} · 同项目成员均可核对后退回修改或确认完成`}</p>` : ''}
     ${!d.sheet ? '<p>交付单暂不可用，请等待刷新后验收</p>' : !c ? '<p>确认时将此会话登记为未验证的本地样例</p>' : ''}
+    ${prNoticeHTML}
     <div class="ct-card-actions">
       ${c?.id ? `<button type="button" data-launch-preview ${previewBtnDisabled ? 'disabled' : ''} title="${esc(previewBtnTitle)}">立即体验（隔离预览）</button>` : ''}
+      ${prBtnHTML}
       ${showStaleReverifyPrimary
         ? `<button type="button" class="ct-btn-primary" data-reverify ${reverifyInFlight ? 'disabled' : ''}>${reverifyLabel}</button>`
         : hasPendingLate && !acceptDisabled
@@ -4457,6 +4469,45 @@ function collabResultHTML(d, {candidate:c, ai, receipt, questions, accepted, has
           : `<button type="button" class="ct-btn-primary" data-accept ${acceptDisabled ? 'disabled' : ''}>${acceptLabel}</button>`}
       ${!(returned || runActiveNewRound || (accepted && !hasNextStage && d.topic.status === 'resolved') || (hasPendingLate && !acceptDisabled && !showStaleReverifyPrimary)) ? '<button type="button" data-follow>继续修改</button>' : ''}
     </div></article>`;
+}
+const collabCandidatePRState = new Map();
+async function collabRefreshCandidatePRStatus(t, c) {
+  if (!t?.id || !c?.id) return;
+  const prev = collabCandidatePRState.get(c.id) || {};
+  if (prev.loaded || prev.loading) return;
+  collabCandidatePRState.set(c.id, { ...prev, loading: true });
+  try {
+    const res = await api(`${collabURL(t.id)}/candidates/${encodeURIComponent(c.id)}/pr-status`, { silent: true });
+    const st = res?.status || {};
+    collabCandidatePRState.set(c.id, { ...st, loaded: true, loading: false, busy: false, error: '' });
+  } catch (_) {
+    collabCandidatePRState.set(c.id, { ...prev, loaded: true, loading: false, busy: false });
+  }
+  if (collabUI.detail?.topic?.id === t.id) {
+    collabRenderProgress();
+  }
+}
+async function collabCreateCandidateGitHubPR(t, c) {
+  if (!t?.id || !c?.id) return;
+  const prev = collabCandidatePRState.get(c.id) || {};
+  collabCandidatePRState.set(c.id, { ...prev, busy: true, error: '', message: '' });
+  if (collabUI.detail?.topic?.id === t.id) collabRenderProgress();
+  try {
+    const res = await api(`${collabURL(t.id)}/candidates/${encodeURIComponent(c.id)}/pr-verify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ createRemotePr: true, ...(t.baseBranch ? { targetBranch: t.baseBranch } : {}) }),
+    });
+    const st = res?.status || {};
+    const prLabel = st.prNumber ? `PR #${st.prNumber}` : 'GitHub PR';
+    const msg = st.duplicateBlocked
+      ? `已关联现有 ${prLabel}`
+      : `已创建 ${prLabel}`;
+    collabCandidatePRState.set(c.id, { ...st, loaded: true, loading: false, busy: false, error: '', message: msg });
+  } catch (err) {
+    collabCandidatePRState.set(c.id, { ...prev, loaded: true, loading: false, busy: false, error: err?.message || String(err) });
+  }
+  if (collabUI.detail?.topic?.id === t.id) collabRenderProgress();
 }
 function collabShortSha(raw) {
   const s = String(raw || '').trim();
@@ -5201,6 +5252,13 @@ function collabRenderProgress() {
   const previewLaunchBtn = result.querySelector('[data-launch-preview]');
   if (previewLaunchBtn && candidate?.id) {
     previewLaunchBtn.onclick = collabAction(() => collabLaunchCandidatePreview(t, candidate, {openNewTab: false}));
+  }
+  const createPRBtn = result.querySelector('[data-create-github-pr]');
+  if (createPRBtn && candidate?.id) {
+    createPRBtn.onclick = collabAction(() => collabCreateCandidateGitHubPR(t, candidate));
+  }
+  if (candidate?.id) {
+    collabRefreshCandidatePRStatus(t, candidate);
   }
   if (ai) {
     const sessBtn = result.querySelector('[data-session]');

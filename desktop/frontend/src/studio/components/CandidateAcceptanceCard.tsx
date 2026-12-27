@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Maximize2Icon, Minimize2Icon } from 'lucide-react';
+import { ExternalLinkIcon, Maximize2Icon, Minimize2Icon } from 'lucide-react';
+import { openExternalURL } from '../../lib/api';
 import { deriveReusableRuleCandidate } from '../../lib/inAppEntry';
 import {
   webuddyCompanionApi as api,
@@ -97,6 +98,7 @@ export function CandidateAcceptanceCard({
   const [previewNotice, setPreviewNotice] = useState('');
   const [prStatus, setPrStatus] = useState<CandidatePRProgressStatus | null>(null);
   const [prVerifyBusy, setPrVerifyBusy] = useState(false);
+  const [prCreateBusy, setPrCreateBusy] = useState(false);
   const [prVerifyMsg, setPrVerifyMsg] = useState('');
   const [prVerifyErr, setPrVerifyErr] = useState('');
   const [takeoverBusy, setTakeoverBusy] = useState(false);
@@ -317,6 +319,43 @@ export function CandidateAcceptanceCard({
     }
   };
 
+  const createGitHubPR = async () => {
+    if (prCreateBusy || disabled) return;
+    setPrCreateBusy(true);
+    setPrVerifyErr('');
+    setPrVerifyMsg('');
+    try {
+      const res = await fetch(
+        `${apiBase}/api/v1/work-items/${encodeURIComponent(topic.id)}/candidates/${encodeURIComponent(candidate.id)}/pr-verify`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            createRemotePr: true,
+            ...(targetBranch ? { targetBranch } : {}),
+          }),
+        },
+      );
+      const data = (await res.json().catch(() => ({}))) as CandidatePRProgressResponse;
+      if (data.status) setPrStatus(data.status);
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || `推送分支并创建 GitHub PR 失败 (HTTP ${res.status})`);
+      }
+      const st = data.status;
+      const prLabel = st?.prNumber ? `PR #${st.prNumber}` : 'GitHub PR';
+      const msg = st?.duplicateBlocked
+        ? `已关联现有 ${prLabel}（${st.sourceBranch || ''} → ${st.prBaseBranch || targetBranch} · commit ${st.prHeadSha?.slice(0, 8) || ''}）`
+        : `已推送冻结分支并创建 ${prLabel}（${st?.sourceBranch || ''} → ${st?.prBaseBranch || targetBranch} · commit ${st?.prHeadSha?.slice(0, 8) || ''}）`;
+      setPrVerifyMsg(msg);
+      onNotify?.(msg);
+      await onRefreshTopic().catch(() => {});
+    } catch (err) {
+      setPrVerifyErr(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPrCreateBusy(false);
+    }
+  };
+
   const whatChanged =
     candidate.evidenceSummary?.trim() ||
     outcomeSummary?.trim() ||
@@ -473,11 +512,38 @@ export function CandidateAcceptanceCard({
                 ? '签收当前版'
                 : '查看复核与签收'}
         </button>
+        {prStatus?.prUrl ? (
+          <button
+            type="button"
+            data-wb="open-github-pr-btn"
+            onClick={() => openExternalURL(prStatus.prUrl!)}
+            className="inline-flex items-center gap-1 rounded border border-[var(--success)]/60 bg-[var(--success)]/15 px-2 py-0.5 font-medium"
+          >
+            <ExternalLinkIcon size={12} />
+            查看 GitHub PR{prStatus.prNumber ? ` #${prStatus.prNumber}` : ''}
+          </button>
+        ) : (
+          !isSuperseded && (signed || Boolean(extended.frozenCommitSha)) && (
+            <button
+              type="button"
+              data-wb="create-github-pr-btn"
+              disabled={disabled || prCreateBusy || prVerifyBusy}
+              onClick={() => void createGitHubPR()}
+              className={
+                signed
+                  ? 'rounded border border-[var(--primary)] bg-[var(--primary)] px-2 py-0.5 font-medium text-[var(--primary-foreground)]'
+                  : undefined
+              }
+            >
+              {prCreateBusy ? '正在推送分支并创建 PR…' : '一键推送 GitHub 并创建 PR'}
+            </button>
+          )
+        )}
         {signed && (
           <button
             type="button"
             data-wb="verify-frozen-pr-btn"
-            disabled={disabled || prVerifyBusy}
+            disabled={disabled || prVerifyBusy || prCreateBusy}
             onClick={() => void verifyFrozenVersion()}
           >
             {prVerifyBusy ? '正在核验冻结版本…' : '核验冻结版本'}
@@ -539,6 +605,18 @@ export function CandidateAcceptanceCard({
       {prVerifyMsg && (
         <p role="status" data-wb="pr-verify-ok" className="mt-2 text-[11.5px] text-[var(--success)]">
           ✓ {prVerifyMsg}
+          {prStatus?.prUrl && (
+            <>
+              {' · '}
+              <button
+                type="button"
+                className="underline"
+                onClick={() => openExternalURL(prStatus.prUrl!)}
+              >
+                {prStatus.prUrl}
+              </button>
+            </>
+          )}
         </p>
       )}
       {prVerifyErr && (
@@ -547,7 +625,7 @@ export function CandidateAcceptanceCard({
           data-wb="pr-verify-err"
           className="mt-2 text-[11.5px] text-[var(--destructive)]"
         >
-          冻结版本核验未通过：{prVerifyErr}
+          GitHub PR 操作未通过：{prVerifyErr}
         </p>
       )}
 

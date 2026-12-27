@@ -374,6 +374,8 @@ export const companionApi = {
   fetchLocalGitHubStatus: () =>
     req<{
       ok: boolean;
+      gitKbRepoUrl?: string;
+      gitKbBranch?: string;
       localGh: {
         installed: boolean;
         authenticated: boolean;

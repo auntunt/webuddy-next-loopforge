@@ -36,7 +36,11 @@ export interface CandidatePRProgressStep {
 
 export interface CandidatePRProgressStatus {
   targetBranch?: string;
+  sourceBranch?: string;
   prUrl?: string;
+  prNumber?: number;
+  prState?: string;
+  duplicateBlocked?: boolean;
   prBaseBranch?: string;
   prHeadSha?: string;
   prTreeSha?: string;

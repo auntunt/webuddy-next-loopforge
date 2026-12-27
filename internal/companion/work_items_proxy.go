@@ -94,7 +94,7 @@ func (svc *Service) registerWorkItemProxyRoutes(r *gin.Engine) {
 	r.GET("/api/v1/work-items/:id/candidates/:candId/trace-replay", svc.proxyAuthedServerRequest)
 	r.POST("/api/v1/work-items/:id/candidates/:candId/trace-replay/pin", svc.proxyAuthedServerRequest)
 	r.GET("/api/v1/work-items/:id/candidates/:candId/pr-status", svc.proxyAuthedServerRequest)
-	r.POST("/api/v1/work-items/:id/candidates/:candId/pr-verify", svc.proxyAuthedServerRequest)
+	r.POST("/api/v1/work-items/:id/candidates/:candId/pr-verify", svc.handleVerifyOrCreateCandidatePR)
 	r.POST("/api/v1/work-items/:id/eject", svc.proxyAuthedServerRequest)
 	r.GET("/api/v1/work-items/:id/roi", svc.proxyAuthedServerRequest)
 	r.GET("/api/v1/work-items/:id/vscode", svc.proxyAuthedServerRequest)
