@@ -665,6 +665,39 @@ function Deck({
                 })()}
                 <CandidateChip detail={s.details[topic.id]} />
               </button>
+              {(() => {
+                const ws = s.topicWorkspaceSession(topic);
+                const hasUnreturned = Boolean(
+                  s.details[topic.id]?.deliverySheet?.currentCandidate &&
+                    s.details[topic.id]?.deliverySheet?.deliveryStage !== "returned",
+                );
+                if (
+                  !ws ||
+                  ws.localAvailable === false ||
+                  !ws.worktreePath ||
+                  !ws.dirty ||
+                  hasUnreturned ||
+                  topic.status === "resolved"
+                ) {
+                  return null;
+                }
+                return (
+                  <button
+                    type="button"
+                    data-wb="canvas-ws-freeze-btn"
+                    disabled={s.busy || s.offline || !!s.local[topic.id]}
+                    onClick={() =>
+                      void s.perform(async () => {
+                        await s.freezeTopicWorkspace(topic, ws.worktreePath);
+                        s.setDetailId(topic.id);
+                      })
+                    }
+                    className="mt-1 w-full rounded border border-emerald-600 bg-emerald-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
+                  >
+                    ↑ 一键封版并提交候选版
+                  </button>
+                );
+              })()}
               {label === "未开始" &&
                 shouldShowLocalStart({
                   topic,

@@ -51,6 +51,7 @@ import {
 import { taskPresentation } from '../state/taskPresentation';
 import { taskState } from '../state/taskState';
 import { resolveRetryDevice, type DispatchDeviceCandidate } from '../state/unifiedTakeover';
+import type { LiveWorkspaceMonitor } from '../state/useStudioCanvas';
 import { CandidateAcceptanceCard } from './CandidateAcceptanceCard';
 import { fileSize } from './CommandComposer';
 import { DeliverySheetPanel, type SheetHandle } from './DeliverySheetPanel';
@@ -79,6 +80,9 @@ export function TaskFocusView({
   onSelectDevice,
   onNotify,
   currentUser,
+  wsMonitor,
+  onFreezeWorkspace,
+  onOpenWorkspaceTerminal,
 }: {
   base: string;
   topic: CollabTopic;
@@ -102,6 +106,9 @@ export function TaskFocusView({
   onSelectDevice?: (deviceId: string) => void;
   onNotify?: (message: string) => void;
   currentUser?: ViewerIdentity | null;
+  wsMonitor?: LiveWorkspaceMonitor;
+  onFreezeWorkspace?: (worktreePath?: string) => Promise<unknown>;
+  onOpenWorkspaceTerminal?: (worktreeId?: string, sessionId?: string) => void;
 }) {
   const now = useRelativeClock();
   const heading = useRef<HTMLHeadingElement>(null);
@@ -627,6 +634,54 @@ export function TaskFocusView({
           ) : null}
         </div>
       </header>
+      {wsMonitor && (!hasCandidate || sheet.returned) && topic.status !== 'resolved' && (
+        <div
+          data-wb="focus-live-ws-monitor"
+          className="mx-auto mt-3 flex w-[min(100%-32px,860px)] flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-3.5 py-2.5 text-[12.5px] text-emerald-900 dark:text-emerald-100"
+        >
+          <div className="min-w-0">
+            <div className="font-semibold text-emerald-700 dark:text-emerald-300">
+              ● 实时施工监测：{wsMonitor.ownerName || '本机'} · {wsMonitor.toolId || 'CLI'}
+              {wsMonitor.branch ? `（${wsMonitor.branch}）` : ''} ·{' '}
+              {wsMonitor.dirtySummary || (wsMonitor.dirty ? '有未提交改动' : '施工中')}
+            </div>
+            {(wsMonitor.modifiedFiles?.length ?? 0) > 0 && (
+              <div className="mt-0.5 font-mono text-[11.5px] opacity-85">
+                {wsMonitor.modifiedFiles!.slice(0, 6).join('、')}
+                {wsMonitor.modifiedFiles!.length > 6
+                  ? ` 等 ${wsMonitor.modifiedFiles!.length} 个文件`
+                  : ''}
+              </div>
+            )}
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {wsMonitor.localAvailable !== false &&
+              wsMonitor.worktreePath &&
+              wsMonitor.dirty &&
+              onFreezeWorkspace && (
+                <button
+                  type="button"
+                  data-wb="focus-ws-freeze-btn"
+                  disabled={busy || offline}
+                  onClick={() => void onFreezeWorkspace(wsMonitor.worktreePath)}
+                  className="rounded border border-emerald-600 bg-emerald-600 px-3 py-1.5 text-[12px] font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
+                >
+                  ↑ 一键封版并提交候选版
+                </button>
+              )}
+            {wsMonitor.localAvailable !== false && wsMonitor.worktreeId && onOpenWorkspaceTerminal && (
+              <button
+                type="button"
+                data-wb="focus-ws-terminal-btn"
+                onClick={() => onOpenWorkspaceTerminal(wsMonitor.worktreeId)}
+                className="rounded border border-emerald-500/40 bg-white/80 px-2.5 py-1.5 text-[12px] font-medium text-emerald-800 hover:bg-white dark:bg-black/25 dark:text-emerald-200"
+              >
+                {'>_'} 查看本地终端
+              </button>
+            )}
+          </div>
+        </div>
+      )}
       {notice && (
         <div role="status" data-wb="focus-notice">
           {notice}

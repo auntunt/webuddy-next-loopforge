@@ -85,6 +85,7 @@ export function StudioWorkspace({
     onOpenLocalTerminal,
     onOpenSettings,
     onCompanionRefresh,
+    localWorktrees: stateData?.worktrees,
   });
 
   // Propagate internal mode changes (e.g. FocusFlow "一键转成画布卡片并切回") back to unified nav rail
@@ -420,6 +421,13 @@ export function StudioWorkspace({
                 onOpenSearch={() => openSearch()}
                 topics={visible}
                 details={data.details}
+                pty={studio.topicPtySession}
+                wsMonitor={studio.topicWorkspaceSession}
+                busy={studio.busy}
+                onFreezeWorkspace={(t, ws) =>
+                  void studio.perform(() => studio.freezeTopicWorkspace(t, ws.worktreePath))
+                }
+                onOpenWorkspaceTerminal={studio.openLocalTerminal}
                 onOpen={open}
                 onDrop={uploads.add}
               />
@@ -493,6 +501,11 @@ export function StudioWorkspace({
             currentDevice={studio.device}
             onSelectDevice={studio.setDeviceId}
             currentUser={studio.currentUser}
+            wsMonitor={studio.topicWorkspaceSession(selected)}
+            onFreezeWorkspace={(wtPath) =>
+              studio.perform(() => studio.freezeTopicWorkspace(selected, wtPath))
+            }
+            onOpenWorkspaceTerminal={studio.openLocalTerminal}
             projects={filterTeamCanvasProjects(commands.projects).map((p) => ({
               id: `${p.environmentId}:${p.id}`,
               projectId: p.id,

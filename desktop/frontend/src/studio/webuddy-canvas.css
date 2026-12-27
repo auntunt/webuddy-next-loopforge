@@ -202,6 +202,7 @@
   min-height: 0;
   padding: 13px 15px;
   min-width: 0;
+  cursor: pointer;
   background: var(--wb-card);
   border: 1px solid color-mix(in srgb, var(--wb-line) 72%, transparent);
   border-radius: var(--wb-r-lg);
@@ -218,6 +219,9 @@
 }
 [data-wb="task-card"] > * {
   pointer-events: none;
+}
+[data-wb="task-card"] > [data-wb="live-ws-bar"] {
+  pointer-events: auto;
 }
 [data-wb="task-card"][data-drag="true"] {
   border: 2px solid var(--wb-blue);

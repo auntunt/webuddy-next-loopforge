@@ -91,6 +91,26 @@ function resolveLocalCliTool(chosen: StudioDevice): string {
   return 'codex';
 }
 
+export type LiveWorkspaceMonitor = {
+  id: string;
+  topicId?: string;
+  workItemId?: string;
+  ownerName?: string;
+  projectId?: string;
+  repositoryId?: string;
+  worktreeId?: string;
+  worktreePath?: string;
+  branch?: string;
+  toolId?: string;
+  dirty?: boolean;
+  dirtySummary?: string;
+  modifiedFiles?: string[];
+  summary?: string;
+  recentTurns?: Array<{ role?: string; text?: string; timestamp?: string }>;
+  updatedAt?: string;
+  localAvailable?: boolean;
+};
+
 export type DispatchResult = 'started' | 'handoff-recorded' | 'local-only';
 export type Studio = ReturnType<typeof useStudioCanvas>;
 export type Mode = 'canvas' | 'flow' | 'board' | 'kb';
@@ -105,6 +125,18 @@ export function useStudioCanvas(
     onOpenLocalTerminal?: (worktreeId?: string, sessionId?: string) => void;
     onOpenSettings?: () => void;
     onCompanionRefresh?: () => void;
+    localWorktrees?: Array<{
+      id: string;
+      path?: string;
+      branch?: string;
+      projectId?: string;
+      repoId?: string;
+      ticketId?: string;
+      dirtyCount?: number;
+      changedFiles?: string[];
+      localOnly?: boolean;
+      exists?: boolean;
+    }>;
   },
 ) {
   const initialSpace = opts?.initialSpace;
@@ -132,21 +164,7 @@ export function useStudioCanvas(
   const [fleet, setFleet] = useState<CollabDevices | null>(null);
   const [localTools, setLocalTools] = useState<CompanionToolInfo[]>([]);
   const [ptySessions, setPtySessions] = useState<CompanionPtySession[]>([]);
-  const [workspaceSessions, setWorkspaceSessions] = useState<Array<{
-    id: string;
-    ownerName?: string;
-    projectId?: string;
-    worktreeId?: string;
-    worktreePath?: string;
-    branch?: string;
-    toolId?: string;
-    dirty?: boolean;
-    dirtySummary?: string;
-    modifiedFiles?: string[];
-    summary?: string;
-    recentTurns?: Array<{ role?: string; text?: string; timestamp?: string }>;
-    updatedAt?: string;
-  }>>([]);
+  const [workspaceSessions, setWorkspaceSessions] = useState<LiveWorkspaceMonitor[]>([]);
   const [remoteHub, setRemoteHub] = useState<RemoteSnapshot | null>(null);
   const [assignedProjects, setAssignedProjects] = useState<CollabAssignedProject[]>([]);
   const [membersByProject, setMembersByProject] = useState<Record<string, ProjectMember[]>>({});
@@ -799,24 +817,140 @@ export function useStudioCanvas(
     );
   };
 
-  const topicWorkspaceSession = (topic: CollabTopic) => {
-    const exact = workspaceSessions.find(
+  const topicWorkspaceSession = (topic: CollabTopic): LiveWorkspaceMonitor | undefined => {
+    const normPath = (p?: string) => (p ?? '').replace(/[\\/]+$/, '');
+    const localIds = new Set<string>();
+    const localPaths = new Set<string>();
+    for (const p of commands.projects) {
+      if (p.worktreeId) localIds.add(p.worktreeId);
+      if (p.workspaceRoot) localPaths.add(normPath(p.workspaceRoot));
+    }
+    for (const wt of opts?.localWorktrees ?? []) {
+      if (wt.exists === false) continue;
+      if (wt.id) localIds.add(wt.id);
+      if (wt.path) localPaths.add(normPath(wt.path));
+    }
+    const isLocalAvailable = (ws: LiveWorkspaceMonitor) =>
+      Boolean(
+        (ws.worktreeId && localIds.has(ws.worktreeId)) ||
+          (ws.worktreePath && localPaths.has(normPath(ws.worktreePath))),
+      );
+    const annotate = (ws: LiveWorkspaceMonitor): LiveWorkspaceMonitor => ({
+      ...ws,
+      localAvailable: isLocalAvailable(ws),
+    });
+    const sortByLocalAndTime = (list: LiveWorkspaceMonitor[]) =>
+      [...list].sort((a, b) => {
+        const la = isLocalAvailable(a) ? 1 : 0;
+        const lb = isLocalAvailable(b) ? 1 : 0;
+        if (la !== lb) return lb - la;
+        return Date.parse(b.updatedAt || '') - Date.parse(a.updatedAt || '');
+      });
+
+    const exact = workspaceSessions.filter(
       (ws) =>
+        ws.topicId === topic.id ||
+        ws.workItemId === topic.id ||
         (topic.boundWorkspaceId && ws.worktreeId === topic.boundWorkspaceId) ||
         (ws.branch && ws.branch.includes(topic.id)) ||
         (ws.worktreeId && ws.worktreeId.includes(topic.id)),
     );
-    if (exact) return exact;
+    if (exact.length > 0) return annotate(sortByLocalAndTime(exact)[0]!);
+
+    // Fallback to live localWorktrees before first 4s poll returns.
+    const directLocalWt = (opts?.localWorktrees ?? []).find(
+      (wt) =>
+        wt.exists !== false &&
+        !wt.localOnly &&
+        (wt.ticketId === topic.id ||
+          (topic.boundWorkspaceId && wt.id === topic.boundWorkspaceId) ||
+          (wt.branch && wt.branch.includes(topic.id)) ||
+          (wt.id && wt.id.includes(topic.id))),
+    );
+    if (directLocalWt) {
+      const dirtyCount = directLocalWt.dirtyCount ?? 0;
+      return {
+        id: `local:${directLocalWt.id}`,
+        topicId: topic.id,
+        workItemId: topic.id,
+        projectId: directLocalWt.projectId || topic.projectId,
+        repositoryId: directLocalWt.repoId || topic.repositoryId,
+        worktreeId: directLocalWt.id,
+        worktreePath: directLocalWt.path,
+        branch: directLocalWt.branch,
+        dirty: dirtyCount > 0,
+        dirtySummary: dirtyCount > 0 ? `${dirtyCount} 个未提交改动` : '当前工作区干净',
+        modifiedFiles: directLocalWt.changedFiles ?? [],
+        localAvailable: true,
+      };
+    }
+
+    const directProject = commands.projects.find(
+      (p) =>
+        !p.localOnly &&
+        p.worktreeId &&
+        ((topic.boundWorkspaceId && p.worktreeId === topic.boundWorkspaceId) ||
+          (p.branch && p.branch.includes(topic.id)) ||
+          p.worktreeId.includes(topic.id)),
+    );
+    if (directProject && directProject.worktreeId) {
+      return {
+        id: `local:${directProject.worktreeId}`,
+        topicId: topic.id,
+        workItemId: topic.id,
+        projectId: directProject.projectId || topic.projectId,
+        repositoryId: directProject.repositoryId || topic.repositoryId,
+        worktreeId: directProject.worktreeId,
+        worktreePath: directProject.workspaceRoot,
+        branch: directProject.branch,
+        localAvailable: true,
+      };
+    }
+
     if (!topic.projectId) return undefined;
     const activeInProj = topics.filter(
       (t) => t.projectId === topic.projectId && t.status !== 'resolved',
     );
     if (activeInProj.length === 1) {
-      return workspaceSessions
-        .filter((ws) => ws.projectId === topic.projectId && ws.dirty)
-        .sort((a, b) => Date.parse(b.updatedAt || '') - Date.parse(a.updatedAt || ''))[0];
+      const candidates = sortByLocalAndTime(
+        workspaceSessions.filter((ws) => ws.projectId === topic.projectId && ws.dirty),
+      );
+      if (candidates.length > 0) return annotate(candidates[0]!);
     }
     return undefined;
+  };
+
+  const freezeTopicWorkspace = async (topic: CollabTopic, worktreePathOverride?: string) => {
+    const ws = topicWorkspaceSession(topic);
+    const wtPath =
+      (worktreePathOverride ?? '').trim() ||
+      (ws?.localAvailable !== false ? (ws?.worktreePath ?? '').trim() : '') ||
+      (topicPtySession(topic.id)?.worktreePath ?? '').trim() ||
+      (resolveTopicProject(topic)?.workspaceRoot ?? '').trim();
+    if (!wtPath) {
+      throw new Error('未找到当前任务对应的本机工作区路径');
+    }
+    const url = `${base.replace(/\/+$/, '')}/api/v1/work-items/${encodeURIComponent(topic.id)}/candidates/cand_local/local-freeze`;
+    const resp = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        worktreePath: wtPath,
+        projectId: topic.projectId || ws?.projectId || '',
+        repositoryId: topic.repositoryId || ws?.repositoryId || '',
+      }),
+    });
+    const resData = (await resp.json().catch(() => ({}))) as {
+      ok?: boolean;
+      error?: string;
+      manifest?: { versionLabel?: string };
+    };
+    if (!resp.ok || !resData.ok) {
+      throw new Error(resData.error || `封版同步失败 (HTTP ${resp.status})`);
+    }
+    await data.refresh(topic.id);
+    opts?.onCompanionRefresh?.();
+    notify(`已封版并同步候选版 ${resData.manifest?.versionLabel || ''}，可立即体验或邀请签收`);
   };
 
   const stopTopicPty = async (sessionId: string) => {
@@ -1238,6 +1372,7 @@ export function useStudioCanvas(
     workspaceSessions,
     topicPtySession,
     topicWorkspaceSession,
+    freezeTopicWorkspace,
     stopTopicPty,
     refreshPtySessions,
     wakeTopicTerminal,

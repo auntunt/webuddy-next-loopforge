@@ -53,7 +53,7 @@ export function FocusFlowCockpit({ s }: { s: Studio }) {
   const [revision, setRevision] = useState("");
   const [selection, setSelection] = useState<Record<string, string>>({});
   const scope = JSON.stringify([s.dimension, s.space]);
-  const cards = useTaskCards(s.topics, s.details);
+  const cards = useTaskCards(s.topics, s.details, s.topicPtySession, s.topicWorkspaceSession);
   const chosen = selection[scope];
   const card = cards.find((c) => c.topic.id === chosen) ?? cards[0];
   const id = card?.topic.id ?? scope;
@@ -195,6 +195,35 @@ export function FocusFlowCockpit({ s }: { s: Studio }) {
           {stage === 1 && (
             <>
               <h3>AI 执行状态</h3>
+              {card?.ws && (
+                <div
+                  data-wb="flow-live-ws-monitor"
+                  className="mb-3 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-3 py-2 text-[12px] text-emerald-900 dark:text-emerald-100"
+                >
+                  <div className="font-semibold text-emerald-700 dark:text-emerald-300">
+                    ● 实时施工监测：{card.ws.ownerName || "本机"} · {card.ws.toolId || "CLI"} ·{" "}
+                    {card.ws.dirtySummary || (card.ws.dirty ? "有未提交改动" : "施工中")}
+                  </div>
+                  {(card.ws.modifiedFiles?.length ?? 0) > 0 && (
+                    <div className="mt-0.5 font-mono text-[11px] opacity-85">
+                      {card.ws.modifiedFiles!.slice(0, 5).join("、")}
+                    </div>
+                  )}
+                  {card.ws.localAvailable !== false && card.ws.worktreePath && card.ws.dirty && (
+                    <button
+                      type="button"
+                      data-wb="flow-ws-freeze-btn"
+                      disabled={s.busy || s.offline}
+                      onClick={() =>
+                        void s.perform(() => s.freezeTopicWorkspace(card.topic, card.ws!.worktreePath))
+                      }
+                      className="mt-2 rounded border border-emerald-600 bg-emerald-600 px-3 py-1 text-[11.5px] font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
+                    >
+                      ↑ 一键封版并提交候选版
+                    </button>
+                  )}
+                </div>
+              )}
               <p role="status">
                 {card?.model || s.device.label} · {card?.blocked || card?.phase || "尚未启动"}{" "}
                 <RunProgress phase={card?.phase} />

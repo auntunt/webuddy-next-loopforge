@@ -278,8 +278,14 @@ export function taskPresentation(
       return labels[outcome.status];
     }
     const hasCurrentCandidate = Boolean(detail?.deliverySheet?.currentCandidate);
-    const stageStr = detail?.deliverySheet?.deliveryStage ?? topic.deliveryStage ?? '';
-    if (!hasCurrentCandidate && stageStr === 'running') {
+    const topicStage = (topic.deliveryStage ?? '').toLowerCase();
+    const sheetStage = detail?.deliverySheet?.deliveryStage ?? '';
+    if (
+      !hasCurrentCandidate &&
+      (topicStage === 'running' ||
+        topicStage === 'verifying' ||
+        (!topicStage && sheetStage === 'in_verification'))
+    ) {
       return '正在做';
     }
     if (state === '待验收' || detail?.deliverySheet?.deliveryStage === 'tech_ready') {

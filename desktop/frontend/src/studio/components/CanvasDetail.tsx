@@ -1162,29 +1162,11 @@ export function CanvasDetail({
                     disabled={unavailable}
                     onClick={() =>
                       void s.perform(async () => {
-                        const wtPath =
-                          ptySession?.worktreePath || s.resolveTopicProject(topic)?.workspaceRoot || '';
-                        const url = `${s.base.replace(/\/+$/, '')}/api/v1/work-items/${encodeURIComponent(topic.id)}/candidates/cand_local/local-freeze`;
-                        const resp = await fetch(url, {
-                          method: 'POST',
-                          headers: { 'Content-Type': 'application/json' },
-                          body: JSON.stringify({
-                            worktreePath: wtPath,
-                            projectId: topic.projectId || '',
-                            repositoryId: topic.repositoryId || '',
-                          }),
-                        });
-                        const data = (await resp.json().catch(() => ({}))) as {
-                          ok?: boolean;
-                          error?: string;
-                          manifest?: { versionLabel?: string };
-                        };
-                        if (!resp.ok || !data.ok) {
-                          throw new Error(data.error || `提交候选版失败 (HTTP ${resp.status})`);
-                        }
-                        await s.refresh(topic.id);
+                        await s.freezeTopicWorkspace(
+                          topic,
+                          ptySession?.worktreePath || s.resolveTopicProject(topic)?.workspaceRoot || '',
+                        );
                         setSection('delivery');
-                        s.notify(`已提交候选版 ${data.manifest?.versionLabel || ''}，可立即体验或邀请验收`);
                       })
                     }
                   >
@@ -1284,7 +1266,7 @@ export function CanvasDetail({
                   </span>
                 )}
               </div>
-              {ws.worktreePath && !s.offline && !s.local[topic.id] && (
+              {ws.localAvailable !== false && ws.worktreePath && !s.offline && !s.local[topic.id] && (
                 <div className="mt-2 flex flex-wrap gap-2">
                   <button
                     type="button"
@@ -1292,32 +1274,13 @@ export function CanvasDetail({
                     disabled={unavailable}
                     onClick={() =>
                       void s.perform(async () => {
-                        const url = `${s.base.replace(/\/+$/, '')}/api/v1/work-items/${encodeURIComponent(topic.id)}/candidates/cand_local/local-freeze`;
-                        const resp = await fetch(url, {
-                          method: 'POST',
-                          headers: { 'Content-Type': 'application/json' },
-                          body: JSON.stringify({
-                            worktreePath: ws.worktreePath,
-                            projectId: topic.projectId || '',
-                            repositoryId: topic.repositoryId || '',
-                          }),
-                        });
-                        const data = (await resp.json().catch(() => ({}))) as {
-                          ok?: boolean;
-                          error?: string;
-                          manifest?: { versionLabel?: string };
-                        };
-                        if (!resp.ok || !data.ok) {
-                          throw new Error(data.error || `封版同步失败 (HTTP ${resp.status})`);
-                        }
-                        await s.refresh(topic.id);
+                        await s.freezeTopicWorkspace(topic, ws.worktreePath);
                         setSection('delivery');
-                        s.notify(`已封版并同步候选版 ${data.manifest?.versionLabel || ''}`);
                       })
                     }
                     className="rounded border border-[var(--primary)] bg-[var(--primary)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--primary-foreground)] hover:brightness-110 disabled:opacity-50"
                   >
-                    ↑ 封版并同步为候选版
+                    ↑ 一键封版并提交候选版
                   </button>
                 </div>
               )}
