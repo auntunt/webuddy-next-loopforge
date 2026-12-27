@@ -172,6 +172,43 @@ func (d deps) requestUserWithTokenPolicy(r *http.Request, allowBearer bool) (*au
 			return nil, "", tokenScopePolicy{}, false
 		}
 	}
+	if staffName := gatewayLoginName(r); staffName != "" {
+		staffID, _ := strconv.Atoi(strings.TrimSpace(getHeaderCaseInsensitive(r, "Staffid")))
+		if staffID == 0 {
+			staffID, _ = strconv.Atoi(strings.TrimSpace(getHeaderCaseInsensitive(r, "x-staff-id")))
+		}
+		user := &auth.User{
+			StaffID:     staffID,
+			LoginName:   staffName,
+			ChineseName: staffName,
+			AuthTime:    time.Now().UTC(),
+		}
+		if d.repo != nil {
+			if existing, ok := d.repo.UserByLoginName(staffName); ok {
+				user.ID = existing.ID
+				if existing.ChineseName != "" {
+					user.ChineseName = existing.ChineseName
+				}
+				if existing.DeptName != "" {
+					user.DeptName = existing.DeptName
+				}
+				if existing.DeptID > 0 {
+					user.DeptID = existing.DeptID
+				}
+				if existing.StaffID > 0 && user.StaffID == 0 {
+					user.StaffID = existing.StaffID
+				}
+			} else if putErr := d.repo.PutUser(user.ToDomain()); putErr == nil {
+				if saved, ok := d.repo.UserByLoginName(staffName); ok {
+					user.ID = saved.ID
+				}
+			}
+		}
+		if d.isUserDisabled(user.ID, user.LoginName) {
+			return nil, "", tokenScopePolicy{}, false
+		}
+		return user, "", tokenScopePolicy{}, true
+	}
 	cookie, err := r.Cookie(authCookieName)
 	if err != nil || cookie.Value == "" {
 		u, ok := d.previewLocalAuthUser()

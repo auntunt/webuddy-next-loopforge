@@ -423,11 +423,23 @@ func (h *authHandlers) feishuOAuthStatus(c *gin.Context) {
 	c.Header("Cache-Control", "no-store")
 	cfg := h.resolveFeishuOAuthConfig(c.Request)
 	c.JSON(http.StatusOK, gin.H{
-		"enabled":     cfg.Enabled(),
+		"enabled":     cfg.Enabled() || trustGatewayIdentityHeaders(),
 		"appId":       cfg.AppID,
 		"loginUrl":    feishuLoginPath,
 		"redirectUri": cfg.RedirectURI,
 	})
+}
+
+func (h *authHandlers) hasValidAuthCookie(r *http.Request) bool {
+	cookie, err := r.Cookie(authCookieName)
+	if err != nil || cookie == nil || cookie.Value == "" {
+		return false
+	}
+	if h.isSessionRevoked(cookie.Value) {
+		return false
+	}
+	user, err := h.getAuthClient().ParseSignedUser(cookie.Value)
+	return err == nil && user != nil && !user.IsGuest && !authSessionExpired(user)
 }
 
 // GET /api/auth/feishu/login and alias GET /api/auth/feishu/start
@@ -436,6 +448,13 @@ func (h *authHandlers) feishuOAuthLogin(c *gin.Context) {
 	next := safeFeishuNext(c.Query("next"))
 	cfg := h.resolveFeishuOAuthConfig(c.Request)
 	if !cfg.Enabled() {
+		if trustGatewayIdentityHeaders() {
+			if !h.hasValidAuthCookie(c.Request) {
+				h.clearAuthCookie(c.Writer, c.Request)
+			}
+			c.Redirect(http.StatusFound, "/gateway-sso?next="+url.QueryEscape(next))
+			return
+		}
 		c.Redirect(http.StatusFound, feishuFailTarget(next, "飞书登录尚未配置，请联系管理员配置飞书应用。"))
 		return
 	}
@@ -446,6 +465,51 @@ func (h *authHandlers) feishuOAuthLogin(c *gin.Context) {
 		return
 	}
 	c.Redirect(http.StatusFound, cfg.authorizeURL(state))
+}
+
+// GET /gateway-sso completes login behind an authenticating reverse proxy
+// (e.g. Nginx auth_request -> feishu-sso injecting Staffname + gateway secret).
+func (h *authHandlers) gatewaySSOComplete(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+	next := safeFeishuNext(c.Query("next"))
+	if next == "" {
+		next = "/"
+	}
+	if staffName := gatewayLoginName(c.Request); staffName != "" {
+		user := &auth.User{
+			LoginName:   staffName,
+			ChineseName: staffName,
+			AuthTime:    time.Now().UTC(),
+		}
+		h.syncAuthUserRecord(user, "gateway")
+		if h.isUserDisabled(user.ID, user.LoginName) {
+			h.clearAuthCookie(c.Writer, c.Request)
+			c.Redirect(http.StatusFound, feishuFailTarget(next, "账号已被停用，请联系管理员"))
+			return
+		}
+		if strings.TrimSpace(user.AvatarURL) == "" {
+			user.AvatarURL = auth.AvatarURL(user.LoginName, 100)
+		}
+		if token, signErr := h.getAuthClient().SignUser(user); signErr == nil && token != "" {
+			h.setAuthCookie(c.Writer, c.Request, token)
+		}
+		c.Redirect(http.StatusFound, next)
+		return
+	}
+	if cookie, err := c.Request.Cookie(authCookieName); err == nil && cookie != nil && cookie.Value != "" && !h.isSessionRevoked(cookie.Value) {
+		if user, parseErr := h.getAuthClient().ParseSignedUser(cookie.Value); parseErr == nil && user != nil && !user.IsGuest && !authSessionExpired(user) {
+			h.syncAuthUserRecord(user, "cookie")
+			if !h.isUserDisabled(user.ID, user.LoginName) {
+				if token, signErr := h.getAuthClient().SignUser(user); signErr == nil && token != "" {
+					h.setAuthCookie(c.Writer, c.Request, token)
+				}
+				c.Redirect(http.StatusFound, next)
+				return
+			}
+		}
+	}
+	h.clearAuthCookie(c.Writer, c.Request)
+	c.Redirect(http.StatusFound, feishuFailTarget(next, "飞书网关登录未完成，请重新登录。"))
 }
 
 // GET /api/auth/feishu/callback

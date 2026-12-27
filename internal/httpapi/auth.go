@@ -359,6 +359,8 @@ func (h *authHandlers) authCurrent(c *gin.Context) {
 					return
 				}
 			}
+		} else {
+			h.clearAuthCookie(c.Writer, r)
 		}
 	}
 

@@ -564,6 +564,7 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 	g.GET("/api/auth/feishu/login", api.auth.feishuOAuthLogin)
 	g.GET("/api/auth/feishu/start", api.auth.feishuOAuthLogin)
 	g.GET("/api/auth/feishu/callback", api.auth.feishuOAuthCallback)
+	g.GET("/gateway-sso", api.auth.gatewaySSOComplete)
 	g.GET("/api/auth/github", api.github.status)
 	g.PUT("/api/auth/github/config", api.github.configure)
 	g.POST("/api/auth/github/device", api.github.start)
