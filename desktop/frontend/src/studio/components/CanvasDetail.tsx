@@ -1153,8 +1153,66 @@ export function CanvasDetail({
               >
                 重新打开并继续改
               </button>
+            ) : status === '正在做' ? (
+              <>
+                {(ptySession?.worktreePath || s.resolveTopicProject(topic)?.workspaceRoot) && (
+                  <button
+                    type="button"
+                    data-wb="freeze-running-candidate-btn"
+                    disabled={unavailable}
+                    onClick={() =>
+                      void s.perform(async () => {
+                        const wtPath =
+                          ptySession?.worktreePath || s.resolveTopicProject(topic)?.workspaceRoot || '';
+                        const url = `${s.base.replace(/\/+$/, '')}/api/v1/work-items/${encodeURIComponent(topic.id)}/candidates/cand_local/local-freeze`;
+                        const resp = await fetch(url, {
+                          method: 'POST',
+                          headers: { 'Content-Type': 'application/json' },
+                          body: JSON.stringify({
+                            worktreePath: wtPath,
+                            projectId: topic.projectId || '',
+                            repositoryId: topic.repositoryId || '',
+                          }),
+                        });
+                        const data = (await resp.json().catch(() => ({}))) as {
+                          ok?: boolean;
+                          error?: string;
+                          manifest?: { versionLabel?: string };
+                        };
+                        if (!resp.ok || !data.ok) {
+                          throw new Error(data.error || `提交候选版失败 (HTTP ${resp.status})`);
+                        }
+                        await s.refresh(topic.id);
+                        setSection('delivery');
+                        s.notify(`已提交候选版 ${data.manifest?.versionLabel || ''}，可立即体验或邀请验收`);
+                      })
+                    }
+                  >
+                    ↑ 提交本机改动为候选版
+                  </button>
+                )}
+                {ptySession && s.openLocalTerminal && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      close();
+                      s.openLocalTerminal?.(ptySession.worktreeId, ptySession.id);
+                    }}
+                  >
+                    切到本地终端 →
+                  </button>
+                )}
+                {!loopActive && !ptyRunning && canStartLocally && (
+                  <button
+                    type="button"
+                    disabled={unavailable || retryDevice.status === 'offline'}
+                    onClick={() => void s.perform(() => start('', retryDevice.id))}
+                  >
+                    用 {retryDevice.label} 启动执行
+                  </button>
+                )}
+              </>
             ) : (
-              status !== '正在做' &&
               canStartLocally && (
                 <>
                   <button

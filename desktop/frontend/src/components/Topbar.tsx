@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Home, ChevronDown, ExternalLink, GitBranch, PanelLeft, PanelRight, Terminal } from 'lucide-react';
+import { Home, ChevronDown, ExternalLink, GitBranch, PanelLeft, PanelRight, Terminal, UploadCloud } from 'lucide-react';
 import type { BackgroundSummary } from '../lib/backgroundState';
 import type { ToolInfo, WorktreeStatus } from '../lib/types';
 
@@ -17,6 +17,8 @@ interface TopbarProps {
   onLaunchTUI: (toolId: string) => void;
   onWakeDesktop: (toolId: string, inTerminal?: boolean) => void;
   onChangeLayout: (n: 1 | 2 | 4) => void;
+  onSyncCandidate?: () => void;
+  syncBusy?: boolean;
 }
 
 export function Topbar(props: TopbarProps) {
@@ -92,8 +94,27 @@ export function Topbar(props: TopbarProps) {
         </div>
       </div>
 
-      {/* Right: Quiet TUI launchers + IDE dropdown + 1/2/4 layout + Drawer toggle */}
+      {/* Right: Sync-to-Canvas + Quiet TUI launchers + IDE dropdown + 1/2/4 layout + Drawer toggle */}
       <div className="wails-no-drag flex items-center gap-1.5">
+        {worktree && !worktree.localOnly && (worktree.projectId || worktree.ticketId) && props.onSyncCandidate && (
+          <button
+            type="button"
+            data-testid="topbar-sync-candidate-btn"
+            disabled={props.syncBusy}
+            onClick={props.onSyncCandidate}
+            title="将当前工作区改动冻结为候选版，同步到协作画布与网页端供体验验收"
+            className="flex h-7 items-center gap-1 rounded-md border border-[var(--primary)] bg-[var(--primary)] px-2.5 text-[12px] font-medium text-[var(--primary-foreground)] transition hover:brightness-110 disabled:opacity-60"
+          >
+            <UploadCloud className="h-3.5 w-3.5" />
+            <span>
+              {props.syncBusy
+                ? '正在同步候选版…'
+                : (worktree.dirtyCount ?? 0) > 0
+                  ? `同步到协作 (${worktree.dirtyCount} 改动)`
+                  : '同步到协作画布'}
+            </span>
+          </button>
+        )}
         <div className="hidden items-center gap-1 sm:flex">
           {availTUIs.map(t => (
             <button

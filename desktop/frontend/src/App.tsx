@@ -194,6 +194,56 @@ export default function App() {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [newWtOpen, setNewWtOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [syncCandidateBusy, setSyncCandidateBusy] = useState(false);
+
+  const handleSyncWorktreeToCanvas = async () => {
+    if (!currentWorktree || syncCandidateBusy) return;
+    setSyncCandidateBusy(true);
+    try {
+      const base = (await getBridgeURL()).replace(/\/+$/, '');
+      let targetTopicId = (currentWorktree.ticketId || '').trim();
+      if (!targetTopicId && currentWorktree.projectId) {
+        const resp = await fetch(`${base}/api/v1/work-items?projectId=${encodeURIComponent(currentWorktree.projectId)}`);
+        const data = (await resp.json().catch(() => ({}))) as {
+          items?: Array<{ id: string; status?: string; updatedAt?: string }>;
+          workItems?: Array<{ id: string; status?: string; updatedAt?: string }>;
+        };
+        const list = data.items || data.workItems || [];
+        const active = list
+          .filter(it => it.status !== 'resolved')
+          .sort((a, b) => Date.parse(b.updatedAt || '') - Date.parse(a.updatedAt || ''));
+        if (active.length === 0) {
+          throw new Error('当前项目暂无进行中的协作事项，请先在画布创建事项后再同步候选版');
+        }
+        targetTopicId = active[0].id;
+      }
+      if (!targetTopicId) {
+        throw new Error('当前工作区未绑定协作事项或项目');
+      }
+      const freezeResp = await fetch(
+        `${base}/api/v1/work-items/${encodeURIComponent(targetTopicId)}/candidates/cand_local/local-freeze`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            worktreePath: currentWorktree.path,
+            projectId: currentWorktree.projectId || '',
+            repositoryId: (currentWorktree as typeof currentWorktree & { repoId?: string }).repoId || '',
+          }),
+        },
+      );
+      const freezeData = (await freezeResp.json().catch(() => ({}))) as { ok?: boolean; error?: string; manifest?: { versionLabel?: string } };
+      if (!freezeResp.ok || !freezeData.ok) {
+        throw new Error(freezeData.error || `同步候选版失败 (HTTP ${freezeResp.status})`);
+      }
+      loadState();
+      notify(`已同步为候选版 ${freezeData.manifest?.versionLabel || ''}，可在「协作画布」或网页端立即体验`, 'ok');
+    } catch (e) {
+      notify((e as Error).message || '同步到协作画布失败', 'err');
+    } finally {
+      setSyncCandidateBusy(false);
+    }
+  };
   const [settingsInitialError, setSettingsInitialError] = useState('');
   const [onboardingStatus, setOnboardingStatus] = useState<OnboardingStatus | null>(null);
   const onboardingStatusRef = useRef<OnboardingStatus | null>(null);
@@ -1986,6 +2036,8 @@ export default function App() {
           onLaunchTUI={launchTUI}
           onWakeDesktop={wakeDesktop}
           onChangeLayout={setLayoutCount}
+          syncBusy={syncCandidateBusy}
+          onSyncCandidate={() => void handleSyncWorktreeToCanvas()}
         />
 
         <div className="flex min-h-0 flex-1 overflow-hidden">
