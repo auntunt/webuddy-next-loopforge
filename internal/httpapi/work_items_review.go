@@ -54,7 +54,7 @@ func (h *workItemsHandlers) checkHumanReviewerEligible(wi domain.WorkItem, cand 
 			if wi.AssigneeUserID > 0 && actorUID == wi.AssigneeUserID {
 				return http.StatusUnprocessableEntity, "self_review_forbidden", "执行人不能自审自己的工作项 (Writer != Reviewer)"
 			}
-			if wi.ReviewerUserID == 0 && wi.CreatedByUserID > 0 && actorUID == wi.CreatedByUserID && cand.WriterKind == "human" {
+			if wi.ReviewerUserID == 0 && wi.CreatedByUserID > 0 && actorUID == wi.CreatedByUserID && cand.WriterKind == "human" && strings.TrimSpace(cand.WriterID) == "" && wi.AssigneeUserID == 0 {
 				return http.StatusUnprocessableEntity, "self_review_forbidden", "创建人/作者不能在未指定独立复核人时自审 (Writer != Reviewer)"
 			}
 			if cand.WriterKind == "human" && actor != nil {
