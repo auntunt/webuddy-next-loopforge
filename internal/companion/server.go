@@ -947,7 +947,11 @@ func NewServer(svc *Service) http.Handler {
 		}
 		store := GitKBStore{cfg: svc.Config()}
 		_ = store.ensureLocalGitKBInitialized(c.Request.Context())
-		res, err := store.Publish(c.Request.Context(), req)
+		localReq := req
+		if strings.TrimSpace(store.cfg.GitKBRepoURL) == "" {
+			localReq.Push = false
+		}
+		res, err := store.Publish(c.Request.Context(), localReq)
 		if err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": redactSecrets(err.Error())})
 			return
