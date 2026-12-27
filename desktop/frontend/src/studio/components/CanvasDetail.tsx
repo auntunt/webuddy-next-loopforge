@@ -264,7 +264,7 @@ function TeamChat({
       <div ref={messages} data-wb="messages">
         <article data-wb="bubble" data-original="">
           <small>{displayName(topic.createdBy || '')}</small>
-          <p>{metadata(topic).rawSpoken || topic.docMarkdown}</p>
+          <p>{metadata(topic).rawSpoken || topic.docMarkdown || topic.title}</p>
           {detail?.sources.map((src) => (
             <Preview
               key={src.id}
@@ -445,6 +445,10 @@ export function CanvasDetail({
   const meta = metadata(topic);
   const ptySession = s.topicPtySession?.(topic.id);
   const ptyRunning = Boolean(ptySession && ptySession.state !== 'exited');
+  const liveWs = s.topicWorkspaceSession(topic);
+  const hasLocalDirtyWs = Boolean(
+    liveWs && liveWs.localAvailable !== false && liveWs.worktreePath && liveWs.dirty,
+  );
   const loopSuperseded = isLoopSupersededByDelivery(detail, loop);
   const loopActive = Boolean(
     loop && ['queued', 'running', 'verifying'].includes(loop.status) && !loopSuperseded,
@@ -1155,24 +1159,25 @@ export function CanvasDetail({
               </button>
             ) : status === '正在做' ? (
               <>
-                {(ptySession?.worktreePath || s.resolveTopicProject(topic)?.workspaceRoot) && (
-                  <button
-                    type="button"
-                    data-wb="freeze-running-candidate-btn"
-                    disabled={unavailable}
-                    onClick={() =>
-                      void s.perform(async () => {
-                        await s.freezeTopicWorkspace(
-                          topic,
-                          ptySession?.worktreePath || s.resolveTopicProject(topic)?.workspaceRoot || '',
-                        );
-                        setSection('delivery');
-                      })
-                    }
-                  >
-                    ↑ 提交本机改动为候选版
-                  </button>
-                )}
+                {!hasLocalDirtyWs &&
+                  (ptySession?.worktreePath || s.resolveTopicProject(topic)?.workspaceRoot) && (
+                    <button
+                      type="button"
+                      data-wb="freeze-running-candidate-btn"
+                      disabled={unavailable}
+                      onClick={() =>
+                        void s.perform(async () => {
+                          await s.freezeTopicWorkspace(
+                            topic,
+                            ptySession?.worktreePath || s.resolveTopicProject(topic)?.workspaceRoot || '',
+                          );
+                          setSection('delivery');
+                        })
+                      }
+                    >
+                      ↑ 提交本机改动为候选版
+                    </button>
+                  )}
                 {ptySession && s.openLocalTerminal && (
                   <button
                     type="button"
@@ -1184,7 +1189,7 @@ export function CanvasDetail({
                     切到本地终端 →
                   </button>
                 )}
-                {!loopActive && !ptyRunning && canStartLocally && (
+                {!loopActive && !ptyRunning && !hasLocalDirtyWs && canStartLocally && (
                   <button
                     type="button"
                     disabled={unavailable || retryDevice.status === 'offline'}
@@ -1237,7 +1242,7 @@ export function CanvasDetail({
           )}
         </div>
         {(() => {
-          const ws = s.topicWorkspaceSession(topic);
+          const ws = liveWs;
           if (!ws) return null;
           const files = ws.modifiedFiles ?? [];
           const lastTime = ws.updatedAt
@@ -1271,6 +1276,7 @@ export function CanvasDetail({
                   <button
                     type="button"
                     data-wb="ws-freeze-candidate-btn"
+                    data-wb-btn="ws-freeze"
                     disabled={unavailable}
                     onClick={() =>
                       void s.perform(async () => {
@@ -1278,10 +1284,22 @@ export function CanvasDetail({
                         setSection('delivery');
                       })
                     }
-                    className="rounded border border-[var(--primary)] bg-[var(--primary)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--primary-foreground)] hover:brightness-110 disabled:opacity-50"
                   >
                     ↑ 一键封版并提交候选版
                   </button>
+                  {ws.worktreeId && s.openLocalTerminal && (
+                    <button
+                      type="button"
+                      data-wb="ws-open-terminal-btn"
+                      data-wb-btn="ws-terminal"
+                      onClick={() => {
+                        close();
+                        s.openLocalTerminal?.(ws.worktreeId);
+                      }}
+                    >
+                      {'>_'} 查看本地终端
+                    </button>
+                  )}
                 </div>
               )}
             </div>

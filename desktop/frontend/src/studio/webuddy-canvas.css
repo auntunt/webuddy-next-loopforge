@@ -5022,6 +5022,42 @@
 .dark .wb-desk [data-wb="studio"] button[data-variant="default"] {
   color: #151514;
 }
+.wb-desk [data-wb="studio"] button[data-wb-btn="ws-freeze"],
+[data-wb="studio"] button[data-wb-btn="ws-freeze"] {
+  background: #059669;
+  border: 1px solid #047857;
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.35;
+  padding: 6px 12px;
+  border-radius: 8px;
+  text-align: center;
+  white-space: nowrap;
+}
+.wb-desk [data-wb="studio"] button[data-wb-btn="ws-freeze"]:hover:not(:disabled),
+[data-wb="studio"] button[data-wb-btn="ws-freeze"]:hover:not(:disabled) {
+  background: #047857;
+  color: #ffffff;
+}
+.wb-desk [data-wb="studio"] button[data-wb-btn="ws-terminal"],
+[data-wb="studio"] button[data-wb-btn="ws-terminal"] {
+  background: rgba(255, 255, 255, 0.88);
+  border: 1px solid rgba(5, 150, 105, 0.38);
+  color: #065f46;
+  font-size: 12px;
+  font-weight: 560;
+  line-height: 1.35;
+  padding: 6px 10px;
+  border-radius: 8px;
+  white-space: nowrap;
+}
+.dark .wb-desk [data-wb="studio"] button[data-wb-btn="ws-terminal"],
+.dark [data-wb="studio"] button[data-wb-btn="ws-terminal"] {
+  background: rgba(6, 78, 59, 0.38);
+  border-color: rgba(52, 211, 153, 0.42);
+  color: #a7f3d0;
+}
 [data-wb="role-chips"] {
   display: flex;
   flex-wrap: wrap;

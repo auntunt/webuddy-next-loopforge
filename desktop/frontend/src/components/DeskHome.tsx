@@ -871,9 +871,7 @@ export function DeskHome(p: HomeProps) {
                     <Folder size={16} />
                     <span>{w.title || w.branch}</span>
                     {w.dirtyCount > 0 && (
-                      <em style={{ marginLeft: 'auto', fontSize: '10.5px', color: '#059669', fontStyle: 'normal', fontWeight: 600 }}>
-                        {w.dirtyCount} 改动
-                      </em>
+                      <span className="wb-dirty-pill">{w.dirtyCount} 改动</span>
                     )}
                     {w.activeSessions > 0 && <i className="wb-live" aria-label="有活动会话" />}
                   </button>

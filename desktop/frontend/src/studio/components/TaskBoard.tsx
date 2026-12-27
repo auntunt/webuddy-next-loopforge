@@ -325,12 +325,12 @@ export function TaskCard({
           <button
             type="button"
             data-wb="task-card-freeze-btn"
+            data-wb-btn="ws-freeze"
             disabled={busy}
             onClick={(e) => {
               e.stopPropagation();
               onFreezeWorkspace(topic, ws);
             }}
-            className="rounded border border-emerald-600 bg-emerald-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
           >
             ↑ 一键封版并提交候选版
           </button>
@@ -339,11 +339,11 @@ export function TaskCard({
           <button
             type="button"
             data-wb="task-card-terminal-btn"
+            data-wb-btn="ws-terminal"
             onClick={(e) => {
               e.stopPropagation();
               onOpenWorkspaceTerminal(ws.worktreeId);
             }}
-            className="rounded border border-emerald-500/40 bg-white/70 px-2 py-1 text-[11px] font-medium text-emerald-800 hover:bg-white dark:bg-black/25 dark:text-emerald-200 dark:hover:bg-black/40"
           >
             {'>_'} 查看本地终端
           </button>

@@ -213,11 +213,12 @@ export function FocusFlowCockpit({ s }: { s: Studio }) {
                     <button
                       type="button"
                       data-wb="flow-ws-freeze-btn"
+                      data-wb-btn="ws-freeze"
                       disabled={s.busy || s.offline}
                       onClick={() =>
                         void s.perform(() => s.freezeTopicWorkspace(card.topic, card.ws!.worktreePath))
                       }
-                      className="mt-2 rounded border border-emerald-600 bg-emerald-600 px-3 py-1 text-[11.5px] font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
+                      className="mt-2"
                     >
                       ↑ 一键封版并提交候选版
                     </button>
