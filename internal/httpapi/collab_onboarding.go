@@ -1029,10 +1029,38 @@ func (h *collabOnboardingHandlers) buildVerifiedSessionSnapshot(user *auth.User,
 				devSummary.OnlineCount++
 			}
 		}
+		seenDeviceIDs := map[string]bool{}
 		if compDevices, err := h.repo.ListCollabDevices(); err == nil {
 			for _, d := range compDevices {
 				if !strings.EqualFold(strings.TrimSpace(d.Status), "online") {
 					continue
+				}
+				did := strings.TrimSpace(d.ID)
+				if did != "" {
+					seenDeviceIDs[did] = true
+				}
+				devSummary.OnlineCount++
+				if uid > 0 && d.OwnerUserID == uid {
+					devSummary.OwnOnlineCount++
+				} else {
+					devSummary.TeamOnlineCount++
+				}
+			}
+		}
+		if hubDevices, err := h.repo.ListCompanionDevices(uid, tid, true); err == nil {
+			for _, d := range hubDevices {
+				did := strings.TrimSpace(d.DeviceID)
+				if did != "" && seenDeviceIDs[did] {
+					continue
+				}
+				if strings.EqualFold(strings.TrimSpace(d.Status), "revoked") {
+					continue
+				}
+				if d.LastHeartbeatAt.IsZero() || time.Since(d.LastHeartbeatAt) > 3*time.Minute {
+					continue
+				}
+				if did != "" {
+					seenDeviceIDs[did] = true
 				}
 				devSummary.OnlineCount++
 				if uid > 0 && d.OwnerUserID == uid {

@@ -490,6 +490,9 @@ func isWebuddyMetaRelPath(rel string) bool {
 	if clean == "" {
 		return false
 	}
+	if clean == ".webuddy/ade.yaml" {
+		return false
+	}
 	if clean == ".webuddy" || strings.HasPrefix(clean, ".webuddy/") {
 		return true
 	}
@@ -666,7 +669,7 @@ func (s *Service) FreezeCandidateSnapshot(ctx context.Context, req FreezeCandida
 	if err != nil || commonDir == "" {
 		return out, fmt.Errorf("worktree is not a valid git repository: %w", err)
 	}
-	_ = ensureGitExclude(commonDir, []string{".webuddy", ".webuddy-handoff.md", ".webuddy-tmh-mcp.json"})
+	_ = ensureGitExclude(commonDir, []string{".webuddy/context*", ".webuddy/notes.md", ".webuddy/*.json", ".webuddy-handoff.md", ".webuddy-tmh-mcp.json"})
 
 	candID := strings.TrimSpace(req.CandidateID)
 	if candID == "" {
@@ -1248,7 +1251,7 @@ func (s *Service) TakeoverFrozenCandidate(ctx context.Context, req TakeoverFroze
 	}
 
 	defer lockRepo(commonDir)()
-	_ = ensureGitExclude(commonDir, []string{".webuddy", ".webuddy-handoff.md", ".webuddy-tmh-mcp.json"})
+	_ = ensureGitExclude(commonDir, []string{".webuddy/context*", ".webuddy/notes.md", ".webuddy/*.json", ".webuddy-handoff.md", ".webuddy-tmh-mcp.json"})
 
 	// Determine a clean independent worktree directory (NEVER touching or overwriting dirty local repos/worktrees).
 	wtBaseRoot := strings.TrimSpace(req.TargetWorktreeRoot)

@@ -442,7 +442,11 @@ func (s *Service) CheckProjectReadiness(ctx context.Context, projectID string) (
 		}
 	}
 	if !out.CodeReady && cfg.RepoPaths != nil {
-		if p := strings.TrimSpace(cfg.RepoPaths["project:"+pid]); p != "" {
+		p := strings.TrimSpace(cfg.RepoPaths["project:"+pid])
+		if p == "" {
+			p = strings.TrimSpace(cfg.RepoPaths[pid])
+		}
+		if p != "" {
 			if top, gErr := gitOutput(ctx, p, "rev-parse", "--show-toplevel"); gErr == nil {
 				out.CodeReady = true
 				out.CodeSourceKind = "local_cached"
@@ -911,6 +915,9 @@ func (s *Service) CreateWorkspaceCheckpoint(ctx context.Context, req CreateCheck
 			bound := ""
 			if s.Config().RepoPaths != nil {
 				bound = strings.TrimSpace(s.Config().RepoPaths["project:"+pid])
+				if bound == "" {
+					bound = strings.TrimSpace(s.Config().RepoPaths[pid])
+				}
 			}
 			if bound == "" || canonTop(bound) != wtPath {
 				return nil, errors.New("该本地目录未绑定到目标团队项目，已拒绝打包上传代码快照")

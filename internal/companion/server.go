@@ -929,11 +929,14 @@ func NewServer(svc *Service) http.Handler {
 	})
 
 	r.POST("/api/kb/git/sync", func(c *gin.Context) {
-		res, err := (GitKBStore{cfg: svc.Config()}).Sync(c.Request.Context())
+		store := GitKBStore{cfg: svc.Config()}
+		_ = store.ensureLocalGitKBInitialized(c.Request.Context())
+		res, err := store.Sync(c.Request.Context())
 		if err != nil {
 			c.JSON(http.StatusBadGateway, gin.H{"error": redactSecrets(err.Error())})
 			return
 		}
+		svc.syncCloudHubKnowledgeIntoLocal(c.Request.Context(), res)
 		c.JSON(http.StatusOK, gin.H{"ok": true, "result": res})
 	})
 	r.POST("/api/kb/git/publish", func(c *gin.Context) {
@@ -942,10 +945,17 @@ func NewServer(svc *Service) http.Handler {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
-		res, err := (GitKBStore{cfg: svc.Config()}).Publish(c.Request.Context(), req)
+		store := GitKBStore{cfg: svc.Config()}
+		_ = store.ensureLocalGitKBInitialized(c.Request.Context())
+		res, err := store.Publish(c.Request.Context(), req)
 		if err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": redactSecrets(err.Error())})
 			return
+		}
+		if svc.API() != nil && svc.canContactCollabServer() {
+			if _, hubErr := svc.API().PublishHubKnowledgeRule(c.Request.Context(), req); hubErr == nil {
+				res.Pushed = true
+			}
 		}
 		c.JSON(http.StatusOK, gin.H{"ok": true, "result": res})
 	})

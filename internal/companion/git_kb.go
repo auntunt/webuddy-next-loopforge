@@ -287,9 +287,8 @@ func (s GitKBStore) syncLocked(ctx context.Context, withSnippets bool) (*GitKBSy
 	}
 	head := ""
 	if _, err := os.Stat(filepath.Join(root, ".git")); err == nil {
-		head, err = gitOutput(ctx, root, "rev-parse", "HEAD")
-		if err != nil {
-			return nil, err
+		if h, hErr := gitOutput(ctx, root, "rev-parse", "HEAD"); hErr == nil {
+			head = h
 		}
 	}
 	res := &GitKBSyncResult{RepoURL: s.cfg.GitKBRepoURL, Branch: branch, LocalPath: root, HeadSHA: strings.TrimSpace(head), SyncedAt: time.Now().UTC().Format(time.RFC3339), Unchanged: unchanged, Dirty: len(dirty) > 0, DirtyFiles: dirty}
