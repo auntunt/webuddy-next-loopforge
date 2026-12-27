@@ -211,7 +211,9 @@ export function useWorkspaceCommands(
       }
       const health = isRemoteDevice ? null : await api.fetchHealth(base).catch(() => null);
       const targetDeviceId = isRemoteDevice ? requestedDevice : health?.deviceId;
-      const tool: 'codex' | 'claude' = opts?.toolId === 'claude' ? 'claude' : 'codex';
+      const rawTool = (opts?.toolId ?? '').trim().toLowerCase();
+      const tool: 'codex' | 'claude' | 'kimi' =
+        rawTool === 'claude' ? 'claude' : rawTool === 'kimi' || rawTool === 'kimi-code' ? 'kimi' : 'codex';
       const validTeamWorktreeId =
         project?.worktreeId && !project.localOnly ? project.worktreeId : undefined;
       const validDispatchBranch = resolveWorktreeDispatchBranch(project);

@@ -235,6 +235,10 @@ func (s *CollabLoopState) ownsExit(session *PTYSession) bool {
 }
 
 func (s *CollabLoopState) defaults() {
+	s.Tool = strings.ToLower(strings.TrimSpace(s.Tool))
+	if s.Tool == "kimi-code" {
+		s.Tool = "kimi"
+	}
 	if s.Tool == "" {
 		s.Tool = "codex"
 	}
@@ -337,7 +341,7 @@ func classifyLoopEnvFailure(err error, output, tool string) *EnvBlockFailure {
 	if errors.Is(err, exec.ErrNotFound) ||
 		strings.Contains(lower, "cli not found on path") ||
 		strings.Contains(lower, "executable file not found") ||
-		(strings.Contains(lower, "command not found") && (strings.Contains(lower, toolName) || strings.Contains(lower, "codex") || strings.Contains(lower, "claude"))) {
+		(strings.Contains(lower, "command not found") && (strings.Contains(lower, toolName) || strings.Contains(lower, "codex") || strings.Contains(lower, "claude") || strings.Contains(lower, "kimi"))) {
 		return &EnvBlockFailure{
 			Reason:     "missing_tool",
 			ErrorClass: "cli_missing",
@@ -480,6 +484,10 @@ func defaultCheckLoopEnv(ctx context.Context, svc *Service, s CollabLoopState) *
 			if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
 				stateDir = filepath.Join(home, ".claude")
 			}
+		}
+	} else if tool == "kimi" || tool == "kimi-code" {
+		if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+			stateDir = filepath.Join(home, ".kimi")
 		}
 	}
 	if stateDir != "" {
@@ -886,8 +894,8 @@ func (l *CollabLoops) StartLoop(s CollabLoopState) (CollabLoopState, error) {
 		}
 	}
 	s.defaults()
-	if s.Tool != "codex" && s.Tool != "claude" {
-		return s, errors.New("tool 必须为 codex 或 claude")
+	if s.Tool != "codex" && s.Tool != "claude" && s.Tool != "kimi" {
+		return s, errors.New("tool 必须为 codex、claude 或 kimi")
 	}
 	if strings.TrimSpace(s.GoalPrompt) == "" && strings.TrimSpace(s.BaseGoalPrompt) == "" {
 		return s, errors.New("缺少任务目标 goalPrompt")
@@ -2014,14 +2022,31 @@ var requiresDecision = regexp.MustCompile(`(?im)^(waiting_human|approval require
 func runLoop(ctx context.Context, s CollabLoopState) (string, error) {
 	timeout := time.Until(s.deadline())
 	promptBytes := len(s.GoalPrompt)
-	if s.Tool == "claude" {
+	tool := strings.ToLower(strings.TrimSpace(s.Tool))
+	if tool == "kimi-code" {
+		tool = "kimi"
+	}
+	if tool == "claude" {
+		claudeBin := firstNonEmptyStr(lookupBinary("claude"), "claude")
 		if promptBytes > maxArgvPromptBytes {
 			if _, _, err := writeManagedPromptFile(s.WorkspacePath, s.GoalPrompt); err != nil {
 				return "", err
 			}
-			return loopCommandWithStdin(ctx, s.WorkspacePath, s.GoalPrompt, "claude", "-p")
+			return loopCommandWithStdin(ctx, s.WorkspacePath, s.GoalPrompt, claudeBin, "-p")
 		}
-		return loopCommand(ctx, s.WorkspacePath, "claude", "-p", "--", s.GoalPrompt)
+		return loopCommand(ctx, s.WorkspacePath, claudeBin, "-p", "--", s.GoalPrompt)
+	}
+	if tool == "kimi" {
+		kimiBin := firstNonEmptyStr(lookupBinary("kimi"), "kimi")
+		if promptBytes > maxArgvPromptBytes {
+			promptPath, _, err := writeManagedPromptFile(s.WorkspacePath, s.GoalPrompt)
+			if err != nil {
+				return "", err
+			}
+			shortPrompt := fmt.Sprintf("请完整阅读并严格执行工作区文件 %s 中的任务指令与约束。", promptPath)
+			return loopCommand(ctx, s.WorkspacePath, kimiBin, "--auto", "-p", shortPrompt)
+		}
+		return loopCommand(ctx, s.WorkspacePath, kimiBin, "--auto", "-p", s.GoalPrompt)
 	}
 	if s.ThreadID != "" {
 		if promptBytes > maxArgvPromptBytes {

@@ -1281,7 +1281,7 @@ export const webuddyCompanionApi = {
       boundWorkspaceId?: string;
       repositoryId?: string;
       baseBranch?: string;
-      tool?: 'codex' | 'claude';
+      tool?: 'codex' | 'claude' | 'kimi';
       note?: string;
       expectedUpdatedAt?: string;
       expectedContextVersion?: number;
@@ -1296,16 +1296,27 @@ export const webuddyCompanionApi = {
         ...(body.baseBranch ? { baseBranch: body.baseBranch } : {}),
       }),
     });
-    const dispatched = await req<{ ok?: boolean; run?: CollabDispatchRunSummary }>(
+    const dispatched = await req<{ ok?: boolean; run?: CollabDispatchRunSummary; deviceOnline?: boolean }>(
       base,
       `/api/v1/work-items/${encodeURIComponent(topicId)}/dispatch`,
-      { method: 'POST', body: JSON.stringify({ executorTool: body.tool, note: body.note }) },
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          ...(body.tool ? { executorTool: body.tool, tool: body.tool } : {}),
+          ...(body.deviceId ? { deviceId: body.deviceId } : {}),
+          ...(body.requestId ? { requestId: body.requestId } : {}),
+          ...(body.repositoryId ? { repositoryId: body.repositoryId } : {}),
+          ...(body.boundWorkspaceId ? { boundWorkspaceId: body.boundWorkspaceId } : {}),
+          ...(body.baseBranch ? { baseBranch: body.baseBranch } : {}),
+          ...(body.note ? { note: body.note } : {}),
+        }),
+      },
     );
     return {
       ok: true,
       topic: workItemToCollabTopic(res.workItem),
       run: dispatched.run,
-      deviceOnline: true,
+      deviceOnline: dispatched.deviceOnline ?? true,
       targetDeviceId: body.deviceId,
     };
   },
@@ -1816,10 +1827,29 @@ export const webuddyCompanionApi = {
         }),
       },
     );
+    let deliveryState: 'dispatched' | 'pending_next_round' | 'waiting_rule_fix' | 'unassigned' = 'pending_next_round';
+    try {
+      await req<{ ok?: boolean }>(
+        base,
+        `/api/v1/work-items/${encodeURIComponent(topicId)}/dispatch`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            nextRound: true,
+            note: body.feedback,
+            ...(body.requestId ? { requestId: body.requestId } : {}),
+          }),
+        },
+      );
+      deliveryState = 'dispatched';
+    } catch {
+      // Keep the submitted disagreement comment intact if local dispatch cannot start yet.
+      deliveryState = 'pending_next_round';
+    }
     return {
       ok: true as const,
-      deliveryState: 'pending_next_round' as const,
-      pendingNextRound: false,
+      deliveryState: deliveryState as 'dispatched' | 'pending_next_round' | 'waiting_rule_fix' | 'unassigned',
+      pendingNextRound: deliveryState === 'pending_next_round',
       deviceOnline: true,
       targetDeviceName: undefined as string | undefined,
       message: undefined as string | undefined,

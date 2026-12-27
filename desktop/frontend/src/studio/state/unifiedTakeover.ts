@@ -958,7 +958,7 @@ export async function claimAndDispatchTeamTopic(params: {
   boundWorkspaceId?: string;
   repositoryId?: string;
   baseBranch?: string;
-  tool: 'codex' | 'claude';
+  tool: 'codex' | 'claude' | 'kimi';
   accept: boolean;
   requestId: string;
   api: UnifiedTakeoverApi;

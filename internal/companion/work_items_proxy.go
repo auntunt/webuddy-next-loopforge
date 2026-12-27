@@ -73,12 +73,7 @@ func (svc *Service) registerWorkItemProxyRoutes(r *gin.Engine) {
 	r.DELETE("/api/v1/work-items/:id", svc.proxyAuthedServerRequest)
 	r.POST("/api/v1/work-items/:id/subtasks", svc.proxyAuthedServerRequest)
 	r.PUT("/api/v1/work-items/:id/policy", svc.proxyAuthedServerRequest)
-	r.POST("/api/v1/work-items/:id/dispatch", func(c *gin.Context) {
-		svc.proxyAuthedServerRequest(c)
-		if c.Writer.Status() < 400 {
-			go svc.PollCollabCommands(context.Background())
-		}
-	})
+	r.POST("/api/v1/work-items/:id/dispatch", svc.handleWorkItemDispatchProxy)
 	r.POST("/api/v1/work-items/:id/entries", svc.proxyAuthedServerRequest)
 	r.PATCH("/api/v1/work-items/:id/entries/:entryId", svc.proxyAuthedServerRequest)
 	r.GET("/api/v1/work-items/:id/candidates", svc.proxyAuthedServerRequest)

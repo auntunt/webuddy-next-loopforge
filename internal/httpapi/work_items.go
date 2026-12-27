@@ -1087,6 +1087,9 @@ func (h *workItemsHandlers) updatePolicy(c *gin.Context) {
 type dispatchWorkItemInput struct {
 	WorkflowID   string `json:"workflowId"`
 	ExecutorTool string `json:"executorTool"`
+	Tool         string `json:"tool"`
+	DeviceID     string `json:"deviceId"`
+	RequestID    string `json:"requestId"`
 	RunnerID     string `json:"runnerId"`
 	SandboxID    string `json:"sandboxId"`
 	Note         string `json:"note"`
@@ -1100,7 +1103,7 @@ func (h *workItemsHandlers) dispatchWorkItemInternal(c *gin.Context, wi domain.W
 	wfID := nonEmptyStr(in.WorkflowID, wi.Policy.WorkflowID)
 	runnerID := nonEmptyStr(in.RunnerID, wi.Policy.RunnerID)
 	sandboxID := nonEmptyStr(in.SandboxID, wi.Policy.SandboxID)
-	tool := nonEmptyStr(in.ExecutorTool, wi.Policy.ExecutorTool)
+	tool := nonEmptyStr(in.ExecutorTool, nonEmptyStr(in.Tool, wi.Policy.ExecutorTool))
 
 	var startedRun *domain.Run
 	if wfID != "" && h.engine != nil {
@@ -1177,6 +1180,9 @@ func (h *workItemsHandlers) dispatchWorkItemInternal(c *gin.Context, wi domain.W
 		MetaJSON: string(adeMustJSON(map[string]any{
 			"round":            updated.ActiveRound,
 			"runId":            updated.ActiveRunID,
+			"tool":             tool,
+			"targetDeviceId":   strings.TrimSpace(in.DeviceID),
+			"requestId":        strings.TrimSpace(in.RequestID),
 			"appliedRules":     appliedRules,
 			"appliedRulesHash": rulesHash,
 		})),
@@ -1206,6 +1212,7 @@ func (h *workItemsHandlers) dispatch(c *gin.Context) {
 		"ok":               true,
 		"workItem":         updated,
 		"run":              run,
+		"deviceOnline":     true,
 		"appliedRules":     appliedRules,
 		"appliedRulesHash": computeAppliedRulesHash(appliedRules),
 	})

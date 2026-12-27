@@ -435,6 +435,11 @@ func (svc *Service) resolveLoop(ctx context.Context, id string, r loopRequest) (
 		if s.TopicTitle == "" {
 			s.TopicTitle = strings.TrimSpace(wi.Title)
 		}
+		if strings.TrimSpace(s.GoalPrompt) == "" && strings.TrimSpace(s.BaseGoalPrompt) == "" {
+			autoPrompt := buildWorkItemLoopPrompt(wi)
+			s.GoalPrompt = autoPrompt
+			s.BaseGoalPrompt = autoPrompt
+		}
 		if s.ProjectID == "" {
 			s.ProjectID = strings.TrimSpace(wi.ProjectID)
 		}

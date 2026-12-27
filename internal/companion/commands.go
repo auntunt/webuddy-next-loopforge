@@ -277,7 +277,10 @@ func PreflightLoop(s CollabLoopState) error {
 	if tool == "" {
 		tool = "codex"
 	}
-	if tool != "codex" && tool != "claude" {
+	if tool == "kimi-code" {
+		tool = "kimi"
+	}
+	if tool != "codex" && tool != "claude" && tool != "kimi" {
 		return fmt.Errorf("不支持的执行工具：%s", tool)
 	}
 	if lookupBinary(tool) == "" {

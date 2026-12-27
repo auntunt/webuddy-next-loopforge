@@ -957,8 +957,9 @@ export function useStudioCanvas(
       }
     }
     const targetDeviceId = isLocalTarget ? await resolveLocalDeviceId() : dest.id;
-    const serverTool: 'codex' | 'claude' =
-      resolveLocalCliTool(dest) === 'claude' ? 'claude' : 'codex';
+    const resolvedTool = resolveLocalCliTool(dest);
+    const serverTool: 'codex' | 'claude' | 'kimi' =
+      resolvedTool === 'claude' ? 'claude' : resolvedTool === 'kimi' || resolvedTool === 'kimi-code' ? 'kimi' : 'codex';
     const trimmedOutline = outline.trim();
     const baseText = (metadata(topic).rawSpoken || topic.docMarkdown || topic.title || '').trim();
     if (trimmedOutline && trimmedOutline !== baseText) {
