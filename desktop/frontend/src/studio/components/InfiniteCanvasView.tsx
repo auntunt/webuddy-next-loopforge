@@ -645,6 +645,24 @@ function Deck({
                     0}{" "}
                   个附件
                 </small>
+                {(() => {
+                  const ws = s.topicWorkspaceSession(topic);
+                  if (!ws) return null;
+                  const topFiles = (ws.modifiedFiles ?? []).slice(0, 2).join("、");
+                  return (
+                    <div
+                      data-wb="live-ws-monitor"
+                      className="mt-1 rounded border border-emerald-500/35 bg-emerald-500/10 px-2 py-1 text-[10.5px] leading-snug text-emerald-800 dark:text-emerald-200"
+                    >
+                      <span className="font-medium">
+                        ● {ws.ownerName || "本机"} · {ws.toolId || "工作区"}
+                      </span>
+                      {" · "}
+                      {ws.dirtySummary || (ws.dirty ? "有未提交改动" : "已就绪")}
+                      {topFiles ? `（${topFiles}${(ws.modifiedFiles?.length ?? 0) > 2 ? " 等" : ""}）` : ""}
+                    </div>
+                  );
+                })()}
                 <CandidateChip detail={s.details[topic.id]} />
               </button>
               {label === "未开始" &&

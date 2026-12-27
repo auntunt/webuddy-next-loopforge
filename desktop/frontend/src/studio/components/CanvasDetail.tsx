@@ -1254,6 +1254,76 @@ export function CanvasDetail({
             </form>
           )}
         </div>
+        {(() => {
+          const ws = s.topicWorkspaceSession(topic);
+          if (!ws) return null;
+          const files = ws.modifiedFiles ?? [];
+          const lastTime = ws.updatedAt
+            ? new Date(ws.updatedAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
+            : '';
+          return (
+            <div
+              data-wb="drawer-live-ws-monitor"
+              className="mx-3 mt-2 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-3 py-2 text-[11.5px]"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-medium text-emerald-800 dark:text-emerald-200">
+                  ● 实时施工监测 · {ws.ownerName || '本机'} · {ws.toolId || 'CLI'}
+                  {ws.branch ? ` (${ws.branch})` : ''}
+                </span>
+                {lastTime && (
+                  <span className="text-[10.5px] opacity-75">最近活跃 {lastTime}</span>
+                )}
+              </div>
+              <div className="mt-1 opacity-90">
+                {ws.dirtySummary || (ws.dirty ? '检测到未提交改动' : '当前工作区干净')}
+                {files.length > 0 && (
+                  <span className="ml-1 font-mono text-[11px]">
+                    {files.slice(0, 5).join('、')}
+                    {files.length > 5 ? ` 等 ${files.length} 个文件` : ''}
+                  </span>
+                )}
+              </div>
+              {ws.worktreePath && !s.offline && !s.local[topic.id] && (
+                <div className="mt-2 flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    data-wb="ws-freeze-candidate-btn"
+                    disabled={unavailable}
+                    onClick={() =>
+                      void s.perform(async () => {
+                        const url = `${s.base.replace(/\/+$/, '')}/api/v1/work-items/${encodeURIComponent(topic.id)}/candidates/cand_local/local-freeze`;
+                        const resp = await fetch(url, {
+                          method: 'POST',
+                          headers: { 'Content-Type': 'application/json' },
+                          body: JSON.stringify({
+                            worktreePath: ws.worktreePath,
+                            projectId: topic.projectId || '',
+                            repositoryId: topic.repositoryId || '',
+                          }),
+                        });
+                        const data = (await resp.json().catch(() => ({}))) as {
+                          ok?: boolean;
+                          error?: string;
+                          manifest?: { versionLabel?: string };
+                        };
+                        if (!resp.ok || !data.ok) {
+                          throw new Error(data.error || `封版同步失败 (HTTP ${resp.status})`);
+                        }
+                        await s.refresh(topic.id);
+                        setSection('delivery');
+                        s.notify(`已封版并同步候选版 ${data.manifest?.versionLabel || ''}`);
+                      })
+                    }
+                    className="rounded border border-[var(--primary)] bg-[var(--primary)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--primary-foreground)] hover:brightness-110 disabled:opacity-50"
+                  >
+                    ↑ 封版并同步为候选版
+                  </button>
+                </div>
+              )}
+            </div>
+          );
+        })()}
         <div data-wb="session-tabs">
           {ptySession && (
             <button

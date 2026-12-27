@@ -132,6 +132,21 @@ export function useStudioCanvas(
   const [fleet, setFleet] = useState<CollabDevices | null>(null);
   const [localTools, setLocalTools] = useState<CompanionToolInfo[]>([]);
   const [ptySessions, setPtySessions] = useState<CompanionPtySession[]>([]);
+  const [workspaceSessions, setWorkspaceSessions] = useState<Array<{
+    id: string;
+    ownerName?: string;
+    projectId?: string;
+    worktreeId?: string;
+    worktreePath?: string;
+    branch?: string;
+    toolId?: string;
+    dirty?: boolean;
+    dirtySummary?: string;
+    modifiedFiles?: string[];
+    summary?: string;
+    recentTurns?: Array<{ role?: string; text?: string; timestamp?: string }>;
+    updatedAt?: string;
+  }>>([]);
   const [remoteHub, setRemoteHub] = useState<RemoteSnapshot | null>(null);
   const [assignedProjects, setAssignedProjects] = useState<CollabAssignedProject[]>([]);
   const [membersByProject, setMembersByProject] = useState<Record<string, ProjectMember[]>>({});
@@ -283,6 +298,28 @@ export function useStudioCanvas(
       clearInterval(timer);
     };
   }, [base, hasLivePty, detailId]);
+
+  useEffect(() => {
+    if (!base) return;
+    let stopped = false;
+    const pollWS = () => {
+      if (stopped) return;
+      fetch(`${base.replace(/\/+$/, '')}/api/v1/workspace-sessions`)
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d: { items?: typeof workspaceSessions } | null) => {
+          if (!stopped && d && Array.isArray(d.items)) {
+            setWorkspaceSessions(d.items);
+          }
+        })
+        .catch(() => {});
+    };
+    pollWS();
+    const timer = setInterval(pollWS, 4000);
+    return () => {
+      stopped = true;
+      clearInterval(timer);
+    };
+  }, [base]);
 
   useEffect(() => {
     if (!base || typeof EventSource === 'undefined') return;
@@ -762,6 +799,26 @@ export function useStudioCanvas(
     );
   };
 
+  const topicWorkspaceSession = (topic: CollabTopic) => {
+    const exact = workspaceSessions.find(
+      (ws) =>
+        (topic.boundWorkspaceId && ws.worktreeId === topic.boundWorkspaceId) ||
+        (ws.branch && ws.branch.includes(topic.id)) ||
+        (ws.worktreeId && ws.worktreeId.includes(topic.id)),
+    );
+    if (exact) return exact;
+    if (!topic.projectId) return undefined;
+    const activeInProj = topics.filter(
+      (t) => t.projectId === topic.projectId && t.status !== 'resolved',
+    );
+    if (activeInProj.length === 1) {
+      return workspaceSessions
+        .filter((ws) => ws.projectId === topic.projectId && ws.dirty)
+        .sort((a, b) => Date.parse(b.updatedAt || '') - Date.parse(a.updatedAt || ''))[0];
+    }
+    return undefined;
+  };
+
   const stopTopicPty = async (sessionId: string) => {
     await api.killPtySession(base, sessionId);
     await refreshPtySessions();
@@ -1178,7 +1235,9 @@ export function useStudioCanvas(
     resolveTopicProject,
     projectKey,
     ptySessions,
+    workspaceSessions,
     topicPtySession,
+    topicWorkspaceSession,
     stopTopicPty,
     refreshPtySessions,
     wakeTopicTerminal,
