@@ -21,6 +21,7 @@ import (
 	"strings"
 	"time"
 
+	"agentflow/internal/application"
 	"agentflow/internal/auth"
 	"agentflow/internal/domain"
 	"agentflow/internal/knowledge"
@@ -632,6 +633,17 @@ func (h *workItemsHandlers) smartEntry(c *gin.Context) {
 	})
 }
 
+func (h *workItemsHandlers) viewRuns(wi domain.WorkItem) []domain.Run {
+	if h.repo != nil && wi.ActiveRunID != "" {
+		if runs, err := h.repo.RunViewHeaders([]string{wi.ActiveRunID}); err == nil {
+			if run, ok := runs[wi.ActiveRunID]; ok {
+				return []domain.Run{run}
+			}
+		}
+	}
+	return nil
+}
+
 // GET /api/v1/work-items?projectId=&view=focus|backlog|all&status=&assigneeUserId=&parentId=&q=
 func (h *workItemsHandlers) list(c *gin.Context) {
 	projectID := strings.TrimSpace(c.Query("projectId"))
@@ -674,6 +686,43 @@ func (h *workItemsHandlers) list(c *gin.Context) {
 		}
 		items = scoped
 	}
+	itemIDs := make([]string, 0, len(items))
+	runIDs := make([]string, 0, len(items))
+	for _, it := range items {
+		itemIDs = append(itemIDs, it.ID)
+		if it.ActiveRunID != "" {
+			runIDs = append(runIDs, it.ActiveRunID)
+		}
+	}
+	var (
+		hasCand map[string]bool
+		entries map[string][]domain.WorkItemEntry
+		runs    map[string]domain.Run
+	)
+	if h.repo != nil && len(itemIDs) > 0 {
+		hasCand, _ = h.repo.CandidateWorkItemIDs(itemIDs)
+		entries, _ = h.repo.ListWorkItemViewEntries(itemIDs)
+		runs, _ = h.repo.RunViewHeaders(runIDs)
+	}
+	application.PopulateWorkItemListViewStates(items, application.WorkItemViewLookup{
+		Candidates: func(id string) []domain.Candidate {
+			if hasCand[id] {
+				return []domain.Candidate{{}}
+			}
+			return nil
+		},
+		Entries: func(id string) []domain.WorkItemEntry {
+			return entries[id]
+		},
+		Runs: func(wi domain.WorkItem) []domain.Run {
+			if wi.ActiveRunID != "" {
+				if run, ok := runs[wi.ActiveRunID]; ok {
+					return []domain.Run{run}
+				}
+			}
+			return nil
+		},
+	})
 	c.JSON(http.StatusOK, gin.H{"items": items, "total": len(items)})
 }
 
@@ -774,6 +823,7 @@ func (h *workItemsHandlers) detail(c *gin.Context) {
 	}
 	cands, _ := h.repo.ListCandidates(wi.ID)
 	entries, _ := h.repo.ListWorkItemEntries(wi.ID)
+	application.PopulateWorkItemViewState(&wi, cands, entries, h.viewRuns(wi))
 	subtasks, _ := h.repo.ListWorkItems(repo.WorkItemListFilter{ParentID: &wi.ID})
 	var curCand *domain.Candidate
 	for i := range cands {

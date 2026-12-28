@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"math"
 	"net/http"
 	"net/url"
@@ -22,6 +23,7 @@ import (
 
 	"agentflow/internal/codereview"
 	"agentflow/internal/domain"
+	"agentflow/internal/repo"
 
 	"github.com/gin-gonic/gin"
 )
@@ -86,21 +88,21 @@ func (h *adeUserEventHub) publish(kind, projectID, entityID string, userID int64
 
 // GET /api/v1/events — Unified SSE stream strictly filtered by tenant/project visibility
 // (or matching UserID for user-scoped taste events) when authRequired() is enabled.
-func (s *Server) adeEvents(c *gin.Context) {
+func (h *workItemsHandlers) events(c *gin.Context) {
 	var userID int64
 	isAdmin := !authRequired()
 	if authRequired() {
-		u, ok := s.deps.requestUser(c.Request, true)
+		u, ok := h.requestUser(c.Request, true)
 		if !ok || u == nil || u.ID <= 0 {
 			c.JSON(http.StatusUnauthorized, gin.H{"error": "authentication required"})
 			return
 		}
 		userID = u.ID
-		isAdmin = s.deps.isPlatformAdmin(c.Request)
+		isAdmin = h.isPlatformAdmin(c.Request)
 	}
 	activeTID := ""
 	if !isAdmin && authRequired() {
-		activeTID = s.deps.currentActiveTenant(c.Request)
+		activeTID = h.currentActiveTenant(c.Request)
 	}
 	allowProject := func(ev webuddySSEEvent) bool {
 		if isAdmin {
@@ -112,7 +114,7 @@ func (s *Server) adeEvents(c *gin.Context) {
 		if defaultTenantStore.projectTenant(ev.ProjectID) != activeTID {
 			return false
 		}
-		return s.deps.projectMemberReads(ev.ProjectID, userID)
+		return h.projectMemberReads(ev.ProjectID, userID)
 	}
 	allowUser := func(ev adeUserSSEEvent) bool {
 		if isAdmin {
@@ -122,7 +124,7 @@ func (s *Server) adeEvents(c *gin.Context) {
 			if defaultTenantStore.projectTenant(ev.ProjectID) != activeTID {
 				return false
 			}
-			return s.deps.projectMemberReads(ev.ProjectID, userID)
+			return h.projectMemberReads(ev.ProjectID, userID)
 		}
 		return ev.UserID > 0 && ev.UserID == userID
 	}
@@ -189,46 +191,6 @@ func (s *Server) adeEvents(c *gin.Context) {
 // ---------- WorkItem ROI Ledger + Retained Insights Ticket Budget/ROI Helpers ----------
 
 const defaultTicketTokenLimit int64 = 100000
-
-type ticketBudgetConfig struct {
-	TokenLimit    int64
-	CircuitBroken bool
-	PauseReason   string
-}
-
-type ticketBudgetStore struct {
-	mu      sync.RWMutex
-	configs map[string]ticketBudgetConfig
-}
-
-var defaultTicketBudgetStore = &ticketBudgetStore{
-	configs: make(map[string]ticketBudgetConfig),
-}
-
-func (s *ticketBudgetStore) get(key string) ticketBudgetConfig {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	cfg, ok := s.configs[key]
-	if !ok || cfg.TokenLimit <= 0 {
-		cfg.TokenLimit = defaultTicketTokenLimit
-	}
-	return cfg
-}
-
-func (s *ticketBudgetStore) update(key string, fn func(*ticketBudgetConfig)) ticketBudgetConfig {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	cfg, ok := s.configs[key]
-	if !ok || cfg.TokenLimit <= 0 {
-		cfg.TokenLimit = defaultTicketTokenLimit
-	}
-	fn(&cfg)
-	if cfg.TokenLimit <= 0 {
-		cfg.TokenLimit = defaultTicketTokenLimit
-	}
-	s.configs[key] = cfg
-	return cfg
-}
 
 type ticketBudgetProjection struct {
 	OK                  bool     `json:"ok"`
@@ -378,7 +340,17 @@ func sumRunUsage(run domain.Run) (tokens int64, costUSD float64, seconds float64
 }
 
 func buildTicketBudgetProjection(d *deps, scope resolvedTicketScope) ticketBudgetProjection {
-	cfg := defaultTicketBudgetStore.get(scope.TicketID)
+	cfg := repo.WorkItemTicketBudget{TicketID: scope.TicketID, TokenLimit: defaultTicketTokenLimit}
+	var budgets *repo.WorkItemBudgetsRepo
+	if d != nil && d.repo != nil && d.repo.WorkItemBudgets != nil {
+		budgets = d.repo.WorkItemBudgets
+		stored, err := budgets.Get(scope.TicketID, defaultTicketTokenLimit)
+		if err != nil {
+			log.Printf("ticket budget read failed: %v", err)
+		} else {
+			cfg = stored
+		}
+	}
 	var tokensUsed int64
 	var costUSD float64
 	paused := false
@@ -391,16 +363,28 @@ func buildTicketBudgetProjection(d *deps, scope resolvedTicketScope) ticketBudge
 		}
 	}
 	if tokensUsed >= cfg.TokenLimit && !cfg.CircuitBroken {
-		cfg = defaultTicketBudgetStore.update(scope.TicketID, func(c *ticketBudgetConfig) {
+		trip := func(c *repo.WorkItemTicketBudget) {
+			// Recheck under the row lock in case another request already tripped or raised the limit.
+			if c.CircuitBroken || tokensUsed < c.TokenLimit {
+				return
+			}
 			c.CircuitBroken = true
 			c.PauseReason = fmt.Sprintf("单工单 Token 消耗已达到熔断上限（%d / %d）并自动暂停", tokensUsed, c.TokenLimit)
-		})
-		if d != nil && d.engine != nil {
-			for _, r := range scope.Runs {
-				if r.Status == "running" || r.Status == "queued" {
-					if err := d.engine.Pause(r.ID); err == nil {
-						paused = true
-					}
+		}
+		if budgets == nil {
+			trip(&cfg)
+		} else if updated, err := budgets.Update(scope.TicketID, defaultTicketTokenLimit, trip); err != nil {
+			log.Printf("ticket budget update failed: %v", err)
+			trip(&cfg)
+		} else {
+			cfg = updated
+		}
+	}
+	if (cfg.CircuitBroken || tokensUsed >= cfg.TokenLimit) && d != nil && d.engine != nil {
+		for _, r := range scope.Runs {
+			if (r.Status == "running" || r.Status == "queued") && !r.PauseRequested {
+				if err := d.engine.Pause(r.ID); err == nil {
+					paused = true
 				}
 			}
 		}

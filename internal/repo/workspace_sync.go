@@ -112,7 +112,7 @@ func workspaceSessionSyncToRow(v domain.WorkspaceSessionSync) workspaceSessionSy
 }
 
 // UpsertWorkspaceSessionSync creates or updates a cross-device workspace/session checkpoint.
-func (r *Store) UpsertWorkspaceSessionSync(v domain.WorkspaceSessionSync) (domain.WorkspaceSessionSync, error) {
+func (r *CollabRepo) UpsertWorkspaceSessionSync(v domain.WorkspaceSessionSync) (domain.WorkspaceSessionSync, error) {
 	now := time.Now().UTC()
 	if v.SyncedAt.IsZero() {
 		v.SyncedAt = now
@@ -153,7 +153,7 @@ func (r *Store) UpsertWorkspaceSessionSync(v domain.WorkspaceSessionSync) (domai
 }
 
 // GetWorkspaceSessionSync fetches a single synced workspace session by ID.
-func (r *Store) GetWorkspaceSessionSync(id string) (domain.WorkspaceSessionSync, bool, error) {
+func (r *CollabRepo) GetWorkspaceSessionSync(id string) (domain.WorkspaceSessionSync, bool, error) {
 	var row workspaceSessionSyncRow
 	err := r.DB.Where("id = ?", strings.TrimSpace(id)).First(&row).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -177,7 +177,7 @@ type WorkspaceSessionSyncFilter struct {
 }
 
 // ListWorkspaceSessionSyncs returns synced workspace/session checkpoints newest first.
-func (r *Store) ListWorkspaceSessionSyncs(f WorkspaceSessionSyncFilter) ([]domain.WorkspaceSessionSync, error) {
+func (r *CollabRepo) ListWorkspaceSessionSyncs(f WorkspaceSessionSyncFilter) ([]domain.WorkspaceSessionSync, error) {
 	q := r.DB.Model(&workspaceSessionSyncRow{})
 	if f.OwnerUserID > 0 {
 		q = q.Where("owner_user_id = ?", f.OwnerUserID)
@@ -212,7 +212,7 @@ func (r *Store) ListWorkspaceSessionSyncs(f WorkspaceSessionSyncFilter) ([]domai
 }
 
 // DeleteWorkspaceSessionSync deletes a synced workspace checkpoint owned by ownerUserID.
-func (r *Store) DeleteWorkspaceSessionSync(id string, ownerUserID int64, isAdmin bool) error {
+func (r *CollabRepo) DeleteWorkspaceSessionSync(id string, ownerUserID int64, isAdmin bool) error {
 	q := r.DB.Where("id = ?", strings.TrimSpace(id))
 	if !isAdmin && ownerUserID > 0 {
 		q = q.Where("owner_user_id = ?", ownerUserID)

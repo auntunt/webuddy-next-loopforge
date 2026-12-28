@@ -1,0 +1,134 @@
+package httpapi
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"agentflow/internal/domain"
+	"agentflow/internal/engine"
+	"agentflow/internal/repo"
+	"agentflow/internal/runtime"
+)
+
+func TestWorkItemViewStateAcrossReadEndpoints(t *testing.T) {
+	h := newADEThreeUserHarness(t, [3]string{"Builder", "Reviewer", "Signer"}, "View Project", "Other Project")
+	at := time.Date(2026, 12, 25, 6, 0, 0, 0, time.UTC)
+	run := domain.Run{ID: "view-run", Status: "running", StartedAt: at, CreatedAt: at.Add(-time.Hour)}
+	if err := h.store.PutRun(run); err != nil {
+		t.Fatal(err)
+	}
+	wi, err := h.store.CreateWorkItem(domain.WorkItem{
+		Title: "已完成", ProjectID: h.proj.ID, ActiveRunID: run.ID, SignerName: "Signer",
+		ViewState: &domain.WorkItemViewState{DisplayLabel: domain.WorkItemLabelDone},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wi.ViewState != nil {
+		t.Fatal("derived state persisted in work item payload")
+	}
+	if _, _, err := h.store.AppendWorkItemEntry(domain.WorkItemEntry{WorkItemID: wi.ID, Kind: domain.WorkItemEntryKindQuestion}); err != nil {
+		t.Fatal(err)
+	}
+
+	const base = "/api/v1/work-items"
+	for _, path := range []string{base + "?projectId=" + wi.ProjectID, base + "/" + wi.ID, base + "/" + wi.ID + "/delivery-sheet"} {
+		_, raw := h.call(h.cookieA, http.MethodGet, path, nil, http.StatusOK)
+		var body struct {
+			WorkItem domain.WorkItem   `json:"workItem"`
+			Items    []domain.WorkItem `json:"items"`
+		}
+		if err := json.Unmarshal(raw, &body); err != nil {
+			t.Fatal(err)
+		}
+		item := body.WorkItem
+		for _, candidate := range body.Items {
+			if candidate.ID == wi.ID {
+				item = candidate
+			}
+		}
+		got := item.ViewState
+		if item.ID != wi.ID || got == nil || got.Stage != domain.DeliveryStageRunning || !got.IsRunning ||
+			got.DisplayLabel != domain.WorkItemLabelNeedsAnswer || got.Tone != domain.WorkItemViewToneUrgent ||
+			got.NextActor != "Signer" || got.LastDispatchedAt == nil || !got.LastDispatchedAt.Equal(at) {
+			t.Errorf("%s: unexpected view %+v", path, got)
+		}
+	}
+}
+
+func TestWorkItemEventsRoute(t *testing.T) {
+	h := newADEThreeUserHarness(t, [3]string{"Builder", "Reviewer", "Signer"}, "Events Project", "Other Project")
+	// An already cancelled request exercises the SSE handshake without opening a socket.
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/api/v1/events", nil)
+	req.AddCookie(h.cookieA)
+	w := httptest.NewRecorder()
+	h.srv.ServeHTTP(w, req)
+	if w.Code != http.StatusOK || !strings.HasPrefix(w.Header().Get("Content-Type"), "text/event-stream") || !strings.Contains(w.Body.String(), "event: connected") {
+		t.Errorf("missing event stream handshake, status %d", w.Code)
+	}
+}
+
+func TestTicketBudgetProjectionPersistence(t *testing.T) {
+	store, err := repo.OpenTest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	d := &deps{repo: store, engine: engine.New(store, runtime.NewManager(t.TempDir()))}
+	run := domain.Run{ID: "budget-run", Status: "running", CreatedAt: time.Now().UTC(), Usage: domain.TokenUsage{TotalTokens: 80}}
+	if err := store.PutRun(run); err != nil {
+		t.Fatal(err)
+	}
+	scope := resolvedTicketScope{TicketID: "ticket", Runs: []domain.Run{run}}
+	if _, err := store.WorkItemBudgets.Update(scope.TicketID, defaultTicketTokenLimit, func(b *repo.WorkItemTicketBudget) { b.TokenLimit = 100 }); err != nil {
+		t.Fatal(err)
+	}
+	if got := buildTicketBudgetProjection(d, scope); got.Status != "warning" || got.UsagePct != 80 || got.CircuitBroken {
+		t.Fatalf("warning: %+v", got)
+	}
+	scope.Runs[0].Usage.TotalTokens = 100
+	got := buildTicketBudgetProjection(d, scope)
+	if !got.Paused || !got.CircuitBroken || got.Status != "tripped" || got.PauseReason == "" || got.TokenLimit != 100 {
+		t.Fatalf("trip: %+v", got)
+	}
+	if paused, ok := store.RunState(run.ID); !ok || (!paused.PauseRequested && paused.Status != "paused") {
+		t.Fatalf("expected engine pause at the limit, got status %q", paused.Status)
+	}
+	scope.Runs = nil
+	if again := buildTicketBudgetProjection(d, scope); !again.CircuitBroken || again.PauseReason != got.PauseReason {
+		t.Fatalf("trip not persisted: %+v", again)
+	}
+	// A still-running run started after (or missed during) the breaker commit must be paused on retry.
+	lateRun := domain.Run{ID: "budget-late-run", Status: "running", CreatedAt: time.Now().UTC(), Usage: domain.TokenUsage{TotalTokens: 10}}
+	if err := store.PutRun(lateRun); err != nil {
+		t.Fatal(err)
+	}
+	retryGot := buildTicketBudgetProjection(d, resolvedTicketScope{TicketID: "ticket", Runs: []domain.Run{lateRun}})
+	if !retryGot.CircuitBroken || !retryGot.Paused {
+		t.Fatalf("expected persisted breaker to retry pause: %+v", retryGot)
+	}
+	if paused, ok := store.RunState(lateRun.ID); !ok || (!paused.PauseRequested && paused.Status != "paused") {
+		t.Fatalf("expected late run paused by persisted breaker, got status=%q pauseRequested=%v", paused.Status, paused.PauseRequested)
+	}
+}
+
+func TestTicketBudgetProjectionNilRepoIsStateless(t *testing.T) {
+	for _, d := range []*deps{nil, {}, {repo: &repo.Store{}}} {
+		scope := resolvedTicketScope{TicketID: "ticket", Runs: []domain.Run{{Status: "paused", Usage: domain.TokenUsage{TotalTokens: defaultTicketTokenLimit}}}}
+		got := buildTicketBudgetProjection(d, scope)
+		if !got.Paused || !got.CircuitBroken || got.PauseReason == "" {
+			t.Fatalf("local trip: %+v", got)
+		}
+		scope.Runs = nil
+		if again := buildTicketBudgetProjection(d, scope); again.CircuitBroken || again.TokenLimit != defaultTicketTokenLimit || again.Status != "normal" {
+			t.Fatalf("leaked local state: %+v", again)
+		}
+	}
+}
