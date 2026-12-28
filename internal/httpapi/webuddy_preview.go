@@ -464,7 +464,6 @@ var jsXHROpenRootRe = regexp.MustCompile("(\\.open\\s*\\(\\s*[\"'`][A-Za-z]+[\"'
 var jsModuleFromRootRe = regexp.MustCompile(`(\b(?:import|export)\b[^;\n]*?\bfrom\s*["'])(/(?:[^/"'][^"']*)?["'])`)
 var jsDynamicImportRootRe = regexp.MustCompile("((?:^|[^.\\w$])import\\s*\\(\\s*[\"'`])(/(?:[^/\"'`][^\"'`]*)?[\"'`])")
 var jsSideEffectImportRootRe = regexp.MustCompile("((?:^|[;\\n\\r{}])\\s*import\\s*[\"'`])(/(?:[^/\"'`][^\"'`]*)?[\"'`])")
-var htmlScriptBlockRe = regexp.MustCompile(`(?i)(<script\b[^>]*>)([\s\S]*?)(</script>)`)
 
 func rewriteRootMatch(re *regexp.Regexp, src, prefix string) string {
 	return re.ReplaceAllStringFunc(src, func(m string) string {
@@ -486,689 +485,6 @@ func rewriteJSRootNavStatic(src, prefix string) string {
 	out = rewriteRootMatch(jsModuleFromRootRe, out, prefix)
 	out = rewriteRootMatch(jsDynamicImportRootRe, out, prefix)
 	return rewriteRootMatch(jsSideEffectImportRootRe, out, prefix)
-}
-
-func rewriteJSRootNav(src, prefix string) string {
-	out := rewriteJSRootNavStatic(src, prefix)
-	out = rewriteDynamicLocationCalls(out, prefix)
-	return rewriteDynamicLocationAssignments(out, prefix)
-}
-
-func rewriteJSRootNavHTML(htmlStr, prefix string) string {
-	out := rewriteJSRootNavStatic(htmlStr, prefix)
-	return htmlScriptBlockRe.ReplaceAllStringFunc(out, func(m string) string {
-		sub := htmlScriptBlockRe.FindStringSubmatch(m)
-		if len(sub) != 4 || strings.TrimSpace(sub[2]) == "" {
-			return m
-		}
-		body := rewriteDynamicLocationCalls(sub[2], prefix)
-		body = rewriteDynamicLocationAssignments(body, prefix)
-		return sub[1] + body + sub[3]
-	})
-}
-
-func isJSIdentChar(b byte) bool {
-	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$'
-}
-
-func isSinglePrefixedJSLiteral(s, prefix string) bool {
-	if len(s) < 2 {
-		return false
-	}
-	q := s[0]
-	if (q != '\'' && q != '"' && q != '`') || s[len(s)-1] != q {
-		return false
-	}
-	for k := 1; k < len(s)-1; k++ {
-		if s[k] == '\\' {
-			k++
-			if k >= len(s)-1 {
-				return false
-			}
-			continue
-		}
-		if s[k] == q {
-			return false
-		}
-	}
-	return strings.HasPrefix(s[1:len(s)-1], prefix)
-}
-
-func matchLocationAssignment(src string, i int) (int, bool) {
-	if i > 0 && (isJSIdentChar(src[i-1]) || src[i-1] == '.') {
-		return 0, false
-	}
-	p := i
-	for _, obj := range []string{"window.", "self.", "globalThis."} {
-		if strings.HasPrefix(src[p:], obj) {
-			p += len(obj)
-			break
-		}
-	}
-	if !strings.HasPrefix(src[p:], "location") {
-		return 0, false
-	}
-	p += len("location")
-	if strings.HasPrefix(src[p:], ".href") {
-		p += len(".href")
-	}
-	for p < len(src) && (src[p] == ' ' || src[p] == '\t' || src[p] == '\r' || src[p] == '\n') {
-		p++
-	}
-	if p >= len(src) || src[p] != '=' {
-		return 0, false
-	}
-	if p > 0 && (src[p-1] == '!' || src[p-1] == '<' || src[p-1] == '>' || src[p-1] == '=') {
-		return 0, false
-	}
-	if p+1 < len(src) && (src[p+1] == '=' || src[p+1] == '>') {
-		return 0, false
-	}
-	return p, true
-}
-
-func isJSRegexPrecedingKeyword(ident string) bool {
-	switch ident {
-	case "return", "throw", "case", "typeof", "void", "delete", "await", "yield", "in", "of", "else", "new", "do", "export", "default":
-		return true
-	}
-	return false
-}
-
-func scanJSRegexLiteral(src string, start int) (int, bool) {
-	if start >= len(src) || src[start] != '/' {
-		return start, false
-	}
-	if start+1 < len(src) && (src[start+1] == '/' || src[start+1] == '*') {
-		return start, false
-	}
-	j := start + 1
-	inClass := false
-	for j < len(src) {
-		c := src[j]
-		if c == '\\' {
-			if j+1 >= len(src) || src[j+1] == '\n' || src[j+1] == '\r' {
-				return start, false
-			}
-			j += 2
-			continue
-		}
-		if c == '\n' || c == '\r' {
-			return start, false
-		}
-		if c == '[' {
-			inClass = true
-			j++
-			continue
-		}
-		if c == ']' {
-			inClass = false
-			j++
-			continue
-		}
-		if c == '/' && !inClass {
-			j++
-			for j < len(src) && ((src[j] >= 'a' && src[j] <= 'z') || (src[j] >= 'A' && src[j] <= 'Z')) {
-				j++
-			}
-			return j, true
-		}
-		j++
-	}
-	return start, false
-}
-
-func endsWithJSContinuationOp(s string) bool {
-	t := strings.TrimRight(s, " \t\r\n")
-	if t == "" {
-		return false
-	}
-	if strings.HasSuffix(t, "&&") || strings.HasSuffix(t, "||") || strings.HasSuffix(t, "??") {
-		return true
-	}
-	last := t[len(t)-1]
-	if last == '?' || last == ':' {
-		return true
-	}
-	if last == '+' {
-		return len(t) < 2 || t[len(t)-2] != '+'
-	}
-	return false
-}
-
-func startsWithJSContinuationOp(src string, pos int) bool {
-	k := pos
-	for k < len(src) {
-		c := src[k]
-		if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
-			k++
-			continue
-		}
-		if c == '/' && k+1 < len(src) {
-			if src[k+1] == '/' {
-				k += 2
-				for k < len(src) && src[k] != '\n' && src[k] != '\r' {
-					k++
-				}
-				continue
-			}
-			if src[k+1] == '*' {
-				k += 2
-				for k+1 < len(src) && !(src[k] == '*' && src[k+1] == '/') {
-					k++
-				}
-				if k+1 < len(src) {
-					k += 2
-				} else {
-					k = len(src)
-				}
-				continue
-			}
-		}
-		break
-	}
-	if k >= len(src) {
-		return false
-	}
-	switch src[k] {
-	case '?', ':':
-		return true
-	case '.':
-		return !strings.HasPrefix(src[k:], "...")
-	case '&':
-		return strings.HasPrefix(src[k:], "&&")
-	case '|':
-		return strings.HasPrefix(src[k:], "||")
-	case '+':
-		return k+1 >= len(src) || src[k+1] != '+'
-	}
-	return false
-}
-
-// rewriteDynamicLocationAssignments wraps dynamic RHS expressions assigned to
-// standalone (window|self|globalThis.)?location(.href)? = expr via window.__wbPrevRw
-// so runtime redirects (including multi-line ternaries like data.role === 'admin' ? '/admin.html' : '/')
-// stay inside the isolated preview prefix without mutating object properties or comparisons.
-func rewriteDynamicLocationAssignments(src, prefix string) string {
-	var b strings.Builder
-	b.Grow(len(src))
-	i := 0
-	regexAllowed := true
-	var templateStack []int
-
-	scanTemplateSegment := func() {
-		for i < len(src) {
-			c := src[i]
-			if c == '\\' && i+1 < len(src) {
-				b.WriteString(src[i : i+2])
-				i += 2
-				continue
-			}
-			if c == '`' {
-				b.WriteByte(c)
-				i++
-				regexAllowed = false
-				return
-			}
-			if c == '$' && i+1 < len(src) && src[i+1] == '{' {
-				b.WriteString("${")
-				i += 2
-				templateStack = append(templateStack, 1)
-				regexAllowed = true
-				return
-			}
-			b.WriteByte(c)
-			i++
-		}
-	}
-
-	for i < len(src) {
-		ch := src[i]
-		if ch == '/' && i+1 < len(src) && src[i+1] == '/' {
-			start := i
-			i += 2
-			for i < len(src) && src[i] != '\n' && src[i] != '\r' {
-				i++
-			}
-			b.WriteString(src[start:i])
-			continue
-		}
-		if ch == '/' && i+1 < len(src) && src[i+1] == '*' {
-			start := i
-			i += 2
-			for i+1 < len(src) && !(src[i] == '*' && src[i+1] == '/') {
-				i++
-			}
-			if i+1 < len(src) {
-				i += 2
-			} else {
-				i = len(src)
-			}
-			b.WriteString(src[start:i])
-			continue
-		}
-		if ch == '\'' || ch == '"' {
-			start := i
-			q := ch
-			i++
-			for i < len(src) {
-				if src[i] == '\\' && i+1 < len(src) {
-					i += 2
-					continue
-				}
-				if src[i] == q {
-					i++
-					break
-				}
-				i++
-			}
-			b.WriteString(src[start:i])
-			regexAllowed = false
-			continue
-		}
-		if ch == '`' {
-			b.WriteByte(ch)
-			i++
-			scanTemplateSegment()
-			continue
-		}
-		if ch == '/' && regexAllowed {
-			if end, ok := scanJSRegexLiteral(src, i); ok {
-				b.WriteString(src[i:end])
-				i = end
-				regexAllowed = false
-				continue
-			}
-		}
-		if len(templateStack) > 0 {
-			if ch == '{' {
-				templateStack[len(templateStack)-1]++
-				b.WriteByte(ch)
-				i++
-				regexAllowed = true
-				continue
-			}
-			if ch == '}' {
-				top := len(templateStack) - 1
-				templateStack[top]--
-				b.WriteByte(ch)
-				i++
-				if templateStack[top] == 0 {
-					templateStack = templateStack[:top]
-					scanTemplateSegment()
-				} else {
-					regexAllowed = true
-				}
-				continue
-			}
-		}
-
-		eqIdx, ok := matchLocationAssignment(src, i)
-		if !ok {
-			if isJSIdentChar(ch) {
-				start := i
-				for i < len(src) && isJSIdentChar(src[i]) {
-					i++
-				}
-				ident := src[start:i]
-				b.WriteString(ident)
-				if (start == 0 || src[start-1] != '.') && isJSRegexPrecedingKeyword(ident) {
-					regexAllowed = true
-				} else {
-					regexAllowed = false
-				}
-				continue
-			}
-			if (ch == '+' || ch == '-') && i+1 < len(src) && src[i+1] == ch {
-				b.WriteString(src[i : i+2])
-				i += 2
-				regexAllowed = false
-				continue
-			}
-			b.WriteByte(ch)
-			i++
-			switch ch {
-			case ' ', '\t':
-				// preserve regexAllowed
-			case ')', ']', '.':
-				regexAllowed = false
-			default:
-				regexAllowed = true
-			}
-			continue
-		}
-
-		rhsStart := eqIdx + 1
-		j := rhsStart
-		parenDepth, bracketDepth, braceDepth := 0, 0, 0
-		var quote byte
-		inTemplate := false
-		var rhsTplStack []int
-		hasToken := false
-		rhsRegexAllowed := true
-		lastNonTriviaEnd := rhsStart
-
-		for j < len(src) {
-			c := src[j]
-			if quote != 0 {
-				if c == '\\' && j+1 < len(src) {
-					j += 2
-					continue
-				}
-				if c == quote {
-					quote = 0
-					rhsRegexAllowed = false
-					lastNonTriviaEnd = j + 1
-				}
-				j++
-				continue
-			}
-			if inTemplate {
-				if c == '\\' && j+1 < len(src) {
-					j += 2
-					continue
-				}
-				if c == '`' {
-					inTemplate = false
-					rhsRegexAllowed = false
-					lastNonTriviaEnd = j + 1
-					j++
-					continue
-				}
-				if c == '$' && j+1 < len(src) && src[j+1] == '{' {
-					inTemplate = false
-					rhsTplStack = append(rhsTplStack, 1)
-					rhsRegexAllowed = true
-					j += 2
-					continue
-				}
-				j++
-				continue
-			}
-			if c == ' ' || c == '\t' {
-				j++
-				continue
-			}
-			if c == '\n' || c == '\r' {
-				if hasToken && parenDepth == 0 && bracketDepth == 0 && braceDepth == 0 && len(rhsTplStack) == 0 {
-					if !endsWithJSContinuationOp(src[rhsStart:lastNonTriviaEnd]) && !startsWithJSContinuationOp(src, j) {
-						goto rhsEnd
-					}
-				}
-				rhsRegexAllowed = true
-				j++
-				continue
-			}
-			if c == '/' && j+1 < len(src) {
-				if src[j+1] == '/' {
-					j += 2
-					for j < len(src) && src[j] != '\n' && src[j] != '\r' {
-						j++
-					}
-					continue
-				}
-				if src[j+1] == '*' {
-					j += 2
-					for j+1 < len(src) && !(src[j] == '*' && src[j+1] == '/') {
-						j++
-					}
-					if j+1 < len(src) {
-						j += 2
-					} else {
-						j = len(src)
-					}
-					continue
-				}
-				if rhsRegexAllowed {
-					if end, rOK := scanJSRegexLiteral(src, j); rOK {
-						hasToken = true
-						j = end
-						lastNonTriviaEnd = j
-						rhsRegexAllowed = false
-						continue
-					}
-				}
-			}
-			if c == '\'' || c == '"' {
-				hasToken = true
-				quote = c
-				j++
-				lastNonTriviaEnd = j
-				continue
-			}
-			if c == '`' {
-				hasToken = true
-				inTemplate = true
-				j++
-				lastNonTriviaEnd = j
-				continue
-			}
-			if c == '(' {
-				hasToken = true
-				parenDepth++
-				j++
-				lastNonTriviaEnd = j
-				rhsRegexAllowed = true
-				continue
-			}
-			if c == ')' {
-				if parenDepth == 0 && bracketDepth == 0 && braceDepth == 0 && len(rhsTplStack) == 0 {
-					goto rhsEnd
-				}
-				if parenDepth > 0 {
-					parenDepth--
-				}
-				hasToken = true
-				j++
-				lastNonTriviaEnd = j
-				rhsRegexAllowed = false
-				continue
-			}
-			if c == '[' {
-				hasToken = true
-				bracketDepth++
-				j++
-				lastNonTriviaEnd = j
-				rhsRegexAllowed = true
-				continue
-			}
-			if c == ']' {
-				if bracketDepth > 0 {
-					bracketDepth--
-				}
-				hasToken = true
-				j++
-				lastNonTriviaEnd = j
-				rhsRegexAllowed = false
-				continue
-			}
-			if c == '{' {
-				hasToken = true
-				if len(rhsTplStack) > 0 {
-					rhsTplStack[len(rhsTplStack)-1]++
-				} else {
-					braceDepth++
-				}
-				j++
-				lastNonTriviaEnd = j
-				rhsRegexAllowed = true
-				continue
-			}
-			if c == '}' {
-				if len(rhsTplStack) > 0 {
-					top := len(rhsTplStack) - 1
-					rhsTplStack[top]--
-					j++
-					lastNonTriviaEnd = j
-					if rhsTplStack[top] == 0 {
-						rhsTplStack = rhsTplStack[:top]
-						inTemplate = true
-					} else {
-						rhsRegexAllowed = true
-					}
-					continue
-				}
-				if braceDepth > 0 {
-					braceDepth--
-					hasToken = true
-					j++
-					lastNonTriviaEnd = j
-					rhsRegexAllowed = true
-					continue
-				}
-				if parenDepth == 0 && bracketDepth == 0 {
-					goto rhsEnd
-				}
-			}
-			if c == ';' || c == ',' {
-				if parenDepth == 0 && bracketDepth == 0 && braceDepth == 0 && len(rhsTplStack) == 0 {
-					goto rhsEnd
-				}
-				hasToken = true
-				j++
-				lastNonTriviaEnd = j
-				rhsRegexAllowed = true
-				continue
-			}
-			if isJSIdentChar(c) {
-				start := j
-				for j < len(src) && isJSIdentChar(src[j]) {
-					j++
-				}
-				hasToken = true
-				lastNonTriviaEnd = j
-				ident := src[start:j]
-				if (start == 0 || src[start-1] != '.') && isJSRegexPrecedingKeyword(ident) {
-					rhsRegexAllowed = true
-				} else {
-					rhsRegexAllowed = false
-				}
-				continue
-			}
-			if (c == '+' || c == '-') && j+1 < len(src) && src[j+1] == c {
-				hasToken = true
-				j += 2
-				lastNonTriviaEnd = j
-				rhsRegexAllowed = false
-				continue
-			}
-			hasToken = true
-			j++
-			lastNonTriviaEnd = j
-			if c == '.' {
-				rhsRegexAllowed = false
-			} else {
-				rhsRegexAllowed = true
-			}
-		}
-	rhsEnd:
-		rawRHS := src[rhsStart:lastNonTriviaEnd]
-		trailingTrivia := src[lastNonTriviaEnd:j]
-		rhsTrimmed := strings.TrimSpace(rawRHS)
-		if quote != 0 || inTemplate || len(rhsTplStack) != 0 || parenDepth != 0 || bracketDepth != 0 || braceDepth != 0 ||
-			rhsTrimmed == "" || strings.Contains(rhsTrimmed, "__wbPrevRw") || isSinglePrefixedJSLiteral(rhsTrimmed, prefix) {
-			b.WriteString(src[i:j])
-			i = j
-			regexAllowed = false
-			continue
-		}
-		trimmedStart := strings.Index(rawRHS, rhsTrimmed)
-		leadWS := rawRHS[:trimmedStart]
-		trailWS := rawRHS[trimmedStart+len(rhsTrimmed):]
-		b.WriteString(src[i:rhsStart])
-		b.WriteString(leadWS)
-		b.WriteString("(window.__wbPrevRw?window.__wbPrevRw(")
-		b.WriteString(rhsTrimmed)
-		b.WriteString("):(")
-		b.WriteString(rhsTrimmed)
-		b.WriteString("))")
-		b.WriteString(trailWS)
-		b.WriteString(trailingTrivia)
-		i = j
-		regexAllowed = false
-	}
-	return b.String()
-}
-
-// rewriteDynamicLocationCalls keeps dynamic location.assign and location.replace
-// destinations inside the isolated preview prefix via window.__wbPrevRw.
-func rewriteDynamicLocationCalls(src, prefix string) string {
-	targets := []string{"location.assign(", "location.replace("}
-	var b strings.Builder
-	b.Grow(len(src))
-	i := 0
-	for i < len(src) {
-		matched := ""
-		for _, tok := range targets {
-			if strings.HasPrefix(src[i:], tok) {
-				if i == 0 || !isJSIdentChar(src[i-1]) {
-					matched = tok
-					break
-				}
-			}
-		}
-		if matched == "" {
-			b.WriteByte(src[i])
-			i++
-			continue
-		}
-		argStart := i + len(matched)
-		// Find balanced closing paren respecting JS quotes, template literals, and escapes.
-		depth := 1
-		j := argStart
-		var quote byte
-		for j < len(src) && depth > 0 {
-			ch := src[j]
-			if quote != 0 {
-				if ch == '\\' && j+1 < len(src) {
-					j += 2
-					continue
-				}
-				if ch == quote {
-					quote = 0
-				}
-				j++
-				continue
-			}
-			switch ch {
-			case '\'', '"', '`':
-				quote = ch
-			case '(':
-				depth++
-			case ')':
-				depth--
-				if depth == 0 {
-					goto foundEnd
-				}
-			}
-			j++
-		}
-	foundEnd:
-		if depth != 0 {
-			b.WriteString(matched)
-			i = argStart
-			continue
-		}
-		arg := strings.TrimSpace(src[argStart:j])
-		alreadyStaticPrefixed := len(arg) >= 2 &&
-			((arg[0] == '\'' && arg[len(arg)-1] == '\'') ||
-				(arg[0] == '"' && arg[len(arg)-1] == '"') ||
-				(arg[0] == '`' && arg[len(arg)-1] == '`')) &&
-			strings.HasPrefix(arg[1:len(arg)-1], prefix)
-		alreadyWrapped := strings.Contains(arg, "__wbPrevRw")
-		if arg == "" || alreadyStaticPrefixed || alreadyWrapped {
-			b.WriteString(src[i : j+1])
-		} else {
-			b.WriteString(matched)
-			b.WriteString("(window.__wbPrevRw?window.__wbPrevRw(")
-			b.WriteString(arg)
-			b.WriteString("):(")
-			b.WriteString(arg)
-			b.WriteString(")))")
-		}
-		i = j + 1
-	}
-	return b.String()
 }
 
 // ANY /app-preview/:projectId and /app-preview/:projectId/*path
@@ -1263,56 +579,7 @@ func (h *webuddyEnvHandlers) previewProxy(c *gin.Context) {
 		resp.Header.Del("X-Frame-Options")
 		resp.Header.Set("Content-Security-Policy", rewritePreviewCSP(resp.Header.Get("Content-Security-Policy"), authorizedPreviewFrameAncestors()))
 
-		ct := strings.ToLower(resp.Header.Get("Content-Type"))
-		if strings.Contains(ct, "text/html") {
-			bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-			resp.Body.Close()
-			if err != nil {
-				return err
-			}
-			htmlStr := string(bodyBytes)
-			// Rewrite root-relative href="/...", src="/...", action="/..."
-			htmlStr = htmlRootAttrRe.ReplaceAllStringFunc(htmlStr, func(m string) string {
-				sub := htmlRootAttrRe.FindStringSubmatch(m)
-				if len(sub) != 3 {
-					return m
-				}
-				if strings.HasPrefix(sub[2], prefix+"/") {
-					return m
-				}
-				return sub[1] + prefix + sub[2]
-			})
-			// Also rewrite inline JS root-relative location redirects (e.g. location.href = '/login.html')
-			htmlStr = rewriteJSRootNavHTML(htmlStr, prefix)
-			// Inject fetch/XHR/history prefix shim so SPA /api/, /auth/, /files/ calls route through /app-preview/<pid>
-			shim := fmt.Sprintf(`<script>(function(){var P=%q;function rw(u){return(typeof u==='string'&&u.startsWith('/')&&!u.startsWith('//')&&!u.startsWith(P+'/')&&u!==P)?P+u:u;}window.__wbPrevRw=rw;var f=window.fetch;if(f){window.fetch=function(u,o){return f.call(this,rw(u),o);};}if(window.XMLHttpRequest){var xo=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){var a=Array.prototype.slice.call(arguments);a[1]=rw(u);return xo.apply(this,a);};}if(window.history){['pushState','replaceState'].forEach(function(k){var orig=history[k];if(orig){history[k]=function(s,t,u){return orig.call(this,s,t,u!=null?rw(String(u)):u);};}});}})();</script>`, prefix)
-			lower := strings.ToLower(htmlStr)
-			if idx := strings.Index(lower, "<head>"); idx >= 0 {
-				htmlStr = htmlStr[:idx+6] + shim + htmlStr[idx+6:]
-			} else {
-				htmlStr = shim + htmlStr
-			}
-			newBytes := []byte(htmlStr)
-			resp.Body = io.NopCloser(bytes.NewReader(newBytes))
-			resp.ContentLength = int64(len(newBytes))
-			resp.Header.Set("Content-Length", strconv.Itoa(len(newBytes)))
-			resp.Header.Del("ETag")
-			resp.Header.Set("Cache-Control", "no-store")
-		} else if strings.Contains(ct, "javascript") {
-			bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-			resp.Body.Close()
-			if err != nil {
-				return err
-			}
-			jsStr := rewriteJSRootNav(string(bodyBytes), prefix)
-			newBytes := []byte(jsStr)
-			resp.Body = io.NopCloser(bytes.NewReader(newBytes))
-			resp.ContentLength = int64(len(newBytes))
-			resp.Header.Set("Content-Length", strconv.Itoa(len(newBytes)))
-			resp.Header.Del("ETag")
-			resp.Header.Set("Cache-Control", "no-store")
-		}
-		return nil
+		return rewritePreviewSubpathResponse(resp, "", prefix, "")
 	}
 	c.Writer.Header().Del("X-Frame-Options")
 	c.Writer.Header().Del("Content-Security-Policy")
@@ -1712,17 +979,22 @@ func canonicalPreviewOrigin(raw string) (scheme, host, port string, ok bool) {
 		}
 		host = addr.String()
 	}
-	if rawPort := u.Port(); rawPort != "" {
-		n, err := strconv.ParseUint(rawPort, 10, 16)
-		if err != nil || n == 0 {
-			return "", "", "", false
-		}
-		port = strconv.FormatUint(n, 10)
+	port, ok = canonicalPreviewPort(scheme, u.Port())
+	return scheme, host, port, ok
+}
+
+func canonicalPreviewPort(scheme, raw string) (string, bool) {
+	if raw == "" {
+		return "", true
 	}
-	if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
-		port = ""
+	n, err := strconv.ParseUint(raw, 10, 16)
+	if err != nil || n == 0 {
+		return "", false
 	}
-	return scheme, host, port, true
+	if (scheme == "http" && n == 80) || (scheme == "https" && n == 443) {
+		return "", true
+	}
+	return strconv.FormatUint(n, 10), true
 }
 
 func previewOriginsMatch(a, b string) bool {
@@ -1736,51 +1008,70 @@ func resolveExternalPreviewOrigin(rawOrigin, candidateID string) (string, bool) 
 	return origin, valid
 }
 
-func resolveExternalPreviewOriginAgainst(rawOrigin, candidateID, platformOrigin string) (string, bool, bool) {
-	rawOrigin = strings.TrimSpace(rawOrigin)
-	u, err := url.Parse(rawOrigin)
+func candidatePreviewHostLabel(candidateID string) string {
+	// Hash the original ID so case, punctuation and long common prefixes stay distinct.
+	sum := sha256.Sum256([]byte(candidateID))
+	return "cand-" + hex.EncodeToString(sum[:16])
+}
+
+func parsePreviewExternalOrigin(raw string) (*url.URL, bool) {
+	raw = strings.TrimSpace(raw)
+	u, err := url.Parse(raw)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" ||
-		u.User != nil || strings.ContainsAny(rawOrigin, "?#") ||
-		(u.EscapedPath() != "" && u.EscapedPath() != "/") || strings.HasSuffix(u.Host, ":") {
-		return "", false, false
+		u.User != nil || strings.ContainsAny(raw, "?#") || strings.HasSuffix(u.Host, ":") ||
+		(u.EscapedPath() != "" && u.EscapedPath() != "/") {
+		return nil, false
 	}
-	if port := u.Port(); port != "" {
-		n, err := strconv.ParseUint(port, 10, 16)
-		if err != nil || n == 0 {
-			return "", false, false
-		}
+	if _, ok := canonicalPreviewPort(u.Scheme, u.Port()); !ok {
+		return nil, false
 	}
 
 	host := u.Hostname()
-	isWildcard := false
 	if strings.HasPrefix(u.Host, "[") {
-		if !strings.Contains(host, ":") || net.ParseIP(host) == nil {
-			return "", false, false
+		return u, strings.Contains(host, ":") && net.ParseIP(host) != nil
+	}
+	if base, wildcard := strings.CutPrefix(host, "*."); wildcard {
+		if net.ParseIP(base) != nil {
+			return nil, false
 		}
-	} else {
-		if base, wildcard := strings.CutPrefix(host, "*."); wildcard {
-			isWildcard = true
-			if candidateID == "" || net.ParseIP(base) != nil {
-				return "", false, false
-			}
-			// Hash the original ID so case, punctuation and long common prefixes stay distinct.
-			sum := sha256.Sum256([]byte(candidateID))
-			label := "cand-" + hex.EncodeToString(sum[:16])
-			host = label + "." + base
-			u.Host = label + strings.TrimPrefix(u.Host, "*")
-		}
-		if len(host) > 253 {
-			return "", false, false
-		}
-		for _, part := range strings.Split(host, ".") {
-			if !previewDNSLabel.MatchString(part) {
-				return "", false, false
-			}
+		host = candidatePreviewHostLabel("") + "." + base
+	}
+	if len(host) > 253 {
+		return nil, false
+	}
+	for _, part := range strings.Split(host, ".") {
+		if !previewDNSLabel.MatchString(part) {
+			return nil, false
 		}
 	}
+	return u, true
+}
+
+func parseWildcardPreviewBase(rawOrigin string) (scheme, baseDomain, port string, ok bool) {
+	if !strings.Contains(rawOrigin, "://*.") {
+		return "", "", "", false
+	}
+	u, valid := parsePreviewExternalOrigin(rawOrigin)
+	if !valid || !strings.HasPrefix(u.Host, "*.") {
+		return "", "", "", false
+	}
+	port, ok = canonicalPreviewPort(u.Scheme, u.Port())
+	return u.Scheme, strings.ToLower(u.Hostname()[2:]), port, ok
+}
+
+func resolveExternalPreviewOriginAgainst(rawOrigin, candidateID, platformOrigin string) (string, bool, bool) {
+	u, ok := parsePreviewExternalOrigin(rawOrigin)
+	if !ok {
+		return "", false, false
+	}
+	isWildcard := strings.HasPrefix(u.Host, "*.")
+	if isWildcard {
+		if candidateID == "" {
+			return "", false, false
+		}
+		u.Host = candidatePreviewHostLabel(candidateID) + u.Host[1:]
+	}
 	resolved := u.Scheme + "://" + u.Host
-	// Wildcard origins isolate each candidate onto a dedicated subdomain.
-	// Single external origins are isolated only when distinct from the platform origin.
 	isolated := isWildcard
 	if platformOrigin != "" {
 		isolated = !previewOriginsMatch(resolved, platformOrigin)
@@ -1795,6 +1086,15 @@ func formatExternalPreviewLaunchURL(rawOrigin, candidateID, relativePath string)
 
 func formatExternalPreviewLaunchURLAgainst(rawOrigin, candidateID, relativePath, platformOrigin string) (string, bool, bool) {
 	origin, ok, isolated := resolveExternalPreviewOriginAgainst(rawOrigin, candidateID, platformOrigin)
+	if ok && strings.Contains(rawOrigin, "://*.") {
+		for _, id := range []string{url.PathEscape(candidateID), candidateID} {
+			prefix := "/app-preview/_cand/" + id
+			if strings.HasPrefix(relativePath, prefix+"/") {
+				relativePath = relativePath[len(prefix):]
+				break
+			}
+		}
+	}
 	if !ok || !strings.HasPrefix(relativePath, "/") || strings.HasPrefix(relativePath, "//") {
 		return "", false, false
 	}
@@ -3240,42 +2540,32 @@ func sanitizePreviewNextPath(raw, fallback string) string {
 	return cand
 }
 
-func buildPreviewAuthRedirectTarget(sid, nextPath string, reqQuery url.Values) string {
-	cleanPath := nextPath
-	var targetQuery url.Values
-	if idx := strings.IndexByte(nextPath, '?'); idx >= 0 {
-		cleanPath = nextPath[:idx]
-		if parsed, err := url.ParseQuery(nextPath[idx+1:]); err == nil {
-			targetQuery = parsed
-		}
+func buildPreviewAuthRedirectTarget(prefix, nextPath string, reqQuery url.Values) string {
+	u, err := url.Parse(nextPath)
+	if err != nil || u.Host != "" || !strings.HasPrefix(u.Path, "/") ||
+		strings.HasPrefix(u.Path, "//") || strings.ContainsRune(u.Path, '\\') {
+		u = &url.URL{Path: "/"}
 	}
-	if cleanPath == "" || !strings.HasPrefix(cleanPath, "/") || strings.HasPrefix(cleanPath, "//") {
-		cleanPath = "/"
-	}
+	target := u.Query()
+	target.Del("code")
+	target.Del("next")
+	extra := url.Values{}
 	for k, vals := range reqQuery {
-		if k == "code" || k == "next" {
-			continue
-		}
-		if targetQuery == nil {
-			targetQuery = url.Values{}
-		}
-		if _, exists := targetQuery[k]; !exists {
-			for _, v := range vals {
-				targetQuery.Add(k, v)
-			}
+		if k != "code" && k != "next" && !target.Has(k) {
+			extra[k] = vals
 		}
 	}
-	dest := "/app-preview/_s/" + url.PathEscape(sid) + cleanPath
-	if encoded := targetQuery.Encode(); encoded != "" {
-		dest += "?" + encoded
-	}
-	return dest
+	u.RawQuery = strings.Trim(target.Encode()+"&"+extra.Encode(), "&")
+	u.ForceQuery = false
+	return prefix + u.String()
 }
 
 func hasForbiddenPreviewQueryParam(c *gin.Context) bool {
 	for _, forbiddenKey := range []string{"token", "api_key", "apiKey", "access_token", "session", "sid", "password"} {
-		if strings.TrimSpace(c.Query(forbiddenKey)) != "" {
-			return true
+		for _, value := range c.QueryArray(forbiddenKey) {
+			if strings.TrimSpace(value) != "" {
+				return true
+			}
 		}
 	}
 	return false
@@ -3300,11 +2590,7 @@ func writePreviewSessionError(c *gin.Context, status int, title, detail string) 
 	c.JSON(status, gin.H{"ok": false, "error": detail})
 }
 
-// ephemeralSessionPreviewProxy serves ALL HTTP methods on /app-preview/_s/:sid
-// and /app-preview/_s/:sid/*path as native HTTP requests backed by the
-// short-lived server-side ephemeral session (zero 3rd-party cookies, zero
-// document.write, full native <script defer> & DOMContentLoaded execution).
-func (h *webuddyEnvHandlers) ephemeralSessionPreviewProxy(c *gin.Context) {
+func setCandidatePreviewHeaders(c *gin.Context) {
 	// Clear default middleware X-Frame-Options / CSP so there is NEVER a conflicting duplicate CSP header.
 	// Use Referrer-Policy: same-origin (not no-referrer!) so Chromium/WebKit preserve the real same-origin
 	// Origin header on <form method="POST"> navigations while still stripping Referer for all cross-origin requests.
@@ -3313,6 +2599,179 @@ func (h *webuddyEnvHandlers) ephemeralSessionPreviewProxy(c *gin.Context) {
 	c.Header("Referrer-Policy", "same-origin")
 	c.Header("Cache-Control", "no-store, private")
 	c.Header("X-Webuddy-Preview-Isolated", "1")
+}
+
+func requestIsHTTPS(c *gin.Context) bool {
+	return c.Request.TLS != nil || strings.EqualFold(strings.TrimSpace(c.GetHeader("X-Forwarded-Proto")), "https")
+}
+
+func setCandidatePreviewCookie(c *gin.Context, cid, sid, prefix string) {
+	http.SetCookie(c.Writer, &http.Cookie{
+		Name:     previewCookieNameForCandidate(cid),
+		Value:    sid,
+		Path:     prefix + "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   requestIsHTTPS(c),
+		MaxAge:   int(previewSessionTTL.Seconds()),
+	})
+}
+
+func exchangeCandidatePreviewCode(c *gin.Context, cid, prefix string) {
+	c.Header("Referrer-Policy", "no-referrer")
+	c.Header("Content-Security-Policy", rewritePreviewCSP("", authorizedPreviewFrameAncestors()))
+	code := c.Query("code")
+	sess, entryPath, err := defaultCandidatePreviewMgr.consumeAuthCode(cid, code)
+	if err != nil {
+		c.Data(http.StatusUnauthorized, "text/html; charset=utf-8", []byte(fmt.Sprintf(`<!doctype html><html><body style="font-family:sans-serif;padding:28px;color:#991b1b"><h3>体验授权无效</h3><p>%s</p></body></html>`, html.EscapeString(err.Error()))))
+		return
+	}
+	setCandidatePreviewCookie(c, cid, sess.SessionID, prefix)
+	nextPath := sanitizePreviewNextPath(c.Query("next"), entryPath)
+	redirectPrefix := ""
+	if prefix != "" {
+		redirectPrefix = "/app-preview/_s/" + url.PathEscape(sess.SessionID)
+		c.Header(previewSessionHeader, sess.SessionID)
+	}
+	c.Header("Location", buildPreviewAuthRedirectTarget(redirectPrefix, nextPath, c.Request.URL.Query()))
+	c.Data(http.StatusFound, "text/plain; charset=utf-8", []byte("Redirecting to isolated preview..."))
+}
+
+func (h *webuddyEnvHandlers) resetPreviewSession(c *gin.Context, inst *candidatePreviewInstance, sess *candidatePreviewSession, revoke bool) {
+	if inst.ResetUpstreamPath != "" {
+		h.forwardUpstreamUserReset(c.Request.Context(), inst, sess)
+	}
+	count, _, _ := defaultCandidatePreviewMgr.resetUserCandidate(sess.CandidateID, sess.UserID, revoke)
+	c.JSON(http.StatusOK, gin.H{
+		"ok":          true,
+		"candidateId": sess.CandidateID,
+		"userId":      sess.UserID,
+		"resetCount":  count,
+		"scope":       "self_candidate_only",
+	})
+}
+
+var candidatePreviewLabelRE = regexp.MustCompile(`^cand-[0-9a-f]{32}$`)
+
+func (h *webuddyEnvHandlers) candidatePreviewHost() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		scheme, base, port, ok := parseWildcardPreviewBase(strings.TrimSpace(os.Getenv("WEBUDDY_PREVIEW_EXTERNAL_ORIGIN")))
+		if !ok {
+			c.Next()
+			return
+		}
+		// Wildcard bases are DNS names, so IPv6 authorities cannot match.
+		host, rawPort, explicit := strings.Cut(strings.TrimSpace(c.Request.Host), ":")
+		label, domain, _ := strings.Cut(strings.ToLower(strings.TrimSuffix(host, ".")), ".")
+		if domain != base || !candidatePreviewLabelRE.MatchString(label) {
+			c.Next()
+			return
+		}
+
+		// Reserve the entire hostname, even on a bad port or an unknown candidate.
+		c.Abort()
+		setCandidatePreviewHeaders(c)
+		if c.Request.URL.Path == "/_auth" {
+			c.Header("Referrer-Policy", "no-referrer")
+		}
+		reqScheme := "http"
+		if requestIsHTTPS(c) {
+			reqScheme = "https"
+		}
+		if reqScheme != scheme {
+			writePreviewSessionError(c, http.StatusMisdirectedRequest, "预览协议无效", "请使用与预览域匹配的协议访问。")
+			return
+		}
+		reqPort, valid := canonicalPreviewPort(scheme, rawPort)
+		if !valid || (explicit && rawPort == "") || reqPort != port {
+			writePreviewSessionError(c, http.StatusMisdirectedRequest, "预览地址无效", "预览端口不匹配")
+			return
+		}
+		if hasForbiddenPreviewQueryParam(c) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "安全策略禁止通过 URL 传递长期凭据或会话令牌"})
+			return
+		}
+
+		m := defaultCandidatePreviewMgr
+		var cid string
+		var inst *candidatePreviewInstance
+		m.mu.Lock()
+		for id, candidate := range m.instances {
+			if candidatePreviewHostLabel(id) == label {
+				cid, inst = id, candidate
+				break
+			}
+		}
+		m.mu.Unlock()
+		if inst == nil || !inst.isAlive() {
+			writePreviewSessionError(c, http.StatusServiceUnavailable, "候选预览未运行", "请返回 Webuddy 重新启动预览。")
+			return
+		}
+		inst.touch()
+
+		r := c.Request
+		switch r.Method {
+		case http.MethodGet, http.MethodHead, http.MethodOptions:
+		default:
+			if !isSamePreviewHostOrigin(c) {
+				c.JSON(http.StatusForbidden, gin.H{"code": "CSRF_ORIGIN_MISMATCH", "error": "跨站请求已拦截"})
+				return
+			}
+		}
+		if r.URL.Path == "/_auth" {
+			exchangeCandidatePreviewCode(c, cid, "")
+			return
+		}
+		sid := c.GetHeader(previewSessionHeader)
+		fromCookie := false
+		if ck, err := r.Cookie(previewCookieNameForCandidate(cid)); err == nil {
+			sid = ck.Value
+			fromCookie = true
+		}
+		sess, authed := m.lookupSession(cid, sid)
+		if !authed {
+			writePreviewSessionError(c, http.StatusUnauthorized, "体验会话未授权", "请返回 Webuddy 重新点击「立即体验」。")
+			return
+		}
+		if r.Method == http.MethodPost && r.URL.Path == "/_reset" {
+			h.resetPreviewSession(c, inst, sess, true)
+			return
+		}
+		if fromCookie {
+			// Keep browser cookie lifetime aligned with the sliding server-side session TTL.
+			setCandidatePreviewCookie(c, cid, sess.SessionID, "")
+		}
+		h.proxyCandidateRequest(c, inst, sess, "", r.Method, r.URL.Path, r.URL.RawQuery)
+	}
+}
+
+// Embedding permission does not grant a parent origin permission to submit requests.
+func isSamePreviewHostOrigin(c *gin.Context) bool {
+	origins := c.Request.Header.Values("Origin")
+	if len(origins) == 0 {
+		return true
+	}
+	if len(origins) != 1 {
+		return false
+	}
+	origin := strings.TrimSpace(origins[0])
+	if origin == "" {
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil ||
+		u.Path != "" || strings.ContainsAny(origin, "?#") || !strings.EqualFold(u.Host, strings.TrimSpace(c.Request.Host)) {
+		return false
+	}
+	return !requestIsHTTPS(c) || u.Scheme == "https"
+}
+
+// ephemeralSessionPreviewProxy serves ALL HTTP methods on /app-preview/_s/:sid
+// and /app-preview/_s/:sid/*path as native HTTP requests backed by the
+// short-lived server-side ephemeral session (zero 3rd-party cookies, zero
+// document.write, full native <script defer> & DOMContentLoaded execution).
+func (h *webuddyEnvHandlers) ephemeralSessionPreviewProxy(c *gin.Context) {
+	setCandidatePreviewHeaders(c)
 
 	if hasForbiddenPreviewQueryParam(c) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "安全策略禁止通过 URL 传递长期凭据或会话令牌"})
@@ -3386,17 +2845,7 @@ func (h *webuddyEnvHandlers) ephemeralSessionPreviewProxy(c *gin.Context) {
 			c.JSON(http.StatusForbidden, gin.H{"code": "CSRF_ORIGIN_MISMATCH", "error": "跨站请求已拦截"})
 			return
 		}
-		if inst.ResetUpstreamPath != "" {
-			h.forwardUpstreamUserReset(c.Request.Context(), inst, sess)
-		}
-		count, _, _ := m.resetUserCandidate(sess.CandidateID, sess.UserID, true)
-		c.JSON(http.StatusOK, gin.H{
-			"ok":          true,
-			"candidateId": sess.CandidateID,
-			"userId":      sess.UserID,
-			"resetCount":  count,
-			"scope":       "self_candidate_only",
-		})
+		h.resetPreviewSession(c, inst, sess, true)
 		return
 	}
 
@@ -3444,14 +2893,7 @@ func (h *webuddyEnvHandlers) candidatePreviewProxy(c *gin.Context) {
 		return
 	}
 
-	// Clear default middleware X-Frame-Options / CSP so there is NEVER a conflicting duplicate CSP header.
-	// Use Referrer-Policy: same-origin (not no-referrer!) so Chromium/WebKit preserve the real same-origin
-	// Origin header on <form method="POST"> navigations while still stripping Referer for all cross-origin requests.
-	c.Writer.Header().Del("X-Frame-Options")
-	c.Writer.Header().Del("Content-Security-Policy")
-	c.Header("Referrer-Policy", "same-origin")
-	c.Header("Cache-Control", "no-store, private")
-	c.Header("X-Webuddy-Preview-Isolated", "1")
+	setCandidatePreviewHeaders(c)
 
 	m := defaultCandidatePreviewMgr
 	m.mu.Lock()
@@ -3464,34 +2906,8 @@ func (h *webuddyEnvHandlers) candidatePreviewProxy(c *gin.Context) {
 	}
 	inst.touch()
 
-	// 1. One-time short-lived auth code exchange: /_auth?code=<single-use-code>&next=<optional-path>
-	//    Atomically consumes code, binds ephemeral session, and issues native HTTP 302 redirect
-	//    to /app-preview/_s/<ephemeralSid>/<nextPath> so the iframe loads HTML natively!
 	if subPath == "/_auth" {
-		c.Header("Referrer-Policy", "no-referrer")
-		code := c.Query("code")
-		sess, entryPath, err := m.consumeAuthCode(cid, code)
-		if err != nil {
-			c.Header("Content-Security-Policy", rewritePreviewCSP("", authorizedPreviewFrameAncestors()))
-			c.Data(http.StatusUnauthorized, "text/html; charset=utf-8", []byte(fmt.Sprintf(`<!doctype html><html><body style="font-family:sans-serif;padding:28px;color:#991b1b"><h3>体验授权无效</h3><p>%s</p></body></html>`, html.EscapeString(err.Error()))))
-			return
-		}
-		cookieName := previewCookieNameForCandidate(cid)
-		http.SetCookie(c.Writer, &http.Cookie{
-			Name:     cookieName,
-			Value:    sess.SessionID,
-			Path:     prefix + "/",
-			HttpOnly: true,
-			SameSite: http.SameSiteLaxMode,
-			Secure:   c.Request.TLS != nil || strings.EqualFold(c.GetHeader("X-Forwarded-Proto"), "https"),
-			MaxAge:   int(previewSessionTTL.Seconds()),
-		})
-		nextPath := sanitizePreviewNextPath(c.Query("next"), entryPath)
-		redirectTarget := buildPreviewAuthRedirectTarget(sess.SessionID, nextPath, c.Request.URL.Query())
-		c.Header("Content-Security-Policy", rewritePreviewCSP("", authorizedPreviewFrameAncestors()))
-		c.Header(previewSessionHeader, sess.SessionID)
-		c.Header("Location", redirectTarget)
-		c.Data(http.StatusFound, "text/plain; charset=utf-8", []byte("Redirecting to isolated preview..."))
+		exchangeCandidatePreviewCode(c, cid, prefix)
 		return
 	}
 
@@ -3537,18 +2953,7 @@ func (h *webuddyEnvHandlers) candidatePreviewProxy(c *gin.Context) {
 			c.JSON(http.StatusForbidden, gin.H{"code": "CSRF_ORIGIN_MISMATCH", "error": "跨站请求已拦截"})
 			return
 		}
-		// Forward reset to upstream reset endpoint if configured, using ONLY this user's cookies.
-		if inst.ResetUpstreamPath != "" {
-			h.forwardUpstreamUserReset(c.Request.Context(), inst, sess)
-		}
-		count, _, _ := m.resetUserCandidate(cid, sess.UserID, false)
-		c.JSON(http.StatusOK, gin.H{
-			"ok":          true,
-			"candidateId": cid,
-			"userId":      sess.UserID,
-			"resetCount":  count,
-			"scope":       "self_candidate_only",
-		})
+		h.resetPreviewSession(c, inst, sess, false)
 		return
 	}
 
@@ -3579,29 +2984,41 @@ func (h *webuddyEnvHandlers) candidatePreviewProxy(c *gin.Context) {
 	h.proxyCandidateRequest(c, inst, sess, prefix, c.Request.Method, subPath, c.Request.URL.RawQuery)
 }
 
-func (d *deps) forwardUpstreamUserReset(ctx context.Context, inst *candidatePreviewInstance, sess *candidatePreviewSession) {
-	target, err := url.Parse(inst.UpstreamURL)
-	if err != nil {
-		return
+// Both the proxy and the reset endpoint send only the current session's upstream cookies.
+func setPreviewUpstreamHeaders(r *http.Request, inst *candidatePreviewInstance, sess *candidatePreviewSession) {
+	for k := range r.Header {
+		if strings.EqualFold(k, "Authorization") || strings.EqualFold(k, "Cookie") || strings.HasPrefix(strings.ToLower(k), "x-webuddy-") {
+			delete(r.Header, k)
+		}
 	}
-	reqURL := strings.TrimRight(inst.UpstreamURL, "/") + inst.ResetUpstreamPath
+	scheme := "http"
+	if inst.UpstreamHTTPS || strings.EqualFold(r.URL.Scheme, "https") {
+		scheme = "https"
+		r.Header.Set("X-Forwarded-Proto", "https")
+	}
+	r.Host = r.URL.Host
+	origin := scheme + "://" + r.Host
+	r.Header.Set("Origin", origin)
+	r.Header.Set("Referer", origin+r.URL.EscapedPath())
+	r.Header.Set("Sec-Fetch-Site", "same-origin")
+	for _, ck := range sess.snapshotUpstreamCookies() {
+		r.AddCookie(ck)
+	}
+}
+
+func (d *deps) forwardUpstreamUserReset(ctx context.Context, inst *candidatePreviewInstance, sess *candidatePreviewSession) {
+	reqURL := strings.TrimRight(inst.UpstreamURL, "/") + "/" + strings.TrimLeft(inst.ResetUpstreamPath, "/")
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, reqURL, nil)
 	if err != nil {
 		return
 	}
-	scheme := "http"
-	if inst.UpstreamHTTPS {
-		scheme = "https"
-		req.Header.Set("X-Forwarded-Proto", "https")
+	setPreviewUpstreamHeaders(req, inst, sess)
+	client := &http.Client{
+		Timeout:       5 * time.Second,
+		Transport:     inst.upstreamTransport(),
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
-	req.Host = target.Host
-	req.Header.Set("Origin", scheme+"://"+target.Host)
-	req.Header.Set("Referer", scheme+"://"+target.Host+"/")
-	req.Header.Set("Sec-Fetch-Site", "same-origin")
-	for _, ck := range sess.snapshotUpstreamCookies() {
-		req.AddCookie(ck)
-	}
-	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+	resp, err := client.Do(req)
 	if err == nil && resp != nil {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		_ = resp.Body.Close()
@@ -3619,10 +3036,8 @@ func (h *webuddyEnvHandlers) proxyCandidateRequest(
 		c.String(http.StatusBadGateway, "invalid preview upstream")
 		return
 	}
-	upstreamScheme := "http"
-	if inst.UpstreamHTTPS || strings.EqualFold(target.Scheme, "https") {
-		upstreamScheme = "https"
-	}
+	// An empty prefix reserves the whole origin. Only subpath responses need rewriting.
+	rootOrigin := prefix == ""
 
 	proxy := httputil.NewSingleHostReverseProxy(target)
 	if tr := inst.upstreamTransport(); tr != nil {
@@ -3637,35 +3052,16 @@ func (h *webuddyEnvHandlers) proxyCandidateRequest(
 			r.ContentLength = 0
 		}
 		r.URL.Path = upstreamPath
-		r.URL.RawPath = ""
+		if rootOrigin {
+			r.URL.RawPath = c.Request.URL.RawPath
+		} else {
+			r.URL.RawPath = ""
+			r.Header.Del("Accept-Encoding")
+			r.Header.Del("If-None-Match")
+			r.Header.Del("If-Modified-Since")
+		}
 		r.URL.RawQuery = rawQuery
-		r.Host = target.Host
-		r.Header.Del("Accept-Encoding")
-		r.Header.Del("If-None-Match")
-		r.Header.Del("If-Modified-Since")
-
-		// Strip ALL Webuddy platform auth headers & cookies so host credentials NEVER reach upstream!
-		r.Header.Del("Authorization")
-		r.Header.Del("Cookie")
-		for k := range r.Header {
-			if strings.HasPrefix(strings.ToLower(k), "x-webuddy-") {
-				r.Header.Del(k)
-			}
-		}
-
-		// Align Same-Origin CSRF headers and X-Forwarded-Proto with the upstream.
-		originURL := upstreamScheme + "://" + target.Host
-		if upstreamScheme == "https" {
-			r.Header.Set("X-Forwarded-Proto", "https")
-		}
-		r.Header.Set("Origin", originURL)
-		r.Header.Set("Referer", originURL+upstreamPath)
-		r.Header.Set("Sec-Fetch-Site", "same-origin")
-
-		// Replay only the upstream cookies for this user and candidate.
-		for _, ck := range sess.snapshotUpstreamCookies() {
-			r.AddCookie(ck)
-		}
+		setPreviewUpstreamHeaders(r, inst, sess)
 	}
 
 	proxy.ModifyResponse = func(resp *http.Response) error {
@@ -3674,13 +3070,13 @@ func (h *webuddyEnvHandlers) proxyCandidateRequest(
 		// so cookies NEVER collide across candidates or fail under WebView 3rd-party cookie blocking!
 		if upstreamSet := resp.Cookies(); len(upstreamSet) > 0 {
 			sess.storeUpstreamCookies(upstreamSet)
-			resp.Header.Del("Set-Cookie")
 		}
+		resp.Header.Del("Set-Cookie")
 
 		// Rewrite root-relative or upstream-origin redirect Location headers to stay inside this preview prefix.
 		if loc := strings.TrimSpace(resp.Header.Get("Location")); loc != "" {
 			if strings.HasPrefix(loc, "/") && !strings.HasPrefix(loc, "//") {
-				if !strings.HasPrefix(loc, prefix+"/") && loc != prefix {
+				if !rootOrigin && !strings.HasPrefix(loc, prefix+"/") && loc != prefix {
 					resp.Header.Set("Location", prefix+loc)
 				}
 			} else if lu, err := url.Parse(loc); err == nil && lu.IsAbs() && strings.EqualFold(lu.Host, target.Host) {
@@ -3688,11 +3084,11 @@ func (h *webuddyEnvHandlers) proxyCandidateRequest(
 				if !strings.HasPrefix(reqURI, "/") {
 					reqURI = "/" + reqURI
 				}
-				if !strings.HasPrefix(reqURI, prefix+"/") && reqURI != prefix {
+				if !rootOrigin && !strings.HasPrefix(reqURI, prefix+"/") && reqURI != prefix {
 					reqURI = prefix + reqURI
 				}
 				if lu.Fragment != "" {
-					reqURI += "#" + lu.Fragment
+					reqURI += "#" + lu.EscapedFragment()
 				}
 				resp.Header.Set("Location", reqURI)
 			}
@@ -3707,41 +3103,10 @@ func (h *webuddyEnvHandlers) proxyCandidateRequest(
 		resp.Header.Set("Cache-Control", "no-store, private")
 		resp.Header.Set("X-Webuddy-Preview-Isolated", "1")
 
-		ct := strings.ToLower(resp.Header.Get("Content-Type"))
-		if strings.Contains(ct, "text/html") {
-			bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-			resp.Body.Close()
-			if err != nil {
-				return err
-			}
-			htmlStr := string(bodyBytes)
-			htmlStr = rewriteRootMatch(htmlRootAttrRe, htmlStr, prefix)
-			htmlStr = rewriteJSRootNavHTML(htmlStr, prefix)
-			shim := buildCandidatePreviewShim(inst.CandidateID, prefix, sess.SessionID)
-			if locIdx := headOpenTagRe.FindStringIndex(htmlStr); locIdx != nil {
-				htmlStr = htmlStr[:locIdx[1]] + shim + htmlStr[locIdx[1]:]
-			} else {
-				htmlStr = shim + htmlStr
-			}
-			newBytes := []byte(htmlStr)
-			resp.Body = io.NopCloser(bytes.NewReader(newBytes))
-			resp.ContentLength = int64(len(newBytes))
-			resp.Header.Set("Content-Length", strconv.Itoa(len(newBytes)))
-			resp.Header.Del("ETag")
-		} else if strings.Contains(ct, "javascript") {
-			bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-			resp.Body.Close()
-			if err != nil {
-				return err
-			}
-			jsStr := rewriteJSRootNav(string(bodyBytes), prefix)
-			newBytes := []byte(jsStr)
-			resp.Body = io.NopCloser(bytes.NewReader(newBytes))
-			resp.ContentLength = int64(len(newBytes))
-			resp.Header.Set("Content-Length", strconv.Itoa(len(newBytes)))
-			resp.Header.Del("ETag")
+		if rootOrigin {
+			return nil
 		}
-		return nil
+		return rewritePreviewSubpathResponse(resp, inst.CandidateID, prefix, sess.SessionID)
 	}
 
 	c.Writer.Header().Del("X-Frame-Options")
@@ -3753,8 +3118,131 @@ func (h *webuddyEnvHandlers) proxyCandidateRequest(
 	proxy.ServeHTTP(nonCloseNotifyWriter{ResponseWriter: c.Writer}, c.Request)
 }
 
+func rewritePreviewSubpathResponse(resp *http.Response, candidateID, prefix, sid string) error {
+	ct := strings.ToLower(resp.Header.Get("Content-Type"))
+	isHTML := strings.Contains(ct, "text/html")
+	if !isHTML && !strings.Contains(ct, "javascript") {
+		return nil
+	}
+	// Keep the rewrite buffer bounded. Pass larger responses through intact.
+	const limit = 4 << 20
+	body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err == nil && len(body) > limit {
+		resp.Body = struct {
+			io.Reader
+			io.Closer
+		}{io.MultiReader(bytes.NewReader(body), resp.Body), resp.Body}
+		return nil
+	}
+	resp.Body.Close()
+	if err != nil {
+		return err
+	}
+	src := string(body)
+	if isHTML {
+		src = rewriteRootMatch(htmlRootAttrRe, src, prefix)
+	}
+	src = rewriteJSRootNavStatic(src, prefix)
+	if isHTML {
+		shim := buildCandidatePreviewShim(candidateID, prefix, sid)
+		idx := 0
+		if head := headOpenTagRe.FindStringIndex(src); head != nil {
+			idx = head[1]
+		}
+		src = src[:idx] + shim + src[idx:]
+	}
+	resp.Body = io.NopCloser(strings.NewReader(src))
+	resp.ContentLength = int64(len(src))
+	resp.Header.Set("Content-Length", strconv.Itoa(len(src)))
+	resp.Header.Del("ETag")
+	if candidateID == "" {
+		resp.Header.Set("Cache-Control", "no-store")
+	}
+	return nil
+}
+
 func buildCandidatePreviewShim(candidateID, prefix, sid string) string {
-	useHeader := !strings.HasPrefix(prefix, "/app-preview/_s/")
-	return fmt.Sprintf(`<script>(function(){var CID=%q,P=%q,SID=%q,HDR=%q,USE_HDR=%t;try{if(SID)sessionStorage.setItem('wb_cprev_sid:'+CID,SID);}catch(e){}function getSid(){try{return sessionStorage.getItem('wb_cprev_sid:'+CID)||SID;}catch(e){return SID;}}function rwStr(u){if(typeof u!=='string')return u;if(u.startsWith('/')&&!u.startsWith('//')&&!u.startsWith(P+'/')&&u!==P)return P+u;if(window.location&&location.origin&&u.startsWith(location.origin+'/')){var p=u.slice(location.origin.length);if(!p.startsWith(P+'/')&&p!==P)return location.origin+P+p;}return u;}function rw(u){if(typeof u==='string')return rwStr(u);if(typeof URL!=='undefined'&&u instanceof URL&&window.location&&u.origin===location.origin){var p=u.pathname;if(p.startsWith('/')&&!p.startsWith(P+'/')&&p!==P){var nu=new URL(u.href);nu.pathname=P+p;return nu;}}return u;}window.__wbPrevRw=rw;var f=window.fetch;if(f){window.fetch=function(u,o){var req=u;if(typeof Request!=='undefined'&&u instanceof Request){var ru=rwStr(u.url);if(ru!==u.url)req=new Request(ru,u);}else{req=rw(u);}if(!USE_HDR)return f.call(this,req,o);var opts=Object.assign({},o||{});var h=new Headers(opts.headers||undefined);var s=getSid();if(s&&!h.has(HDR))h.set(HDR,s);opts.headers=h;return f.call(this,req,opts);};}if(window.XMLHttpRequest){var xo=XMLHttpRequest.prototype.open;var xs=XMLHttpRequest.prototype.send;XMLHttpRequest.prototype.open=function(m,u){var a=Array.prototype.slice.call(arguments);a[1]=rw(u);return xo.apply(this,a);};if(USE_HDR){XMLHttpRequest.prototype.send=function(){try{var s=getSid();if(s)this.setRequestHeader(HDR,s);}catch(e){}return xs.apply(this,arguments);};}}if(window.history){['pushState','replaceState'].forEach(function(k){var orig=history[k];if(orig){history[k]=function(st,t,u){return orig.call(this,st,t,u!=null?rw(String(u)):u);};}});}document.addEventListener('click',function(ev){var a=ev.target&&ev.target.closest?ev.target.closest('a[href]'):null;if(!a)return;var href=a.getAttribute('href');if(href&&href.startsWith('/')&&!href.startsWith('//')&&!href.startsWith(P+'/')&&href!==P){a.setAttribute('href',P+href);}},true);document.addEventListener('submit',function(ev){var form=ev.target&&ev.target.tagName==='FORM'?ev.target:null;if(!form)return;var act=form.getAttribute('action');if(act&&act.startsWith('/')&&!act.startsWith('//')&&!act.startsWith(P+'/')&&act!==P){form.setAttribute('action',P+act);}},true);})();</script>`,
-		candidateID, prefix, sid, previewSessionHeader, useHeader)
+	useHeader := candidateID != "" && !strings.HasPrefix(prefix, "/app-preview/_s/")
+	return fmt.Sprintf(`<script>(function () {
+  const CID = %q, P = %q, SID = %q, HDR = %q, USE_HDR = %t;
+  const key = 'wb_cprev_sid:' + CID;
+  try { if (SID) sessionStorage.setItem(key, SID); } catch {}
+  function getSid() { try { return sessionStorage.getItem(key) || SID; } catch { return SID; } }
+  const prefixed = path => path === P || path.startsWith(P + '/');
+  function rw(u) {
+    if (typeof u === 'string' && u.startsWith('/'))
+      return u.startsWith('//') || prefixed(u.split(/[?#]/, 1)[0]) ? u : P + u;
+    if (!(u instanceof URL) && (typeof u !== 'string' || !/^https?:\/\//i.test(u))) return u;
+    let url;
+    try { url = new URL(u); } catch { return u; }
+    if (url.origin !== window.location.origin || prefixed(url.pathname)) return u;
+    url.pathname = P + url.pathname;
+    return typeof u === 'string' ? url.href : url;
+  }
+  window.__wbPrevRw = rw;
+  function local(u) {
+    try {
+      const url = new URL(u, document.baseURI || window.location.href);
+      return url.origin === window.location.origin && prefixed(url.pathname);
+    } catch { return false; }
+  }
+  const fetch = window.fetch;
+  if (fetch) window.fetch = function (u, opts) {
+    const req = typeof Request !== 'undefined' && u instanceof Request;
+    const dest = rw(req ? u.url : u);
+    if (req && dest !== u.url) u = new Request(dest, u);
+    if (USE_HDR && local(dest)) {
+      const headers = new Headers(opts?.headers ?? (req ? u.headers : undefined));
+      if (!headers.has(HDR)) headers.set(HDR, getSid());
+      opts = { ...opts, headers };
+    }
+    return fetch.call(this, req ? u : dest, opts);
+  };
+  if (window.XMLHttpRequest) {
+    const proto = window.XMLHttpRequest.prototype, { open, send } = proto, attach = new WeakSet();
+    proto.open = function (method, u, ...args) {
+      const dest = rw(u);
+      if (USE_HDR && local(dest)) attach.add(this); else attach.delete(this);
+      return open.call(this, method, dest, ...args);
+    };
+    if (USE_HDR) proto.send = function (...args) {
+      if (attach.has(this)) this.setRequestHeader(HDR, getSid());
+      return send.apply(this, args);
+    };
+  }
+  for (const key of ['pushState', 'replaceState']) {
+    const orig = window.history?.[key];
+    if (orig) window.history[key] = function (s, t, u) { return orig.call(this, s, t, rw(u)); };
+  }
+  // Subpath fallback intercepts dynamic location assignments/calls via browser APIs
+  // without a Go JS lexer; full root-origin isolation uses wildcard preview subdomains.
+  for (const key of ['assign', 'replace']) {
+    try {
+      const proto = window.Location?.prototype, orig = proto?.[key];
+      if (orig) Object.defineProperty(proto, key, {
+        configurable: true, writable: true,
+        value: function (u) { return orig.call(this, rw(u)); }
+      });
+    } catch {}
+  }
+  if (window.navigation?.addEventListener) {
+    window.navigation.addEventListener('navigate', e => {
+      if (!e.canIntercept || e.hashChange || e.formData || e.downloadRequest || e.destination?.sameDocument) return;
+      if (e.navigationType !== 'push' && e.navigationType !== 'replace') return;
+      const raw = e.destination?.url, dest = rw(raw);
+      if (typeof dest === 'string' && dest !== raw) {
+        e.preventDefault();
+        window.location[e.navigationType === 'replace' ? 'replace' : 'assign'](dest);
+      }
+    });
+  }
+  for (const [event, selector, attr] of [['click', 'a[href]', 'href'], ['submit', 'form[action]', 'action']]) {
+    document.addEventListener(event, e => {
+      const el = e.target?.closest?.(selector);
+      if (!el) return;
+      const path = el.getAttribute(attr), dest = rw(path);
+      if (dest !== path) el.setAttribute(attr, dest);
+    }, true);
+  }
+})();</script>`, candidateID, prefix, sid, previewSessionHeader, useHeader)
 }
