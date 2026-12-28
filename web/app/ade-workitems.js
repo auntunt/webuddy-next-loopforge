@@ -983,10 +983,32 @@
       });
 
       target.querySelector('#adeOpenPreviewNewWindowBtn')?.addEventListener('click', async () => {
+        // 在点击同步阶段预留窗口并断开 opener，避免异步请求丢失浏览器用户激活态导致弹窗被拦截。
+        const canOpen = typeof root.open === 'function';
+        const popup = canOpen ? root.open('about:blank', '_blank') : null;
+        if (canOpen && !popup) {
+          notify('新窗口被浏览器拦截，请允许弹窗后重试', 'warn');
+          return;
+        }
+        const closePopup = () => {
+          try { popup?.close?.(); } catch (_) {}
+        };
+        if (popup) {
+          try { popup.opener = null; } catch (_) {}
+          try {
+            const meta = popup.document?.createElement?.('meta');
+            if (meta && popup.document?.head?.appendChild) {
+              meta.name = 'referrer';
+              meta.content = 'no-referrer';
+              popup.document.head.appendChild(meta);
+            }
+          } catch (_) {}
+        }
         try {
           // 新窗口单独申请一次性授权，保留面板原有的预览链接。
           const fresh = await launchPreview();
           if (fresh?.state === 'queued' || fresh?.queued) {
+            closePopup();
             notify(fresh.message || '预览正在排队，请稍后再试', 'warn');
             return;
           }
@@ -996,11 +1018,17 @@
             ? validateHttpPreviewUrl(fresh?.authBootstrapUrl || fresh?.authUrl || fresh?.previewUrl, true)
             : validateHttpPreviewUrl(external, false);
           if (!safeUrl) {
+            closePopup();
             notify('预览链接无效，无法打开新窗口', 'err');
             return;
           }
-          if (typeof root.open === 'function') root.open(safeUrl, '_blank', 'noopener,noreferrer');
+          if (typeof popup?.location?.replace === 'function') {
+            popup.location.replace(safeUrl);
+          } else if (popup?.location) {
+            popup.location.href = safeUrl;
+          }
         } catch (err) {
+          closePopup();
           notify(err.message || '打开预览失败', 'err');
         }
       });

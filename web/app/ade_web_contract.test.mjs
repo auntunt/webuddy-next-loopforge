@@ -201,29 +201,47 @@ test('collab checks the page protocol before opening a relative bootstrap URL', 
   assert.equal(preview().busy, false);
 });
 
-test('collab renders isolated and legacy frames, refreshes changed URLs and clears isolation on stop', async () => {
+test('collab keeps same-origin frames under CSP, rejects untrimmed external URLs, and clears isolation on stop', async () => {
   const { ctx, host, launch, preview } = collabHarness();
-  await launch({ originIsolated: true, externalLaunchUrl: external, quickPaths: ['/', '/login'], message: '环境可用' });
+  await launch({ ...panel, quickPaths: ['/', '/login'], message: '环境可用' });
   assert.equal(preview().state, 'running');
   assert.equal(preview().originIsolated, true);
+  assert.equal(preview().externalLaunchUrl, external);
   assert.match(host.innerHTML, /独立域隔离/);
   assert.match(host.innerHTML, /data-preview-new-tab[^>]*>在新窗口打开体验 ↗/);
   assert.match(host.innerHTML, /data-preview-reset/);
   assert.match(host.innerHTML, /data-preview-path="\/login"/);
   assert.match(host.innerHTML, /ct-preview-notice">环境可用/);
-  assert.ok(host.innerHTML.includes(`src="${external}"`));
-  assert.match(host.innerHTML, /referrerpolicy="no-referrer"/);
+  assert.ok(host.innerHTML.includes(`src="${auth}"`), 'iframe must stay same-origin under platform frame-src CSP');
+  assert.match(host.innerHTML, /referrerpolicy="same-origin"/);
+  assert.doesNotMatch(host.innerHTML, /src="https:\/\/preview\.example/);
   const update = patch => {
     ctx.collabSetCandidatePreviewState(topic.id, candidate.id, patch);
     ctx.collabRenderCandidatePreview({ topic }, { candidate });
   };
-  update({ externalLaunchUrl: external + '2' });
-  assert.ok(host.innerHTML.includes(`src="${external}2"`));
+  update({ authBootstrapUrl: auth + '2' });
+  assert.ok(host.innerHTML.includes(`src="${auth}2"`));
   update({ originIsolated: false });
-  assert.doesNotMatch(host.innerHTML, /独立域隔离|<iframe/);
-  for (const patch of [{ originIsolated: false }, { externalLaunchUrl: undefined }, { externalLaunchUrl: 'javascript:foo' }]) {
+  assert.doesNotMatch(host.innerHTML, /独立域隔离/);
+  assert.ok(host.innerHTML.includes(`src="${auth}2"`));
+  // External-only response must NOT render a CSP-blocked cross-origin iframe.
+  await launch({ originIsolated: true, externalLaunchUrl: external, quickPaths: ['/', '/login'], message: '仅新窗口' });
+  assert.equal(preview().originIsolated, true);
+  assert.equal(preview().externalLaunchUrl, external);
+  assert.match(host.innerHTML, /独立域隔离/);
+  assert.match(host.innerHTML, /data-preview-new-tab[^>]*>在新窗口打开体验 ↗/);
+  assert.match(host.innerHTML, /ct-preview-notice">仅新窗口/);
+  assert.doesNotMatch(host.innerHTML, /<iframe|data-preview-reset|data-preview-path/);
+  for (const patch of [
+    { originIsolated: false },
+    { externalLaunchUrl: undefined },
+    { externalLaunchUrl: 'javascript:foo' },
+    { externalLaunchUrl: ' ' + external },
+    { externalLaunchUrl: external + '\n' },
+  ]) {
     await launch({ ...panel, ...patch });
     assert.equal(preview().originIsolated, false);
+    assert.equal(preview().externalLaunchUrl, patch.originIsolated === false ? external : '');
     assert.ok(host.innerHTML.includes(`src="${auth}"`));
     assert.match(host.innerHTML, /referrerpolicy="same-origin"/);
     assert.doesNotMatch(host.innerHTML, /独立域隔离|preview\.example/);
@@ -241,7 +259,34 @@ for (const app of ['ADE', 'collab']) {
     const ade = app === 'ADE';
     const h = ade ? adeHarness() : collabHarness();
     const { ctx, host, calls, opened, toasts } = h;
+    const popups = [];
+    const events = [];
     if (ade) {
+      const origApi = ctx.api;
+      ctx.api = async (...args) => {
+        events.push('api');
+        return origApi(...args);
+      };
+      ctx.open = (...args) => {
+        events.push('open');
+        opened.push(args);
+        if (ctx.blockPopup) return null;
+        const headNodes = [];
+        const popup = {
+          opener: ctx,
+          closed: false,
+          replaced: [],
+          headNodes,
+          document: {
+            createElement: tag => ({ tag }),
+            head: { appendChild: node => headNodes.push(node) },
+          },
+          location: { replace: url => popup.replaced.push(url) },
+          close() { popup.closed = true; },
+        };
+        popups.push(popup);
+        return popup;
+      };
       h.render();
       ctx.response = panel;
       await host.click('#adeLaunchPreviewBtn');
@@ -251,6 +296,7 @@ for (const app of ['ADE', 'collab']) {
     const frame = host.querySelector('[data-preview-iframe]');
     if (!ade) assert.ok(frame);
     const click = async response => {
+      events.length = 0;
       ctx.response = response;
       const before = calls.length;
       await host.click(ade ? '#adeOpenPreviewNewWindowBtn' : '[data-preview-new-tab]');
@@ -258,8 +304,14 @@ for (const app of ['ADE', 'collab']) {
       const { path, method, body } = calls.at(-1);
       assert.equal(path, launchPath);
       assert.equal(method, 'POST');
-      if (ade) assert.deepEqual(body, {});
-      else assert.equal(body.topicId, topic.id);
+      if (ade) {
+        assert.deepEqual(body, {});
+        assert.deepEqual(events.slice(0, 2), ['open', 'api'], 'popup must open synchronously before launch POST');
+        assert.equal(popups.at(-1).opener, null);
+        assert.deepEqual(popups.at(-1).headNodes, [{ tag: 'meta', name: 'referrer', content: 'no-referrer' }]);
+      } else {
+        assert.equal(body.topicId, topic.id);
+      }
       const current = ade ? h.state.preview : h.preview();
       assert.equal(current.authBootstrapUrl, auth);
       assert.equal(current.externalLaunchUrl, external);
@@ -273,13 +325,28 @@ for (const app of ['ADE', 'collab']) {
     await click({ externalLaunchUrl: 'HTTPS://PREVIEW.EXAMPLE:443/launch?code=new', authBootstrapUrl: freshAuth });
     await click({ externalLaunchUrl: 'http://localhost:8080/launch?code=new2' });
     await click({ authBootstrapUrl: freshAuth });
-    assert.deepEqual(opened, [
-      ['https://preview.example/launch?code=new', '_blank', 'noopener,noreferrer'],
-      ['http://localhost:8080/launch?code=new2', '_blank', 'noopener,noreferrer'],
-      [freshAuth, '_blank', 'noopener,noreferrer'],
-    ]);
+    if (ade) {
+      assert.deepEqual(opened.slice(0, 3), [
+        ['about:blank', '_blank'],
+        ['about:blank', '_blank'],
+        ['about:blank', '_blank'],
+      ]);
+      assert.deepEqual(popups.map(p => ({ replaced: p.replaced, closed: p.closed })), [
+        { replaced: ['https://preview.example/launch?code=new'], closed: false },
+        { replaced: ['http://localhost:8080/launch?code=new2'], closed: false },
+        { replaced: [freshAuth], closed: false },
+      ]);
+    } else {
+      assert.deepEqual(opened, [
+        ['https://preview.example/launch?code=new', '_blank', 'noopener,noreferrer'],
+        ['http://localhost:8080/launch?code=new2', '_blank', 'noopener,noreferrer'],
+        [freshAuth, '_blank', 'noopener,noreferrer'],
+      ]);
+    }
     for (const response of [
       ...unsafe.map(externalLaunchUrl => ({ externalLaunchUrl, authBootstrapUrl: freshAuth })),
+      { externalLaunchUrl: ' ' + external, authBootstrapUrl: freshAuth },
+      { externalLaunchUrl: external + '\n', authBootstrapUrl: freshAuth },
       { externalLaunchUrl: freshAuth, authBootstrapUrl: freshAuth },
       { authBootstrapUrl: 'javascript:alert(1)' },
       { state: 'queued', externalLaunchUrl: external },
@@ -287,13 +354,33 @@ for (const app of ['ADE', 'collab']) {
       new Error('launch unavailable'),
     ]) {
       const count = toasts.length;
+      const openCount = opened.length;
       await click(response);
-      assert.equal(opened.length, 3, JSON.stringify(response));
+      if (ade) {
+        assert.equal(popups.at(-1).closed, true, JSON.stringify(response));
+        assert.deepEqual(popups.at(-1).replaced, [], JSON.stringify(response));
+      } else {
+        assert.equal(opened.length, openCount, JSON.stringify(response));
+      }
       assert.equal(toasts.length, count + 1);
       assert.equal(toasts.at(-1).kind, ade && !response.queued && !response.state ? 'err' : 'warn');
     }
     const retry = auth.replace('one_time_123', 'retry');
     await click({ externalLaunchUrl: '', authBootstrapUrl: retry });
-    assert.deepEqual(opened.at(-1), [retry, '_blank', 'noopener,noreferrer']);
+    if (ade) {
+      assert.equal(popups.at(-1).closed, false);
+      assert.deepEqual(popups.at(-1).replaced, [retry]);
+    } else {
+      assert.deepEqual(opened.at(-1), [retry, '_blank', 'noopener,noreferrer']);
+    }
+    if (ade) {
+      ctx.blockPopup = true;
+      const callsBefore = calls.length;
+      const toastsBefore = toasts.length;
+      await host.click('#adeOpenPreviewNewWindowBtn');
+      assert.equal(calls.length, callsBefore, 'blocked popup must not fire a wasted launch request');
+      assert.equal(toasts.length, toastsBefore + 1);
+      assert.equal(toasts.at(-1).kind, 'warn');
+    }
   });
 }

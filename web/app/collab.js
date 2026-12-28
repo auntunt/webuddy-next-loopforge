@@ -4597,7 +4597,8 @@ function collabCandidatePreviewPanelHTML(t, c, pst) {
   const treeSha = collabShortSha(pst.frozenTreeSha || c.frozenTreeSha);
   const safeAuthUrl = collabSafePreviewAuthUrl(pst.authBootstrapUrl);
   const safeExternalUrl = pst.originIsolated === true ? collabSafeExternalPreviewUrl(pst.externalLaunchUrl) : '';
-  const frameUrl = safeExternalUrl || safeAuthUrl;
+  // 平台 CSP 限制 frame-src 为 'self' blob:，内嵌预览始终走同源一次性入口；独立域 URL 仅用于新窗口打开。
+  const frameUrl = safeAuthUrl;
   const canOpenExternal = Boolean(safeExternalUrl || safeAuthUrl);
   const verMeta = [ver, commitSha ? `提交 ${commitSha}` : '', treeSha ? `树 ${treeSha}` : ''].filter(Boolean).join(' · ');
   const quickPaths = frameUrl && Array.isArray(pst.quickPaths)
@@ -4607,14 +4608,16 @@ function collabCandidatePreviewPanelHTML(t, c, pst) {
     ? `<div class="ct-preview-paths" data-preview-paths="true"><span class="ct-muted">快捷页面：</span>${quickPaths.map(p => `<button type="button" class="ct-preview-path-pill" data-preview-path="${esc(p)}" ${pst.busy ? 'disabled' : ''}>${esc(p === '/' ? '首页 (/)' : p)}</button>`).join('')}</div>`
     : '';
   let bodyHTML = '';
-  if (pst.busy && !frameUrl && pst.state !== 'queued') {
+  if (pst.busy && !frameUrl && !safeExternalUrl && pst.state !== 'queued') {
     bodyHTML = `<p class="ct-muted">正在准备隔离体验环境，请稍候…</p>`;
   } else if (pst.error) {
     bodyHTML = `<div class="ct-preview-error" role="alert"><strong>隔离体验暂不可用</strong><p>${esc(pst.error)}</p></div>`;
   } else if (pst.state === 'queued') {
     bodyHTML = `<div class="ct-preview-queued" role="status"><strong>当前已有正在操作的预览，已排队第 ${esc(String(pst.queuePosition || 1))} 位</strong><p class="ct-muted">${esc(pst.message || '不会中断他人正在操作的预览，请稍后刷新排队状态。')}</p></div>`;
   } else if (frameUrl) {
-    bodyHTML = `<iframe class="ct-preview-frame" data-preview-iframe="true" src="${esc(frameUrl)}" title="${esc(`隔离预览 ${ver}`)}" referrerpolicy="${safeExternalUrl ? 'no-referrer' : 'same-origin'}"></iframe>`;
+    bodyHTML = `<iframe class="ct-preview-frame" data-preview-iframe="true" src="${esc(frameUrl)}" title="${esc(`隔离预览 ${ver}`)}" referrerpolicy="same-origin"></iframe>`;
+  } else if (safeExternalUrl) {
+    bodyHTML = `<p class="ct-muted">当前环境已启用独立域隔离，请点击「在新窗口打开体验 ↗」访问。</p>`;
   } else {
     bodyHTML = `<p class="ct-muted">${esc(pst.message || '点击「立即体验（隔离预览）」打开当前冻结版本。')}</p>`;
   }
@@ -4632,7 +4635,7 @@ function collabCandidatePreviewPanelHTML(t, c, pst) {
         <button type="button" data-preview-stop ${pst.busy ? 'disabled' : ''}>关闭预览</button>
       </div>
     </div>
-    ${pst.message && frameUrl ? `<p class="ct-muted ct-preview-notice">${esc(pst.message)}</p>` : ''}
+    ${pst.message && (frameUrl || safeExternalUrl) ? `<p class="ct-muted ct-preview-notice">${esc(pst.message)}</p>` : ''}
     ${quickPathsHTML}
     ${bodyHTML}
   </section>`;
@@ -4656,20 +4659,21 @@ async function collabLaunchCandidatePreview(t, c, opts = {}) {
       }),
     });
     const safeAuthUrl = collabSafePreviewAuthUrl(data?.authBootstrapUrl);
-    const rawExternal = typeof data?.externalLaunchUrl === 'string' ? data.externalLaunchUrl.trim() : '';
-    const safeExternalUrl = rawExternal ? collabSafeExternalPreviewUrl(rawExternal) : '';
+    const rawExternal = data?.externalLaunchUrl;
+    const hasExternal = typeof rawExternal === 'string' ? rawExternal.trim() !== '' : rawExternal != null;
+    const safeExternalUrl = typeof rawExternal === 'string' ? collabSafeExternalPreviewUrl(rawExternal) : '';
     const originIsolated = data?.originIsolated === true;
     if (openNewTab) {
       if (data?.state === 'queued' || data?.queued) {
         toast(data.message || '预览正在排队，请稍后再试', 'warn');
         return;
       }
-      const openUrl = rawExternal ? safeExternalUrl : safeAuthUrl;
+      const openUrl = hasExternal ? safeExternalUrl : safeAuthUrl;
       if (!openUrl) {
         toast('预览链接无效，无法打开新窗口', 'warn');
         return;
       }
-      if (!rawExternal && typeof URL === 'function') {
+      if (!hasExternal && typeof URL === 'function') {
         const base = (typeof window !== 'undefined' && window.location?.href) || 'http://localhost';
         const parsed = new URL(safeAuthUrl, base);
         if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
