@@ -1933,8 +1933,12 @@ func (h *webuddyMCPv2Handlers) dispatchTool(
 			}
 			var casesOut []map[string]any
 			var runsOut []map[string]any
+			tenantSnap, tenantSnapErr := defaultTenantStore.snapshot()
 			for _, pid := range targetProjects {
-				tid := defaultTenantStore.projectTenant(pid)
+				tid := tenantStateUnavailableID
+				if tenantSnapErr == nil {
+					tid = tenantSnap.projectTenant(pid)
+				}
 				for _, tc := range defaultAutoTestStore.listCases(tid, pid) {
 					if caseFilter != "" && tc.ID != caseFilter {
 						continue

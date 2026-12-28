@@ -1088,70 +1088,82 @@ func (h *collabOnboardingHandlers) buildVerifiedSessionSnapshot(user *auth.User,
 		allProjects = h.repo.Projects()
 	}
 	projects := make([]onboardingProjectSummary, 0, len(allProjects))
-	for _, p := range allProjects {
-		if defaultTenantStore.projectTenant(p.ID) != tid {
-			continue
+	tenantSnap, tenantSnapErr := defaultTenantStore.snapshot()
+	teamAccess := false
+	rbacUnavailable := false
+	if authRequired() && !isAdmin && uid > 0 && teamFullAccessEnabled() {
+		if rec, _, rbacErr := defaultGovStore.getUserRecordChecked(uid); rbacErr != nil {
+			rbacUnavailable = true
+		} else if !rec.Disabled {
+			teamAccess = true
 		}
-		if authRequired() && !isAdmin && uid > 0 && !h.projectMemberReads(p.ID, uid) {
-			continue
-		}
-		hasRepo := repoByProject[p.ID] > 0 || strings.TrimSpace(p.DefaultRepositoryID) != ""
-		hasCloneURL := false
-		if h.repo != nil {
-			for _, rp := range h.repo.Repositories() {
-				if (strings.TrimSpace(rp.ProjectID) == p.ID || rp.ID == strings.TrimSpace(p.DefaultRepositoryID)) &&
-					strings.TrimSpace(rp.CloneURL) != "" {
-					hasCloneURL = true
-					break
-				}
+	}
+	if tenantSnapErr == nil && !isUnavailableTenantID(tid) && !rbacUnavailable {
+		for _, p := range allProjects {
+			if tenantSnap.projectTenant(p.ID) != tid {
+				continue
 			}
-		}
-		hasBaselineSnap := false
-		if h.repo != nil {
-			if spec, found, serr := h.repo.GetProjectWorkspaceSpec(p.ID); serr == nil && found {
-				if strings.TrimSpace(spec.RepoCloneURL) != "" {
-					hasCloneURL = true
-				}
-				if strings.TrimSpace(spec.BaselineSnapshotSHA256) != "" && strings.TrimSpace(spec.BaselineSnapshotPath) != "" {
-					if _, serr := os.Stat(spec.BaselineSnapshotPath); serr == nil {
-						hasBaselineSnap = true
+			if authRequired() && !isAdmin && uid > 0 && !teamAccess && !projectMemberReadsInSnapshot(p, tenantSnap, uid) {
+				continue
+			}
+			hasRepo := repoByProject[p.ID] > 0 || strings.TrimSpace(p.DefaultRepositoryID) != ""
+			hasCloneURL := false
+			if h.repo != nil {
+				for _, rp := range h.repo.Repositories() {
+					if (strings.TrimSpace(rp.ProjectID) == p.ID || rp.ID == strings.TrimSpace(p.DefaultRepositoryID)) &&
+						strings.TrimSpace(rp.CloneURL) != "" {
+						hasCloneURL = true
+						break
 					}
 				}
 			}
+			hasBaselineSnap := false
+			if h.repo != nil {
+				if spec, found, serr := h.repo.GetProjectWorkspaceSpec(p.ID); serr == nil && found {
+					if strings.TrimSpace(spec.RepoCloneURL) != "" {
+						hasCloneURL = true
+					}
+					if strings.TrimSpace(spec.BaselineSnapshotSHA256) != "" && strings.TrimSpace(spec.BaselineSnapshotPath) != "" {
+						if _, serr := os.Stat(spec.BaselineSnapshotPath); serr == nil {
+							hasBaselineSnap = true
+						}
+					}
+				}
+			}
+			codeSourceReady := hasCloneURL || hasBaselineSnap
+			onlineCompanions := devSummary.OwnOnlineCount + devSummary.TeamOnlineCount
+			// Be honest: a project without a clone URL or baseline snapshot cannot be auto-prepared on another machine.
+			runnable := codeSourceReady && (onlineRunners > 0 || onlineCompanions > 0)
+			reason := ""
+			switch {
+			case !hasRepo && !codeSourceReady:
+				reason = "项目尚未绑定代码仓库或上传基线快照"
+			case !codeSourceReady && onlineRunners == 0:
+				reason = "项目尚未绑定远程代码仓或上传基线快照（仅支持网页讨论，暂无法在其他设备一键准备代码）"
+			case !codeSourceReady:
+				reason = "项目尚未上传跨设备代码源（仅值班机可见本地目录）"
+			case onlineRunners == 0 && onlineCompanions == 0:
+				reason = "暂无在线值班机或成员执行设备"
+			case onlineRunners > 0:
+				reason = fmt.Sprintf("代码源已就绪 · 值班执行机在线（%d 台）", onlineRunners)
+			default:
+				reason = fmt.Sprintf("代码源已就绪 · 团队在线设备 %d 台可接单", onlineCompanions)
+			}
+			projects = append(projects, onboardingProjectSummary{
+				ID:                  p.ID,
+				Key:                 p.Key,
+				Name:                p.Name,
+				Description:         p.Description,
+				DefaultRepositoryID: p.DefaultRepositoryID,
+				HasRepository:       hasRepo,
+				CodeSourceReady:     codeSourceReady,
+				HasBaselineSnapshot: hasBaselineSnap,
+				Runnable:            runnable,
+				RunnableReason:      reason,
+				OnlineRunners:       onlineRunners,
+				OnlineCompanions:    onlineCompanions,
+			})
 		}
-		codeSourceReady := hasCloneURL || hasBaselineSnap
-		onlineCompanions := devSummary.OwnOnlineCount + devSummary.TeamOnlineCount
-		// Be honest: a project without a clone URL or baseline snapshot cannot be auto-prepared on another machine.
-		runnable := codeSourceReady && (onlineRunners > 0 || onlineCompanions > 0)
-		reason := ""
-		switch {
-		case !hasRepo && !codeSourceReady:
-			reason = "项目尚未绑定代码仓库或上传基线快照"
-		case !codeSourceReady && onlineRunners == 0:
-			reason = "项目尚未绑定远程代码仓或上传基线快照（仅支持网页讨论，暂无法在其他设备一键准备代码）"
-		case !codeSourceReady:
-			reason = "项目尚未上传跨设备代码源（仅值班机可见本地目录）"
-		case onlineRunners == 0 && onlineCompanions == 0:
-			reason = "暂无在线值班机或成员执行设备"
-		case onlineRunners > 0:
-			reason = fmt.Sprintf("代码源已就绪 · 值班执行机在线（%d 台）", onlineRunners)
-		default:
-			reason = fmt.Sprintf("代码源已就绪 · 团队在线设备 %d 台可接单", onlineCompanions)
-		}
-		projects = append(projects, onboardingProjectSummary{
-			ID:                  p.ID,
-			Key:                 p.Key,
-			Name:                p.Name,
-			Description:         p.Description,
-			DefaultRepositoryID: p.DefaultRepositoryID,
-			HasRepository:       hasRepo,
-			CodeSourceReady:     codeSourceReady,
-			HasBaselineSnapshot: hasBaselineSnap,
-			Runnable:            runnable,
-			RunnableReason:      reason,
-			OnlineRunners:       onlineRunners,
-			OnlineCompanions:    onlineCompanions,
-		})
 	}
 	sort.Slice(projects, func(i, j int) bool {
 		return projects[i].Name < projects[j].Name

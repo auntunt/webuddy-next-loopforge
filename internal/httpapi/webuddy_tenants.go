@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -56,6 +57,8 @@ type tenantStore struct {
 	mu         sync.RWMutex
 	loaded     atomic.Bool
 	loadedPath string
+	loadedRaw  []byte
+	snapCache  *tenantStateSnapshot
 	loadErr    error
 	path       string
 	state      tenantStateSnapshot
@@ -68,6 +71,7 @@ func (s *tenantStore) resetForTest(baseDir string) {
 	defer s.mu.Unlock()
 	s.loaded.Store(false)
 	s.loadedPath, s.loadErr = "", nil
+	s.loadedRaw, s.snapCache = nil, nil
 	s.state = tenantStateSnapshot{}
 	if strings.TrimSpace(baseDir) != "" {
 		s.path = filepath.Join(baseDir, ".webuddy-tenants.json")
@@ -99,7 +103,12 @@ func (s *tenantStore) snapshot() (tenantStateSnapshot, error) {
 	if s.loadErr != nil {
 		return tenantStateSnapshot{}, s.loadErr
 	}
-	return cloneTenantStateSnapshot(s.state), nil
+	if s.snapCache != nil {
+		return *s.snapCache, nil
+	}
+	cp := cloneTenantStateSnapshot(s.state)
+	s.snapCache = &cp
+	return cp, nil
 }
 
 func cloneTenantStateSnapshot(in tenantStateSnapshot) tenantStateSnapshot {
@@ -182,13 +191,59 @@ func (snap tenantStateSnapshot) userInAnyTenant(userID int64) bool {
 
 func (s *tenantStore) ensureLoadedLocked() {
 	path := s.legacyPath()
-	if adePlatformStateRepo() == nil && s.loaded.Load() && s.loadedPath == path {
+	ps := adePlatformStateRepo()
+	if ps == nil {
+		if s.loaded.Load() && s.loadedPath == path {
+			return
+		}
+		s.loadedPath = path
+		s.loadedRaw = nil
+		s.state, s.loadErr = decodeADEPlatformState[tenantStateSnapshot]("tenants", path)
+		if s.loadErr == nil {
+			initTenantSnapshot(&s.state)
+			cp := cloneTenantStateSnapshot(s.state)
+			s.snapCache = &cp
+		} else {
+			s.snapCache = nil
+		}
+		s.loaded.Store(s.loadErr == nil)
+		return
+	}
+
+	raw, found, err := ps.Load("tenants")
+	if err != nil {
+		s.loadErr = err
+		s.loadedRaw = nil
+		s.snapCache = nil
+		s.loaded.Store(false)
+		return
+	}
+	if found {
+		if s.loaded.Load() && s.loadErr == nil && s.snapCache != nil && len(s.loadedRaw) > 0 && bytes.Equal(raw, s.loadedRaw) {
+			return
+		}
+		s.state, s.loadErr = decodeADESnapshot[tenantStateSnapshot]("tenants", raw)
+		if s.loadErr == nil {
+			initTenantSnapshot(&s.state)
+			s.loadedRaw = bytes.Clone(raw)
+			cp := cloneTenantStateSnapshot(s.state)
+			s.snapCache = &cp
+		} else {
+			s.loadedRaw = nil
+			s.snapCache = nil
+		}
+		s.loaded.Store(s.loadErr == nil)
 		return
 	}
 	s.loadedPath = path
-	s.state, s.loadErr = decodeADEPlatformState[tenantStateSnapshot]("tenants", path)
+	s.loadedRaw = nil
+	s.state, s.loadErr = legacySnapshot[tenantStateSnapshot]("tenants", path)
 	if s.loadErr == nil {
 		initTenantSnapshot(&s.state)
+		cp := cloneTenantStateSnapshot(s.state)
+		s.snapCache = &cp
+	} else {
+		s.snapCache = nil
 	}
 	s.loaded.Store(s.loadErr == nil)
 }
@@ -231,10 +286,17 @@ func (s *tenantStore) mutateTenantState(fn func(*tenantStateSnapshot) error) err
 			return s.loadErr
 		}
 	}
-	return mutateADEPlatformState("tenants", s.legacyPath(), &s.state, func(state *tenantStateSnapshot) error {
+	err := mutateADEPlatformState("tenants", s.legacyPath(), &s.state, func(state *tenantStateSnapshot) error {
 		initTenantSnapshot(state)
 		return fn(state)
 	})
+	if err == nil {
+		s.loadedRaw = nil
+		cp := cloneTenantStateSnapshot(s.state)
+		s.snapCache = &cp
+		s.loaded.Store(true)
+	}
+	return err
 }
 
 func normalizeTenantRole(role string) string {

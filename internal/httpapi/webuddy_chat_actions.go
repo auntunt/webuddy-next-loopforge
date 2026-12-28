@@ -325,9 +325,37 @@ func (h *webuddyEnvHandlers) sopQuickCreate(c *gin.Context) {
 	}
 	wfID := "sop-" + slug + "-" + suffix
 	now := time.Now().UTC()
+	isGeneric := input.Generic || pid == ""
+
+	var rollbackBind func()
+	if !isGeneric {
+		activeTID := h.currentActiveTenant(c.Request)
+		if _, wfExists := h.repo.Workflow(wfID); !wfExists {
+			var err error
+			rollbackBind, err = defaultTenantStore.reserveWorkflowTenant(h.repo, wfID, activeTID)
+			if err != nil {
+				writeADEMutationError(c, err)
+				return
+			}
+		} else if defaultTenantStore.workflowTenant(domain.WorkflowDefinition{ID: wfID, ProjectID: pid, Generic: isGeneric}) != activeTID {
+			if err := defaultTenantStore.bindWorkflowTenant(wfID, activeTID); err != nil {
+				writeADEMutationError(c, err)
+				return
+			}
+		}
+	}
 
 	nodes := make([]domain.WorkflowNode, 0, len(input.Steps))
 	edges := make([]domain.WorkflowEdge, 0, len(input.Steps))
+	createdAgentIDs := make([]string, 0, len(input.Steps))
+	cleanupFailedCreate := func() {
+		for _, aid := range createdAgentIDs {
+			_ = h.repo.DeleteAgent(aid)
+		}
+		if rollbackBind != nil {
+			rollbackBind()
+		}
+	}
 	for i, st := range input.Steps {
 		stepName := strings.TrimSpace(st.Name)
 		if stepName == "" {
@@ -355,9 +383,11 @@ func (h *webuddyEnvHandlers) sopQuickCreate(c *gin.Context) {
 			Prompt:        stepPrompt + "\n\n任务输入：{{input}}",
 		}
 		if err := h.repo.PutAgent(ag); err != nil {
+			cleanupFailedCreate()
 			c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("保存阶段 Agent 失败: %v", err)})
 			return
 		}
+		createdAgentIDs = append(createdAgentIDs, agentID)
 		nodes = append(nodes, domain.WorkflowNode{
 			ID:          nodeID,
 			Name:        stepName,
@@ -399,32 +429,13 @@ func (h *webuddyEnvHandlers) sopQuickCreate(c *gin.Context) {
 		Revision:    1,
 		Status:      "published",
 		Owner:       actor,
-		Generic:     input.Generic || pid == "",
+		Generic:     isGeneric,
 		UpdatedAt:   now,
 		Nodes:       nodes,
 		Edges:       edges,
 	}
-	var rollbackBind func()
-	if !wf.Generic {
-		activeTID := h.currentActiveTenant(c.Request)
-		if _, wfExists := h.repo.Workflow(wf.ID); !wfExists {
-			var err error
-			rollbackBind, err = defaultTenantStore.reserveWorkflowTenant(h.repo, wf.ID, activeTID)
-			if err != nil {
-				writeADEMutationError(c, err)
-				return
-			}
-		} else if defaultTenantStore.workflowTenant(wf) != activeTID {
-			if err := defaultTenantStore.bindWorkflowTenant(wf.ID, activeTID); err != nil {
-				writeADEMutationError(c, err)
-				return
-			}
-		}
-	}
 	if err := h.repo.PutWorkflow(wf); err != nil {
-		if rollbackBind != nil {
-			rollbackBind()
-		}
+		cleanupFailedCreate()
 		c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("保存 SOP 失败: %v", err)})
 		return
 	}
@@ -659,29 +670,32 @@ func (h *agentToolGateway) callWebuddyAssistantTool(ctx context.Context, session
 			activeTID = defaultTenantStore.activeTenantForUser(session.User.ID, isAdmin)
 		}
 		var list []sopBrief
-		for _, wf := range h.repo.Workflows() {
-			if wf.Status != "published" && wf.Status != "" {
-				continue
+		tenantSnap, tenantSnapErr := defaultTenantStore.snapshot()
+		if tenantSnapErr == nil && !isUnavailableTenantID(activeTID) {
+			for _, wf := range h.repo.Workflows() {
+				if wf.Status != "published" && wf.Status != "" {
+					continue
+				}
+				if wf.Generic || isCanonicalPresetWorkflowID(wf.ID) {
+					if !tenantSnap.presetSOPEnabled(activeTID, wf.ID) {
+						continue
+					}
+				} else {
+					if tenantSnap.workflowTenant(wf) != activeTID {
+						continue
+					}
+					if pid != "" && wf.ProjectID != "" && wf.ProjectID != pid && !wf.Shared {
+						continue
+					}
+				}
+				list = append(list, sopBrief{
+					ID:          wf.ID,
+					Name:        wf.Name,
+					Description: wf.Description,
+					Generic:     wf.Generic || wf.Shared,
+					Steps:       len(wf.Nodes),
+				})
 			}
-			if wf.Generic || isCanonicalPresetWorkflowID(wf.ID) {
-				if !defaultTenantStore.presetSOPEnabledInTenant(activeTID, wf.ID) {
-					continue
-				}
-			} else {
-				if defaultTenantStore.workflowTenant(wf) != activeTID {
-					continue
-				}
-				if pid != "" && wf.ProjectID != "" && wf.ProjectID != pid && !wf.Shared {
-					continue
-				}
-			}
-			list = append(list, sopBrief{
-				ID:          wf.ID,
-				Name:        wf.Name,
-				Description: wf.Description,
-				Generic:     wf.Generic || wf.Shared,
-				Steps:       len(wf.Nodes),
-			})
 		}
 		out, _ := json.Marshal(map[string]any{"ok": true, "sops": list})
 		return mcpToolTextResult(string(out), false), nil

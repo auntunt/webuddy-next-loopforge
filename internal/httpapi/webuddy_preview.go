@@ -461,7 +461,281 @@ var headOpenTagRe = regexp.MustCompile(`(?i)<head\b[^>]*>`)
 var scriptBodyRe = regexp.MustCompile(`(?is)(<script\b[^>]*>)(.*?)(</script\s*>)`)
 var htmlTagRe = regexp.MustCompile(`(?is)<[a-z][^>]*>`)
 var jsNavLHS = regexp.MustCompile(`(?:^|[^.\w$])((?:(?:window|self|globalThis)\.)?location)(\.(?:(?:assign|replace)\s*\(|href\s*=)|\s*=)`)
-var jsLocationBinding = regexp.MustCompile(`(?:\b(?:var|let|const)|[{,(])$`)
+func prevJSCodePos(src string, pos int, spans []byte) int {
+	for k := pos - 1; k >= 0; k-- {
+		if spans[k] != jsSpanCode {
+			continue
+		}
+		if src[k] == ' ' || src[k] == '\t' || src[k] == '\n' || src[k] == '\r' {
+			continue
+		}
+		return k
+	}
+	return -1
+}
+
+func nextJSCodePos(src string, pos int, spans []byte) int {
+	for k := pos; k < len(src); k++ {
+		if spans[k] != jsSpanCode {
+			continue
+		}
+		if src[k] == ' ' || src[k] == '\t' || src[k] == '\n' || src[k] == '\r' {
+			continue
+		}
+		return k
+	}
+	return -1
+}
+
+func jsIdentEndingAt(src string, endPos int, spans []byte) string {
+	if endPos < 0 || spans[endPos] != jsSpanCode || !isASCIIJSIdentCont(src[endPos]) {
+		return ""
+	}
+	k := endPos
+	for k >= 0 && spans[k] == jsSpanCode && isASCIIJSIdentCont(src[k]) {
+		k--
+	}
+	return src[k+1 : endPos+1]
+}
+
+func findMatchingJSClose(src string, openPos int, openCh, closeCh byte, spans []byte) int {
+	depth := 1
+	for k := openPos + 1; k < len(src); k++ {
+		if openCh == '{' && k >= 2 && spans[k] == jsSpanCode && spans[k-1] == jsSpanLiteral && src[k-2:k] == "${" {
+			depth++
+		}
+		if spans[k] != jsSpanCode {
+			continue
+		}
+		if src[k] == openCh {
+			depth++
+		} else if src[k] == closeCh {
+			depth--
+			if depth == 0 {
+				return k
+			}
+		}
+	}
+	return -1
+}
+
+func isJSParenParameterList(src string, openParen int, spans []byte) bool {
+	closeParen := findMatchingJSClose(src, openParen, '(', ')', spans)
+	if closeParen < 0 {
+		return false
+	}
+	after := nextJSCodePos(src, closeParen+1, spans)
+	if after >= 0 && after+1 < len(src) && src[after] == '=' && src[after+1] == '>' {
+		return true // arrow parameter list: (location = def) => ...
+	}
+	if after < 0 || src[after] != '{' {
+		return false
+	}
+	before := prevJSCodePos(src, openParen, spans)
+	if before < 0 {
+		return false
+	}
+	word := jsIdentEndingAt(src, before, spans)
+	if word == "" {
+		return false
+	}
+	switch word {
+	case "if", "while", "for", "switch", "catch", "with":
+		return false
+	}
+	return true // function(location = def) {}, function f(location = def) {}, method(location = def) {}
+}
+
+func isJSPropertyBindingColon(src string, colonPos int, spans []byte) (int, bool) {
+	keyEnd := prevJSCodePos(src, colonPos, spans)
+	if keyEnd < 0 {
+		return -1, false
+	}
+	var beforeKey int
+	switch {
+	case spans[keyEnd] == jsSpanCode && src[keyEnd] == ']':
+		depth := 1
+		k := keyEnd - 1
+		for ; k >= 0; k-- {
+			if spans[k] != jsSpanCode {
+				continue
+			}
+			if src[k] == ']' {
+				depth++
+			} else if src[k] == '[' {
+				depth--
+				if depth == 0 {
+					break
+				}
+			}
+		}
+		if k < 0 {
+			return -1, false
+		}
+		beforeKey = prevJSCodePos(src, k, spans)
+	case spans[keyEnd] == jsSpanCode && isASCIIJSIdentCont(src[keyEnd]):
+		k := keyEnd
+		for k >= 0 && spans[k] == jsSpanCode && isASCIIJSIdentCont(src[k]) {
+			k--
+		}
+		word := src[k+1 : keyEnd+1]
+		if word == "case" || word == "default" {
+			return -1, false
+		}
+		beforeKey = prevJSCodePos(src, k+1, spans)
+	case spans[keyEnd] == jsSpanCode && (src[keyEnd] == '{' || src[keyEnd] == ','):
+		hasLiteralKey := false
+		for i := keyEnd + 1; i < colonPos; i++ {
+			if spans[i] == jsSpanLiteral {
+				hasLiteralKey = true
+				break
+			}
+		}
+		if !hasLiteralKey {
+			return -1, false
+		}
+		beforeKey = keyEnd
+	default:
+		return -1, false
+	}
+	if beforeKey < 0 || spans[beforeKey] != jsSpanCode || (src[beforeKey] != '{' && src[beforeKey] != ',') {
+		return -1, false
+	}
+	return beforeKey, true
+}
+
+func hasJSASILineBreakBetween(src string, leftPos, rightPos int, spans []byte) bool {
+	if leftPos < 0 || rightPos <= leftPos || rightPos >= len(src) {
+		return false
+	}
+	if !strings.ContainsAny(src[leftPos+1:rightPos], "\r\n") {
+		return false
+	}
+	leftCh := src[leftPos]
+	leftEndsOperand := spans[leftPos] == jsSpanLiteral || leftCh == ')' || leftCh == ']' || leftCh == '}' ||
+		(spans[leftPos] == jsSpanCode && isASCIIJSIdentCont(leftCh))
+	if !leftEndsOperand {
+		return false
+	}
+	if spans[leftPos] == jsSpanCode && isASCIIJSIdentCont(leftCh) {
+		switch jsIdentEndingAt(src, leftPos, spans) {
+		case "var", "let", "const", "in", "of", "typeof", "void", "delete", "await", "yield", "new":
+			return false
+		}
+	}
+	rightCh := src[rightPos]
+	return spans[rightPos] == jsSpanLiteral || rightCh == '{' ||
+		(spans[rightPos] == jsSpanCode && isASCIIJSIdentStart(rightCh))
+}
+
+// isJSLocationBinding distinguishes variable declarations, parameter defaults,
+// and destructuring defaults (`const location = ...`, `function f(location = ...)`,
+// `const { location = ... } = obj`) from executable assignments (`if (ok) { location = '/x'; }`,
+// `ready && (location = '/x')`, `step(), location = '/x'`).
+func isJSLocationBinding(src string, start int, spans []byte) bool {
+	p := prevJSCodePos(src, start, spans)
+	if p < 0 {
+		return false
+	}
+	if word := jsIdentEndingAt(src, p, spans); word != "" {
+		return word == "var" || word == "let" || word == "const"
+	}
+	if src[p] == ':' {
+		beforeKey, ok := isJSPropertyBindingColon(src, p, spans)
+		if !ok {
+			return false
+		}
+		p = beforeKey
+	} else if src[p] != ',' && src[p] != '{' && src[p] != '[' && src[p] != '(' {
+		return false
+	}
+	// Walk back to the enclosing delimiter or statement start at depth 0.
+	depth := 0
+	nextCodeAtZero := -1
+	for k := p; k >= 0; k-- {
+		if k >= 1 && k+1 < len(src) && spans[k+1] == jsSpanCode && spans[k] == jsSpanLiteral && src[k-1:k+1] == "${" && depth > 0 {
+			depth--
+			continue
+		}
+		if spans[k] != jsSpanCode {
+			if depth == 0 && spans[k] == jsSpanLiteral {
+				if nextCodeAtZero >= 0 && hasJSASILineBreakBetween(src, k, nextCodeAtZero, spans) {
+					return false
+				}
+				for k > 0 && spans[k-1] == jsSpanLiteral {
+					k--
+				}
+				nextCodeAtZero = k
+			}
+			continue
+		}
+		if src[k] == ' ' || src[k] == '\t' || src[k] == '\n' || src[k] == '\r' {
+			continue
+		}
+		if depth == 0 && nextCodeAtZero >= 0 && hasJSASILineBreakBetween(src, k, nextCodeAtZero, spans) {
+			return false
+		}
+		switch src[k] {
+		case ')', ']', '}':
+			if depth == 0 {
+				nextCodeAtZero = k
+			}
+			depth++
+		case '(':
+			if depth > 0 {
+				depth--
+				if depth == 0 {
+					nextCodeAtZero = k
+				}
+				continue
+			}
+			return isJSParenParameterList(src, k, spans)
+		case '{', '[':
+			if depth > 0 {
+				depth--
+				if depth == 0 {
+					nextCodeAtZero = k
+				}
+				continue
+			}
+			closeCh := byte('}')
+			if src[k] == '[' {
+				closeCh = ']'
+			}
+			closePos := findMatchingJSClose(src, k, src[k], closeCh, spans)
+			if closePos >= 0 {
+				after := nextJSCodePos(src, closePos+1, spans)
+				if after >= 0 && src[after] == '=' && (after+1 >= len(src) || (src[after+1] != '=' && src[after+1] != '>')) {
+					return true // destructuring pattern: { location = def } = rhs
+				}
+			}
+			return isJSLocationBinding(src, k, spans)
+		case ';':
+			if depth == 0 {
+				return false
+			}
+		default:
+			if depth == 0 && isASCIIJSIdentCont(src[k]) {
+				endPos := k
+				for k >= 0 && spans[k] == jsSpanCode && isASCIIJSIdentCont(src[k]) {
+					k--
+				}
+				word := src[k+1 : endPos+1]
+				if word == "var" || word == "let" || word == "const" {
+					dot := prevJSCodePos(src, k+1, spans)
+					return dot < 0 || src[dot] != '.'
+				}
+				k++
+				nextCodeAtZero = k
+				continue
+			}
+			if depth == 0 {
+				nextCodeAtZero = k
+			}
+		}
+	}
+	return false
+}
 var jsRootLiteral = regexp.MustCompile("^\\s*['\"`](/(?:[^/\"'`][^\"'`]*)?[\"'`])")
 var jsFetchRootRe = regexp.MustCompile("((?:^|[^.\\w$])(?:window\\.)?fetch\\s*\\(\\s*[\"'`])(/(?:[^/\"'`][^\"'`]*)?[\"'`])")
 var jsXHROpenRootRe = regexp.MustCompile("(\\.open\\s*\\(\\s*[\"'`][A-Za-z]+[\"'`]\\s*,\\s*[\"'`])(/(?:[^/\"'`][^\"'`]*)?[\"'`])")
@@ -725,6 +999,7 @@ func jsExprContinuesAfterNL(src string, nl int, spans []byte) bool {
 // so trailing `//` or `/* ... */` comments stay outside `__wbSetLoc(...)`.
 func scanJSAssignRHS(src string, from int, spans []byte) (int, int) {
 	depth := 0
+	ternary := 0
 	seen := false
 	exprEnd := from
 	for k := from; k < len(src); k++ {
@@ -751,6 +1026,25 @@ func scanJSAssignRHS(src string, from int, spans []byte) (int, int) {
 				return exprEnd, k
 			}
 			depth--
+			seen = true
+			exprEnd = k + 1
+		case '?':
+			if depth == 0 {
+				nextIsQOrDot := k+1 < len(src) && spans[k+1] == jsSpanCode && (src[k+1] == '?' || src[k+1] == '.')
+				prevIsQ := k > 0 && spans[k-1] == jsSpanCode && src[k-1] == '?'
+				if !nextIsQOrDot && !prevIsQ {
+					ternary++
+				}
+			}
+			seen = true
+			exprEnd = k + 1
+		case ':':
+			if depth == 0 {
+				if ternary == 0 {
+					return exprEnd, k
+				}
+				ternary--
+			}
 			seen = true
 			exprEnd = k + 1
 		case ';', ',':
@@ -788,9 +1082,7 @@ func rewriteJSRootNavStatic(src, prefix string) string {
 		}
 		bare := !strings.HasPrefix(op, ".")
 		if bare && loc == "location" {
-			before := strings.TrimRight(src[:start], " \t\r\n")
-			// Only the last keyword and its boundary matter, even in large bundles.
-			if jsLocationBinding.MatchString(before[max(0, len(before)-6):]) {
+			if isJSLocationBinding(src, start, spans) {
 				continue
 			}
 			trimmedRHS := strings.TrimLeft(src[end:], " \t")

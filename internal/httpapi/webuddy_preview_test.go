@@ -1533,7 +1533,8 @@ async function doLogin(data) {
 	t.Run("non_global_property_rejection", func(t *testing.T) {
 		js := `obj.location = '/x'; foo.location.href = '/y'; mylocation = '/z'; foo.window.location.assign(dest); mylocation.href = url;
  const location = '/a'; function f({ location = '/b' } = {}) {}
- var location = url; let location = url; function g(location = url) {} const { a, location = url } = obj;`
+ var location = url; let location = url; function g(location = url) {} const { a, location = url } = obj;
+ const { loc: location = '/renamed', ['computed']: other = 1 } = {}; const { 'quoted': location = '/q' } = {}; const arrowParam = ({ location = '/arrow' }) => location;`
 		got := rewriteJSRootNavStatic(js, prefix)
 		if got != js {
 			t.Fatalf("expected non-global property assignments untouched, got:\n%s", got)
@@ -1951,6 +1952,13 @@ func TestPreviewSubpathDynamicNavigation(t *testing.T) {
  location.assign(asiTarget)
  const asiHref = getNext()
  window.location = asiHref
+ const ready = true;
+ if (ready) { location = '/dashboard'; } else { location = '/unused'; }
+ ready && (location = '/paren');
+ let priorDecl = 1
+ noopStep(), location = '/comma-after-asi';
+ const picked = ready ? location = '/ternary-branch' : '/no';
+ switch ('go') { case 'go': location = '/switch-case'; break; }
  const shadowedValue = (() => {
    let location;
    location = getRoute();
@@ -1985,6 +1993,7 @@ let seq=0, lineCommentRan=0, blockCommentRan=0;
 const getNext = () => '/asi-'+(++seq);
 const afterLineComment = () => { lineCommentRan++; };
 const afterBlockComment = () => { blockCommentRan++; };
+const noopStep = () => {};
 const getRoute = () => '/local-shadowed-route';
 const destination = who => { assert.equal(who,me); return '/me'; };
 const buildNext = (who,root) => {assert.equal(who,user);return root+'user';};
@@ -2022,6 +2031,11 @@ assert.deepEqual(calls,[
  ['href',P+'/after-block'],
  ['assign',P+'/asi-1'],
  ['href',P+'/asi-2'],
+ ['href',P+'/dashboard'],
+ ['href',P+'/paren'],
+ ['href',P+'/comma-after-asi'],
+ ['href',P+'/ternary-branch'],
+ ['href',P+'/switch-case'],
  ['replace',P+'/from-tpl']
 ]);
 `

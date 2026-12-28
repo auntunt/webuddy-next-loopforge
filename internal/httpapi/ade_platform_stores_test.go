@@ -3,13 +3,13 @@ package httpapi
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
-	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -76,30 +76,24 @@ func assertNoADEJSON(t *testing.T, dir string) {
 	}
 }
 
-var mysqlHexConvertRe = regexp.MustCompile(`CONVERT\(X'([0-9a-fA-F]*)' USING utf8mb4\)`)
-
-func exportAndApplyManualLegacySQL(db *repo.Store) error {
+func exportAndApplyManualLegacyTSV(db *repo.Store) error {
 	var buf bytes.Buffer
-	if err := RenderLegacyADEPlatformStatesSQL(&buf); err != nil {
+	if err := ExportValidatedLegacyADEPlatformStatesTSV(&buf); err != nil {
 		return err
 	}
-	var cleaned strings.Builder
 	for _, line := range strings.Split(buf.String(), "\n") {
-		if strings.HasPrefix(strings.TrimSpace(line), "--") {
+		if line == "" {
 			continue
 		}
-		cleaned.WriteString(line)
-		cleaned.WriteByte('\n')
-	}
-	sqliteScript := mysqlHexConvertRe.ReplaceAllString(cleaned.String(), "CAST(X'$1' AS TEXT)")
-	sqliteScript = strings.ReplaceAll(sqliteScript, "CURRENT_TIMESTAMP(3)", "CURRENT_TIMESTAMP")
-	sqliteScript = strings.ReplaceAll(sqliteScript, "\nFROM DUAL\n", "\n")
-	for _, stmt := range strings.Split(sqliteScript, ";") {
-		stmt = strings.TrimSpace(stmt)
-		if stmt == "" {
-			continue
+		ns, payload, ok := strings.Cut(line, "\t")
+		if !ok {
+			return fmt.Errorf("invalid TSV row: %q", line)
 		}
-		if err := db.DB.Exec(stmt).Error; err != nil {
+		// Simulate MySQL manual `LOAD DATA LOCAL INFILE ... IGNORE INTO TABLE ade_platform_states`.
+		if err := db.DB.Exec(
+			`INSERT INTO ade_platform_states (namespace, payload, updated_at) SELECT ?, ?, CURRENT_TIMESTAMP WHERE NOT EXISTS (SELECT 1 FROM ade_platform_states WHERE namespace = ?)`,
+			ns, payload, ns,
+		).Error; err != nil {
 			return err
 		}
 	}
@@ -278,8 +272,8 @@ func TestADEPlatformStoresOneTimeLegacyImport(t *testing.T) {
 		if defaultTenantStore.projectTenant("project") != tenantStateUnavailableID || defaultTenantStore.bindProjectTenant("other", "t") == nil {
 			t.Fatalf("accepted invalid legacy state: %q", bad)
 		}
-		if err := RenderLegacyADEPlatformStatesSQL(&bytes.Buffer{}); err == nil {
-			t.Fatalf("SQL export accepted %q", bad)
+		if err := ExportValidatedLegacyADEPlatformStatesTSV(&bytes.Buffer{}); err == nil {
+			t.Fatalf("TSV export accepted %q", bad)
 		}
 		assertMissing()
 	}
@@ -296,7 +290,7 @@ func TestADEPlatformStoresOneTimeLegacyImport(t *testing.T) {
 		t.Fatal("expected runtime write to refuse implicit migration of unmigrated legacy snapshot")
 	}
 	assertMissing()
-	checkADEError(t, exportAndApplyManualLegacySQL(db))
+	checkADEError(t, exportAndApplyManualLegacyTSV(db))
 	checkADEError(t, VerifyLegacyADEPlatformStatesImported(db))
 	for _, f := range files {
 		raw, found, err := db.PlatformState.Load(f.ns)
@@ -307,13 +301,19 @@ func TestADEPlatformStoresOneTimeLegacyImport(t *testing.T) {
 			t.Errorf("wrong imported payload for %s: %s", f.ns, raw)
 		}
 	}
-	// Re-applying the manual SQL script is idempotent (existing SQL rows are never overwritten).
+	// Re-applying LOAD DATA ... IGNORE is idempotent (existing SQL rows are never overwritten),
+	// AND VerifyLegacyADEPlatformStatesImported MUST fail if a local legacy file conflicts with
+	// a pre-existing SQL row so operators never cut over onto divergent/empty SQL state.
 	checkADEError(t, os.WriteFile(tenants, []byte(`{"projectTenants":{"project":"different"}}`), 0o600))
-	checkADEError(t, exportAndApplyManualLegacySQL(db))
-	for _, f := range files {
-		checkADEError(t, os.WriteFile(filepath.Join(dir, f.path), []byte(`"wrong type"`), 0o600))
+	checkADEError(t, exportAndApplyManualLegacyTSV(db))
+	if err := VerifyLegacyADEPlatformStatesImported(db); err == nil {
+		t.Fatal("expected VerifyLegacyADEPlatformStatesImported to reject divergence between local legacy snapshot and pre-existing SQL row")
 	}
-	// VerifyLegacyADEPlatformStatesImported validates live SQL rows even if stale disk files were later damaged.
+	for _, f := range files {
+		checkADEError(t, os.Remove(filepath.Join(dir, f.path)))
+	}
+	checkADEError(t, os.RemoveAll(filepath.Join(dir, "takeover")))
+	// Once local legacy files are archived/removed after matching cutover, live SQL rows validate cleanly.
 	checkADEError(t, VerifyLegacyADEPlatformStatesImported(db))
 	BindADEPlatformStateRepo(db)
 	assertADERecords(t, r)
@@ -417,7 +417,7 @@ func TestADEPlatformStoresLegacyErrorsAndMCPFallback(t *testing.T) {
 	}
 	checkADEError(t, os.Remove(bad))
 	checkADEError(t, os.WriteFile(defaultSharedKBStore.path, []byte(`[]`), 0o600))
-	checkADEError(t, exportAndApplyManualLegacySQL(db))
+	checkADEError(t, exportAndApplyManualLegacyTSV(db))
 	defaultMCPv2Store.recordAudit(mcpAuditEntry{})
 	if got := defaultMCPv2Store.getTokenPolicy("token").Scopes; !reflect.DeepEqual(got, []string{"read"}) {
 		t.Fatalf("lost policy after explicit import + audit write: %v", got)
@@ -665,7 +665,7 @@ func TestADEPlatformLegacyFallbackRequiresExplicitImportBeforeWrite(t *testing.T
 	if _, found, err := db.PlatformState.Load("user_rbac"); err != nil || found {
 		t.Fatalf("runtime write implicitly migrated legacy RBAC file: found=%v err=%v", found, err)
 	}
-	checkADEError(t, exportAndApplyManualLegacySQL(db))
+	checkADEError(t, exportAndApplyManualLegacyTSV(db))
 	checkADEError(t, defaultGovStore.setUserRecord(2, UserRBACRecord{Role: "member"}))
 	t.Setenv("AGENTFLOW_LEGACY_JSON_FALLBACK", "off")
 	if rec, ok := defaultGovStore.getUserRecord(1); !ok || !rec.Disabled {
@@ -933,7 +933,7 @@ func TestADEPlatformProjectCreateAbortsOnBindFailureAndPreservesApprovedReviewOn
 
 	// After manual SQL migration, POST /api/projects succeeds and binds to team-alpha,
 	// and a competing duplicate reservation gets 409 Conflict without deleting the winner's binding.
-	checkADEError(t, exportAndApplyManualLegacySQL(db))
+	checkADEError(t, exportAndApplyManualLegacyTSV(db))
 	reqCreate2 := httptest.NewRequest(http.MethodPost, "/api/projects", strings.NewReader(`{"id":"proj-alpha-new","name":"Alpha Project"}`))
 	reqCreate2.Header.Set("Content-Type", "application/json")
 	reqCreate2.AddCookie(adminCookie)
@@ -1024,5 +1024,73 @@ func TestADEPlatformProjectCreateAbortsOnBindFailureAndPreservesApprovedReviewOn
 	recoveredSummary := wiH.evaluateWorkItemFormalReview(wi, &cand, true)
 	if !recoveredSummary.Valid || recoveredSummary.Status != "approved" {
 		t.Fatalf("expected approved review to recover intact after transient outage, got %+v", recoveredSummary)
+	}
+}
+
+func TestSOPQuickCreateRejectsWithoutOrphanAgentsWhenTenantReserveFails(t *testing.T) {
+	dir := isolateADEStores(t)
+	t.Setenv("AGENTFLOW_AUTH_REQUIRED", "1")
+	t.Setenv("AGENTFLOW_SESSION_SECRET", "sop-reserve-fail-secret")
+	t.Setenv("AGENTFLOW_PLATFORM_ADMINS", "admin_sop")
+
+	db := openADEStore(t, filepath.Join(t.TempDir(), "platform.db"))
+	srv := New(db, engine.New(db, runtime.NewManager(filepath.Join(dir, "ws"))), tracker.NewService(), "", "")
+
+	admin, err := db.CreateLocalAccount("admin_sop", "pass-123456", true)
+	checkADEError(t, err)
+	authClient := auth.NewClient(auth.Config{SessionSecret: "sop-reserve-fail-secret"})
+	tok, err := authClient.SignUser(&auth.User{ID: admin.ID, LoginName: admin.LoginName, AuthTime: time.Now().UTC()})
+	checkADEError(t, err)
+	adminCookie := &http.Cookie{Name: authCookieName, Value: tok}
+
+	checkADEError(t, db.PutProject(domain.Project{
+		ID:      "proj-sop",
+		Key:     "SOP",
+		Name:    "SOP Project",
+		OwnerID: admin.ID,
+	}))
+	// Write an unmigrated legacy tenant snapshot so read access succeeds while
+	// runtime tenant reservation fails closed before manual 049 SQL cutover.
+	legacyTenants := tenantStateSnapshot{
+		Tenants: map[string]Tenant{
+			DefaultTenantID: {
+				ID:      DefaultTenantID,
+				Name:    "Default",
+				Slug:    "default",
+				OwnerID: admin.ID,
+				Members: []TenantMember{{UserID: admin.ID, Role: "owner"}},
+			},
+		},
+		ProjectTenants:   map[string]string{"proj-sop": DefaultTenantID},
+		UserActiveTenant: map[int64]string{admin.ID: DefaultTenantID},
+	}
+	raw, err := json.Marshal(legacyTenants)
+	checkADEError(t, err)
+	checkADEError(t, os.WriteFile(defaultTenantStore.legacyPath(), raw, 0o600))
+
+	beforeAgents := len(db.Agents())
+	beforeWorkflows := len(db.Workflows())
+	body := bytes.NewBufferString(`{
+		"name": "Blocked SOP",
+		"projectId": "proj-sop",
+		"generic": false,
+		"steps": [
+			{"name": "Step One", "prompt": "Do step 1"},
+			{"name": "Step Two", "prompt": "Do step 2"}
+		]
+	}`)
+	req := httptest.NewRequest(http.MethodPost, "/api/webuddy/sop/quick-create", body)
+	req.Header.Set("Content-Type", "application/json")
+	req.AddCookie(adminCookie)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code < 400 {
+		t.Fatalf("expected sopQuickCreate to fail when tenant reservation is blocked, got %d %s", rec.Code, rec.Body.String())
+	}
+	if got := len(db.Agents()); got != beforeAgents {
+		t.Fatalf("expected zero orphan agents persisted on failed sopQuickCreate, before=%d after=%d agents=%+v", beforeAgents, got, db.Agents())
+	}
+	if got := len(db.Workflows()); got != beforeWorkflows {
+		t.Fatalf("expected zero workflows persisted on failed sopQuickCreate, before=%d after=%d", beforeWorkflows, got)
 	}
 }

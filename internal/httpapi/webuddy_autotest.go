@@ -2216,16 +2216,20 @@ func (d *deps) executeWorkbenchAutoTestOp(ctx context.Context, user domain.User,
 		tid = defaultTenantStore.activeTenantForUser(user.ID, isAdmin)
 	}
 	pid := strings.TrimSpace(projectID)
-	if pid == "" {
-		for _, p := range d.repo.Projects() {
-			if defaultTenantStore.projectTenant(p.ID) == tid {
-				pid = p.ID
-				break
+	if snap, snapErr := defaultTenantStore.snapshot(); snapErr == nil {
+		if pid == "" && !isUnavailableTenantID(tid) {
+			for _, p := range d.repo.Projects() {
+				if snap.projectTenant(p.ID) == tid {
+					pid = p.ID
+					break
+				}
 			}
 		}
-	}
-	if pid != "" {
-		tid = defaultTenantStore.projectTenant(pid)
+		if pid != "" {
+			tid = snap.projectTenant(pid)
+		}
+	} else {
+		tid = tenantStateUnavailableID
 	}
 	h := &webuddyAutoTestHandlers{deps: d}
 	actor := firstNonEmpty(user.LoginName, "chat-command")

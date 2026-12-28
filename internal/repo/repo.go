@@ -239,9 +239,7 @@ func newStore(db *gorm.DB) *Store {
 	return s
 }
 
-// Open connects the store to MySQL, which is where all state lives. An empty
-// DSN is a configuration error, not a reason to invent state somewhere else.
-func Open(dsn string) (*Store, error) {
+func openMySQLStore(dsn string) (*Store, error) {
 	dsn = strings.TrimSpace(dsn)
 	if dsn == "" {
 		dsn = strings.TrimSpace(os.Getenv("AGENTFLOW_MYSQL_DSN"))
@@ -275,7 +273,16 @@ func Open(dsn string) (*Store, error) {
 			return nil, fmt.Errorf("mysql ping: %w", err)
 		}
 	}
-	s := newStore(db)
+	return newStore(db), nil
+}
+
+// Open connects the store to MySQL, which is where all state lives. An empty
+// DSN is a configuration error, not a reason to invent state somewhere else.
+func Open(dsn string) (*Store, error) {
+	s, err := openMySQLStore(dsn)
+	if err != nil {
+		return nil, err
+	}
 	// Incremental DDL only (missing columns/tables/indexes) via gorm's
 	// migrator. Schema baselines, data migrations and seed data are NOT run
 	// from code: they are plain SQL scripts under migrations/, applied
@@ -285,6 +292,12 @@ func Open(dsn string) (*Store, error) {
 		return nil, fmt.Errorf("auto migrate: %w", err)
 	}
 	return s, nil
+}
+
+// OpenReadOnly connects to MySQL without running autoMigrateIncremental or any
+// DDL statements, for strictly read-only operator verification commands.
+func OpenReadOnly(dsn string) (*Store, error) {
+	return openMySQLStore(dsn)
 }
 
 // Close releases the underlying connection pool. The gorm handle is kept so
