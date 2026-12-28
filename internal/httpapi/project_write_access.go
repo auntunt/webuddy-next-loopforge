@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"path/filepath"
 	"strings"
 
 	"agentflow/internal/domain"
+	"agentflow/internal/repo"
 
 	"github.com/gin-gonic/gin"
 )
@@ -80,18 +82,44 @@ func (d deps) projectMemberReads(projectID string, userID int64) bool {
 		return false
 	}
 	p, found := d.repo.Project(pid)
-	return d.projectMemberReadsWithProject(p, found, userID)
+	return d.projectMemberReadsWithProject(p, found, userID, nil)
 }
 
-func (d deps) projectMemberReadsWithProject(p domain.Project, found bool, userID int64) bool {
+func (d deps) projectMemberReadsWithProject(p domain.Project, found bool, userID int64, txState *repo.PlatformStateRepo) bool {
 	if !found || strings.TrimSpace(p.ID) == "" {
 		return false
 	}
-	if teamFullAccessEnabled() && userID > 0 && !d.isUserDisabled(userID, "") {
-		return true
-	}
 	pid := strings.TrimSpace(p.ID)
-	tid := defaultTenantStore.projectTenant(pid)
+	var tid, tRole string
+	var inTenant bool
+	if txState != nil {
+		// Signoff already owns a DB connection. Read its snapshot directly,
+		// without taking a cache lock or enrolling users inside the transaction.
+		if teamFullAccessEnabled() && userID > 0 {
+			users, err := decodeADEPlatformStateFrom[map[int64]UserRBACRecord](txState, "user_rbac", filepath.Join(defaultGovStore.resolvedBaseDir(), ".webuddy-user-rbac.json"))
+			if err != nil {
+				return false
+			}
+			if !users[userID].Disabled {
+				return true
+			}
+		}
+		state, err := decodeADEPlatformStateFrom[tenantStateSnapshot](txState, "tenants", defaultTenantStore.legacyPath())
+		if err != nil {
+			return false
+		}
+		tid = strings.TrimSpace(state.ProjectTenants[pid])
+		if tid == "" {
+			tid = DefaultTenantID
+		}
+		tRole, inTenant = tenantMemberRole(state.Tenants[tid], userID)
+	} else {
+		if teamFullAccessEnabled() && userID > 0 && !d.isUserDisabled(userID, "") {
+			return true
+		}
+		tid = defaultTenantStore.projectTenant(pid)
+		tRole, inTenant = defaultTenantStore.userTenantRole(tid, userID)
+	}
 	isExplicitMember := p.OwnerID == userID
 	if !isExplicitMember {
 		for _, member := range p.Members {
@@ -102,10 +130,9 @@ func (d deps) projectMemberReadsWithProject(p domain.Project, found bool, userID
 		}
 	}
 	// Migrate legacy default-tenant project owners/members if they have no tenant yet.
-	if tid == DefaultTenantID && isExplicitMember {
+	if txState == nil && tid == DefaultTenantID && isExplicitMember {
 		defaultTenantStore.ensureUserTenantMembership(userID, "", false, true)
 	}
-	tRole, inTenant := defaultTenantStore.userTenantRole(tid, userID)
 	if isExplicitMember && tid == DefaultTenantID {
 		return true
 	}

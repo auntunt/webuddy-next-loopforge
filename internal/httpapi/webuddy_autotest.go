@@ -241,7 +241,7 @@ func (s *autoTestStore) resolvePaths() (string, string) {
 
 func (s *autoTestStore) ensureLoadedLocked() {
 	storePath, _ := s.resolvePaths()
-	if s.loaded && s.loadedPath == storePath {
+	if adePlatformStateRepo() == nil && s.loaded && s.loadedPath == storePath {
 		return
 	}
 	s.loadedPath = storePath
@@ -249,29 +249,40 @@ func (s *autoTestStore) ensureLoadedLocked() {
 	s.loaded = s.loadErr == nil
 }
 
-func (s *autoTestStore) saveLocked() error {
-	if s.loadErr != nil {
-		return s.loadErr
+func (s *autoTestStore) mutate(fn func(*autoTestStoreData) error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if adePlatformStateRepo() == nil {
+		s.ensureLoadedLocked()
+		if s.loadErr != nil {
+			return s.loadErr
+		}
 	}
-	// Cap run history at 200 most recent runs and remove orphaned screenshot files.
+	path, shotDir := s.resolvePaths()
 	var evicted []AutoTestRun
-	if len(s.data.Runs) > 200 {
-		sort.Slice(s.data.Runs, func(i, j int) bool {
-			return s.data.Runs[i].StartedAt.After(s.data.Runs[j].StartedAt)
-		})
-		evicted = s.data.Runs[200:]
-		s.data.Runs = s.data.Runs[:200]
-	}
-	if len(s.data.Precedents) > 150 {
-		s.data.Precedents = s.data.Precedents[:150]
-	}
-	if err := saveADEPlatformStateJSON("autotest", s.data); err != nil {
-		s.loaded = false
+	err := mutateADEPlatformState("autotest", path, &s.data, func(data *autoTestStoreData) error {
+		evicted = nil
+		if err := fn(data); err != nil {
+			return err
+		}
+		// Cap run history at 200 most recent runs and remove orphaned screenshot files.
+		if len(data.Runs) > 200 {
+			sort.Slice(data.Runs, func(i, j int) bool {
+				return data.Runs[i].StartedAt.After(data.Runs[j].StartedAt)
+			})
+			evicted = data.Runs[200:]
+			data.Runs = data.Runs[:200]
+		}
+		if len(data.Precedents) > 150 {
+			data.Precedents = data.Precedents[:150]
+		}
+		return nil
+	})
+	if err != nil {
 		return err
 	}
 	// Only remove screenshots once the eviction is durable.
 	if len(evicted) > 0 {
-		_, shotDir := s.resolvePaths()
 		if shotDir != "" {
 			for _, rn := range evicted {
 				for _, sr := range rn.StepResults {
@@ -289,26 +300,28 @@ func (s *autoTestStore) saveLocked() error {
 }
 
 func (s *autoTestStore) bindRunEvidence(runID, reviewID, commitSHA string) (AutoTestRun, bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.ensureLoadedLocked()
-	for i := range s.data.Runs {
-		if s.data.Runs[i].ID == runID {
-			prevRev, prevSHA := s.data.Runs[i].ReviewID, s.data.Runs[i].CommitSHA
-			if strings.TrimSpace(reviewID) != "" {
-				s.data.Runs[i].ReviewID = strings.TrimSpace(reviewID)
+	var result AutoTestRun
+	var found bool
+	err := s.mutate(func(data *autoTestStoreData) error {
+		for i := range data.Runs {
+			if data.Runs[i].ID == runID {
+				if strings.TrimSpace(reviewID) != "" {
+					data.Runs[i].ReviewID = strings.TrimSpace(reviewID)
+				}
+				if strings.TrimSpace(commitSHA) != "" {
+					data.Runs[i].CommitSHA = strings.TrimSpace(commitSHA)
+				}
+				result, found = data.Runs[i], true
+				return nil
 			}
-			if strings.TrimSpace(commitSHA) != "" {
-				s.data.Runs[i].CommitSHA = strings.TrimSpace(commitSHA)
-			}
-			if err := s.saveLocked(); err != nil {
-				s.data.Runs[i].ReviewID, s.data.Runs[i].CommitSHA = prevRev, prevSHA
-				return AutoTestRun{}, false, err
-			}
-			return s.data.Runs[i], true, nil
 		}
+		found = false
+		return errADEUnchanged
+	})
+	if err != nil || !found {
+		return AutoTestRun{}, false, err
 	}
-	return AutoTestRun{}, false, nil
+	return result, true, nil
 }
 
 // findRunsForReview returns AutoTestRuns explicitly linked to reviewID (sorted newest first)
@@ -388,61 +401,58 @@ func (s *autoTestStore) getCase(id string) (AutoTestCase, bool) {
 }
 
 func (s *autoTestStore) putCase(tc AutoTestCase) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.ensureLoadedLocked()
-	if tc.UpdatedAt.IsZero() {
-		tc.UpdatedAt = time.Now().UTC()
-	}
-	replaced := false
-	for i := range s.data.Cases {
-		if s.data.Cases[i].ID == tc.ID {
-			s.data.Cases[i] = tc
-			replaced = true
-			break
+	return s.mutate(func(data *autoTestStoreData) error {
+		if tc.UpdatedAt.IsZero() {
+			tc.UpdatedAt = time.Now().UTC()
 		}
-	}
-	if !replaced {
-		s.data.Cases = append([]AutoTestCase{tc}, s.data.Cases...)
-	}
-	return s.saveLocked()
+		replaced := false
+		for i := range data.Cases {
+			if data.Cases[i].ID == tc.ID {
+				data.Cases[i] = tc
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			data.Cases = append([]AutoTestCase{tc}, data.Cases...)
+		}
+		return nil
+	})
 }
 
 func (s *autoTestStore) deleteCase(id string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.ensureLoadedLocked()
-	idx := -1
-	for i, c := range s.data.Cases {
-		if c.ID == id {
-			idx = i
-			break
+	err := s.mutate(func(data *autoTestStoreData) error {
+		idx := -1
+		for i, c := range data.Cases {
+			if c.ID == id {
+				idx = i
+				break
+			}
 		}
-	}
-	if idx < 0 {
-		return false
-	}
-	s.data.Cases = append(s.data.Cases[:idx], s.data.Cases[idx+1:]...)
-	_ = s.saveLocked()
-	return true
+		if idx < 0 {
+			return os.ErrNotExist
+		}
+		data.Cases = append(data.Cases[:idx], data.Cases[idx+1:]...)
+		return nil
+	})
+	return err == nil
 }
 
 func (s *autoTestStore) appendRun(r AutoTestRun) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.ensureLoadedLocked()
-	replaced := false
-	for i := range s.data.Runs {
-		if s.data.Runs[i].ID == r.ID {
-			s.data.Runs[i] = r
-			replaced = true
-			break
+	return s.mutate(func(data *autoTestStoreData) error {
+		replaced := false
+		for i := range data.Runs {
+			if data.Runs[i].ID == r.ID {
+				data.Runs[i] = r
+				replaced = true
+				break
+			}
 		}
-	}
-	if !replaced {
-		s.data.Runs = append([]AutoTestRun{r}, s.data.Runs...)
-	}
-	return s.saveLocked()
+		if !replaced {
+			data.Runs = append([]AutoTestRun{r}, data.Runs...)
+		}
+		return nil
+	})
 }
 
 func (s *autoTestStore) listRuns(tenantID, projectID, caseID string, limit int) []AutoTestRun {
@@ -485,26 +495,24 @@ func (s *autoTestStore) getRun(id string) (AutoTestRun, bool) {
 }
 
 func (s *autoTestStore) addPrecedent(p AutoTestPrecedent) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.ensureLoadedLocked()
-	if p.ID == "" {
-		p.ID = fmt.Sprintf("prec-%d", time.Now().UnixNano())
-	}
-	if p.CreatedAt.IsZero() {
-		p.CreatedAt = time.Now().UTC()
-	}
-	// Deduplicate by Kind + SourceCase + NewLocator
-	for i := range s.data.Precedents {
-		ex := s.data.Precedents[i]
-		if ex.ProjectID == p.ProjectID && ex.Kind == p.Kind && ex.Title == p.Title && ex.NewLocator == p.NewLocator {
-			s.data.Precedents[i] = p
-			_ = s.saveLocked()
-			return
+	_ = s.mutate(func(data *autoTestStoreData) error {
+		if p.ID == "" {
+			p.ID = fmt.Sprintf("prec-%d", time.Now().UnixNano())
 		}
-	}
-	s.data.Precedents = append([]AutoTestPrecedent{p}, s.data.Precedents...)
-	_ = s.saveLocked()
+		if p.CreatedAt.IsZero() {
+			p.CreatedAt = time.Now().UTC()
+		}
+		// Deduplicate by Kind + SourceCase + NewLocator
+		for i := range data.Precedents {
+			ex := data.Precedents[i]
+			if ex.ProjectID == p.ProjectID && ex.Kind == p.Kind && ex.Title == p.Title && ex.NewLocator == p.NewLocator {
+				data.Precedents[i] = p
+				return nil
+			}
+		}
+		data.Precedents = append([]AutoTestPrecedent{p}, data.Precedents...)
+		return nil
+	})
 }
 
 func (s *autoTestStore) listPrecedents(tenantID, projectID string) []AutoTestPrecedent {

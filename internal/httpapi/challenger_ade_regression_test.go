@@ -455,13 +455,14 @@ func TestChallengerADEABAAndWriterNotReviewer(t *testing.T) {
 
 	// 5. Viewer member must NOT be allowed to submit formal review or signoff when ReviewerUserID==0 / SignerUserID==0!
 	viewerUser, viewerCookie := h.register("viewer_v", "只读成员")
-	defaultTenantStore.mu.Lock()
-	tnt := defaultTenantStore.state.Tenants["tenant-ade-team"]
-	tnt.Members = append(tnt.Members, TenantMember{UserID: viewerUser.ID, Role: "viewer", JoinedAt: time.Now().UTC().Format(time.RFC3339)})
-	defaultTenantStore.state.Tenants["tenant-ade-team"] = tnt
-	defaultTenantStore.state.UserActiveTenant[viewerUser.ID] = "tenant-ade-team"
-	_ = defaultTenantStore.saveLocked()
-	defaultTenantStore.mu.Unlock()
+
+	checkADEError(t, defaultTenantStore.mutateTenantState(func(state *tenantStateSnapshot) error {
+		tnt := state.Tenants["tenant-ade-team"]
+		tnt.Members = append(tnt.Members, TenantMember{UserID: viewerUser.ID, Role: "viewer", JoinedAt: time.Now().UTC().Format(time.RFC3339)})
+		state.Tenants["tenant-ade-team"] = tnt
+		state.UserActiveTenant[viewerUser.ID] = "tenant-ade-team"
+		return nil
+	}))
 	h.proj.Members = append(h.proj.Members, domain.ProjectMember{UserID: viewerUser.ID, Role: "viewer"})
 	_ = h.store.PutProject(h.proj)
 
@@ -580,19 +581,19 @@ func TestChallengerADEMultiTenantSSEAndReadOnlyVSCode(t *testing.T) {
 
 	// Set up explicit Tenant B + userB2 + projB
 	userB2, cookieB2 := h.register("tenant_b_owner", "租户B负责人")
-	defaultTenantStore.mu.Lock()
 	nowRFC := time.Now().UTC().Format(time.RFC3339)
-	defaultTenantStore.state.Tenants["tenant-b"] = Tenant{
-		ID:      "tenant-b",
-		Name:    "租户B",
-		Slug:    "tenant-b",
-		OwnerID: userB2.ID,
-		Members: []TenantMember{{UserID: userB2.ID, Role: "owner", JoinedAt: nowRFC}},
-	}
-	defaultTenantStore.state.UserActiveTenant[userB2.ID] = "tenant-b"
-	defaultTenantStore.state.ProjectTenants["proj-tenant-b"] = "tenant-b"
-	_ = defaultTenantStore.saveLocked()
-	defaultTenantStore.mu.Unlock()
+	checkADEError(t, defaultTenantStore.mutateTenantState(func(state *tenantStateSnapshot) error {
+		state.Tenants["tenant-b"] = Tenant{
+			ID:      "tenant-b",
+			Name:    "租户B",
+			Slug:    "tenant-b",
+			OwnerID: userB2.ID,
+			Members: []TenantMember{{UserID: userB2.ID, Role: "owner", JoinedAt: nowRFC}},
+		}
+		state.UserActiveTenant[userB2.ID] = "tenant-b"
+		state.ProjectTenants["proj-tenant-b"] = "tenant-b"
+		return nil
+	}))
 	_ = h.store.PutProject(domain.Project{ID: "proj-tenant-b", Key: "TNB", Name: "Tenant B Project", OwnerID: userB2.ID})
 
 	// Also set up two isolated DefaultTenantID projects (projDefA owned by defA, projDefB owned by defB)
@@ -601,17 +602,18 @@ func TestChallengerADEMultiTenantSSEAndReadOnlyVSCode(t *testing.T) {
 	defB, cookieDefB := h.register("def_b", "默认租户乙")
 	_ = h.store.PutProject(domain.Project{ID: "proj-def-a", Key: "DFA", Name: "Default Project A", OwnerID: defA.ID})
 	_ = h.store.PutProject(domain.Project{ID: "proj-def-b", Key: "DFB", Name: "Default Project B", OwnerID: defB.ID})
-	defaultTenantStore.mu.Lock()
-	defTnt := defaultTenantStore.state.Tenants[DefaultTenantID]
-	defTnt.Members = append(defTnt.Members,
-		TenantMember{UserID: defA.ID, Role: "member", JoinedAt: nowRFC},
-		TenantMember{UserID: defB.ID, Role: "member", JoinedAt: nowRFC},
-	)
-	defaultTenantStore.state.Tenants[DefaultTenantID] = defTnt
-	defaultTenantStore.state.UserActiveTenant[defA.ID] = DefaultTenantID
-	defaultTenantStore.state.UserActiveTenant[defB.ID] = DefaultTenantID
-	_ = defaultTenantStore.saveLocked()
-	defaultTenantStore.mu.Unlock()
+
+	checkADEError(t, defaultTenantStore.mutateTenantState(func(state *tenantStateSnapshot) error {
+		defTnt := state.Tenants[DefaultTenantID]
+		defTnt.Members = append(defTnt.Members,
+			TenantMember{UserID: defA.ID, Role: "member", JoinedAt: nowRFC},
+			TenantMember{UserID: defB.ID, Role: "member", JoinedAt: nowRFC},
+		)
+		state.Tenants[DefaultTenantID] = defTnt
+		state.UserActiveTenant[defA.ID] = DefaultTenantID
+		state.UserActiveTenant[defB.ID] = DefaultTenantID
+		return nil
+	}))
 
 	// Create a private WorkItem in proj-def-a (defB is NOT a member of proj-def-a)
 	_, rawDefWI := h.call(cookieDefA, http.MethodPost, "/api/v1/work-items", map[string]any{

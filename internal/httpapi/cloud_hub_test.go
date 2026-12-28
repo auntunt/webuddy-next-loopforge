@@ -29,6 +29,7 @@ func TestCloudHubDevicesUsageSessionsKnowledgeAndSharedKeys(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	BindADEPlatformStateRepo(s)
 	t.Cleanup(func() { s.Close() })
 
 	owner, err := s.CreateLocalAccount("alice", "pass-123456", true)
@@ -65,20 +66,8 @@ func TestCloudHubDevicesUsageSessionsKnowledgeAndSharedKeys(t *testing.T) {
 	if err := s.PutProject(proj); err != nil {
 		t.Fatal(err)
 	}
-	defaultTenantStore.ensureLoaded()
-	defaultTenantStore.mu.Lock()
-	if def, exists := defaultTenantStore.state.Tenants[DefaultTenantID]; exists {
-		def.Members = append(def.Members,
-			TenantMember{UserID: owner.ID, Role: "owner"},
-			TenantMember{UserID: teammate.ID, Role: "member"},
-			TenantMember{UserID: outsider.ID, Role: "member"},
-		)
-		defaultTenantStore.state.Tenants[DefaultTenantID] = def
-		defaultTenantStore.state.UserActiveTenant[owner.ID] = DefaultTenantID
-		defaultTenantStore.state.UserActiveTenant[teammate.ID] = DefaultTenantID
-		defaultTenantStore.state.UserActiveTenant[outsider.ID] = DefaultTenantID
-	}
-	defaultTenantStore.mu.Unlock()
+
+	addDefaultTeamForTest(t, owner.ID, teammate.ID, outsider.ID)
 
 	h := New(s, engine.New(s, runtime.NewManager(filepath.Join(tmp, "ws"))), tracker.NewService(), "", "")
 

@@ -208,17 +208,21 @@ func TestProjectConversationsAreReadOnlyForNonMembers(t *testing.T) {
 		t.Fatalf("cross-tenant outsider read project conversation: %d %s", w.Code, w.Body.String())
 	}
 	_ = defaultTenantStore.bindProjectTenant("workbench", "team-ro")
-	defaultTenantStore.mu.Lock()
-	defaultTenantStore.state.Tenants["team-ro"] = Tenant{
-		ID: "team-ro", Name: "Team RO", Slug: "team-ro", OwnerID: a.ID,
-		Members: []TenantMember{{UserID: a.ID, Role: "owner"}, {UserID: b.ID, Role: "member"}, {UserID: out.ID, Role: "member"}},
-	}
-	defaultTenantStore.mu.Unlock()
+
+	checkADEError(t, defaultTenantStore.mutateTenantState(func(state *tenantStateSnapshot) error {
+		state.Tenants["team-ro"] = Tenant{
+			ID: "team-ro", Name: "Team RO", Slug: "team-ro", OwnerID: a.ID,
+			Members: []TenantMember{{UserID: a.ID, Role: "owner"}, {UserID: b.ID, Role: "member"}, {UserID: out.ID, Role: "member"}},
+		}
+		return nil
+	}))
 	t.Cleanup(func() {
-		defaultTenantStore.mu.Lock()
-		delete(defaultTenantStore.state.ProjectTenants, "workbench")
-		delete(defaultTenantStore.state.Tenants, "team-ro")
-		defaultTenantStore.mu.Unlock()
+
+		checkADEError(t, defaultTenantStore.mutateTenantState(func(state *tenantStateSnapshot) error {
+			delete(state.ProjectTenants, "workbench")
+			delete(state.Tenants, "team-ro")
+			return nil
+		}))
 	})
 
 	// Reading: transcript, readOnly marker, attachments that belong to the transcript.

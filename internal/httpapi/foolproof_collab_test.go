@@ -64,6 +64,7 @@ func TestFoolproofCollabPrivacyKnowledgeAndCheckpoints(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	BindADEPlatformStateRepo(s)
 	t.Cleanup(func() { s.Close() })
 
 	alice, err := s.CreateLocalAccount("alice_fp", "pass-123456", true)
@@ -93,18 +94,8 @@ func TestFoolproofCollabPrivacyKnowledgeAndCheckpoints(t *testing.T) {
 	if err := s.PutProject(proj); err != nil {
 		t.Fatal(err)
 	}
-	defaultTenantStore.ensureLoaded()
-	defaultTenantStore.mu.Lock()
-	if def, exists := defaultTenantStore.state.Tenants[DefaultTenantID]; exists {
-		def.Members = append(def.Members,
-			TenantMember{UserID: alice.ID, Role: "owner"},
-			TenantMember{UserID: bob.ID, Role: "member"},
-		)
-		defaultTenantStore.state.Tenants[DefaultTenantID] = def
-		defaultTenantStore.state.UserActiveTenant[alice.ID] = DefaultTenantID
-		defaultTenantStore.state.UserActiveTenant[bob.ID] = DefaultTenantID
-	}
-	defaultTenantStore.mu.Unlock()
+
+	addDefaultTeamForTest(t, alice.ID, bob.ID)
 
 	h := New(s, engine.New(s, runtime.NewManager(filepath.Join(tmp, "ws"))), tracker.NewService(), "", "")
 
@@ -314,6 +305,7 @@ func TestEffectiveKnowledgeFailsClosedOnCorruptStore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	BindADEPlatformStateRepo(s)
 	t.Cleanup(func() { s.Close() })
 
 	alice, err := s.CreateLocalAccount("alice_corrupt", "pass-123456", true)
@@ -331,14 +323,7 @@ func TestEffectiveKnowledgeFailsClosedOnCorruptStore(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	defaultTenantStore.ensureLoaded()
-	defaultTenantStore.mu.Lock()
-	if def, exists := defaultTenantStore.state.Tenants[DefaultTenantID]; exists {
-		def.Members = append(def.Members, TenantMember{UserID: alice.ID, Role: "owner"})
-		defaultTenantStore.state.Tenants[DefaultTenantID] = def
-		defaultTenantStore.state.UserActiveTenant[alice.ID] = DefaultTenantID
-	}
-	defaultTenantStore.mu.Unlock()
+	addDefaultTeamForTest(t, alice.ID)
 
 	srv := New(s, engine.New(s, runtime.NewManager(filepath.Join(tmp, "ws"))), tracker.NewService(), "", "")
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/projects/"+proj.ID+"/effective-knowledge", nil)
@@ -579,6 +564,7 @@ func TestDistinctTasteAtomsSameTitleIndependentAndEmptyStoreRejected(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
+	BindADEPlatformStateRepo(s)
 	t.Cleanup(func() { s.Close() })
 	alice, _ := s.CreateLocalAccount("alice_dt", "pass-123456", true)
 	alice.ChineseName = "Alice"
@@ -591,14 +577,8 @@ func TestDistinctTasteAtomsSameTitleIndependentAndEmptyStoreRejected(t *testing.
 		Members: []domain.ProjectMember{{UserID: alice.ID, Role: "maintainer"}},
 	}
 	_ = s.PutProject(proj)
-	defaultTenantStore.ensureLoaded()
-	defaultTenantStore.mu.Lock()
-	if def, exists := defaultTenantStore.state.Tenants[DefaultTenantID]; exists {
-		def.Members = append(def.Members, TenantMember{UserID: alice.ID, Role: "owner"})
-		defaultTenantStore.state.Tenants[DefaultTenantID] = def
-		defaultTenantStore.state.UserActiveTenant[alice.ID] = DefaultTenantID
-	}
-	defaultTenantStore.mu.Unlock()
+
+	addDefaultTeamForTest(t, alice.ID)
 
 	h := New(s, engine.New(s, runtime.NewManager(filepath.Join(tmp, "ws"))), tracker.NewService(), "", "")
 	doJSON := func(method, path string, body any) *httptest.ResponseRecorder {
@@ -678,7 +658,8 @@ func TestDistinctTasteAtomsSameTitleIndependentAndEmptyStoreRejected(t *testing.
 		t.Fatalf("unrelated atom2 (%s) wrongly suppressed after archiving atom1: %s", pub2.ID, eff.Body.String())
 	}
 
-	// 4. Existing 0-byte / whitespace-only .webuddy-shared-kb.json MUST fail closed without overwriting.
+	// 4. Simulate a missing SQL namespace. Only then is the whitespace-only legacy file authoritative.
+	checkADEError(t, s.DB.Exec("DELETE FROM ade_platform_states WHERE namespace = ?", "shared_kb").Error)
 	defaultSharedKBStore.resetForTest(tmp)
 	kbPath := filepath.Join(tmp, ".webuddy-shared-kb.json")
 	if err := os.WriteFile(kbPath, []byte("   \n"), 0o600); err != nil {
@@ -711,6 +692,7 @@ func TestCheckpointHandoffUpdatesWorkItemAtomically(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	BindADEPlatformStateRepo(s)
 	t.Cleanup(func() { s.Close() })
 	alice, _ := s.CreateLocalAccount("alice_tx", "pass-123456", true)
 	alice.ChineseName = "Alice"
@@ -726,18 +708,8 @@ func TestCheckpointHandoffUpdatesWorkItemAtomically(t *testing.T) {
 		Members: []domain.ProjectMember{{UserID: alice.ID, Role: "maintainer"}, {UserID: bob.ID, Role: "member"}},
 	}
 	_ = s.PutProject(proj)
-	defaultTenantStore.ensureLoaded()
-	defaultTenantStore.mu.Lock()
-	if def, exists := defaultTenantStore.state.Tenants[DefaultTenantID]; exists {
-		def.Members = append(def.Members,
-			TenantMember{UserID: alice.ID, Role: "owner"},
-			TenantMember{UserID: bob.ID, Role: "member"},
-		)
-		defaultTenantStore.state.Tenants[DefaultTenantID] = def
-		defaultTenantStore.state.UserActiveTenant[alice.ID] = DefaultTenantID
-		defaultTenantStore.state.UserActiveTenant[bob.ID] = DefaultTenantID
-	}
-	defaultTenantStore.mu.Unlock()
+
+	addDefaultTeamForTest(t, alice.ID, bob.ID)
 
 	wi, err := s.CreateWorkItem(domain.WorkItem{
 		ID:             "wi_tx_1",
@@ -796,6 +768,7 @@ func TestTasteScopeRuleInjectiveAndDirectKBConfirmBlocked(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	BindADEPlatformStateRepo(s)
 	t.Cleanup(func() { s.Close() })
 	alice, _ := s.CreateLocalAccount("alice_r5", "pass-123456", true)
 	alice.ChineseName = "Alice"
@@ -804,14 +777,8 @@ func TestTasteScopeRuleInjectiveAndDirectKBConfirmBlocked(t *testing.T) {
 	p2 := domain.Project{ID: "proj_r5_b", Key: "R5B", Name: "R5 B", OwnerID: alice.ID, Members: []domain.ProjectMember{{UserID: alice.ID, Role: "maintainer"}}}
 	_ = s.PutProject(p1)
 	_ = s.PutProject(p2)
-	defaultTenantStore.ensureLoaded()
-	defaultTenantStore.mu.Lock()
-	if def, exists := defaultTenantStore.state.Tenants[DefaultTenantID]; exists {
-		def.Members = append(def.Members, TenantMember{UserID: alice.ID, Role: "owner"})
-		defaultTenantStore.state.Tenants[DefaultTenantID] = def
-		defaultTenantStore.state.UserActiveTenant[alice.ID] = DefaultTenantID
-	}
-	defaultTenantStore.mu.Unlock()
+
+	addDefaultTeamForTest(t, alice.ID)
 
 	h := New(s, engine.New(s, runtime.NewManager(filepath.Join(tmp, "ws"))), tracker.NewService(), "", "")
 	doJSON := func(method, path string, body any) *httptest.ResponseRecorder {
@@ -932,6 +899,7 @@ func TestCheckpointValidationRejectsBadWorkItemAndCleansSnapshotDir(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
+	BindADEPlatformStateRepo(s)
 	t.Cleanup(func() { s.Close() })
 	alice, _ := s.CreateLocalAccount("alice_r5cp", "pass-123456", true)
 	p1 := domain.Project{ID: "proj_r5cp_1", Key: "C1", Name: "CP 1", OwnerID: alice.ID, Members: []domain.ProjectMember{{UserID: alice.ID, Role: "maintainer"}}}
@@ -939,14 +907,8 @@ func TestCheckpointValidationRejectsBadWorkItemAndCleansSnapshotDir(t *testing.T
 	_ = s.PutProject(p1)
 	_ = s.PutProject(p2)
 	wi2, _ := s.CreateWorkItem(domain.WorkItem{ID: "wi_other_proj", ProjectID: p2.ID, Title: "Other Proj WI", Status: domain.WorkItemStatusActive})
-	defaultTenantStore.ensureLoaded()
-	defaultTenantStore.mu.Lock()
-	if def, exists := defaultTenantStore.state.Tenants[DefaultTenantID]; exists {
-		def.Members = append(def.Members, TenantMember{UserID: alice.ID, Role: "owner"})
-		defaultTenantStore.state.Tenants[DefaultTenantID] = def
-		defaultTenantStore.state.UserActiveTenant[alice.ID] = DefaultTenantID
-	}
-	defaultTenantStore.mu.Unlock()
+
+	addDefaultTeamForTest(t, alice.ID)
 
 	h := New(s, engine.New(s, runtime.NewManager(filepath.Join(tmp, "ws"))), tracker.NewService(), "", "")
 	doPost := func(payload map[string]any) *httptest.ResponseRecorder {
@@ -1021,6 +983,7 @@ func TestCheckpointRecipientResolutionAndAssignedReadyFilter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	BindADEPlatformStateRepo(s)
 	t.Cleanup(func() { s.Close() })
 	alice, _ := s.CreateLocalAccount("alice_cp", "pass-123456", true)
 	alice.ChineseName = "Alice"
@@ -1037,18 +1000,8 @@ func TestCheckpointRecipientResolutionAndAssignedReadyFilter(t *testing.T) {
 		Members: []domain.ProjectMember{{UserID: alice.ID, Role: "maintainer"}, {UserID: bob.ID, Role: "member"}},
 	}
 	_ = s.PutProject(proj)
-	defaultTenantStore.ensureLoaded()
-	defaultTenantStore.mu.Lock()
-	if def, exists := defaultTenantStore.state.Tenants[DefaultTenantID]; exists {
-		def.Members = append(def.Members,
-			TenantMember{UserID: alice.ID, Role: "owner"},
-			TenantMember{UserID: bob.ID, Role: "member"},
-		)
-		defaultTenantStore.state.Tenants[DefaultTenantID] = def
-		defaultTenantStore.state.UserActiveTenant[alice.ID] = DefaultTenantID
-		defaultTenantStore.state.UserActiveTenant[bob.ID] = DefaultTenantID
-	}
-	defaultTenantStore.mu.Unlock()
+
+	addDefaultTeamForTest(t, alice.ID, bob.ID)
 
 	h := New(s, engine.New(s, runtime.NewManager(filepath.Join(tmp, "ws"))), tracker.NewService(), "", "")
 	doJSON := func(method, path string, u domain.User, body any) *httptest.ResponseRecorder {

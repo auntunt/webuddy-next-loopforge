@@ -5,7 +5,6 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net/http"
-	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -84,70 +83,69 @@ func randomInviteCode() string {
 	return strings.ToUpper(strconv.FormatInt(time.Now().UnixNano()%100000000, 36))
 }
 
+func (s *tenantStore) legacyPath() string { return legacyHomePath(s.path, ".webuddy-tenants.json") }
+
 func (s *tenantStore) ensureLoaded() {
-	s.mu.RLock()
-	ready := s.loaded.Load() && s.loadedPath == s.path
-	s.mu.RUnlock()
-	if ready {
-		return
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.ensureLoadedLocked()
 }
 
 func (s *tenantStore) ensureLoadedLocked() {
-	if s.loaded.Load() && s.loadedPath == s.path {
+	path := s.legacyPath()
+	if adePlatformStateRepo() == nil && s.loaded.Load() && s.loadedPath == path {
 		return
 	}
-	if s.path == "" {
-		home, _ := os.UserHomeDir()
-		if home == "" {
-			home = os.TempDir()
-		}
-		s.path = filepath.Join(home, ".webuddy-tenants.json")
-	}
-	s.loadedPath = s.path
-	s.state, s.loadErr = decodeADEPlatformState[tenantStateSnapshot]("tenants", s.path)
-	if s.state.Tenants == nil {
-		s.state.Tenants = make(map[string]Tenant)
-	}
-	if s.state.ProjectTenants == nil {
-		s.state.ProjectTenants = make(map[string]string)
-	}
-	if s.state.WorkflowTenants == nil {
-		s.state.WorkflowTenants = make(map[string]string)
-	}
-	if s.state.UserActiveTenant == nil {
-		s.state.UserActiveTenant = make(map[int64]string)
-	}
+	s.loadedPath = path
+	s.state, s.loadErr = decodeADEPlatformState[tenantStateSnapshot]("tenants", path)
 	if s.loadErr == nil {
-		if _, ok := s.state.Tenants[DefaultTenantID]; !ok {
-			now := time.Now().UTC().Format(time.RFC3339)
-			s.state.Tenants[DefaultTenantID] = Tenant{
-				ID:              DefaultTenantID,
-				Name:            "默认团队空间",
-				Slug:            "default",
-				Description:     "平台默认团队工作空间，兼容历史项目与内置预设 SOP",
-				InviteCode:      randomInviteCode(),
-				PresetSOPPolicy: "inherit_all",
-				CreatedAt:       now,
-				UpdatedAt:       now,
-			}
-		}
+		initTenantSnapshot(&s.state)
 	}
 	s.loaded.Store(s.loadErr == nil)
 }
 
-func (s *tenantStore) saveLocked() error {
-	if s.loadErr != nil {
-		return s.loadErr
+func initTenantSnapshot(state *tenantStateSnapshot) {
+	if state.Tenants == nil {
+		state.Tenants = make(map[string]Tenant)
 	}
-	err := saveADEPlatformStateJSON("tenants", s.state)
-	if err != nil {
-		s.loaded.Store(false)
+	if state.ProjectTenants == nil {
+		state.ProjectTenants = make(map[string]string)
 	}
-	return err
+	if state.WorkflowTenants == nil {
+		state.WorkflowTenants = make(map[string]string)
+	}
+	if state.UserActiveTenant == nil {
+		state.UserActiveTenant = make(map[int64]string)
+	}
+
+	if _, ok := state.Tenants[DefaultTenantID]; !ok {
+		now := time.Now().UTC().Format(time.RFC3339)
+		state.Tenants[DefaultTenantID] = Tenant{
+			ID:              DefaultTenantID,
+			Name:            "默认团队空间",
+			Slug:            "default",
+			Description:     "平台默认团队工作空间，兼容历史项目与内置预设 SOP",
+			InviteCode:      randomInviteCode(),
+			PresetSOPPolicy: "inherit_all",
+			CreatedAt:       now,
+			UpdatedAt:       now,
+		}
+	}
+}
+
+func (s *tenantStore) mutateTenantState(fn func(*tenantStateSnapshot) error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if adePlatformStateRepo() == nil {
+		s.ensureLoadedLocked()
+		if s.loadErr != nil {
+			return s.loadErr
+		}
+	}
+	return mutateADEPlatformState("tenants", s.legacyPath(), &s.state, func(state *tenantStateSnapshot) error {
+		initTenantSnapshot(state)
+		return fn(state)
+	})
 }
 
 func normalizeTenantRole(role string) string {
@@ -188,57 +186,57 @@ func (s *tenantStore) ensureUserInDefaultTenant(userID int64, isPlatformAdmin bo
 		return
 	}
 	fullAccess := teamFullAccessEnabled()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.ensureLoadedLocked()
-	if !fullAccess {
-		for _, t := range s.state.Tenants {
-			if _, ok := tenantMemberRole(t, userID); ok {
-				return
+	_ = s.mutateTenantState(func(state *tenantStateSnapshot) error {
+		if !fullAccess {
+			for _, t := range state.Tenants {
+				if _, ok := tenantMemberRole(t, userID); ok {
+					return errADEUnchanged
+				}
 			}
 		}
-	}
-	def := s.state.Tenants[DefaultTenantID]
-	changed := false
-	existingRole, inDefault := tenantMemberRole(def, userID)
-	if !inDefault {
-		role := "member"
-		if isPlatformAdmin || fullAccess {
-			role = "admin"
-			if isPlatformAdmin && def.OwnerID == 0 {
-				role = "owner"
-				def.OwnerID = userID
-			} else if isPlatformAdmin && def.OwnerID == userID {
-				role = "owner"
+		def := state.Tenants[DefaultTenantID]
+		changed := false
+		existingRole, inDefault := tenantMemberRole(def, userID)
+		if !inDefault {
+			role := "member"
+			if isPlatformAdmin || fullAccess {
+				role = "admin"
+				if isPlatformAdmin && def.OwnerID == 0 {
+					role = "owner"
+					def.OwnerID = userID
+				} else if isPlatformAdmin && def.OwnerID == userID {
+					role = "owner"
+				}
+			}
+			def.Members = append(def.Members, TenantMember{
+				UserID:   userID,
+				Role:     role,
+				JoinedAt: time.Now().UTC().Format(time.RFC3339),
+			})
+			def.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+			state.Tenants[DefaultTenantID] = def
+			changed = true
+		} else if fullAccess && existingRole != "owner" && existingRole != "admin" {
+			for i := range def.Members {
+				if def.Members[i].UserID == userID {
+					def.Members[i].Role = "admin"
+					def.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+					state.Tenants[DefaultTenantID] = def
+					changed = true
+					break
+				}
 			}
 		}
-		def.Members = append(def.Members, TenantMember{
-			UserID:   userID,
-			Role:     role,
-			JoinedAt: time.Now().UTC().Format(time.RFC3339),
-		})
-		def.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
-		s.state.Tenants[DefaultTenantID] = def
-		changed = true
-	} else if fullAccess && existingRole != "owner" && existingRole != "admin" {
-		for i := range def.Members {
-			if def.Members[i].UserID == userID {
-				def.Members[i].Role = "admin"
-				def.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
-				s.state.Tenants[DefaultTenantID] = def
-				changed = true
-				break
-			}
+		active := strings.TrimSpace(state.UserActiveTenant[userID])
+		if active == "" || (fullAccess && strings.HasPrefix(active, "tenant-personal-")) {
+			state.UserActiveTenant[userID] = DefaultTenantID
+			changed = true
 		}
-	}
-	active := strings.TrimSpace(s.state.UserActiveTenant[userID])
-	if active == "" || (fullAccess && strings.HasPrefix(active, "tenant-personal-")) {
-		s.state.UserActiveTenant[userID] = DefaultTenantID
-		changed = true
-	}
-	if changed {
-		_ = s.saveLocked()
-	}
+		if !changed {
+			return errADEUnchanged
+		}
+		return nil
+	})
 }
 
 // ensurePersonalTenantForUser creates an isolated personal workspace tenant for
@@ -247,51 +245,56 @@ func (s *tenantStore) ensurePersonalTenantForUser(userID int64, loginName string
 	if userID <= 0 {
 		return DefaultTenantID
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.ensureLoadedLocked()
-	for id, t := range s.state.Tenants {
-		if _, ok := tenantMemberRole(t, userID); ok {
-			if active := strings.TrimSpace(s.state.UserActiveTenant[userID]); active != "" {
-				if at, okActive := s.state.Tenants[active]; okActive {
-					if _, mem := tenantMemberRole(at, userID); mem {
-						return active
+	var selected string
+	err := s.mutateTenantState(func(state *tenantStateSnapshot) error {
+		for id, t := range state.Tenants {
+			if _, ok := tenantMemberRole(t, userID); ok {
+				if active := strings.TrimSpace(state.UserActiveTenant[userID]); active != "" {
+					if at, okActive := state.Tenants[active]; okActive {
+						if _, mem := tenantMemberRole(at, userID); mem {
+							selected = active
+							return errADEUnchanged
+						}
 					}
 				}
+				state.UserActiveTenant[userID] = id
+				selected = id
+				return nil
 			}
-			s.state.UserActiveTenant[userID] = id
-			_ = s.saveLocked()
-			return id
 		}
-	}
-	tid := fmt.Sprintf("tenant-personal-%d", userID)
-	now := time.Now().UTC().Format(time.RFC3339)
-	label := strings.TrimSpace(loginName)
-	if label == "" {
-		label = fmt.Sprintf("user-%d", userID)
-	}
-	if existing, exists := s.state.Tenants[tid]; exists {
-		existing.OwnerID = userID
-		existing.Members = append(existing.Members, TenantMember{UserID: userID, Role: "owner", JoinedAt: now})
-		existing.UpdatedAt = now
-		s.state.Tenants[tid] = existing
-	} else {
-		s.state.Tenants[tid] = Tenant{
-			ID:              tid,
-			Name:            label + " 的个人空间",
-			Slug:            fmt.Sprintf("personal-%d", userID),
-			Description:     "个人隔离工作空间",
-			OwnerID:         userID,
-			Members:         []TenantMember{{UserID: userID, Role: "owner", JoinedAt: now}},
-			InviteCode:      randomInviteCode(),
-			PresetSOPPolicy: "inherit_all",
-			CreatedAt:       now,
-			UpdatedAt:       now,
+		tid := fmt.Sprintf("tenant-personal-%d", userID)
+		now := time.Now().UTC().Format(time.RFC3339)
+		label := strings.TrimSpace(loginName)
+		if label == "" {
+			label = fmt.Sprintf("user-%d", userID)
 		}
+		if existing, exists := state.Tenants[tid]; exists {
+			existing.OwnerID = userID
+			existing.Members = append(existing.Members, TenantMember{UserID: userID, Role: "owner", JoinedAt: now})
+			existing.UpdatedAt = now
+			state.Tenants[tid] = existing
+		} else {
+			state.Tenants[tid] = Tenant{
+				ID:              tid,
+				Name:            label + " 的个人空间",
+				Slug:            fmt.Sprintf("personal-%d", userID),
+				Description:     "个人隔离工作空间",
+				OwnerID:         userID,
+				Members:         []TenantMember{{UserID: userID, Role: "owner", JoinedAt: now}},
+				InviteCode:      randomInviteCode(),
+				PresetSOPPolicy: "inherit_all",
+				CreatedAt:       now,
+				UpdatedAt:       now,
+			}
+		}
+		state.UserActiveTenant[userID] = tid
+		selected = tid
+		return nil
+	})
+	if err != nil {
+		return tenantStateUnavailableID
 	}
-	s.state.UserActiveTenant[userID] = tid
-	_ = s.saveLocked()
-	return tid
+	return selected
 }
 
 // ensureUserTenantMembership places platform admins and legacy default-project
@@ -333,11 +336,10 @@ func (s *tenantStore) bindProjectTenant(projectID, tenantID string) error {
 	if pid == "" || tid == "" {
 		return nil
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.ensureLoadedLocked()
-	s.state.ProjectTenants[pid] = tid
-	return s.saveLocked()
+	return s.mutateTenantState(func(state *tenantStateSnapshot) error {
+		state.ProjectTenants[pid] = tid
+		return nil
+	})
 }
 
 func (s *tenantStore) workflowTenant(wf domain.WorkflowDefinition) string {
@@ -367,11 +369,10 @@ func (s *tenantStore) bindWorkflowTenant(workflowID, tenantID string) error {
 	if wid == "" || tid == "" {
 		return nil
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.ensureLoadedLocked()
-	s.state.WorkflowTenants[wid] = tid
-	return s.saveLocked()
+	return s.mutateTenantState(func(state *tenantStateSnapshot) error {
+		state.WorkflowTenants[wid] = tid
+		return nil
+	})
 }
 
 func (s *tenantStore) getTenant(tenantID string) (Tenant, bool) {
@@ -387,28 +388,11 @@ func (s *tenantStore) activeTenantForUser(userID int64, isPlatformAdmin bool) st
 		return DefaultTenantID
 	}
 	s.ensureLoaded()
-	// RLock fast-path: if the user already has a valid active tenant, avoid taking the write lock.
-	s.mu.RLock()
-	if active := strings.TrimSpace(s.state.UserActiveTenant[userID]); active != "" {
-		if t, ok := s.state.Tenants[active]; ok {
-			if isPlatformAdmin {
-				s.mu.RUnlock()
-				return active
-			}
-			if _, mem := tenantMemberRole(t, userID); mem {
-				s.mu.RUnlock()
-				return active
-			}
-		}
-	}
-	s.mu.RUnlock()
-	if isPlatformAdmin {
-		s.ensureUserInDefaultTenant(userID, true)
-	} else {
-		s.ensurePersonalTenantForUser(userID, "")
-	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	if s.loadErr != nil {
+		return tenantStateUnavailableID
+	}
 	if active := strings.TrimSpace(s.state.UserActiveTenant[userID]); active != "" {
 		if t, ok := s.state.Tenants[active]; ok {
 			if isPlatformAdmin {
@@ -447,34 +431,78 @@ func (s *tenantStore) userTenantRole(tenantID string, userID int64) (string, boo
 	return tenantMemberRole(t, userID)
 }
 
-func (s *tenantStore) upsertMember(tenantID string, userID int64, role string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.ensureLoadedLocked()
-	tid := strings.TrimSpace(tenantID)
-	t, ok := s.state.Tenants[tid]
-	if !ok {
-		return fmt.Errorf("租户 %q 不存在", tid)
-	}
-	now := time.Now().UTC().Format(time.RFC3339)
-	found := false
-	for i := range t.Members {
-		if t.Members[i].UserID == userID {
-			t.Members[i].Role = role
-			found = true
-			break
+func (s *tenantStore) switchActiveTenant(uid int64, tid string, requireMembership bool) (Tenant, error) {
+	var selected Tenant
+	err := s.mutateTenantState(func(state *tenantStateSnapshot) error {
+		current, exists := state.Tenants[tid]
+		if !exists {
+			return adeMutationError{http.StatusNotFound, "目标租户不存在"}
 		}
-	}
-	if !found {
-		t.Members = append(t.Members, TenantMember{UserID: userID, Role: role, JoinedAt: now})
-	}
-	t.UpdatedAt = now
-	s.state.Tenants[tid] = t
-	return s.saveLocked()
+		if _, member := tenantMemberRole(current, uid); requireMembership && !member {
+			return adeMutationError{http.StatusForbidden, "您不是该租户成员，无法切换"}
+		}
+		selected = current
+		state.UserActiveTenant[uid] = tid
+		return nil
+	})
+	return selected, err
+}
+
+func (s *tenantStore) removeMember(tid string, targetUID int64) error {
+	return s.mutateTenantState(func(state *tenantStateSnapshot) error {
+		t, ok := state.Tenants[tid]
+		if !ok {
+			return adeMutationError{http.StatusNotFound, "租户不存在"}
+		}
+		if t.OwnerID == targetUID {
+			return adeMutationError{http.StatusBadRequest, "不能移除租户 Owner"}
+		}
+		next := make([]TenantMember, 0, len(t.Members))
+		for _, m := range t.Members {
+			if m.UserID != targetUID {
+				next = append(next, m)
+			}
+		}
+		t.Members = next
+		t.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+		state.Tenants[tid] = t
+		return nil
+	})
+}
+
+func (s *tenantStore) upsertMember(tenantID string, userID int64, role string) error {
+	return s.mutateTenantState(func(state *tenantStateSnapshot) error {
+		tid := strings.TrimSpace(tenantID)
+		t, ok := state.Tenants[tid]
+		if !ok {
+			return adeMutationError{http.StatusNotFound, "租户不存在"}
+		}
+		now := time.Now().UTC().Format(time.RFC3339)
+		found := false
+		for i := range t.Members {
+			if t.Members[i].UserID == userID {
+				t.Members[i].Role = role
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Members = append(t.Members, TenantMember{UserID: userID, Role: role, JoinedAt: now})
+		}
+		t.UpdatedAt = now
+		state.Tenants[tid] = t
+		return nil
+	})
 }
 
 func (s *tenantStore) presetSOPEnabledInTenant(tenantID, workflowID string) bool {
-	t, ok := s.getTenant(tenantID)
+	s.ensureLoaded()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.loadErr != nil {
+		return false
+	}
+	t, ok := s.state.Tenants[strings.TrimSpace(tenantID)]
 	if !ok {
 		return true
 	}
@@ -674,7 +702,6 @@ type tenantMemberView struct {
 }
 
 func (h *webuddyEnvHandlers) buildTenantSummaries(r *http.Request) ([]tenantSummaryDTO, string) {
-	defaultTenantStore.ensureLoaded()
 	user, hasUser := h.requestUser(r, true)
 	isAdmin := h.isPlatformAdmin(r)
 	var uid int64
@@ -693,6 +720,7 @@ func (h *webuddyEnvHandlers) buildTenantSummaries(r *http.Request) ([]tenantSumm
 		projCounts[defaultTenantStore.projectTenant(p.ID)]++
 	}
 
+	defaultTenantStore.ensureLoaded()
 	defaultTenantStore.mu.RLock()
 	tenants := make([]Tenant, 0, len(defaultTenantStore.state.Tenants))
 	for _, t := range defaultTenantStore.state.Tenants {
@@ -828,16 +856,14 @@ func (h *webuddyEnvHandlers) createTenant(c *gin.Context) {
 		CreatedAt:       now,
 		UpdatedAt:       now,
 	}
-	defaultTenantStore.mu.Lock()
-	defaultTenantStore.ensureLoadedLocked()
-	defaultTenantStore.state.Tenants[tid] = t
-	if ownerID > 0 {
-		defaultTenantStore.state.UserActiveTenant[ownerID] = tid
-	}
-	err := defaultTenantStore.saveLocked()
-	defaultTenantStore.mu.Unlock()
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+	if err := defaultTenantStore.mutateTenantState(func(state *tenantStateSnapshot) error {
+		state.Tenants[tid] = t
+		if ownerID > 0 {
+			state.UserActiveTenant[ownerID] = tid
+		}
+		return nil
+	}); err != nil {
+		writeADEMutationError(c, err)
 		return
 	}
 	items, activeTID := h.buildTenantSummaries(c.Request)
@@ -872,11 +898,13 @@ func (h *webuddyEnvHandlers) switchTenant(c *gin.Context) {
 		return
 	}
 	if user != nil && user.ID > 0 {
-		defaultTenantStore.mu.Lock()
-		defaultTenantStore.ensureLoadedLocked()
-		defaultTenantStore.state.UserActiveTenant[user.ID] = t.ID
-		_ = defaultTenantStore.saveLocked()
-		defaultTenantStore.mu.Unlock()
+		requireMembership := authRequired() && !h.isPlatformAdmin(c.Request)
+		var err error
+		t, err = defaultTenantStore.switchActiveTenant(uid, tid, requireMembership)
+		if err != nil {
+			writeADEMutationError(c, err)
+			return
+		}
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true, "activeTenantId": t.ID, "tenantName": t.Name})
 }
@@ -899,35 +927,40 @@ func (h *webuddyEnvHandlers) joinTenantByInvite(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "请输入邀请码"})
 		return
 	}
-	defaultTenantStore.mu.Lock()
-	defaultTenantStore.ensureLoadedLocked()
 	var matchedID string
-	for id, t := range defaultTenantStore.state.Tenants {
-		if strings.EqualFold(strings.TrimSpace(t.InviteCode), code) {
-			matchedID = id
-			break
+	var t Tenant
+	if err := defaultTenantStore.mutateTenantState(func(state *tenantStateSnapshot) error {
+		matchedID = ""
+		for id, t := range state.Tenants {
+			if strings.EqualFold(strings.TrimSpace(t.InviteCode), code) {
+				matchedID = id
+				break
+			}
 		}
-	}
-	if matchedID == "" {
-		defaultTenantStore.mu.Unlock()
-		c.JSON(http.StatusNotFound, gin.H{"error": "邀请码无效或已过期"})
+		if matchedID == "" {
+			return adeMutationError{http.StatusNotFound, "邀请码无效或已过期"}
+		}
+		t = state.Tenants[matchedID]
+		if user != nil && user.ID > 0 {
+			if _, already := tenantMemberRole(t, user.ID); !already {
+				t.Members = append(t.Members, TenantMember{
+					UserID:   user.ID,
+					Role:     "member",
+					JoinedAt: time.Now().UTC().Format(time.RFC3339),
+				})
+				t.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+				state.Tenants[matchedID] = t
+			}
+			state.UserActiveTenant[user.ID] = matchedID
+
+		} else {
+			return errADEUnchanged
+		}
+		return nil
+	}); err != nil {
+		writeADEMutationError(c, err)
 		return
 	}
-	t := defaultTenantStore.state.Tenants[matchedID]
-	if user != nil && user.ID > 0 {
-		if _, already := tenantMemberRole(t, user.ID); !already {
-			t.Members = append(t.Members, TenantMember{
-				UserID:   user.ID,
-				Role:     "member",
-				JoinedAt: time.Now().UTC().Format(time.RFC3339),
-			})
-			t.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
-			defaultTenantStore.state.Tenants[matchedID] = t
-		}
-		defaultTenantStore.state.UserActiveTenant[user.ID] = matchedID
-		_ = defaultTenantStore.saveLocked()
-	}
-	defaultTenantStore.mu.Unlock()
 	c.JSON(http.StatusOK, gin.H{"ok": true, "activeTenantId": matchedID, "tenantName": t.Name})
 }
 
@@ -952,36 +985,34 @@ func (h *webuddyEnvHandlers) updateTenant(c *gin.Context) {
 	if !decode(c, &req) {
 		return
 	}
-	defaultTenantStore.mu.Lock()
-	defaultTenantStore.ensureLoadedLocked()
-	t, ok := defaultTenantStore.state.Tenants[tid]
-	if !ok {
-		defaultTenantStore.mu.Unlock()
-		c.JSON(http.StatusNotFound, gin.H{"error": "租户不存在"})
-		return
-	}
-	if req.Name != nil && strings.TrimSpace(*req.Name) != "" {
-		t.Name = strings.TrimSpace(*req.Name)
-	}
-	if req.Description != nil {
-		t.Description = strings.TrimSpace(*req.Description)
-	}
-	if req.PresetSOPPolicy != nil {
-		if *req.PresetSOPPolicy == "selected" {
-			t.PresetSOPPolicy = "selected"
-		} else {
-			t.PresetSOPPolicy = "inherit_all"
+	var t Tenant
+	if err := defaultTenantStore.mutateTenantState(func(state *tenantStateSnapshot) error {
+		var ok bool
+		t, ok = state.Tenants[tid]
+		if !ok {
+			return adeMutationError{http.StatusNotFound, "租户不存在"}
 		}
-	}
-	if req.EnabledPresetSOPIDs != nil {
-		t.EnabledPresetSOPIDs = req.EnabledPresetSOPIDs
-	}
-	t.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
-	defaultTenantStore.state.Tenants[tid] = t
-	err := defaultTenantStore.saveLocked()
-	defaultTenantStore.mu.Unlock()
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		if req.Name != nil && strings.TrimSpace(*req.Name) != "" {
+			t.Name = strings.TrimSpace(*req.Name)
+		}
+		if req.Description != nil {
+			t.Description = strings.TrimSpace(*req.Description)
+		}
+		if req.PresetSOPPolicy != nil {
+			if *req.PresetSOPPolicy == "selected" {
+				t.PresetSOPPolicy = "selected"
+			} else {
+				t.PresetSOPPolicy = "inherit_all"
+			}
+		}
+		if req.EnabledPresetSOPIDs != nil {
+			t.EnabledPresetSOPIDs = req.EnabledPresetSOPIDs
+		}
+		t.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+		state.Tenants[tid] = t
+		return nil
+	}); err != nil {
+		writeADEMutationError(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true, "tenant": t})
@@ -999,21 +1030,19 @@ func (h *webuddyEnvHandlers) rotateTenantInvite(c *gin.Context) {
 		c.JSON(http.StatusForbidden, gin.H{"error": "只有租户管理员或平台管理员可以刷新邀请码"})
 		return
 	}
-	defaultTenantStore.mu.Lock()
-	defaultTenantStore.ensureLoadedLocked()
-	t, ok := defaultTenantStore.state.Tenants[tid]
-	if !ok {
-		defaultTenantStore.mu.Unlock()
-		c.JSON(http.StatusNotFound, gin.H{"error": "租户不存在"})
-		return
-	}
-	t.InviteCode = randomInviteCode()
-	t.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
-	defaultTenantStore.state.Tenants[tid] = t
-	err := defaultTenantStore.saveLocked()
-	defaultTenantStore.mu.Unlock()
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+	var t Tenant
+	if err := defaultTenantStore.mutateTenantState(func(state *tenantStateSnapshot) error {
+		var ok bool
+		t, ok = state.Tenants[tid]
+		if !ok {
+			return adeMutationError{http.StatusNotFound, "租户不存在"}
+		}
+		t.InviteCode = randomInviteCode()
+		t.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+		state.Tenants[tid] = t
+		return nil
+	}); err != nil {
+		writeADEMutationError(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true, "inviteCode": t.InviteCode})
@@ -1054,35 +1083,8 @@ func (h *webuddyEnvHandlers) upsertTenantMember(c *gin.Context) {
 		return
 	}
 	role := normalizeTenantRole(req.Role)
-	defaultTenantStore.mu.Lock()
-	defaultTenantStore.ensureLoadedLocked()
-	t, ok := defaultTenantStore.state.Tenants[tid]
-	if !ok {
-		defaultTenantStore.mu.Unlock()
-		c.JSON(http.StatusNotFound, gin.H{"error": "租户不存在"})
-		return
-	}
-	updated := false
-	for i := range t.Members {
-		if t.Members[i].UserID == targetUID {
-			t.Members[i].Role = role
-			updated = true
-			break
-		}
-	}
-	if !updated {
-		t.Members = append(t.Members, TenantMember{
-			UserID:   targetUID,
-			Role:     role,
-			JoinedAt: time.Now().UTC().Format(time.RFC3339),
-		})
-	}
-	t.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
-	defaultTenantStore.state.Tenants[tid] = t
-	err := defaultTenantStore.saveLocked()
-	defaultTenantStore.mu.Unlock()
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+	if err := defaultTenantStore.upsertMember(tid, targetUID, role); err != nil {
+		writeADEMutationError(c, err)
 		return
 	}
 	items, activeTID := h.buildTenantSummaries(c.Request)
@@ -1106,32 +1108,8 @@ func (h *webuddyEnvHandlers) removeTenantMember(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "无效的用户 ID"})
 		return
 	}
-	defaultTenantStore.mu.Lock()
-	defaultTenantStore.ensureLoadedLocked()
-	t, ok := defaultTenantStore.state.Tenants[tid]
-	if !ok {
-		defaultTenantStore.mu.Unlock()
-		c.JSON(http.StatusNotFound, gin.H{"error": "租户不存在"})
-		return
-	}
-	if t.OwnerID == targetUID {
-		defaultTenantStore.mu.Unlock()
-		c.JSON(http.StatusBadRequest, gin.H{"error": "不能移除租户 Owner"})
-		return
-	}
-	next := make([]TenantMember, 0, len(t.Members))
-	for _, m := range t.Members {
-		if m.UserID != targetUID {
-			next = append(next, m)
-		}
-	}
-	t.Members = next
-	t.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
-	defaultTenantStore.state.Tenants[tid] = t
-	saveErr := defaultTenantStore.saveLocked()
-	defaultTenantStore.mu.Unlock()
-	if saveErr != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": saveErr.Error()})
+	if err := defaultTenantStore.removeMember(tid, targetUID); err != nil {
+		writeADEMutationError(c, err)
 		return
 	}
 	items, activeTID := h.buildTenantSummaries(c.Request)

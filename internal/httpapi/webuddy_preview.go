@@ -458,7 +458,11 @@ func (h *webuddyEnvHandlers) previewStop(c *gin.Context) {
 
 var htmlRootAttrRe = regexp.MustCompile(`(?i)(\b(?:href|src|action)\s*=\s*["'])(/(?:[^/"'][^"']*)?["'])`)
 var headOpenTagRe = regexp.MustCompile(`(?i)<head\b[^>]*>`)
-var jsRootNavRe = regexp.MustCompile("((?:^|[^.\\w$])(?:(?:window|self|globalThis)\\.)?location(?:\\.href\\s*=|\\s*=|\\.(?:replace|assign)\\s*\\()\\s*[\"'`])(/(?:[^/\"'`][^\"'`]*)?[\"'`])")
+var scriptBodyRe = regexp.MustCompile(`(?is)(<script\b[^>]*>)(.*?)(</script\s*>)`)
+var htmlTagRe = regexp.MustCompile(`(?is)<[a-z][^>]*>`)
+var jsNavLHS = regexp.MustCompile(`(?:^|[^.\w$])((?:(?:window|self|globalThis)\.)?location)(\.(?:(?:assign|replace)\s*\(|href\s*=)|\s*=)`)
+var jsLocationBinding = regexp.MustCompile(`(?:\b(?:var|let|const)|[{,(])$`)
+var jsRootLiteral = regexp.MustCompile("^\\s*['\"`](/(?:[^/\"'`][^\"'`]*)?[\"'`])")
 var jsFetchRootRe = regexp.MustCompile("((?:^|[^.\\w$])(?:window\\.)?fetch\\s*\\(\\s*[\"'`])(/(?:[^/\"'`][^\"'`]*)?[\"'`])")
 var jsXHROpenRootRe = regexp.MustCompile("(\\.open\\s*\\(\\s*[\"'`][A-Za-z]+[\"'`]\\s*,\\s*[\"'`])(/(?:[^/\"'`][^\"'`]*)?[\"'`])")
 var jsModuleFromRootRe = regexp.MustCompile(`(\b(?:import|export)\b[^;\n]*?\bfrom\s*["'])(/(?:[^/"'][^"']*)?["'])`)
@@ -479,7 +483,44 @@ func rewriteRootMatch(re *regexp.Regexp, src, prefix string) string {
 }
 
 func rewriteJSRootNavStatic(src, prefix string) string {
-	out := rewriteRootMatch(jsRootNavRe, src, prefix)
+	// Only replace the left side. The expression on the right may contain
+	// nested calls, templates or ternaries and is evaluated by the browser.
+	var buf strings.Builder
+	last := 0
+	for _, m := range jsNavLHS.FindAllStringSubmatchIndex(src, -1) {
+		start, end := m[2], m[1]
+		loc, op := src[start:m[3]], src[m[4]:end]
+		if strings.HasSuffix(op, "=") && (end == len(src) || src[end] == '=' || src[end] == '>') {
+			continue
+		}
+		bare := !strings.HasPrefix(op, ".")
+		if bare && loc == "location" {
+			before := strings.TrimRight(src[:start], " \t\r\n")
+			// Only the last keyword and its boundary matter, even in large bundles.
+			if jsLocationBinding.MatchString(before[max(0, len(before)-6):]) {
+				continue
+			}
+		}
+		if literal := jsRootLiteral.FindStringSubmatchIndex(src[end:]); literal != nil {
+			slash := end + literal[2]
+			path := src[slash : end+literal[3]-1]
+			if path != prefix && !strings.HasPrefix(path, prefix+"/") {
+				buf.WriteString(src[last:slash])
+				buf.WriteString(prefix)
+				last = slash
+			}
+			continue
+		}
+		buf.WriteString(src[last:start])
+		buf.WriteString("(globalThis.__wbLoc||" + loc + ")")
+		if bare {
+			buf.WriteString(".href")
+		}
+		buf.WriteString(op)
+		last = end
+	}
+	buf.WriteString(src[last:])
+	out := buf.String()
 	out = rewriteRootMatch(jsFetchRootRe, out, prefix)
 	out = rewriteRootMatch(jsXHROpenRootRe, out, prefix)
 	out = rewriteRootMatch(jsModuleFromRootRe, out, prefix)
@@ -1894,15 +1935,7 @@ func (d *deps) resolveCandidatePreviewAuthority(cid string) (authoritativePID st
 	if authoritativePID != "" {
 		return authoritativePID, nil, nil
 	}
-	defaultTakeoverStore.mu.RLock()
-	for _, rec := range defaultTakeoverStore.records {
-		if rec != nil && strings.TrimSpace(rec.Manifest.CandidateID) == cid && strings.TrimSpace(rec.Manifest.ProjectID) != "" {
-			authoritativePID = strings.TrimSpace(rec.Manifest.ProjectID)
-			break
-		}
-	}
-	defaultTakeoverStore.mu.RUnlock()
-	return authoritativePID, nil, nil
+	return defaultTakeoverStore.projectForCandidate(cid), nil, nil
 }
 
 func (h *webuddyEnvHandlers) authorizeCandidatePreviewAccess(c *gin.Context, cid, reqPID string, requireWrite bool) (string, *domain.WorkItem, *domain.Candidate, bool) {
@@ -2626,14 +2659,20 @@ func exchangeCandidatePreviewCode(c *gin.Context, cid, prefix string) {
 		c.Data(http.StatusUnauthorized, "text/html; charset=utf-8", []byte(fmt.Sprintf(`<!doctype html><html><body style="font-family:sans-serif;padding:28px;color:#991b1b"><h3>体验授权无效</h3><p>%s</p></body></html>`, html.EscapeString(err.Error()))))
 		return
 	}
-	setCandidatePreviewCookie(c, cid, sess.SessionID, prefix)
 	nextPath := sanitizePreviewNextPath(c.Query("next"), entryPath)
 	redirectPrefix := ""
+	query := c.Request.URL.Query()
+	if prefix == "" && (strings.EqualFold(strings.TrimSpace(c.GetHeader("Sec-Fetch-Dest")), "iframe") || strings.TrimSpace(c.Query("embed")) == "1") {
+		redirectPrefix = "/_s/" + url.PathEscape(sess.SessionID)
+		query.Del("embed")
+	} else {
+		setCandidatePreviewCookie(c, cid, sess.SessionID, prefix)
+	}
 	if prefix != "" {
 		redirectPrefix = "/app-preview/_s/" + url.PathEscape(sess.SessionID)
 		c.Header(previewSessionHeader, sess.SessionID)
 	}
-	c.Header("Location", buildPreviewAuthRedirectTarget(redirectPrefix, nextPath, c.Request.URL.Query()))
+	c.Header("Location", buildPreviewAuthRedirectTarget(redirectPrefix, nextPath, query))
 	c.Data(http.StatusFound, "text/plain; charset=utf-8", []byte("Redirecting to isolated preview..."))
 }
 
@@ -2720,6 +2759,32 @@ func (h *webuddyEnvHandlers) candidatePreviewHost() gin.HandlerFunc {
 		}
 		if r.URL.Path == "/_auth" {
 			exchangeCandidatePreviewCode(c, cid, "")
+			return
+		}
+		if rest, ok := strings.CutPrefix(r.URL.Path, "/_s/"); ok {
+			sid, tail, hasSlash := strings.Cut(rest, "/")
+			sess, authed := m.lookupSession(cid, sid)
+			if !authed {
+				writePreviewSessionError(c, http.StatusUnauthorized, "体验会话未授权", "请返回 Webuddy 重新点击「立即体验」。")
+				return
+			}
+			prefix := "/_s/" + url.PathEscape(sid)
+			if !hasSlash && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
+				dest := prefix + "/"
+				if r.URL.RawQuery != "" {
+					dest += "?" + r.URL.RawQuery
+				}
+				c.Header("Content-Security-Policy", rewritePreviewCSP("", authorizedPreviewFrameAncestors()))
+				c.Header("Location", dest)
+				c.Status(http.StatusFound)
+				return
+			}
+			subPath := "/" + tail
+			if r.Method == http.MethodPost && subPath == "/_reset" {
+				h.resetPreviewSession(c, inst, sess, true)
+				return
+			}
+			h.proxyCandidateRequest(c, inst, sess, prefix, r.Method, subPath, r.URL.RawQuery)
 			return
 		}
 		sid := c.GetHeader(previewSessionHeader)
@@ -3140,16 +3205,20 @@ func rewritePreviewSubpathResponse(resp *http.Response, candidateID, prefix, sid
 	}
 	src := string(body)
 	if isHTML {
-		src = rewriteRootMatch(htmlRootAttrRe, src, prefix)
-	}
-	src = rewriteJSRootNavStatic(src, prefix)
-	if isHTML {
+		src = htmlTagRe.ReplaceAllStringFunc(src, func(tag string) string { return rewriteRootMatch(htmlRootAttrRe, tag, prefix) })
+		src = scriptBodyRe.ReplaceAllStringFunc(src, func(script string) string {
+			parts := scriptBodyRe.FindStringSubmatch(script)
+			return parts[1] + rewriteJSRootNavStatic(parts[2], prefix) + parts[3]
+		})
+
 		shim := buildCandidatePreviewShim(candidateID, prefix, sid)
 		idx := 0
 		if head := headOpenTagRe.FindStringIndex(src); head != nil {
 			idx = head[1]
 		}
 		src = src[:idx] + shim + src[idx:]
+	} else {
+		src = rewriteJSRootNavStatic(src, prefix)
 	}
 	resp.Body = io.NopCloser(strings.NewReader(src))
 	resp.ContentLength = int64(len(src))
@@ -3162,7 +3231,7 @@ func rewritePreviewSubpathResponse(resp *http.Response, candidateID, prefix, sid
 }
 
 func buildCandidatePreviewShim(candidateID, prefix, sid string) string {
-	useHeader := candidateID != "" && !strings.HasPrefix(prefix, "/app-preview/_s/")
+	useHeader := candidateID != "" && !strings.HasPrefix(prefix, "/app-preview/_s/") && !strings.HasPrefix(prefix, "/_s/")
 	return fmt.Sprintf(`<script>(function () {
   const CID = %q, P = %q, SID = %q, HDR = %q, USE_HDR = %t;
   const key = 'wb_cprev_sid:' + CID;
@@ -3214,17 +3283,20 @@ func buildCandidatePreviewShim(candidateID, prefix, sid string) string {
     const orig = window.history?.[key];
     if (orig) window.history[key] = function (s, t, u) { return orig.call(this, s, t, rw(u)); };
   }
-  // Subpath fallback intercepts dynamic location assignments/calls via browser APIs
-  // without a Go JS lexer; full root-origin isolation uses wildcard preview subdomains.
-  for (const key of ['assign', 'replace']) {
-    try {
-      const proto = window.Location?.prototype, orig = proto?.[key];
-      if (orig) Object.defineProperty(proto, key, {
-        configurable: true, writable: true,
-        value: function (u) { return orig.call(this, rw(u)); }
-      });
-    } catch {}
-  }
+  // Location has non-configurable own methods. An empty proxy target lets
+  // us wrap them while keeping the native receiver for all other operations.
+  const loc = window.location;
+  window.__wbLoc = new Proxy({}, {
+    get(_, p) {
+      if (p === 'assign' || p === 'replace') return u => loc[p](rw(u));
+      const v = loc[p];
+      return typeof v === 'function' ? v.bind(loc) : v;
+    },
+    set(_, p, v) {
+      loc[p] = p === 'href' ? rw(v) : v;
+      return true;
+    }
+  });
   if (window.navigation?.addEventListener) {
     window.navigation.addEventListener('navigate', e => {
       if (!e.canIntercept || e.hashChange || e.formData || e.downloadRequest || e.destination?.sameDocument) return;

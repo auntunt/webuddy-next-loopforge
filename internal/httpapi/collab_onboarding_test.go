@@ -96,23 +96,22 @@ func setupOnboardingTestEnv(t *testing.T) *onboardingTestEnv {
 	outsider, outsiderCk := mkUser(14, 14, "outsider", "外人", "")
 
 	// Create WExam team tenant and WExam project.
-	defaultTenantStore.ensureLoaded()
-	defaultTenantStore.mu.Lock()
 	teamID := "tenant-wexam"
-	defaultTenantStore.state.Tenants[teamID] = Tenant{
-		ID:              teamID,
-		Name:            "WExam 研发协作组",
-		Slug:            "wexam-team",
-		OwnerID:         adminUser.ID,
-		Members:         []TenantMember{{UserID: adminUser.ID, Role: "owner"}},
-		InviteCode:      "LEGACYCODE",
-		PresetSOPPolicy: "inherit_all",
-	}
-	defaultTenantStore.state.UserActiveTenant[adminUser.ID] = teamID
-	defaultTenantStore.state.ProjectTenants["proj-wexam"] = teamID
-	defaultTenantStore.state.ProjectTenants["proj-other"] = DefaultTenantID
-	_ = defaultTenantStore.saveLocked()
-	defaultTenantStore.mu.Unlock()
+	checkADEError(t, defaultTenantStore.mutateTenantState(func(state *tenantStateSnapshot) error {
+		state.Tenants[teamID] = Tenant{
+			ID:              teamID,
+			Name:            "WExam 研发协作组",
+			Slug:            "wexam-team",
+			OwnerID:         adminUser.ID,
+			Members:         []TenantMember{{UserID: adminUser.ID, Role: "owner"}},
+			InviteCode:      "LEGACYCODE",
+			PresetSOPPolicy: "inherit_all",
+		}
+		state.UserActiveTenant[adminUser.ID] = teamID
+		state.ProjectTenants["proj-wexam"] = teamID
+		state.ProjectTenants["proj-other"] = DefaultTenantID
+		return nil
+	}))
 
 	wexamProj := domain.Project{
 		ID:                  "proj-wexam",
@@ -138,6 +137,7 @@ func setupOnboardingTestEnv(t *testing.T) *onboardingTestEnv {
 		ID:            "repo-wexam",
 		ProjectID:     "proj-wexam",
 		Name:          "wexam",
+		CloneURL:      "https://git.example.test/team/wexam.git",
 		DefaultBranch: "vnet",
 	}); err != nil {
 		t.Fatalf("PutRepository wexam: %v", err)

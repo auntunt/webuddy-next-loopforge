@@ -108,29 +108,28 @@ func newADEThreeUserHarness(t *testing.T, names [3]string, projName, altProjName
 	h.outsider, h.cookieOut = h.register("outsider_d", "外人丁")
 
 	teamTenantID := "tenant-ade-team"
-	defaultTenantStore.ensureLoaded()
-	defaultTenantStore.mu.Lock()
 	nowRFC := time.Now().UTC().Format(time.RFC3339)
-	defaultTenantStore.state.Tenants[teamTenantID] = Tenant{
-		ID:      teamTenantID,
-		Name:    "ADE 协作团队",
-		Slug:    "ade-team",
-		OwnerID: h.userA.ID,
-		Members: []TenantMember{
-			{UserID: h.userA.ID, Role: "owner", JoinedAt: nowRFC},
-			{UserID: h.userB.ID, Role: "member", JoinedAt: nowRFC},
-			{UserID: h.userC.ID, Role: "member", JoinedAt: nowRFC},
-		},
-		CreatedAt: nowRFC,
-		UpdatedAt: nowRFC,
-	}
-	defaultTenantStore.state.UserActiveTenant[h.userA.ID] = teamTenantID
-	defaultTenantStore.state.UserActiveTenant[h.userB.ID] = teamTenantID
-	defaultTenantStore.state.UserActiveTenant[h.userC.ID] = teamTenantID
-	defaultTenantStore.state.ProjectTenants["proj-retail"] = teamTenantID
-	defaultTenantStore.state.ProjectTenants["proj-channel"] = teamTenantID
-	_ = defaultTenantStore.saveLocked()
-	defaultTenantStore.mu.Unlock()
+	checkADEError(t, defaultTenantStore.mutateTenantState(func(state *tenantStateSnapshot) error {
+		state.Tenants[teamTenantID] = Tenant{
+			ID:      teamTenantID,
+			Name:    "ADE 协作团队",
+			Slug:    "ade-team",
+			OwnerID: h.userA.ID,
+			Members: []TenantMember{
+				{UserID: h.userA.ID, Role: "owner", JoinedAt: nowRFC},
+				{UserID: h.userB.ID, Role: "member", JoinedAt: nowRFC},
+				{UserID: h.userC.ID, Role: "member", JoinedAt: nowRFC},
+			},
+			CreatedAt: nowRFC,
+			UpdatedAt: nowRFC,
+		}
+		state.UserActiveTenant[h.userA.ID] = teamTenantID
+		state.UserActiveTenant[h.userB.ID] = teamTenantID
+		state.UserActiveTenant[h.userC.ID] = teamTenantID
+		state.ProjectTenants["proj-retail"] = teamTenantID
+		state.ProjectTenants["proj-channel"] = teamTenantID
+		return nil
+	}))
 
 	h.proj = domain.Project{
 		ID:                  "proj-retail",

@@ -110,11 +110,13 @@ func TestWebuddyKBRetest5e39b888RevokeExpireReplaceAndReauthorize(t *testing.T) 
 		}
 		_ = defaultTenantStore.upsertMember(tid, u.ID, role)
 	}
-	defaultTenantStore.mu.Lock()
-	for _, u := range []domain.User{alice, bobReader, carolWriter} {
-		defaultTenantStore.state.UserActiveTenant[u.ID] = tid
-	}
-	defaultTenantStore.mu.Unlock()
+
+	checkADEError(t, defaultTenantStore.mutateTenantState(func(state *tenantStateSnapshot) error {
+		for _, u := range []domain.User{alice, bobReader, carolWriter} {
+			state.UserActiveTenant[u.ID] = tid
+		}
+		return nil
+	}))
 	_ = store.PutProject(domain.Project{
 		ID: "proj-p", Key: "EXP", Name: "导出项目", OwnerID: alice.ID, DefaultRepositoryID: "repo-p",
 		Members: []domain.ProjectMember{

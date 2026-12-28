@@ -1704,20 +1704,25 @@ func (h *workItemsHandlers) verifyCandidatePR(c *gin.Context) {
 		c.JSON(http.StatusConflict, gin.H{"ok": false, "error": verr.Error(), "status": status})
 		return
 	}
-	if stored == nil {
-		stored = &storedTakeoverSnapshot{
-			Manifest: domain.CandidateFreezeManifest{
-				CandidateID:     cand.ID,
-				TopicID:         wi.ID,
-				ProjectID:       wi.ProjectID,
-				TargetBranch:    registeredTarget,
-				FrozenCommitSHA: cand.CommitSHA,
-				FrozenTreeSHA:   cand.TreeSHA,
-			},
+	if _, err := defaultTakeoverStore.mutate(wi.ID, cand.ID, func(current *storedTakeoverSnapshot) error {
+		if current.Manifest.CandidateID == "" {
+			*current = storedTakeoverSnapshot{
+				Manifest: domain.CandidateFreezeManifest{
+					CandidateID:     cand.ID,
+					TopicID:         wi.ID,
+					ProjectID:       wi.ProjectID,
+					TargetBranch:    registeredTarget,
+					FrozenCommitSHA: cand.CommitSHA,
+					FrozenTreeSHA:   cand.TreeSHA,
+				},
+			}
 		}
+		current.PRStatus = &status
+		return nil
+	}); err != nil {
+		writeADEMutationError(c, err)
+		return
 	}
-	stored.PRStatus = &status
-	_ = defaultTakeoverStore.put(stored)
 	defaultEventHub.publish("candidate_changed", wi.ProjectID, cand.ID)
 	c.JSON(http.StatusOK, gin.H{"ok": true, "status": status})
 }

@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -19,12 +20,15 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"agentflow/internal/domain"
 	"agentflow/internal/engine"
 	"agentflow/internal/repo"
 	"agentflow/internal/runtime"
 	"agentflow/internal/tracker"
+
+	"github.com/gin-gonic/gin"
 )
 
 // TestPreviewCandidateProxy_WExamStrictSecurityAndCookieLessFlow verifies Section 4 against
@@ -403,8 +407,8 @@ func TestPreviewStaticNavigationAndWExamAutoSeed(t *testing.T) {
 	prefix := "/app-preview/_cand/cand-v1"
 
 	loginJS := `if (me) { location.assign(destination(me)); } else { window.location.replace(buildNext(user, '/')); }`
-	if got := rewriteJSRootNavStatic(loginJS, prefix); got != loginJS {
-		t.Fatalf("dynamic navigation changed: %s", got)
+	if got := rewriteJSRootNavStatic(loginJS, prefix); !strings.Contains(got, "(globalThis.__wbLoc||location).assign(destination(me))") || !strings.Contains(got, "(globalThis.__wbLoc||window.location).replace(buildNext(user, '/'))") {
+		t.Fatalf("dynamic navigation missing: %s", got)
 	}
 	// Static template literal still rewrites directly without double-wrapping.
 	tplJS := "location.replace(`/result?id=${id}`);"
@@ -770,7 +774,7 @@ func TestPreviewNativeRedirectSession_DeferScriptsDOMContentLoadedAndUserIsolati
 		"fetch('" + yimoBase + "/api/login'",
 		"fetch(`" + yimoBase + "/api/attempts/${attemptId}/submit`",
 		"x.open('PATCH', '" + yimoBase + "/api/draft')",
-		"location.assign(nextTarget)",
+		"(globalThis.__wbLoc||location).assign(nextTarget)",
 		"location.replace(`" + yimoBase + "/result?id=${attemptId}`)",
 	} {
 		if !strings.Contains(wJS.Body.String(), want) {
@@ -1520,14 +1524,16 @@ async function doLogin(data) {
 		if !strings.Contains(body, wantBtn) {
 			t.Fatalf("expected inline onclick attribute statically rewritten and NOT wrapped/truncated (%q), got:\n%s", wantBtn, body)
 		}
-		if !strings.Contains(body, "location.href = data.role === 'admin' ? '/admin.html' : '/';") ||
+		if !strings.Contains(body, "(globalThis.__wbLoc||location).href = data.role === 'admin' ? '/admin.html' : '/';") ||
 			strings.Contains(body, "window.__wbPrevRw?") || !strings.Contains(body, "window.__wbPrevRw = rw;") {
-			t.Fatalf("expected the original dynamic assignment and the runtime shim, got:\n%s", body)
+			t.Fatalf("expected the proxied dynamic assignment and the runtime shim, got:\n%s", body)
 		}
 	})
 
 	t.Run("non_global_property_rejection", func(t *testing.T) {
-		js := `obj.location = '/x'; foo.location.href = '/y'; mylocation = '/z';`
+		js := `obj.location = '/x'; foo.location.href = '/y'; mylocation = '/z'; foo.window.location.assign(dest); mylocation.href = url;
+ const location = '/a'; function f({ location = '/b' } = {}) {}
+ var location = url; let location = url; function g(location = url) {} const { a, location = url } = obj;`
 		got := rewriteJSRootNavStatic(js, prefix)
 		if got != js {
 			t.Fatalf("expected non-global property assignments untouched, got:\n%s", got)
@@ -1572,6 +1578,7 @@ func TestPreviewSubpathShim(t *testing.T) {
 	for _, tc := range []struct{ cid, prefix, sid, header string }{
 		{"cand", "/app-preview/_cand/cand", "test-session", "test-session"},
 		{"cand", "/app-preview/_s/test-session", "test-session", ""},
+		{"cand", "/_s/test-session", "test-session", ""},
 		{"", "/app-preview/project", "", ""},
 	} {
 		t.Run(tc.prefix, func(t *testing.T) {
@@ -1596,7 +1603,6 @@ global.window = {
     send() {}
   },
   history: { pushState: (s,t,u) => u, replaceState: (s,t,u) => u },
-  Location: { prototype: { assign(u) { return 'assign:' + u; }, replace(u) { return 'replace:' + u; } } },
   navigation: { addEventListener(k, f) { assert.equal(k, 'navigate'); events[k] = f; } }
 };
 const navCalls = [];
@@ -1630,8 +1636,9 @@ xhr.open('POST', '/data'); xhr.send();
 assert.equal(xhr.url, P + '/data'); assert.equal(xhr.header, expected);
 xhr.open('GET', 'https://other.test/'); xhr.send(); assert.equal(xhr.header, '');
 for (const fn of Object.values(window.history)) assert.equal(fn({}, '', '/route'), P + '/route');
-assert.equal(window.Location.prototype.assign('/admin.html'), 'assign:' + P + '/admin.html');
-assert.equal(window.Location.prototype.replace(origin + '/'), 'replace:' + origin + P + '/');
+window.__wbLoc.assign('/admin.html');
+window.__wbLoc.replace(origin + '/');
+assert.deepEqual(navCalls.splice(0), [['assign', P + '/admin.html'], ['replace', origin + P + '/']]);
 let prevented = 0;
 events.navigate({ canIntercept: true, navigationType: 'push', destination: { url: origin + '/admin.html' }, preventDefault() { prevented++; } });
 events.navigate({ canIntercept: true, navigationType: 'replace', destination: { url: origin + '/home' }, preventDefault() { prevented++; } });
@@ -1921,4 +1928,144 @@ func TestCandidatePreviewWildcardHost(t *testing.T) {
 		t.Fatal("user reset did not reach upstream")
 	}
 	request("GET", host, "/", "", ck, 401)
+}
+
+func TestPreviewSubpathDynamicNavigation(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node unavailable")
+	}
+	const prefix = "/_s/test-session"
+	const source = `location.assign(destination(me));
+ window.location.replace(buildNext(user, '/'));
+ location.href = data.role === 'admin' ? '/admin.html' : '/';
+ window.location = dynamicPath;
+ self.location.href = '/literal';
+ globalThis.location = next;`
+	const setup = `
+const assert=require('node:assert/strict');
+globalThis.window=globalThis.self=globalThis;
+window.navigation=undefined;
+globalThis.document={addEventListener(){}};
+const calls=[], me={}, user={}, data={role:'admin'}, dynamicPath='/dynamic', next='/next';
+const destination = who => { assert.equal(who,me); return '/me'; };
+const buildNext = (who,root) => {assert.equal(who,user);return root+'user';};
+const loc=window.location={origin:'https://preview.example'};
+Object.defineProperties(loc,{
+ assign:{configurable:false,writable:false,value(u){assert.equal(this,loc);calls.push(['assign',u]);}},
+ replace:{configurable:false,writable:false,value(u){assert.equal(this,loc);calls.push(['replace',u]);}},
+ href:{configurable:false,get(){return this.origin+'/'},set(u){assert.equal(this,loc);calls.push(['href',u]);}},
+ reload:{value(){assert.equal(this,loc);}}
+});
+`
+	const assertions = `
+window.__wbLoc.reload();
+assert.equal(window.__wbLoc.href,loc.origin+'/');
+const P=process.argv[1];
+assert.deepEqual(calls,[['assign',P+'/me'],['replace',P+'/user'],['href',P+'/admin.html'],['href',P+'/dynamic'],['href',P+'/literal'],['href',P+'/next']]);
+`
+	rewrite := func(ct, body string) string {
+		t.Helper()
+		resp := &http.Response{Header: http.Header{"Content-Type": {ct}}, Body: io.NopCloser(strings.NewReader(body))}
+		if err := rewritePreviewSubpathResponse(resp, "cand", prefix, "test-session"); err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		raw, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw)
+	}
+	js := rewrite("application/javascript", source)
+	const visible = `<p>location.href = '/body'; window.location = dynamicPath;</p><button onclick="location.href=dynamicPath">Go</button>`
+	html := rewrite("text/html", "<head></head>"+visible+`<script type="module">`+source+"</script>")
+	if !strings.Contains(html, visible) || !strings.Contains(html, `<script type="module">`+js+"</script>") {
+		t.Fatalf("incorrect script boundaries: %s", html)
+	}
+	shim := strings.TrimSuffix(strings.TrimPrefix(buildCandidatePreviewShim("cand", prefix, "test-session"), "<script>"), "</script>")
+	if out, err := exec.Command(node, "-e", setup+shim+"\n"+js+assertions, prefix).CombinedOutput(); err != nil {
+		t.Fatalf("%s\n%v: %s", js, err, out)
+	}
+}
+
+func TestCandidatePreviewWildcardHostCookieFreeIframe(t *testing.T) {
+	t.Setenv("WEBUDDY_PREVIEW_EXTERNAL_ORIGIN", "https://*.preview.example.com")
+	prev := defaultCandidatePreviewMgr
+	mgr := newCandidatePreviewManager()
+	defaultCandidatePreviewMgr = mgr
+	t.Cleanup(func() { defaultCandidatePreviewMgr = prev })
+	const cid = "frame"
+	for _, id := range []string{cid, "other"} {
+		inst := mgr.RegisterTestCandidateUpstream(id, "p", "", "http://127.0.0.1:8123", true, nil)
+		previewTestUpstream(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/start":
+				w.Header().Set("Content-Type", "text/html")
+				w.Header().Set("Set-Cookie", "upstream=private; Path=/")
+				_, _ = w.Write([]byte(`<head></head><script>fetch('/api')</script>`))
+			case "/api":
+				if r.Header.Get("Cookie") != "upstream=private" || r.URL.RawQuery != "k=1" {
+					t.Errorf("lost upstream session or query: %s %v", r.URL, r.Header)
+				}
+				_, _ = w.Write([]byte("ok"))
+			default:
+				t.Errorf("unexpected proxy path %q", r.URL.Path)
+			}
+		}).attach(inst)
+	}
+	router := gin.New()
+	router.Use((&webuddyEnvHandlers{}).candidatePreviewHost())
+	request := func(method, id, path, dest, origin string, want int) *httptest.ResponseRecorder {
+		t.Helper()
+		r := httptest.NewRequest(method, "https://"+candidatePreviewHostLabel(id)+".preview.example.com"+path, nil)
+		r.Header.Set("Sec-Fetch-Dest", dest)
+		if dest != "" {
+			r.Header.Set("Sec-Fetch-Site", "cross-site")
+		}
+		if origin != "" {
+			r.Header.Set("Origin", origin)
+		}
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, r)
+		if w.Code != want || len(w.Result().Cookies()) != 0 {
+			t.Fatalf("%s %s: %d %v %s", method, path, w.Code, w.Header(), w.Body)
+		}
+		return w
+	}
+	auth := func(dest, extra string) string {
+		t.Helper()
+		mgr.mu.Lock()
+		code := mgr.mintOneTimeAuthCodeLocked(7, "name", cid, "p", "", "/start")
+		mgr.mu.Unlock()
+		w := request("GET", cid, "/_auth?code="+code+extra, dest, "", 302)
+		loc := w.Header().Get("Location")
+		if !regexp.MustCompile(`^/_s/[A-Za-z0-9_-]+/start$`).MatchString(loc) {
+			t.Fatalf("unexpected iframe target %q", loc)
+		}
+		return strings.TrimSuffix(loc, "/start")
+	}
+	prefix := auth("iframe", "")
+	for _, method := range []string{"GET", "HEAD"} {
+		w := request(method, cid, prefix+"?q=1", "", "", 302)
+		if w.Header().Get("Location") != prefix+"/?q=1" || !strings.Contains(w.Header().Get("Content-Security-Policy"), "frame-ancestors") {
+			t.Fatalf("bad slash redirect: %v", w.Header())
+		}
+	}
+	page := request("GET", cid, prefix+"/start", "", "", 200)
+	if !strings.Contains(page.Body.String(), "fetch('"+prefix+"/api')") || !strings.Contains(page.Body.String(), "USE_HDR = false") {
+		t.Fatal(page.Body.String())
+	}
+	request("GET", "other", prefix+"/api?k=1", "", "", 401)
+	if w := request("GET", cid, prefix+"/api?k=1", "", "", 200); w.Body.String() != "ok" {
+		t.Fatal(w.Body.String())
+	}
+	request("POST", cid, prefix+"/_reset", "", "https://evil.example", 403)
+	request("POST", cid, prefix+"/_reset", "", "https://"+candidatePreviewHostLabel(cid)+".preview.example.com", 200)
+	request("GET", cid, prefix+"/start", "", "", 401)
+	expired := auth("", "&embed=1")
+	mgr.mu.Lock()
+	mgr.sessions[strings.TrimPrefix(expired, "/_s/")].ExpiresAt = time.Time{}
+	mgr.mu.Unlock()
+	request("GET", cid, expired+"/start", "", "", 401)
 }

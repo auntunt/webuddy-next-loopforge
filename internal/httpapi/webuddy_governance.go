@@ -10,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"net/http"
 	"os"
 	"os/exec"
@@ -88,22 +87,22 @@ func failClosedUserRBAC() UserRBACRecord {
 	}
 }
 
-func (g *governanceStore) resolvedBaseDirLocked() string {
-	if strings.TrimSpace(g.baseDir) == "" {
-		home, _ := os.UserHomeDir()
-		if home == "" {
-			home = os.TempDir()
-		}
-		g.baseDir = home
+func (g *governanceStore) resolvedBaseDir() string {
+	if strings.TrimSpace(g.baseDir) != "" {
+		return g.baseDir
 	}
-	return g.baseDir
+	home, _ := os.UserHomeDir()
+	if home == "" {
+		return os.TempDir()
+	}
+	return home
 }
 
 func (g *governanceStore) ensureLoadedLocked() {
-	if g.loaded {
+	if g.loaded && adePlatformStateRepo() == nil {
 		return
 	}
-	baseDir := g.resolvedBaseDirLocked()
+	baseDir := g.resolvedBaseDir()
 	p, policyErr := decodeADEPlatformState[*PlatformPolicy]("platform_policy", filepath.Join(baseDir, ".webuddy-platform-policy.json"))
 	if policyErr != nil {
 		g.policy = failClosedPlatformPolicy()
@@ -129,7 +128,7 @@ func (g *governanceStore) getPolicy() PlatformPolicy {
 	if adePlatformStateRepo() != nil {
 		g.mu.Lock()
 		defer g.mu.Unlock()
-		p, err := decodeADEPlatformState[*PlatformPolicy]("platform_policy", filepath.Join(g.resolvedBaseDirLocked(), ".webuddy-platform-policy.json"))
+		p, err := decodeADEPlatformState[*PlatformPolicy]("platform_policy", filepath.Join(g.resolvedBaseDir(), ".webuddy-platform-policy.json"))
 		if err != nil {
 			g.loadErr = err
 			g.loaded = false
@@ -155,34 +154,44 @@ func (g *governanceStore) getPolicy() PlatformPolicy {
 }
 
 func (g *governanceStore) savePolicy(p PlatformPolicy) error {
-	if p.DefaultUserRole != "member" && p.DefaultUserRole != "project_creator" && p.DefaultUserRole != "viewer" {
-		p.DefaultUserRole = "member"
-	}
+	_, err := g.updatePolicy(func(current *PlatformPolicy) { *current = p })
+	return err
+}
+
+func (g *governanceStore) updatePolicy(update func(*PlatformPolicy)) (PlatformPolicy, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.ensureLoadedLocked()
-	if g.loadErr != nil {
-		return g.loadErr
+	if adePlatformStateRepo() == nil {
+		g.ensureLoadedLocked()
+		if g.loadErr != nil {
+			return PlatformPolicy{}, g.loadErr
+		}
 	}
-	committed, bound, err := mutateADEPlatformState("platform_policy", func(_ PlatformPolicy, _ bool) (PlatformPolicy, error) {
-		return p, nil
+	current := &g.policy
+	path := filepath.Join(g.resolvedBaseDir(), ".webuddy-platform-policy.json")
+	err := mutateADEPlatformState("platform_policy", path, &current, func(value **PlatformPolicy) error {
+		if *value == nil {
+			*value = &PlatformPolicy{AllowLooseProjects: true, AllowArchiveUpload: true}
+		}
+		p := *value
+		update(p)
+		if p.DefaultUserRole != "member" && p.DefaultUserRole != "project_creator" && p.DefaultUserRole != "viewer" {
+			p.DefaultUserRole = "member"
+		}
+		return nil
 	})
 	if err != nil {
-		return err
+		return PlatformPolicy{}, err
 	}
-	if bound {
-		g.policy = committed
-		return nil
-	}
-	g.policy = p
-	return nil
+	g.policy = *current
+	return g.policy, nil
 }
 
 func (g *governanceStore) getUserRecord(userID int64) (UserRBACRecord, bool) {
 	if adePlatformStateRepo() != nil {
 		g.mu.Lock()
 		defer g.mu.Unlock()
-		users, err := decodeADEPlatformState[map[int64]UserRBACRecord]("user_rbac", filepath.Join(g.resolvedBaseDirLocked(), ".webuddy-user-rbac.json"))
+		users, err := decodeADEPlatformState[map[int64]UserRBACRecord]("user_rbac", filepath.Join(g.resolvedBaseDir(), ".webuddy-user-rbac.json"))
 		if err != nil {
 			g.loadErr = err
 			g.loaded = false
@@ -206,32 +215,27 @@ func (g *governanceStore) getUserRecord(userID int64) (UserRBACRecord, bool) {
 }
 
 func (g *governanceStore) setUserRecord(userID int64, rec UserRBACRecord) error {
+	return g.updateUserRecord(userID, func(cur *UserRBACRecord) { *cur = rec })
+}
+
+func (g *governanceStore) updateUserRecord(userID int64, update func(*UserRBACRecord)) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.ensureLoadedLocked()
-	if g.loadErr != nil {
-		return g.loadErr
+	if adePlatformStateRepo() == nil {
+		g.ensureLoadedLocked()
+		if g.loadErr != nil {
+			return g.loadErr
+		}
 	}
-	committed, bound, err := mutateADEPlatformState("user_rbac", func(existing map[int64]UserRBACRecord, _ bool) (map[int64]UserRBACRecord, error) {
-		next := make(map[int64]UserRBACRecord, len(existing)+1)
-		maps.Copy(next, existing)
-		next[userID] = rec
-		return next, nil
-	})
-	if err != nil {
-		return err
-	}
-	if bound {
-		g.users = committed
+	return mutateADEPlatformState("user_rbac", filepath.Join(g.resolvedBaseDir(), ".webuddy-user-rbac.json"), &g.users, func(users *map[int64]UserRBACRecord) error {
+		if *users == nil {
+			*users = make(map[int64]UserRBACRecord)
+		}
+		rec := (*users)[userID]
+		update(&rec)
+		(*users)[userID] = rec
 		return nil
-	}
-	snapshot := maps.Clone(g.users)
-	if snapshot == nil {
-		snapshot = make(map[int64]UserRBACRecord, 1)
-	}
-	snapshot[userID] = rec
-	g.users = snapshot
-	return nil
+	})
 }
 
 func writeAtomicJSON(path string, v any) error {
@@ -266,21 +270,23 @@ func (h *usersHandlers) platformPolicy(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "无效的策略配置"})
 		return
 	}
-	cur := defaultGovStore.getPolicy()
-	if input.AllowLooseProjects != nil {
-		cur.AllowLooseProjects = *input.AllowLooseProjects
-	}
-	if input.AllowArchiveUpload != nil {
-		cur.AllowArchiveUpload = *input.AllowArchiveUpload
-	}
-	if strings.TrimSpace(input.DefaultUserRole) != "" {
-		cur.DefaultUserRole = strings.TrimSpace(input.DefaultUserRole)
-	}
-	if u, ok := h.requestUser(c.Request, true); ok {
-		cur.UpdatedBy = u.LoginName
-	}
-	cur.UpdatedAt = time.Now().Format(time.RFC3339)
-	if err := defaultGovStore.savePolicy(cur); err != nil {
+	actor, _ := h.requestUser(c.Request, true)
+	cur, err := defaultGovStore.updatePolicy(func(cur *PlatformPolicy) {
+		if input.AllowLooseProjects != nil {
+			cur.AllowLooseProjects = *input.AllowLooseProjects
+		}
+		if input.AllowArchiveUpload != nil {
+			cur.AllowArchiveUpload = *input.AllowArchiveUpload
+		}
+		if strings.TrimSpace(input.DefaultUserRole) != "" {
+			cur.DefaultUserRole = strings.TrimSpace(input.DefaultUserRole)
+		}
+		if actor != nil {
+			cur.UpdatedBy = actor.LoginName
+		}
+		cur.UpdatedAt = time.Now().Format(time.RFC3339)
+	})
+	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
@@ -294,15 +300,15 @@ type rbacProjectEntry struct {
 }
 
 type rbacUserSummary struct {
-	UserID       int64              `json:"userId"`
-	LoginName    string             `json:"loginName"`
-	Admin        bool               `json:"admin"`
-	Password     bool               `json:"password"`
-	Role         string             `json:"role"` // admin | project_creator | member | viewer
-	Disabled     bool               `json:"disabled"`
-	Note         string             `json:"note,omitempty"`
-	Projects     []rbacProjectEntry `json:"projects"`
-	CreatedAt    *time.Time         `json:"createdAt,omitempty"`
+	UserID    int64              `json:"userId"`
+	LoginName string             `json:"loginName"`
+	Admin     bool               `json:"admin"`
+	Password  bool               `json:"password"`
+	Role      string             `json:"role"` // admin | project_creator | member | viewer
+	Disabled  bool               `json:"disabled"`
+	Note      string             `json:"note,omitempty"`
+	Projects  []rbacProjectEntry `json:"projects"`
+	CreatedAt *time.Time         `json:"createdAt,omitempty"`
 }
 
 func (h *usersHandlers) platformRBACUsers(c *gin.Context) {
@@ -414,11 +420,9 @@ func (h *usersHandlers) updatePlatformRBACUser(c *gin.Context) {
 		return
 	}
 
-	rec, _ := defaultGovStore.getUserRecord(targetID)
 	if input.Role != "" {
 		switch input.Role {
 		case "admin", "project_creator", "member", "viewer":
-			rec.Role = input.Role
 		default:
 			c.JSON(http.StatusBadRequest, gin.H{"error": "不支持的角色类型: " + input.Role})
 			return
@@ -434,17 +438,25 @@ func (h *usersHandlers) updatePlatformRBACUser(c *gin.Context) {
 			_ = h.removePlatformAdminLogin(acc.LoginName)
 		}
 	}
-	if input.Disabled != nil {
-		rec.Disabled = *input.Disabled
-	}
-	if input.Note != nil {
-		rec.Note = strings.TrimSpace(*input.Note)
-	}
-	if actor != nil {
-		rec.UpdatedBy = actor.LoginName
-	}
-	rec.UpdatedAt = time.Now().Format(time.RFC3339)
-	if err := defaultGovStore.setUserRecord(targetID, rec); err != nil {
+	var rec UserRBACRecord
+	err = defaultGovStore.updateUserRecord(targetID, func(current *UserRBACRecord) {
+		rec = *current
+		if input.Role != "" {
+			rec.Role = input.Role
+		}
+		if input.Disabled != nil {
+			rec.Disabled = *input.Disabled
+		}
+		if input.Note != nil {
+			rec.Note = strings.TrimSpace(*input.Note)
+		}
+		if actor != nil {
+			rec.UpdatedBy = actor.LoginName
+		}
+		rec.UpdatedAt = time.Now().Format(time.RFC3339)
+		*current = rec
+	})
+	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}

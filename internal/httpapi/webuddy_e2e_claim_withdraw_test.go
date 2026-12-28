@@ -106,31 +106,32 @@ func TestWebuddyE2EClaimWithdrawFullPlan(t *testing.T) {
 
 	// Set tenant roles in DefaultTenantID: admin=owner, alice & bob = member, carol = viewer
 	defaultTenantStore.ensureUserInDefaultTenant(adminID, true)
-	defaultTenantStore.mu.Lock()
-	if tn, ok := defaultTenantStore.state.Tenants[DefaultTenantID]; ok {
-		ensureMember := func(uid int64, role string) {
-			for j := range tn.Members {
-				if tn.Members[j].UserID == uid {
-					tn.Members[j].Role = role
-					return
+
+	checkADEError(t, defaultTenantStore.mutateTenantState(func(state *tenantStateSnapshot) error {
+		if tn, ok := state.Tenants[DefaultTenantID]; ok {
+			ensureMember := func(uid int64, role string) {
+				for j := range tn.Members {
+					if tn.Members[j].UserID == uid {
+						tn.Members[j].Role = role
+						return
+					}
 				}
+				tn.Members = append(tn.Members, TenantMember{UserID: uid, Role: role, JoinedAt: time.Now().UTC().Format(time.RFC3339)})
 			}
-			tn.Members = append(tn.Members, TenantMember{UserID: uid, Role: role, JoinedAt: time.Now().UTC().Format(time.RFC3339)})
+			ensureMember(aliceID, "member")
+			ensureMember(bobID, "member")
+			ensureMember(carolID, "viewer")
+			state.Tenants[DefaultTenantID] = tn
 		}
-		ensureMember(aliceID, "member")
-		ensureMember(bobID, "member")
-		ensureMember(carolID, "viewer")
-		defaultTenantStore.state.Tenants[DefaultTenantID] = tn
-	}
-	if defaultTenantStore.state.UserActiveTenant == nil {
-		defaultTenantStore.state.UserActiveTenant = map[int64]string{}
-	}
-	defaultTenantStore.state.UserActiveTenant[adminID] = DefaultTenantID
-	defaultTenantStore.state.UserActiveTenant[aliceID] = DefaultTenantID
-	defaultTenantStore.state.UserActiveTenant[bobID] = DefaultTenantID
-	defaultTenantStore.state.UserActiveTenant[carolID] = DefaultTenantID
-	_ = defaultTenantStore.saveLocked()
-	defaultTenantStore.mu.Unlock()
+		if state.UserActiveTenant == nil {
+			state.UserActiveTenant = map[int64]string{}
+		}
+		state.UserActiveTenant[adminID] = DefaultTenantID
+		state.UserActiveTenant[aliceID] = DefaultTenantID
+		state.UserActiveTenant[bobID] = DefaultTenantID
+		state.UserActiveTenant[carolID] = DefaultTenantID
+		return nil
+	}))
 
 	// E3 & E4: Create real git repo with exact claims.go C0 -> C1 (feature/claim-withdraw) -> C2
 	repoDir := t.TempDir()
@@ -501,7 +502,9 @@ func main() {
 			"title":     "报销单撤回需求 V1",
 			"content":   "- 撤回接口必须鉴权，需要登录，禁止匿名访问。\n- 只有提交人本人可以撤回。\n- 只有「已提交待审批」状态可以撤回。\n- 每次撤回必须写操作日志（含操作人与时间）。",
 		}, ckAlice, "")
-		var c5Out struct{ Item SharedKnowledgeItem `json:"item"` }
+		var c5Out struct {
+			Item SharedKnowledgeItem `json:"item"`
+		}
 		_ = json.Unmarshal(rC5.Body.Bytes(), &c5Out)
 		if c5Out.Item.VerifiedByHuman || len(c5Out.Item.History) < 1 {
 			t.Fatalf("C5 expected reset to unconfirmed + history>=1, got verified=%v hist=%d", c5Out.Item.VerifiedByHuman, len(c5Out.Item.History))
@@ -860,7 +863,9 @@ func main() {
 		rMan := doJSON(http.MethodPost, "/api/codereview/reviews", map[string]any{
 			"projectId": "proj-claims", "title": "plain diff", "diff": "diff --git a/x.go b/x.go\n+var x = 1\n", "manualEntry": true,
 		}, ckAlice, "")
-		var manRec struct{ ID string `json:"id"` }
+		var manRec struct {
+			ID string `json:"id"`
+		}
 		_ = json.Unmarshal(rMan.Body.Bytes(), &manRec)
 		rH3 := doJSON(http.MethodPost, "/api/codereview/reviews/"+manRec.ID+"/deliver-pr", map[string]any{}, ckBob, "")
 		if rH3.Code != http.StatusConflict {

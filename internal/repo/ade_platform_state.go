@@ -61,12 +61,32 @@ func validatePlatformNamespace(namespace string) error {
 
 var errInvalidPlatformJSON = errors.New("invalid ADE platform state JSON")
 
+// WithTx keeps platform access checks on the connection held by the caller.
+func (r *PlatformStateRepo) WithTx(tx *gorm.DB) *PlatformStateRepo {
+	return &PlatformStateRepo{deps: &deps{DB: tx}}
+}
+
 func (r *PlatformStateRepo) Load(namespace string) ([]byte, bool, error) {
 	if err := validatePlatformNamespace(namespace); err != nil {
 		return nil, false, err
 	}
 	var row adePlatformStateRow
 	err := r.DB.First(&row, "namespace = ?", namespace).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	return []byte(row.Payload), true, nil
+}
+
+// TakeoverManifestForCandidate also covers long, hashed namespace keys.
+func (r *PlatformStateRepo) TakeoverManifestForCandidate(candidateID string) ([]byte, bool, error) {
+	var row adePlatformStateRow
+	err := r.DB.Where("namespace LIKE ? ESCAPE '!'", "takeover!_manifest:%").
+		Where(r.sqlJSONText("$.manifest.candidateId")+" = ?", "$.manifest.candidateId", candidateID).
+		Order("updated_at DESC").Take(&row).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, false, nil
 	}

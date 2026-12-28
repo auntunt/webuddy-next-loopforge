@@ -6,7 +6,6 @@ import (
 	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -129,36 +128,101 @@ func (s *takeoverSnapshotStore) get(topicID, candidateID string) (*storedTakeove
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.ensureCacheLocked()
-	if rec := s.records[key]; rec != nil {
+	if rec := s.records[key]; s.loadedRepo == nil && rec != nil {
 		return cloneTakeoverSnapshot(rec), true
 	}
 	metaPath := filepath.Join(s.rootDirLocked(), safeTakeoverFilename(topicID), safeTakeoverFilename(candidateID), "manifest.json")
-	raw, found, err := loadADEPlatformStateJSON(takeoverNamespace(key), metaPath)
-	if err != nil || !found {
+	loaded, err := decodeADEPlatformState[*storedTakeoverSnapshot](takeoverNamespace(key), metaPath)
+	if err != nil || loaded == nil {
+		delete(s.records, key)
 		return nil, false
 	}
-	var loaded storedTakeoverSnapshot
-	if err := json.Unmarshal(raw, &loaded); err != nil {
-		return nil, false
+	s.records[key] = loaded
+	return cloneTakeoverSnapshot(loaded), true
+}
+
+func (s *takeoverSnapshotStore) mutate(topicID, candidateID string, fn func(*storedTakeoverSnapshot) error) (time.Time, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ensureCacheLocked()
+	key := takeoverRecordKey(topicID, candidateID)
+	path := filepath.Join(s.rootDirLocked(), safeTakeoverFilename(topicID), safeTakeoverFilename(candidateID), "manifest.json")
+	var snapshot storedTakeoverSnapshot
+	if s.loadedRepo == nil {
+		if cached := s.records[key]; cached != nil {
+			snapshot = *cloneTakeoverSnapshot(cached)
+		} else {
+			var err error
+			snapshot, err = legacySnapshot[storedTakeoverSnapshot](takeoverNamespace(key), path)
+			if err != nil {
+				return time.Time{}, err
+			}
+		}
 	}
-	s.records[key] = &loaded
-	return cloneTakeoverSnapshot(&loaded), true
+	err := mutateADEPlatformState(takeoverNamespace(key), path, &snapshot, func(current *storedTakeoverSnapshot) error {
+		if err := fn(current); err != nil {
+			return err
+		}
+		current.UpdatedAt = time.Now().UTC()
+		return nil
+	})
+	if err != nil {
+		return time.Time{}, err
+	}
+	s.records[key] = cloneTakeoverSnapshot(&snapshot)
+	return snapshot.UpdatedAt, nil
 }
 
 func (s *takeoverSnapshotStore) put(rec *storedTakeoverSnapshot) error {
 	if rec == nil {
 		return errors.New("nil snapshot record")
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.ensureCacheLocked()
-	key := takeoverRecordKey(rec.Manifest.TopicID, rec.Manifest.CandidateID)
-	rec.UpdatedAt = time.Now().UTC()
-	if err := saveADEPlatformStateJSON(takeoverNamespace(key), rec); err != nil {
-		return err
+	updated, err := s.mutate(rec.Manifest.TopicID, rec.Manifest.CandidateID, func(current *storedTakeoverSnapshot) error {
+		if !current.UpdatedAt.IsZero() && !current.UpdatedAt.Equal(rec.UpdatedAt) {
+			return errors.New("takeover snapshot changed")
+		}
+		*current = *cloneTakeoverSnapshot(rec)
+		return nil
+	})
+	if err == nil {
+		rec.UpdatedAt = updated
 	}
-	s.records[key] = cloneTakeoverSnapshot(rec)
-	return nil
+	return err
+}
+
+// Preview requests may know only the candidate ID. Consult SQL even when
+// this process has never handled the corresponding topic.
+func (s *takeoverSnapshotStore) projectForCandidate(cid string) string {
+	if ps := adePlatformStateRepo(); ps != nil {
+		raw, found, err := ps.TakeoverManifestForCandidate(cid)
+		if err != nil {
+			return ""
+		}
+		if found {
+			rec, err := decodeADESnapshot[storedTakeoverSnapshot]("takeover_manifest", raw)
+			if err != nil || strings.TrimSpace(rec.Manifest.CandidateID) != cid {
+				return ""
+			}
+			return strings.TrimSpace(rec.Manifest.ProjectID)
+		}
+	}
+	// A cached topic can also identify an unimported legacy file. Re-read it
+	// through get so a stale cached manifest never supplies authorization.
+	s.mu.RLock()
+	var topic string
+	for _, rec := range s.records {
+		if rec != nil && strings.TrimSpace(rec.Manifest.CandidateID) == cid {
+			topic = rec.Manifest.TopicID
+			break
+		}
+	}
+	s.mu.RUnlock()
+	if topic != "" {
+		if rec, ok := s.get(topic, cid); ok {
+			return strings.TrimSpace(rec.Manifest.ProjectID)
+		}
+	}
+	return ""
 }
 
 func validateBusinessArchiveTarGz(raw []byte) error {

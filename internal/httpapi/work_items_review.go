@@ -102,10 +102,10 @@ func (h *workItemsHandlers) checkHumanSignerEligible(wi domain.WorkItem, cand do
 }
 
 func (h *workItemsHandlers) evaluateWorkItemFormalReview(wi domain.WorkItem, cand *domain.Candidate, persistInvalidation bool) *domain.FormalReviewSummary {
-	return h.evaluateWorkItemFormalReviewInRepo(h.repo.WorkItemsRepo, wi, cand, persistInvalidation)
+	return h.evaluateWorkItemFormalReviewInRepo(h.repo.WorkItemsRepo, nil, wi, cand, persistInvalidation)
 }
 
-func (h *workItemsHandlers) evaluateWorkItemFormalReviewInRepo(wiRepo *repo.WorkItemsRepo, wi domain.WorkItem, cand *domain.Candidate, persistInvalidation bool) *domain.FormalReviewSummary {
+func (h *workItemsHandlers) evaluateWorkItemFormalReviewInRepo(wiRepo *repo.WorkItemsRepo, txState *repo.PlatformStateRepo, wi domain.WorkItem, cand *domain.Candidate, persistInvalidation bool) *domain.FormalReviewSummary {
 	required := wi.Policy.RequireHumanReview || wi.ReviewerUserID > 0
 	summary := &domain.FormalReviewSummary{
 		Required:       required,
@@ -174,7 +174,7 @@ func (h *workItemsHandlers) evaluateWorkItemFormalReviewInRepo(wiRepo *repo.Work
 	}
 	if authRequired() && rev.ReviewerUserID > 0 {
 		proj, pFound := wiRepo.ProjectByID(wi.ProjectID)
-		if !h.projectMemberReadsWithProject(proj, pFound, rev.ReviewerUserID) {
+		if !h.projectMemberReadsWithProject(proj, pFound, rev.ReviewerUserID, txState) {
 			return invalidate("原复核人已无当前项目权限，旧复核结论已失效")
 		}
 	}
@@ -710,7 +710,7 @@ func (h *workItemsHandlers) recordSignoff(c *gin.Context) {
 				return nil
 			}
 			txRepo := h.repo.WorkItemsRepo.WithTx(tx)
-			revSummary := h.evaluateWorkItemFormalReviewInRepo(txRepo, freshWI, &freshCand, true)
+			revSummary := h.evaluateWorkItemFormalReviewInRepo(txRepo, h.repo.PlatformState.WithTx(tx), freshWI, &freshCand, true)
 			if revSummary.Status == "invalidated" {
 				gateErrCode = "review_invalidated"
 				return errors.New(nonEmptyStr(revSummary.InvalidReason, "复核结论已失效，请重新复核后再签收"))

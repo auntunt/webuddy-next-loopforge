@@ -66,21 +66,21 @@ type mcpAuditEntry struct {
 }
 
 type tokenScopePolicy struct {
-	ProjectIDs []string `json:"projectIds,omitempty"`
-	Scopes     []string `json:"scopes,omitempty"`
+	unavailable bool
+	ProjectIDs  []string `json:"projectIds,omitempty"`
+	Scopes      []string `json:"scopes,omitempty"`
 }
 
 type sharedContextStore struct {
-	mu                sync.RWMutex
-	path              string
-	loaded            bool
-	loadedPath        string
-	loadedRepo        *repo.PlatformStateRepo
-	loadErr           error
-	auditFlushPending bool
-	entries           map[string]sharedContextEntry // key: projectID + "|" + key
-	audits            []mcpAuditEntry
-	tokenPolicies     map[string]tokenScopePolicy // key: tokenID
+	mu            sync.RWMutex
+	path          string
+	loaded        bool
+	loadedPath    string
+	loadedRepo    *repo.PlatformStateRepo
+	loadErr       error
+	entries       map[string]sharedContextEntry // key: projectID + "|" + key
+	audits        []mcpAuditEntry
+	tokenPolicies map[string]tokenScopePolicy // key: tokenID
 }
 
 var defaultMCPv2Store = &sharedContextStore{
@@ -109,58 +109,27 @@ func (s *sharedContextStore) resetLocked() {
 	s.loaded = false
 	s.loadedPath = ""
 	s.loadedRepo = nil
-	s.auditFlushPending = false
 	s.entries = map[string]sharedContextEntry{}
 	s.audits = nil
 	s.tokenPolicies = map[string]tokenScopePolicy{}
 	s.loadErr = nil
 }
 
+type mcpV2Snapshot struct {
+	Entries       map[string]sharedContextEntry `json:"entries"`
+	Audits        []mcpAuditEntry               `json:"audits"`
+	TokenPolicies map[string]tokenScopePolicy   `json:"tokenPolicies"`
+}
+
 func (s *sharedContextStore) ensureLoadedLocked() {
 	p, ps := s.resolvePath(), adePlatformStateRepo()
-	if s.loaded && s.loadedPath == p && s.loadedRepo == ps {
+	if ps == nil && s.loaded && s.loadedPath == p && s.loadedRepo == nil {
 		return
 	}
-	s.resetLocked()
+	snapshot, err := decodeADEPlatformState[mcpV2Snapshot]("mcp_v2", p)
 	s.loadedPath, s.loadedRepo = p, ps
-
-	raw, found, err := loadADEPlatformStateJSON("mcp_v2", p)
-	// The old home file is a read-only fallback. An explicit override
-	// must never pick up another user's token policies.
-	if err == nil && !found && strings.TrimSpace(os.Getenv("AGENTFLOW_MCP_V2_STORE")) == "" {
-		if home, homeErr := os.UserHomeDir(); homeErr == nil && home != "" {
-			if legacy := filepath.Join(home, ".webuddy-mcp-v2.json"); legacy != p {
-				raw, found, err = loadADEPlatformStateJSON("mcp_v2", legacy)
-			}
-		}
-	}
-	if err != nil {
-		s.loadErr = err
-		s.loaded = false
-		return
-	}
-	if !found {
-		s.loaded = true
-		return
-	}
-	var disk struct {
-		Entries       map[string]sharedContextEntry `json:"entries"`
-		Audits        []mcpAuditEntry               `json:"audits"`
-		TokenPolicies map[string]tokenScopePolicy   `json:"tokenPolicies"`
-	}
-	if err := json.Unmarshal(raw, &disk); err != nil {
-		s.loadErr = fmt.Errorf("mcp v2 store corrupt: %w", err)
-		s.loaded = false
-		return
-	}
-	if disk.Entries != nil {
-		s.entries = disk.Entries
-	}
-	s.audits = disk.Audits
-	if disk.TokenPolicies != nil {
-		s.tokenPolicies = disk.TokenPolicies
-	}
-	s.loaded = true
+	s.loadErr, s.loaded = err, err == nil
+	s.entries, s.audits, s.tokenPolicies = snapshot.Entries, snapshot.Audits, snapshot.TokenPolicies
 }
 
 func (s *sharedContextStore) policyLoadError() error {
@@ -170,21 +139,33 @@ func (s *sharedContextStore) policyLoadError() error {
 	return s.loadErr
 }
 
-func (s *sharedContextStore) saveLocked() error {
-	s.auditFlushPending = false
-	if s.loadErr != nil {
-		return s.loadErr
+func (s *sharedContextStore) mutate(fn func(*mcpV2Snapshot) error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if adePlatformStateRepo() == nil {
+		s.ensureLoadedLocked()
+		if s.loadErr != nil {
+			return s.loadErr
+		}
 	}
-	if len(s.audits) > 500 {
-		s.audits = s.audits[len(s.audits)-500:]
-	}
-	err := saveADEPlatformStateJSON("mcp_v2", map[string]any{
-		"entries":       s.entries,
-		"audits":        s.audits,
-		"tokenPolicies": s.tokenPolicies,
+	snapshot := mcpV2Snapshot{Entries: s.entries, Audits: s.audits, TokenPolicies: s.tokenPolicies}
+	err := mutateADEPlatformState("mcp_v2", s.resolvePath(), &snapshot, func(data *mcpV2Snapshot) error {
+		if data.Entries == nil {
+			data.Entries = make(map[string]sharedContextEntry)
+		}
+		if data.TokenPolicies == nil {
+			data.TokenPolicies = make(map[string]tokenScopePolicy)
+		}
+		if err := fn(data); err != nil {
+			return err
+		}
+		if len(data.Audits) > 500 {
+			data.Audits = data.Audits[len(data.Audits)-500:]
+		}
+		return nil
 	})
-	if err != nil {
-		s.loaded = false
+	if err == nil {
+		s.entries, s.audits, s.tokenPolicies = snapshot.Entries, snapshot.Audits, snapshot.TokenPolicies
 	}
 	return err
 }
@@ -227,22 +208,19 @@ func normalizeStringSlice(in []string) []string {
 }
 
 func (s *sharedContextStore) setTokenPolicy(tokenID string, projectIDs, scopes []string) (tokenScopePolicy, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.ensureLoadedLocked()
-	if s.loadErr != nil {
-		return tokenScopePolicy{}, s.loadErr
-	}
 	pol := tokenScopePolicy{
 		ProjectIDs: normalizeStringSlice(projectIDs),
 		Scopes:     normalizeStringSlice(scopes),
 	}
-	if len(pol.ProjectIDs) == 0 && len(pol.Scopes) == 0 {
-		delete(s.tokenPolicies, tokenID)
-	} else {
-		s.tokenPolicies[tokenID] = pol
-	}
-	if err := s.saveLocked(); err != nil {
+	err := s.mutate(func(data *mcpV2Snapshot) error {
+		if len(pol.ProjectIDs) == 0 && len(pol.Scopes) == 0 {
+			delete(data.TokenPolicies, tokenID)
+		} else {
+			data.TokenPolicies[tokenID] = pol
+		}
+		return nil
+	})
+	if err != nil {
 		return tokenScopePolicy{}, err
 	}
 	return pol, nil
@@ -255,6 +233,9 @@ func (s *sharedContextStore) getTokenPolicy(tokenID string) tokenScopePolicy {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.ensureLoadedLocked()
+	if s.loadErr != nil {
+		return tokenScopePolicy{unavailable: true}
+	}
 	return s.tokenPolicies[tokenID]
 }
 
@@ -262,11 +243,7 @@ func (s *sharedContextStore) deleteTokenPolicy(tokenID string) {
 	if strings.TrimSpace(tokenID) == "" {
 		return
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.ensureLoadedLocked()
-	delete(s.tokenPolicies, tokenID)
-	s.saveLocked()
+	_, _ = s.setTokenPolicy(tokenID, nil, nil)
 }
 
 func (s *sharedContextStore) listAuditsFiltered(limit int, allow func(mcpAuditEntry) bool) []mcpAuditEntry {
@@ -315,6 +292,9 @@ func requiredScopeForMCPv2Tool(tool string) (primary string, aliases []string) {
 }
 
 func (p tokenScopePolicy) allowsTool(tool string) (bool, string) {
+	if p.unavailable {
+		return false, "Token 权限策略不可用"
+	}
 	if len(p.Scopes) == 0 {
 		return true, ""
 	}
@@ -332,6 +312,9 @@ func (p tokenScopePolicy) allowsTool(tool string) (bool, string) {
 }
 
 func (p tokenScopePolicy) allowsProject(projectID string) (bool, string) {
+	if p.unavailable {
+		return false, "Token 权限策略不可用"
+	}
 	if len(p.ProjectIDs) == 0 || strings.TrimSpace(projectID) == "" {
 		return true, ""
 	}
@@ -344,67 +327,41 @@ func (p tokenScopePolicy) allowsProject(projectID string) (bool, string) {
 }
 
 func (s *sharedContextStore) recordAudit(e mcpAuditEntry) {
-	s.mu.Lock()
-	s.ensureLoadedLocked()
-	s.audits = append(s.audits, e)
-	if len(s.audits) > 500 {
-		s.audits = s.audits[len(s.audits)-500:]
-	}
-	// Coalesce read-only calls without flushing a stale cache after a rebind.
-	targetPath, targetRepo := s.loadedPath, s.loadedRepo
-	needTimer := targetRepo != nil && !s.auditFlushPending && s.loadErr == nil
-	if needTimer {
-		s.auditFlushPending = true
-	}
-	s.mu.Unlock()
-	if needTimer {
-		time.AfterFunc(2*time.Second, func() {
-			s.mu.Lock()
-			if s.auditFlushPending && s.loadedPath == targetPath && s.loadedRepo == targetRepo &&
-				s.resolvePath() == targetPath && adePlatformStateRepo() == targetRepo {
-				_ = s.saveLocked()
-			}
-			s.mu.Unlock()
-		})
-	}
+	_ = s.mutate(func(data *mcpV2Snapshot) error {
+		data.Audits = append(data.Audits, e)
+		return nil
+	})
 }
 
 func (s *sharedContextStore) saveContext(projectID, key, content string, tags []string, expectedRev int, actor, client string) (sharedContextEntry, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.ensureLoadedLocked()
-
-	composite := projectID + "|" + key
-	cur, exists := s.entries[composite]
-	if expectedRev > 0 && cur.Revision != expectedRev {
-		return cur, fmt.Errorf("CONTEXT_CONFLICT: 当前版本为 rev %d（期望 rev %d），请先调用 context_get 获取最新版本后再合并更新", cur.Revision, expectedRev)
-	}
-	nextRev := 1
-	if exists {
-		nextRev = cur.Revision + 1
-	}
-	sum := sha256.Sum256([]byte(content))
-	entry := sharedContextEntry{
-		ProjectID: projectID,
-		Key:       key,
-		Revision:  nextRev,
-		Digest:    hex.EncodeToString(sum[:])[:16],
-		Content:   content,
-		Tags:      tags,
-		UpdatedBy: actor,
-		Client:    client,
-		UpdatedAt: time.Now().UTC(),
-	}
-	s.entries[composite] = entry
-	if err := s.saveLocked(); err != nil {
-		if exists {
-			s.entries[composite] = cur
-		} else {
-			delete(s.entries, composite)
+	var entry sharedContextEntry
+	err := s.mutate(func(data *mcpV2Snapshot) error {
+		composite := projectID + "|" + key
+		cur, exists := data.Entries[composite]
+		if expectedRev > 0 && cur.Revision != expectedRev {
+			entry = cur
+			return fmt.Errorf("CONTEXT_CONFLICT: 当前版本为 rev %d（期望 rev %d），请先调用 context_get 获取最新版本后再合并更新", cur.Revision, expectedRev)
 		}
-		return sharedContextEntry{}, err
-	}
-	return entry, nil
+		nextRev := 1
+		if exists {
+			nextRev = cur.Revision + 1
+		}
+		sum := sha256.Sum256([]byte(content))
+		entry = sharedContextEntry{
+			ProjectID: projectID,
+			Key:       key,
+			Revision:  nextRev,
+			Digest:    hex.EncodeToString(sum[:])[:16],
+			Content:   content,
+			Tags:      tags,
+			UpdatedBy: actor,
+			Client:    client,
+			UpdatedAt: time.Now().UTC(),
+		}
+		data.Entries[composite] = entry
+		return nil
+	})
+	return entry, err
 }
 
 func (s *sharedContextStore) getContext(projectID, key, query string) ([]sharedContextEntry, bool) {
@@ -865,13 +822,13 @@ func (h *webuddyMCPv2Handlers) resolveAuthorizedTarget(r *http.Request, args map
 
 // StructuredFindingBrief enriches review findings with exact IDE jump URIs and line numbers.
 type StructuredFindingBrief struct {
-	ID         string `json:"id"`
-	Severity   string `json:"severity"` // blocking | advisory
-	File       string `json:"file,omitempty"`
-	Line       int    `json:"line,omitempty"`
-	Detail     string `json:"detail"`
-	CursorURI  string `json:"cursorUri,omitempty"`
-	VSCodeURI  string `json:"vscodeUri,omitempty"`
+	ID        string `json:"id"`
+	Severity  string `json:"severity"` // blocking | advisory
+	File      string `json:"file,omitempty"`
+	Line      int    `json:"line,omitempty"`
+	Detail    string `json:"detail"`
+	CursorURI string `json:"cursorUri,omitempty"`
+	VSCodeURI string `json:"vscodeUri,omitempty"`
 }
 
 var findingFileLineRE = regexp.MustCompile(`([A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,8}):(\d+)`)
@@ -1582,7 +1539,12 @@ func (h *webuddyMCPv2Handlers) dispatchTool(
 			"verdict":        detail.Review.Verdict,
 			"complete":       detail.Review.Complete,
 			"stale":          eval.Stale,
-			"staleReason":    func() string { if eval.Stale { return eval.Reason }; return "" }(),
+			"staleReason": func() string {
+				if eval.Stale {
+					return eval.Reason
+				}
+				return ""
+			}(),
 			"gate": map[string]any{
 				"passed":                   eval.GatePassed,
 				"reason":                   eval.Reason,
@@ -1666,16 +1628,16 @@ func (h *webuddyMCPv2Handlers) dispatchTool(
 		return map[string]any{
 			"ok":           true,
 			"testedTarget": chosen.BaseURL,
-			"runId":      run.ID,
-			"caseId":     run.CaseID,
-			"caseTitle":  run.CaseTitle,
-			"status":     run.Status,
-			"engine":     run.EngineUsed,
-			"durationMs": run.DurationMs,
-			"tokensUsed": run.TokensUsed,
-			"reviewId":   run.ReviewID,
-			"commitSha":  run.CommitSHA,
-			"steps":      run.StepResults,
+			"runId":        run.ID,
+			"caseId":       run.CaseID,
+			"caseTitle":    run.CaseTitle,
+			"status":       run.Status,
+			"engine":       run.EngineUsed,
+			"durationMs":   run.DurationMs,
+			"tokensUsed":   run.TokensUsed,
+			"reviewId":     run.ReviewID,
+			"commitSha":    run.CommitSHA,
+			"steps":        run.StepResults,
 		}, tgt.ProjectID, run.ID, nil
 
 	case "issue_create":

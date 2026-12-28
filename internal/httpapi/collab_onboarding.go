@@ -895,28 +895,30 @@ func (h *collabOnboardingHandlers) resolveExchangeUser(rec *onboardingInviteReco
 var onboardingProjectMemberMu sync.Mutex
 
 func (h *collabOnboardingHandlers) applyInviteMemberships(user domain.User, rec onboardingInviteRecord) error {
-	defaultTenantStore.ensureLoaded()
 	tid := strings.TrimSpace(rec.TenantID)
 	if tid == "" {
 		tid = DefaultTenantID
 	}
 	nowStr := h.store.now().Format(time.RFC3339)
 
-	defaultTenantStore.mu.Lock()
-	if t, ok := defaultTenantStore.state.Tenants[tid]; ok {
-		if _, already := tenantMemberRole(t, user.ID); !already {
-			t.Members = append(t.Members, TenantMember{
-				UserID:   user.ID,
-				Role:     normalizeTenantRole(rec.Role),
-				JoinedAt: nowStr,
-			})
-			t.UpdatedAt = nowStr
-			defaultTenantStore.state.Tenants[tid] = t
+	if err := defaultTenantStore.mutateTenantState(func(state *tenantStateSnapshot) error {
+		if t, ok := state.Tenants[tid]; ok {
+			if _, already := tenantMemberRole(t, user.ID); !already {
+				t.Members = append(t.Members, TenantMember{
+					UserID:   user.ID,
+					Role:     normalizeTenantRole(rec.Role),
+					JoinedAt: nowStr,
+				})
+				t.UpdatedAt = nowStr
+				state.Tenants[tid] = t
+			}
+			state.UserActiveTenant[user.ID] = tid
+			return nil
 		}
-		defaultTenantStore.state.UserActiveTenant[user.ID] = tid
-		_ = defaultTenantStore.saveLocked()
+		return fmt.Errorf("租户 %q 不存在", tid)
+	}); err != nil {
+		return err
 	}
-	defaultTenantStore.mu.Unlock()
 
 	if len(rec.ProjectIDs) > 0 && h.repo != nil {
 		projRole := normalizeTenantRole(rec.Role)

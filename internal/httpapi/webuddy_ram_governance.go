@@ -143,40 +143,47 @@ type ramGovernanceStore struct {
 
 var defaultGovernanceStore = &ramGovernanceStore{}
 
+func (s *ramGovernanceStore) legacyPath() string {
+	if s.path != "" {
+		return s.path
+	}
+	dir := strings.TrimSpace(os.Getenv("WEBUDDY_DATA_DIR"))
+	if dir == "" {
+		return legacyHomePath("", "webuddy-governance.json")
+	}
+	return filepath.Join(dir, "webuddy-governance.json")
+}
+
 func (s *ramGovernanceStore) ensureLoadedLocked() {
-	if s.loaded.Load() {
+	if adePlatformStateRepo() == nil && s.loaded.Load() {
 		return
 	}
-	if s.path == "" {
-		dir := strings.TrimSpace(os.Getenv("WEBUDDY_DATA_DIR"))
-		if dir == "" {
-			dir, _ = os.UserHomeDir()
-		}
-		if dir == "" {
-			dir = os.TempDir()
-		}
-		s.path = filepath.Join(dir, "webuddy-governance.json")
-	}
-	s.snap, s.loadErr = decodeADEPlatformState[governanceSnapshot]("ram_governance", s.path)
+	s.snap, s.loadErr = decodeADEPlatformState[governanceSnapshot]("ram_governance", s.legacyPath())
 	s.loaded.Store(s.loadErr == nil)
 }
 
-func (s *ramGovernanceStore) saveLocked() error {
-	if s.loadErr != nil {
-		return s.loadErr
+func (s *ramGovernanceStore) mutate(fn func(*governanceSnapshot) error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if adePlatformStateRepo() == nil {
+		s.ensureLoadedLocked()
+		if s.loadErr != nil {
+			return s.loadErr
+		}
 	}
-	if len(s.snap.Audits) > 500 {
-		s.snap.Audits = s.snap.Audits[len(s.snap.Audits)-500:]
-	}
-	err := saveADEPlatformStateJSON("ram_governance", s.snap)
-	if err != nil {
-		s.loaded.Store(false)
-	}
-	return err
+	return mutateADEPlatformState("ram_governance", s.legacyPath(), &s.snap, func(snap *governanceSnapshot) error {
+		if err := fn(snap); err != nil {
+			return err
+		}
+		if len(snap.Audits) > 500 {
+			snap.Audits = snap.Audits[len(snap.Audits)-500:]
+		}
+		return nil
+	})
 }
 
-func (s *ramGovernanceStore) recordAuditLocked(tenantID, actor, actorRole, action, target, detail string) {
-	s.snap.Audits = append(s.snap.Audits, GovernanceAuditEntry{
+func (snap *governanceSnapshot) recordAudit(tenantID, actor, actorRole, action, target, detail string) {
+	snap.Audits = append(snap.Audits, GovernanceAuditEntry{
 		ID:        fmt.Sprintf("gov-%d", time.Now().UTC().UnixNano()),
 		TenantID:  tenantID,
 		Actor:     actor,
@@ -189,15 +196,9 @@ func (s *ramGovernanceStore) recordAuditLocked(tenantID, actor, actorRole, actio
 }
 
 func (s *ramGovernanceStore) listSharesForTenant(tid string) (outbound []ResourceShare, inbound []ResourceShare) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if !s.loaded.Load() {
-		s.mu.RUnlock()
-		s.mu.Lock()
-		s.ensureLoadedLocked()
-		s.mu.Unlock()
-		s.mu.RLock()
-	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ensureLoadedLocked()
 	for _, sh := range s.snap.Shares {
 		if sh.SourceTenantID == tid {
 			outbound = append(outbound, sh)
@@ -298,11 +299,13 @@ func (h *webuddyEnvHandlers) governanceDelegateRole(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	defaultGovernanceStore.mu.Lock()
-	defaultGovernanceStore.ensureLoadedLocked()
-	defaultGovernanceStore.recordAuditLocked(tid, actor, actorRole, "role.delegate", fmt.Sprintf("user:%d", req.TargetUserID), fmt.Sprintf("%s -> %s", firstNonEmpty(targetCurrentRole, "none"), normRole))
-	_ = defaultGovernanceStore.saveLocked()
-	defaultGovernanceStore.mu.Unlock()
+	if err := defaultGovernanceStore.mutate(func(snap *governanceSnapshot) error {
+		snap.recordAudit(tid, actor, actorRole, "role.delegate", fmt.Sprintf("user:%d", req.TargetUserID), fmt.Sprintf("%s -> %s", firstNonEmpty(targetCurrentRole, "none"), normRole))
+		return nil
+	}); err != nil {
+		writeADEMutationError(c, err)
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{"ok": true, "tenantId": tid, "targetUserId": req.TargetUserID, "role": normRole})
 }
 
@@ -357,14 +360,12 @@ func (h *webuddyEnvHandlers) governanceCreateShare(c *gin.Context) {
 		GrantedBy:       actor,
 		CreatedAt:       time.Now().UTC().Format(time.RFC3339),
 	}
-	defaultGovernanceStore.mu.Lock()
-	defaultGovernanceStore.ensureLoadedLocked()
-	defaultGovernanceStore.snap.Shares = append(defaultGovernanceStore.snap.Shares, sh)
-	defaultGovernanceStore.recordAuditLocked(tid, actor, actorRole, "share.grant", rt+":"+rid, "targets="+strings.Join(req.TargetTenantIDs, ","))
-	err := defaultGovernanceStore.saveLocked()
-	defaultGovernanceStore.mu.Unlock()
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+	if err := defaultGovernanceStore.mutate(func(snap *governanceSnapshot) error {
+		snap.Shares = append(snap.Shares, sh)
+		snap.recordAudit(tid, actor, actorRole, "share.grant", rt+":"+rid, "targets="+strings.Join(req.TargetTenantIDs, ","))
+		return nil
+	}); err != nil {
+		writeADEMutationError(c, err)
 		return
 	}
 	c.JSON(http.StatusCreated, gin.H{"ok": true, "share": sh})
@@ -381,30 +382,28 @@ func (h *webuddyEnvHandlers) governanceRevokeShare(c *gin.Context) {
 		return
 	}
 	id := strings.TrimSpace(c.Param("id"))
-	defaultGovernanceStore.mu.Lock()
-	defaultGovernanceStore.ensureLoadedLocked()
-	foundIdx := -1
-	for i, sh := range defaultGovernanceStore.snap.Shares {
-		if sh.ID == id {
-			if !isAdmin && sh.SourceTenantID != tid {
-				defaultGovernanceStore.mu.Unlock()
-				c.JSON(http.StatusForbidden, gin.H{"error": "无权撤销其他租户创建的分享"})
-				return
+	if err := defaultGovernanceStore.mutate(func(snap *governanceSnapshot) error {
+		foundIdx := -1
+		for i, sh := range snap.Shares {
+			if sh.ID == id {
+				if !isAdmin && sh.SourceTenantID != tid {
+					return adeMutationError{http.StatusForbidden, "无权撤销其他租户创建的分享"}
+				}
+				foundIdx = i
+				break
 			}
-			foundIdx = i
-			break
 		}
-	}
-	if foundIdx < 0 {
-		defaultGovernanceStore.mu.Unlock()
-		c.JSON(http.StatusNotFound, gin.H{"error": "分享记录不存在"})
+		if foundIdx < 0 {
+			return adeMutationError{http.StatusNotFound, "分享记录不存在"}
+		}
+		removed := snap.Shares[foundIdx]
+		snap.Shares = append(snap.Shares[:foundIdx], snap.Shares[foundIdx+1:]...)
+		snap.recordAudit(tid, actor, actorRole, "share.revoke", removed.ResourceType+":"+removed.ResourceID, "shareId="+id)
+		return nil
+	}); err != nil {
+		writeADEMutationError(c, err)
 		return
 	}
-	removed := defaultGovernanceStore.snap.Shares[foundIdx]
-	defaultGovernanceStore.snap.Shares = append(defaultGovernanceStore.snap.Shares[:foundIdx], defaultGovernanceStore.snap.Shares[foundIdx+1:]...)
-	defaultGovernanceStore.recordAuditLocked(tid, actor, actorRole, "share.revoke", removed.ResourceType+":"+removed.ResourceID, "shareId="+id)
-	_ = defaultGovernanceStore.saveLocked()
-	defaultGovernanceStore.mu.Unlock()
 	c.JSON(http.StatusOK, gin.H{"ok": true, "revoked": id})
 }
 
@@ -433,38 +432,41 @@ func (h *webuddyEnvHandlers) governanceSubmitSOPRelease(c *gin.Context) {
 		kind = "sop"
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
-	defaultGovernanceStore.mu.Lock()
-	defaultGovernanceStore.ensureLoadedLocked()
-	verNum := 1
-	for _, r := range defaultGovernanceStore.snap.SOPReleases {
-		if r.TenantID == tid && r.WorkflowID == strings.TrimSpace(req.WorkflowID) {
-			verNum++
+	var rec SOPReleaseRecord
+	if err := defaultGovernanceStore.mutate(func(snap *governanceSnapshot) error {
+		verNum := 1
+		for _, r := range snap.SOPReleases {
+			if r.TenantID == tid && r.WorkflowID == strings.TrimSpace(req.WorkflowID) {
+				verNum++
+			}
 		}
+		status := "pending_approval"
+		approvedBy := ""
+		if isAdmin || governanceRoleRank(actorRole, false) >= governanceRoleRank("admin", false) {
+			status = "published"
+			approvedBy = actor
+		}
+		rec = SOPReleaseRecord{
+			ID:          fmt.Sprintf("rel-%d", time.Now().UTC().UnixNano()),
+			TenantID:    tid,
+			WorkflowID:  strings.TrimSpace(req.WorkflowID),
+			Kind:        kind,
+			Name:        firstNonEmpty(strings.TrimSpace(req.Name), strings.TrimSpace(req.WorkflowID)),
+			Version:     fmt.Sprintf("v%d", verNum),
+			Changelog:   strings.TrimSpace(req.Changelog),
+			Status:      status,
+			SubmittedBy: actor,
+			ApprovedBy:  approvedBy,
+			CreatedAt:   now,
+			UpdatedAt:   now,
+		}
+		snap.SOPReleases = append(snap.SOPReleases, rec)
+		snap.recordAudit(tid, actor, actorRole, "sop.release_submit", rec.WorkflowID+"@"+rec.Version, "status="+status)
+		return nil
+	}); err != nil {
+		writeADEMutationError(c, err)
+		return
 	}
-	status := "pending_approval"
-	approvedBy := ""
-	if isAdmin || governanceRoleRank(actorRole, false) >= governanceRoleRank("admin", false) {
-		status = "published"
-		approvedBy = actor
-	}
-	rec := SOPReleaseRecord{
-		ID:          fmt.Sprintf("rel-%d", time.Now().UTC().UnixNano()),
-		TenantID:    tid,
-		WorkflowID:  strings.TrimSpace(req.WorkflowID),
-		Kind:        kind,
-		Name:        firstNonEmpty(strings.TrimSpace(req.Name), strings.TrimSpace(req.WorkflowID)),
-		Version:     fmt.Sprintf("v%d", verNum),
-		Changelog:   strings.TrimSpace(req.Changelog),
-		Status:      status,
-		SubmittedBy: actor,
-		ApprovedBy:  approvedBy,
-		CreatedAt:   now,
-		UpdatedAt:   now,
-	}
-	defaultGovernanceStore.snap.SOPReleases = append(defaultGovernanceStore.snap.SOPReleases, rec)
-	defaultGovernanceStore.recordAuditLocked(tid, actor, actorRole, "sop.release_submit", rec.WorkflowID+"@"+rec.Version, "status="+status)
-	_ = defaultGovernanceStore.saveLocked()
-	defaultGovernanceStore.mu.Unlock()
 	c.JSON(http.StatusCreated, gin.H{"ok": true, "release": rec})
 }
 
@@ -486,34 +488,33 @@ func (h *webuddyEnvHandlers) governanceApproveSOPRelease(c *gin.Context) {
 	_ = decodeLimit(c, &req, 16<<10)
 	reject := strings.EqualFold(strings.TrimSpace(req.Decision), "reject")
 
-	defaultGovernanceStore.mu.Lock()
-	defaultGovernanceStore.ensureLoadedLocked()
-	for i := range defaultGovernanceStore.snap.SOPReleases {
-		r := &defaultGovernanceStore.snap.SOPReleases[i]
-		if r.ID == id {
-			if !isAdmin && r.TenantID != tid {
-				defaultGovernanceStore.mu.Unlock()
-				c.JSON(http.StatusForbidden, gin.H{"error": "无权审批其他租户的发布记录"})
-				return
+	var updated SOPReleaseRecord
+	if err := defaultGovernanceStore.mutate(func(snap *governanceSnapshot) error {
+		for i := range snap.SOPReleases {
+			r := &snap.SOPReleases[i]
+			if r.ID == id {
+				if !isAdmin && r.TenantID != tid {
+					return adeMutationError{http.StatusForbidden, "无权审批其他租户的发布记录"}
+				}
+				if reject {
+					r.Status = "rejected"
+					r.RejectReason = strings.TrimSpace(req.Reason)
+				} else {
+					r.Status = "published"
+					r.ApprovedBy = actor
+				}
+				r.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+				updated = *r
+				snap.recordAudit(tid, actor, actorRole, "sop.release_approve", r.WorkflowID+"@"+r.Version, "status="+r.Status)
+				return nil
 			}
-			if reject {
-				r.Status = "rejected"
-				r.RejectReason = strings.TrimSpace(req.Reason)
-			} else {
-				r.Status = "published"
-				r.ApprovedBy = actor
-			}
-			r.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
-			updated := *r
-			defaultGovernanceStore.recordAuditLocked(tid, actor, actorRole, "sop.release_approve", r.WorkflowID+"@"+r.Version, "status="+r.Status)
-			_ = defaultGovernanceStore.saveLocked()
-			defaultGovernanceStore.mu.Unlock()
-			c.JSON(http.StatusOK, gin.H{"ok": true, "release": updated})
-			return
 		}
+		return adeMutationError{http.StatusNotFound, "发布记录不存在"}
+	}); err != nil {
+		writeADEMutationError(c, err)
+		return
 	}
-	defaultGovernanceStore.mu.Unlock()
-	c.JSON(http.StatusNotFound, gin.H{"error": "发布记录不存在"})
+	c.JSON(http.StatusOK, gin.H{"ok": true, "release": updated})
 }
 
 // GET /api/webuddy/governance/sop-releases
@@ -529,14 +530,8 @@ func (h *webuddyEnvHandlers) governanceListSOPReleases(c *gin.Context) {
 			sharedWF[sh.ResourceID] = true
 		}
 	}
-	defaultGovernanceStore.mu.RLock()
-	if !defaultGovernanceStore.loaded.Load() {
-		defaultGovernanceStore.mu.RUnlock()
-		defaultGovernanceStore.mu.Lock()
-		defaultGovernanceStore.ensureLoadedLocked()
-		defaultGovernanceStore.mu.Unlock()
-		defaultGovernanceStore.mu.RLock()
-	}
+	defaultGovernanceStore.mu.Lock()
+	defaultGovernanceStore.ensureLoadedLocked()
 	var out []SOPReleaseRecord
 	for _, r := range defaultGovernanceStore.snap.SOPReleases {
 		if isAdmin || r.TenantID == tid || (r.Status == "published" && sharedWF[r.WorkflowID]) {
@@ -544,7 +539,7 @@ func (h *webuddyEnvHandlers) governanceListSOPReleases(c *gin.Context) {
 		}
 	}
 	pins := append([]SOPPinBinding(nil), defaultGovernanceStore.snap.SOPPins...)
-	defaultGovernanceStore.mu.RUnlock()
+	defaultGovernanceStore.mu.Unlock()
 	c.JSON(http.StatusOK, gin.H{"ok": true, "releases": out, "pins": pins})
 }
 
@@ -579,22 +574,24 @@ func (h *webuddyEnvHandlers) governanceSetSOPPin(c *gin.Context) {
 		UpdatedBy:     actor,
 		UpdatedAt:     time.Now().UTC().Format(time.RFC3339),
 	}
-	defaultGovernanceStore.mu.Lock()
-	defaultGovernanceStore.ensureLoadedLocked()
-	replaced := false
-	for i := range defaultGovernanceStore.snap.SOPPins {
-		if defaultGovernanceStore.snap.SOPPins[i].ProjectID == binding.ProjectID && defaultGovernanceStore.snap.SOPPins[i].WorkflowID == binding.WorkflowID {
-			defaultGovernanceStore.snap.SOPPins[i] = binding
-			replaced = true
-			break
+	if err := defaultGovernanceStore.mutate(func(snap *governanceSnapshot) error {
+		replaced := false
+		for i := range snap.SOPPins {
+			if snap.SOPPins[i].ProjectID == binding.ProjectID && snap.SOPPins[i].WorkflowID == binding.WorkflowID {
+				snap.SOPPins[i] = binding
+				replaced = true
+				break
+			}
 		}
+		if !replaced {
+			snap.SOPPins = append(snap.SOPPins, binding)
+		}
+		snap.recordAudit(tid, actor, actorRole, "sop.pin", binding.ProjectID+":"+binding.WorkflowID, mode+" "+binding.PinnedVersion)
+		return nil
+	}); err != nil {
+		writeADEMutationError(c, err)
+		return
 	}
-	if !replaced {
-		defaultGovernanceStore.snap.SOPPins = append(defaultGovernanceStore.snap.SOPPins, binding)
-	}
-	defaultGovernanceStore.recordAuditLocked(tid, actor, actorRole, "sop.pin", binding.ProjectID+":"+binding.WorkflowID, mode+" "+binding.PinnedVersion)
-	_ = defaultGovernanceStore.saveLocked()
-	defaultGovernanceStore.mu.Unlock()
 	c.JSON(http.StatusOK, gin.H{"ok": true, "pin": binding})
 }
 
@@ -608,14 +605,8 @@ func (h *webuddyEnvHandlers) governanceListAudit(c *gin.Context) {
 		c.JSON(http.StatusForbidden, gin.H{"error": "仅租户管理员或平台超管可查看治理审计日志"})
 		return
 	}
-	defaultGovernanceStore.mu.RLock()
-	if !defaultGovernanceStore.loaded.Load() {
-		defaultGovernanceStore.mu.RUnlock()
-		defaultGovernanceStore.mu.Lock()
-		defaultGovernanceStore.ensureLoadedLocked()
-		defaultGovernanceStore.mu.Unlock()
-		defaultGovernanceStore.mu.RLock()
-	}
+	defaultGovernanceStore.mu.Lock()
+	defaultGovernanceStore.ensureLoadedLocked()
 	var out []GovernanceAuditEntry
 	for i := len(defaultGovernanceStore.snap.Audits) - 1; i >= 0 && len(out) < 100; i-- {
 		a := defaultGovernanceStore.snap.Audits[i]
@@ -623,6 +614,6 @@ func (h *webuddyEnvHandlers) governanceListAudit(c *gin.Context) {
 			out = append(out, a)
 		}
 	}
-	defaultGovernanceStore.mu.RUnlock()
+	defaultGovernanceStore.mu.Unlock()
 	c.JSON(http.StatusOK, gin.H{"ok": true, "audits": out})
 }

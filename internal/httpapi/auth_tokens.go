@@ -165,6 +165,9 @@ func (d deps) requestUserWithTokenPolicy(r *http.Request, allowBearer bool) (*au
 					pol := tokenScopePolicy{ProjectIDs: token.ProjectIDs, Scopes: token.Scopes}
 					if len(pol.ProjectIDs) == 0 && len(pol.Scopes) == 0 {
 						pol = defaultMCPv2Store.getTokenPolicy(token.ID)
+						if pol.unavailable {
+							return nil, "", tokenScopePolicy{}, false
+						}
 					}
 					return domainUserToAuth(stored), token.ID, pol, true
 				}

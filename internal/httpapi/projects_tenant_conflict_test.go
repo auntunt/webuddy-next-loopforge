@@ -32,6 +32,7 @@ func TestCrossTenantDuplicateProjectIDConflictPreservesOwnerAndDoesNotLeak(t *te
 	if err != nil {
 		t.Fatalf("open test store: %v", err)
 	}
+	BindADEPlatformStateRepo(s)
 	t.Cleanup(func() { s.Close() })
 	if err := s.PutUser(domain.User{LoginName: "admin_user", ChineseName: "平台管理员"}); err != nil {
 		t.Fatalf("put admin_user: %v", err)

@@ -1,13 +1,21 @@
 package httpapi
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"io/fs"
+	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 
 	"agentflow/internal/repo"
+
+	"github.com/gin-gonic/gin"
 )
 
 var (
@@ -21,14 +29,6 @@ func BindADEPlatformStateRepo(r *repo.Store) {
 	var next *repo.PlatformStateRepo
 	if r != nil {
 		next = r.PlatformState
-	}
-
-	adePlatformStateMu.Lock()
-	prev := adePlatformState
-	adePlatformStateMu.Unlock()
-
-	if prev == nil && next != nil {
-		seedUnboundStoresIntoSQL(next)
 	}
 
 	adePlatformStateMu.Lock()
@@ -46,98 +46,6 @@ func BindADEPlatformStateRepo(r *repo.Store) {
 
 	// Store methods look up the binding while holding their own locks.
 	resetAllADEPlatformStoresForBind()
-}
-
-func seedNamespaceIfMissing(ps *repo.PlatformStateRepo, namespace string, v any) {
-	if ps == nil {
-		return
-	}
-	raw, err := json.Marshal(v)
-	if err != nil {
-		return
-	}
-	_, _ = ps.Mutate(namespace, func(existing []byte, exists bool) ([]byte, error) {
-		if exists {
-			return existing, nil
-		}
-		return raw, nil
-	})
-}
-
-// seedUnboundStoresIntoSQL preserves any in-memory fixtures populated before
-// httpapi.New(...) binds an empty database, without overwriting existing SQL rows.
-func seedUnboundStoresIntoSQL(ps *repo.PlatformStateRepo) {
-	tenants := defaultTenantStore
-	tenants.mu.RLock()
-	if tenants.loadErr == nil && (len(tenants.state.ProjectTenants) > 0 ||
-		len(tenants.state.WorkflowTenants) > 0 ||
-		len(tenants.state.UserActiveTenant) > 0 ||
-		len(tenants.state.Tenants) > 1 ||
-		len(tenants.state.Tenants[DefaultTenantID].Members) > 0) {
-		seedNamespaceIfMissing(ps, "tenants", tenants.state)
-	}
-	tenants.mu.RUnlock()
-
-	gov := defaultGovStore
-	gov.mu.RLock()
-	if gov.loaded && gov.loadErr == nil && (gov.policy.UpdatedBy != "" ||
-		!gov.policy.AllowLooseProjects ||
-		!gov.policy.AllowArchiveUpload ||
-		(gov.policy.DefaultUserRole != "" && gov.policy.DefaultUserRole != "member")) {
-		seedNamespaceIfMissing(ps, "platform_policy", gov.policy)
-	}
-	if gov.loadErr == nil && len(gov.users) > 0 {
-		seedNamespaceIfMissing(ps, "user_rbac", gov.users)
-	}
-	gov.mu.RUnlock()
-
-	ram := defaultGovernanceStore
-	ram.mu.RLock()
-	if ram.loadErr == nil && (len(ram.snap.Shares) > 0 || len(ram.snap.Audits) > 0) {
-		seedNamespaceIfMissing(ps, "ram_governance", ram.snap)
-	}
-	ram.mu.RUnlock()
-
-	mcp := defaultMCPv2Store
-	mcp.mu.Lock()
-	if mcp.loadErr == nil && (len(mcp.entries) > 0 || len(mcp.tokenPolicies) > 0 || len(mcp.audits) > 0) {
-		seedNamespaceIfMissing(ps, "mcp_v2", map[string]any{
-			"entries":       mcp.entries,
-			"audits":        mcp.audits,
-			"tokenPolicies": mcp.tokenPolicies,
-		})
-	}
-	mcp.mu.Unlock()
-
-	heal := defaultSelfHealStore
-	heal.mu.Lock()
-	if heal.loadErr == nil && len(heal.items) > 0 {
-		seedNamespaceIfMissing(ps, "selfheal_incidents", heal.items)
-	}
-	heal.mu.Unlock()
-
-	takeover := defaultTakeoverStore
-	takeover.mu.Lock()
-	for key, rec := range takeover.records {
-		if rec != nil {
-			seedNamespaceIfMissing(ps, takeoverNamespace(key), rec)
-		}
-	}
-	takeover.mu.Unlock()
-
-	auto := defaultAutoTestStore
-	auto.mu.Lock()
-	if auto.loadErr == nil && (len(auto.data.Cases) > 0 || len(auto.data.Runs) > 0 || len(auto.data.Precedents) > 0) {
-		seedNamespaceIfMissing(ps, "autotest", auto.data)
-	}
-	auto.mu.Unlock()
-
-	kb := defaultSharedKBStore
-	kb.mu.Lock()
-	if len(kb.items) > 0 {
-		seedNamespaceIfMissing(ps, "shared_kb", kb.items)
-	}
-	kb.mu.Unlock()
 }
 
 func adePlatformStateRepo() *repo.PlatformStateRepo {
@@ -203,103 +111,252 @@ func resetAllADEPlatformStoresForBind() {
 	kb.mu.Unlock()
 }
 
-// A legacy file is only an import source for a missing row. Never fall back
-// to disk after a database error, even if the file still exists.
-func loadADEPlatformStateJSON(namespace, legacyPath string) ([]byte, bool, error) {
-	ps := adePlatformStateRepo()
-	if ps != nil {
-		raw, found, err := ps.Load(namespace)
-		if err != nil || found {
-			return raw, found, err
-		}
+func legacyJSONFallbackEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("AGENTFLOW_LEGACY_JSON_FALLBACK"))) {
+	case "0", "false", "off":
+		return false
 	}
-	if strings.TrimSpace(legacyPath) == "" {
+	return true
+}
+
+func legacyHomePath(path, name string) string {
+	if path != "" {
+		return path
+	}
+	home, _ := os.UserHomeDir()
+	if home == "" {
+		home = os.TempDir()
+	}
+	return filepath.Join(home, name)
+}
+
+func readLegacyJSON(namespace, path string) ([]byte, bool, error) {
+	if path == "" {
 		return nil, false, nil
 	}
-	raw, err := os.ReadFile(legacyPath)
+	raw, err := os.ReadFile(path)
+	// An explicit MCP override must never inherit another file's token policies.
+	if os.IsNotExist(err) && namespace == "mcp_v2" && strings.TrimSpace(os.Getenv("AGENTFLOW_MCP_V2_STORE")) == "" {
+		if home, e := os.UserHomeDir(); e == nil && home != "" {
+			if legacy := filepath.Join(home, ".webuddy-mcp-v2.json"); legacy != path {
+				raw, err = os.ReadFile(legacy)
+			}
+		}
+	}
 	if os.IsNotExist(err) {
 		return nil, false, nil
 	}
-	if err != nil {
-		return nil, false, err
-	}
-	if ps == nil {
-		return raw, true, nil
-	}
-	if !json.Valid(raw) {
-		return nil, false, fmt.Errorf("invalid or empty JSON in %s", legacyPath)
-	}
-	imported, err := ps.Mutate(namespace, func(existing []byte, exists bool) ([]byte, error) {
-		if exists {
-			return existing, nil
-		}
-		return raw, nil
-	})
-	if err != nil {
-		return nil, false, err
-	}
-	return imported, true, nil
+	return raw, err == nil, err
 }
 
-// Decode into a temporary value so a type error cannot leave partial state.
-// Stores with legacy void load methods retain the error and refuse to save
-// their defaults over an unreadable snapshot.
-func decodeADEPlatformState[T any](namespace, path string) (T, error) {
+// Reject unknown fields so a read-modify-write cannot silently discard them.
+// A top-level null would otherwise look like a missing namespace.
+func decodeADESnapshot[T any](namespace string, raw []byte) (T, error) {
 	var value T
-	raw, found, err := loadADEPlatformStateJSON(namespace, path)
-	if err != nil || !found {
-		return value, err
+	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return value, fmt.Errorf("decode %s: null snapshot", namespace)
 	}
-	if err := json.Unmarshal(raw, &value); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&value); err != nil {
 		var zero T
 		return zero, fmt.Errorf("decode %s: %w", namespace, err)
+	}
+	if err := decoder.Decode(new(json.RawMessage)); err != io.EOF {
+		var zero T
+		return zero, fmt.Errorf("decode %s: trailing JSON data", namespace)
 	}
 	return value, nil
 }
 
-func saveADEPlatformStateJSON(namespace string, v any) error {
-	raw, err := json.Marshal(v)
-	if err != nil {
+func legacySnapshot[T any](namespace, path string) (T, error) {
+	var zero T
+	if !legacyJSONFallbackEnabled() {
+		return zero, nil
+	}
+	raw, found, err := readLegacyJSON(namespace, path)
+	if err != nil || !found {
+		return zero, err
+	}
+	return decodeADESnapshot[T](namespace, raw)
+}
+
+// A passive read never imports a file and never falls back after a SQL error.
+func decodeADEPlatformState[T any](namespace, path string) (T, error) {
+	return decodeADEPlatformStateFrom[T](adePlatformStateRepo(), namespace, path)
+}
+
+func decodeADEPlatformStateFrom[T any](ps *repo.PlatformStateRepo, namespace, path string) (T, error) {
+	if ps != nil {
+		raw, found, err := ps.Load(namespace)
+		if err != nil {
+			var zero T
+			return zero, err
+		}
+		if found {
+			return decodeADESnapshot[T](namespace, raw)
+		}
+	}
+	return legacySnapshot[T](namespace, path)
+}
+
+var errADEUnchanged = errors.New("ADE state unchanged")
+
+// The caller holds the store lock and initializes cache for memory-only use.
+// SQL can retry fn. Publish the cache and perform external effects only after commit.
+func mutateADEPlatformState[T any](namespace, path string, cache *T, fn func(*T) error) error {
+	ps := adePlatformStateRepo()
+	if ps == nil {
+		err := fn(cache)
+		if err == errADEUnchanged {
+			return nil
+		}
 		return err
 	}
-	if ps := adePlatformStateRepo(); ps != nil {
-		return ps.Save(namespace, raw)
+	var next T
+	_, err := ps.Mutate(namespace, func(raw []byte, found bool) ([]byte, error) {
+		var err error
+		if found {
+			next, err = decodeADESnapshot[T](namespace, raw)
+		} else {
+			next, err = legacySnapshot[T](namespace, path)
+		}
+		if err != nil {
+			return nil, err
+		}
+		if err = fn(&next); err != nil {
+			return nil, err
+		}
+		encoded, err := json.Marshal(next)
+		if err == nil && bytes.Equal(encoded, []byte("null")) {
+			return nil, fmt.Errorf("encode %s: null snapshot", namespace)
+		}
+		return encoded, err
+	})
+	if err != nil && err != errADEUnchanged {
+		return err
 	}
+	*cache = next
 	return nil
 }
 
-// mutateADEPlatformState applies fn to the latest locked SQL snapshot when
-// bound, preventing stale in-memory caches on separate instances from
-// overwriting concurrent updates. When unbound it returns (zero, false, nil)
-// so callers fall back to updating their in-memory state under their own lock.
-func mutateADEPlatformState[T any](namespace string, fn func(existing T, found bool) (T, error)) (T, bool, error) {
-	ps := adePlatformStateRepo()
-	if ps == nil {
-		var zero T
-		return zero, false, nil
+type adeMutationError struct {
+	status  int
+	message string
+}
+
+func (e adeMutationError) Error() string { return e.message }
+func writeADEMutationError(c *gin.Context, err error) {
+	status := http.StatusInternalServerError
+	if e, ok := err.(adeMutationError); ok {
+		status = e.status
 	}
-	var committed T
-	_, err := ps.Mutate(namespace, func(existing []byte, found bool) ([]byte, error) {
-		var cur T
-		if found {
-			if err := json.Unmarshal(existing, &cur); err != nil {
-				return nil, fmt.Errorf("decode %s: %w", namespace, err)
+	c.JSON(status, gin.H{"error": err.Error()})
+}
+
+type adeLegacyImport struct {
+	namespace, path string
+	validate        func(string, []byte) error
+}
+
+func legacyImport[T any](ns, path string) adeLegacyImport {
+	return adeLegacyImport{ns, path, func(name string, raw []byte) error {
+		_, err := decodeADESnapshot[T](name, raw)
+		return err
+	}}
+}
+
+// ImportLegacyADEPlatformStates is an explicit operator action, independent
+// of the runtime fallback switch. Validate missing namespaces before inserting
+// any of them. Preserve the original bytes and never replace a live SQL row.
+func ImportLegacyADEPlatformStates(r *repo.Store) error {
+	if r == nil || r.PlatformState == nil {
+		return errors.New("missing ADE platform state repository")
+	}
+	base := defaultGovStore.resolvedBaseDir()
+	auto, _ := defaultAutoTestStore.resolvePaths()
+	files := []adeLegacyImport{
+		legacyImport[tenantStateSnapshot]("tenants", defaultTenantStore.legacyPath()),
+		legacyImport[PlatformPolicy]("platform_policy", filepath.Join(base, ".webuddy-platform-policy.json")),
+		legacyImport[map[int64]UserRBACRecord]("user_rbac", filepath.Join(base, ".webuddy-user-rbac.json")),
+		legacyImport[governanceSnapshot]("ram_governance", defaultGovernanceStore.legacyPath()),
+		legacyImport[mcpV2Snapshot]("mcp_v2", defaultMCPv2Store.resolvePath()),
+		legacyImport[[]SelfHealIncident]("selfheal_incidents", defaultSelfHealStore.dataFilePath()),
+		legacyImport[autoTestStoreData]("autotest", auto),
+		legacyImport[[]SharedKnowledgeItem]("shared_kb", defaultSharedKBStore.legacyPath()),
+	}
+	pending := map[string][]byte{}
+	for _, f := range files {
+		if _, found, err := r.PlatformState.Load(f.namespace); err != nil {
+			return err
+		} else if found {
+			continue
+		}
+		raw, ok, err := readLegacyJSON(f.namespace, f.path)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			continue
+		}
+		if err := f.validate(f.namespace, raw); err != nil {
+			return fmt.Errorf("%s: %w", f.path, err)
+		}
+		pending[f.namespace] = raw
+	}
+	root := defaultTakeoverStore.rootDir()
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			if path == root && os.IsNotExist(err) {
+				return nil
+			}
+			return err
+		}
+		if !d.Type().IsRegular() || d.Name() != "manifest.json" {
+			return nil
+		}
+		// Directory names identify ordinary keys even if someone subsequently
+		// damaged the file. For sanitized or hashed keys, use the manifest IDs.
+		dir := filepath.Dir(path)
+		pathKey := takeoverRecordKey(filepath.Base(filepath.Dir(dir)), filepath.Base(dir))
+		if _, found, err := r.PlatformState.Load(takeoverNamespace(pathKey)); err != nil || found {
+			return err
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		rec, err := decodeADESnapshot[storedTakeoverSnapshot](path, raw)
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(rec.Manifest.TopicID) == "" || strings.TrimSpace(rec.Manifest.CandidateID) == "" {
+			return fmt.Errorf("%s: missing takeover identity", path)
+		}
+		ns := takeoverNamespace(takeoverRecordKey(rec.Manifest.TopicID, rec.Manifest.CandidateID))
+		if ns != takeoverNamespace(pathKey) {
+			if _, found, err := r.PlatformState.Load(ns); err != nil || found {
+				return err
 			}
 		}
-		next, err := fn(cur, found)
-		if err != nil {
-			return nil, err
+		if _, exists := pending[ns]; exists {
+			return fmt.Errorf("duplicate legacy snapshot: %s", ns)
 		}
-		raw, err := json.Marshal(next)
-		if err != nil {
-			return nil, err
-		}
-		committed = next
-		return raw, nil
+		pending[ns] = raw
+		return nil
 	})
 	if err != nil {
-		var zero T
-		return zero, true, err
+		return err
 	}
-	return committed, true, nil
+	for ns, raw := range pending {
+		if _, err := r.PlatformState.Mutate(ns, func(existing []byte, exists bool) ([]byte, error) {
+			if exists {
+				return existing, nil
+			}
+			return raw, nil
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
 }

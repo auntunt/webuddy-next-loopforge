@@ -62,27 +62,34 @@ func (s *selfHealStore) dataFilePath() string {
 }
 
 func (s *selfHealStore) loadLocked() {
-	if s.ready {
+	if s.ready && adePlatformStateRepo() == nil {
 		return
 	}
 	s.items, s.loadErr = decodeADEPlatformState[[]SelfHealIncident]("selfheal_incidents", s.dataFilePath())
 	s.ready = s.loadErr == nil
 }
 
-func (s *selfHealStore) persistLocked() {
-	if s.loadErr != nil {
-		return
+func (s *selfHealStore) mutate(fn func(*[]SelfHealIncident) error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if adePlatformStateRepo() == nil {
+		s.loadLocked()
+		if s.loadErr != nil {
+			return s.loadErr
+		}
 	}
-	if len(s.items) > 300 {
-		s.items = s.items[len(s.items)-300:]
-	}
-	s.ready = saveADEPlatformStateJSON("selfheal_incidents", s.items) == nil
+	return mutateADEPlatformState("selfheal_incidents", s.dataFilePath(), &s.items, func(items *[]SelfHealIncident) error {
+		if err := fn(items); err != nil {
+			return err
+		}
+		if len(*items) > 300 {
+			*items = (*items)[len(*items)-300:]
+		}
+		return nil
+	})
 }
 
 func (s *selfHealStore) Record(inc SelfHealIncident) SelfHealIncident {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.loadLocked()
 	if inc.ID == "" {
 		inc.ID = fmt.Sprintf("sh-%d", time.Now().UTC().UnixNano())
 	}
@@ -92,8 +99,12 @@ func (s *selfHealStore) Record(inc SelfHealIncident) SelfHealIncident {
 	if inc.Status == "" {
 		inc.Status = "auto_fixed"
 	}
-	s.items = append(s.items, inc)
-	s.persistLocked()
+	if err := s.mutate(func(items *[]SelfHealIncident) error {
+		*items = append(*items, inc)
+		return nil
+	}); err != nil {
+		return SelfHealIncident{}
+	}
 	return inc
 }
 
@@ -110,22 +121,27 @@ func (s *selfHealStore) List() []SelfHealIncident {
 }
 
 func (s *selfHealStore) MarkReviewed(id, reviewer, note string) (SelfHealIncident, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.loadLocked()
-	for i := range s.items {
-		if s.items[i].ID == id {
-			s.items[i].Status = "reviewed"
-			s.items[i].ReviewedBy = reviewer
-			s.items[i].ReviewedAt = time.Now().UTC()
-			if strings.TrimSpace(note) != "" {
-				s.items[i].ReviewNote = strings.TrimSpace(note)
+	var reviewed SelfHealIncident
+	err := s.mutate(func(items *[]SelfHealIncident) error {
+		for i := range *items {
+			inc := &(*items)[i]
+			if inc.ID == id {
+				inc.Status = "reviewed"
+				inc.ReviewedBy = reviewer
+				inc.ReviewedAt = time.Now().UTC()
+				if strings.TrimSpace(note) != "" {
+					inc.ReviewNote = strings.TrimSpace(note)
+				}
+				reviewed = *inc
+				return nil
 			}
-			s.persistLocked()
-			return s.items[i], true
 		}
+		return os.ErrNotExist
+	})
+	if err != nil {
+		return SelfHealIncident{}, false
 	}
-	return SelfHealIncident{}, false
+	return reviewed, true
 }
 
 // runSelfHealScan inspects repositories (scoped to visibleProjects if non-nil)
