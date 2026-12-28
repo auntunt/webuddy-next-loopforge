@@ -211,6 +211,21 @@ func TestRunStartedAtOnAdmitAndPromote(t *testing.T) {
 	if promoted, err := store.PromoteQueuedRuns(); err != nil || len(promoted) != 1 || promoted[0] != pausedQueued.ID {
 		t.Fatalf("resumed queued run should promote, got promoted=%v err=%v", promoted, err)
 	}
+
+	// Cancelling a paused queued run must clear PauseRequested atomically.
+	cancelQueued := domain.Run{ID: "queued-paused-cancel-run", Status: "queued", CreatedAt: time.Now().UTC().Add(-time.Hour)}
+	if err := store.PutRun(cancelQueued); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RequestRunPause(cancelQueued.ID); err != nil {
+		t.Fatalf("RequestRunPause on queued cancel run failed: %v", err)
+	}
+	if cancelled, err := store.CancelQueuedRun(cancelQueued.ID); err != nil || !cancelled {
+		t.Fatalf("CancelQueuedRun failed: cancelled=%v err=%v", cancelled, err)
+	}
+	if afterCancel, ok := store.RunState(cancelQueued.ID); !ok || afterCancel.Status != "cancelled" || afterCancel.PauseRequested || afterCancel.CancelRequested {
+		t.Fatalf("CancelQueuedRun must clear pause_requested, got %+v", afterCancel)
+	}
 }
 
 func TestWorkItemViewEntriesProjectionBoundedAndBatched(t *testing.T) {
@@ -232,7 +247,7 @@ func TestWorkItemViewEntriesProjectionBoundedAndBatched(t *testing.T) {
 	receiptMeta := fmt.Sprintf(`{"status":"review","source":"loop","runId":"loop-1","round":1,"files":[{"path":"a.go","evidence":%q}]}`, hugeBlob)
 	cancelMeta := `{"kind":"status","status":"cancelled","runId":"loop-1","round":1}`
 
-	if _, _, err := store.AppendWorkItemEntry(domain.WorkItemEntry{WorkItemID: wi.ID, Kind: domain.WorkItemEntryKindAudit, MetaJSON: `{"items":[{"text":"plain code review audit"}]}`, BodyMarkdown: "plain-audit"}); err != nil {
+	if _, _, err := store.AppendWorkItemEntry(domain.WorkItemEntry{WorkItemID: wi.ID, Kind: domain.WorkItemEntryKindAudit, MetaJSON: `{"source":"astra_review","status":"failed"}`, BodyMarkdown: "review-audit"}); err != nil {
 		t.Fatal(err)
 	}
 	envBlockedAuditMeta := fmt.Sprintf(`{"eventId":"loop:loop-1:env:l1:1","kind":"env_blocked","runId":"loop-1","round":1,"source":"loop","status":"env_blocked","diagnostic":%q}`, hugeBlob)

@@ -325,6 +325,14 @@ func TestWorkItemViewLocalExecutionTerminalStatus(t *testing.T) {
 			wantRunning: false, wantLabel: WorkItemLabelReturned, wantTone: WorkItemViewToneUrgent, wantDispAt: base,
 		},
 		{
+			name: "unrelated non-loop failed audit does not stop running local execution",
+			entries: []WorkItemEntry{
+				dispatchR1,
+				{ID: "a-review", Kind: WorkItemEntryKindAudit, CreatedAt: base.Add(time.Minute), MetaJSON: `{"source":"astra_review","status":"failed"}`},
+			},
+			wantRunning: true, wantLabel: WorkItemLabelRunning, wantTone: WorkItemViewToneActive, wantDispAt: base,
+		},
+		{
 			name: "CollabLoops.report failed audit entry stops reporting running",
 			entries: []WorkItemEntry{
 				dispatchR1,

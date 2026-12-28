@@ -647,15 +647,9 @@ const workItemViewMetaKindsSQL = "kind IN ('handoff', 'audit', 'question')"
 
 func (d *deps) sqlAuditHasLoopStatusMeta() string {
 	if d.isMySQL() {
-		return "JSON_VALID(meta_json) AND JSON_TYPE(meta_json) = 'OBJECT' AND (" +
-			"LOWER(COALESCE(JSON_UNQUOTE(JSON_EXTRACT(meta_json, '$.source')), '')) = 'loop' OR " +
-			"LOWER(COALESCE(JSON_UNQUOTE(JSON_EXTRACT(meta_json, '$.status')), '')) IN ('cancelled', 'canceled', 'failed', 'error', 'env_blocked', 'waiting_human', 'blocked', 'stopped', 'exited', 'done', 'completed') OR " +
-			"LOWER(COALESCE(JSON_UNQUOTE(JSON_EXTRACT(meta_json, '$.kind')), '')) IN ('cancel', 'cancelled', 'canceled', 'failed', 'error', 'env_blocked', 'blocked', 'done', 'completed'))"
+		return "JSON_VALID(meta_json) AND JSON_TYPE(meta_json) = 'OBJECT' AND LOWER(COALESCE(JSON_UNQUOTE(JSON_EXTRACT(meta_json, '$.source')), '')) = 'loop'"
 	}
-	return "json_valid(meta_json) AND json_type(meta_json) = 'object' AND (" +
-		"lower(COALESCE(json_extract(meta_json, '$.source'), '')) = 'loop' OR " +
-		"lower(COALESCE(json_extract(meta_json, '$.status'), '')) IN ('cancelled', 'canceled', 'failed', 'error', 'env_blocked', 'waiting_human', 'blocked', 'stopped', 'exited', 'done', 'completed') OR " +
-		"lower(COALESCE(json_extract(meta_json, '$.kind'), '')) IN ('cancel', 'cancelled', 'canceled', 'failed', 'error', 'env_blocked', 'blocked', 'done', 'completed'))"
+	return "json_valid(meta_json) AND json_type(meta_json) = 'object' AND lower(COALESCE(json_extract(meta_json, '$.source'), '')) = 'loop'"
 }
 
 func (d *deps) sqlHandoffMetaString(field string) string {

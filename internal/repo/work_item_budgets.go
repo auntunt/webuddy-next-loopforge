@@ -15,6 +15,7 @@ type workItemTicketBudgetRow struct {
 	TokenLimit         int64
 	CircuitBroken      bool
 	PendingPauseRunIDs string `gorm:"type:text"`
+	PauseClaimUntil    *time.Time
 	PauseReason        string `gorm:"type:text"`
 	CreatedAt          time.Time
 	UpdatedAt          time.Time
@@ -27,6 +28,7 @@ type WorkItemTicketBudget struct {
 	TokenLimit         int64
 	CircuitBroken      bool
 	PendingPauseRunIDs []string
+	PauseClaimUntil    *time.Time
 	PauseReason        string
 	CreatedAt          time.Time
 	UpdatedAt          time.Time
@@ -79,12 +81,21 @@ func decodePendingPauseRunIDs(raw string) []string {
 	return normalizePendingPauseRunIDs(ids)
 }
 
+func cloneTimePtr(t *time.Time) *time.Time {
+	if t == nil {
+		return nil
+	}
+	v := t.UTC()
+	return &v
+}
+
 func workItemBudgetFromRow(row workItemTicketBudgetRow) WorkItemTicketBudget {
 	return WorkItemTicketBudget{
 		TicketID:           row.TicketID,
 		TokenLimit:         row.TokenLimit,
 		CircuitBroken:      row.CircuitBroken,
 		PendingPauseRunIDs: decodePendingPauseRunIDs(row.PendingPauseRunIDs),
+		PauseClaimUntil:    cloneTimePtr(row.PauseClaimUntil),
 		PauseReason:        row.PauseReason,
 		CreatedAt:          row.CreatedAt,
 		UpdatedAt:          row.UpdatedAt,
@@ -97,6 +108,7 @@ func workItemBudgetToRow(b WorkItemTicketBudget) workItemTicketBudgetRow {
 		TokenLimit:         b.TokenLimit,
 		CircuitBroken:      b.CircuitBroken,
 		PendingPauseRunIDs: encodePendingPauseRunIDs(b.PendingPauseRunIDs),
+		PauseClaimUntil:    cloneTimePtr(b.PauseClaimUntil),
 		PauseReason:        b.PauseReason,
 		CreatedAt:          b.CreatedAt,
 		UpdatedAt:          b.UpdatedAt,
@@ -168,6 +180,7 @@ func (r *WorkItemBudgetsRepo) Update(ticketID string, defaultLimit int64, fn fun
 		}
 		row.CircuitBroken = budget.CircuitBroken
 		row.PendingPauseRunIDs = encodePendingPauseRunIDs(budget.PendingPauseRunIDs)
+		row.PauseClaimUntil = cloneTimePtr(budget.PauseClaimUntil)
 		row.PauseReason = budget.PauseReason
 		if err := tx.Save(&row).Error; err != nil {
 			return err

@@ -91,6 +91,7 @@ type handoffInfo struct {
 	class          handoffClass
 	execID         string
 	round          int
+	source         string
 	isLoopQuestion bool
 }
 
@@ -185,6 +186,7 @@ func classifyHandoffEntry(entry WorkItemEntry) handoffInfo {
 	kind := strings.ToLower(metaString(meta, "kind"))
 	status := strings.ToLower(metaString(meta, "status"))
 	source := strings.ToLower(metaString(meta, "source"))
+	base.source = source
 	if kind == "question" && source == "loop" {
 		base.isLoopQuestion = true
 	}
@@ -294,6 +296,11 @@ func workItemDiscussion(entries []WorkItemEntry) (discussing, unanswered bool, l
 			clear(open)
 		case WorkItemEntryKindAudit:
 			info := classifyHandoffEntry(*entry)
+			// Only loop-originated audit reports (CollabLoops.report failed / env_blocked)
+			// can transition local execution state; unrelated code/review audits must not.
+			if info.source != "loop" {
+				break
+			}
 			switch info.class {
 			case handoffTerminalFailed:
 				if handoffMatchesActiveLocalExec(info, lastDispatchRound, lastDispatchExecID) {

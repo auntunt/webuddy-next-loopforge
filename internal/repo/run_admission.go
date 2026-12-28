@@ -549,7 +549,14 @@ func (r *RunsRepo) CancelQueuedRun(id string) (bool, error) {
 			return nil
 		}
 		cancelled = true
-		return tx.Model(&runRow{}).Where("id = ?", id).Updates(map[string]any{"status": "cancelled", "admission_state": "unstarted", "revision": gorm.Expr("revision + 1"), "updated_at": time.Now().UTC()}).Error
+		return tx.Model(&runRow{}).Where("id = ?", id).Updates(map[string]any{
+			"status":           "cancelled",
+			"admission_state":  "unstarted",
+			"cancel_requested": false,
+			"pause_requested":  false,
+			"revision":         gorm.Expr("revision + 1"),
+			"updated_at":       time.Now().UTC(),
+		}).Error
 	})
 	return cancelled, err
 }

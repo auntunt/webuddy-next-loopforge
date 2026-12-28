@@ -154,6 +154,29 @@ func TestTicketBudgetProjectionPersistence(t *testing.T) {
 	if afterNew, ok := store.RunState(newRun.ID); !ok || afterNew.PauseRequested || afterNew.Status != "running" {
 		t.Fatalf("reading budget paused newly added run outside pending set: status=%q pauseRequested=%v", afterNew.Status, afterNew.PauseRequested)
 	}
+
+	// An active PauseClaimUntil lease prevents a concurrent budget read from executing Pause on claimed pending IDs.
+	claimedRun := domain.Run{
+		ID:               "budget-claimed-run",
+		Status:           "running",
+		PauseRequested:   false,
+		ExecutionContext: domain.TelemetryContext{ProjectID: "proj-claimed-run"},
+		CreatedAt:        time.Now().UTC(),
+	}
+	if err := store.PutRun(claimedRun); err != nil {
+		t.Fatal(err)
+	}
+	futureClaim := time.Now().UTC().Add(time.Minute)
+	if _, err := store.WorkItemBudgets.Update(scope.TicketID, defaultTicketTokenLimit, func(b *repo.WorkItemTicketBudget) {
+		b.PendingPauseRunIDs = []string{claimedRun.ID}
+		b.PauseClaimUntil = &futureClaim
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = buildTicketBudgetProjection(d, resolvedTicketScope{TicketID: "ticket", Runs: []domain.Run{claimedRun}})
+	if afterClaimed, ok := store.RunState(claimedRun.ID); !ok || afterClaimed.PauseRequested || afterClaimed.Status != "running" {
+		t.Fatalf("concurrent budget read must not pause run while claim lease is active: status=%q pauseRequested=%v", afterClaimed.Status, afterClaimed.PauseRequested)
+	}
 }
 
 func TestWorkItemViewStateStatusOnlyPatch(t *testing.T) {

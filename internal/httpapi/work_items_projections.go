@@ -388,28 +388,57 @@ func buildTicketBudgetProjection(d *deps, scope resolvedTicketScope) ticketBudge
 		}
 	}
 	if len(cfg.PendingPauseRunIDs) > 0 && d != nil && d.engine != nil {
-		resolved := make(map[string]struct{}, len(cfg.PendingPauseRunIDs))
-		for _, rid := range cfg.PendingPauseRunIDs {
-			if err := d.engine.Pause(rid); err == nil {
-				paused = true
-				resolved[rid] = struct{}{}
-				continue
-			} else if d.repo != nil {
-				if cur, ok := d.repo.RunState(rid); ok {
-					if cur.PauseRequested || cur.Status == "paused" || cur.Status == "waiting" {
-						paused = true
-						resolved[rid] = struct{}{}
-						continue
-					}
-					if cur.Status != "running" && cur.Status != "queued" {
-						resolved[rid] = struct{}{}
-						continue
-					}
+		const ticketBudgetPauseClaimTTL = 30 * time.Second
+		var claimed []string
+		if budgets == nil {
+			claimed = append([]string(nil), cfg.PendingPauseRunIDs...)
+		} else {
+			now := time.Now().UTC()
+			if updated, err := budgets.Update(scope.TicketID, defaultTicketTokenLimit, func(c *repo.WorkItemTicketBudget) {
+				claimed = nil
+				if len(c.PendingPauseRunIDs) == 0 {
+					c.PauseClaimUntil = nil
+					return
 				}
-				log.Printf("ticket budget pause failed for run %s: %v", rid, err)
+				if c.PauseClaimUntil != nil && c.PauseClaimUntil.After(now) {
+					return
+				}
+				until := now.Add(ticketBudgetPauseClaimTTL)
+				c.PauseClaimUntil = &until
+				claimed = append([]string(nil), c.PendingPauseRunIDs...)
+			}); err != nil {
+				log.Printf("ticket budget pending-pause claim failed: %v", err)
+			} else {
+				cfg = updated
 			}
 		}
-		if len(resolved) > 0 {
+		if len(claimed) > 0 {
+			resolved := make(map[string]struct{}, len(claimed))
+			for _, rid := range claimed {
+				if err := d.engine.Pause(rid); err == nil {
+					paused = true
+					resolved[rid] = struct{}{}
+					continue
+				} else if d.repo != nil {
+					if cur, ok := d.repo.RunState(rid); ok {
+						// Never mark a still-running run resolved when Engine.Pause returned an error:
+						// PauseRequested may have been written before runner cancellation/interrupt failed.
+						if cur.Status != "running" && cur.Status != "queued" {
+							if cur.PauseRequested || cur.Status == "paused" || cur.Status == "waiting" {
+								paused = true
+							}
+							resolved[rid] = struct{}{}
+							continue
+						}
+						if cur.Status == "queued" && cur.PauseRequested {
+							paused = true
+							resolved[rid] = struct{}{}
+							continue
+						}
+					}
+					log.Printf("ticket budget pause failed for run %s: %v", rid, err)
+				}
+			}
 			filterRemaining := func(ids []string) []string {
 				var remaining []string
 				for _, id := range ids {
@@ -420,9 +449,11 @@ func buildTicketBudgetProjection(d *deps, scope resolvedTicketScope) ticketBudge
 				return remaining
 			}
 			cfg.PendingPauseRunIDs = filterRemaining(cfg.PendingPauseRunIDs)
+			cfg.PauseClaimUntil = nil
 			if budgets != nil {
 				if updated, err := budgets.Update(scope.TicketID, defaultTicketTokenLimit, func(c *repo.WorkItemTicketBudget) {
 					c.PendingPauseRunIDs = filterRemaining(c.PendingPauseRunIDs)
+					c.PauseClaimUntil = nil
 				}); err != nil {
 					log.Printf("ticket budget pending-pause update failed: %v", err)
 				} else {
