@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -32,6 +33,7 @@ import (
 //   - cookie-session pair (exam_session + exam_session.sig) with Secure + HttpOnly + SameSite=Lax
 //     requiring X-Forwarded-Proto: https
 //   - Strict Same-Origin CSRF guard on POST/PUT/PATCH/DELETE (rejecting Origin mismatch with 403 CSRF_ORIGIN_MISMATCH)
+//
 // And verifies that WITHOUT sending ANY browser cookies (simulating WKWebView/WebKitGTK 3rd-party cookie blocking)
 // and WITHOUT putting long-lived tokens in URLs, first load, next page, refresh, data submit, and isolated
 // per-user reset all succeed, while 1-active-preview queuing preserves active previews and old snapshots!
@@ -1215,74 +1217,232 @@ http.createServer((req,res)=>{ res.setHeader('Content-Type','application/json');
 }
 
 func TestDetectPreviewQuickPaths_CleanRoutesVsStaticHTML(t *testing.T) {
-	t.Run("clean_route_server_index_returns_clean_paths", func(t *testing.T) {
-		repo := t.TempDir()
-		if err := os.MkdirAll(filepath.Join(repo, "server"), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.MkdirAll(filepath.Join(repo, "public"), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		for _, f := range []string{"exam.html", "login.html", "admin.html"} {
-			if err := os.WriteFile(filepath.Join(repo, "public", f), []byte("<html></html>"), 0o644); err != nil {
-				t.Fatal(err)
+	// Because public/index.html exists, public/ is the served static root and root-level about.html is excluded.
+	publicOnly := []string{"/", "/admin.html", "/login.html", "/reports.html"}
+	for _, tc := range []struct {
+		name string
+		doc  string
+		want []string
+	}{
+		{"contract_overrides_html", `version: 1
+preview:
+  runtime: node
+  command: node server/index.js
+  quick_paths: ["/login", "/dashboard", " /login ", "/admin", "/"]
+`, []string{"/login", "/dashboard", "/admin", "/"}},
+		{"static_discovery", "", publicOnly},
+		{"malformed_contract", "version: [", publicOnly},
+		{"invalid_contract", "version: 1\npreview:\n  runtime: static\n  quick_paths: [\"//other.example\"]\n", publicOnly},
+		{"no_explicit_paths", "version: 1\npreview:\n  runtime: static\n", []string{"/", "/about.html", "/admin.html"}},
+		{"static_dir_dist", "version: 1\npreview:\n  runtime: static\n  static_dir: dist\n", []string{"/", "/dashboard.html"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			write := func(rel, content string) {
+				t.Helper()
+				path := filepath.Join(root, rel)
+				if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+					t.Fatal(err)
+				}
 			}
-		}
-		vnetServer := `
-const express = require('express');
-const app = express();
-app.get('/login', (req, res) => res.sendFile('login.html'));
-app.get('/exam', (req, res) => res.sendFile('exam.html'));
-app.get('/result', (req, res) => res.sendFile('result.html'));
-app.get('/admin', (req, res) => res.sendFile('admin.html'));
-`
-		if err := os.WriteFile(filepath.Join(repo, "server", "index.js"), []byte(vnetServer), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		got := detectPreviewQuickPaths(repo)
-		want := []string{"/", "/login", "/exam", "/result", "/admin"}
-		if !reflect.DeepEqual(got, want) {
-			t.Fatalf("expected clean quickPaths %#v, got %#v", want, got)
-		}
-	})
-
-	t.Run("express_static_only_wexam_164bf198_falls_through_to_html_paths", func(t *testing.T) {
-		repo := t.TempDir()
-		if err := os.MkdirAll(filepath.Join(repo, "server"), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.MkdirAll(filepath.Join(repo, "public"), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		for _, f := range []string{"exam.html", "login.html", "admin.html", "result.html"} {
-			if err := os.WriteFile(filepath.Join(repo, "public", f), []byte("<html></html>"), 0o644); err != nil {
-				t.Fatal(err)
+			for _, name := range []string{"public/admin.html", "public/login.html", "public/reports.html",
+				"public/index.html", "public/404.html", "500.html", "about.html", "admin.html", ".hidden.html",
+				"dist/index.html", "dist/dashboard.html"} {
+				write(name, "")
 			}
-		}
-		// Matches WExam origin/main 164bf198 server/index.js (express.static + ADMIN_HOST adminOnly array, NO /login or /exam clean routes).
-		wexamMainServer := `
-const express = require('express');
-const path = require('path');
-const app = express();
-const ADMIN_HOST = (process.env.ADMIN_HOST || '').toLowerCase();
-if (ADMIN_HOST) {
-  app.use((req, res, next) => {
-    const adminOnly = ['/admin.html', '/js/admin.js'];
-    if (!isAdminHost && adminOnly.includes(req.path)) return res.status(404).send('Not Found');
-    next();
-  });
+			write("server/index.js", "app.get('/login', handler)")
+			if tc.doc != "" {
+				write(".webuddy/ade.yaml", tc.doc)
+			}
+			if got := detectPreviewQuickPaths(root); !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+		})
+	}
 }
-app.use(express.static(path.join(__dirname, '..', 'public')));
-`
-		if err := os.WriteFile(filepath.Join(repo, "server", "index.js"), []byte(wexamMainServer), 0o644); err != nil {
-			t.Fatal(err)
+
+func TestPreviewDemoSeedMarker(t *testing.T) {
+	spec := dockerPreviewRunSpec{DataDir: t.TempDir()}
+	if script := buildDockerPreviewEntryScript(spec); !strings.Contains(script, "/data/.ade_seeded") || !strings.Contains(script, "seed_demo.js") {
+		t.Fatal("expected generic demo seed marker for an empty data directory")
+	}
+	if err := os.WriteFile(filepath.Join(spec.DataDir, "existing.db"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(buildDockerPreviewEntryScript(spec), "seed_demo.js") {
+		t.Fatal("implicit seeding should leave existing databases alone")
+	}
+	spec.SeedCommands = [][]string{{"node", "custom.js"}}
+	spec.SeedMarker = "custom.marker"
+	if script := buildDockerPreviewEntryScript(spec); !strings.Contains(script, "/data/custom.marker") || !strings.Contains(script, "custom.js") {
+		t.Fatal("explicit seed must retain its own marker")
+	}
+}
+
+func TestExternalPreviewLaunchURL(t *testing.T) {
+	const path = "/app-preview/_cand/Cand-1/_auth?code=test%2Bvalue"
+	for _, tc := range []struct{ raw, want string }{
+		{" https://preview.example.com/ ", "https://preview.example.com"},
+		{"http://preview.example.com", "http://preview.example.com"},
+		{"HTTP://127.0.0.1:9090/", "http://127.0.0.1:9090"},
+		{"HTTPS://preview.example.com:8443", "https://preview.example.com:8443"},
+		{"http://[::1]:9090", "http://[::1]:9090"},
+	} {
+		got, isolated := formatExternalPreviewLaunchURL(tc.raw, "Cand-1", path)
+		if !isolated || got != tc.want+path {
+			t.Errorf("%q gave %q isolated=%v", tc.raw, got, isolated)
 		}
-		got := detectPreviewQuickPaths(repo)
-		want := []string{"/", "/admin.html", "/login.html"}
-		if !reflect.DeepEqual(got, want) {
-			t.Fatalf("expected static HTML quickPaths %#v, got %#v", want, got)
+	}
+
+	for _, origin := range []string{
+		"", "  ", "javascript:alert(1)", "data:text/html,example", "file:///path", "ftp://example.com",
+		"preview.example.com", "//example.com", "https:///missing", "http://:9000", "https://user@example.com",
+		"https://example.com?", "https://example.com?a=1", "https://example.com#", "https://example.com/#frag",
+		"https://example.com/path", "https://example.com/%2f", "https://example.com//", "https://bad host",
+		"https://*", "https://*.", "https://*.*.example.com", "https://foo.*.example.com", "https://*..example.com",
+		"https://*.foo_bar.example.com", "https://*.-invalid.example.com", "https://*.example.com:65536",
+		"https://*.example.com:", "https://*.example.com:abc", "https://[broken", "https://example.com:0",
+		"https://*." + strings.Repeat("a", 64) + ".example.com",
+	} {
+		if got, isolated := formatExternalPreviewLaunchURL(origin, "Cand-1", path); isolated || got != "" {
+			t.Errorf("accepted invalid origin %q", origin)
 		}
-	})
+	}
+	for _, invalid := range []string{"", "relative", "https://other.example", "//other.example", "/%2Fother.example", "/\\other.example", "/x\r\n"} {
+		if got, isolated := formatExternalPreviewLaunchURL("https://preview.example.com", "Cand-1", invalid); isolated || got != "" {
+			t.Errorf("accepted unsafe launch path %q", invalid)
+		}
+	}
+}
+
+func TestExternalPreviewWildcardOrigin(t *testing.T) {
+	const path = "/app-preview/_cand/example/"
+	prefix := strings.Repeat("same-prefix-", 10)
+	validLabel := regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?$`)
+	for _, port := range []string{"", ":8443"} {
+		origin := "https://*.preview.example.com" + port + "/"
+		seen := make(map[string]bool)
+		for _, id := range []string{"Cand-1", "cand-1", "cand_1", "---", "中文?!", prefix + "a", prefix + "b"} {
+			got, ok := formatExternalPreviewLaunchURL(origin, id, path)
+			again, _ := formatExternalPreviewLaunchURL(origin, id, path)
+			label, _, _ := strings.Cut(strings.TrimPrefix(got, "https://"), ".")
+			if !ok || got != again || got != "https://"+label+".preview.example.com"+port+path ||
+				len(label) > 63 || !validLabel.MatchString(label) || seen[label] {
+				t.Errorf("invalid or duplicate wildcard URL for %q: %q", id, got)
+			}
+			seen[label] = true
+		}
+	}
+}
+
+func TestCandidatePreviewLaunchExternalOrigin(t *testing.T) {
+	t.Setenv("AGENTFLOW_AUTH_REQUIRED", "0")
+	const origin = "https://preview.example.com"
+	t.Setenv("WEBUDDY_PREVIEW_EXTERNAL_ORIGIN", origin+"/")
+	prev := defaultCandidatePreviewMgr
+	defaultCandidatePreviewMgr = newCandidatePreviewManager()
+	defaultCandidatePreviewMgr.rootDir = t.TempDir()
+	t.Cleanup(func() { defaultCandidatePreviewMgr = prev })
+
+	store, err := repo.OpenTest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	srv := New(store, engine.New(store, runtime.NewManager(t.TempDir())), tracker.NewService(), "", "")
+	upstream := httptest.NewServer(http.NotFoundHandler())
+	defer upstream.Close()
+	const base = "/api/webuddy/preview/candidates/cand-external/"
+	request := func(method, path, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, req)
+		return w
+	}
+	type response struct {
+		Auth     string `json:"authBootstrapUrl"`
+		External string `json:"externalLaunchUrl"`
+		Isolated *bool  `json:"originIsolated"`
+	}
+	read := func(w *httptest.ResponseRecorder) response {
+		t.Helper()
+		var dto response
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &dto) != nil || dto.Isolated == nil {
+			t.Fatalf("unexpected preview response (HTTP %d)", w.Code)
+		}
+		return dto
+	}
+
+	for _, body := range []string{fmt.Sprintf(`{"projectId":"proj-1","upstreamUrl":%q}`, upstream.URL), `{"projectId":"proj-1"}`} {
+		launch := read(request(http.MethodPost, base+"launch", body))
+		if !*launch.Isolated || !strings.HasPrefix(launch.Auth, "/app-preview/_cand/cand-external/_auth?code=") || launch.External != origin+launch.Auth {
+			t.Fatal("expected an isolated launch URL matching the relative bootstrap URL")
+		}
+		if w := request(http.MethodGet, launch.External, ""); w.Code != http.StatusFound || !strings.HasPrefix(w.Header().Get("Location"), "/app-preview/_s/") {
+			t.Fatalf("external bootstrap failed (HTTP %d)", w.Code)
+		}
+		if w := request(http.MethodGet, launch.Auth, ""); w.Code != http.StatusUnauthorized {
+			t.Fatalf("expected one-time bootstrap to reject replay (HTTP %d)", w.Code)
+		}
+	}
+	status := read(request(http.MethodGet, base+"status?projectId=proj-1", ""))
+	if !*status.Isolated || status.Auth != "" || status.External != "" {
+		t.Fatal("status should report isolation without issuing bootstrap URLs")
+	}
+	t.Setenv("WEBUDDY_PREVIEW_EXTERNAL_ORIGIN", "https://invalid.example/path")
+	launch := read(request(http.MethodPost, base+"launch", `{"projectId":"proj-1"}`))
+	if *launch.Isolated || launch.External != "" || launch.Auth == "" {
+		t.Fatal("invalid origins should retain only the relative bootstrap URL")
+	}
+
+	// Same origin as the platform request (httptest default host is example.com) must NOT report originIsolated=true.
+	t.Setenv("WEBUDDY_PREVIEW_EXTERNAL_ORIGIN", "http://example.com:80")
+	sameOrigin := read(request(http.MethodPost, base+"launch", `{"projectId":"proj-1"}`))
+	if *sameOrigin.Isolated || !strings.HasPrefix(sameOrigin.External, "http://example.com:80/app-preview/_cand/cand-external/_auth?code=") {
+		t.Fatalf("same-origin external URL must report originIsolated=false, got isolated=%v url=%q", *sameOrigin.Isolated, sameOrigin.External)
+	}
+}
+
+func TestShouldSkipImplicitSeed_RetriesAfterPartialFailure(t *testing.T) {
+	emptyDir := t.TempDir()
+	if shouldSkipImplicitSeed(emptyDir) {
+		t.Fatal("empty data dir must not skip implicit seed")
+	}
+
+	legacyDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(legacyDir, "app.db"), []byte("legacy"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !shouldSkipImplicitSeed(legacyDir) {
+		t.Fatal("legacy data dir with existing db and no attempt marker must skip implicit seed")
+	}
+
+	partialDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(partialDir, "app.db"), []byte("partial"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(partialDir, defaultPreviewSeedAttemptMarker), []byte("pending\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if shouldSkipImplicitSeed(partialDir) {
+		t.Fatal("data dir with attempt marker and partial db must retry implicit seed")
+	}
+
+	seededDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(seededDir, defaultPreviewSeedMarker), []byte("ok\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(seededDir, defaultPreviewSeedAttemptMarker), []byte("stale\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !shouldSkipImplicitSeed(seededDir) {
+		t.Fatal("completed seed marker must skip implicit seed")
+	}
 }
 
 func TestPreviewRewriteDynamicLocationAssignments_B2b(t *testing.T) {

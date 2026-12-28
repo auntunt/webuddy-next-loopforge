@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -28,6 +29,7 @@ const (
 )
 
 var (
+	adeErrorPageRe     = regexp.MustCompile(`^[45][0-9]{2}\.html$`)
 	adeEnvKeyRe        = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 	adeSafeTokenRe     = regexp.MustCompile(`^[A-Za-z0-9._/@:+=,-]+$`)
 	adeBlockedEnvNames = map[string]bool{
@@ -92,7 +94,7 @@ type ADEPreviewSpec struct {
 	Entry      string            `yaml:"entry,omitempty" json:"entry,omitempty"`
 	StaticDir  string            `yaml:"static_dir,omitempty" json:"static_dir,omitempty"`
 	Env        map[string]string `yaml:"env,omitempty" json:"env,omitempty"`
-	QuickPaths []string          `yaml:"quick_paths,omitempty" json:"quick_paths,omitempty"`
+	QuickPaths []string          `yaml:"quick_paths,omitempty" json:"quickPaths,omitempty"`
 }
 
 type ADEHealthcheckSpec struct {
@@ -161,17 +163,25 @@ func validateContractRelPath(raw, field string) (string, error) {
 
 func validateContractURLPath(raw, field string) (string, error) {
 	p := strings.TrimSpace(raw)
-	if p == "" {
-		return "", nil
-	}
-	if strings.ContainsAny(p, "\x00\r\n\\") {
-		return "", fmt.Errorf("%s 包含非法字符: %q", field, raw)
-	}
-	if !strings.HasPrefix(p, "/") || strings.HasPrefix(p, "//") {
+	u, err := url.Parse(p)
+	if err != nil || u.Scheme != "" || u.Host != "" ||
+		!strings.HasPrefix(p, "/") || strings.HasPrefix(p, "//") || strings.HasPrefix(u.Path, "//") {
 		return "", fmt.Errorf("%s 必须是以单个 '/' 开头的站内路径: %q", field, raw)
 	}
-	if hasRawParentTraversal(p) {
+	// Check escaped separators and controls across the untrimmed raw URL before returning it.
+	decoded, err := url.PathUnescape(raw)
+	if err != nil || strings.ContainsRune(decoded, '\\') || strings.IndexFunc(decoded, unicode.IsControl) >= 0 {
+		return "", fmt.Errorf("%s 包含非法字符: %q", field, raw)
+	}
+	// Check traversal only on decoded path segments so names like /reports/v1..v2.html
+	// and queries like /search?range=1..10 remain valid.
+	decodedPath, err := url.PathUnescape(u.Path)
+	if err != nil || strings.ContainsRune(decodedPath, '\\') || strings.HasPrefix(decodedPath, "//") || hasRawParentTraversal(decodedPath) {
 		return "", fmt.Errorf("%s 禁止包含 '..': %q", field, raw)
+	}
+	first, _, _ := strings.Cut(strings.TrimPrefix(u.Path, "/"), "/")
+	if strings.Contains(first, ":") {
+		return "", fmt.Errorf("%s 禁止包含 URL 协议: %q", field, raw)
 	}
 	return p, nil
 }
@@ -375,8 +385,9 @@ func ValidateADEContract(c *ADEContract) error {
 
 	entry := strings.TrimSpace(c.Preview.Entry)
 	if entry != "" {
-		if strings.HasPrefix(entry, "/") {
-			entry, err = validateContractURLPath(entry, "preview.entry")
+		first, _, _ := strings.Cut(entry, "/")
+		if strings.HasPrefix(entry, "/") || strings.Contains(first, ":") {
+			entry, err = validateContractURLPath(c.Preview.Entry, "preview.entry")
 		} else {
 			entry, err = validateContractRelPath(entry, "preview.entry")
 		}
@@ -390,16 +401,19 @@ func ValidateADEContract(c *ADEContract) error {
 		return err
 	}
 
+	var quickPaths []string
+	seen := make(map[string]bool, len(c.Preview.QuickPaths))
 	for i, qp := range c.Preview.QuickPaths {
 		cleanQP, err := validateContractURLPath(qp, fmt.Sprintf("preview.quick_paths[%d]", i))
 		if err != nil {
 			return err
 		}
-		if cleanQP == "" {
-			cleanQP = "/"
+		if !seen[cleanQP] {
+			seen[cleanQP] = true
+			quickPaths = append(quickPaths, cleanQP)
 		}
-		c.Preview.QuickPaths[i] = cleanQP
 	}
+	c.Preview.QuickPaths = quickPaths
 
 	// Healthcheck validation
 	if c.Healthcheck.TimeoutSec < 0 || c.Healthcheck.TimeoutSec > maxADEHealthTimeoutSec {
@@ -697,39 +711,76 @@ func firstSafeFile(absRoot, evalRoot string, candidates ...string) string {
 	return ""
 }
 
+// DiscoverStaticQuickPaths lists top-level HTML entrypoints for previews without explicit routes.
+// When public/index.html exists it scans only public/; otherwise it checks public/ and the root directory.
+func DiscoverStaticQuickPaths(root string) []string {
+	absRoot, evalRoot, err := resolveSafeRootDir(root)
+	if err != nil {
+		return []string{"/"}
+	}
+	return detectQuickPathsForContract(absRoot, evalRoot)
+}
+
+// DiscoverStaticQuickPathsInDir lists top-level HTML entrypoints relative to the served static directory.
+func DiscoverStaticQuickPathsInDir(root, staticDir string) []string {
+	absRoot, evalRoot, err := resolveSafeRootDir(root)
+	if err != nil {
+		return []string{"/"}
+	}
+	rel, err := validateContractRelPath(staticDir, "preview.static_dir")
+	if err != nil {
+		return []string{"/"}
+	}
+	if rel == "" {
+		rel = "."
+	}
+	return discoverQuickPathsInDirs(absRoot, evalRoot, rel)
+}
+
 func detectQuickPathsForContract(absRoot, evalRoot string) []string {
+	if hasSafeFileInRoot(absRoot, evalRoot, "public/index.html") {
+		return discoverQuickPathsInDirs(absRoot, evalRoot, "public")
+	}
+	return discoverQuickPathsInDirs(absRoot, evalRoot, "public", ".")
+}
+
+func discoverQuickPathsInDirs(absRoot, evalRoot string, dirs ...string) []string {
+	const maxPages = 32
 	paths := []string{"/"}
-	seen := map[string]bool{"/": true}
-	if raw, ok := readSafeRegularInRoot(absRoot, evalRoot, "server/index.js", 512<<10); ok && hasSafeFileInRoot(absRoot, evalRoot, "public/exam.html") {
-		src := string(raw)
-		hasRoute := func(route string) bool {
-			return strings.Contains(src, "'"+route+"'") || strings.Contains(src, `"`+route+`"`) || strings.Contains(src, "`"+route+"`")
+	seen := make(map[string]bool)
+	for _, dir := range dirs {
+		if !hasSafeDirInRoot(absRoot, evalRoot, dir) {
+			continue
 		}
-		if (hasRoute("/login") && hasRoute("/exam")) || ((strings.Contains(src, "endsWith('.html')") || strings.Contains(src, `endsWith(".html")`)) && (strings.Contains(src, "404") || strings.Contains(src, "403") || strings.Contains(src, "redirect"))) {
-			for _, u := range []string{"/login", "/exam", "/result", "/admin"} {
-				if !seen[u] {
-					seen[u] = true
-					paths = append(paths, u)
-				}
+		entries, err := os.ReadDir(filepath.Join(absRoot, dir))
+		if err != nil {
+			continue
+		}
+		// ReadDir sorts by name. Limit each directory before merging multiple directories.
+		count := 0
+		for _, entry := range entries {
+			name := entry.Name()
+			lower := strings.ToLower(name)
+			if !strings.HasSuffix(lower, ".html") || strings.HasPrefix(name, ".") || seen[name] {
+				continue
 			}
-			return paths
+			if lower == "index.html" || adeErrorPageRe.MatchString(lower) {
+				continue
+			}
+			path := "/" + url.PathEscape(name)
+			if _, err := validateContractURLPath(path, "preview.quick_paths"); err != nil || !hasSafeFileInRoot(absRoot, evalRoot, filepath.Join(dir, name)) {
+				continue
+			}
+			seen[name] = true
+			paths = append(paths, path)
+			count++
+			if count == maxPages {
+				break
+			}
 		}
 	}
-	for _, c := range []struct {
-		file string
-		url  string
-	}{
-		{"public/admin.html", "/admin.html"},
-		{"public/login.html", "/login.html"},
-		{"admin.html", "/admin.html"},
-		{"login.html", "/login.html"},
-	} {
-		if hasSafeFileInRoot(absRoot, evalRoot, c.file) && !seen[c.url] {
-			seen[c.url] = true
-			paths = append(paths, c.url)
-		}
-	}
-	return paths
+	sort.Strings(paths[1:])
+	return paths[:min(len(paths), maxPages+1)]
 }
 
 func resolveSafeNodeStartCommand(absRoot, evalRoot string, pkg adePkgJSON) string {
@@ -890,7 +941,7 @@ func DetectADEContractPreset(snapDir string) (ADEContract, ADEPresetMatch, error
 		contract := ADEContract{
 			Version:     ADEContractSchemaVersion,
 			Build:       ADEBuildSpec{Commands: buildCmds, TimeoutSec: 120},
-			Preview:     ADEPreviewSpec{Runtime: "static", StaticDir: "dist", Entry: "index.html", QuickPaths: quickPaths},
+			Preview:     ADEPreviewSpec{Runtime: "static", StaticDir: "dist", Entry: "index.html", QuickPaths: discoverQuickPathsInDirs(absRoot, evalRoot, "dist")},
 			Healthcheck: baseHealth,
 			Verify:      ADEVerifySpec{Commands: verifyCmds, AutoTestSuite: "smoke"},
 		}
@@ -914,7 +965,7 @@ func DetectADEContractPreset(snapDir string) (ADEContract, ADEPresetMatch, error
 		contract := ADEContract{
 			Version:     ADEContractSchemaVersion,
 			Build:       ADEBuildSpec{Commands: buildCmds, TimeoutSec: 120},
-			Preview:     ADEPreviewSpec{Runtime: "static", StaticDir: "dist", Entry: "index.html", QuickPaths: quickPaths},
+			Preview:     ADEPreviewSpec{Runtime: "static", StaticDir: "dist", Entry: "index.html", QuickPaths: discoverQuickPathsInDirs(absRoot, evalRoot, "dist")},
 			Healthcheck: baseHealth,
 			Verify:      ADEVerifySpec{Commands: verifyCmds, AutoTestSuite: "smoke"},
 		}
@@ -942,7 +993,7 @@ func DetectADEContractPreset(snapDir string) (ADEContract, ADEPresetMatch, error
 		contract := ADEContract{
 			Version:     ADEContractSchemaVersion,
 			Build:       ADEBuildSpec{Commands: buildCmds, TimeoutSec: 120},
-			Preview:     ADEPreviewSpec{Runtime: "static", StaticDir: staticDir, Entry: "index.html", QuickPaths: quickPaths},
+			Preview:     ADEPreviewSpec{Runtime: "static", StaticDir: staticDir, Entry: "index.html", QuickPaths: discoverQuickPathsInDirs(absRoot, evalRoot, staticDir)},
 			Healthcheck: baseHealth,
 			Verify:      ADEVerifySpec{Commands: verifyCmds, AutoTestSuite: "smoke"},
 		}
@@ -950,7 +1001,7 @@ func DetectADEContractPreset(snapDir string) (ADEContract, ADEPresetMatch, error
 		return contract, ADEPresetMatch{Preset: "webpack_spa", Confidence: "high", Reason: "检测到 Webpack SPA 配置/依赖", DetectedFiles: detected}, nil
 	}
 
-	// 7. Node Server (Express / Koa / Fastify / WExam)
+	// 7. Node Server (Express / Koa / Fastify)
 	if hasPkg || hasSafeFileInRoot(absRoot, evalRoot, "server/index.js") || hasSafeFileInRoot(absRoot, evalRoot, "server.js") {
 		startCmd := resolveSafeNodeStartCommand(absRoot, evalRoot, pkg)
 		if startCmd != "" {
@@ -965,10 +1016,7 @@ func DetectADEContractPreset(snapDir string) (ADEContract, ADEPresetMatch, error
 			}
 			var seed ADESeedSpec
 			if hasSafeFileInRoot(absRoot, evalRoot, "scripts/seed_demo.js") {
-				seed = ADESeedSpec{
-					Commands:   []string{"node scripts/seed_demo.js"},
-					MarkerFile: "exam.db",
-				}
+				seed.Commands = []string{"node scripts/seed_demo.js"}
 				detected = append(detected, "scripts/seed_demo.js")
 			}
 			var buildCmds []string
@@ -1052,7 +1100,7 @@ func DetectADEContractPreset(snapDir string) (ADEContract, ADEPresetMatch, error
 	if hasSafeFileInRoot(absRoot, evalRoot, "public/index.html") {
 		contract := ADEContract{
 			Version:     ADEContractSchemaVersion,
-			Preview:     ADEPreviewSpec{Runtime: "static", StaticDir: "public", Entry: "index.html", QuickPaths: quickPaths},
+			Preview:     ADEPreviewSpec{Runtime: "static", StaticDir: "public", Entry: "index.html", QuickPaths: discoverQuickPathsInDirs(absRoot, evalRoot, "public")},
 			Healthcheck: baseHealth,
 		}
 		_ = ValidateADEContract(&contract)
@@ -1061,7 +1109,7 @@ func DetectADEContractPreset(snapDir string) (ADEContract, ADEPresetMatch, error
 	if hasSafeFileInRoot(absRoot, evalRoot, "index.html") {
 		contract := ADEContract{
 			Version:     ADEContractSchemaVersion,
-			Preview:     ADEPreviewSpec{Runtime: "static", StaticDir: ".", Entry: "index.html", QuickPaths: quickPaths},
+			Preview:     ADEPreviewSpec{Runtime: "static", StaticDir: ".", Entry: "index.html", QuickPaths: discoverQuickPathsInDirs(absRoot, evalRoot, ".")},
 			Healthcheck: baseHealth,
 		}
 		_ = ValidateADEContract(&contract)
