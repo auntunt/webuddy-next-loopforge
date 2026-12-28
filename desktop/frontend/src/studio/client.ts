@@ -16,6 +16,7 @@ import type {
   WorkItemPolicy,
   WorkItemROI,
   WorkItemSmartEntryResult,
+  WorkItemViewState,
 } from '../lib/types';
 
 export type {
@@ -34,6 +35,7 @@ export type {
   WorkItemPolicy,
   WorkItemROI,
   WorkItemSmartEntryResult,
+  WorkItemViewState,
 };
 
 export interface CompanionStudioConfig {
@@ -293,6 +295,7 @@ export interface CollabTopic {
   maxAttempts?: number;
   maxDurationSec?: number;
   deliveryStage?: string;
+  viewState?: WorkItemViewState;
   hasCandidate?: boolean;
   key?: string;
   kind?: string;
@@ -980,6 +983,7 @@ export function workItemToCollabTopic(wi: WorkItem): CollabTopic {
     signerUserId: wi.signerUserId,
     signerName: wi.signerName,
     deliveryStage: wi.deliveryStage,
+    viewState: wi.viewState,
     hasCandidate: Boolean(wi.currentCandidateId),
     policy: wi.policy,
     canvasLayout: wi.canvasLayout,

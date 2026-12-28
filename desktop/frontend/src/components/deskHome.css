@@ -1,3 +1,4 @@
+@layer legacy {
 /* The start window uses its own tokens. Workspaces, terminals and dialogs keep theirs. */
 .wb-desk {
   --paper: #fff;
@@ -941,4 +942,5 @@
 .wb-local-collapse-actions .wb-more {
   margin-left: 0;
   gap: 6px;
+}
 }

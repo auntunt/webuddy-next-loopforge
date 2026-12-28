@@ -102,11 +102,15 @@ export async function pickRepoFolder(): Promise<string> {
   return '';
 }
 
-export function openExternalURL(url: string): void {
+export async function openExternalURL(url: string): Promise<void> {
   if (typeof window === 'undefined') return;
-  if (window.go?.main?.App?.OpenExternalURL) {
-    void window.go.main.App.OpenExternalURL(url);
-    return;
+  try {
+    if (window.go?.main?.App?.OpenExternalURL) {
+      await window.go.main.App.OpenExternalURL(url);
+      return;
+    }
+  } catch {
+    // A disconnected Wails bridge can reject after the click. Try the browser below.
   }
   window.open(url, '_blank', 'noopener,noreferrer');
 }

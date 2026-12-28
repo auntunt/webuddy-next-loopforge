@@ -20,6 +20,8 @@ export interface CandidatePreviewLaunchResponse {
   authUrl?: string;
   previewUrl?: string;
   previewBaseUrl?: string;
+  externalLaunchUrl?: string;
+  originIsolated?: boolean;
   quickPaths?: string[];
   frozenCommitSha?: string;
   frozenTreeSha?: string;
@@ -269,6 +271,17 @@ export function resolvePreviewLaunchUrl(
   const cleanBase = apiBase.replace(/\/+$/, '');
   const cleanPath = raw.startsWith('/') ? raw : `/${raw}`;
   return `${cleanBase}${cleanPath}`;
+}
+
+export function resolveExternalPreviewUrl(externalUrl: string | undefined, previewUrl: string): string {
+  const raw = externalUrl?.trim() || previewUrl;
+  if (!raw) return '';
+  try {
+    const url = raw.startsWith('/') ? new URL(raw, previewUrl) : new URL(raw);
+    return url.protocol === 'http:' || url.protocol === 'https:' ? url.href : '';
+  } catch {
+    return '';
+  }
 }
 
 export type FetchLike = (input: string, init?: RequestInit) => Promise<{

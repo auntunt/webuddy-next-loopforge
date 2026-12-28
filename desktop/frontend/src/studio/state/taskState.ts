@@ -1,23 +1,94 @@
 import type { CollabTopic, CollabTopicDetail } from "../client";
 
+const NON_DISPATCH_EVENT_KINDS = new Set([
+  "status",
+  "outcome",
+  "command_ack",
+  "ack",
+  "cancel",
+  "cancelled",
+  "canceled",
+  "question",
+  "reply",
+  "receipt",
+  "progress",
+  "heartbeat",
+  "review",
+  "blocked",
+  "error",
+  "failed",
+  "done",
+  "completed",
+]);
+
+const NON_DISPATCH_STATUSES = new Set([
+  "cancelled",
+  "canceled",
+  "failed",
+  "error",
+  "done",
+  "completed",
+  "deferred",
+  "rejected",
+  "applied",
+  "ignored",
+  "review",
+  "waiting_human",
+  "blocked",
+  "stopped",
+  "exited",
+]);
+
+export function isStructuredDispatchEntry(entry: CollabTopicDetail["entries"][number]): boolean {
+  if (entry.kind !== "ai_session") return false;
+  if (!entry.metaJson) return entry.agentName === "Webuddy Studio";
+
+  let meta: Record<string, unknown>;
+  try {
+    meta = JSON.parse(entry.metaJson);
+  } catch {
+    return false;
+  }
+  if (!meta || typeof meta !== "object" || Array.isArray(meta)) return false;
+
+  const eventFields = [meta.kind, meta.type, meta.event, meta.action].filter(
+    (value): value is string => typeof value === "string" && value.trim() !== "",
+  );
+  if (eventFields.some((value) => NON_DISPATCH_EVENT_KINDS.has(value.trim().toLowerCase()))) {
+    return false;
+  }
+  if (typeof meta.commandId === "string" && meta.commandId.trim() !== "") return false;
+  if (
+    typeof meta.status === "string" &&
+    NON_DISPATCH_STATUSES.has(meta.status.trim().toLowerCase())
+  ) {
+    return false;
+  }
+
+  const dispatchEvent = eventFields.some((value) =>
+    /(^|[._:-])dispatch(ed)?($|[._:-])/i.test(value),
+  );
+  return (
+    dispatchEvent ||
+    meta.dispatch === true ||
+    meta.dispatched === true ||
+    (typeof meta.dispatch === "object" && meta.dispatch !== null && !Array.isArray(meta.dispatch))
+  );
+}
+
 export function taskTimeline(topic: CollabTopic, entries: CollabTopicDetail["entries"]) {
   let decision = -Infinity;
   let disagreement = -Infinity;
-  let dispatch = -Infinity;
+  const lastDispatchedAt = Date.parse(topic.viewState?.lastDispatchedAt ?? "");
+  let dispatch = Number.isFinite(lastDispatchedAt) ? lastDispatchedAt : -Infinity;
   let receipt = -Infinity;
   for (const entry of entries) {
     const time = Date.parse(entry.createdAt);
+    if (!Number.isFinite(time)) continue;
     if (entry.stance === "decision") decision = Math.max(decision, time);
     if (entry.stance === "disagree") disagreement = Math.max(disagreement, time);
     if (entry.kind === "fix_receipt") receipt = Math.max(receipt, time);
-    if (
-      entry.kind === "ai_session" &&
-      ((!entry.metaJson && entry.agentName === "Webuddy Studio") ||
-        (entry.summary?.startsWith("已交给 ") && entry.bodyMarkdown?.startsWith("执行项目：")) ||
-        entry.bodyMarkdown?.startsWith("已发起第") ||
-        entry.bodyMarkdown?.startsWith("本机执行器"))
-    )
-      dispatch = Math.max(dispatch, time);
+    if (isStructuredDispatchEntry(entry)) dispatch = Math.max(dispatch, time);
   }
   // Companion has no resolvedAt. Only fall back to updatedAt for discussions without a decision or receipt.
   const boundary =

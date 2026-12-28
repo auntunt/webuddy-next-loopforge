@@ -10,6 +10,7 @@ import {
 import type { deliverySheet } from '../state/deliverySheet';
 import {
   fetchCandidatePRStatus,
+  resolveExternalPreviewUrl,
   resolvePreviewLaunchUrl,
   type CandidatePRProgressResponse,
   type CandidatePRProgressStatus,
@@ -175,30 +176,35 @@ export function CandidateAcceptanceCard({
     prStatusRevision,
   ]);
 
+  const requestPreviewLaunch = async (entryPath = previewEntryPath) => {
+    const res = await fetch(
+      `${apiBase}/api/v1/work-items/${encodeURIComponent(topic.id)}/candidates/${encodeURIComponent(candidate.id)}/preview/launch`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          projectId: topic.projectId,
+          topicId: topic.id,
+          entryPath,
+          frozenCommitSha: extended.frozenCommitSha || '',
+          frozenTreeSha: extended.frozenTreeSha || '',
+        }),
+      },
+    );
+    const data = (await res.json().catch(() => ({}))) as CandidatePreviewLaunchResponse;
+    if (!res.ok && res.status !== 202) {
+      throw new Error(data.error || `启动隔离体验失败 (HTTP ${res.status})`);
+    }
+    return data;
+  };
+
   const launchPreview = async (entryPath = previewEntryPath) => {
     if (previewBusy || disabled) return;
     setPreviewBusy(true);
     setPreviewError('');
     setPreviewNotice('');
     try {
-      const res = await fetch(
-        `${apiBase}/api/v1/work-items/${encodeURIComponent(topic.id)}/candidates/${encodeURIComponent(candidate.id)}/preview/launch`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            projectId: topic.projectId,
-            topicId: topic.id,
-            entryPath,
-            frozenCommitSha: extended.frozenCommitSha || '',
-            frozenTreeSha: extended.frozenTreeSha || '',
-          }),
-        },
-      );
-      const data = (await res.json().catch(() => ({}))) as CandidatePreviewLaunchResponse;
-      if (!res.ok && res.status !== 202) {
-        throw new Error(data.error || `启动隔离体验失败 (HTTP ${res.status})`);
-      }
+      const data = await requestPreviewLaunch(entryPath);
       setPreviewEntryPath(entryPath);
       setPreviewState(data);
       updatePreviewOpen(true);
@@ -207,6 +213,26 @@ export function CandidateAcceptanceCard({
     } catch (err) {
       setPreviewError(err instanceof Error ? err.message : String(err));
       updatePreviewOpen(true);
+    } finally {
+      setPreviewBusy(false);
+    }
+  };
+
+  const openPreviewInBrowser = async () => {
+    if (previewBusy || disabled) return;
+    setPreviewBusy(true);
+    setPreviewError('');
+    try {
+      // Request a fresh one-time auth code so opening externally never replays the iframe's consumed code.
+      const data = await requestPreviewLaunch(previewEntryPath);
+      const freshPreviewUrl = resolvePreviewLaunchUrl(apiBase, data);
+      const freshExternalUrl = resolveExternalPreviewUrl(data.externalLaunchUrl, freshPreviewUrl);
+      if (!freshExternalUrl) {
+        throw new Error('未能获取有效的浏览器体验链接');
+      }
+      await openExternalURL(freshExternalUrl);
+    } catch (err) {
+      setPreviewError(err instanceof Error ? err.message : String(err));
     } finally {
       setPreviewBusy(false);
     }
@@ -365,6 +391,11 @@ export function CandidateAcceptanceCard({
     '点击「立即体验」在隔离应用环境中操作首屏、翻页、刷新、提交与重置，验证原问题已解决且正常流程可用。';
   const isSuperseded = Boolean(candidate.invalidatedByCandidateId);
   const previewLaunchUrl = resolvePreviewLaunchUrl(apiBase, previewState);
+  const externalPreviewUrl =
+    previewState?.state === 'running' || previewState?.running
+      ? resolveExternalPreviewUrl(previewState.externalLaunchUrl, previewLaunchUrl)
+      : '';
+  const fullscreen = previewFullscreen && !!previewLaunchUrl;
 
   const ruleCandidate = detail
     ? deriveReusableRuleCandidate({
@@ -665,9 +696,9 @@ export function CandidateAcceptanceCard({
         </div>
       )}
 
-      {previewOpen && previewLaunchUrl && (
+      {previewOpen && (previewLaunchUrl || externalPreviewUrl) && (
         <>
-          {previewFullscreen && (
+          {fullscreen && (
             <button
               type="button"
               aria-label="退出预览全屏"
@@ -677,7 +708,7 @@ export function CandidateAcceptanceCard({
           )}
           <div
             data-wb="isolated-app-preview"
-            data-fullscreen={previewFullscreen ? 'true' : 'false'}
+            data-fullscreen={fullscreen ? 'true' : 'false'}
             className="mt-2.5 overflow-hidden rounded-lg border border-[var(--border)]"
           >
             <div
@@ -701,22 +732,32 @@ export function CandidateAcceptanceCard({
               <div className="flex flex-wrap items-center gap-1">
                 <button
                   type="button"
-                  data-wb="preview-fullscreen-toggle"
-                  onClick={() => setPreviewFullscreen((v) => !v)}
-                  className="inline-flex items-center gap-1"
+                  data-wb="preview-open-external"
+                  disabled={previewBusy || !externalPreviewUrl}
+                  onClick={() => void openPreviewInBrowser()}
                 >
-                  {previewFullscreen ? (
-                    <>
-                      <Minimize2Icon size={12} />
-                      退出全屏
-                    </>
-                  ) : (
-                    <>
-                      <Maximize2Icon size={12} />
-                      展开全屏
-                    </>
-                  )}
+                  在浏览器打开体验 ↗
                 </button>
+                {previewLaunchUrl && (
+                  <button
+                    type="button"
+                    data-wb="preview-fullscreen-toggle"
+                    onClick={() => setPreviewFullscreen((v) => !v)}
+                    className="inline-flex items-center gap-1"
+                  >
+                    {previewFullscreen ? (
+                      <>
+                        <Minimize2Icon size={12} />
+                        退出全屏
+                      </>
+                    ) : (
+                      <>
+                        <Maximize2Icon size={12} />
+                        展开全屏
+                      </>
+                    )}
+                  </button>
+                )}
                 <button
                   type="button"
                   disabled={previewBusy}
@@ -739,16 +780,18 @@ export function CandidateAcceptanceCard({
                 </button>
               </div>
             </div>
-            <div data-wb="preview-stage">
-              <iframe
-                key={`${candidate.id}:${previewNonce}`}
-                title={`隔离应用预览 · ${candidate.versionLabel}`}
-                data-wb="isolated-app-preview-frame"
-                src={previewLaunchUrl}
-                sandbox="allow-scripts allow-forms allow-same-origin"
-                referrerPolicy="no-referrer"
-              />
-            </div>
+            {previewLaunchUrl && (
+              <div data-wb="preview-stage">
+                <iframe
+                  key={`${candidate.id}:${previewNonce}`}
+                  title={`隔离应用预览 · ${candidate.versionLabel}`}
+                  data-wb="isolated-app-preview-frame"
+                  src={previewLaunchUrl}
+                  sandbox="allow-scripts allow-forms allow-same-origin"
+                  referrerPolicy="no-referrer"
+                />
+              </div>
+            )}
           </div>
         </>
       )}

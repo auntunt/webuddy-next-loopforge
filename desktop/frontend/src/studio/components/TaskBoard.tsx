@@ -14,6 +14,7 @@ import type { CollabTopic, CollabTopicDetail, CompanionPtySession } from '../cli
 import { isLoopSupersededByDelivery, taskPresentation } from '../state/taskPresentation';
 import { plainSummary, taskState } from '../state/taskState';
 import type { LiveWorkspaceMonitor } from '../state/useStudioCanvas';
+import { LiveWorkspaceMonitorBar } from './LiveWorkspaceMonitorBar';
 import { RunProgress } from './RunProgress';
 
 const example = '周五前把登录页改版拍板';
@@ -300,56 +301,14 @@ export function TaskCard({
       detail.deliverySheet.deliveryStage !== 'returned',
   );
   const showWsBar = Boolean(ws && !hasUnreturnedCandidate && topic.status !== 'resolved');
-  const wsFiles = ws?.modifiedFiles ?? [];
   const wsContent = showWsBar && ws && (
-    <div
-      data-wb="live-ws-bar"
-      className="mt-1 rounded-md border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-2 text-[11.5px] leading-snug text-emerald-900 dark:text-emerald-100"
-      onClick={(e) => e.stopPropagation()}
-    >
-      <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
-        <span className="font-semibold text-emerald-700 dark:text-emerald-300">
-          ● 实时施工监测：{ws.ownerName || '本机'} · {ws.toolId || 'CLI'}
-        </span>
-        <span>·</span>
-        <span>{ws.dirtySummary || (ws.dirty ? '有未提交改动' : '施工中')}</span>
-      </div>
-      {wsFiles.length > 0 && (
-        <div className="mt-0.5 truncate font-mono text-[10.5px] opacity-85">
-          {wsFiles.slice(0, 4).join('、')}
-          {wsFiles.length > 4 ? ` 等 ${wsFiles.length} 个文件` : ''}
-        </div>
-      )}
-      <div className="mt-2 flex flex-wrap gap-1.5">
-        {ws.localAvailable !== false && ws.worktreePath && ws.dirty && onFreezeWorkspace && (
-          <button
-            type="button"
-            data-wb="task-card-freeze-btn"
-            data-wb-btn="ws-freeze"
-            disabled={busy}
-            onClick={(e) => {
-              e.stopPropagation();
-              onFreezeWorkspace(topic, ws);
-            }}
-          >
-            ↑ 一键封版并提交候选版
-          </button>
-        )}
-        {ws.localAvailable !== false && ws.worktreeId && onOpenWorkspaceTerminal && (
-          <button
-            type="button"
-            data-wb="task-card-terminal-btn"
-            data-wb-btn="ws-terminal"
-            onClick={(e) => {
-              e.stopPropagation();
-              onOpenWorkspaceTerminal(ws.worktreeId);
-            }}
-          >
-            {'>_'} 查看本地终端
-          </button>
-        )}
-      </div>
-    </div>
+    <LiveWorkspaceMonitorBar
+      variant="card"
+      ws={ws}
+      busy={busy}
+      onFreeze={onFreezeWorkspace && (() => onFreezeWorkspace(topic, ws))}
+      onOpenTerminal={onOpenWorkspaceTerminal}
+    />
   );
   const cardInner = (
     <>

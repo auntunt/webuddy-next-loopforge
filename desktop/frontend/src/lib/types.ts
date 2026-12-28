@@ -417,6 +417,15 @@ export interface WorkItemPolicy {
   maxDurationSec?: number;
 }
 
+export interface WorkItemViewState {
+  stage?: string;
+  displayLabel?: string;
+  tone?: 'draft' | 'active' | 'urgent' | 'done' | string;
+  nextActor?: string;
+  isRunning?: boolean;
+  lastDispatchedAt?: string;
+}
+
 export interface WorkItem {
   id: string;
   key: string;
@@ -431,6 +440,7 @@ export interface WorkItem {
   labels?: string[];
   status: WorkItemStatus | string;
   deliveryStage: DeliveryStage | string;
+  viewState?: WorkItemViewState;
   backlogOrder?: number;
   baseBranch?: string;
   headCommitSha?: string;
