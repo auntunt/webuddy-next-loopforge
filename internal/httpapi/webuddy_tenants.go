@@ -121,17 +121,19 @@ func (s *tenantStore) ensureLoadedLocked() {
 	if s.state.UserActiveTenant == nil {
 		s.state.UserActiveTenant = make(map[int64]string)
 	}
-	if _, ok := s.state.Tenants[DefaultTenantID]; !ok {
-		now := time.Now().UTC().Format(time.RFC3339)
-		s.state.Tenants[DefaultTenantID] = Tenant{
-			ID:              DefaultTenantID,
-			Name:            "默认团队空间",
-			Slug:            "default",
-			Description:     "平台默认团队工作空间，兼容历史项目与内置预设 SOP",
-			InviteCode:      randomInviteCode(),
-			PresetSOPPolicy: "inherit_all",
-			CreatedAt:       now,
-			UpdatedAt:       now,
+	if s.loadErr == nil {
+		if _, ok := s.state.Tenants[DefaultTenantID]; !ok {
+			now := time.Now().UTC().Format(time.RFC3339)
+			s.state.Tenants[DefaultTenantID] = Tenant{
+				ID:              DefaultTenantID,
+				Name:            "默认团队空间",
+				Slug:            "default",
+				Description:     "平台默认团队工作空间，兼容历史项目与内置预设 SOP",
+				InviteCode:      randomInviteCode(),
+				PresetSOPPolicy: "inherit_all",
+				CreatedAt:       now,
+				UpdatedAt:       now,
+			}
 		}
 	}
 	s.loaded.Store(s.loadErr == nil)
@@ -306,14 +308,19 @@ func (s *tenantStore) ensureUserTenantMembership(userID int64, loginName string,
 	return s.ensurePersonalTenantForUser(userID, loginName)
 }
 
+const tenantStateUnavailableID = "__tenant_state_unavailable__"
+
 func (s *tenantStore) projectTenant(projectID string) string {
 	s.ensureLoaded()
 	pid := strings.TrimSpace(projectID)
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.loadErr != nil {
+		return tenantStateUnavailableID
+	}
 	if pid == "" {
 		return DefaultTenantID
 	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
 	if tid := strings.TrimSpace(s.state.ProjectTenants[pid]); tid != "" {
 		return tid
 	}
@@ -339,8 +346,12 @@ func (s *tenantStore) workflowTenant(wf domain.WorkflowDefinition) string {
 	}
 	s.ensureLoaded()
 	s.mu.RLock()
+	loadErr := s.loadErr
 	tid := strings.TrimSpace(s.state.WorkflowTenants[wf.ID])
 	s.mu.RUnlock()
+	if loadErr != nil {
+		return tenantStateUnavailableID
+	}
 	if tid != "" {
 		return tid
 	}

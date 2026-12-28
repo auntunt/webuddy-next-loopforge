@@ -122,7 +122,7 @@ func (s *sharedContextStore) ensureLoadedLocked() {
 		return
 	}
 	s.resetLocked()
-	s.loaded, s.loadedPath, s.loadedRepo = true, p, ps
+	s.loadedPath, s.loadedRepo = p, ps
 
 	raw, found, err := loadADEPlatformStateJSON("mcp_v2", p)
 	// The old home file is a read-only fallback. An explicit override
@@ -134,8 +134,13 @@ func (s *sharedContextStore) ensureLoadedLocked() {
 			}
 		}
 	}
-	if err != nil || !found {
+	if err != nil {
 		s.loadErr = err
+		s.loaded = false
+		return
+	}
+	if !found {
+		s.loaded = true
 		return
 	}
 	var disk struct {
@@ -145,6 +150,7 @@ func (s *sharedContextStore) ensureLoadedLocked() {
 	}
 	if err := json.Unmarshal(raw, &disk); err != nil {
 		s.loadErr = fmt.Errorf("mcp v2 store corrupt: %w", err)
+		s.loaded = false
 		return
 	}
 	if disk.Entries != nil {
@@ -154,6 +160,7 @@ func (s *sharedContextStore) ensureLoadedLocked() {
 	if disk.TokenPolicies != nil {
 		s.tokenPolicies = disk.TokenPolicies
 	}
+	s.loaded = true
 }
 
 func (s *sharedContextStore) policyLoadError() error {

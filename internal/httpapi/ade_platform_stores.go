@@ -157,3 +157,39 @@ func saveADEPlatformStateJSON(namespace string, v any) error {
 	}
 	return nil
 }
+
+// mutateADEPlatformState applies fn to the latest locked SQL snapshot when
+// bound, preventing stale in-memory caches on separate instances from
+// overwriting concurrent updates. When unbound it returns (zero, false, nil)
+// so callers fall back to updating their in-memory state under their own lock.
+func mutateADEPlatformState[T any](namespace string, fn func(existing T, found bool) (T, error)) (T, bool, error) {
+	ps := adePlatformStateRepo()
+	if ps == nil {
+		var zero T
+		return zero, false, nil
+	}
+	var committed T
+	_, err := ps.Mutate(namespace, func(existing []byte, found bool) ([]byte, error) {
+		var cur T
+		if found {
+			if err := json.Unmarshal(existing, &cur); err != nil {
+				return nil, fmt.Errorf("decode %s: %w", namespace, err)
+			}
+		}
+		next, err := fn(cur, found)
+		if err != nil {
+			return nil, err
+		}
+		raw, err := json.Marshal(next)
+		if err != nil {
+			return nil, err
+		}
+		committed = next
+		return raw, nil
+	})
+	if err != nil {
+		var zero T
+		return zero, true, err
+	}
+	return committed, true, nil
+}

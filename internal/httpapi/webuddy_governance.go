@@ -72,10 +72,23 @@ func (g *governanceStore) ensureLoaded() {
 	g.ensureLoadedLocked()
 }
 
-func (g *governanceStore) ensureLoadedLocked() {
-	if g.loaded {
-		return
+func failClosedPlatformPolicy() PlatformPolicy {
+	return PlatformPolicy{
+		AllowLooseProjects: false,
+		AllowArchiveUpload: false,
+		DefaultUserRole:    "viewer",
 	}
+}
+
+func failClosedUserRBAC() UserRBACRecord {
+	return UserRBACRecord{
+		Role:     "viewer",
+		Disabled: true,
+		Note:     "governance state unavailable",
+	}
+}
+
+func (g *governanceStore) resolvedBaseDirLocked() string {
 	if strings.TrimSpace(g.baseDir) == "" {
 		home, _ := os.UserHomeDir()
 		if home == "" {
@@ -83,15 +96,27 @@ func (g *governanceStore) ensureLoadedLocked() {
 		}
 		g.baseDir = home
 	}
-	p, policyErr := decodeADEPlatformState[*PlatformPolicy]("platform_policy", filepath.Join(g.baseDir, ".webuddy-platform-policy.json"))
-	if p == nil {
-		p = &PlatformPolicy{AllowLooseProjects: true, AllowArchiveUpload: true}
+	return g.baseDir
+}
+
+func (g *governanceStore) ensureLoadedLocked() {
+	if g.loaded {
+		return
 	}
-	if p.DefaultUserRole == "" {
-		p.DefaultUserRole = "member"
+	baseDir := g.resolvedBaseDirLocked()
+	p, policyErr := decodeADEPlatformState[*PlatformPolicy]("platform_policy", filepath.Join(baseDir, ".webuddy-platform-policy.json"))
+	if policyErr != nil {
+		g.policy = failClosedPlatformPolicy()
+	} else {
+		if p == nil {
+			p = &PlatformPolicy{AllowLooseProjects: true, AllowArchiveUpload: true}
+		}
+		if p.DefaultUserRole == "" {
+			p.DefaultUserRole = "member"
+		}
+		g.policy = *p
 	}
-	g.policy = *p
-	users, usersErr := decodeADEPlatformState[map[int64]UserRBACRecord]("user_rbac", filepath.Join(g.baseDir, ".webuddy-user-rbac.json"))
+	users, usersErr := decodeADEPlatformState[map[int64]UserRBACRecord]("user_rbac", filepath.Join(baseDir, ".webuddy-user-rbac.json"))
 	if users == nil {
 		users = make(map[int64]UserRBACRecord)
 	}
@@ -101,9 +126,31 @@ func (g *governanceStore) ensureLoadedLocked() {
 }
 
 func (g *governanceStore) getPolicy() PlatformPolicy {
+	if adePlatformStateRepo() != nil {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		p, err := decodeADEPlatformState[*PlatformPolicy]("platform_policy", filepath.Join(g.resolvedBaseDirLocked(), ".webuddy-platform-policy.json"))
+		if err != nil {
+			g.loadErr = err
+			g.loaded = false
+			g.policy = failClosedPlatformPolicy()
+			return g.policy
+		}
+		if p == nil {
+			p = &PlatformPolicy{AllowLooseProjects: true, AllowArchiveUpload: true}
+		}
+		if p.DefaultUserRole == "" {
+			p.DefaultUserRole = "member"
+		}
+		g.policy = *p
+		return g.policy
+	}
 	g.ensureLoaded()
 	g.mu.RLock()
 	defer g.mu.RUnlock()
+	if g.loadErr != nil {
+		return failClosedPlatformPolicy()
+	}
 	return g.policy
 }
 
@@ -117,17 +164,43 @@ func (g *governanceStore) savePolicy(p PlatformPolicy) error {
 	if g.loadErr != nil {
 		return g.loadErr
 	}
-	if err := saveADEPlatformStateJSON("platform_policy", p); err != nil {
+	committed, bound, err := mutateADEPlatformState("platform_policy", func(_ PlatformPolicy, _ bool) (PlatformPolicy, error) {
+		return p, nil
+	})
+	if err != nil {
 		return err
+	}
+	if bound {
+		g.policy = committed
+		return nil
 	}
 	g.policy = p
 	return nil
 }
 
 func (g *governanceStore) getUserRecord(userID int64) (UserRBACRecord, bool) {
+	if adePlatformStateRepo() != nil {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		users, err := decodeADEPlatformState[map[int64]UserRBACRecord]("user_rbac", filepath.Join(g.resolvedBaseDirLocked(), ".webuddy-user-rbac.json"))
+		if err != nil {
+			g.loadErr = err
+			g.loaded = false
+			return failClosedUserRBAC(), true
+		}
+		if users == nil {
+			users = make(map[int64]UserRBACRecord)
+		}
+		g.users = users
+		rec, ok := g.users[userID]
+		return rec, ok
+	}
 	g.ensureLoaded()
 	g.mu.RLock()
 	defer g.mu.RUnlock()
+	if g.loadErr != nil {
+		return failClosedUserRBAC(), true
+	}
 	rec, ok := g.users[userID]
 	return rec, ok
 }
@@ -139,11 +212,24 @@ func (g *governanceStore) setUserRecord(userID int64, rec UserRBACRecord) error 
 	if g.loadErr != nil {
 		return g.loadErr
 	}
-	snapshot := maps.Clone(g.users)
-	snapshot[userID] = rec
-	if err := saveADEPlatformStateJSON("user_rbac", snapshot); err != nil {
+	committed, bound, err := mutateADEPlatformState("user_rbac", func(existing map[int64]UserRBACRecord, _ bool) (map[int64]UserRBACRecord, error) {
+		next := make(map[int64]UserRBACRecord, len(existing)+1)
+		maps.Copy(next, existing)
+		next[userID] = rec
+		return next, nil
+	})
+	if err != nil {
 		return err
 	}
+	if bound {
+		g.users = committed
+		return nil
+	}
+	snapshot := maps.Clone(g.users)
+	if snapshot == nil {
+		snapshot = make(map[int64]UserRBACRecord, 1)
+	}
+	snapshot[userID] = rec
 	g.users = snapshot
 	return nil
 }

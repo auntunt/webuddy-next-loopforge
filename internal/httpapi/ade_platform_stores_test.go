@@ -400,3 +400,80 @@ func TestADEPlatformStoresRetention(t *testing.T) {
 	}
 	assertNoADEJSON(t, dir)
 }
+
+func TestADEPlatformGovernanceConcurrentRBACAndFailClosed(t *testing.T) {
+	dir := isolateADEStores(t)
+	db := openADEStore(t, filepath.Join(t.TempDir(), "platform.db"))
+	BindADEPlatformStateRepo(db)
+
+	govA := &governanceStore{baseDir: filepath.Join(dir, "gov-a")}
+	govB := &governanceStore{baseDir: filepath.Join(dir, "gov-b")}
+	// Seed both caches with the same empty state.
+	govA.ensureLoaded()
+	govB.ensureLoaded()
+
+	// Disable different users from stale caches; both updates must survive.
+	checkADEError(t, govA.setUserRecord(10, UserRBACRecord{Role: "member", Disabled: true, Note: "a"}))
+	checkADEError(t, govB.setUserRecord(20, UserRBACRecord{Role: "member", Disabled: true, Note: "b"}))
+
+	// Reads must observe cross-instance disablement immediately.
+	if rec, ok := govA.getUserRecord(20); !ok || !rec.Disabled {
+		t.Fatalf("govA did not observe user 20 disablement: rec=%+v ok=%v", rec, ok)
+	}
+	if rec, ok := govB.getUserRecord(10); !ok || !rec.Disabled {
+		t.Fatalf("govB did not observe user 10 disablement: rec=%+v ok=%v", rec, ok)
+	}
+
+	// Corrupt policy & RBAC rows must fail closed (never permissive defaults / enabled accounts).
+	checkADEError(t, db.PlatformState.Save("platform_policy", []byte(`"corrupt"`)))
+	checkADEError(t, db.PlatformState.Save("user_rbac", []byte(`"corrupt"`)))
+	pol := govA.getPolicy()
+	if pol.AllowLooseProjects || pol.AllowArchiveUpload || pol.DefaultUserRole != "viewer" {
+		t.Fatalf("expected fail-closed policy, got %+v", pol)
+	}
+	if rec, ok := govA.getUserRecord(10); !ok || !rec.Disabled {
+		t.Fatalf("expected fail-closed RBAC record, got rec=%+v ok=%v", rec, ok)
+	}
+}
+
+func TestADEPlatformTenantFailClosedOnLoadError(t *testing.T) {
+	isolateADEStores(t)
+	db := openADEStore(t, filepath.Join(t.TempDir(), "platform.db"))
+	BindADEPlatformStateRepo(db)
+
+	checkADEError(t, db.PlatformState.Save("tenants", []byte(`"corrupt"`)))
+	if got := defaultTenantStore.projectTenant("proj-isolated"); got != tenantStateUnavailableID {
+		t.Fatalf("projectTenant failed open: got %q, want %q", got, tenantStateUnavailableID)
+	}
+	wf := domain.WorkflowDefinition{ID: "wf-custom", ProjectID: "proj-isolated"}
+	if got := defaultTenantStore.workflowTenant(wf); got != tenantStateUnavailableID {
+		t.Fatalf("workflowTenant failed open: got %q, want %q", got, tenantStateUnavailableID)
+	}
+
+	// Once DB row is repaired, retries recover automatically without rebinding.
+	checkADEError(t, db.PlatformState.Save("tenants", []byte(`{"tenants":{"default":{"id":"default"}},"projectTenants":{"proj-isolated":"team-x"}}`)))
+	if got := defaultTenantStore.projectTenant("proj-isolated"); got != "team-x" {
+		t.Fatalf("projectTenant did not recover after transient error: got %q", got)
+	}
+}
+
+func TestADEPlatformMCPv2RetriesAfterTransientLoadError(t *testing.T) {
+	isolateADEStores(t)
+	db := openADEStore(t, filepath.Join(t.TempDir(), "platform.db"))
+	BindADEPlatformStateRepo(db)
+
+	checkADEError(t, db.PlatformState.Save("mcp_v2", []byte(`"corrupt"`)))
+	if err := defaultMCPv2Store.policyLoadError(); err == nil {
+		t.Fatal("expected load error for corrupt mcp_v2 row")
+	}
+
+	// Fix DB row in-place; next call must retry and succeed without rebinding.
+	checkADEError(t, db.PlatformState.Save("mcp_v2", []byte(`{"entries":{"p1|k1":{"projectId":"p1","key":"k1","content":"ok"}}}`)))
+	if err := defaultMCPv2Store.policyLoadError(); err != nil {
+		t.Fatalf("expected MCPv2 recovery without rebind, got: %v", err)
+	}
+	entries, ok := defaultMCPv2Store.getContext("p1", "k1", "")
+	if !ok || len(entries) != 1 || entries[0].Content != "ok" {
+		t.Fatalf("expected recovered entry, got ok=%v entries=%+v", ok, entries)
+	}
+}
