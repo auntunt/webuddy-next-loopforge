@@ -1330,3 +1330,169 @@ func TestADEPlatformRound6Regressions_StaleTenantRoleOnLoadError_PrivateExportFi
 		t.Fatalf("expected repairedCount=1 fixedCount=0 ok=false without empty incident, got %+v", scanResp)
 	}
 }
+
+func TestADEPlatformRound7Regressions_GitHubCrossTenantConflict_AutoTestRunPersistError_PresetSOPCloneReserveFirst(t *testing.T) {
+	dir := isolateADEStores(t)
+	t.Setenv("AGENTFLOW_AUTH_REQUIRED", "1")
+	t.Setenv("AGENTFLOW_SESSION_SECRET", "round7-regressions-secret")
+	t.Setenv("AGENTFLOW_PLATFORM_ADMINS", "root_r7")
+
+	db := openADEStore(t, filepath.Join(t.TempDir(), "round7.db"))
+	srv := New(db, engine.New(db, runtime.NewManager(filepath.Join(dir, "ws"))), tracker.NewService(), "", "")
+
+	root, err := db.CreateLocalAccount("root_r7", "pass-123456", true)
+	checkADEError(t, err)
+	alice, err := db.CreateLocalAccount("alice_r7", "pass-123456", false)
+	checkADEError(t, err)
+	bob, err := db.CreateLocalAccount("bob_r7", "pass-123456", false)
+	checkADEError(t, err)
+
+	authClient := auth.NewClient(auth.Config{SessionSecret: "round7-regressions-secret"})
+	sign := func(u domain.User) *http.Cookie {
+		tok, signErr := authClient.SignUser(&auth.User{ID: u.ID, LoginName: u.LoginName, AuthTime: time.Now().UTC()})
+		checkADEError(t, signErr)
+		return &http.Cookie{Name: authCookieName, Value: tok}
+	}
+	bobCookie := sign(bob)
+	rootCookie := sign(root)
+
+	// 1. GitHub project import MUST reject (409) when projectId already belongs to another tenant,
+	//    never rebinding Alice's existing project into Bob's tenant!
+	checkADEError(t, db.PutProject(domain.Project{
+		ID:      "shared-slug-proj",
+		Key:     "SSP",
+		Name:    "Alice Private Project",
+		OwnerID: alice.ID,
+	}))
+	checkADEError(t, defaultTenantStore.mutateTenantState(func(state *tenantStateSnapshot) error {
+		state.Tenants["team-alice"] = Tenant{
+			ID:      "team-alice",
+			Name:    "Team Alice",
+			Slug:    "team-alice",
+			OwnerID: alice.ID,
+			Members: []TenantMember{{UserID: alice.ID, Role: "owner"}},
+		}
+		state.Tenants["team-bob"] = Tenant{
+			ID:      "team-bob",
+			Name:    "Team Bob",
+			Slug:    "team-bob",
+			OwnerID: bob.ID,
+			Members: []TenantMember{{UserID: bob.ID, Role: "owner"}},
+		}
+		state.ProjectTenants["shared-slug-proj"] = "team-alice"
+		state.UserActiveTenant[alice.ID] = "team-alice"
+		state.UserActiveTenant[bob.ID] = "team-bob"
+		return nil
+	}))
+
+	reqGH := httptest.NewRequest(http.MethodPost, "http://example.com/api/v1/hub/github/bind-project", strings.NewReader(`{
+		"projectId": "shared-slug-proj",
+		"projectName": "Hijack Attempt",
+		"cloneUrl": "https://github.com/bob-org/shared-slug-proj.git",
+		"htmlUrl": "https://github.com/bob-org/shared-slug-proj",
+		"fullName": "bob-org/shared-slug-proj",
+		"defaultBranch": "main"
+	}`))
+	reqGH.Header.Set("Content-Type", "application/json")
+	reqGH.Header.Set("Origin", "http://example.com")
+	reqGH.AddCookie(bobCookie)
+	recGH := httptest.NewRecorder()
+	srv.ServeHTTP(recGH, reqGH)
+	if recGH.Code != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict on cross-tenant GitHub project import, got %d %s", recGH.Code, recGH.Body.String())
+	}
+	if got := defaultTenantStore.projectTenant("shared-slug-proj"); got != "team-alice" {
+		t.Fatalf("cross-tenant GitHub import rebound existing project tenant to %q, want team-alice", got)
+	}
+
+	// 2. AutoTest finalizeRun / replay MUST propagate persistence failure (not HTTP 200 ok:true)
+	//    when an unmigrated legacy autotest snapshot blocks SQL mutation!
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(`<html><body><h1>Ready</h1><button id="go">Submit</button></body></html>`))
+	}))
+	defer upstream.Close()
+	t.Setenv("AGENTFLOW_AUTOTEST_ALLOW_LOOPBACK", "1")
+
+	autoFile, _ := defaultAutoTestStore.resolvePaths()
+	checkADEError(t, os.MkdirAll(filepath.Dir(autoFile), 0o700))
+	legacyAuto := autoTestStoreData{
+		Cases: []AutoTestCase{{
+			ID:        "tc-r7-unmigrated",
+			TenantID:  DefaultTenantID,
+			ProjectID: "proj-r7-auto",
+			Title:     "Unmigrated Replay Case",
+			BaseURL:   upstream.URL,
+			Steps: []AutoTestStep{{
+				ID:        "step-1",
+				Name:      "Open Home",
+				Action:    "navigate",
+				TargetURL: "/",
+			}},
+			CurrentRevision: 1,
+		}},
+	}
+	checkADEError(t, db.PutProject(domain.Project{ID: "proj-r7-auto", Key: "PRA", Name: "Auto R7", OwnerID: root.ID}))
+	autoRaw, err := json.Marshal(legacyAuto)
+	checkADEError(t, err)
+	checkADEError(t, os.WriteFile(autoFile, autoRaw, 0o600))
+
+	reqRun := httptest.NewRequest(http.MethodPost, "/api/webuddy/autotest/cases/tc-r7-unmigrated/run", strings.NewReader(`{}`))
+	reqRun.Header.Set("Content-Type", "application/json")
+	reqRun.AddCookie(rootCookie)
+	recRun := httptest.NewRecorder()
+	srv.ServeHTTP(recRun, reqRun)
+	if recRun.Code < 400 {
+		t.Fatalf("expected autotest run to fail when persistence is blocked by unmigrated legacy snapshot, got %d %s", recRun.Code, recRun.Body.String())
+	}
+	checkADEError(t, os.Remove(autoFile))
+
+	// 3. clonePresetSOPToTenant MUST reserve workflow tenant BEFORE cloning preset stage agents
+	//    so a failed tenant reservation leaves ZERO orphan cloned agents in SQL!
+	checkADEError(t, db.PutAgent(domain.AgentDefinition{
+		ID:         "preset-stage-ag-1",
+		Name:       "Preset Stage 1",
+		ExecutorID: "codex",
+		Prompt:     "Verify preset stage",
+	}))
+	checkADEError(t, db.PutWorkflow(domain.WorkflowDefinition{
+		ID:      repo.PstackVerifiableDeliveryWorkflowID,
+		Name:    "Verifiable Delivery",
+		Status:  "published",
+		Generic: true,
+		Nodes: []domain.WorkflowNode{{
+			ID:      "n1",
+			Name:    "Stage 1",
+			Type:    "agent",
+			AgentID: "preset-stage-ag-1",
+		}},
+	}))
+
+	// Switch to unmigrated legacy tenants snapshot (delete SQL tenants row and write legacy file)
+	// so read checks pass while reserveWorkflowTenant fails closed before cloning agents!
+	savedTenantsRaw, found, err := db.PlatformState.Load("tenants")
+	checkADEError(t, err)
+	if !found {
+		t.Fatal("expected tenants row")
+	}
+	checkADEError(t, db.DB.Exec(`DELETE FROM ade_platform_states WHERE namespace = 'tenants'`).Error)
+	checkADEError(t, os.WriteFile(defaultTenantStore.legacyPath(), savedTenantsRaw, 0o600))
+	defaultTenantStore.mu.Lock()
+	defaultTenantStore.loaded.Store(false)
+	defaultTenantStore.loadedRaw = nil
+	defaultTenantStore.snapCache = nil
+	defaultTenantStore.mu.Unlock()
+
+	beforeAgents := len(db.Agents())
+	reqClone := httptest.NewRequest(http.MethodPost, "/api/tenants/team-bob/sops/"+repo.PstackVerifiableDeliveryWorkflowID+"/clone", strings.NewReader(`{"name":"Bob Custom SOP"}`))
+	reqClone.Header.Set("Content-Type", "application/json")
+	reqClone.AddCookie(bobCookie)
+	recClone := httptest.NewRecorder()
+	srv.ServeHTTP(recClone, reqClone)
+	if recClone.Code < 400 {
+		t.Fatalf("expected preset SOP clone to fail when tenant reservation is blocked, got %d %s", recClone.Code, recClone.Body.String())
+	}
+	if got := len(db.Agents()); got != beforeAgents {
+		t.Fatalf("expected zero orphan cloned agents when reserveWorkflowTenant fails, before=%d after=%d agents=%+v", beforeAgents, got, db.Agents())
+	}
+}

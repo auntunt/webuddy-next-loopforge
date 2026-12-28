@@ -331,9 +331,27 @@ func (h *cloudHubHandlers) bindGitHubProject(c *gin.Context) {
 	if tenantID == "" {
 		tenantID = DefaultTenantID
 	}
+	if isUnavailableTenantID(tenantID) {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "租户状态暂不可用"})
+		return
+	}
 	now := time.Now().UTC()
 	var proj domain.Project
+	_, existedBeforeBind := h.repo.Project(projectID)
 	if existing, found := h.repo.Project(projectID); found {
+		existingTenant := defaultTenantStore.projectTenant(projectID)
+		if isUnavailableTenantID(existingTenant) {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "租户状态暂不可用"})
+			return
+		}
+		if existingTenant != tenantID {
+			c.JSON(http.StatusConflict, gin.H{"error": "项目标识已被其他空间占用，请更换项目标识后重试"})
+			return
+		}
+		if authRequired() && !h.isPlatformAdmin(c.Request) && !h.projectMemberWrites(projectID, user.ID) {
+			c.JSON(http.StatusForbidden, gin.H{"error": "无权修改该已有项目"})
+			return
+		}
 		proj = existing
 		proj.ArchivedAt = nil
 		proj.ArchivedBy = 0
@@ -400,17 +418,11 @@ func (h *cloudHubHandlers) bindGitHubProject(c *gin.Context) {
 	}
 
 	proj.DefaultRepositoryID = repoID
-	_, existedBeforeBind := h.repo.Project(projectID)
 	var rollbackBind func()
 	if !existedBeforeBind {
 		var err error
 		rollbackBind, err = defaultTenantStore.reserveProjectTenant(h.repo, projectID, tenantID)
 		if err != nil {
-			writeADEMutationError(c, err)
-			return
-		}
-	} else if defaultTenantStore.projectTenant(projectID) != tenantID {
-		if err := defaultTenantStore.bindProjectTenant(projectID, tenantID); err != nil {
 			writeADEMutationError(c, err)
 			return
 		}

@@ -330,6 +330,10 @@ func (h *webuddyEnvHandlers) sopQuickCreate(c *gin.Context) {
 	var rollbackBind func()
 	if !isGeneric {
 		activeTID := h.currentActiveTenant(c.Request)
+		if isUnavailableTenantID(activeTID) {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "租户状态暂不可用"})
+			return
+		}
 		if _, wfExists := h.repo.Workflow(wfID); !wfExists {
 			var err error
 			rollbackBind, err = defaultTenantStore.reserveWorkflowTenant(h.repo, wfID, activeTID)
@@ -337,11 +341,13 @@ func (h *webuddyEnvHandlers) sopQuickCreate(c *gin.Context) {
 				writeADEMutationError(c, err)
 				return
 			}
-		} else if defaultTenantStore.workflowTenant(domain.WorkflowDefinition{ID: wfID, ProjectID: pid, Generic: isGeneric}) != activeTID {
-			if err := defaultTenantStore.bindWorkflowTenant(wfID, activeTID); err != nil {
-				writeADEMutationError(c, err)
+		} else if existingTID := defaultTenantStore.workflowTenant(domain.WorkflowDefinition{ID: wfID, ProjectID: pid, Generic: isGeneric}); existingTID != activeTID {
+			if isUnavailableTenantID(existingTID) {
+				c.JSON(http.StatusServiceUnavailable, gin.H{"error": "租户状态暂不可用"})
 				return
 			}
+			c.JSON(http.StatusConflict, gin.H{"error": "SOP 标识已被占用，请更换其他标识后重试"})
+			return
 		}
 	}
 

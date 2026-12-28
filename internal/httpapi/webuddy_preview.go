@@ -1172,9 +1172,68 @@ func scanJSAssignRHS(src string, from int, spans []byte) (int, int) {
 	return exprEnd, len(src)
 }
 
+func prefixSingleJSRrootLiteral(expr, prefix string) (prefixed string, alreadyPrefixed bool, isSingleRootLit bool) {
+	if len(expr) < 3 {
+		return "", false, false
+	}
+	q := expr[0]
+	if (q != '\'' && q != '"' && q != '`') || expr[len(expr)-1] != q || expr[1] != '/' || expr[2] == '/' {
+		return "", false, false
+	}
+	if q == '\'' || q == '"' {
+		for i := 1; i < len(expr)-1; i++ {
+			if expr[i] == '\\' {
+				i++
+				continue
+			}
+			if expr[i] == q || expr[i] == '\n' || expr[i] == '\r' {
+				return "", false, false
+			}
+		}
+	} else {
+		tSpans := classifyJSSpans(expr)
+		tplDepth := 0
+		for i := 1; i < len(expr)-1; i++ {
+			if tSpans[i] == jsSpanTplOpen {
+				tplDepth++
+				continue
+			}
+			if tplDepth > 0 {
+				if tSpans[i] == jsSpanCode {
+					if expr[i] == '{' {
+						tplDepth++
+					} else if expr[i] == '}' {
+						tplDepth--
+					}
+				}
+				continue
+			}
+			if tSpans[i] != jsSpanLiteral {
+				return "", false, false
+			}
+			if expr[i] == '\\' {
+				i++
+				continue
+			}
+			if expr[i] == '`' {
+				return "", false, false
+			}
+		}
+		if tplDepth != 0 {
+			return "", false, false
+		}
+	}
+	inner := expr[1 : len(expr)-1]
+	if !isRootPathUnprefixed(inner, prefix) {
+		return expr, true, true
+	}
+	return expr[:1] + prefix + expr[1:], false, true
+}
+
 func rewriteJSRootNavStatic(src, prefix string) string {
 	// Only replace executable code spans. Using identifier-led wrappers
-	// preserves JavaScript ASI statement boundaries, shadowed variables, and trailing comments.
+	// preserves JavaScript ASI statement boundaries, shadowed variables,
+	// strict-CSP pages where the inline shim cannot run, and trailing comments.
 	spans := classifyJSSpans(src)
 	var buf strings.Builder
 	last := 0
@@ -1193,7 +1252,7 @@ func rewriteJSRootNavStatic(src, prefix string) string {
 				continue
 			}
 			trimmedRHS := strings.TrimLeft(src[end:], " \t")
-			if strings.HasPrefix(trimmedRHS, "globalThis.__wbSetLoc(") {
+			if strings.HasPrefix(trimmedRHS, "globalThis.__wbSetLoc(") || strings.HasPrefix(trimmedRHS, "(globalThis.__wbSetLoc") {
 				continue
 			}
 			exprEnd, rhsEnd := scanJSAssignRHS(src, end, spans)
@@ -1201,10 +1260,33 @@ func rewriteJSRootNavStatic(src, prefix string) string {
 			if rhs == "" {
 				continue
 			}
+			prefixedLit, alreadyPrefixed, isRootLit := prefixSingleJSRrootLiteral(rhs, prefix)
+			if isRootLit && alreadyPrefixed {
+				continue
+			}
 			buf.WriteString(src[last:start])
-			buf.WriteString("location" + op + " globalThis.__wbSetLoc(location, " + rhs + ")" + src[exprEnd:rhsEnd])
+			if isRootLit {
+				buf.WriteString("location" + op + " (globalThis.__wbSetLoc ? globalThis.__wbSetLoc(location, " + rhs + ") : location === globalThis.location ? " + prefixedLit + " : " + rhs + ")" + src[exprEnd:rhsEnd])
+			} else {
+				buf.WriteString("location" + op + " (globalThis.__wbSetLoc ? globalThis.__wbSetLoc(location, " + rhs + ") : " + rhs + ")" + src[exprEnd:rhsEnd])
+			}
 			last = rhsEnd
 			continue
+		}
+		if strings.HasSuffix(op, "=") {
+			exprEnd, rhsEnd := scanJSAssignRHS(src, end, spans)
+			innerRewritten := strings.TrimSpace(rewriteJSRootNavStatic(src[end:exprEnd], prefix))
+			if prefixedLit, alreadyPrefixed, isRootLit := prefixSingleJSRrootLiteral(innerRewritten, prefix); isRootLit {
+				if !alreadyPrefixed {
+					buf.WriteString(src[last:end])
+					if end < exprEnd && (src[end] == ' ' || src[end] == '\t') {
+						buf.WriteByte(src[end])
+					}
+					buf.WriteString(prefixedLit + src[exprEnd:rhsEnd])
+					last = rhsEnd
+				}
+				continue
+			}
 		}
 		if literal := jsRootLiteral.FindStringSubmatchIndex(src[end:]); literal != nil {
 			slash := end + literal[2]
@@ -1219,9 +1301,9 @@ func rewriteJSRootNavStatic(src, prefix string) string {
 		buf.WriteString(src[last:start])
 		if bare {
 			host, _ := strings.CutSuffix(loc, ".location")
-			buf.WriteString("globalThis.__wbLocHost(" + host + ").location" + op)
+			buf.WriteString("Object(globalThis.__wbLocHost ? globalThis.__wbLocHost(" + host + ") : " + host + ").location" + op)
 		} else {
-			buf.WriteString("globalThis.__wbLocOf(" + loc + ")" + op)
+			buf.WriteString("Object(globalThis.__wbLocOf ? globalThis.__wbLocOf(" + loc + ") : " + loc + ")" + op)
 		}
 		last = end
 	}

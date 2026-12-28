@@ -407,7 +407,7 @@ func TestPreviewStaticNavigationAndWExamAutoSeed(t *testing.T) {
 	prefix := "/app-preview/_cand/cand-v1"
 
 	loginJS := `if (me) { location.assign(destination(me)); } else { window.location.replace(buildNext(user, '/')); }`
-	if got := rewriteJSRootNavStatic(loginJS, prefix); !strings.Contains(got, "globalThis.__wbLocOf(location).assign(destination(me))") || !strings.Contains(got, "globalThis.__wbLocOf(window.location).replace(buildNext(user, '/'))") {
+	if got := rewriteJSRootNavStatic(loginJS, prefix); !strings.Contains(got, "Object(globalThis.__wbLocOf ? globalThis.__wbLocOf(location) : location).assign(destination(me))") || !strings.Contains(got, "Object(globalThis.__wbLocOf ? globalThis.__wbLocOf(window.location) : window.location).replace(buildNext(user, '/'))") {
 		t.Fatalf("dynamic navigation missing: %s", got)
 	}
 	// Static template literal still rewrites directly without double-wrapping.
@@ -774,7 +774,7 @@ func TestPreviewNativeRedirectSession_DeferScriptsDOMContentLoadedAndUserIsolati
 		"fetch('" + yimoBase + "/api/login'",
 		"fetch(`" + yimoBase + "/api/attempts/${attemptId}/submit`",
 		"x.open('PATCH', '" + yimoBase + "/api/draft')",
-		"globalThis.__wbLocOf(location).assign(nextTarget)",
+		"Object(globalThis.__wbLocOf ? globalThis.__wbLocOf(location) : location).assign(nextTarget)",
 		"location.replace(`" + yimoBase + "/result?id=${attemptId}`)",
 	} {
 		if !strings.Contains(wJS.Body.String(), want) {
@@ -1524,7 +1524,7 @@ async function doLogin(data) {
 		if !strings.Contains(body, wantBtn) {
 			t.Fatalf("expected inline onclick attribute statically rewritten and NOT wrapped/truncated (%q), got:\n%s", wantBtn, body)
 		}
-		if !strings.Contains(body, "globalThis.__wbLocOf(location).href = data.role === 'admin' ? '/admin.html' : '/';") ||
+		if !strings.Contains(body, "Object(globalThis.__wbLocOf ? globalThis.__wbLocOf(location) : location).href = data.role === 'admin' ? '/admin.html' : '/';") ||
 			strings.Contains(body, "window.__wbPrevRw?") || !strings.Contains(body, "window.__wbPrevRw = rw;") {
 			t.Fatalf("expected the proxied dynamic assignment and the runtime shim, got:\n%s", body)
 		}
@@ -2066,10 +2066,10 @@ assert.deepEqual(calls,[
 		`<button onclick="if (1 > 0) window.location.replace('/dash')">Dash</button>` +
 		`<form action="/submit" onsubmit='fetch("/api/submit"); location = "/done"'></form>` +
 		`<span data-example="location.assign('/keep-data-attr')"></span>`
-	const wantInlineHandlers = `<button onclick="globalThis.__wbLocOf(location).href=dynamicPath">Go</button>` +
+	const wantInlineHandlers = `<button onclick="Object(globalThis.__wbLocOf ? globalThis.__wbLocOf(location) : location).href=dynamicPath">Go</button>` +
 		`<button onclick="location.assign('` + prefix + `/login')">Login</button>` +
 		`<button onclick="if (1 > 0) window.location.replace('` + prefix + `/dash')">Dash</button>` +
-		`<form action="` + prefix + `/submit" onsubmit='fetch("` + prefix + `/api/submit"); location = globalThis.__wbSetLoc(location, "/done")'></form>` +
+		`<form action="` + prefix + `/submit" onsubmit='fetch("` + prefix + `/api/submit"); location = (globalThis.__wbSetLoc ? globalThis.__wbSetLoc(location, "/done") : location === globalThis.location ? "` + prefix + `/done" : "/done")'></form>` +
 		`<span data-example="location.assign('/keep-data-attr')"></span>`
 	htmlOut := rewrite("text/html", "<head></head>"+visibleText+inlineHandlers+`<script type="module">`+source+"</script>")
 	if !strings.Contains(htmlOut, visibleText) || !strings.Contains(htmlOut, wantInlineHandlers) || !strings.Contains(htmlOut, `<script type="module">`+js+"</script>") {
@@ -2078,6 +2078,23 @@ assert.deepEqual(calls,[
 	shim := strings.TrimSuffix(strings.TrimPrefix(buildCandidatePreviewShim("cand", prefix, "test-session"), "<script>"), "</script>")
 	if out, err := exec.Command(node, "-e", setup+shim+"\n"+js+assertions, prefix).CombinedOutput(); err != nil {
 		t.Fatalf("%s\n%v: %s", js, err, out)
+	}
+	// Strict-CSP fallback (`script-src 'self'` blocks the inline shim so globalThis.__wb* are all undefined):
+	// script execution MUST NOT throw TypeError, all root-literal navigations MUST still prefix with P,
+	// and shadowed `let location` variables MUST remain unprefixed!
+	const cspNoShimAssertions = `
+const P=process.argv[1];
+assert.equal(typeof globalThis.__wbSetLoc,'undefined');
+assert.equal(typeof globalThis.__wbLocOf,'undefined');
+assert.equal(shadowedValue,'/local-shadowed-route');
+assert.equal(shadowedLiteral,'/local-literal');
+assert.deepEqual(shadowedObj,{href:'/replaced',prevHref:'/custom-href',prevAssigned:'/custom-assign'});
+for (const expected of [P+'/literal', P+'/login', P+'/after-block', P+'/dashboard', P+'/paren', P+'/comma-after-asi', P+'/ternary-branch', P+'/switch-case', P+'/foo/bar', P+'/nested/inner-deep/val']) {
+  assert.ok(calls.some(([kind, u]) => kind === 'href' && u === expected), 'missing CSP-fallback literal rewrite for ' + expected + ' in ' + JSON.stringify(calls));
+}
+`
+	if out, err := exec.Command(node, "-e", setup+"\n"+js+cspNoShimAssertions, prefix).CombinedOutput(); err != nil {
+		t.Fatalf("CSP shim-blocked execution failed:\n%s\n%v: %s", js, err, out)
 	}
 }
 

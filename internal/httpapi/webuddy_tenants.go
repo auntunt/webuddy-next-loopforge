@@ -1496,6 +1496,19 @@ func (h *webuddyEnvHandlers) clonePresetSOPToTenant(c *gin.Context) {
 		actor = strings.TrimSpace(user.LoginName)
 	}
 
+	rollbackBind, err := defaultTenantStore.reserveWorkflowTenant(h.repo, newWfID, tid)
+	if err != nil {
+		writeADEMutationError(c, err)
+		return
+	}
+	createdAgentIDs := make([]string, 0, len(src.Nodes))
+	cleanupClone := func() {
+		for _, aid := range createdAgentIDs {
+			_ = h.repo.DeleteAgent(aid)
+		}
+		rollbackBind()
+	}
+
 	// Clone stage agents cleanly into fresh IDs so tenant edits never mutate platform presets
 	clonedNodes := make([]domain.WorkflowNode, len(src.Nodes))
 	for i, n := range src.Nodes {
@@ -1508,9 +1521,13 @@ func (h *webuddyEnvHandlers) clonePresetSOPToTenant(c *gin.Context) {
 				if newAg.ExecutorID == "" {
 					newAg.ExecutorID = "codex"
 				}
-				if err := h.repo.PutAgent(newAg); err == nil {
-					clonedNodes[i].AgentID = newAg.ID
+				if err := h.repo.PutAgent(newAg); err != nil {
+					cleanupClone()
+					c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("保存克隆阶段 Agent 失败: %v", err)})
+					return
 				}
+				createdAgentIDs = append(createdAgentIDs, newAg.ID)
+				clonedNodes[i].AgentID = newAg.ID
 			}
 		}
 	}
@@ -1530,13 +1547,8 @@ func (h *webuddyEnvHandlers) clonePresetSOPToTenant(c *gin.Context) {
 	cloned.CreatedAt = now
 	cloned.UpdatedAt = now
 
-	rollbackBind, err := defaultTenantStore.reserveWorkflowTenant(h.repo, cloned.ID, tid)
-	if err != nil {
-		writeADEMutationError(c, err)
-		return
-	}
 	if err := h.repo.PutWorkflow(cloned); err != nil {
-		rollbackBind()
+		cleanupClone()
 		c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("保存租户定制 SOP 失败: %v", err)})
 		return
 	}

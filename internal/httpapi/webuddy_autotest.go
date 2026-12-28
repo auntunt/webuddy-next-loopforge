@@ -400,27 +400,85 @@ func (s *autoTestStore) getCase(id string) (AutoTestCase, bool) {
 	return AutoTestCase{}, false
 }
 
+func wrapAutoTestStoreError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if _, ok := err.(adeMutationError); ok {
+		return err
+	}
+	return adeMutationError{http.StatusInternalServerError, err.Error()}
+}
+
+func upsertAutoTestCaseInData(data *autoTestStoreData, tc AutoTestCase) {
+	if tc.UpdatedAt.IsZero() {
+		tc.UpdatedAt = time.Now().UTC()
+	}
+	for i := range data.Cases {
+		if data.Cases[i].ID == tc.ID {
+			data.Cases[i] = tc
+			return
+		}
+	}
+	data.Cases = append([]AutoTestCase{tc}, data.Cases...)
+}
+
+func upsertAutoTestRunInData(data *autoTestStoreData, r AutoTestRun) {
+	for i := range data.Runs {
+		if data.Runs[i].ID == r.ID {
+			data.Runs[i] = r
+			return
+		}
+	}
+	data.Runs = append([]AutoTestRun{r}, data.Runs...)
+}
+
+func upsertAutoTestPrecedentInData(data *autoTestStoreData, p AutoTestPrecedent) {
+	if p.ID == "" {
+		p.ID = fmt.Sprintf("prec-%d", time.Now().UnixNano())
+	}
+	if p.CreatedAt.IsZero() {
+		p.CreatedAt = time.Now().UTC()
+	}
+	for i := range data.Precedents {
+		ex := data.Precedents[i]
+		if ex.ProjectID == p.ProjectID && ex.Kind == p.Kind && ex.Title == p.Title && ex.NewLocator == p.NewLocator {
+			data.Precedents[i] = p
+			return
+		}
+	}
+	data.Precedents = append([]AutoTestPrecedent{p}, data.Precedents...)
+}
+
+func (s *autoTestStore) saveCaseRunAndPrecedents(tc AutoTestCase, run *AutoTestRun, precedents ...AutoTestPrecedent) error {
+	if isUnavailableTenantID(tc.TenantID) || (run != nil && isUnavailableTenantID(run.TenantID)) {
+		return adeMutationError{http.StatusServiceUnavailable, "租户状态暂不可用"}
+	}
+	for _, p := range precedents {
+		if isUnavailableTenantID(p.TenantID) {
+			return adeMutationError{http.StatusServiceUnavailable, "租户状态暂不可用"}
+		}
+	}
+	return wrapAutoTestStoreError(s.mutate(func(data *autoTestStoreData) error {
+		upsertAutoTestCaseInData(data, tc)
+		if run != nil {
+			upsertAutoTestRunInData(data, *run)
+		}
+		for _, p := range precedents {
+			upsertAutoTestPrecedentInData(data, p)
+		}
+		return nil
+	}))
+}
+
 func (s *autoTestStore) putCase(tc AutoTestCase) error {
 	if isUnavailableTenantID(tc.TenantID) {
 		return adeMutationError{http.StatusServiceUnavailable, "租户状态暂不可用"}
 	}
-	return s.mutate(func(data *autoTestStoreData) error {
-		if tc.UpdatedAt.IsZero() {
-			tc.UpdatedAt = time.Now().UTC()
-		}
-		replaced := false
-		for i := range data.Cases {
-			if data.Cases[i].ID == tc.ID {
-				data.Cases[i] = tc
-				replaced = true
-				break
-			}
-		}
-		if !replaced {
-			data.Cases = append([]AutoTestCase{tc}, data.Cases...)
-		}
+	return wrapAutoTestStoreError(s.mutate(func(data *autoTestStoreData) error {
+		upsertAutoTestCaseInData(data, tc)
 		return nil
-	})
+	}))
 }
 
 func (s *autoTestStore) deleteCaseChecked(id string) (bool, error) {
@@ -456,20 +514,10 @@ func (s *autoTestStore) appendRun(r AutoTestRun) error {
 	if isUnavailableTenantID(r.TenantID) {
 		return adeMutationError{http.StatusServiceUnavailable, "租户状态暂不可用"}
 	}
-	return s.mutate(func(data *autoTestStoreData) error {
-		replaced := false
-		for i := range data.Runs {
-			if data.Runs[i].ID == r.ID {
-				data.Runs[i] = r
-				replaced = true
-				break
-			}
-		}
-		if !replaced {
-			data.Runs = append([]AutoTestRun{r}, data.Runs...)
-		}
+	return wrapAutoTestStoreError(s.mutate(func(data *autoTestStoreData) error {
+		upsertAutoTestRunInData(data, r)
 		return nil
-	})
+	}))
 }
 
 func (s *autoTestStore) listRuns(tenantID, projectID, caseID string, limit int) []AutoTestRun {
@@ -1295,6 +1343,7 @@ func (h *webuddyAutoTestHandlers) finalizeRun(
 	tc.LastDurationMs = run.DurationMs
 	tc.UpdatedAt = now
 
+	var precs []AutoTestPrecedent
 	if saveUpdatedSteps {
 		tc.Steps = cloneAutoTestSteps(updatedSteps)
 		if tc.CurrentRevision == 0 {
@@ -1323,7 +1372,7 @@ func (h *webuddyAutoTestHandlers) finalizeRun(
 				Steps:      cloneAutoTestSteps(updatedSteps),
 				CreatedAt:  now,
 			})
-			defaultAutoTestStore.addPrecedent(AutoTestPrecedent{
+			precs = append(precs, AutoTestPrecedent{
 				TenantID:    tc.TenantID,
 				ProjectID:   tc.ProjectID,
 				Kind:        "heal_pattern",
@@ -1342,8 +1391,9 @@ func (h *webuddyAutoTestHandlers) finalizeRun(
 		}
 	}
 
-	_ = defaultAutoTestStore.putCase(tc)
-	_ = defaultAutoTestStore.appendRun(run)
+	if err := defaultAutoTestStore.saveCaseRunAndPrecedents(tc, &run, precs...); err != nil {
+		return AutoTestRun{}, AutoTestCase{}, err
+	}
 	return run, tc, nil
 }
 
@@ -1668,6 +1718,10 @@ func (h *webuddyAutoTestHandlers) generateAndSolidifyCase(c *gin.Context) {
 	}
 	tc, run, err := h.generateAndSolidifyCore(c.Request.Context(), tid, pid, actor, input)
 	if err != nil {
+		if _, ok := err.(adeMutationError); ok {
+			writeADEMutationError(c, err)
+			return
+		}
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
@@ -1749,19 +1803,20 @@ func (h *webuddyAutoTestHandlers) generateAndSolidifyCore(
 	if err != nil {
 		return AutoTestCase{}, AutoTestRun{}, err
 	}
+	var precs []AutoTestPrecedent
+	needResave := false
 	if synthTokens > 0 {
 		run.TokensUsed += synthTokens
 		// Solidification uses AI once; subsequent replays use 0 tokens!
 		if savedCase.Stats.ZeroTokenRuns > 0 {
 			savedCase.Stats.ZeroTokenRuns--
-			_ = defaultAutoTestStore.putCase(savedCase)
 		}
-		_ = defaultAutoTestStore.appendRun(run)
+		needResave = true
 	}
 
 	// Harvest Tmall Spec Template Precedent when solidification passes!
 	if run.Status == "passed" || run.Status == "healed" {
-		defaultAutoTestStore.addPrecedent(AutoTestPrecedent{
+		precs = append(precs, AutoTestPrecedent{
 			TenantID:    tid,
 			ProjectID:   pid,
 			Kind:        "spec_template",
@@ -1772,6 +1827,12 @@ func (h *webuddyAutoTestHandlers) generateAndSolidifyCore(
 			SourceCase:  savedCase.ID,
 			CreatedAt:   now,
 		})
+		needResave = true
+	}
+	if needResave {
+		if err := defaultAutoTestStore.saveCaseRunAndPrecedents(savedCase, &run, precs...); err != nil {
+			return AutoTestCase{}, AutoTestRun{}, err
+		}
 	}
 	return savedCase, run, nil
 }
@@ -1819,6 +1880,10 @@ func (h *webuddyAutoTestHandlers) runCaseHandler(c *gin.Context) {
 	_ = c.ShouldBindJSON(&body)
 	run, updatedCase, err := h.executeCase(c.Request.Context(), tc, "replay_zero_token", actor, false, true)
 	if err != nil {
+		if _, ok := err.(adeMutationError); ok {
+			writeADEMutationError(c, err)
+			return
+		}
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
@@ -1846,6 +1911,10 @@ func (h *webuddyAutoTestHandlers) runSuiteHandler(c *gin.Context) {
 		}
 		r, _, err := h.executeCase(c.Request.Context(), tc, "replay_zero_token", actor, false, true)
 		if err != nil {
+			if _, ok := err.(adeMutationError); ok {
+				writeADEMutationError(c, err)
+				return
+			}
 			runs = append(runs, AutoTestRun{
 				ID:               fmt.Sprintf("err-%d", time.Now().UnixNano()),
 				ProjectID:        pid,
@@ -1949,7 +2018,10 @@ func (h *webuddyAutoTestHandlers) injectUIDriftHandler(c *gin.Context) {
 		Steps:     cloneAutoTestSteps(drillSteps),
 		CreatedAt: now,
 	})
-	_ = defaultAutoTestStore.putCase(drillCase)
+	if err := defaultAutoTestStore.putCase(drillCase); err != nil {
+		writeADEMutationError(c, err)
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"ok":             true,
 		"isDrillCopy":    true,
@@ -2020,8 +2092,7 @@ func (h *webuddyAutoTestHandlers) rollbackCaseHandler(c *gin.Context) {
 		Steps:     cloneAutoTestSteps(found.Steps),
 		CreatedAt: now,
 	})
-	_ = defaultAutoTestStore.putCase(tc)
-
+	var precs []AutoTestPrecedent
 	// Record Bad Case Guard in Precedent Library if rolling back an auto-healed revision!
 	if rolledBackHealed != nil && rolledBackHealed.DiffNote != "" {
 		// Extract -> newSelector if present
@@ -2031,7 +2102,7 @@ func (h *webuddyAutoTestHandlers) rollbackCaseHandler(c *gin.Context) {
 				rejectedSel = parts[1][:end]
 			}
 		}
-		defaultAutoTestStore.addPrecedent(AutoTestPrecedent{
+		precs = append(precs, AutoTestPrecedent{
 			TenantID:    tc.TenantID,
 			ProjectID:   tc.ProjectID,
 			Kind:        "bad_case_guard",
@@ -2042,6 +2113,10 @@ func (h *webuddyAutoTestHandlers) rollbackCaseHandler(c *gin.Context) {
 			SourceCase:  tc.ID,
 			CreatedAt:   now,
 		})
+	}
+	if err := defaultAutoTestStore.saveCaseRunAndPrecedents(tc, nil, precs...); err != nil {
+		writeADEMutationError(c, err)
+		return
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true, "case": tc, "restoredFromRevision": found.Revision})
 }
@@ -2145,12 +2220,18 @@ func (h *webuddyAutoTestHandlers) escalateRunToIssueHandler(c *gin.Context) {
 		CreatedAt:      now,
 		UpdatedAt:      now,
 	}
+	prevEscalatedID := r.EscalatedIssueID
+	r.EscalatedIssueID = iss.ID
+	if err := defaultAutoTestStore.appendRun(r); err != nil {
+		writeADEMutationError(c, err)
+		return
+	}
 	if err := h.repo.PutIssue(iss); err != nil {
+		r.EscalatedIssueID = prevEscalatedID
+		_ = defaultAutoTestStore.appendRun(r)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "创建缺陷单失败: " + err.Error()})
 		return
 	}
-	r.EscalatedIssueID = iss.ID
-	_ = defaultAutoTestStore.appendRun(r)
 	stored, _ := h.repo.Issue(iss.ID)
 	c.JSON(http.StatusOK, gin.H{"ok": true, "issue": stored, "run": r})
 }
