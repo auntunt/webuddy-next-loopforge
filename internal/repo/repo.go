@@ -197,6 +197,7 @@ type Store struct {
 	*TasteRepo
 	*CloudHubRepo
 	PlatformState *PlatformStateRepo
+	ephemeralTest bool
 }
 
 // newStore wires the shared deps and every cross-domain pointer. Domains have
@@ -292,6 +293,9 @@ func Open(dsn string) (*Store, error) {
 func (s *Store) Close() {
 	if s.DB == nil {
 		return
+	}
+	if s.ephemeralTest && s.PlatformState != nil {
+		s.PlatformState.notifyTestClose()
 	}
 	if sqlDB, err := s.DB.DB(); err == nil {
 		_ = sqlDB.Close()

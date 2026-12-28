@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync"
 	"time"
 
 	"gorm.io/gorm"
@@ -20,7 +21,36 @@ type adePlatformStateRow struct {
 
 func (adePlatformStateRow) TableName() string { return "ade_platform_states" }
 
-type PlatformStateRepo struct{ *deps }
+type PlatformStateRepo struct {
+	*deps
+	closeMu     sync.Mutex
+	onTestClose func()
+}
+
+// SetTestCloseHook registers a callback invoked once when an ephemeral test
+// Store (OpenTest / OpenTestFile) closes. Production stores never invoke it so
+// late shutdown reads remain bound and fail closed.
+func (r *PlatformStateRepo) SetTestCloseHook(fn func()) {
+	if r == nil {
+		return
+	}
+	r.closeMu.Lock()
+	r.onTestClose = fn
+	r.closeMu.Unlock()
+}
+
+func (r *PlatformStateRepo) notifyTestClose() {
+	if r == nil {
+		return
+	}
+	r.closeMu.Lock()
+	fn := r.onTestClose
+	r.onTestClose = nil
+	r.closeMu.Unlock()
+	if fn != nil {
+		fn()
+	}
+}
 
 func validatePlatformNamespace(namespace string) error {
 	if strings.TrimSpace(namespace) == "" || len(namespace) > 191 {

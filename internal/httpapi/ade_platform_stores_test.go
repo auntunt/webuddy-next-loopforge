@@ -12,7 +12,10 @@ import (
 	"time"
 
 	"agentflow/internal/domain"
+	"agentflow/internal/engine"
 	"agentflow/internal/repo"
+	"agentflow/internal/runtime"
+	"agentflow/internal/tracker"
 )
 
 func isolateADEStores(t *testing.T) string {
@@ -476,4 +479,33 @@ func TestADEPlatformMCPv2RetriesAfterTransientLoadError(t *testing.T) {
 	if !ok || len(entries) != 1 || entries[0].Content != "ok" {
 		t.Fatalf("expected recovered entry, got ok=%v entries=%+v", ok, entries)
 	}
+}
+
+func TestNewServerBindsADEPlatformStoresToSQL(t *testing.T) {
+	dir := isolateADEStores(t)
+	dbPath := filepath.Join(t.TempDir(), "server-platform.db")
+
+	db1, err := repo.OpenTestFile(dbPath)
+	checkADEError(t, err)
+	_ = New(db1, engine.New(db1, runtime.NewManager(filepath.Join(dir, "ws1"))), tracker.NewService(), "", "")
+	if adePlatformStateRepo() != db1.PlatformState {
+		t.Fatalf("expected New(...) to bind db1.PlatformState")
+	}
+	want := writeADERecords(t)
+	assertNoADEJSON(t, dir)
+
+	// Closing ephemeral test store unbinds cleanly so later unit tests never hit a closed DB.
+	db1.Close()
+	if adePlatformStateRepo() != nil {
+		t.Fatalf("expected ephemeral test store Close() to unbind closed PlatformStateRepo")
+	}
+
+	// Restarting a fresh server against the same SQLite file recovers all 8 namespaces from SQL.
+	db2 := openADEStore(t, dbPath)
+	_ = New(db2, engine.New(db2, runtime.NewManager(filepath.Join(dir, "ws2"))), tracker.NewService(), "", "")
+	if adePlatformStateRepo() != db2.PlatformState {
+		t.Fatalf("expected New(...) to bind db2.PlatformState")
+	}
+	assertADERecords(t, want)
+	assertNoADEJSON(t, dir)
 }

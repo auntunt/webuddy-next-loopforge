@@ -18,16 +18,126 @@ var (
 // BindADEPlatformStateRepo selects the backing database at startup. Rebinding
 // even the same database drops all cached snapshots. Nil selects memory only.
 func BindADEPlatformStateRepo(r *repo.Store) {
-	adePlatformStateMu.Lock()
-	if r == nil {
-		adePlatformState = nil
-	} else {
-		adePlatformState = r.PlatformState
+	var next *repo.PlatformStateRepo
+	if r != nil {
+		next = r.PlatformState
 	}
+
+	adePlatformStateMu.Lock()
+	prev := adePlatformState
 	adePlatformStateMu.Unlock()
+
+	if prev == nil && next != nil {
+		seedUnboundStoresIntoSQL(next)
+	}
+
+	adePlatformStateMu.Lock()
+	adePlatformState = next
+	adePlatformStateMu.Unlock()
+
+	if next != nil {
+		ps := next
+		ps.SetTestCloseHook(func() {
+			if adePlatformStateRepo() == ps {
+				BindADEPlatformStateRepo(nil)
+			}
+		})
+	}
 
 	// Store methods look up the binding while holding their own locks.
 	resetAllADEPlatformStoresForBind()
+}
+
+func seedNamespaceIfMissing(ps *repo.PlatformStateRepo, namespace string, v any) {
+	if ps == nil {
+		return
+	}
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return
+	}
+	_, _ = ps.Mutate(namespace, func(existing []byte, exists bool) ([]byte, error) {
+		if exists {
+			return existing, nil
+		}
+		return raw, nil
+	})
+}
+
+// seedUnboundStoresIntoSQL preserves any in-memory fixtures populated before
+// httpapi.New(...) binds an empty database, without overwriting existing SQL rows.
+func seedUnboundStoresIntoSQL(ps *repo.PlatformStateRepo) {
+	tenants := defaultTenantStore
+	tenants.mu.RLock()
+	if tenants.loadErr == nil && (len(tenants.state.ProjectTenants) > 0 ||
+		len(tenants.state.WorkflowTenants) > 0 ||
+		len(tenants.state.UserActiveTenant) > 0 ||
+		len(tenants.state.Tenants) > 1 ||
+		len(tenants.state.Tenants[DefaultTenantID].Members) > 0) {
+		seedNamespaceIfMissing(ps, "tenants", tenants.state)
+	}
+	tenants.mu.RUnlock()
+
+	gov := defaultGovStore
+	gov.mu.RLock()
+	if gov.loaded && gov.loadErr == nil && (gov.policy.UpdatedBy != "" ||
+		!gov.policy.AllowLooseProjects ||
+		!gov.policy.AllowArchiveUpload ||
+		(gov.policy.DefaultUserRole != "" && gov.policy.DefaultUserRole != "member")) {
+		seedNamespaceIfMissing(ps, "platform_policy", gov.policy)
+	}
+	if gov.loadErr == nil && len(gov.users) > 0 {
+		seedNamespaceIfMissing(ps, "user_rbac", gov.users)
+	}
+	gov.mu.RUnlock()
+
+	ram := defaultGovernanceStore
+	ram.mu.RLock()
+	if ram.loadErr == nil && (len(ram.snap.Shares) > 0 || len(ram.snap.Audits) > 0) {
+		seedNamespaceIfMissing(ps, "ram_governance", ram.snap)
+	}
+	ram.mu.RUnlock()
+
+	mcp := defaultMCPv2Store
+	mcp.mu.Lock()
+	if mcp.loadErr == nil && (len(mcp.entries) > 0 || len(mcp.tokenPolicies) > 0 || len(mcp.audits) > 0) {
+		seedNamespaceIfMissing(ps, "mcp_v2", map[string]any{
+			"entries":       mcp.entries,
+			"audits":        mcp.audits,
+			"tokenPolicies": mcp.tokenPolicies,
+		})
+	}
+	mcp.mu.Unlock()
+
+	heal := defaultSelfHealStore
+	heal.mu.Lock()
+	if heal.loadErr == nil && len(heal.items) > 0 {
+		seedNamespaceIfMissing(ps, "selfheal_incidents", heal.items)
+	}
+	heal.mu.Unlock()
+
+	takeover := defaultTakeoverStore
+	takeover.mu.Lock()
+	for key, rec := range takeover.records {
+		if rec != nil {
+			seedNamespaceIfMissing(ps, takeoverNamespace(key), rec)
+		}
+	}
+	takeover.mu.Unlock()
+
+	auto := defaultAutoTestStore
+	auto.mu.Lock()
+	if auto.loadErr == nil && (len(auto.data.Cases) > 0 || len(auto.data.Runs) > 0 || len(auto.data.Precedents) > 0) {
+		seedNamespaceIfMissing(ps, "autotest", auto.data)
+	}
+	auto.mu.Unlock()
+
+	kb := defaultSharedKBStore
+	kb.mu.Lock()
+	if len(kb.items) > 0 {
+		seedNamespaceIfMissing(ps, "shared_kb", kb.items)
+	}
+	kb.mu.Unlock()
 }
 
 func adePlatformStateRepo() *repo.PlatformStateRepo {
