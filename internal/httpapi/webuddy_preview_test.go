@@ -1595,8 +1595,13 @@ global.window = {
     setRequestHeader(k, v) { assert.equal(k, 'X-Webuddy-Preview-Session'); this.header = v; }
     send() {}
   },
-  history: { pushState: (s,t,u) => u, replaceState: (s,t,u) => u }
+  history: { pushState: (s,t,u) => u, replaceState: (s,t,u) => u },
+  Location: { prototype: { assign(u) { return 'assign:' + u; }, replace(u) { return 'replace:' + u; } } },
+  navigation: { addEventListener(k, f) { assert.equal(k, 'navigate'); events[k] = f; } }
 };
+const navCalls = [];
+window.location.assign = u => navCalls.push(['assign', u]);
+window.location.replace = u => navCalls.push(['replace', u]);
 `
 			const assertions = `
 const rw = window.__wbPrevRw;
@@ -1625,6 +1630,17 @@ xhr.open('POST', '/data'); xhr.send();
 assert.equal(xhr.url, P + '/data'); assert.equal(xhr.header, expected);
 xhr.open('GET', 'https://other.test/'); xhr.send(); assert.equal(xhr.header, '');
 for (const fn of Object.values(window.history)) assert.equal(fn({}, '', '/route'), P + '/route');
+assert.equal(window.Location.prototype.assign('/admin.html'), 'assign:' + P + '/admin.html');
+assert.equal(window.Location.prototype.replace(origin + '/'), 'replace:' + origin + P + '/');
+let prevented = 0;
+events.navigate({ canIntercept: true, navigationType: 'push', destination: { url: origin + '/admin.html' }, preventDefault() { prevented++; } });
+events.navigate({ canIntercept: true, navigationType: 'replace', destination: { url: origin + '/home' }, preventDefault() { prevented++; } });
+events.navigate({ canIntercept: true, navigationType: 'push', destination: { url: origin + P + '/already' }, preventDefault() { prevented++; } });
+events.navigate({ canIntercept: true, navigationType: 'push', formData: {}, destination: { url: origin + '/submit' }, preventDefault() { prevented++; } });
+events.navigate({ canIntercept: true, navigationType: 'push', hashChange: true, destination: { url: origin + '/#h' }, preventDefault() { prevented++; } });
+events.navigate({ canIntercept: true, navigationType: 'push', destination: { url: origin + '/same', sameDocument: true }, preventDefault() { prevented++; } });
+assert.equal(prevented, 2);
+assert.deepEqual(navCalls, [['assign', origin + P + '/admin.html'], ['replace', origin + P + '/home']]);
 for (const [k, selector, attr] of [['click','a[href]','href'], ['submit','form[action]','action']]) {
   let path = '/go';
   events[k]({target: {closest(s) {
@@ -1806,7 +1822,7 @@ func TestCandidatePreviewWildcardHost(t *testing.T) {
 		if from != "" {
 			req.Header.Set("Origin", from)
 		}
-		if from != "" || strings.HasPrefix(path, "/_auth") {
+		if authority != "example.com" {
 			req.Header.Set("X-Forwarded-Proto", "https")
 		}
 		if cookie != nil {
@@ -1822,6 +1838,14 @@ func TestCandidatePreviewWildcardHost(t *testing.T) {
 			t.Fatalf("%s %s%s from %q: got %d, want %d: %s", method, authority, path, from, w.Code, want, w.Body)
 		}
 		return w
+	}
+	// Plain HTTP against an https:// wildcard origin must fail before consuming the one-time auth code.
+	plainReq := httptest.NewRequest("GET", auth.RequestURI(), nil)
+	plainReq.Host = host
+	plainW := httptest.NewRecorder()
+	srv.ServeHTTP(plainW, plainReq)
+	if plainW.Code != http.StatusMisdirectedRequest {
+		t.Fatalf("expected 421 for plain HTTP on https wildcard origin, got %d %s", plainW.Code, plainW.Body)
 	}
 	w := request("GET", host, auth.RequestURI()+"&next=/login.html?tab=2&extra=1", "", nil, 302)
 	if w.Header().Get("Location") != "/login.html?tab=2&extra=1" || w.Header().Get(previewSessionHeader) != "" ||
@@ -1858,9 +1882,14 @@ func TestCandidatePreviewWildcardHost(t *testing.T) {
 
 	for _, tc := range []struct{ path, body string }{{"/", page}, {"/app.js", script}} {
 		w := request("GET", host, tc.path, "", ck, 200)
+		respCookies := w.Result().Cookies()
 		if w.Body.String() != tc.body || w.Header().Get("Content-Length") != strconv.Itoa(len(tc.body)) ||
-			w.Header().Get("ETag") != `"original"` || w.Header().Get("X-Frame-Options") != "" || len(w.Header().Values("Set-Cookie")) != 0 {
-			t.Fatalf("body or headers changed on %s: %v %s", tc.path, w.Header(), w.Body)
+			w.Header().Get("ETag") != `"original"` || w.Header().Get("X-Frame-Options") != "" ||
+			len(respCookies) != 1 || respCookies[0].Name != previewCookieNameForCandidate(cid) ||
+			respCookies[0].Value != ck.Value || respCookies[0].Path != "/" || !respCookies[0].HttpOnly ||
+			!respCookies[0].Secure || respCookies[0].SameSite != http.SameSiteLaxMode ||
+			respCookies[0].MaxAge != int(previewSessionTTL.Seconds()) {
+			t.Fatalf("body, headers, or refreshed cookie changed on %s: cookies=%v headers=%v %s", tc.path, respCookies, w.Header(), w.Body)
 		}
 		for k, v := range map[string]string{
 			"Content-Security-Policy":    "object-src 'none'; frame-ancestors " + authorizedPreviewFrameAncestors(),

@@ -2601,6 +2601,22 @@ func setCandidatePreviewHeaders(c *gin.Context) {
 	c.Header("X-Webuddy-Preview-Isolated", "1")
 }
 
+func requestIsHTTPS(c *gin.Context) bool {
+	return c.Request.TLS != nil || strings.EqualFold(strings.TrimSpace(c.GetHeader("X-Forwarded-Proto")), "https")
+}
+
+func setCandidatePreviewCookie(c *gin.Context, cid, sid, prefix string) {
+	http.SetCookie(c.Writer, &http.Cookie{
+		Name:     previewCookieNameForCandidate(cid),
+		Value:    sid,
+		Path:     prefix + "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   requestIsHTTPS(c),
+		MaxAge:   int(previewSessionTTL.Seconds()),
+	})
+}
+
 func exchangeCandidatePreviewCode(c *gin.Context, cid, prefix string) {
 	c.Header("Referrer-Policy", "no-referrer")
 	c.Header("Content-Security-Policy", rewritePreviewCSP("", authorizedPreviewFrameAncestors()))
@@ -2610,16 +2626,7 @@ func exchangeCandidatePreviewCode(c *gin.Context, cid, prefix string) {
 		c.Data(http.StatusUnauthorized, "text/html; charset=utf-8", []byte(fmt.Sprintf(`<!doctype html><html><body style="font-family:sans-serif;padding:28px;color:#991b1b"><h3>体验授权无效</h3><p>%s</p></body></html>`, html.EscapeString(err.Error()))))
 		return
 	}
-	cookieName := previewCookieNameForCandidate(cid)
-	http.SetCookie(c.Writer, &http.Cookie{
-		Name:     cookieName,
-		Value:    sess.SessionID,
-		Path:     prefix + "/",
-		HttpOnly: true,
-		SameSite: http.SameSiteLaxMode,
-		Secure:   c.Request.TLS != nil || strings.EqualFold(c.GetHeader("X-Forwarded-Proto"), "https"),
-		MaxAge:   int(previewSessionTTL.Seconds()),
-	})
+	setCandidatePreviewCookie(c, cid, sess.SessionID, prefix)
 	nextPath := sanitizePreviewNextPath(c.Query("next"), entryPath)
 	redirectPrefix := ""
 	if prefix != "" {
@@ -2667,6 +2674,14 @@ func (h *webuddyEnvHandlers) candidatePreviewHost() gin.HandlerFunc {
 		if c.Request.URL.Path == "/_auth" {
 			c.Header("Referrer-Policy", "no-referrer")
 		}
+		reqScheme := "http"
+		if requestIsHTTPS(c) {
+			reqScheme = "https"
+		}
+		if reqScheme != scheme {
+			writePreviewSessionError(c, http.StatusMisdirectedRequest, "预览协议无效", "请使用与预览域匹配的协议访问。")
+			return
+		}
 		reqPort, valid := canonicalPreviewPort(scheme, rawPort)
 		if !valid || (explicit && rawPort == "") || reqPort != port {
 			writePreviewSessionError(c, http.StatusMisdirectedRequest, "预览地址无效", "预览端口不匹配")
@@ -2708,8 +2723,10 @@ func (h *webuddyEnvHandlers) candidatePreviewHost() gin.HandlerFunc {
 			return
 		}
 		sid := c.GetHeader(previewSessionHeader)
+		fromCookie := false
 		if ck, err := r.Cookie(previewCookieNameForCandidate(cid)); err == nil {
 			sid = ck.Value
+			fromCookie = true
 		}
 		sess, authed := m.lookupSession(cid, sid)
 		if !authed {
@@ -2719,6 +2736,10 @@ func (h *webuddyEnvHandlers) candidatePreviewHost() gin.HandlerFunc {
 		if r.Method == http.MethodPost && r.URL.Path == "/_reset" {
 			h.resetPreviewSession(c, inst, sess, true)
 			return
+		}
+		if fromCookie {
+			// Keep browser cookie lifetime aligned with the sliding server-side session TTL.
+			setCandidatePreviewCookie(c, cid, sess.SessionID, "")
 		}
 		h.proxyCandidateRequest(c, inst, sess, "", r.Method, r.URL.Path, r.URL.RawQuery)
 	}
@@ -2742,8 +2763,7 @@ func isSamePreviewHostOrigin(c *gin.Context) bool {
 		u.Path != "" || strings.ContainsAny(origin, "?#") || !strings.EqualFold(u.Host, strings.TrimSpace(c.Request.Host)) {
 		return false
 	}
-	secure := c.Request.TLS != nil || strings.EqualFold(c.GetHeader("X-Forwarded-Proto"), "https")
-	return !secure || u.Scheme == "https"
+	return !requestIsHTTPS(c) || u.Scheme == "https"
 }
 
 // ephemeralSessionPreviewProxy serves ALL HTTP methods on /app-preview/_s/:sid
@@ -3193,6 +3213,28 @@ func buildCandidatePreviewShim(candidateID, prefix, sid string) string {
   for (const key of ['pushState', 'replaceState']) {
     const orig = window.history?.[key];
     if (orig) window.history[key] = function (s, t, u) { return orig.call(this, s, t, rw(u)); };
+  }
+  // Subpath fallback intercepts dynamic location assignments/calls via browser APIs
+  // without a Go JS lexer; full root-origin isolation uses wildcard preview subdomains.
+  for (const key of ['assign', 'replace']) {
+    try {
+      const proto = window.Location?.prototype, orig = proto?.[key];
+      if (orig) Object.defineProperty(proto, key, {
+        configurable: true, writable: true,
+        value: function (u) { return orig.call(this, rw(u)); }
+      });
+    } catch {}
+  }
+  if (window.navigation?.addEventListener) {
+    window.navigation.addEventListener('navigate', e => {
+      if (!e.canIntercept || e.hashChange || e.formData || e.downloadRequest || e.destination?.sameDocument) return;
+      if (e.navigationType !== 'push' && e.navigationType !== 'replace') return;
+      const raw = e.destination?.url, dest = rw(raw);
+      if (typeof dest === 'string' && dest !== raw) {
+        e.preventDefault();
+        window.location[e.navigationType === 'replace' ? 'replace' : 'assign'](dest);
+      }
+    });
   }
   for (const [event, selector, attr] of [['click', 'a[href]', 'href'], ['submit', 'form[action]', 'action']]) {
     document.addEventListener(event, e => {
