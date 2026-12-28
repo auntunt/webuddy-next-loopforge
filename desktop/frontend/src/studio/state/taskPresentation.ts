@@ -5,7 +5,7 @@ import type {
   CompanionPtySession,
 } from '../client.ts';
 import { latestOutcome } from './taskOutcome.ts';
-import { taskState, taskTimeline } from './taskState.ts';
+import { taskState, taskTimeline, topicDeliveryStage } from './taskState.ts';
 import type { StudioThreadShell } from './taskRun.ts';
 
 export function runLabel(thread?: StudioThreadShell | null) {
@@ -278,13 +278,13 @@ export function taskPresentation(
       return labels[outcome.status];
     }
     const hasCurrentCandidate = Boolean(detail?.deliverySheet?.currentCandidate);
-    const topicStage = (topic.deliveryStage ?? '').toLowerCase();
+    const topicStage = topicDeliveryStage(topic);
     const sheetStage = detail?.deliverySheet?.deliveryStage ?? '';
     if (
       !hasCurrentCandidate &&
-      (topicStage === 'running' ||
-        topicStage === 'verifying' ||
-        (!topicStage && sheetStage === 'in_verification'))
+      (sheetStage
+        ? sheetStage === 'in_verification'
+        : topicStage === 'running' || topicStage === 'verifying')
     ) {
       return '正在做';
     }

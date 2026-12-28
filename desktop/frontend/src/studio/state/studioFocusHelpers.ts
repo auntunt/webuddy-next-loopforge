@@ -248,32 +248,45 @@ export function deriveComposerSubmitLabel(input: {
   return expanded ? '提交需求' : '发送';
 }
 
-/**
- * Item 3 (Frontend): Resolve the native HTTP redirect URL for the isolated preview iframe.
- * Always targets `/app-preview/_cand/:id/_auth?code=...` (which 302-redirects to `/app-preview/_s/<sid>/...`),
- * with zero `document.write`.
- */
+function absolutePreviewUrl(value?: string): string {
+  if (typeof value !== 'string') return '';
+  const raw = value.trim();
+  if (!/^https?:\/\/[^/\\\s]/i.test(raw)) return '';
+  try {
+    const url = new URL(raw);
+    return url.protocol === 'http:' || url.protocol === 'https:' ? url.href : '';
+  } catch {
+    return '';
+  }
+}
+
 export function resolvePreviewLaunchUrl(
   apiBase: string,
   previewState: CandidatePreviewLaunchResponse | null | undefined,
 ): string {
-  if (!previewState || (previewState.state !== 'running' && !previewState.running)) {
-    return '';
-  }
-  const raw = (
-    previewState.authBootstrapUrl ||
-    previewState.authUrl ||
-    previewState.previewUrl ||
-    ''
-  ).trim();
-  if (!raw) return '';
-  if (/^https?:\/\//i.test(raw)) return raw;
-  const cleanBase = apiBase.replace(/\/+$/, '');
-  const cleanPath = raw.startsWith('/') ? raw : `/${raw}`;
-  return `${cleanBase}${cleanPath}`;
+  if (!previewState || (previewState.state !== 'running' && !previewState.running)) return '';
+  const path = previewState.authBootstrapUrl || previewState.authUrl || previewState.previewUrl;
+  if (typeof path !== 'string') return '';
+  const raw = path.trim();
+  if (!raw || raw.startsWith('//') || raw.includes('\\')) return '';
+  // Only API paths can be relative. Never turn an unsupported scheme into a path.
+  if (/^[a-z][a-z\d+.-]*:/i.test(raw)) return absolutePreviewUrl(raw);
+  return absolutePreviewUrl(apiBase.replace(/\/+$/, '') + '/' + raw.replace(/^\//, ''));
+}
+
+export function resolvePreviewIframeUrl(
+  previewState: CandidatePreviewLaunchResponse | null | undefined,
+  previewLaunchUrl: string,
+): string {
+  if (!previewState || (previewState.state !== 'running' && !previewState.running)) return '';
+  const isolated = previewState.originIsolated === true
+    ? absolutePreviewUrl(previewState.externalLaunchUrl)
+    : '';
+  return isolated || absolutePreviewUrl(previewLaunchUrl);
 }
 
 export function resolveExternalPreviewUrl(externalUrl: string | undefined, previewUrl: string): string {
+  if (externalUrl != null && typeof externalUrl !== 'string') return '';
   const raw = externalUrl?.trim() || previewUrl;
   if (!raw) return '';
   try {

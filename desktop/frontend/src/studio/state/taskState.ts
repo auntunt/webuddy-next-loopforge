@@ -1,3 +1,4 @@
+import type { DeliveryStage } from "../../lib/types";
 import type { CollabTopic, CollabTopicDetail } from "../client";
 
 const NON_DISPATCH_EVENT_KINDS = new Set([
@@ -130,6 +131,17 @@ export function taskTimeline(topic: CollabTopic, entries: CollabTopicDetail["ent
   return { decision, disagreement, dispatch, receipt, boundary };
 }
 
+const topicStages = new Set<string>([
+  "not_started", "running", "verifying", "awaiting_review", "awaiting_signoff",
+  "returned", "signed_off", "merged", "deployed",
+] satisfies DeliveryStage[]);
+
+export function topicDeliveryStage(topic: CollabTopic) {
+  const raw = topic.viewState?.stage;
+  const stage = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  return stage && topicStages.has(stage) ? stage : (topic.deliveryStage ?? "").trim().toLowerCase();
+}
+
 export function taskState(topic: CollabTopic, detail?: CollabTopicDetail, liveLabel?: string) {
   const entries = detail?.entries ?? [];
   const { decision, disagreement, dispatch, receipt, boundary } = taskTimeline(topic, entries);
@@ -137,7 +149,7 @@ export function taskState(topic: CollabTopic, detail?: CollabTopicDetail, liveLa
   if (liveLabel === "执行中" || liveLabel === "卡住了") return liveLabel;
   if (liveLabel === "需要你回答" || liveLabel === "没有完成" || liveLabel === "已停止")
     return liveLabel;
-  const stage = detail?.deliverySheet?.deliveryStage ?? topic.deliveryStage;
+  const stage = detail?.deliverySheet?.deliveryStage ?? topicDeliveryStage(topic);
   if (stage === "returned") return "待修改";
   if (stage === "business_accepted") {
     if (topic.status === "resolved") return "已交付";
