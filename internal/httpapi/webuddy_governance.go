@@ -187,7 +187,7 @@ func (g *governanceStore) updatePolicy(update func(*PlatformPolicy)) (PlatformPo
 	return g.policy, nil
 }
 
-func (g *governanceStore) getUserRecord(userID int64) (UserRBACRecord, bool) {
+func (g *governanceStore) getUserRecordChecked(userID int64) (UserRBACRecord, bool, error) {
 	if adePlatformStateRepo() != nil {
 		g.mu.Lock()
 		defer g.mu.Unlock()
@@ -195,22 +195,30 @@ func (g *governanceStore) getUserRecord(userID int64) (UserRBACRecord, bool) {
 		if err != nil {
 			g.loadErr = err
 			g.loaded = false
-			return failClosedUserRBAC(), true
+			return failClosedUserRBAC(), true, err
 		}
 		if users == nil {
 			users = make(map[int64]UserRBACRecord)
 		}
 		g.users = users
 		rec, ok := g.users[userID]
-		return rec, ok
+		return rec, ok, nil
 	}
 	g.ensureLoaded()
 	g.mu.RLock()
 	defer g.mu.RUnlock()
 	if g.loadErr != nil {
-		return failClosedUserRBAC(), true
+		return failClosedUserRBAC(), true, g.loadErr
 	}
 	rec, ok := g.users[userID]
+	return rec, ok, nil
+}
+
+func (g *governanceStore) getUserRecord(userID int64) (UserRBACRecord, bool) {
+	rec, ok, err := g.getUserRecordChecked(userID)
+	if err != nil {
+		return failClosedUserRBAC(), true
+	}
 	return rec, ok
 }
 

@@ -174,7 +174,14 @@ func (h *workItemsHandlers) evaluateWorkItemFormalReviewInRepo(wiRepo *repo.Work
 	}
 	if authRequired() && rev.ReviewerUserID > 0 {
 		proj, pFound := wiRepo.ProjectByID(wi.ProjectID)
-		if !h.projectMemberReadsWithProject(proj, pFound, rev.ReviewerUserID, txState) {
+		allowed, stateErr := h.projectMemberReadsChecked(proj, pFound, rev.ReviewerUserID, txState)
+		if stateErr != nil {
+			summary.Status = "unavailable"
+			summary.Valid = false
+			summary.InvalidReason = "租户或权限状态暂不可用，无法校验复核人权限"
+			return summary
+		}
+		if !allowed {
 			return invalidate("原复核人已无当前项目权限，旧复核结论已失效")
 		}
 	}
@@ -711,6 +718,10 @@ func (h *workItemsHandlers) recordSignoff(c *gin.Context) {
 			}
 			txRepo := h.repo.WorkItemsRepo.WithTx(tx)
 			revSummary := h.evaluateWorkItemFormalReviewInRepo(txRepo, h.repo.PlatformState.WithTx(tx), freshWI, &freshCand, true)
+			if revSummary.Status == "unavailable" {
+				gateErrCode = "permission_state_unavailable"
+				return errors.New(nonEmptyStr(revSummary.InvalidReason, "租户或权限状态暂不可用，请稍后重试"))
+			}
 			if revSummary.Status == "invalidated" {
 				gateErrCode = "review_invalidated"
 				return errors.New(nonEmptyStr(revSummary.InvalidReason, "复核结论已失效，请重新复核后再签收"))

@@ -208,9 +208,6 @@ func (h *projectsHandlers) projects(c *gin.Context) {
 				v.TAPDIterationID = ""
 			}
 		}
-		if isNew {
-			_ = defaultTenantStore.bindProjectTenant(v.ID, h.currentActiveTenant(r))
-		}
 		if existing, ok := h.repo.Project(v.ID); ok && v.RunEval.IsZero() {
 			v.RunEval = existing.RunEval
 		} else if !v.RunEval.IsZero() {
@@ -226,7 +223,19 @@ func (h *projectsHandlers) projects(c *gin.Context) {
 		} else if existing, ok := h.repo.Project(v.ID); ok {
 			v.FullAutonomy = existing.FullAutonomy
 		}
+		if isNew {
+			if err := defaultTenantStore.bindProjectTenant(v.ID, h.currentActiveTenant(r)); err != nil {
+				writeADEMutationError(c, err)
+				return
+			}
+		}
 		if err := h.repo.PutProject(v); err != nil {
+			if isNew {
+				_ = defaultTenantStore.mutateTenantState(func(state *tenantStateSnapshot) error {
+					delete(state.ProjectTenants, v.ID)
+					return nil
+				})
+			}
 			respond(c, err)
 			return
 		}

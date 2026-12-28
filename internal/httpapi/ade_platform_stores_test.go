@@ -257,12 +257,16 @@ func TestADEPlatformStoresOneTimeLegacyImport(t *testing.T) {
 	checkADEError(t, os.WriteFile(tenants, fixed, 0600))
 	assertADERecords(t, r)
 	assertMissing()
+	if err := VerifyLegacyADEPlatformStatesImported(db); err == nil {
+		t.Fatal("expected VerifyLegacyADEPlatformStatesImported to fail before import")
+	}
 	// Runtime writes must NOT implicitly migrate valid local legacy files into SQL before operator import.
 	if err := defaultTenantStore.bindProjectTenant("unmigrated-proj", "team"); err == nil {
 		t.Fatal("expected runtime write to refuse implicit migration of unmigrated legacy snapshot")
 	}
 	assertMissing()
 	checkADEError(t, ImportLegacyADEPlatformStates(db))
+	checkADEError(t, VerifyLegacyADEPlatformStatesImported(db))
 	for _, f := range files {
 		raw, found, err := db.PlatformState.Load(f.ns)
 		checkADEError(t, err)
@@ -812,5 +816,152 @@ func TestADEPlatformTenantLoadFailureNeverLeaksProjectsOrWorkflows(t *testing.T)
 	srv.ServeHTTP(recCreate, reqCreate)
 	if recCreate.Code != http.StatusServiceUnavailable {
 		t.Fatalf("POST /api/projects must fail closed (503) when tenant state unavailable, got %d: %s", recCreate.Code, recCreate.Body.String())
+	}
+}
+
+func TestADEPlatformProjectCreateAbortsOnBindFailureAndPreservesApprovedReviewOnTransientReadError(t *testing.T) {
+	dir := isolateADEStores(t)
+	t.Setenv("AGENTFLOW_AUTH_REQUIRED", "1")
+	t.Setenv("AGENTFLOW_SESSION_SECRET", "bind-abort-and-review-preserve-secret")
+	t.Setenv("AGENTFLOW_PLATFORM_ADMINS", "admin_mig")
+
+	db := openADEStore(t, filepath.Join(t.TempDir(), "bind-review.db"))
+	srv := New(db, engine.New(db, runtime.NewManager(filepath.Join(dir, "ws"))), tracker.NewService(), "", "")
+
+	admin, err := db.CreateLocalAccount("admin_mig", "pass-123456", true)
+	checkADEError(t, err)
+	reviewer, err := db.CreateLocalAccount("reviewer_mig", "pass-123456", false)
+	checkADEError(t, err)
+
+	authClient := auth.NewClient(auth.Config{SessionSecret: "bind-abort-and-review-preserve-secret"})
+	sign := func(u domain.User) *http.Cookie {
+		tok, signErr := authClient.SignUser(&auth.User{ID: u.ID, LoginName: u.LoginName, AuthTime: time.Now().UTC()})
+		checkADEError(t, signErr)
+		return &http.Cookie{Name: authCookieName, Value: tok}
+	}
+	adminCookie := sign(admin)
+
+	// 1. Unmigrated legacy tenants.json where admin's active tenant is "team-alpha":
+	//    currentActiveTenant reads "team-alpha" via read-only legacy fallback,
+	//    then bindProjectTenant refuses implicit migration. POST /api/projects MUST abort
+	//    without creating an orphan project in DefaultTenantID!
+	legacySnap := tenantStateSnapshot{
+		Tenants: map[string]Tenant{
+			DefaultTenantID: {ID: DefaultTenantID, Name: "默认空间", Slug: "default"},
+			"team-alpha": {
+				ID:      "team-alpha",
+				Name:    "Team Alpha",
+				Slug:    "team-alpha",
+				OwnerID: admin.ID,
+				Members: []TenantMember{{UserID: admin.ID, Role: "owner"}, {UserID: reviewer.ID, Role: "member"}},
+			},
+		},
+		UserActiveTenant: map[int64]string{admin.ID: "team-alpha", reviewer.ID: "team-alpha"},
+	}
+	rawSnap, err := json.Marshal(legacySnap)
+	checkADEError(t, err)
+	checkADEError(t, os.WriteFile(defaultTenantStore.legacyPath(), rawSnap, 0o600))
+
+	reqCreate := httptest.NewRequest(http.MethodPost, "/api/projects", strings.NewReader(`{"id":"proj-alpha-new","name":"Alpha Project"}`))
+	reqCreate.Header.Set("Content-Type", "application/json")
+	reqCreate.AddCookie(adminCookie)
+	recCreate := httptest.NewRecorder()
+	srv.ServeHTTP(recCreate, reqCreate)
+	if recCreate.Code == http.StatusOK {
+		t.Fatalf("POST /api/projects succeeded despite failed tenant binding: %s", recCreate.Body.String())
+	}
+	if _, exists := db.Project("proj-alpha-new"); exists {
+		t.Fatal("project was persisted without its tenant mapping after bindProjectTenant failed")
+	}
+
+	// After explicit operator import, POST /api/projects succeeds and binds to team-alpha.
+	checkADEError(t, ImportLegacyADEPlatformStates(db))
+	reqCreate2 := httptest.NewRequest(http.MethodPost, "/api/projects", strings.NewReader(`{"id":"proj-alpha-new","name":"Alpha Project"}`))
+	reqCreate2.Header.Set("Content-Type", "application/json")
+	reqCreate2.AddCookie(adminCookie)
+	recCreate2 := httptest.NewRecorder()
+	srv.ServeHTTP(recCreate2, reqCreate2)
+	if recCreate2.Code != http.StatusOK {
+		t.Fatalf("POST /api/projects after import failed: %d %s", recCreate2.Code, recCreate2.Body.String())
+	}
+	if got := defaultTenantStore.projectTenant("proj-alpha-new"); got != "team-alpha" {
+		t.Fatalf("projectTenant = %q, want team-alpha", got)
+	}
+
+	// 2. Approved formal review MUST NOT be permanently invalidated by MarkReviewInvalidated
+	//    during a transient tenant SQL failure!
+	now := time.Now().UTC()
+	wi := domain.WorkItem{
+		ID:                 "wi-review-preserve",
+		ProjectID:          "proj-alpha-new",
+		Title:              "Keep Approved Review Safe",
+		CreatedByUserID:    admin.ID,
+		ReviewerUserID:     reviewer.ID,
+		CurrentCandidateID: "cand-1",
+		Policy:             domain.WorkItemPolicy{RequireHumanReview: true},
+		CreatedAt:          now,
+		UpdatedAt:          now,
+	}
+	wi, err = db.CreateWorkItem(wi)
+	checkADEError(t, err)
+	cand := domain.Candidate{
+		ID:         "cand-1",
+		WorkItemID: wi.ID,
+		TreeSHA:    "tree-sha-1",
+		CreatedAt:  now,
+	}
+	cand, wi, _, err = db.CreateCandidate(cand, true)
+	checkADEError(t, err)
+	rev := domain.WorkItemReview{
+		ID:               "rev-1",
+		WorkItemID:       wi.ID,
+		CandidateID:      cand.ID,
+		ReviewKind:       "formal_human",
+		ReviewerUserID:   reviewer.ID,
+		Decision:         "approved",
+		TreeSHA:          cand.TreeSHA,
+		ContextVersion:   wi.ContextVersion,
+		DecisionRevision: wi.DecisionRevision,
+		Valid:            true,
+		CreatedAt:        now,
+	}
+	_, wi, err = db.RecordReview(repo.RecordReviewTxParams{Review: rev})
+	checkADEError(t, err)
+
+	// Simulate transient corruption/unavailability of tenant state in SQL.
+	savedTenantsRaw, found, err := db.PlatformState.Load("tenants")
+	checkADEError(t, err)
+	if !found {
+		t.Fatal("expected imported tenants row")
+	}
+	checkADEError(t, db.PlatformState.Save("tenants", []byte(`"transient-corrupt"`)))
+
+	reqSheet := httptest.NewRequest(http.MethodGet, "/api/v1/work-items/"+wi.ID+"/delivery-sheet", nil)
+	reqSheet.AddCookie(adminCookie)
+	recSheet := httptest.NewRecorder()
+	srv.ServeHTTP(recSheet, reqSheet)
+	// Whether delivery-sheet rejects with 403/503 or returns summary, the stored review row MUST remain Valid=true!
+	storedRev, revFound, err := db.LatestWorkItemReviewForCandidate(wi.ID, cand.ID)
+	checkADEError(t, err)
+	if !revFound || !storedRev.Valid {
+		t.Fatalf("transient tenant load failure permanently invalidated approved review: found=%v rev=%+v", revFound, storedRev)
+	}
+	// Direct call to evaluateWorkItemFormalReview(..., persistInvalidation=true) during outage also fails closed without persisting invalidation.
+	wiH := &workItemsHandlers{deps: &deps{repo: db}}
+	outageSummary := wiH.evaluateWorkItemFormalReview(wi, &cand, true)
+	if outageSummary.Valid {
+		t.Fatalf("expected review summary Valid=false during tenant outage, got %+v", outageSummary)
+	}
+	storedRev, _, err = db.LatestWorkItemReviewForCandidate(wi.ID, cand.ID)
+	checkADEError(t, err)
+	if !storedRev.Valid {
+		t.Fatalf("evaluateWorkItemFormalReview persisted permanent invalidation during tenant store outage: %+v", storedRev)
+	}
+
+	// Restore tenant state: review is immediately valid & approved again!
+	checkADEError(t, db.PlatformState.Save("tenants", savedTenantsRaw))
+	recoveredSummary := wiH.evaluateWorkItemFormalReview(wi, &cand, true)
+	if !recoveredSummary.Valid || recoveredSummary.Status != "approved" {
+		t.Fatalf("expected approved review to recover intact after transient outage, got %+v", recoveredSummary)
 	}
 }

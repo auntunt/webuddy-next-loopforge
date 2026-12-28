@@ -1942,10 +1942,30 @@ func TestPreviewSubpathDynamicNavigation(t *testing.T) {
  window.location = dynamicPath;
  self.location.href = '/literal';
  globalThis.location = next;
+ location = bareDynamic;
  const asiTarget = getNext()
  location.assign(asiTarget)
  const asiHref = getNext()
  window.location = asiHref
+ const shadowedValue = (() => {
+   let location;
+   location = getRoute();
+   return location;
+ })();
+ const shadowedLiteral = (() => {
+   let location;
+   location = '/local-literal';
+   return location;
+ })();
+ const shadowedObj = (() => {
+   const customHref = '/custom-href', customAssign = '/custom-assign';
+   let location = { href: '/orig', assign(u) { this.assigned = u; } };
+   const first = location;
+   location.href = customHref;
+   location.assign(customAssign);
+   location = { href: '/replaced', prevHref: first.href, prevAssigned: first.assigned };
+   return location;
+ })();
  const queryUrl = '/search?location=London&window.location.href=/bad';
  const quotedCall = "fetch('/do-not-touch'); location.assign(bad)";
  const tplText = ` + "`redirecting via location.href=${queryUrl} after ${(location.replace(tplTarget), 'ok')}`" + `;
@@ -1956,22 +1976,27 @@ const assert=require('node:assert/strict');
 globalThis.window=globalThis.self=globalThis;
 window.navigation=undefined;
 globalThis.document={addEventListener(){}};
-const calls=[], me={}, user={}, data={role:'admin'}, dynamicPath='/dynamic', next='/next', tplTarget='/from-tpl';
+const calls=[], me={}, user={}, data={role:'admin'}, dynamicPath='/dynamic', next='/next', bareDynamic='/bare-dyn', tplTarget='/from-tpl';
 let seq=0;
 const getNext = () => '/asi-'+(++seq);
+const getRoute = () => '/local-shadowed-route';
 const destination = who => { assert.equal(who,me); return '/me'; };
 const buildNext = (who,root) => {assert.equal(who,user);return root+'user';};
-const loc=window.location={origin:'https://preview.example'};
+const loc={origin:'https://preview.example'};
 Object.defineProperties(loc,{
  assign:{configurable:false,writable:false,value(u){assert.equal(this,loc);calls.push(['assign',u]);}},
  replace:{configurable:false,writable:false,value(u){assert.equal(this,loc);calls.push(['replace',u]);}},
  href:{configurable:false,get(){return this.origin+'/'},set(u){assert.equal(this,loc);calls.push(['href',u]);}},
  reload:{value(){assert.equal(this,loc);}}
 });
+Object.defineProperty(globalThis,'location',{configurable:false,get(){return loc;},set(u){loc.href=u;}});
 `
 	const assertions = `
 window.__wbLoc.reload();
 assert.equal(window.__wbLoc.href,loc.origin+'/');
+assert.equal(shadowedValue,'/local-shadowed-route');
+assert.equal(shadowedLiteral,'/local-literal');
+assert.deepEqual(shadowedObj,{href:'/replaced',prevHref:'/custom-href',prevAssigned:'/custom-assign'});
 assert.equal(queryUrl,'/search?location=London&window.location.href=/bad');
 assert.equal(quotedCall,"fetch('/do-not-touch'); location.assign(bad)");
 assert.equal(tplText,'redirecting via location.href=/search?location=London&window.location.href=/bad after ok');
@@ -1984,6 +2009,7 @@ assert.deepEqual(calls,[
  ['href',P+'/dynamic'],
  ['href',P+'/literal'],
  ['href',P+'/next'],
+ ['href',P+'/bare-dyn'],
  ['assign',P+'/asi-1'],
  ['href',P+'/asi-2'],
  ['replace',P+'/from-tpl']

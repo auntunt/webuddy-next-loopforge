@@ -231,11 +231,18 @@ func (h *webuddyKBHandlers) importLocal(c *gin.Context) {
 		OwnerID:             ownerID,
 		DefaultRepositoryID: rid,
 	}
+	if err := defaultTenantStore.bindProjectTenant(slug, h.currentActiveTenant(c.Request)); err != nil {
+		writeADEMutationError(c, err)
+		return
+	}
 	if err := h.repo.PutProject(proj); err != nil {
+		_ = defaultTenantStore.mutateTenantState(func(state *tenantStateSnapshot) error {
+			delete(state.ProjectTenants, slug)
+			return nil
+		})
 		respond(c, err)
 		return
 	}
-	defaultTenantStore.bindProjectTenant(slug, h.currentActiveTenant(c.Request))
 	defaultBranch := "main"
 	if ig {
 		ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
@@ -578,12 +585,20 @@ func (h *webuddyKBHandlers) importArchive(c *gin.Context) {
 		OwnerID:             ownerID,
 		DefaultRepositoryID: rid,
 	}
+	if err := defaultTenantStore.bindProjectTenant(slug, h.currentActiveTenant(c.Request)); err != nil {
+		_ = os.RemoveAll(destRoot)
+		writeADEMutationError(c, err)
+		return
+	}
 	if err := h.repo.PutProject(proj); err != nil {
+		_ = defaultTenantStore.mutateTenantState(func(state *tenantStateSnapshot) error {
+			delete(state.ProjectTenants, slug)
+			return nil
+		})
 		_ = os.RemoveAll(destRoot)
 		respond(c, err)
 		return
 	}
-	defaultTenantStore.bindProjectTenant(slug, h.currentActiveTenant(c.Request))
 	repoObj := domain.Repository{
 		ID:            rid,
 		ProjectID:     slug,

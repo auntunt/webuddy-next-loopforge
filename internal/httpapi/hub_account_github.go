@@ -400,7 +400,18 @@ func (h *cloudHubHandlers) bindGitHubProject(c *gin.Context) {
 	}
 
 	proj.DefaultRepositoryID = repoID
+	_, existedBeforeBind := h.repo.Project(projectID)
+	if err := defaultTenantStore.bindProjectTenant(projectID, tenantID); err != nil {
+		writeADEMutationError(c, err)
+		return
+	}
 	if err := h.repo.PutProject(proj); err != nil {
+		if !existedBeforeBind {
+			_ = defaultTenantStore.mutateTenantState(func(state *tenantStateSnapshot) error {
+				delete(state.ProjectTenants, projectID)
+				return nil
+			})
+		}
 		respond(c, err)
 		return
 	}
@@ -408,7 +419,6 @@ func (h *cloudHubHandlers) bindGitHubProject(c *gin.Context) {
 		respond(c, err)
 		return
 	}
-	_ = defaultTenantStore.bindProjectTenant(projectID, tenantID)
 
 	c.JSON(http.StatusOK, gin.H{
 		"ok":         true,

@@ -243,11 +243,18 @@ func (h *webuddyEnvHandlers) mountKB(c *gin.Context) {
 		OwnerID:             ownerID,
 		DefaultRepositoryID: rid,
 	}
+	if err := defaultTenantStore.bindProjectTenant(proj.ID, h.currentActiveTenant(c.Request)); err != nil {
+		writeADEMutationError(c, err)
+		return
+	}
 	if err := h.repo.PutProject(proj); err != nil {
+		_ = defaultTenantStore.mutateTenantState(func(state *tenantStateSnapshot) error {
+			delete(state.ProjectTenants, proj.ID)
+			return nil
+		})
 		respond(c, err)
 		return
 	}
-	_ = defaultTenantStore.bindProjectTenant(proj.ID, h.currentActiveTenant(c.Request))
 	repoObj := domain.Repository{
 		ID:            rid,
 		ProjectID:     slug,

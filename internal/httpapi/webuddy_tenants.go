@@ -726,8 +726,16 @@ func (d deps) visibleProjectIDSetForRequest(r *http.Request) map[string]bool {
 	if !ok || u == nil || u.ID <= 0 {
 		return out
 	}
+	teamAccess := false
+	if teamFullAccessEnabled() {
+		rec, _, rbacErr := defaultGovStore.getUserRecordChecked(u.ID)
+		if rbacErr != nil {
+			return out
+		}
+		teamAccess = !rec.Disabled
+	}
 	for _, p := range d.repo.Projects() {
-		if snap.projectTenant(p.ID) == activeTID && d.projectMemberReads(p.ID, u.ID) {
+		if snap.projectTenant(p.ID) == activeTID && (teamAccess || projectMemberReadsInSnapshot(p, snap, u.ID)) {
 			out[p.ID] = true
 		}
 	}
@@ -1338,10 +1346,17 @@ func (h *webuddyEnvHandlers) clonePresetSOPToTenant(c *gin.Context) {
 	cloned.CreatedAt = now
 	cloned.UpdatedAt = now
 
+	if err := defaultTenantStore.bindWorkflowTenant(cloned.ID, tid); err != nil {
+		writeADEMutationError(c, err)
+		return
+	}
 	if err := h.repo.PutWorkflow(cloned); err != nil {
+		_ = defaultTenantStore.mutateTenantState(func(state *tenantStateSnapshot) error {
+			delete(state.WorkflowTenants, cloned.ID)
+			return nil
+		})
 		c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("保存租户定制 SOP 失败: %v", err)})
 		return
 	}
-	_ = defaultTenantStore.bindWorkflowTenant(cloned.ID, tid)
 	c.JSON(http.StatusOK, gin.H{"ok": true, "workflow": cloned})
 }

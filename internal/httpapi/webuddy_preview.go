@@ -646,15 +646,112 @@ func executableJSMask(src string) []bool {
 	return mask
 }
 
+func jsExprContinuesBeforeNL(src string, nl int, inCode []bool) bool {
+	k := nl - 1
+	for k >= 0 && (src[k] == ' ' || src[k] == '\t' || src[k] == '\r') {
+		k--
+	}
+	if k < 0 || !inCode[k] {
+		return false
+	}
+	if strings.IndexByte("?:+-*/%&|^=<>!.(,[{", src[k]) >= 0 {
+		if (src[k] == '+' || src[k] == '-') && k > 0 && inCode[k-1] && src[k-1] == src[k] {
+			return false // postfix ++ / -- ends an expression
+		}
+		return true
+	}
+	end := k + 1
+	for k >= 0 && inCode[k] && isASCIIJSIdentCont(src[k]) {
+		k--
+	}
+	switch src[k+1 : end] {
+	case "await", "typeof", "void", "delete", "new", "in", "instanceof", "yield":
+		return true
+	}
+	return false
+}
+
+func jsExprContinuesAfterNL(src string, nl int, inCode []bool) bool {
+	k := nl + 1
+	for k < len(src) && (!inCode[k] && (src[k] == '/' || (k > 0 && !inCode[k-1])) || src[k] == ' ' || src[k] == '\t' || src[k] == '\r' || src[k] == '\n') {
+		// Advance past whitespace and comments, stopping at any literal or code token.
+		if !inCode[k] {
+			if src[k] == '\'' || src[k] == '"' || src[k] == '`' {
+				return false
+			}
+		}
+		k++
+	}
+	if k >= len(src) || !inCode[k] {
+		return false
+	}
+	if (src[k] == '+' || src[k] == '-') && k+1 < len(src) && src[k+1] == src[k] {
+		return false // prefix ++ / -- starts a new statement after ASI
+	}
+	if strings.IndexByte(".?:+-*/%&|^=<>([", src[k]) >= 0 {
+		return true
+	}
+	start := k
+	for k < len(src) && inCode[k] && isASCIIJSIdentCont(src[k]) {
+		k++
+	}
+	switch src[start:k] {
+	case "in", "instanceof":
+		return true
+	}
+	return false
+}
+
+func scanJSAssignRHS(src string, from int, inCode []bool) int {
+	depth := 0
+	seen := false
+	for k := from; k < len(src); k++ {
+		c := src[k]
+		if !inCode[k] {
+			if c == '\'' || c == '"' || c == '`' {
+				seen = true
+			}
+			continue
+		}
+		if k >= 2 && !inCode[k-1] && src[k-2:k] == "${" {
+			depth++
+			seen = true
+		}
+		switch c {
+		case '(', '[', '{':
+			depth++
+			seen = true
+		case ')', ']', '}':
+			if depth == 0 {
+				return k
+			}
+			depth--
+			seen = true
+		case ';', ',':
+			if depth == 0 {
+				return k
+			}
+		case '\n', '\r':
+			if depth == 0 && seen && !jsExprContinuesBeforeNL(src, k, inCode) && !jsExprContinuesAfterNL(src, k, inCode) {
+				return k
+			}
+		case ' ', '\t':
+		default:
+			seen = true
+		}
+	}
+	return len(src)
+}
+
 func rewriteJSRootNavStatic(src, prefix string) string {
-	// Only replace the left side in executable code spans. Using an identifier
-	// prefix (globalThis.__wbLocOf(...)) preserves JavaScript ASI statement boundaries.
+	// Only replace executable code spans. Using identifier-led wrappers
+	// preserves JavaScript ASI statement boundaries and shadowed variables.
 	inCode := executableJSMask(src)
 	var buf strings.Builder
 	last := 0
 	for _, m := range jsNavLHS.FindAllStringSubmatchIndex(src, -1) {
 		start, end := m[2], m[1]
-		if !inCode[start] {
+		if start < last || !inCode[start] {
 			continue
 		}
 		loc, op := src[start:m[3]], src[m[4]:end]
@@ -668,6 +765,19 @@ func rewriteJSRootNavStatic(src, prefix string) string {
 			if jsLocationBinding.MatchString(before[max(0, len(before)-6):]) {
 				continue
 			}
+			trimmedRHS := strings.TrimLeft(src[end:], " \t")
+			if strings.HasPrefix(trimmedRHS, "globalThis.__wbSetLoc(") {
+				continue
+			}
+			rhsEnd := scanJSAssignRHS(src, end, inCode)
+			rhs := strings.TrimSpace(rewriteJSRootNavStatic(src[end:rhsEnd], prefix))
+			if rhs == "" {
+				continue
+			}
+			buf.WriteString(src[last:start])
+			buf.WriteString("location" + op + " globalThis.__wbSetLoc(location, " + rhs + ")")
+			last = rhsEnd
+			continue
 		}
 		if literal := jsRootLiteral.FindStringSubmatchIndex(src[end:]); literal != nil {
 			slash := end + literal[2]
@@ -680,11 +790,12 @@ func rewriteJSRootNavStatic(src, prefix string) string {
 			continue
 		}
 		buf.WriteString(src[last:start])
-		buf.WriteString("globalThis.__wbLocOf(" + loc + ")")
 		if bare {
-			buf.WriteString(".href")
+			host, _ := strings.CutSuffix(loc, ".location")
+			buf.WriteString("globalThis.__wbLocHost(" + host + ").location" + op)
+		} else {
+			buf.WriteString("globalThis.__wbLocOf(" + loc + ")" + op)
 		}
-		buf.WriteString(op)
 		last = end
 	}
 	buf.WriteString(src[last:])
@@ -3466,6 +3577,12 @@ func buildCandidatePreviewShim(candidateID, prefix, sid string) string {
     }
   });
   window.__wbLocOf = l => l === loc ? window.__wbLoc : l;
+  const winHost = new Proxy({}, {
+    get(_, p) { return p === 'location' ? window.__wbLoc : window[p]; },
+    set(_, p, v) { if (p === 'location') loc.href = rw(v); else window[p] = v; return true; }
+  });
+  window.__wbLocHost = o => (o === window ? winHost : o);
+  window.__wbSetLoc = (cur, v) => (cur === loc ? rw(v) : v);
   if (window.navigation?.addEventListener) {
     window.navigation.addEventListener('navigate', e => {
       if (!e.canIntercept || e.hashChange || e.formData || e.downloadRequest || e.destination?.sameDocument) return;

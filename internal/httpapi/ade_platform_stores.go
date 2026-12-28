@@ -286,16 +286,10 @@ func legacyImport[T any](ns, path string) adeLegacyImport {
 	}}
 }
 
-// ImportLegacyADEPlatformStates is an explicit operator action, independent
-// of the runtime fallback switch. Validate missing namespaces before inserting
-// any of them. Preserve the original bytes and never replace a live SQL row.
-func ImportLegacyADEPlatformStates(r *repo.Store) error {
-	if r == nil || r.PlatformState == nil {
-		return errors.New("missing ADE platform state repository")
-	}
+func adeLegacyImportSpecs() []adeLegacyImport {
 	base := defaultGovStore.resolvedBaseDir()
 	auto, _ := defaultAutoTestStore.resolvePaths()
-	files := []adeLegacyImport{
+	return []adeLegacyImport{
 		legacyImport[tenantStateSnapshot]("tenants", defaultTenantStore.legacyPath()),
 		legacyImport[PlatformPolicy]("platform_policy", filepath.Join(base, ".webuddy-platform-policy.json")),
 		legacyImport[map[int64]UserRBACRecord]("user_rbac", filepath.Join(base, ".webuddy-user-rbac.json")),
@@ -305,6 +299,16 @@ func ImportLegacyADEPlatformStates(r *repo.Store) error {
 		legacyImport[autoTestStoreData]("autotest", auto),
 		legacyImport[[]SharedKnowledgeItem]("shared_kb", defaultSharedKBStore.legacyPath()),
 	}
+}
+
+// ImportLegacyADEPlatformStates is an explicit operator action, independent
+// of the runtime fallback switch. Validate missing namespaces before inserting
+// any of them. Preserve the original bytes and never replace a live SQL row.
+func ImportLegacyADEPlatformStates(r *repo.Store) error {
+	if r == nil || r.PlatformState == nil {
+		return errors.New("missing ADE platform state repository")
+	}
+	files := adeLegacyImportSpecs()
 	pending := map[string][]byte{}
 	for _, f := range files {
 		if _, found, err := r.PlatformState.Load(f.namespace); err != nil {
@@ -379,4 +383,66 @@ func ImportLegacyADEPlatformStates(r *repo.Store) error {
 		}
 	}
 	return nil
+}
+
+// VerifyLegacyADEPlatformStatesImported confirms that every existing local
+// legacy JSON file has a corresponding schema-valid row in SQL before the
+// operator disables AGENTFLOW_LEGACY_JSON_FALLBACK.
+func VerifyLegacyADEPlatformStatesImported(r *repo.Store) error {
+	if r == nil || r.PlatformState == nil {
+		return errors.New("missing ADE platform state repository")
+	}
+	for _, f := range adeLegacyImportSpecs() {
+		_, diskFound, err := readLegacyJSON(f.namespace, f.path)
+		if err != nil {
+			return err
+		}
+		sqlRaw, sqlFound, err := r.PlatformState.Load(f.namespace)
+		if err != nil {
+			return err
+		}
+		if diskFound && !sqlFound {
+			return fmt.Errorf("%s (%s) is not yet imported into ade_platform_states", f.namespace, f.path)
+		}
+		if sqlFound {
+			if err := f.validate(f.namespace, sqlRaw); err != nil {
+				return fmt.Errorf("ade_platform_states[%s]: %w", f.namespace, err)
+			}
+		}
+	}
+	root := defaultTakeoverStore.rootDir()
+	return filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			if path == root && os.IsNotExist(err) {
+				return nil
+			}
+			return err
+		}
+		if !d.Type().IsRegular() || d.Name() != "manifest.json" {
+			return nil
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		rec, err := decodeADESnapshot[storedTakeoverSnapshot](path, raw)
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(rec.Manifest.TopicID) == "" || strings.TrimSpace(rec.Manifest.CandidateID) == "" {
+			return fmt.Errorf("%s: missing takeover identity", path)
+		}
+		ns := takeoverNamespace(takeoverRecordKey(rec.Manifest.TopicID, rec.Manifest.CandidateID))
+		sqlRaw, sqlFound, err := r.PlatformState.Load(ns)
+		if err != nil {
+			return err
+		}
+		if !sqlFound {
+			return fmt.Errorf("%s (%s) is not yet imported into ade_platform_states", ns, path)
+		}
+		if _, err := decodeADESnapshot[storedTakeoverSnapshot](ns, sqlRaw); err != nil {
+			return fmt.Errorf("ade_platform_states[%s]: %w", ns, err)
+		}
+		return nil
+	})
 }

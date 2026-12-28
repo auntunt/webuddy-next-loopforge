@@ -86,68 +86,93 @@ func (d deps) projectMemberReads(projectID string, userID int64) bool {
 }
 
 func (d deps) projectMemberReadsWithProject(p domain.Project, found bool, userID int64, txState *repo.PlatformStateRepo) bool {
-	if !found || strings.TrimSpace(p.ID) == "" {
-		return false
+	allowed, err := d.projectMemberReadsChecked(p, found, userID, txState)
+	return err == nil && allowed
+}
+
+func projectExplicitMember(p domain.Project, userID int64) bool {
+	if p.OwnerID == userID {
+		return true
 	}
-	pid := strings.TrimSpace(p.ID)
-	var tid, tRole string
-	var inTenant bool
-	if txState != nil {
-		// Signoff already owns a DB connection. Read its snapshot directly,
-		// without taking a cache lock or enrolling users inside the transaction.
-		if teamFullAccessEnabled() && userID > 0 {
-			users, err := decodeADEPlatformStateFrom[map[int64]UserRBACRecord](txState, "user_rbac", filepath.Join(defaultGovStore.resolvedBaseDir(), ".webuddy-user-rbac.json"))
-			if err != nil {
-				return false
-			}
-			if !users[userID].Disabled {
-				return true
-			}
-		}
-		state, err := decodeADEPlatformStateFrom[tenantStateSnapshot](txState, "tenants", defaultTenantStore.legacyPath())
-		if err != nil {
-			return false
-		}
-		tid = strings.TrimSpace(state.ProjectTenants[pid])
-		if tid == "" {
-			tid = DefaultTenantID
-		}
-		tRole, inTenant = tenantMemberRole(state.Tenants[tid], userID)
-	} else {
-		if teamFullAccessEnabled() && userID > 0 && !d.isUserDisabled(userID, "") {
+	for _, member := range p.Members {
+		if member.UserID == userID {
 			return true
 		}
-		tid = defaultTenantStore.projectTenant(pid)
-		tRole, inTenant = defaultTenantStore.userTenantRole(tid, userID)
 	}
-	isExplicitMember := p.OwnerID == userID
-	if !isExplicitMember {
-		for _, member := range p.Members {
-			if member.UserID == userID {
-				isExplicitMember = true
-				break
-			}
-		}
+	return false
+}
+
+func projectMemberReadsInSnapshot(p domain.Project, snap tenantStateSnapshot, userID int64) bool {
+	pid := strings.TrimSpace(p.ID)
+	if pid == "" {
+		return false
 	}
-	// Migrate legacy default-tenant project owners/members if they have no tenant yet.
-	if txState == nil && tid == DefaultTenantID && isExplicitMember {
-		defaultTenantStore.ensureUserTenantMembership(userID, "", false, true)
-	}
+	tid := snap.projectTenant(pid)
+	isExplicitMember := projectExplicitMember(p, userID)
 	if isExplicitMember && tid == DefaultTenantID {
 		return true
 	}
+	tRole, inTenant := tenantMemberRole(snap.Tenants[tid], userID)
 	if !inTenant {
 		return false
 	}
 	if isExplicitMember {
 		return true
 	}
-	// Default tenant stays isolated per project unless user is tenant owner/admin.
 	if tid == DefaultTenantID {
 		return tRole == "owner" || tRole == "admin"
 	}
-	// Explicit team tenants allow team members to read projects inside that team.
 	return true
+}
+
+// projectMemberReadsChecked distinguishes an unavailable permission/tenant store
+// (stateErr != nil, callers must fail closed without persisting permanent review
+// invalidation) from a confirmed absence of permission (allowed == false, stateErr == nil).
+func (d deps) projectMemberReadsChecked(p domain.Project, found bool, userID int64, txState *repo.PlatformStateRepo) (bool, error) {
+	if !found || strings.TrimSpace(p.ID) == "" {
+		return false, nil
+	}
+	if txState != nil {
+		// Signoff already owns a DB connection. Read its snapshot directly,
+		// without taking a cache lock or enrolling users inside the transaction.
+		if teamFullAccessEnabled() && userID > 0 {
+			users, err := decodeADEPlatformStateFrom[map[int64]UserRBACRecord](txState, "user_rbac", filepath.Join(defaultGovStore.resolvedBaseDir(), ".webuddy-user-rbac.json"))
+			if err != nil {
+				return false, err
+			}
+			if !users[userID].Disabled {
+				return true, nil
+			}
+		}
+		state, err := decodeADEPlatformStateFrom[tenantStateSnapshot](txState, "tenants", defaultTenantStore.legacyPath())
+		if err != nil {
+			return false, err
+		}
+		initTenantSnapshot(&state)
+		return projectMemberReadsInSnapshot(p, state, userID), nil
+	}
+
+	if teamFullAccessEnabled() && userID > 0 {
+		rec, _, err := defaultGovStore.getUserRecordChecked(userID)
+		if err != nil {
+			return false, err
+		}
+		if !rec.Disabled {
+			return true, nil
+		}
+	}
+	snap, err := defaultTenantStore.snapshot()
+	if err != nil {
+		return false, err
+	}
+	pid := strings.TrimSpace(p.ID)
+	tid := snap.projectTenant(pid)
+	isExplicitMember := projectExplicitMember(p, userID)
+	// Migrate legacy default-tenant project owners/members if they have no tenant yet.
+	if tid == DefaultTenantID && isExplicitMember && !snap.userInAnyTenant(userID) {
+		defaultTenantStore.ensureUserTenantMembership(userID, "", false, true)
+	}
+	return projectMemberReadsInSnapshot(p, snap, userID), nil
 }
 
 func (d deps) projectMemberWrites(projectID string, userID int64) bool {
