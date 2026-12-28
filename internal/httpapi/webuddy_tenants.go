@@ -275,6 +275,19 @@ func (s *tenantStore) ensureUserInDefaultTenant(userID int64, isPlatformAdmin bo
 		return
 	}
 	fullAccess := teamFullAccessEnabled()
+	if snap, err := s.snapshot(); err == nil {
+		if !fullAccess && snap.userInAnyTenant(userID) {
+			return
+		}
+		def := snap.Tenants[DefaultTenantID]
+		existingRole, inDefault := tenantMemberRole(def, userID)
+		active := strings.TrimSpace(snap.UserActiveTenant[userID])
+		roleSatisfied := inDefault && (!fullAccess || existingRole == "owner" || existingRole == "admin")
+		activeSatisfied := active != "" && (!fullAccess || !strings.HasPrefix(active, "tenant-personal-"))
+		if roleSatisfied && activeSatisfied {
+			return
+		}
+	}
 	_ = s.mutateTenantState(func(state *tenantStateSnapshot) error {
 		if !fullAccess {
 			for _, t := range state.Tenants {
@@ -334,6 +347,29 @@ func (s *tenantStore) ensurePersonalTenantForUser(userID int64, loginName string
 	if userID <= 0 {
 		return DefaultTenantID
 	}
+	var fallbackExistingTenant string
+	if snap, err := s.snapshot(); err != nil {
+		return activeTenantUnavailableID
+	} else {
+		if active := strings.TrimSpace(snap.UserActiveTenant[userID]); active != "" {
+			if at, ok := snap.Tenants[active]; ok {
+				if _, mem := tenantMemberRole(at, userID); mem {
+					return active
+				}
+			}
+		}
+		ids := make([]string, 0, len(snap.Tenants))
+		for id := range snap.Tenants {
+			ids = append(ids, id)
+		}
+		sort.Strings(ids)
+		for _, id := range ids {
+			if _, mem := tenantMemberRole(snap.Tenants[id], userID); mem {
+				fallbackExistingTenant = id
+				break
+			}
+		}
+	}
 	var selected string
 	err := s.mutateTenantState(func(state *tenantStateSnapshot) error {
 		for id, t := range state.Tenants {
@@ -381,6 +417,9 @@ func (s *tenantStore) ensurePersonalTenantForUser(userID int64, loginName string
 		return nil
 	})
 	if err != nil {
+		if fallbackExistingTenant != "" {
+			return fallbackExistingTenant
+		}
 		return activeTenantUnavailableID
 	}
 	return selected
@@ -434,6 +473,51 @@ func (s *tenantStore) bindProjectTenant(projectID, tenantID string) error {
 	})
 }
 
+// reserveProjectTenant atomically claims an unreserved project ID inside the
+// locked tenant state before PutProject runs. A competing concurrent creator
+// fails immediately with 409 Conflict instead of running PutProject or deleting
+// the winner's tenant mapping on rollback.
+func (s *tenantStore) reserveProjectTenant(repoStore *repo.Store, projectID, tenantID string) (func(), error) {
+	pid := strings.TrimSpace(projectID)
+	tid := strings.TrimSpace(tenantID)
+	if pid == "" || tid == "" {
+		return func() {}, nil
+	}
+	if isUnavailableTenantID(tid) {
+		return nil, errors.New("tenant state unavailable")
+	}
+	// Check repo outside mutateTenantState so single-connection SQLite tests never deadlock inside ps.Mutate's transaction.
+	if repoStore != nil {
+		if _, exists := repoStore.Project(pid); exists {
+			return nil, adeMutationError{http.StatusConflict, "项目标识已被占用，请更换其他标识后重试"}
+		}
+	}
+	err := s.mutateTenantState(func(state *tenantStateSnapshot) error {
+		if existing := strings.TrimSpace(state.ProjectTenants[pid]); existing != "" {
+			return adeMutationError{http.StatusConflict, "项目标识已被占用，请更换其他标识后重试"}
+		}
+		state.ProjectTenants[pid] = tid
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return func() {
+		if repoStore != nil {
+			if _, exists := repoStore.Project(pid); exists {
+				return
+			}
+		}
+		_ = s.mutateTenantState(func(state *tenantStateSnapshot) error {
+			if state.ProjectTenants[pid] != tid {
+				return errADEUnchanged
+			}
+			delete(state.ProjectTenants, pid)
+			return nil
+		})
+	}, nil
+}
+
 func (s *tenantStore) workflowTenant(wf domain.WorkflowDefinition) string {
 	if wf.Generic || isCanonicalPresetWorkflowID(wf.ID) {
 		return "" // platform preset SOP
@@ -458,6 +542,46 @@ func (s *tenantStore) bindWorkflowTenant(workflowID, tenantID string) error {
 		state.WorkflowTenants[wid] = tid
 		return nil
 	})
+}
+
+func (s *tenantStore) reserveWorkflowTenant(repoStore *repo.Store, workflowID, tenantID string) (func(), error) {
+	wid := strings.TrimSpace(workflowID)
+	tid := strings.TrimSpace(tenantID)
+	if wid == "" || tid == "" {
+		return func() {}, nil
+	}
+	if isUnavailableTenantID(tid) {
+		return nil, errors.New("tenant state unavailable")
+	}
+	if repoStore != nil {
+		if _, exists := repoStore.Workflow(wid); exists {
+			return nil, adeMutationError{http.StatusConflict, "SOP 标识已被占用，请更换其他标识后重试"}
+		}
+	}
+	err := s.mutateTenantState(func(state *tenantStateSnapshot) error {
+		if existing := strings.TrimSpace(state.WorkflowTenants[wid]); existing != "" {
+			return adeMutationError{http.StatusConflict, "SOP 标识已被占用，请更换其他标识后重试"}
+		}
+		state.WorkflowTenants[wid] = tid
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return func() {
+		if repoStore != nil {
+			if _, exists := repoStore.Workflow(wid); exists {
+				return
+			}
+		}
+		_ = s.mutateTenantState(func(state *tenantStateSnapshot) error {
+			if state.WorkflowTenants[wid] != tid {
+				return errADEUnchanged
+			}
+			delete(state.WorkflowTenants, wid)
+			return nil
+		})
+	}, nil
 }
 
 func (s *tenantStore) getTenant(tenantID string) (Tenant, bool) {
@@ -1346,15 +1470,13 @@ func (h *webuddyEnvHandlers) clonePresetSOPToTenant(c *gin.Context) {
 	cloned.CreatedAt = now
 	cloned.UpdatedAt = now
 
-	if err := defaultTenantStore.bindWorkflowTenant(cloned.ID, tid); err != nil {
+	rollbackBind, err := defaultTenantStore.reserveWorkflowTenant(h.repo, cloned.ID, tid)
+	if err != nil {
 		writeADEMutationError(c, err)
 		return
 	}
 	if err := h.repo.PutWorkflow(cloned); err != nil {
-		_ = defaultTenantStore.mutateTenantState(func(state *tenantStateSnapshot) error {
-			delete(state.WorkflowTenants, cloned.ID)
-			return nil
-		})
+		rollbackBind()
 		c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("保存租户定制 SOP 失败: %v", err)})
 		return
 	}

@@ -216,7 +216,7 @@ func requireNoUnmigratedLegacySnapshot[T any](namespace, path string) error {
 	if _, err := decodeADESnapshot[T](namespace, raw); err != nil {
 		return err
 	}
-	return fmt.Errorf("%s has unmigrated legacy snapshot %s: run ImportLegacyADEPlatformStates before writing", namespace, path)
+	return fmt.Errorf("%s has unmigrated legacy snapshot %s: apply manual SQL migration (agentflow -export-legacy-platform-state-sql) before writing", namespace, path)
 }
 
 var errADEUnchanged = errors.New("ADE state unchanged")
@@ -301,32 +301,24 @@ func adeLegacyImportSpecs() []adeLegacyImport {
 	}
 }
 
-// ImportLegacyADEPlatformStates is an explicit operator action, independent
-// of the runtime fallback switch. Validate missing namespaces before inserting
-// any of them. Preserve the original bytes and never replace a live SQL row.
-func ImportLegacyADEPlatformStates(r *repo.Store) error {
-	if r == nil || r.PlatformState == nil {
-		return errors.New("missing ADE platform state repository")
-	}
-	files := adeLegacyImportSpecs()
+// collectValidatedLegacyADEPlatformStates reads and schema-validates all local
+// legacy JSON state files without opening or writing to any database.
+func collectValidatedLegacyADEPlatformStates() ([]string, map[string][]byte, error) {
 	pending := map[string][]byte{}
-	for _, f := range files {
-		if _, found, err := r.PlatformState.Load(f.namespace); err != nil {
-			return err
-		} else if found {
-			continue
-		}
+	var order []string
+	for _, f := range adeLegacyImportSpecs() {
 		raw, ok, err := readLegacyJSON(f.namespace, f.path)
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
 		if !ok {
 			continue
 		}
 		if err := f.validate(f.namespace, raw); err != nil {
-			return fmt.Errorf("%s: %w", f.path, err)
+			return nil, nil, fmt.Errorf("%s: %w", f.path, err)
 		}
 		pending[f.namespace] = raw
+		order = append(order, f.namespace)
 	}
 	root := defaultTakeoverStore.rootDir()
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
@@ -338,13 +330,6 @@ func ImportLegacyADEPlatformStates(r *repo.Store) error {
 		}
 		if !d.Type().IsRegular() || d.Name() != "manifest.json" {
 			return nil
-		}
-		// Directory names identify ordinary keys even if someone subsequently
-		// damaged the file. For sanitized or hashed keys, use the manifest IDs.
-		dir := filepath.Dir(path)
-		pathKey := takeoverRecordKey(filepath.Base(filepath.Dir(dir)), filepath.Base(dir))
-		if _, found, err := r.PlatformState.Load(takeoverNamespace(pathKey)); err != nil || found {
-			return err
 		}
 		raw, err := os.ReadFile(path)
 		if err != nil {
@@ -358,27 +343,46 @@ func ImportLegacyADEPlatformStates(r *repo.Store) error {
 			return fmt.Errorf("%s: missing takeover identity", path)
 		}
 		ns := takeoverNamespace(takeoverRecordKey(rec.Manifest.TopicID, rec.Manifest.CandidateID))
-		if ns != takeoverNamespace(pathKey) {
-			if _, found, err := r.PlatformState.Load(ns); err != nil || found {
-				return err
-			}
-		}
 		if _, exists := pending[ns]; exists {
 			return fmt.Errorf("duplicate legacy snapshot: %s", ns)
 		}
 		pending[ns] = raw
+		order = append(order, ns)
 		return nil
 	})
 	if err != nil {
+		return nil, nil, err
+	}
+	return order, pending, nil
+}
+
+func quoteANSISQLLiteral(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
+}
+
+// RenderLegacyADEPlatformStatesSQL validates every local legacy JSON snapshot
+// against its Go schema and emits an idempotent MySQL migration script for
+// manual operator execution (AGENTS.md:49-52). It performs zero database I/O.
+func RenderLegacyADEPlatformStatesSQL(w io.Writer) error {
+	if w == nil {
+		return errors.New("nil SQL writer")
+	}
+	order, pending, err := collectValidatedLegacyADEPlatformStates()
+	if err != nil {
 		return err
 	}
-	for ns, raw := range pending {
-		if _, err := r.PlatformState.Mutate(ns, func(existing []byte, exists bool) ([]byte, error) {
-			if exists {
-				return existing, nil
-			}
-			return raw, nil
-		}); err != nil {
+	if _, err := io.WriteString(w, "-- Manual data migration for ade_platform_states (apply after migrations/049_ade_platform_states.sql)\n"); err != nil {
+		return err
+	}
+	for _, ns := range order {
+		raw := pending[ns]
+		nsLit := quoteANSISQLLiteral(ns)
+		// Hex literal avoids MySQL backslash-escape corruption of JSON escapes like \" or \n.
+		stmt := fmt.Sprintf(
+			"INSERT INTO ade_platform_states (namespace, payload, created_at, updated_at)\nSELECT %s, CONVERT(X'%x' USING utf8mb4), CURRENT_TIMESTAMP(3), CURRENT_TIMESTAMP(3)\nFROM DUAL\nWHERE NOT EXISTS (SELECT 1 FROM ade_platform_states WHERE namespace = %s);\n",
+			nsLit, raw, nsLit,
+		)
+		if _, err := io.WriteString(w, stmt); err != nil {
 			return err
 		}
 	}
@@ -419,6 +423,16 @@ func VerifyLegacyADEPlatformStatesImported(r *repo.Store) error {
 			return err
 		}
 		if !d.Type().IsRegular() || d.Name() != "manifest.json" {
+			return nil
+		}
+		dir := filepath.Dir(path)
+		pathKey := takeoverRecordKey(filepath.Base(filepath.Dir(dir)), filepath.Base(dir))
+		if sqlRaw, sqlFound, err := r.PlatformState.Load(takeoverNamespace(pathKey)); err != nil {
+			return err
+		} else if sqlFound {
+			if _, err := decodeADESnapshot[storedTakeoverSnapshot](takeoverNamespace(pathKey), sqlRaw); err != nil {
+				return fmt.Errorf("ade_platform_states[%s]: %w", takeoverNamespace(pathKey), err)
+			}
 			return nil
 		}
 		raw, err := os.ReadFile(path)

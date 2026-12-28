@@ -231,15 +231,13 @@ func (h *webuddyKBHandlers) importLocal(c *gin.Context) {
 		OwnerID:             ownerID,
 		DefaultRepositoryID: rid,
 	}
-	if err := defaultTenantStore.bindProjectTenant(slug, h.currentActiveTenant(c.Request)); err != nil {
+	rollbackBind, err := defaultTenantStore.reserveProjectTenant(h.repo, slug, h.currentActiveTenant(c.Request))
+	if err != nil {
 		writeADEMutationError(c, err)
 		return
 	}
 	if err := h.repo.PutProject(proj); err != nil {
-		_ = defaultTenantStore.mutateTenantState(func(state *tenantStateSnapshot) error {
-			delete(state.ProjectTenants, slug)
-			return nil
-		})
+		rollbackBind()
 		respond(c, err)
 		return
 	}
@@ -585,16 +583,14 @@ func (h *webuddyKBHandlers) importArchive(c *gin.Context) {
 		OwnerID:             ownerID,
 		DefaultRepositoryID: rid,
 	}
-	if err := defaultTenantStore.bindProjectTenant(slug, h.currentActiveTenant(c.Request)); err != nil {
+	rollbackBind, err := defaultTenantStore.reserveProjectTenant(h.repo, slug, h.currentActiveTenant(c.Request))
+	if err != nil {
 		_ = os.RemoveAll(destRoot)
 		writeADEMutationError(c, err)
 		return
 	}
 	if err := h.repo.PutProject(proj); err != nil {
-		_ = defaultTenantStore.mutateTenantState(func(state *tenantStateSnapshot) error {
-			delete(state.ProjectTenants, slug)
-			return nil
-		})
+		rollbackBind()
 		_ = os.RemoveAll(destRoot)
 		respond(c, err)
 		return

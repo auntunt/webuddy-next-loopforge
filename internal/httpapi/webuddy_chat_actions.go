@@ -404,18 +404,26 @@ func (h *webuddyEnvHandlers) sopQuickCreate(c *gin.Context) {
 		Nodes:       nodes,
 		Edges:       edges,
 	}
+	var rollbackBind func()
 	if !wf.Generic {
-		if err := defaultTenantStore.bindWorkflowTenant(wf.ID, h.currentActiveTenant(c.Request)); err != nil {
-			writeADEMutationError(c, err)
-			return
+		activeTID := h.currentActiveTenant(c.Request)
+		if _, wfExists := h.repo.Workflow(wf.ID); !wfExists {
+			var err error
+			rollbackBind, err = defaultTenantStore.reserveWorkflowTenant(h.repo, wf.ID, activeTID)
+			if err != nil {
+				writeADEMutationError(c, err)
+				return
+			}
+		} else if defaultTenantStore.workflowTenant(wf) != activeTID {
+			if err := defaultTenantStore.bindWorkflowTenant(wf.ID, activeTID); err != nil {
+				writeADEMutationError(c, err)
+				return
+			}
 		}
 	}
 	if err := h.repo.PutWorkflow(wf); err != nil {
-		if !wf.Generic {
-			_ = defaultTenantStore.mutateTenantState(func(state *tenantStateSnapshot) error {
-				delete(state.WorkflowTenants, wf.ID)
-				return nil
-			})
+		if rollbackBind != nil {
+			rollbackBind()
 		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("保存 SOP 失败: %v", err)})
 		return

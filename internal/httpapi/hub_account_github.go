@@ -401,16 +401,23 @@ func (h *cloudHubHandlers) bindGitHubProject(c *gin.Context) {
 
 	proj.DefaultRepositoryID = repoID
 	_, existedBeforeBind := h.repo.Project(projectID)
-	if err := defaultTenantStore.bindProjectTenant(projectID, tenantID); err != nil {
-		writeADEMutationError(c, err)
-		return
+	var rollbackBind func()
+	if !existedBeforeBind {
+		var err error
+		rollbackBind, err = defaultTenantStore.reserveProjectTenant(h.repo, projectID, tenantID)
+		if err != nil {
+			writeADEMutationError(c, err)
+			return
+		}
+	} else if defaultTenantStore.projectTenant(projectID) != tenantID {
+		if err := defaultTenantStore.bindProjectTenant(projectID, tenantID); err != nil {
+			writeADEMutationError(c, err)
+			return
+		}
 	}
 	if err := h.repo.PutProject(proj); err != nil {
-		if !existedBeforeBind {
-			_ = defaultTenantStore.mutateTenantState(func(state *tenantStateSnapshot) error {
-				delete(state.ProjectTenants, projectID)
-				return nil
-			})
+		if rollbackBind != nil {
+			rollbackBind()
 		}
 		respond(c, err)
 		return

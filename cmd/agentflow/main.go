@@ -95,25 +95,28 @@ func main() {
 	cliProvider := flag.String("cli-provider", "", "managed CLI provider to roll back")
 	cliTimeout := flag.Duration("cli-timeout", 80*time.Minute, "total managed CLI operation timeout")
 	browserImage := flag.Bool("browser-image", false, "build or pull the agent browser sidecar image, print its name and exit")
-	importLegacyState := flag.Bool("import-legacy-platform-state", false, "validate and import missing legacy ADE JSON platform state files into MySQL, then exit")
-	verifyLegacyState := flag.Bool("verify-legacy-platform-state", false, "verify all existing legacy ADE JSON platform state files are imported and valid in MySQL, then exit")
+	exportLegacyStateSQL := flag.Bool("export-legacy-platform-state-sql", false, "validate local legacy ADE JSON snapshots and print a manual SQL migration script to stdout, then exit without connecting to MySQL")
+	verifyLegacyState := flag.Bool("verify-legacy-platform-state", false, "verify (read-only) that all existing local legacy ADE JSON snapshots are present and valid in MySQL, then exit")
 	flag.Parse()
 	loadDotEnv()
-	if *importLegacyState || *verifyLegacyState {
+	if *exportLegacyStateSQL {
 		if flag.NArg() != 0 {
-			log.Fatal("platform state migration flags do not accept positional arguments")
+			log.Fatal("platform state SQL export does not accept positional arguments")
+		}
+		if err := httpapi.RenderLegacyADEPlatformStatesSQL(os.Stdout); err != nil {
+			log.Fatalf("export legacy ADE platform state SQL failed: %v", err)
+		}
+		return
+	}
+	if *verifyLegacyState {
+		if flag.NArg() != 0 {
+			log.Fatal("platform state verification does not accept positional arguments")
 		}
 		s, err := repo.Open(strings.TrimSpace(*mysqlDSN))
 		if err != nil {
 			log.Fatal(err)
 		}
 		defer s.Close()
-		if *importLegacyState {
-			if err := httpapi.ImportLegacyADEPlatformStates(s); err != nil {
-				log.Fatalf("import legacy ADE platform state failed: %v", err)
-			}
-			fmt.Println("legacy ADE platform state import completed")
-		}
 		if err := httpapi.VerifyLegacyADEPlatformStatesImported(s); err != nil {
 			log.Fatalf("verify legacy ADE platform state failed: %v", err)
 		}

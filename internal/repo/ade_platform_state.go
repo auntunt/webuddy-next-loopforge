@@ -14,7 +14,7 @@ import (
 
 type adePlatformStateRow struct {
 	Namespace string `gorm:"primaryKey;size:191"`
-	Payload   string `gorm:"type:text;not null"`
+	Payload   string `gorm:"type:longtext;not null"`
 	CreatedAt time.Time
 	UpdatedAt time.Time
 }

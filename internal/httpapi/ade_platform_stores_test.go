@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -73,6 +74,36 @@ func assertNoADEJSON(t *testing.T, dir string) {
 	if err != nil {
 		t.Fatal(err)
 	}
+}
+
+var mysqlHexConvertRe = regexp.MustCompile(`CONVERT\(X'([0-9a-fA-F]*)' USING utf8mb4\)`)
+
+func exportAndApplyManualLegacySQL(db *repo.Store) error {
+	var buf bytes.Buffer
+	if err := RenderLegacyADEPlatformStatesSQL(&buf); err != nil {
+		return err
+	}
+	var cleaned strings.Builder
+	for _, line := range strings.Split(buf.String(), "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "--") {
+			continue
+		}
+		cleaned.WriteString(line)
+		cleaned.WriteByte('\n')
+	}
+	sqliteScript := mysqlHexConvertRe.ReplaceAllString(cleaned.String(), "CAST(X'$1' AS TEXT)")
+	sqliteScript = strings.ReplaceAll(sqliteScript, "CURRENT_TIMESTAMP(3)", "CURRENT_TIMESTAMP")
+	sqliteScript = strings.ReplaceAll(sqliteScript, "\nFROM DUAL\n", "\n")
+	for _, stmt := range strings.Split(sqliteScript, ";") {
+		stmt = strings.TrimSpace(stmt)
+		if stmt == "" {
+			continue
+		}
+		if err := db.DB.Exec(stmt).Error; err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func checkADEError(t *testing.T, err error) {
@@ -247,8 +278,8 @@ func TestADEPlatformStoresOneTimeLegacyImport(t *testing.T) {
 		if defaultTenantStore.projectTenant("project") != tenantStateUnavailableID || defaultTenantStore.bindProjectTenant("other", "t") == nil {
 			t.Fatalf("accepted invalid legacy state: %q", bad)
 		}
-		if err := ImportLegacyADEPlatformStates(db); err == nil {
-			t.Fatalf("import accepted %q", bad)
+		if err := RenderLegacyADEPlatformStatesSQL(&bytes.Buffer{}); err == nil {
+			t.Fatalf("SQL export accepted %q", bad)
 		}
 		assertMissing()
 	}
@@ -258,14 +289,14 @@ func TestADEPlatformStoresOneTimeLegacyImport(t *testing.T) {
 	assertADERecords(t, r)
 	assertMissing()
 	if err := VerifyLegacyADEPlatformStatesImported(db); err == nil {
-		t.Fatal("expected VerifyLegacyADEPlatformStatesImported to fail before import")
+		t.Fatal("expected VerifyLegacyADEPlatformStatesImported to fail before manual SQL migration")
 	}
-	// Runtime writes must NOT implicitly migrate valid local legacy files into SQL before operator import.
+	// Runtime writes must NOT implicitly migrate valid local legacy files into SQL before operator migration.
 	if err := defaultTenantStore.bindProjectTenant("unmigrated-proj", "team"); err == nil {
 		t.Fatal("expected runtime write to refuse implicit migration of unmigrated legacy snapshot")
 	}
 	assertMissing()
-	checkADEError(t, ImportLegacyADEPlatformStates(db))
+	checkADEError(t, exportAndApplyManualLegacySQL(db))
 	checkADEError(t, VerifyLegacyADEPlatformStatesImported(db))
 	for _, f := range files {
 		raw, found, err := db.PlatformState.Load(f.ns)
@@ -275,9 +306,15 @@ func TestADEPlatformStoresOneTimeLegacyImport(t *testing.T) {
 		if !found || !bytes.Equal(raw, want) {
 			t.Errorf("wrong imported payload for %s: %s", f.ns, raw)
 		}
+	}
+	// Re-applying the manual SQL script is idempotent (existing SQL rows are never overwritten).
+	checkADEError(t, os.WriteFile(tenants, []byte(`{"projectTenants":{"project":"different"}}`), 0o600))
+	checkADEError(t, exportAndApplyManualLegacySQL(db))
+	for _, f := range files {
 		checkADEError(t, os.WriteFile(filepath.Join(dir, f.path), []byte(`"wrong type"`), 0o600))
 	}
-	checkADEError(t, ImportLegacyADEPlatformStates(db))
+	// VerifyLegacyADEPlatformStatesImported validates live SQL rows even if stale disk files were later damaged.
+	checkADEError(t, VerifyLegacyADEPlatformStatesImported(db))
 	BindADEPlatformStateRepo(db)
 	assertADERecords(t, r)
 }
@@ -380,7 +417,7 @@ func TestADEPlatformStoresLegacyErrorsAndMCPFallback(t *testing.T) {
 	}
 	checkADEError(t, os.Remove(bad))
 	checkADEError(t, os.WriteFile(defaultSharedKBStore.path, []byte(`[]`), 0o600))
-	checkADEError(t, ImportLegacyADEPlatformStates(db))
+	checkADEError(t, exportAndApplyManualLegacySQL(db))
 	defaultMCPv2Store.recordAudit(mcpAuditEntry{})
 	if got := defaultMCPv2Store.getTokenPolicy("token").Scopes; !reflect.DeepEqual(got, []string{"read"}) {
 		t.Fatalf("lost policy after explicit import + audit write: %v", got)
@@ -628,7 +665,7 @@ func TestADEPlatformLegacyFallbackRequiresExplicitImportBeforeWrite(t *testing.T
 	if _, found, err := db.PlatformState.Load("user_rbac"); err != nil || found {
 		t.Fatalf("runtime write implicitly migrated legacy RBAC file: found=%v err=%v", found, err)
 	}
-	checkADEError(t, ImportLegacyADEPlatformStates(db))
+	checkADEError(t, exportAndApplyManualLegacySQL(db))
 	checkADEError(t, defaultGovStore.setUserRecord(2, UserRBACRecord{Role: "member"}))
 	t.Setenv("AGENTFLOW_LEGACY_JSON_FALLBACK", "off")
 	if rec, ok := defaultGovStore.getUserRecord(1); !ok || !rec.Disabled {
@@ -856,11 +893,31 @@ func TestADEPlatformProjectCreateAbortsOnBindFailureAndPreservesApprovedReviewOn
 				Members: []TenantMember{{UserID: admin.ID, Role: "owner"}, {UserID: reviewer.ID, Role: "member"}},
 			},
 		},
+		ProjectTenants:   map[string]string{"proj-alpha-existing": "team-alpha"},
 		UserActiveTenant: map[int64]string{admin.ID: "team-alpha", reviewer.ID: "team-alpha"},
 	}
+	checkADEError(t, db.PutProject(domain.Project{
+		ID:      "proj-alpha-existing",
+		Key:     "PAE",
+		Name:    "Existing Alpha Project",
+		OwnerID: admin.ID,
+		Members: []domain.ProjectMember{{UserID: reviewer.ID, Role: "member"}},
+	}))
 	rawSnap, err := json.Marshal(legacySnap)
 	checkADEError(t, err)
 	checkADEError(t, os.WriteFile(defaultTenantStore.legacyPath(), rawSnap, 0o600))
+
+	// Ordinary non-admin member with team full access disabled MUST retain read-only
+	// access to their existing tenant projects BEFORE manual SQL migration runs!
+	t.Setenv("AGENTFLOW_TEAM_FULL_ACCESS", "false")
+	reviewerCookie := sign(reviewer)
+	reqReadBefore := httptest.NewRequest(http.MethodGet, "/api/projects", nil)
+	reqReadBefore.AddCookie(reviewerCookie)
+	recReadBefore := httptest.NewRecorder()
+	srv.ServeHTTP(recReadBefore, reqReadBefore)
+	if recReadBefore.Code != http.StatusOK || !strings.Contains(recReadBefore.Body.String(), "proj-alpha-existing") {
+		t.Fatalf("expected existing non-admin member to retain read-only tenant access before SQL migration, got %d: %s", recReadBefore.Code, recReadBefore.Body.String())
+	}
 
 	reqCreate := httptest.NewRequest(http.MethodPost, "/api/projects", strings.NewReader(`{"id":"proj-alpha-new","name":"Alpha Project"}`))
 	reqCreate.Header.Set("Content-Type", "application/json")
@@ -874,8 +931,9 @@ func TestADEPlatformProjectCreateAbortsOnBindFailureAndPreservesApprovedReviewOn
 		t.Fatal("project was persisted without its tenant mapping after bindProjectTenant failed")
 	}
 
-	// After explicit operator import, POST /api/projects succeeds and binds to team-alpha.
-	checkADEError(t, ImportLegacyADEPlatformStates(db))
+	// After manual SQL migration, POST /api/projects succeeds and binds to team-alpha,
+	// and a competing duplicate reservation gets 409 Conflict without deleting the winner's binding.
+	checkADEError(t, exportAndApplyManualLegacySQL(db))
 	reqCreate2 := httptest.NewRequest(http.MethodPost, "/api/projects", strings.NewReader(`{"id":"proj-alpha-new","name":"Alpha Project"}`))
 	reqCreate2.Header.Set("Content-Type", "application/json")
 	reqCreate2.AddCookie(adminCookie)
@@ -883,6 +941,9 @@ func TestADEPlatformProjectCreateAbortsOnBindFailureAndPreservesApprovedReviewOn
 	srv.ServeHTTP(recCreate2, reqCreate2)
 	if recCreate2.Code != http.StatusOK {
 		t.Fatalf("POST /api/projects after import failed: %d %s", recCreate2.Code, recCreate2.Body.String())
+	}
+	if _, dupErr := defaultTenantStore.reserveProjectTenant(db, "proj-alpha-new", DefaultTenantID); dupErr == nil {
+		t.Fatal("expected duplicate reserveProjectTenant to reject existing project ID")
 	}
 	if got := defaultTenantStore.projectTenant("proj-alpha-new"); got != "team-alpha" {
 		t.Fatalf("projectTenant = %q, want team-alpha", got)

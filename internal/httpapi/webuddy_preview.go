@@ -482,12 +482,22 @@ func rewriteRootMatch(re *regexp.Regexp, src, prefix string) string {
 	})
 }
 
+const (
+	jsSpanCode byte = iota
+	jsSpanLiteral
+	jsSpanComment
+)
+
+func hasJSSpanCode(spans []byte) bool {
+	return slices.Contains(spans, jsSpanCode)
+}
+
 func rewriteRootMatchInCode(re *regexp.Regexp, src, prefix string) string {
-	mask := executableJSMask(src)
+	spans := classifyJSSpans(src)
 	var buf strings.Builder
 	last := 0
 	for _, m := range re.FindAllStringSubmatchIndex(src, -1) {
-		if len(m) != 6 || m[0]+1 >= m[4] || !slices.Contains(mask[m[0]+1:m[4]], true) {
+		if len(m) != 6 || m[0]+1 >= m[4] || !hasJSSpanCode(spans[m[0]+1:m[4]]) {
 			continue
 		}
 		sub2 := src[m[4]:m[5]]
@@ -518,54 +528,68 @@ func jsSlashStartsRegex(prevByte byte, prevIdent string) bool {
 	return prevByte == 0 || strings.IndexByte("(,=:[!&|?{};~+-*%<>^", prevByte) >= 0
 }
 
-// executableJSMask marks bytes belonging to executable JavaScript expressions,
-// leaving strings, comments, single-line regex literals, and raw template text
-// unmarked (while marking ${...} template expressions as executable).
-func executableJSMask(src string) []bool {
-	mask := make([]bool, len(src))
+// classifyJSSpans labels every byte in src as executable code (jsSpanCode),
+// string/template/regex literal (jsSpanLiteral), or comment (jsSpanComment),
+// while marking ${...} template expressions as jsSpanCode.
+func classifyJSSpans(src string) []byte {
+	spans := make([]byte, len(src))
 	var tplBraces []int
 	var prevByte byte
 	var prevIdent string
 
-	scanTemplateText := func(i int) int {
+	fill := func(from, to int, kind byte) {
+		for k := from; k < to && k < len(spans); k++ {
+			spans[k] = kind
+		}
+	}
+
+	scanTemplateText := func(start int) int {
+		i := start
 		for i < len(src) {
 			if src[i] == '\\' {
 				i += 2
 				continue
 			}
 			if src[i] == '`' {
+				fill(start, i+1, jsSpanLiteral)
 				prevByte, prevIdent = '`', ""
 				return i + 1
 			}
 			if src[i] == '$' && i+1 < len(src) && src[i+1] == '{' {
+				fill(start, i+2, jsSpanLiteral)
 				tplBraces = append(tplBraces, 1)
 				prevByte, prevIdent = '{', ""
 				return i + 2
 			}
 			i++
 		}
-		return i
+		fill(start, len(src), jsSpanLiteral)
+		return len(src)
 	}
 
 	for i := 0; i < len(src); {
 		c := src[i]
 		if c == '/' && i+1 < len(src) && src[i+1] == '/' {
+			start := i
 			i += 2
 			for i < len(src) && src[i] != '\n' && src[i] != '\r' {
 				i++
 			}
+			fill(start, i, jsSpanComment)
 			continue
 		}
 		if c == '/' && i+1 < len(src) && src[i+1] == '*' {
+			start := i
 			i += 2
 			for i+1 < len(src) && !(src[i] == '*' && src[i+1] == '/') {
 				i++
 			}
-			i += 2
+			i = min(len(src), i+2)
+			fill(start, i, jsSpanComment)
 			continue
 		}
 		if c == '\'' || c == '"' {
-			q := c
+			start, q := i, c
 			i++
 			for i < len(src) {
 				if src[i] == '\\' {
@@ -578,15 +602,17 @@ func executableJSMask(src string) []bool {
 				}
 				i++
 			}
+			fill(start, min(len(src), i), jsSpanLiteral)
 			prevByte, prevIdent = q, ""
 			continue
 		}
 		if c == '`' {
+			spans[i] = jsSpanLiteral
 			i = scanTemplateText(i + 1)
 			continue
 		}
 		if c == '}' && len(tplBraces) > 0 {
-			mask[i] = true
+			spans[i] = jsSpanCode
 			tplBraces[len(tplBraces)-1]--
 			if tplBraces[len(tplBraces)-1] == 0 {
 				tplBraces = tplBraces[:len(tplBraces)-1]
@@ -601,6 +627,7 @@ func executableJSMask(src string) []bool {
 			tplBraces[len(tplBraces)-1]++
 		}
 		if c == '/' && jsSlashStartsRegex(prevByte, prevIdent) {
+			start := i
 			i++
 			inClass := false
 			for i < len(src) && src[i] != '\n' && src[i] != '\r' {
@@ -621,6 +648,7 @@ func executableJSMask(src string) []bool {
 				}
 				i++
 			}
+			fill(start, min(len(src), i), jsSpanLiteral)
 			prevByte, prevIdent = '/', ""
 			continue
 		}
@@ -629,39 +657,35 @@ func executableJSMask(src string) []bool {
 			for end < len(src) && isASCIIJSIdentCont(src[end]) {
 				end++
 			}
-			for k := i; k < end; k++ {
-				mask[k] = true
-			}
 			prevIdent = src[i:end]
 			prevByte = src[end-1]
 			i = end
 			continue
 		}
-		mask[i] = true
 		if c != ' ' && c != '\t' && c != '\n' && c != '\r' {
 			prevByte, prevIdent = c, ""
 		}
 		i++
 	}
-	return mask
+	return spans
 }
 
-func jsExprContinuesBeforeNL(src string, nl int, inCode []bool) bool {
-	k := nl - 1
-	for k >= 0 && (src[k] == ' ' || src[k] == '\t' || src[k] == '\r') {
+func jsExprContinuesBeforePos(src string, exprEnd int, spans []byte) bool {
+	k := exprEnd - 1
+	for k >= 0 && (spans[k] == jsSpanComment || src[k] == ' ' || src[k] == '\t' || src[k] == '\r') {
 		k--
 	}
-	if k < 0 || !inCode[k] {
+	if k < 0 || spans[k] != jsSpanCode {
 		return false
 	}
 	if strings.IndexByte("?:+-*/%&|^=<>!.(,[{", src[k]) >= 0 {
-		if (src[k] == '+' || src[k] == '-') && k > 0 && inCode[k-1] && src[k-1] == src[k] {
+		if (src[k] == '+' || src[k] == '-') && k > 0 && spans[k-1] == jsSpanCode && src[k-1] == src[k] {
 			return false // postfix ++ / -- ends an expression
 		}
 		return true
 	}
 	end := k + 1
-	for k >= 0 && inCode[k] && isASCIIJSIdentCont(src[k]) {
+	for k >= 0 && spans[k] == jsSpanCode && isASCIIJSIdentCont(src[k]) {
 		k--
 	}
 	switch src[k+1 : end] {
@@ -671,18 +695,12 @@ func jsExprContinuesBeforeNL(src string, nl int, inCode []bool) bool {
 	return false
 }
 
-func jsExprContinuesAfterNL(src string, nl int, inCode []bool) bool {
+func jsExprContinuesAfterNL(src string, nl int, spans []byte) bool {
 	k := nl + 1
-	for k < len(src) && (!inCode[k] && (src[k] == '/' || (k > 0 && !inCode[k-1])) || src[k] == ' ' || src[k] == '\t' || src[k] == '\r' || src[k] == '\n') {
-		// Advance past whitespace and comments, stopping at any literal or code token.
-		if !inCode[k] {
-			if src[k] == '\'' || src[k] == '"' || src[k] == '`' {
-				return false
-			}
-		}
+	for k < len(src) && (spans[k] == jsSpanComment || (spans[k] == jsSpanCode && (src[k] == ' ' || src[k] == '\t' || src[k] == '\r' || src[k] == '\n'))) {
 		k++
 	}
-	if k >= len(src) || !inCode[k] {
+	if k >= len(src) || spans[k] != jsSpanCode {
 		return false
 	}
 	if (src[k] == '+' || src[k] == '-') && k+1 < len(src) && src[k+1] == src[k] {
@@ -692,7 +710,7 @@ func jsExprContinuesAfterNL(src string, nl int, inCode []bool) bool {
 		return true
 	}
 	start := k
-	for k < len(src) && inCode[k] && isASCIIJSIdentCont(src[k]) {
+	for k < len(src) && spans[k] == jsSpanCode && isASCIIJSIdentCont(src[k]) {
 		k++
 	}
 	switch src[start:k] {
@@ -702,18 +720,24 @@ func jsExprContinuesAfterNL(src string, nl int, inCode []bool) bool {
 	return false
 }
 
-func scanJSAssignRHS(src string, from int, inCode []bool) int {
+// scanJSAssignRHS returns exprEnd (right after the last non-comment,
+// non-whitespace expression token) and scanEnd (statement/clause terminator),
+// so trailing `//` or `/* ... */` comments stay outside `__wbSetLoc(...)`.
+func scanJSAssignRHS(src string, from int, spans []byte) (int, int) {
 	depth := 0
 	seen := false
+	exprEnd := from
 	for k := from; k < len(src); k++ {
-		c := src[k]
-		if !inCode[k] {
-			if c == '\'' || c == '"' || c == '`' {
-				seen = true
-			}
+		if spans[k] == jsSpanComment {
 			continue
 		}
-		if k >= 2 && !inCode[k-1] && src[k-2:k] == "${" {
+		if spans[k] == jsSpanLiteral {
+			seen = true
+			exprEnd = k + 1
+			continue
+		}
+		c := src[k]
+		if k >= 2 && spans[k-1] == jsSpanLiteral && src[k-2:k] == "${" {
 			depth++
 			seen = true
 		}
@@ -721,37 +745,41 @@ func scanJSAssignRHS(src string, from int, inCode []bool) int {
 		case '(', '[', '{':
 			depth++
 			seen = true
+			exprEnd = k + 1
 		case ')', ']', '}':
 			if depth == 0 {
-				return k
+				return exprEnd, k
 			}
 			depth--
 			seen = true
+			exprEnd = k + 1
 		case ';', ',':
 			if depth == 0 {
-				return k
+				return exprEnd, k
 			}
+			exprEnd = k + 1
 		case '\n', '\r':
-			if depth == 0 && seen && !jsExprContinuesBeforeNL(src, k, inCode) && !jsExprContinuesAfterNL(src, k, inCode) {
-				return k
+			if depth == 0 && seen && !jsExprContinuesBeforePos(src, exprEnd, spans) && !jsExprContinuesAfterNL(src, k, spans) {
+				return exprEnd, k
 			}
 		case ' ', '\t':
 		default:
 			seen = true
+			exprEnd = k + 1
 		}
 	}
-	return len(src)
+	return exprEnd, len(src)
 }
 
 func rewriteJSRootNavStatic(src, prefix string) string {
 	// Only replace executable code spans. Using identifier-led wrappers
-	// preserves JavaScript ASI statement boundaries and shadowed variables.
-	inCode := executableJSMask(src)
+	// preserves JavaScript ASI statement boundaries, shadowed variables, and trailing comments.
+	spans := classifyJSSpans(src)
 	var buf strings.Builder
 	last := 0
 	for _, m := range jsNavLHS.FindAllStringSubmatchIndex(src, -1) {
 		start, end := m[2], m[1]
-		if start < last || !inCode[start] {
+		if start < last || spans[start] != jsSpanCode {
 			continue
 		}
 		loc, op := src[start:m[3]], src[m[4]:end]
@@ -769,13 +797,13 @@ func rewriteJSRootNavStatic(src, prefix string) string {
 			if strings.HasPrefix(trimmedRHS, "globalThis.__wbSetLoc(") {
 				continue
 			}
-			rhsEnd := scanJSAssignRHS(src, end, inCode)
-			rhs := strings.TrimSpace(rewriteJSRootNavStatic(src[end:rhsEnd], prefix))
+			exprEnd, rhsEnd := scanJSAssignRHS(src, end, spans)
+			rhs := strings.TrimSpace(rewriteJSRootNavStatic(src[end:exprEnd], prefix))
 			if rhs == "" {
 				continue
 			}
 			buf.WriteString(src[last:start])
-			buf.WriteString("location" + op + " globalThis.__wbSetLoc(location, " + rhs + ")")
+			buf.WriteString("location" + op + " globalThis.__wbSetLoc(location, " + rhs + ")" + src[exprEnd:rhsEnd])
 			last = rhsEnd
 			continue
 		}

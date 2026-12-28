@@ -223,18 +223,18 @@ func (h *projectsHandlers) projects(c *gin.Context) {
 		} else if existing, ok := h.repo.Project(v.ID); ok {
 			v.FullAutonomy = existing.FullAutonomy
 		}
+		var rollbackBind func()
 		if isNew {
-			if err := defaultTenantStore.bindProjectTenant(v.ID, h.currentActiveTenant(r)); err != nil {
+			var err error
+			rollbackBind, err = defaultTenantStore.reserveProjectTenant(h.repo, v.ID, h.currentActiveTenant(r))
+			if err != nil {
 				writeADEMutationError(c, err)
 				return
 			}
 		}
 		if err := h.repo.PutProject(v); err != nil {
-			if isNew {
-				_ = defaultTenantStore.mutateTenantState(func(state *tenantStateSnapshot) error {
-					delete(state.ProjectTenants, v.ID)
-					return nil
-				})
+			if rollbackBind != nil {
+				rollbackBind()
 			}
 			respond(c, err)
 			return

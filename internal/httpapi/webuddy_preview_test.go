@@ -1943,6 +1943,10 @@ func TestPreviewSubpathDynamicNavigation(t *testing.T) {
  self.location.href = '/literal';
  globalThis.location = next;
  location = bareDynamic;
+ location = "/login" // back to login
+ afterLineComment();
+ location = "/after-block" /* trailing block comment */
+ afterBlockComment();
  const asiTarget = getNext()
  location.assign(asiTarget)
  const asiHref = getNext()
@@ -1977,8 +1981,10 @@ globalThis.window=globalThis.self=globalThis;
 window.navigation=undefined;
 globalThis.document={addEventListener(){}};
 const calls=[], me={}, user={}, data={role:'admin'}, dynamicPath='/dynamic', next='/next', bareDynamic='/bare-dyn', tplTarget='/from-tpl';
-let seq=0;
+let seq=0, lineCommentRan=0, blockCommentRan=0;
 const getNext = () => '/asi-'+(++seq);
+const afterLineComment = () => { lineCommentRan++; };
+const afterBlockComment = () => { blockCommentRan++; };
 const getRoute = () => '/local-shadowed-route';
 const destination = who => { assert.equal(who,me); return '/me'; };
 const buildNext = (who,root) => {assert.equal(who,user);return root+'user';};
@@ -2001,6 +2007,8 @@ assert.equal(queryUrl,'/search?location=London&window.location.href=/bad');
 assert.equal(quotedCall,"fetch('/do-not-touch'); location.assign(bad)");
 assert.equal(tplText,'redirecting via location.href=/search?location=London&window.location.href=/bad after ok');
 assert.equal(navRe.test('location=London'),true);
+assert.equal(lineCommentRan,1);
+assert.equal(blockCommentRan,1);
 const P=process.argv[1];
 assert.deepEqual(calls,[
  ['assign',P+'/me'],
@@ -2010,6 +2018,8 @@ assert.deepEqual(calls,[
  ['href',P+'/literal'],
  ['href',P+'/next'],
  ['href',P+'/bare-dyn'],
+ ['href',P+'/login'],
+ ['href',P+'/after-block'],
  ['assign',P+'/asi-1'],
  ['href',P+'/asi-2'],
  ['replace',P+'/from-tpl']
