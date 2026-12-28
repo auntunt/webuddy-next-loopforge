@@ -767,25 +767,39 @@ func ensureGitExclude(commonGitDir string, patterns []string) error {
 		return err
 	}
 	existing, _ := os.ReadFile(excludePath)
+	var kept []string
 	seen := map[string]bool{}
-	for _, line := range strings.Split(string(existing), "\n") {
-		seen[strings.TrimSpace(line)] = true
-	}
-	var toAdd []string
-	for _, p := range patterns {
-		if !seen[p] {
-			toAdd = append(toAdd, p)
+	removedBlanket := false
+	rawExisting := string(existing)
+	if rawExisting != "" {
+		trimmedTrailing := strings.TrimSuffix(rawExisting, "\n")
+		for _, line := range strings.Split(trimmedTrailing, "\n") {
+			trimmed := strings.TrimSpace(line)
+			if trimmed == ".webuddy" || trimmed == ".webuddy/" {
+				removedBlanket = true
+				continue
+			}
+			kept = append(kept, line)
+			seen[trimmed] = true
 		}
 	}
-	if len(toAdd) == 0 {
+	effectivePatterns := patterns
+	if removedBlanket {
+		effectivePatterns = ManagedGitExcludePatternsWith(patterns...)
+	}
+	var toAdd []string
+	for _, p := range effectivePatterns {
+		if p == "" || seen[p] {
+			continue
+		}
+		seen[p] = true
+		toAdd = append(toAdd, p)
+	}
+	if !removedBlanket && len(toAdd) == 0 {
 		return nil
 	}
-	content := string(existing)
-	if content != "" && !strings.HasSuffix(content, "\n") {
-		content += "\n"
-	}
-	content += strings.Join(toAdd, "\n") + "\n"
-	return os.WriteFile(excludePath, []byte(content), 0o644)
+	lines := append(kept, toAdd...)
+	return os.WriteFile(excludePath, []byte(strings.Join(lines, "\n")+"\n"), 0o644)
 }
 
 func writeTMHMCPSnippet(wtPath string, cfg Config) error {

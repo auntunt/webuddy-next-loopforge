@@ -107,8 +107,8 @@ func localOriginConflictsWithOtherRepo(ctx context.Context, actualOriginRaw, tar
 			canonicalPath(other.LocalPath),
 			canonicalPath(cfg.ResolveRepoPath("", other.ID, "", other.CloneURL)),
 		}
-		if other.ProjectID != "" && other.ProjectID != targetProjectID {
-			otherPaths = append(otherPaths, canonicalPath(cfg.ResolveRepoPath("", "", other.ProjectID, "")))
+		if other.ProjectID != "" && !ProjectBindingKeyMatches(other.ProjectID, targetProjectID) {
+			otherPaths = append(otherPaths, canonicalPath(workspaceBindings.resolveProjectDirectory(cfg, other.ProjectID)))
 		}
 		for _, op := range otherPaths {
 			if op == "" {
@@ -123,16 +123,16 @@ func localOriginConflictsWithOtherRepo(ctx context.Context, actualOriginRaw, tar
 			}
 		}
 	}
-	for key, val := range cfg.RepoPaths {
+	for key, val := range RepoPathsSnapshot(cfg) {
 		k := strings.TrimSpace(key)
-		if k == "" || k == targetRepoID || (targetProjectID != "" && k == targetProjectID) {
+		if k == "" || k == targetRepoID || ProjectBindingKeyMatches(k, targetProjectID) {
 			continue
 		}
 		if targetRepo != nil && strings.TrimSpace(targetRepo.CloneURL) != "" &&
 			sameGitOriginIdentity(normalizeCloneURLForIdentity(targetRepo.CloneURL), normalizeCloneURLForIdentity(k)) {
 			continue
 		}
-		op := canonicalPath(val)
+		op := canonicalPath(expandHome(val))
 		if op == "" {
 			continue
 		}
@@ -569,9 +569,7 @@ func (svc *Service) resolveLoop(ctx context.Context, id string, r loopRequest) (
 					s.WorktreeID = chosen.ID
 				}
 				if s.WorkspacePath == "" {
-					if cand := cfg.ResolveRepoPath("", "", wi.ProjectID, ""); cand != "" {
-						s.WorkspacePath = cand
-					}
+					s.WorkspacePath = workspaceBindings.resolveProjectDirectory(cfg, wi.ProjectID)
 				}
 			}
 			if s.WorkspacePath == "" {
@@ -601,7 +599,10 @@ func (svc *Service) resolveLoop(ctx context.Context, id string, r loopRequest) (
 				}
 			}
 			if s.WorkspacePath == "" {
-				s.WorkspacePath = cfg.ResolveRepoPath("", targetRepoID, wi.ProjectID, "")
+				s.WorkspacePath = cfg.ResolveRepoPath("", targetRepoID, "", "")
+			}
+			if s.WorkspacePath == "" {
+				s.WorkspacePath = workspaceBindings.resolveProjectDirectory(cfg, wi.ProjectID)
 			}
 			if s.WorkspacePath == "" && strings.TrimSpace(wi.ProjectID) != "" {
 				full, cloneURL := extractRepoHintFromWorkItem(wi)

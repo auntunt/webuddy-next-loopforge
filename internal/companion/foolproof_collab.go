@@ -185,14 +185,15 @@ func (s *Service) rememberInternalRepoPath(key, repoPath string) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.cfg.RepoPaths == nil {
-		s.cfg.RepoPaths = map[string]string{}
+	var changed bool
+	if strings.HasPrefix(k, projectKeyPrefix) {
+		changed = workspaceBindings.SetProjectRepoPath(&s.cfg, k, p)
+	} else {
+		changed = workspaceBindings.SetExplicitRepoPath(&s.cfg, k, p)
 	}
-	if s.cfg.RepoPaths[k] == p {
-		return
+	if changed {
+		_ = SaveConfig(s.cfg)
 	}
-	s.cfg.RepoPaths[k] = p
-	_ = SaveConfig(s.cfg)
 }
 
 func renderEffectiveKnowledgeMarkdown(bundle domain.EffectiveKnowledgeBundle) string {
@@ -379,7 +380,7 @@ func AutoApplyEffectiveKnowledge(ctx context.Context, svc *Service, wtPath, proj
 	}
 
 	if commonDir, cErr := canonicalGitCommonDir(ctx, wtPath); cErr == nil && commonDir != "" {
-		_ = ensureGitExclude(commonDir, []string{".webuddy", ".webuddy-handoff.md", ".webuddy-tmh-mcp.json"})
+		_ = ensureGitExclude(commonDir, ManagedGitExcludePatterns())
 	}
 
 	if !out.NeedsDiffConfirm {
@@ -441,12 +442,8 @@ func (s *Service) CheckProjectReadiness(ctx context.Context, projectID string) (
 			out.LocalRepoPath = strings.TrimSpace(top)
 		}
 	}
-	if !out.CodeReady && cfg.RepoPaths != nil {
-		p := strings.TrimSpace(cfg.RepoPaths["project:"+pid])
-		if p == "" {
-			p = strings.TrimSpace(cfg.RepoPaths[pid])
-		}
-		if p != "" {
+	if !out.CodeReady {
+		if p := expandHome(workspaceBindings.LookupProjectRepoPath(cfg, pid)); p != "" {
 			if top, gErr := gitOutput(ctx, p, "rev-parse", "--show-toplevel"); gErr == nil {
 				out.CodeReady = true
 				out.CodeSourceKind = "local_cached"
@@ -540,6 +537,11 @@ func (s *Service) isValidCachedProjectRepo(ctx context.Context, rawPath string, 
 		return "", false
 	}
 	cand := canonicalPath(strings.TrimSpace(top))
+	if spec != nil && strings.TrimSpace(spec.RepoCloneURL) != "" {
+		if err := verifyRepoOriginIfConfigured(ctx, cand, spec.RepoCloneURL, true); err != nil {
+			return "", false
+		}
+	}
 	if spec != nil && strings.TrimSpace(spec.RepoCloneURL) == "" && spec.HasBaselineSnapshot {
 		wantSHA := strings.TrimSpace(spec.BaselineSnapshotSHA256)
 		wantTree := strings.TrimSpace(spec.BaselineTreeSHA)
@@ -602,7 +604,7 @@ func (s *Service) initRepoFromBaselineTarGz(ctx context.Context, projectID, base
 		return "", fmt.Errorf("解压代码快照失败: %w", err)
 	}
 	if commonDir, cErr := canonicalGitCommonDir(ctx, target); cErr == nil && commonDir != "" {
-		_ = ensureGitExclude(commonDir, []string{".webuddy", ".webuddy-handoff.md", ".webuddy-tmh-mcp.json"})
+		_ = ensureGitExclude(commonDir, ManagedGitExcludePatternsWith(".webuddy/baseline.sha256"))
 	}
 	actualTree, tErr := ComputeBusinessTreeSHA(ctx, target)
 	if tErr != nil || !strings.EqualFold(actualTree, wantTree) {
@@ -665,8 +667,8 @@ func (s *Service) EnsureProjectReady(ctx context.Context, req EnsureProjectReady
 			out.SourceUsed = "local_cache"
 		}
 	}
-	if repoRoot == "" && cfg.RepoPaths != nil {
-		if p := strings.TrimSpace(cfg.RepoPaths["project:"+pid]); p != "" {
+	if repoRoot == "" {
+		if p := expandHome(workspaceBindings.LookupProjectRepoPath(cfg, pid)); p != "" {
 			if cand, ok := s.isValidCachedProjectRepo(ctx, p, spec); ok {
 				repoRoot = cand
 				out.SourceUsed = "local_cache"
@@ -717,7 +719,7 @@ func (s *Service) EnsureProjectReady(ctx context.Context, req EnsureProjectReady
 	}
 
 	// Cache internal device mapping silently so user never touches JSON.
-	s.rememberInternalRepoPath("project:"+pid, repoRoot)
+	s.rememberInternalRepoPath(projectKeyPrefix+pid, repoRoot)
 	if spec.RepositoryID != "" {
 		s.rememberInternalRepoPath(spec.RepositoryID, repoRoot)
 	}
@@ -830,7 +832,7 @@ func (s *Service) BindLocalProjectSource(ctx context.Context, projectID, localDi
 	if status >= 300 {
 		return nil, fmt.Errorf("绑定项目代码源失败 (%d): %s", status, strings.TrimSpace(string(respBytes)))
 	}
-	s.rememberInternalRepoPath("project:"+pid, dir)
+	s.rememberInternalRepoPath(projectKeyPrefix+pid, dir)
 
 	var env struct {
 		Spec domain.ProjectWorkspaceSpec `json:"spec"`
@@ -912,13 +914,7 @@ func (s *Service) CreateWorkspaceCheckpoint(ctx context.Context, req CreateCheck
 			return nil, errors.New("请先选择所属项目再创建交接")
 		}
 		if wtPath != "" {
-			bound := ""
-			if s.Config().RepoPaths != nil {
-				bound = strings.TrimSpace(s.Config().RepoPaths["project:"+pid])
-				if bound == "" {
-					bound = strings.TrimSpace(s.Config().RepoPaths[pid])
-				}
-			}
+			bound := expandHome(workspaceBindings.LookupProjectRepoPath(s.Config(), pid))
 			if bound == "" || canonTop(bound) != wtPath {
 				return nil, errors.New("该本地目录未绑定到目标团队项目，已拒绝打包上传代码快照")
 			}
@@ -1144,14 +1140,45 @@ func (s *Service) ContinueFromCheckpoint(ctx context.Context, req ContinueCheckp
 	} else {
 		if resolved := s.Config().ResolveRepoPath("", cp.RepositoryID, "", cp.RepoCloneURL); resolved != "" {
 			if top, gErr := gitOutput(ctx, resolved, "rev-parse", "--show-toplevel"); gErr == nil {
-				repoRoot = canonicalPath(strings.TrimSpace(top))
+				cand := canonicalPath(strings.TrimSpace(top))
+				if strings.TrimSpace(cp.RepoCloneURL) == "" || verifyRepoOriginIfConfigured(ctx, cand, cp.RepoCloneURL, true) == nil {
+					repoRoot = cand
+				}
 			}
 		}
-		if repoRoot == "" && s.Config().RepoPaths != nil {
-			if p := strings.TrimSpace(s.Config().RepoPaths["project:"+cp.ProjectID]); p != "" {
-				if top, gErr := gitOutput(ctx, p, "rev-parse", "--show-toplevel"); gErr == nil {
-					repoRoot = canonicalPath(strings.TrimSpace(top))
+		if repoRoot == "" {
+			cfg := s.Config()
+			barePID, prefixedPID := NormalizeProjectRepoKey(cp.ProjectID)
+			for _, candidate := range []struct {
+				key    string
+				legacy bool
+			}{
+				{key: prefixedPID, legacy: false},
+				{key: barePID, legacy: true},
+			} {
+				raw := workspaceBindings.LookupExplicitRepoPath(cfg, candidate.key)
+				if raw == "" {
+					continue
 				}
+				top, gErr := gitOutput(ctx, expandHome(raw), "rev-parse", "--show-toplevel")
+				if gErr != nil || strings.TrimSpace(top) == "" {
+					continue
+				}
+				cand := canonicalPath(strings.TrimSpace(top))
+				if strings.TrimSpace(cp.RepoCloneURL) != "" {
+					if verifyRepoOriginIfConfigured(ctx, cand, cp.RepoCloneURL, true) != nil {
+						continue
+					}
+				} else if candidate.legacy {
+					// Legacy bare keys share a namespace with repo IDs/names; only trust them
+					// for a no-remote checkpoint when the checkpoint commit actually exists here.
+					commitSHA := strings.TrimSpace(cp.CommitSHA)
+					if commitSHA == "" || runGit(ctx, cand, "cat-file", "-e", commitSHA+"^{commit}") != nil {
+						continue
+					}
+				}
+				repoRoot = cand
+				break
 			}
 		}
 		if repoRoot == "" && strings.TrimSpace(cp.RepoCloneURL) != "" {
@@ -1182,7 +1209,7 @@ func (s *Service) ContinueFromCheckpoint(ctx context.Context, req ContinueCheckp
 		out.Message = "未能取齐该检查点的代码快照或 Git 提交，已停止恢复（未启动 AI 会话）。"
 		return out, nil
 	}
-	s.rememberInternalRepoPath("project:"+cp.ProjectID, repoRoot)
+	s.rememberInternalRepoPath(projectKeyPrefix+cp.ProjectID, repoRoot)
 
 	// 3. Allocate a clean, isolated worktree (NEVER overwrite any existing dirty directory!).
 	devID, _ := s.DeviceIdentity()
@@ -1240,7 +1267,7 @@ func (s *Service) ContinueFromCheckpoint(ctx context.Context, req ContinueCheckp
 		return out, nil
 	}
 	if commonDir, cErr := canonicalGitCommonDir(ctx, wtPath); cErr == nil && commonDir != "" {
-		_ = ensureGitExclude(commonDir, []string{".webuddy", ".webuddy-handoff.md", ".webuddy-tmh-mcp.json"})
+		_ = ensureGitExclude(commonDir, ManagedGitExcludePatternsWith(contextDirName+"/"+checkpointHandoffFileName))
 	}
 
 	// 4. Verify Business Tree SHA matches 100% before declaring restored (require non-empty TreeSHA!).

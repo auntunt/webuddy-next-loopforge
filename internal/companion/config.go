@@ -249,29 +249,7 @@ func (c Config) HasAPIToken() bool {
 
 // ResolveRepoPath finds a mapped local repository path for an ID, name, clone URL, or explicit hint.
 func (c Config) ResolveRepoPath(explicitPath, repoID, repoName, cloneURL string) string {
-	candidates := []string{explicitPath}
-	if c.RepoPaths != nil {
-		// Prioritize unambiguous identifiers (repoID, exact cloneURL) ahead of short repoName.
-		for _, k := range []string{repoID, cloneURL, strings.TrimSuffix(cloneURL, ".git"), repoName} {
-			if k == "" {
-				continue
-			}
-			if mapped, ok := c.RepoPaths[k]; ok {
-				candidates = append(candidates, mapped)
-			}
-		}
-	}
-	for _, p := range candidates {
-		p = strings.TrimSpace(p)
-		if p == "" {
-			continue
-		}
-		abs := expandHome(p)
-		if st, err := os.Stat(abs); err == nil && st.IsDir() {
-			return abs
-		}
-	}
-	return ""
+	return workspaceBindings.ResolveRepoPath(c, explicitPath, repoID, repoName, cloneURL)
 }
 
 func normalizeConfig(cfg *Config) {

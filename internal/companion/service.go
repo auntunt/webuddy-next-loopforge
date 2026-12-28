@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -109,7 +108,7 @@ func (s *Service) Config() Config {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	cfg := s.cfg
-	cfg.RepoPaths = maps.Clone(cfg.RepoPaths)
+	cfg.RepoPaths = RepoPathsSnapshot(cfg)
 	return cfg
 }
 
@@ -168,9 +167,8 @@ func (s *Service) Tools() []ToolInfo {
 }
 
 // InferAuthorizedProjectForRepoPath returns a project ID ONLY when the logged-in user
-// is authenticated, the canonical repository path uniquely matches an explicit cfg.RepoPaths
-// mapping (or remote repository localPath), and that mapping corresponds to exactly ONE
-// project the user is authorized to access. It never guesses by directory basename.
+// is authenticated and local bindings for the canonical repository path identify
+// exactly one authorized project. It never guesses by directory basename.
 func (s *Service) InferAuthorizedProjectForRepoPath(ctx context.Context, repoPath string) string {
 	if s == nil {
 		return ""
@@ -218,34 +216,7 @@ func (s *Service) InferAuthorizedProjectForRepoPath(ctx context.Context, repoPat
 		}
 	}
 
-	matchedProjects := make(map[string]bool)
-	for k, mapped := range cfg.RepoPaths {
-		mappedAbs := expandHome(strings.TrimSpace(mapped))
-		if mappedAbs == "" {
-			continue
-		}
-		mappedCanon := canonicalPath(mappedAbs)
-		if mappedCanon != target {
-			if top, err := gitOutput(probeCtx, mappedAbs, "rev-parse", "--show-toplevel"); err == nil && strings.TrimSpace(top) != "" {
-				mappedCanon = canonicalPath(top)
-			}
-		}
-		if mappedCanon != target {
-			continue
-		}
-		key := strings.TrimSpace(k)
-		if authorizedProjects[key] {
-			matchedProjects[key] = true
-		} else if pid := repoIDToProject[key]; pid != "" && authorizedProjects[pid] {
-			matchedProjects[pid] = true
-		}
-	}
-	if len(matchedProjects) == 1 {
-		for pid := range matchedProjects {
-			return pid
-		}
-	}
-	return ""
+	return workspaceBindings.InferAuthorizedProjectFromRepoPaths(probeCtx, cfg, target, authorizedProjects, repoIDToProject)
 }
 
 // EjectAndWake orchestrates Eject -> Worktree -> Wake tool.
@@ -455,109 +426,8 @@ func (s *Service) EjectAndWake(ctx context.Context, req EjectWakeRequest) (*Deep
 	return res, nil
 }
 
-// resolveProjectLocalRepoForEject resolves an unambiguous local Git repository for a project
-// that has no remote repository cloneUrl/localPath match, using exact cfg.RepoPaths[projectID]
-// (only when allowProjectMapping is true) and/or explicitly bound non-local-only team worktrees
-// for projectID (requiring exact wt.RepoID == repoID when requireExactRepoID is true).
-// Any conflict, broken explicit mapping, multi-repo ambiguity, or missing binding fails closed.
 func (s *Service) resolveProjectLocalRepoForEject(ctx context.Context, cfg Config, projectID, repoID string, allowProjectMapping, requireExactRepoID bool) (string, error) {
-	projectID = strings.TrimSpace(projectID)
-	repoID = strings.TrimSpace(repoID)
-	if projectID == "" {
-		return "", errors.New("缺少项目标识，无法解析项目本地仓库")
-	}
-	if repoID != "" && cfg.RepoPaths != nil {
-		if raw, ok := cfg.RepoPaths[repoID]; ok && strings.TrimSpace(raw) != "" {
-			return "", fmt.Errorf("仓库 %s 配置的本地仓库映射不存在或不是有效目录: %s", repoID, expandHome(strings.TrimSpace(raw)))
-		}
-	}
-
-	var mappedRoot, mappedCommon string
-	hasMapped := false
-	if allowProjectMapping && cfg.RepoPaths != nil {
-		if raw, ok := cfg.RepoPaths[projectID]; ok && strings.TrimSpace(raw) != "" {
-			hasMapped = true
-			abs := expandHome(strings.TrimSpace(raw))
-			st, err := os.Stat(abs)
-			if err != nil || !st.IsDir() {
-				return "", fmt.Errorf("项目 %s 配置的本地仓库映射不存在或不是目录: %s", projectID, abs)
-			}
-			top, err := gitOutput(ctx, abs, "rev-parse", "--show-toplevel")
-			if err != nil || strings.TrimSpace(top) == "" {
-				return "", fmt.Errorf("项目 %s 配置的本地仓库映射不是有效的 Git 仓库: %s", projectID, abs)
-			}
-			mappedRoot = canonicalPath(strings.TrimSpace(top))
-			common, err := canonicalGitCommonDir(ctx, mappedRoot)
-			if err != nil || common == "" {
-				return "", fmt.Errorf("项目 %s 配置的本地仓库 Git 元数据不可验证: %s", projectID, mappedRoot)
-			}
-			mappedCommon = common
-		}
-	}
-
-	boundRoots := map[string]string{} // canonicalGitCommonDir -> canonical repo root
-	if s.Worktrees != nil {
-		for _, wt := range s.Worktrees.List(ctx, nil) {
-			if wt.LocalOnly || strings.TrimSpace(wt.ProjectID) != projectID {
-				continue
-			}
-			wtRepoID := strings.TrimSpace(wt.RepoID)
-			if requireExactRepoID {
-				if repoID == "" || wtRepoID != repoID {
-					continue
-				}
-			} else if repoID != "" && wtRepoID != "" && wtRepoID != repoID {
-				continue
-			}
-			if !wt.Exists {
-				continue
-			}
-			wtCommon, err := canonicalGitCommonDir(ctx, wt.Path)
-			if err != nil || wtCommon == "" {
-				return "", fmt.Errorf("项目 %s 的已绑定团队工作区 %s 无法验证 Git 仓库身份，已中止", projectID, wt.Path)
-			}
-			candidateRoot := expandHome(strings.TrimSpace(wt.RepoPath))
-			if candidateRoot != "" {
-				top, topErr := gitOutput(ctx, candidateRoot, "rev-parse", "--show-toplevel")
-				repoCommon, comErr := canonicalGitCommonDir(ctx, candidateRoot)
-				if topErr != nil || comErr != nil || repoCommon != wtCommon {
-					return "", fmt.Errorf("项目 %s 的已绑定团队工作区 %s 与其登记仓库 %s 身份不一致，已中止", projectID, wt.Path, candidateRoot)
-				}
-				candidateRoot = canonicalPath(strings.TrimSpace(top))
-			} else {
-				top, topErr := gitOutput(ctx, wt.Path, "rev-parse", "--show-toplevel")
-				if topErr != nil || strings.TrimSpace(top) == "" {
-					return "", fmt.Errorf("项目 %s 的已绑定团队工作区 %s 不是有效的 Git 仓库，已中止", projectID, wt.Path)
-				}
-				candidateRoot = canonicalPath(strings.TrimSpace(top))
-			}
-			if _, exists := boundRoots[wtCommon]; !exists {
-				boundRoots[wtCommon] = candidateRoot
-			}
-		}
-	}
-
-	if len(boundRoots) > 1 {
-		return "", fmt.Errorf("项目 %s 在本机绑定了 %d 个不同 Git 仓库的工作区，存在多候选歧义，已中止；请先清理冲突工作区或显式传入 repoPath", projectID, len(boundRoots))
-	}
-	var boundCommon, boundRoot string
-	for c, r := range boundRoots {
-		boundCommon, boundRoot = c, r
-	}
-	if hasMapped && boundCommon != "" && boundCommon != mappedCommon {
-		return "", fmt.Errorf("项目 %s 的本地仓库映射 (%s) 与已绑定团队工作区所属仓库 (%s) 不一致，已中止以避免写错仓库", projectID, mappedRoot, boundRoot)
-	}
-	if hasMapped {
-		return mappedRoot, nil
-	}
-	if boundRoot != "" {
-		return boundRoot, nil
-	}
-	msg := fmt.Sprintf("未找到项目 %s 对应的本机仓库映射或已绑定团队工作区，请先配置项目本地路径映射或新建关联该项目的团队工作区", projectID)
-	if s.Worktrees != nil && hasExistingLocalOnlyWorktree(ctx, s.Worktrees) {
-		msg += "（检测到本机存在纯本地工作区，团队项目不会自动复用纯本地工作区）"
-	}
-	return "", errors.New(msg)
+	return workspaceBindings.ResolveProjectLocalRepoForEject(ctx, s.Worktrees, cfg, projectID, repoID, allowProjectMapping, requireExactRepoID)
 }
 
 // Doctor probes local environment, tools, TMH, protocol registration, and remote server.

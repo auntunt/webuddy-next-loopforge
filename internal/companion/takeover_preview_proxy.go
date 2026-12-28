@@ -221,7 +221,12 @@ func (s *Service) handleLocalFreezeCandidate(c *gin.Context) {
 	}
 	if wtPath == "" {
 		cfg := s.Config()
-		wtPath = cfg.ResolveRepoPath("", repoID, projectID, "")
+		// Only widen project lookup when the request has no repository target.
+		if repoID == "" {
+			wtPath = workspaceBindings.resolveProjectDirectory(cfg, projectID)
+		} else {
+			wtPath = cfg.ResolveRepoPath("", repoID, projectID, "")
+		}
 	}
 	if wtPath == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"ok": false, "error": "无法定位本机工作区或仓库目录，请传入 worktreePath/repoPath 或先绑定本地仓库"})
@@ -393,7 +398,11 @@ func (s *Service) handleLocalTakeoverCandidate(c *gin.Context) {
 	cfg := s.Config()
 	repoPath := cfg.ResolveRepoPath(strings.TrimSpace(in.RepoPath), manifest.RepositoryID, "", manifest.RepoOrigin)
 	if repoPath == "" && manifest.ProjectID != "" {
-		repoPath = cfg.ResolveRepoPath("", manifest.ProjectID, manifest.ProjectID, manifest.RepoOrigin)
+		if manifest.RepositoryID == "" {
+			repoPath = workspaceBindings.resolveProjectDirectory(cfg, manifest.ProjectID)
+		} else {
+			repoPath = cfg.ResolveRepoPath("", manifest.ProjectID, manifest.ProjectID, manifest.RepoOrigin)
+		}
 	}
 	if repoPath == "" && s.Worktrees != nil {
 		for _, wt := range s.Worktrees.List(ctx, nil) {
