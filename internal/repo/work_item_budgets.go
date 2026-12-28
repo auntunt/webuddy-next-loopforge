@@ -1,6 +1,7 @@
 package repo
 
 import (
+	"encoding/json"
 	"errors"
 	"strings"
 	"time"
@@ -10,25 +11,96 @@ import (
 )
 
 type workItemTicketBudgetRow struct {
-	TicketID      string `gorm:"primaryKey;size:128"`
-	TokenLimit    int64
-	CircuitBroken bool
-	PausePending  bool
-	PauseReason   string `gorm:"type:text"`
-	CreatedAt     time.Time
-	UpdatedAt     time.Time
+	TicketID           string `gorm:"primaryKey;size:128"`
+	TokenLimit         int64
+	CircuitBroken      bool
+	PendingPauseRunIDs string `gorm:"type:text"`
+	PauseReason        string `gorm:"type:text"`
+	CreatedAt          time.Time
+	UpdatedAt          time.Time
 }
 
 func (workItemTicketBudgetRow) TableName() string { return "work_item_ticket_budgets" }
 
 type WorkItemTicketBudget struct {
-	TicketID      string
-	TokenLimit    int64
-	CircuitBroken bool
-	PausePending  bool
-	PauseReason   string
-	CreatedAt     time.Time
-	UpdatedAt     time.Time
+	TicketID           string
+	TokenLimit         int64
+	CircuitBroken      bool
+	PendingPauseRunIDs []string
+	PauseReason        string
+	CreatedAt          time.Time
+	UpdatedAt          time.Time
+}
+
+func normalizePendingPauseRunIDs(ids []string) []string {
+	if len(ids) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(ids))
+	seen := make(map[string]struct{}, len(ids))
+	for _, raw := range ids {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func encodePendingPauseRunIDs(ids []string) string {
+	norm := normalizePendingPauseRunIDs(ids)
+	if len(norm) == 0 {
+		return ""
+	}
+	b, err := json.Marshal(norm)
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
+func decodePendingPauseRunIDs(raw string) []string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	var ids []string
+	if err := json.Unmarshal([]byte(raw), &ids); err != nil {
+		return nil
+	}
+	return normalizePendingPauseRunIDs(ids)
+}
+
+func workItemBudgetFromRow(row workItemTicketBudgetRow) WorkItemTicketBudget {
+	return WorkItemTicketBudget{
+		TicketID:           row.TicketID,
+		TokenLimit:         row.TokenLimit,
+		CircuitBroken:      row.CircuitBroken,
+		PendingPauseRunIDs: decodePendingPauseRunIDs(row.PendingPauseRunIDs),
+		PauseReason:        row.PauseReason,
+		CreatedAt:          row.CreatedAt,
+		UpdatedAt:          row.UpdatedAt,
+	}
+}
+
+func workItemBudgetToRow(b WorkItemTicketBudget) workItemTicketBudgetRow {
+	return workItemTicketBudgetRow{
+		TicketID:           b.TicketID,
+		TokenLimit:         b.TokenLimit,
+		CircuitBroken:      b.CircuitBroken,
+		PendingPauseRunIDs: encodePendingPauseRunIDs(b.PendingPauseRunIDs),
+		PauseReason:        b.PauseReason,
+		CreatedAt:          b.CreatedAt,
+		UpdatedAt:          b.UpdatedAt,
+	}
 }
 
 type WorkItemBudgetsRepo struct{ *deps }
@@ -60,7 +132,7 @@ func (r *WorkItemBudgetsRepo) Get(ticketID string, defaultLimit int64) (WorkItem
 	if row.TokenLimit <= 0 {
 		row.TokenLimit = defaultLimit
 	}
-	return WorkItemTicketBudget(row), nil
+	return workItemBudgetFromRow(row), nil
 }
 
 func (r *WorkItemBudgetsRepo) Update(ticketID string, defaultLimit int64, fn func(*WorkItemTicketBudget)) (WorkItemTicketBudget, error) {
@@ -70,7 +142,7 @@ func (r *WorkItemBudgetsRepo) Update(ticketID string, defaultLimit int64, fn fun
 	}
 	err = r.DB.Transaction(func(tx *gorm.DB) error {
 		// Materialize the key before locking so concurrent first updates serialize too.
-		initial := workItemTicketBudgetRow(budget)
+		initial := workItemBudgetToRow(budget)
 		conflict := clause.OnConflict{
 			Columns:   []clause.Column{{Name: "ticket_id"}},
 			DoUpdates: clause.AssignmentColumns([]string{"ticket_id"}),
@@ -82,7 +154,7 @@ func (r *WorkItemBudgetsRepo) Update(ticketID string, defaultLimit int64, fn fun
 		if err := r.locking(tx).First(&row, "ticket_id = ?", budget.TicketID).Error; err != nil {
 			return err
 		}
-		budget = WorkItemTicketBudget(row)
+		budget = workItemBudgetFromRow(row)
 		if budget.TokenLimit <= 0 {
 			budget.TokenLimit = defaultLimit
 		}
@@ -94,11 +166,13 @@ func (r *WorkItemBudgetsRepo) Update(ticketID string, defaultLimit int64, fn fun
 		if row.TokenLimit <= 0 {
 			row.TokenLimit = defaultLimit
 		}
-		row.CircuitBroken, row.PausePending, row.PauseReason = budget.CircuitBroken, budget.PausePending, budget.PauseReason
+		row.CircuitBroken = budget.CircuitBroken
+		row.PendingPauseRunIDs = encodePendingPauseRunIDs(budget.PendingPauseRunIDs)
+		row.PauseReason = budget.PauseReason
 		if err := tx.Save(&row).Error; err != nil {
 			return err
 		}
-		budget = WorkItemTicketBudget(row)
+		budget = workItemBudgetFromRow(row)
 		return nil
 	})
 	if err != nil {

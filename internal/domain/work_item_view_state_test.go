@@ -325,6 +325,39 @@ func TestWorkItemViewLocalExecutionTerminalStatus(t *testing.T) {
 			wantRunning: false, wantLabel: WorkItemLabelReturned, wantTone: WorkItemViewToneUrgent, wantDispAt: base,
 		},
 		{
+			name: "CollabLoops.report failed audit entry stops reporting running",
+			entries: []WorkItemEntry{
+				dispatchR1,
+				{ID: "a-fail", Kind: WorkItemEntryKindAudit, CreatedAt: base.Add(time.Minute), MetaJSON: `{"eventId":"loop:loop-1:report:l1:1","kind":"status","source":"loop","status":"failed","runId":"loop-1","round":1}`},
+			},
+			wantRunning: false, wantLabel: WorkItemLabelReturned, wantTone: WorkItemViewToneUrgent, wantDispAt: base,
+		},
+		{
+			name: "CollabLoops.report env_blocked audit entry stops reporting running",
+			entries: []WorkItemEntry{
+				dispatchR1,
+				{ID: "a-env", Kind: WorkItemEntryKindAudit, CreatedAt: base.Add(time.Minute), MetaJSON: `{"eventId":"loop:loop-1:env:l1:1","kind":"env_blocked","source":"loop","status":"env_blocked","runId":"loop-1","round":1}`},
+			},
+			wantRunning: false, wantLabel: WorkItemLabelReturned, wantTone: WorkItemViewToneUrgent, wantDispAt: base,
+		},
+		{
+			name: "CollabLoops.report question entry stops reporting running while waiting",
+			entries: []WorkItemEntry{
+				dispatchR1,
+				{ID: "q-loop", Kind: WorkItemEntryKindQuestion, Stance: "question", CreatedAt: base.Add(time.Minute), MetaJSON: `{"eventId":"loop:loop-1:report:l1:1","kind":"question","source":"loop","status":"waiting_human","runId":"loop-1","round":1}`},
+			},
+			wantRunning: false, wantLabel: WorkItemLabelNeedsAnswer, wantTone: WorkItemViewToneUrgent, wantDispAt: base,
+		},
+		{
+			name: "answered CollabLoops.report question leaves waiting without falsely reporting running",
+			entries: []WorkItemEntry{
+				dispatchR1,
+				{ID: "q-loop", Kind: WorkItemEntryKindQuestion, Stance: "question", CreatedAt: base.Add(time.Minute), MetaJSON: `{"eventId":"loop:loop-1:report:l1:1","kind":"question","source":"loop","status":"waiting_human","runId":"loop-1","round":1}`},
+				{ID: "q-reply", Kind: WorkItemEntryKindComment, ParentEntryID: "q-loop", CreatedAt: base.Add(2 * time.Minute)},
+			},
+			wantRunning: false, wantLabel: WorkItemLabelDiscussing, wantTone: WorkItemViewToneActive, wantDispAt: base,
+		},
+		{
 			name: "waiting_human local status reports needs answer",
 			entries: []WorkItemEntry{
 				dispatchR1,

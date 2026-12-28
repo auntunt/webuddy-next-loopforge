@@ -501,7 +501,7 @@ func (r *RunsRepo) promoteBucket(key string) ([]string, error) {
 			}
 		}
 		var queued []runRow
-		if err := tx.Select("id", "queue_entered_at", "created_at").Where("quota_bucket = ? AND status = ?", key, "queued").
+		if err := tx.Select("id", "queue_entered_at", "created_at").Where("quota_bucket = ? AND status = ? AND pause_requested = ?", key, "queued", false).
 			Order("queue_entered_at, created_at, id").Find(&queued).Error; err != nil {
 			return err
 		}
@@ -510,8 +510,8 @@ func (r *RunsRepo) promoteBucket(key string) ([]string, error) {
 				break
 			}
 			now := time.Now().UTC()
-			// A concurrent cancel holds the run row; re-check the status here.
-			res := tx.Model(&runRow{}).Where("id = ? AND status = ?", row.ID, "queued").Updates(map[string]any{
+			// A concurrent cancel or pause holds the run row; re-check status and pause_requested here.
+			res := tx.Model(&runRow{}).Where("id = ? AND status = ? AND pause_requested = ?", row.ID, "queued", false).Updates(map[string]any{
 				"status": "running", "admission_state": "held", "revision": gorm.Expr("revision + 1"), "updated_at": now,
 				"started_at":       gorm.Expr("COALESCE(started_at, ?)", now),
 				"cancel_requested": false, "pause_requested": false, "owner_instance_id": "", "lease_until": nil,

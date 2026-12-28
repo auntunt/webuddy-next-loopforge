@@ -2043,9 +2043,33 @@ func (r *RunsRepo) RequestRunCancel(id string) (domain.Run, error) {
 	return r.requestRunControl(id, true, false)
 }
 
-// RequestRunPause flags a running or waiting run for an explicit pause.
+// RequestRunPause flags a running, waiting, or queued run for an explicit pause.
 func (r *RunsRepo) RequestRunPause(id string) (domain.Run, error) {
 	return r.requestRunControl(id, false, true)
+}
+
+// ClearQueuedRunPause releases a paused queued run so queue promotion can admit it again.
+func (r *RunsRepo) ClearQueuedRunPause(id string) (domain.Run, error) {
+	now := time.Now().UTC()
+	res := r.DB.Model(&runRow{}).Where("id = ? AND status = ? AND pause_requested = ?", id, "queued", true).Updates(map[string]any{
+		"pause_requested": false,
+		"revision":        gorm.Expr("revision + 1"),
+		"updated_at":      now,
+	})
+	if res.Error != nil {
+		return domain.Run{}, fmt.Errorf("clear queued run pause: %w", res.Error)
+	}
+	if res.RowsAffected == 0 {
+		if _, ok := takeRun(r.DB, id); !ok {
+			return domain.Run{}, fmt.Errorf("run not found")
+		}
+		return domain.Run{}, fmt.Errorf("run is not paused")
+	}
+	row, ok := takeRun(r.DB, id)
+	if !ok {
+		return domain.Run{}, fmt.Errorf("run not found")
+	}
+	return runFromRow(row), nil
 }
 
 // RunControlRequested reads only the durable pause/cancel bits. The worker
@@ -2099,6 +2123,9 @@ func (r *RunsRepo) SettleRunPauseAtGate(run domain.Run) (bool, error) {
 func (r *RunsRepo) requestRunControl(id string, cancelRequested, pauseRequested bool) (domain.Run, error) {
 	now := time.Now().UTC()
 	allowed := "status IN ('running', 'waiting')"
+	if pauseRequested && !cancelRequested {
+		allowed = "status IN ('running', 'waiting', 'queued')"
+	}
 	res := r.DB.Model(&runRow{}).Where("id = ? AND "+allowed, id).Updates(map[string]any{
 		"cancel_requested": cancelRequested,
 		"pause_requested":  pauseRequested,

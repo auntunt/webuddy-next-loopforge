@@ -117,6 +117,10 @@ func (e *Engine) Pause(runID string) error {
 	if err != nil {
 		return err
 	}
+	if r.Status == "queued" {
+		e.publish(runID)
+		return nil
+	}
 	full, _ := e.repo.RunState(runID)
 	for _, childID := range childRunIDs(full) {
 		if child, ok := e.repo.RunState(childID); ok && child.Status == "running" {
@@ -763,6 +767,13 @@ func (e *Engine) resumePaused(runID, humanContext string, expected ...NodeExpect
 	}
 	if err := checkNodeExpectation(r, expected); err != nil {
 		return err
+	}
+	if r.Status == "queued" && r.PauseRequested {
+		if _, err := e.repo.ClearQueuedRunPause(runID); err != nil {
+			return err
+		}
+		e.publish(runID)
+		return nil
 	}
 	if r.Status != "waiting" || !r.PauseRequested {
 		return fmt.Errorf("run is not paused")

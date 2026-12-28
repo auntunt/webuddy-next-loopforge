@@ -643,18 +643,33 @@ func dedupNonEmptyIDs(ids []string) []string {
 	return uniq
 }
 
+const workItemViewMetaKindsSQL = "kind IN ('handoff', 'audit', 'question')"
+
+func (d *deps) sqlAuditHasLoopStatusMeta() string {
+	if d.isMySQL() {
+		return "JSON_VALID(meta_json) AND JSON_TYPE(meta_json) = 'OBJECT' AND (" +
+			"LOWER(COALESCE(JSON_UNQUOTE(JSON_EXTRACT(meta_json, '$.source')), '')) = 'loop' OR " +
+			"LOWER(COALESCE(JSON_UNQUOTE(JSON_EXTRACT(meta_json, '$.status')), '')) IN ('cancelled', 'canceled', 'failed', 'error', 'env_blocked', 'waiting_human', 'blocked', 'stopped', 'exited', 'done', 'completed') OR " +
+			"LOWER(COALESCE(JSON_UNQUOTE(JSON_EXTRACT(meta_json, '$.kind')), '')) IN ('cancel', 'cancelled', 'canceled', 'failed', 'error', 'env_blocked', 'blocked', 'done', 'completed'))"
+	}
+	return "json_valid(meta_json) AND json_type(meta_json) = 'object' AND (" +
+		"lower(COALESCE(json_extract(meta_json, '$.source'), '')) = 'loop' OR " +
+		"lower(COALESCE(json_extract(meta_json, '$.status'), '')) IN ('cancelled', 'canceled', 'failed', 'error', 'env_blocked', 'waiting_human', 'blocked', 'stopped', 'exited', 'done', 'completed') OR " +
+		"lower(COALESCE(json_extract(meta_json, '$.kind'), '')) IN ('cancel', 'cancelled', 'canceled', 'failed', 'error', 'env_blocked', 'blocked', 'done', 'completed'))"
+}
+
 func (d *deps) sqlHandoffMetaString(field string) string {
 	if d.isMySQL() {
-		return "CASE WHEN kind = 'handoff' AND JSON_VALID(meta_json) AND JSON_TYPE(meta_json) = 'OBJECT' AND JSON_TYPE(JSON_EXTRACT(meta_json, '$." + field + "')) = 'STRING' THEN JSON_UNQUOTE(JSON_EXTRACT(meta_json, '$." + field + "')) ELSE '' END"
+		return "CASE WHEN " + workItemViewMetaKindsSQL + " AND JSON_VALID(meta_json) AND JSON_TYPE(meta_json) = 'OBJECT' AND JSON_TYPE(JSON_EXTRACT(meta_json, '$." + field + "')) = 'STRING' THEN JSON_UNQUOTE(JSON_EXTRACT(meta_json, '$." + field + "')) ELSE '' END"
 	}
-	return "CASE WHEN kind = 'handoff' AND json_valid(meta_json) AND json_type(meta_json) = 'object' AND json_type(meta_json, '$." + field + "') = 'text' THEN json_extract(meta_json, '$." + field + "') ELSE '' END"
+	return "CASE WHEN " + workItemViewMetaKindsSQL + " AND json_valid(meta_json) AND json_type(meta_json) = 'object' AND json_type(meta_json, '$." + field + "') = 'text' THEN json_extract(meta_json, '$." + field + "') ELSE '' END"
 }
 
 func (d *deps) sqlHandoffMetaNumber(field string) string {
 	if d.isMySQL() {
-		return "CASE WHEN kind = 'handoff' AND JSON_VALID(meta_json) AND JSON_TYPE(meta_json) = 'OBJECT' AND JSON_TYPE(JSON_EXTRACT(meta_json, '$." + field + "')) IN ('INTEGER', 'DOUBLE', 'DECIMAL') THEN CAST(JSON_EXTRACT(meta_json, '$." + field + "') AS DOUBLE) ELSE 0 END"
+		return "CASE WHEN " + workItemViewMetaKindsSQL + " AND JSON_VALID(meta_json) AND JSON_TYPE(meta_json) = 'OBJECT' AND JSON_TYPE(JSON_EXTRACT(meta_json, '$." + field + "')) IN ('INTEGER', 'DOUBLE', 'DECIMAL') THEN CAST(JSON_EXTRACT(meta_json, '$." + field + "') AS DOUBLE) ELSE 0 END"
 	}
-	return "CASE WHEN kind = 'handoff' AND json_valid(meta_json) AND json_type(meta_json) = 'object' AND json_type(meta_json, '$." + field + "') IN ('integer', 'real') THEN CAST(json_extract(meta_json, '$." + field + "') AS REAL) ELSE 0 END"
+	return "CASE WHEN " + workItemViewMetaKindsSQL + " AND json_valid(meta_json) AND json_type(meta_json) = 'object' AND json_type(meta_json, '$." + field + "') IN ('integer', 'real') THEN CAST(json_extract(meta_json, '$." + field + "') AS REAL) ELSE 0 END"
 }
 
 func (d *deps) sqlHandoffDispatchFlag() string {
@@ -696,7 +711,9 @@ type workItemViewEntryRow struct {
 }
 
 func compactViewHandoffMetaJSON(row workItemViewEntryRow) string {
-	if row.Kind != domain.WorkItemEntryKindHandoff {
+	switch row.Kind {
+	case domain.WorkItemEntryKindHandoff, domain.WorkItemEntryKindAudit, domain.WorkItemEntryKindQuestion:
+	default:
 		return ""
 	}
 	meta := make(map[string]any)
@@ -775,7 +792,8 @@ func (r *WorkItemsRepo) ListWorkItemViewEntries(workItemIDs []string) (map[strin
 		var rows []workItemViewEntryRow
 		if err := r.DB.Model(&workItemEntryRow{}).
 			Select(selectExpr).
-			Where("work_item_id IN ? AND kind IN ?", uniq[start:end], workItemViewEntryKinds).
+			Where("work_item_id IN ? AND (kind IN ? OR (kind = ? AND "+r.sqlAuditHasLoopStatusMeta()+"))",
+				uniq[start:end], workItemViewEntryKinds, domain.WorkItemEntryKindAudit).
 			Order("created_at ASC, id ASC").
 			Find(&rows).Error; err != nil {
 			return nil, err

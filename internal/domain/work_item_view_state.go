@@ -88,9 +88,10 @@ const (
 )
 
 type handoffInfo struct {
-	class  handoffClass
-	execID string
-	round  int
+	class          handoffClass
+	execID         string
+	round          int
+	isLoopQuestion bool
 }
 
 func isNonDispatchHandoffEventKind(v string) bool {
@@ -184,6 +185,9 @@ func classifyHandoffEntry(entry WorkItemEntry) handoffInfo {
 	kind := strings.ToLower(metaString(meta, "kind"))
 	status := strings.ToLower(metaString(meta, "status"))
 	source := strings.ToLower(metaString(meta, "source"))
+	if kind == "question" && source == "loop" {
+		base.isLoopQuestion = true
+	}
 	if kind == "outcome" || source == "fix_receipt" || status == "review" {
 		base.class = handoffReceipt
 		return base
@@ -274,6 +278,12 @@ func workItemDiscussion(entries []WorkItemEntry) (discussing, unanswered bool, l
 		case WorkItemEntryKindQuestion:
 			discussing = true
 			open[entry.ID] = struct{}{}
+			info := classifyHandoffEntry(*entry)
+			if (info.class == handoffWaiting || info.isLoopQuestion) && handoffMatchesActiveLocalExec(info, lastDispatchRound, lastDispatchExecID) {
+				// The open question itself drives "需要你回答"; mark localExec ended so
+				// IsRunning is false while waiting and does not get stuck waiting after reply.
+				localExec = localExecEnded
+			}
 		case WorkItemEntryKindComment:
 			discussing = true
 			if entry.ParentEntryID != "" {
@@ -282,6 +292,22 @@ func workItemDiscussion(entries []WorkItemEntry) (discussing, unanswered bool, l
 		case WorkItemEntryKindDecision:
 			discussing = true
 			clear(open)
+		case WorkItemEntryKindAudit:
+			info := classifyHandoffEntry(*entry)
+			switch info.class {
+			case handoffTerminalFailed:
+				if handoffMatchesActiveLocalExec(info, lastDispatchRound, lastDispatchExecID) {
+					localExec = localExecFailed
+				}
+			case handoffTerminalStopped:
+				if handoffMatchesActiveLocalExec(info, lastDispatchRound, lastDispatchExecID) {
+					localExec = localExecEnded
+				}
+			case handoffWaiting:
+				if handoffMatchesActiveLocalExec(info, lastDispatchRound, lastDispatchExecID) {
+					localExec = localExecWaiting
+				}
+			}
 		case WorkItemEntryKindHandoff:
 			discussing = true
 			info := classifyHandoffEntry(*entry)

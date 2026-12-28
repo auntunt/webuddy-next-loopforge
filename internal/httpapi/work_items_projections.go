@@ -363,13 +363,19 @@ func buildTicketBudgetProjection(d *deps, scope resolvedTicketScope) ticketBudge
 		}
 	}
 	if tokensUsed >= cfg.TokenLimit && !cfg.CircuitBroken {
+		var toPause []string
+		for _, r := range scope.Runs {
+			if (r.Status == "running" || r.Status == "queued") && !r.PauseRequested && strings.TrimSpace(r.ID) != "" {
+				toPause = append(toPause, r.ID)
+			}
+		}
 		trip := func(c *repo.WorkItemTicketBudget) {
 			// Recheck under the row lock in case another request already tripped or raised the limit.
 			if c.CircuitBroken || tokensUsed < c.TokenLimit {
 				return
 			}
 			c.CircuitBroken = true
-			c.PausePending = true
+			c.PendingPauseRunIDs = toPause
 			c.PauseReason = fmt.Sprintf("单工单 Token 消耗已达到熔断上限（%d / %d）并自动暂停", tokensUsed, c.TokenLimit)
 		}
 		if budgets == nil {
@@ -381,36 +387,44 @@ func buildTicketBudgetProjection(d *deps, scope resolvedTicketScope) ticketBudge
 			cfg = updated
 		}
 	}
-	if cfg.PausePending && d != nil && d.engine != nil {
-		allPaused := true
-		for _, r := range scope.Runs {
-			if (r.Status == "running" || r.Status == "queued") && !r.PauseRequested {
-				if err := d.engine.Pause(r.ID); err == nil {
-					paused = true
-				} else {
-					stillActive := true
-					if d.repo != nil {
-						if cur, ok := d.repo.RunState(r.ID); ok && cur.Status != "running" && cur.Status != "queued" {
-							stillActive = false
-							if cur.PauseRequested || cur.Status == "paused" || cur.Status == "waiting" {
-								paused = true
-							}
-						}
+	if len(cfg.PendingPauseRunIDs) > 0 && d != nil && d.engine != nil {
+		resolved := make(map[string]struct{}, len(cfg.PendingPauseRunIDs))
+		for _, rid := range cfg.PendingPauseRunIDs {
+			if err := d.engine.Pause(rid); err == nil {
+				paused = true
+				resolved[rid] = struct{}{}
+				continue
+			} else if d.repo != nil {
+				if cur, ok := d.repo.RunState(rid); ok {
+					if cur.PauseRequested || cur.Status == "paused" || cur.Status == "waiting" {
+						paused = true
+						resolved[rid] = struct{}{}
+						continue
 					}
-					if stillActive {
-						allPaused = false
-						log.Printf("ticket budget pause failed for run %s: %v", r.ID, err)
+					if cur.Status != "running" && cur.Status != "queued" {
+						resolved[rid] = struct{}{}
+						continue
 					}
 				}
+				log.Printf("ticket budget pause failed for run %s: %v", rid, err)
 			}
 		}
-		if allPaused {
-			cfg.PausePending = false
+		if len(resolved) > 0 {
+			filterRemaining := func(ids []string) []string {
+				var remaining []string
+				for _, id := range ids {
+					if _, done := resolved[id]; !done {
+						remaining = append(remaining, id)
+					}
+				}
+				return remaining
+			}
+			cfg.PendingPauseRunIDs = filterRemaining(cfg.PendingPauseRunIDs)
 			if budgets != nil {
 				if updated, err := budgets.Update(scope.TicketID, defaultTicketTokenLimit, func(c *repo.WorkItemTicketBudget) {
-					c.PausePending = false
+					c.PendingPauseRunIDs = filterRemaining(c.PendingPauseRunIDs)
 				}); err != nil {
-					log.Printf("ticket budget pause-pending clear failed: %v", err)
+					log.Printf("ticket budget pending-pause update failed: %v", err)
 				} else {
 					cfg = updated
 				}

@@ -2,6 +2,7 @@ package repo
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -20,7 +21,7 @@ func TestWorkItemTicketBudget(t *testing.T) {
 		t.Fatal("budget repository not wired")
 	}
 	got, err := budgets.Get(" ticket ", 100)
-	if err != nil || got != (WorkItemTicketBudget{TicketID: "ticket", TokenLimit: 100}) {
+	if err != nil || got.TicketID != "ticket" || got.TokenLimit != 100 || got.CircuitBroken || len(got.PendingPauseRunIDs) != 0 || got.PauseReason != "" {
 		t.Fatalf("default: %+v, %v", got, err)
 	}
 	var count int64
@@ -54,13 +55,14 @@ func TestWorkItemTicketBudget(t *testing.T) {
 		}
 		b.TicketID = "other"
 		b.CircuitBroken = true
+		b.PendingPauseRunIDs = []string{"run-b", "run-a", "run-b", " "}
 		b.PauseReason = "达到上限 🛑"
 	})
 	if err != nil || updated.TicketID != "ticket" || !updated.CreatedAt.Equal(created.CreatedAt) || updated.UpdatedAt.Before(created.UpdatedAt) {
 		t.Fatalf("update: %+v, %v", updated, err)
 	}
 	got, err = budgets.Get("ticket", 500)
-	if err != nil || got.TokenLimit != 250 || !got.CircuitBroken || got.PauseReason != "达到上限 🛑" {
+	if err != nil || got.TokenLimit != 250 || !got.CircuitBroken || !slices.Equal(got.PendingPauseRunIDs, []string{"run-b", "run-a"}) || got.PauseReason != "达到上限 🛑" {
 		t.Fatalf("persisted trip: %+v, %v", got, err)
 	}
 	if other, err := budgets.Get("other", 500); err != nil || other.TokenLimit != 500 || other.CircuitBroken {
@@ -188,6 +190,27 @@ func TestRunStartedAtOnAdmitAndPromote(t *testing.T) {
 	if hdrs[queued.ID].StartedAt.IsZero() {
 		t.Fatalf("expected StartedAt populated when promoted from queued to running")
 	}
+
+	// Paused queued runs must NOT be promoted until ClearQueuedRunPause releases them.
+	pausedQueued := domain.Run{ID: "queued-paused-run", Status: "queued", CreatedAt: time.Now().UTC().Add(-time.Hour)}
+	if err := store.PutRun(pausedQueued); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.DB.Model(&runRow{}).Where("id = ?", pausedQueued.ID).Update("quota_bucket", "project:test-paused").Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RequestRunPause(pausedQueued.ID); err != nil {
+		t.Fatalf("RequestRunPause on queued run failed: %v", err)
+	}
+	if promoted, err := store.PromoteQueuedRuns(); err != nil || len(promoted) != 0 {
+		t.Fatalf("paused queued run must not be promoted, got promoted=%v err=%v", promoted, err)
+	}
+	if _, err := store.ClearQueuedRunPause(pausedQueued.ID); err != nil {
+		t.Fatalf("ClearQueuedRunPause failed: %v", err)
+	}
+	if promoted, err := store.PromoteQueuedRuns(); err != nil || len(promoted) != 1 || promoted[0] != pausedQueued.ID {
+		t.Fatalf("resumed queued run should promote, got promoted=%v err=%v", promoted, err)
+	}
 }
 
 func TestWorkItemViewEntriesProjectionBoundedAndBatched(t *testing.T) {
@@ -209,7 +232,15 @@ func TestWorkItemViewEntriesProjectionBoundedAndBatched(t *testing.T) {
 	receiptMeta := fmt.Sprintf(`{"status":"review","source":"loop","runId":"loop-1","round":1,"files":[{"path":"a.go","evidence":%q}]}`, hugeBlob)
 	cancelMeta := `{"kind":"status","status":"cancelled","runId":"loop-1","round":1}`
 
-	if _, _, err := store.AppendWorkItemEntry(domain.WorkItemEntry{WorkItemID: wi.ID, Kind: domain.WorkItemEntryKindAudit, MetaJSON: dispatchMeta, BodyMarkdown: "audit"}); err != nil {
+	if _, _, err := store.AppendWorkItemEntry(domain.WorkItemEntry{WorkItemID: wi.ID, Kind: domain.WorkItemEntryKindAudit, MetaJSON: `{"items":[{"text":"plain code review audit"}]}`, BodyMarkdown: "plain-audit"}); err != nil {
+		t.Fatal(err)
+	}
+	envBlockedAuditMeta := fmt.Sprintf(`{"eventId":"loop:loop-1:env:l1:1","kind":"env_blocked","runId":"loop-1","round":1,"source":"loop","status":"env_blocked","diagnostic":%q}`, hugeBlob)
+	if _, _, err := store.AppendWorkItemEntry(domain.WorkItemEntry{WorkItemID: wi.ID, Kind: domain.WorkItemEntryKindAudit, MetaJSON: envBlockedAuditMeta, BodyMarkdown: "env-blocked"}); err != nil {
+		t.Fatal(err)
+	}
+	loopQuestionMeta := fmt.Sprintf(`{"eventId":"loop:loop-1:report:l1:2","kind":"question","runId":"loop-1","round":1,"source":"loop","status":"waiting_human","changedFiles":[%q]}`, hugeBlob)
+	if _, _, err := store.AppendWorkItemEntry(domain.WorkItemEntry{WorkItemID: wi.ID, Kind: domain.WorkItemEntryKindQuestion, Stance: "question", MetaJSON: loopQuestionMeta, BodyMarkdown: "need input"}); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := store.AppendWorkItemEntry(domain.WorkItemEntry{WorkItemID: wi.ID, Kind: domain.WorkItemEntryKindComment, MetaJSON: dispatchMeta, BodyMarkdown: "comment"}); err != nil {
@@ -240,20 +271,17 @@ func TestWorkItemViewEntriesProjectionBoundedAndBatched(t *testing.T) {
 		t.Fatalf("ListWorkItemViewEntries failed: %v", err)
 	}
 	entries := projected[wi.ID]
-	if len(entries) != 5 {
-		t.Fatalf("expected 5 non-audit entries, got %d: %+v", len(entries), entries)
+	if len(entries) != 7 {
+		t.Fatalf("expected 7 projected entries (excluding plain audit, keeping loop audit & question), got %d: %+v", len(entries), entries)
 	}
 	for _, e := range entries {
-		if e.Kind == domain.WorkItemEntryKindAudit {
-			t.Fatalf("audit entry should be filtered out by SQL projection")
-		}
-		if e.Kind != domain.WorkItemEntryKindHandoff && e.MetaJSON != "" {
-			t.Fatalf("non-handoff entry %s should have empty MetaJSON, got %q", e.Kind, e.MetaJSON)
+		if e.Kind == domain.WorkItemEntryKindComment && e.MetaJSON != "" {
+			t.Fatalf("comment entry should have empty MetaJSON, got %q", e.MetaJSON)
 		}
 		if len(e.MetaJSON) > 512 {
-			t.Fatalf("handoff MetaJSON was not compacted (len=%d)", len(e.MetaJSON))
+			t.Fatalf("%s MetaJSON was not compacted (len=%d)", e.Kind, len(e.MetaJSON))
 		}
-		if strings.Contains(e.MetaJSON, "hugeDetail") || strings.Contains(e.MetaJSON, "evidence") {
+		if strings.Contains(e.MetaJSON, "hugeDetail") || strings.Contains(e.MetaJSON, "evidence") || strings.Contains(e.MetaJSON, "diagnostic") || strings.Contains(e.MetaJSON, "changedFiles") {
 			t.Fatalf("compact MetaJSON leaked bulky payload fields: %q", e.MetaJSON)
 		}
 	}

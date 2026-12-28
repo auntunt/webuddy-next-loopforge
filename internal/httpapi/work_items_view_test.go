@@ -105,39 +105,54 @@ func TestTicketBudgetProjectionPersistence(t *testing.T) {
 	if again := buildTicketBudgetProjection(d, scope); !again.CircuitBroken || again.PauseReason != got.PauseReason {
 		t.Fatalf("trip not persisted: %+v", again)
 	}
-	// Simulate a crash/transient pause failure where the trip persisted with PausePending=true.
+	// Simulate a crash after trip persistence with both a queued run and a missing/unresolvable run ID pending.
+	queuedRun := domain.Run{ID: "budget-queued-after-crash", Status: "queued", PauseRequested: false, CreatedAt: time.Now().UTC(), Usage: domain.TokenUsage{TotalTokens: 10}}
+	if err := store.PutRun(queuedRun); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := store.WorkItemBudgets.Update(scope.TicketID, defaultTicketTokenLimit, func(b *repo.WorkItemTicketBudget) {
-		b.PausePending = true
+		b.PendingPauseRunIDs = []string{queuedRun.ID, "missing-transient-run"}
 	}); err != nil {
 		t.Fatal(err)
 	}
-	unpausedRun := domain.Run{ID: "budget-unpaused-after-crash", Status: "running", PauseRequested: false, CreatedAt: time.Now().UTC(), Usage: domain.TokenUsage{TotalTokens: 10}}
-	if err := store.PutRun(unpausedRun); err != nil {
-		t.Fatal(err)
-	}
-	retryGot := buildTicketBudgetProjection(d, resolvedTicketScope{TicketID: "ticket", Runs: []domain.Run{unpausedRun}})
+	// Even when scope.Runs is empty (simulating an incomplete RunsRepo.Runs lookup), pending IDs are enforced directly
+	// and unresolved IDs are NOT cleared.
+	retryGot := buildTicketBudgetProjection(d, resolvedTicketScope{TicketID: "ticket", Runs: nil})
 	if !retryGot.CircuitBroken || !retryGot.Paused {
-		t.Fatalf("expected pending pause to be retried and succeed: %+v", retryGot)
+		t.Fatalf("expected queued run pending pause to succeed even with empty scope.Runs: %+v", retryGot)
 	}
-	if afterCrash, ok := store.RunState(unpausedRun.ID); !ok || (!afterCrash.PauseRequested && afterCrash.Status != "paused") {
-		t.Fatalf("expected unpaused run to be paused on retry, got status=%q pauseRequested=%v", afterCrash.Status, afterCrash.PauseRequested)
+	if afterCrash, ok := store.RunState(queuedRun.ID); !ok || !afterCrash.PauseRequested || afterCrash.Status != "queued" {
+		t.Fatalf("expected queued run paused in queue, got status=%q pauseRequested=%v", afterCrash.Status, afterCrash.PauseRequested)
 	}
 	storedBudget, err := store.WorkItemBudgets.Get(scope.TicketID, defaultTicketTokenLimit)
-	if err != nil || storedBudget.PausePending {
-		t.Fatalf("expected PausePending cleared after successful retry, got err=%v budget=%+v", err, storedBudget)
+	if err != nil || len(storedBudget.PendingPauseRunIDs) != 1 || storedBudget.PendingPauseRunIDs[0] != "missing-transient-run" {
+		t.Fatalf("expected resolved queued run removed while unresolved run stays pending, got err=%v budget=%+v", err, storedBudget)
 	}
 
-	// Once PausePending is cleared, resuming a run must NOT be undone by subsequent read-only budget refreshes.
-	resumedRun := domain.Run{ID: "budget-resumed-run", Status: "running", PauseRequested: false, CreatedAt: time.Now().UTC(), Usage: domain.TokenUsage{TotalTokens: 10}}
-	if err := store.PutRun(resumedRun); err != nil {
+	// Resuming the queued run (and having another run still pending) MUST NOT re-pause the resumed run or any newly added run!
+	if err := d.engine.ResumePaused(queuedRun.ID, ""); err != nil {
+		t.Fatalf("ResumePaused on paused queued run failed: %v", err)
+	}
+	newRun := domain.Run{
+		ID:               "budget-new-run-after-resume",
+		Status:           "running",
+		PauseRequested:   false,
+		ExecutionContext: domain.TelemetryContext{ProjectID: "proj-new-run"},
+		CreatedAt:        time.Now().UTC(),
+		Usage:            domain.TokenUsage{TotalTokens: 5},
+	}
+	if err := store.PutRun(newRun); err != nil {
 		t.Fatal(err)
 	}
-	resumedGot := buildTicketBudgetProjection(d, resolvedTicketScope{TicketID: "ticket", Runs: []domain.Run{resumedRun}})
+	resumedGot := buildTicketBudgetProjection(d, resolvedTicketScope{TicketID: "ticket", Runs: []domain.Run{queuedRun, newRun}})
 	if !resumedGot.CircuitBroken || resumedGot.Paused {
-		t.Fatalf("expected persisted breaker to report circuitBroken without re-pausing resumed run: %+v", resumedGot)
+		t.Fatalf("expected persisted breaker without re-pausing resumed/new runs: %+v", resumedGot)
 	}
-	if after, ok := store.RunState(resumedRun.ID); !ok || after.PauseRequested || after.Status != "running" {
-		t.Fatalf("reading budget must not pause already-resumed run, got status=%q pauseRequested=%v", after.Status, after.PauseRequested)
+	if afterQ, ok := store.RunState(queuedRun.ID); !ok || afterQ.PauseRequested {
+		t.Fatalf("reading budget re-paused already-resumed queued run: %+v", afterQ)
+	}
+	if afterNew, ok := store.RunState(newRun.ID); !ok || afterNew.PauseRequested || afterNew.Status != "running" {
+		t.Fatalf("reading budget paused newly added run outside pending set: status=%q pauseRequested=%v", afterNew.Status, afterNew.PauseRequested)
 	}
 }
 
