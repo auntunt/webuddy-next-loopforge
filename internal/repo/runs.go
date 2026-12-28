@@ -43,6 +43,9 @@ func runFromRow(row runRow) domain.Run {
 	_ = json.Unmarshal(row.Snapshot, &run.WorkflowSnapshot)
 	_ = json.Unmarshal(row.ExecutionContext, &run.ExecutionContext)
 	_ = json.Unmarshal(row.UsageJSON, &run.Usage)
+	if row.Started != nil {
+		run.StartedAt = *row.Started
+	}
 	if row.Created != nil {
 		run.CreatedAt = *row.Created
 	}
@@ -82,7 +85,7 @@ func runRowValues(run domain.Run) map[string]any {
 		"workspace_cleaned_at":         timePtr(run.WorkspaceCleanedAt),
 		"workspace_cleanup_not_before": timePtr(run.WorkspaceCleanupNotBefore),
 		"workspace_editor_id":          run.WorkspaceEditorID, "workspace_edit_until": timePtr(run.WorkspaceEditUntil),
-		"created_at": timePtr(run.CreatedAt), "updated_at": timePtr(run.UpdatedAt),
+		"started_at": timePtr(run.StartedAt), "created_at": timePtr(run.CreatedAt), "updated_at": timePtr(run.UpdatedAt),
 	}
 }
 
@@ -321,6 +324,35 @@ func (r *RunsRepo) RunHeader(id string) (domain.Run, error) {
 		return domain.Run{}, nil
 	}
 	return runFromRow(row), err
+}
+
+// RunViewHeaders reads only status and dispatch timestamps for the given run IDs.
+func (r *RunsRepo) RunViewHeaders(ids []string) (map[string]domain.Run, error) {
+	out := make(map[string]domain.Run, len(ids))
+	uniq := make([]string, 0, len(ids))
+	seen := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		uniq = append(uniq, id)
+	}
+	if len(uniq) == 0 {
+		return out, nil
+	}
+	var rows []runRow
+	if err := r.DB.Select("id", "status", "started_at", "created_at").Where("id IN ?", uniq).Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	for _, row := range rows {
+		out[row.ID] = runFromRow(row)
+	}
+	return out, nil
 }
 
 // RunWorkflowProjectID reads the frozen project association without loading
@@ -1043,6 +1075,9 @@ func (r *RunsRepo) writeRunOnce(run domain.Run, lockKey string, expectedRevision
 			if run.WorkspaceCleanupNotBefore.IsZero() && current.CleanupNotBefore != nil {
 				run.WorkspaceCleanupNotBefore = *current.CleanupNotBefore
 			}
+			if run.StartedAt.IsZero() && current.Started != nil {
+				run.StartedAt = *current.Started
+			}
 			if run.IsWorkspace() {
 				keepConversationRunFields(&run, current)
 			}
@@ -1064,6 +1099,9 @@ func (r *RunsRepo) writeRunOnce(run domain.Run, lockKey string, expectedRevision
 		}
 		if err := r.prepareRunAdmission(tx, &run, current, err == nil, lockKey); err != nil {
 			return err
+		}
+		if run.Status == "running" && run.StartedAt.IsZero() {
+			run.StartedAt = time.Now().UTC()
 		}
 		if run.Status == "queued" {
 			if err := tx.Model(&runRow{}).Where("id = ?", run.ID).Updates(map[string]any{"owner_instance_id": "", "lease_until": nil, "cancel_requested": false, "pause_requested": false}).Error; err != nil {
@@ -1092,7 +1130,7 @@ func (r *RunsRepo) writeRunOnce(run domain.Run, lockKey string, expectedRevision
 		if err := upsertColumns(tx, "runs", runRowValues(run), []string{
 			"kind", "workflow_id", "status", "revision", "input", "human_context", "sandbox_id", "repository", "repositories", "snapshot",
 			"execution_context", "usage_json", "tool_calls", "telemetry_sequence",
-			"log_sequence", "workspace_cleaned_at", "updated_at", "admission_state", "queue_entered_at", "quota_project_id", "quota_parent_run_id", "quota_exempt", "quota_bucket",
+			"log_sequence", "workspace_cleaned_at", "started_at", "updated_at", "admission_state", "queue_entered_at", "quota_project_id", "quota_parent_run_id", "quota_exempt", "quota_bucket",
 		}); err != nil {
 			return fmt.Errorf("runs upsert %s: %w", run.ID, err)
 		}

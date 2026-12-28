@@ -513,6 +513,7 @@ func (r *RunsRepo) promoteBucket(key string) ([]string, error) {
 			// A concurrent cancel holds the run row; re-check the status here.
 			res := tx.Model(&runRow{}).Where("id = ? AND status = ?", row.ID, "queued").Updates(map[string]any{
 				"status": "running", "admission_state": "held", "revision": gorm.Expr("revision + 1"), "updated_at": now,
+				"started_at":       gorm.Expr("COALESCE(started_at, ?)", now),
 				"cancel_requested": false, "pause_requested": false, "owner_instance_id": "", "lease_until": nil,
 			})
 			if res.Error != nil {

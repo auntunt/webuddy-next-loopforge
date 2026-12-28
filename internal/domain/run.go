@@ -50,6 +50,7 @@ type Run struct {
 	ArtifactCount     int                 `json:"artifactCount,omitempty"`
 	HumanContext      string              `json:"humanContext,omitempty"`
 	Timing            *RunTiming          `json:"timing,omitempty"`
+	StartedAt         time.Time           `json:"startedAt,omitzero"`
 	CreatedAt         time.Time           `json:"createdAt"`
 	UpdatedAt         time.Time           `json:"updatedAt"`
 	Revision          int                 `json:"revision"`

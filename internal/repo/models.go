@@ -380,6 +380,7 @@ type runRow struct {
 	WorkspaceEditUntil *time.Time `gorm:"column:workspace_edit_until"`
 	WorkspaceCleaned   *time.Time `gorm:"column:workspace_cleaned_at"`
 	CleanupNotBefore   *time.Time `gorm:"column:workspace_cleanup_not_before"`
+	Started            *time.Time `gorm:"column:started_at"`
 	Created            *time.Time `gorm:"column:created_at"`
 	Updated            *time.Time `gorm:"column:updated_at"`
 }
@@ -779,7 +780,7 @@ func allModels() []any {
 		knowledgeSettingsRow{}, knowledgeSubmissionRow{},
 		codeReviewRow{}, codeReviewFeedbackRow{},
 		PlatformGitSSHHost{},
-		workItemRow{}, workItemCandidateRow{}, workItemEntryRow{}, workItemReviewRow{}, workItemSignoffRow{}, workItemConfirmChallengeRow{}, workItemCandidateEvidenceRow{}, workItemSmartEntryRequestRow{}, tasteAtomRow{},
+		workItemRow{}, workItemTicketBudgetRow{}, workItemCandidateRow{}, workItemEntryRow{}, workItemReviewRow{}, workItemSignoffRow{}, workItemConfirmChallengeRow{}, workItemCandidateEvidenceRow{}, workItemSmartEntryRequestRow{}, tasteAtomRow{},
 		cloudCompanionDeviceRow{}, cloudTokenUsageEventRow{}, cloudSharedKeyRow{},
 		projectWorkspaceSpecRow{}, workCheckpointRow{},
 	}

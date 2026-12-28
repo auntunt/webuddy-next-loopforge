@@ -192,6 +192,8 @@ type Store struct {
 	*NotificationsRepo
 	*BotInteractionsRepo
 	*WorkItemsRepo
+	*WorkItemBudgetsRepo
+	WorkItemBudgets *WorkItemBudgetsRepo
 	*TasteRepo
 	*CloudHubRepo
 }
@@ -227,6 +229,8 @@ func newStore(db *gorm.DB) *Store {
 	s.CodeReviewRepo = &CodeReviewRepo{deps: d}
 	s.SSHHostTrustRepo = &SSHHostTrustRepo{deps: d}
 	s.WorkItemsRepo = &WorkItemsRepo{deps: d, projects: s.ProjectsRepo}
+	s.WorkItemBudgetsRepo = &WorkItemBudgetsRepo{deps: d}
+	s.WorkItemBudgets = s.WorkItemBudgetsRepo
 	s.TasteRepo = &TasteRepo{deps: d}
 	s.CloudHubRepo = &CloudHubRepo{deps: d}
 	return s

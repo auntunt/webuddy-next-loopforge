@@ -43,7 +43,7 @@ func firstNonEmptyStr(a, b string) string {
 }
 
 // GetProjectWorkspaceSpec returns the persisted workspace spec for projectID.
-func (r *Store) GetProjectWorkspaceSpec(projectID string) (domain.ProjectWorkspaceSpec, bool, error) {
+func (r *CollabRepo) GetProjectWorkspaceSpec(projectID string) (domain.ProjectWorkspaceSpec, bool, error) {
 	var row projectWorkspaceSpecRow
 	err := r.DB.Where("project_id = ?", strings.TrimSpace(projectID)).First(&row).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -57,7 +57,7 @@ func (r *Store) GetProjectWorkspaceSpec(projectID string) (domain.ProjectWorkspa
 
 // UpdateProjectWorkspaceSpecTx locks the project_workspace_specs row inside a transaction
 // (or creates it if missing) and applies mutate atomically, preventing concurrent lost updates.
-func (r *Store) UpdateProjectWorkspaceSpecTx(projectID string, mutate func(spec *domain.ProjectWorkspaceSpec, found bool) error) (domain.ProjectWorkspaceSpec, string, error) {
+func (r *CollabRepo) UpdateProjectWorkspaceSpecTx(projectID string, mutate func(spec *domain.ProjectWorkspaceSpec, found bool) error) (domain.ProjectWorkspaceSpec, string, error) {
 	pid := strings.TrimSpace(projectID)
 	if pid == "" {
 		return domain.ProjectWorkspaceSpec{}, "", errors.New("projectId is required")
@@ -119,7 +119,7 @@ func (r *Store) UpdateProjectWorkspaceSpecTx(projectID string, mutate func(spec 
 	}
 	return out, prevSnapshotPath, nil
 }
-func (r *Store) UpsertProjectWorkspaceSpec(spec domain.ProjectWorkspaceSpec) (domain.ProjectWorkspaceSpec, error) {
+func (r *CollabRepo) UpsertProjectWorkspaceSpec(spec domain.ProjectWorkspaceSpec) (domain.ProjectWorkspaceSpec, error) {
 	pid := strings.TrimSpace(spec.ProjectID)
 	if pid == "" {
 		return domain.ProjectWorkspaceSpec{}, errors.New("projectId is required")
@@ -235,13 +235,13 @@ func marshalJSONStringSlice(items []string) string {
 }
 
 // CreateWorkCheckpoint persists a new WorkCheckpoint.
-func (r *Store) CreateWorkCheckpoint(cp domain.WorkCheckpoint) (domain.WorkCheckpoint, error) {
+func (r *CollabRepo) CreateWorkCheckpoint(cp domain.WorkCheckpoint) (domain.WorkCheckpoint, error) {
 	return r.CreateWorkCheckpointWithHandoffTx(cp, "", 0, "", nil)
 }
 
 // CreateWorkCheckpointWithHandoffTx atomically persists a WorkCheckpoint together with
 // any linked WorkItem assignee update and handoff timeline entry inside a single DB transaction.
-func (r *Store) CreateWorkCheckpointWithHandoffTx(
+func (r *CollabRepo) CreateWorkCheckpointWithHandoffTx(
 	cp domain.WorkCheckpoint,
 	handoffWorkItemID string,
 	assigneeUserID int64,
@@ -389,7 +389,7 @@ func (r *Store) CreateWorkCheckpointWithHandoffTx(
 }
 
 // GetWorkCheckpoint fetches a single WorkCheckpoint by ID.
-func (r *Store) GetWorkCheckpoint(id string) (domain.WorkCheckpoint, bool, error) {
+func (r *CollabRepo) GetWorkCheckpoint(id string) (domain.WorkCheckpoint, bool, error) {
 	var row workCheckpointRow
 	err := r.DB.Where("id = ?", strings.TrimSpace(id)).First(&row).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -415,7 +415,7 @@ type WorkCheckpointFilter struct {
 }
 
 // ListWorkCheckpoints returns checkpoints newest first.
-func (r *Store) ListWorkCheckpoints(f WorkCheckpointFilter) ([]domain.WorkCheckpoint, error) {
+func (r *CollabRepo) ListWorkCheckpoints(f WorkCheckpointFilter) ([]domain.WorkCheckpoint, error) {
 	q := r.DB.Model(&workCheckpointRow{})
 	if pid := strings.TrimSpace(f.ProjectID); pid != "" {
 		q = q.Where("project_id = ?", pid)
@@ -457,7 +457,7 @@ func (r *Store) ListWorkCheckpoints(f WorkCheckpointFilter) ([]domain.WorkCheckp
 }
 
 // UpdateWorkCheckpointStatus updates a checkpoint status (ready | accepted | superseded).
-func (r *Store) UpdateWorkCheckpointStatus(id, status string) (domain.WorkCheckpoint, error) {
+func (r *CollabRepo) UpdateWorkCheckpointStatus(id, status string) (domain.WorkCheckpoint, error) {
 	st := strings.ToLower(strings.TrimSpace(status))
 	switch st {
 	case "ready", "accepted", "superseded":

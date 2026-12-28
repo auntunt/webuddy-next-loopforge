@@ -87,6 +87,7 @@ func workItemFromRow(row workItemRow) domain.WorkItem {
 }
 
 func workItemToRow(wi domain.WorkItem) workItemRow {
+	wi.ViewState = nil // The JSON payload must not persist a derived view.
 	if wi.ContextVersion <= 0 {
 		wi.ContextVersion = 1
 	}
@@ -610,6 +611,25 @@ func (r *WorkItemsRepo) ListWorkItemEntries(workItemID string) ([]domain.WorkIte
 	return out, nil
 }
 
+// ListWorkItemViewEntries batch-loads only the structured columns needed to derive WorkItemViewState.
+func (r *WorkItemsRepo) ListWorkItemViewEntries(workItemIDs []string) (map[string][]domain.WorkItemEntry, error) {
+	out := make(map[string][]domain.WorkItemEntry, len(workItemIDs))
+	if len(workItemIDs) == 0 {
+		return out, nil
+	}
+	var rows []workItemEntryRow
+	if err := r.DB.Select("id", "work_item_id", "parent_entry_id", "kind", "created_at").
+		Where("work_item_id IN ?", workItemIDs).
+		Order("created_at ASC, id ASC").
+		Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	for _, row := range rows {
+		out[row.WorkItemID] = append(out[row.WorkItemID], workItemEntryFromRow(row))
+	}
+	return out, nil
+}
+
 // CreateCandidate creates an immutable Candidate version atomically under WorkItem lock,
 // superseding the previous active candidate and deduplicating by RunID when non-empty.
 func (r *WorkItemsRepo) CreateCandidate(cand domain.Candidate, setActive bool) (domain.Candidate, domain.WorkItem, bool, error) {
@@ -815,6 +835,25 @@ func (r *WorkItemsRepo) ListCandidates(workItemID string) ([]domain.Candidate, e
 	out := make([]domain.Candidate, 0, len(rows))
 	for _, row := range rows {
 		out = append(out, candidateFromRow(row))
+	}
+	return out, nil
+}
+
+// CandidateWorkItemIDs returns the subset of workItemIDs that have at least one candidate.
+func (r *WorkItemsRepo) CandidateWorkItemIDs(workItemIDs []string) (map[string]bool, error) {
+	out := make(map[string]bool)
+	if len(workItemIDs) == 0 {
+		return out, nil
+	}
+	var ids []string
+	if err := r.DB.Model(&workItemCandidateRow{}).
+		Distinct("work_item_id").
+		Where("work_item_id IN ?", workItemIDs).
+		Pluck("work_item_id", &ids).Error; err != nil {
+		return nil, err
+	}
+	for _, id := range ids {
+		out[id] = true
 	}
 	return out, nil
 }

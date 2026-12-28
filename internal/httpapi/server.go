@@ -515,7 +515,7 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 	g.POST("/api/v1/taste/atoms", api.taste.upsertAtoms)
 	g.POST("/api/v1/taste/distill-from-work-item", api.taste.distillFromWorkItem)
 	g.POST("/api/v1/taste/publish", api.taste.publish)
-	g.GET("/api/v1/events", api.adeEvents)
+	g.GET("/api/v1/events", api.workItems.events)
 	g.POST("/api/v1/workspace-sessions/sync", api.workItems.syncWorkspaceSessions)
 	g.GET("/api/v1/workspace-sessions", api.workItems.listWorkspaceSessions)
 	g.GET("/api/v1/workspace-sessions/:id", api.workItems.getWorkspaceSession)

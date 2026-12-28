@@ -1,0 +1,256 @@
+package domain
+
+import (
+	"slices"
+	"testing"
+	"time"
+)
+
+func TestWorkItemViewStages(t *testing.T) {
+	for _, tc := range []struct {
+		stage, label, tone, actor string
+		running                   bool
+	}{
+		{DeliveryStageNotStarted, "未开始", "draft", "", false},
+		{DeliveryStageRunning, "正在做", "active", "执行中 Agent", true},
+		{DeliveryStageVerifying, "正在做", "active", "执行中 Agent", true},
+		{DeliveryStageAwaitingReview, "待复核", "urgent", "待分配复核人", false},
+		{DeliveryStageAwaitingSignoff, "等你确认", "urgent", "待分配签收人", false},
+		{DeliveryStageReturned, "待修改", "urgent", "待分配执行人", false},
+		{DeliveryStageSignedOff, "已完成", "done", "", false},
+		{DeliveryStageMerged, "已完成", "done", "", false},
+		{DeliveryStageDeployed, "已完成", "done", "", false},
+	} {
+		t.Run(tc.stage, func(t *testing.T) {
+			got := ComputeWorkItemViewState(WorkItemViewStateInput{WorkItem: WorkItem{DeliveryStage: tc.stage, Status: WorkItemStatusActive}})
+			want := WorkItemViewState{Stage: tc.stage, DisplayLabel: tc.label, Tone: tc.tone, NextActor: tc.actor, IsRunning: tc.running}
+			if got != want {
+				t.Fatalf("got %+v, want %+v", got, want)
+			}
+		})
+	}
+}
+
+func TestWorkItemViewStatusFallback(t *testing.T) {
+	for _, tc := range []struct {
+		status WorkItemStatus
+		stage  string
+	}{
+		{WorkItemStatusCompleted, DeliveryStageSignedOff},
+		{WorkItemStatusArchived, DeliveryStageSignedOff},
+		{WorkItemStatusActive, DeliveryStageRunning},
+		{WorkItemStatusAwaitingReview, DeliveryStageAwaitingReview},
+		{WorkItemStatusAwaitingSignoff, DeliveryStageAwaitingSignoff},
+		{WorkItemStatusReturned, DeliveryStageReturned},
+		{WorkItemStatusOpen, DeliveryStageNotStarted},
+		{"other", DeliveryStageNotStarted},
+	} {
+		for _, stage := range []string{"", "invalid"} {
+			got := ComputeWorkItemViewState(WorkItemViewStateInput{WorkItem: WorkItem{Status: tc.status, DeliveryStage: stage}})
+			if got.Stage != tc.stage {
+				t.Errorf("status %s stage %q: got %s, want %s", tc.status, stage, got.Stage, tc.stage)
+			}
+		}
+	}
+}
+
+func TestWorkItemViewDoneOverridesStaleActivity(t *testing.T) {
+	for _, tc := range []struct {
+		status      WorkItemStatus
+		stage, want string
+	}{
+		{WorkItemStatusCompleted, DeliveryStageRunning, DeliveryStageSignedOff},
+		{WorkItemStatusArchived, DeliveryStageReturned, DeliveryStageSignedOff},
+		{WorkItemStatusCompleted, DeliveryStageMerged, DeliveryStageMerged},
+		{WorkItemStatusArchived, DeliveryStageDeployed, DeliveryStageDeployed},
+		{WorkItemStatusOpen, DeliveryStageSignedOff, DeliveryStageSignedOff},
+		{WorkItemStatusActive, DeliveryStageMerged, DeliveryStageMerged},
+		{WorkItemStatusActive, DeliveryStageDeployed, DeliveryStageDeployed},
+	} {
+		got := ComputeWorkItemViewState(WorkItemViewStateInput{
+			WorkItem: WorkItem{Status: tc.status, DeliveryStage: tc.stage, SignerName: "signer"},
+			Runs:     []Run{{Status: "running"}, {Status: "waiting"}},
+			Entries:  []WorkItemEntry{{Kind: WorkItemEntryKindQuestion}},
+		})
+		if got != (WorkItemViewState{Stage: tc.want, DisplayLabel: WorkItemLabelDone, Tone: WorkItemViewToneDone}) {
+			t.Errorf("%s/%s: got %+v", tc.status, tc.stage, got)
+		}
+	}
+}
+
+func TestWorkItemViewQuestions(t *testing.T) {
+	at := time.Unix(1000, 0)
+	q := WorkItemEntry{ID: "b", Kind: WorkItemEntryKindQuestion, CreatedAt: at}
+	other := WorkItemEntry{ID: "c", Kind: WorkItemEntryKindQuestion, CreatedAt: at}
+	reply := WorkItemEntry{ID: "d", Kind: WorkItemEntryKindComment, ParentEntryID: q.ID, CreatedAt: at}
+	for _, tc := range []struct {
+		name    string
+		entries []WorkItemEntry
+		open    bool
+	}{
+		{"pending", []WorkItemEntry{q}, true},
+		{"matching reply sorted by id", []WorkItemEntry{reply, q}, false},
+		{"only one resolved", []WorkItemEntry{reply, other, q}, true},
+		{"both resolved", []WorkItemEntry{reply, other, q, {ID: "e", Kind: WorkItemEntryKindComment, ParentEntryID: other.ID, CreatedAt: at}}, false},
+		{"unrelated", []WorkItemEntry{q, {Kind: WorkItemEntryKindComment, ParentEntryID: "other", CreatedAt: at.Add(time.Hour)}}, true},
+		{"unthreaded", []WorkItemEntry{q, {Kind: WorkItemEntryKindComment, CreatedAt: at.Add(time.Hour)}}, true},
+		{"earlier decision", []WorkItemEntry{q, {ID: "z", Kind: WorkItemEntryKindDecision, CreatedAt: at.Add(-time.Hour)}}, true},
+		{"earlier reply", []WorkItemEntry{q, {ID: "a", Kind: WorkItemEntryKindComment, ParentEntryID: q.ID, CreatedAt: at}}, true},
+		{"audit", []WorkItemEntry{q, {Kind: WorkItemEntryKindAudit, CreatedAt: at.Add(time.Hour)}}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := slices.Clone(tc.entries)
+			got := ComputeWorkItemViewState(WorkItemViewStateInput{Entries: tc.entries})
+			label, tone := "讨论中", "active"
+			if tc.open {
+				label, tone = "需要你回答", "urgent"
+			}
+			if got.DisplayLabel != label || got.Tone != tone || !slices.Equal(before, tc.entries) {
+				t.Fatalf("got %+v, want %s/%s and unchanged timeline", got, label, tone)
+			}
+		})
+	}
+	for _, kind := range []string{WorkItemEntryKindDecision, WorkItemEntryKindCandidate, WorkItemEntryKindHandoff, WorkItemEntryKindReview, WorkItemEntryKindSignoff} {
+		got := ComputeWorkItemViewState(WorkItemViewStateInput{Entries: []WorkItemEntry{
+			{ID: "a", Kind: kind, CreatedAt: at.Add(time.Second)}, q, other,
+		}})
+		if got.DisplayLabel != WorkItemLabelDiscussing {
+			t.Errorf("%s did not resolve both questions: %+v", kind, got)
+		}
+	}
+}
+
+func TestWorkItemViewRuns(t *testing.T) {
+	for _, tc := range []struct {
+		status, label string
+		active        bool
+	}{
+		{" RUNNING ", "正在做", true}, {"Queued", "正在做", true},
+		{"paused", "未开始", false}, {"succeeded", "未开始", false}, {"failed", "未开始", false},
+		{"waiting", "需要你回答", false}, {" WAITING_INPUT ", "需要你回答", false},
+	} {
+		got := ComputeWorkItemViewState(WorkItemViewStateInput{Runs: []Run{{Status: tc.status}}})
+		stage := DeliveryStageNotStarted
+		if tc.active {
+			stage = DeliveryStageRunning
+		}
+		if got.Stage != stage || got.DisplayLabel != tc.label || got.IsRunning != tc.active {
+			t.Errorf("%q: got %+v", tc.status, got)
+		}
+	}
+	for _, stage := range []string{DeliveryStageAwaitingReview, DeliveryStageAwaitingSignoff, DeliveryStageReturned} {
+		in := WorkItemViewStateInput{WorkItem: WorkItem{DeliveryStage: stage}, Runs: []Run{{Status: "queued"}, {Status: "failed"}}}
+		if got := ComputeWorkItemViewState(in); got.DisplayLabel != WorkItemLabelRunning || got.Stage != stage || !got.IsRunning {
+			t.Errorf("%s: got %+v", stage, got)
+		}
+		in.Runs = append(in.Runs, Run{Status: "waiting"})
+		if got := ComputeWorkItemViewState(in); got.DisplayLabel != WorkItemLabelNeedsAnswer || !got.IsRunning {
+			t.Errorf("waiting takes precedence: %+v", got)
+		}
+	}
+}
+
+func TestWorkItemViewDispatchTime(t *testing.T) {
+	base := time.Date(2026, 12, 27, 12, 0, 0, 0, time.FixedZone("UTC+8", 8*3600))
+	later, latest := base.Add(time.Hour), base.Add(2*time.Hour)
+	handoffs := []WorkItemEntry{{Kind: WorkItemEntryKindHandoff, CreatedAt: latest}, {Kind: WorkItemEntryKindHandoff, CreatedAt: later}}
+	for _, tc := range []struct {
+		name    string
+		runs    []Run
+		entries []WorkItemEntry
+		want    time.Time
+	}{
+		{"started before created", []Run{{StartedAt: base, CreatedAt: later}}, handoffs, base},
+		{"latest start", []Run{{StartedAt: later}, {StartedAt: base}}, handoffs, later},
+		{"created fallback per run", []Run{{StartedAt: base}, {CreatedAt: later}}, handoffs, later},
+		{"handoff only", []Run{{}}, handoffs, latest},
+		{"zero handoff", nil, []WorkItemEntry{{Kind: WorkItemEntryKindHandoff}, {Kind: WorkItemEntryKindComment, CreatedAt: latest}}, time.Time{}},
+		{"empty", nil, nil, time.Time{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := WorkItemViewStateInput{Runs: tc.runs, Entries: tc.entries}
+			got := ComputeWorkItemViewState(in).LastDispatchedAt
+			if tc.want.IsZero() {
+				if got != nil {
+					t.Fatalf("unexpected dispatch: %v", got)
+				}
+				return
+			}
+			if got == nil || !got.Equal(tc.want) || got.Location() != time.UTC || got == ComputeWorkItemViewState(in).LastDispatchedAt {
+				t.Fatalf("got %v, want fresh UTC copy of %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestWorkItemViewNextActor(t *testing.T) {
+	roles := WorkItem{AssigneeName: " builder ", ReviewerName: "reviewer", SignerName: "signer", CreatedBy: "creator"}
+	for _, tc := range []struct {
+		wi                        WorkItem
+		stage, kind, label, actor string
+	}{
+		{roles, "", "", "未开始", "builder"},
+		{WorkItem{CreatedBy: "creator"}, "", "", "未开始", "creator"},
+		{roles, "", "question", "需要你回答", "signer"},
+		{WorkItem{SignerName: " ", ReviewerName: "reviewer", CreatedBy: "creator"}, "", "question", "需要你回答", "reviewer"},
+		{WorkItem{AssigneeName: "builder", CreatedBy: "creator"}, "", "question", "需要你回答", "creator"},
+		{WorkItem{AssigneeName: "builder"}, "", "question", "需要你回答", "builder"},
+		{roles, "awaiting_review", "", "待复核", "reviewer"},
+		{roles, "awaiting_signoff", "", "等你确认", "signer"},
+		{WorkItem{ReviewerName: "reviewer"}, "awaiting_signoff", "", "等你确认", "reviewer"},
+		{roles, "returned", "", "待修改", "builder"},
+		{WorkItem{CreatedBy: "creator"}, "returned", "", "待修改", "creator"},
+		{roles, "running", "", "正在做", "builder"},
+		{roles, "", "comment", "讨论中", "builder"},
+		{WorkItem{ReviewerName: "reviewer", CreatedBy: "creator"}, "", "decision", "讨论中", "reviewer"},
+		{WorkItem{CreatedBy: "creator"}, "", "handoff", "讨论中", "creator"},
+	} {
+		tc.wi.DeliveryStage = tc.stage
+		got := ComputeWorkItemViewState(WorkItemViewStateInput{WorkItem: tc.wi, Entries: []WorkItemEntry{{Kind: tc.kind}}})
+		if got.NextActor != tc.actor || got.DisplayLabel != tc.label {
+			t.Errorf("%s/%s: got %+v, want %s/%s", tc.stage, tc.kind, got, tc.label, tc.actor)
+		}
+	}
+	if got := ComputeWorkItemViewState(WorkItemViewStateInput{Candidates: []Candidate{{}}}); got.DisplayLabel != WorkItemLabelDiscussing || got.Tone != WorkItemViewToneActive {
+		t.Errorf("candidate alone: %+v", got)
+	}
+}
+
+func TestWorkItemViewIgnoresProse(t *testing.T) {
+	for _, text := range []string{"执行项目：...", "已完成", "待复核", "需要你回答"} {
+		for _, kind := range []string{"", WorkItemEntryKindAudit, WorkItemEntryKindComment, WorkItemEntryKindQuestion} {
+			in := WorkItemViewStateInput{WorkItem: WorkItem{AssigneeName: "builder", SignerName: "signer"}, Entries: []WorkItemEntry{{Kind: kind}}}
+			want := ComputeWorkItemViewState(in)
+			in.WorkItem.Title, in.WorkItem.IntentMarkdown, in.Entries[0].BodyMarkdown = text, text, text
+			if got := ComputeWorkItemViewState(in); got != want {
+				t.Errorf("%q/%q changed %+v to %+v", text, kind, want, got)
+			}
+		}
+	}
+}
+
+func TestWorkItemViewInactiveRunDoesNotReportRunning(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		stage     string
+		runStatus string
+		wantLabel string
+		wantTone  string
+	}{
+		{"running+failed", DeliveryStageRunning, "failed", WorkItemLabelReturned, WorkItemViewToneUrgent},
+		{"running+cancelled", DeliveryStageRunning, "cancelled", WorkItemLabelReturned, WorkItemViewToneUrgent},
+		{"verifying+failed", DeliveryStageVerifying, "failed", WorkItemLabelReturned, WorkItemViewToneUrgent},
+		{"running+paused", DeliveryStageRunning, "paused", WorkItemLabelDiscussing, WorkItemViewToneActive},
+		{"verifying+succeeded", DeliveryStageVerifying, "succeeded", WorkItemLabelDiscussing, WorkItemViewToneActive},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ComputeWorkItemViewState(WorkItemViewStateInput{
+				WorkItem: WorkItem{DeliveryStage: tc.stage, AssigneeName: "builder"},
+				Runs:     []Run{{Status: tc.runStatus}},
+			})
+			if got.IsRunning || got.DisplayLabel != tc.wantLabel || got.Tone != tc.wantTone {
+				t.Fatalf("got %+v, want isRunning=false label=%s tone=%s", got, tc.wantLabel, tc.wantTone)
+			}
+		})
+	}
+}

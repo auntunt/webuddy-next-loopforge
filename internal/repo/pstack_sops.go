@@ -266,17 +266,17 @@ func isCodeBuddyOnlyModel(model string) bool {
 // EnsurePstackSOPsAndCodexDefaults seeds the 4 modular pstack built-in SOPs and
 // switches legacy default "codebuddy" executors on built-in generic templates and
 // project agents over to "codex".
-func (s *Store) EnsurePstackSOPsAndCodexDefaults() {
-	if s == nil {
+func (r *CatalogRepo) EnsurePstackSOPsAndCodexDefaults() {
+	if r == nil {
 		return
 	}
 	// 1. Seed the 4 built-in pstack SOPs + 6 high-star engineering skill SOPs if not yet stored,
 	//    and upgrade existing core templates to carry their embedded pstack Skill bundles (scripts + references + playbooks).
 	allBuiltins := append(pstackBuiltinTemplates(), skillBuiltinTemplates()...)
 	for _, tpl := range allBuiltins {
-		existing, exists := s.GenericTemplateByWorkflow(tpl.Workflow.ID)
+		existing, exists := r.GenericTemplateByWorkflow(tpl.Workflow.ID)
 		if !exists {
-			if err := s.PutGenericTemplate(tpl); err != nil {
+			if err := r.PutGenericTemplate(tpl); err != nil {
 				log.Printf("webuddy: seed builtin SOP %s failed: %v", tpl.Workflow.ID, err)
 			}
 			continue
@@ -292,7 +292,7 @@ func (s *Store) EnsurePstackSOPsAndCodexDefaults() {
 					existing.Agents[i].Skills = append([]string(nil), skillIDs...)
 				}
 			}
-			if err := s.PutGenericTemplate(existing); err != nil {
+			if err := r.PutGenericTemplate(existing); err != nil {
 				log.Printf("webuddy: upgrade builtin SOP %s with skill bundles failed: %v", tpl.Workflow.ID, err)
 			}
 		}
@@ -300,7 +300,7 @@ func (s *Store) EnsurePstackSOPsAndCodexDefaults() {
 
 	// 2. Migrate existing generic_templates agents from default codebuddy -> codex
 	var rows []genericTemplateRow
-	if err := s.DB.Find(&rows).Error; err == nil {
+	if err := r.DB.Find(&rows).Error; err == nil {
 		for _, row := range rows {
 			tpl, err := decodeGenericTemplate(row.Payload)
 			if err != nil {
@@ -328,40 +328,40 @@ func (s *Store) EnsurePstackSOPsAndCodexDefaults() {
 				changed = true
 			}
 			if changed {
-				_ = s.PutGenericTemplate(tpl)
+				_ = r.PutGenericTemplate(tpl)
 			}
 		}
 	}
 
 	// 2b. Backfill missing RejectTo/MaxReworks on generic templates & project-cloned workflows
-	for _, tpl := range s.GenericTemplates() {
+	for _, tpl := range r.GenericTemplates() {
 		if applyDefaultReworkTargets(&tpl.Workflow) {
-			_ = s.PutGenericTemplate(tpl)
+			_ = r.PutGenericTemplate(tpl)
 		}
 	}
-	for _, wf := range s.Workflows() {
+	for _, wf := range r.Workflows() {
 		if applyDefaultReworkTargets(&wf) {
-			_ = s.PutWorkflow(wf)
+			_ = r.PutWorkflow(wf)
 		}
 	}
 
 	// 3. Migrate project-level agents whose executorId is "" or "codebuddy" -> "codex"
-	for _, ag := range s.Agents() {
+	for _, ag := range r.Agents() {
 		execID := strings.TrimSpace(ag.ExecutorID)
 		if execID == "" || execID == "codebuddy" {
 			ag.ExecutorID = "codex"
 			if isCodeBuddyOnlyModel(ag.Model) {
 				ag.Model = ""
 			}
-			_ = s.PutAgent(ag)
+			_ = r.PutAgent(ag)
 		}
 	}
 
 	// 4. Ensure at least one shared lightweight native sandbox exists for
 	//    personal conversations so non-admin users can open a writable workspace
 	//    out of the box even on hosts without a generic-docker Dockerfile.
-	if len(s.ConversationSandboxes("")) == 0 {
-		_ = s.PutSandbox(domain.SandboxProfile{
+	if len(r.ConversationSandboxes("")) == 0 {
+		_ = r.PutSandbox(domain.SandboxProfile{
 			ID:     "generic-native-workspace",
 			Name:   "通用轻量工作区（Native）",
 			Driver: domain.SandboxDriverNative,

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"agentflow/internal/application"
 	"agentflow/internal/auth"
 	"agentflow/internal/domain"
 	"agentflow/internal/repo"
@@ -865,6 +866,7 @@ func (h *workItemsHandlers) deliverySheet(c *gin.Context) {
 		defaultCandidatePreviewMgr.mu.Unlock()
 	}
 
+	application.PopulateWorkItemViewState(&wi, cands, entries, h.viewRuns(wi))
 	sheet := domain.WorkItemDeliverySheet{
 		WorkItem:            wi,
 		CurrentCandidate:    curCand,

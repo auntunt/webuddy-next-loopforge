@@ -111,6 +111,8 @@ type WorkItem struct {
 	DeliveryStage      string         `json:"deliveryStage"` // not_started | running | verifying | awaiting_review | awaiting_signoff | returned | signed_off | merged | deployed
 	BacklogOrder       int            `json:"backlogOrder,omitempty"`
 
+	ViewState *WorkItemViewState `json:"viewState,omitempty" gorm:"-"`
+
 	// Git & Execution Binding
 	BaseBranch         string `json:"baseBranch,omitempty"`
 	HeadCommitSHA      string `json:"headCommitSha,omitempty"`
