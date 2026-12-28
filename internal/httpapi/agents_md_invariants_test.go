@@ -4,6 +4,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"go/types"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -94,6 +95,84 @@ func TestAgentsMDFrozenDefaultStoreVars(t *testing.T) {
 					}
 				}
 			}
+		}
+	})
+}
+
+// Each allowance covers one existing call site, including its destination.
+// Adding another write in an allowed function must still fail this test.
+func TestAgentsMDNoNewJSONStateStores(t *testing.T) {
+	allowed := map[string][]string{
+		// CLI invocation files, provider guards, and per-workspace CLI resume metadata.
+		"agent_tool_native.go:writeAgentToolFiles":                        {"files.MCPConfig", "files.Settings"},
+		"assistant.go:runAssistantCLI":                                    {"config"},
+		"assistant_engine_agentcli.go:prepareAssistantAgentCLIInvocation": {"systemFile"},
+		"assistant_engine_agentcli.go:writeAgentCLISession":               {"agentCLISessionsPath(root)"},
+		"assistant_engine_cli.go:prepareAssistantClaudeInvocation":        {"mcpPath", "settingsPath"},
+		"assistant_engine_cli.go:writeCodexThread":                        {"codexThreadsPath(root)"},
+		"assistant_engine_codex.go:prepareAssistantCodexInvocation":       {"guard"},
+		"assistant_engines.go:writeAssistantEngineState":                  {`filepath.Join(root, "engine.json")`},
+		"assistant_process.go:stageConversationToolFiles":                 {"target"},
+		"assistant_provider.go:prepareAlternateAssistantCommand":          {"guard", `filepath.Join(dir, ".codex", "config.toml")`},
+		"assistant_subagents.go:writeConversationAssets":                  {`filepath.Join(agents, name + ".md")`},
+		"assistant_workspace_mode.go:workspaceRepositoryPrompt":           {"path"},
+
+		// Attachments, their metadata and cleanup markers.
+		"assistant_attachment_sweep.go:queueConversationAttachments":         {"name"},
+		"assistant_conversation_attachments.go:writeConversationAttachments": {"target"},
+		"assistant_fork.go:copyForkAttachment":                               {`filepath.Join(dir, record.ID + ".bin")`, `filepath.Join(dir, record.ID + ".json")`},
+		"assistant_workbench.go:saveWorkbenchImage":                          {`filepath.Join(dir, id + ".bin")`, `filepath.Join(dir, id + ".json")`},
+		"assistant_workbench.go:uploadAttachment":                            {`filepath.Join(dir, id + ".bin")`, `filepath.Join(dir, id + ".json")`},
+
+		// Binary archives, screenshots, git inputs and preview markers.
+		"foolproof_collab.go:upsertProjectWorkspaceSpec":              {"tmpPath"},
+		"foolproof_collab.go:createCheckpoint":                        {"archPath"},
+		"work_items.go:createCandidate":                               {"archPath"},
+		"work_items.go:ensureCandidateForSettledRun":                  {"archPath"},
+		"webuddy_autotest_cdp.go:capturePNG":                          {"destPath"},
+		"webuddy_github_pr.go:createGitHubPRFromRunPatchForRepo":      {"patchFile"},
+		"webuddy_governance.go:ensureLocalGitRepo":                    {"excludePath"},
+		"webuddy_preview.go:startIsolatedNodeOrStaticProcessWithTier": {"attemptPath", "markerPath"},
+
+		// Only the unmigrated onboarding caller may use this legacy helper.
+		"webuddy_governance.go:writeAtomicJSON": {"tmp"},
+		"collab_onboarding.go:saveLocked":       {"writeAtomicJSON(s.path)"},
+	}
+	visitAgentsMDSource(t, ".", func(fset *token.FileSet, file *ast.File) {
+		osName := "os"
+		for _, imp := range file.Imports {
+			if imp.Path.Value == `"os"` && imp.Name != nil {
+				osName = imp.Name.Name
+			}
+		}
+		for _, decl := range file.Decls {
+			fn := ""
+			if d, ok := decl.(*ast.FuncDecl); ok {
+				fn = d.Name.Name
+			}
+			ast.Inspect(decl, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok || len(call.Args) == 0 {
+					return true
+				}
+				name := types.ExprString(ast.Unparen(call.Fun))
+				target := types.ExprString(call.Args[0])
+				switch {
+				case name == "writeAtomicJSON":
+					target = "writeAtomicJSON(" + target + ")"
+				case name == osName+".WriteFile" || (osName == "." && name == "WriteFile"):
+				default:
+					return true
+				}
+				pos := fset.Position(call.Pos())
+				key := filepath.Base(pos.Filename) + ":" + fn
+				if i := slices.Index(allowed[key], target); i >= 0 {
+					allowed[key] = slices.Delete(allowed[key], i, i+1)
+				} else {
+					t.Errorf("%s: unexpected %s targeting %s, persist platform state through repo.PlatformStateRepo", pos, name, target)
+				}
+				return true
+			})
 		}
 	})
 }

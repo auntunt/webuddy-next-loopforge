@@ -170,13 +170,13 @@ func (s *sharedKBStore) ensureLoadedWithError() error {
 	if s.loaded {
 		return nil
 	}
-	raw, err := os.ReadFile(s.path)
+	raw, found, err := loadADEPlatformStateJSON("shared_kb", s.path)
 	if err != nil {
-		if os.IsNotExist(err) {
-			s.loaded = true
-			return nil
-		}
 		return fmt.Errorf("read shared kb store %s: %w", s.path, err)
+	}
+	if !found {
+		s.loaded = true
+		return nil
 	}
 	if len(strings.TrimSpace(string(raw))) == 0 {
 		return fmt.Errorf("parse shared kb store %s: empty or truncated file", s.path)
@@ -195,7 +195,7 @@ func (s *sharedKBStore) ensureLoaded() {
 }
 
 func (s *sharedKBStore) saveLocked() error {
-	return writeAtomicJSON(s.path, s.items)
+	return saveADEPlatformStateJSON("shared_kb", s.items)
 }
 
 func (s *sharedKBStore) list(tenantID, q, sourceType string) []SharedKnowledgeItem {

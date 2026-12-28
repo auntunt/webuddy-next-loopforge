@@ -1,0 +1,479 @@
+package httpapi
+
+import (
+	"bytes"
+	"encoding/json"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"agentflow/internal/domain"
+	"agentflow/internal/repo"
+)
+
+func isolateADEStores(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	t.Setenv("WEBUDDY_DATA_DIR", dir)
+	t.Setenv("AGENTFLOW_MCP_V2_STORE", filepath.Join(dir, "mcp_v2.json"))
+	t.Setenv("AGENTFLOW_AUTOTEST_DIR", filepath.Join(dir, "autotest"))
+
+	tenant, gov, ram, mcp := defaultTenantStore, defaultGovStore, defaultGovernanceStore, defaultMCPv2Store
+	heal, takeover, auto, kb := defaultSelfHealStore, defaultTakeoverStore, defaultAutoTestStore, defaultSharedKBStore
+	t.Cleanup(func() {
+		BindADEPlatformStateRepo(nil)
+		defaultTenantStore, defaultGovStore, defaultGovernanceStore, defaultMCPv2Store = tenant, gov, ram, mcp
+		defaultSelfHealStore, defaultTakeoverStore, defaultAutoTestStore, defaultSharedKBStore = heal, takeover, auto, kb
+	})
+	defaultTenantStore = &tenantStore{}
+	defaultGovStore = &governanceStore{}
+	defaultGovernanceStore = &ramGovernanceStore{path: filepath.Join(dir, "webuddy-governance.json")}
+	defaultMCPv2Store = &sharedContextStore{}
+	defaultSelfHealStore = &selfHealStore{path: filepath.Join(dir, "selfheal-incidents.json")}
+	defaultTakeoverStore = &takeoverSnapshotStore{baseDir: filepath.Join(dir, "takeover")}
+	defaultAutoTestStore = &autoTestStore{}
+	defaultSharedKBStore = &sharedKBStore{}
+	resetFileBackedStoresForTest(dir)
+	return dir
+}
+
+func openADEStore(t *testing.T, path string) *repo.Store {
+	t.Helper()
+	db, err := repo.OpenTestFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(db.Close)
+	return db
+}
+
+func assertNoADEJSON(t *testing.T, dir string) {
+	t.Helper()
+	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !d.IsDir() && filepath.Ext(path) == ".json" {
+			t.Errorf("unexpected JSON write: %s", path)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func checkADEError(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+type adeStoreRecords struct {
+	Tenant   string
+	Policy   PlatformPolicy
+	User     UserRBACRecord
+	Share    ResourceShare
+	Context  sharedContextEntry
+	Token    tokenScopePolicy
+	Incident SelfHealIncident
+	Snapshot storedTakeoverSnapshot
+	Case     AutoTestCase
+	Item     SharedKnowledgeItem
+}
+
+func adeRecords() adeStoreRecords {
+	now := time.Now().UTC()
+	return adeStoreRecords{
+		Tenant:   "team",
+		Policy:   PlatformPolicy{DefaultUserRole: "viewer", UpdatedBy: "owner"},
+		User:     UserRBACRecord{Role: "member", Disabled: true, Note: "rbac"},
+		Share:    ResourceShare{ID: "share", SourceTenantID: "team", TargetTenantIDs: []string{"other"}},
+		Context:  sharedContextEntry{ProjectID: "project", Key: "key", Content: "context"},
+		Token:    tokenScopePolicy{ProjectIDs: []string{"project"}, Scopes: []string{"context:read"}},
+		Incident: SelfHealIncident{ID: "incident", Symptom: "branch mismatch"},
+		Snapshot: storedTakeoverSnapshot{
+			Manifest: domain.CandidateFreezeManifest{TopicID: "topic", CandidateID: "candidate", ChangedFiles: []string{"main.go"}},
+			PRStatus: &domain.CandidatePRDeliveryStatus{PRNumber: 17}, LastVerifiedAt: &now,
+			SnapshotArchivePath: "snapshot.tar.gz", GitBundlePath: "repo.bundle", BaselinePatchPath: "base.patch",
+		},
+		Case: AutoTestCase{ID: "case", Title: "checkout", UpdatedAt: now},
+		Item: SharedKnowledgeItem{ID: "item", TenantID: "team", Content: "知识库 📚"},
+	}
+}
+
+func writeADERecords(t *testing.T) adeStoreRecords {
+	t.Helper()
+	r := adeRecords()
+	checkADEError(t, defaultTenantStore.bindProjectTenant("project", r.Tenant))
+	checkADEError(t, defaultGovStore.savePolicy(r.Policy))
+	checkADEError(t, defaultGovStore.setUserRecord(42, r.User))
+	g := defaultGovernanceStore
+	g.mu.Lock()
+	g.ensureLoadedLocked()
+	g.snap.Shares = append(g.snap.Shares, r.Share)
+	err := g.saveLocked()
+	g.mu.Unlock()
+	checkADEError(t, err)
+
+	r.Context, err = defaultMCPv2Store.saveContext("project", "key", r.Context.Content, []string{"tag"}, 0, "owner", "cli")
+	checkADEError(t, err)
+	_, err = defaultMCPv2Store.setTokenPolicy("token", r.Token.ProjectIDs, r.Token.Scopes)
+	checkADEError(t, err)
+	r.Incident = defaultSelfHealStore.Record(r.Incident)
+	checkADEError(t, defaultTakeoverStore.put(&r.Snapshot))
+	checkADEError(t, defaultAutoTestStore.putCase(r.Case))
+	r.Item, err = defaultSharedKBStore.upsert(r.Item)
+	checkADEError(t, err)
+	return r
+}
+
+func assertADERecords(t *testing.T, want adeStoreRecords) {
+	t.Helper()
+	if _, ok := defaultTenantStore.getTenant(DefaultTenantID); !ok {
+		t.Error("missing default tenant")
+	}
+	user, _ := defaultGovStore.getUserRecord(42)
+	shares, _ := defaultGovernanceStore.listSharesForTenant("team")
+	entries, _ := defaultMCPv2Store.getContext("project", "key", "")
+	incidents := defaultSelfHealStore.List()
+	snap, _ := defaultTakeoverStore.get("topic", "candidate")
+	tc, _ := defaultAutoTestStore.getCase("case")
+	item, _ := defaultSharedKBStore.get("team", "item")
+	for _, c := range []struct {
+		name      string
+		got, want any
+	}{
+		{"tenants", defaultTenantStore.projectTenant("project"), want.Tenant},
+		{"platform_policy", defaultGovStore.getPolicy(), want.Policy},
+		{"user_rbac", user, want.User},
+		{"ram_governance", shares, []ResourceShare{want.Share}},
+		{"mcp_v2 entries", entries, []sharedContextEntry{want.Context}},
+		{"mcp_v2 policies", defaultMCPv2Store.getTokenPolicy("token"), want.Token},
+		{"selfheal_incidents", incidents, []SelfHealIncident{want.Incident}},
+		{"takeover", snap, &want.Snapshot},
+		{"autotest", tc, want.Case},
+		{"shared_kb", item, want.Item},
+	} {
+		if !reflect.DeepEqual(c.got, c.want) {
+			t.Errorf("%s: got %+v, want %+v", c.name, c.got, c.want)
+		}
+	}
+}
+
+func TestADEPlatformStoresPersistAcrossRestartWithoutJSONWrites(t *testing.T) {
+	dir := isolateADEStores(t)
+	path := filepath.Join(t.TempDir(), "platform.db")
+	db := openADEStore(t, path)
+	BindADEPlatformStateRepo(db)
+	want := writeADERecords(t)
+	assertNoADEJSON(t, dir)
+	db.Close()
+	BindADEPlatformStateRepo(nil)
+	BindADEPlatformStateRepo(openADEStore(t, path))
+	assertADERecords(t, want)
+	assertNoADEJSON(t, dir)
+}
+
+func TestADEPlatformStoresOneTimeLegacyImport(t *testing.T) {
+	dir := isolateADEStores(t)
+	r := adeRecords()
+	files := []struct {
+		ns, path string
+		value    any
+	}{
+		{"tenants", ".webuddy-tenants.json", tenantStateSnapshot{ProjectTenants: map[string]string{"project": r.Tenant}}},
+		{"platform_policy", ".webuddy-platform-policy.json", r.Policy},
+		{"user_rbac", ".webuddy-user-rbac.json", map[int64]UserRBACRecord{42: r.User}},
+		{"ram_governance", "webuddy-governance.json", governanceSnapshot{Shares: []ResourceShare{r.Share}}},
+		{"mcp_v2", "mcp_v2.json", map[string]any{"entries": map[string]sharedContextEntry{"project|key": r.Context}, "tokenPolicies": map[string]tokenScopePolicy{"token": r.Token}}},
+		{"selfheal_incidents", "selfheal-incidents.json", []SelfHealIncident{r.Incident}},
+		{"takeover_manifest:topic|candidate", "takeover/topic/candidate/manifest.json", r.Snapshot},
+		{"autotest", "autotest/store.json", autoTestStoreData{Cases: []AutoTestCase{r.Case}}},
+		{"shared_kb", ".webuddy-shared-kb.json", []SharedKnowledgeItem{r.Item}},
+	}
+	for _, f := range files {
+		path := filepath.Join(dir, f.path)
+		raw, err := json.Marshal(f.value)
+		checkADEError(t, err)
+		checkADEError(t, os.MkdirAll(filepath.Dir(path), 0o700))
+		checkADEError(t, os.WriteFile(path, raw, 0o600))
+	}
+	db := openADEStore(t, filepath.Join(t.TempDir(), "platform.db"))
+	BindADEPlatformStateRepo(db)
+	assertADERecords(t, r)
+	for _, f := range files {
+		raw, found, err := db.PlatformState.Load(f.ns)
+		checkADEError(t, err)
+		want, err := json.Marshal(f.value)
+		checkADEError(t, err)
+		if !found || !bytes.Equal(raw, want) {
+			t.Errorf("wrong imported payload for %s: %s", f.ns, raw)
+		}
+		checkADEError(t, os.WriteFile(filepath.Join(dir, f.path), []byte(`{"changed":true}`), 0o600))
+	}
+	BindADEPlatformStateRepo(db)
+	assertADERecords(t, r)
+}
+
+func TestADEPlatformStoresBindNilClearsState(t *testing.T) {
+	dir := isolateADEStores(t)
+	db := openADEStore(t, filepath.Join(t.TempDir(), "platform.db"))
+	BindADEPlatformStateRepo(db)
+	writeADERecords(t)
+	BindADEPlatformStateRepo(nil)
+	if adePlatformStateRepo() != nil || defaultTenantStore.loaded.Load() || defaultGovStore.loaded ||
+		defaultGovernanceStore.loaded.Load() || defaultMCPv2Store.loaded || defaultSelfHealStore.ready ||
+		len(defaultTakeoverStore.records) != 0 || defaultAutoTestStore.loaded || defaultSharedKBStore.loaded {
+		t.Fatal("binding or cache survived unbind")
+	}
+	if defaultTenantStore.projectTenant("project") != DefaultTenantID || len(defaultSelfHealStore.List()) != 0 {
+		t.Fatal("SQL records leaked into memory-only stores")
+	}
+	want := writeADERecords(t)
+	assertADERecords(t, want)
+	assertNoADEJSON(t, dir)
+}
+
+func TestADEPlatformStoresTakeoverLongKeyAndCopy(t *testing.T) {
+	dir := isolateADEStores(t)
+	db := openADEStore(t, filepath.Join(t.TempDir(), "platform.db"))
+	BindADEPlatformStateRepo(db)
+	rec := adeRecords().Snapshot
+	topic := strings.Repeat("topic", 50)
+	rec.Manifest.TopicID = topic
+	checkADEError(t, defaultTakeoverStore.put(&rec))
+	rec.PRStatus.PRNumber = 0
+	check := func() *storedTakeoverSnapshot {
+		t.Helper()
+		got, ok := defaultTakeoverStore.get(topic, "candidate")
+		if !ok || got.PRStatus.PRNumber != 17 || got.LastVerifiedAt.IsZero() || got.Manifest.ChangedFiles[0] != "main.go" {
+			t.Fatalf("missing or aliased snapshot: %+v", got)
+		}
+		return got
+	}
+	got := check()
+	got.PRStatus.PRNumber = 2
+	*got.LastVerifiedAt = time.Time{}
+	got.Manifest.ChangedFiles[0] = "modified"
+	check()
+	BindADEPlatformStateRepo(db)
+	check()
+	assertNoADEJSON(t, dir)
+}
+
+func TestADEPlatformStoresLegacyErrorsAndMCPFallback(t *testing.T) {
+	dir := isolateADEStores(t)
+	db := openADEStore(t, filepath.Join(t.TempDir(), "platform.db"))
+	BindADEPlatformStateRepo(db)
+	for _, raw := range []string{"", "  ", "{"} {
+		checkADEError(t, os.WriteFile(defaultSharedKBStore.path, []byte(raw), 0o600))
+		if err := defaultSharedKBStore.ensureLoadedWithError(); err == nil {
+			t.Fatalf("accepted bad KB: %q", raw)
+		}
+	}
+	p := defaultMCPv2Store.resolvePath()
+	checkADEError(t, os.WriteFile(filepath.Join(dir, ".webuddy-mcp-v2.json"), []byte(`{"tokenPolicies":{"token":{"scopes":["read"]}}}`), 0o600))
+	if len(defaultMCPv2Store.getTokenPolicy("token").Scopes) != 0 {
+		t.Fatal("explicit override picked up home file")
+	}
+	bad := filepath.Join(dir, "bad.json")
+	checkADEError(t, os.WriteFile(bad, []byte("{"), 0o600))
+	t.Setenv("AGENTFLOW_MCP_V2_STORE", bad)
+	if defaultMCPv2Store.policyLoadError() == nil {
+		t.Fatal("corrupt legacy MCP store accepted")
+	}
+	t.Setenv("AGENTFLOW_MCP_V2_STORE", "")
+	if got := defaultMCPv2Store.getTokenPolicy("token").Scopes; !reflect.DeepEqual(got, []string{"read"}) {
+		t.Fatalf("missing home fallback: %v", got)
+	}
+	if _, err := os.Stat(p); !os.IsNotExist(err) {
+		t.Fatalf("unexpected MCP copy: %v", err)
+	}
+	checkADEError(t, db.DB.Exec("UPDATE ade_platform_states SET payload = ? WHERE namespace = ?", "{", "mcp_v2").Error)
+	BindADEPlatformStateRepo(db)
+	if defaultMCPv2Store.policyLoadError() == nil {
+		t.Fatal("corrupt SQL MCP state accepted")
+	}
+	db.Close()
+	BindADEPlatformStateRepo(db)
+	if defaultMCPv2Store.policyLoadError() == nil || defaultSharedKBStore.ensureLoadedWithError() == nil {
+		t.Fatal("SQL load error lost")
+	}
+	if err := defaultTakeoverStore.put(&storedTakeoverSnapshot{}); err == nil {
+		t.Fatal("SQL save error lost")
+	}
+}
+
+func TestADEPlatformStoresProtectUnreadableState(t *testing.T) {
+	isolateADEStores(t)
+	db := openADEStore(t, filepath.Join(t.TempDir(), "platform.db"))
+	BindADEPlatformStateRepo(db)
+	// Valid JSON, but not a valid snapshot for any of these stores.
+	const bad = `"wrong type"`
+	namespaces := []string{"tenants", "user_rbac", "ram_governance", "mcp_v2", "autotest", "selfheal_incidents"}
+	for _, ns := range namespaces {
+		checkADEError(t, db.PlatformState.Save(ns, []byte(bad)))
+	}
+	if defaultTenantStore.bindProjectTenant("p", "t") == nil ||
+		defaultGovStore.setUserRecord(1, UserRBACRecord{}) == nil ||
+		defaultAutoTestStore.putCase(AutoTestCase{ID: "case"}) == nil {
+		t.Fatal("write succeeded after decode failure")
+	}
+	g := defaultGovernanceStore
+	g.mu.Lock()
+	g.ensureLoadedLocked()
+	err := g.saveLocked()
+	g.mu.Unlock()
+	if err == nil {
+		t.Fatal("RAM governance accepted invalid snapshot")
+	}
+	if _, err := defaultMCPv2Store.saveContext("p", "k", "text", nil, 0, "", ""); err == nil {
+		t.Fatal("MCP accepted invalid snapshot")
+	}
+	defaultSelfHealStore.Record(SelfHealIncident{ID: "test"})
+	for _, ns := range namespaces {
+		raw, found, err := db.PlatformState.Load(ns)
+		if err != nil || !found || string(raw) != bad {
+			t.Errorf("%s changed after decode error: %q, %v", ns, raw, err)
+		}
+	}
+}
+
+func TestADEPlatformStoresRetention(t *testing.T) {
+	dir := isolateADEStores(t)
+	db := openADEStore(t, filepath.Join(t.TempDir(), "platform.db"))
+	BindADEPlatformStateRepo(db)
+	_, shots := defaultAutoTestStore.resolvePaths()
+	checkADEError(t, os.MkdirAll(shots, 0o700))
+	shot := filepath.Join(shots, "old.png")
+	checkADEError(t, os.WriteFile(shot, []byte("screenshot"), 0o600))
+	s := defaultAutoTestStore
+	s.mu.Lock()
+	s.ensureLoadedLocked()
+	s.data.Precedents = make([]AutoTestPrecedent, 151)
+	s.data.Runs = make([]AutoTestRun, 201)
+	s.data.Runs[0].StartedAt = time.Unix(1, 0).UTC()
+	s.data.Runs[0].StepResults = []AutoTestStepResult{{ScreenshotURL: "/shots/old.png"}}
+	for i := 1; i < len(s.data.Runs); i++ {
+		s.data.Runs[i].StartedAt = time.Unix(int64(i+1), 0).UTC()
+	}
+	err := s.saveLocked()
+	s.mu.Unlock()
+	checkADEError(t, err)
+	if _, err := os.Stat(shot); !os.IsNotExist(err) {
+		t.Fatalf("evicted screenshot still exists: %v", err)
+	}
+	g := defaultGovernanceStore
+	g.mu.Lock()
+	g.ensureLoadedLocked()
+	g.snap.Audits = make([]GovernanceAuditEntry, 501)
+	err = g.saveLocked()
+	g.mu.Unlock()
+	checkADEError(t, err)
+	m := defaultMCPv2Store
+	m.mu.Lock()
+	m.ensureLoadedLocked()
+	m.audits = make([]mcpAuditEntry, 501)
+	err = m.saveLocked()
+	m.mu.Unlock()
+	checkADEError(t, err)
+	h := defaultSelfHealStore
+	h.mu.Lock()
+	h.loadLocked()
+	h.items = make([]SelfHealIncident, 301)
+	h.persistLocked()
+	h.mu.Unlock()
+	BindADEPlatformStateRepo(db)
+	s.getRun("missing")
+	g.listSharesForTenant("team")
+	checkADEError(t, m.policyLoadError())
+	if len(s.data.Runs) != 200 || len(s.data.Precedents) != 150 || len(g.snap.Audits) != 500 ||
+		len(m.audits) != 500 || len(h.List()) != 300 {
+		t.Fatal("unexpected history lengths after reload")
+	}
+	assertNoADEJSON(t, dir)
+}
+
+func TestADEPlatformGovernanceConcurrentRBACAndFailClosed(t *testing.T) {
+	dir := isolateADEStores(t)
+	db := openADEStore(t, filepath.Join(t.TempDir(), "platform.db"))
+	BindADEPlatformStateRepo(db)
+
+	govA := &governanceStore{baseDir: filepath.Join(dir, "gov-a")}
+	govB := &governanceStore{baseDir: filepath.Join(dir, "gov-b")}
+	// Seed both caches with the same empty state.
+	govA.ensureLoaded()
+	govB.ensureLoaded()
+
+	// Disable different users from stale caches; both updates must survive.
+	checkADEError(t, govA.setUserRecord(10, UserRBACRecord{Role: "member", Disabled: true, Note: "a"}))
+	checkADEError(t, govB.setUserRecord(20, UserRBACRecord{Role: "member", Disabled: true, Note: "b"}))
+
+	// Reads must observe cross-instance disablement immediately.
+	if rec, ok := govA.getUserRecord(20); !ok || !rec.Disabled {
+		t.Fatalf("govA did not observe user 20 disablement: rec=%+v ok=%v", rec, ok)
+	}
+	if rec, ok := govB.getUserRecord(10); !ok || !rec.Disabled {
+		t.Fatalf("govB did not observe user 10 disablement: rec=%+v ok=%v", rec, ok)
+	}
+
+	// Corrupt policy & RBAC rows must fail closed (never permissive defaults / enabled accounts).
+	checkADEError(t, db.PlatformState.Save("platform_policy", []byte(`"corrupt"`)))
+	checkADEError(t, db.PlatformState.Save("user_rbac", []byte(`"corrupt"`)))
+	pol := govA.getPolicy()
+	if pol.AllowLooseProjects || pol.AllowArchiveUpload || pol.DefaultUserRole != "viewer" {
+		t.Fatalf("expected fail-closed policy, got %+v", pol)
+	}
+	if rec, ok := govA.getUserRecord(10); !ok || !rec.Disabled {
+		t.Fatalf("expected fail-closed RBAC record, got rec=%+v ok=%v", rec, ok)
+	}
+}
+
+func TestADEPlatformTenantFailClosedOnLoadError(t *testing.T) {
+	isolateADEStores(t)
+	db := openADEStore(t, filepath.Join(t.TempDir(), "platform.db"))
+	BindADEPlatformStateRepo(db)
+
+	checkADEError(t, db.PlatformState.Save("tenants", []byte(`"corrupt"`)))
+	if got := defaultTenantStore.projectTenant("proj-isolated"); got != tenantStateUnavailableID {
+		t.Fatalf("projectTenant failed open: got %q, want %q", got, tenantStateUnavailableID)
+	}
+	wf := domain.WorkflowDefinition{ID: "wf-custom", ProjectID: "proj-isolated"}
+	if got := defaultTenantStore.workflowTenant(wf); got != tenantStateUnavailableID {
+		t.Fatalf("workflowTenant failed open: got %q, want %q", got, tenantStateUnavailableID)
+	}
+
+	// Once DB row is repaired, retries recover automatically without rebinding.
+	checkADEError(t, db.PlatformState.Save("tenants", []byte(`{"tenants":{"default":{"id":"default"}},"projectTenants":{"proj-isolated":"team-x"}}`)))
+	if got := defaultTenantStore.projectTenant("proj-isolated"); got != "team-x" {
+		t.Fatalf("projectTenant did not recover after transient error: got %q", got)
+	}
+}
+
+func TestADEPlatformMCPv2RetriesAfterTransientLoadError(t *testing.T) {
+	isolateADEStores(t)
+	db := openADEStore(t, filepath.Join(t.TempDir(), "platform.db"))
+	BindADEPlatformStateRepo(db)
+
+	checkADEError(t, db.PlatformState.Save("mcp_v2", []byte(`"corrupt"`)))
+	if err := defaultMCPv2Store.policyLoadError(); err == nil {
+		t.Fatal("expected load error for corrupt mcp_v2 row")
+	}
+
+	// Fix DB row in-place; next call must retry and succeed without rebinding.
+	checkADEError(t, db.PlatformState.Save("mcp_v2", []byte(`{"entries":{"p1|k1":{"projectId":"p1","key":"k1","content":"ok"}}}`)))
+	if err := defaultMCPv2Store.policyLoadError(); err != nil {
+		t.Fatalf("expected MCPv2 recovery without rebind, got: %v", err)
+	}
+	entries, ok := defaultMCPv2Store.getContext("p1", "k1", "")
+	if !ok || len(entries) != 1 || entries[0].Content != "ok" {
+		t.Fatalf("expected recovered entry, got ok=%v entries=%+v", ok, entries)
+	}
+}

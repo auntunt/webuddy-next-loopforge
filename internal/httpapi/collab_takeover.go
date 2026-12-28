@@ -10,13 +10,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"agentflow/internal/domain"
+	"agentflow/internal/repo"
 )
 
 // Non-route internal takeover snapshot store retained for webuddy_preview.go /
@@ -34,9 +37,10 @@ type storedTakeoverSnapshot struct {
 }
 
 type takeoverSnapshotStore struct {
-	mu      sync.RWMutex
-	baseDir string
-	records map[string]*storedTakeoverSnapshot
+	mu         sync.RWMutex
+	baseDir    string
+	loadedRepo *repo.PlatformStateRepo
+	records    map[string]*storedTakeoverSnapshot
 }
 
 var defaultTakeoverStore = &takeoverSnapshotStore{
@@ -45,8 +49,12 @@ var defaultTakeoverStore = &takeoverSnapshotStore{
 
 func (s *takeoverSnapshotStore) rootDir() string {
 	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.rootDirLocked()
+}
+
+func (s *takeoverSnapshotStore) rootDirLocked() string {
 	d := s.baseDir
-	s.mu.RUnlock()
 	if strings.TrimSpace(d) != "" {
 		return d
 	}
@@ -83,51 +91,73 @@ func safeTakeoverFilename(raw string) string {
 	return out
 }
 
+func takeoverNamespace(key string) string {
+	const prefix = "takeover_manifest:"
+	if len(prefix)+len(key) > 191 {
+		return fmt.Sprintf("%s%x", prefix, sha256.Sum256([]byte(key)))
+	}
+	return prefix + key
+}
+
+func cloneTakeoverSnapshot(rec *storedTakeoverSnapshot) *storedTakeoverSnapshot {
+	cp := *rec
+	cp.Manifest.ChangedFiles = slices.Clone(rec.Manifest.ChangedFiles)
+	cp.Manifest.KeyFileDigests = maps.Clone(rec.Manifest.KeyFileDigests)
+	cp.Manifest.ReviewComments = slices.Clone(rec.Manifest.ReviewComments)
+	cp.Manifest.AppliedRules = slices.Clone(rec.Manifest.AppliedRules)
+	if rec.PRStatus != nil {
+		status := *rec.PRStatus
+		status.Steps = slices.Clone(status.Steps)
+		cp.PRStatus = &status
+	}
+	if rec.LastVerifiedAt != nil {
+		verified := *rec.LastVerifiedAt
+		cp.LastVerifiedAt = &verified
+	}
+	return &cp
+}
+
+func (s *takeoverSnapshotStore) ensureCacheLocked() {
+	if ps := adePlatformStateRepo(); s.loadedRepo != ps || s.records == nil {
+		s.loadedRepo = ps
+		s.records = make(map[string]*storedTakeoverSnapshot)
+	}
+}
+
 func (s *takeoverSnapshotStore) get(topicID, candidateID string) (*storedTakeoverSnapshot, bool) {
 	key := takeoverRecordKey(topicID, candidateID)
-	s.mu.RLock()
-	rec, ok := s.records[key]
-	s.mu.RUnlock()
-	if ok && rec != nil {
-		cp := *rec
-		return &cp, true
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ensureCacheLocked()
+	if rec := s.records[key]; rec != nil {
+		return cloneTakeoverSnapshot(rec), true
 	}
-	metaPath := filepath.Join(s.rootDir(), safeTakeoverFilename(topicID), safeTakeoverFilename(candidateID), "manifest.json")
-	raw, err := os.ReadFile(metaPath)
-	if err != nil {
+	metaPath := filepath.Join(s.rootDirLocked(), safeTakeoverFilename(topicID), safeTakeoverFilename(candidateID), "manifest.json")
+	raw, found, err := loadADEPlatformStateJSON(takeoverNamespace(key), metaPath)
+	if err != nil || !found {
 		return nil, false
 	}
 	var loaded storedTakeoverSnapshot
 	if err := json.Unmarshal(raw, &loaded); err != nil {
 		return nil, false
 	}
-	s.mu.Lock()
 	s.records[key] = &loaded
-	s.mu.Unlock()
-	cp := loaded
-	return &cp, true
+	return cloneTakeoverSnapshot(&loaded), true
 }
 
 func (s *takeoverSnapshotStore) put(rec *storedTakeoverSnapshot) error {
 	if rec == nil {
 		return errors.New("nil snapshot record")
 	}
-	dir := filepath.Join(s.rootDir(), safeTakeoverFilename(rec.Manifest.TopicID), safeTakeoverFilename(rec.Manifest.CandidateID))
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	rec.UpdatedAt = time.Now().UTC()
-	raw, err := json.MarshalIndent(rec, "", "  ")
-	if err != nil {
-		return err
-	}
-	if err := os.WriteFile(filepath.Join(dir, "manifest.json"), raw, 0o600); err != nil {
-		return err
-	}
-	cp := *rec
 	s.mu.Lock()
-	s.records[takeoverRecordKey(rec.Manifest.TopicID, rec.Manifest.CandidateID)] = &cp
-	s.mu.Unlock()
+	defer s.mu.Unlock()
+	s.ensureCacheLocked()
+	key := takeoverRecordKey(rec.Manifest.TopicID, rec.Manifest.CandidateID)
+	rec.UpdatedAt = time.Now().UTC()
+	if err := saveADEPlatformStateJSON(takeoverNamespace(key), rec); err != nil {
+		return err
+	}
+	s.records[key] = cloneTakeoverSnapshot(rec)
 	return nil
 }
 

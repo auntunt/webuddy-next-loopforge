@@ -7,8 +7,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"os/exec"
@@ -44,11 +46,12 @@ type UserRBACRecord struct {
 }
 
 type governanceStore struct {
-	mu       sync.RWMutex
-	policy   PlatformPolicy
-	users    map[int64]UserRBACRecord
-	loaded   bool
-	baseDir  string
+	mu      sync.RWMutex
+	policy  PlatformPolicy
+	users   map[int64]UserRBACRecord
+	loaded  bool
+	loadErr error
+	baseDir string
 }
 
 var defaultGovStore = &governanceStore{}
@@ -57,6 +60,7 @@ func (g *governanceStore) resetForTest(baseDir string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.loaded = false
+	g.loadErr = nil
 	g.policy = PlatformPolicy{}
 	g.users = nil
 	g.baseDir = strings.TrimSpace(baseDir)
@@ -65,9 +69,26 @@ func (g *governanceStore) resetForTest(baseDir string) {
 func (g *governanceStore) ensureLoaded() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.loaded {
-		return
+	g.ensureLoadedLocked()
+}
+
+func failClosedPlatformPolicy() PlatformPolicy {
+	return PlatformPolicy{
+		AllowLooseProjects: false,
+		AllowArchiveUpload: false,
+		DefaultUserRole:    "viewer",
 	}
+}
+
+func failClosedUserRBAC() UserRBACRecord {
+	return UserRBACRecord{
+		Role:     "viewer",
+		Disabled: true,
+		Note:     "governance state unavailable",
+	}
+}
+
+func (g *governanceStore) resolvedBaseDirLocked() string {
 	if strings.TrimSpace(g.baseDir) == "" {
 		home, _ := os.UserHomeDir()
 		if home == "" {
@@ -75,69 +96,142 @@ func (g *governanceStore) ensureLoaded() {
 		}
 		g.baseDir = home
 	}
-	g.policy = PlatformPolicy{
-		AllowLooseProjects: true,
-		AllowArchiveUpload: true,
-		DefaultUserRole:    "member",
-	}
-	g.users = make(map[int64]UserRBACRecord)
+	return g.baseDir
+}
 
-	if raw, err := os.ReadFile(filepath.Join(g.baseDir, ".webuddy-platform-policy.json")); err == nil {
-		var p PlatformPolicy
-		if json.Unmarshal(raw, &p) == nil {
-			if p.DefaultUserRole == "" {
-				p.DefaultUserRole = "member"
-			}
-			g.policy = p
-		}
+func (g *governanceStore) ensureLoadedLocked() {
+	if g.loaded {
+		return
 	}
-	if raw, err := os.ReadFile(filepath.Join(g.baseDir, ".webuddy-user-rbac.json")); err == nil {
-		var m map[int64]UserRBACRecord
-		if json.Unmarshal(raw, &m) == nil && m != nil {
-			g.users = m
+	baseDir := g.resolvedBaseDirLocked()
+	p, policyErr := decodeADEPlatformState[*PlatformPolicy]("platform_policy", filepath.Join(baseDir, ".webuddy-platform-policy.json"))
+	if policyErr != nil {
+		g.policy = failClosedPlatformPolicy()
+	} else {
+		if p == nil {
+			p = &PlatformPolicy{AllowLooseProjects: true, AllowArchiveUpload: true}
 		}
+		if p.DefaultUserRole == "" {
+			p.DefaultUserRole = "member"
+		}
+		g.policy = *p
 	}
-	g.loaded = true
+	users, usersErr := decodeADEPlatformState[map[int64]UserRBACRecord]("user_rbac", filepath.Join(baseDir, ".webuddy-user-rbac.json"))
+	if users == nil {
+		users = make(map[int64]UserRBACRecord)
+	}
+	g.users = users
+	g.loadErr = errors.Join(policyErr, usersErr)
+	g.loaded = g.loadErr == nil
 }
 
 func (g *governanceStore) getPolicy() PlatformPolicy {
+	if adePlatformStateRepo() != nil {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		p, err := decodeADEPlatformState[*PlatformPolicy]("platform_policy", filepath.Join(g.resolvedBaseDirLocked(), ".webuddy-platform-policy.json"))
+		if err != nil {
+			g.loadErr = err
+			g.loaded = false
+			g.policy = failClosedPlatformPolicy()
+			return g.policy
+		}
+		if p == nil {
+			p = &PlatformPolicy{AllowLooseProjects: true, AllowArchiveUpload: true}
+		}
+		if p.DefaultUserRole == "" {
+			p.DefaultUserRole = "member"
+		}
+		g.policy = *p
+		return g.policy
+	}
 	g.ensureLoaded()
 	g.mu.RLock()
 	defer g.mu.RUnlock()
+	if g.loadErr != nil {
+		return failClosedPlatformPolicy()
+	}
 	return g.policy
 }
 
 func (g *governanceStore) savePolicy(p PlatformPolicy) error {
-	g.ensureLoaded()
 	if p.DefaultUserRole != "member" && p.DefaultUserRole != "project_creator" && p.DefaultUserRole != "viewer" {
 		p.DefaultUserRole = "member"
 	}
 	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.ensureLoadedLocked()
+	if g.loadErr != nil {
+		return g.loadErr
+	}
+	committed, bound, err := mutateADEPlatformState("platform_policy", func(_ PlatformPolicy, _ bool) (PlatformPolicy, error) {
+		return p, nil
+	})
+	if err != nil {
+		return err
+	}
+	if bound {
+		g.policy = committed
+		return nil
+	}
 	g.policy = p
-	baseDir := g.baseDir
-	g.mu.Unlock()
-	return writeAtomicJSON(filepath.Join(baseDir, ".webuddy-platform-policy.json"), p)
+	return nil
 }
 
 func (g *governanceStore) getUserRecord(userID int64) (UserRBACRecord, bool) {
+	if adePlatformStateRepo() != nil {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		users, err := decodeADEPlatformState[map[int64]UserRBACRecord]("user_rbac", filepath.Join(g.resolvedBaseDirLocked(), ".webuddy-user-rbac.json"))
+		if err != nil {
+			g.loadErr = err
+			g.loaded = false
+			return failClosedUserRBAC(), true
+		}
+		if users == nil {
+			users = make(map[int64]UserRBACRecord)
+		}
+		g.users = users
+		rec, ok := g.users[userID]
+		return rec, ok
+	}
 	g.ensureLoaded()
 	g.mu.RLock()
 	defer g.mu.RUnlock()
+	if g.loadErr != nil {
+		return failClosedUserRBAC(), true
+	}
 	rec, ok := g.users[userID]
 	return rec, ok
 }
 
 func (g *governanceStore) setUserRecord(userID int64, rec UserRBACRecord) error {
-	g.ensureLoaded()
 	g.mu.Lock()
-	g.users[userID] = rec
-	snapshot := make(map[int64]UserRBACRecord, len(g.users))
-	for k, v := range g.users {
-		snapshot[k] = v
+	defer g.mu.Unlock()
+	g.ensureLoadedLocked()
+	if g.loadErr != nil {
+		return g.loadErr
 	}
-	baseDir := g.baseDir
-	g.mu.Unlock()
-	return writeAtomicJSON(filepath.Join(baseDir, ".webuddy-user-rbac.json"), snapshot)
+	committed, bound, err := mutateADEPlatformState("user_rbac", func(existing map[int64]UserRBACRecord, _ bool) (map[int64]UserRBACRecord, error) {
+		next := make(map[int64]UserRBACRecord, len(existing)+1)
+		maps.Copy(next, existing)
+		next[userID] = rec
+		return next, nil
+	})
+	if err != nil {
+		return err
+	}
+	if bound {
+		g.users = committed
+		return nil
+	}
+	snapshot := maps.Clone(g.users)
+	if snapshot == nil {
+		snapshot = make(map[int64]UserRBACRecord, 1)
+	}
+	snapshot[userID] = rec
+	g.users = snapshot
+	return nil
 }
 
 func writeAtomicJSON(path string, v any) error {

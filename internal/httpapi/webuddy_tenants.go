@@ -3,7 +3,6 @@ package httpapi
 import (
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
@@ -54,10 +53,12 @@ type tenantStateSnapshot struct {
 }
 
 type tenantStore struct {
-	mu      sync.RWMutex
-	loaded  atomic.Bool
-	path    string
-	state   tenantStateSnapshot
+	mu         sync.RWMutex
+	loaded     atomic.Bool
+	loadedPath string
+	loadErr    error
+	path       string
+	state      tenantStateSnapshot
 }
 
 var defaultTenantStore = &tenantStore{}
@@ -66,6 +67,7 @@ func (s *tenantStore) resetForTest(baseDir string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.loaded.Store(false)
+	s.loadedPath, s.loadErr = "", nil
 	s.state = tenantStateSnapshot{}
 	if strings.TrimSpace(baseDir) != "" {
 		s.path = filepath.Join(baseDir, ".webuddy-tenants.json")
@@ -83,12 +85,19 @@ func randomInviteCode() string {
 }
 
 func (s *tenantStore) ensureLoaded() {
-	if s.loaded.Load() {
+	s.mu.RLock()
+	ready := s.loaded.Load() && s.loadedPath == s.path
+	s.mu.RUnlock()
+	if ready {
 		return
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.loaded.Load() {
+	s.ensureLoadedLocked()
+}
+
+func (s *tenantStore) ensureLoadedLocked() {
+	if s.loaded.Load() && s.loadedPath == s.path {
 		return
 	}
 	if s.path == "" {
@@ -98,47 +107,47 @@ func (s *tenantStore) ensureLoaded() {
 		}
 		s.path = filepath.Join(home, ".webuddy-tenants.json")
 	}
-	s.state = tenantStateSnapshot{
-		Tenants:          make(map[string]Tenant),
-		ProjectTenants:   make(map[string]string),
-		WorkflowTenants:  make(map[string]string),
-		UserActiveTenant: make(map[int64]string),
+	s.loadedPath = s.path
+	s.state, s.loadErr = decodeADEPlatformState[tenantStateSnapshot]("tenants", s.path)
+	if s.state.Tenants == nil {
+		s.state.Tenants = make(map[string]Tenant)
 	}
-	if raw, err := os.ReadFile(s.path); err == nil {
-		var loaded tenantStateSnapshot
-		if json.Unmarshal(raw, &loaded) == nil {
-			if loaded.Tenants != nil {
-				s.state.Tenants = loaded.Tenants
-			}
-			if loaded.ProjectTenants != nil {
-				s.state.ProjectTenants = loaded.ProjectTenants
-			}
-			if loaded.WorkflowTenants != nil {
-				s.state.WorkflowTenants = loaded.WorkflowTenants
-			}
-			if loaded.UserActiveTenant != nil {
-				s.state.UserActiveTenant = loaded.UserActiveTenant
+	if s.state.ProjectTenants == nil {
+		s.state.ProjectTenants = make(map[string]string)
+	}
+	if s.state.WorkflowTenants == nil {
+		s.state.WorkflowTenants = make(map[string]string)
+	}
+	if s.state.UserActiveTenant == nil {
+		s.state.UserActiveTenant = make(map[int64]string)
+	}
+	if s.loadErr == nil {
+		if _, ok := s.state.Tenants[DefaultTenantID]; !ok {
+			now := time.Now().UTC().Format(time.RFC3339)
+			s.state.Tenants[DefaultTenantID] = Tenant{
+				ID:              DefaultTenantID,
+				Name:            "默认团队空间",
+				Slug:            "default",
+				Description:     "平台默认团队工作空间，兼容历史项目与内置预设 SOP",
+				InviteCode:      randomInviteCode(),
+				PresetSOPPolicy: "inherit_all",
+				CreatedAt:       now,
+				UpdatedAt:       now,
 			}
 		}
 	}
-	if _, ok := s.state.Tenants[DefaultTenantID]; !ok {
-		now := time.Now().UTC().Format(time.RFC3339)
-		s.state.Tenants[DefaultTenantID] = Tenant{
-			ID:              DefaultTenantID,
-			Name:            "默认团队空间",
-			Slug:            "default",
-			Description:     "平台默认团队工作空间，兼容历史项目与内置预设 SOP",
-			InviteCode:      randomInviteCode(),
-			PresetSOPPolicy: "inherit_all",
-			CreatedAt:       now,
-			UpdatedAt:       now,
-		}
-	}
-	s.loaded.Store(true)
+	s.loaded.Store(s.loadErr == nil)
 }
 
 func (s *tenantStore) saveLocked() error {
-	return writeAtomicJSON(s.path, s.state)
+	if s.loadErr != nil {
+		return s.loadErr
+	}
+	err := saveADEPlatformStateJSON("tenants", s.state)
+	if err != nil {
+		s.loaded.Store(false)
+	}
+	return err
 }
 
 func normalizeTenantRole(role string) string {
@@ -179,9 +188,9 @@ func (s *tenantStore) ensureUserInDefaultTenant(userID int64, isPlatformAdmin bo
 		return
 	}
 	fullAccess := teamFullAccessEnabled()
-	s.ensureLoaded()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.ensureLoadedLocked()
 	if !fullAccess {
 		for _, t := range s.state.Tenants {
 			if _, ok := tenantMemberRole(t, userID); ok {
@@ -238,9 +247,9 @@ func (s *tenantStore) ensurePersonalTenantForUser(userID int64, loginName string
 	if userID <= 0 {
 		return DefaultTenantID
 	}
-	s.ensureLoaded()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.ensureLoadedLocked()
 	for id, t := range s.state.Tenants {
 		if _, ok := tenantMemberRole(t, userID); ok {
 			if active := strings.TrimSpace(s.state.UserActiveTenant[userID]); active != "" {
@@ -299,14 +308,19 @@ func (s *tenantStore) ensureUserTenantMembership(userID int64, loginName string,
 	return s.ensurePersonalTenantForUser(userID, loginName)
 }
 
+const tenantStateUnavailableID = "__tenant_state_unavailable__"
+
 func (s *tenantStore) projectTenant(projectID string) string {
 	s.ensureLoaded()
 	pid := strings.TrimSpace(projectID)
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.loadErr != nil {
+		return tenantStateUnavailableID
+	}
 	if pid == "" {
 		return DefaultTenantID
 	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
 	if tid := strings.TrimSpace(s.state.ProjectTenants[pid]); tid != "" {
 		return tid
 	}
@@ -314,7 +328,6 @@ func (s *tenantStore) projectTenant(projectID string) string {
 }
 
 func (s *tenantStore) bindProjectTenant(projectID, tenantID string) error {
-	s.ensureLoaded()
 	pid := strings.TrimSpace(projectID)
 	tid := strings.TrimSpace(tenantID)
 	if pid == "" || tid == "" {
@@ -322,6 +335,7 @@ func (s *tenantStore) bindProjectTenant(projectID, tenantID string) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.ensureLoadedLocked()
 	s.state.ProjectTenants[pid] = tid
 	return s.saveLocked()
 }
@@ -332,8 +346,12 @@ func (s *tenantStore) workflowTenant(wf domain.WorkflowDefinition) string {
 	}
 	s.ensureLoaded()
 	s.mu.RLock()
+	loadErr := s.loadErr
 	tid := strings.TrimSpace(s.state.WorkflowTenants[wf.ID])
 	s.mu.RUnlock()
+	if loadErr != nil {
+		return tenantStateUnavailableID
+	}
 	if tid != "" {
 		return tid
 	}
@@ -344,7 +362,6 @@ func (s *tenantStore) workflowTenant(wf domain.WorkflowDefinition) string {
 }
 
 func (s *tenantStore) bindWorkflowTenant(workflowID, tenantID string) error {
-	s.ensureLoaded()
 	wid := strings.TrimSpace(workflowID)
 	tid := strings.TrimSpace(tenantID)
 	if wid == "" || tid == "" {
@@ -352,6 +369,7 @@ func (s *tenantStore) bindWorkflowTenant(workflowID, tenantID string) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.ensureLoadedLocked()
 	s.state.WorkflowTenants[wid] = tid
 	return s.saveLocked()
 }
@@ -430,9 +448,9 @@ func (s *tenantStore) userTenantRole(tenantID string, userID int64) (string, boo
 }
 
 func (s *tenantStore) upsertMember(tenantID string, userID int64, role string) error {
-	s.ensureLoaded()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.ensureLoadedLocked()
 	tid := strings.TrimSpace(tenantID)
 	t, ok := s.state.Tenants[tid]
 	if !ok {
@@ -810,8 +828,8 @@ func (h *webuddyEnvHandlers) createTenant(c *gin.Context) {
 		CreatedAt:       now,
 		UpdatedAt:       now,
 	}
-	defaultTenantStore.ensureLoaded()
 	defaultTenantStore.mu.Lock()
+	defaultTenantStore.ensureLoadedLocked()
 	defaultTenantStore.state.Tenants[tid] = t
 	if ownerID > 0 {
 		defaultTenantStore.state.UserActiveTenant[ownerID] = tid
@@ -855,6 +873,7 @@ func (h *webuddyEnvHandlers) switchTenant(c *gin.Context) {
 	}
 	if user != nil && user.ID > 0 {
 		defaultTenantStore.mu.Lock()
+		defaultTenantStore.ensureLoadedLocked()
 		defaultTenantStore.state.UserActiveTenant[user.ID] = t.ID
 		_ = defaultTenantStore.saveLocked()
 		defaultTenantStore.mu.Unlock()
@@ -880,8 +899,8 @@ func (h *webuddyEnvHandlers) joinTenantByInvite(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "请输入邀请码"})
 		return
 	}
-	defaultTenantStore.ensureLoaded()
 	defaultTenantStore.mu.Lock()
+	defaultTenantStore.ensureLoadedLocked()
 	var matchedID string
 	for id, t := range defaultTenantStore.state.Tenants {
 		if strings.EqualFold(strings.TrimSpace(t.InviteCode), code) {
@@ -933,8 +952,8 @@ func (h *webuddyEnvHandlers) updateTenant(c *gin.Context) {
 	if !decode(c, &req) {
 		return
 	}
-	defaultTenantStore.ensureLoaded()
 	defaultTenantStore.mu.Lock()
+	defaultTenantStore.ensureLoadedLocked()
 	t, ok := defaultTenantStore.state.Tenants[tid]
 	if !ok {
 		defaultTenantStore.mu.Unlock()
@@ -980,8 +999,8 @@ func (h *webuddyEnvHandlers) rotateTenantInvite(c *gin.Context) {
 		c.JSON(http.StatusForbidden, gin.H{"error": "只有租户管理员或平台管理员可以刷新邀请码"})
 		return
 	}
-	defaultTenantStore.ensureLoaded()
 	defaultTenantStore.mu.Lock()
+	defaultTenantStore.ensureLoadedLocked()
 	t, ok := defaultTenantStore.state.Tenants[tid]
 	if !ok {
 		defaultTenantStore.mu.Unlock()
@@ -1035,8 +1054,8 @@ func (h *webuddyEnvHandlers) upsertTenantMember(c *gin.Context) {
 		return
 	}
 	role := normalizeTenantRole(req.Role)
-	defaultTenantStore.ensureLoaded()
 	defaultTenantStore.mu.Lock()
+	defaultTenantStore.ensureLoadedLocked()
 	t, ok := defaultTenantStore.state.Tenants[tid]
 	if !ok {
 		defaultTenantStore.mu.Unlock()
@@ -1087,8 +1106,8 @@ func (h *webuddyEnvHandlers) removeTenantMember(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "无效的用户 ID"})
 		return
 	}
-	defaultTenantStore.ensureLoaded()
 	defaultTenantStore.mu.Lock()
+	defaultTenantStore.ensureLoadedLocked()
 	t, ok := defaultTenantStore.state.Tenants[tid]
 	if !ok {
 		defaultTenantStore.mu.Unlock()

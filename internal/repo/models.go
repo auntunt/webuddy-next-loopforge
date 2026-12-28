@@ -782,7 +782,7 @@ func allModels() []any {
 		PlatformGitSSHHost{},
 		workItemRow{}, workItemTicketBudgetRow{}, workItemCandidateRow{}, workItemEntryRow{}, workItemReviewRow{}, workItemSignoffRow{}, workItemConfirmChallengeRow{}, workItemCandidateEvidenceRow{}, workItemSmartEntryRequestRow{}, tasteAtomRow{},
 		cloudCompanionDeviceRow{}, cloudTokenUsageEventRow{}, cloudSharedKeyRow{},
-		projectWorkspaceSpecRow{}, workCheckpointRow{},
+		projectWorkspaceSpecRow{}, workCheckpointRow{}, adePlatformStateRow{},
 	}
 }
 

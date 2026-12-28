@@ -213,11 +213,13 @@ type autoTestStoreData struct {
 }
 
 type autoTestStore struct {
-	mu      sync.RWMutex
-	path    string
-	shotDir string
-	loaded  bool
-	data    autoTestStoreData
+	mu         sync.RWMutex
+	path       string
+	shotDir    string
+	loadedPath string
+	loadErr    error
+	loaded     bool
+	data       autoTestStoreData
 }
 
 var defaultAutoTestStore = &autoTestStore{}
@@ -239,30 +241,36 @@ func (s *autoTestStore) resolvePaths() (string, string) {
 
 func (s *autoTestStore) ensureLoadedLocked() {
 	storePath, _ := s.resolvePaths()
-	if s.loaded && s.path == storePath {
+	if s.loaded && s.loadedPath == storePath {
 		return
 	}
-	s.path = storePath
-	_, s.shotDir = s.resolvePaths()
-	s.data = autoTestStoreData{}
-	if raw, err := os.ReadFile(storePath); err == nil && len(raw) > 0 {
-		_ = json.Unmarshal(raw, &s.data)
-	}
-	s.loaded = true
+	s.loadedPath = storePath
+	s.data, s.loadErr = decodeADEPlatformState[autoTestStoreData]("autotest", storePath)
+	s.loaded = s.loadErr == nil
 }
 
 func (s *autoTestStore) saveLocked() error {
-	storePath, _ := s.resolvePaths()
-	if err := os.MkdirAll(filepath.Dir(storePath), 0o755); err != nil {
-		return err
+	if s.loadErr != nil {
+		return s.loadErr
 	}
 	// Cap run history at 200 most recent runs and remove orphaned screenshot files.
+	var evicted []AutoTestRun
 	if len(s.data.Runs) > 200 {
 		sort.Slice(s.data.Runs, func(i, j int) bool {
 			return s.data.Runs[i].StartedAt.After(s.data.Runs[j].StartedAt)
 		})
-		evicted := s.data.Runs[200:]
+		evicted = s.data.Runs[200:]
 		s.data.Runs = s.data.Runs[:200]
+	}
+	if len(s.data.Precedents) > 150 {
+		s.data.Precedents = s.data.Precedents[:150]
+	}
+	if err := saveADEPlatformStateJSON("autotest", s.data); err != nil {
+		s.loaded = false
+		return err
+	}
+	// Only remove screenshots once the eviction is durable.
+	if len(evicted) > 0 {
 		_, shotDir := s.resolvePaths()
 		if shotDir != "" {
 			for _, rn := range evicted {
@@ -277,18 +285,7 @@ func (s *autoTestStore) saveLocked() error {
 			}
 		}
 	}
-	if len(s.data.Precedents) > 150 {
-		s.data.Precedents = s.data.Precedents[:150]
-	}
-	raw, err := json.Marshal(s.data)
-	if err != nil {
-		return err
-	}
-	tmp := storePath + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, storePath)
+	return nil
 }
 
 func (s *autoTestStore) bindRunEvidence(runID, reviewID, commitSHA string) (AutoTestRun, bool, error) {

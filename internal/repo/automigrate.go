@@ -69,6 +69,7 @@ func autoMigrateIncremental(db *gorm.DB) error {
 // so >64 KB deliverables never trigger Error 1406 and freeze an active SOP run.
 func widenMySQLTextColumns(db *gorm.DB) error {
 	targets := [][2]string{
+		{"ade_platform_states", "payload"},
 		{"collab_topics", "doc_markdown"},
 		{"collab_topics", "metrics_json"}, {"collab_entries", "body_markdown"}, {"collab_entries", "session_transcript"}, {"collab_entries", "items_json"}, {"collab_entries", "meta_json"},
 		{"run_artifacts", "content"},
@@ -95,7 +96,11 @@ func widenMySQLTextColumns(db *gorm.DB) error {
 			continue
 		}
 		if dataType == "text" || dataType == "mediumtext" || dataType == "tinytext" {
-			if err := db.Exec(fmt.Sprintf("ALTER TABLE `%s` MODIFY COLUMN `%s` LONGTEXT", table, col)).Error; err != nil {
+			definition := "LONGTEXT"
+			if table == "ade_platform_states" {
+				definition += " NOT NULL"
+			}
+			if err := db.Exec(fmt.Sprintf("ALTER TABLE `%s` MODIFY COLUMN `%s` %s", table, col, definition)).Error; err != nil {
 				return fmt.Errorf("widen %s.%s to LONGTEXT: %w", table, col, err)
 			}
 		}
@@ -116,7 +121,7 @@ func needsUTF8MB4Table(model any) bool {
 	case domain.BotInteraction, runArtifactRow, collabTopicRow, collabSourceRow, collabSourceBindingRow, collabCreateRequestRow, collabPrivateNoteRow, collabEntryRow, collabDispatchRunRow, collabInterventionRow, collabDeviceRow, collabCommandRow, feishuEventReceiptRow,
 		workItemRow, workItemTicketBudgetRow, workItemCandidateRow, workItemEntryRow, workItemReviewRow, workItemSignoffRow, workItemConfirmChallengeRow, workItemCandidateEvidenceRow, workItemSmartEntryRequestRow, tasteAtomRow,
 		cloudCompanionDeviceRow, cloudTokenUsageEventRow, cloudSharedKeyRow,
-		projectWorkspaceSpecRow, workCheckpointRow:
+		projectWorkspaceSpecRow, workCheckpointRow, adePlatformStateRow:
 		return true
 	}
 	return false

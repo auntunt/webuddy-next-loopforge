@@ -196,6 +196,7 @@ type Store struct {
 	WorkItemBudgets *WorkItemBudgetsRepo
 	*TasteRepo
 	*CloudHubRepo
+	PlatformState *PlatformStateRepo
 }
 
 // newStore wires the shared deps and every cross-domain pointer. Domains have
@@ -203,6 +204,7 @@ type Store struct {
 func newStore(db *gorm.DB) *Store {
 	d := &deps{DB: db}
 	s := &Store{deps: d}
+	s.PlatformState = &PlatformStateRepo{deps: d}
 	s.CollabRepo = &CollabRepo{deps: d}
 	s.ProjectsRepo = &ProjectsRepo{deps: d}
 	s.BusinessDomainsRepo = &BusinessDomainsRepo{deps: d}
