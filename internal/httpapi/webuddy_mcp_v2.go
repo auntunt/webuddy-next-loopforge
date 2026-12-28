@@ -19,6 +19,7 @@ import (
 
 	"agentflow/internal/codereview"
 	"agentflow/internal/domain"
+	"agentflow/internal/repo"
 	"agentflow/internal/webuddykb"
 
 	"github.com/gin-gonic/gin"
@@ -73,6 +74,8 @@ type sharedContextStore struct {
 	mu                sync.RWMutex
 	path              string
 	loaded            bool
+	loadedPath        string
+	loadedRepo        *repo.PlatformStateRepo
 	loadErr           error
 	auditFlushPending bool
 	entries           map[string]sharedContextEntry // key: projectID + "|" + key
@@ -102,52 +105,55 @@ func (s *sharedContextStore) resolvePath() string {
 	return filepath.Join(home, ".webuddy-mcp-v2.json")
 }
 
-func (s *sharedContextStore) ensureLoadedLocked() {
-	p := s.resolvePath()
-	if s.loaded && s.path == p {
-		return
-	}
-	s.path = p
+func (s *sharedContextStore) resetLocked() {
+	s.loaded = false
+	s.loadedPath = ""
+	s.loadedRepo = nil
+	s.auditFlushPending = false
 	s.entries = map[string]sharedContextEntry{}
 	s.audits = nil
 	s.tokenPolicies = map[string]tokenScopePolicy{}
 	s.loadErr = nil
-	// N3 migration: only migrate legacy ~/.webuddy-mcp-v2.json when AGENTFLOW_MCP_V2_STORE
-	// is NOT explicitly overridden (keeps tests using temp paths 100% isolated).
-	if strings.TrimSpace(os.Getenv("AGENTFLOW_MCP_V2_STORE")) == "" {
-		if _, statErr := os.Stat(p); os.IsNotExist(statErr) {
-			if home, herr := os.UserHomeDir(); herr == nil && home != "" {
-				legacy := filepath.Join(home, ".webuddy-mcp-v2.json")
-				if legacy != p {
-					if legacyRaw, lerr := os.ReadFile(legacy); lerr == nil && len(legacyRaw) > 0 {
-						_ = os.MkdirAll(filepath.Dir(p), 0o755)
-						_ = os.WriteFile(p, legacyRaw, 0o600)
-					}
-				}
+}
+
+func (s *sharedContextStore) ensureLoadedLocked() {
+	p, ps := s.resolvePath(), adePlatformStateRepo()
+	if s.loaded && s.loadedPath == p && s.loadedRepo == ps {
+		return
+	}
+	s.resetLocked()
+	s.loaded, s.loadedPath, s.loadedRepo = true, p, ps
+
+	raw, found, err := loadADEPlatformStateJSON("mcp_v2", p)
+	// The old home file is a read-only fallback. An explicit override
+	// must never pick up another user's token policies.
+	if err == nil && !found && strings.TrimSpace(os.Getenv("AGENTFLOW_MCP_V2_STORE")) == "" {
+		if home, homeErr := os.UserHomeDir(); homeErr == nil && home != "" {
+			if legacy := filepath.Join(home, ".webuddy-mcp-v2.json"); legacy != p {
+				raw, found, err = loadADEPlatformStateJSON("mcp_v2", legacy)
 			}
 		}
 	}
-	if raw, err := os.ReadFile(p); err == nil && len(raw) > 0 {
-		var disk struct {
-			Entries       map[string]sharedContextEntry `json:"entries"`
-			Audits        []mcpAuditEntry               `json:"audits"`
-			TokenPolicies map[string]tokenScopePolicy   `json:"tokenPolicies"`
-		}
-		if uerr := json.Unmarshal(raw, &disk); uerr != nil {
-			s.loadErr = fmt.Errorf("mcp v2 store corrupt: %w", uerr)
-		} else {
-			if disk.Entries != nil {
-				s.entries = disk.Entries
-			}
-			s.audits = disk.Audits
-			if disk.TokenPolicies != nil {
-				s.tokenPolicies = disk.TokenPolicies
-			}
-		}
-	} else if err != nil && !os.IsNotExist(err) {
+	if err != nil || !found {
 		s.loadErr = err
+		return
 	}
-	s.loaded = true
+	var disk struct {
+		Entries       map[string]sharedContextEntry `json:"entries"`
+		Audits        []mcpAuditEntry               `json:"audits"`
+		TokenPolicies map[string]tokenScopePolicy   `json:"tokenPolicies"`
+	}
+	if err := json.Unmarshal(raw, &disk); err != nil {
+		s.loadErr = fmt.Errorf("mcp v2 store corrupt: %w", err)
+		return
+	}
+	if disk.Entries != nil {
+		s.entries = disk.Entries
+	}
+	s.audits = disk.Audits
+	if disk.TokenPolicies != nil {
+		s.tokenPolicies = disk.TokenPolicies
+	}
 }
 
 func (s *sharedContextStore) policyLoadError() error {
@@ -159,26 +165,21 @@ func (s *sharedContextStore) policyLoadError() error {
 
 func (s *sharedContextStore) saveLocked() error {
 	s.auditFlushPending = false
-	p := s.resolvePath()
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-		return err
+	if s.loadErr != nil {
+		return s.loadErr
 	}
 	if len(s.audits) > 500 {
 		s.audits = s.audits[len(s.audits)-500:]
 	}
-	raw, err := json.Marshal(map[string]any{
+	err := saveADEPlatformStateJSON("mcp_v2", map[string]any{
 		"entries":       s.entries,
 		"audits":        s.audits,
 		"tokenPolicies": s.tokenPolicies,
 	})
 	if err != nil {
-		return err
+		s.loaded = false
 	}
-	tmp := fmt.Sprintf("%s.%d.tmp", p, time.Now().UnixNano())
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, p)
+	return err
 }
 
 var allowedMCPv2Scopes = map[string]bool{
@@ -342,9 +343,9 @@ func (s *sharedContextStore) recordAudit(e mcpAuditEntry) {
 	if len(s.audits) > 500 {
 		s.audits = s.audits[len(s.audits)-500:]
 	}
-	// Debounced async flush avoids synchronously rewriting mcp_v2.json on every read-only MCP call.
-	needTimer := !s.auditFlushPending
-	targetPath := s.path
+	// Coalesce read-only calls without flushing a stale cache after a rebind.
+	targetPath, targetRepo := s.loadedPath, s.loadedRepo
+	needTimer := targetRepo != nil && !s.auditFlushPending && s.loadErr == nil
 	if needTimer {
 		s.auditFlushPending = true
 	}
@@ -352,7 +353,8 @@ func (s *sharedContextStore) recordAudit(e mcpAuditEntry) {
 	if needTimer {
 		time.AfterFunc(2*time.Second, func() {
 			s.mu.Lock()
-			if s.auditFlushPending && s.path == targetPath {
+			if s.auditFlushPending && s.loadedPath == targetPath && s.loadedRepo == targetRepo &&
+				s.resolvePath() == targetPath && adePlatformStateRepo() == targetRepo {
 				_ = s.saveLocked()
 			}
 			s.mu.Unlock()
@@ -387,7 +389,14 @@ func (s *sharedContextStore) saveContext(projectID, key, content string, tags []
 		UpdatedAt: time.Now().UTC(),
 	}
 	s.entries[composite] = entry
-	s.saveLocked()
+	if err := s.saveLocked(); err != nil {
+		if exists {
+			s.entries[composite] = cur
+		} else {
+			delete(s.entries, composite)
+		}
+		return sharedContextEntry{}, err
+	}
 	return entry, nil
 }
 

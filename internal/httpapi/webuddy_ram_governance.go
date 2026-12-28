@@ -1,7 +1,6 @@
 package httpapi
 
 import (
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
@@ -135,10 +134,11 @@ type governanceSnapshot struct {
 }
 
 type ramGovernanceStore struct {
-	mu     sync.RWMutex
-	loaded atomic.Bool
-	path   string
-	snap   governanceSnapshot
+	mu      sync.RWMutex
+	loaded  atomic.Bool
+	loadErr error
+	path    string
+	snap    governanceSnapshot
 }
 
 var defaultGovernanceStore = &ramGovernanceStore{}
@@ -157,28 +157,22 @@ func (s *ramGovernanceStore) ensureLoadedLocked() {
 		}
 		s.path = filepath.Join(dir, "webuddy-governance.json")
 	}
-	if raw, err := os.ReadFile(s.path); err == nil && len(raw) > 0 {
-		_ = json.Unmarshal(raw, &s.snap)
-	}
-	s.loaded.Store(true)
+	s.snap, s.loadErr = decodeADEPlatformState[governanceSnapshot]("ram_governance", s.path)
+	s.loaded.Store(s.loadErr == nil)
 }
 
 func (s *ramGovernanceStore) saveLocked() error {
+	if s.loadErr != nil {
+		return s.loadErr
+	}
 	if len(s.snap.Audits) > 500 {
 		s.snap.Audits = s.snap.Audits[len(s.snap.Audits)-500:]
 	}
-	if err := os.MkdirAll(filepath.Dir(s.path), 0o755); err != nil {
-		return err
-	}
-	raw, err := json.MarshalIndent(s.snap, "", "  ")
+	err := saveADEPlatformStateJSON("ram_governance", s.snap)
 	if err != nil {
-		return err
+		s.loaded.Store(false)
 	}
-	tmp := s.path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, s.path)
+	return err
 }
 
 func (s *ramGovernanceStore) recordAuditLocked(tenantID, actor, actorRole, action, target, detail string) {

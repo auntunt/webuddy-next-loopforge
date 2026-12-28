@@ -2,7 +2,6 @@ package httpapi
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
@@ -39,10 +38,11 @@ type SelfHealIncident struct {
 }
 
 type selfHealStore struct {
-	mu    sync.Mutex
-	items []SelfHealIncident
-	path  string
-	ready bool
+	mu      sync.Mutex
+	items   []SelfHealIncident
+	path    string
+	ready   bool
+	loadErr error
 }
 
 var defaultSelfHealStore = &selfHealStore{}
@@ -65,28 +65,18 @@ func (s *selfHealStore) loadLocked() {
 	if s.ready {
 		return
 	}
-	s.ready = true
-	raw, err := os.ReadFile(s.dataFilePath())
-	if err != nil || len(raw) == 0 {
-		return
-	}
-	var loaded []SelfHealIncident
-	if json.Unmarshal(raw, &loaded) == nil {
-		s.items = loaded
-	}
+	s.items, s.loadErr = decodeADEPlatformState[[]SelfHealIncident]("selfheal_incidents", s.dataFilePath())
+	s.ready = s.loadErr == nil
 }
 
 func (s *selfHealStore) persistLocked() {
-	p := s.dataFilePath()
-	_ = os.MkdirAll(filepath.Dir(p), 0o755)
+	if s.loadErr != nil {
+		return
+	}
 	if len(s.items) > 300 {
 		s.items = s.items[len(s.items)-300:]
 	}
-	raw, err := json.MarshalIndent(s.items, "", "  ")
-	if err != nil {
-		return
-	}
-	_ = os.WriteFile(p, raw, 0o644)
+	s.ready = saveADEPlatformStateJSON("selfheal_incidents", s.items) == nil
 }
 
 func (s *selfHealStore) Record(inc SelfHealIncident) SelfHealIncident {

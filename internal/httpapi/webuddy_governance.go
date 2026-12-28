@@ -7,8 +7,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"os/exec"
@@ -44,11 +46,12 @@ type UserRBACRecord struct {
 }
 
 type governanceStore struct {
-	mu       sync.RWMutex
-	policy   PlatformPolicy
-	users    map[int64]UserRBACRecord
-	loaded   bool
-	baseDir  string
+	mu      sync.RWMutex
+	policy  PlatformPolicy
+	users   map[int64]UserRBACRecord
+	loaded  bool
+	loadErr error
+	baseDir string
 }
 
 var defaultGovStore = &governanceStore{}
@@ -57,6 +60,7 @@ func (g *governanceStore) resetForTest(baseDir string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.loaded = false
+	g.loadErr = nil
 	g.policy = PlatformPolicy{}
 	g.users = nil
 	g.baseDir = strings.TrimSpace(baseDir)
@@ -65,6 +69,10 @@ func (g *governanceStore) resetForTest(baseDir string) {
 func (g *governanceStore) ensureLoaded() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	g.ensureLoadedLocked()
+}
+
+func (g *governanceStore) ensureLoadedLocked() {
 	if g.loaded {
 		return
 	}
@@ -75,29 +83,21 @@ func (g *governanceStore) ensureLoaded() {
 		}
 		g.baseDir = home
 	}
-	g.policy = PlatformPolicy{
-		AllowLooseProjects: true,
-		AllowArchiveUpload: true,
-		DefaultUserRole:    "member",
+	p, policyErr := decodeADEPlatformState[*PlatformPolicy]("platform_policy", filepath.Join(g.baseDir, ".webuddy-platform-policy.json"))
+	if p == nil {
+		p = &PlatformPolicy{AllowLooseProjects: true, AllowArchiveUpload: true}
 	}
-	g.users = make(map[int64]UserRBACRecord)
-
-	if raw, err := os.ReadFile(filepath.Join(g.baseDir, ".webuddy-platform-policy.json")); err == nil {
-		var p PlatformPolicy
-		if json.Unmarshal(raw, &p) == nil {
-			if p.DefaultUserRole == "" {
-				p.DefaultUserRole = "member"
-			}
-			g.policy = p
-		}
+	if p.DefaultUserRole == "" {
+		p.DefaultUserRole = "member"
 	}
-	if raw, err := os.ReadFile(filepath.Join(g.baseDir, ".webuddy-user-rbac.json")); err == nil {
-		var m map[int64]UserRBACRecord
-		if json.Unmarshal(raw, &m) == nil && m != nil {
-			g.users = m
-		}
+	g.policy = *p
+	users, usersErr := decodeADEPlatformState[map[int64]UserRBACRecord]("user_rbac", filepath.Join(g.baseDir, ".webuddy-user-rbac.json"))
+	if users == nil {
+		users = make(map[int64]UserRBACRecord)
 	}
-	g.loaded = true
+	g.users = users
+	g.loadErr = errors.Join(policyErr, usersErr)
+	g.loaded = g.loadErr == nil
 }
 
 func (g *governanceStore) getPolicy() PlatformPolicy {
@@ -108,15 +108,20 @@ func (g *governanceStore) getPolicy() PlatformPolicy {
 }
 
 func (g *governanceStore) savePolicy(p PlatformPolicy) error {
-	g.ensureLoaded()
 	if p.DefaultUserRole != "member" && p.DefaultUserRole != "project_creator" && p.DefaultUserRole != "viewer" {
 		p.DefaultUserRole = "member"
 	}
 	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.ensureLoadedLocked()
+	if g.loadErr != nil {
+		return g.loadErr
+	}
+	if err := saveADEPlatformStateJSON("platform_policy", p); err != nil {
+		return err
+	}
 	g.policy = p
-	baseDir := g.baseDir
-	g.mu.Unlock()
-	return writeAtomicJSON(filepath.Join(baseDir, ".webuddy-platform-policy.json"), p)
+	return nil
 }
 
 func (g *governanceStore) getUserRecord(userID int64) (UserRBACRecord, bool) {
@@ -128,16 +133,19 @@ func (g *governanceStore) getUserRecord(userID int64) (UserRBACRecord, bool) {
 }
 
 func (g *governanceStore) setUserRecord(userID int64, rec UserRBACRecord) error {
-	g.ensureLoaded()
 	g.mu.Lock()
-	g.users[userID] = rec
-	snapshot := make(map[int64]UserRBACRecord, len(g.users))
-	for k, v := range g.users {
-		snapshot[k] = v
+	defer g.mu.Unlock()
+	g.ensureLoadedLocked()
+	if g.loadErr != nil {
+		return g.loadErr
 	}
-	baseDir := g.baseDir
-	g.mu.Unlock()
-	return writeAtomicJSON(filepath.Join(baseDir, ".webuddy-user-rbac.json"), snapshot)
+	snapshot := maps.Clone(g.users)
+	snapshot[userID] = rec
+	if err := saveADEPlatformStateJSON("user_rbac", snapshot); err != nil {
+		return err
+	}
+	g.users = snapshot
+	return nil
 }
 
 func writeAtomicJSON(path string, v any) error {
