@@ -1018,7 +1018,7 @@ function workItemEntryToCollabEntry(e: WorkItemEntry): CollabEntry {
   }
   const isOutcomeReceipt =
     e.kind === 'handoff' &&
-    Boolean(meta && (meta.kind === 'outcome' || meta.status === 'review'));
+    Boolean(meta && (meta.kind === 'outcome' || meta.status === 'review' || meta.source === 'fix_receipt'));
   const isSystemDispatch =
     e.kind === 'handoff' && !isOutcomeReceipt;
   const mappedKind: CollabEntryKind = isSystemDispatch

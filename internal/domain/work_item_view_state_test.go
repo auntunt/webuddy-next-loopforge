@@ -97,6 +97,10 @@ func TestWorkItemViewQuestions(t *testing.T) {
 		{"earlier decision", []WorkItemEntry{q, {ID: "z", Kind: WorkItemEntryKindDecision, CreatedAt: at.Add(-time.Hour)}}, true},
 		{"earlier reply", []WorkItemEntry{q, {ID: "a", Kind: WorkItemEntryKindComment, ParentEntryID: q.ID, CreatedAt: at}}, true},
 		{"audit", []WorkItemEntry{q, {Kind: WorkItemEntryKindAudit, CreatedAt: at.Add(time.Hour)}}, true},
+		{"command ack handoff", []WorkItemEntry{q, {ID: "ack", Kind: WorkItemEntryKindHandoff, MetaJSON: `{"commandId":"cmd-1","status":"applied","runId":"r1"}`, CreatedAt: at.Add(time.Hour)}}, true},
+		{"status handoff", []WorkItemEntry{q, {ID: "st", Kind: WorkItemEntryKindHandoff, MetaJSON: `{"kind":"status","status":"cancelled","round":1}`, CreatedAt: at.Add(time.Hour)}}, true},
+		{"untyped handoff", []WorkItemEntry{q, {ID: "raw", Kind: WorkItemEntryKindHandoff, CreatedAt: at.Add(time.Hour)}}, true},
+		{"receipt with question stance", []WorkItemEntry{q, {ID: "rq", Kind: WorkItemEntryKindHandoff, Stance: "question", MetaJSON: `{"status":"review","source":"loop"}`, CreatedAt: at.Add(time.Hour)}}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			before := slices.Clone(tc.entries)
@@ -110,12 +114,19 @@ func TestWorkItemViewQuestions(t *testing.T) {
 			}
 		})
 	}
-	for _, kind := range []string{WorkItemEntryKindDecision, WorkItemEntryKindCandidate, WorkItemEntryKindHandoff, WorkItemEntryKindReview, WorkItemEntryKindSignoff} {
+	for _, resolver := range []WorkItemEntry{
+		{ID: "a", Kind: WorkItemEntryKindDecision, CreatedAt: at.Add(time.Second)},
+		{ID: "a", Kind: WorkItemEntryKindCandidate, CreatedAt: at.Add(time.Second)},
+		{ID: "a", Kind: WorkItemEntryKindHandoff, MetaJSON: `{"kind":"dispatch","round":2}`, CreatedAt: at.Add(time.Second)},
+		{ID: "a", Kind: WorkItemEntryKindHandoff, MetaJSON: `{"status":"review","source":"loop"}`, CreatedAt: at.Add(time.Second)},
+		{ID: "a", Kind: WorkItemEntryKindReview, CreatedAt: at.Add(time.Second)},
+		{ID: "a", Kind: WorkItemEntryKindSignoff, CreatedAt: at.Add(time.Second)},
+	} {
 		got := ComputeWorkItemViewState(WorkItemViewStateInput{Entries: []WorkItemEntry{
-			{ID: "a", Kind: kind, CreatedAt: at.Add(time.Second)}, q, other,
+			resolver, q, other,
 		}})
 		if got.DisplayLabel != WorkItemLabelDiscussing {
-			t.Errorf("%s did not resolve both questions: %+v", kind, got)
+			t.Errorf("%s/%s did not resolve both questions: %+v", resolver.Kind, resolver.MetaJSON, got)
 		}
 	}
 }
@@ -152,8 +163,18 @@ func TestWorkItemViewRuns(t *testing.T) {
 
 func TestWorkItemViewDispatchTime(t *testing.T) {
 	base := time.Date(2026, 12, 27, 12, 0, 0, 0, time.FixedZone("UTC+8", 8*3600))
-	later, latest := base.Add(time.Hour), base.Add(2*time.Hour)
-	handoffs := []WorkItemEntry{{Kind: WorkItemEntryKindHandoff, CreatedAt: latest}, {Kind: WorkItemEntryKindHandoff, CreatedAt: later}}
+	later, latest, after := base.Add(time.Hour), base.Add(2*time.Hour), base.Add(3*time.Hour)
+	dispatchMeta := `{"kind":"dispatch","round":2,"tool":"codex"}`
+	legacyPlatformMeta := `{"round":2,"runId":"run_1","tool":"codex","requestId":"req_1"}`
+	legacyLoopMeta := `{"instanceId":"loop_1","leaseId":"lease_1","round":2,"status":"running"}`
+	receiptMeta := `{"status":"review","source":"loop","summary":"done"}`
+	fixReceiptMeta := `{"source":"fix_receipt","commitSha":"abc123"}`
+	ackMeta := `{"commandId":"cmd_1","status":"applied","runId":"run_1"}`
+	statusMeta := `{"kind":"status","status":"cancelled","round":2,"tool":"codex","runId":"run_1"}`
+	handoffs := []WorkItemEntry{
+		{Kind: WorkItemEntryKindHandoff, MetaJSON: dispatchMeta, CreatedAt: latest},
+		{Kind: WorkItemEntryKindHandoff, MetaJSON: dispatchMeta, CreatedAt: later},
+	}
 	for _, tc := range []struct {
 		name    string
 		runs    []Run
@@ -163,8 +184,18 @@ func TestWorkItemViewDispatchTime(t *testing.T) {
 		{"started before created", []Run{{StartedAt: base, CreatedAt: later}}, handoffs, base},
 		{"latest start", []Run{{StartedAt: later}, {StartedAt: base}}, handoffs, later},
 		{"created fallback per run", []Run{{StartedAt: base}, {CreatedAt: later}}, handoffs, later},
-		{"handoff only", []Run{{}}, handoffs, latest},
-		{"zero handoff", nil, []WorkItemEntry{{Kind: WorkItemEntryKindHandoff}, {Kind: WorkItemEntryKindComment, CreatedAt: latest}}, time.Time{}},
+		{"dispatch handoff only", []Run{{}}, handoffs, latest},
+		{"legacy platform dispatch", nil, []WorkItemEntry{{Kind: WorkItemEntryKindHandoff, MetaJSON: legacyPlatformMeta, CreatedAt: later}}, later},
+		{"legacy loop dispatch", nil, []WorkItemEntry{{Kind: WorkItemEntryKindHandoff, MetaJSON: legacyLoopMeta, CreatedAt: later}}, later},
+		{"receipts acks and status do not overwrite dispatch", nil, []WorkItemEntry{
+			{Kind: WorkItemEntryKindHandoff, MetaJSON: legacyLoopMeta, CreatedAt: later},
+			{Kind: WorkItemEntryKindHandoff, MetaJSON: receiptMeta, CreatedAt: latest},
+			{Kind: WorkItemEntryKindHandoff, MetaJSON: fixReceiptMeta, CreatedAt: after},
+			{Kind: WorkItemEntryKindHandoff, MetaJSON: ackMeta, CreatedAt: after.Add(time.Minute)},
+			{Kind: WorkItemEntryKindHandoff, MetaJSON: statusMeta, CreatedAt: after.Add(2 * time.Minute)},
+		}, later},
+		{"receipt only never sets dispatch", nil, []WorkItemEntry{{Kind: WorkItemEntryKindHandoff, MetaJSON: receiptMeta, CreatedAt: latest}}, time.Time{}},
+		{"zero handoff", nil, []WorkItemEntry{{Kind: WorkItemEntryKindHandoff, MetaJSON: dispatchMeta}, {Kind: WorkItemEntryKindComment, CreatedAt: latest}}, time.Time{}},
 		{"empty", nil, nil, time.Time{}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

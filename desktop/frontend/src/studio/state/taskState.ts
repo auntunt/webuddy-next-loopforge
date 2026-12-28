@@ -19,6 +19,7 @@ const NON_DISPATCH_EVENT_KINDS = new Set([
   "failed",
   "done",
   "completed",
+  "env_blocked",
 ]);
 
 const NON_DISPATCH_STATUSES = new Set([
@@ -58,6 +59,9 @@ export function isStructuredDispatchEntry(entry: CollabTopicDetail["entries"][nu
     return false;
   }
   if (typeof meta.commandId === "string" && meta.commandId.trim() !== "") return false;
+  if (typeof meta.source === "string" && meta.source.trim().toLowerCase() === "fix_receipt") {
+    return false;
+  }
   if (
     typeof meta.status === "string" &&
     NON_DISPATCH_STATUSES.has(meta.status.trim().toLowerCase())
@@ -68,12 +72,38 @@ export function isStructuredDispatchEntry(entry: CollabTopicDetail["entries"][nu
   const dispatchEvent = eventFields.some((value) =>
     /(^|[._:-])dispatch(ed)?($|[._:-])/i.test(value),
   );
-  return (
+  if (
     dispatchEvent ||
     meta.dispatch === true ||
     meta.dispatched === true ||
     (typeof meta.dispatch === "object" && meta.dispatch !== null && !Array.isArray(meta.dispatch))
-  );
+  ) {
+    return true;
+  }
+
+  // Transitional support for structured dispatch payloads emitted before explicit kind="dispatch".
+  const hasEventId = typeof meta.eventId === "string" && meta.eventId.trim() !== "";
+  if (hasEventId || eventFields.length > 0) return false;
+  const hasLegacyLoopDispatch =
+    typeof meta.instanceId === "string" &&
+    meta.instanceId.trim() !== "" &&
+    typeof meta.leaseId === "string" &&
+    meta.leaseId.trim() !== "" &&
+    typeof meta.status === "string" &&
+    meta.status.trim().toLowerCase() === "running";
+  if (hasLegacyLoopDispatch) return true;
+  const hasLegacyPlatformDispatch =
+    typeof meta.round === "number" &&
+    Number.isFinite(meta.round) &&
+    meta.round > 0 &&
+    typeof meta.tool === "string" &&
+    meta.tool.trim() !== "" &&
+    ("runId" in meta ||
+      "targetDeviceId" in meta ||
+      "requestId" in meta ||
+      "appliedRules" in meta ||
+      "appliedRulesHash" in meta);
+  return hasLegacyPlatformDispatch;
 }
 
 export function taskTimeline(topic: CollabTopic, entries: CollabTopicDetail["entries"]) {

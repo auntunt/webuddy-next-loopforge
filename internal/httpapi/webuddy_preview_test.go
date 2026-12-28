@@ -1406,6 +1406,28 @@ func TestCandidatePreviewLaunchExternalOrigin(t *testing.T) {
 	if *sameOrigin.Isolated || !strings.HasPrefix(sameOrigin.External, "http://example.com:80/app-preview/_cand/cand-external/_auth?code=") {
 		t.Fatalf("same-origin external URL must report originIsolated=false, got isolated=%v url=%q", *sameOrigin.Isolated, sameOrigin.External)
 	}
+
+	// Leading-zero ports and equivalent IPv6 spellings normalize to the same browser origin.
+	for _, tc := range []struct {
+		name     string
+		external string
+		platform string
+		isolated bool
+	}{
+		{"leading-zero https default port", "https://example.org:0443", "https://example.org", false},
+		{"leading-zero http default port", "http://example.com:0080", "http://example.com", false},
+		{"leading-zero non-default port", "https://example.org:08443", "https://example.org:8443", false},
+		{"equivalent IPv6 spelling with default port", "https://[2001:0db8:0000:0000::0001]:0443", "https://[2001:db8::1]", false},
+		{"distinct IPv6 port", "https://[2001:0db8::0001]:8443", "https://[2001:db8::1]", true},
+		{"distinct IPv6 address", "https://[2001:0db8::0002]", "https://[2001:db8::1]", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, ok, isolated := resolveExternalPreviewOriginAgainst(tc.external, "cand-1", tc.platform)
+			if !ok || isolated != tc.isolated {
+				t.Fatalf("resolveExternalPreviewOriginAgainst(%q, %q): ok=%v isolated=%v, want ok=true isolated=%v", tc.external, tc.platform, ok, isolated, tc.isolated)
+			}
+		})
+	}
 }
 
 func TestShouldSkipImplicitSeed_RetriesAfterPartialFailure(t *testing.T) {

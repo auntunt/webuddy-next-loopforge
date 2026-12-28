@@ -785,7 +785,7 @@ func ensureGitExclude(commonGitDir string, patterns []string) error {
 	}
 	effectivePatterns := patterns
 	if removedBlanket {
-		effectivePatterns = ManagedGitExcludePatternsWith(patterns...)
+		effectivePatterns = append(legacyManagedGitExcludePatterns(), patterns...)
 	}
 	var toAdd []string
 	for _, p := range effectivePatterns {

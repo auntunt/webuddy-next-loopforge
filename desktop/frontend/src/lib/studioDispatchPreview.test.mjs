@@ -12,6 +12,8 @@ test('only structured AI sessions and metadata-free Studio sessions count as dis
     { kind: 'dispatch' }, { type: 'dispatched' }, { event: 'run.dispatched' },
     { action: 'local_dispatch' }, { dispatch: true }, { dispatched: true },
     { dispatch: { round: 2 } },
+    { round: 2, runId: 'run-1', tool: 'codex', requestId: 'req-1' },
+    { instanceId: 'loop-1', leaseId: 'lease-1', round: 2, status: 'running' },
   ]) {
     const metaJson = JSON.stringify(meta);
     assert.equal(isStructuredDispatchEntry({ kind: 'ai_session', metaJson }), true, metaJson);
@@ -24,8 +26,10 @@ test('only structured AI sessions and metadata-free Studio sessions count as dis
     '{}',
     '{"event":"progress"}',
     '{"dispatched":false}',
-    '{"kind":"status","status":"cancelled","runId":"run-1","round":2}',
+    '{"kind":"status","status":"cancelled","runId":"run-1","round":2,"tool":"codex"}',
     '{"commandId":"cmd-1","status":"applied","runId":"run-1"}',
+    '{"source":"fix_receipt","authorName":"alice","commitSha":"abc123"}',
+    '{"status":"review","round":2,"runId":"run-1","tool":"codex"}',
     '{"kind":"dispatch","status":"cancelled"}',
     '{"dispatch":true,"commandId":"cmd-1"}',
     '{"round":2,"runId":"run-1"}',

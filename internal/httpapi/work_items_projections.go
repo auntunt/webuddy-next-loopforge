@@ -362,14 +362,17 @@ func buildTicketBudgetProjection(d *deps, scope resolvedTicketScope) ticketBudge
 			paused = true
 		}
 	}
+	newlyTripped := false
 	if tokensUsed >= cfg.TokenLimit && !cfg.CircuitBroken {
 		trip := func(c *repo.WorkItemTicketBudget) {
+			newlyTripped = false
 			// Recheck under the row lock in case another request already tripped or raised the limit.
 			if c.CircuitBroken || tokensUsed < c.TokenLimit {
 				return
 			}
 			c.CircuitBroken = true
 			c.PauseReason = fmt.Sprintf("单工单 Token 消耗已达到熔断上限（%d / %d）并自动暂停", tokensUsed, c.TokenLimit)
+			newlyTripped = true
 		}
 		if budgets == nil {
 			trip(&cfg)
@@ -380,7 +383,7 @@ func buildTicketBudgetProjection(d *deps, scope resolvedTicketScope) ticketBudge
 			cfg = updated
 		}
 	}
-	if (cfg.CircuitBroken || tokensUsed >= cfg.TokenLimit) && d != nil && d.engine != nil {
+	if newlyTripped && d != nil && d.engine != nil {
 		for _, r := range scope.Runs {
 			if (r.Status == "running" || r.Status == "queued") && !r.PauseRequested {
 				if err := d.engine.Pause(r.ID); err == nil {

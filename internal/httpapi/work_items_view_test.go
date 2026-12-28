@@ -105,17 +105,81 @@ func TestTicketBudgetProjectionPersistence(t *testing.T) {
 	if again := buildTicketBudgetProjection(d, scope); !again.CircuitBroken || again.PauseReason != got.PauseReason {
 		t.Fatalf("trip not persisted: %+v", again)
 	}
-	// A still-running run started after (or missed during) the breaker commit must be paused on retry.
-	lateRun := domain.Run{ID: "budget-late-run", Status: "running", CreatedAt: time.Now().UTC(), Usage: domain.TokenUsage{TotalTokens: 10}}
-	if err := store.PutRun(lateRun); err != nil {
+	// Resuming a run after the breaker tripped must NOT be undone by subsequent read-only budget refreshes.
+	resumedRun := domain.Run{ID: "budget-resumed-run", Status: "running", PauseRequested: false, CreatedAt: time.Now().UTC(), Usage: domain.TokenUsage{TotalTokens: 10}}
+	if err := store.PutRun(resumedRun); err != nil {
 		t.Fatal(err)
 	}
-	retryGot := buildTicketBudgetProjection(d, resolvedTicketScope{TicketID: "ticket", Runs: []domain.Run{lateRun}})
-	if !retryGot.CircuitBroken || !retryGot.Paused {
-		t.Fatalf("expected persisted breaker to retry pause: %+v", retryGot)
+	resumedGot := buildTicketBudgetProjection(d, resolvedTicketScope{TicketID: "ticket", Runs: []domain.Run{resumedRun}})
+	if !resumedGot.CircuitBroken || resumedGot.Paused {
+		t.Fatalf("expected persisted breaker to report circuitBroken without re-pausing resumed run: %+v", resumedGot)
 	}
-	if paused, ok := store.RunState(lateRun.ID); !ok || (!paused.PauseRequested && paused.Status != "paused") {
-		t.Fatalf("expected late run paused by persisted breaker, got status=%q pauseRequested=%v", paused.Status, paused.PauseRequested)
+	if after, ok := store.RunState(resumedRun.ID); !ok || after.PauseRequested || after.Status != "running" {
+		t.Fatalf("reading budget must not pause already-resumed run, got status=%q pauseRequested=%v", after.Status, after.PauseRequested)
+	}
+}
+
+func TestWorkItemViewStateListAndDetailAgreeOnHandoffMetadata(t *testing.T) {
+	h := newADEThreeUserHarness(t, [3]string{"Builder", "Reviewer", "Signer"}, "Handoff Meta Project", "Other Project")
+	wi, err := h.store.CreateWorkItem(domain.WorkItem{
+		Title: "Local execution item", ProjectID: h.proj.ID, SignerName: "Signer",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dispatchEntry, _, err := h.store.AppendWorkItemEntry(domain.WorkItemEntry{
+		WorkItemID: wi.ID,
+		Kind:       domain.WorkItemEntryKindHandoff,
+		MetaJSON:   `{"kind":"dispatch","instanceId":"loop-1","leaseId":"lease-1","round":1,"status":"running"}`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(5 * time.Millisecond)
+	if _, _, err := h.store.AppendWorkItemEntry(domain.WorkItemEntry{
+		WorkItemID: wi.ID,
+		Kind:       domain.WorkItemEntryKindHandoff,
+		MetaJSON:   `{"status":"review","source":"loop","summary":"ready for review"}`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := h.store.AppendWorkItemEntry(domain.WorkItemEntry{
+		WorkItemID: wi.ID,
+		Kind:       domain.WorkItemEntryKindQuestion,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := h.store.AppendWorkItemEntry(domain.WorkItemEntry{
+		WorkItemID: wi.ID,
+		Kind:       domain.WorkItemEntryKindHandoff,
+		MetaJSON:   `{"commandId":"cmd-1","status":"applied","runId":"loop-1"}`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	const base = "/api/v1/work-items"
+	for _, path := range []string{base + "?projectId=" + wi.ProjectID, base + "/" + wi.ID, base + "/" + wi.ID + "/delivery-sheet"} {
+		_, raw := h.call(h.cookieA, http.MethodGet, path, nil, http.StatusOK)
+		var body struct {
+			WorkItem domain.WorkItem   `json:"workItem"`
+			Items    []domain.WorkItem `json:"items"`
+		}
+		if err := json.Unmarshal(raw, &body); err != nil {
+			t.Fatal(err)
+		}
+		item := body.WorkItem
+		for _, candidate := range body.Items {
+			if candidate.ID == wi.ID {
+				item = candidate
+			}
+		}
+		got := item.ViewState
+		if got == nil || got.DisplayLabel != domain.WorkItemLabelNeedsAnswer || got.Tone != domain.WorkItemViewToneUrgent {
+			t.Fatalf("%s: command ack hid unanswered question or changed label: %+v", path, got)
+		}
+		if got.LastDispatchedAt == nil || !got.LastDispatchedAt.Equal(dispatchEntry.CreatedAt.UTC()) {
+			t.Fatalf("%s: expected LastDispatchedAt=%v (dispatch only, ignoring receipt/ack), got %v", path, dispatchEntry.CreatedAt.UTC(), got.LastDispatchedAt)
+		}
 	}
 }
 

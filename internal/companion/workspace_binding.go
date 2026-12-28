@@ -326,3 +326,18 @@ func ManagedGitExcludePatterns() []string {
 func ManagedGitExcludePatternsWith(extra ...string) []string {
 	return append(ManagedGitExcludePatterns(), extra...)
 }
+
+// legacyManagedGitExcludePatterns covers all private companion-generated files
+// that could already exist in worktrees created under an older blanket .webuddy
+// exclusion, while keeping .webuddy/ade.yaml visible to Git.
+func legacyManagedGitExcludePatterns() []string {
+	return ManagedGitExcludePatternsWith(
+		".webuddy/baseline.sha256",
+		".webuddy/checkpoint-handoff.md",
+		".webuddy/session-handoff/",
+		".webuddy/drop-active.md",
+		".webuddy/collab-drop.md",
+		".webuddy/task.md",
+		".webuddy/work-items/",
+	)
+}

@@ -1228,6 +1228,7 @@ func (h *workItemsHandlers) dispatchWorkItemInternal(c *gin.Context, wi domain.W
 		AuthorName:   actorName,
 		BodyMarkdown: body,
 		MetaJSON: string(adeMustJSON(map[string]any{
+			"kind":             "dispatch",
 			"round":            updated.ActiveRound,
 			"runId":            updated.ActiveRunID,
 			"tool":             tool,

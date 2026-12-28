@@ -411,8 +411,24 @@ func TestEnsureGitExcludeUpgradesLegacyBlanketEntries(t *testing.T) {
 			if err := os.MkdirAll(filepath.Join(dir, contextDirName), 0o755); err != nil {
 				t.Fatal(err)
 			}
-			for _, rel := range []string{".webuddy/context.md", ".webuddy/loop-prompt.md", ".webuddy/ade.yaml", "debug.local"} {
-				if err := os.WriteFile(filepath.Join(dir, filepath.FromSlash(rel)), []byte("x\n"), 0o600); err != nil {
+			for _, rel := range []string{
+				".webuddy/context.md",
+				".webuddy/loop-prompt.md",
+				".webuddy/checkpoint-handoff.md",
+				".webuddy/session-handoff/wi_1.md",
+				".webuddy/baseline.sha256",
+				".webuddy/drop-active.md",
+				".webuddy/collab-drop.md",
+				".webuddy/task.md",
+				".webuddy/work-items/note.md",
+				".webuddy/ade.yaml",
+				"debug.local",
+			} {
+				full := filepath.Join(dir, filepath.FromSlash(rel))
+				if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(full, []byte("x\n"), 0o600); err != nil {
 					t.Fatal(err)
 				}
 			}

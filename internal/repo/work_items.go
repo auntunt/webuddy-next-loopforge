@@ -618,7 +618,7 @@ func (r *WorkItemsRepo) ListWorkItemViewEntries(workItemIDs []string) (map[strin
 		return out, nil
 	}
 	var rows []workItemEntryRow
-	if err := r.DB.Select("id", "work_item_id", "parent_entry_id", "kind", "created_at").
+	if err := r.DB.Select("id", "work_item_id", "parent_entry_id", "kind", "stance", "meta_json", "created_at").
 		Where("work_item_id IN ?", workItemIDs).
 		Order("created_at ASC, id ASC").
 		Find(&rows).Error; err != nil {

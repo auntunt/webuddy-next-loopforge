@@ -2545,6 +2545,7 @@ func (l *CollabLoops) dispatch(ctx context.Context, s CollabLoopState) {
 		deviceName = name
 	}
 	metaBytes, _ := json.Marshal(map[string]any{
+		"kind":             "dispatch",
 		"requestId":        fmt.Sprintf("%s-%d", s.LeaseID, s.Attempt),
 		"instanceId":       s.ID,
 		"leaseId":          s.LeaseID,

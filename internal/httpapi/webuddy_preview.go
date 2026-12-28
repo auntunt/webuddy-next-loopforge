@@ -17,6 +17,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
@@ -1697,14 +1698,31 @@ func requestOriginFromContext(c *gin.Context) string {
 
 func canonicalPreviewOrigin(raw string) (scheme, host, port string, ok bool) {
 	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+	if err != nil {
 		return "", "", "", false
 	}
-	port = u.Port()
-	if (u.Scheme == "http" && port == "80") || (u.Scheme == "https" && port == "443") {
+	scheme = strings.ToLower(u.Scheme)
+	if (scheme != "http" && scheme != "https") || u.Hostname() == "" {
+		return "", "", "", false
+	}
+	host = strings.ToLower(u.Hostname())
+	if addr, err := netip.ParseAddr(host); err == nil {
+		if addr.Zone() != "" {
+			return "", "", "", false
+		}
+		host = addr.String()
+	}
+	if rawPort := u.Port(); rawPort != "" {
+		n, err := strconv.ParseUint(rawPort, 10, 16)
+		if err != nil || n == 0 {
+			return "", "", "", false
+		}
+		port = strconv.FormatUint(n, 10)
+	}
+	if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
 		port = ""
 	}
-	return u.Scheme, strings.ToLower(u.Hostname()), port, true
+	return scheme, host, port, true
 }
 
 func previewOriginsMatch(a, b string) bool {

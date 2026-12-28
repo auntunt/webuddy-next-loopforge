@@ -1,6 +1,7 @@
 package domain
 
 import (
+	"encoding/json"
 	"slices"
 	"strings"
 	"time"
@@ -65,7 +66,124 @@ func workItemViewStage(wi WorkItem) string {
 	}
 }
 
-func workItemDiscussion(entries []WorkItemEntry) (discussing, unanswered bool, lastHandoff time.Time) {
+type handoffClass uint8
+
+const (
+	handoffOther handoffClass = iota
+	handoffDispatch
+	handoffReceipt
+)
+
+func isNonDispatchHandoffEventKind(v string) bool {
+	switch v {
+	case "status", "outcome", "command_ack", "ack", "cancel", "cancelled", "canceled",
+		"question", "reply", "receipt", "progress", "heartbeat", "review",
+		"blocked", "error", "failed", "done", "completed", "env_blocked":
+		return true
+	default:
+		return false
+	}
+}
+
+func isNonDispatchHandoffStatus(v string) bool {
+	switch v {
+	case "cancelled", "canceled", "failed", "error", "done", "completed",
+		"deferred", "rejected", "applied", "ignored", "review",
+		"waiting_human", "blocked", "stopped", "exited":
+		return true
+	default:
+		return false
+	}
+}
+
+func isDispatchHandoffToken(v string) bool {
+	for _, token := range strings.FieldsFunc(strings.ToLower(strings.TrimSpace(v)), func(r rune) bool {
+		return r == '.' || r == '_' || r == ':' || r == '-'
+	}) {
+		if token == "dispatch" || token == "dispatched" {
+			return true
+		}
+	}
+	return false
+}
+
+func metaString(meta map[string]any, key string) string {
+	v, ok := meta[key].(string)
+	if !ok {
+		return ""
+	}
+	return strings.TrimSpace(v)
+}
+
+func metaPositiveFloat(meta map[string]any, key string) bool {
+	v, ok := meta[key].(float64)
+	return ok && v > 0
+}
+
+func classifyHandoffEntry(entry WorkItemEntry) handoffClass {
+	raw := strings.TrimSpace(entry.MetaJSON)
+	if raw == "" {
+		return handoffOther
+	}
+	var meta map[string]any
+	if err := json.Unmarshal([]byte(raw), &meta); err != nil || meta == nil {
+		return handoffOther
+	}
+	if metaString(meta, "commandId") != "" {
+		return handoffOther
+	}
+	kind := strings.ToLower(metaString(meta, "kind"))
+	status := strings.ToLower(metaString(meta, "status"))
+	source := strings.ToLower(metaString(meta, "source"))
+	if kind == "outcome" || source == "fix_receipt" || status == "review" {
+		return handoffReceipt
+	}
+
+	var eventFields []string
+	for _, key := range []string{"kind", "type", "event", "action"} {
+		if val := strings.ToLower(metaString(meta, key)); val != "" {
+			if isNonDispatchHandoffEventKind(val) {
+				return handoffOther
+			}
+			eventFields = append(eventFields, val)
+		}
+	}
+	if status != "" && isNonDispatchHandoffStatus(status) {
+		return handoffOther
+	}
+	for _, val := range eventFields {
+		if isDispatchHandoffToken(val) {
+			return handoffDispatch
+		}
+	}
+	if b, ok := meta["dispatch"].(bool); ok && b {
+		return handoffDispatch
+	}
+	if b, ok := meta["dispatched"].(bool); ok && b {
+		return handoffDispatch
+	}
+	if sub, ok := meta["dispatch"].(map[string]any); ok && sub != nil {
+		return handoffDispatch
+	}
+
+	// Transitional support for structured dispatch payloads emitted before explicit kind="dispatch".
+	if metaString(meta, "eventId") != "" || len(eventFields) > 0 {
+		return handoffOther
+	}
+	if metaString(meta, "instanceId") != "" && metaString(meta, "leaseId") != "" && status == "running" {
+		return handoffDispatch
+	}
+	if metaPositiveFloat(meta, "round") && metaString(meta, "tool") != "" {
+		for _, key := range []string{"runId", "targetDeviceId", "requestId", "appliedRules", "appliedRulesHash"} {
+			if _, ok := meta[key]; ok {
+				return handoffDispatch
+			}
+		}
+	}
+	return handoffOther
+}
+
+func workItemDiscussion(entries []WorkItemEntry) (discussing, unanswered bool, lastDispatch time.Time) {
 	// Sort references so computing the view never reorders the response timeline.
 	ordered := make([]*WorkItemEntry, len(entries))
 	for i := range entries {
@@ -88,17 +206,29 @@ func workItemDiscussion(entries []WorkItemEntry) (discussing, unanswered bool, l
 			if entry.ParentEntryID != "" {
 				delete(open, entry.ParentEntryID)
 			}
-		case WorkItemEntryKindDecision, WorkItemEntryKindHandoff:
+		case WorkItemEntryKindDecision:
 			discussing = true
-			if entry.Kind == WorkItemEntryKindHandoff && !entry.CreatedAt.IsZero() {
-				lastHandoff = entry.CreatedAt
-			}
 			clear(open)
+		case WorkItemEntryKindHandoff:
+			discussing = true
+			switch classifyHandoffEntry(*entry) {
+			case handoffDispatch:
+				if !entry.CreatedAt.IsZero() {
+					lastDispatch = entry.CreatedAt
+				}
+				clear(open)
+			case handoffReceipt:
+				if strings.EqualFold(strings.TrimSpace(entry.Stance), "question") {
+					open[entry.ID] = struct{}{}
+				} else {
+					clear(open)
+				}
+			}
 		case WorkItemEntryKindCandidate, WorkItemEntryKindReview, WorkItemEntryKindSignoff:
 			clear(open)
 		}
 	}
-	return discussing, len(open) > 0, lastHandoff
+	return discussing, len(open) > 0, lastDispatch
 }
 
 func workItemActor(names ...string) string {
