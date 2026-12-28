@@ -365,6 +365,55 @@ func collectValidatedLegacyADEPlatformStates() ([]string, map[string][]byte, err
 	return order, pending, nil
 }
 
+// ExportValidatedLegacyADEPlatformStatesTSVFile validates every local legacy JSON
+// snapshot and writes the TSV export to outPath with strict owner-only 0600 permissions
+// (refusing symlinks and regardless of caller umask) so sensitive tenant/RBAC/KB/MCP
+// data is never exposed in a world-readable temporary file.
+func ExportValidatedLegacyADEPlatformStatesTSVFile(outPath string) error {
+	clean := strings.TrimSpace(outPath)
+	if clean == "" {
+		return errors.New("empty export output path")
+	}
+	var buf bytes.Buffer
+	if err := ExportValidatedLegacyADEPlatformStatesTSV(&buf); err != nil {
+		return err
+	}
+	if info, err := os.Lstat(clean); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return fmt.Errorf("refusing non-regular export path: %s", clean)
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(clean), ".ade-platform-states-*.tsv")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(buf.Bytes()); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, clean); err != nil {
+		return err
+	}
+	cleanup = false
+	return os.Chmod(clean, 0o600)
+}
+
 // ExportValidatedLegacyADEPlatformStatesTSV validates every local legacy JSON
 // snapshot against its Go schema and writes tab-separated `namespace\t<compact-json>\n`
 // data rows for the operator's manual `LOAD DATA LOCAL INFILE` cutover in

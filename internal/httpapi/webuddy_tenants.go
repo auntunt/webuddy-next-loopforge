@@ -204,6 +204,7 @@ func (s *tenantStore) ensureLoadedLocked() {
 			cp := cloneTenantStateSnapshot(s.state)
 			s.snapCache = &cp
 		} else {
+			s.state = tenantStateSnapshot{}
 			s.snapCache = nil
 		}
 		s.loaded.Store(s.loadErr == nil)
@@ -213,6 +214,7 @@ func (s *tenantStore) ensureLoadedLocked() {
 	raw, found, err := ps.Load("tenants")
 	if err != nil {
 		s.loadErr = err
+		s.state = tenantStateSnapshot{}
 		s.loadedRaw = nil
 		s.snapCache = nil
 		s.loaded.Store(false)
@@ -229,6 +231,7 @@ func (s *tenantStore) ensureLoadedLocked() {
 			cp := cloneTenantStateSnapshot(s.state)
 			s.snapCache = &cp
 		} else {
+			s.state = tenantStateSnapshot{}
 			s.loadedRaw = nil
 			s.snapCache = nil
 		}
@@ -243,6 +246,7 @@ func (s *tenantStore) ensureLoadedLocked() {
 		cp := cloneTenantStateSnapshot(s.state)
 		s.snapCache = &cp
 	} else {
+		s.state = tenantStateSnapshot{}
 		s.snapCache = nil
 	}
 	s.loaded.Store(s.loadErr == nil)
@@ -695,10 +699,15 @@ func (s *tenantStore) activeTenantForUser(userID int64, isPlatformAdmin bool) st
 }
 
 func (s *tenantStore) userTenantRole(tenantID string, userID int64) (string, bool) {
-	s.ensureLoaded()
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	t, ok := s.state.Tenants[strings.TrimSpace(tenantID)]
+	tid := strings.TrimSpace(tenantID)
+	if tid == "" || isUnavailableTenantID(tid) {
+		return "", false
+	}
+	snap, err := s.snapshot()
+	if err != nil {
+		return "", false
+	}
+	t, ok := snap.Tenants[tid]
 	if !ok {
 		return "", false
 	}
@@ -770,25 +779,14 @@ func (s *tenantStore) upsertMember(tenantID string, userID int64, role string) e
 }
 
 func (s *tenantStore) presetSOPEnabledInTenant(tenantID, workflowID string) bool {
-	s.ensureLoaded()
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if s.loadErr != nil {
+	if isUnavailableTenantID(tenantID) {
 		return false
 	}
-	t, ok := s.state.Tenants[strings.TrimSpace(tenantID)]
-	if !ok {
-		return true
+	snap, err := s.snapshot()
+	if err != nil {
+		return false
 	}
-	if t.PresetSOPPolicy != "selected" {
-		return true
-	}
-	for _, id := range t.EnabledPresetSOPIDs {
-		if id == workflowID {
-			return true
-		}
-	}
-	return false
+	return snap.presetSOPEnabled(tenantID, workflowID)
 }
 
 func isCanonicalPresetWorkflowID(id string) bool {

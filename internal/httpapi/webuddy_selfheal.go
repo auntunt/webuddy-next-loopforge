@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -89,7 +90,7 @@ func (s *selfHealStore) mutate(fn func(*[]SelfHealIncident) error) error {
 	})
 }
 
-func (s *selfHealStore) Record(inc SelfHealIncident) SelfHealIncident {
+func (s *selfHealStore) RecordChecked(inc SelfHealIncident) (SelfHealIncident, error) {
 	if inc.ID == "" {
 		inc.ID = fmt.Sprintf("sh-%d", time.Now().UTC().UnixNano())
 	}
@@ -103,9 +104,14 @@ func (s *selfHealStore) Record(inc SelfHealIncident) SelfHealIncident {
 		*items = append(*items, inc)
 		return nil
 	}); err != nil {
-		return SelfHealIncident{}
+		return SelfHealIncident{}, err
 	}
-	return inc
+	return inc, nil
+}
+
+func (s *selfHealStore) Record(inc SelfHealIncident) SelfHealIncident {
+	saved, _ := s.RecordChecked(inc)
+	return saved
 }
 
 func (s *selfHealStore) List() []SelfHealIncident {
@@ -156,14 +162,21 @@ func (s *selfHealStore) MarkReviewed(id, reviewer, note string) (SelfHealInciden
 // and shared sandbox readiness, automatically fixing safe config mismatches
 // and logging every fix into the review ledger.
 func runSelfHealScan(ctx context.Context, store *repo.Store, visibleProjects map[string]bool, actor string) ([]SelfHealIncident, int) {
+	fixed, _, checked, _ := runSelfHealScanChecked(ctx, store, visibleProjects, actor)
+	return fixed, checked
+}
+
+func runSelfHealScanChecked(ctx context.Context, store *repo.Store, visibleProjects map[string]bool, actor string) ([]SelfHealIncident, int, int, error) {
 	if store == nil {
-		return nil, 0
+		return nil, 0, 0, nil
 	}
 	if actor == "" {
 		actor = "platform-auto"
 	}
 	fixed := make([]SelfHealIncident, 0)
+	repairedCount := 0
 	checked := 0
+	var auditErr error
 
 	// 1. Check shared personal conversation sandbox readiness
 	if len(store.ConversationSandboxes("")) == 0 {
@@ -173,7 +186,8 @@ func runSelfHealScan(ctx context.Context, store *repo.Store, visibleProjects map
 			Driver: domain.SandboxDriverNative,
 			Shared: true,
 		}); err == nil {
-			inc := defaultSelfHealStore.Record(SelfHealIncident{
+			repairedCount++
+			inc, recErr := defaultSelfHealStore.RecordChecked(SelfHealIncident{
 				Category:      "sandbox_missing",
 				Actor:         actor,
 				Symptom:       "平台缺少可供个人对话使用的共享工作区沙箱",
@@ -181,7 +195,11 @@ func runSelfHealScan(ctx context.Context, store *repo.Store, visibleProjects map
 				AutoFixAction: "已自动补建共享轻量工作区 generic-native-workspace (driver=native, shared=true)",
 				Status:        "auto_fixed",
 			})
-			fixed = append(fixed, inc)
+			if recErr != nil {
+				auditErr = errors.Join(auditErr, recErr)
+			} else {
+				fixed = append(fixed, inc)
+			}
 		}
 	}
 
@@ -203,7 +221,8 @@ func runSelfHealScan(ctx context.Context, store *repo.Store, visibleProjects map
 			oldBranch := r.DefaultBranch
 			r.DefaultBranch = detected
 			if err := store.PutRepository(r); err == nil {
-				inc := defaultSelfHealStore.Record(SelfHealIncident{
+				repairedCount++
+				inc, recErr := defaultSelfHealStore.RecordChecked(SelfHealIncident{
 					ProjectID:     r.ProjectID,
 					ProjectName:   projects[r.ProjectID],
 					Category:      "repo_branch_mismatch",
@@ -213,11 +232,15 @@ func runSelfHealScan(ctx context.Context, store *repo.Store, visibleProjects map
 					AutoFixAction: fmt.Sprintf("已自动将仓库 %s 的 defaultBranch 从 %q 修正为 %q", r.ID, oldBranch, detected),
 					Status:        "auto_fixed",
 				})
-				fixed = append(fixed, inc)
+				if recErr != nil {
+					auditErr = errors.Join(auditErr, recErr)
+				} else {
+					fixed = append(fixed, inc)
+				}
 			}
 		}
 	}
-	return fixed, checked
+	return fixed, repairedCount, checked, auditErr
 }
 
 // GET /api/webuddy/selfheal/incidents
@@ -261,12 +284,28 @@ func (h *webuddyEnvHandlers) scanSelfHeal(c *gin.Context) {
 	if authRequired() {
 		vis = h.visibleProjectIDSetForRequest(c.Request)
 	}
-	fixed, checked := runSelfHealScan(c.Request.Context(), h.repo, vis, actor)
+	fixed, repairedCount, checked, auditErr := runSelfHealScanChecked(c.Request.Context(), h.repo, vis, actor)
+	if auditErr != nil {
+		status := http.StatusInternalServerError
+		if e, ok := auditErr.(adeMutationError); ok {
+			status = e.status
+		}
+		c.JSON(status, gin.H{
+			"ok":            false,
+			"error":         auditErr.Error(),
+			"checkedRepos":  checked,
+			"repairedCount": repairedCount,
+			"fixedCount":    len(fixed),
+			"fixed":         fixed,
+		})
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{
-		"ok":           true,
-		"checkedRepos": checked,
-		"fixedCount":   len(fixed),
-		"fixed":        fixed,
+		"ok":            true,
+		"checkedRepos":  checked,
+		"repairedCount": repairedCount,
+		"fixedCount":    len(fixed),
+		"fixed":         fixed,
 	})
 }
 

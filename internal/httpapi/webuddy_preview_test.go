@@ -1534,7 +1534,7 @@ async function doLogin(data) {
 		js := `obj.location = '/x'; foo.location.href = '/y'; mylocation = '/z'; foo.window.location.assign(dest); mylocation.href = url;
  const location = '/a'; function f({ location = '/b' } = {}) {}
  var location = url; let location = url; function g(location = url) {} const { a, location = url } = obj;
- const { loc: location = '/renamed', ['computed']: other = 1 } = {}; const { 'quoted': location = '/q' } = {}; const arrowParam = ({ location = '/arrow' }) => location;`
+ const { loc: location = '/renamed', ['computed']: other = 1 } = {}; const { 'quoted': location = '/q' } = {}; const { a = ` + "`${\"bar\"}`" + `, location = '/destruct-tpl' } = {}; const arrowParam = ({ location = '/arrow' }) => location;`
 		got := rewriteJSRootNavStatic(js, prefix)
 		if got != js {
 			t.Fatalf("expected non-global property assignments untouched, got:\n%s", got)
@@ -1959,6 +1959,9 @@ func TestPreviewSubpathDynamicNavigation(t *testing.T) {
  noopStep(), location = '/comma-after-asi';
  const picked = ready ? location = '/ternary-branch' : '/no';
  switch ('go') { case 'go': location = '/switch-case'; break; }
+ location = ` + "`/foo/${\"bar\"}`" + `;
+ location = ` + "`/nested/${`inner-${\"deep\"}`}/${ { k: 'val' }.k }`" + `;
+ const inTplAssign = ` + "`assigned:${location = tplAssignTarget}`" + `;
  const shadowedValue = (() => {
    let location;
    location = getRoute();
@@ -1988,7 +1991,7 @@ const assert=require('node:assert/strict');
 globalThis.window=globalThis.self=globalThis;
 window.navigation=undefined;
 globalThis.document={addEventListener(){}};
-const calls=[], me={}, user={}, data={role:'admin'}, dynamicPath='/dynamic', next='/next', bareDynamic='/bare-dyn', tplTarget='/from-tpl';
+const calls=[], me={}, user={}, data={role:'admin'}, dynamicPath='/dynamic', next='/next', bareDynamic='/bare-dyn', tplTarget='/from-tpl', tplAssignTarget='/from-tpl-assign';
 let seq=0, lineCommentRan=0, blockCommentRan=0;
 const getNext = () => '/asi-'+(++seq);
 const afterLineComment = () => { lineCommentRan++; };
@@ -2015,6 +2018,7 @@ assert.deepEqual(shadowedObj,{href:'/replaced',prevHref:'/custom-href',prevAssig
 assert.equal(queryUrl,'/search?location=London&window.location.href=/bad');
 assert.equal(quotedCall,"fetch('/do-not-touch'); location.assign(bad)");
 assert.equal(tplText,'redirecting via location.href=/search?location=London&window.location.href=/bad after ok');
+assert.equal(inTplAssign,'assigned:'+process.argv[1]+'/from-tpl-assign');
 assert.equal(navRe.test('location=London'),true);
 assert.equal(lineCommentRan,1);
 assert.equal(blockCommentRan,1);
@@ -2036,6 +2040,9 @@ assert.deepEqual(calls,[
  ['href',P+'/comma-after-asi'],
  ['href',P+'/ternary-branch'],
  ['href',P+'/switch-case'],
+ ['href',P+'/foo/bar'],
+ ['href',P+'/nested/inner-deep/val'],
+ ['href',P+'/from-tpl-assign'],
  ['replace',P+'/from-tpl']
 ]);
 `

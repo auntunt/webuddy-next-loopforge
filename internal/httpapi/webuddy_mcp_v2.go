@@ -1067,14 +1067,26 @@ func (h *webuddyMCPv2Handlers) dispatchTool(
 			if pid != "" {
 				scope = map[string]bool{pid: true}
 			}
-			fixed, checked := runSelfHealScan(ctx, h.repo, scope, "agent-mcp")
+			fixed, repairedCount, checked, auditErr := runSelfHealScanChecked(ctx, h.repo, scope, "agent-mcp")
+			if auditErr != nil {
+				return map[string]any{
+					"ok":            false,
+					"action":        action,
+					"checkedRepos":  checked,
+					"repairedCount": repairedCount,
+					"fixedCount":    len(fixed),
+					"fixed":         fixed,
+					"error":         auditErr.Error(),
+				}, pid, action, fmt.Errorf("自愈已完成 %d 项修复，但写入复盘台账失败: %w", repairedCount, auditErr)
+			}
 			return map[string]any{
-				"ok":           true,
-				"action":       action,
-				"checkedRepos": checked,
-				"fixedCount":   len(fixed),
-				"fixed":        fixed,
-				"hint":         "所有自愈动作已自动记入「效能与治理 › 自愈与异常复盘台账」，供团队定期回顾固化。",
+				"ok":            true,
+				"action":        action,
+				"checkedRepos":  checked,
+				"repairedCount": repairedCount,
+				"fixedCount":    len(fixed),
+				"fixed":         fixed,
+				"hint":          "所有自愈动作已自动记入「效能与治理 › 自愈与异常复盘台账」，供团队定期回顾固化。",
 			}, pid, action, nil
 		case "record_incident":
 			symptom := strings.TrimSpace(strArg("symptom"))
@@ -1084,7 +1096,7 @@ func (h *webuddyMCPv2Handlers) dispatchTool(
 			if symptom == "" {
 				return nil, pid, action, fmt.Errorf("record_incident 需要提供 symptom 或 reason")
 			}
-			inc := defaultSelfHealStore.Record(SelfHealIncident{
+			inc, recErr := defaultSelfHealStore.RecordChecked(SelfHealIncident{
 				ProjectID:     pid,
 				Category:      "agent_self_heal",
 				Actor:         "agent-mcp",
@@ -1093,6 +1105,9 @@ func (h *webuddyMCPv2Handlers) dispatchTool(
 				AutoFixAction: strings.TrimSpace(strArg("autoFixAction")),
 				Status:        "needs_review",
 			})
+			if recErr != nil {
+				return nil, pid, action, fmt.Errorf("写入自愈复盘台账失败: %w", recErr)
+			}
 			return map[string]any{
 				"ok":       true,
 				"incident": inc,

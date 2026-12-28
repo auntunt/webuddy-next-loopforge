@@ -501,8 +501,9 @@ func jsIdentEndingAt(src string, endPos int, spans []byte) string {
 func findMatchingJSClose(src string, openPos int, openCh, closeCh byte, spans []byte) int {
 	depth := 1
 	for k := openPos + 1; k < len(src); k++ {
-		if openCh == '{' && k >= 2 && spans[k] == jsSpanCode && spans[k-1] == jsSpanLiteral && src[k-2:k] == "${" {
+		if openCh == '{' && spans[k] == jsSpanTplOpen {
 			depth++
+			continue
 		}
 		if spans[k] != jsSpanCode {
 			continue
@@ -653,7 +654,10 @@ func isJSLocationBinding(src string, start int, spans []byte) bool {
 	depth := 0
 	nextCodeAtZero := -1
 	for k := p; k >= 0; k-- {
-		if k >= 1 && k+1 < len(src) && spans[k+1] == jsSpanCode && spans[k] == jsSpanLiteral && src[k-1:k+1] == "${" && depth > 0 {
+		if spans[k] == jsSpanTplOpen {
+			if depth == 0 {
+				return false
+			}
 			depth--
 			continue
 		}
@@ -859,6 +863,7 @@ const (
 	jsSpanCode byte = iota
 	jsSpanLiteral
 	jsSpanComment
+	jsSpanTplOpen
 )
 
 func hasJSSpanCode(spans []byte) bool {
@@ -929,7 +934,8 @@ func classifyJSSpans(src string) []byte {
 				return i + 1
 			}
 			if src[i] == '$' && i+1 < len(src) && src[i+1] == '{' {
-				fill(start, i+2, jsSpanLiteral)
+				fill(start, i+1, jsSpanLiteral)
+				spans[i+1] = jsSpanTplOpen
 				tplBraces = append(tplBraces, 1)
 				prevByte, prevIdent = '{', ""
 				return i + 2
@@ -1105,16 +1111,18 @@ func scanJSAssignRHS(src string, from int, spans []byte) (int, int) {
 		if spans[k] == jsSpanComment {
 			continue
 		}
+		if spans[k] == jsSpanTplOpen {
+			depth++
+			seen = true
+			exprEnd = k + 1
+			continue
+		}
 		if spans[k] == jsSpanLiteral {
 			seen = true
 			exprEnd = k + 1
 			continue
 		}
 		c := src[k]
-		if k >= 2 && spans[k-1] == jsSpanLiteral && src[k-2:k] == "${" {
-			depth++
-			seen = true
-		}
 		switch c {
 		case '(', '[', '{':
 			depth++

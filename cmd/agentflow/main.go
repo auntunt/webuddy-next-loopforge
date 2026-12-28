@@ -96,14 +96,19 @@ func main() {
 	cliTimeout := flag.Duration("cli-timeout", 80*time.Minute, "total managed CLI operation timeout")
 	browserImage := flag.Bool("browser-image", false, "build or pull the agent browser sidecar image, print its name and exit")
 	exportLegacyState := flag.Bool("export-legacy-platform-state", false, "validate local legacy ADE JSON snapshots and write namespace/payload TSV data to stdout, then exit without connecting to MySQL")
+	exportLegacyStateOut := flag.String("export-legacy-platform-state-out", "", "validate local legacy ADE JSON snapshots and write owner-only (0600) TSV data to the given file path, then exit without connecting to MySQL")
 	verifyLegacyState := flag.Bool("verify-legacy-platform-state", false, "verify (strictly read-only, no DDL) that all existing local legacy ADE JSON snapshots match MySQL before cutover, then exit")
 	flag.Parse()
 	loadDotEnv()
-	if *exportLegacyState {
+	if *exportLegacyState || strings.TrimSpace(*exportLegacyStateOut) != "" {
 		if flag.NArg() != 0 {
 			log.Fatal("platform state export does not accept positional arguments")
 		}
-		if err := httpapi.ExportValidatedLegacyADEPlatformStatesTSV(os.Stdout); err != nil {
+		if outPath := strings.TrimSpace(*exportLegacyStateOut); outPath != "" {
+			if err := httpapi.ExportValidatedLegacyADEPlatformStatesTSVFile(outPath); err != nil {
+				log.Fatalf("export legacy ADE platform state failed: %v", err)
+			}
+		} else if err := httpapi.ExportValidatedLegacyADEPlatformStatesTSV(os.Stdout); err != nil {
 			log.Fatalf("export legacy ADE platform state failed: %v", err)
 		}
 		return

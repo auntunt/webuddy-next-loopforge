@@ -167,6 +167,7 @@ func (g *governanceStore) loadUsersLocked() (map[int64]UserRBACRecord, error) {
 			g.loaded = false
 			g.hasUsersCache = false
 			g.loadedUsersRaw = nil
+			g.users = nil
 			return nil, loadErr
 		}
 		if found {
@@ -191,6 +192,7 @@ func (g *governanceStore) loadUsersLocked() (map[int64]UserRBACRecord, error) {
 		g.loaded = false
 		g.hasUsersCache = false
 		g.loadedUsersRaw = nil
+		g.users = nil
 		return nil, err
 	}
 	if users == nil {

@@ -1238,3 +1238,95 @@ func TestADEPlatformRound5Regressions_SharedKBUnavailableTenant_AutoTestDeleteEr
 		t.Fatalf("expected GET /api/platform/rbac/users to return 503 on corrupt user_rbac, got %d %s", recRBACBad.Code, recRBACBad.Body.String())
 	}
 }
+
+func TestADEPlatformRound6Regressions_StaleTenantRoleOnLoadError_PrivateExportFile_SelfHealAuditFailure(t *testing.T) {
+	dir := isolateADEStores(t)
+	t.Setenv("AGENTFLOW_AUTH_REQUIRED", "1")
+	t.Setenv("AGENTFLOW_SESSION_SECRET", "round6-regressions-secret")
+	t.Setenv("AGENTFLOW_PLATFORM_ADMINS", "root_r6")
+
+	dbPath := filepath.Join(t.TempDir(), "round6.db")
+	db := openADEStore(t, dbPath)
+	srv := New(db, engine.New(db, runtime.NewManager(filepath.Join(dir, "ws"))), tracker.NewService(), "", "")
+
+	root, err := db.CreateLocalAccount("root_r6", "pass-123456", true)
+	checkADEError(t, err)
+	formerAdmin, err := db.CreateLocalAccount("bob_r6", "pass-123456", false)
+	checkADEError(t, err)
+
+	// 1. Prime defaultTenantStore cache with bob_r6 as tenant admin, then simulate a
+	//    SQL load failure (closed DB or corrupt row): userTenantRole / userCanManageTenant
+	//    MUST reject immediately rather than authorizing from stale cached s.state!
+	checkADEError(t, defaultTenantStore.mutateTenantState(func(state *tenantStateSnapshot) error {
+		state.Tenants["team-r6"] = Tenant{
+			ID:      "team-r6",
+			Name:    "Team R6",
+			Slug:    "team-r6",
+			OwnerID: root.ID,
+			Members: []TenantMember{
+				{UserID: root.ID, Role: "owner"},
+				{UserID: formerAdmin.ID, Role: "admin"},
+			},
+		}
+		return nil
+	}))
+	if role, ok := defaultTenantStore.userTenantRole("team-r6", formerAdmin.ID); !ok || role != "admin" {
+		t.Fatalf("expected initial admin role, got %q ok=%v", role, ok)
+	}
+	// Simulate transient SQL decode/load failure on tenants row.
+	savedTenantsRaw, found, err := db.PlatformState.Load("tenants")
+	checkADEError(t, err)
+	if !found {
+		t.Fatal("expected tenants row in SQL")
+	}
+	checkADEError(t, db.PlatformState.Save("tenants", []byte(`"transient-load-failure"`)))
+	if role, ok := defaultTenantStore.userTenantRole("team-r6", formerAdmin.ID); ok || role != "" {
+		t.Fatalf("stale cached tenant role survived SQL failure: role=%q ok=%v", role, ok)
+	}
+	d := deps{repo: db}
+	if d.userCanManageTenant(formerAdmin.ID, false, "team-r6") {
+		t.Fatal("userCanManageTenant authorized formerAdmin using stale cached s.state during SQL load failure")
+	}
+	checkADEError(t, db.PlatformState.Save("tenants", savedTenantsRaw))
+
+	// 2. ExportValidatedLegacyADEPlatformStatesTSVFile writes owner-only 0600 files.
+	checkADEError(t, os.WriteFile(filepath.Join(dir, ".webuddy-shared-kb.json"), []byte(`[]`), 0o600))
+	exportPath := filepath.Join(t.TempDir(), "private-export.tsv")
+	checkADEError(t, ExportValidatedLegacyADEPlatformStatesTSVFile(exportPath))
+	info, err := os.Stat(exportPath)
+	checkADEError(t, err)
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("expected exported TSV file permissions 0600, got %04o", perm)
+	}
+	checkADEError(t, os.Remove(filepath.Join(dir, ".webuddy-shared-kb.json")))
+
+	// 3. Self-heal scan MUST report persistence failure (and NOT append an empty incident)
+	//    when an unmigrated selfheal-incidents.json blocks audit persistence.
+	healPath := defaultSelfHealStore.dataFilePath()
+	checkADEError(t, os.MkdirAll(filepath.Dir(healPath), 0o700))
+	checkADEError(t, os.WriteFile(healPath, []byte(`[]`), 0o600))
+
+	authClient := auth.NewClient(auth.Config{SessionSecret: "round6-regressions-secret"})
+	tok, err := authClient.SignUser(&auth.User{ID: root.ID, LoginName: root.LoginName, AuthTime: time.Now().UTC()})
+	checkADEError(t, err)
+	rootCookie := &http.Cookie{Name: authCookieName, Value: tok}
+
+	reqScan := httptest.NewRequest(http.MethodPost, "/api/webuddy/selfheal/scan", nil)
+	reqScan.AddCookie(rootCookie)
+	recScan := httptest.NewRecorder()
+	srv.ServeHTTP(recScan, reqScan)
+	if recScan.Code < 400 {
+		t.Fatalf("expected POST /api/webuddy/selfheal/scan to report audit persistence failure, got %d %s", recScan.Code, recScan.Body.String())
+	}
+	var scanResp struct {
+		OK            bool               `json:"ok"`
+		Error         string             `json:"error"`
+		RepairedCount int                `json:"repairedCount"`
+		FixedCount    int                `json:"fixedCount"`
+		Fixed         []SelfHealIncident `json:"fixed"`
+	}
+	checkADEError(t, json.Unmarshal(recScan.Body.Bytes(), &scanResp))
+	if scanResp.OK || scanResp.RepairedCount != 1 || scanResp.FixedCount != 0 || len(scanResp.Fixed) != 0 {
+		t.Fatalf("expected repairedCount=1 fixedCount=0 ok=false without empty incident, got %+v", scanResp)
+	}
+}
