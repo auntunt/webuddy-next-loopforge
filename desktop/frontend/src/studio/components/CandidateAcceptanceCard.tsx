@@ -11,6 +11,7 @@ import type { deliverySheet } from '../state/deliverySheet';
 import {
   fetchCandidatePRStatus,
   resolveExternalPreviewUrl,
+  resolvePreviewIframeUrl,
   resolvePreviewLaunchUrl,
   type CandidatePRProgressResponse,
   type CandidatePRProgressStatus,
@@ -391,11 +392,12 @@ export function CandidateAcceptanceCard({
     '点击「立即体验」在隔离应用环境中操作首屏、翻页、刷新、提交与重置，验证原问题已解决且正常流程可用。';
   const isSuperseded = Boolean(candidate.invalidatedByCandidateId);
   const previewLaunchUrl = resolvePreviewLaunchUrl(apiBase, previewState);
+  const iframePreviewUrl = resolvePreviewIframeUrl(previewState, previewLaunchUrl);
   const externalPreviewUrl =
     previewState?.state === 'running' || previewState?.running
       ? resolveExternalPreviewUrl(previewState.externalLaunchUrl, previewLaunchUrl)
       : '';
-  const fullscreen = previewFullscreen && !!previewLaunchUrl;
+  const fullscreen = previewFullscreen && !!iframePreviewUrl;
 
   const ruleCandidate = detail
     ? deriveReusableRuleCandidate({
@@ -696,7 +698,7 @@ export function CandidateAcceptanceCard({
         </div>
       )}
 
-      {previewOpen && (previewLaunchUrl || externalPreviewUrl) && (
+      {previewOpen && (iframePreviewUrl || externalPreviewUrl) && (
         <>
           {fullscreen && (
             <button
@@ -738,7 +740,7 @@ export function CandidateAcceptanceCard({
                 >
                   在浏览器打开体验 ↗
                 </button>
-                {previewLaunchUrl && (
+                {iframePreviewUrl && (
                   <button
                     type="button"
                     data-wb="preview-fullscreen-toggle"
@@ -780,13 +782,13 @@ export function CandidateAcceptanceCard({
                 </button>
               </div>
             </div>
-            {previewLaunchUrl && (
+            {iframePreviewUrl && (
               <div data-wb="preview-stage">
                 <iframe
                   key={`${candidate.id}:${previewNonce}`}
                   title={`隔离应用预览 · ${candidate.versionLabel}`}
                   data-wb="isolated-app-preview-frame"
-                  src={previewLaunchUrl}
+                  src={iframePreviewUrl}
                   sandbox="allow-scripts allow-forms allow-same-origin"
                   referrerPolicy="no-referrer"
                 />

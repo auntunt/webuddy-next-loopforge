@@ -2,7 +2,12 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { workItemToCollabTopic } from '../studio/client.ts';
 import { isStructuredDispatchEntry, taskState, taskTimeline } from '../studio/state/taskState.ts';
-import { resolveExternalPreviewUrl, resolvePreviewLaunchUrl } from '../studio/state/studioFocusHelpers.ts';
+import { taskPresentation } from '../studio/state/taskPresentation.ts';
+import {
+  resolveExternalPreviewUrl,
+  resolvePreviewIframeUrl,
+  resolvePreviewLaunchUrl,
+} from '../studio/state/studioFocusHelpers.ts';
 import { openExternalURL } from './api.ts';
 
 test('only structured AI sessions and metadata-free Studio sessions count as dispatches', () => {
@@ -51,8 +56,8 @@ test('canonical dispatch and entry timestamps supersede only older receipts', ()
   const viewState = { stage: 'running', tone: 'active', lastDispatchedAt: second };
   const topic = workItemToCollabTopic({ status: 'active', activeRound: 2, viewState });
   assert.deepEqual(topic.viewState, viewState);
-  const receipt = { kind: 'fix_receipt', createdAt: first };
-  const freshReceipt = { kind: 'fix_receipt', createdAt: third };
+  const receipt = { kind: 'fix_receipt', createdAt: first, bodyMarkdown: 'Ready' };
+  const freshReceipt = { ...receipt, createdAt: third };
   const session = { kind: 'ai_session', metaJson: '{"kind":"dispatch","round":2}', createdAt: third };
   const cancelled = { kind: 'ai_session', metaJson: '{"kind":"status","status":"cancelled","runId":"run-1","round":2}', createdAt: fourth };
   const ack = { kind: 'ai_session', metaJson: '{"commandId":"cmd-1","status":"applied","runId":"run-1"}', createdAt: fourth };
@@ -62,10 +67,67 @@ test('canonical dispatch and entry timestamps supersede only older receipts', ()
   assert.equal(taskState(topic, { entries: [receipt] }), '讨论中');
   assert.equal(taskState(topic, { entries: [freshReceipt] }), '待验收');
   assert.equal(taskState(topic, { entries: [freshReceipt, cancelled, ack] }), '待验收');
+  assert.equal(taskPresentation(topic, { topic, entries: [receipt] }).label, '正在做');
+  assert.equal(taskPresentation(topic, { topic, entries: [freshReceipt] }).label, '等你确认');
   const invalid = { ...topic, viewState: { lastDispatchedAt: 'invalid' } };
   assert.equal(taskTimeline(invalid, [session]).dispatch, Date.parse(third));
   assert.equal(taskState(invalid, { entries: [receipt] }), '待验收');
   assert.equal(taskState(invalid, { entries: [receipt, cancelled, ack] }), '待验收');
+});
+
+test('server stage supersedes stale topic stage and falls back for missing or unknown values', () => {
+  const topic = { status: 'active', deliveryStage: 'returned' };
+  for (const stage of [' RUNNING ', 'verifying']) {
+    const active = { ...topic, viewState: { stage } };
+    assert.equal(taskState(active), '讨论中');
+    assert.equal(taskPresentation(active).label, '正在做');
+  }
+  const running = { ...topic, deliveryStage: 'running' };
+  const returned = { ...running, viewState: { stage: ' Returned ' } };
+  assert.equal(taskState(returned), '待修改');
+  assert.equal(taskPresentation(returned).label, '没有完成');
+  for (const viewState of [undefined, {}, { stage: '' }, { stage: '  ' }, { stage: 'future' }, { stage: 1 }]) {
+    assert.equal(taskState({ ...topic, viewState }), '待修改');
+    assert.equal(taskPresentation({ ...running, viewState }).label, '正在做');
+  }
+});
+
+test('delivery sheet takes precedence over conflicting server stages', () => {
+  for (const stage of ['running', 'returned', 'signed_off', 'merged', 'deployed']) {
+    const topic = { status: 'active', viewState: { stage } };
+    for (const [deliveryStage, label] of [
+      ['tech_ready', '等你确认'], ['business_accepted', '已完成'],
+      ['returned', '没有完成'], ['in_verification', '正在做'],
+    ]) {
+      const detail = { topic, entries: [], deliverySheet: { deliveryStage } };
+      assert.equal(taskPresentation(topic, detail).label, label, stage + ' / ' + deliveryStage);
+    }
+  }
+});
+
+test('iframe uses only a running, explicitly isolated absolute HTTP(S) launch or a safe fallback', () => {
+  const base = 'http://localhost:9000';
+  const externalLaunchUrl = 'https://preview.example.org/auth?code=one';
+  const state = { state: 'running', originIsolated: true, externalLaunchUrl };
+  const fallback = resolvePreviewLaunchUrl(base, { ...state, authBootstrapUrl: '/auth?code=two' });
+  assert.equal(fallback, base + '/auth?code=two');
+  assert.equal(resolvePreviewIframeUrl(state, fallback), externalLaunchUrl);
+  assert.equal(resolvePreviewIframeUrl(state, ''), externalLaunchUrl);
+  assert.equal(resolvePreviewIframeUrl({ ...state, state: 'queued' }, fallback), '');
+  for (const originIsolated of [false, undefined, 'true']) {
+    assert.equal(resolvePreviewIframeUrl({ ...state, originIsolated }, fallback), fallback);
+  }
+  for (const unsafe of [
+    undefined, '', 42, 'javascript:alert(1)', 'data:text/html,test', 'file:///a',
+    '/relative', '//other.example/path', 'https://[', 'http:bad', 'invalid',
+  ]) {
+    assert.equal(resolvePreviewIframeUrl({ ...state, externalLaunchUrl: unsafe }, fallback), fallback);
+    assert.equal(resolvePreviewIframeUrl({ running: true }, unsafe), '');
+  }
+  for (const authUrl of ['data:text/html,test', 'javascript:alert(1)', 'file:///a', 'https://[', '//other.example']) {
+    assert.equal(resolvePreviewLaunchUrl(base, { running: true, authUrl }), '');
+  }
+  assert.equal(resolvePreviewLaunchUrl('file:///local', { running: true, previewUrl: '/app' }), '');
 });
 
 test('external previews prefer the browser URL and allow only HTTP(S)', () => {
@@ -73,6 +135,7 @@ test('external previews prefer the browser URL and allow only HTTP(S)', () => {
   const external = 'https://preview.example.org/demo';
   assert.equal(resolveExternalPreviewUrl(external, preview), external);
   assert.equal(resolveExternalPreviewUrl(external, ''), external);
+  assert.equal(resolveExternalPreviewUrl(42, preview), '');
   assert.equal(resolveExternalPreviewUrl(undefined, preview), 'http://localhost:9000/app');
   assert.equal(resolveExternalPreviewUrl('/external', preview), 'http://localhost:9000/external');
   for (const unsafe of ['javascript:alert(1)', 'data:text/plain,test', 'file:///local', 'https://[', 'invalid']) {

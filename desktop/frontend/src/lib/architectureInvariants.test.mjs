@@ -57,3 +57,13 @@ test('all five Studio views use the shared monitor and delegate local freeze', (
     assert.doesNotMatch(view, /\/candidates\/cand_local\/local-freeze/, name);
   }
 });
+
+test('both work item detail views use the shared controller and question list', () => {
+  for (const name of ['CanvasDetail', 'TaskFocusView']) {
+    const view = source('studio/components/' + name + '.tsx');
+    assert.match(view, /^import\s+\{[^}]*\buseWorkItemDetailController\b[^}]*\}\s+from\s+['"]\.\.\/state\/useWorkItemDetailController['"]/m, name);
+    assert.match(view, /\buseWorkItemDetailController\s*\(/, name);
+    assert.match(view, /^import\s+\{[^}]*\bWorkItemQuestionList\b[^}]*\}\s+from\s+['"]\.\/WorkItemQuestionList['"]/m, name);
+    assert.match(view, /<WorkItemQuestionList[\s/>]/, name);
+  }
+});

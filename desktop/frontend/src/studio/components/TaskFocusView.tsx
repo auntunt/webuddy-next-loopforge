@@ -7,11 +7,6 @@ import {
   FileIcon,
   FileTextIcon,
 } from 'lucide-react';
-import {
-  clearCanvasDetailDraft,
-  loadCanvasDetailDraft,
-  saveCanvasDetailDraft,
-} from '../../lib/inAppEntry';
 import ChatMarkdown, {
   Button,
   Select,
@@ -23,35 +18,28 @@ import ChatMarkdown, {
   TooltipPopup,
   TooltipTrigger,
 } from '../adapters/ui';
-import { randomUUID, useStableCallback } from '../adapters/utils';
+import { useStableCallback } from '../adapters/utils';
 import {
   webuddyCompanionApi as api,
-  type CollabBlockingQuestion,
   type CollabTopic,
   type CollabTopicDetail,
 } from '../client';
 import { displayName, matchLocalProject } from '../state/canvas';
 import { splitThreadSource } from '../state/chatShare';
-import { deliverySheet } from '../state/deliverySheet';
 import {
   buildConfirmReviewDeliveryPayload,
   buildNormalQuestionReplyPayload,
-  evaluateAmbiguousReviewConfirm,
   executeQuestionActionOnce,
-  extractReviewConfirmContext,
   findRejectedReviewConfirmDraft,
-  formatReviewConfirmErrorMessage,
-  isReviewConfirmStaleError,
 } from '../state/reviewConfirm';
 import {
   shouldShowConfirmDecision,
-  shouldShowLocalStart,
   type ViewerIdentity,
 } from '../state/studioFocusHelpers';
-import { taskPresentation } from '../state/taskPresentation';
 import { taskState } from '../state/taskState';
-import { resolveRetryDevice, type DispatchDeviceCandidate } from '../state/unifiedTakeover';
+import type { DispatchDeviceCandidate } from '../state/unifiedTakeover';
 import type { LiveWorkspaceMonitor } from '../state/useStudioCanvas';
+import { useWorkItemDetailController } from '../state/useWorkItemDetailController';
 import { CandidateAcceptanceCard } from './CandidateAcceptanceCard';
 import { fileSize } from './CommandComposer';
 import { DeliverySheetPanel, type SheetHandle } from './DeliverySheetPanel';
@@ -61,6 +49,7 @@ import { LiveWorkspaceMonitorBar } from './LiveWorkspaceMonitorBar';
 import { RunProgress, useTaskRun } from './RunProgress';
 import { Avatar, latestDecision, relativeTime, taskUpdatedAt, useRelativeClock } from './TaskBoard';
 import { TaskOutcomeCard } from './TaskOutcomeCard';
+import { WorkItemQuestionList } from './WorkItemQuestionList';
 
 export function TaskFocusView({
   base,
@@ -122,27 +111,12 @@ export function TaskFocusView({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
-  const [previewOpen, setPreviewOpen] = useState(false);
-  const [prStatusRevision, setPrStatusRevision] = useState(0);
   const [fetchedUser, setFetchedUser] = useState<ViewerIdentity | null>(null);
-  const initialDraft = loadCanvasDetailDraft(topic.id);
-  const [feedbackOpen, setFeedbackOpen] = useState(initialDraft.editing);
-  const [feedbackText, setFeedbackText] = useState(initialDraft.loopFeedback);
-  const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>(initialDraft.replyDrafts);
 
   const run = useTaskRun(topic);
   const [project, setProject] = useState(
     matchLocalProject(projects, topic.projectId)?.id ?? projects[0]?.id ?? '',
   );
-  const [retryDeviceOverride, setRetryDeviceOverride] = useState<string | null>(null);
-
-  useEffect(() => {
-    const restored = loadCanvasDetailDraft(topic.id);
-    setFeedbackOpen(restored.editing);
-    setFeedbackText(restored.loopFeedback);
-    setReplyDrafts(restored.replyDrafts);
-    setRetryDeviceOverride(null);
-  }, [topic.id]);
 
   // Resolve logged-in viewer identity if neither prop nor deliverySheet provides it yet.
   useEffect(() => {
@@ -177,23 +151,33 @@ export function TaskFocusView({
     };
   }, []);
 
-  const setFeedbackOpenPersisted = (next: boolean) => {
-    setFeedbackOpen(next);
-    saveCanvasDetailDraft(topic.id, { editing: next });
-  };
-  const setFeedbackTextPersisted = (next: string) => {
-    setFeedbackText(next);
-    saveCanvasDetailDraft(topic.id, { loopFeedback: next });
-  };
-  const updateReplyDraftsPersisted = (
-    updater: (old: Record<string, string>) => Record<string, string>,
-  ) => {
-    setReplyDrafts((old) => {
-      const next = updater(old);
-      saveCanvasDetailDraft(topic.id, { replyDrafts: next });
-      return next;
-    });
-  };
+  async function perform(action: () => Promise<void>) {
+    setBusy(true);
+    setError('');
+    try {
+      await action();
+    } catch (e) {
+      setError(String(e).replace(/^Error:\s*/, ''));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const {
+    presentation, sheet, candidate, canStartLocally, questionList,
+    previewOpen, setPreviewOpen, prStatusRevision, handleSheetChanged, handleSignoffSuccess,
+    resolveRetryDevice, selectRetryDevice,
+    feedbackOpen, feedbackText, setFeedbackOpen, setFeedbackText, clearFeedback, queueFollowUp,
+  } = useWorkItemDetailController({
+    base, topic, detail, loop: detail?.loop, currentUser: effectiveUser,
+    busy, offline, perform, onRefresh, notify, onSelectDevice,
+    review: {
+      buildNormalQuestionReplyPayload,
+      buildConfirmReviewDeliveryPayload,
+      executeQuestionActionOnce,
+      findRejectedReviewConfirmDraft,
+    },
+  });
 
   const queue = useRef(Promise.resolve());
   const save = useStableCallback(async (text: string) => {
@@ -211,18 +195,9 @@ export function TaskFocusView({
   }, [draft, topic.docMarkdown, save]);
 
   const state = taskState(topic, detail, run.label);
-  const presentation = taskPresentation(topic, detail, null, undefined, detail?.loop);
   const sheetRef = useRef<SheetHandle>(null);
-  const sheet = deliverySheet(detail);
-  const candidate = sheet.current;
   const hasCandidate = Boolean(candidate || (detail?.deliverySheet?.candidates?.length ?? 0) > 0);
   const showConfirmDecision = Boolean(detail) && shouldShowConfirmDecision(topic, detail);
-  const canStartLocally = shouldShowLocalStart({
-    topic,
-    detail,
-    currentUser: effectiveUser,
-  });
-
   const action: 'review' | 'decide' | 'start' | 'deliver' | 'reopen' | null =
     topic.status === 'resolved' || state === '已交付' || state === '已结项'
       ? 'reopen'
@@ -251,66 +226,23 @@ export function TaskFocusView({
   const isRetryState = state === '没有完成' || state === '已停止';
   const retryDevice =
     devices && devices.length > 0 && currentDevice
-      ? resolveRetryDevice(topic, detail, devices, currentDevice, retryDeviceOverride)
+      ? resolveRetryDevice(devices, currentDevice)
       : currentDevice;
 
-  const act = async () => {
+  const act = () => {
     if (!action) return;
-    setBusy(true);
-    setError('');
-    try {
+    return perform(async () => {
       if (draft !== undefined && draft !== topic.docMarkdown) await save(draft);
       await onAction(action, project, action === 'start' ? retryDevice : undefined);
-      if (action === 'deliver' || action === 'reopen') {
-        setPrStatusRevision((n) => n + 1);
-      }
-    } catch (e) {
-      setError(String(e).replace(/^Error:\s*/, ''));
-    }
-    setBusy(false);
+      if (action === 'deliver' || action === 'reopen') handleSignoffSuccess();
+    });
   };
 
-  const handleSheetChanged = useCallback(async () => {
-    const res = await onRefresh();
-    setPrStatusRevision((n) => n + 1);
-    return res;
-  }, [onRefresh]);
-
-  const handleSignoffSuccess = useCallback(() => {
-    setPrStatusRevision((n) => n + 1);
-  }, []);
-
-  const submitFeedback = async () => {
+  const submitFeedback = () => {
     const trimmed = feedbackText.trim();
     if (!trimmed || busy || offline) return;
-    setBusy(true);
-    setError('');
-    try {
-      try {
-        const res = await api.followUpCollabTopic(base, topic.id, {
-          feedback: trimmed,
-          ...(candidate ? { candidateId: candidate.id, parentEntryId: candidate.id } : {}),
-          requestId: randomUUID(),
-        });
-        void api.pollCollabCommands(base).catch(() => {});
-        await onRefresh();
-        setPrStatusRevision((n) => n + 1);
-        const targetName =
-          res.targetDeviceName || displayName(topic.executorDeviceName || '') || '执行设备';
-        notify(
-          res.deliveryState === 'pending_next_round' || res.pendingNextRound
-            ? res.message || '这条意见已保存。当前一轮已开始，签收人可将它加入下一轮或选择忽略。'
-            : res.deliveryState === 'waiting_rule_fix'
-              ? res.message || '修改要求已保存，等待规则精简'
-              : res.deliveryState === 'unassigned'
-                ? '修改已保存并加入待处理队列，待执行设备领取或手动启动'
-                : res.deviceOnline
-                  ? `修改已保存，正在送达 ${targetName}（等待接收）`
-                  : `修改已保存。${targetName}恢复后继续，无需再次提交`,
-        );
-      } catch (err) {
-        const httpErr = err as { routeMissing?: boolean };
-        if (!httpErr?.routeMissing) throw err;
+    return perform(async () => {
+      if (!(await queueFollowUp(trimmed, handleSheetChanged))) {
         await api.createCollabEntry(base, topic.id, {
           kind: 'comment',
           bodyMarkdown: trimmed,
@@ -319,128 +251,7 @@ export function TaskFocusView({
         await onRefresh();
         notify('验收意见已保存到讨论记录');
       }
-      setFeedbackOpenPersisted(false);
-      setFeedbackTextPersisted('');
-      clearCanvasDetailDraft(topic.id);
-    } catch (e) {
-      setError(String(e).replace(/^Error:\s*/, ''));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const inFlightQuestionsRef = useRef(new Set<string>());
-  const hydratedRejectedConfirmRef = useRef(new Set<string>());
-  const [confirmErrors, setConfirmErrors] = useState<Record<string, string>>({});
-  const [questionBusyId, setQuestionBusyId] = useState('');
-
-  const reviewConfirmCtx = extractReviewConfirmContext(topic, detail);
-
-  useEffect(() => {
-    const qs = detail?.questions || [];
-    const cmds = detail?.commands || [];
-    for (const q of qs) {
-      const rej = findRejectedReviewConfirmDraft(q, cmds);
-      if (!rej) continue;
-      const key = `${topic.id}:${rej.commandId}`;
-      if (hydratedRejectedConfirmRef.current.has(key)) continue;
-      hydratedRejectedConfirmRef.current.add(key);
-      if (rej.text) {
-        updateReplyDraftsPersisted((old) =>
-          (old[q.questionId] || '').trim() ? old : { ...old, [q.questionId]: rej.text },
-        );
-      }
-      setConfirmErrors((old) => ({
-        ...old,
-        [q.questionId]: `旧审查确认已被执行端拒绝：${rej.reason || '工作区或审查快照已发生变化'}。原快照已作废且未生成交付候选，已为你恢复刚才输入的说明，可修改后点击「答复并继续」重新执行审查。`,
-      }));
-    }
-  }, [topic.id, detail?.questions, detail?.commands]);
-
-  const submitQuestionReply = async (q: CollabBlockingQuestion) => {
-    const payload = buildNormalQuestionReplyPayload(replyDrafts[q.questionId] ?? '', randomUUID());
-    if (!payload || busy || offline) return;
-    const key = `${topic.id}:${q.questionId}`;
-    await executeQuestionActionOnce(inFlightQuestionsRef.current, key, async () => {
-      setBusy(true);
-      setQuestionBusyId(q.questionId);
-      setError('');
-      setConfirmErrors((old) => {
-        if (!old[q.questionId]) return old;
-        const next = { ...old };
-        delete next[q.questionId];
-        return next;
-      });
-      try {
-        const res = await api.replyCollabQuestion(base, topic.id, q.questionId, payload);
-        updateReplyDraftsPersisted((old) => {
-          const next = { ...old };
-          delete next[q.questionId];
-          return next;
-        });
-        void api.pollCollabCommands(base).catch(() => {});
-        await onRefresh();
-        notify(
-          res.deviceOnline ? '已答复，等待执行端接收' : '已答复。执行设备恢复后将继续，无需重复提交',
-        );
-      } catch (e) {
-        setError(String(e).replace(/^Error:\s*/, ''));
-      } finally {
-        setBusy(false);
-        setQuestionBusyId('');
-      }
-    });
-  };
-
-  const confirmAmbiguousReview = async (q: CollabBlockingQuestion) => {
-    const payload = buildConfirmReviewDeliveryPayload(
-      q,
-      reviewConfirmCtx,
-      replyDrafts[q.questionId] ?? '',
-      randomUUID(),
-    );
-    if (!payload || busy || offline) {
-      const check = evaluateAmbiguousReviewConfirm(q, reviewConfirmCtx);
-      if (check.isAmbiguousReview && !check.eligible && check.staleReason) {
-        setConfirmErrors((old) => ({ ...old, [q.questionId]: check.staleReason }));
-      }
-      return;
-    }
-    const key = `${topic.id}:${q.questionId}`;
-    await executeQuestionActionOnce(inFlightQuestionsRef.current, key, async () => {
-      setBusy(true);
-      setQuestionBusyId(q.questionId);
-      setError('');
-      setConfirmErrors((old) => {
-        if (!old[q.questionId]) return old;
-        const next = { ...old };
-        delete next[q.questionId];
-        return next;
-      });
-      try {
-        const res = await api.replyCollabQuestion(base, topic.id, q.questionId, payload);
-        updateReplyDraftsPersisted((old) => {
-          const next = { ...old };
-          delete next[q.questionId];
-          return next;
-        });
-        void api.pollCollabCommands(base).catch(() => {});
-        await onRefresh();
-        notify(
-          res.deviceOnline
-            ? '已提交人工审查确认，等待执行端核验快照并交付'
-            : '已保存人工审查确认；执行设备恢复后将核验快照一致性再交付',
-        );
-      } catch (e) {
-        const msg = formatReviewConfirmErrorMessage(e);
-        setConfirmErrors((old) => ({ ...old, [q.questionId]: msg }));
-        if (isReviewConfirmStaleError(e)) {
-          await onRefresh().catch(() => {});
-        }
-      } finally {
-        setBusy(false);
-        setQuestionBusyId('');
-      }
+      clearFeedback();
     });
   };
 
@@ -512,8 +323,6 @@ export function TaskFocusView({
     ...projects.map((p) => ({ value: p.id, label: p.name })),
   ];
 
-  const questions = [...presentation.openQuestions, ...presentation.repliedQuestions];
-
   return (
     <section
       data-wb="focus"
@@ -566,11 +375,7 @@ export function TaskFocusView({
                   aria-label="选择重试执行 Agent"
                   data-wb="field"
                   value={retryDevice.id}
-                  onChange={(e) => {
-                    const nextId = e.target.value;
-                    setRetryDeviceOverride(nextId);
-                    onSelectDevice?.(nextId);
-                  }}
+                  onChange={(e) => selectRetryDevice(e.target.value)}
                 >
                   {devices.map((d) => (
                     <option key={d.id} value={d.id} disabled={d.status === 'offline'}>
@@ -713,99 +518,10 @@ export function TaskFocusView({
           );
         })()}
 
-        {questions.map((q) => {
-          const replied = q.status === 'replied';
-          const qDraft = replyDrafts[q.questionId] ?? '';
-          const confirmEval = evaluateAmbiguousReviewConfirm(q, reviewConfirmCtx);
-          const qBusy = busy || questionBusyId === q.questionId;
-          return (
-            <div key={q.questionId} data-wb="blocking-question">
-              <strong>
-                {replied
-                  ? '已答复 · 等待执行端接收'
-                  : detail?.workSummary?.forMe === false && q.assignee
-                    ? `等待 ${displayName(q.assignee)} 决定`
-                    : '需要你决定'}
-                {q.round ? ` · 第 ${q.round} 轮` : ''}
-                {q.assignee ? ` · 负责确认：${displayName(q.assignee)}` : ''}
-              </strong>
-              <p>{q.prompt}</p>
-              {q.impact && <small>影响：{q.impact}</small>}
-              {replied ? (
-                <small>
-                  已提交答复：{q.reply || ''}（执行设备确认接收后才会恢复为「正在做」）
-                </small>
-              ) : (
-                <>
-                  {(q.options?.length ?? 0) > 0 && (
-                    <div data-wb="question-options">
-                      {q.options!.map((opt) => (
-                        <button
-                          key={opt}
-                          type="button"
-                          onClick={() =>
-                            updateReplyDraftsPersisted((old) => ({ ...old, [q.questionId]: opt }))
-                          }
-                        >
-                          {opt}
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                  {!confirmEval.isAmbiguousReview && confirmErrors[q.questionId] && (
-                    <div role="alert" data-wb="review-confirm-error">
-                      <p>{confirmErrors[q.questionId]}</p>
-                    </div>
-                  )}
-                  <form
-                    data-wb="session-input"
-                    onSubmit={(e) => {
-                      e.preventDefault();
-                      if (qDraft.trim()) void submitQuestionReply(q);
-                    }}
-                  >
-                    <textarea
-                      aria-label={`答复 ${q.prompt}`}
-                      placeholder={
-                        confirmEval.isAmbiguousReview
-                          ? '输入普通答复（重跑审查），或填写人工核对说明后再显式点击下方「确认当前快照并交付」'
-                          : '输入决定（仅用于本次任务，不会自动升级为全员规则）'
-                      }
-                      rows={2}
-                      value={qDraft}
-                      onChange={(e) =>
-                        updateReplyDraftsPersisted((old) => ({
-                          ...old,
-                          [q.questionId]: e.target.value,
-                        }))
-                      }
-                    />
-                    <button type="submit" disabled={qBusy || offline || !qDraft.trim()}>
-                      答复并继续
-                    </button>
-                  </form>
-                  <ReviewConfirmSnapshotPanel
-                    evalState={confirmEval}
-                    busy={qBusy}
-                    offline={offline}
-                    draft={qDraft}
-                    error={confirmErrors[q.questionId]}
-                    onConfirm={() => void confirmAmbiguousReview(q)}
-                    onRefresh={() => {
-                      setConfirmErrors((old) => {
-                        if (!old[q.questionId]) return old;
-                        const next = { ...old };
-                        delete next[q.questionId];
-                        return next;
-                      });
-                      void onRefresh();
-                    }}
-                  />
-                </>
-              )}
-            </div>
-          );
-        })}
+        <WorkItemQuestionList
+          {...questionList}
+          renderReviewConfirm={(props) => <ReviewConfirmSnapshotPanel {...props} />}
+        />
 
         {candidate && (
           <div data-wb="focus-acceptance">
@@ -821,7 +537,7 @@ export function TaskFocusView({
               disabled={offline}
               busy={busy}
               prStatusRevision={prStatusRevision}
-              onGiveFeedback={() => setFeedbackOpenPersisted(true)}
+              onGiveFeedback={() => setFeedbackOpen(true)}
               onOpenSignoff={() =>
                 sheet.canSign
                   ? sheetRef.current?.openSignoff()
@@ -844,7 +560,7 @@ export function TaskFocusView({
                   placeholder="写下你的修改意见或验收反馈…"
                   rows={2}
                   value={feedbackText}
-                  onChange={(e) => setFeedbackTextPersisted(e.target.value)}
+                  onChange={(e) => setFeedbackText(e.target.value)}
                 />
                 <button type="submit" disabled={busy || offline || !feedbackText.trim()}>
                   {busy ? '提交中…' : '提交意见'}
@@ -852,7 +568,7 @@ export function TaskFocusView({
                 <button
                   type="button"
                   disabled={busy}
-                  onClick={() => setFeedbackOpenPersisted(false)}
+                  onClick={() => setFeedbackOpen(false)}
                 >
                   收起
                 </button>
