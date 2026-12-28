@@ -87,49 +87,7 @@ func buildAutoCandidatePRTitleBody(wi domain.WorkItem, cand domain.Candidate) (s
 }
 
 func (s *Service) resolveLocalCandidateRepoPaths(ctx context.Context, explicit, topicID, repoID, projectID string) []string {
-	seen := map[string]bool{}
-	var paths []string
-	add := func(p string) {
-		p = strings.TrimSpace(p)
-		if p == "" {
-			return
-		}
-		abs := expandHome(p)
-		if seen[abs] {
-			return
-		}
-		seen[abs] = true
-		paths = append(paths, abs)
-	}
-	add(explicit)
-	if s.Worktrees != nil {
-		list := s.Worktrees.List(ctx, nil)
-		for _, wt := range list {
-			if wt.Exists && !wt.LocalOnly && topicID != "" && wt.TicketID == topicID {
-				add(wt.Path)
-			}
-		}
-		if repoID != "" {
-			for _, wt := range list {
-				if wt.Exists && !wt.LocalOnly && wt.RepoID == repoID {
-					add(wt.Path)
-				}
-			}
-		}
-		if projectID != "" {
-			for _, wt := range list {
-				if wt.Exists && !wt.LocalOnly && wt.ProjectID == projectID {
-					add(wt.Path)
-				}
-			}
-		}
-	}
-	cfg := s.Config()
-	add(cfg.ResolveRepoPath("", repoID, projectID, ""))
-	if projectID != "" {
-		add(cfg.ResolveRepoPath("", "project:"+projectID, "", ""))
-	}
-	return paths
+	return workspaceBindings.ResolveCandidateRepoPaths(ctx, s.Worktrees, s.Config(), explicit, topicID, repoID, projectID)
 }
 
 func (s *Service) selectLocalRepoContainingCommit(ctx context.Context, candidates []string, commitSHA string) string {

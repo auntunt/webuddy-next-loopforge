@@ -409,6 +409,9 @@ func (s *Service) ResumeWorkspaceSession(ctx context.Context, req ResumeWorkspac
 	if writeErr != nil {
 		return out, fmt.Errorf("写入会话交接文件失败: %w", writeErr)
 	}
+	if commonDir, err := canonicalGitCommonDir(ctx, wt.Path); err == nil && commonDir != "" {
+		_ = ensureGitExclude(commonDir, ManagedGitExcludePatternsWith(handoffRel))
+	}
 	out.HandoffPath = filepath.Join(wt.Path, filepath.FromSlash(handoffRel))
 
 	if req.Wake {
@@ -669,7 +672,7 @@ func (s *Service) FreezeCandidateSnapshot(ctx context.Context, req FreezeCandida
 	if err != nil || commonDir == "" {
 		return out, fmt.Errorf("worktree is not a valid git repository: %w", err)
 	}
-	_ = ensureGitExclude(commonDir, []string{".webuddy/context*", ".webuddy/notes.md", ".webuddy/*.json", ".webuddy-handoff.md", ".webuddy-tmh-mcp.json"})
+	_ = ensureGitExclude(commonDir, ManagedGitExcludePatterns())
 
 	candID := strings.TrimSpace(req.CandidateID)
 	if candID == "" {
@@ -1251,7 +1254,7 @@ func (s *Service) TakeoverFrozenCandidate(ctx context.Context, req TakeoverFroze
 	}
 
 	defer lockRepo(commonDir)()
-	_ = ensureGitExclude(commonDir, []string{".webuddy/context*", ".webuddy/notes.md", ".webuddy/*.json", ".webuddy-handoff.md", ".webuddy-tmh-mcp.json"})
+	_ = ensureGitExclude(commonDir, ManagedGitExcludePatterns())
 
 	// Determine a clean independent worktree directory (NEVER touching or overwriting dirty local repos/worktrees).
 	wtBaseRoot := strings.TrimSpace(req.TargetWorktreeRoot)

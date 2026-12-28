@@ -481,7 +481,7 @@ func buildOnboardingStatus(ctx context.Context, svc *Service, ver *OnboardingSes
 	if svc.Worktrees != nil {
 		wtCount = len(svc.Worktrees.List(ctx, svc.PTYs.List()))
 	}
-	localExecEnabled := cfg.Runner.Enabled || len(cfg.RepoPaths) > 0 || wtCount > 0
+	localExecEnabled := cfg.Runner.Enabled || HasRepoPaths(cfg) || wtCount > 0
 
 	st := OnboardingStatus{
 		TeamConnected:         false,

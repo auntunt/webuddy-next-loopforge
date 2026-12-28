@@ -1034,7 +1034,7 @@ func reconcileContextForPreserveAndReplace(existing, newInner, prevInner string)
 }
 
 // MaterializeContext writes a token-budgeted .webuddy/context.md inside the target worktree,
-// ignores .webuddy/ in .git/info/exclude so git status stays clean, protects existing
+// excludes managed files via .git/info/exclude so git status stays clean, protects existing
 // manual edits, and optionally sends a short ~30-token activation pointer into a running PTY session.
 func MaterializeContext(ctx context.Context, wtMgr *WorktreeManager, ptyMgr *PTYManager, req MaterializeContextRequest) (*MaterializeContextResult, error) {
 	wtPath, wtProjectID, wtLocalOnly, sess, err := resolveContextTarget(wtMgr, ptyMgr, req)
@@ -1361,7 +1361,7 @@ func MaterializeContext(ctx context.Context, wtMgr *WorktreeManager, ptyMgr *PTY
 	}
 
 	if commonDir, err := gitCommonDir(ctx, wtPath); err == nil && commonDir != "" {
-		_ = ensureGitExclude(commonDir, []string{".webuddy/", ".webuddy-handoff.md", ".webuddy-tmh-mcp.json"})
+		_ = ensureGitExclude(commonDir, ManagedGitExcludePatterns())
 	}
 
 	if removeFile {

@@ -396,11 +396,10 @@ func (svc *Service) listAssignedProjects(c *gin.Context) {
 			p.Provider = inferProvider(p.CloneURL)
 		}
 		if p.LocalPath == "" {
-			if resolved := cfg.ResolveRepoPath("", "", p.ID, p.Name); resolved != "" {
-				if st, err := os.Stat(resolved); err == nil && st.IsDir() {
-					p.LocalPath = resolved
-				}
-			}
+			p.LocalPath = cfg.ResolveRepoPath("", "", "", p.Name)
+		}
+		if p.LocalPath == "" {
+			p.LocalPath = workspaceBindings.resolveProjectDirectory(cfg, p.ID)
 		}
 		if p.LocalPath == "" {
 			p.LocalPath = matchLocalGitRepo(p, localRepos)
