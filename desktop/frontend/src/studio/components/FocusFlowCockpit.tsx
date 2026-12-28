@@ -11,6 +11,7 @@ import {
 import { randomUUID } from "../adapters/utils";
 import type { Studio } from "../state/useStudioCanvas";
 import { useTaskCards } from "./TaskBoard";
+import { LiveWorkspaceMonitorBar } from "./LiveWorkspaceMonitorBar";
 import { RunProgress } from "./RunProgress";
 const tabs = ["① 思路构建", "② 代码编写", "③ 演示文稿大纲", "④ 视频分镜草稿", "⑤ 检查工作"];
 const stages = [
@@ -196,34 +197,12 @@ export function FocusFlowCockpit({ s }: { s: Studio }) {
             <>
               <h3>AI 执行状态</h3>
               {card?.ws && (
-                <div
-                  data-wb="flow-live-ws-monitor"
-                  className="mb-3 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-3 py-2 text-[12px] text-emerald-900 dark:text-emerald-100"
-                >
-                  <div className="font-semibold text-emerald-700 dark:text-emerald-300">
-                    ● 实时施工监测：{card.ws.ownerName || "本机"} · {card.ws.toolId || "CLI"} ·{" "}
-                    {card.ws.dirtySummary || (card.ws.dirty ? "有未提交改动" : "施工中")}
-                  </div>
-                  {(card.ws.modifiedFiles?.length ?? 0) > 0 && (
-                    <div className="mt-0.5 font-mono text-[11px] opacity-85">
-                      {card.ws.modifiedFiles!.slice(0, 5).join("、")}
-                    </div>
-                  )}
-                  {card.ws.localAvailable !== false && card.ws.worktreePath && card.ws.dirty && (
-                    <button
-                      type="button"
-                      data-wb="flow-ws-freeze-btn"
-                      data-wb-btn="ws-freeze"
-                      disabled={s.busy || s.offline}
-                      onClick={() =>
-                        void s.perform(() => s.freezeTopicWorkspace(card.topic, card.ws!.worktreePath))
-                      }
-                      className="mt-2"
-                    >
-                      ↑ 一键封版并提交候选版
-                    </button>
-                  )}
-                </div>
+                <LiveWorkspaceMonitorBar
+                  variant="compact"
+                  ws={card.ws}
+                  busy={s.busy || s.offline}
+                  onFreeze={(path) => void s.perform(() => s.freezeTopicWorkspace(card.topic, path))}
+                />
               )}
               <p role="status">
                 {card?.model || s.device.label} · {card?.blocked || card?.phase || "尚未启动"}{" "}

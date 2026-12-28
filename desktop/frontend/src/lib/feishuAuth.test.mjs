@@ -116,8 +116,11 @@ test('Desktop helpers: buildFeishuConnectURL & openExternalURL open exact Feishu
 test('ConnectTeamModal (SettingsModal): renders Feishu one-click login button, disabled guard, and Feishu ID summary', async () => {
   const vite = await createViteServer({
     root: frontendRoot,
+    // SSR only: avoid the build plugins, dependency cache and development sockets.
+    configFile: false,
+    optimizeDeps: { noDiscovery: true },
     logLevel: 'silent',
-    server: { middlewareMode: true, hmr: false },
+    server: { middlewareMode: true, hmr: false, ws: false, watch: null },
     appType: 'custom',
   });
   try {

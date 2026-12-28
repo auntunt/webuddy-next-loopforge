@@ -1,4 +1,6 @@
 @reference "../index.css";
+
+@layer legacy {
 [data-wb="studio"],
 [data-wb="banner"],
 [data-wb="share"] {
@@ -34,11 +36,7 @@
   --wb-avatar-4-bg: #f2e9c9;
   --wb-avatar-4-fg: #715924;
   --wb-scrim: rgb(0 0 0/18%);
-}
-@variant dark {
-  [data-wb="studio"],
-  [data-wb="banner"],
-  [data-wb="share"] {
+  @variant dark {
     --wb-paper: #151514;
     --wb-card: #1d1d1b;
     --wb-ink: #eeede8;
@@ -5366,4 +5364,5 @@
   border-radius: var(--wb-r-md);
   border: 1px solid var(--wb-line);
   background: var(--wb-card);
+}
 }

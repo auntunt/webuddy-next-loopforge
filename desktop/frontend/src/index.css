@@ -1,3 +1,4 @@
+@layer theme, base, legacy, components, utilities;
 @import "tailwindcss";
 @custom-variant dark (&:where(.dark, .dark *));
 @import "@xterm/xterm/css/xterm.css";

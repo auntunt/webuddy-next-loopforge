@@ -1,5 +1,6 @@
 /* oxlint-disable t3code/no-untranslated-copy -- Webuddy Chinese-first collaboration surface */
 import { TaskOutcomeCard } from "./TaskOutcomeCard";
+import { LiveWorkspaceMonitorBar, WorkspaceMonitorActions } from "./LiveWorkspaceMonitorBar";
 import { CandidateChip } from "./DeliverySheetPanel";
 import {
   GripVerticalIcon,
@@ -611,6 +612,9 @@ function Deck({
         )}
         {(open ? cards : cards.slice(0, 1)).map(({ topic, presentation }) => {
           const { label, displayLabel, tone, outcome } = presentation;
+          const ws = s.topicWorkspaceSession(topic);
+          const sheet = s.details[topic.id]?.deliverySheet;
+          const hasUnreturned = sheet?.currentCandidate && sheet.deliveryStage !== "returned";
           return (
             <div key={topic.id} data-wb="deck-item" onContextMenu={(e) => memberMenu(e, topic.id)}>
               <button
@@ -645,60 +649,22 @@ function Deck({
                     0}{" "}
                   个附件
                 </small>
-                {(() => {
-                  const ws = s.topicWorkspaceSession(topic);
-                  if (!ws) return null;
-                  const topFiles = (ws.modifiedFiles ?? []).slice(0, 2).join("、");
-                  return (
-                    <div
-                      data-wb="live-ws-monitor"
-                      className="mt-1 rounded border border-emerald-500/35 bg-emerald-500/10 px-2 py-1 text-[10.5px] leading-snug text-emerald-800 dark:text-emerald-200"
-                    >
-                      <span className="font-medium">
-                        ● {ws.ownerName || "本机"} · {ws.toolId || "工作区"}
-                      </span>
-                      {" · "}
-                      {ws.dirtySummary || (ws.dirty ? "有未提交改动" : "已就绪")}
-                      {topFiles ? `（${topFiles}${(ws.modifiedFiles?.length ?? 0) > 2 ? " 等" : ""}）` : ""}
-                    </div>
-                  );
-                })()}
+                {ws && <LiveWorkspaceMonitorBar variant="pill" ws={ws} />}
                 <CandidateChip detail={s.details[topic.id]} />
               </button>
-              {(() => {
-                const ws = s.topicWorkspaceSession(topic);
-                const hasUnreturned = Boolean(
-                  s.details[topic.id]?.deliverySheet?.currentCandidate &&
-                    s.details[topic.id]?.deliverySheet?.deliveryStage !== "returned",
-                );
-                if (
-                  !ws ||
-                  ws.localAvailable === false ||
-                  !ws.worktreePath ||
-                  !ws.dirty ||
-                  hasUnreturned ||
-                  topic.status === "resolved"
-                ) {
-                  return null;
-                }
-                return (
-                  <button
-                    type="button"
-                    data-wb="canvas-ws-freeze-btn"
-                    data-wb-btn="ws-freeze"
-                    disabled={s.busy || s.offline || !!s.local[topic.id]}
-                    onClick={() =>
-                      void s.perform(async () => {
-                        await s.freezeTopicWorkspace(topic, ws.worktreePath);
-                        s.setDetailId(topic.id);
-                      })
-                    }
-                    className="mt-1.5 w-full"
-                  >
-                    ↑ 一键封版并提交候选版
-                  </button>
-                );
-              })()}
+              {ws && !hasUnreturned && topic.status !== "resolved" && (
+                <WorkspaceMonitorActions
+                  variant="pill"
+                  ws={ws}
+                  busy={s.busy || s.offline || !!s.local[topic.id]}
+                  onFreeze={(path) =>
+                    void s.perform(async () => {
+                      await s.freezeTopicWorkspace(topic, path);
+                      s.setDetailId(topic.id);
+                    })
+                  }
+                />
+              )}
               {label === "未开始" &&
                 shouldShowLocalStart({
                   topic,

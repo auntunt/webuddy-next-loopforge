@@ -57,6 +57,7 @@ import { fileSize } from './CommandComposer';
 import { DeliverySheetPanel, type SheetHandle } from './DeliverySheetPanel';
 import { EvidenceTrail, Stance } from './EvidenceTrail';
 import { ReviewConfirmSnapshotPanel } from './ReviewConfirmSnapshotPanel';
+import { LiveWorkspaceMonitorBar } from './LiveWorkspaceMonitorBar';
 import { RunProgress, useTaskRun } from './RunProgress';
 import { Avatar, latestDecision, relativeTime, taskUpdatedAt, useRelativeClock } from './TaskBoard';
 import { TaskOutcomeCard } from './TaskOutcomeCard';
@@ -635,52 +636,13 @@ export function TaskFocusView({
         </div>
       </header>
       {wsMonitor && (!hasCandidate || sheet.returned) && topic.status !== 'resolved' && (
-        <div
-          data-wb="focus-live-ws-monitor"
-          className="mx-auto mt-3 flex w-[min(100%-32px,860px)] flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-3.5 py-2.5 text-[12.5px] text-emerald-900 dark:text-emerald-100"
-        >
-          <div className="min-w-0">
-            <div className="font-semibold text-emerald-700 dark:text-emerald-300">
-              ● 实时施工监测：{wsMonitor.ownerName || '本机'} · {wsMonitor.toolId || 'CLI'}
-              {wsMonitor.branch ? `（${wsMonitor.branch}）` : ''} ·{' '}
-              {wsMonitor.dirtySummary || (wsMonitor.dirty ? '有未提交改动' : '施工中')}
-            </div>
-            {(wsMonitor.modifiedFiles?.length ?? 0) > 0 && (
-              <div className="mt-0.5 font-mono text-[11.5px] opacity-85">
-                {wsMonitor.modifiedFiles!.slice(0, 6).join('、')}
-                {wsMonitor.modifiedFiles!.length > 6
-                  ? ` 等 ${wsMonitor.modifiedFiles!.length} 个文件`
-                  : ''}
-              </div>
-            )}
-          </div>
-          <div className="flex flex-wrap gap-2">
-            {wsMonitor.localAvailable !== false &&
-              wsMonitor.worktreePath &&
-              wsMonitor.dirty &&
-              onFreezeWorkspace && (
-                <button
-                  type="button"
-                  data-wb="focus-ws-freeze-btn"
-                  data-wb-btn="ws-freeze"
-                  disabled={busy || offline}
-                  onClick={() => void onFreezeWorkspace(wsMonitor.worktreePath)}
-                >
-                  ↑ 一键封版并提交候选版
-                </button>
-              )}
-            {wsMonitor.localAvailable !== false && wsMonitor.worktreeId && onOpenWorkspaceTerminal && (
-              <button
-                type="button"
-                data-wb="focus-ws-terminal-btn"
-                data-wb-btn="ws-terminal"
-                onClick={() => onOpenWorkspaceTerminal(wsMonitor.worktreeId)}
-              >
-                {'>_'} 查看本地终端
-              </button>
-            )}
-          </div>
-        </div>
+        <LiveWorkspaceMonitorBar
+          variant="bar"
+          ws={wsMonitor}
+          busy={busy || offline}
+          onFreeze={onFreezeWorkspace}
+          onOpenTerminal={onOpenWorkspaceTerminal}
+        />
       )}
       {notice && (
         <div role="status" data-wb="focus-notice">

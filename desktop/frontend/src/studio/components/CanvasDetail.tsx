@@ -38,6 +38,7 @@ import { taskRun } from '../state/taskRun';
 import { resolveRetryDevice } from '../state/unifiedTakeover';
 import type { Studio } from '../state/useStudioCanvas';
 import { AgentPill } from './AgentSwitch';
+import { LiveWorkspaceMonitorBar } from './LiveWorkspaceMonitorBar';
 import { CandidateAcceptanceCard } from './CandidateAcceptanceCard';
 import { fileSize } from './CommandComposer';
 import { DeliverySheetPanel } from './DeliverySheetPanel';
@@ -446,6 +447,7 @@ export function CanvasDetail({
   const ptySession = s.topicPtySession?.(topic.id);
   const ptyRunning = Boolean(ptySession && ptySession.state !== 'exited');
   const liveWs = s.topicWorkspaceSession(topic);
+  const showWorkspaceActions = liveWs?.worktreePath && !s.offline && !s.local[topic.id];
   const hasLocalDirtyWs = Boolean(
     liveWs && liveWs.localAvailable !== false && liveWs.worktreePath && liveWs.dirty,
   );
@@ -723,6 +725,11 @@ export function CanvasDetail({
   };
 
   const unavailable = s.busy || s.offline || !!s.local[topic.id];
+  const freezeAndShowDelivery = (path?: string) =>
+    s.perform(async () => {
+      await s.freezeTopicWorkspace(topic, path);
+      setSection('delivery');
+    });
   const initial = status === '未开始' || status === '讨论中';
   const canStartLocally = shouldShowLocalStart({
     topic,
@@ -1166,13 +1173,7 @@ export function CanvasDetail({
                       data-wb="freeze-running-candidate-btn"
                       disabled={unavailable}
                       onClick={() =>
-                        void s.perform(async () => {
-                          await s.freezeTopicWorkspace(
-                            topic,
-                            ptySession?.worktreePath || s.resolveTopicProject(topic)?.workspaceRoot || '',
-                          );
-                          setSection('delivery');
-                        })
+                        freezeAndShowDelivery(ptySession?.worktreePath || s.resolveTopicProject(topic)?.workspaceRoot)
                       }
                     >
                       ↑ 提交本机改动为候选版
@@ -1241,70 +1242,22 @@ export function CanvasDetail({
             </form>
           )}
         </div>
-        {(() => {
-          const ws = liveWs;
-          if (!ws) return null;
-          const files = ws.modifiedFiles ?? [];
-          const lastTime = ws.updatedAt
-            ? new Date(ws.updatedAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
-            : '';
-          return (
-            <div
-              data-wb="drawer-live-ws-monitor"
-              className="mx-3 mt-2 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-3 py-2 text-[11.5px]"
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="font-medium text-emerald-800 dark:text-emerald-200">
-                  ● 实时施工监测 · {ws.ownerName || '本机'} · {ws.toolId || 'CLI'}
-                  {ws.branch ? ` (${ws.branch})` : ''}
-                </span>
-                {lastTime && (
-                  <span className="text-[10.5px] opacity-75">最近活跃 {lastTime}</span>
-                )}
-              </div>
-              <div className="mt-1 opacity-90">
-                {ws.dirtySummary || (ws.dirty ? '检测到未提交改动' : '当前工作区干净')}
-                {files.length > 0 && (
-                  <span className="ml-1 font-mono text-[11px]">
-                    {files.slice(0, 5).join('、')}
-                    {files.length > 5 ? ` 等 ${files.length} 个文件` : ''}
-                  </span>
-                )}
-              </div>
-              {ws.localAvailable !== false && ws.worktreePath && !s.offline && !s.local[topic.id] && (
-                <div className="mt-2 flex flex-wrap gap-2">
-                  <button
-                    type="button"
-                    data-wb="ws-freeze-candidate-btn"
-                    data-wb-btn="ws-freeze"
-                    disabled={unavailable}
-                    onClick={() =>
-                      void s.perform(async () => {
-                        await s.freezeTopicWorkspace(topic, ws.worktreePath);
-                        setSection('delivery');
-                      })
-                    }
-                  >
-                    ↑ 一键封版并提交候选版
-                  </button>
-                  {ws.worktreeId && s.openLocalTerminal && (
-                    <button
-                      type="button"
-                      data-wb="ws-open-terminal-btn"
-                      data-wb-btn="ws-terminal"
-                      onClick={() => {
-                        close();
-                        s.openLocalTerminal?.(ws.worktreeId);
-                      }}
-                    >
-                      {'>_'} 查看本地终端
-                    </button>
-                  )}
-                </div>
-              )}
-            </div>
-          );
-        })()}
+        {liveWs && (
+          <LiveWorkspaceMonitorBar
+            variant="drawer"
+            ws={liveWs}
+            busy={unavailable}
+            onFreeze={showWorkspaceActions ? freezeAndShowDelivery : undefined}
+            onOpenTerminal={
+              showWorkspaceActions && s.openLocalTerminal
+                ? (id) => {
+                    close();
+                    s.openLocalTerminal?.(id);
+                  }
+                : undefined
+            }
+          />
+        )}
         <div data-wb="session-tabs">
           {ptySession && (
             <button
@@ -1444,27 +1397,7 @@ export function CanvasDetail({
                 type="button"
                 data-wb="freeze-worktree-candidate-btn"
                 disabled={s.busy || s.offline || !!s.local[topic.id]}
-                onClick={() =>
-                  void s.perform(async () => {
-                    const url = `${s.base.replace(/\/+$/, '')}/api/v1/work-items/${encodeURIComponent(topic.id)}/candidates/cand_local/local-freeze`;
-                    const resp = await fetch(url, {
-                      method: 'POST',
-                      headers: { 'Content-Type': 'application/json' },
-                      body: JSON.stringify({
-                        worktreePath: ptySession.worktreePath,
-                        projectId: topic.projectId || '',
-                        repositoryId: topic.repositoryId || '',
-                      }),
-                    });
-                    const data = (await resp.json().catch(() => ({}))) as { ok?: boolean; error?: string };
-                    if (!resp.ok || !data.ok) {
-                      throw new Error(data.error || `提交候选版失败 (HTTP ${resp.status})`);
-                    }
-                    await s.refresh(topic.id);
-                    setSection('delivery');
-                    s.notify('已冻结工作区并提交候选版');
-                  })
-                }
+                onClick={() => freezeAndShowDelivery(ptySession.worktreePath)}
               >
                 提交当前工作区为候选版
               </button>
