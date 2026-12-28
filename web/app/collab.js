@@ -4516,7 +4516,17 @@ function collabShortSha(raw) {
 function collabSafePreviewAuthUrl(raw) {
   const s = String(raw || '').trim();
   if (!/^\/app-preview\/_cand\/[^?#\s]+\/_auth\?code=[^#\s]+$/.test(s)) return '';
+  if (/[\\\x00-\x1f\x7f-\x9f]/.test(s)) return '';
   return s;
+}
+function collabSafeExternalPreviewUrl(raw) {
+  if (typeof raw !== 'string' || !/^https?:\/\/[^/?#]/i.test(raw) || /[\s\\\x00-\x1f\x7f-\x9f]/.test(raw)) return '';
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? parsed.href : '';
+  } catch (_) {
+    return '';
+  }
 }
 function collabSafePreviewQuickPath(raw) {
   const s = String(raw || '').trim();
@@ -4536,7 +4546,8 @@ function collabSetCandidatePreviewState(topicId, candidateId, patch) {
   if (!collabUI.previewByKey || typeof collabUI.previewByKey !== 'object') collabUI.previewByKey = {};
   const prev = collabUI.previewByKey[key] || {
     open: false, busy: false, state: '', queuePosition: 0, activeCandidateId: '',
-    authBootstrapUrl: '', previewBaseUrl: '', frozenCommitSha: '', frozenTreeSha: '',
+    authBootstrapUrl: '', externalLaunchUrl: '', originIsolated: false,
+    previewBaseUrl: '', frozenCommitSha: '', frozenTreeSha: '',
     quickPaths: [], message: '', error: '', rev: 0,
   };
   const next = {...prev, ...patch};
@@ -4584,23 +4595,26 @@ function collabCandidatePreviewPanelHTML(t, c, pst) {
   const ver = c.versionLabel || (Number(c.round || 0) > 0 ? `V${c.round}` : '当前候选');
   const commitSha = collabShortSha(pst.frozenCommitSha || c.frozenCommitSha || c.commitOrRef);
   const treeSha = collabShortSha(pst.frozenTreeSha || c.frozenTreeSha);
-  const safeUrl = collabSafePreviewAuthUrl(pst.authBootstrapUrl);
+  const safeAuthUrl = collabSafePreviewAuthUrl(pst.authBootstrapUrl);
+  const safeExternalUrl = pst.originIsolated === true ? collabSafeExternalPreviewUrl(pst.externalLaunchUrl) : '';
+  const frameUrl = safeExternalUrl || safeAuthUrl;
+  const canOpenExternal = Boolean(safeExternalUrl || safeAuthUrl);
   const verMeta = [ver, commitSha ? `提交 ${commitSha}` : '', treeSha ? `树 ${treeSha}` : ''].filter(Boolean).join(' · ');
-  const quickPaths = safeUrl && Array.isArray(pst.quickPaths)
+  const quickPaths = frameUrl && Array.isArray(pst.quickPaths)
     ? pst.quickPaths.map(collabSafePreviewQuickPath).filter(Boolean)
     : [];
   const quickPathsHTML = quickPaths.length > 1
     ? `<div class="ct-preview-paths" data-preview-paths="true"><span class="ct-muted">快捷页面：</span>${quickPaths.map(p => `<button type="button" class="ct-preview-path-pill" data-preview-path="${esc(p)}" ${pst.busy ? 'disabled' : ''}>${esc(p === '/' ? '首页 (/)' : p)}</button>`).join('')}</div>`
     : '';
   let bodyHTML = '';
-  if (pst.busy && !safeUrl && pst.state !== 'queued') {
+  if (pst.busy && !frameUrl && pst.state !== 'queued') {
     bodyHTML = `<p class="ct-muted">正在准备隔离体验环境，请稍候…</p>`;
   } else if (pst.error) {
     bodyHTML = `<div class="ct-preview-error" role="alert"><strong>隔离体验暂不可用</strong><p>${esc(pst.error)}</p></div>`;
   } else if (pst.state === 'queued') {
     bodyHTML = `<div class="ct-preview-queued" role="status"><strong>当前已有正在操作的预览，已排队第 ${esc(String(pst.queuePosition || 1))} 位</strong><p class="ct-muted">${esc(pst.message || '不会中断他人正在操作的预览，请稍后刷新排队状态。')}</p></div>`;
-  } else if (safeUrl) {
-    bodyHTML = `<iframe class="ct-preview-frame" data-preview-iframe="true" src="${esc(safeUrl)}" title="${esc(`隔离预览 ${ver}`)}" referrerpolicy="same-origin"></iframe>`;
+  } else if (frameUrl) {
+    bodyHTML = `<iframe class="ct-preview-frame" data-preview-iframe="true" src="${esc(frameUrl)}" title="${esc(`隔离预览 ${ver}`)}" referrerpolicy="${safeExternalUrl ? 'no-referrer' : 'same-origin'}"></iframe>`;
   } else {
     bodyHTML = `<p class="ct-muted">${esc(pst.message || '点击「立即体验（隔离预览）」打开当前冻结版本。')}</p>`;
   }
@@ -4608,16 +4622,17 @@ function collabCandidatePreviewPanelHTML(t, c, pst) {
     <div class="ct-preview-head">
       <div>
         <strong>隔离体验环境 · ${esc(verMeta)}</strong>
+        ${safeExternalUrl ? '<span class="hui-badge" data-tone="success" data-size="sm"><span class="hui-badge-label">独立域隔离</span></span>' : ''}
         <p class="ct-muted">独立测试数据，不影响生产；双方按同一冻结版本核对。</p>
       </div>
       <div class="ct-preview-actions">
-        ${safeUrl ? `<button type="button" data-preview-new-tab ${pst.busy ? 'disabled' : ''}>新标签打开</button>` : ''}
-        ${safeUrl ? `<button type="button" data-preview-reset ${pst.busy ? 'disabled' : ''}>重置我的体验数据</button>` : ''}
+        ${canOpenExternal ? `<button type="button" data-preview-new-tab ${pst.busy ? 'disabled' : ''}>在新窗口打开体验 ↗</button>` : ''}
+        ${frameUrl ? `<button type="button" data-preview-reset ${pst.busy ? 'disabled' : ''}>重置我的体验数据</button>` : ''}
         ${pst.state === 'queued' || pst.error ? `<button type="button" data-preview-refresh ${pst.busy ? 'disabled' : ''}>重新检查</button>` : ''}
         <button type="button" data-preview-stop ${pst.busy ? 'disabled' : ''}>关闭预览</button>
       </div>
     </div>
-    ${pst.message && safeUrl ? `<p class="ct-muted ct-preview-notice">${esc(pst.message)}</p>` : ''}
+    ${pst.message && frameUrl ? `<p class="ct-muted ct-preview-notice">${esc(pst.message)}</p>` : ''}
     ${quickPathsHTML}
     ${bodyHTML}
   </section>`;
@@ -4628,8 +4643,8 @@ async function collabLaunchCandidatePreview(t, c, opts = {}) {
   const cur = collabGetCandidatePreviewState(t.id, c.id);
   if (cur?.busy) return;
   collabSetCandidatePreviewState(t.id, c.id, {open: true, busy: true, error: ''});
-  if (collabUI.detail?.topic?.id === t.id) collabRenderCandidatePreview(collabUI.detail, collabProgress(collabUI.detail));
   try {
+    if (collabUI.detail?.topic?.id === t.id) collabRenderCandidatePreview(collabUI.detail, collabProgress(collabUI.detail));
     const data = await api(`/api/v1/work-items/${encodeURIComponent(t.id)}/candidates/${encodeURIComponent(c.id)}/preview/launch`, {
       method: 'POST',
       body: JSON.stringify({
@@ -4640,24 +4655,42 @@ async function collabLaunchCandidatePreview(t, c, opts = {}) {
         frozenTreeSha: c.frozenTreeSha || '',
       }),
     });
-    const safeUrl = collabSafePreviewAuthUrl(data?.authBootstrapUrl);
+    const safeAuthUrl = collabSafePreviewAuthUrl(data?.authBootstrapUrl);
+    const rawExternal = typeof data?.externalLaunchUrl === 'string' ? data.externalLaunchUrl.trim() : '';
+    const safeExternalUrl = rawExternal ? collabSafeExternalPreviewUrl(rawExternal) : '';
+    const originIsolated = data?.originIsolated === true;
     if (openNewTab) {
-      collabSetCandidatePreviewState(t.id, c.id, {busy: false, error: ''});
-      if (safeUrl && typeof window !== 'undefined' && typeof window.open === 'function') {
-        window.open(safeUrl, '_blank', 'noopener,noreferrer');
-      } else if (!safeUrl) {
-        toast(data?.message || '当前预览排队中或尚未就绪，暂不能新标签打开', 'warn');
+      if (data?.state === 'queued' || data?.queued) {
+        toast(data.message || '预览正在排队，请稍后再试', 'warn');
+        return;
+      }
+      const openUrl = rawExternal ? safeExternalUrl : safeAuthUrl;
+      if (!openUrl) {
+        toast('预览链接无效，无法打开新窗口', 'warn');
+        return;
+      }
+      if (!rawExternal && typeof URL === 'function') {
+        const base = (typeof window !== 'undefined' && window.location?.href) || 'http://localhost';
+        const parsed = new URL(safeAuthUrl, base);
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+          toast('预览链接协议无效', 'warn');
+          return;
+        }
+      }
+      if (typeof window !== 'undefined' && typeof window.open === 'function') {
+        window.open(openUrl, '_blank', 'noopener,noreferrer');
       }
       return;
     }
     const prev = collabGetCandidatePreviewState(t.id, c.id);
     collabSetCandidatePreviewState(t.id, c.id, {
       open: true,
-      busy: false,
-      state: String(data?.state || (safeUrl ? 'running' : '')),
+      state: String(data?.state || ((safeExternalUrl || safeAuthUrl) ? 'running' : '')),
       queuePosition: Number(data?.queuePosition || 0),
       activeCandidateId: String(data?.activeCandidateId || ''),
-      authBootstrapUrl: safeUrl,
+      authBootstrapUrl: safeAuthUrl,
+      externalLaunchUrl: safeExternalUrl,
+      originIsolated: originIsolated && Boolean(safeExternalUrl),
       previewBaseUrl: String(data?.previewBaseUrl || ''),
       frozenCommitSha: String(data?.frozenCommitSha || c.frozenCommitSha || ''),
       frozenTreeSha: String(data?.frozenTreeSha || c.frozenTreeSha || ''),
@@ -4667,12 +4700,11 @@ async function collabLaunchCandidatePreview(t, c, opts = {}) {
       rev: Number(prev?.rev || 0) + 1,
     });
   } catch (err) {
-    collabSetCandidatePreviewState(t.id, c.id, {
-      open: true,
-      busy: false,
-      error: err?.message || '启动隔离预览失败',
-    });
+    const error = err?.message || '启动隔离预览失败';
+    if (openNewTab) toast(error, 'warn');
+    else collabSetCandidatePreviewState(t.id, c.id, {open: true, error});
   } finally {
+    collabSetCandidatePreviewState(t.id, c.id, {busy: false});
     if (collabUI.detail?.topic?.id === t.id) collabRenderCandidatePreview(collabUI.detail, collabProgress(collabUI.detail));
   }
 }
@@ -4702,7 +4734,8 @@ async function collabStopCandidatePreview(t, c) {
     await api(`/api/v1/work-items/${encodeURIComponent(t.id)}/candidates/${encodeURIComponent(c.id)}/preview/stop`, {method: 'POST', body: JSON.stringify({})});
   } catch (_) {}
   collabSetCandidatePreviewState(t.id, c.id, {
-    open: false, busy: false, state: 'stopped', authBootstrapUrl: '', message: '已关闭预览并释放体验名额（冻结快照已保留）', error: '',
+    open: false, busy: false, state: 'stopped', authBootstrapUrl: '', externalLaunchUrl: '', originIsolated: false,
+    message: '已关闭预览并释放体验名额（冻结快照已保留）', error: '',
   });
   if (collabUI.detail?.topic?.id === t.id) collabRenderCandidatePreview(collabUI.detail, collabProgress(collabUI.detail));
 }
@@ -4720,9 +4753,18 @@ function collabRenderCandidatePreview(d, progress) {
     }
     return;
   }
-  const key = JSON.stringify([t.id, c.id, pst.open, pst.busy, pst.state, pst.queuePosition, pst.authBootstrapUrl, pst.error, pst.message, Array.isArray(pst.quickPaths) ? pst.quickPaths : [], pst.rev]);
+  // 切换忙碌状态时仅更新按钮，避免 iframe 重新加载已使用的一次性授权链接。
+  const preparing = pst.busy && !pst.authBootstrapUrl && !(pst.originIsolated && pst.externalLaunchUrl);
+  const key = JSON.stringify([
+    t.id, c.id, pst.open, preparing, pst.state, pst.queuePosition,
+    pst.authBootstrapUrl, pst.externalLaunchUrl, pst.originIsolated,
+    pst.error, pst.message, Array.isArray(pst.quickPaths) ? pst.quickPaths : [], pst.rev,
+  ]);
   host.hidden = false;
-  if (host.renderKey === key) return;
+  if (host.renderKey === key) {
+    for (const btn of host.querySelectorAll?.('button') || []) btn.disabled = pst.busy;
+    return;
+  }
   host.renderKey = key;
   host.innerHTML = collabCandidatePreviewPanelHTML(t, c, pst);
   const pathBtns = typeof host.querySelectorAll === 'function' ? host.querySelectorAll('[data-preview-path]') : [];

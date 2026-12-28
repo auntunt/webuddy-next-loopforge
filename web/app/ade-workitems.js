@@ -117,9 +117,37 @@
     return next;
   }
 
-  function statusTone(status, stage) {
+  function itemViewState(wi) {
+    return wi?.viewState || null;
+  }
+
+  function itemStage(wi) {
+    return String(itemViewState(wi)?.stage || wi?.deliveryStage || wi?.status || 'open');
+  }
+
+  function formatDispatchedAt(raw) {
+    if (typeof raw !== 'string' || !raw.trim()) return '';
+    const timestamp = Date.parse(raw);
+    if (!Number.isFinite(timestamp)) return '';
+    const date = new Date(timestamp);
+    const pad = n => String(n).padStart(2, '0');
+    return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  }
+
+  function dispatchMetaHTML(wi) {
+    const at = formatDispatchedAt(itemViewState(wi)?.lastDispatchedAt);
+    return at ? `<span class="ade-smart-subtitle">最近派发 ${esc(at)}</span>` : '';
+  }
+
+  function statusTone(status, stage, viewState) {
     const st = String(status || '').toLowerCase();
     const sg = String(stage || '').toLowerCase();
+    switch (viewState?.tone) {
+      case 'done': return 'success';
+      case 'urgent': return sg === 'returned' || st === 'returned' ? 'error' : 'warn';
+      case 'active': return 'info';
+      case 'draft': return 'neutral';
+    }
     if (st === 'completed' || sg === 'signed_off' || sg === 'merged' || sg === 'deployed') return 'success';
     if (st === 'returned' || sg === 'returned') return 'error';
     if (st === 'awaiting_review' || st === 'awaiting_signoff' || sg === 'awaiting_review' || sg === 'awaiting_signoff') return 'warn';
@@ -128,7 +156,9 @@
   }
 
   function statusLabel(wi) {
-    const sg = String(wi?.deliveryStage || wi?.status || 'open');
+    const label = String(itemViewState(wi)?.displayLabel || '').trim();
+    if (label) return label;
+    const sg = itemStage(wi);
     const map = {
       not_started: '待派发',
       open: '待开始',
@@ -148,6 +178,16 @@
 
   function deriveNextGapText(wi) {
     if (!wi) return '';
+    const view = itemViewState(wi);
+    if (view) {
+      const stage = itemStage(wi);
+      if (view.tone === 'done' || ['signed_off', 'merged', 'deployed'].includes(stage)) return '已完成交付';
+      const actor = String(view.nextActor || '').trim();
+      if (view.tone === 'urgent') return [statusLabel(wi), actor].filter(Boolean).join(' · ');
+      if (view.isRunning) return actor ? `${actor} 正在执行` : '正在执行';
+      const gap = view.tone === 'draft' ? '待派发执行' : statusLabel(wi);
+      return actor ? `${gap} · 下一步由 ${actor} 处理` : gap;
+    }
     if (wi.deliveryStage === 'awaiting_review') return '待独立复核 (Writer != Reviewer)';
     if (wi.deliveryStage === 'awaiting_signoff') return '待 ABA 业务签收';
     if (wi.deliveryStage === 'returned') return '已退回，等待新候选版本';
@@ -168,13 +208,13 @@
     const active = [];
     const done = [];
     for (const wi of filtered) {
-      if (wi.status === 'completed' || wi.status === 'archived' || wi.deliveryStage === 'signed_off' || wi.deliveryStage === 'merged') {
+      const stage = itemStage(wi);
+      const tone = itemViewState(wi)?.tone;
+      if (tone === 'done' || ['signed_off', 'merged', 'deployed'].includes(stage) || wi.status === 'completed' || wi.status === 'archived') {
         done.push(wi);
       } else if (
         (me > 0 && (wi.reviewerUserId === me || wi.signerUserId === me || wi.assigneeUserId === me)) ||
-        wi.deliveryStage === 'awaiting_review' ||
-        wi.deliveryStage === 'awaiting_signoff' ||
-        wi.deliveryStage === 'returned'
+        tone === 'urgent' || ['awaiting_review', 'awaiting_signoff', 'returned'].includes(stage)
       ) {
         forMe.push(wi);
       } else {
@@ -290,10 +330,11 @@
                 <button type="button" class="ade-wi-card ${selected ? 'is-selected' : ''}" data-ade-wi-select="${esc(wi.id)}">
                   <div class="ade-wi-card-top">
                     <span class="ade-wi-key">${esc(wi.key || wi.id)}</span>
-                    <span class="hui-badge" data-tone="${statusTone(wi.status, wi.deliveryStage)}" data-size="sm"><span class="hui-badge-label">${esc(ver)} · ${esc(statusLabel(wi))}</span></span>
+                    <span class="hui-badge" data-tone="${statusTone(wi.status, itemStage(wi), wi.viewState)}" data-size="sm"><span class="hui-badge-label">${esc(ver)} · ${esc(statusLabel(wi))}</span></span>
                   </div>
                   <div class="ade-wi-title">${esc(wi.title)}</div>
                   <div class="ade-wi-gap">${esc(deriveNextGapText(wi))}</div>
+                  ${dispatchMetaHTML(wi)}
                 </button>
               `;
             }).join('')}
@@ -318,6 +359,29 @@
         <div id="adeStreamListContainer">${renderWorkItemListGroupsHTML()}</div>
       </aside>
     `;
+  }
+
+  function validateHttpPreviewUrl(raw, allowRelative) {
+    const s = typeof raw === 'string' ? raw : '';
+    if (!s || /[\s\\\x00-\x1f\x7f-\x9f]/.test(s)) return '';
+    try {
+      if (s.startsWith('/')) {
+        if (allowRelative !== true || s.startsWith('//')) return '';
+        let base = 'http://localhost';
+        try {
+          const location = new URL(root.location?.href);
+          if (location.protocol === 'http:' || location.protocol === 'https:') base = location.href;
+        } catch (_) {}
+        const parsed = new URL(s, base);
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+        return parsed.pathname.startsWith('/') && !parsed.pathname.startsWith('//') ? s : '';
+      }
+      if (!/^https?:\/\/[^/?#]/i.test(s)) return '';
+      const parsed = new URL(s);
+      return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? parsed.href : '';
+    } catch (_) {
+      return '';
+    }
   }
 
   function renderFocusPaneHTML() {
@@ -362,7 +426,10 @@
     const reviewerName = formal.reviewerName || wi.reviewerName || '独立复核人';
 
     const previewActive = Boolean(preview?.active || preview?.running);
-    const previewAuthUrl = preview?.authBootstrapUrl || preview?.authUrl || preview?.previewUrl || preview?.previewBaseUrl || preview?.url || (previewActive && cand?.id ? `/app-preview/_cand/${encodeURIComponent(cand.id)}/` : '');
+    const previewAuthUrl = validateHttpPreviewUrl(
+      preview?.authBootstrapUrl || preview?.authUrl || preview?.previewUrl || preview?.previewBaseUrl || preview?.url ||
+        (previewActive && cand?.id ? `/app-preview/_cand/${encodeURIComponent(cand.id)}/` : ''), true);
+    const externalUrl = validateHttpPreviewUrl(preview?.externalLaunchUrl, false);
     const hasL1Contract = Boolean(contract?.hasL1Contract ?? contract?.hasContract);
     const hasL2Preset = Boolean(contract?.preset || contract?.l2Contract || contract?.detectedPreset || contract?.detected);
     const previewTierLabel = preview?.previewTier || preview?.tier || contract?.tier || (hasL1Contract ? 'L1 Contract' : 'L2 Preset');
@@ -377,8 +444,9 @@
             <div>
               <div class="ade-meta-row">
                 <span class="ade-wi-key">${esc(wi.key || wi.id)}</span>
-                <span class="hui-badge" data-tone="${statusTone(wi.status, wi.deliveryStage)}" data-size="sm"><span class="hui-badge-label">${esc(statusLabel(wi))}</span></span>
+                <span class="hui-badge" data-tone="${statusTone(wi.status, itemStage(wi), wi.viewState)}" data-size="sm"><span class="hui-badge-label">${esc(statusLabel(wi))}</span></span>
                 <span class="hui-badge" data-tone="neutral" data-size="sm"><span class="hui-badge-label">Ctx v${Number(wi.contextVersion || 1)} · Dec r${Number(wi.decisionRevision || 0)} · R${Number(wi.activeRound || 1)}</span></span>
+                ${dispatchMetaHTML(wi)}
               </div>
               <h2 class="ade-focus-title">${esc(wi.title)}</h2>
             </div>
@@ -406,7 +474,7 @@
                 ${subtasks.map(st => `
                   <div class="ade-subtask-row">
                     <span><code>${esc(st.key || st.id)}</code> ${esc(st.title)}</span>
-                    <span class="hui-badge" data-tone="${statusTone(st.status, st.deliveryStage)}" data-size="sm"><span class="hui-badge-label">${esc(statusLabel(st))}</span></span>
+                    <span class="hui-badge" data-tone="${statusTone(st.status, itemStage(st), st.viewState)}" data-size="sm"><span class="hui-badge-label">${esc(statusLabel(st))}</span></span>
                   </div>
                 `).join('')}
               </div>
@@ -471,12 +539,14 @@
             </div>
           </div>
 
-          ${previewAuthUrl || preview?.active || preview?.running ? `
+          ${previewAuthUrl || externalUrl || previewActive ? `
             <div class="ade-ev-box">
               <div class="ade-ev-box-head">
                 <strong>L1/L2/L3 隔离预览会话 (${esc(previewTierLabel)} · Zero-Egress)</strong>
+                ${preview?.originIsolated === true && externalUrl ? '<span class="hui-badge" data-tone="success" data-size="sm"><span class="hui-badge-label">独立域隔离</span></span>' : ''}
                 <div class="ade-meta-row">
                   ${previewAuthUrl ? `<a class="button primary small" href="${esc(previewAuthUrl)}" target="_blank" rel="noopener noreferrer" style="text-decoration:none">打开受保护预览 ↗</a>` : ''}
+                  ${cand?.id ? '<button type="button" class="button ghost small" id="adeOpenPreviewNewWindowBtn" data-ade-preview-new-window="true">在新窗口打开体验 ↗</button>' : ''}
                   <button type="button" class="button ghost small" id="adeStopPreviewBtn">停止预览</button>
                 </div>
               </div>
@@ -898,17 +968,40 @@
     });
 
     if (cand) {
+      const launchPreview = () => req(`/api/v1/work-items/${encodeURIComponent(wi.id)}/candidates/${encodeURIComponent(cand.id)}/preview/launch`, {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
       target.querySelector('#adeLaunchPreviewBtn')?.addEventListener('click', async () => {
         try {
-          const prev = await req(`/api/v1/work-items/${encodeURIComponent(wi.id)}/candidates/${encodeURIComponent(cand.id)}/preview/launch`, {
-            method: 'POST',
-            body: JSON.stringify({}),
-          });
-          adeState.preview = prev;
+          adeState.preview = await launchPreview();
           notify('已启动候选版本隔离预览', 'ok');
           renderFocusWorkspace(target);
         } catch (err) {
           notify(err.message || '启动隔离预览失败', 'err');
+        }
+      });
+
+      target.querySelector('#adeOpenPreviewNewWindowBtn')?.addEventListener('click', async () => {
+        try {
+          // 新窗口单独申请一次性授权，保留面板原有的预览链接。
+          const fresh = await launchPreview();
+          if (fresh?.state === 'queued' || fresh?.queued) {
+            notify(fresh.message || '预览正在排队，请稍后再试', 'warn');
+            return;
+          }
+          const external = fresh?.externalLaunchUrl;
+          const missingExternal = external == null || (typeof external === 'string' && !external.trim());
+          const safeUrl = missingExternal
+            ? validateHttpPreviewUrl(fresh?.authBootstrapUrl || fresh?.authUrl || fresh?.previewUrl, true)
+            : validateHttpPreviewUrl(external, false);
+          if (!safeUrl) {
+            notify('预览链接无效，无法打开新窗口', 'err');
+            return;
+          }
+          if (typeof root.open === 'function') root.open(safeUrl, '_blank', 'noopener,noreferrer');
+        } catch (err) {
+          notify(err.message || '打开预览失败', 'err');
         }
       });
 
